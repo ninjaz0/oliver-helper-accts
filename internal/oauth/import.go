@@ -49,10 +49,19 @@ func ParseImportedPayloads(raw string, now time.Time) ([]ImportedAccount, error)
 	}
 
 	out := make([]ImportedAccount, 0, len(entries))
+	// Reject duplicate refreshes before a caller can consume the same token twice.
+	seenRT := make(map[string]int)
 	for i, entry := range entries {
 		item, err := parseOneImported(entry, now)
 		if err != nil {
 			return nil, fmt.Errorf("第 %d 条凭据无效: %w", i+1, err)
+		}
+		if item.Bundle.HasRefreshToken() {
+			rt := item.Bundle.RefreshToken
+			if first, ok := seenRT[rt]; ok {
+				return nil, fmt.Errorf("第 %d 条与第 %d 条凭据的 refresh_token 重复", i+1, first)
+			}
+			seenRT[rt] = i + 1
 		}
 		out = append(out, item)
 	}
@@ -87,6 +96,9 @@ func parseOneImported(raw json.RawMessage, now time.Time) (ImportedAccount, erro
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return ImportedAccount{}, err
+	}
+	if err := ValidateProxyURL(doc.ProxyURL); err != nil {
+		return ImportedAccount{}, fmt.Errorf("proxy_url: %w", err)
 	}
 
 	tb := doc.tokenBlock

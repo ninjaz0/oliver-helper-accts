@@ -3,17 +3,31 @@ package vault
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+)
+
+var (
+	ErrMasterKeyMissing  = errors.New("master key missing for existing database")
+	ErrMasterKeyMismatch = errors.New("vault master key mismatch")
+)
+
+const (
+	keyCheckAAD     = "oliver-accts:vault:v1:key-check"
+	keyCheckPayload = "oliver-accts:vault:v1:ok"
 )
 
 // PlaceholderRefreshToken is written to Mode A (share) devices so Codex never
@@ -43,7 +57,8 @@ func (b TokenBundle) HasRefreshToken() bool {
 
 // Vault encrypts and decrypts account TokenBundles using AES-256-GCM with AAD.
 type Vault struct {
-	aead cipher.AEAD
+	aead              cipher.AEAD
+	newFingerprintMAC func() hash.Hash
 }
 
 // New constructs a Vault from a 32-byte AES-256 key.
@@ -59,12 +74,24 @@ func New(key []byte) (*Vault, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Vault{aead: aead}, nil
+	// Keep the derived key out of struct formatting and give each call its own MAC.
+	derive := hmac.New(sha256.New, key)
+	derive.Write([]byte("oliver-accts:vault:v1:fingerprint"))
+	subkey := derive.Sum(nil)
+	return &Vault{
+		aead:              aead,
+		newFingerprintMAC: func() hash.Hash { return hmac.New(sha256.New, subkey) },
+	}, nil
 }
 
 // LoadOrCreate loads the 32-byte master key from ACCTS_MASTER_KEY (hex or base64)
 // or from <dir>/master.key (generating one with 0600 permissions if absent).
 func LoadOrCreate(dir string) (*Vault, error) {
+	return LoadExistingOrCreate(dir, false)
+}
+
+// LoadExistingOrCreate refuses to generate a replacement key for an existing database.
+func LoadExistingOrCreate(dir string, dbExists bool) (*Vault, error) {
 	if raw := strings.TrimSpace(os.Getenv("ACCTS_MASTER_KEY")); raw != "" {
 		key, err := decodeKey(raw)
 		if err != nil {
@@ -73,8 +100,11 @@ func LoadOrCreate(dir string) (*Vault, error) {
 		return New(key)
 	}
 	path := filepath.Join(dir, "master.key")
-	raw, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
+		if dbExists {
+			return nil, ErrMasterKeyMissing
+		}
 		key := make([]byte, 32)
 		if _, err = io.ReadFull(rand.Reader, key); err != nil {
 			return nil, err
@@ -93,6 +123,18 @@ func LoadOrCreate(dir string) (*Vault, error) {
 		}
 		return New(key)
 	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
+		return nil, fmt.Errorf("insecure permissions %04o on %s: restrict access to the owner (chmod 600)", info.Mode().Perm(), path)
+	}
+	raw, err := io.ReadAll(f)
 	if err != nil {
 		return nil, err
 	}
@@ -120,6 +162,30 @@ func aad(accountID string) []byte {
 	return []byte("oliver-accts:vault:v1:" + accountID)
 }
 
+// KeyCheckToken seals a fixed, non-JSON payload for checking the database key at startup.
+func (v *Vault) KeyCheckToken() ([]byte, error) {
+	return v.seal([]byte(keyCheckPayload), []byte(keyCheckAAD))
+}
+
+// VerifyKeyCheckToken reports ErrMasterKeyMismatch for any invalid check token.
+func (v *Vault) VerifyKeyCheckToken(sealed []byte) error {
+	plain, err := v.open(sealed, []byte(keyCheckAAD))
+	if err != nil || !hmac.Equal(plain, []byte(keyCheckPayload)) {
+		return ErrMasterKeyMismatch
+	}
+	return nil
+}
+
+// Fingerprint returns a stable, purpose-specific credential digest under this vault's key.
+func (v *Vault) Fingerprint(purpose, secret string) string {
+	if secret == "" {
+		return ""
+	}
+	mac := v.newFingerprintMAC()
+	mac.Write([]byte(purpose + ":" + secret))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 // Encrypt seals a TokenBundle bound to accountID via GCM AAD.
 func (v *Vault) Encrypt(accountID string, bundle TokenBundle) ([]byte, error) {
 	if accountID == "" {
@@ -132,11 +198,15 @@ func (v *Vault) Encrypt(accountID string, bundle TokenBundle) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return v.seal(plain, aad(accountID))
+}
+
+func (v *Vault) seal(plain, additionalData []byte) ([]byte, error) {
 	nonce := make([]byte, v.aead.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return nil, err
 	}
-	return v.aead.Seal(nonce, nonce, plain, aad(accountID)), nil
+	return v.aead.Seal(nonce, nonce, plain, additionalData), nil
 }
 
 // Decrypt unseals a TokenBundle and verifies it belongs to accountID.
@@ -145,16 +215,24 @@ func (v *Vault) Decrypt(accountID string, sealed []byte) (TokenBundle, error) {
 	if accountID == "" {
 		return out, errors.New("accountID required for vault decryption")
 	}
-	ns := v.aead.NonceSize()
-	if len(sealed) < ns+v.aead.Overhead() {
-		return out, errors.New("ciphertext truncated")
-	}
-	plain, err := v.aead.Open(nil, sealed[:ns], sealed[ns:], aad(accountID))
+	plain, err := v.open(sealed, aad(accountID))
 	if err != nil {
-		return out, errors.New("vault decryption failed")
+		return out, err
 	}
 	if err := json.Unmarshal(plain, &out); err != nil {
 		return out, err
 	}
 	return out, nil
+}
+
+func (v *Vault) open(sealed, additionalData []byte) ([]byte, error) {
+	ns := v.aead.NonceSize()
+	if len(sealed) < ns+v.aead.Overhead() {
+		return nil, errors.New("ciphertext truncated")
+	}
+	plain, err := v.aead.Open(nil, sealed[:ns], sealed[ns:], additionalData)
+	if err != nil {
+		return nil, errors.New("vault decryption failed")
+	}
+	return plain, nil
 }

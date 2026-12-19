@@ -1,11 +1,14 @@
 package vault
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -98,5 +101,120 @@ func TestLoadOrCreateFileAndEnv(t *testing.T) {
 	}
 	if _, err := v3.Decrypt("acc_x", sealed); err == nil {
 		t.Fatal("expected different env key to fail decrypting old ciphertext")
+	}
+}
+
+func TestLoadExistingOrCreateRejectsMissingKeyWhenDBExists(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("ACCTS_MASTER_KEY", "")
+	if _, err := LoadExistingOrCreate(dir, true); !errors.Is(err, ErrMasterKeyMissing) {
+		t.Fatalf("expected ErrMasterKeyMissing, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "master.key")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected master.key after failed load: %v", err)
+	}
+
+	t.Setenv("ACCTS_MASTER_KEY", strings.Repeat("ab", 32))
+	if _, err := LoadExistingOrCreate(dir, true); err != nil {
+		t.Fatalf("existing database with environment key: %v", err)
+	}
+	t.Setenv("ACCTS_MASTER_KEY", "")
+	if _, err := LoadExistingOrCreate(dir, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadExistingOrCreate(dir, true); err != nil {
+		t.Fatalf("existing database with key file: %v", err)
+	}
+}
+
+func TestLoadRejectsBroadKeyPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permissions required")
+	}
+	dir := t.TempDir()
+	t.Setenv("ACCTS_MASTER_KEY", "")
+	if _, err := LoadOrCreate(dir); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "master.key")
+	for _, mode := range []os.FileMode{0640, 0601, 0666} {
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadOrCreate(dir); err == nil || !strings.Contains(err.Error(), "permissions") {
+			t.Fatalf("expected permission error for mode %04o, got %v", mode, err)
+		}
+	}
+	if err := os.Chmod(path, 0400); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrCreate(dir); err != nil {
+		t.Fatalf("owner-readable key rejected: %v", err)
+	}
+}
+
+func TestKeyCheckTokenRoundtripAndMismatch(t *testing.T) {
+	v, err := New(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	check, err := v.KeyCheckToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := New(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reloaded.VerifyKeyCheckToken(check); err != nil {
+		t.Fatal(err)
+	}
+	other, err := New(bytes.Repeat([]byte{1}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.VerifyKeyCheckToken(check); !errors.Is(err, ErrMasterKeyMismatch) {
+		t.Fatalf("wrong key: %v", err)
+	}
+	// Even authenticated data under the same AAD must match the fixed payload.
+	bundle, err := v.Encrypt("key-check", TokenBundle{AccessToken: "at"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check[len(check)-1] ^= 1
+	for _, invalid := range [][]byte{nil, check[:1], check, bundle} {
+		if err := v.VerifyKeyCheckToken(invalid); !errors.Is(err, ErrMasterKeyMismatch) {
+			t.Fatalf("invalid check token: %v", err)
+		}
+	}
+}
+
+func TestFingerprintDeterministicAndKeyed(t *testing.T) {
+	key := make([]byte, 32)
+	v, err := New(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	same, err := New(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := v.Fingerprint("rt", "secret")
+	if digest, err := hex.DecodeString(fp); err != nil || len(digest) != 32 {
+		t.Fatal("expected a hex-encoded SHA-256 digest")
+	}
+	key[0]++
+	other, err := New(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp != same.Fingerprint("rt", "secret") || fp != v.Fingerprint("rt", "secret") {
+		t.Fatal("fingerprint must be stable and independent of the caller's key buffer")
+	}
+	if fp == other.Fingerprint("rt", "secret") || fp == v.Fingerprint("at", "secret") || fp == v.Fingerprint("rt", "other") {
+		t.Fatal("fingerprint must bind the key, purpose and secret")
+	}
+	if v.Fingerprint("rt", "") != "" {
+		t.Fatal("empty secret must not produce a fingerprint")
 	}
 }

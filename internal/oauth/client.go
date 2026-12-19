@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
@@ -49,6 +50,9 @@ type Client struct {
 	Originator     string
 	HTTPTransport  http.RoundTripper // optional override for tests
 	Now            func() time.Time
+
+	transportMu sync.Mutex
+	transports  map[string]*http.Transport
 }
 
 // NewClient constructs a Client using production Codex OAuth endpoints.
@@ -108,26 +112,9 @@ func (c *Client) applyHeaders(h http.Header) {
 }
 
 func (c *Client) httpClient(proxyURL string, timeout time.Duration) (*http.Client, error) {
-	if c.HTTPTransport != nil && strings.TrimSpace(proxyURL) == "" {
-		return &http.Client{
-			Transport: c.HTTPTransport,
-			Timeout:   timeout,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}, nil
-	}
-	tr := &http.Transport{
-		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
-		ForceAttemptHTTP2:   true,
-		TLSHandshakeTimeout: 10 * time.Second,
-	}
-	if p := strings.TrimSpace(proxyURL); p != "" {
-		u, err := url.Parse(p)
-		if err != nil || u.Scheme == "" || u.Host == "" {
-			return nil, fmt.Errorf("无效代理地址: %s", p)
-		}
-		tr.Proxy = http.ProxyURL(u)
+	tr, err := c.transport(strings.TrimSpace(proxyURL))
+	if err != nil {
+		return nil, err
 	}
 	return &http.Client{
 		Transport: tr,
@@ -138,12 +125,58 @@ func (c *Client) httpClient(proxyURL string, timeout time.Duration) (*http.Clien
 	}, nil
 }
 
+func (c *Client) transport(proxyURL string) (http.RoundTripper, error) {
+	if proxyURL == "" && c.HTTPTransport != nil {
+		return c.HTTPTransport, nil
+	}
+	c.transportMu.Lock()
+	defer c.transportMu.Unlock()
+	if tr := c.transports[proxyURL]; tr != nil {
+		return tr, nil
+	}
+	proxy, err := parseProxyURL(proxyURL)
+	if err != nil {
+		return nil, err
+	}
+	tr := &http.Transport{
+		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+		ForceAttemptHTTP2:   true,
+		TLSHandshakeTimeout: 10 * time.Second,
+		IdleConnTimeout:     90 * time.Second,
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 10,
+	}
+	if proxy != nil {
+		tr.Proxy = http.ProxyURL(proxy)
+	}
+	if c.transports == nil {
+		c.transports = make(map[string]*http.Transport)
+	}
+	c.transports[proxyURL] = tr
+	return tr, nil
+}
+
+// CloseIdleConnections releases cached connections without interrupting active requests.
+func (c *Client) CloseIdleConnections() {
+	c.transportMu.Lock()
+	transports := c.transports
+	c.transports = nil
+	c.transportMu.Unlock()
+	for _, tr := range transports {
+		tr.CloseIdleConnections()
+	}
+	if tr, ok := c.HTTPTransport.(interface{ CloseIdleConnections() }); ok {
+		tr.CloseIdleConnections()
+	}
+}
+
 // AuthResult contains the tokens and decoded user identity returned from OAuth exchange/refresh.
 type AuthResult struct {
 	Bundle      vault.TokenBundle
 	UserInfo    UserInfo
 	ATExpiresAt int64
 	ExpiresIn   int64
+	RotatedRT   bool // Upstream supplied a new, non-empty refresh token.
 }
 
 type tokenResponse struct {
@@ -180,14 +213,14 @@ func (c *Client) StartDeviceAuth(ctx context.Context, proxyURL string) (*DeviceA
 	body, _ := json.Marshal(map[string]string{"client_id": c.clientID()})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.authBase()+"/api/accounts/deviceauth/usercode", bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, errors.New("无法创建设备码请求")
 	}
 	c.applyHeaders(req.Header)
 	req.Header.Set("Content-Type", "application/json")
 
 	res, err := hc.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("请求设备码失败: %w", err)
+		return nil, requestError("请求设备码失败", err)
 	}
 	defer res.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
@@ -195,7 +228,7 @@ func (c *Client) StartDeviceAuth(ctx context.Context, proxyURL string) (*DeviceA
 		return nil, errors.New("上游当前未开放设备码登录，请改用 1455 回调或导入 auth.json")
 	}
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("上游拒绝设备码请求 (%d): %s", res.StatusCode, extractOAuthError(raw))
+		return nil, fmt.Errorf("上游拒绝设备码请求 (%d)", res.StatusCode)
 	}
 
 	var parsed struct {
@@ -205,7 +238,7 @@ func (c *Client) StartDeviceAuth(ctx context.Context, proxyURL string) (*DeviceA
 		Interval     any    `json:"interval"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("解析设备码响应失败: %w", err)
+		return nil, errors.New("解析设备码响应失败")
 	}
 	userCode := firstNonEmpty(parsed.UserCode, parsed.UserCodeAlt)
 	if parsed.DeviceAuthID == "" || userCode == "" {
@@ -243,14 +276,14 @@ func (c *Client) PollDeviceAuthOnce(ctx context.Context, deviceAuthID, userCode,
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.authBase()+"/api/accounts/deviceauth/token", bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, errors.New("无法创建设备码轮询请求")
 	}
 	c.applyHeaders(req.Header)
 	req.Header.Set("Content-Type", "application/json")
 
 	res, err := hc.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, requestError("设备码轮询失败", err)
 	}
 	defer res.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
@@ -258,7 +291,7 @@ func (c *Client) PollDeviceAuthOnce(ctx context.Context, deviceAuthID, userCode,
 		return &DevicePollResult{Pending: true}, nil
 	}
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("设备码授权被拒绝 (%d): %s", res.StatusCode, extractOAuthError(raw))
+		return nil, fmt.Errorf("设备码授权被拒绝 (%d)", res.StatusCode)
 	}
 	var ok struct {
 		Code     string `json:"authorization_code"`
@@ -324,34 +357,25 @@ func (c *Client) StartPKCE() (*PKCEChallenge, error) {
 	}, nil
 }
 
-// ParseCallbackInput extracts code and optional state from a pasted localhost:1455 callback URL or bare code.
+// ParseCallbackInput requires the complete loopback callback with one code and one state.
 func ParseCallbackInput(input string) (code, state string, err error) {
-	s := strings.TrimSpace(input)
-	if s == "" {
-		return "", "", errors.New("请粘贴完整的回调地址或授权码")
+	u, err := url.Parse(strings.TrimSpace(input))
+	if err != nil || u.Scheme != "http" || u.User != nil || u.Fragment != "" ||
+		(u.Host != "localhost:1455" && u.Host != "127.0.0.1:1455") || u.EscapedPath() != "/auth/callback" {
+		return "", "", errors.New("请粘贴完整的本机 1455 授权回调地址")
 	}
-	if strings.Contains(s, "://") || strings.Contains(s, "?") || strings.Contains(s, "code=") {
-		qStr := s
-		if u, parseErr := url.Parse(s); parseErr == nil && u.RawQuery != "" {
-			qStr = u.RawQuery
-		} else if idx := strings.IndexByte(s, '?'); idx >= 0 {
-			qStr = s[idx+1:]
-		}
-		q, parseErr := url.ParseQuery(qStr)
-		if parseErr != nil {
-			return "", "", errors.New("无法解析回调 URL 参数")
-		}
-		if errDesc := firstNonEmpty(q.Get("error_description"), q.Get("error")); errDesc != "" {
-			return "", "", fmt.Errorf("授权回调包含错误: %s", errDesc)
-		}
-		code = strings.TrimSpace(q.Get("code"))
-		state = strings.TrimSpace(q.Get("state"))
-		if code == "" {
-			return "", "", errors.New("回调 URL 中缺少 code 参数")
-		}
-		return code, state, nil
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return "", "", errors.New("无法解析回调 URL 参数")
 	}
-	return s, "", nil
+	if q.Has("error") || q.Has("error_description") {
+		return "", "", errors.New("授权回调包含错误，请重新授权")
+	}
+	if len(q["code"]) != 1 || len(q["state"]) != 1 ||
+		strings.TrimSpace(q.Get("code")) == "" || strings.TrimSpace(q.Get("state")) == "" {
+		return "", "", errors.New("回调 URL 必须包含唯一且非空的 code 和 state 参数")
+	}
+	return q.Get("code"), q.Get("state"), nil
 }
 
 // ExchangeAuthCode exchanges an authorization code + PKCE verifier at /oauth/token.
@@ -391,34 +415,31 @@ func (c *Client) postTokenForm(ctx context.Context, form url.Values, prevRT, pro
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.authBase()+"/oauth/token", strings.NewReader(form.Encode()))
 	if err != nil {
-		return nil, err
+		return nil, errors.New("无法创建令牌请求")
 	}
 	c.applyHeaders(req.Header)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	res, err := hc.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("请求 /oauth/token 失败: %w", err)
+		return nil, requestError("请求 /oauth/token 失败", err)
 	}
 	defer res.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if res.StatusCode != http.StatusOK {
-		errMsg := extractOAuthError(raw)
-		if isTerminalOAuthError(res.StatusCode, errMsg) {
-			return nil, fmt.Errorf("%w (%d): %s", ErrTerminalAuth, res.StatusCode, errMsg)
-		}
-		return nil, fmt.Errorf("上游令牌接口临时异常 (%d): %s", res.StatusCode, errMsg)
+		return nil, oauthResponseError("上游令牌请求失败", res.StatusCode, raw)
 	}
 
 	var tr tokenResponse
 	if err := json.Unmarshal(raw, &tr); err != nil {
-		return nil, fmt.Errorf("解析令牌响应失败: %w", err)
+		return nil, errors.New("解析令牌响应失败")
 	}
 	if tr.AccessToken == "" {
 		return nil, errors.New("上游未返回 access_token")
 	}
-	rt := tr.RefreshToken
-	if rt == "" && prevRT != "" {
+	rt := strings.TrimSpace(tr.RefreshToken)
+	rotated := rt != "" && rt != strings.TrimSpace(prevRT)
+	if !rotated {
 		rt = prevRT
 	}
 	ui := ExtractUserInfo(tr.IDToken, tr.AccessToken)
@@ -435,10 +456,11 @@ func (c *Client) postTokenForm(ctx context.Context, form url.Values, prevRT, pro
 		UserInfo:    ui,
 		ATExpiresAt: atExp,
 		ExpiresIn:   tr.ExpiresIn,
+		RotatedRT:   rotated,
 	}, nil
 }
 
-// Revoke performs a best-effort OAuth token revocation against /oauth/revoke.
+// Revoke requires a 2xx response when revoking a usable refresh token.
 func (c *Client) Revoke(ctx context.Context, refreshToken, proxyURL string) error {
 	if strings.TrimSpace(refreshToken) == "" || refreshToken == vault.PlaceholderRefreshToken {
 		return nil
@@ -452,18 +474,18 @@ func (c *Client) Revoke(ctx context.Context, refreshToken, proxyURL string) erro
 	form.Set("token", refreshToken)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.authBase()+"/oauth/revoke", strings.NewReader(form.Encode()))
 	if err != nil {
-		return err
+		return errors.New("无法创建令牌撤销请求")
 	}
 	c.applyHeaders(req.Header)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	res, err := hc.Do(req)
 	if err != nil {
-		return err
+		return requestError("请求 /oauth/revoke 失败", err)
 	}
 	defer res.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
-	if res.StatusCode >= 500 {
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return fmt.Errorf("revoke failed with status %d", res.StatusCode)
 	}
 	return nil
@@ -481,7 +503,7 @@ func (c *Client) FetchUsage(ctx context.Context, accessToken, chatgptAccountID, 
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.chatgptBase()+"/backend-api/wham/usage", nil)
 	if err != nil {
-		return snap, err
+		return snap, errors.New("无法创建额度查询请求")
 	}
 	c.applyHeaders(req.Header)
 	req.Header.Set("Authorization", "Bearer "+accessToken)
@@ -491,15 +513,12 @@ func (c *Client) FetchUsage(ctx context.Context, accessToken, chatgptAccountID, 
 
 	res, err := hc.Do(req)
 	if err != nil {
-		return snap, fmt.Errorf("请求额度接口失败: %w", err)
+		return snap, requestError("请求额度接口失败", err)
 	}
 	defer res.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
-		return snap, fmt.Errorf("%w (%d): %s", ErrTerminalAuth, res.StatusCode, extractOAuthError(raw))
-	}
 	if res.StatusCode != http.StatusOK {
-		return snap, fmt.Errorf("额度查询失败 (%d): %s", res.StatusCode, extractOAuthError(raw))
+		return snap, oauthResponseError("额度查询失败", res.StatusCode, raw)
 	}
 
 	type window struct {
@@ -522,7 +541,7 @@ func (c *Client) FetchUsage(ctx context.Context, accessToken, chatgptAccountID, 
 		} `json:"credits"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		return snap, fmt.Errorf("解析额度响应失败: %w", err)
+		return snap, errors.New("解析额度响应失败")
 	}
 
 	now := c.now().Unix()
@@ -561,74 +580,4 @@ func (c *Client) FetchUsage(ctx context.Context, accessToken, chatgptAccountID, 
 		}
 	}
 	return snap, nil
-}
-
-func extractOAuthError(raw []byte) string {
-	var parsed struct {
-		Error            any    `json:"error"`
-		ErrorDescription string `json:"error_description"`
-		Detail           string `json:"detail"`
-		Message          string `json:"message"`
-	}
-	if json.Unmarshal(raw, &parsed) == nil {
-		var code string
-		switch e := parsed.Error.(type) {
-		case string:
-			code = e
-		case map[string]any:
-			if m, ok := e["code"].(string); ok && m != "" {
-				code = m
-			}
-			if m, ok := e["message"].(string); ok && m != "" {
-				if code != "" {
-					code += ": " + m
-				} else {
-					code = m
-				}
-			}
-		}
-		parts := []string{}
-		if code != "" {
-			parts = append(parts, code)
-		}
-		if parsed.ErrorDescription != "" {
-			parts = append(parts, parsed.ErrorDescription)
-		}
-		if parsed.Detail != "" {
-			parts = append(parts, parsed.Detail)
-		}
-		if parsed.Message != "" {
-			parts = append(parts, parsed.Message)
-		}
-		if len(parts) > 0 {
-			return strings.Join(parts, " - ")
-		}
-	}
-	s := strings.TrimSpace(string(raw))
-	if len(s) > 200 {
-		s = s[:200]
-	}
-	if s == "" {
-		return "empty upstream error"
-	}
-	return s
-}
-
-func isTerminalOAuthError(status int, errText string) bool {
-	low := strings.ToLower(errText)
-	for _, needle := range []string{
-		"invalid_grant",
-		"refresh_token_reused",
-		"token_revoked",
-		"revoked",
-		"invalid_token",
-		"account_suspended",
-		"account_deactivated",
-		"invalid_client",
-	} {
-		if strings.Contains(low, needle) {
-			return true
-		}
-	}
-	return status == http.StatusUnauthorized
 }
