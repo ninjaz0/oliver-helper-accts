@@ -218,3 +218,35 @@ func TestFingerprintDeterministicAndKeyed(t *testing.T) {
 		t.Fatal("empty secret must not produce a fingerprint")
 	}
 }
+
+func TestTokenBundleRedactionAndKeyDecoding(t *testing.T) {
+	b := TokenBundle{AccessToken: "at-secret", RefreshToken: "rt-secret", IDToken: "id-secret"}
+	if got := b.LogValue().String(); strings.Contains(got, "secret") {
+		t.Fatalf("LogValue leaked secret: %q", got)
+	}
+	if !b.HasRefreshToken() {
+		t.Fatal("expected HasRefreshToken true for real RT")
+	}
+	for _, rt := range []string{"", "   ", PlaceholderRefreshToken} {
+		if (TokenBundle{RefreshToken: rt}).HasRefreshToken() {
+			t.Fatalf("expected HasRefreshToken false for %q", rt)
+		}
+	}
+
+	rawKey := bytes.Repeat([]byte{0x2a}, 32)
+	for _, encoded := range []string{
+		hex.EncodeToString(rawKey),
+		"KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=",
+		"KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio",
+	} {
+		got, err := decodeKey(encoded)
+		if err != nil || !bytes.Equal(got, rawKey) {
+			t.Fatalf("decodeKey failed for %q: err=%v", encoded, err)
+		}
+	}
+	for _, bad := range []string{"", "not-a-key", hex.EncodeToString(rawKey[:16])} {
+		if _, err := decodeKey(bad); err == nil {
+			t.Fatalf("expected decodeKey to reject %q", bad)
+		}
+	}
+}
