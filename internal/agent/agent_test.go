@@ -757,8 +757,14 @@ func TestModeASelfHealRequiresMarker(t *testing.T) {
 	}
 	eventually(t, func() bool {
 		live, _, err := g.d.Writer.ReadPrimaryAuth()
-		return err == nil && live.Tokens.RefreshToken == vault.PlaceholderRefreshToken
+		if err != nil || live.Tokens.RefreshToken != vault.PlaceholderRefreshToken {
+			return false
+		}
+		m, err := g.d.Writer.ReadPrimaryMarker()
+		return err == nil && m.Phase == "managed"
 	})
+	// Wait for the actor op that wrote auth.json and the managed marker to return.
+	_ = g.d.CurrentState()
 	for _, path := range []string{filepath.Join(g.home, ".accts-managed.json"), g.auth} {
 		if err := os.Remove(path); err != nil {
 			t.Fatal(err)
