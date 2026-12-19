@@ -131,3 +131,41 @@ func TestHubManagedCloseReplacementQueueFullAndCloseAll(t *testing.T) {
 		t.Fatal("expected all devices offline after CloseAll")
 	}
 }
+
+func TestBuildGrantStateAndDisconnectFallback(t *testing.T) {
+	acc := store.Account{
+		ID:               "acc_9",
+		Email:            "lease@example.com",
+		PlanType:         "pro",
+		ChatGPTAccountID: "cg-9",
+		ChatGPTUserID:    "usr-9",
+		Generation:       7,
+		ATExpiresAt:      1766150000,
+	}
+	g := store.Grant{
+		ID:       "grt_9",
+		DeviceID: "dev_9",
+		Kind:     store.GrantLease,
+		Status:   store.GrantStatusActive,
+		EndsAt:   1766200000,
+	}
+	gs := BuildGrantState(g, acc, true)
+	if gs.Type != "grant_state" || gs.GrantID != "grt_9" || gs.Generation != 7 || !gs.RequestUpload ||
+		gs.ChatGPTAccountID != "cg-9" || gs.ChatGPTUserID != "usr-9" || gs.RefreshToken != "" || gs.AccessToken != "" {
+		t.Fatalf("unexpected BuildGrantState payload: %+v", gs)
+	}
+
+	// Legacy Register (nil closeCh) still delivers finalMsg and invokes closeFn on Disconnect.
+	h := New()
+	send := make(chan ServerMessage, 2)
+	var closed atomic.Bool
+	h.Register("dev_legacy", send, func() { closed.Store(true) })
+	h.Disconnect("dev_legacy", &ServerMessage{Type: "revoked", Reason: "bye"})
+	if !closed.Load() {
+		t.Fatal("expected legacy closeFn to be called")
+	}
+	msg := <-send
+	if msg.Type != "revoked" || msg.Reason != "bye" {
+		t.Fatalf("expected revoked message on fallback send channel, got %+v", msg)
+	}
+}
