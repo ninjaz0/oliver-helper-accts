@@ -366,3 +366,33 @@
   - 本租户所有设备（含在线状态、检测到的 Codex CLI / 新版 ChatGPT 桌面端版本、当前绑定的授权）
   - 生成一次性设备注册码 + 一键复制跨平台 Agent 注册/启动命令（macOS / Linux / Windows）
   - 快捷分配授权 / 发起归还 / 吊销设备 / 查看本租户操作日志
+
+---
+
+## 8. Agent mTLS 网关接口协议 (v1.1 加固版)
+
+所有 Agent 端点仅部署在独立的 TLS 1.3 mTLS 监听端口（`ClientAuth: RequireAnyClientCert`），应用层按客户端证书 SHA-256 指纹核对设备身份与永久吊销表。
+
+### HTTP 端点
+- **`POST /agent/v1/register`**：使用一次性注册码绑定设备 Ed25519 证书指纹（已被吊销的证书指纹永久禁止重新注册）。
+- **`GET /agent/v1/state`**：核对设备状态与当前活跃授权（401 表示确认吊销/未注册，403 表示证书无效或过期）。
+- **`POST /agent/v1/lease/return/upload`**（两阶段归还 · 阶段 1）：
+  - 请求：`{"grantId":"...","accountId":"...","generation":5,"accessToken":"...","refreshToken":"...","idToken":"...","chatgptAccountId":"...","atExpiresAt":"..."}`
+  - 行为：严格校验 `grantId`、`accountId`、`deviceId`、JWT `chatgpt_account_id`/`chatgpt_user_id`；将最新 RT 持久化入库并将 grant 维持在 `returning`（**不释放 `refresh_owner`**）。响应 `200`：`{"ok":true,"generation":5}`。
+- **`POST /agent/v1/lease/return/confirm`**（两阶段归还 · 阶段 2）：
+  - 请求：`{"grantId":"...","accountId":"...","generation":5,"wiped":true,"restoredBackup":true}`
+  - 行为：仅当 `wiped == true` 且阶段 1 凭据已安全入库时，才将 `refresh_owner` 收回 `server` 并把账号恢复为 `idle`（Mode A 共享授权调用此接口则直接撤销授权）。响应 `200`：`{"ok":true,"status":"returned"}`。
+- **`POST /agent/v1/cert/renew`**（证书到期前续期）：
+  - 请求：`{"newCertPem":"-----BEGIN CERTIFICATE-----..."}`
+  - 行为：使用当前仍有效的旧 mTLS 证书完成鉴权后，将设备指纹原子切换为新证书指纹，并将旧指纹加入已替换/吊销记录。响应 `200`：`{"ok":true,"fingerprint":"..."}`。
+
+### WebSocket 双向流 (`GET /agent/v1/stream`)
+- **自定义关闭码**：
+  - `4001` (`CloseCodeDeviceRevoked`)：设备在数据库确认已吊销（仅 `ErrNotFound`）。
+  - `4002` (`CloseCodeCertExpired`)：客户端证书过期，Agent 不执行本地清除。
+  - `4003` (`CloseCodeReplaced`)：同设备建立新连接取代旧连接。
+  - `4004` (`CloseCodeServerClosing`)：服务端优雅停机。
+- **重连防回滚**：
+  - Mode B 仅在首次送达（`last_ack_generation == 0`）推送 `token_push`；后续重连推送 `grant_state`（含 `generation`、`status`、`chatgptAccountId`），避免旧备份覆盖本地更新一代 RT。
+  - 服务端成功落盘 `rt_upload` 后返回 `upload_ack`（`ok: true`）；Agent 收到确认后才清空持久化待上传队列。
+  - 服务端发起 `lease_return` 后，Agent 先发 `return_upload` 等服务端返回 `return_uploaded` (`ok: true`)，本地幂等清理成功后再发 `return_ack` (`wiped: true`) 完成刷新权交回。
