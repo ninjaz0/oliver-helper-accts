@@ -1,67 +1,49 @@
-# Oliver ACCTS — ChatGPT / Codex 登录态分发系统架构设计 (v1.0)
+# Oliver ACCTS — ChatGPT / Codex 登录态分发系统架构设计 (v1.1 加固版)
 
 ## 1. 核心不变量与模式定义
 
-**最高不变量（Single Refresh Owner）**：每个托管账号在任意时刻只能有一个「刷新权持有者」（`refresh_owner`）：
+**最高不变量（Single Refresh Owner）**：每个托管账号（按真实 RT HMAC 指纹与上游账号身份去重）在任意时刻只能有一个「刷新权持有者」（`refresh_owner`）：
 - `server`：账号处于 `idle` 或 `shared`（模式 A）时，仅服务端持有并使用真实 `refresh_token`，定时提前续签。
-- `device:<device_id>`：账号处于 `leased`（模式 B）时，服务端先强制刷新一代新 token 后将完整 token 下发给唯一租约设备，随后服务端彻底停止刷新该账号；设备原生运行 Codex 自主轮换，Agent 监听落盘变化并附带单调递增的 `generation` 回传服务端备份。
+- `device:<device_id>`：账号处于 `leased`（模式 B）时，服务端先在账号锁内强制刷新出**确认已轮换的新一代 RT** 并先落盘入库（确保后续移交失败绝不丢 RT），再将完整 token 下发给唯一租约设备的**单个权威 `CODEX_HOME`**，随后服务端停止刷新该账号；设备原生运行 Codex 自主轮换，Agent 监听落盘变化并附带单调递增的 `generation` 实时回传服务端备份。
+- `none`：账号处于 `lease_lost` 隔离态，调度器禁止触碰旧 RT，必须由管理员重新登录。
 
-**模式互斥**：单个账号同一时刻只能处于 `idle`、`shared`（模式 A）、`leased`（模式 B）、`needs_relogin`、`lease_lost` 之一。A 模式与 B 模式在同一账号上严格互斥。
-
-```text
-               导入 / 设备码 / 1455 PKCE 登录
-                             │
-                             ▼
-     ┌───────────────────► IDLE (refresh_owner = server)
-     │                      │   │
-     │   关闭/全部到期       │   │ 发放 A 模式授权 (share)
-     │◄─────────────────────┼───┤──────────────────────► SHARED (N 台设备, 仅下发 AT + 占位 RT)
-     │                      │
-     │   归还确认/收回成功   │ 发放 B 模式独占租约 (lease: 先强刷一代, 转交 RT)
-     │◄─────────────────────┴──────────────────────────► LEASED (1 台设备, refresh_owner = device:<id>)
-     │                                                      │
-     │   上游 invalid_grant / reused / revoked              │ 设备失联超时 / 异常中断
-     │                      ▼                               ▼
-     ├────────────── NEEDS_RELOGIN                      LEASE_LOST
-     │                      │                               │
-     └──────────────────────┴─── 管理员重新登录 + 吊销旧 RT ──┘
-```
+**模式互斥**：单个账号同一时刻只能处于 `idle`、`shared`（模式 A）、`leased`（模式 B）、`needs_relogin`、`lease_lost` 之一。A 模式与 B 模式在同一账号上严格互斥；同一台设备同一时刻最多持有 1 个活跃/归还中授权（数据库层部分唯一索引保证）。
 
 ## 2. 模式 A：共享下发 Access Token (`share`)
 
-1. **服务端集中刷新**：调度器定期检查 `refresh_owner = 'server'` 且 `mode IN ('idle','shared')` 的账号；当 AT 剩余有效期低于 `max(1h, TTL/3)`（可通过配置调整）时，获取账号互斥锁，通过账号绑定的固定出口代理执行刷新，并以 SQLite 事务 CAS（校验 `generation` 与 `refresh_owner`）写回加密保险库，递增 `generation`。
-2. **实时推送**：刷新成功后，推送网关通过 WebSocket 将新 `access_token`、`id_token`、`account_id` 推送至该账号所有在线的 A 模式授权设备；离线设备上线重连后立即补发最新一代。
-3. **占位 RT 防误消耗**：下发给 A 模式设备的 `auth.json` 中 `refresh_token` 固定为占位值（`accts_managed_at_only_do_not_refresh`），绝不下发真实 RT。即使设备偶发断网导致 Codex 尝试刷新，也只会触发客户端报错而不会消耗服务端真实 RT。
-4. **客户端兜底**：Agent 每 30 秒检查本地 AT 剩余有效期，若不足 30 分钟则主动向服务端发起 `pull_request`。
-5. **撤销**：服务端停止推送并发送 `wipe` 指令，Agent 删除托管的 `auth.json` 并恢复用户原有备份。（已签发 AT 在自然过期前无法从上游单点作废；若需紧急止损，管理员可对该账号执行重新登录并吊销旧 RT。）
+1. **服务端集中刷新**：调度器（刷新、过期、额度三个独立 goroutine）定期检查 `refresh_owner = 'server'` 且 `mode IN ('idle','shared')` 的账号；AT 剩余有效期低于 `max(1h, TTL/3)`（`at_expires_at = 0` 时按最小间隔限频）时，在账号锁内通过 `context.WithoutCancel` + 独立超时执行刷新，以 SQLite 事务 CAS（校验 `generation` 与 `refresh_owner`）写回加密保险库，递增 `generation`。
+2. **实时推送与有效期校验**：推送前实时校验授权未过期且租户处于 `active` 且未到期；推送给 A 模式设备的 `refresh_token` 强制为占位值（`accts_managed_at_only_do_not_refresh`）。
+3. **客户端兜底**：Agent 每 30 秒检查本地 AT 剩余有效期，若不足 30 分钟则向服务端发起 `pull_request`（服务端按账号退避策略合并刷新）。
+4. **撤销与换号**：`RotateShareGrant` 在单事务内先校验 `kind == 'share'` 与同池/租户池目标账号，再原子切换并严格保留原 `ends_at`（绝不延长过期时间）。撤销时发送带 `grantId` 的 `wipe`；Agent 仅在 marker 有效且 `grantId` 与内容归属匹配时清理并恢复个人备份。
 
-## 3. 模式 B：独占租约 (`lease`)
+## 3. 模式 B：独占租约 (`lease`) 与可靠交接协议
 
-1. **发放前置**：账号必须处于 `idle` 且设备无其他冲突活跃授权。
-2. **先刷后交**：服务端先执行一次强制刷新（拿到全新一代 RT/AT，确保旧端失效），再将 `refresh_owner` 设为 `device:<id>`、状态切换为 `leased`、递增 `generation`，通过 mTLS WebSocket 下发完整 token（含真实 RT）。此后服务端停止一切自动刷新。
-3. **轮换监听与代际回传**：租约设备上 Codex CLI / IDE / 桌面端原生运行并自行刷新 `auth.json`。Agent 持续监听文件变化，一旦检测到 `refresh_token` 更新，立即递增 `generation` 并通过 `rt_upload` 回传服务端。服务端校验 `refresh_owner == device:<id>` 且 `generation > 当前值` 后加密入库备份（仅备份，不使用）。
-4. **正常归还 / 到期收回**：
-   - 租约到期、管理员点击收回或用户在设备端执行归还时，服务端将 grant 标记为 `returning` 并向设备推送 `lease_return`。
-   - Agent 读取一次最新的 `auth.json`（捕获最后一刻的 RT 轮换），清空托管文件并恢复用户原始备份，向服务端发送 `return_ack`（附带最新 token 与 `generation`）。
-   - 服务端在事务中核验并落盘最新 token，将 `refresh_owner` 收回为 `server`，账号恢复为 `idle`。
-5. **异常与失联 (`lease_lost`)**：
-   - 租约期间若设备超过阈值未心跳（默认 2 小时，可配置），或管理员判定需强制止损，账号标记为 `lease_lost`。
-   - 管理员通过设备码 / 1455 回调 / 导入重新登录该账号，系统自动尝试调用 `/oauth/revoke` 吊销旧 RT，重置代际链并回到 `idle`。
+1. **先刷后落库再移交**：
+   - 账号锁内先在事务中校验租户/池/设备/配额，调用上游刷新并强制要求 `RotatedRT == true`（上游未返回新 RT 拒绝移交）。
+   - 刷新成功后**立即以 `CommitServerRefresh` CAS 持久化新 RT**，再用第二个事务以新 `generation` CAS 将 `refresh_owner` 转移为 `device:<id>` 并创建租约。即使第二步因设备被并发占用或吊销失败，新 RT 仍安全留在服务端保险库中。
+2. **重连防回滚协议**：
+   - 服务端仅在首次送达（`last_ack_generation == 0`）时发送 `token_push`。
+   - 后续重连发送非破坏性 `grant_state`（含服务端 `generation`）。Agent 收到 `token_push` 时若 `msg.Generation <= localState.Generation` 或本地 RT 哈希已变化则拒绝覆盖，转而主动触发 `rt_upload`。
+   - 服务端在事务落盘 `rt_upload`（严格校验 `grantId`、`accountId`、`deviceId`、JWT `chatgpt_account_id`/`chatgpt_user_id` 与代际单调性）后返回 `upload_ack`，Agent 收到确认后才清除本地加密持久化的待上传状态。
+   - Agent 顶层常驻 watcher 跨断线持续运行，且 Mode B 仅写入单个权威 `CODEX_HOME`。
+3. **两阶段可靠归还协议**：
+   - **阶段 1（上传最终凭据）**：设备冻结托管态，核对本地 `auth.json` 仍属于目标托管账号，将最新 RT 上传至服务端（WS `return_upload` 或 HTTP `POST /agent/v1/lease/return/upload`）。服务端核验身份与代际后加密持久化最终凭据并把 grant 保持在 `returning`（**此时不恢复 `refresh_owner = 'server'`**），返回 `return_uploaded` / HTTP `200`。
+   - **阶段 2（清理并移交刷新权）**：设备仅在收到阶段 1 确认后执行幂等 `WipeAndRestoreForGrant`；**确认本地清理成功后**发送 `return_ack`（`wiped: true`）或 HTTP `POST /agent/v1/lease/return/confirm`。服务端核验 `wiped == true` 且已有有效最新凭据后，才将 `refresh_owner` 收回 `server` 并恢复 `idle`。
+   - 若设备离线超时：对从未送达（`last_ack_generation == 0`）的租约可直接安全收回 `server`；已送达且超时的租约标记 `lease_lost` 等待管理员重登。
 
-## 4. 模块与目录结构
+## 4. 客户端 Agent 个人凭据保护与崩溃安全
 
-- `internal/vault`：AES-256-GCM 凭据保险库（AAD 绑定 `account_id`，独立主密钥文件 `0600`，敏感字段脱敏）。
-- `internal/oauth`：Codex OAuth2 客户端（Device Code、PKCE S256 1455 回调、`auth.json`/sub2api 导入、Token 刷新与错误分类、`/oauth/revoke`、JWT claims 解码、`/backend-api/wham/usage` 额度探测、账号独立出口代理）。
-- `internal/store`：SQLite WAL 持久化层（租户、账号池、账号、设备、一次性注册码、授权/租约、Token 生命周期事件、审计日志、会话）。
-- `internal/scheduler`：后台定时刷新调度器（每账号锁 + CAS + 退避）、租约到期与失联监控、额度轮询器。
-- `internal/hub`：设备 WebSocket 双向长连接管理器（推送、回执、RT 回传、主动拉取）。
-- `internal/server`：Control Plane REST API（管理端 + 客户门户）、mTLS Agent Gateway、内嵌静态前端资源。
-- `internal/agent`：跨平台常驻 Agent（Ed25519 mTLS 证书注册、WebSocket 断线重连、多 `CODEX_HOME` 原子写入、`config.toml` 强制 `cli_auth_credentials_store = "file"`、原生登录暂存与恢复、Mode B 文件监听、Desktop App/CLI 环境探测）。
-- `cmd/accts-server` & `cmd/accts-agent`：服务端与客户端可执行入口。
-- `web/`：零构建原生 ES Modules 管理控制台（`/`）与客户门户（`/portal/`）。
+- **崩溃安全暂存**：`auth.json.bak` 一经创建永不覆写；读取原个人文件遇非 `ErrNotExist` 错误立即中止接管；先写 `Phase: "preparing"` marker 再改 `config.toml` 与写 `auth.json`，写完后再置 `Phase: "managed"` 并记录 `AuthSHA256`、`ChatGPTAccountID`。
+- **幂等安全清理**：无有效 `oliver-accts` marker 严禁删除任何文件；`grantId` 不匹配直接跳过；若磁盘文件已被用户手动换为个人账号，严禁删除。恢复个人备份后再删 `.bak` 与 marker；原本无 `config.toml` 时若未被用户改写则清除残留。
+- **自定义 WebSocket 关闭码**：
+  - `4001` (`CloseCodeDeviceRevoked`)：仅数据库确认 `ErrNotFound` 永久吊销时关闭；Agent 经 `GET /agent/v1/state` 返回 401 二次确认后才清理托管文件。
+  - `4002` (`CloseCodeCertExpired`)：证书到期，不触发 wipe，提示或执行证书续期（`POST /agent/v1/cert/renew`）。
+  - `4003` (`CloseCodeReplaced`)：被同设备新连接取代。
+  - `4004` (`CloseCodeServerClosing`)：服务端优雅关停。
 
-## 5. 安全设计
+## 5. 安全与多租户隔离
 
-- **传输安全**：远程生产环境要求 TLS 1.3；Agent 通道独立端口，开启 `RequireAnyClientCert` 并在注册时将设备 Ed25519 证书 SHA-256 指纹固定到数据库；吊销设备立即断开 WebSocket 连接并拒绝后续握手。
-- **存储安全**：数据目录强制 `0700`，密钥/证书/凭据文件强制 `0600`；数据库仅存 AES-256-GCM 密文；日志、API 快照、错误响应均严禁包含任何明文 token。
-- **Web 安全**：HttpOnly + SameSite=Strict Cookie，严格 CSP（无内联脚本与外部 CDN），管理端与客户门户接口严格按角色与 `tenant_id` 隔离。
+- **Vault 启动自检**：数据库 `meta` 表存储 `vault_key_check`；已有 `accts.db` 时严禁静默生成新 `master.key`，启动校验主密钥不匹配立即失败退出。
+- **永久吊销证书**：`revoked_certs` 表永久记录已吊销设备证书指纹，禁止复用同一密钥对重新登记。
+- **租户生命周期与脱敏**：`LookupSession` 实时校验租户 `status == 'active'` 与 `expires_at`，引入 `key_version` 消除 `RotateTenantKey` 并发窗口；租户快照严格白名单过滤，隐藏跨租户池 ID、外部设备 ID 与代理认证信息；错误文本与日志统一经 `oauth.SanitizeError` 脱敏并按 UTF-8 rune 截断。
+- **传输强制安全**：生产环境 Control Plane 显式启用 TLS 1.3；Agent 默认仅允许 `https://` / `wss://`。

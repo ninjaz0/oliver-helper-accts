@@ -4,36 +4,53 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/coder/websocket"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
+// Application-level WebSocket close codes so the Agent distinguishes confirmed
+// permanent revocation from certificate expiry, connection replacement, or
+// transient network/database errors.
+const (
+	CloseCodeDeviceRevoked websocket.StatusCode = 4001
+	CloseCodeCertExpired   websocket.StatusCode = 4002
+	CloseCodeReplaced      websocket.StatusCode = 4003
+	CloseCodeServerClosing websocket.StatusCode = 4004
+)
+
 // ServerMessage is sent from the Control Plane to a connected Agent over WebSocket.
 type ServerMessage struct {
-	Type             string `json:"type"` // welcome | token_push | wipe | lease_return | revoked | ping
+	Type             string `json:"type"` // welcome | token_push | grant_state | upload_ack | return_uploaded | wipe | lease_return | revoked | ping
 	ServerTime       string `json:"serverTime,omitempty"`
 	DeviceID         string `json:"deviceId,omitempty"`
 	TenantID         string `json:"tenantId,omitempty"`
 	GrantID          string `json:"grantId,omitempty"`
 	AccountID        string `json:"accountId,omitempty"`
-	Mode             string `json:"mode,omitempty"` // share | lease
+	Mode             string `json:"mode,omitempty"`   // share | lease
+	Status           string `json:"status,omitempty"` // active | returning | revoked | expired
 	Generation       int64  `json:"generation,omitempty"`
 	Email            string `json:"email,omitempty"`
 	PlanType         string `json:"planType,omitempty"`
 	ChatGPTAccountID string `json:"chatgptAccountId,omitempty"`
+	ChatGPTUserID    string `json:"chatgptUserId,omitempty"`
 	IDToken          string `json:"idToken,omitempty"`
 	AccessToken      string `json:"accessToken,omitempty"`
 	RefreshToken     string `json:"refreshToken,omitempty"`
 	ATExpiresAt      string `json:"atExpiresAt,omitempty"`
 	EndsAt           string `json:"endsAt,omitempty"`
 	Reason           string `json:"reason,omitempty"`
+	OK               bool   `json:"ok,omitempty"`
+	Error            string `json:"error,omitempty"`
+	RequestUpload    bool   `json:"requestUpload,omitempty"`
 }
 
 // AgentMessage is sent from a connected Agent to the Control Plane over WebSocket.
 type AgentMessage struct {
-	Type             string         `json:"type"` // heartbeat | ack | pull_request | rt_upload | return_ack | wipe_ack
+	Type             string         `json:"type"` // heartbeat | ack | pull_request | rt_upload | return_upload | return_ack | wipe_ack
 	GrantID          string         `json:"grantId,omitempty"`
 	AccountID        string         `json:"accountId,omitempty"`
+	Mode             string         `json:"mode,omitempty"`
 	Generation       int64          `json:"generation,omitempty"`
 	OK               bool           `json:"ok,omitempty"`
 	Reason           string         `json:"reason,omitempty"`
@@ -42,10 +59,20 @@ type AgentMessage struct {
 	RefreshToken     string         `json:"refreshToken,omitempty"`
 	IDToken          string         `json:"idToken,omitempty"`
 	ChatGPTAccountID string         `json:"chatgptAccountId,omitempty"`
+	ChatGPTUserID    string         `json:"chatgptUserId,omitempty"`
 	ATExpiresAt      string         `json:"atExpiresAt,omitempty"`
+	LocalRTHash      string         `json:"localRtHash,omitempty"`
 	Wiped            bool           `json:"wiped,omitempty"`
 	RestoredBackup   bool           `json:"restoredBackup,omitempty"`
 	AppInfo          *store.AppInfo `json:"appInfo,omitempty"`
+}
+
+// CloseDirective instructs a connection's writer goroutine to flush an optional
+// final message (such as revoked) before sending a specific WebSocket close code.
+type CloseDirective struct {
+	FinalMsg *ServerMessage
+	Code     websocket.StatusCode
+	Reason   string
 }
 
 // BuildTokenPush constructs a token_push payload enforcing the Single Refresh Owner boundary:
@@ -65,10 +92,12 @@ func BuildTokenPush(g store.Grant, acc store.Account, bundle vault.TokenBundle) 
 		GrantID:          g.ID,
 		AccountID:        acc.ID,
 		Mode:             g.Kind,
+		Status:           g.Status,
 		Generation:       acc.Generation,
 		Email:            acc.Email,
 		PlanType:         acc.PlanType,
 		ChatGPTAccountID: cgAccID,
+		ChatGPTUserID:    acc.ChatGPTUserID,
 		IDToken:          bundle.IDToken,
 		AccessToken:      bundle.AccessToken,
 		RefreshToken:     rt,
@@ -77,10 +106,32 @@ func BuildTokenPush(g store.Grant, acc store.Account, bundle vault.TokenBundle) 
 	}
 }
 
+// BuildGrantState builds a non-destructive Mode B reconnect status message so the
+// server never overwrites a newer locally rotated RT on a leased device.
+func BuildGrantState(g store.Grant, acc store.Account, requestUpload bool) ServerMessage {
+	return ServerMessage{
+		Type:             "grant_state",
+		GrantID:          g.ID,
+		AccountID:        acc.ID,
+		Mode:             g.Kind,
+		Status:           g.Status,
+		Generation:       acc.Generation,
+		Email:            acc.Email,
+		PlanType:         acc.PlanType,
+		ChatGPTAccountID: acc.ChatGPTAccountID,
+		ChatGPTUserID:    acc.ChatGPTUserID,
+		ATExpiresAt:      store.FormatTime(acc.ATExpiresAt),
+		EndsAt:           store.FormatTime(g.EndsAt),
+		RequestUpload:    requestUpload,
+	}
+}
+
 type connEntry struct {
 	id      uint64
 	send    chan ServerMessage
+	closeCh chan CloseDirective
 	closeFn func()
+	closing bool
 }
 
 // Hub tracks online Agent WebSocket connections and delivers real-time server commands.
@@ -94,15 +145,32 @@ func New() *Hub {
 	return &Hub{conns: make(map[string]*connEntry)}
 }
 
-// Register binds a device connection, replacing and closing any older connection for the same deviceID.
+// Register binds a device connection (legacy helper; prefers RegisterManaged for close-code delivery).
 func (h *Hub) Register(deviceID string, send chan ServerMessage, closeFn func()) uint64 {
+	return h.RegisterManaged(deviceID, send, nil, closeFn)
+}
+
+// RegisterManaged binds a device connection with a dedicated CloseDirective channel
+// so DisconnectWithCode / CloseAll / connection replacement can deliver final frames cleanly.
+func (h *Hub) RegisterManaged(deviceID string, send chan ServerMessage, closeCh chan CloseDirective, closeFn func()) uint64 {
 	id := h.seq.Add(1)
 	h.mu.Lock()
 	prev := h.conns[deviceID]
-	h.conns[deviceID] = &connEntry{id: id, send: send, closeFn: closeFn}
+	if prev != nil {
+		prev.closing = true
+	}
+	h.conns[deviceID] = &connEntry{
+		id:      id,
+		send:    send,
+		closeCh: closeCh,
+		closeFn: closeFn,
+	}
 	h.mu.Unlock()
-	if prev != nil && prev.closeFn != nil {
-		prev.closeFn()
+	if prev != nil {
+		signalClose(prev, CloseDirective{
+			Code:   CloseCodeReplaced,
+			Reason: "replaced by newer connection",
+		})
 	}
 	return id
 }
@@ -111,47 +179,91 @@ func (h *Hub) Register(deviceID string, send chan ServerMessage, closeFn func())
 func (h *Hub) Unregister(deviceID string, connID uint64) {
 	h.mu.Lock()
 	if cur, ok := h.conns[deviceID]; ok && cur.id == connID {
+		cur.closing = true
 		delete(h.conns, deviceID)
 	}
 	h.mu.Unlock()
 }
 
-// IsOnline reports whether deviceID currently holds a live WebSocket stream.
+// IsOnline reports whether deviceID currently holds an active (non-closing) WebSocket stream.
 func (h *Hub) IsOnline(deviceID string) bool {
 	h.mu.RLock()
-	_, ok := h.conns[deviceID]
+	entry := h.conns[deviceID]
+	ok := entry != nil && !entry.closing
 	h.mu.RUnlock()
 	return ok
 }
 
-// Send queues msg for delivery to deviceID. Returns true if the device is online and accepted the message.
+// Send queues msg for delivery to deviceID. Returns true only if the device is
+// active (not closing) and had room in its outbound queue.
 func (h *Hub) Send(deviceID string, msg ServerMessage) bool {
 	h.mu.RLock()
 	entry := h.conns[deviceID]
-	h.mu.RUnlock()
-	if entry == nil {
+	if entry == nil || entry.closing {
+		h.mu.RUnlock()
 		return false
 	}
 	select {
 	case entry.send <- msg:
+		h.mu.RUnlock()
 		return true
 	default:
+		h.mu.RUnlock()
 		return false
 	}
 }
 
-// Disconnect optionally enqueues a final message (e.g. revoked) and closes the device stream.
+// Disconnect terminates deviceID with CloseCodeDeviceRevoked after attempting to deliver finalMsg.
 func (h *Hub) Disconnect(deviceID string, finalMsg *ServerMessage) {
+	h.DisconnectWithCode(deviceID, CloseCodeDeviceRevoked, "device revoked", finalMsg)
+}
+
+// DisconnectWithCode marks the connection closing, removes it from the active map,
+// and delivers a CloseDirective so the writer can flush finalMsg before closing the socket.
+func (h *Hub) DisconnectWithCode(deviceID string, code websocket.StatusCode, reason string, finalMsg *ServerMessage) {
 	h.mu.Lock()
 	entry := h.conns[deviceID]
-	delete(h.conns, deviceID)
+	if entry != nil {
+		entry.closing = true
+		delete(h.conns, deviceID)
+	}
 	h.mu.Unlock()
 	if entry == nil {
 		return
 	}
-	if finalMsg != nil {
+	signalClose(entry, CloseDirective{
+		FinalMsg: finalMsg,
+		Code:     code,
+		Reason:   reason,
+	})
+}
+
+// CloseAll gracefully closes all active device streams (used during server shutdown).
+func (h *Hub) CloseAll(code websocket.StatusCode, reason string) {
+	h.mu.Lock()
+	entries := make([]*connEntry, 0, len(h.conns))
+	for id, entry := range h.conns {
+		entry.closing = true
+		entries = append(entries, entry)
+		delete(h.conns, id)
+	}
+	h.mu.Unlock()
+	for _, entry := range entries {
+		signalClose(entry, CloseDirective{Code: code, Reason: reason})
+	}
+}
+
+func signalClose(entry *connEntry, dir CloseDirective) {
+	if entry.closeCh != nil {
 		select {
-		case entry.send <- *finalMsg:
+		case entry.closeCh <- dir:
+			return
+		default:
+		}
+	}
+	if dir.FinalMsg != nil && entry.send != nil {
+		select {
+		case entry.send <- *dir.FinalMsg:
 		default:
 		}
 	}
