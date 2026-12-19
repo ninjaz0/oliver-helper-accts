@@ -2,69 +2,95 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
-// DiscoverCodexHomes resolves all CODEX_HOME directories to synchronize.
-// Order: explicit overrides, $CODEX_HOME env var, then ~/.codex.
+// DiscoverCodexHomes uses one source in priority order: explicit directories,
+// $CODEX_HOME, then ~/.codex. Preserve order because the first home owns leases.
 func DiscoverCodexHomes(explicit []string) []string {
+	if len(explicit) == 0 {
+		if env := strings.TrimSpace(os.Getenv("CODEX_HOME")); env != "" {
+			explicit = []string{env}
+		} else if home, err := os.UserHomeDir(); err == nil {
+			explicit = []string{filepath.Join(home, ".codex")}
+		}
+	}
 	seen := map[string]struct{}{}
 	var out []string
-	add := func(p string) {
+	for _, p := range explicit {
 		p = strings.TrimSpace(p)
 		if p == "" {
-			return
+			continue
 		}
-		if strings.HasPrefix(p, "~/") {
-			if home, err := os.UserHomeDir(); err == nil {
-				p = filepath.Join(home, p[2:])
+		if strings.HasPrefix(filepath.ToSlash(p), "~/") {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				continue
 			}
+			p = filepath.Join(home, p[2:])
 		}
 		abs, err := filepath.Abs(p)
-		if err == nil {
-			p = abs
+		if err != nil {
+			continue
 		}
-		if _, ok := seen[p]; !ok {
-			seen[p] = struct{}{}
+		p = resolveHome(filepath.Clean(abs))
+		key := p
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(key)
+		}
+		if _, ok := seen[key]; !ok {
+			seen[key] = struct{}{}
 			out = append(out, p)
-		}
-	}
-	for _, p := range explicit {
-		add(p)
-	}
-	if envHome := os.Getenv("CODEX_HOME"); envHome != "" {
-		add(envHome)
-	}
-	if len(out) == 0 {
-		if home, err := os.UserHomeDir(); err == nil {
-			add(filepath.Join(home, ".codex"))
 		}
 	}
 	return out
 }
 
+// Resolve existing ancestors too: a new home must keep the same stash key
+// after it is created beneath a symlink.
+func resolveHome(path string) string {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		return resolved
+	}
+	if parent := filepath.Dir(path); parent != path && errors.Is(err, os.ErrNotExist) {
+		return filepath.Join(resolveHome(parent), filepath.Base(path))
+	}
+	return path
+}
+
+var appInfoCache struct {
+	sync.Mutex
+	expires time.Time
+	info    store.AppInfo
+}
+
 // DetectAppInfo collects read-only local Codex CLI and ChatGPT/Codex Desktop App metadata.
 // Never reads any credential files.
 func DetectAppInfo(codexHomes []string) store.AppInfo {
-	info := store.AppInfo{
-		CodexHomes: codexHomes,
+	appInfoCache.Lock()
+	defer appInfoCache.Unlock()
+	if time.Now().After(appInfoCache.expires) {
+		appInfoCache.info = probeAppInfo()
+		appInfoCache.expires = time.Now().Add(10 * time.Minute)
 	}
-	if info.CodexHomes == nil {
-		info.CodexHomes = []string{}
-	}
+	info := appInfoCache.info
+	info.CodexHomes = append([]string{}, codexHomes...)
+	return info
+}
 
-	// Detect Codex CLI version
-	if ver := probeCodexVersion("codex"); ver != "" {
-		info.CodexCLIVersion = ver
-	}
+func probeAppInfo() store.AppInfo {
+	info := store.AppInfo{CodexCLIVersion: probeCodexVersion("codex")}
 
 	switch runtime.GOOS {
 	case "darwin":

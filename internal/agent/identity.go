@@ -10,17 +10,52 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
+	"net/url"
 	"os"
-	"path/filepath"
+	"runtime"
+	"strings"
 	"time"
 )
 
+// ValidateServerURL permits plaintext only for explicitly enabled local testing.
+func ValidateServerURL(raw string, allowInsecureLoopback bool) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(raw, "#") {
+		return nil, errors.New("服务端地址必须包含主机名，且不能包含用户信息、查询参数或片段")
+	}
+	if u.Scheme == "https" {
+		return u, nil
+	}
+	if u.Scheme == "http" && allowInsecureLoopback {
+		switch strings.ToLower(u.Hostname()) {
+		case "localhost", "127.0.0.1", "::1":
+			return u, nil
+		}
+	}
+	return nil, errors.New("服务端地址必须使用 HTTPS，只有显式允许的本机回环地址可使用 HTTP")
+}
+
 // LoadOrCreateIdentity loads a device's Ed25519 mTLS certificate+key PEM or generates a new one with 0600 mode.
 func LoadOrCreateIdentity(path string, create bool) (tls.Certificate, string, error) {
-	raw, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err == nil {
+		defer f.Close()
+		// Check the open descriptor so a path replacement cannot substitute a
+		// different key between the permission check and the read.
+		info, err := f.Stat()
+		if err != nil {
+			return tls.Certificate{}, "", err
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
+			return tls.Certificate{}, "", fmt.Errorf("设备证书 %s 权限过宽，请将权限修正为 0600", path)
+		}
+		raw, err := io.ReadAll(f)
+		if err != nil {
+			return tls.Certificate{}, "", err
+		}
 		cert, err := tls.X509KeyPair(raw, raw)
 		if err != nil {
 			return tls.Certificate{}, "", fmt.Errorf("读取设备证书失败: %w", err)
@@ -55,24 +90,12 @@ func LoadOrCreateIdentity(path string, create bool) (tls.Certificate, string, er
 	if err != nil {
 		return tls.Certificate{}, "", err
 	}
-	raw = append(
+	raw := append(
 		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
 		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pk})...,
 	)
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	if err := atomicCreateFile(path, raw); err != nil {
 		return tls.Certificate{}, "", err
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return tls.Certificate{}, "", err
-	}
-	_, wErr := f.Write(raw)
-	cErr := f.Close()
-	if wErr != nil {
-		return tls.Certificate{}, "", wErr
-	}
-	if cErr != nil {
-		return tls.Certificate{}, "", cErr
 	}
 	cert, err := tls.X509KeyPair(raw, raw)
 	if err != nil {
