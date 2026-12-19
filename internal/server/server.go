@@ -277,9 +277,13 @@ func (s *Server) handleDeviceLoginPoll(w http.ResponseWriter, r *http.Request, _
 		writeErr(w, http.StatusNotFound, "登录流程不存在或已过期")
 		return
 	}
+	status := f.Status
+	if status == "completing" {
+		status = "pending"
+	}
 	resp := map[string]any{
 		"flowId":          f.ID,
-		"status":          f.Status,
+		"status":          status,
 		"userCode":        f.UserCode,
 		"verificationUrl": f.VerificationURL,
 		"accountId":       f.AccountID,
@@ -293,16 +297,7 @@ func (s *Server) handleDeviceLoginPoll(w http.ResponseWriter, r *http.Request, _
 
 func (s *Server) handleDeviceLoginCancel(w http.ResponseWriter, r *http.Request, _ authCtx) {
 	flowID := r.PathValue("flowId")
-	s.flows.mu.Lock()
-	if f, ok := s.flows.devices[flowID]; ok {
-		if f.Status == "pending" {
-			f.Status = "cancelled"
-		}
-		if f.cancel != nil {
-			f.cancel()
-		}
-	}
-	s.flows.mu.Unlock()
+	s.flows.cancelDeviceFlow(flowID)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -337,37 +332,28 @@ func (s *Server) handlePKCEComplete(w http.ResponseWriter, r *http.Request, a au
 	if !decodeJSON(w, r, &body, 16384) {
 		return
 	}
-	s.flows.mu.Lock()
-	pf, ok := s.flows.pkces[body.FlowID]
-	if ok && s.store.Now().After(pf.ExpiresAt) {
-		delete(s.flows.pkces, body.FlowID)
-		ok = false
-	}
-	s.flows.mu.Unlock()
-	if !ok {
-		writeErr(w, http.StatusBadRequest, "PKCE 登录会话不存在或已过期，请重新生成授权链接")
-		return
-	}
-
 	code, state, err := oauth.ParseCallbackInput(body.CallbackURL)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if state != "" && subtle.ConstantTimeCompare([]byte(state), []byte(pf.State)) != 1 {
-		writeErr(w, http.StatusBadRequest, "回调 URL 中的 state 校验不匹配")
+	pf, ok := s.flows.claimPKCEFlow(body.FlowID, s.store.Now())
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "PKCE 登录会话不存在、已被使用或已过期，请重新生成授权链接")
+		return
+	}
+	if state == "" || subtle.ConstantTimeCompare([]byte(state), []byte(pf.State)) != 1 {
+		writeErr(w, http.StatusBadRequest, "回调 URL 中的 state 缺失或不匹配")
 		return
 	}
 
-	authRes, err := s.oauth.ExchangeAuthCode(r.Context(), code, pf.CodeVerifier, pf.RedirectURI, pf.ProxyURL)
+	exCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
+	authRes, err := s.oauth.ExchangeAuthCode(exCtx, code, pf.CodeVerifier, pf.RedirectURI, pf.ProxyURL)
+	cancel()
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
-
-	s.flows.mu.Lock()
-	delete(s.flows.pkces, body.FlowID)
-	s.flows.mu.Unlock()
 
 	accID, prevRT, wipedDevices, err := s.store.UpsertAccount(store.AccountUpsertInput{
 		ReauthAccountID:  pf.ReauthAccountID,

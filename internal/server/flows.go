@@ -21,7 +21,7 @@ type deviceFlow struct {
 	IntervalSec     int
 	ExpiresAt       time.Time
 
-	Status    string // pending | completed | failed | cancelled
+	Status    string // pending | completing | completed | failed | cancelled
 	AccountID string
 	Email     string
 	PlanType  string
@@ -69,6 +69,68 @@ func (m *flowManager) cleanupLocked(now time.Time) {
 			delete(m.pkces, id)
 		}
 	}
+}
+
+// CancelAll cancels all pending background device-login pollers (used during server shutdown).
+func (m *flowManager) CancelAll() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, f := range m.devices {
+		if f.Status == "pending" {
+			f.Status = "cancelled"
+			if f.cancel != nil {
+				f.cancel()
+			}
+		}
+	}
+}
+
+// cancelDeviceFlow atomically cancels a device flow only if it is still pending.
+// Returns true if the flow was cancelled (or already cancelled), false if already completing/completed.
+func (m *flowManager) cancelDeviceFlow(flowID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f, ok := m.devices[flowID]
+	if !ok {
+		return true
+	}
+	if f.Status == "pending" {
+		f.Status = "cancelled"
+		if f.cancel != nil {
+			f.cancel()
+		}
+		return true
+	}
+	return f.Status == "cancelled"
+}
+
+// claimDeviceFlowForCompletion atomically transitions pending -> completing so a concurrent
+// cancel cannot race with OAuth token exchange and vault persistence.
+func (m *flowManager) claimDeviceFlowForCompletion(flowID string) (label, proxy string, maxShared int, reauthID string, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f, exists := m.devices[flowID]
+	if !exists || f.Status != "pending" {
+		return "", "", 0, "", false
+	}
+	f.Status = "completing"
+	return f.Label, f.ProxyURL, f.MaxShared, f.ReauthAccountID, true
+}
+
+// claimPKCEFlow atomically claims and removes a non-expired PKCE flow so concurrent
+// completion requests cannot redeem the same flow twice.
+func (m *flowManager) claimPKCEFlow(flowID string, now time.Time) (*pkceFlow, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	pf, ok := m.pkces[flowID]
+	if !ok {
+		return nil, false
+	}
+	delete(m.pkces, flowID)
+	if now.After(pf.ExpiresAt) {
+		return nil, false
+	}
+	return pf, true
 }
 
 func (s *Server) startDeviceFlow(ctx context.Context, label, proxyURL string, maxShared int, reauthAccountID string) (*deviceFlow, error) {
@@ -155,22 +217,20 @@ func (s *Server) pollDeviceFlow(ctx context.Context, flowID, deviceAuthID, userC
 			continue
 		}
 
-		exCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		authRes, err := s.oauth.ExchangeDeviceCode(exCtx, res.AuthorizationCode, res.CodeVerifier, proxyURL)
+		// Atomically claim pending -> completing before exchanging authorization code.
+		label, proxy, maxSh, reauthID, claimed := s.flows.claimDeviceFlowForCompletion(flowID)
+		if !claimed {
+			return
+		}
+
+		// Protect token exchange & vault persistence from request/poller ctx cancellation.
+		exCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		authRes, err := s.oauth.ExchangeDeviceCode(exCtx, res.AuthorizationCode, res.CodeVerifier, proxy)
 		cancel()
 		if err != nil {
 			s.finishDeviceFlowError(flowID, fmt.Sprintf("换取 OAuth 令牌失败: %v", err))
 			return
 		}
-
-		s.flows.mu.Lock()
-		f, ok := s.flows.devices[flowID]
-		if !ok || f.Status != "pending" {
-			s.flows.mu.Unlock()
-			return
-		}
-		label, proxy, maxSh, reauthID := f.Label, f.ProxyURL, f.MaxShared, f.ReauthAccountID
-		s.flows.mu.Unlock()
 
 		accID, prevRT, wipedDevices, err := s.store.UpsertAccount(store.AccountUpsertInput{
 			ReauthAccountID:  reauthID,
@@ -213,7 +273,7 @@ func (s *Server) pollDeviceFlow(ctx context.Context, flowID, deviceAuthID, userC
 func (s *Server) finishDeviceFlowError(flowID, msg string) {
 	s.flows.mu.Lock()
 	defer s.flows.mu.Unlock()
-	if f, ok := s.flows.devices[flowID]; ok && f.Status == "pending" {
+	if f, ok := s.flows.devices[flowID]; ok && (f.Status == "pending" || f.Status == "completing") {
 		f.Status = "failed"
 		f.Error = msg
 		if f.cancel != nil {
