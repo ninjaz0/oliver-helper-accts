@@ -6,12 +6,15 @@ Go 全栈的 ChatGPT / Codex 登录态分发系统（服务端 Control Plane + �
 
 ## 核心设计原则
 
-- **单刷新权持有者（Single Refresh Owner）**：每个托管账号在任意时刻只有一个刷新权持有者，避免 ChatGPT 一次性 `refresh_token` 被并发刷新导致 `refresh_token_reused` 吊销：
+- **单刷新权持有者（Single Refresh Owner）**：每个托管账号（按真实 RT HMAC 指纹与上游账号身份去重）在任意时刻只有一个刷新权持有者，避免 ChatGPT 一次性 `refresh_token` 被并发刷新导致 `refresh_token_reused` 吊销：
   - **模式 A（共享下发 AT）**：`refresh_owner = server`。服务端在 AT 到期前集中续签并实时推送给所有在线设备；客户端 `~/.codex/auth.json` 中仅写入占位 RT（`accts_managed_at_only_do_not_refresh`），绝不下发真实 RT。
-  - **模式 B（独占租约）**：`refresh_owner = device:<id>`。发放前服务端先强制刷新一代新凭据再转交单台设备，同时停止服务端刷新；Agent 监听本地 `auth.json` 变化并将 Codex 自刷新后的新 RT 附带单调递增 `generation` 实时回传服务端备份；归还后刷新权交回服务端。
-- **A / B 模式互斥**：单个账号同一时刻只能处于 `idle`、`shared`（A）、`leased`（B）、`needs_relogin`、`lease_lost` 之一。
-- **三种登录接入**：设备码登录（推荐，服务端免浏览器）、1455 PKCE 回调 URL 粘贴、导入 `auth.json` / sub2api JSON（支持导入时强制轮换 RT）。
-- **安全与冲突保护**：AES-256-GCM 凭据保险库（AAD 绑定 `account_id`）、TLS 1.3 mTLS 设备证书指纹固定、每账号固定出口代理（HTTP/SOCKS5）、首次覆盖前自动备份用户原有 `auth.json` 与 `config.toml` 并在 `wipe`/归还时无损恢复。
+  - **模式 B（独占租约）**：`refresh_owner = device:<id>`。发放前服务端先强制刷新并确认拿到新一代 RT（优先落盘保护，避免移交失败丢 RT），再转交单台设备的唯一权威 `CODEX_HOME`，同时停止服务端刷新；Agent 顶层常驻 watcher 跨断线监听本地 `auth.json` 变化，校对上游账号身份后附带单调递增 `generation` 回传服务端备份，并支持重连防回滚与两阶段可靠归还。
+- **A / B 模式互斥**：单个账号同一时刻只能处于 `idle`、`shared`（A）、`leased`（B）、`needs_relogin`、`lease_lost` 之一；单台设备同一时刻最多持有 1 个活跃/归还中授权（数据库层部分唯一索引约束）。
+- **三种登录接入**：设备码登录（推荐，服务端免浏览器）、1455 PKCE 回调 URL 粘贴（强校验完整回调地址与 `state`）、导入 `auth.json` / sub2api JSON（支持导入时强制轮换 RT 与去重校验）。
+- **安全与个人凭据保护**：
+  - AES-256-GCM 凭据保险库（AAD 绑定 `account_id`，启动强制主密钥一致性自检，已有数据库时严禁静默生成新密钥）。
+  - TLS 1.3 控制面与 mTLS 设备证书网关（永久吊销证书指纹表 `revoked_certs`、支持到期前 `renew` 证书轮换、自定义 WS 关闭码 `4001/4002/4003/4004`）。
+  - 崩溃安全的个人凭据暂存与幂等恢复：无有效 `oliver-accts` marker 或 `grantId`/账号身份不匹配时严禁删除用户原有 `auth.json`，首次备份后绝不覆写，归还或 `wipe` 时无损恢复。
 
 ## 编译
 
@@ -37,7 +40,7 @@ GOOS=windows GOARCH=amd64 go build -o bin/accts-agent-windows-amd64.exe ./cmd/ac
 
 - 首次运行会自动创建 `0700` 私有目录 `data/`，并生成：
   - `data/admin.key`：平台管理密钥（`0600`，也可通过环境变量 `ACCTS_ADMIN_KEY` 指定）。
-  - `data/master.key`：AES-256-GCM Token 保险库主密钥（`0600`，也可通过环境变量 `ACCTS_MASTER_KEY` 提供）。
+  - `data/master.key`：AES-256-GCM Token 保险库主密钥（`0600`，也可通过环境变量 `ACCTS_MASTER_KEY` 提供）。**注意**：已有 `data/accts.db` 时若缺失或错配主密钥，服务将直接拒绝启动以防数据损坏。
   - `data/agent-server.crt` / `data/agent-server.key`：本机监听自动生成的 TLS 1.3 自签证书（公网部署请传入正式 `-cert` 与 `-key`）。
 - 浏览器访问：
   - **管理控制台**：`http://127.0.0.1:8787/`
@@ -46,28 +49,29 @@ GOOS=windows GOARCH=amd64 go build -o bin/accts-agent-windows-amd64.exe ./cmd/ac
 ### 2. 在客户端电脑登记并运行 Agent
 
 1. 在管理控制台创建租户（保存一次性租户密钥）并生成 10 分钟有效的设备注册码。
-2. 在目标电脑执行登记（首次自动生成 1 年有效期的 Ed25519 mTLS 设备证书）：
+2. 在目标电脑执行登记（默认强制 `https://`；推荐不通过命令行 `-code` 传参而采用交互式输入以避免留在 Shell 历史）：
 
 ```sh
-# 生产环境（服务端使用受信任证书时无需 -ca）
-./bin/accts-agent -server https://accts.example.com:8788 -name "研发工作站" -code XXXX-XXXX-XXXX-XXXX enroll
+# 生产环境（服务端使用受信任证书时无需 -ca，回车后粘贴注册码）
+./accts-agent -server 'https://accts.example.com:8788' -name '研发工作站' enroll
 
 # 本地测试（使用自动生成的自签证书）
-./bin/accts-agent -server https://127.0.0.1:8788 -ca data/agent-server.crt -name "本机测试" -code XXXX-XXXX-XXXX-XXXX enroll
+./accts-agent -server 'https://127.0.0.1:8788' -ca 'data/agent-server.crt' -name '本机测试' enroll
 ```
 
-3. 启动常驻守护进程（实时接收推送、自动设置 `config.toml` 的 `cli_auth_credentials_store = "file"`、原子写入 `auth.json`、Mode A 30 分钟兜底拉取、Mode B 监听 RT 轮换回传）：
+3. 启动常驻守护进程（实时接收推送、自动配置 `config.toml` 顶层 `cli_auth_credentials_store = "file"`、原子写入 `auth.json`、Mode A 兜底拉取、Mode B 跨断线监听 RT 轮换回传与两阶段归还）：
 
 ```sh
-./bin/accts-agent -server https://127.0.0.1:8788 -ca data/agent-server.crt run
+./accts-agent -server 'https://127.0.0.1:8788' -ca 'data/agent-server.crt' run
 ```
 
 4. 其他常用子命令：
 
 ```sh
-./bin/accts-agent -server https://127.0.0.1:8788 -ca data/agent-server.crt status   # 查看本地状态与检测到的桌面端/CLI 版本
-./bin/accts-agent -server https://127.0.0.1:8788 -ca data/agent-server.crt return   # 主动归还当前租约并恢复个人备份
-./bin/accts-agent restore                                                           # 离线紧急恢复暂存的个人 auth.json
+./accts-agent -server 'https://127.0.0.1:8788' -ca 'data/agent-server.crt' status   # 查看本地与远端状态及检测到的桌面端/CLI 版本
+./accts-agent -server 'https://127.0.0.1:8788' -ca 'data/agent-server.crt' return   # 两阶段主动归还当前租约并恢复个人备份
+./accts-agent -server 'https://127.0.0.1:8788' -ca 'data/agent-server.crt' renew    # 设备证书到期前自动轮换新 Ed25519 证书
+./accts-agent restore                                                               # 离线安全恢复暂存的个人 auth.json（无托管 marker 时无副作用）
 ```
 
 ## 测试与验证
