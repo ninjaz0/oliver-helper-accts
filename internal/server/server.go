@@ -167,30 +167,39 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	keyHash := store.HashSHA256(strings.TrimSpace(body.Key))
 	var role, tenantID, tenantName string
+	var tenantKeyVersion int64
 	if subtle.ConstantTimeCompare([]byte(keyHash), []byte(s.adminKeyHash)) == 1 {
 		role = "platform"
 	} else {
-		tid, tname, tstatus, err := s.store.LookupTenantByKeyHash(keyHash)
+		tid, tname, tstatus, texp, tkv, err := s.store.LookupTenantByKeyHash(keyHash)
 		if err != nil {
 			writeErr(w, http.StatusUnauthorized, "管理密钥无效")
 			return
 		}
-		if tstatus != "active" {
-			writeErr(w, http.StatusForbidden, "该租户已被暂停，请联系平台管理员")
+		if tstatus != "active" || (texp > 0 && texp <= s.store.Now().Unix()) {
+			writeErr(w, http.StatusForbidden, "该租户已被暂停或套餐已过期，请联系平台管理员")
 			return
 		}
 		role = "tenant"
 		tenantID = tid
 		tenantName = tname
+		tenantKeyVersion = tkv
 	}
 
 	if old, err := r.Cookie(sessionCookieName); err == nil && old.Value != "" {
 		_ = s.store.DeleteSession(s.sessionHash(old.Value))
 	}
 	rawTok := store.NewSecret()
-	if err := s.store.CreateSession(s.sessionHash(rawTok), role, tenantID, 12*time.Hour); err != nil {
-		writeStoreErr(w, err)
-		return
+	if role == "tenant" {
+		if err := s.store.CreateTenantSession(s.sessionHash(rawTok), tenantID, tenantKeyVersion, 12*time.Hour); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+	} else {
+		if err := s.store.CreateSession(s.sessionHash(rawTok), role, tenantID, 12*time.Hour); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
@@ -851,36 +860,12 @@ func (s *Server) handleGrantRotate(w http.ResponseWriter, r *http.Request, a aut
 	if !decodeJSON(w, r, &body, 4096) {
 		return
 	}
-	// Release existing Mode A grant first, then issue a replacement Mode A grant on target account.
-	status, oldGrant, err := s.store.ReleaseGrant(id, a.tenantID, false, a.actor())
+	newGrant, _, err := s.store.RotateShareGrant(id, body.TargetAccountID, a.tenantID, a.actor())
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	if oldGrant.Kind != store.GrantShare || status != store.GrantStatusRevoked {
-		writeErr(w, http.StatusConflict, "仅 A 模式共享授权支持一键换号")
-		return
-	}
-	targetAcc := strings.TrimSpace(body.TargetAccountID)
-	if targetAcc == "" {
-		targetAcc, err = s.store.FindAlternativeShareAccount(oldGrant.TenantID, oldGrant.AccountID)
-		if err != nil {
-			// Notify device wipe for the old grant since it was released.
-			s.hub.Send(oldGrant.DeviceID, hub.ServerMessage{Type: "wipe", GrantID: oldGrant.ID, AccountID: oldGrant.AccountID, Reason: "原共享授权已释放"})
-			writeStoreErr(w, err)
-			return
-		}
-	}
-	remMin := int((oldGrant.EndsAt - s.store.Now().Unix()) / 60)
-	if remMin < 10 {
-		remMin = 60
-	}
-	newGrant, _, _, err := s.coord.IssueGrant(r.Context(), targetAcc, oldGrant.DeviceID, store.GrantShare, a.tenantID, remMin, a.actor())
-	if err != nil {
-		s.hub.Send(oldGrant.DeviceID, hub.ServerMessage{Type: "wipe", GrantID: oldGrant.ID, AccountID: oldGrant.AccountID, Reason: "换号失败，原授权已释放"})
-		writeStoreErr(w, err)
-		return
-	}
+	s.coord.PushCurrentStateToDevice(newGrant.DeviceID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
 		"grantId":   newGrant.ID,

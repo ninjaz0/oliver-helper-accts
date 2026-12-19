@@ -239,6 +239,9 @@ func (s *Store) UpdateAccountMeta(id, label, proxyURL string, maxShared int, poo
 		}
 		for _, pid := range poolIDs {
 			if _, err := tx.Exec(`INSERT OR IGNORE INTO pool_accounts(pool_id, account_id) VALUES(?,?)`, pid, id); err != nil {
+				if isForeignKeyErr(err) {
+					return fmt.Errorf("%w: 指定的账号池不存在", ErrInvalid)
+				}
 				return err
 			}
 		}
@@ -476,8 +479,9 @@ func scanAccounts(rows *sql.Rows) ([]Account, error) {
 
 func truncateErr(s string) string {
 	s = strings.TrimSpace(s)
-	if len(s) > 300 {
-		return s[:300]
+	r := []rune(s)
+	if len(r) > 240 {
+		return string(r[:240])
 	}
 	return s
 }

@@ -159,7 +159,28 @@ func Open(path string, v *vault.Vault) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := runMigrations(db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return &Store{db: db, vault: v, now: time.Now}, nil
+}
+
+func runMigrations(db *sql.DB) error {
+	for _, stmt := range []string{
+		`ALTER TABLE tenants ADD COLUMN key_version INTEGER NOT NULL DEFAULT 1`,
+		`ALTER TABLE accounts ADD COLUMN rt_fingerprint TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE grants ADD COLUMN return_uploaded_gen INTEGER NOT NULL DEFAULT 0`,
+	} {
+		if _, err := db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return err
+		}
+	}
+	return nil
+}
+
+func isForeignKeyErr(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "foreign key constraint failed")
 }
 
 // SetClock allows deterministic time in tests.
@@ -255,6 +276,40 @@ func (s *Store) CreateSession(sessionSecretHash, role, tenantID string, ttl time
 	return tx.Commit()
 }
 
+// CreateTenantSession atomically verifies tenant status, expiry, and key_version before
+// issuing a browser session, closing the login vs RotateTenantKey concurrency window.
+func (s *Store) CreateTenantSession(sessionSecretHash, tenantID string, expectedKeyVersion int64, ttl time.Duration) error {
+	now := s.now().Unix()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var status string
+	var exp, kv int64
+	err = tx.QueryRow(`SELECT status, expires_at, key_version FROM tenants WHERE id = ?`, tenantID).Scan(&status, &exp, &kv)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if status != "active" || (exp > 0 && exp <= now) {
+		return fmt.Errorf("%w: 租户已暂停或套餐已过期", ErrForbidden)
+	}
+	if kv != expectedKeyVersion {
+		return fmt.Errorf("%w: 租户密钥已轮换，请使用新密钥登录", ErrForbidden)
+	}
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE expires_at <= ?`, now); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO sessions(token_hash, role, tenant_id, expires_at) VALUES(?,?,?,?)`,
+		sessionSecretHash, "tenant", tenantID, now+int64(ttl.Seconds())); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *Store) LookupSession(sessionSecretHash string) (role, tenantID, tenantName string, err error) {
 	now := s.now().Unix()
 	err = s.db.QueryRow(`SELECT role, tenant_id FROM sessions WHERE token_hash = ? AND expires_at > ?`,
@@ -267,12 +322,16 @@ func (s *Store) LookupSession(sessionSecretHash string) (role, tenantID, tenantN
 	}
 	if role == "tenant" && tenantID != "" {
 		var status string
-		err = s.db.QueryRow(`SELECT name, status FROM tenants WHERE id = ?`, tenantID).Scan(&tenantName, &status)
+		var exp int64
+		err = s.db.QueryRow(`SELECT name, status, expires_at FROM tenants WHERE id = ?`, tenantID).Scan(&tenantName, &status, &exp)
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", "", "", ErrNotFound
 		}
 		if err != nil {
 			return "", "", "", err
+		}
+		if status != "active" || (exp > 0 && exp <= now) {
+			return "", "", "", fmt.Errorf("%w: 租户已暂停或套餐已到期", ErrForbidden)
 		}
 	}
 	return role, tenantID, tenantName, nil
@@ -283,12 +342,13 @@ func (s *Store) DeleteSession(sessionSecretHash string) error {
 	return err
 }
 
-func (s *Store) LookupTenantByKeyHash(keyHash string) (id, name, status string, err error) {
-	err = s.db.QueryRow(`SELECT id, name, status FROM tenants WHERE key_hash = ?`, keyHash).Scan(&id, &name, &status)
+func (s *Store) LookupTenantByKeyHash(keyHash string) (id, name, status string, expiresAt, keyVersion int64, err error) {
+	err = s.db.QueryRow(`SELECT id, name, status, expires_at, key_version FROM tenants WHERE key_hash = ?`, keyHash).
+		Scan(&id, &name, &status, &expiresAt, &keyVersion)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", "", ErrNotFound
+		return "", "", "", 0, 0, ErrNotFound
 	}
-	return id, name, status, err
+	return id, name, status, expiresAt, keyVersion, err
 }
 
 // --- Tenants & Pools ---
@@ -344,6 +404,9 @@ func (s *Store) CreateTenant(in TenantInput, actor string) (id, rawKey string, e
 	}
 	for _, pid := range in.PoolIDs {
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO tenant_pools(tenant_id, pool_id) VALUES(?,?)`, id, pid); err != nil {
+			if isForeignKeyErr(err) {
+				return "", "", fmt.Errorf("%w: 指定的账号池不存在", ErrInvalid)
+			}
 			return "", "", err
 		}
 	}
@@ -396,8 +459,16 @@ func (s *Store) UpdateTenant(id string, in TenantInput, actor string) error {
 		}
 		for _, pid := range in.PoolIDs {
 			if _, err := tx.Exec(`INSERT OR IGNORE INTO tenant_pools(tenant_id, pool_id) VALUES(?,?)`, id, pid); err != nil {
+				if isForeignKeyErr(err) {
+					return fmt.Errorf("%w: 指定的账号池不存在", ErrInvalid)
+				}
 				return err
 			}
+		}
+	}
+	if in.Status == "suspended" {
+		if _, err := tx.Exec(`DELETE FROM sessions WHERE tenant_id = ?`, id); err != nil {
+			return err
 		}
 	}
 	if err := s.recordAuditTx(tx, id, actor, "更新租户", "tenant", id, fmt.Sprintf("%s [%s]", name, in.Status), now); err != nil {
@@ -415,7 +486,7 @@ func (s *Store) RotateTenantKey(id, actor string) (string, error) {
 	}
 	defer tx.Rollback()
 
-	res, err := tx.Exec(`UPDATE tenants SET key_hash = ? WHERE id = ?`, HashSHA256(rawKey), id)
+	res, err := tx.Exec(`UPDATE tenants SET key_hash = ?, key_version = key_version + 1 WHERE id = ?`, HashSHA256(rawKey), id)
 	if err != nil {
 		return "", err
 	}
@@ -457,6 +528,9 @@ func (s *Store) CreatePool(name, desc string, accountIDs []string, actor string)
 	}
 	for _, aid := range accountIDs {
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO pool_accounts(pool_id, account_id) VALUES(?,?)`, id, aid); err != nil {
+			if isForeignKeyErr(err) {
+				return "", fmt.Errorf("%w: 指定的账号不存在", ErrInvalid)
+			}
 			return "", err
 		}
 	}
@@ -493,6 +567,9 @@ func (s *Store) UpdatePool(id, name, desc string, accountIDs []string, actor str
 		}
 		for _, aid := range accountIDs {
 			if _, err := tx.Exec(`INSERT OR IGNORE INTO pool_accounts(pool_id, account_id) VALUES(?,?)`, id, aid); err != nil {
+				if isForeignKeyErr(err) {
+					return fmt.Errorf("%w: 指定的账号不存在", ErrInvalid)
+				}
 				return err
 			}
 		}
