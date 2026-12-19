@@ -3,22 +3,23 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"strings"
 )
 
 // DashboardSnapshot matches the GET /api/state contract in docs/api.md exactly.
 type DashboardSnapshot struct {
-	Role          string              `json:"role"`
-	TenantID      string              `json:"tenantId"`
-	ServerTime    string              `json:"serverTime"`
-	AgentEndpoint string              `json:"agentEndpoint"`
-	Summary       SummarySnapshot     `json:"summary"`
-	Tenants       []TenantSnapshot    `json:"tenants"`
-	Pools         []PoolSnapshot      `json:"pools"`
-	Accounts      []AccountSnapshot   `json:"accounts"`
-	Devices       []DeviceSnapshot    `json:"devices"`
-	Grants        []GrantSnapshot     `json:"grants"`
-	TokenEvents   []TokenEventView    `json:"tokenEvents"`
-	AuditLogs     []AuditLogView      `json:"auditLogs"`
+	Role          string            `json:"role"`
+	TenantID      string            `json:"tenantId"`
+	ServerTime    string            `json:"serverTime"`
+	AgentEndpoint string            `json:"agentEndpoint"`
+	Summary       SummarySnapshot   `json:"summary"`
+	Tenants       []TenantSnapshot  `json:"tenants"`
+	Pools         []PoolSnapshot    `json:"pools"`
+	Accounts      []AccountSnapshot `json:"accounts"`
+	Devices       []DeviceSnapshot  `json:"devices"`
+	Grants        []GrantSnapshot   `json:"grants"`
+	TokenEvents   []TokenEventView  `json:"tokenEvents"`
+	AuditLogs     []AuditLogView    `json:"auditLogs"`
 }
 
 type SummarySnapshot struct {
@@ -79,19 +80,19 @@ type AccountSnapshot struct {
 }
 
 type DeviceSnapshot struct {
-	ID              string   `json:"id"`
-	TenantID        string   `json:"tenantId"`
-	TenantName      string   `json:"tenantName"`
-	Name            string   `json:"name"`
-	OS              string   `json:"os"`
-	Arch            string   `json:"arch"`
-	Hostname        string   `json:"hostname"`
-	CertFingerprint string   `json:"certFingerprint"`
-	Status          string   `json:"status"`
-	Online          bool     `json:"online"`
-	LastSeenAt      string   `json:"lastSeenAt"`
-	AppInfo         AppInfo  `json:"appInfo"`
-	CreatedAt       string   `json:"createdAt"`
+	ID              string  `json:"id"`
+	TenantID        string  `json:"tenantId"`
+	TenantName      string  `json:"tenantName"`
+	Name            string  `json:"name"`
+	OS              string  `json:"os"`
+	Arch            string  `json:"arch"`
+	Hostname        string  `json:"hostname"`
+	CertFingerprint string  `json:"certFingerprint"`
+	Status          string  `json:"status"`
+	Online          bool    `json:"online"`
+	LastSeenAt      string  `json:"lastSeenAt"`
+	AppInfo         AppInfo `json:"appInfo"`
+	CreatedAt       string  `json:"createdAt"`
 }
 
 type GrantSnapshot struct {
@@ -162,32 +163,51 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		AuditLogs:     []AuditLogView{},
 	}
 
+	// Scope membership and account data to the same SQLite snapshot.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return snap, err
+	}
+	defer tx.Rollback()
 	// Map tenant -> pools and pool -> accounts
 	tenantPools := map[string][]string{}
-	if rows, err := s.db.Query(`SELECT tenant_id, pool_id FROM tenant_pools`); err == nil {
-		for rows.Next() {
-			var tid, pid string
-			if rows.Scan(&tid, &pid) == nil {
-				tenantPools[tid] = append(tenantPools[tid], pid)
-			}
+	rows, err := tx.Query(`SELECT tenant_id, pool_id FROM tenant_pools WHERE ?='' OR tenant_id=?`, tenantID, tenantID)
+	if err != nil {
+		return snap, err
+	}
+	for rows.Next() {
+		var tid, pid string
+		if err := rows.Scan(&tid, &pid); err != nil {
+			rows.Close()
+			return snap, err
 		}
-		rows.Close()
+		tenantPools[tid] = append(tenantPools[tid], pid)
+	}
+	if err := rows.Err(); err != nil {
+		return snap, err
 	}
 	poolAccounts := map[string][]string{}
 	accountPools := map[string][]string{}
-	if rows, err := s.db.Query(`SELECT pool_id, account_id FROM pool_accounts`); err == nil {
-		for rows.Next() {
-			var pid, aid string
-			if rows.Scan(&pid, &aid) == nil {
-				poolAccounts[pid] = append(poolAccounts[pid], aid)
-				accountPools[aid] = append(accountPools[aid], pid)
-			}
+	rows, err = tx.Query(`SELECT pool_id, account_id FROM pool_accounts
+		WHERE ?='' OR pool_id IN (SELECT pool_id FROM tenant_pools WHERE tenant_id=?)`, tenantID, tenantID)
+	if err != nil {
+		return snap, err
+	}
+	for rows.Next() {
+		var pid, aid string
+		if err := rows.Scan(&pid, &aid); err != nil {
+			rows.Close()
+			return snap, err
 		}
-		rows.Close()
+		poolAccounts[pid] = append(poolAccounts[pid], aid)
+		accountPools[aid] = append(accountPools[aid], pid)
+	}
+	if err := rows.Err(); err != nil {
+		return snap, err
 	}
 
 	// Tenants
-	tRows, err := s.db.Query(
+	tRows, err := tx.Query(
 		`SELECT t.id, t.name, t.status, t.plan_name, t.max_devices, t.max_shared_grants, t.max_leases, t.expires_at, t.created_at,
 		        (SELECT count(*) FROM devices d WHERE d.tenant_id=t.id AND d.status='active'),
 		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND g.kind='share' AND g.status IN ('active','returning')),
@@ -210,15 +230,17 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		ts.PoolIDs = nonNilStrings(tenantPools[ts.ID])
 		snap.Tenants = append(snap.Tenants, ts)
 	}
-	tRows.Close()
+	if err := tRows.Err(); err != nil {
+		return snap, err
+	}
 	snap.Summary.TotalTenants = len(snap.Tenants)
 
 	// Pools
 	var pRows *sql.Rows
 	if tenantID == "" {
-		pRows, err = s.db.Query(`SELECT id, name, description, created_at FROM pools ORDER BY created_at DESC`)
+		pRows, err = tx.Query(`SELECT id, name, description, created_at FROM pools ORDER BY created_at DESC`)
 	} else {
-		pRows, err = s.db.Query(`SELECT p.id, p.name, p.description, p.created_at FROM pools p JOIN tenant_pools tp ON tp.pool_id = p.id WHERE tp.tenant_id = ? ORDER BY p.created_at DESC`, tenantID)
+		pRows, err = tx.Query(`SELECT p.id, p.name, p.description, p.created_at FROM pools p JOIN tenant_pools tp ON tp.pool_id = p.id WHERE tp.tenant_id = ? ORDER BY p.created_at DESC`, tenantID)
 	}
 	if err != nil {
 		return snap, err
@@ -234,12 +256,14 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		ps.CreatedAt = FormatTime(created)
 		snap.Pools = append(snap.Pools, ps)
 	}
-	pRows.Close()
+	if err := pRows.Err(); err != nil {
+		return snap, err
+	}
 
 	// Accounts
 	var aRows *sql.Rows
 	if tenantID == "" {
-		aRows, err = s.db.Query(
+		aRows, err = tx.Query(
 			`SELECT a.id, a.label, a.email, a.chatgpt_account_id, a.plan_type, a.mode, a.refresh_owner, a.generation,
 			        a.proxy_url, a.has_refresh_token, a.max_shared,
 			        (SELECT count(*) FROM grants g WHERE g.account_id=a.id AND g.status IN ('active','returning')),
@@ -247,10 +271,10 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 			 FROM accounts a ORDER BY a.created_at DESC`,
 		)
 	} else {
-		aRows, err = s.db.Query(
+		aRows, err = tx.Query(
 			`SELECT DISTINCT a.id, a.label, a.email, a.chatgpt_account_id, a.plan_type, a.mode, a.refresh_owner, a.generation,
 			        '', a.has_refresh_token, a.max_shared,
-			        (SELECT count(*) FROM grants g WHERE g.account_id=a.id AND g.status IN ('active','returning')),
+			        (SELECT count(*) FROM grants g WHERE g.account_id=a.id AND g.tenant_id=tp.tenant_id AND g.status IN ('active','returning')),
 			        a.at_expires_at, a.last_refresh_at, a.last_error, a.quota_json, a.quota_updated_at, a.created_at
 			 FROM accounts a
 			 JOIN pool_accounts pa ON pa.account_id = a.id
@@ -274,6 +298,15 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		); err != nil {
 			aRows.Close()
 			return snap, err
+		}
+		if tenantID == "" {
+			as.ProxyURL = s.redactProxy(as.ProxyURL)
+			as.LastError = s.sanitizeText(as.LastError)
+		} else {
+			as.LastError = ""
+			if as.Mode == ModeNeedsRelogin || as.Mode == ModeLeaseLost {
+				as.LastError = "账号凭据异常，等待平台管理员处理"
+			}
 		}
 		as.HasRefreshToken = hasRT != 0
 		as.ATExpiresAt = FormatTime(atExp)
@@ -300,10 +333,12 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		}
 		snap.Accounts = append(snap.Accounts, as)
 	}
-	aRows.Close()
+	if err := aRows.Err(); err != nil {
+		return snap, err
+	}
 
 	// Devices
-	dRows, err := s.db.Query(
+	dRows, err := tx.Query(
 		`SELECT d.id, d.tenant_id, t.name, d.name, d.os, d.arch, d.hostname, d.cert_fingerprint, d.status, d.last_seen_at, d.app_info_json, d.created_at
 		 FROM devices d JOIN tenants t ON t.id = d.tenant_id
 		 WHERE (? = '' OR d.tenant_id = ?)
@@ -338,10 +373,22 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		}
 		snap.Devices = append(snap.Devices, ds)
 	}
-	dRows.Close()
+	if err := dRows.Err(); err != nil {
+		return snap, err
+	}
+	if tenantID != "" {
+		for i := range snap.Accounts {
+			owner := &snap.Accounts[i].RefreshOwner
+			if id, ok := strings.CutPrefix(*owner, "device:"); ok {
+				if _, own := deviceOnlineMap[id]; !own {
+					*owner = "leased_other"
+				}
+			}
+		}
+	}
 
 	// Grants (active & returning first, then recent closed)
-	gRows, err := s.db.Query(
+	gRows, err := tx.Query(
 		`SELECT g.id, g.tenant_id, t.name, g.account_id, a.label, a.email, g.device_id, d.name,
 		        g.kind, g.status, g.starts_at, g.ends_at, g.last_ack_generation, g.last_push_at
 		 FROM grants g
@@ -370,11 +417,13 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		snap.Summary.ActiveGrants++
 		snap.Grants = append(snap.Grants, gs)
 	}
-	gRows.Close()
+	if err := gRows.Err(); err != nil {
+		return snap, err
+	}
 
 	// Token events (platform only or visible accounts)
 	if tenantID == "" {
-		eRows, err := s.db.Query(
+		eRows, err := tx.Query(
 			`SELECT e.id, e.account_id, a.label, e.generation, e.source, e.kind, e.detail, e.at
 			 FROM token_events e JOIN accounts a ON a.id = e.account_id
 			 ORDER BY e.at DESC, e.rowid DESC LIMIT 150`,
@@ -389,14 +438,17 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 				eRows.Close()
 				return snap, err
 			}
+			ev.Detail = s.sanitizeText(ev.Detail)
 			ev.At = FormatTime(at)
 			snap.TokenEvents = append(snap.TokenEvents, ev)
 		}
-		eRows.Close()
+		if err := eRows.Err(); err != nil {
+			return snap, err
+		}
 	}
 
 	// Audit logs
-	lRows, err := s.db.Query(
+	lRows, err := tx.Query(
 		`SELECT id, tenant_id, actor, action, target_type, target_id, detail, at
 		 FROM audit_logs WHERE (? = '' OR tenant_id = ?)
 		 ORDER BY at DESC, rowid DESC LIMIT 200`, tenantID, tenantID,
@@ -411,10 +463,13 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 			lRows.Close()
 			return snap, err
 		}
+		lv.Detail = s.sanitizeText(lv.Detail)
 		lv.At = FormatTime(at)
 		snap.AuditLogs = append(snap.AuditLogs, lv)
 	}
-	lRows.Close()
+	if err := lRows.Err(); err != nil {
+		return snap, err
+	}
 
 	return snap, nil
 }

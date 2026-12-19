@@ -43,6 +43,8 @@ type pkceFlow struct {
 }
 
 type flowManager struct {
+	closed  bool
+	wg      sync.WaitGroup
 	mu      sync.Mutex
 	devices map[string]*deviceFlow
 	pkces   map[string]*pkceFlow
@@ -75,6 +77,8 @@ func (m *flowManager) cleanupLocked(now time.Time) {
 func (m *flowManager) CancelAll() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.closed = true
+	clear(m.pkces)
 	for _, f := range m.devices {
 		if f.Status == "pending" {
 			f.Status = "cancelled"
@@ -139,14 +143,11 @@ func (s *Server) startDeviceFlow(ctx context.Context, label, proxyURL string, ma
 		if err != nil {
 			return nil, err
 		}
-		if proxyURL == "" {
+		if proxyURL == "" || proxyURL == oauth.RedactProxyURL(acc.ProxyURL) {
 			proxyURL = acc.ProxyURL
 		}
 		if label == "" {
 			label = acc.Label
-		}
-		if maxShared <= 0 {
-			maxShared = acc.MaxShared
 		}
 	}
 	ch, err := s.oauth.StartDeviceAuth(ctx, proxyURL)
@@ -171,10 +172,17 @@ func (s *Server) startDeviceFlow(ctx context.Context, label, proxyURL string, ma
 
 	s.flows.mu.Lock()
 	s.flows.cleanupLocked(s.store.Now())
+	if s.flows.closed {
+		s.flows.mu.Unlock()
+		cancel()
+		return nil, context.Canceled
+	}
 	s.flows.devices[f.ID] = f
+	s.flows.wg.Go(func() {
+		defer cancel()
+		s.pollDeviceFlow(flowCtx, f.ID, ch.DeviceAuthID, ch.UserCode, proxyURL, time.Duration(ch.IntervalSec)*time.Second)
+	})
 	s.flows.mu.Unlock()
-
-	go s.pollDeviceFlow(flowCtx, f.ID, ch.DeviceAuthID, ch.UserCode, proxyURL, time.Duration(ch.IntervalSec)*time.Second)
 	return f, nil
 }
 
@@ -232,7 +240,7 @@ func (s *Server) pollDeviceFlow(ctx context.Context, flowID, deviceAuthID, userC
 			return
 		}
 
-		accID, prevRT, wipedDevices, err := s.store.UpsertAccount(store.AccountUpsertInput{
+		accID, prevRT, wipedDevices, err := s.coord.UpsertReauthAccount(store.AccountUpsertInput{
 			ReauthAccountID:  reauthID,
 			Label:            label,
 			Email:            authRes.UserInfo.Email,
@@ -242,6 +250,7 @@ func (s *Server) pollDeviceFlow(ctx context.Context, flowID, deviceAuthID, userC
 			PlanType:         authRes.UserInfo.PlanType,
 			ProxyURL:         proxy,
 			MaxShared:        maxSh,
+			SetMaxShared:     maxSh > 0,
 			ATExpiresAt:      authRes.ATExpiresAt,
 			Bundle:           authRes.Bundle,
 			SourceKind:       "login",
@@ -275,7 +284,7 @@ func (s *Server) finishDeviceFlowError(flowID, msg string) {
 	defer s.flows.mu.Unlock()
 	if f, ok := s.flows.devices[flowID]; ok && (f.Status == "pending" || f.Status == "completing") {
 		f.Status = "failed"
-		f.Error = msg
+		f.Error = oauth.SanitizeText(msg)
 		if f.cancel != nil {
 			f.cancel()
 		}
@@ -288,14 +297,11 @@ func (s *Server) startPKCEFlow(label, proxyURL string, maxShared int, reauthAcco
 		if err != nil {
 			return nil, nil, err
 		}
-		if proxyURL == "" {
+		if proxyURL == "" || proxyURL == oauth.RedactProxyURL(acc.ProxyURL) {
 			proxyURL = acc.ProxyURL
 		}
 		if label == "" {
 			label = acc.Label
-		}
-		if maxShared <= 0 {
-			maxShared = acc.MaxShared
 		}
 	}
 	ch, err := s.oauth.StartPKCE()
@@ -315,6 +321,10 @@ func (s *Server) startPKCEFlow(label, proxyURL string, maxShared int, reauthAcco
 	}
 	s.flows.mu.Lock()
 	s.flows.cleanupLocked(s.store.Now())
+	if s.flows.closed {
+		s.flows.mu.Unlock()
+		return nil, nil, context.Canceled
+	}
 	s.flows.pkces[pf.ID] = pf
 	s.flows.mu.Unlock()
 	return pf, ch, nil

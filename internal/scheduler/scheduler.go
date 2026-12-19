@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -41,6 +42,11 @@ type backoffState struct {
 	nextTry  time.Time
 }
 
+type accountLock struct {
+	sync.Mutex
+	refs int // guarded by locksMu, includes waiters
+}
+
 // Coordinator serializes per-account token operations and runs background maintenance loops.
 type Coordinator struct {
 	store *store.Store
@@ -49,13 +55,14 @@ type Coordinator struct {
 	cfg   Config
 
 	locksMu  sync.Mutex
-	accLocks map[string]*sync.Mutex
+	accLocks map[string]*accountLock
 
 	backoffMu sync.Mutex
 	backoffs  map[string]backoffState
 }
 
 func New(st *store.Store, oa *oauth.Client, h *hub.Hub, cfg Config) *Coordinator {
+	st.SetOAuthRedactors(oauth.SanitizeText, oauth.RedactProxyURL)
 	def := DefaultConfig()
 	if cfg.RefreshInterval <= 0 {
 		cfg.RefreshInterval = def.RefreshInterval
@@ -80,21 +87,34 @@ func New(st *store.Store, oa *oauth.Client, h *hub.Hub, cfg Config) *Coordinator
 		oauth:    oa,
 		hub:      h,
 		cfg:      cfg,
-		accLocks: make(map[string]*sync.Mutex),
+		accLocks: make(map[string]*accountLock),
 		backoffs: make(map[string]backoffState),
 	}
 }
 
 func (c *Coordinator) lockAccount(accountID string) func() {
+	return c.lockKey("account:" + accountID)
+}
+
+func (c *Coordinator) lockKey(key string) func() {
 	c.locksMu.Lock()
-	mu, ok := c.accLocks[accountID]
+	mu, ok := c.accLocks[key]
 	if !ok {
-		mu = &sync.Mutex{}
-		c.accLocks[accountID] = mu
+		mu = &accountLock{}
+		c.accLocks[key] = mu
 	}
+	mu.refs++
 	c.locksMu.Unlock()
 	mu.Lock()
-	return mu.Unlock
+	return func() {
+		mu.Unlock()
+		c.locksMu.Lock()
+		mu.refs--
+		if mu.refs == 0 {
+			delete(c.accLocks, key)
+		}
+		c.locksMu.Unlock()
+	}
 }
 
 func (c *Coordinator) canAttempt(accountID string) bool {
@@ -129,62 +149,159 @@ func (c *Coordinator) clearFailure(accountID string) {
 	c.backoffMu.Unlock()
 }
 
-// RefreshAccount refreshes a server-owned account and broadcasts the new AT to all online Mode A devices.
-func (c *Coordinator) RefreshAccount(ctx context.Context, accountID, reason string) (int64, int64, error) {
-	unlock := c.lockAccount(accountID)
-	defer unlock()
+// UpsertReauthAccount serializes all replacements with refresh and grant issuance.
+// Forced imports preflight the original token before consuming it upstream.
+func (c *Coordinator) UpsertReauthAccount(in store.AccountUpsertInput) (string, string, []string, error) {
+	// A stale ID token must not conceal the identity of a different access
+	// token in an imported auth.json. Check before consuming its RT.
+	if in.SourceKind == "import" {
+		access := oauth.ExtractUserInfo("", in.Bundle.AccessToken)
+		if (access.ChatGPTAccountID != "" && in.ChatGPTAccountID != "" && access.ChatGPTAccountID != in.ChatGPTAccountID) ||
+			(access.ChatGPTUserID != "" && in.ChatGPTUserID != "" && access.ChatGPTUserID != in.ChatGPTUserID) {
+			return "", "", nil, fmt.Errorf("%w: 导入的访问令牌与身份令牌不属于同一账号", store.ErrConflict)
+		}
+	}
+	if in.SourceKind == "import" && in.Bundle.HasRefreshToken() {
+		defer c.lockKey("import:" + store.HashSHA256(in.Bundle.RefreshToken))()
+	}
+	if in.ReauthAccountID != "" {
+		defer c.lockAccount(in.ReauthAccountID)()
+	}
+	if in.ForceRefresh && in.Bundle.HasRefreshToken() {
+		if err := c.store.CheckAccountImport(in); err != nil {
+			return "", "", nil, err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		res, err := c.oauth.Refresh(ctx, in.Bundle.RefreshToken, in.ProxyURL)
+		cancel()
+		if err != nil {
+			return "", "", nil, fmt.Errorf("%w: %s", ErrImportRefresh, oauth.SanitizeError(err))
+		}
+		in.Email = cmp.Or(res.UserInfo.Email, in.Email)
+		in.ChatGPTAccountID = cmp.Or(res.UserInfo.ChatGPTAccountID, in.ChatGPTAccountID)
+		in.ChatGPTUserID = cmp.Or(res.UserInfo.ChatGPTUserID, in.ChatGPTUserID)
+		in.OrgID = cmp.Or(res.UserInfo.OrgID, in.OrgID)
+		in.PlanType = cmp.Or(res.UserInfo.PlanType, in.PlanType)
+		res.Bundle.IDToken = cmp.Or(res.Bundle.IDToken, in.Bundle.IDToken)
+		in.Bundle, in.ATExpiresAt = res.Bundle, res.ATExpiresAt
+	}
+	id, prev, devices, err := c.store.UpsertAccount(in)
+	if err == nil && in.ReauthAccountID != "" {
+		c.clearFailure(id)
+	}
+	return id, prev, devices, err
+}
 
+var ErrImportRefresh = errors.New("导入强刷失败")
+
+// RefreshAccount is the explicit administrator operation. Automated callers
+// recheck their eligibility after acquiring the same lock.
+func (c *Coordinator) RefreshAccount(ctx context.Context, accountID, reason string) (int64, int64, error) {
+	defer c.lockAccount(accountID)()
 	acc, bundle, err := c.store.GetAccountTokens(accountID)
 	if err != nil {
 		return 0, 0, err
 	}
-	if acc.RefreshOwner != store.RefreshOwnerServer {
-		return 0, 0, fmt.Errorf("%w: 当前刷新权由 %s 持有，服务端禁止刷新", store.ErrConflict, acc.RefreshOwner)
+	gen, res, err := c.refreshLocked(ctx, acc, bundle, reason, false)
+	if err != nil {
+		return 0, 0, err
 	}
-	if acc.Mode != store.ModeIdle && acc.Mode != store.ModeShared {
-		return 0, 0, fmt.Errorf("%w: 当前状态 (%s) 不可刷新", store.ErrConflict, acc.Mode)
+	return gen, res.ATExpiresAt, nil
+}
+
+// refreshLocked retains server ownership until the upstream result is durable.
+// Once a rotation starts, a cancelled HTTP request must not lose its response.
+func (c *Coordinator) refreshLocked(ctx context.Context, acc store.Account, bundle vault.TokenBundle, reason string, requireRotation bool) (int64, *oauth.AuthResult, error) {
+	if acc.RefreshOwner != store.RefreshOwnerServer || (acc.Mode != store.ModeIdle && acc.Mode != store.ModeShared) {
+		return 0, nil, fmt.Errorf("%w: 当前账号状态不允许服务端刷新", store.ErrConflict)
 	}
 	if !bundle.HasRefreshToken() {
-		return 0, 0, fmt.Errorf("%w: 该账号缺少 refresh_token，仅支持 AT 导入", store.ErrConflict)
+		return 0, nil, fmt.Errorf("%w: 该账号缺少 refresh_token，仅支持 AT 导入", store.ErrConflict)
 	}
-
-	res, err := c.oauth.Refresh(ctx, bundle.RefreshToken, acc.ProxyURL)
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
+	defer cancel()
+	res, err := c.oauth.Refresh(refreshCtx, bundle.RefreshToken, acc.ProxyURL)
 	if err != nil {
+		msg := oauth.SanitizeError(err)
+		var saveErr error
 		if errors.Is(err, oauth.ErrTerminalAuth) {
-			_ = c.store.MarkAccountNeedsRelogin(accountID, err.Error())
-			c.clearFailure(accountID)
-			return 0, 0, err
+			saveErr = c.store.MarkAccountNeedsRelogin(acc.ID, acc.Generation, msg)
+			c.clearFailure(acc.ID)
+		} else {
+			saveErr = c.store.RecordAccountTransientError(acc.ID, acc.Generation, msg)
+			if saveErr == nil {
+				c.recordFailure(acc.ID)
+			}
 		}
-		_ = c.store.RecordAccountTransientError(accountID, err.Error())
-		c.recordFailure(accountID)
-		return 0, 0, err
+		if saveErr != nil && !errors.Is(saveErr, store.ErrGenerationConflict) {
+			log.Printf("record refresh failure for %s: %s", acc.ID, oauth.SanitizeError(saveErr))
+		}
+		return 0, nil, err
 	}
-
-	if res.Bundle.IDToken == "" {
-		res.Bundle.IDToken = bundle.IDToken
+	if requireRotation && (!res.RotatedRT || !res.Bundle.HasRefreshToken()) {
+		return 0, nil, fmt.Errorf("%w: 上游未轮换新 refresh_token，禁止发放独占租约", store.ErrConflict)
 	}
-	if res.Bundle.ChatGPTAccountID == "" {
-		res.Bundle.ChatGPTAccountID = bundle.ChatGPTAccountID
-	}
-
-	nextGen, err := c.store.CommitServerRefresh(
-		accountID, acc.Generation, res.Bundle,
-		res.UserInfo.Email, res.UserInfo.ChatGPTAccountID, res.UserInfo.PlanType,
-		res.ATExpiresAt, reason,
-	)
+	res.Bundle.IDToken = cmp.Or(res.Bundle.IDToken, bundle.IDToken)
+	res.Bundle.ChatGPTAccountID = cmp.Or(res.Bundle.ChatGPTAccountID, bundle.ChatGPTAccountID)
+	gen, err := c.store.CommitServerRefresh(acc.ID, acc.Generation, res.Bundle, res.UserInfo.Email,
+		res.UserInfo.ChatGPTAccountID, res.UserInfo.PlanType, res.ATExpiresAt, reason)
 	if err != nil {
-		return 0, 0, err
+		return 0, nil, err
 	}
-	c.clearFailure(accountID)
-
-	// Push updated AT to all online Mode A share devices immediately.
+	c.clearFailure(acc.ID)
+	// Even a successful response can contain an AT shorter than RefreshLead.
+	// Coalesce queued pulls until the next normal refresh opportunity.
+	if res.ATExpiresAt > 0 && res.ATExpiresAt-c.store.Now().Unix() <= int64(c.cfg.RefreshLead/time.Second) {
+		c.backoffMu.Lock()
+		c.backoffs[acc.ID] = backoffState{nextTry: c.store.Now().Add(30 * time.Second)}
+		c.backoffMu.Unlock()
+	}
 	if acc.Mode == store.ModeShared {
-		updatedAcc, err := c.store.GetAccount(accountID)
-		if err == nil {
-			c.broadcastModeATokens(updatedAcc, res.Bundle)
+		if updated, err := c.store.GetAccount(acc.ID); err == nil && updated.Generation == gen {
+			c.broadcastModeATokens(updated, res.Bundle)
 		}
 	}
-	return nextGen, res.ATExpiresAt, nil
+	return gen, res, nil
+}
+
+// PullRefreshModeA merges concurrent pulls by checking the current generation,
+// expiry and backoff again under the account lock.
+func (c *Coordinator) PullRefreshModeA(ctx context.Context, deviceID string) error {
+	g, valid, err := c.store.CheckActiveGrantValid(deviceID)
+	if err != nil || !valid || g.Kind != store.GrantShare || g.Status != store.GrantStatusActive {
+		return err
+	}
+	defer c.lockAccount(g.AccountID)()
+	acc, bundle, err := c.store.GetAccountTokens(g.AccountID)
+	if err != nil {
+		return err
+	}
+	current, valid, err := c.store.CheckActiveGrantValid(deviceID)
+	if err != nil || !valid || current.ID != g.ID {
+		return err
+	}
+	if c.canAttempt(acc.ID) && c.refreshDue(acc) {
+		_, _, err = c.refreshLocked(ctx, acc, bundle, "响应设备兜底拉取请求", false)
+		if err == nil || errors.Is(err, oauth.ErrTerminalAuth) {
+			return err // A successful refresh already broadcast the fresh AT.
+		}
+	}
+	if acc.ATExpiresAt == 0 || acc.ATExpiresAt > c.store.Now().Unix() {
+		c.sendTokens(*g, acc, bundle)
+	}
+	return err
+}
+
+func (c *Coordinator) refreshDue(acc store.Account) bool {
+	if !acc.HasRefreshToken || acc.RefreshOwner != store.RefreshOwnerServer || (acc.Mode != store.ModeShared && acc.Mode != store.ModeIdle) {
+		return false
+	}
+	now := c.store.Now().Unix()
+	if acc.ATExpiresAt == 0 {
+		return now-acc.LastRefreshAt >= 600
+	}
+	lead := max(int64(c.cfg.RefreshLead/time.Second), (acc.ATExpiresAt-acc.LastRefreshAt)/3)
+	return acc.ATExpiresAt-now <= lead
 }
 
 func (c *Coordinator) broadcastModeATokens(acc store.Account, bundle vault.TokenBundle) int {
@@ -194,95 +311,111 @@ func (c *Coordinator) broadcastModeATokens(acc store.Account, bundle vault.Token
 	}
 	pushed := 0
 	for _, g := range grants {
-		msg := hub.BuildTokenPush(g, acc, bundle)
-		if c.hub.Send(g.DeviceID, msg) {
-			_ = c.store.RecordGrantPush(g.ID)
+		if c.sendTokens(g, acc, bundle) {
 			pushed++
 		}
 	}
 	return pushed
 }
 
-// IssueGrant dispatches either Mode A (share) or Mode B (exclusive lease with mandatory pre-rotation).
-func (c *Coordinator) IssueGrant(ctx context.Context, accountID, deviceID, kind, scopeTenantID string, minutes int, actor string) (store.Grant, store.Account, bool, error) {
-	unlock := c.lockAccount(accountID)
-	defer unlock()
-
-	if kind == store.GrantShare {
-		g, acc, err := c.store.CreateShareGrant(accountID, deviceID, scopeTenantID, minutes, actor)
-		if err != nil {
-			return g, acc, false, err
+// sendTokens revalidates the exact grant after loading credentials. Never
+// substitute a replacement grant or replay an acknowledged lease backup.
+func (c *Coordinator) sendTokens(g store.Grant, acc store.Account, bundle vault.TokenBundle) bool {
+	cur, valid, err := c.store.CheckActiveGrantValid(g.DeviceID)
+	if err != nil || !valid || cur.ID != g.ID || cur.AccountID != acc.ID || cur.Status != store.GrantStatusActive {
+		return false
+	}
+	if cur.Kind == store.GrantLease {
+		if acc.RefreshOwner != store.DeviceOwner(g.DeviceID) || acc.Mode != store.ModeLeased {
+			return false
 		}
-		_, bundle, err := c.store.GetAccountTokens(accountID)
-		if err != nil {
-			return g, acc, false, err
+		if cur.LastAckGeneration > 0 {
+			return c.hub.Send(g.DeviceID, hub.BuildGrantState(*cur, acc, false))
 		}
-		pushed := c.hub.Send(deviceID, hub.BuildTokenPush(g, acc, bundle))
-		if pushed {
-			_ = c.store.RecordGrantPush(g.ID)
-		}
-		return g, acc, pushed, nil
+	} else if acc.Mode != store.ModeShared || acc.RefreshOwner != store.RefreshOwnerServer {
+		return false
 	}
-
-	// Mode B (Exclusive Lease): validate fast, force-rotate RT once on server, then transfer refresh_owner to device.
-	_, acc, err := c.store.ValidateGrantPreconditions(accountID, deviceID, store.GrantLease, scopeTenantID, minutes)
-	if err != nil {
-		return store.Grant{}, acc, false, err
+	if !c.hub.Send(g.DeviceID, hub.BuildTokenPush(*cur, acc, bundle)) {
+		return false
 	}
-	_, oldBundle, err := c.store.GetAccountTokens(accountID)
-	if err != nil {
-		return store.Grant{}, acc, false, err
-	}
-	res, err := c.oauth.Refresh(ctx, oldBundle.RefreshToken, acc.ProxyURL)
-	if err != nil {
-		if errors.Is(err, oauth.ErrTerminalAuth) {
-			_ = c.store.MarkAccountNeedsRelogin(accountID, "租约发放前强刷失败: "+err.Error())
-		} else {
-			_ = c.store.RecordAccountTransientError(accountID, "租约发放前强刷失败: "+err.Error())
-		}
-		return store.Grant{}, acc, false, fmt.Errorf("租约发放前强制刷新 RT 失败: %w", err)
-	}
-	if res.Bundle.IDToken == "" {
-		res.Bundle.IDToken = oldBundle.IDToken
-	}
-	if res.Bundle.ChatGPTAccountID == "" {
-		res.Bundle.ChatGPTAccountID = oldBundle.ChatGPTAccountID
-	}
-
-	g, leasedAcc, err := c.store.CreateLeaseGrant(accountID, deviceID, scopeTenantID, minutes, acc.Generation, res.Bundle, res.ATExpiresAt, actor)
-	if err != nil {
-		return g, leasedAcc, false, err
-	}
-	pushed := c.hub.Send(deviceID, hub.BuildTokenPush(g, leasedAcc, res.Bundle))
-	if pushed {
-		_ = c.store.RecordGrantPush(g.ID)
-	}
-	return g, leasedAcc, pushed, nil
+	_ = c.store.RecordGrantPush(g.ID)
+	return true
 }
 
-// PushCurrentStateToDevice sends the device's current active token or returning lease_return command.
+// IssueGrant persists a pre-lease rotation independently of the grant transaction.
+// A device or quota race can fail the handoff but cannot roll back the new RT.
+func (c *Coordinator) IssueGrant(ctx context.Context, accountID, deviceID, kind, scopeTenantID string, minutes int, actor string) (store.Grant, store.Account, bool, error) {
+	defer c.lockAccount(accountID)()
+	var g store.Grant
+	var acc store.Account
+	var bundle vault.TokenBundle
+	var err error
+	switch kind {
+	case store.GrantShare:
+		g, acc, err = c.store.CreateShareGrant(accountID, deviceID, scopeTenantID, minutes, actor)
+		if err == nil {
+			acc, bundle, err = c.store.GetAccountTokens(accountID)
+		}
+	case store.GrantLease:
+		_, pre, err := c.store.ValidateGrantPreconditions(accountID, deviceID, kind, scopeTenantID, minutes)
+		if err != nil {
+			return g, acc, false, err
+		}
+		current, old, err := c.store.GetAccountTokens(accountID)
+		if err != nil {
+			return g, acc, false, err
+		}
+		if current.Generation != pre.Generation || current.Mode != store.ModeIdle {
+			return g, acc, false, store.ErrGenerationConflict
+		}
+		rotatedGen, res, err := c.refreshLocked(ctx, current, old, "独占租约发放前强刷", true)
+		if err != nil {
+			return g, acc, false, err
+		}
+		bundle = res.Bundle
+		leased, updated, grantErr := c.store.CreateLeaseGrant(accountID, deviceID, scopeTenantID, minutes, rotatedGen, bundle, res.ATExpiresAt, actor)
+		if grantErr != nil {
+			return leased, updated, false, grantErr
+		}
+		g, acc = leased, updated
+	default:
+		return g, acc, false, fmt.Errorf("%w: 无效的授权模式，仅支持 share 或 lease", store.ErrInvalid)
+	}
+	if err != nil {
+		return g, acc, false, err
+	}
+	return g, acc, c.sendTokens(g, acc, bundle), nil
+}
+
+// PushCurrentStateToDevice sends no credentials for invalid or returning grants.
 func (c *Coordinator) PushCurrentStateToDevice(deviceID string) bool {
-	g, err := c.store.GetActiveGrantForDevice(deviceID)
+	g, valid, err := c.store.CheckActiveGrantValid(deviceID)
 	if err != nil || g == nil {
 		return false
 	}
 	if g.Status == store.GrantStatusReturning {
-		return c.hub.Send(deviceID, hub.ServerMessage{
-			Type:      "lease_return",
-			GrantID:   g.ID,
-			AccountID: g.AccountID,
-			Reason:    "租约已到期或被管理员收回，请上传最新凭据并清空本地文件",
-		})
+		return c.sendLeaseReturn(*g)
 	}
-	acc, bundle, err := c.store.GetAccountTokens(g.AccountID)
-	if err != nil {
+	if !valid {
 		return false
 	}
-	if c.hub.Send(deviceID, hub.BuildTokenPush(*g, acc, bundle)) {
-		_ = c.store.RecordGrantPush(g.ID)
-		return true
+	if g.Kind == store.GrantLease && g.LastAckGeneration > 0 {
+		acc, err := c.store.GetAccount(g.AccountID)
+		return err == nil && c.sendTokens(*g, acc, vault.TokenBundle{})
 	}
-	return false
+	acc, bundle, err := c.store.GetAccountTokens(g.AccountID)
+	return err == nil && c.sendTokens(*g, acc, bundle)
+}
+
+func (c *Coordinator) sendLeaseReturn(g store.Grant) bool {
+	acc, err := c.store.GetAccount(g.AccountID)
+	if err != nil || acc.RefreshOwner != store.DeviceOwner(g.DeviceID) {
+		return false
+	}
+	msg := hub.BuildGrantState(g, acc, false)
+	msg.Type = "lease_return"
+	msg.Reason = "租约已到期或被管理员收回，请上传最新凭据并清空本地文件"
+	return c.hub.Send(g.DeviceID, msg)
 }
 
 // CheckAccountUsage probes /backend-api/wham/usage and persists the quota snapshot.
@@ -314,27 +447,43 @@ func (c *Coordinator) RunTick(ctx context.Context) {
 func (c *Coordinator) runRefreshPass(ctx context.Context) {
 	candidates, err := c.store.ListRefreshCandidates(int64(c.cfg.RefreshLead.Seconds()))
 	if err != nil {
-		log.Printf("scheduler refresh list error: %v", err)
+		log.Printf("scheduler refresh list error: %s", oauth.SanitizeError(err))
 		return
 	}
 	for _, acc := range candidates {
 		if ctx.Err() != nil {
 			return
 		}
-		if !c.canAttempt(acc.ID) {
-			continue
-		}
-		if _, _, err := c.RefreshAccount(ctx, acc.ID, "定时提前续签"); err != nil {
-			log.Printf("scheduler refresh account %s failed: %v", acc.ID, err)
+		if err := c.refreshCandidate(ctx, acc); err != nil {
+			log.Printf("scheduler refresh account %s failed: %s", acc.ID, oauth.SanitizeError(err))
 		}
 	}
 }
 
+func (c *Coordinator) refreshCandidate(ctx context.Context, candidate store.Account) error {
+	defer c.lockAccount(candidate.ID)()
+	if ctx.Err() != nil || !c.canAttempt(candidate.ID) {
+		return nil
+	}
+	acc, bundle, err := c.store.GetAccountTokens(candidate.ID)
+	if err != nil || acc.Generation != candidate.Generation || !c.refreshDue(acc) {
+		return err
+	}
+	_, _, err = c.refreshLocked(ctx, acc, bundle, "定时提前续签", false)
+	return err
+}
+
 func (c *Coordinator) runExpiryPass() {
+	if err := c.ExpireGrants(); err != nil {
+		log.Printf("scheduler expiry pass error: %s", oauth.SanitizeError(err))
+	}
+}
+
+// ExpireGrants also runs synchronously after a tenant suspension.
+func (c *Coordinator) ExpireGrants() error {
 	expiredShares, returningLeases, lostLeases, err := c.store.ExpireGrants(int64(c.cfg.LeaseOfflineTimeout.Seconds()))
 	if err != nil {
-		log.Printf("scheduler expiry pass error: %v", err)
-		return
+		return err
 	}
 	for _, g := range expiredShares {
 		c.hub.Send(g.DeviceID, hub.ServerMessage{
@@ -345,12 +494,7 @@ func (c *Coordinator) runExpiryPass() {
 		})
 	}
 	for _, g := range returningLeases {
-		c.hub.Send(g.DeviceID, hub.ServerMessage{
-			Type:      "lease_return",
-			GrantID:   g.ID,
-			AccountID: g.AccountID,
-			Reason:    "独占租约已到期或已发起收回，请回传最新凭据并清空本地文件",
-		})
+		c.sendLeaseReturn(g)
 	}
 	for _, g := range lostLeases {
 		c.hub.Send(g.DeviceID, hub.ServerMessage{
@@ -360,6 +504,7 @@ func (c *Coordinator) runExpiryPass() {
 			Reason:    "租约失联已失效，请清除本地凭据",
 		})
 	}
+	return nil
 }
 
 func (c *Coordinator) runQuotaPass(ctx context.Context) {
@@ -377,23 +522,23 @@ func (c *Coordinator) runQuotaPass(ctx context.Context) {
 
 // Run starts the background refresh, lease expiry, and quota polling goroutines until ctx is cancelled.
 func (c *Coordinator) Run(ctx context.Context) {
-	refreshTicker := time.NewTicker(c.cfg.RefreshInterval)
-	expiryTicker := time.NewTicker(c.cfg.ExpiryInterval)
-	quotaTicker := time.NewTicker(c.cfg.QuotaInterval)
-	defer refreshTicker.Stop()
-	defer expiryTicker.Stop()
-	defer quotaTicker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-refreshTicker.C:
-			c.runRefreshPass(ctx)
-		case <-expiryTicker.C:
-			c.runExpiryPass()
-		case <-quotaTicker.C:
-			c.runQuotaPass(ctx)
-		}
+	var wg sync.WaitGroup
+	start := func(interval time.Duration, pass func()) {
+		wg.Go(func() {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					pass()
+				}
+			}
+		})
 	}
+	start(c.cfg.RefreshInterval, func() { c.runRefreshPass(ctx) })
+	start(c.cfg.ExpiryInterval, c.runExpiryPass)
+	start(c.cfg.QuotaInterval, func() { c.runQuotaPass(ctx) })
+	wg.Wait()
 }

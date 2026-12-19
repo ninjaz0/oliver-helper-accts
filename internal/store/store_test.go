@@ -2,8 +2,12 @@ package store
 
 import (
 	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -121,18 +125,18 @@ func TestSingleRefreshOwnerAndModeExclusivity(t *testing.T) {
 
 	// 3. Device uploads rotated RT with gen=3 -> accepted; stale gen=2 -> ignored.
 	rotated := vault.TokenBundle{AccessToken: "at-3", RefreshToken: "rt-3", IDToken: "id-3", ChatGPTAccountID: "cg-1"}
-	accepted, err := st.AcceptLeaseTokenUpload(lease.ID, accID, dev1.ID, 3, rotated, now.Add(8*time.Hour).Unix())
+	accepted, err := st.AcceptLeaseTokenUpload(lease.ID, accID, dev1.ID, 3, rotated, "cg-1", "", now.Add(8*time.Hour).Unix())
 	if err != nil || !accepted {
 		t.Fatalf("expected gen=3 upload accepted, got accepted=%v err=%v", accepted, err)
 	}
-	staleAccepted, err := st.AcceptLeaseTokenUpload(lease.ID, accID, dev1.ID, 2, fresh, now.Add(6*time.Hour).Unix())
-	if err != nil || staleAccepted {
+	staleAccepted, err := st.AcceptLeaseTokenUpload(lease.ID, accID, dev1.ID, 2, fresh, "cg-1", "", now.Add(6*time.Hour).Unix())
+	if !errors.Is(err, ErrConflict) || staleAccepted {
 		t.Fatalf("expected stale gen=2 rejected, got accepted=%v err=%v", staleAccepted, err)
 	}
 
 	// Wrong device upload must be rejected.
-	wrongAccepted, err := st.AcceptLeaseTokenUpload(lease.ID, accID, dev2.ID, 99, rotated, now.Add(8*time.Hour).Unix())
-	if err != nil || wrongAccepted {
+	wrongAccepted, err := st.AcceptLeaseTokenUpload(lease.ID, accID, dev2.ID, 99, rotated, "cg-1", "", now.Add(8*time.Hour).Unix())
+	if !errors.Is(err, ErrForbidden) || wrongAccepted {
 		t.Fatalf("expected wrong device upload rejected, got accepted=%v err=%v", wrongAccepted, err)
 	}
 
@@ -316,5 +320,366 @@ func TestRotateShareGrantAtomicPreservesExpiryAndProtectsLease(t *testing.T) {
 	leaseAfter, _ := st.GetActiveGrantForDevice(dev1.ID)
 	if leaseAfter == nil || leaseAfter.Status != GrantStatusActive {
 		t.Fatalf("rotate mutated lease status: %+v", leaseAfter)
+	}
+}
+
+func TestExistingDBWithWrongMasterKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	key := make([]byte, 32)
+	right, _ := vault.New(key)
+	key[0]++
+	wrong, _ := vault.New(key)
+	open := func() *Store {
+		t.Helper()
+		st, err := Open(path, right)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	rejectWrong := func() {
+		t.Helper()
+		if bad, err := Open(path, wrong); !errors.Is(err, vault.ErrMasterKeyMismatch) {
+			if bad != nil {
+				bad.Close()
+			}
+			t.Fatalf("expected key mismatch, got %v", err)
+		}
+	}
+	st := open()
+	st.Close()
+	rejectWrong()
+	st = open()
+	in := AccountUpsertInput{Bundle: vault.TokenBundle{RefreshToken: "legacy"}}
+	_, _, _, err := st.UpsertAccount(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`DELETE FROM meta; DROP INDEX idx_accounts_rt_fingerprint; ALTER TABLE accounts DROP COLUMN rt_fingerprint`); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	rejectWrong()
+	st = open()
+	defer st.Close()
+	if _, _, _, err := st.UpsertAccount(in); !errors.Is(err, ErrConflict) {
+		t.Fatalf("legacy fingerprint was not migrated: %v", err)
+	}
+	if _, err := st.db.Exec(`DELETE FROM accounts`); err != nil {
+		t.Fatal(err)
+	}
+	rejectWrong()
+}
+
+func TestDuplicateRefreshTokenImportRejected(t *testing.T) {
+	st := openTestStore(t)
+	in := AccountUpsertInput{ChatGPTAccountID: "a", ChatGPTUserID: "u", MaxShared: 9, Bundle: vault.TokenBundle{AccessToken: "at", RefreshToken: "rt"}}
+	id, _, _, err := st.UpsertAccount(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := in
+	other.ChatGPTAccountID = "b"
+	if _, _, _, err := st.UpsertAccount(other); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate RT: %v", err)
+	}
+	other.Bundle.RefreshToken = "rt2"
+	second, _, _, err := st.UpsertAccount(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.Bundle.RefreshToken = "rt3"
+	if _, _, _, err := st.UpsertAccount(other); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate identity: %v", err)
+	}
+	other.ReauthAccountID = id
+	if _, _, _, err := st.UpsertAccount(other); !errors.Is(err, ErrConflict) {
+		t.Fatalf("foreign reauth: %v", err)
+	}
+	other.ChatGPTAccountID, other.Bundle.RefreshToken = "a", "rt2"
+	if _, _, _, err := st.UpsertAccount(other); !errors.Is(err, ErrConflict) {
+		t.Fatalf("foreign RT: %v", err)
+	}
+	in.ReauthAccountID, in.MaxShared, in.SetMaxShared = id, 5, true
+	if _, prev, _, err := st.UpsertAccount(in); err != nil || prev != "" {
+		t.Fatalf("same RT returned for revocation or reauth failed: %v", err)
+	}
+	if acc, _ := st.GetAccount(id); acc.MaxShared != 5 {
+		t.Fatalf("explicit maxShared ignored: %d", acc.MaxShared)
+	}
+	if _, err := st.CommitServerRefresh(second, 1, in.Bundle, "", "", "", 0, ""); !errors.Is(err, ErrConflict) {
+		t.Fatalf("server refresh collision: %v", err)
+	}
+	for range 2 {
+		if _, _, _, err := st.UpsertAccount(AccountUpsertInput{Bundle: vault.TokenBundle{AccessToken: "at", RefreshToken: vault.PlaceholderRefreshToken}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestStaleRefreshErrorCannotOverwriteRelogin(t *testing.T) {
+	st := openTestStore(t)
+	in := AccountUpsertInput{Bundle: vault.TokenBundle{RefreshToken: "old"}}
+	id, _, _, err := st.UpsertAccount(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.ReauthAccountID, in.Bundle.RefreshToken = id, "latest"
+	if _, _, _, err := st.UpsertAccount(in); err != nil {
+		t.Fatal(err)
+	}
+	for _, update := range []func(string, int64, string) error{st.MarkAccountNeedsRelogin, st.RecordAccountTransientError} {
+		if err := update(id, 1, "invalid_grant"); !errors.Is(err, ErrGenerationConflict) {
+			t.Fatalf("stale update: %v", err)
+		}
+	}
+	acc, _ := st.GetAccount(id)
+	if acc.Mode != ModeIdle || acc.LastError != "" || acc.Generation != 2 {
+		t.Fatalf("new login affected: %s %q gen=%d", acc.Mode, acc.LastError, acc.Generation)
+	}
+	if err := st.RecordAccountTransientError(id, 2, "https://u:secret@proxy.local refresh_token=secret"); err != nil {
+		t.Fatal(err)
+	}
+	if acc, _ := st.GetAccount(id); strings.Contains(acc.LastError, "secret") {
+		t.Fatal("stored diagnostic exposes secrets")
+	}
+}
+
+func registerTestDevice(t *testing.T, st *Store, tenant string) Device {
+	t.Helper()
+	code, _, err := st.CreateEnrollmentCode(tenant, "", "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, _, err := st.RegisterDevice(code, "test", "", "", "", AppInfo{}, NewID("fp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dev
+}
+
+func makeLease(t *testing.T, st *Store) (Grant, Account, vault.TokenBundle) {
+	t.Helper()
+	tenant, _, err := st.CreateTenant(TenantInput{Name: NewID("tenant"), MaxLeases: 1}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev := registerTestDevice(t, st, tenant)
+	bundle := vault.TokenBundle{AccessToken: "opaque", RefreshToken: NewID("rt"), ChatGPTAccountID: NewID("cg")}
+	id, _, _, err := st.UpsertAccount(AccountUpsertInput{ChatGPTUserID: "user", Bundle: bundle, ProxyURL: "https://login:password@proxy.test:8080"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle.RefreshToken = NewID("rotated")
+	g, acc, err := st.CreateLeaseGrant(id, dev.ID, "", 60, 1, bundle, 0, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g, acc, bundle
+}
+
+func TestTwoPhaseLeaseReturnAndWipeFalseRejected(t *testing.T) {
+	st := openTestStore(t)
+	g, a, b := makeLease(t, st)
+	if err := st.RecordGrantAck(g.ID, g.DeviceID, a.Generation); err != nil {
+		t.Fatal(err)
+	}
+	confirm := func(gen int64, wiped bool) error {
+		return st.ConfirmLeaseReturnWipe(g.ID, a.ID, g.DeviceID, gen, wiped)
+	}
+	if err := confirm(a.Generation, true); !errors.Is(err, ErrConflict) {
+		t.Fatalf("confirmed before upload: %v", err)
+	}
+	if err := st.CompleteLeaseReturn(g.ID, a.ID, g.DeviceID, a.Generation, nil, 0); !errors.Is(err, ErrConflict) {
+		t.Fatalf("empty legacy return: %v", err)
+	}
+	b.RefreshToken = "final"
+	stage := func(gen int64) int64 {
+		t.Helper()
+		next, err := st.StageLeaseReturnUpload(g.ID, a.ID, g.DeviceID, gen, b, a.ChatGPTAccountID, "user", 0)
+		if err != nil || next != gen {
+			t.Fatalf("stage: %d %v", next, err)
+		}
+		return next
+	}
+	final := stage(a.Generation + 1)
+	stage(final)
+	if err := confirm(final, false); !errors.Is(err, ErrConflict) {
+		t.Fatalf("wiped=false: %v", err)
+	}
+	if err := confirm(final-1, true); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale ack: %v", err)
+	}
+	active, err := st.GetActiveGrantForDevice(g.DeviceID)
+	if err != nil || active == nil || active.Status != GrantStatusReturning {
+		t.Fatalf("grant: %+v %v", active, err)
+	}
+	cur, tok, err := st.GetAccountTokens(a.ID)
+	if err != nil || tok.RefreshToken != "final" || cur.Generation != final || cur.RefreshOwner != DeviceOwner(g.DeviceID) {
+		t.Fatalf("unconfirmed handoff: %s %d %v", cur.RefreshOwner, cur.Generation, err)
+	}
+	b.RefreshToken = "newer"
+	if ok, err := st.AcceptLeaseTokenUpload(g.ID, a.ID, g.DeviceID, final+1, b, a.ChatGPTAccountID, "user", 0); err != nil || !ok {
+		t.Fatal(err)
+	}
+	if err := confirm(final, true); !errors.Is(err, ErrConflict) {
+		t.Fatalf("staged generation superseded: %v", err)
+	}
+	if err := confirm(stage(final+1), true); err != nil {
+		t.Fatal(err)
+	}
+	cur, tok, err = st.GetAccountTokens(a.ID)
+	if err != nil || cur.Mode != ModeIdle || cur.RefreshOwner != RefreshOwnerServer || tok.RefreshToken != "newer" {
+		t.Fatalf("bad final state: %s %s %v", cur.Mode, cur.RefreshOwner, err)
+	}
+}
+
+func TestUploadRejectsForeignAccountIdentityAndMismatchedGrant(t *testing.T) {
+	st := openTestStore(t)
+	g, a, b := makeLease(t, st)
+	upload := func(grant string, gen int64, bundle vault.TokenBundle) (bool, error) {
+		return st.AcceptLeaseTokenUpload(grant, a.ID, g.DeviceID, gen, bundle, a.ChatGPTAccountID, "user", 0)
+	}
+	if ok, err := upload(g.ID, a.Generation, b); err != nil || ok {
+		t.Fatalf("idempotent upload: %v %v", ok, err)
+	}
+	b.RefreshToken = "different"
+	for _, gen := range []int64{a.Generation, a.Generation + 1001} {
+		if _, err := upload(g.ID, gen, b); !errors.Is(err, ErrConflict) {
+			t.Fatalf("generation %d: %v", gen, err)
+		}
+	}
+	if _, err := upload("old", a.Generation+1, b); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("old grant: %v", err)
+	}
+	for _, ids := range [][2]string{{"foreign", "user"}, {a.ChatGPTAccountID, "personal"}, {"", ""}} {
+		payload, _ := json.Marshal(map[string]any{"https://api.openai.com/auth": map[string]string{"chatgpt_account_id": ids[0], "chatgpt_user_id": ids[1]}})
+		b.AccessToken = "header." + base64.RawURLEncoding.EncodeToString(payload) + ".sig"
+		if _, err := upload(g.ID, a.Generation+1, b); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("foreign JWT: %v", err)
+		}
+		if _, err := st.StageLeaseReturnUpload(g.ID, a.ID, g.DeviceID, a.Generation+1, b, a.ChatGPTAccountID, "user", 0); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("foreign final JWT: %v", err)
+		}
+		if err := st.CompleteLeaseReturn(g.ID, a.ID, g.DeviceID, a.Generation+1, &b, 0); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("foreign legacy JWT: %v", err)
+		}
+	}
+	if cur, _ := st.GetAccount(a.ID); cur.Generation != a.Generation || cur.RefreshOwner != a.RefreshOwner {
+		t.Fatal("bad upload mutated account")
+	}
+}
+
+func TestTenantSnapshotWhitelistsPoolsAndRedactsForeignOwner(t *testing.T) {
+	st := openTestStore(t)
+	g, a, _ := makeLease(t, st)
+	p1, err := st.CreatePool("visible", "", []string{a.ID}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := st.CreatePool("private", "", []string{a.ID}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenant, _, err := st.CreateTenant(TenantInput{Name: "other", PoolIDs: []string{p1}}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`UPDATE accounts SET last_error='private diagnostic'`); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := st.BuildSnapshot("tenant", tenant, "", nil)
+	if err != nil || len(snap.Accounts) != 1 {
+		t.Fatalf("snapshot: %v", err)
+	}
+	view := snap.Accounts[0]
+	if len(view.PoolIDs) != 1 || view.PoolIDs[0] != p1 || view.RefreshOwner != "leased_other" || view.ProxyURL != "" || view.LastError != "" || view.ActiveGrants != 0 {
+		t.Fatalf("tenant snapshot: %+v", view)
+	}
+	raw, _ := json.Marshal(snap)
+	for _, value := range []string{g.DeviceID, p2, "password", "private diagnostic"} {
+		if strings.Contains(string(raw), value) {
+			t.Fatalf("cross-tenant leak: %s", value)
+		}
+	}
+	snap, err = st.BuildSnapshot("platform", "", "", nil)
+	if err != nil || snap.Accounts[0].ProxyURL != "https://proxy.test:8080" {
+		t.Fatalf("platform proxy: %v", err)
+	}
+	if err := st.UpdateAccountMeta(a.ID, "edit", snap.Accounts[0].ProxyURL, 2, nil, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	if cur, _ := st.GetAccount(a.ID); cur.ProxyURL != a.ProxyURL {
+		t.Fatal("proxy credentials lost during edit")
+	}
+}
+
+func TestConcurrentTenantGrantQuota(t *testing.T) {
+	st := openTestStore(t)
+	for _, kind := range []string{GrantShare, GrantLease} {
+		tenant, _, err := st.CreateTenant(TenantInput{Name: kind, MaxDevices: 12, MaxSharedGrants: 2, MaxLeases: 2}, "platform")
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := make(chan struct{})
+		results := make(chan error, 12)
+		for i := range 12 {
+			dev := registerTestDevice(t, st, tenant)
+			id, _, _, err := st.UpsertAccount(AccountUpsertInput{Label: fmt.Sprint(i), Bundle: vault.TokenBundle{AccessToken: "at", RefreshToken: NewID("rt")}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			go func() {
+				<-start
+				var err error
+				if kind == GrantShare {
+					_, _, err = st.CreateShareGrant(id, dev.ID, "", 60, "platform")
+				} else {
+					_, _, err = st.CreateLeaseGrant(id, dev.ID, "", 60, 1, vault.TokenBundle{AccessToken: "at", RefreshToken: NewID("new")}, 0, "platform")
+				}
+				results <- err
+			}()
+		}
+		close(start)
+		success := 0
+		for range 12 {
+			if err := <-results; err == nil {
+				success++
+			} else if !errors.Is(err, ErrConflict) {
+				t.Fatal(err)
+			}
+		}
+		if success != 2 {
+			t.Fatalf("%s grants admitted: %d", kind, success)
+		}
+	}
+}
+
+func TestExpirySeparatesLostReturningAndUndelivered(t *testing.T) {
+	st := openTestStore(t)
+	now := time.Now()
+	st.SetClock(func() time.Time { return now })
+	_, never, _ := makeLease(t, st)
+	lost, la, _ := makeLease(t, st)
+	ret, ra, _ := makeLease(t, st)
+	if err := st.RecordGrantAck(lost.ID, lost.DeviceID, la.Generation); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordGrantAck(ret.ID, ret.DeviceID, ra.Generation); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Hour)
+	if err := st.TouchDeviceHeartbeat(ret.DeviceID, nil); err != nil {
+		t.Fatal(err)
+	}
+	shares, returns, losses, err := st.ExpireGrants(3600)
+	if err != nil || len(shares) != 0 || len(returns) != 1 || returns[0].ID != ret.ID || len(losses) != 1 || losses[0].ID != lost.ID {
+		t.Fatalf("buckets %v %v %v %v", shares, returns, losses, err)
+	}
+	if acc, _ := st.GetAccount(never.ID); acc.Mode != ModeIdle || acc.RefreshOwner != RefreshOwnerServer {
+		t.Fatal("undelivered lease quarantined")
+	}
+	if acc, _ := st.GetAccount(la.ID); acc.Mode != ModeLeaseLost || acc.RefreshOwner != RefreshOwnerNone {
+		t.Fatal("delivered lost lease was reclaimed")
 	}
 }

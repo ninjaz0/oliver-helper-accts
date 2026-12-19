@@ -9,6 +9,9 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/cookiejar"
@@ -263,6 +266,11 @@ func TestControlPlaneAndMTLSAgentFullLifecycle(t *testing.T) {
 		AccessToken: makeTestJWT("alice@example.com", now.Add(8*time.Hour).Unix()), RefreshToken: "rt-device-rotated-1", IDToken: pushB.IDToken, ChatGPTAccountID: "cg-acct-1",
 	})
 
+	var ack hub.ServerMessage
+	if err := wsjson.Read(ctx, wsConn, &ack); err != nil || ack.Type != "upload_ack" || !ack.OK || ack.Generation != nextGen || ack.GrantID != leaseGrantID {
+		t.Fatalf("expected upload_ack: %+v %v", ack, err)
+	}
+
 	// Admin initiates graceful lease return -> device receives lease_return -> sends return_ack with latest RT!
 	code, resp = postJSON(adminHTTP, webTS.URL, "/api/grants/"+leaseGrantID+"/release", map[string]any{"force": false})
 	if code != 200 || resp["status"] != "returning" {
@@ -288,4 +296,446 @@ func TestControlPlaneAndMTLSAgentFullLifecycle(t *testing.T) {
 	}
 	acc, tok, _ := st.GetAccountTokens(accID)
 	t.Fatalf("lease return did not restore server ownership: mode=%s owner=%s rt=%s", acc.Mode, acc.RefreshOwner, tok.RefreshToken)
+}
+
+type gatewayFixture struct {
+	*Server
+	agent  *httptest.Server
+	client *http.Client
+	device store.Device
+	cert   tls.Certificate
+}
+
+func newGatewayFixture(t *testing.T, upstream http.HandlerFunc) *gatewayFixture {
+	t.Helper()
+	stKey, _ := vault.New(make([]byte, 32))
+	st, err := store.Open(filepath.Join(t.TempDir(), "gateway.db"), stKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	if upstream == nil {
+		upstream = func(w http.ResponseWriter, r *http.Request) {
+			t.Errorf("unexpected OAuth request: %s", r.URL.Path)
+			w.WriteHeader(500)
+		}
+	}
+	mock := httptest.NewServer(upstream)
+	t.Cleanup(mock.Close)
+	oa := oauth.NewClient()
+	oa.AuthBaseURL, oa.ChatGPTBaseURL = mock.URL, mock.URL
+	t.Cleanup(oa.CloseIdleConnections)
+	h := hub.New()
+	c := scheduler.New(st, oa, h, scheduler.DefaultConfig())
+	s := New(st, oa, c, h, Config{AdminKey: "test-admin", AgentEndpoint: "https://accts.test"})
+	ts := httptest.NewUnstartedServer(s.AgentHandler())
+	ts.TLS = AgentTLSConfig()
+	ts.StartTLS()
+	t.Cleanup(ts.Close)
+	t.Cleanup(func() {
+		s.Shutdown()
+		h.CloseAll(hub.CloseCodeServerClosing, "shutdown")
+		s.Wait()
+	})
+	tenant, _, err := st.CreateTenant(store.TenantInput{Name: "Gateway", MaxDevices: 3, MaxSharedGrants: 2, MaxLeases: 1}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, _, err := st.CreateEnrollmentCode(tenant, "", "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := makeClientCert(t)
+	x, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, _, err := st.RegisterDevice(code, "test", "", "", "", store.AppInfo{}, certFingerprint(x))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateSession(s.sessionHash("admin-session"), "platform", "", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	f := &gatewayFixture{Server: s, agent: ts, device: dev, cert: cert}
+	f.client = f.clientFor(t, cert)
+	return f
+}
+
+func (f *gatewayFixture) clientFor(t *testing.T, cert tls.Certificate) *http.Client {
+	cfg := f.agent.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	cfg.Certificates = []tls.Certificate{cert}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: cfg}}
+	t.Cleanup(client.CloseIdleConnections)
+	return client
+}
+
+func (f *gatewayFixture) call(t *testing.T, path string, in any, status int) map[string]any {
+	t.Helper()
+	b, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	method := http.MethodPost
+	if in == nil {
+		method = http.MethodGet
+	}
+	req := httptest.NewRequest(method, path, bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	var resp *http.Response
+	if strings.HasPrefix(path, "/agent/") {
+		req, err = http.NewRequestWithContext(t.Context(), method, f.agent.URL+path, bytes.NewReader(b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err = f.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "admin-session"})
+		w := httptest.NewRecorder()
+		f.Handler().ServeHTTP(w, req)
+		resp = w.Result()
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != status {
+		t.Fatalf("%s: want %d, got %d, error=%v", path, status, resp.StatusCode, out["error"])
+	}
+	return out
+}
+
+func (f *gatewayFixture) lease(t *testing.T) (store.Grant, store.Account) {
+	t.Helper()
+	b := vault.TokenBundle{AccessToken: makeTestJWT("test@example.test", time.Now().Add(time.Hour).Unix()), RefreshToken: "initial", ChatGPTAccountID: "cg-acct-1"}
+	id, _, _, err := f.store.UpsertAccount(store.AccountUpsertInput{Bundle: b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.RefreshToken = "lease"
+	g, a, err := f.store.CreateLeaseGrant(id, f.device.ID, "", 10, 1, b, 0, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g, a
+}
+
+func (f *gatewayFixture) dial(t *testing.T, ctx context.Context) *websocket.Conn {
+	t.Helper()
+	conn, _, err := websocket.Dial(ctx, "wss"+strings.TrimPrefix(f.agent.URL, "https")+"/agent/v1/stream", &websocket.DialOptions{HTTPClient: f.client})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.CloseNow() })
+	var msg hub.ServerMessage
+	if err := wsjson.Read(ctx, conn, &msg); err != nil || msg.Type != "welcome" {
+		t.Fatalf("welcome: %v %q", err, msg.Type)
+	}
+	return conn
+}
+
+func TestCertRenewEndpoint(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	renew := "/agent/v1/cert/renew"
+	state := "/agent/v1/state"
+	f.call(t, renew, map[string]string{"newCertPem": "invalid"}, 400)
+	asPEM := func(der []byte) map[string]string {
+		return map[string]string{"newCertPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))}
+	}
+	f.call(t, renew, asPEM(f.agent.Certificate().Raw), 400)
+	f.call(t, renew, asPEM(f.cert.Certificate[0]), 400)
+	next := makeClientCert(t)
+	cert, err := x509.ParseCertificate(next.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := f.call(t, renew, asPEM(next.Certificate[0]), 200)
+	if resp["ok"] != true || resp["fingerprint"] != certFingerprint(cert) {
+		t.Fatalf("renew failed: %v", resp)
+	}
+	f.call(t, state, nil, 401)
+	f.client = f.clientFor(t, next)
+	if resp := f.call(t, state, nil, 200); resp["deviceId"] != f.device.ID {
+		t.Fatal("renewal changed device")
+	}
+	f.call(t, renew, asPEM(f.cert.Certificate[0]), 409)
+	f.store.SetClock(func() time.Time { return cert.NotAfter })
+	if resp := f.call(t, state, nil, 403); resp["error"] != "设备证书已过期" {
+		t.Fatal("expiry interpreted as revocation")
+	}
+	req := httptest.NewRequest(http.MethodGet, state, nil)
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("X-ACCTS-Device-Fingerprint", certFingerprint(cert))
+	w := httptest.NewRecorder()
+	f.AgentHandler().ServeHTTP(w, req)
+	if w.Code != 403 {
+		t.Fatal("forged fingerprint accepted")
+	}
+}
+
+func TestReauthSameRTNeverRevoked(t *testing.T) {
+	var revokes atomic.Int32
+	f := newGatewayFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/oauth/revoke" || r.FormValue("token") != "same" {
+			t.Error("wrong revoke target")
+		}
+		revokes.Add(1)
+		w.WriteHeader(204)
+	})
+	req := map[string]any{"payload": `{"access_token":"at","refresh_token":"same","account_id":"acct"}`, "maxShared": 9}
+	resp := f.call(t, "/api/accounts/import", req, 200)
+	id := resp["imported"].([]any)[0].(map[string]any)["accountId"].(string)
+	req["reauthAccountId"], req["maxShared"] = id, 5
+	f.call(t, "/api/accounts/import", req, 200)
+	f.revokeWG.Wait()
+	if revokes.Load() != 0 {
+		t.Fatal("same RT was revoked")
+	}
+	if a, _ := f.store.GetAccount(id); a.MaxShared != 5 {
+		t.Fatal("maxShared=5 ignored")
+	}
+	req["payload"] = `{"access_token":"updated","refresh_token":"changed","account_id":"acct"}`
+	f.call(t, "/api/accounts/import", req, 200)
+	f.revokeWG.Wait()
+	if revokes.Load() != 1 {
+		t.Fatal("previous RT not revoked")
+	}
+}
+
+func TestImportBatchAndInvalidGrant(t *testing.T) {
+	var calls atomic.Int32
+	f := newGatewayFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		rt := r.FormValue("refresh_token")
+		if rt == "bad" {
+			http.Error(w, "access_token=never-display", 503)
+			return
+		}
+		fmt.Fprintf(w, `{"access_token":"access","refresh_token":"%s-rotated"}`, rt)
+	})
+	path := "/api/accounts/import"
+	f.call(t, path, map[string]any{"payload": `{"refresh_token":"x"}`, "proxyUrl": "ftp://bad", "forceRefresh": true}, 400)
+	resp := f.call(t, path, map[string]any{"payload": `{"accounts":[{"refresh_token":"a"},{"refresh_token":"bad"},{"unknown":true},{"refresh_token":"b"},{"refresh_token":"a"}]}`, "forceRefresh": true}, 200)
+	imported := resp["imported"].([]any)
+	if resp["ok"] != false || len(imported) != 2 || len(resp["failed"].([]any)) != 3 || calls.Load() != 3 || strings.Contains(fmt.Sprint(resp), "never-display") {
+		t.Fatalf("bad batch result: %v calls=%d", resp, calls.Load())
+	}
+	for idx, rt := range []string{"a-rotated", "b-rotated"} {
+		id := imported[idx].(map[string]any)["accountId"].(string)
+		_, b, err := f.store.GetAccountTokens(id)
+		if err != nil || b.RefreshToken != rt {
+			t.Fatal("batch lost a rotated token")
+		}
+		f.call(t, "/api/grants", map[string]any{"accountId": id, "deviceId": f.device.ID, "kind": "unknown", "minutes": 5}, 400)
+	}
+	f.call(t, path, map[string]any{"payload": `{"refresh_token":"a-rotated"}`, "forceRefresh": true}, 409)
+	if calls.Load() != 3 {
+		t.Fatal("invalid grant or duplicate forced import called OAuth")
+	}
+}
+
+func TestAgentTwoPhaseHTTPAndLegacyGrantBinding(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	g, a := f.lease(t)
+	if err := f.store.RecordGrantAck(g.ID, g.DeviceID, a.Generation); err != nil {
+		t.Fatal(err)
+	}
+	path := "/agent/v1/lease/return"
+	req := map[string]any{"grantId": g.ID, "accountId": a.ID, "generation": a.Generation + 1}
+	f.call(t, path, req, 409)
+	f.call(t, path+"/upload", map[string]any{}, 400)
+	req["wiped"] = true
+	f.call(t, path+"/confirm", req, 409)
+	req["accessToken"], req["refreshToken"] = makeTestJWT("test@example.test", time.Now().Add(time.Hour).Unix()), "latest"
+	if resp := f.call(t, path+"/upload", req, 200); resp["generation"] != float64(a.Generation+1) {
+		t.Fatal("wrong generation")
+	}
+	delete(req, "accessToken")
+	delete(req, "refreshToken")
+	req["wiped"] = false
+	f.call(t, path+"/confirm", req, 409)
+	if acc, b, err := f.store.GetAccountTokens(a.ID); err != nil || acc.RefreshOwner != a.RefreshOwner || b.RefreshToken != "latest" {
+		t.Fatalf("unsafe return: %v", err)
+	}
+	req["wiped"] = true
+	f.call(t, path+"/confirm", req, 200)
+	if cur, _ := f.store.GetAccount(a.ID); cur.RefreshOwner != store.RefreshOwnerServer {
+		t.Fatal("ownership not returned")
+	}
+	share, _, err := f.store.CreateShareGrant(a.ID, g.DeviceID, "", 5, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.call(t, path, req, 409)
+	req["grantId"], req["accountId"] = share.ID, "different"
+	f.call(t, path, req, 409)
+	req["accountId"] = a.ID
+	f.call(t, path+"/confirm", req, 200)
+	if active, err := f.store.GetActiveGrantForDevice(g.DeviceID); active != nil || err != nil {
+		t.Fatalf("share not released: %v", err)
+	}
+}
+
+func TestWSUploadRepliesAndReliableRevocation(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	g, a := f.lease(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	conn := f.dial(t, ctx)
+	read := func(kind string) map[string]any {
+		t.Helper()
+		var msg map[string]any
+		if err := wsjson.Read(ctx, conn, &msg); err != nil || msg["type"] != kind {
+			t.Fatalf("want %s, got %v err=%v", kind, msg["type"], err)
+		}
+		return msg
+	}
+	read("token_push")
+	msg := hub.AgentMessage{Type: "rt_upload", GrantID: "stale", AccountID: a.ID, Generation: a.Generation + 1, AccessToken: makeTestJWT("test@example.test", time.Now().Add(time.Hour).Unix()), RefreshToken: "final"}
+	send := func(msg hub.AgentMessage) {
+		t.Helper()
+		if err := wsjson.Write(ctx, conn, msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, kind := range []string{"upload_ack", "return_uploaded"} {
+		send(msg)
+		ack := read(kind)
+		if ack["ok"] != false || ack["grantId"] != "stale" || ack["error"] == "" || ack["generation"] != float64(msg.Generation) {
+			t.Fatalf("missing negative ACK: %v", ack)
+		}
+		msg.Type = "return_upload"
+	}
+	msg.GrantID = g.ID
+	send(msg)
+	if ack := read("return_uploaded"); ack["ok"] != true || ack["accountId"] != a.ID {
+		t.Fatalf("return_uploaded: %v", ack)
+	}
+	confirm := hub.AgentMessage{Type: "return_ack", GrantID: g.ID, AccountID: a.ID, Generation: msg.Generation, Wiped: false}
+	send(confirm)
+	send(hub.AgentMessage{Type: "heartbeat", GrantID: g.ID})
+	if ret := read("lease_return"); ret["chatgptAccountId"] != "cg-acct-1" || ret["generation"] != float64(msg.Generation) {
+		t.Fatalf("wrong return: %v", ret)
+	}
+	confirm.Wiped = true
+	send(confirm)
+	send(msg)
+	if ack := read("return_uploaded"); ack["ok"] != false {
+		t.Fatal("replayed staged return accepted")
+	}
+	if cur, _ := f.store.GetAccount(a.ID); cur.RefreshOwner != store.RefreshOwnerServer {
+		t.Fatal("not confirmed")
+	}
+	f.call(t, "/api/devices/"+g.DeviceID+"/revoke", map[string]any{}, 200)
+	read("revoked")
+	if _, _, err := conn.Read(ctx); websocket.CloseStatus(err) != hub.CloseCodeDeviceRevoked {
+		t.Fatalf("revoked close: %v", err)
+	}
+}
+
+func TestStreamReplacementAndShutdown(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	first := f.dial(t, ctx)
+	next := f.dial(t, ctx)
+	if _, _, err := first.Read(ctx); websocket.CloseStatus(err) != hub.CloseCodeReplaced {
+		t.Fatalf("replaced close: %v", err)
+	}
+	f.Shutdown()
+	f.hub.CloseAll(hub.CloseCodeServerClosing, "shutdown")
+	if _, _, err := next.Read(ctx); websocket.CloseStatus(err) != hub.CloseCodeServerClosing {
+		t.Fatalf("shutdown close: %v", err)
+	}
+	f.Wait()
+}
+
+func TestSecureCookieAndTrustedProxy(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	for _, test := range []struct{ tls, trust, secure bool }{{false, false, false}, {true, false, true}, {false, true, true}} {
+		f.trustProxy = test.trust
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"key":"test-admin"}`))
+		req.Header.Set("X-Forwarded-Proto", "https")
+		if test.tls {
+			req.TLS = &tls.ConnectionState{}
+		}
+		w := httptest.NewRecorder()
+		f.Handler().ServeHTTP(w, req)
+		if w.Code != 200 || w.Result().Cookies()[0].Secure != test.secure || (w.Header().Get("Strict-Transport-Security") != "") != test.secure {
+			t.Fatalf("bad secure headers: %+v", test)
+		}
+	}
+}
+
+func TestTransientAgentLookupIsNotRevocation(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	if err := f.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.call(t, "/agent/v1/state", nil, 500)
+	if _, err := f.store.LookupActiveDeviceByCert(f.device.CertFingerprint); err == nil || errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("unexpected lookup error %v", err)
+	}
+}
+
+func TestForcedImportCannotConsumeLeasedRT(t *testing.T) {
+	f := newGatewayFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/oauth/revoke" || r.FormValue("token") != "lease" {
+			t.Error("attempted to consume a leased token")
+		}
+		w.WriteHeader(204)
+	})
+	g, a := f.lease(t)
+	for _, force := range []bool{false, true} {
+		f.call(t, "/api/accounts/import", map[string]any{
+			"reauthAccountId": a.ID, "forceRefresh": force,
+			"payload": `{"access_token":"at","account_id":"cg-acct-1","refresh_token":"lease"}`,
+		}, 409)
+	}
+	if active, err := f.store.GetActiveGrantForDevice(g.DeviceID); err != nil || active == nil || active.ID != g.ID {
+		t.Fatal("active lease was revoked")
+	}
+	queue := make(chan hub.ServerMessage, 1)
+	f.hub.Register(g.DeviceID, queue, func() {})
+	f.call(t, "/api/accounts/import", map[string]any{
+		"reauthAccountId": a.ID, "payload": `{"access_token":"at","account_id":"cg-acct-1","refresh_token":"new-login"}`,
+	}, 200)
+	select {
+	case msg := <-queue:
+		if msg.Type != "wipe" || msg.GrantID != g.ID || msg.AccountID != a.ID {
+			t.Fatal("unscoped wipe")
+		}
+	default:
+		t.Fatal("missing wipe")
+	}
+}
+
+func TestStreamExpiryDoesNotSignalRevocation(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	now := time.Now()
+	var expired atomic.Bool
+	f.store.SetClock(func() time.Time {
+		if expired.Load() {
+			return now.Add(2 * time.Hour)
+		}
+		return now
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	conn := f.dial(t, ctx)
+	expired.Store(true)
+	if !f.hub.Send(f.device.ID, hub.ServerMessage{Type: "token_push"}) {
+		t.Fatal("missing stream")
+	}
+	if _, _, err := conn.Read(ctx); websocket.CloseStatus(err) != hub.CloseCodeCertExpired {
+		t.Fatalf("certificate expiration close: %v", err)
+	}
+	if _, err := f.store.LookupActiveDeviceByCert(f.device.CertFingerprint); err != nil {
+		t.Fatalf("expired device was revoked: %v", err)
+	}
 }

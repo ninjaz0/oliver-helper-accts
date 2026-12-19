@@ -8,6 +8,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
+	"net/url"
 	"strings"
 	"time"
 
@@ -140,9 +142,10 @@ type Tenant struct {
 
 // Store encapsulates SQLite persistence and vault crypto.
 type Store struct {
-	db    *sql.DB
-	vault *vault.Vault
-	now   func() time.Time
+	db                        *sql.DB
+	vault                     *vault.Vault
+	now                       func() time.Time
+	sanitizeText, redactProxy func(string) string
 }
 
 // Open initializes SQLite with WAL, foreign keys, and busy_timeout.
@@ -155,28 +158,130 @@ func Open(path string, v *vault.Vault) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec("PRAGMA journal_mode=WAL;\n" + schemaSQL); err != nil {
+	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
 		db.Close()
 		return nil, err
 	}
-	if err := runMigrations(db); err != nil {
+	s := &Store{db: db, vault: v, now: time.Now, sanitizeText: safeDiagnostic, redactProxy: proxyOrigin}
+	if err := s.initialize(); err != nil {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db: db, vault: v, now: time.Now}, nil
+	return s, nil
 }
 
-func runMigrations(db *sql.DB) error {
-	for _, stmt := range []string{
-		`ALTER TABLE tenants ADD COLUMN key_version INTEGER NOT NULL DEFAULT 1`,
-		`ALTER TABLE accounts ADD COLUMN rt_fingerprint TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE grants ADD COLUMN return_uploaded_gen INTEGER NOT NULL DEFAULT 0`,
-	} {
-		if _, err := db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-			return err
+// SetOAuthRedactors wires the OAuth package's redactors during initialization.
+// oauth depends on store for QuotaSnapshot, so standalone stores use conservative defaults.
+func (s *Store) SetOAuthRedactors(sanitizeText, redactProxy func(string) string) {
+	s.sanitizeText, s.redactProxy = sanitizeText, redactProxy
+}
+
+func safeDiagnostic(text string) string {
+	lower := strings.ToLower(text)
+	for _, marker := range []string{"token", "bearer", "://", "eyj"} {
+		if strings.Contains(lower, marker) {
+			return "[REDACTED]"
 		}
 	}
-	return nil
+	return truncateErr(text)
+}
+
+func proxyOrigin(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.Scheme == "" {
+		return "[invalid-proxy]"
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
+}
+
+func (s *Store) initialize() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Existing tables need their columns before schema.sql installs indexes.
+	// Keep DDL, the vault check and backfill atomic even on a wrong key.
+	for _, column := range []struct{ table, name, ddl string }{
+		{"tenants", "key_version", `ALTER TABLE tenants ADD COLUMN key_version INTEGER NOT NULL DEFAULT 1`},
+		{"accounts", "rt_fingerprint", `ALTER TABLE accounts ADD COLUMN rt_fingerprint TEXT NOT NULL DEFAULT ''`},
+		{"grants", "return_uploaded_gen", `ALTER TABLE grants ADD COLUMN return_uploaded_gen INTEGER NOT NULL DEFAULT 0`},
+	} {
+		var missing bool
+		if err := tx.QueryRow(`SELECT count(*)>0 AND count(*) FILTER (WHERE name=?)=0
+			FROM pragma_table_info(?)`, column.name, column.table).Scan(&missing); err != nil {
+			return err
+		}
+		if missing {
+			if _, err := tx.Exec(column.ddl); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.Exec(schemaSQL); err != nil {
+		return accountWriteError(err)
+	}
+	var check []byte
+	err = tx.QueryRow(`SELECT value FROM meta WHERE key='vault_key_check'`).Scan(&check)
+	switch {
+	case err == nil:
+		if s.vault.VerifyKeyCheckToken(check) != nil {
+			return vault.ErrMasterKeyMismatch
+		}
+	case errors.Is(err, sql.ErrNoRows):
+		var id string
+		var sealed []byte
+		err := tx.QueryRow(`SELECT id, enc_tokens FROM accounts ORDER BY rowid LIMIT 1`).Scan(&id, &sealed)
+		if err == nil {
+			if _, err := s.vault.Decrypt(id, sealed); err != nil {
+				return vault.ErrMasterKeyMismatch
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		check, err := s.vault.KeyCheckToken()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO meta(key,value) VALUES('vault_key_check',?)`, check); err != nil {
+			return err
+		}
+	default:
+		return err
+	}
+
+	// Also backfill databases that already had the column but never wrote it.
+	rows, err := tx.Query(`SELECT id, enc_tokens FROM accounts WHERE rt_fingerprint='' AND has_refresh_token=1`)
+	if err != nil {
+		return err
+	}
+	fingerprints := make(map[string]string)
+	for rows.Next() {
+		var id string
+		var sealed []byte
+		if err := rows.Scan(&id, &sealed); err != nil {
+			rows.Close()
+			return err
+		}
+		bundle, err := s.vault.Decrypt(id, sealed)
+		if err != nil {
+			log.Printf("account %s: unable to backfill token fingerprint, re-login required", id)
+			continue
+		}
+		fingerprints[id] = s.rtFingerprint(bundle)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for id, fp := range fingerprints {
+		if _, err := tx.Exec(`UPDATE accounts SET rt_fingerprint=? WHERE id=?`, fp, id); err != nil {
+			return accountWriteError(err)
+		}
+	}
+	return tx.Commit()
 }
 
 func isForeignKeyErr(err error) bool {

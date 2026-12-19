@@ -1,0 +1,87 @@
+package store
+
+// ExpireGrants classifies each grant exactly once under a single write lock.
+// Undelivered leases are reclaimed locally and need no device notification.
+func (s *Store) ExpireGrants(offlineThresholdSec int64) (expiredShares, returningLeases, lostLeases []Grant, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer tx.Rollback()
+	now := s.now().Unix()
+	cutoff := now - offlineThresholdSec
+	rows, err := tx.Query(`WITH candidates AS (SELECT g.id, g.tenant_id, g.account_id, g.device_id, g.kind, g.status, g.starts_at, g.ends_at,
+		g.last_ack_generation, g.last_push_at, g.created_at,
+		(g.ends_at<=? OR t.status<>'active' OR (t.expires_at<>0 AND t.expires_at<=?)) AS expired,
+		(g.kind='lease' AND ?>0 AND g.starts_at<? AND d.last_seen_at<?) AS offline
+		FROM grants g JOIN tenants t ON t.id=g.tenant_id JOIN devices d ON d.id=g.device_id
+		WHERE g.status IN ('active','returning'))
+		SELECT * FROM candidates WHERE expired OR offline OR status='returning'`, now, now, offlineThresholdSec, cutoff, cutoff)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var affected []Grant
+	for rows.Next() {
+		var g Grant
+		var expired, offline bool
+		if err := rows.Scan(&g.ID, &g.TenantID, &g.AccountID, &g.DeviceID, &g.Kind, &g.Status,
+			&g.StartsAt, &g.EndsAt, &g.LastAckGeneration, &g.LastPushAt, &g.CreatedAt, &expired, &offline); err != nil {
+			rows.Close()
+			return nil, nil, nil, err
+		}
+		switch {
+		case g.Kind == GrantShare:
+			g.Status = GrantStatusExpired
+			expiredShares = append(expiredShares, g)
+		case g.LastAckGeneration == 0 && (expired || offline):
+			g.Status = GrantStatusExpired
+		case offline:
+			g.Status = GrantStatusRevoked
+			lostLeases = append(lostLeases, g)
+		default:
+			alreadyReturning := g.Status == GrantStatusReturning
+			g.Status = GrantStatusReturning
+			returningLeases = append(returningLeases, g)
+			if alreadyReturning {
+				continue
+			}
+		}
+		affected = append(affected, g)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, nil, err
+	}
+	for _, g := range affected {
+		if err := requireOne(tx.Exec(`UPDATE grants SET status=? WHERE id=?`, g.Status, g.ID)); err != nil {
+			return nil, nil, nil, err
+		}
+		var action string
+		switch {
+		case g.Kind == GrantShare:
+			action = "共享授权到期或租户停用"
+			_, err = tx.Exec(`UPDATE accounts SET mode='idle', updated_at=? WHERE id=? AND mode='shared'
+				AND NOT EXISTS(SELECT 1 FROM grants WHERE account_id=? AND kind='share' AND status='active')`, now, g.AccountID, g.AccountID)
+		case g.Status == GrantStatusReturning:
+			action = "发起租约归还"
+		default:
+			mode, owner, reason := ModeIdle, RefreshOwnerServer, ""
+			action = "未送达租约已收回"
+			if g.Status == GrantStatusRevoked {
+				action = "租约设备失联告警"
+				mode, owner, reason = ModeLeaseLost, RefreshOwnerNone, "租约设备长时间离线失联，请重新登录并吊销旧凭据"
+			}
+			err = requireOne(tx.Exec(`UPDATE accounts SET mode=?, refresh_owner=?, last_error=?, updated_at=?
+				WHERE id=? AND mode='leased' AND refresh_owner=?`, mode, owner, reason, now, g.AccountID, DeviceOwner(g.DeviceID)))
+		}
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if err := s.recordAuditTx(tx, g.TenantID, "scheduler", action, "grant", g.ID, g.AccountID, now); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, nil, err
+	}
+	return expiredShares, returningLeases, lostLeases, nil
+}

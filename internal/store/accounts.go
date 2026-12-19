@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
@@ -21,11 +22,83 @@ type AccountUpsertInput struct {
 	PlanType         string
 	ProxyURL         string
 	MaxShared        int
+	SetMaxShared     bool
+	ForceRefresh     bool // coordinator option for imported credentials
 	ATExpiresAt      int64
 	Bundle           vault.TokenBundle
 	SourceKind       string // "login" | "import" | "relogin"
 	Detail           string
 	Actor            string
+}
+
+func (s *Store) rtFingerprint(bundle vault.TokenBundle) string {
+	if !bundle.HasRefreshToken() {
+		return ""
+	}
+	return s.vault.Fingerprint("rt", strings.TrimSpace(bundle.RefreshToken))
+}
+
+var (
+	errAccountManaged = fmt.Errorf("%w: 该账号已托管，请使用“重新登录”", ErrConflict)
+	errNotServerToken = fmt.Errorf("%w: 当前刷新权不在服务端，请使用全新登录凭据", ErrConflict)
+)
+
+func accountWriteError(err error) error {
+	if err != nil && (strings.Contains(err.Error(), "UNIQUE constraint failed: accounts.rt_fingerprint") ||
+		strings.Contains(err.Error(), "UNIQUE constraint failed: accounts.chatgpt_account_id")) {
+		return errAccountManaged
+	}
+	return err
+}
+
+func checkReauthIdentity(oldAccount, oldUser, newAccount, newUser string) error {
+	if (oldAccount != "" && oldAccount != newAccount) || (oldUser != "" && oldUser != newUser) {
+		return fmt.Errorf("%w: 重新登录的上游账号身份与原账号不一致", ErrConflict)
+	}
+	return nil
+}
+
+// CheckAccountImport protects an already managed refresh token from being
+// consumed by a forced import. UpsertAccount rechecks at the write boundary.
+func (s *Store) CheckAccountImport(in AccountUpsertInput) error {
+	fp := s.rtFingerprint(in.Bundle)
+	if in.ReauthAccountID != "" {
+		var account, user, owner, oldFP string
+		err := s.db.QueryRow(`SELECT chatgpt_account_id, chatgpt_user_id, refresh_owner, rt_fingerprint
+			FROM accounts WHERE id=?`, in.ReauthAccountID).Scan(&account, &user, &owner, &oldFP)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if owner != RefreshOwnerServer && fp != "" && fp == oldFP {
+			return errNotServerToken
+		}
+		// RT-only imports may learn the identity during refresh. Require a
+		// full match at commit, and reject known contradictions up front.
+		if in.ChatGPTAccountID == "" {
+			account = ""
+		}
+		if in.ChatGPTUserID == "" {
+			user = ""
+		}
+		if err := checkReauthIdentity(account, user, in.ChatGPTAccountID, in.ChatGPTUserID); err != nil {
+			return err
+		}
+	}
+	var exists bool
+	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM accounts WHERE id<>? AND
+		((rt_fingerprint<>'' AND rt_fingerprint=?) OR
+		 (chatgpt_account_id<>'' AND chatgpt_user_id<>'' AND chatgpt_account_id=? AND chatgpt_user_id=?)))`,
+		in.ReauthAccountID, fp, in.ChatGPTAccountID, in.ChatGPTUserID).Scan(&exists)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return errAccountManaged
+	}
+	return nil
 }
 
 // UpsertAccount creates a new managed account or re-authenticates an existing one.
@@ -47,9 +120,15 @@ func (s *Store) UpsertAccount(in AccountUpsertInput) (accountID string, prevRT s
 			label = "ChatGPT 账号"
 		}
 	}
-	if in.Bundle.ChatGPTAccountID == "" {
-		in.Bundle.ChatGPTAccountID = in.ChatGPTAccountID
+	if in.ChatGPTAccountID == "" {
+		in.ChatGPTAccountID = in.Bundle.ChatGPTAccountID
 	}
+	if in.Bundle.ChatGPTAccountID != "" && in.Bundle.ChatGPTAccountID != in.ChatGPTAccountID {
+		return "", "", nil, fmt.Errorf("%w: 凭据账号身份不一致", ErrConflict)
+	}
+	in.Bundle.ChatGPTAccountID = in.ChatGPTAccountID
+	in.Bundle.RefreshToken = strings.TrimSpace(in.Bundle.RefreshToken)
+	fp := s.rtFingerprint(in.Bundle)
 	if in.Bundle.AuthMode == "" {
 		in.Bundle.AuthMode = "chatgpt"
 	}
@@ -64,28 +143,36 @@ func (s *Store) UpsertAccount(in AccountUpsertInput) (accountID string, prevRT s
 		accountID = in.ReauthAccountID
 		var existingEnc []byte
 		var gen int64
-		var curLabel, curProxy string
+		var curLabel, curProxy, oldAccount, oldUser, oldOwner, oldFP string
 		var curMax int
 		err = tx.QueryRow(
-			`SELECT enc_tokens, generation, label, proxy_url, max_shared FROM accounts WHERE id = ?`,
+			`SELECT enc_tokens, generation, label, proxy_url, max_shared, chatgpt_account_id, chatgpt_user_id, refresh_owner, rt_fingerprint FROM accounts WHERE id = ?`,
 			accountID,
-		).Scan(&existingEnc, &gen, &curLabel, &curProxy, &curMax)
+		).Scan(&existingEnc, &gen, &curLabel, &curProxy, &curMax, &oldAccount, &oldUser, &oldOwner, &oldFP)
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", "", nil, ErrNotFound
 		}
 		if err != nil {
 			return "", "", nil, err
 		}
-		if oldBundle, decErr := s.vault.Decrypt(accountID, existingEnc); decErr == nil && oldBundle.HasRefreshToken() {
+		if err := checkReauthIdentity(oldAccount, oldUser, in.ChatGPTAccountID, in.ChatGPTUserID); err != nil {
+			return "", "", nil, err
+		}
+		if oldOwner != RefreshOwnerServer && fp != "" && fp == oldFP {
+			return "", "", nil, errNotServerToken
+		}
+		if oldBundle, decErr := s.vault.Decrypt(accountID, existingEnc); decErr != nil {
+			log.Printf("account %s: previous credentials unreadable during re-login, cannot revoke previous token", accountID)
+		} else if oldBundle.HasRefreshToken() && oldBundle.RefreshToken != in.Bundle.RefreshToken && s.rtFingerprint(oldBundle) != fp {
 			prevRT = oldBundle.RefreshToken
 		}
 		if strings.TrimSpace(in.Label) == "" {
 			label = curLabel
 		}
-		if in.ProxyURL == "" {
+		if in.ProxyURL == "" || in.ProxyURL == s.redactProxy(curProxy) {
 			in.ProxyURL = curProxy
 		}
-		if in.MaxShared == 5 && curMax > 0 {
+		if !in.SetMaxShared {
 			in.MaxShared = curMax
 		}
 		sealed, err := s.vault.Encrypt(accountID, in.Bundle)
@@ -106,7 +193,9 @@ func (s *Store) UpsertAccount(in AccountUpsertInput) (accountID string, prevRT s
 			}
 			wipedDevices = append(wipedDevices, did)
 		}
-		rows.Close()
+		if err := rows.Err(); err != nil {
+			return "", "", nil, err
+		}
 
 		if _, err := tx.Exec(`UPDATE grants SET status = 'revoked' WHERE account_id = ? AND status IN ('active','returning')`, accountID); err != nil {
 			return "", "", nil, err
@@ -116,13 +205,13 @@ func (s *Store) UpsertAccount(in AccountUpsertInput) (accountID string, prevRT s
 			`UPDATE accounts
 			 SET label=?, email=?, chatgpt_account_id=?, chatgpt_user_id=?, org_id=?, plan_type=?,
 			     mode=?, refresh_owner=?, generation=?, proxy_url=?, has_refresh_token=?, max_shared=?,
-			     at_expires_at=?, last_refresh_at=?, last_error='', enc_tokens=?, updated_at=?
+			     at_expires_at=?, last_refresh_at=?, last_error='', enc_tokens=?, rt_fingerprint=?, updated_at=?
 			 WHERE id=?`,
 			label, in.Email, in.ChatGPTAccountID, in.ChatGPTUserID, in.OrgID, in.PlanType,
 			ModeIdle, RefreshOwnerServer, nextGen, strings.TrimSpace(in.ProxyURL), boolToInt(in.Bundle.HasRefreshToken()), in.MaxShared,
-			in.ATExpiresAt, now, sealed, now, accountID,
+			in.ATExpiresAt, now, sealed, fp, now, accountID,
 		); err != nil {
-			return "", "", nil, err
+			return "", "", nil, accountWriteError(err)
 		}
 		kind := in.SourceKind
 		if kind == "" {
@@ -151,13 +240,13 @@ func (s *Store) UpsertAccount(in AccountUpsertInput) (accountID string, prevRT s
 			id, label, email, chatgpt_account_id, chatgpt_user_id, org_id, plan_type,
 			mode, refresh_owner, generation, proxy_url, has_refresh_token, max_shared,
 			at_expires_at, last_refresh_at, last_error, quota_json, quota_updated_at,
-			enc_tokens, created_at, updated_at
-		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'','',0,?,?,?)`,
+			enc_tokens, rt_fingerprint, created_at, updated_at
+		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'','',0,?,?,?,?)`,
 		accountID, label, in.Email, in.ChatGPTAccountID, in.ChatGPTUserID, in.OrgID, in.PlanType,
 		ModeIdle, RefreshOwnerServer, int64(1), strings.TrimSpace(in.ProxyURL), boolToInt(in.Bundle.HasRefreshToken()), in.MaxShared,
-		in.ATExpiresAt, now, sealed, now, now,
+		in.ATExpiresAt, now, sealed, fp, now, now,
 	); err != nil {
-		return "", "", nil, err
+		return "", "", nil, accountWriteError(err)
 	}
 	kind := in.SourceKind
 	if kind == "" {
@@ -178,9 +267,13 @@ func (s *Store) UpsertAccount(in AccountUpsertInput) (accountID string, prevRT s
 
 // GetAccount loads an account row including encrypted token blob.
 func (s *Store) GetAccount(id string) (Account, error) {
+	return getAccount(s.db, id)
+}
+
+func getAccount(q interface{ QueryRow(string, ...any) *sql.Row }, id string) (Account, error) {
 	var a Account
 	var hasRT int
-	err := s.db.QueryRow(
+	err := q.QueryRow(
 		`SELECT id, label, email, chatgpt_account_id, chatgpt_user_id, org_id, plan_type,
 		        mode, refresh_owner, generation, proxy_url, has_refresh_token, max_shared,
 		        at_expires_at, last_refresh_at, last_error, quota_json, quota_updated_at,
@@ -225,6 +318,17 @@ func (s *Store) UpdateAccountMeta(id, label, proxyURL string, maxShared int, poo
 	}
 	defer tx.Rollback()
 
+	// A snapshot only exposes the proxy origin. Preserve hidden credentials
+	// when the administrator submits an unchanged proxy field.
+	var curProxy string
+	if err := tx.QueryRow(`SELECT proxy_url FROM accounts WHERE id=?`, id).Scan(&curProxy); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	if strings.TrimSpace(proxyURL) == s.redactProxy(curProxy) {
+		proxyURL = curProxy
+	}
 	res, err := tx.Exec(`UPDATE accounts SET label=?, proxy_url=?, max_shared=?, updated_at=? WHERE id=?`,
 		label, strings.TrimSpace(proxyURL), maxShared, now, id)
 	if err != nil {
@@ -299,18 +403,18 @@ func (s *Store) CommitServerRefresh(accountID string, expectedGen int64, bundle 
 	nextGen := expectedGen + 1
 	res, err := tx.Exec(
 		`UPDATE accounts
-		 SET enc_tokens=?, generation=?, has_refresh_token=?, at_expires_at=?, last_refresh_at=?, last_error='',
+		 SET enc_tokens=?, rt_fingerprint=?, generation=?, has_refresh_token=?, at_expires_at=?, last_refresh_at=?, last_error='',
 		     email=CASE WHEN ?<>'' THEN ? ELSE email END,
 		     chatgpt_account_id=CASE WHEN ?<>'' THEN ? ELSE chatgpt_account_id END,
 		     plan_type=CASE WHEN ?<>'' THEN ? ELSE plan_type END,
 		     updated_at=?
 		 WHERE id=? AND generation=? AND refresh_owner=? AND mode IN ('idle','shared')`,
-		sealed, nextGen, boolToInt(bundle.HasRefreshToken()), atExpiresAt, now,
+		sealed, s.rtFingerprint(bundle), nextGen, boolToInt(bundle.HasRefreshToken()), atExpiresAt, now,
 		email, email, chatgptAccID, chatgptAccID, planType, planType,
 		now, accountID, expectedGen, RefreshOwnerServer,
 	)
 	if err != nil {
-		return 0, err
+		return 0, accountWriteError(err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return 0, ErrGenerationConflict
@@ -324,42 +428,54 @@ func (s *Store) CommitServerRefresh(accountID string, expectedGen int64, bundle 
 	return nextGen, tx.Commit()
 }
 
-// MarkAccountNeedsRelogin transitions an account to needs_relogin on terminal OAuth errors.
-func (s *Store) MarkAccountNeedsRelogin(accountID, reason string) error {
+// MarkAccountNeedsRelogin never lets a delayed OAuth failure quarantine a new login.
+func (s *Store) MarkAccountNeedsRelogin(accountID string, expectedGen int64, reason string) error {
 	now := s.now().Unix()
+	reason = s.sanitizeText(reason)
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-
 	var gen int64
 	var label string
-	if err := tx.QueryRow(`SELECT generation, label FROM accounts WHERE id=?`, accountID).Scan(&gen, &label); errors.Is(err, sql.ErrNoRows) {
-		return ErrNotFound
-	} else if err != nil {
+	err = tx.QueryRow(`UPDATE accounts SET mode=?, last_error=?, updated_at=?
+		WHERE id=? AND refresh_owner='server' AND (?<=0 OR generation=?)
+		RETURNING generation, label`, ModeNeedsRelogin, reason, now, accountID, expectedGen, expectedGen).Scan(&gen, &label)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrGenerationConflict
+	}
+	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(
-		`UPDATE accounts SET mode=?, last_error=?, updated_at=? WHERE id=?`,
-		ModeNeedsRelogin, truncateErr(reason), now, accountID,
-	); err != nil {
+	if err := s.recordTokenEventTx(tx, accountID, gen, RefreshOwnerServer, "error", reason, now); err != nil {
 		return err
 	}
-	if err := s.recordTokenEventTx(tx, accountID, gen, RefreshOwnerServer, "error", truncateErr(reason), now); err != nil {
-		return err
-	}
-	if err := s.recordAuditTx(tx, "", "scheduler", "账号需重新登录", "account", accountID, fmt.Sprintf("%s: %s", label, truncateErr(reason)), now); err != nil {
+	if err := s.recordAuditTx(tx, "", "scheduler", "账号需重新登录", "account", accountID, fmt.Sprintf("%s: %s", label, reason), now); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-// RecordAccountTransientError records a non-terminal refresh error without changing account mode.
-func (s *Store) RecordAccountTransientError(accountID, reason string) error {
-	now := s.now().Unix()
-	_, err := s.db.Exec(`UPDATE accounts SET last_error=?, updated_at=? WHERE id=?`, truncateErr(reason), now, accountID)
-	return err
+// RecordAccountTransientError records a non-terminal refresh error for this generation only.
+func (s *Store) RecordAccountTransientError(accountID string, expectedGen int64, reason string) error {
+	res, err := s.db.Exec(`UPDATE accounts SET last_error=?, updated_at=? WHERE id=? AND refresh_owner='server'
+		AND (?<=0 OR generation=?)`, s.sanitizeText(reason), s.now().Unix(), accountID, expectedGen, expectedGen)
+	return requireOne(res, err)
+}
+
+func requireOne(res sql.Result, err error) error {
+	if err != nil {
+		return accountWriteError(err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrGenerationConflict
+	}
+	return nil
 }
 
 // MarkAccountLeaseLost transitions a leased account to lease_lost and revokes its active lease grant.
@@ -419,9 +535,9 @@ func (s *Store) SaveAccountQuota(accountID string, q QuotaSnapshot) error {
 }
 
 // ListRefreshCandidates returns server-owned idle/shared accounts that have a real RT
-// and whose AT expires within refreshLeadSeconds (or has unknown expiry 0).
+// whose AT is within max(lead, TTL/3), or has unknown expiry and has cooled down.
 func (s *Store) ListRefreshCandidates(refreshLeadSeconds int64) ([]Account, error) {
-	cutoff := s.now().Unix() + refreshLeadSeconds
+	now := s.now().Unix()
 	rows, err := s.db.Query(
 		`SELECT id, label, email, chatgpt_account_id, chatgpt_user_id, org_id, plan_type,
 		        mode, refresh_owner, generation, proxy_url, has_refresh_token, max_shared,
@@ -429,8 +545,9 @@ func (s *Store) ListRefreshCandidates(refreshLeadSeconds int64) ([]Account, erro
 		        enc_tokens, created_at, updated_at
 		 FROM accounts
 		 WHERE refresh_owner = ? AND mode IN ('idle','shared') AND has_refresh_token = 1
-		   AND (at_expires_at = 0 OR at_expires_at <= ?)`,
-		RefreshOwnerServer, cutoff,
+		   AND ((at_expires_at = 0 AND last_refresh_at <= ?)
+		        OR (at_expires_at > 0 AND at_expires_at - ? <= MAX(?, (at_expires_at - last_refresh_at) / 3)))`,
+		RefreshOwnerServer, now-600, now, refreshLeadSeconds,
 	)
 	if err != nil {
 		return nil, err

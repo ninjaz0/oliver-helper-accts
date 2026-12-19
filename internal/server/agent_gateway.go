@@ -4,10 +4,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
+	"encoding/pem"
+	"errors"
 	"log"
-	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,8 +37,11 @@ func (s *Server) AgentHandler() http.Handler {
 	mux.HandleFunc("POST /agent/v1/register", s.handleAgentRegister)
 	mux.HandleFunc("GET /agent/v1/state", s.handleAgentState)
 	mux.HandleFunc("POST /agent/v1/lease/return", s.handleAgentLeaseReturnHTTP)
+	mux.HandleFunc("POST /agent/v1/lease/return/upload", s.handleAgentLeaseReturnHTTP)
+	mux.HandleFunc("POST /agent/v1/lease/return/confirm", s.handleAgentLeaseReturnHTTP)
+	mux.HandleFunc("POST /agent/v1/cert/renew", s.handleAgentCertRenew)
 	mux.HandleFunc("GET /agent/v1/stream", s.handleAgentStream)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return s.trackRequests(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Header.Get("Origin") != "" {
 			writeErr(w, http.StatusForbidden, "Agent 接口不接受浏览器跨域请求")
@@ -45,32 +51,92 @@ func (s *Server) AgentHandler() http.Handler {
 	})
 }
 
-func (s *Server) extractCertFingerprint(r *http.Request) (string, bool) {
-	if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
-		cert := r.TLS.PeerCertificates[0]
-		now := s.store.Now()
-		if now.Before(cert.NotBefore) || !now.Before(cert.NotAfter) {
-			return "", false
-		}
-		sum := sha256.Sum256(cert.Raw)
-		return hex.EncodeToString(sum[:]), true
+func certFingerprint(cert *x509.Certificate) string {
+	sum := sha256.Sum256(cert.Raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Server) extractCertInfo(r *http.Request) (fingerprint string, certNotAfter time.Time, certExpired bool, ok bool) {
+	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+		return "", time.Time{}, false, false
 	}
-	if s.allowInsecureLoopback {
-		host, _, _ := net.SplitHostPort(r.RemoteAddr)
-		ip := net.ParseIP(host)
-		if ip != nil && ip.IsLoopback() {
-			if fp := strings.TrimSpace(r.Header.Get("X-ACCTS-Device-Fingerprint")); len(fp) >= 16 {
-				return fp, true
-			}
-		}
+	cert := r.TLS.PeerCertificates[0]
+	now := s.store.Now()
+	if !now.Before(cert.NotAfter) {
+		return "", cert.NotAfter, true, false
 	}
-	return "", false
+	if now.Before(cert.NotBefore) || len(cert.Raw) == 0 {
+		return "", cert.NotAfter, false, false
+	}
+	return certFingerprint(cert), cert.NotAfter, false, true
+}
+
+func (s *Server) requireCert(w http.ResponseWriter, r *http.Request) (string, time.Time, bool) {
+	fp, expires, expired, ok := s.extractCertInfo(r)
+	if expired {
+		writeErr(w, http.StatusForbidden, "设备证书已过期")
+	} else if !ok {
+		writeErr(w, http.StatusForbidden, "需要有效的 mTLS 客户端证书")
+	}
+	return fp, expires, ok
+}
+
+func (s *Server) requireDevice(w http.ResponseWriter, r *http.Request) (store.Device, time.Time, bool) {
+	fp, expires, ok := s.requireCert(w, r)
+	if !ok {
+		return store.Device{}, expires, false
+	}
+	dev, err := s.store.LookupActiveDeviceByCert(fp)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusUnauthorized, "设备未注册或已被吊销")
+	} else if err != nil {
+		// Agents interpret 401 as positive proof of revocation.
+		writeStoreErr(w, err)
+	}
+	return dev, expires, err == nil
+}
+
+func (s *Server) handleAgentCertRenew(w http.ResponseWriter, r *http.Request) {
+	dev, _, ok := s.requireDevice(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		NewCertPEM string `json:"newCertPem"`
+	}
+	if !decodeJSON(w, r, &body, 32768) {
+		return
+	}
+	block, rest := pem.Decode([]byte(strings.TrimSpace(body.NewCertPEM)))
+	if block == nil || block.Type != "CERTIFICATE" || len(rest) != 0 {
+		writeErr(w, http.StatusBadRequest, "请提供单个有效的 PEM 证书")
+		return
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	now := s.store.Now()
+	if err != nil || now.Before(cert.NotBefore) || !now.Before(cert.NotAfter) || cert.IsCA ||
+		!slices.Contains(cert.ExtKeyUsage, x509.ExtKeyUsageClientAuth) ||
+		(cert.KeyUsage != 0 && cert.KeyUsage&x509.KeyUsageDigitalSignature == 0) {
+		writeErr(w, http.StatusBadRequest, "新设备证书无效、已过期或未指定客户端认证用途")
+		return
+	}
+	newFP := certFingerprint(cert)
+	s.streamMu.Lock()
+	err = s.store.RenewDeviceCert(dev.ID, dev.CertFingerprint, newFP)
+	if err == nil {
+		s.hub.DisconnectWithCode(dev.ID, hub.CloseCodeReplaced, "certificate renewed", nil)
+	}
+	s.streamMu.Unlock()
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "fingerprint": newFP})
 }
 
 func (s *Server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
-	fp, ok := s.extractCertFingerprint(r)
+	fp, _, ok := s.requireCert(w, r)
 	if !ok {
-		writeErr(w, http.StatusForbidden, "需要有效的 mTLS 客户端证书")
 		return
 	}
 	var body struct {
@@ -97,18 +163,12 @@ func (s *Server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
-	fp, ok := s.extractCertFingerprint(r)
+	dev, _, ok := s.requireDevice(w, r)
 	if !ok {
-		writeErr(w, http.StatusForbidden, "需要有效的 mTLS 客户端证书")
-		return
-	}
-	dev, err := s.store.LookupActiveDeviceByCert(fp)
-	if err != nil {
-		writeErr(w, http.StatusUnauthorized, "设备未注册或已被吊销")
 		return
 	}
 	_ = s.store.TouchDeviceHeartbeat(dev.ID, nil)
-	g, err := s.store.GetActiveGrantForDevice(dev.ID)
+	g, valid, err := s.store.CheckActiveGrantValid(dev.ID)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -119,45 +179,66 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		"name":     dev.Name,
 		"grant":    nil,
 	}
-	if g != nil {
-		acc, _ := s.store.GetAccount(g.AccountID)
+	if g != nil && (valid || g.Kind == store.GrantLease) {
+		if !valid {
+			g.Status = store.GrantStatusReturning
+		}
+		acc, err := s.store.GetAccount(g.AccountID)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
 		resp["grant"] = map[string]any{
-			"id":         g.ID,
-			"accountId":  g.AccountID,
-			"email":      acc.Email,
-			"planType":   acc.PlanType,
-			"kind":       g.Kind,
-			"status":     g.Status,
-			"generation": acc.Generation,
-			"startsAt":   store.FormatTime(g.StartsAt),
-			"endsAt":     store.FormatTime(g.EndsAt),
+			"id":               g.ID,
+			"accountId":        g.AccountID,
+			"email":            acc.Email,
+			"chatgptAccountId": acc.ChatGPTAccountID,
+			"chatgptUserId":    acc.ChatGPTUserID,
+			"planType":         acc.PlanType,
+			"kind":             g.Kind,
+			"status":           g.Status,
+			"generation":       acc.Generation,
+			"startsAt":         store.FormatTime(g.StartsAt),
+			"endsAt":           store.FormatTime(g.EndsAt),
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) handleAgentLeaseReturnHTTP(w http.ResponseWriter, r *http.Request) {
-	fp, ok := s.extractCertFingerprint(r)
-	if !ok {
-		writeErr(w, http.StatusForbidden, "需要有效的 mTLS 客户端证书")
-		return
+// Both transports pass identity from the JWTs, never from the device's
+// chatgptUserId field. The store also checks for contradictory token claims.
+func agentBundle(msg hub.AgentMessage) (vault.TokenBundle, oauth.UserInfo, int64) {
+	b := vault.TokenBundle{
+		AuthMode: "chatgpt", AccessToken: msg.AccessToken, RefreshToken: msg.RefreshToken,
+		IDToken: msg.IDToken, ChatGPTAccountID: msg.ChatGPTAccountID,
 	}
-	dev, err := s.store.LookupActiveDeviceByCert(fp)
-	if err != nil {
-		writeErr(w, http.StatusUnauthorized, "设备未注册或已被吊销")
+	return b, oauth.ExtractUserInfo(b.IDToken, b.AccessToken), parseAgentATExp(msg.ATExpiresAt, b.AccessToken)
+}
+
+func (s *Server) stageReturn(dev store.Device, msg hub.AgentMessage) (int64, error) {
+	b, ui, exp := agentBundle(msg)
+	return s.store.StageLeaseReturnUpload(msg.GrantID, msg.AccountID, dev.ID, msg.Generation, b, ui.ChatGPTAccountID, ui.ChatGPTUserID, exp)
+}
+
+func hasBundle(msg hub.AgentMessage) bool {
+	return msg.RefreshToken != "" || msg.AccessToken != "" || msg.IDToken != ""
+}
+
+func (s *Server) handleAgentLeaseReturnHTTP(w http.ResponseWriter, r *http.Request) {
+	dev, _, ok := s.requireDevice(w, r)
+	if !ok {
 		return
 	}
 	var body struct {
-		GrantID          string `json:"grantId"`
-		AccountID        string `json:"accountId"`
-		Generation       int64  `json:"generation"`
-		AccessToken      string `json:"accessToken"`
-		RefreshToken     string `json:"refreshToken"`
-		IDToken          string `json:"idToken"`
-		ChatGPTAccountID string `json:"chatgptAccountId"`
-		ATExpiresAt      string `json:"atExpiresAt"`
+		hub.AgentMessage
+		Wiped *bool `json:"wiped"` // distinguish an explicit failure from a legacy request
 	}
 	if !decodeJSON(w, r, &body, 256*1024) {
+		return
+	}
+	msg := body.AgentMessage
+	if msg.GrantID == "" || msg.AccountID == "" {
+		writeErr(w, http.StatusBadRequest, "必须提供 grantId 和 accountId")
 		return
 	}
 	g, err := s.store.GetActiveGrantForDevice(dev.ID)
@@ -165,235 +246,268 @@ func (s *Server) handleAgentLeaseReturnHTTP(w http.ResponseWriter, r *http.Reque
 		writeStoreErr(w, err)
 		return
 	}
-	if g == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "当前无活跃授权"})
+	if g == nil || g.ID != msg.GrantID || g.AccountID != msg.AccountID {
+		writeErr(w, http.StatusConflict, "请求与设备当前授权不匹配")
 		return
 	}
-	if g.Kind == store.GrantShare {
-		_, _, err := s.store.ReleaseGrant(g.ID, dev.TenantID, false, store.DeviceOwner(dev.ID))
+	status := "returned"
+	switch {
+	case r.URL.Path == "/agent/v1/lease/return/upload":
+		gen, err := s.stageReturn(dev, msg)
 		if err != nil {
 			writeStoreErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "revoked"})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "generation": gen})
 		return
-	}
-
-	var bundle *vault.TokenBundle
-	var atExp int64
-	if body.RefreshToken != "" && body.AccessToken != "" {
-		bundle = &vault.TokenBundle{
-			AuthMode:         "chatgpt",
-			AccessToken:      body.AccessToken,
-			RefreshToken:     body.RefreshToken,
-			IDToken:          body.IDToken,
-			ChatGPTAccountID: body.ChatGPTAccountID,
+	case g.Kind == store.GrantShare:
+		_, _, err = s.store.ReleaseGrant(g.ID, dev.TenantID, false, store.DeviceOwner(dev.ID))
+		if r.URL.Path == "/agent/v1/lease/return" {
+			status = store.GrantStatusRevoked
 		}
-		atExp = parseAgentATExp(body.ATExpiresAt, body.AccessToken)
+	case r.URL.Path == "/agent/v1/lease/return/confirm":
+		err = s.store.ConfirmLeaseReturnWipe(g.ID, g.AccountID, dev.ID, msg.Generation, body.Wiped != nil && *body.Wiped)
+	case body.Wiped != nil && !*body.Wiped:
+		err = store.ErrConflict
+	default:
+		var bundle *vault.TokenBundle
+		var exp int64
+		if hasBundle(msg) {
+			b, _, atExp := agentBundle(msg)
+			bundle, exp = &b, atExp
+		}
+		err = s.store.CompleteLeaseReturn(g.ID, g.AccountID, dev.ID, msg.Generation, bundle, exp)
 	}
-	if err := s.store.CompleteLeaseReturn(g.ID, g.AccountID, dev.ID, body.Generation, bundle, atExp); err != nil {
+	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "returned"})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": status})
 }
 
 func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
-	fp, ok := s.extractCertFingerprint(r)
+	dev, certNotAfter, ok := s.requireDevice(w, r)
 	if !ok {
-		writeErr(w, http.StatusForbidden, "需要有效的 mTLS 客户端证书")
 		return
 	}
-	dev, err := s.store.LookupActiveDeviceByCert(fp)
-	if err != nil {
-		writeErr(w, http.StatusUnauthorized, "设备未注册或已被吊销")
-		return
-	}
-
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(2 << 20)
-
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
+	// Coordinate registration with certificate replacement and CloseAll.
+	s.streamMu.Lock()
+	if s.closing {
+		s.streamMu.Unlock()
+		_ = conn.Close(hub.CloseCodeServerClosing, "server shutting down")
+		return
+	}
+	cur, err := s.store.LookupActiveDeviceByCert(dev.CertFingerprint)
+	if err != nil || cur.ID != dev.ID {
+		s.streamMu.Unlock()
+		_ = conn.Close(websocket.StatusTryAgainLater, "device unavailable")
+		return
+	}
 	sendCh := make(chan hub.ServerMessage, 32)
-	connID := s.hub.Register(dev.ID, sendCh, cancel)
-	defer s.hub.Unregister(dev.ID, connID)
-
-	_ = s.store.TouchDeviceHeartbeat(dev.ID, nil)
-
-	// Queue initial welcome + active grant / pending lease_return push.
-	sendCh <- hub.ServerMessage{
-		Type:       "welcome",
-		ServerTime: store.FormatTime(s.store.Now().Unix()),
-		DeviceID:   dev.ID,
-		TenantID:   dev.TenantID,
-	}
-	if !s.coord.PushCurrentStateToDevice(dev.ID) {
-		// No active grant: let device know on heartbeat if it holds stale local credentials.
-	}
-
-	// Writer goroutine
+	closeCh := make(chan hub.CloseDirective, 1)
 	writeDone := make(chan struct{})
+	registered := make(chan struct{})
 	go func() {
 		defer close(writeDone)
-		pingTicker := time.NewTicker(25 * time.Second)
-		defer pingTicker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				// Drain one final message (e.g. revoked) if queued right before close.
-				select {
-				case msg := <-sendCh:
-					wctx, wcancel := context.WithTimeout(context.Background(), 2*time.Second)
-					_ = wsjson.Write(wctx, conn, msg)
-					wcancel()
-				default:
-				}
-				return
-			case msg := <-sendCh:
-				wctx, wcancel := context.WithTimeout(ctx, 10*time.Second)
-				err := wsjson.Write(wctx, conn, msg)
-				wcancel()
-				if err != nil {
-					cancel()
-					return
-				}
-			case <-pingTicker.C:
-				// Verify device hasn't been revoked out-of-band.
-				if _, err := s.store.LookupActiveDeviceByCert(fp); err != nil {
-					_ = conn.Close(websocket.StatusPolicyViolation, "device revoked")
-					cancel()
-					return
-				}
-				wctx, wcancel := context.WithTimeout(ctx, 5*time.Second)
-				err := wsjson.Write(wctx, conn, hub.ServerMessage{
-					Type:       "ping",
-					ServerTime: store.FormatTime(s.store.Now().Unix()),
-				})
-				wcancel()
-				if err != nil {
-					cancel()
-					return
-				}
-			}
-		}
+		defer cancel()
+		<-registered
+		s.writeAgentStream(ctx, conn, dev, certNotAfter, sendCh, closeCh)
 	}()
+	connID := s.hub.RegisterManaged(dev.ID, sendCh, closeCh, cancel)
+	defer s.hub.Unregister(dev.ID, connID)
+	s.streamMu.Unlock()
+	close(registered)
+	_ = s.store.TouchDeviceHeartbeat(dev.ID, nil)
+	s.coord.PushCurrentStateToDevice(dev.ID)
 
-	// Reader loop
+	defer func() {
+		cancel()
+		<-writeDone
+	}()
 	for {
 		var msg hub.AgentMessage
 		if err := wsjson.Read(ctx, conn, &msg); err != nil {
-			cancel()
-			<-writeDone
 			return
 		}
-		s.handleAgentMessage(ctx, dev, msg)
+		if reply := s.handleAgentMessage(ctx, dev, msg); reply != nil {
+			// Acknowledgements are bound to the requesting connection. Apply
+			// backpressure instead of dropping them when its queue is full.
+			select {
+			case sendCh <- *reply:
+			case <-ctx.Done():
+				return
+			}
+		}
 	}
 }
 
-func (s *Server) handleAgentMessage(ctx context.Context, dev store.Device, msg hub.AgentMessage) {
+func writeAgentFrame(ctx context.Context, conn *websocket.Conn, msg hub.ServerMessage, timeout time.Duration) error {
+	wctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if msg.Type == "upload_ack" || msg.Type == "return_uploaded" {
+		// ServerMessage omits false/zero values. ACKs must explicitly convey
+		// failure and echo the request identifiers even on malformed uploads.
+		return wsjson.Write(wctx, conn, map[string]any{
+			"type": msg.Type, "ok": msg.OK, "grantId": msg.GrantID, "accountId": msg.AccountID,
+			"generation": msg.Generation, "error": msg.Error,
+		})
+	}
+	return wsjson.Write(wctx, conn, msg)
+}
+
+func (s *Server) writeAgentStream(ctx context.Context, conn *websocket.Conn, dev store.Device, certNotAfter time.Time, sendCh <-chan hub.ServerMessage, closeCh <-chan hub.CloseDirective) {
+	welcome := hub.ServerMessage{Type: "welcome", ServerTime: store.FormatTime(s.store.Now().Unix()), DeviceID: dev.ID, TenantID: dev.TenantID}
+	if writeAgentFrame(ctx, conn, welcome, 10*time.Second) != nil {
+		return
+	}
+	pingTicker := time.NewTicker(25 * time.Second)
+	defer pingTicker.Stop()
+	closeStream := func(dir hub.CloseDirective) {
+		if dir.FinalMsg != nil {
+			_ = writeAgentFrame(ctx, conn, *dir.FinalMsg, 2*time.Second)
+		}
+		_ = conn.Close(dir.Code, dir.Reason)
+	}
+	for {
+		// Prioritize a pending directive over any queued credential frames.
+		select {
+		case dir := <-closeCh:
+			closeStream(dir)
+			return
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case dir := <-closeCh:
+			closeStream(dir)
+			return
+		case msg := <-sendCh:
+			if msg.Type == "token_push" {
+				if !s.store.Now().Before(certNotAfter) {
+					_ = conn.Close(hub.CloseCodeCertExpired, "certificate expired")
+					return
+				}
+				g, valid, err := s.store.CheckActiveGrantValid(dev.ID)
+				if err != nil || !valid || g.ID != msg.GrantID || g.Status != store.GrantStatusActive ||
+					(g.Kind == store.GrantLease && g.LastAckGeneration > 0) {
+					continue
+				}
+			}
+			if writeAgentFrame(ctx, conn, msg, 10*time.Second) != nil {
+				return
+			}
+		case <-pingTicker.C:
+			now := s.store.Now()
+			if !now.Before(certNotAfter) {
+				_ = conn.Close(hub.CloseCodeCertExpired, "certificate expired")
+				return
+			}
+			current, err := s.store.LookupActiveDeviceByCert(dev.CertFingerprint)
+			if errors.Is(err, store.ErrNotFound) || (err == nil && current.ID != dev.ID) {
+				_ = conn.Close(hub.CloseCodeDeviceRevoked, "device revoked")
+				return
+			}
+			if err != nil {
+				log.Printf("agent %s certificate lookup: %s", dev.ID, oauth.SanitizeError(err))
+			}
+			if writeAgentFrame(ctx, conn, hub.ServerMessage{Type: "ping", ServerTime: store.FormatTime(now.Unix())}, 5*time.Second) != nil {
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) handleAgentMessage(ctx context.Context, dev store.Device, msg hub.AgentMessage) *hub.ServerMessage {
 	switch msg.Type {
 	case "heartbeat":
 		_ = s.store.TouchDeviceHeartbeat(dev.ID, msg.AppInfo)
-		active, err := s.store.GetActiveGrantForDevice(dev.ID)
+		active, valid, err := s.store.CheckActiveGrantValid(dev.ID)
 		if err != nil {
-			return
+			return nil
 		}
-		if active == nil && msg.GrantID != "" {
-			// Device still thinks it holds a revoked/expired grant -> tell it to wipe immediately.
-			s.hub.Send(dev.ID, hub.ServerMessage{
-				Type:    "wipe",
-				GrantID: msg.GrantID,
-				Reason:  "授权已失效，清除本地托管凭据",
-			})
-		} else if active != nil && active.Status == store.GrantStatusReturning {
-			s.hub.Send(dev.ID, hub.ServerMessage{
-				Type:      "lease_return",
-				GrantID:   active.ID,
-				AccountID: active.AccountID,
-				Reason:    "租约处于归还中，请上传最新凭据并清空本地文件",
-			})
-		} else if active != nil && active.Kind == store.GrantShare {
+		if msg.GrantID != "" && (active == nil || active.ID != msg.GrantID) {
+			s.hub.Send(dev.ID, hub.ServerMessage{Type: "wipe", GrantID: msg.GrantID, Reason: "授权已失效，清除本地托管凭据"})
+		}
+		if active == nil {
+			return nil
+		}
+		if active.Status == store.GrantStatusReturning {
+			s.coord.PushCurrentStateToDevice(dev.ID)
+		} else if !valid {
+			if err := s.coord.ExpireGrants(); err != nil {
+				log.Printf("agent expiry: %s", oauth.SanitizeError(err))
+			}
+		} else if active.Kind == store.GrantShare {
 			acc, err := s.store.GetAccount(active.AccountID)
-			if err == nil && msg.Generation < acc.Generation {
+			if err == nil && (msg.GrantID != active.ID || msg.Generation < acc.Generation) {
 				s.coord.PushCurrentStateToDevice(dev.ID)
 			}
 		}
-
 	case "ack":
 		if msg.OK && msg.GrantID != "" && msg.Generation > 0 {
 			_ = s.store.RecordGrantAck(msg.GrantID, dev.ID, msg.Generation)
 		} else if !msg.OK && msg.Error != "" {
-			log.Printf("agent %s ack error for grant %s: %s", dev.ID, msg.GrantID, msg.Error)
+			log.Printf("agent %s ack error: %s", dev.ID, oauth.SanitizeText(msg.Error))
 		}
-
 	case "pull_request":
-		active, err := s.store.GetActiveGrantForDevice(dev.ID)
-		if err != nil || active == nil || active.Kind != store.GrantShare || active.Status != store.GrantStatusActive {
-			return
+		if err := s.coord.PullRefreshModeA(ctx, dev.ID); err != nil {
+			log.Printf("agent %s pull failed: %s", dev.ID, oauth.SanitizeError(err))
 		}
-		acc, err := s.store.GetAccount(active.AccountID)
-		if err != nil {
-			return
-		}
-		// If server AT is expiring within 45 min, refresh proactively before pushing.
-		if acc.HasRefreshToken && (acc.ATExpiresAt == 0 || acc.ATExpiresAt-s.store.Now().Unix() < 45*60) {
-			rctx, cancel := context.WithTimeout(ctx, 25*time.Second)
-			_, _, _ = s.coord.RefreshAccount(rctx, acc.ID, "响应设备兜底拉取请求")
-			cancel()
-		}
-		s.coord.PushCurrentStateToDevice(dev.ID)
-
-	case "rt_upload":
-		bundle := vault.TokenBundle{
-			AuthMode:         "chatgpt",
-			AccessToken:      msg.AccessToken,
-			RefreshToken:     msg.RefreshToken,
-			IDToken:          msg.IDToken,
-			ChatGPTAccountID: msg.ChatGPTAccountID,
-		}
-		atExp := parseAgentATExp(msg.ATExpiresAt, msg.AccessToken)
-		accepted, err := s.store.AcceptLeaseTokenUpload(msg.GrantID, msg.AccountID, dev.ID, msg.Generation, bundle, atExp)
-		if err != nil {
-			log.Printf("agent %s rt_upload rejected: %v", dev.ID, err)
-			return
-		}
-		if accepted {
-			log.Printf("agent %s backed up rotated RT for account %s gen=%d", dev.ID, msg.AccountID, msg.Generation)
-		}
-
-	case "return_ack":
-		var bundle *vault.TokenBundle
-		var atExp int64
-		if msg.RefreshToken != "" && msg.AccessToken != "" {
-			bundle = &vault.TokenBundle{
-				AuthMode:         "chatgpt",
-				AccessToken:      msg.AccessToken,
-				RefreshToken:     msg.RefreshToken,
-				IDToken:          msg.IDToken,
-				ChatGPTAccountID: msg.ChatGPTAccountID,
+	case "rt_upload", "return_upload":
+		reply := &hub.ServerMessage{Type: "upload_ack", GrantID: msg.GrantID, AccountID: msg.AccountID, Generation: msg.Generation}
+		var err error
+		if msg.Type == "rt_upload" {
+			b, ui, exp := agentBundle(msg)
+			_, err = s.store.AcceptLeaseTokenUpload(msg.GrantID, msg.AccountID, dev.ID, msg.Generation, b, ui.ChatGPTAccountID, ui.ChatGPTUserID, exp)
+		} else {
+			reply.Type = "return_uploaded"
+			var gen int64
+			gen, err = s.stageReturn(dev, msg)
+			if err == nil {
+				reply.Generation = gen
 			}
-			atExp = parseAgentATExp(msg.ATExpiresAt, msg.AccessToken)
 		}
-		if err := s.store.CompleteLeaseReturn(msg.GrantID, msg.AccountID, dev.ID, msg.Generation, bundle, atExp); err != nil {
-			log.Printf("agent %s return_ack failed: %v", dev.ID, err)
+		reply.OK = err == nil
+		if err != nil {
+			_, reply.Error = storeErrorResponse(err)
 		}
-
+		return reply
+	case "return_ack":
+		generation := msg.Generation
+		if hasBundle(msg) {
+			var err error
+			generation, err = s.stageReturn(dev, msg)
+			if err != nil {
+				log.Printf("agent %s final upload failed: %s", dev.ID, oauth.SanitizeError(err))
+				return nil
+			}
+		}
+		if err := s.store.ConfirmLeaseReturnWipe(msg.GrantID, msg.AccountID, dev.ID, generation, msg.Wiped); err != nil {
+			log.Printf("agent %s return_ack failed: %s", dev.ID, oauth.SanitizeError(err))
+		}
 	case "wipe_ack":
-		log.Printf("agent %s wiped grant %s (restoredBackup=%t)", dev.ID, msg.GrantID, msg.RestoredBackup)
+		log.Printf("agent %s wiped grant (restoredBackup=%t)", dev.ID, msg.RestoredBackup)
 	}
+	return nil
 }
 
 func parseAgentATExp(raw, accessToken string) int64 {
-	if raw != "" {
-		if t, err := time.Parse(time.RFC3339, raw); err == nil {
-			return t.Unix()
-		}
+	if exp := oauth.ExtractAccessTokenExp(accessToken, 0, time.Now()); exp > 0 {
+		return exp
 	}
-	return oauth.ExtractAccessTokenExp(accessToken, 0, time.Now())
+	t, _ := time.Parse(time.RFC3339, raw)
+	if t.IsZero() {
+		return 0
+	}
+	return t.Unix()
 }

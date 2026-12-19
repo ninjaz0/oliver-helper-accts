@@ -12,6 +12,7 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
@@ -25,34 +26,73 @@ const sessionCookieName = "accts_session"
 
 // Config configures the Control Plane HTTP server and Agent gateway.
 type Config struct {
-	AdminKey              string
-	AgentEndpoint         string
-	AllowInsecureLoopback bool // allow local loopback agent testing via fingerprint header
+	AdminKey      string
+	AgentEndpoint string
+	TrustProxy    bool // trust X-Forwarded-Proto only behind a configured reverse proxy
 }
 
 // Server ties together Store, OAuth Client, Coordinator, Hub, and embedded Web UI.
 type Server struct {
-	store                 *store.Store
-	oauth                 *oauth.Client
-	coord                 *scheduler.Coordinator
-	hub                   *hub.Hub
-	adminKeyHash          string
-	agentEndpoint         string
-	allowInsecureLoopback bool
-	flows                 *flowManager
+	store               *store.Store
+	oauth               *oauth.Client
+	coord               *scheduler.Coordinator
+	hub                 *hub.Hub
+	adminKeyHash        string
+	agentEndpoint       string
+	trustProxy          bool
+	streamMu            sync.Mutex
+	closing             bool
+	requestWG, revokeWG sync.WaitGroup
+	flows               *flowManager
 }
 
 func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub.Hub, cfg Config) *Server {
 	return &Server{
-		store:                 st,
-		oauth:                 oa,
-		coord:                 coord,
-		hub:                   h,
-		adminKeyHash:          store.HashSHA256(strings.TrimSpace(cfg.AdminKey)),
-		agentEndpoint:         strings.TrimSpace(cfg.AgentEndpoint),
-		allowInsecureLoopback: cfg.AllowInsecureLoopback,
-		flows:                 newFlowManager(),
+		store:         st,
+		oauth:         oa,
+		coord:         coord,
+		hub:           h,
+		adminKeyHash:  store.HashSHA256(strings.TrimSpace(cfg.AdminKey)),
+		agentEndpoint: strings.TrimSpace(cfg.AgentEndpoint),
+		trustProxy:    cfg.TrustProxy,
+		flows:         newFlowManager(),
 	}
+}
+
+// Shutdown stops admitting streams and cancels outstanding login pollers.
+func (s *Server) Shutdown() {
+	s.streamMu.Lock()
+	s.closing = true
+	s.streamMu.Unlock()
+	s.flows.CancelAll()
+}
+
+// Wait drains hijacked WebSockets and background work after HTTP shutdown.
+func (s *Server) Wait() {
+	s.requestWG.Wait()
+	s.flows.wg.Wait()
+	s.revokeWG.Wait()
+}
+
+// net/http does not wait for upgraded sockets, nor for handlers still
+// finishing a rotation after Shutdown times out and closes their connection.
+func (s *Server) trackRequests(next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.streamMu.Lock()
+		if s.closing {
+			s.streamMu.Unlock()
+			writeErr(w, http.StatusServiceUnavailable, "服务正在关闭")
+			return
+		}
+		s.requestWG.Add(1)
+		s.streamMu.Unlock()
+		defer s.requestWG.Done()
+		next(w, r)
+	})
+}
+
+func (s *Server) secureRequest(r *http.Request) bool {
+	return r.TLS != nil || (s.trustProxy && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https"))
 }
 
 func (s *Server) sessionHash(rawToken string) string {
@@ -129,11 +169,14 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/", http.FileServerFS(staticFS))
 
 	protected := http.NewCrossOriginProtection().Handler(mux)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return s.trackRequests(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Cache-Control", "no-store")
+		if s.secureRequest(r) {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+		}
 		protected.ServeHTTP(w, r)
 	})
 }
@@ -207,7 +250,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		MaxAge:   12 * 3600,
 		HttpOnly: true,
-		Secure:   r.TLS != nil,
+		Secure:   s.secureRequest(r),
 		SameSite: http.SameSiteStrictMode,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -228,7 +271,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		MaxAge:   -1,
 		HttpOnly: true,
-		Secure:   r.TLS != nil,
+		Secure:   s.secureRequest(r),
 		SameSite: http.SameSiteStrictMode,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -263,9 +306,13 @@ func (s *Server) handleDeviceLoginStart(w http.ResponseWriter, r *http.Request, 
 	if !decodeJSON(w, r, &body, 8192) {
 		return
 	}
+	if err := oauth.ValidateProxyURL(body.ProxyURL); err != nil {
+		writeErr(w, http.StatusBadRequest, oauth.SanitizeError(err))
+		return
+	}
 	f, err := s.startDeviceFlow(r.Context(), body.Label, body.ProxyURL, body.MaxShared, body.ReauthAccountID)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeErr(w, http.StatusBadGateway, oauth.SanitizeError(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -320,6 +367,10 @@ func (s *Server) handlePKCEStart(w http.ResponseWriter, r *http.Request, _ authC
 	if !decodeJSON(w, r, &body, 8192) {
 		return
 	}
+	if err := oauth.ValidateProxyURL(body.ProxyURL); err != nil {
+		writeErr(w, http.StatusBadRequest, oauth.SanitizeError(err))
+		return
+	}
 	pf, ch, err := s.startPKCEFlow(body.Label, body.ProxyURL, body.MaxShared, body.ReauthAccountID)
 	if err != nil {
 		writeStoreErr(w, err)
@@ -360,11 +411,11 @@ func (s *Server) handlePKCEComplete(w http.ResponseWriter, r *http.Request, a au
 	authRes, err := s.oauth.ExchangeAuthCode(exCtx, code, pf.CodeVerifier, pf.RedirectURI, pf.ProxyURL)
 	cancel()
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeErr(w, http.StatusBadGateway, oauth.SanitizeError(err))
 		return
 	}
 
-	accID, prevRT, wipedDevices, err := s.store.UpsertAccount(store.AccountUpsertInput{
+	accID, prevRT, wipedDevices, err := s.coord.UpsertReauthAccount(store.AccountUpsertInput{
 		ReauthAccountID:  pf.ReauthAccountID,
 		Label:            pf.Label,
 		Email:            authRes.UserInfo.Email,
@@ -374,6 +425,7 @@ func (s *Server) handlePKCEComplete(w http.ResponseWriter, r *http.Request, a au
 		PlanType:         authRes.UserInfo.PlanType,
 		ProxyURL:         pf.ProxyURL,
 		MaxShared:        pf.MaxShared,
+		SetMaxShared:     pf.MaxShared > 0,
 		ATExpiresAt:      authRes.ATExpiresAt,
 		Bundle:           authRes.Bundle,
 		SourceKind:       "login",
@@ -406,100 +458,142 @@ func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a a
 	if !decodeJSON(w, r, &body, 2<<20) {
 		return
 	}
-	items, err := oauth.ParseImportedPayloads(body.Payload, s.store.Now())
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+	if err := oauth.ValidateProxyURL(body.ProxyURL); err != nil {
+		writeErr(w, http.StatusBadRequest, oauth.SanitizeError(err))
 		return
 	}
-	if body.ReauthAccountID != "" && len(items) != 1 {
+	entries, err := importEntries(body.Payload)
+	if err != nil || len(entries) == 0 {
+		writeErr(w, http.StatusBadRequest, "导入内容必须为有效的凭据 JSON 对象或非空数组")
+		return
+	}
+	if body.ReauthAccountID != "" && len(entries) != 1 {
 		writeErr(w, http.StatusBadRequest, "重新登录指定账号时只能导入单条凭据")
 		return
 	}
-
-	imported := make([]map[string]any, 0, len(items))
-	for idx, item := range items {
+	imported := make([]map[string]any, 0, len(entries))
+	failed := make([]map[string]any, 0)
+	firstStatus, firstError := 0, ""
+	fail := func(index, status int, msg string) {
+		if firstStatus == 0 {
+			firstStatus, firstError = status, msg
+		}
+		failed = append(failed, map[string]any{"index": index, "error": msg})
+	}
+	seen := make(map[string]int)
+	for i, entry := range entries {
+		idx := i + 1
+		if r.Context().Err() != nil {
+			return // An already started rotation has been committed before moving on.
+		}
+		items, err := oauth.ParseImportedPayloads(string(entry), s.store.Now())
+		if err != nil || len(items) != 1 {
+			fail(idx, http.StatusBadRequest, "凭据无效，请检查令牌和代理地址")
+			continue
+		}
+		item := items[0]
+		if item.Bundle.HasRefreshToken() {
+			hash := store.HashSHA256(item.Bundle.RefreshToken)
+			if first := seen[hash]; first != 0 {
+				fail(idx, http.StatusConflict, fmt.Sprintf("与第 %d 条凭据的 refresh_token 重复", first))
+				continue
+			}
+			seen[hash] = idx
+		}
 		proxy := strings.TrimSpace(body.ProxyURL)
 		if proxy == "" {
 			proxy = item.ProxyURL
 		}
-		bundle := item.Bundle
-		ui := item.UserInfo
-		atExp := item.ATExpiresAt
-
-		if body.ForceRefresh && bundle.HasRefreshToken() {
-			res, refErr := s.oauth.Refresh(r.Context(), bundle.RefreshToken, proxy)
-			if refErr != nil {
-				writeErr(w, http.StatusBadGateway, fmt.Sprintf("第 %d 条凭据导入强刷失败: %v", idx+1, refErr))
+		if body.ReauthAccountID != "" {
+			acc, err := s.store.GetAccount(body.ReauthAccountID)
+			if err != nil {
+				writeStoreErr(w, err)
 				return
 			}
-			if res.Bundle.IDToken == "" {
-				res.Bundle.IDToken = bundle.IDToken
-			}
-			if res.Bundle.ChatGPTAccountID == "" {
-				res.Bundle.ChatGPTAccountID = bundle.ChatGPTAccountID
-			}
-			bundle = res.Bundle
-			if res.UserInfo.Email != "" {
-				ui = res.UserInfo
-			}
-			if res.ATExpiresAt > 0 {
-				atExp = res.ATExpiresAt
+			if proxy == "" || proxy == oauth.RedactProxyURL(acc.ProxyURL) {
+				proxy = acc.ProxyURL
 			}
 		}
-
 		label := strings.TrimSpace(body.Label)
 		if label == "" {
 			label = item.Label
-		} else if len(items) > 1 {
-			label = fmt.Sprintf("%s-%d", label, idx+1)
+		} else if len(entries) > 1 {
+			label = fmt.Sprintf("%s-%d", label, idx)
 		}
-
-		accID, prevRT, wipedDevices, err := s.store.UpsertAccount(store.AccountUpsertInput{
-			ReauthAccountID:  body.ReauthAccountID,
-			Label:            label,
-			Email:            ui.Email,
-			ChatGPTAccountID: ui.ChatGPTAccountID,
-			ChatGPTUserID:    ui.ChatGPTUserID,
-			OrgID:            ui.OrgID,
-			PlanType:         ui.PlanType,
-			ProxyURL:         proxy,
-			MaxShared:        body.MaxShared,
-			ATExpiresAt:      atExp,
-			Bundle:           bundle,
-			SourceKind:       "import",
-			Detail:           fmt.Sprintf("导入凭据 (forceRefresh=%t)", body.ForceRefresh),
-			Actor:            a.actor(),
+		ui := item.UserInfo
+		id, prevRT, wipedDevices, err := s.coord.UpsertReauthAccount(store.AccountUpsertInput{
+			ReauthAccountID: body.ReauthAccountID, Label: label, Email: ui.Email,
+			ChatGPTAccountID: ui.ChatGPTAccountID, ChatGPTUserID: ui.ChatGPTUserID,
+			OrgID: ui.OrgID, PlanType: ui.PlanType, ProxyURL: proxy,
+			MaxShared: body.MaxShared, SetMaxShared: body.MaxShared > 0, ForceRefresh: body.ForceRefresh,
+			ATExpiresAt: item.ATExpiresAt, Bundle: item.Bundle, SourceKind: "import",
+			Detail: fmt.Sprintf("导入凭据 (forceRefresh=%t)", body.ForceRefresh), Actor: a.actor(),
 		})
 		if err != nil {
-			writeStoreErr(w, err)
-			return
+			status, msg := storeErrorResponse(err)
+			fail(idx, status, msg)
+			continue
 		}
-		if body.ReauthAccountID != "" {
-			s.postReloginCleanup(accID, prevRT, proxy, wipedDevices)
+		s.postReloginCleanup(id, prevRT, proxy, wipedDevices)
+		if body.ForceRefresh {
+			if saved, err := s.store.GetAccount(id); err == nil {
+				ui.Email, ui.PlanType = saved.Email, saved.PlanType
+			}
 		}
-		imported = append(imported, map[string]any{
-			"accountId": accID,
-			"email":     ui.Email,
-			"planType":  ui.PlanType,
-		})
+		imported = append(imported, map[string]any{"index": idx, "accountId": id, "email": ui.Email, "planType": ui.PlanType})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "imported": imported})
+	resp := map[string]any{"ok": len(failed) == 0, "imported": imported, "failed": failed}
+	status := http.StatusOK
+	if len(imported) == 0 {
+		status, resp["error"] = firstStatus, firstError
+	}
+	writeJSON(w, status, resp)
+}
+
+// Split batches before parsing individual credentials. A later bad item must
+// not hide the outcome of earlier, irreversible rotations.
+func importEntries(payload string) ([]json.RawMessage, error) {
+	raw := []byte(strings.TrimSpace(payload))
+	if len(raw) > 0 && raw[0] == '[' {
+		var entries []json.RawMessage
+		err := json.Unmarshal(raw, &entries)
+		return entries, err
+	}
+	var wrapper struct {
+		Accounts []json.RawMessage `json:"accounts"`
+	}
+	if err := json.Unmarshal(raw, &wrapper); err != nil {
+		return nil, err
+	}
+	if wrapper.Accounts != nil {
+		return wrapper.Accounts, nil
+	}
+	return []json.RawMessage{raw}, nil
+}
+
+func (s *Server) wipeRevokedGrant(accountID, deviceID, reason string) {
+	grantID, err := s.store.LatestRevokedGrantID(accountID, deviceID)
+	if err != nil {
+		log.Printf("revoked grant lookup: %s", oauth.SanitizeError(err))
+		return
+	}
+	if grantID != "" {
+		s.hub.Send(deviceID, hub.ServerMessage{Type: "wipe", GrantID: grantID, AccountID: accountID, Reason: reason})
+	}
 }
 
 func (s *Server) postReloginCleanup(accountID, prevRT, proxyURL string, wipedDevices []string) {
 	for _, devID := range wipedDevices {
-		s.hub.Send(devID, hub.ServerMessage{
-			Type:      "wipe",
-			AccountID: accountID,
-			Reason:    "账号已由管理员重新登录，旧凭据已作废",
-		})
+		s.wipeRevokedGrant(accountID, devID, "账号已由管理员重新登录，旧凭据已作废")
 	}
 	if prevRT != "" {
-		go func() {
+		s.revokeWG.Go(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			_ = s.oauth.Revoke(ctx, prevRT, proxyURL)
-		}()
+			if err := s.oauth.Revoke(ctx, prevRT, proxyURL); err != nil {
+				log.Printf("warning: revoke previous credentials for account %s: %s", accountID, oauth.SanitizeError(err))
+			}
+		})
 	}
 }
 
@@ -516,6 +610,10 @@ func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request, a au
 	if !decodeJSON(w, r, &body, 16384) {
 		return
 	}
+	if err := oauth.ValidateProxyURL(body.ProxyURL); err != nil {
+		writeErr(w, http.StatusBadRequest, oauth.SanitizeError(err))
+		return
+	}
 	if err := s.store.UpdateAccountMeta(id, body.Label, body.ProxyURL, body.MaxShared, body.PoolIDs, a.actor()); err != nil {
 		writeStoreErr(w, err)
 		return
@@ -527,11 +625,11 @@ func (s *Server) handleAccountRefresh(w http.ResponseWriter, r *http.Request, _ 
 	id := r.PathValue("id")
 	gen, atExp, err := s.coord.RefreshAccount(r.Context(), id, "管理员手动触发续签")
 	if err != nil {
-		if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrNotFound) {
+		if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrGenerationConflict) || errors.Is(err, store.ErrNotFound) {
 			writeStoreErr(w, err)
 			return
 		}
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeErr(w, http.StatusBadGateway, oauth.SanitizeError(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -549,7 +647,7 @@ func (s *Server) handleAccountCheckUsage(w http.ResponseWriter, r *http.Request,
 			writeStoreErr(w, err)
 			return
 		}
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeErr(w, http.StatusBadGateway, oauth.SanitizeError(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "quota": q})
@@ -569,11 +667,7 @@ func (s *Server) handleAccountMarkLost(w http.ResponseWriter, r *http.Request, a
 		return
 	}
 	if devID != "" {
-		s.hub.Send(devID, hub.ServerMessage{
-			Type:      "wipe",
-			AccountID: id,
-			Reason:    "租约已被标记为失联，请清除本地凭据",
-		})
+		s.wipeRevokedGrant(id, devID, "租约已被标记为失联，请清除本地凭据")
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -670,6 +764,12 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		writeStoreErr(w, err)
 		return
 	}
+	if body.Status == "suspended" || (exp > 0 && exp <= s.store.Now().Unix()) {
+		if err := s.coord.ExpireGrants(); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -757,7 +857,10 @@ func (s *Server) handleCodeCreate(w http.ResponseWriter, r *http.Request, a auth
 	if ep == "" {
 		ep = "https://127.0.0.1:8788"
 	}
-	cmd := fmt.Sprintf(`./accts-agent -server %q -name "我的工作站" -code %s enroll`, ep, code)
+	// The agent prompts for the one-time code on stdin, keeping it out of
+	// shell history and the process list. Quote the endpoint as a literal.
+	quoted := "'" + strings.ReplaceAll(ep, "'", `'"'"'`) + "'"
+	cmd := fmt.Sprintf(`./accts-agent -server %s -name '我的工作站' enroll`, quoted)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"code":         code,
 		"expiresAt":    store.FormatTime(exp),
@@ -799,11 +902,11 @@ func (s *Server) handleGrantCreate(w http.ResponseWriter, r *http.Request, a aut
 	}
 	g, acc, pushed, err := s.coord.IssueGrant(r.Context(), body.AccountID, body.DeviceID, body.Kind, a.tenantID, body.Minutes, a.actor())
 	if err != nil {
-		if errors.Is(err, store.ErrInvalid) || errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrForbidden) || errors.Is(err, store.ErrNotFound) {
+		if errors.Is(err, store.ErrInvalid) || errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrForbidden) || errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrGenerationConflict) {
 			writeStoreErr(w, err)
 			return
 		}
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeErr(w, http.StatusBadGateway, oauth.SanitizeError(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -835,12 +938,7 @@ func (s *Server) handleGrantRelease(w http.ResponseWriter, r *http.Request, a au
 			Reason:    "共享授权已被收回",
 		})
 	case store.GrantStatusReturning:
-		s.hub.Send(g.DeviceID, hub.ServerMessage{
-			Type:      "lease_return",
-			GrantID:   g.ID,
-			AccountID: g.AccountID,
-			Reason:    "管理员发起独占租约归还，请上传最新凭据并清空本地文件",
-		})
+		s.coord.PushCurrentStateToDevice(g.DeviceID)
 	case store.ModeLeaseLost:
 		s.hub.Send(g.DeviceID, hub.ServerMessage{
 			Type:      "wipe",
@@ -905,23 +1003,30 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 }
 
 func writeStoreErr(w http.ResponseWriter, err error) {
+	status, msg := storeErrorResponse(err)
+	writeErr(w, status, msg)
+}
+
+func storeErrorResponse(err error) (int, string) {
 	switch {
+	case errors.Is(err, scheduler.ErrImportRefresh):
+		return http.StatusBadGateway, oauth.SanitizeError(err)
 	case errors.Is(err, store.ErrInvalid):
-		writeErr(w, http.StatusBadRequest, cleanErrMsg(err))
+		return http.StatusBadRequest, cleanErrMsg(err)
 	case errors.Is(err, store.ErrForbidden):
-		writeErr(w, http.StatusForbidden, cleanErrMsg(err))
+		return http.StatusForbidden, cleanErrMsg(err)
 	case errors.Is(err, store.ErrNotFound):
-		writeErr(w, http.StatusNotFound, cleanErrMsg(err))
+		return http.StatusNotFound, cleanErrMsg(err)
 	case errors.Is(err, store.ErrConflict), errors.Is(err, store.ErrGenerationConflict):
-		writeErr(w, http.StatusConflict, cleanErrMsg(err))
+		return http.StatusConflict, cleanErrMsg(err)
 	default:
-		log.Printf("internal error: %v", err)
-		writeErr(w, http.StatusInternalServerError, "服务端内部错误")
+		log.Printf("internal error: %s", oauth.SanitizeError(err))
+		return http.StatusInternalServerError, "服务端内部错误"
 	}
 }
 
 func cleanErrMsg(err error) string {
-	s := err.Error()
+	s := oauth.SanitizeError(err)
 	for _, prefix := range []string{"invalid input: ", "conflict: ", "forbidden: ", "not found: "} {
 		if strings.HasPrefix(s, prefix) {
 			return strings.TrimPrefix(s, prefix)
