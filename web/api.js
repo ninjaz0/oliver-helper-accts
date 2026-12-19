@@ -9,74 +9,164 @@ export class APIError extends Error {
   }
 }
 
-async function request(method, path, body) {
+let unauthorizedHandler = null;
+
+export function setUnauthorizedHandler(fn) {
+  unauthorizedHandler = fn;
+}
+
+async function request(method, path, body, { signal, timeoutMs = 30000 } = {}) {
+  const controller = new AbortController();
   const opts = {
     method,
     credentials: 'same-origin',
     headers: { Accept: 'application/json' },
+    signal: controller.signal,
   };
   if (body !== undefined) {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body);
   }
-  let res;
+
+  const abort = () => controller.abort();
+  if (signal?.aborted) abort();
+  else signal?.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(abort, timeoutMs);
   try {
-    res = await fetch(path, opts);
-  } catch {
-    throw new APIError('无法连接到服务器，请检查服务是否已启动', 0);
-  }
-  let data = null;
-  const text = await res.text();
-  if (text) {
+    const res = await fetch(path, opts);
+    if (res.status === 401 && path !== '/api/auth/login' && path !== '/api/auth/logout') {
+      unauthorizedHandler?.();
+      // Session cleanup may abort the request before its body can be read.
+      throw new APIError('会话已过期，请重新登录', 401);
+    }
+    if (res.ok) {
+      const type = res.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
+      if (type !== 'application/json') {
+        throw new APIError('服务端未返回 application/json 响应', res.status);
+      }
+    }
+
+    const text = await res.text();
+    let data;
     try {
       data = JSON.parse(text);
     } catch {
-      data = null;
+      if (res.ok) throw new APIError('服务端返回的 JSON 无效', res.status);
     }
+    if (!res.ok) {
+      throw new APIError(data?.error || `请求失败 (${res.status})`, res.status);
+    }
+    return data;
+  } catch (err) {
+    if (err instanceof APIError) throw err;
+    if (controller.signal.aborted) {
+      throw new APIError(signal?.aborted ? '请求已取消' : '请求超时，请重试', 0);
+    }
+    throw new APIError('无法连接到服务器，请检查服务是否已启动', 0);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
   }
-  if (!res.ok) {
-    const msg = (data && data.error) || `请求失败 (${res.status})`;
-    throw new APIError(msg, res.status);
-  }
-  return data || {};
 }
 
 export const api = {
   // Auth
-  login: (key) => request('POST', '/api/auth/login', { key }),
-  logout: () => request('POST', '/api/auth/logout', {}),
-  me: () => request('GET', '/api/auth/me'),
-  state: () => request('GET', '/api/state'),
+  login: (key, opts) => request('POST', '/api/auth/login', { key }, opts),
+  logout: (opts) => request('POST', '/api/auth/logout', {}, opts),
+  me: (opts) => request('GET', '/api/auth/me', undefined, opts),
+  state: (opts) => request('GET', '/api/state', undefined, opts),
 
   // Account onboarding
-  startDeviceLogin: (payload) => request('POST', '/api/accounts/login/device/start', payload),
-  pollDeviceLogin: (flowId) => request('GET', `/api/accounts/login/device/${encodeURIComponent(flowId)}`),
-  cancelDeviceLogin: (flowId) => request('POST', `/api/accounts/login/device/${encodeURIComponent(flowId)}/cancel`, {}),
-  startPKCE: (payload) => request('POST', '/api/accounts/login/pkce/start', payload),
-  completePKCE: (payload) => request('POST', '/api/accounts/login/pkce/complete', payload),
-  importAccounts: (payload) => request('POST', '/api/accounts/import', payload),
+  startDeviceLogin: (payload, opts) => request('POST', '/api/accounts/login/device/start', payload, opts),
+  pollDeviceLogin: (flowId, opts) => request('GET', `/api/accounts/login/device/${encodeURIComponent(flowId)}`, undefined, opts),
+  cancelDeviceLogin: (flowId, opts) => request('POST', `/api/accounts/login/device/${encodeURIComponent(flowId)}/cancel`, {}, opts),
+  startPKCE: (payload, opts) => request('POST', '/api/accounts/login/pkce/start', payload, opts),
+  completePKCE: (payload, opts) => request('POST', '/api/accounts/login/pkce/complete', payload, opts),
+  importAccounts: (payload, opts) => request('POST', '/api/accounts/import', payload, opts),
 
   // Account maintenance
-  updateAccount: (id, payload) => request('PATCH', `/api/accounts/${encodeURIComponent(id)}`, payload),
-  refreshAccount: (id) => request('POST', `/api/accounts/${encodeURIComponent(id)}/refresh`, {}),
-  checkAccountUsage: (id) => request('POST', `/api/accounts/${encodeURIComponent(id)}/check-usage`, {}),
-  markAccountLost: (id, reason) => request('POST', `/api/accounts/${encodeURIComponent(id)}/mark-lost`, { reason }),
-  deleteAccount: (id) => request('DELETE', `/api/accounts/${encodeURIComponent(id)}`),
+  updateAccount: (id, payload, opts) => request('PATCH', `/api/accounts/${encodeURIComponent(id)}`, payload, opts),
+  refreshAccount: (id, opts) => request('POST', `/api/accounts/${encodeURIComponent(id)}/refresh`, {}, opts),
+  checkAccountUsage: (id, opts) => request('POST', `/api/accounts/${encodeURIComponent(id)}/check-usage`, {}, opts),
+  markAccountLost: (id, reason, opts) => request('POST', `/api/accounts/${encodeURIComponent(id)}/mark-lost`, { reason }, opts),
+  deleteAccount: (id, opts) => request('DELETE', `/api/accounts/${encodeURIComponent(id)}`, undefined, opts),
 
   // Tenants & Pools
-  createTenant: (payload) => request('POST', '/api/tenants', payload),
-  updateTenant: (id, payload) => request('PATCH', `/api/tenants/${encodeURIComponent(id)}`, payload),
-  rotateTenantKey: (id) => request('POST', `/api/tenants/${encodeURIComponent(id)}/rotate-key`, {}),
-  createPool: (payload) => request('POST', '/api/pools', payload),
-  updatePool: (id, payload) => request('PATCH', `/api/pools/${encodeURIComponent(id)}`, payload),
-  deletePool: (id) => request('DELETE', `/api/pools/${encodeURIComponent(id)}`),
+  createTenant: (payload, opts) => request('POST', '/api/tenants', payload, opts),
+  updateTenant: (id, payload, opts) => request('PATCH', `/api/tenants/${encodeURIComponent(id)}`, payload, opts),
+  rotateTenantKey: (id, opts) => request('POST', `/api/tenants/${encodeURIComponent(id)}/rotate-key`, {}, opts),
+  createPool: (payload, opts) => request('POST', '/api/pools', payload, opts),
+  updatePool: (id, payload, opts) => request('PATCH', `/api/pools/${encodeURIComponent(id)}`, payload, opts),
+  deletePool: (id, opts) => request('DELETE', `/api/pools/${encodeURIComponent(id)}`, undefined, opts),
 
   // Devices & Enrollment Codes
-  createCode: (payload) => request('POST', '/api/codes', payload),
-  revokeDevice: (id, reason) => request('POST', `/api/devices/${encodeURIComponent(id)}/revoke`, { reason }),
+  createCode: (payload, opts) => request('POST', '/api/codes', payload, opts),
+  revokeDevice: (id, reason, opts) => request('POST', `/api/devices/${encodeURIComponent(id)}/revoke`, { reason }, opts),
 
   // Grants & Leases
-  createGrant: (payload) => request('POST', '/api/grants', payload),
-  releaseGrant: (id, force = false) => request('POST', `/api/grants/${encodeURIComponent(id)}/release`, { force }),
-  rotateGrant: (id, targetAccountId = '') => request('POST', `/api/grants/${encodeURIComponent(id)}/rotate`, { targetAccountId }),
+  createGrant: (payload, opts) => request('POST', '/api/grants', payload, opts),
+  releaseGrant: (id, force = false, opts) => request('POST', `/api/grants/${encodeURIComponent(id)}/release`, { force }, opts),
+  rotateGrant: (id, targetAccountId = '', opts) => request('POST', `/api/grants/${encodeURIComponent(id)}/rotate`, { targetAccountId }, opts),
 };
+
+// A refresh requested during a fetch (e.g. after a mutation) invalidates that
+// snapshot. Coalesce all such requests into one follow-up before polling again.
+export function createStatePoller({ canPoll, onSnapshot, onError }) {
+  let requestSeq = 0;
+  let inFlight = null;
+  let controller = null;
+  let timer;
+  let reportErrors = false;
+
+  function schedule() {
+    timer = setTimeout(() => {
+      if (canPoll()) refresh(true);
+      else schedule();
+    }, 8000);
+  }
+
+  async function load(signal) {
+    let seq;
+    do {
+      seq = requestSeq;
+      try {
+        const snap = await api.state({ signal });
+        if (seq === requestSeq) onSnapshot(snap);
+      } catch (err) {
+        if (seq === requestSeq && reportErrors) onError(err);
+      }
+    } while (!signal.aborted && seq !== requestSeq);
+
+    if (!signal.aborted) {
+      inFlight = null;
+      reportErrors = false;
+      schedule();
+    }
+  }
+
+  function refresh(silent = false) {
+    if (!controller) return;
+    clearTimeout(timer);
+    requestSeq++;
+    if (!silent) reportErrors = true;
+    inFlight ??= load(controller.signal);
+    return inFlight;
+  }
+
+  function stop() {
+    clearTimeout(timer);
+    requestSeq++;
+    controller?.abort();
+    controller = null;
+    inFlight = null;
+    reportErrors = false;
+  }
+
+  function start() {
+    stop();
+    controller = new AbortController();
+    schedule();
+  }
+
+  return { start, stop, refresh };
+}

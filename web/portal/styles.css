@@ -20,6 +20,7 @@
   margin: 0 auto;
   padding: 13px 24px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
@@ -29,6 +30,12 @@
   display: flex;
   align-items: center;
   gap: 11px;
+  overflow-wrap: anywhere;
+}
+
+.portal-header .topbar__actions {
+  flex-wrap: wrap;
+  flex-shrink: 1;
 }
 
 .portal-brand__name {
@@ -47,9 +54,24 @@
   width: 100%;
   margin: 0 auto;
   padding: 24px 24px 56px;
+}
+
+.portal-main, .portal-content {
   display: flex;
   flex-direction: column;
   gap: 20px;
+}
+
+.portal-context {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.portal-context .select {
+  min-width: 0;
+  max-width: 360px;
+  flex: 1;
 }
 
 .quota-cards {

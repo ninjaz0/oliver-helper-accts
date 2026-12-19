@@ -95,7 +95,13 @@
       </div>
     </header>
 
-    <main class="portal-main" id="portal-content"></main>
+    <main class="portal-main">
+      <div class="portal-context" id="portal-context" hidden>
+        <label class="field__label" for="portal-tenant-select">当前租户</label>
+        <select class="select" id="portal-tenant-select"></select>
+      </div>
+      <div class="portal-content" id="portal-content"></div>
+    </main>
   </div>
 
   <dialog id="portal-modal" class="modal">

@@ -131,7 +131,7 @@ export function renderQuotaMini(quota) {
   }
   const p5 = Math.max(0, Math.min(100, Number(quota.primaryUsedPercent || 0)));
   const p7 = Math.max(0, Math.min(100, Number(quota.secondaryUsedPercent || 0)));
-  const barCls = (pct) => (pct >= 90 ? 'meter__fill--danger' : pct >= 70 ? 'meter__fill--warn' : 'meter__fill--brand');
+  const barCls = (pct) => (pct >= 90 ? 'meter--danger' : pct >= 70 ? 'meter--warn' : 'meter--brand');
   const limitTag = quota.limitReached ? '<span class="badge badge--danger">限流中</span>' : '';
   const creditText = quota.hasCredits
     ? `<span class="quota-credit">余额 ${quota.unlimited ? '无限' : esc(quota.balance || '0')}</span>`
@@ -140,12 +140,12 @@ export function renderQuotaMini(quota) {
     <div class="quota-stack">
       <div class="quota-row">
         <span class="quota-label">5h</span>
-        <div class="meter"><div class="meter__fill ${barCls(p5)}" style="width:${p5.toFixed(0)}%"></div></div>
+        <progress class="meter ${barCls(p5)}" max="100" value="${p5.toFixed(0)}"></progress>
         <span class="quota-val num">${p5.toFixed(0)}%</span>
       </div>
       <div class="quota-row">
         <span class="quota-label">7d</span>
-        <div class="meter"><div class="meter__fill ${barCls(p7)}" style="width:${p7.toFixed(0)}%"></div></div>
+        <progress class="meter ${barCls(p7)}" max="100" value="${p7.toFixed(0)}"></progress>
         <span class="quota-val num">${p7.toFixed(0)}%</span>
       </div>
       ${limitTag || creditText ? `<div class="quota-foot">${limitTag}${creditText}</div>` : ''}
@@ -153,13 +153,103 @@ export function renderQuotaMini(quota) {
   `;
 }
 
-export function buildAgentCommands(agentEndpoint, code, deviceName = '我的工作站') {
-  const ep = agentEndpoint || 'https://127.0.0.1:8788';
-  const safeName = deviceName.replaceAll('"', '\\"');
-  return {
-    unix: `# 1. 登记设备（仅首次执行，自动生成 Ed25519 mTLS 证书）\n./accts-agent -server "${ep}" -name "${safeName}" -code ${code} enroll\n\n# 2. 启动常驻同步守护进程\n./accts-agent -server "${ep}" run`,
-    windows: `# 1. 登记设备（PowerShell，仅首次执行）\n.\\accts-agent.exe -server "${ep}" -name "${safeName}" -code ${code} enroll\n\n# 2. 启动常驻同步守护进程\n.\\accts-agent.exe -server "${ep}" run`,
+function parseWebURL(raw) {
+  if (typeof raw !== 'string' || !/^https?:\/\/[^/?#]/i.test(raw) || /[\s\\\x00-\x1f\x7f]/.test(raw)) return null;
+  try {
+    const url = new URL(raw);
+    return url.hostname && !url.username && !url.password ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+export function safeOAuthURL(raw) {
+  const url = parseWebURL(raw);
+  if (!url) return '';
+  if (url.protocol === 'https:' && url.hostname === 'auth.openai.com' && !url.port) return url.href;
+  const local = (host) => host === '127.0.0.1' || host === 'localhost';
+  return local(globalThis.location?.hostname) && local(url.hostname) ? url.href : '';
+}
+
+export function buildAgentCommands(agentEndpoint, code, deviceName = '我的工作站', { includeCode = false } = {}) {
+  const url = parseWebURL(agentEndpoint);
+  if (!url || url.protocol !== 'https:' || /[?#]/.test(agentEndpoint)) {
+    throw new Error('Agent 端点无效，请配置有效的 HTTPS 地址后再生成命令。');
+  }
+  if (/[\x00-\x1f\x7f\u0085\u2028\u2029]/.test(deviceName + code)) {
+    throw new Error('设备名称或注册码包含控制字符，无法生成命令。');
+  }
+  const posix = (value) => `'${value.replaceAll("'", "'\\''")}'`;
+  // PowerShell also recognizes typographic single quotes as delimiters.
+  const powershell = (value) => `'${value.replace(/['‘’‚‛]/g, "''")}'`;
+  const endpoint = url.href.replace(/\/$/, '');
+  const command = (exe, quote, join, end = '') => {
+    const agent = `${exe} -server ${quote(endpoint)}`;
+    const flag = includeCode ? ` -code ${quote(code)}` : '';
+    // Keep both steps on a single line so stdin is free for the enrollment prompt.
+    return `${agent} -name ${quote(deviceName)}${flag} enroll${join}${agent} run${end}`;
   };
+  return {
+    unix: command('./accts-agent', posix, ' && '),
+    windows: command('.\\accts-agent.exe', powershell, '; if ($LASTEXITCODE -eq 0) { ', ' }'),
+  };
+}
+
+export function renderEnrollment(box, endpoint, { code, expiresAt }, name, toast) {
+  if (typeof code !== 'string' || !code) throw new Error('服务端未返回注册码');
+  const copy = (getText) => async () => {
+    const ok = await copyText(getText());
+    toast(ok ? '已复制到剪贴板' : '复制失败，请手动复制', ok ? 'success' : 'error');
+  };
+  box.hidden = false;
+  box.innerHTML = `
+    <div class="highlight-code">
+      <div>
+        <div class="field__hint">一次性注册码（${esc(fmtRemaining(expiresAt))}失效）</div>
+        <div class="highlight-code__val">${esc(code)}</div>
+      </div>
+      <button type="button" class="btn btn--sm" data-copy-code>复制注册码</button>
+    </div>
+  `;
+  box.querySelector('[data-copy-code]').addEventListener('click', copy(() => code));
+
+  // Keep the code available even if the gateway URL fails validation.
+  const interactive = buildAgentCommands(endpoint, code, name);
+  box.insertAdjacentHTML('beforeend', `
+    <div class="toolbar">
+      <div class="segmented">
+        <button type="button" class="segmented__item is-active" data-os="unix">macOS / Linux</button>
+        <button type="button" class="segmented__item" data-os="windows">Windows PowerShell</button>
+      </div>
+      <button type="button" class="btn btn--sm" data-copy-cmd>复制命令</button>
+    </div>
+    <label class="checkbox-row">
+      <input type="checkbox" data-include-code>
+      <span>显示含 -code 的一键命令（注册码可能留在终端历史和进程列表中）</span>
+    </label>
+    <span class="field__hint" data-prompt>推荐在终端运行命令后，按提示输入注册码，避免写入 Shell 历史。</span>
+    <pre class="code-box"></pre>
+    <span class="field__hint">使用自签证书时，请在两处 <span class="mono">-server</span> 前加上 <span class="mono">-ca data/agent-server.crt</span>。</span>
+  `);
+  const output = box.querySelector('.code-box');
+  const toggle = box.querySelector('[data-include-code]');
+  const buttons = box.querySelectorAll('[data-os]');
+  let os = 'unix';
+  function update() {
+    box.querySelector('[data-prompt]').hidden = toggle.checked;
+    const commands = toggle.checked ? buildAgentCommands(endpoint, code, name, { includeCode: true }) : interactive;
+    output.textContent = commands[os];
+    for (const btn of buttons) btn.classList.toggle('is-active', btn.dataset.os === os);
+  }
+  update();
+  for (const btn of buttons) {
+    btn.addEventListener('click', () => {
+      os = btn.dataset.os;
+      update();
+    });
+  }
+  toggle.addEventListener('change', update);
+  box.querySelector('[data-copy-cmd]').addEventListener('click', copy(() => output.textContent));
 }
 
 export async function copyText(text) {
@@ -174,9 +264,9 @@ export async function copyText(text) {
   const ta = document.createElement('textarea');
   ta.value = text;
   ta.setAttribute('readonly', '');
-  ta.style.position = 'fixed';
-  ta.style.opacity = '0';
-  document.body.appendChild(ta);
+  ta.className = 'clipboard-fallback';
+  const parent = document.querySelector('dialog[open]') || document.body;
+  parent.appendChild(ta);
   ta.select();
   let ok = false;
   try {
@@ -184,7 +274,7 @@ export async function copyText(text) {
   } catch {
     ok = false;
   }
-  document.body.removeChild(ta);
+  ta.remove();
   return ok;
 }
 
@@ -207,9 +297,11 @@ export function createToaster(container) {
 export function setBusy(btn, busy, label) {
   if (!btn) return;
   if (busy) {
-    if (!btn.dataset.origText) btn.dataset.origText = btn.textContent;
     btn.disabled = true;
-    if (label) btn.textContent = label;
+    if (label) {
+      if (!btn.dataset.origText) btn.dataset.origText = btn.textContent;
+      btn.textContent = label;
+    }
   } else {
     btn.disabled = false;
     if (btn.dataset.origText) {
