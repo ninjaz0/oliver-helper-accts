@@ -80,7 +80,7 @@ type CloseDirective struct {
 // - Mode B ("lease") receives the real refresh_token ONLY when the account is leased to g.DeviceID.
 func BuildTokenPush(g store.Grant, acc store.Account, bundle vault.TokenBundle) ServerMessage {
 	rt := vault.PlaceholderRefreshToken
-	if g.Kind == store.GrantLease && acc.Mode == store.ModeLeased && acc.RefreshOwner == store.DeviceOwner(g.DeviceID) {
+	if g.Kind == store.GrantLease && g.Status == store.GrantStatusActive && acc.Mode == store.ModeLeased && acc.RefreshOwner == store.DeviceOwner(g.DeviceID) {
 		rt = bundle.RefreshToken
 	}
 	cgAccID := bundle.ChatGPTAccountID

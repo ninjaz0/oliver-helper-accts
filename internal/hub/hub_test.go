@@ -39,8 +39,13 @@ func TestBuildTokenPushEnforcesRefreshOwnerBoundary(t *testing.T) {
 		t.Fatalf("Mode B sent real RT to non-owner: %q", msgWrongOwner.RefreshToken)
 	}
 
-	// Mode B for rightful owner receives real RT.
-	msgOwner := BuildTokenPush(store.Grant{ID: "grt_2", DeviceID: "dev_2", Kind: store.GrantLease}, accLeased, bundle)
+	// Mode B for rightful owner receives real RT only while grant is active.
+	msgReturning := BuildTokenPush(store.Grant{ID: "grt_2", DeviceID: "dev_2", Kind: store.GrantLease, Status: store.GrantStatusReturning}, accLeased, bundle)
+	if msgReturning.RefreshToken != vault.PlaceholderRefreshToken {
+		t.Fatalf("Mode B sent real RT for returning grant: %q", msgReturning.RefreshToken)
+	}
+
+	msgOwner := BuildTokenPush(store.Grant{ID: "grt_2", DeviceID: "dev_2", Kind: store.GrantLease, Status: store.GrantStatusActive}, accLeased, bundle)
 	if msgOwner.RefreshToken != "real-rt-secret" {
 		t.Fatalf("Mode B owner did not receive real RT: %q", msgOwner.RefreshToken)
 	}
