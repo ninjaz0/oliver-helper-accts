@@ -518,3 +518,26 @@ func TestParseImportedPayloadsProxyAndDuplicateRT(t *testing.T) {
 		}
 	}
 }
+
+type fakeTimeoutErr struct{}
+
+func (fakeTimeoutErr) Error() string   { return "dial tcp private-proxy:1080: i/o timeout" }
+func (fakeTimeoutErr) Timeout() bool   { return true }
+func (fakeTimeoutErr) Temporary() bool { return true }
+
+func TestRequestErrorAndDecodeJWTEdgeCases(t *testing.T) {
+	if err := requestError("op", context.DeadlineExceeded); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got %v", err)
+	}
+	if err := requestError("op", &net.DNSError{Err: "no such host", Name: "private.internal"}); err == nil || !strings.Contains(err.Error(), "DNS") || strings.Contains(err.Error(), "private") {
+		t.Fatalf("expected redacted DNS error, got %v", err)
+	}
+	if err := requestError("op", fakeTimeoutErr{}); err == nil || !strings.Contains(err.Error(), "超时") || strings.Contains(err.Error(), "private") {
+		t.Fatalf("expected redacted timeout error, got %v", err)
+	}
+	for _, bad := range []string{"", "a.b", "a.!!!.c", "a.e30=.c.d", "a.bm90LWpzb24.c"} {
+		if _, err := DecodeJWTClaims(bad); err == nil {
+			t.Fatalf("expected DecodeJWTClaims to reject %q", bad)
+		}
+	}
+}
