@@ -67,13 +67,25 @@ func LoadOrCreateIdentity(path string, create bool) (tls.Certificate, string, er
 		return tls.Certificate{}, "", err
 	}
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	combinedPEM, _, cert, fp, err := GenerateIdentityPEM()
 	if err != nil {
 		return tls.Certificate{}, "", err
 	}
+	if err := atomicCreateFile(path, combinedPEM); err != nil {
+		return tls.Certificate{}, "", err
+	}
+	return cert, fp, nil
+}
+
+// GenerateIdentityPEM returns a private key pair and the public certificate for registration.
+func GenerateIdentityPEM() (combinedPEM []byte, certPEM string, cert tls.Certificate, fingerprint string, err error) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, "", tls.Certificate{}, "", err
+	}
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	if err != nil {
-		return tls.Certificate{}, "", err
+		return nil, "", tls.Certificate{}, "", err
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
@@ -84,24 +96,24 @@ func LoadOrCreateIdentity(path string, create bool) (tls.Certificate, string, er
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
 	if err != nil {
-		return tls.Certificate{}, "", err
+		return nil, "", tls.Certificate{}, "", err
 	}
 	pk, err := x509.MarshalPKCS8PrivateKey(priv)
 	if err != nil {
-		return tls.Certificate{}, "", err
+		return nil, "", tls.Certificate{}, "", err
 	}
-	raw := append(
-		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
-		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pk})...,
-	)
-	if err := atomicCreateFile(path, raw); err != nil {
-		return tls.Certificate{}, "", err
-	}
-	cert, err := tls.X509KeyPair(raw, raw)
+	public := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	combinedPEM = append(public, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pk})...)
+	cert, err = tls.X509KeyPair(combinedPEM, combinedPEM)
 	if err != nil {
-		return tls.Certificate{}, "", err
+		return nil, "", tls.Certificate{}, "", err
 	}
-	return cert, certFingerprint(cert), nil
+	return combinedPEM, string(public), cert, certFingerprint(cert), nil
+}
+
+// ReplaceIdentityPEM publishes a complete identity without truncating the current one.
+func ReplaceIdentityPEM(path string, combinedPEM []byte) error {
+	return atomicWriteFile(path, combinedPEM, 0600)
 }
 
 func certFingerprint(cert tls.Certificate) string {

@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -25,6 +24,7 @@ func main() {
 	defaultStateDir := filepath.Join(cfgDir, "oliver-accts")
 
 	serverURL := flag.String("server", "", "Control Plane Agent Gateway URL (e.g. https://127.0.0.1:8788)")
+	insecureLocal := flag.Bool("insecure-local", false, "Allow plain HTTP for loopback testing only")
 	caPath := flag.String("ca", "", "Trusted server CA / self-signed server cert PEM")
 	stateDir := flag.String("state-dir", defaultStateDir, "Private directory for device certificate and stash")
 	identityPath := flag.String("identity", "", "Device Ed25519 mTLS identity PEM (defaults to <state-dir>/device.pem)")
@@ -35,7 +35,7 @@ func main() {
 
 	action := flag.Arg(0)
 	if action == "" {
-		fmt.Fprintf(os.Stderr, "用法: accts-agent [选项] <enroll|run|status|return|restore>\n")
+		fmt.Fprintf(os.Stderr, "用法: accts-agent [选项] <enroll|run|status|return|renew|restore>\n")
 		flag.PrintDefaults()
 		os.Exit(2)
 	}
@@ -59,8 +59,11 @@ func main() {
 	}
 
 	if action == "restore" {
-		w := agent.NewCodexWriter(codexHomes, *stateDir)
-		restored, err := w.WipeAndRestore()
+		d := agent.NewDaemon("", nil, *stateDir, codexHomes)
+		restored, err := d.Writer.WipeAndRestore()
+		if err == nil {
+			err = d.ClearLocalState()
+		}
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -81,9 +84,8 @@ func main() {
 		return
 	}
 
-	u, err := url.Parse(*serverURL)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
-		log.Fatal("请提供有效的 -server 地址，例如 https://accts.example.com:8788")
+	if _, err := agent.ValidateServerURL(*serverURL, *insecureLocal); err != nil {
+		log.Fatalf("-server 地址无效: %v", err)
 	}
 
 	cert, fp, err := agent.LoadOrCreateIdentity(idPath, action == "enroll")
@@ -121,8 +123,21 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
+		hint := caFlagHint(*caPath)
+		if *insecureLocal {
+			hint += "-insecure-local "
+		}
 		fmt.Printf("设备注册成功！\n  设备 ID: %s\n  所属租户: %s\n  证书指纹: %s\n  下一步执行: accts-agent -server %q %srun\n",
-			devID, tenantName, fp[:16]+"...", *serverURL, caFlagHint(*caPath))
+			devID, tenantName, fp[:16]+"...", *serverURL, hint)
+
+	case "renew":
+		rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		newFP, err := agent.RenewIdentity(rctx, *serverURL, hc, idPath)
+		cancel()
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("设备证书已续期，新指纹 %s。请重启正在运行的 Agent。\n", newFP)
 
 	case "run":
 		d := agent.NewDaemon(*serverURL, hc, *stateDir, codexHomes)
@@ -160,7 +175,7 @@ func main() {
 		fmt.Println("已成功归还授权/租约，并已清理本地托管凭据及恢复个人备份。")
 
 	default:
-		log.Fatalf("未知子命令 %q，支持: enroll, run, status, return, restore", action)
+		log.Fatalf("未知子命令 %q，支持: enroll, run, status, return, renew, restore", action)
 	}
 }
 
