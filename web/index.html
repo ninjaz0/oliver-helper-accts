@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light">
+  <title>Oliver ACCTS · 登录态分发控制面</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-overview" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="8" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="11" width="7" height="10" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m10.8 12.2 8.7-8.7M16.5 6.5l2.5 2.5M14 9l2 2"/></symbol>
+    <symbol id="i-tenants" viewBox="0 0 24 24"><path d="M4 20V5a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2v15M15 9h3a2 2 0 0 1 2 2v9M2 20h20M8 7h3M8 11h3M8 15h3"/></symbol>
+    <symbol id="i-devices" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20M9 16h6"/></symbol>
+    <symbol id="i-grants" viewBox="0 0 24 24"><path d="M12 3 20 7.5 12 12 4 7.5 12 3Z"/><path d="m4 12 8 4.5 8-4.5M4 16.5 12 21l8-4.5"/></symbol>
+    <symbol id="i-audit" viewBox="0 0 24 24"><path d="M3 12h4l2.5-7 5 14 2.5-7h4"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.3-4L4 9M4 4v5h5M4 13a8 8 0 0 0 14.3 4l1.7-2M20 20v-5h-5"/></symbol>
+    <symbol id="i-logout" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s4-6.5 10-6.5S22 12 22 12s-4 6.5-10 6.5S2 12 2 12Z"/><circle cx="12" cy="12" r="2.8"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.3 4.2 2.6 17.6a2 2 0 0 0 1.7 2.9h15.4a2 2 0 0 0 1.7-2.9L13.7 4.2a2 2 0 0 0-3.4 0Z"/><path d="M12 9.5v4M12 17h.01"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M15 9V5.5A1.5 1.5 0 0 0 13.5 4h-8A1.5 1.5 0 0 0 4 5.5v8A1.5 1.5 0 0 0 5.5 15H9"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M10 14 20 4M20 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h4"/></symbol>
+  </svg>
+
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+
+  <!-- Boot state -->
+  <main id="view-boot" class="center-stage">
+    <section class="auth-card">
+      <div class="auth-brand">
+        <span class="brand-mark brand-mark--lg">OH</span>
+        <div>
+          <div class="auth-brand__name">Oliver ACCTS</div>
+          <div class="auth-brand__sub">正在验证控制面会话…</div>
+        </div>
+      </div>
+      <div id="boot-error" class="form-stack" hidden>
+        <p class="form-error" id="boot-error-msg"></p>
+        <button type="button" class="btn btn--primary" id="btn-boot-retry">重新连接</button>
+      </div>
+    </section>
+  </main>
+
+  <!-- Login view -->
+  <main id="view-login" class="center-stage" hidden>
+    <section class="auth-card">
+      <div class="auth-brand">
+        <span class="brand-mark brand-mark--lg">OH</span>
+        <div>
+          <div class="auth-brand__name">Oliver ACCTS</div>
+          <div class="auth-brand__sub">ChatGPT / Codex 登录态分发控制面</div>
+        </div>
+      </div>
+      <h1 class="auth-title">登录管理控制台</h1>
+      <p class="auth-desc">输入平台管理密钥（位于 data/admin.key）或租户管理员密钥。</p>
+      <form id="login-form" class="form-stack" novalidate>
+        <div class="field">
+          <label class="field__label" for="login-key">管理密钥</label>
+          <div class="input-group">
+            <input id="login-key" class="input mono" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴管理密钥" required>
+            <button type="button" class="input-group__btn" id="btn-toggle-key" aria-label="显示或隐藏密钥">
+              <svg class="icon"><use href="#i-eye"></use></svg>
+            </button>
+          </div>
+          <span class="field__hint">密钥仅通过同源 HttpOnly Cookie 建立会话，不会保存在浏览器存储中。</span>
+        </div>
+        <div id="login-error" class="form-error" role="alert" hidden></div>
+        <button type="submit" class="btn btn--primary btn--lg btn--block" id="login-submit">登录控制面</button>
+      </form>
+      <div class="auth-foot">
+        <span>租户客户自助设备管理？</span>
+        <a href="portal/">前往客户门户</a>
+      </div>
+    </section>
+  </main>
+
+  <!-- Main Dashboard Shell -->
+  <div id="view-app" class="shell" hidden>
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar__brand">
+        <span class="brand-mark">OH</span>
+        <div>
+          <div class="sidebar__title">Oliver ACCTS</div>
+          <div class="sidebar__role" id="sidebar-role">平台控制面</div>
+        </div>
+      </div>
+      <nav class="nav" id="sidebar-nav" aria-label="主导航">
+        <button type="button" class="nav__item is-active" data-tab="overview">
+          <svg class="icon"><use href="#i-overview"></use></svg>
+          <span>总览</span>
+        </button>
+        <button type="button" class="nav__item" data-tab="accounts" data-platform-only="true">
+          <svg class="icon"><use href="#i-key"></use></svg>
+          <span>账号托管</span>
+          <span class="nav__alert" id="nav-alert-count" hidden>0</span>
+        </button>
+        <button type="button" class="nav__item" data-tab="tenants" data-platform-only="true">
+          <svg class="icon"><use href="#i-tenants"></use></svg>
+          <span>租户与账号池</span>
+          <span class="nav__count" id="nav-tenants-count">0</span>
+        </button>
+        <button type="button" class="nav__item" data-tab="devices">
+          <svg class="icon"><use href="#i-devices"></use></svg>
+          <span>设备管理</span>
+          <span class="nav__count" id="nav-devices-count">0</span>
+        </button>
+        <button type="button" class="nav__item" data-tab="grants">
+          <svg class="icon"><use href="#i-grants"></use></svg>
+          <span>授权与租约</span>
+          <span class="nav__count" id="nav-grants-count">0</span>
+        </button>
+        <button type="button" class="nav__item" data-tab="audit">
+          <svg class="icon"><use href="#i-audit"></use></svg>
+          <span>审计与生命周期</span>
+        </button>
+      </nav>
+      <div class="sidebar__foot">
+        <a class="sidebar__link" href="portal/">
+          <svg class="icon"><use href="#i-external"></use></svg>
+          <span>客户自助门户</span>
+        </a>
+        <button type="button" class="nav__item" id="btn-logout">
+          <svg class="icon"><use href="#i-logout"></use></svg>
+          <span>退出登录</span>
+        </button>
+      </div>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <div class="topbar__left">
+          <button type="button" class="btn btn--sm mobile-menu-btn" id="btn-mobile-menu" aria-label="打开导航">
+            <svg class="icon"><use href="#i-menu"></use></svg>
+          </button>
+          <div>
+            <h1 class="topbar__heading" id="page-title">系统总览</h1>
+            <div class="topbar__meta" id="page-meta">单刷新权持有者调度 · 实时同步</div>
+          </div>
+        </div>
+        <div class="topbar__actions">
+          <button type="button" class="btn btn--sm" id="btn-refresh">
+            <svg class="icon"><use href="#i-refresh"></use></svg>
+            <span>刷新</span>
+          </button>
+          <button type="button" class="btn btn--primary btn--sm" id="btn-primary-cta">
+            <svg class="icon"><use href="#i-plus"></use></svg>
+            <span id="btn-primary-cta-text">接入账号</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="workspace" id="workspace"></main>
+    </div>
+  </div>
+
+  <!-- Generic reusable native <dialog> -->
+  <dialog id="modal" class="modal">
+    <div class="modal__head">
+      <h2 class="modal__title" id="modal-title"></h2>
+      <button type="button" class="modal__close" id="modal-close" aria-label="关闭窗口">
+        <svg class="icon"><use href="#i-close"></use></svg>
+      </button>
+    </div>
+    <div class="modal__body" id="modal-body"></div>
+    <div class="modal__foot" id="modal-foot"></div>
+  </dialog>
+</body>
+</html>

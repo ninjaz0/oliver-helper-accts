@@ -1,0 +1,368 @@
+# Oliver ACCTS — 前后端 API 与前端开发契约 (v1.0)
+
+本文档是服务端（Go）与前端（`web/`）的唯一接口契约。前端构建必须严格对齐本文档中的所有路径、字段名、枚举值和错误语义。
+
+## 0. 全局约束
+
+- **形态**：纯静态 HTML + CSS + 原生 ES Modules（`type="module"`），位于 `web/` 目录，由 Go `//go:embed web` 嵌入单二进制。
+- **零构建 / 零外部依赖**：不使用 React/Vue/Vite/npm，不引用任何外部 CDN、字体或脚本；所有图标使用内联 SVG 或本地 SVG sprite。
+- **安全头兼容**：服务端启用严格 CSP：`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`。
+  - **严禁**任何 HTML 内联 `<script>` 或 `onclick=` 等内联事件处理器。
+  - 所有 API 请求使用原生 `fetch`，同源相对路径，自动携带 HttpOnly Cookie。
+  - 严禁在 `localStorage` / `sessionStorage` 中存储管理密钥、租户密钥或一次性注册码。
+- **JSON 约定**：
+  - 所有 `POST` / `PATCH` / `DELETE`（带 body 时）使用 `Content-Type: application/json`。
+  - 成功返回 HTTP `200`（或 `201`）+ JSON 对象；失败返回 `4xx/5xx` + `{"error":"中文错误提示"}`。
+  - 收到 `401` 时自动切回对应登录界面并提示会话已过期。
+  - 所有时间戳为 RFC3339 UTC 字符串（无值时为 `""` 或 `null`）；所有列表字段始终为数组 `[]`（不为 `null`）；所有 ID 为字符串。
+- **双端入口**：
+  - **管理控制台**：`/`（`web/index.html`，支持平台管理员与租户管理员登录）
+  - **客户门户**：`/portal/`（`web/portal/index.html`，租户客户自助查看配额、管理本租户设备、生成注册码、查看当前授权/租约、发起归还、生成 Agent 安装启动命令）
+- **视觉与设计要求**：
+  - 简体中文；品牌标识 `OH`（见 `assets/icon.svg` / `web/favicon.svg`）+ `Oliver ACCTS`。
+  - 专业、精致、克制的控制台美学（亮色主调，清晰的层次与留白，表格/状态徽章/进度条/模态框/抽屉体验优雅，适配桌面与移动端）。
+  - **状态徽章语义清晰**：
+    - 账号模式：`idle`（空闲 · 灰）、`shared`（A 模式共享 · 蓝/紫）、`leased`（B 模式独占 · 绿/青）、`needs_relogin`（需重登 · 琥珀/橙）、`lease_lost`（租约失联 · 红）。
+    - 刷新权持有者：`server`（服务端托管）vs `device:<id>`（设备独占）。
+    - 设备在线状态：`online: true`（绿点在线）、`online: false`（离线）、`status: "revoked"`（已吊销）。
+  - 严禁伪造演示数据；所有视图真实绑定后端接口。
+
+---
+
+## 1. 认证接口（管理端与客户门户共用）
+
+### `POST /api/auth/login`
+- 请求：`{"key": "平台密钥或租户密钥"}`
+- 响应 `200`：
+  ```json
+  {
+    "ok": true,
+    "role": "platform",
+    "tenantId": "",
+    "tenantName": ""
+  }
+  ```
+  - 平台管理员：`role: "platform"`, `tenantId: ""`
+  - 租户管理员/客户：`role: "tenant"`, `tenantId: "t_..."`, `tenantName: "研发团队"`
+
+### `POST /api/auth/logout`
+- 请求：`{}`
+- 响应 `200`：`{"ok": true}`
+
+### `GET /api/auth/me`
+- 响应 `200`：`{"role": "platform"|"tenant", "tenantId": "", "tenantName": ""}`
+- 未登录返回 `401`。
+
+---
+
+## 2. 管理控制台全量快照（核心轮询接口）
+
+### `GET /api/state`
+登录态有效时返回当前权限范围内的全量视图快照。平台管理员看到全局数据；租户管理员仅看到本租户的租户信息、关联账号池/可见账号摘要、设备、授权与审计日志。
+
+响应 `200`：
+```json
+{
+  "role": "platform",
+  "tenantId": "",
+  "serverTime": "2026-12-19T15:10:00Z",
+  "agentEndpoint": "https://127.0.0.1:8788",
+  "summary": {
+    "totalAccounts": 8,
+    "idleAccounts": 3,
+    "sharedAccounts": 2,
+    "leasedAccounts": 2,
+    "alertAccounts": 1,
+    "onlineDevices": 5,
+    "activeGrants": 6,
+    "totalTenants": 3
+  },
+  "tenants": [
+    {
+      "id": "ten_xxx",
+      "name": "Acme 研发组",
+      "status": "active",
+      "planName": "Team Pro",
+      "maxDevices": 10,
+      "maxSharedGrants": 10,
+      "maxLeases": 2,
+      "expiresAt": "2027-01-19T00:00:00Z",
+      "poolIds": ["pool_xxx"],
+      "activeDevices": 3,
+      "activeShared": 2,
+      "activeLeases": 1,
+      "createdAt": "2026-12-19T10:00:00Z"
+    }
+  ],
+  "pools": [
+    {
+      "id": "pool_xxx",
+      "name": "Plus 共享池",
+      "description": "面向日常共享模式",
+      "accountIds": ["acc_xxx"],
+      "createdAt": "2026-12-19T10:00:00Z"
+    }
+  ],
+  "accounts": [
+    {
+      "id": "acc_xxx",
+      "label": "主号-01",
+      "email": "ops01@example.com",
+      "chatgptAccountId": "00000000-0000-0000-0000-000000000001",
+      "planType": "plus",
+      "mode": "shared",
+      "refreshOwner": "server",
+      "generation": 4,
+      "proxyUrl": "http://10.0.0.2:7890",
+      "hasRefreshToken": true,
+      "maxShared": 5,
+      "activeGrants": 2,
+      "atExpiresAt": "2026-12-20T01:00:00Z",
+      "lastRefreshAt": "2026-12-19T14:50:00Z",
+      "lastError": "",
+      "quota": {
+        "allowed": true,
+        "limitReached": false,
+        "primaryUsedPercent": 24.5,
+        "primaryWindowSeconds": 18000,
+        "primaryResetAt": "2026-12-19T19:00:00Z",
+        "secondaryUsedPercent": 12.0,
+        "secondaryWindowSeconds": 604800,
+        "secondaryResetAt": "2026-12-25T00:00:00Z",
+        "hasCredits": false,
+        "unlimited": false,
+        "balance": ""
+      },
+      "quotaUpdatedAt": "2026-12-19T15:00:00Z",
+      "poolIds": ["pool_xxx"],
+      "createdAt": "2026-12-19T09:00:00Z"
+    }
+  ],
+  "devices": [
+    {
+      "id": "dev_xxx",
+      "tenantId": "ten_xxx",
+      "tenantName": "Acme 研发组",
+      "name": "Oliver-MacBook-Pro",
+      "os": "darwin",
+      "arch": "arm64",
+      "hostname": "oliver-mbp.local",
+      "certFingerprint": "a1b2c3d4e5f6...",
+      "status": "active",
+      "online": true,
+      "lastSeenAt": "2026-12-19T15:09:50Z",
+      "appInfo": {
+        "codexCliVersion": "0.166.0",
+        "desktopAppName": "ChatGPT",
+        "desktopAppVersion": "26.1212.42035",
+        "desktopBundleId": "com.openai.codex",
+        "codexHomes": ["/Users/oliver/.codex"]
+      },
+      "createdAt": "2026-12-19T11:00:00Z"
+    }
+  ],
+  "grants": [
+    {
+      "id": "grt_xxx",
+      "tenantId": "ten_xxx",
+      "tenantName": "Acme 研发组",
+      "accountId": "acc_xxx",
+      "accountLabel": "主号-01",
+      "accountEmail": "ops01@example.com",
+      "deviceId": "dev_xxx",
+      "deviceName": "Oliver-MacBook-Pro",
+      "deviceOnline": true,
+      "kind": "share",
+      "status": "active",
+      "startsAt": "2026-12-19T12:00:00Z",
+      "endsAt": "2026-12-20T12:00:00Z",
+      "lastAckGeneration": 4,
+      "lastPushAt": "2026-12-19T14:50:02Z"
+    }
+  ],
+  "tokenEvents": [
+    {
+      "id": "tev_xxx",
+      "accountId": "acc_xxx",
+      "accountLabel": "主号-01",
+      "generation": 4,
+      "source": "server",
+      "kind": "refresh",
+      "detail": "定时续签成功并推送 2 台在线设备",
+      "at": "2026-12-19T14:50:00Z"
+    }
+  ],
+  "auditLogs": [
+    {
+      "id": "aud_xxx",
+      "tenantId": "ten_xxx",
+      "actor": "platform",
+      "action": "发放共享授权",
+      "targetType": "grant",
+      "targetId": "grt_xxx",
+      "detail": "主号-01 -> Oliver-MacBook-Pro (24小时)",
+      "at": "2026-12-19T12:00:00Z"
+    }
+  ]
+}
+```
+> 注意：`quota` 字段如果从未探测过，为 `null`；前端展示为“未探测”。`accounts` 在租户视角下不会暴露 `proxyUrl` 和非本租户账号池的账号。
+
+---
+
+## 3. 账号接入与管理接口（仅平台管理员 `role == "platform"`）
+
+### 3.1 方式一：设备码登录（推荐，服务器免浏览器）
+
+- **`POST /api/accounts/login/device/start`**
+  - 请求：`{"label": "主号-02", "proxyUrl": "", "maxShared": 5, "reauthAccountId": ""}`（`reauthAccountId` 非空时用于对 `needs_relogin` / `lease_lost` 账号重新登录）
+  - 响应 `200`：
+    ```json
+    {
+      "flowId": "flow_xxx",
+      "userCode": "ABCD-EFGH",
+      "verificationUrl": "https://auth.openai.com/codex/device",
+      "intervalSec": 5,
+      "expiresAt": "2026-12-19T15:25:00Z"
+    }
+    ```
+- **`GET /api/accounts/login/device/{flowId}`**（前端每 3 秒轮询直到非 `pending`）
+  - 响应 `200`：
+    ```json
+    {
+      "flowId": "flow_xxx",
+      "status": "pending",
+      "userCode": "ABCD-EFGH",
+      "verificationUrl": "https://auth.openai.com/codex/device",
+      "accountId": "",
+      "email": "",
+      "planType": "",
+      "error": ""
+    }
+    ```
+    - `status` 枚举：`pending` | `completed` | `failed` | `cancelled`
+- **`POST /api/accounts/login/device/{flowId}/cancel`**
+  - 请求：`{}` -> 响应 `200`：`{"ok": true}`
+
+### 3.2 方式二：1455 回调 URL 粘贴（PKCE S256）
+
+- **`POST /api/accounts/login/pkce/start`**
+  - 请求：`{"label": "主号-03", "proxyUrl": "", "maxShared": 5, "reauthAccountId": ""}`
+  - 响应 `200`：
+    ```json
+    {
+      "flowId": "pkce_xxx",
+      "authorizeUrl": "https://auth.openai.com/oauth/authorize?...",
+      "redirectUri": "http://localhost:1455/auth/callback",
+      "expiresAt": "2026-12-19T15:40:00Z"
+    }
+    ```
+- **`POST /api/accounts/login/pkce/complete`**
+  - 请求：`{"flowId": "pkce_xxx", "callbackUrl": "http://localhost:1455/auth/callback?code=...&state=..."}`
+  - 响应 `200`：`{"ok": true, "accountId": "acc_xxx", "email": "...", "planType": "plus"}`
+
+### 3.3 方式三：导入 `auth.json` / sub2api 凭据 JSON
+
+- **`POST /api/accounts/import`**
+  - 请求：
+    ```json
+    {
+      "label": "导入账号-01",
+      "proxyUrl": "",
+      "maxShared": 5,
+      "forceRefresh": true,
+      "reauthAccountId": "",
+      "payload": "{ ...粘贴 auth.json 或 sub2api 导出 JSON... }"
+    }
+    ```
+  - 响应 `200`：`{"ok": true, "imported": [{"accountId": "acc_xxx", "email": "...", "planType": "plus"}]}`
+
+### 3.4 账号维护操作
+
+- **`PATCH /api/accounts/{id}`**：修改标签、代理、共享上限、所属账号池
+  - 请求：`{"label": "主号-01", "proxyUrl": "http://...", "maxShared": 8, "poolIds": ["pool_xxx"]}`
+  - 响应 `200`：`{"ok": true}`
+- **`POST /api/accounts/{id}/refresh`**：手动触发一次服务端刷新（仅当 `refreshOwner == "server"` 时允许）
+  - 请求：`{}` -> 响应 `200`：`{"ok": true, "generation": 5, "atExpiresAt": "..."}`
+- **`POST /api/accounts/{id}/check-usage`**：立即探测 `/backend-api/wham/usage` 额度
+  - 请求：`{}` -> 响应 `200`：`{"ok": true, "quota": {...}}`
+- **`POST /api/accounts/{id}/mark-lost`**：强制将失联租约账号标记为 `lease_lost`（并向设备下发清除队列）
+  - 请求：`{"reason": "设备离线超时"}` -> 响应 `200`：`{"ok": true}`
+- **`DELETE /api/accounts/{id}`**：删除空闲/异常账号（存在活跃授权时返回 `409`）
+  - 响应 `200`：`{"ok": true}`
+
+---
+
+## 4. 租户与账号池接口（仅平台管理员）
+
+- **`POST /api/tenants`**
+  - 请求：`{"name": "Acme 研发组", "planName": "Team Pro", "maxDevices": 10, "maxSharedGrants": 10, "maxLeases": 2, "expiresAt": "2027-01-19T00:00:00Z", "poolIds": ["pool_xxx"]}`（`expiresAt` 可空字符串表示永不过期）
+  - 响应 `200`：`{"id": "ten_xxx", "key": "一次性展示的租户管理员密钥"}`
+- **`PATCH /api/tenants/{id}`**
+  - 请求：`{"name": "...", "status": "active"|"suspended", "planName": "...", "maxDevices": 10, "maxSharedGrants": 10, "maxLeases": 2, "expiresAt": "...", "poolIds": ["pool_xxx"]}`
+  - 响应 `200`：`{"ok": true}`
+- **`POST /api/tenants/{id}/rotate-key`**：重置租户密钥（使旧密钥和旧会话失效）
+  - 请求：`{}` -> 响应 `200`：`{"key": "新的租户密钥"}`
+- **`POST /api/pools`**
+  - 请求：`{"name": "Plus 共享池", "description": "...", "accountIds": ["acc_xxx"]}`
+  - 响应 `200`：`{"id": "pool_xxx"}`
+- **`PATCH /api/pools/{id}`**
+  - 请求：`{"name": "...", "description": "...", "accountIds": ["acc_xxx"]}`
+  - 响应 `200`：`{"ok": true}`
+- **`DELETE /api/pools/{id}`**
+  - 响应 `200`：`{"ok": true}`
+
+---
+
+## 5. 设备注册码与设备管理（平台 + 租户管理员）
+
+- **`POST /api/codes`**
+  - 请求：`{"tenantId": "ten_xxx", "label": "可选备注"}`（租户管理员可省略 `tenantId` 或传本租户 ID）
+  - 响应 `200`：`{"code": "XXXX-XXXX-XXXX-XXXX", "expiresAt": "2026-12-19T15:20:00Z", "agentCommand": "./accts-agent -server https://... enroll -name \"我的电脑\""}`
+- **`POST /api/devices/{id}/revoke`**
+  - 请求：`{"reason": "员工离职"}`
+  - 效果：永久吊销设备证书，立即收回该设备所有 A/B 模式授权并向在线设备推送 `revoked` 指令（清空本地托管文件并恢复备份）。
+  - 响应 `200`：`{"ok": true}`
+
+---
+
+## 6. 授权与租约分发引擎（平台 + 租户管理员）
+
+- **`POST /api/grants`**
+  - 请求：
+    ```json
+    {
+      "accountId": "acc_xxx",
+      "deviceId": "dev_xxx",
+      "kind": "share",
+      "minutes": 1440
+    }
+    ```
+    - `kind`：`"share"`（模式 A：共享下发 AT）或 `"lease"`（模式 B：独占租约，先强刷一代再转交 RT）
+    - `minutes`：1 到 43200（30 天）
+  - 约束：
+    - A/B 模式在同一账号上互斥；`lease` 要求账号当前为 `idle` 且拥有真实 `refresh_token`。
+    - 每台设备同一时刻最多持有 1 个活跃授权（避免本地 `~/.codex/auth.json` 冲突）。
+    - 租户需在有效期内、状态 `active`，且未超过 `maxSharedGrants` / `maxLeases`。
+  - 响应 `200`：`{"id": "grt_xxx", "generation": 5, "pushed": true}`
+- **`POST /api/grants/{id}/release`**
+  - 请求：`{"force": false}`
+  - 行为：
+    - 模式 A：立即撤销授权并推送 `wipe`；若该账号无其他活跃 A 模式授权，状态回到 `idle`。
+    - 模式 B（`force: false`）：将授权置为 `returning` 并向在线设备推送 `lease_return`，等待设备回传最新 RT 并清空本地文件后收回刷新权；若设备已离线，前端可提示等待上线或使用 `force: true`（强制转为 `lease_lost` 并提醒管理员重登）。
+  - 响应 `200`：`{"ok": true, "status": "revoked"|"returning"|"lease_lost"}`
+- **`POST /api/grants/{id}/rotate`**（仅模式 A，可选换号调度）
+  - 请求：`{"targetAccountId": ""}`（为空则自动从同池选择可用且额度充足的健康账号）
+  - 响应 `200`：`{"ok": true, "grantId": "grt_new", "accountId": "acc_new"}`
+
+---
+
+## 7. 客户门户专用聚合视图（`/portal/`）
+
+客户门户复用上述 `/api/auth/*`、`/api/state`、`/api/codes`、`/api/devices/{id}/revoke`、`/api/grants`、`/api/grants/{id}/release` 接口：
+- 使用租户管理员密钥登录后，`/api/state` 自动限定为本租户数据（`role: "tenant"`），包含：
+  - 本租户套餐与配额状态（设备数上限、A 模式并发上限、B 模式独占租约上限、到期时间）
+  - 可用账号池中允许分配的账号列表（含模式、健康状态、5h/7d 额度进度条，隐藏底层代理与敏感字段）
+  - 本租户所有设备（含在线状态、检测到的 Codex CLI / 新版 ChatGPT 桌面端版本、当前绑定的授权）
+  - 生成一次性设备注册码 + 一键复制跨平台 Agent 注册/启动命令（macOS / Linux / Windows）
+  - 快捷分配授权 / 发起归还 / 吊销设备 / 查看本租户操作日志

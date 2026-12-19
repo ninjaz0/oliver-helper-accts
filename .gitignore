@@ -1,0 +1,10 @@
+/data/
+/bin/
+/oliver-helper-accts
+*.db
+*.db-wal
+*.db-shm
+.env
+.DS_Store
+*.pem
+*.key

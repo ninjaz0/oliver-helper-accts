@@ -1,0 +1,128 @@
+CREATE TABLE IF NOT EXISTS tenants (
+    id TEXT PRIMARY KEY,
+    name TEXT UNIQUE NOT NULL,
+    key_hash TEXT UNIQUE NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','suspended')),
+    plan_name TEXT NOT NULL DEFAULT 'Standard',
+    max_devices INTEGER NOT NULL DEFAULT 10 CHECK(max_devices >= 1),
+    max_shared_grants INTEGER NOT NULL DEFAULT 10 CHECK(max_shared_grants >= 0),
+    max_leases INTEGER NOT NULL DEFAULT 2 CHECK(max_leases >= 0),
+    expires_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pools (
+    id TEXT PRIMARY KEY,
+    name TEXT UNIQUE NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tenant_pools (
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    pool_id TEXT NOT NULL REFERENCES pools(id) ON DELETE CASCADE,
+    PRIMARY KEY (tenant_id, pool_id)
+);
+
+CREATE TABLE IF NOT EXISTS accounts (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    email TEXT NOT NULL DEFAULT '',
+    chatgpt_account_id TEXT NOT NULL DEFAULT '',
+    chatgpt_user_id TEXT NOT NULL DEFAULT '',
+    org_id TEXT NOT NULL DEFAULT '',
+    plan_type TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT 'idle' CHECK(mode IN ('idle','shared','leased','needs_relogin','lease_lost')),
+    refresh_owner TEXT NOT NULL DEFAULT 'server',
+    generation INTEGER NOT NULL DEFAULT 1,
+    proxy_url TEXT NOT NULL DEFAULT '',
+    has_refresh_token INTEGER NOT NULL DEFAULT 0,
+    max_shared INTEGER NOT NULL DEFAULT 5 CHECK(max_shared BETWEEN 1 AND 1000),
+    at_expires_at INTEGER NOT NULL DEFAULT 0,
+    last_refresh_at INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    quota_json TEXT NOT NULL DEFAULT '',
+    quota_updated_at INTEGER NOT NULL DEFAULT 0,
+    enc_tokens BLOB NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pool_accounts (
+    pool_id TEXT NOT NULL REFERENCES pools(id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    PRIMARY KEY (pool_id, account_id)
+);
+
+CREATE TABLE IF NOT EXISTS devices (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    os TEXT NOT NULL DEFAULT '',
+    arch TEXT NOT NULL DEFAULT '',
+    hostname TEXT NOT NULL DEFAULT '',
+    app_info_json TEXT NOT NULL DEFAULT '{}',
+    cert_fingerprint TEXT UNIQUE,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','revoked')),
+    last_seen_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_devices_tenant ON devices(tenant_id);
+
+CREATE TABLE IF NOT EXISTS enrollment_codes (
+    code_hash TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    label TEXT NOT NULL DEFAULT '',
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS grants (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK(kind IN ('share','lease')),
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','returning','revoked','expired')),
+    starts_at INTEGER NOT NULL,
+    ends_at INTEGER NOT NULL,
+    last_ack_generation INTEGER NOT NULL DEFAULT 0,
+    last_push_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_grants_account_status ON grants(account_id, status);
+CREATE INDEX IF NOT EXISTS idx_grants_device_status ON grants(device_id, status);
+CREATE INDEX IF NOT EXISTS idx_grants_ends_at ON grants(ends_at);
+
+CREATE TABLE IF NOT EXISTS token_events (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_token_events_at ON token_events(at DESC);
+CREATE INDEX IF NOT EXISTS idx_token_events_account ON token_events(account_id, at DESC);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT '',
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target_type TEXT NOT NULL DEFAULT '',
+    target_id TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_at ON audit_logs(at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant ON audit_logs(tenant_id, at DESC);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    role TEXT NOT NULL CHECK(role IN ('platform','tenant')),
+    tenant_id TEXT NOT NULL DEFAULT '',
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
