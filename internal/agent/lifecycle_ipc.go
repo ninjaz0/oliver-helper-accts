@@ -109,6 +109,8 @@ func (c *Core) selectCloud(id string) (any, error) {
 	if err := c.startStream(id); err != nil {
 		return nil, err
 	}
+	// Keep the selectable list current while the explicit choice connects.
+	c.triggerGrantsRefresh()
 	return c.Snapshot(), nil
 }
 func (c *Core) lifecycleCall(ctx context.Context, method string, raw json.RawMessage) (any, error) {

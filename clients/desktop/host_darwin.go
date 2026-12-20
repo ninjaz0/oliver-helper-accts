@@ -414,8 +414,8 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 			return nil, err
 		}
 	}
-	if cloudChoice(m, raw) && h.client.hello.HostMode == "session" && h.Snapshot().Lifecycle.Intent != "session" {
-		if _, err := h.callClient(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"session"}`)); err != nil {
+	if intent := choiceIntent(m, raw, h.client.hello.HostMode, h.service.status(), h.Snapshot()); intent != "" {
+		if _, err := h.callClient(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"`+intent+`"}`)); err != nil {
 			return nil, err
 		}
 	}

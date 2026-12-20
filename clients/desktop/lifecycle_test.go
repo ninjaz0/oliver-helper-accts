@@ -1,0 +1,46 @@
+package main
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
+)
+
+func TestChoiceIntent(t *testing.T) {
+	snap := func(intent string, l agent.LifecycleSnapshot) agent.LocalSnapshot {
+		l.Intent, l.ProtocolVersion = intent, 2
+		s := agent.LocalSnapshot{Enrolled: true, ConnectionState: "disconnected", Lifecycle: l}
+		s.View = agent.BuildSnapshotView(s, time.Now())
+		return s
+	}
+	stopped := snap("stopped", agent.LifecycleSnapshot{})
+	connect := json.RawMessage(nil)
+	cloud := json.RawMessage(`{"source":"cloud","id":"g"}`)
+	for _, tc := range []struct {
+		name, method  string
+		raw           json.RawMessage
+		mode, service string
+		s             agent.LocalSnapshot
+		want          string
+	}{
+		{"session start", "connect", connect, "session", "notRegistered", stopped, "session"},
+		{"session cloud pick", "switch_account", cloud, "session", "notRegistered", stopped, "session"},
+		{"session already", "connect", connect, "session", "notRegistered", snap("session", agent.LifecycleSnapshot{}), ""},
+		// keep_local after a conflict leaves an enabled service stopped.
+		{"background stopped start", "connect", connect, "background", "enabled", stopped, "auto"},
+		{"background stopped cloud pick", "switch_account", cloud, "background", "enabled", stopped, "auto"},
+		{"background running", "connect", connect, "background", "enabled", snap("auto", agent.LifecycleSnapshot{}), ""},
+		{"background not approved", "connect", connect, "background", "requiresApproval", stopped, ""},
+		{"background pending return", "connect", connect, "background", "enabled", snap("stopped", agent.LifecycleSnapshot{PendingReturn: &agent.PendingReturn{Stage: "uploading"}}), ""},
+		{"background conflict", "connect", connect, "background", "enabled", snap("stopped", agent.LifecycleSnapshot{Conflicts: map[string]string{"/h": "x"}}), ""},
+		{"personal pick", "switch_account", json.RawMessage(`{"source":"personal","id":"p"}`), "background", "enabled", stopped, ""},
+		{"not a choice", "pull_now", nil, "background", "enabled", stopped, ""},
+		{"login never starts", "login", nil, "session", "notRegistered", stopped, ""},
+	} {
+		if got := choiceIntent(tc.method, tc.raw, tc.mode, tc.service, tc.s); got != tc.want {
+			t.Errorf("%s: choiceIntent = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

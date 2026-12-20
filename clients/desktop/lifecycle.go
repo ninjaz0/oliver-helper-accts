@@ -140,3 +140,21 @@ func cloudChoice(method string, raw json.RawMessage) bool {
 	var p struct{ Source, ID string }
 	return method == "switch_account" && json.Unmarshal(raw, &p) == nil && p.Source == "cloud" && p.ID != ""
 }
+
+// choiceIntent is the hosting intent the macOS shell records before an
+// explicit cloud choice, or "" when none is needed. A session child needs
+// 「仅本次运行」; an enabled background service whose intent is stopped (for
+// example after keeping the local login in a conflict) needs auto again, but
+// only while hosting may be enabled (no conflict or pending return).
+func choiceIntent(method string, raw json.RawMessage, hostMode, serviceStatus string, s agent.LocalSnapshot) string {
+	if !cloudChoice(method, raw) {
+		return ""
+	}
+	switch {
+	case hostMode == "session" && s.Lifecycle.Intent != "session":
+		return "session"
+	case hostMode == "background" && serviceStatus == "enabled" && s.Lifecycle.Intent == "stopped" && s.View.Lifecycle.CanEnableHosting:
+		return "auto"
+	}
+	return ""
+}

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -176,6 +177,18 @@ func certFingerprint(cert tls.Certificate) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// newTransport honours environment and OS proxies (systemProxyFunc) and bounds
+// TCP connects, so a blocked direct route fails fast instead of hanging.
+func newTransport(cfg *tls.Config) *http.Transport {
+	return &http.Transport{
+		Proxy:                 systemProxyFunc,
+		DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSClientConfig:       cfg,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 65 * time.Second,
+	}
+}
+
 // NewMTLSClient builds a TLS 1.3 HTTP client authenticating with the device's client certificate.
 func NewMTLSClient(cert tls.Certificate, caPath string) (*http.Client, error) {
 	cfg := &tls.Config{
@@ -194,11 +207,7 @@ func NewMTLSClient(cert tls.Certificate, caPath string) (*http.Client, error) {
 		cfg.RootCAs = pool
 	}
 	return &http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig:       cfg,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 65 * time.Second,
-		},
+		Transport: newTransport(cfg),
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -240,11 +249,7 @@ func NewBearerClient(token, caPath string) (*http.Client, error) {
 		}
 		cfg.RootCAs = pool
 	}
-	tr := &http.Transport{
-		TLSClientConfig:       cfg,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 65 * time.Second,
-	}
+	tr := newTransport(cfg)
 	var rt http.RoundTripper = tr
 	if strings.TrimSpace(token) != "" {
 		rt = &bearerRoundTripper{base: tr, token: strings.TrimSpace(token)}

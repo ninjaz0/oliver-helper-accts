@@ -14,6 +14,7 @@ func TestDesktopPillTone(t *testing.T) {
 	cases := map[string]string{
 		"在线": "ok", "连接中": "busy", "重连中": "busy", "归还中": "busy", "未登录": "idle",
 		"已暂停": "warn", "离线": "warn", "待重试": "warn", "已暂清": "warn", "凭证过期": "danger", "已失效": "danger",
+		"未托管": "idle",
 	}
 	for status, want := range cases {
 		if got := pillTone(status); got != want {
@@ -245,13 +246,28 @@ func TestDesktopViewJSONKeys(t *testing.T) {
 }
 
 func TestLoginErrorText(t *testing.T) {
+	const broken = "网络连接中断，请检查网络或代理后重试。"
+	const timeout = "连接服务器超时，请检查网络或代理后重试。"
 	cases := map[string]string{
 		"账号或密码错误":    "账号或密码错误，如忘记请联系管理员。",
 		"登录失败 (401)": "账号或密码错误，如忘记请联系管理员。",
 		"":           "登录失败，请稍后重试。",
 		"Post \"x\": dial tcp: connection refused": "无法连接服务器，请检查网络后重试。",
-		"context deadline exceeded":                "连接服务器超时，请检查网络后重试。",
+		"context deadline exceeded":                timeout,
 		"设备数量已达上限":                                 "设备数量已达上限",
+		// The v0.2.1 report: the first login after logout showed the raw error.
+		`Post "https://accts.nevas.dev/agent/v1/login": EOF`:                                                                              broken,
+		`Post "https://accts.nevas.dev/agent/v1/login": unexpected EOF`:                                                                   broken,
+		`Post "https://accts.nevas.dev/agent/v1/login": read tcp 10.0.0.2:5555->1.2.3.4:443: read: connection reset by peer`:              broken,
+		`Post "https://accts.nevas.dev/agent/v1/login": write tcp 10.0.0.2:5555->1.2.3.4:443: write: broken pipe`:                         broken,
+		`Post "https://accts.nevas.dev/agent/v1/login": tls: handshake failure`:                                                           broken,
+		`Post "https://accts.nevas.dev/agent/v1/login": tls: failed to verify certificate: x509: certificate signed by unknown authority`: broken,
+		`Post "https://accts.nevas.dev/agent/v1/login": proxyconnect tcp: dial tcp 127.0.0.1:7890: connect: connection refused`:           "代理连接失败，请检查系统代理设置后重试。",
+		`Post "https://accts.nevas.dev/agent/v1/login": dial tcp 1.2.3.4:443: i/o timeout`:                                                timeout,
+		`Post "https://accts.nevas.dev/agent/v1/login": net/http: request canceled (Client.Timeout exceeded while awaiting headers)`:      timeout,
+		`Post "https://accts.nevas.dev/agent/v1/login": http: server gave HTTP response to HTTPS client`:                                  "登录失败，请稍后重试。",
+		"json: cannot unmarshal string into Go value":                                                                                     "登录失败，请稍后重试。",
+		"服务端返回登录信息不完整":                                                                                                                    "服务端返回登录信息不完整",
 	}
 	for in, want := range cases {
 		if got := LoginErrorText(in); got != want {
@@ -302,6 +318,129 @@ func TestLifecycleNoticeIDsAndExplicitStart(t *testing.T) {
 	for _, id := range []string{"lifecycle_readonly", "lifecycle_conflict", "lifecycle_pending_return"} {
 		if !slices.Contains(ids, id) {
 			t.Fatalf("missing %s: %v", id, ids)
+		}
+	}
+}
+
+func TestUserErrorText(t *testing.T) {
+	for in, want := range map[string]string{
+		"":                 "",
+		errNoGrant.Error(): errNoGrant.Error(),
+		errVerdict.Error(): errVerdict.Error(),
+		"设备数量已达上限":         "设备数量已达上限",
+		"服务端地址必须使用 HTTPS，只有显式允许的本机回环地址可使用 HTTP":                                                                          "服务端地址必须使用 HTTPS，只有显式允许的本机回环地址可使用 HTTP",
+		`failed to WebSocket dial: failed to send handshake request: Get "https://accts.nevas.dev/agent/v2/stream": EOF`: "网络连接中断，请检查网络或代理后重试。",
+		`检查目标云端账号失败: Get "https://accts.nevas.dev/agent/v1/state": proxyconnect tcp: EOF`:                                "代理连接失败，请检查系统代理设置后重试。",
+		`检查目标云端账号失败: Get "https://accts.nevas.dev/agent/v1/state": http: server closed idle connection`:                  "检查目标云端账号失败，请稍后重试。",
+		"failed to WebSocket dial: expected handshake response status code 101 but got 502":                              "与服务器的连接已断开，请稍后重试。",
+		`failed to get reader: received close frame: status = StatusCode(4004) and reason = ""`:                          "与服务器的连接已断开，请稍后重试。",
+		"WS 4002 JWT":                 "操作未完成，请稍后重试。",
+		"lease grant dispatch failed": "操作未完成，请稍后重试。",
+		"授权 grant g-123 已失效":          "操作未完成，请稍后重试。",
+		"同步失败 (v2): lease mismatch":   "操作未完成，请稍后重试。",
+		"读取本地授权状态失败: open /Users/a/x: permission denied": "读取本地授权状态失败，请稍后重试。",
+		"no CODEX_HOME configured": "操作未完成，请稍后重试。",
+		`Get "https://accts.nevas.dev/x": dial tcp: lookup accts.nevas.dev: no such host`: "无法连接服务器，请检查网络后重试。",
+		`Get "https://accts.nevas.dev/x": net/http: TLS handshake timeout`:                "连接服务器超时，请检查网络或代理后重试。",
+	} {
+		got := UserErrorText(in)
+		if got != want {
+			t.Errorf("UserErrorText(%q) = %q, want %q", in, got, want)
+		}
+		for _, bad := range []string{"WS", "4001", "4002", "JWT", "EOF", "mTLS", "dial tcp", "://", `Post "`, `Get "`, "lease", "grant", "dispatch", "v1", "v2"} {
+			if strings.Contains(got, bad) {
+				t.Errorf("UserErrorText(%q) leaks %q: %q", in, bad, got)
+			}
+		}
+	}
+}
+
+// v2: "disconnected" means no stream runs (never started or stopped). It is
+// 「未托管」 with a start button, not 「离线」 with an auto-reconnect promise.
+func TestV2NotHostingView(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct{ hostMode, label string }{{"session", "仅本次运行"}, {"none", "仅本次运行"}, {"background", "开始托管"}, {"embedded", "开始托管"}} {
+		s := LocalSnapshot{Enrolled: true, ConnectionState: "disconnected", Lifecycle: LifecycleSnapshot{ProtocolVersion: 2, HostMode: tc.hostMode, Intent: "stopped"},
+			CloudGrants: []store.DeviceGrantView{{ID: "g", Kind: "share", Status: "standby", Email: "a@example.com"}}}
+		v := BuildSnapshotView(s, now)
+		if v.StatusText != "未托管" || v.PillTone != "idle" || v.StatusTone != "neutral" {
+			t.Errorf("%s: status %q %q %q", tc.hostMode, v.StatusText, v.PillTone, v.StatusTone)
+		}
+		if len(v.PrimaryActions) != 1 || v.PrimaryActions[0].ID != "connect" || v.PrimaryActions[0].Label != tc.label {
+			t.Errorf("%s: actions %+v", tc.hostMode, v.PrimaryActions)
+		}
+		if ids := noticeIDs(v.Notices); slices.Contains(ids, "offline") || len(ids) != 0 {
+			t.Errorf("%s: notices %v", tc.hostMode, ids)
+		}
+		if v.Lifecycle.StopProgress != "" || len(v.SwitcherItems) != 1 {
+			t.Errorf("%s: stop %q items %d", tc.hostMode, v.Lifecycle.StopProgress, len(v.SwitcherItems))
+		}
+	}
+
+	// A real v2 network outage is 「重连中」 (busy) without the offline promise.
+	s := LocalSnapshot{Enrolled: true, ConnectionState: "reconnecting", Lifecycle: LifecycleSnapshot{ProtocolVersion: 2, Intent: "auto", Phase: "active"}}
+	if v := BuildSnapshotView(s, now); v.StatusText != "重连中" || v.PillTone != "busy" || slices.Contains(noticeIDs(v.Notices), "offline") {
+		t.Errorf("reconnecting: %q %q %v", v.StatusText, v.PillTone, noticeIDs(v.Notices))
+	}
+	// Paused states keep their own words and notices.
+	s = LocalSnapshot{Enrolled: true, ConnectionState: "disconnected", OfflineWiped: true, Lifecycle: LifecycleSnapshot{ProtocolVersion: 2}}
+	if v := BuildSnapshotView(s, now); v.StatusText != "已暂清" || !slices.Equal(noticeIDs(v.Notices), []string{"offline_wiped"}) {
+		t.Errorf("offline wiped: %q %v", v.StatusText, noticeIDs(v.Notices))
+	}
+	s = LocalSnapshot{Enrolled: true, ConnectionState: "disconnected", PersonalSwitch: true, Lifecycle: LifecycleSnapshot{ProtocolVersion: 2}}
+	if v := BuildSnapshotView(s, now); v.StatusText != "已暂停" || !slices.Equal(noticeIDs(v.Notices), []string{"personal_switch"}) {
+		t.Errorf("personal switch: %q %v", v.StatusText, noticeIDs(v.Notices))
+	}
+	// Legacy snapshots (no protocol version) keep 「离线」 and the offline notice.
+	s = LocalSnapshot{Enrolled: true, ConnectionState: "disconnected"}
+	if v := BuildSnapshotView(s, now); v.StatusText != "离线" || v.PillTone != "warn" || !slices.Equal(noticeIDs(v.Notices), []string{"offline"}) {
+		t.Errorf("legacy: %q %q %v", v.StatusText, v.PillTone, noticeIDs(v.Notices))
+	}
+	// Not logged in stays 「未登录」.
+	if v := BuildSnapshotView(LocalSnapshot{ConnectionState: "unenrolled", Lifecycle: LifecycleSnapshot{ProtocolVersion: 2}}, now); v.StatusText != "未登录" {
+		t.Errorf("unenrolled: %q", v.StatusText)
+	}
+}
+
+func TestLastErrorNotice(t *testing.T) {
+	now := time.Now()
+	base := LocalSnapshot{Enrolled: true, ConnectionState: "disconnected", LastError: errNoGrant.Error(), Lifecycle: LifecycleSnapshot{ProtocolVersion: 2, HostMode: "session", Intent: "session"}}
+	v := BuildSnapshotView(base, now)
+	if len(v.Notices) != 1 || v.Notices[0].ID != "last_error" || v.Notices[0].Priority != NoticePriorityError || v.Notices[0].Tone != "warn" || v.Notices[0].Text != errNoGrant.Error() {
+		t.Fatalf("last error notice = %+v", v.Notices)
+	}
+	raw := base
+	raw.LastError = `failed to WebSocket dial: failed to send handshake request: Get "https://accts.nevas.dev/agent/v2/stream": EOF`
+	if n := BuildSnapshotView(raw, now).Notices; len(n) != 1 || n[0].Text != "网络连接中断，请检查网络或代理后重试。" {
+		t.Fatalf("raw error notice = %+v", n)
+	}
+	// Ranked above paused notices, below the return stepper.
+	paused := base
+	paused.PersonalSwitch = true
+	paused.ReturnStage = "uploading"
+	if got := noticeIDs(BuildSnapshotView(paused, now).Notices); !slices.Equal(got, []string{"return", "last_error", "personal_switch"}) {
+		t.Errorf("order = %v", got)
+	}
+	for name, mut := range map[string]func(*LocalSnapshot){
+		"not enrolled": func(s *LocalSnapshot) { s.Enrolled = false },
+		"online":       func(s *LocalSnapshot) { s.ConnectionState = "online" },
+		"revoked":      func(s *LocalSnapshot) { s.ConnectionState = "revoked" },
+		"cert expired": func(s *LocalSnapshot) { s.ConnectionState = "cert_expired" },
+		"conflict": func(s *LocalSnapshot) {
+			s.Lifecycle.Conflicts = map[string]string{"/h": busyLogin}
+			s.LastError = busyLogin
+		},
+		"pending": func(s *LocalSnapshot) {
+			s.Lifecycle.PendingReturn = &PendingReturn{Stage: "uploading"}
+			s.LastError = pendingHint
+		},
+		"read only": func(s *LocalSnapshot) { s.Lifecycle.ServerUpgradeRequired = true; s.LastError = oldServer },
+		"blank":     func(s *LocalSnapshot) { s.LastError = "  " },
+	} {
+		s := base
+		mut(&s)
+		if slices.Contains(noticeIDs(BuildSnapshotView(s, now).Notices), "last_error") {
+			t.Errorf("%s: duplicate last_error notice", name)
 		}
 	}
 }
