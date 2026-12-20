@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,7 +41,7 @@ type UpdateCheckResult struct {
 	FullFiles      int    `json:"fullFiles"`
 	CanSelfUpdate  bool   `json:"canSelfUpdate"`
 	BlockReason    string `json:"blockReason,omitempty"`
-	DownloadURL    string `json:"downloadUrl,omitempty"` // manual DMG fallback
+	DownloadURL    string `json:"downloadUrl,omitempty"` // manual installer or archive
 }
 
 // UpdateProgress is pushed as the "update_progress" IPC event.
@@ -58,8 +59,9 @@ type updateParams struct {
 }
 
 const (
-	maxUpdateFileBytes = update.MaxDeltaTarget
-	updateFetchTimeout = 10 * time.Minute
+	windowsUpdateReason = "Windows 版本请点击下载安装包更新"
+	maxUpdateFileBytes  = update.MaxDeltaTarget
+	updateFetchTimeout  = 10 * time.Minute
 )
 
 // selfUpdateBlockReason explains, in user-facing Chinese, why an installed
@@ -166,6 +168,10 @@ func (c *Core) checkUpdate(ctx context.Context, raw json.RawMessage) (UpdateChec
 			return UpdateCheckResult{}, errors.New("参数格式无效")
 		}
 	}
+	return c.checkUpdateForPlatform(ctx, p, runtime.GOOS, runtime.GOARCH)
+}
+
+func (c *Core) checkUpdateForPlatform(ctx context.Context, p updateParams, goos, goarch string) (UpdateCheckResult, error) {
 	res := UpdateCheckResult{CurrentVersion: p.CurrentVersion, CurrentBuild: p.CurrentBuild}
 	hc, base, err := c.updateClient()
 	if err != nil {
@@ -180,6 +186,31 @@ func (c *Core) checkUpdate(ctx context.Context, raw json.RawMessage) (UpdateChec
 	}
 	res.LatestVersion, res.LatestBuild = m.Version, m.Build
 	res.PublishedAt, res.Notes = m.PublishedAt, m.Notes
+	if goos == "windows" {
+		if m.Windows == nil {
+			return res, nil
+		}
+		a := m.Windows.AMD64
+		if goarch == "arm64" && m.Windows.ARM64 != nil {
+			a = m.Windows.ARM64
+		}
+		if a == nil {
+			return res, nil
+		}
+		res.DownloadURL, err = resolveArtifact(base, a.URL)
+		if err != nil {
+			return res, err
+		}
+		res.Available = update.IsNewer(p.CurrentVersion, p.CurrentBuild, m)
+		res.DownloadBytes, res.FullDMGBytes = a.Size, a.Size
+		if res.Available {
+			res.BlockReason = windowsUpdateReason
+		}
+		return res, nil
+	}
+	if m.DMG == nil && m.MacOS == nil {
+		return res, nil
+	}
 	if m.DMG != nil {
 		res.DownloadURL, _ = resolveArtifact(base, "/downloads/latest.dmg")
 	}
@@ -378,6 +409,10 @@ type applyUpdateResult struct {
 }
 
 func (c *Core) applyUpdate(ctx context.Context, raw json.RawMessage) (applyUpdateResult, error) {
+	return c.applyUpdateForPlatform(ctx, raw, runtime.GOOS)
+}
+
+func (c *Core) applyUpdateForPlatform(ctx context.Context, raw json.RawMessage, goos string) (applyUpdateResult, error) {
 	var p updateParams
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return applyUpdateResult{}, errors.New("参数格式无效")
@@ -392,6 +427,9 @@ func (c *Core) applyUpdate(ctx context.Context, raw json.RawMessage) (applyUpdat
 		return applyUpdateResult{}, err
 	}
 
+	if goos == "windows" {
+		return fail(errors.New(windowsUpdateReason))
+	}
 	if reason := selfUpdateBlockReason(p.AppPath); reason != "" {
 		return fail(errors.New(reason))
 	}
@@ -549,8 +587,11 @@ alive() { [ "$1" -gt 0 ] 2>/dev/null && kill -0 "$1" 2>/dev/null; }
 wait_gone() { i=0; while alive "$1" && [ "$i" -lt "$2" ]; do sleep 0.25; i=$((i+1)); done; }
 wait_gone "$host_pid" 60
 if alive "$host_pid"; then rm -rf "$staging"; exit 1; fi
-wait_gone "$helper_pid" 20
-if alive "$helper_pid"; then kill -TERM "$helper_pid" 2>/dev/null; wait_gone "$helper_pid" 12; fi
+# Only the legacy two-process app has a separate helper to stop.
+if [ "$host_pid" != "$helper_pid" ]; then
+  wait_gone "$helper_pid" 20
+  if alive "$helper_pid"; then kill -TERM "$helper_pid" 2>/dev/null; wait_gone "$helper_pid" 12; fi
+fi
 rm -rf "$backup"
 if ! mv "$app" "$backup"; then rm -rf "$staging"; open -n "$app"; exit 1; fi
 if ! mv "$staging" "$app"; then mv "$backup" "$app"; rm -rf "$staging"; open -n "$app"; exit 1; fi

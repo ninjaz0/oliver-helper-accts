@@ -436,6 +436,19 @@ dialog.modal.modal--compact {
   flex-direction: column;
   gap: 18px;
 }
+.dl-options {
+  width: 100%;
+  flex-wrap: nowrap;
+}
+.dl-options .segmented__item {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: auto;
+  min-height: 34px;
+  padding: 5px 6px;
+  white-space: normal;
+  line-height: 1.3;
+}
 .dl-hero {
   display: flex;
   align-items: center;

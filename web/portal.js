@@ -844,41 +844,61 @@ $('#portal-content').addEventListener('click', async (e) => {
 
 let downloadSeq = 0;
 
-function renderDownloadBody(rel) {
-  const dmg = rel?.dmg;
-  if (!dmg) {
+function downloadOptions(rel) {
+  const mac = { label: 'macOS', arch: 'Apple Silicon / Intel 通用版', file: rel?.dmg, href: '/downloads/latest.dmg' };
+  const windows = [
+    { label: 'Windows x64', arch: 'Intel / AMD', file: rel?.windows?.amd64 },
+    { label: 'Windows ARM64', arch: 'ARM64', file: rel?.windows?.arm64 },
+  ];
+  const platform = navigator.userAgentData?.platform || navigator.platform || navigator.userAgent;
+  const options = /windows|^win/i.test(platform) ? [...windows, mac] : [mac, ...windows];
+  return options.filter(option => option.file);
+}
+
+function renderDownloadBody(rel, options, index) {
+  if (!options.length) {
     return `<div class="empty dl-empty">
       <span class="dl-empty__icon" aria-hidden="true"><svg class="icon"><use href="#i-laptop"></use></svg></span>
       <div class="empty__title">暂未发布安装包，请联系管理员</div>
     </div>`;
   }
+  const { label, arch, file, href } = options[index];
+  const mac = label === 'macOS';
+  const ext = mac ? 'dmg' : file.filename.split('.').pop().toLowerCase();
+  const url = href || '/downloads/' + encodeURIComponent(file.filename);
   const published = rel.publishedAt ? fmtDate(rel.publishedAt) : '';
   return `<div class="dl">
+    ${options.length > 1 ? `<div class="segmented dl-options" role="group" aria-label="选择系统与架构">
+      ${options.map((option, i) => `<button type="button" class="segmented__item${i === index ? ' is-active' : ''}"
+        data-dl-index="${i}" aria-pressed="${i === index}">${option.label}</button>`).join('')}
+    </div>` : ''}
     <div class="dl-hero">
       <span class="brand-mark brand-mark--lg" aria-hidden="true"><svg class="brand-mark__glyph"><use href="#i-brand"></use></svg></span>
       <div class="dl-hero__text">
-        <div class="dl-hero__title">Oliver ACCTS for macOS</div>
+        <div class="dl-hero__title">Oliver ACCTS for ${label}</div>
         <div class="dl-hero__badges">
           <span class="badge badge--brand num">v${esc(rel.version)}</span>
-          <span class="badge badge--neutral">Apple Silicon / Intel 通用版</span>
+          <span class="badge badge--neutral">${arch}</span>
         </div>
-        <div class="dl-hero__meta num">${esc(fmtBytes(dmg.size))}${published ? ` · ${esc(published)} 发布` : ''}</div>
+        <div class="dl-hero__meta num">${esc(fmtBytes(file.size))}${published ? ` · ${esc(published)} 发布` : ''}</div>
       </div>
     </div>
-    <a class="btn btn--primary btn--lg btn--block" href="/downloads/latest.dmg" download>
-      <svg class="icon"><use href="#i-download"></use></svg><span>下载 macOS 安装包 (.dmg)</span>
+    <a class="btn btn--primary btn--lg btn--block" href="${esc(url)}" download>
+      <svg class="icon"><use href="#i-download"></use></svg><span>下载 ${label} (.${esc(ext)})</span>
     </a>
     ${rel.notes ? `<div class="dl-section">
       <div class="dl-label">更新说明</div>
       <p class="dl-notes">${esc(rel.notes)}</p>
     </div>` : ''}
     <ol class="dl-steps">
-      <li>打开安装包，将应用拖入「应用程序」</li>
-      <li>打开后使用当前账号密码登录，后续支持应用内增量更新</li>
+      ${mac ? `<li>打开安装包，将应用拖入「应用程序」</li>
+      <li>打开后使用当前账号密码登录，后续支持应用内增量更新</li>` : `
+      <li>${ext === 'zip' ? '解压下载的文件，运行 Oliver ACCTS' : '双击下载的文件，按提示操作'}</li>
+      <li>打开客户端，使用当前账号密码登录</li>`}
     </ol>
     <div class="dl-sha">
       <span class="dl-label">SHA-256</span>
-      <code class="dl-sha__value mono" title="${esc(dmg.sha256)}">${esc(dmg.sha256)}</code>
+      <code class="dl-sha__value mono" title="${esc(file.sha256)}">${esc(file.sha256)}</code>
       <button type="button" class="btn btn--sm" id="dl-copy-sha">复制</button>
     </div>
   </div>`;
@@ -897,12 +917,22 @@ async function openDownloadModal() {
     }
   }
   if (seq !== downloadSeq || !modal.open || $('#pm-title').textContent !== '客户端下载') return;
-  $('#pm-body').innerHTML = renderDownloadBody(rel);
-  const copyBtn = $('#dl-copy-sha');
-  copyBtn?.addEventListener('click', async () => {
-    const ok = await copyText(rel.dmg.sha256);
-    toast(ok ? '已复制 SHA-256' : '复制失败，请手动选择', ok ? 'success' : 'error');
-  });
+  const options = downloadOptions(rel);
+  const body = $('#pm-body');
+  function select(index) {
+    body.innerHTML = renderDownloadBody(rel, options, index);
+    body.querySelectorAll('[data-dl-index]').forEach(button => {
+      button.addEventListener('click', () => {
+        select(Number(button.dataset.dlIndex));
+        $('[aria-pressed="true"]', body).focus();
+      });
+    });
+    $('#dl-copy-sha', body)?.addEventListener('click', async () => {
+      const ok = await copyText(options[index].file.sha256);
+      toast(ok ? '已复制 SHA-256' : '复制失败，请手动选择', ok ? 'success' : 'error');
+    });
+  }
+  select(0);
 }
 
 document.addEventListener('click', (e) => {

@@ -20,11 +20,13 @@ import (
 const noReleaseMsg = "暂无可下载的客户端版本"
 
 // registerReleaseRoutes exposes the published desktop client release: the
-// public manifest and the content-addressed artifacts (DMG, gzipped bundle
+// public manifest and release artifacts (installers, archives, gzipped bundle
 // files, binary deltas) served read-only from ReleasesDir.
 func (s *Server) registerReleaseRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/releases/latest", s.handleReleaseLatest)
 	mux.HandleFunc("GET /downloads/latest.dmg", s.handleLatestDMG)
+	mux.HandleFunc("GET /downloads/latest-windows-amd64", s.handleLatestWindows("amd64"))
+	mux.HandleFunc("GET /downloads/latest-windows-arm64", s.handleLatestWindows("arm64"))
 	mux.HandleFunc("GET /downloads/{subpath...}", s.handleDownload)
 }
 
@@ -87,8 +89,30 @@ func (s *Server) handleLatestDMG(w http.ResponseWriter, r *http.Request) {
 	s.serveReleaseFile(w, r, m.DMG.Filename)
 }
 
-// handleDownload serves only the artifact shapes the release builder emits:
-// "<name>.dmg", "files/<sha256>.gz" and "deltas/<name>.oad".
+func (s *Server) handleLatestWindows(arch string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		m, err := s.loadRelease()
+		if err != nil || m.Windows == nil {
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				logReleaseErr(err)
+			}
+			writeErr(w, http.StatusNotFound, noReleaseMsg)
+			return
+		}
+		a := m.Windows.AMD64
+		if arch == "arm64" {
+			a = m.Windows.ARM64
+		}
+		if a == nil {
+			writeErr(w, http.StatusNotFound, noReleaseMsg)
+			return
+		}
+		s.serveReleaseFile(w, r, a.Filename)
+	}
+}
+
+// handleDownload serves only the artifact shapes the release builder emits.
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	rel := r.PathValue("subpath")
 	name, ok := allowedReleasePath(rel)
@@ -116,7 +140,7 @@ func allowedReleasePath(rel string) (string, bool) {
 		}
 	}
 	switch {
-	case len(parts) == 1 && strings.HasSuffix(parts[0], ".dmg"):
+	case len(parts) == 1 && (strings.HasSuffix(rel, ".dmg") || update.IsWindowsArtifactName(rel)):
 	case len(parts) == 2 && parts[0] == "files" && strings.HasSuffix(parts[1], ".gz") && update.IsSHA256Hex(strings.TrimSuffix(parts[1], ".gz")):
 	case len(parts) == 2 && parts[0] == "deltas" && strings.HasSuffix(parts[1], ".oad"):
 	default:
@@ -148,7 +172,16 @@ func (s *Server) serveReleaseFile(w http.ResponseWriter, r *http.Request, name s
 		writeErr(w, http.StatusNotFound, "文件不存在")
 		return
 	}
-	switch path.Ext(name) {
+	if update.IsWindowsArtifactName(name) {
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, name))
+	}
+	switch strings.ToLower(path.Ext(name)) {
+	case ".zip":
+		w.Header().Set("Content-Type", "application/zip")
+	case ".exe":
+		w.Header().Set("Content-Type", "application/vnd.microsoft.portable-executable")
+	case ".msi":
+		w.Header().Set("Content-Type", "application/x-msi")
 	case ".dmg":
 		w.Header().Set("Content-Type", "application/x-apple-diskimage")
 	case ".gz":

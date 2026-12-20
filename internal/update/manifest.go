@@ -20,13 +20,14 @@ const MaxManifestBytes = 4 << 20
 
 // ReleaseManifest describes the latest published desktop client release.
 type ReleaseManifest struct {
-	Version     string         `json:"version"`     // SemVer e.g. "1.3.0"
-	Build       int            `json:"build"`       // Monotonic int e.g. 130
-	PublishedAt string         `json:"publishedAt"` // RFC3339
-	Notes       string         `json:"notes"`       // Short plain-text changelog
-	MinVersion  string         `json:"minVersion,omitempty"`
-	DMG         *DMGArtifact   `json:"dmg,omitempty"`
-	MacOS       *BundleRelease `json:"macos,omitempty"` // Universal signed .app files + deltas
+	Version     string          `json:"version"`     // SemVer e.g. "1.3.0"
+	Build       int             `json:"build"`       // Monotonic int e.g. 130
+	PublishedAt string          `json:"publishedAt"` // RFC3339
+	Notes       string          `json:"notes"`       // Short plain-text changelog
+	MinVersion  string          `json:"minVersion,omitempty"`
+	DMG         *DMGArtifact    `json:"dmg,omitempty"`
+	MacOS       *BundleRelease  `json:"macos,omitempty"` // Universal signed .app files + deltas
+	Windows     *WindowsRelease `json:"windows,omitempty"`
 }
 
 // DMGArtifact is the full installer disk image.
@@ -35,6 +36,29 @@ type DMGArtifact struct {
 	URL      string `json:"url"`
 	SHA256   string `json:"sha256"`
 	Size     int64  `json:"size"`
+}
+
+// WindowsRelease offers full downloads for each supported architecture.
+type WindowsRelease struct {
+	AMD64 *WindowsArtifact `json:"amd64,omitempty"`
+	ARM64 *WindowsArtifact `json:"arm64,omitempty"`
+}
+
+// WindowsArtifact is a ZIP archive, executable or MSI installer.
+type WindowsArtifact struct {
+	Filename string `json:"filename"`
+	URL      string `json:"url"`
+	SHA256   string `json:"sha256"`
+	Size     int64  `json:"size"`
+}
+
+// IsWindowsArtifactName restricts public Windows downloads to top-level files.
+func IsWindowsArtifactName(name string) bool {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".zip", ".exe", ".msi":
+		return isSafeBaseName(name) && !strings.Contains(name, "..")
+	}
+	return false
 }
 
 // BundleRelease lists every file of the signed .app bundle plus binary deltas
@@ -126,6 +150,13 @@ func (m *ReleaseManifest) Validate() error {
 	if m.DMG != nil {
 		if !IsSHA256Hex(m.DMG.SHA256) || m.DMG.Size <= 0 || !isSafeBaseName(m.DMG.Filename) {
 			return invalidf("安装包信息无效")
+		}
+	}
+	if m.Windows != nil {
+		for _, a := range []*WindowsArtifact{m.Windows.AMD64, m.Windows.ARM64} {
+			if a != nil && (!IsWindowsArtifactName(a.Filename) || !IsSHA256Hex(a.SHA256) || a.Size <= 0 || strings.TrimSpace(a.URL) == "") {
+				return invalidf("Windows 安装包信息无效: %q", a.Filename)
+			}
 		}
 	}
 	if m.MacOS == nil {
