@@ -166,6 +166,10 @@ type LocalIPCServer struct {
 	personalStash *PersonalStash
 	Desktop       *DesktopManager
 
+	// PersonalWatchInterval is how often the primary CODEX_HOME login files are stat-polled
+	// for automatic personal-account detection. Set before Serve.
+	PersonalWatchInterval time.Duration
+
 	// opMu serializes all state-changing IPC calls across concurrent UI/peer connections.
 	opMu sync.Mutex
 
@@ -200,17 +204,18 @@ func NewLocalIPCServer(stateDir, identityPath, socketPath string, explicitHomes 
 		socketPath = filepath.Join(stateDir, "agent.sock")
 	}
 	s := &LocalIPCServer{
-		stateDir:        stateDir,
-		identityPath:    identityPath,
-		tokenPath:       filepath.Join(stateDir, "device-token"),
-		socketPath:      socketPath,
-		personalStash:   NewPersonalStash(stateDir),
-		Desktop:         NewDesktopManager(nil),
-		connectionState: "unenrolled",
-		cloudGrants:     []store.DeviceGrantView{},
-		peers:           make(map[*ipcPeer]struct{}),
-		eventCh:         make(chan DaemonEvent, 128),
-		grantsRefreshCh: make(chan struct{}, 1),
+		stateDir:              stateDir,
+		identityPath:          identityPath,
+		tokenPath:             filepath.Join(stateDir, "device-token"),
+		socketPath:            socketPath,
+		personalStash:         NewPersonalStash(stateDir),
+		Desktop:               NewDesktopManager(nil),
+		PersonalWatchInterval: 2 * time.Second,
+		connectionState:       "unenrolled",
+		cloudGrants:           []store.DeviceGrantView{},
+		peers:                 make(map[*ipcPeer]struct{}),
+		eventCh:               make(chan DaemonEvent, 128),
+		grantsRefreshCh:       make(chan struct{}, 1),
 		cfg: UIConfig{
 			ServerURL:      defaultServerURLFromEnv(),
 			CAPath:         strings.TrimSpace(os.Getenv("OLIVER_ACCTS_CA")),
@@ -238,13 +243,21 @@ func NewLocalIPCServer(stateDir, identityPath, socketPath string, explicitHomes 
 			s.cfg.DeviceName = h
 		}
 	}
-	s.daemon = NewDaemon(s.cfg.ServerURL, nil, stateDir, s.cfg.CodexHomes)
-	s.daemon.Desktop = s.Desktop
-	s.daemon.OnEvent = s.enqueueEvent
+	s.daemon = s.newDaemon(s.cfg.ServerURL, nil, "", s.cfg.CodexHomes)
 	if s.authModeLocked() != "" {
 		s.connectionState = "disconnected"
 	}
 	return s, nil
+}
+
+// newDaemon wires a Daemon to this server's desktop manager, personal stash, and event pump.
+func (s *LocalIPCServer) newDaemon(serverURL string, hc *http.Client, bearerToken string, homes []string) *Daemon {
+	d := NewDaemon(serverURL, hc, s.stateDir, homes)
+	d.Desktop = s.Desktop
+	d.BearerToken = bearerToken
+	d.PersonalStash = s.personalStash
+	d.OnEvent = s.enqueueEvent
+	return d
 }
 
 func defaultServerURLFromEnv() string {
@@ -348,6 +361,19 @@ func (s *LocalIPCServer) Serve(ctx context.Context) error {
 	shouldStart := s.isEnrolledLocked()
 	s.mu.Unlock()
 
+	// Capture any pre-existing personal login BEFORE the cloud daemon can push over auth.json.
+	watchFP := s.personalFingerprint()
+	initial, err := s.syncPersonal()
+	if err != nil {
+		s.mu.Lock()
+		s.appendLogLocked("error", oauth.SanitizeError(err))
+		s.mu.Unlock()
+	}
+	watchKey := personalSyncKey(initial)
+	if err != nil {
+		watchFP = personalFingerprint{} // Retry on the first watcher tick.
+	}
+
 	if err := s.prepareSocketPath(); err != nil {
 		return err
 	}
@@ -368,6 +394,7 @@ func (s *LocalIPCServer) Serve(ctx context.Context) error {
 	var wg sync.WaitGroup
 	wg.Go(func() { s.eventPump(ctx) })
 	wg.Go(func() { s.grantsRefreshLoop(ctx) })
+	wg.Go(func() { s.personalWatchLoop(ctx, watchFP, watchKey) })
 	wg.Go(func() {
 		<-ctx.Done()
 		ln.Close()
@@ -527,6 +554,8 @@ func (s *LocalIPCServer) handleDaemonEvent(ev DaemonEvent) {
 		s.appendLogLocked("revoked", ev.Detail)
 	case "personal_switch":
 		s.appendLogLocked("personal_switch", ev.Detail)
+	case "personal_detected":
+		s.appendLogLocked("personal", ev.Detail)
 	case "offline_wiped":
 		s.appendLogLocked("offline_wiped", ev.Detail)
 	case "desktop_restarted":
@@ -601,10 +630,7 @@ func (s *LocalIPCServer) startDaemonLocked() error {
 		return err
 	}
 	homes := DiscoverCodexHomes(s.cfg.CodexHomes)
-	d := NewDaemon(s.cfg.ServerURL, hc, s.stateDir, homes)
-	d.Desktop = s.Desktop
-	d.BearerToken = bearerTok
-	d.OnEvent = s.enqueueEvent
+	d := s.newDaemon(s.cfg.ServerURL, hc, bearerTok, homes)
 	dctx, cancel := context.WithCancel(s.runCtx)
 	done := make(chan struct{})
 	gen := s.identityGen
@@ -675,10 +701,7 @@ func (s *LocalIPCServer) runVoluntaryReturnLocked(ctx context.Context) error {
 			return errors.New("无法建立服务端连接，无法归还租约")
 		}
 		defer hc.CloseIdleConnections()
-		d = NewDaemon(srvURL, hc, s.stateDir, homes)
-		d.Desktop = s.Desktop
-		d.BearerToken = bearerTok
-		d.OnEvent = s.enqueueEvent
+		d = s.newDaemon(srvURL, hc, bearerTok, homes)
 	}
 	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -689,14 +712,7 @@ func (s *LocalIPCServer) runVoluntaryReturnLocked(ctx context.Context) error {
 func (s *LocalIPCServer) Snapshot() LocalSnapshot {
 	s.mu.Lock()
 	cfg := s.cfg
-	connState := s.connectionState
-	lastErr := s.lastError
 	d := s.daemon
-	desktopHint := s.desktopHint
-	cloudGrants := append([]store.DeviceGrantView{}, s.cloudGrants...)
-	logs := append([]LocalLogEntry{}, s.logs...)
-	authMode := s.authModeLocked()
-	enrolled := authMode != ""
 	s.mu.Unlock()
 
 	homes := DiscoverCodexHomes(cfg.CodexHomes)
@@ -708,10 +724,22 @@ func (s *LocalIPCServer) Snapshot() LocalSnapshot {
 		st, hasPending, personalSwitch, retStage = d.LocalRuntimeInfo()
 	}
 
-	personalSlots, activePersonalID, _ := s.personalStash.SyncAndList(w, st, hasPending)
+	// Sync before copying logs so a newly detected personal login appears in the same snapshot.
+	personal, _ := s.syncPersonalWith(w, st, hasPending)
+	personalSlots, activePersonalID := personal.Slots, personal.ActiveID
 	if personalSlots == nil {
 		personalSlots = []PersonalSlotMeta{}
 	}
+
+	s.mu.Lock()
+	connState := s.connectionState
+	lastErr := s.lastError
+	desktopHint := s.desktopHint
+	cloudGrants := append([]store.DeviceGrantView{}, s.cloudGrants...)
+	logs := append([]LocalLogEntry{}, s.logs...)
+	authMode := s.authModeLocked()
+	enrolled := authMode != ""
+	s.mu.Unlock()
 	activeRef := ActiveAccountRef{Source: "none"}
 	if activePersonalID != "" {
 		activeRef = ActiveAccountRef{Source: "personal", ID: activePersonalID}
@@ -1150,7 +1178,7 @@ func (s *LocalIPCServer) dispatch(ctx context.Context, method string, raw json.R
 		switch p.Source {
 		case "cloud":
 			// Preserve any live unmanaged personal login before cloud takeover.
-			_, _, _ = s.personalStash.SyncAndList(w, cur, hasPending)
+			_, _ = s.syncPersonalWith(w, cur, hasPending)
 			if err := d.SetPausedCloud(false); err != nil {
 				return nil, err
 			}
@@ -1243,28 +1271,6 @@ func (s *LocalIPCServer) dispatch(ctx context.Context, method string, raw json.R
 		snap := s.Snapshot()
 		s.broadcast(ipcPush{Event: "snapshot", Data: snap})
 		return snap, nil
-
-	case "capture_personal":
-		s.mu.Lock()
-		d := s.daemon
-		homes := DiscoverCodexHomes(s.cfg.CodexHomes)
-		s.mu.Unlock()
-		var cur LocalState
-		var hasPending bool
-		if d != nil {
-			cur, hasPending, _, _ = d.LocalRuntimeInfo()
-		}
-		w := NewCodexWriter(homes, s.stateDir)
-		meta, err := s.personalStash.CaptureLivePersonalAuth(w, cur, hasPending)
-		if err != nil {
-			return nil, err
-		}
-		s.mu.Lock()
-		s.appendLogLocked("personal", "已保存当前本机账号")
-		s.mu.Unlock()
-		snap := s.Snapshot()
-		s.broadcast(ipcPush{Event: "snapshot", Data: snap})
-		return map[string]any{"slot": meta, "snapshot": snap}, nil
 
 	case "remove_personal_slot":
 		var p struct {
@@ -1445,9 +1451,7 @@ func (s *LocalIPCServer) dispatch(ctx context.Context, method string, raw json.R
 			}
 		} else {
 			s.mu.Lock()
-			s.daemon = NewDaemon(s.cfg.ServerURL, nil, s.stateDir, homes)
-			s.daemon.Desktop = s.Desktop
-			s.daemon.OnEvent = s.enqueueEvent
+			s.daemon = s.newDaemon(s.cfg.ServerURL, nil, "", homes)
 			s.mu.Unlock()
 		}
 		snap := s.Snapshot()

@@ -360,7 +360,7 @@ type gateway struct {
 	home, dir, auth, pending string
 }
 
-func newGateway(t *testing.T, home, dir string, watch time.Duration) *gateway {
+func newGateway(t *testing.T, home, dir string, watch time.Duration, opts ...func(*agent.Daemon)) *gateway {
 	t.Helper()
 	if home == "" {
 		home, dir = t.TempDir(), t.TempDir()
@@ -385,6 +385,9 @@ func newGateway(t *testing.T, home, dir string, watch time.Duration) *gateway {
 	t.Cleanup(ts.Close)
 	d := agent.NewDaemon(ts.URL, ts.Client(), dir, []string{home})
 	d.WatchPeriod, d.HeartbeatSec, d.PullCheckSec = watch, 50*time.Millisecond, 40*time.Millisecond
+	for _, opt := range opts {
+		opt(d)
+	}
 	g := &gateway{
 		t: t, d: d, home: home, dir: dir, auth: filepath.Join(home, "auth.json"),
 		pending: filepath.Join(dir, "pending-upload.json"), run: startDaemon(t, d),

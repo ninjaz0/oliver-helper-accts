@@ -158,6 +158,23 @@ struct OliverACCTSKitTests {
         #expect(MinimalDisplay.menuBarSymbol(for: offlineSnap) == "exclamationmark.circle")
     }
 
+    @Test("Auto-detected personal login is listed and checked even before cloud login")
+    func personalAccountShownWhenUnenrolled() {
+        let snap = LocalSnapshot(
+            enrolled: false,
+            personalAccounts: [
+                PersonalSlotMeta(id: "usr_me|account:ws_plus", email: "me@example.com", planType: "plus", chatgptAccountId: "ws_plus", chatgptUserId: "usr_me", isActiveOnDisk: true)
+            ],
+            activeAccount: ActiveAccountRef(source: "personal", id: "usr_me|account:ws_plus")
+        )
+        let items = MinimalDisplay.switcherItems(for: snap)
+        #expect(items.count == 1)
+        #expect(items.first?.source == .personal)
+        #expect(items.first?.title == "me@example.com")
+        #expect(items.first?.tag == "本机")
+        #expect(items.first?.isActive == true)
+    }
+
     @Test("Distinguishes in-flight return vs interrupted return needing retry")
     func returnRetryState() {
         let uploading = LocalSnapshot(
@@ -280,7 +297,17 @@ struct OliverACCTSKitTests {
         let jwtTeam = makeTestJWT(email: "oliver@example.com", accountId: "ws-team-2", userId: "usr-oliver", plan: "team")
         let authTeam = #"{"auth_mode":"chatgpt","tokens":{"id_token":"\#(jwtTeam)","access_token":"\#(jwtTeam)","refresh_token":"secret_rt_team_2","account_id":"ws-team-2"}}"#
         try authTeam.write(to: authFile, atomically: true, encoding: .utf8)
-        _ = try await client.callRaw(method: "capture_personal")
+        // The helper detects the new login automatically; no manual capture call exists.
+        var detected = false
+        for _ in 0..<50 {
+            let snap = try await client.getSnapshot()
+            if snap.personalAccounts.count == 2 && snap.activeAccount.id == "usr-oliver|account:ws-team-2" {
+                detected = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        #expect(detected == true)
 
         struct SwitchReq: Encodable, Sendable { let source: String; let id: String }
         let snap2 = try await client.callSnapshot(

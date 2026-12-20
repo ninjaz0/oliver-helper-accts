@@ -66,7 +66,7 @@ type OfflinePark struct {
 
 // DaemonEvent carries sanitized, non-sensitive lifecycle updates for local UI clients.
 type DaemonEvent struct {
-	Kind      string `json:"kind"` // connection | grant | offline_wiped | desktop_restarted | desktop_restart_failed | return_progress | personal_switch | revoked | cert_expired | log
+	Kind      string `json:"kind"` // connection | grant | offline_wiped | desktop_restarted | desktop_restart_failed | return_progress | personal_switch | personal_detected | revoked | cert_expired | log
 	State     string `json:"state,omitempty"`
 	Stage     string `json:"stage,omitempty"` // uploading | wiping | confirming | done | failed
 	Detail    string `json:"detail,omitempty"`
@@ -90,6 +90,9 @@ type Daemon struct {
 	WakeGracePeriod  time.Duration
 	Now              func() time.Time
 	OnEvent          func(DaemonEvent)
+	// PersonalStash, when set, automatically saves any unmanaged live personal login
+	// into personal-stash.json right before a managed push overwrites auth.json.
+	PersonalStash *PersonalStash
 
 	// mu protects actor startup/shutdown and serializes standalone CLI operations.
 	// While Run is active only the actor touches the fields below opCh.
@@ -1363,9 +1366,12 @@ func (d *Daemon) applyPush(msg hub.ServerMessage) (hub.AgentMessage, error) {
 
 	var writeErr error
 	if sameIdentity {
+		d.preservePersonalLocked()
 		writeErr = d.Writer.ApplyManagedAuth(msg.GrantID, msg.AccountID, msg.Mode, msg.Generation, tokens)
 	} else {
 		writeErr = d.desktopRun(false, func() error {
+			// Desktop apps are stopped here, so the personal login cannot rotate between save and overwrite.
+			d.preservePersonalLocked()
 			return d.Writer.ApplyManagedAuth(msg.GrantID, msg.AccountID, msg.Mode, msg.Generation, tokens)
 		})
 	}
@@ -1388,6 +1394,24 @@ func (d *Daemon) applyPush(msg hub.ServerMessage) (hub.AgentMessage, error) {
 	return ack, err
 }
 
+// preservePersonalLocked runs on the actor right before a managed write. It never holds
+// codexWriteMu across ApplyManagedAuth: the stash scan releases it before the write starts.
+// Managed, pending, or parked credentials are never captured.
+func (d *Daemon) preservePersonalLocked() {
+	if d.PersonalStash == nil {
+		return
+	}
+	hasPending := d.pendingUpload != nil || d.offlinePark != nil
+	sync, err := d.PersonalStash.SyncAndList(d.Writer, d.state, hasPending)
+	if err != nil {
+		log.Printf("自动保存本机账号失败: %v", err)
+		return
+	}
+	for _, slot := range sync.Added {
+		d.emit(DaemonEvent{Kind: "personal_detected", Detail: personalDetectedDetail(slot)})
+	}
+}
+
 func (d *Daemon) restoreParkedLeaseLocked(msg hub.ServerMessage) error {
 	park := d.offlinePark
 	if park == nil || park.GrantID != d.state.GrantID || park.AccountID != d.state.AccountID ||
@@ -1400,6 +1424,7 @@ func (d *Daemon) restoreParkedLeaseLocked(msg hub.ServerMessage) error {
 		}
 	}
 	err := d.desktopRun(false, func() error {
+		d.preservePersonalLocked()
 		return d.Writer.ApplyManagedAuth(park.GrantID, park.AccountID, store.GrantLease, park.Generation, park.Tokens)
 	})
 	if err != nil {

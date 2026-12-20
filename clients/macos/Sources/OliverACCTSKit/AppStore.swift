@@ -277,19 +277,6 @@ public final class AppStore {
         }
     }
 
-    public func capturePersonal() async {
-        _ = await runAction("capture") {
-            let raw = try await self.client.callRaw(method: "capture_personal")
-            struct Resp: Decodable { let snapshot: LocalSnapshot }
-            if let resp = try? JSONDecoder().decode(Resp.self, from: raw) {
-                self.applySnapshot(resp.snapshot)
-            } else {
-                await self.refreshSnapshot()
-            }
-            self.bannerNotice = "已保存当前本机账号"
-        }
-    }
-
     public func removePersonalSlot(id: String) async {
         struct RemoveParams: Encodable, Sendable { let id: String }
         _ = await runAction("remove_slot") {

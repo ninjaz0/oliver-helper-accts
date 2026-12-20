@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
@@ -396,6 +398,7 @@ func TestLocalIPCUnifiedMultiAccountSwitching(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ipcSrv.PersonalWatchInterval = 25 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- ipcSrv.Serve(ctx) }()
@@ -475,11 +478,12 @@ func TestLocalIPCUnifiedMultiAccountSwitching(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(codexHome, "auth.json"), []byte(personalPlusRotated), 0600); err != nil {
 		t.Fatal(err)
 	}
-	// Sync/capture picks up rotated personal Plus RT.
-	ok, _, errMsg = cl.call(t, "capture_personal", nil)
-	if !ok {
-		t.Fatalf("capture rotated plus failed: %s", errMsg)
-	}
+	// The watcher automatically saves the rotated personal Plus RT.
+	stashPath := filepath.Join(stateDir, "personal-stash.json")
+	waitUntil(t, 4*time.Second, "rotated plus RT auto-saved", func() bool {
+		raw, err := os.ReadFile(stashPath)
+		return err == nil && strings.Contains(string(raw), "personal_rt_plus_v2_rotated")
+	})
 
 	// User logs into SECOND workspace under the SAME email/user (ws-team) -> composite key keeps both distinct!
 	personalTeamJWT := makeFullJWT("me@example.com", "ws-team", "usr-me", now.Add(4*time.Hour).Unix())
@@ -487,10 +491,10 @@ func TestLocalIPCUnifiedMultiAccountSwitching(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(codexHome, "auth.json"), []byte(personalTeamAuth), 0600); err != nil {
 		t.Fatal(err)
 	}
-	ok, _, errMsg = cl.call(t, "capture_personal", nil)
-	if !ok {
-		t.Fatalf("capture team workspace failed: %s", errMsg)
-	}
+	waitUntil(t, 4*time.Second, "team workspace auto-detected", func() bool {
+		raw, err := os.ReadFile(stashPath)
+		return err == nil && strings.Contains(string(raw), "personal_rt_team_v1")
+	})
 
 	// Switch back from Personal Team -> Personal Plus: verifies rotated v2 RT was preserved & both workspaces coexist!
 	ok, raw, errMsg = cl.call(t, "switch_account", map[string]any{"source": "personal", "id": plusSlotID})
@@ -666,5 +670,341 @@ func TestLocalIPCPasswordLoginAndLogout(t *testing.T) {
 	_ = json.Unmarshal(raw, &snap)
 	if snap.Enrolled || snap.ConnectionState != "unenrolled" {
 		t.Fatalf("expected unenrolled after logout, got %+v", snap)
+	}
+}
+
+// pushIPCClient reads all frames on a goroutine so tests can assert on (and on the absence of) pushed snapshots.
+type pushIPCClient struct {
+	conn  net.Conn
+	enc   *json.Encoder
+	seq   int
+	resps chan ipcFrame
+	snaps chan ipcFrame
+}
+
+type ipcFrame struct {
+	ID    string          `json:"id"`
+	OK    bool            `json:"ok"`
+	Data  json.RawMessage `json:"data"`
+	Error string          `json:"error"`
+	Event string          `json:"event"`
+}
+
+func dialPushIPC(t *testing.T, sock string) *pushIPCClient {
+	t.Helper()
+	base := dialIPC(t, sock)
+	c := &pushIPCClient{conn: base.conn, enc: base.enc, resps: make(chan ipcFrame, 16), snaps: make(chan ipcFrame, 256)}
+	go func() {
+		for base.scanner.Scan() {
+			var f ipcFrame
+			if json.Unmarshal(base.scanner.Bytes(), &f) != nil {
+				continue
+			}
+			f.Data = append(json.RawMessage(nil), f.Data...)
+			switch {
+			case f.ID != "":
+				c.resps <- f
+			case f.Event == "snapshot":
+				c.snaps <- f
+			}
+		}
+	}()
+	return c
+}
+
+func (c *pushIPCClient) call(t *testing.T, method string, params any) (bool, json.RawMessage, string) {
+	t.Helper()
+	c.seq++
+	id := fmt.Sprintf("push-req-%d", c.seq)
+	if err := c.enc.Encode(map[string]any{"id": id, "method": method, "params": params}); err != nil {
+		t.Fatalf("ipc encode %s: %v", method, err)
+	}
+	for {
+		select {
+		case f := <-c.resps:
+			if f.ID == id {
+				return f.OK, f.Data, f.Error
+			}
+		case <-time.After(8 * time.Second):
+			t.Fatalf("timed out waiting for %s", method)
+		}
+	}
+}
+
+// nextSnapshot waits for a pushed snapshot matching pred (skipping older ones) and returns it with its raw JSON.
+func (c *pushIPCClient) nextSnapshot(t *testing.T, desc string, pred func(agent.LocalSnapshot) bool) (agent.LocalSnapshot, string) {
+	t.Helper()
+	timeout := time.After(4 * time.Second)
+	for {
+		select {
+		case f := <-c.snaps:
+			var s agent.LocalSnapshot
+			if err := json.Unmarshal(f.Data, &s); err != nil {
+				t.Fatalf("decode pushed snapshot: %v", err)
+			}
+			if pred(s) {
+				return s, string(f.Data)
+			}
+		case <-timeout:
+			t.Fatalf("timed out waiting for pushed snapshot: %s", desc)
+		}
+	}
+}
+
+func (c *pushIPCClient) drainSnapshots() {
+	for {
+		select {
+		case <-c.snaps:
+		default:
+			return
+		}
+	}
+}
+
+func (c *pushIPCClient) expectNoSnapshot(t *testing.T, d time.Duration, desc string) {
+	t.Helper()
+	select {
+	case f := <-c.snaps:
+		t.Fatalf("unexpected snapshot broadcast (%s): %s", desc, string(f.Data))
+	case <-time.After(d):
+	}
+}
+
+func personalSlotByID(s agent.LocalSnapshot, id string) (agent.PersonalSlotMeta, bool) {
+	for _, slot := range s.PersonalAccounts {
+		if slot.ID == id {
+			return slot, true
+		}
+	}
+	return agent.PersonalSlotMeta{}, false
+}
+
+func countLogs(s agent.LocalSnapshot, needle string) int {
+	n := 0
+	for _, l := range s.Logs {
+		if strings.Contains(l.Detail, needle) {
+			n++
+		}
+	}
+	return n
+}
+
+func TestLocalIPCAutomaticPersonalDetection(t *testing.T) {
+	baseDir, err := os.MkdirTemp("/tmp", "accts-auto-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved, err := filepath.EvalSymlinks(baseDir); err == nil {
+		baseDir = resolved
+	}
+	t.Cleanup(func() { os.RemoveAll(baseDir) })
+	stateDir := filepath.Join(baseDir, "st")
+	codexHome := filepath.Join(baseDir, "cx")
+	authPath := filepath.Join(codexHome, "auth.json")
+	stashPath := filepath.Join(stateDir, "personal-stash.json")
+	sockPath := filepath.Join(stateDir, "agent.sock")
+
+	const meID, workID, oldID = "usr-me|account:ws-me", "usr-work|account:ws-work", "usr-old|account:ws-old"
+	writeFile0600(t, authPath, personalAuthJSON("me@example.com", "ws-me", "usr-me", "personal_rt_me_v1"))
+	// Legacy single-slot backup left over from an earlier takeover cycle.
+	bakPath := legacyBakPath(stateDir, codexHome)
+	writeFile0600(t, bakPath, personalAuthJSON("old@example.com", "ws-old", "usr-old", "personal_rt_old_v1"))
+
+	ipcSrv, err := agent.NewLocalIPCServer(stateDir, "", sockPath, []string{codexHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ipcSrv.PersonalWatchInterval = 25 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- ipcSrv.Serve(ctx) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	// 1. Startup: the pre-existing login is saved to disk without any IPC call.
+	waitUntil(t, 4*time.Second, "startup auto-save of pre-existing auth.json", func() bool {
+		raw, err := os.ReadFile(stashPath)
+		return err == nil && strings.Contains(string(raw), "personal_rt_me_v1") && strings.Contains(string(raw), "personal_rt_old_v1")
+	})
+	if info, err := os.Stat(stashPath); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("personal stash must be 0600: %v %v", info, err)
+	}
+
+	cl := dialPushIPC(t, sockPath)
+	snap, raw := cl.nextSnapshot(t, "initial snapshot", func(agent.LocalSnapshot) bool { return true })
+	if snap.Enrolled || len(snap.PersonalAccounts) != 2 || snap.ActiveAccount != (agent.ActiveAccountRef{Source: "personal", ID: meID}) {
+		t.Fatalf("pre-existing personal login not shown on startup: %+v", snap)
+	}
+	if slot, _ := personalSlotByID(snap, meID); !slot.IsActiveOnDisk || slot.Email != "me@example.com" {
+		t.Fatalf("active personal slot not marked: %+v", slot)
+	}
+	if countLogs(snap, "已自动识别本机账号 (me@example.com)") != 1 || countLogs(snap, "已自动识别本机账号 (old@example.com)") != 1 {
+		t.Fatalf("missing auto-detect logs: %+v", snap.Logs)
+	}
+
+	// 2. `codex login` with another account while running: watcher saves it and pushes a snapshot.
+	writeFile0600(t, authPath, personalAuthJSON("work@example.com", "ws-work", "usr-work", "personal_rt_work_v1"))
+	snap, raw2 := cl.nextSnapshot(t, "new live login detected", func(s agent.LocalSnapshot) bool {
+		return s.ActiveAccount.ID == workID && len(s.PersonalAccounts) == 3
+	})
+	if countLogs(snap, "已自动识别本机账号 (work@example.com)") != 1 {
+		t.Fatalf("missing auto-detect log for new login: %+v", snap.Logs)
+	}
+	if stash := string(readFile(t, stashPath)); !strings.Contains(stash, "personal_rt_work_v1") || !strings.Contains(stash, "personal_rt_me_v1") {
+		t.Fatal("new live login not persisted alongside existing slots")
+	}
+
+	// 3. Token rotation of the active login is saved silently: no broadcast, no new log entry.
+	writeFile0600(t, authPath, personalAuthJSON("work@example.com", "ws-work", "usr-work", "personal_rt_work_v2"))
+	waitUntil(t, 4*time.Second, "rotated personal RT saved", func() bool {
+		return strings.Contains(string(readFile(t, stashPath)), "personal_rt_work_v2")
+	})
+	cl.expectNoSnapshot(t, 200*time.Millisecond, "token rotation")
+
+	// 4. `codex logout`: watcher clears the active slot and pushes a snapshot.
+	if err := os.Remove(authPath); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = cl.nextSnapshot(t, "codex logout detected", func(s agent.LocalSnapshot) bool {
+		return s.ActiveAccount.Source == "none"
+	})
+	for _, slot := range snap.PersonalAccounts {
+		if slot.IsActiveOnDisk {
+			t.Fatalf("slot still active after logout: %+v", slot)
+		}
+	}
+	if len(snap.PersonalAccounts) != 3 {
+		t.Fatalf("logout must keep saved slots: %+v", snap.PersonalAccounts)
+	}
+
+	// 5. Idle: no broadcasts and no personal-stash.json writes.
+	cl.drainSnapshots()
+	before, err := os.Stat(stashPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl.expectNoSnapshot(t, 300*time.Millisecond, "idle polling")
+	if after, err := os.Stat(stashPath); err != nil || !after.ModTime().Equal(before.ModTime()) || !os.SameFile(before, after) {
+		t.Fatal("idle watcher rewrote personal-stash.json")
+	}
+
+	// 6. Removing an inactive slot sticks even though its legacy auth.json.bak still exists.
+	ok, rmRaw, errMsg := cl.call(t, "remove_personal_slot", map[string]any{"id": oldID})
+	if !ok {
+		t.Fatalf("remove inactive slot failed: %s", errMsg)
+	}
+	var rmSnap agent.LocalSnapshot
+	_ = json.Unmarshal(rmRaw, &rmSnap)
+	if _, found := personalSlotByID(rmSnap, oldID); found || len(rmSnap.PersonalAccounts) != 2 {
+		t.Fatalf("slot not removed: %+v", rmSnap.PersonalAccounts)
+	}
+	touch := time.Now().Add(time.Second)
+	if err := os.Chtimes(bakPath, touch, touch); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(150 * time.Millisecond) // Several watcher ticks see the changed backup metadata.
+	ok, getRaw, _ := cl.call(t, "get_snapshot", nil)
+	var getSnap agent.LocalSnapshot
+	_ = json.Unmarshal(getRaw, &getSnap)
+	if _, found := personalSlotByID(getSnap, oldID); !ok || found {
+		t.Fatalf("removed slot resurrected from legacy auth.json.bak: %+v", getSnap.PersonalAccounts)
+	}
+
+	// 7. A genuinely new live login of that account is naturally re-detected.
+	cl.drainSnapshots()
+	writeFile0600(t, authPath, personalAuthJSON("old@example.com", "ws-old", "usr-old", "personal_rt_old_v2"))
+	snap, raw3 := cl.nextSnapshot(t, "re-login re-detected", func(s agent.LocalSnapshot) bool {
+		return s.ActiveAccount.ID == oldID && len(s.PersonalAccounts) == 3
+	})
+
+	for _, payload := range []string{raw, raw2, raw3, string(getRaw)} {
+		for _, secret := range []string{"personal_rt_", "rawAuth", "refresh_token", "access_token"} {
+			if strings.Contains(payload, secret) {
+				t.Fatalf("CRITICAL: snapshot leaked %q: %s", secret, payload)
+			}
+		}
+	}
+}
+
+// After a cloud login, a personal login already on disk at app launch is saved before the cloud push lands.
+func TestLocalIPCStartupAutoSaveWhenEnrolled(t *testing.T) {
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/agent/v1/stream" {
+			http.NotFound(w, r)
+			return
+		}
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		_ = wsjson.Write(r.Context(), c, hub.ServerMessage{Type: "welcome", DeviceID: "dev_auto"})
+		_ = wsjson.Write(r.Context(), c, sharePush("grt_auto", "acc_auto", 1, "at-cloud-auto"))
+		for {
+			var m hub.AgentMessage
+			if err := wsjson.Read(r.Context(), c, &m); err != nil {
+				return
+			}
+		}
+	}))
+	defer ts.Close()
+	caPath := writeCertPEM(t, ts)
+
+	baseDir, err := os.MkdirTemp("/tmp", "accts-enr-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved, err := filepath.EvalSymlinks(baseDir); err == nil {
+		baseDir = resolved
+	}
+	t.Cleanup(func() { os.RemoveAll(baseDir) })
+	stateDir := filepath.Join(baseDir, "st")
+	codexHome := filepath.Join(baseDir, "cx")
+	authPath := filepath.Join(codexHome, "auth.json")
+	sockPath := filepath.Join(stateDir, "agent.sock")
+
+	// Already logged in to the cloud (device token + config), with an older legacy backup on disk.
+	writeFile0600(t, filepath.Join(stateDir, "device-token"), []byte("accts_d_auto_test\n"))
+	cfg, _ := json.Marshal(agent.UIConfig{ServerURL: ts.URL, CAPath: caPath, CodexHomes: []string{codexHome}, Username: "oliver", NotifyExpiry: true, BackgroundMode: true})
+	writeFile0600(t, filepath.Join(stateDir, "ui-config.json"), cfg)
+	oldBak := personalAuthJSON("old@example.com", "ws-old", "usr-me", "personal_rt_old")
+	writeFile0600(t, legacyBakPath(stateDir, codexHome), oldBak)
+	writeFile0600(t, authPath, personalAuthJSON("me@example.com", "ws-me", "usr-me", "personal_rt_me_live"))
+
+	ipcSrv, err := agent.NewLocalIPCServer(stateDir, "", sockPath, []string{codexHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ipcSrv.PersonalWatchInterval = 25 * time.Millisecond
+	ipcSrv.Desktop = agent.NewDesktopManager(&mockDesktopController{})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- ipcSrv.Serve(ctx) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	waitUntil(t, 5*time.Second, "cloud Mode A push took over auth.json", func() bool {
+		raw, _ := os.ReadFile(authPath)
+		return strings.Contains(string(raw), "at-cloud-auto")
+	})
+	stash := string(readFile(t, filepath.Join(stateDir, "personal-stash.json")))
+	if !strings.Contains(stash, "personal_rt_me_live") {
+		t.Fatal("pre-existing personal login lost on cloud takeover")
+	}
+	if strings.Contains(stash, "at-cloud-auto") || strings.Contains(stash, vault.PlaceholderRefreshToken) {
+		t.Fatal("CRITICAL: managed Mode A credential captured into personal stash")
+	}
+
+	cl := dialPushIPC(t, sockPath)
+	snap, _ := cl.nextSnapshot(t, "enrolled snapshot with personal slot", func(s agent.LocalSnapshot) bool {
+		return s.Enrolled && s.ActiveAccount.Source == "cloud" && s.ActiveAccount.ID == "grt_auto"
+	})
+	slot, found := personalSlotByID(snap, "usr-me|account:ws-me")
+	if !found || slot.IsActiveOnDisk || len(snap.PersonalAccounts) != 2 {
+		t.Fatalf("personal slot not shown (inactive) alongside cloud account: %+v", snap.PersonalAccounts)
 	}
 }

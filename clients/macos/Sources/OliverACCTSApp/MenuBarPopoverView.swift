@@ -84,6 +84,11 @@ struct MenuBarPopoverView: View {
         }
         .padding(14)
         .frame(width: 300)
+        .onAppear {
+            // Reflect any personal login detected on disk; never race an in-flight user action.
+            guard store.helperReady, store.busyAction == nil else { return }
+            Task { await store.refreshSnapshot() }
+        }
     }
 
     // MARK: - Header

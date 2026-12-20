@@ -217,19 +217,11 @@ struct SettingsWindowView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("本机账号")
-                            .font(.subheadline.weight(.medium))
-                        Spacer()
-                        Button("保存当前本机登录") {
-                            Task { await store.capturePersonal() }
-                        }
-                        .controlSize(.small)
-                        .disabled(store.busyAction != nil)
-                    }
+                    Text("本机账号")
+                        .font(.subheadline.weight(.medium))
 
                     if snap.personalAccounts.isEmpty {
-                        Text("暂无已保存的本机账号。")
+                        Text("暂未检测到本机账号。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 4)

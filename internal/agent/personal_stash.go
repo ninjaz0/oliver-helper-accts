@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
@@ -50,11 +51,19 @@ type personalStashFile struct {
 // PersonalStash manages multi-slot local personal ChatGPT logins strictly on disk (0600).
 // Personal credentials never leave the local machine and are never sent to the Control Plane.
 type PersonalStash struct {
-	path string
+	path     string
+	stateDir string
 }
 
 func NewPersonalStash(stateDir string) *PersonalStash {
-	return &PersonalStash{path: filepath.Join(stateDir, "personal-stash.json")}
+	return &PersonalStash{path: filepath.Join(stateDir, "personal-stash.json"), stateDir: stateDir}
+}
+
+// PersonalSync is the sanitized result of one automatic personal-login scan.
+type PersonalSync struct {
+	Slots    []PersonalSlotMeta
+	ActiveID string
+	Added    []PersonalSlotMeta // Slots discovered for the first time during this scan.
 }
 
 // personalIdentity derives the composite account identity key matching CC Switch's workspace isolation:
@@ -115,6 +124,44 @@ func matchesManagedLease(raw []byte, st LocalState, hasPending bool) bool {
 	accMatch := st.ChatGPTAccountID == "" || accID == "" || accID == st.ChatGPTAccountID
 	userMatch := st.ChatGPTUserID == "" || ui.ChatGPTUserID == "" || ui.ChatGPTUserID == st.ChatGPTUserID
 	return accMatch && userMatch
+}
+
+// isManagedRefreshToken reports whether live auth carries a refresh token the agent knows as managed:
+// the current grant's last RT, a queued pending upload, or an offline-parked lease. This holds even if
+// in-memory daemon state is stale or the managed marker was removed externally.
+func (ps *PersonalStash) isManagedRefreshToken(raw []byte, st LocalState) bool {
+	var doc CodexAuthFile
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return false
+	}
+	rt := strings.TrimSpace(doc.Tokens.RefreshToken)
+	if rt == "" {
+		return false
+	}
+	h := hashToken(rt)
+	if st.LastRTHash != "" && h == st.LastRTHash {
+		return true
+	}
+	if ps.stateDir == "" {
+		return false
+	}
+	if pendRaw, err := readOptionalFile(filepath.Join(ps.stateDir, "pending-upload.json")); err != nil {
+		return true // Unreadable queue: fail closed.
+	} else if pendRaw != nil {
+		var p hub.AgentMessage
+		if json.Unmarshal(pendRaw, &p) != nil || hashToken(strings.TrimSpace(p.RefreshToken)) == h {
+			return true
+		}
+	}
+	if parkRaw, err := readOptionalFile(filepath.Join(ps.stateDir, "offline-park.json")); err != nil {
+		return true
+	} else if parkRaw != nil {
+		var park OfflinePark
+		if json.Unmarshal(parkRaw, &park) != nil || hashToken(strings.TrimSpace(park.Tokens.RefreshToken)) == h {
+			return true
+		}
+	}
+	return false
 }
 
 func (ps *PersonalStash) loadLocked() (*personalStashFile, error) {
@@ -238,18 +285,23 @@ func (ps *PersonalStash) HasSlot(w *CodexWriter, slotID string) bool {
 }
 
 // SyncAndList scans the primary CODEX_HOME without ever touching or capturing managed credentials,
-// adopts any live personal login (including rotated personal RTs), respects explicit personal logout,
-// and returns sanitized slot metadata.
-func (ps *PersonalStash) SyncAndList(w *CodexWriter, managedState LocalState, hasPending bool) ([]PersonalSlotMeta, string, error) {
+// automatically adopts any live personal login (including rotated personal RTs), respects explicit
+// personal logout, and returns sanitized slot metadata. It only reads auth.json and the legacy
+// auth.json.bak; it never reads the macOS Keychain.
+func (ps *PersonalStash) SyncAndList(w *CodexWriter, managedState LocalState, hasPending bool) (PersonalSync, error) {
 	codexWriteMu.Lock()
 	defer codexWriteMu.Unlock()
 	return ps.syncAndListLocked(w, managedState, hasPending)
 }
 
-func (ps *PersonalStash) syncAndListLocked(w *CodexWriter, managedState LocalState, hasPending bool) ([]PersonalSlotMeta, string, error) {
+func (ps *PersonalStash) syncAndListLocked(w *CodexWriter, managedState LocalState, hasPending bool) (PersonalSync, error) {
 	f, err := ps.loadLocked()
 	if err != nil {
-		return nil, "", err
+		return PersonalSync{}, err
+	}
+	known := make(map[string]bool, len(f.Slots))
+	for _, s := range f.Slots {
+		known[s.ID] = true
 	}
 	dirty := ps.seedFromLegacyBackupLocked(f, w)
 	activeID := ""
@@ -265,8 +317,8 @@ func (ps *PersonalStash) syncAndListLocked(w *CodexWriter, managedState LocalSta
 			switch {
 			case managed && live != nil && m.ownsAuth(live):
 				// Managed cloud account is live on disk; never copy it into personal stash.
-			case live != nil && matchesManagedLease(live, managedState, hasPending):
-				// Even if marker was removed externally, never capture a live Mode B lease RT into personal stash.
+			case live != nil && (matchesManagedLease(live, managedState, hasPending) || ps.isManagedRefreshToken(live, managedState)):
+				// Even if marker was removed externally, never capture a live, pending, or parked Mode B lease RT.
 			case live != nil:
 				if id, changed := upsertSlotEntry(f, live, now); id != "" {
 					activeID = id
@@ -287,13 +339,13 @@ func (ps *PersonalStash) syncAndListLocked(w *CodexWriter, managedState LocalSta
 
 	if dirty {
 		if err := ps.saveLocked(f); err != nil {
-			return nil, "", err
+			return PersonalSync{}, err
 		}
 	}
 
-	out := make([]PersonalSlotMeta, 0, len(f.Slots))
+	res := PersonalSync{Slots: make([]PersonalSlotMeta, 0, len(f.Slots)), ActiveID: activeID}
 	for _, s := range f.Slots {
-		out = append(out, PersonalSlotMeta{
+		meta := PersonalSlotMeta{
 			ID:               s.ID,
 			Email:            s.Email,
 			PlanType:         s.PlanType,
@@ -301,64 +353,13 @@ func (ps *PersonalStash) syncAndListLocked(w *CodexWriter, managedState LocalSta
 			ChatGPTUserID:    s.ChatGPTUserID,
 			UpdatedAt:        s.UpdatedAt,
 			IsActiveOnDisk:   activeID != "" && s.ID == activeID,
-		})
-	}
-	return out, activeID, nil
-}
-
-// CaptureLivePersonalAuth explicitly captures the current live personal login from primary CODEX_HOME.
-func (ps *PersonalStash) CaptureLivePersonalAuth(w *CodexWriter, managedState LocalState, hasPending bool) (PersonalSlotMeta, error) {
-	if w == nil || w.PrimaryHome() == "" {
-		return PersonalSlotMeta{}, errors.New("未配置 CODEX_HOME 目录")
-	}
-	codexWriteMu.Lock()
-	defer codexWriteMu.Unlock()
-
-	home := w.PrimaryHome()
-	live, err := readOptionalFile(filepath.Join(home, "auth.json"))
-	if err != nil {
-		return PersonalSlotMeta{}, err
-	}
-	if live == nil {
-		return PersonalSlotMeta{}, errors.New("当前目录没有可保存的本机登录")
-	}
-	m, mErr := ReadMarker(home)
-	if mErr != nil && !errors.Is(mErr, os.ErrNotExist) {
-		return PersonalSlotMeta{}, errors.New("托管标记损坏，拒绝保存当前凭据")
-	}
-	if mErr == nil && m.ManagedBy == managedBy && m.ownsAuth(live) {
-		return PersonalSlotMeta{}, errors.New("当前为云端托管登录，无法保存为本机账号")
-	}
-	if matchesManagedLease(live, managedState, hasPending) {
-		return PersonalSlotMeta{}, errors.New("当前存在未归还的独占租约，无法保存为本机账号")
-	}
-	f, err := ps.loadLocked()
-	if err != nil {
-		return PersonalSlotMeta{}, err
-	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	slotID, _ := upsertSlotEntry(f, live, now)
-	if slotID == "" {
-		return PersonalSlotMeta{}, errors.New("当前 auth.json 不包含有效的本机 ChatGPT 凭据")
-	}
-	f.LastActiveSlotID = slotID
-	if err := ps.saveLocked(f); err != nil {
-		return PersonalSlotMeta{}, err
-	}
-	for _, s := range f.Slots {
-		if s.ID == slotID {
-			return PersonalSlotMeta{
-				ID:               s.ID,
-				Email:            s.Email,
-				PlanType:         s.PlanType,
-				ChatGPTAccountID: s.ChatGPTAccountID,
-				ChatGPTUserID:    s.ChatGPTUserID,
-				UpdatedAt:        s.UpdatedAt,
-				IsActiveOnDisk:   true,
-			}, nil
+		}
+		res.Slots = append(res.Slots, meta)
+		if !known[s.ID] {
+			res.Added = append(res.Added, meta)
 		}
 	}
-	return PersonalSlotMeta{}, errors.New("保存本机账号失败")
+	return res, nil
 }
 
 // SwitchToPersonalSlot atomically switches primary CODEX_HOME to the requested saved personal slot.
@@ -491,11 +492,11 @@ func (ps *PersonalStash) RemoveSlot(w *CodexWriter, slotID string, managedState 
 	codexWriteMu.Lock()
 	defer codexWriteMu.Unlock()
 
-	_, activeID, err := ps.syncAndListLocked(w, managedState, hasPending)
+	sync, err := ps.syncAndListLocked(w, managedState, hasPending)
 	if err != nil {
 		return err
 	}
-	if activeID != "" && activeID == slotID {
+	if sync.ActiveID != "" && sync.ActiveID == slotID {
 		return errors.New("当前正在使用该本机账号，请先切换后再移除")
 	}
 
@@ -533,4 +534,12 @@ func (ps *PersonalStash) RemoveSlot(w *CodexWriter, slotID string, managedState 
 		f.LastActiveSlotID = ""
 	}
 	return ps.saveLocked(f)
+}
+
+// personalDetectedDetail is the concise, token-free log line for an automatically discovered personal login.
+func personalDetectedDetail(slot PersonalSlotMeta) string {
+	if email := strings.TrimSpace(slot.Email); email != "" {
+		return fmt.Sprintf("已自动识别本机账号 (%s)", email)
+	}
+	return "已自动识别本机账号"
 }

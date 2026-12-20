@@ -160,6 +160,7 @@ func main() {
 		}
 		defer unlock()
 		d := agent.NewDaemon(*serverURL, hc, *stateDir, codexHomes)
+		d.PersonalStash = agent.NewPersonalStash(*stateDir)
 		log.Printf("Oliver ACCTS Agent 启动 (CODEX_HOME=%v, 指纹=%s...)", codexHomes, fp[:12])
 		if err := d.Run(ctx); err != nil && ctx.Err() == nil {
 			log.Fatal(err)
