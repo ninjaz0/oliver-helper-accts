@@ -380,7 +380,7 @@ export class NoticeQueue {
     const list = [];
     if (coreError) list.push({ id: 'core_error', priority: 3, tone: 'danger', icon: 'alert-circle', text: coreError });
     for (let n of (view && view.notices) || []) {
-      if (opts.exclude && !n.stepper && opts.exclude.has(n.text)) continue;
+      if (opts.exclude && !n.stepper && (opts.exclude.has('id:' + n.id) || opts.exclude.has(n.text))) continue;
       if (opts.readOnly && n.action && !READONLY_SAFE_ACTIONS.has(n.action)) n = { ...n, action: '', actionLabel: '' };
       if (n.stepper && n.stepper.done) {
         if (!this.doneSince) {
@@ -683,6 +683,10 @@ export const isReadOnly = (view) => !!lifecycleOf(view).readOnly;
 /** Texts shown by renderLifecycle(), so the notice slot next to it does not repeat them. */
 export function lifecycleTexts(lc) {
   const s = new Set();
+  // Stable notice ids (contract §1); texts stay as a fallback for older backends.
+  if ((lc.conflicts || []).length) s.add('id:lifecycle_conflict');
+  if (lc.pendingReturn) s.add('id:lifecycle_pending_return');
+  if (lc.readOnly) s.add('id:lifecycle_readonly');
   for (const c of lc.conflicts || []) if (c && c.text) s.add(c.text);
   if (lc.pendingReturn && lc.pendingReturn.text) s.add(lc.pendingReturn.text);
   if (lc.readOnly && lc.readOnlyText) s.add(lc.readOnlyText);
