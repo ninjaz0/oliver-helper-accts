@@ -88,6 +88,7 @@ func New(st *store.Store, oa *oauth.Client, h *hub.Hub, cfg Config) *Coordinator
 	if cfg.QuotaStaleAfter <= 0 {
 		cfg.QuotaStaleAfter = def.QuotaStaleAfter
 	}
+	st.SetLeaseOfflineTimeout(int64(cfg.LeaseOfflineTimeout.Seconds()))
 	return &Coordinator{
 		store:       st,
 		oauth:       oa,
@@ -340,8 +341,19 @@ func (c *Coordinator) broadcastModeATokens(acc store.Account, bundle vault.Token
 // sendTokens revalidates the exact grant after loading credentials. Never
 // substitute a replacement grant or replay an acknowledged lease backup.
 func (c *Coordinator) sendTokens(g store.Grant, acc store.Account, bundle vault.TokenBundle) bool {
+	session := c.hub.Current(g.DeviceID)
+	d, err := c.store.DispatchState(g.DeviceID)
+	if err != nil || !d.Enabled || !session.Activated || session.Protocol < d.Protocol || d.Excluded == acc.ID {
+		return false
+	}
 	cur, valid, err := c.store.CheckActiveGrantValid(g.DeviceID)
 	if err != nil || !valid || cur.ID != g.ID || cur.AccountID != acc.ID || cur.Status != store.GrantStatusActive {
+		return false
+	}
+	if session.Protocol >= 2 && (session.GrantID != cur.ID || session.Seq != cur.DeviceSeq) {
+		// A changed grant requires a fresh verify/activate, even on a live stream.
+		c.hub.SendTo(g.DeviceID, session.ID, hub.ServerMessage{Type: "grants_updated", DeviceSeq: cur.DeviceSeq})
+		c.hub.Deactivate(g.DeviceID, session.ID)
 		return false
 	}
 	if cur.Kind == store.GrantLease {
@@ -349,26 +361,18 @@ func (c *Coordinator) sendTokens(g store.Grant, acc store.Account, bundle vault.
 			return false
 		}
 		if cur.LastAckGeneration > 0 {
-			return c.hub.Send(g.DeviceID, hub.BuildGrantState(*cur, acc, false))
-		}
-		if !c.hub.IsOnline(g.DeviceID) {
-			return false
-		}
-		// Persist dispatch timestamp BEFORE queueing the real RT on the wire so a lost ACK
-		// can never misclassify a potentially-delivered lease as undelivered.
-		if err := c.store.RecordGrantPush(g.ID); err != nil {
-			return false
+			if _, _, err := c.store.CheckDelivery(g.DeviceID, g.ID, cur.DeviceSeq, acc.Generation, true, false); err != nil {
+				return false
+			}
+			return c.hub.SendTo(g.DeviceID, session.ID, hub.BuildGrantState(*cur, acc, false))
 		}
 	} else if acc.Mode != store.ModeShared || acc.RefreshOwner != store.RefreshOwnerServer {
 		return false
 	}
-	if !c.hub.Send(g.DeviceID, hub.BuildTokenPush(*cur, acc, bundle)) {
+	if err := c.store.PreparePush(g.DeviceID, g.ID, cur.DeviceSeq, acc.Generation); err != nil {
 		return false
 	}
-	if cur.Kind != store.GrantLease {
-		_ = c.store.RecordGrantPush(g.ID)
-	}
-	return true
+	return c.hub.SendTo(g.DeviceID, session.ID, hub.BuildTokenPush(*cur, acc, bundle))
 }
 
 // IssueGrant issues a custom-duration grant; see IssueGrantTerm.

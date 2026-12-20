@@ -54,6 +54,10 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /agent/v1/lease/return/confirm", wrap(s.handleAgentLeaseReturnHTTP))
 	mux.HandleFunc("POST /agent/v1/cert/renew", wrap(s.handleAgentCertRenew))
 	mux.HandleFunc("GET /agent/v1/stream", wrap(s.handleAgentStream))
+	mux.HandleFunc("GET /agent/v2/stream", wrap(s.handleAgentStream))
+	mux.HandleFunc("GET /agent/v1/grants", wrap(s.handleAgentState))
+	mux.HandleFunc("GET /agent/v1/lease/return/receipt", wrap(s.handleReceipt))
+	mux.HandleFunc("POST /agent/v1/stop", wrap(s.handleStop))
 	mux.HandleFunc("POST /agent/v1/swap-request", wrap(s.handleAgentSwapRequest))
 }
 
@@ -193,6 +197,7 @@ func (s *Server) handleAgentCertRenew(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	newFP := certFingerprint(cert)
+	defer s.lockDevice(dev.ID)()
 	s.streamMu.Lock()
 	err = s.store.RenewDeviceCert(dev.ID, dev.CertFingerprint, newFP)
 	if err == nil {
@@ -239,7 +244,6 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	_ = s.store.TouchDeviceHeartbeat(dev.ID, nil)
 	g, valid, err := s.store.CheckActiveGrantValid(dev.ID)
 	if err != nil {
 		writeStoreErr(w, err)
@@ -292,6 +296,7 @@ func (s *Server) handleAgentGrantSwitch(w http.ResponseWriter, r *http.Request) 
 	}
 	var body struct {
 		GrantID *string `json:"grantId"`
+		Reason  string  `json:"reason"`
 	}
 	dec := json.NewDecoder(io.LimitReader(r.Body, 4096))
 	dec.DisallowUnknownFields()
@@ -303,7 +308,21 @@ func (s *Server) handleAgentGrantSwitch(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "请求体包含多余数据")
 		return
 	}
-	activated, _, err := s.store.SwitchActiveGrant(dev.ID, *body.GrantID)
+	defer s.lockDevice(dev.ID)()
+	if !validReason(body.Reason) || body.Reason == "stop" && *body.GrantID != "" {
+		writeStoreErr(w, store.ErrInvalid)
+		return
+	}
+	if d, err := s.store.DispatchState(dev.ID); err != nil || *body.GrantID != "" && (d.Protocol >= 2 || !d.Enabled) {
+		writeStoreErr(w, store.ErrForbidden)
+		return
+	}
+	activated, _, err := s.store.SwitchActiveGrant(dev.ID, *body.GrantID, body.Reason)
+	if err == nil && body.Reason == "stop" {
+		s.hub.Stop(dev.ID)
+	} else if err == nil && activated == nil {
+		s.hub.Retire(dev.ID, s.hub.Current(dev.ID))
+	}
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -339,7 +358,7 @@ func agentBundle(msg hub.AgentMessage) (vault.TokenBundle, oauth.UserInfo, int64
 
 func (s *Server) stageReturn(dev store.Device, msg hub.AgentMessage) (int64, error) {
 	b, ui, exp := agentBundle(msg)
-	return s.store.StageLeaseReturnUpload(msg.GrantID, msg.AccountID, dev.ID, msg.Generation, b, ui.ChatGPTAccountID, ui.ChatGPTUserID, exp)
+	return s.store.StageLeaseReturnUpload(msg.GrantID, msg.AccountID, dev.ID, msg.Generation, b, ui.ChatGPTAccountID, ui.ChatGPTUserID, exp, msg.Reason)
 }
 
 func hasBundle(msg hub.AgentMessage) bool {
@@ -359,6 +378,14 @@ func (s *Server) handleAgentLeaseReturnHTTP(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	msg := body.AgentMessage
+	if !validReason(msg.Reason) {
+		writeStoreErr(w, store.ErrInvalid)
+		return
+	}
+	defer s.lockDevice(dev.ID)()
+	if msg.Reason == "stop" {
+		defer s.syncStop(dev.ID)
+	}
 	if msg.GrantID == "" || msg.AccountID == "" {
 		writeErr(w, http.StatusBadRequest, "必须提供 grantId 和 accountId")
 		return
@@ -372,7 +399,8 @@ func (s *Server) handleAgentLeaseReturnHTTP(w http.ResponseWriter, r *http.Reque
 		// Idempotent phase-2 confirm: if this exact lease already completed on the server
 		// (e.g. previous HTTP response was lost on the wire), return 200 OK instead of 409.
 		if r.URL.Path == "/agent/v1/lease/return/confirm" && body.Wiped != nil && *body.Wiped {
-			if closed, cerr := s.store.IsGrantClosedForDevice(msg.GrantID, msg.AccountID, dev.ID); cerr == nil && closed {
+			receipt, rerr := s.store.LeaseReturnReceipt(dev.ID, msg.GrantID, msg.Generation)
+			if closed, cerr := s.store.IsGrantClosedForDevice(msg.GrantID, msg.AccountID, dev.ID); cerr == nil && closed && rerr == nil && receipt.Status == "returned" && msg.Generation == receipt.FinalGeneration {
 				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "returned"})
 				return
 			}
@@ -391,12 +419,16 @@ func (s *Server) handleAgentLeaseReturnHTTP(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "generation": gen})
 		return
 	case g.Kind == store.GrantShare:
-		_, _, err = s.store.ReleaseGrant(g.ID, dev.TenantID, false, store.DeviceOwner(dev.ID))
+		if msg.Reason == "stop" {
+			_, _, err = s.store.SwitchActiveGrant(dev.ID, "", "stop")
+		} else {
+			_, _, err = s.store.ReleaseGrant(g.ID, dev.TenantID, false, store.DeviceOwner(dev.ID))
+		}
 		if r.URL.Path == "/agent/v1/lease/return" {
 			status = store.GrantStatusRevoked
 		}
 	case r.URL.Path == "/agent/v1/lease/return/confirm":
-		err = s.store.ConfirmLeaseReturnWipe(g.ID, g.AccountID, dev.ID, msg.Generation, body.Wiped != nil && *body.Wiped)
+		err = s.store.ConfirmLeaseReturnWipe(g.ID, g.AccountID, dev.ID, msg.Generation, body.Wiped != nil && *body.Wiped, msg.Reason)
 	case body.Wiped != nil && !*body.Wiped:
 		err = store.ErrConflict
 	default:
@@ -406,15 +438,19 @@ func (s *Server) handleAgentLeaseReturnHTTP(w http.ResponseWriter, r *http.Reque
 			b, _, atExp := agentBundle(msg)
 			bundle, exp = &b, atExp
 		}
-		err = s.store.CompleteLeaseReturn(g.ID, g.AccountID, dev.ID, msg.Generation, bundle, exp)
+		err = s.store.CompleteLeaseReturn(g.ID, g.AccountID, dev.ID, msg.Generation, bundle, exp, msg.Reason)
 	}
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": status})
-	if g.Kind == store.GrantLease {
-		s.afterLeaseReturn(dev.ID, g.AccountID)
+	if msg.Reason != "stop" {
+		if g.Kind == store.GrantLease {
+			s.afterLeaseReturn(dev.ID, g.AccountID)
+		} else {
+			s.hub.Retire(dev.ID, s.hub.Current(dev.ID))
+		}
 	}
 }
 
@@ -432,43 +468,28 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
-	// Coordinate registration with certificate replacement and CloseAll.
-	s.streamMu.Lock()
-	if s.closing {
-		s.streamMu.Unlock()
-		_ = conn.Close(hub.CloseCodeServerClosing, "server shutting down")
-		return
-	}
-	var cur store.Device
-	if dev.TokenHash != "" {
-		cur, err = s.store.LookupActiveDeviceByTokenHash(dev.TokenHash)
-	} else {
-		cur, err = s.store.LookupActiveDeviceByCert(dev.CertFingerprint)
-	}
-	if err != nil || cur.ID != dev.ID {
-		s.streamMu.Unlock()
-		_ = conn.Close(websocket.StatusTryAgainLater, "device unavailable")
-		return
+	protocol := 1
+	if r.URL.Path == "/agent/v2/stream" {
+		protocol = 2
 	}
 	sendCh := make(chan hub.ServerMessage, 32)
 	closeCh := make(chan hub.CloseDirective, 1)
+	connID, err := s.registerStream(dev, protocol, sendCh, closeCh, cancel)
+	if err != nil {
+		_ = conn.Close(websocket.StatusTryAgainLater, "device unavailable")
+		return
+	}
+	defer s.hub.Unregister(dev.ID, connID)
 	writeDone := make(chan struct{})
-	registered := make(chan struct{})
 	go func() {
 		defer close(writeDone)
 		defer cancel()
-		<-registered
-		s.writeAgentStream(ctx, conn, dev, certNotAfter, sendCh, closeCh)
+		s.writeAgentStream(ctx, conn, dev, connID, certNotAfter, sendCh, closeCh)
 	}()
-	connID := s.hub.RegisterManaged(dev.ID, sendCh, closeCh, cancel)
-	defer s.hub.Unregister(dev.ID, connID)
-	s.streamMu.Unlock()
-	close(registered)
-	_ = s.store.TouchDeviceHeartbeat(dev.ID, nil)
-	if !s.autoGrantDevice(ctx, dev.ID) {
+	if protocol == 1 && !s.autoGrantDevice(ctx, dev.ID) {
 		s.coord.PushCurrentStateToDevice(dev.ID)
 	}
-
+	stream := agentStream{id: connID, protocol: protocol}
 	defer func() {
 		cancel()
 		<-writeDone
@@ -478,7 +499,14 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 		if err := wsjson.Read(ctx, conn, &msg); err != nil {
 			return
 		}
-		if reply := s.handleAgentMessage(ctx, dev, msg); reply != nil {
+		if !certNotAfter.IsZero() && !s.store.Now().Before(certNotAfter) {
+			return
+		}
+		reply, ok := s.processFrame(ctx, dev, &stream, msg)
+		if !ok {
+			return
+		}
+		if reply != nil {
 			// Acknowledgements are bound to the requesting connection. Apply
 			// backpressure instead of dropping them when its queue is full.
 			select {
@@ -493,18 +521,25 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 func writeAgentFrame(ctx context.Context, conn *websocket.Conn, msg hub.ServerMessage, timeout time.Duration) error {
 	wctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if msg.Type == "upload_ack" || msg.Type == "return_uploaded" {
+	if msg.Decision != "" {
+		return wsjson.Write(wctx, conn, map[string]any{
+			"type": msg.Type, "reqId": msg.ReqID, "decision": msg.Decision, "deviceId": msg.DeviceID, "tenantId": msg.TenantID,
+			"grantId": msg.GrantID, "accountId": msg.AccountID, "mode": msg.Mode, "deviceSeq": msg.DeviceSeq, "generation": msg.Generation,
+			"serverTime": msg.ServerTime, "endsAt": msg.EndsAt, "connId": msg.ConnID,
+		})
+	}
+	if msg.Type == "upload_ack" || msg.Type == "return_uploaded" || msg.Type == "return_confirmed" {
 		// ServerMessage omits false/zero values. ACKs must explicitly convey
 		// failure and echo the request identifiers even on malformed uploads.
 		return wsjson.Write(wctx, conn, map[string]any{
-			"type": msg.Type, "ok": msg.OK, "grantId": msg.GrantID, "accountId": msg.AccountID,
+			"type": msg.Type, "reqId": msg.ReqID, "ok": msg.OK, "grantId": msg.GrantID, "accountId": msg.AccountID,
 			"generation": msg.Generation, "error": msg.Error,
 		})
 	}
 	return wsjson.Write(wctx, conn, msg)
 }
 
-func (s *Server) writeAgentStream(ctx context.Context, conn *websocket.Conn, dev store.Device, certNotAfter time.Time, sendCh <-chan hub.ServerMessage, closeCh <-chan hub.CloseDirective) {
+func (s *Server) writeAgentStream(ctx context.Context, conn *websocket.Conn, dev store.Device, connID uint64, certNotAfter time.Time, sendCh <-chan hub.ServerMessage, closeCh <-chan hub.CloseDirective) {
 	welcome := hub.ServerMessage{Type: "welcome", ServerTime: store.FormatTime(s.store.Now().Unix()), DeviceID: dev.ID, TenantID: dev.TenantID}
 	if writeAgentFrame(ctx, conn, welcome, 10*time.Second) != nil {
 		return
@@ -532,17 +567,23 @@ func (s *Server) writeAgentStream(ctx context.Context, conn *websocket.Conn, dev
 			closeStream(dir)
 			return
 		case msg := <-sendCh:
-			if msg.Type == "token_push" {
+			session := s.hub.Current(dev.ID)
+			if session.ID != connID || session.Stopped && msg.Decision == "active" {
+				continue
+			}
+			if msg.Type == "token_push" || msg.Type == "grant_state" {
 				if !certNotAfter.IsZero() && !s.store.Now().Before(certNotAfter) {
 					_ = conn.Close(hub.CloseCodeCertExpired, "certificate expired")
 					return
 				}
-				g, valid, err := s.store.CheckActiveGrantValid(dev.ID)
-				if err != nil || !valid || g.ID != msg.GrantID || g.Status != store.GrantStatusActive ||
-					(msg.DeviceSeq > 0 && msg.DeviceSeq < g.DeviceSeq) ||
-					(g.Kind == store.GrantLease && g.LastAckGeneration > 0) {
+				if !session.Activated || session.Protocol == 2 && (session.GrantID != msg.GrantID || session.Seq != msg.DeviceSeq) {
 					continue
 				}
+				seq, ends, err := s.store.CheckDelivery(dev.ID, msg.GrantID, msg.DeviceSeq, msg.Generation, msg.Type == "grant_state", session.Protocol == 1)
+				if err != nil || s.hub.Current(dev.ID) != session {
+					continue
+				}
+				msg.DeviceSeq, msg.EndsAt = seq, store.FormatTime(ends)
 			}
 			if writeAgentFrame(ctx, conn, msg, 10*time.Second) != nil {
 				return
@@ -577,7 +618,9 @@ func (s *Server) writeAgentStream(ctx context.Context, conn *websocket.Conn, dev
 func (s *Server) handleAgentMessage(ctx context.Context, dev store.Device, msg hub.AgentMessage) *hub.ServerMessage {
 	switch msg.Type {
 	case "heartbeat":
-		_ = s.store.TouchDeviceHeartbeat(dev.ID, msg.AppInfo)
+		if _, err := s.store.CheckContact(dev.ID, store.Contact{Type: "legacy_heartbeat", GrantID: msg.GrantID, AccountID: msg.AccountID, Mode: msg.Mode, Generation: msg.Generation, AppInfo: msg.AppInfo}); err != nil {
+			return nil
+		}
 		active, valid, err := s.store.CheckActiveGrantValid(dev.ID)
 		if err != nil {
 			return nil
@@ -637,12 +680,12 @@ func (s *Server) handleAgentMessage(ctx context.Context, dev store.Device, msg h
 		if err := s.coord.PullRefreshModeA(ctx, dev.ID); err != nil {
 			log.Printf("agent %s pull failed: %s", dev.ID, oauth.SanitizeError(err))
 		}
-	case "rt_upload", "return_upload":
+	case "rt_upload", "sync_upload", "return_upload":
 		reply := &hub.ServerMessage{Type: "upload_ack", GrantID: msg.GrantID, AccountID: msg.AccountID, Generation: msg.Generation}
 		var err error
-		if msg.Type == "rt_upload" {
+		if msg.Type != "return_upload" {
 			b, ui, exp := agentBundle(msg)
-			_, err = s.store.AcceptLeaseTokenUpload(msg.GrantID, msg.AccountID, dev.ID, msg.Generation, b, ui.ChatGPTAccountID, ui.ChatGPTUserID, exp)
+			_, err = s.store.AcceptLeaseTokenUpload(msg.GrantID, msg.AccountID, dev.ID, msg.Generation, b, ui.ChatGPTAccountID, ui.ChatGPTUserID, exp, msg.Reason)
 		} else {
 			reply.Type = "return_uploaded"
 			var gen int64
@@ -651,25 +694,19 @@ func (s *Server) handleAgentMessage(ctx context.Context, dev store.Device, msg h
 				reply.Generation = gen
 			}
 		}
+		reply.ReqID = msg.ReqID
 		reply.OK = err == nil
+		if msg.Reason == "stop" {
+			s.syncStop(dev.ID)
+		}
 		if err != nil {
 			_, reply.Error = storeErrorResponse(err)
 		}
 		return reply
 	case "return_ack":
-		generation := msg.Generation
-		if hasBundle(msg) {
-			var err error
-			generation, err = s.stageReturn(dev, msg)
-			if err != nil {
-				log.Printf("agent %s final upload failed: %s", dev.ID, oauth.SanitizeError(err))
-				return nil
-			}
-		}
-		if err := s.store.ConfirmLeaseReturnWipe(msg.GrantID, msg.AccountID, dev.ID, generation, msg.Wiped); err != nil {
-			log.Printf("agent %s return_ack failed: %s", dev.ID, oauth.SanitizeError(err))
-		} else {
-			s.afterLeaseReturn(dev.ID, msg.AccountID)
+		reply := s.confirmReturn(dev, msg)
+		if msg.ReqID != "" {
+			return reply
 		}
 	case "wipe_ack":
 		log.Printf("agent %s wiped grant (restoredBackup=%t)", dev.ID, msg.RestoredBackup)

@@ -51,6 +51,9 @@ func effectivePoolExpiryTx(q queryRower, tenantID, accountID string, now int64) 
 
 // GrantTerm describes how long a new grant lasts.
 type GrantTerm struct {
+	// DispatchAllowed rechecks scheduler authorization after potentially slow
+	// upstream rotation, inside the grant transaction. Must not access SQLite.
+	DispatchAllowed func(DispatchState) bool
 	// Minutes is the custom duration (1..43200), ignored when FollowPoolExpiry is set.
 	Minutes int
 	// FollowPoolExpiry ends the grant together with the tenant's covering pools.
@@ -58,6 +61,20 @@ type GrantTerm struct {
 	// ForceDirect creates a standalone grant (via_pool=0) even if the account
 	// also appears in a tenant pool (used by single-account access mode).
 	ForceDirect bool
+}
+
+func (t GrantTerm) checkDispatch(tx *sql.Tx, id string) error {
+	if t.DispatchAllowed == nil {
+		return nil
+	}
+	d, err := dispatchState(tx, id)
+	if err != nil {
+		return err
+	}
+	if !t.DispatchAllowed(d) {
+		return ErrForbidden
+	}
+	return nil
 }
 
 func (t GrantTerm) validate() error {
@@ -176,7 +193,7 @@ func reconcilePoolGrantsTx(tx *sql.Tx, tenantID, accountID string, now int64) ([
 		if _, err := tx.Exec(`UPDATE grants SET ends_at=? WHERE id=?`, endsAt, g.ID); err != nil {
 			return nil, err
 		}
-		if _, err := tx.Exec(`UPDATE devices SET grant_seq = grant_seq + 1 WHERE id=?`, g.DeviceID); err != nil {
+		if err := bumpDevice(tx, g.DeviceID); err != nil {
 			return nil, err
 		}
 		if !seen[g.DeviceID] {

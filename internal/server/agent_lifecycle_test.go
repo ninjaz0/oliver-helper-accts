@@ -1,0 +1,320 @@
+package server
+
+import (
+	"context"
+	"crypto/x509"
+	"encoding/pem"
+	"fmt"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+)
+
+type lifecycleClient struct {
+	*testing.T
+	ctx  context.Context
+	conn *websocket.Conn
+}
+
+func dialV2(t *testing.T, f *gatewayFixture) *lifecycleClient {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	t.Cleanup(cancel)
+	conn, _, err := websocket.Dial(ctx, f.agent.URL+"/agent/v2/stream", &websocket.DialOptions{HTTPClient: f.client})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.CloseNow() })
+	c := &lifecycleClient{t, ctx, conn}
+	c.read("welcome")
+	if f.hub.IsOnline(f.device.ID) {
+		t.Fatal("v2 registered online before verify")
+	}
+	return c
+}
+
+func (c *lifecycleClient) read(kind string) map[string]any {
+	c.Helper()
+	var m map[string]any
+	if err := wsjson.Read(c.ctx, c.conn, &m); err != nil || m["type"] != kind {
+		c.Fatalf("want %s, got %v err=%v", kind, m["type"], err)
+	}
+	return m
+}
+
+func (c *lifecycleClient) request(msg hub.AgentMessage, want string) map[string]any {
+	c.Helper()
+	msg.ReqID = store.NewID("r")
+	if err := wsjson.Write(c.ctx, c.conn, msg); err != nil {
+		c.Fatal(err)
+	}
+	r := c.read(want)
+	if r["reqId"] != msg.ReqID {
+		c.Fatal("wrong request id")
+	}
+	if r["decision"] != nil {
+		for _, key := range []string{"deviceId", "tenantId", "grantId", "accountId", "mode", "deviceSeq", "generation", "serverTime", "endsAt"} {
+			if _, ok := r[key]; !ok {
+				c.Fatalf("missing %s", key)
+			}
+		}
+	}
+	return r
+}
+
+func activation(result map[string]any) hub.AgentMessage {
+	return hub.AgentMessage{Type: "activate", GrantID: result["grantId"].(string), Mode: result["mode"].(string), DeviceSeq: int64(result["deviceSeq"].(float64)), Generation: int64(result["generation"].(float64))}
+}
+
+func TestV2PermanentShareAndRevocation(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	a := addShareAccount(t, f.store, "permanent")
+	pool, err := f.store.CreatePool("permanent", "", []string{a}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = f.store.UpdateTenant(f.device.TenantID, store.TenantInput{Name: "Gateway", Status: "active", MaxDevices: 3, PoolIDs: []string{pool}}, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	g, _, err := f.store.CreateShareGrantTerm(a, f.device.ID, f.device.TenantID, store.GrantTerm{FollowPoolExpiry: true}, "tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := dialV2(t, f)
+	r := c.request(hub.AgentMessage{Type: "verify", Intent: "resume", GrantID: g.ID}, "verify_result")
+	if r["decision"] != "active" || r["endsAt"] != "" || r["accountId"] != a || f.coord.PushCurrentStateToDevice(g.DeviceID) {
+		t.Fatal("verification granted dispatch or wrong metadata")
+	}
+	m := activation(r)
+	if ack := c.request(m, "activated"); ack["endsAt"] != "" || ack["connId"] == nil {
+		t.Fatal("bad activation")
+	}
+	if push := c.read("token_push"); push["grantId"] != g.ID {
+		t.Fatal("unexpected grant")
+	}
+	m.Type = "heartbeat"
+	if ack := c.request(m, "heartbeat_ack"); ack["decision"] != "active" || ack["endsAt"] != "" {
+		t.Fatal("invalid heartbeat")
+	}
+	if _, _, err = f.store.ReleaseGrant(g.ID, "", false, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	if ack := c.request(m, "heartbeat_ack"); ack["decision"] != "revoked" || f.hub.IsOnline(g.DeviceID) {
+		t.Fatal("revoked session still dispatchable")
+	}
+}
+
+func TestV2InteractiveAllocateStopAndReconnect(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	a := addShareAccount(t, f.store, "single")
+	if err := f.store.UpdateTenant(f.device.TenantID, store.TenantInput{Name: "Gateway", Status: "active", MaxDevices: 3, Mode: &store.TenantModeConfig{AccessMode: store.AccessSingle, SingleAccountID: a}}, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	c := dialV2(t, f)
+	verify := hub.AgentMessage{Type: "verify", Intent: "resume"}
+	if r := c.request(verify, "verify_result"); r["decision"] != "none" {
+		t.Fatal("cold start allocated")
+	}
+	c.request(hub.AgentMessage{Type: "allocate"}, "error")
+	f.coord.SyncTenantDevices(t.Context(), f.device.TenantID)
+	verify.Intent = "interactive"
+	if r := c.request(verify, "verify_result"); r["decision"] != "none" {
+		t.Fatal("verification allocated")
+	}
+	r := c.request(hub.AgentMessage{Type: "allocate"}, "verify_result")
+	if r["decision"] != "active" || r["accountId"] != a || f.hub.IsOnline(f.device.ID) {
+		t.Fatal("allocation activated session")
+	}
+	m := activation(r)
+	c.request(m, "activated")
+	c.read("token_push")
+	f.call(t, "/agent/v1/stop", map[string]any{}, 200)
+	if f.hub.IsOnline(f.device.ID) || f.coord.PushCurrentStateToDevice(f.device.ID) {
+		t.Fatal("still dispatching after stop")
+	}
+	c.request(verify, "error")
+	c = dialV2(t, f)
+	verify.Intent = "resume"
+	verify.GrantID = m.GrantID
+	if r = c.request(verify, "verify_result"); r["decision"] != "none" {
+		t.Fatal("stop was not durable")
+	}
+	c.request(m, "error")
+	verify.Intent = "interactive"
+	c.request(verify, "verify_result")
+	r = c.request(hub.AgentMessage{Type: "allocate", GrantID: m.GrantID}, "verify_result")
+	c.request(activation(r), "activated")
+	c.read("token_push")
+	if _, _, err := f.store.ReleaseGrant(m.GrantID, "", false, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	c.conn.CloseNow()
+	c = dialV2(t, f)
+	f.coord.SyncTenantDevices(t.Context(), f.device.TenantID)
+	if r = c.request(verify, "verify_result"); r["decision"] != "revoked" {
+		t.Fatal("stale grant")
+	}
+	if g, err := f.store.GetActiveGrantForDevice(f.device.ID); err != nil || g != nil {
+		t.Fatal("reconnect auto-dispatched")
+	}
+	if d, err := f.store.LookupActiveDeviceByCert(f.device.CertFingerprint); err != nil || d.ProtocolVersion != 2 {
+		t.Fatal("capability not persisted")
+	}
+}
+
+func TestV2LeaseSyncAndReturnReceipt(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	g, a := f.lease(t)
+	c := dialV2(t, f)
+	v := hub.AgentMessage{Type: "verify", Intent: "resume", GrantID: g.ID, Generation: a.Generation + 1}
+	r := c.request(v, "verify_result")
+	c.request(activation(r), "error")
+	upload := hub.AgentMessage{Type: "sync_upload", GrantID: g.ID, AccountID: a.ID, Generation: a.Generation + 1, AccessToken: makeTestJWT("test@example.test", time.Now().Add(time.Hour).Unix()), RefreshToken: "synced"}
+	if ack := c.request(upload, "upload_ack"); ack["ok"] != true {
+		t.Fatal("sync failed")
+	}
+	r = c.request(v, "verify_result")
+	if r["generation"] != float64(upload.Generation) {
+		t.Fatal("generation missing")
+	}
+	c.request(activation(r), "activated")
+	if state := c.read("grant_state"); state["refreshToken"] != nil {
+		t.Fatal("replayed acknowledged credentials")
+	}
+	c = dialV2(t, f)
+	upload.Type = "return_upload"
+	upload.Reason = "stop"
+	if ack := c.request(upload, "return_uploaded"); ack["ok"] != true {
+		t.Fatal("upload failed")
+	}
+	path := "/agent/v1/lease/return/receipt?grantId=" + g.ID
+	if rec := f.call(t, path, nil, 200); rec["status"] != "returning" || rec["closedAt"] != "" {
+		t.Fatal(rec)
+	}
+	confirm := hub.AgentMessage{Type: "return_ack", GrantID: g.ID, AccountID: a.ID, Generation: upload.Generation, Wiped: true, Reason: "stop"}
+	if ack := c.request(confirm, "return_confirmed"); ack["ok"] != true {
+		t.Fatal("confirmation failed")
+	}
+	f.call(t, "/agent/v1/lease/return/confirm", confirm, 200)
+	if rec := f.call(t, path, nil, 200); rec["status"] != "returned" || rec["closedAt"] == "" || rec["finalGeneration"] != float64(upload.Generation) {
+		t.Fatal(rec)
+	}
+	if rec := f.call(t, path+fmt.Sprintf("&generation=%d", a.Generation), nil, 200); rec["status"] != "unknown" {
+		t.Fatal(rec)
+	}
+	if d, err := f.store.DispatchState(g.DeviceID); err != nil || d.Enabled {
+		t.Fatal("stop ignored")
+	}
+}
+
+func TestReadOnlyAndRenewDoNotExtendLease(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	var offset atomic.Int64
+	base := time.Now()
+	f.store.SetClock(func() time.Time { return base.Add(time.Duration(offset.Load()) * time.Second) })
+	g, a := f.lease(t)
+	if err := f.store.RecordGrantPush(g.ID); err != nil {
+		t.Fatal(err)
+	}
+	offset.Store(100)
+	f.call(t, "/agent/v1/state", nil, 200)
+	f.call(t, "/agent/v1/grants", nil, 200)
+	next := makeClientCert(t)
+	f.call(t, "/agent/v1/cert/renew", map[string]string{"newCertPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: next.Certificate[0]}))}, 200)
+	cert, err := x509.ParseCertificate(next.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := f.store.LookupActiveDeviceByCert(certFingerprint(cert))
+	if err != nil || d.LastSeenAt != f.device.LastSeenAt {
+		t.Fatal("read/renew touched heartbeat")
+	}
+	f.client = f.clientFor(t, next)
+	offset.Store(7201)
+	// The fixture's certificate has a short life, so run expiry at the
+	// advanced time and read the committed receipt with a valid certificate.
+	if err = f.coord.ExpireGrants(); err != nil {
+		t.Fatal(err)
+	}
+	offset.Store(101)
+	rec := f.call(t, "/agent/v1/lease/return/receipt?grantId="+g.ID, nil, 200)
+	if rec["status"] != "lease_lost" || rec["closedAt"] == "" {
+		t.Fatal(rec)
+	}
+	f.call(t, "/agent/v1/lease/return/confirm", hub.AgentMessage{GrantID: g.ID, AccountID: a.ID, Generation: a.Generation, Wiped: true}, 409)
+}
+
+func TestV2LeaseDeliveryAndExpiry(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	var offset atomic.Int64
+	base := time.Now()
+	f.store.SetClock(func() time.Time { return base.Add(time.Duration(offset.Load()) * time.Second) })
+	g, a := f.lease(t)
+	c := dialV2(t, f)
+	r := c.request(hub.AgentMessage{Type: "verify", Intent: "resume", GrantID: g.ID, Generation: a.Generation}, "verify_result")
+	if r["decision"] != "active" || r["endsAt"] != store.FormatTime(g.EndsAt) {
+		t.Fatal("unexpected lease verdict")
+	}
+	if cur, err := f.store.GetActiveGrantForDevice(g.DeviceID); err != nil || cur.LastPushAt != 0 {
+		t.Fatal("verify attempted delivery")
+	}
+	m := activation(r)
+	c.request(m, "activated")
+	if c.read("token_push")["grantId"] != g.ID {
+		t.Fatal("wrong grant")
+	}
+	if cur, err := f.store.GetActiveGrantForDevice(g.DeviceID); err != nil || cur.LastPushAt == 0 || cur.LastAckGeneration != 0 {
+		t.Fatal("lost delivery evidence")
+	}
+	offset.Store(600)
+	m.Type = "heartbeat"
+	if ack := c.request(m, "heartbeat_ack"); ack["decision"] != "returning" || f.hub.IsOnline(g.DeviceID) {
+		t.Fatal("expired lease still active")
+	}
+}
+
+func TestV2RechecksGrantAtActivation(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	g, a := f.lease(t)
+	c := dialV2(t, f)
+	r := c.request(hub.AgentMessage{Type: "verify", Intent: "resume", GrantID: g.ID, Generation: a.Generation}, "verify_result")
+	if _, _, err := f.store.ReleaseGrant(g.ID, "", true, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	if out := c.request(activation(r), "verify_result"); out["decision"] != "revoked" || f.hub.IsOnline(g.DeviceID) {
+		t.Fatal("revoked grant activated")
+	}
+	rec := f.call(t, "/agent/v1/lease/return/receipt?grantId="+g.ID, nil, 200)
+	if rec["status"] != "revoked" {
+		t.Fatal(rec)
+	}
+}
+
+func TestHTTPReturnReasons(t *testing.T) {
+	for _, reason := range []string{"stop", "user_return"} {
+		t.Run(reason, func(t *testing.T) {
+			f := newGatewayFixture(t, nil)
+			g, a := f.lease(t)
+			path := "/agent/v1/lease/return"
+			upload := hub.AgentMessage{GrantID: g.ID, AccountID: a.ID, Generation: a.Generation + 1, AccessToken: makeTestJWT("test@example.test", time.Now().Add(time.Hour).Unix()), RefreshToken: "uploaded", Reason: reason}
+			r := f.call(t, path+"/upload", upload, 200)
+			if d, err := f.store.DispatchState(g.DeviceID); err != nil || d.Enabled != (reason == "user_return") {
+				t.Fatal("phase one dispatch state")
+			}
+			// Losing the optional reason on a retry must not undo a prior stop.
+			confirm := hub.AgentMessage{GrantID: g.ID, AccountID: a.ID, Generation: int64(r["generation"].(float64)), Wiped: true}
+			f.call(t, path+"/confirm", confirm, 200)
+			f.call(t, path+"/confirm", confirm, 200)
+			if d, err := f.store.DispatchState(g.DeviceID); err != nil || d.Enabled != (reason == "user_return") || d.Excluded != a.ID {
+				t.Fatal("phase two dispatch state")
+			}
+			confirm.Generation--
+			f.call(t, path+"/confirm", confirm, 409)
+		})
+	}
+}

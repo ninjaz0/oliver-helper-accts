@@ -12,6 +12,7 @@ import (
 )
 
 type leaseState struct {
+	status                                          string
 	tenantID, label, deviceName                     string
 	accountID, userID, fingerprint                  string
 	generation, lastAck, lastPush, uploaded, endsAt int64
@@ -19,14 +20,14 @@ type leaseState struct {
 
 func loadLease(tx *sql.Tx, grantID, accountID, deviceID string) (leaseState, error) {
 	var l leaseState
-	err := tx.QueryRow(`SELECT g.tenant_id, a.label, d.name, a.chatgpt_account_id, a.chatgpt_user_id,
+	err := tx.QueryRow(`SELECT g.status,g.tenant_id, a.label, d.name, a.chatgpt_account_id, a.chatgpt_user_id,
 		a.rt_fingerprint, a.generation, g.last_ack_generation, g.last_push_at, g.return_uploaded_gen, g.ends_at
 		FROM grants g JOIN accounts a ON a.id=g.account_id JOIN devices d ON d.id=g.device_id
 		WHERE g.id=? AND g.account_id=? AND g.device_id=? AND g.kind='lease'
 		AND g.status IN ('active','returning') AND a.mode='leased' AND a.refresh_owner=?
 		AND d.status='active' AND d.tenant_id=g.tenant_id`,
 		grantID, accountID, deviceID, DeviceOwner(deviceID)).Scan(
-		&l.tenantID, &l.label, &l.deviceName, &l.accountID, &l.userID, &l.fingerprint, &l.generation, &l.lastAck, &l.lastPush, &l.uploaded, &l.endsAt)
+		&l.status, &l.tenantID, &l.label, &l.deviceName, &l.accountID, &l.userID, &l.fingerprint, &l.generation, &l.lastAck, &l.lastPush, &l.uploaded, &l.endsAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return l, fmt.Errorf("%w: 租约与账号、设备或当前刷新权不匹配", ErrForbidden)
 	}
@@ -93,32 +94,48 @@ func (l leaseState) checkIdentity(bundle vault.TokenBundle, incomingAccount, inc
 }
 
 // AcceptLeaseTokenUpload persists a device rotation without changing ownership.
-func (s *Store) AcceptLeaseTokenUpload(grantID, accountID, deviceID string, generation int64, bundle vault.TokenBundle, incomingAccID, incomingUserID string, atExpiresAt int64) (bool, error) {
-	_, changed, err := s.saveLeaseTokens(grantID, accountID, deviceID, generation, bundle, incomingAccID, incomingUserID, atExpiresAt, false)
+func (s *Store) AcceptLeaseTokenUpload(grantID, accountID, deviceID string, generation int64, bundle vault.TokenBundle, incomingAccID, incomingUserID string, atExpiresAt int64, reasons ...string) (bool, error) {
+	reason, err := returnReason(reasons)
+	if err != nil {
+		return false, err
+	}
+	_, changed, err := s.saveLeaseTokens(grantID, accountID, deviceID, generation, bundle, incomingAccID, incomingUserID, atExpiresAt, false, reason)
 	return changed, err
 }
 
 // StageLeaseReturnUpload durably saves the final bundle. The device retains
 // refresh ownership until a matching wipe acknowledgement is committed.
-func (s *Store) StageLeaseReturnUpload(grantID, accountID, deviceID string, generation int64, bundle vault.TokenBundle, incomingAccID, incomingUserID string, atExpiresAt int64) (int64, error) {
-	final, _, err := s.saveLeaseTokens(grantID, accountID, deviceID, generation, bundle, incomingAccID, incomingUserID, atExpiresAt, true)
+func (s *Store) StageLeaseReturnUpload(grantID, accountID, deviceID string, generation int64, bundle vault.TokenBundle, incomingAccID, incomingUserID string, atExpiresAt int64, reasons ...string) (int64, error) {
+	reason, err := returnReason(reasons)
+	if err != nil {
+		return 0, err
+	}
+	final, _, err := s.saveLeaseTokens(grantID, accountID, deviceID, generation, bundle, incomingAccID, incomingUserID, atExpiresAt, true, reason)
 	return final, err
 }
 
-func (s *Store) saveLeaseTokens(grantID, accountID, deviceID string, generation int64, bundle vault.TokenBundle, incomingAccID, incomingUserID string, atExpiresAt int64, returning bool) (int64, bool, error) {
+func (s *Store) saveLeaseTokens(grantID, accountID, deviceID string, generation int64, bundle vault.TokenBundle, incomingAccID, incomingUserID string, atExpiresAt int64, returning bool, reason string) (int64, bool, error) {
 	if !bundle.HasRefreshToken() || strings.TrimSpace(bundle.AccessToken) == "" || generation <= 0 {
 		return 0, false, fmt.Errorf("%w: 上传的凭据或代际不完整", ErrInvalid)
 	}
-	tx, err := s.db.Begin()
+	tx, now, err := s.beginContact(deviceID)
 	if err != nil {
 		return 0, false, err
 	}
 	defer tx.Rollback()
 	l, err := loadLease(tx, grantID, accountID, deviceID)
 	if err != nil {
-		return 0, false, err
+		return 0, false, rejectLeaseContact(tx, grantID, accountID, deviceID, reason, err)
 	}
 	if err := l.checkIdentity(bundle, incomingAccID, incomingUserID); err != nil {
+		return 0, false, err
+	}
+	if reason == "stop" {
+		if err = stopTx(tx, deviceID); err != nil {
+			return 0, false, err
+		}
+	}
+	if err = touchTx(tx, deviceID, now, nil); err != nil {
 		return 0, false, err
 	}
 	bundle.RefreshToken = strings.TrimSpace(bundle.RefreshToken)
@@ -160,7 +177,7 @@ func (s *Store) saveLeaseTokens(grantID, accountID, deviceID string, generation 
 	if err != nil {
 		return 0, false, err
 	}
-	now := s.now().Unix()
+
 	owner := DeviceOwner(deviceID)
 	if err := requireOne(tx.Exec(`UPDATE accounts SET enc_tokens=?, rt_fingerprint=?, generation=?, has_refresh_token=1,
 		at_expires_at=?, last_refresh_at=?, last_error='', updated_at=?
@@ -172,6 +189,11 @@ func (s *Store) saveLeaseTokens(grantID, accountID, deviceID string, generation 
 	var uploaded int64
 	if returning {
 		uploaded = generation
+		if l.status != GrantStatusReturning {
+			if err = bumpDevice(tx, deviceID); err != nil {
+				return 0, false, err
+			}
+		}
 	}
 	if err := requireOne(tx.Exec(`UPDATE grants SET last_ack_generation=MAX(last_ack_generation, ?),
 		status=CASE WHEN ?>0 THEN 'returning' ELSE status END, return_uploaded_gen=?
@@ -194,27 +216,31 @@ func (s *Store) saveLeaseTokens(grantID, accountID, deviceID string, generation 
 
 // ConfirmLeaseReturnWipe commits the ownership transfer only after the device
 // confirms cleanup of the very generation staged in phase one.
-func (s *Store) ConfirmLeaseReturnWipe(grantID, accountID, deviceID string, generation int64, wiped bool) error {
+func (s *Store) ConfirmLeaseReturnWipe(grantID, accountID, deviceID string, generation int64, wiped bool, reasons ...string) error {
+	reason, err := returnReason(reasons)
+	if err != nil {
+		return err
+	}
 	if !wiped {
 		return fmt.Errorf("%w: 设备尚未确认清理本地凭据", ErrConflict)
 	}
-	return s.finishLeaseReturn(grantID, accountID, deviceID, generation, false)
+	return s.finishLeaseReturn(grantID, accountID, deviceID, generation, false, reason)
 }
 
-func (s *Store) finishLeaseReturn(grantID, accountID, deviceID string, generation int64, undeliveredOnly bool) error {
-	tx, err := s.db.Begin()
+func (s *Store) finishLeaseReturn(grantID, accountID, deviceID string, generation int64, undeliveredOnly bool, reason string) error {
+	tx, now, err := s.beginContact(deviceID)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	l, err := loadLease(tx, grantID, accountID, deviceID)
 	if err != nil {
-		return err
+		return rejectLeaseContact(tx, grantID, accountID, deviceID, reason, err)
 	}
-	if (l.lastAck != 0 || l.lastPush != 0) && (undeliveredOnly || l.uploaded <= 0 || generation != l.uploaded || l.generation != l.uploaded) {
+	if undeliveredOnly && (l.lastAck != 0 || l.lastPush != 0) || !undeliveredOnly && (l.uploaded <= 0 || generation != l.uploaded || l.generation != l.uploaded) {
 		return fmt.Errorf("%w: 请先上传并确认最新一代租约凭据", ErrConflict)
 	}
-	now := s.now().Unix()
+
 	// A return triggered by the end time, a suspended tenant, or a lapsed pool
 	// entitlement is an expiry; anything else is a manual revocation.
 	var expired bool
@@ -226,10 +252,22 @@ func (s *Store) finishLeaseReturn(grantID, accountID, deviceID string, generatio
 	if expired {
 		status = GrantStatusExpired
 	}
-	if err := requireOne(tx.Exec(`UPDATE grants SET status=? WHERE id=? AND status IN ('active','returning')`, status, grantID)); err != nil {
+	if reason == "stop" {
+		if err = stopTx(tx, deviceID); err != nil {
+			return err
+		}
+	}
+	if err = touchTx(tx, deviceID, now, nil); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE devices SET grant_seq = grant_seq + 1 WHERE id=?`, deviceID); err != nil {
+	outcome, final := "returned", l.uploaded
+	if final == 0 {
+		outcome = status
+	}
+	if err := requireOne(tx.Exec(`UPDATE grants SET status=?,return_outcome=?,final_generation=?,closed_at=? WHERE id=? AND status IN ('active','returning')`, status, outcome, final, now, grantID)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE devices SET grant_seq = grant_seq + 1, device_seq=device_seq+1,excluded_account_id=? WHERE id=?`, accountID, deviceID); err != nil {
 		return err
 	}
 	owner := DeviceOwner(deviceID)
@@ -248,13 +286,75 @@ func (s *Store) finishLeaseReturn(grantID, accountID, deviceID string, generatio
 
 // CompleteLeaseReturn is the legacy single-request protocol. A nil bundle
 // is accepted only for a grant the device never acknowledged.
-func (s *Store) CompleteLeaseReturn(grantID, accountID, deviceID string, generation int64, bundle *vault.TokenBundle, atExpiresAt int64) error {
-	if bundle == nil {
-		return s.finishLeaseReturn(grantID, accountID, deviceID, generation, true)
-	}
-	final, err := s.StageLeaseReturnUpload(grantID, accountID, deviceID, generation, *bundle, "", "", atExpiresAt)
+func (s *Store) CompleteLeaseReturn(grantID, accountID, deviceID string, generation int64, bundle *vault.TokenBundle, atExpiresAt int64, reasons ...string) error {
+	reason, err := returnReason(reasons)
 	if err != nil {
 		return err
 	}
-	return s.ConfirmLeaseReturnWipe(grantID, accountID, deviceID, final, true)
+	if bundle == nil {
+		return s.finishLeaseReturn(grantID, accountID, deviceID, generation, true, reason)
+	}
+	final, err := s.StageLeaseReturnUpload(grantID, accountID, deviceID, generation, *bundle, "", "", atExpiresAt, reason)
+	if err != nil {
+		return err
+	}
+	return s.ConfirmLeaseReturnWipe(grantID, accountID, deviceID, final, true, reason)
+}
+
+func returnReason(reasons []string) (string, error) {
+	if len(reasons) == 0 || len(reasons) == 1 && (reasons[0] == "" || reasons[0] == "user_return") {
+		return "user_return", nil
+	}
+	if len(reasons) == 1 && reasons[0] == "stop" {
+		return "stop", nil
+	}
+	return "", ErrInvalid
+}
+
+type ReturnReceipt struct {
+	GrantID         string `json:"grantId"`
+	DeviceID        string `json:"deviceId"`
+	Status          string `json:"status"`
+	FinalGeneration int64  `json:"finalGeneration"`
+	ClosedAt        string `json:"closedAt"`
+}
+
+// LeaseReturnReceipt never infers a successful handoff from a closed grant.
+// In particular, pre-migration history lacks proof of the final generation.
+func (s *Store) LeaseReturnReceipt(id, gid string, generation int64) (ReturnReceipt, error) {
+	unknown := ReturnReceipt{GrantID: gid, DeviceID: id, Status: "unknown"}
+	r := unknown
+	var closed int64
+	err := s.db.QueryRow(`SELECT CASE WHEN status='returning' THEN status WHEN return_outcome<>'' THEN return_outcome ELSE 'unknown' END,
+ CASE WHEN status='returning' THEN return_uploaded_gen ELSE final_generation END,closed_at
+ FROM grants WHERE device_id=? AND id=? AND kind='lease'`, id, gid).Scan(&r.Status, &r.FinalGeneration, &closed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return unknown, nil
+	}
+	if err != nil {
+		return unknown, err
+	}
+	if generation > 0 && r.FinalGeneration != 0 && generation != r.FinalGeneration {
+		return unknown, nil
+	}
+	r.ClosedAt = FormatTime(closed)
+	return r, nil
+}
+
+// A device stopping just as its own lease times out must remain stopped.
+// Do not let a mismatched grant, or a replay against a newer grant, stop it.
+func rejectLeaseContact(tx *sql.Tx, gid, aid, id, reason string, cause error) error {
+	if reason == "stop" && errors.Is(cause, ErrForbidden) {
+		var lost bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM grants WHERE id=? AND account_id=? AND device_id=? AND return_outcome='lease_lost')
+ AND NOT EXISTS(SELECT 1 FROM grants WHERE device_id=? AND status IN ('active','returning'))`, gid, aid, id, id).Scan(&lost); err != nil {
+			return err
+		}
+		if lost {
+			if err := stopTx(tx, id); err != nil {
+				return err
+			}
+		}
+	}
+	return rejectContact(tx, cause)
 }

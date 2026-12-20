@@ -238,6 +238,10 @@ func (s *Store) retireDisallowedSingleGrantsTx(tx *sql.Tx, tenantID, oldSingle s
 	if err != nil {
 		return err
 	}
+	if _, err = tx.Exec(`UPDATE devices SET grant_seq=grant_seq+1,device_seq=device_seq+1
+ WHERE id IN (SELECT device_id FROM grants WHERE tenant_id=? AND account_id=? AND via_pool=0 AND status IN ('active','standby'))`, tenantID, oldSingle); err != nil {
+		return err
+	}
 	if covered {
 		_, err = tx.Exec(`UPDATE grants SET via_pool=1 WHERE tenant_id=? AND account_id=? AND via_pool=0 AND status IN ('active','standby')`,
 			tenantID, oldSingle)
@@ -333,7 +337,7 @@ func (s *Store) BindGrantToPoolExpiry(grantID string) (Grant, error) {
 	if _, err := tx.Exec(`UPDATE grants SET via_pool=1, follow_pool_expiry=1, ends_at=? WHERE id=?`, effExp, g.ID); err != nil {
 		return g, err
 	}
-	if err := tx.QueryRow(`UPDATE devices SET grant_seq = grant_seq + 1 WHERE id=? RETURNING grant_seq`, g.DeviceID).Scan(&g.DeviceSeq); err != nil {
+	if err := tx.QueryRow(`UPDATE devices SET grant_seq = grant_seq + 1, device_seq=device_seq+1 WHERE id=? RETURNING device_seq`, g.DeviceID).Scan(&g.DeviceSeq); err != nil {
 		return g, err
 	}
 	g.EndsAt, g.ViaPool, g.FollowPoolExpiry = effExp, true, true
@@ -542,8 +546,23 @@ func (s *Store) ListTenantDevicesOnAccount(tenantID, accountID string) ([]string
 // ExtendShareGrant pushes an open non-expired custom-duration share grant's end forward (auto-dispatch renewal).
 func (s *Store) ExtendShareGrant(grantID string, endsAt int64) error {
 	now := s.now().Unix()
-	_, err := s.db.Exec(`UPDATE grants SET ends_at=? WHERE id=? AND kind='share' AND status IN ('active','standby') AND follow_pool_expiry=0 AND ends_at>? AND ends_at<?`, endsAt, grantID, now, endsAt)
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var deviceID string
+	err = tx.QueryRow(`UPDATE grants SET ends_at=? WHERE id=? AND kind='share' AND status IN ('active','standby') AND follow_pool_expiry=0 AND ends_at>? AND ends_at<? RETURNING device_id`, endsAt, grantID, now, endsAt).Scan(&deviceID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err = bumpDevice(tx, deviceID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SetPoolShowActiveUsers toggles whether tenants see per-account concurrent users.

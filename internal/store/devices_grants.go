@@ -126,6 +126,8 @@ func (s *Store) RegisterDevice(code, name, osName, arch, hostname string, appInf
 		AppInfoJSON:     string(appRaw),
 		CertFingerprint: certFingerprint,
 		Status:          "active",
+		ProtocolVersion: 1,
+		DispatchEnabled: true,
 		LastSeenAt:      now,
 		CreatedAt:       now,
 	}
@@ -147,9 +149,9 @@ func (s *Store) LookupActiveDeviceByCert(certFingerprint string) (Device, error)
 	var d Device
 	var fp, th sql.NullString
 	err := s.db.QueryRow(
-		`SELECT id, tenant_id, name, os, arch, hostname, app_info_json, cert_fingerprint, token_hash, grant_seq, status, last_seen_at, created_at
+		`SELECT id, tenant_id, name, os, arch, hostname, app_info_json, cert_fingerprint, token_hash, grant_seq, status, last_seen_at, created_at, protocol_version, device_seq, dispatch_enabled
 		 FROM devices WHERE cert_fingerprint = ? AND status = 'active'`, certFingerprint,
-	).Scan(&d.ID, &d.TenantID, &d.Name, &d.OS, &d.Arch, &d.Hostname, &d.AppInfoJSON, &fp, &th, &d.GrantSeq, &d.Status, &d.LastSeenAt, &d.CreatedAt)
+	).Scan(&d.ID, &d.TenantID, &d.Name, &d.OS, &d.Arch, &d.Hostname, &d.AppInfoJSON, &fp, &th, &d.GrantSeq, &d.Status, &d.LastSeenAt, &d.CreatedAt, &d.ProtocolVersion, &d.DeviceSeq, &d.DispatchEnabled)
 	if errors.Is(err, sql.ErrNoRows) {
 		return d, ErrNotFound
 	}
@@ -163,9 +165,9 @@ func (s *Store) LookupActiveDeviceByTokenHash(tokenHash string) (Device, error) 
 	var d Device
 	var fp, th sql.NullString
 	err := s.db.QueryRow(
-		`SELECT id, tenant_id, name, os, arch, hostname, app_info_json, cert_fingerprint, token_hash, grant_seq, status, last_seen_at, created_at
+		`SELECT id, tenant_id, name, os, arch, hostname, app_info_json, cert_fingerprint, token_hash, grant_seq, status, last_seen_at, created_at, protocol_version, device_seq, dispatch_enabled
 		 FROM devices WHERE token_hash = ? AND status = 'active'`, tokenHash,
-	).Scan(&d.ID, &d.TenantID, &d.Name, &d.OS, &d.Arch, &d.Hostname, &d.AppInfoJSON, &fp, &th, &d.GrantSeq, &d.Status, &d.LastSeenAt, &d.CreatedAt)
+	).Scan(&d.ID, &d.TenantID, &d.Name, &d.OS, &d.Arch, &d.Hostname, &d.AppInfoJSON, &fp, &th, &d.GrantSeq, &d.Status, &d.LastSeenAt, &d.CreatedAt, &d.ProtocolVersion, &d.DeviceSeq, &d.DispatchEnabled)
 	if errors.Is(err, sql.ErrNoRows) {
 		return d, ErrNotFound
 	}
@@ -232,17 +234,19 @@ func (s *Store) LoginDevice(username, password, name, osName, arch, hostname str
 	}
 
 	dev := Device{
-		ID:          NewID("dev"),
-		TenantID:    tenantID,
-		Name:        name,
-		OS:          strings.TrimSpace(osName),
-		Arch:        strings.TrimSpace(arch),
-		Hostname:    strings.TrimSpace(hostname),
-		AppInfoJSON: string(appRaw),
-		TokenHash:   tokenHash,
-		Status:      "active",
-		LastSeenAt:  now,
-		CreatedAt:   now,
+		ID:              NewID("dev"),
+		TenantID:        tenantID,
+		Name:            name,
+		OS:              strings.TrimSpace(osName),
+		Arch:            strings.TrimSpace(arch),
+		Hostname:        strings.TrimSpace(hostname),
+		AppInfoJSON:     string(appRaw),
+		TokenHash:       tokenHash,
+		Status:          "active",
+		ProtocolVersion: 1,
+		DispatchEnabled: true,
+		LastSeenAt:      now,
+		CreatedAt:       now,
 	}
 	if _, err := tx.Exec(
 		`INSERT INTO devices(id, tenant_id, name, os, arch, hostname, app_info_json, cert_fingerprint, token_hash, grant_seq, status, last_seen_at, created_at)
@@ -294,7 +298,7 @@ func (s *Store) LogoutDevice(deviceID string) error {
 			return err
 		}
 	}
-	if _, err := tx.Exec(`UPDATE devices SET status='revoked', cert_fingerprint=NULL, token_hash=NULL, grant_seq=grant_seq+1 WHERE id=?`, deviceID); err != nil {
+	if _, err := tx.Exec(`UPDATE devices SET status='revoked', cert_fingerprint=NULL, token_hash=NULL, grant_seq=grant_seq+1, device_seq=device_seq+1 WHERE id=?`, deviceID); err != nil {
 		return err
 	}
 	rows, err := tx.Query(`SELECT id, account_id FROM grants WHERE device_id=? AND status IN ('active','standby','returning')`, deviceID)
@@ -313,7 +317,7 @@ func (s *Store) LogoutDevice(deviceID string) error {
 	}
 	rows.Close()
 	for _, sh := range shares {
-		if _, err := tx.Exec(`UPDATE grants SET status='revoked' WHERE id=?`, sh.id); err != nil {
+		if _, err := tx.Exec(`UPDATE grants SET status='revoked',return_outcome='revoked',closed_at=? WHERE id=?`, now, sh.id); err != nil {
 			return err
 		}
 		var rem int
@@ -340,18 +344,6 @@ func (s *Store) IsGrantClosedForDevice(grantID, accountID, deviceID string) (boo
 		grantID, accountID, deviceID,
 	).Scan(&closed)
 	return closed, err
-}
-
-// TouchDeviceHeartbeat updates last_seen_at and optional client environment metadata.
-func (s *Store) TouchDeviceHeartbeat(deviceID string, appInfo *AppInfo) error {
-	now := s.now().Unix()
-	if appInfo != nil {
-		raw, _ := json.Marshal(appInfo)
-		_, err := s.db.Exec(`UPDATE devices SET last_seen_at=?, app_info_json=? WHERE id=? AND status='active'`, now, string(raw), deviceID)
-		return err
-	}
-	_, err := s.db.Exec(`UPDATE devices SET last_seen_at=? WHERE id=? AND status='active'`, now, deviceID)
-	return err
 }
 
 // RevokeDevice permanently revokes a device, clears its cert fingerprint, and handles active grants.
@@ -392,7 +384,7 @@ func (s *Store) RevokeDevice(deviceID, scopeTenantID, reason, actor string) (rev
 			return nil, err
 		}
 	}
-	if _, err := tx.Exec(`UPDATE devices SET status='revoked', cert_fingerprint=NULL, token_hash=NULL, grant_seq=grant_seq+1 WHERE id=?`, deviceID); err != nil {
+	if _, err := tx.Exec(`UPDATE devices SET status='revoked', cert_fingerprint=NULL, token_hash=NULL, grant_seq=grant_seq+1, device_seq=device_seq+1 WHERE id=?`, deviceID); err != nil {
 		return nil, err
 	}
 
@@ -414,7 +406,7 @@ func (s *Store) RevokeDevice(deviceID, scopeTenantID, reason, actor string) (rev
 
 	for _, g := range affected {
 		revokedAccountIDs = append(revokedAccountIDs, g.accID)
-		if _, err := tx.Exec(`UPDATE grants SET status='revoked' WHERE id=?`, g.id); err != nil {
+		if _, err := tx.Exec(`UPDATE grants SET status='revoked',return_outcome='revoked',closed_at=? WHERE id=?`, now, g.id); err != nil {
 			return nil, err
 		}
 		if g.kind == GrantLease {
@@ -588,7 +580,7 @@ func (s *Store) RenewDeviceCert(deviceID, oldFP, newFP string) error {
 		oldFP, deviceID, tenantID, "证书续期轮换", now); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE devices SET cert_fingerprint=?, last_seen_at=? WHERE id=?`, newFP, now, deviceID); err != nil {
+	if _, err := tx.Exec(`UPDATE devices SET cert_fingerprint=? WHERE id=?`, newFP, deviceID); err != nil {
 		return err
 	}
 	if err := s.recordAuditTx(tx, tenantID, DeviceOwner(deviceID), "轮换设备证书", "device", deviceID, name, now); err != nil {
@@ -613,6 +605,9 @@ func (s *Store) CreateShareGrantTerm(accountID, deviceID, scopeTenantID string, 
 		return Grant{}, Account{}, err
 	}
 	defer tx.Rollback()
+	if err := term.checkDispatch(tx, deviceID); err != nil {
+		return Grant{}, Account{}, err
+	}
 
 	// Verify ALL invariants inside the immediate write transaction (eliminates TOCTOU).
 	var tenantID, devName, devStatus string
@@ -694,7 +689,7 @@ func (s *Store) CreateShareGrantTerm(accountID, deviceID, scopeTenantID string, 
 	if _, err := tx.Exec(`UPDATE accounts SET mode=?, updated_at=? WHERE id=?`, ModeShared, now, accountID); err != nil {
 		return Grant{}, Account{}, err
 	}
-	if err := tx.QueryRow(`UPDATE devices SET grant_seq = grant_seq + 1 WHERE id=? RETURNING grant_seq`, deviceID).Scan(&g.DeviceSeq); err != nil {
+	if err := tx.QueryRow(`UPDATE devices SET grant_seq = grant_seq + 1, device_seq=device_seq+1, excluded_account_id=CASE WHEN excluded_account_id=? THEN '' ELSE excluded_account_id END WHERE id=? RETURNING device_seq`, g.AccountID, deviceID).Scan(&g.DeviceSeq); err != nil {
 		return Grant{}, Account{}, err
 	}
 	if err := s.recordTokenEventTx(tx, accountID, gen, actor, "push", fmt.Sprintf("发放 A 模式共享给 %s (%s)", devName, term.label()), now); err != nil {
@@ -735,6 +730,9 @@ func (s *Store) CreateLeaseGrantTerm(accountID, deviceID, scopeTenantID string, 
 		return Grant{}, Account{}, err
 	}
 	defer tx.Rollback()
+	if err := term.checkDispatch(tx, deviceID); err != nil {
+		return Grant{}, Account{}, err
+	}
 
 	var tenantID, devName, devStatus string
 	err = tx.QueryRow(`SELECT tenant_id, name, status FROM devices WHERE id=?`, deviceID).Scan(&tenantID, &devName, &devStatus)
@@ -833,7 +831,7 @@ func (s *Store) CreateLeaseGrantTerm(accountID, deviceID, scopeTenantID string, 
 	if err := insertGrantTx(tx, g); err != nil {
 		return Grant{}, Account{}, err
 	}
-	if err := tx.QueryRow(`UPDATE devices SET grant_seq = grant_seq + 1 WHERE id=? RETURNING grant_seq`, deviceID).Scan(&g.DeviceSeq); err != nil {
+	if err := tx.QueryRow(`UPDATE devices SET grant_seq = grant_seq + 1, device_seq=device_seq+1, excluded_account_id=CASE WHEN excluded_account_id=? THEN '' ELSE excluded_account_id END WHERE id=? RETURNING device_seq`, g.AccountID, deviceID).Scan(&g.DeviceSeq); err != nil {
 		return Grant{}, Account{}, err
 	}
 	if err := s.recordTokenEventTx(tx, accountID, nextGen, newOwner, "lease_start", fmt.Sprintf("强刷并转交刷新权给 %s (%s)", devName, term.label()), now); err != nil {
@@ -898,7 +896,7 @@ func (s *Store) CheckActiveGrantValid(deviceID string) (*Grant, bool, error) {
 	var valid bool
 	now := s.now().Unix()
 	err := s.db.QueryRow(
-		`SELECT g.id, g.tenant_id, g.account_id, g.device_id, g.kind, g.status, d.grant_seq, g.starts_at, g.ends_at,
+		`SELECT g.id, g.tenant_id, g.account_id, g.device_id, g.kind, g.status, d.device_seq, g.starts_at, g.ends_at,
 		        g.last_ack_generation, g.last_push_at, g.created_at, g.via_pool, g.follow_pool_expiry,
 		        (`+grantLiveSQL+` AND t.status='active' AND d.status='active')
 		 FROM grants g JOIN tenants t ON t.id=g.tenant_id JOIN devices d ON d.id=g.device_id AND d.tenant_id=t.id
@@ -916,7 +914,7 @@ func (s *Store) CheckActiveGrantValid(deviceID string) (*Grant, bool, error) {
 // ListActiveShareGrantsForAccount returns all active Mode A grants for an account.
 func (s *Store) ListActiveShareGrantsForAccount(accountID string) ([]Grant, error) {
 	rows, err := s.db.Query(
-		`SELECT g.id, g.tenant_id, g.account_id, g.device_id, g.kind, g.status, d.grant_seq, g.starts_at, g.ends_at, g.last_ack_generation, g.last_push_at, g.created_at
+		`SELECT g.id, g.tenant_id, g.account_id, g.device_id, g.kind, g.status, d.device_seq, g.starts_at, g.ends_at, g.last_ack_generation, g.last_push_at, g.created_at
 		 FROM grants g JOIN devices d ON d.id = g.device_id
 		 WHERE g.account_id=? AND g.kind='share' AND g.status='active'`, accountID,
 	)
@@ -933,22 +931,6 @@ func (s *Store) ListActiveShareGrantsForAccount(accountID string) ([]Grant, erro
 		out = append(out, g)
 	}
 	return out, rows.Err()
-}
-
-// RecordGrantPush stamps last_push_at on a grant.
-func (s *Store) RecordGrantPush(grantID string) error {
-	_, err := s.db.Exec(`UPDATE grants SET last_push_at=? WHERE id=?`, s.now().Unix(), grantID)
-	return err
-}
-
-// RecordGrantAck updates last_ack_generation if generation is monotonically newer.
-func (s *Store) RecordGrantAck(grantID, deviceID string, gen int64) error {
-	_, err := s.db.Exec(
-		`UPDATE grants SET last_ack_generation = MAX(last_ack_generation, ?) WHERE id=? AND device_id=?
-		 AND status IN ('active','returning') AND ? <= (SELECT generation FROM accounts WHERE id=grants.account_id)`,
-		gen, grantID, deviceID, gen,
-	)
-	return err
 }
 
 // ReleaseGrant releases a Mode A grant immediately or initiates/forces Mode B lease return.
@@ -985,10 +967,15 @@ func (s *Store) ReleaseGrant(grantID, scopeTenantID string, force bool, actor st
 	_ = tx.QueryRow(`SELECT name FROM devices WHERE id=?`, g.DeviceID).Scan(&devName)
 
 	if g.Kind == GrantShare {
-		if _, err := tx.Exec(`UPDATE grants SET status='revoked' WHERE id=?`, g.ID); err != nil {
+		if actor == DeviceOwner(g.DeviceID) {
+			if _, err := tx.Exec(`UPDATE devices SET excluded_account_id=? WHERE id=?`, g.AccountID, g.DeviceID); err != nil {
+				return "", g, err
+			}
+		}
+		if _, err := tx.Exec(`UPDATE grants SET status='revoked',return_outcome='revoked',closed_at=? WHERE id=?`, now, g.ID); err != nil {
 			return "", g, err
 		}
-		if _, err := tx.Exec(`UPDATE devices SET grant_seq = grant_seq + 1 WHERE id=?`, g.DeviceID); err != nil {
+		if err := bumpDevice(tx, g.DeviceID); err != nil {
 			return "", g, err
 		}
 		var rem int
@@ -1012,10 +999,10 @@ func (s *Store) ReleaseGrant(grantID, scopeTenantID string, force bool, actor st
 
 	// Mode B lease:
 	if force {
-		if _, err := tx.Exec(`UPDATE grants SET status='revoked' WHERE id=?`, g.ID); err != nil {
+		if _, err := tx.Exec(`UPDATE grants SET status='revoked',return_outcome='revoked',closed_at=? WHERE id=?`, now, g.ID); err != nil {
 			return "", g, err
 		}
-		if _, err := tx.Exec(`UPDATE devices SET grant_seq = grant_seq + 1 WHERE id=?`, g.DeviceID); err != nil {
+		if err := bumpDevice(tx, g.DeviceID); err != nil {
 			return "", g, err
 		}
 		if _, err := tx.Exec(
@@ -1034,6 +1021,12 @@ func (s *Store) ReleaseGrant(grantID, scopeTenantID string, force bool, actor st
 		return ModeLeaseLost, g, tx.Commit()
 	}
 
+	if g.Status == GrantStatusReturning {
+		return g.Status, g, tx.Commit()
+	}
+	if err := bumpDevice(tx, g.DeviceID); err != nil {
+		return "", g, err
+	}
 	// Graceful lease return: wait for device to upload latest RT & wipe local auth.json.
 	if _, err := tx.Exec(`UPDATE grants SET status='returning' WHERE id=?`, g.ID); err != nil {
 		return "", g, err
@@ -1146,7 +1139,7 @@ func (s *Store) RotateShareGrant(grantID, targetAccountID, scopeTenantID, actor 
 	}
 
 	// Atomically revoke old grant, update old account mode if idle, and insert replacement grant with preserved ends_at.
-	if _, err := tx.Exec(`UPDATE grants SET status='revoked' WHERE id=?`, old.ID); err != nil {
+	if _, err := tx.Exec(`UPDATE grants SET status='revoked',return_outcome='revoked',closed_at=? WHERE id=?`, now, old.ID); err != nil {
 		return newGrant, newAcc, err
 	}
 	var oldRem int
@@ -1186,7 +1179,7 @@ func (s *Store) RotateShareGrant(grantID, targetAccountID, scopeTenantID, actor 
 	if _, err := tx.Exec(`UPDATE accounts SET mode=?, updated_at=? WHERE id=?`, ModeShared, now, target); err != nil {
 		return newGrant, newAcc, err
 	}
-	if err := tx.QueryRow(`UPDATE devices SET grant_seq = grant_seq + 1 WHERE id=? RETURNING grant_seq`, old.DeviceID).Scan(&newGrant.DeviceSeq); err != nil {
+	if err := tx.QueryRow(`UPDATE devices SET grant_seq = grant_seq + 1, device_seq=device_seq+1 WHERE id=? RETURNING device_seq`, old.DeviceID).Scan(&newGrant.DeviceSeq); err != nil {
 		return newGrant, newAcc, err
 	}
 	if err := s.recordTokenEventTx(tx, target, tGen, actor, "push", fmt.Sprintf("A 模式换号切换至 %s", devName), now); err != nil {
@@ -1340,15 +1333,32 @@ func (s *Store) ListOpenGrantsForDevice(deviceID string) ([]DeviceGrantView, err
 // SwitchActiveGrant atomically switches a device's active Mode A grant to targetGrantID,
 // or pauses an active Mode A grant to standby when targetGrantID is empty (e.g. switching to a local personal login).
 // It refuses to leave an active/returning Mode B lease without completing two-phase lease return first.
-func (s *Store) SwitchActiveGrant(deviceID, targetGrantID string) (activated *Grant, previousGrantID string, err error) {
-	now := s.now().Unix()
+func (s *Store) SwitchActiveGrant(deviceID, targetGrantID string, reasons ...string) (activated *Grant, previousGrantID string, err error) {
+	return s.switchGrant(deviceID, targetGrantID, nil, reasons)
+}
+
+// AllocateShare combines explicit re-enablement and share selection. Invalid
+// targets must not leave a stopped device enabled.
+func (s *Store) AllocateShare(id, gid string, seq int64) error {
+	if strings.TrimSpace(gid) == "" {
+		return ErrInvalid
+	}
+	_, _, err := s.switchGrant(id, gid, &seq, nil)
+	return err
+}
+
+func (s *Store) switchGrant(deviceID, targetGrantID string, seq *int64, reasons []string) (activated *Grant, previousGrantID string, err error) {
 	targetGrantID = strings.TrimSpace(targetGrantID)
-	tx, err := s.db.Begin()
+	tx, now, err := s.beginContact(deviceID)
 	if err != nil {
 		return nil, "", err
 	}
 	defer tx.Rollback()
-
+	if seq != nil {
+		if err = enableDispatchTx(tx, deviceID, *seq); err != nil {
+			return nil, "", err
+		}
+	}
 	var tenantID, devName, devStatus string
 	err = tx.QueryRow(`SELECT tenant_id, name, status FROM devices WHERE id=?`, deviceID).Scan(&tenantID, &devName, &devStatus)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1384,7 +1394,7 @@ func (s *Store) SwitchActiveGrant(deviceID, targetGrantID string) (activated *Gr
 			return nil, "", err
 		}
 		if cur.Kind == GrantLease {
-			if targetGrantID == cur.ID && cur.Status == GrantStatusActive && curLive {
+			if seq == nil && targetGrantID == cur.ID && cur.Status == GrantStatusActive && curLive {
 				return &cur, "", tx.Commit()
 			}
 			return nil, "", fmt.Errorf("%w: 当前为独占租约，请先完成归还后再切换账号", ErrConflict)
@@ -1403,8 +1413,17 @@ func (s *Store) SwitchActiveGrant(deviceID, targetGrantID string) (activated *Gr
 	}
 
 	if targetGrantID == "" {
+		reason, err := returnReason(reasons)
+		if err != nil {
+			return nil, "", err
+		}
+		if reason == "stop" {
+			if err = stopTx(tx, deviceID); err != nil {
+				return nil, "", err
+			}
+		}
 		if previousGrantID != "" {
-			if _, err := tx.Exec(`UPDATE devices SET grant_seq = grant_seq + 1 WHERE id=?`, deviceID); err != nil {
+			if _, err := tx.Exec(`UPDATE devices SET grant_seq = grant_seq + 1, device_seq=device_seq+1,excluded_account_id=? WHERE id=?`, cur.AccountID, deviceID); err != nil {
 				return nil, "", err
 			}
 			if err := s.recordAuditTx(tx, tenantID, DeviceOwner(deviceID), "暂停云端授权", "grant", previousGrantID, fmt.Sprintf("%s 切换至本机账号", devName), now); err != nil {
@@ -1454,7 +1473,7 @@ func (s *Store) SwitchActiveGrant(deviceID, targetGrantID string) (activated *Gr
 	if _, err := tx.Exec(`UPDATE grants SET status='active' WHERE id=?`, target.ID); err != nil {
 		return nil, "", err
 	}
-	if err := tx.QueryRow(`UPDATE devices SET grant_seq = grant_seq + 1 WHERE id=? RETURNING grant_seq`, deviceID).Scan(&target.DeviceSeq); err != nil {
+	if err := tx.QueryRow(`UPDATE devices SET grant_seq = grant_seq + 1, device_seq=device_seq+1,excluded_account_id='' WHERE id=? RETURNING device_seq`, deviceID).Scan(&target.DeviceSeq); err != nil {
 		return nil, "", err
 	}
 	target.Status = GrantStatusActive

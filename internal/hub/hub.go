@@ -21,6 +21,9 @@ const (
 
 // ServerMessage is sent from the Control Plane to a connected Agent over WebSocket.
 type ServerMessage struct {
+	ReqID            string `json:"reqId,omitempty"`
+	ConnID           uint64 `json:"connId,omitempty"`
+	Decision         string `json:"decision,omitempty"`
 	Type             string `json:"type"` // welcome | heartbeat_ack | token_push | grant_state | grants_updated | upload_ack | return_uploaded | wipe | lease_return | revoked | ping
 	ServerTime       string `json:"serverTime,omitempty"`
 	DeviceID         string `json:"deviceId,omitempty"`
@@ -48,6 +51,9 @@ type ServerMessage struct {
 
 // AgentMessage is sent from a connected Agent to the Control Plane over WebSocket.
 type AgentMessage struct {
+	ReqID            string         `json:"reqId,omitempty"`
+	Intent           string         `json:"intent,omitempty"`
+	DeviceSeq        int64          `json:"deviceSeq,omitempty"`
 	Type             string         `json:"type"` // heartbeat | ack | pull_request | rt_upload | return_upload | return_ack | wipe_ack
 	GrantID          string         `json:"grantId,omitempty"`
 	AccountID        string         `json:"accountId,omitempty"`
@@ -129,8 +135,18 @@ func BuildGrantState(g store.Grant, acc store.Account, requestUpload bool) Serve
 	}
 }
 
+type Session struct {
+	Stopped   bool
+	ID        uint64
+	Protocol  int
+	Activated bool
+	GrantID   string
+	Seq       int64
+}
+
 type connEntry struct {
-	id      uint64
+	Session
+
 	send    chan ServerMessage
 	closeCh chan CloseDirective
 	closeFn func()
@@ -156,6 +172,10 @@ func (h *Hub) Register(deviceID string, send chan ServerMessage, closeFn func())
 // RegisterManaged binds a device connection with a dedicated CloseDirective channel
 // so DisconnectWithCode / CloseAll / connection replacement can deliver final frames cleanly.
 func (h *Hub) RegisterManaged(deviceID string, send chan ServerMessage, closeCh chan CloseDirective, closeFn func()) uint64 {
+	return h.RegisterSession(deviceID, 1, send, closeCh, closeFn)
+}
+
+func (h *Hub) RegisterSession(deviceID string, protocol int, send chan ServerMessage, closeCh chan CloseDirective, closeFn func()) uint64 {
 	id := h.seq.Add(1)
 	h.mu.Lock()
 	prev := h.conns[deviceID]
@@ -163,7 +183,7 @@ func (h *Hub) RegisterManaged(deviceID string, send chan ServerMessage, closeCh 
 		prev.closing = true
 	}
 	h.conns[deviceID] = &connEntry{
-		id:      id,
+		Session: Session{ID: id, Protocol: protocol, Activated: protocol == 1},
 		send:    send,
 		closeCh: closeCh,
 		closeFn: closeFn,
@@ -181,37 +201,115 @@ func (h *Hub) RegisterManaged(deviceID string, send chan ServerMessage, closeCh 
 // Unregister removes a connection if it is still the active entry for deviceID.
 func (h *Hub) Unregister(deviceID string, connID uint64) {
 	h.mu.Lock()
-	if cur, ok := h.conns[deviceID]; ok && cur.id == connID {
+	if cur, ok := h.conns[deviceID]; ok && cur.ID == connID {
 		cur.closing = true
 		delete(h.conns, deviceID)
 	}
 	h.mu.Unlock()
 }
 
-// IsOnline reports whether deviceID currently holds an active (non-closing) WebSocket stream.
-func (h *Hub) IsOnline(deviceID string) bool {
+func (h *Hub) Current(deviceID string) Session {
 	h.mu.RLock()
-	entry := h.conns[deviceID]
-	ok := entry != nil && !entry.closing
-	h.mu.RUnlock()
-	return ok
+	defer h.mu.RUnlock()
+	if e := h.conns[deviceID]; e != nil && !e.closing {
+		return e.Session
+	}
+	return Session{}
 }
 
-// Send queues msg for delivery to deviceID. Returns true only if the device is
-// active (not closing) and had room in its outbound queue.
-func (h *Hub) Send(deviceID string, msg ServerMessage) bool {
-	h.mu.RLock()
-	entry := h.conns[deviceID]
-	if entry == nil || entry.closing {
-		h.mu.RUnlock()
+func (h *Hub) IsCurrentConn(deviceID string, id uint64) bool {
+	return id != 0 && h.Current(deviceID).ID == id
+}
+
+func (h *Hub) IsOnline(deviceID string) bool           { return h.IsDispatchEligible(deviceID) }
+func (h *Hub) IsDispatchEligible(deviceID string) bool { return h.Current(deviceID).Activated }
+
+func (h *Hub) SetActivated(deviceID string, id uint64, value bool) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	e := h.conns[deviceID]
+	if e == nil || e.closing || e.ID != id || e.Stopped {
+		return false
+	}
+	e.Activated = value
+	if !value {
+		e.GrantID = ""
+		e.Seq = 0
+	}
+	return true
+}
+
+func (h *Hub) Deactivate(deviceID string, id uint64) bool { return h.SetActivated(deviceID, id, false) }
+
+// Retire only the authorization that finished returning. The device may
+// have already verified another grant on this socket.
+func (h *Hub) Retire(deviceID string, session Session) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if e := h.conns[deviceID]; e != nil && e.Protocol == 2 && e.Session == session {
+		e.Activated = false
+		e.GrantID = ""
+		e.Seq = 0
+	}
+}
+
+func (h *Hub) Stop(deviceID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if e := h.conns[deviceID]; e != nil {
+		e.Stopped = true
+		e.Activated = false
+	}
+}
+
+// Activate queues the confirmation before exposing this session to dispatch.
+// Even concurrent broadcasts must follow the confirmation in the same FIFO.
+func (h *Hub) Activate(deviceID string, id uint64, ack ServerMessage) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	e := h.conns[deviceID]
+	if e == nil || e.closing || e.ID != id || e.Stopped || e.Protocol != 2 || ack.GrantID == "" {
 		return false
 	}
 	select {
-	case entry.send <- msg:
-		h.mu.RUnlock()
+	case e.send <- ack:
+		e.GrantID, e.Seq, e.Activated = ack.GrantID, ack.DeviceSeq, true
 		return true
 	default:
-		h.mu.RUnlock()
+		return false
+	}
+}
+
+func (h *Hub) Send(deviceID string, msg ServerMessage) bool {
+	return h.send(deviceID, 0, msg)
+}
+
+func (h *Hub) SendTo(deviceID string, id uint64, msg ServerMessage) bool {
+	return id != 0 && h.send(deviceID, id, msg)
+}
+
+func (h *Hub) send(deviceID string, id uint64, msg ServerMessage) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	e := h.conns[deviceID]
+	if e == nil || e.closing || !e.Activated || id != 0 && id != e.ID {
+		return false
+	}
+	if e.Protocol >= 2 && (msg.Type == "token_push" || msg.Type == "grant_state") && (e.GrantID != msg.GrantID || e.Seq != msg.DeviceSeq) {
+		return false
+	}
+	if e.Protocol >= 2 && (msg.Type == "wipe" || msg.Type == "lease_return") {
+		if msg.GrantID != e.GrantID {
+			return false
+		}
+		if msg.Type == "wipe" {
+			e.Activated = false
+		}
+	}
+	select {
+	case e.send <- msg:
+		return true
+	default:
 		return false
 	}
 }

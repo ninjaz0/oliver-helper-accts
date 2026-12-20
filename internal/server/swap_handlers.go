@@ -84,13 +84,17 @@ func (s *Server) reconcileManagedTenants() {
 	})
 }
 
-// afterLeaseReturn lets a waiting device of a single/managed tenant pick up its
-// new target account without immediately re-leasing the account it just returned.
+// Only a live managed swap may continue after confirmation.
 func (s *Server) afterLeaseReturn(deviceID, returnedAccountID string) {
+	session := s.hub.Current(deviceID)
+	if !session.Activated {
+		return
+	}
 	s.revokeWG.Go(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		s.coord.AfterLeaseReturned(ctx, deviceID, returnedAccountID)
+		defer s.hub.Retire(deviceID, session)
+		s.coord.AfterSessionReturn(ctx, deviceID, returnedAccountID, session.ID)
 	})
 }
 

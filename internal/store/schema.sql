@@ -104,6 +104,10 @@ CREATE TABLE IF NOT EXISTS devices (
     cert_fingerprint TEXT UNIQUE,
     token_hash TEXT UNIQUE,
     grant_seq INTEGER NOT NULL DEFAULT 0,
+    protocol_version INTEGER NOT NULL DEFAULT 1,
+    device_seq INTEGER NOT NULL DEFAULT 0,
+    dispatch_enabled INTEGER NOT NULL DEFAULT 1,
+    excluded_account_id TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','revoked')),
     last_seen_at INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
@@ -139,6 +143,9 @@ CREATE TABLE IF NOT EXISTS grants (
     last_ack_generation INTEGER NOT NULL DEFAULT 0,
     return_uploaded_gen INTEGER NOT NULL DEFAULT 0,
     last_push_at INTEGER NOT NULL DEFAULT 0,
+    return_outcome TEXT NOT NULL DEFAULT '',
+    final_generation INTEGER NOT NULL DEFAULT 0,
+    closed_at INTEGER NOT NULL DEFAULT 0,
     -- 1 when the grant is bound by the tenant's pool entitlement (reclaimed once no valid pool covers it).
     via_pool INTEGER NOT NULL DEFAULT 0,
     -- 1 when ends_at tracks the covering pools' expiry (0 = permanent while a permanent pool covers it).

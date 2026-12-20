@@ -66,19 +66,46 @@ func (c *Coordinator) syncTenantDevicesLocked(ctx context.Context, tenantID, ext
 	}
 }
 
-// AfterLeaseReturned lets a waiting single/managed device pick up its NEW
-// target account after a swap or single-account switch. A voluntary return of
-// the still-current account is NOT immediately re-leased.
+// AfterLeaseReturned continues a managed swap only on the same live session.
 func (c *Coordinator) AfterLeaseReturned(ctx context.Context, deviceID, returnedAccountID string) {
-	t, err := c.store.GetTenantAccessForDevice(deviceID)
-	if err != nil || t.AccessMode == store.AccessPoolFree {
+	c.AfterSessionReturn(ctx, deviceID, returnedAccountID, c.hub.Current(deviceID).ID)
+}
+
+func (c *Coordinator) AfterSessionReturn(ctx context.Context, id, returned string, conn uint64) {
+	t, err := c.store.GetTenantAccessForDevice(id)
+	if err != nil || t.AccessMode != store.AccessPoolManaged || conn == 0 {
 		return
 	}
-	target := t.TargetAccountID()
-	if target == "" || (returnedAccountID != "" && target == returnedAccountID) {
+	defer c.lockTenant(t.TenantID)()
+	t, err = c.store.GetTenantAccessForDevice(id)
+	if err != nil || t.AccessMode != store.AccessPoolManaged || t.TargetAccountID() == "" || t.TargetAccountID() == returned {
 		return
 	}
-	c.SyncTenantDevices(ctx, t.TenantID)
+	if session := c.hub.Current(id); session.ID == conn && session.Activated {
+		_, _ = c.dispatchLocked(ctx, t.TenantID, id, session, false)
+	}
+}
+
+// Allocate is a single user-initiated selection on a restricted session.
+// It never temporarily advertises the device as online.
+func (c *Coordinator) Allocate(ctx context.Context, id string, conn uint64, seq int64, gid string) error {
+	t, err := c.store.GetTenantAccessForDevice(id)
+	if err != nil {
+		return err
+	}
+	defer c.lockTenant(t.TenantID)()
+	session := c.hub.Current(id)
+	if session.ID != conn || session.Protocol != 2 || session.Activated || session.Stopped {
+		return store.ErrForbidden
+	}
+	if gid != "" {
+		return c.store.AllocateShare(id, gid, seq)
+	}
+	if err = c.store.EnableDispatch(id, seq); err != nil {
+		return err
+	}
+	_, err = c.dispatchLocked(ctx, t.TenantID, id, session, true)
+	return err
 }
 
 func (c *Coordinator) notifyReleased(status string, g store.Grant, reason string) {
@@ -104,6 +131,26 @@ func (c *Coordinator) pushAfterChange(deviceID string, g store.Grant) bool {
 
 // ensureDeviceLocked requires the tenant lock.
 func (c *Coordinator) ensureDeviceLocked(ctx context.Context, tenantID, deviceID string) (bool, error) {
+	return c.dispatchLocked(ctx, tenantID, deviceID, c.hub.Current(deviceID), false)
+}
+
+func (c *Coordinator) dispatchLocked(ctx context.Context, tenantID, deviceID string, session hub.Session, interactive bool) (bool, error) {
+	// Legacy v1 login can preassign a share before a socket exists. A v2
+	// capability is sticky, including when there is no session in the Hub.
+	allowed := func(d store.DispatchState) bool {
+		if !d.Enabled || c.hub.Current(deviceID) != session {
+			return false
+		}
+		if session.ID == 0 {
+			return d.Protocol == 1 && d.Excluded == ""
+		}
+		return session.Protocol >= d.Protocol && (session.Activated || interactive)
+	}
+	d, err := c.store.DispatchState(deviceID)
+	if err != nil || !allowed(d) {
+		return false, err
+	}
+
 	t, err := c.store.GetTenantAccess(tenantID)
 	if err != nil {
 		return false, err
@@ -121,7 +168,7 @@ func (c *Coordinator) ensureDeviceLocked(ctx context.Context, tenantID, deviceID
 			}
 		}
 		if target == "" {
-			picked, err := c.store.PickManagedAccount(tenantID)
+			picked, err := c.store.PickManagedAccount(tenantID, d.Excluded)
 			if err != nil {
 				return false, nil // nothing dispatchable yet
 			}
@@ -131,7 +178,7 @@ func (c *Coordinator) ensureDeviceLocked(ctx context.Context, tenantID, deviceID
 			target = picked
 		}
 	}
-	if target == "" {
+	if target == "" || target == d.Excluded {
 		return false, nil
 	}
 	acc, err := c.store.GetAccount(target)
@@ -221,6 +268,9 @@ func (c *Coordinator) ensureDeviceLocked(ctx context.Context, tenantID, deviceID
 	if t.AccessMode == store.AccessPoolManaged {
 		term = store.GrantTerm{FollowPoolExpiry: true}
 	}
+	term.DispatchAllowed = func(current store.DispatchState) bool {
+		return allowed(current) && current.Excluded != target
+	}
 	switch acc.DispatchMode {
 	case store.GrantShare:
 		if acc.RefreshOwner != store.RefreshOwnerServer || (acc.Mode != store.ModeIdle && acc.Mode != store.ModeShared) {
@@ -236,7 +286,7 @@ func (c *Coordinator) ensureDeviceLocked(ctx context.Context, tenantID, deviceID
 	case store.GrantLease:
 		// Never take a B account from another device, and only hand the real
 		// RT to a device that is connected right now.
-		if acc.Mode != store.ModeIdle || acc.RefreshOwner != store.RefreshOwnerServer || !c.hub.IsOnline(deviceID) {
+		if acc.Mode != store.ModeIdle || acc.RefreshOwner != store.RefreshOwnerServer || !interactive && !c.hub.IsOnline(deviceID) {
 			return pushed, nil
 		}
 		_, _, ok, err := c.IssueGrantTerm(ctx, target, deviceID, store.GrantLease, "", term, autoActor)

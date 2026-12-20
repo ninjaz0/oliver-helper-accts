@@ -223,11 +223,11 @@ func (s *Store) UpsertAccount(in AccountUpsertInput) (accountID string, prevRT s
 			return "", "", nil, err
 		}
 
-		if _, err := tx.Exec(`UPDATE grants SET status = 'revoked' WHERE account_id = ? AND status IN ('active','standby','returning')`, accountID); err != nil {
+		if _, err := tx.Exec(`UPDATE grants SET status = 'revoked',return_outcome='revoked',closed_at=? WHERE account_id = ? AND status IN ('active','standby','returning')`, now, accountID); err != nil {
 			return "", "", nil, err
 		}
 		for _, did := range append(append([]string{}, wipedDevices...), standbyDevices...) {
-			if _, err := tx.Exec(`UPDATE devices SET grant_seq = grant_seq + 1 WHERE id = ?`, did); err != nil {
+			if err := bumpDevice(tx, did); err != nil {
 				return "", "", nil, err
 			}
 		}
@@ -598,7 +598,10 @@ func (s *Store) MarkAccountLeaseLost(accountID, reason, actor string) (string, e
 	}
 	var deviceID, tenantID string
 	_ = tx.QueryRow(`SELECT device_id, tenant_id FROM grants WHERE account_id=? AND kind='lease' AND status IN ('active','returning') LIMIT 1`, accountID).Scan(&deviceID, &tenantID)
-	if _, err := tx.Exec(`UPDATE grants SET status='revoked' WHERE account_id=? AND status IN ('active','returning')`, accountID); err != nil {
+	if _, err := tx.Exec(`UPDATE grants SET status='revoked',return_outcome='lease_lost',closed_at=? WHERE account_id=? AND status IN ('active','returning')`, now, accountID); err != nil {
+		return "", err
+	}
+	if err := bumpDevice(tx, deviceID); err != nil {
 		return "", err
 	}
 	// Set refresh_owner to 'none' so scheduler never touches the possibly-compromised RT until admin re-logins.

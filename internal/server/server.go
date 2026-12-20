@@ -43,6 +43,7 @@ type Server struct {
 	trustProxy          bool
 	releasesDir         string
 	streamMu            sync.Mutex
+	deviceLocks         [256]sync.Mutex
 	closing             bool
 	requestWG, revokeWG sync.WaitGroup
 	flows               *flowManager

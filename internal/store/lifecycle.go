@@ -1,0 +1,276 @@
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+)
+
+// SetLeaseOfflineTimeout configures contact checks at coordinator startup.
+func (s *Store) SetLeaseOfflineTimeout(seconds int64) { s.offlineSeconds = seconds }
+
+func bumpDevice(tx *sql.Tx, id string) error {
+	return requireOne(tx.Exec(`UPDATE devices SET device_seq=device_seq+1,grant_seq=grant_seq+1 WHERE id=?`, id))
+}
+
+func (s *Store) beginContact(id string) (*sql.Tx, int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, 0, err
+	}
+	now := s.now().Unix()
+	if _, _, _, err = s.expireTx(tx, now, s.offlineSeconds, id); err != nil {
+		tx.Rollback()
+		return nil, 0, err
+	}
+	return tx, now, nil
+}
+
+// A stale request may itself have discovered a lost lease. Commit that
+// decision even when refusing the operation that prompted the check.
+func rejectContact(tx *sql.Tx, reason error) error {
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return reason
+}
+
+func touchTx(tx *sql.Tx, id string, now int64, info *AppInfo) error {
+	var meta any
+	if info != nil {
+		raw, err := json.Marshal(info)
+		if err != nil {
+			return err
+		}
+		meta = string(raw)
+	}
+	return requireOne(tx.Exec(`UPDATE devices SET last_seen_at=?,app_info_json=coalesce(?,app_info_json) WHERE id=? AND status='active'`, now, meta, id))
+}
+
+type DispatchState struct {
+	Protocol int
+	Enabled  bool
+	Seq      int64
+	Excluded string
+}
+
+func dispatchState(q queryRower, id string) (d DispatchState, err error) {
+	err = q.QueryRow(`SELECT protocol_version,dispatch_enabled,device_seq,excluded_account_id FROM devices WHERE id=? AND status='active'`, id).Scan(&d.Protocol, &d.Enabled, &d.Seq, &d.Excluded)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrForbidden
+	}
+	return
+}
+
+func (s *Store) DispatchState(id string) (DispatchState, error) { return dispatchState(s.db, id) }
+
+func (s *Store) UseProtocolV2(id string) error {
+	return requireOne(s.db.Exec(`UPDATE devices SET protocol_version=max(protocol_version,2) WHERE id=? AND status='active'`, id))
+}
+
+func stopTx(tx *sql.Tx, id string) error {
+	_, err := tx.Exec(`UPDATE devices SET dispatch_enabled=0,device_seq=device_seq+1,grant_seq=grant_seq+1 WHERE id=? AND status='active' AND dispatch_enabled=1`, id)
+	return err
+}
+
+func (s *Store) StopDispatch(id string) error {
+	tx, _, err := s.beginContact(id)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Pause a share in place. A lease must stay open until wipe confirmation.
+	if _, err = tx.Exec(`UPDATE grants SET status='standby' WHERE device_id=? AND status='active' AND kind='share'
+ AND EXISTS(SELECT 1 FROM devices WHERE id=? AND dispatch_enabled=1)`, id, id); err != nil {
+		return err
+	}
+	if err = stopTx(tx, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// EnableDispatch consumes the sequence from an interactive verification.
+// A stop or grant change between verify and allocate invalidates permission.
+func (s *Store) EnableDispatch(id string, seq int64) error {
+	tx, _, err := s.beginContact(id)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = enableDispatchTx(tx, id, seq); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func enableDispatchTx(tx *sql.Tx, id string, seq int64) error {
+	d, err := dispatchState(tx, id)
+	if err != nil {
+		return err
+	}
+	if d.Protocol < 2 || d.Seq != seq {
+		return rejectContact(tx, ErrConflict)
+	}
+	var allowed bool
+	if err = tx.QueryRow(`SELECT t.status='active' AND NOT EXISTS(SELECT 1 FROM grants WHERE device_id=d.id AND status='returning') FROM devices d JOIN tenants t ON t.id=d.tenant_id WHERE d.id=?`, id).Scan(&allowed); err != nil {
+		return err
+	}
+	if !allowed {
+		return rejectContact(tx, ErrForbidden)
+	}
+	if _, err = tx.Exec(`UPDATE devices SET dispatch_enabled=1,excluded_account_id='',device_seq=device_seq+1,grant_seq=grant_seq+1 WHERE id=? AND (dispatch_enabled=0 OR excluded_account_id<>'')`, id); err != nil {
+		return err
+	}
+	return nil
+}
+
+type Contact struct {
+	Type, Intent, GrantID, AccountID, Mode string
+	Seq, Generation                        int64
+	AppInfo                                *AppInfo
+}
+
+type Verdict struct {
+	Decision                            string
+	GrantID, AccountID, Mode            string
+	Seq, Generation, ServerTime, EndsAt int64
+}
+
+func (s *Store) TouchDeviceHeartbeat(id string, info *AppInfo) error {
+	_, err := s.CheckContact(id, Contact{Type: "connect", AppInfo: info})
+	return err
+}
+
+// CheckContact validates and renews in one immediate transaction. In particular
+// a resume request cannot discover and silently adopt a replacement grant.
+func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
+	tx, now, err := s.beginContact(id)
+	if err != nil {
+		return v, err
+	}
+	defer tx.Rollback()
+	d, err := dispatchState(tx, id)
+	if err != nil {
+		return v, err
+	}
+	v = Verdict{Decision: "none", Seq: d.Seq, ServerTime: now}
+	var status, outcome, access, target string
+	err = tx.QueryRow(`SELECT g.id,g.account_id,g.kind,g.status,g.return_outcome,a.generation,g.ends_at,
+ t.access_mode,CASE WHEN t.access_mode='single' THEN t.single_account_id ELSE t.current_account_id END
+ FROM grants g JOIN accounts a ON a.id=g.account_id JOIN tenants t ON t.id=g.tenant_id
+ WHERE g.device_id=? AND ((?<>'' AND g.id=?) OR (?='' AND g.status IN ('active','returning')))`, id, c.GrantID, c.GrantID, c.GrantID).Scan(&v.GrantID, &v.AccountID, &v.Mode, &status, &outcome, &v.Generation, &v.EndsAt, &access, &target)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return v, err
+	}
+	switch {
+	case outcome == ModeLeaseLost:
+		v.Decision = "lost"
+	case status == GrantStatusReturning:
+		v.Decision = "returning"
+	case status == GrantStatusRevoked || status == GrantStatusExpired:
+		v.Decision = "revoked"
+	case status == GrantStatusActive && d.Protocol >= 2 && access != AccessPoolFree && target != v.AccountID:
+		v.Decision = "none"
+	case status == GrantStatusActive && d.Enabled && v.AccountID != d.Excluded:
+		v.Decision = "active"
+	}
+	matched := (c.AccountID == "" || c.AccountID == v.AccountID) && (c.Mode == "" || c.Mode == v.Mode)
+	touch := false
+	switch c.Type {
+	case "connect", "legacy_heartbeat":
+		if d.Protocol >= 2 || !d.Enabled {
+			return v, rejectContact(tx, ErrForbidden)
+		}
+		validHeartbeat := c.GrantID == v.GrantID && (status == GrantStatusActive || status == GrantStatusReturning || c.GrantID == "")
+		if v.Mode == GrantLease && c.Generation != 0 && c.Generation != v.Generation {
+			validHeartbeat = false
+		}
+		touch = matched && (c.Type == "connect" || validHeartbeat)
+	case "verify":
+		if d.Protocol < 2 || !matched || c.Seq > d.Seq || c.Seq < 0 || c.Intent != "interactive" && c.Intent != "resume" {
+			return v, rejectContact(tx, ErrConflict)
+		}
+		if c.Intent == "resume" && v.Decision != "returning" && (!d.Enabled || c.GrantID == "") {
+			v.Decision = "none"
+		}
+		touch = c.GrantID != "" && v.Decision == "active" && (v.Mode != GrantLease || v.Generation == c.Generation)
+	case "activate", "heartbeat":
+		if d.Protocol < 2 || !matched || c.GrantID == "" || c.Seq != d.Seq ||
+			(c.Type == "activate" && (c.Mode != v.Mode || v.Mode == GrantLease && v.Generation != c.Generation)) {
+			if v.Decision == "active" {
+				v.Decision = "none"
+			}
+		}
+		touch = v.Decision == "active"
+	default:
+		return v, rejectContact(tx, ErrInvalid)
+	}
+	if touch {
+		if err = touchTx(tx, id, now, c.AppInfo); err != nil {
+			return v, err
+		}
+	}
+	return v, tx.Commit()
+}
+
+// PreparePush checks the exact version again at delivery time. A failed
+// enqueue is conservatively treated as a possible delivery.
+func (s *Store) PreparePush(id, gid string, seq, gen int64) error {
+	_, _, err := s.CheckDelivery(id, gid, seq, gen, false, false)
+	return err
+}
+
+// CheckDelivery pins both the grant and account generation. A legacy writer
+// can adopt a newer sequence for the same grant (e.g. standby added), whereas
+// v2 requires re-verification on any sequence change.
+func (s *Store) CheckDelivery(id, gid string, seq, gen int64, stateOnly, legacy bool) (int64, int64, error) {
+	tx, now, err := s.beginContact(id)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer tx.Rollback()
+	var current, ends, firstPush int64
+	var acknowledged bool
+	err = tx.QueryRow(`SELECT d.device_seq,g.ends_at,g.last_push_at,g.kind='lease' AND g.last_ack_generation>0
+ FROM grants g JOIN devices d ON d.id=g.device_id JOIN accounts a ON a.id=g.account_id
+ JOIN tenants t ON t.id=d.tenant_id AND t.id=g.tenant_id
+ WHERE g.id=? AND g.device_id=? AND g.status='active' AND d.status='active'
+ AND (d.protocol_version=1 OR t.access_mode='pool_free' OR g.account_id=CASE WHEN t.access_mode='single' THEN t.single_account_id ELSE t.current_account_id END)
+ AND d.dispatch_enabled=1 AND d.excluded_account_id<>g.account_id AND a.generation=?`, gid, id, gen).Scan(&current, &ends, &firstPush, &acknowledged)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && (stateOnly != acknowledged || !legacy && seq != current) {
+		return 0, 0, rejectContact(tx, ErrConflict)
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	if !stateOnly && firstPush == 0 {
+		if err = requireOne(tx.Exec(`UPDATE grants SET last_push_at=? WHERE id=?`, now, gid)); err != nil {
+			return 0, 0, err
+		}
+	}
+	return current, ends, tx.Commit()
+}
+
+func (s *Store) RecordGrantPush(gid string) error {
+	var id string
+	var seq, gen int64
+	err := s.db.QueryRow(`SELECT g.device_id,d.device_seq,a.generation FROM grants g JOIN devices d ON d.id=g.device_id JOIN accounts a ON a.id=g.account_id WHERE g.id=?`, gid).Scan(&id, &seq, &gen)
+	if err != nil {
+		return err
+	}
+	return s.PreparePush(id, gid, seq, gen)
+}
+
+func (s *Store) RecordGrantAck(gid, id string, gen int64) error {
+	tx, _, err := s.beginContact(id)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`UPDATE grants SET last_ack_generation=MAX(last_ack_generation,?) WHERE id=? AND device_id=? AND status IN ('active','returning') AND ? <= (SELECT generation FROM accounts WHERE id=grants.account_id)`, gen, gid, id, gen)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}

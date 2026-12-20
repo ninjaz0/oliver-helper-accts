@@ -138,6 +138,9 @@ type Device struct {
 	CertFingerprint string
 	TokenHash       string
 	GrantSeq        int64
+	ProtocolVersion int
+	DeviceSeq       int64
+	DispatchEnabled bool
 	Status          string
 	LastSeenAt      int64
 	CreatedAt       int64
@@ -158,6 +161,7 @@ type Tenant struct {
 // Store encapsulates SQLite persistence and vault crypto.
 type Store struct {
 	db                        *sql.DB
+	offlineSeconds            int64
 	vault                     *vault.Vault
 	now                       func() time.Time
 	sanitizeText, redactProxy func(string) string
@@ -177,7 +181,7 @@ func Open(path string, v *vault.Vault) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	s := &Store{db: db, vault: v, now: time.Now, sanitizeText: safeDiagnostic, redactProxy: proxyOrigin}
+	s := &Store{db: db, offlineSeconds: 7200, vault: v, now: time.Now, sanitizeText: safeDiagnostic, redactProxy: proxyOrigin}
 	if err := s.initialize(); err != nil {
 		db.Close()
 		return nil, err
@@ -232,6 +236,14 @@ func (s *Store) initialize() error {
 		{"accounts", "rt_fingerprint", `ALTER TABLE accounts ADD COLUMN rt_fingerprint TEXT NOT NULL DEFAULT ''`},
 		{"devices", "token_hash", `ALTER TABLE devices ADD COLUMN token_hash TEXT`},
 		{"devices", "grant_seq", `ALTER TABLE devices ADD COLUMN grant_seq INTEGER NOT NULL DEFAULT 0`},
+		{"devices", "protocol_version", `ALTER TABLE devices ADD COLUMN protocol_version INTEGER NOT NULL DEFAULT 1`},
+		{"devices", "device_seq", `ALTER TABLE devices ADD COLUMN device_seq INTEGER NOT NULL DEFAULT 0`},
+		{"devices", "dispatch_enabled", `ALTER TABLE devices ADD COLUMN dispatch_enabled INTEGER NOT NULL DEFAULT 1`},
+		{"devices", "excluded_account_id", `ALTER TABLE devices ADD COLUMN excluded_account_id TEXT NOT NULL DEFAULT ''`},
+		{"grants", "last_push_at", `ALTER TABLE grants ADD COLUMN last_push_at INTEGER NOT NULL DEFAULT 0`},
+		{"grants", "return_outcome", `ALTER TABLE grants ADD COLUMN return_outcome TEXT NOT NULL DEFAULT ''`},
+		{"grants", "final_generation", `ALTER TABLE grants ADD COLUMN final_generation INTEGER NOT NULL DEFAULT 0`},
+		{"grants", "closed_at", `ALTER TABLE grants ADD COLUMN closed_at INTEGER NOT NULL DEFAULT 0`},
 		{"grants", "return_uploaded_gen", `ALTER TABLE grants ADD COLUMN return_uploaded_gen INTEGER NOT NULL DEFAULT 0`},
 		{"grants", "via_pool", `ALTER TABLE grants ADD COLUMN via_pool INTEGER NOT NULL DEFAULT 0`},
 		{"grants", "follow_pool_expiry", `ALTER TABLE grants ADD COLUMN follow_pool_expiry INTEGER NOT NULL DEFAULT 0`},
@@ -254,6 +266,9 @@ func (s *Store) initialize() error {
 	if _, err := tx.Exec(schemaSQL); err != nil {
 		return accountWriteError(err)
 	}
+	if _, err := tx.Exec(`UPDATE devices SET device_seq=grant_seq WHERE device_seq<grant_seq`); err != nil {
+		return err
+	}
 	// Upgrade pre-v1.2 grants tables whose CHECK constraint lacked 'standby'.
 	var grantsDDL string
 	if err := tx.QueryRow(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='grants'`).Scan(&grantsDDL); err != nil {
@@ -273,12 +288,15 @@ func (s *Store) initialize() error {
 				last_ack_generation INTEGER NOT NULL DEFAULT 0,
 				return_uploaded_gen INTEGER NOT NULL DEFAULT 0,
 				last_push_at INTEGER NOT NULL DEFAULT 0,
+				return_outcome TEXT NOT NULL DEFAULT '',
+				final_generation INTEGER NOT NULL DEFAULT 0,
+				closed_at INTEGER NOT NULL DEFAULT 0,
 				via_pool INTEGER NOT NULL DEFAULT 0,
 				follow_pool_expiry INTEGER NOT NULL DEFAULT 0,
 				created_at INTEGER NOT NULL
 			)`,
-			`INSERT INTO grants_v12(id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, return_uploaded_gen, last_push_at, via_pool, follow_pool_expiry, created_at)
-			 SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, return_uploaded_gen, last_push_at, via_pool, follow_pool_expiry, created_at FROM grants`,
+			`INSERT INTO grants_v12(id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, via_pool, follow_pool_expiry, created_at)
+			 SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, via_pool, follow_pool_expiry, created_at FROM grants`,
 			`DROP TABLE grants`,
 			`ALTER TABLE grants_v12 RENAME TO grants`,
 			`CREATE INDEX IF NOT EXISTS idx_grants_account_status ON grants(account_id, status)`,

@@ -1,5 +1,7 @@
 package store
 
+import "database/sql"
+
 // ExpireGrants classifies each grant exactly once under a single write lock.
 // A grant expires when its end time passes (ends_at = 0 is permanent), its
 // tenant is suspended, or, for pool-bound grants, no unexpired tenant pool
@@ -12,15 +14,33 @@ func (s *Store) ExpireGrants(offlineThresholdSec int64) (expiredShares, returnin
 		return nil, nil, nil, err
 	}
 	defer tx.Rollback()
-	now := s.now().Unix()
-	cutoff := now - offlineThresholdSec
+	expiredShares, returningLeases, lostLeases, err = s.expireTx(tx, s.now().Unix(), offlineThresholdSec, "")
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, nil, nil, err
+	}
+	return
+}
+
+// expireTx is the only expiry decision. A contact limits the scan to its own
+// device, before writing any evidence of that contact.
+func (s *Store) expireTx(tx *sql.Tx, now, offlineThresholdSec int64, deviceID string) (expiredShares, returningLeases, lostLeases []Grant, err error) {
+	filter := ""
+	args := []any{now, now, offlineThresholdSec, now - offlineThresholdSec, now - offlineThresholdSec}
+	if deviceID != "" {
+		filter = " AND g.device_id=?"
+		args = append(args, deviceID)
+	}
+
 	rows, err := tx.Query(`WITH candidates AS (SELECT g.id, g.tenant_id, g.account_id, g.device_id, g.kind, g.status, g.starts_at, g.ends_at,
 		g.last_ack_generation, g.last_push_at, g.created_at,
 		((g.ends_at>0 AND g.ends_at<=?) OR t.status<>'active' OR (g.via_pool=1 AND NOT `+poolCoverSQL+`)) AS expired,
 		(g.kind='lease' AND ?>0 AND g.starts_at<? AND d.last_seen_at<?) AS offline
 		FROM grants g JOIN tenants t ON t.id=g.tenant_id JOIN devices d ON d.id=g.device_id
-		WHERE g.status IN ('active','standby','returning'))
-		SELECT * FROM candidates WHERE expired OR offline OR status='returning'`, now, now, offlineThresholdSec, cutoff, cutoff)
+		WHERE g.status IN ('active','standby','returning')`+filter+`)
+		SELECT * FROM candidates WHERE expired OR offline OR status='returning'`, args...)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -57,10 +77,16 @@ func (s *Store) ExpireGrants(offlineThresholdSec int64) (expiredShares, returnin
 		return nil, nil, nil, err
 	}
 	for _, g := range affected {
-		if err := requireOne(tx.Exec(`UPDATE grants SET status=? WHERE id=?`, g.Status, g.ID)); err != nil {
+		outcome, closed := g.Status, now
+		if g.Status == GrantStatusReturning {
+			outcome, closed = "", 0
+		} else if g.Status == GrantStatusRevoked {
+			outcome = ModeLeaseLost
+		}
+		if err := requireOne(tx.Exec(`UPDATE grants SET status=?,return_outcome=?,closed_at=? WHERE id=?`, g.Status, outcome, closed, g.ID)); err != nil {
 			return nil, nil, nil, err
 		}
-		if _, err := tx.Exec(`UPDATE devices SET grant_seq = grant_seq + 1 WHERE id=?`, g.DeviceID); err != nil {
+		if err := bumpDevice(tx, g.DeviceID); err != nil {
 			return nil, nil, nil, err
 		}
 		var action string
@@ -87,9 +113,6 @@ func (s *Store) ExpireGrants(offlineThresholdSec int64) (expiredShares, returnin
 		if err := s.recordAuditTx(tx, g.TenantID, "scheduler", action, "grant", g.ID, g.AccountID, now); err != nil {
 			return nil, nil, nil, err
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, nil, nil, err
 	}
 	return expiredShares, returningLeases, lostLeases, nil
 }
