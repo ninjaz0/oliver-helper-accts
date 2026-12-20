@@ -36,6 +36,7 @@ func reportLock(folder string) (func(), error) {
 	}
 	return nil, errors.New("无法锁定上报目录")
 }
+
 func RecordCrash(dir, process, kind string, exit int, detail string) {
 	if dir == "" {
 		return
@@ -46,7 +47,7 @@ func RecordCrash(dir, process, kind string, exit int, detail string) {
 	}
 	name := fmt.Sprintf("%s-%d-%d-%s-%d.log", process, time.Now().UnixNano(), os.Getpid(), kind, exit)
 	text := report.Bytes(report.Diagnostic(detail), 256<<10)
-	_ = ProcessLog(dir, process).Line("ERROR", kind, report.Limit(text, 500))
+	_ = ProcessLog(dir, process).Line("ERROR", kind, "检测到异常退出或崩溃")
 	_ = atomicWriteFile(filepath.Join(folder, name), []byte(text), 0600)
 }
 
@@ -119,6 +120,7 @@ func updateCrashes(dir string, remove []string, all bool) ([]PendingCrash, error
 	}
 	return list, nil
 }
+
 func PendingCrashes(dir string) ([]PendingCrash, error) {
 	list, err := updateCrashes(dir, nil, false)
 	for i := range list {
@@ -126,6 +128,7 @@ func PendingCrashes(dir string) ([]PendingCrash, error) {
 	}
 	return list, err
 }
+
 func DismissCrashes(dir string, ids []string, all bool) error {
 	_, err := updateCrashes(dir, ids, all)
 	return err

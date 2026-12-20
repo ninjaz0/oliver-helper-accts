@@ -33,7 +33,16 @@ func fingerprint(kind, title, stack string) string {
 	}
 	return store.HashSHA256(kind + "|" + volatile.ReplaceAllString(strings.Join(strings.Fields(title), " ")+"|"+strings.Join(frames, "|"), "#"))
 }
+
 func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
+	// Bound concurrent decoding and compression independently of the persistent rolling limits.
+	select {
+	case s.reportSlots <- struct{}{}:
+		defer func() { <-s.reportSlots }()
+	default:
+		writeErr(w, http.StatusTooManyRequests, store.ErrReportLimit.Error())
+		return
+	}
 	var dev store.Device
 	limit := int64(256 << 10)
 	if r.Header.Get("Authorization") != "" || r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
@@ -70,7 +79,13 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 	} else if len(p.UIErrors) > 0 {
 		stack = p.UIErrors[len(p.UIErrors)-1].Stack
 	}
-	id, dup, err := s.store.CreateReport(p.ClientReportID, store.ClientReport{DeviceID: dev.ID, TenantID: dev.TenantID, ClientIP: ip, Kind: p.Kind, Category: p.Category, Title: p.Title, Description: p.Description, Contact: p.Contact, AppVersion: p.AppVersion, OS: p.OS, Arch: p.Arch, Fingerprint: fingerprint(p.Kind, p.Title, stack), Payload: payload})
+	id, dup, err := s.store.CreateReport(p.ClientReportID, store.ClientReport{
+		DeviceID: dev.ID, TenantID: dev.TenantID, ClientIP: ip,
+		Kind: p.Kind, Category: p.Category, Title: p.Title,
+		Description: p.Description, Contact: p.Contact,
+		AppVersion: p.AppVersion, OS: p.OS, Arch: p.Arch,
+		Fingerprint: fingerprint(p.Kind, p.Title, stack), Payload: payload,
+	})
 	if errors.Is(err, store.ErrReportLimit) {
 		writeErr(w, 429, err.Error())
 		return
@@ -81,6 +96,7 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"id": id, "duplicate": dup})
 }
+
 func (s *Server) registerErrorRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/error-logs/summary", s.requireAuth(true, func(w http.ResponseWriter, r *http.Request, a authCtx) {
 		reports, open, err := s.store.ErrorSummary()
@@ -94,6 +110,7 @@ func (s *Server) registerErrorRoutes(mux *http.ServeMux) {
 		mux.HandleFunc(path, s.requireAuth(true, s.handleErrors))
 	}
 }
+
 func (s *Server) handleErrors(w http.ResponseWriter, r *http.Request, a authCtx) {
 	id := r.PathValue("id")
 	client := strings.Contains(r.Pattern, "/client-reports")

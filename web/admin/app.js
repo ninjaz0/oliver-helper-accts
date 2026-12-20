@@ -2317,7 +2317,7 @@ function renderErrors() {
       slot.onkeydown = e => { if (e.key === 'Enter' && e.target.dataset.error) e.target.click(); };
     } catch (err) { if (slot.isConnected) toast(err.message, 'error'); }
   }
-  slot.refresh = () => { if (rows.length <= 100) load(); };
+  slot.refresh = (force = false) => { if (force || rows.length <= 100) load(); };
   tabs.forEach((b,i) => { b.onclick = () => selectTab(i); });
   search.oninput = () => { clearTimeout(timer); timer = setTimeout(() => load(), 250); };
   filter.onchange = kind.onchange = () => load();
@@ -2368,9 +2368,7 @@ async function openError(path, client, slot) {
     };
     function renderErrorsAfterAction() {
       if (!slot.isConnected) return;
-      slot.parentElement.remove();
-      renderErrors();
-      if (!client) $('#error-tabs').children[1].click();
+      slot.refresh(true);
       refreshErrorSummary();
     }
   } catch (err) { toast(err.message, 'error'); }

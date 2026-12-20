@@ -601,7 +601,10 @@ func (s *Server) writeAgentStream(ctx context.Context, conn *websocket.Conn, dev
 				}
 				msg.DeviceSeq, msg.EndsAt = seq, store.FormatTime(ends)
 			}
-			if writeAgentFrame(ctx, conn, msg, 10*time.Second) != nil {
+			if err := writeAgentFrame(ctx, conn, msg, 10*time.Second); err != nil {
+				if ctx.Err() == nil {
+					s.errors.Record(ctx, "error", "hub", "设备消息推送失败", map[string]string{"deviceId": dev.ID, "tenantId": dev.TenantID})
+				}
 				return
 			}
 		case <-pingTicker.C:

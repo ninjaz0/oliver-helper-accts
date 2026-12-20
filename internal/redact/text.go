@@ -10,14 +10,14 @@ var (
 	bearerToken   = regexp.MustCompile(`(?i)\bbearer\s+["']?[^\s"'&,;]+`)
 	jwtToken      = regexp.MustCompile(`eyJ[A-Za-z0-9_-]*={0,2}\.[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]*={0,2}`)
 	// Cover form fields, JSON, and JSON quoted inside a diagnostic.
-	tokenField = regexp.MustCompile(`(?i)(\b(?:(?:refresh|access|id|device|api|bearer)?_?token|password|code|client_?secret|api_?key|openai_api_key|private_?key|authorization|cookie|rt|at)(?:\\?["'])?\s*[:=]\s*)` +
+	tokenField = regexp.MustCompile(`(?i)(\b(?:(?:refresh|access|id|device|api|bearer|session)?[_-]?token|password|code|client[_-]?secret|api_?key|openai_api_key|private[_-]?key|authorization|cookie|accts_session|rt|at)(?:\\?["'])?\s*[:=]\s*)` +
 		`(?:\\".*?\\"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;}]+)`)
 )
 
 var (
 	pem      = regexp.MustCompile(`(?is)-----BEGIN [^-]*(?:PRIVATE KEY|CERTIFICATE)-----.*?(?:-----END [^-]+-----|$)`)
 	header   = regexp.MustCompile(`(?im)(\b(?:authorization|cookie|set-cookie)\s*:\s*)[^\r\n]+`)
-	prefixed = regexp.MustCompile(`(?i)\b(?:sk-|rt[_-]|at[_-]|sess-)[a-z0-9_./+=-]{6,}`)
+	prefixed = regexp.MustCompile(`(?i)\b(?:sk-|rt[_-]|at[_-]|sess-|accts_[dt]_)[a-z0-9_./+=-]{6,}`)
 	query    = regexp.MustCompile(`(?i)([?&](?:state|key|code|token)=)[^&\s#"']*`)
 )
 
@@ -32,6 +32,7 @@ func Text(s string) string {
 	s = query.ReplaceAllString(s, "${1}[REDACTED]")
 	return tokenField.ReplaceAllString(s, "${1}[REDACTED]")
 }
+
 func Email(s string) string {
 	user, domain, ok := strings.Cut(s, "@")
 	if !ok || user == "" || domain == "" {

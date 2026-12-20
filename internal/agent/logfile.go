@@ -30,6 +30,7 @@ func ProcessLog(dir, process string) LogFile {
 	}
 	return LogFile{filepath.Join(dir, "logs", process+".log"), size}
 }
+
 func (l LogFile) Write(p []byte) (int, error) {
 	level := "INFO"
 	text := string(p)
@@ -40,6 +41,7 @@ func (l LogFile) Write(p []byte) (int, error) {
 	}
 	return len(p), l.Line(level, "runtime", text)
 }
+
 func (l LogFile) Line(level, component, msg string) error {
 	msg = strings.ReplaceAll(strings.TrimSpace(report.Diagnostic(msg)), "\n", " ")
 	line := time.Now().UTC().Format("2006-01-02T15:04:05.000Z") + " " + level + " " + component + " " + msg
@@ -74,6 +76,7 @@ func (l LogFile) Line(level, component, msg string) error {
 	_, err = f.WriteString(line)
 	return err
 }
+
 func (l LogFile) Tail(n int) string {
 	info, err := os.Lstat(l.Path)
 	if err != nil || !info.Mode().IsRegular() {
@@ -100,6 +103,9 @@ func (l LogFile) Tail(n int) string {
 // StartProcessLog installs the runtime crash sink. On panic keep the sink
 // installed until the runtime finishes printing the fatal traceback.
 func StartProcessLog(dir, process, version string) func() {
+	if version == "" {
+		version = handshake("", 2, SnapshotSchemaVersion).Build
+	}
 	l := ProcessLog(dir, process)
 	prev := log.Writer()
 	log.SetOutput(io.MultiWriter(prev, l))

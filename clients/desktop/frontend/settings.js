@@ -709,7 +709,7 @@ function render() {
   // the other pages keep them as notices (contract §1).
   const lc = lifecycleOf(v);
   const ro = isReadOnly(v);
-  const list = notices.items(v, session.coreError, { exclude: S.tab === 'accounts' ? lifecycleTexts(lc) : null, readOnly: ro });
+  const list = notices.items(v, session.coreError, { lastError:snap?.lastError, exclude: S.tab === 'accounts' ? lifecycleTexts(lc) : null, readOnly: ro });
   for (const [id, slot] of Object.entries(slots)) {
     renderNoticeSlot(slot, id === S.tab ? list : [], notices.page, noticeHandlers);
   }
@@ -819,8 +819,9 @@ async function feedbackDialog(prefill = {}) {
   const cancel = btn({ label:'取消', variant:'secondary', onClick:() => m.cancel() });
   const show = btn({ label:'查看将发送的内容', variant:'ghost', size:'sm', onClick:() => submit(true) });
   const send = btn({ label:'发送', variant:'primary', onClick:() => submit(false) });
+  let previewId = '';
   function resetPreview() { preview.hidden = true; show.textContent = '查看将发送的内容'; }
-  m.dialog.addEventListener('input', resetPreview);
+  m.dialog.addEventListener('input', () => { previewId = ''; resetPreview(); });
   fill(m.dialog, title, category,
     prefill.title ? h('div', { class:'modal__body' }, prefill.title) : null,
     pending.map((c,i) => h('label', null, checks[i], c.process === 'desktop' ? '桌面端 ' : '后台服务 ', new Date(c.at).toLocaleString())),
@@ -835,7 +836,7 @@ async function feedbackDialog(prefill = {}) {
     const crashIds = checks.filter(c => c.checked).map(c => c.value);
     if (crash && !crashIds.length) { status.textContent = '请选择崩溃记录'; return; }
     if (!view && !crash && !desc.value.trim()) { status.textContent = '请填写问题描述'; desc.focus(); return; }
-    const params = { kind:prefill.kind || 'manual', title:prefill.title || '', category:category.value,
+    const params = { previewId:view ? '' : previewId, kind:prefill.kind || 'manual', title:prefill.title || '', category:category.value,
       description:desc.value.trim(), contact:contact.value.trim(), includeLogs:logs.checked, crashIds };
     const trigger = view ? show : send;
     const controls = [category, desc, contact, logs, ...checks, cancel, view ? send : show];
@@ -847,6 +848,7 @@ async function feedbackDialog(prefill = {}) {
     try {
       const result = await call(view ? 'preview_report' : 'submit_report', params);
       if (view) {
+        previewId = result.clientReportId;
         preview.value = JSON.stringify(result, null, 2);
         preview.hidden = false;
         preview.focus();

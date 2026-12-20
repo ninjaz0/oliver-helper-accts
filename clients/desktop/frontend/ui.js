@@ -400,6 +400,9 @@ export class NoticeQueue {
     }
     if (!list.some((n) => n.stepper && n.stepper.done)) this.doneSince = 0;
     list.push(...this.local);
+    if (opts.lastError && !list.some(n => n.text === opts.lastError)) {
+      list.push({ id:'last_error', priority:4, tone:'danger', icon:'alert-circle', text:opts.lastError });
+    }
     list.sort((a, b) => a.priority - b.priority);
 
     // A newly arrived item that outranks the one on screen jumps back to page 1.
@@ -457,7 +460,7 @@ export function renderNoticeSlot(slot, list, page, handlers) {
   if (n.actionLabel) {
     end.append(btn({ label: n.actionLabel, variant: 'ghost', size: 'sm', fkey: 'notice:act:' + n.id, onClick: () => handlers.action(n) }));
   }
-  if ((n.priority === 2 || n.tone === 'danger' || n.id === 'last_error') && n.text) {
+  if ((n.priority === 2 || n.tone === 'danger' || n.id === 'last_error' || n.id === 'offline' || n.stepper?.failed) && n.text) {
     end.append(reportButton(n.text));
   }
   if (n.dismissible) {

@@ -23,6 +23,7 @@ import (
 )
 
 type ReportParams struct {
+	PreviewID   string           `json:"previewId,omitempty"`
 	Kind        string           `json:"kind"`
 	Category    string           `json:"category"`
 	Title       string           `json:"title"`
@@ -36,16 +37,19 @@ type ReportParams struct {
 	ID          string           `json:"id"`
 	All         bool             `json:"all"`
 }
+
 type ReportResult struct {
 	Status  string `json:"status"`
 	ID      string `json:"id,omitempty"`
 	Message string `json:"message"`
 }
+
 type queuedReport struct {
 	Target    string         `json:"target"`
 	Anonymous bool           `json:"anonymous"`
 	Request   report.Request `json:"request"`
 }
+
 type Reporter struct {
 	Dir        string
 	Core       *Core // nil for the desktop fallback
@@ -70,12 +74,14 @@ func (r *Reporter) config() (UIConfig, bool) {
 	}
 	return cfg, false
 }
+
 func targetKey(cfg UIConfig, anonymous bool) string {
 	if anonymous {
 		return store.HashSHA256(cfg.ServerURL)
 	}
 	return store.HashSHA256(cfg.ServerURL + "|" + cfg.TenantID + "|" + cfg.DeviceID)
 }
+
 func (r *Reporter) assemble(ctx context.Context, p ReportParams, anonymous bool) (report.Request, error) {
 	var b [16]byte
 	rand.Read(b[:])
@@ -183,11 +189,15 @@ func (r *Reporter) Call(ctx context.Context, m string, p ReportParams) (any, err
 	target := targetKey(cfg, !enrolled)
 	// Changing logs between preview and submit must not silently add data.
 	fields := p
+	fields.PreviewID = ""
 	fields.ShellLogs = ""
 	fields.UIErrors = nil
 	raw, _ := json.Marshal(fields)
 	key := store.HashSHA256(target + string(raw))
 	q := r.preview
+	if m == "submit_report" && p.PreviewID != "" && (p.PreviewID != q.Request.ClientReportID || r.previewKey != key) {
+		return nil, errors.New("预览已失效，请重新查看将发送的内容")
+	}
 	if m == "preview_report" || r.previewKey != key {
 		req, err := r.assemble(ctx, p, !enrolled)
 		if err != nil {
@@ -200,8 +210,6 @@ func (r *Reporter) Call(ctx context.Context, m string, p ReportParams) (any, err
 		r.preview = q
 		return q.Request, nil
 	}
-	r.previewKey = ""
-	r.preview = queuedReport{}
 	id, err := r.post(ctx, q)
 	result := ReportResult{Status: "sent", ID: id, Message: "已发送，编号 " + id}
 	if err != nil {
@@ -213,6 +221,8 @@ func (r *Reporter) Call(ctx context.Context, m string, p ReportParams) (any, err
 		}
 		result = ReportResult{Status: "queued", Message: "已保存，联网后自动发送"}
 	}
+	r.previewKey = ""
+	r.preview = queuedReport{}
 	if len(p.CrashIDs) > 0 {
 		_ = DismissCrashes(r.Dir, p.CrashIDs, false)
 	}
@@ -267,7 +277,7 @@ func (r *Reporter) post(ctx context.Context, q queuedReport) (string, error) {
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		_ = ProcessLog(r.Dir, "agent").Line("WARN", "report", fmt.Sprintf("HTTP %d", resp.StatusCode))
-		if resp.StatusCode == 400 || resp.StatusCode == 413 {
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 408 && resp.StatusCode != 429 {
 			return "", errRejected
 		}
 		return "", errors.New("上报请求失败")
@@ -283,7 +293,9 @@ func (r *Reporter) post(ctx context.Context, q queuedReport) (string, error) {
 	}
 	return res.ID, nil
 }
+
 func (r *Reporter) outbox() string { return filepath.Join(r.Dir, "reports", "outbox") }
+
 func (r *Reporter) queue(q queuedReport) error {
 	dir := r.outbox()
 	unlock, err := reportLock(dir)
@@ -316,6 +328,7 @@ func (r *Reporter) queue(q queuedReport) error {
 	}
 	return nil
 }
+
 func (r *Reporter) retry(ctx context.Context) {
 	dir := r.outbox()
 	files, _ := os.ReadDir(dir)
@@ -339,10 +352,12 @@ func (r *Reporter) retry(ctx context.Context) {
 		}
 	}
 }
+
 func (c *Core) reportLoop(ctx context.Context) {
 	ticker := time.NewTicker(30 * time.Minute)
 	defer ticker.Stop()
 	for {
+		c.reports.retry(ctx)
 		if list, err := PendingCrashes(c.stateDir); err == nil && len(list) > 0 {
 			c.mu.Lock()
 			auto := c.cfg.AutoSendCrashReports
@@ -355,7 +370,6 @@ func (c *Core) reportLoop(ctx context.Context) {
 				_, _ = c.reports.Call(ctx, "submit_report", p)
 			}
 		}
-		c.reports.retry(ctx)
 		select {
 		case <-ctx.Done():
 			return

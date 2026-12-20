@@ -36,6 +36,7 @@ type ClientReport struct {
 	CreatedAt   int64           `json:"createdAt"`
 	UpdatedAt   int64           `json:"updatedAt"`
 }
+
 type ServerError struct {
 	Fingerprint string `json:"fingerprint"`
 	Level       string `json:"level"`
@@ -154,6 +155,7 @@ func (s *Store) Reports(f ReportFilter) ([]ClientReport, error) {
 	}
 	return out, rows.Err()
 }
+
 func (s *Store) UpsertServerErrors(batch []ServerError) error {
 	if len(batch) == 0 {
 		return nil
@@ -173,6 +175,7 @@ func (s *Store) UpsertServerErrors(batch []ServerError) error {
 	}
 	return tx.Commit()
 }
+
 func (s *Store) ServerErrors(f ReportFilter) ([]ServerError, error) {
 	rows, err := s.db.Query(`SELECT fingerprint,level,component,message,count,first_seen,last_seen,resolved_at,reopened,CASE WHEN ?<>'' THEN stack ELSE '' END,CASE WHEN ?<>'' THEN context ELSE '' END
  FROM server_errors WHERE (?='' OR fingerprint=?) AND (?='' OR component=?) AND (? NOT IN ('open','resolved') OR (resolved_at=0)=(?='open'))
@@ -191,6 +194,7 @@ func (s *Store) ServerErrors(f ReportFilter) ([]ServerError, error) {
 	}
 	return out, rows.Err()
 }
+
 func (s *Store) ErrorSummary() (int, int, error) {
 	var a, b int
 	err := s.db.QueryRow("SELECT (SELECT count(*) FROM client_reports WHERE status='new'),(SELECT count(*) FROM server_errors WHERE resolved_at=0)").Scan(&a, &b)
@@ -229,6 +233,7 @@ func (s *Store) ChangeError(actor, action, id string, status, note *string) erro
 	}
 	return tx.Commit()
 }
+
 func (s *Store) PruneErrors() error {
 	now := s.Now().Unix()
 	for _, q := range []string{

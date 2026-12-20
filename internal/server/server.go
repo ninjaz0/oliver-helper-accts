@@ -40,6 +40,7 @@ type Config struct {
 // Server ties together Store, OAuth Client, Coordinator, Hub, and embedded Web UI.
 type Server struct {
 	errors              *ErrorRecorder
+	reportSlots         chan struct{}
 	store               *store.Store
 	oauth               *oauth.Client
 	coord               *scheduler.Coordinator
@@ -65,7 +66,9 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 			rec.Record(context.Background(), "error", "hub", "设备推送队列已满", map[string]string{"deviceId": id})
 		}
 	}
-	return &Server{errors: rec,
+	return &Server{
+		errors:        rec,
+		reportSlots:   make(chan struct{}, 8),
 		store:         st,
 		oauth:         oa,
 		coord:         coord,

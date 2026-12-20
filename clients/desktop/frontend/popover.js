@@ -85,7 +85,7 @@ function render() {
   renderHead(v);
   // Read-only rejects every write (contract §4): a confirm drawer left open would only fail.
   if (ro && S.drawer && S.drawer !== 'quit') closeDrawers(true, true);
-  const list = notices.items(v, session.coreError, { exclude: lifecycleTexts(lc), readOnly: ro });
+  const list = notices.items(v, session.coreError, { lastError:snap?.lastError, exclude: lifecycleTexts(lc), readOnly: ro });
   renderNoticeSlot(slot, list, notices.page, noticeHandlers);
   renderLifecycle(life, v, {
     busy: S.busy, hintPlaced: !!hintRowId(v), exportLabel: '导出诊断', handlers: lifeHandlers,

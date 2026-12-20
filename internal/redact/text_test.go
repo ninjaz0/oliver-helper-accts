@@ -6,7 +6,7 @@ import (
 )
 
 func TestText(t *testing.T) {
-	for _, s := range []string{"https://user:SECRET@proxy", "Bearer SECRET", "eyJab.SECRET.abc", "sk-SECRET", "rt_SECRET", "Authorization: Basic SECRET", "-----BEGIN EC PRIVATE KEY-----\nSECRET\n-----END EC PRIVATE KEY-----", `{\"access_token\":\"SECRET\"}`} {
+	for _, s := range []string{"https://user:SECRET@proxy", "Bearer SECRET", "eyJab.SECRET.abc", "sk-SECRET", "rt_SECRET", "accts_d_SECRET", "accts_session=SECRET", "device-token=SECRET", "Authorization: Basic SECRET", "-----BEGIN EC PRIVATE KEY-----\nSECRET\n-----END EC PRIVATE KEY-----", `{\"access_token\":\"SECRET\"}`} {
 		if strings.Contains(Text(s), "SECRET") {
 			t.Error(s)
 		}

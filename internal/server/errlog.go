@@ -32,6 +32,7 @@ func newErrorRecorder(st *store.Store) *ErrorRecorder {
 	go e.run()
 	return e
 }
+
 func (e *ErrorRecorder) run() {
 	defer close(e.done)
 	ticker := time.NewTicker(time.Second)
@@ -70,6 +71,7 @@ func (e *ErrorRecorder) run() {
 		}
 	}
 }
+
 func (e *ErrorRecorder) Close() {
 	e.mu.Lock()
 	if !e.closed {
@@ -79,12 +81,15 @@ func (e *ErrorRecorder) Close() {
 	e.mu.Unlock()
 	<-e.done
 }
+
 func (e *ErrorRecorder) Record(_ context.Context, level, component, msg string, kv map[string]string) {
 	e.enqueue(level, component, msg, "", kv)
 }
+
 func (e *ErrorRecorder) RecordPanic(component string, v any, stack []byte, kv map[string]string) {
 	e.enqueue("panic", component, fmt.Sprint(v), string(stack), kv)
 }
+
 func (e *ErrorRecorder) RecoverGo(component string) {
 	if v := recover(); v != nil {
 		e.RecordPanic(component, v, debug.Stack(), nil)
@@ -92,6 +97,7 @@ func (e *ErrorRecorder) RecoverGo(component string) {
 		panic(v)
 	}
 }
+
 func (e *ErrorRecorder) enqueue(level, component, msg, stack string, kv map[string]string) {
 	if e == nil {
 		return
@@ -125,18 +131,21 @@ type responseStatus struct {
 }
 
 func (w *responseStatus) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (w *responseStatus) WriteHeader(code int) {
 	if w.code == 0 {
 		w.code = code
 	}
 	w.ResponseWriter.WriteHeader(code)
 }
+
 func (w *responseStatus) Write(p []byte) (int, error) {
 	if w.code == 0 {
 		w.code = 200
 	}
 	return w.ResponseWriter.Write(p)
 }
+
 func (s *Server) serveRecorded(w http.ResponseWriter, r *http.Request, next http.HandlerFunc) {
 	rw := &responseStatus{ResponseWriter: w}
 	defer func() {

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/report"
 )
 
 func TestReportFiles(t *testing.T) {
@@ -41,6 +43,7 @@ func TestReportFiles(t *testing.T) {
 		t.Fatal(list, err)
 	}
 }
+
 func TestReportRetry(t *testing.T) {
 	for _, m := range []string{"preview_report", "submit_report", "get_pending_crashes", "dismiss_crash"} {
 		if !IsAllowedCoreMethod(m) {
@@ -77,12 +80,17 @@ func TestReportRetry(t *testing.T) {
 	if strings.Contains(body, "alice") || strings.Contains(body, "SECRET") || strings.Contains(body, "PRIVATE") || !strings.Contains(body, "a***@example.com") {
 		t.Fatal(body)
 	}
+	p.PreviewID = v.(report.Request).ClientReportID
+	other := Reporter{Dir: c.stateDir}
+	if _, err = other.Call(t.Context(), "submit_report", p); err == nil {
+		t.Fatal("失效预览应拒绝发送")
+	}
 	p.ShellLogs += "new event"
 	v, err = c.reports.Call(t.Context(), "submit_report", p)
 	if err != nil || v.(ReportResult).Status != "queued" {
 		t.Fatal(v, err)
 	}
-	file := filepath.Join(c.reports.outbox(), strings.Split(string(b), `"`)[3]+".json")
+	file := filepath.Join(c.reports.outbox(), p.PreviewID+".json")
 	if _, err = os.Stat(file); err != nil {
 		t.Fatal(err)
 	}

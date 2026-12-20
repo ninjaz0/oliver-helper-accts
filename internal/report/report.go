@@ -22,6 +22,7 @@ type Request struct {
 	Arch           string `json:"arch"`
 	Payload
 }
+
 type Payload struct {
 	OccurredAt  string         `json:"occurredAt,omitempty"`
 	Diagnostics map[string]any `json:"diagnostics,omitempty"`
@@ -29,11 +30,13 @@ type Payload struct {
 	Crash       *Crash         `json:"crash,omitempty"`
 	UIErrors    []UIError      `json:"uiErrors,omitempty"`
 }
+
 type Crash struct {
 	Process  string `json:"process"`
 	ExitCode int    `json:"exitCode"`
 	Stack    string `json:"stack"`
 }
+
 type UIError struct {
 	At      string `json:"at"`
 	Message string `json:"message"`
@@ -46,6 +49,7 @@ var requestID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,100}$`)
 func (r *Request) Valid() bool {
 	return requestID.MatchString(r.ClientReportID) && slices.Contains([]string{"manual", "error", "crash"}, r.Kind) && slices.Contains([]string{"connect", "switch", "login", "update", "crash", "other"}, r.Category)
 }
+
 func Limit(s string, n int) string {
 	for i := range s {
 		if n == 0 {
@@ -55,6 +59,7 @@ func Limit(s string, n int) string {
 	}
 	return s
 }
+
 func Bytes(s string, n int) string {
 	if len(s) <= n {
 		return s
@@ -65,13 +70,14 @@ func Bytes(s string, n int) string {
 	return s[:n]
 }
 
-var private = regexp.MustCompile(`(?i)token|password|authorization|cookie|secret|private.?key|cert(?:ificate|pem)|auth\.json|stash\.json|api.?key|^(code|state|key|rt|at_token)$`)
+var private = regexp.MustCompile(`(?i)token|password|authorization|cookie|secret|private.?key|cert(?:ificate|pem)|auth\.json|stash\.json|api.?key|^(auth|stash|cert|pem|code|state|key|rt|at_token|private|credentials|accts_session)$`)
 var home = regexp.MustCompile(`(?i)(?:[A-Z]:)?[/\\](?:users|home)[/\\][^/\\\s]+`)
 var mail = regexp.MustCompile(`[\pL0-9_.+%-]+@[\pL0-9_.-]+`)
 
 func Diagnostic(s string) string {
 	return mail.ReplaceAllStringFunc(home.ReplaceAllString(redact.Text(s), "~"), redact.Email)
 }
+
 func sanitize(v any, depth int, cloud bool) any {
 	if depth > 20 {
 		return nil
@@ -92,12 +98,17 @@ func sanitize(v any, depth int, cloud bool) any {
 			if private.MatchString(k) {
 				continue
 			}
+			if !cloud && strings.EqualFold(k, "label") {
+				out[k] = "***"
+				continue
+			}
 			out[Diagnostic(k)] = sanitize(y, depth+1, depth == 0 && k == "grant" || cloud && (k == "label" || k == "email"))
 		}
 		return out
 	}
 	return v
 }
+
 func (r *Request) Sanitize() {
 	r.Title = Limit(strings.SplitN(Diagnostic(r.Title), "\n", 2)[0], 240)
 	r.Description = Limit(Diagnostic(r.Description), 4000)
