@@ -99,3 +99,24 @@ func TestReportRetry(t *testing.T) {
 		t.Fatal(calls.Load(), err)
 	}
 }
+
+func TestFallbackOnlyUsesShellCrashes(t *testing.T) {
+	dir := t.TempDir()
+	RecordCrash(dir, "agent", "recovered_panic", 0, "后台堆栈")
+	RecordCrash(dir, "desktop", "recovered_panic", 0, "桌面堆栈")
+	r := Reporter{Dir: dir}
+	list, err := r.Pending()
+	if err != nil || len(list) != 1 || list[0].Process != "desktop" {
+		t.Fatal(list, err)
+	}
+	if _, err = r.Call(t.Context(), "dismiss_crash", ReportParams{All: true}); err != nil {
+		t.Fatal(err)
+	}
+	list, err = PendingCrashes(dir)
+	if err != nil || len(list) != 1 || list[0].Process != "agent" {
+		t.Fatal(list, err)
+	}
+	if _, err = r.Call(t.Context(), "preview_report", ReportParams{Kind: "crash", Category: "crash", CrashIDs: []string{list[0].ID}}); err == nil {
+		t.Fatal("匿名回退不应包含后台堆栈")
+	}
+}

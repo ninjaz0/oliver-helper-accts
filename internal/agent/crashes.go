@@ -99,6 +99,7 @@ func updateCrashes(dir string, remove []string, all bool) ([]PendingCrash, error
 			c.Kind = "recovered_panic"
 		}
 		if _, tail, ok := strings.Cut(name, "-helper-"); ok {
+			c.Kind = "helper"
 			_, _ = fmt.Sscanf(tail, "%d.log", &c.ExitCode)
 		}
 		if !slices.ContainsFunc(list, func(x PendingCrash) bool { return x.ID == name }) {

@@ -105,6 +105,9 @@ func (r *Reporter) assemble(ctx context.Context, p ReportParams, anonymous bool)
 			if !slices.Contains(p.CrashIDs, item.ID) {
 				continue
 			}
+			if r.Core == nil && item.Process != "desktop" && item.Kind != "helper" {
+				return req, errors.New("请在后台服务恢复后上报此记录")
+			}
 			if req.Crash == nil {
 				req.Crash = &report.Crash{Process: item.Process, ExitCode: item.ExitCode, Stack: item.Stack}
 				req.OccurredAt = item.At
@@ -173,12 +176,35 @@ func (r *Reporter) assemble(ctx context.Context, p ReportParams, anonymous bool)
 	}
 }
 
+// Pending limits fallback operations to shell records, including helper
+// exits observed by the shell. The helper owns its own runtime tracebacks.
+func (r *Reporter) Pending() ([]PendingCrash, error) {
+	list, err := PendingCrashes(r.Dir)
+	if r.Core == nil {
+		list = slices.DeleteFunc(list, func(c PendingCrash) bool { return c.Process != "desktop" && c.Kind != "helper" })
+	}
+	return list, err
+}
+
 func (r *Reporter) Call(ctx context.Context, m string, p ReportParams) (any, error) {
 	switch m {
 	case "get_pending_crashes":
-		return PendingCrashes(r.Dir)
+		return r.Pending()
 	case "dismiss_crash":
-		return true, DismissCrashes(r.Dir, []string{p.ID}, p.All)
+		if r.Core != nil {
+			return true, DismissCrashes(r.Dir, []string{p.ID}, p.All)
+		}
+		list, err := r.Pending()
+		if err != nil {
+			return nil, err
+		}
+		var ids []string
+		for _, c := range list {
+			if p.All || p.ID == c.ID {
+				ids = append(ids, c.ID)
+			}
+		}
+		return true, DismissCrashes(r.Dir, ids, false)
 	case "preview_report", "submit_report":
 	default:
 		return nil, errors.New("未知操作")

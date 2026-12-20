@@ -986,12 +986,19 @@ func (s *Shell) checkCrashes() {
 	case <-s.coreCtx.Done():
 		return
 	}
-	list, err := agent.PendingCrashes(s.bridge.fallback.Dir)
+	connected := s.core.background().Connected
+	var list []agent.PendingCrash
+	var err error
+	if connected {
+		list, err = agent.PendingCrashes(s.bridge.fallback.Dir)
+	} else {
+		list, err = s.bridge.fallback.Pending()
+	}
 	if err != nil || len(list) == 0 {
 		return
 	}
 	if s.core.Snapshot().Config.AutoSendCrashReports {
-		if !s.core.background().Connected {
+		if !connected {
 			p := agent.ReportParams{Kind: "crash", Category: "crash", IncludeLogs: true, AppVersion: AppVersion, ShellLogs: agent.ProcessLog(s.bridge.fallback.Dir, "desktop").Tail(128 << 10)}
 			for _, c := range list {
 				p.CrashIDs = append(p.CrashIDs, c.ID)

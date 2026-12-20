@@ -1536,6 +1536,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			}
 		}
 		c.mu.Lock()
+		prev := c.cfg
 		if p.AutoSendCrashReports != nil {
 			c.cfg.AutoSendCrashReports = *p.AutoSendCrashReports
 		}
@@ -1552,6 +1553,9 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			c.cfg.Theme = *normalizedTheme
 		}
 		err := c.saveConfigLocked()
+		if err != nil {
+			c.cfg = prev
+		}
 		c.mu.Unlock()
 		if err != nil {
 			return nil, err

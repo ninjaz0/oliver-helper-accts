@@ -507,3 +507,5 @@
 ### 本地反馈接口
 
 Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`preview_report` 和 `submit_report`，只读模式也可用。后两者接受类型、分类、标题、描述、联系方式、`includeLogs` 和 `crashIds`。桌面壳通过 `record_ui_error` 收集错误，发送前补充版本和可选附件。预览返回脱敏后的完整请求，提交时可传 `previewId`（预览的 `clientReportId`）锁定内容，预览失效须重新查看。返回 `status=sent|queued`、`message` 及发送成功时的 `id`。重试成功发出 `report_sent` 事件。自动发送由 `update_preferences` 的 `autoSendCrashReports` 控制，默认关闭。
+
+当 Core 不可用时，桌面壳仅以匿名身份提交用户填写的内容、壳日志、界面错误和壳采集的崩溃记录（包括壳观察到的子进程非预期退出）。Agent 自行生成的运行时崩溃栈保留在本机，等 Core 恢复后处理。发件箱按服务端地址和原身份范围重试，匿名报告重试时仍为匿名。
