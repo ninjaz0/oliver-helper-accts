@@ -27,10 +27,8 @@ struct MenuBarPopoverView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             headerRow
-
-            Divider()
 
             accountSection
 
@@ -67,29 +65,23 @@ struct MenuBarPopoverView: View {
             }
 
             if let err = store.bannerError, !err.isEmpty {
-                Text(err)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
+                NoticeBanner(symbol: "exclamationmark.circle.fill", text: err, tone: .danger)
             } else if let ok = store.bannerNotice, !ok.isEmpty {
-                Text(ok)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                NoticeBanner(symbol: "info.circle.fill", text: ok, tone: .neutral)
             }
 
-            actionButtons
+            VStack(spacing: 8) {
+                actionButtons
 
-            if swapState != .hidden && !needsReturnRetry {
-                swapButton
+                if swapState != .hidden && !needsReturnRetry {
+                    swapButton
+                }
             }
-
-            Divider()
 
             footerRow
         }
         .padding(14)
-        .frame(width: 300)
+        .frame(width: 320)
         .onAppear {
             // Reflect any personal login detected on disk; never race an in-flight user action.
             guard store.helperReady, store.busyAction == nil else { return }
@@ -100,28 +92,23 @@ struct MenuBarPopoverView: View {
     // MARK: - Header
 
     private var headerRow: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(statusColor)
-                .frame(width: 8, height: 8)
-            Text(MinimalDisplay.deviceDisplayName(for: snap))
-                .font(.headline)
-                .lineLimit(1)
-            Spacer()
-            Text(MinimalDisplay.statusText(for: snap))
-                .font(.caption)
-                .foregroundStyle(.secondary)
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(MinimalDisplay.deviceDisplayName(for: snap))
+                    .font(.system(size: 14, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if let tenant = snap.config.tenantName, !tenant.isEmpty {
+                    Text(tenant)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 8)
+            StatusPill(text: MinimalDisplay.statusText(for: snap), tone: StatusStyle.tone(for: snap))
         }
-    }
-
-    private var statusColor: Color {
-        if !snap.enrolled { return .secondary }
-        if isReturnInFlight || needsReturnRetry || snap.personalSwitch || snap.offlineWiped || snap.connectionState == "cert_expired" || snap.connectionState == "reconnecting" {
-            return .orange
-        }
-        if snap.connectionState == "revoked" { return .red }
-        if snap.connectionState == "online" { return .green }
-        return .secondary
+        .padding(.horizontal, 2)
     }
 
     // MARK: - Unified Account Switcher
@@ -129,91 +116,42 @@ struct MenuBarPopoverView: View {
     @ViewBuilder
     private var accountSection: some View {
         if items.isEmpty {
-            Text(snap.enrolled ? "暂无可用账号" : "未登录")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 6)
-        } else if items.count <= 5 {
-            VStack(spacing: 4) {
-                ForEach(items) { item in
-                    accountRow(item)
-                }
+            HStack(spacing: 8) {
+                Image(systemName: snap.enrolled ? "tray" : "person.crop.circle.badge.questionmark")
+                    .foregroundStyle(.secondary)
+                Text(snap.enrolled ? "暂无可用账号" : "未登录")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 16)
+            .cardBackground()
+        } else if items.count <= 5 {
+            accountList
+                .cardBackground()
         } else {
             ScrollView {
-                VStack(spacing: 4) {
-                    ForEach(items) { item in
-                        accountRow(item)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                accountList
             }
             .frame(height: 220)
+            .cardBackground()
         }
     }
 
-    private func accountRow(_ item: AccountSwitcherItem) -> some View {
-        Button {
-            handleAccountTap(item)
-        } label: {
-            HStack(spacing: 8) {
-                Group {
-                    if store.switchingTargetId == item.id {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else if item.isActive {
-                        Image(systemName: "checkmark")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.tint)
-                    } else {
-                        Color.clear
-                    }
+    private var accountList: some View {
+        VStack(spacing: 2) {
+            ForEach(items) { item in
+                PopoverAccountRow(
+                    item: item,
+                    isSwitching: store.switchingTargetId == item.id
+                ) {
+                    handleAccountTap(item)
                 }
-                .frame(width: 14, height: 14)
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(item.title)
-                        .font(.subheadline.weight(item.isActive ? .medium : .regular))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if let sub = item.subtitle, !sub.isEmpty {
-                        Text(sub)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-
-                Spacer(minLength: 6)
-
-                VStack(alignment: .trailing, spacing: 1) {
-                    Text(item.tag)
-                        .font(.caption2.weight(.medium))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(tagBackground(for: item))
-                        .foregroundStyle(tagForeground(for: item))
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                    if let rem = item.remaining {
-                        Text(rem)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                    }
-                }
+                .disabled(store.busyAction != nil || isReturnInFlight || needsReturnRetry)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(item.isActive ? Color.accentColor.opacity(0.12) : Color.clear)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .disabled(store.busyAction != nil || isReturnInFlight || needsReturnRetry)
+        .padding(4)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func handleAccountTap(_ item: AccountSwitcherItem) {
@@ -227,109 +165,112 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    private func tagBackground(for item: AccountSwitcherItem) -> Color {
-        if item.source == .personal { return Color.secondary.opacity(0.14) }
-        return item.isLease ? Color.green.opacity(0.15) : Color.accentColor.opacity(0.14)
-    }
-
-    private func tagForeground(for item: AccountSwitcherItem) -> Color {
-        if item.source == .personal { return .secondary }
-        return item.isLease ? .green : .accentColor
-    }
-
     // MARK: - Contextual Notices & Return Progress
 
     private struct Notice {
+        let symbol: String
         let text: String
+        let tone: Tone
         let dismissible: Bool
     }
 
     private var contextualNotice: Notice? {
         if needsReturnRetry {
-            return Notice(text: "归还中断，请点击重试完成归还。", dismissible: false)
+            return Notice(symbol: "exclamationmark.triangle.fill", text: "归还中断，请点击重试完成归还。", tone: .warning, dismissible: false)
         }
         if snap.connectionState == "cert_expired" {
-            return Notice(text: "登录凭证已过期，本地登录未受影响。", dismissible: false)
+            return Notice(symbol: "exclamationmark.triangle.fill", text: "登录凭证已过期，本地登录未受影响。", tone: .warning, dismissible: false)
         }
         if snap.connectionState == "revoked" {
-            return Notice(text: "登录已失效，已恢复原登录。", dismissible: false)
+            return Notice(symbol: "xmark.octagon.fill", text: "登录已失效，已恢复原登录。", tone: .danger, dismissible: false)
         }
         if snap.personalSwitch {
-            return Notice(text: "检测到账号已切换，已暂停同步。", dismissible: false)
+            return Notice(symbol: "pause.circle.fill", text: "检测到账号已切换，已暂停同步。", tone: .warning, dismissible: false)
         }
         if snap.offlineWiped {
-            return Notice(text: "已断线，暂清托管登录，重连后自动恢复。", dismissible: false)
+            return Notice(symbol: "wifi.slash", text: "已断线，暂清托管登录，重连后自动恢复。", tone: .warning, dismissible: false)
         }
         if snap.desktopHint && snap.desktopRunning {
-            return Notice(text: "ChatGPT 正在运行，未生效请重启。", dismissible: true)
+            return Notice(symbol: "arrow.triangle.2.circlepath", text: "ChatGPT 正在运行，未生效请重启。", tone: .accent, dismissible: true)
         }
         return nil
     }
 
     private func noticeRow(_ notice: Notice) -> some View {
-        HStack(spacing: 6) {
-            Text(notice.text)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+        NoticeBanner(symbol: notice.symbol, text: notice.text, tone: notice.tone) {
             if notice.dismissible {
-                Spacer()
                 Button("知道了") {
                     Task { await store.dismissDesktopHint() }
                 }
-                .buttonStyle(.borderless)
-                .font(.caption)
+                .buttonStyle(SubtleButtonStyle())
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 
     private var returnProgressRow: some View {
         let stage = snap.returnStage ?? "uploading"
         return HStack(spacing: 6) {
             stepLabel("上传", active: stage == "uploading", done: stage == "wiping" || stage == "confirming" || stage == "done")
-            Text("→").font(.caption2).foregroundStyle(.tertiary)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 8, weight: .semibold))
+                .foregroundStyle(.tertiary)
             stepLabel("清理", active: stage == "wiping" || stage == "confirming", done: stage == "done")
-            Text("→").font(.caption2).foregroundStyle(.tertiary)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 8, weight: .semibold))
+                .foregroundStyle(.tertiary)
             stepLabel("完成", active: stage == "done", done: stage == "done")
             Spacer()
             if stage != "done" {
                 ProgressView().controlSize(.small)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(Color.orange.opacity(0.10))
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.orange.opacity(0.10))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.22), lineWidth: 0.5)
+        )
     }
 
     private func stepLabel(_ text: String, active: Bool, done: Bool) -> some View {
-        Text(text)
-            .font(.caption.weight(active ? .semibold : .regular))
-            .foregroundStyle(done ? .green : active ? .primary : .secondary)
+        HStack(spacing: 3) {
+            if done {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.green)
+            }
+            Text(text)
+                .font(.caption.weight(active ? .semibold : .regular))
+                .foregroundStyle(done ? Color.green : active ? Color.primary : Color.secondary)
+        }
     }
 
     private func inlineConfirmBox(text: String, confirmLabel: String, onConfirm: @escaping () -> Void, onCancel: @escaping () -> Void) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(text)
-                .font(.caption)
-                .foregroundStyle(.primary)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "arrow.uturn.backward.circle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.orange)
+                Text(text)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack(spacing: 8) {
+                Spacer()
                 Button("取消", action: onCancel)
                     .controlSize(.small)
-                Spacer()
                 Button(confirmLabel, action: onConfirm)
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
             }
         }
-        .padding(8)
-        .background(Color.secondary.opacity(0.09))
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .padding(10)
+        .cardBackground(cornerRadius: 8)
     }
 
     // MARK: - Managed-pool swap
@@ -339,30 +280,39 @@ struct MenuBarPopoverView: View {
     @ViewBuilder
     private var swapButton: some View {
         if let label = swapState.label {
-            Button(label) {
+            Button {
                 ui.pendingLeaseSwitch = nil
                 ui.confirmReturnLease = false
                 ui.swapReason = ""
                 ui.swapFormOpen = true
+            } label: {
+                Label(label, systemImage: swapState == .pending ? "hourglass" : "arrow.left.arrow.right")
+                    .labelStyle(.titleAndIcon)
+                    .frame(maxWidth: .infinity)
             }
-            .frame(maxWidth: .infinity)
+            .buttonStyle(.bordered)
+            .controlSize(.large)
             .disabled(swapState != .available || store.busyAction != nil || isReturnInFlight)
         }
     }
 
     private var swapForm: some View {
         @Bindable var form = store.popoverUI
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 8) {
+            Label("申请换号", systemImage: "arrow.left.arrow.right")
+                .labelStyle(.titleAndIcon)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
             TextField("原因（可选）", text: $form.swapReason)
                 .textFieldStyle(.roundedBorder)
                 .font(.caption)
             HStack(spacing: 8) {
-                Button("取消") { ui.swapFormOpen = false }
-                    .controlSize(.small)
-                Spacer()
                 if store.busyAction == "swap" {
                     ProgressView().controlSize(.small)
                 }
+                Spacer()
+                Button("取消") { ui.swapFormOpen = false }
+                    .controlSize(.small)
                 Button("提交") {
                     let reason = ui.swapReason
                     Task {
@@ -377,64 +327,63 @@ struct MenuBarPopoverView: View {
                 .disabled(store.busyAction != nil)
             }
         }
-        .padding(8)
-        .background(Color.secondary.opacity(0.09))
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .padding(10)
+        .cardBackground(cornerRadius: 8)
     }
 
     // MARK: - Action Buttons (max 2)
 
+    private func actionButton(_ title: String, symbol: String, prominent: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: symbol)
+                .labelStyle(.titleAndIcon)
+                .frame(maxWidth: .infinity)
+        }
+        .modifier(ActionButtonStyle(prominent: prominent))
+        .controlSize(.large)
+    }
+
     @ViewBuilder
     private var actionButtons: some View {
         if needsReturnRetry {
-            Button("重试归还") {
+            actionButton("重试归还", symbol: "arrow.clockwise", prominent: true) {
                 Task { await store.voluntaryReturn() }
             }
-            .buttonStyle(.borderedProminent)
-            .frame(maxWidth: .infinity)
             .disabled(store.busyAction != nil)
         } else if !snap.enrolled || snap.connectionState == "revoked" || snap.connectionState == "cert_expired" {
-            Button(snap.enrolled ? "重新登录" : "登录") {
+            actionButton(snap.enrolled ? "重新登录" : "登录", symbol: "person.crop.circle", prominent: true) {
                 openLoginWindow()
             }
-            .buttonStyle(.borderedProminent)
-            .frame(maxWidth: .infinity)
             .disabled(!store.helperReady)
         } else if hasActiveLease {
             HStack(spacing: 8) {
-                Button("同步") {
+                actionButton("同步", symbol: "arrow.triangle.2.circlepath") {
                     Task { await store.pullNow() }
                 }
-                .frame(maxWidth: .infinity)
                 .disabled(store.busyAction != nil || isReturnInFlight)
 
-                Button("归还") {
+                actionButton("归还", symbol: "arrow.uturn.backward", prominent: true) {
                     ui.pendingLeaseSwitch = nil
                     ui.confirmReturnLease = true
                 }
-                .buttonStyle(.borderedProminent)
-                .frame(maxWidth: .infinity)
                 .disabled(store.busyAction != nil || isReturnInFlight)
             }
         } else if hasActiveShare {
             HStack(spacing: 8) {
-                Button("刷新") {
+                actionButton("刷新", symbol: "arrow.clockwise") {
                     Task { await store.pullNow() }
                 }
-                .frame(maxWidth: .infinity)
                 .disabled(store.busyAction != nil)
 
-                Button("退出托管") {
+                actionButton("退出托管", symbol: "rectangle.portrait.and.arrow.right") {
                     Task { await store.restorePersonal() }
                 }
-                .frame(maxWidth: .infinity)
                 .disabled(store.busyAction != nil)
             }
         } else {
-            Button("同步") {
+            actionButton("同步", symbol: "arrow.triangle.2.circlepath") {
                 Task { await store.pullNow() }
             }
-            .frame(maxWidth: .infinity)
             .disabled(store.busyAction != nil)
         }
     }
@@ -442,39 +391,135 @@ struct MenuBarPopoverView: View {
     // MARK: - Footer
 
     private var footerRow: some View {
-        HStack {
-            Button("设置…") {
-                openWindow(id: "settings")
-                NSApp.activate(ignoringOtherApps: true)
-            }
-            .buttonStyle(.borderless)
-            .font(.caption)
-
-            if let portal = snap.config.portalUrl, !portal.isEmpty, let url = URL(string: portal) {
-                Text("·").foregroundStyle(.tertiary)
-                Button("门户 ↗") {
-                    NSWorkspace.shared.open(url)
+        VStack(spacing: 8) {
+            Divider()
+            HStack(spacing: 2) {
+                Button {
+                    openWindow(id: "settings")
+                    NSApp.activate(ignoringOtherApps: true)
+                } label: {
+                    Label("设置…", systemImage: "gearshape")
                 }
-                .buttonStyle(.borderless)
-                .font(.caption)
-            }
+                .buttonStyle(SubtleButtonStyle())
 
-            Spacer()
-
-            Button("退出") {
-                Task {
-                    await store.prepareShutdownAndQuit()
-                    NSApp.terminate(nil)
+                if let portal = snap.config.portalUrl, !portal.isEmpty, let url = URL(string: portal) {
+                    Button("门户 ↗") {
+                        NSWorkspace.shared.open(url)
+                    }
+                    .buttonStyle(SubtleButtonStyle())
                 }
+
+                Spacer()
+
+                Button {
+                    Task {
+                        await store.prepareShutdownAndQuit()
+                        NSApp.terminate(nil)
+                    }
+                } label: {
+                    Label("退出", systemImage: "power")
+                }
+                .buttonStyle(SubtleButtonStyle())
             }
-            .buttonStyle(.borderless)
-            .font(.caption)
-            .foregroundStyle(.secondary)
         }
     }
 
     private func openLoginWindow() {
         openWindow(id: "login")
         NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+// MARK: - Account row
+
+/// One switcher row: hover tint, accent selection card, mode capsule and remaining time.
+private struct PopoverAccountRow: View {
+    let item: AccountSwitcherItem
+    let isSwitching: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    init(item: AccountSwitcherItem, isSwitching: Bool, action: @escaping () -> Void) {
+        self.item = item
+        self.isSwitching = isSwitching
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                leadingIndicator
+                    .frame(width: 16, height: 16)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(item.title)
+                        .font(.subheadline.weight(item.isActive ? .semibold : .regular))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let sub = item.subtitle, !sub.isEmpty {
+                        Text(sub)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                VStack(alignment: .trailing, spacing: 2) {
+                    TagCapsule(text: item.tag, tone: item.tagTone)
+                    if let rem = item.remaining {
+                        Text(rem)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(rowFill)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(item.isActive ? Color.accentColor.opacity(0.3) : Color.clear, lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .opacity(isEnabled || item.isActive ? 1 : 0.6)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .animation(.easeOut(duration: 0.12), value: isHovered)
+    }
+
+    @ViewBuilder
+    private var leadingIndicator: some View {
+        if isSwitching {
+            ProgressView()
+                .controlSize(.small)
+        } else if item.isActive {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 14))
+                .foregroundStyle(Color.accentColor)
+        } else {
+            Image(systemName: item.source == .personal ? "laptopcomputer" : "person.crop.circle")
+                .font(.system(size: 13))
+                .foregroundStyle(.tertiary)
+        }
+    }
+
+    private var rowFill: Color {
+        if item.isActive { return Color.accentColor.opacity(0.12) }
+        if isHovered && isEnabled { return Color.primary.opacity(0.06) }
+        return Color.clear
     }
 }

@@ -9,55 +9,70 @@ struct LoginWindowView: View {
     var body: some View {
         @Bindable var form = store.loginForm
 
-        VStack(alignment: .leading, spacing: 14) {
-            Text("登录")
-                .font(.headline)
+        VStack(spacing: 18) {
+            VStack(spacing: 10) {
+                SymbolTile(symbol: "key.fill", size: 40, tone: .accent)
+                Text("Oliver ACCTS")
+                    .font(.headline)
+            }
+            .frame(maxWidth: .infinity)
 
-            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 10) {
-                GridRow {
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
                     Text("账号")
-                        .font(.caption)
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                     TextField("输入账号", text: $form.username)
                         .textFieldStyle(.roundedBorder)
+                        .controlSize(.large)
+                        .textContentType(.username)
                         .onSubmit { submit() }
                 }
 
-                GridRow {
+                VStack(alignment: .leading, spacing: 5) {
                     Text("密码")
-                        .font(.caption)
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                     SecureField("输入密码", text: $form.password)
                         .textFieldStyle(.roundedBorder)
+                        .controlSize(.large)
+                        .textContentType(.password)
                         .onSubmit { submit() }
                 }
             }
 
             if let err = form.localError ?? store.bannerError, !err.isEmpty {
-                Text(err)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
+                NoticeBanner(symbol: "exclamationmark.circle.fill", text: err, tone: .danger)
             }
 
-            Spacer(minLength: 2)
-
-            HStack {
-                Button("取消") {
+            HStack(spacing: 8) {
+                Button {
                     form.localError = nil
                     dismiss()
+                } label: {
+                    Text("取消")
+                        .frame(maxWidth: .infinity)
                 }
-                Spacer()
-                Button(store.busyAction == "login" ? "登录中…" : "登录") {
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .keyboardShortcut(.cancelAction)
+
+                Button {
                     submit()
+                } label: {
+                    Text(store.busyAction == "login" ? "登录中…" : "登录")
+                        .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
+                .controlSize(.large)
                 .keyboardShortcut(.defaultAction)
                 .disabled(store.busyAction != nil || !store.helperReady)
             }
         }
-        .padding(18)
-        .frame(width: 320)
+        .padding(.horizontal, 24)
+        .padding(.top, 22)
+        .padding(.bottom, 20)
+        .frame(width: 340)
     }
 
     private func submit() {

@@ -48,7 +48,7 @@ struct OliverACCTSApp: App {
                 }
         }
         .windowResizability(.contentSize)
-        .defaultSize(width: 520, height: 390)
+        .defaultSize(width: 560, height: 440)
 
         Window("登录", id: "login") {
             LoginWindowView(store: delegate.store)
@@ -57,6 +57,6 @@ struct OliverACCTSApp: App {
                 }
         }
         .windowResizability(.contentSize)
-        .defaultSize(width: 320, height: 195)
+        .defaultSize(width: 340, height: 260)
     }
 }

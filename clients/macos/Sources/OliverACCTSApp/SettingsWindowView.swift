@@ -19,16 +19,7 @@ struct SettingsWindowView: View {
         @Bindable var ui = store.settingsUI
 
         VStack(spacing: 0) {
-            Picker("", selection: $ui.selectedTab) {
-                ForEach(SettingsUIState.Tab.allCases) { tab in
-                    Text(tab.rawValue).tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(.horizontal, 18)
-            .padding(.top, 14)
-            .padding(.bottom, 10)
+            header(selection: $ui.selectedTab)
 
             Divider()
 
@@ -44,7 +35,8 @@ struct SettingsWindowView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .frame(width: 520, height: 390)
+        .frame(width: 560, height: 440)
+        .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             Task { await store.refreshSnapshot() }
         }
@@ -108,6 +100,22 @@ struct SettingsWindowView: View {
         }
     }
 
+
+    // MARK: - Header
+
+    private func header(selection: Binding<SettingsUIState.Tab>) -> some View {
+        HStack(spacing: 10) {
+            SymbolTile(symbol: "key.fill", size: 24, tone: .accent)
+            Text("Oliver ACCTS")
+                .font(.headline)
+            Spacer(minLength: 12)
+            PillTabBar(selection: selection)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(Color.primary.opacity(0.025))
+    }
+
     // MARK: - Managed-pool swap
 
     private var swapState: SwapControlState { MinimalDisplay.swapControlState(for: snap) }
@@ -115,6 +123,9 @@ struct SettingsWindowView: View {
     private var swapForm: some View {
         @Bindable var ui = store.settingsUI
         return HStack(spacing: 8) {
+            Image(systemName: "arrow.left.arrow.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
             TextField("原因（可选）", text: $ui.swapReason)
                 .textFieldStyle(.roundedBorder)
                 .font(.caption)
@@ -136,349 +147,381 @@ struct SettingsWindowView: View {
             .controlSize(.small)
             .disabled(store.busyAction != nil)
         }
-        .padding(8)
-        .background(Color.secondary.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .padding(10)
     }
 
     // MARK: - Tab 1: 当前
 
     private var currentTab: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(MinimalDisplay.deviceDisplayName(for: snap))
-                            .font(.headline)
-                        Text(statusSummaryLine)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        if snap.offlineWiped {
-                            Text("已断线，暂清托管登录，重连后自动恢复。")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                        }
-                    }
-                    Spacer()
-                    if !snap.enrolled {
-                        Button("登录") {
-                            openWindow(id: "login")
-                            NSApp.activate(ignoringOtherApps: true)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                    } else {
-                        Button("刷新") {
-                            Task { await store.pullNow() }
-                        }
-                        .controlSize(.small)
-                        .disabled(store.busyAction != nil)
-                    }
+            VStack(alignment: .leading, spacing: 18) {
+                heroCard
+
+                if snap.offlineWiped {
+                    NoticeBanner(symbol: "wifi.slash", text: "已断线，暂清托管登录，重连后自动恢复。", tone: .warning)
                 }
 
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("云端账号")
-                            .font(.subheadline.weight(.medium))
-                        Spacer()
-                        if let label = swapState.label {
-                            Button(label) {
-                                store.settingsUI.swapReason = ""
-                                store.settingsUI.swapFeedback = nil
-                                store.settingsUI.swapFormOpen = true
-                            }
-                            .controlSize(.small)
-                            .disabled(swapState != .available || store.busyAction != nil)
-                        }
-                    }
+                cloudSection
 
-                    if store.settingsUI.swapFormOpen && swapState == .available {
-                        swapForm
-                    } else if let feedback = store.settingsUI.swapFeedback, !feedback.isEmpty {
-                        Text(feedback)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    if cloudItems.isEmpty {
-                        Text(snap.enrolled ? "暂无分配的云端账号。" : "登录后自动同步。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, 4)
-                    } else {
-                        VStack(spacing: 4) {
-                            ForEach(cloudItems) { item in
-                                HStack(spacing: 8) {
-                                    Image(systemName: item.isActive ? "checkmark.circle.fill" : "circle")
-                                        .font(.caption)
-                                        .foregroundStyle(item.isActive ? Color.accentColor : Color.secondary)
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        HStack(spacing: 6) {
-                                            Text(item.title)
-                                                .font(.subheadline.weight(item.isActive ? .medium : .regular))
-                                                .lineLimit(1)
-                                                .truncationMode(.middle)
-                                            Text(item.tag)
-                                                .font(.caption2.weight(.medium))
-                                                .padding(.horizontal, 5)
-                                                .padding(.vertical, 1)
-                                                .background(item.isLease ? Color.green.opacity(0.15) : Color.accentColor.opacity(0.14))
-                                                .foregroundStyle(item.isLease ? .green : .accentColor)
-                                                .clipShape(RoundedRectangle(cornerRadius: 4))
-                                        }
-                                        let meta = [item.subtitle, item.remaining].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-                                        if !meta.isEmpty {
-                                            Text(meta)
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    Spacer()
-                                    if item.isActive {
-                                        if item.isLease {
-                                            Button("归还") {
-                                                store.settingsUI.confirmReturnLease = true
-                                            }
-                                            .controlSize(.small)
-                                            .disabled(store.busyAction != nil)
-                                        } else {
-                                            Button("退出托管") {
-                                                store.settingsUI.confirmRestore = true
-                                            }
-                                            .controlSize(.small)
-                                            .disabled(store.busyAction != nil)
-                                        }
-                                    } else {
-                                        Button("切换") {
-                                            if hasActiveLease {
-                                                store.settingsUI.pendingLeaseSwitch = item
-                                            } else {
-                                                Task { await store.switchAccount(to: item) }
-                                            }
-                                        }
-                                        .controlSize(.small)
-                                        .disabled(store.busyAction != nil)
-                                    }
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(item.isActive ? Color.accentColor.opacity(0.08) : Color.secondary.opacity(0.06))
-                                .clipShape(RoundedRectangle(cornerRadius: 6))
-                            }
-                        }
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("本机账号")
-                        .font(.subheadline.weight(.medium))
-
-                    if snap.personalAccounts.isEmpty {
-                        Text("暂未检测到本机账号。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, 4)
-                    } else {
-                        VStack(spacing: 4) {
-                            ForEach(snap.personalAccounts) { slot in
-                                HStack(spacing: 8) {
-                                    Image(systemName: slot.isActiveOnDisk ? "checkmark.circle.fill" : "circle")
-                                        .font(.caption)
-                                        .foregroundStyle(slot.isActiveOnDisk ? Color.accentColor : Color.secondary)
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(slot.displayName)
-                                            .font(.subheadline)
-                                            .lineLimit(1)
-                                        if let sub = slot.workspaceSuffix {
-                                            Text(sub)
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    Spacer()
-                                    if !slot.isActiveOnDisk {
-                                        Button("切换") {
-                                            let target = AccountSwitcherItem(
-                                                source: .personal,
-                                                targetId: slot.id,
-                                                title: slot.displayName,
-                                                subtitle: slot.workspaceSuffix,
-                                                tag: "本机",
-                                                remaining: nil,
-                                                isActive: false,
-                                                isLease: false
-                                            )
-                                            if hasActiveLease {
-                                                store.settingsUI.pendingLeaseSwitch = target
-                                            } else {
-                                                Task { await store.switchAccount(to: target) }
-                                            }
-                                        }
-                                        .controlSize(.small)
-                                        .disabled(store.busyAction != nil)
-
-                                        Button("移除") {
-                                            store.settingsUI.pendingRemoveSlot = slot
-                                        }
-                                        .controlSize(.small)
-                                        .disabled(store.busyAction != nil)
-                                    } else {
-                                        Text("当前")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(Color.secondary.opacity(0.06))
-                                .clipShape(RoundedRectangle(cornerRadius: 6))
-                            }
-                        }
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("最近记录")
-                        .font(.subheadline.weight(.medium))
-                    if snap.logs.isEmpty {
-                        Text("暂无记录")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(snap.logs.prefix(12)) { entry in
-                                HStack(alignment: .top, spacing: 10) {
-                                    Text(MinimalDisplay.formatTimeShort(iso: entry.at))
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 56, alignment: .leading)
-                                    Text(entry.detail)
-                                        .font(.caption)
-                                        .foregroundStyle(.primary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                        }
-                    }
-                }
+                personalSection
             }
             .padding(18)
         }
     }
 
-    private var statusSummaryLine: String {
-        var parts = [MinimalDisplay.statusText(for: snap)]
-        if let tenant = snap.config.tenantName, !tenant.isEmpty {
-            parts.append(tenant)
+    private var heroCard: some View {
+        HStack(spacing: 12) {
+            SymbolTile(
+                symbol: snap.enrolled ? "person.fill" : "person.crop.circle.badge.questionmark",
+                size: 38,
+                tone: snap.enrolled ? .accent : .neutral
+            )
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(MinimalDisplay.deviceDisplayName(for: snap))
+                        .font(.title3.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    StatusPill(text: MinimalDisplay.statusText(for: snap), tone: StatusStyle.tone(for: snap))
+                }
+                if let tenant = snap.config.tenantName, !tenant.isEmpty {
+                    Text(tenant)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 8)
+            if !snap.enrolled {
+                Button {
+                    openWindow(id: "login")
+                    NSApp.activate(ignoringOtherApps: true)
+                } label: {
+                    Label("登录", systemImage: "person.crop.circle")
+                        .labelStyle(.titleAndIcon)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
+            } else {
+                Button {
+                    Task { await store.pullNow() }
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                        .labelStyle(.titleAndIcon)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                .disabled(store.busyAction != nil)
+            }
         }
-        return parts.joined(separator: " · ")
+        .padding(14)
+        .cardBackground(cornerRadius: 12)
     }
 
-    // MARK: - Tab 2: 环境
+    private var cloudSection: some View {
+        SectionCard("云端账号") {
+            if let label = swapState.label {
+                Button {
+                    store.settingsUI.swapReason = ""
+                    store.settingsUI.swapFeedback = nil
+                    store.settingsUI.swapFormOpen = true
+                } label: {
+                    Label(label, systemImage: swapState == .pending ? "hourglass" : "arrow.left.arrow.right")
+                        .labelStyle(.titleAndIcon)
+                }
+                .controlSize(.small)
+                .disabled(swapState != .available || store.busyAction != nil)
+            }
+        } content: {
+            if store.settingsUI.swapFormOpen && swapState == .available {
+                swapForm
+                CardDivider(leading: 0)
+            } else if let feedback = store.settingsUI.swapFeedback, !feedback.isEmpty {
+                Text(feedback)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                CardDivider(leading: 0)
+            }
 
-    private var environmentTab: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("已检测组件")
-                        .font(.subheadline.weight(.medium))
-                    envRow("Codex CLI", value: snap.appInfo.codexCliVersion.isEmpty ? "未检测到" : snap.appInfo.codexCliVersion)
-                    envRow(
-                        "桌面端",
-                        value: snap.appInfo.desktopAppName.isEmpty
-                            ? "未检测到"
-                            : "\(snap.appInfo.desktopAppName) \(snap.appInfo.desktopAppVersion)\(snap.desktopRunning ? " · 运行中" : "")"
-                    )
-                    if let embedded = snap.appInfo.desktopEmbeddedCliVersion, !embedded.isEmpty {
-                        envRow("内置 CLI", value: embedded)
+            if cloudItems.isEmpty {
+                emptyRow(symbol: "cloud", text: snap.enrolled ? "暂无分配的云端账号。" : "登录后自动同步。")
+            } else {
+                VStack(spacing: 2) {
+                    ForEach(cloudItems) { item in
+                        cloudRow(item)
                     }
                 }
+                .padding(4)
+            }
+        }
+    }
 
-                Divider()
-
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("凭据目录")
-                            .font(.subheadline.weight(.medium))
-                        Spacer()
-                        Button("添加目录…") {
-                            addCodexHomeFolder()
+    private func cloudRow(_ item: AccountSwitcherItem) -> some View {
+        HoverRow(isSelected: item.isActive) {
+            HStack(spacing: 10) {
+                Image(systemName: item.isActive ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 14))
+                    .foregroundStyle(item.isActive ? Color.accentColor : Color.secondary.opacity(0.6))
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(item.title)
+                            .font(.body.weight(item.isActive ? .semibold : .regular))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        TagCapsule(text: item.tag, tone: item.tagTone)
+                    }
+                    let meta = [item.subtitle, item.remaining].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+                    if !meta.isEmpty {
+                        Text(meta)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 8)
+                if item.isActive {
+                    if item.isLease {
+                        Button("归还") {
+                            store.settingsUI.confirmReturnLease = true
+                        }
+                        .controlSize(.small)
+                        .disabled(store.busyAction != nil)
+                    } else {
+                        Button("退出托管") {
+                            store.settingsUI.confirmRestore = true
                         }
                         .controlSize(.small)
                         .disabled(store.busyAction != nil)
                     }
-
-                    ForEach(snap.homes) { home in
-                        HStack(spacing: 8) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(home.path)
-                                        .font(.caption.monospaced())
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    if home.isPrimary {
-                                        Text("主目录")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                Text(homeSubtitle(home))
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if snap.homes.count > 1 && !(home.isPrimary && hasActiveLease) {
-                                Button("移除") {
-                                    let next = snap.homes.map(\.path).filter { $0 != home.path }
-                                    Task { await store.updateCodexHomes(next) }
-                                }
-                                .controlSize(.small)
-                                .disabled(store.busyAction != nil)
-                            }
+                } else {
+                    Button("切换") {
+                        if hasActiveLease {
+                            store.settingsUI.pendingLeaseSwitch = item
+                        } else {
+                            Task { await store.switchAccount(to: item) }
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.secondary.opacity(0.06))
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    .controlSize(.small)
+                    .disabled(store.busyAction != nil)
+                }
+            }
+        }
+    }
+
+    private var personalSection: some View {
+        SectionCard("本机账号") {
+            if snap.personalAccounts.isEmpty {
+                emptyRow(symbol: "laptopcomputer", text: "暂未检测到本机账号。")
+            } else {
+                VStack(spacing: 2) {
+                    ForEach(snap.personalAccounts) { slot in
+                        personalRow(slot)
+                    }
+                }
+                .padding(4)
+            }
+        }
+    }
+
+    private func personalRow(_ slot: PersonalSlotMeta) -> some View {
+        HoverRow {
+            HStack(spacing: 10) {
+                SymbolTile(symbol: "laptopcomputer", size: 24, tone: slot.isActiveOnDisk ? .accent : .neutral)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(slot.displayName)
+                        .font(.body.weight(slot.isActiveOnDisk ? .semibold : .regular))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let sub = slot.workspaceSuffix {
+                        Text(sub)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 8)
+                if !slot.isActiveOnDisk {
+                    Button("切换") {
+                        let target = AccountSwitcherItem(
+                            source: .personal,
+                            targetId: slot.id,
+                            title: slot.displayName,
+                            subtitle: slot.workspaceSuffix,
+                            tag: "本机",
+                            remaining: nil,
+                            isActive: false,
+                            isLease: false
+                        )
+                        if hasActiveLease {
+                            store.settingsUI.pendingLeaseSwitch = target
+                        } else {
+                            Task { await store.switchAccount(to: target) }
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(store.busyAction != nil)
+
+                    Button("移除") {
+                        store.settingsUI.pendingRemoveSlot = slot
+                    }
+                    .controlSize(.small)
+                    .disabled(store.busyAction != nil)
+                } else {
+                    TagCapsule(text: "当前", tone: .accent)
+                }
+            }
+        }
+    }
+
+    private func emptyRow(symbol: String, text: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol)
+                .foregroundStyle(.tertiary)
+            Text(text)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+    }
+
+    // MARK: - Tab 2: 环境
+
+    private struct EnvItem: Identifiable {
+        let id: String
+        let symbol: String
+        let value: String
+    }
+
+    private var envItems: [EnvItem] {
+        var list = [
+            EnvItem(
+                id: "Codex CLI",
+                symbol: "terminal",
+                value: snap.appInfo.codexCliVersion.isEmpty ? "未检测到" : snap.appInfo.codexCliVersion
+            ),
+            EnvItem(
+                id: "桌面端",
+                symbol: "macwindow",
+                value: snap.appInfo.desktopAppName.isEmpty
+                    ? "未检测到"
+                    : "\(snap.appInfo.desktopAppName) \(snap.appInfo.desktopAppVersion)\(snap.desktopRunning ? " · 运行中" : "")"
+            ),
+        ]
+        if let embedded = snap.appInfo.desktopEmbeddedCliVersion, !embedded.isEmpty {
+            list.append(EnvItem(id: "内置 CLI", symbol: "cpu", value: embedded))
+        }
+        return list
+    }
+
+    private var environmentTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                SectionCard("已检测组件") {
+                    ForEach(Array(envItems.enumerated()), id: \.element.id) { index, item in
+                        if index > 0 {
+                            CardDivider(leading: 46)
+                        }
+                        envRow(item)
                     }
                 }
 
-                Divider()
+                SectionCard("凭据目录") {
+                    Button {
+                        addCodexHomeFolder()
+                    } label: {
+                        Label("添加目录…", systemImage: "plus")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .controlSize(.small)
+                    .disabled(store.busyAction != nil)
+                } content: {
+                    if snap.homes.isEmpty {
+                        emptyRow(symbol: "folder", text: "暂无凭据目录。")
+                    } else {
+                        ForEach(Array(snap.homes.enumerated()), id: \.element.id) { index, home in
+                            if index > 0 {
+                                CardDivider(leading: 46)
+                            }
+                            homeRow(home)
+                        }
+                    }
+                }
 
-                HStack {
+                HStack(spacing: 12) {
+                    SymbolTile(symbol: "arrow.uturn.backward", size: 24, tone: .neutral)
                     Text("退出当前托管并恢复本机备份。")
-                        .font(.caption)
+                        .font(.callout)
                         .foregroundStyle(.secondary)
-                    Spacer()
+                    Spacer(minLength: 8)
                     Button("恢复原登录") {
                         store.settingsUI.confirmRestore = true
                     }
                     .controlSize(.small)
                     .disabled(store.busyAction != nil || hasActiveLease)
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .cardBackground()
             }
             .padding(18)
         }
     }
 
-    private func envRow(_ label: String, value: String) -> some View {
-        HStack {
-            Text(label)
-                .font(.caption)
+    private func envRow(_ item: EnvItem) -> some View {
+        HStack(spacing: 12) {
+            SymbolTile(symbol: item.symbol, size: 24, tone: .neutral)
+            Text(item.id)
+                .font(.callout)
+            Spacer(minLength: 12)
+            Text(item.value)
+                .font(.callout)
                 .foregroundStyle(.secondary)
-                .frame(width: 80, alignment: .leading)
-            Text(value)
-                .font(.caption)
-                .foregroundStyle(.primary)
-            Spacer()
+                .monospacedDigit()
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
     }
 
-    private func homeSubtitle(_ home: HomeStatus) -> String {
-        var parts: [String] = []
-        parts.append(home.markerPhase != nil ? "已托管" : "未托管")
-        if home.hasBackup { parts.append("已有备份") }
-        return parts.joined(separator: " · ")
+    private func homeRow(_ home: HomeStatus) -> some View {
+        HStack(spacing: 12) {
+            SymbolTile(symbol: home.isPrimary ? "folder.fill" : "folder", size: 24, tone: home.isPrimary ? .accent : .neutral)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(home.path)
+                    .font(.system(.caption, design: .monospaced))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(home.path)
+                HStack(spacing: 4) {
+                    if home.isPrimary {
+                        TagCapsule(text: "主目录", tone: .accent)
+                    }
+                    TagCapsule(text: home.markerPhase != nil ? "已托管" : "未托管", tone: home.markerPhase != nil ? .success : .neutral)
+                    if home.hasBackup {
+                        TagCapsule(text: "已有备份", tone: .neutral)
+                    }
+                }
+            }
+            Spacer(minLength: 8)
+            if snap.homes.count > 1 && !(home.isPrimary && hasActiveLease) {
+                Button("移除") {
+                    let next = snap.homes.map(\.path).filter { $0 != home.path }
+                    Task { await store.updateCodexHomes(next) }
+                }
+                .controlSize(.small)
+                .disabled(store.busyAction != nil)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
     }
 
     private func addCodexHomeFolder() {
@@ -500,73 +543,110 @@ struct SettingsWindowView: View {
 
     private var settingsTab: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("当前账号")
-                        .font(.subheadline.weight(.medium))
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(snap.enrolled ? MinimalDisplay.deviceDisplayName(for: snap) : "未登录")
-                                .font(.caption)
-                            if let tenant = snap.config.tenantName, !tenant.isEmpty {
-                                Text(tenant)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        Spacer()
-                        if !snap.enrolled {
-                            Button("登录") {
-                                openWindow(id: "login")
-                                NSApp.activate(ignoringOtherApps: true)
-                            }
-                            .controlSize(.small)
-                        }
-                    }
+            VStack(alignment: .leading, spacing: 18) {
+                SectionCard("当前账号") {
+                    accountSummaryRow
                 }
 
-                Divider()
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Toggle("开机自启", isOn: Binding(
+                SectionCard("偏好") {
+                    preferenceRow("开机自启", symbol: "power", isOn: Binding(
                         get: { store.launchAtLogin },
                         set: { store.toggleLaunchAtLogin($0) }
                     ))
-                    .font(.subheadline)
-
-                    Toggle("授权到期前提醒", isOn: Binding(
+                    CardDivider(leading: 46)
+                    preferenceRow("授权到期前提醒", symbol: "bell", isOn: Binding(
                         get: { snap.config.notifyExpiry },
                         set: { val in Task { await store.updatePreferences(notifyExpiry: val) } }
                     ))
-                    .font(.subheadline)
                 }
 
-                Divider()
-
-                HStack {
-                    Button("导出诊断") {
-                        Task { await exportDiagnostics() }
-                    }
-                    .controlSize(.small)
-
-                    Spacer()
-
-                    if snap.enrolled {
-                        Button("退出登录", role: .destructive) {
-                            store.settingsUI.confirmLogout = true
-                        }
-                        .controlSize(.small)
-                        .disabled(store.busyAction != nil || hasActiveLease)
-                    }
-                }
-                if hasActiveLease {
-                    Text("当前存在未归还的 B 模式租约，请先归还后再退出登录。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
+                settingsActionBar
             }
             .padding(18)
         }
+    }
+
+    private var accountSummaryRow: some View {
+        HStack(spacing: 12) {
+            SymbolTile(
+                symbol: snap.enrolled ? "person.fill" : "person.crop.circle.badge.questionmark",
+                size: 28,
+                tone: snap.enrolled ? .accent : .neutral
+            )
+            VStack(alignment: .leading, spacing: 2) {
+                Text(snap.enrolled ? MinimalDisplay.deviceDisplayName(for: snap) : "未登录")
+                    .font(.body.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if let tenant = snap.config.tenantName, !tenant.isEmpty {
+                    Text(tenant)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 8)
+            if !snap.enrolled {
+                Button("登录") {
+                    openWindow(id: "login")
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                .controlSize(.small)
+            } else {
+                StatusPill(text: MinimalDisplay.statusText(for: snap), tone: StatusStyle.tone(for: snap))
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+    }
+
+    private var settingsActionBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Button {
+                    Task { await exportDiagnostics() }
+                } label: {
+                    Label("导出诊断", systemImage: "square.and.arrow.up")
+                        .labelStyle(.titleAndIcon)
+                }
+                .controlSize(.regular)
+
+                Spacer()
+
+                if snap.enrolled {
+                    Button(role: .destructive) {
+                        store.settingsUI.confirmLogout = true
+                    } label: {
+                        Label("退出登录", systemImage: "rectangle.portrait.and.arrow.right")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .controlSize(.regular)
+                    .disabled(store.busyAction != nil || hasActiveLease)
+                }
+            }
+            if hasActiveLease {
+                NoticeBanner(
+                    symbol: "info.circle.fill",
+                    text: "当前存在未归还的 B 模式租约，请先归还后再退出登录。",
+                    tone: .neutral
+                )
+            }
+        }
+    }
+
+    private func preferenceRow(_ title: String, symbol: String, isOn: Binding<Bool>) -> some View {
+        HStack(spacing: 12) {
+            SymbolTile(symbol: symbol, size: 24, tone: .neutral)
+            Text(title)
+                .font(.callout)
+            Spacer(minLength: 12)
+            Toggle(title, isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
     }
 
     private func exportDiagnostics() async {
