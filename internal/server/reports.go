@@ -18,20 +18,55 @@ import (
 
 var volatile = regexp.MustCompile(`(?i)\b[a-z]+_[a-z0-9-]{8,}\b|[0-9a-f-]{8,}|0x[0-9a-f]+|[0-9]+`)
 
+// fingerprint groups errors by kind, normalized title and the top three
+// application frames. Recorder, recover and runtime frames are skipped because
+// every panic shares them, and only the trailing argument list is stripped so
+// method frames keep their receiver and name.
 func fingerprint(kind, title, stack string) string {
 	var frames []string
 	for _, line := range strings.Split(stack, "\n") {
 		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "goroutine ") || strings.HasPrefix(line, "runtime.") || strings.Contains(line, ".go:") || strings.Contains(line, "ErrorRecorder") || strings.Contains(line, "trackRequests") {
+		if line == "" || strings.HasPrefix(line, "goroutine ") || strings.HasPrefix(line, "created by ") ||
+			strings.HasPrefix(line, "runtime.") || strings.HasPrefix(line, "runtime/debug.") || strings.HasPrefix(line, "panic(") ||
+			strings.Contains(line, ".go:") || strings.Contains(line, "ErrorRecorder") || strings.Contains(line, "serveRecorded") ||
+			strings.Contains(line, "trackRequests") {
 			continue
 		}
-		name, _, _ := strings.Cut(line, "(")
+		name := line
+		if strings.HasSuffix(name, ")") {
+			if i := strings.LastIndex(name, "("); i > 0 {
+				name = name[:i]
+			}
+		}
 		frames = append(frames, name)
 		if len(frames) == 3 {
 			break
 		}
 	}
 	return store.HashSHA256(kind + "|" + volatile.ReplaceAllString(strings.Join(strings.Fields(title), " ")+"|"+strings.Join(frames, "|"), "#"))
+}
+
+// clientIP is the anonymous-report rate-limit key. Behind a trusted reverse
+// proxy every request arrives from the proxy, so use the address that proxy
+// appended: the rightmost X-Forwarded-For entry (client-supplied entries to its
+// left are spoofable), falling back to X-Real-IP.
+func (s *Server) clientIP(r *http.Request) string {
+	if s.trustProxy {
+		if xff := r.Header.Values("X-Forwarded-For"); len(xff) > 0 {
+			parts := strings.Split(xff[len(xff)-1], ",")
+			if ip := net.ParseIP(strings.TrimSpace(parts[len(parts)-1])); ip != nil {
+				return ip.String()
+			}
+		}
+		if ip := net.ParseIP(strings.TrimSpace(r.Header.Get("X-Real-IP"))); ip != nil {
+			return ip.String()
+		}
+	}
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return ip
 }
 
 func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
@@ -69,10 +104,7 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 413, "上报内容过大")
 		return
 	}
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		ip = r.RemoteAddr
-	}
+	ip := s.clientIP(r)
 	stack := ""
 	if p.Crash != nil {
 		stack = p.Crash.Stack

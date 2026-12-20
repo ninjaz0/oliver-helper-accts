@@ -680,11 +680,11 @@ func TestHelperExit(t *testing.T) {
 	if len(h.tail) != 65536 {
 		t.Fatal(len(h.tail))
 	}
-	h.exited(dir, 0)
+	h.exited(dir, 0, 0)
 	h.expected.Store(true)
-	h.exited(dir, 2)
+	h.exited(dir, 0, 2)
 	h.expected.Store(false)
-	h.exited(dir, -1)
+	h.exited(dir, 0, -1)
 	list, err := agent.PendingCrashes(dir)
 	if err != nil || len(list) != 1 || list[0].ExitCode != -1 {
 		t.Fatal(list, err)

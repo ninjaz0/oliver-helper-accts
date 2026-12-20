@@ -162,11 +162,20 @@ func (s *Server) serveRecorded(w http.ResponseWriter, r *http.Request, next http
 		}
 		fields := map[string]string{"method": r.Method, "path": path, "status": strconv.Itoa(rw.code)}
 		if v != nil {
-			fields["status"] = "500"
-			s.errors.RecordPanic("http", v, debug.Stack(), fields)
-			if rw.code == 0 {
-				writeErr(w, 500, "服务器内部错误")
+			if v == http.ErrAbortHandler {
+				panic(v)
 			}
+			stack := debug.Stack()
+			// The recorder queue is lossy, so keep the panic on stderr like net/http did.
+			log.Printf("http: panic serving %s %s: %s\n%s", r.Method, path, redact.Text(fmt.Sprint(v)), redact.Text(string(stack)))
+			fields["status"] = "500"
+			s.errors.RecordPanic("http", v, stack, fields)
+			if rw.code != 0 {
+				// Part of the response is already out; abort the connection so the
+				// client sees a failure instead of a cleanly truncated body.
+				panic(http.ErrAbortHandler)
+			}
+			writeErr(w, 500, "服务器内部错误")
 			return
 		}
 		if rw.msg == "" {

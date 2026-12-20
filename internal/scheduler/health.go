@@ -218,9 +218,6 @@ func (c *Coordinator) probeLocked(ctx context.Context, acc store.Account, bundle
 
 // recordRefreshHealth is the L1 hook called from every server-side refresh.
 func (c *Coordinator) recordRefreshHealth(acc store.Account, err error) {
-	if err != nil {
-		c.reportError(acc.ID, oauth.SanitizeError(err))
-	}
 	upd := store.HealthUpdate{AccountID: acc.ID, ProbeLevel: oauth.ProbeL1Refresh}
 	if err == nil {
 		upd.Status, upd.SoftRecover = oauth.HealthHealthy, true
@@ -229,6 +226,12 @@ func (c *Coordinator) recordRefreshHealth(acc store.Account, err error) {
 			return
 		}
 		cl := oauth.ClassifyError(err, c.store.Now())
+		// Terminal account outcomes (invalid_grant, revoked, banned) are account
+		// state, not server faults; only transport and upstream 5xx failures belong
+		// in the error inbox, matching probeLocked.
+		if cl.Status == oauth.HealthProbeError && (cl.HTTPStatus == 0 || cl.HTTPStatus >= 500) {
+			c.reportError(acc.ID, oauth.SanitizeError(err))
+		}
 		if cl.NeedsRefreshVerify && cl.Status == oauth.HealthProbeError {
 			cl.Code, cl.Reason = "refresh_http_401", "刷新被拒绝，待复核"
 		}

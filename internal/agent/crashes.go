@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -79,7 +80,15 @@ func updateCrashes(dir string, remove []string, all bool) ([]PendingCrash, error
 			continue
 		}
 		info, err := entry.Info()
-		if err != nil || info.Size() == 0 {
+		if err != nil {
+			continue
+		}
+		if info.Size() == 0 {
+			// An empty crash sink belongs to a process that has not crashed. Its
+			// own cleanup is skipped on os.Exit/log.Fatal, so reap it once dead.
+			if pid, ok := crashSinkPID(name); ok && pid != os.Getpid() && !processAlive(pid) && time.Since(info.ModTime()) > time.Minute {
+				_ = os.Remove(filepath.Join(folder, name))
+			}
 			continue
 		}
 		file := filepath.Join(folder, name)
@@ -108,7 +117,8 @@ func updateCrashes(dir string, remove []string, all bool) ([]PendingCrash, error
 		consumed = append(consumed, file)
 	}
 	if len(consumed) > 0 || all || len(remove) > 0 {
-		slices.SortFunc(list, func(a, b PendingCrash) int { return strings.Compare(b.At, a.At) })
+		// RFC3339Nano trims trailing zeros, so compare parsed times, not strings.
+		slices.SortFunc(list, func(a, b PendingCrash) int { return crashTime(b).Compare(crashTime(a)) })
 		list = slices.DeleteFunc(list, func(c PendingCrash) bool { return all || slices.Contains(remove, c.ID) })
 		list = list[:min(len(list), 5)]
 		raw, _ := json.Marshal(list)
@@ -120,6 +130,42 @@ func updateCrashes(dir string, remove []string, all bool) ([]PendingCrash, error
 		}
 	}
 	return list, nil
+}
+
+func crashTime(c PendingCrash) time.Time {
+	t, _ := time.Parse(time.RFC3339Nano, c.At)
+	return t
+}
+
+// crashSinkPID parses the runtime crash sink name "<process>-<unix>-<pid>.log"
+// written by StartProcessLog; RecordCrash names carry more fields.
+func crashSinkPID(name string) (int, bool) {
+	parts := strings.Split(strings.TrimSuffix(name, ".log"), "-")
+	if len(parts) != 3 {
+		return 0, false
+	}
+	pid, err := strconv.Atoi(parts[2])
+	return pid, err == nil && pid > 0
+}
+
+// RecordHelperExit records an unexpected helper exit unless the helper's own
+// runtime crash sink already captured it; a fatal panic is printed to both the
+// sink and stderr, so recording both would show one crash twice.
+func RecordHelperExit(dir string, pid, code int, detail string) {
+	if dir == "" || code == 0 {
+		return
+	}
+	if pid > 0 {
+		// updateCrashes ingests any non-empty sink into the pending list first.
+		list, err := updateCrashes(dir, nil, false)
+		if err == nil && slices.ContainsFunc(list, func(c PendingCrash) bool {
+			p, ok := crashSinkPID(c.ID)
+			return ok && p == pid && strings.HasPrefix(c.ID, "agent-")
+		}) {
+			return
+		}
+	}
+	RecordCrash(dir, "agent", "helper", code, detail)
 }
 
 func PendingCrashes(dir string) ([]PendingCrash, error) {

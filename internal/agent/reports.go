@@ -255,13 +255,22 @@ func (r *Reporter) Call(ctx context.Context, m string, p ReportParams) (any, err
 	return result, nil
 }
 
-var errRejected = errors.New("上报未被接受，请检查内容后重试")
+var (
+	errRejected = errors.New("上报未被接受，请检查内容后重试")
+	// errIdentity means the queued report targets a server/device identity the
+	// client no longer has; it may come back after a re-login, so it only expires.
+	errIdentity = errors.New("上报身份已变化")
+)
+
+// staleIdentityAge bounds how long an outbox entry waits for its identity to return.
+const staleIdentityAge = 7 * 24 * time.Hour
+
 var reportID = regexp.MustCompile(`^R-[A-Z0-9]{6,16}$`)
 
 func (r *Reporter) post(ctx context.Context, q queuedReport) (string, error) {
 	cfg, enrolled := r.config()
 	if q.Target != targetKey(cfg, q.Anonymous) || !q.Anonymous && !enrolled {
-		return "", errors.New("上报身份已变化")
+		return "", errIdentity
 	}
 	if _, err := ValidateServerURL(cfg.ServerURL, cfg.InsecureLocal); err != nil {
 		return "", err
@@ -275,7 +284,7 @@ func (r *Reporter) post(ctx context.Context, q queuedReport) (string, error) {
 		c.mu.Lock()
 		if targetKey(c.cfg, false) != q.Target || !c.isEnrolledLocked() {
 			c.mu.Unlock()
-			return "", errors.New("设备已退出登录")
+			return "", errIdentity
 		}
 		hc, _, err = c.buildClientLocked()
 		c.mu.Unlock()
@@ -372,9 +381,20 @@ func (r *Reporter) retry(ctx context.Context) {
 			continue
 		}
 		q.Request.Sanitize()
-		if id, err := r.post(ctx, q); err == nil {
+		id, err := r.post(ctx, q)
+		switch {
+		case err == nil:
 			_ = os.Remove(path)
 			r.Core.emit("report_sent", map[string]string{"id": id})
+		case errors.Is(err, errRejected):
+			// A permanent 4xx will never succeed; resending it every wake only adds noise.
+			_ = os.Remove(path)
+			_ = ProcessLog(r.Dir, "agent").Line("WARN", "report", "丢弃被拒绝的待发送反馈 "+q.Request.ClientReportID)
+		case errors.Is(err, errIdentity):
+			if info, statErr := f.Info(); statErr == nil && time.Since(info.ModTime()) > staleIdentityAge {
+				_ = os.Remove(path)
+				_ = ProcessLog(r.Dir, "agent").Line("WARN", "report", "丢弃身份已失效的待发送反馈 "+q.Request.ClientReportID)
+			}
 		}
 	}
 }
@@ -393,7 +413,11 @@ func (c *Core) reportLoop(ctx context.Context) {
 				for _, item := range list {
 					p.CrashIDs = append(p.CrashIDs, item.ID)
 				}
-				_, _ = c.reports.Call(ctx, "submit_report", p)
+				if _, err := c.reports.Call(ctx, "submit_report", p); errors.Is(err, errRejected) {
+					// The server refused these crashes; dismiss them instead of
+					// rebuilding and resending the same report on every wake.
+					_ = DismissCrashes(c.stateDir, p.CrashIDs, false)
+				}
 			}
 		}
 		select {

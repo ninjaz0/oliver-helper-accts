@@ -302,7 +302,7 @@ func (h *macHost) startSession(ctx context.Context) error {
 	go func() {
 		defer close(done)
 		if err := cmd.Wait(); err != nil && cmd.ProcessState != nil {
-			tail.exited(h.dir, cmd.ProcessState.ExitCode())
+			tail.exited(h.dir, cmd.ProcessState.Pid(), cmd.ProcessState.ExitCode())
 		}
 	}()
 	for {

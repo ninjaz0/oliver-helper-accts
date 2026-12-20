@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/report"
 )
@@ -118,5 +120,78 @@ func TestFallbackOnlyUsesShellCrashes(t *testing.T) {
 	}
 	if _, err = r.Call(t.Context(), "preview_report", ReportParams{Kind: "crash", Category: "crash", CrashIDs: []string{list[0].ID}}); err == nil {
 		t.Fatal("匿名回退不应包含后台堆栈")
+	}
+}
+
+func TestCrashSinkHousekeeping(t *testing.T) {
+	dir := t.TempDir()
+	folder := filepath.Join(dir, "crashes")
+	if err := os.MkdirAll(folder, 0700); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	write := func(name, body string) string {
+		t.Helper()
+		path := filepath.Join(folder, name)
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(path, old, old)
+		return path
+	}
+	// A dead process's empty sink is reaped; our own live one is kept.
+	dead := write("agent-1-999999999.log", "")
+	live := write(fmt.Sprintf("agent-1-%d.log", os.Getpid()), "")
+	// The helper's own sink captured the panic, so its exit must not add a second record.
+	write("agent-2-4242.log", "panic: boom\ngoroutine 1")
+	RecordHelperExit(dir, 4242, 2, "后台服务意外退出\npanic: boom")
+	list, err := PendingCrashes(dir)
+	if err != nil || len(list) != 1 || list[0].ID != "agent-2-4242.log" {
+		t.Fatal(list, err)
+	}
+	if _, err = os.Stat(dead); !os.IsNotExist(err) {
+		t.Fatal("dead empty sink kept", err)
+	}
+	if _, err = os.Stat(live); err != nil {
+		t.Fatal("live empty sink removed", err)
+	}
+	// Without a sink for that PID the exit is recorded.
+	RecordHelperExit(dir, 4343, 2, "后台服务意外退出")
+	if list, err = PendingCrashes(dir); err != nil || len(list) != 2 {
+		t.Fatal(list, err)
+	}
+}
+
+func TestCrashOrderUsesParsedTime(t *testing.T) {
+	a := PendingCrash{At: "2026-01-01T00:00:00Z"}
+	b := PendingCrash{At: "2026-01-01T00:00:00.1Z"}
+	if crashTime(b).Compare(crashTime(a)) <= 0 {
+		t.Fatal("fractional second must sort after the whole second")
+	}
+}
+
+func TestOutboxDropsRejectedReports(t *testing.T) {
+	c, _ := newTestCore(t)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(400)
+	}))
+	defer server.Close()
+	c.cfg.ServerURL = server.URL
+	c.cfg.InsecureLocal = true
+	enrolled := c.isEnrolledLocked()
+	req := report.Request{ClientReportID: "c-" + strings.Repeat("a", 24), Kind: "manual", Category: "other"}
+	if !req.Valid() {
+		t.Fatal("fixture request invalid")
+	}
+	q := queuedReport{targetKey(c.cfg, !enrolled), !enrolled, req}
+	if err := c.reports.queue(q); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(c.reports.outbox(), req.ClientReportID+".json")
+	c.reports.retry(t.Context())
+	if _, err := os.Stat(file); !os.IsNotExist(err) || calls.Load() != 1 {
+		t.Fatal("rejected report kept in outbox", calls.Load(), err)
 	}
 }

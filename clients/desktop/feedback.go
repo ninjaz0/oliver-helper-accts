@@ -91,7 +91,7 @@ func (h *helperTail) Write(p []byte) (int, error) {
 	}
 	return n, nil
 }
-func (h *helperTail) exited(dir string, code int) {
+func (h *helperTail) exited(dir string, pid, code int) {
 	if h.expected.Load() || code == 0 {
 		return
 	}
@@ -99,5 +99,5 @@ func (h *helperTail) exited(dir string, code int) {
 	if len(h.tail) == 64<<10 {
 		_, tail, _ = strings.Cut(tail, "\n")
 	}
-	agent.RecordCrash(dir, "agent", "helper", code, fmt.Sprintf("后台服务意外退出（退出码 %d）\n%s", code, tail))
+	agent.RecordHelperExit(dir, pid, code, fmt.Sprintf("后台服务意外退出（退出码 %d）\n%s", code, tail))
 }

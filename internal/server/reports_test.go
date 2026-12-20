@@ -98,3 +98,46 @@ func TestErrorMiddleware(t *testing.T) {
 		t.Fatal(rows, err)
 	}
 }
+
+func TestFingerprintKeepsApplicationFrames(t *testing.T) {
+	stack := func(fn string) string {
+		return "goroutine 7 [running]:\nruntime/debug.Stack()\n\t/go/src/runtime/debug/stack.go:26 +0x5e\n" +
+			"github.com/x/internal/server.(*Server).serveRecorded.func1()\n\t/src/errlog.go:160 +0x1\n" +
+			"panic({0x1, 0x2})\n\t/go/src/runtime/panic.go:787 +0x1\n" +
+			"github.com/x/internal/server.(*Server)." + fn + "(0xc000123, 0xc000456)\n\t/src/a.go:10 +0x1\n"
+	}
+	const msg = "runtime error: invalid memory address or nil pointer dereference"
+	a, b := fingerprint("http|panic", msg, stack("handleA")), fingerprint("http|panic", msg, stack("handleB"))
+	if a == b {
+		t.Fatal("different panicking handlers share a fingerprint")
+	}
+	if again := fingerprint("http|panic", msg, strings.ReplaceAll(stack("handleA"), "0xc000123", "0xc999999")); again != a {
+		t.Fatal("argument values changed the fingerprint")
+	}
+}
+
+func TestPanicAfterPartialWriteAbortsConnection(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	defer func() {
+		if v := recover(); v != http.ErrAbortHandler {
+			t.Fatalf("recovered %v, want http.ErrAbortHandler", v)
+		}
+	}()
+	f.trackRequests(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("partial"))
+		panic("boom")
+	}).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/test", nil))
+}
+
+func TestClientIPHonorsTrustedProxy(t *testing.T) {
+	r := httptest.NewRequest("POST", "/agent/v1/reports", nil)
+	r.RemoteAddr = "127.0.0.1:5000"
+	r.Header.Set("X-Forwarded-For", "6.6.6.6, 203.0.113.9")
+	if ip := (&Server{}).clientIP(r); ip != "127.0.0.1" {
+		t.Fatal("untrusted proxy header used:", ip)
+	}
+	if ip := (&Server{trustProxy: true}).clientIP(r); ip != "203.0.113.9" {
+		t.Fatal("trusted proxy address not used:", ip)
+	}
+}

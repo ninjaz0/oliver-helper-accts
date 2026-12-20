@@ -368,6 +368,11 @@ export class NoticeQueue {
   }
 
   dismiss(id) {
+    if (id === 'last_error') {
+      this.lastErrorDismissed = this.lastErrorShown;
+      this.onChange();
+      return;
+    }
     const before = this.local.length;
     this.local = this.local.filter((n) => n.id !== id);
     if (this.local.length !== before) this.onChange();
@@ -400,9 +405,18 @@ export class NoticeQueue {
     }
     if (!list.some((n) => n.stepper && n.stepper.done)) this.doneSince = 0;
     list.push(...this.local);
-    if (opts.lastError && !list.some(n => n.text === opts.lastError)) {
-      list.push({ id:'last_error', priority:4, tone:'danger', icon:'alert-circle', text:opts.lastError });
+    // lastError often repeats a lifecycle hint or a Go notice (possibly one the
+    // lifecycle panel already shows and excluded above), and it only clears on
+    // reconnect, so show it only when nothing else carries the text and let the
+    // user close it until the text changes.
+    const lastError = opts.lastError;
+    if (lastError && lastError !== this.lastErrorDismissed
+      && !(opts.exclude && opts.exclude.has(lastError))
+      && !((view && view.notices) || []).some((n) => n.text === lastError)
+      && !list.some((n) => n.text === lastError)) {
+      list.push({ id: 'last_error', priority: 4, tone: 'danger', icon: 'alert-circle', text: lastError, dismissible: true });
     }
+    this.lastErrorShown = lastError || '';
     list.sort((a, b) => a.priority - b.priority);
 
     // A newly arrived item that outranks the one on screen jumps back to page 1.
