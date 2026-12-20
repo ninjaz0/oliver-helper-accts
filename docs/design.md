@@ -29,9 +29,11 @@
 3. **两阶段可靠归还协议**：
    - **阶段 1（上传最终凭据）**：设备冻结托管态，核对本地 `auth.json` 仍属于目标托管账号，将最新 RT 上传至服务端（WS `return_upload` 或 HTTP `POST /agent/v1/lease/return/upload`）。服务端核验身份与代际后加密持久化最终凭据并把 grant 保持在 `returning`（**此时不恢复 `refresh_owner = 'server'`**），返回 `return_uploaded` / HTTP `200`。
    - **阶段 2（清理并移交刷新权）**：设备仅在收到阶段 1 确认后执行幂等 `WipeAndRestoreForGrant`；**确认本地清理成功后**发送 `return_ack`（`wiped: true`）或 HTTP `POST /agent/v1/lease/return/confirm`。服务端核验 `wiped == true` 且已有有效最新凭据后，才将 `refresh_owner` 收回 `server` 并恢复 `idle`。
-   - 若设备离线超时：对从未送达（`last_ack_generation == 0`）的租约可直接安全收回 `server`；已送达且超时的租约标记 `lease_lost` 等待管理员重登。
+   - 设备离线超时后，只有从未推送且未确认的租约（`last_push_at == 0` 且 `last_ack_generation == 0`）可按未送达收回。已尝试推送但确认丢失的租约也要按可能送达处理，进入 `lease_lost` 隔离。判定见[到期扫描](../internal/store/expiry.go)。
 
 ## 4. 客户端 Agent 个人凭据保护与崩溃安全
+
+下一版独立后台、关机收尾、失联判定与重新授权的顺序见[后台运行与恢复设计](agent-lifecycle.md)。该方案需要服务端和客户端共同升级。
 
 - **崩溃安全暂存**：`auth.json.bak` 一经创建永不覆写；读取原个人文件遇非 `ErrNotExist` 错误立即中止接管；先写 `Phase: "preparing"` marker 再改 `config.toml` 与写 `auth.json`，写完后再置 `Phase: "managed"` 并记录 `AuthSHA256`、`ChatGPTAccountID`。
 - **幂等安全清理**：无有效 `oliver-accts` marker 严禁删除任何文件；`grantId` 不匹配直接跳过；若磁盘文件已被用户手动换为个人账号，严禁删除。恢复个人备份后再删 `.bak` 与 marker；原本无 `config.toml` 时若未被用户改写则清除残留。

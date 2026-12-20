@@ -2,6 +2,7 @@
 
 > 基线：`a40a1a9`（2026-12-20）。前置调研见对话结论：Magpie（Go + Wails v3）、CC Switch（Tauri）、FlClash（Flutter + Rust）。
 > 现状：`clients/macos/`（SwiftUI，约 3.3k 行）+ 内置 `accts-agent serve-local`（Go Core，Unix socket NDJSON）。
+> 2026-12-20 修订。macOS 迁移保留独立后台。进程归属、重启、停用和升级按[后台运行与恢复设计](agent-lifecycle.md)实施。
 
 ---
 
@@ -23,30 +24,21 @@
 ## 1. 目标架构
 
 ```
-┌──────────────── OliverACCTS（单进程，单个二进制）────────────────┐
-│  WebView（嵌入的原生 JS + CSS，只做渲染）                         │
-│     │  Bridge.Call(method, params)      ▲  事件 "core:push"      │
-│     ▼                                   │                         │
-│  clients/desktop  （Wails v3 外壳：托盘、窗口、开机自启、通知）   │
-│     │  *_darwin.go / *_windows.go 只放平台外壳代码                │
-│     ▼                                                             │
-│  internal/agent.Core（现有状态机，transport 无关）                │
-│     ├── Call(ctx, method, raw)   ← 原 dispatch，命令表不变        │
-│     ├── Subscribe(fn)            ← 原 broadcast                   │
-│     └── 可选：ServeUnix(ln)      ← 保留给 serve-local / CLI 调试  │
-└───────────────────────────────────────────────────────────────────┘
+WebView ── Bridge.Call / core:push ── Wails 托盘与窗口
+                                      ├─ macOS ── Unix socket ── accts-agent serve-local ── Core
+                                      └─ Windows 首版 ── 进程内 Core
 ```
 
 关键决定：
 
 | 决定 | 理由 |
 |---|---|
-| **Core 跑在 UI 进程里**，不再起 helper 子进程 | 省掉 HelperSupervisor、socket 重连，Windows 上也不用做命名管道、ACL 和 HMAC 握手 |
-| **只暴露一个泛型绑定 `Call(method, params)`**，不为每个命令生成一个绑定 | [mac-client-design.md](mac-client-design.md) 的命令表和事件表继续作为唯一契约；Swift 和 Wails 过渡期共用同一套 `dispatch` |
+| macOS 后台模式由每用户 LaunchAgent 托管 Core，仅本次运行由外壳启动子进程 | 界面退出或崩溃时，已获准的系统后台仍可继续工作。Windows 首版保留单进程托盘 |
+| 两个平台共用 `Call(method, params)` 和脱敏事件 | macOS 通过本地协议握手并重连，Windows 调用进程内接口。业务命令见[客户端设计](mac-client-design.md)，生命周期见[后台协议](agent-lifecycle.md) |
 | **视图逻辑下沉到 Go**（状态词、状态颜色、切换列表、按钮组、剩余时长） | 现在这部分写在 `Models.swift`（`statusText`、`menuBarSymbol`、`switcherItems`、`swapControlState`），换成 JS 会再写一遍。放进 Go 后只有一份，用 Go 表驱动测试覆盖，前端只负责渲染 |
 | **前端用原生 JS，不用框架，也不打包**，和 `web/` 一致 | 只有 3 个界面；团队已有 `web/` 的 graphite/cobalt 设计 token；没有 node 工具链需要维护 |
 | **桌面端单独一个 Go module**（`clients/desktop/go.mod`，`replace` 指向仓库根） | Wails 和 cgo 依赖不进 `accts-server` 和 `accts-agent` 的构建；服务端仍保持 `CGO_ENABLED=0` |
-| **沿用 Bundle ID `com.oliver.accts` 和状态目录** | 用户升级后绑定、证书、个人暂存全部无缝接上；`SMAppService` 的登录项也能延续 |
+| 沿用 Bundle ID `com.oliver.accts` 和状态目录 | 迁移既有绑定、证书、个人暂存和菜单栏自启偏好，独立后台需用户另行开启 |
 
 ---
 
@@ -67,7 +59,8 @@ clients/desktop/          # 新 Go module
   go.mod                  # require wails v3（精确版本），replace ../..
   main.go                 # application.New、托盘、窗口、生命周期
   bridge.go               # Bridge.Call / 事件转发 / 方法白名单
-  autostart_darwin.go     # SMAppService（cgo，约 30 行 ObjC）
+  agent_darwin.go         # Unix socket 客户端、协议握手、事件与重连
+  autostart_darwin.go     # SMAppService 的主应用登录项与用户级 LaunchAgent
   autostart_windows.go    # HKCU\Software\Microsoft\Windows\CurrentVersion\Run
   tray_darwin.go / tray_windows.go
   webview2_windows.go     # 启动前检查 WebView2 运行时
@@ -134,17 +127,17 @@ func ServeUnix(ctx context.Context, c *Core, socketPath string) error           
 - 弹窗（宽 300）：顶行、统一账号切换列表、2 个操作按钮、异常条、底栏。窗口懒创建，之后只隐藏不销毁，失焦即隐藏。
 - 设置窗（520×380，3 个标签）：`CODEX_HOME` 列表用 Wails 自带的目录选择对话框；导出日志用保存对话框。
 - 登录窗：密码只从 JS 传给 `Call("login")` 一次，前端不缓存，调用后立即清空输入框。
-- 开机自启：`SMAppService.mainApp`（cgo）。通知：证书到期、被吊销、需要重启桌面端。
+- `SMAppService.mainApp` 控制菜单栏自启，`SMAppService.agent` 控制独立后台。界面通过握手和快照展示实际运行状态。后台未获批准时不代为启动。
 - 门户链接用系统浏览器打开（`Browser.OpenURL`），**WebView 里不导航到任何外部页面**。
-- 退出流程：先 `Call("prepare_shutdown")`（6 秒超时），再取消 `Run` 的 ctx，等它返回后退出，和现在 `AppStore.prepareShutdownAndQuit` 的顺序一致。
+- 已启用后台时，「仅退出界面」只断开 UI 连接。「停止托管并退出」先保存停止意图，再依次核对本机收尾、云端归还和后台停用结果。超时保留待办。
 - 单实例：Wails 的单实例选项负责把第二次启动转给已有实例；状态锁作为最后一道防线。
 
 ### P4 Mac 打包、灰度、替换
 
 - Universal：分别在 `GOARCH=arm64` 和 `GOARCH=amd64` 下用 `CGO_ENABLED=1` 构建，再 `lipo` 合并。
 - 沿用 `build-app.sh` 的签名和公证流程：Developer ID + Hardened Runtime + notarytool；Bundle ID 保持 `com.oliver.accts`，`LSUIElement=true`，最低系统版本 14.0。
-- 自己先用至少 1 周。Swift 版和 Wails 版**不能同时运行**（状态锁会拒绝第二个），这正好防止两边并发写状态。
-- 保留最后一个 Swift 版 DMG 作为回退包。
+- 在应用内打包并签名 `accts-agent` 和 LaunchAgent 配置。自己先用至少 1 周。UI 单实例和后台状态锁分别验证，两个外壳不得各启一个 Core。
+- 保留最后一个 Swift 版 DMG，确认状态格式兼容和后台已安全交接后才可回退。
 
 ### P5 Windows 适配（Go 部分，可以和 P3 并行）
 
@@ -195,7 +188,7 @@ jobs:
 ### P7 收尾
 
 - Wails Mac 版稳定运行 2 个版本周期、没有需要回退的问题后，删除 `clients/macos/`。
-- 届时如果没有任何东西再用 `serve-local`，删掉它和 `ServeUnix`；如果 CLI 调试还在用，就保留。
+- 保留 macOS 生产依赖的 `serve-local`、Unix socket 传输、后台注册和签名打包流程。
 - 更新 `README.md` 和 `mac-client-design.md`，后者改名为 `desktop-client-design.md`。
 
 ---
@@ -214,10 +207,10 @@ WebView UI 和原生 SwiftUI 的差距主要在这几处，P3 必须逐项处理
 
 ## 5. 安全边界（替换后必须继续成立）
 
-现在的设计承诺“UI 外壳绝不接触明文 Token 或私钥”。合进同一个进程后，这条边界从“进程”变成了“WebView 和 Go 之间”：
+macOS 在独立进程中管理登录凭据和私钥，Windows 首版由同进程的 Go Core 管理。两端都只向 WebView 暴露脱敏数据。
 
 - WebView 只能拿到 `Snapshot()`（已脱敏）和 `Call` 的返回值。新增一个 Go 测试：对各种状态下的 snapshot JSON 做扫描，确认不含 JWT、RT 或 PEM 形态的字符串。
-- `Bridge.Call` 使用**方法白名单**，和 `dispatch` 的 case 一一对应；未知方法直接拒绝。
+- `Bridge.Call` 只允许当前版本和用户操作所需的命令。系统注册、停止和更新需在原生层复核调用权限，不能把全部 Core 方法直接暴露给 WebView。
 - WebView 只加载嵌入的静态资源；CSP 设为 `default-src 'self'`；不加载任何远程脚本、字体或图片；拦截一切外部导航，改用系统浏览器打开。
 - 正式版关闭 DevTools；调试版通过 build tag 打开。
 - **不监听任何 TCP 端口**，包括 `127.0.0.1`（Wails 的 asset server 走自定义协议，不占端口；开发模式的 dev server 只在 `wails3 dev` 下存在）。
@@ -263,8 +256,8 @@ WebView UI 和原生 SwiftUI 的差距主要在这几处，P3 必须逐项处理
 5. 证书续期；被吊销后自动恢复原登录。
 6. ChatGPT 桌面端运行时切换 → 出现提示（Mac 上会自动重启桌面端）。
 7. 再启动一个实例 → 已有实例的窗口被唤起，没有出现第二个托盘图标。
-8. 开机自启开 → 重启电脑后自动运行；关 → 不再自动运行。
-9. 退出 → 托盘图标消失，状态锁已释放（`accts-agent status` 能正常读取）。
+8. macOS 分别验证菜单栏和后台登录项的四种组合及系统撤回许可。Windows 验证托盘自启。
+9. macOS 后台模式仅退出界面后，后台继续持锁。停止成功后后台释放锁，重启不接回原账号。用第二个锁请求验证互斥。另跑[后台恢复验收清单](agent-lifecycle.md)。
 10. 深色和浅色模式、多显示器、任务栏在屏幕其他边（仅 Windows）。
 
 ### 6.5 依赖升级
@@ -288,7 +281,7 @@ WebView UI 和原生 SwiftUI 的差距主要在这几处，P3 必须逐项处理
 | Wails v3 beta 出现 breaking change 或 bug | 升级受阻 | 固定版本；外壳代码集中在 `clients/desktop`，Core 不依赖 Wails |
 | Mac 弹窗手感不如 Swift | 用户体验下降 | P0 决定做不做；P4 灰度；保留 Swift DMG 回退 |
 | Windows 专属问题在 Mac 上发现不了 | Windows 版质量 | Windows CI 真正运行测试 + 虚拟机冒烟 + beta 用户 |
-| 合进同一进程后 UI 崩溃会带走 Core | 状态写到一半 | Core 本来就按崩溃安全设计（暂存、两阶段归还、`.pending` 恢复）；P1 增加“`Run` 被中途取消”的测试 |
+| 后台异常退出，或 Windows UI 崩溃 | 本机操作可能中断 | 测试持锁恢复和截止时间。macOS 单独测试后台连续崩溃、系统禁用和 UI 重连 |
 | 没有代码签名，Windows 上出现 SmartScreen 警告 | 安装转化率 | beta 期接受；正式版前采购签名 |
 
 **回退条件**：P0 不通过，或 P4 灰度期间出现必须回退的问题。回退只影响 Mac 外壳；P1、P2、P5 的成果对 Swift 版和未来的 Windows 版同样有用。

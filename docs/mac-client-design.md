@@ -2,6 +2,7 @@
 
 > 协议基线：Oliver ACCTS v1.1（[架构设计](design.md) · [接口契约](api.md) · [桌面端调研](desktop-research.md)）
 > 设计原则：**最小必要界面 + 最简清晰文案 + 完整 v1.1 功能与安全能力**。
+> 下一版的关机恢复和后台生命周期见[后台运行与恢复设计](agent-lifecycle.md)。当前发布版仍由 Swift 外壳管理子进程。
 
 ---
 
@@ -11,6 +12,7 @@
 - **核心**：内置 `Contents/Helpers/accts-agent serve-local`，100% 复用 [internal/agent](file:///Users/oliverwu/.t3/projects/oliver-helper-accts/internal/agent/daemon.go) 现有状态机（单 actor 串行、崩溃安全备份、`config.toml` 编辑、Mode B 跨断线监听、双 JWT 切号保护、两阶段归还、证书续期）。
 - **本地通信**：使用 `~/Library/Application Support/oliver-accts/agent.sock`（目录 `0700`、Socket `0600`）+ `LOCAL_PEERCRED` 校验 `peerUID == geteuid()`，NDJSON 双向通信；**不监听 `127.0.0.1` HTTP**，避免浏览器 CSRF。
 - **与 CLI 互通**：共用 `os.UserConfigDir()` 状态目录（`device.pem`、`agent-state.json`、`pending-upload.json`、`stash/`），CLI 已绑定设备可直接无缝接管。
+- **下一版后台**由用户主动开启。获准后由 LaunchAgent 运行同一个 `serve-local`，界面只连接已有服务。未启用时可手动选择仅本次运行。所有写入操作共用锁和恢复检查。
 
 ### Go Core 新增本地 IPC 接口（`internal/agent/ipc.go`）
 
@@ -59,7 +61,7 @@
    - 独占模式：`同步` ｜ `归还`（归还进行中直接显示 `上传 → 清理 → 完成` 三段状态，失败变为 `重试归还`）
    - 证书过期：`续期证书` ｜ `恢复原登录`
    - 已吊销 / 未绑定：`绑定设备`
-4. **底栏**：`设置…` · `门户 ↗` · `退出`
+4. **底栏**保留「设置…」「门户 ↗」「退出…」。开启后台后，退出菜单区分「仅退出界面」和「停止托管并退出」。停止失败或归还中断时分别提示本机和云端进度。
 
 ### 2.3 轻量设置窗口（520×380pt，顶部 3 标签，无侧栏）
 
@@ -73,7 +75,7 @@
    - 仅当桌面端运行且刚发生切换/恢复时显示 1 行提示：`ChatGPT 正在运行，如未生效请新建会话或重启。`
 3. **`设置`**：
    - 服务端地址、证书到期日 + `续期证书`、`重新绑定`。
-   - 3 个开关：`开机启动`（`SMAppService`）、`后台运行`（可选 LaunchAgent）、`到期提醒`（系统通知）。
+   - 分别设置「登录时显示菜单栏图标」「登录 Mac 后在后台保持托管」「到期提醒」。后台一项同时展示系统批准状态与连接结果。
 
 ### 2.4 登录弹窗（单页极简表单）
 

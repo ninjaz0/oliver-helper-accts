@@ -954,6 +954,7 @@ background: var(--shell-bg); border-radius: var(--r-window); overflow: hidden;
 **底栏**（高 32，`display:flex; align-items:center; gap:4px`）
 - 左侧：`btn--ghost btn--sm` 两个按钮，「设置」（图标 `settings`）和「门户」（文字后带 `external` 12px）。
 - 右侧：`margin-left:auto` 放 `btn--ghost btn--icon btn--sm`，图标 `power`，`title="退出 Oliver ACCTS"`。
+- macOS 启用独立后台后，点击电源或按 ⌘Q 显示「退出 Oliver ACCTS？」。正文为「仅退出界面后，后台仍会保持托管。」默认「仅退出界面」，另有「停止托管并退出」和「取消」。未启用时提示退出将暂停托管。各项行为见[后台运行与恢复设计](agent-lifecycle.md)。
 
 **未登录时的空状态**：账号卡里没有云端分组，改为一个空状态块：
 - 内边距 `24px 16px`，居中排列，`gap:8px`。
@@ -1095,7 +1096,7 @@ x: 0        80                                                  640
 
 1. **「外观」卡片**：设置行「主题」+ SegmentedControl（跟随系统 / 浅色 / 深色）。
 2. **「偏好」卡片**
-   - 「开机自启」+ 开关。
+   - Windows 保留「开机自启」。macOS 分开设置「登录时显示菜单栏图标」和「登录 Mac 后在后台保持托管」。后台开关默认关闭，副行展示「待系统批准」「后台已运行」或具体待办。关闭后台前说明对当前托管的影响。
    - 「授权到期前提醒」+ 开关，说明「到期前 1 小时提醒」（具体时长按 `view.go` 的实际值）。
    - 设置行**不加行首图标**。
 3. **「版本与更新」卡片**
