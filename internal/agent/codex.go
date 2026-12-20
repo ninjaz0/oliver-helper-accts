@@ -702,19 +702,6 @@ func atomicCreateFile(dst string, data []byte) error {
 	})
 }
 
-func replaceFile(src, dst string) error {
-	err := os.Rename(src, dst)
-	if runtime.GOOS == "windows" {
-		// Desktop applications and antivirus scanners can briefly deny
-		// delete sharing on the destination handle.
-		for delay := 10 * time.Millisecond; err != nil && delay <= 80*time.Millisecond; delay *= 2 {
-			time.Sleep(delay)
-			err = os.Rename(src, dst)
-		}
-	}
-	return err
-}
-
 // A new stash directory must itself survive a crash before the first takeover.
 func ensurePrivateDir(dir string) error {
 	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
@@ -724,10 +711,14 @@ func ensurePrivateDir(dir string) error {
 	if parent == dir {
 		return os.ErrNotExist
 	}
+	// Existing ancestors can be shared (e.g. the user's home directory).
 	if err := ensurePrivateDir(parent); err != nil {
 		return err
 	}
 	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	if err := hardenPrivatePath(dir, true); err != nil {
 		return err
 	}
 	return syncDir(parent)
@@ -743,7 +734,13 @@ func publishFile(dst string, data []byte, perm os.FileMode, publish func(string,
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if err := tmp.Chmod(perm); err != nil {
+	private := perm&0077 == 0
+	if private {
+		err = hardenPrivatePath(tmp.Name(), false)
+	} else {
+		err = tmp.Chmod(perm)
+	}
+	if err != nil {
 		tmp.Close()
 		return err
 	}
@@ -760,6 +757,11 @@ func publishFile(dst string, data []byte, perm os.FileMode, publish func(string,
 	}
 	if err := publish(tmp.Name(), dst); err != nil {
 		return err
+	}
+	if private && runtime.GOOS == "windows" {
+		if err := hardenPrivatePath(dst, false); err != nil {
+			return err
+		}
 	}
 	return syncDir(dir)
 }

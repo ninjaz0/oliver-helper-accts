@@ -90,7 +90,7 @@ func TestPreTakeoverAutoCapturesNewPersonalLogin(t *testing.T) {
 					t.Fatalf("CRITICAL: managed credential %q captured into personal stash", secret)
 				}
 			}
-			if info, err := os.Stat(stashPath); err != nil || info.Mode().Perm() != 0600 {
+			if info, err := os.Stat(stashPath); err != nil || !agent.PrivateFileForTest(stashPath, info) {
 				t.Fatalf("personal stash must be 0600: %v %v", info, err)
 			}
 

@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -84,7 +85,7 @@ func TestBuildReleaseWithDeltas(t *testing.T) {
 		t.Fatalf("expected 4 files (.DS_Store skipped), got %d", len(m.MacOS.Files))
 	}
 	for _, f := range m.MacOS.Files {
-		if (strings.Contains(f.Path, "/MacOS/") || strings.Contains(f.Path, "/Helpers/")) && f.Mode != 0o755 {
+		if runtime.GOOS != "windows" && (strings.Contains(f.Path, "/MacOS/") || strings.Contains(f.Path, "/Helpers/")) && f.Mode != 0o755 {
 			t.Fatalf("%s lost its executable bit: %o", f.Path, f.Mode)
 		}
 		if _, err := os.Stat(filepath.Join(out, "files", f.SHA256+".gz")); err != nil {

@@ -49,7 +49,10 @@ func LoadOrCreateIdentity(path string, create bool) (tls.Certificate, string, er
 		if err != nil {
 			return tls.Certificate{}, "", err
 		}
-		if runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
+		if !privateIdentityOK(f, info) {
+			if runtime.GOOS == "windows" {
+				return tls.Certificate{}, "", fmt.Errorf("设备证书 %s 权限异常，请仅允许当前用户访问", path)
+			}
 			return tls.Certificate{}, "", fmt.Errorf("设备证书 %s 权限过宽，请将权限修正为 0600", path)
 		}
 		raw, err := io.ReadAll(f)
@@ -144,7 +147,7 @@ func InspectIdentity(path string) IdentityInfo {
 		return out
 	}
 	out.Exists = true
-	out.PermOK = runtime.GOOS == "windows" || info.Mode().Perm()&0077 == 0
+	out.PermOK = isPrivateFilePermOK(path, info)
 	cert, fp, err := LoadOrCreateIdentity(path, false)
 	if err != nil {
 		out.Error = err.Error()

@@ -1,0 +1,345 @@
+package agent
+
+import (
+	"fmt"
+	"math"
+	"os"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+)
+
+const SnapshotSchemaVersion = 2
+
+// SnapshotView contains display copy and controls derived from the public snapshot.
+type SnapshotView struct {
+	StatusText        string                `json:"statusText"`
+	StatusTone        string                `json:"statusTone"`
+	TrayTone          string                `json:"trayTone"`
+	DeviceDisplayName string                `json:"deviceDisplayName"`
+	SwitcherItems     []AccountSwitcherItem `json:"switcherItems"`
+	SwapControl       SwapControlView       `json:"swapControl"`
+	IsReturnInFlight  bool                  `json:"isReturnInFlight"`
+	NeedsReturnRetry  bool                  `json:"needsReturnRetry"`
+	HasActiveLease    bool                  `json:"hasActiveLease"`
+	HasActiveShare    bool                  `json:"hasActiveShare"`
+	Notice            *ViewNotice           `json:"notice,omitempty"`
+	PrimaryActions    []ActionButtonView    `json:"primaryActions"`
+}
+
+type AccountSwitcherItem struct {
+	ID        string `json:"id"`
+	Source    string `json:"source"`
+	TargetID  string `json:"targetId"`
+	Title     string `json:"title"`
+	Subtitle  string `json:"subtitle,omitempty"`
+	Tag       string `json:"tag"`
+	TagTone   string `json:"tagTone"`
+	Remaining string `json:"remaining,omitempty"`
+	IsActive  bool   `json:"isActive"`
+	IsLease   bool   `json:"isLease"` // For return confirmation only. Display Tag for both cloud modes.
+}
+
+type SwapControlView struct {
+	State string `json:"state"`
+	Label string `json:"label"`
+}
+
+type ViewNotice struct {
+	Kind        string `json:"kind"`
+	Tone        string `json:"tone"`
+	Text        string `json:"text"`
+	Dismissible bool   `json:"dismissible"`
+}
+
+type ActionButtonView struct {
+	ID        string `json:"id"`
+	Label     string `json:"label"`
+	Prominent bool   `json:"prominent"`
+	Disabled  bool   `json:"disabled"`
+	Confirm   string `json:"confirm"` // Empty if the action runs immediately.
+}
+
+func BuildSnapshotView(s LocalSnapshot, now time.Time) SnapshotView {
+	g := s.Grant
+	v := SnapshotView{
+		IsReturnInFlight:  IsReturnInFlight(s),
+		NeedsReturnRetry:  NeedsReturnRetry(s),
+		HasActiveLease:    g.Mode == "lease" && g.GrantID != "" && !g.ReturnWiped,
+		HasActiveShare:    s.ActiveAccount.Source == "cloud" && g.Mode == "share" && g.GrantID != "",
+		DeviceDisplayName: deviceDisplayName(s.Config),
+		SwitcherItems:     switcherItems(s, now),
+		SwapControl:       swapControl(s),
+	}
+	v.StatusText = v.statusText(s)
+	v.StatusTone, v.TrayTone = v.tones(s)
+	v.Notice = v.contextualNotice(s)
+	v.PrimaryActions = v.primaryActions(s)
+	return v
+}
+
+func IsReturnInFlight(s LocalSnapshot) bool {
+	return s.ReturnStage == "uploading" || s.ReturnStage == "wiping" || s.ReturnStage == "confirming"
+}
+
+func NeedsReturnRetry(s LocalSnapshot) bool {
+	return !IsReturnInFlight(s) && (s.ReturnStage == "failed" || (s.Grant.Mode == "lease" && s.Grant.Returning))
+}
+
+func (v *SnapshotView) statusText(s LocalSnapshot) string {
+	switch {
+	case !s.Enrolled:
+		return "未登录"
+	case v.IsReturnInFlight:
+		return "归还中"
+	case v.NeedsReturnRetry:
+		return "待重试"
+	case s.PersonalSwitch:
+		return "已暂停"
+	case s.OfflineWiped && s.ConnectionState != "online":
+		return "已暂清"
+	}
+	switch s.ConnectionState {
+	case "online":
+		return "在线"
+	case "connecting":
+		return "连接中"
+	case "reconnecting":
+		return "重连中"
+	case "cert_expired":
+		return "凭证过期"
+	case "revoked":
+		return "已失效"
+	case "disconnected":
+		return "离线"
+	default:
+		return "未登录"
+	}
+}
+
+func (v *SnapshotView) tones(s LocalSnapshot) (status, tray string) {
+	switch {
+	case !s.Enrolled:
+		return "neutral", "gray"
+	case v.IsReturnInFlight || v.NeedsReturnRetry || s.PersonalSwitch || s.OfflineWiped || s.ConnectionState == "cert_expired" || s.ConnectionState == "reconnecting":
+		return "warning", "yellow"
+	case s.ConnectionState == "revoked":
+		return "danger", "red"
+	case s.ConnectionState == "online":
+		if v.HasActiveLease {
+			return "success", "green"
+		}
+		return "success", "blue"
+	default:
+		return "neutral", "gray"
+	}
+}
+
+func deviceDisplayName(c UIConfig) string {
+	if name := firstStr(c.Username, c.DeviceName); name != "" {
+		return name
+	}
+	host, _ := os.Hostname()
+	return firstStr(host, "本机")
+}
+
+func swapControl(s LocalSnapshot) SwapControlView {
+	if s.Enrolled && s.TenantAccessMode == "pool_managed" {
+		if s.PendingSwap {
+			return SwapControlView{"pending", "换号审批中"}
+		}
+		if s.CanRequestSwap {
+			return SwapControlView{"available", "申请换号"}
+		}
+	}
+	return SwapControlView{State: "hidden"}
+}
+
+func (v *SnapshotView) contextualNotice(s LocalSnapshot) *ViewNotice {
+	switch {
+	case v.NeedsReturnRetry:
+		return &ViewNotice{"return_retry", "warning", "归还中断，请点击重试完成归还。", false}
+	case s.ConnectionState == "cert_expired":
+		return &ViewNotice{"cert_expired", "warning", "登录凭证已过期，本地登录未受影响。", false}
+	case s.ConnectionState == "revoked":
+		return &ViewNotice{"revoked", "danger", "登录已失效，已恢复原登录。", false}
+	case s.PersonalSwitch:
+		return &ViewNotice{"personal_switch", "warning", "检测到账号已切换，已暂停同步。", false}
+	case s.OfflineWiped:
+		return &ViewNotice{"offline_wiped", "warning", "已断线，暂清托管登录，重连后自动恢复。", false}
+	case s.DesktopHint && s.DesktopRunning:
+		return &ViewNotice{"desktop_hint", "accent", "ChatGPT 正在运行，未生效请重启。", true}
+	default:
+		return nil
+	}
+}
+
+// IDs match Core methods. The shell additionally gates actions on readiness and local busy state.
+func (v *SnapshotView) primaryActions(s LocalSnapshot) []ActionButtonView {
+	switch {
+	case v.NeedsReturnRetry:
+		return []ActionButtonView{{ID: "voluntary_return", Label: "重试归还", Prominent: true}}
+	case !s.Enrolled || s.ConnectionState == "revoked" || s.ConnectionState == "cert_expired":
+		label := "登录"
+		if s.Enrolled {
+			label = "重新登录"
+		}
+		return []ActionButtonView{{ID: "login", Label: label, Prominent: true}}
+	case v.HasActiveLease:
+		return []ActionButtonView{
+			{ID: "pull_now", Label: "同步", Disabled: v.IsReturnInFlight},
+			{ID: "voluntary_return", Label: "归还", Prominent: true, Disabled: v.IsReturnInFlight, Confirm: "归还当前账号并恢复原登录？"},
+		}
+	case v.HasActiveShare:
+		return []ActionButtonView{{ID: "pull_now", Label: "刷新"}, {ID: "restore_personal", Label: "退出托管"}}
+	default:
+		return []ActionButtonView{{ID: "pull_now", Label: "同步"}}
+	}
+}
+
+func planTitle(plan string) string {
+	start := true
+	return strings.Map(func(r rune) rune {
+		first := start
+		start = !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		if first {
+			return unicode.ToTitle(r)
+		}
+		return unicode.ToLower(r)
+	}, plan)
+}
+
+func switcherItems(s LocalSnapshot, now time.Time) []AccountSwitcherItem {
+	items := make([]AccountSwitcherItem, 0, len(s.CloudGrants)+len(s.PersonalAccounts))
+	addCloud := func(g store.DeviceGrantView) {
+		title, sub := g.Email, planTitle(g.PlanType)
+		if title == "" {
+			title = g.Label
+		}
+		if title == "" {
+			title = "云端账号"
+		}
+		if g.Label != "" && g.Email != "" && g.Label != g.Email {
+			sub = g.Label
+		}
+		items = append(items, AccountSwitcherItem{
+			ID: "cloud:" + g.ID, Source: "cloud", TargetID: g.ID, Title: title, Subtitle: sub,
+			Tag: "云端", TagTone: "accent", Remaining: FormatRemaining(g.EndsAt, now),
+			IsActive: s.ActiveAccount.Source == "cloud" && s.ActiveAccount.ID == g.ID,
+			IsLease:  g.Kind == "lease",
+		})
+	}
+	// The active token push can arrive before the refreshed grant list.
+	g := s.Grant
+	if g.GrantID != "" && !slices.ContainsFunc(s.CloudGrants, func(c store.DeviceGrantView) bool { return c.ID == g.GrantID }) {
+		addCloud(store.DeviceGrantView{ID: g.GrantID, Email: g.Email, PlanType: g.PlanType, Kind: g.Mode, EndsAt: g.EndsAt})
+	}
+	for _, g := range s.CloudGrants {
+		addCloud(g)
+	}
+	counts := make(map[string]int)
+	for _, p := range s.PersonalAccounts {
+		if p.Email != "" {
+			counts[p.Email]++
+		}
+	}
+	for _, p := range s.PersonalAccounts {
+		title, sub := p.Email, planTitle(p.PlanType)
+		id := []rune(p.ChatGPTAccountID)
+		prefix := string(id[:min(8, len(id))])
+		if title == "" {
+			title = "本机账号"
+			if prefix != "" {
+				title += " (" + prefix + ")"
+			}
+		} else if counts[p.Email] > 1 && prefix != "" {
+			if sub != "" {
+				sub += " · "
+			}
+			sub += prefix
+		}
+		items = append(items, AccountSwitcherItem{
+			ID: "personal:" + p.ID, Source: "personal", TargetID: p.ID, Title: title, Subtitle: sub,
+			Tag: "本机", TagTone: "neutral",
+			IsActive: p.IsActiveOnDisk || (s.ActiveAccount.Source == "personal" && s.ActiveAccount.ID == p.ID),
+		})
+	}
+	return items
+}
+
+func ParseISO8601(raw string) (time.Time, bool) {
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	return t, err == nil
+}
+
+func FormatRemaining(iso string, now time.Time) string {
+	target, ok := ParseISO8601(iso)
+	if !ok {
+		return ""
+	}
+	sec := int64(target.Sub(now) / time.Second)
+	minutes, hours := sec/60, sec/3600
+	switch {
+	case sec <= 0:
+		return "已过期"
+	case sec < 60:
+		return "不足 1 分钟"
+	case minutes < 60:
+		return fmt.Sprintf("剩 %d 分钟", minutes)
+	case hours >= 48:
+		return fmt.Sprintf("剩 %d 天", hours/24)
+	case minutes%60 != 0:
+		return fmt.Sprintf("剩 %d 小时 %d 分", hours, minutes%60)
+	default:
+		return fmt.Sprintf("剩 %d 小时", hours)
+	}
+}
+
+func FormatBytes(b int64) string {
+	kb := float64(b) / 1024
+	mb := kb / 1024
+	switch {
+	case b <= 0:
+		return "0 KB"
+	case kb < 1024:
+		return fmt.Sprintf("%d KB", max(1, int(math.Round(kb))))
+	case mb < 100:
+		return fmt.Sprintf("%.1f MB", mb)
+	case mb < 1024:
+		return fmt.Sprintf("%.0f MB", math.Round(mb))
+	default:
+		return fmt.Sprintf("%.1f GB", mb/1024)
+	}
+}
+
+func UpdateSizeLabel(res UpdateCheckResult) string {
+	if res.IsIncremental {
+		return "增量 " + FormatBytes(res.DownloadBytes)
+	}
+	return "全量 " + FormatBytes(res.DownloadBytes)
+}
+
+func UpdateStageText(p UpdateProgress) string {
+	switch p.Stage {
+	case "checking":
+		return "正在检查更新…"
+	case "downloading":
+		if p.Detail == "" {
+			return "下载更新文件…"
+		}
+	case "verifying":
+		return "校验完整性…"
+	case "installing":
+		return "正在准备重启…"
+	case "relaunching":
+		return "正在重启更新…"
+	case "failed":
+		if p.Detail == "" {
+			return "更新失败"
+		}
+	}
+	return p.Detail
+}

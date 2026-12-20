@@ -428,7 +428,7 @@ func TestModeBOfflineParkProtectsRotatedRTOnReconnectActiveAndReturn(t *testing.
 				return d.CurrentState().OfflineWiped && string(readFile(t, filepath.Join(home, "auth.json"))) == personalAuth
 			})
 			info, err := os.Stat(parkPath)
-			if err != nil || info.Mode().Perm() != 0600 {
+			if err != nil || !agent.PrivateFileForTest(parkPath, info) {
 				t.Fatalf("offline-park.json missing or wrong perm: info=%v err=%v", info, err)
 			}
 			parkRaw := string(readFile(t, parkPath))

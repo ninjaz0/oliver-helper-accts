@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -107,7 +106,7 @@ func probeAppInfo() store.AppInfo {
 func probeCodexVersion(bin string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, bin, "--version").Output()
+	out, err := newHiddenCommand(ctx, bin, "--version").Output()
 	if err != nil {
 		return ""
 	}
@@ -169,9 +168,6 @@ var desktopRunningCache struct {
 
 // IsDesktopAppRunning performs a cached (3s TTL) read-only check for a running ChatGPT or Codex desktop app.
 func IsDesktopAppRunning() bool {
-	if runtime.GOOS != "darwin" {
-		return false
-	}
 	desktopRunningCache.Lock()
 	if time.Now().Before(desktopRunningCache.expires) {
 		r := desktopRunningCache.running
@@ -180,16 +176,7 @@ func IsDesktopAppRunning() bool {
 	}
 	desktopRunningCache.Unlock()
 
-	running := false
-	for _, proc := range []string{"ChatGPT", "Codex"} {
-		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-		err := exec.CommandContext(ctx, "pgrep", "-x", proc).Run()
-		cancel()
-		if err == nil {
-			running = true
-			break
-		}
-	}
+	running := isPlatformDesktopAppRunning()
 	desktopRunningCache.Lock()
 	desktopRunningCache.running = running
 	desktopRunningCache.expires = time.Now().Add(3 * time.Second)
