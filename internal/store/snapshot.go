@@ -509,28 +509,31 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		}
 	}
 
-	// Audit logs
-	lRows, err := tx.Query(
-		`SELECT id, tenant_id, actor, action, target_type, target_id, detail, at
-		 FROM audit_logs WHERE (? = '' OR tenant_id = ?)
-		 ORDER BY at DESC, rowid DESC LIMIT 200`, tenantID, tenantID,
-	)
-	if err != nil {
-		return snap, err
-	}
-	for lRows.Next() {
-		var lv AuditLogView
-		var at int64
-		if err := lRows.Scan(&lv.ID, &lv.TenantID, &lv.Actor, &lv.Action, &lv.TargetType, &lv.TargetID, &lv.Detail, &at); err != nil {
-			lRows.Close()
+	// Audit logs are an administrator-only record. Tenant snapshots (portal,
+	// desktop helper) always carry an empty list so no activity history leaks.
+	if role == "platform" {
+		lRows, err := tx.Query(
+			`SELECT id, tenant_id, actor, action, target_type, target_id, detail, at
+			 FROM audit_logs WHERE (? = '' OR tenant_id = ?)
+			 ORDER BY at DESC, rowid DESC LIMIT 200`, tenantID, tenantID,
+		)
+		if err != nil {
 			return snap, err
 		}
-		lv.Detail = s.sanitizeText(lv.Detail)
-		lv.At = FormatTime(at)
-		snap.AuditLogs = append(snap.AuditLogs, lv)
-	}
-	if err := lRows.Err(); err != nil {
-		return snap, err
+		for lRows.Next() {
+			var lv AuditLogView
+			var at int64
+			if err := lRows.Scan(&lv.ID, &lv.TenantID, &lv.Actor, &lv.Action, &lv.TargetType, &lv.TargetID, &lv.Detail, &at); err != nil {
+				lRows.Close()
+				return snap, err
+			}
+			lv.Detail = s.sanitizeText(lv.Detail)
+			lv.At = FormatTime(at)
+			snap.AuditLogs = append(snap.AuditLogs, lv)
+		}
+		if err := lRows.Err(); err != nil {
+			return snap, err
+		}
 	}
 	if err := s.decorateSnapshotTx(tx, &snap, tenantID); err != nil {
 		return snap, err

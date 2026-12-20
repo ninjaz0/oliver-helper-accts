@@ -2,8 +2,10 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -97,6 +99,46 @@ func TestShowActiveUsersNeverLeaksToTenants(t *testing.T) {
 	}
 	if a := mustFindAccount(t, mustSnap(t, st, "platform", ""), hidden); !a.ShowActiveUsers || a.ActiveUsers != 2 {
 		t.Fatalf("platform always sees active users: %+v", a)
+	}
+}
+
+func TestAuditLogsArePlatformOnly(t *testing.T) {
+	st := openTestStore(t)
+	acc := addHealthAccount(t, st, "audit", "cg-audit")
+	pool, err := st.CreatePool("audit", "", []string{acc}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ten, err := st.CreateTenant(TenantInput{Name: "AuditT", Username: "audit-u", Password: "password-123", MaxDevices: 5, PoolIDs: []string{pool}}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := registerTestDevice(t, st, ten)
+	if _, _, err := st.CreateShareGrant(acc, d.ID, "", 60, "platform"); err != nil {
+		t.Fatal(err)
+	}
+
+	platform := mustSnap(t, st, "platform", "")
+	tenantRows := 0
+	for _, l := range platform.AuditLogs {
+		if l.TenantID == ten {
+			tenantRows++
+		}
+	}
+	if len(platform.AuditLogs) == 0 || tenantRows == 0 {
+		t.Fatalf("platform snapshot must include audit logs (total=%d tenant=%d)", len(platform.AuditLogs), tenantRows)
+	}
+
+	tenant := mustSnap(t, st, "tenant", ten)
+	if tenant.AuditLogs == nil || len(tenant.AuditLogs) != 0 {
+		t.Fatalf("tenant snapshot must carry an empty audit list, got %+v", tenant.AuditLogs)
+	}
+	raw, err := json.Marshal(tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"auditLogs":[]`) {
+		t.Fatalf("tenant JSON must encode auditLogs as []: %s", raw)
 	}
 }
 
