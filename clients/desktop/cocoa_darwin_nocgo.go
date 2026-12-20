@@ -1,0 +1,14 @@
+//go:build darwin && !cgo
+
+package main
+
+import "unsafe"
+
+// Fallbacks for CGO_ENABLED=0 (Wails "purego" builds, cross type-checking). Release
+// builds always use cgo (scripts/build-macos.sh).
+
+func reduceTransparency() bool { return false }
+
+func setAppAppearance(int) {}
+
+func nativeResizeKeepTop(unsafe.Pointer, int, int) bool { return false }

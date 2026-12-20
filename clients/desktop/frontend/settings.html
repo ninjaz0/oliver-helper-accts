@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN" data-window="settings">
+<head>
+  <meta charset="utf-8">
+  <script src="boot.js"></script>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Oliver ACCTS 设置</title>
+  <link rel="stylesheet" href="tokens.css">
+  <link rel="stylesheet" href="app.css">
+  <script type="module" src="settings.js"></script>
+</head>
+<body>
+  <div class="settings">
+    <nav class="rail" aria-label="设置分类">
+      <div class="rail__drag"></div>
+      <div class="rail__nav" id="tabs" role="tablist" aria-orientation="vertical"></div>
+    </nav>
+    <div class="content">
+      <header class="page-head">
+        <h1 class="page-head__title" id="page-title">账号</h1>
+        <span id="page-pill"></span>
+        <div class="page-head__actions" id="page-actions"></div>
+      </header>
+      <div class="page-scroll" id="scroll">
+        <section class="page" id="page-accounts" role="tabpanel" aria-labelledby="tab-accounts"></section>
+        <section class="page" id="page-env" role="tabpanel" aria-labelledby="tab-env" hidden></section>
+        <section class="page" id="page-general" role="tabpanel" aria-labelledby="tab-general" hidden></section>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

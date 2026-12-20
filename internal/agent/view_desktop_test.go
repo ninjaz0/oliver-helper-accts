@@ -1,0 +1,258 @@
+package agent
+
+import (
+	"encoding/json"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+)
+
+func TestDesktopPillTone(t *testing.T) {
+	cases := map[string]string{
+		"在线": "ok", "连接中": "busy", "重连中": "busy", "归还中": "busy", "未登录": "idle",
+		"已暂停": "warn", "离线": "warn", "待重试": "warn", "已暂清": "warn", "凭证过期": "danger", "已失效": "danger",
+	}
+	for status, want := range cases {
+		if got := pillTone(status); got != want {
+			t.Errorf("pillTone(%q) = %q, want %q", status, got, want)
+		}
+	}
+	v := BuildSnapshotView(LocalSnapshot{Enrolled: true, ConnectionState: "revoked"}, time.Now())
+	if v.StatusText != "已失效" || v.PillTone != "danger" {
+		t.Errorf("revoked: %q %q", v.StatusText, v.PillTone)
+	}
+}
+
+func noticeIDs(ns []DesktopNotice) []string {
+	ids := make([]string, len(ns))
+	for i, n := range ns {
+		ids[i] = n.ID
+	}
+	return ids
+}
+
+func TestDesktopNoticeQueue(t *testing.T) {
+	now, _ := ParseISO8601("2026-12-20T02:00:00Z")
+	soon := "2026-12-20T02:45:00Z"
+	base := LocalSnapshot{Enrolled: true, ConnectionState: "online", ActiveAccount: ActiveAccountRef{"cloud", "g"},
+		Grant: GrantSnapshot{GrantID: "g", Mode: "share", EndsAt: soon}, TenantAccessMode: "pool_managed", CanRequestSwap: true,
+		DesktopHint: true, DesktopRunning: true}
+
+	v := BuildSnapshotView(base, now)
+	if got := noticeIDs(v.Notices); !slices.Equal(got, []string{"grant_expiring", "desktop_hint"}) {
+		t.Fatalf("queue = %v", got)
+	}
+	exp := v.Notices[0]
+	if exp.Tone != "warn" || exp.Icon != "hourglass" || exp.Action != "request_swap" || exp.ActionLabel != "申请换号" || exp.Text != "当前账号即将到期，剩 45 分钟。" {
+		t.Errorf("expiring = %+v", exp)
+	}
+	if h := v.Notices[1]; h.Action != "dismiss_desktop_hint" || h.ActionLabel != "知道了" || h.Tone != "info" {
+		t.Errorf("hint = %+v", h)
+	}
+
+	// No swap available → no action button; more than 1h away → no notice.
+	s := base
+	s.CanRequestSwap = false
+	if n := BuildSnapshotView(s, now).Notices[0]; n.Action != "" || n.ActionLabel != "" {
+		t.Errorf("swap hidden but action %+v", n)
+	}
+	s.Grant.EndsAt = "2026-12-20T03:30:00Z"
+	if got := noticeIDs(BuildSnapshotView(s, now).Notices); !slices.Equal(got, []string{"desktop_hint"}) {
+		t.Errorf("far expiry queue = %v", got)
+	}
+
+	// Priorities: return(1) < auth(3) < paused(4) < expiring(5) < hint(6).
+	s = base
+	s.ConnectionState = "revoked"
+	s.PersonalSwitch = true
+	s.ReturnStage = "failed"
+	got := noticeIDs(BuildSnapshotView(s, now).Notices)
+	if !slices.Equal(got, []string{"return", "revoked", "personal_switch", "desktop_hint"}) {
+		t.Errorf("priority queue = %v", got)
+	}
+
+	s = base
+	s.ConnectionState = "disconnected"
+	s.DesktopHint = false
+	s.Grant.EndsAt = ""
+	if got := BuildSnapshotView(s, now).Notices; len(got) != 1 || got[0].ID != "offline" || got[0].Icon != "alert-triangle" {
+		t.Errorf("offline queue = %+v", got)
+	}
+	if got := BuildSnapshotView(LocalSnapshot{DesktopHint: true}, now).Notices; len(got) != 0 {
+		t.Errorf("hint without running desktop = %+v", got)
+	}
+}
+
+func TestDesktopReturnStepper(t *testing.T) {
+	steps := func(st *ReturnStepperView) string {
+		if st == nil {
+			return "nil"
+		}
+		var b []string
+		for _, s := range st.Steps {
+			b = append(b, s.State)
+		}
+		return strings.Join(b, ",")
+	}
+	lease := GrantSnapshot{GrantID: "g", Mode: "lease"}
+	cases := []struct {
+		name  string
+		s     LocalSnapshot
+		want  string
+		title string
+	}{
+		{"idle", LocalSnapshot{Enrolled: true, Grant: lease}, "nil", ""},
+		{"uploading", LocalSnapshot{Enrolled: true, Grant: lease, ReturnStage: "uploading"}, "active,pending,pending", "正在归还账号"},
+		{"wiping", LocalSnapshot{Enrolled: true, Grant: lease, ReturnStage: "wiping"}, "done,active,pending", "正在归还账号"},
+		{"confirming", LocalSnapshot{Enrolled: true, Grant: lease, ReturnStage: "confirming"}, "done,active,pending", "正在归还账号"},
+		{"done", LocalSnapshot{Enrolled: true, ReturnStage: "done"}, "done,done,done", "已完成归还"},
+		{"upload failed", LocalSnapshot{Enrolled: true, Grant: lease, ReturnStage: "failed"}, "failed,pending,pending", "归还未完成，可重试"},
+		{"wipe failed", LocalSnapshot{Enrolled: true, Grant: GrantSnapshot{GrantID: "g", Mode: "lease", Returning: true}}, "done,failed,pending", "归还未完成，可重试"},
+		{"confirm failed", LocalSnapshot{Enrolled: true, Grant: GrantSnapshot{GrantID: "g", Mode: "lease", Returning: true, ReturnWiped: true}, ReturnStage: "failed"}, "done,done,failed", "归还未完成，可重试"},
+	}
+	for _, tc := range cases {
+		v := BuildSnapshotView(tc.s, time.Now())
+		st := v.returnStepper(tc.s)
+		if got := steps(st); got != tc.want {
+			t.Errorf("%s: steps = %s, want %s", tc.name, got, tc.want)
+			continue
+		}
+		if st == nil {
+			continue
+		}
+		if st.Title != tc.title || st.Failed != strings.Contains(tc.want, "failed") {
+			t.Errorf("%s: %+v", tc.name, st)
+		}
+		if len(v.Notices) == 0 || v.Notices[0].ID != "return" || v.Notices[0].Stepper == nil {
+			t.Errorf("%s: return notice missing: %+v", tc.name, v.Notices)
+		} else if want := map[bool]string{true: "warn", false: "info"}[st.Failed]; v.Notices[0].Tone != want {
+			t.Errorf("%s: tone %q", tc.name, v.Notices[0].Tone)
+		}
+	}
+}
+
+func TestDesktopComponentsAndHomes(t *testing.T) {
+	s := LocalSnapshot{
+		AppInfo:        store.AppInfo{CodexCLIVersion: "0.50.0", DesktopAppName: "ChatGPT", DesktopAppVersion: "1.2"},
+		DesktopRunning: true,
+		Homes: []HomeStatus{
+			{Path: "/Users/me/.codex", IsPrimary: true, MarkerPhase: "managed", HasBackup: true},
+			{Path: "/opt/codex"},
+		},
+	}
+	v := BuildSnapshotView(s, time.Now())
+	want := []ComponentView{
+		{"codex_cli", "Codex CLI", "0.50.0", "ok", "已安装"},
+		{"desktop_app", "ChatGPT 桌面端", "1.2", "ok", "运行中"},
+		{"embedded_cli", "内置 CLI", "", "missing", "未安装"},
+	}
+	if !slices.Equal(v.Components, want) {
+		t.Errorf("components = %+v", v.Components)
+	}
+	homes := v.homeItems(s, "/Users/me")
+	if len(homes) != 2 || homes[0].DisplayPath != "~/.codex" || homes[0].Detail != "已托管 · 含本机备份" || homes[1].Detail != "未托管" {
+		t.Fatalf("homes = %+v", homes)
+	}
+	if homes[0].CanSetPrimary || !homes[1].CanSetPrimary || !homes[0].CanRemove || !homes[1].CanRemove {
+		t.Errorf("home actions = %+v", homes)
+	}
+	// An active lease pins the primary directory.
+	s.Grant = GrantSnapshot{GrantID: "g", Mode: "lease"}
+	v = BuildSnapshotView(s, time.Now())
+	homes = v.homeItems(s, "/Users/me")
+	if homes[0].CanRemove || homes[1].CanSetPrimary || !homes[1].CanRemove {
+		t.Errorf("lease home actions = %+v", homes)
+	}
+	s.Homes = s.Homes[:1]
+	s.Grant = GrantSnapshot{}
+	v = BuildSnapshotView(s, time.Now())
+	if h := v.homeItems(s, "/Users/me"); h[0].CanRemove {
+		t.Errorf("last directory removable: %+v", h)
+	}
+	for _, tc := range [][3]string{
+		{"/Users/me", "/Users/me", "~"},
+		{"/Users/meow/.codex", "/Users/me", "/Users/meow/.codex"},
+		{"/x", "", "/x"},
+	} {
+		if got := AbbreviateHome(tc[0], tc[1]); got != tc[2] {
+			t.Errorf("AbbreviateHome(%q, %q) = %q", tc[0], tc[1], got)
+		}
+	}
+}
+
+func TestDesktopRowsAndHeader(t *testing.T) {
+	now := time.Now()
+	v := BuildSnapshotView(LocalSnapshot{}, now)
+	if v.HeaderTitle != "Oliver ACCTS" || v.HeaderSubtitle != "" || v.AccountCard.Title != "未登录" || v.AccountCard.CanLogout {
+		t.Errorf("unenrolled: %+v %+v", v.HeaderTitle, v.AccountCard)
+	}
+	if v.Restore.Enabled || v.Restore.Detail != "当前未托管，无需恢复。" {
+		t.Errorf("restore unmanaged: %+v", v.Restore)
+	}
+	s := LocalSnapshot{Enrolled: true, ConnectionState: "online", Config: UIConfig{Username: "oliver", TenantName: " Oliver Team "},
+		ActiveAccount: ActiveAccountRef{"cloud", "g"}, Grant: GrantSnapshot{GrantID: "g", Mode: "share"}}
+	v = BuildSnapshotView(s, now)
+	if v.HeaderTitle != "oliver" || v.HeaderSubtitle != "Oliver Team" || !v.AccountCard.CanLogout || v.AccountCard.Detail != "Oliver Team" {
+		t.Errorf("enrolled: %q %q %+v", v.HeaderTitle, v.HeaderSubtitle, v.AccountCard)
+	}
+	if !v.Restore.Enabled {
+		t.Errorf("restore share: %+v", v.Restore)
+	}
+	s.Grant.Mode = "lease"
+	v = BuildSnapshotView(s, now)
+	if v.AccountCard.CanLogout || v.AccountCard.LogoutHint != "请先归还当前账号" || v.Restore.Enabled || !v.Restore.Warn {
+		t.Errorf("lease: %+v %+v", v.AccountCard, v.Restore)
+	}
+	if v.ExpiryReminder != ExpiryReminderText {
+		t.Errorf("expiry reminder = %q", v.ExpiryReminder)
+	}
+}
+
+func TestDesktopViewJSONKeys(t *testing.T) {
+	now, _ := ParseISO8601("2026-12-20T02:00:00Z")
+	s := LocalSnapshot{Enrolled: true, ConnectionState: "revoked", ReturnStage: "failed", DesktopHint: true, DesktopRunning: true,
+		Grant: GrantSnapshot{GrantID: "g", Mode: "lease", EndsAt: "2026-12-20T02:30:00Z"}, ActiveAccount: ActiveAccountRef{"cloud", "g"}}
+	raw, err := json.Marshal(BuildSnapshotView(s, now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The legacy single "notice" object is still emitted for older shells; only check the desktop fields.
+	var view struct {
+		Notices    json.RawMessage `json:"notices"`
+		Components json.RawMessage `json:"components"`
+		HomeItems  json.RawMessage `json:"homeItems"`
+	}
+	if err := json.Unmarshal(raw, &view); err != nil {
+		t.Fatal(err)
+	}
+	desktop := string(view.Notices) + string(view.Components) + string(view.HomeItems)
+	for _, bad := range []string{`"mode"`, `"kind"`, "grant", "lease", "share", "CODEX_HOME"} {
+		if strings.Contains(strings.ReplaceAll(desktop, `"grant_expiring"`, ""), bad) {
+			t.Errorf("unexpected %q in %s", bad, desktop)
+		}
+	}
+	for _, want := range []string{`"pillTone":"warn"`, `"notices":[`, `"stepper":{`, `"components":[`, `"homeItems":[`} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("missing %s in %s", want, raw)
+		}
+	}
+}
+
+func TestLoginErrorText(t *testing.T) {
+	cases := map[string]string{
+		"账号或密码错误":    "账号或密码错误，如忘记请联系管理员。",
+		"登录失败 (401)": "账号或密码错误，如忘记请联系管理员。",
+		"":           "登录失败，请稍后重试。",
+		"Post \"x\": dial tcp: connection refused": "无法连接服务器，请检查网络后重试。",
+		"context deadline exceeded":                "连接服务器超时，请检查网络后重试。",
+		"设备数量已达上限":                                 "设备数量已达上限",
+	}
+	for in, want := range cases {
+		if got := LoginErrorText(in); got != want {
+			t.Errorf("LoginErrorText(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

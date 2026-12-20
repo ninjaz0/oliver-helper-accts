@@ -1,0 +1,626 @@
+// settings.js — settings window (docs/desktop-ui-design.md §6.2).
+import {
+  h, fill, icon, brand, btn, call, on, reconcile, setDrawer, preserveFocus, isMac, setTheme,
+  statusPill, accountRow, swapChip, swapDrawer, NoticeQueue, noticeSlot, renderNoticeSlot,
+  UPDATING, updateVisible, progressLine, toggle, segmented, confirmDialog, moreButton,
+  actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
+} from './ui.js';
+
+const TABS = [
+  { id: 'accounts', icon: 'user', label: '账号' },
+  { id: 'env', icon: 'layers', label: '环境' },
+  { id: 'general', icon: 'settings', label: '通用' },
+];
+
+const S = {
+  tab: 'accounts',
+  busy: null,        // operation key
+  swapOpen: false,
+  checking: false,
+  exportBusy: false,
+  launchBusy: false,
+  expiryBusy: false,
+  themePending: null,
+};
+
+const session = createSession(render);
+const notices = new NoticeQueue(render);
+
+const $ = (id) => document.getElementById(id);
+const tabsEl = $('tabs');
+const titleEl = $('page-title');
+const pillSlot = $('page-pill');
+const actionsEl = $('page-actions');
+const scroll = $('scroll');
+const pages = { accounts: $('page-accounts'), env: $('page-env'), general: $('page-general') };
+const slots = { accounts: noticeSlot(), env: noticeSlot(), general: noticeSlot() };
+
+// ---------- rail ----------
+
+const railPill = h('span', { class: 'rail__pill', 'aria-hidden': 'true' });
+const accountDot = h('span', { class: 'rail__dot', hidden: true, 'aria-hidden': 'true' });
+const tabButtons = TABS.map((t, i) => {
+  const cap = h('span', { class: 'rail__cap' }, icon(t.icon, 'icon--20'));
+  if (t.id === 'accounts') cap.append(accountDot);
+  const b = h('button', {
+    type: 'button', class: 'rail__item', role: 'tab', id: 'tab-' + t.id,
+    'aria-controls': 'page-' + t.id, 'aria-selected': i === 0 ? 'true' : 'false', tabIndex: i === 0 ? 0 : -1,
+  }, cap, h('span', { class: 'rail__label' }, t.label));
+  b.addEventListener('click', () => setTab(t.id));
+  return b;
+});
+tabsEl.append(railPill, ...tabButtons);
+tabsEl.addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+  e.preventDefault();
+  const i = TABS.findIndex((t) => t.id === S.tab);
+  const next = TABS[(i + (e.key === 'ArrowDown' ? 1 : TABS.length - 1)) % TABS.length];
+  setTab(next.id);
+  tabButtons[TABS.indexOf(next)].focus();
+});
+
+const verBtn = h('button', { type: 'button', class: 'btn btn--ghost rail__ver' });
+verBtn.addEventListener('click', () => setTab('general', 'update'));
+document.querySelector('.rail').append(verBtn);
+
+function setTab(tab, section) {
+  if (!pages[tab]) tab = 'accounts';
+  const changed = tab !== S.tab;
+  S.tab = tab;
+  const i = TABS.findIndex((t) => t.id === tab);
+  railPill.style.setProperty('--i', String(i));
+  tabButtons.forEach((b, j) => {
+    b.setAttribute('aria-selected', j === i ? 'true' : 'false');
+    b.tabIndex = j === i ? 0 : -1;
+  });
+  for (const [id, el] of Object.entries(pages)) el.hidden = id !== tab;
+  closeMenu();
+  if (changed) {
+    closeSwap(true);
+    scroll.scrollTop = 0;
+  }
+  render();
+  if (section === 'update') {
+    requestAnimationFrame(() => updateSection.scrollIntoView({ block: 'start', behavior: changed ? 'auto' : 'smooth' }));
+  }
+}
+
+// ---------- shared pieces ----------
+
+function section(title, trailing, ...body) {
+  return h('div', { class: 'section' },
+    h('div', { class: 'section-h' }, h('span', null, title), trailing || null),
+    ...body);
+}
+
+function settingRow({ title, desc, descWarn, end, id, strong }) {
+  return h('div', { class: 'row setting-row' },
+    h('div', { class: 'setting-row__text' },
+      h('div', { class: 'setting-row__title' + (strong ? ' is-strong' : ''), id }, title),
+      desc ? h('div', { class: 'setting-row__desc' + (descWarn ? ' is-warn' : '') }, desc) : null),
+    end ? h('div', { class: 'setting-row__end' }, end) : null);
+}
+
+async function op(key, fn, { onOK } = {}) {
+  S.busy = key;
+  render();
+  try {
+    const res = await fn();
+    session.take(res);
+    if (onOK) onOK(res);
+    return true;
+  } catch (e) {
+    notices.error(e.message);
+    return false;
+  } finally {
+    S.busy = null;
+    render();
+  }
+}
+
+const noticeHandlers = {
+  action(n) {
+    if (n.onAction) return n.onAction();
+    if (n.action === 'request_swap') {
+      setTab('accounts');
+      return openSwap();
+    }
+    if (n.action) call(n.action).then((res) => session.take(res)).catch((e) => notices.error(e.message));
+  },
+  dismiss(n) { notices.dismiss(n.id); },
+  next() { notices.next(); },
+};
+
+// ---------- accounts page ----------
+
+const swap = swapDrawer({ onSubmit: doSwap, onCancel: () => closeSwap() });
+const cloudCard = h('div', { class: 'card', role: 'list', 'aria-label': '云端账号' });
+const localCard = h('div', { class: 'card', role: 'list', 'aria-label': '本机账号' });
+const cloudChipSlot = h('span');
+const cloudSection = section('云端账号', cloudChipSlot, cloudCard);
+const localSection = section('本机账号', null, localCard);
+pages.accounts.append(slots.accounts, cloudSection, localSection);
+
+function openSwap() {
+  S.swapOpen = true;
+  render();
+  requestAnimationFrame(() => {
+    setDrawer(swap.el, true);
+    swap.input.focus({ preventScroll: true });
+  });
+}
+
+function closeSwap(silent) {
+  const was = S.swapOpen;
+  S.swapOpen = false;
+  swap.busy = false;
+  setDrawer(swap.el, false);
+  if (was && !silent) render();
+}
+
+async function doSwap(reason) {
+  swap.busy = true;
+  swap.render();
+  const ok = await op('swap', () => call('request_swap', { reason: reason.trim() }));
+  swap.busy = false;
+  if (ok) {
+    swap.input.value = '';
+    closeSwap();
+    notices.info('已提交换号申请');
+  } else {
+    swap.render();
+  }
+}
+
+async function switchTo(item) {
+  const v = session.view;
+  if (!v || S.busy) return;
+  if (v.hasActiveLease) {
+    const ok = await confirmDialog({ title: '归还并切换？', body: '将先归还当前账号，再切换到目标账号。', confirmLabel: '归还并切换' });
+    if (!ok) return;
+  }
+  op('switch:' + item.id, () => call('switch_account', { source: item.source, id: item.targetId }));
+}
+
+async function removeLocal(item) {
+  const ok = await confirmDialog({ title: '移除这个本机账号？', body: '移除后将删除该账号在本地保存的登录副本。', confirmLabel: '移除', danger: true });
+  if (ok) op('remove:' + item.id, () => call('remove_personal_slot', { id: item.targetId }));
+}
+
+function settingsRow(item, v) {
+  const locked = !!S.busy || v.isReturnInFlight;
+  const actions = [];
+  const sw = btn({
+    label: '切换', variant: 'secondary', size: 'sm', cls: 'acct-row__switch' + (item.isActive ? ' is-placeholder' : ''),
+    disabled: locked || item.isActive, fkey: 'switch:' + item.id, onClick: () => switchTo(item),
+  });
+  if (item.isActive) { sw.setAttribute('aria-hidden', 'true'); sw.tabIndex = -1; }
+  actions.push(sw);
+  if (item.source !== 'cloud') {
+    actions.push(moreButton(() => [
+      { label: '移除', icon: 'trash', danger: true, disabled: locked, onSelect: () => removeLocal(item) },
+    ], { fkey: 'more:' + item.id }));
+  }
+  return accountRow(item, { mode: 'settings', switching: S.busy === 'switch:' + item.id, actions });
+}
+
+function renderAccounts(snap, v) {
+  const items = (v && v.switcherItems) || [];
+  const cloud = items.filter((i) => i.source === 'cloud');
+  const local = items.filter((i) => i.source !== 'cloud');
+
+  const chip = snap && snap.enrolled ? swapChip(v.swapControl, {
+    disabled: !!S.busy || v.isReturnInFlight,
+    onClick: () => (S.swapOpen ? closeSwap() : openSwap()),
+  }) : null;
+  preserveFocus(cloudChipSlot, () => fill(cloudChipSlot, ...(chip ? [chip] : [])));
+  if (S.swapOpen && !chip) closeSwap(true);
+
+  const cloudNodes = [];
+  if (chip) cloudNodes.push(swap.el);
+  if (!snap) {
+    cloudNodes.push(h('div', { class: 'list-empty' }, '正在加载…'));
+  } else if (!snap.enrolled) {
+    cloudNodes.push(h('div', { class: 'empty-state empty-state--settings' },
+      brand(40),
+      h('div', { class: 'empty-state__title' }, '登录后即可使用云端账号'),
+      btn({ label: '登录', variant: 'primary', size: 'sm', fkey: 'empty:login', onClick: openLogin })));
+  } else if (!cloud.length) {
+    cloudNodes.push(h('div', { class: 'list-empty' }, '暂无可用账号'));
+  } else {
+    cloudNodes.push(...cloud.map((it) => settingsRow(it, v)));
+  }
+  preserveFocus(cloudCard, () => reconcile(cloudCard, cloudNodes));
+
+  const localNodes = local.length
+    ? local.map((it) => settingsRow(it, v))
+    : [h('div', { class: 'list-empty list-empty--left' }, snap ? '暂无本机账号' : '')];
+  preserveFocus(localCard, () => reconcile(localCard, localNodes));
+}
+
+function openLogin() {
+  call('open_window', { window: 'login' }).catch((e) => notices.error(e.message));
+}
+
+function renderHeader(snap, v) {
+  titleEl.textContent = TABS.find((t) => t.id === S.tab).label;
+  if (S.tab !== 'accounts') {
+    fill(pillSlot);
+    fill(actionsEl);
+    return;
+  }
+  fill(pillSlot, statusPill(v || { statusText: '连接中', pillTone: 'busy' }));
+  const acts = (v && v.primaryActions) || [];
+  const nodes = acts.map((a) => btn({
+    label: a.label, icon: actionIcon(a), size: 'sm',
+    variant: a.prominent ? 'primary' : 'secondary',
+    disabled: a.disabled || !snap || (!!S.busy && S.busy !== a.id),
+    busy: S.busy === a.id, busyLabel: actionBusyLabel(a), fkey: 'act:' + a.id,
+    onClick: () => runAction(a),
+  }));
+  preserveFocus(actionsEl, () => fill(actionsEl, ...nodes));
+}
+
+async function runAction(a) {
+  if (a.id === 'login') return openLogin();
+  if (a.id === 'voluntary_return' && a.confirm) {
+    const ok = await confirmDialog({ title: '确认归还？', body: '将上传最新凭据并恢复原登录。', confirmLabel: '确认归还' });
+    if (!ok) return;
+  }
+  op(a.id, () => call(a.id));
+}
+
+// ---------- env page ----------
+
+const componentsCard = h('div', { class: 'card' });
+const homesCard = h('div', { class: 'card' });
+const restoreCard = h('div', { class: 'card' });
+pages.env.append(slots.env,
+  section('已检测组件', null, componentsCard),
+  section('凭据目录', null, homesCard),
+  section('本机恢复', null, restoreCard));
+
+const COMPONENT_ICONS = { codex_cli: 'terminal', desktop_app: 'app-window', embedded_cli: 'package' };
+
+function renderEnv(snap, v) {
+  const comps = (v && v.components) || [];
+  fill(componentsCard, ...comps.map((c) => h('div', { class: 'row env-row' },
+    h('span', { class: 'env-row__lead', 'aria-hidden': 'true' }, icon(COMPONENT_ICONS[c.id] || 'package', 'icon--15')),
+    h('div', { class: 'env-row__text' }, h('div', { class: 'env-row__title' }, c.title)),
+    h('div', { class: 'env-row__end' },
+      c.version ? h('span', { class: 'env-row__ver', title: c.version }, c.version) : null,
+      h('span', { class: 'env-state env-state--' + c.state },
+        h('span', { class: 'env-state__dot', 'aria-hidden': 'true' }), c.stateText)))));
+
+  const homes = (v && v.homeItems) || [];
+  const paths = homes.map((x) => x.path);
+  const locked = !!S.busy;
+  const homeRows = homes.map((x) => h('div', { class: 'row env-row env-row--2' },
+    h('span', { class: 'env-row__lead', 'aria-hidden': 'true' }, icon('folder', 'icon--15')),
+    h('div', { class: 'env-row__text' },
+      h('div', { class: 'env-row__path' },
+        h('span', { class: 'mono', title: x.path }, x.displayPath),
+        x.isPrimary ? h('span', { class: 'tag' }, '主目录') : null),
+      h('div', { class: 'env-row__sub' }, x.detail)),
+    h('div', { class: 'env-row__end' },
+      moreButton(() => [
+        ...(x.isPrimary ? [] : [{ label: '设为主目录', icon: 'star', disabled: locked || !x.canSetPrimary,
+          onSelect: () => op('homes', () => call('update_codex_homes', { homes: [x.path, ...paths.filter((p) => p !== x.path)] })) }]),
+        { label: '移除', icon: 'trash', danger: true, disabled: locked || !x.canRemove, onSelect: () => removeHome(x, paths) },
+      ], { fkey: 'home:' + x.path }))));
+  const add = h('div', { class: 'row' }, btn({
+    label: '添加目录…', icon: 'plus', variant: 'ghost', cls: 'add-row', fkey: 'home:add',
+    disabled: locked || !snap, busy: S.busy === 'home:add', busyLabel: '添加中…', onClick: () => addHome(paths),
+  }));
+  preserveFocus(homesCard, () => fill(homesCard, ...homeRows, add));
+
+  const r = (v && v.restore) || { enabled: false, detail: '' };
+  preserveFocus(restoreCard, () => fill(restoreCard, settingRow({
+    title: '恢复原登录', desc: r.detail, descWarn: r.warn,
+    end: btn({ label: '恢复…', variant: 'tonal', size: 'sm', fkey: 'restore', disabled: !r.enabled || !!S.busy,
+      busy: S.busy === 'restore', busyLabel: '恢复中…', onClick: doRestore }),
+  })));
+}
+
+async function removeHome(x, paths) {
+  const ok = await confirmDialog({ title: '移除这个凭据目录？', body: '不再管理该目录，目录里的文件不会被删除。', confirmLabel: '移除', danger: true });
+  if (ok) op('homes', () => call('update_codex_homes', { homes: paths.filter((p) => p !== x.path) }));
+}
+
+async function addHome(paths) {
+  let res;
+  try {
+    res = await call('pick_codex_home');
+  } catch (e) {
+    notices.error(e.message);
+    return;
+  }
+  if (!res || res.cancelled || !res.path || paths.includes(res.path)) return;
+  op('home:add', () => call('update_codex_homes', { homes: [...paths, res.path] }));
+}
+
+async function doRestore() {
+  const ok = await confirmDialog({ title: '恢复原登录？', body: '将退出当前托管并恢复接管前的本机登录。', confirmLabel: '恢复' });
+  if (ok) op('restore', () => call('restore_personal'));
+}
+
+// ---------- general page ----------
+
+const THEMES = [
+  { value: 'system', label: '跟随系统' },
+  { value: 'light', label: '浅色' },
+  { value: 'dark', label: '深色' },
+];
+const themeSeg = segmented({ value: 'system', options: THEMES, label: '外观', onChange: setAppearance });
+const launchToggle = toggle({ checked: false, labelledby: 'pref-launch', fkey: 'pref:launch', onChange: setLaunch });
+const expiryToggle = toggle({ checked: false, labelledby: 'pref-expiry', fkey: 'pref:expiry', onChange: setExpiry });
+const launchDesc = h('div', { class: 'setting-row__desc', hidden: true });
+const expiryDesc = h('div', { class: 'setting-row__desc' });
+
+function toggleRow(titleText, id, desc, control) {
+  const row = h('div', { class: 'row setting-row is-toggle-row' },
+    h('div', { class: 'setting-row__text' }, h('div', { class: 'setting-row__title', id }, titleText), desc),
+    h('div', { class: 'setting-row__end' }, control));
+  row.addEventListener('click', (e) => { if (!control.contains(e.target) && !control.disabled) control.click(); });
+  return row;
+}
+
+const versionRow = h('div', { class: 'row setting-row' });
+const updateRowInner = h('div', { class: 'setting-row' });
+const updateDrawer = h('div', { class: 'drawer row' }, h('div', { class: 'drawer__inner' }, updateRowInner));
+updateDrawer.inert = true;
+const exportRow = h('div', { class: 'row setting-row' });
+const accountRowEl = h('div', { class: 'row setting-row' });
+const updateSection = section('版本与更新', null, h('div', { class: 'card' }, versionRow, updateDrawer));
+
+pages.general.append(slots.general,
+  section('外观', null, h('div', { class: 'card' }, settingRow({ title: '主题', id: 'pref-theme', end: themeSeg }))),
+  section('偏好', null, h('div', { class: 'card' },
+    toggleRow('开机自启', 'pref-launch', launchDesc, launchToggle),
+    toggleRow('授权到期前提醒', 'pref-expiry', expiryDesc, expiryToggle))),
+  updateSection,
+  section('维护', null, h('div', { class: 'card' }, exportRow)),
+  section('账户', null, h('div', { class: 'card' }, accountRowEl)));
+
+async function setAppearance(mode) {
+  const prev = currentTheme();
+  S.themePending = mode;
+  setTheme(mode);
+  try {
+    session.take(await call('set_appearance', { mode }));
+  } catch (e) {
+    setTheme(prev);
+    themeSeg.setValue(prev);
+    notices.error(e.message);
+  } finally {
+    S.themePending = null;
+    render();
+  }
+}
+
+function currentTheme() {
+  const t = (session.snap && session.snap.config && session.snap.config.theme) || (session.desktop && session.desktop.theme) || 'system';
+  return t === 'light' || t === 'dark' ? t : 'system';
+}
+
+async function setLaunch(enabled, revert) {
+  S.launchBusy = true;
+  try {
+    const res = await call('set_launch_at_login', { enabled });
+    if (session.desktop) {
+      session.desktop.launchAtLogin = !!res.enabled;
+      session.desktop.launchAtLoginSupported = !!res.supported;
+    }
+  } catch (e) {
+    revert();
+    notices.error(e.message);
+  } finally {
+    S.launchBusy = false;
+    render();
+  }
+}
+
+async function setExpiry(enabled, revert) {
+  S.expiryBusy = true;
+  try {
+    session.take(await call('update_preferences', { notifyExpiry: enabled }));
+  } catch (e) {
+    revert();
+    notices.error(e.message);
+  } finally {
+    S.expiryBusy = false;
+    render();
+  }
+}
+
+async function checkUpdate() {
+  S.checking = true;
+  render();
+  try {
+    const st = await call('check_update_now');
+    if (st) session.update = st;
+  } catch (e) {
+    notices.error(e.message);
+  } finally {
+    S.checking = false;
+    render();
+  }
+}
+
+function applyUpdate() {
+  call('apply_update_now').catch((e) => notices.error(e.message));
+}
+
+async function exportDiagnostics() {
+  S.exportBusy = true;
+  render();
+  try {
+    const res = await call('export_diagnostics_file');
+    if (res && res.saved) {
+      notices.info('已导出到 ' + res.path, {
+        actionLabel: isMac() ? '在访达中显示' : '在资源管理器中显示',
+        onAction: () => call('reveal_export').catch((e) => notices.error(e.message)),
+      });
+    }
+  } catch (e) {
+    notices.error(e.message);
+  } finally {
+    S.exportBusy = false;
+    render();
+  }
+}
+
+async function doLogout() {
+  const ok = await confirmDialog({ title: '退出登录？', body: '退出后将恢复原登录并释放当前设备名额。', confirmLabel: '退出登录', danger: true });
+  if (ok) op('logout', () => call('logout'));
+}
+
+function renderGeneral(snap, v) {
+  const d = session.desktop || {};
+  if (!S.themePending) themeSeg.setValue(currentTheme());
+
+  if (!S.launchBusy) {
+    launchToggle.setAttribute('aria-checked', d.launchAtLogin ? 'true' : 'false');
+    launchToggle.disabled = d.launchAtLoginSupported === false;
+  }
+  launchDesc.hidden = d.launchAtLoginSupported !== false;
+  launchDesc.textContent = isMac() ? '移动到「应用程序」文件夹后可用' : '当前安装方式不支持';
+
+  if (!S.expiryBusy) {
+    expiryToggle.setAttribute('aria-checked', snap && snap.config && snap.config.notifyExpiry ? 'true' : 'false');
+    expiryToggle.disabled = !snap;
+  }
+  expiryDesc.textContent = (v && v.expiryReminder) || '';
+
+  // 版本与更新
+  const u = session.update || (d.update || {});
+  const checking = S.checking || !!u.checking;
+  const desc = [h('span', { class: 'mono num' }, u.currentLabel || '')];
+  if (u.phase === 'latest' && u.manual) {
+    desc.push(h('span', { 'aria-hidden': 'true' }, '·'),
+      h('span', { class: 'ok' }, icon('check-circle', 'icon--12'), '已是最新版本'));
+  }
+  const updating = UPDATING.has(u.phase);
+  preserveFocus(versionRow, () => fill(versionRow,
+    h('div', { class: 'setting-row__text' },
+      h('div', { class: 'setting-row__title' }, '当前版本'),
+      h('div', { class: 'setting-row__desc' }, ...desc)),
+    h('div', { class: 'setting-row__end' }, btn({
+      label: '检查更新', variant: 'tonal', size: 'sm', fkey: 'upd:check', busy: checking, busyLabel: '检查中…',
+      disabled: updating, onClick: checkUpdate,
+    }))));
+
+  const show = updateVisible(u);
+  if (show) {
+    const failed = u.phase === 'failed';
+    let sub = u.canSelfUpdate ? u.sizeText : (u.blockReason || u.sizeText);
+    if (updating) sub = u.stageText || '准备中…';
+    if (failed) sub = u.error || '更新失败';
+    let end = null;
+    if (failed) end = btn({ label: '重试', variant: 'primary', size: 'sm', fkey: 'upd:retry', onClick: applyUpdate });
+    else if (!updating && u.canSelfUpdate) end = btn({ label: '立即更新', variant: 'primary', size: 'sm', fkey: 'upd:apply', onClick: applyUpdate });
+    else if (!updating && u.downloadUrl) {
+      end = btn({ label: '下载安装包', variant: 'secondary', size: 'sm', fkey: 'upd:download',
+        onClick: () => call('open_external', { url: u.downloadUrl }).catch((e) => notices.error(e.message)) });
+    }
+    preserveFocus(updateRowInner, () => fill(updateRowInner,
+      h('div', { class: 'setting-row__text' },
+        h('div', { class: 'setting-row__title is-strong' }, u.title || '新版本'),
+        sub ? h('div', { class: 'setting-row__desc' + (failed ? ' is-warn' : '') }, h('span', { class: 'num' }, sub)) : null),
+      end ? h('div', { class: 'setting-row__end' }, end) : null,
+      updating ? progressLine(u) : null));
+  }
+  if (updateDrawer.classList.contains('is-open') !== show) setDrawer(updateDrawer, show);
+
+  preserveFocus(exportRow, () => fill(exportRow,
+    h('div', { class: 'setting-row__text' },
+      h('div', { class: 'setting-row__title' }, '导出诊断'),
+      h('div', { class: 'setting-row__desc' }, '生成脱敏日志，便于排查问题')),
+    h('div', { class: 'setting-row__end' }, btn({
+      label: '导出…', icon: 'upload', variant: 'tonal', size: 'sm', fkey: 'export',
+      busy: S.exportBusy, busyLabel: '导出中…', disabled: !snap, onClick: exportDiagnostics,
+    }))));
+
+  const card = (v && v.accountCard) || { title: '未登录' };
+  const enrolled = !!(snap && snap.enrolled);
+  const descText = !enrolled ? '' : (card.canLogout ? card.detail : card.logoutHint);
+  preserveFocus(accountRowEl, () => fill(accountRowEl,
+    h('div', { class: 'setting-row__text' },
+      h('div', { class: 'setting-row__title ellipsis', title: card.title }, card.title),
+      descText ? h('div', { class: 'setting-row__desc' + (enrolled && !card.canLogout ? ' is-warn' : '') }, descText) : null),
+    h('div', { class: 'setting-row__end' }, enrolled
+      ? btn({ label: '退出登录', icon: 'log-out', variant: 'danger-ghost', size: 'sm', fkey: 'logout',
+        disabled: !card.canLogout || (!!S.busy && S.busy !== 'logout'), busy: S.busy === 'logout', busyLabel: '退出中…', onClick: doLogout })
+      : btn({ label: '登录', variant: 'primary', size: 'sm', fkey: 'login', disabled: !snap, onClick: openLogin }))));
+}
+
+// ---------- render ----------
+
+function renderRail(v) {
+  const tone = v && v.pillTone;
+  accountDot.hidden = !(tone === 'warn' || tone === 'danger');
+  accountDot.className = 'rail__dot rail__dot--' + (tone === 'danger' ? 'danger' : 'warn');
+  const u = session.update || {};
+  const version = u.currentVersion || (session.desktop && session.desktop.runtime && session.desktop.runtime.version) || '';
+  fill(verBtn,
+    u.available ? h('span', { class: 'rail__ver-dot', 'aria-hidden': 'true' }) : null,
+    version ? 'v' + version : '');
+  verBtn.title = u.available ? (u.title || '有新版本') : '版本与更新';
+  verBtn.setAttribute('aria-label', verBtn.title + (version ? '，当前 v' + version : ''));
+}
+
+function render() {
+  const snap = session.snap;
+  const v = session.view;
+  renderRail(v);
+  renderHeader(snap, v);
+  const list = notices.items(v, session.coreError);
+  for (const [id, slot] of Object.entries(slots)) {
+    renderNoticeSlot(slot, id === S.tab ? list : [], notices.page, noticeHandlers);
+  }
+  if (S.tab === 'accounts') renderAccounts(snap, v);
+  if (S.tab === 'env') renderEnv(snap, v);
+  if (S.tab === 'general') renderGeneral(snap, v);
+  swap.render();
+}
+
+// ---------- lifecycle ----------
+
+installGuards({
+  onEscape() {
+    if (S.swapOpen) return closeSwap();
+    call('close_window', { window: 'settings' }).catch(() => {});
+  },
+  onCloseShortcut() { call('close_window', { window: 'settings' }).catch(() => {}); },
+});
+
+document.addEventListener('keydown', (e) => {
+  if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
+  const i = ['1', '2', '3'].indexOf(e.key);
+  if (i >= 0) {
+    e.preventDefault();
+    setTab(TABS[i].id);
+  }
+});
+
+on('ui:navigate', (p) => {
+  if (p && p.window === 'settings') setTab(p.tab || S.tab, p.section);
+});
+on('ui:shown', () => {
+  session.refresh();
+  session.refreshDesktop();
+});
+on('ui:hidden', () => {
+  closeMenu();
+  closeSwap(true);
+  notices.clearTransient();
+});
+
+(async () => {
+  const q = new URLSearchParams(location.search);
+  await session.refreshDesktop();
+  await session.refresh();
+  setTab(q.get('tab') || 'accounts', q.get('section') || undefined);
+  call('ui_ready', { window: 'settings', width: window.innerWidth, height: window.innerHeight }).catch(() => {});
+  finishBoot();
+})();

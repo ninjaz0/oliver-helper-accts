@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN" data-window="login">
+<head>
+  <meta charset="utf-8">
+  <script src="boot.js"></script>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>登录 Oliver ACCTS</title>
+  <link rel="stylesheet" href="tokens.css">
+  <link rel="stylesheet" href="app.css">
+  <script type="module" src="login.js"></script>
+</head>
+<body>
+  <main class="login">
+    <div class="login__drag" aria-hidden="true"></div>
+    <div class="login__head">
+      <div class="login__brand" id="brand"></div>
+      <h1 class="login__title">登录 Oliver ACCTS</h1>
+      <p class="login__sub">使用管理员分配的账号登录</p>
+    </div>
+    <form class="login__form" id="form" novalidate>
+      <div class="field">
+        <label class="field__label" for="username">账号</label>
+        <input class="input" id="username" name="username" type="text" autocomplete="username"
+               spellcheck="false" autocapitalize="off" autocorrect="off" maxlength="128">
+      </div>
+      <div class="field">
+        <label class="field__label" for="password">密码</label>
+        <div class="pw">
+          <input class="input" id="password" name="password" type="password" autocomplete="current-password"
+                 spellcheck="false" autocapitalize="off" autocorrect="off" maxlength="256">
+          <button class="btn btn--ghost btn--icon pw__eye" id="eye" type="button" aria-label="显示密码" title="显示密码"></button>
+        </div>
+      </div>
+      <div class="login__error" id="error" role="alert" aria-live="assertive"></div>
+      <button class="btn btn--primary btn--lg btn--block login__submit" id="submit" type="submit">登录</button>
+      <button class="btn btn--ghost btn--sm login__skip" id="skip" type="button">暂不登录</button>
+    </form>
+  </main>
+</body>
+</html>
