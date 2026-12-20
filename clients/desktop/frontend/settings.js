@@ -4,6 +4,7 @@ import {
   statusPill, accountRow, swapChip, swapDrawer, NoticeQueue, noticeSlot, renderNoticeSlot,
   UPDATING, updateVisible, progressLine, toggle, segmented, confirmDialog, moreButton,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
+  lifecycleOf, isReadOnly, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitDialog,
 } from './ui.js';
 
 const TABS = [
@@ -19,6 +20,7 @@ const S = {
   checking: false,
   exportBusy: false,
   launchBusy: false,
+  bgBusy: '',        // '' | 'confirm' (modal open) | 'call' (set_background_hosting in flight)
   expiryBusy: false,
   themePending: null,
 };
@@ -80,8 +82,9 @@ function setTab(tab, section) {
     scroll.scrollTop = 0;
   }
   render();
-  if (section === 'update') {
-    requestAnimationFrame(() => updateSection.scrollIntoView({ block: 'start', behavior: changed ? 'auto' : 'smooth' }));
+  const target = section === 'update' ? updateSection : section === 'maintenance' ? maintSection : null;
+  if (target) {
+    requestAnimationFrame(() => target.scrollIntoView({ block: 'start', behavior: changed ? 'auto' : 'smooth' }));
   }
 }
 
@@ -139,7 +142,24 @@ const localCard = h('div', { class: 'card', role: 'list', 'aria-label': '本机�
 const cloudChipSlot = h('span');
 const cloudSection = section('云端账号', cloudChipSlot, cloudCard);
 const localSection = section('本机账号', null, localCard);
-pages.accounts.append(slots.accounts, cloudSection, localSection);
+const lifePanel = h('div', { class: 'life-panel', hidden: true });
+pages.accounts.append(slots.accounts, lifePanel, cloudSection, localSection);
+
+const lifeHandlers = {
+  recheck: () => op('life:recheck', () => call('resolve_conflict', { action: 'recheck' })),
+  keepLocal: () => op('life:keep', () => call('resolve_conflict', { action: 'keep_local' })),
+  retryReturn: () => op('life:retry', () => call('retry_pending_return')),
+  retryStop: () => op('life:stop', () => call('stop_hosting')),
+  exportDiagnostics: () => exportDiagnostics(),
+};
+
+/** Active cloud row that carries the long-offline hint (none when a pending-return card shows it). */
+function hintRowId(v) {
+  const lc = lifecycleOf(v);
+  if (!lc.longOfflineHint || lc.pendingReturn) return '';
+  const it = ((v && v.switcherItems) || []).find((i) => i.source === 'cloud' && i.isActive);
+  return it ? it.id : '';
+}
 
 function openSwap() {
   S.swapOpen = true;
@@ -174,7 +194,7 @@ async function doSwap(reason) {
 
 async function switchTo(item) {
   const v = session.view;
-  if (!v || S.busy) return;
+  if (!v || S.busy || isReadOnly(v)) return;
   if (v.hasActiveLease) {
     const ok = await confirmDialog({ title: '归还并切换？', body: '将先归还当前账号，再切换到目标账号。', confirmLabel: '归还并切换' });
     if (!ok) return;
@@ -188,7 +208,7 @@ async function removeLocal(item) {
 }
 
 function settingsRow(item, v) {
-  const locked = !!S.busy || v.isReturnInFlight;
+  const locked = !!S.busy || v.isReturnInFlight || isReadOnly(v);
   const actions = [];
   const sw = btn({
     label: '切换', variant: 'secondary', size: 'sm', cls: 'acct-row__switch' + (item.isActive ? ' is-placeholder' : ''),
@@ -201,7 +221,10 @@ function settingsRow(item, v) {
       { label: '移除', icon: 'trash', danger: true, disabled: locked, onSelect: () => removeLocal(item) },
     ], { fkey: 'more:' + item.id }));
   }
-  return accountRow(item, { mode: 'settings', switching: S.busy === 'switch:' + item.id, actions });
+  const row = accountRow(item, { mode: 'settings', switching: S.busy === 'switch:' + item.id, actions });
+  if (item.id !== hintRowId(v)) return row;
+  row.removeAttribute('role'); // the wrapper is the list item
+  return h('div', { class: 'acct-item', role: 'listitem' }, row, acctHint(lifecycleOf(v).longOfflineHint));
 }
 
 function renderAccounts(snap, v) {
@@ -209,8 +232,12 @@ function renderAccounts(snap, v) {
   const cloud = items.filter((i) => i.source === 'cloud');
   const local = items.filter((i) => i.source !== 'cloud');
 
+  renderLifecycle(lifePanel, v, {
+    busy: S.busy, hintPlaced: !!hintRowId(v), exportBusy: S.exportBusy, handlers: lifeHandlers,
+  });
+
   const chip = snap && snap.enrolled ? swapChip(v.swapControl, {
-    disabled: !!S.busy || v.isReturnInFlight,
+    disabled: !!S.busy || v.isReturnInFlight || isReadOnly(v),
     onClick: () => (S.swapOpen ? closeSwap() : openSwap()),
   }) : null;
   preserveFocus(cloudChipSlot, () => fill(cloudChipSlot, ...(chip ? [chip] : [])));
@@ -254,7 +281,7 @@ function renderHeader(snap, v) {
   const nodes = acts.map((a) => btn({
     label: a.label, icon: actionIcon(a), size: 'sm',
     variant: a.prominent ? 'primary' : 'secondary',
-    disabled: a.disabled || !snap || (!!S.busy && S.busy !== a.id),
+    disabled: a.disabled || !snap || isReadOnly(v) || (!!S.busy && S.busy !== a.id),
     busy: S.busy === a.id, busyLabel: actionBusyLabel(a), fkey: 'act:' + a.id,
     onClick: () => runAction(a),
   }));
@@ -294,7 +321,7 @@ function renderEnv(snap, v) {
 
   const homes = (v && v.homeItems) || [];
   const paths = homes.map((x) => x.path);
-  const locked = !!S.busy;
+  const locked = !!S.busy || isReadOnly(v);
   const homeRows = homes.map((x) => h('div', { class: 'row env-row env-row--2' },
     h('span', { class: 'env-row__lead', 'aria-hidden': 'true' }, icon('folder', 'icon--15')),
     h('div', { class: 'env-row__text' },
@@ -317,7 +344,7 @@ function renderEnv(snap, v) {
   const r = (v && v.restore) || { enabled: false, detail: '' };
   preserveFocus(restoreCard, () => fill(restoreCard, settingRow({
     title: '恢复原登录', desc: r.detail, descWarn: r.warn,
-    end: btn({ label: '恢复…', variant: 'tonal', size: 'sm', fkey: 'restore', disabled: !r.enabled || !!S.busy,
+    end: btn({ label: '恢复…', variant: 'tonal', size: 'sm', fkey: 'restore', disabled: !r.enabled || !!S.busy || isReadOnly(v),
       busy: S.busy === 'restore', busyLabel: '恢复中…', onClick: doRestore }),
   })));
 }
@@ -353,17 +380,27 @@ const THEMES = [
 ];
 const themeSeg = segmented({ value: 'system', options: THEMES, label: '外观', onChange: setAppearance });
 const launchToggle = toggle({ checked: false, labelledby: 'pref-launch', fkey: 'pref:launch', onChange: setLaunch });
+const bgToggle = toggle({ checked: false, labelledby: 'pref-bg', fkey: 'pref:bg', onChange: setBackground });
 const expiryToggle = toggle({ checked: false, labelledby: 'pref-expiry', fkey: 'pref:expiry', onChange: setExpiry });
 const launchDesc = h('div', { class: 'setting-row__desc', hidden: true });
+const bgDesc = h('div', { class: 'setting-row__desc' });
 const expiryDesc = h('div', { class: 'setting-row__desc' });
+const bgApprove = btn({ label: '打开系统设置', variant: 'tonal', size: 'sm', ext: true, fkey: 'pref:bg-approve', onClick: openLoginItems });
+bgApprove.hidden = true;
 
-function toggleRow(titleText, id, desc, control) {
+function toggleRow(titleText, id, desc, control, ...extra) {
   const row = h('div', { class: 'row setting-row is-toggle-row' },
     h('div', { class: 'setting-row__text' }, h('div', { class: 'setting-row__title', id }, titleText), desc),
-    h('div', { class: 'setting-row__end' }, control));
-  row.addEventListener('click', (e) => { if (!control.contains(e.target) && !control.disabled) control.click(); });
+    h('div', { class: 'setting-row__end' }, ...extra, control));
+  // Clicking the row toggles; clicks on the trailing controls are their own.
+  row.addEventListener('click', (e) => { if (!e.target.closest('.setting-row__end') && !control.disabled) control.click(); });
   return row;
 }
+
+const launchRow = toggleRow('开机自启', 'pref-launch', launchDesc, launchToggle);
+const launchTitle = launchRow.querySelector('.setting-row__title');
+const bgRow = toggleRow('登录 Mac 后在后台保持托管', 'pref-bg', bgDesc, bgToggle, bgApprove);
+bgRow.hidden = true;
 
 const versionRow = h('div', { class: 'row setting-row' });
 const updateRowInner = h('div', { class: 'setting-row' });
@@ -372,14 +409,16 @@ updateDrawer.inert = true;
 const exportRow = h('div', { class: 'row setting-row' });
 const accountRowEl = h('div', { class: 'row setting-row' });
 const updateSection = section('版本与更新', null, h('div', { class: 'card' }, versionRow, updateDrawer));
+const maintSection = section('维护', null, h('div', { class: 'card' }, exportRow));
 
 pages.general.append(slots.general,
   section('外观', null, h('div', { class: 'card' }, settingRow({ title: '主题', id: 'pref-theme', end: themeSeg }))),
   section('偏好', null, h('div', { class: 'card' },
-    toggleRow('开机自启', 'pref-launch', launchDesc, launchToggle),
+    launchRow,
+    bgRow,
     toggleRow('授权到期前提醒', 'pref-expiry', expiryDesc, expiryToggle))),
   updateSection,
-  section('维护', null, h('div', { class: 'card' }, exportRow)),
+  maintSection,
   section('账户', null, h('div', { class: 'card' }, accountRowEl)));
 
 async function setAppearance(mode) {
@@ -418,6 +457,43 @@ async function setLaunch(enabled, revert) {
     S.launchBusy = false;
     render();
   }
+}
+
+// 「登录 Mac 后在后台保持托管」(contract §2/§3/§5): explain before turning on, warn
+// before turning off; a failed call puts the switch back and shows the error.
+async function setBackground(enabled, revert) {
+  S.bgBusy = 'confirm';
+  const ok = await confirmDialog(enabled ? {
+    title: '在后台保持托管？',
+    body: '开启后，登录 Mac 时后台会自动向服务器核对授权，有效且本机没有冲突时才恢复托管，无需打开界面。仅退出界面不会中断托管，可随时在这里关闭。',
+    confirmLabel: '开启',
+  } : {
+    title: '关闭后台托管？',
+    body: '将停止托管并归还当前账号。之后登录 Mac 时不会自动恢复托管。',
+    confirmLabel: '停止并关闭',
+    danger: true,
+  });
+  if (!ok) {
+    S.bgBusy = '';
+    revert();
+    render();
+    return;
+  }
+  S.bgBusy = 'call';
+  render();
+  try {
+    session.takeBackground(await call('set_background_hosting', { enabled }));
+  } catch (e) {
+    revert();
+    notices.error(e.message);
+  } finally {
+    S.bgBusy = '';
+    render();
+  }
+}
+
+function openLoginItems() {
+  call('open_login_items_settings').catch((e) => notices.error(e.message));
 }
 
 async function setExpiry(enabled, revert) {
@@ -477,18 +553,36 @@ async function doLogout() {
 
 function renderGeneral(snap, v) {
   const d = session.desktop || {};
+  const ro = isReadOnly(v);
   if (!S.themePending) themeSeg.setValue(currentTheme());
 
+  // macOS: menu bar icon at login + background hosting; Windows: start at login only.
+  const mac = isMac();
+  launchTitle.textContent = mac ? '登录时显示菜单栏图标' : '开机自启';
   if (!S.launchBusy) {
     launchToggle.setAttribute('aria-checked', d.launchAtLogin ? 'true' : 'false');
     launchToggle.disabled = d.launchAtLoginSupported === false;
   }
   launchDesc.hidden = d.launchAtLoginSupported !== false;
-  launchDesc.textContent = isMac() ? '移动到「应用程序」文件夹后可用' : '当前安装方式不支持';
+  launchDesc.textContent = mac ? '移动到「应用程序」文件夹后可用' : '当前安装方式不支持';
+
+  const bg = d.background;
+  bgRow.hidden = !(mac && bg);
+  if (mac && bg) {
+    const lc = lifecycleOf(v);
+    if (!S.bgBusy) bgToggle.setAttribute('aria-checked', bg.enabled ? 'true' : 'false');
+    // Turning hosting back on is refused while a conflict or pending return is open.
+    const blockOn = !bg.enabled && lc.canEnableHosting === false;
+    bgToggle.disabled = !bg.supported || ro || S.bgBusy === 'call' || (blockOn && S.bgBusy !== 'confirm');
+    bgDesc.textContent = bg.statusText || '';
+    bgDesc.hidden = !bg.statusText;
+    bgDesc.classList.toggle('is-warn', !!bg.needsApprovalAction || bg.systemStatus === 'requiresApproval' || bg.systemStatus === 'notFound');
+    bgApprove.hidden = !bg.needsApprovalAction;
+  }
 
   if (!S.expiryBusy) {
     expiryToggle.setAttribute('aria-checked', snap && snap.config && snap.config.notifyExpiry ? 'true' : 'false');
-    expiryToggle.disabled = !snap;
+    expiryToggle.disabled = !snap || ro;
   }
   expiryDesc.textContent = (v && v.expiryReminder) || '';
 
@@ -507,7 +601,7 @@ function renderGeneral(snap, v) {
       h('div', { class: 'setting-row__desc' }, ...desc)),
     h('div', { class: 'setting-row__end' }, btn({
       label: '检查更新', variant: 'tonal', size: 'sm', fkey: 'upd:check', busy: checking, busyLabel: '检查中…',
-      disabled: updating, onClick: checkUpdate,
+      disabled: updating || ro, onClick: checkUpdate,
     }))));
 
   const show = updateVisible(u);
@@ -517,8 +611,8 @@ function renderGeneral(snap, v) {
     if (updating) sub = u.stageText || '准备中…';
     if (failed) sub = u.error || '更新失败';
     let end = null;
-    if (failed) end = btn({ label: '重试', variant: 'primary', size: 'sm', fkey: 'upd:retry', onClick: applyUpdate });
-    else if (!updating && u.canSelfUpdate) end = btn({ label: '立即更新', variant: 'primary', size: 'sm', fkey: 'upd:apply', onClick: applyUpdate });
+    if (failed) end = btn({ label: '重试', variant: 'primary', size: 'sm', fkey: 'upd:retry', disabled: ro, onClick: applyUpdate });
+    else if (!updating && u.canSelfUpdate) end = btn({ label: '立即更新', variant: 'primary', size: 'sm', fkey: 'upd:apply', disabled: ro, onClick: applyUpdate });
     else if (!updating && u.downloadUrl) {
       end = btn({ label: '下载安装包', variant: 'secondary', size: 'sm', fkey: 'upd:download',
         onClick: () => call('open_external', { url: u.downloadUrl }).catch((e) => notices.error(e.message)) });
@@ -550,8 +644,8 @@ function renderGeneral(snap, v) {
       descText ? h('div', { class: 'setting-row__desc' + (enrolled && !card.canLogout ? ' is-warn' : '') }, descText) : null),
     h('div', { class: 'setting-row__end' }, enrolled
       ? btn({ label: '退出登录', icon: 'log-out', variant: 'danger-ghost', size: 'sm', fkey: 'logout',
-        disabled: !card.canLogout || (!!S.busy && S.busy !== 'logout'), busy: S.busy === 'logout', busyLabel: '退出中…', onClick: doLogout })
-      : btn({ label: '登录', variant: 'primary', size: 'sm', fkey: 'login', disabled: !snap, onClick: openLogin }))));
+        disabled: !card.canLogout || ro || (!!S.busy && S.busy !== 'logout'), busy: S.busy === 'logout', busyLabel: '退出中…', onClick: doLogout })
+      : btn({ label: '登录', variant: 'primary', size: 'sm', fkey: 'login', disabled: !snap || ro, onClick: openLogin }))));
 }
 
 // ---------- render ----------
@@ -574,7 +668,11 @@ function render() {
   const v = session.view;
   renderRail(v);
   renderHeader(snap, v);
-  const list = notices.items(v, session.coreError);
+  // The accounts page shows lifecycle cards, so its notice slot skips their texts;
+  // the other pages keep them as notices (contract §1).
+  const lc = lifecycleOf(v);
+  const ro = isReadOnly(v);
+  const list = notices.items(v, session.coreError, { exclude: S.tab === 'accounts' ? lifecycleTexts(lc) : null, readOnly: ro });
   for (const [id, slot] of Object.entries(slots)) {
     renderNoticeSlot(slot, id === S.tab ? list : [], notices.page, noticeHandlers);
   }
@@ -582,7 +680,35 @@ function render() {
   if (S.tab === 'env') renderEnv(snap, v);
   if (S.tab === 'general') renderGeneral(snap, v);
   swap.render();
+  if (quitModal) quitModal.render();
 }
+
+// ---------- quit (contract §4: the settings window confirms in a modal) ----------
+
+const quit = createQuitFlow(onQuitChange);
+let quitModal = null;
+
+function onQuitChange(reason) {
+  if (reason === 'close') {
+    if (quitModal) quitModal.close();
+    quitModal = null;
+    return;
+  }
+  if (reason === 'open' && !quitModal) {
+    quitModal = quitDialog(quit, { hint: () => lifecycleOf(session.view).longOfflineHint });
+    return;
+  }
+  if (quitModal) {
+    quitModal.render();
+    if (reason === 'open' || reason === 'focus') quitModal.focus();
+  }
+}
+
+// The shell shows the popover for ⌘Q / tray「退出」and confirms there; the settings
+// window only takes a quit_requested that is addressed to it.
+session.onQuitRequested = (p) => {
+  if (p.window === 'settings') quit.start();
+};
 
 // ---------- lifecycle ----------
 
@@ -619,6 +745,9 @@ on('ui:hidden', () => {
 (async () => {
   const q = new URLSearchParams(location.search);
   await session.refreshDesktop();
+  if (isMac() && session.desktop && !session.desktop.background) {
+    call('get_background_state').then((bg) => session.takeBackground(bg)).catch(() => {});
+  }
   await session.refresh();
   setTab(q.get('tab') || 'accounts', q.get('section') || undefined);
   call('ui_ready', { window: 'settings', width: window.innerWidth, height: window.innerHeight }).catch(() => {});

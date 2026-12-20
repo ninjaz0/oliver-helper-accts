@@ -884,6 +884,28 @@ animation: flow 1.2s linear infinite;
 - 图标在 `eye` 和 `eye-off` 之间切换，`aria-label` 在「显示密码」和「隐藏密码」之间切换。
 - **输入框内不放前置图标。**
 
+### 5.14 生命周期卡片与退出确认（[lifecycle-ui-contract.md](lifecycle-ui-contract.md) §5）
+
+**生命周期面板 `.life-panel`**：弹窗里放在提示区与账号卡之间，设置窗放在「账号」页提示区下方。`flex-direction:column; gap:8px`，没有内容时 `hidden`，不占父容器的 gap。卡片沿用提示条 `.notice` 的底色、圆角、内边距和图标色，多一行右对齐按钮（`btn--sm` 高 28，`gap:8px`，上间距 8）。所有文字取自 `view.lifecycle`，前端只写按钮标签。
+
+| 顺序 | 卡片 | tone / 图标 | 内容 | 按钮 |
+|---|---|---|---|---|
+| 1 | 只读诊断 `readOnly` | danger / `alert-circle` | `readOnlyText` | `btn--secondary`「导出诊断…」（弹窗里为「导出诊断」，打开「通用 › 维护」） |
+| 2 | 停止进度 `stopProgress` | running：info / `hourglass`；unconfirmed：warn / `alert-triangle`；done：success / `check-circle` | `stopProgressText`，**不用转圈** | 仅 unconfirmed：「重试」（`refresh`，调用 `stop_hosting`） |
+| 3 | 冲突 `conflicts[]` | warn / `alert-triangle` | 每项一组：`home`（12/18 mono，单行省略，`title` 为全文）+ `text`（`ink-2`） | `btn--ghost`「保留当前登录」+ `btn--secondary`「重新检查」 |
+| 4 | 待归还 `pendingReturn` | `tone`；`contactAdmin` 时一律 danger / `alert-circle` | `text`；有 `longOfflineHint` 时下方加 11/14 `ink-2` 的 `alert-triangle` 小字 | `canRetry` 且非 `contactAdmin`：「重试归还」（`refresh`） |
+| 5 | 状态行 `statusLine` | info / `info` | 与上面重复时不显示 | — |
+
+- `view.notices` 里同文案的冲突 / 待归还 / 只读提示，在显示面板的位置（弹窗、设置窗「账号」页）不重复出现；「环境」「通用」页照常显示。
+- **长时间离线提示** `longOfflineHint`：有待归还卡时写在卡内；否则写在当前云端账号行下方（11/14、`--warn-ink`、12px `alert-triangle`，左缩进 46 与行文字对齐）；没有这样的行时作为单独的 warn 卡。
+- **只读**：禁用切换、换号、主操作、本机账号移除、凭据目录、恢复原登录、退出登录、到期提醒、后台托管开关、检查与安装更新；系统通道里 Go 提示的行尾操作隐藏（「知道了」除外）。保留「导出诊断」、外观、菜单栏图标开关和底栏电源按钮。
+
+**退出确认**（电源按钮与 `quit_requested` 推送）：先调 `get_quit_options`；`confirm:false` 直接 `quit_app({choice:"quit"})`。
+
+- 弹窗：底栏下方的 gapless 抽屉。标题 12/16、600、`ink-1`；正文 `.drawer__text`；`hint`（Go 未给时用 `longOfflineHint`）与结果行为 12/18 带 12px 图标的 `--warn-ink` / `--danger-ink` 文字。按钮行「取消」（`btn--ghost`）在左，其后按 `options` 顺序，`variant` 取自 Go，焦点落在 `default` 项。
+- 设置窗：同样内容的对话框（§5.11），只在 `quit_requested` 带 `{"window":"settings"}` 时出现。
+- 进行中：所选按钮忙碌（「停止中…」「归还中…」「退出中…」），取消与 Esc 失效。`quit_app` 返回 `pending:true` 时显示 `text`，按钮变为「取消」「重试」，焦点在「重试」。失败同理显示错误。界面不会自行关闭或假装已退出。
+
 ---
 
 ## 6. 三个窗口的布局
@@ -1097,6 +1119,9 @@ x: 0        80                                                  640
 1. **「外观」卡片**：设置行「主题」+ SegmentedControl（跟随系统 / 浅色 / 深色）。
 2. **「偏好」卡片**
    - Windows 保留「开机自启」。macOS 分开设置「登录时显示菜单栏图标」和「登录 Mac 后在后台保持托管」。后台开关默认关闭，副行展示「待系统批准」「后台已运行」或具体待办。关闭后台前说明对当前托管的影响。
+     - 第一行 `set_launch_at_login`：macOS 标题「登录时显示菜单栏图标」，Windows「开机自启」。
+     - 第二行仅 macOS 且 `get_desktop_state().background` 存在时显示：开关取 `background.enabled`，副行 `background.statusText`（`needsApprovalAction` 或系统状态为 `requiresApproval`/`notFound` 时用 `--warn-ink`）；`needsApprovalAction` 时开关左侧加 `btn--tonal btn--sm`「打开系统设置 ↗」（`open_login_items_settings`，点击不切换整行）。`supported:false`、只读或关闭状态下 `canEnableHosting:false` 时禁用。
+     - 开启前弹「在后台保持托管？」对话框说明影响（确认「开启」）；关闭前弹危险对话框「关闭后台托管？」——「将停止托管并归还当前账号。之后登录 Mac 时不会自动恢复托管。」（确认「停止并关闭」）。取消或 `set_background_hosting` 失败时开关回弹，失败时系统通道显示错误。`background_state` 推送随时刷新这一行。
    - 「授权到期前提醒」+ 开关，说明「到期前 1 小时提醒」（具体时长按 `view.go` 的实际值）。
    - 设置行**不加行首图标**。
 3. **「版本与更新」卡片**

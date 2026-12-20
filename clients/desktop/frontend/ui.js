@@ -331,6 +331,9 @@ export function swapDrawer({ onSubmit, onCancel }) {
 
 let noticeSeq = 0;
 
+// Notice actions that only change what this UI shows, so they stay usable in readOnly.
+const READONLY_SAFE_ACTIONS = new Set(['dismiss_desktop_hint']);
+
 export class NoticeQueue {
   constructor(onChange) {
     this.onChange = onChange;
@@ -368,11 +371,17 @@ export class NoticeQueue {
     this.local = this.local.filter((n) => n.priority !== 2);
   }
 
-  /** Merged, priority-sorted queue for the current view. */
-  items(view, coreError) {
+  /**
+   * Merged, priority-sorted queue for the current view.
+   * opts.exclude: texts already shown by the lifecycle panel (not repeated here).
+   * opts.readOnly: Go notices keep their text but lose write actions (contract §5).
+   */
+  items(view, coreError, opts = {}) {
     const list = [];
     if (coreError) list.push({ id: 'core_error', priority: 3, tone: 'danger', icon: 'alert-circle', text: coreError });
-    for (const n of (view && view.notices) || []) {
+    for (let n of (view && view.notices) || []) {
+      if (opts.exclude && !n.stepper && opts.exclude.has(n.text)) continue;
+      if (opts.readOnly && n.action && !READONLY_SAFE_ACTIONS.has(n.action)) n = { ...n, action: '', actionLabel: '' };
       if (n.stepper && n.stepper.done) {
         if (!this.doneSince) {
           this.doneSince = Date.now();
@@ -478,7 +487,7 @@ export function updateVisible(u) {
   return !!u && (u.available || UPDATING.has(u.phase) || (u.phase === 'failed' && !!u.latestVersion));
 }
 
-/** Fills a persistent .update-bar element. handlers: {apply(), details()} */
+/** Fills a persistent .update-bar element. handlers: {apply(), details(), disabled} */
 export function renderUpdateBar(bar, u, handlers) {
   if (!updateVisible(u)) {
     bar.hidden = true;
@@ -503,8 +512,9 @@ export function renderUpdateBar(bar, u, handlers) {
   kids.push(text);
   if (!updating) {
     const end = h('div', { class: 'update-bar__end' });
-    if (failed) end.append(btn({ label: '重试', variant: 'secondary', size: 'sm', fkey: 'upd:retry', onClick: handlers.apply }));
-    else if (u.canSelfUpdate) end.append(btn({ label: '更新', variant: 'primary', size: 'sm', fkey: 'upd:apply', onClick: handlers.apply }));
+    const off = !!handlers.disabled;
+    if (failed) end.append(btn({ label: '重试', variant: 'secondary', size: 'sm', fkey: 'upd:retry', disabled: off, onClick: handlers.apply }));
+    else if (u.canSelfUpdate) end.append(btn({ label: '更新', variant: 'primary', size: 'sm', fkey: 'upd:apply', disabled: off, onClick: handlers.apply }));
     else end.append(btn({ label: '详情', variant: 'secondary', size: 'sm', fkey: 'upd:details', onClick: handlers.details }));
     kids.push(end);
   } else {
@@ -594,46 +604,352 @@ export function segmented({ value, options, label, onChange }) {
 let activeModal = null;
 export const modalOpen = () => !!activeModal;
 
-/** confirmDialog({title, body, confirmLabel, danger}) → Promise<boolean> */
-export function confirmDialog({ title, body, confirmLabel, danger }) {
-  if (activeModal) activeModal.close(false);
+/**
+ * Low-level modal: scrim, focus trap over the dialog's enabled buttons, Esc / scrim
+ * click = onCancel. Returns {dialog, close}. `onEnter` runs for Enter unless focus
+ * is on a button (a focused button activates itself).
+ */
+function openModal({ role, labelledby, onCancel, onEnter }) {
+  if (activeModal) activeModal.cancel();
   const prevFocus = document.activeElement;
-  return new Promise((resolve) => {
-    const titleId = 'modal-title-' + ++noticeSeq;
-    const cancel = btn({ label: '取消', variant: 'secondary', onClick: () => close(false) });
-    const ok = btn({ label: confirmLabel, variant: danger ? 'danger' : 'primary', onClick: () => close(true) });
-    const dialog = h('div', { class: 'modal', role: danger ? 'alertdialog' : 'dialog', 'aria-modal': 'true', 'aria-labelledby': titleId },
-      h('h2', { class: 'modal__title', id: titleId }, title),
-      h('p', { class: 'modal__body' }, body),
-      h('div', { class: 'modal__btns' }, cancel, ok));
-    const scrim = h('div', { class: 'scrim' }, dialog);
-    scrim.addEventListener('mousedown', (e) => { if (e.target === scrim) close(false); });
-    const focusables = [cancel, ok];
-    scrim.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(false); }
-      else if (e.key === 'Enter' && !danger && document.activeElement !== cancel) { e.preventDefault(); close(true); }
-      else if (e.key === 'Tab') {
-        e.preventDefault();
-        const i = focusables.indexOf(document.activeElement);
-        focusables[(i + (e.shiftKey ? focusables.length - 1 : 1) + focusables.length) % focusables.length].focus();
-      }
-    });
-    let done = false;
-    function close(result) {
+  const dialog = h('div', { class: 'modal', role, 'aria-modal': 'true', 'aria-labelledby': labelledby });
+  const scrim = h('div', { class: 'scrim' }, dialog);
+  scrim.addEventListener('mousedown', (e) => { if (e.target === scrim) onCancel(); });
+  scrim.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onCancel(); }
+    else if (e.key === 'Enter' && onEnter && !(document.activeElement && document.activeElement.tagName === 'BUTTON')) { e.preventDefault(); onEnter(); }
+    else if (e.key === 'Tab') {
+      e.preventDefault();
+      const focusables = [...dialog.querySelectorAll('button:not(:disabled)')];
+      if (!focusables.length) return;
+      const i = focusables.indexOf(document.activeElement);
+      focusables[(i + (e.shiftKey ? focusables.length - 1 : 1) + focusables.length) % focusables.length].focus();
+    }
+  });
+  let done = false;
+  const api = {
+    dialog,
+    // A newer modal replaces this one: treat it as cancelled.
+    cancel() { if (!done) onCancel(); },
+    close() {
       if (done) return;
       done = true;
-      activeModal = null;
+      if (activeModal === api) activeModal = null;
       scrim.classList.remove('is-open');
       setTimeout(() => scrim.remove(), 140);
       if (prevFocus && prevFocus.isConnected) prevFocus.focus({ preventScroll: true });
+    },
+  };
+  activeModal = api;
+  document.body.append(scrim);
+  void scrim.offsetHeight;
+  scrim.classList.add('is-open');
+  return api;
+}
+
+/** confirmDialog({title, body, confirmLabel, danger}) → Promise<boolean> */
+export function confirmDialog({ title, body, confirmLabel, danger }) {
+  return new Promise((resolve) => {
+    const titleId = 'modal-title-' + ++noticeSeq;
+    const m = openModal({
+      role: danger ? 'alertdialog' : 'dialog', labelledby: titleId,
+      onCancel: () => close(false), onEnter: danger ? null : () => close(true),
+    });
+    const cancel = btn({ label: '取消', variant: 'secondary', onClick: () => close(false) });
+    const ok = btn({ label: confirmLabel, variant: danger ? 'danger' : 'primary', onClick: () => close(true) });
+    fill(m.dialog,
+      h('h2', { class: 'modal__title', id: titleId }, title),
+      h('p', { class: 'modal__body' }, body),
+      h('div', { class: 'modal__btns' }, cancel, ok));
+    function close(result) {
+      m.close();
       resolve(result);
     }
-    activeModal = { close };
-    document.body.append(scrim);
-    void scrim.offsetHeight;
-    scrim.classList.add('is-open');
     (danger ? cancel : ok).focus();
   });
+}
+
+// ---------- lifecycle (docs/lifecycle-ui-contract.md §1, §5) ----------
+
+const NO_LIFECYCLE = Object.freeze({ conflicts: [] });
+
+/** view.lifecycle, or an inert placeholder while the backend does not send one. */
+export function lifecycleOf(view) {
+  return (view && view.lifecycle) || NO_LIFECYCLE;
+}
+
+export const isReadOnly = (view) => !!lifecycleOf(view).readOnly;
+
+/** Texts shown by renderLifecycle(), so the notice slot next to it does not repeat them. */
+export function lifecycleTexts(lc) {
+  const s = new Set();
+  for (const c of lc.conflicts || []) if (c && c.text) s.add(c.text);
+  if (lc.pendingReturn && lc.pendingReturn.text) s.add(lc.pendingReturn.text);
+  if (lc.readOnly && lc.readOnlyText) s.add(lc.readOnlyText);
+  if (lc.stopProgress && lc.stopProgressText) s.add(lc.stopProgressText);
+  if (lc.statusLine) s.add(lc.statusLine);
+  if (lc.longOfflineHint) s.add(lc.longOfflineHint);
+  return s;
+}
+
+/** The long-offline hint placed under the account that needs returning (§5.2 row). */
+export function acctHint(text) {
+  return h('div', { class: 'acct-hint', role: 'note' }, icon('alert-triangle', 'icon--12'), h('span', null, text));
+}
+
+function lifeCard({ key, tone, ic, items, sub, btns }) {
+  return h('div', { class: `life-card notice notice--${tone}`, dataset: { life: key } },
+    icon(ic, 'notice__icon'),
+    h('div', { class: 'life-card__main' },
+      ...items.map((it) => h('div', { class: 'life-card__item' },
+        it.head ? h('div', { class: 'life-card__head mono', title: it.head }, it.head) : null,
+        it.text ? h('div', { class: 'life-card__text' }, it.text) : null)),
+      sub ? h('div', { class: 'life-card__sub' }, icon('alert-triangle', 'icon--12'), h('span', null, sub)) : null,
+      btns && btns.length ? h('div', { class: 'life-card__btns' }, btns) : null));
+}
+
+/**
+ * Fills the persistent lifecycle panel (read-only banner, stop progress, conflict
+ * and pending-return cards, status line). All texts come from view.lifecycle; only
+ * button labels are written here. Hidden when there is nothing to show.
+ * o: { busy, hintPlaced, exportLabel, exportBusy, handlers: {recheck, keepLocal, retryReturn, retryStop, exportDiagnostics} }
+ */
+export function renderLifecycle(container, view, o) {
+  const lc = lifecycleOf(view);
+  const ro = !!lc.readOnly;
+  const busy = o.busy || '';
+  const lock = (key) => ro || (!!busy && busy !== key);
+  const nodes = [];
+  const shown = new Set();
+
+  if (ro) {
+    nodes.push(lifeCard({
+      key: 'readonly', tone: 'danger', ic: 'alert-circle',
+      items: [{ text: lc.readOnlyText }],
+      btns: [btn({ label: o.exportLabel || '导出诊断…', icon: 'upload', variant: 'secondary', size: 'sm', fkey: 'life:export',
+        busy: !!o.exportBusy, busyLabel: '导出中…', onClick: o.handlers.exportDiagnostics })],
+    }));
+    shown.add(lc.readOnlyText);
+  }
+
+  if (lc.stopProgress && lc.stopProgress !== 'done' && lc.stopProgressText) {
+    const unconfirmed = lc.stopProgress === 'unconfirmed';
+    nodes.push(lifeCard({
+      key: 'stop', tone: unconfirmed ? 'warn' : 'info', ic: unconfirmed ? 'alert-triangle' : 'hourglass',
+      items: [{ text: lc.stopProgressText }],
+      btns: unconfirmed ? [btn({ label: '重试', icon: 'refresh', variant: 'secondary', size: 'sm', fkey: 'life:stop',
+        busy: busy === 'life:stop', busyLabel: '重试中…', disabled: lock('life:stop'), onClick: o.handlers.retryStop })] : null,
+    }));
+    shown.add(lc.stopProgressText);
+  } else if (lc.stopProgress === 'done' && lc.stopProgressText) {
+    nodes.push(lifeCard({ key: 'stop', tone: 'success', ic: 'check-circle', items: [{ text: lc.stopProgressText }] }));
+    shown.add(lc.stopProgressText);
+  }
+
+  const conflicts = (lc.conflicts || []).filter((c) => c && (c.home || c.text));
+  if (conflicts.length) {
+    nodes.push(lifeCard({
+      key: 'conflict', tone: 'warn', ic: 'alert-triangle',
+      items: conflicts.map((c) => ({ head: c.home, text: c.text })),
+      btns: [
+        btn({ label: '保留当前登录', variant: 'ghost', size: 'sm', fkey: 'life:keep',
+          busy: busy === 'life:keep', busyLabel: '处理中…', disabled: lock('life:keep'), onClick: o.handlers.keepLocal }),
+        btn({ label: '重新检查', icon: 'refresh', variant: 'secondary', size: 'sm', fkey: 'life:recheck',
+          busy: busy === 'life:recheck', busyLabel: '检查中…', disabled: lock('life:recheck'), onClick: o.handlers.recheck }),
+      ],
+    }));
+    for (const c of conflicts) shown.add(c.text);
+  }
+
+  const pr = lc.pendingReturn;
+  if (pr && pr.text) {
+    const danger = pr.tone === 'danger' || !!pr.contactAdmin;
+    const canRetry = !!pr.canRetry && !pr.contactAdmin;
+    nodes.push(lifeCard({
+      key: 'pending', tone: danger ? 'danger' : 'warn', ic: danger ? 'alert-circle' : 'alert-triangle',
+      items: [{ text: pr.text }],
+      sub: lc.longOfflineHint && lc.longOfflineHint !== pr.text ? lc.longOfflineHint : '',
+      btns: canRetry ? [btn({ label: '重试归还', icon: 'refresh', variant: 'secondary', size: 'sm', fkey: 'life:retry',
+        busy: busy === 'life:retry', busyLabel: '归还中…', disabled: lock('life:retry'), onClick: o.handlers.retryReturn })] : null,
+    }));
+    shown.add(pr.text);
+  } else if (lc.longOfflineHint && !o.hintPlaced) {
+    nodes.push(lifeCard({ key: 'offline', tone: 'warn', ic: 'alert-triangle', items: [{ text: lc.longOfflineHint }] }));
+  }
+
+  if (lc.statusLine && !shown.has(lc.statusLine)) {
+    nodes.push(lifeCard({ key: 'status', tone: 'info', ic: 'info', items: [{ text: lc.statusLine }] }));
+  }
+
+  preserveFocus(container, () => fill(container, nodes));
+  container.hidden = nodes.length === 0;
+}
+
+// ---------- quit flow (contract §3 get_quit_options / quit_app, §4 quit_requested) ----------
+
+const QUIT_VARIANTS = new Set(['primary', 'secondary', 'tonal', 'ghost', 'danger', 'danger-ghost']);
+const QUIT_BUSY = { stop_and_quit: '停止中…', return_first: '归还中…' };
+
+/**
+ * Shared quit state machine. The popover shows it in a drawer, the settings window
+ * in a modal; both call render(reason) and read the fields below. It never
+ * pretends to have quit: a pending quit_app result stays on screen with a retry.
+ */
+export function createQuitFlow(render) {
+  const q = {
+    open: false,       // confirmation visible
+    loading: false,    // waiting for get_quit_options
+    opts: null,        // get_quit_options result
+    busy: '',          // choice whose quit_app call is in flight
+    quitting: false,   // quit_app accepted; the process is exiting
+    pending: false,    // quit_app returned pending
+    pendingText: '',
+    error: '',
+    optionsFailed: false,
+    lastChoice: '',
+    seq: 0,
+    async start() {
+      if (q.open || q.loading || q.busy || q.quitting) { render('focus'); return; }
+      const seq = ++q.seq;
+      q.loading = true;
+      let o;
+      try {
+        o = await call('get_quit_options');
+      } catch (e) {
+        if (seq !== q.seq) return;
+        q.loading = false;
+        q.optionsFailed = true;
+        q.error = e.message;
+        q.open = true;
+        render('open');
+        return;
+      }
+      if (seq !== q.seq) return;
+      q.loading = false;
+      if (!o || o.confirm === false) {
+        q.choose('quit');
+        return;
+      }
+      q.opts = o;
+      q.open = true;
+      render('open');
+    },
+    async choose(choice) {
+      if (q.busy || q.quitting) return;
+      q.busy = choice;
+      q.lastChoice = choice;
+      q.error = '';
+      q.pending = false;
+      q.pendingText = '';
+      render('busy');
+      let res;
+      try {
+        res = await call('quit_app', { choice });
+      } catch (e) {
+        q.busy = '';
+        q.error = e.message;
+        q.open = true;
+        render('open');
+        return;
+      }
+      if (res && res.quitting) {
+        q.quitting = true; // keep the busy button until the process exits
+        render('busy');
+        return;
+      }
+      q.busy = '';
+      q.pending = true;
+      q.pendingText = (res && res.text) || '';
+      q.open = true;
+      render('open');
+    },
+    retry() {
+      if (q.optionsFailed) {
+        q.reset();
+        q.start();
+      } else {
+        q.choose(q.lastChoice || 'quit');
+      }
+    },
+    cancel() {
+      if (q.busy || q.quitting) return;
+      q.reset();
+      render('close');
+    },
+    reset() {
+      q.seq++;
+      Object.assign(q, { open: false, loading: false, opts: null, busy: '', pending: false, pendingText: '',
+        error: '', optionsFailed: false, lastChoice: '' });
+    },
+    /** Choice key that should receive focus when the confirmation opens. */
+    focusKey() {
+      const d = q.opts && (q.opts.options || []).find((x) => x.default);
+      // (Written as one expression: assets_test reads `return '<name>';` as an icon.)
+      return q.pending || q.error ? 'retry' : d ? 'opt:' + d.choice : 'cancel';
+    },
+  };
+  return q;
+}
+
+/**
+ * Content of the quit confirmation. size: 'sm' (popover drawer) or '' (modal).
+ * hint: fallback second line (view.lifecycle.longOfflineHint) when Go sends none.
+ */
+export function quitContent(q, { size, prefix, hint, titleId }) {
+  const o = q.opts || {};
+  const sm = size === 'sm';
+  const busyNow = !!q.busy || q.quitting;
+  const kids = [];
+  if (o.title) kids.push(h(sm ? 'div' : 'h2', { class: sm ? 'drawer__title' : 'modal__title', id: titleId }, o.title));
+  else if (!sm) kids.push(h('h2', { class: 'modal__title', id: titleId }, '退出 Oliver ACCTS'));
+  if (o.body) kids.push(h(sm ? 'div' : 'p', { class: sm ? 'drawer__text' : 'modal__body' }, o.body));
+  const second = o.hint || hint;
+  if (second && second !== o.body) {
+    kids.push(h('div', { class: 'quit-line quit-line--warn' }, icon('alert-triangle', 'icon--12'), h('span', null, second)));
+  }
+  if (q.pending && q.pendingText) {
+    kids.push(h('div', { class: 'quit-line quit-line--warn', role: 'status' }, icon('alert-triangle', 'icon--12'), h('span', null, q.pendingText)));
+  }
+  if (q.error) {
+    kids.push(h('div', { class: 'quit-line quit-line--danger', role: 'alert' }, icon('alert-circle', 'icon--12'), h('span', null, q.error)));
+  }
+  const s = sm ? 'sm' : undefined;
+  const btns = [btn({ label: '取消', variant: sm ? 'ghost' : 'secondary', size: s, fkey: prefix + 'cancel',
+    disabled: busyNow, onClick: () => q.cancel() })];
+  if (q.pending || q.error) {
+    const choice = q.lastChoice;
+    btns.push(btn({ label: '重试', icon: 'refresh', variant: 'primary', size: s, fkey: prefix + 'retry',
+      busy: busyNow, busyLabel: QUIT_BUSY[choice] || '退出中…', onClick: () => q.retry() }));
+  } else {
+    for (const opt of o.options || []) {
+      if (!opt || !opt.choice) continue;
+      const variant = QUIT_VARIANTS.has(opt.variant) ? opt.variant : (opt.default ? 'primary' : 'secondary');
+      btns.push(btn({ label: opt.label, variant, size: s, fkey: prefix + 'opt:' + opt.choice,
+        busy: q.busy === opt.choice || (q.quitting && q.lastChoice === opt.choice), busyLabel: QUIT_BUSY[opt.choice] || '退出中…',
+        disabled: busyNow, onClick: () => q.choose(opt.choice) }));
+    }
+  }
+  kids.push(h('div', { class: sm ? 'drawer__btns' : 'modal__btns' }, btns));
+  return kids;
+}
+
+/** Settings-window presenter: a modal driven by the shared quit flow (§5.11). */
+export function quitDialog(q, { hint } = {}) {
+  const titleId = 'modal-title-' + ++noticeSeq;
+  const m = openModal({ role: 'alertdialog', labelledby: titleId, onCancel: () => q.cancel() });
+  const api = {
+    render() {
+      preserveFocus(m.dialog, () => fill(m.dialog, quitContent(q, { size: '', prefix: 'quitm:', hint: hint(), titleId })));
+    },
+    focus() {
+      const el = m.dialog.querySelector(`[data-fkey="quitm:${CSS.escape(q.focusKey())}"]`) || m.dialog.querySelector('button:not(:disabled)');
+      if (el) el.focus();
+    },
+    close: () => m.close(),
+  };
+  api.render();
+  api.focus();
+  return api;
 }
 
 // ---------- overflow menu (§5.12) ----------
@@ -776,6 +1092,14 @@ export function createSession(render) {
         render();
       } catch { /* keep the previous state */ }
     },
+    /** quit_requested handler, set by the page (popover: drawer, settings: modal). */
+    onQuitRequested: null,
+    /** Applies a get_background_state / set_background_hosting / background_state payload. */
+    takeBackground(bg) {
+      if (!bg || typeof bg !== 'object') return;
+      s.desktop = { ...(s.desktop || {}), background: bg };
+      render();
+    },
     /** Applies a Core method result that is a full snapshot. */
     take(res) {
       if (res && typeof res === 'object' && res.view && 'connectionState' in res) {
@@ -790,9 +1114,18 @@ export function createSession(render) {
       case 'snapshot': s.snap = msg.data; s.coreError = ''; render(); break;
       case 'update_state': s.update = msg.data; render(); break;
       case 'core_error': s.coreError = (msg.data && msg.data.message) || '本地服务启动失败'; render(); break;
+      case 'background_state': s.takeBackground(msg.data); break;
+      case 'quit_requested': quitRequested(msg.data); break;
       default: break;
     }
   });
+  // Contract §4 names the shell pushes but not their channel: accept them both as
+  // core:push {event} and as plain Wails events. The quit flow ignores a repeat.
+  on('background_state', (data) => s.takeBackground(data));
+  on('quit_requested', (data) => quitRequested(data));
+  function quitRequested(data) {
+    if (s.onQuitRequested) s.onQuitRequested(data || {});
+  }
   on('ui:env', (env) => applyEnv(env));
   return s;
 }
