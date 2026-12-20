@@ -49,7 +49,23 @@ func (c *Core) allowChange(method string) error {
 	if c.invalidLife {
 		return errors.New(badState)
 	}
+	if c.upgradeRequired {
+		return errors.New(oldServer)
+	}
+	if c.HostMode == "session" && !c.parent.Load() {
+		return ErrCoreNotReady
+	}
+	if c.LegacyV1 {
+		return nil
+	}
 	switch method {
+	case "check_update", "dismiss_desktop_hint":
+		return nil
+	case "apply_update":
+		if len(c.life.Conflicts) > 0 {
+			return errors.New(changedLogin)
+		}
+		return nil
 	case "stop_hosting", "retry_pending_return", "resolve_conflict", "set_hosting_intent", "prepare_shutdown", "disconnect", "renew_cert", "update_preferences":
 		return nil
 	}

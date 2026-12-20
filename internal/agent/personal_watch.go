@@ -69,7 +69,7 @@ func personalSyncKey(ps PersonalSync) string {
 func (c *Core) syncPersonal() (PersonalSync, error) {
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
-	if c.invalidLife || len(c.life.Conflicts) != 0 || c.life.Op != nil || c.life.PendingReturn != nil || c.life.TargetGrant != nil {
+	if c.invalidLife || c.upgradeRequired || c.handoff.Load() || len(c.life.Conflicts) != 0 || c.life.Op != nil || c.life.PendingReturn != nil || c.life.TargetGrant != nil {
 		return PersonalSync{}, nil
 	}
 	c.mu.Lock()

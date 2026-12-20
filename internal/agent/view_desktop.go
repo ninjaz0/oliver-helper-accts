@@ -422,6 +422,9 @@ func lifecycleView(s LocalSnapshot) LifecycleView {
 		v.StatusLine = v.Conflicts[0].Text
 	}
 	switch {
+	case slices.ContainsFunc(v.Conflicts, func(c ConflictView) bool { return c.Text == badState }):
+		v.State = "incompatible"
+		v.ReadOnlyText = badState
 	case l.Phase == "incompatible" || l.ProtocolVersion != 0 && l.ProtocolVersion != 2:
 		v.State = "incompatible"
 		v.ReadOnlyText = "后台版本不兼容，请重新安装 Oliver ACCTS"

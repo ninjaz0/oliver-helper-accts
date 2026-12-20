@@ -125,6 +125,7 @@ type Core struct {
 
 	mu                     sync.Mutex
 	cfg                    UIConfig
+	configDefaults         UIConfig
 	daemon                 *Daemon
 	daemonCancel           context.CancelFunc
 	daemonDone             chan struct{}
@@ -198,7 +199,7 @@ func loadCore(stateDir, identityPath string, explicitHomes []string) *Core {
 		stopHooks:             make(map[uint64]func()),
 		sinks:                 map[uint64]func(string, any){},
 		subs:                  make(map[uint64]*coreSubscriber),
-		cfg: UIConfig{
+		configDefaults: UIConfig{
 			ServerURL:      defaultServerURLFromEnv(),
 			CAPath:         strings.TrimSpace(os.Getenv("OLIVER_ACCTS_CA")),
 			InsecureLocal:  strings.TrimSpace(os.Getenv("OLIVER_ACCTS_INSECURE_LOCAL")) == "1",
@@ -207,24 +208,9 @@ func loadCore(stateDir, identityPath string, explicitHomes []string) *Core {
 			BackgroundMode: true,
 		},
 	}
-	c.loadConfig()
-	if strings.TrimSpace(c.cfg.ServerURL) == "" {
-		c.cfg.ServerURL = defaultServerURLFromEnv()
-	}
-	if strings.TrimSpace(c.cfg.PortalURL) == "" {
-		c.cfg.PortalURL = defaultPortalURLFromEnv()
-	}
-	if len(explicitHomes) > 0 && len(c.cfg.CodexHomes) == 0 {
-		c.cfg.CodexHomes = DiscoverCodexHomes(explicitHomes)
-	}
-	if len(c.cfg.CodexHomes) == 0 {
-		c.cfg.CodexHomes = DiscoverCodexHomes(nil)
-	}
-	if c.cfg.DeviceName == "" {
-		if h, err := os.Hostname(); err == nil {
-			c.cfg.DeviceName = h
-		}
-	}
+	c.configDefaults.CodexHomes = DiscoverCodexHomes(explicitHomes)
+	c.configDefaults.DeviceName, _ = os.Hostname()
+	c.invalidLife = c.loadConfig() != nil
 	c.daemon = c.newDaemon(c.identityGen, c.cfg.ServerURL, nil, "", c.cfg.CodexHomes)
 	if c.authModeLocked() != "" {
 		c.connectionState = "disconnected"
@@ -280,8 +266,8 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	defer unlock()
 	defer c.locks.release()
 	defer c.runStopHooks()
-	if r, err := ReadUpdateRecord(c.stateDir); err != nil || r != nil {
-		return errors.New("更新交接未完成，请打开 Oliver ACCTS 修复")
+	if err := checkUpdateJournal(c.stateDir); err != nil {
+		return err
 	}
 	if err := c.initializeLocal(); err != nil {
 		c.mu.Lock()

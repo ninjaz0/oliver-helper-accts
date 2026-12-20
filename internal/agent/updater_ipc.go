@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/update"
 )
 
@@ -267,7 +268,7 @@ func (r *progressReporter) report(stage string, pct float64, detail string, forc
 	}
 	r.last, r.lastPct, r.lastStep = time.Now(), pct, stage
 	r.mu.Unlock()
-	r.c.emit("update_progress", UpdateProgress{Stage: stage, Percent: min(100, max(0, pct)), Detail: detail})
+	r.c.emit("update_progress", UpdateProgress{Stage: stage, Percent: min(100, max(0, pct)), Detail: oauth.SanitizeText(detail)})
 }
 
 // download fetches one artifact with a hard size cap and digest check.
@@ -539,6 +540,13 @@ func (c *Core) applyUpdateForPlatform(ctx context.Context, raw json.RawMessage, 
 	prog.report("installing", 96, "正在准备重启…", true)
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
+	// The download can outlive the connection that authorized the operation.
+	if err := ctx.Err(); err != nil {
+		return fail(err)
+	}
+	if err := c.allowChange("apply_update"); err != nil {
+		return fail(err)
+	}
 	if managed {
 		record := UpdateRecord{HostPID: p.HostPID, HelperPID: os.Getpid(), App: appPath, Stage: staging, Phase: "prepared"}
 		if err := record.Save(c.stateDir); err != nil {
@@ -639,6 +647,12 @@ fi
 
 // CheckLocalUpdate keeps scheduled checks available without starting a session.
 func CheckLocalUpdate(ctx context.Context, dir string, params json.RawMessage) (UpdateCheckResult, error) {
+	if err := checkUpdateJournal(dir); err != nil {
+		return UpdateCheckResult{}, err
+	}
+	if _, err := CheckCompat(dir, nil, 2, SnapshotSchemaVersion); err != nil {
+		return UpdateCheckResult{}, err
+	}
 	c := loadCore(dir, "", nil)
 	c.HostMode = "none"
 	return c.checkUpdate(ctx, params)

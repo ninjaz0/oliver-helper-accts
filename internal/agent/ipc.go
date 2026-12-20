@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -192,16 +193,35 @@ func (c *Core) configPath() string {
 	return filepath.Join(c.stateDir, "ui-config.json")
 }
 
-func (c *Core) loadConfig() {
+func (c *Core) loadConfig() error {
+	// A preceding writer may have removed fields (in particular on logout).
+	// Decode onto defaults, never onto the pre-lock snapshot.
+	c.cfg = c.configDefaults
+	c.cfg.CodexHomes = slices.Clone(c.configDefaults.CodexHomes)
 	raw, err := readOptionalFile(c.configPath())
 	if err != nil || raw == nil {
-		return
+		return err
 	}
-	_ = json.Unmarshal(raw, &c.cfg)
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &c.cfg) != nil {
+		return errors.New(badState)
+	}
+	if strings.TrimSpace(c.cfg.ServerURL) == "" {
+		c.cfg.ServerURL = c.configDefaults.ServerURL
+	}
+	if strings.TrimSpace(c.cfg.PortalURL) == "" {
+		c.cfg.PortalURL = c.configDefaults.PortalURL
+	}
+	if len(c.cfg.CodexHomes) == 0 {
+		c.cfg.CodexHomes = slices.Clone(c.configDefaults.CodexHomes)
+	}
+	if c.cfg.DeviceName == "" {
+		c.cfg.DeviceName = c.configDefaults.DeviceName
+	}
 	// Migrate the legacy portal location to the root portal.
 	if base := strings.TrimRight(strings.TrimSpace(c.cfg.ServerURL), "/"); base != "" && c.cfg.PortalURL == base+"/portal/" {
 		c.cfg.PortalURL = base + "/"
 	}
+	return nil
 }
 
 func (c *Core) saveConfigLocked() error {
@@ -730,17 +750,20 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 	case "get_snapshot":
 		return c.Snapshot(), nil
 
-	case "check_update":
-		return c.checkUpdate(ctx, raw)
-
-	case "apply_update":
-		if c.lifecycleSnapshot().Phase == "conflict" {
-			return nil, errors.New(changedLogin)
+	case "check_update", "apply_update":
+		if err := c.allowChange(method); err != nil {
+			return nil, err
+		}
+		if method == "check_update" {
+			return c.checkUpdate(ctx, raw)
 		}
 		// Downloads run without opMu; only the shutdown hand-off serializes.
 		return c.applyUpdate(ctx, raw)
 
 	case "dismiss_desktop_hint":
+		if err := c.allowChange(method); err != nil {
+			return nil, err
+		}
 		c.mu.Lock()
 		c.desktopHint = false
 		c.mu.Unlock()
@@ -782,10 +805,8 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 	if c.handoff.Load() {
 		return nil, errors.New("正在更新，请稍后再试")
 	}
-	if !c.LegacyV1 {
-		if err := c.allowChange(method); err != nil {
-			return nil, err
-		}
+	if err := c.allowChange(method); err != nil {
+		return nil, err
 	}
 	switch method {
 	case "stop_hosting", "set_hosting_intent", "resolve_conflict", "retry_pending_return":

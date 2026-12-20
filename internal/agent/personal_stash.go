@@ -176,6 +176,9 @@ func (ps *PersonalStash) loadLocked() (*personalStashFile, error) {
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return nil, fmt.Errorf("解析本机账号暂存文件失败: %w", err)
 	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || f.Version != 0 && f.Version != personalStashVersion {
+		return nil, errors.New(badState)
+	}
 	if f.Version == 0 {
 		f.Version = personalStashVersion
 	}

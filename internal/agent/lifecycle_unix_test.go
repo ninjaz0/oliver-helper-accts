@@ -66,6 +66,12 @@ func TestLifecycleSessionParent(t *testing.T) {
 	if request("set_hosting_intent", `{"intent":"auto"}`).OK {
 		t.Fatal("incompatible mutation")
 	}
+	if !request("hello", `{"protocolVersion":2,"schemaVersion":2}`).OK {
+		t.Fatal("viewer negotiation")
+	}
+	if request("update_preferences", `{"theme":"dark"}`).OK {
+		t.Fatal("mutation without dedicated session parent")
+	}
 	if r := request("hello", `{"protocolVersion":2,"clientType":"test","clientBuild":1,"sessionParent":true}`); !r.OK || r.Data.(map[string]any)["hostMode"] != "session" {
 		t.Fatal("session negotiation")
 	}

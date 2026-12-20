@@ -197,7 +197,7 @@ func TestMacIncompatiblePeer(t *testing.T) {
 }
 
 func TestMacUpdateHandoff(t *testing.T) {
-	for _, scenario := range []string{"denied", "locked", "signature", "rollback", "commit", "approval"} {
+	for _, scenario := range []string{"denied", "locked", "cancelled", "replaced", "reregistered", "signature", "rollback", "commit", "approval"} {
 		t.Run(scenario, func(t *testing.T) {
 			dir := t.TempDir()
 			app := filepath.Join(dir, "OliverACCTS.app")
@@ -224,6 +224,9 @@ func TestMacUpdateHandoff(t *testing.T) {
 				defer release()
 			}
 			in := installer{f, func(context.Context, string, string, string) error {
+				if scenario == "reregistered" {
+					f.state = "enabled"
+				}
 				if scenario == "signature" {
 					return errHandoff
 				}
@@ -234,6 +237,22 @@ func TestMacUpdateHandoff(t *testing.T) {
 				}
 				return nil
 			}}
+			if scenario == "cancelled" || scenario == "replaced" {
+				if err := agent.ClearUpdateRecord(dir); err != nil {
+					t.Fatal(err)
+				}
+				if scenario == "replaced" {
+					next := r
+					next.HostPID--
+					if err := next.Save(dir); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if in.finishReady(t.Context(), dir, r) == nil || installedInode(app) != old {
+					t.Fatal("stale installer swapped the bundle")
+				}
+				return
+			}
 			err := in.finish(dir, app)
 			if scenario != "commit" && scenario != "approval" {
 				if err == nil || installedInode(app) != old {
@@ -301,5 +320,47 @@ func TestBundledSession(t *testing.T) {
 		t.Fatal(err)
 	} else {
 		release()
+	}
+}
+
+func TestSessionCannotPromoteAnotherParentsChild(t *testing.T) {
+	dir := t.TempDir()
+	srv, _, _ := localServer(t, dir, "session")
+	h := testHost(dir, &fakeService{state: "notRegistered"})
+	if err := h.attach(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	defer h.detach()
+	// A previous child exited. The viewer has reconnected to another UI's child.
+	done := make(chan struct{})
+	close(done)
+	h.parent = &ipcClient{hello: agent.Hello{PID: h.client.hello.PID + 1}, done: done}
+	defer func() { h.parent = nil }()
+	if _, err := h.setBackground(t.Context(), true); err != agent.ErrCoreLocked {
+		t.Fatalf("stale parent authorized promotion: %v", err)
+	}
+	if srv.Snapshot().Lifecycle.Intent != "stopped" {
+		t.Fatal("changed another session's intent")
+	}
+}
+
+func TestSessionStopRequiresCleanup(t *testing.T) {
+	dir := t.TempDir()
+	localServer(t, dir, "session")
+	h := testHost(dir, &fakeService{state: "notRegistered"})
+	if err := h.attach(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	defer h.detach()
+	var err error
+	h.parent, err = dialIPC(t.Context(), agent.DefaultSocketPath(dir), true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "home", ".accts-managed.json"), []byte("unknown"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Call(t.Context(), "stop_hosting", nil); err == nil || h.stopID == "" || h.Snapshot().Lifecycle.StopProgress != "unconfirmed" {
+		t.Fatal("unconfirmed stop reported success")
 	}
 }

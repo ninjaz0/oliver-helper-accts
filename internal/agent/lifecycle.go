@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"bytes"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -210,10 +209,7 @@ func (c *Core) initializeLocal() error {
 	l, err := loadLifecycle(c.stateDir)
 	c.life = l
 	c.mu.Lock()
-	raw, cfgErr := readOptionalFile(c.configPath())
-	if raw != nil && (bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &c.cfg) != nil) {
-		cfgErr = errors.New(badState)
-	}
+	cfgErr := c.loadConfig()
 	c.cfg.CodexHomes = DiscoverCodexHomes(c.cfg.CodexHomes)
 	d := c.newDaemon(c.identityGen, c.cfg.ServerURL, nil, "", c.cfg.CodexHomes)
 	if c.authModeLocked() != "" {
@@ -223,7 +219,8 @@ func (c *Core) initializeLocal() error {
 	}
 	c.daemon = d
 	c.mu.Unlock()
-	if err != nil || cfgErr != nil || d.loadErr != nil || (d.state.GrantID != "" && (d.state.AccountID == "" || d.state.Mode != "lease" && d.state.Mode != "share")) {
+	_, stashErr := c.personalStash.loadLocked()
+	if err != nil || cfgErr != nil || stashErr != nil || d.loadErr != nil || (d.state.GrantID != "" && (d.state.AccountID == "" || d.state.Mode != "lease" && d.state.Mode != "share")) {
 		c.invalidate()
 		return nil
 	}

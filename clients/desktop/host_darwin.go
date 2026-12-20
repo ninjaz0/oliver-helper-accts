@@ -259,6 +259,19 @@ func (h *macHost) waitChild(ctx context.Context) error {
 	}
 }
 
+// A viewer can reconnect to a different session after its child exits.
+func (h *macHost) ownsSession() bool {
+	if h.parent == nil || h.client == nil || h.client.hello.HostMode != "session" || h.parent.hello.PID != h.client.hello.PID {
+		return false
+	}
+	select {
+	case <-h.parent.done:
+		return false
+	default:
+		return true
+	}
+}
+
 func (h *macHost) startSession(ctx context.Context) error {
 	if h.client != nil {
 		return nil
@@ -385,10 +398,10 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 		}
 		return res, h.unregister(ctx)
 	}
-	if m == "stop_hosting" && h.client.hello.HostMode == "background" {
+	if m == "stop_hosting" {
 		r, err := h.stopHosting(ctx)
-		if err != nil {
-			return nil, err
+		if err != nil || h.client.hello.HostMode != "background" {
+			return r, err
 		}
 		return r, h.unregister(ctx)
 	}
@@ -443,7 +456,7 @@ func (h *macHost) enable(ctx context.Context) error {
 		if err := h.startSession(ctx); err != nil {
 			return err
 		}
-		if h.parent == nil {
+		if !h.ownsSession() {
 			return agent.ErrCoreLocked
 		}
 		if _, err := h.client.Call(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"auto"}`)); err != nil {

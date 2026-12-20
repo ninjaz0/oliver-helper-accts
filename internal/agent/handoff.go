@@ -43,6 +43,15 @@ func ReadUpdateRecord(dir string) (*UpdateRecord, error) {
 	}
 	return &r, nil
 }
+
+// Writers must check the journal under agent.lock before any local recovery.
+func checkUpdateJournal(dir string) error {
+	if r, err := ReadUpdateRecord(dir); err != nil || r != nil {
+		return errors.New("更新交接未完成，请打开 Oliver ACCTS 修复")
+	}
+	return nil
+}
+
 func stagePath(app string, pid int) string {
 	return filepath.Join(filepath.Dir(app), "."+filepath.Base(app)+".staging-"+strconv.Itoa(pid)+".app")
 }
