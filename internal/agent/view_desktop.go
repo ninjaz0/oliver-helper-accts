@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Desktop (Wails) presentation fields. They are additive to SnapshotView so older
@@ -173,11 +174,26 @@ func (v *SnapshotView) desktopNotices(s LocalSnapshot, now time.Time) []DesktopN
 			out = append(out, DesktopNotice{ID: "personal_switch", Priority: NoticePriorityPaused, Tone: "warn", Icon: "alert-triangle", Text: "检测到账号已切换，已暂停同步。"})
 		case s.OfflineWiped:
 			out = append(out, DesktopNotice{ID: "offline_wiped", Priority: NoticePriorityPaused, Tone: "warn", Icon: "alert-triangle", Text: "已断线，暂清托管登录，重连后自动恢复。"})
-		case s.ConnectionState == "disconnected":
+		case s.ConnectionState == "disconnected" && s.Lifecycle.ProtocolVersion != 2:
+			// Only the legacy stream retries from "disconnected". A v2
+			// "disconnected" is 「未托管」 and never reconnects by itself.
 			out = append(out, DesktopNotice{ID: "offline", Priority: NoticePriorityPaused, Tone: "warn", Icon: "alert-triangle", Text: "已离线，网络恢复后会自动重连。"})
 		}
 		if n, ok := v.expiringNotice(s, now); ok {
 			out = append(out, n)
+		}
+		// Why the last start or connection failed. Cards and notices above
+		// already explain revocation, expiry, conflicts, pending returns and
+		// read-only mode, and an online stream has no failure to report.
+		switch s.ConnectionState {
+		case "revoked", "cert_expired", "online":
+		default:
+			if l.ReadOnly || len(l.Conflicts) > 0 || l.PendingReturn != nil {
+				break
+			}
+			if text := UserErrorText(s.LastError); text != "" {
+				out = append(out, DesktopNotice{ID: "last_error", Priority: NoticePriorityError, Tone: "warn", Icon: "alert-triangle", Text: text})
+			}
 		}
 	}
 	if s.DesktopHint && s.DesktopRunning {
@@ -333,12 +349,109 @@ func LoginErrorText(msg string) string {
 		return "账号或密码错误，如忘记请联系管理员。"
 	case strings.Contains(msg, "请输入账号和密码"):
 		return "请输入账号和密码"
-	case strings.Contains(msg, "context deadline exceeded"), strings.Contains(msg, "Client.Timeout"):
-		return "连接服务器超时，请检查网络后重试。"
-	case strings.Contains(msg, "connection refused"), strings.Contains(msg, "no such host"), strings.Contains(msg, "network is unreachable"):
-		return "无法连接服务器，请检查网络后重试。"
+	}
+	if text, ok := networkErrorText(msg); ok {
+		return text
+	}
+	if leaksInternals(msg) {
+		return "登录失败，请稍后重试。"
 	}
 	return msg
+}
+
+// UserErrorText turns a background or operation failure into copy safe for the
+// desktop UI. Chinese messages from the server or Core pass through unchanged;
+// raw transport errors, URLs and protocol terms never reach the user.
+func UserErrorText(msg string) string {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return ""
+	}
+	if text, ok := networkErrorText(msg); ok {
+		return text
+	}
+	if !leaksInternals(msg) {
+		// 「读取…失败: open /path: …」 keeps the Chinese summary only.
+		if i := strings.IndexAny(msg, ":："); i > 0 && !hasHan(msg[i:]) && hasHan(msg[:i]) {
+			return strings.TrimRight(strings.TrimSpace(msg[:i]), "，。,.") + "，请稍后重试。"
+		}
+		return msg
+	}
+	if i := strings.IndexAny(msg, ":："); i > 0 {
+		if prefix := strings.TrimSpace(msg[:i]); hasHan(prefix) && !leaksInternals(prefix) {
+			return strings.TrimRight(prefix, "，。,.") + "，请稍后重试。"
+		}
+	}
+	for _, m := range []string{"close frame", "StatusCode(", "status code", "WebSocket", "websocket"} {
+		if strings.Contains(msg, m) {
+			return "与服务器的连接已断开，请稍后重试。"
+		}
+	}
+	for _, m := range rawErrorMarkers {
+		if strings.Contains(msg, m) {
+			return "连接服务器失败，请稍后重试。"
+		}
+	}
+	return "操作未完成，请稍后重试。"
+}
+
+// networkErrorText maps Go transport failures (including proxy errors) to copy.
+func networkErrorText(msg string) (string, bool) {
+	has := func(subs ...string) bool {
+		for _, sub := range subs {
+			if strings.Contains(msg, sub) {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case has("proxyconnect"):
+		return "代理连接失败，请检查系统代理设置后重试。", true
+	case has("context deadline exceeded", "Client.Timeout", "i/o timeout", "TLS handshake timeout", "timeout awaiting response headers"):
+		return "连接服务器超时，请检查网络或代理后重试。", true
+	case has("connection refused", "no such host", "network is unreachable", "host is unreachable", "no route to host"):
+		return "无法连接服务器，请检查网络后重试。", true
+	case has("EOF", "connection reset", "broken pipe", "tls:", "x509:"):
+		return "网络连接中断，请检查网络或代理后重试。", true
+	}
+	return "", false
+}
+
+// rawErrorMarkers identify Go transport errors and URLs.
+var rawErrorMarkers = []string{"://", "dial tcp", "dial udp", "read tcp", "write tcp", "lookup ", `Post "`, `Get "`, `Put "`, `Delete "`, "close frame", "StatusCode(", "status code", "WebSocket", "websocket"}
+
+// protocolTerms are internal words that must not appear in user copy
+// (docs/lifecycle-ui-contract.md: no A/B, lease, grant, epoch, intent …).
+var protocolTerms = map[string]bool{
+	"ws": true, "wss": true, "jwt": true, "eof": true, "mtls": true, "tls": true, "x509": true,
+	"v1": true, "v2": true, "lease": true, "leases": true, "grant": true, "grants": true, "grantid": true,
+	"dispatch": true, "epoch": true, "intent": true, "marker": true, "rt": true,
+	"4001": true, "4002": true, "4003": true, "4004": true,
+}
+
+// leaksInternals reports text that is not user copy: no Chinese at all, a raw
+// transport error, or a protocol term.
+func leaksInternals(msg string) bool {
+	if !hasHan(msg) {
+		return true
+	}
+	for _, m := range rawErrorMarkers {
+		if strings.Contains(msg, m) {
+			return true
+		}
+	}
+	word := func(r rune) bool { return r < 0x80 && (unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_') }
+	for _, w := range strings.FieldsFunc(msg, func(r rune) bool { return !word(r) }) {
+		if protocolTerms[strings.ToLower(w)] {
+			return true
+		}
+	}
+	return false
+}
+
+func hasHan(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool { return unicode.Is(unicode.Han, r) }) >= 0
 }
 
 type LifecycleView struct {

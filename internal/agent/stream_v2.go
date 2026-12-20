@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"time"
 
 	"github.com/coder/websocket"
@@ -14,6 +15,10 @@ import (
 )
 
 var errVerdict = errors.New("无法核准当前授权，已暂停托管")
+
+// errNoGrant ends an interactive start without a chosen account when the
+// server has nothing to assign automatically (e.g. a pool_free tenant).
+var errNoGrant = errors.New("暂无可自动分配的云端账号，请在下方选择可用账号或联系管理员")
 var errReturning = errors.New("授权需要归还")
 
 type sentAt struct{ wall, mono time.Time }
@@ -168,7 +173,11 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		c.lifeMu.Unlock()
 		d.emit(DaemonEvent{Kind: "connection", State: "connecting"})
 		dial, stop := context.WithTimeout(streamCtx, 15*time.Second)
-		conn, res, err := websocket.Dial(dial, d.ServerURL+"/agent/v2/stream", &websocket.DialOptions{HTTPClient: d.HTTPClient})
+		opts := &websocket.DialOptions{HTTPClient: d.HTTPClient}
+		if d.BearerToken != "" {
+			opts.HTTPHeader = http.Header{"Authorization": {"Bearer " + d.BearerToken}}
+		}
+		conn, res, err := websocket.Dial(dial, d.ServerURL+"/agent/v2/stream", opts)
 		stop()
 		if err == nil {
 			conn.SetReadLimit(1 << 20)
@@ -185,7 +194,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		terminal := errors.Is(err, errVerdict) || errors.Is(err, errReturning)
+		terminal := errors.Is(err, errVerdict) || errors.Is(err, errReturning) || errors.Is(err, errNoGrant)
 		var status int
 		if res != nil {
 			status = res.StatusCode
@@ -296,6 +305,11 @@ func (s *v2Stream) handshake(ctx context.Context, selected string) error {
 		v, _, err = s.exchange(ctx, hub.AgentMessage{Type: "allocate", GrantID: selected, DeviceSeq: v.DeviceSeq}, "verify_result")
 		if err != nil {
 			return err
+		}
+		if selected == "" && v.Decision == "none" {
+			// Nothing to assign automatically: show the selectable list.
+			c.triggerGrantsRefresh()
+			return errNoGrant
 		}
 	}
 	if v.Decision != "active" || v.Generation <= 0 || v.GrantID == "" || v.AccountID == "" || v.Mode != "lease" && v.Mode != "share" || q.GrantID != "" && q.GrantID != v.GrantID || q.Mode != "" && q.Mode != v.Mode || st.Mode == "lease" && st.GrantID != "" && st.GrantID != v.GrantID || st.GrantID == v.GrantID && st.AccountID != v.AccountID {

@@ -259,6 +259,16 @@ func TestBridgeCoreErrorsPassThrough(t *testing.T) {
 	if _, err := bcall(t, b, "login", `{"username":"a","password":"b"}`); err == nil || err.Error() != "账号或密码错误，如忘记请联系管理员。" {
 		t.Fatalf("login err = %v", err)
 	}
+	// The v0.2.1 report: the first login after logout showed the raw Go error.
+	core.errs["login"] = errors.New(`Post "https://accts.nevas.dev/agent/v1/login": EOF`)
+	if _, err := bcall(t, b, "login", `{"username":"a","password":"b"}`); err == nil || err.Error() != "网络连接中断，请检查网络或代理后重试。" {
+		t.Fatalf("login err = %v", err)
+	}
+	// Other operations never show raw transport errors either.
+	core.errs["switch_account"] = errors.New(`检查目标云端账号失败: Get "https://accts.nevas.dev/agent/v1/state": proxyconnect tcp: dial tcp 127.0.0.1:7890: connect: connection refused`)
+	if _, err := bcall(t, b, "switch_account", `{"source":"cloud","id":"g"}`); err == nil || err.Error() != "代理连接失败，请检查系统代理设置后重试。" {
+		t.Fatalf("switch err = %v", err)
+	}
 }
 
 func TestBridgeUpdateParams(t *testing.T) {

@@ -487,6 +487,34 @@ func (c *Core) buildClientLocked() (*http.Client, string, error) {
 	return hc, "", err
 }
 
+// forgetStopReceipt drops a finished stop's receipt when the device identity
+// changes, so a new login does not inherit 「已停止托管」 from before logout.
+// An unfinished stop (op, conflicts or pending return) keeps its receipt.
+func (c *Core) forgetStopReceipt() {
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	l := &c.life
+	if l.LastStopID == "" && l.Receipt == "" || l.Op != nil || len(l.Conflicts) > 0 || l.PendingReturn != nil {
+		return
+	}
+	l.LastStopID, l.Receipt = "", ""
+	if err := c.saveLife(); err != nil {
+		log.Printf("保存托管状态失败: %s", oauth.SanitizeError(err))
+	}
+}
+
+// refreshAfterLogin loads the read-only cloud account list (GET /agent/v1/state)
+// so a fresh login shows its accounts at once. It never allocates and a
+// failure does not fail the login; the background refresh retries once.
+func (c *Core) refreshAfterLogin(ctx context.Context) {
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	_, err := c.refreshCloudGrants(rctx)
+	cancel()
+	if err != nil {
+		c.triggerGrantsRefresh()
+	}
+}
+
 // startDaemonLocked requires s.opMu to be held.
 func (c *Core) startDaemonLocked() error {
 	if !c.LegacyV1 {
@@ -881,13 +909,17 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		}
 		c.cloudGrants = []store.DeviceGrantView{}
 		c.swapState = RemoteSwapState{}
+		c.connectionState = "disconnected"
+		c.lastError = ""
 		_ = c.saveConfigLocked()
 		c.appendLogLocked("login", fmt.Sprintf("已登录 (%s)", username))
 		c.mu.Unlock()
+		c.forgetStopReceipt()
 
 		if err := c.startDaemonLocked(); err != nil {
 			return nil, err
 		}
+		c.refreshAfterLogin(ctx)
 		snap := c.Snapshot()
 		c.emit("snapshot", snap)
 		return snap, nil
@@ -986,13 +1018,17 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		}
 		c.cloudGrants = []store.DeviceGrantView{}
 		c.swapState = RemoteSwapState{}
+		c.connectionState = "disconnected"
+		c.lastError = ""
 		_ = c.saveConfigLocked()
 		c.appendLogLocked("enroll", fmt.Sprintf("设备已绑定 (%s)", tenantName))
 		c.mu.Unlock()
+		c.forgetStopReceipt()
 
 		if err := c.startDaemonLocked(); err != nil {
 			return nil, err
 		}
+		c.refreshAfterLogin(ctx)
 		snap := c.Snapshot()
 		c.emit("snapshot", snap)
 		return snap, nil
@@ -1124,7 +1160,10 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			c.mu.Unlock()
 			foundValid := false
 			for _, g := range remoteGrants {
-				if g.ID == p.ID && g.Kind == store.GrantShare && (g.Status == store.GrantStatusStandby || g.Status == store.GrantStatusActive) {
+				// A share in standby/active, or this device's own active lease.
+				share := g.Kind == store.GrantShare && (g.Status == store.GrantStatusStandby || g.Status == store.GrantStatusActive)
+				lease := g.Kind == store.GrantLease && g.Status == store.GrantStatusActive
+				if g.ID == p.ID && (share || lease) {
 					foundValid = true
 					break
 				}
@@ -1628,6 +1667,7 @@ func (c *Core) handleLogoutOrResetLocked(ctx context.Context, isLogout bool) (an
 		c.appendLogLocked("reset", "已解除当前设备绑定")
 	}
 	c.mu.Unlock()
+	c.forgetStopReceipt()
 	snap := c.Snapshot()
 	c.emit("snapshot", snap)
 	return snap, nil

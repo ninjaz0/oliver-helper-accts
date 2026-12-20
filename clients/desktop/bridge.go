@@ -172,6 +172,10 @@ func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMes
 		if method == "login" {
 			return nil, errors.New(agent.LoginErrorText(err.Error()))
 		}
+		// Never show raw transport errors or URLs; Chinese copy passes through.
+		if text := agent.UserErrorText(err.Error()); text != err.Error() {
+			return nil, errors.New(text)
+		}
 		return nil, err
 	}
 	if method == "update_preferences" {

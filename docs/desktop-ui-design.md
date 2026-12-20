@@ -576,9 +576,11 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 |---|---|---|---|---|
 | `ok` | `--surface-2` | `--success` | `--ink-2` | 在线 |
 | `busy` | `--surface-2` | `--accent-ink`，带脉冲 | `--ink-2` | 连接中、重连中、归还中 |
-| `idle` | `--surface-2` | `--ink-3` | `--ink-2` | 未登录 |
+| `idle` | `--surface-2` | `--ink-3` | `--ink-2` | 未登录、未托管 |
 | `warn` | `--warn-container` | `--warn` | `--warn-ink` | 已暂停、离线、待重试、已暂清 |
 | `danger` | `--danger-container` | `--danger` | `--danger-ink` | 凭证过期、已失效 |
+
+新协议（`lifecycle.protocolVersion == 2`）断网重连时为「重连中」；`disconnected` 表示没有运行中的托管连接（未开始、已停止或因错误结束），不会自动重连，显示「未托管」，不出现「已离线，网络恢复后会自动重连。」。「离线」只用于旧协议快照。
 
 脉冲动画：
 
@@ -594,7 +596,7 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 | 优先级 | 类型 | tone | 图标 | 行尾 |
 |---|---|---|---|---|
 | 1 | 归还进度 / 归还中断 | info / warn | 步骤条（§5.6） | — |
-| 2 | 操作错误 | danger | `alert-circle` | 可关闭 `x` |
+| 2 | 操作错误；后台最近一次启动或连接失败的原因（Go `last_error`，warn / `alert-triangle`，已由失效、过期、冲突、待归还、只读提示说明时不出现） | danger | `alert-circle` | 可关闭 `x` |
 | 3 | 已失效 / 凭证过期 | danger | `alert-circle` | —（主按钮已变为「重新登录」） |
 | 4 | 已暂停 / 离线 / 已暂清 | warn | `alert-triangle` | — |
 | 5 | 当前账号 1 小时内到期 | warn | `hourglass` | 「申请换号」小按钮（仅在换号可用时） |

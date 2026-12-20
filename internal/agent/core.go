@@ -321,6 +321,18 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 			c.appendLogLocked("error", c.lastError)
 			c.mu.Unlock()
 		}
+	} else {
+		// Logged in but not hosting: show 「未托管」 with the read-only cloud
+		// account list instead of 「未登录」 and an empty list.
+		c.mu.Lock()
+		enrolled := !c.invalidLife && c.isEnrolledLocked()
+		if enrolled && (c.connectionState == "unenrolled" || c.connectionState == "") {
+			c.connectionState = "disconnected"
+		}
+		c.mu.Unlock()
+		if enrolled {
+			c.triggerGrantsRefresh()
+		}
 	}
 	c.mu.Lock()
 	c.ready = ctx.Err() == nil

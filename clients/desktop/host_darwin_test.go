@@ -422,3 +422,25 @@ func TestMacEnableRequiresBackgroundHandshake(t *testing.T) {
 		})
 	}
 }
+
+// keep_local after a conflict leaves an enabled background service with a
+// stopped intent. 「开始托管」 or a cloud account must re-enable hosting instead
+// of failing with 「请先明确开启托管并处理待办」.
+func TestMacBackgroundStoppedChoiceEnablesHosting(t *testing.T) {
+	dir := t.TempDir()
+	srv, _, _ := localServer(t, dir, "background")
+	h := testHost(dir, &fakeService{state: "enabled"})
+	if err := h.attach(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	defer h.detach()
+	if srv.Snapshot().Lifecycle.Intent != "stopped" || !h.Snapshot().View.Lifecycle.CanEnableHosting {
+		t.Fatal("fixture")
+	}
+	if _, err := h.Call(t.Context(), "connect", nil); err != nil && err.Error() == "请先明确开启托管并处理待办" {
+		t.Fatal(err)
+	}
+	if srv.Snapshot().Lifecycle.Intent != "auto" {
+		t.Fatalf("intent %q", srv.Snapshot().Lifecycle.Intent)
+	}
+}

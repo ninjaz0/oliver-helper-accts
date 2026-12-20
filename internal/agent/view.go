@@ -127,6 +127,11 @@ func (v *SnapshotView) statusText(s LocalSnapshot) string {
 	case "revoked":
 		return "已失效"
 	case "disconnected":
+		// v2 reconnects as "reconnecting"; "disconnected" means no stream is
+		// running at all (not started, stopped, or ended), which never retries.
+		if s.Lifecycle.ProtocolVersion == 2 {
+			return "未托管"
+		}
 		return "离线"
 	default:
 		return "未登录"
