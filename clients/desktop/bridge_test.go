@@ -1,0 +1,481 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
+)
+
+type fakeCall struct {
+	method string
+	params json.RawMessage
+}
+
+type fakeCore struct {
+	mu      sync.Mutex
+	calls   []fakeCall
+	results map[string]any
+	errs    map[string]error
+	hook    func(method string) // runs before returning (tests that need to interleave)
+}
+
+func newFakeCore() *fakeCore {
+	return &fakeCore{results: map[string]any{}, errs: map[string]error{}}
+}
+
+func (f *fakeCore) Call(_ context.Context, method string, params json.RawMessage) (any, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, fakeCall{method, append(json.RawMessage(nil), params...)})
+	res, hasRes := f.results[method]
+	err := f.errs[method]
+	hook := f.hook
+	f.mu.Unlock()
+	if hook != nil {
+		hook(method)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if hasRes {
+		return res, nil
+	}
+	return map[string]bool{"ok": true}, nil
+}
+
+func (f *fakeCore) methods() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, len(f.calls))
+	for i, c := range f.calls {
+		out[i] = c.method
+	}
+	return out
+}
+
+func (f *fakeCore) last() fakeCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.calls) == 0 {
+		return fakeCall{}
+	}
+	return f.calls[len(f.calls)-1]
+}
+
+type fakeHost struct {
+	mu        sync.Mutex
+	ready     []string
+	resized   []int
+	opened    []string
+	closed    []string
+	urls      []string
+	themes    []string
+	revealed  []string
+	saved     []byte
+	savedName string
+	savePath  string
+	dir       string
+	launch    bool
+	quits     int
+}
+
+func (h *fakeHost) desktopState() desktopState {
+	return desktopState{Platform: "mac", Theme: "system", Backdrops: map[string]string{}}
+}
+func (h *fakeHost) uiReady(window string, _, _ int) {
+	h.mu.Lock()
+	h.ready = append(h.ready, window)
+	h.mu.Unlock()
+}
+func (h *fakeHost) resizePopover(height int) {
+	h.mu.Lock()
+	h.resized = append(h.resized, height)
+	h.mu.Unlock()
+}
+func (h *fakeHost) openWindow(window, tab, section string) error {
+	h.mu.Lock()
+	h.opened = append(h.opened, strings.Trim(window+"/"+tab+"/"+section, "/"))
+	h.mu.Unlock()
+	return nil
+}
+func (h *fakeHost) closeWindow(window string) error {
+	h.mu.Lock()
+	h.closed = append(h.closed, window)
+	h.mu.Unlock()
+	return nil
+}
+func (h *fakeHost) openURL(u string) error {
+	h.mu.Lock()
+	h.urls = append(h.urls, u)
+	h.mu.Unlock()
+	return nil
+}
+func (h *fakeHost) pickDirectory() (string, error) { return h.dir, nil }
+func (h *fakeHost) saveFile(name string, data []byte) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.savedName, h.saved = name, data
+	return h.savePath, nil
+}
+func (h *fakeHost) revealPath(p string) error {
+	h.mu.Lock()
+	h.revealed = append(h.revealed, p)
+	h.mu.Unlock()
+	return nil
+}
+func (h *fakeHost) launchAtLogin() (bool, bool, error) { return h.launch, true, nil }
+func (h *fakeHost) setLaunchAtLogin(on bool) error {
+	h.launch = on
+	return nil
+}
+func (h *fakeHost) applyTheme(theme string) {
+	h.mu.Lock()
+	h.themes = append(h.themes, theme)
+	h.mu.Unlock()
+}
+func (h *fakeHost) quit() { h.quits++ }
+
+var testRuntime = runtimeInfo{AppPath: "/Applications/OliverACCTS.app", Version: "0.2.0", Build: 200, PID: 4242, Platform: "mac"}
+
+func newTestBridge(t *testing.T) (*Bridge, *fakeCore, *fakeHost) {
+	t.Helper()
+	core := newFakeCore()
+	host := &fakeHost{}
+	upd := newUpdateController(core, testRuntime, nil, nil)
+	return newBridge(core, host, upd, testRuntime), core, host
+}
+
+func bcall(t *testing.T, b *Bridge, method string, params string) (any, error) {
+	t.Helper()
+	var raw json.RawMessage
+	if params != "" {
+		raw = json.RawMessage(params)
+	}
+	return b.Call(context.Background(), method, raw)
+}
+
+func TestBridgeExportsOnlyCall(t *testing.T) {
+	// Wails binds every exported method of a service; Call must be the only one.
+	typ := reflect.TypeOf(&Bridge{})
+	if typ.NumMethod() != 1 || typ.Method(0).Name != "Call" {
+		names := []string{}
+		for i := range typ.NumMethod() {
+			names = append(names, typ.Method(i).Name)
+		}
+		t.Fatalf("Bridge exports %v, want only Call", names)
+	}
+}
+
+func TestBridgeRejectsUnknownMethods(t *testing.T) {
+	b, core, host := newTestBridge(t)
+	for _, m := range []string{
+		"", "eval", "Get_Snapshot", "get_snapshot ", " get_snapshot", "quit_app\n", "__proto__",
+		"dispatch", "../get_snapshot", "update_codex_homes;rm", "ServeUnix", "Snapshot", strings.Repeat("x", 300),
+	} {
+		_, err := bcall(t, b, m, `{}`)
+		if err == nil || !strings.Contains(err.Error(), "未知操作") {
+			t.Errorf("method %q: err = %v, want 未知操作", m, err)
+		}
+		if strings.ContainsAny(err.Error(), "\n\r") || len([]rune(err.Error())) > 60 {
+			t.Errorf("method %q: error not sanitized: %q", m, err)
+		}
+	}
+	if got := core.methods(); len(got) != 0 {
+		t.Fatalf("rejected methods reached the Core: %v", got)
+	}
+	if host.quits != 0 {
+		t.Fatal("rejected method reached the host")
+	}
+}
+
+func TestBridgeForwardsEveryCoreMethod(t *testing.T) {
+	for _, m := range agent.CoreMethods {
+		if !isBridgeMethod(m) {
+			t.Errorf("Core method %q not callable through the bridge", m)
+		}
+		if shellMethods[m] {
+			t.Errorf("shell method %q shadows a Core method", m)
+		}
+	}
+	for m := range shellMethods {
+		if agent.IsAllowedCoreMethod(m) {
+			t.Errorf("shell method %q collides with a Core method", m)
+		}
+	}
+	b, core, _ := newTestBridge(t)
+	for _, m := range agent.CoreMethods {
+		if m == "check_update" || m == "apply_update" {
+			continue // covered by TestBridgeUpdateParams
+		}
+		if _, err := bcall(t, b, m, `{"id":"x","n":1}`); err != nil {
+			t.Fatalf("%s: %v", m, err)
+		}
+		last := core.last()
+		if last.method != m || string(last.params) != `{"id":"x","n":1}` {
+			t.Errorf("%s forwarded as %s %s", m, last.method, last.params)
+		}
+	}
+}
+
+func TestBridgeNormalizesParams(t *testing.T) {
+	b, core, _ := newTestBridge(t)
+	for _, p := range []string{"", "null", "  null  "} {
+		if _, err := bcall(t, b, "get_snapshot", p); err != nil {
+			t.Fatal(err)
+		}
+		if got := string(core.last().params); got != "{}" {
+			t.Errorf("params %q forwarded as %q", p, got)
+		}
+	}
+}
+
+func TestBridgeCoreErrorsPassThrough(t *testing.T) {
+	b, core, _ := newTestBridge(t)
+	core.errs["pull_now"] = errors.New("请先登录")
+	if _, err := bcall(t, b, "pull_now", ""); err == nil || err.Error() != "请先登录" {
+		t.Fatalf("err = %v", err)
+	}
+	core.errs["login"] = errors.New("账号或密码错误")
+	if _, err := bcall(t, b, "login", `{"username":"a","password":"b"}`); err == nil || err.Error() != "账号或密码错误，如忘记请联系管理员。" {
+		t.Fatalf("login err = %v", err)
+	}
+}
+
+func TestBridgeUpdateParams(t *testing.T) {
+	core := newFakeCore()
+	relaunched := 0
+	var states []updateState
+	upd := newUpdateController(core, testRuntime, func(s updateState) { states = append(states, s) }, func() { relaunched++ })
+	b := newBridge(core, &fakeHost{}, upd, testRuntime)
+
+	core.results["check_update"] = agent.UpdateCheckResult{Available: true, CanSelfUpdate: true, LatestVersion: "0.2.1", DownloadBytes: 1258291, IsIncremental: true}
+	if _, err := bcall(t, b, "check_update", ""); err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(core.last().params, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"appPath": "/Applications/OliverACCTS.app", "currentVersion": "0.2.0", "currentBuild": 200.0, "hostPid": 4242.0}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("injected params = %v, want %v", got, want)
+	}
+	st := upd.state()
+	if st.Phase != updAvailable || st.Title != "新版本 v0.2.1" || st.SizeText != "1.2 MB · 增量" || !st.CanSelfUpdate {
+		t.Errorf("state after check = %+v", st)
+	}
+
+	// Caller-provided values win.
+	if _, err := bcall(t, b, "check_update", `{"appPath":"/tmp/Other.app","currentBuild":7}`); err != nil {
+		t.Fatal(err)
+	}
+	_ = json.Unmarshal(core.last().params, &got)
+	if got["appPath"] != "/tmp/Other.app" || got["currentBuild"] != 7.0 || got["currentVersion"] != "0.2.0" {
+		t.Errorf("explicit params overridden: %v", got)
+	}
+
+	core.results["apply_update"] = map[string]any{"ok": true, "relaunching": true, "version": "0.2.1"}
+	if _, err := bcall(t, b, "apply_update_now", ""); err != nil {
+		t.Fatal(err)
+	}
+	if core.last().method != "apply_update" || relaunched != 1 || upd.state().Phase != updRelaunching {
+		t.Errorf("apply: last=%s relaunched=%d state=%+v", core.last().method, relaunched, upd.state())
+	}
+	if len(states) == 0 {
+		t.Error("update_state was never broadcast")
+	}
+	// A second apply while relaunching is refused.
+	if _, err := bcall(t, b, "apply_update_now", ""); err == nil {
+		t.Error("apply while relaunching succeeded")
+	}
+}
+
+func TestValidateExternalURL(t *testing.T) {
+	ok := map[string]string{
+		"https://accts.example.com/":          "https://accts.example.com/",
+		"HTTPS://Example.com/a?b=1#c":         "https://Example.com/a?b=1#c",
+		"http://localhost:8080/":              "http://localhost:8080/",
+		"http://127.0.0.1:3000/portal":        "http://127.0.0.1:3000/portal",
+		"http://[::1]:8443/":                  "http://[::1]:8443/",
+		"  https://accts.example.com/x  ":     "https://accts.example.com/x",
+		"https://accts.example.com:8443/安装说明": "https://accts.example.com:8443/%E5%AE%89%E8%A3%85%E8%AF%B4%E6%98%8E",
+	}
+	for in, want := range ok {
+		got, err := validateExternalURL(in)
+		if err != nil || got != want {
+			t.Errorf("validateExternalURL(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, in := range []string{
+		"", "file:///etc/passwd", "FILE:///C:/Windows", "javascript:alert(1)", "JaVaScRiPt:alert(1)",
+		"data:text/html,<b>x</b>", "vbscript:msgbox", "http://example.com/", "http://192.168.1.2/",
+		"https://user:pw@example.com/", "https://user@example.com/", "ftp://example.com/", "https:///nohost",
+		"https://exa mple.com/", "https://example.com/\nx", "https://example.com/\tx", "mailto:a@b.c",
+		"chrome://settings", "//example.com/", "/relative", "wails://wails/popover.html", "ms-settings:privacy",
+		"https://" + strings.Repeat("a", 2050) + ".com/",
+	} {
+		if got, err := validateExternalURL(in); err == nil {
+			t.Errorf("validateExternalURL(%q) accepted as %q", in, got)
+		}
+	}
+
+	b, _, host := newTestBridge(t)
+	if _, err := bcall(t, b, "open_external", `{"url":"javascript:alert(1)"}`); err == nil {
+		t.Error("open_external accepted javascript:")
+	}
+	if _, err := bcall(t, b, "open_external", `{"url":"https://accts.example.com/"}`); err != nil {
+		t.Fatal(err)
+	}
+	if len(host.urls) != 1 || host.urls[0] != "https://accts.example.com/" {
+		t.Errorf("opened %v", host.urls)
+	}
+}
+
+func TestBridgeWindowMethods(t *testing.T) {
+	b, _, host := newTestBridge(t)
+	for _, tc := range [][2]int{{0, 220}, {100, 220}, {380, 380}, {560, 560}, {9999, 560}, {-5, 220}} {
+		in, want := tc[0], tc[1]
+		res, err := bcall(t, b, "resize_popover", `{"height":`+jsonInt(in)+`}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.(map[string]int)["height"] != want {
+			t.Errorf("resize_popover(%d) = %v, want %d", in, res, want)
+		}
+	}
+	if _, err := bcall(t, b, "ui_ready", `{"window":"popover","width":336,"height":400}`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bcall(t, b, "ui_ready", `{"window":"devtools"}`); err == nil {
+		t.Error("ui_ready accepted an unknown window")
+	}
+	if _, err := bcall(t, b, "resize_popover", `{"height":"tall"}`); err == nil {
+		t.Error("resize_popover accepted a string height")
+	}
+	for _, p := range []string{
+		`{"window":"settings","tab":"general","section":"update"}`,
+		`{"window":"settings","tab":"accounts"}`,
+		`{"window":"login"}`,
+		`{"window":"popover"}`,
+	} {
+		if _, err := bcall(t, b, "open_window", p); err != nil {
+			t.Errorf("open_window %s: %v", p, err)
+		}
+	}
+	for _, p := range []string{
+		`{"window":"https://evil.example/"}`,
+		`{"window":"settings","tab":"../../x"}`,
+		`{"window":"settings","section":"logs"}`,
+	} {
+		if _, err := bcall(t, b, "open_window", p); err == nil {
+			t.Errorf("open_window %s accepted", p)
+		}
+	}
+	if _, err := bcall(t, b, "close_window", `{"window":"login"}`); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(host.opened, []string{"settings/general/update", "settings/accounts", "login", "popover"}) ||
+		!reflect.DeepEqual(host.closed, []string{"login"}) || !reflect.DeepEqual(host.ready, []string{"popover"}) {
+		t.Errorf("host saw opened=%v closed=%v ready=%v", host.opened, host.closed, host.ready)
+	}
+	if !reflect.DeepEqual(host.resized, []int{220, 220, 380, 560, 560, 220}) {
+		t.Errorf("resized = %v", host.resized)
+	}
+}
+
+func jsonInt(n int) string { b, _ := json.Marshal(n); return string(b) }
+
+func TestBridgeAppearance(t *testing.T) {
+	b, core, host := newTestBridge(t)
+	for _, mode := range []string{"system", "light", "dark", " Dark "} {
+		if _, err := bcall(t, b, "set_appearance", `{"mode":"`+mode+`"}`); err != nil {
+			t.Fatalf("%q: %v", mode, err)
+		}
+		want := strings.ToLower(strings.TrimSpace(mode))
+		if last := core.last(); last.method != "update_preferences" || string(last.params) != `{"theme":"`+want+`"}` {
+			t.Errorf("%q forwarded as %s %s", mode, last.method, last.params)
+		}
+	}
+	if !reflect.DeepEqual(host.themes, []string{"system", "light", "dark", "dark"}) {
+		t.Errorf("themes applied = %v", host.themes)
+	}
+	n := len(core.methods())
+	if _, err := bcall(t, b, "set_appearance", `{"mode":"blue"}`); err == nil {
+		t.Error("set_appearance accepted an unknown mode")
+	}
+	if len(core.methods()) != n {
+		t.Error("invalid appearance reached the Core")
+	}
+
+	// update_preferences with a theme also syncs native appearance; other keys do not.
+	host.themes = nil
+	core.results["update_preferences"] = agent.LocalSnapshot{Config: agent.UIConfig{Theme: "dark"}}
+	if _, err := bcall(t, b, "update_preferences", `{"theme":"dark"}`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bcall(t, b, "update_preferences", `{"notifyExpiry":true}`); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(host.themes, []string{"dark"}) {
+		t.Errorf("themes after update_preferences = %v", host.themes)
+	}
+}
+
+func TestBridgeExportDiagnostics(t *testing.T) {
+	b, core, host := newTestBridge(t)
+	if _, err := bcall(t, b, "reveal_export", ""); err == nil {
+		t.Error("reveal_export before any export succeeded")
+	}
+	core.results["export_diagnostics"] = map[string]any{"os": "darwin", "connection": "online"}
+	host.savePath = "/Users/me/Downloads/oliver-accts-diagnostics.json"
+	res, err := bcall(t, b, "export_diagnostics_file", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := res.(map[string]any)
+	if m["saved"] != true || m["path"] != host.savePath || host.savedName != diagnosticsFileName {
+		t.Errorf("export result = %v (name %q)", m, host.savedName)
+	}
+	if !strings.Contains(string(host.saved), "\n  \"os\": \"darwin\"") || !strings.HasSuffix(string(host.saved), "}\n") {
+		t.Errorf("saved data not pretty JSON: %q", host.saved)
+	}
+	if _, err := bcall(t, b, "reveal_export", ""); err != nil || len(host.revealed) != 1 || host.revealed[0] != host.savePath {
+		t.Errorf("reveal_export: %v %v", err, host.revealed)
+	}
+	host.savePath = ""
+	res, err = bcall(t, b, "export_diagnostics_file", "")
+	if err != nil || res.(map[string]any)["cancelled"] != true {
+		t.Errorf("cancelled export = %v, %v", res, err)
+	}
+}
+
+func TestBridgeMiscShellMethods(t *testing.T) {
+	b, _, host := newTestBridge(t)
+	res, err := bcall(t, b, "pick_codex_home", "")
+	if err != nil || res.(map[string]any)["cancelled"] != true {
+		t.Errorf("pick cancelled = %v, %v", res, err)
+	}
+	host.dir = "/Users/me/.codex"
+	res, _ = bcall(t, b, "pick_codex_home", "")
+	if res.(map[string]any)["path"] != "/Users/me/.codex" {
+		t.Errorf("pick = %v", res)
+	}
+	if _, err := bcall(t, b, "set_launch_at_login", `{}`); err == nil {
+		t.Error("set_launch_at_login without enabled succeeded")
+	}
+	res, err = bcall(t, b, "set_launch_at_login", `{"enabled":true}`)
+	if err != nil || !host.launch || res.(map[string]bool)["enabled"] != true {
+		t.Errorf("set_launch_at_login = %v, %v", res, err)
+	}
+	if _, err := bcall(t, b, "get_desktop_state", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bcall(t, b, "quit_app", ""); err != nil || host.quits != 1 {
+		t.Errorf("quit_app: %v quits=%d", err, host.quits)
+	}
+}

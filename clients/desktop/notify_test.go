@@ -1,0 +1,224 @@
+package main
+
+import (
+	"errors"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
+)
+
+func notifySnap(conn string) agent.LocalSnapshot {
+	var s agent.LocalSnapshot
+	s.Enrolled = true
+	s.ConnectionState = conn
+	s.Config.NotifyExpiry = true
+	return s
+}
+
+func ids(ns []notification) []string {
+	out := []string{}
+	for _, n := range ns {
+		out = append(out, n.ID)
+	}
+	return out
+}
+
+func TestNotifyConnectionTransitions(t *testing.T) {
+	var r notifyRules
+	now := time.Now()
+	steps := []struct {
+		conn string
+		want []string
+	}{
+		{"online", []string{}},
+		{"cert_expired", []string{"cert-expired"}},
+		{"cert_expired", []string{}}, // only on the transition
+		{"online", []string{}},
+		{"revoked", []string{"revoked"}},
+		{"revoked", []string{}},
+		{"cert_expired", []string{"cert-expired"}},
+	}
+	for i, st := range steps {
+		if got := ids(r.snapshot(notifySnap(st.conn), now)); !reflect.DeepEqual(got, st.want) {
+			t.Errorf("step %d (%s): %v, want %v", i, st.conn, got, st.want)
+		}
+	}
+
+	// Disabled reminders or a signed-out device never notify, but the transition is
+	// still tracked so re-enabling does not replay an old one.
+	var off notifyRules
+	s := notifySnap("revoked")
+	s.Config.NotifyExpiry = false
+	if got := off.snapshot(s, now); len(got) != 0 {
+		t.Errorf("NotifyExpiry=false: %v", ids(got))
+	}
+	if got := off.snapshot(notifySnap("revoked"), now); len(got) != 0 {
+		t.Errorf("re-enabled while still revoked: %v", ids(got))
+	}
+	unenrolled := notifySnap("cert_expired")
+	unenrolled.Enrolled = false
+	if got := (&notifyRules{}).snapshot(unenrolled, now); len(got) != 0 {
+		t.Errorf("unenrolled: %v", ids(got))
+	}
+}
+
+func TestNotifyCertExpiringOncePerDayValue(t *testing.T) {
+	var r notifyRules
+	now := time.Now()
+	snap := func(days int, expired bool) agent.LocalSnapshot {
+		s := notifySnap("online")
+		s.AuthMode = "mtls"
+		s.Identity = agent.IdentityInfo{Exists: true, NotAfter: "2027-01-01T00:00:00Z", DaysRemaining: days, Expired: expired}
+		return s
+	}
+	steps := []struct {
+		days    int
+		expired bool
+		want    int
+	}{{30, false, 0}, {15, false, 0}, {14, false, 1}, {14, false, 0}, {13, false, 1}, {0, false, 1}, {0, true, 0}}
+	for _, st := range steps {
+		got := r.snapshot(snap(st.days, st.expired), now)
+		if len(got) != st.want {
+			t.Errorf("days=%d expired=%v: %v", st.days, st.expired, ids(got))
+		}
+		if len(got) == 1 && (got[0].ID != "cert-expiring" || got[0].Body == "") {
+			t.Errorf("unexpected notification %+v", got[0])
+		}
+	}
+	pw := snap(3, false)
+	pw.AuthMode = "password"
+	if got := (&notifyRules{}).snapshot(pw, now); len(got) != 0 {
+		t.Errorf("password auth has no device certificate: %v", ids(got))
+	}
+}
+
+func TestNotifyGrantExpiringOncePerGrant(t *testing.T) {
+	var r notifyRules
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	snap := func(id string, left time.Duration) agent.LocalSnapshot {
+		s := notifySnap("online")
+		s.Grant.GrantID = id
+		s.Grant.EndsAt = now.Add(left).Format(time.RFC3339)
+		return s
+	}
+	if got := r.snapshot(snap("g1", 45*time.Minute), now); len(got) != 0 {
+		t.Errorf("45 min left: %v", ids(got))
+	}
+	got := r.snapshot(snap("g1", 29*time.Minute+50*time.Second), now)
+	if len(got) != 1 || got[0].ID != "grant-expiring-g1" || got[0].Body != "剩余约 29 分钟。" {
+		t.Fatalf("29 min left: %+v", got)
+	}
+	if got := r.snapshot(snap("g1", 10*time.Minute), now); len(got) != 0 {
+		t.Errorf("same grant notified twice: %v", ids(got))
+	}
+	if got := r.snapshot(snap("g2", 20*time.Second), now); len(got) != 1 || got[0].Body != "剩余约 1 分钟。" {
+		t.Errorf("new grant, <1 min: %+v", got)
+	}
+	if got := r.snapshot(snap("g3", -time.Minute), now); len(got) != 0 {
+		t.Errorf("already ended: %v", ids(got))
+	}
+	bad := snap("g4", 5*time.Minute)
+	bad.Grant.EndsAt = "soon"
+	if got := r.snapshot(bad, now); len(got) != 0 {
+		t.Errorf("unparsable end: %v", ids(got))
+	}
+}
+
+func TestNotifyDesktopRestartThrottled(t *testing.T) {
+	var r notifyRules
+	t0 := time.Now()
+	if got := r.event("desktop_restart_failed", t0); len(got) != 1 || got[0].ID != "desktop-restart" {
+		t.Fatalf("first failure: %+v", got)
+	}
+	if got := r.event("desktop_restart_failed", t0.Add(9*time.Minute)); len(got) != 0 {
+		t.Errorf("within 10 minutes: %v", ids(got))
+	}
+	if got := r.event("desktop_restart_failed", t0.Add(11*time.Minute)); len(got) != 1 {
+		t.Errorf("after 10 minutes: %v", ids(got))
+	}
+	if got := r.event("snapshot", t0); got != nil {
+		t.Errorf("other events: %v", ids(got))
+	}
+}
+
+// recordingBackend counts lifecycle calls.
+type recordingBackend struct {
+	mu        sync.Mutex
+	starts    int
+	auths     int
+	delivered []string
+}
+
+func (rb *recordingBackend) backend(startErr error, allow bool, authErr error) notifyBackend {
+	return notifyBackend{
+		Start: func() error {
+			rb.mu.Lock()
+			rb.starts++
+			rb.mu.Unlock()
+			return startErr
+		},
+		Authorize: func() (bool, error) {
+			rb.mu.Lock()
+			rb.auths++
+			rb.mu.Unlock()
+			return allow, authErr
+		},
+		Send: func(n notification) error {
+			rb.mu.Lock()
+			rb.delivered = append(rb.delivered, n.ID)
+			rb.mu.Unlock()
+			return nil
+		},
+	}
+}
+
+func TestBackendNotifierLifecycle(t *testing.T) {
+	cases := []struct {
+		name         string
+		startErr     error
+		consent      bool
+		allow        bool
+		authErr      error
+		wantAuths    int
+		wantDelivers int
+	}{
+		{"no consent needed", nil, false, false, nil, 0, 3},
+		{"consent granted", nil, true, true, nil, 1, 3},
+		{"consent denied", nil, true, false, nil, 1, 0},
+		{"consent error", nil, true, true, errors.New("boom"), 1, 0},
+		{"start fails (no bundle id)", errors.New("no bundle"), true, true, nil, 0, 0},
+	}
+	for _, tc := range cases {
+		rb := &recordingBackend{}
+		n := &backendNotifier{b: rb.backend(tc.startErr, tc.allow, tc.authErr), needsConsent: tc.consent}
+		for range 3 {
+			n.notify(notification{ID: "n"})
+		}
+		waitFor(t, func() bool {
+			rb.mu.Lock()
+			defer rb.mu.Unlock()
+			return rb.starts == 1 && rb.auths == tc.wantAuths && len(rb.delivered) >= tc.wantDelivers
+		})
+		time.Sleep(20 * time.Millisecond)
+		rb.mu.Lock()
+		if rb.starts != 1 || rb.auths != tc.wantAuths || len(rb.delivered) != tc.wantDelivers {
+			t.Errorf("%s: starts=%d auths=%d delivered=%d", tc.name, rb.starts, rb.auths, len(rb.delivered))
+		}
+		rb.mu.Unlock()
+	}
+	noopNotifier{}.notify(notification{}) // must not panic
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not met in time")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}

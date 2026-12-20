@@ -1,0 +1,798 @@
+// ui.js — shared runtime bridge, DOM helpers and Graphite Tonal components.
+// Every user-visible business string comes from Go (view.go / update_state); this
+// module only maps fields to components (docs/desktop-ui-design.md §0.1).
+import { Call, Events } from '/wails/runtime.js';
+
+const BRIDGE = 'main.Bridge.Call';
+const SVGNS = 'http://www.w3.org/2000/svg';
+
+export const root = document.documentElement;
+export const WINDOW = root.dataset.window;
+export const isMac = () => root.dataset.platform !== 'windows';
+
+// No expand/slide transitions until the first frame has been reported (§7.2).
+root.classList.add('is-booting');
+export function finishBoot() {
+  requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove('is-booting')));
+}
+
+// ---------- runtime ----------
+
+export async function call(method, params) {
+  try {
+    return await Call.ByName(BRIDGE, method, params ?? {});
+  } catch (e) {
+    throw new Error(errorText(e));
+  }
+}
+
+export function errorText(e) {
+  if (!e) return '操作失败';
+  if (typeof e === 'string') return e;
+  return e.message || String(e);
+}
+
+/** Subscribes to a Wails event and passes its data payload. */
+export function on(name, fn) {
+  return Events.On(name, (ev) => fn(ev ? ev.data : undefined));
+}
+
+export function setTheme(theme) {
+  if (theme === 'light' || theme === 'dark') root.dataset.theme = theme;
+  else delete root.dataset.theme;
+}
+
+/** Applies a ui:env / get_desktop_state payload to the root attributes (§1, §7.3). */
+export function applyEnv(env) {
+  if (!env) return;
+  if (env.platform) root.dataset.platform = env.platform === 'windows' ? 'windows' : 'mac';
+  const bd = (env.backdrops && env.backdrops[WINDOW]) || env.backdrop;
+  if (bd) root.dataset.backdrop = bd === 'solid' ? 'solid' : 'translucent';
+  if ('theme' in env) setTheme(env.theme);
+}
+
+// ---------- DOM ----------
+
+const PROPS = new Set(['disabled', 'hidden', 'value', 'checked', 'tabIndex', 'id', 'type', 'title', 'placeholder']);
+
+/** h(tag, props, ...children). Never uses innerHTML. */
+export function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  if (props) {
+    for (const [k, v] of Object.entries(props)) {
+      if (v == null || v === false) continue;
+      if (k === 'class') el.className = v;
+      else if (k === 'text') el.textContent = v;
+      else if (k === 'on') for (const [ev, fn] of Object.entries(v)) el.addEventListener(ev, fn);
+      else if (k === 'dataset') Object.assign(el.dataset, v);
+      else if (k === 'css') for (const [p, val] of Object.entries(v)) el.style.setProperty(p, val);
+      else if (PROPS.has(k)) el[k] = v;
+      else el.setAttribute(k, v === true ? '' : String(v));
+    }
+  }
+  append(el, kids);
+  return el;
+}
+
+function append(el, kids) {
+  for (const k of kids) {
+    if (k == null || k === false) continue;
+    if (Array.isArray(k)) append(el, k);
+    else el.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  }
+}
+
+/** Null-safe replaceChildren (the DOM API would insert the text "null"). */
+export function fill(parent, ...kids) {
+  parent.replaceChildren(...kids.flat(Infinity).filter((k) => k != null && k !== false));
+  return parent;
+}
+
+export function icon(name, cls) {
+  const svg = document.createElementNS(SVGNS, 'svg');
+  svg.setAttribute('class', 'icon' + (cls ? ' ' + cls : ''));
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  const use = document.createElementNS(SVGNS, 'use');
+  use.setAttribute('href', 'icons.svg#i-' + name);
+  svg.append(use);
+  return svg;
+}
+
+export function spinner(cls) {
+  return icon('spinner', 'spinner' + (cls ? ' ' + cls : ''));
+}
+
+export function brand(size) {
+  const svg = document.createElementNS(SVGNS, 'svg');
+  svg.setAttribute('class', `brand-mark brand-mark--${size}`);
+  svg.setAttribute('viewBox', '0 0 64 64');
+  svg.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS(SVGNS, 'use');
+  use.setAttribute('href', 'icons.svg#i-brand');
+  svg.append(use);
+  return svg;
+}
+
+/**
+ * Makes parent's children exactly `nodes` without detaching nodes that are kept,
+ * so persistent elements (drawers, inputs) keep focus, values and transitions.
+ */
+export function reconcile(parent, nodes) {
+  nodes = nodes.filter(Boolean);
+  const keep = new Set(nodes);
+  for (const c of [...parent.childNodes]) if (!keep.has(c)) c.remove();
+  nodes.forEach((n, i) => {
+    const cur = parent.childNodes[i];
+    if (cur !== n) parent.insertBefore(n, cur || null);
+  });
+}
+
+/** Rebuilds a region and restores focus to the element with the same data-fkey. */
+export function preserveFocus(container, fn) {
+  const a = document.activeElement;
+  const key = a && container.contains(a) ? a.dataset.fkey : undefined;
+  fn();
+  if (key && !container.contains(document.activeElement)) {
+    const next = container.querySelector(`[data-fkey="${CSS.escape(key)}"]`);
+    if (next && !next.disabled) next.focus({ preventScroll: true });
+  }
+}
+
+export function setDrawer(el, open) {
+  el.classList.toggle('is-open', !!open);
+  el.inert = !open;
+}
+
+// ---------- buttons ----------
+
+const busyWidths = new Map();
+
+/**
+ * btn({label, icon, variant, size, block, iconOnly, title, disabled, busy, busyLabel, ext, fkey, onClick})
+ * variant: primary | secondary | tonal | ghost | danger | danger-ghost
+ */
+export function btn(o) {
+  const cls = ['btn'];
+  if (o.variant) cls.push('btn--' + o.variant);
+  if (o.size) cls.push('btn--' + o.size);
+  if (o.block) cls.push('btn--block');
+  if (o.iconOnly) cls.push('btn--icon');
+  if (o.busy) cls.push('is-busy');
+  if (o.cls) cls.push(o.cls);
+  const b = h('button', {
+    type: 'button', class: cls.join(' '), title: o.title, 'aria-label': o.iconOnly ? (o.ariaLabel || o.title) : o.ariaLabel,
+    disabled: !!(o.disabled || o.busy), 'aria-busy': o.busy ? 'true' : null, dataset: o.fkey ? { fkey: o.fkey } : null,
+    'aria-haspopup': o.haspopup, 'aria-expanded': o.haspopup ? 'false' : null,
+  });
+  if (o.busy) {
+    b.append(spinner(), o.busyLabel || o.label || '');
+    const w = o.fkey && busyWidths.get(o.fkey);
+    if (w) b.style.minWidth = w + 'px';
+  } else {
+    if (o.icon) b.append(icon(o.icon));
+    if (!o.iconOnly && o.label) b.append(o.label);
+    if (o.ext) b.append(icon('external', 'btn__ext'));
+  }
+  if (o.onClick) {
+    b.addEventListener('click', (e) => {
+      if (o.fkey) busyWidths.set(o.fkey, b.offsetWidth);
+      o.onClick(e, b);
+    });
+  }
+  return b;
+}
+
+/** Icon + busy label for a view.primaryActions entry. */
+export function actionIcon(a) {
+  switch (a.id) {
+    case 'pull_now': return a.label === '刷新' ? 'refresh' : 'sync';
+    case 'voluntary_return': return a.label === '重试归还' ? 'refresh' : 'return';
+    case 'restore_personal': return 'log-out';
+    case 'login': return 'log-in';
+    default: return null;
+  }
+}
+
+export function actionBusyLabel(a) {
+  switch (a.id) {
+    case 'voluntary_return': return '归还中…';
+    case 'restore_personal': return '退出中…';
+    default: return a.label + '中…';
+  }
+}
+
+// ---------- status pill (§5.4) ----------
+
+export function statusPill(view) {
+  const tone = (view && view.pillTone) || 'idle';
+  return h('span', { class: `pill pill--${tone}`, role: 'status' },
+    h('span', { class: 'pill__dot', 'aria-hidden': 'true' }),
+    (view && view.statusText) || '未登录');
+}
+
+// ---------- account rows (§5.2) ----------
+
+/**
+ * accountRow(item, {mode: 'popover'|'settings', switching, onClick, actions})
+ * actions: extra nodes for the settings variant (switch button, ⋯ menu).
+ */
+export function accountRow(item, o) {
+  const cloud = item.source === 'cloud';
+  const quietMeta = !cloud;
+  const sub = cloud ? item.subtitle : '';
+  const meta = cloud ? item.remaining : item.subtitle;
+  const cls = ['acct-row'];
+  if (item.isActive) cls.push('is-active');
+  if (o.switching) cls.push('is-switching');
+  if (o.disabled) cls.push('is-disabled');
+  if (sub) cls.push('has-sub');
+  const clickable = o.mode === 'popover' && !item.isActive;
+  if (clickable) cls.push('is-clickable');
+
+  const lead = h('span', { class: 'acct-row__lead', 'aria-hidden': 'true' },
+    o.switching ? spinner() : icon(cloud ? 'cloud' : 'laptop', 'icon--15'));
+  const text = h('span', { class: 'acct-row__text' },
+    h('span', { class: 'acct-row__title', title: item.title }, item.title),
+    sub ? h('span', { class: 'acct-row__sub', title: sub }, sub) : null);
+  const metaEl = meta ? h('span', { class: 'acct-row__meta num' + (quietMeta ? ' is-quiet' : '') }, meta) : null;
+  const check = h('span', { class: 'acct-row__check', 'aria-hidden': 'true' },
+    item.isActive ? icon('check-circle-solid', 'check-solid') : null);
+
+  const tag = o.mode === 'popover' ? 'button' : 'div';
+  const row = h(tag, {
+    class: cls.join(' '),
+    type: tag === 'button' ? 'button' : null,
+    role: tag === 'button' ? null : 'listitem',
+    'aria-current': item.isActive ? 'true' : null,
+    'aria-label': [item.title, sub, meta, item.isActive ? '当前使用' : ''].filter(Boolean).join('，'),
+    dataset: { fkey: 'row:' + item.id, rowId: item.id },
+  }, lead, text, metaEl);
+  if (o.actions && o.actions.length) row.append(h('span', { class: 'acct-row__act' }, o.actions));
+  row.append(check);
+  if (clickable && o.onClick) row.addEventListener('click', () => o.onClick(item, row));
+  return row;
+}
+
+export function groupHeader(label, trailing) {
+  return h('div', { class: 'group-h' }, h('span', null, label), trailing || null);
+}
+
+/** Swap chip (§5.3). state: available | pending. */
+export function swapChip(swap, { disabled, onClick, fkey } = {}) {
+  if (!swap || swap.state === 'hidden') return null;
+  const pending = swap.state === 'pending';
+  const b = h('button', {
+    type: 'button', class: 'chip' + (pending ? ' is-pending' : ''),
+    'aria-disabled': pending ? 'true' : null, disabled: !pending && !!disabled,
+    dataset: { fkey: fkey || 'swap-chip' },
+  }, icon(pending ? 'hourglass' : 'swap'), pending ? '审核中' : swap.label || '申请换号');
+  if (!pending && onClick) b.addEventListener('click', onClick);
+  return b;
+}
+
+// ---------- drawers (§5.5) ----------
+
+/** Persistent confirm drawer: {text, confirmLabel, onConfirm, onCancel}. */
+export function confirmDrawer(o) {
+  const textEl = h('div', { class: 'drawer__text' }, o.text || '');
+  const btns = h('div', { class: 'drawer__btns' });
+  const panel = h('div', { class: 'drawer__panel' }, textEl, btns);
+  const el = h('div', { class: 'drawer' + (o.gapless ? ' drawer--gapless' : '') }, h('div', { class: 'drawer__inner' }, panel));
+  el.inert = true;
+  const api = {
+    el,
+    busy: false,
+    render(p = {}) {
+      if (p.text != null) textEl.textContent = p.text;
+      const label = p.confirmLabel || o.confirmLabel;
+      reconcileButtons(btns, [
+        btn({ label: '取消', variant: 'ghost', size: 'sm', fkey: o.key + ':cancel', disabled: api.busy, onClick: () => o.onCancel() }),
+        btn({ label, variant: 'primary', size: 'sm', fkey: o.key + ':ok', busy: api.busy, busyLabel: o.busyLabel, onClick: () => o.onConfirm() }),
+      ]);
+    },
+  };
+  api.render();
+  return api;
+}
+
+function reconcileButtons(parent, nodes) {
+  preserveFocus(parent, () => fill(parent, nodes));
+}
+
+/** Swap request drawer with an optional reason field. */
+export function swapDrawer({ onSubmit, onCancel }) {
+  const input = h('input', {
+    class: 'input input--sm', type: 'text', placeholder: '原因（可选）', maxlength: '200',
+    autocomplete: 'off', spellcheck: 'false', autocapitalize: 'off', 'aria-label': '换号原因（可选）',
+  });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); onSubmit(input.value); }
+  });
+  const btns = h('div', { class: 'drawer__btns' });
+  const panel = h('div', { class: 'drawer__panel' }, input, btns);
+  const el = h('div', { class: 'drawer' }, h('div', { class: 'drawer__inner' }, panel));
+  el.inert = true;
+  const api = {
+    el, input, busy: false,
+    render() {
+      input.disabled = api.busy;
+      reconcileButtons(btns, [
+        btn({ label: '取消', variant: 'ghost', size: 'sm', fkey: 'swap:cancel', disabled: api.busy, onClick: () => onCancel() }),
+        btn({ label: '提交', variant: 'primary', size: 'sm', fkey: 'swap:ok', busy: api.busy, busyLabel: '提交中…', onClick: () => onSubmit(input.value) }),
+      ]);
+    },
+  };
+  api.render();
+  return api;
+}
+
+// ---------- notice queue (§5.5 system channel) ----------
+
+let noticeSeq = 0;
+
+export class NoticeQueue {
+  constructor(onChange) {
+    this.onChange = onChange;
+    this.local = [];
+    this.page = 0;
+    this.prevKeys = new Set();
+    this.shownPriority = Infinity;
+    this.doneSince = 0;
+  }
+
+  /** Priority 2: dismissible operation error. */
+  error(text) {
+    const id = 'err:' + ++noticeSeq;
+    this.local = this.local.filter((n) => !(n.priority === 2 && n.text === text));
+    this.local.push({ id, priority: 2, tone: 'danger', icon: 'alert-circle', text, dismissible: true });
+    this.onChange();
+  }
+
+  /** Priority 7: transient info / success that disappears after ttl. */
+  info(text, { tone = 'success', action, actionLabel, onAction, ttl } = {}) {
+    const id = 'info:' + ++noticeSeq;
+    const ic = tone === 'success' ? 'check-circle' : 'info';
+    this.local.push({ id, priority: 7, tone, icon: ic, text, actionLabel, onAction, localAction: action });
+    setTimeout(() => this.dismiss(id), ttl || (onAction ? 8000 : 4000));
+    this.onChange();
+  }
+
+  dismiss(id) {
+    const before = this.local.length;
+    this.local = this.local.filter((n) => n.id !== id);
+    if (this.local.length !== before) this.onChange();
+  }
+
+  clearTransient() {
+    this.local = this.local.filter((n) => n.priority !== 2);
+  }
+
+  /** Merged, priority-sorted queue for the current view. */
+  items(view, coreError) {
+    const list = [];
+    if (coreError) list.push({ id: 'core_error', priority: 3, tone: 'danger', icon: 'alert-circle', text: coreError });
+    for (const n of (view && view.notices) || []) {
+      if (n.stepper && n.stepper.done) {
+        if (!this.doneSince) {
+          this.doneSince = Date.now();
+          setTimeout(() => this.onChange(), 1600);
+        }
+        if (Date.now() - this.doneSince > 1500) continue;
+      }
+      list.push(n);
+    }
+    if (!list.some((n) => n.stepper && n.stepper.done)) this.doneSince = 0;
+    list.push(...this.local);
+    list.sort((a, b) => a.priority - b.priority);
+
+    // A newly arrived item that outranks the one on screen jumps back to page 1.
+    const keys = new Set(list.map((n) => n.id));
+    if (list.some((n) => !this.prevKeys.has(n.id) && n.priority < this.shownPriority)) this.page = 0;
+    this.prevKeys = keys;
+    if (this.page >= list.length) this.page = 0;
+    this.shownPriority = list.length ? list[this.page].priority : Infinity;
+    return list;
+  }
+
+  next() {
+    this.page += 1;
+    this.onChange();
+  }
+}
+
+function stepperEl(st) {
+  const nodes = h('div', { class: 'stepper__nodes', 'aria-hidden': 'true' });
+  const labels = h('div', { class: 'stepper__labels' });
+  st.steps.forEach((s, i) => {
+    if (i > 0) {
+      const prev = st.steps[i - 1].state;
+      let line = '';
+      if (s.state === 'failed') line = 'is-failed';
+      else if (prev === 'done' && s.state === 'active') line = 'is-flow';
+      else if (prev === 'done') line = 'is-done';
+      nodes.append(h('span', { class: 'stepper__line ' + line }));
+    }
+    const node = h('span', { class: 'stepper__node is-' + s.state });
+    if (s.state === 'done') node.append(icon('check'));
+    if (s.state === 'failed') node.append('!');
+    nodes.append(node);
+    labels.append(h('span', { class: 'stepper__label is-' + s.state }, s.label));
+  });
+  return h('div', { class: 'stepper', role: 'group', 'aria-label': st.title },
+    h('div', { class: 'stepper__title' }, st.title), nodes, labels);
+}
+
+/**
+ * Renders the visible notice of `list` into slot (a persistent .notice-slot).
+ * handlers: { action(notice), dismiss(notice), next() }
+ */
+export function renderNoticeSlot(slot, list, page, handlers) {
+  const inner = slot.firstElementChild;
+  const open = list.length > 0;
+  if (!open) {
+    slot.classList.remove('is-open');
+    slot.inert = true;
+    return;
+  }
+  slot.inert = false;
+  const n = list[Math.min(page, list.length - 1)];
+  const end = h('div', { class: 'notice__end' });
+  if (n.actionLabel) {
+    end.append(btn({ label: n.actionLabel, variant: 'ghost', size: 'sm', fkey: 'notice:act:' + n.id, onClick: () => handlers.action(n) }));
+  }
+  if (n.dismissible) {
+    end.append(btn({ icon: 'x', iconOnly: true, variant: 'ghost', size: 'sm', title: '关闭', cls: 'notice__x', fkey: 'notice:x', onClick: () => handlers.dismiss(n) }));
+  }
+  if (list.length > 1) {
+    end.append(h('span', { class: 'notice__pager' },
+      h('span', { 'aria-hidden': 'true' }, `${page + 1}/${list.length}`),
+      btn({ icon: 'chevron-right', iconOnly: true, variant: 'ghost', title: `下一条（${page + 1}/${list.length}）`, fkey: 'notice:next', onClick: () => handlers.next() })));
+  }
+  const tone = n.tone || 'info';
+  const body = n.stepper
+    ? stepperEl(n.stepper)
+    : h('div', { class: 'notice__body' }, n.text);
+  const el = h('div', {
+    class: `notice notice--${tone}` + (n.stepper ? ' notice--stepper' : ''),
+    role: tone === 'danger' || tone === 'warn' ? 'alert' : 'status',
+  }, n.stepper ? null : icon(n.icon || 'info', 'notice__icon'), body, end.childNodes.length ? end : null);
+  preserveFocus(inner, () => fill(inner, el));
+  if (!slot.classList.contains('is-open')) {
+    void slot.offsetHeight; // start the expand transition from 0fr
+    slot.classList.add('is-open');
+  }
+}
+
+export function noticeSlot() {
+  const slot = h('div', { class: 'notice-slot', 'aria-live': 'polite' }, h('div', { class: 'notice-slot__inner' }));
+  slot.inert = true;
+  return slot;
+}
+
+// ---------- update bar (§5.7) ----------
+
+export const UPDATING = new Set(['preparing', 'downloading', 'verifying', 'installing', 'relaunching']);
+
+export function updateVisible(u) {
+  return !!u && (u.available || UPDATING.has(u.phase) || (u.phase === 'failed' && !!u.latestVersion));
+}
+
+/** Fills a persistent .update-bar element. handlers: {apply(), details()} */
+export function renderUpdateBar(bar, u, handlers) {
+  if (!updateVisible(u)) {
+    bar.hidden = true;
+    bar.replaceChildren();
+    return;
+  }
+  bar.hidden = false;
+  const updating = UPDATING.has(u.phase);
+  const failed = u.phase === 'failed';
+  bar.classList.toggle('is-failed', failed);
+  const kids = [icon(failed ? 'alert-circle' : 'download')];
+  const text = h('div', { class: 'update-bar__text' });
+  if (updating) {
+    text.append(h('span', { class: 'num' }, u.stageText || '准备中…'));
+  } else if (failed) {
+    text.append('更新失败');
+    if (u.error) text.title = u.error;
+  } else {
+    text.append(u.title || '新版本');
+    if (u.sizeText) text.append(h('span', { class: 'update-bar__meta' }, ' · ' + u.sizeText));
+  }
+  kids.push(text);
+  if (!updating) {
+    const end = h('div', { class: 'update-bar__end' });
+    if (failed) end.append(btn({ label: '重试', variant: 'secondary', size: 'sm', fkey: 'upd:retry', onClick: handlers.apply }));
+    else if (u.canSelfUpdate) end.append(btn({ label: '更新', variant: 'primary', size: 'sm', fkey: 'upd:apply', onClick: handlers.apply }));
+    else end.append(btn({ label: '详情', variant: 'secondary', size: 'sm', fkey: 'upd:details', onClick: handlers.details }));
+    kids.push(end);
+  } else {
+    kids.push(progressLine(u));
+  }
+  preserveFocus(bar, () => fill(bar, kids));
+}
+
+export function progressLine(u) {
+  const p = h('div', { class: 'update-bar__progress', role: 'progressbar', 'aria-label': u.stageText || '更新进度' });
+  if (u.determinate) {
+    const pct = Math.max(0, Math.min(100, Number(u.percent) || 0));
+    p.style.setProperty('--p', pct + '%');
+    p.setAttribute('aria-valuenow', String(Math.round(pct)));
+    p.setAttribute('aria-valuemin', '0');
+    p.setAttribute('aria-valuemax', '100');
+  } else {
+    p.classList.add('is-indeterminate');
+  }
+  return p;
+}
+
+// ---------- toggle / segmented (§5.9, §5.10) ----------
+
+export function toggle({ checked, disabled, labelledby, fkey, onChange }) {
+  const t = h('button', {
+    type: 'button', class: 'toggle', role: 'switch', 'aria-checked': checked ? 'true' : 'false',
+    'aria-labelledby': labelledby, disabled: !!disabled, dataset: { fkey },
+  }, h('span', { class: 'toggle__thumb' }));
+  t.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const next = t.getAttribute('aria-checked') !== 'true';
+    t.setAttribute('aria-checked', next ? 'true' : 'false');
+    onChange(next, () => t.setAttribute('aria-checked', next ? 'false' : 'true'));
+  });
+  return t;
+}
+
+export function segmented({ value, options, label, onChange }) {
+  const idx = Math.max(0, options.findIndex((o) => o.value === value));
+  const seg = h('div', { class: 'seg', role: 'radiogroup', 'aria-label': label });
+  const thumb = h('span', { class: 'seg__thumb', 'aria-hidden': 'true' });
+  thumb.style.setProperty('--i', String(idx));
+  seg.append(thumb);
+  const btns = options.map((o, i) => {
+    const b = h('button', {
+      type: 'button', class: 'seg__opt', role: 'radio', 'aria-checked': i === idx ? 'true' : 'false',
+      tabIndex: i === idx ? 0 : -1, dataset: { fkey: 'seg:' + o.value },
+    }, o.label);
+    b.addEventListener('click', () => select(i));
+    return b;
+  });
+  function paint(i) {
+    thumb.style.setProperty('--i', String(i));
+    btns.forEach((b, j) => {
+      b.setAttribute('aria-checked', j === i ? 'true' : 'false');
+      b.tabIndex = j === i ? 0 : -1;
+    });
+  }
+  function select(i, focus) {
+    paint(i);
+    if (focus) btns[i].focus();
+    if (options[i].value !== seg.dataset.value) {
+      seg.dataset.value = options[i].value;
+      onChange(options[i].value);
+    }
+  }
+  /** Updates the selection without firing onChange. */
+  seg.setValue = (value) => {
+    const i = options.findIndex((o) => o.value === value);
+    if (i < 0 || seg.dataset.value === value) return;
+    seg.dataset.value = value;
+    paint(i);
+  };
+  seg.dataset.value = options[idx].value;
+  seg.addEventListener('keydown', (e) => {
+    const cur = btns.findIndex((b) => b.getAttribute('aria-checked') === 'true');
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') { e.preventDefault(); select((cur + 1) % btns.length, true); }
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { e.preventDefault(); select((cur + btns.length - 1) % btns.length, true); }
+  });
+  seg.append(...btns);
+  return seg;
+}
+
+// ---------- modal (§5.11, settings only) ----------
+
+let activeModal = null;
+export const modalOpen = () => !!activeModal;
+
+/** confirmDialog({title, body, confirmLabel, danger}) → Promise<boolean> */
+export function confirmDialog({ title, body, confirmLabel, danger }) {
+  if (activeModal) activeModal.close(false);
+  const prevFocus = document.activeElement;
+  return new Promise((resolve) => {
+    const titleId = 'modal-title-' + ++noticeSeq;
+    const cancel = btn({ label: '取消', variant: 'secondary', onClick: () => close(false) });
+    const ok = btn({ label: confirmLabel, variant: danger ? 'danger' : 'primary', onClick: () => close(true) });
+    const dialog = h('div', { class: 'modal', role: danger ? 'alertdialog' : 'dialog', 'aria-modal': 'true', 'aria-labelledby': titleId },
+      h('h2', { class: 'modal__title', id: titleId }, title),
+      h('p', { class: 'modal__body' }, body),
+      h('div', { class: 'modal__btns' }, cancel, ok));
+    const scrim = h('div', { class: 'scrim' }, dialog);
+    scrim.addEventListener('mousedown', (e) => { if (e.target === scrim) close(false); });
+    const focusables = [cancel, ok];
+    scrim.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(false); }
+      else if (e.key === 'Enter' && !danger && document.activeElement !== cancel) { e.preventDefault(); close(true); }
+      else if (e.key === 'Tab') {
+        e.preventDefault();
+        const i = focusables.indexOf(document.activeElement);
+        focusables[(i + (e.shiftKey ? focusables.length - 1 : 1) + focusables.length) % focusables.length].focus();
+      }
+    });
+    let done = false;
+    function close(result) {
+      if (done) return;
+      done = true;
+      activeModal = null;
+      scrim.classList.remove('is-open');
+      setTimeout(() => scrim.remove(), 140);
+      if (prevFocus && prevFocus.isConnected) prevFocus.focus({ preventScroll: true });
+      resolve(result);
+    }
+    activeModal = { close };
+    document.body.append(scrim);
+    void scrim.offsetHeight;
+    scrim.classList.add('is-open');
+    (danger ? cancel : ok).focus();
+  });
+}
+
+// ---------- overflow menu (§5.12) ----------
+
+let activeMenu = null;
+export const menuOpen = () => !!activeMenu;
+export function closeMenu() { if (activeMenu) activeMenu.close(true); }
+
+/** moreButton(items, {fkey, label}) — items: [{label, icon, danger, disabled, onSelect} | 'sep'] */
+export function moreButton(getItems, { fkey, label = '更多操作' } = {}) {
+  const b = btn({ icon: 'more', iconOnly: true, variant: 'ghost', size: 'sm', title: label, fkey, haspopup: 'menu' });
+  b.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (activeMenu && activeMenu.trigger === b) { closeMenu(); return; }
+    openMenu(b, getItems());
+  });
+  b.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); openMenu(b, getItems(), true); }
+  });
+  return b;
+}
+
+export function openMenu(trigger, items, focusFirst) {
+  closeMenu();
+  const menu = h('div', { class: 'menu', role: 'menu' });
+  const entries = [];
+  for (const it of items) {
+    if (it === 'sep') { menu.append(h('div', { class: 'menu__sep', role: 'separator' })); continue; }
+    const el = h('button', {
+      type: 'button', role: 'menuitem', class: 'menu__item' + (it.danger ? ' is-danger' : ''),
+      disabled: !!it.disabled, tabIndex: -1,
+    }, it.icon ? icon(it.icon) : null, it.label);
+    el.addEventListener('click', () => { close(true); it.onSelect(); });
+    el.addEventListener('mousemove', () => highlight(entries.indexOf(el)));
+    menu.append(el);
+    if (!it.disabled) entries.push(el);
+  }
+  document.body.append(menu);
+  const r = trigger.getBoundingClientRect();
+  const mh = menu.offsetHeight, mw = menu.offsetWidth;
+  let top = r.bottom + 4;
+  const up = top + mh > window.innerHeight - 4 && r.top - 4 - mh >= 4;
+  if (up) { top = r.top - 4 - mh; menu.classList.add('is-up'); }
+  menu.style.top = Math.max(4, top) + 'px';
+  menu.style.left = Math.max(4, Math.min(window.innerWidth - mw - 4, r.right - mw)) + 'px';
+  trigger.setAttribute('aria-expanded', 'true');
+  void menu.offsetHeight;
+  menu.classList.add('is-open');
+
+  let hl = -1;
+  function highlight(i) {
+    entries.forEach((e, j) => e.classList.toggle('is-hl', j === i));
+    hl = i;
+    if (entries[i]) entries[i].focus({ preventScroll: true });
+  }
+  function onKey(e) {
+    if (e.key === 'ArrowDown') { e.preventDefault(); highlight((hl + 1) % entries.length); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); highlight((hl - 1 + entries.length) % entries.length); }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(true); }
+    else if (e.key === 'Tab') { e.preventDefault(); close(true); }
+  }
+  function onDown(e) { if (!menu.contains(e.target) && e.target !== trigger && !trigger.contains(e.target)) close(false); }
+  function onBlur() { close(false); }
+  document.addEventListener('keydown', onKey, true);
+  document.addEventListener('mousedown', onDown, true);
+  window.addEventListener('blur', onBlur);
+  window.addEventListener('resize', onBlur);
+  function close(refocus) {
+    if (activeMenu !== api) return;
+    activeMenu = null;
+    document.removeEventListener('keydown', onKey, true);
+    document.removeEventListener('mousedown', onDown, true);
+    window.removeEventListener('blur', onBlur);
+    window.removeEventListener('resize', onBlur);
+    trigger.setAttribute('aria-expanded', 'false');
+    menu.classList.remove('is-open');
+    setTimeout(() => menu.remove(), 130);
+    if (refocus && trigger.isConnected) trigger.focus({ preventScroll: true });
+  }
+  const api = { trigger, close };
+  activeMenu = api;
+  if (focusFirst && entries.length) highlight(0);
+  else menu.focus?.();
+}
+
+// ---------- global native-feel guards (§2.2, §7.4) ----------
+
+export function installGuards({ onEscape, onCloseShortcut } = {}) {
+  document.addEventListener('contextmenu', (e) => {
+    if (!e.target.closest('input,textarea')) e.preventDefault();
+  });
+  document.addEventListener('keydown', (e) => {
+    const mod = e.metaKey || e.ctrlKey;
+    if (mod && ['=', '+', '-', '_', '0'].includes(e.key)) { e.preventDefault(); return; }
+    if (mod && ['r', 'R', 'p', 'P', 'f', 'F', 'g', 'G', 'u', 'U', 's', 'S', 'o', 'O', 'n', 'N'].includes(e.key)) { e.preventDefault(); return; }
+    if (e.key === 'F5' || (e.key === 'F7') || (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight'))) { e.preventDefault(); return; }
+    if (mod && (e.key === 'w' || e.key === 'W') && onCloseShortcut) { e.preventDefault(); onCloseShortcut(); return; }
+    if (e.key === 'Escape' && !e.defaultPrevented && onEscape && !modalOpen() && !menuOpen()) {
+      e.preventDefault();
+      onEscape();
+    }
+  });
+  document.addEventListener('wheel', (e) => { if (e.ctrlKey || e.metaKey) e.preventDefault(); }, { passive: false });
+  for (const t of ['gesturestart', 'gesturechange', 'gestureend']) document.addEventListener(t, (e) => e.preventDefault());
+  // Never let a dropped file or a link navigate the WebView away from the app.
+  document.addEventListener('dragover', (e) => e.preventDefault());
+  document.addEventListener('drop', (e) => e.preventDefault());
+  document.addEventListener('click', (e) => {
+    const a = e.target.closest && e.target.closest('a[href]');
+    if (a) e.preventDefault();
+  });
+  document.addEventListener('auxclick', (e) => e.preventDefault());
+}
+
+// ---------- session ----------
+
+/**
+ * Shared page state: snapshot, desktop state, update state, core error. `render`
+ * runs after every change. Returns the session object.
+ */
+export function createSession(render) {
+  const s = {
+    snap: null,
+    desktop: null,
+    update: null,
+    coreError: '',
+    get view() { return s.snap ? s.snap.view : null; },
+    async refresh() {
+      try {
+        const snap = await call('get_snapshot');
+        if (snap) { s.snap = snap; render(); }
+      } catch { /* the next core:push snapshot will catch up */ }
+    },
+    async refreshDesktop() {
+      try {
+        s.desktop = await call('get_desktop_state');
+        applyEnv(s.desktop);
+        if (s.desktop.update) s.update = s.desktop.update;
+        s.coreError = s.desktop.coreError || '';
+        render();
+      } catch { /* keep the previous state */ }
+    },
+    /** Applies a Core method result that is a full snapshot. */
+    take(res) {
+      if (res && typeof res === 'object' && res.view && 'connectionState' in res) {
+        s.snap = res;
+        render();
+      }
+    },
+  };
+  on('core:push', (msg) => {
+    if (!msg) return;
+    switch (msg.event) {
+      case 'snapshot': s.snap = msg.data; s.coreError = ''; render(); break;
+      case 'update_state': s.update = msg.data; render(); break;
+      case 'core_error': s.coreError = (msg.data && msg.data.message) || '本地服务启动失败'; render(); break;
+      default: break;
+    }
+  });
+  on('ui:env', (env) => applyEnv(env));
+  return s;
+}

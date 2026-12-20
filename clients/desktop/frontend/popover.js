@@ -1,0 +1,360 @@
+// popover.js — tray popover (docs/desktop-ui-design.md §6.1).
+import {
+  h, fill, brand, btn, call, on, reconcile, setDrawer, preserveFocus, spinner,
+  statusPill, accountRow, groupHeader, swapChip, confirmDrawer, swapDrawer,
+  NoticeQueue, noticeSlot, renderNoticeSlot, renderUpdateBar,
+  actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
+} from './ui.js';
+
+const MAX_HEIGHT = 560;
+const WIDTH = 336;
+
+const S = {
+  busy: null,   // primary action id, 'switch:<rowId>', 'swap', 'return'
+  drawer: null, // null | 'return' | 'swap' | {type: 'switch', item}
+};
+
+const session = createSession(render);
+const notices = new NoticeQueue(render);
+
+const pop = document.querySelector('.popover');
+const head = document.getElementById('head');
+const card = document.getElementById('card');
+const actions = document.getElementById('actions');
+const updateBar = document.getElementById('update');
+const foot = document.getElementById('foot');
+
+const slot = noticeSlot();
+document.getElementById('notices').replaceWith(slot);
+
+const returnDrawer = confirmDrawer({
+  key: 'ret', gapless: true, text: '将上传最新凭据并恢复原登录。', confirmLabel: '确认归还', busyLabel: '归还中…',
+  onConfirm: doReturn, onCancel: closeDrawers,
+});
+document.getElementById('return-drawer').replaceWith(returnDrawer.el);
+
+const switchDrawer = confirmDrawer({
+  key: 'sw', text: '将先归还当前账号，再切换到目标账号。', confirmLabel: '归还并切换', busyLabel: '切换中…',
+  onConfirm: () => S.drawer && S.drawer.item && doSwitch(S.drawer.item), onCancel: closeDrawers,
+});
+const swap = swapDrawer({ onSubmit: doSwap, onCancel: closeDrawers });
+
+const cloudList = h('div', { class: 'acct-list', role: 'list', 'aria-label': '云端' });
+const localList = h('div', { class: 'acct-list', role: 'list', 'aria-label': '本机' });
+const loading = h('div', { class: 'pop-loading', 'aria-label': '正在加载' }, spinner());
+
+// ---------- rendering ----------
+
+function render() {
+  const snap = session.snap;
+  const v = session.view;
+  renderHead(v);
+  const list = notices.items(v, session.coreError);
+  renderNoticeSlot(slot, list, notices.page, noticeHandlers);
+  renderCard(snap, v);
+  renderActions(snap, v);
+  renderUpdateBar(updateBar, session.update, {
+    apply: () => call('apply_update_now').catch((e) => notices.error(e.message)),
+    details: () => call('open_window', { window: 'settings', tab: 'general', section: 'update' }).catch(() => {}),
+  });
+  renderFoot(snap);
+  returnDrawer.render();
+  switchDrawer.render();
+  swap.render();
+}
+
+function renderHead(v) {
+  const title = v ? v.headerTitle : 'Oliver ACCTS';
+  const sub = v ? v.headerSubtitle : '';
+  const pillView = v || { statusText: '连接中', pillTone: 'busy' };
+  fill(head,
+    brand(24),
+    h('div', { class: 'pop-head__text' },
+      h('div', { class: 'pop-head__title', title }, title),
+      sub ? h('div', { class: 'pop-head__sub', title: sub }, sub) : null),
+    statusPill(pillView),
+  );
+}
+
+function rowsFor(items, v, listEl) {
+  const locked = !!S.busy || v.isReturnInFlight;
+  listEl.classList.toggle('is-locked', locked);
+  const nodes = [];
+  for (const item of items) {
+    nodes.push(accountRow(item, {
+      mode: 'popover',
+      switching: S.busy === 'switch:' + item.id,
+      onClick: onRowClick,
+    }));
+    if (S.drawer && S.drawer.type === 'switch' && S.drawer.item.id === item.id) nodes.push(switchDrawer.el);
+  }
+  preserveFocus(listEl, () => reconcile(listEl, nodes));
+  return listEl;
+}
+
+function renderCard(snap, v) {
+  if (!snap || !v) {
+    reconcile(card, [loading]);
+    return;
+  }
+  const items = v.switcherItems || [];
+  const cloud = items.filter((i) => i.source === 'cloud');
+  const local = items.filter((i) => i.source !== 'cloud');
+  const nodes = [];
+  if (!snap.enrolled) {
+    nodes.push(h('div', { class: 'empty-state' },
+      brand(40),
+      h('div', { class: 'empty-state__title' }, '登录后即可使用云端账号'),
+      local.length ? h('div', { class: 'empty-state__sub' }, '本机账号仍可在下方切换') : null));
+  } else {
+    const chip = swapChip(v.swapControl, {
+      disabled: !!S.busy || v.isReturnInFlight,
+      onClick: () => toggleDrawer('swap'),
+    });
+    if (cloud.length || chip) nodes.push(groupHeader('云端', chip));
+    if (chip) nodes.push(swap.el);
+    if (cloud.length) nodes.push(rowsFor(cloud, v, cloudList));
+    else nodes.push(h('div', { class: 'list-empty' }, '暂无可用账号'));
+  }
+  if (local.length) {
+    const hdr = groupHeader('本机');
+    if (nodes.length) hdr.classList.add('group-h--second');
+    nodes.push(hdr, rowsFor(local, v, localList));
+  }
+  // A drawer whose anchor vanished closes itself.
+  if (S.drawer === 'swap' && !(snap.enrolled && v.swapControl && v.swapControl.state === 'available')) closeDrawers(true);
+  if (S.drawer && S.drawer.type === 'switch' && !items.some((i) => i.id === S.drawer.item.id && !i.isActive)) closeDrawers(true);
+  preserveFocus(card, () => reconcile(card, nodes));
+}
+
+function renderActions(snap, v) {
+  const acts = (v && v.primaryActions) || [];
+  const nodes = acts.map((a) => btn({
+    label: a.label,
+    icon: actionIcon(a),
+    variant: a.prominent ? 'primary' : 'secondary',
+    disabled: a.disabled || !snap || (!!S.busy && S.busy !== a.id),
+    busy: S.busy === a.id || (a.id === 'voluntary_return' && S.busy === 'return'),
+    busyLabel: actionBusyLabel(a),
+    fkey: 'act:' + a.id,
+    onClick: () => runAction(a),
+  }));
+  preserveFocus(actions, () => fill(actions, ...nodes));
+  if (S.drawer === 'return' && !acts.some((a) => a.id === 'voluntary_return' && a.confirm)) closeDrawers(true);
+}
+
+function renderFoot(snap) {
+  const portal = snap && snap.config && snap.config.portalUrl;
+  preserveFocus(foot, () => fill(foot,
+    btn({ label: '设置', icon: 'settings', variant: 'ghost', size: 'sm', fkey: 'foot:settings',
+      onClick: () => call('open_window', { window: 'settings' }).catch((e) => notices.error(e.message)) }),
+    portal ? btn({ label: '门户', ext: true, variant: 'ghost', size: 'sm', fkey: 'foot:portal',
+      onClick: () => call('open_external', { url: portal }).catch((e) => notices.error(e.message)) }) : null,
+    btn({ icon: 'power', iconOnly: true, variant: 'ghost', size: 'sm', title: '退出 Oliver ACCTS', cls: 'pop-foot__quit', fkey: 'foot:quit',
+      onClick: () => call('quit_app').catch(() => {}) }),
+  ));
+}
+
+// ---------- drawers ----------
+
+function drawerEl(d) {
+  if (d === 'return') return returnDrawer;
+  if (d === 'swap') return swap;
+  if (d && d.type === 'switch') return switchDrawer;
+  return null;
+}
+
+function openDrawer(d) {
+  closeDrawers(true);
+  S.drawer = d;
+  render();
+  const api = drawerEl(d);
+  requestAnimationFrame(() => {
+    setDrawer(api.el, true);
+    if (d === 'swap') {
+      card.scrollTo({ top: 0, behavior: 'smooth' });
+      api.input.focus({ preventScroll: true });
+    } else {
+      const ok = api.el.querySelector('.btn--primary');
+      if (ok) ok.focus({ preventScroll: true });
+    }
+    api.el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  });
+}
+
+function toggleDrawer(d) {
+  if (S.drawer === d) closeDrawers();
+  else openDrawer(d);
+}
+
+function closeDrawers(silent) {
+  const had = S.drawer;
+  for (const api of [returnDrawer, switchDrawer, swap]) {
+    setDrawer(api.el, false);
+    api.busy = false;
+  }
+  S.drawer = null;
+  if (had && !silent) render();
+}
+
+// ---------- operations ----------
+
+async function op(key, fn) {
+  S.busy = key;
+  render();
+  try {
+    const res = await fn();
+    session.take(res);
+    return true;
+  } catch (e) {
+    notices.error(e.message);
+    return false;
+  } finally {
+    S.busy = null;
+    render();
+  }
+}
+
+function runAction(a) {
+  if (a.id === 'login') {
+    call('open_window', { window: 'login' }).catch((e) => notices.error(e.message));
+    return;
+  }
+  if (a.id === 'voluntary_return' && a.confirm) {
+    toggleDrawer('return');
+    return;
+  }
+  op(a.id, () => call(a.id));
+}
+
+async function doReturn() {
+  returnDrawer.busy = true;
+  const ok = await op('return', () => call('voluntary_return'));
+  returnDrawer.busy = false;
+  if (ok) closeDrawers();
+  else render();
+}
+
+function onRowClick(item) {
+  const v = session.view;
+  if (!v || S.busy || v.isReturnInFlight || item.isActive) return;
+  if (v.hasActiveLease) {
+    if (S.drawer && S.drawer.type === 'switch' && S.drawer.item.id === item.id) closeDrawers();
+    else openDrawer({ type: 'switch', item });
+    return;
+  }
+  doSwitch(item);
+}
+
+async function doSwitch(item) {
+  switchDrawer.busy = true;
+  const ok = await op('switch:' + item.id, () => call('switch_account', { source: item.source, id: item.targetId }));
+  switchDrawer.busy = false;
+  if (ok) closeDrawers();
+  else render();
+}
+
+async function doSwap(reason) {
+  swap.busy = true;
+  swap.render();
+  const ok = await op('swap', () => call('request_swap', { reason: reason.trim() }));
+  swap.busy = false;
+  if (ok) {
+    swap.input.value = '';
+    closeDrawers();
+    notices.info('已提交换号申请');
+  } else {
+    render();
+  }
+}
+
+const noticeHandlers = {
+  action(n) {
+    if (n.onAction) return n.onAction();
+    if (n.action === 'request_swap') return openDrawer('swap');
+    if (n.action) {
+      call(n.action).then((res) => session.take(res)).catch((e) => notices.error(e.message));
+    }
+  },
+  dismiss(n) { notices.dismiss(n.id); },
+  next() { notices.next(); },
+};
+
+// ---------- window size handshake (§7.2) ----------
+
+let ready = false;
+let lastHeight = 0;
+let raf = 0;
+
+function measure() {
+  return Math.min(MAX_HEIGHT, Math.ceil(pop.getBoundingClientRect().height));
+}
+
+new ResizeObserver(() => {
+  if (!ready || raf) return;
+  raf = requestAnimationFrame(() => {
+    raf = 0;
+    const height = measure();
+    if (height !== lastHeight) {
+      lastHeight = height;
+      call('resize_popover', { height }).catch(() => {});
+    }
+  });
+}).observe(pop);
+
+function sendReady() {
+  lastHeight = measure();
+  ready = true;
+  call('ui_ready', { window: 'popover', width: WIDTH, height: lastHeight }).catch(() => {});
+  finishBoot();
+}
+
+// ---------- keyboard ----------
+
+function onEscape() {
+  if (S.drawer) {
+    closeDrawers();
+    return;
+  }
+  call('close_window', { window: 'popover' }).catch(() => {});
+}
+
+card.addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+  const rows = [...card.querySelectorAll('button.acct-row')];
+  if (!rows.length) return;
+  e.preventDefault();
+  const i = rows.indexOf(document.activeElement);
+  const next = e.key === 'ArrowDown' ? (i + 1) % rows.length : (i <= 0 ? rows.length - 1 : i - 1);
+  rows[next].focus();
+});
+
+document.addEventListener('keydown', (e) => {
+  if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && document.activeElement === document.body) {
+    const first = card.querySelector('button.acct-row');
+    if (first) { e.preventDefault(); first.focus(); }
+  }
+});
+
+// ---------- lifecycle ----------
+
+installGuards({ onEscape });
+
+on('ui:shown', () => {
+  session.refresh();
+});
+on('ui:hidden', () => {
+  closeMenu();
+  closeDrawers();
+  notices.clearTransient();
+  if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+  render();
+});
+
+(async () => {
+  await session.refreshDesktop();
+  await session.refresh();
+  render();
+  sendReady();
+})();
+

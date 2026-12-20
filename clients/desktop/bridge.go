@@ -1,0 +1,465 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"strings"
+	"sync"
+	"unicode"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
+)
+
+// coreCaller is the part of *agent.Core the bridge needs; tests substitute a fake.
+type coreCaller interface {
+	Call(ctx context.Context, method string, params json.RawMessage) (any, error)
+}
+
+// shellHost is implemented by the Wails shell (app.go) and by fakes in tests. Every
+// method may be called from any goroutine.
+type shellHost interface {
+	desktopState() desktopState
+	uiReady(window string, width, height int)
+	resizePopover(height int)
+	openWindow(window, tab, section string) error
+	closeWindow(window string) error
+	openURL(rawURL string) error
+	// pickDirectory returns "" when the user cancels.
+	pickDirectory() (string, error)
+	// saveFile asks for a destination and writes data; "" means cancelled.
+	saveFile(defaultName string, data []byte) (string, error)
+	revealPath(path string) error
+	launchAtLogin() (enabled, supported bool, err error)
+	setLaunchAtLogin(enabled bool) error
+	applyTheme(theme string)
+	quit()
+}
+
+// desktopState is returned by get_desktop_state.
+type desktopState struct {
+	Runtime                runtimeInfo       `json:"runtime"`
+	LaunchAtLogin          bool              `json:"launchAtLogin"`
+	LaunchAtLoginSupported bool              `json:"launchAtLoginSupported"`
+	Theme                  string            `json:"theme"`
+	Backdrop               string            `json:"backdrop"`
+	Backdrops              map[string]string `json:"backdrops"`
+	Platform               string            `json:"platform"`
+	Update                 updateState       `json:"update"`
+	CoreError              string            `json:"coreError,omitempty"`
+}
+
+// Window names shared with the frontend's data-window attribute.
+const (
+	windowPopover  = "popover"
+	windowSettings = "settings"
+	windowLogin    = "login"
+)
+
+// Popover height bounds (docs §6.1: content-driven, max 560).
+const (
+	minPopoverHeight = 220
+	maxPopoverHeight = 560
+)
+
+const diagnosticsFileName = "oliver-accts-diagnostics.json"
+
+// shellMethods are the desktop-shell operations the WebView may invoke in addition
+// to agent.CoreMethods. Anything not listed here or in agent.CoreMethods is rejected
+// before it reaches any code path.
+var shellMethods = map[string]bool{
+	"get_desktop_state":       true,
+	"ui_ready":                true,
+	"resize_popover":          true,
+	"open_window":             true,
+	"close_window":            true,
+	"open_external":           true,
+	"pick_codex_home":         true,
+	"export_diagnostics_file": true,
+	"reveal_export":           true,
+	"get_launch_at_login":     true,
+	"set_launch_at_login":     true,
+	"set_appearance":          true,
+	"check_update_now":        true,
+	"apply_update_now":        true,
+	"quit_app":                true,
+}
+
+// isBridgeMethod reports whether the WebView may call method.
+func isBridgeMethod(method string) bool {
+	return shellMethods[method] || agent.IsAllowedCoreMethod(method)
+}
+
+// Bridge is the single Wails-bound service ("main.Bridge.Call"). It is the only
+// entry point from JavaScript into Go: a strict method whitelist in front of the
+// in-process agent.Core plus a handful of desktop-shell operations. It never returns
+// credentials: Core results are the sanitized snapshot/view and Core errors are
+// already passed through oauth.SanitizeError.
+type Bridge struct {
+	core    coreCaller
+	host    shellHost
+	updates *updateController
+	runtime runtimeInfo
+
+	mu         sync.Mutex
+	lastExport string
+}
+
+func newBridge(core coreCaller, host shellHost, updates *updateController, rt runtimeInfo) *Bridge {
+	return &Bridge{core: core, host: host, updates: updates, runtime: rt}
+}
+
+// Call is invoked from JavaScript as Call.ByName("main.Bridge.Call", method, params).
+func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage) (any, error) {
+	if !isBridgeMethod(method) {
+		return nil, fmt.Errorf("未知操作: %q", truncateForError(method))
+	}
+	params = normalizeParams(params)
+	if shellMethods[method] {
+		return b.callShell(ctx, method, params)
+	}
+	return b.callCore(ctx, method, params)
+}
+
+func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMessage) (any, error) {
+	switch method {
+	case "check_update":
+		res, err := b.updates.checkRaw(ctx, params, true)
+		if err != nil {
+			return nil, err
+		}
+		return res, nil
+	case "apply_update":
+		res, err := b.updates.apply(ctx, params)
+		if err != nil {
+			return nil, err
+		}
+		return res, nil
+	}
+	res, err := b.core.Call(ctx, method, params)
+	if err != nil {
+		if method == "login" {
+			return nil, errors.New(agent.LoginErrorText(err.Error()))
+		}
+		return nil, err
+	}
+	if method == "update_preferences" {
+		if snap, ok := res.(agent.LocalSnapshot); ok && hasKey(params, "theme") {
+			b.host.applyTheme(normalizeTheme(snap.Config.Theme))
+		}
+	}
+	return res, nil
+}
+
+func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMessage) (any, error) {
+	switch method {
+	case "get_desktop_state":
+		return b.host.desktopState(), nil
+
+	case "ui_ready":
+		var p struct {
+			Window string `json:"window"`
+			Width  int    `json:"width"`
+			Height int    `json:"height"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if !validWindow(p.Window) {
+			return nil, errors.New("未知窗口")
+		}
+		b.host.uiReady(p.Window, max(0, p.Width), max(0, p.Height))
+		return map[string]bool{"ok": true}, nil
+
+	case "resize_popover":
+		var p struct {
+			Height int `json:"height"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		h := clampPopoverHeight(p.Height)
+		b.host.resizePopover(h)
+		return map[string]int{"height": h}, nil
+
+	case "open_window":
+		var p struct {
+			Window  string `json:"window"`
+			Tab     string `json:"tab"`
+			Section string `json:"section"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if !validWindow(p.Window) {
+			return nil, errors.New("未知窗口")
+		}
+		switch p.Tab {
+		case "", "accounts", "env", "general":
+		default:
+			return nil, errors.New("未知页面")
+		}
+		switch p.Section {
+		case "", "update":
+		default:
+			return nil, errors.New("未知分区")
+		}
+		return map[string]bool{"ok": true}, b.host.openWindow(p.Window, p.Tab, p.Section)
+
+	case "close_window":
+		var p struct {
+			Window string `json:"window"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if !validWindow(p.Window) {
+			return nil, errors.New("未知窗口")
+		}
+		return map[string]bool{"ok": true}, b.host.closeWindow(p.Window)
+
+	case "open_external":
+		var p struct {
+			URL string `json:"url"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		u, err := validateExternalURL(p.URL)
+		if err != nil {
+			return nil, err
+		}
+		if err := b.host.openURL(u); err != nil {
+			return nil, errors.New("无法打开浏览器")
+		}
+		return map[string]bool{"ok": true}, nil
+
+	case "pick_codex_home":
+		path, err := b.host.pickDirectory()
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"path": path, "cancelled": path == ""}, nil
+
+	case "export_diagnostics_file":
+		res, err := b.core.Call(ctx, "export_diagnostics", json.RawMessage(`{}`))
+		if err != nil {
+			return nil, err
+		}
+		data, err := json.MarshalIndent(res, "", "  ")
+		if err != nil {
+			return nil, errors.New("生成诊断信息失败")
+		}
+		data = append(data, '\n')
+		path, err := b.host.saveFile(diagnosticsFileName, data)
+		if err != nil {
+			return nil, err
+		}
+		if path == "" {
+			return map[string]any{"saved": false, "cancelled": true, "path": ""}, nil
+		}
+		b.mu.Lock()
+		b.lastExport = path
+		b.mu.Unlock()
+		return map[string]any{"saved": true, "cancelled": false, "path": path}, nil
+
+	case "reveal_export":
+		b.mu.Lock()
+		path := b.lastExport
+		b.mu.Unlock()
+		if path == "" {
+			return nil, errors.New("还没有导出过诊断文件")
+		}
+		return map[string]bool{"ok": true}, b.host.revealPath(path)
+
+	case "get_launch_at_login":
+		enabled, supported, err := b.host.launchAtLogin()
+		if err != nil {
+			return nil, err
+		}
+		return map[string]bool{"enabled": enabled, "supported": supported}, nil
+
+	case "set_launch_at_login":
+		var p struct {
+			Enabled *bool `json:"enabled"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if p.Enabled == nil {
+			return nil, errors.New("参数格式无效")
+		}
+		if err := b.host.setLaunchAtLogin(*p.Enabled); err != nil {
+			return nil, err
+		}
+		enabled, supported, err := b.host.launchAtLogin()
+		if err != nil {
+			return nil, err
+		}
+		return map[string]bool{"enabled": enabled, "supported": supported}, nil
+
+	case "set_appearance":
+		var p struct {
+			Mode string `json:"mode"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		mode := strings.ToLower(strings.TrimSpace(p.Mode))
+		switch mode {
+		case "system", "light", "dark":
+		default:
+			return nil, errors.New("不支持的外观主题")
+		}
+		raw, _ := json.Marshal(map[string]string{"theme": mode})
+		res, err := b.core.Call(ctx, "update_preferences", raw)
+		if err != nil {
+			return nil, err
+		}
+		b.host.applyTheme(mode)
+		return res, nil
+
+	case "check_update_now":
+		st, err := b.updates.check(ctx, true)
+		if err != nil {
+			return nil, err
+		}
+		return st, nil
+
+	case "apply_update_now":
+		if _, err := b.updates.apply(ctx, nil); err != nil {
+			return nil, err
+		}
+		return b.updates.state(), nil
+
+	case "quit_app":
+		b.host.quit()
+		return map[string]bool{"quitting": true}, nil
+	}
+	return nil, fmt.Errorf("未知操作: %q", truncateForError(method))
+}
+
+func validWindow(name string) bool {
+	return name == windowPopover || name == windowSettings || name == windowLogin
+}
+
+func clampPopoverHeight(h int) int {
+	return min(maxPopoverHeight, max(minPopoverHeight, h))
+}
+
+// normalizeTheme maps the persisted preference to system | light | dark.
+func normalizeTheme(t string) string {
+	switch t = strings.ToLower(strings.TrimSpace(t)); t {
+	case "light", "dark":
+		return t
+	default:
+		return "system"
+	}
+}
+
+// normalizeParams turns a missing or null payload into an empty object so every
+// Core method sees well-formed JSON.
+func normalizeParams(p json.RawMessage) json.RawMessage {
+	t := bytes.TrimSpace(p)
+	if len(t) == 0 || bytes.Equal(t, []byte("null")) {
+		return json.RawMessage(`{}`)
+	}
+	return p
+}
+
+func decodeParams(p json.RawMessage, v any) error {
+	if err := json.Unmarshal(p, v); err != nil {
+		return errors.New("参数格式无效")
+	}
+	return nil
+}
+
+func hasKey(p json.RawMessage, key string) bool {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(p, &m) != nil {
+		return false
+	}
+	_, ok := m[key]
+	return ok
+}
+
+// withRuntimeParams fills appPath, currentVersion, currentBuild and hostPid for
+// check_update / apply_update unless the caller provided them.
+func withRuntimeParams(p json.RawMessage, rt runtimeInfo) (json.RawMessage, error) {
+	m := map[string]any{}
+	if t := bytes.TrimSpace(p); len(t) > 0 && !bytes.Equal(t, []byte("null")) {
+		if err := json.Unmarshal(t, &m); err != nil {
+			return nil, errors.New("参数格式无效")
+		}
+	}
+	setDefault := func(k string, v any) {
+		if cur, ok := m[k]; !ok || cur == nil || cur == "" {
+			m[k] = v
+		}
+	}
+	setDefault("appPath", rt.AppPath)
+	setDefault("currentVersion", rt.Version)
+	setDefault("currentBuild", rt.Build)
+	setDefault("hostPid", rt.PID)
+	return json.Marshal(m)
+}
+
+// validateExternalURL only lets https:// links (or http:// on loopback, for local
+// development servers) reach the system browser. file:, javascript:, data:, custom
+// schemes, credentials in the URL and control characters are rejected.
+func validateExternalURL(raw string) (string, error) {
+	invalid := errors.New("链接地址无效")
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > 2048 {
+		return "", invalid
+	}
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return "", invalid
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Opaque != "" || u.User != nil || u.Host == "" {
+		return "", invalid
+	}
+	host := u.Hostname()
+	if host == "" {
+		return "", invalid
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+	case "http":
+		if !isLoopbackHost(host) {
+			return "", invalid
+		}
+	default:
+		return "", invalid
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	return u.String(), nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func truncateForError(s string) string {
+	r := []rune(s)
+	if len(r) > 40 {
+		r = append(r[:40], '…')
+	}
+	return strings.Map(func(c rune) rune {
+		if unicode.IsControl(c) {
+			return -1
+		}
+		return c
+	}, string(r))
+}

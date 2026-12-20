@@ -1,3 +1,202 @@
+/* ===== Graphite Tonal v1 — shared tokens (web + desktop) ===== */
+
+/* ---------- 1. 与主题无关 ---------- */
+:root {
+  /* 字体 */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+               "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, "Cascadia Mono", Menlo, Consolas, monospace;
+
+  --fw-regular: 400;
+  --fw-medium: 500;
+  --fw-semibold: 600;          /* 全局最高字重，中文同样不超过 600 */
+
+  --fs-display: 20px;  --lh-display: 28px;   /* 登录标题、设置页标题 */
+  --fs-title:   15px;  --lh-title:   22px;   /* 对话框标题 */
+  --fs-body:    13px;  --lh-body:    20px;   /* 正文、列表行 */
+  --fs-label:   12px;  --lh-label:   16px;   /* 按钮、胶囊、表单标签、分区标题 */
+  --fs-caption: 11px;  --lh-caption: 14px;   /* 元信息；全局最小字号，禁止使用 10px */
+
+  /* 间距：4 的倍数 */
+  --sp-1: 4px;  --sp-2: 8px;  --sp-3: 12px; --sp-4: 16px;
+  --sp-5: 20px; --sp-6: 24px; --sp-7: 32px;
+
+  /* 圆角：同心规则为 卡片 14 = 行 10 + 内边距 4 */
+  --r-xs: 6px;     /* 小标签 */
+  --r-sm: 10px;    /* 按钮、输入框、行、提示条、抽屉、菜单项 */
+  --r-md: 14px;    /* 卡片、菜单 */
+  --r-lg: 18px;    /* 对话框 */
+  --r-pill: 999px; /* 状态胶囊、换号胶囊、分段控件、开关、导航胶囊 */
+  --r-window: 12px;/* 自绘的弹窗外壳（macOS） */
+
+  /* 控件尺寸 */
+  --h-sm: 28px;    /* 设置窗里的按钮、抽屉里的按钮、更新条按钮 */
+  --h-md: 36px;    /* 弹窗操作区、对话框按钮 */
+  --h-lg: 40px;    /* 登录窗输入框和按钮 */
+  --h-row: 44px;   /* 账号行、设置行 */
+  --h-row-2: 52px; /* 两行文字的设置行（凭据目录、组件） */
+
+  /* 动效 */
+  --ease-standard: cubic-bezier(.2, 0, 0, 1);
+  --ease-decel:    cubic-bezier(.05, .7, .1, 1);
+  --ease-exit:     cubic-bezier(.3, 0, 1, 1);
+  --dur-1: 120ms;  /* 悬停、颜色变化 */
+  --dur-2: 180ms;  /* 选中态、导航胶囊和开关的滑动、对话框进场 */
+  --dur-3: 220ms;  /* 抽屉和提示区的展开、收起 */
+
+  --scrim: rgba(0, 0, 0, .30);
+}
+
+/* ---------- 2. 浅色（默认） ---------- */
+:root, [data-theme="light"] {
+  color-scheme: light;
+
+  --canvas:        #F4F6F9;
+  --surface-1:     #FFFFFF;   /* 卡片 */
+  --surface-2:     #ECEFF4;   /* 输入框、悬停行、中性胶囊、抽屉 */
+  --surface-3:     #E2E6EE;   /* 按下、未选中的头像圆在悬停时 */
+  --surface-float: #FFFFFF;   /* 菜单、对话框 */
+  --seg-thumb:     #FFFFFF;   /* 分段控件的滑块 */
+  --rail-solid:    #ECEFF4;   /* 不透明模式下的导航栏底色 */
+  --toggle-off:    #CDD3DD;
+
+  --ink-1: #11141A;           /* 在 canvas 上 17.0 */
+  --ink-2: #4B5565;           /* 在 surface-3 上 6.02 */
+  --ink-3: #656D7B;           /* 在 canvas 上 4.82，在 surface-2 上 4.52 */
+
+  --hairline:    rgba(15, 23, 42, .06);
+  --state-hover: rgba(15, 23, 42, .05);   /* 只用于幽灵按钮和导航项 */
+  --state-press: rgba(15, 23, 42, .09);
+
+  --accent:        #2563EB;   /* 填充色；白字在其上 5.17 */
+  --accent-hover:  #1D4ED8;   /* 白字 6.70 */
+  --accent-press:  #1E40AF;   /* 白字 8.72 */
+  --on-accent:     #FFFFFF;
+  --accent-ink:    #1D4ED8;   /* 文字、图标、勾、焦点环 */
+  --accent-container:    #E8EFFE;
+  --on-accent-container: #1D4ED8;   /* 5.81 */
+  --leading-active:      #FFFFFF;   /* 选中行里的头像圆 */
+
+  --success: #059669;  --success-ink: #047857;  --success-container: rgba(5, 150, 105, .10);
+  --warn:    #B45309;  --warn-ink:    #92400E;  --warn-container:    rgba(180, 83, 9, .10);
+  --danger:  #DC2626;  --danger-ink:  #B91C1C;  --danger-container:  rgba(220, 38, 38, .10);
+  --danger-fill: #DC2626;  --danger-fill-hover: #B91C1C;   /* 白字 4.83 / 6.47 */
+
+  --ring-card: 0 0 0 1px rgba(15, 23, 42, .05), 0 1px 2px rgba(15, 23, 42, .04);
+  --shadow-1:  0 1px 2px rgba(15, 23, 42, .05);
+  --shadow-2:  0 8px 24px -8px rgba(15, 23, 42, .18), 0 0 0 1px rgba(15, 23, 42, .06);
+  --thumb-shadow: 0 1px 2px rgba(15, 23, 42, .20), 0 0 0 .5px rgba(15, 23, 42, .06);
+
+  --glow: rgba(37, 99, 235, .10);   /* 登录窗顶部的径向光晕 */
+
+  --brand-tile: #18181B;  --brand-ring: #FFFFFF;  --brand-dot: #3B82F6;
+}
+
+/* ---------- 3. 深色：显式指定 ---------- */
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --canvas:        #111318;
+  --surface-1:     #191C24;
+  --surface-2:     #20242E;
+  --surface-3:     #292E3A;
+  --surface-float: #232733;
+  --seg-thumb:     #353B48;
+  --rail-solid:    #15171D;
+  --toggle-off:    #3A4150;
+
+  --ink-1: #EEF1F6;           /* 在 card 上 15.0 */
+  --ink-2: #A9B2C2;           /* 在 surface-3 上 6.36 */
+  --ink-3: #8590A2;           /* 在 card 上 5.28，在 surface-2 上 4.81 */
+
+  --hairline:    rgba(255, 255, 255, .06);
+  --state-hover: rgba(255, 255, 255, .06);
+  --state-press: rgba(255, 255, 255, .10);
+
+  --accent:        #2563EB;   /* 填充色两种模式相同，保证白字 ≥ 4.5 */
+  --accent-hover:  #1D4ED8;
+  --accent-press:  #1E40AF;
+  --on-accent:     #FFFFFF;
+  --accent-ink:    #7AA2FF;   /* 在 card 上 6.85 */
+  --accent-container:    rgba(122, 162, 255, .16);
+  --on-accent-container: #C9D8FF;   /* 9.08 */
+  --leading-active:      rgba(122, 162, 255, .22);
+
+  --success: #34D399;  --success-ink: #34D399;  --success-container: rgba(52, 211, 153, .14);
+  --warn:    #FBBF24;  --warn-ink:    #FBBF24;  --warn-container:    rgba(251, 191, 36, .14);
+  --danger:  #F87171;  --danger-ink:  #F87171;  --danger-container:  rgba(248, 113, 113, .14);
+  --danger-fill: #DC2626;  --danger-fill-hover: #B91C1C;
+
+  --ring-card: 0 0 0 1px rgba(255, 255, 255, .06);
+  --shadow-1:  0 1px 2px rgba(0, 0, 0, .30);
+  --shadow-2:  0 12px 32px -8px rgba(0, 0, 0, .55), 0 0 0 1px rgba(255, 255, 255, .08);
+  --thumb-shadow: 0 1px 2px rgba(0, 0, 0, .40);
+
+  --glow: rgba(122, 162, 255, .12);
+
+  --brand-tile: #2A2F3A;  --brand-ring: #FFFFFF;  --brand-dot: #3B82F6;
+}
+
+/* ---------- 4. 深色：跟随系统（与第 3 块逐字相同，由 CI 校验） ---------- */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --canvas: #111318; --surface-1: #191C24; --surface-2: #20242E; --surface-3: #292E3A;
+    --surface-float: #232733; --seg-thumb: #353B48; --rail-solid: #15171D; --toggle-off: #3A4150;
+    --ink-1: #EEF1F6; --ink-2: #A9B2C2; --ink-3: #8590A2;
+    --hairline: rgba(255, 255, 255, .06); --state-hover: rgba(255, 255, 255, .06); --state-press: rgba(255, 255, 255, .10);
+    --accent: #2563EB; --accent-hover: #1D4ED8; --accent-press: #1E40AF; --on-accent: #FFFFFF;
+    --accent-ink: #7AA2FF; --accent-container: rgba(122, 162, 255, .16);
+    --on-accent-container: #C9D8FF; --leading-active: rgba(122, 162, 255, .22);
+    --success: #34D399; --success-ink: #34D399; --success-container: rgba(52, 211, 153, .14);
+    --warn: #FBBF24; --warn-ink: #FBBF24; --warn-container: rgba(251, 191, 36, .14);
+    --danger: #F87171; --danger-ink: #F87171; --danger-container: rgba(248, 113, 113, .14);
+    --danger-fill: #DC2626; --danger-fill-hover: #B91C1C;
+    --ring-card: 0 0 0 1px rgba(255, 255, 255, .06);
+    --shadow-1: 0 1px 2px rgba(0, 0, 0, .30);
+    --shadow-2: 0 12px 32px -8px rgba(0, 0, 0, .55), 0 0 0 1px rgba(255, 255, 255, .08);
+    --thumb-shadow: 0 1px 2px rgba(0, 0, 0, .40);
+    --glow: rgba(122, 162, 255, .12);
+    --brand-tile: #2A2F3A; --brand-ring: #FFFFFF; --brand-dot: #3B82F6;
+  }
+}
+
+/* ---------- 5. 平台 ---------- */
+[data-platform="windows"] {
+  --fs-body: 14px;   /* Segoe UI Variable 在 13px 时偏小 */
+  --r-window: 8px;   /* 与 Win11 DWM 的 DWMWCP_ROUND 圆角一致 */
+}
+
+/* ---------- 6. 背景材质 ---------- */
+[data-backdrop="translucent"] {
+  --shell-bg: color-mix(in srgb, var(--canvas) 72%, transparent);
+  --rail-bg:  color-mix(in srgb, var(--canvas) 72%, transparent);
+}
+[data-backdrop="solid"] {
+  --shell-bg: var(--canvas);
+  --rail-bg:  var(--rail-solid);
+}
+/* Go 端检测“减少透明度”后会直接改为 solid；这条媒体查询只是 CSS 侧的兜底 */
+@media (prefers-reduced-transparency: reduce) {
+  [data-backdrop="translucent"] {
+    --shell-bg: var(--canvas);
+    --rail-bg:  var(--rail-solid);
+  }
+}
+
+/* ---------- 7. 减少动态效果 ---------- */
+@media (prefers-reduced-motion: reduce) {
+  :root { --dur-1: 0ms; --dur-2: 0ms; --dur-3: 0ms; }
+  *:not(.spinner), *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}
+
+/* ---------- 8. Web 旧变量名（Admin Console / Customer Portal） ---------- */
+/* 第一阶段 web 外观不变（§2.1）：旧名保留原值，不映射到新 token。
+   这里只声明旧名独有的变量；与新 token 同名的 --hairline / --success / --warn / --danger
+   浅色值与旧值相同，由上面的第 2 块提供。 */
 :root {
   --bg: #f6f7f9;
   --surface: #ffffff;
@@ -5,7 +204,6 @@
   --surface-sunken: #f9fafb;
   --border: rgba(15, 23, 42, 0.08);
   --border-strong: rgba(15, 23, 42, 0.14);
-  --hairline: rgba(15, 23, 42, 0.06);
   --ink: #11141a;
   --ink-secondary: #4b5563;
   --ink-muted: #717a8a;
@@ -20,13 +218,10 @@
   --brand-border: #bfdbfe;
   --focus-ring: 0 0 0 3px rgba(37, 99, 235, 0.18);
 
-  --success: #059669;
   --success-soft: #ecfdf5;
   --success-border: #a7f3d0;
-  --warn: #b45309;
   --warn-soft: #fffbeb;
   --warn-border: #fde68a;
-  --danger: #dc2626;
   --danger-hover: #b91c1c;
   --danger-soft: #fef2f2;
   --danger-border: #fecaca;
@@ -40,13 +235,22 @@
   --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.05), 0 1px 3px rgba(15, 23, 42, 0.04);
   --shadow-lg: 0 24px 48px -12px rgba(15, 23, 42, 0.18), 0 2px 6px rgba(15, 23, 42, 0.06);
 
-  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
-  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-
   --text-lg: 1.0625rem;
   --text-base: 0.875rem;
   --text-sm: 0.8125rem;
   --text-xs: 0.75rem;
 
   --ease: cubic-bezier(0.2, 0, 0, 1);
+}
+
+/* web 页面没有 data-window，补完深色样式之前固定为浅色（§2.1）：
+   抵消第 4 块在系统深色模式下对共用变量名和 color-scheme 的影响。桌面端窗口不受影响。 */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-window]):not([data-theme="dark"]) {
+    color-scheme: light;
+    --hairline: rgba(15, 23, 42, .06);
+    --success: #059669;
+    --warn: #B45309;
+    --danger: #DC2626;
+  }
 }

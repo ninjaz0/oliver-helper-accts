@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Cross-builds the Windows desktop app (amd64 + arm64) and zips each into
+# dist/OliverACCTS-<version>-windows-<arch>.zip. Runs on macOS, Linux or Git Bash;
+# no cgo is needed on Windows.
+#
+# Environment:
+#   APP_VERSION / APP_BUILD  release identity (default: main.AppVersion / main.AppBuild)
+#   ARCHES                   default "amd64 arm64"
+#   GO_BIN                   Go toolchain (default: go in PATH; needs Go ≥ 1.26)
+#   GO_WINRES                go-winres binary (default: go-winres in PATH, else `go run` the pinned module)
+set -euo pipefail
+
+DESKTOP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT_DIR="$(cd "$DESKTOP_DIR/../.." && pwd)"
+DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
+ARCHES="${ARCHES:-amd64 arm64}"
+GO_BIN="${GO_BIN:-$(command -v go || true)}"
+WINRES_MODULE="github.com/tc-hib/go-winres@v0.3.3"
+
+default_var() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\\(.*\\)\"/\\1/p" "$DESKTOP_DIR/version.go" | head -n1; }
+APP_VERSION="${APP_VERSION:-$(default_var AppVersion)}"
+APP_BUILD="${APP_BUILD:-$(default_var AppBuild)}"
+
+if [[ ! "$APP_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}(-[0-9A-Za-z.]+)?$ ]]; then
+  echo "error: APP_VERSION must be SemVer like 1.3.0 (got '$APP_VERSION')" >&2
+  exit 1
+fi
+if [[ ! "$APP_BUILD" =~ ^[0-9]+$ ]]; then
+  echo "error: APP_BUILD must be a positive integer (got '$APP_BUILD')" >&2
+  exit 1
+fi
+if [[ -z "$GO_BIN" ]]; then
+  echo "error: go toolchain not found in PATH (set GO_BIN or update PATH)" >&2
+  exit 1
+fi
+
+# Windows VERSIONINFO needs four numeric parts: 0.2.0 → 0.2.0.0.
+NUMERIC="${APP_VERSION%%-*}"
+IFS=. read -r V1 V2 V3 <<<"$NUMERIC"
+WIN_VERSION="${V1:-0}.${V2:-0}.${V3:-0}.0"
+
+winres() {
+  if [[ -n "${GO_WINRES:-}" ]]; then "$GO_WINRES" "$@"
+  elif command -v go-winres >/dev/null 2>&1; then go-winres "$@"
+  else "$GO_BIN" run "$WINRES_MODULE" "$@"
+  fi
+}
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/oliver-accts-win.XXXXXX")"
+cleanup() {
+  rm -rf "$TMP_DIR"
+  rm -f "$DESKTOP_DIR"/rsrc_windows_*.syso
+}
+trap cleanup EXIT
+mkdir -p "$DIST_DIR"
+
+echo "==> [1/4] Rendering icons"
+(cd "$DESKTOP_DIR" && "$GO_BIN" run ./cmd/genicons -out build)
+
+echo "==> [2/4] Embedding resources (icon, manifest, version $WIN_VERSION)"
+comma_arches="$(echo $ARCHES | tr ' ' ',')"
+(cd "$DESKTOP_DIR" && winres make --in build/windows/winres.json --out rsrc --arch "$comma_arches" \
+  --product-version "$WIN_VERSION" --file-version "$WIN_VERSION")
+
+LDFLAGS="-H=windowsgui -s -w -X main.AppVersion=$APP_VERSION -X main.AppBuild=$APP_BUILD"
+step=3
+for arch in $ARCHES; do
+  echo "==> [$step/4] Building windows/$arch"
+  out="$TMP_DIR/$arch"
+  mkdir -p "$out"
+  (cd "$DESKTOP_DIR" && CGO_ENABLED=0 GOOS=windows GOARCH="$arch" "$GO_BIN" build -trimpath -buildvcs=false \
+    -tags production -ldflags "$LDFLAGS" -o "$out/OliverACCTS.exe" .)
+  zip_out="$DIST_DIR/OliverACCTS-$APP_VERSION-windows-$arch.zip"
+  rm -f "$zip_out"
+  if command -v zip >/dev/null 2>&1; then
+    (cd "$out" && zip -9 -q "$zip_out" OliverACCTS.exe)
+  else
+    (cd "$out" && python3 -m zipfile -c "$zip_out" OliverACCTS.exe)
+  fi
+  echo "Built: $zip_out"
+  step=4
+done

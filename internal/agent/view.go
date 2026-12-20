@@ -28,6 +28,17 @@ type SnapshotView struct {
 	HasActiveShare    bool                  `json:"hasActiveShare"`
 	Notice            *ViewNotice           `json:"notice,omitempty"`
 	PrimaryActions    []ActionButtonView    `json:"primaryActions"`
+
+	// Desktop shell fields (view_desktop.go).
+	PillTone       string          `json:"pillTone"`
+	HeaderTitle    string          `json:"headerTitle"`
+	HeaderSubtitle string          `json:"headerSubtitle,omitempty"`
+	Notices        []DesktopNotice `json:"notices"`
+	Components     []ComponentView `json:"components"`
+	HomeItems      []HomeItemView  `json:"homeItems"`
+	Restore        SettingRowView  `json:"restore"`
+	AccountCard    AccountCardView `json:"accountCard"`
+	ExpiryReminder string          `json:"expiryReminder"`
 }
 
 type AccountSwitcherItem struct {
@@ -78,6 +89,7 @@ func BuildSnapshotView(s LocalSnapshot, now time.Time) SnapshotView {
 	v.StatusTone, v.TrayTone = v.tones(s)
 	v.Notice = v.contextualNotice(s)
 	v.PrimaryActions = v.primaryActions(s)
+	v.buildDesktop(s, now)
 	return v
 }
 
