@@ -56,7 +56,7 @@ struct SettingsWindowView: View {
         } message: {
             Text("将退出当前托管并恢复接管前的本机登录。")
         }
-        .alert("归还 B 模式租约？", isPresented: $ui.confirmReturnLease) {
+        .alert("归还当前账号？", isPresented: $ui.confirmReturnLease) {
             Button("取消", role: .cancel) {}
             Button("确认归还") {
                 Task { await store.voluntaryReturn() }
@@ -65,7 +65,7 @@ struct SettingsWindowView: View {
             Text("将上传最新凭据并恢复原登录。")
         }
         .alert(
-            "切换将先归还当前 B 模式租约",
+            "切换将先归还当前账号",
             isPresented: Binding(
                 get: { ui.pendingLeaseSwitch != nil },
                 set: { if !$0 { ui.pendingLeaseSwitch = nil } }
@@ -79,7 +79,7 @@ struct SettingsWindowView: View {
                 }
             }
         } message: {
-            Text("将先归还当前 B 模式租约，再切换到目标账号。")
+            Text("将先归还当前账号，再切换到目标账号。")
         }
         .alert(
             "移除已保存的本机账号？",
@@ -635,7 +635,7 @@ struct SettingsWindowView: View {
             if hasActiveLease {
                 NoticeBanner(
                     symbol: "info.circle.fill",
-                    text: "当前存在未归还的 B 模式租约，请先归还后再退出登录。",
+                    text: "当前账号尚未归还，请先归还后再退出登录。",
                     tone: .neutral
                 )
             }

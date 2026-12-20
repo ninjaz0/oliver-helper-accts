@@ -52,8 +52,7 @@ enum StatusStyle {
 
 extension AccountSwitcherItem {
     var tagTone: Tone {
-        if source == .personal { return .neutral }
-        return isLease ? .success : .accent
+        source == .personal ? .neutral : .accent
     }
 }
 
@@ -82,7 +81,7 @@ struct StatusPill: View {
     }
 }
 
-/// Compact capsule tag, e.g. "A 模式" / "B 模式" / "本机".
+/// Compact capsule tag, e.g. "云端" / "本机".
 struct TagCapsule: View {
     let text: String
     let tone: Tone

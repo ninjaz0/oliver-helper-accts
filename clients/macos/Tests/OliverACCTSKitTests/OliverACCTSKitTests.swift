@@ -134,7 +134,7 @@ struct OliverACCTSKitTests {
         let items = MinimalDisplay.switcherItems(for: snap, now: now)
         #expect(items.count == 4)
         #expect(items[0].isActive == true)
-        #expect(items[0].tag == "A 模式")
+        #expect(items[0].tag == "云端")
         #expect(items[1].isActive == false)
         #expect(items[2].source == .personal)
         #expect(items[3].source == .personal)
@@ -147,11 +147,11 @@ struct OliverACCTSKitTests {
         let laggedItems = MinimalDisplay.switcherItems(for: lagged, now: now)
         #expect(laggedItems.first?.targetId == "grt_1")
         #expect(laggedItems.first?.isActive == true)
-        #expect(laggedItems.first?.tag == "A 模式")
+        #expect(laggedItems.first?.tag == "云端")
 
-        // Cloud grant tags use plain "A 模式 / B 模式" labels.
-        #expect(CloudGrantSummary(id: "g_share", kind: "share").shortTag == "A 模式")
-        #expect(CloudGrantSummary(id: "g_lease", kind: "lease").shortTag == "B 模式")
+        // Cloud grant tags never expose the dispatch mode to end users.
+        #expect(CloudGrantSummary(id: "g_share", kind: "share").shortTag == "云端")
+        #expect(CloudGrantSummary(id: "g_lease", kind: "lease").shortTag == "云端")
 
         // Offline-wiped state must decode cleanly and display warning status.
         let offlineJSON = json

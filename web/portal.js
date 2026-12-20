@@ -5,9 +5,7 @@ import {
   fmtRelative,
   fmtRemaining,
   fmtPoolExpiry,
-  portalDispatchModeMeta,
   portalAccountModeMeta,
-  portalGrantKindMeta,
   grantStatusMeta,
   renderQuotaMini,
   createToaster,
@@ -366,7 +364,6 @@ function render() {
           : `<div class="empty"><div class="empty__title">暂无可用账号</div></div>`
         : `<div class="portal-account-grid">
             ${snap.accounts.map((a) => {
-              const dm = portalDispatchModeMeta(a.dispatchMode);
               const mm = portalAccountModeMeta(a.mode);
               const hm = portalHealthMeta(a.healthStatus);
               const canAssign = a.refreshOwner === 'server' && !isBlockedHealth(a.healthStatus) && (
@@ -382,8 +379,7 @@ function render() {
                     <div class="cell-sub">${esc(a.planType || 'ChatGPT')}${a.showActiveUsers && a.dispatchMode === 'share' ? ` · ${a.activeUsers} 人使用` : ''}</div>
                   </div>
                   <div class="cell-badges">
-                    <span class="badge ${dm.cls}">${esc(dm.label)}</span>
-                    ${a.mode !== 'idle' || !a.dispatchMode ? `<span class="badge ${mm.cls}">${esc(mm.label)}</span>` : ''}
+                    ${a.mode !== 'idle' ? `<span class="badge ${mm.cls}">${esc(mm.label)}</span>` : ''}
                     ${hm ? `<span class="badge ${hm.cls}">${esc(hm.label)}</span>` : ''}
                   </div>
                 </div>
@@ -406,7 +402,7 @@ function render() {
       ${snap.grants.length === 0
         ? `<div class="empty"><div class="empty__title">暂无授权</div></div>`
         : `<div class="table-wrap"><table>
-            <thead><tr><th>设备</th><th>账号</th><th>模式 / 状态</th><th>剩余</th><th class="actions-heading">操作</th></tr></thead>
+            <thead><tr><th>设备</th><th>账号</th><th>状态</th><th>剩余</th><th class="actions-heading">操作</th></tr></thead>
             <tbody>
               ${snap.grants.map((g) => `<tr>
                 <td>
@@ -417,7 +413,6 @@ function render() {
                 </td>
                 <td><div class="cell-main">${esc(g.accountLabel)}</div><div class="cell-sub">${esc(g.accountEmail)}</div></td>
                 <td>
-                  <span class="badge ${portalGrantKindMeta(g.kind).cls}">${portalGrantKindMeta(g.kind).label}</span>
                   <span class="badge ${grantStatusMeta(g.status).cls}">${esc(grantStatusMeta(g.status).label)}</span>
                 </td>
                 <td class="num">
@@ -505,15 +500,8 @@ function renderQuotaCards(tenant, online, compact) {
       </div>
       ${compact ? '' : `<div class="quota-card">
         <div class="quota-card__top">
-          <span class="quota-card__label">A 模式</span>
-          <span class="quota-card__num">${tenant.activeShared}</span>
-        </div>
-        <span class="quota-card__hint">生效授权</span>
-      </div>
-      <div class="quota-card">
-        <div class="quota-card__top">
-          <span class="quota-card__label">B 模式</span>
-          <span class="quota-card__num">${tenant.activeLeases}</span>
+          <span class="quota-card__label">已分配授权</span>
+          <span class="quota-card__num">${(tenant.activeShared || 0) + (tenant.activeLeases || 0)}</span>
         </div>
         <span class="quota-card__hint">生效授权</span>
       </div>`}
@@ -562,7 +550,6 @@ function renderMyAccount(snap) {
       <div class="empty"><div class="empty__title">${emptyTitle}</div>${emptyDesc}</div>
     </section>`;
   }
-  const dm = portalDispatchModeMeta(a.dispatchMode);
   const hm = portalHealthMeta(a.healthStatus);
   const footParts = [];
   if (managed && a.poolName) footParts.push(`${a.poolName} · ${fmtPoolExpiry(a.availableUntil).label}`);
@@ -576,7 +563,6 @@ function renderMyAccount(snap) {
           <div class="account-hero__name">${esc(a.label)}</div>
           <div class="cell-sub">${esc(a.planType || 'ChatGPT')}${a.showActiveUsers && a.dispatchMode === 'share' ? ` · ${a.activeUsers} 人使用` : ''}</div>
           <div class="cell-badges account-hero__badges">
-            <span class="badge ${dm.cls}">${esc(dm.label)}</span>
             ${hm ? `<span class="badge ${hm.cls}">${esc(hm.label)}</span>` : ''}
           </div>
         </div>
@@ -654,32 +640,27 @@ function openGrantModal(preselectAccountId = '') {
   const leased = new Set(snap.grants.filter((g) => g.kind === 'lease').map((g) => g.deviceId));
   const grantCount = new Map();
   for (const g of snap.grants) grantCount.set(g.deviceId, (grantCount.get(g.deviceId) || 0) + 1);
-  const preAcc = snap.accounts.find((a) => a.id === preselectAccountId);
-  let kind = preAcc?.dispatchMode === 'lease' ? 'lease' : 'share';
   let minutes = 1440;
   // Tenant grants follow the pool's expiry by default.
   let follow = true;
 
   function draw(accountId = preselectAccountId, deviceId = '') {
+    // One flat list: the dispatch mode is a property of each account, not a user choice.
     const eligible = snap.accounts.filter((a) => {
       if (a.refreshOwner !== 'server' || isBlockedHealth(a.healthStatus)) return false;
-      if (kind === 'share') return a.dispatchMode === 'share' && (a.mode === 'idle' || a.mode === 'shared');
-      return a.dispatchMode === 'lease' && a.mode === 'idle' && a.hasRefreshToken;
+      if (a.dispatchMode === 'share') return a.mode === 'idle' || a.mode === 'shared';
+      if (a.dispatchMode === 'lease') return a.mode === 'idle' && a.hasRefreshToken;
+      return false;
     });
-    const eligibleDevices = snap.devices.filter((d) => d.status === 'active' && (kind === 'share' || !leased.has(d.id)));
     const selected = eligible.find((a) => a.id === accountId) || (accountId ? null : eligible[0]) || null;
+    const selectedKind = selected?.dispatchMode || '';
+    // A device may hold at most one exclusive account at a time.
+    const eligibleDevices = snap.devices.filter((d) => d.status === 'active' && (selectedKind !== 'lease' || !leased.has(d.id)));
     const until = selected?.availableUntil || '';
     openModal(
       '分配授权',
       `
         <form id="pg-form" class="form-stack">
-          <div class="field">
-            <span class="field__label">模式</span>
-            <div class="segmented" id="pg-kind">
-              <button type="button" class="segmented__item ${kind === 'share' ? 'is-active' : ''}" data-k="share">A 模式</button>
-              <button type="button" class="segmented__item ${kind === 'lease' ? 'is-active' : ''}" data-k="lease">B 模式</button>
-            </div>
-          </div>
           <div class="field">
             <label class="field__label" for="pg-acc">账号</label>
             <select id="pg-acc" class="select" required>
@@ -687,7 +668,7 @@ function openGrantModal(preselectAccountId = '') {
                 ? '<option value="">请重新选择</option>' : ''}
               ${eligible.length === 0
                 ? '<option value="">无可用账号</option>'
-                : eligible.map((a) => `<option value="${esc(a.id)}" ${a.id === accountId ? 'selected' : ''}>${esc(a.label)}${kind === 'share' && a.showActiveUsers ? ` (${a.activeUsers} 人使用)` : ''}</option>`).join('')}
+                : eligible.map((a) => `<option value="${esc(a.id)}" ${a.id === selected?.id ? 'selected' : ''}>${esc(a.label)}${a.dispatchMode === 'share' && a.showActiveUsers ? ` (${a.activeUsers} 人使用)` : ''}</option>`).join('')}
             </select>
           </div>
           <div class="field">
@@ -726,13 +707,6 @@ function openGrantModal(preselectAccountId = '') {
       if (el) minutes = Number(el.value) || minutes;
     };
     $('#pg-cancel').addEventListener('click', closeModal);
-    $('#pg-kind').addEventListener('click', (e) => {
-      const b = e.target.closest('[data-k]');
-      if (!b || b.dataset.k === kind || $('#pg-submit').dataset.origText) return;
-      kind = b.dataset.k;
-      readMinutes();
-      draw($('#pg-acc').value || accountId, $('#pg-dev').value);
-    });
     $('#pg-term').addEventListener('click', (e) => {
       const b = e.target.closest('[data-term]');
       if (!b || (b.dataset.term === 'follow') === follow || $('#pg-submit').dataset.origText) return;
@@ -754,8 +728,9 @@ function openGrantModal(preselectAccountId = '') {
         const accountId = $('#pg-acc').value;
         const deviceId = $('#pg-dev').value;
         const current = state.context;
-        if (current?.tenant.id !== snap.tenant.id ||
-            !current.accounts.some((a) => a.id === accountId) ||
+        const acc = current?.tenant.id === snap.tenant.id ? current.accounts.find((a) => a.id === accountId) : null;
+        const kind = acc?.dispatchMode;
+        if (!acc || (kind !== 'share' && kind !== 'lease') ||
             !current.devices.some((d) => d.id === deviceId && d.status === 'active')) {
           throw new Error('租户资源已变更，请重新选择账号和设备。');
         }

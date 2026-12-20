@@ -44,7 +44,7 @@ struct MenuBarPopoverView: View {
                 swapForm
             } else if let target = ui.pendingLeaseSwitch {
                 inlineConfirmBox(
-                    text: "切换前将先归还当前 B 模式租约",
+                    text: "切换前将先归还当前账号",
                     confirmLabel: "归还并切换"
                 ) {
                     ui.pendingLeaseSwitch = nil
@@ -54,7 +54,7 @@ struct MenuBarPopoverView: View {
                 }
             } else if ui.confirmReturnLease {
                 inlineConfirmBox(
-                    text: "归还当前 B 模式租约并恢复原登录？",
+                    text: "归还当前账号并恢复原登录？",
                     confirmLabel: "确认归还"
                 ) {
                     ui.confirmReturnLease = false

@@ -178,7 +178,8 @@ public struct CloudGrantSummary: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var shortTag: String {
-        kind == "lease" ? "B 模式" : "A 模式"
+        // Dispatch mode is never surfaced to end users; lease handling stays keyed on `kind`.
+        "云端"
     }
 }
 
@@ -554,7 +555,7 @@ public struct AccountSwitcherItem: Identifiable, Equatable, Sendable {
     public let targetId: String
     public let title: String
     public let subtitle: String?
-    public let tag: String        // A 模式 | B 模式 | 本机
+    public let tag: String        // 云端 | 本机
     public let remaining: String? // e.g. "剩 5 小时"
     public let isActive: Bool
     public let isLease: Bool
