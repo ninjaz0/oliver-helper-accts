@@ -54,6 +54,7 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /agent/v1/lease/return/confirm", wrap(s.handleAgentLeaseReturnHTTP))
 	mux.HandleFunc("POST /agent/v1/cert/renew", wrap(s.handleAgentCertRenew))
 	mux.HandleFunc("GET /agent/v1/stream", wrap(s.handleAgentStream))
+	mux.HandleFunc("POST /agent/v1/swap-request", wrap(s.handleAgentSwapRequest))
 }
 
 // AgentHandler serves the dedicated mTLS Agent API & bidirectional WebSocket stream.
@@ -141,6 +142,7 @@ func (s *Server) handleAgentLogin(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
+	s.autoGrantDevice(r.Context(), dev.ID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deviceId":   dev.ID,
 		"tenantId":   dev.TenantID,
@@ -251,6 +253,7 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		"grant":    nil,
 		"grants":   grants,
 	}
+	s.addAgentSwapState(resp, dev)
 	if g != nil && (valid || g.Kind == store.GrantLease) {
 		if !valid {
 			g.Status = store.GrantStatusReturning
@@ -405,6 +408,9 @@ func (s *Server) handleAgentLeaseReturnHTTP(w http.ResponseWriter, r *http.Reque
 		writeStoreErr(w, err)
 		return
 	}
+	if g.Kind == store.GrantLease {
+		s.afterLeaseReturn(dev.ID)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": status})
 }
 
@@ -455,7 +461,9 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 	s.streamMu.Unlock()
 	close(registered)
 	_ = s.store.TouchDeviceHeartbeat(dev.ID, nil)
-	s.coord.PushCurrentStateToDevice(dev.ID)
+	if !s.autoGrantDevice(ctx, dev.ID) {
+		s.coord.PushCurrentStateToDevice(dev.ID)
+	}
 
 	defer func() {
 		cancel()
@@ -655,6 +663,8 @@ func (s *Server) handleAgentMessage(ctx context.Context, dev store.Device, msg h
 		}
 		if err := s.store.ConfirmLeaseReturnWipe(msg.GrantID, msg.AccountID, dev.ID, generation, msg.Wiped); err != nil {
 			log.Printf("agent %s return_ack failed: %s", dev.ID, oauth.SanitizeError(err))
+		} else {
+			s.afterLeaseReturn(dev.ID)
 		}
 	case "wipe_ack":
 		log.Printf("agent %s wiped grant (restoredBackup=%t)", dev.ID, msg.RestoredBackup)

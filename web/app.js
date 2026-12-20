@@ -16,6 +16,11 @@ import {
   copyText,
   createToaster,
   setBusy,
+  healthMeta,
+  accessModeLabel,
+  probeLevelLabel,
+  swapStatusMeta,
+  swapSourceLabel,
 } from './format.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -305,7 +310,7 @@ function renderAll() {
   for (const btn of document.querySelectorAll('[data-platform-only="true"]')) {
     btn.hidden = !isPlatform;
   }
-  if (!isPlatform && (state.tab === 'accounts' || state.tab === 'tenants')) {
+  if (!isPlatform && (state.tab === 'accounts' || state.tab === 'tenants' || state.tab === 'swaps')) {
     state.tab = 'overview';
   }
   if (!isPlatform && state.auditSubTab === 'token') {
@@ -322,6 +327,10 @@ function renderAll() {
   $('#nav-tenants-count').textContent = String(snap.tenants.length);
   $('#nav-devices-count').textContent = String(snap.devices.filter((d) => d.status === 'active').length);
   $('#nav-grants-count').textContent = String(snap.grants.length);
+  const swapEl = $('#nav-swap-count');
+  const pendingSwaps = snap.summary.pendingSwapRequests || 0;
+  swapEl.textContent = String(pendingSwaps);
+  swapEl.hidden = !(pendingSwaps > 0);
 
   // Topbar title & primary action
   const metaMap = {
@@ -330,6 +339,7 @@ function renderAll() {
     tenants: ['租户与池', '新建租户'],
     devices: ['设备', ''],
     grants: ['授权', '发放授权'],
+    swaps: ['换号审批', ''],
     audit: ['日志', isPlatform ? '接入账号' : '发放授权'],
   };
   const [title, ctaLabel] = metaMap[state.tab] || metaMap.overview;
@@ -355,6 +365,9 @@ function renderAll() {
       break;
     case 'grants':
       ws.innerHTML = renderGrants(snap);
+      break;
+    case 'swaps':
+      ws.innerHTML = renderSwapRequests(snap);
       break;
     case 'audit':
       renderAudit(snap);
@@ -560,6 +573,7 @@ function renderAccountTable(snap) {
                   ${showModeStatus ? `<span class="badge ${mm.cls}">${esc(mm.label)}</span>` : '<span class="badge badge--neutral">空闲</span>'}
                 </div>
                 <div class="owner ${owner.cls}">${esc(owner.text)}</div>
+                ${renderHealthCell(a)}
               </td>
               <td>
                 <div class="cell-main mono">#${a.generation} ${a.hasRefreshToken ? '' : '<span class="badge badge--warn">仅 AT</span>'}</div>
@@ -577,6 +591,7 @@ function renderAccountTable(snap) {
                     : ''}
                   <button type="button" class="btn btn--sm" data-acc-refresh="${esc(a.id)}" ${canServerRefresh ? '' : 'disabled'}>续签</button>
                   <button type="button" class="btn btn--sm" data-acc-usage="${esc(a.id)}">测额</button>
+                  <button type="button" class="btn btn--sm" data-acc-probe="${esc(a.id)}">深测</button>
                   <button type="button" class="btn btn--sm" data-acc-edit="${esc(a.id)}">编辑</button>
                   ${a.mode === 'leased'
                     ? `<button type="button" class="btn btn--ghost-danger btn--sm" data-acc-lost="${esc(a.id)}">标失联</button>`
@@ -590,6 +605,71 @@ function renderAccountTable(snap) {
           }).join('')}
         </tbody>
       </table></div>`;
+}
+
+function renderHealthCell(a) {
+  const hm = healthMeta(a.healthStatus);
+  const level = probeLevelLabel(a.healthProbeLevel);
+  const reset = a.healthStatus === 'rate_limited' && a.rateLimitResetAt ? ` · ${fmtRemaining(a.rateLimitResetAt)}` : '';
+  const title = [a.healthCode, a.healthCheckedAt ? fmtDateTime(a.healthCheckedAt) : ''].filter(Boolean).join(' · ');
+  return `<div class="cell-badges" ${title ? `title="${esc(title)}"` : ''}>
+      <span class="badge ${hm.cls}">${esc(hm.label)}</span>${level ? `<span class="cell-sub mono">${esc(level)}${esc(reset)}</span>` : ''}
+    </div>
+    ${a.healthStatus && a.healthStatus !== 'healthy' && a.healthReason ? `<div class="cell-sub">${esc(a.healthReason)}</div>` : ''}`;
+}
+
+// --- Swap Requests Tab ---
+
+function renderSwapRequests(snap) {
+  const reqs = snap.swapRequests || [];
+  const accounts = snap.accounts || [];
+  return `
+    <div class="panel">
+      <div class="panel__head"><h2 class="panel__title">换号审批</h2></div>
+      ${reqs.length === 0
+        ? '<div class="empty"><div class="empty__title">暂无换号申请</div></div>'
+        : `<div class="table-wrap"><table>
+            <thead><tr><th>租户</th><th>原账号</th><th>用户原因</th><th>探测结论</th><th>状态</th><th class="actions-heading">操作</th></tr></thead>
+            <tbody>
+              ${reqs.map((r) => {
+                const sm = swapStatusMeta(r.status);
+                const hm = r.probeHealthStatus ? healthMeta(r.probeHealthStatus) : null;
+                const level = probeLevelLabel(r.probeLevel);
+                const candidates = accounts.filter((a) => a.id !== r.oldAccountId);
+                return `<tr>
+                  <td>
+                    <div class="cell-main">${esc(r.tenantName || shortID(r.tenantId, 10))}</div>
+                    <div class="cell-sub">${esc(swapSourceLabel(r.triggerSource))}${r.deviceName ? ` · ${esc(r.deviceName)}` : ''} · ${esc(fmtRelative(r.createdAt))}</div>
+                  </td>
+                  <td>
+                    <div class="cell-main">${esc(r.oldAccountLabel || '—')}</div>
+                    ${r.newAccountLabel ? `<div class="cell-sub">→ ${esc(r.newAccountLabel)}</div>` : ''}
+                  </td>
+                  <td>${r.reason ? esc(r.reason) : '<span class="muted">—</span>'}</td>
+                  <td>
+                    ${hm ? `<div class="cell-badges"><span class="badge ${hm.cls}">${esc(hm.label)}</span>${level ? `<span class="cell-sub mono">${esc(level)}</span>` : ''}</div>` : '<span class="muted">—</span>'}
+                    ${r.probeHealthCode ? `<div class="cell-sub mono">${esc(r.probeHealthCode)}</div>` : ''}
+                  </td>
+                  <td>
+                    <span class="badge ${sm.cls}">${esc(sm.label)}</span>
+                    ${r.resolutionNote ? `<div class="cell-sub">${esc(r.resolutionNote)}</div>` : ''}
+                  </td>
+                  <td>
+                    ${r.status === 'pending' ? `<div class="row-actions">
+                      <select class="select select--sm" data-swap-target="${esc(r.id)}">
+                        <option value="">自动选择</option>
+                        ${candidates.map((a) => `<option value="${esc(a.id)}">${esc(a.label)} · ${esc(healthMeta(a.healthStatus).label)}</option>`).join('')}
+                      </select>
+                      <button type="button" class="btn btn--primary btn--sm" data-swap-approve="${esc(r.id)}">批准换号</button>
+                      <button type="button" class="btn btn--ghost-danger btn--sm" data-swap-reject="${esc(r.id)}">驳回</button>
+                    </div>` : ''}
+                  </td>
+                </tr>`;
+              }).join('')}
+            </tbody>
+          </table></div>`}
+    </div>
+  `;
 }
 
 // --- Tenants & Pools Tab ---
@@ -609,7 +689,7 @@ function renderTenantsAndPools(snap) {
       ${snap.tenants.length === 0
         ? `<div class="empty"><div class="empty__title">暂无租户</div><button type="button" class="btn btn--primary" data-action="new-tenant">新建租户</button></div>`
         : `<div class="table-wrap"><table>
-            <thead><tr><th>租户</th><th>状态 / 到期</th><th>设备 / 授权</th><th>账号池</th><th class="actions-heading">操作</th></tr></thead>
+            <thead><tr><th>租户</th><th>状态 / 到期</th><th>设备 / 授权</th><th>使用模式</th><th class="actions-heading">操作</th></tr></thead>
             <tbody>
               ${snap.tenants.map((t) => {
                 const pNames = (t.poolIds || []).map((pid) => (poolsById.get(pid) ? poolsById.get(pid).name : pid));
@@ -626,7 +706,12 @@ function renderTenantsAndPools(snap) {
                     <div>设备 ${t.activeDevices}/${t.maxDevices}</div>
                     <div class="cell-sub">A 共享 ${t.activeShared} · B 独占 ${t.activeLeases}</div>
                   </td>
-                  <td>${pNames.length ? esc(pNames.join('、')) : '<span class="muted">—</span>'}</td>
+                  <td>
+                    <div class="cell-main">${esc(accessModeLabel(t.accessMode))}</div>
+                    <div class="cell-sub">${t.accessMode === 'single'
+                      ? esc(t.singleAccountLabel || '—')
+                      : (pNames.length ? esc(pNames.join('、')) : '—') + (t.accessMode === 'pool_managed' && t.currentAccountLabel ? ` · 当前 ${esc(t.currentAccountLabel)}` : '')}</div>
+                  </td>
                   <td>
                     <div class="row-actions">
                       <button type="button" class="btn btn--sm" data-tenant-edit="${esc(t.id)}">编辑</button>
@@ -656,6 +741,7 @@ function renderTenantsAndPools(snap) {
                   <td>
                     <div class="cell-main">${esc(p.name)}</div>
                     ${p.description ? `<div class="cell-sub">${esc(p.description)}</div>` : ''}
+                    ${p.showActiveUsers ? '<div class="cell-sub">展示使用人数</div>' : ''}
                   </td>
                   <td>
                     <div class="cell-main num">${names.length} 个</div>
@@ -1248,9 +1334,20 @@ function openEditAccountModal(acc) {
   });
 }
 
+const SWAP_TRIGGERS = [
+  ['banned', '封禁/停用'],
+  ['auth_invalid', '凭据失效'],
+  ['downgraded', '会员降级'],
+  ['rate_limited', '限流耗尽'],
+];
+
 function openTenantModal(existing = null) {
   const pools = state.snap.pools || [];
+  const accounts = state.snap.accounts || [];
   const selected = new Set((existing && existing.poolIds) || []);
+  let mode = existing?.accessMode || 'pool_free';
+  const triggers = new Set(existing?.swapAutoTriggers?.length ? existing.swapAutoTriggers : ['banned', 'auth_invalid', 'downgraded']);
+  const swapPolicy = existing?.swapPolicy || 'admin_approval';
   const originalExpiry = existing?.expiresAt || '';
   const expDate = originalExpiry.slice(0, 10);
   openModal(
@@ -1296,12 +1393,46 @@ function openTenantModal(existing = null) {
           </select>
         </div>` : ''}
         <div class="field">
+          <span class="field__label">使用模式</span>
+          <div class="segmented" id="tf-mode">
+            ${[['single', '固定单账号'], ['pool_free', '自选号池'], ['pool_managed', '托管号池']].map(([k, lbl]) =>
+              `<button type="button" class="segmented__item ${mode === k ? 'is-active' : ''}" data-mode="${k}">${lbl}</button>`).join('')}
+          </div>
+        </div>
+        <div class="field" data-mode-show="single">
+          <label class="field__label" for="tf-single">账号</label>
+          <select id="tf-single" class="select">
+            <option value="">选择账号</option>
+            ${accounts.map((a) => `<option value="${esc(a.id)}" ${existing?.singleAccountId === a.id ? 'selected' : ''}>${esc(a.label)} · ${esc(a.dispatchMode ? dispatchModeMeta(a.dispatchMode).label : (a.planType || a.mode))}</option>`).join('')}
+          </select>
+        </div>
+        <div class="field" data-mode-show="pool_free pool_managed">
           <span class="field__label">账号池</span>
           ${pools.length === 0
             ? '<span class="field__hint">暂无账号池</span>'
             : `<div class="check-list">
                 ${pools.map((p) => `<label class="checkbox-row"><input type="checkbox" name="poolIds" value="${esc(p.id)}" ${selected.has(p.id) ? 'checked' : ''}><span>${esc(p.name)}</span></label>`).join('')}
               </div>`}
+        </div>
+        <div class="form-stack" data-mode-show="pool_managed">
+          <div class="field">
+            <label class="field__label" for="tf-policy">换号策略</label>
+            <select id="tf-policy" class="select">
+              <option value="admin_approval" ${swapPolicy === 'admin_approval' ? 'selected' : ''}>管理员审批</option>
+              <option value="auto_on_abnormal" ${swapPolicy === 'auto_on_abnormal' ? 'selected' : ''}>异常自动换号</option>
+            </select>
+          </div>
+          <div class="field">
+            <span class="field__label">自动换号触发</span>
+            <div class="check-list">
+              ${SWAP_TRIGGERS.map(([k, lbl]) => `<label class="checkbox-row"><input type="checkbox" name="swapTriggers" value="${k}" ${triggers.has(k) ? 'checked' : ''}><span>${lbl}</span></label>`).join('')}
+            </div>
+          </div>
+          <label class="checkbox-row"><input type="checkbox" id="tf-silent" ${existing?.swapSilentAuto ? 'checked' : ''}><span>后台检出异常时静默自动换号</span></label>
+          <div class="field">
+            <label class="field__label" for="tf-swap-limit">每日自动换号上限</label>
+            <input id="tf-swap-limit" class="input num" type="number" min="0" value="${existing?.swapDailyLimit ?? 3}">
+          </div>
         </div>
         <div id="tf-err" class="form-error" hidden></div>
       </form>
@@ -1310,6 +1441,21 @@ function openTenantModal(existing = null) {
      <button type="submit" form="tenant-form" class="btn btn--primary" id="tf-save">${existing ? '保存' : '创建'}</button>`
   );
   $('#tf-cancel').addEventListener('click', closeModal);
+  const syncMode = () => {
+    for (const btn of document.querySelectorAll('#tf-mode [data-mode]')) {
+      btn.classList.toggle('is-active', btn.dataset.mode === mode);
+    }
+    for (const el of document.querySelectorAll('#tenant-form [data-mode-show]')) {
+      el.hidden = !el.dataset.modeShow.split(' ').includes(mode);
+    }
+  };
+  $('#tf-mode').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-mode]');
+    if (!btn) return;
+    mode = btn.dataset.mode;
+    syncMode();
+  });
+  syncMode();
   $('#tenant-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const errEl = $('#tf-err');
@@ -1324,8 +1470,19 @@ function openTenantModal(existing = null) {
       planName: $('#tf-plan').value.trim(),
       maxDevices: Number($('#tf-dev').value) || 10,
       expiresAt: editedDate === expDate ? originalExpiry : editedDate,
-      poolIds,
+      poolIds: mode === 'single' ? [] : poolIds,
+      accessMode: mode,
+      singleAccountId: mode === 'single' ? $('#tf-single').value : '',
+      swapPolicy: $('#tf-policy').value,
+      swapAutoTriggers: [...document.querySelectorAll('#tenant-form input[name="swapTriggers"]:checked')].map((el) => el.value),
+      swapSilentAuto: $('#tf-silent').checked,
+      swapDailyLimit: Math.max(0, Number($('#tf-swap-limit').value) || 0),
     };
+    if (mode === 'single' && !payload.singleAccountId) {
+      errEl.textContent = '请选择账号';
+      errEl.hidden = false;
+      return;
+    }
     if (existing) payload.status = $('#tf-status').value;
     if (!existing && (!payload.username || !payload.password)) {
       errEl.textContent = '请填写登录账号和密码';
@@ -1368,6 +1525,7 @@ function openPoolModal(existing = null) {
           <label class="field__label" for="pf-desc">备注（可选）</label>
           <input id="pf-desc" class="input" value="${esc(existing ? existing.description : '')}">
         </div>
+        <label class="checkbox-row"><input type="checkbox" id="pf-show-users" ${existing && existing.showActiveUsers ? 'checked' : ''}><span>向用户门户展示并发使用人数</span></label>
         <div class="field">
           <span class="field__label">包含账号</span>
           ${accounts.length === 0
@@ -1389,7 +1547,12 @@ function openPoolModal(existing = null) {
     errEl.hidden = true;
     const btn = $('#pf-save');
     const accountIds = [...document.querySelectorAll('#pool-form input[name="accountIds"]:checked')].map((el) => el.value);
-    const payload = { name: $('#pf-name').value.trim(), description: $('#pf-desc').value.trim(), accountIds };
+    const payload = {
+      name: $('#pf-name').value.trim(),
+      description: $('#pf-desc').value.trim(),
+      accountIds,
+      showActiveUsers: $('#pf-show-users').checked,
+    };
     setBusy(btn, true, '保存中…');
     try {
       if (existing) {
@@ -1682,6 +1845,60 @@ $('#workspace').addEventListener('click', async (e) => {
     } finally {
       setBusy(usageBtn, false);
     }
+    return;
+  }
+
+  const probeBtn = e.target.closest('[data-acc-probe]');
+  if (probeBtn) {
+    setBusy(probeBtn, true, '深测中');
+    try {
+      const res = await api.probeAccount(probeBtn.dataset.accProbe, true);
+      const r = res.result || {};
+      const hm = healthMeta(r.status);
+      const level = probeLevelLabel(r.level);
+      toast(`${level ? `${level} · ` : ''}${hm.label}${r.status !== 'healthy' && r.reason ? `：${r.reason}` : ''}`, r.status === 'healthy' ? 'success' : 'error');
+      await refreshState(true);
+    } catch (err) {
+      if (err.status === 401) return;
+      toast(err.message, 'error');
+      await refreshState(true);
+    } finally {
+      setBusy(probeBtn, false);
+    }
+    return;
+  }
+
+  const approveBtn = e.target.closest('[data-swap-approve]');
+  if (approveBtn) {
+    const id = approveBtn.dataset.swapApprove;
+    const sel = document.querySelector(`[data-swap-target="${CSS.escape(id)}"]`);
+    setBusy(approveBtn, true, '换号中');
+    try {
+      const res = await api.approveSwap(id, sel ? sel.value : '');
+      toast(res.message || '已换号', 'success');
+    } catch (err) {
+      if (err.status === 401) return;
+      toast(err.message, 'error');
+    } finally {
+      setBusy(approveBtn, false);
+      await refreshState(true);
+    }
+    return;
+  }
+
+  const rejectBtn = e.target.closest('[data-swap-reject]');
+  if (rejectBtn) {
+    const id = rejectBtn.dataset.swapReject;
+    openConfirmDialog({
+      title: '驳回换号申请',
+      message: '驳回后用户继续使用当前账号。',
+      confirmLabel: '驳回',
+      withReason: true,
+      onConfirm: async (reason) => {
+        await api.rejectSwap(id, reason);
+        toast('已驳回', 'success');
+      },
+    });
     return;
   }
 

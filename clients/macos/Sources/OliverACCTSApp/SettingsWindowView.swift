@@ -108,6 +108,39 @@ struct SettingsWindowView: View {
         }
     }
 
+    // MARK: - Managed-pool swap
+
+    private var swapState: SwapControlState { MinimalDisplay.swapControlState(for: snap) }
+
+    private var swapForm: some View {
+        @Bindable var ui = store.settingsUI
+        return HStack(spacing: 8) {
+            TextField("原因（可选）", text: $ui.swapReason)
+                .textFieldStyle(.roundedBorder)
+                .font(.caption)
+            Button("取消") { ui.swapFormOpen = false }
+                .controlSize(.small)
+            Button("提交") {
+                let reason = ui.swapReason
+                Task {
+                    let ok = await store.requestSwap(reason: reason)
+                    let form = store.settingsUI
+                    form.swapFeedback = ok ? store.bannerNotice : store.bannerError
+                    if ok {
+                        form.swapFormOpen = false
+                        form.swapReason = ""
+                    }
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(store.busyAction != nil)
+        }
+        .padding(8)
+        .background(Color.secondary.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+
     // MARK: - Tab 1: 当前
 
     private var currentTab: some View {
@@ -144,8 +177,28 @@ struct SettingsWindowView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("云端账号")
-                        .font(.subheadline.weight(.medium))
+                    HStack {
+                        Text("云端账号")
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        if let label = swapState.label {
+                            Button(label) {
+                                store.settingsUI.swapReason = ""
+                                store.settingsUI.swapFeedback = nil
+                                store.settingsUI.swapFormOpen = true
+                            }
+                            .controlSize(.small)
+                            .disabled(swapState != .available || store.busyAction != nil)
+                        }
+                    }
+
+                    if store.settingsUI.swapFormOpen && swapState == .available {
+                        swapForm
+                    } else if let feedback = store.settingsUI.swapFeedback, !feedback.isEmpty {
+                        Text(feedback)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
 
                     if cloudItems.isEmpty {
                         Text(snap.enrolled ? "暂无分配的云端账号。" : "登录后自动同步。")

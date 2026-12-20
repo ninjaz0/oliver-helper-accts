@@ -1,0 +1,508 @@
+package oauth
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+)
+
+// Account health states shared with the store layer.
+const (
+	HealthHealthy     = "healthy"
+	HealthRateLimited = "rate_limited"
+	HealthDowngraded  = "downgraded"
+	HealthBanned      = "banned"
+	HealthAuthInvalid = "auth_invalid"
+	HealthProbeError  = "probe_error"
+
+	ProbeL1Refresh   = "l1_refresh"
+	ProbeL2Usage     = "l2_usage"
+	ProbeL3Responses = "l3_responses"
+
+	// DefaultProbeModel is the cheapest Codex model used for L3 deep probes.
+	DefaultProbeModel = "gpt-5.1-codex-mini"
+)
+
+// UpstreamError keeps the HTTP status, headers and a bounded copy of the body
+// so that health classification never depends on the (redacted) error text.
+// Error() only ever exposes the operation and status code.
+type UpstreamError struct {
+	Op       string
+	Status   int
+	Header   http.Header
+	Body     []byte
+	terminal bool
+}
+
+func (e *UpstreamError) Error() string {
+	if e.terminal {
+		return fmt.Sprintf("%s (%d): %s", e.Op, e.Status, ErrTerminalAuth.Error())
+	}
+	return fmt.Sprintf("%s (%d)", e.Op, e.Status)
+}
+
+// Unwrap lets errors.Is(err, ErrTerminalAuth) keep working for callers.
+func (e *UpstreamError) Unwrap() error {
+	if e.terminal {
+		return ErrTerminalAuth
+	}
+	return nil
+}
+
+func responseError(operation string, res *http.Response, raw []byte) error {
+	var header http.Header
+	if res != nil {
+		header = res.Header.Clone()
+	}
+	status := 0
+	if res != nil {
+		status = res.StatusCode
+	}
+	return &UpstreamError{Op: operation, Status: status, Header: header, Body: raw, terminal: isTerminalOAuthError(status, raw)}
+}
+
+// Classification is the unified result of mapping an upstream response to an
+// account health state. Reason is a short, credential-free Chinese summary.
+type Classification struct {
+	Status             string
+	Code               string
+	Reason             string
+	HTTPStatus         int
+	TeamLinked         bool  // deactivated_workspace: mark every account of the same workspace
+	NeedsRefreshVerify bool  // plain 401: verify with one refresh before judging
+	Strike403          bool  // structured, non-ban 403: counts toward the 3h window
+	ResetAt            int64 // rate limit recovery point (unix seconds)
+}
+
+// Severe reports whether the state is an account-level failure that may
+// trigger automatic replacement.
+func (c Classification) Severe() bool {
+	switch c.Status {
+	case HealthBanned, HealthAuthInvalid, HealthDowngraded, HealthRateLimited:
+		return true
+	}
+	return false
+}
+
+var (
+	bannedCodePattern  = regexp.MustCompile(`^(?:workspace|account|organization|org)_(?:deactivated|disabled|suspended)$`)
+	bannedCodeReversed = regexp.MustCompile(`^(?:deactivated|disabled|suspended)_(?:workspace|account|organization|org)$`)
+	authInvalidCodes   = map[string]bool{
+		"invalid_grant": true, "invalid_refresh_token": true, "app_session_terminated": true,
+		"refresh_token_reused": true, "refresh_token_invalidated": true, "token_revoked": true,
+		"token_invalidated": true, "token_expired": true, "invalid_token": true,
+		"invalid_client": true, "unauthorized_client": true, "access_denied": true,
+	}
+	cfBlockPattern = regexp.MustCompile(`(?i)error code:?\s*1010\b`)
+)
+
+func isBannedCode(code string) bool {
+	switch code {
+	case "deactivated_workspace", "account_banned", "user_deactivated", "user_banned":
+		return true
+	}
+	return bannedCodePattern.MatchString(code) || bannedCodeReversed.MatchString(code)
+}
+
+func normCode(v any) string {
+	switch t := v.(type) {
+	case string:
+		return strings.ToLower(strings.TrimSpace(t))
+	case float64:
+		return strconv.FormatInt(int64(t), 10)
+	}
+	return ""
+}
+
+// structuredCodes extracts machine-readable error codes from the documented
+// JSON paths only. Free-text "message" fields are never scanned for bans.
+func structuredCodes(body map[string]any) []string {
+	var out []string
+	add := func(v any) {
+		if c := normCode(v); c != "" {
+			out = append(out, c)
+		}
+	}
+	if body == nil {
+		return nil
+	}
+	add(body["code"])
+	switch e := body["error"].(type) {
+	case string:
+		add(e) // OAuth style {"error":"invalid_grant"}
+	case map[string]any:
+		add(e["code"])
+		add(e["type"])
+	}
+	if resp, ok := body["response"].(map[string]any); ok {
+		if e, ok := resp["error"].(map[string]any); ok {
+			add(e["code"])
+		}
+	}
+	if d, ok := body["detail"].(map[string]any); ok {
+		add(d["code"])
+	}
+	return out
+}
+
+func parseJSONBody(raw []byte) map[string]any {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	var body map[string]any
+	if json.Unmarshal(trimmed, &body) != nil {
+		return nil
+	}
+	return body
+}
+
+func looksHTML(header http.Header, raw []byte) bool {
+	if header != nil && strings.Contains(strings.ToLower(header.Get("Content-Type")), "text/html") {
+		return true
+	}
+	head := strings.ToLower(string(bytes.TrimSpace(raw[:min(len(raw), 64)])))
+	return strings.HasPrefix(head, "<!doctype") || strings.HasPrefix(head, "<html") || strings.HasPrefix(head, "<head") || strings.HasPrefix(head, "<body")
+}
+
+func isCloudflareBlock(body map[string]any, raw []byte) bool {
+	if body != nil {
+		if cf, _ := body["cloudflare_error"].(bool); cf && normCode(body["code"]) == "1010" {
+			return true
+		}
+		if normCode(body["error_name"]) == "browser_signature_banned" {
+			return true
+		}
+	}
+	return cfBlockPattern.Match(raw)
+}
+
+// ClassifyHTTP maps a non-success upstream response to a health state using
+// sub2api-style anti-false-positive rules.
+func ClassifyHTTP(status int, header http.Header, raw []byte, now time.Time) Classification {
+	body := parseJSONBody(raw)
+	codes := structuredCodes(body)
+	c := Classification{HTTPStatus: status}
+
+	if status == http.StatusConflict {
+		mismatch := bytes.Contains(raw, []byte("sa_server_user_does_not_belong_to_workspace"))
+		for _, code := range codes {
+			if code == "sa_server_user_does_not_belong_to_workspace" {
+				mismatch = true
+			}
+		}
+		if mismatch {
+			c.Status, c.Code, c.Reason = HealthBanned, "workspace_mismatch_409", "账号已不属于该工作区"
+			return c
+		}
+	}
+	if status == http.StatusForbidden || status == http.StatusServiceUnavailable {
+		// Edge/WAF blocks say nothing about the account. Never count them.
+		if isCloudflareBlock(body, raw) {
+			c.Status, c.Code, c.Reason = HealthProbeError, "cf_1010", "被 Cloudflare 拦截，非账号问题"
+			return c
+		}
+	}
+	for _, code := range codes {
+		if isBannedCode(code) {
+			c.Status, c.Code, c.Reason = HealthBanned, code, "账号或工作区已停用"
+			c.TeamLinked = code == "deactivated_workspace"
+			return c
+		}
+	}
+	for _, code := range codes {
+		if code == "usage_limit_reached" || code == "rate_limit_exceeded" {
+			c.Status, c.Code, c.Reason = HealthRateLimited, code, "额度已用尽"
+			c.ResetAt = rateLimitReset(header, body, now)
+			return c
+		}
+	}
+	for _, code := range codes {
+		if authInvalidCodes[code] {
+			c.Status, c.Code, c.Reason = HealthAuthInvalid, code, "登录凭据已失效"
+			return c
+		}
+	}
+	switch {
+	case status == http.StatusUnauthorized:
+		if body != nil && normCode(body["detail"]) == "unauthorized" {
+			c.Status, c.Code, c.Reason = HealthAuthInvalid, "unauthorized", "登录凭据已失效"
+			c.NeedsRefreshVerify = true
+			return c
+		}
+		c.Status, c.Code, c.Reason = HealthProbeError, "http_401", "鉴权失败，待刷新复核"
+		c.NeedsRefreshVerify = true
+	case status == http.StatusForbidden:
+		if body == nil {
+			code := "http_403_unstructured"
+			if looksHTML(header, raw) {
+				code = "html_403"
+			}
+			c.Status, c.Code, c.Reason = HealthProbeError, code, "上游返回拦截页，非账号问题"
+			return c
+		}
+		c.Status, c.Code, c.Reason = HealthProbeError, "http_403", "上游拒绝访问"
+		c.Strike403 = true
+	case status == http.StatusTooManyRequests:
+		c.Status, c.Code, c.Reason = HealthRateLimited, "http_429", "请求受限"
+		c.ResetAt = rateLimitReset(header, body, now)
+	default:
+		c.Status, c.Code, c.Reason = HealthProbeError, fmt.Sprintf("http_%d", status), "上游暂时异常"
+	}
+	return c
+}
+
+// ClassifyError maps any client error (HTTP, OAuth or network) to a health state.
+func ClassifyError(err error, now time.Time) Classification {
+	var ue *UpstreamError
+	if errors.As(err, &ue) {
+		return ClassifyHTTP(ue.Status, ue.Header, ue.Body, now)
+	}
+	if errors.Is(err, ErrTerminalAuth) {
+		return Classification{Status: HealthAuthInvalid, Code: "invalid_refresh_token", Reason: "登录凭据已失效"}
+	}
+	var se *streamError
+	if errors.As(err, &se) {
+		return se.c
+	}
+	return Classification{Status: HealthProbeError, Code: "network_error", Reason: "网络或代理异常"}
+}
+
+func headerSeconds(h http.Header, key string) (float64, bool) {
+	if h == nil {
+		return 0, false
+	}
+	raw := strings.TrimSpace(h.Get(key))
+	if raw == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil || v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	return v, true
+}
+
+// rateLimitReset picks the most conservative (latest) recovery point among
+// Codex headers, Retry-After and the JSON body. Unknown resets default to 10m.
+func rateLimitReset(h http.Header, body map[string]any, now time.Time) int64 {
+	base := now.Unix()
+	var best int64
+	consider := func(ts int64) {
+		if ts > base && ts > best {
+			best = ts
+		}
+	}
+	primary, hasPrimary := headerSeconds(h, "x-codex-primary-reset-after-seconds")
+	secondary, hasSecondary := headerSeconds(h, "x-codex-secondary-reset-after-seconds")
+	secondaryUsed, _ := headerSeconds(h, "x-codex-secondary-used-percent")
+	primaryUsed, hasPrimaryUsed := headerSeconds(h, "x-codex-primary-used-percent")
+	switch {
+	case hasSecondary && secondaryUsed >= 100:
+		consider(base + int64(math.Ceil(secondary)))
+	case hasPrimary && (!hasPrimaryUsed || primaryUsed >= 100 || !hasSecondary):
+		consider(base + int64(math.Ceil(primary)))
+	case hasSecondary:
+		consider(base + int64(math.Ceil(secondary)))
+	}
+	if h != nil {
+		if ra := strings.TrimSpace(h.Get("Retry-After")); ra != "" {
+			if secs, err := strconv.ParseInt(ra, 10, 64); err == nil && secs >= 0 {
+				consider(base + secs)
+			} else if t, err := http.ParseTime(ra); err == nil {
+				consider(t.Unix())
+			}
+		}
+	}
+	for _, obj := range []map[string]any{body, nestedErr(body)} {
+		if obj == nil {
+			continue
+		}
+		if v, ok := obj["resets_at"].(float64); ok {
+			consider(int64(v))
+		}
+		if v, ok := obj["resets_in_seconds"].(float64); ok {
+			consider(base + int64(math.Ceil(v)))
+		}
+	}
+	if best == 0 {
+		best = base + 600
+	}
+	return best
+}
+
+func nestedErr(body map[string]any) map[string]any {
+	if body == nil {
+		return nil
+	}
+	e, _ := body["error"].(map[string]any)
+	return e
+}
+
+// UsageResult is the parsed /backend-api/wham/usage response.
+type UsageResult struct {
+	Quota    store.QuotaSnapshot
+	PlanType string
+}
+
+// ClassifyUsage inspects a successful usage response for subscription
+// downgrades and exhausted windows.
+func ClassifyUsage(res UsageResult, expectedPlan string, now time.Time) Classification {
+	plan := strings.ToLower(strings.TrimSpace(res.PlanType))
+	expected := strings.ToLower(strings.TrimSpace(expectedPlan))
+	if plan == "free" && expected != "" && expected != "free" {
+		return Classification{Status: HealthDowngraded, Code: "downgraded_free", Reason: "会员已降级为免费版", HTTPStatus: http.StatusOK}
+	}
+	q := res.Quota
+	if !q.Allowed || q.LimitReached || q.PrimaryUsedPercent >= 100 || q.SecondaryUsedPercent >= 100 {
+		reset := int64(0)
+		pick := func(raw string) {
+			if t, err := time.Parse(time.RFC3339, raw); err == nil && t.Unix() > reset {
+				reset = t.Unix()
+			}
+		}
+		if q.SecondaryUsedPercent >= 100 {
+			pick(q.SecondaryResetAt)
+		}
+		if q.PrimaryUsedPercent >= 100 || reset == 0 {
+			pick(q.PrimaryResetAt)
+		}
+		if reset <= now.Unix() {
+			reset = now.Unix() + 600
+		}
+		return Classification{Status: HealthRateLimited, Code: "usage_limit_reached", Reason: "额度已用尽", HTTPStatus: http.StatusOK, ResetAt: reset}
+	}
+	return Classification{Status: HealthHealthy, HTTPStatus: http.StatusOK}
+}
+
+// IsPaidPlan reports whether a plan type should be remembered as the expected tier.
+func IsPaidPlan(plan string) bool {
+	p := strings.ToLower(strings.TrimSpace(plan))
+	return p != "" && p != "free" && p != "unknown"
+}
+
+// streamError carries a classification extracted from an SSE failure event.
+type streamError struct{ c Classification }
+
+func (e *streamError) Error() string { return "深度探测失败: " + e.c.Code }
+
+// ProbeCodexResponses sends the smallest possible streaming request to
+// /backend-api/codex/responses and closes the body after the first event.
+func (c *Client) ProbeCodexResponses(ctx context.Context, accessToken, chatgptAccountID, proxyURL string) error {
+	if strings.TrimSpace(accessToken) == "" {
+		return errors.New("缺少 access_token")
+	}
+	hc, err := c.httpClient(proxyURL, 30*time.Second)
+	if err != nil {
+		return err
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"model":        DefaultProbeModel,
+		"instructions": "Reply OK",
+		"input": []map[string]any{{
+			"role":    "user",
+			"content": []map[string]any{{"type": "input_text", "text": "hi"}},
+		}},
+		"stream": true,
+		"store":  false,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.chatgptBase()+"/backend-api/codex/responses", bytes.NewReader(payload))
+	if err != nil {
+		return errors.New("无法创建深度探测请求")
+	}
+	c.applyHeaders(req.Header)
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("OpenAI-Beta", "responses=experimental")
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	if id := strings.TrimSpace(chatgptAccountID); id != "" {
+		req.Header.Set("chatgpt-account-id", id)
+	}
+	res, err := hc.Do(req)
+	if err != nil {
+		return requestError("深度探测请求失败", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
+		return responseError("深度探测失败", res, raw)
+	}
+	sc := bufio.NewScanner(io.LimitReader(res.Body, 1<<20))
+	sc.Buffer(make([]byte, 0, 16<<10), 256<<10)
+	var event string
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		switch {
+		case line == "":
+			continue
+		case strings.HasPrefix(line, "event:"):
+			event = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			continue
+		case !strings.HasPrefix(line, "data:"):
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		var ev map[string]any
+		if json.Unmarshal([]byte(data), &ev) != nil {
+			continue
+		}
+		typ, _ := ev["type"].(string)
+		if typ == "" {
+			typ = event
+		}
+		if typ == "error" || typ == "response.failed" {
+			return &streamError{c: classifyStreamFailure(ev, c.now())}
+		}
+		return nil // first valid event: the account can serve requests
+	}
+	return errors.New("深度探测未收到有效事件")
+}
+
+func classifyStreamFailure(ev map[string]any, now time.Time) Classification {
+	var errObj map[string]any
+	if resp, ok := ev["response"].(map[string]any); ok {
+		errObj, _ = resp["error"].(map[string]any)
+	}
+	if errObj == nil {
+		errObj, _ = ev["error"].(map[string]any)
+	}
+	if errObj == nil {
+		errObj = ev
+	}
+	raw, _ := json.Marshal(map[string]any{"error": errObj})
+	cl := ClassifyHTTP(0, nil, raw, now)
+	if cl.Code == "http_0" {
+		cl.Code, cl.Reason = "stream_failed", "深度探测返回失败事件"
+	}
+	return cl
+}
+
+// FetchUsageResult is FetchUsage plus the account plan reported by upstream.
+func (c *Client) FetchUsageResult(ctx context.Context, accessToken, chatgptAccountID, proxyURL string) (UsageResult, error) {
+	var out UsageResult
+	raw, err := c.fetchUsageRaw(ctx, accessToken, chatgptAccountID, proxyURL)
+	if err != nil {
+		return out, err
+	}
+	q, err := c.parseUsage(raw)
+	if err != nil {
+		return out, err
+	}
+	var plan struct {
+		PlanType string `json:"plan_type"`
+	}
+	_ = json.Unmarshal(raw, &plan)
+	return UsageResult{Quota: q, PlanType: strings.TrimSpace(plan.PlanType)}, nil
+}

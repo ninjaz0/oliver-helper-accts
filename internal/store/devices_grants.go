@@ -1231,6 +1231,7 @@ func findAlternativeShareAccountTx(tx *sql.Tx, tenantID, currentAccountID, devic
 		   AND a.mode IN ('idle','shared')
 		   AND a.refresh_owner = ?
 		   AND (a.at_expires_at = 0 OR a.at_expires_at > ?)
+		   AND NOT `+unhealthySQL+`
 		   AND (? = '' OR NOT EXISTS(SELECT 1 FROM grants g2 WHERE g2.device_id = ? AND g2.account_id = a.id AND g2.status IN ('active','standby','returning')))
 		   AND EXISTS(
 		     SELECT 1 FROM tenant_pools tp
@@ -1241,8 +1242,8 @@ func findAlternativeShareAccountTx(tx *sql.Tx, tenantID, currentAccountID, devic
 		         OR EXISTS(SELECT 1 FROM pool_accounts pa_orig WHERE pa_orig.account_id = ? AND pa_orig.pool_id = tp.pool_id)
 		       )
 		   )
-		 ORDER BY cur_grants ASC, a.at_expires_at DESC`,
-		currentAccountID, RefreshOwnerServer, now, deviceID, deviceID, tenantID, currentAccountID, tenantID, currentAccountID,
+		 ORDER BY CASE a.health_status WHEN 'healthy' THEN 0 ELSE 1 END, cur_grants ASC, a.at_expires_at DESC`,
+		currentAccountID, RefreshOwnerServer, now, now, deviceID, deviceID, tenantID, currentAccountID, tenantID, currentAccountID,
 	)
 	if err != nil {
 		return "", err

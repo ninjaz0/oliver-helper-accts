@@ -321,6 +321,10 @@ public struct LocalSnapshot: Codable, Equatable, Sendable {
     public var desktopRunning: Bool
     public var desktopHint: Bool
     public var logs: [LocalLogEntry]
+    // Optional so snapshots from older helpers still decode.
+    public var tenantAccessMode: String?
+    public var canRequestSwap: Bool?
+    public var pendingSwap: Bool?
 
     public init(
         enrolled: Bool = false,
@@ -342,7 +346,10 @@ public struct LocalSnapshot: Codable, Equatable, Sendable {
         appInfo: AppInfo = AppInfo(),
         desktopRunning: Bool = false,
         desktopHint: Bool = false,
-        logs: [LocalLogEntry] = []
+        logs: [LocalLogEntry] = [],
+        tenantAccessMode: String? = nil,
+        canRequestSwap: Bool? = nil,
+        pendingSwap: Bool? = nil
     ) {
         self.enrolled = enrolled
         self.authMode = authMode
@@ -364,6 +371,32 @@ public struct LocalSnapshot: Codable, Equatable, Sendable {
         self.desktopRunning = desktopRunning
         self.desktopHint = desktopHint
         self.logs = logs
+        self.tenantAccessMode = tenantAccessMode
+        self.canRequestSwap = canRequestSwap
+        self.pendingSwap = pendingSwap
+    }
+}
+
+/// Result of the `request_swap` IPC call.
+public struct SwapIPCResult: Decodable, Sendable {
+    public var status: String
+    public var autoSwapped: Bool
+    public var message: String
+    public var snapshot: LocalSnapshot
+}
+
+/// What the managed-pool swap control should show.
+public enum SwapControlState: Equatable, Sendable {
+    case hidden
+    case available
+    case pending
+
+    public var label: String? {
+        switch self {
+        case .hidden: return nil
+        case .available: return "申请换号"
+        case .pending: return "换号审批中"
+        }
     }
 }
 
@@ -407,6 +440,13 @@ public struct AccountSwitcherItem: Identifiable, Equatable, Sendable {
 
 /// Concise, plain-language presentation helpers (zero internal protocol jargon).
 public enum MinimalDisplay {
+    public static func swapControlState(for snapshot: LocalSnapshot) -> SwapControlState {
+        guard snapshot.enrolled else { return .hidden }
+        if snapshot.pendingSwap == true { return .pending }
+        if snapshot.canRequestSwap == true { return .available }
+        return .hidden
+    }
+
     public static func isReturnInFlight(for snapshot: LocalSnapshot) -> Bool {
         snapshot.returnStage == "uploading" || snapshot.returnStage == "wiping" || snapshot.returnStage == "confirming"
     }

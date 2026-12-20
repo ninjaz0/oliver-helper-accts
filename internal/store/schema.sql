@@ -16,6 +16,13 @@ CREATE TABLE IF NOT EXISTS tenants (
     max_shared_grants INTEGER NOT NULL DEFAULT 10 CHECK(max_shared_grants >= 0),
     max_leases INTEGER NOT NULL DEFAULT 2 CHECK(max_leases >= 0),
     expires_at INTEGER NOT NULL DEFAULT 0,
+    access_mode TEXT NOT NULL DEFAULT 'pool_free' CHECK(access_mode IN ('single','pool_free','pool_managed')),
+    single_account_id TEXT NOT NULL DEFAULT '',
+    current_account_id TEXT NOT NULL DEFAULT '',
+    swap_policy TEXT NOT NULL DEFAULT 'manual' CHECK(swap_policy IN ('manual','auto')),
+    swap_auto_triggers TEXT NOT NULL DEFAULT 'banned,auth_invalid,downgraded',
+    swap_silent_auto INTEGER NOT NULL DEFAULT 0,
+    swap_daily_limit INTEGER NOT NULL DEFAULT 3,
     created_at INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_username ON tenants(username) WHERE username <> '';
@@ -24,6 +31,7 @@ CREATE TABLE IF NOT EXISTS pools (
     id TEXT PRIMARY KEY,
     name TEXT UNIQUE NOT NULL,
     description TEXT NOT NULL DEFAULT '',
+    show_active_users INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL
 );
 
@@ -54,6 +62,16 @@ CREATE TABLE IF NOT EXISTS accounts (
     last_error TEXT NOT NULL DEFAULT '',
     quota_json TEXT NOT NULL DEFAULT '',
     quota_updated_at INTEGER NOT NULL DEFAULT 0,
+    health_status TEXT NOT NULL DEFAULT 'healthy' CHECK(health_status IN ('healthy','rate_limited','downgraded','banned','auth_invalid','probe_error')),
+    health_code TEXT NOT NULL DEFAULT '',
+    health_reason TEXT NOT NULL DEFAULT '',
+    health_probe_level TEXT NOT NULL DEFAULT '',
+    health_checked_at INTEGER NOT NULL DEFAULT 0,
+    rate_limit_reset_at INTEGER NOT NULL DEFAULT 0,
+    consec_403_count INTEGER NOT NULL DEFAULT 0,
+    consec_403_window_at INTEGER NOT NULL DEFAULT 0,
+    consec_401_count INTEGER NOT NULL DEFAULT 0,
+    expected_plan_type TEXT NOT NULL DEFAULT '',
     enc_tokens BLOB NOT NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
@@ -155,3 +173,24 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS swap_requests (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    device_id TEXT NOT NULL DEFAULT '',
+    old_account_id TEXT NOT NULL DEFAULT '',
+    new_account_id TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    trigger_source TEXT NOT NULL DEFAULT 'user_portal' CHECK(trigger_source IN ('user_portal','user_client','background_silent')),
+    probe_level TEXT NOT NULL DEFAULT '',
+    probe_health_status TEXT NOT NULL DEFAULT '',
+    probe_health_code TEXT NOT NULL DEFAULT '',
+    probe_detail TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','auto_approved','approved','rejected','failed')),
+    resolution_note TEXT NOT NULL DEFAULT '',
+    reviewed_by TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    resolved_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_swap_requests_tenant ON swap_requests(tenant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_swap_requests_status ON swap_requests(status, created_at DESC);

@@ -811,6 +811,12 @@ tbody tr:hover td {
   padding: 9px 12px;
   transition: border-color 150ms ease-out;
 }
+.select--sm {
+  width: auto;
+  max-width: 180px;
+  font-size: var(--text-sm);
+  padding: 5px 8px;
+}
 .input:focus, .select:focus, .textarea:focus {
   outline: none;
   border-color: var(--brand);

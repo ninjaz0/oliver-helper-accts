@@ -60,13 +60,6 @@ func requestError(operation string, err error) error {
 	}
 }
 
-func oauthResponseError(operation string, status int, raw []byte) error {
-	if isTerminalOAuthError(status, raw) {
-		return fmt.Errorf("%s (%d): %w", operation, status, ErrTerminalAuth)
-	}
-	return fmt.Errorf("%s (%d)", operation, status)
-}
-
 var terminalDescription = regexp.MustCompile(`(?i)\b(?:refresh_token_reused|token_revoked|invalid_grant)\b`)
 
 func isTerminalOAuthError(status int, raw []byte) bool {
@@ -82,9 +75,8 @@ func isTerminalOAuthError(status int, raw []byte) bool {
 	if nested != nil {
 		code, _ = nested["code"].(string)
 	}
-	switch strings.ToLower(strings.TrimSpace(code)) {
-	case "invalid_grant", "refresh_token_reused", "token_revoked", "invalid_token",
-		"account_suspended", "account_deactivated", "invalid_client":
+	code = strings.ToLower(strings.TrimSpace(code))
+	if authInvalidCodes[code] || isBannedCode(code) {
 		return true
 	}
 	for _, obj := range []map[string]any{body, nested} {

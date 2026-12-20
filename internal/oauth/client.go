@@ -427,7 +427,7 @@ func (c *Client) postTokenForm(ctx context.Context, form url.Values, prevRT, pro
 	defer res.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if res.StatusCode != http.StatusOK {
-		return nil, oauthResponseError("上游令牌请求失败", res.StatusCode, raw)
+		return nil, responseError("上游令牌请求失败", res, raw)
 	}
 
 	var tr tokenResponse
@@ -493,17 +493,21 @@ func (c *Client) Revoke(ctx context.Context, refreshToken, proxyURL string) erro
 
 // FetchUsage queries /backend-api/wham/usage for 5h/7d rate limit windows and credit balances.
 func (c *Client) FetchUsage(ctx context.Context, accessToken, chatgptAccountID, proxyURL string) (store.QuotaSnapshot, error) {
-	var snap store.QuotaSnapshot
+	res, err := c.FetchUsageResult(ctx, accessToken, chatgptAccountID, proxyURL)
+	return res.Quota, err
+}
+
+func (c *Client) fetchUsageRaw(ctx context.Context, accessToken, chatgptAccountID, proxyURL string) ([]byte, error) {
 	if strings.TrimSpace(accessToken) == "" {
-		return snap, errors.New("缺少 access_token")
+		return nil, errors.New("缺少 access_token")
 	}
 	hc, err := c.httpClient(proxyURL, 20*time.Second)
 	if err != nil {
-		return snap, err
+		return nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.chatgptBase()+"/backend-api/wham/usage", nil)
 	if err != nil {
-		return snap, errors.New("无法创建额度查询请求")
+		return nil, errors.New("无法创建额度查询请求")
 	}
 	c.applyHeaders(req.Header)
 	req.Header.Set("Authorization", "Bearer "+accessToken)
@@ -513,14 +517,18 @@ func (c *Client) FetchUsage(ctx context.Context, accessToken, chatgptAccountID, 
 
 	res, err := hc.Do(req)
 	if err != nil {
-		return snap, requestError("请求额度接口失败", err)
+		return nil, requestError("请求额度接口失败", err)
 	}
 	defer res.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if res.StatusCode != http.StatusOK {
-		return snap, oauthResponseError("额度查询失败", res.StatusCode, raw)
+		return nil, responseError("额度查询失败", res, raw)
 	}
+	return raw, nil
+}
 
+func (c *Client) parseUsage(raw []byte) (store.QuotaSnapshot, error) {
+	var snap store.QuotaSnapshot
 	type window struct {
 		UsedPercent        float64 `json:"used_percent"`
 		LimitWindowSeconds int64   `json:"limit_window_seconds"`

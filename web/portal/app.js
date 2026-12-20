@@ -11,6 +11,8 @@ import {
   renderQuotaMini,
   createToaster,
   setBusy,
+  portalHealthMeta,
+  swapStatusMeta,
 } from '../format.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -206,10 +208,24 @@ tenantSelect.addEventListener('change', () => {
 
 function tenantContext(source, tenant) {
   const pools = new Set(tenant.poolIds);
+  const mode = tenant.accessMode || 'pool_free';
+  const target = mode === 'single' ? tenant.singleAccountId : tenant.currentAccountId;
+  const shownPools = new Set((source.pools || []).filter((p) => p.showActiveUsers && pools.has(p.id)).map((p) => p.id));
+  let accounts = mode === 'pool_free'
+    ? source.accounts.filter((a) => a.poolIds?.some((id) => pools.has(id)))
+    : source.accounts.filter((a) => a.id === target);
+  if (source.role === 'platform') {
+    // Mirror the tenant-side visibility rule when previewing.
+    accounts = accounts.map((a) => ({ ...a, showActiveUsers: mode !== 'single' && a.poolIds?.some((id) => shownPools.has(id)) }));
+  }
+  const swapRequests = (source.swapRequests || []).filter((r) => r.tenantId === tenant.id);
   return {
     tenant,
+    mode,
+    swapRequests,
+    pendingSwap: swapRequests.some((r) => r.status === 'pending'),
     agentEndpoint: source.agentEndpoint,
-    accounts: source.accounts.filter((a) => a.poolIds?.some((id) => pools.has(id))),
+    accounts,
     devices: source.devices.filter((d) => d.tenantId === tenant.id),
     grants: source.grants.filter((g) => g.tenantId === tenant.id),
     auditLogs: source.auditLogs.filter((log) => log.tenantId === tenant.id),
@@ -261,30 +277,8 @@ function render() {
   }
   const online = snap.devices.filter((d) => d.status === 'active' && d.online).length;
 
-  content.innerHTML = `
-    <section class="quota-cards">
-      <div class="quota-card">
-        <div class="quota-card__top">
-          <span class="quota-card__label">设备</span>
-          <span class="quota-card__num">${tenant.activeDevices} / ${tenant.maxDevices}</span>
-        </div>
-        <progress class="meter meter--brand" max="100" value="${pct(tenant.activeDevices, tenant.maxDevices)}"></progress>
-        <span class="field__hint">在线 ${online}</span>
-      </div>
-      <div class="quota-card">
-        <div class="quota-card__top">
-          <span class="quota-card__label">A 模式</span>
-          <span class="quota-card__num">${tenant.activeShared}</span>
-        </div>
-      </div>
-      <div class="quota-card">
-        <div class="quota-card__top">
-          <span class="quota-card__label">B 模式</span>
-          <span class="quota-card__num">${tenant.activeLeases}</span>
-        </div>
-      </div>
-    </section>
-
+  const quotaHTML = renderQuotaCards(tenant, online, snap.mode !== 'pool_free');
+  const accountsHTML = snap.mode === 'pool_free' ? `
     <section class="panel">
       <div class="panel__head">
         <h2 class="panel__title">可用账号</h2>
@@ -296,7 +290,8 @@ function render() {
             ${snap.accounts.map((a) => {
               const dm = portalDispatchModeMeta(a.dispatchMode);
               const mm = portalAccountModeMeta(a.mode);
-              const canAssign = a.refreshOwner === 'server' && (
+              const hm = portalHealthMeta(a.healthStatus);
+              const canAssign = a.refreshOwner === 'server' && !isBlockedHealth(a.healthStatus) && (
                 a.dispatchMode === 'lease'
                   ? (a.mode === 'idle' && a.hasRefreshToken)
                   : a.dispatchMode === 'share'
@@ -306,11 +301,12 @@ function render() {
                 <div class="acc-tile__head">
                   <div>
                     <div class="cell-main">${esc(a.label)}</div>
-                    <div class="cell-sub">${esc(a.planType || 'ChatGPT')}${a.dispatchMode === 'share' ? ` · ${a.activeUsers} 人使用` : ''}</div>
+                    <div class="cell-sub">${esc(a.planType || 'ChatGPT')}${a.showActiveUsers && a.dispatchMode === 'share' ? ` · ${a.activeUsers} 人使用` : ''}</div>
                   </div>
                   <div class="cell-badges">
                     <span class="badge ${dm.cls}">${esc(dm.label)}</span>
                     ${a.mode !== 'idle' || !a.dispatchMode ? `<span class="badge ${mm.cls}">${esc(mm.label)}</span>` : ''}
+                    ${hm ? `<span class="badge ${hm.cls}">${esc(hm.label)}</span>` : ''}
                   </div>
                 </div>
                 ${renderQuotaMini(a.quota, state.quotaRefreshing && !a.quota)}
@@ -323,6 +319,8 @@ function render() {
           </div>`}
     </section>
 
+` : renderMyAccount(snap);
+  const grantsHTML = snap.mode === 'pool_free' ? `
     <section class="panel">
       <div class="panel__head">
         <h2 class="panel__title">生效授权</h2>
@@ -356,6 +354,8 @@ function render() {
           </table></div>`}
     </section>
 
+` : '';
+  const devicesHTML = `
     <section class="panel">
       <div class="panel__head">
         <h2 class="panel__title">设备</h2>
@@ -390,6 +390,9 @@ function render() {
           </table></div>`}
     </section>
 
+`;
+  const swapsHTML = snap.mode === 'pool_managed' ? renderSwapHistory(snap) : '';
+  const logsHTML = `
     <section class="panel">
       <div class="panel__head">
         <h2 class="panel__title">最近记录</h2>
@@ -407,7 +410,135 @@ function render() {
             </tbody>
           </table></div>`}
     </section>
-  `;
+`;
+  content.innerHTML = quotaHTML + accountsHTML + grantsHTML + devicesHTML + swapsHTML + logsHTML;
+}
+
+function isBlockedHealth(status) {
+  return status === 'banned' || status === 'auth_invalid';
+}
+
+function renderQuotaCards(tenant, online, compact) {
+  return `
+    <section class="quota-cards">
+      <div class="quota-card">
+        <div class="quota-card__top">
+          <span class="quota-card__label">设备</span>
+          <span class="quota-card__num">${tenant.activeDevices} / ${tenant.maxDevices}</span>
+        </div>
+        <progress class="meter meter--brand" max="100" value="${pct(tenant.activeDevices, tenant.maxDevices)}"></progress>
+        <span class="field__hint">在线 ${online}</span>
+      </div>
+      ${compact ? '' : `<div class="quota-card">
+        <div class="quota-card__top">
+          <span class="quota-card__label">A 模式</span>
+          <span class="quota-card__num">${tenant.activeShared}</span>
+        </div>
+      </div>
+      <div class="quota-card">
+        <div class="quota-card__top">
+          <span class="quota-card__label">B 模式</span>
+          <span class="quota-card__num">${tenant.activeLeases}</span>
+        </div>
+      </div>`}
+    </section>
+
+`;
+}
+
+function renderMyAccount(snap) {
+  const a = snap.accounts[0];
+  const managed = snap.mode === 'pool_managed';
+  const swapBtn = managed
+    ? (snap.pendingSwap
+      ? '<button type="button" class="btn btn--sm" disabled>换号审批中</button>'
+      : '<button type="button" class="btn btn--primary btn--sm" data-p-action="swap">申请换号</button>')
+    : '';
+  if (!a) {
+    return `<section class="panel">
+      <div class="panel__head"><h2 class="panel__title">我的账号</h2>${swapBtn}</div>
+      <div class="empty"><div class="empty__title">暂未分配账号</div></div>
+    </section>`;
+  }
+  const dm = portalDispatchModeMeta(a.dispatchMode);
+  const hm = portalHealthMeta(a.healthStatus);
+  return `<section class="panel">
+    <div class="panel__head"><h2 class="panel__title">我的账号</h2>${swapBtn}</div>
+    <div class="portal-account-grid">
+      <div class="acc-tile">
+        <div class="acc-tile__head">
+          <div>
+            <div class="cell-main">${esc(a.label)}</div>
+            <div class="cell-sub">${esc(a.planType || 'ChatGPT')}${a.showActiveUsers && a.dispatchMode === 'share' ? ` · ${a.activeUsers} 人使用` : ''}</div>
+          </div>
+          <div class="cell-badges">
+            <span class="badge ${dm.cls}">${esc(dm.label)}</span>
+            ${hm ? `<span class="badge ${hm.cls}">${esc(hm.label)}</span>` : ''}
+          </div>
+        </div>
+        ${renderQuotaMini(a.quota, state.quotaRefreshing && !a.quota)}
+        ${a.healthStatus === 'rate_limited' && a.rateLimitResetAt ? `<div class="acc-tile__foot"><span class="muted">${esc(fmtRemaining(a.rateLimitResetAt))}</span></div>` : ''}
+      </div>
+    </div>
+  </section>`;
+}
+
+function renderSwapHistory(snap) {
+  if (!snap.swapRequests.length) return '';
+  return `<section class="panel">
+    <div class="panel__head"><h2 class="panel__title">换号记录</h2></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>时间</th><th>原账号</th><th>新账号</th><th>状态</th></tr></thead>
+      <tbody>
+        ${snap.swapRequests.slice(0, 20).map((r) => {
+          const sm = swapStatusMeta(r.status);
+          return `<tr>
+            <td class="num muted">${esc(fmtDateTime(r.createdAt))}</td>
+            <td>${esc(r.oldAccountLabel || '—')}</td>
+            <td>${r.newAccountLabel ? esc(r.newAccountLabel) : '<span class="muted">—</span>'}</td>
+            <td><span class="badge ${sm.cls}">${esc(sm.label)}</span>${r.reason ? `<div class="cell-sub">${esc(r.reason)}</div>` : ''}</td>
+          </tr>`;
+        }).join('')}
+      </tbody>
+    </table></div>
+  </section>`;
+}
+
+function openSwapModal() {
+  const snap = state.context;
+  if (!snap || snap.mode !== 'pool_managed' || snap.pendingSwap) return;
+  openModal(
+    '申请换号',
+    `<form id="ps-form" class="form-stack">
+      <div class="field">
+        <label class="field__label" for="ps-reason">原因（可选）</label>
+        <input id="ps-reason" class="input" maxlength="200">
+      </div>
+      <div id="ps-err" class="form-error" hidden></div>
+    </form>`,
+    `<button type="button" class="btn" id="ps-cancel">取消</button>
+     <button type="submit" form="ps-form" class="btn btn--primary" id="ps-ok">提交</button>`
+  );
+  $('#ps-cancel').addEventListener('click', closeModal);
+  $('#ps-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = $('#ps-ok');
+    const errEl = $('#ps-err');
+    errEl.hidden = true;
+    setBusy(btn, true, '检测中…');
+    try {
+      const tenantId = state.snap?.role === 'platform' ? snap.tenant.id : '';
+      const res = await api.requestSwap($('#ps-reason').value.trim(), tenantId);
+      toast(res.message || (res.autoSwapped ? '已自动换号' : '已提交换号申请'), 'success');
+      if (btn.isConnected) closeModal();
+      await refresh(true);
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.hidden = false;
+    } finally {
+      setBusy(btn, false);
+    }
+  });
 }
 
 function openGrantModal(preselectAccountId = '') {
@@ -422,7 +553,7 @@ function openGrantModal(preselectAccountId = '') {
 
   function draw(accountId = preselectAccountId, deviceId = '') {
     const eligible = snap.accounts.filter((a) => {
-      if (a.refreshOwner !== 'server') return false;
+      if (a.refreshOwner !== 'server' || isBlockedHealth(a.healthStatus)) return false;
       if (kind === 'share') return a.dispatchMode === 'share' && (a.mode === 'idle' || a.mode === 'shared');
       return a.dispatchMode === 'lease' && a.mode === 'idle' && a.hasRefreshToken;
     });
@@ -521,6 +652,7 @@ $('#portal-content').addEventListener('click', async (e) => {
   const act = e.target.closest('[data-p-action]');
   if (act) {
     if (act.dataset.pAction === 'grant') openGrantModal();
+    else if (act.dataset.pAction === 'swap') openSwapModal();
     return;
   }
   const assignBtn = e.target.closest('[data-p-assign]');

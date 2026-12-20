@@ -92,6 +92,7 @@ export const api = {
   checkAllUsage: (force = false, opts) => request('POST', '/api/accounts/check-usage', { force }, opts),
   markAccountLost: (id, reason, opts) => request('POST', `/api/accounts/${encodeURIComponent(id)}/mark-lost`, { reason }, opts),
   deleteAccount: (id, opts) => request('DELETE', `/api/accounts/${encodeURIComponent(id)}`, undefined, opts),
+  probeAccount: (id, deep = true, opts) => request('POST', `/api/accounts/${encodeURIComponent(id)}/probe`, { deep }, { timeoutMs: 90000, ...opts }),
 
   // Tenants & Pools
   createTenant: (payload, opts) => request('POST', '/api/tenants', payload, opts),
@@ -107,6 +108,11 @@ export const api = {
   createGrant: (payload, opts) => request('POST', '/api/grants', payload, opts),
   releaseGrant: (id, force = false, opts) => request('POST', `/api/grants/${encodeURIComponent(id)}/release`, { force }, opts),
   rotateGrant: (id, targetAccountId = '', opts) => request('POST', `/api/grants/${encodeURIComponent(id)}/rotate`, { targetAccountId }, opts),
+
+  // Managed-pool swap requests
+  requestSwap: (reason = '', tenantId = '', opts) => request('POST', '/api/swap-requests', { reason, tenantId }, { timeoutMs: 90000, ...opts }),
+  approveSwap: (id, targetAccountId = '', note = '', opts) => request('POST', `/api/swap-requests/${encodeURIComponent(id)}/approve`, { targetAccountId, note }, { timeoutMs: 90000, ...opts }),
+  rejectSwap: (id, note = '', opts) => request('POST', `/api/swap-requests/${encodeURIComponent(id)}/reject`, { note }, opts),
 };
 
 // A refresh requested during a fetch (e.g. after a mutation) invalidates that

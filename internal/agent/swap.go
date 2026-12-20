@@ -1,0 +1,163 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+)
+
+// RemoteSwapState is the access-mode part of GET /agent/v1/state.
+type RemoteSwapState struct {
+	TenantAccessMode string `json:"tenantAccessMode"`
+	CanRequestSwap   bool   `json:"canRequestSwap"`
+	PendingSwap      bool   `json:"pendingSwap"`
+}
+
+// RemoteDeviceState is the subset of GET /agent/v1/state the local UI needs.
+type RemoteDeviceState struct {
+	Grants []store.DeviceGrantView `json:"grants"`
+	RemoteSwapState
+}
+
+// FetchRemoteDeviceState calls GET /agent/v1/state and decodes grants plus swap state.
+// Older servers omit the swap fields, which decode as pool_free without swap.
+func FetchRemoteDeviceState(ctx context.Context, serverURL string, hc *http.Client) (RemoteDeviceState, error) {
+	var out RemoteDeviceState
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(serverURL, "/")+"/agent/v1/state", nil)
+	if err != nil {
+		return out, err
+	}
+	res, err := hc.Do(req)
+	if err != nil {
+		return out, err
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(res.Body, (2<<20)+1))
+	if err != nil {
+		return out, err
+	}
+	if len(body) > 2<<20 {
+		return out, errors.New("服务端授权列表超过大小限制")
+	}
+	if res.StatusCode != http.StatusOK {
+		return out, fmt.Errorf("查询授权列表失败 (%d): %s", res.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return out, err
+	}
+	if out.Grants == nil {
+		out.Grants = []store.DeviceGrantView{}
+	}
+	if out.TenantAccessMode == "" {
+		out.TenantAccessMode = store.AccessPoolFree
+	}
+	return out, nil
+}
+
+// SwapResult is the response of POST /agent/v1/swap-request.
+type SwapResult struct {
+	Status          string `json:"status"` // auto_approved | pending
+	AutoSwapped     bool   `json:"autoSwapped"`
+	Duplicate       bool   `json:"duplicate"`
+	NewAccountLabel string `json:"newAccountLabel,omitempty"`
+	Message         string `json:"message"`
+}
+
+// RequestRemoteSwap calls POST /agent/v1/swap-request.
+func RequestRemoteSwap(ctx context.Context, serverURL string, hc *http.Client, reason string) (SwapResult, error) {
+	var out SwapResult
+	raw, _ := json.Marshal(map[string]string{"reason": strings.TrimSpace(reason)})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(serverURL, "/")+"/agent/v1/swap-request", bytes.NewReader(raw))
+	if err != nil {
+		return out, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := hc.Do(req)
+	if err != nil {
+		return out, err
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(res.Body, 64*1024))
+	if res.StatusCode != http.StatusOK {
+		var errBody struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(body, &errBody) == nil && strings.TrimSpace(errBody.Error) != "" {
+			return out, errors.New(strings.TrimSpace(errBody.Error))
+		}
+		return out, fmt.Errorf("申请换号失败 (%d)", res.StatusCode)
+	}
+	return out, json.Unmarshal(body, &out)
+}
+
+// SwapIPCResult is returned by the request_swap IPC command.
+type SwapIPCResult struct {
+	Status      string        `json:"status"`
+	AutoSwapped bool          `json:"autoSwapped"`
+	Message     string        `json:"message"`
+	Snapshot    LocalSnapshot `json:"snapshot"`
+}
+
+func (s *LocalIPCServer) handleRequestSwap(ctx context.Context, raw json.RawMessage) (any, error) {
+	var p struct {
+		Reason string `json:"reason"`
+	}
+	if len(raw) > 0 && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, errors.New("参数格式无效")
+		}
+	}
+	if r := []rune(strings.TrimSpace(p.Reason)); len(r) > 200 {
+		p.Reason = string(r[:200])
+	}
+	s.mu.Lock()
+	srvURL := s.cfg.ServerURL
+	enrolled := s.isEnrolledLocked()
+	var hc *http.Client
+	var err error
+	if enrolled {
+		hc, _, err = s.buildClientLocked()
+	}
+	s.mu.Unlock()
+	if !enrolled || srvURL == "" {
+		return nil, errors.New("请先登录")
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer hc.CloseIdleConnections()
+	rctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	res, err := RequestRemoteSwap(rctx, srvURL, hc, p.Reason)
+	cancel()
+	if err != nil {
+		s.mu.Lock()
+		s.appendLogLocked("error", "申请换号失败: "+err.Error())
+		s.mu.Unlock()
+		return nil, err
+	}
+	_ = s.refreshCloudGrants(ctx)
+	msg := "已提交换号申请，等待管理员审批"
+	switch {
+	case res.AutoSwapped:
+		msg = "已自动换号"
+		if res.NewAccountLabel != "" {
+			msg += "：" + res.NewAccountLabel
+		}
+	case res.Duplicate:
+		msg = "换号申请审批中"
+	}
+	s.mu.Lock()
+	s.appendLogLocked("swap", msg)
+	s.mu.Unlock()
+	snap := s.Snapshot()
+	s.broadcast(ipcPush{Event: "snapshot", Data: snap})
+	return SwapIPCResult{Status: res.Status, AutoSwapped: res.AutoSwapped, Message: msg, Snapshot: snap}, nil
+}
