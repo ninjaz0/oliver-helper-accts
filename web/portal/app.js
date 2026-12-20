@@ -78,7 +78,9 @@ function returnToLogin() {
   $('#portal-content').replaceChildren();
   $('#portal-tenant-select').replaceChildren();
   $('#portal-tenant-name').textContent = '';
+  $('#portal-brand-tenant').hidden = true;
   $('#portal-tenant-meta').textContent = '';
+  $('#portal-tenant-meta').hidden = true;
   $('#portal-login-error').hidden = true;
   const user = $('#portal-user');
   if (user) user.value = '';
@@ -264,7 +266,6 @@ function tenantContext(source, tenant) {
     accounts,
     devices: source.devices.filter((d) => d.tenantId === tenant.id),
     grants: source.grants.filter((g) => g.tenantId === tenant.id),
-    auditLogs: source.auditLogs.filter((log) => log.tenantId === tenant.id),
   };
 }
 
@@ -292,9 +293,11 @@ function render() {
   } else {
     tenantSelect.replaceChildren();
   }
-  $('#portal-tenant-name').textContent = tenant ? tenant.name : 'Oliver ACCTS';
+  $('#portal-tenant-name').textContent = tenant ? tenant.name : '';
+  $('#portal-brand-tenant').hidden = !tenant;
   // The tenant account itself never expires; validity lives on each pool.
   $('#portal-tenant-meta').textContent = tenant ? tenant.planName : '';
+  $('#portal-tenant-meta').hidden = !(tenant && tenant.planName);
   const content = $('#portal-content');
   if (!tenant) {
     content.innerHTML = `
@@ -346,7 +349,7 @@ function render() {
       </div>
       ${snap.accounts.length === 0
         ? snap.activePools.length === 0
-          ? `<div class="empty"><div class="empty__title">当前暂无有效账号池</div><div class="empty__desc">请联系管理员开通或续期，设备与历史记录不受影响。</div></div>`
+          ? `<div class="empty"><div class="empty__title">当前暂无有效账号池</div><div class="empty__desc">请联系管理员开通或续期，已登记设备不受影响。</div></div>`
           : `<div class="empty"><div class="empty__title">暂无可用账号</div></div>`
         : `<div class="portal-account-grid">
             ${snap.accounts.map((a) => {
@@ -385,7 +388,7 @@ function render() {
   const grantsHTML = snap.mode === 'pool_free' ? `
     <section class="panel">
       <div class="panel__head">
-        <h2 class="panel__title">生效授权</h2>
+        <h2 class="panel__title">已分配授权</h2>
       </div>
       ${snap.grants.length === 0
         ? `<div class="empty"><div class="empty__title">暂无授权</div></div>`
@@ -457,26 +460,7 @@ function render() {
 
 `;
   const swapsHTML = snap.mode === 'pool_managed' ? renderSwapHistory(snap) : '';
-  const logsHTML = `
-    <section class="panel">
-      <div class="panel__head">
-        <h2 class="panel__title">最近记录</h2>
-      </div>
-      ${snap.auditLogs.length === 0
-        ? `<div class="empty"><div class="empty__title">暂无记录</div></div>`
-        : `<div class="table-wrap"><table>
-            <thead><tr><th>时间</th><th>操作</th><th>详情</th></tr></thead>
-            <tbody>
-              ${snap.auditLogs.slice(0, 20).map((l) => `<tr>
-                <td class="num muted">${esc(fmtDateTime(l.at))}</td>
-                <td class="cell-main">${esc(l.action)}</td>
-                <td>${esc(l.detail)}</td>
-              </tr>`).join('')}
-            </tbody>
-          </table></div>`}
-    </section>
-`;
-  content.innerHTML = quotaHTML + accountsHTML + grantsHTML + devicesHTML + swapsHTML + logsHTML;
+  content.innerHTML = quotaHTML + accountsHTML + grantsHTML + devicesHTML + swapsHTML;
 }
 
 function isBlockedHealth(status) {
@@ -489,22 +473,30 @@ function renderQuotaCards(tenant, online, compact) {
       <div class="quota-card">
         <div class="quota-card__top">
           <span class="quota-card__label">设备</span>
-          <span class="quota-card__num">${tenant.activeDevices} / ${tenant.maxDevices}</span>
+          <span class="quota-card__num">${tenant.activeDevices}<span class="quota-card__of"> / ${tenant.maxDevices}</span></span>
         </div>
         <progress class="meter meter--brand" max="100" value="${pct(tenant.activeDevices, tenant.maxDevices)}"></progress>
-        <span class="field__hint">在线 ${online}</span>
+      </div>
+      <div class="quota-card">
+        <div class="quota-card__top">
+          <span class="quota-card__label">在线</span>
+          <span class="quota-card__num">${online}</span>
+        </div>
+        <span class="quota-card__hint"><span class="dot ${online > 0 ? 'dot--online' : 'dot--offline'}"></span>${online > 0 ? '设备在线' : '暂无在线设备'}</span>
       </div>
       ${compact ? '' : `<div class="quota-card">
         <div class="quota-card__top">
           <span class="quota-card__label">A 模式</span>
           <span class="quota-card__num">${tenant.activeShared}</span>
         </div>
+        <span class="quota-card__hint">生效授权</span>
       </div>
       <div class="quota-card">
         <div class="quota-card__top">
           <span class="quota-card__label">B 模式</span>
           <span class="quota-card__num">${tenant.activeLeases}</span>
         </div>
+        <span class="quota-card__hint">生效授权</span>
       </div>`}
     </section>
 
@@ -544,7 +536,7 @@ function renderMyAccount(snap) {
   if (!a) {
     const emptyTitle = managed && snap.activePools.length === 0 ? '当前暂无有效账号池' : '暂未分配账号';
     const emptyDesc = managed && snap.activePools.length === 0
-      ? '<div class="empty__desc">请联系管理员开通或续期，设备与历史记录不受影响。</div>'
+      ? '<div class="empty__desc">请联系管理员开通或续期，已登记设备不受影响。</div>'
       : '';
     return `${poolsHTML}<section class="panel">
       <div class="panel__head"><h2 class="panel__title">我的账号</h2>${swapBtn}</div>
@@ -558,22 +550,24 @@ function renderMyAccount(snap) {
   if (a.healthStatus === 'rate_limited' && a.rateLimitResetAt) footParts.push(`限流恢复：${fmtRemaining(a.rateLimitResetAt)}`);
   return `${poolsHTML}<section class="panel">
     <div class="panel__head"><h2 class="panel__title">我的账号</h2>${swapBtn}</div>
-    <div class="portal-account-grid">
-      <div class="acc-tile">
-        <div class="acc-tile__head">
-          <div>
-            <div class="cell-main">${esc(a.label)}</div>
-            <div class="cell-sub">${esc(a.planType || 'ChatGPT')}${a.showActiveUsers && a.dispatchMode === 'share' ? ` · ${a.activeUsers} 人使用` : ''}</div>
-          </div>
-          <div class="cell-badges">
+    <div class="account-hero">
+      <div class="account-hero__id">
+        <span class="account-hero__avatar" aria-hidden="true">${esc(([...(a.label || '').trim()][0] || '?').toUpperCase())}</span>
+        <div class="account-hero__text">
+          <div class="account-hero__name">${esc(a.label)}</div>
+          <div class="cell-sub">${esc(a.planType || 'ChatGPT')}${a.showActiveUsers && a.dispatchMode === 'share' ? ` · ${a.activeUsers} 人使用` : ''}</div>
+          <div class="cell-badges account-hero__badges">
             <span class="badge ${dm.cls}">${esc(dm.label)}</span>
             ${hm ? `<span class="badge ${hm.cls}">${esc(hm.label)}</span>` : ''}
           </div>
         </div>
+      </div>
+      <div class="account-hero__quota">
+        <div class="account-hero__label">额度</div>
         ${renderQuotaMini(a.quota, state.quotaRefreshing && !a.quota)}
-        ${footParts.length ? `<div class="acc-tile__foot"><span class="muted">${esc(footParts.join(' · '))}</span></div>` : ''}
       </div>
     </div>
+    ${footParts.length ? `<div class="account-hero__foot">${esc(footParts.join(' · '))}</div>` : ''}
   </section>`;
 }
 

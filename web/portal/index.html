@@ -10,7 +10,8 @@
   <script type="module" src="app.js"></script>
 </head>
 <body>
-  <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <svg class="sprite" aria-hidden="true">
+    <symbol id="i-brand" viewBox="0 0 64 64"><circle cx="24" cy="32" r="10" fill="none" stroke="#ffffff" stroke-width="6"/><circle cx="45.5" cy="32" r="5.5" fill="#3b82f6" stroke="none"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.3-4L4 9M4 4v5h5M4 13a8 8 0 0 0 14.3 4l1.7-2M20 20v-5h-5"/></symbol>
     <symbol id="i-logout" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></symbol>
@@ -24,7 +25,7 @@
   <main id="portal-boot" class="center-stage">
     <section class="auth-card">
       <div class="auth-brand">
-        <span class="brand-mark brand-mark--lg">OH</span>
+        <span class="brand-mark brand-mark--lg" aria-hidden="true"><svg class="brand-mark__glyph"><use href="#i-brand"></use></svg></span>
         <div>
           <div class="auth-brand__name">Oliver ACCTS</div>
           <div class="auth-brand__sub">连接中…</div>
@@ -41,7 +42,7 @@
   <main id="portal-login" class="center-stage" hidden>
     <section class="auth-card">
       <div class="auth-brand">
-        <span class="brand-mark brand-mark--lg">OH</span>
+        <span class="brand-mark brand-mark--lg" aria-hidden="true"><svg class="brand-mark__glyph"><use href="#i-brand"></use></svg></span>
         <div>
           <div class="auth-brand__name">Oliver ACCTS</div>
           <div class="auth-brand__sub">客户门户</div>
@@ -75,10 +76,12 @@
     <header class="portal-header">
       <div class="portal-header__inner">
         <div class="portal-brand">
-          <span class="brand-mark">OH</span>
-          <div>
-            <div class="portal-brand__name" id="portal-tenant-name">Oliver ACCTS</div>
-            <div class="portal-brand__sub" id="portal-tenant-meta"></div>
+          <span class="brand-mark" aria-hidden="true"><svg class="brand-mark__glyph"><use href="#i-brand"></use></svg></span>
+          <span class="portal-brand__product">Oliver ACCTS</span>
+          <div class="portal-brand__tenant" id="portal-brand-tenant" hidden>
+            <span class="portal-brand__sep" aria-hidden="true"></span>
+            <span class="portal-brand__name" id="portal-tenant-name"></span>
+            <span class="badge badge--neutral portal-brand__sub" id="portal-tenant-meta" hidden></span>
           </div>
         </div>
         <div class="topbar__actions">

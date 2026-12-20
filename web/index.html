@@ -10,7 +10,8 @@
   <script type="module" src="app.js"></script>
 </head>
 <body>
-  <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <svg class="sprite" aria-hidden="true">
+    <symbol id="i-brand" viewBox="0 0 64 64"><circle cx="24" cy="32" r="10" fill="none" stroke="#ffffff" stroke-width="6"/><circle cx="45.5" cy="32" r="5.5" fill="#3b82f6" stroke="none"/></symbol>
     <symbol id="i-overview" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="8" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="11" width="7" height="10" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></symbol>
     <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m10.8 12.2 8.7-8.7M16.5 6.5l2.5 2.5M14 9l2 2"/></symbol>
     <symbol id="i-tenants" viewBox="0 0 24 24"><path d="M4 20V5a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2v15M15 9h3a2 2 0 0 1 2 2v9M2 20h20M8 7h3M8 11h3M8 15h3"/></symbol>
@@ -34,7 +35,7 @@
   <main id="view-boot" class="center-stage">
     <section class="auth-card">
       <div class="auth-brand">
-        <span class="brand-mark brand-mark--lg">OH</span>
+        <span class="brand-mark brand-mark--lg" aria-hidden="true"><svg class="brand-mark__glyph"><use href="#i-brand"></use></svg></span>
         <div>
           <div class="auth-brand__name">Oliver ACCTS</div>
           <div class="auth-brand__sub">连接中…</div>
@@ -51,7 +52,7 @@
   <main id="view-login" class="center-stage" hidden>
     <section class="auth-card">
       <div class="auth-brand">
-        <span class="brand-mark brand-mark--lg">OH</span>
+        <span class="brand-mark brand-mark--lg" aria-hidden="true"><svg class="brand-mark__glyph"><use href="#i-brand"></use></svg></span>
         <div>
           <div class="auth-brand__name">Oliver ACCTS</div>
           <div class="auth-brand__sub">管理控制台</div>
@@ -80,7 +81,7 @@
   <div id="view-app" class="shell" hidden>
     <aside id="sidebar" class="sidebar">
       <div class="sidebar__brand">
-        <span class="brand-mark">OH</span>
+        <span class="brand-mark" aria-hidden="true"><svg class="brand-mark__glyph"><use href="#i-brand"></use></svg></span>
         <div>
           <div class="sidebar__title">Oliver ACCTS</div>
           <div class="sidebar__role" id="sidebar-role">平台</div>
