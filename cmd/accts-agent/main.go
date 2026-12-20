@@ -49,6 +49,9 @@ func main() {
 		os.Exit(2)
 	}
 
+	if action == "serve-local" || action == "run" {
+		defer agent.StartProcessLog(*stateDir, "agent", agent.Build)()
+	}
 	var explicitHomes []string
 	if strings.TrimSpace(*codexHomesFlag) != "" {
 		for _, p := range strings.Split(*codexHomesFlag, ",") {

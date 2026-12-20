@@ -288,7 +288,7 @@ func servePeer(ctx context.Context, c *Core, peer *ipcPeer) {
 		}
 	}()
 	scanner := bufio.NewScanner(peer.conn)
-	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+	scanner.Buffer(make([]byte, 0, 64*1024), 2<<20)
 	for scanner.Scan() {
 		if ctx.Err() != nil {
 			return

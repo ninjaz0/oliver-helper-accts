@@ -130,6 +130,10 @@ func TestReadOnlyCoreRejectsMutations(t *testing.T) {
 			for _, m := range CoreMethods {
 				_, err := c.Call(t.Context(), m, []byte("{"))
 				switch m {
+				case "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report":
+					if err == nil || err.Error() != "上报参数无效" {
+						t.Fatalf("%s 应在只读模式下可用: %v", m, err)
+					}
 				case "hello":
 					continue
 				case "export_diagnostics", "get_snapshot":

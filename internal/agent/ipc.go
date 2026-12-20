@@ -25,19 +25,20 @@ const DefaultServerURL = "https://accts.nevas.dev"
 
 // UIConfig stores non-sensitive desktop client preferences in <stateDir>/ui-config.json (0600).
 type UIConfig struct {
-	TenantID       string   `json:"tenantId,omitempty"`
-	ServerURL      string   `json:"serverUrl"`
-	CAPath         string   `json:"caPath,omitempty"`
-	DeviceName     string   `json:"deviceName,omitempty"`
-	Username       string   `json:"username,omitempty"`
-	TenantName     string   `json:"tenantName,omitempty"`
-	DeviceID       string   `json:"deviceId,omitempty"`
-	PortalURL      string   `json:"portalUrl,omitempty"`
-	CodexHomes     []string `json:"codexHomes,omitempty"`
-	InsecureLocal  bool     `json:"insecureLocal,omitempty"`
-	NotifyExpiry   bool     `json:"notifyExpiry"`
-	BackgroundMode bool     `json:"backgroundMode"`
-	Theme          string   `json:"theme,omitempty"` // "" | "system" | "light" | "dark"
+	TenantID             string   `json:"tenantId,omitempty"`
+	ServerURL            string   `json:"serverUrl"`
+	CAPath               string   `json:"caPath,omitempty"`
+	DeviceName           string   `json:"deviceName,omitempty"`
+	Username             string   `json:"username,omitempty"`
+	TenantName           string   `json:"tenantName,omitempty"`
+	DeviceID             string   `json:"deviceId,omitempty"`
+	PortalURL            string   `json:"portalUrl,omitempty"`
+	CodexHomes           []string `json:"codexHomes,omitempty"`
+	InsecureLocal        bool     `json:"insecureLocal,omitempty"`
+	AutoSendCrashReports bool     `json:"autoSendCrashReports"`
+	NotifyExpiry         bool     `json:"notifyExpiry"`
+	BackgroundMode       bool     `json:"backgroundMode"`
+	Theme                string   `json:"theme,omitempty"` // "" | "system" | "light" | "dark"
 }
 
 // GrantSnapshot is the whitelisted, non-sensitive grant view exposed to local UI clients.
@@ -280,6 +281,11 @@ func (c *Core) appendLogLocked(kind, detail string) {
 	if detail == "" {
 		return
 	}
+	level := "INFO"
+	if kind == "error" {
+		level = "ERROR"
+	}
+	_ = ProcessLog(c.stateDir, "agent").Line(level, kind, detail)
 	c.logs = append([]LocalLogEntry{{
 		At:     time.Now().UTC().Format(time.RFC3339),
 		Kind:   kind,
@@ -421,6 +427,16 @@ func (c *Core) handleDaemonEvent(gen uint64, ev DaemonEvent) {
 	switch ev.Kind {
 	case "connection":
 		c.connectionState = ev.State
+		level := "INFO"
+		if ev.State != "online" {
+			level = "WARN"
+		} else {
+			select {
+			case c.reportWake <- struct{}{}:
+			default:
+			}
+		}
+		_ = ProcessLog(c.stateDir, "agent").Line(level, "connection", ev.State+" "+ev.Detail)
 		if ev.State == "online" {
 			c.lastError = ""
 			shouldRefreshGrants = true
@@ -733,6 +749,14 @@ func (c *Core) Snapshot() LocalSnapshot {
 }
 
 func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	switch method {
+	case "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report":
+		var p ReportParams
+		if len(raw) > 0 && json.Unmarshal(raw, &p) != nil {
+			return nil, errors.New("上报参数无效")
+		}
+		return c.reports.Call(ctx, method, p)
+	}
 	// A failed handoff is cancelled by the UI retiring its journal.
 	if c.handoff.Load() {
 		c.opMu.Lock()
@@ -1489,10 +1513,11 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 
 	case "update_preferences":
 		var p struct {
-			NotifyExpiry   *bool   `json:"notifyExpiry"`
-			BackgroundMode *bool   `json:"backgroundMode"`
-			PortalURL      *string `json:"portalUrl"`
-			Theme          *string `json:"theme"`
+			AutoSendCrashReports *bool   `json:"autoSendCrashReports"`
+			NotifyExpiry         *bool   `json:"notifyExpiry"`
+			BackgroundMode       *bool   `json:"backgroundMode"`
+			PortalURL            *string `json:"portalUrl"`
+			Theme                *string `json:"theme"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, errors.New("参数格式无效")
@@ -1511,6 +1536,9 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			}
 		}
 		c.mu.Lock()
+		if p.AutoSendCrashReports != nil {
+			c.cfg.AutoSendCrashReports = *p.AutoSendCrashReports
+		}
 		if p.NotifyExpiry != nil {
 			c.cfg.NotifyExpiry = *p.NotifyExpiry
 		}

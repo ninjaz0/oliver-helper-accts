@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -39,7 +40,7 @@ var CoreMethods = []string{
 	"check_update",
 	"apply_update",
 	"dismiss_desktop_hint",
-	"export_diagnostics",
+	"export_diagnostics", "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report",
 	"login",
 	"logout",
 	"enroll",
@@ -83,6 +84,8 @@ type coreSubscriber struct {
 // all UI operations. It is transport-agnostic: the Unix socket server (ServeUnix) and
 // in-process desktop shells both drive it through Run, Call, Subscribe and Snapshot.
 type Core struct {
+	reports    Reporter
+	reportWake chan struct{}
 	// Set before Run. LegacyV1 is an explicit compatibility opt-in, never
 	// inferred from enrollment, UI preferences or a failed v2 handshake.
 	HostMode                     string
@@ -208,6 +211,9 @@ func loadCore(stateDir, identityPath string, explicitHomes []string) *Core {
 			BackgroundMode: true,
 		},
 	}
+	c.reports.Dir = stateDir
+	c.reports.Core = c
+	c.reportWake = make(chan struct{}, 1)
 	c.configDefaults.CodexHomes = DiscoverCodexHomes(explicitHomes)
 	c.configDefaults.DeviceName, _ = os.Hostname()
 	c.invalidLife = c.loadConfig() != nil
@@ -308,6 +314,7 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	}
 
 	var wg sync.WaitGroup
+	wg.Go(func() { c.reportLoop(ctx) })
 	wg.Go(func() { c.deadlineLoop(ctx) })
 	wg.Go(func() { c.eventPump(ctx) })
 	wg.Go(func() { c.grantsRefreshLoop(ctx) })
@@ -454,6 +461,7 @@ func (c *Core) Call(ctx context.Context, method string, params json.RawMessage) 
 	defer context.AfterFunc(run, cancel)()
 	data, err := c.dispatch(ctx, method, params)
 	if err != nil {
+		_ = ProcessLog(c.stateDir, "agent").Line("ERROR", "ipc", method+" "+oauth.SanitizeError(err))
 		return data, errors.New(oauth.SanitizeError(err))
 	}
 	return data, nil
@@ -533,6 +541,11 @@ func (c *Core) ShutdownLocal(ctx context.Context) error {
 func (c *Core) deliver(sub *coreSubscriber, event string, data any) {
 	defer func() {
 		if r := recover(); r != nil {
+			RecordCrash(c.stateDir, "agent", "recovered_panic", 0, fmt.Sprint(r)+"\n"+string(debug.Stack()))
+			select {
+			case c.reportWake <- struct{}{}:
+			default:
+			}
 			log.Printf("core subscriber panic on %q: %s", event, oauth.SanitizeText(fmt.Sprint(r)))
 		}
 	}()
