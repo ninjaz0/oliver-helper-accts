@@ -16,11 +16,11 @@ type personalFingerprint struct {
 	files [3]os.FileInfo
 }
 
-func (s *LocalIPCServer) personalFingerprint() personalFingerprint {
-	s.mu.Lock()
-	homes := DiscoverCodexHomes(s.cfg.CodexHomes)
-	s.mu.Unlock()
-	w := NewCodexWriter(homes, s.stateDir)
+func (c *Core) personalFingerprint() personalFingerprint {
+	c.mu.Lock()
+	homes := DiscoverCodexHomes(c.cfg.CodexHomes)
+	c.mu.Unlock()
+	w := NewCodexWriter(homes, c.stateDir)
 	fp := personalFingerprint{home: w.PrimaryHome()}
 	if fp.home == "" {
 		return fp
@@ -66,39 +66,39 @@ func personalSyncKey(ps PersonalSync) string {
 }
 
 // syncPersonal runs one automatic personal-login scan using the current daemon state.
-func (s *LocalIPCServer) syncPersonal() (PersonalSync, error) {
-	s.mu.Lock()
-	d := s.daemon
-	homes := DiscoverCodexHomes(s.cfg.CodexHomes)
-	s.mu.Unlock()
+func (c *Core) syncPersonal() (PersonalSync, error) {
+	c.mu.Lock()
+	d := c.daemon
+	homes := DiscoverCodexHomes(c.cfg.CodexHomes)
+	c.mu.Unlock()
 	var st LocalState
 	var hasPending bool
 	if d != nil {
 		st, hasPending, _, _ = d.LocalRuntimeInfo()
 	}
-	return s.syncPersonalWith(NewCodexWriter(homes, s.stateDir), st, hasPending)
+	return c.syncPersonalWith(NewCodexWriter(homes, c.stateDir), st, hasPending)
 }
 
 // syncPersonalWith adopts any live unmanaged personal login and logs slots seen for the first time.
-func (s *LocalIPCServer) syncPersonalWith(w *CodexWriter, st LocalState, hasPending bool) (PersonalSync, error) {
-	res, err := s.personalStash.SyncAndList(w, st, hasPending)
+func (c *Core) syncPersonalWith(w *CodexWriter, st LocalState, hasPending bool) (PersonalSync, error) {
+	res, err := c.personalStash.SyncAndList(w, st, hasPending)
 	if err != nil {
 		return res, err
 	}
 	if len(res.Added) > 0 {
-		s.mu.Lock()
+		c.mu.Lock()
 		for _, slot := range res.Added {
-			s.appendLogLocked("personal", personalDetectedDetail(slot))
+			c.appendLogLocked("personal", personalDetectedDetail(slot))
 		}
-		s.mu.Unlock()
+		c.mu.Unlock()
 	}
 	return res, nil
 }
 
 // personalWatchLoop detects `codex login` / `codex logout` / account switches made outside the app.
 // It rescans only when stat metadata changes and broadcasts only when the rendered personal list changes.
-func (s *LocalIPCServer) personalWatchLoop(ctx context.Context, lastFP personalFingerprint, lastKey string) {
-	interval := s.PersonalWatchInterval
+func (c *Core) personalWatchLoop(ctx context.Context, lastFP personalFingerprint, lastKey string) {
+	interval := c.PersonalWatchInterval
 	if interval <= 0 {
 		interval = 2 * time.Second
 	}
@@ -110,11 +110,11 @@ func (s *LocalIPCServer) personalWatchLoop(ctx context.Context, lastFP personalF
 			return
 		case <-ticker.C:
 		}
-		fp := s.personalFingerprint()
+		fp := c.personalFingerprint()
 		if fp.equal(lastFP) {
 			continue
 		}
-		res, err := s.syncPersonal()
+		res, err := c.syncPersonal()
 		if err != nil {
 			continue // Keep the old fingerprint so the next tick retries.
 		}
@@ -124,6 +124,6 @@ func (s *LocalIPCServer) personalWatchLoop(ctx context.Context, lastFP personalF
 			continue
 		}
 		lastKey = key
-		s.broadcast(ipcPush{Event: "snapshot", Data: s.Snapshot()})
+		c.emit("snapshot", c.Snapshot())
 	}
 }

@@ -116,7 +116,7 @@ type SwapIPCResult struct {
 	Snapshot    LocalSnapshot `json:"snapshot"`
 }
 
-func (s *LocalIPCServer) handleRequestSwap(ctx context.Context, raw json.RawMessage) (any, error) {
+func (c *Core) handleRequestSwap(ctx context.Context, raw json.RawMessage) (any, error) {
 	var p struct {
 		Reason string `json:"reason"`
 	}
@@ -128,15 +128,15 @@ func (s *LocalIPCServer) handleRequestSwap(ctx context.Context, raw json.RawMess
 	if r := []rune(strings.TrimSpace(p.Reason)); len(r) > 200 {
 		p.Reason = string(r[:200])
 	}
-	s.mu.Lock()
-	srvURL := s.cfg.ServerURL
-	enrolled := s.isEnrolledLocked()
+	c.mu.Lock()
+	srvURL := c.cfg.ServerURL
+	enrolled := c.isEnrolledLocked()
 	var hc *http.Client
 	var err error
 	if enrolled {
-		hc, _, err = s.buildClientLocked()
+		hc, _, err = c.buildClientLocked()
 	}
-	s.mu.Unlock()
+	c.mu.Unlock()
 	if !enrolled || srvURL == "" {
 		return nil, errors.New("请先登录")
 	}
@@ -148,12 +148,12 @@ func (s *LocalIPCServer) handleRequestSwap(ctx context.Context, raw json.RawMess
 	res, err := RequestRemoteSwap(rctx, srvURL, hc, p.Reason)
 	cancel()
 	if err != nil {
-		s.mu.Lock()
-		s.appendLogLocked("error", "申请换号失败: "+err.Error())
-		s.mu.Unlock()
+		c.mu.Lock()
+		c.appendLogLocked("error", "申请换号失败: "+err.Error())
+		c.mu.Unlock()
 		return nil, err
 	}
-	_, _ = s.refreshCloudGrants(ctx)
+	_, _ = c.refreshCloudGrants(ctx)
 	msg := "已提交换号申请，等待管理员审批"
 	switch {
 	case res.AutoSwapped:
@@ -164,10 +164,10 @@ func (s *LocalIPCServer) handleRequestSwap(ctx context.Context, raw json.RawMess
 	case res.Duplicate:
 		msg = "换号申请审批中"
 	}
-	s.mu.Lock()
-	s.appendLogLocked("swap", msg)
-	s.mu.Unlock()
-	snap := s.Snapshot()
-	s.broadcast(ipcPush{Event: "snapshot", Data: snap})
+	c.mu.Lock()
+	c.appendLogLocked("swap", msg)
+	c.mu.Unlock()
+	snap := c.Snapshot()
+	c.emit("snapshot", snap)
 	return SwapIPCResult{Status: res.Status, AutoSwapped: res.AutoSwapped, Message: msg, Snapshot: snap}, nil
 }

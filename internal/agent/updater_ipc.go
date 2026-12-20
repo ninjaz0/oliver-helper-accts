@@ -89,11 +89,11 @@ func selfUpdateBlockReason(appPath string) string {
 	return ""
 }
 
-func (s *LocalIPCServer) updateClient() (*http.Client, *url.URL, error) {
-	s.mu.Lock()
-	srvURL := strings.TrimRight(strings.TrimSpace(s.cfg.ServerURL), "/")
-	caPath, insecure := s.cfg.CAPath, s.cfg.InsecureLocal
-	s.mu.Unlock()
+func (c *Core) updateClient() (*http.Client, *url.URL, error) {
+	c.mu.Lock()
+	srvURL := strings.TrimRight(strings.TrimSpace(c.cfg.ServerURL), "/")
+	caPath, insecure := c.cfg.CAPath, c.cfg.InsecureLocal
+	c.mu.Unlock()
 	if srvURL == "" {
 		srvURL = defaultServerURLFromEnv()
 	}
@@ -101,8 +101,8 @@ func (s *LocalIPCServer) updateClient() (*http.Client, *url.URL, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	if s.UpdateHTTPClient != nil {
-		return s.UpdateHTTPClient, base, nil
+	if c.UpdateHTTPClient != nil {
+		return c.UpdateHTTPClient, base, nil
 	}
 	hc, err := NewBearerClient("", caPath)
 	if err != nil {
@@ -122,7 +122,7 @@ func resolveArtifact(base *url.URL, ref string) (string, error) {
 
 var errNoRelease = errors.New("暂无可用更新")
 
-func (s *LocalIPCServer) fetchManifest(ctx context.Context, hc *http.Client, base *url.URL) (update.ReleaseManifest, error) {
+func (c *Core) fetchManifest(ctx context.Context, hc *http.Client, base *url.URL) (update.ReleaseManifest, error) {
 	var m update.ReleaseManifest
 	target, _ := resolveArtifact(base, "/api/releases/latest")
 	rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -159,7 +159,7 @@ func (s *LocalIPCServer) fetchManifest(ctx context.Context, hc *http.Client, bas
 	return m, nil
 }
 
-func (s *LocalIPCServer) checkUpdate(ctx context.Context, raw json.RawMessage) (UpdateCheckResult, error) {
+func (c *Core) checkUpdate(ctx context.Context, raw json.RawMessage) (UpdateCheckResult, error) {
 	var p updateParams
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &p); err != nil {
@@ -167,11 +167,11 @@ func (s *LocalIPCServer) checkUpdate(ctx context.Context, raw json.RawMessage) (
 		}
 	}
 	res := UpdateCheckResult{CurrentVersion: p.CurrentVersion, CurrentBuild: p.CurrentBuild}
-	hc, base, err := s.updateClient()
+	hc, base, err := c.updateClient()
 	if err != nil {
 		return res, err
 	}
-	m, err := s.fetchManifest(ctx, hc, base)
+	m, err := c.fetchManifest(ctx, hc, base)
 	if errors.Is(err, errNoRelease) {
 		return res, nil
 	}
@@ -216,7 +216,7 @@ func (s *LocalIPCServer) checkUpdate(ctx context.Context, raw json.RawMessage) (
 
 // progressReporter throttles update_progress pushes.
 type progressReporter struct {
-	s        *LocalIPCServer
+	c        *Core
 	mu       sync.Mutex
 	last     time.Time
 	lastPct  float64
@@ -231,7 +231,7 @@ func (r *progressReporter) report(stage string, pct float64, detail string, forc
 	}
 	r.last, r.lastPct, r.lastStep = time.Now(), pct, stage
 	r.mu.Unlock()
-	r.s.broadcast(ipcPush{Event: "update_progress", Data: UpdateProgress{Stage: stage, Percent: min(100, max(0, pct)), Detail: detail}})
+	r.c.emit("update_progress", UpdateProgress{Stage: stage, Percent: min(100, max(0, pct)), Detail: detail})
 }
 
 // download fetches one artifact with a hard size cap and digest check.
@@ -377,16 +377,16 @@ type applyUpdateResult struct {
 	Version     string `json:"version"`
 }
 
-func (s *LocalIPCServer) applyUpdate(ctx context.Context, raw json.RawMessage) (applyUpdateResult, error) {
+func (c *Core) applyUpdate(ctx context.Context, raw json.RawMessage) (applyUpdateResult, error) {
 	var p updateParams
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return applyUpdateResult{}, errors.New("参数格式无效")
 	}
-	if !s.updating.CompareAndSwap(false, true) {
+	if !c.updating.CompareAndSwap(false, true) {
 		return applyUpdateResult{}, errors.New("更新正在进行中")
 	}
-	defer s.updating.Store(false)
-	prog := &progressReporter{s: s}
+	defer c.updating.Store(false)
+	prog := &progressReporter{c: c}
 	fail := func(err error) (applyUpdateResult, error) {
 		prog.report("failed", 0, err.Error(), true)
 		return applyUpdateResult{}, err
@@ -397,13 +397,13 @@ func (s *LocalIPCServer) applyUpdate(ctx context.Context, raw json.RawMessage) (
 	}
 	appPath := filepath.Clean(p.AppPath)
 	prog.report("checking", 0, "正在检查更新…", true)
-	hc, base, err := s.updateClient()
+	hc, base, err := c.updateClient()
 	if err != nil {
 		return fail(err)
 	}
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), updateFetchTimeout)
 	defer cancel()
-	m, err := s.fetchManifest(dctx, hc, base)
+	m, err := c.fetchManifest(dctx, hc, base)
 	if err != nil {
 		return fail(err)
 	}
@@ -458,7 +458,7 @@ func (s *LocalIPCServer) applyUpdate(ctx context.Context, raw json.RawMessage) (
 			}
 		case update.ActionDelta:
 			prog.report("downloading", 90*float64(done)/float64(total), "下载增量包…", false)
-			data, err = s.applyDeltaFile(dctx, hc, base, appPath, f, *pf.Delta, onBytes)
+			data, err = c.applyDeltaFile(dctx, hc, base, appPath, f, *pf.Delta, onBytes)
 			if err != nil {
 				data, err = fullFile(f) // automatic fallback to the full file
 			}
@@ -479,31 +479,31 @@ func (s *LocalIPCServer) applyUpdate(ctx context.Context, raw json.RawMessage) (
 	}
 
 	prog.report("installing", 96, "正在准备重启…", true)
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
-	if err := s.prepareShutdownLocked(); err != nil {
-		s.resumeAfterAbortLocked()
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	if err := c.prepareShutdownLocked(); err != nil {
+		c.resumeAfterAbortLocked()
 		return fail(fmt.Errorf("退出前保存登录状态失败: %w", err))
 	}
 	args := []string{strconv.Itoa(max(p.HostPID, 0)), appPath, staging, backup, pid}
-	launch := s.UpdateLauncher
+	launch := c.UpdateLauncher
 	if launch == nil {
 		launch = spawnBundleSwapper
 	}
 	if err := launch(args); err != nil {
-		s.resumeAfterAbortLocked()
+		c.resumeAfterAbortLocked()
 		return fail(fmt.Errorf("启动更新程序失败: %w", err))
 	}
 	keepStaging = true
-	s.mu.Lock()
-	s.appendLogLocked("update", fmt.Sprintf("正在更新到 v%s", m.Version))
-	s.mu.Unlock()
+	c.mu.Lock()
+	c.appendLogLocked("update", fmt.Sprintf("正在更新到 v%s", m.Version))
+	c.mu.Unlock()
 	prog.report("relaunching", 100, "正在重启更新…", true)
-	s.broadcast(ipcPush{Event: "snapshot", Data: s.Snapshot()})
+	c.emit("snapshot", c.Snapshot())
 	return applyUpdateResult{OK: true, Relaunching: true, Version: m.Version}, nil
 }
 
-func (s *LocalIPCServer) applyDeltaFile(ctx context.Context, hc *http.Client, base *url.URL, appPath string, f update.FileArtifact, d update.DeltaArtifact, onBytes func(int64)) ([]byte, error) {
+func (c *Core) applyDeltaFile(ctx context.Context, hc *http.Client, base *url.URL, appPath string, f update.FileArtifact, d update.DeltaArtifact, onBytes func(int64)) ([]byte, error) {
 	src, err := readVerifiedLocal(appPath, f.Path, d.SourceSHA256)
 	if err != nil {
 		return nil, err
@@ -528,14 +528,14 @@ func (s *LocalIPCServer) applyDeltaFile(ctx context.Context, hc *http.Client, ba
 
 // resumeAfterAbortLocked reconnects the daemon if the update was abandoned
 // after shutdown prep. Requires s.opMu.
-func (s *LocalIPCServer) resumeAfterAbortLocked() {
-	s.mu.Lock()
-	enrolled := s.isEnrolledLocked()
-	s.mu.Unlock()
+func (c *Core) resumeAfterAbortLocked() {
+	c.mu.Lock()
+	enrolled := c.isEnrolledLocked()
+	c.mu.Unlock()
 	if enrolled {
-		_ = s.startDaemonLocked()
+		_ = c.startDaemonLocked()
 	}
-	s.broadcast(ipcPush{Event: "snapshot", Data: s.Snapshot()})
+	c.emit("snapshot", c.Snapshot())
 }
 
 // bundleSwapScript runs detached after the app quits. Paths arrive only as
