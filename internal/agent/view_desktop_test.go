@@ -215,12 +215,14 @@ func TestDesktopViewJSONKeys(t *testing.T) {
 	now, _ := ParseISO8601("2026-12-20T02:00:00Z")
 	s := LocalSnapshot{Enrolled: true, ConnectionState: "revoked", ReturnStage: "failed", DesktopHint: true, DesktopRunning: true,
 		Grant: GrantSnapshot{GrantID: "g", Mode: "lease", EndsAt: "2026-12-20T02:30:00Z"}, ActiveAccount: ActiveAccountRef{"cloud", "g"}}
+	s.Lifecycle = LifecycleSnapshot{Intent: "auto", PendingReturn: &PendingReturn{GrantID: "private grant", AccountID: "private account", ReceiptStatus: "lease_lost"}, Conflicts: map[string]string{"~/.codex": "private diagnostic"}}
 	raw, err := json.Marshal(BuildSnapshotView(s, now))
 	if err != nil {
 		t.Fatal(err)
 	}
 	// The legacy single "notice" object is still emitted for older shells; only check the desktop fields.
 	var view struct {
+		Lifecycle  json.RawMessage `json:"lifecycle"`
 		Notices    json.RawMessage `json:"notices"`
 		Components json.RawMessage `json:"components"`
 		HomeItems  json.RawMessage `json:"homeItems"`
@@ -228,8 +230,8 @@ func TestDesktopViewJSONKeys(t *testing.T) {
 	if err := json.Unmarshal(raw, &view); err != nil {
 		t.Fatal(err)
 	}
-	desktop := string(view.Notices) + string(view.Components) + string(view.HomeItems)
-	for _, bad := range []string{`"mode"`, `"kind"`, "grant", "lease", "share", "CODEX_HOME"} {
+	desktop := string(view.Lifecycle) + string(view.Notices) + string(view.Components) + string(view.HomeItems)
+	for _, bad := range []string{`"mode"`, `"kind"`, "grant", "lease", "share", "CODEX_HOME", "epoch", "intent", "private", "A/B"} {
 		if strings.Contains(strings.ReplaceAll(desktop, `"grant_expiring"`, ""), bad) {
 			t.Errorf("unexpected %q in %s", bad, desktop)
 		}
@@ -253,6 +255,52 @@ func TestLoginErrorText(t *testing.T) {
 	for in, want := range cases {
 		if got := LoginErrorText(in); got != want {
 			t.Errorf("LoginErrorText(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestLifecycleView(t *testing.T) {
+	for _, tc := range []struct {
+		l           LifecycleSnapshot
+		state, line string
+		allowed     bool
+	}{
+		{LifecycleSnapshot{}, "idle", "", true},
+		{LifecycleSnapshot{Intent: "stopped"}, "stopped", "托管已停止", true},
+		{LifecycleSnapshot{Phase: "active"}, "hosting", "正在托管", true},
+		{LifecycleSnapshot{StopProgress: "running"}, "stopping", "正在停止托管…", false},
+		{LifecycleSnapshot{PendingReturn: &PendingReturn{Stage: "uploading"}}, "pending_return", pendingHint, false},
+		{LifecycleSnapshot{PendingReturn: &PendingReturn{Stage: "confirming"}}, "pending_return", "归还结果待核实", false},
+		{LifecycleSnapshot{PendingReturn: &PendingReturn{Stage: "isolated"}}, "pending_return", lostHint, false},
+		{LifecycleSnapshot{Conflicts: map[string]string{"a": busyLogin}}, "conflict", busyLogin, false},
+		{LifecycleSnapshot{ProtocolVersion: 1}, "incompatible", "后台版本不兼容，请重新安装 Oliver ACCTS", false},
+		{LifecycleSnapshot{ServerUpgradeRequired: true}, "server_upgrade", "服务端需要升级", false},
+	} {
+		v := BuildSnapshotView(LocalSnapshot{Lifecycle: tc.l}, time.Time{})
+		l := v.Lifecycle
+		if l.State != tc.state || l.StatusLine != tc.line || l.CanEnableHosting != tc.allowed || l.Conflicts == nil {
+			t.Errorf("%s: %+v", tc.state, l)
+		}
+		if !tc.allowed && tc.state != "stopping" && (len(v.Notices) == 0 || v.Notices[0].Text != tc.line) {
+			t.Errorf("notices: %+v", v.Notices)
+		}
+	}
+}
+
+func TestLifecycleNoticeIDsAndExplicitStart(t *testing.T) {
+	s := LocalSnapshot{Enrolled: true, ConnectionState: "disconnected", Lifecycle: LifecycleSnapshot{ProtocolVersion: 2, HostMode: "none", Intent: "stopped"}}
+	v := BuildSnapshotView(s, time.Now())
+	if len(v.PrimaryActions) != 1 || v.PrimaryActions[0].ID != "connect" || v.PrimaryActions[0].Label != "仅本次运行" {
+		t.Fatal(v.PrimaryActions)
+	}
+	s.Lifecycle.ServerUpgradeRequired = true
+	s.Lifecycle.Conflicts = map[string]string{"~/.codex": busyLogin}
+	s.Lifecycle.PendingReturn = &PendingReturn{}
+	v = BuildSnapshotView(s, time.Now())
+	ids := noticeIDs(v.Notices)
+	for _, id := range []string{"lifecycle_readonly", "lifecycle_conflict", "lifecycle_pending_return"} {
+		if !slices.Contains(ids, id) {
+			t.Fatalf("missing %s: %v", id, ids)
 		}
 	}
 }

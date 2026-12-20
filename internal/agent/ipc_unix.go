@@ -223,7 +223,7 @@ func serveUnixListener(ctx context.Context, c *Core, sock *unixSocket) {
 			}
 			continue
 		}
-		if err := verifyPeerUID(conn); err != nil {
+		if err := CheckPeer(conn, false); err != nil {
 			log.Printf("rejected local IPC peer: %v", err)
 			conn.Close()
 			continue
@@ -271,6 +271,12 @@ func servePeer(ctx context.Context, c *Core, peer *ipcPeer) {
 		_ = peer.writeJSON(ipcPush{Event: "snapshot", Data: snap})
 	}
 
+	viewer := false
+	defer func() {
+		if viewer {
+			c.viewers.Add(-1)
+		}
+	}()
 	compatible := c.LegacyV1
 	parent := false
 	defer func() {
@@ -294,16 +300,17 @@ func servePeer(ctx context.Context, c *Core, peer *ipcPeer) {
 		}
 		if req.Method == "hello" {
 			var p helloParams
-			compatible = json.Unmarshal(req.Params, &p) == nil && p.ProtocolVersion == 2
+			compatible = json.Unmarshal(req.Params, &p) == nil && p.ProtocolVersion == 2 && (p.SchemaVersion == 0 || p.SchemaVersion == SnapshotSchemaVersion)
+			if compatible && !viewer && !p.SessionParent {
+				viewer = true
+				c.viewers.Add(1)
+			}
 			if compatible && p.SessionParent && c.HostMode == "session" && !parent {
 				if !c.parent.CompareAndSwap(false, true) {
 					_ = peer.writeJSON(ipcResponse{ID: req.ID, Error: "已有本次运行的父连接"})
 					return
 				}
-				parent = true
-				c.opMu.Lock()
-				_ = c.startDaemonLocked()
-				c.opMu.Unlock()
+				parent = true // A new session needs a fresh explicit account choice.
 			}
 		} else if !compatible && IsAllowedCoreMethod(req.Method) && req.Method != "get_snapshot" && req.Method != "export_diagnostics" && !(req.Method == "prepare_shutdown" && c.HostMode == "background") {
 			if peer.writeJSON(ipcResponse{ID: req.ID, Error: "请先协商兼容的本地协议"}) != nil {
@@ -323,4 +330,12 @@ func servePeer(ctx context.Context, c *Core, peer *ipcPeer) {
 			return
 		}
 	}
+}
+
+// CheckPeer verifies the account and (for signed releases) the peer's code identity.
+func CheckPeer(conn *net.UnixConn, server bool) error {
+	if err := verifyPeerUID(conn); err != nil {
+		return err
+	}
+	return verifyPeerSignature(conn, server)
 }

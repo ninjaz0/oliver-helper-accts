@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
@@ -140,6 +141,8 @@ type LocalIPCServer struct {
 	socketPath string
 }
 
+func (s *LocalIPCServer) HasViewers() bool { return s.viewers.Load() > 0 }
+
 // NewLocalIPCServer initializes the local IPC server sharing stateDir with CLI commands.
 func NewLocalIPCServer(stateDir, identityPath, socketPath string, explicitHomes []string) (*LocalIPCServer, error) {
 	c, err := NewCore(stateDir, identityPath, explicitHomes)
@@ -147,7 +150,7 @@ func NewLocalIPCServer(stateDir, identityPath, socketPath string, explicitHomes 
 		return nil, err
 	}
 	if socketPath == "" {
-		socketPath = filepath.Join(stateDir, "agent.sock")
+		socketPath = DefaultSocketPath(stateDir)
 	}
 	c.HostMode = "background"
 	return &LocalIPCServer{Core: c, socketPath: socketPath}, nil
@@ -710,6 +713,17 @@ func (c *Core) Snapshot() LocalSnapshot {
 }
 
 func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	// A failed handoff is cancelled by the UI retiring its journal.
+	if c.handoff.Load() {
+		c.opMu.Lock()
+		if r, err := ReadUpdateRecord(c.stateDir); err == nil && r == nil && c.handoff.Swap(false) {
+			c.resumeAfterAbortLocked()
+		}
+		c.opMu.Unlock()
+	}
+	if c.handoff.Load() && method != "hello" && method != "export_diagnostics" && method != "get_snapshot" {
+		return nil, errors.New("正在更新，请稍后再试")
+	}
 	switch method {
 	case "hello":
 		return c.hello(raw)
@@ -741,6 +755,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			"os":                runtime.GOOS,
 			"arch":              runtime.GOARCH,
 			"authMode":          snap.AuthMode,
+			"lifecycle":         snap.View.Lifecycle,
 			"connection":        snap.ConnectionState,
 			"lastError":         oauth.SanitizeText(snap.LastError),
 			"identity":          snap.Identity,
@@ -763,6 +778,9 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
+	}
+	if c.handoff.Load() {
+		return nil, errors.New("正在更新，请稍后再试")
 	}
 	if !c.LegacyV1 {
 		if err := c.allowChange(method); err != nil {

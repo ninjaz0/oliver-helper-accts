@@ -219,6 +219,11 @@ func (c *Core) checkUpdateForPlatform(ctx context.Context, p updateParams, goos,
 		return res, nil
 	}
 	res.BlockReason = selfUpdateBlockReason(p.AppPath)
+	if res.BlockReason == "" && c.UpdateLauncher == nil && goos == "darwin" && c.HostMode != "embedded" {
+		if _, err := signingTeam(ctx, p.AppPath); err != nil {
+			res.BlockReason = err.Error()
+		}
+	}
 	installed := ""
 	if res.BlockReason == "" {
 		installed = filepath.Clean(p.AppPath)
@@ -434,12 +439,22 @@ func (c *Core) applyUpdateForPlatform(ctx context.Context, raw json.RawMessage, 
 		return fail(errors.New(reason))
 	}
 	appPath := filepath.Clean(p.AppPath)
+	managed := goos == "darwin" && c.UpdateLauncher == nil
+	if managed {
+		exe, err := os.Executable()
+		if err != nil || exe != filepath.Join(appPath, "Contents/Helpers/accts-agent") || p.HostPID <= 0 {
+			return fail(errors.New("无法确认更新来源"))
+		}
+		if _, err := signingTeam(ctx, appPath); err != nil {
+			return fail(err)
+		}
+	}
 	prog.report("checking", 0, "正在检查更新…", true)
 	hc, base, err := c.updateClient()
 	if err != nil {
 		return fail(err)
 	}
-	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), updateFetchTimeout)
+	dctx, cancel := context.WithTimeout(ctx, updateFetchTimeout)
 	defer cancel()
 	m, err := c.fetchManifest(dctx, hc, base)
 	if err != nil {
@@ -455,7 +470,7 @@ func (c *Core) applyUpdateForPlatform(ctx context.Context, raw json.RawMessage, 
 
 	parent, name := filepath.Dir(appPath), filepath.Base(appPath)
 	pid := strconv.Itoa(os.Getpid())
-	staging := filepath.Join(parent, "."+name+".staging-"+pid)
+	staging := stagePath(appPath, os.Getpid())
 	backup := filepath.Join(parent, "."+name+".prev-"+pid)
 	_ = os.RemoveAll(staging)
 	if err := os.Mkdir(staging, 0o755); err != nil {
@@ -516,12 +531,31 @@ func (c *Core) applyUpdateForPlatform(ctx context.Context, raw json.RawMessage, 
 		return fail(err)
 	}
 
+	if managed {
+		if err := VerifyReplacement(dctx, appPath, staging, c.stateDir); err != nil {
+			return fail(err)
+		}
+	}
 	prog.report("installing", 96, "正在准备重启…", true)
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
+	if managed {
+		record := UpdateRecord{HostPID: p.HostPID, HelperPID: os.Getpid(), App: appPath, Stage: staging, Phase: "prepared"}
+		if err := record.Save(c.stateDir); err != nil {
+			return fail(err)
+		}
+	}
 	if err := c.prepareShutdownLocked(); err != nil {
+		if managed {
+			_ = ClearUpdateRecord(c.stateDir)
+		}
 		c.resumeAfterAbortLocked()
 		return fail(fmt.Errorf("退出前保存登录状态失败: %w", err))
+	}
+	if managed {
+		keepStaging = true
+		c.handoff.Store(true)
+		return applyUpdateResult{OK: true, Version: m.Version}, nil
 	}
 	args := []string{strconv.Itoa(max(p.HostPID, 0)), appPath, staging, backup, pid}
 	launch := c.UpdateLauncher
@@ -590,7 +624,7 @@ if alive "$host_pid"; then rm -rf "$staging"; exit 1; fi
 # Only the legacy two-process app has a separate helper to stop.
 if [ "$host_pid" != "$helper_pid" ]; then
   wait_gone "$helper_pid" 20
-  if alive "$helper_pid"; then kill -TERM "$helper_pid" 2>/dev/null; wait_gone "$helper_pid" 12; fi
+  if alive "$helper_pid"; then exit 1; fi
 fi
 rm -rf "$backup"
 if ! mv "$app" "$backup"; then rm -rf "$staging"; open -n "$app"; exit 1; fi
@@ -602,3 +636,10 @@ else
   rm -rf "$app" && mv "$backup" "$app" && open -n "$app"
 fi
 `
+
+// CheckLocalUpdate keeps scheduled checks available without starting a session.
+func CheckLocalUpdate(ctx context.Context, dir string, params json.RawMessage) (UpdateCheckResult, error) {
+	c := loadCore(dir, "", nil)
+	c.HostMode = "none"
+	return c.checkUpdate(ctx, params)
+}

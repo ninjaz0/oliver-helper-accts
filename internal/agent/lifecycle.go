@@ -137,10 +137,7 @@ func (c *Core) lifecycleSnapshot() LifecycleSnapshot {
 	if l.PendingReturn != nil {
 		p := *l.PendingReturn
 		s.PendingReturn = &p
-		s.StopProgress = p.Stage
 		s.Phase = "pending_return"
-	} else if l.LastStopID != "" {
-		s.StopProgress = l.Receipt
 	}
 	if c.confirm != nil {
 		s.Phase = "active"
@@ -151,6 +148,17 @@ func (c *Core) lifecycleSnapshot() LifecycleSnapshot {
 	for path, conf := range l.Conflicts {
 		s.Conflicts[path] = conf.Reason
 		s.Phase = "conflict"
+	}
+	if c.stopping.Load() {
+		s.StopProgress = "running"
+	} else if l.LastStopID != "" && l.Intent == "stopped" {
+		if l.Op != nil || len(l.Conflicts) > 0 {
+			s.StopProgress = "unconfirmed"
+		} else {
+			s.StopProgress = "done"
+		}
+	} else {
+		s.StopProgress = ""
 	}
 	return s
 }

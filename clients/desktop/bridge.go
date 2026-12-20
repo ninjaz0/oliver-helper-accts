@@ -37,11 +37,15 @@ type shellHost interface {
 	launchAtLogin() (enabled, supported bool, err error)
 	setLaunchAtLogin(enabled bool) error
 	applyTheme(theme string)
+	setBackground(context.Context, bool) (backgroundState, error)
+	openLoginItems() error
+	trustedWindow(context.Context) bool
 	quit()
 }
 
 // desktopState is returned by get_desktop_state.
 type desktopState struct {
+	Background             backgroundState   `json:"background"`
 	Runtime                runtimeInfo       `json:"runtime"`
 	LaunchAtLogin          bool              `json:"launchAtLogin"`
 	LaunchAtLoginSupported bool              `json:"launchAtLoginSupported"`
@@ -72,31 +76,39 @@ const diagnosticsFileName = "oliver-accts-diagnostics.json"
 // to agent.CoreMethods. Anything not listed here or in agent.CoreMethods is rejected
 // before it reaches any code path.
 var shellMethods = map[string]bool{
-	"get_desktop_state":       true,
-	"ui_ready":                true,
-	"resize_popover":          true,
-	"open_window":             true,
-	"close_window":            true,
-	"open_external":           true,
-	"pick_codex_home":         true,
-	"export_diagnostics_file": true,
-	"reveal_export":           true,
-	"get_launch_at_login":     true,
-	"set_launch_at_login":     true,
-	"set_appearance":          true,
-	"check_update_now":        true,
-	"apply_update_now":        true,
-	"quit_app":                true,
+	"get_background_state":      true,
+	"set_background_hosting":    true,
+	"open_login_items_settings": true,
+	"get_quit_options":          true,
+	"get_desktop_state":         true,
+	"ui_ready":                  true,
+	"resize_popover":            true,
+	"open_window":               true,
+	"close_window":              true,
+	"open_external":             true,
+	"pick_codex_home":           true,
+	"export_diagnostics_file":   true,
+	"reveal_export":             true,
+	"get_launch_at_login":       true,
+	"set_launch_at_login":       true,
+	"set_appearance":            true,
+	"check_update_now":          true,
+	"apply_update_now":          true,
+	"quit_app":                  true,
 }
 
 // isBridgeMethod reports whether the WebView may call method.
 func isBridgeMethod(method string) bool {
+	switch method {
+	case "hello", "prepare_shutdown":
+		return false
+	}
 	return shellMethods[method] || agent.IsAllowedCoreMethod(method)
 }
 
 // Bridge is the single Wails-bound service ("main.Bridge.Call"). It is the only
 // entry point from JavaScript into Go: a strict method whitelist in front of the
-// in-process agent.Core plus a handful of desktop-shell operations. It never returns
+// platform host plus a handful of desktop-shell operations. It never returns
 // credentials: Core results are the sanitized snapshot/view and Core errors are
 // already passed through oauth.SanitizeError.
 type Bridge struct {
@@ -119,6 +131,19 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		return nil, fmt.Errorf("未知操作: %q", truncateForError(method))
 	}
 	params = normalizeParams(params)
+	switch method {
+	case "set_background_hosting", "set_hosting_intent", "stop_hosting", "quit_app", "apply_update", "apply_update_now", "logout", "reset_identity":
+		if !b.host.trustedWindow(ctx) {
+			return nil, errors.New("请从应用窗口确认操作")
+		}
+	}
+	switch method {
+	case "set_appearance", "set_launch_at_login", "get_snapshot", "export_diagnostics", "export_diagnostics_file", "reveal_export", "get_desktop_state", "get_background_state", "get_quit_options", "get_launch_at_login", "ui_ready", "resize_popover", "open_window", "close_window", "quit_app":
+	default:
+		if l := b.snapshot().View.Lifecycle; l.ReadOnly {
+			return nil, errors.New(l.ReadOnlyText)
+		}
+	}
 	if shellMethods[method] {
 		return b.callShell(ctx, method, params)
 	}
@@ -128,13 +153,13 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	switch method {
 	case "check_update":
-		res, err := b.updates.checkRaw(ctx, params, true)
+		res, err := b.updates.checkRaw(ctx, nil, true)
 		if err != nil {
 			return nil, err
 		}
 		return res, nil
 	case "apply_update":
-		res, err := b.updates.apply(ctx, params)
+		res, err := b.updates.apply(ctx, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -157,6 +182,24 @@ func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMes
 
 func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	switch method {
+	case "get_background_state":
+		return b.host.desktopState().Background, nil
+	case "get_quit_options":
+		return quitChoices(b.host.desktopState().Background, b.snapshot()), nil
+	case "set_background_hosting":
+		var p struct{ Enabled *bool }
+		if decodeParams(params, &p) != nil || p.Enabled == nil {
+			return nil, errors.New("参数格式无效")
+		}
+		if b.updates.busyUpdating() {
+			return nil, errors.New("更新正在进行中")
+		}
+		return b.host.setBackground(ctx, *p.Enabled)
+	case "open_login_items_settings":
+		if err := b.host.openLoginItems(); err != nil {
+			return nil, err
+		}
+		return map[string]bool{"ok": true}, nil
 	case "get_desktop_state":
 		return b.host.desktopState(), nil
 
@@ -315,6 +358,12 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		default:
 			return nil, errors.New("不支持的外观主题")
 		}
+		if snap := b.snapshot(); snap.View.Lifecycle.ReadOnly {
+			// A local appearance change cannot write through an incompatible peer.
+			b.host.applyTheme(mode)
+			snap.Config.Theme = mode
+			return snap, nil
+		}
 		raw, _ := json.Marshal(map[string]string{"theme": mode})
 		res, err := b.core.Call(ctx, "update_preferences", raw)
 		if err != nil {
@@ -337,8 +386,7 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		return b.updates.state(), nil
 
 	case "quit_app":
-		b.host.quit()
-		return map[string]bool{"quitting": true}, nil
+		return b.quitApp(ctx, params)
 	}
 	return nil, fmt.Errorf("未知操作: %q", truncateForError(method))
 }
