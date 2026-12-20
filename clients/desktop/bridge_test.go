@@ -589,6 +589,9 @@ func TestReadOnlyBlocksAgentWritesAndUpdates(t *testing.T) {
 	if _, err := bcall(t, b, "set_appearance", `{"mode":"light"}`); err != nil || len(h.themes) != 1 {
 		t.Fatal(err)
 	}
+	if _, err := bcall(t, b, "open_external", `{"url":"https://accts.example.com/download"}`); err != nil {
+		t.Fatalf("read-only blocked open_external: %v", err)
+	}
 	if len(c.methods()) > 0 || h.bg.Enabled {
 		t.Fatal("read-only calls reached the writer", c.methods())
 	}

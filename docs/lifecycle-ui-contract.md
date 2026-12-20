@@ -74,7 +74,7 @@
 
 - `quit_requested`（`{"window":"popover"|"settings"}`）：⌘Q、托盘菜单「退出」或系统菜单触发时，外壳**不直接退出**。触发时设置窗位于前台则 `window:"settings"`，由设置窗弹模态；否则显示弹窗并 `window:"popover"`，由弹窗抽屉处理。各窗口只处理与自己匹配的事件；前端调用 `get_quit_options` 并展示确认（弹窗内用抽屉，设置窗用模态）。系统注销/关机不推送，直接按 §5 系统退出处理。
 - `background_state`（`background` 对象）：后台系统状态或连接状态变化时推送。
-- 只读（协议不兼容）时禁止一切写操作，包括检查和安装应用更新；仅外观与菜单栏图标开关可用。「尚未确认停止」的重试调用 `stop_hosting`。`resolve_conflict` 不带 `path` 时作用于全部冲突。
+- 只读（协议不兼容）时禁止一切写操作，包括检查和安装应用更新；仅外观、菜单栏图标开关、导出诊断和 `open_external`（门户、下载安装包）可用。「尚未确认停止」的重试调用 `stop_hosting`。`resolve_conflict` 不带 `path` 时作用于全部冲突。
 - 既有 `snapshot` 推送继续携带 `view.lifecycle`。
 
 ## 5. 前端呈现（与 desktop-ui-design.md 一致）

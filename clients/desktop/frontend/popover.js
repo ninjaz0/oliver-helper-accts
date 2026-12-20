@@ -188,7 +188,7 @@ function renderFoot(snap, ro) {
   preserveFocus(foot, () => fill(foot,
     btn({ label: '设置', icon: 'settings', variant: 'ghost', size: 'sm', fkey: 'foot:settings',
       onClick: () => call('open_window', { window: 'settings' }).catch((e) => notices.error(e.message)) }),
-    portal ? btn({ label: '门户', ext: true, variant: 'ghost', size: 'sm', fkey: 'foot:portal', disabled: ro,
+    portal ? btn({ label: '门户', ext: true, variant: 'ghost', size: 'sm', fkey: 'foot:portal',
       onClick: () => call('open_external', { url: portal }).catch((e) => notices.error(e.message)) }) : null,
     btn({ icon: 'power', iconOnly: true, variant: 'ghost', size: 'sm', title: '退出 Oliver ACCTS', cls: 'pop-foot__quit', fkey: 'foot:quit',
       busy: quit.loading || (!quit.open && (!!quit.busy || quit.quitting)),

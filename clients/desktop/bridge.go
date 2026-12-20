@@ -138,7 +138,9 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		}
 	}
 	switch method {
-	case "set_appearance", "set_launch_at_login", "get_snapshot", "export_diagnostics", "export_diagnostics_file", "reveal_export", "get_desktop_state", "get_background_state", "get_quit_options", "get_launch_at_login", "ui_ready", "resize_popover", "open_window", "close_window", "quit_app":
+	case "set_appearance", "set_launch_at_login", "get_snapshot", "export_diagnostics", "export_diagnostics_file", "reveal_export", "get_desktop_state", "get_background_state", "get_quit_options", "get_launch_at_login", "ui_ready", "resize_popover", "open_window", "close_window", "open_external", "quit_app":
+	// open_external only hands a validated https URL to the browser; read-only users
+	// need it to reach the portal and the installer the read-only text points them to.
 	default:
 		if l := b.snapshot().View.Lifecycle; l.ReadOnly {
 			return nil, errors.New(l.ReadOnlyText)

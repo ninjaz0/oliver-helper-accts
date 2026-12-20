@@ -618,7 +618,7 @@ function renderGeneral(snap, v) {
     if (failed) end = btn({ label: '重试', variant: 'primary', size: 'sm', fkey: 'upd:retry', disabled: ro, onClick: applyUpdate });
     else if (!updating && u.canSelfUpdate) end = btn({ label: '立即更新', variant: 'primary', size: 'sm', fkey: 'upd:apply', disabled: ro, onClick: applyUpdate });
     else if (!updating && u.downloadUrl) {
-      end = btn({ label: '下载安装包', variant: 'secondary', size: 'sm', fkey: 'upd:download', disabled: ro,
+      end = btn({ label: '下载安装包', variant: 'secondary', size: 'sm', fkey: 'upd:download',
         onClick: () => call('open_external', { url: u.downloadUrl }).catch((e) => notices.error(e.message)) });
     }
     preserveFocus(updateRowInner, () => fill(updateRowInner,
