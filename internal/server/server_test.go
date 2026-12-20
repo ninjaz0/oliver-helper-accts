@@ -219,6 +219,16 @@ func TestControlPlaneAndMTLSAgentFullLifecycle(t *testing.T) {
 	if err := wsjson.Read(ctx, wsConn, &welcome); err != nil || welcome.Type != "welcome" {
 		t.Fatalf("expected welcome, got %+v err=%v", welcome, err)
 	}
+	// The writer sends welcome concurrently with the initial grant sync.
+	// Finish that sync before creating the first grant so the test observes
+	// only the push caused by the admin request.
+	if err := wsjson.Write(ctx, wsConn, hub.AgentMessage{Type: "heartbeat"}); err != nil {
+		t.Fatal(err)
+	}
+	var ready hub.ServerMessage
+	if err := wsjson.Read(ctx, wsConn, &ready); err != nil || ready.Type != "heartbeat_ack" || ready.GrantID != "" {
+		t.Fatalf("initial sync: got %q (has grant: %t), err=%v", ready.Type, ready.GrantID != "", err)
+	}
 
 	// 6. Grant Mode A share -> verify real-time token_push carries placeholder RT!
 	code, resp = postJSON(adminHTTP, webTS.URL, "/api/grants", map[string]any{

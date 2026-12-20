@@ -550,6 +550,20 @@ func (w *CodexWriter) ReadPrimaryAuth() (*CodexAuthFile, string, error) {
 	return &doc, fileSHA256(raw), nil
 }
 
+// A logout may remove the marker and install a personal login between
+// the two file reads. Reject that snapshot before advancing any local state.
+func (w *CodexWriter) readAuthForMarker(before ManagedMarker) (*CodexAuthFile, error) {
+	doc, _, err := w.ReadPrimaryAuth()
+	if err != nil {
+		return nil, fmt.Errorf("读取托管 auth.json 失败: %w", err)
+	}
+	after, err := w.ReadPrimaryMarker()
+	if err != nil || *after != before {
+		return nil, errors.New(changedLogin)
+	}
+	return doc, nil
+}
+
 // HasStash reports whether any CODEX_HOME has a saved personal login backup.
 func (w *CodexWriter) HasStash() bool {
 	for _, home := range w.Homes {

@@ -23,6 +23,35 @@ func testWriter(t *testing.T) *CodexWriter {
 	return NewCodexWriter([]string{t.TempDir()}, t.TempDir())
 }
 
+func TestReadAuthRequiresStableMarker(t *testing.T) {
+	w := testWriter(t)
+	home := w.PrimaryHome()
+	before := ManagedMarker{ManagedBy: managedBy, GrantID: "original", Mode: "lease"}
+	if err := before.write(home, phaseManaged); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(home, "auth.json"), "{}")
+	if doc, err := w.readAuthForMarker(before); err != nil || doc == nil {
+		t.Fatal("unchanged marker rejected", err)
+	}
+	// The login has changed since the caller read the original marker.
+	if err := os.Remove(filepath.Join(home, managedMarkerFile)); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(home, "auth.json"), personalLogin)
+	if doc, err := w.readAuthForMarker(before); err == nil || doc != nil {
+		t.Fatal("accepted a login after the marker was removed")
+	}
+	replaced := before
+	replaced.GrantID = "replacement"
+	if err := replaced.write(home, phaseManaged); err != nil {
+		t.Fatal(err)
+	}
+	if doc, err := w.readAuthForMarker(before); err == nil || doc != nil {
+		t.Fatal("accepted a login after the marker was replaced")
+	}
+}
+
 func writeTestFile(t *testing.T, path, contents string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {

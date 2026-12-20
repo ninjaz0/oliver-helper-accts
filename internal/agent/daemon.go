@@ -1572,9 +1572,9 @@ func (d *Daemon) readLease() (hub.AgentMessage, error) {
 	if st.GrantID == "" || st.Mode != store.GrantLease || m.ManagedBy != managedBy || m.GrantID != st.GrantID || m.Phase != phaseManaged {
 		return hub.AgentMessage{}, errors.New("托管标记与当前租约不符，拒绝上传")
 	}
-	live, _, err := d.Writer.ReadPrimaryAuth()
+	live, err := d.Writer.readAuthForMarker(*m)
 	if err != nil {
-		return hub.AgentMessage{}, fmt.Errorf("读取托管 auth.json 失败: %w", err)
+		return hub.AgentMessage{}, err
 	}
 	t := live.Tokens
 	rt := strings.TrimSpace(t.RefreshToken)
