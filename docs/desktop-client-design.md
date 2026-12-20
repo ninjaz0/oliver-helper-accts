@@ -104,7 +104,7 @@
 
 ## 4. 打包、签名与实现阶段
 
-- **目录**：`internal/agent/ipc.go` + `cmd/accts-agent/main.go`（新增 `serve-local`）+ `clients/macos/`（SwiftPM 原生工程）。
+- **目录**：`internal/agent/ipc.go` + `cmd/accts-agent/main.go`（新增 `serve-local`）+ `clients/macos/`（SwiftPM 原生工程，已在 P7 由 `clients/desktop/` Wails 版取代并删除）。
 - **分发**：因需访问 `~/.codex/`，不启用 App Sandbox；使用 `lipo` 合成 `arm64 + x86_64` Universal Binary，采用 Developer ID + Hardened Runtime + Notarization 打包 DMG（本地开发支持 ad-hoc 签名）。
 - **四阶段落地**：
   1. **Phase 1**：`internal/agent/ipc.go`（`0600` UDS + UID 校验 + NDJSON）与双 CLI / 桌面端运行态探测 + `-race` 测试。

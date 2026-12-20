@@ -437,7 +437,7 @@
 
 ## 客户端发布与应用内增量更新
 
-1. **构建**：`APP_VERSION=1.3.0 APP_BUILD=130 BUILD_DMG=1 clients/macos/scripts/build-app.sh`（仅改写组装后 `.app` 内的 `Info.plist`）。
+1. **构建**：macOS：`APP_VERSION=1.3.0 APP_BUILD=130 BUILD_DMG=1 clients/desktop/scripts/build-macos.sh`（产出 `dist/OliverACCTS.app` 与 `dist/OliverACCTS.dmg`）；Windows：`clients/desktop/scripts/build-windows.sh`。
 2. **生成发布目录**：
    ```sh
    go run ./cmd/accts-release -app dist/OliverACCTS.app -dmg dist/OliverACCTS.dmg \

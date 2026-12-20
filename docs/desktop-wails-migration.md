@@ -1,7 +1,7 @@
 # Oliver ACCTS 桌面端迁移方案：Swift → Wails v3（Mac 先行，Windows 跟进）
 
 > 基线：`a40a1a9`（2026-12-20）。前置调研见对话结论：Magpie（Go + Wails v3）、CC Switch（Tauri）、FlClash（Flutter + Rust）。
-> 现状：`clients/macos/`（SwiftUI，约 3.3k 行）+ 内置 `accts-agent serve-local`（Go Core，Unix socket NDJSON）。
+> 现状：Wails v3 桌面端 `clients/desktop/` 已覆盖 macOS 与 Windows；旧版 SwiftUI 客户端 `clients/macos/` 已在 P7 删除。
 > 2026-12-20 修订。macOS 迁移保留独立后台。进程归属、重启、停用和升级按[后台运行与恢复设计](agent-lifecycle.md)实施。
 
 ---
@@ -34,7 +34,7 @@ WebView ── Bridge.Call / core:push ── Wails 托盘与窗口
 | 决定 | 理由 |
 |---|---|
 | macOS 后台模式由每用户 LaunchAgent 托管 Core，仅本次运行由外壳启动子进程 | 界面退出或崩溃时，已获准的系统后台仍可继续工作。Windows 首版保留单进程托盘 |
-| 两个平台共用 `Call(method, params)` 和脱敏事件 | macOS 通过本地协议握手并重连，Windows 调用进程内接口。业务命令见[客户端设计](mac-client-design.md)，生命周期见[后台协议](agent-lifecycle.md) |
+| 两个平台共用 `Call(method, params)` 和脱敏事件 | macOS 通过本地协议握手并重连，Windows 调用进程内接口。业务命令见[客户端设计](desktop-client-design.md)，生命周期见[后台协议](agent-lifecycle.md) |
 | **视图逻辑下沉到 Go**（状态词、状态颜色、切换列表、按钮组、剩余时长） | 现在这部分写在 `Models.swift`（`statusText`、`menuBarSymbol`、`switcherItems`、`swapControlState`），换成 JS 会再写一遍。放进 Go 后只有一份，用 Go 表驱动测试覆盖，前端只负责渲染 |
 | **前端用原生 JS，不用框架，也不打包**，和 `web/` 一致 | 只有 3 个界面；团队已有 `web/` 的 graphite/cobalt 设计 token；没有 node 工具链需要维护 |
 | **桌面端单独一个 Go module**（`clients/desktop/go.mod`，`replace` 指向仓库根） | Wails 和 cgo 依赖不进 `accts-server` 和 `accts-agent` 的构建；服务端仍保持 `CGO_ENABLED=0` |
@@ -68,7 +68,6 @@ clients/desktop/          # 新 Go module
   build/darwin/           # Info.plist、icns、entitlements
   build/windows/          # winres.json、ico、manifest（DPI aware）
   Makefile / scripts/
-clients/macos/            # 过渡期保留，Wails 版达到同等功能后删除
 ```
 
 ---
@@ -121,7 +120,7 @@ func ServeUnix(ctx context.Context, c *Core, socketPath string) error           
 
 ### P3 Wails Mac 外壳（功能对齐 Swift 版）
 
-以 [mac-client-design.md](mac-client-design.md) 第 2 节为验收清单：
+以 [desktop-client-design.md](desktop-client-design.md) 第 2 节为验收清单：
 
 - 托盘：4 种状态图标。Mac 用 template 图标加彩色状态点；`core:push` 收到 snapshot 后按 `view.statusTone` 切换图标。
 - 弹窗（宽 300）：顶行、统一账号切换列表、2 个操作按钮、异常条、底栏。窗口懒创建，之后只隐藏不销毁，失焦即隐藏。
@@ -187,9 +186,9 @@ jobs:
 
 ### P7 收尾
 
-- Wails Mac 版稳定运行 2 个版本周期、没有需要回退的问题后，删除 `clients/macos/`。
+- Wails Mac 版稳定运行 2 个版本周期、没有需要回退的问题后，删除 `clients/macos/`。（已完成：v0.2.0 起删除。）
 - 保留 macOS 生产依赖的 `serve-local`、Unix socket 传输、后台注册和签名打包流程。
-- 更新 `README.md` 和 `mac-client-design.md`，后者改名为 `desktop-client-design.md`。
+- 更新 `README.md`，并将 `mac-client-design.md` 改名为 `desktop-client-design.md`。（已完成）
 
 ---
 
@@ -236,7 +235,7 @@ macOS 在独立进程中管理登录凭据和私钥，Windows 首版由同进程
 
 1. 在 `Core.Call`（`dispatch`）里加 case，写 Go 测试。
 2. 加入 `bridge.go` 的白名单。
-3. 更新命令表文档（`mac-client-design.md` 第 1 节，P7 之后改为 `desktop-client-design.md`）。
+3. 更新命令表文档（`desktop-client-design.md` 第 1 节，P7 之后改为 `desktop-client-design.md`）。
 4. 前端调用；如果新增了显示状态，在 `view.go` 里加字段，前端不自行推导。
 5. snapshot 结构有不兼容变化时，`schemaVersion` 加 1。
 

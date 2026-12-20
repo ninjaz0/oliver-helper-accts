@@ -2,7 +2,6 @@
 /bin/
 /dist/
 /oliver-helper-accts
-clients/macos/.build/
 *.db
 *.db-wal
 *.db-shm
