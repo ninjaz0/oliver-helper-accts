@@ -39,6 +39,7 @@ type Config struct {
 
 // Server ties together Store, OAuth Client, Coordinator, Hub, and embedded Web UI.
 type Server struct {
+	errors              *ErrorRecorder
 	store               *store.Store
 	oauth               *oauth.Client
 	coord               *scheduler.Coordinator
@@ -55,7 +56,16 @@ type Server struct {
 }
 
 func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub.Hub, cfg Config) *Server {
-	return &Server{
+	rec := newErrorRecorder(st)
+	if coord != nil {
+		coord.Recorder = rec
+	}
+	if h != nil {
+		h.OnPushFailure = func(id string) {
+			rec.Record(context.Background(), "error", "hub", "设备推送队列已满", map[string]string{"deviceId": id})
+		}
+	}
+	return &Server{errors: rec,
 		store:         st,
 		oauth:         oa,
 		coord:         coord,
@@ -81,6 +91,7 @@ func (s *Server) Wait() {
 	s.requestWG.Wait()
 	s.flows.wg.Wait()
 	s.revokeWG.Wait()
+	s.errors.Close()
 }
 
 // net/http does not wait for upgraded sockets, nor for handlers still
@@ -96,7 +107,7 @@ func (s *Server) trackRequests(next http.HandlerFunc) http.Handler {
 		s.requestWG.Add(1)
 		s.streamMu.Unlock()
 		defer s.requestWG.Done()
-		next(w, r)
+		s.serveRecorded(w, r, next)
 	})
 }
 
@@ -186,6 +197,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Health probes & managed-pool swap requests.
 	s.registerSwapRoutes(mux)
+	s.registerErrorRoutes(mux)
 
 	// Agent HTTPS / WSS routes on the primary Control Plane domain (Bearer device token & optional mTLS).
 	s.registerAgentRoutes(mux)
@@ -620,6 +632,9 @@ func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a a
 		})
 		if err != nil {
 			status, msg := storeErrorResponse(err)
+			if rw, ok := w.(*responseStatus); ok && status >= 500 {
+				rw.msg = err.Error()
+			}
 			fail(idx, status, msg)
 			continue
 		}
@@ -677,6 +692,7 @@ func (s *Server) postReloginCleanup(accountID, prevRT, proxyURL string, wipedDev
 	}
 	if prevRT != "" {
 		s.revokeWG.Go(func() {
+			defer s.errors.RecoverGo("flows")
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			if err := s.oauth.Revoke(ctx, prevRT, proxyURL); err != nil {
@@ -1218,11 +1234,17 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 
 func writeErr(w http.ResponseWriter, code int, msg string) {
+	if rw, ok := w.(*responseStatus); ok && code >= 500 && rw.msg == "" {
+		rw.msg = msg
+	}
 	writeJSON(w, code, map[string]string{"error": msg})
 }
 
 func writeStoreErr(w http.ResponseWriter, err error) {
 	status, msg := storeErrorResponse(err)
+	if rw, ok := w.(*responseStatus); ok && status >= 500 {
+		rw.msg = err.Error()
+	}
 	writeErr(w, status, msg)
 }
 

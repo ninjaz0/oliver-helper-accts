@@ -68,6 +68,7 @@ func (s *Server) syncTenantAccess(tenantID string) {
 		return
 	}
 	s.revokeWG.Go(func() {
+		defer s.errors.RecoverGo("flows")
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		s.coord.SyncTenantDevices(ctx, tenantID)
@@ -78,6 +79,7 @@ func (s *Server) syncTenantAccess(tenantID string) {
 // pool lapsed or gained capacity.
 func (s *Server) reconcileManagedTenants() {
 	s.revokeWG.Go(func() {
+		defer s.errors.RecoverGo("flows")
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		s.coord.ReconcileManagedTenants(ctx)
@@ -91,6 +93,7 @@ func (s *Server) afterLeaseReturn(deviceID, returnedAccountID string) {
 		return
 	}
 	s.revokeWG.Go(func() {
+		defer s.errors.RecoverGo("flows")
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		defer s.hub.Retire(deviceID, session)

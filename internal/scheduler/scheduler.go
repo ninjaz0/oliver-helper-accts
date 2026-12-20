@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -49,6 +50,11 @@ type accountLock struct {
 
 // Coordinator serializes per-account token operations and runs background maintenance loops.
 type Coordinator struct {
+	Recorder interface {
+		Record(context.Context, string, string, string, map[string]string)
+		RecordPanic(string, any, []byte, map[string]string)
+		RecoverGo(string)
+	}
 	store *store.Store
 	oauth *oauth.Client
 	hub   *hub.Hub
@@ -201,6 +207,7 @@ func (c *Coordinator) UpsertReauthAccount(in store.AccountUpsertInput) (string, 
 			c.clearFailure(id)
 			c.invalidateL3(id)
 			if err := c.store.ResetAccountHealth(id); err != nil {
+				c.reportError("", oauth.SanitizeError(err))
 				log.Printf("reset health for %s: %s", id, oauth.SanitizeError(err))
 			}
 		}
@@ -528,6 +535,9 @@ func (c *Coordinator) RefreshUsageBatch(ctx context.Context, accountIDs []string
 
 		sem <- struct{}{}
 		wg.Go(func() {
+			if c.Recorder != nil {
+				defer c.Recorder.RecoverGo("scheduler")
+			}
 			defer func() {
 				<-sem
 				c.usageMu.Lock()
@@ -559,6 +569,7 @@ func (c *Coordinator) RunTick(ctx context.Context) {
 func (c *Coordinator) runRefreshPass(ctx context.Context) {
 	candidates, err := c.store.ListRefreshCandidates(int64(c.cfg.RefreshLead.Seconds()))
 	if err != nil {
+		c.reportError("", oauth.SanitizeError(err))
 		log.Printf("scheduler refresh list error: %s", oauth.SanitizeError(err))
 		return
 	}
@@ -587,6 +598,7 @@ func (c *Coordinator) refreshCandidate(ctx context.Context, candidate store.Acco
 
 func (c *Coordinator) runExpiryPass(ctx context.Context) {
 	if err := c.ExpireGrants(); err != nil {
+		c.reportError("", oauth.SanitizeError(err))
 		log.Printf("scheduler expiry pass error: %s", oauth.SanitizeError(err))
 		return
 	}
@@ -624,6 +636,7 @@ func (c *Coordinator) ExpireGrants() error {
 		})
 	}
 	if _, err := c.store.ClearStaleManagedTargets(""); err != nil {
+		c.reportError("", oauth.SanitizeError(err))
 		log.Printf("clear stale managed targets: %s", oauth.SanitizeError(err))
 	}
 	return nil
@@ -634,10 +647,12 @@ func (c *Coordinator) ExpireGrants() error {
 func (c *Coordinator) ReconcileManagedTenants(ctx context.Context) {
 	cleared, err := c.store.ClearStaleManagedTargets("")
 	if err != nil {
+		c.reportError("", oauth.SanitizeError(err))
 		log.Printf("reconcile managed clear: %s", oauth.SanitizeError(err))
 	}
 	needing, err := c.store.ListManagedTenantsNeedingDispatch()
 	if err != nil {
+		c.reportError("", oauth.SanitizeError(err))
 		log.Printf("reconcile managed list: %s", oauth.SanitizeError(err))
 	}
 	seen := map[string]bool{}
@@ -672,6 +687,9 @@ func (c *Coordinator) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	start := func(interval time.Duration, pass func()) {
 		wg.Go(func() {
+			if c.Recorder != nil {
+				defer c.Recorder.RecoverGo("scheduler")
+			}
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 			for {
@@ -679,14 +697,34 @@ func (c *Coordinator) Run(ctx context.Context) {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					pass()
+					func() {
+						if c.Recorder != nil {
+							defer func() {
+								if v := recover(); v != nil {
+									c.Recorder.RecordPanic("scheduler", v, debug.Stack(), nil)
+								}
+							}()
+						}
+						pass()
+					}()
 				}
 			}
 		})
 	}
+	start(time.Hour, func() {
+		if err := c.store.PruneErrors(); err != nil {
+			c.reportError("", err.Error())
+		}
+	})
 	start(c.cfg.RefreshInterval, func() { c.runRefreshPass(ctx) })
 	start(c.cfg.ExpiryInterval, func() { c.runExpiryPass(ctx) })
 	start(c.cfg.QuotaInterval, func() { c.runQuotaPass(ctx) })
 	start(c.cfg.RefreshInterval, func() { c.runHealthPass(ctx) })
 	wg.Wait()
+}
+
+func (c *Coordinator) reportError(id, msg string) {
+	if c.Recorder != nil {
+		c.Recorder.Record(context.Background(), "error", "scheduler", msg, map[string]string{"accountId": id})
+	}
 }

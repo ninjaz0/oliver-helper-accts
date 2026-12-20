@@ -44,6 +44,7 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 			h(w, r)
 		}
 	}
+	mux.HandleFunc("POST /agent/v1/reports", wrap(s.handleReport))
 	mux.HandleFunc("POST /agent/v1/login", wrap(s.handleAgentLogin))
 	mux.HandleFunc("POST /agent/v1/logout", wrap(s.handleAgentLogout))
 	mux.HandleFunc("POST /agent/v1/register", wrap(s.handleAgentRegister))
@@ -496,6 +497,7 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 	defer s.hub.Unregister(dev.ID, connID)
 	writeDone := make(chan struct{})
 	go func() {
+		defer s.errors.RecoverGo("agent_gateway")
 		defer close(writeDone)
 		defer cancel()
 		s.writeAgentStream(ctx, conn, dev, connID, certNotAfter, sendCh, closeCh)
@@ -620,6 +622,7 @@ func (s *Server) writeAgentStream(ctx context.Context, conn *websocket.Conn, dev
 				return
 			}
 			if err != nil {
+				s.errors.Record(ctx, "error", "agent_gateway", err.Error(), map[string]string{"deviceId": dev.ID})
 				log.Printf("agent %s certificate lookup: %s", dev.ID, oauth.SanitizeError(err))
 			}
 			if writeAgentFrame(ctx, conn, hub.ServerMessage{Type: "ping", ServerTime: store.FormatTime(now.Unix())}, 5*time.Second) != nil {
@@ -644,6 +647,7 @@ func (s *Server) handleAgentMessage(ctx context.Context, dev store.Device, msg h
 		}
 		if active != nil && active.Status != store.GrantStatusReturning && !valid {
 			if err := s.coord.ExpireGrants(); err != nil {
+				s.errors.Record(ctx, "error", "agent_gateway", err.Error(), map[string]string{"deviceId": dev.ID})
 				log.Printf("agent expiry: %s", oauth.SanitizeError(err))
 			} else {
 				s.reconcileManagedTenants()
@@ -688,10 +692,12 @@ func (s *Server) handleAgentMessage(ctx context.Context, dev store.Device, msg h
 		if msg.OK && msg.GrantID != "" && msg.Generation > 0 {
 			_ = s.store.RecordGrantAck(msg.GrantID, dev.ID, msg.Generation)
 		} else if !msg.OK && msg.Error != "" {
+			s.errors.Record(ctx, "error", "agent_gateway", msg.Error, map[string]string{"deviceId": dev.ID})
 			log.Printf("agent %s ack error: %s", dev.ID, oauth.SanitizeText(msg.Error))
 		}
 	case "pull_request":
 		if err := s.coord.PullRefreshModeA(ctx, dev.ID); err != nil {
+			s.errors.Record(ctx, "error", "agent_gateway", err.Error(), map[string]string{"deviceId": dev.ID})
 			log.Printf("agent %s pull failed: %s", dev.ID, oauth.SanitizeError(err))
 		}
 	case "rt_upload", "sync_upload", "return_upload":

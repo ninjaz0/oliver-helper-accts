@@ -155,9 +155,10 @@ type connEntry struct {
 
 // Hub tracks online Agent WebSocket connections and delivers real-time server commands.
 type Hub struct {
-	mu    sync.RWMutex
-	conns map[string]*connEntry
-	seq   atomic.Uint64
+	OnPushFailure func(string)
+	mu            sync.RWMutex
+	conns         map[string]*connEntry
+	seq           atomic.Uint64
 }
 
 func New() *Hub {
@@ -276,6 +277,9 @@ func (h *Hub) Activate(deviceID string, id uint64, ack ServerMessage) bool {
 		e.GrantID, e.Seq, e.Activated = ack.GrantID, ack.DeviceSeq, true
 		return true
 	default:
+		if h.OnPushFailure != nil {
+			h.OnPushFailure(deviceID)
+		}
 		return false
 	}
 }
@@ -310,6 +314,9 @@ func (h *Hub) send(deviceID string, id uint64, msg ServerMessage) bool {
 	case e.send <- msg:
 		return true
 	default:
+		if h.OnPushFailure != nil {
+			h.OnPushFailure(deviceID)
+		}
 		return false
 	}
 }

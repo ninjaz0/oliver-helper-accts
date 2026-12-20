@@ -213,3 +213,55 @@ CREATE TABLE IF NOT EXISTS swap_requests (
 CREATE INDEX IF NOT EXISTS idx_swap_requests_tenant ON swap_requests(tenant_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_swap_requests_status ON swap_requests(status, created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_swap_requests_tenant_pending ON swap_requests(tenant_id) WHERE status = 'pending';
+
+-- 客户端上报（用户主动反馈 / 崩溃 / 错误提示处一键上报）
+CREATE TABLE IF NOT EXISTS client_reports (
+    id TEXT PRIMARY KEY,                 -- 对用户展示的短编号，如 R-7K3F9Q（大写，无易混字符）
+    request_hash TEXT NOT NULL UNIQUE,
+    tenant_id TEXT NOT NULL DEFAULT '',  -- 未认证上报为空
+    device_id TEXT NOT NULL DEFAULT '',
+    verified INTEGER NOT NULL DEFAULT 0, -- 1 = 通过设备身份认证上报
+    kind TEXT NOT NULL CHECK(kind IN ('manual','crash','error')),
+    category TEXT NOT NULL DEFAULT 'other', -- connect | switch | login | update | crash | other
+    title TEXT NOT NULL DEFAULT '',      -- 一行摘要（崩溃取 panic 首行；错误取 lastError）
+    description TEXT NOT NULL DEFAULT '',-- 用户填写，≤ 4000 字符
+    contact TEXT NOT NULL DEFAULT '',    -- 可选，≤ 200 字符
+    app_version TEXT NOT NULL DEFAULT '',
+    os TEXT NOT NULL DEFAULT '',
+    arch TEXT NOT NULL DEFAULT '',
+    fingerprint TEXT NOT NULL DEFAULT '',-- 崩溃/错误归并用：sha256(kind|title 规范化|栈顶 3 帧)
+    payload BLOB,                        -- gzip(JSON)：diagnostics、日志尾部、崩溃栈、UI 错误
+    payload_size INTEGER NOT NULL DEFAULT 0, -- 解压后字节数
+    status TEXT NOT NULL DEFAULT 'new' CHECK(status IN ('new','triaged','resolved','ignored')),
+    admin_note TEXT NOT NULL DEFAULT '',
+    client_ip TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_client_reports_created ON client_reports(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_client_reports_status ON client_reports(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_client_reports_device ON client_reports(device_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_client_reports_fp ON client_reports(fingerprint);
+
+-- 服务端自身错误（按指纹聚合，避免刷屏）
+CREATE TABLE IF NOT EXISTS server_errors (
+    fingerprint TEXT PRIMARY KEY,        -- sha256(component|level|message 规范化(去数字/ID)|栈顶帧)
+    level TEXT NOT NULL CHECK(level IN ('error','panic')),
+    component TEXT NOT NULL,             -- http | agent_gateway | scheduler | oauth | store | hub | ...
+    message TEXT NOT NULL,               -- 最近一次原文（已脱敏，≤ 2000 字符）
+    stack TEXT NOT NULL DEFAULT '',      -- panic 栈（已脱敏，≤ 32 KB）
+    context TEXT NOT NULL DEFAULT '',    -- 最近一次上下文 JSON：method、path(不含 query)、status、tenant/device/account id
+    count INTEGER NOT NULL DEFAULT 1,
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL,
+    reopened INTEGER NOT NULL DEFAULT 0,
+    resolved_at INTEGER NOT NULL DEFAULT 0 -- 标记已处理；之后再次出现则自动清零并视为「复发」
+);
+CREATE INDEX IF NOT EXISTS idx_server_errors_last ON server_errors(last_seen DESC);
+
+CREATE TABLE IF NOT EXISTS report_limits (
+    device_id TEXT NOT NULL,
+    client_ip TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_report_limits ON report_limits(device_id, at);

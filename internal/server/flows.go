@@ -182,6 +182,7 @@ func (s *Server) startDeviceFlow(ctx context.Context, label, proxyURL, dispatchM
 	}
 	s.flows.devices[f.ID] = f
 	s.flows.wg.Go(func() {
+		defer s.errors.RecoverGo("flows")
 		defer cancel()
 		s.pollDeviceFlow(flowCtx, f.ID, ch.DeviceAuthID, ch.UserCode, proxyURL, time.Duration(ch.IntervalSec)*time.Second)
 	})

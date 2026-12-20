@@ -176,6 +176,9 @@ func (c *Coordinator) probeLocked(ctx context.Context, acc store.Account, bundle
 		}
 	}
 
+	if cl.Status == oauth.HealthProbeError && (cl.HTTPStatus == 0 || cl.HTTPStatus >= 500) {
+		c.reportError(acc.ID, cl.Code+" "+cl.Reason)
+	}
 	h, _ := c.store.GetAccountHealth(acc.ID)
 	upd := store.HealthUpdate{AccountID: acc.ID, ProbeLevel: level, Count401: count401}
 	if usage != nil {
@@ -199,6 +202,7 @@ func (c *Coordinator) probeLocked(ctx context.Context, acc store.Account, bundle
 	}
 	if cl.TeamLinked {
 		if ids, err := c.store.MarkTeamLinkedBanned(acc.ChatGPTAccountID, acc.ID, cl.Code, "同工作区账号已停用"); err != nil {
+			c.reportError("", oauth.SanitizeError(err))
 			log.Printf("team-linked ban for %s: %s", acc.ID, oauth.SanitizeError(err))
 		} else if len(ids) > 0 {
 			log.Printf("account %s: workspace deactivated, linked %d accounts", acc.ID, len(ids))
@@ -214,6 +218,9 @@ func (c *Coordinator) probeLocked(ctx context.Context, acc store.Account, bundle
 
 // recordRefreshHealth is the L1 hook called from every server-side refresh.
 func (c *Coordinator) recordRefreshHealth(acc store.Account, err error) {
+	if err != nil {
+		c.reportError(acc.ID, oauth.SanitizeError(err))
+	}
 	upd := store.HealthUpdate{AccountID: acc.ID, ProbeLevel: oauth.ProbeL1Refresh}
 	if err == nil {
 		upd.Status, upd.SoftRecover = oauth.HealthHealthy, true
@@ -234,6 +241,7 @@ func (c *Coordinator) recordRefreshHealth(acc store.Account, err error) {
 		}
 	}
 	if _, err := c.store.ApplyAccountHealth(upd); err != nil && !errors.Is(err, store.ErrNotFound) {
+		c.reportError("", oauth.SanitizeError(err))
 		log.Printf("record L1 health for %s: %s", acc.ID, oauth.SanitizeError(err))
 	}
 }
@@ -304,6 +312,7 @@ func (c *Coordinator) checkUsageHealth(ctx context.Context, accountID string) (s
 // managed tenants and renews auto-dispatched shares.
 func (c *Coordinator) runHealthPass(ctx context.Context) {
 	if _, err := c.store.RecoverExpiredRateLimits(); err != nil {
+		c.reportError("", oauth.SanitizeError(err))
 		log.Printf("health pass: %s", oauth.SanitizeError(err))
 	}
 	c.RunSilentSwapPass(ctx)

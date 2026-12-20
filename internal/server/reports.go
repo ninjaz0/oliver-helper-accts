@@ -1,0 +1,174 @@
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/redact"
+	"github.com/ninjaz0/oliver-helper-accts/internal/report"
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+)
+
+var volatile = regexp.MustCompile(`(?i)\b[a-z]+_[a-z0-9-]{8,}\b|[0-9a-f-]{8,}|0x[0-9a-f]+|[0-9]+`)
+
+func fingerprint(kind, title, stack string) string {
+	var frames []string
+	for _, line := range strings.Split(stack, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "goroutine ") || strings.HasPrefix(line, "runtime.") || strings.Contains(line, ".go:") || strings.Contains(line, "ErrorRecorder") || strings.Contains(line, "trackRequests") {
+			continue
+		}
+		name, _, _ := strings.Cut(line, "(")
+		frames = append(frames, name)
+		if len(frames) == 3 {
+			break
+		}
+	}
+	return store.HashSHA256(kind + "|" + volatile.ReplaceAllString(strings.Join(strings.Fields(title), " ")+"|"+strings.Join(frames, "|"), "#"))
+}
+func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
+	var dev store.Device
+	limit := int64(256 << 10)
+	if r.Header.Get("Authorization") != "" || r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+		d, _, ok := s.requireDevice(w, r)
+		if !ok {
+			return
+		}
+		dev = d
+		limit = 2 << 20
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	var p report.Request
+	if err != nil {
+		writeErr(w, 413, "上报内容过大")
+		return
+	}
+	if json.Unmarshal(raw, &p) != nil || !p.Valid() {
+		writeErr(w, 400, "上报参数无效")
+		return
+	}
+	p.Sanitize()
+	payload, err := json.Marshal(p.Payload)
+	if err != nil || len(payload) > int(limit) {
+		writeErr(w, 413, "上报内容过大")
+		return
+	}
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		ip = r.RemoteAddr
+	}
+	stack := ""
+	if p.Crash != nil {
+		stack = p.Crash.Stack
+	} else if len(p.UIErrors) > 0 {
+		stack = p.UIErrors[len(p.UIErrors)-1].Stack
+	}
+	id, dup, err := s.store.CreateReport(p.ClientReportID, store.ClientReport{DeviceID: dev.ID, TenantID: dev.TenantID, ClientIP: ip, Kind: p.Kind, Category: p.Category, Title: p.Title, Description: p.Description, Contact: p.Contact, AppVersion: p.AppVersion, OS: p.OS, Arch: p.Arch, Fingerprint: fingerprint(p.Kind, p.Title, stack), Payload: payload})
+	if errors.Is(err, store.ErrReportLimit) {
+		writeErr(w, 429, err.Error())
+		return
+	}
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"id": id, "duplicate": dup})
+}
+func (s *Server) registerErrorRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/error-logs/summary", s.requireAuth(true, func(w http.ResponseWriter, r *http.Request, a authCtx) {
+		reports, open, err := s.store.ErrorSummary()
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]int{"newReports": reports, "openServerErrors": open})
+	}))
+	for _, path := range []string{"GET /api/client-reports", "GET /api/client-reports/{id}", "GET /api/client-reports/{id}/download", "PATCH /api/client-reports/{id}", "DELETE /api/client-reports/{id}", "GET /api/server-errors", "GET /api/server-errors/{id}", "POST /api/server-errors/{id}/resolve", "DELETE /api/server-errors/{id}"} {
+		mux.HandleFunc(path, s.requireAuth(true, s.handleErrors))
+	}
+}
+func (s *Server) handleErrors(w http.ResponseWriter, r *http.Request, a authCtx) {
+	id := r.PathValue("id")
+	client := strings.Contains(r.Pattern, "/client-reports")
+	if r.Method == "GET" || r.Method == "HEAD" {
+		q := r.URL.Query()
+		before, cur, _ := strings.Cut(q.Get("before"), ",")
+		at, _ := strconv.ParseInt(before, 10, 64)
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		f := store.ReportFilter{Status: q.Get("status"), Kind: q.Get("kind"), Tenant: q.Get("tenant"), Device: q.Get("device"), Query: q.Get("q"), Component: q.Get("component"), Before: at, BeforeID: cur, Limit: limit}
+		if id != "" {
+			f = store.ReportFilter{ID: id}
+		}
+		if client {
+			rows, err := s.store.Reports(f)
+			if err != nil {
+				writeStoreErr(w, err)
+				return
+			}
+			if id == "" {
+				writeJSON(w, 200, rows)
+				return
+			}
+			if len(rows) == 0 {
+				writeStoreErr(w, store.ErrNotFound)
+				return
+			}
+			if strings.HasSuffix(r.Pattern, "/download") {
+				w.Header().Set("Content-Disposition", `attachment; filename="`+rows[0].ID+`.json"`)
+			}
+			writeJSON(w, 200, rows[0])
+			return
+		}
+		if id == "" {
+			f.Status = q.Get("state")
+		}
+		rows, err := s.store.ServerErrors(f)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		if id == "" {
+			writeJSON(w, 200, rows)
+			return
+		}
+		if len(rows) == 0 {
+			writeStoreErr(w, store.ErrNotFound)
+			return
+		}
+		writeJSON(w, 200, rows[0])
+		return
+	}
+	var p struct{ Status, AdminNote *string }
+	action := "server_error.delete"
+	if client {
+		action = "client_report.delete"
+	}
+	if r.Method == "POST" {
+		action = "server_error.resolve"
+	}
+	if r.Method == "PATCH" {
+		action = "client_report.update"
+		if !decodeJSON(w, r, &p, 32768) {
+			return
+		}
+		if p.Status == nil && p.AdminNote == nil || p.Status != nil && !slices.Contains([]string{"new", "triaged", "resolved", "ignored"}, *p.Status) {
+			writeErr(w, 400, "状态无效")
+			return
+		}
+		if p.AdminNote != nil {
+			*p.AdminNote = report.Limit(redact.Text(*p.AdminNote), 4000)
+		}
+	}
+	if err := s.store.ChangeError(a.actor(), action, id, p.Status, p.AdminNote); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
