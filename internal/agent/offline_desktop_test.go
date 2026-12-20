@@ -224,7 +224,8 @@ func TestModeAOfflineTimeoutWipeAndReconnectRecovery(t *testing.T) {
 					ServerTime: time.Now().UTC().Format(time.RFC3339),
 				})
 			} else if m.Type == "pull_request" {
-				_ = wsjson.Write(cctx, c, sharePush("grt_a", "acc_a", pushGen.Load(), "at-recovered"))
+				gen := pushGen.Load()
+				_ = wsjson.Write(cctx, c, sharePush("grt_a", "acc_a", gen, "at-gen-"+string(rune('0'+gen))))
 			}
 		}
 	}))
@@ -257,8 +258,8 @@ func TestModeAOfflineTimeoutWipeAndReconnectRecovery(t *testing.T) {
 		(*fn)()
 	}
 	time.Sleep(40 * time.Millisecond)
-	for i := 0; i < 15; i++ {
-		clk.Advance(10 * time.Second)
+	for i := 0; i < 30; i++ {
+		clk.Advance(5 * time.Second)
 		time.Sleep(25 * time.Millisecond)
 	}
 

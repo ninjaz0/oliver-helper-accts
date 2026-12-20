@@ -27,6 +27,9 @@ func TestCheckCompatReadOnly(t *testing.T) {
 	if _, err := CheckCompat(dir, []string{home}, 1, SnapshotSchemaVersion); err == nil {
 		t.Fatal("incompatible protocol")
 	}
+	if _, err := CheckCompat(dir, []string{home}, 2, 0); err == nil {
+		t.Fatal("missing schemaVersion")
+	}
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}

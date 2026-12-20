@@ -63,6 +63,9 @@ func TestLifecycleSessionParent(t *testing.T) {
 	if request("hello", `{"protocolVersion":1}`).Data.(map[string]any)["compatible"] != false {
 		t.Fatal("legacy negotiation")
 	}
+	if request("hello", `{"protocolVersion":2}`).Data.(map[string]any)["compatible"] != false {
+		t.Fatal("missing schemaVersion must be rejected")
+	}
 	if request("set_hosting_intent", `{"intent":"auto"}`).OK {
 		t.Fatal("incompatible mutation")
 	}
@@ -72,7 +75,7 @@ func TestLifecycleSessionParent(t *testing.T) {
 	if request("update_preferences", `{"theme":"dark"}`).OK {
 		t.Fatal("mutation without dedicated session parent")
 	}
-	if r := request("hello", `{"protocolVersion":2,"clientType":"test","clientBuild":1,"sessionParent":true}`); !r.OK || r.Data.(map[string]any)["hostMode"] != "session" {
+	if r := request("hello", `{"protocolVersion":2,"schemaVersion":2,"clientType":"test","clientBuild":1,"sessionParent":true}`); !r.OK || r.Data.(map[string]any)["hostMode"] != "session" {
 		t.Fatal("session negotiation")
 	}
 	if !request("set_hosting_intent", `{"intent":"session"}`).OK {

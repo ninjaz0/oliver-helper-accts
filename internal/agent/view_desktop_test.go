@@ -175,6 +175,7 @@ func TestDesktopComponentsAndHomes(t *testing.T) {
 	for _, tc := range [][3]string{
 		{"/Users/me", "/Users/me", "~"},
 		{"/Users/meow/.codex", "/Users/me", "/Users/meow/.codex"},
+		{`C:\Users\me\.codex`, `C:\Users\me`, `~\.codex`},
 		{"/x", "", "/x"},
 	} {
 		if got := AbbreviateHome(tc[0], tc[1]); got != tc[2] {

@@ -95,8 +95,20 @@ function hintRowId(v) {
 const lifeHandlers = {
   recheck: () => op('life:recheck', () => call('resolve_conflict', { action: 'recheck' })),
   keepLocal: () => op('life:keep', () => call('resolve_conflict', { action: 'keep_local' })),
-  retryReturn: () => op('life:retry', () => call('retry_pending_return')),
-  retryStop: () => op('life:stop', () => call('stop_hosting')),
+  retryReturn: () => op('life:retry', () => call('retry_pending_return'), {
+    onOK(res) {
+      if (res && res.localCleaned === false) {
+        notices.error('本机文件尚未清理完成，请先处理冲突或退出相关应用后重试');
+      }
+    },
+  }),
+  retryStop: () => op('life:stop', () => call('stop_hosting'), {
+    onOK(res) {
+      if (res && res.localCleaned === false) {
+        notices.error('已停止托管，但本机文件尚未清理完成，请先处理冲突或退出相关应用后重试');
+      }
+    },
+  }),
   exportDiagnostics: () => call('open_window', { window: 'settings', tab: 'general', section: 'maintenance' })
     .catch((e) => notices.error(e.message)),
 };
@@ -285,12 +297,13 @@ function closeDrawers(silent, keepQuit) {
 
 // ---------- operations ----------
 
-async function op(key, fn) {
+async function op(key, fn, { onOK } = {}) {
   S.busy = key;
   render();
   try {
     const res = await fn();
     session.take(res);
+    if (onOK) onOK(res);
     return true;
   } catch (e) {
     notices.error(e.message);

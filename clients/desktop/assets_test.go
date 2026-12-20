@@ -116,7 +116,7 @@ func frontendFiles(t *testing.T, ext string) map[string]string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		out[filepath.Base(m)] = string(b)
+		out[filepath.Base(m)] = strings.ReplaceAll(string(b), "\r\n", "\n")
 	}
 	if len(out) == 0 {
 		t.Fatalf("no frontend/*%s files", ext)
@@ -190,7 +190,7 @@ func readDesignDoc(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return string(b)
+	return strings.ReplaceAll(string(b), "\r\n", "\n")
 }
 
 type sprite struct {
@@ -205,6 +205,7 @@ func TestIconSprite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	raw = bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
 	var s sprite
 	if err := xml.Unmarshal(raw, &s); err != nil {
 		t.Fatalf("icons.svg is not valid XML: %v", err)

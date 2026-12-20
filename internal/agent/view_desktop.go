@@ -3,7 +3,6 @@ package agent
 import (
 	"maps"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -294,7 +293,7 @@ func AbbreviateHome(path, home string) string {
 	}
 	for _, sep := range []string{"/", `\`} {
 		if strings.HasPrefix(path, home+sep) {
-			return "~" + string(filepath.Separator) + path[len(home)+1:]
+			return "~" + sep + path[len(home)+1:]
 		}
 	}
 	return path

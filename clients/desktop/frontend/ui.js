@@ -1132,10 +1132,11 @@ export function createSession(render) {
       s.desktop = { ...(s.desktop || {}), background: bg };
       render();
     },
-    /** Applies a Core method result that is a full snapshot. */
+    /** Applies a Core method result that is a full snapshot (or StopResult wrapping one). */
     take(res) {
-      if (res && typeof res === 'object' && res.view && 'connectionState' in res) {
-        s.snap = res;
+      const snap = res && typeof res === 'object' && res.snapshot ? res.snapshot : res;
+      if (snap && typeof snap === 'object' && snap.view && 'connectionState' in snap) {
+        s.snap = snap;
         render();
       }
     },

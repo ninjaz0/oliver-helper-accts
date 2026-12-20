@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version-file: clients/desktop/go.mod
       - run: go vet ./...
       - if: runner.os != 'Windows'
         run: go test -race -count=1 ./...
@@ -34,6 +34,25 @@ jobs:
             Write-Warning 'MinGW race support unavailable. Running Windows tests without -race.'
             go test -count=1 ./...
           }
+      - name: Test desktop client (macOS)
+        if: runner.os == 'macOS'
+        working-directory: clients/desktop
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+      - name: Build and test desktop client (Windows)
+        if: runner.os == 'Windows'
+        working-directory: clients/desktop
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = '0'
+          go vet ./...
+          go test -count=1 ./...
+          go build -ldflags "-H=windowsgui" -o "$env:RUNNER_TEMP\OliverACCTS.exe" .
+      - name: Test desktop pure-Go packages (Linux)
+        if: runner.os == 'Linux'
+        working-directory: clients/desktop
+        run: go test -race -count=1 ./internal/... ./cmd/...
 
   cross-vet:
     runs-on: macos-latest
@@ -41,14 +60,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version-file: clients/desktop/go.mod
       - run: GOOS=windows CGO_ENABLED=0 go vet ./...
       - run: GOOS=linux CGO_ENABLED=0 go vet ./...
-      - name: Build and test desktop client when present
+      - name: Cross-build desktop client for Windows
+        working-directory: clients/desktop
         run: |
-          if [ -d clients/desktop ]; then
-            cd clients/desktop
-            GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...
-            GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build ./...
-            go test -race -count=1 ./...
-          fi
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
+          GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go vet ./...
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags "-H=windowsgui" -o /tmp/OliverACCTS-amd64.exe .
+          GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -ldflags "-H=windowsgui" -o /tmp/OliverACCTS-arm64.exe .
+          rm -f /tmp/OliverACCTS-amd64.exe /tmp/OliverACCTS-arm64.exe

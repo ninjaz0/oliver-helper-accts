@@ -300,7 +300,7 @@ func servePeer(ctx context.Context, c *Core, peer *ipcPeer) {
 		}
 		if req.Method == "hello" {
 			var p helloParams
-			compatible = json.Unmarshal(req.Params, &p) == nil && p.ProtocolVersion == 2 && (p.SchemaVersion == 0 || p.SchemaVersion == SnapshotSchemaVersion)
+			compatible = json.Unmarshal(req.Params, &p) == nil && p.ProtocolVersion == 2 && p.SchemaVersion == SnapshotSchemaVersion
 			if compatible && !viewer && !p.SessionParent {
 				viewer = true
 				c.viewers.Add(1)

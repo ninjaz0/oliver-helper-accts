@@ -74,6 +74,7 @@ HELPER="$APP_BUNDLE/Contents/Helpers/accts-agent"
 lipo -create -output "$HELPER" "$TMP_DIR/accts-agent-arm64" "$TMP_DIR/accts-agent-amd64"
 lipo "$HELPER" -verify_arch arm64
 lipo "$HELPER" -verify_arch x86_64
+chmod +x "$HELPER"
 PLIST=com.oliver.accts.agent.plist
 plutil -lint "$DESKTOP_DIR/build/darwin/$PLIST"
 cp "$DESKTOP_DIR/build/darwin/$PLIST" "$APP_BUNDLE/Contents/Library/LaunchAgents/"

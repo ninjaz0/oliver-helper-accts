@@ -96,7 +96,8 @@ func TestTokensMatchDesignDoc(t *testing.T) {
 	start := strings.Index(doc, "## 2. Token")
 	fence := start + strings.Index(doc[start:], "```css\n") + len("```css\n")
 	spec := doc[fence : fence+strings.Index(doc[fence:], "```")]
-	if !strings.HasPrefix(string(web.TokensCSS), spec) {
+	got := strings.ReplaceAll(string(web.TokensCSS), "\r\n", "\n")
+	if !strings.HasPrefix(got, spec) {
 		t.Error("web/tokens.css does not start with the docs §2 token block verbatim")
 	}
 }

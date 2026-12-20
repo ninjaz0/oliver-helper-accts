@@ -24,6 +24,11 @@ import (
 
 const sessionCookieName = "accts_session"
 
+func init() {
+	// Pin RFC 9239 JS MIME type regardless of legacy OS registry entries (e.g. Windows application/javascript).
+	_ = mime.AddExtensionType(".js", "text/javascript; charset=utf-8")
+}
+
 // Config configures the Control Plane HTTP server and Agent gateway.
 type Config struct {
 	AdminKey      string

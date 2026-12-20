@@ -57,9 +57,11 @@ INSERT INTO pools(id,name,created_at) VALUES('pool_old','OldPool',1);`); err != 
 	}
 	// Reopening is idempotent.
 	st.Close()
-	if st, err = Open(dbPath, v); err != nil {
+	st2, err := Open(dbPath, v)
+	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
+	defer st2.Close()
 }
 
 func TestShowActiveUsersNeverLeaksToTenants(t *testing.T) {

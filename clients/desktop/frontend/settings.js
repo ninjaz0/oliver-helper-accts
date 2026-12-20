@@ -148,8 +148,20 @@ pages.accounts.append(slots.accounts, lifePanel, cloudSection, localSection);
 const lifeHandlers = {
   recheck: () => op('life:recheck', () => call('resolve_conflict', { action: 'recheck' })),
   keepLocal: () => op('life:keep', () => call('resolve_conflict', { action: 'keep_local' })),
-  retryReturn: () => op('life:retry', () => call('retry_pending_return')),
-  retryStop: () => op('life:stop', () => call('stop_hosting')),
+  retryReturn: () => op('life:retry', () => call('retry_pending_return'), {
+    onOK(res) {
+      if (res && res.localCleaned === false) {
+        notices.error('本机文件尚未清理完成，请先处理冲突或退出相关应用后重试');
+      }
+    },
+  }),
+  retryStop: () => op('life:stop', () => call('stop_hosting'), {
+    onOK(res) {
+      if (res && res.localCleaned === false) {
+        notices.error('已停止托管，但本机文件尚未清理完成，请先处理冲突或退出相关应用后重试');
+      }
+    },
+  }),
   exportDiagnostics: () => exportDiagnostics(),
 };
 
@@ -443,7 +455,9 @@ function currentTheme() {
 }
 
 async function setLaunch(enabled, revert) {
+  if (S.launchBusy) { revert(); return; }
   S.launchBusy = true;
+  render();
   try {
     const res = await call('set_launch_at_login', { enabled });
     if (session.desktop) {
@@ -462,7 +476,9 @@ async function setLaunch(enabled, revert) {
 // 「登录 Mac 后在后台保持托管」(contract §2/§3/§5): explain before turning on, warn
 // before turning off; a failed call puts the switch back and shows the error.
 async function setBackground(enabled, revert) {
+  if (S.bgBusy) { revert(); return; }
   S.bgBusy = 'confirm';
+  render();
   const ok = await confirmDialog(enabled ? {
     title: '在后台保持托管？',
     body: '开启后，登录 Mac 时后台会自动向服务器核对授权，有效且本机没有冲突时才恢复托管，无需打开界面。仅退出界面不会中断托管，可随时在这里关闭。',
@@ -500,7 +516,9 @@ function openLoginItems() {
 }
 
 async function setExpiry(enabled, revert) {
+  if (S.expiryBusy) { revert(); return; }
   S.expiryBusy = true;
+  render();
   try {
     session.take(await call('update_preferences', { notifyExpiry: enabled }));
   } catch (e) {
@@ -564,8 +582,8 @@ function renderGeneral(snap, v) {
   launchTitle.textContent = mac ? '登录时显示菜单栏图标' : '开机自启';
   if (!S.launchBusy) {
     launchToggle.setAttribute('aria-checked', d.launchAtLogin ? 'true' : 'false');
-    launchToggle.disabled = d.launchAtLoginSupported === false;
   }
+  launchToggle.disabled = d.launchAtLoginSupported === false || S.launchBusy;
   launchDesc.hidden = d.launchAtLoginSupported !== false;
   launchDesc.textContent = mac ? '移动到「应用程序」文件夹后可用' : '当前安装方式不支持';
 
@@ -576,18 +594,26 @@ function renderGeneral(snap, v) {
     if (!S.bgBusy) bgToggle.setAttribute('aria-checked', bg.enabled ? 'true' : 'false');
     // Turning hosting back on is refused while a conflict or pending return is open.
     const blockOn = !bg.enabled && lc.canEnableHosting === false;
-    bgToggle.disabled = !bg.supported || ro || S.bgBusy === 'call' || (blockOn && S.bgBusy !== 'confirm');
-    bgDesc.textContent = bg.statusText || '';
-    bgDesc.hidden = !bg.statusText;
-    bgDesc.classList.toggle('is-warn', !!bg.needsApprovalAction || bg.systemStatus === 'requiresApproval' || bg.systemStatus === 'notFound');
+    bgToggle.disabled = !bg.supported || ro || !!S.bgBusy || blockOn;
+    const bgDisabledReason = !bg.supported
+      ? '移动到「应用程序」文件夹后可用'
+      : ro
+        ? (lc.readOnlyText || '当前为只读状态，暂不可更改')
+        : blockOn
+          ? '请先完成待归还或处理本机冲突后再开启'
+          : '';
+    const bgSub = bgDisabledReason || bg.statusText || '';
+    bgDesc.textContent = bgSub;
+    bgDesc.hidden = !bgSub;
+    bgDesc.classList.toggle('is-warn', !!bg.needsApprovalAction || bg.systemStatus === 'requiresApproval' || bg.systemStatus === 'notFound' || ro || blockOn);
     bgApprove.hidden = !bg.needsApprovalAction;
     bgApprove.disabled = ro; // the bridge rejects open_login_items_settings while read-only
   }
 
   if (!S.expiryBusy) {
     expiryToggle.setAttribute('aria-checked', snap && snap.config && snap.config.notifyExpiry ? 'true' : 'false');
-    expiryToggle.disabled = !snap || ro;
   }
+  expiryToggle.disabled = !snap || ro || S.expiryBusy;
   expiryDesc.textContent = (v && v.expiryReminder) || '';
 
   // 版本与更新

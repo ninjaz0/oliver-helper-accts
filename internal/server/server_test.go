@@ -1284,7 +1284,9 @@ func TestTenantPoolExpiryHTTPLifecycle(t *testing.T) {
 	// Renewal is pushed to the device immediately with the new end time.
 	renewed := until.Add(30 * 24 * time.Hour)
 	patchPools([]map[string]any{{"poolId": poolID, "expiresAt": renewed.Format(time.RFC3339)}})
-	push = readUntil(conn, func(m hub.ServerMessage) bool { return m.Type == "token_push" })
+	push = readUntil(conn, func(m hub.ServerMessage) bool {
+		return m.Type == "token_push" && m.GrantID == grantID && m.EndsAt == renewed.Format(time.RFC3339)
+	})
 	if push.GrantID != grantID || push.EndsAt != renewed.Format(time.RFC3339) {
 		t.Fatalf("renewal push: %+v", push)
 	}

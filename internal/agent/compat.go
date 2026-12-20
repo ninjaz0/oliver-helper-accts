@@ -35,7 +35,7 @@ func handshake(mode string, protocol, schema int) Hello {
 	if b == "" {
 		b = "dev"
 	}
-	return Hello{2, SnapshotSchemaVersion, b, mode, slices.Clone(CoreMethods), protocol == 2 && (schema == 0 || schema == SnapshotSchemaVersion), os.Getpid()}
+	return Hello{2, SnapshotSchemaVersion, b, mode, slices.Clone(CoreMethods), protocol == 2 && schema == SnapshotSchemaVersion, os.Getpid()}
 }
 
 // DefaultSocketPath follows HelperSupervisor.defaultSocketPath (UTF-8 byte lengths).
