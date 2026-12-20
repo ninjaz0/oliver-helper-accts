@@ -102,3 +102,6 @@ func monitorDPI(mon uintptr) uint32 {
 
 // resizeKeepingTop is a macOS concern; Windows re-anchors via popoverPhysicalBounds.
 func resizeKeepingTop(unsafe.Pointer, int, int) bool { return false }
+
+// roundPopoverCorners is a macOS concern; DWM rounds the popover on Windows 11.
+func roundPopoverCorners(unsafe.Pointer) {}
