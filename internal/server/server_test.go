@@ -127,18 +127,21 @@ func TestControlPlaneAndMTLSAgentFullLifecycle(t *testing.T) {
 	// Admin client with CookieJar
 	jar, _ := cookiejar.New(nil)
 	adminHTTP := &http.Client{Jar: jar}
-	postJSON := func(client *http.Client, baseURL, path string, payload any) (int, map[string]any) {
+	sendJSON := func(client *http.Client, method, baseURL, path string, payload any) (int, map[string]any) {
 		b, _ := json.Marshal(payload)
-		req, _ := http.NewRequest(http.MethodPost, baseURL+path, bytes.NewReader(b))
+		req, _ := http.NewRequest(method, baseURL+path, bytes.NewReader(b))
 		req.Header.Set("Content-Type", "application/json")
 		res, err := client.Do(req)
 		if err != nil {
-			t.Fatalf("POST %s failed: %v", path, err)
+			t.Fatalf("%s %s failed: %v", method, path, err)
 		}
 		defer res.Body.Close()
 		var out map[string]any
 		_ = json.NewDecoder(res.Body).Decode(&out)
 		return res.StatusCode, out
+	}
+	postJSON := func(client *http.Client, baseURL, path string, payload any) (int, map[string]any) {
+		return sendJSON(client, http.MethodPost, baseURL, path, payload)
 	}
 
 	// 1. Admin login
@@ -240,6 +243,20 @@ func TestControlPlaneAndMTLSAgentFullLifecycle(t *testing.T) {
 	var wipeMsg hub.ServerMessage
 	if err := wsjson.Read(ctx, wsConn, &wipeMsg); err != nil || wipeMsg.Type != "wipe" {
 		t.Fatalf("expected wipe after release, got %+v err=%v", wipeMsg, err)
+	}
+
+	// Mode A accounts never accept leases; switch the now-idle account to Mode B first.
+	code, resp = postJSON(adminHTTP, webTS.URL, "/api/grants", map[string]any{
+		"accountId": accID, "deviceId": devID, "kind": "lease", "minutes": 60,
+	})
+	if code != http.StatusConflict {
+		t.Fatalf("expected lease on Mode A account rejected, got code=%d resp=%+v", code, resp)
+	}
+	code, resp = sendJSON(adminHTTP, http.MethodPatch, webTS.URL, "/api/accounts/"+accID, map[string]any{
+		"label": "主力账号", "dispatchMode": "lease", "maxShared": 1,
+	})
+	if code != 200 {
+		t.Fatalf("switch account to Mode B failed: code=%d resp=%+v", code, resp)
 	}
 
 	// 7. Grant Mode B lease -> verify server pre-rotates RT & sends REAL RT, then device uploads RT rotation & returns lease!
@@ -413,7 +430,7 @@ func (f *gatewayFixture) call(t *testing.T, path string, in any, status int) map
 func (f *gatewayFixture) lease(t *testing.T) (store.Grant, store.Account) {
 	t.Helper()
 	b := vault.TokenBundle{AccessToken: makeTestJWT("test@example.test", time.Now().Add(time.Hour).Unix()), RefreshToken: "initial", ChatGPTAccountID: "cg-acct-1"}
-	id, _, _, err := f.store.UpsertAccount(store.AccountUpsertInput{Bundle: b})
+	id, _, _, err := f.store.UpsertAccount(store.AccountUpsertInput{Bundle: b, DispatchMode: store.GrantLease})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -564,8 +581,13 @@ func TestAgentTwoPhaseHTTPAndLegacyGrantBinding(t *testing.T) {
 	}
 	req["wiped"] = true
 	f.call(t, path+"/confirm", req, 200)
-	if cur, _ := f.store.GetAccount(a.ID); cur.RefreshOwner != store.RefreshOwnerServer {
+	cur, _ := f.store.GetAccount(a.ID)
+	if cur.RefreshOwner != store.RefreshOwnerServer {
 		t.Fatal("ownership not returned")
+	}
+	// Reuse the returned account for Mode A: switch dispatch mode now that no grant is open.
+	if err := f.store.UpdateAccountMetaWithMode(a.ID, cur.Label, cur.ProxyURL, store.GrantShare, 5, nil, "platform"); err != nil {
+		t.Fatal(err)
 	}
 	share, _, err := f.store.CreateShareGrant(a.ID, g.DeviceID, "", 5, "platform")
 	if err != nil {
@@ -621,6 +643,9 @@ func TestWSUploadRepliesAndReliableRevocation(t *testing.T) {
 	send(hub.AgentMessage{Type: "heartbeat", GrantID: g.ID})
 	if ret := read("lease_return"); ret["chatgptAccountId"] != "cg-acct-1" || ret["generation"] != float64(msg.Generation) {
 		t.Fatalf("wrong return: %v", ret)
+	}
+	if ack := read("heartbeat_ack"); ack["grantId"] != g.ID || ack["status"] != store.GrantStatusReturning {
+		t.Fatalf("wrong heartbeat_ack: %v", ack)
 	}
 	confirm.Wiped = true
 	send(confirm)
@@ -737,5 +762,302 @@ func TestStreamExpiryDoesNotSignalRevocation(t *testing.T) {
 	}
 	if _, err := f.store.LookupActiveDeviceByCert(f.device.CertFingerprint); err != nil {
 		t.Fatalf("expired device was revoked: %v", err)
+	}
+}
+
+func TestAgentMultiGrantSwitchEndpoint(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	conn := f.dial(t, ctx)
+
+	acc1, _, _, err := f.store.UpsertAccount(store.AccountUpsertInput{
+		Label: "Cloud-A", Email: "a@example.com", ChatGPTAccountID: "cg-a", ChatGPTUserID: "u-a", PlanType: "plus",
+		Bundle: vault.TokenBundle{AccessToken: "at-a", RefreshToken: "rt-a", ChatGPTAccountID: "cg-a"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc2, _, _, err := f.store.UpsertAccount(store.AccountUpsertInput{
+		Label: "Cloud-B", Email: "b@example.com", ChatGPTAccountID: "cg-b", ChatGPTUserID: "u-b", PlanType: "team",
+		Bundle: vault.TokenBundle{AccessToken: "at-b", RefreshToken: "rt-b", ChatGPTAccountID: "cg-b"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g1, _, _, err := f.coord.IssueGrant(ctx, acc1, f.device.ID, store.GrantShare, "", 60, "platform")
+	if err != nil || g1.Status != store.GrantStatusActive {
+		t.Fatalf("issue g1: %+v %v", g1, err)
+	}
+	g2, _, _, err := f.coord.IssueGrant(ctx, acc2, f.device.ID, store.GrantShare, "", 60, "platform")
+	if err != nil || g2.Status != store.GrantStatusStandby {
+		t.Fatalf("issue g2: %+v %v", g2, err)
+	}
+
+	// Drain initial welcome + g1 token_push + g2 grants_updated frames.
+	readMsg := func(wantType string) hub.ServerMessage {
+		t.Helper()
+		for {
+			var m hub.ServerMessage
+			if err := wsjson.Read(ctx, conn, &m); err != nil {
+				t.Fatalf("waiting for %s: %v", wantType, err)
+			}
+			if m.Type == wantType {
+				return m
+			}
+		}
+	}
+	m1 := readMsg("token_push")
+	if m1.GrantID != g1.ID || m1.AccessToken != "at-a" {
+		t.Fatalf("unexpected initial push: %+v", m1)
+	}
+	_ = readMsg("grants_updated")
+
+	// GET /agent/v1/state lists both grants.
+	stRes := f.call(t, "/agent/v1/state", nil, 200)
+	grants, _ := stRes["grants"].([]any)
+	if len(grants) != 2 {
+		t.Fatalf("expected 2 open grants in state, got %+v", stRes["grants"])
+	}
+
+	// POST /agent/v1/grants/switch activates g2 and pushes its token immediately!
+	swRes := f.call(t, "/agent/v1/grants/switch", map[string]any{"grantId": g2.ID}, 200)
+	if swRes["activeGrantId"] != g2.ID {
+		t.Fatalf("unexpected switch response: %+v", swRes)
+	}
+	m2 := readMsg("token_push")
+	if m2.GrantID != g2.ID || m2.AccessToken != "at-b" || m2.RefreshToken != vault.PlaceholderRefreshToken {
+		t.Fatalf("unexpected switched push: %+v", m2)
+	}
+
+	// POST /agent/v1/grants/switch with empty grantId pauses cloud grants cleanly.
+	pRes := f.call(t, "/agent/v1/grants/switch", map[string]any{"grantId": ""}, 200)
+	if pRes["activeGrantId"] != "" {
+		t.Fatalf("expected empty activeGrantId on pause, got %+v", pRes)
+	}
+
+	// Missing grantId or unknown field must return 400 (never silently pause!).
+	f.call(t, "/agent/v1/grants/switch", map[string]any{}, 400)
+	f.call(t, "/agent/v1/grants/switch", map[string]any{"grantIDWrong": g1.ID}, 400)
+}
+
+func TestBearerPasswordLoginStreamAndLogoutOnMainHandler(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	_, _, err := f.store.CreateTenant(store.TenantInput{
+		Name: "NevasTeam", Username: "alice", Password: "password-12345",
+		MaxDevices: 2, MaxSharedGrants: 3, MaxLeases: 1,
+	}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mainTS := httptest.NewServer(f.Handler())
+	defer mainTS.Close()
+
+	// 1. POST /agent/v1/login on primary HTTPS handler returns a Bearer device token.
+	res, err := http.Post(mainTS.URL+"/agent/v1/login", "application/json", strings.NewReader(`{"username":"alice","password":"password-12345","name":"Alice-Mac"}`))
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("agent login failed: err=%v status=%v", err, res)
+	}
+	var loginOut struct {
+		DeviceID   string `json:"deviceId"`
+		TenantName string `json:"tenantName"`
+		Token      string `json:"token"`
+	}
+	_ = json.NewDecoder(res.Body).Decode(&loginOut)
+	res.Body.Close()
+	if loginOut.DeviceID == "" || loginOut.Token == "" || loginOut.TenantName != "NevasTeam" {
+		t.Fatalf("unexpected login response: %+v", loginOut)
+	}
+
+	// 2. Bearer auth works on GET /agent/v1/state and WebSocket GET /agent/v1/stream.
+	req, _ := http.NewRequest(http.MethodGet, mainTS.URL+"/agent/v1/state", nil)
+	req.Header.Set("Authorization", "Bearer "+loginOut.Token)
+	stRes, err := http.DefaultClient.Do(req)
+	if err != nil || stRes.StatusCode != 200 {
+		t.Fatalf("bearer state failed: err=%v status=%v", err, stRes)
+	}
+	stRes.Body.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, mainTS.URL+"/agent/v1/stream", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + loginOut.Token}},
+	})
+	if err != nil {
+		t.Fatalf("bearer ws dial failed: %v", err)
+	}
+	defer conn.CloseNow()
+	var welcome hub.ServerMessage
+	if err := wsjson.Read(ctx, conn, &welcome); err != nil || welcome.Type != "welcome" || welcome.DeviceID != loginOut.DeviceID {
+		t.Fatalf("unexpected welcome: %+v err=%v", welcome, err)
+	}
+
+	// 3. POST /agent/v1/logout revokes the device token and closes the stream.
+	loReq, _ := http.NewRequest(http.MethodPost, mainTS.URL+"/agent/v1/logout", nil)
+	loReq.Header.Set("Authorization", "Bearer "+loginOut.Token)
+	loRes, err := http.DefaultClient.Do(loReq)
+	if err != nil || loRes.StatusCode != 200 {
+		t.Fatalf("bearer logout failed: err=%v status=%v", err, loRes)
+	}
+	loRes.Body.Close()
+	if _, _, err := conn.Read(ctx); websocket.CloseStatus(err) != hub.CloseCodeDeviceRevoked {
+		t.Fatalf("expected 4001 close after logout, got %v", err)
+	}
+}
+
+func TestDispatchModeImportAndBatchUsageRefresh(t *testing.T) {
+	var usageHits atomic.Int64
+	f := newGatewayFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/backend-api/wham/usage" {
+			usageHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":42,"limit_window_seconds":18000},"secondary_window":{"used_percent":17,"limit_window_seconds":604800}}}`))
+			return
+		}
+		http.NotFound(w, r)
+	})
+	mainTS := httptest.NewServer(f.Handler())
+	defer mainTS.Close()
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	loginRes, err := client.Post(mainTS.URL+"/api/auth/login", "application/json", strings.NewReader(`{"key":"test-admin"}`))
+	if err != nil || loginRes.StatusCode != 200 {
+		t.Fatalf("admin login failed: %v %v", err, loginRes)
+	}
+	loginRes.Body.Close()
+
+	// Import a Mode B account via API with dispatchMode=lease.
+	impBody := `{"label":"LeaseAcc","dispatchMode":"lease","forceRefresh":false,"payload":"{\"auth_mode\":\"chatgpt\",\"tokens\":{\"access_token\":\"at-lease\",\"refresh_token\":\"rt-lease-1\",\"account_id\":\"cg-lease\"}}"}`
+	impRes, err := client.Post(mainTS.URL+"/api/accounts/import", "application/json", strings.NewReader(impBody))
+	if err != nil || impRes.StatusCode != 200 {
+		t.Fatalf("import failed: %v %v", err, impRes)
+	}
+	impRes.Body.Close()
+
+	// Force a batch usage refresh (returns deterministically even if async post-import probe is also racing).
+	batchRes, err := client.Post(mainTS.URL+"/api/accounts/check-usage", "application/json", strings.NewReader(`{"force":true}`))
+	if err != nil || batchRes.StatusCode != 200 {
+		t.Fatalf("batch check-usage failed: %v %v", err, batchRes)
+	}
+	var batchOut struct {
+		OK      bool `json:"ok"`
+		Checked int  `json:"checked"`
+	}
+	_ = json.NewDecoder(batchRes.Body).Decode(&batchOut)
+	batchRes.Body.Close()
+	if !batchOut.OK {
+		t.Fatalf("expected ok batch usage refresh, got %+v", batchOut)
+	}
+
+	// Wait briefly if the background post-import probe owns the singleflight slot, then verify quota landed.
+	var snap store.DashboardSnapshot
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		stRes, err := client.Get(mainTS.URL + "/api/state")
+		if err != nil || stRes.StatusCode != 200 {
+			t.Fatalf("get state failed: %v %v", err, stRes)
+		}
+		snap = store.DashboardSnapshot{}
+		_ = json.NewDecoder(stRes.Body).Decode(&snap)
+		stRes.Body.Close()
+		if len(snap.Accounts) == 1 && snap.Accounts[0].Quota != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for quota snapshot: %+v", snap.Accounts)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if snap.Accounts[0].DispatchMode != store.GrantLease {
+		t.Fatalf("expected dispatchMode=lease in snapshot, got %+v", snap.Accounts[0])
+	}
+	if snap.Accounts[0].Quota.PrimaryUsedPercent != 42 || snap.Accounts[0].Quota.SecondaryUsedPercent != 17 {
+		t.Fatalf("expected refreshed quota 42/17, got %+v", snap.Accounts[0].Quota)
+	}
+
+	// Non-forced batch check immediately after must skip due to 30s minAge cooldown.
+	before := usageHits.Load()
+	batchRes2, err := client.Post(mainTS.URL+"/api/accounts/check-usage", "application/json", strings.NewReader(`{"force":false}`))
+	if err != nil || batchRes2.StatusCode != 200 {
+		t.Fatalf("second batch check-usage failed: %v %v", err, batchRes2)
+	}
+	batchRes2.Body.Close()
+	if after := usageHits.Load(); after != before {
+		t.Fatalf("expected 30s cooldown to skip immediate re-check, hits went %d -> %d", before, after)
+	}
+}
+
+func TestHeartbeatAckReflectsActiveAndClearedGrant(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	conn, _, err := websocket.Dial(ctx, f.agent.URL+"/agent/v1/stream", &websocket.DialOptions{HTTPClient: f.client})
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer conn.CloseNow()
+
+	var welcome hub.ServerMessage
+	if err := wsjson.Read(ctx, conn, &welcome); err != nil || welcome.Type != "welcome" {
+		t.Fatalf("expected welcome, got %+v err=%v", welcome, err)
+	}
+
+	readType := func(want string) hub.ServerMessage {
+		t.Helper()
+		for {
+			var m hub.ServerMessage
+			if err := wsjson.Read(ctx, conn, &m); err != nil {
+				t.Fatalf("read %s failed: %v", want, err)
+			}
+			if m.Type == want {
+				return m
+			}
+		}
+	}
+
+	// 1. No active grant -> heartbeat_ack has empty grantId.
+	if err := wsjson.Write(ctx, conn, hub.AgentMessage{Type: "heartbeat"}); err != nil {
+		t.Fatal(err)
+	}
+	ack := readType("heartbeat_ack")
+	if ack.GrantID != "" || ack.ServerTime == "" {
+		t.Fatalf("expected empty grantId + serverTime in heartbeat_ack, got %+v", ack)
+	}
+
+	// 2. Issue Mode A share -> heartbeat_ack echoes active grant metadata.
+	accID, _, _, err := f.store.UpsertAccount(store.AccountUpsertInput{
+		Label: "HBAcc", Email: "hb@example.com", ChatGPTAccountID: "cg-hb", ChatGPTUserID: "u-hb",
+		Bundle: vault.TokenBundle{AccessToken: "at-hb", RefreshToken: "rt-hb", ChatGPTAccountID: "cg-hb"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, _, _, err := f.coord.IssueGrant(ctx, accID, f.device.ID, store.GrantShare, "", 60, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = readType("token_push")
+
+	if err := wsjson.Write(ctx, conn, hub.AgentMessage{Type: "heartbeat", GrantID: g.ID, AccountID: accID, Generation: 1}); err != nil {
+		t.Fatal(err)
+	}
+	ack = readType("heartbeat_ack")
+	if ack.GrantID != g.ID || ack.Mode != store.GrantShare || ack.Status != store.GrantStatusActive {
+		t.Fatalf("expected active grant in heartbeat_ack, got %+v", ack)
+	}
+
+	// 3. Release grant -> heartbeat_ack returns empty grantId.
+	if _, _, err := f.store.ReleaseGrant(g.ID, "", false, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	if err := wsjson.Write(ctx, conn, hub.AgentMessage{Type: "heartbeat", GrantID: g.ID, AccountID: accID, Generation: 1}); err != nil {
+		t.Fatal(err)
+	}
+	ack = readType("heartbeat_ack")
+	if ack.GrantID != "" {
+		t.Fatalf("expected empty grantId after release, got %+v", ack)
 	}
 }

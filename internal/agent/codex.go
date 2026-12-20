@@ -53,6 +53,7 @@ type ManagedMarker struct {
 	GrantID              string `json:"grant_id"`
 	AccountID            string `json:"account_id"`
 	ChatGPTAccountID     string `json:"chatgpt_account_id"`
+	ChatGPTUserID        string `json:"chatgpt_user_id,omitempty"`
 	Mode                 string `json:"mode"`
 	Generation           int64  `json:"generation"`
 	AuthSHA256           string `json:"auth_sha256"`
@@ -167,11 +168,13 @@ func (w *CodexWriter) ApplyManagedAuth(grantID, accountID, mode string, generati
 		return err
 	}
 	raw = append(raw, '\n')
+	ui := oauth.ExtractUserInfo(tokens.IDToken, tokens.AccessToken)
 	marker := ManagedMarker{
 		ManagedBy:        managedBy,
 		GrantID:          grantID,
 		AccountID:        accountID,
 		ChatGPTAccountID: tokens.chatGPTAccountID(),
+		ChatGPTUserID:    strings.TrimSpace(ui.ChatGPTUserID),
 		Mode:             mode,
 		Generation:       generation,
 		AuthSHA256:       fileSHA256(raw),
@@ -182,6 +185,19 @@ func (w *CodexWriter) ApplyManagedAuth(grantID, accountID, mode string, generati
 	for _, home := range homes {
 		if err := w.applyHome(home, marker, raw); err != nil {
 			return fmt.Errorf("接管 CODEX_HOME 失败 (%s): %w", home, err)
+		}
+	}
+	// When transitioning to a Mode B lease (primary home only), cleanly restore any
+	// secondary homes that previously held a demoted Mode A share grant.
+	if mode == "lease" && len(w.Homes) > 1 {
+		for _, sec := range w.Homes[1:] {
+			if sec == "" {
+				continue
+			}
+			prev, err := ReadMarker(sec)
+			if err == nil && prev.ManagedBy == managedBy && prev.GrantID != grantID {
+				_, _ = w.restoreHome(sec, prev)
+			}
 		}
 	}
 	return nil
@@ -339,6 +355,10 @@ func (m *ManagedMarker) ownsAuth(raw []byte) bool {
 		return exact || (json.Unmarshal(raw, &doc) == nil && doc.Tokens.RefreshToken == vault.PlaceholderRefreshToken)
 	case "lease":
 		if json.Unmarshal(raw, &doc) != nil {
+			return false
+		}
+		ui := oauth.ExtractUserInfo(doc.Tokens.IDToken, doc.Tokens.AccessToken)
+		if m.ChatGPTUserID != "" && ui.ChatGPTUserID != "" && ui.ChatGPTUserID != m.ChatGPTUserID {
 			return false
 		}
 		if id := doc.Tokens.chatGPTAccountID(); id != "" && m.ChatGPTAccountID != "" {

@@ -15,7 +15,7 @@ func (s *Store) ExpireGrants(offlineThresholdSec int64) (expiredShares, returnin
 		(g.ends_at<=? OR t.status<>'active' OR (t.expires_at<>0 AND t.expires_at<=?)) AS expired,
 		(g.kind='lease' AND ?>0 AND g.starts_at<? AND d.last_seen_at<?) AS offline
 		FROM grants g JOIN tenants t ON t.id=g.tenant_id JOIN devices d ON d.id=g.device_id
-		WHERE g.status IN ('active','returning'))
+		WHERE g.status IN ('active','standby','returning'))
 		SELECT * FROM candidates WHERE expired OR offline OR status='returning'`, now, now, offlineThresholdSec, cutoff, cutoff)
 	if err != nil {
 		return nil, nil, nil, err
@@ -29,11 +29,12 @@ func (s *Store) ExpireGrants(offlineThresholdSec int64) (expiredShares, returnin
 			rows.Close()
 			return nil, nil, nil, err
 		}
+		g.PreviousStatus = g.Status
 		switch {
 		case g.Kind == GrantShare:
 			g.Status = GrantStatusExpired
 			expiredShares = append(expiredShares, g)
-		case g.LastAckGeneration == 0 && (expired || offline):
+		case g.LastAckGeneration == 0 && g.LastPushAt == 0 && (expired || offline):
 			g.Status = GrantStatusExpired
 		case offline:
 			g.Status = GrantStatusRevoked
@@ -55,12 +56,15 @@ func (s *Store) ExpireGrants(offlineThresholdSec int64) (expiredShares, returnin
 		if err := requireOne(tx.Exec(`UPDATE grants SET status=? WHERE id=?`, g.Status, g.ID)); err != nil {
 			return nil, nil, nil, err
 		}
+		if _, err := tx.Exec(`UPDATE devices SET grant_seq = grant_seq + 1 WHERE id=?`, g.DeviceID); err != nil {
+			return nil, nil, nil, err
+		}
 		var action string
 		switch {
 		case g.Kind == GrantShare:
 			action = "共享授权到期或租户停用"
 			_, err = tx.Exec(`UPDATE accounts SET mode='idle', updated_at=? WHERE id=? AND mode='shared'
-				AND NOT EXISTS(SELECT 1 FROM grants WHERE account_id=? AND kind='share' AND status='active')`, now, g.AccountID, g.AccountID)
+				AND NOT EXISTS(SELECT 1 FROM grants WHERE account_id=? AND kind='share' AND status IN ('active','standby'))`, now, g.AccountID, g.AccountID)
 		case g.Status == GrantStatusReturning:
 			action = "发起租约归还"
 		default:

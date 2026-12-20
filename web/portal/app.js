@@ -4,11 +4,11 @@ import {
   fmtDateTime,
   fmtRelative,
   fmtRemaining,
+  dispatchModeMeta,
   accountModeMeta,
   grantKindMeta,
   grantStatusMeta,
   renderQuotaMini,
-  renderEnrollment,
   createToaster,
   setBusy,
 } from '../format.js';
@@ -20,6 +20,8 @@ const state = {
   snap: null,
   selectedTenantId: '',
   context: null,
+  quotaRefreshing: false,
+  quotaController: null,
 };
 
 const modal = $('#portal-modal');
@@ -64,6 +66,9 @@ const refresh = poller.refresh;
 function returnToLogin() {
   poller.stop();
   closeModal();
+  state.quotaController?.abort();
+  state.quotaController = null;
+  state.quotaRefreshing = false;
   state.snap = null;
   state.selectedTenantId = '';
   state.context = null;
@@ -72,11 +77,13 @@ function returnToLogin() {
   $('#portal-tenant-name').textContent = '';
   $('#portal-tenant-meta').textContent = '';
   $('#portal-login-error').hidden = true;
+  const user = $('#portal-user');
+  if (user) user.value = '';
   const key = $('#portal-key');
   key.type = 'password';
   key.value = '';
   showView('login');
-  key.focus();
+  (user || key).focus();
 }
 
 setUnauthorizedHandler(() => {
@@ -108,16 +115,21 @@ $('#portal-login-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const errEl = $('#portal-login-error');
   const btn = $('#portal-login-submit');
-  const key = $('#portal-key').value.trim();
+  const username = ($('#portal-user')?.value || '').trim();
+  const secret = $('#portal-key').value;
   errEl.hidden = true;
-  if (!key) {
-    errEl.textContent = '请输入租户密钥';
+  if (!secret.trim()) {
+    errEl.textContent = username ? '请输入密码' : '请输入密码或租户密钥';
     errEl.hidden = false;
     return;
   }
   setBusy(btn, true, '登录中…');
   try {
-    await api.login(key);
+    if (username) {
+      await api.loginCredentials(username, secret);
+    } else {
+      await api.login(secret.trim());
+    }
     $('#portal-key').value = '';
     state.snap = await api.state();
     enterPortal();
@@ -145,20 +157,44 @@ $('#btn-portal-logout').addEventListener('click', async (e) => {
   }
 });
 
+async function triggerPortalQuotaRefresh(force = false) {
+  if (!state.snap || !state.context?.accounts?.length) return;
+  if (state.quotaRefreshing && !force) return;
+  state.quotaController?.abort();
+  const controller = new AbortController();
+  state.quotaController = controller;
+  state.quotaRefreshing = true;
+  try {
+    const res = await api.checkAllUsage(force, { signal: controller.signal, timeoutMs: 30000 });
+    if (controller.signal.aborted) return;
+    if (res && (res.checked > 0 || force)) {
+      await refresh(true);
+    }
+  } catch {
+    // Non-blocking background refresh.
+  } finally {
+    if (state.quotaController === controller) {
+      state.quotaController = null;
+      state.quotaRefreshing = false;
+      if (state.snap) render();
+    }
+  }
+}
+
 function enterPortal() {
   showView('app');
   render();
   poller.start();
+  triggerPortalQuotaRefresh(false);
 }
 
 $('#btn-portal-refresh').addEventListener('click', async () => {
   const btn = $('#btn-portal-refresh');
   setBusy(btn, true);
+  await triggerPortalQuotaRefresh(true);
   await refresh(false);
   setBusy(btn, false);
 });
-
-$('#btn-portal-code').addEventListener('click', () => openEnrollModal());
 
 function pct(used, max) {
   if (!max || max <= 0) return used > 0 ? 100 : 0;
@@ -208,79 +244,84 @@ function render() {
   } else {
     tenantSelect.replaceChildren();
   }
-  $('#portal-tenant-name').textContent = tenant ? `${tenant.name} · 客户门户` : 'Oliver ACCTS · 客户门户';
+  $('#portal-tenant-name').textContent = tenant ? tenant.name : 'Oliver ACCTS';
   $('#portal-tenant-meta').textContent = tenant
-    ? `${tenant.planName} · ${tenant.expiresAt ? `有效期至 ${fmtDateTime(tenant.expiresAt)}` : '长期有效'}`
-    : '暂无可用租户';
-  $('#btn-portal-code').disabled = !tenant;
+    ? `${tenant.planName}${tenant.expiresAt ? ` · 至 ${fmtDateTime(tenant.expiresAt)}` : ''}`
+    : '';
   const content = $('#portal-content');
   if (!tenant) {
     content.innerHTML = `
       <section class="panel empty">
         <h2 class="empty__title">暂无可用租户</h2>
-        ${isPlatform
-          ? '<p class="empty__desc">请前往平台控制台，在「租户与账号池」中创建租户。</p><a class="btn btn--primary" href="../">前往平台控制台</a>'
-          : '<p class="empty__desc">请联系平台管理员确认租户状态。</p>'}
+        ${isPlatform ? '<a class="btn btn--primary" href="../">前往控制台</a>' : ''}
       </section>`;
     return;
   }
   const snap = state.context;
-  const grantByDev = new Map(snap.grants.map((g) => [g.deviceId, g]));
+  const grantsByDev = new Map();
+  for (const g of snap.grants) {
+    if (!grantsByDev.has(g.deviceId)) grantsByDev.set(g.deviceId, []);
+    grantsByDev.get(g.deviceId).push(g);
+  }
   const online = snap.devices.filter((d) => d.status === 'active' && d.online).length;
 
   content.innerHTML = `
     <section class="quota-cards">
       <div class="quota-card">
         <div class="quota-card__top">
-          <span class="quota-card__label">已绑定活跃设备</span>
+          <span class="quota-card__label">设备</span>
           <span class="quota-card__num">${tenant.activeDevices} / ${tenant.maxDevices}</span>
         </div>
         <progress class="meter meter--brand" max="100" value="${pct(tenant.activeDevices, tenant.maxDevices)}"></progress>
-        <span class="field__hint">当前在线 ${online} 台</span>
+        <span class="field__hint">在线 ${online}</span>
       </div>
       <div class="quota-card">
         <div class="quota-card__top">
-          <span class="quota-card__label">模式 A · 共享并发配额</span>
+          <span class="quota-card__label">A 共享</span>
           <span class="quota-card__num">${tenant.activeShared} / ${tenant.maxSharedGrants}</span>
         </div>
         <progress class="meter meter--brand" max="100" value="${pct(tenant.activeShared, tenant.maxSharedGrants)}"></progress>
-        <span class="field__hint">服务端集中续签并推送 AT</span>
       </div>
       <div class="quota-card">
         <div class="quota-card__top">
-          <span class="quota-card__label">模式 B · 独占租约配额</span>
+          <span class="quota-card__label">B 独占</span>
           <span class="quota-card__num">${tenant.activeLeases} / ${tenant.maxLeases}</span>
         </div>
         <progress class="meter meter--success" max="100" value="${pct(tenant.activeLeases, tenant.maxLeases)}"></progress>
-        <span class="field__hint">单台设备原生运行并自动回传备份</span>
       </div>
     </section>
 
     <section class="panel">
       <div class="panel__head">
-        <div>
-          <h2 class="panel__title">可用账号池资源</h2>
-          <p class="panel__sub">仅展示本租户获准使用的账号及其实时 5h / 7d 额度状态</p>
-        </div>
-        <button type="button" class="btn btn--primary btn--sm" data-p-action="grant">分配授权给设备</button>
+        <h2 class="panel__title">可用账号</h2>
+        <button type="button" class="btn btn--primary btn--sm" data-p-action="grant">分配授权</button>
       </div>
       ${snap.accounts.length === 0
-        ? `<div class="empty"><div class="empty__title">暂无可用账号资源</div><div class="empty__desc">请联系平台管理员为本租户关联账号池。</div></div>`
+        ? `<div class="empty"><div class="empty__title">暂无可用账号</div></div>`
         : `<div class="portal-account-grid">
             ${snap.accounts.map((a) => {
+              const dm = dispatchModeMeta(a.dispatchMode);
               const mm = accountModeMeta(a.mode);
-              const canAssign = a.refreshOwner === 'server' && ((a.mode === 'idle') || (a.mode === 'shared' && a.activeGrants < a.maxShared));
+              const canAssign = a.refreshOwner === 'server' && (
+                a.dispatchMode === 'lease'
+                  ? (a.mode === 'idle' && a.hasRefreshToken)
+                  : a.dispatchMode === 'share'
+                    && (a.mode === 'idle' || a.mode === 'shared') && a.activeGrants < a.maxShared
+              );
               return `<div class="acc-tile">
                 <div class="acc-tile__head">
                   <div>
                     <div class="cell-main">${esc(a.label)}</div>
-                    <div class="cell-sub">${esc(a.planType || 'ChatGPT')} · 共享 ${a.activeGrants}/${a.maxShared}</div>
+                    <div class="cell-sub">${esc(a.planType || 'ChatGPT')}${a.dispatchMode === 'share' ? ` · ${a.activeGrants}/${a.maxShared}` : ''}</div>
                   </div>
-                  <span class="badge ${mm.cls}">${esc(mm.label)}</span>
+                  <div class="cell-badges">
+                    <span class="badge ${dm.cls}">${esc(dm.label)}</span>
+                    ${a.mode !== 'idle' || !a.dispatchMode ? `<span class="badge ${mm.cls}">${esc(mm.label)}</span>` : ''}
+                  </div>
                 </div>
-                ${renderQuotaMini(a.quota)}
+                ${renderQuotaMini(a.quota, state.quotaRefreshing && !a.quota)}
                 <div class="acc-tile__foot">
-                  <span class="muted">AT ${a.atExpiresAt ? esc(fmtRemaining(a.atExpiresAt)) : '正常'}</span>
+                  <span class="muted">${a.atExpiresAt ? esc(fmtRemaining(a.atExpiresAt)) : '正常'}</span>
                   <button type="button" class="btn btn--sm" data-p-assign="${esc(a.id)}" ${canAssign ? '' : 'disabled'}>分配</button>
                 </div>
               </div>`;
@@ -290,15 +331,12 @@ function render() {
 
     <section class="panel">
       <div class="panel__head">
-        <div>
-          <h2 class="panel__title">活跃授权与租约</h2>
-          <p class="panel__sub">查看每台设备当前使用的账号、模式与剩余时长，可随时收回或发起归还</p>
-        </div>
+        <h2 class="panel__title">生效授权</h2>
       </div>
       ${snap.grants.length === 0
-        ? `<div class="empty"><div class="empty__title">暂无生效中的授权</div><div class="empty__desc">点击上方「分配授权给设备」，Client Agent 会自动同步到本地 ~/.codex/auth.json。</div></div>`
+        ? `<div class="empty"><div class="empty__title">暂无授权</div></div>`
         : `<div class="table-wrap"><table>
-            <thead><tr><th>设备</th><th>账号</th><th>模式与状态</th><th>剩余时长</th><th class="actions-heading">操作</th></tr></thead>
+            <thead><tr><th>设备</th><th>账号</th><th>模式 / 状态</th><th>剩余</th><th class="actions-heading">操作</th></tr></thead>
             <tbody>
               ${snap.grants.map((g) => `<tr>
                 <td>
@@ -316,7 +354,7 @@ function render() {
                 <td>
                   <div class="row-actions">
                     ${g.kind === 'share' ? `<button type="button" class="btn btn--sm" data-p-rotate="${esc(g.id)}">换号</button>` : ''}
-                    <button type="button" class="btn btn--ghost-danger btn--sm" data-p-release="${esc(g.id)}">${g.kind === 'lease' ? '发起归还' : '收回'}</button>
+                    <button type="button" class="btn btn--ghost-danger btn--sm" data-p-release="${esc(g.id)}">${g.kind === 'lease' ? '归还' : '收回'}</button>
                   </div>
                 </td>
               </tr>`).join('')}
@@ -326,27 +364,25 @@ function render() {
 
     <section class="panel">
       <div class="panel__head">
-        <div>
-          <h2 class="panel__title">我的设备</h2>
-          <p class="panel__sub">查看通过 accts-agent 注册的客户端电脑、在线状态与检测到的 Codex/桌面端版本</p>
-        </div>
-        <button type="button" class="btn btn--sm" data-p-action="enroll">生成新设备注册码</button>
+        <h2 class="panel__title">设备</h2>
       </div>
       ${snap.devices.length === 0
-        ? `<div class="empty"><div class="empty__title">尚未绑定任何设备</div><div class="empty__desc">点击「绑定新设备」获取一次性注册码与一键执行命令。</div><button type="button" class="btn btn--primary" data-p-action="enroll">立即绑定设备</button></div>`
+        ? `<div class="empty"><div class="empty__title">暂无设备</div><div class="empty__desc">在客户端使用账号密码登录。</div></div>`
         : `<div class="table-wrap"><table>
-            <thead><tr><th>设备名称</th><th>状态</th><th>客户端环境</th><th>当前授权</th><th class="actions-heading">操作</th></tr></thead>
+            <thead><tr><th>设备</th><th>状态</th><th>环境</th><th>授权</th><th class="actions-heading">操作</th></tr></thead>
             <tbody>
               ${snap.devices.map((d) => {
-                const g = grantByDev.get(d.id);
+                const devGrants = grantsByDev.get(d.id) || [];
+                const activeG = devGrants.find((x) => x.status !== 'standby') || null;
+                const standbyCount = devGrants.filter((x) => x.status === 'standby').length;
                 const ai = d.appInfo || {};
                 const envStr = [ai.desktopAppName && `${ai.desktopAppName} ${ai.desktopAppVersion || ''}`.trim(), ai.codexCliVersion && `CLI ${ai.codexCliVersion}`].filter(Boolean).join(' · ');
                 const dotCls = d.status === 'revoked' ? 'dot--revoked' : d.online ? 'dot--online' : 'dot--offline';
                 return `<tr>
-                  <td><div class="cell-main">${esc(d.name)}</div><div class="cell-sub">${esc(d.os || '?')}/${esc(d.arch || '?')} ${d.hostname ? `· ${esc(d.hostname)}` : ''}</div></td>
+                  <td><div class="cell-main">${esc(d.name)}</div><div class="cell-sub">${esc(d.os || '?')}/${esc(d.arch || '?')}</div></td>
                   <td><span class="dot ${dotCls}"></span> ${d.status === 'revoked' ? '已吊销' : d.online ? '在线' : `离线 (${fmtRelative(d.lastSeenAt)})`}</td>
-                  <td>${envStr ? esc(envStr) : '<span class="muted">等待上报</span>'}</td>
-                  <td>${g ? esc(g.accountLabel) : '<span class="muted">空闲</span>'}</td>
+                  <td>${envStr ? esc(envStr) : '<span class="muted">—</span>'}</td>
+                  <td>${activeG ? `${esc(activeG.accountLabel)}${standbyCount > 0 ? ` · +${standbyCount}` : ''}` : standbyCount > 0 ? `<span class="muted">待命 ${standbyCount}</span>` : '<span class="muted">—</span>'}</td>
                   <td>
                     <div class="row-actions">
                       ${d.status === 'active'
@@ -362,14 +398,12 @@ function render() {
 
     <section class="panel">
       <div class="panel__head">
-        <div>
-          <h2 class="panel__title">最近操作记录</h2>
-        </div>
+        <h2 class="panel__title">最近记录</h2>
       </div>
       ${snap.auditLogs.length === 0
         ? `<div class="empty"><div class="empty__title">暂无记录</div></div>`
         : `<div class="table-wrap"><table>
-            <thead><tr><th>时间</th><th>动作</th><th>详情</th></tr></thead>
+            <thead><tr><th>时间</th><th>操作</th><th>详情</th></tr></thead>
             <tbody>
               ${snap.auditLogs.slice(0, 20).map((l) => `<tr>
                 <td class="num muted">${esc(fmtDateTime(l.at))}</td>
@@ -382,100 +416,67 @@ function render() {
   `;
 }
 
-function openEnrollModal() {
-  const snap = state.context;
-  if (!snap) {
-    toast('当前没有可用的租户', 'error');
-    return;
-  }
-  const tenantId = snap.tenant.id;
-  openModal(
-    `绑定新设备 · ${snap.tenant.name}`,
-    `
-      <div class="form-stack">
-        <div class="field">
-          <label class="field__label" for="pe-name">设备名称</label>
-          <input id="pe-name" class="input" value="我的开发机" placeholder="例如 MacBook Pro">
-        </div>
-        <div><button type="button" class="btn btn--primary" id="pe-gen">生成一次性注册码</button></div>
-        <div id="pe-out" hidden class="form-stack"></div>
-        <div id="pe-err" class="form-error" hidden></div>
-      </div>
-    `,
-    `<button type="button" class="btn" id="pe-close">关闭</button>`
-  );
-  $('#pe-close').addEventListener('click', closeModal);
-  $('#pe-gen').addEventListener('click', async (ev) => {
-    const errEl = $('#pe-err');
-    errEl.hidden = true;
-    const btn = ev.currentTarget;
-    const name = $('#pe-name').value.trim() || '我的开发机';
-    setBusy(btn, true, '生成中…');
-    try {
-      const res = await api.createCode({ tenantId, label: name });
-      if (!btn.isConnected) return;
-      renderEnrollment($('#pe-out'), snap.agentEndpoint, res, name, toast);
-    } catch (err) {
-      errEl.textContent = err.message;
-      errEl.hidden = false;
-    } finally {
-      setBusy(btn, false);
-    }
-  });
-}
-
 function openGrantModal(preselectAccountId = '') {
   const snap = state.context;
   if (!snap) return;
-  const busy = new Set(snap.grants.map((g) => g.deviceId));
-  const freeDevices = snap.devices.filter((d) => d.status === 'active' && !busy.has(d.id));
-  let kind = 'share';
+  const leased = new Set(snap.grants.filter((g) => g.kind === 'lease').map((g) => g.deviceId));
+  const grantCount = new Map();
+  for (const g of snap.grants) grantCount.set(g.deviceId, (grantCount.get(g.deviceId) || 0) + 1);
+  const preAcc = snap.accounts.find((a) => a.id === preselectAccountId);
+  let kind = preAcc?.dispatchMode === 'lease' ? 'lease' : 'share';
   let minutes = 1440;
 
   function draw(accountId = preselectAccountId, deviceId = '') {
     const eligible = snap.accounts.filter((a) => {
       if (a.refreshOwner !== 'server') return false;
-      if (kind === 'share') return (a.mode === 'idle' || a.mode === 'shared') && a.activeGrants < a.maxShared;
-      return a.mode === 'idle' && a.hasRefreshToken;
+      if (kind === 'share') return a.dispatchMode === 'share' && (a.mode === 'idle' || a.mode === 'shared') && a.activeGrants < a.maxShared;
+      return a.dispatchMode === 'lease' && a.mode === 'idle' && a.hasRefreshToken;
     });
+    const eligibleDevices = snap.devices.filter((d) => d.status === 'active' && (kind === 'share' || !leased.has(d.id)));
     openModal(
-      `分配授权给设备 · ${snap.tenant.name}`,
+      '分配授权',
       `
         <form id="pg-form" class="form-stack">
           <div class="field">
-            <span class="field__label">模式选择</span>
+            <span class="field__label">模式</span>
             <div class="segmented" id="pg-kind">
-              <button type="button" class="segmented__item ${kind === 'share' ? 'is-active' : ''}" data-k="share">A · 共享 AT</button>
-              <button type="button" class="segmented__item ${kind === 'lease' ? 'is-active' : ''}" data-k="lease">B · 独占租约</button>
+              <button type="button" class="segmented__item ${kind === 'share' ? 'is-active' : ''}" data-k="share">A 共享</button>
+              <button type="button" class="segmented__item ${kind === 'lease' ? 'is-active' : ''}" data-k="lease">B 独占</button>
             </div>
           </div>
           <div class="field">
-            <label class="field__label" for="pg-acc">可用账号</label>
+            <label class="field__label" for="pg-acc">账号</label>
             <select id="pg-acc" class="select" required>
               ${accountId && eligible.length && !eligible.some((a) => a.id === accountId)
-                ? '<option value="">原账号不适用于此模式，请重新选择</option>' : ''}
+                ? '<option value="">请重新选择</option>' : ''}
               ${eligible.length === 0
-                ? '<option value="">当前无满足条件的账号</option>'
-                : eligible.map((a) => `<option value="${esc(a.id)}" ${a.id === accountId ? 'selected' : ''}>${esc(a.label)} (${esc(accountModeMeta(a.mode).label)})</option>`).join('')}
+                ? '<option value="">无可用账号</option>'
+                : eligible.map((a) => `<option value="${esc(a.id)}" ${a.id === accountId ? 'selected' : ''}>${esc(a.label)}${kind === 'share' ? ` (${a.activeGrants}/${a.maxShared})` : ''}</option>`).join('')}
             </select>
           </div>
           <div class="field">
-            <label class="field__label" for="pg-dev">目标空闲设备</label>
+            <label class="field__label" for="pg-dev">设备</label>
             <select id="pg-dev" class="select" required>
-              ${freeDevices.length === 0
-                ? '<option value="">暂无空闲设备（请先绑定新设备或释放旧授权）</option>'
-                : freeDevices.map((d) => `<option value="${esc(d.id)}" ${d.id === deviceId ? 'selected' : ''}>${esc(d.name)} ${d.online ? '(在线)' : '(离线)'}</option>`).join('')}
+              ${deviceId && eligibleDevices.length && !eligibleDevices.some((d) => d.id === deviceId)
+                ? '<option value="">请重新选择</option>' : ''}
+              ${eligibleDevices.length === 0
+                ? '<option value="">无可用设备</option>'
+                : eligibleDevices.map((d) => {
+                  const cnt = grantCount.get(d.id) || 0;
+                  const extra = cnt > 0 ? ` · 已有 ${cnt}` : '';
+                  return `<option value="${esc(d.id)}" ${d.id === deviceId ? 'selected' : ''}>${esc(d.name)} (${d.online ? '在线' : '离线'}${extra})</option>`;
+                }).join('')}
             </select>
           </div>
           <div class="field">
-            <label class="field__label" for="pg-min">有效时长（分钟）</label>
+            <label class="field__label" for="pg-min">时长（分钟）</label>
             <input id="pg-min" class="input num" type="number" min="1" max="43200" value="${minutes}">
           </div>
           <div id="pg-err" class="form-error" hidden></div>
         </form>
       `,
       `<button type="button" class="btn" id="pg-cancel">取消</button>
-       <button type="submit" form="pg-form" class="btn btn--primary" id="pg-submit" ${eligible.length && freeDevices.length ? '' : 'disabled'}>确认分配</button>`
+       <button type="submit" form="pg-form" class="btn btn--primary" id="pg-submit" ${eligible.length && eligibleDevices.length ? '' : 'disabled'}>确认</button>`
     );
     $('#pg-cancel').addEventListener('click', closeModal);
     $('#pg-kind').addEventListener('click', (e) => {
@@ -525,7 +526,6 @@ $('#portal-content').addEventListener('click', async (e) => {
   if (!snap) return;
   const act = e.target.closest('[data-p-action]');
   if (act) {
-    if (act.dataset.pAction === 'enroll') openEnrollModal();
     if (act.dataset.pAction === 'grant') openGrantModal();
     return;
   }
@@ -557,8 +557,8 @@ $('#portal-content').addEventListener('click', async (e) => {
     if (!grant) return;
     const isLease = grant.kind === 'lease';
     openModal(
-      isLease ? '发起独占租约归还' : '收回共享授权',
-      `<p>${isLease ? '将通知目标设备回传最新凭据并清空本地托管文件，完成后租约配额自动释放。' : '将立即停止推送并清空目标设备上的托管凭据。'}</p><div id="pr-err" class="form-error" hidden></div>`,
+      isLease ? '归还租约' : '收回授权',
+      `<p>${isLease ? '通知设备回传凭据并释放租约。' : '停止推送并清除该设备上的托管登录。'}</p><div id="pr-err" class="form-error" hidden></div>`,
       `<button type="button" class="btn" id="pr-cancel">取消</button>
        <button type="button" class="btn btn--danger" id="pr-ok">确认</button>`
     );
@@ -586,10 +586,10 @@ $('#portal-content').addEventListener('click', async (e) => {
     const did = revBtn.dataset.pRevoke;
     if (!snap.devices.some((d) => d.id === did && d.status === 'active')) return;
     openModal(
-      '永久吊销设备',
-      `<p>吊销后该设备的客户端证书永久失效，所有授权将被收回且无法恢复。</p><div id="pv-err" class="form-error" hidden></div>`,
+      '吊销设备',
+      `<p>立即断开连接并清除该设备上的托管登录，不可恢复。</p><div id="pv-err" class="form-error" hidden></div>`,
       `<button type="button" class="btn" id="pv-cancel">取消</button>
-       <button type="button" class="btn btn--danger" id="pv-ok">确认吊销</button>`
+       <button type="button" class="btn btn--danger" id="pv-ok">吊销</button>`
     );
     $('#pv-cancel').addEventListener('click', closeModal);
     const errEl = $('#pv-err');

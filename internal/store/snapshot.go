@@ -36,6 +36,8 @@ type SummarySnapshot struct {
 type TenantSnapshot struct {
 	ID              string   `json:"id"`
 	Name            string   `json:"name"`
+	Username        string   `json:"username"`
+	HasPassword     bool     `json:"hasPassword"`
 	Status          string   `json:"status"`
 	PlanName        string   `json:"planName"`
 	MaxDevices      int      `json:"maxDevices"`
@@ -63,6 +65,7 @@ type AccountSnapshot struct {
 	Email            string         `json:"email"`
 	ChatGPTAccountID string         `json:"chatgptAccountId"`
 	PlanType         string         `json:"planType"`
+	DispatchMode     string         `json:"dispatchMode"`
 	Mode             string         `json:"mode"`
 	RefreshOwner     string         `json:"refreshOwner"`
 	Generation       int64          `json:"generation"`
@@ -208,9 +211,9 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 
 	// Tenants
 	tRows, err := tx.Query(
-		`SELECT t.id, t.name, t.status, t.plan_name, t.max_devices, t.max_shared_grants, t.max_leases, t.expires_at, t.created_at,
+		`SELECT t.id, t.name, t.username, (t.password_hash <> ''), t.status, t.plan_name, t.max_devices, t.max_shared_grants, t.max_leases, t.expires_at, t.created_at,
 		        (SELECT count(*) FROM devices d WHERE d.tenant_id=t.id AND d.status='active'),
-		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND g.kind='share' AND g.status IN ('active','returning')),
+		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND g.kind='share' AND g.status IN ('active','standby','returning')),
 		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND g.kind='lease' AND g.status IN ('active','returning'))
 		 FROM tenants t WHERE (? = '' OR t.id = ?) ORDER BY t.created_at DESC`, tenantID, tenantID,
 	)
@@ -220,7 +223,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	for tRows.Next() {
 		var ts TenantSnapshot
 		var exp, created int64
-		if err := tRows.Scan(&ts.ID, &ts.Name, &ts.Status, &ts.PlanName, &ts.MaxDevices, &ts.MaxSharedGrants, &ts.MaxLeases, &exp, &created,
+		if err := tRows.Scan(&ts.ID, &ts.Name, &ts.Username, &ts.HasPassword, &ts.Status, &ts.PlanName, &ts.MaxDevices, &ts.MaxSharedGrants, &ts.MaxLeases, &exp, &created,
 			&ts.ActiveDevices, &ts.ActiveShared, &ts.ActiveLeases); err != nil {
 			tRows.Close()
 			return snap, err
@@ -264,17 +267,17 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	var aRows *sql.Rows
 	if tenantID == "" {
 		aRows, err = tx.Query(
-			`SELECT a.id, a.label, a.email, a.chatgpt_account_id, a.plan_type, a.mode, a.refresh_owner, a.generation,
+			`SELECT a.id, a.label, a.email, a.chatgpt_account_id, a.plan_type, a.dispatch_mode, a.mode, a.refresh_owner, a.generation,
 			        a.proxy_url, a.has_refresh_token, a.max_shared,
-			        (SELECT count(*) FROM grants g WHERE g.account_id=a.id AND g.status IN ('active','returning')),
+			        (SELECT count(*) FROM grants g WHERE g.account_id=a.id AND g.status IN ('active','standby','returning')),
 			        a.at_expires_at, a.last_refresh_at, a.last_error, a.quota_json, a.quota_updated_at, a.created_at
 			 FROM accounts a ORDER BY a.created_at DESC`,
 		)
 	} else {
 		aRows, err = tx.Query(
-			`SELECT DISTINCT a.id, a.label, a.email, a.chatgpt_account_id, a.plan_type, a.mode, a.refresh_owner, a.generation,
+			`SELECT DISTINCT a.id, a.label, a.email, a.chatgpt_account_id, a.plan_type, a.dispatch_mode, a.mode, a.refresh_owner, a.generation,
 			        '', a.has_refresh_token, a.max_shared,
-			        (SELECT count(*) FROM grants g WHERE g.account_id=a.id AND g.tenant_id=tp.tenant_id AND g.status IN ('active','returning')),
+			        (SELECT count(*) FROM grants g WHERE g.account_id=a.id AND g.tenant_id=tp.tenant_id AND g.status IN ('active','standby','returning')),
 			        a.at_expires_at, a.last_refresh_at, a.last_error, a.quota_json, a.quota_updated_at, a.created_at
 			 FROM accounts a
 			 JOIN pool_accounts pa ON pa.account_id = a.id
@@ -292,7 +295,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		var atExp, lastRef, qUpd, created int64
 		var qJSON string
 		if err := aRows.Scan(
-			&as.ID, &as.Label, &as.Email, &as.ChatGPTAccountID, &as.PlanType, &as.Mode, &as.RefreshOwner, &as.Generation,
+			&as.ID, &as.Label, &as.Email, &as.ChatGPTAccountID, &as.PlanType, &as.DispatchMode, &as.Mode, &as.RefreshOwner, &as.Generation,
 			&as.ProxyURL, &hasRT, &as.MaxShared, &as.ActiveGrants,
 			&atExp, &lastRef, &as.LastError, &qJSON, &qUpd, &created,
 		); err != nil {
@@ -387,7 +390,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		}
 	}
 
-	// Grants (active & returning first, then recent closed)
+	// Grants (active & returning first, then standby)
 	gRows, err := tx.Query(
 		`SELECT g.id, g.tenant_id, t.name, g.account_id, a.label, a.email, g.device_id, d.name,
 		        g.kind, g.status, g.starts_at, g.ends_at, g.last_ack_generation, g.last_push_at
@@ -396,8 +399,8 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		 JOIN accounts a ON a.id = g.account_id
 		 JOIN devices d ON d.id = g.device_id
 		 WHERE (? = '' OR g.tenant_id = ?)
-		   AND g.status IN ('active','returning')
-		 ORDER BY g.ends_at ASC`, tenantID, tenantID,
+		   AND g.status IN ('active','standby','returning')
+		 ORDER BY CASE g.status WHEN 'active' THEN 0 WHEN 'returning' THEN 1 ELSE 2 END, g.ends_at ASC`, tenantID, tenantID,
 	)
 	if err != nil {
 		return snap, err

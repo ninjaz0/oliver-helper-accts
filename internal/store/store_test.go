@@ -2,6 +2,7 @@ package store
 
 import (
 	"crypto/rand"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -102,6 +103,8 @@ func TestSingleRefreshOwnerAndModeExclusivity(t *testing.T) {
 	if acc.Mode != ModeIdle {
 		t.Fatalf("expected idle after last share released, got %s", acc.Mode)
 	}
+	// Mode B requires the account itself to be configured for leases.
+	setTestDispatchMode(t, st, accID, GrantLease)
 
 	// 2. Grant Mode B lease to dev1 (after simulated pre-lease rotation).
 	fresh := vault.TokenBundle{AccessToken: "at-2", RefreshToken: "rt-2", IDToken: "id-2", ChatGPTAccountID: "cg-1"}
@@ -309,6 +312,7 @@ func TestRotateShareGrantAtomicPreservesExpiryAndProtectsLease(t *testing.T) {
 
 	// Release g2, issue Mode B lease on acc1, verify RotateShareGrant rejects WITHOUT mutating lease!
 	_, _, _ = st.ReleaseGrant(g2.ID, "", false, "platform")
+	setTestDispatchMode(t, st, acc1, GrantLease)
 	a1, _ := st.GetAccount(acc1)
 	lease, _, err := st.CreateLeaseGrant(acc1, dev1.ID, tenID, 60, a1.Generation, vault.TokenBundle{AccessToken: "at1b", RefreshToken: "rt1b", IDToken: "id1", ChatGPTAccountID: "cg1"}, now.Add(4*time.Hour).Unix(), "platform")
 	if err != nil {
@@ -458,6 +462,18 @@ func registerTestDevice(t *testing.T, st *Store, tenant string) Device {
 	return dev
 }
 
+// setTestDispatchMode switches an account with no open grants between Mode A and Mode B.
+func setTestDispatchMode(t *testing.T, st *Store, accountID, mode string) {
+	t.Helper()
+	acc, err := st.GetAccount(accountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateAccountMetaWithMode(accountID, acc.Label, acc.ProxyURL, mode, acc.MaxShared, nil, "platform"); err != nil {
+		t.Fatalf("switch %s to %s: %v", accountID, mode, err)
+	}
+}
+
 func makeLease(t *testing.T, st *Store) (Grant, Account, vault.TokenBundle) {
 	t.Helper()
 	tenant, _, err := st.CreateTenant(TenantInput{Name: NewID("tenant"), MaxLeases: 1}, "platform")
@@ -466,7 +482,7 @@ func makeLease(t *testing.T, st *Store) (Grant, Account, vault.TokenBundle) {
 	}
 	dev := registerTestDevice(t, st, tenant)
 	bundle := vault.TokenBundle{AccessToken: "opaque", RefreshToken: NewID("rt"), ChatGPTAccountID: NewID("cg")}
-	id, _, _, err := st.UpsertAccount(AccountUpsertInput{ChatGPTUserID: "user", Bundle: bundle, ProxyURL: "https://login:password@proxy.test:8080"})
+	id, _, _, err := st.UpsertAccount(AccountUpsertInput{ChatGPTUserID: "user", Bundle: bundle, ProxyURL: "https://login:password@proxy.test:8080", DispatchMode: GrantLease})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -625,7 +641,7 @@ func TestConcurrentTenantGrantQuota(t *testing.T) {
 		results := make(chan error, 12)
 		for i := range 12 {
 			dev := registerTestDevice(t, st, tenant)
-			id, _, _, err := st.UpsertAccount(AccountUpsertInput{Label: fmt.Sprint(i), Bundle: vault.TokenBundle{AccessToken: "at", RefreshToken: NewID("rt")}})
+			id, _, _, err := st.UpsertAccount(AccountUpsertInput{Label: fmt.Sprint(i), DispatchMode: kind, Bundle: vault.TokenBundle{AccessToken: "at", RefreshToken: NewID("rt")}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -681,5 +697,628 @@ func TestExpirySeparatesLostReturningAndUndelivered(t *testing.T) {
 	}
 	if acc, _ := st.GetAccount(la.ID); acc.Mode != ModeLeaseLost || acc.RefreshOwner != RefreshOwnerNone {
 		t.Fatal("delivered lost lease was reclaimed")
+	}
+}
+
+func TestMultiGrantStandbySwitchingAndLeaseProtection(t *testing.T) {
+	st := openTestStore(t)
+	now := time.Now().UTC()
+	st.SetClock(func() time.Time { return now })
+
+	tenantID, _, err := st.CreateTenant(TenantInput{
+		Name: "MultiAcct", MaxDevices: 5, MaxSharedGrants: 3, MaxLeases: 1,
+	}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev := registerTestDevice(t, st, tenantID)
+
+	acc1, _, _, err := st.UpsertAccount(AccountUpsertInput{
+		Label: "Plus-1", Email: "p1@example.com", ChatGPTAccountID: "cg-1", ChatGPTUserID: "u-1", PlanType: "plus",
+		Bundle: vault.TokenBundle{AccessToken: "at-1", RefreshToken: "rt-1", ChatGPTAccountID: "cg-1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc2, _, _, err := st.UpsertAccount(AccountUpsertInput{
+		Label: "Team-2", Email: "t2@example.com", ChatGPTAccountID: "cg-2", ChatGPTUserID: "u-2", PlanType: "team",
+		Bundle: vault.TokenBundle{AccessToken: "at-2", RefreshToken: "rt-2", ChatGPTAccountID: "cg-2"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc3, _, _, err := st.UpsertAccount(AccountUpsertInput{
+		Label: "Lease-3", Email: "l3@example.com", ChatGPTAccountID: "cg-3", ChatGPTUserID: "u-3", PlanType: "pro",
+		DispatchMode: GrantLease,
+		Bundle:       vault.TokenBundle{AccessToken: "at-3", RefreshToken: "rt-3", ChatGPTAccountID: "cg-3"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First share grant becomes active; second share grant on same device joins as standby.
+	g1, _, err := st.CreateShareGrant(acc1, dev.ID, "", 60, "platform")
+	if err != nil || g1.Status != GrantStatusActive {
+		t.Fatalf("g1 expected active, got %+v err=%v", g1, err)
+	}
+	g2, _, err := st.CreateShareGrant(acc2, dev.ID, "", 60, "platform")
+	if err != nil || g2.Status != GrantStatusStandby {
+		t.Fatalf("g2 expected standby, got %+v err=%v", g2, err)
+	}
+	// Duplicate assignment of the same account to the same device is rejected.
+	if _, _, err := st.CreateShareGrant(acc2, dev.ID, "", 60, "platform"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected duplicate grant conflict, got %v", err)
+	}
+
+	// Standby share still keeps acc2 in ModeShared so Mode B cannot steal it.
+	if a2, _ := st.GetAccount(acc2); a2.Mode != ModeShared {
+		t.Fatalf("expected acc2 shared while standby, got %s", a2.Mode)
+	}
+	if _, _, err := st.ValidateGrantPreconditions(acc2, registerTestDevice(t, st, tenantID).ID, GrantLease, "", 30); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected lease blocked on standby-shared account, got %v", err)
+	}
+
+	// Switch active from g1 -> g2.
+	activated, prevID, err := st.SwitchActiveGrant(dev.ID, g2.ID)
+	if err != nil || activated == nil || activated.ID != g2.ID || prevID != g1.ID {
+		t.Fatalf("switch g1->g2 failed: activated=%+v prev=%s err=%v", activated, prevID, err)
+	}
+	list, err := st.ListOpenGrantsForDevice(dev.ID)
+	if err != nil || len(list) != 2 || list[0].ID != g2.ID || list[0].Status != GrantStatusActive || list[1].ID != g1.ID || list[1].Status != GrantStatusStandby {
+		t.Fatalf("unexpected open grants list: %+v err=%v", list, err)
+	}
+
+	// Pause active share (targetGrantID="") for switching to personal local login.
+	activated, prevID, err = st.SwitchActiveGrant(dev.ID, "")
+	if err != nil || activated != nil || prevID != g2.ID {
+		t.Fatalf("pause share failed: activated=%+v prev=%s err=%v", activated, prevID, err)
+	}
+	if active, err := st.GetActiveGrantForDevice(dev.ID); err != nil || active != nil {
+		t.Fatalf("expected no active grant when paused, got %+v err=%v", active, err)
+	}
+
+	// Issuing a Mode B lease while share grants are standby succeeds, and switching off an active lease is blocked!
+	lease, _, err := st.CreateLeaseGrant(acc3, dev.ID, "", 60, 1, vault.TokenBundle{AccessToken: "at-3b", RefreshToken: "rt-3b", ChatGPTAccountID: "cg-3"}, now.Add(4*time.Hour).Unix(), "platform")
+	if err != nil || lease.Status != GrantStatusActive {
+		t.Fatalf("lease alongside standby shares failed: %+v err=%v", lease, err)
+	}
+	if _, _, err := st.SwitchActiveGrant(dev.ID, g1.ID); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected switch off active lease rejected, got %v", err)
+	}
+	if _, _, err := st.SwitchActiveGrant(dev.ID, ""); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected pause off active lease rejected, got %v", err)
+	}
+
+	// Complete lease return, then switch back to g1.
+	if err := st.CompleteLeaseReturn(lease.ID, acc3, dev.ID, 2, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	activated, _, err = st.SwitchActiveGrant(dev.ID, g1.ID)
+	if err != nil || activated == nil || activated.ID != g1.ID {
+		t.Fatalf("switch to g1 after lease return failed: %+v err=%v", activated, err)
+	}
+
+	// Release standby g2: reports PreviousStatus == standby and returns acc2 to idle.
+	status, released, err := st.ReleaseGrant(g2.ID, "", false, "platform")
+	if err != nil || status != GrantStatusRevoked || released.PreviousStatus != GrantStatusStandby {
+		t.Fatalf("release standby failed: status=%s prev=%s err=%v", status, released.PreviousStatus, err)
+	}
+	if a2, _ := st.GetAccount(acc2); a2.Mode != ModeIdle {
+		t.Fatalf("expected acc2 idle after standby release, got %s", a2.Mode)
+	}
+}
+
+func TestLegacySchemaMigrationAndPasswordLogin(t *testing.T) {
+	// 1. Create a pre-v1.2 SQLite database with the old grants CHECK constraint (no 'standby')
+	// and without tenants.username/password_hash or devices.token_hash/grant_seq.
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "legacy.db")
+	rawDB, err := sql.Open("sqlite", dbPath+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyDDL := `
+CREATE TABLE tenants (
+    id TEXT PRIMARY KEY,
+    name TEXT UNIQUE NOT NULL,
+    key_hash TEXT UNIQUE NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','suspended')),
+    plan_name TEXT NOT NULL DEFAULT 'Standard',
+    max_devices INTEGER NOT NULL DEFAULT 10,
+    max_shared_grants INTEGER NOT NULL DEFAULT 10,
+    max_leases INTEGER NOT NULL DEFAULT 2,
+    expires_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE accounts (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    email TEXT NOT NULL DEFAULT '',
+    chatgpt_account_id TEXT NOT NULL DEFAULT '',
+    chatgpt_user_id TEXT NOT NULL DEFAULT '',
+    org_id TEXT NOT NULL DEFAULT '',
+    plan_type TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT 'idle',
+    refresh_owner TEXT NOT NULL DEFAULT 'server',
+    generation INTEGER NOT NULL DEFAULT 1,
+    proxy_url TEXT NOT NULL DEFAULT '',
+    has_refresh_token INTEGER NOT NULL DEFAULT 0,
+    max_shared INTEGER NOT NULL DEFAULT 5,
+    at_expires_at INTEGER NOT NULL DEFAULT 0,
+    last_refresh_at INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    quota_json TEXT NOT NULL DEFAULT '',
+    quota_updated_at INTEGER NOT NULL DEFAULT 0,
+    enc_tokens BLOB NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE devices (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    os TEXT NOT NULL DEFAULT '',
+    arch TEXT NOT NULL DEFAULT '',
+    hostname TEXT NOT NULL DEFAULT '',
+    app_info_json TEXT NOT NULL DEFAULT '{}',
+    cert_fingerprint TEXT UNIQUE,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','revoked')),
+    last_seen_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE grants (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK(kind IN ('share','lease')),
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','returning','revoked','expired')),
+    starts_at INTEGER NOT NULL,
+    ends_at INTEGER NOT NULL,
+    last_ack_generation INTEGER NOT NULL DEFAULT 0,
+    last_push_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+`
+	if _, err := rawDB.Exec(legacyDDL); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	key := make([]byte, 32)
+	v, _ := vault.New(key)
+	enc, _ := v.Encrypt("acc_old", vault.TokenBundle{AccessToken: "at-old", RefreshToken: "rt-old"})
+	if _, err := rawDB.Exec(`INSERT INTO tenants(id,name,key_hash,created_at) VALUES('ten_old','OldCo','kh_old',?)`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`INSERT INTO accounts(id,label,mode,has_refresh_token,enc_tokens,created_at,updated_at) VALUES('acc_old','OldAcc','shared',1,?,?,?)`, enc, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`INSERT INTO devices(id,tenant_id,name,cert_fingerprint,created_at) VALUES('dev_old','ten_old','OldMac','fp_old',?)`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`INSERT INTO grants(id,tenant_id,account_id,device_id,kind,status,starts_at,ends_at,created_at) VALUES('grt_old','ten_old','acc_old','dev_old','share','active',?,?,?)`, now, now+3600, now); err != nil {
+		t.Fatal(err)
+	}
+	rawDB.Close()
+
+	// 2. Open with Store.Open -> migrates atomically preserving legacy rows & enabling standby + password login.
+	st, err := Open(dbPath, v)
+	if err != nil {
+		t.Fatalf("legacy migration failed: %v", err)
+	}
+	defer st.Close()
+
+	acc2, _, _, err := st.UpsertAccount(AccountUpsertInput{
+		Label: "NewAcc", Email: "new@example.com", ChatGPTAccountID: "cg-new", ChatGPTUserID: "u-new",
+		Bundle: vault.TokenBundle{AccessToken: "at-new", RefreshToken: "rt-new", ChatGPTAccountID: "cg-new"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gStandby, _, err := st.CreateShareGrant(acc2, "dev_old", "", 60, "platform")
+	if err != nil || gStandby.Status != GrantStatusStandby {
+		t.Fatalf("standby on migrated DB failed: %+v %v", gStandby, err)
+	}
+
+	// 3. Username + password login & logout device quota release.
+	tID, _, err := st.CreateTenant(TenantInput{
+		Name: "NevasUser", Username: "oliver@nevas.dev", Password: "super-password-123",
+		MaxDevices: 1, MaxSharedGrants: 2, MaxLeases: 1,
+	}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, tName, rawTok, err := st.LoginDevice("OLIVER@nevas.dev", "super-password-123", "Oliver Mac", "darwin", "arm64", "macmini", AppInfo{})
+	if err != nil || tName != "NevasUser" || rawTok == "" || dev.TenantID != tID {
+		t.Fatalf("LoginDevice failed: dev=%+v tName=%q err=%v", dev, tName, err)
+	}
+	if _, err := st.LookupActiveDeviceByTokenHash(HashSHA256(rawTok)); err != nil {
+		t.Fatalf("LookupActiveDeviceByTokenHash failed: %v", err)
+	}
+	// MaxDevices == 1 blocks second login until logout.
+	if _, _, _, err := st.LoginDevice("oliver@nevas.dev", "super-password-123", "Mac 2", "darwin", "arm64", "mac2", AppInfo{}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected max_devices conflict, got %v", err)
+	}
+	if err := st.LogoutDevice(dev.ID); err != nil {
+		t.Fatalf("LogoutDevice failed: %v", err)
+	}
+	if _, err := st.LookupActiveDeviceByTokenHash(HashSHA256(rawTok)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected revoked token rejected after logout, got %v", err)
+	}
+	// After logout, device slot is freed and login succeeds again.
+	if _, _, _, err := st.LoginDevice("oliver@nevas.dev", "super-password-123", "Mac 2", "darwin", "arm64", "mac2", AppInfo{}); err != nil {
+		t.Fatalf("login after logout failed: %v", err)
+	}
+}
+
+func TestDispatchedLeaseWithoutAckIsNotReclaimedAsUndelivered(t *testing.T) {
+	st := openTestStore(t)
+	now := time.Now()
+	st.SetClock(func() time.Time { return now })
+	g, acc, _ := makeLease(t, st)
+	// Simulate real RT pushed onto wire (last_push_at > 0) but ACK lost (last_ack_generation == 0).
+	if err := st.RecordGrantPush(g.ID); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Hour)
+	_, returns, losses, err := st.ExpireGrants(3600)
+	if err != nil || len(returns) != 0 || len(losses) != 1 || losses[0].ID != g.ID {
+		t.Fatalf("expected dispatched un-acked lease marked lost, got returns=%v losses=%v err=%v", returns, losses, err)
+	}
+	if cur, _ := st.GetAccount(acc.ID); cur.Mode != ModeLeaseLost || cur.RefreshOwner != RefreshOwnerNone {
+		t.Fatalf("dispatched un-acked lease must not reclaim refresh_owner to server: %+v", cur)
+	}
+}
+
+func TestAccountDispatchModeEnforcementAndSwitching(t *testing.T) {
+	st := openTestStore(t)
+	now := time.Now()
+	st.SetClock(func() time.Time { return now })
+
+	tID, _, err := st.CreateTenant(TenantInput{
+		Name: "DispatchCo", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 5,
+	}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, _, err := st.CreateEnrollmentCode(tID, "dev", "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, _, err := st.RegisterDevice(code, "Mac", "darwin", "arm64", "mac", AppInfo{}, "fp_disp_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	accA, _, _, err := st.UpsertAccount(AccountUpsertInput{
+		Label: "ModeA", Email: "a@example.com", ChatGPTAccountID: "cgA", ChatGPTUserID: "uA",
+		DispatchMode: GrantShare, SetDispatchMode: true, MaxShared: 3,
+		Bundle: vault.TokenBundle{AccessToken: "atA", RefreshToken: "rtA", ChatGPTAccountID: "cgA"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accB, _, _, err := st.UpsertAccount(AccountUpsertInput{
+		Label: "ModeB", Email: "b@example.com", ChatGPTAccountID: "cgB", ChatGPTUserID: "uB",
+		DispatchMode: GrantLease, SetDispatchMode: true, MaxShared: 5,
+		Bundle: vault.TokenBundle{AccessToken: "atB", RefreshToken: "rtB", ChatGPTAccountID: "cgB"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotB, err := st.GetAccount(accB)
+	if err != nil || gotB.DispatchMode != GrantLease || gotB.MaxShared != 1 {
+		t.Fatalf("expected lease dispatch_mode with max_shared=1, got %+v err=%v", gotB, err)
+	}
+
+	// Mode A account rejects lease grant; Mode B account rejects share grant.
+	if _, _, err := st.ValidateGrantPreconditions(accA, dev.ID, GrantLease, "", 60); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected conflict issuing lease on Mode A account, got %v", err)
+	}
+	if _, _, err := st.CreateLeaseGrant(accA, dev.ID, "", 60, 1, vault.TokenBundle{AccessToken: "atA2", RefreshToken: "rtA2", ChatGPTAccountID: "cgA"}, now.Add(time.Hour).Unix(), "platform"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected conflict creating lease on Mode A account, got %v", err)
+	}
+	if _, _, err := st.CreateShareGrant(accB, dev.ID, "", 60, "platform"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected conflict creating share on Mode B account, got %v", err)
+	}
+
+	// Share grant succeeds on Mode A; switching dispatch_mode while grant is active is rejected.
+	gA, _, err := st.CreateShareGrant(accA, dev.ID, "", 60, "platform")
+	if err != nil {
+		t.Fatalf("CreateShareGrant on Mode A failed: %v", err)
+	}
+	if err := st.UpdateAccountMetaWithMode(accA, "ModeA", "", GrantLease, 1, nil, "platform"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected conflict changing dispatch_mode with active grant, got %v", err)
+	}
+
+	// Auto-rotation must never pick a Mode B account even if in the same pool.
+	poolID, err := st.CreatePool("Mixed", "", []string{accA, accB}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateTenant(tID, TenantInput{Name: "DispatchCo", Status: "active", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 5, PoolIDs: []string{poolID}}, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.RotateShareGrant(gA.ID, "", "", "platform"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected RotateShareGrant to skip Mode B account, got %v", err)
+	}
+
+	// After releasing the grant, switching Mode A -> Mode B succeeds.
+	if _, _, err := st.ReleaseGrant(gA.ID, "", false, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateAccountMetaWithMode(accA, "ModeA", "", GrantLease, 1, nil, "platform"); err != nil {
+		t.Fatalf("expected dispatch_mode switch after release to succeed, got %v", err)
+	}
+	if updated, _ := st.GetAccount(accA); updated.DispatchMode != GrantLease {
+		t.Fatalf("expected updated dispatch_mode=lease, got %+v", updated)
+	}
+}
+
+// legacyDispatchDB builds a pre-strict SQLite file holding one idle, one shared,
+// one leased and one lease_lost account. withColumn=true keeps an empty
+// dispatch_mode (the old "both A and B" value); false omits the column like
+// pre-v1.2 builds.
+func legacyDispatchDB(t *testing.T, v *vault.Vault, withColumn bool) string {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "legacy-dispatch.db")
+	rawDB, err := sql.Open("sqlite", dbPath+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	dispatchCol := ""
+	if withColumn {
+		dispatchCol = `dispatch_mode TEXT NOT NULL DEFAULT '' CHECK(dispatch_mode IN ('','share','lease')),`
+	}
+	ddl := `
+CREATE TABLE tenants (
+    id TEXT PRIMARY KEY,
+    name TEXT UNIQUE NOT NULL,
+    key_hash TEXT UNIQUE NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','suspended')),
+    plan_name TEXT NOT NULL DEFAULT 'Standard',
+    max_devices INTEGER NOT NULL DEFAULT 10,
+    max_shared_grants INTEGER NOT NULL DEFAULT 10,
+    max_leases INTEGER NOT NULL DEFAULT 2,
+    expires_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE accounts (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    email TEXT NOT NULL DEFAULT '',
+    chatgpt_account_id TEXT NOT NULL DEFAULT '',
+    chatgpt_user_id TEXT NOT NULL DEFAULT '',
+    org_id TEXT NOT NULL DEFAULT '',
+    plan_type TEXT NOT NULL DEFAULT '',
+    ` + dispatchCol + `
+    mode TEXT NOT NULL DEFAULT 'idle',
+    refresh_owner TEXT NOT NULL DEFAULT 'server',
+    generation INTEGER NOT NULL DEFAULT 1,
+    proxy_url TEXT NOT NULL DEFAULT '',
+    has_refresh_token INTEGER NOT NULL DEFAULT 0,
+    max_shared INTEGER NOT NULL DEFAULT 5,
+    at_expires_at INTEGER NOT NULL DEFAULT 0,
+    last_refresh_at INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    quota_json TEXT NOT NULL DEFAULT '',
+    quota_updated_at INTEGER NOT NULL DEFAULT 0,
+    enc_tokens BLOB NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE devices (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    os TEXT NOT NULL DEFAULT '',
+    arch TEXT NOT NULL DEFAULT '',
+    hostname TEXT NOT NULL DEFAULT '',
+    app_info_json TEXT NOT NULL DEFAULT '{}',
+    cert_fingerprint TEXT UNIQUE,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','revoked')),
+    last_seen_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE grants (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK(kind IN ('share','lease')),
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','returning','revoked','expired')),
+    starts_at INTEGER NOT NULL,
+    ends_at INTEGER NOT NULL,
+    last_ack_generation INTEGER NOT NULL DEFAULT 0,
+    last_push_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+`
+	if _, err := rawDB.Exec(ddl); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	if _, err := rawDB.Exec(`INSERT INTO tenants(id,name,key_hash,created_at) VALUES('ten_l','LegacyCo','kh_l',?)`, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, dev := range []string{"dev_share", "dev_lease"} {
+		if _, err := rawDB.Exec(`INSERT INTO devices(id,tenant_id,name,cert_fingerprint,created_at) VALUES(?,'ten_l',?,?,?)`, dev, dev, "fp_"+dev, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, row := range []struct{ id, mode, owner string }{
+		{"acc_idle", ModeIdle, RefreshOwnerServer},
+		{"acc_shared", ModeShared, RefreshOwnerServer},
+		{"acc_leased", ModeLeased, DeviceOwner("dev_lease")},
+		{"acc_lost", ModeLeaseLost, RefreshOwnerNone},
+	} {
+		enc, err := v.Encrypt(row.id, vault.TokenBundle{AccessToken: "at-" + row.id, RefreshToken: "rt-" + row.id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rawDB.Exec(`INSERT INTO accounts(id,label,mode,refresh_owner,has_refresh_token,enc_tokens,created_at,updated_at) VALUES(?,?,?,?,1,?,?,?)`,
+			row.id, row.id, row.mode, row.owner, enc, now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, g := range []struct{ id, acc, dev, kind string }{
+		{"grt_share", "acc_shared", "dev_share", GrantShare},
+		{"grt_lease", "acc_leased", "dev_lease", GrantLease},
+	} {
+		if _, err := rawDB.Exec(`INSERT INTO grants(id,tenant_id,account_id,device_id,kind,status,starts_at,ends_at,created_at) VALUES(?,'ten_l',?,?,?,'active',?,?,?)`,
+			g.id, g.acc, g.dev, g.kind, now, now+3600, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dbPath
+}
+
+func TestLegacyDispatchModeBackfill(t *testing.T) {
+	want := map[string]string{
+		"acc_idle":   GrantShare,
+		"acc_shared": GrantShare,
+		"acc_leased": GrantLease,
+		"acc_lost":   GrantLease,
+	}
+	for _, withColumn := range []bool{true, false} {
+		t.Run(fmt.Sprintf("withColumn=%v", withColumn), func(t *testing.T) {
+			v, _ := vault.New(make([]byte, 32))
+			dbPath := legacyDispatchDB(t, v, withColumn)
+			check := func(st *Store) {
+				t.Helper()
+				for id, mode := range want {
+					acc, err := st.GetAccount(id)
+					if err != nil || acc.DispatchMode != mode {
+						t.Fatalf("%s: want dispatch_mode=%q, got %q err=%v", id, mode, acc.DispatchMode, err)
+					}
+				}
+			}
+			st, err := Open(dbPath, v)
+			if err != nil {
+				t.Fatalf("open legacy db: %v", err)
+			}
+			check(st)
+			// Backfill is idempotent across restarts.
+			st.Close()
+			st, err = Open(dbPath, v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			check(st)
+
+			if !withColumn {
+				return
+			}
+			// Old tables still allow '' in their CHECK; the write path must never
+			// keep it, and must classify a stray '' by its open grants.
+			if _, err := st.db.Exec(`UPDATE accounts SET dispatch_mode='' WHERE id IN ('acc_shared','acc_leased')`); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.UpdateAccountMetaWithMode("acc_shared", "acc_shared", "", "", 5, nil, "platform"); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.UpdateAccountMetaWithMode("acc_leased", "acc_leased", "", GrantLease, 1, nil, "platform"); err != nil {
+				t.Fatalf("explicit lease matching the open lease must be allowed: %v", err)
+			}
+			check(st)
+		})
+	}
+}
+
+func TestStrictDispatchModeEnforcement(t *testing.T) {
+	st := openTestStore(t)
+	now := time.Now()
+	st.SetClock(func() time.Time { return now })
+
+	poolID, err := st.CreatePool("Strict", "", nil, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tID, _, err := st.CreateTenant(TenantInput{
+		Name: "StrictCo", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 5, PoolIDs: []string{poolID},
+	}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev := registerTestDevice(t, st, tID)
+	dev2 := registerTestDevice(t, st, tID)
+
+	// Empty DispatchMode on create persists as Mode A, never ''.
+	accDefault, _, _, err := st.UpsertAccount(AccountUpsertInput{
+		Label: "Default", ChatGPTAccountID: "cg-def", ChatGPTUserID: "u-def",
+		Bundle: vault.TokenBundle{AccessToken: "at-def", RefreshToken: "rt-def", ChatGPTAccountID: "cg-def"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accLease, _, _, err := st.UpsertAccount(AccountUpsertInput{
+		Label: "Lease", ChatGPTAccountID: "cg-lease", ChatGPTUserID: "u-lease", DispatchMode: GrantLease,
+		Bundle: vault.TokenBundle{AccessToken: "at-lease", RefreshToken: "rt-lease", ChatGPTAccountID: "cg-lease"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.GetAccount(accDefault); got.DispatchMode != GrantShare {
+		t.Fatalf("empty dispatch mode must default to share, got %q", got.DispatchMode)
+	}
+	if err := st.UpdatePool(poolID, "Strict", "", []string{accDefault, accLease}, "platform"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-auth without a dispatch mode keeps the stored mode.
+	if _, _, _, err := st.UpsertAccount(AccountUpsertInput{
+		ReauthAccountID: accLease, ChatGPTAccountID: "cg-lease", ChatGPTUserID: "u-lease",
+		Bundle: vault.TokenBundle{AccessToken: "at-lease2", RefreshToken: "rt-lease2", ChatGPTAccountID: "cg-lease"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.GetAccount(accLease); got.DispatchMode != GrantLease || got.MaxShared != 1 {
+		t.Fatalf("re-auth must keep lease mode, got %q max=%d", got.DispatchMode, got.MaxShared)
+	}
+
+	// Mode A account: share works, lease is refused even when idle.
+	if _, _, err := st.ValidateGrantPreconditions(accDefault, dev.ID, GrantLease, "", 60); !errors.Is(err, ErrConflict) {
+		t.Fatalf("lease on Mode A account: %v", err)
+	}
+	if _, _, err := st.CreateLeaseGrant(accDefault, dev.ID, "", 60, 1, vault.TokenBundle{AccessToken: "x", RefreshToken: "rt-def-2", ChatGPTAccountID: "cg-def"}, 0, "platform"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("CreateLeaseGrant on Mode A account: %v", err)
+	}
+	if _, _, err := st.ValidateGrantPreconditions(accDefault, dev.ID, GrantShare, "", 60); err != nil {
+		t.Fatalf("share preconditions on Mode A account: %v", err)
+	}
+	gShare, _, err := st.CreateShareGrant(accDefault, dev.ID, "", 60, "platform")
+	if err != nil {
+		t.Fatalf("share on Mode A account: %v", err)
+	}
+
+	// Mode B account: every Mode A path refuses it.
+	if _, _, err := st.ValidateGrantPreconditions(accLease, dev2.ID, GrantShare, "", 60); !errors.Is(err, ErrConflict) {
+		t.Fatalf("share preconditions on Mode B account: %v", err)
+	}
+	if _, _, err := st.CreateShareGrant(accLease, dev2.ID, "", 60, "platform"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("CreateShareGrant on Mode B account: %v", err)
+	}
+	if _, _, err := st.RotateShareGrant(gShare.ID, accLease, "", "platform"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("RotateShareGrant onto Mode B account: %v", err)
+	}
+	if _, _, err := st.RotateShareGrant(gShare.ID, "", "", "platform"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("auto-rotation must not pick the Mode B account: %v", err)
+	}
+	if alt, err := st.FindAlternativeShareAccount(tID, accDefault); !errors.Is(err, ErrConflict) || alt != "" {
+		t.Fatalf("FindAlternativeShareAccount returned Mode B account %q err=%v", alt, err)
+	}
+	if g, _ := st.GetActiveGrantForDevice(dev.ID); g == nil || g.ID != gShare.ID || g.AccountID != accDefault {
+		t.Fatalf("rejected rotation mutated the share grant: %+v", g)
+	}
+
+	// Mode B account still leases normally.
+	if _, _, err := st.ValidateGrantPreconditions(accLease, dev2.ID, GrantLease, "", 60); err != nil {
+		t.Fatalf("lease preconditions on Mode B account: %v", err)
+	}
+	cur, _ := st.GetAccount(accLease)
+	if _, _, err := st.CreateLeaseGrant(accLease, dev2.ID, "", 60, cur.Generation, vault.TokenBundle{AccessToken: "at-lease3", RefreshToken: "rt-lease3", ChatGPTAccountID: "cg-lease"}, 0, "platform"); err != nil {
+		t.Fatalf("lease on Mode B account: %v", err)
 	}
 }

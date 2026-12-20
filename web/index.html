@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light">
-  <title>Oliver ACCTS · 登录态分发控制面</title>
+  <title>Oliver ACCTS</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="styles.css">
   <script type="module" src="app.js"></script>
@@ -37,12 +37,12 @@
         <span class="brand-mark brand-mark--lg">OH</span>
         <div>
           <div class="auth-brand__name">Oliver ACCTS</div>
-          <div class="auth-brand__sub">正在验证控制面会话…</div>
+          <div class="auth-brand__sub">连接中…</div>
         </div>
       </div>
       <div id="boot-error" class="form-stack" hidden>
         <p class="form-error" id="boot-error-msg"></p>
-        <button type="button" class="btn btn--primary" id="btn-boot-retry">重新连接</button>
+        <button type="button" class="btn btn--primary" id="btn-boot-retry">重试</button>
       </div>
     </section>
   </main>
@@ -54,28 +54,24 @@
         <span class="brand-mark brand-mark--lg">OH</span>
         <div>
           <div class="auth-brand__name">Oliver ACCTS</div>
-          <div class="auth-brand__sub">ChatGPT / Codex 登录态分发控制面</div>
+          <div class="auth-brand__sub">管理控制台</div>
         </div>
       </div>
-      <h1 class="auth-title">登录管理控制台</h1>
-      <p class="auth-desc">输入平台管理密钥（位于 data/admin.key）或租户管理员密钥。</p>
       <form id="login-form" class="form-stack" novalidate>
         <div class="field">
           <label class="field__label" for="login-key">管理密钥</label>
           <div class="input-group">
-            <input id="login-key" class="input mono" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴管理密钥" required>
+            <input id="login-key" class="input mono" type="password" autocomplete="off" spellcheck="false" placeholder="输入管理密钥" required>
             <button type="button" class="input-group__btn" id="btn-toggle-key" aria-label="显示或隐藏密钥">
               <svg class="icon"><use href="#i-eye"></use></svg>
             </button>
           </div>
-          <span class="field__hint">密钥仅通过同源 HttpOnly Cookie 建立会话，不会保存在浏览器存储中。</span>
         </div>
         <div id="login-error" class="form-error" role="alert" hidden></div>
-        <button type="submit" class="btn btn--primary btn--lg btn--block" id="login-submit">登录控制面</button>
+        <button type="submit" class="btn btn--primary btn--lg btn--block" id="login-submit">登录</button>
       </form>
       <div class="auth-foot">
-        <span>租户客户自助设备管理？</span>
-        <a href="portal/">前往客户门户</a>
+        <a href="portal/">客户门户</a>
       </div>
     </section>
   </main>
@@ -87,7 +83,7 @@
         <span class="brand-mark">OH</span>
         <div>
           <div class="sidebar__title">Oliver ACCTS</div>
-          <div class="sidebar__role" id="sidebar-role">平台控制面</div>
+          <div class="sidebar__role" id="sidebar-role">平台</div>
         </div>
       </div>
       <nav class="nav" id="sidebar-nav" aria-label="主导航">
@@ -97,37 +93,37 @@
         </button>
         <button type="button" class="nav__item" data-tab="accounts" data-platform-only="true">
           <svg class="icon"><use href="#i-key"></use></svg>
-          <span>账号托管</span>
+          <span>账号</span>
           <span class="nav__alert" id="nav-alert-count" hidden>0</span>
         </button>
         <button type="button" class="nav__item" data-tab="tenants" data-platform-only="true">
           <svg class="icon"><use href="#i-tenants"></use></svg>
-          <span>租户与账号池</span>
+          <span>租户与池</span>
           <span class="nav__count" id="nav-tenants-count">0</span>
         </button>
         <button type="button" class="nav__item" data-tab="devices">
           <svg class="icon"><use href="#i-devices"></use></svg>
-          <span>设备管理</span>
+          <span>设备</span>
           <span class="nav__count" id="nav-devices-count">0</span>
         </button>
         <button type="button" class="nav__item" data-tab="grants">
           <svg class="icon"><use href="#i-grants"></use></svg>
-          <span>授权与租约</span>
+          <span>授权</span>
           <span class="nav__count" id="nav-grants-count">0</span>
         </button>
         <button type="button" class="nav__item" data-tab="audit">
           <svg class="icon"><use href="#i-audit"></use></svg>
-          <span>审计与生命周期</span>
+          <span>日志</span>
         </button>
       </nav>
       <div class="sidebar__foot">
         <a class="sidebar__link" href="portal/">
           <svg class="icon"><use href="#i-external"></use></svg>
-          <span>客户自助门户</span>
+          <span>客户门户</span>
         </a>
         <button type="button" class="nav__item" id="btn-logout">
           <svg class="icon"><use href="#i-logout"></use></svg>
-          <span>退出登录</span>
+          <span>退出</span>
         </button>
       </div>
     </aside>
@@ -139,8 +135,8 @@
             <svg class="icon"><use href="#i-menu"></use></svg>
           </button>
           <div>
-            <h1 class="topbar__heading" id="page-title">系统总览</h1>
-            <div class="topbar__meta" id="page-meta">单刷新权持有者调度 · 实时同步</div>
+            <h1 class="topbar__heading" id="page-title">总览</h1>
+            <div class="topbar__meta" id="page-meta" hidden></div>
           </div>
         </div>
         <div class="topbar__actions">

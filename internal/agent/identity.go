@@ -116,6 +116,55 @@ func ReplaceIdentityPEM(path string, combinedPEM []byte) error {
 	return atomicWriteFile(path, combinedPEM, 0600)
 }
 
+// IdentityInfo describes non-sensitive mTLS certificate metadata for UI display.
+type IdentityInfo struct {
+	Exists          bool   `json:"exists"`
+	Fingerprint     string `json:"fingerprint,omitempty"`
+	NotBefore       string `json:"notBefore,omitempty"`
+	NotAfter        string `json:"notAfter,omitempty"`
+	DaysRemaining   int    `json:"daysRemaining,omitempty"`
+	Expired         bool   `json:"expired"`
+	HasPendingRenew bool   `json:"hasPendingRenew"`
+	PermOK          bool   `json:"permOk"`
+	Error           string `json:"error,omitempty"`
+}
+
+// InspectIdentity reads certificate validity and file permissions without returning private keys.
+func InspectIdentity(path string) IdentityInfo {
+	var out IdentityInfo
+	if _, err := os.Lstat(path + ".pending"); err == nil {
+		out.HasPendingRenew = true
+	}
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return out
+	}
+	if err != nil {
+		out.Error = err.Error()
+		return out
+	}
+	out.Exists = true
+	out.PermOK = runtime.GOOS == "windows" || info.Mode().Perm()&0077 == 0
+	cert, fp, err := LoadOrCreateIdentity(path, false)
+	if err != nil {
+		out.Error = err.Error()
+		return out
+	}
+	out.Fingerprint = fp
+	if len(cert.Certificate) > 0 {
+		if x509Cert, err := x509.ParseCertificate(cert.Certificate[0]); err == nil {
+			out.NotBefore = x509Cert.NotBefore.UTC().Format(time.RFC3339)
+			out.NotAfter = x509Cert.NotAfter.UTC().Format(time.RFC3339)
+			rem := time.Until(x509Cert.NotAfter)
+			out.Expired = rem <= 0
+			if rem > 0 {
+				out.DaysRemaining = int(rem.Hours() / 24)
+			}
+		}
+	}
+	return out
+}
+
 func certFingerprint(cert tls.Certificate) string {
 	if len(cert.Certificate) == 0 {
 		return ""
@@ -147,6 +196,58 @@ func NewMTLSClient(cert tls.Certificate, caPath string) (*http.Client, error) {
 			TLSHandshakeTimeout:   10 * time.Second,
 			ResponseHeaderTimeout: 30 * time.Second,
 		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}, nil
+}
+
+type bearerRoundTripper struct {
+	base  http.RoundTripper
+	token string
+}
+
+func (b *bearerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	if b.token != "" {
+		clone.Header.Set("Authorization", "Bearer "+b.token)
+	}
+	return b.base.RoundTrip(clone)
+}
+
+func (b *bearerRoundTripper) CloseIdleConnections() {
+	if c, ok := b.base.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
+}
+
+// NewBearerClient builds a standard HTTPS HTTP client authenticating with a revocable device Bearer token.
+func NewBearerClient(token, caPath string) (*http.Client, error) {
+	cfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+	}
+	if caPath != "" {
+		raw, err := os.ReadFile(caPath)
+		if err != nil {
+			return nil, fmt.Errorf("读取服务端 CA 证书失败: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(raw) {
+			return nil, errors.New("服务端 CA PEM 格式无效")
+		}
+		cfg.RootCAs = pool
+	}
+	tr := &http.Transport{
+		TLSClientConfig:       cfg,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+	}
+	var rt http.RoundTripper = tr
+	if strings.TrimSpace(token) != "" {
+		rt = &bearerRoundTripper{base: tr, token: strings.TrimSpace(token)}
+	}
+	return &http.Client{
+		Transport: rt,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

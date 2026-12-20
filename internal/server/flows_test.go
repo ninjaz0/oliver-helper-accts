@@ -45,7 +45,7 @@ func TestFlowManagerAtomicPKCEClaimAndDeviceCancelRace(t *testing.T) {
 		rwg.Add(2)
 		go func() {
 			defer rwg.Done()
-			if _, _, _, _, ok := fm.claimDeviceFlowForCompletion(id); ok {
+			if _, _, _, _, _, ok := fm.claimDeviceFlowForCompletion(id); ok {
 				claimed.Store(true)
 			}
 		}()

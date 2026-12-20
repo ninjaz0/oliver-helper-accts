@@ -140,6 +140,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/accounts/import", s.requireAuth(true, s.handleAccountImport))
 	mux.HandleFunc("PATCH /api/accounts/{id}", s.requireAuth(true, s.handleAccountPatch))
 	mux.HandleFunc("POST /api/accounts/{id}/refresh", s.requireAuth(true, s.handleAccountRefresh))
+	mux.HandleFunc("POST /api/accounts/check-usage", s.requireAuth(false, s.handleAccountsCheckUsageBatch))
 	mux.HandleFunc("POST /api/accounts/{id}/check-usage", s.requireAuth(true, s.handleAccountCheckUsage))
 	mux.HandleFunc("POST /api/accounts/{id}/mark-lost", s.requireAuth(true, s.handleAccountMarkLost))
 	mux.HandleFunc("DELETE /api/accounts/{id}", s.requireAuth(true, s.handleAccountDelete))
@@ -160,6 +161,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/grants", s.requireAuth(false, s.handleGrantCreate))
 	mux.HandleFunc("POST /api/grants/{id}/release", s.requireAuth(false, s.handleGrantRelease))
 	mux.HandleFunc("POST /api/grants/{id}/rotate", s.requireAuth(false, s.handleGrantRotate))
+
+	// Agent HTTPS / WSS routes on the primary Control Plane domain (Bearer device token & optional mTLS).
+	s.registerAgentRoutes(mux)
 
 	// Static embedded frontend
 	staticFS, err := fs.Sub(web.Assets, ".")
@@ -203,30 +207,48 @@ func (s *Server) requireAuth(platformOnly bool, next func(http.ResponseWriter, *
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Key string `json:"key"`
+		Key      string `json:"key"`
+		Username string `json:"username"`
+		Password string `json:"password"`
 	}
 	if !decodeJSON(w, r, &body, 8192) {
 		return
 	}
-	keyHash := store.HashSHA256(strings.TrimSpace(body.Key))
 	var role, tenantID, tenantName string
 	var tenantKeyVersion int64
-	if subtle.ConstantTimeCompare([]byte(keyHash), []byte(s.adminKeyHash)) == 1 {
-		role = "platform"
-	} else {
-		tid, tname, tstatus, texp, tkv, err := s.store.LookupTenantByKeyHash(keyHash)
+	if strings.TrimSpace(body.Username) != "" {
+		tid, tname, tstatus, texp, tkv, err := s.store.LookupTenantByCredentials(body.Username, body.Password)
 		if err != nil {
-			writeErr(w, http.StatusUnauthorized, "管理密钥无效")
+			writeErr(w, http.StatusUnauthorized, "账号或密码错误")
 			return
 		}
 		if tstatus != "active" || (texp > 0 && texp <= s.store.Now().Unix()) {
-			writeErr(w, http.StatusForbidden, "该租户已被暂停或套餐已过期，请联系平台管理员")
+			writeErr(w, http.StatusForbidden, "该账号已被暂停或套餐已过期，请联系管理员")
 			return
 		}
 		role = "tenant"
 		tenantID = tid
 		tenantName = tname
 		tenantKeyVersion = tkv
+	} else {
+		keyHash := store.HashSHA256(strings.TrimSpace(body.Key))
+		if subtle.ConstantTimeCompare([]byte(keyHash), []byte(s.adminKeyHash)) == 1 {
+			role = "platform"
+		} else {
+			tid, tname, tstatus, texp, tkv, err := s.store.LookupTenantByKeyHash(keyHash)
+			if err != nil {
+				writeErr(w, http.StatusUnauthorized, "管理密钥无效")
+				return
+			}
+			if tstatus != "active" || (texp > 0 && texp <= s.store.Now().Unix()) {
+				writeErr(w, http.StatusForbidden, "该租户已被暂停或套餐已过期，请联系平台管理员")
+				return
+			}
+			role = "tenant"
+			tenantID = tid
+			tenantName = tname
+			tenantKeyVersion = tkv
+		}
 	}
 
 	if old, err := r.Cookie(sessionCookieName); err == nil && old.Value != "" {
@@ -300,17 +322,23 @@ func (s *Server) handleDeviceLoginStart(w http.ResponseWriter, r *http.Request, 
 	var body struct {
 		Label           string `json:"label"`
 		ProxyURL        string `json:"proxyUrl"`
+		DispatchMode    string `json:"dispatchMode"`
 		MaxShared       int    `json:"maxShared"`
 		ReauthAccountID string `json:"reauthAccountId"`
 	}
 	if !decodeJSON(w, r, &body, 8192) {
 		return
 	}
+	dm := strings.TrimSpace(body.DispatchMode)
+	if dm != "" && dm != store.GrantShare && dm != store.GrantLease {
+		writeErr(w, http.StatusBadRequest, "分发模式仅支持 share 或 lease")
+		return
+	}
 	if err := oauth.ValidateProxyURL(body.ProxyURL); err != nil {
 		writeErr(w, http.StatusBadRequest, oauth.SanitizeError(err))
 		return
 	}
-	f, err := s.startDeviceFlow(r.Context(), body.Label, body.ProxyURL, body.MaxShared, body.ReauthAccountID)
+	f, err := s.startDeviceFlow(r.Context(), body.Label, body.ProxyURL, dm, body.MaxShared, body.ReauthAccountID)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, oauth.SanitizeError(err))
 		return
@@ -361,17 +389,23 @@ func (s *Server) handlePKCEStart(w http.ResponseWriter, r *http.Request, _ authC
 	var body struct {
 		Label           string `json:"label"`
 		ProxyURL        string `json:"proxyUrl"`
+		DispatchMode    string `json:"dispatchMode"`
 		MaxShared       int    `json:"maxShared"`
 		ReauthAccountID string `json:"reauthAccountId"`
 	}
 	if !decodeJSON(w, r, &body, 8192) {
 		return
 	}
+	dm := strings.TrimSpace(body.DispatchMode)
+	if dm != "" && dm != store.GrantShare && dm != store.GrantLease {
+		writeErr(w, http.StatusBadRequest, "分发模式仅支持 share 或 lease")
+		return
+	}
 	if err := oauth.ValidateProxyURL(body.ProxyURL); err != nil {
 		writeErr(w, http.StatusBadRequest, oauth.SanitizeError(err))
 		return
 	}
-	pf, ch, err := s.startPKCEFlow(body.Label, body.ProxyURL, body.MaxShared, body.ReauthAccountID)
+	pf, ch, err := s.startPKCEFlow(body.Label, body.ProxyURL, dm, body.MaxShared, body.ReauthAccountID)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -423,6 +457,8 @@ func (s *Server) handlePKCEComplete(w http.ResponseWriter, r *http.Request, a au
 		ChatGPTUserID:    authRes.UserInfo.ChatGPTUserID,
 		OrgID:            authRes.UserInfo.OrgID,
 		PlanType:         authRes.UserInfo.PlanType,
+		DispatchMode:     pf.DispatchMode,
+		SetDispatchMode:  pf.DispatchMode != "",
 		ProxyURL:         pf.ProxyURL,
 		MaxShared:        pf.MaxShared,
 		SetMaxShared:     pf.MaxShared > 0,
@@ -450,12 +486,18 @@ func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a a
 	var body struct {
 		Label           string `json:"label"`
 		ProxyURL        string `json:"proxyUrl"`
+		DispatchMode    string `json:"dispatchMode"`
 		MaxShared       int    `json:"maxShared"`
 		ForceRefresh    bool   `json:"forceRefresh"`
 		ReauthAccountID string `json:"reauthAccountId"`
 		Payload         string `json:"payload"`
 	}
 	if !decodeJSON(w, r, &body, 2<<20) {
+		return
+	}
+	dm := strings.TrimSpace(body.DispatchMode)
+	if dm != "" && dm != store.GrantShare && dm != store.GrantLease {
+		writeErr(w, http.StatusBadRequest, "分发模式仅支持 share 或 lease")
 		return
 	}
 	if err := oauth.ValidateProxyURL(body.ProxyURL); err != nil {
@@ -524,7 +566,7 @@ func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a a
 		id, prevRT, wipedDevices, err := s.coord.UpsertReauthAccount(store.AccountUpsertInput{
 			ReauthAccountID: body.ReauthAccountID, Label: label, Email: ui.Email,
 			ChatGPTAccountID: ui.ChatGPTAccountID, ChatGPTUserID: ui.ChatGPTUserID,
-			OrgID: ui.OrgID, PlanType: ui.PlanType, ProxyURL: proxy,
+			OrgID: ui.OrgID, PlanType: ui.PlanType, DispatchMode: dm, SetDispatchMode: dm != "", ProxyURL: proxy,
 			MaxShared: body.MaxShared, SetMaxShared: body.MaxShared > 0, ForceRefresh: body.ForceRefresh,
 			ATExpiresAt: item.ATExpiresAt, Bundle: item.Bundle, SourceKind: "import",
 			Detail: fmt.Sprintf("导入凭据 (forceRefresh=%t)", body.ForceRefresh), Actor: a.actor(),
@@ -602,10 +644,11 @@ func (s *Server) postReloginCleanup(accountID, prevRT, proxyURL string, wipedDev
 func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request, a authCtx) {
 	id := r.PathValue("id")
 	var body struct {
-		Label     string   `json:"label"`
-		ProxyURL  string   `json:"proxyUrl"`
-		MaxShared int      `json:"maxShared"`
-		PoolIDs   []string `json:"poolIds"`
+		Label        string   `json:"label"`
+		ProxyURL     string   `json:"proxyUrl"`
+		DispatchMode string   `json:"dispatchMode"`
+		MaxShared    int      `json:"maxShared"`
+		PoolIDs      []string `json:"poolIds"`
 	}
 	if !decodeJSON(w, r, &body, 16384) {
 		return
@@ -614,7 +657,7 @@ func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request, a au
 		writeErr(w, http.StatusBadRequest, oauth.SanitizeError(err))
 		return
 	}
-	if err := s.store.UpdateAccountMeta(id, body.Label, body.ProxyURL, body.MaxShared, body.PoolIDs, a.actor()); err != nil {
+	if err := s.store.UpdateAccountMetaWithMode(id, body.Label, body.ProxyURL, body.DispatchMode, body.MaxShared, body.PoolIDs, a.actor()); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -637,6 +680,36 @@ func (s *Server) handleAccountRefresh(w http.ResponseWriter, r *http.Request, _ 
 		"generation":  gen,
 		"atExpiresAt": store.FormatTime(atExp),
 	})
+}
+
+func (s *Server) handleAccountsCheckUsageBatch(w http.ResponseWriter, r *http.Request, a authCtx) {
+	var body struct {
+		Force bool `json:"force"`
+	}
+	if r.ContentLength > 0 {
+		if !decodeJSON(w, r, &body, 1024) {
+			return
+		}
+	}
+	var allowIDs []string
+	if a.role == "tenant" {
+		ids, err := s.store.ListTenantAccountIDs(a.tenantID)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		if len(ids) == 0 {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "checked": 0, "failed": 0})
+			return
+		}
+		allowIDs = ids
+	}
+	minAge := 30 * time.Second
+	if body.Force {
+		minAge = 0
+	}
+	checked, failed := s.coord.RefreshUsageBatch(r.Context(), allowIDs, minAge)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "checked": checked, "failed": failed})
 }
 
 func (s *Server) handleAccountCheckUsage(w http.ResponseWriter, r *http.Request, _ authCtx) {
@@ -700,6 +773,8 @@ func parseOptionalRFC3339(raw string) (int64, error) {
 func (s *Server) handleTenantCreate(w http.ResponseWriter, r *http.Request, a authCtx) {
 	var body struct {
 		Name            string   `json:"name"`
+		Username        string   `json:"username"`
+		Password        string   `json:"password"`
 		PlanName        string   `json:"planName"`
 		MaxDevices      int      `json:"maxDevices"`
 		MaxSharedGrants int      `json:"maxSharedGrants"`
@@ -717,6 +792,8 @@ func (s *Server) handleTenantCreate(w http.ResponseWriter, r *http.Request, a au
 	}
 	id, key, err := s.store.CreateTenant(store.TenantInput{
 		Name:            body.Name,
+		Username:        body.Username,
+		Password:        body.Password,
 		PlanName:        body.PlanName,
 		MaxDevices:      body.MaxDevices,
 		MaxSharedGrants: body.MaxSharedGrants,
@@ -735,6 +812,8 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 	id := r.PathValue("id")
 	var body struct {
 		Name            string   `json:"name"`
+		Username        string   `json:"username"`
+		Password        string   `json:"password"`
 		Status          string   `json:"status"`
 		PlanName        string   `json:"planName"`
 		MaxDevices      int      `json:"maxDevices"`
@@ -753,6 +832,8 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 	}
 	if err := s.store.UpdateTenant(id, store.TenantInput{
 		Name:            body.Name,
+		Username:        body.Username,
+		Password:        body.Password,
 		Status:          body.Status,
 		PlanName:        body.PlanName,
 		MaxDevices:      body.MaxDevices,
@@ -900,7 +981,15 @@ func (s *Server) handleGrantCreate(w http.ResponseWriter, r *http.Request, a aut
 	if !decodeJSON(w, r, &body, 8192) {
 		return
 	}
-	g, acc, pushed, err := s.coord.IssueGrant(r.Context(), body.AccountID, body.DeviceID, body.Kind, a.tenantID, body.Minutes, a.actor())
+	kind := strings.TrimSpace(body.Kind)
+	if kind == "" && strings.TrimSpace(body.AccountID) != "" {
+		if acc, err := s.store.GetAccount(body.AccountID); err == nil && acc.DispatchMode != "" {
+			kind = acc.DispatchMode
+		} else {
+			kind = store.GrantShare
+		}
+	}
+	g, acc, pushed, err := s.coord.IssueGrant(r.Context(), body.AccountID, body.DeviceID, kind, a.tenantID, body.Minutes, a.actor())
 	if err != nil {
 		if errors.Is(err, store.ErrInvalid) || errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrForbidden) || errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrGenerationConflict) {
 			writeStoreErr(w, err)
@@ -911,6 +1000,7 @@ func (s *Server) handleGrantCreate(w http.ResponseWriter, r *http.Request, a aut
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":         g.ID,
+		"status":     g.Status,
 		"generation": acc.Generation,
 		"pushed":     pushed,
 	})
@@ -931,12 +1021,16 @@ func (s *Server) handleGrantRelease(w http.ResponseWriter, r *http.Request, a au
 	}
 	switch status {
 	case store.GrantStatusRevoked:
-		s.hub.Send(g.DeviceID, hub.ServerMessage{
-			Type:      "wipe",
-			GrantID:   g.ID,
-			AccountID: g.AccountID,
-			Reason:    "共享授权已被收回",
-		})
+		if g.PreviousStatus == store.GrantStatusStandby {
+			s.hub.Send(g.DeviceID, hub.ServerMessage{Type: "grants_updated"})
+		} else {
+			s.hub.Send(g.DeviceID, hub.ServerMessage{
+				Type:      "wipe",
+				GrantID:   g.ID,
+				AccountID: g.AccountID,
+				Reason:    "共享授权已被收回",
+			})
+		}
 	case store.GrantStatusReturning:
 		s.coord.PushCurrentStateToDevice(g.DeviceID)
 	case store.ModeLeaseLost:
@@ -963,11 +1057,16 @@ func (s *Server) handleGrantRotate(w http.ResponseWriter, r *http.Request, a aut
 		writeStoreErr(w, err)
 		return
 	}
-	s.coord.PushCurrentStateToDevice(newGrant.DeviceID)
+	if newGrant.Status == store.GrantStatusStandby {
+		s.hub.Send(newGrant.DeviceID, hub.ServerMessage{Type: "grants_updated"})
+	} else {
+		s.coord.PushCurrentStateToDevice(newGrant.DeviceID)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
 		"grantId":   newGrant.ID,
 		"accountId": newGrant.AccountID,
+		"status":    newGrant.Status,
 	})
 }
 

@@ -6,8 +6,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"slices"
@@ -31,24 +33,34 @@ func AgentTLSConfig() *tls.Config {
 	}
 }
 
+func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
+	wrap := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+			if r.Header.Get("Origin") != "" {
+				writeErr(w, http.StatusForbidden, "Agent 接口不接受浏览器跨域请求")
+				return
+			}
+			h(w, r)
+		}
+	}
+	mux.HandleFunc("POST /agent/v1/login", wrap(s.handleAgentLogin))
+	mux.HandleFunc("POST /agent/v1/logout", wrap(s.handleAgentLogout))
+	mux.HandleFunc("POST /agent/v1/register", wrap(s.handleAgentRegister))
+	mux.HandleFunc("GET /agent/v1/state", wrap(s.handleAgentState))
+	mux.HandleFunc("POST /agent/v1/grants/switch", wrap(s.handleAgentGrantSwitch))
+	mux.HandleFunc("POST /agent/v1/lease/return", wrap(s.handleAgentLeaseReturnHTTP))
+	mux.HandleFunc("POST /agent/v1/lease/return/upload", wrap(s.handleAgentLeaseReturnHTTP))
+	mux.HandleFunc("POST /agent/v1/lease/return/confirm", wrap(s.handleAgentLeaseReturnHTTP))
+	mux.HandleFunc("POST /agent/v1/cert/renew", wrap(s.handleAgentCertRenew))
+	mux.HandleFunc("GET /agent/v1/stream", wrap(s.handleAgentStream))
+}
+
 // AgentHandler serves the dedicated mTLS Agent API & bidirectional WebSocket stream.
 func (s *Server) AgentHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /agent/v1/register", s.handleAgentRegister)
-	mux.HandleFunc("GET /agent/v1/state", s.handleAgentState)
-	mux.HandleFunc("POST /agent/v1/lease/return", s.handleAgentLeaseReturnHTTP)
-	mux.HandleFunc("POST /agent/v1/lease/return/upload", s.handleAgentLeaseReturnHTTP)
-	mux.HandleFunc("POST /agent/v1/lease/return/confirm", s.handleAgentLeaseReturnHTTP)
-	mux.HandleFunc("POST /agent/v1/cert/renew", s.handleAgentCertRenew)
-	mux.HandleFunc("GET /agent/v1/stream", s.handleAgentStream)
-	return s.trackRequests(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		if r.Header.Get("Origin") != "" {
-			writeErr(w, http.StatusForbidden, "Agent 接口不接受浏览器跨域请求")
-			return
-		}
-		mux.ServeHTTP(w, r)
-	})
+	s.registerAgentRoutes(mux)
+	return s.trackRequests(mux.ServeHTTP)
 }
 
 func certFingerprint(cert *x509.Certificate) string {
@@ -82,6 +94,21 @@ func (s *Server) requireCert(w http.ResponseWriter, r *http.Request) (string, ti
 }
 
 func (s *Server) requireDevice(w http.ResponseWriter, r *http.Request) (store.Device, time.Time, bool) {
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(auth, "Bearer ") {
+		rawTok := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+		if rawTok == "" {
+			writeErr(w, http.StatusUnauthorized, "缺少设备登录凭证")
+			return store.Device{}, time.Time{}, false
+		}
+		dev, err := s.store.LookupActiveDeviceByTokenHash(store.HashSHA256(rawTok))
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusUnauthorized, "设备未登录或已被吊销")
+		} else if err != nil {
+			writeStoreErr(w, err)
+		}
+		return dev, time.Time{}, err == nil
+	}
+
 	fp, expires, ok := s.requireCert(w, r)
 	if !ok {
 		return store.Device{}, expires, false
@@ -94,6 +121,45 @@ func (s *Server) requireDevice(w http.ResponseWriter, r *http.Request) (store.De
 		writeStoreErr(w, err)
 	}
 	return dev, expires, err == nil
+}
+
+func (s *Server) handleAgentLogin(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Username string        `json:"username"`
+		Password string        `json:"password"`
+		Name     string        `json:"name"`
+		OS       string        `json:"os"`
+		Arch     string        `json:"arch"`
+		Hostname string        `json:"hostname"`
+		AppInfo  store.AppInfo `json:"appInfo"`
+	}
+	if !decodeJSON(w, r, &body, 32768) {
+		return
+	}
+	dev, tenantName, token, err := s.store.LoginDevice(body.Username, body.Password, body.Name, body.OS, body.Arch, body.Hostname, body.AppInfo)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deviceId":   dev.ID,
+		"tenantId":   dev.TenantID,
+		"tenantName": tenantName,
+		"token":      token,
+	})
+}
+
+func (s *Server) handleAgentLogout(w http.ResponseWriter, r *http.Request) {
+	dev, _, ok := s.requireDevice(w, r)
+	if !ok {
+		return
+	}
+	if err := s.store.LogoutDevice(dev.ID); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	s.hub.DisconnectWithCode(dev.ID, hub.CloseCodeDeviceRevoked, "device logged out", nil)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleAgentCertRenew(w http.ResponseWriter, r *http.Request) {
@@ -173,11 +239,17 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
+	grants, err := s.store.ListOpenGrantsForDevice(dev.ID)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
 	resp := map[string]any{
 		"deviceId": dev.ID,
 		"tenantId": dev.TenantID,
 		"name":     dev.Name,
 		"grant":    nil,
+		"grants":   grants,
 	}
 	if g != nil && (valid || g.Kind == store.GrantLease) {
 		if !valid {
@@ -191,6 +263,7 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		resp["grant"] = map[string]any{
 			"id":               g.ID,
 			"accountId":        g.AccountID,
+			"label":            acc.Label,
 			"email":            acc.Email,
 			"chatgptAccountId": acc.ChatGPTAccountID,
 			"chatgptUserId":    acc.ChatGPTUserID,
@@ -203,6 +276,48 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleAgentGrantSwitch(w http.ResponseWriter, r *http.Request) {
+	dev, _, ok := s.requireDevice(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		GrantID *string `json:"grantId"`
+	}
+	dec := json.NewDecoder(io.LimitReader(r.Body, 4096))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil || body.GrantID == nil {
+		writeErr(w, http.StatusBadRequest, "必须提供 grantId 字段")
+		return
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		writeErr(w, http.StatusBadRequest, "请求体包含多余数据")
+		return
+	}
+	activated, _, err := s.store.SwitchActiveGrant(dev.ID, *body.GrantID)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	activeID := ""
+	pushed := false
+	if activated != nil {
+		activeID = activated.ID
+		pushed = s.coord.PushCurrentStateToDevice(dev.ID)
+	}
+	grants, err := s.store.ListOpenGrantsForDevice(dev.ID)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"activeGrantId": activeID,
+		"pushed":        pushed,
+		"grants":        grants,
+	})
 }
 
 // Both transports pass identity from the JWTs, never from the device's
@@ -247,6 +362,14 @@ func (s *Server) handleAgentLeaseReturnHTTP(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if g == nil || g.ID != msg.GrantID || g.AccountID != msg.AccountID {
+		// Idempotent phase-2 confirm: if this exact lease already completed on the server
+		// (e.g. previous HTTP response was lost on the wire), return 200 OK instead of 409.
+		if r.URL.Path == "/agent/v1/lease/return/confirm" && body.Wiped != nil && *body.Wiped {
+			if closed, cerr := s.store.IsGrantClosedForDevice(msg.GrantID, msg.AccountID, dev.ID); cerr == nil && closed {
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "returned"})
+				return
+			}
+		}
 		writeErr(w, http.StatusConflict, "请求与设备当前授权不匹配")
 		return
 	}
@@ -306,7 +429,12 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 		_ = conn.Close(hub.CloseCodeServerClosing, "server shutting down")
 		return
 	}
-	cur, err := s.store.LookupActiveDeviceByCert(dev.CertFingerprint)
+	var cur store.Device
+	if dev.TokenHash != "" {
+		cur, err = s.store.LookupActiveDeviceByTokenHash(dev.TokenHash)
+	} else {
+		cur, err = s.store.LookupActiveDeviceByCert(dev.CertFingerprint)
+	}
 	if err != nil || cur.ID != dev.ID {
 		s.streamMu.Unlock()
 		_ = conn.Close(websocket.StatusTryAgainLater, "device unavailable")
@@ -393,12 +521,13 @@ func (s *Server) writeAgentStream(ctx context.Context, conn *websocket.Conn, dev
 			return
 		case msg := <-sendCh:
 			if msg.Type == "token_push" {
-				if !s.store.Now().Before(certNotAfter) {
+				if !certNotAfter.IsZero() && !s.store.Now().Before(certNotAfter) {
 					_ = conn.Close(hub.CloseCodeCertExpired, "certificate expired")
 					return
 				}
 				g, valid, err := s.store.CheckActiveGrantValid(dev.ID)
 				if err != nil || !valid || g.ID != msg.GrantID || g.Status != store.GrantStatusActive ||
+					(msg.DeviceSeq > 0 && msg.DeviceSeq < g.DeviceSeq) ||
 					(g.Kind == store.GrantLease && g.LastAckGeneration > 0) {
 					continue
 				}
@@ -408,11 +537,17 @@ func (s *Server) writeAgentStream(ctx context.Context, conn *websocket.Conn, dev
 			}
 		case <-pingTicker.C:
 			now := s.store.Now()
-			if !now.Before(certNotAfter) {
+			if !certNotAfter.IsZero() && !now.Before(certNotAfter) {
 				_ = conn.Close(hub.CloseCodeCertExpired, "certificate expired")
 				return
 			}
-			current, err := s.store.LookupActiveDeviceByCert(dev.CertFingerprint)
+			var current store.Device
+			var err error
+			if dev.TokenHash != "" {
+				current, err = s.store.LookupActiveDeviceByTokenHash(dev.TokenHash)
+			} else {
+				current, err = s.store.LookupActiveDeviceByCert(dev.CertFingerprint)
+			}
 			if errors.Is(err, store.ErrNotFound) || (err == nil && current.ID != dev.ID) {
 				_ = conn.Close(hub.CloseCodeDeviceRevoked, "device revoked")
 				return
@@ -438,21 +573,47 @@ func (s *Server) handleAgentMessage(ctx context.Context, dev store.Device, msg h
 		if msg.GrantID != "" && (active == nil || active.ID != msg.GrantID) {
 			s.hub.Send(dev.ID, hub.ServerMessage{Type: "wipe", GrantID: msg.GrantID, Reason: "授权已失效，清除本地托管凭据"})
 		}
-		if active == nil {
-			return nil
-		}
-		if active.Status == store.GrantStatusReturning {
-			s.coord.PushCurrentStateToDevice(dev.ID)
-		} else if !valid {
+		if active != nil && active.Status != store.GrantStatusReturning && !valid {
 			if err := s.coord.ExpireGrants(); err != nil {
 				log.Printf("agent expiry: %s", oauth.SanitizeError(err))
+			} else {
+				active, valid, err = s.store.CheckActiveGrantValid(dev.ID)
+				if err != nil {
+					return nil
+				}
 			}
-		} else if active.Kind == store.GrantShare {
-			acc, err := s.store.GetAccount(active.AccountID)
-			if err == nil && (msg.GrantID != active.ID || msg.Generation < acc.Generation) {
+		}
+		ack := &hub.ServerMessage{
+			Type:       "heartbeat_ack",
+			ServerTime: store.FormatTime(s.store.Now().Unix()),
+		}
+		if active == nil {
+			return ack
+		}
+		ack.GrantID = active.ID
+		ack.AccountID = active.AccountID
+		ack.Mode = active.Kind
+		ack.Status = active.Status
+		ack.DeviceSeq = active.DeviceSeq
+		if active.Status == store.GrantStatusReturning {
+			s.coord.PushCurrentStateToDevice(dev.ID)
+			return ack
+		}
+		if !valid {
+			ack.GrantID = ""
+			ack.AccountID = ""
+			ack.Mode = ""
+			ack.Status = ""
+			ack.DeviceSeq = 0
+			return ack
+		}
+		if acc, err := s.store.GetAccount(active.AccountID); err == nil {
+			ack.Generation = acc.Generation
+			if active.Kind == store.GrantShare && (msg.GrantID != active.ID || msg.Generation < acc.Generation) {
 				s.coord.PushCurrentStateToDevice(dev.ID)
 			}
 		}
+		return ack
 	case "ack":
 		if msg.OK && msg.GrantID != "" && msg.Generation > 0 {
 			_ = s.store.RecordGrantAck(msg.GrantID, dev.ID, msg.Generation)

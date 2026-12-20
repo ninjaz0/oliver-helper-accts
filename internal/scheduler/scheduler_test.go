@@ -97,6 +97,10 @@ func TestModeARefreshBroadcastAndModeBLeasePreRotation(t *testing.T) {
 	if _, _, err := st.ReleaseGrant(gA.ID, "", false, "platform"); err != nil {
 		t.Fatal(err)
 	}
+	// Mode B requires the account to be switched to dispatch_mode=lease first.
+	if err := st.UpdateAccountMetaWithMode(accID, "A1", "", store.GrantLease, 1, nil, "platform"); err != nil {
+		t.Fatal(err)
+	}
 
 	// Issue Mode B lease -> server MUST pre-rotate RT once and deliver REAL RT to dev!
 	_, accLeased, pushed, err := coord.IssueGrant(context.Background(), accID, dev.ID, store.GrantLease, "", 120, "platform")
@@ -122,6 +126,17 @@ func TestModeARefreshBroadcastAndModeBLeasePreRotation(t *testing.T) {
 
 func newTestCoordinator(t *testing.T, handler http.HandlerFunc) (*Coordinator, string, store.Device) {
 	t.Helper()
+	return newTestCoordinatorWithMode(t, handler, store.GrantShare)
+}
+
+// newTestLeaseCoordinator returns a coordinator whose account is configured for Mode B leases.
+func newTestLeaseCoordinator(t *testing.T, handler http.HandlerFunc) (*Coordinator, string, store.Device) {
+	t.Helper()
+	return newTestCoordinatorWithMode(t, handler, store.GrantLease)
+}
+
+func newTestCoordinatorWithMode(t *testing.T, handler http.HandlerFunc, dispatchMode string) (*Coordinator, string, store.Device) {
+	t.Helper()
 	v, _ := vault.New(make([]byte, 32))
 	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"), v)
 	if err != nil {
@@ -146,7 +161,7 @@ func newTestCoordinator(t *testing.T, handler http.HandlerFunc) (*Coordinator, s
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, _, _, err := st.UpsertAccount(store.AccountUpsertInput{Bundle: vault.TokenBundle{AccessToken: "access", RefreshToken: "initial", ChatGPTAccountID: "upstream"}, ATExpiresAt: st.Now().Add(time.Minute).Unix()})
+	id, _, _, err := st.UpsertAccount(store.AccountUpsertInput{DispatchMode: dispatchMode, Bundle: vault.TokenBundle{AccessToken: "access", RefreshToken: "initial", ChatGPTAccountID: "upstream"}, ATExpiresAt: st.Now().Add(time.Minute).Unix()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +170,7 @@ func newTestCoordinator(t *testing.T, handler http.HandlerFunc) (*Coordinator, s
 
 func TestPreRotationSucceededGrantCommitFailedPreservesRT(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
-	c, id, dev := newTestCoordinator(t, func(w http.ResponseWriter, r *http.Request) {
+	c, id, dev := newTestLeaseCoordinator(t, func(w http.ResponseWriter, r *http.Request) {
 		close(started)
 		<-release
 		w.Write([]byte(`{"access_token":"new-at","refresh_token":"new-rt","expires_in":3600}`))
@@ -185,7 +200,7 @@ func TestPreRotationSucceededGrantCommitFailedPreservesRT(t *testing.T) {
 
 func TestLeaseRejectedWhenUpstreamDidNotRotateRT(t *testing.T) {
 	for _, rt := range []string{"", "initial"} {
-		c, id, dev := newTestCoordinator(t, func(w http.ResponseWriter, r *http.Request) {
+		c, id, dev := newTestLeaseCoordinator(t, func(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(map[string]string{"access_token": "new-at", "refresh_token": rt})
 		})
 		if _, _, _, err := c.IssueGrant(t.Context(), id, dev.ID, store.GrantLease, "", 60, "platform"); !errors.Is(err, store.ErrConflict) {
@@ -211,7 +226,7 @@ func TestInvalidGrantKindRejectedWithoutOAuthCall(t *testing.T) {
 }
 
 func TestModeBReconnectSendsGrantStateNotTokenPush(t *testing.T) {
-	c, id, dev := newTestCoordinator(t, func(w http.ResponseWriter, r *http.Request) {
+	c, id, dev := newTestLeaseCoordinator(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`{"access_token":"new-at","refresh_token":"new-rt"}`))
 	})
 	g, acc, _, err := c.IssueGrant(t.Context(), id, dev.ID, store.GrantLease, "", 60, "platform")

@@ -21,7 +21,7 @@ const (
 
 // ServerMessage is sent from the Control Plane to a connected Agent over WebSocket.
 type ServerMessage struct {
-	Type             string `json:"type"` // welcome | token_push | grant_state | upload_ack | return_uploaded | wipe | lease_return | revoked | ping
+	Type             string `json:"type"` // welcome | heartbeat_ack | token_push | grant_state | upload_ack | return_uploaded | wipe | lease_return | revoked | ping
 	ServerTime       string `json:"serverTime,omitempty"`
 	DeviceID         string `json:"deviceId,omitempty"`
 	TenantID         string `json:"tenantId,omitempty"`
@@ -30,6 +30,7 @@ type ServerMessage struct {
 	Mode             string `json:"mode,omitempty"`   // share | lease
 	Status           string `json:"status,omitempty"` // active | returning | revoked | expired
 	Generation       int64  `json:"generation,omitempty"`
+	DeviceSeq        int64  `json:"deviceSeq,omitempty"`
 	Email            string `json:"email,omitempty"`
 	PlanType         string `json:"planType,omitempty"`
 	ChatGPTAccountID string `json:"chatgptAccountId,omitempty"`
@@ -94,6 +95,7 @@ func BuildTokenPush(g store.Grant, acc store.Account, bundle vault.TokenBundle) 
 		Mode:             g.Kind,
 		Status:           g.Status,
 		Generation:       acc.Generation,
+		DeviceSeq:        g.DeviceSeq,
 		Email:            acc.Email,
 		PlanType:         acc.PlanType,
 		ChatGPTAccountID: cgAccID,
@@ -116,6 +118,7 @@ func BuildGrantState(g store.Grant, acc store.Account, requestUpload bool) Serve
 		Mode:             g.Kind,
 		Status:           g.Status,
 		Generation:       acc.Generation,
+		DeviceSeq:        g.DeviceSeq,
 		Email:            acc.Email,
 		PlanType:         acc.PlanType,
 		ChatGPTAccountID: acc.ChatGPTAccountID,

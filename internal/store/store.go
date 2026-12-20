@@ -1,8 +1,10 @@
 package store
 
 import (
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	_ "embed"
 	"encoding/hex"
@@ -10,6 +12,7 @@ import (
 	"fmt"
 	"log"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,6 +35,7 @@ const (
 	GrantLease = "lease"
 
 	GrantStatusActive    = "active"
+	GrantStatusStandby   = "standby"
 	GrantStatusReturning = "returning"
 	GrantStatusRevoked   = "revoked"
 	GrantStatusExpired   = "expired"
@@ -65,11 +69,13 @@ type QuotaSnapshot struct {
 
 // AppInfo records detected client Codex CLI and Desktop App metadata.
 type AppInfo struct {
-	CodexCLIVersion   string   `json:"codexCliVersion"`
-	DesktopAppName    string   `json:"desktopAppName"`
-	DesktopAppVersion string   `json:"desktopAppVersion"`
-	DesktopBundleID   string   `json:"desktopBundleId"`
-	CodexHomes        []string `json:"codexHomes"`
+	CodexCLIVersion           string   `json:"codexCliVersion"`
+	DesktopAppName            string   `json:"desktopAppName"`
+	DesktopAppVersion         string   `json:"desktopAppVersion"`
+	DesktopBundleID           string   `json:"desktopBundleId"`
+	DesktopEmbeddedCLIVersion string   `json:"desktopEmbeddedCliVersion,omitempty"`
+	DesktopAppRunning         bool     `json:"desktopAppRunning,omitempty"`
+	CodexHomes                []string `json:"codexHomes"`
 }
 
 // Account is the server-side representation of a managed account.
@@ -81,6 +87,7 @@ type Account struct {
 	ChatGPTUserID    string
 	OrgID            string
 	PlanType         string
+	DispatchMode     string
 	Mode             string
 	RefreshOwner     string
 	Generation       int64
@@ -97,7 +104,7 @@ type Account struct {
 	UpdatedAt        int64
 }
 
-// Grant represents an active or historical Mode A share or Mode B lease.
+// Grant represents an active, standby, or historical Mode A share or Mode B lease.
 type Grant struct {
 	ID                string
 	TenantID          string
@@ -105,6 +112,9 @@ type Grant struct {
 	DeviceID          string
 	Kind              string
 	Status            string
+	PreviousStatus    string
+	DemotedGrantID    string
+	DeviceSeq         int64
 	StartsAt          int64
 	EndsAt            int64
 	LastAckGeneration int64
@@ -122,6 +132,8 @@ type Device struct {
 	Hostname        string
 	AppInfoJSON     string
 	CertFingerprint string
+	TokenHash       string
+	GrantSeq        int64
 	Status          string
 	LastSeenAt      int64
 	CreatedAt       int64
@@ -203,11 +215,19 @@ func (s *Store) initialize() error {
 		return err
 	}
 	defer tx.Rollback()
+	// Set when dispatch_mode is added to a pre-v1.2 accounts table: every row
+	// then carries the column default and must be classified below.
+	addedDispatchMode := false
 	// Existing tables need their columns before schema.sql installs indexes.
 	// Keep DDL, the vault check and backfill atomic even on a wrong key.
 	for _, column := range []struct{ table, name, ddl string }{
 		{"tenants", "key_version", `ALTER TABLE tenants ADD COLUMN key_version INTEGER NOT NULL DEFAULT 1`},
+		{"tenants", "username", `ALTER TABLE tenants ADD COLUMN username TEXT NOT NULL DEFAULT ''`},
+		{"tenants", "password_hash", `ALTER TABLE tenants ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`},
+		{"accounts", "dispatch_mode", `ALTER TABLE accounts ADD COLUMN dispatch_mode TEXT NOT NULL DEFAULT 'share' CHECK(dispatch_mode IN ('share','lease'))`},
 		{"accounts", "rt_fingerprint", `ALTER TABLE accounts ADD COLUMN rt_fingerprint TEXT NOT NULL DEFAULT ''`},
+		{"devices", "token_hash", `ALTER TABLE devices ADD COLUMN token_hash TEXT`},
+		{"devices", "grant_seq", `ALTER TABLE devices ADD COLUMN grant_seq INTEGER NOT NULL DEFAULT 0`},
 		{"grants", "return_uploaded_gen", `ALTER TABLE grants ADD COLUMN return_uploaded_gen INTEGER NOT NULL DEFAULT 0`},
 	} {
 		var missing bool
@@ -219,10 +239,64 @@ func (s *Store) initialize() error {
 			if _, err := tx.Exec(column.ddl); err != nil {
 				return err
 			}
+			if column.table == "accounts" && column.name == "dispatch_mode" {
+				addedDispatchMode = true
+			}
 		}
 	}
 	if _, err := tx.Exec(schemaSQL); err != nil {
 		return accountWriteError(err)
+	}
+	// Upgrade pre-v1.2 grants tables whose CHECK constraint lacked 'standby'.
+	var grantsDDL string
+	if err := tx.QueryRow(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='grants'`).Scan(&grantsDDL); err != nil {
+		return err
+	}
+	if grantsDDL != "" && !strings.Contains(grantsDDL, "'standby'") {
+		for _, stmt := range []string{
+			`CREATE TABLE grants_v12 (
+				id TEXT PRIMARY KEY,
+				tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+				account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+				device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+				kind TEXT NOT NULL CHECK(kind IN ('share','lease')),
+				status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','standby','returning','revoked','expired') AND (status <> 'standby' OR kind = 'share')),
+				starts_at INTEGER NOT NULL,
+				ends_at INTEGER NOT NULL,
+				last_ack_generation INTEGER NOT NULL DEFAULT 0,
+				return_uploaded_gen INTEGER NOT NULL DEFAULT 0,
+				last_push_at INTEGER NOT NULL DEFAULT 0,
+				created_at INTEGER NOT NULL
+			)`,
+			`INSERT INTO grants_v12(id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, return_uploaded_gen, last_push_at, created_at)
+			 SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, return_uploaded_gen, last_push_at, created_at FROM grants`,
+			`DROP TABLE grants`,
+			`ALTER TABLE grants_v12 RENAME TO grants`,
+			`CREATE INDEX IF NOT EXISTS idx_grants_account_status ON grants(account_id, status)`,
+			`CREATE INDEX IF NOT EXISTS idx_grants_device_status ON grants(device_id, status)`,
+			`CREATE INDEX IF NOT EXISTS idx_grants_ends_at ON grants(ends_at)`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_grants_device_active ON grants(device_id) WHERE status IN ('active','returning')`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_grants_device_account_open ON grants(device_id, account_id) WHERE status IN ('active','standby','returning')`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_grants_account_lease_active ON grants(account_id) WHERE kind='lease' AND status IN ('active','returning')`,
+		} {
+			if _, err := tx.Exec(stmt); err != nil {
+				return err
+			}
+		}
+	}
+	// Legacy accounts carry dispatch_mode='' (or only the column default when
+	// the column was just added). '' used to mean "both A and B", which let one
+	// account appear in both dispatch pools; classify each into exactly one.
+	if _, err := tx.Exec(
+		`UPDATE accounts SET dispatch_mode = CASE
+			WHEN mode IN ('leased','lease_lost') OR EXISTS(
+				SELECT 1 FROM grants g WHERE g.account_id = accounts.id AND g.kind = 'lease' AND g.status IN ('active','returning')
+			) THEN 'lease'
+			ELSE 'share'
+		END
+		WHERE dispatch_mode = '' OR ?`, boolToInt(addedDispatchMode),
+	); err != nil {
+		return err
 	}
 	var check []byte
 	err = tx.QueryRow(`SELECT value FROM meta WHERE key='vault_key_check'`).Scan(&check)
@@ -329,6 +403,67 @@ func NewSecret() string {
 func HashSHA256(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
+}
+
+const passwordPBKDF2Iter = 310000
+
+// HashPassword derives a salted PBKDF2-HMAC-SHA256 hash using Go stdlib.
+func HashPassword(password string) (string, error) {
+	if len(password) < 6 || len(password) > 128 {
+		return "", fmt.Errorf("%w: 密码长度需为 6-128 个字符", ErrInvalid)
+	}
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
+	}
+	dk, err := pbkdf2.Key(sha256.New, password, salt, passwordPBKDF2Iter, 32)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("pbkdf2_sha256$%d$%s$%s", passwordPBKDF2Iter, hex.EncodeToString(salt), hex.EncodeToString(dk)), nil
+}
+
+// VerifyPassword performs constant-time PBKDF2-HMAC-SHA256 verification.
+func VerifyPassword(password, stored string) bool {
+	parts := strings.Split(stored, "$")
+	if len(parts) != 4 || parts[0] != "pbkdf2_sha256" {
+		return false
+	}
+	iter, err := strconv.Atoi(parts[1])
+	if err != nil || iter < 10000 || iter > 2000000 {
+		return false
+	}
+	salt, err := hex.DecodeString(parts[2])
+	if err != nil || len(salt) < 8 {
+		return false
+	}
+	want, err := hex.DecodeString(parts[3])
+	if err != nil || len(want) == 0 {
+		return false
+	}
+	got, err := pbkdf2.Key(sha256.New, password, salt, iter, len(want))
+	if err != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare(got, want) == 1
+}
+
+func normalizeUsername(u string) string {
+	return strings.ToLower(strings.TrimSpace(u))
+}
+
+func validateUsername(u string) (string, error) {
+	u = normalizeUsername(u)
+	if u == "" {
+		return "", nil
+	}
+	if len([]rune(u)) < 2 || len([]rune(u)) > 64 {
+		return "", fmt.Errorf("%w: 登录账号需为 2-64 个字符", ErrInvalid)
+	}
+	if strings.ContainsAny(u, " \t\r\n") {
+		return "", fmt.Errorf("%w: 登录账号不能包含空白字符", ErrInvalid)
+	}
+	return u, nil
 }
 
 // FormatTime formats a unix timestamp as RFC3339 UTC, or empty string if <= 0.
@@ -456,10 +591,32 @@ func (s *Store) LookupTenantByKeyHash(keyHash string) (id, name, status string, 
 	return id, name, status, expiresAt, keyVersion, err
 }
 
+func (s *Store) LookupTenantByCredentials(username, password string) (id, name, status string, expiresAt, keyVersion int64, err error) {
+	u := normalizeUsername(username)
+	if u == "" || password == "" {
+		return "", "", "", 0, 0, ErrNotFound
+	}
+	var pwHash string
+	err = s.db.QueryRow(`SELECT id, name, status, expires_at, key_version, password_hash FROM tenants WHERE username = ?`, u).
+		Scan(&id, &name, &status, &expiresAt, &keyVersion, &pwHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", "", 0, 0, ErrNotFound
+	}
+	if err != nil {
+		return "", "", "", 0, 0, err
+	}
+	if pwHash == "" || !VerifyPassword(password, pwHash) {
+		return "", "", "", 0, 0, ErrNotFound
+	}
+	return id, name, status, expiresAt, keyVersion, nil
+}
+
 // --- Tenants & Pools ---
 
 type TenantInput struct {
 	Name            string
+	Username        string
+	Password        string
 	Status          string
 	PlanName        string
 	MaxDevices      int
@@ -473,6 +630,22 @@ func (s *Store) CreateTenant(in TenantInput, actor string) (id, rawKey string, e
 	name := strings.TrimSpace(in.Name)
 	if name == "" || len([]rune(name)) > 64 {
 		return "", "", fmt.Errorf("%w: 租户名称需为 1-64 个字符", ErrInvalid)
+	}
+	username, err := validateUsername(in.Username)
+	if err != nil {
+		return "", "", err
+	}
+	var pwHash string
+	if in.Password != "" {
+		if username == "" {
+			return "", "", fmt.Errorf("%w: 设置密码前请填写登录账号", ErrInvalid)
+		}
+		pwHash, err = HashPassword(in.Password)
+		if err != nil {
+			return "", "", err
+		}
+	} else if username != "" {
+		return "", "", fmt.Errorf("%w: 设置登录账号时请同时设置密码", ErrInvalid)
 	}
 	if in.MaxDevices < 1 {
 		in.MaxDevices = 10
@@ -497,11 +670,14 @@ func (s *Store) CreateTenant(in TenantInput, actor string) (id, rawKey string, e
 	defer tx.Rollback()
 
 	res, err := tx.Exec(
-		`INSERT INTO tenants(id, name, key_hash, status, plan_name, max_devices, max_shared_grants, max_leases, expires_at, created_at)
-		 VALUES(?,?,?,'active',?,?,?,?,?,?) ON CONFLICT(name) DO NOTHING`,
-		id, name, HashSHA256(rawKey), strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, in.ExpiresAt, now,
+		`INSERT INTO tenants(id, name, username, password_hash, key_hash, status, plan_name, max_devices, max_shared_grants, max_leases, expires_at, created_at)
+		 VALUES(?,?,?,?,?,'active',?,?,?,?,?,?) ON CONFLICT(name) DO NOTHING`,
+		id, name, username, pwHash, HashSHA256(rawKey), strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, in.ExpiresAt, now,
 	)
 	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return "", "", fmt.Errorf("%w: 登录账号已被占用", ErrConflict)
+		}
 		return "", "", err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
@@ -529,6 +705,17 @@ func (s *Store) UpdateTenant(id string, in TenantInput, actor string) error {
 	if name == "" || len([]rune(name)) > 64 {
 		return fmt.Errorf("%w: 租户名称需为 1-64 个字符", ErrInvalid)
 	}
+	username, err := validateUsername(in.Username)
+	if err != nil {
+		return err
+	}
+	var newPWHash string
+	if in.Password != "" {
+		newPWHash, err = HashPassword(in.Password)
+		if err != nil {
+			return err
+		}
+	}
 	if in.Status != "active" && in.Status != "suspended" {
 		in.Status = "active"
 	}
@@ -545,18 +732,42 @@ func (s *Store) UpdateTenant(id string, in TenantInput, actor string) error {
 	}
 	defer tx.Rollback()
 
+	var curUser, curPW string
+	if err := tx.QueryRow(`SELECT username, password_hash FROM tenants WHERE id=?`, id).Scan(&curUser, &curPW); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	if username == "" && in.Password == "" {
+		username = curUser
+	}
+	pwHash := curPW
+	if newPWHash != "" {
+		if username == "" {
+			return fmt.Errorf("%w: 设置密码前请填写登录账号", ErrInvalid)
+		}
+		pwHash = newPWHash
+	} else if username != "" && pwHash == "" {
+		return fmt.Errorf("%w: 首次配置登录账号时请同时设置密码", ErrInvalid)
+	}
+
 	res, err := tx.Exec(
-		`UPDATE tenants SET name=?, status=?, plan_name=?, max_devices=?, max_shared_grants=?, max_leases=?, expires_at=? WHERE id=?`,
-		name, in.Status, strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, in.ExpiresAt, id,
+		`UPDATE tenants SET name=?, username=?, password_hash=?, status=?, plan_name=?, max_devices=?, max_shared_grants=?, max_leases=?, expires_at=?, key_version=CASE WHEN ?<>'' THEN key_version+1 ELSE key_version END WHERE id=?`,
+		name, username, pwHash, in.Status, strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, in.ExpiresAt, newPWHash, id,
 	)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
-			return fmt.Errorf("%w: 租户名称已被占用", ErrConflict)
+			return fmt.Errorf("%w: 租户名称或登录账号已被占用", ErrConflict)
 		}
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
+	}
+	if newPWHash != "" {
+		if _, err := tx.Exec(`DELETE FROM sessions WHERE tenant_id = ?`, id); err != nil {
+			return err
+		}
 	}
 	if in.PoolIDs != nil {
 		if _, err := tx.Exec(`DELETE FROM tenant_pools WHERE tenant_id = ?`, id); err != nil {

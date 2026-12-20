@@ -12,21 +12,21 @@ import (
 )
 
 type leaseState struct {
-	tenantID, label, deviceName           string
-	accountID, userID, fingerprint        string
-	generation, lastAck, uploaded, endsAt int64
+	tenantID, label, deviceName                     string
+	accountID, userID, fingerprint                  string
+	generation, lastAck, lastPush, uploaded, endsAt int64
 }
 
 func loadLease(tx *sql.Tx, grantID, accountID, deviceID string) (leaseState, error) {
 	var l leaseState
 	err := tx.QueryRow(`SELECT g.tenant_id, a.label, d.name, a.chatgpt_account_id, a.chatgpt_user_id,
-		a.rt_fingerprint, a.generation, g.last_ack_generation, g.return_uploaded_gen, g.ends_at
+		a.rt_fingerprint, a.generation, g.last_ack_generation, g.last_push_at, g.return_uploaded_gen, g.ends_at
 		FROM grants g JOIN accounts a ON a.id=g.account_id JOIN devices d ON d.id=g.device_id
 		WHERE g.id=? AND g.account_id=? AND g.device_id=? AND g.kind='lease'
 		AND g.status IN ('active','returning') AND a.mode='leased' AND a.refresh_owner=?
 		AND d.status='active' AND d.tenant_id=g.tenant_id`,
 		grantID, accountID, deviceID, DeviceOwner(deviceID)).Scan(
-		&l.tenantID, &l.label, &l.deviceName, &l.accountID, &l.userID, &l.fingerprint, &l.generation, &l.lastAck, &l.uploaded, &l.endsAt)
+		&l.tenantID, &l.label, &l.deviceName, &l.accountID, &l.userID, &l.fingerprint, &l.generation, &l.lastAck, &l.lastPush, &l.uploaded, &l.endsAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return l, fmt.Errorf("%w: 租约与账号、设备或当前刷新权不匹配", ErrForbidden)
 	}
@@ -211,7 +211,7 @@ func (s *Store) finishLeaseReturn(grantID, accountID, deviceID string, generatio
 	if err != nil {
 		return err
 	}
-	if l.lastAck != 0 && (undeliveredOnly || l.uploaded <= 0 || generation != l.uploaded || l.generation != l.uploaded) {
+	if (l.lastAck != 0 || l.lastPush != 0) && (undeliveredOnly || l.uploaded <= 0 || generation != l.uploaded || l.generation != l.uploaded) {
 		return fmt.Errorf("%w: 请先上传并确认最新一代租约凭据", ErrConflict)
 	}
 	now := s.now().Unix()
@@ -220,6 +220,9 @@ func (s *Store) finishLeaseReturn(grantID, accountID, deviceID string, generatio
 		status = GrantStatusExpired
 	}
 	if err := requireOne(tx.Exec(`UPDATE grants SET status=? WHERE id=? AND status IN ('active','returning')`, status, grantID)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE devices SET grant_seq = grant_seq + 1 WHERE id=?`, deviceID); err != nil {
 		return err
 	}
 	owner := DeviceOwner(deviceID)

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -141,8 +142,59 @@ func detectMacDesktop(info *store.AppInfo) {
 		info.DesktopAppName = firstStr(kv["CFBundleDisplayName"], kv["CFBundleName"], strings.TrimSuffix(filepath.Base(appPath), ".app"))
 		info.DesktopAppVersion = firstStr(kv["CFBundleShortVersionString"], kv["CFBundleVersion"])
 		info.DesktopBundleID = kv["CFBundleIdentifier"]
+		info.DesktopEmbeddedCLIVersion = readEmbeddedCodexVersion(appPath)
 		return
 	}
+}
+
+func readEmbeddedCodexVersion(appPath string) string {
+	raw, err := os.ReadFile(filepath.Join(appPath, "Contents", "Resources", "codex-cli", "codex-package.json"))
+	if err != nil {
+		return ""
+	}
+	var pkg struct {
+		Version string `json:"version"`
+	}
+	if json.Unmarshal(raw, &pkg) != nil {
+		return ""
+	}
+	return strings.TrimSpace(pkg.Version)
+}
+
+var desktopRunningCache struct {
+	sync.Mutex
+	expires time.Time
+	running bool
+}
+
+// IsDesktopAppRunning performs a cached (3s TTL) read-only check for a running ChatGPT or Codex desktop app.
+func IsDesktopAppRunning() bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	desktopRunningCache.Lock()
+	if time.Now().Before(desktopRunningCache.expires) {
+		r := desktopRunningCache.running
+		desktopRunningCache.Unlock()
+		return r
+	}
+	desktopRunningCache.Unlock()
+
+	running := false
+	for _, proc := range []string{"ChatGPT", "Codex"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+		err := exec.CommandContext(ctx, "pgrep", "-x", proc).Run()
+		cancel()
+		if err == nil {
+			running = true
+			break
+		}
+	}
+	desktopRunningCache.Lock()
+	desktopRunningCache.running = running
+	desktopRunningCache.expires = time.Now().Add(3 * time.Second)
+	desktopRunningCache.Unlock()
+	return running
 }
 
 func detectWindowsDesktop(info *store.AppInfo) {

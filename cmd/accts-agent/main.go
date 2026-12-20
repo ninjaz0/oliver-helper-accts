@@ -31,11 +31,12 @@ func main() {
 	name := flag.String("name", "", "Device display name for enroll")
 	code := flag.String("code", "", "One-time enrollment code (reads from stdin if omitted during enroll)")
 	codexHomesFlag := flag.String("codex-home", "", "Optional comma-separated CODEX_HOME directories (defaults to $CODEX_HOME or ~/.codex)")
+	socketPath := flag.String("socket", "", "Local Unix domain socket path for serve-local (defaults to <state-dir>/agent.sock)")
 	flag.Parse()
 
 	action := flag.Arg(0)
 	if action == "" {
-		fmt.Fprintf(os.Stderr, "用法: accts-agent [选项] <enroll|run|status|return|renew|restore>\n")
+		fmt.Fprintf(os.Stderr, "用法: accts-agent [选项] <enroll|run|status|return|renew|restore|serve-local>\n")
 		flag.PrintDefaults()
 		os.Exit(2)
 	}
@@ -56,6 +57,19 @@ func main() {
 	idPath := *identityPath
 	if idPath == "" {
 		idPath = filepath.Join(*stateDir, "device.pem")
+	}
+
+	if action == "serve-local" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		srv, err := agent.NewLocalIPCServer(*stateDir, idPath, *socketPath, explicitHomes)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := srv.Serve(ctx); err != nil && ctx.Err() == nil {
+			log.Fatal(err)
+		}
+		return
 	}
 
 	if action == "restore" {
@@ -140,6 +154,11 @@ func main() {
 		fmt.Printf("设备证书已续期，新指纹 %s。请重启正在运行的 Agent。\n", newFP)
 
 	case "run":
+		unlock, err := agent.AcquireStateLock(*stateDir)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer unlock()
 		d := agent.NewDaemon(*serverURL, hc, *stateDir, codexHomes)
 		log.Printf("Oliver ACCTS Agent 启动 (CODEX_HOME=%v, 指纹=%s...)", codexHomes, fp[:12])
 		if err := d.Run(ctx); err != nil && ctx.Err() == nil {
@@ -175,7 +194,7 @@ func main() {
 		fmt.Println("已成功归还授权/租约，并已清理本地托管凭据及恢复个人备份。")
 
 	default:
-		log.Fatalf("未知子命令 %q，支持: enroll, run, status, return, renew, restore", action)
+		log.Fatalf("未知子命令 %q，支持: enroll, run, status, return, renew, restore, serve-local", action)
 	}
 }
 

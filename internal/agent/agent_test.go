@@ -209,6 +209,10 @@ func TestEndToEndDaemonModeAAndModeBWatcher(t *testing.T) {
 		b, err := os.ReadFile(filepath.Join(codexHome, "auth.json"))
 		return err == nil && string(b) == personalAuth
 	})
+	// The released account is reconfigured for Mode B before it can be leased.
+	if err := st.UpdateAccountMetaWithMode(accID, "E2E号", "", store.GrantLease, 1, nil, "platform"); err != nil {
+		t.Fatal(err)
+	}
 
 	// 2. Mode B Lease -> daemon receives real RT -> simulate Codex self-rotating RT on disk -> server receives backup!
 	gB, _, _, err := coord.IssueGrant(context.Background(), accID, devID, store.GrantLease, "", 60, "platform")

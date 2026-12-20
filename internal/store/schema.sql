@@ -6,6 +6,8 @@ CREATE TABLE IF NOT EXISTS meta (
 CREATE TABLE IF NOT EXISTS tenants (
     id TEXT PRIMARY KEY,
     name TEXT UNIQUE NOT NULL,
+    username TEXT NOT NULL DEFAULT '',
+    password_hash TEXT NOT NULL DEFAULT '',
     key_hash TEXT UNIQUE NOT NULL,
     key_version INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','suspended')),
@@ -16,6 +18,7 @@ CREATE TABLE IF NOT EXISTS tenants (
     expires_at INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_username ON tenants(username) WHERE username <> '';
 
 CREATE TABLE IF NOT EXISTS pools (
     id TEXT PRIMARY KEY,
@@ -38,6 +41,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     chatgpt_user_id TEXT NOT NULL DEFAULT '',
     org_id TEXT NOT NULL DEFAULT '',
     plan_type TEXT NOT NULL DEFAULT '',
+    dispatch_mode TEXT NOT NULL DEFAULT 'share' CHECK(dispatch_mode IN ('share','lease')),
     mode TEXT NOT NULL DEFAULT 'idle' CHECK(mode IN ('idle','shared','leased','needs_relogin','lease_lost')),
     refresh_owner TEXT NOT NULL DEFAULT 'server',
     generation INTEGER NOT NULL DEFAULT 1,
@@ -73,11 +77,14 @@ CREATE TABLE IF NOT EXISTS devices (
     hostname TEXT NOT NULL DEFAULT '',
     app_info_json TEXT NOT NULL DEFAULT '{}',
     cert_fingerprint TEXT UNIQUE,
+    token_hash TEXT UNIQUE,
+    grant_seq INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','revoked')),
     last_seen_at INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_devices_tenant ON devices(tenant_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_token_hash ON devices(token_hash) WHERE token_hash IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS revoked_certs (
     fingerprint TEXT PRIMARY KEY,
@@ -101,7 +108,7 @@ CREATE TABLE IF NOT EXISTS grants (
     account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
     device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
     kind TEXT NOT NULL CHECK(kind IN ('share','lease')),
-    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','returning','revoked','expired')),
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','standby','returning','revoked','expired') AND (status <> 'standby' OR kind = 'share')),
     starts_at INTEGER NOT NULL,
     ends_at INTEGER NOT NULL,
     last_ack_generation INTEGER NOT NULL DEFAULT 0,
@@ -113,6 +120,7 @@ CREATE INDEX IF NOT EXISTS idx_grants_account_status ON grants(account_id, statu
 CREATE INDEX IF NOT EXISTS idx_grants_device_status ON grants(device_id, status);
 CREATE INDEX IF NOT EXISTS idx_grants_ends_at ON grants(ends_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_grants_device_active ON grants(device_id) WHERE status IN ('active','returning');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_grants_device_account_open ON grants(device_id, account_id) WHERE status IN ('active','standby','returning');
 CREATE UNIQUE INDEX IF NOT EXISTS idx_grants_account_lease_active ON grants(account_id) WHERE kind='lease' AND status IN ('active','returning');
 
 CREATE TABLE IF NOT EXISTS token_events (

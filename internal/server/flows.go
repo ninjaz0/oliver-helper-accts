@@ -14,6 +14,7 @@ type deviceFlow struct {
 	ID              string
 	Label           string
 	ProxyURL        string
+	DispatchMode    string
 	MaxShared       int
 	ReauthAccountID string
 	UserCode        string
@@ -34,6 +35,7 @@ type pkceFlow struct {
 	ID              string
 	Label           string
 	ProxyURL        string
+	DispatchMode    string
 	MaxShared       int
 	ReauthAccountID string
 	State           string
@@ -110,15 +112,15 @@ func (m *flowManager) cancelDeviceFlow(flowID string) bool {
 
 // claimDeviceFlowForCompletion atomically transitions pending -> completing so a concurrent
 // cancel cannot race with OAuth token exchange and vault persistence.
-func (m *flowManager) claimDeviceFlowForCompletion(flowID string) (label, proxy string, maxShared int, reauthID string, ok bool) {
+func (m *flowManager) claimDeviceFlowForCompletion(flowID string) (label, proxy, dispatchMode string, maxShared int, reauthID string, ok bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	f, exists := m.devices[flowID]
 	if !exists || f.Status != "pending" {
-		return "", "", 0, "", false
+		return "", "", "", 0, "", false
 	}
 	f.Status = "completing"
-	return f.Label, f.ProxyURL, f.MaxShared, f.ReauthAccountID, true
+	return f.Label, f.ProxyURL, f.DispatchMode, f.MaxShared, f.ReauthAccountID, true
 }
 
 // claimPKCEFlow atomically claims and removes a non-expired PKCE flow so concurrent
@@ -137,7 +139,7 @@ func (m *flowManager) claimPKCEFlow(flowID string, now time.Time) (*pkceFlow, bo
 	return pf, true
 }
 
-func (s *Server) startDeviceFlow(ctx context.Context, label, proxyURL string, maxShared int, reauthAccountID string) (*deviceFlow, error) {
+func (s *Server) startDeviceFlow(ctx context.Context, label, proxyURL, dispatchMode string, maxShared int, reauthAccountID string) (*deviceFlow, error) {
 	if reauthAccountID != "" {
 		acc, err := s.store.GetAccount(reauthAccountID)
 		if err != nil {
@@ -160,6 +162,7 @@ func (s *Server) startDeviceFlow(ctx context.Context, label, proxyURL string, ma
 		ID:              store.NewID("flow"),
 		Label:           label,
 		ProxyURL:        proxyURL,
+		DispatchMode:    dispatchMode,
 		MaxShared:       maxShared,
 		ReauthAccountID: reauthAccountID,
 		UserCode:        ch.UserCode,
@@ -226,7 +229,7 @@ func (s *Server) pollDeviceFlow(ctx context.Context, flowID, deviceAuthID, userC
 		}
 
 		// Atomically claim pending -> completing before exchanging authorization code.
-		label, proxy, maxSh, reauthID, claimed := s.flows.claimDeviceFlowForCompletion(flowID)
+		label, proxy, dispatchMode, maxSh, reauthID, claimed := s.flows.claimDeviceFlowForCompletion(flowID)
 		if !claimed {
 			return
 		}
@@ -248,6 +251,8 @@ func (s *Server) pollDeviceFlow(ctx context.Context, flowID, deviceAuthID, userC
 			ChatGPTUserID:    authRes.UserInfo.ChatGPTUserID,
 			OrgID:            authRes.UserInfo.OrgID,
 			PlanType:         authRes.UserInfo.PlanType,
+			DispatchMode:     dispatchMode,
+			SetDispatchMode:  dispatchMode != "",
 			ProxyURL:         proxy,
 			MaxShared:        maxSh,
 			SetMaxShared:     maxSh > 0,
@@ -291,7 +296,7 @@ func (s *Server) finishDeviceFlowError(flowID, msg string) {
 	}
 }
 
-func (s *Server) startPKCEFlow(label, proxyURL string, maxShared int, reauthAccountID string) (*pkceFlow, *oauth.PKCEChallenge, error) {
+func (s *Server) startPKCEFlow(label, proxyURL, dispatchMode string, maxShared int, reauthAccountID string) (*pkceFlow, *oauth.PKCEChallenge, error) {
 	if reauthAccountID != "" {
 		acc, err := s.store.GetAccount(reauthAccountID)
 		if err != nil {
@@ -312,6 +317,7 @@ func (s *Server) startPKCEFlow(label, proxyURL string, maxShared int, reauthAcco
 		ID:              store.NewID("pkce"),
 		Label:           label,
 		ProxyURL:        proxyURL,
+		DispatchMode:    dispatchMode,
 		MaxShared:       maxShared,
 		ReauthAccountID: reauthAccountID,
 		State:           ch.State,

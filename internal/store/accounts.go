@@ -20,6 +20,8 @@ type AccountUpsertInput struct {
 	ChatGPTUserID    string
 	OrgID            string
 	PlanType         string
+	DispatchMode     string // "share" | "lease"; "" means share for new accounts, keep current on re-auth
+	SetDispatchMode  bool
 	ProxyURL         string
 	MaxShared        int
 	SetMaxShared     bool
@@ -29,6 +31,7 @@ type AccountUpsertInput struct {
 	SourceKind       string // "login" | "import" | "relogin"
 	Detail           string
 	Actor            string
+	OnStandbyDevices func([]string) // optional callback invoked with standby device IDs invalidated by reauth
 }
 
 func (s *Store) rtFingerprint(bundle vault.TokenBundle) string {
@@ -106,6 +109,13 @@ func (s *Store) CheckAccountImport(in AccountUpsertInput) error {
 // and any device IDs whose grants were invalidated (for push wipe).
 func (s *Store) UpsertAccount(in AccountUpsertInput) (accountID string, prevRT string, wipedDevices []string, err error) {
 	now := s.now().Unix()
+	dispatchMode := strings.TrimSpace(in.DispatchMode)
+	if dispatchMode != "" && dispatchMode != GrantShare && dispatchMode != GrantLease {
+		return "", "", nil, fmt.Errorf("%w: 分发模式仅支持 share 或 lease", ErrInvalid)
+	}
+	if dispatchMode == GrantLease {
+		in.MaxShared = 1
+	}
 	if in.MaxShared <= 0 {
 		in.MaxShared = 5
 	}
@@ -143,12 +153,12 @@ func (s *Store) UpsertAccount(in AccountUpsertInput) (accountID string, prevRT s
 		accountID = in.ReauthAccountID
 		var existingEnc []byte
 		var gen int64
-		var curLabel, curProxy, oldAccount, oldUser, oldOwner, oldFP string
+		var curLabel, curProxy, curDispatch, oldAccount, oldUser, oldOwner, oldFP string
 		var curMax int
 		err = tx.QueryRow(
-			`SELECT enc_tokens, generation, label, proxy_url, max_shared, chatgpt_account_id, chatgpt_user_id, refresh_owner, rt_fingerprint FROM accounts WHERE id = ?`,
+			`SELECT enc_tokens, generation, label, proxy_url, dispatch_mode, max_shared, chatgpt_account_id, chatgpt_user_id, refresh_owner, rt_fingerprint FROM accounts WHERE id = ?`,
 			accountID,
-		).Scan(&existingEnc, &gen, &curLabel, &curProxy, &curMax, &oldAccount, &oldUser, &oldOwner, &oldFP)
+		).Scan(&existingEnc, &gen, &curLabel, &curProxy, &curDispatch, &curMax, &oldAccount, &oldUser, &oldOwner, &oldFP)
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", "", nil, ErrNotFound
 		}
@@ -175,39 +185,63 @@ func (s *Store) UpsertAccount(in AccountUpsertInput) (accountID string, prevRT s
 		if !in.SetMaxShared {
 			in.MaxShared = curMax
 		}
+		if !in.SetDispatchMode && dispatchMode == "" {
+			dispatchMode = curDispatch
+		}
+		if dispatchMode == "" {
+			// Re-auth revokes every open grant below, so a still-unclassified
+			// legacy account can safely start over as Mode A.
+			dispatchMode = GrantShare
+		}
+		if dispatchMode == GrantLease {
+			in.MaxShared = 1
+		}
 		sealed, err := s.vault.Encrypt(accountID, in.Bundle)
 		if err != nil {
 			return "", "", nil, err
 		}
 
-		// Collect devices holding active/returning grants so caller can send wipe commands.
-		rows, err := tx.Query(`SELECT device_id FROM grants WHERE account_id = ? AND status IN ('active','returning')`, accountID)
+		// Collect devices holding active/returning grants (for wipe) and standby grants (for list refresh).
+		rows, err := tx.Query(`SELECT device_id, status FROM grants WHERE account_id = ? AND status IN ('active','standby','returning')`, accountID)
 		if err != nil {
 			return "", "", nil, err
 		}
+		var standbyDevices []string
 		for rows.Next() {
-			var did string
-			if err := rows.Scan(&did); err != nil {
+			var did, gst string
+			if err := rows.Scan(&did, &gst); err != nil {
 				rows.Close()
 				return "", "", nil, err
 			}
-			wipedDevices = append(wipedDevices, did)
+			if gst == GrantStatusStandby {
+				standbyDevices = append(standbyDevices, did)
+			} else {
+				wipedDevices = append(wipedDevices, did)
+			}
 		}
 		if err := rows.Err(); err != nil {
 			return "", "", nil, err
 		}
 
-		if _, err := tx.Exec(`UPDATE grants SET status = 'revoked' WHERE account_id = ? AND status IN ('active','returning')`, accountID); err != nil {
+		if _, err := tx.Exec(`UPDATE grants SET status = 'revoked' WHERE account_id = ? AND status IN ('active','standby','returning')`, accountID); err != nil {
 			return "", "", nil, err
+		}
+		for _, did := range append(append([]string{}, wipedDevices...), standbyDevices...) {
+			if _, err := tx.Exec(`UPDATE devices SET grant_seq = grant_seq + 1 WHERE id = ?`, did); err != nil {
+				return "", "", nil, err
+			}
+		}
+		if in.OnStandbyDevices != nil && len(standbyDevices) > 0 {
+			in.OnStandbyDevices(standbyDevices)
 		}
 		nextGen := gen + 1
 		if _, err := tx.Exec(
 			`UPDATE accounts
-			 SET label=?, email=?, chatgpt_account_id=?, chatgpt_user_id=?, org_id=?, plan_type=?,
+			 SET label=?, email=?, chatgpt_account_id=?, chatgpt_user_id=?, org_id=?, plan_type=?, dispatch_mode=?,
 			     mode=?, refresh_owner=?, generation=?, proxy_url=?, has_refresh_token=?, max_shared=?,
 			     at_expires_at=?, last_refresh_at=?, last_error='', enc_tokens=?, rt_fingerprint=?, updated_at=?
 			 WHERE id=?`,
-			label, in.Email, in.ChatGPTAccountID, in.ChatGPTUserID, in.OrgID, in.PlanType,
+			label, in.Email, in.ChatGPTAccountID, in.ChatGPTUserID, in.OrgID, in.PlanType, dispatchMode,
 			ModeIdle, RefreshOwnerServer, nextGen, strings.TrimSpace(in.ProxyURL), boolToInt(in.Bundle.HasRefreshToken()), in.MaxShared,
 			in.ATExpiresAt, now, sealed, fp, now, accountID,
 		); err != nil {
@@ -230,6 +264,9 @@ func (s *Store) UpsertAccount(in AccountUpsertInput) (accountID string, prevRT s
 		return accountID, prevRT, wipedDevices, tx.Commit()
 	}
 
+	if dispatchMode == "" {
+		dispatchMode = GrantShare
+	}
 	accountID = NewID("acc")
 	sealed, err := s.vault.Encrypt(accountID, in.Bundle)
 	if err != nil {
@@ -237,12 +274,12 @@ func (s *Store) UpsertAccount(in AccountUpsertInput) (accountID string, prevRT s
 	}
 	if _, err := tx.Exec(
 		`INSERT INTO accounts(
-			id, label, email, chatgpt_account_id, chatgpt_user_id, org_id, plan_type,
+			id, label, email, chatgpt_account_id, chatgpt_user_id, org_id, plan_type, dispatch_mode,
 			mode, refresh_owner, generation, proxy_url, has_refresh_token, max_shared,
 			at_expires_at, last_refresh_at, last_error, quota_json, quota_updated_at,
 			enc_tokens, rt_fingerprint, created_at, updated_at
-		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'','',0,?,?,?,?)`,
-		accountID, label, in.Email, in.ChatGPTAccountID, in.ChatGPTUserID, in.OrgID, in.PlanType,
+		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'','',0,?,?,?,?)`,
+		accountID, label, in.Email, in.ChatGPTAccountID, in.ChatGPTUserID, in.OrgID, in.PlanType, dispatchMode,
 		ModeIdle, RefreshOwnerServer, int64(1), strings.TrimSpace(in.ProxyURL), boolToInt(in.Bundle.HasRefreshToken()), in.MaxShared,
 		in.ATExpiresAt, now, sealed, fp, now, now,
 	); err != nil {
@@ -274,13 +311,13 @@ func getAccount(q interface{ QueryRow(string, ...any) *sql.Row }, id string) (Ac
 	var a Account
 	var hasRT int
 	err := q.QueryRow(
-		`SELECT id, label, email, chatgpt_account_id, chatgpt_user_id, org_id, plan_type,
+		`SELECT id, label, email, chatgpt_account_id, chatgpt_user_id, org_id, plan_type, dispatch_mode,
 		        mode, refresh_owner, generation, proxy_url, has_refresh_token, max_shared,
 		        at_expires_at, last_refresh_at, last_error, quota_json, quota_updated_at,
 		        enc_tokens, created_at, updated_at
 		 FROM accounts WHERE id = ?`, id,
 	).Scan(
-		&a.ID, &a.Label, &a.Email, &a.ChatGPTAccountID, &a.ChatGPTUserID, &a.OrgID, &a.PlanType,
+		&a.ID, &a.Label, &a.Email, &a.ChatGPTAccountID, &a.ChatGPTUserID, &a.OrgID, &a.PlanType, &a.DispatchMode,
 		&a.Mode, &a.RefreshOwner, &a.Generation, &a.ProxyURL, &hasRT, &a.MaxShared,
 		&a.ATExpiresAt, &a.LastRefreshAt, &a.LastError, &a.QuotaJSON, &a.QuotaUpdatedAt,
 		&a.EncTokens, &a.CreatedAt, &a.UpdatedAt,
@@ -304,9 +341,21 @@ func (s *Store) GetAccountTokens(id string) (Account, vault.TokenBundle, error) 
 
 // UpdateAccountMeta updates editable settings on an account.
 func (s *Store) UpdateAccountMeta(id, label, proxyURL string, maxShared int, poolIDs []string, actor string) error {
+	return s.UpdateAccountMetaWithMode(id, label, proxyURL, "", maxShared, poolIDs, actor)
+}
+
+// UpdateAccountMetaWithMode updates editable settings including optional dispatch_mode ("share" | "lease").
+func (s *Store) UpdateAccountMetaWithMode(id, label, proxyURL, dispatchMode string, maxShared int, poolIDs []string, actor string) error {
 	label = strings.TrimSpace(label)
 	if label == "" || len([]rune(label)) > 64 {
 		return fmt.Errorf("%w: 账号标签需为 1-64 个字符", ErrInvalid)
+	}
+	dispatchMode = strings.TrimSpace(dispatchMode)
+	if dispatchMode != "" && dispatchMode != GrantShare && dispatchMode != GrantLease {
+		return fmt.Errorf("%w: 分发模式仅支持 share 或 lease", ErrInvalid)
+	}
+	if dispatchMode == GrantLease {
+		maxShared = 1
 	}
 	if maxShared < 1 || maxShared > 1000 {
 		return fmt.Errorf("%w: 共享上限须为 1-1000", ErrInvalid)
@@ -320,17 +369,44 @@ func (s *Store) UpdateAccountMeta(id, label, proxyURL string, maxShared int, poo
 
 	// A snapshot only exposes the proxy origin. Preserve hidden credentials
 	// when the administrator submits an unchanged proxy field.
-	var curProxy string
-	if err := tx.QueryRow(`SELECT proxy_url FROM accounts WHERE id=?`, id).Scan(&curProxy); errors.Is(err, sql.ErrNoRows) {
+	var curProxy, curDispatch, curMode string
+	if err := tx.QueryRow(`SELECT proxy_url, dispatch_mode, mode FROM accounts WHERE id=?`, id).Scan(&curProxy, &curDispatch, &curMode); errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	} else if err != nil {
 		return err
 	}
+	if curDispatch == "" {
+		// Unclassified legacy row: derive its effective mode so it is never
+		// rewritten as '' and an explicit mode matching its open grants is not
+		// mistaken for a switch.
+		var openLease bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM grants WHERE account_id=? AND kind='lease' AND status IN ('active','returning'))`, id).Scan(&openLease); err != nil {
+			return err
+		}
+		curDispatch = GrantShare
+		if openLease || curMode == ModeLeased || curMode == ModeLeaseLost {
+			curDispatch = GrantLease
+		}
+	}
+	if dispatchMode == "" {
+		dispatchMode = curDispatch
+	} else if dispatchMode != curDispatch {
+		var openGrants int
+		if err := tx.QueryRow(`SELECT count(*) FROM grants WHERE account_id=? AND status IN ('active','standby','returning')`, id).Scan(&openGrants); err != nil {
+			return err
+		}
+		if openGrants > 0 {
+			return fmt.Errorf("%w: 账号存在生效中的授权，请先收回后再切换分发模式", ErrConflict)
+		}
+	}
+	if dispatchMode == GrantLease {
+		maxShared = 1
+	}
 	if strings.TrimSpace(proxyURL) == s.redactProxy(curProxy) {
 		proxyURL = curProxy
 	}
-	res, err := tx.Exec(`UPDATE accounts SET label=?, proxy_url=?, max_shared=?, updated_at=? WHERE id=?`,
-		label, strings.TrimSpace(proxyURL), maxShared, now, id)
+	res, err := tx.Exec(`UPDATE accounts SET label=?, proxy_url=?, dispatch_mode=?, max_shared=?, updated_at=? WHERE id=?`,
+		label, strings.TrimSpace(proxyURL), dispatchMode, maxShared, now, id)
 	if err != nil {
 		return err
 	}
@@ -372,11 +448,11 @@ func (s *Store) DeleteAccount(id, actor string) error {
 		return err
 	}
 	var active int
-	if err := tx.QueryRow(`SELECT count(*) FROM grants WHERE account_id=? AND status IN ('active','returning')`, id).Scan(&active); err != nil {
+	if err := tx.QueryRow(`SELECT count(*) FROM grants WHERE account_id=? AND status IN ('active','standby','returning')`, id).Scan(&active); err != nil {
 		return err
 	}
 	if active > 0 {
-		return fmt.Errorf("%w: 账号存在活跃授权或归还中租约，请先收回", ErrConflict)
+		return fmt.Errorf("%w: 账号存在活跃、待命授权或归还中租约，请先收回", ErrConflict)
 	}
 	if _, err := tx.Exec(`DELETE FROM accounts WHERE id=?`, id); err != nil {
 		return err
@@ -539,7 +615,7 @@ func (s *Store) SaveAccountQuota(accountID string, q QuotaSnapshot) error {
 func (s *Store) ListRefreshCandidates(refreshLeadSeconds int64) ([]Account, error) {
 	now := s.now().Unix()
 	rows, err := s.db.Query(
-		`SELECT id, label, email, chatgpt_account_id, chatgpt_user_id, org_id, plan_type,
+		`SELECT id, label, email, chatgpt_account_id, chatgpt_user_id, org_id, plan_type, dispatch_mode,
 		        mode, refresh_owner, generation, proxy_url, has_refresh_token, max_shared,
 		        at_expires_at, last_refresh_at, last_error, quota_json, quota_updated_at,
 		        enc_tokens, created_at, updated_at
@@ -560,7 +636,7 @@ func (s *Store) ListRefreshCandidates(refreshLeadSeconds int64) ([]Account, erro
 func (s *Store) ListQuotaCandidates(staleSeconds int64) ([]Account, error) {
 	cutoff := s.now().Unix() - staleSeconds
 	rows, err := s.db.Query(
-		`SELECT id, label, email, chatgpt_account_id, chatgpt_user_id, org_id, plan_type,
+		`SELECT id, label, email, chatgpt_account_id, chatgpt_user_id, org_id, plan_type, dispatch_mode,
 		        mode, refresh_owner, generation, proxy_url, has_refresh_token, max_shared,
 		        at_expires_at, last_refresh_at, last_error, quota_json, quota_updated_at,
 		        enc_tokens, created_at, updated_at
@@ -575,13 +651,36 @@ func (s *Store) ListQuotaCandidates(staleSeconds int64) ([]Account, error) {
 	return scanAccounts(rows)
 }
 
+// ListTenantAccountIDs returns account IDs visible to a tenant via its assigned pools.
+func (s *Store) ListTenantAccountIDs(tenantID string) ([]string, error) {
+	rows, err := s.db.Query(
+		`SELECT DISTINCT pa.account_id
+		 FROM pool_accounts pa
+		 JOIN tenant_pools tp ON tp.pool_id = pa.pool_id
+		 WHERE tp.tenant_id = ?`, tenantID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 func scanAccounts(rows *sql.Rows) ([]Account, error) {
 	var out []Account
 	for rows.Next() {
 		var a Account
 		var hasRT int
 		if err := rows.Scan(
-			&a.ID, &a.Label, &a.Email, &a.ChatGPTAccountID, &a.ChatGPTUserID, &a.OrgID, &a.PlanType,
+			&a.ID, &a.Label, &a.Email, &a.ChatGPTAccountID, &a.ChatGPTUserID, &a.OrgID, &a.PlanType, &a.DispatchMode,
 			&a.Mode, &a.RefreshOwner, &a.Generation, &a.ProxyURL, &hasRT, &a.MaxShared,
 			&a.ATExpiresAt, &a.LastRefreshAt, &a.LastError, &a.QuotaJSON, &a.QuotaUpdatedAt,
 			&a.EncTokens, &a.CreatedAt, &a.UpdatedAt,

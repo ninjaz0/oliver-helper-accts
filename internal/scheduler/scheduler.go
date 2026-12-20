@@ -59,6 +59,9 @@ type Coordinator struct {
 
 	backoffMu sync.Mutex
 	backoffs  map[string]backoffState
+
+	usageMu     sync.Mutex
+	usageActive map[string]struct{}
 }
 
 func New(st *store.Store, oa *oauth.Client, h *hub.Hub, cfg Config) *Coordinator {
@@ -83,12 +86,13 @@ func New(st *store.Store, oa *oauth.Client, h *hub.Hub, cfg Config) *Coordinator
 		cfg.QuotaStaleAfter = def.QuotaStaleAfter
 	}
 	return &Coordinator{
-		store:    st,
-		oauth:    oa,
-		hub:      h,
-		cfg:      cfg,
-		accLocks: make(map[string]*accountLock),
-		backoffs: make(map[string]backoffState),
+		store:       st,
+		oauth:       oa,
+		hub:         h,
+		cfg:         cfg,
+		accLocks:    make(map[string]*accountLock),
+		backoffs:    make(map[string]backoffState),
+		usageActive: make(map[string]struct{}),
 	}
 }
 
@@ -185,9 +189,16 @@ func (c *Coordinator) UpsertReauthAccount(in store.AccountUpsertInput) (string, 
 		res.Bundle.IDToken = cmp.Or(res.Bundle.IDToken, in.Bundle.IDToken)
 		in.Bundle, in.ATExpiresAt = res.Bundle, res.ATExpiresAt
 	}
+	var standbyDevices []string
+	in.OnStandbyDevices = func(ids []string) { standbyDevices = append([]string{}, ids...) }
 	id, prev, devices, err := c.store.UpsertAccount(in)
-	if err == nil && in.ReauthAccountID != "" {
-		c.clearFailure(id)
+	if err == nil {
+		if in.ReauthAccountID != "" {
+			c.clearFailure(id)
+		}
+		for _, did := range standbyDevices {
+			c.hub.Send(did, hub.ServerMessage{Type: "grants_updated"})
+		}
 	}
 	return id, prev, devices, err
 }
@@ -332,13 +343,23 @@ func (c *Coordinator) sendTokens(g store.Grant, acc store.Account, bundle vault.
 		if cur.LastAckGeneration > 0 {
 			return c.hub.Send(g.DeviceID, hub.BuildGrantState(*cur, acc, false))
 		}
+		if !c.hub.IsOnline(g.DeviceID) {
+			return false
+		}
+		// Persist dispatch timestamp BEFORE queueing the real RT on the wire so a lost ACK
+		// can never misclassify a potentially-delivered lease as undelivered.
+		if err := c.store.RecordGrantPush(g.ID); err != nil {
+			return false
+		}
 	} else if acc.Mode != store.ModeShared || acc.RefreshOwner != store.RefreshOwnerServer {
 		return false
 	}
 	if !c.hub.Send(g.DeviceID, hub.BuildTokenPush(*cur, acc, bundle)) {
 		return false
 	}
-	_ = c.store.RecordGrantPush(g.ID)
+	if cur.Kind != store.GrantLease {
+		_ = c.store.RecordGrantPush(g.ID)
+	}
 	return true
 }
 
@@ -384,7 +405,15 @@ func (c *Coordinator) IssueGrant(ctx context.Context, accountID, deviceID, kind,
 	if err != nil {
 		return g, acc, false, err
 	}
-	return g, acc, c.sendTokens(g, acc, bundle), nil
+	if g.Status == store.GrantStatusStandby {
+		c.hub.Send(g.DeviceID, hub.ServerMessage{Type: "grants_updated"})
+		return g, acc, false, nil
+	}
+	pushed := c.sendTokens(g, acc, bundle)
+	if g.DemotedGrantID != "" {
+		c.hub.Send(g.DeviceID, hub.ServerMessage{Type: "grants_updated"})
+	}
+	return g, acc, pushed, nil
 }
 
 // PushCurrentStateToDevice sends no credentials for invalid or returning grants.
@@ -438,6 +467,76 @@ func (c *Coordinator) CheckAccountUsage(ctx context.Context, accountID string) (
 	return q, nil
 }
 
+// RefreshUsageBatch probes /wham/usage concurrently (bounded to 4 workers) for accounts whose
+// quota snapshot is missing or older than minAge. If accountIDs is non-empty, restricts to those IDs.
+func (c *Coordinator) RefreshUsageBatch(ctx context.Context, accountIDs []string, minAge time.Duration) (checked, failed int) {
+	staleSec := int64(minAge.Seconds())
+	if staleSec < 0 {
+		staleSec = 0
+	}
+	candidates, err := c.store.ListQuotaCandidates(staleSec)
+	if err != nil {
+		return 0, 0
+	}
+	var allow map[string]struct{}
+	if accountIDs != nil {
+		allow = make(map[string]struct{}, len(accountIDs))
+		for _, id := range accountIDs {
+			allow[id] = struct{}{}
+		}
+	}
+	var ids []string
+	for _, acc := range candidates {
+		if allow != nil {
+			if _, ok := allow[acc.ID]; !ok {
+				continue
+			}
+		}
+		ids = append(ids, acc.ID)
+	}
+	if len(ids) == 0 {
+		return 0, 0
+	}
+
+	sem := make(chan struct{}, 4)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			break
+		}
+		c.usageMu.Lock()
+		if _, busy := c.usageActive[id]; busy {
+			c.usageMu.Unlock()
+			continue
+		}
+		c.usageActive[id] = struct{}{}
+		c.usageMu.Unlock()
+
+		sem <- struct{}{}
+		wg.Go(func() {
+			defer func() {
+				<-sem
+				c.usageMu.Lock()
+				delete(c.usageActive, id)
+				c.usageMu.Unlock()
+			}()
+			pctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+			_, err := c.CheckAccountUsage(pctx, id)
+			cancel()
+			mu.Lock()
+			if err != nil {
+				failed++
+			} else {
+				checked++
+			}
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+	return checked, failed
+}
+
 // RunTick executes one refresh + expiry cycle (exported for deterministic tests).
 func (c *Coordinator) RunTick(ctx context.Context) {
 	c.runRefreshPass(ctx)
@@ -486,6 +585,10 @@ func (c *Coordinator) ExpireGrants() error {
 		return err
 	}
 	for _, g := range expiredShares {
+		if g.PreviousStatus == store.GrantStatusStandby {
+			c.hub.Send(g.DeviceID, hub.ServerMessage{Type: "grants_updated"})
+			continue
+		}
 		c.hub.Send(g.DeviceID, hub.ServerMessage{
 			Type:      "wipe",
 			GrantID:   g.ID,

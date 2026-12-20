@@ -72,6 +72,7 @@ async function request(method, path, body, { signal, timeoutMs = 30000 } = {}) {
 export const api = {
   // Auth
   login: (key, opts) => request('POST', '/api/auth/login', { key }, opts),
+  loginCredentials: (username, password, opts) => request('POST', '/api/auth/login', { username, password }, opts),
   logout: (opts) => request('POST', '/api/auth/logout', {}, opts),
   me: (opts) => request('GET', '/api/auth/me', undefined, opts),
   state: (opts) => request('GET', '/api/state', undefined, opts),
@@ -88,6 +89,7 @@ export const api = {
   updateAccount: (id, payload, opts) => request('PATCH', `/api/accounts/${encodeURIComponent(id)}`, payload, opts),
   refreshAccount: (id, opts) => request('POST', `/api/accounts/${encodeURIComponent(id)}/refresh`, {}, opts),
   checkAccountUsage: (id, opts) => request('POST', `/api/accounts/${encodeURIComponent(id)}/check-usage`, {}, opts),
+  checkAllUsage: (force = false, opts) => request('POST', '/api/accounts/check-usage', { force }, opts),
   markAccountLost: (id, reason, opts) => request('POST', `/api/accounts/${encodeURIComponent(id)}/mark-lost`, { reason }, opts),
   deleteAccount: (id, opts) => request('DELETE', `/api/accounts/${encodeURIComponent(id)}`, undefined, opts),
 
@@ -99,8 +101,7 @@ export const api = {
   updatePool: (id, payload, opts) => request('PATCH', `/api/pools/${encodeURIComponent(id)}`, payload, opts),
   deletePool: (id, opts) => request('DELETE', `/api/pools/${encodeURIComponent(id)}`, undefined, opts),
 
-  // Devices & Enrollment Codes
-  createCode: (payload, opts) => request('POST', '/api/codes', payload, opts),
+  // Devices
   revokeDevice: (id, reason, opts) => request('POST', `/api/devices/${encodeURIComponent(id)}/revoke`, { reason }, opts),
 
   // Grants & Leases

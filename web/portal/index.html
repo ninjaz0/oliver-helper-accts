@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light">
-  <title>Oliver ACCTS · 客户自助门户</title>
+  <title>Oliver ACCTS · 客户门户</title>
   <link rel="icon" href="../favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="styles.css">
   <script type="module" src="app.js"></script>
@@ -27,12 +27,12 @@
         <span class="brand-mark brand-mark--lg">OH</span>
         <div>
           <div class="auth-brand__name">Oliver ACCTS</div>
-          <div class="auth-brand__sub">正在连接客户门户…</div>
+          <div class="auth-brand__sub">连接中…</div>
         </div>
       </div>
       <div id="portal-boot-err" class="form-stack" hidden>
         <p class="form-error" id="portal-boot-err-msg"></p>
-        <button type="button" class="btn btn--primary" id="btn-portal-retry">重试连接</button>
+        <button type="button" class="btn btn--primary" id="btn-portal-retry">重试</button>
       </div>
     </section>
   </main>
@@ -44,27 +44,28 @@
         <span class="brand-mark brand-mark--lg">OH</span>
         <div>
           <div class="auth-brand__name">Oliver ACCTS</div>
-          <div class="auth-brand__sub">客户设备与授权自助门户</div>
+          <div class="auth-brand__sub">客户门户</div>
         </div>
       </div>
-      <h1 class="auth-title">登录租户门户</h1>
-      <p class="auth-desc">使用平台分配给贵团队的租户管理员密钥登录，自助绑定设备与分配登录态。</p>
       <form id="portal-login-form" class="form-stack" novalidate>
         <div class="field">
-          <label class="field__label" for="portal-key">租户管理员密钥</label>
+          <label class="field__label" for="portal-user">账号</label>
+          <input id="portal-user" class="input" type="text" autocomplete="username" spellcheck="false" placeholder="账号（密钥登录留空）">
+        </div>
+        <div class="field">
+          <label class="field__label" for="portal-key">密码或密钥</label>
           <div class="input-group">
-            <input id="portal-key" class="input mono" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴租户密钥" required>
-            <button type="button" class="input-group__btn" id="btn-portal-toggle-key" aria-label="显示或隐藏密钥">
+            <input id="portal-key" class="input" type="password" autocomplete="current-password" spellcheck="false" placeholder="输入密码或密钥" required>
+            <button type="button" class="input-group__btn" id="btn-portal-toggle-key" aria-label="显示或隐藏密码">
               <svg class="icon"><use href="#i-eye"></use></svg>
             </button>
           </div>
         </div>
         <div id="portal-login-error" class="form-error" role="alert" hidden></div>
-        <button type="submit" class="btn btn--primary btn--lg btn--block" id="portal-login-submit">进入客户门户</button>
+        <button type="submit" class="btn btn--primary btn--lg btn--block" id="portal-login-submit">登录</button>
       </form>
       <div class="auth-foot">
-        <span>平台运维管理员？</span>
-        <a href="../">返回管理控制台</a>
+        <a href="../">管理控制台</a>
       </div>
     </section>
   </main>
@@ -76,17 +77,14 @@
         <div class="portal-brand">
           <span class="brand-mark">OH</span>
           <div>
-            <div class="portal-brand__name" id="portal-tenant-name">Oliver ACCTS 客户门户</div>
-            <div class="portal-brand__sub" id="portal-tenant-meta">套餐与设备自助管理</div>
+            <div class="portal-brand__name" id="portal-tenant-name">Oliver ACCTS</div>
+            <div class="portal-brand__sub" id="portal-tenant-meta"></div>
           </div>
         </div>
         <div class="topbar__actions">
-          <a href="../" class="btn btn--sm" id="btn-back-admin" hidden>返回平台控制台</a>
+          <a href="../" class="btn btn--sm" id="btn-back-admin" hidden>控制台</a>
           <button type="button" class="btn btn--sm" id="btn-portal-refresh">
             <svg class="icon"><use href="#i-refresh"></use></svg><span>刷新</span>
-          </button>
-          <button type="button" class="btn btn--primary btn--sm" id="btn-portal-code">
-            <svg class="icon"><use href="#i-plus"></use></svg><span>绑定新设备</span>
           </button>
           <button type="button" class="btn btn--sm" id="btn-portal-logout" aria-label="退出登录">
             <svg class="icon"><use href="#i-logout"></use></svg><span>退出</span>

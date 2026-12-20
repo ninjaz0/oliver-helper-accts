@@ -104,7 +104,8 @@ func TestFullStackV11AgentServerIntegration(t *testing.T) {
 	seedTok := makeFullJWT("lease@example.com", "cg-v11", "usr-v11", now.Add(4*time.Hour).Unix())
 	accID, _, _, err := st.UpsertAccount(store.AccountUpsertInput{
 		Label: "V11号", Email: "lease@example.com", ChatGPTAccountID: "cg-v11", ChatGPTUserID: "usr-v11", PlanType: "plus",
-		ATExpiresAt: now.Add(4 * time.Hour).Unix(),
+		DispatchMode: store.GrantLease,
+		ATExpiresAt:  now.Add(4 * time.Hour).Unix(),
 		Bundle: vault.TokenBundle{
 			AccessToken: seedTok, RefreshToken: "rt-seed-v11", IDToken: seedTok, ChatGPTAccountID: "cg-v11",
 		},
