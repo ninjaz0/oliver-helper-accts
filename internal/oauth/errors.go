@@ -9,15 +9,8 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
-)
 
-var (
-	proxyUserinfo = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/?#\s]*@`)
-	bearerToken   = regexp.MustCompile(`(?i)\bbearer\s+["']?[^\s"'&,;]+`)
-	jwtToken      = regexp.MustCompile(`eyJ[A-Za-z0-9_-]*={0,2}\.[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]*={0,2}`)
-	// Cover form fields, JSON, and JSON quoted inside a diagnostic.
-	tokenField = regexp.MustCompile(`(?i)(\b(?:refresh|access|id)_?token(?:\\?["'])?\s*[:=]\s*)` +
-		`(?:\\".*?\\"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;}]+)`)
+	"github.com/ninjaz0/oliver-helper-accts/internal/redact"
 )
 
 // SanitizeError returns a redacted diagnostic suitable for display or logging.
@@ -30,10 +23,7 @@ func SanitizeError(err error) string {
 
 // SanitizeText redacts credentials before limiting the diagnostic to 240 runes.
 func SanitizeText(s string) string {
-	s = proxyUserinfo.ReplaceAllString(s, "${1}")
-	s = bearerToken.ReplaceAllString(s, "Bearer [REDACTED]")
-	s = jwtToken.ReplaceAllString(s, "[REDACTED]")
-	s = tokenField.ReplaceAllString(s, "${1}[REDACTED]")
+	s = redact.Text(s)
 	runes := []rune(s)
 	if len(runes) > 240 {
 		runes = runes[:240]
