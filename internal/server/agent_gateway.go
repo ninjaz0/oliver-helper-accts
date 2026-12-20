@@ -149,6 +149,8 @@ func (s *Server) handleAgentLogin(w http.ResponseWriter, r *http.Request) {
 		"deviceId":   dev.ID,
 		"tenantId":   dev.TenantID,
 		"tenantName": tenantName,
+		"username":   strings.ToLower(strings.TrimSpace(body.Username)),
+		"name":       dev.Name,
 		"token":      token,
 	})
 }

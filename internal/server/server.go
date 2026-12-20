@@ -885,6 +885,7 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		return
 	}
 	s.syncTenantAccess(id)
+	s.coord.NotifyTenantDevices(id)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

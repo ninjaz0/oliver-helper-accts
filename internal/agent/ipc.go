@@ -147,6 +147,11 @@ type ipcPush struct {
 	Data  any    `json:"data"`
 }
 
+type taggedDaemonEvent struct {
+	gen uint64
+	ev  DaemonEvent
+}
+
 type ipcPeer struct {
 	conn *net.UnixConn
 	mu   sync.Mutex
@@ -176,21 +181,23 @@ type LocalIPCServer struct {
 	// opMu serializes all state-changing IPC calls across concurrent UI/peer connections.
 	opMu sync.Mutex
 
-	mu              sync.Mutex
-	cfg             UIConfig
-	daemon          *Daemon
-	daemonCancel    context.CancelFunc
-	daemonDone      chan struct{}
-	identityGen     uint64
-	connectionState string
-	lastError       string
-	desktopHint     bool
-	cloudGrants     []store.DeviceGrantView
-	swapState       RemoteSwapState
-	logs            []LocalLogEntry
-	peers           map[*ipcPeer]struct{}
+	mu                     sync.Mutex
+	cfg                    UIConfig
+	daemon                 *Daemon
+	daemonCancel           context.CancelFunc
+	daemonDone             chan struct{}
+	identityGen            uint64
+	stateRefreshSeq        uint64
+	appliedStateRefreshSeq uint64
+	connectionState        string
+	lastError              string
+	desktopHint            bool
+	cloudGrants            []store.DeviceGrantView
+	swapState              RemoteSwapState
+	logs                   []LocalLogEntry
+	peers                  map[*ipcPeer]struct{}
 
-	eventCh         chan DaemonEvent
+	eventCh         chan taggedDaemonEvent
 	grantsRefreshCh chan struct{}
 	runCtx          context.Context
 }
@@ -218,7 +225,7 @@ func NewLocalIPCServer(stateDir, identityPath, socketPath string, explicitHomes 
 		connectionState:       "unenrolled",
 		cloudGrants:           []store.DeviceGrantView{},
 		peers:                 make(map[*ipcPeer]struct{}),
-		eventCh:               make(chan DaemonEvent, 128),
+		eventCh:               make(chan taggedDaemonEvent, 128),
 		grantsRefreshCh:       make(chan struct{}, 1),
 		cfg: UIConfig{
 			ServerURL:      defaultServerURLFromEnv(),
@@ -247,7 +254,7 @@ func NewLocalIPCServer(stateDir, identityPath, socketPath string, explicitHomes 
 			s.cfg.DeviceName = h
 		}
 	}
-	s.daemon = s.newDaemon(s.cfg.ServerURL, nil, "", s.cfg.CodexHomes)
+	s.daemon = s.newDaemon(s.identityGen, s.cfg.ServerURL, nil, "", s.cfg.CodexHomes)
 	if s.authModeLocked() != "" {
 		s.connectionState = "disconnected"
 	}
@@ -255,12 +262,14 @@ func NewLocalIPCServer(stateDir, identityPath, socketPath string, explicitHomes 
 }
 
 // newDaemon wires a Daemon to this server's desktop manager, personal stash, and event pump.
-func (s *LocalIPCServer) newDaemon(serverURL string, hc *http.Client, bearerToken string, homes []string) *Daemon {
+func (s *LocalIPCServer) newDaemon(gen uint64, serverURL string, hc *http.Client, bearerToken string, homes []string) *Daemon {
 	d := NewDaemon(serverURL, hc, s.stateDir, homes)
 	d.Desktop = s.Desktop
 	d.BearerToken = bearerToken
 	d.PersonalStash = s.personalStash
-	d.OnEvent = s.enqueueEvent
+	d.OnEvent = func(ev DaemonEvent) {
+		s.enqueueEvent(gen, ev)
+	}
 	return d
 }
 
@@ -321,9 +330,10 @@ func (s *LocalIPCServer) isEnrolledLocked() bool {
 	return s.authModeLocked() != ""
 }
 
-func (s *LocalIPCServer) enqueueEvent(ev DaemonEvent) {
+func (s *LocalIPCServer) enqueueEvent(gen uint64, ev DaemonEvent) {
+	item := taggedDaemonEvent{gen: gen, ev: ev}
 	select {
-	case s.eventCh <- ev:
+	case s.eventCh <- item:
 	default:
 		// Never drop terminal/connection state transitions: evict oldest buffered item if full.
 		select {
@@ -331,7 +341,7 @@ func (s *LocalIPCServer) enqueueEvent(ev DaemonEvent) {
 		default:
 		}
 		select {
-		case s.eventCh <- ev:
+		case s.eventCh <- item:
 		default:
 		}
 	}
@@ -480,8 +490,8 @@ func (s *LocalIPCServer) eventPump(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case ev := <-s.eventCh:
-			s.handleDaemonEvent(ev)
+		case item := <-s.eventCh:
+			s.handleDaemonEvent(item.gen, item.ev)
 		}
 	}
 }
@@ -499,46 +509,96 @@ func (s *LocalIPCServer) grantsRefreshLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-s.grantsRefreshCh:
-			if err := s.refreshCloudGrants(ctx); err == nil {
+			if changed, err := s.refreshCloudGrants(ctx); err == nil && changed {
 				s.broadcast(ipcPush{Event: "snapshot", Data: s.Snapshot()})
 			}
 		}
 	}
 }
 
-func (s *LocalIPCServer) refreshCloudGrants(ctx context.Context) error {
+func effectiveSwapState(st RemoteSwapState) RemoteSwapState {
+	if st.TenantAccessMode == "" {
+		st.TenantAccessMode = store.AccessPoolFree
+	}
+	return st
+}
+
+// applyRemoteProfileLocked merges non-empty profile fields returned by GET /agent/v1/state
+// into UIConfig. Missing fields from older servers never clear existing local values, and
+// mTLS devices keep their username unset so deviceName remains their primary label.
+func (s *LocalIPCServer) applyRemoteProfileLocked(authMode string, remote RemoteDeviceState) bool {
+	changed := false
+	if id := strings.TrimSpace(remote.DeviceID); id != "" && s.cfg.DeviceID != id {
+		s.cfg.DeviceID = id
+		changed = true
+	}
+	if name := strings.TrimSpace(remote.DeviceName); name != "" && s.cfg.DeviceName != name {
+		s.cfg.DeviceName = name
+		changed = true
+	}
+	if tenant := strings.TrimSpace(remote.TenantName); tenant != "" && s.cfg.TenantName != tenant {
+		s.cfg.TenantName = tenant
+		changed = true
+	}
+	if authMode == "password" {
+		if user := strings.TrimSpace(remote.Username); user != "" && s.cfg.Username != user {
+			s.cfg.Username = user
+			changed = true
+		}
+	}
+	return changed
+}
+
+func (s *LocalIPCServer) refreshCloudGrants(ctx context.Context) (bool, error) {
 	s.mu.Lock()
 	gen := s.identityGen
+	s.stateRefreshSeq++
+	reqSeq := s.stateRefreshSeq
 	srvURL := s.cfg.ServerURL
-	enrolled := s.isEnrolledLocked()
+	authMode := s.authModeLocked()
 	var hc *http.Client
 	var err error
-	if enrolled {
+	if authMode != "" {
 		hc, _, err = s.buildClientLocked()
 	}
 	s.mu.Unlock()
-	if !enrolled || err != nil {
-		return err
+	if authMode == "" || err != nil {
+		return false, err
 	}
 	defer hc.CloseIdleConnections()
 	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	remote, err := FetchRemoteDeviceState(rctx, srvURL, hc)
 	cancel()
 	if err != nil {
-		return err
+		return false, err
 	}
 	s.mu.Lock()
-	if s.identityGen == gen {
-		s.cloudGrants = remote.Grants
-		s.swapState = remote.RemoteSwapState
+	defer s.mu.Unlock()
+	if s.identityGen != gen || reqSeq < s.appliedStateRefreshSeq || s.connectionState == "revoked" || s.authModeLocked() != authMode {
+		return false, nil
 	}
-	s.mu.Unlock()
-	return nil
+	s.appliedStateRefreshSeq = reqSeq
+	grantsChanged := !slices.Equal(s.cloudGrants, remote.Grants)
+	swapChanged := effectiveSwapState(s.swapState) != effectiveSwapState(remote.RemoteSwapState)
+	s.cloudGrants = remote.Grants
+	s.swapState = remote.RemoteSwapState
+	profileChanged := s.applyRemoteProfileLocked(authMode, remote)
+	if profileChanged {
+		if err := s.saveConfigLocked(); err != nil {
+			log.Printf("保存本地配置失败: %s", oauth.SanitizeError(err))
+		}
+	}
+	return grantsChanged || swapChanged || profileChanged, nil
 }
 
-func (s *LocalIPCServer) handleDaemonEvent(ev DaemonEvent) {
+func (s *LocalIPCServer) handleDaemonEvent(gen uint64, ev DaemonEvent) {
 	shouldRefreshGrants := false
+	broadcastSnapshot := true
 	s.mu.Lock()
+	if gen != s.identityGen {
+		s.mu.Unlock()
+		return
+	}
 	switch ev.Kind {
 	case "connection":
 		s.connectionState = ev.State
@@ -577,6 +637,7 @@ func (s *LocalIPCServer) handleDaemonEvent(ev DaemonEvent) {
 		shouldRefreshGrants = true
 	case "grants_updated":
 		shouldRefreshGrants = true
+		broadcastSnapshot = false
 	case "return_progress":
 		s.appendLogLocked("return", ev.Detail)
 		if ev.Stage == "done" {
@@ -589,7 +650,9 @@ func (s *LocalIPCServer) handleDaemonEvent(ev DaemonEvent) {
 		s.triggerGrantsRefresh()
 	}
 	s.broadcast(ipcPush{Event: ev.Kind, Data: ev})
-	s.broadcast(ipcPush{Event: "snapshot", Data: s.Snapshot()})
+	if broadcastSnapshot {
+		s.broadcast(ipcPush{Event: "snapshot", Data: s.Snapshot()})
+	}
 }
 
 func (s *LocalIPCServer) broadcast(msg ipcPush) {
@@ -636,10 +699,10 @@ func (s *LocalIPCServer) startDaemonLocked() error {
 		return err
 	}
 	homes := DiscoverCodexHomes(s.cfg.CodexHomes)
-	d := s.newDaemon(s.cfg.ServerURL, hc, bearerTok, homes)
+	gen := s.identityGen
+	d := s.newDaemon(gen, s.cfg.ServerURL, hc, bearerTok, homes)
 	dctx, cancel := context.WithCancel(s.runCtx)
 	done := make(chan struct{})
-	gen := s.identityGen
 	s.daemon = d
 	s.daemonCancel = cancel
 	s.daemonDone = done
@@ -651,14 +714,17 @@ func (s *LocalIPCServer) startDaemonLocked() error {
 		defer close(done)
 		if err := d.Run(dctx); err != nil && dctx.Err() == nil {
 			s.mu.Lock()
-			if s.identityGen == gen {
+			sameIdentity := s.identityGen == gen
+			if sameIdentity {
 				if s.connectionState != "cert_expired" && s.connectionState != "revoked" {
 					s.connectionState = "disconnected"
 				}
 				s.lastError = oauth.SanitizeError(err)
 			}
 			s.mu.Unlock()
-			s.broadcast(ipcPush{Event: "snapshot", Data: s.Snapshot()})
+			if sameIdentity {
+				s.broadcast(ipcPush{Event: "snapshot", Data: s.Snapshot()})
+			}
 		}
 	}()
 	return nil
@@ -687,6 +753,7 @@ func (s *LocalIPCServer) stopDaemonLocked() {
 // runVoluntaryReturnLocked requires s.opMu to be held.
 func (s *LocalIPCServer) runVoluntaryReturnLocked(ctx context.Context) error {
 	s.mu.Lock()
+	gen := s.identityGen
 	d := s.daemon
 	srvURL := s.cfg.ServerURL
 	running := s.daemonCancel != nil
@@ -707,7 +774,7 @@ func (s *LocalIPCServer) runVoluntaryReturnLocked(ctx context.Context) error {
 			return errors.New("无法建立服务端连接，无法归还租约")
 		}
 		defer hc.CloseIdleConnections()
-		d = s.newDaemon(srvURL, hc, bearerTok, homes)
+		d = s.newDaemon(gen, srvURL, hc, bearerTok, homes)
 	}
 	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -938,7 +1005,7 @@ func (s *LocalIPCServer) dispatch(ctx context.Context, method string, raw json.R
 		s.identityGen++
 		s.cfg.ServerURL = srvURL
 		s.cfg.DeviceName = name
-		s.cfg.Username = username
+		s.cfg.Username = strings.ToLower(username)
 		s.cfg.DeviceID = devID
 		s.cfg.TenantName = tenantName
 		s.cfg.CodexHomes = homes
@@ -1027,6 +1094,7 @@ func (s *LocalIPCServer) dispatch(ctx context.Context, method string, raw json.R
 		s.cfg.ServerURL = p.ServerURL
 		s.cfg.CAPath = strings.TrimSpace(p.CAPath)
 		s.cfg.DeviceName = name
+		s.cfg.Username = ""
 		s.cfg.DeviceID = devID
 		s.cfg.TenantName = tenantName
 		s.cfg.InsecureLocal = p.InsecureLocal
@@ -1094,12 +1162,14 @@ func (s *LocalIPCServer) dispatch(ctx context.Context, method string, raw json.R
 			return nil, errors.New("请先登录")
 		}
 		if d.TriggerPullNow() {
-			_ = s.refreshCloudGrants(ctx)
+			changed, _ := s.refreshCloudGrants(ctx)
 			snap := s.Snapshot()
-			s.broadcast(ipcPush{Event: "snapshot", Data: snap})
+			if changed {
+				s.broadcast(ipcPush{Event: "snapshot", Data: snap})
+			}
 			return snap, nil
 		}
-		if err := s.refreshCloudGrants(ctx); err != nil {
+		if _, err := s.refreshCloudGrants(ctx); err != nil {
 			return nil, err
 		}
 		s.mu.Lock()
@@ -1320,7 +1390,7 @@ func (s *LocalIPCServer) dispatch(ctx context.Context, method string, raw json.R
 	case "voluntary_return":
 		err := s.runVoluntaryReturnLocked(ctx)
 		if err == nil {
-			_ = s.refreshCloudGrants(ctx)
+			_, _ = s.refreshCloudGrants(ctx)
 		}
 		snap := s.Snapshot()
 		s.broadcast(ipcPush{Event: "snapshot", Data: snap})
@@ -1469,7 +1539,7 @@ func (s *LocalIPCServer) dispatch(ctx context.Context, method string, raw json.R
 			}
 		} else {
 			s.mu.Lock()
-			s.daemon = s.newDaemon(s.cfg.ServerURL, nil, "", homes)
+			s.daemon = s.newDaemon(s.identityGen, s.cfg.ServerURL, nil, "", homes)
 			s.mu.Unlock()
 		}
 		snap := s.Snapshot()

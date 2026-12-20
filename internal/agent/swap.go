@@ -21,14 +21,24 @@ type RemoteSwapState struct {
 	PendingSwap      bool   `json:"pendingSwap"`
 }
 
+// RemoteDeviceProfile is the non-sensitive tenant/device profile part of GET /agent/v1/state.
+type RemoteDeviceProfile struct {
+	DeviceID   string `json:"deviceId"`
+	DeviceName string `json:"name"`
+	TenantName string `json:"tenantName"`
+	Username   string `json:"username"`
+}
+
 // RemoteDeviceState is the subset of GET /agent/v1/state the local UI needs.
 type RemoteDeviceState struct {
 	Grants []store.DeviceGrantView `json:"grants"`
+	RemoteDeviceProfile
 	RemoteSwapState
 }
 
-// FetchRemoteDeviceState calls GET /agent/v1/state and decodes grants plus swap state.
-// Older servers omit the swap fields, which decode as pool_free without swap.
+// FetchRemoteDeviceState calls GET /agent/v1/state and decodes grants, profile, and swap state.
+// Older servers omit profile or swap fields; missing profile fields stay empty so local config is preserved,
+// and missing swap fields decode as pool_free without swap.
 func FetchRemoteDeviceState(ctx context.Context, serverURL string, hc *http.Client) (RemoteDeviceState, error) {
 	var out RemoteDeviceState
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(serverURL, "/")+"/agent/v1/state", nil)
@@ -143,7 +153,7 @@ func (s *LocalIPCServer) handleRequestSwap(ctx context.Context, raw json.RawMess
 		s.mu.Unlock()
 		return nil, err
 	}
-	_ = s.refreshCloudGrants(ctx)
+	_, _ = s.refreshCloudGrants(ctx)
 	msg := "已提交换号申请，等待管理员审批"
 	switch {
 	case res.AutoSwapped:

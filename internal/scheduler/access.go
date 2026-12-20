@@ -429,9 +429,9 @@ func (c *Coordinator) RejectSwap(requestID, note, actor string) error {
 	return nil
 }
 
-// notifyTenantDevices asks every connected device of a tenant to re-read its
-// state (pending swap badge, grant list).
-func (c *Coordinator) notifyTenantDevices(tenantID string) {
+// NotifyTenantDevices asks every connected device of a tenant to re-read its
+// remote state (tenant/device profile, access mode, pending swap badge, grant list).
+func (c *Coordinator) NotifyTenantDevices(tenantID string) {
 	devices, err := c.store.ListTenantActiveDevices(tenantID)
 	if err != nil {
 		return
@@ -439,6 +439,10 @@ func (c *Coordinator) notifyTenantDevices(tenantID string) {
 	for _, d := range devices {
 		c.hub.Send(d, hub.ServerMessage{Type: "grants_updated"})
 	}
+}
+
+func (c *Coordinator) notifyTenantDevices(tenantID string) {
+	c.NotifyTenantDevices(tenantID)
 }
 
 // RunSilentSwapPass replaces the current account of every pool_managed tenant

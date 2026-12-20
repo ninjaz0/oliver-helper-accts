@@ -1305,3 +1305,92 @@ func TestTenantPoolExpiryHTTPLifecycle(t *testing.T) {
 	}
 	do(tenant, http.MethodPost, "/api/grants", map[string]any{"accountId": pooled, "deviceId": f.device.ID, "kind": "share", "followPoolExpiry": true}, 403)
 }
+
+func TestAgentStateProfileAndRealtimeTenantUpdate(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	tenantID, err := f.store.CreateTenant(store.TenantInput{
+		Name: "zstu", Username: "oliver", Password: "password-12345",
+		MaxDevices: 3, MaxSharedGrants: 3, MaxLeases: 1,
+	}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mainTS := httptest.NewServer(f.Handler())
+	defer mainTS.Close()
+
+	// Password device login returns canonical profile fields.
+	res, err := http.Post(mainTS.URL+"/agent/v1/login", "application/json", strings.NewReader(`{"username":"Oliver","password":"password-12345","name":"Oliver-MBP"}`))
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("agent login failed: err=%v status=%v", err, res)
+	}
+	var loginOut struct {
+		DeviceID   string `json:"deviceId"`
+		TenantName string `json:"tenantName"`
+		Username   string `json:"username"`
+		Name       string `json:"name"`
+		Token      string `json:"token"`
+	}
+	_ = json.NewDecoder(res.Body).Decode(&loginOut)
+	res.Body.Close()
+	if loginOut.DeviceID == "" || loginOut.Token == "" || loginOut.TenantName != "zstu" || loginOut.Username != "oliver" || loginOut.Name != "Oliver-MBP" {
+		t.Fatalf("unexpected login response: %+v", loginOut)
+	}
+
+	getState := func() map[string]any {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, mainTS.URL+"/agent/v1/state", nil)
+		req.Header.Set("Authorization", "Bearer "+loginOut.Token)
+		r, err := http.DefaultClient.Do(req)
+		if err != nil || r.StatusCode != 200 {
+			t.Fatalf("GET /agent/v1/state failed: err=%v status=%v", err, r)
+		}
+		defer r.Body.Close()
+		var out map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	st := getState()
+	if st["tenantName"] != "zstu" || st["username"] != "oliver" || st["name"] != "Oliver-MBP" || st["deviceId"] != loginOut.DeviceID {
+		t.Fatalf("initial /agent/v1/state profile mismatch: %+v", st)
+	}
+
+	// Open WebSocket stream and drain welcome frame.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, mainTS.URL+"/agent/v1/stream", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + loginOut.Token}},
+	})
+	if err != nil {
+		t.Fatalf("ws dial failed: %v", err)
+	}
+	defer conn.CloseNow()
+	var welcome hub.ServerMessage
+	if err := wsjson.Read(ctx, conn, &welcome); err != nil || welcome.Type != "welcome" {
+		t.Fatalf("expected welcome, got %+v err=%v", welcome, err)
+	}
+
+	// Admin updates tenant name & username on a pool_free tenant -> online device gets grants_updated immediately.
+	patchBody := `{"name":"Oliver","username":"oliver2","status":"active","maxDevices":3}`
+	req := httptest.NewRequest(http.MethodPatch, "/api/tenants/"+tenantID, strings.NewReader(patchBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "admin-session"})
+	w := httptest.NewRecorder()
+	f.Handler().ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatalf("PATCH /api/tenants/%s failed: %d %s", tenantID, w.Code, w.Body.String())
+	}
+
+	var notice hub.ServerMessage
+	if err := wsjson.Read(ctx, conn, &notice); err != nil || notice.Type != "grants_updated" {
+		t.Fatalf("expected realtime grants_updated after tenant profile edit, got %+v err=%v", notice, err)
+	}
+
+	st = getState()
+	if st["tenantName"] != "Oliver" || st["username"] != "oliver2" || st["name"] != "Oliver-MBP" {
+		t.Fatalf("updated /agent/v1/state profile mismatch: %+v", st)
+	}
+}

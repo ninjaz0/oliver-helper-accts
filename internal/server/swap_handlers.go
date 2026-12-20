@@ -219,7 +219,7 @@ func (s *Server) handleSwapReject(w http.ResponseWriter, r *http.Request, a auth
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": store.SwapRejected})
 }
 
-// addAgentSwapState adds the access-mode fields to GET /agent/v1/state.
+// addAgentSwapState adds tenant profile and access-mode fields to GET /agent/v1/state.
 func (s *Server) addAgentSwapState(resp map[string]any, dev store.Device) {
 	resp["tenantAccessMode"] = store.AccessPoolFree
 	resp["canRequestSwap"] = false
@@ -227,6 +227,12 @@ func (s *Server) addAgentSwapState(resp map[string]any, dev store.Device) {
 	t, err := s.store.GetTenantAccess(dev.TenantID)
 	if err != nil {
 		return
+	}
+	if t.Name != "" {
+		resp["tenantName"] = t.Name
+	}
+	if t.Username != "" {
+		resp["username"] = t.Username
 	}
 	resp["tenantAccessMode"] = t.AccessMode
 	if t.AccessMode != store.AccessPoolManaged {

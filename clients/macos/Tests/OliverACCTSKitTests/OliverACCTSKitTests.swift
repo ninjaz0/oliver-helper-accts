@@ -203,6 +203,30 @@ struct OliverACCTSKitTests {
         #expect(MinimalDisplay.statusText(for: interrupted) == "待重试")
     }
 
+    @Test("deviceDisplayName prefers trimmed username for password auth and falls back to deviceName for mTLS")
+    func deviceDisplayNamePrefersUsernameOrDeviceName() {
+        let pwSnap = LocalSnapshot(
+            enrolled: true,
+            authMode: "password",
+            config: UIConfig(deviceName: "Oliver-MBP", username: "  oliver2  ", tenantName: "Oliver")
+        )
+        #expect(MinimalDisplay.deviceDisplayName(for: pwSnap) == "oliver2")
+
+        let mtlsSnap = LocalSnapshot(
+            enrolled: true,
+            authMode: "mtls",
+            config: UIConfig(deviceName: "Work-MBP", username: "", tenantName: "Oliver")
+        )
+        #expect(MinimalDisplay.deviceDisplayName(for: mtlsSnap) == "Work-MBP")
+
+        let blankUserSnap = LocalSnapshot(
+            enrolled: true,
+            authMode: "mtls",
+            config: UIConfig(deviceName: "  Studio-Mac  ", username: "   ", tenantName: "Oliver")
+        )
+        #expect(MinimalDisplay.deviceDisplayName(for: blankUserSnap) == "Studio-Mac")
+    }
+
     @Test("Minimal plain Chinese status text never leaks internal protocol jargon")
     func plainStatusCopy() {
         let states = ["unenrolled", "disconnected", "connecting", "online", "reconnecting", "cert_expired", "revoked"]

@@ -510,7 +510,7 @@ public enum MinimalDisplay {
     }
 
     public static func deviceDisplayName(for snapshot: LocalSnapshot) -> String {
-        if let u = snapshot.config.username, !u.isEmpty {
+        if let u = snapshot.config.username?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty {
             return u
         }
         let name = (snapshot.config.deviceName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
