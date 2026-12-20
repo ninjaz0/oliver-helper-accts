@@ -1,0 +1,138 @@
+package update
+
+import (
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func sum(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+func TestCompareVersionsAndIsNewer(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+	}{
+		{"1.3.0", "1.2.9", 1},
+		{"1.2.0", "1.2", 0},
+		{"v1.10.0", "1.9.9", 1},
+		{"1.3.0-beta", "1.3.0", -1},
+		{"1.3.0", "1.3.0-rc1", 1},
+		{"2.0.0", "garbage", 1},
+	}
+	for _, c := range cases {
+		if got := CompareVersions(c.a, c.b); got != c.want {
+			t.Fatalf("CompareVersions(%q,%q)=%d want %d", c.a, c.b, got, c.want)
+		}
+	}
+	rel := ReleaseManifest{Version: "1.3.0", Build: 130}
+	if !IsNewer("1.2.0", 120, rel) || !IsNewer("1.3.0", 129, rel) || !IsNewer("", 0, rel) {
+		t.Fatal("expected newer")
+	}
+	if IsNewer("1.3.0", 130, rel) || IsNewer("1.4.0", 1, rel) || IsNewer("1.2.0", 0, ReleaseManifest{Version: "bogus"}) {
+		t.Fatal("expected not newer")
+	}
+}
+
+func TestValidateBundlePath(t *testing.T) {
+	for _, bad := range []string{"", "/etc/passwd", "../x", "Contents/../../x", "Contents//MacOS", "Contents/./x", "a\\b", "Contents/MacOS/", "."} {
+		if ValidateBundlePath(bad) == nil {
+			t.Fatalf("path %q should be rejected", bad)
+		}
+	}
+	if err := ValidateBundlePath("Contents/MacOS/OliverACCTS"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func gz(t *testing.T, b []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	_, _ = zw.Write(b)
+	_ = zw.Close()
+	return buf.Bytes()
+}
+
+func TestPlanBundleUpdate(t *testing.T) {
+	app := filepath.Join(t.TempDir(), "OliverACCTS.app")
+	write := func(rel string, b []byte) {
+		p := filepath.Join(app, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldBin := pseudoBinary(5, 512<<10)
+	newBin := append(append([]byte(nil), oldBin[:200000]...), append([]byte("patched!"), oldBin[200000:]...)...)
+	plist := []byte("<plist>1.3.0</plist>")
+	icon := pseudoBinary(6, 20000)
+	write("Contents/MacOS/OliverACCTS", oldBin)
+	write("Contents/Info.plist", []byte("<plist>1.2.0</plist>"))
+	write("Contents/Resources/AppIcon.icns", icon)
+
+	patch, err := CreateDelta(oldBin, newBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	art := func(rel string, b []byte) FileArtifact {
+		z := gz(t, b)
+		return FileArtifact{Path: rel, SHA256: sum(b), Size: int64(len(b)), Mode: 0o644, GzURL: "/downloads/files/" + sum(b) + ".gz", GzSHA256: sum(z), GzSize: int64(len(z))}
+	}
+	m := ReleaseManifest{
+		Version: "1.3.0", Build: 130,
+		DMG: &DMGArtifact{Filename: "OliverACCTS-1.3.0.dmg", SHA256: sum([]byte("dmg")), Size: 5 << 20},
+		MacOS: &BundleRelease{
+			Files: []FileArtifact{art("Contents/MacOS/OliverACCTS", newBin), art("Contents/Info.plist", plist), art("Contents/Resources/AppIcon.icns", icon), art("Contents/Helpers/accts-agent", []byte("helper"))},
+			Deltas: []DeltaArtifact{{
+				FromVersion: "1.2.0", Path: "Contents/MacOS/OliverACCTS", SourceSHA256: sum(oldBin), TargetSHA256: sum(newBin),
+				PatchURL: "/downloads/deltas/x.oad", PatchSHA256: sum(patch), PatchSize: int64(len(patch)),
+			}},
+		},
+	}
+	plan, err := PlanBundleUpdate(app, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.UnchangedCount != 1 || plan.DeltaCount != 1 || plan.FullFileCount != 2 || !plan.IsIncremental {
+		t.Fatalf("unexpected plan: %+v", plan)
+	}
+	want := int64(len(patch)) + m.MacOS.Files[1].GzSize + m.MacOS.Files[3].GzSize
+	if plan.DownloadBytes != want || plan.FullDMGBytes != 5<<20 {
+		t.Fatalf("download=%d want %d full=%d", plan.DownloadBytes, want, plan.FullDMGBytes)
+	}
+
+	// A symlinked component is never trusted: the file is downloaded in full.
+	if err := os.Remove(filepath.Join(app, "Contents/Resources/AppIcon.icns")); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "icon")
+	_ = os.WriteFile(outside, icon, 0o644)
+	if err := os.Symlink(outside, filepath.Join(app, "Contents/Resources/AppIcon.icns")); err != nil {
+		t.Fatal(err)
+	}
+	plan, err = PlanBundleUpdate(app, m)
+	if err != nil || plan.UnchangedCount != 0 || plan.FullFileCount != 3 {
+		t.Fatalf("symlinked file must not count as unchanged: %+v err=%v", plan, err)
+	}
+
+	// Traversal in the manifest is rejected outright.
+	bad := m
+	bad.MacOS = &BundleRelease{Files: []FileArtifact{art("../evil", []byte("x"))}}
+	if _, err := PlanBundleUpdate(app, bad); !errors.Is(err, ErrInvalidManifest) {
+		t.Fatalf("expected traversal rejection, got %v", err)
+	}
+	if _, err := PlanBundleUpdate(app, ReleaseManifest{Version: "1.3.0"}); !errors.Is(err, ErrNoBundleRelease) {
+		t.Fatalf("expected ErrNoBundleRelease, got %v", err)
+	}
+}
