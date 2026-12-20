@@ -61,7 +61,7 @@ func TestModeARefreshBroadcastAndModeBLeasePreRotation(t *testing.T) {
 		LeaseOfflineTimeout: 2 * time.Hour,
 	})
 
-	tenID, _, _ := st.CreateTenant(store.TenantInput{Name: "T1", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 2}, "platform")
+	tenID, _ := st.CreateTenant(store.TenantInput{Username: store.NewID("u"), Password: "password-123456", Name: "T1", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 2}, "platform")
 	code, _, _ := st.CreateEnrollmentCode(tenID, "", "platform")
 	dev, _, _ := st.RegisterDevice(code, "Dev1", "darwin", "arm64", "mbp", store.AppInfo{}, "fp-dev1")
 
@@ -149,7 +149,7 @@ func newTestCoordinatorWithMode(t *testing.T, handler http.HandlerFunc, dispatch
 	oa.AuthBaseURL, oa.ChatGPTBaseURL = srv.URL, srv.URL
 	t.Cleanup(oa.CloseIdleConnections)
 	c := New(st, oa, hub.New(), DefaultConfig())
-	tenant, _, err := st.CreateTenant(store.TenantInput{Name: "Test", MaxSharedGrants: 4, MaxLeases: 2}, "platform")
+	tenant, err := st.CreateTenant(store.TenantInput{Username: store.NewID("u"), Password: "password-123456", Name: "Test", MaxSharedGrants: 4, MaxLeases: 2}, "platform")
 	if err != nil {
 		t.Fatal(err)
 	}

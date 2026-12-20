@@ -9,7 +9,7 @@
 - **安全头兼容**：服务端启用严格 CSP：`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`。
   - **严禁**任何 HTML 内联 `<script>` 或 `onclick=` 等内联事件处理器。
   - 所有 API 请求使用原生 `fetch`，同源相对路径，自动携带 HttpOnly Cookie。
-  - 严禁在 `localStorage` / `sessionStorage` 中存储管理密钥、租户密钥或一次性注册码。
+  - 严禁在 `localStorage` / `sessionStorage` 中存储管理密钥、登录密码或一次性注册码。
 - **JSON 约定**：
   - 所有 `POST` / `PATCH` / `DELETE`（带 body 时）使用 `Content-Type: application/json`。
   - 成功返回 HTTP `200`（或 `201`）+ JSON 对象；失败返回 `4xx/5xx` + `{"error":"中文错误提示"}`。
@@ -32,7 +32,8 @@
 ## 1. 认证接口（管理端与客户门户共用）
 
 ### `POST /api/auth/login`
-- 请求：`{"key": "平台密钥或租户密钥"}`
+- 平台管理员请求：`{"key": "平台管理密钥"}`（仅校验 `admin.key`）
+- 租户请求：`{"username": "登录账号", "password": "登录密码"}`（租户不再支持密钥登录）
 - 响应 `200`：
   ```json
   {
@@ -296,13 +297,11 @@
 ## 4. 租户与账号池接口（仅平台管理员）
 
 - **`POST /api/tenants`**
-  - 请求：`{"name": "Acme 研发组", "planName": "Team Pro", "maxDevices": 10, "maxSharedGrants": 10, "maxLeases": 2, "expiresAt": "2027-01-19T00:00:00Z", "poolIds": ["pool_xxx"]}`（`expiresAt` 可空字符串表示永不过期）
-  - 响应 `200`：`{"id": "ten_xxx", "key": "一次性展示的租户管理员密钥"}`
+  - 请求：`{"name": "Acme 研发组", "username": "acme", "password": "至少 6 位", "planName": "Team Pro", "maxDevices": 10, "maxSharedGrants": 10, "maxLeases": 2, "expiresAt": "2027-01-19T00:00:00Z", "poolIds": ["pool_xxx"]}`（`username` 与 `password` 必填；`expiresAt` 可空字符串表示永不过期）
+  - 响应 `200`：`{"id": "ten_xxx"}`
 - **`PATCH /api/tenants/{id}`**
-  - 请求：`{"name": "...", "status": "active"|"suspended", "planName": "...", "maxDevices": 10, "maxSharedGrants": 10, "maxLeases": 2, "expiresAt": "...", "poolIds": ["pool_xxx"]}`
-  - 响应 `200`：`{"ok": true}`
-- **`POST /api/tenants/{id}/rotate-key`**：重置租户密钥（使旧密钥和旧会话失效）
-  - 请求：`{}` -> 响应 `200`：`{"key": "新的租户密钥"}`
+  - 请求：`{"name": "...", "username": "...", "password": "留空不修改", "status": "active"|"suspended", "planName": "...", "maxDevices": 10, "maxSharedGrants": 10, "maxLeases": 2, "expiresAt": "...", "poolIds": ["pool_xxx"]}`
+  - 响应 `200`：`{"ok": true}`（修改密码会立即吊销该租户全部浏览器会话；已配置的登录账号不可清空）
 - **`POST /api/pools`**
   - 请求：`{"name": "Plus 共享池", "description": "...", "accountIds": ["acc_xxx"]}`
   - 响应 `200`：`{"id": "pool_xxx"}`
@@ -360,7 +359,7 @@
 ## 7. 客户门户专用聚合视图（`/portal/`）
 
 客户门户复用上述 `/api/auth/*`、`/api/state`、`/api/codes`、`/api/devices/{id}/revoke`、`/api/grants`、`/api/grants/{id}/release` 接口：
-- 使用租户管理员密钥登录后，`/api/state` 自动限定为本租户数据（`role: "tenant"`），包含：
+- 使用租户账号密码登录后，`/api/state` 自动限定为本租户数据（`role: "tenant"`），包含：
   - 本租户套餐与配额状态（设备数上限、A 模式并发上限、B 模式独占租约上限、到期时间）
   - 可用账号池中允许分配的账号列表（含模式、健康状态、5h/7d 额度进度条，隐藏底层代理与敏感字段）
   - 本租户所有设备（含在线状态、检测到的 Codex CLI / 新版 ChatGPT 桌面端版本、当前绑定的授权）

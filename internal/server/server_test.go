@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
@@ -171,10 +172,14 @@ func TestControlPlaneAndMTLSAgentFullLifecycle(t *testing.T) {
 
 	// 3. Create tenant + enrollment code
 	code, resp = postJSON(adminHTTP, webTS.URL, "/api/tenants", map[string]any{
-		"name": "客户A", "planName": "Team", "maxDevices": 5, "maxSharedGrants": 5, "maxLeases": 2,
+		"name": "客户A", "username": "customer-a", "password": "customer-a-pass",
+		"planName": "Team", "maxDevices": 5, "maxSharedGrants": 5, "maxLeases": 2,
 	})
 	if code != 200 {
 		t.Fatalf("create tenant failed: code=%d resp=%+v", code, resp)
+	}
+	if _, leaked := resp["key"]; leaked {
+		t.Fatalf("create tenant must not return a tenant key: %+v", resp)
 	}
 	tenantID := resp["id"].(string)
 
@@ -321,12 +326,14 @@ type gatewayFixture struct {
 	client *http.Client
 	device store.Device
 	cert   tls.Certificate
+	dbPath string
 }
 
 func newGatewayFixture(t *testing.T, upstream http.HandlerFunc) *gatewayFixture {
 	t.Helper()
 	stKey, _ := vault.New(make([]byte, 32))
-	st, err := store.Open(filepath.Join(t.TempDir(), "gateway.db"), stKey)
+	dbPath := filepath.Join(t.TempDir(), "gateway.db")
+	st, err := store.Open(dbPath, stKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +361,7 @@ func newGatewayFixture(t *testing.T, upstream http.HandlerFunc) *gatewayFixture 
 		h.CloseAll(hub.CloseCodeServerClosing, "shutdown")
 		s.Wait()
 	})
-	tenant, _, err := st.CreateTenant(store.TenantInput{Name: "Gateway", MaxDevices: 3, MaxSharedGrants: 2, MaxLeases: 1}, "platform")
+	tenant, err := st.CreateTenant(store.TenantInput{Username: store.NewID("u"), Password: "password-123456", Name: "Gateway", MaxDevices: 3, MaxSharedGrants: 2, MaxLeases: 1}, "platform")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -374,7 +381,7 @@ func newGatewayFixture(t *testing.T, upstream http.HandlerFunc) *gatewayFixture 
 	if err := st.CreateSession(s.sessionHash("admin-session"), "platform", "", time.Hour); err != nil {
 		t.Fatal(err)
 	}
-	f := &gatewayFixture{Server: s, agent: ts, device: dev, cert: cert}
+	f := &gatewayFixture{Server: s, agent: ts, device: dev, cert: cert, dbPath: dbPath}
 	f.client = f.clientFor(t, cert)
 	return f
 }
@@ -843,7 +850,7 @@ func TestAgentMultiGrantSwitchEndpoint(t *testing.T) {
 
 func TestBearerPasswordLoginStreamAndLogoutOnMainHandler(t *testing.T) {
 	f := newGatewayFixture(t, nil)
-	_, _, err := f.store.CreateTenant(store.TenantInput{
+	_, err := f.store.CreateTenant(store.TenantInput{
 		Name: "NevasTeam", Username: "alice", Password: "password-12345",
 		MaxDevices: 2, MaxSharedGrants: 3, MaxLeases: 1,
 	}, "platform")
@@ -1059,5 +1066,110 @@ func TestHeartbeatAckReflectsActiveAndClearedGrant(t *testing.T) {
 	ack = readType("heartbeat_ack")
 	if ack.GrantID != "" {
 		t.Fatalf("expected empty grantId after release, got %+v", ack)
+	}
+}
+
+func TestTenantLoginIsUsernamePasswordOnly(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	mainTS := httptest.NewServer(f.Handler())
+	defer mainTS.Close()
+
+	send := func(client *http.Client, method, path string, payload any) (int, map[string]any) {
+		t.Helper()
+		b, _ := json.Marshal(payload)
+		req, _ := http.NewRequest(method, mainTS.URL+path, bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(res.Body).Decode(&out)
+		return res.StatusCode, out
+	}
+	newClient := func() *http.Client {
+		jar, _ := cookiejar.New(nil)
+		return &http.Client{Jar: jar}
+	}
+
+	admin := newClient()
+	if code, resp := send(admin, http.MethodPost, "/api/auth/login", map[string]string{"key": "test-admin"}); code != 200 || resp["role"] != "platform" {
+		t.Fatalf("admin key login failed: code=%d resp=%+v", code, resp)
+	}
+
+	// Username and password are both mandatory when creating a tenant.
+	for _, body := range []map[string]any{
+		{"name": "NoUser", "password": "password-123456"},
+		{"name": "NoPass", "username": "nopass"},
+		{"name": "Neither"},
+	} {
+		if code, resp := send(admin, http.MethodPost, "/api/tenants", body); code != http.StatusBadRequest {
+			t.Fatalf("create tenant %v expected 400, got %d %+v", body, code, resp)
+		}
+	}
+	code, resp := send(admin, http.MethodPost, "/api/tenants", map[string]any{
+		"name": "PwTenant", "username": "pw-user", "password": "first-pass-1", "maxDevices": 2,
+	})
+	if code != 200 {
+		t.Fatalf("create tenant failed: %d %+v", code, resp)
+	}
+	if _, leaked := resp["key"]; leaked {
+		t.Fatalf("create tenant must not return a key: %+v", resp)
+	}
+	tenantID, _ := resp["id"].(string)
+	if tenantID == "" {
+		t.Fatalf("create tenant must return id: %+v", resp)
+	}
+
+	// The rotate-key endpoint is gone.
+	if code, _ := send(admin, http.MethodPost, "/api/tenants/"+tenantID+"/rotate-key", map[string]any{}); code != http.StatusNotFound && code != http.StatusMethodNotAllowed {
+		t.Fatalf("rotate-key must be unavailable, got %d", code)
+	}
+
+	// Neither the stored placeholder hash nor a legacy tenant key can log in.
+	db, err := sql.Open("sqlite", f.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var keyHash string
+	if err := db.QueryRow(`SELECT key_hash FROM tenants WHERE id = ?`, tenantID).Scan(&keyHash); err != nil {
+		t.Fatal(err)
+	}
+	const legacyKey = "accts_t_legacy-tenant-key"
+	if _, err := db.Exec(`UPDATE tenants SET key_hash = ? WHERE id = ?`, store.HashSHA256(legacyKey), tenantID); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{keyHash, legacyKey, store.HashSHA256(legacyKey)} {
+		if code, resp := send(newClient(), http.MethodPost, "/api/auth/login", map[string]string{"key": key}); code != http.StatusUnauthorized {
+			t.Fatalf("tenant key %q must not log in, got %d %+v", key, code, resp)
+		}
+	}
+
+	// Username + password logs in as the tenant.
+	tenant := newClient()
+	code, resp = send(tenant, http.MethodPost, "/api/auth/login", map[string]string{"username": "pw-user", "password": "first-pass-1"})
+	if code != 200 || resp["role"] != "tenant" || resp["tenantId"] != tenantID {
+		t.Fatalf("tenant login failed: %d %+v", code, resp)
+	}
+	if code, _ := send(tenant, http.MethodGet, "/api/state", nil); code != 200 {
+		t.Fatalf("tenant session should work, got %d", code)
+	}
+
+	// Changing the password revokes the old browser session and the old password.
+	if code, resp := send(admin, http.MethodPatch, "/api/tenants/"+tenantID, map[string]any{
+		"name": "PwTenant", "password": "second-pass-2", "status": "active", "maxDevices": 2,
+	}); code != 200 {
+		t.Fatalf("password change failed: %d %+v", code, resp)
+	}
+	if code, _ := send(tenant, http.MethodGet, "/api/state", nil); code != http.StatusUnauthorized {
+		t.Fatalf("old tenant session must be revoked after password change, got %d", code)
+	}
+	if code, _ := send(newClient(), http.MethodPost, "/api/auth/login", map[string]string{"username": "pw-user", "password": "first-pass-1"}); code != http.StatusUnauthorized {
+		t.Fatalf("old password must be rejected, got %d", code)
+	}
+	if code, resp := send(newClient(), http.MethodPost, "/api/auth/login", map[string]string{"username": "pw-user", "password": "second-pass-2"}); code != 200 || resp["role"] != "tenant" {
+		t.Fatalf("new password login failed: %d %+v", code, resp)
 	}
 }

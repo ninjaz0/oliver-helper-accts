@@ -96,7 +96,6 @@ export const api = {
   // Tenants & Pools
   createTenant: (payload, opts) => request('POST', '/api/tenants', payload, opts),
   updateTenant: (id, payload, opts) => request('PATCH', `/api/tenants/${encodeURIComponent(id)}`, payload, opts),
-  rotateTenantKey: (id, opts) => request('POST', `/api/tenants/${encodeURIComponent(id)}/rotate-key`, {}, opts),
   createPool: (payload, opts) => request('POST', '/api/pools', payload, opts),
   updatePool: (id, payload, opts) => request('PATCH', `/api/pools/${encodeURIComponent(id)}`, payload, opts),
   deletePool: (id, opts) => request('DELETE', `/api/pools/${encodeURIComponent(id)}`, undefined, opts),

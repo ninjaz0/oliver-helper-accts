@@ -95,7 +95,7 @@ func TestFullStackV11AgentServerIntegration(t *testing.T) {
 
 	caPath := writeCertPEM(t, agentTS)
 
-	tenID, _, err := st.CreateTenant(store.TenantInput{
+	tenID, err := st.CreateTenant(store.TenantInput{Username: store.NewID("u"), Password: "password-123456",
 		Name: "V11租户", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 2,
 	}, "platform")
 	if err != nil {

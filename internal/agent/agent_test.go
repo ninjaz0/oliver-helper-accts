@@ -136,7 +136,7 @@ func TestEndToEndDaemonModeAAndModeBWatcher(t *testing.T) {
 	agentTS.StartTLS()
 	defer agentTS.Close()
 
-	tenID, _, _ := st.CreateTenant(store.TenantInput{Name: "E2E租户", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 2}, "platform")
+	tenID, _ := st.CreateTenant(store.TenantInput{Username: store.NewID("u"), Password: "password-123456", Name: "E2E租户", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 2}, "platform")
 	accID, _, _, _ := st.UpsertAccount(store.AccountUpsertInput{
 		Label: "E2E号", Email: "pro@example.com", ChatGPTAccountID: "cg-100", PlanType: "plus",
 		ATExpiresAt: now.Add(4 * time.Hour).Unix(),

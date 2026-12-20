@@ -148,7 +148,6 @@ func (s *Server) Handler() http.Handler {
 	// Tenants & Pools (platform only)
 	mux.HandleFunc("POST /api/tenants", s.requireAuth(true, s.handleTenantCreate))
 	mux.HandleFunc("PATCH /api/tenants/{id}", s.requireAuth(true, s.handleTenantUpdate))
-	mux.HandleFunc("POST /api/tenants/{id}/rotate-key", s.requireAuth(true, s.handleTenantRotateKey))
 	mux.HandleFunc("POST /api/pools", s.requireAuth(true, s.handlePoolCreate))
 	mux.HandleFunc("PATCH /api/pools/{id}", s.requireAuth(true, s.handlePoolUpdate))
 	mux.HandleFunc("DELETE /api/pools/{id}", s.requireAuth(true, s.handlePoolDelete))
@@ -231,24 +230,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		tenantName = tname
 		tenantKeyVersion = tkv
 	} else {
+		// Key login is reserved for the platform admin key; tenants sign in with username + password.
 		keyHash := store.HashSHA256(strings.TrimSpace(body.Key))
-		if subtle.ConstantTimeCompare([]byte(keyHash), []byte(s.adminKeyHash)) == 1 {
-			role = "platform"
-		} else {
-			tid, tname, tstatus, texp, tkv, err := s.store.LookupTenantByKeyHash(keyHash)
-			if err != nil {
-				writeErr(w, http.StatusUnauthorized, "管理密钥无效")
-				return
-			}
-			if tstatus != "active" || (texp > 0 && texp <= s.store.Now().Unix()) {
-				writeErr(w, http.StatusForbidden, "该租户已被暂停或套餐已过期，请联系平台管理员")
-				return
-			}
-			role = "tenant"
-			tenantID = tid
-			tenantName = tname
-			tenantKeyVersion = tkv
+		if subtle.ConstantTimeCompare([]byte(keyHash), []byte(s.adminKeyHash)) != 1 {
+			writeErr(w, http.StatusUnauthorized, "管理密钥无效")
+			return
 		}
+		role = "platform"
 	}
 
 	if old, err := r.Cookie(sessionCookieName); err == nil && old.Value != "" {
@@ -790,7 +778,7 @@ func (s *Server) handleTenantCreate(w http.ResponseWriter, r *http.Request, a au
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	id, key, err := s.store.CreateTenant(store.TenantInput{
+	id, err := s.store.CreateTenant(store.TenantInput{
 		Name:            body.Name,
 		Username:        body.Username,
 		Password:        body.Password,
@@ -805,7 +793,7 @@ func (s *Server) handleTenantCreate(w http.ResponseWriter, r *http.Request, a au
 		writeStoreErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": id, "key": key})
+	writeJSON(w, http.StatusOK, map[string]any{"id": id})
 }
 
 func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a authCtx) {
@@ -852,16 +840,6 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (s *Server) handleTenantRotateKey(w http.ResponseWriter, r *http.Request, a authCtx) {
-	id := r.PathValue("id")
-	key, err := s.store.RotateTenantKey(id, a.actor())
-	if err != nil {
-		writeStoreErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"key": key})
 }
 
 func (s *Server) handlePoolCreate(w http.ResponseWriter, r *http.Request, a authCtx) {

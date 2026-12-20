@@ -48,7 +48,7 @@ GOOS=windows GOARCH=amd64 go build -o bin/accts-agent-windows-amd64.exe ./cmd/ac
 
 ### 2. 在客户端电脑登记并运行 Agent
 
-1. 在管理控制台创建租户（保存一次性租户密钥）并生成 10 分钟有效的设备注册码。
+1. 在管理控制台创建租户（设置登录账号与密码）并生成 10 分钟有效的设备注册码。
 2. 在目标电脑执行登记（默认强制 `https://`；推荐不通过命令行 `-code` 传参而采用交互式输入以避免留在 Shell 历史）：
 
 ```sh

@@ -116,20 +116,16 @@ $('#portal-login-form').addEventListener('submit', async (e) => {
   const errEl = $('#portal-login-error');
   const btn = $('#portal-login-submit');
   const username = ($('#portal-user')?.value || '').trim();
-  const secret = $('#portal-key').value;
+  const password = $('#portal-key').value;
   errEl.hidden = true;
-  if (!secret.trim()) {
-    errEl.textContent = username ? '请输入密码' : '请输入密码或租户密钥';
+  if (!username || !password) {
+    errEl.textContent = '请输入账号和密码';
     errEl.hidden = false;
     return;
   }
   setBusy(btn, true, '登录中…');
   try {
-    if (username) {
-      await api.loginCredentials(username, secret);
-    } else {
-      await api.login(secret.trim());
-    }
+    await api.loginCredentials(username, password);
     $('#portal-key').value = '';
     state.snap = await api.state();
     enterPortal();

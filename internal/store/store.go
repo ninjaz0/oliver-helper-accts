@@ -517,7 +517,7 @@ func (s *Store) CreateSession(sessionSecretHash, role, tenantID string, ttl time
 }
 
 // CreateTenantSession atomically verifies tenant status, expiry, and key_version before
-// issuing a browser session, closing the login vs RotateTenantKey concurrency window.
+// issuing a browser session, closing the login vs password-change concurrency window.
 func (s *Store) CreateTenantSession(sessionSecretHash, tenantID string, expectedKeyVersion int64, ttl time.Duration) error {
 	now := s.now().Unix()
 	tx, err := s.db.Begin()
@@ -538,7 +538,7 @@ func (s *Store) CreateTenantSession(sessionSecretHash, tenantID string, expected
 		return fmt.Errorf("%w: 租户已暂停或套餐已过期", ErrForbidden)
 	}
 	if kv != expectedKeyVersion {
-		return fmt.Errorf("%w: 租户密钥已轮换，请使用新密钥登录", ErrForbidden)
+		return fmt.Errorf("%w: 登录密码已变更，请重新登录", ErrForbidden)
 	}
 	if _, err := tx.Exec(`DELETE FROM sessions WHERE expires_at <= ?`, now); err != nil {
 		return err
@@ -582,15 +582,6 @@ func (s *Store) DeleteSession(sessionSecretHash string) error {
 	return err
 }
 
-func (s *Store) LookupTenantByKeyHash(keyHash string) (id, name, status string, expiresAt, keyVersion int64, err error) {
-	err = s.db.QueryRow(`SELECT id, name, status, expires_at, key_version FROM tenants WHERE key_hash = ?`, keyHash).
-		Scan(&id, &name, &status, &expiresAt, &keyVersion)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", "", 0, 0, ErrNotFound
-	}
-	return id, name, status, expiresAt, keyVersion, err
-}
-
 func (s *Store) LookupTenantByCredentials(username, password string) (id, name, status string, expiresAt, keyVersion int64, err error) {
 	u := normalizeUsername(username)
 	if u == "" || password == "" {
@@ -626,26 +617,27 @@ type TenantInput struct {
 	PoolIDs         []string
 }
 
-func (s *Store) CreateTenant(in TenantInput, actor string) (id, rawKey string, err error) {
+// CreateTenant creates a tenant whose console login is username + password only.
+// The legacy key_hash column is filled with an unusable random placeholder so the
+// existing NOT NULL / UNIQUE schema stays compatible with deployed databases.
+func (s *Store) CreateTenant(in TenantInput, actor string) (string, error) {
 	name := strings.TrimSpace(in.Name)
 	if name == "" || len([]rune(name)) > 64 {
-		return "", "", fmt.Errorf("%w: 租户名称需为 1-64 个字符", ErrInvalid)
+		return "", fmt.Errorf("%w: 租户名称需为 1-64 个字符", ErrInvalid)
 	}
 	username, err := validateUsername(in.Username)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
-	var pwHash string
-	if in.Password != "" {
-		if username == "" {
-			return "", "", fmt.Errorf("%w: 设置密码前请填写登录账号", ErrInvalid)
-		}
-		pwHash, err = HashPassword(in.Password)
-		if err != nil {
-			return "", "", err
-		}
-	} else if username != "" {
-		return "", "", fmt.Errorf("%w: 设置登录账号时请同时设置密码", ErrInvalid)
+	if username == "" {
+		return "", fmt.Errorf("%w: 请填写登录账号", ErrInvalid)
+	}
+	if in.Password == "" {
+		return "", fmt.Errorf("%w: 请设置登录密码", ErrInvalid)
+	}
+	pwHash, err := HashPassword(in.Password)
+	if err != nil {
+		return "", err
 	}
 	if in.MaxDevices < 1 {
 		in.MaxDevices = 10
@@ -659,45 +651,44 @@ func (s *Store) CreateTenant(in TenantInput, actor string) (id, rawKey string, e
 	if strings.TrimSpace(in.PlanName) == "" {
 		in.PlanName = "Standard"
 	}
-	id = NewID("ten")
-	rawKey = "accts_t_" + NewSecret()
+	id := NewID("ten")
 	now := s.now().Unix()
 
 	tx, err := s.db.Begin()
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	defer tx.Rollback()
 
 	res, err := tx.Exec(
 		`INSERT INTO tenants(id, name, username, password_hash, key_hash, status, plan_name, max_devices, max_shared_grants, max_leases, expires_at, created_at)
 		 VALUES(?,?,?,?,?,'active',?,?,?,?,?,?) ON CONFLICT(name) DO NOTHING`,
-		id, name, username, pwHash, HashSHA256(rawKey), strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, in.ExpiresAt, now,
+		id, name, username, pwHash, HashSHA256("disabled:"+NewSecret()), strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, in.ExpiresAt, now,
 	)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
-			return "", "", fmt.Errorf("%w: 登录账号已被占用", ErrConflict)
+			return "", fmt.Errorf("%w: 登录账号已被占用", ErrConflict)
 		}
-		return "", "", err
+		return "", err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return "", "", fmt.Errorf("%w: 租户名称已存在", ErrConflict)
+		return "", fmt.Errorf("%w: 租户名称已存在", ErrConflict)
 	}
 	for _, pid := range in.PoolIDs {
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO tenant_pools(tenant_id, pool_id) VALUES(?,?)`, id, pid); err != nil {
 			if isForeignKeyErr(err) {
-				return "", "", fmt.Errorf("%w: 指定的账号池不存在", ErrInvalid)
+				return "", fmt.Errorf("%w: 指定的账号池不存在", ErrInvalid)
 			}
-			return "", "", err
+			return "", err
 		}
 	}
 	if err := s.recordAuditTx(tx, id, actor, "创建租户", "tenant", id, fmt.Sprintf("%s (%s)", name, in.PlanName), now); err != nil {
-		return "", "", err
+		return "", err
 	}
 	if err := tx.Commit(); err != nil {
-		return "", "", err
+		return "", err
 	}
-	return id, rawKey, nil
+	return id, nil
 }
 
 func (s *Store) UpdateTenant(id string, in TenantInput, actor string) error {
@@ -738,7 +729,8 @@ func (s *Store) UpdateTenant(id string, in TenantInput, actor string) error {
 	} else if err != nil {
 		return err
 	}
-	if username == "" && in.Password == "" {
+	// A configured login account can never be cleared; an empty input keeps it.
+	if username == "" {
 		username = curUser
 	}
 	pwHash := curPW
@@ -791,34 +783,6 @@ func (s *Store) UpdateTenant(id string, in TenantInput, actor string) error {
 		return err
 	}
 	return tx.Commit()
-}
-
-func (s *Store) RotateTenantKey(id, actor string) (string, error) {
-	rawKey := "accts_t_" + NewSecret()
-	now := s.now().Unix()
-	tx, err := s.db.Begin()
-	if err != nil {
-		return "", err
-	}
-	defer tx.Rollback()
-
-	res, err := tx.Exec(`UPDATE tenants SET key_hash = ?, key_version = key_version + 1 WHERE id = ?`, HashSHA256(rawKey), id)
-	if err != nil {
-		return "", err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return "", ErrNotFound
-	}
-	if _, err := tx.Exec(`DELETE FROM sessions WHERE tenant_id = ?`, id); err != nil {
-		return "", err
-	}
-	if err := s.recordAuditTx(tx, id, actor, "重置租户密钥", "tenant", id, "已吊销旧会话", now); err != nil {
-		return "", err
-	}
-	if err := tx.Commit(); err != nil {
-		return "", err
-	}
-	return rawKey, nil
 }
 
 func (s *Store) CreatePool(name, desc string, accountIDs []string, actor string) (string, error) {

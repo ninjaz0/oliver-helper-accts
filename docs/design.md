@@ -45,5 +45,5 @@
 
 - **Vault 启动自检**：数据库 `meta` 表存储 `vault_key_check`；已有 `accts.db` 时严禁静默生成新 `master.key`，启动校验主密钥不匹配立即失败退出。
 - **永久吊销证书**：`revoked_certs` 表永久记录已吊销设备证书指纹，禁止复用同一密钥对重新登记。
-- **租户生命周期与脱敏**：`LookupSession` 实时校验租户 `status == 'active'` 与 `expires_at`，引入 `key_version` 消除 `RotateTenantKey` 并发窗口；租户快照严格白名单过滤，隐藏跨租户池 ID、外部设备 ID 与代理认证信息；错误文本与日志统一经 `oauth.SanitizeError` 脱敏并按 UTF-8 rune 截断。
+- **租户生命周期与脱敏**：`LookupSession` 实时校验租户 `status == 'active'` 与 `expires_at`，引入 `key_version` 消除改密与登录的并发窗口（租户仅支持账号密码登录）；租户快照严格白名单过滤，隐藏跨租户池 ID、外部设备 ID 与代理认证信息；错误文本与日志统一经 `oauth.SanitizeError` 脱敏并按 UTF-8 rune 截断。
 - **传输强制安全**：生产环境 Control Plane 显式启用 TLS 1.3；Agent 默认仅允许 `https://` / `wss://`。

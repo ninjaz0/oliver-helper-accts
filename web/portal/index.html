@@ -50,12 +50,12 @@
       <form id="portal-login-form" class="form-stack" novalidate>
         <div class="field">
           <label class="field__label" for="portal-user">账号</label>
-          <input id="portal-user" class="input" type="text" autocomplete="username" spellcheck="false" placeholder="账号（密钥登录留空）">
+          <input id="portal-user" class="input" type="text" autocomplete="username" spellcheck="false" placeholder="输入账号" required>
         </div>
         <div class="field">
-          <label class="field__label" for="portal-key">密码或密钥</label>
+          <label class="field__label" for="portal-key">密码</label>
           <div class="input-group">
-            <input id="portal-key" class="input" type="password" autocomplete="current-password" spellcheck="false" placeholder="输入密码或密钥" required>
+            <input id="portal-key" class="input" type="password" autocomplete="current-password" spellcheck="false" placeholder="输入密码" required>
             <button type="button" class="input-group__btn" id="btn-portal-toggle-key" aria-label="显示或隐藏密码">
               <svg class="icon"><use href="#i-eye"></use></svg>
             </button>

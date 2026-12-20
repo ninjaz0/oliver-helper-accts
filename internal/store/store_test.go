@@ -41,7 +41,7 @@ func TestSingleRefreshOwnerAndModeExclusivity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tenantID, _, err := st.CreateTenant(TenantInput{
+	tenantID, err := st.CreateTenant(TenantInput{Username: NewID("u"), Password: "password-123456",
 		Name: "测试客户", PlanName: "Pro", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 1, PoolIDs: []string{poolID},
 	}, "platform")
 	if err != nil {
@@ -162,7 +162,7 @@ func TestRevokedCertCannotReEnrollAndCertRenew(t *testing.T) {
 	now := time.Date(2026, 12, 19, 15, 0, 0, 0, time.UTC)
 	st.SetClock(func() time.Time { return now })
 
-	tenID, _, err := st.CreateTenant(TenantInput{Name: "CertTenant", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 1}, "platform")
+	tenID, err := st.CreateTenant(TenantInput{Username: NewID("u"), Password: "password-123456", Name: "CertTenant", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 1}, "platform")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,24 +206,41 @@ func TestTenantSuspensionExpiryAndKeyVersionRace(t *testing.T) {
 	now := time.Date(2026, 12, 19, 15, 0, 0, 0, time.UTC)
 	st.SetClock(func() time.Time { return now })
 
-	tenID, rawKey, err := st.CreateTenant(TenantInput{
-		Name: "LifeTenant", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 1,
+	tenID, err := st.CreateTenant(TenantInput{
+		Name: "LifeTenant", Username: "life", Password: "life-pass-1",
+		MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 1,
 		ExpiresAt: now.Add(2 * time.Hour).Unix(),
 	}, "platform")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, _, kv1, err := st.LookupTenantByKeyHash(HashSHA256(rawKey))
+	_, _, _, _, kv1, err := st.LookupTenantByCredentials("life", "life-pass-1")
 	if err != nil || kv1 != 1 {
 		t.Fatalf("expected kv=1, got %d err=%v", kv1, err)
 	}
-
-	// Rotate key before CreateTenantSession commits -> stale kv1 MUST be rejected!
-	if _, err := st.RotateTenantKey(tenID, "platform"); err != nil {
+	if err := st.CreateTenantSession("sess-before-change", tenID, kv1, time.Hour); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.CreateTenantSession("sess-stale", tenID, kv1, time.Hour); !errors.Is(err, ErrForbidden) {
+
+	// Change password before CreateTenantSession commits -> stale kv1 MUST be rejected,
+	// and every existing browser session is revoked immediately.
+	if err := st.UpdateTenant(tenID, TenantInput{
+		Name: "LifeTenant", Password: "life-pass-2", Status: "active", PlanName: "Pro",
+		MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 1, ExpiresAt: now.Add(2 * time.Hour).Unix(),
+	}, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateTenantSession("sess-stale", tenID, kv1, time.Hour); !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "登录密码已变更") {
 		t.Fatalf("expected ErrForbidden for stale key version, got %v", err)
+	}
+	if _, _, _, err := st.LookupSession("sess-before-change"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("password change must revoke existing sessions, got %v", err)
+	}
+	if _, _, _, _, _, err := st.LookupTenantByCredentials("life", "life-pass-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("old password must no longer authenticate, got %v", err)
+	}
+	if _, _, _, _, kv, err := st.LookupTenantByCredentials("life", "life-pass-2"); err != nil || kv != 2 {
+		t.Fatalf("new password must authenticate with kv=2, got kv=%d err=%v", kv, err)
 	}
 
 	// Valid kv2 creates session; suspending tenant immediately invalidates lookup!
@@ -265,7 +282,7 @@ func TestRotateShareGrantAtomicPreservesExpiryAndProtectsLease(t *testing.T) {
 	st.SetClock(func() time.Time { return now })
 
 	poolID, _ := st.CreatePool("P1", "", nil, "platform")
-	tenID, _, _ := st.CreateTenant(TenantInput{
+	tenID, _ := st.CreateTenant(TenantInput{Username: NewID("u"), Password: "password-123456",
 		Name: "RotTenant", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 1, PoolIDs: []string{poolID},
 	}, "platform")
 	acc1, _, _, _ := st.UpsertAccount(AccountUpsertInput{
@@ -476,7 +493,7 @@ func setTestDispatchMode(t *testing.T, st *Store, accountID, mode string) {
 
 func makeLease(t *testing.T, st *Store) (Grant, Account, vault.TokenBundle) {
 	t.Helper()
-	tenant, _, err := st.CreateTenant(TenantInput{Name: NewID("tenant"), MaxLeases: 1}, "platform")
+	tenant, err := st.CreateTenant(TenantInput{Username: NewID("u"), Password: "password-123456", Name: NewID("tenant"), MaxLeases: 1}, "platform")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -597,7 +614,7 @@ func TestTenantSnapshotWhitelistsPoolsAndRedactsForeignOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tenant, _, err := st.CreateTenant(TenantInput{Name: "other", PoolIDs: []string{p1}}, "platform")
+	tenant, err := st.CreateTenant(TenantInput{Username: NewID("u"), Password: "password-123456", Name: "other", PoolIDs: []string{p1}}, "platform")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -633,7 +650,7 @@ func TestTenantSnapshotWhitelistsPoolsAndRedactsForeignOwner(t *testing.T) {
 func TestConcurrentTenantGrantQuota(t *testing.T) {
 	st := openTestStore(t)
 	for _, kind := range []string{GrantShare, GrantLease} {
-		tenant, _, err := st.CreateTenant(TenantInput{Name: kind, MaxDevices: 12, MaxSharedGrants: 2, MaxLeases: 2}, "platform")
+		tenant, err := st.CreateTenant(TenantInput{Username: NewID("u"), Password: "password-123456", Name: kind, MaxDevices: 12, MaxSharedGrants: 2, MaxLeases: 2}, "platform")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -705,7 +722,7 @@ func TestMultiGrantStandbySwitchingAndLeaseProtection(t *testing.T) {
 	now := time.Now().UTC()
 	st.SetClock(func() time.Time { return now })
 
-	tenantID, _, err := st.CreateTenant(TenantInput{
+	tenantID, err := st.CreateTenant(TenantInput{Username: NewID("u"), Password: "password-123456",
 		Name: "MultiAcct", MaxDevices: 5, MaxSharedGrants: 3, MaxLeases: 1,
 	}, "platform")
 	if err != nil {
@@ -921,7 +938,7 @@ CREATE TABLE grants (
 	}
 
 	// 3. Username + password login & logout device quota release.
-	tID, _, err := st.CreateTenant(TenantInput{
+	tID, err := st.CreateTenant(TenantInput{
 		Name: "NevasUser", Username: "oliver@nevas.dev", Password: "super-password-123",
 		MaxDevices: 1, MaxSharedGrants: 2, MaxLeases: 1,
 	}, "platform")
@@ -975,7 +992,7 @@ func TestAccountDispatchModeEnforcementAndSwitching(t *testing.T) {
 	now := time.Now()
 	st.SetClock(func() time.Time { return now })
 
-	tID, _, err := st.CreateTenant(TenantInput{
+	tID, err := st.CreateTenant(TenantInput{Username: NewID("u"), Password: "password-123456",
 		Name: "DispatchCo", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 5,
 	}, "platform")
 	if err != nil {
@@ -1236,7 +1253,7 @@ func TestStrictDispatchModeEnforcement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tID, _, err := st.CreateTenant(TenantInput{
+	tID, err := st.CreateTenant(TenantInput{Username: NewID("u"), Password: "password-123456",
 		Name: "StrictCo", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 5, PoolIDs: []string{poolID},
 	}, "platform")
 	if err != nil {
@@ -1320,5 +1337,62 @@ func TestStrictDispatchModeEnforcement(t *testing.T) {
 	cur, _ := st.GetAccount(accLease)
 	if _, _, err := st.CreateLeaseGrant(accLease, dev2.ID, "", 60, cur.Generation, vault.TokenBundle{AccessToken: "at-lease3", RefreshToken: "rt-lease3", ChatGPTAccountID: "cg-lease"}, 0, "platform"); err != nil {
 		t.Fatalf("lease on Mode B account: %v", err)
+	}
+}
+
+func TestCreateTenantRequiresCredentialsAndDisablesLegacyKey(t *testing.T) {
+	st := openTestStore(t)
+	for _, in := range []TenantInput{
+		{Name: "NoUser", Password: "password-123456"},
+		{Name: "NoPass", Username: "nopass"},
+		{Name: "Neither"},
+	} {
+		if _, err := st.CreateTenant(in, "platform"); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("CreateTenant(%+v) expected ErrInvalid, got %v", in, err)
+		}
+	}
+
+	id1, err := st.CreateTenant(TenantInput{Name: "KeyA", Username: "key-a", Password: "password-a1"}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id2, err := st.CreateTenant(TenantInput{Name: "KeyB", Username: "key-b", Password: "password-b1"}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h1, h2 string
+	if err := st.db.QueryRow(`SELECT key_hash FROM tenants WHERE id = ?`, id1).Scan(&h1); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.db.QueryRow(`SELECT key_hash FROM tenants WHERE id = ?`, id2).Scan(&h2); err != nil {
+		t.Fatal(err)
+	}
+	if h1 == "" || h2 == "" || h1 == h2 {
+		t.Fatalf("expected unique non-empty placeholder key hashes, got %q / %q", h1, h2)
+	}
+
+	// A configured login account can never be cleared.
+	if err := st.UpdateTenant(id1, TenantInput{Name: "KeyA", Username: "", Status: "active", MaxDevices: 10}, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, _, err := st.LookupTenantByCredentials("key-a", "password-a1"); err != nil {
+		t.Fatalf("username must survive an empty update, got %v", err)
+	}
+
+	// Legacy rows created before username/password were mandatory must name an
+	// account before a password can be set.
+	if _, err := st.db.Exec(`INSERT INTO tenants(id, name, username, password_hash, key_hash, status, plan_name, max_devices, max_shared_grants, max_leases, expires_at, created_at)
+		VALUES('ten_legacy', 'Legacy', '', '', ?, 'active', 'Standard', 10, 0, 0, 0, 0)`, HashSHA256("legacy-key")); err != nil {
+		t.Fatal(err)
+	}
+	err = st.UpdateTenant("ten_legacy", TenantInput{Name: "Legacy", Password: "password-l1", Status: "active", MaxDevices: 10}, "platform")
+	if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "登录账号") {
+		t.Fatalf("legacy tenant password without username expected ErrInvalid, got %v", err)
+	}
+	if err := st.UpdateTenant("ten_legacy", TenantInput{Name: "Legacy", Username: "legacy", Password: "password-l1", Status: "active", MaxDevices: 10}, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, _, err := st.LookupTenantByCredentials("legacy", "password-l1"); err != nil {
+		t.Fatalf("legacy tenant should log in after configuring credentials, got %v", err)
 	}
 }

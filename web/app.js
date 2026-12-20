@@ -625,7 +625,6 @@ function renderTenantsAndPools(snap) {
                   <td>
                     <div class="row-actions">
                       <button type="button" class="btn btn--sm" data-tenant-edit="${esc(t.id)}">编辑</button>
-                      <button type="button" class="btn btn--ghost-danger btn--sm" data-tenant-rotate="${esc(t.id)}">重置密钥</button>
                     </div>
                   </td>
                 </tr>`;
@@ -1283,11 +1282,11 @@ function openTenantModal(existing = null) {
         <div class="form-grid">
           <div class="field">
             <label class="field__label" for="tf-user">登录账号</label>
-            <input id="tf-user" class="input" value="${esc(existing ? (existing.username || '') : '')}" placeholder="客户端与门户共用">
+            <input id="tf-user" class="input" ${!existing || existing.username ? 'required' : ''} autocomplete="off" spellcheck="false" value="${esc(existing ? (existing.username || '') : '')}" placeholder="客户端与门户共用">
           </div>
           <div class="field">
             <label class="field__label" for="tf-pass">${existing && existing.hasPassword ? '重置密码' : '密码（≥6 位）'}</label>
-            <input id="tf-pass" class="input" type="password" autocomplete="new-password" placeholder="${existing && existing.hasPassword ? '留空不修改' : '输入密码'}">
+            <input id="tf-pass" class="input" type="password" ${existing ? '' : 'required minlength="6"'} autocomplete="new-password" placeholder="${existing && existing.hasPassword ? '留空不修改' : '输入密码'}">
           </div>
         </div>
         <div class="form-grid">
@@ -1352,56 +1351,29 @@ function openTenantModal(existing = null) {
       poolIds,
     };
     if (existing) payload.status = $('#tf-status').value;
+    if (!existing && (!payload.username || !payload.password)) {
+      errEl.textContent = '请填写登录账号和密码';
+      errEl.hidden = false;
+      return;
+    }
 
     setBusy(btn, true, '提交中…');
     try {
       if (existing) {
         await api.updateTenant(existing.id, payload);
-        toast('已保存', 'success');
-        if (btn.isConnected) closeModal();
-        await refreshState(true);
       } else {
-        setModalLocked(true);
-        $('#tf-cancel').disabled = true;
-        const res = await api.createTenant(payload);
-        if (!btn.isConnected) return;
-        openOneTimeSecretModal(`${payload.name} · 租户密钥`, res.key, '密钥仅显示一次，请立即保存。');
-        refreshState(true);
+        await api.createTenant(payload);
       }
+      toast(existing ? '已保存' : '已创建', 'success');
+      if (btn.isConnected) closeModal();
+      await refreshState(true);
     } catch (err) {
       if (!btn.isConnected) return;
-      setModalLocked(false);
-      $('#tf-cancel').disabled = false;
       errEl.textContent = err.message;
       errEl.hidden = false;
     } finally {
       setBusy(btn, false);
     }
-  });
-}
-
-function openOneTimeSecretModal(title, secret, note) {
-  openModal(
-    title,
-    `
-      <div class="form-stack">
-        <div class="banner banner--info"><div class="banner__body">${esc(note)}</div></div>
-        <div class="highlight-code">
-          <div class="highlight-code__val highlight-code__val--sm">${esc(secret)}</div>
-          <button type="button" class="btn btn--primary btn--sm" id="btn-copy-secret">复制</button>
-        </div>
-      </div>
-    `,
-    `<button type="button" class="btn btn--primary" id="btn-secret-done">已保存</button>`,
-    { locked: true }
-  );
-  $('#btn-copy-secret').addEventListener('click', async () => {
-    if (await copyText(secret)) toast('已复制', 'success');
-  });
-  $('#btn-copy-secret').focus();
-  $('#btn-secret-done').addEventListener('click', () => {
-    setModalLocked(false);
-    closeModal();
   });
 }
 
@@ -1782,25 +1754,6 @@ $('#workspace').addEventListener('click', async (e) => {
   if (tenEditBtn) {
     const t = snap.tenants.find((x) => x.id === tenEditBtn.dataset.tenantEdit);
     if (t) openTenantModal(t);
-    return;
-  }
-  const tenRotBtn = e.target.closest('[data-tenant-rotate]');
-  if (tenRotBtn) {
-    const t = snap.tenants.find((x) => x.id === tenRotBtn.dataset.tenantRotate);
-    if (!t) return;
-    openConfirmDialog({
-      title: `重置密钥 · ${t.name}`,
-      message: '旧密钥和当前登录会话将立即失效。',
-      confirmLabel: '重置',
-      lockPending: true,
-      onConfirm: async () => {
-        const confirm = $('#cfm-ok');
-        const res = await api.rotateTenantKey(t.id);
-        if (!confirm.isConnected) return;
-        openOneTimeSecretModal(`${t.name} · 新密钥`, res.key, '旧密钥已失效，请立即保存。');
-        return true;
-      },
-    });
     return;
   }
   const poolEditBtn = e.target.closest('[data-pool-edit]');

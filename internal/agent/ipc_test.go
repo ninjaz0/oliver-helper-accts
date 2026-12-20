@@ -134,7 +134,7 @@ func TestLocalIPCServerEndToEndAndZeroTokenLeakage(t *testing.T) {
 
 	caPath := writeCertPEM(t, agentTS)
 
-	tenID, _, _ := st.CreateTenant(store.TenantInput{Name: "IPC租户", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 2}, "platform")
+	tenID, _ := st.CreateTenant(store.TenantInput{Username: store.NewID("u"), Password: "password-123456", Name: "IPC租户", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 2}, "platform")
 	seedTok := makeFullJWT("ipc@example.com", "cg-ipc", "usr-ipc", now.Add(4*time.Hour).Unix())
 	accID, _, _, _ := st.UpsertAccount(store.AccountUpsertInput{
 		Label: "IPC测试号", Email: "ipc@example.com", ChatGPTAccountID: "cg-ipc", ChatGPTUserID: "usr-ipc", PlanType: "plus",
@@ -349,7 +349,7 @@ func TestLocalIPCUnifiedMultiAccountSwitching(t *testing.T) {
 	defer agentTS.Close()
 	caPath := writeCertPEM(t, agentTS)
 
-	tenID, _, _ := st.CreateTenant(store.TenantInput{Name: "多号租户", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 2}, "platform")
+	tenID, _ := st.CreateTenant(store.TenantInput{Username: store.NewID("u"), Password: "password-123456", Name: "多号租户", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 2}, "platform")
 	tokA := makeFullJWT("cloud-a@example.com", "cg-cloud-a", "usr-cloud-a", now.Add(4*time.Hour).Unix())
 	accA, _, _, _ := st.UpsertAccount(store.AccountUpsertInput{
 		Label: "云端A", Email: "cloud-a@example.com", ChatGPTAccountID: "cg-cloud-a", ChatGPTUserID: "usr-cloud-a", PlanType: "plus",
@@ -601,7 +601,7 @@ func TestLocalIPCPasswordLoginAndLogout(t *testing.T) {
 	defer mainTS.Close()
 	caPath := writeCertPEM(t, mainTS)
 
-	_, _, err = st.CreateTenant(store.TenantInput{
+	_, err = st.CreateTenant(store.TenantInput{
 		Name: "NevasTest", Username: "oliver", Password: "password-nevas-123",
 		MaxDevices: 1, MaxSharedGrants: 3, MaxLeases: 1,
 	}, "platform")
