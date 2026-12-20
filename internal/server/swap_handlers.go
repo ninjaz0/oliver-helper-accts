@@ -74,12 +74,23 @@ func (s *Server) syncTenantAccess(tenantID string) {
 	})
 }
 
-// afterLeaseReturn lets a waiting device of a single/managed tenant pick up its account.
-func (s *Server) afterLeaseReturn(deviceID string) {
+// reconcileManagedTenants asynchronously re-dispatches managed tenants whose
+// pool lapsed or gained capacity.
+func (s *Server) reconcileManagedTenants() {
 	s.revokeWG.Go(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		s.coord.AfterLeaseReturned(ctx, deviceID)
+		s.coord.ReconcileManagedTenants(ctx)
+	})
+}
+
+// afterLeaseReturn lets a waiting device of a single/managed tenant pick up its
+// new target account without immediately re-leasing the account it just returned.
+func (s *Server) afterLeaseReturn(deviceID, returnedAccountID string) {
+	s.revokeWG.Go(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		s.coord.AfterLeaseReturned(ctx, deviceID, returnedAccountID)
 	})
 }
 
@@ -221,7 +232,11 @@ func (s *Server) addAgentSwapState(resp map[string]any, dev store.Device) {
 	if t.AccessMode != store.AccessPoolManaged {
 		return
 	}
-	resp["canRequestSwap"] = t.CurrentAccountID != ""
+	hasValid := false
+	if t.CurrentAccountID != "" {
+		hasValid, _ = s.store.HasValidPoolForAccount(t.TenantID, t.CurrentAccountID)
+	}
+	resp["canRequestSwap"] = hasValid
 	if p, err := s.store.FindPendingSwapRequest(t.TenantID); err == nil && p != nil {
 		resp["pendingSwap"] = true
 	}

@@ -789,13 +789,15 @@ func parseTenantPools(in []tenantPoolBody) ([]store.TenantPoolInput, error) {
 }
 
 // applyPoolChange reclaims grants whose pool entitlement lapsed (Mode A wipe,
-// Mode B two-phase return) and syncs devices whose grant end time moved.
+// Mode B two-phase return), syncs devices whose grant end time moved, and
+// reconciles pool_managed tenants whose bound pool lapsed or gained capacity.
 func (s *Server) applyPoolChange(w http.ResponseWriter, devices []string) bool {
 	if err := s.coord.ExpireGrants(); err != nil {
 		writeStoreErr(w, err)
 		return false
 	}
 	s.coord.SyncGrantTerms(devices)
+	s.reconcileManagedTenants()
 	return true
 }
 
@@ -1059,6 +1061,15 @@ func (s *Server) handleGrantRelease(w http.ResponseWriter, r *http.Request, a au
 	}
 	if !decodeJSON(w, r, &body, 4096) {
 		return
+	}
+	if a.role == "tenant" {
+		if !s.tenantMayAssign(w, a) {
+			return
+		}
+		if body.Force {
+			writeErr(w, http.StatusForbidden, "仅平台管理员可强制收回租约")
+			return
+		}
 	}
 	status, g, err := s.store.ReleaseGrant(id, a.tenantID, body.Force, a.actor())
 	if err != nil {

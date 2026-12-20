@@ -82,9 +82,11 @@ func TestClassifyHTTP403AntiFalsePositive(t *testing.T) {
 	}{
 		{nil, `{"cloudflare_error":true,"code":1010,"error_name":"x"}`, "cf_1010", false},
 		{nil, `{"error_name":"browser_signature_banned"}`, "cf_1010", false},
+		{http.Header{"Cf-Ray": {"abc"}}, `{"code":1010}`, "cf_1010", false},
 		{html, `<html><body>error code: 1010</body></html>`, "cf_1010", false},
 		{html, `<html><body>Access denied</body></html>`, "html_403", false},
 		{nil, `<!DOCTYPE html><html></html>`, "html_403", false},
+		{nil, `{}`, "http_403_unstructured", false},
 		{nil, `{"error":{"code":"forbidden","message":"nope"}}`, "http_403", true},
 	} {
 		c := ClassifyHTTP(403, tc.header, []byte(tc.body), now)
@@ -104,11 +106,15 @@ func TestClassifyRateLimitResetSources(t *testing.T) {
 		t.Fatalf("primary header reset: %+v", c)
 	}
 	h = http.Header{}
-	h.Set("x-codex-primary-reset-after-seconds", "60")
+	h.Set("x-codex-primary-reset-after-seconds", "3600")
+	h.Set("x-codex-primary-used-percent", "100")
 	h.Set("x-codex-secondary-reset-after-seconds", "86400")
 	h.Set("x-codex-secondary-used-percent", "100")
 	if c := ClassifyHTTP(429, h, nil, now); c.ResetAt != now.Unix()+86400 {
-		t.Fatalf("secondary window exhausted must win: %+v", c)
+		t.Fatalf("both windows exhausted must pick max reset: %+v", c)
+	}
+	if c := ClassifyHTTP(500, nil, []byte(`{"error":{"code":"deactivated_workspace"}}`), now); c.Status != HealthProbeError || c.TeamLinked {
+		t.Fatalf("5xx must never team-link ban: %+v", c)
 	}
 	h = http.Header{"Retry-After": {"30"}}
 	body := fmt.Sprintf(`{"error":{"type":"usage_limit_reached","resets_at":%d}}`, now.Unix()+900)
@@ -187,6 +193,13 @@ func TestProbeCodexResponsesAndUsagePlan(t *testing.T) {
 		case "409":
 			w.WriteHeader(409)
 			fmt.Fprint(w, `{"detail":{"code":"sa_server_user_does_not_belong_to_workspace"}}`)
+		case "created_then_failed":
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "event: response.created\ndata: {\"type\":\"response.created\"}\n\n")
+			fmt.Fprint(w, "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"account_suspended\"}}}\n\n")
+		case "created_only_eof":
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "event: response.created\ndata: {\"type\":\"response.created\"}\n\n")
 		case "failed":
 			fmt.Fprint(w, "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"usage_limit_reached\",\"resets_in_seconds\":60}}}\n\n")
 		case "402":
@@ -216,6 +229,15 @@ func TestProbeCodexResponsesAndUsagePlan(t *testing.T) {
 	err = c.ProbeCodexResponses(t.Context(), "at-probe", "cg-1", "")
 	if cl := ClassifyError(err, now); cl.Status != HealthRateLimited || cl.Code != "usage_limit_reached" {
 		t.Fatalf("stream failure: %v %+v", err, cl)
+	}
+	mode = "created_then_failed"
+	err = c.ProbeCodexResponses(t.Context(), "at-probe", "cg-1", "")
+	if cl := ClassifyError(err, now); cl.Status != HealthBanned || cl.Code != "account_suspended" {
+		t.Fatalf("created then failed must be caught: %v %+v", err, cl)
+	}
+	mode = "created_only_eof"
+	if err = c.ProbeCodexResponses(t.Context(), "at-probe", "cg-1", ""); err == nil {
+		t.Fatal("created without output/completion must not pass as healthy")
 	}
 	mode = "402"
 	err = c.ProbeCodexResponses(t.Context(), "at-probe", "cg-1", "")

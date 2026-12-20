@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"slices"
 	"strings"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
@@ -20,15 +19,6 @@ const (
 )
 
 func (c *Coordinator) lockTenant(tenantID string) func() { return c.lockKey("tenant:" + tenantID) }
-
-// autoGrantMinutes uses the tenant expiry when set; expires_at == 0 means
-// long-lived, so grant 30 days and renew before they run out.
-func autoGrantMinutes(tenantExp, now int64) int {
-	if tenantExp > now {
-		return int(min(max((tenantExp-now)/60, 1), autoGrantMaxMinutes))
-	}
-	return autoGrantMaxMinutes
-}
 
 // EnsureTenantDeviceAutoGrant makes sure a device of a single/pool_managed
 // tenant holds (and has been pushed) the tenant's target account. pool_free
@@ -76,10 +66,16 @@ func (c *Coordinator) syncTenantDevicesLocked(ctx context.Context, tenantID, ext
 	}
 }
 
-// AfterLeaseReturned lets a waiting single/managed device pick up its account.
-func (c *Coordinator) AfterLeaseReturned(ctx context.Context, deviceID string) {
+// AfterLeaseReturned lets a waiting single/managed device pick up its NEW
+// target account after a swap or single-account switch. A voluntary return of
+// the still-current account is NOT immediately re-leased.
+func (c *Coordinator) AfterLeaseReturned(ctx context.Context, deviceID, returnedAccountID string) {
 	t, err := c.store.GetTenantAccessForDevice(deviceID)
 	if err != nil || t.AccessMode == store.AccessPoolFree {
+		return
+	}
+	target := t.TargetAccountID()
+	if target == "" || (returnedAccountID != "" && target == returnedAccountID) {
 		return
 	}
 	c.SyncTenantDevices(ctx, t.TenantID)
@@ -146,7 +142,6 @@ func (c *Coordinator) ensureDeviceLocked(ctx context.Context, tenantID, deviceID
 	if err != nil {
 		return false, err
 	}
-	minutes := autoGrantMinutes(t.ExpiresAt, now)
 
 	var onTarget *store.TenantDeviceGrant
 	hasActive := false
@@ -175,10 +170,17 @@ func (c *Coordinator) ensureDeviceLocked(ctx context.Context, tenantID, deviceID
 			}
 			continue
 		}
-		if onTarget == nil && acc.DispatchMode == store.GrantShare && (g.Status == store.GrantStatusActive || !hasActive) {
+		canRotate := (t.AccessMode == store.AccessSingle && !g.ViaPool) ||
+			(t.AccessMode == store.AccessPoolManaged && g.ViaPool && g.FollowPoolExpiry)
+		if onTarget == nil && canRotate && acc.DispatchMode == store.GrantShare &&
+			(acc.ATExpiresAt == 0 || acc.ATExpiresAt > now) &&
+			(g.Status == store.GrantStatusActive || !hasActive) {
 			ng, _, err := c.store.RotateShareGrant(g.GrantID, target, "", autoActor)
 			if err == nil {
-				onTarget = &store.TenantDeviceGrant{GrantID: ng.ID, AccountID: target, Kind: ng.Kind, Status: ng.Status, EndsAt: ng.EndsAt}
+				onTarget = &store.TenantDeviceGrant{
+					GrantID: ng.ID, AccountID: target, Kind: ng.Kind, Status: ng.Status,
+					EndsAt: ng.EndsAt, ViaPool: ng.ViaPool, FollowPoolExpiry: ng.FollowPoolExpiry,
+				}
 				pushed = c.pushAfterChange(deviceID, ng) || pushed
 				continue
 			}
@@ -190,8 +192,16 @@ func (c *Coordinator) ensureDeviceLocked(ctx context.Context, tenantID, deviceID
 		}
 	}
 	if onTarget != nil {
+		if t.AccessMode == store.AccessPoolManaged && onTarget.Kind == store.GrantShare && (!onTarget.ViaPool || !onTarget.FollowPoolExpiry) {
+			if bg, err := c.store.BindGrantToPoolExpiry(onTarget.GrantID); err == nil {
+				onTarget.ViaPool, onTarget.FollowPoolExpiry, onTarget.EndsAt = true, true, bg.EndsAt
+				if onTarget.Status == store.GrantStatusActive {
+					pushed = c.PushCurrentStateToDevice(deviceID) || pushed
+				}
+			}
+		}
 		if onTarget.Kind == store.GrantShare && !onTarget.FollowPoolExpiry && onTarget.EndsAt > 0 && onTarget.EndsAt-now < autoGrantRenewWithin {
-			if end := now + int64(minutes)*60; end > onTarget.EndsAt {
+			if end := now + int64(autoGrantMaxMinutes)*60; end > onTarget.EndsAt {
 				if err := c.store.ExtendShareGrant(onTarget.GrantID, end); err == nil && onTarget.Status == store.GrantStatusActive {
 					pushed = c.PushCurrentStateToDevice(deviceID) || pushed
 				}
@@ -207,7 +217,7 @@ func (c *Coordinator) ensureDeviceLocked(ctx context.Context, tenantID, deviceID
 	if waitingReturn {
 		return pushed, nil // issue once the lease return completes
 	}
-	term := store.GrantTerm{Minutes: minutes}
+	term := store.GrantTerm{Minutes: autoGrantMaxMinutes, ForceDirect: true}
 	if t.AccessMode == store.AccessPoolManaged {
 		term = store.GrantTerm{FollowPoolExpiry: true}
 	}
@@ -215,6 +225,11 @@ func (c *Coordinator) ensureDeviceLocked(ctx context.Context, tenantID, deviceID
 	case store.GrantShare:
 		if acc.RefreshOwner != store.RefreshOwnerServer || (acc.Mode != store.ModeIdle && acc.Mode != store.ModeShared) {
 			return pushed, nil
+		}
+		if acc.ATExpiresAt > 0 && acc.ATExpiresAt <= now && acc.HasRefreshToken {
+			if _, _, err := c.RefreshAccount(ctx, target, "自动分发前刷新过期令牌"); err != nil {
+				return pushed, nil
+			}
 		}
 		_, _, ok, err := c.IssueGrantTerm(ctx, target, deviceID, store.GrantShare, "", term, autoActor)
 		return pushed || ok, err
@@ -263,13 +278,9 @@ type SwapOutcome struct {
 // ErrSwapUnsupported is returned for tenants outside the pool_managed mode.
 var ErrSwapUnsupported = fmt.Errorf("%w: 当前使用模式不支持申请换号", store.ErrForbidden)
 
-func autoSwapAllowed(t store.TenantAccess, status string, count int) (trigger, limitOK bool) {
-	return t.TriggerAllowed(status), t.SwapDailyLimit == 0 || count < t.SwapDailyLimit
-}
-
 // RequestSwap handles a user-initiated swap: probe the current account (L2,
-// then L3 when L2 looks healthy), swap automatically when policy allows,
-// otherwise file a pending request for the administrator.
+// then L3 when L2 looks healthy) outside the tenant lock so login/reconnect
+// stays responsive, then atomically auto-swap or file a pending request.
 func (c *Coordinator) RequestSwap(ctx context.Context, tenantID, deviceID, source, reason string) (SwapOutcome, error) {
 	t, err := c.store.GetTenantAccess(tenantID)
 	if err != nil {
@@ -278,12 +289,8 @@ func (c *Coordinator) RequestSwap(ctx context.Context, tenantID, deviceID, sourc
 	if t.AccessMode != store.AccessPoolManaged {
 		return SwapOutcome{}, ErrSwapUnsupported
 	}
-	defer c.lockTenant(tenantID)()
-	if t, err = c.store.GetTenantAccess(tenantID); err != nil {
-		return SwapOutcome{}, err
-	}
 	if !t.Active(c.store.Now().Unix()) {
-		return SwapOutcome{}, fmt.Errorf("%w: 租户已暂停或已到期", store.ErrForbidden)
+		return SwapOutcome{}, fmt.Errorf("%w: 租户已暂停", store.ErrForbidden)
 	}
 	if p, err := c.store.FindPendingSwapRequest(tenantID); err != nil {
 		return SwapOutcome{}, err
@@ -293,116 +300,119 @@ func (c *Coordinator) RequestSwap(ctx context.Context, tenantID, deviceID, sourc
 	current := t.CurrentAccountID
 	if current == "" {
 		if deviceID != "" {
+			unlock := c.lockTenant(tenantID)
 			_, _ = c.ensureDeviceLocked(ctx, tenantID, deviceID)
+			unlock()
 		}
 		return SwapOutcome{}, fmt.Errorf("%w: 当前未分配账号", store.ErrConflict)
 	}
+	if ok, err := c.store.HasValidPoolForAccount(tenantID, current); err != nil {
+		return SwapOutcome{}, err
+	} else if !ok {
+		unlock := c.lockTenant(tenantID)
+		_ = c.store.SetTenantCurrentAccount(tenantID, current, "", autoActor)
+		c.syncTenantDevicesLocked(ctx, tenantID, deviceID)
+		c.notifyTenantDevices(tenantID)
+		unlock()
+		return SwapOutcome{}, fmt.Errorf("%w: 当前账号所属号池已过期或无可用权限，请刷新后重试", store.ErrConflict)
+	}
 
+	// Run L2/L3 network probes outside lockTenant so device logins/streams never stall.
 	probe, perr := c.probeAccount(ctx, current, true)
 	if perr != nil && probe.AccountID == "" {
 		probe = ProbeResult{AccountID: current, Level: oauth.ProbeL2Usage, Status: oauth.HealthProbeError, Code: "probe_failed", Reason: "体检失败"}
 	}
+
+	defer c.lockTenant(tenantID)()
+	if t, err = c.store.GetTenantAccess(tenantID); err != nil {
+		return SwapOutcome{}, err
+	}
+	if t.AccessMode != store.AccessPoolManaged {
+		return SwapOutcome{}, ErrSwapUnsupported
+	}
+	if !t.Active(c.store.Now().Unix()) {
+		return SwapOutcome{}, fmt.Errorf("%w: 租户已暂停", store.ErrForbidden)
+	}
+	if p, err := c.store.FindPendingSwapRequest(tenantID); err != nil {
+		return SwapOutcome{}, err
+	} else if p != nil {
+		return SwapOutcome{Status: store.SwapPending, Duplicate: true, RequestID: p.ID, Message: "换号申请审批中"}, nil
+	}
+	if t.CurrentAccountID != current {
+		return SwapOutcome{}, fmt.Errorf("%w: 当前账号已变更，请刷新后重试", store.ErrConflict)
+	}
+	if ok, err := c.store.HasValidPoolForAccount(tenantID, current); err != nil {
+		return SwapOutcome{}, err
+	} else if !ok {
+		_ = c.store.SetTenantCurrentAccount(tenantID, current, "", autoActor)
+		c.syncTenantDevicesLocked(ctx, tenantID, deviceID)
+		c.notifyTenantDevices(tenantID)
+		return SwapOutcome{}, fmt.Errorf("%w: 当前账号所属号池已过期或无可用权限，请刷新后重试", store.ErrConflict)
+	}
+
 	req := store.SwapRequest{
 		TenantID: tenantID, DeviceID: deviceID, OldAccountID: current, Reason: reason, TriggerSource: source,
 		ProbeLevel: probe.Level, ProbeHealthStatus: probe.Status, ProbeHealthCode: probe.Code, ProbeDetail: probe.Detail(),
 	}
-	count, err := c.store.CountAutoSwaps(tenantID)
-	if err != nil {
-		return SwapOutcome{}, err
-	}
-	trigger, limitOK := autoSwapAllowed(t, probe.Status, count)
 	out := SwapOutcome{Probe: &probe}
-	if t.SwapPolicy == store.SwapPolicyAuto && trigger {
-		if !limitOK {
+	if t.SwapPolicy == store.SwapPolicyAuto && t.TriggerAllowed(probe.Status) {
+		req.ReviewedBy = autoActor
+		saved, label, err := c.store.CommitAutoSwapTx(req, current, "", t.SwapDailyLimit)
+		if err == nil {
+			c.syncTenantDevicesLocked(ctx, tenantID, deviceID)
+			c.notifyTenantDevices(tenantID)
+			out.RequestID, out.Status = saved.ID, saved.Status
+			out.AutoSwapped, out.NewAccountID, out.NewAccountLabel = true, saved.NewAccountID, label
+			out.Message = "已自动换号"
+			return out, nil
+		}
+		req.ReviewedBy = ""
+		switch {
+		case errors.Is(err, store.ErrSwapDailyLimit):
 			req.ProbeDetail += "；已达每日自动换号上限"
-		} else if newID, err := c.store.PickManagedAccount(tenantID, current); err != nil {
+		case errors.Is(err, store.ErrConflict):
+			if p, _ := c.store.FindPendingSwapRequest(tenantID); p != nil {
+				return SwapOutcome{Status: store.SwapPending, Duplicate: true, RequestID: p.ID, Message: "换号申请审批中"}, nil
+			}
 			req.ProbeDetail += "；池内暂无可用备选账号"
-		} else if err := c.switchManagedLocked(ctx, tenantID, current, newID, deviceID, autoActor); err != nil {
+		default:
 			req.ProbeDetail += "；自动换号失败"
 			log.Printf("auto swap %s: %s", tenantID, oauth.SanitizeError(err))
-		} else {
-			req.Status, req.NewAccountID, req.ReviewedBy = store.SwapAutoApproved, newID, autoActor
 		}
 	}
 	saved, err := c.store.CreateSwapRequest(req)
 	if err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			if p, _ := c.store.FindPendingSwapRequest(tenantID); p != nil {
+				return SwapOutcome{Status: store.SwapPending, Duplicate: true, RequestID: p.ID, Message: "换号申请审批中"}, nil
+			}
+		}
 		return SwapOutcome{}, err
 	}
 	out.RequestID, out.Status = saved.ID, saved.Status
 	c.notifyTenantDevices(tenantID)
-	if saved.Status == store.SwapAutoApproved {
-		out.AutoSwapped, out.NewAccountID = true, saved.NewAccountID
-		if acc, err := c.store.GetAccount(saved.NewAccountID); err == nil {
-			out.NewAccountLabel = acc.Label
-		}
-		out.Message = "已自动换号"
-	} else {
-		out.Message = "已提交换号申请，等待管理员审批"
-	}
+	out.Message = "已提交换号申请，等待管理员审批"
 	return out, nil
 }
 
-// switchManagedLocked moves a managed tenant to next and re-dispatches every
-// affected device. Requires the tenant lock.
-func (c *Coordinator) switchManagedLocked(ctx context.Context, tenantID, old, next, extraDevice, actor string) error {
-	acc, err := c.store.GetAccount(next)
-	if err != nil {
-		return err
-	}
-	if acc.RefreshOwner != store.RefreshOwnerServer || (acc.Mode != store.ModeIdle && acc.Mode != store.ModeShared) ||
-		(acc.DispatchMode == store.GrantLease && acc.Mode != store.ModeIdle) {
-		return fmt.Errorf("%w: 目标账号当前不可分配", store.ErrConflict)
-	}
-	if err := c.store.SetTenantCurrentAccount(tenantID, old, next, actor); err != nil {
-		return err
-	}
-	c.syncTenantDevicesLocked(ctx, tenantID, extraDevice)
-	return nil
-}
-
-// ApproveSwap performs an administrator-approved swap. An empty target picks
-// the healthiest account from the tenant's pools.
+// ApproveSwap performs an administrator-approved swap atomically. An empty
+// target picks the healthiest dispatchable account from the tenant's pools.
 func (c *Coordinator) ApproveSwap(ctx context.Context, requestID, target, note, actor string) (SwapOutcome, error) {
 	r, err := c.store.GetSwapRequest(requestID)
 	if err != nil {
 		return SwapOutcome{}, err
 	}
-	if r.Status != store.SwapPending {
-		return SwapOutcome{}, fmt.Errorf("%w: 申请不存在或已处理", store.ErrConflict)
-	}
 	defer c.lockTenant(r.TenantID)()
-	t, err := c.store.GetTenantAccess(r.TenantID)
+	approved, label, err := c.store.CommitApprovedSwapTx(requestID, strings.TrimSpace(target), note, actor)
 	if err != nil {
 		return SwapOutcome{}, err
 	}
-	if t.AccessMode != store.AccessPoolManaged {
-		return SwapOutcome{}, fmt.Errorf("%w: 租户已不是托管号池模式", store.ErrConflict)
-	}
-	current := t.CurrentAccountID
-	target = strings.TrimSpace(target)
-	if target == "" {
-		exclude := []string{r.OldAccountID}
-		if current != "" && !slices.Contains(exclude, current) {
-			exclude = append(exclude, current)
-		}
-		if target, err = c.store.PickManagedAccount(r.TenantID, exclude...); err != nil {
-			return SwapOutcome{}, err
-		}
-	} else if target == current {
-		return SwapOutcome{}, fmt.Errorf("%w: 目标账号与当前账号相同", store.ErrInvalid)
-	}
-	if err := c.switchManagedLocked(ctx, r.TenantID, current, target, r.DeviceID, actor); err != nil {
-		return SwapOutcome{}, err
-	}
-	if err := c.store.ResolveSwapRequest(requestID, store.SwapApproved, target, note, actor); err != nil {
-		return SwapOutcome{}, err
-	}
-	c.notifyTenantDevices(r.TenantID)
-	out := SwapOutcome{Status: store.SwapApproved, RequestID: requestID, NewAccountID: target, Message: "已批准换号"}
-	if acc, err := c.store.GetAccount(target); err == nil {
-		out.NewAccountLabel = acc.Label
-	}
-	return out, nil
+	c.syncTenantDevicesLocked(ctx, approved.TenantID, approved.DeviceID)
+	c.notifyTenantDevices(approved.TenantID)
+	return SwapOutcome{
+		Status: store.SwapApproved, RequestID: requestID,
+		NewAccountID: approved.NewAccountID, NewAccountLabel: label, Message: "已批准换号",
+	}, nil
 }
 
 // RejectSwap closes a pending request without changing the account.
@@ -411,6 +421,7 @@ func (c *Coordinator) RejectSwap(requestID, note, actor string) error {
 	if err != nil {
 		return err
 	}
+	defer c.lockTenant(r.TenantID)()
 	if err := c.store.ResolveSwapRequest(requestID, store.SwapRejected, "", note, actor); err != nil {
 		return err
 	}
@@ -449,36 +460,65 @@ func (c *Coordinator) RunSilentSwapPass(ctx context.Context) {
 		if busy, err := c.store.RecentSwapDecision(t.TenantID, t.CurrentAccountID); err != nil || busy {
 			continue
 		}
-		c.silentSwapTenant(ctx, t.TenantID, t.CurrentAccountID, states[i])
+		c.silentSwapTenant(ctx, t.TenantID, t.CurrentAccountID)
 	}
 }
 
-func (c *Coordinator) silentSwapTenant(ctx context.Context, tenantID, old, state string) {
+func (c *Coordinator) silentSwapTenant(ctx context.Context, tenantID, old string) {
 	defer c.lockTenant(tenantID)()
 	t, err := c.store.GetTenantAccess(tenantID)
-	if err != nil || t.CurrentAccountID != old || t.AccessMode != store.AccessPoolManaged || !t.SwapSilentAuto {
+	if err != nil || !t.Active(c.store.Now().Unix()) || t.CurrentAccountID != old || t.AccessMode != store.AccessPoolManaged || !t.SwapSilentAuto {
 		return
 	}
-	h, _ := c.store.GetAccountHealth(old)
+	if ok, err := c.store.HasValidPoolForAccount(tenantID, old); err != nil || !ok {
+		return
+	}
+	if busy, err := c.store.RecentSwapDecision(tenantID, old); err != nil || busy {
+		return
+	}
+	// Re-read live account and health status inside the tenant lock so a recent
+	// administrator re-login or recovery never gets swapped out on stale data.
+	acc, err := c.store.GetAccount(old)
+	if err != nil {
+		return
+	}
+	h, err := c.store.GetAccountHealth(old)
+	if err != nil {
+		return
+	}
+	state := h.Status
+	if (state == store.HealthHealthy || state == store.HealthProbeError) &&
+		(acc.Mode == store.ModeNeedsRelogin || acc.Mode == store.ModeLeaseLost) {
+		state = store.HealthAuthInvalid
+	}
+	if !t.TriggerAllowed(state) {
+		return
+	}
 	req := store.SwapRequest{
 		TenantID: tenantID, OldAccountID: old, TriggerSource: store.SwapSourceSilent, Reason: "后台体检发现异常",
 		ProbeLevel: h.ProbeLevel, ProbeHealthStatus: state, ProbeHealthCode: h.Code,
 		ProbeDetail: ProbeResult{Level: h.ProbeLevel, Status: state, Code: h.Code, Reason: h.Reason}.Detail(),
+		ReviewedBy:  autoActor,
 	}
-	count, err := c.store.CountAutoSwaps(tenantID)
-	if err != nil {
+	if _, _, err := c.store.CommitAutoSwapTx(req, old, "", t.SwapDailyLimit); err == nil {
+		c.syncTenantDevicesLocked(ctx, tenantID, "")
+		c.notifyTenantDevices(tenantID)
 		return
-	}
-	if _, limitOK := autoSwapAllowed(t, state, count); !limitOK {
-		req.ProbeDetail += "；已达每日自动换号上限"
-	} else if next, err := c.store.PickManagedAccount(tenantID, old); err != nil {
-		req.ProbeDetail += "；池内暂无可用备选账号"
-	} else if err := c.switchManagedLocked(ctx, tenantID, old, next, "", autoActor); err != nil {
-		req.ProbeDetail += "；自动换号失败"
 	} else {
-		req.Status, req.NewAccountID, req.ReviewedBy = store.SwapAutoApproved, next, autoActor
+		req.ReviewedBy = ""
+		switch {
+		case errors.Is(err, store.ErrSwapDailyLimit):
+			req.ProbeDetail += "；已达每日自动换号上限"
+		case errors.Is(err, store.ErrConflict):
+			if p, _ := c.store.FindPendingSwapRequest(tenantID); p != nil {
+				return
+			}
+			req.ProbeDetail += "；池内暂无可用备选账号"
+		default:
+			req.ProbeDetail += "；自动换号失败"
+		}
 	}
-	if _, err := c.store.CreateSwapRequest(req); err != nil {
+	if _, err := c.store.CreateSwapRequest(req); err != nil && !errors.Is(err, store.ErrConflict) {
 		log.Printf("silent swap record %s: %s", tenantID, oauth.SanitizeError(err))
 	}
 	c.notifyTenantDevices(tenantID)

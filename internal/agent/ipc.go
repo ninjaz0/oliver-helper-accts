@@ -555,6 +555,7 @@ func (s *LocalIPCServer) handleDaemonEvent(ev DaemonEvent) {
 	case "revoked":
 		s.connectionState = "revoked"
 		s.cloudGrants = []store.DeviceGrantView{}
+		s.swapState = RemoteSwapState{}
 		s.lastError = ev.Detail
 		s.appendLogLocked("revoked", ev.Detail)
 	case "personal_switch":
@@ -945,6 +946,7 @@ func (s *LocalIPCServer) dispatch(ctx context.Context, method string, raw json.R
 			s.cfg.PortalURL = srvURL + "/portal/"
 		}
 		s.cloudGrants = []store.DeviceGrantView{}
+		s.swapState = RemoteSwapState{}
 		_ = s.saveConfigLocked()
 		s.appendLogLocked("login", fmt.Sprintf("已登录 (%s)", username))
 		s.mu.Unlock()
@@ -1033,6 +1035,7 @@ func (s *LocalIPCServer) dispatch(ctx context.Context, method string, raw json.R
 			s.cfg.PortalURL = strings.TrimSpace(p.PortalURL)
 		}
 		s.cloudGrants = []store.DeviceGrantView{}
+		s.swapState = RemoteSwapState{}
 		_ = s.saveConfigLocked()
 		s.appendLogLocked("enroll", fmt.Sprintf("设备已绑定 (%s)", tenantName))
 		s.mu.Unlock()
@@ -1578,6 +1581,7 @@ func (s *LocalIPCServer) handleLogoutOrResetLocked(ctx context.Context, isLogout
 	s.cfg.TenantName = ""
 	s.cfg.Username = ""
 	s.cloudGrants = []store.DeviceGrantView{}
+	s.swapState = RemoteSwapState{}
 	s.connectionState = "unenrolled"
 	s.lastError = ""
 	if err := s.saveConfigLocked(); err != nil {

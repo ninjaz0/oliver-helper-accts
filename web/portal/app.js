@@ -674,7 +674,7 @@ function openGrantModal(preselectAccountId = '') {
                 ? '<option value="">请重新选择</option>' : ''}
               ${eligible.length === 0
                 ? '<option value="">无可用账号</option>'
-                : eligible.map((a) => `<option value="${esc(a.id)}" ${a.id === accountId ? 'selected' : ''}>${esc(a.label)}${kind === 'share' ? ` (${a.activeUsers} 人使用)` : ''}</option>`).join('')}
+                : eligible.map((a) => `<option value="${esc(a.id)}" ${a.id === accountId ? 'selected' : ''}>${esc(a.label)}${kind === 'share' && a.showActiveUsers ? ` (${a.activeUsers} 人使用)` : ''}</option>`).join('')}
             </select>
           </div>
           <div class="field">

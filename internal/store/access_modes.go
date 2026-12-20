@@ -35,12 +35,10 @@ type TenantModeConfig struct {
 }
 
 // TenantAccess is the access-mode view of a tenant used by dispatch logic.
-// ExpiresAt == 0 always means "no expiry".
 type TenantAccess struct {
 	TenantID         string
 	Name             string
 	Status           string
-	ExpiresAt        int64
 	AccessMode       string
 	SingleAccountID  string
 	CurrentAccountID string
@@ -50,9 +48,9 @@ type TenantAccess struct {
 	SwapDailyLimit   int
 }
 
-// Active reports whether the tenant can currently receive grants.
-func (t TenantAccess) Active(now int64) bool {
-	return t.Status == "active" && (t.ExpiresAt == 0 || t.ExpiresAt > now)
+// Active reports whether the tenant is currently active.
+func (t TenantAccess) Active(_ int64) bool {
+	return t.Status == "active"
 }
 
 // TargetAccountID is the account a single/managed tenant's devices must use.
@@ -91,14 +89,14 @@ func splitTriggers(raw string) []string {
 	return NormalizeSwapTriggers(strings.Split(raw, ","))
 }
 
-const tenantAccessCols = `id, name, status, expires_at, access_mode, single_account_id, current_account_id,
+const tenantAccessCols = `id, name, status, access_mode, single_account_id, current_account_id,
 	swap_policy, swap_auto_triggers, swap_silent_auto, swap_daily_limit`
 
 func scanTenantAccess(row interface{ Scan(...any) error }) (TenantAccess, error) {
 	var t TenantAccess
 	var triggers string
 	var silent int
-	err := row.Scan(&t.TenantID, &t.Name, &t.Status, &t.ExpiresAt, &t.AccessMode, &t.SingleAccountID, &t.CurrentAccountID,
+	err := row.Scan(&t.TenantID, &t.Name, &t.Status, &t.AccessMode, &t.SingleAccountID, &t.CurrentAccountID,
 		&t.SwapPolicy, &triggers, &silent, &t.SwapDailyLimit)
 	if errors.Is(err, sql.ErrNoRows) {
 		return t, ErrNotFound
@@ -138,16 +136,18 @@ func (s *Store) ListManagedTenantsForAccount(accountID string) ([]TenantAccess, 
 }
 
 // ListSilentSwapTenants lists pool_managed tenants with silent auto swap whose
-// current account is in a severe health state or needs an administrator.
+// current account is still covered by a valid pool and is in a severe health state.
 func (s *Store) ListSilentSwapTenants() ([]TenantAccess, []string, error) {
 	now := s.now().Unix()
-	rows, err := s.db.Query(`SELECT t.id, t.name, t.status, t.expires_at, t.access_mode, t.single_account_id, t.current_account_id,
+	rows, err := s.db.Query(`SELECT t.id, t.name, t.status, t.access_mode, t.single_account_id, t.current_account_id,
 		t.swap_policy, t.swap_auto_triggers, t.swap_silent_auto, t.swap_daily_limit,
 		CASE WHEN a.health_status='healthy' OR a.health_status='probe_error' THEN
 			CASE WHEN a.mode IN ('needs_relogin','lease_lost') THEN 'auth_invalid' ELSE a.health_status END
 		ELSE a.health_status END
 		FROM tenants t JOIN accounts a ON a.id=t.current_account_id
-		WHERE t.access_mode='pool_managed' AND t.swap_silent_auto=1 AND t.status='active' AND (t.expires_at=0 OR t.expires_at>?)
+		WHERE t.access_mode='pool_managed' AND t.swap_silent_auto=1 AND t.status='active'
+		  AND EXISTS(SELECT 1 FROM tenant_pools tp JOIN pool_accounts pa ON pa.pool_id=tp.pool_id
+		    WHERE tp.tenant_id=t.id AND pa.account_id=t.current_account_id AND (tp.expires_at=0 OR tp.expires_at>?))
 		  AND (a.mode IN ('needs_relogin','lease_lost') OR `+unhealthySQL+`)`, now, now)
 	if err != nil {
 		return nil, nil, err
@@ -159,7 +159,7 @@ func (s *Store) ListSilentSwapTenants() ([]TenantAccess, []string, error) {
 		var t TenantAccess
 		var triggers, state string
 		var silent int
-		if err := rows.Scan(&t.TenantID, &t.Name, &t.Status, &t.ExpiresAt, &t.AccessMode, &t.SingleAccountID, &t.CurrentAccountID,
+		if err := rows.Scan(&t.TenantID, &t.Name, &t.Status, &t.AccessMode, &t.SingleAccountID, &t.CurrentAccountID,
 			&t.SwapPolicy, &triggers, &silent, &t.SwapDailyLimit, &state); err != nil {
 			return nil, nil, err
 		}
@@ -209,6 +209,10 @@ func applyTenantModeTx(tx *sql.Tx, tenantID string, cfg *TenantModeConfig, now i
 		if !exists {
 			return fmt.Errorf("%w: 指定的账号不存在", ErrInvalid)
 		}
+		// Single-account mode is standalone; never leave stale pool bindings attached.
+		if _, err := tx.Exec(`DELETE FROM tenant_pools WHERE tenant_id = ?`, tenantID); err != nil {
+			return err
+		}
 	}
 	// A managed tenant keeps its current account only while it stays in an unexpired assigned pool.
 	_, err := tx.Exec(`UPDATE tenants SET access_mode=?, single_account_id=?, swap_policy=?, swap_auto_triggers=?, swap_silent_auto=?, swap_daily_limit=?,
@@ -218,6 +222,121 @@ func applyTenantModeTx(tx *sql.Tx, tenantID string, cfg *TenantModeConfig, now i
 			  AND (tp.expires_at=0 OR tp.expires_at>?)) THEN current_account_id ELSE '' END
 		WHERE id=?`, mode, single, policy, triggers, boolToInt(cfg.SwapSilentAuto), cfg.SwapDailyLimit, mode, now, tenantID)
 	return err
+}
+
+// retireDisallowedSingleGrantsTx converts open standalone grants on oldSingle
+// after a single-mode tenant switches to a pool-based mode. If the new pools do
+// not cover oldSingle, ends_at is set to now so ExpireGrants reclaims them via
+// protocol (Mode A wipe, Mode B two-phase return); if covered, via_pool becomes
+// 1 so reconcilePoolGrantsTx aligns them with the pool expiry.
+func (s *Store) retireDisallowedSingleGrantsTx(tx *sql.Tx, tenantID, oldSingle string, now int64) error {
+	if oldSingle == "" {
+		return nil
+	}
+	covered, _, err := effectivePoolExpiryTx(tx, tenantID, oldSingle, now)
+	if err != nil {
+		return err
+	}
+	if covered {
+		_, err = tx.Exec(`UPDATE grants SET via_pool=1 WHERE tenant_id=? AND account_id=? AND via_pool=0 AND status IN ('active','standby')`,
+			tenantID, oldSingle)
+		return err
+	}
+	_, err = tx.Exec(`UPDATE grants SET via_pool=1, ends_at=? WHERE tenant_id=? AND account_id=? AND via_pool=0 AND status IN ('active','standby')`,
+		now, tenantID, oldSingle)
+	return err
+}
+
+// ClearStaleManagedTargets clears current_account_id for any pool_managed tenant
+// whose bound account is no longer covered by an unexpired pool, and returns those tenant IDs
+// plus any active pool_managed tenants with empty current_account_id that have active devices and a valid pool.
+func (s *Store) ClearStaleManagedTargets(tenantID string) ([]string, error) {
+	now := s.now().Unix()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`UPDATE tenants SET current_account_id=''
+		WHERE access_mode='pool_managed' AND current_account_id<>''
+		  AND (?='' OR id=?)
+		  AND NOT EXISTS(
+		    SELECT 1 FROM tenant_pools tp JOIN pool_accounts pa ON pa.pool_id=tp.pool_id
+		    WHERE tp.tenant_id=tenants.id AND pa.account_id=tenants.current_account_id
+		      AND (tp.expires_at=0 OR tp.expires_at>?))
+		RETURNING id`, tenantID, tenantID, now)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var affected []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if !seen[id] {
+			seen[id] = true
+			affected = append(affected, id)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return affected, tx.Commit()
+}
+
+// ListManagedTenantsNeedingDispatch lists active pool_managed tenants with an
+// empty current_account_id that have at least one active device and one valid pool.
+func (s *Store) ListManagedTenantsNeedingDispatch() ([]string, error) {
+	now := s.now().Unix()
+	return s.queryIDs(`SELECT t.id FROM tenants t
+		WHERE t.status='active' AND t.access_mode='pool_managed' AND t.current_account_id=''
+		  AND EXISTS(SELECT 1 FROM devices d WHERE d.tenant_id=t.id AND d.status='active')
+		  AND EXISTS(SELECT 1 FROM tenant_pools tp WHERE tp.tenant_id=t.id AND (tp.expires_at=0 OR tp.expires_at>?))`, now)
+}
+
+// BindGrantToPoolExpiry converts an open Mode A grant of a pool_managed tenant
+// to follow its covering pool expiry (via_pool=1, follow_pool_expiry=1).
+func (s *Store) BindGrantToPoolExpiry(grantID string) (Grant, error) {
+	now := s.now().Unix()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Grant{}, err
+	}
+	defer tx.Rollback()
+	var g Grant
+	var via, follow int
+	err = tx.QueryRow(`SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, via_pool, follow_pool_expiry
+		FROM grants WHERE id=? AND status IN ('active','standby')`, grantID).
+		Scan(&g.ID, &g.TenantID, &g.AccountID, &g.DeviceID, &g.Kind, &g.Status, &g.StartsAt, &g.EndsAt, &via, &follow)
+	if errors.Is(err, sql.ErrNoRows) {
+		return g, ErrNotFound
+	}
+	if err != nil {
+		return g, err
+	}
+	has, effExp, err := effectivePoolExpiryTx(tx, g.TenantID, g.AccountID, now)
+	if err != nil {
+		return g, err
+	}
+	if !has {
+		return g, fmt.Errorf("%w: 该账号不在租户的有效号池中", ErrConflict)
+	}
+	if via == 1 && follow == 1 && g.EndsAt == effExp {
+		g.ViaPool, g.FollowPoolExpiry = true, true
+		return g, tx.Commit()
+	}
+	if _, err := tx.Exec(`UPDATE grants SET via_pool=1, follow_pool_expiry=1, ends_at=? WHERE id=?`, effExp, g.ID); err != nil {
+		return g, err
+	}
+	if err := tx.QueryRow(`UPDATE devices SET grant_seq = grant_seq + 1 WHERE id=? RETURNING grant_seq`, g.DeviceID).Scan(&g.DeviceSeq); err != nil {
+		return g, err
+	}
+	g.EndsAt, g.ViaPool, g.FollowPoolExpiry = effExp, true, true
+	return g, tx.Commit()
 }
 
 // HasValidPoolForAccount reports whether an unexpired pool of tenantID currently covers accountID.
@@ -263,8 +382,15 @@ func (s *Store) SetTenantCurrentAccount(tenantID, expected, next, actor string) 
 // tenant's pools: healthy before diagnostic states, then the fewest open
 // grants, then the most 5h quota left. Leased or busy B accounts are skipped.
 func (s *Store) PickManagedAccount(tenantID string, exclude ...string) (string, error) {
-	now := s.now().Unix()
-	rows, err := s.db.Query(`SELECT DISTINCT a.id, a.dispatch_mode, a.health_status, a.quota_json,
+	return pickManagedAccountQ(s.db, tenantID, s.now().Unix(), exclude...)
+}
+
+type queryExecutor interface {
+	Query(string, ...any) (*sql.Rows, error)
+}
+
+func pickManagedAccountQ(q queryExecutor, tenantID string, now int64, exclude ...string) (string, error) {
+	rows, err := q.Query(`SELECT DISTINCT a.id, a.dispatch_mode, a.health_status, a.quota_json,
 		(SELECT count(*) FROM grants g WHERE g.account_id=a.id AND g.status IN ('active','standby','returning')) AS cur
 		FROM accounts a
 		JOIN pool_accounts pa ON pa.account_id=a.id
@@ -272,7 +398,11 @@ func (s *Store) PickManagedAccount(tenantID string, exclude ...string) (string, 
 		WHERE tp.tenant_id=? AND (tp.expires_at=0 OR tp.expires_at>?)
 		  AND a.refresh_owner='server' AND a.mode IN ('idle','shared')
 		  AND (a.at_expires_at=0 OR a.at_expires_at>? OR a.has_refresh_token=1)
-		  AND NOT `+unhealthySQL, tenantID, now, now, now)
+		  AND NOT `+unhealthySQL+`
+		  AND NOT (a.dispatch_mode='lease' AND EXISTS(
+		    SELECT 1 FROM tenants t2 WHERE t2.id<>? AND t2.status='active'
+		      AND ((t2.access_mode='pool_managed' AND t2.current_account_id=a.id)
+		        OR (t2.access_mode='single' AND t2.single_account_id=a.id))))`, tenantID, now, now, now, tenantID)
 	if err != nil {
 		return "", err
 	}
@@ -336,7 +466,7 @@ func (s *Store) PickManagedAccount(tenantID string, exclude ...string) (string, 
 }
 
 // ListTenantVisibleAccountIDs returns the accounts a tenant may see: its pools
-// for pool_free, the bound account for single and the current one for pool_managed.
+// for pool_free, the bound account for single and the current valid one for pool_managed.
 func (s *Store) ListTenantVisibleAccountIDs(tenantID string) ([]string, error) {
 	t, err := s.GetTenantAccess(tenantID)
 	if err != nil {
@@ -345,6 +475,12 @@ func (s *Store) ListTenantVisibleAccountIDs(tenantID string) ([]string, error) {
 	if id := t.TargetAccountID(); t.AccessMode != AccessPoolFree {
 		if id == "" {
 			return nil, nil
+		}
+		if t.AccessMode == AccessPoolManaged {
+			ok, err := s.HasValidPoolForAccount(tenantID, id)
+			if err != nil || !ok {
+				return nil, err
+			}
 		}
 		return []string{id}, nil
 	}
@@ -402,9 +538,10 @@ func (s *Store) ListTenantDevicesOnAccount(tenantID, accountID string) ([]string
 	return out, rows.Err()
 }
 
-// ExtendShareGrant pushes an open custom-duration share grant's end forward (auto-dispatch renewal).
+// ExtendShareGrant pushes an open non-expired custom-duration share grant's end forward (auto-dispatch renewal).
 func (s *Store) ExtendShareGrant(grantID string, endsAt int64) error {
-	_, err := s.db.Exec(`UPDATE grants SET ends_at=? WHERE id=? AND kind='share' AND status IN ('active','standby') AND follow_pool_expiry=0 AND ends_at>0 AND ends_at<?`, endsAt, grantID, endsAt)
+	now := s.now().Unix()
+	_, err := s.db.Exec(`UPDATE grants SET ends_at=? WHERE id=? AND kind='share' AND status IN ('active','standby') AND follow_pool_expiry=0 AND ends_at>? AND ends_at<?`, endsAt, grantID, now, endsAt)
 	return err
 }
 

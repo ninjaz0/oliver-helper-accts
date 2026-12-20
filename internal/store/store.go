@@ -833,8 +833,8 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	}
 	defer tx.Rollback()
 
-	var curUser, curPW string
-	if err := tx.QueryRow(`SELECT username, password_hash FROM tenants WHERE id=?`, id).Scan(&curUser, &curPW); errors.Is(err, sql.ErrNoRows) {
+	var curUser, curPW, oldMode, oldSingle string
+	if err := tx.QueryRow(`SELECT username, password_hash, access_mode, single_account_id FROM tenants WHERE id=?`, id).Scan(&curUser, &curPW, &oldMode, &oldSingle); errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {
 		return nil, err
@@ -904,6 +904,15 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	}
 	if err := applyTenantModeTx(tx, id, in.Mode, now); err != nil {
 		return nil, err
+	}
+	var newMode string
+	if err := tx.QueryRow(`SELECT access_mode FROM tenants WHERE id=?`, id).Scan(&newMode); err != nil {
+		return nil, err
+	}
+	if oldMode == AccessSingle && oldSingle != "" && newMode != AccessSingle {
+		if err := s.retireDisallowedSingleGrantsTx(tx, id, oldSingle, now); err != nil {
+			return nil, err
+		}
 	}
 	devices, err := reconcilePoolGrantsTx(tx, id, "", now)
 	if err != nil {

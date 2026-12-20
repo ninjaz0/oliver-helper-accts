@@ -520,6 +520,11 @@ func (s *Store) ValidateGrantPreconditionsTerm(accountID, deviceID, kind, scopeT
 	if acc.RefreshOwner != RefreshOwnerServer {
 		return "", acc, fmt.Errorf("%w: 账号当前刷新权不在服务端", ErrConflict)
 	}
+	if scopeTenantID != "" {
+		if h, herr := getAccountHealth(tx, accountID); herr == nil && (h.Status == HealthBanned || h.Status == HealthAuthInvalid) {
+			return "", acc, fmt.Errorf("%w: 该账号当前处于异常状态，不可分配", ErrConflict)
+		}
+	}
 
 	if kind == GrantShare {
 		if acc.DispatchMode != GrantShare {
@@ -649,15 +654,18 @@ func (s *Store) CreateShareGrantTerm(accountID, deviceID, scopeTenantID string, 
 		grantStatus = GrantStatusStandby
 	}
 
-	var mode, dispatchMode, owner, accLabel string
+	var mode, dispatchMode, owner, accLabel, health string
 	var gen int64
-	err = tx.QueryRow(`SELECT mode, dispatch_mode, refresh_owner, label, generation FROM accounts WHERE id=?`, accountID).
-		Scan(&mode, &dispatchMode, &owner, &accLabel, &gen)
+	err = tx.QueryRow(`SELECT mode, dispatch_mode, refresh_owner, label, generation, health_status FROM accounts WHERE id=?`, accountID).
+		Scan(&mode, &dispatchMode, &owner, &accLabel, &gen, &health)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Grant{}, Account{}, ErrNotFound
 	}
 	if err != nil {
 		return Grant{}, Account{}, err
+	}
+	if scopeTenantID != "" && (health == HealthBanned || health == HealthAuthInvalid) {
+		return Grant{}, Account{}, fmt.Errorf("%w: 该账号当前处于异常状态，不可分配", ErrConflict)
 	}
 	if dispatchMode != GrantShare {
 		return Grant{}, Account{}, fmt.Errorf("%w: 该账号未配置为 A 模式（共享），不可发放共享授权", ErrConflict)
@@ -756,13 +764,16 @@ func (s *Store) CreateLeaseGrantTerm(accountID, deviceID, scopeTenantID string, 
 		return Grant{}, Account{}, fmt.Errorf("%w: 设备已有独占租约，请先归还后再分配", ErrConflict)
 	}
 
-	var accLabel, currentFP, dispatchMode string
-	err = tx.QueryRow(`SELECT label, rt_fingerprint, dispatch_mode FROM accounts WHERE id=?`, accountID).Scan(&accLabel, &currentFP, &dispatchMode)
+	var accLabel, currentFP, dispatchMode, health string
+	err = tx.QueryRow(`SELECT label, rt_fingerprint, dispatch_mode, health_status FROM accounts WHERE id=?`, accountID).Scan(&accLabel, &currentFP, &dispatchMode, &health)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Grant{}, Account{}, ErrNotFound
 	}
 	if err != nil {
 		return Grant{}, Account{}, err
+	}
+	if scopeTenantID != "" && (health == HealthBanned || health == HealthAuthInvalid) {
+		return Grant{}, Account{}, fmt.Errorf("%w: 该账号当前处于异常状态，不可分配", ErrConflict)
 	}
 	if dispatchMode != GrantLease {
 		return Grant{}, Account{}, fmt.Errorf("%w: 该账号未配置为 B 模式（独占），不可发放独占租约", ErrConflict)
@@ -1113,15 +1124,18 @@ func (s *Store) RotateShareGrant(grantID, targetAccountID, scopeTenantID, actor 
 		return newGrant, newAcc, fmt.Errorf("%w: 目标账号不在该租户的有效账号池中", ErrConflict)
 	}
 
-	var tMode, tDispatch, tOwner, tLabel string
+	var tMode, tDispatch, tOwner, tLabel, tHealth string
 	var tGen, tATExp int64
-	err = tx.QueryRow(`SELECT mode, dispatch_mode, refresh_owner, label, generation, at_expires_at FROM accounts WHERE id=?`, target).
-		Scan(&tMode, &tDispatch, &tOwner, &tLabel, &tGen, &tATExp)
+	err = tx.QueryRow(`SELECT mode, dispatch_mode, refresh_owner, label, generation, at_expires_at, health_status FROM accounts WHERE id=?`, target).
+		Scan(&tMode, &tDispatch, &tOwner, &tLabel, &tGen, &tATExp, &tHealth)
 	if errors.Is(err, sql.ErrNoRows) {
 		return newGrant, newAcc, ErrNotFound
 	}
 	if err != nil {
 		return newGrant, newAcc, err
+	}
+	if tHealth == HealthBanned || tHealth == HealthAuthInvalid {
+		return newGrant, newAcc, fmt.Errorf("%w: 目标账号当前处于异常状态", ErrConflict)
 	}
 	if tDispatch != GrantShare || tOwner != RefreshOwnerServer || (tMode != ModeIdle && tMode != ModeShared) {
 		return newGrant, newAcc, fmt.Errorf("%w: 目标账号当前不可用于 A 模式共享", ErrConflict)
@@ -1417,6 +1431,11 @@ func (s *Store) SwitchActiveGrant(deviceID, targetGrantID string) (activated *Gr
 		return nil, "", err
 	} else if !live {
 		return nil, "", fmt.Errorf("%w: 目标授权已到期", ErrConflict)
+	}
+	if ta, err := scanTenantAccess(tx.QueryRow(`SELECT `+tenantAccessCols+` FROM tenants WHERE id=?`, tenantID)); err == nil && ta.AccessMode != AccessPoolFree {
+		if want := ta.TargetAccountID(); want == "" || target.AccountID != want {
+			return nil, "", fmt.Errorf("%w: 当前使用模式仅允许使用平台指定的账号", ErrForbidden)
+		}
 	}
 
 	var accMode, accOwner, accLabel string

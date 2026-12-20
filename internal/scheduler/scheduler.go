@@ -198,6 +198,7 @@ func (c *Coordinator) UpsertReauthAccount(in store.AccountUpsertInput) (string, 
 	if err == nil {
 		if in.ReauthAccountID != "" {
 			c.clearFailure(id)
+			c.invalidateL3(id)
 			if err := c.store.ResetAccountHealth(id); err != nil {
 				log.Printf("reset health for %s: %s", id, oauth.SanitizeError(err))
 			}
@@ -548,7 +549,7 @@ func (c *Coordinator) RefreshUsageBatch(ctx context.Context, accountIDs []string
 // RunTick executes one refresh + expiry cycle (exported for deterministic tests).
 func (c *Coordinator) RunTick(ctx context.Context) {
 	c.runRefreshPass(ctx)
-	c.runExpiryPass()
+	c.runExpiryPass(ctx)
 }
 
 func (c *Coordinator) runRefreshPass(ctx context.Context) {
@@ -580,10 +581,12 @@ func (c *Coordinator) refreshCandidate(ctx context.Context, candidate store.Acco
 	return err
 }
 
-func (c *Coordinator) runExpiryPass() {
+func (c *Coordinator) runExpiryPass(ctx context.Context) {
 	if err := c.ExpireGrants(); err != nil {
 		log.Printf("scheduler expiry pass error: %s", oauth.SanitizeError(err))
+		return
 	}
+	c.ReconcileManagedTenants(ctx)
 }
 
 // ExpireGrants also runs synchronously after tenant, pool, or account
@@ -616,7 +619,35 @@ func (c *Coordinator) ExpireGrants() error {
 			Reason:    "租约失联已失效，请清除本地凭据",
 		})
 	}
+	if _, err := c.store.ClearStaleManagedTargets(""); err != nil {
+		log.Printf("clear stale managed targets: %s", oauth.SanitizeError(err))
+	}
 	return nil
+}
+
+// ReconcileManagedTenants clears stale pool_managed bindings and re-dispatches
+// managed tenants whose bound account lapsed or whose pools gained capacity.
+func (c *Coordinator) ReconcileManagedTenants(ctx context.Context) {
+	cleared, err := c.store.ClearStaleManagedTargets("")
+	if err != nil {
+		log.Printf("reconcile managed clear: %s", oauth.SanitizeError(err))
+	}
+	needing, err := c.store.ListManagedTenantsNeedingDispatch()
+	if err != nil {
+		log.Printf("reconcile managed list: %s", oauth.SanitizeError(err))
+	}
+	seen := map[string]bool{}
+	for _, tid := range append(cleared, needing...) {
+		if ctx.Err() != nil {
+			return
+		}
+		if seen[tid] {
+			continue
+		}
+		seen[tid] = true
+		c.SyncTenantDevices(ctx, tid)
+		c.notifyTenantDevices(tid)
+	}
 }
 
 func (c *Coordinator) runQuotaPass(ctx context.Context) {
@@ -650,7 +681,7 @@ func (c *Coordinator) Run(ctx context.Context) {
 		})
 	}
 	start(c.cfg.RefreshInterval, func() { c.runRefreshPass(ctx) })
-	start(c.cfg.ExpiryInterval, c.runExpiryPass)
+	start(c.cfg.ExpiryInterval, func() { c.runExpiryPass(ctx) })
 	start(c.cfg.QuotaInterval, func() { c.runQuotaPass(ctx) })
 	start(c.cfg.RefreshInterval, func() { c.runHealthPass(ctx) })
 	wg.Wait()

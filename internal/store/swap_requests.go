@@ -20,6 +20,9 @@ const (
 	SwapFailed       = "failed"
 )
 
+// ErrSwapDailyLimit signals that a tenant exhausted its 24h automatic swap cap.
+var ErrSwapDailyLimit = errors.New("已达每日自动换号上限")
+
 // SwapRequest is the persisted record of one account replacement.
 type SwapRequest struct {
 	ID                string
@@ -102,6 +105,9 @@ func (s *Store) CreateSwapRequest(in SwapRequest) (SwapRequest, error) {
 		in.ID, in.TenantID, in.DeviceID, in.OldAccountID, in.NewAccountID, in.Reason, in.TriggerSource,
 		in.ProbeLevel, in.ProbeHealthStatus, in.ProbeHealthCode, in.ProbeDetail, in.Status, in.ResolutionNote, in.ReviewedBy,
 		in.CreatedAt, in.ResolvedAt); err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return in, fmt.Errorf("%w: 已有待审批的换号申请", ErrConflict)
+		}
 		if isForeignKeyErr(err) {
 			return in, ErrNotFound
 		}
@@ -115,10 +121,219 @@ func (s *Store) CreateSwapRequest(in SwapRequest) (SwapRequest, error) {
 	if actor == "" {
 		actor = "tenant:" + in.TenantID
 	}
-	if err := s.recordAuditTx(tx, in.TenantID, actor, action, "swap_request", in.ID, in.ProbeHealthStatus, now); err != nil {
+	_, auditDetail := tenantHealthText(in.ProbeHealthStatus)
+	if err := s.recordAuditTx(tx, in.TenantID, actor, action, "swap_request", in.ID, auditDetail, now); err != nil {
 		return in, err
 	}
 	return in, tx.Commit()
+}
+
+// validateManagedTargetTx ensures target is dispatchable and belongs to an unexpired pool of tenantID.
+func validateManagedTargetTx(tx *sql.Tx, tenantID, target string, now int64) (label string, err error) {
+	var mode, owner, dispatch, health string
+	var rateReset int64
+	err = tx.QueryRow(`SELECT label, mode, refresh_owner, dispatch_mode, health_status, rate_limit_reset_at FROM accounts WHERE id=?`, target).
+		Scan(&label, &mode, &owner, &dispatch, &health, &rateReset)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("%w: 目标账号不存在", ErrNotFound)
+	}
+	if err != nil {
+		return "", err
+	}
+	if owner != RefreshOwnerServer || (mode != ModeIdle && mode != ModeShared) || (dispatch == GrantLease && mode != ModeIdle) {
+		return "", fmt.Errorf("%w: 目标账号当前不可分配", ErrConflict)
+	}
+	if health == HealthBanned || health == HealthAuthInvalid || health == HealthDowngraded ||
+		(health == HealthRateLimited && (rateReset == 0 || rateReset > now)) {
+		return "", fmt.Errorf("%w: 目标账号当前处于异常状态，不可分配", ErrConflict)
+	}
+	if dispatch == GrantLease {
+		var busy bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM grants WHERE account_id=? AND status IN ('active','standby','returning'))
+			OR EXISTS(SELECT 1 FROM tenants t2 WHERE t2.id<>? AND t2.status='active'
+			  AND ((t2.access_mode='pool_managed' AND t2.current_account_id=?) OR (t2.access_mode='single' AND t2.single_account_id=?)))`,
+			target, tenantID, target, target).Scan(&busy); err != nil {
+			return "", err
+		}
+		if busy {
+			return "", fmt.Errorf("%w: 目标独占账号已分配给其他租户或设备", ErrConflict)
+		}
+	}
+	covered, _, err := effectivePoolExpiryTx(tx, tenantID, target, now)
+	if err != nil {
+		return "", err
+	}
+	if !covered {
+		return "", fmt.Errorf("%w: 目标账号不在本租户的有效号池中或号池已过期", ErrForbidden)
+	}
+	return label, nil
+}
+
+// CommitAutoSwapTx atomically checks daily limit, validates/picks a healthy target in the
+// tenant's unexpired pools, switches current_account_id, and records an auto_approved swap.
+func (s *Store) CommitAutoSwapTx(in SwapRequest, expectedOld, target string, dailyLimit int) (SwapRequest, string, error) {
+	now := s.now().Unix()
+	in.ID = NewID("swp")
+	in.CreatedAt = now
+	in.ResolvedAt = now
+	in.Status = SwapAutoApproved
+	switch in.TriggerSource {
+	case SwapSourcePortal, SwapSourceClient, SwapSourceSilent:
+	default:
+		return in, "", fmt.Errorf("%w: 无效的换号来源", ErrInvalid)
+	}
+	in.Reason = cleanSwapText(in.Reason, 200)
+	in.ProbeDetail = s.sanitizeText(cleanSwapText(in.ProbeDetail, 240))
+	in.ResolutionNote = cleanSwapText(in.ResolutionNote, 200)
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return in, "", err
+	}
+	defer tx.Rollback()
+
+	t, err := scanTenantAccess(tx.QueryRow(`SELECT `+tenantAccessCols+` FROM tenants WHERE id=?`, in.TenantID))
+	if err != nil {
+		return in, "", err
+	}
+	if !t.Active(now) || t.AccessMode != AccessPoolManaged {
+		return in, "", fmt.Errorf("%w: 租户状态或使用模式不允许自动换号", ErrForbidden)
+	}
+	if t.CurrentAccountID != expectedOld {
+		return in, "", fmt.Errorf("%w: 当前账号已变更，请重试", ErrConflict)
+	}
+	var hasPending bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM swap_requests WHERE tenant_id=? AND status='pending')`, in.TenantID).Scan(&hasPending); err != nil {
+		return in, "", err
+	}
+	if hasPending {
+		return in, "", fmt.Errorf("%w: 已有待审批的换号申请", ErrConflict)
+	}
+	if dailyLimit > 0 {
+		var autoCount int
+		if err := tx.QueryRow(`SELECT count(*) FROM swap_requests WHERE tenant_id=? AND status='auto_approved' AND created_at>?`,
+			in.TenantID, now-86400).Scan(&autoCount); err != nil {
+			return in, "", err
+		}
+		if autoCount >= dailyLimit {
+			return in, "", ErrSwapDailyLimit
+		}
+	}
+	target = strings.TrimSpace(target)
+	if target == "" {
+		target, err = pickManagedAccountQ(tx, in.TenantID, now, expectedOld)
+		if err != nil {
+			return in, "", err
+		}
+	}
+	label, err := validateManagedTargetTx(tx, in.TenantID, target, now)
+	if err != nil {
+		return in, "", err
+	}
+	res, err := tx.Exec(`UPDATE tenants SET current_account_id=? WHERE id=? AND access_mode='pool_managed' AND current_account_id=?`,
+		target, in.TenantID, expectedOld)
+	if err != nil {
+		return in, "", err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return in, "", fmt.Errorf("%w: 当前账号已变更，请重试", ErrConflict)
+	}
+	in.NewAccountID = target
+	if _, err := tx.Exec(`INSERT INTO swap_requests(id, tenant_id, device_id, old_account_id, new_account_id, reason, trigger_source,
+		probe_level, probe_health_status, probe_health_code, probe_detail, status, resolution_note, reviewed_by, created_at, resolved_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		in.ID, in.TenantID, in.DeviceID, in.OldAccountID, in.NewAccountID, in.Reason, in.TriggerSource,
+		in.ProbeLevel, in.ProbeHealthStatus, in.ProbeHealthCode, in.ProbeDetail, in.Status, in.ResolutionNote, in.ReviewedBy,
+		in.CreatedAt, in.ResolvedAt); err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return in, "", fmt.Errorf("%w: 已有待审批的换号申请", ErrConflict)
+		}
+		return in, "", err
+	}
+	actor := in.ReviewedBy
+	if actor == "" {
+		actor = "system:auto"
+	}
+	if err := s.recordAuditTx(tx, in.TenantID, actor, "托管号池切换当前账号", "tenant", in.TenantID, label, now); err != nil {
+		return in, "", err
+	}
+	_, auditDetail := tenantHealthText(in.ProbeHealthStatus)
+	if err := s.recordAuditTx(tx, in.TenantID, actor, "自动换号", "swap_request", in.ID, auditDetail, now); err != nil {
+		return in, "", err
+	}
+	return in, label, tx.Commit()
+}
+
+// CommitApprovedSwapTx atomically validates the pending swap request, picks or validates
+// target in the tenant's unexpired pools, updates current_account_id, and marks the request approved.
+func (s *Store) CommitApprovedSwapTx(requestID, target, note, reviewer string) (SwapRequest, string, error) {
+	now := s.now().Unix()
+	note = cleanSwapText(note, 200)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return SwapRequest{}, "", err
+	}
+	defer tx.Rollback()
+
+	r, err := scanSwap(tx.QueryRow(`SELECT `+swapCols+` FROM swap_requests WHERE id=?`, requestID))
+	if err != nil {
+		return SwapRequest{}, "", err
+	}
+	if r.Status != SwapPending {
+		return SwapRequest{}, "", fmt.Errorf("%w: 申请不存在或已处理", ErrConflict)
+	}
+	t, err := scanTenantAccess(tx.QueryRow(`SELECT `+tenantAccessCols+` FROM tenants WHERE id=?`, r.TenantID))
+	if err != nil {
+		return SwapRequest{}, "", err
+	}
+	if !t.Active(now) {
+		return SwapRequest{}, "", fmt.Errorf("%w: 租户已暂停", ErrForbidden)
+	}
+	if t.AccessMode != AccessPoolManaged {
+		return SwapRequest{}, "", fmt.Errorf("%w: 租户已不是托管号池模式", ErrConflict)
+	}
+	current := t.CurrentAccountID
+	target = strings.TrimSpace(target)
+	if target == "" {
+		exclude := []string{r.OldAccountID}
+		if current != "" && current != r.OldAccountID {
+			exclude = append(exclude, current)
+		}
+		target, err = pickManagedAccountQ(tx, r.TenantID, now, exclude...)
+		if err != nil {
+			return SwapRequest{}, "", err
+		}
+	} else if target == current {
+		return SwapRequest{}, "", fmt.Errorf("%w: 目标账号与当前账号相同", ErrInvalid)
+	}
+	label, err := validateManagedTargetTx(tx, r.TenantID, target, now)
+	if err != nil {
+		return SwapRequest{}, "", err
+	}
+	res, err := tx.Exec(`UPDATE tenants SET current_account_id=? WHERE id=? AND access_mode='pool_managed' AND current_account_id=?`,
+		target, r.TenantID, current)
+	if err != nil {
+		return SwapRequest{}, "", err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return SwapRequest{}, "", fmt.Errorf("%w: 当前账号已变更，请重试", ErrConflict)
+	}
+	upd, err := tx.Exec(`UPDATE swap_requests SET status='approved', new_account_id=?, resolution_note=?, reviewed_by=?, resolved_at=?
+		WHERE id=? AND status='pending'`, target, note, reviewer, now, requestID)
+	if err != nil {
+		return SwapRequest{}, "", err
+	}
+	if n, _ := upd.RowsAffected(); n != 1 {
+		return SwapRequest{}, "", fmt.Errorf("%w: 申请不存在或已处理", ErrConflict)
+	}
+	if err := s.recordAuditTx(tx, r.TenantID, reviewer, "托管号池切换当前账号", "tenant", r.TenantID, label, now); err != nil {
+		return SwapRequest{}, "", err
+	}
+	if err := s.recordAuditTx(tx, r.TenantID, reviewer, "批准换号", "swap_request", requestID, cleanSwapText(note, 120), now); err != nil {
+		return SwapRequest{}, "", err
+	}
+	r.Status, r.NewAccountID, r.ResolutionNote, r.ReviewedBy, r.ResolvedAt = SwapApproved, target, note, reviewer, now
+	return r, label, tx.Commit()
 }
 
 const swapCols = `id, tenant_id, device_id, old_account_id, new_account_id, reason, trigger_source, probe_level,

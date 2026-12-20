@@ -626,6 +626,8 @@ function renderHealthCell(a) {
 function renderSwapRequests(snap) {
   const reqs = snap.swapRequests || [];
   const accounts = snap.accounts || [];
+  const tenantsById = new Map((snap.tenants || []).map((t) => [t.id, t]));
+  const poolsById = new Map((snap.pools || []).map((p) => [p.id, p]));
   return `
     <div class="panel">
       <div class="panel__head"><h2 class="panel__title">换号审批</h2></div>
@@ -638,7 +640,25 @@ function renderSwapRequests(snap) {
                 const sm = swapStatusMeta(r.status);
                 const hm = r.probeHealthStatus ? healthMeta(r.probeHealthStatus) : null;
                 const level = probeLevelLabel(r.probeLevel);
-                const candidates = accounts.filter((a) => a.id !== r.oldAccountId);
+                const tenant = tenantsById.get(r.tenantId);
+                const allowedIds = new Set();
+                for (const b of (tenant?.pools || [])) {
+                  if (b.expired || fmtPoolExpiry(b.expiresAt).expired) continue;
+                  const pool = poolsById.get(b.poolId);
+                  if (pool) for (const aid of (pool.accountIds || [])) allowedIds.add(aid);
+                }
+                const candidates = accounts.filter((a) =>
+                  a.id !== r.oldAccountId &&
+                  a.id !== tenant?.currentAccountId &&
+                  allowedIds.has(a.id) &&
+                  a.refreshOwner === 'server' &&
+                  (a.mode === 'idle' || a.mode === 'shared') &&
+                  (a.dispatchMode !== 'lease' || a.mode === 'idle') &&
+                  a.healthStatus !== 'banned' &&
+                  a.healthStatus !== 'auth_invalid' &&
+                  a.healthStatus !== 'downgraded' &&
+                  a.healthStatus !== 'rate_limited'
+                );
                 return `<tr>
                   <td>
                     <div class="cell-main">${esc(r.tenantName || shortID(r.tenantId, 10))}</div>
@@ -1353,7 +1373,7 @@ function openTenantModal(existing = null) {
   const pools = state.snap.pools || [];
   const accounts = state.snap.accounts || [];
   let mode = existing?.accessMode || 'pool_free';
-  const triggers = new Set(existing?.swapAutoTriggers?.length ? existing.swapAutoTriggers : ['banned', 'auth_invalid', 'downgraded']);
+  const triggers = new Set(existing ? (existing.swapAutoTriggers || []) : ['banned', 'auth_invalid', 'downgraded']);
   const swapPolicy = existing?.swapPolicy === 'auto' ? 'auto' : 'manual';
   // Every current binding, including expired ones, keyed by pool id.
   const bound = new Map(((existing && existing.pools) || []).map((b) => [b.poolId, b]));
@@ -1445,7 +1465,7 @@ function openTenantModal(existing = null) {
           </div>
           <label class="checkbox-row"><input type="checkbox" id="tf-silent" ${existing?.swapSilentAuto ? 'checked' : ''}><span>后台检出异常时静默自动换号</span></label>
           <div class="field">
-            <label class="field__label" for="tf-swap-limit">每日自动换号上限</label>
+            <label class="field__label" for="tf-swap-limit">每日自动换号上限（0 为不限）</label>
             <input id="tf-swap-limit" class="input num" type="number" min="0" value="${existing?.swapDailyLimit ?? 3}">
           </div>
         </div>
@@ -1503,7 +1523,7 @@ function openTenantModal(existing = null) {
       swapPolicy: $('#tf-policy').value,
       swapAutoTriggers: [...document.querySelectorAll('#tenant-form input[name="swapTriggers"]:checked')].map((el) => el.value),
       swapSilentAuto: $('#tf-silent').checked,
-      swapDailyLimit: Math.max(0, Number($('#tf-swap-limit').value) || 0),
+      swapDailyLimit: $('#tf-swap-limit').value.trim() === '' ? 3 : Math.max(0, Number($('#tf-swap-limit').value) || 0),
     };
     if (mode === 'single' && !payload.singleAccountId) {
       errEl.textContent = '请选择账号';

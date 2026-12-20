@@ -177,9 +177,14 @@ func looksHTML(header http.Header, raw []byte) bool {
 	return strings.HasPrefix(head, "<!doctype") || strings.HasPrefix(head, "<html") || strings.HasPrefix(head, "<head") || strings.HasPrefix(head, "<body")
 }
 
-func isCloudflareBlock(body map[string]any, raw []byte) bool {
+func isCloudflareBlock(header http.Header, body map[string]any, raw []byte) bool {
 	if body != nil {
-		if cf, _ := body["cloudflare_error"].(bool); cf && normCode(body["code"]) == "1010" {
+		cf, _ := body["cloudflare_error"].(bool)
+		code := normCode(body["code"])
+		if code == "" {
+			code = normCode(body["error_code"])
+		}
+		if (cf || (header != nil && strings.TrimSpace(header.Get("cf-ray")) != "")) && code == "1010" {
 			return true
 		}
 		if normCode(body["error_name"]) == "browser_signature_banned" {
@@ -189,6 +194,61 @@ func isCloudflareBlock(body map[string]any, raw []byte) bool {
 	return cfBlockPattern.Match(raw)
 }
 
+func hasStructuredErrorFields(body map[string]any, codes []string) bool {
+	if len(codes) > 0 {
+		return true
+	}
+	if body == nil {
+		return false
+	}
+	for _, k := range []string{"error", "detail", "message", "code"} {
+		if v, ok := body[k]; ok && v != nil {
+			switch t := v.(type) {
+			case string:
+				if strings.TrimSpace(t) != "" {
+					return true
+				}
+			case map[string]any:
+				if len(t) > 0 {
+					return true
+				}
+			default:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasWorkspaceMismatch(body map[string]any, codes []string) bool {
+	for _, code := range codes {
+		if code == "sa_server_user_does_not_belong_to_workspace" {
+			return true
+		}
+	}
+	if body == nil {
+		return false
+	}
+	for _, obj := range []map[string]any{body, nestedErr(body)} {
+		if obj == nil {
+			continue
+		}
+		for _, k := range []string{"code", "message", "detail"} {
+			if s, ok := obj[k].(string); ok && strings.Contains(strings.ToLower(s), "sa_server_user_does_not_belong_to_workspace") {
+				return true
+			}
+		}
+	}
+	if d, ok := body["detail"].(map[string]any); ok {
+		for _, k := range []string{"code", "message"} {
+			if s, ok := d[k].(string); ok && strings.Contains(strings.ToLower(s), "sa_server_user_does_not_belong_to_workspace") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ClassifyHTTP maps a non-success upstream response to a health state using
 // sub2api-style anti-false-positive rules.
 func ClassifyHTTP(status int, header http.Header, raw []byte, now time.Time) Classification {
@@ -196,21 +256,23 @@ func ClassifyHTTP(status int, header http.Header, raw []byte, now time.Time) Cla
 	codes := structuredCodes(body)
 	c := Classification{HTTPStatus: status}
 
-	if status == http.StatusConflict {
-		mismatch := bytes.Contains(raw, []byte("sa_server_user_does_not_belong_to_workspace"))
-		for _, code := range codes {
-			if code == "sa_server_user_does_not_belong_to_workspace" {
-				mismatch = true
-			}
+	if status >= 500 {
+		if status == http.StatusServiceUnavailable && isCloudflareBlock(header, body, raw) {
+			c.Status, c.Code, c.Reason = HealthProbeError, "cf_1010", "被 Cloudflare 拦截，非账号问题"
+			return c
 		}
-		if mismatch {
+		c.Status, c.Code, c.Reason = HealthProbeError, fmt.Sprintf("http_%d", status), "上游暂时异常"
+		return c
+	}
+	if status == http.StatusConflict {
+		if hasWorkspaceMismatch(body, codes) {
 			c.Status, c.Code, c.Reason = HealthBanned, "workspace_mismatch_409", "账号已不属于该工作区"
 			return c
 		}
 	}
-	if status == http.StatusForbidden || status == http.StatusServiceUnavailable {
+	if status == http.StatusForbidden {
 		// Edge/WAF blocks say nothing about the account. Never count them.
-		if isCloudflareBlock(body, raw) {
+		if isCloudflareBlock(header, body, raw) {
 			c.Status, c.Code, c.Reason = HealthProbeError, "cf_1010", "被 Cloudflare 拦截，非账号问题"
 			return c
 		}
@@ -218,7 +280,7 @@ func ClassifyHTTP(status int, header http.Header, raw []byte, now time.Time) Cla
 	for _, code := range codes {
 		if isBannedCode(code) {
 			c.Status, c.Code, c.Reason = HealthBanned, code, "账号或工作区已停用"
-			c.TeamLinked = code == "deactivated_workspace"
+			c.TeamLinked = code == "deactivated_workspace" && (status == 0 || status == http.StatusPaymentRequired || status == http.StatusForbidden || status == http.StatusUnauthorized)
 			return c
 		}
 	}
@@ -245,7 +307,7 @@ func ClassifyHTTP(status int, header http.Header, raw []byte, now time.Time) Cla
 		c.Status, c.Code, c.Reason = HealthProbeError, "http_401", "鉴权失败，待刷新复核"
 		c.NeedsRefreshVerify = true
 	case status == http.StatusForbidden:
-		if body == nil {
+		if !hasStructuredErrorFields(body, codes) {
 			code := "http_403_unstructured"
 			if looksHTML(header, raw) {
 				code = "html_403"
@@ -307,15 +369,30 @@ func rateLimitReset(h http.Header, body map[string]any, now time.Time) int64 {
 	}
 	primary, hasPrimary := headerSeconds(h, "x-codex-primary-reset-after-seconds")
 	secondary, hasSecondary := headerSeconds(h, "x-codex-secondary-reset-after-seconds")
-	secondaryUsed, _ := headerSeconds(h, "x-codex-secondary-used-percent")
+	secondaryUsed, hasSecondaryUsed := headerSeconds(h, "x-codex-secondary-used-percent")
 	primaryUsed, hasPrimaryUsed := headerSeconds(h, "x-codex-primary-used-percent")
-	switch {
-	case hasSecondary && secondaryUsed >= 100:
+	exhausted := false
+	if hasSecondary && secondaryUsed >= 100 {
 		consider(base + int64(math.Ceil(secondary)))
-	case hasPrimary && (!hasPrimaryUsed || primaryUsed >= 100 || !hasSecondary):
+		exhausted = true
+	}
+	if hasPrimary && primaryUsed >= 100 {
 		consider(base + int64(math.Ceil(primary)))
-	case hasSecondary:
-		consider(base + int64(math.Ceil(secondary)))
+		exhausted = true
+	}
+	if !exhausted {
+		if hasPrimary && !hasPrimaryUsed {
+			consider(base + int64(math.Ceil(primary)))
+		}
+		if hasSecondary && !hasSecondaryUsed {
+			consider(base + int64(math.Ceil(secondary)))
+		}
+		if best == 0 && hasPrimary {
+			consider(base + int64(math.Ceil(primary)))
+		}
+		if best == 0 && hasSecondary {
+			consider(base + int64(math.Ceil(secondary)))
+		}
 	}
 	if h != nil {
 		if ra := strings.TrimSpace(h.Get("Retry-After")); ra != "" {
@@ -439,9 +516,10 @@ func (c *Client) ProbeCodexResponses(ctx context.Context, accessToken, chatgptAc
 		raw, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
 		return responseError("深度探测失败", res, raw)
 	}
-	sc := bufio.NewScanner(io.LimitReader(res.Body, 1<<20))
+	sc := bufio.NewScanner(io.LimitReader(res.Body, 256<<10))
 	sc.Buffer(make([]byte, 0, 16<<10), 256<<10)
 	var event string
+	sawLifecycle := false
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		switch {
@@ -454,6 +532,12 @@ func (c *Client) ProbeCodexResponses(ctx context.Context, accessToken, chatgptAc
 			continue
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "[DONE]" {
+			if sawLifecycle {
+				return nil
+			}
+			continue
+		}
 		var ev map[string]any
 		if json.Unmarshal([]byte(data), &ev) != nil {
 			continue
@@ -462,10 +546,21 @@ func (c *Client) ProbeCodexResponses(ctx context.Context, accessToken, chatgptAc
 		if typ == "" {
 			typ = event
 		}
-		if typ == "error" || typ == "response.failed" {
+		switch typ {
+		case "error", "response.failed":
 			return &streamError{c: classifyStreamFailure(ev, c.now())}
+		case "response.output_text.delta", "response.output_text.done", "response.output_item.added",
+			"response.output_item.done", "response.content_part.added", "response.completed":
+			return nil
+		case "response.created", "response.in_progress":
+			sawLifecycle = true
 		}
-		return nil // first valid event: the account can serve requests
+	}
+	if err := sc.Err(); err != nil {
+		return requestError("读取深度探测流失败", err)
+	}
+	if sawLifecycle {
+		return errors.New("深度探测未收到模型输出或完成事件")
 	}
 	return errors.New("深度探测未收到有效事件")
 }

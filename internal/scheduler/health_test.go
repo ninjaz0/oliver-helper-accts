@@ -74,7 +74,7 @@ func usageOK(plan string, used float64) http.HandlerFunc {
 
 func sseOK(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
-	fmt.Fprint(w, "data: {\"type\":\"response.created\"}\n\n")
+	fmt.Fprint(w, "data: {\"type\":\"response.created\"}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"1\"}\n\n")
 }
 
 func newHealthFixture(t *testing.T) *healthFixture {
@@ -380,5 +380,65 @@ func TestHealthL1RefreshClassification(t *testing.T) {
 	_, _, _ = f.coord.RefreshAccount(context.Background(), c, "test")
 	if h := f.health(c); h.Status != store.HealthProbeError || !strings.HasPrefix(h.Code, "http_5") {
 		t.Fatalf("L1 transient: %+v", h)
+	}
+	// OAuth /oauth/token 429 must be classified as probe_error (not account rate_limited).
+	d := f.account("l1d", "cg-d", store.GrantShare, "plus")
+	f.set(nil, nil, jsonStatus(429, `{"error":"rate_limit_exceeded"}`))
+	_, _, _ = f.coord.RefreshAccount(context.Background(), d, "test")
+	if h := f.health(d); h.Status != store.HealthProbeError || h.Code != "oauth_rate_limited" {
+		t.Fatalf("L1 429 should be probe_error: %+v", h)
+	}
+}
+
+func TestL2DoesNotWipeL3VerdictOrStrikesAndReauthClearsCache(t *testing.T) {
+	f := newHealthFixture(t)
+	acc := f.account("l3keep", "cg-l3keep", store.GrantShare, "plus")
+	f.coord.SetL3Cooldown(60 * time.Second)
+	f.set(usageOK("plus", 5), jsonStatus(403, `{"error":{"code":"forbidden"}}`), nil)
+
+	// Interleave L2 healthy probes with 3 deep probes returning L3 403 -> must escalate to banned.
+	for i := 1; i <= 3; i++ {
+		r := f.probe(acc, true)
+		if i < 3 {
+			if r.Status != store.HealthProbeError || f.health(acc).Consec403 != i {
+				t.Fatalf("strike %d: %+v %+v", i, r, f.health(acc))
+			}
+			// Routine L2 healthy probe must NOT wipe L3 403 strikes.
+			if l2 := f.probe(acc, false); f.health(acc).Consec403 != i || l2.Status != store.HealthProbeError {
+				t.Fatalf("L2 cleared L3 strike %d: %+v %+v", i, l2, f.health(acc))
+			}
+			f.advance(61 * time.Second)
+		} else if r.Status != store.HealthBanned || r.Code != "consecutive_403" {
+			t.Fatalf("strike 3 did not ban: %+v", r)
+		}
+	}
+	// Routine L2 healthy probe must NOT clear an active L3 ban.
+	if l2 := f.probe(acc, false); l2.Status != store.HealthBanned || f.health(acc).Status != store.HealthBanned {
+		t.Fatalf("L2 cleared L3 ban: %+v %+v", l2, f.health(acc))
+	}
+
+	// Admin re-login must invalidate the L3 cooldown cache so an immediate deep probe runs fresh L3.
+	f.set(usageOK("plus", 5), sseOK, nil)
+	beforeCalls := f.l3Calls.Load()
+	origAcc, err := f.st.GetAccount(acc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp := f.clock().Add(6 * time.Hour).Unix()
+	if _, _, _, err := f.coord.UpsertReauthAccount(store.AccountUpsertInput{
+		ReauthAccountID:  acc,
+		Label:            origAcc.Label,
+		Email:            origAcc.Email,
+		ChatGPTAccountID: origAcc.ChatGPTAccountID,
+		ChatGPTUserID:    origAcc.ChatGPTUserID,
+		PlanType:         "plus",
+		ATExpiresAt:      exp,
+		Bundle:           vault.TokenBundle{AccessToken: makeJWT(exp), RefreshToken: "rt-reauth-fresh", ChatGPTAccountID: origAcc.ChatGPTAccountID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := f.probe(acc, true)
+	if r.Status != store.HealthHealthy || r.Cached || f.l3Calls.Load() != beforeCalls+1 {
+		t.Fatalf("reauth must invalidate L3 cache and recover: %+v calls=%d", r, f.l3Calls.Load())
 	}
 }

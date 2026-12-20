@@ -47,7 +47,7 @@ func swapUpstream(usageStatus *atomic.Int32) http.HandlerFunc {
 			fmt.Fprint(w, `{"plan_type":"plus","rate_limit":{"allowed":true,"primary_window":{"used_percent":3}}}`)
 		case "/backend-api/codex/responses":
 			w.Header().Set("Content-Type", "text/event-stream")
-			fmt.Fprint(w, "data: {\"type\":\"response.created\"}\n\n")
+			fmt.Fprint(w, "data: {\"type\":\"response.created\"}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"1\"}\n\n")
 		default:
 			w.WriteHeader(404)
 		}
@@ -189,4 +189,50 @@ func TestSingleModeLoginAutoGrantAndPoolFreeUnchanged(t *testing.T) {
 		t.Fatalf("single tenant snapshot: %v", tenants)
 	}
 	f.asTenant(t, tenantID, http.MethodPost, "/api/swap-requests", map[string]any{}, 403)
+}
+
+func TestReviewRegressionsReleaseGuardsAndExpiredManagedSwapState(t *testing.T) {
+	var usage atomic.Int32
+	usage.Store(200)
+	f := newGatewayFixture(t, swapUpstream(&usage))
+	a := addShareAccount(t, f.store, "rg-a")
+	b := addShareAccount(t, f.store, "rg-b")
+	pool := f.call(t, "/api/pools", map[string]any{"name": "rg-pool", "accountIds": []string{a, b}}, 200)["id"].(string)
+	tenantID := f.device.TenantID
+
+	// 1. pool_free tenant must NEVER be allowed to force-revoke a grant.
+	patchTenant := func(body string) {
+		req := httptest.NewRequest(http.MethodPatch, "/api/tenants/"+tenantID, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "admin-session"})
+		w := httptest.NewRecorder()
+		f.Handler().ServeHTTP(w, req)
+		if w.Code != 200 {
+			t.Fatalf("patch tenant: %d %s", w.Code, w.Body.String())
+		}
+	}
+	patchTenant(fmt.Sprintf(`{"name":"Gateway","status":"active","maxDevices":3,"poolIds":[%q],"accessMode":"pool_free"}`, pool))
+	gr := f.asTenant(t, tenantID, http.MethodPost, "/api/grants", map[string]any{"accountId": a, "deviceId": f.device.ID, "minutes": 30}, 200)
+	gid := gr["id"].(string)
+	f.asTenant(t, tenantID, http.MethodPost, "/api/grants/"+gid+"/release", map[string]any{"force": true}, 403)
+
+	// 2. pool_managed tenant cannot release grants manually and cannot switch to a different account.
+	patchTenant(fmt.Sprintf(`{"name":"Gateway","status":"active","maxDevices":3,"poolIds":[%q],"accessMode":"pool_managed","swapPolicy":"manual"}`, pool))
+	if _, err := f.coord.EnsureTenantDeviceAutoGrant(t.Context(), f.device.ID); err != nil {
+		t.Fatal(err)
+	}
+	activeG, _, _ := f.store.CheckActiveGrantValid(f.device.ID)
+	f.asTenant(t, tenantID, http.MethodPost, "/api/grants/"+activeG.ID+"/release", map[string]any{"force": false}, 403)
+	// Pausing cloud via empty grantId stays allowed for local personal switching.
+	f.call(t, "/agent/v1/grants/switch", map[string]any{"grantId": ""}, 200)
+	// Re-activating the assigned managed grant stays allowed.
+	f.call(t, "/agent/v1/grants/switch", map[string]any{"grantId": activeG.ID}, 200)
+
+	// 3. When the covering pool expires, GET /agent/v1/state reports canRequestSwap: false.
+	past := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	patchTenant(fmt.Sprintf(`{"name":"Gateway","status":"active","maxDevices":3,"pools":[{"poolId":%q,"expiresAt":%q}],"accessMode":"pool_managed","swapPolicy":"manual"}`, pool, past))
+	st := f.call(t, "/agent/v1/state", nil, 200)
+	if st["canRequestSwap"] != false {
+		t.Fatalf("expired pool must disable canRequestSwap: %v", st)
+	}
 }

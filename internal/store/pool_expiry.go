@@ -55,6 +55,9 @@ type GrantTerm struct {
 	Minutes int
 	// FollowPoolExpiry ends the grant together with the tenant's covering pools.
 	FollowPoolExpiry bool
+	// ForceDirect creates a standalone grant (via_pool=0) even if the account
+	// also appears in a tenant pool (used by single-account access mode).
+	ForceDirect bool
 }
 
 func (t GrantTerm) validate() error {
@@ -81,6 +84,9 @@ func (t GrantTerm) label() string {
 func resolveGrantTermTx(q queryRower, tenantID, accountID, scopeTenantID string, term GrantTerm, now int64) (viaPool bool, endsAt int64, err error) {
 	if err := term.validate(); err != nil {
 		return false, 0, err
+	}
+	if term.ForceDirect && scopeTenantID == "" && !term.FollowPoolExpiry {
+		return false, now + int64(term.Minutes)*60, nil
 	}
 	viaPool, effExp, err := effectivePoolExpiryTx(q, tenantID, accountID, now)
 	if err != nil {

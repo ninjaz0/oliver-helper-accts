@@ -202,3 +202,4 @@ CREATE TABLE IF NOT EXISTS swap_requests (
 );
 CREATE INDEX IF NOT EXISTS idx_swap_requests_tenant ON swap_requests(tenant_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_swap_requests_status ON swap_requests(status, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_swap_requests_tenant_pending ON swap_requests(tenant_id) WHERE status = 'pending';

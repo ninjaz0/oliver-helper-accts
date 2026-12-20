@@ -142,7 +142,9 @@ func (s *Server) handleAgentLogin(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
-	s.autoGrantDevice(r.Context(), dev.ID)
+	actx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	s.autoGrantDevice(actx, dev.ID)
+	cancel()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deviceId":   dev.ID,
 		"tenantId":   dev.TenantID,
@@ -408,10 +410,10 @@ func (s *Server) handleAgentLeaseReturnHTTP(w http.ResponseWriter, r *http.Reque
 		writeStoreErr(w, err)
 		return
 	}
-	if g.Kind == store.GrantLease {
-		s.afterLeaseReturn(dev.ID)
-	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": status})
+	if g.Kind == store.GrantLease {
+		s.afterLeaseReturn(dev.ID, g.AccountID)
+	}
 }
 
 func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
@@ -585,6 +587,7 @@ func (s *Server) handleAgentMessage(ctx context.Context, dev store.Device, msg h
 			if err := s.coord.ExpireGrants(); err != nil {
 				log.Printf("agent expiry: %s", oauth.SanitizeError(err))
 			} else {
+				s.reconcileManagedTenants()
 				active, valid, err = s.store.CheckActiveGrantValid(dev.ID)
 				if err != nil {
 					return nil
@@ -664,7 +667,7 @@ func (s *Server) handleAgentMessage(ctx context.Context, dev store.Device, msg h
 		if err := s.store.ConfirmLeaseReturnWipe(msg.GrantID, msg.AccountID, dev.ID, generation, msg.Wiped); err != nil {
 			log.Printf("agent %s return_ack failed: %s", dev.ID, oauth.SanitizeError(err))
 		} else {
-			s.afterLeaseReturn(dev.ID)
+			s.afterLeaseReturn(dev.ID, msg.AccountID)
 		}
 	case "wipe_ack":
 		log.Printf("agent %s wiped grant (restoredBackup=%t)", dev.ID, msg.RestoredBackup)

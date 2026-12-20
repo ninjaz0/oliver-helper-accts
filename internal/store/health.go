@@ -148,12 +148,19 @@ func (s *Store) ApplyAccountHealth(u HealthUpdate) (AccountHealth, error) {
 	if u.Count401 {
 		next.Consec401 = cur.Consec401 + 1
 	}
+	l3Active := cur.ProbeLevel == "l3_responses" && ((cur.Status != HealthHealthy && !(cur.Status == HealthRateLimited && cur.RateLimitResetAt > 0 && cur.RateLimitResetAt <= now)) || cur.Consec403 > 0)
 	switch {
 	case status == HealthHealthy && u.SoftRecover:
 		next.Consec401 = 0
-		if cur.Status == HealthAuthInvalid || cur.Status == HealthProbeError {
+		if !l3Active && cur.Consec403 == 0 && (cur.Status == HealthAuthInvalid || cur.Status == HealthProbeError) {
 			next.Status, next.Code, next.Reason = HealthHealthy, "", ""
+		} else if cur.ProbeLevel != "" {
+			next.ProbeLevel = cur.ProbeLevel
 		}
+	case status == HealthHealthy && u.ProbeLevel == "l2_usage" && l3Active:
+		// L2 (/wham/usage) cannot disprove a deeper L3 (/codex/responses) failure
+		// or clear L3 403 strikes; only a clean L3 probe or admin re-login clears it.
+		next.ProbeLevel = cur.ProbeLevel
 	case status == HealthHealthy:
 		next.Status, next.Code, next.Reason = HealthHealthy, "", ""
 		next.Consec403, next.Consec401, next.RateLimitResetAt = 0, 0, 0
@@ -162,6 +169,9 @@ func (s *Store) ApplyAccountHealth(u HealthUpdate) (AccountHealth, error) {
 		}
 	case status == HealthProbeError && IsSevereHealth(cur.Status) && !(cur.Status == HealthRateLimited && cur.RateLimitResetAt > 0 && cur.RateLimitResetAt <= now):
 		// Keep the stronger verdict; only the timestamp moves forward.
+		if cur.ProbeLevel == "l3_responses" && u.ProbeLevel != "l3_responses" {
+			next.ProbeLevel = cur.ProbeLevel
+		}
 	default:
 		next.Status, next.Code, next.Reason = status, code, reason
 		if status == HealthRateLimited {
@@ -225,10 +235,12 @@ func (s *Store) ResetAccountHealth(accountID string) error {
 	return err
 }
 
-// RecoverExpiredRateLimits returns rate-limited accounts to healthy once their reset point passed.
+// RecoverExpiredRateLimits returns rate-limited accounts to healthy once their reset point passed,
+// clearing stale quota snapshots so they become selectable again immediately.
 func (s *Store) RecoverExpiredRateLimits() (int64, error) {
 	now := s.now().Unix()
-	res, err := s.db.Exec(`UPDATE accounts SET health_status='healthy', health_code='', health_reason='', rate_limit_reset_at=0, health_checked_at=?
+	res, err := s.db.Exec(`UPDATE accounts SET health_status='healthy', health_code='', health_reason='', rate_limit_reset_at=0,
+		quota_json='', quota_updated_at=0, health_checked_at=?
 		WHERE health_status='rate_limited' AND rate_limit_reset_at>0 AND rate_limit_reset_at<=?`, now, now)
 	if err != nil {
 		return 0, err

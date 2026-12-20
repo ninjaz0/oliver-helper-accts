@@ -1276,7 +1276,12 @@ func (d *Daemon) checkModeAFallback() {
 func (st *LocalState) updateMetadata(msg hub.ServerMessage) {
 	st.Email = firstStr(msg.Email, st.Email)
 	st.PlanType = firstStr(msg.PlanType, st.PlanType)
-	st.EndsAt = firstStr(msg.EndsAt, st.EndsAt)
+	if msg.Type == "token_push" || msg.Type == "grant_state" {
+		// Server always sends authoritative endsAt (empty string means permanent).
+		st.EndsAt = msg.EndsAt
+	} else {
+		st.EndsAt = firstStr(msg.EndsAt, st.EndsAt)
+	}
 	ui := oauth.ExtractUserInfo(msg.IDToken, msg.AccessToken)
 	st.ChatGPTAccountID = firstStr(msg.ChatGPTAccountID, ui.ChatGPTAccountID, st.ChatGPTAccountID)
 	st.ChatGPTUserID = firstStr(msg.ChatGPTUserID, ui.ChatGPTUserID, st.ChatGPTUserID)

@@ -47,15 +47,23 @@ func (s *Store) decorateSnapshotTx(tx *sql.Tx, snap *DashboardSnapshot, tenantID
 		return l
 	}
 
+	now := s.now().Unix()
 	var access *TenantAccess
 	for i := range snap.Tenants {
 		t, err := scanTenantAccess(tx.QueryRow(`SELECT `+tenantAccessCols+` FROM tenants WHERE id=?`, snap.Tenants[i].ID))
 		if err != nil {
 			return err
 		}
+		curID := t.CurrentAccountID
+		if curID != "" && t.AccessMode == AccessPoolManaged {
+			if ok, _, err := effectivePoolExpiryTx(tx, t.TenantID, curID, now); err == nil && !ok {
+				curID = ""
+				t.CurrentAccountID = ""
+			}
+		}
 		snap.Tenants[i].TenantModeSnapshot = TenantModeSnapshot{
 			AccessMode: t.AccessMode, SingleAccountID: t.SingleAccountID, SingleAccountLabel: label(t.SingleAccountID),
-			CurrentAccountID: t.CurrentAccountID, CurrentAccountLabel: label(t.CurrentAccountID),
+			CurrentAccountID: curID, CurrentAccountLabel: label(curID),
 			SwapPolicy: t.SwapPolicy, SwapAutoTriggers: t.SwapAutoTriggers, SwapSilentAuto: t.SwapSilentAuto, SwapDailyLimit: t.SwapDailyLimit,
 		}
 		if tenantID != "" && t.TenantID == tenantID {

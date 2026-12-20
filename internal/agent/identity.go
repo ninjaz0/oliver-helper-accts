@@ -194,7 +194,7 @@ func NewMTLSClient(cert tls.Certificate, caPath string) (*http.Client, error) {
 		Transport: &http.Transport{
 			TLSClientConfig:       cfg,
 			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 30 * time.Second,
+			ResponseHeaderTimeout: 65 * time.Second,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -240,7 +240,7 @@ func NewBearerClient(token, caPath string) (*http.Client, error) {
 	tr := &http.Transport{
 		TLSClientConfig:       cfg,
 		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
+		ResponseHeaderTimeout: 65 * time.Second,
 	}
 	var rt http.RoundTripper = tr
 	if strings.TrimSpace(token) != "" {

@@ -313,3 +313,141 @@ func TestManagedSilentSwapAndLimitFallback(t *testing.T) {
 		t.Fatalf("managed tenant must only see its current account: %+v", tsnap.Accounts)
 	}
 }
+
+func TestReviewRegressionsModeTransitionsPoolExpiryAndVoluntaryReturn(t *testing.T) {
+	f := newHealthFixture(t)
+	ctx := context.Background()
+
+	// 1. single -> pool_managed must bind grants to pool expiry (both different-account and same-account).
+	x := f.account("single-x", "cg-x", store.GrantShare, "plus")
+	y := f.account("managed-y", "cg-y", store.GrantShare, "plus")
+	pY := f.pool(y)
+	t1 := f.tenant(&store.TenantModeConfig{AccessMode: store.AccessSingle, SingleAccountID: x})
+	dev1, ch1 := f.device(t1)
+	if ok, err := f.coord.EnsureTenantDeviceAutoGrant(ctx, dev1); err != nil || !ok {
+		t.Fatalf("single auto grant: ok=%v err=%v", ok, err)
+	}
+	waitPush(t, ch1, x)
+	drain(ch1)
+
+	expShort := f.clock().Add(2 * time.Hour).Unix()
+	if _, err := f.st.UpdateTenantWithSync(t1, store.TenantInput{
+		Name: "T1-Managed", Status: "active", MaxDevices: 5,
+		Pools: []store.TenantPoolInput{{PoolID: pY, ExpiresAt: expShort}},
+		Mode:  managedConfig(store.SwapPolicyManual, 3, false),
+	}, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.coord.ExpireGrants(); err != nil {
+		t.Fatal(err)
+	}
+	f.coord.SyncTenantDevices(ctx, t1)
+	waitPush(t, ch1, y)
+	open, _ := f.st.ListDeviceOpenGrants(dev1)
+	if len(open) != 1 || open[0].AccountID != y || !open[0].ViaPool || !open[0].FollowPoolExpiry || open[0].EndsAt != expShort {
+		t.Fatalf("managed grant after single->managed must follow pool expiry: %+v", open)
+	}
+
+	// Same-account case: single on x -> pool_managed whose pool contains x.
+	pX := f.pool(x)
+	t2 := f.tenant(&store.TenantModeConfig{AccessMode: store.AccessSingle, SingleAccountID: x})
+	dev2, _ := f.device(t2)
+	_, _ = f.coord.EnsureTenantDeviceAutoGrant(ctx, dev2)
+	if _, err := f.st.UpdateTenantWithSync(t2, store.TenantInput{
+		Name: "T2-ManagedSame", Status: "active", MaxDevices: 5,
+		Pools: []store.TenantPoolInput{{PoolID: pX, ExpiresAt: expShort}},
+		Mode:  managedConfig(store.SwapPolicyManual, 3, false),
+	}, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	f.coord.SyncTenantDevices(ctx, t2)
+	open2, _ := f.st.ListDeviceOpenGrants(dev2)
+	if len(open2) != 1 || !open2[0].ViaPool || !open2[0].FollowPoolExpiry || open2[0].EndsAt != expShort {
+		t.Fatalf("same-account single->managed must bind to pool expiry: %+v", open2)
+	}
+
+	// 2. single -> pool_free without covering pool must retire the old direct grant via ExpireGrants.
+	t3 := f.tenant(&store.TenantModeConfig{AccessMode: store.AccessSingle, SingleAccountID: x})
+	dev3, _ := f.device(t3)
+	_, _ = f.coord.EnsureTenantDeviceAutoGrant(ctx, dev3)
+	if _, err := f.st.UpdateTenantWithSync(t3, store.TenantInput{
+		Name: "T3-Free", Status: "active", MaxDevices: 5,
+		Pools: []store.TenantPoolInput{{PoolID: pY, ExpiresAt: 0}},
+		Mode:  &store.TenantModeConfig{AccessMode: store.AccessPoolFree},
+	}, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.coord.ExpireGrants(); err != nil {
+		t.Fatal(err)
+	}
+	if g, valid, _ := f.st.CheckActiveGrantValid(dev3); g != nil && valid {
+		t.Fatalf("single->pool_free must retire uncovered direct grant: %+v", g)
+	}
+
+	// 3. pool_managed with P1 (expiring) + P2 (permanent): when P1 expires, RunTick auto-rebinds to P2!
+	z := f.account("managed-z", "cg-z", store.GrantShare, "plus")
+	pZ := f.pool(z)
+	if _, err := f.st.UpdateTenantWithSync(t1, store.TenantInput{
+		Name: "T1-Managed", Status: "active", MaxDevices: 5,
+		Pools: []store.TenantPoolInput{
+			{PoolID: pY, ExpiresAt: expShort},
+			{PoolID: pZ, ExpiresAt: 0},
+		},
+		Mode: managedConfig(store.SwapPolicyManual, 3, false),
+	}, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	drain(ch1)
+	f.advance(3 * time.Hour)
+	f.coord.RunTick(ctx)
+	waitPush(t, ch1, z)
+	ta1, _ := f.st.GetTenantAccess(t1)
+	if ta1.CurrentAccountID != z {
+		t.Fatalf("expired P1 must auto-rebind managed tenant to P2: %+v", ta1)
+	}
+
+	// 4. Voluntary return of a Mode B lease on the still-current account must NOT immediately re-lease it.
+	bAcc := f.account("lease-b", "cg-b", store.GrantLease, "plus")
+	tB := f.tenant(&store.TenantModeConfig{AccessMode: store.AccessSingle, SingleAccountID: bAcc})
+	devB, chB := f.device(tB)
+	if ok, err := f.coord.EnsureTenantDeviceAutoGrant(ctx, devB); err != nil || !ok {
+		t.Fatalf("single lease auto grant: ok=%v err=%v", ok, err)
+	}
+	waitPush(t, chB, bAcc)
+	gB, _, _ := f.st.CheckActiveGrantValid(devB)
+	accB, _, err := f.st.GetAccountTokens(bAcc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retBundle := vault.TokenBundle{AuthMode: "chatgpt", AccessToken: "at-returned", RefreshToken: "rt-voluntary-returned", ChatGPTAccountID: accB.ChatGPTAccountID}
+	nextGen, err := f.st.StageLeaseReturnUpload(gB.ID, bAcc, devB, accB.Generation, retBundle, accB.ChatGPTAccountID, accB.ChatGPTUserID, accB.ATExpiresAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.ConfirmLeaseReturnWipe(gB.ID, bAcc, devB, nextGen, true); err != nil {
+		t.Fatal(err)
+	}
+	f.coord.AfterLeaseReturned(ctx, devB, bAcc)
+	if gAfter, _, _ := f.st.CheckActiveGrantValid(devB); gAfter != nil {
+		t.Fatalf("voluntary return of current account must not re-lease: %+v", gAfter)
+	}
+
+	// 5. Concurrent ApproveSwap / RejectSwap on the same pending request allows only one winner.
+	a1 := f.account("race-1", "cg-r1", store.GrantShare, "plus")
+	a2 := f.account("race-2", "cg-r2", store.GrantShare, "plus")
+	pRace := f.pool(a1, a2)
+	tRace := f.tenant(managedConfig(store.SwapPolicyManual, 3, false), pRace)
+	devR, _ := f.device(tRace)
+	_, _ = f.coord.EnsureTenantDeviceAutoGrant(ctx, devR)
+	swOut, err := f.coord.RequestSwap(ctx, tRace, devR, store.SwapSourcePortal, "test")
+	if err != nil || swOut.Status != store.SwapPending {
+		t.Fatalf("create pending swap: %+v %v", swOut, err)
+	}
+	errCh := make(chan error, 2)
+	go func() { _, e := f.coord.ApproveSwap(ctx, swOut.RequestID, "", "ok", "platform"); errCh <- e }()
+	go func() { errCh <- f.coord.RejectSwap(swOut.RequestID, "no", "platform") }()
+	e1, e2 := <-errCh, <-errCh
+	if (e1 == nil) == (e2 == nil) {
+		t.Fatalf("expected exactly one winner between Approve and Reject: e1=%v e2=%v", e1, e2)
+	}
+}

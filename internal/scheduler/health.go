@@ -45,8 +45,9 @@ func (r ProbeResult) Detail() string {
 }
 
 type l3Entry struct {
-	at     time.Time
-	result ProbeResult
+	at         time.Time
+	generation int64
+	result     ProbeResult
 }
 
 type healthState struct {
@@ -70,12 +71,12 @@ func (c *Coordinator) SetL3Cooldown(d time.Duration) {
 	h.mu.Unlock()
 }
 
-func (c *Coordinator) cachedL3(accountID string) (ProbeResult, bool) {
+func (c *Coordinator) cachedL3(accountID string, generation int64) (ProbeResult, bool) {
 	h := c.healthState()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	e, ok := h.l3[accountID]
-	if !ok || h.cooldown <= 0 || c.store.Now().Sub(e.at) >= h.cooldown {
+	if !ok || h.cooldown <= 0 || e.generation != generation || c.store.Now().Sub(e.at) >= h.cooldown {
 		return ProbeResult{}, false
 	}
 	r := e.result
@@ -83,10 +84,17 @@ func (c *Coordinator) cachedL3(accountID string) (ProbeResult, bool) {
 	return r, true
 }
 
-func (c *Coordinator) rememberL3(r ProbeResult) {
+func (c *Coordinator) rememberL3(r ProbeResult, generation int64) {
 	h := c.healthState()
 	h.mu.Lock()
-	h.l3[r.AccountID] = l3Entry{at: c.store.Now(), result: r}
+	h.l3[r.AccountID] = l3Entry{at: c.store.Now(), generation: generation, result: r}
+	h.mu.Unlock()
+}
+
+func (c *Coordinator) invalidateL3(accountID string) {
+	h := c.healthState()
+	h.mu.Lock()
+	delete(h.l3, accountID)
 	h.mu.Unlock()
 }
 
@@ -115,7 +123,9 @@ func chatgptID(acc store.Account, bundle vault.TokenBundle) string {
 
 // probeLocked runs one probe level under the account lock, verifying plain
 // 401s with a single refresh when (and only when) the server owns the RT.
-func (c *Coordinator) probeLocked(ctx context.Context, acc store.Account, bundle vault.TokenBundle, level string) (ProbeResult, *oauth.UsageResult, error) {
+// It returns both the persisted ProbeResult and rawStatus (this level's own
+// classification before merging with deeper persisted verdicts).
+func (c *Coordinator) probeLocked(ctx context.Context, acc store.Account, bundle vault.TokenBundle, level string) (ProbeResult, string, *oauth.UsageResult, error) {
 	fn := c.usageProbe
 	if level == oauth.ProbeL3Responses {
 		fn = c.responsesProbe
@@ -170,7 +180,7 @@ func (c *Coordinator) probeLocked(ctx context.Context, acc store.Account, bundle
 	upd := store.HealthUpdate{AccountID: acc.ID, ProbeLevel: level, Count401: count401}
 	if usage != nil {
 		if err := c.store.SaveAccountQuota(acc.ID, usage.Quota); err != nil {
-			return ProbeResult{}, usage, err
+			return ProbeResult{}, "", usage, err
 		}
 		expected := h.ExpectedPlanType
 		if expected == "" && oauth.IsPaidPlan(acc.PlanType) {
@@ -185,7 +195,7 @@ func (c *Coordinator) probeLocked(ctx context.Context, acc store.Account, bundle
 	upd.Status, upd.Code, upd.Reason, upd.ResetAt, upd.Strike403 = cl.Status, cl.Code, cl.Reason, cl.ResetAt, cl.Strike403
 	saved, err := c.store.ApplyAccountHealth(upd)
 	if err != nil {
-		return ProbeResult{}, usage, err
+		return ProbeResult{}, "", usage, err
 	}
 	if cl.TeamLinked {
 		if ids, err := c.store.MarkTeamLinkedBanned(acc.ChatGPTAccountID, acc.ID, cl.Code, "同工作区账号已停用"); err != nil {
@@ -199,7 +209,7 @@ func (c *Coordinator) probeLocked(ctx context.Context, acc store.Account, bundle
 		q := usage.Quota
 		res.Quota = &q
 	}
-	return res, usage, probeErr
+	return res, cl.Status, usage, probeErr
 }
 
 // recordRefreshHealth is the L1 hook called from every server-side refresh.
@@ -214,6 +224,9 @@ func (c *Coordinator) recordRefreshHealth(acc store.Account, err error) {
 		cl := oauth.ClassifyError(err, c.store.Now())
 		if cl.NeedsRefreshVerify && cl.Status == oauth.HealthProbeError {
 			cl.Code, cl.Reason = "refresh_http_401", "刷新被拒绝，待复核"
+		}
+		if cl.HTTPStatus == 429 && cl.Status == oauth.HealthRateLimited {
+			cl.Status, cl.Code, cl.Reason, cl.ResetAt = oauth.HealthProbeError, "oauth_rate_limited", "令牌接口限流，暂不判定账号限流", 0
 		}
 		upd.Status, upd.Code, upd.Reason, upd.ResetAt = cl.Status, cl.Code, cl.Reason, cl.ResetAt
 		if cl.TeamLinked {
@@ -242,26 +255,26 @@ func (c *Coordinator) probeAccount(ctx context.Context, accountID string, deep b
 	if err != nil {
 		return ProbeResult{}, err
 	}
-	res, _, err := c.probeLocked(ctx, acc, bundle, oauth.ProbeL2Usage)
+	res, rawStatus, _, err := c.probeLocked(ctx, acc, bundle, oauth.ProbeL2Usage)
 	if res.AccountID == "" {
 		return res, err
 	}
-	if !deep || res.Status != oauth.HealthHealthy {
+	if !deep || rawStatus != oauth.HealthHealthy {
 		return res, nil
-	}
-	if cached, ok := c.cachedL3(accountID); ok {
-		return cached, nil
 	}
 	acc, bundle, err = c.store.GetAccountTokens(accountID)
 	if err != nil {
 		return res, nil
 	}
-	l3, _, err := c.probeLocked(ctx, acc, bundle, oauth.ProbeL3Responses)
+	if cached, ok := c.cachedL3(accountID, acc.Generation); ok {
+		return cached, nil
+	}
+	l3, _, _, err := c.probeLocked(ctx, acc, bundle, oauth.ProbeL3Responses)
 	if l3.AccountID == "" {
 		return res, err
 	}
 	l3.Quota = res.Quota
-	c.rememberL3(l3)
+	c.rememberL3(l3, acc.Generation)
 	return l3, nil
 }
 
@@ -273,7 +286,7 @@ func (c *Coordinator) checkUsageHealth(ctx context.Context, accountID string) (s
 		unlock()
 		return store.QuotaSnapshot{}, err
 	}
-	res, usage, err := c.probeLocked(ctx, acc, bundle, oauth.ProbeL2Usage)
+	res, _, usage, err := c.probeLocked(ctx, acc, bundle, oauth.ProbeL2Usage)
 	unlock()
 	if store.IsSevereHealth(res.Status) {
 		c.RunSilentSwapPass(ctx)

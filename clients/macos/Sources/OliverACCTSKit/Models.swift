@@ -441,7 +441,7 @@ public struct AccountSwitcherItem: Identifiable, Equatable, Sendable {
 /// Concise, plain-language presentation helpers (zero internal protocol jargon).
 public enum MinimalDisplay {
     public static func swapControlState(for snapshot: LocalSnapshot) -> SwapControlState {
-        guard snapshot.enrolled else { return .hidden }
+        guard snapshot.enrolled, snapshot.tenantAccessMode == "pool_managed" else { return .hidden }
         if snapshot.pendingSwap == true { return .pending }
         if snapshot.canRequestSwap == true { return .available }
         return .hidden

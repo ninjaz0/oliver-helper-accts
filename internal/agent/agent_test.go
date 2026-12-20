@@ -1118,3 +1118,21 @@ func TestRenewIdentityLostResponseKeepsBothKeys(t *testing.T) {
 		t.Fatal("retry lost a recoverable identity")
 	}
 }
+
+func TestPermanentGrantUpdateClearsStaleEndsAt(t *testing.T) {
+	g := newGateway(t, "", "", time.Hour)
+	push := leasePush()
+	push.EndsAt = time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)
+	g.push(push)
+	if got := g.d.CurrentState().EndsAt; got == "" {
+		t.Fatal("expected initial finite endsAt")
+	}
+	// Server updates grant_state to permanent (endsAt omitted / empty string).
+	state := grantMessage("grant_state")
+	state.EndsAt = ""
+	g.send(state)
+	g.barrier()
+	if got := g.d.CurrentState().EndsAt; got != "" {
+		t.Fatalf("permanent grant_state must clear stale local endsAt, got %q", got)
+	}
+}
