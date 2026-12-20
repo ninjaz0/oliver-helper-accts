@@ -647,10 +647,11 @@ func TestTenantSnapshotWhitelistsPoolsAndRedactsForeignOwner(t *testing.T) {
 	}
 }
 
-func TestConcurrentTenantGrantQuota(t *testing.T) {
+func TestConcurrentTenantGrantsHaveNoABCap(t *testing.T) {
 	st := openTestStore(t)
 	for _, kind := range []string{GrantShare, GrantLease} {
-		tenant, err := st.CreateTenant(TenantInput{Username: NewID("u"), Password: "password-123456", Name: kind, MaxDevices: 12, MaxSharedGrants: 2, MaxLeases: 2}, "platform")
+		// MaxSharedGrants and MaxLeases default to 0 and must not cap Mode A or Mode B grants.
+		tenant, err := st.CreateTenant(TenantInput{Username: NewID("u"), Password: "password-123456", Name: kind, MaxDevices: 12}, "platform")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -678,12 +679,150 @@ func TestConcurrentTenantGrantQuota(t *testing.T) {
 		for range 12 {
 			if err := <-results; err == nil {
 				success++
-			} else if !errors.Is(err, ErrConflict) {
-				t.Fatal(err)
+			} else {
+				t.Fatalf("unexpected %s grant error: %v", kind, err)
 			}
 		}
-		if success != 2 {
-			t.Fatalf("%s grants admitted: %d", kind, success)
+		if success != 12 {
+			t.Fatalf("%s grants admitted: %d, want 12", kind, success)
+		}
+	}
+}
+
+func TestSharedAccountUnlimitedAndActiveUsersCount(t *testing.T) {
+	st := openTestStore(t)
+	now := time.Date(2026, 12, 20, 6, 0, 0, 0, time.UTC)
+	st.SetClock(func() time.Time { return now })
+
+	accID, _, _, err := st.UpsertAccount(AccountUpsertInput{
+		Label: "共享大号", Email: "shared@example.com", ChatGPTAccountID: "cg-shared",
+		DispatchMode: GrantShare, SetDispatchMode: true,
+		ATExpiresAt: now.Add(4 * time.Hour).Unix(),
+		Bundle:      vault.TokenBundle{AccessToken: "at-s", RefreshToken: "rt-s", ChatGPTAccountID: "cg-shared"},
+		Actor:       "platform",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc2ID, _, _, err := st.UpsertAccount(AccountUpsertInput{
+		Label: "共享备号", Email: "shared2@example.com", ChatGPTAccountID: "cg-shared-2",
+		DispatchMode: GrantShare, SetDispatchMode: true, MaxShared: 1, SetMaxShared: true,
+		ATExpiresAt: now.Add(4 * time.Hour).Unix(),
+		Bundle:      vault.TokenBundle{AccessToken: "at-s2", RefreshToken: "rt-s2", ChatGPTAccountID: "cg-shared-2"},
+		Actor:       "platform",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	poolID, err := st.CreatePool("共享池", "", []string{accID, acc2ID}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Updating account metadata with omitted maxShared (0) must succeed.
+	if err := st.UpdateAccountMetaWithMode(accID, "共享大号-改", "", GrantShare, 0, []string{poolID}, "platform"); err != nil {
+		t.Fatalf("UpdateAccountMetaWithMode with maxShared=0 failed: %v", err)
+	}
+
+	// 3 distinct tenants, 7 devices total (> legacy default max_shared=5), with MaxSharedGrants=0.
+	t1, err := st.CreateTenant(TenantInput{Username: "u1", Password: "password-123456", Name: "用户一", MaxDevices: 5, PoolIDs: []string{poolID}}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t2, err := st.CreateTenant(TenantInput{Username: "u2", Password: "password-123456", Name: "用户二", MaxDevices: 5, PoolIDs: []string{poolID}}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t3, err := st.CreateTenant(TenantInput{Username: "u3", Password: "password-123456", Name: "用户三", MaxDevices: 5, PoolIDs: []string{poolID}}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var t3Grants []string
+	var t1Dev1 string
+	for _, tc := range []struct {
+		tid   string
+		count int
+	}{{t1, 2}, {t2, 3}, {t3, 2}} {
+		for i := range tc.count {
+			dev := registerTestDevice(t, st, tc.tid)
+			if tc.tid == t1 && i == 0 {
+				t1Dev1 = dev.ID
+			}
+			if _, _, err := st.ValidateGrantPreconditions(accID, dev.ID, GrantShare, tc.tid, 120); err != nil {
+				t.Fatalf("ValidateGrantPreconditions failed for %s dev %d: %v", tc.tid, i, err)
+			}
+			g, _, err := st.CreateShareGrant(accID, dev.ID, tc.tid, 120, "tenant:"+tc.tid)
+			if err != nil {
+				t.Fatalf("CreateShareGrant failed for %s dev %d: %v", tc.tid, i, err)
+			}
+			if tc.tid == t3 {
+				t3Grants = append(t3Grants, g.ID)
+			}
+		}
+	}
+
+	// Verify platform snapshot reports 7 grants and 3 distinct concurrent users.
+	pSnap, err := st.BuildSnapshot("platform", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotPlatform *AccountSnapshot
+	for i := range pSnap.Accounts {
+		if pSnap.Accounts[i].ID == accID {
+			gotPlatform = &pSnap.Accounts[i]
+			break
+		}
+	}
+	if gotPlatform == nil || gotPlatform.ActiveGrants != 7 || gotPlatform.ActiveUsers != 3 {
+		t.Fatalf("platform snapshot want activeGrants=7 activeUsers=3, got %+v", gotPlatform)
+	}
+
+	// Verify tenant snapshot reports own grants (2) and global concurrent users (3).
+	tSnap, err := st.BuildSnapshot("tenant", t1, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotTenant *AccountSnapshot
+	for i := range tSnap.Accounts {
+		if tSnap.Accounts[i].ID == accID {
+			gotTenant = &tSnap.Accounts[i]
+			break
+		}
+	}
+	if gotTenant == nil || gotTenant.ActiveGrants != 2 || gotTenant.ActiveUsers != 3 {
+		t.Fatalf("tenant snapshot want activeGrants=2 activeUsers=3, got %+v", gotTenant)
+	}
+
+	// Also verify RotateShareGrant onto acc2 (which has legacy max_shared=1) works even when acc2 already has 1 grant.
+	d2 := registerTestDevice(t, st, t2)
+	if _, _, err := st.CreateShareGrant(acc2ID, d2.ID, t2, 120, "platform"); err != nil {
+		t.Fatalf("seed acc2 grant failed: %v", err)
+	}
+	gExtra, _, err := st.CreateShareGrant(acc2ID, t1Dev1, t1, 120, "platform")
+	if err != nil {
+		t.Fatalf("second grant on max_shared=1 account failed: %v", err)
+	}
+	if _, _, err := st.ReleaseGrant(gExtra.ID, t1, false, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.RotateShareGrant(t3Grants[0], acc2ID, t3, "platform"); err != nil {
+		t.Fatalf("RotateShareGrant onto max_shared=1 account with active grant failed: %v", err)
+	}
+
+	// Release remaining t3 grant on accID -> accID now has 5 grants across 2 users (t1 & t2).
+	if _, _, err := st.ReleaseGrant(t3Grants[1], t3, false, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	pSnap, err = st.BuildSnapshot("platform", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range pSnap.Accounts {
+		if pSnap.Accounts[i].ID == accID {
+			if pSnap.Accounts[i].ActiveGrants != 5 || pSnap.Accounts[i].ActiveUsers != 2 {
+				t.Fatalf("after t3 release want activeGrants=5 activeUsers=2, got %+v", pSnap.Accounts[i])
+			}
 		}
 	}
 }

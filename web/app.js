@@ -530,7 +530,7 @@ function renderAccountTable(snap) {
             <th>模式 / 状态</th>
             <th>AT / 代际</th>
             <th>5h / 7d 额度</th>
-            <th>配额 / 池</th>
+            <th>使用 / 池</th>
             <th class="actions-heading">操作</th>
           </tr>
         </thead>
@@ -542,6 +542,11 @@ function renderAccountTable(snap) {
             const poolNames = (a.poolIds || []).map((pid) => (poolsById.get(pid) ? poolsById.get(pid).name : pid));
             const canServerRefresh = a.refreshOwner === 'server' && a.hasRefreshToken && (a.mode === 'idle' || a.mode === 'shared');
             const showModeStatus = a.mode !== 'idle' || !a.dispatchMode;
+            const usageText = a.dispatchMode === 'lease'
+              ? (a.activeGrants > 0 ? '独占中' : '空闲')
+              : (a.activeUsers === 0
+                ? '0 人使用'
+                : (a.activeGrants > a.activeUsers ? `${a.activeUsers} 人 · ${a.activeGrants} 台` : `${a.activeUsers} 人使用`));
             return `<tr>
               <td>
                 <div class="cell-main">${esc(a.label)} ${a.planType ? `<span class="badge badge--neutral">${esc(a.planType)}</span>` : ''}</div>
@@ -562,7 +567,7 @@ function renderAccountTable(snap) {
               </td>
               <td>${renderQuotaMini(a.quota, state.quotaRefreshing && !a.quota)}</td>
               <td>
-                <div class="cell-main num">${a.dispatchMode === 'lease' ? (a.activeGrants > 0 ? '独占中' : '1 / 1') : `${a.activeGrants} / ${a.maxShared}`}</div>
+                <div class="cell-main num">${usageText}</div>
                 <div class="cell-sub">${poolNames.length ? esc(poolNames.join('、')) : '—'}</div>
               </td>
               <td>
@@ -604,7 +609,7 @@ function renderTenantsAndPools(snap) {
       ${snap.tenants.length === 0
         ? `<div class="empty"><div class="empty__title">暂无租户</div><button type="button" class="btn btn--primary" data-action="new-tenant">新建租户</button></div>`
         : `<div class="table-wrap"><table>
-            <thead><tr><th>租户</th><th>状态 / 到期</th><th>配额</th><th>账号池</th><th class="actions-heading">操作</th></tr></thead>
+            <thead><tr><th>租户</th><th>状态 / 到期</th><th>设备 / 授权</th><th>账号池</th><th class="actions-heading">操作</th></tr></thead>
             <tbody>
               ${snap.tenants.map((t) => {
                 const pNames = (t.poolIds || []).map((pid) => (poolsById.get(pid) ? poolsById.get(pid).name : pid));
@@ -619,7 +624,7 @@ function renderTenantsAndPools(snap) {
                   </td>
                   <td class="num">
                     <div>设备 ${t.activeDevices}/${t.maxDevices}</div>
-                    <div class="cell-sub">A ${t.activeShared}/${t.maxSharedGrants} · B ${t.activeLeases}/${t.maxLeases}</div>
+                    <div class="cell-sub">A 共享 ${t.activeShared} · B 独占 ${t.activeLeases}</div>
                   </td>
                   <td>${pNames.length ? esc(pNames.join('、')) : '<span class="muted">—</span>'}</td>
                   <td>
@@ -918,7 +923,6 @@ function openOnboardingModal(reauthAccount = null) {
   const isReauth = Boolean(reauthAccount);
   const defaultLabel = reauthAccount ? reauthAccount.label : '';
   const defaultProxy = reauthAccount ? reauthAccount.proxyUrl : '';
-  const defaultMax = reauthAccount ? reauthAccount.maxShared : 5;
 
   openModal(
     isReauth ? `重新登录 · ${reauthAccount.label}` : '接入账号',
@@ -939,15 +943,9 @@ function openOnboardingModal(reauthAccount = null) {
           </div>
         </div>
 
-        <div class="form-grid">
-          <div class="field">
-            <label class="field__label" for="ob-label">备注</label>
-            <input id="ob-label" class="input" value="${esc(defaultLabel)}" placeholder="留空使用邮箱">
-          </div>
-          <div class="field" id="ob-max-wrap" ${dispatchMode === 'lease' ? 'hidden' : ''}>
-            <label class="field__label" for="ob-max">共享上限</label>
-            <input id="ob-max" class="input num" type="number" min="1" max="1000" value="${defaultMax}">
-          </div>
+        <div class="field">
+          <label class="field__label" for="ob-label">备注</label>
+          <input id="ob-label" class="input" value="${esc(defaultLabel)}" placeholder="留空使用邮箱">
         </div>
 
         <div class="field">
@@ -970,7 +968,6 @@ function openOnboardingModal(reauthAccount = null) {
     for (const el of e.currentTarget.querySelectorAll('[data-dm]')) {
       el.classList.toggle('is-active', el === btn);
     }
-    $('#ob-max-wrap').hidden = dispatchMode === 'lease';
   });
   $('#onboard-tabs').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-m]');
@@ -993,7 +990,6 @@ function openOnboardingModal(reauthAccount = null) {
     label: $('#ob-label').value.trim(),
     proxyUrl: $('#ob-proxy').value.trim(),
     dispatchMode,
-    maxShared: dispatchMode === 'lease' ? 1 : (Number($('#ob-max').value) || 5),
     reauthAccountId: reauthAccount ? reauthAccount.id : '',
   });
 
@@ -1192,15 +1188,9 @@ function openEditAccountModal(acc) {
           </div>
           ${modeLocked ? '<span class="field__hint">收回当前授权后可切换模式</span>' : ''}
         </div>
-        <div class="form-grid">
-          <div class="field">
-            <label class="field__label" for="ea-label">备注</label>
-            <input id="ea-label" class="input" required value="${esc(acc.label)}">
-          </div>
-          <div class="field" id="ea-max-wrap" ${dispatchMode === 'lease' ? 'hidden' : ''}>
-            <label class="field__label" for="ea-max">共享上限</label>
-            <input id="ea-max" class="input num" type="number" min="1" max="1000" value="${acc.maxShared}">
-          </div>
+        <div class="field">
+          <label class="field__label" for="ea-label">备注</label>
+          <input id="ea-label" class="input" required value="${esc(acc.label)}">
         </div>
         <div class="field">
           <label class="field__label" for="ea-proxy">出口代理（可选）</label>
@@ -1229,7 +1219,6 @@ function openEditAccountModal(acc) {
       for (const el of e.currentTarget.querySelectorAll('[data-dm]')) {
         el.classList.toggle('is-active', el === btn);
       }
-      $('#ea-max-wrap').hidden = dispatchMode === 'lease';
     });
   }
   $('#edit-acc-form').addEventListener('submit', async (e) => {
@@ -1245,7 +1234,6 @@ function openEditAccountModal(acc) {
         proxyUrl: $('#ea-proxy').value.trim(),
         // '' keeps the stored mode server-side; never switch while grants are open.
         dispatchMode: modeLocked ? (acc.dispatchMode || '') : dispatchMode,
-        maxShared: dispatchMode === 'lease' ? 1 : (Number($('#ea-max').value) || 5),
         poolIds,
       });
       toast('已保存', 'success');
@@ -1299,16 +1287,6 @@ function openTenantModal(existing = null) {
             <input id="tf-exp" class="input" type="date" value="${esc(expDate)}">
           </div>
         </div>
-        <div class="form-grid">
-          <div class="field">
-            <label class="field__label" for="tf-share">A 共享上限</label>
-            <input id="tf-share" class="input num" type="number" min="0" value="${existing ? existing.maxSharedGrants : 10}">
-          </div>
-          <div class="field">
-            <label class="field__label" for="tf-lease">B 独占上限</label>
-            <input id="tf-lease" class="input num" type="number" min="0" value="${existing ? existing.maxLeases : 2}">
-          </div>
-        </div>
         ${existing ? `
         <div class="field">
           <label class="field__label" for="tf-status">状态</label>
@@ -1345,8 +1323,6 @@ function openTenantModal(existing = null) {
       password: $('#tf-pass').value,
       planName: $('#tf-plan').value.trim(),
       maxDevices: Number($('#tf-dev').value) || 10,
-      maxSharedGrants: Number($('#tf-share').value) || 0,
-      maxLeases: Number($('#tf-lease').value) || 0,
       expiresAt: editedDate === expDate ? originalExpiry : editedDate,
       poolIds,
     };
@@ -1445,7 +1421,7 @@ function openGrantModal() {
     const eligibleAccounts = snap.accounts.filter((a) => {
       if (a.refreshOwner !== 'server') return false;
       if (kind === 'share') {
-        return a.dispatchMode === 'share' && (a.mode === 'idle' || a.mode === 'shared') && a.activeGrants < a.maxShared;
+        return a.dispatchMode === 'share' && (a.mode === 'idle' || a.mode === 'shared');
       }
       return a.dispatchMode === 'lease' && a.mode === 'idle' && a.hasRefreshToken;
     });
@@ -1470,7 +1446,7 @@ function openGrantModal() {
                 ? '<option value="">请重新选择</option>' : ''}
               ${eligibleAccounts.length === 0
                 ? '<option value="">无可用账号</option>'
-                : eligibleAccounts.map((a) => `<option value="${esc(a.id)}" ${a.id === accountId ? 'selected' : ''}>${esc(a.label)}${kind === 'share' ? ` (${a.activeGrants}/${a.maxShared})` : ''}</option>`).join('')}
+                : eligibleAccounts.map((a) => `<option value="${esc(a.id)}" ${a.id === accountId ? 'selected' : ''}>${esc(a.label)}${kind === 'share' ? ` (${a.activeUsers} 人使用)` : ''}</option>`).join('')}
             </select>
           </div>
 

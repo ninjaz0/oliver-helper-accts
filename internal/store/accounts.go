@@ -354,10 +354,7 @@ func (s *Store) UpdateAccountMetaWithMode(id, label, proxyURL, dispatchMode stri
 	if dispatchMode != "" && dispatchMode != GrantShare && dispatchMode != GrantLease {
 		return fmt.Errorf("%w: 分发模式仅支持 share 或 lease", ErrInvalid)
 	}
-	if dispatchMode == GrantLease {
-		maxShared = 1
-	}
-	if maxShared < 1 || maxShared > 1000 {
+	if maxShared < 0 || maxShared > 1000 {
 		return fmt.Errorf("%w: 共享上限须为 1-1000", ErrInvalid)
 	}
 	now := s.now().Unix()
@@ -370,7 +367,8 @@ func (s *Store) UpdateAccountMetaWithMode(id, label, proxyURL, dispatchMode stri
 	// A snapshot only exposes the proxy origin. Preserve hidden credentials
 	// when the administrator submits an unchanged proxy field.
 	var curProxy, curDispatch, curMode string
-	if err := tx.QueryRow(`SELECT proxy_url, dispatch_mode, mode FROM accounts WHERE id=?`, id).Scan(&curProxy, &curDispatch, &curMode); errors.Is(err, sql.ErrNoRows) {
+	var curMax int
+	if err := tx.QueryRow(`SELECT proxy_url, dispatch_mode, mode, max_shared FROM accounts WHERE id=?`, id).Scan(&curProxy, &curDispatch, &curMode, &curMax); errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	} else if err != nil {
 		return err
@@ -401,6 +399,12 @@ func (s *Store) UpdateAccountMetaWithMode(id, label, proxyURL, dispatchMode stri
 	}
 	if dispatchMode == GrantLease {
 		maxShared = 1
+	} else if maxShared <= 0 {
+		if curMax >= 2 && curMax <= 1000 {
+			maxShared = curMax
+		} else {
+			maxShared = 5
+		}
 	}
 	if strings.TrimSpace(proxyURL) == s.redactProxy(curProxy) {
 		proxyURL = curProxy

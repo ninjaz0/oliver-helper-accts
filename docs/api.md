@@ -116,8 +116,8 @@
       "generation": 4,
       "proxyUrl": "http://10.0.0.2:7890",
       "hasRefreshToken": true,
-      "maxShared": 5,
       "activeGrants": 2,
+      "activeUsers": 2,
       "atExpiresAt": "2026-12-20T01:00:00Z",
       "lastRefreshAt": "2026-12-19T14:50:00Z",
       "lastError": "",
@@ -216,7 +216,7 @@
 ### 3.1 方式一：设备码登录（推荐，服务器免浏览器）
 
 - **`POST /api/accounts/login/device/start`**
-  - 请求：`{"label": "主号-02", "proxyUrl": "", "maxShared": 5, "reauthAccountId": ""}`（`reauthAccountId` 非空时用于对 `needs_relogin` / `lease_lost` 账号重新登录）
+  - 请求：`{"label": "主号-02", "proxyUrl": "", "dispatchMode": "share", "reauthAccountId": ""}`（`reauthAccountId` 非空时用于对 `needs_relogin` / `lease_lost` 账号重新登录）
   - 响应 `200`：
     ```json
     {
@@ -248,7 +248,7 @@
 ### 3.2 方式二：1455 回调 URL 粘贴（PKCE S256）
 
 - **`POST /api/accounts/login/pkce/start`**
-  - 请求：`{"label": "主号-03", "proxyUrl": "", "maxShared": 5, "reauthAccountId": ""}`
+  - 请求：`{"label": "主号-03", "proxyUrl": "", "dispatchMode": "share", "reauthAccountId": ""}`
   - 响应 `200`：
     ```json
     {
@@ -270,7 +270,7 @@
     {
       "label": "导入账号-01",
       "proxyUrl": "",
-      "maxShared": 5,
+      "dispatchMode": "share",
       "forceRefresh": true,
       "reauthAccountId": "",
       "payload": "{ ...粘贴 auth.json 或 sub2api 导出 JSON... }"
@@ -280,8 +280,8 @@
 
 ### 3.4 账号维护操作
 
-- **`PATCH /api/accounts/{id}`**：修改标签、代理、共享上限、所属账号池
-  - 请求：`{"label": "主号-01", "proxyUrl": "http://...", "maxShared": 8, "poolIds": ["pool_xxx"]}`
+- **`PATCH /api/accounts/{id}`**：修改标签、代理、分发模式、所属账号池
+  - 请求：`{"label": "主号-01", "proxyUrl": "http://...", "dispatchMode": "share", "poolIds": ["pool_xxx"]}`
   - 响应 `200`：`{"ok": true}`
 - **`POST /api/accounts/{id}/refresh`**：手动触发一次服务端刷新（仅当 `refreshOwner == "server"` 时允许）
   - 请求：`{}` -> 响应 `200`：`{"ok": true, "generation": 5, "atExpiresAt": "..."}`
@@ -297,10 +297,10 @@
 ## 4. 租户与账号池接口（仅平台管理员）
 
 - **`POST /api/tenants`**
-  - 请求：`{"name": "Acme 研发组", "username": "acme", "password": "至少 6 位", "planName": "Team Pro", "maxDevices": 10, "maxSharedGrants": 10, "maxLeases": 2, "expiresAt": "2027-01-19T00:00:00Z", "poolIds": ["pool_xxx"]}`（`username` 与 `password` 必填；`expiresAt` 可空字符串表示永不过期）
+  - 请求：`{"name": "Acme 研发组", "username": "acme", "password": "至少 6 位", "planName": "Team Pro", "maxDevices": 10, "expiresAt": "2027-01-19T00:00:00Z", "poolIds": ["pool_xxx"]}`（`username` 与 `password` 必填；`expiresAt` 可空字符串表示永不过期；不设 A/B 授权数量上限）
   - 响应 `200`：`{"id": "ten_xxx"}`
 - **`PATCH /api/tenants/{id}`**
-  - 请求：`{"name": "...", "username": "...", "password": "留空不修改", "status": "active"|"suspended", "planName": "...", "maxDevices": 10, "maxSharedGrants": 10, "maxLeases": 2, "expiresAt": "...", "poolIds": ["pool_xxx"]}`
+  - 请求：`{"name": "...", "username": "...", "password": "留空不修改", "status": "active"|"suspended", "planName": "...", "maxDevices": 10, "expiresAt": "...", "poolIds": ["pool_xxx"]}`
   - 响应 `200`：`{"ok": true}`（修改密码会立即吊销该租户全部浏览器会话；已配置的登录账号不可清空）
 - **`POST /api/pools`**
   - 请求：`{"name": "Plus 共享池", "description": "...", "accountIds": ["acc_xxx"]}`
@@ -342,7 +342,7 @@
   - 约束：
     - A/B 模式在同一账号上互斥；`lease` 要求账号当前为 `idle` 且拥有真实 `refresh_token`。
     - 每台设备同一时刻最多持有 1 个活跃授权（避免本地 `~/.codex/auth.json` 冲突）。
-    - 租户需在有效期内、状态 `active`，且未超过 `maxSharedGrants` / `maxLeases`。
+    - 租户需在有效期内、状态 `active`（不限制 A 共享账号并发数与租户 A/B 授权上限）。
   - 响应 `200`：`{"id": "grt_xxx", "generation": 5, "pushed": true}`
 - **`POST /api/grants/{id}/release`**
   - 请求：`{"force": false}`

@@ -274,16 +274,14 @@ function render() {
       <div class="quota-card">
         <div class="quota-card__top">
           <span class="quota-card__label">A 共享</span>
-          <span class="quota-card__num">${tenant.activeShared} / ${tenant.maxSharedGrants}</span>
+          <span class="quota-card__num">${tenant.activeShared}</span>
         </div>
-        <progress class="meter meter--brand" max="100" value="${pct(tenant.activeShared, tenant.maxSharedGrants)}"></progress>
       </div>
       <div class="quota-card">
         <div class="quota-card__top">
           <span class="quota-card__label">B 独占</span>
-          <span class="quota-card__num">${tenant.activeLeases} / ${tenant.maxLeases}</span>
+          <span class="quota-card__num">${tenant.activeLeases}</span>
         </div>
-        <progress class="meter meter--success" max="100" value="${pct(tenant.activeLeases, tenant.maxLeases)}"></progress>
       </div>
     </section>
 
@@ -302,13 +300,13 @@ function render() {
                 a.dispatchMode === 'lease'
                   ? (a.mode === 'idle' && a.hasRefreshToken)
                   : a.dispatchMode === 'share'
-                    && (a.mode === 'idle' || a.mode === 'shared') && a.activeGrants < a.maxShared
+                    && (a.mode === 'idle' || a.mode === 'shared')
               );
               return `<div class="acc-tile">
                 <div class="acc-tile__head">
                   <div>
                     <div class="cell-main">${esc(a.label)}</div>
-                    <div class="cell-sub">${esc(a.planType || 'ChatGPT')}${a.dispatchMode === 'share' ? ` · ${a.activeGrants}/${a.maxShared}` : ''}</div>
+                    <div class="cell-sub">${esc(a.planType || 'ChatGPT')}${a.dispatchMode === 'share' ? ` · ${a.activeUsers} 人使用` : ''}</div>
                   </div>
                   <div class="cell-badges">
                     <span class="badge ${dm.cls}">${esc(dm.label)}</span>
@@ -425,7 +423,7 @@ function openGrantModal(preselectAccountId = '') {
   function draw(accountId = preselectAccountId, deviceId = '') {
     const eligible = snap.accounts.filter((a) => {
       if (a.refreshOwner !== 'server') return false;
-      if (kind === 'share') return a.dispatchMode === 'share' && (a.mode === 'idle' || a.mode === 'shared') && a.activeGrants < a.maxShared;
+      if (kind === 'share') return a.dispatchMode === 'share' && (a.mode === 'idle' || a.mode === 'shared');
       return a.dispatchMode === 'lease' && a.mode === 'idle' && a.hasRefreshToken;
     });
     const eligibleDevices = snap.devices.filter((d) => d.status === 'active' && (kind === 'share' || !leased.has(d.id)));
@@ -447,7 +445,7 @@ function openGrantModal(preselectAccountId = '') {
                 ? '<option value="">请重新选择</option>' : ''}
               ${eligible.length === 0
                 ? '<option value="">无可用账号</option>'
-                : eligible.map((a) => `<option value="${esc(a.id)}" ${a.id === accountId ? 'selected' : ''}>${esc(a.label)}${kind === 'share' ? ` (${a.activeGrants}/${a.maxShared})` : ''}</option>`).join('')}
+                : eligible.map((a) => `<option value="${esc(a.id)}" ${a.id === accountId ? 'selected' : ''}>${esc(a.label)}${kind === 'share' ? ` (${a.activeUsers} 人使用)` : ''}</option>`).join('')}
             </select>
           </div>
           <div class="field">
