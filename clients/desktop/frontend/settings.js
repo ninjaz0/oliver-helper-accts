@@ -584,13 +584,9 @@ function renderGeneral(snap, v) {
     // Turning hosting back on is refused while a conflict or pending return is open.
     // Checked only while idle: during its own dialog and call the switch stays focusable.
     const blockOn = !bg.enabled && lc.canEnableHosting === false;
-<<<<<<< HEAD
-    bgToggle.disabled = !bg.supported || bg.systemStatus === 'notFound' || ro || !!S.bgBusy || blockOn;
-=======
-    bgToggle.disabled = !bg.supported || ro || (blockOn && !S.bgBusy);
+    bgToggle.disabled = !bg.supported || bg.systemStatus === 'notFound' || ro || (blockOn && !S.bgBusy);
     toggleBusy(bgToggle, !!S.bgBusy);
     const sysWarn = !!bg.needsApprovalAction || bg.systemStatus === 'requiresApproval' || bg.systemStatus === 'notFound';
->>>>>>> aninjaz/audit-desktop-lifecycle
     const bgDisabledReason = !bg.supported
       ? '移动到「应用程序」文件夹后可用'
       : ro
