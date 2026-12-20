@@ -172,6 +172,7 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 		s.coord.PushCurrentStateToDevice(dev.ID)
 		return nil, true
 	case "heartbeat_ack":
+		reply.ConnID = stream.id
 		if v.Decision != "active" {
 			s.hub.Deactivate(dev.ID, stream.id)
 		}

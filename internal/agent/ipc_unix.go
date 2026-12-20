@@ -34,9 +34,11 @@ type ipcPush struct {
 }
 
 type ipcPeer struct {
-	conn *net.UnixConn
-	mu   sync.Mutex
-	enc  *json.Encoder
+	conn   *net.UnixConn
+	mu     sync.Mutex
+	enc    *json.Encoder
+	pushes chan any
+	done   chan struct{}
 }
 
 func (p *ipcPeer) writeJSON(v any) error {
@@ -181,12 +183,22 @@ func serveUnixListener(ctx context.Context, c *Core, sock *unixSocket) {
 			_ = p.conn.Close()
 		}
 	}
-	unsubscribe := c.Subscribe(func(event string, data any) {
+	// Feed the per-peer FIFO directly so a response cannot overtake
+	// the snapshot emitted by that same operation.
+	c.subMu.Lock()
+	c.subSeq++
+	id := c.subSeq
+	c.sinks[id] = func(event string, data any) {
 		for _, p := range snapshotPeers() {
-			_ = p.writeJSON(ipcPush{Event: event, Data: data})
+			select {
+			case p.pushes <- ipcPush{Event: event, Data: data}:
+			default:
+				p.conn.Close()
+			}
 		}
-	})
-	defer unsubscribe()
+	}
+	c.subMu.Unlock()
+	defer func() { c.subMu.Lock(); delete(c.sinks, id); c.subMu.Unlock() }()
 
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
@@ -216,7 +228,7 @@ func serveUnixListener(ctx context.Context, c *Core, sock *unixSocket) {
 			conn.Close()
 			continue
 		}
-		peer := &ipcPeer{conn: conn, enc: json.NewEncoder(conn)}
+		peer := &ipcPeer{conn: conn, enc: json.NewEncoder(conn), pushes: make(chan any, 32), done: make(chan struct{})}
 		peersMu.Lock()
 		if closed {
 			peersMu.Unlock()
@@ -226,6 +238,20 @@ func serveUnixListener(ctx context.Context, c *Core, sock *unixSocket) {
 		peers[peer] = struct{}{}
 		peersMu.Unlock()
 		wg.Go(func() {
+			for {
+				select {
+				case <-peer.done:
+					return
+				case push := <-peer.pushes:
+					if peer.writeJSON(push) != nil {
+						peer.conn.Close()
+						return
+					}
+				}
+			}
+		})
+		wg.Go(func() {
+			defer close(peer.done)
 			defer func() {
 				peersMu.Lock()
 				delete(peers, peer)
@@ -245,6 +271,16 @@ func servePeer(ctx context.Context, c *Core, peer *ipcPeer) {
 		_ = peer.writeJSON(ipcPush{Event: "snapshot", Data: snap})
 	}
 
+	compatible := c.LegacyV1
+	parent := false
+	defer func() {
+		if parent {
+			c.parent.Store(false)
+			c.mu.Lock()
+			c.cancelRun()
+			c.mu.Unlock()
+		}
+	}()
 	scanner := bufio.NewScanner(peer.conn)
 	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
 	for scanner.Scan() {
@@ -256,13 +292,34 @@ func servePeer(ctx context.Context, c *Core, peer *ipcPeer) {
 			_ = peer.writeJSON(ipcResponse{OK: false, Error: "请求格式无效"})
 			continue
 		}
+		if req.Method == "hello" {
+			var p helloParams
+			compatible = json.Unmarshal(req.Params, &p) == nil && p.ProtocolVersion == 2
+			if compatible && p.SessionParent && c.HostMode == "session" && !parent {
+				if !c.parent.CompareAndSwap(false, true) {
+					_ = peer.writeJSON(ipcResponse{ID: req.ID, Error: "已有本次运行的父连接"})
+					return
+				}
+				parent = true
+				c.opMu.Lock()
+				_ = c.startDaemonLocked()
+				c.opMu.Unlock()
+			}
+		} else if !compatible && IsAllowedCoreMethod(req.Method) && req.Method != "get_snapshot" && req.Method != "export_diagnostics" && !(req.Method == "prepare_shutdown" && c.HostMode == "background") {
+			if peer.writeJSON(ipcResponse{ID: req.ID, Error: "请先协商兼容的本地协议"}) != nil {
+				return
+			}
+			continue
+		}
 		// Call sanitizes every error before it crosses the transport boundary.
 		data, err := c.Call(ctx, req.Method, req.Params)
 		resp := ipcResponse{ID: req.ID, OK: err == nil, Data: data}
 		if err != nil {
 			resp.Error = err.Error()
 		}
-		if werr := peer.writeJSON(resp); werr != nil {
+		select {
+		case peer.pushes <- resp:
+		default:
 			return
 		}
 	}

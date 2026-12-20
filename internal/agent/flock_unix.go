@@ -18,7 +18,11 @@ func AcquireStateLock(stateDir string) (func(), error) {
 		return nil, err
 	}
 	_ = os.Chmod(stateDir, 0700)
-	lockPath := filepath.Join(stateDir, "agent.lock")
+
+	return acquireFileLock(filepath.Join(stateDir, "agent.lock"))
+}
+
+func acquireFileLock(lockPath string) (func(), error) {
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("打开状态目录锁失败: %w", err)

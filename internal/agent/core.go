@@ -34,6 +34,7 @@ var (
 // CoreMethods is the complete whitelist of operations accepted by Core.Call.
 // Every transport (Unix socket, Wails in-process bindings) goes through this list.
 var CoreMethods = []string{
+	"hello", "stop_hosting", "retry_pending_return", "resolve_conflict", "set_hosting_intent",
 	"get_snapshot",
 	"check_update",
 	"apply_update",
@@ -67,7 +68,13 @@ type taggedDaemonEvent struct {
 	ev  DaemonEvent
 }
 
+type delivery struct {
+	event string
+	data  any
+}
 type coreSubscriber struct {
+	queue  chan delivery
+	stop   chan struct{}
 	fn     func(event string, data any)
 	active atomic.Bool
 }
@@ -76,6 +83,22 @@ type coreSubscriber struct {
 // all UI operations. It is transport-agnostic: the Unix socket server (ServeUnix) and
 // in-process desktop shells both drive it through Run, Call, Subscribe and Snapshot.
 type Core struct {
+	// Set before Run. LegacyV1 is an explicit compatibility opt-in, never
+	// inferred from enrollment, UI preferences or a failed v2 handshake.
+	HostMode                     string
+	LegacyV1                     bool
+	Now, NowMono                 func() time.Time
+	DesktopRunning               func() bool
+	lifeMu                       sync.Mutex
+	life                         Lifecycle
+	invalidLife, upgradeRequired bool
+	confirm                      *confirmation
+	parent                       atomic.Bool
+	locks                        homeLocks
+	cancelStream                 context.CancelFunc
+	cancelRun                    context.CancelFunc
+	runDone                      chan struct{}
+
 	stateDir      string
 	identityPath  string
 	tokenPath     string
@@ -112,6 +135,7 @@ type Core struct {
 	logs                   []LocalLogEntry
 
 	eventCh         chan taggedDaemonEvent
+	returnRequests  chan uint64
 	grantsRefreshCh chan struct{}
 	runCtx          context.Context
 
@@ -128,6 +152,7 @@ type Core struct {
 	stopHooks map[uint64]func()
 	hookSeq   uint64
 
+	sinks  map[uint64]func(string, any)
 	subMu  sync.Mutex
 	subs   map[uint64]*coreSubscriber
 	subSeq uint64
@@ -144,6 +169,12 @@ func NewCore(stateDir, identityPath string, explicitHomes []string) (*Core, erro
 		identityPath = filepath.Join(stateDir, "device.pem")
 	}
 	c := &Core{
+		HostMode:              "embedded",
+		life:                  emptyLife(),
+		locks:                 homeLocks{},
+		DesktopRunning:        isPlatformDesktopAppRunning,
+		Now:                   time.Now,
+		NowMono:               time.Now,
 		stateDir:              stateDir,
 		identityPath:          identityPath,
 		tokenPath:             filepath.Join(stateDir, "device-token"),
@@ -153,9 +184,11 @@ func NewCore(stateDir, identityPath string, explicitHomes []string) (*Core, erro
 		connectionState:       "unenrolled",
 		cloudGrants:           []store.DeviceGrantView{},
 		eventCh:               make(chan taggedDaemonEvent, 128),
+		returnRequests:        make(chan uint64, 1),
 		grantsRefreshCh:       make(chan struct{}, 1),
 		stateCh:               make(chan struct{}),
 		stopHooks:             make(map[uint64]func()),
+		sinks:                 map[uint64]func(string, any){},
 		subs:                  make(map[uint64]*coreSubscriber),
 		cfg: UIConfig{
 			ServerURL:      defaultServerURLFromEnv(),
@@ -194,11 +227,7 @@ func NewCore(stateDir, identityPath string, explicitHomes []string) (*Core, erro
 // StateDir returns the data directory this Core manages.
 func (c *Core) StateDir() string { return c.stateDir }
 
-// Run acquires the stateDir lock, captures any pre-existing personal login, starts the
-// event pump, grants refresher and personal watcher, auto-connects if enrolled, and
-// blocks until ctx is cancelled. On shutdown it stops the daemon, flushes Desktop,
-// drains in-flight calls and releases the lock. Run returns nil after a normal
-// shutdown and may be called again afterwards.
+// Run owns both lock sets from cold recovery through local shutdown.
 func (c *Core) Run(ctx context.Context) error {
 	return c.run(ctx, nil)
 }
@@ -212,6 +241,10 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 		c.mu.Unlock()
 		return ErrCoreRunning
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	c.cancelRun = cancel
+	c.runDone = make(chan struct{})
 	c.running = true
 	c.attempts++
 	attempt := c.attempts
@@ -220,6 +253,7 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
+		close(c.runDone)
 		c.running = false
 		c.ready = false
 		c.signalStateLocked()
@@ -236,11 +270,19 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	}
 	// Runs last: stop hooks (socket removal) happen while the lock is still held.
 	defer unlock()
+	defer c.locks.release()
 	defer c.runStopHooks()
+	if err := c.initializeLocal(); err != nil {
+		c.mu.Lock()
+		c.lockErr = err
+		c.lockErrAt = attempt
+		c.mu.Unlock()
+		return err
+	}
 
 	c.mu.Lock()
 	c.runCtx = ctx
-	shouldStart := c.isEnrolledLocked()
+	shouldStart := !c.invalidLife && c.isEnrolledLocked() && (c.LegacyV1 || c.canResume(c.cfg))
 	c.mu.Unlock()
 
 	// Capture any pre-existing personal login BEFORE the cloud daemon can push over auth.json.
@@ -263,6 +305,7 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	}
 
 	var wg sync.WaitGroup
+	wg.Go(func() { c.deadlineLoop(ctx) })
 	wg.Go(func() { c.eventPump(ctx) })
 	wg.Go(func() { c.grantsRefreshLoop(ctx) })
 	wg.Go(func() { c.personalWatchLoop(ctx, watchFP, watchKey) })
@@ -289,10 +332,10 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	c.signalStateLocked()
 	c.mu.Unlock()
 
+	c.Desktop.CancelPending()
 	c.opMu.Lock()
-	c.stopDaemonLocked()
-	if c.Desktop != nil {
-		_ = c.Desktop.Flush()
+	if err := c.prepareShutdownLocked(); err != nil {
+		log.Printf("本地收尾未完成: %s", oauth.SanitizeError(err))
 	}
 	c.opMu.Unlock()
 	wg.Wait()
@@ -400,6 +443,12 @@ func (c *Core) Call(ctx context.Context, method string, params json.RawMessage) 
 		return nil, err
 	}
 	defer release()
+	c.mu.Lock()
+	run := c.runCtx
+	c.mu.Unlock()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(run, cancel)()
 	data, err := c.dispatch(ctx, method, params)
 	if err != nil {
 		return data, errors.New(oauth.SanitizeError(err))
@@ -407,22 +456,31 @@ func (c *Core) Call(ctx context.Context, method string, params json.RawMessage) 
 	return data, nil
 }
 
-// Subscribe registers fn for every event Core emits ("snapshot", "update_progress",
-// "connection", "grant", "return_progress", "cert_expired", "revoked", ...). fn runs
-// synchronously on the emitting goroutine without any Core lock held; it must not
-// block for long and must not call mutating Call methods synchronously (the emitter
-// may hold the operation lock). unsubscribe is idempotent and safe to call from fn.
-func (c *Core) Subscribe(fn func(event string, data any)) (unsubscribe func()) {
+// Subscribe isolates each consumer. A saturated queue drops only that
+// consumer's events, never a deadline check or another subscriber.
+func (c *Core) Subscribe(fn func(string, any)) func() {
 	if fn == nil {
 		return func() {}
 	}
-	sub := &coreSubscriber{fn: fn}
+	sub := &coreSubscriber{fn: fn, queue: make(chan delivery, 32), stop: make(chan struct{})}
 	sub.active.Store(true)
 	c.subMu.Lock()
 	c.subSeq++
 	id := c.subSeq
 	c.subs[id] = sub
 	c.subMu.Unlock()
+	go func() {
+		for sub.active.Load() {
+			select {
+			case <-sub.stop:
+				return
+			case item := <-sub.queue:
+				if sub.active.Load() {
+					c.deliver(sub, item.event, item.data)
+				}
+			}
+		}
+	}()
 	return func() {
 		if !sub.active.Swap(false) {
 			return
@@ -430,27 +488,42 @@ func (c *Core) Subscribe(fn func(event string, data any)) (unsubscribe func()) {
 		c.subMu.Lock()
 		delete(c.subs, id)
 		c.subMu.Unlock()
+		close(sub.stop)
 	}
 }
 
-// emit delivers one event to a snapshot of the current subscribers without holding
-// c.mu or c.subMu, so subscribers may re-enter Snapshot or unsubscribe.
 func (c *Core) emit(event string, data any) {
 	c.subMu.Lock()
-	ids := make([]uint64, 0, len(c.subs))
-	for id := range c.subs {
-		ids = append(ids, id)
+	defer c.subMu.Unlock()
+	for _, enqueue := range c.sinks {
+		enqueue(event, data)
 	}
-	slices.Sort(ids) // deterministic, registration order
-	subs := make([]*coreSubscriber, 0, len(ids))
-	for _, id := range ids {
-		subs = append(subs, c.subs[id])
-	}
-	c.subMu.Unlock()
-	for _, sub := range subs {
-		if sub.active.Load() {
-			c.deliver(sub, event, data)
+	for _, sub := range c.subs {
+		select {
+		case sub.queue <- delivery{event, data}:
+		default:
 		}
+	}
+}
+
+// ShutdownLocal requests the same local-only exit as process cancellation.
+func (c *Core) ShutdownLocal(ctx context.Context) error {
+	c.mu.Lock()
+	if !c.running {
+		c.mu.Unlock()
+		return nil
+	}
+	c.ready = false
+	c.cancelRun()
+	done := c.runDone
+	c.mu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 

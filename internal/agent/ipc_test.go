@@ -169,6 +169,7 @@ func TestLocalIPCServerEndToEndAndZeroTokenLeakage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ipcSrv.LegacyV1 = true // This fixture exercises the legacy auto-dispatch protocol.
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- ipcSrv.Serve(ctx) }()
@@ -398,6 +399,7 @@ func TestLocalIPCUnifiedMultiAccountSwitching(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ipcSrv.LegacyV1 = true // This fixture exercises the legacy auto-dispatch protocol.
 	ipcSrv.PersonalWatchInterval = 25 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -630,6 +632,7 @@ func TestLocalIPCPasswordLoginAndLogout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ipcSrv.LegacyV1 = true // This fixture exercises the legacy auto-dispatch protocol.
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- ipcSrv.Serve(ctx) }()
@@ -814,6 +817,7 @@ func TestLocalIPCAutomaticPersonalDetection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ipcSrv.LegacyV1 = true // This fixture exercises the legacy auto-dispatch protocol.
 	ipcSrv.PersonalWatchInterval = 25 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -977,6 +981,7 @@ func TestLocalIPCStartupAutoSaveWhenEnrolled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ipcSrv.LegacyV1 = true // This fixture exercises the legacy auto-dispatch protocol.
 	ipcSrv.PersonalWatchInterval = 25 * time.Millisecond
 	ipcSrv.Desktop = agent.NewDesktopManager(&mockDesktopController{})
 	ctx, cancel := context.WithCancel(context.Background())

@@ -111,6 +111,7 @@ func TestCoreInProcessRunCallSubscribe(t *testing.T) {
 	var mu sync.Mutex
 	var events []string
 	var lastSnap LocalSnapshot
+	delivered := make(chan struct{}, 4)
 	unsub := c.Subscribe(func(event string, data any) {
 		// Re-entering Core from a subscriber must not deadlock.
 		_ = c.Snapshot()
@@ -122,6 +123,7 @@ func TestCoreInProcessRunCallSubscribe(t *testing.T) {
 		events = append(events, event)
 		if s, ok := data.(LocalSnapshot); ok && event == "snapshot" {
 			lastSnap = s
+			delivered <- struct{}{}
 		}
 	})
 	var selfCalls atomic.Int32
@@ -144,6 +146,11 @@ func TestCoreInProcessRunCallSubscribe(t *testing.T) {
 	for _, notify := range []bool{false, true} {
 		if _, err := c.Call(context.Background(), "update_preferences", json.RawMessage(`{"notifyExpiry":`+map[bool]string{true: "true", false: "false"}[notify]+`}`)); err != nil {
 			t.Fatal(err)
+		}
+		select {
+		case <-delivered:
+		case <-time.After(time.Second):
+			t.Fatal("subscriber timeout")
 		}
 		mu.Lock()
 		got := lastSnap.Config.NotifyExpiry
@@ -331,6 +338,7 @@ func TestCoreRunCancelledMidFlight(t *testing.T) {
 
 	c, _ := newTestCore(t)
 	c.mu.Lock()
+	c.LegacyV1 = true
 	c.cfg.ServerURL = "http://" + ln.Addr().String()
 	c.cfg.InsecureLocal = true
 	c.mu.Unlock()
@@ -538,6 +546,9 @@ func TestSnapshotContainsNoSecrets(t *testing.T) {
 		_ = json.Unmarshal(p, &f)
 		addSecret(f.Tokens.IDToken)
 		if err := os.WriteFile(filepath.Join(home, "auth.json"), p, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.syncPersonal(); err != nil {
 			t.Fatal(err)
 		}
 		check("personal stash")

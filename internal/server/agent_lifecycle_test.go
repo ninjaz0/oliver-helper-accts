@@ -91,14 +91,15 @@ func TestV2PermanentShareAndRevocation(t *testing.T) {
 		t.Fatal("verification granted dispatch or wrong metadata")
 	}
 	m := activation(r)
-	if ack := c.request(m, "activated"); ack["endsAt"] != "" || ack["connId"] == nil {
+	activated := c.request(m, "activated")
+	if activated["endsAt"] != "" || activated["connId"] == nil {
 		t.Fatal("bad activation")
 	}
 	if push := c.read("token_push"); push["grantId"] != g.ID {
 		t.Fatal("unexpected grant")
 	}
 	m.Type = "heartbeat"
-	if ack := c.request(m, "heartbeat_ack"); ack["decision"] != "active" || ack["endsAt"] != "" {
+	if ack := c.request(m, "heartbeat_ack"); ack["decision"] != "active" || ack["endsAt"] != "" || ack["connId"] != activated["connId"] {
 		t.Fatal("invalid heartbeat")
 	}
 	if _, _, err = f.store.ReleaseGrant(g.ID, "", false, "platform"); err != nil {

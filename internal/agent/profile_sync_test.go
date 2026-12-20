@@ -111,6 +111,7 @@ func TestProfileSyncRealtimeReconnectAndPullNow(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		ipcSrv.LegacyV1 = true // This fixture exercises the legacy auto-dispatch protocol.
 		ipcSrv.PersonalWatchInterval = time.Hour
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
@@ -266,6 +267,7 @@ func TestProfileSyncMTLSAuthModeAndEnrollClearsUsername(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ipcSrv.LegacyV1 = true // This fixture exercises the legacy auto-dispatch protocol.
 	ipcSrv.PersonalWatchInterval = time.Hour
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -405,6 +407,7 @@ func TestProfileSyncLegacyServerCompatibilityAndNoOpAvoidsWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ipcSrv.LegacyV1 = true // This fixture exercises the legacy auto-dispatch protocol.
 	ipcSrv.PersonalWatchInterval = time.Hour
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -521,6 +524,7 @@ func TestProfileSyncIdentityGenAndOutOfOrderProtection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		ipcSrv.LegacyV1 = true // This fixture exercises the legacy auto-dispatch protocol.
 		ipcSrv.PersonalWatchInterval = time.Hour
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
@@ -633,6 +637,7 @@ func TestProfileSyncIdentityGenAndOutOfOrderProtection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		ipcSrv.LegacyV1 = true // This fixture exercises the legacy auto-dispatch protocol.
 		ipcSrv.PersonalWatchInterval = time.Hour
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)

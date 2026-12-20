@@ -99,6 +99,7 @@ func TestLocalIPCRequestSwapManagedPool(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ipcSrv.LegacyV1 = true // This fixture exercises the legacy auto-dispatch protocol.
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- ipcSrv.Serve(ctx) }()

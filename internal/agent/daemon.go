@@ -97,6 +97,7 @@ type Daemon struct {
 	// mu protects actor startup/shutdown and serializes standalone CLI operations.
 	// While Run is active only the actor touches the fields below opCh.
 	mu                   sync.Mutex
+	pullV2               chan struct{}
 	opCh                 chan func()
 	state                LocalState
 	cachedShare          *CodexAuthTokens
@@ -209,6 +210,9 @@ func (d *Daemon) loadLocalState() error {
 		return err
 	}
 	if raw != nil {
+		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return errors.New(badState)
+		}
 		if err := json.Unmarshal(raw, &d.state); err != nil {
 			return err
 		}
@@ -675,6 +679,9 @@ func (d *Daemon) runOps(ops <-chan func(), done chan<- struct{}) {
 
 // Enroll registers this device using a one-time enrollment code and pins its client certificate.
 func Enroll(ctx context.Context, serverURL string, hc *http.Client, code, name string, codexHomes []string) (deviceID, tenantName string, err error) {
+	return enrollDevice(ctx, serverURL, hc, code, name, codexHomes, nil)
+}
+func enrollDevice(ctx context.Context, serverURL string, hc *http.Client, code, name string, codexHomes []string, tenantID *string) (deviceID, tenantName string, err error) {
 	hostname, _ := os.Hostname()
 	payload := map[string]any{
 		"code":     strings.TrimSpace(code),
@@ -690,6 +697,9 @@ func Enroll(ctx context.Context, serverURL string, hc *http.Client, code, name s
 		return "", "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if tenantID != nil {
+		req.Header.Set("X-Accts-Protocol", "2")
+	}
 	res, err := hc.Do(req)
 	if err != nil {
 		return "", "", err
@@ -700,11 +710,15 @@ func Enroll(ctx context.Context, serverURL string, hc *http.Client, code, name s
 		return "", "", fmt.Errorf("注册失败 (%d): %s", res.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var out struct {
+		TenantID   string `json:"tenantId"`
 		DeviceID   string `json:"deviceId"`
 		TenantName string `json:"tenantName"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
 		return "", "", err
+	}
+	if tenantID != nil {
+		*tenantID = out.TenantID
 	}
 	return out.DeviceID, out.TenantName, nil
 }
@@ -730,6 +744,9 @@ func FetchRemoteState(ctx context.Context, serverURL string, hc *http.Client) (m
 
 // Login authenticates with username + password via POST /agent/v1/login and returns a revocable device token.
 func Login(ctx context.Context, serverURL string, hc *http.Client, username, password, name string, codexHomes []string) (deviceID, tenantName, token string, err error) {
+	return loginDevice(ctx, serverURL, hc, username, password, name, codexHomes, nil)
+}
+func loginDevice(ctx context.Context, serverURL string, hc *http.Client, username, password, name string, codexHomes []string, tenantID *string) (deviceID, tenantName, token string, err error) {
 	hostname, _ := os.Hostname()
 	if strings.TrimSpace(name) == "" {
 		name = hostname
@@ -749,6 +766,9 @@ func Login(ctx context.Context, serverURL string, hc *http.Client, username, pas
 		return "", "", "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if tenantID != nil {
+		req.Header.Set("X-Accts-Protocol", "2")
+	}
 	res, err := hc.Do(req)
 	if err != nil {
 		return "", "", "", err
@@ -765,6 +785,7 @@ func Login(ctx context.Context, serverURL string, hc *http.Client, username, pas
 		return "", "", "", fmt.Errorf("登录失败 (%d)", res.StatusCode)
 	}
 	var out struct {
+		TenantID   string `json:"tenantId"`
 		DeviceID   string `json:"deviceId"`
 		TenantName string `json:"tenantName"`
 		Token      string `json:"token"`
@@ -774,6 +795,9 @@ func Login(ctx context.Context, serverURL string, hc *http.Client, username, pas
 	}
 	if out.DeviceID == "" || out.Token == "" {
 		return "", "", "", errors.New("服务端返回登录信息不完整")
+	}
+	if tenantID != nil {
+		*tenantID = out.TenantID
 	}
 	return out.DeviceID, out.TenantName, out.Token, nil
 }
@@ -1564,7 +1588,8 @@ func (d *Daemon) readLease() (hub.AgentMessage, error) {
 		return (id.ChatGPTAccountID != "" && id.ChatGPTAccountID != account) ||
 			(st.ChatGPTUserID != "" && id.ChatGPTUserID != "" && id.ChatGPTUserID != st.ChatGPTUserID)
 	}
-	if (st.ChatGPTAccountID != "" && account != st.ChatGPTAccountID) ||
+	if (m.ChatGPTUserID == "" || ui.ChatGPTUserID == "" || ui.ChatGPTUserID != m.ChatGPTUserID || account == "" || m.ChatGPTAccountID == "" || m.AccountID != st.AccountID || m.Mode != "lease" || m.Generation > st.Generation) ||
+		(st.ChatGPTAccountID != "" && account != st.ChatGPTAccountID) ||
 		(m.ChatGPTAccountID != "" && account != m.ChatGPTAccountID) ||
 		conflict(ui) || (t.IDToken != "" && conflict(oauth.ExtractUserInfo("", t.AccessToken))) {
 		if !d.personalSwitch {
@@ -1622,6 +1647,11 @@ func (d *Daemon) scanLease(request string) (*hub.AgentMessage, error) {
 	d.pendingUpload = &upload
 	d.state = st
 	if err := d.saveLocalStateLocked(); err != nil {
+		return nil, err
+	}
+	// Only promote a new fingerprint after the queue and matching
+	// generation are durable. Never bless a second, intervening disk edit.
+	if err := d.pinRotation(upload); err != nil {
 		return nil, err
 	}
 	return &upload, nil
@@ -1943,4 +1973,32 @@ func RenewIdentity(ctx context.Context, serverURL string, hc *http.Client, ident
 func hashToken(tok string) string {
 	sum := sha256.Sum256([]byte(tok))
 	return hex.EncodeToString(sum[:])
+}
+
+func (d *Daemon) pinRotation(upload hub.AgentMessage) error {
+	codexWriteMu.Lock()
+	defer codexWriteMu.Unlock()
+	m, err := d.Writer.ReadPrimaryMarker()
+	if err != nil {
+		return err
+	}
+	raw, err := readRegularFile(filepath.Join(d.Writer.PrimaryHome(), "auth.json"))
+	if err != nil {
+		return err
+	}
+	var doc CodexAuthFile
+	if m.Phase != phaseManaged || m.Mode != "lease" || m.GrantID != upload.GrantID || m.AccountID != upload.AccountID || m.Generation > upload.Generation || json.Unmarshal(raw, &doc) != nil || doc.Tokens.RefreshToken != upload.RefreshToken || doc.Tokens.AccessToken != upload.AccessToken || doc.Tokens.IDToken != upload.IDToken {
+		return errors.New(changedLogin)
+	}
+	if fileSHA256(raw) == m.AuthSHA256 {
+		return nil
+	}
+	if !m.matchesLease(raw) {
+		return errors.New(changedLogin)
+	}
+	m.Generation = upload.Generation
+	m.AuthSHA256 = fileSHA256(raw)
+	m.AccessSHA256 = hashToken(upload.AccessToken)
+	m.RefreshSHA256 = hashToken(upload.RefreshToken)
+	return m.write(d.Writer.PrimaryHome(), phaseManaged)
 }

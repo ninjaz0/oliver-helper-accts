@@ -67,6 +67,11 @@ func personalSyncKey(ps PersonalSync) string {
 
 // syncPersonal runs one automatic personal-login scan using the current daemon state.
 func (c *Core) syncPersonal() (PersonalSync, error) {
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	if c.invalidLife || len(c.life.Conflicts) != 0 || c.life.Op != nil || c.life.PendingReturn != nil || c.life.TargetGrant != nil {
+		return PersonalSync{}, nil
+	}
 	c.mu.Lock()
 	d := c.daemon
 	homes := DiscoverCodexHomes(c.cfg.CodexHomes)

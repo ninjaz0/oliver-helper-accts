@@ -1,0 +1,462 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"runtime/debug"
+	"slices"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+)
+
+type helloParams struct {
+	ProtocolVersion int             `json:"protocolVersion"`
+	ClientType      string          `json:"clientType"`
+	ClientBuild     json.RawMessage `json:"clientBuild"`
+	SessionParent   bool            `json:"sessionParent"`
+}
+
+func (c *Core) hello(raw json.RawMessage) (any, error) {
+	var p helloParams
+	if json.Unmarshal(raw, &p) != nil {
+		return nil, errors.New("握手参数无效")
+	}
+	build := "dev"
+	if info, ok := debug.ReadBuildInfo(); ok {
+		build = info.Main.Version
+	}
+	return map[string]any{"protocolVersion": 2, "schemaVersion": SnapshotSchemaVersion, "build": build, "hostMode": c.HostMode, "supportedMethods": slices.Clone(CoreMethods), "compatible": p.ProtocolVersion == 2}, nil
+}
+func (c *Core) permitted() bool {
+	return (c.HostMode != "session" || c.parent.Load()) && !c.invalidLife && len(c.life.Conflicts) == 0 && c.life.PendingReturn == nil && c.life.Op == nil &&
+		(c.life.Intent == "auto" || c.life.Intent == "session" && (c.HostMode == "embedded" || c.HostMode == "session" && c.parent.Load()))
+}
+func (c *Core) canResume(cfg UIConfig) bool {
+	t := c.life.TargetGrant
+	return c.permitted() && t != nil && t.ServerURL == cfg.ServerURL && t.TenantID != "" && (cfg.TenantID == "" || cfg.TenantID == t.TenantID) && t.DeviceID != "" && t.DeviceID == cfg.DeviceID && t.GrantID != "" && (t.Mode == "share" || t.Mode == "lease")
+}
+func (c *Core) allowChange(method string) error {
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	if c.invalidLife {
+		return errors.New(badState)
+	}
+	switch method {
+	case "stop_hosting", "retry_pending_return", "resolve_conflict", "set_hosting_intent", "prepare_shutdown", "disconnect", "renew_cert", "update_preferences":
+		return nil
+	}
+	if len(c.life.Conflicts) > 0 {
+		return errors.New(changedLogin)
+	}
+	if c.life.PendingReturn != nil {
+		return errors.New(pendingHint)
+	}
+	if method == "login" || method == "enroll" {
+		c.mu.Lock()
+		d := c.daemon
+		c.mu.Unlock()
+		if c.life.TargetGrant != nil || d.CurrentState().GrantID != "" {
+			return errors.New("请先停止托管")
+		}
+	}
+	return nil
+}
+func (c *Core) clearChoice() error {
+	c.lifeMu.Lock()
+	c.life.Epoch++
+	c.life.TargetGrant = nil
+	err := c.saveLife()
+	c.lifeMu.Unlock()
+	if err != nil {
+		return err
+	}
+	return c.prepareShutdownLocked()
+}
+func (c *Core) selectCloud(id string) (any, error) {
+	c.lifeMu.Lock()
+	allowed := c.permitted()
+	c.lifeMu.Unlock()
+	if !allowed {
+		return nil, errors.New("请先明确开启托管并处理待办")
+	}
+	if err := c.clearChoice(); err != nil {
+		return nil, err
+	}
+	if err := c.startStream(id); err != nil {
+		return nil, err
+	}
+	return c.Snapshot(), nil
+}
+func (c *Core) lifecycleCall(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	var p struct{ Intent, Action, Path, OpID string }
+	if len(raw) > 0 && json.Unmarshal(raw, &p) != nil {
+		return nil, errors.New("参数格式无效")
+	}
+	switch method {
+	case "stop_hosting":
+		return c.stopHosting(ctx, p.OpID, "stop", false)
+	case "retry_pending_return":
+		return c.stopHosting(ctx, "", "", true)
+	case "set_hosting_intent":
+		if !validIntent(p.Intent) {
+			return nil, errors.New("无效托管选项")
+		}
+		if p.Intent == "stopped" {
+			return c.stopHosting(ctx, p.OpID, "stop", false)
+		}
+		c.lifeMu.Lock()
+		c.life.Epoch++
+		c.life.Intent = p.Intent
+		c.life.TargetGrant = nil
+		err := c.saveLife()
+		c.lifeMu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		if err := c.prepareShutdownLocked(); err != nil {
+			return nil, err
+		}
+	case "resolve_conflict":
+		if p.Action != "keep_local" && p.Action != "recheck" {
+			return nil, errors.New("无效冲突操作")
+		}
+		c.lifeMu.Lock()
+		if p.Action == "keep_local" {
+			c.life.Intent = "stopped"
+			c.life.TargetGrant = nil
+		}
+		c.life.Epoch++
+		err := c.saveLife()
+		c.lifeMu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		c.stopDaemonLocked()
+		c.lifeMu.Lock()
+		for path := range c.life.Conflicts {
+			if p.Path == "" || p.Path == path {
+				delete(c.life.Conflicts, path)
+			}
+		}
+		err = c.cleanup(c.daemon)
+		resolved := len(c.life.Conflicts) == 0
+		c.lifeMu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		if resolved {
+			c.mu.Lock()
+			c.lastError = ""
+			c.desktopHint = false
+			c.mu.Unlock()
+			if err = c.startDaemonLocked(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	snap := c.Snapshot()
+	c.emit("snapshot", snap)
+	return snap, nil
+}
+
+type StopResult struct {
+	OpID          string         `json:"opId"`
+	LocalCleaned  bool           `json:"localCleaned"`
+	CloudReturned bool           `json:"cloudReturned"`
+	PendingReturn *PendingReturn `json:"pendingReturn"`
+	ReceiptStatus string         `json:"receiptStatus"`
+	Snapshot      LocalSnapshot  `json:"snapshot"`
+}
+
+func (c *Core) queueReturn(st LocalState, reason string) {
+	if c.life.PendingReturn != nil || st.GrantID == "" {
+		return
+	}
+	c.mu.Lock()
+	device := c.cfg.DeviceID
+	c.mu.Unlock()
+	p := &PendingReturn{DeviceID: device, GrantID: st.GrantID, AccountID: st.AccountID, Stage: "uploading", Reason: reason, ReceiptStatus: "unknown", UpdatedAt: time.Now(), FinalGeneration: st.ReturnUploadedGen}
+	if p.FinalGeneration > 0 {
+		p.Stage = "confirming"
+	}
+	c.life.PendingReturn = p
+}
+func (c *Core) returnCurrent(ctx context.Context) (any, error) {
+	res, err := c.stopHosting(ctx, "", "user_return", false)
+	if err != nil {
+		return nil, err
+	}
+	if !res.CloudReturned {
+		return nil, errors.New("归还结果待核实")
+	}
+	return res.Snapshot, nil
+}
+func (c *Core) stopHosting(ctx context.Context, id, reason string, retry bool) (StopResult, error) {
+	c.lifeMu.Lock()
+	c.mu.Lock()
+	d := c.daemon
+	c.mu.Unlock()
+	l := &c.life
+	same := id != "" && id == l.LastStopID
+	if same && l.PendingReturn == nil {
+		c.lifeMu.Unlock()
+		return c.stopResult(), nil
+	}
+	if retry && l.PendingReturn == nil {
+		c.lifeMu.Unlock()
+		return c.stopResult(), nil
+	}
+	if !retry && !same {
+		if id == "" {
+			id = rand.Text()
+		}
+		if reason == "stop" {
+			l.Intent = "stopped"
+		}
+		l.Epoch++
+		l.TargetGrant = nil
+		l.LastStopID = id
+		l.Receipt = "unknown"
+		c.queueReturn(d.CurrentState(), reason)
+		if l.PendingReturn != nil && reason == "stop" {
+			l.PendingReturn.Reason = reason
+		}
+		if l.Op == nil {
+			l.Op = &LocalOp{id, "stop", "restoring", map[string]HomeOpState{}}
+		}
+		if err := c.saveLife(); err != nil {
+			c.lifeMu.Unlock()
+			return StopResult{}, err
+		}
+	}
+	epoch := l.Epoch
+	c.lifeMu.Unlock()
+	c.stopDaemonLocked()
+	c.Desktop.CancelPending()
+	c.mu.Lock()
+	c.connectionState = "disconnected"
+	hc, _, hcErr := c.buildClientLocked()
+	cfg := c.cfg
+	c.mu.Unlock()
+	c.lifeMu.Lock()
+	if err := c.cleanup(d); err != nil {
+		c.lifeMu.Unlock()
+		return StopResult{}, err
+	}
+	clean := len(l.Conflicts) == 0
+	var p PendingReturn
+	if l.PendingReturn != nil {
+		p = *l.PendingReturn
+	}
+	c.lifeMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	status := "unknown"
+	if p.ReceiptStatus == "lease_lost" {
+		status = p.ReceiptStatus
+	}
+	if hcErr == nil && hc != nil {
+		defer hc.CloseIdleConnections()
+		if _, err := ValidateServerURL(cfg.ServerURL, cfg.InsecureLocal); err == nil && (p.DeviceID == "" || p.DeviceID == cfg.DeviceID) {
+			if p.GrantID == "" || p.Reason == "stop" && d.CurrentState().Mode == "share" {
+				if _, err := postJSON(ctx, hc, cfg.ServerURL+"/agent/v1/stop", struct{}{}); err == nil {
+					status = "returned"
+				}
+			} else if clean {
+				status = c.sendReturn(ctx, hc, cfg.ServerURL, d, p, epoch)
+			}
+		}
+	}
+	c.lifeMu.Lock()
+	if epoch != l.Epoch {
+		c.lifeMu.Unlock()
+		return StopResult{}, errors.New("托管选择已改变")
+	}
+	if l.PendingReturn != nil {
+		l.PendingReturn.ReceiptStatus = status
+		l.PendingReturn.UpdatedAt = time.Now()
+		if status == "lease_lost" {
+			l.PendingReturn.Stage = "isolated"
+		}
+	}
+	l.Receipt = status
+	if status == "returned" && len(l.Conflicts) == 0 {
+		// Record a verified receipt before retiring the only private copy.
+		// Recovery can finish the retirement after either file rename.
+		if err := c.saveLife(); err != nil {
+			c.lifeMu.Unlock()
+			return StopResult{}, err
+		}
+		if err := d.ClearLocalState(); err != nil {
+			c.lifeMu.Unlock()
+			return StopResult{}, err
+		}
+		l.PendingReturn = nil
+	}
+	if err := c.saveLife(); err != nil {
+		c.lifeMu.Unlock()
+		return StopResult{}, err
+	}
+	c.mu.Lock()
+	if len(l.Conflicts) == 0 {
+		switch {
+		case status == "lease_lost":
+			c.lastError = lostHint
+		case l.PendingReturn != nil && l.PendingReturn.Stage == "confirming":
+			c.lastError = "归还结果待核实"
+		case l.PendingReturn != nil:
+			c.lastError = pendingHint
+		default:
+			c.lastError = ""
+		}
+	}
+	c.mu.Unlock()
+	c.lifeMu.Unlock()
+	return c.stopResult(), nil
+}
+func (c *Core) stopResult() StopResult {
+	s := c.Snapshot()
+	c.lifeMu.Lock()
+	r := StopResult{c.life.LastStopID, len(c.life.Conflicts) == 0 && c.life.Op == nil, c.life.Receipt == "returned", s.Lifecycle.PendingReturn, c.life.Receipt, s}
+	c.lifeMu.Unlock()
+	c.emit("snapshot", s)
+	return r
+}
+
+func returnRequest(ctx context.Context, hc *http.Client, path string, body, out any) error {
+	method := http.MethodGet
+	var reader io.Reader
+	if body != nil {
+		method = http.MethodPost
+		b, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		reader = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, path, reader)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		return errors.New("归还结果待核实")
+	}
+	return json.NewDecoder(io.LimitReader(res.Body, 65536)).Decode(out)
+}
+func receipt(ctx context.Context, hc *http.Client, base string, p PendingReturn) string {
+	var r store.ReturnReceipt
+	endpoint := base + "receipt?grantId=" + url.QueryEscape(p.GrantID)
+	if returnRequest(ctx, hc, endpoint, nil, &r) != nil || r.DeviceID != p.DeviceID || r.GrantID != p.GrantID {
+		return "unknown"
+	}
+	if r.Status == "lease_lost" {
+		return r.Status
+	}
+	if r.Status == "returned" && p.FinalGeneration > 0 && r.FinalGeneration == p.FinalGeneration {
+		return r.Status
+	}
+	return "unknown"
+}
+func (c *Core) sendReturn(ctx context.Context, hc *http.Client, server string, d *Daemon, p PendingReturn, epoch uint64) string {
+	base := server + "/agent/v1/lease/return/"
+	st := d.CurrentState()
+	if st.GrantID != p.GrantID || st.AccountID != p.AccountID || !st.OfflineWiped {
+		return "unknown"
+	}
+	if p.ReceiptStatus == "lease_lost" {
+		return "lease_lost"
+	}
+	if st.Mode == "lease" {
+		if status := receipt(ctx, hc, base, p); status != "unknown" {
+			return status
+		}
+		if p.FinalGeneration == 0 || p.FinalGeneration < st.Generation {
+			c.lifeMu.Lock()
+			safe := c.life.Epoch == epoch && c.checkHomes(d) == nil && d.validateReturn(st, st.Generation)
+			c.lifeMu.Unlock()
+			if !safe {
+				return "unknown"
+			}
+			var upload *hub.AgentMessage
+			var err error
+			d.serial(func() { upload, err = d.scanLeaseFromPark("return_upload") })
+			if err != nil || upload == nil {
+				return "unknown"
+			}
+			msg := *upload
+			msg.Reason = p.Reason
+			var ack struct {
+				OK         bool
+				Generation int64
+			}
+			if returnRequest(ctx, hc, base+"upload", msg, &ack) != nil || !ack.OK || ack.Generation < msg.Generation {
+				return receipt(ctx, hc, base, p)
+			}
+			p.FinalGeneration = ack.Generation
+			p.Stage = "confirming"
+			c.lifeMu.Lock()
+			if epoch != c.life.Epoch {
+				c.lifeMu.Unlock()
+				return "unknown"
+			}
+			*c.life.PendingReturn = p
+			err = c.saveLife()
+			c.lifeMu.Unlock()
+			if err != nil {
+				return "unknown"
+			}
+		}
+	} else {
+		p.FinalGeneration = st.Generation
+	}
+	c.lifeMu.Lock()
+	safe := c.life.Epoch == epoch && c.checkHomes(d) == nil && d.validateReturn(st, p.FinalGeneration)
+	c.lifeMu.Unlock()
+	if !safe {
+		return "unknown"
+	}
+	confirm := hub.AgentMessage{GrantID: p.GrantID, AccountID: p.AccountID, Generation: p.FinalGeneration, Wiped: true, RestoredBackup: st.RestoredBackup, Reason: p.Reason}
+	var ack struct {
+		OK     bool
+		Status string
+	}
+	err := returnRequest(ctx, hc, base+"confirm", confirm, &ack)
+	if st.Mode == "share" && err == nil && ack.OK && ack.Status == "returned" {
+		return "returned"
+	}
+	return receipt(ctx, hc, base, p)
+}
+
+func (d *Daemon) validateReturn(st LocalState, gen int64) bool {
+	if st.Mode == "share" {
+		return true
+	}
+	latest := NewDaemon("", nil, d.StateDir, d.Writer.Homes)
+	if latest.loadErr != nil || latest.state.GrantID != st.GrantID || latest.state.Generation != st.Generation || latest.state.LastRTHash != st.LastRTHash || gen < st.Generation {
+		return false
+	}
+	if latest.offlinePark == nil {
+		return latest.state.ReturnWiped && latest.state.ReturnUploadedGen == gen
+	}
+	park := latest.offlinePark
+	if park.Generation != st.Generation || park.AccountID != st.AccountID || hashToken(park.Tokens.RefreshToken) != st.LastRTHash {
+		return false
+	}
+	doc, _ := json.Marshal(CodexAuthFile{Tokens: park.Tokens})
+	marker := ManagedMarker{ChatGPTAccountID: st.ChatGPTAccountID, ChatGPTUserID: st.ChatGPTUserID}
+	return marker.matchesLease(doc)
+}

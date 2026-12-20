@@ -23,6 +23,7 @@ const DefaultServerURL = "https://accts.nevas.dev"
 
 // UIConfig stores non-sensitive desktop client preferences in <stateDir>/ui-config.json (0600).
 type UIConfig struct {
+	TenantID       string   `json:"tenantId,omitempty"`
 	ServerURL      string   `json:"serverUrl"`
 	CAPath         string   `json:"caPath,omitempty"`
 	DeviceName     string   `json:"deviceName,omitempty"`
@@ -102,6 +103,7 @@ type ActiveAccountRef struct {
 // LocalSnapshot is the complete non-sensitive state pushed to local desktop UI clients.
 // Never contains access_token, refresh_token, id_token, token hashes, device tokens, or private keys.
 type LocalSnapshot struct {
+	Lifecycle        LifecycleSnapshot       `json:"lifecycle"`
 	SchemaVersion    int                     `json:"schemaVersion"`
 	Enrolled         bool                    `json:"enrolled"`
 	AuthMode         string                  `json:"authMode"`        // "" | password | mtls
@@ -147,6 +149,7 @@ func NewLocalIPCServer(stateDir, identityPath, socketPath string, explicitHomes 
 	if socketPath == "" {
 		socketPath = filepath.Join(stateDir, "agent.sock")
 	}
+	c.HostMode = "background"
 	return &LocalIPCServer{Core: c, socketPath: socketPath}, nil
 }
 
@@ -157,6 +160,11 @@ func (s *LocalIPCServer) SocketPath() string { return s.socketPath }
 func (c *Core) newDaemon(gen uint64, serverURL string, hc *http.Client, bearerToken string, homes []string) *Daemon {
 	d := NewDaemon(serverURL, hc, c.stateDir, homes)
 	d.Desktop = c.Desktop
+	d.Now = c.Now
+	if !c.LegacyV1 {
+		d.Desktop = nil
+		d.pullV2 = make(chan struct{}, 1)
+	}
 	d.BearerToken = bearerToken
 	d.PersonalStash = c.personalStash
 	d.OnEvent = func(ev DaemonEvent) {
@@ -282,6 +290,17 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case epoch := <-c.returnRequests:
+			// The stream cannot join itself. Retry on the serialized command
+			// path after the restricted connection has been retired.
+			c.opMu.Lock()
+			c.lifeMu.Lock()
+			current := epoch == c.life.Epoch && c.life.PendingReturn != nil
+			c.lifeMu.Unlock()
+			if current && ctx.Err() == nil {
+				_, _ = c.stopHosting(ctx, "", "", true)
+			}
+			c.opMu.Unlock()
 		case <-c.grantsRefreshCh:
 			if changed, err := c.refreshCloudGrants(ctx); err == nil && changed {
 				c.emit("snapshot", c.Snapshot())
@@ -348,6 +367,9 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !c.LegacyV1 && remote.DeviceID != "" && remote.DeviceID != c.cfg.DeviceID {
+		return false, errors.New("设备身份不匹配")
+	}
 	if c.identityGen != gen || reqSeq < c.appliedStateRefreshSeq || c.connectionState == "revoked" || c.authModeLocked() != authMode {
 		return false, nil
 	}
@@ -444,6 +466,23 @@ func (c *Core) buildClientLocked() (*http.Client, string, error) {
 
 // startDaemonLocked requires s.opMu to be held.
 func (c *Core) startDaemonLocked() error {
+	if !c.LegacyV1 {
+		c.lifeMu.Lock()
+		c.mu.Lock()
+		resume := c.canResume(c.cfg)
+		c.mu.Unlock()
+		c.lifeMu.Unlock()
+		if !resume {
+			return nil
+		}
+	}
+	return c.startStream("")
+}
+
+func (c *Core) startStream(selected string) error {
+	c.lifeMu.Lock()
+	epoch := c.life.Epoch
+	c.lifeMu.Unlock()
 	c.stopDaemonLocked()
 
 	c.mu.Lock()
@@ -474,7 +513,13 @@ func (c *Core) startDaemonLocked() error {
 
 	go func() {
 		defer close(done)
-		if err := d.Run(dctx); err != nil && dctx.Err() == nil {
+		var err error
+		if c.LegacyV1 {
+			err = d.Run(dctx)
+		} else {
+			err = c.runV2(dctx, d, selected, epoch)
+		}
+		if err != nil && dctx.Err() == nil {
 			c.mu.Lock()
 			sameIdentity := c.identityGen == gen
 			if sameIdentity {
@@ -503,11 +548,18 @@ func (c *Core) prepareShutdownLocked() error {
 		c.connectionState = "disconnected"
 	}
 	c.mu.Unlock()
-	if d != nil {
-		return d.PrepareShutdown()
+	c.Desktop.CancelPending()
+
+	if d == nil {
+		return nil
 	}
-	if c.Desktop != nil {
-		_ = c.Desktop.Flush()
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	if err := c.cleanup(d); err != nil {
+		return err
+	}
+	if len(c.life.Conflicts) > 0 {
+		return errors.New(changedLogin)
 	}
 	return nil
 }
@@ -518,6 +570,9 @@ func (c *Core) stopDaemonLocked() {
 	cancel := c.daemonCancel
 	done := c.daemonDone
 	d := c.daemon
+	if cancel != nil {
+		c.identityGen++
+	}
 	c.daemonCancel = nil
 	c.daemonDone = nil
 	c.mu.Unlock()
@@ -567,6 +622,7 @@ func (c *Core) runVoluntaryReturnLocked(ctx context.Context) error {
 func (c *Core) Snapshot() LocalSnapshot {
 	c.mu.Lock()
 	cfg := c.cfg
+	cfg.CodexHomes = slices.Clone(cfg.CodexHomes)
 	d := c.daemon
 	c.mu.Unlock()
 
@@ -579,8 +635,7 @@ func (c *Core) Snapshot() LocalSnapshot {
 		st, hasPending, personalSwitch, retStage = d.LocalRuntimeInfo()
 	}
 
-	// Sync before copying logs so a newly detected personal login appears in the same snapshot.
-	personal, _ := c.syncPersonalWith(w, st, hasPending)
+	personal := c.personalStash.list(w)
 	personalSlots, activePersonalID := personal.Slots, personal.ActiveID
 	if personalSlots == nil {
 		personalSlots = []PersonalSlotMeta{}
@@ -624,6 +679,7 @@ func (c *Core) Snapshot() LocalSnapshot {
 	appInfo.DesktopAppRunning = desktopRunning
 
 	snap := LocalSnapshot{
+		Lifecycle:        c.lifecycleSnapshot(),
 		SchemaVersion:    SnapshotSchemaVersion,
 		Enrolled:         enrolled,
 		AuthMode:         authMode,
@@ -655,6 +711,8 @@ func (c *Core) Snapshot() LocalSnapshot {
 
 func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	switch method {
+	case "hello":
+		return c.hello(raw)
 	case "get_snapshot":
 		return c.Snapshot(), nil
 
@@ -662,6 +720,9 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		return c.checkUpdate(ctx, raw)
 
 	case "apply_update":
+		if c.lifecycleSnapshot().Phase == "conflict" {
+			return nil, errors.New(changedLogin)
+		}
 		// Downloads run without opMu; only the shutdown hand-off serializes.
 		return c.applyUpdate(ctx, raw)
 
@@ -700,7 +761,17 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if !c.LegacyV1 {
+		if err := c.allowChange(method); err != nil {
+			return nil, err
+		}
+	}
 	switch method {
+	case "stop_hosting", "set_hosting_intent", "resolve_conflict", "retry_pending_return":
+		return c.lifecycleCall(ctx, method, raw)
 	case "login":
 		var p struct {
 			Username string `json:"username"`
@@ -741,7 +812,12 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		defer hc.CloseIdleConnections()
 
 		rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		devID, tenantName, token, err := Login(rctx, srvURL, hc, username, p.Password, name, homes)
+		var tenantID string
+		var tenant *string
+		if !c.LegacyV1 {
+			tenant = &tenantID
+		}
+		devID, tenantName, token, err := loginDevice(rctx, srvURL, hc, username, p.Password, name, homes, tenant)
 		cancel()
 		if err != nil {
 			return nil, err
@@ -757,6 +833,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		c.cfg.ServerURL = srvURL
 		c.cfg.DeviceName = name
 		c.cfg.Username = strings.ToLower(username)
+		c.cfg.TenantID = tenantID
 		c.cfg.DeviceID = devID
 		c.cfg.TenantName = tenantName
 		c.cfg.CodexHomes = homes
@@ -777,6 +854,11 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		return snap, nil
 
 	case "logout":
+		if !c.LegacyV1 {
+			if err := c.clearChoice(); err != nil {
+				return nil, err
+			}
+		}
 		return c.handleLogoutOrResetLocked(ctx, true)
 
 	case "enroll":
@@ -833,7 +915,16 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		c.mu.Unlock()
 
 		rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		devID, tenantName, err := Enroll(rctx, p.ServerURL, hc, code, name, homes)
+		if err := c.lockNewHomes(homes); err != nil {
+			cancel()
+			return nil, err
+		}
+		var tenantID string
+		var tenant *string
+		if !c.LegacyV1 {
+			tenant = &tenantID
+		}
+		devID, tenantName, err := enrollDevice(rctx, p.ServerURL, hc, code, name, homes, tenant)
 		cancel()
 		if err != nil {
 			return nil, err
@@ -846,6 +937,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		c.cfg.CAPath = strings.TrimSpace(p.CAPath)
 		c.cfg.DeviceName = name
 		c.cfg.Username = ""
+		c.cfg.TenantID = tenantID
 		c.cfg.DeviceID = devID
 		c.cfg.TenantName = tenantName
 		c.cfg.InsecureLocal = p.InsecureLocal
@@ -867,6 +959,9 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		return snap, nil
 
 	case "connect":
+		if !c.LegacyV1 {
+			return c.selectCloud("")
+		}
 		if err := c.startDaemonLocked(); err != nil {
 			return nil, err
 		}
@@ -875,6 +970,9 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		return snap, nil
 
 	case "prepare_shutdown":
+		if c.HostMode == "background" {
+			return c.Snapshot(), nil
+		}
 		if err := c.prepareShutdownLocked(); err != nil {
 			return nil, err
 		}
@@ -883,7 +981,9 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		return snap, nil
 
 	case "disconnect":
-		c.stopDaemonLocked()
+		if err := c.prepareShutdownLocked(); err != nil {
+			return nil, err
+		}
 		c.mu.Lock()
 		if c.isEnrolledLocked() {
 			c.connectionState = "disconnected"
@@ -901,7 +1001,16 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		if d == nil || !enrolled {
 			return nil, errors.New("请先登录")
 		}
-		if d.TriggerPullNow() {
+		if !c.LegacyV1 {
+			c.lifeMu.Lock()
+			if c.confirm != nil && c.confirm.valid(c.clock()) && c.permitted() {
+				select {
+				case d.pullV2 <- struct{}{}:
+				default:
+				}
+			}
+			c.lifeMu.Unlock()
+		} else if d.TriggerPullNow() {
 			changed, _ := c.refreshCloudGrants(ctx)
 			snap := c.Snapshot()
 			if changed {
@@ -955,7 +1064,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			if !enrolled || srvURL == "" {
 				return nil, errors.New("请先登录")
 			}
-			if cur.Mode == store.GrantLease && cur.GrantID == p.ID && !cur.Returning {
+			if cur.Mode == store.GrantLease && cur.GrantID == p.ID && !cur.Returning && !cur.OfflineWiped {
 				return c.Snapshot(), nil
 			}
 			c.mu.Lock()
@@ -986,6 +1095,19 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			}
 		}
 
+		if !c.LegacyV1 {
+			if cur.Mode == "lease" && cur.GrantID != p.ID {
+				if _, err := c.returnCurrent(ctx); err != nil {
+					return nil, err
+				}
+			}
+			if p.Source == "cloud" {
+				return c.selectCloud(p.ID)
+			}
+			if err := c.clearChoice(); err != nil {
+				return nil, err
+			}
+		}
 		// Step 1: Never leave an active/returning Mode B lease without completing two-phase return first.
 		if (cur.Mode == store.GrantLease && cur.GrantID != "") || hasPending {
 			if p.Source == "cloud" && p.ID == cur.GrantID && !cur.Returning && !hasPending {
@@ -1128,6 +1250,9 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		return c.handleRequestSwap(ctx, raw)
 
 	case "voluntary_return":
+		if !c.LegacyV1 {
+			return c.returnCurrent(ctx)
+		}
 		err := c.runVoluntaryReturnLocked(ctx)
 		if err == nil {
 			_, _ = c.refreshCloudGrants(ctx)
@@ -1175,6 +1300,11 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		return map[string]any{"fingerprint": newFP, "snapshot": snap}, nil
 
 	case "restore_personal":
+		if !c.LegacyV1 {
+			if err := c.clearChoice(); err != nil {
+				return nil, err
+			}
+		}
 		c.mu.Lock()
 		d := c.daemon
 		srvURL := c.cfg.ServerURL
@@ -1249,6 +1379,14 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			len(oldHomes) > 0 && oldHomes[0] != homes[0] {
 			return nil, errors.New("当前存在独占租约，请先归还后再修改主目录")
 		}
+		if err := c.lockNewHomes(homes); err != nil {
+			return nil, err
+		}
+		if !c.LegacyV1 {
+			if err := c.prepareShutdownLocked(); err != nil {
+				return nil, err
+			}
+		}
 		// Restore any removed secondary homes that still hold managed Mode A credentials.
 		for _, oldH := range oldHomes {
 			if !slices.Contains(homes, oldH) {
@@ -1268,6 +1406,30 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		c.mu.Unlock()
 		if err != nil {
 			return nil, err
+		}
+		if !c.LegacyV1 {
+			c.lifeMu.Lock()
+			c.life.Epoch++
+			for _, h := range oldHomes {
+				if !slices.Contains(homes, h) {
+					delete(c.life.Baselines, h)
+				}
+			}
+			for _, h := range homes {
+				if _, exists := c.life.Baselines[h]; !exists {
+					a, b, e := readHome(h)
+					if e != nil {
+						c.conflict(h, changedLogin)
+						continue
+					}
+					c.life.Baselines[h] = baseline(a, b)
+				}
+			}
+			err = c.saveLife()
+			c.lifeMu.Unlock()
+			if err != nil {
+				return nil, err
+			}
 		}
 		if wasRunning {
 			if err := c.startDaemonLocked(); err != nil {
@@ -1332,6 +1494,11 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		return snap, nil
 
 	case "reset_identity":
+		if !c.LegacyV1 {
+			if err := c.clearChoice(); err != nil {
+				return nil, err
+			}
+		}
 		return c.handleLogoutOrResetLocked(ctx, false)
 
 	default:
@@ -1404,6 +1571,7 @@ func (c *Core) handleLogoutOrResetLocked(ctx context.Context, isLogout bool) (an
 
 	c.mu.Lock()
 	c.identityGen++
+	c.cfg.TenantID = ""
 	c.cfg.DeviceID = ""
 	c.cfg.TenantName = ""
 	c.cfg.Username = ""

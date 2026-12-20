@@ -32,9 +32,15 @@ func main() {
 	code := flag.String("code", "", "One-time enrollment code (reads from stdin if omitted during enroll)")
 	codexHomesFlag := flag.String("codex-home", "", "Optional comma-separated CODEX_HOME directories (defaults to $CODEX_HOME or ~/.codex)")
 	socketPath := flag.String("socket", "", "Local Unix domain socket path for serve-local (defaults to <state-dir>/agent.sock)")
+	mode := flag.String("mode", "background", "serve-local: background or session")
 	flag.Parse()
-
 	action := flag.Arg(0)
+	if flag.Arg(0) == "serve-local" && flag.NArg() > 1 {
+		if err := flag.CommandLine.Parse(flag.Args()[1:]); err != nil {
+			log.Fatal(err)
+		}
+	}
+
 	if action == "" {
 		fmt.Fprintf(os.Stderr, "用法: accts-agent [选项] <enroll|run|status|return|renew|restore|serve-local>\n")
 		flag.PrintDefaults()
@@ -66,25 +72,59 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		if err := srv.Serve(ctx); err != nil && ctx.Err() == nil {
-			log.Fatal(err)
+		if *mode != "background" && *mode != "session" {
+			log.Fatal("无效的后台运行方式")
+		}
+		srv.HostMode = *mode
+		done := make(chan error, 1)
+		go func() { done <- srv.Serve(ctx) }()
+		select {
+		case err := <-done:
+			if err != nil && ctx.Err() == nil {
+				log.Fatal(err)
+			}
+		case <-ctx.Done():
+			shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = srv.ShutdownLocal(shutdown)
+			select {
+			case <-done:
+			case <-shutdown.Done():
+			}
 		}
 		return
 	}
 
-	if action == "restore" {
-		d := agent.NewDaemon("", nil, *stateDir, codexHomes)
-		restored, err := d.Writer.WipeAndRestore()
-		if err == nil {
-			err = d.ClearLocalState()
-		}
+	var core *agent.Core
+	switch action {
+	case "restore", "return", "enroll", "renew", "run":
+		var release func()
+		core, release, err = agent.LockCLI(*stateDir, idPath, explicitHomes)
 		if err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("已清除托管凭据，恢复原个人备份=%t\n", restored)
-		return
+		defer release()
+		codexHomes = core.CLIHomes()
+		if action == "restore" {
+			if err := core.RestoreCLI(); err != nil {
+				log.Fatal(err)
+			}
+			fmt.Println("已完成本机恢复，未归还的独占登录保留在私有暂存区")
+			return
+		}
+		if action == "return" {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			if err := core.ReturnCLI(ctx, *serverURL, *caPath, *insecureLocal); err != nil {
+				log.Fatal(err)
+			}
+			fmt.Println("已核实归还并恢复本机登录")
+			return
+		}
+		if core.Snapshot().Lifecycle.PendingReturn != nil && action != "renew" {
+			log.Fatal("请先完成待归还事项")
+		}
 	}
-
 	if action == "status" && *serverURL == "" {
 		d := agent.NewDaemon("", nil, *stateDir, codexHomes)
 		out := map[string]any{
@@ -154,11 +194,6 @@ func main() {
 		fmt.Printf("设备证书已续期，新指纹 %s。请重启正在运行的 Agent。\n", newFP)
 
 	case "run":
-		unlock, err := agent.AcquireStateLock(*stateDir)
-		if err != nil {
-			log.Fatal(err)
-		}
-		defer unlock()
 		d := agent.NewDaemon(*serverURL, hc, *stateDir, codexHomes)
 		d.PersonalStash = agent.NewPersonalStash(*stateDir)
 		log.Printf("Oliver ACCTS Agent 启动 (CODEX_HOME=%v, 指纹=%s...)", codexHomes, fp[:12])
@@ -183,16 +218,6 @@ func main() {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(out)
-
-	case "return":
-		d := agent.NewDaemon(*serverURL, hc, *stateDir, codexHomes)
-		rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		err := d.VoluntaryReturn(rctx)
-		cancel()
-		if err != nil {
-			log.Fatal(err)
-		}
-		fmt.Println("已成功归还授权/租约，并已清理本地托管凭据及恢复个人备份。")
 
 	default:
 		log.Fatalf("未知子命令 %q，支持: enroll, run, status, return, renew, restore, serve-local", action)

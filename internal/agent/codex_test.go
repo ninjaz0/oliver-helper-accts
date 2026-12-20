@@ -332,7 +332,7 @@ func TestModeBWritesOnlySingleAuthoritativeHome(t *testing.T) {
 	wantFile(t, filepath.Join(secondary, "auth.json"), personalLogin)
 }
 
-func TestRotatedLeaseJWTAccountOwnership(t *testing.T) {
+func TestRotatedLeaseWorkspaceAloneIsNotOwnership(t *testing.T) {
 	w := testWriter(t)
 	if err := w.ApplyManagedAuth("g", "a", "lease", 1, CodexAuthTokens{AccessToken: accountJWT("leased")}); err != nil {
 		t.Fatal(err)
@@ -344,7 +344,7 @@ func TestRotatedLeaseJWTAccountOwnership(t *testing.T) {
 	auth := filepath.Join(w.PrimaryHome(), "auth.json")
 	writeTestFile(t, auth, `{"tokens":{"id_token":"`+accountJWT("leased")+`","refresh_token":"rotated"}}`)
 	wantWipe(t, w, false)
-	wantAbsent(t, auth)
+	wantFile(t, auth, `{"tokens":{"id_token":"`+accountJWT("leased")+`","refresh_token":"rotated"}}`)
 }
 
 func TestDiscoverCodexHomesExplicitOverridesEnv(t *testing.T) {

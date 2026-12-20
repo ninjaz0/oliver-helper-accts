@@ -110,13 +110,13 @@ func personalIdentity(raw []byte) (slotID string, ui oauth.UserInfo, accountID s
 	return slotID, ui, accountID, true
 }
 
-func matchesManagedLease(raw []byte, st LocalState, hasPending bool) bool {
-	if (st.Mode != store.GrantLease || st.GrantID == "") && !hasPending {
-		return false
-	}
+func isSuspectedManagedAuth(raw []byte, st LocalState, hasPending bool) bool {
 	_, ui, accID, ok := personalIdentity(raw)
 	if !ok {
 		return true
+	}
+	if (st.Mode != store.GrantLease || st.GrantID == "") && !hasPending {
+		return false
 	}
 	if st.ChatGPTAccountID == "" && st.ChatGPTUserID == "" {
 		return true
@@ -315,9 +315,9 @@ func (ps *PersonalStash) syncAndListLocked(w *CodexWriter, managedState LocalSta
 		live, lErr := readOptionalFile(filepath.Join(home, "auth.json"))
 		if lErr == nil && !markerCorrupted {
 			switch {
-			case managed && live != nil && m.ownsAuth(live):
+			case m != nil:
 				// Managed cloud account is live on disk; never copy it into personal stash.
-			case live != nil && (matchesManagedLease(live, managedState, hasPending) || ps.isManagedRefreshToken(live, managedState)):
+			case live != nil && (isSuspectedManagedAuth(live, managedState, hasPending) || ps.isManagedRefreshToken(live, managedState)):
 				// Even if marker was removed externally, never capture a live, pending, or parked Mode B lease RT.
 			case live != nil:
 				if id, changed := upsertSlotEntry(f, live, now); id != "" {
@@ -343,6 +343,32 @@ func (ps *PersonalStash) syncAndListLocked(w *CodexWriter, managedState LocalSta
 		}
 	}
 
+	return personalList(f, activeID, known), nil
+}
+
+func (ps *PersonalStash) list(w *CodexWriter) PersonalSync {
+	codexWriteMu.Lock()
+	defer codexWriteMu.Unlock()
+	f, err := ps.loadLocked()
+	if err != nil {
+		return PersonalSync{}
+	}
+	active := ""
+	if _, err := ReadMarker(w.PrimaryHome()); errors.Is(err, os.ErrNotExist) {
+		if live, err := readOptionalFile(filepath.Join(w.PrimaryHome(), "auth.json")); err == nil {
+			for _, slot := range f.Slots {
+				var a, b bytes.Buffer
+				if json.Compact(&a, live) == nil && json.Compact(&b, slot.RawAuth) == nil && bytes.Equal(a.Bytes(), b.Bytes()) {
+					active = slot.ID
+					break
+				}
+			}
+		}
+	}
+	return personalList(f, active, nil)
+}
+
+func personalList(f *personalStashFile, activeID string, known map[string]bool) PersonalSync {
 	res := PersonalSync{Slots: make([]PersonalSlotMeta, 0, len(f.Slots)), ActiveID: activeID}
 	for _, s := range f.Slots {
 		meta := PersonalSlotMeta{
@@ -355,11 +381,11 @@ func (ps *PersonalStash) syncAndListLocked(w *CodexWriter, managedState LocalSta
 			IsActiveOnDisk:   activeID != "" && s.ID == activeID,
 		}
 		res.Slots = append(res.Slots, meta)
-		if !known[s.ID] {
+		if known != nil && !known[s.ID] {
 			res.Added = append(res.Added, meta)
 		}
 	}
-	return res, nil
+	return res
 }
 
 // SwitchToPersonalSlot atomically switches primary CODEX_HOME to the requested saved personal slot.
@@ -415,7 +441,7 @@ func (ps *PersonalStash) SwitchToPersonalSlot(w *CodexWriter, slotID string, man
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	if before != nil && (!managed || !m.ownsAuth(before)) {
-		if matchesManagedLease(before, managedState, hasPending) {
+		if m != nil || isSuspectedManagedAuth(before, managedState, hasPending) || ps.isManagedRefreshToken(before, managedState) {
 			return PersonalSlotMeta{}, errors.New("检测到未归还的独占租约凭据，拒绝覆盖")
 		}
 		if id, _ := upsertSlotEntry(f, before, now); id == "" {

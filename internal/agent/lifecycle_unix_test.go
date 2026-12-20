@@ -1,0 +1,85 @@
+//go:build unix
+
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestLifecycleSessionParent(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "accts-parent-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	srv, err := NewLocalIPCServer(dir, "", "", []string{filepath.Join(dir, "home")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.HostMode = "session"
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+	wait, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+	if err := srv.WaitReady(wait); err != nil {
+		t.Fatal(err)
+	}
+	dial := func() net.Conn {
+		conn, err := net.Dial("unix", srv.SocketPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
+		return conn
+	}
+	parent, viewer := dial(), dial()
+	defer viewer.Close()
+	dec := json.NewDecoder(parent)
+	request := func(method, params string) ipcResponse {
+		if err := json.NewEncoder(parent).Encode(ipcRequest{ID: "r", Method: method, Params: json.RawMessage(params)}); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			var r ipcResponse
+			if err := dec.Decode(&r); err != nil {
+				t.Fatal(err)
+			}
+			if r.ID == "r" {
+				return r
+			}
+		}
+	}
+	if request("stop_hosting", "{}").OK {
+		t.Fatal("unnegotiated mutation")
+	}
+	if request("hello", `{"protocolVersion":1}`).Data.(map[string]any)["compatible"] != false {
+		t.Fatal("legacy negotiation")
+	}
+	if request("set_hosting_intent", `{"intent":"auto"}`).OK {
+		t.Fatal("incompatible mutation")
+	}
+	if r := request("hello", `{"protocolVersion":2,"clientType":"test","clientBuild":1,"sessionParent":true}`); !r.OK || r.Data.(map[string]any)["hostMode"] != "session" {
+		t.Fatal("session negotiation")
+	}
+	if !request("set_hosting_intent", `{"intent":"session"}`).OK {
+		t.Fatal("intent")
+	}
+	parent.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("viewer kept session alive")
+	}
+	wantAbsent(t, srv.SocketPath())
+}

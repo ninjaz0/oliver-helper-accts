@@ -19,7 +19,11 @@ func AcquireStateLock(stateDir string) (func(), error) {
 	if err := hardenPrivatePath(stateDir, true); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(stateDir, "agent.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	return acquireFileLock(filepath.Join(stateDir, "agent.lock"))
+}
+
+func acquireFileLock(lockPath string) (func(), error) {
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("打开状态目录锁失败: %w", err)
 	}

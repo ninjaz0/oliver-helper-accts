@@ -37,6 +37,7 @@ func fakeJWT(email string, exp int64) string {
 		"exp":   exp,
 		"https://api.openai.com/auth": map[string]any{
 			"chatgpt_account_id": "cg-100",
+			"chatgpt_user_id":    "usr-100",
 			"chatgpt_plan_type":  "plus",
 		},
 	})

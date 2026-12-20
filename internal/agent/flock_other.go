@@ -11,3 +11,5 @@ func AcquireStateLock(stateDir string) (func(), error) {
 	}
 	return func() {}, nil
 }
+
+func acquireFileLock(string) (func(), error) { return nil, os.ErrInvalid }

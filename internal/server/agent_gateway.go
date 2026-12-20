@@ -146,9 +146,17 @@ func (s *Server) handleAgentLogin(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
-	actx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-	s.autoGrantDevice(actx, dev.ID)
-	cancel()
+	// The v2 client binds a device before the user chooses a grant.
+	if r.Header.Get("X-Accts-Protocol") == "2" {
+		if err := s.store.UseProtocolV2(dev.ID); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+	} else {
+		actx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		s.autoGrantDevice(actx, dev.ID)
+		cancel()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deviceId":   dev.ID,
 		"tenantId":   dev.TenantID,
@@ -231,6 +239,12 @@ func (s *Server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeStoreErr(w, err)
 		return
+	}
+	if r.Header.Get("X-Accts-Protocol") == "2" {
+		if err := s.store.UseProtocolV2(dev.ID); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deviceId":   dev.ID,

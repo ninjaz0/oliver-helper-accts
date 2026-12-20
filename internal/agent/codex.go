@@ -48,6 +48,11 @@ type CodexAuthTokens struct {
 
 // ManagedMarker records the takeover transaction without persisting any tokens.
 type ManagedMarker struct {
+	Version              int    `json:"version,omitempty"`
+	AccessSHA256         string `json:"access_sha256,omitempty"`
+	RefreshSHA256        string `json:"refresh_sha256,omitempty"`
+	OriginalAuthSHA      string `json:"original_auth_sha,omitempty"`
+	OriginalConfigSHA    string `json:"original_config_sha,omitempty"`
 	ManagedBy            string `json:"managed_by"`
 	Phase                string `json:"phase"`
 	GrantID              string `json:"grant_id"`
@@ -67,6 +72,7 @@ type ManagedMarker struct {
 type CodexWriter struct {
 	Homes    []string
 	StashDir string
+	expected map[string]HomeBaseline
 }
 
 func NewCodexWriter(homes []string, stateDir string) *CodexWriter {
@@ -170,7 +176,7 @@ func (w *CodexWriter) ApplyManagedAuth(grantID, accountID, mode string, generati
 	raw = append(raw, '\n')
 	ui := oauth.ExtractUserInfo(tokens.IDToken, tokens.AccessToken)
 	marker := ManagedMarker{
-		ManagedBy:        managedBy,
+		Version: 1, AccessSHA256: hashToken(tokens.AccessToken), RefreshSHA256: hashToken(tokens.RefreshToken), ManagedBy: managedBy,
 		GrantID:          grantID,
 		AccountID:        accountID,
 		ChatGPTAccountID: tokens.chatGPTAccountID(),
@@ -212,6 +218,12 @@ func (w *CodexWriter) applyHome(home string, next ManagedMarker, auth []byte) er
 		return err
 	}
 	managed := prev != nil && prev.ManagedBy == managedBy
+	if prev != nil && (!managed || prev.Version > 1) {
+		return errors.New("未知托管标记")
+	}
+	if w.expected != nil && managed && prev.Phase != phaseManaged {
+		return errors.New(changedLogin)
+	}
 	if managed && prev.Phase == phaseRestoring {
 		// The auth backup may already have been consumed. Finish the old
 		// transaction before taking a fresh backup of the restored login.
@@ -230,11 +242,24 @@ func (w *CodexWriter) applyHome(home string, next ManagedMarker, auth []byte) er
 	if err != nil {
 		return err
 	}
+	if w.expected != nil {
+		if !managed && !w.expected[home].matches(current, cfg) || managed && (prev.Phase != phaseManaged || prev.GrantID != next.GrantID || !prev.ownsAuth(current) || optionalSHA(cfg) != prev.ConfigManagedSHA256) {
+			return errors.New(changedLogin)
+		}
+	}
 	out, err := fileCredentialConfig(cfg)
 	if err != nil {
 		return err
 	}
 	if !managed {
+		next.OriginalAuthSHA, next.OriginalConfigSHA = optionalSHA(current), optionalSHA(cfg)
+		if w.expected != nil {
+			// A previous outage may have left backups before the preparing
+			// marker. They must not replace this takeover's verified originals.
+			if err := archiveStash(w.homeStashDir(home)); err != nil {
+				return err
+			}
+		}
 		next.ConfigCreatedByAgent, err = w.stashOriginals(home, current, cfg)
 		if err != nil {
 			return fmt.Errorf("备份原有配置失败: %w", err)
@@ -252,6 +277,8 @@ func (w *CodexWriter) applyHome(home string, next ManagedMarker, auth []byte) er
 			}
 		}
 		next.ConfigCreatedByAgent = prev.ConfigCreatedByAgent
+		next.OriginalAuthSHA, next.OriginalConfigSHA = prev.OriginalAuthSHA, prev.OriginalConfigSHA
+		next.Version = prev.Version
 	}
 	next.ConfigManagedSHA256 = fileSHA256(out)
 	if next.ConfigCreatedByAgent {
@@ -342,31 +369,52 @@ func (w *CodexWriter) WipeAndRestoreForGrant(expectedGrantID string) (restored b
 	return restored, err
 }
 
+func optionalSHA(b []byte) string {
+	if b == nil {
+		return ""
+	}
+	return fileSHA256(b)
+}
+
 func (m *ManagedMarker) ownsAuth(raw []byte) bool {
-	exact := fileSHA256(raw) == m.AuthSHA256
-	// Once restoration starts, only the exact verified bytes can be removed.
-	// A restored personal login may belong to the same account as the lease.
-	if m.Phase == phaseRestoring && !exact {
+	if m.ManagedBy != managedBy || m.Version < 0 || m.Version > 1 || !json.Valid(raw) || m.GrantID == "" || m.AccountID == "" || m.Mode != "lease" && m.Mode != "share" {
+		return false
+	}
+	if fileSHA256(raw) == m.AuthSHA256 {
+		return true
+	}
+	if m.Phase != phaseManaged || m.Mode != "lease" || m.Generation < 1 {
 		return false
 	}
 	var doc CodexAuthFile
-	switch m.Mode {
-	case "share":
-		return exact || (json.Unmarshal(raw, &doc) == nil && doc.Tokens.RefreshToken == vault.PlaceholderRefreshToken)
-	case "lease":
-		if json.Unmarshal(raw, &doc) != nil {
-			return false
-		}
-		ui := oauth.ExtractUserInfo(doc.Tokens.IDToken, doc.Tokens.AccessToken)
-		if m.ChatGPTUserID != "" && ui.ChatGPTUserID != "" && ui.ChatGPTUserID != m.ChatGPTUserID {
-			return false
-		}
-		if id := doc.Tokens.chatGPTAccountID(); id != "" && m.ChatGPTAccountID != "" {
-			return id == m.ChatGPTAccountID
-		}
-		return exact
+	return json.Unmarshal(raw, &doc) == nil && m.matchesLease(raw) && (hashToken(doc.Tokens.RefreshToken) == m.RefreshSHA256 || doc.Tokens.AccessToken != "" && hashToken(doc.Tokens.AccessToken) == m.AccessSHA256)
+}
+
+func (m *ManagedMarker) matchesLease(raw []byte) bool {
+	_, ui, account, ok := personalIdentity(raw)
+	return ok && m.ChatGPTUserID != "" && m.ChatGPTUserID == ui.ChatGPTUserID && m.ChatGPTAccountID != "" && m.ChatGPTAccountID == account
+}
+
+// A queued rotation can be newer than the marker. Its private fingerprint
+// binds the new bytes to the same grant, identity and generation.
+func isProvenOwnedByGrant(m *ManagedMarker, raw []byte, st LocalState) bool {
+	if m == nil || m.ManagedBy != managedBy || m.Version < 0 || m.Version > 1 || st.GrantID == "" || st.GrantID != m.GrantID || st.AccountID != m.AccountID || st.Mode != m.Mode {
+		return false
 	}
-	return false
+	if m.Mode == "share" {
+		return m.ownsAuth(raw)
+	}
+	var doc CodexAuthFile
+	if m.Mode != "lease" || json.Unmarshal(raw, &doc) != nil || doc.Tokens.RefreshToken == "" || !m.matchesLease(raw) || st.Generation < m.Generation || m.Generation < 1 {
+		return false
+	}
+	if st.ChatGPTUserID != "" && st.ChatGPTUserID != m.ChatGPTUserID || st.ChatGPTAccountID != "" && st.ChatGPTAccountID != m.ChatGPTAccountID {
+		return false
+	}
+	if m.Phase == phaseManaged && st.Generation == m.Generation && m.RefreshSHA256 == st.LastRTHash && st.LastRTHash != "" && m.ownsAuth(raw) {
+		return true
+	}
+	return hashToken(doc.Tokens.RefreshToken) == st.LastRTHash && (m.ownsAuth(raw) || m.Phase == phaseManaged && st.Generation > m.Generation)
 }
 
 func (w *CodexWriter) restoreHome(home string, m *ManagedMarker) (bool, error) {
@@ -453,6 +501,16 @@ func restoreConfig(home, stash string, m *ManagedMarker) error {
 		return err
 	}
 	if saved != nil {
+		current, err := readOptionalFile(path)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(current, saved) && optionalSHA(current) != m.ConfigManagedSHA256 {
+			return errors.New("config.toml 已被修改，保留当前配置")
+		}
+		if err := checkUnchanged(path, current); err != nil {
+			return err
+		}
 		if err := atomicWriteFile(path, saved, 0600); err != nil {
 			return err
 		}
@@ -465,6 +523,9 @@ func restoreConfig(home, stash string, m *ManagedMarker) error {
 			return err
 		}
 		if current != nil && fileSHA256(current) == m.ConfigManagedSHA256 {
+			if err := checkUnchanged(path, current); err != nil {
+				return err
+			}
 			if err := removeFile(path); err != nil {
 				return err
 			}

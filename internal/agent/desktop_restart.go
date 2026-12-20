@@ -385,3 +385,18 @@ func (m *DesktopManager) Flush() error {
 	}
 	return err
 }
+
+// CancelPending discards delayed relaunches during non-interactive cleanup.
+func (m *DesktopManager) CancelPending() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.timerGen++
+	if m.timer != nil {
+		m.timer.Stop()
+		m.timer = nil
+	}
+	m.pending = nil
+}

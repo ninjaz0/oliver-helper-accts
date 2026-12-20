@@ -193,6 +193,7 @@ func TestSelfUpdateCheckApplyAndModeBPreservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ipcSrv.LegacyV1 = true // This fixture exercises the legacy auto-dispatch protocol.
 	var launchMu sync.Mutex
 	var launched []string
 	ipcSrv.UpdateLauncher = func(args []string) error {
