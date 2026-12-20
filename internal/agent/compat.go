@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -115,6 +116,29 @@ func CheckCompat(dir string, homes []string, protocol, schema int) (Hello, error
 
 // InspectLocal supplies the disconnected UI without starting a writer or watcher.
 func InspectLocal(dir, identity string, homes []string) LocalSnapshot {
+	return inspectionCore(dir, identity, homes).Snapshot()
+}
+
+// InspectCloud refreshes the disconnected account list without starting a
+// writer, activating a session, or persisting the returned device profile.
+func InspectCloud(ctx context.Context, dir, identity string, homes []string) LocalSnapshot {
+	c := inspectionCore(dir, identity, homes)
+	s := c.Snapshot()
+	if !s.Enrolled || s.View.Lifecycle.ReadOnly {
+		return s
+	}
+	if _, err := ValidateServerURL(c.cfg.ServerURL, c.cfg.InsecureLocal); err != nil || c.unconfirmedServer || c.cfg.DeviceID == "" {
+		s.CloudListHint = "无法确认云端账号，请检查登录配置"
+		return s
+	}
+	if _, err := c.refreshCloudGrants(ctx); err != nil {
+		s.CloudListHint = "云端账号加载失败，请检查网络后重试"
+		return s
+	}
+	return c.Snapshot()
+}
+
+func inspectionCore(dir, identity string, homes []string) *Core {
 	c := loadCore(dir, identity, homes)
 	c.HostMode = "none"
 	l, err := loadLifecycle(dir)
@@ -123,6 +147,6 @@ func InspectLocal(dir, identity string, homes []string) LocalSnapshot {
 	if err != nil || stashErr != nil || c.invalidLife || c.daemon.loadErr != nil {
 		c.invalidate()
 	}
-	return c.Snapshot()
+	return c
 }
 func (c *Core) HasSessionParent() bool { return c.parent.Load() }

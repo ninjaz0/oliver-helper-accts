@@ -80,14 +80,14 @@ CREATE INDEX IF NOT EXISTS idx_server_errors_last ON server_errors(last_seen DES
   1. HTTP 中间件（管理 API 与 Agent 网关都包）：`recover()` → `RecordPanic` + 返回 500 `{"error":"服务器内部错误"}`；响应状态 ≥ 500 时 `Record(error,"http", ...)`。
   2. 把 `writeErr` 中 status ≥ 500 的分支接入（拿到原始 err 的地方优先记录原始 err，而不是给用户的提示文案）。
   3. scheduler 的刷新失败 / 健康检查异常、agent_gateway 中现有的 `log.Printf(... error ...)`、hub 推送失败：替换或并行调用 `Record`。只记录**异常**，不要把正常的业务拒绝（400/401/403/404/409）记成错误。
-  4. 后台 goroutine（scheduler、hub、flows）入口加 `defer recorder.RecoverGo("scheduler")`，记录后**按原行为**处理（原来会崩的仍让它重启/退出，不要吞掉导致状态不一致；若原来是循环任务则记录后继续下一轮）。
+  4. 后台 goroutine（scheduler、hub、flows）入口加 `defer recorder.RecoverGo("scheduler")`，记录后**按原行为**处理（将异常写入数据库后重新抛出，由服务管理器负责重启）。
 - 现有 `log.Printf` 输出保留（stderr），Recorder 是补充。
 
 ### 1.3 Agent 上报接口（`agent_gateway.go` 注册，处理放 `internal/server/reports.go`）
 
 `POST /agent/v1/reports`
 
-- 认证：优先 `requireDevice`（成功则 `verified=1`，填 tenant/device）。**未认证也允许**（登录页/绑定页出问题是最常见场景），但：`verified=0`，单 IP 每小时 5 条、全局未认证每小时 60 条、body ≤ 256 KB。
+- 认证：优先 `requireDevice`（成功则 `verified=1`，填 tenant/device）。**未认证也允许**（登录页/绑定页出问题是最常见场景），但：`verified=0`，单 IP 每小时 5 条、全局未认证每小时 60 条、body ≤ 64 KiB。匿名报告最多并发处理 4 条，只保留最近 500 条。
 - 已认证：单设备每小时 20 条、每天 100 条；body ≤ 2 MB（gzip 前 JSON）。超限返回 429 `{"error":"上报过于频繁，请稍后再试"}`。
 - 请求体：
 
@@ -173,7 +173,8 @@ CREATE INDEX IF NOT EXISTS idx_server_errors_last ON server_errors(last_seen DES
 
 - 组装内容：`export_diagnostics` 结构 + `agent.log` 尾部（最近 ≤ 384 KB，按行截断）+ 选中的崩溃栈 + UI 传入的 `uiErrors`/`shellLogs`（桌面壳日志尾部，≤ 128 KB）。
 - 隐私：**本机个人账号**的邮箱/标签一律打码（`a***@gmail.com`）；云端授权账号标签保留；`homes` 路径中的用户名替换为 `~`；不包含 `auth.json`、`personal-stash.json`、证书/私钥任何内容。
-- 发送：复用 `swap.go` 的 HTTP 客户端模式，带设备身份则认证上报，未绑定/未登录时走匿名（同一接口）。超时 30 s。
+- 设备身份有效时认证上报。未登录、证书过期或设备已吊销时以未验证身份发送，不附后台诊断和后台日志。单次请求超时 30 秒。
+- 服务器拒绝认证时保留未发送的崩溃记录。已认证的预览和待发报告不会自动转成未验证报告。
 - Outbox：`<state-dir>/reports/outbox/<clientReportId>.json`（`0600`，最多 20 个，超限删最旧），连接成功后、以及每 30 分钟后台重试；成功后删除并 `emit("report_sent", {id})`。
 - 提交成功后 `appendLogLocked("report", "已提交问题反馈 R-xxxx")`。
 - 新增偏好 `autoSendCrashReports bool`（默认 false），走现有 `update_preferences`。为 true 时检测到崩溃自动以 `kind=crash`、`includeLogs=true` 发送，不弹窗。
@@ -205,7 +206,7 @@ CREATE INDEX IF NOT EXISTS idx_server_errors_last ON server_errors(last_seen DES
 - `record_ui_error`、`get_pending_crashes`（合并壳与 Agent 两侧的崩溃）、`dismiss_crash`、`preview_report`、`submit_report`（壳附加 `shellLogs` 与壳侧崩溃后转发给 Core）。
 - `submit_report` / `preview_report` / `dismiss_crash` 需要 `trustedWindow`。
 - **只读模式（ReadOnly）也必须允许上报**——出问题时最需要它。
-- 如果 Core 不可用（helper 没起来），壳直接用自身 HTTP 发送匿名报告（只含壳日志与壳崩溃），失败则落本地 outbox，等 Core 起来后转交。
+- 后台不可用时，桌面端从本机配置读取自动发送偏好。未验证报告仅附桌面端日志、界面错误和选中的崩溃记录，包括本次会话子进程的异常退出。网络失败时暂存本机，后台恢复后重试。
 
 ### 3.4 界面
 

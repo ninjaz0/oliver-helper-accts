@@ -10,7 +10,7 @@ var (
 	bearerToken   = regexp.MustCompile(`(?i)\bbearer\s+["']?[^\s"'&,;]+`)
 	jwtToken      = regexp.MustCompile(`eyJ[A-Za-z0-9_-]*={0,2}\.[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]*={0,2}`)
 	// Cover form fields, JSON, and JSON quoted inside a diagnostic.
-	tokenField = regexp.MustCompile(`(?i)(\b(?:(?:refresh|access|id|device|api|bearer|session)?[_-]?token|password|code|client[_-]?secret|api_?key|openai_api_key|private[_-]?key|authorization|cookie|accts_session|rt|at)(?:\\?["'])?\s*[:=]\s*)` +
+	tokenField = regexp.MustCompile(`(?i)((?:\b(?:status|exit)[ \t]+)?\b(?:(?:refresh|access|id|device|api|bearer|session)?[_-]?token|password|code|client[_-]?secret|api_?key|openai_api_key|private[_-]?key|authorization|cookie|accts_session|rt|at)(?:\\?["'])?\s*[:=]\s*)` +
 		`(?:\\".*?\\"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;}]+)`)
 )
 
@@ -21,6 +21,10 @@ var (
 	query    = regexp.MustCompile(`(?i)([?&](?:state|key|code|token)=)[^&\s#"']*`)
 )
 
+// Only preserve a numeric status/exit code or an RFC3339 timestamp. Bare
+// authorization codes and "at" fields containing arbitrary values stay private.
+var diagnosticField = regexp.MustCompile(`(?i)^(?:(?:status|exit)[ \t]+code\s*[:=]\s*-?[0-9]{1,3}|at"?\s*[:=]\s*"?[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})"?)$`)
+
 // Text scrubs diagnostic text before callers impose any length limits.
 func Text(s string) string {
 	s = pem.ReplaceAllString(s, "[REDACTED]")
@@ -30,7 +34,12 @@ func Text(s string) string {
 	s = jwtToken.ReplaceAllString(s, "[REDACTED]")
 	s = prefixed.ReplaceAllString(s, "[REDACTED]")
 	s = query.ReplaceAllString(s, "${1}[REDACTED]")
-	return tokenField.ReplaceAllString(s, "${1}[REDACTED]")
+	return tokenField.ReplaceAllStringFunc(s, func(field string) string {
+		if diagnosticField.MatchString(field) {
+			return field
+		}
+		return tokenField.ReplaceAllString(field, "${1}[REDACTED]")
+	})
 }
 
 func Email(s string) string {

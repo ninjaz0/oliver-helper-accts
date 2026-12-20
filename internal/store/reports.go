@@ -104,6 +104,13 @@ func (s *Store) CreateReport(key string, r ClientReport) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
+	// Bound anonymous disk consumption even between maintenance passes.
+	if r.DeviceID == "" {
+		if _, err = tx.Exec(`DELETE FROM client_reports WHERE rowid IN
+			(SELECT rowid FROM client_reports WHERE device_id='' ORDER BY created_at DESC,rowid DESC LIMIT -1 OFFSET 500)`); err != nil {
+			return "", false, err
+		}
+	}
 	if err = s.recordAuditTx(tx, r.TenantID, actor, "client_report.create", "client_report", id, "", now); err != nil {
 		return "", false, err
 	}

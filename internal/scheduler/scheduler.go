@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"runtime/debug"
 	"sync"
 	"time"
 
@@ -52,7 +51,6 @@ type accountLock struct {
 type Coordinator struct {
 	Recorder interface {
 		Record(context.Context, string, string, string, map[string]string)
-		RecordPanic(string, any, []byte, map[string]string)
 		RecoverGo(string)
 	}
 	store *store.Store
@@ -697,16 +695,8 @@ func (c *Coordinator) Run(ctx context.Context) {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					func() {
-						if c.Recorder != nil {
-							defer func() {
-								if v := recover(); v != nil {
-									c.Recorder.RecordPanic("scheduler", v, debug.Stack(), nil)
-								}
-							}()
-						}
-						pass()
-					}()
+					// RecoverGo records and flushes a panic before rethrowing it.
+					pass()
 				}
 			}
 		})

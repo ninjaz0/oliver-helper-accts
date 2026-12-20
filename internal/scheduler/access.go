@@ -99,7 +99,7 @@ func (c *Coordinator) Allocate(ctx context.Context, id string, conn uint64, seq 
 		return store.ErrForbidden
 	}
 	if gid != "" {
-		return c.store.AllocateShare(id, gid, seq)
+		return c.store.SelectGrant(id, gid, seq)
 	}
 	if err = c.store.EnableDispatch(id, seq); err != nil {
 		return err

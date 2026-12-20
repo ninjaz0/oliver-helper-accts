@@ -319,3 +319,30 @@ func TestHTTPReturnReasons(t *testing.T) {
 		})
 	}
 }
+
+// Follow the desktop's explicit selection path when the device has no local
+// copy. A lease may be collected once, never reissued as a fresh selection.
+func TestV2FirstLeaseSelection(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	g, a := f.lease(t)
+	verify := hub.AgentMessage{Type: "verify", Intent: "interactive", GrantID: g.ID}
+	choose := func(c *lifecycleClient, want string) map[string]any {
+		t.Helper()
+		v := c.request(verify, "verify_result")
+		return c.request(hub.AgentMessage{Type: "allocate", GrantID: g.ID, DeviceSeq: int64(v["deviceSeq"].(float64))}, want)
+	}
+	c := dialV2(t, f)
+	result := choose(c, "verify_result")
+	if result["decision"] != "active" || result["accountId"] != a.ID || result["generation"] != float64(a.Generation) || f.hub.IsOnline(g.DeviceID) {
+		t.Fatal("selection must verify the existing lease without activating it")
+	}
+	c.request(activation(result), "activated")
+	if pushed := c.read("token_push"); pushed["grantId"] != g.ID || pushed["generation"] != float64(a.Generation) {
+		t.Fatal("first delivery did not match the verified lease")
+	}
+	c.conn.CloseNow()
+	choose(dialV2(t, f), "error")
+	if f.hub.IsOnline(g.DeviceID) {
+		t.Fatal("selection replayed a previously delivered lease")
+	}
+}

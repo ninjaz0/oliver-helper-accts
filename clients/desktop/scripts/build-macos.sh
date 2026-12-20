@@ -58,7 +58,7 @@ iconutil -c icns "$TMP_DIR/build/darwin/AppIcon.iconset" -o "$TMP_DIR/AppIcon.ic
 echo "==> [2/5] Building OliverACCTS v$APP_VERSION ($APP_BUILD) for arm64 + amd64"
 for arch in arm64 amd64; do
   (cd "$ROOT_DIR" && GOOS=darwin GOARCH="$arch" "$GO_BIN" build -trimpath -buildvcs=false \
-    -ldflags "-s -w -X github.com/ninjaz0/oliver-helper-accts/internal/agent.Build=$APP_BUILD" -o "$TMP_DIR/accts-agent-$arch" ./cmd/accts-agent)
+    -ldflags "-s -w -X github.com/ninjaz0/oliver-helper-accts/internal/agent.Build=$APP_BUILD -X github.com/ninjaz0/oliver-helper-accts/internal/agent.AppVersion=$APP_VERSION" -o "$TMP_DIR/accts-agent-$arch" ./cmd/accts-agent)
   (cd "$DESKTOP_DIR" && GOOS=darwin GOARCH="$arch" "$GO_BIN" build -trimpath -buildvcs=false \
     -tags production -ldflags "$LDFLAGS" -o "$TMP_DIR/OliverACCTS-$arch" .)
 done

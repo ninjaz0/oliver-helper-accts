@@ -85,7 +85,7 @@ function render() {
   renderHead(v);
   // Read-only rejects every write (contract §4): a confirm drawer left open would only fail.
   if (ro && S.drawer && S.drawer !== 'quit') closeDrawers(true, true);
-  const list = notices.items(v, session.coreError, { lastError:snap?.lastError, exclude: lifecycleTexts(lc), readOnly: ro });
+  const list = notices.items(v, session.coreError, { exclude: lifecycleTexts(lc), readOnly: ro });
   renderNoticeSlot(slot, list, notices.page, noticeHandlers);
   renderLifecycle(life, v, {
     busy: S.busy, hintPlaced: !!hintRowId(v), exportLabel: '导出诊断', handlers: lifeHandlers,
@@ -174,7 +174,7 @@ function renderCard(snap, v) {
     if (cloud.length || chip) nodes.push(groupHeader('云端', chip));
     if (chip) nodes.push(swap.el);
     if (cloud.length) nodes.push(rowsFor(cloud, v, cloudList));
-    else nodes.push(h('div', { class: 'list-empty' }, '暂无可用账号'));
+    else nodes.push(h('div', { class: 'list-empty' }, snap.cloudListHint || '暂无可用账号'));
   }
   if (local.length) {
     const hdr = groupHeader('本机');

@@ -70,7 +70,17 @@ func (s *Server) clientIP(r *http.Request) string {
 }
 
 func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
-	// Bound concurrent decoding and compression independently of the persistent rolling limits.
+	// Anonymous clients cannot fill all of the collectors while a device is sending.
+	anonymous := r.Header.Get("Authorization") == "" && (r.TLS == nil || len(r.TLS.PeerCertificates) == 0)
+	if anonymous {
+		select {
+		case s.anonymousSlots <- struct{}{}:
+			defer func() { <-s.anonymousSlots }()
+		default:
+			writeErr(w, http.StatusTooManyRequests, store.ErrReportLimit.Error())
+			return
+		}
+	}
 	select {
 	case s.reportSlots <- struct{}{}:
 		defer func() { <-s.reportSlots }()
@@ -79,19 +89,24 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var dev store.Device
-	limit := int64(256 << 10)
-	if r.Header.Get("Authorization") != "" || r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+	limit := int64(report.AnonymousLimit)
+	if !anonymous {
 		d, _, ok := s.requireDevice(w, r)
 		if !ok {
 			return
 		}
 		dev = d
-		limit = 2 << 20
+		limit = report.DeviceLimit
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	var p report.Request
 	if err != nil {
-		writeErr(w, 413, "上报内容过大")
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeErr(w, 413, "上报内容过大")
+		} else {
+			writeErr(w, 400, "无法读取上报内容")
+		}
 		return
 	}
 	if json.Unmarshal(raw, &p) != nil || !p.Valid() {

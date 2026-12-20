@@ -2,10 +2,12 @@ package server
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
@@ -28,7 +30,13 @@ func TestReportEndpoints(t *testing.T) {
 		return w.Body.String()
 	}
 	const path = "/agent/v1/reports"
-	call("POST", path, strings.Repeat("x", 256<<10+1), "", 413)
+	broken := httptest.NewRequest("POST", path, iotest.ErrReader(io.ErrUnexpectedEOF))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, broken)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("interrupted body returned %d", w.Code)
+	}
+	call("POST", path, strings.Repeat("x", 64<<10+1), "", 413)
 	call("POST", path, `{"clientReportId":"bad","kind":"bogus","category":"other"}`, "", 400)
 	for i := range 6 {
 		status := 200
@@ -84,7 +92,7 @@ func TestErrorMiddleware(t *testing.T) {
 		w := httptest.NewRecorder()
 		f.trackRequests(func(w http.ResponseWriter, r *http.Request) {
 			if status == 500 {
-				panic("token=SECRET")
+				panic("token=SECRET SECRET@example.test /Users/SECRET/log")
 			}
 			writeErr(w, status, "错误")
 		}).ServeHTTP(w, httptest.NewRequest("GET", "/test?token=SECRET", nil))

@@ -62,17 +62,43 @@ func IsReportMethod(m string) bool {
 	return m == "get_pending_crashes" || m == "dismiss_crash" || m == "preview_report" || m == "submit_report"
 }
 
-func (r *Reporter) config() (UIConfig, bool) {
+var errReportTarget = errors.New("无法确认反馈接收服务器，请检查本机配置")
+
+func (c *Core) canVerifyReportLocked() bool {
+	return !c.unconfirmedServer && c.connectionState != "revoked" && c.connectionState != "cert_expired" && c.isEnrolledLocked()
+}
+
+// AutoSendEnabled also works before the shell has a ready Core snapshot.
+func (r *Reporter) AutoSendEnabled() bool {
+	cfg, _, err := r.config()
+	return err == nil && cfg.AutoSendCrashReports
+}
+
+func (r *Reporter) config() (UIConfig, bool, error) {
+	var cfg UIConfig
+	var enrolled bool
 	if c := r.Core; c != nil {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		return c.cfg, c.isEnrolledLocked()
+		if c.unconfirmedServer {
+			return UIConfig{}, false, errReportTarget
+		}
+		cfg, enrolled = c.cfg, c.canVerifyReportLocked()
+	} else {
+		raw, err := readOptionalFile(filepath.Join(r.Dir, "ui-config.json"))
+		if err != nil {
+			return cfg, false, errReportTarget
+		}
+		if raw == nil {
+			cfg.ServerURL = defaultServerURLFromEnv()
+		} else if json.Unmarshal(raw, &cfg) != nil {
+			return UIConfig{}, false, errReportTarget
+		}
 	}
-	cfg := UIConfig{ServerURL: defaultServerURLFromEnv()}
-	if raw, err := readOptionalFile(filepath.Join(r.Dir, "ui-config.json")); err == nil && len(raw) > 0 {
-		_ = json.Unmarshal(raw, &cfg)
+	if _, err := ValidateServerURL(cfg.ServerURL, cfg.InsecureLocal); err != nil {
+		return UIConfig{}, false, errReportTarget
 	}
-	return cfg, false
+	return cfg, enrolled, nil
 }
 
 func targetKey(cfg UIConfig, anonymous bool) string {
@@ -80,6 +106,26 @@ func targetKey(cfg UIConfig, anonymous bool) string {
 		return store.HashSHA256(cfg.ServerURL)
 	}
 	return store.HashSHA256(cfg.ServerURL + "|" + cfg.TenantID + "|" + cfg.DeviceID)
+}
+
+// AppVersion is injected separately from the numeric IPC build.
+var AppVersion string
+
+// Give every selected record space, even after JSON escaping. A single large
+// trace must never squeeze a later one out of an acknowledged submission.
+func crashExcerpt(records []PendingCrash, budget int) string {
+	var out strings.Builder
+	for i, c := range records {
+		if i > 0 {
+			fmt.Fprintf(&out, "\n--- %s %s ---\n", c.Process, c.At)
+		}
+		part := report.Bytes(c.Stack, budget)
+		out.WriteString(part)
+		if len(part) < len(c.Stack) {
+			out.WriteString("\n[堆栈已截断]")
+		}
+	}
+	return out.String()
 }
 
 func (r *Reporter) assemble(ctx context.Context, p ReportParams, anonymous bool) (report.Request, error) {
@@ -90,14 +136,18 @@ func (r *Reporter) assemble(ctx context.Context, p ReportParams, anonymous bool)
 	id := fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
 	req := report.Request{ClientReportID: id, Kind: p.Kind, Category: p.Category, Description: p.Description, Contact: p.Contact, Title: p.Title, OS: runtime.GOOS, Arch: runtime.GOARCH, AppVersion: p.AppVersion}
 	if req.AppVersion == "" {
-		req.AppVersion = handshake("", 2, SnapshotSchemaVersion).Build
+		req.AppVersion = AppVersion
+		if req.AppVersion == "" {
+			req.AppVersion = handshake("", 2, SnapshotSchemaVersion).Build
+		}
 	}
 	if !req.Valid() {
 		return req, errors.New("上报参数无效")
 	}
 	req.OccurredAt = time.Now().UTC().Format(time.RFC3339)
+	var selected []PendingCrash
 	if len(p.CrashIDs) > 0 {
-		list, err := updateCrashes(r.Dir, nil, false)
+		list, err := updateCrashes(r.Dir, nil)
 		if err != nil {
 			return req, err
 		}
@@ -108,17 +158,17 @@ func (r *Reporter) assemble(ctx context.Context, p ReportParams, anonymous bool)
 			if r.Core == nil && item.Process != "desktop" && item.Kind != "helper" {
 				return req, errors.New("请在后台服务恢复后上报此记录")
 			}
+			item.Stack = report.Diagnostic(item.Stack)
+			selected = append(selected, item)
 			if req.Crash == nil {
-				req.Crash = &report.Crash{Process: item.Process, ExitCode: item.ExitCode, Stack: item.Stack}
+				req.Crash = &report.Crash{Process: item.Process, ExitCode: item.ExitCode}
 				req.OccurredAt = item.At
 				if req.Title == "" {
 					req.Title = item.Summary
 				}
-			} else {
-				req.Crash.Stack += "\n--- " + item.Process + " " + item.At + " ---\n" + item.Stack
 			}
 		}
-		if req.Crash == nil {
+		if len(selected) != len(p.CrashIDs) {
 			return req, errors.New("找不到所选崩溃记录")
 		}
 	}
@@ -126,7 +176,7 @@ func (r *Reporter) assemble(ctx context.Context, p ReportParams, anonymous bool)
 		req.Title = p.Description
 	}
 	if p.IncludeLogs {
-		if c := r.Core; c != nil {
+		if c := r.Core; c != nil && !anonymous {
 			d, err := c.dispatch(ctx, "export_diagnostics", nil)
 			if err != nil {
 				return req, err
@@ -148,9 +198,14 @@ func (r *Reporter) assemble(ctx context.Context, p ReportParams, anonymous bool)
 	}
 	req.Sanitize()
 	// Limit the actual encoded bytes, including JSON escaping, before preview.
-	limit := 2 << 20
+	limit := report.DeviceLimit
 	if anonymous {
-		limit = 256 << 10
+		limit = report.AnonymousLimit
+	}
+	var stackBudget int
+	if len(selected) > 0 {
+		stackBudget = min(512<<10, limit)/len(selected) - 256
+		req.Crash.Stack = crashExcerpt(selected, stackBudget)
 	}
 	for {
 		raw, err := json.Marshal(req)
@@ -162,14 +217,15 @@ func (r *Reporter) assemble(ctx context.Context, p ReportParams, anonymous bool)
 		}
 		switch {
 		case len(req.Logs) > 0:
-			n := max(0, len(req.Logs)-(len(raw)-limit))
+			n := max(len(req.Logs)/2, len(req.Logs)-(len(raw)-limit))
 			_, req.Logs, _ = strings.Cut(req.Logs[len(req.Logs)-n:], "\n")
 		case len(req.UIErrors) > 0:
 			req.UIErrors = req.UIErrors[1:]
 		case req.Diagnostics != nil:
 			req.Diagnostics = nil
-		case req.Crash != nil && len(req.Crash.Stack) > 0:
-			req.Crash.Stack = report.Bytes(req.Crash.Stack, max(0, len(req.Crash.Stack)-(len(raw)-limit)))
+		case stackBudget > 256:
+			stackBudget /= 2
+			req.Crash.Stack = crashExcerpt(selected, stackBudget)
 		default:
 			return req, errors.New("上报内容过大")
 		}
@@ -211,7 +267,10 @@ func (r *Reporter) Call(ctx context.Context, m string, p ReportParams) (any, err
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	cfg, enrolled := r.config()
+	cfg, enrolled, err := r.config()
+	if err != nil {
+		return nil, err
+	}
 	target := targetKey(cfg, !enrolled)
 	// Changing logs between preview and submit must not silently add data.
 	fields := p
@@ -224,7 +283,7 @@ func (r *Reporter) Call(ctx context.Context, m string, p ReportParams) (any, err
 	if m == "submit_report" && p.PreviewID != "" && (p.PreviewID != q.Request.ClientReportID || r.previewKey != key) {
 		return nil, errors.New("预览已失效，请重新查看将发送的内容")
 	}
-	if m == "preview_report" || r.previewKey != key {
+	if m == "preview_report" || p.PreviewID == "" {
 		req, err := r.assemble(ctx, p, !enrolled)
 		if err != nil {
 			return nil, err
@@ -239,7 +298,7 @@ func (r *Reporter) Call(ctx context.Context, m string, p ReportParams) (any, err
 	id, err := r.post(ctx, q)
 	result := ReportResult{Status: "sent", ID: id, Message: "已发送，编号 " + id}
 	if err != nil {
-		if errors.Is(err, errRejected) {
+		if errors.Is(err, errRejected) || errors.Is(err, errReportTarget) || errors.Is(err, errIdentity) {
 			return nil, err
 		}
 		if err = r.queue(q); err != nil {
@@ -268,21 +327,20 @@ const staleIdentityAge = 7 * 24 * time.Hour
 var reportID = regexp.MustCompile(`^R-[A-Z0-9]{6,16}$`)
 
 func (r *Reporter) post(ctx context.Context, q queuedReport) (string, error) {
-	cfg, enrolled := r.config()
+	cfg, enrolled, err := r.config()
+	if err != nil {
+		return "", err
+	}
 	if q.Target != targetKey(cfg, q.Anonymous) || !q.Anonymous && !enrolled {
 		return "", errIdentity
 	}
-	if _, err := ValidateServerURL(cfg.ServerURL, cfg.InsecureLocal); err != nil {
-		return "", err
-	}
 	var hc *http.Client
-	var err error
 	if q.Anonymous {
 		hc, err = NewBearerClient("", cfg.CAPath)
 	} else {
 		c := r.Core
 		c.mu.Lock()
-		if targetKey(c.cfg, false) != q.Target || !c.isEnrolledLocked() {
+		if targetKey(c.cfg, false) != q.Target || !c.canVerifyReportLocked() {
 			c.mu.Unlock()
 			return "", errIdentity
 		}
@@ -304,14 +362,23 @@ func (r *Reporter) post(ctx context.Context, q queuedReport) (string, error) {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	process := "agent"
+	if r.Core == nil {
+		process = "desktop"
+	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		_ = ProcessLog(r.Dir, "agent").Line("WARN", "report", "发送请求失败")
+		_ = ProcessLog(r.Dir, process).Line("WARN", "report", "发送请求失败")
 		return "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		_ = ProcessLog(r.Dir, "agent").Line("WARN", "report", fmt.Sprintf("HTTP %d", resp.StatusCode))
+		_ = ProcessLog(r.Dir, process).Line("WARN", "report", fmt.Sprintf("HTTP %d", resp.StatusCode))
+		// Never resend an authenticated preview anonymously or discard a crash
+		// when the server rejects the current identity.
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return "", errIdentity
+		}
 		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 408 && resp.StatusCode != 429 {
 			return "", errRejected
 		}
@@ -413,11 +480,8 @@ func (c *Core) reportLoop(ctx context.Context) {
 				for _, item := range list {
 					p.CrashIDs = append(p.CrashIDs, item.ID)
 				}
-				if _, err := c.reports.Call(ctx, "submit_report", p); errors.Is(err, errRejected) {
-					// The server refused these crashes; dismiss them instead of
-					// rebuilding and resending the same report on every wake.
-					_ = DismissCrashes(c.stateDir, p.CrashIDs, false)
-				}
+				// Only a successful send or durable queue write consumes a crash.
+				_, _ = c.reports.Call(ctx, "submit_report", p)
 			}
 		}
 		select {

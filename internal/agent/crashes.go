@@ -48,13 +48,17 @@ func RecordCrash(dir, process, kind string, exit int, detail string) {
 	}
 	name := fmt.Sprintf("%s-%d-%d-%s-%d.log", process, time.Now().UnixNano(), os.Getpid(), kind, exit)
 	text := report.Bytes(report.Diagnostic(detail), 256<<10)
-	_ = ProcessLog(dir, process).Line("ERROR", kind, "检测到异常退出或崩溃")
+	logger := process
+	if kind == "helper" {
+		logger = "desktop"
+	}
+	_ = ProcessLog(dir, logger).Line("ERROR", kind, "检测到异常退出或崩溃")
 	_ = atomicWriteFile(filepath.Join(folder, name), []byte(text), 0600)
 }
 
 // Both processes share a state directory. Consume raw files only after
 // atomically publishing the sanitized index and never follow symlinks.
-func updateCrashes(dir string, remove []string, all bool) ([]PendingCrash, error) {
+func updateCrashes(dir string, edit func([]PendingCrash) []PendingCrash) ([]PendingCrash, error) {
 	folder := filepath.Join(dir, "crashes")
 	unlock, err := reportLock(folder)
 	if err != nil {
@@ -116,10 +120,12 @@ func updateCrashes(dir string, remove []string, all bool) ([]PendingCrash, error
 		}
 		consumed = append(consumed, file)
 	}
-	if len(consumed) > 0 || all || len(remove) > 0 {
+	if len(consumed) > 0 || edit != nil {
 		// RFC3339Nano trims trailing zeros, so compare parsed times, not strings.
 		slices.SortFunc(list, func(a, b PendingCrash) int { return crashTime(b).Compare(crashTime(a)) })
-		list = slices.DeleteFunc(list, func(c PendingCrash) bool { return all || slices.Contains(remove, c.ID) })
+		if edit != nil {
+			list = edit(list)
+		}
 		list = list[:min(len(list), 5)]
 		raw, _ := json.Marshal(list)
 		if err = atomicWriteFile(path, raw, 0600); err != nil {
@@ -156,12 +162,20 @@ func RecordHelperExit(dir string, pid, code int, detail string) {
 		return
 	}
 	if pid > 0 {
-		// updateCrashes ingests any non-empty sink into the pending list first.
-		list, err := updateCrashes(dir, nil, false)
-		if err == nil && slices.ContainsFunc(list, func(c PendingCrash) bool {
-			p, ok := crashSinkPID(c.ID)
-			return ok && p == pid && strings.HasPrefix(c.ID, "agent-")
-		}) {
+		// Attribute the runtime trace to this session under the index lock.
+		// The shell must still be able to offer it after the helper has died.
+		found := false
+		_, err := updateCrashes(dir, func(list []PendingCrash) []PendingCrash {
+			for i, c := range list {
+				if p, ok := crashSinkPID(c.ID); ok && p == pid && c.Process == "agent" && c.Kind == "crash" {
+					list[i].Kind, list[i].ExitCode = "helper", code
+					found = true
+					break
+				}
+			}
+			return list
+		})
+		if err == nil && found {
 			return
 		}
 	}
@@ -169,7 +183,7 @@ func RecordHelperExit(dir string, pid, code int, detail string) {
 }
 
 func PendingCrashes(dir string) ([]PendingCrash, error) {
-	list, err := updateCrashes(dir, nil, false)
+	list, err := updateCrashes(dir, nil)
 	for i := range list {
 		list[i].Stack = ""
 	}
@@ -177,6 +191,8 @@ func PendingCrashes(dir string) ([]PendingCrash, error) {
 }
 
 func DismissCrashes(dir string, ids []string, all bool) error {
-	_, err := updateCrashes(dir, ids, all)
+	_, err := updateCrashes(dir, func(list []PendingCrash) []PendingCrash {
+		return slices.DeleteFunc(list, func(c PendingCrash) bool { return all || slices.Contains(ids, c.ID) })
+	})
 	return err
 }

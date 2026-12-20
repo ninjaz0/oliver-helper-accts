@@ -1061,7 +1061,11 @@ func (s *Shell) checkCrashes() {
 	if err != nil || len(list) == 0 {
 		return
 	}
-	if s.core.Snapshot().Config.AutoSendCrashReports {
+	auto := s.core.Snapshot().Config.AutoSendCrashReports
+	if !connected {
+		auto = s.bridge.fallback.AutoSendEnabled()
+	}
+	if auto {
 		if !connected {
 			p := agent.ReportParams{Kind: "crash", Category: "crash", IncludeLogs: true, AppVersion: AppVersion, ShellLogs: agent.ProcessLog(s.bridge.fallback.Dir, "desktop").Tail(128 << 10)}
 			for _, c := range list {

@@ -578,6 +578,9 @@ func TestQuitMatrix(t *testing.T) {
 func TestBridgeRejectsUntrustedLifecycleCalls(t *testing.T) {
 	b, core, h := newTestBridge(t)
 	h.untrusted = true
+	if _, err := bcall(t, b, "update_preferences", `{"autoSendCrashReports":true}`); err == nil {
+		t.Fatal("untrusted window enabled automatic crash uploads")
+	}
 	for _, m := range []string{"set_background_hosting", "stop_hosting", "retry_pending_return", "set_hosting_intent", "apply_update", "apply_update_now", "quit_app"} {
 		if _, err := bcall(t, b, m, `{"enabled":true}`); err == nil {
 			t.Fatal(m)
@@ -698,5 +701,15 @@ func TestHelperExit(t *testing.T) {
 	list, err := agent.PendingCrashes(dir)
 	if err != nil || len(list) != 1 || list[0].ExitCode != -1 {
 		t.Fatal(list, err)
+	}
+}
+
+func TestFeedbackBridgeSanitizesIOErrors(t *testing.T) {
+	b, c, _ := newTestBridge(t)
+	for _, m := range []string{"get_pending_crashes", "preview_report", "submit_report", "dismiss_crash"} {
+		c.errs[m] = errors.New("open /Users/fixture/crashes/pending.json: permission denied")
+		if _, err := bcall(t, b, m, "{}"); err == nil || strings.Contains(err.Error(), "fixture") {
+			t.Error(m, err)
+		}
 	}
 }

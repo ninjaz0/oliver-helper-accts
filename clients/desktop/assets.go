@@ -26,6 +26,7 @@ var servedFiles = map[string]string{
 	"settings.html": "text/html; charset=utf-8",
 	"login.html":    "text/html; charset=utf-8",
 	"boot.js":       "text/javascript; charset=utf-8",
+	"notices.js":    "text/javascript; charset=utf-8",
 	"ui.js":         "text/javascript; charset=utf-8",
 	"popover.js":    "text/javascript; charset=utf-8",
 	"settings.js":   "text/javascript; charset=utf-8",

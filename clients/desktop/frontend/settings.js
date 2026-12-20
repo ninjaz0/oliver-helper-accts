@@ -251,7 +251,7 @@ function renderAccounts(snap, v) {
       h('div', { class: 'empty-state__title' }, '登录后即可使用云端账号'),
       btn({ label: '登录', variant: 'primary', size: 'sm', fkey: 'empty:login', onClick: openLogin })));
   } else if (!cloud.length) {
-    cloudNodes.push(h('div', { class: 'list-empty' }, '暂无可用账号'));
+    cloudNodes.push(h('div', { class: 'list-empty' }, snap.cloudListHint || '暂无可用账号'));
   } else {
     cloudNodes.push(...cloud.map((it) => settingsRow(it, v)));
   }
@@ -422,7 +422,7 @@ pages.general.append(slots.general,
   section('偏好', null, h('div', { class: 'card' },
     launchRow,
     bgRow,
-    toggleRow('自动发送崩溃报告', 'pref-crash', h('div', { class:'setting-row__desc' }, '意外退出后自动发送崩溃栈、诊断信息和最近日志'), crashToggle),
+    toggleRow('自动发送崩溃报告', 'pref-crash', h('div', { class:'setting-row__desc' }, '发送崩溃栈、诊断和最近日志。后台未连接或设备未验证时以未验证身份发送，不含后台日志和诊断。'), crashToggle),
     toggleRow('授权到期前提醒', 'pref-expiry', expiryDesc, expiryToggle))),
   updateSection,
   maintSection,
@@ -709,7 +709,7 @@ function render() {
   // the other pages keep them as notices (contract §1).
   const lc = lifecycleOf(v);
   const ro = isReadOnly(v);
-  const list = notices.items(v, session.coreError, { lastError:snap?.lastError, exclude: S.tab === 'accounts' ? lifecycleTexts(lc) : null, readOnly: ro });
+  const list = notices.items(v, session.coreError, { exclude: S.tab === 'accounts' ? lifecycleTexts(lc) : null, readOnly: ro });
   for (const [id, slot] of Object.entries(slots)) {
     renderNoticeSlot(slot, id === S.tab ? list : [], notices.page, noticeHandlers);
   }
@@ -819,6 +819,8 @@ async function feedbackDialog(prefill = {}) {
   const cancel = btn({ label:'取消', variant:'secondary', onClick:() => m.cancel() });
   const show = btn({ label:'查看将发送的内容', variant:'ghost', size:'sm', onClick:() => submit(true) });
   const send = btn({ label:'发送', variant:'primary', onClick:() => submit(false) });
+  const unverified = !session.snap?.enrolled || session.desktop?.background?.connected === false ||
+    ['revoked', 'cert_expired'].includes(session.snap?.connectionState);
   let previewId = '';
   function resetPreview() { preview.hidden = true; show.textContent = '查看将发送的内容'; }
   m.dialog.addEventListener('input', () => { previewId = ''; resetPreview(); });
@@ -827,6 +829,7 @@ async function feedbackDialog(prefill = {}) {
     pending.map((c,i) => h('label', null, checks[i], c.process === 'desktop' ? '桌面端 ' : '后台服务 ', new Date(c.at).toLocaleString())),
     h('label', null, crash ? '问题描述（可选）' : '问题描述（必填）', desc), contact,
     h('div', { class:'feedback-options' }, h('label', null, logs, '附带诊断信息和最近日志'), show),
+    unverified ? h('div', { class:'setting-row__desc' }, '当前无法验证设备。反馈将以未验证身份发送，不含后台日志和诊断。') : null,
     preview, h('div', { class:'setting-row__desc' }, '不会包含登录凭据或令牌，本机个人账号邮箱会被隐去。'),
     status, h('div', { class:'modal__btns' }, cancel, send));
   desc.focus();

@@ -155,6 +155,15 @@ func TestCrashSinkHousekeeping(t *testing.T) {
 	if _, err = os.Stat(live); err != nil {
 		t.Fatal("live empty sink removed", err)
 	}
+	fallback := Reporter{Dir: dir}
+	list, err = fallback.Pending()
+	if err != nil || len(list) != 1 || list[0].Kind != "helper" || list[0].ExitCode != 2 {
+		t.Fatal("helper trace unavailable after disconnect", list, err)
+	}
+	req, err := fallback.assemble(t.Context(), ReportParams{Kind: "crash", Category: "crash", CrashIDs: []string{list[0].ID}}, true)
+	if err != nil || req.Crash == nil || !strings.Contains(req.Crash.Stack, "goroutine 1") {
+		t.Fatal("helper trace lost", req.Crash, err)
+	}
 	// Without a sink for that PID the exit is recorded.
 	RecordHelperExit(dir, 4343, 2, "后台服务意外退出")
 	if list, err = PendingCrashes(dir); err != nil || len(list) != 2 {
@@ -193,5 +202,150 @@ func TestOutboxDropsRejectedReports(t *testing.T) {
 	c.reports.retry(t.Context())
 	if _, err := os.Stat(file); !os.IsNotExist(err) || calls.Load() != 1 {
 		t.Fatal("rejected report kept in outbox", calls.Load(), err)
+	}
+}
+
+func TestAnonymousPreviewLimit(t *testing.T) {
+	r := Reporter{Dir: t.TempDir()}
+	req, err := r.assemble(t.Context(), ReportParams{Kind: "manual", Category: "other", IncludeLogs: true, ShellLogs: strings.Repeat("日志 <测试>\n", 9000)}, true)
+	b, _ := json.Marshal(req)
+	if err != nil || len(b) > report.AnonymousLimit || len(req.Logs) == 0 {
+		t.Fatal(err, len(b), len(req.Logs))
+	}
+}
+
+func TestReportRejectsUnconfirmedDestination(t *testing.T) {
+	for _, cfg := range []string{"{", "null", "", "{}", `{"autoSendCrashReports":true,"serverUrl":42}`} {
+		c, _ := newTestCore(t)
+		writeTestFile(t, c.configPath(), cfg)
+		writeTestFile(t, c.tokenPath, "fixture")
+		_ = c.loadConfig()
+		for _, r := range []*Reporter{&c.reports, {Dir: c.stateDir}} {
+			for _, method := range []string{"preview_report", "submit_report"} {
+				if _, err := r.Call(t.Context(), method, ReportParams{Kind: "manual", Category: "other"}); err != errReportTarget {
+					t.Fatalf("%s accepted invalid config %q: %v", method, cfg, err)
+				}
+			}
+			if _, err := r.post(t.Context(), queuedReport{}); err != errReportTarget {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+func TestReportRetainsEverySelectedCrash(t *testing.T) {
+	r := Reporter{Dir: t.TempDir()}
+	for i := range 3 {
+		RecordCrash(r.Dir, "desktop", "crash", 1, fmt.Sprintf("trace-%d\n", i)+strings.Repeat("abc<&>\n", 29000))
+	}
+	list, err := r.Pending()
+	if err != nil || len(list) != 3 {
+		t.Fatal(len(list), err)
+	}
+	p := ReportParams{Kind: "crash", Category: "crash"}
+	for _, c := range list {
+		p.CrashIDs = append(p.CrashIDs, c.ID)
+	}
+	req, err := r.assemble(t.Context(), p, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(req)
+	if len(b) > report.AnonymousLimit || strings.Count(req.Crash.Stack, "[堆栈已截断]") != 3 {
+		t.Fatal("trace size", len(b))
+	}
+	for i := range 3 {
+		if !strings.Contains(req.Crash.Stack, fmt.Sprintf("trace-%d", i)) {
+			t.Fatalf("omitted crash %d", i)
+		}
+	}
+	p.CrashIDs = append(p.CrashIDs, "missing")
+	if _, err = r.assemble(t.Context(), p, true); err == nil {
+		t.Fatal("missing selection was silently dropped")
+	}
+}
+
+func TestUnverifiedReportDoesNotAttachCredentialsOrAgentDetails(t *testing.T) {
+	c, _ := newTestCore(t)
+	if err := os.WriteFile(c.tokenPath, []byte("expired-fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ProcessLog(c.stateDir, "agent").Line("INFO", "test", "agent details"); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req report.Request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || r.Header.Get("Authorization") != "" || req.Diagnostics != nil || req.Logs != "shell" {
+			t.Error("anonymous report included unexpected data", err)
+		}
+		_, _ = io.WriteString(w, `{"id":"R-7K3F9Q"}`)
+	}))
+	defer server.Close()
+	c.cfg.ServerURL, c.cfg.InsecureLocal = server.URL, true
+	p := ReportParams{Kind: "manual", Category: "other", IncludeLogs: true, ShellLogs: "shell"}
+	for _, state := range []string{"revoked", "cert_expired"} {
+		c.connectionState = "online"
+		prev, err := c.reports.Call(t.Context(), "preview_report", p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.PreviewID = prev.(report.Request).ClientReportID
+		c.connectionState = state
+		if _, err := c.reports.Call(t.Context(), "submit_report", p); err == nil {
+			t.Fatal("changed identity reused a verified preview")
+		}
+		p.PreviewID = ""
+		v, err := c.reports.Call(t.Context(), "submit_report", p)
+		if err != nil || v.(ReportResult).Status != "sent" {
+			t.Fatal(state, v, err)
+		}
+	}
+}
+
+func TestReportAuthFailurePreservesCrash(t *testing.T) {
+	for _, code := range []int{401, 403} {
+		c, _ := newTestCore(t)
+		if err := os.WriteFile(c.tokenPath, []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") == "" {
+				t.Error("silently retried anonymously")
+			}
+			w.WriteHeader(code)
+		}))
+		defer server.Close()
+		c.cfg.ServerURL, c.cfg.InsecureLocal = server.URL, true
+		RecordCrash(c.stateDir, "desktop", "crash", 2, "fixture")
+		list, err := PendingCrashes(c.stateDir)
+		if err != nil || len(list) != 1 {
+			t.Fatal(list, err)
+		}
+		p := ReportParams{Kind: "crash", Category: "crash", CrashIDs: []string{list[0].ID}}
+		if _, err = c.reports.Call(t.Context(), "submit_report", p); err != errIdentity {
+			t.Fatal(code, err)
+		}
+		if list, err = PendingCrashes(c.stateDir); err != nil || len(list) != 1 {
+			t.Fatal("crash lost", code, err)
+		}
+	}
+}
+
+func TestFallbackReadsPersistedConsent(t *testing.T) {
+	c, _ := newTestCore(t)
+	r := Reporter{Dir: c.stateDir}
+	if r.AutoSendEnabled() {
+		t.Fatal("automatic reports enabled by default")
+	}
+	c.cfg.AutoSendCrashReports = true
+	if err := c.saveConfigLocked(); err != nil || !r.AutoSendEnabled() {
+		t.Fatal("missing persisted consent", err)
+	}
+	if err := os.WriteFile(c.tokenPath, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	saveFixture(t, c.configPath(), UIConfig{AutoSendCrashReports: true})
+	if c.loadConfig() == nil || c.isEnrolledLocked() || r.AutoSendEnabled() {
+		t.Fatal("unconfirmed destination allowed")
 	}
 }

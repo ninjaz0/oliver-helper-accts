@@ -3,10 +3,11 @@ package main
 
 import (
 	"fmt"
-	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
 	"os"
 	"path/filepath"
 	"runtime/debug"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
 )
 
 func main() { os.Exit(startDesktop()) }
@@ -19,6 +20,7 @@ func startDesktop() (code int) {
 		return 1
 	}
 	dir := filepath.Join(cfg, "oliver-accts")
+	agent.AppVersion = AppVersion
 	defer agent.StartProcessLog(dir, "desktop", AppVersion)()
 	defer func() {
 		if v := recover(); v != nil {

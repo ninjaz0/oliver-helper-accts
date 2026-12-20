@@ -113,3 +113,20 @@ func TestReportPruneOrder(t *testing.T) {
 		t.Fatal(n, err)
 	}
 }
+
+func TestAnonymousRetentionDoesNotEvictDeviceReports(t *testing.T) {
+	s := openTestStore(t)
+	_, err := s.db.Exec(`WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<501)
+ INSERT INTO client_reports(id,request_hash,kind,device_id,verified,created_at,updated_at)
+ SELECT n,n,'manual',CASE WHEN n=1 THEN 'device' ELSE '' END,n=1,n,n FROM ids`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = s.CreateReport("next", ClientReport{Kind: "manual", Payload: []byte("{}")}); err != nil {
+		t.Fatal(err)
+	}
+	var anonymous, device, oldest int
+	if err = s.db.QueryRow(`SELECT sum(verified=0),sum(verified=1),sum(id='2') FROM client_reports`).Scan(&anonymous, &device, &oldest); err != nil || anonymous != 500 || device != 1 || oldest != 0 {
+		t.Fatal(anonymous, device, oldest, err)
+	}
+}

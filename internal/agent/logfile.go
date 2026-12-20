@@ -78,6 +78,8 @@ func (l LogFile) Line(level, component, msg string) error {
 }
 
 func (l LogFile) Tail(n int) string {
+	logMu.Lock()
+	defer logMu.Unlock()
 	info, err := os.Lstat(l.Path)
 	if err != nil || !info.Mode().IsRegular() {
 		return ""

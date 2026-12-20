@@ -10,7 +10,7 @@ func TestDiagnosticBoundaries(t *testing.T) {
 	r := Request{Payload: Payload{Diagnostics: map[string]any{
 		"grant":    map[string]any{"label": "cloud@example.com"},
 		"personal": map[string]any{"label": "SECRET", "email": "alice@example.org", "auth.json": "SECRET", "deviceToken": "SECRET", "private_key": "SECRET"},
-		"paths":    []any{`C:\Users\alice\.codex`, "/home/alice/code", "/Users/alice/v"},
+		"paths":    []any{`C:\Users\alice\.codex`, "/home/alice/code", "/Users/alice/v", "/Users/John SECRET/v", `C:\\Users\\alice SECRET\\.codex`},
 	}, UIErrors: []UIError{{Source: "https://a/?code=SECRET", Message: "accts_d_SECRET"}},
 		Crash: &Crash{Stack: "-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----"}}}
 	r.Sanitize()

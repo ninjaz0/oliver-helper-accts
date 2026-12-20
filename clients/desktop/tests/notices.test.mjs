@@ -1,0 +1,28 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { NoticeQueue } from '../frontend/notices.js';
+
+const failure = { id: 'last_error', priority: 2, tone: 'warn', text: '连接中断，请重试' };
+const view = { notices: [failure] };
+
+test('show only the user-facing failure selected by the Go view', () => {
+  const q = new NoticeQueue(() => {});
+  const raw = { lastError: 'Post "https://example.test": EOF' };
+  assert.deepEqual(q.items({}, '', raw), []);
+  assert.deepEqual(q.items(view, '', raw), [{ ...failure, dismissible: true }]);
+  q.dismiss('last_error');
+  assert.deepEqual(q.items(view, '', raw), []);
+  const changed = { ...failure, text: '请求超时' };
+  assert.equal(q.items({ notices: [changed] }, '')[0].text, changed.text);
+  q.dismiss('last_error');
+  q.items({ notices: [] }, '');
+  assert.equal(q.items({ notices: [changed] }, '')[0].text, changed.text);
+});
+
+test('do not repeat lifecycle, core, or local errors', () => {
+  const q = new NoticeQueue(() => {});
+  assert.deepEqual(q.items(view, '', { exclude: new Set([failure.text]) }), []);
+  assert.equal(q.items(view, failure.text).length, 1);
+  q.error(failure.text);
+  assert.equal(q.items(view, '').length, 1);
+});

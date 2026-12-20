@@ -10,6 +10,12 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/redact"
 )
 
+// The client trims the encoded preview to exactly the limits the server enforces.
+const (
+	AnonymousLimit = 64 << 10
+	DeviceLimit    = 2 << 20
+)
+
 type Request struct {
 	ClientReportID string `json:"clientReportId"`
 	Kind           string `json:"kind"`
@@ -71,7 +77,9 @@ func Bytes(s string, n int) string {
 }
 
 var private = regexp.MustCompile(`(?i)token|password|authorization|cookie|secret|private.?key|cert(?:ificate|pem)|auth\.json|stash\.json|api.?key|^(auth|stash|cert|pem|code|state|key|rt|at_token|private|credentials|accts_session)$`)
-var home = regexp.MustCompile(`(?i)(?:[A-Z]:)?[/\\](?:users|home)[/\\][^/\\\s]+`)
+
+// Paths can be embedded in JSON with doubled slashes and spaces in a username.
+var home = regexp.MustCompile(`(?i)(?:[A-Z]:)?[/\\]+(?:users|home)[/\\]+[^/\\\t\r\n"<>:|]+`)
 var mail = regexp.MustCompile(`[\pL0-9_.+%-]+@[\pL0-9_.-]+`)
 
 func Diagnostic(s string) string {

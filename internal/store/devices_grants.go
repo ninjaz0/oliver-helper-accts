@@ -1338,9 +1338,9 @@ func (s *Store) SwitchActiveGrant(deviceID, targetGrantID string, reasons ...str
 	return s.switchGrant(deviceID, targetGrantID, nil, reasons)
 }
 
-// AllocateShare combines explicit re-enablement and share selection. Invalid
-// targets must not leave a stopped device enabled.
-func (s *Store) AllocateShare(id, gid string, seq int64) error {
+// SelectGrant enables dispatch and selects a share or a never-delivered lease
+// already held by this device. An invalid selection rolls back both changes.
+func (s *Store) SelectGrant(id, gid string, seq int64) error {
 	if strings.TrimSpace(gid) == "" {
 		return ErrInvalid
 	}
@@ -1395,7 +1395,21 @@ func (s *Store) switchGrant(deviceID, targetGrantID string, seq *int64, reasons 
 			return nil, "", err
 		}
 		if cur.Kind == GrantLease {
-			if seq == nil && targetGrantID == cur.ID && cur.Status == GrantStatusActive && curLive {
+			if targetGrantID == cur.ID && cur.TenantID == tenantID && cur.Status == GrantStatusActive && curLive {
+				if seq != nil {
+					// The interactive path has no local generation to reconcile.
+					// Even an unacknowledged push may already have been applied.
+					if cur.LastPushAt != 0 || cur.LastAckGeneration != 0 {
+						return nil, "", fmt.Errorf("%w: 此账号已交付，请先恢复原登录或联系管理员", ErrConflict)
+					}
+					ta, err := scanTenantAccess(tx.QueryRow(`SELECT `+tenantAccessCols+` FROM tenants WHERE id=?`, tenantID))
+					if err != nil {
+						return nil, "", err
+					}
+					if ta.AccessMode != AccessPoolFree && ta.TargetAccountID() != cur.AccountID {
+						return nil, "", ErrForbidden
+					}
+				}
 				return &cur, "", tx.Commit()
 			}
 			return nil, "", fmt.Errorf("%w: 当前为独占租约，请先完成归还后再切换账号", ErrConflict)

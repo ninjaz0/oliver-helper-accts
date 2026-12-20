@@ -128,6 +128,7 @@ type Core struct {
 
 	mu                     sync.Mutex
 	cfg                    UIConfig
+	unconfirmedServer      bool
 	configDefaults         UIConfig
 	daemon                 *Daemon
 	daemonCancel           context.CancelFunc

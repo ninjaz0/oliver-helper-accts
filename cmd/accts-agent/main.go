@@ -37,14 +37,14 @@ func main() {
 	schema := flag.Int("schema", agent.SnapshotSchemaVersion, "Snapshot schema version")
 	flag.Parse()
 	action := flag.Arg(0)
-	if (action == "serve-local" || action == "check-compat" || action == "inspect-local" || action == "check-update") && flag.NArg() > 1 {
+	if (action == "serve-local" || action == "check-compat" || action == "inspect-local" || action == "inspect-cloud" || action == "check-update") && flag.NArg() > 1 {
 		if err := flag.CommandLine.Parse(flag.Args()[1:]); err != nil {
 			log.Fatal(err)
 		}
 	}
 
 	if action == "" {
-		fmt.Fprintf(os.Stderr, "用法: accts-agent [选项] <enroll|run|status|return|renew|restore|serve-local|check-compat|inspect-local>\n")
+		fmt.Fprintf(os.Stderr, "用法: accts-agent [选项] <enroll|run|status|return|renew|restore|serve-local|check-compat|inspect-local|inspect-cloud|check-update>\n")
 		flag.PrintDefaults()
 		os.Exit(2)
 	}
@@ -78,6 +78,14 @@ func main() {
 		defer cancel()
 		result, err := agent.CheckLocalUpdate(ctx, *stateDir, params)
 		if err != nil || json.NewEncoder(os.Stdout).Encode(result) != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	if action == "inspect-cloud" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := json.NewEncoder(os.Stdout).Encode(agent.InspectCloud(ctx, *stateDir, *identityPath, explicitHomes)); err != nil {
 			os.Exit(1)
 		}
 		return

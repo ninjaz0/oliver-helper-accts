@@ -11,6 +11,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
+	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
@@ -236,7 +237,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			return err
 		}
 		c.lifeMu.Unlock()
-		d.emit(DaemonEvent{Kind: "connection", State: "reconnecting"})
+		d.emit(DaemonEvent{Kind: "connection", State: "reconnecting", Detail: UserErrorText(oauth.SanitizeError(err))})
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

@@ -240,3 +240,27 @@ func TestSwitchAccountAcceptsOwnActiveLease(t *testing.T) {
 	}
 	lifeWait(t, func() bool { return gw.seen("GET /agent/v2/stream") > 0 })
 }
+
+func TestInspectCloudWithoutHosting(t *testing.T) {
+	c, home := newTestCore(t)
+	gw := newFakeGateway(t, []store.DeviceGrantView{{ID: "g", Email: "u@example.test", Kind: "share", Status: "standby"}}, nil)
+	configureLife(t, c, gw.URL)
+	before, err := os.ReadFile(c.configPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := InspectLocal(c.stateDir, "", []string{home})
+	if !local.Enrolled || gw.states.Load() != 0 {
+		t.Fatal("offline inspection accessed network or lost enrollment")
+	}
+	s := InspectCloud(t.Context(), c.stateDir, "", []string{home})
+	if !s.Enrolled || len(s.CloudGrants) != 1 || s.CloudGrants[0].ID != "g" || s.View.StatusText != "未托管" || s.CloudListHint != "" {
+		t.Fatalf("cold inspection: %q %q grants=%d", s.View.StatusText, s.CloudListHint, len(s.CloudGrants))
+	}
+	after, err := os.ReadFile(c.configPath())
+	if err != nil || string(after) != string(before) || gw.seen("") != 1 || gw.states.Load() != 1 {
+		t.Fatal("inspection changed state or started a stream", err)
+	}
+	wantAbsent(t, filepath.Join(home, "auth.json"))
+	wantAbsent(t, filepath.Join(c.stateDir, "lifecycle.json"))
+}

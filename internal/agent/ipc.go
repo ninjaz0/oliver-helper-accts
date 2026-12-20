@@ -116,6 +116,7 @@ type LocalSnapshot struct {
 	Identity         IdentityInfo            `json:"identity"`
 	Grant            GrantSnapshot           `json:"grant"`
 	CloudGrants      []store.DeviceGrantView `json:"cloudGrants"`
+	CloudListHint    string                  `json:"cloudListHint,omitempty"`
 	PersonalAccounts []PersonalSlotMeta      `json:"personalAccounts"`
 	ActiveAccount    ActiveAccountRef        `json:"activeAccount"`
 	HasPendingUpload bool                    `json:"hasPendingUpload"`
@@ -200,13 +201,22 @@ func (c *Core) loadConfig() error {
 	c.cfg = c.configDefaults
 	c.cfg.CodexHomes = slices.Clone(c.configDefaults.CodexHomes)
 	raw, err := readOptionalFile(c.configPath())
+	c.unconfirmedServer = err != nil || raw != nil
 	if err != nil || raw == nil {
 		return err
 	}
-	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &c.cfg) != nil {
+	// A partially decoded file must not change consent or the destination.
+	next := c.cfg
+	next.ServerURL = ""
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &next) != nil {
 		return errors.New(badState)
 	}
-	if strings.TrimSpace(c.cfg.ServerURL) == "" {
+	c.cfg = next
+	c.unconfirmedServer = strings.TrimSpace(c.cfg.ServerURL) == ""
+	if c.unconfirmedServer {
+		if c.readDeviceToken() != "" || InspectIdentity(c.identityPath).Exists {
+			return errors.New(badState)
+		}
 		c.cfg.ServerURL = c.configDefaults.ServerURL
 	}
 	if strings.TrimSpace(c.cfg.PortalURL) == "" {
@@ -230,7 +240,10 @@ func (c *Core) saveConfigLocked() error {
 	if err != nil {
 		return err
 	}
-	return atomicWriteFile(c.configPath(), raw, 0600)
+	if err = atomicWriteFile(c.configPath(), raw, 0600); err == nil {
+		c.unconfirmedServer = strings.TrimSpace(c.cfg.ServerURL) == ""
+	}
+	return err
 }
 
 func (c *Core) readDeviceToken() string {
@@ -242,7 +255,7 @@ func (c *Core) readDeviceToken() string {
 }
 
 func (c *Core) authModeLocked() string {
-	if strings.TrimSpace(c.cfg.ServerURL) == "" {
+	if c.unconfirmedServer || strings.TrimSpace(c.cfg.ServerURL) == "" {
 		return ""
 	}
 	if c.readDeviceToken() != "" {
@@ -408,7 +421,7 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 	c.cloudGrants = remote.Grants
 	c.swapState = remote.RemoteSwapState
 	profileChanged := c.applyRemoteProfileLocked(authMode, remote)
-	if profileChanged {
+	if profileChanged && c.HostMode != "none" {
 		if err := c.saveConfigLocked(); err != nil {
 			log.Printf("保存本地配置失败: %s", oauth.SanitizeError(err))
 		}

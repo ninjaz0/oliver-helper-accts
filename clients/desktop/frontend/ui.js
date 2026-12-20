@@ -331,108 +331,9 @@ export function swapDrawer({ onSubmit, onCancel }) {
 
 // ---------- notice queue (§5.5 system channel) ----------
 
-let noticeSeq = 0;
+export { NoticeQueue } from './notices.js';
 
-// Notice actions still usable in readOnly. Every Go notice action is a Core write
-// (dismiss_desktop_hint included), which the bridge rejects while readOnly (contract §4).
-const READONLY_SAFE_ACTIONS = new Set();
-
-export class NoticeQueue {
-  constructor(onChange) {
-    this.onChange = onChange;
-    this.local = [];
-    this.page = 0;
-    this.prevKeys = new Set();
-    this.shownPriority = Infinity;
-    this.doneSince = 0;
-  }
-
-  /**
-   * Priority 2: dismissible operation error. opts.until(view) drops it by itself
-   * once the state it describes is gone (e.g. the local conflict was resolved).
-   */
-  error(text, { until } = {}) {
-    const id = 'err:' + ++noticeSeq;
-    this.local = this.local.filter((n) => !(n.priority === 2 && n.text === text));
-    this.local.push({ id, priority: 2, tone: 'danger', icon: 'alert-circle', text, dismissible: true, until });
-    this.onChange();
-  }
-
-  /** Priority 7: transient info / success that disappears after ttl. */
-  info(text, { tone = 'success', action, actionLabel, onAction, ttl } = {}) {
-    const id = 'info:' + ++noticeSeq;
-    const ic = tone === 'success' ? 'check-circle' : 'info';
-    this.local.push({ id, priority: 7, tone, icon: ic, text, actionLabel, onAction, localAction: action });
-    setTimeout(() => this.dismiss(id), ttl || (onAction ? 8000 : 4000));
-    this.onChange();
-  }
-
-  dismiss(id) {
-    if (id === 'last_error') {
-      this.lastErrorDismissed = this.lastErrorShown;
-      this.onChange();
-      return;
-    }
-    const before = this.local.length;
-    this.local = this.local.filter((n) => n.id !== id);
-    if (this.local.length !== before) this.onChange();
-  }
-
-  clearTransient() {
-    this.local = this.local.filter((n) => n.priority !== 2);
-  }
-
-  /**
-   * Merged, priority-sorted queue for the current view.
-   * opts.exclude: texts already shown by the lifecycle panel (not repeated here).
-   * opts.readOnly: Go notices keep their text but lose write actions (contract §5).
-   */
-  items(view, coreError, opts = {}) {
-    this.local = this.local.filter((n) => !(n.until && n.until(view)));
-    const list = [];
-    if (coreError) list.push({ id: 'core_error', priority: 3, tone: 'danger', icon: 'alert-circle', text: coreError });
-    for (let n of (view && view.notices) || []) {
-      if (opts.exclude && !n.stepper && (opts.exclude.has('id:' + n.id) || opts.exclude.has(n.text))) continue;
-      if (opts.readOnly && n.action && !READONLY_SAFE_ACTIONS.has(n.action)) n = { ...n, action: '', actionLabel: '' };
-      if (n.stepper && n.stepper.done) {
-        if (!this.doneSince) {
-          this.doneSince = Date.now();
-          setTimeout(() => this.onChange(), 1600);
-        }
-        if (Date.now() - this.doneSince > 1500) continue;
-      }
-      list.push(n);
-    }
-    if (!list.some((n) => n.stepper && n.stepper.done)) this.doneSince = 0;
-    list.push(...this.local);
-    // lastError often repeats a lifecycle hint or a Go notice (possibly one the
-    // lifecycle panel already shows and excluded above), and it only clears on
-    // reconnect, so show it only when nothing else carries the text and let the
-    // user close it until the text changes.
-    const lastError = opts.lastError;
-    if (lastError && lastError !== this.lastErrorDismissed
-      && !(opts.exclude && opts.exclude.has(lastError))
-      && !((view && view.notices) || []).some((n) => n.text === lastError)
-      && !list.some((n) => n.text === lastError)) {
-      list.push({ id: 'last_error', priority: 4, tone: 'danger', icon: 'alert-circle', text: lastError, dismissible: true });
-    }
-    this.lastErrorShown = lastError || '';
-    list.sort((a, b) => a.priority - b.priority);
-
-    // A newly arrived item that outranks the one on screen jumps back to page 1.
-    const keys = new Set(list.map((n) => n.id));
-    if (list.some((n) => !this.prevKeys.has(n.id) && n.priority < this.shownPriority)) this.page = 0;
-    this.prevKeys = keys;
-    if (this.page >= list.length) this.page = 0;
-    this.shownPriority = list.length ? list[this.page].priority : Infinity;
-    return list;
-  }
-
-  next() {
-    this.page += 1;
-    this.onChange();
-  }
-}
+let modalSeq = 0;
 
 function stepperEl(st) {
   const nodes = h('div', { class: 'stepper__nodes', 'aria-hidden': 'true' });
@@ -658,7 +559,7 @@ export function openModal({ role, labelledby, onCancel, onEnter }) {
     else if (e.key === 'Enter' && onEnter && !(document.activeElement && document.activeElement.tagName === 'BUTTON')) { e.preventDefault(); onEnter(); }
     else if (e.key === 'Tab') {
       e.preventDefault();
-      const focusables = [...dialog.querySelectorAll('button:enabled,input:enabled,textarea:enabled,select:enabled')];
+      const focusables = [...dialog.querySelectorAll('button:enabled,input:enabled,textarea:enabled,select:enabled')].filter(el => !el.hidden);
       if (!focusables.length) return;
       const i = focusables.indexOf(document.activeElement);
       focusables[(i + (e.shiftKey ? focusables.length - 1 : 1) + focusables.length) % focusables.length].focus();
@@ -688,7 +589,7 @@ export function openModal({ role, labelledby, onCancel, onEnter }) {
 /** confirmDialog({title, body, confirmLabel, danger}) → Promise<boolean> */
 export function confirmDialog({ title, body, confirmLabel, danger }) {
   return new Promise((resolve) => {
-    const titleId = 'modal-title-' + ++noticeSeq;
+    const titleId = 'modal-title-' + ++modalSeq;
     const m = openModal({
       role: danger ? 'alertdialog' : 'dialog', labelledby: titleId,
       onCancel: () => close(false), onEnter: danger ? null : () => close(true),
@@ -1010,7 +911,7 @@ export function quitContent(q, { size, prefix, hint, titleId }) {
 
 /** Settings-window presenter: a modal driven by the shared quit flow (§5.11). */
 export function quitDialog(q, { hint } = {}) {
-  const titleId = 'modal-title-' + ++noticeSeq;
+  const titleId = 'modal-title-' + ++modalSeq;
   const m = openModal({ role: 'alertdialog', labelledby: titleId, onCancel: () => q.cancel() });
   const api = {
     render() {

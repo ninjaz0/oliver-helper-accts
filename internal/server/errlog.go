@@ -13,7 +13,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ninjaz0/oliver-helper-accts/internal/redact"
 	"github.com/ninjaz0/oliver-helper-accts/internal/report"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
@@ -47,7 +46,7 @@ func (e *ErrorRecorder) run() {
 			rows = append(rows, row)
 		}
 		if err := e.st.UpsertServerErrors(rows); err != nil {
-			log.Printf("记录服务端错误失败：%s", redact.Text(err.Error()))
+			log.Printf("记录服务端错误失败：%s", report.Diagnostic(err.Error()))
 		}
 		clear(batch)
 	}
@@ -103,12 +102,12 @@ func (e *ErrorRecorder) enqueue(level, component, msg, stack string, kv map[stri
 		return
 	}
 	now := e.st.Now().Unix()
-	msg = report.Limit(redact.Text(msg), 2000)
-	stack = report.Bytes(redact.Text(stack), 32<<10)
+	msg = report.Limit(report.Diagnostic(msg), 2000)
+	stack = report.Bytes(report.Diagnostic(stack), 32<<10)
 	fields := map[string]string{}
 	for _, k := range []string{"path", "method", "status", "accountId", "tenantId", "deviceId"} {
 		if v := kv[k]; v != "" {
-			fields[k] = report.Limit(redact.Text(v), 512)
+			fields[k] = report.Limit(report.Diagnostic(v), 512)
 		}
 	}
 	raw, _ := json.Marshal(fields)
@@ -167,7 +166,7 @@ func (s *Server) serveRecorded(w http.ResponseWriter, r *http.Request, next http
 			}
 			stack := debug.Stack()
 			// The recorder queue is lossy, so keep the panic on stderr like net/http did.
-			log.Printf("http: panic serving %s %s: %s\n%s", r.Method, path, redact.Text(fmt.Sprint(v)), redact.Text(string(stack)))
+			log.Printf("http: panic serving %s %s: %s\n%s", r.Method, report.Diagnostic(path), report.Diagnostic(fmt.Sprint(v)), report.Diagnostic(string(stack)))
 			fields["status"] = "500"
 			s.errors.RecordPanic("http", v, stack, fields)
 			if rw.code != 0 {

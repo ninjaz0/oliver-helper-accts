@@ -41,6 +41,7 @@ type Config struct {
 type Server struct {
 	errors              *ErrorRecorder
 	reportSlots         chan struct{}
+	anonymousSlots      chan struct{}
 	store               *store.Store
 	oauth               *oauth.Client
 	coord               *scheduler.Coordinator
@@ -67,17 +68,18 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		}
 	}
 	return &Server{
-		errors:        rec,
-		reportSlots:   make(chan struct{}, 8),
-		store:         st,
-		oauth:         oa,
-		coord:         coord,
-		hub:           h,
-		adminKeyHash:  store.HashSHA256(strings.TrimSpace(cfg.AdminKey)),
-		agentEndpoint: strings.TrimSpace(cfg.AgentEndpoint),
-		trustProxy:    cfg.TrustProxy,
-		releasesDir:   strings.TrimSpace(cfg.ReleasesDir),
-		flows:         newFlowManager(),
+		errors:         rec,
+		reportSlots:    make(chan struct{}, 8),
+		anonymousSlots: make(chan struct{}, 4),
+		store:          st,
+		oauth:          oa,
+		coord:          coord,
+		hub:            h,
+		adminKeyHash:   store.HashSHA256(strings.TrimSpace(cfg.AdminKey)),
+		agentEndpoint:  strings.TrimSpace(cfg.AgentEndpoint),
+		trustProxy:     cfg.TrustProxy,
+		releasesDir:    strings.TrimSpace(cfg.ReleasesDir),
+		flows:          newFlowManager(),
 	}
 }
 

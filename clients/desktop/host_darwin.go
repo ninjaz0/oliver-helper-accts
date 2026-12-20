@@ -66,6 +66,7 @@ type macHost struct {
 	ready          chan struct{}
 	op             sync.Mutex // host transitions, including ownership of parent and child
 	client, parent *ipcClient
+	inspectSeq     uint64 // protected by op, rejects obsolete read-only snapshots
 	childDone      chan struct{}
 	childTail      *helperTail
 	childPID       int
@@ -181,8 +182,9 @@ func (h *macHost) Run(ctx context.Context) error {
 		}
 	}
 }
-func (h *macHost) inspect(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+func (h *macHost) inspect(parent context.Context) {
+	h.inspectSeq++
+	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
 	data, err := exec.CommandContext(ctx, h.helper, "inspect-local", "-state-dir", h.dir).Output()
 	var s agent.LocalSnapshot
@@ -190,7 +192,31 @@ func (h *macHost) inspect(ctx context.Context) {
 		s = agent.LocalSnapshot{Lifecycle: agent.LifecycleSnapshot{Phase: "incompatible"}}
 		s.View = agent.BuildSnapshotView(s, time.Now())
 	}
+	if s.Enrolled && !s.View.Lifecycle.ReadOnly {
+		s.CloudListHint = "正在加载云端账号…"
+		go h.inspectCloud(parent, h.inspectSeq, s)
+	}
 	h.publish(pushEvent{"snapshot", s})
+}
+
+// The helper alone reads device credentials. Never delay the first local
+// snapshot, logout, or a session transition while waiting for a network call.
+func (h *macHost) inspectCloud(parent context.Context, seq uint64, local agent.LocalSnapshot) {
+	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
+	defer cancel()
+	data, err := exec.CommandContext(ctx, h.helper, "inspect-cloud", "-state-dir", h.dir).Output()
+	var remote agent.LocalSnapshot
+	h.op.Lock()
+	defer h.op.Unlock()
+	if h.closed || parent.Err() != nil || h.client != nil || seq != h.inspectSeq || h.Snapshot().View.Lifecycle.ReadOnly {
+		return
+	}
+	if err != nil || json.Unmarshal(data, &remote) != nil || remote.SchemaVersion != agent.SnapshotSchemaVersion ||
+		remote.Config.DeviceID != local.Config.DeviceID || remote.Config.ServerURL != local.Config.ServerURL || remote.Config.TenantID != local.Config.TenantID {
+		local.CloudListHint = "云端账号加载失败，请重新打开应用"
+		remote = local
+	}
+	h.publish(pushEvent{"snapshot", remote})
 }
 func (h *macHost) reconnect(ctx context.Context) {
 	if h.client != nil {
@@ -230,6 +256,7 @@ func (h *macHost) attach(ctx context.Context, expectedPID int) error {
 		h.markIncompatible()
 		return errIncompatible
 	}
+	h.inspectSeq++
 	h.client = c
 	h.publish(pushEvent{"snapshot", snap})
 	h.refresh()
