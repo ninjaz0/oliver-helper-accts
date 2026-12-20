@@ -4,7 +4,7 @@ import {
   statusPill, accountRow, groupHeader, swapChip, confirmDrawer, swapDrawer,
   NoticeQueue, noticeSlot, renderNoticeSlot, renderUpdateBar,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
-  lifecycleOf, isReadOnly, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitContent,
+  lifecycleOf, isReadOnly, conflictsResolved, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitContent,
 } from './ui.js';
 
 const MAX_HEIGHT = 560;
@@ -98,14 +98,14 @@ const lifeHandlers = {
   retryReturn: () => op('life:retry', () => call('retry_pending_return'), {
     onOK(res) {
       if (res && res.localCleaned === false) {
-        notices.error('本机文件尚未清理完成，请先处理冲突或退出相关应用后重试');
+        notices.error('本机文件尚未清理完成，请先处理冲突或退出相关应用后重试', { until: conflictsResolved });
       }
     },
   }),
   retryStop: () => op('life:stop', () => call('stop_hosting'), {
     onOK(res) {
       if (res && res.localCleaned === false) {
-        notices.error('已停止托管，但本机文件尚未清理完成，请先处理冲突或退出相关应用后重试');
+        notices.error('已停止托管，但本机文件尚未清理完成，请先处理冲突或退出相关应用后重试', { until: conflictsResolved });
       }
     },
   }),

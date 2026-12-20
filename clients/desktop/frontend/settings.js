@@ -2,9 +2,9 @@
 import {
   h, fill, icon, brand, btn, call, on, reconcile, setDrawer, preserveFocus, isMac, setTheme,
   statusPill, accountRow, swapChip, swapDrawer, NoticeQueue, noticeSlot, renderNoticeSlot,
-  UPDATING, updateVisible, progressLine, toggle, segmented, confirmDialog, moreButton,
+  UPDATING, updateVisible, progressLine, toggle, toggleBusy, segmented, confirmDialog, moreButton,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
-  lifecycleOf, isReadOnly, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitDialog,
+  lifecycleOf, isReadOnly, conflictsResolved, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitDialog,
 } from './ui.js';
 
 const TABS = [
@@ -151,14 +151,14 @@ const lifeHandlers = {
   retryReturn: () => op('life:retry', () => call('retry_pending_return'), {
     onOK(res) {
       if (res && res.localCleaned === false) {
-        notices.error('本机文件尚未清理完成，请先处理冲突或退出相关应用后重试');
+        notices.error('本机文件尚未清理完成，请先处理冲突或退出相关应用后重试', { until: conflictsResolved });
       }
     },
   }),
   retryStop: () => op('life:stop', () => call('stop_hosting'), {
     onOK(res) {
       if (res && res.localCleaned === false) {
-        notices.error('已停止托管，但本机文件尚未清理完成，请先处理冲突或退出相关应用后重试');
+        notices.error('已停止托管，但本机文件尚未清理完成，请先处理冲突或退出相关应用后重试', { until: conflictsResolved });
       }
     },
   }),
@@ -580,10 +580,13 @@ function renderGeneral(snap, v) {
   // macOS: menu bar icon at login + background hosting; Windows: start at login only.
   const mac = isMac();
   launchTitle.textContent = mac ? '登录时显示菜单栏图标' : '开机自启';
+  // A switch with a write in flight is aria-disabled (toggleBusy), not disabled, so
+  // it keeps keyboard focus; `disabled` only means it cannot be changed at all.
   if (!S.launchBusy) {
     launchToggle.setAttribute('aria-checked', d.launchAtLogin ? 'true' : 'false');
   }
-  launchToggle.disabled = d.launchAtLoginSupported === false || S.launchBusy;
+  launchToggle.disabled = d.launchAtLoginSupported === false;
+  toggleBusy(launchToggle, S.launchBusy);
   launchDesc.hidden = d.launchAtLoginSupported !== false;
   launchDesc.textContent = mac ? '移动到「应用程序」文件夹后可用' : '当前安装方式不支持';
 
@@ -593,8 +596,11 @@ function renderGeneral(snap, v) {
     const lc = lifecycleOf(v);
     if (!S.bgBusy) bgToggle.setAttribute('aria-checked', bg.enabled ? 'true' : 'false');
     // Turning hosting back on is refused while a conflict or pending return is open.
+    // Checked only while idle: during its own dialog and call the switch stays focusable.
     const blockOn = !bg.enabled && lc.canEnableHosting === false;
-    bgToggle.disabled = !bg.supported || ro || !!S.bgBusy || blockOn;
+    bgToggle.disabled = !bg.supported || ro || (blockOn && !S.bgBusy);
+    toggleBusy(bgToggle, !!S.bgBusy);
+    const sysWarn = !!bg.needsApprovalAction || bg.systemStatus === 'requiresApproval' || bg.systemStatus === 'notFound';
     const bgDisabledReason = !bg.supported
       ? '移动到「应用程序」文件夹后可用'
       : ro
@@ -602,10 +608,12 @@ function renderGeneral(snap, v) {
         : blockOn
           ? '请先完成待归还或处理本机冲突后再开启'
           : '';
-    const bgSub = bgDisabledReason || bg.statusText || '';
+    // 「待系统批准」/「请检查安装」 is what has to be fixed first (even a resolved
+    // conflict would not turn hosting on), so it is never replaced by the disabled reason.
+    const bgSub = (sysWarn && bg.statusText) || bgDisabledReason || bg.statusText || '';
     bgDesc.textContent = bgSub;
     bgDesc.hidden = !bgSub;
-    bgDesc.classList.toggle('is-warn', !!bg.needsApprovalAction || bg.systemStatus === 'requiresApproval' || bg.systemStatus === 'notFound' || ro || blockOn);
+    bgDesc.classList.toggle('is-warn', sysWarn || ro || blockOn);
     bgApprove.hidden = !bg.needsApprovalAction;
     bgApprove.disabled = ro; // the bridge rejects open_login_items_settings while read-only
   }
@@ -613,7 +621,8 @@ function renderGeneral(snap, v) {
   if (!S.expiryBusy) {
     expiryToggle.setAttribute('aria-checked', snap && snap.config && snap.config.notifyExpiry ? 'true' : 'false');
   }
-  expiryToggle.disabled = !snap || ro || S.expiryBusy;
+  expiryToggle.disabled = !snap || ro;
+  toggleBusy(expiryToggle, S.expiryBusy);
   expiryDesc.textContent = (v && v.expiryReminder) || '';
 
   // 版本与更新
