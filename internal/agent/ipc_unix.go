@@ -300,10 +300,17 @@ func servePeer(ctx context.Context, c *Core, peer *ipcPeer) {
 		}
 		if req.Method == "hello" {
 			var p helloParams
-			compatible = json.Unmarshal(req.Params, &p) == nil && p.ProtocolVersion == 2 && p.SchemaVersion == SnapshotSchemaVersion
-			if compatible && !viewer && !p.SessionParent {
-				viewer = true
-				c.viewers.Add(1)
+			compatible = json.Unmarshal(req.Params, &p) == nil && compatibleVersions(p.ProtocolVersion, p.SchemaVersion)
+			// A renegotiated connection must not suppress intervention
+			// notifications after downgrading to diagnostics only.
+			isViewer := compatible && !p.SessionParent
+			if viewer != isViewer {
+				viewer = isViewer
+				if viewer {
+					c.viewers.Add(1)
+				} else {
+					c.viewers.Add(-1)
+				}
 			}
 			if compatible && p.SessionParent && c.HostMode == "session" && !parent {
 				if !c.parent.CompareAndSwap(false, true) {

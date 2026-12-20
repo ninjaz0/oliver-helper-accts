@@ -538,3 +538,21 @@ func TestLifecyclePendingNewerThanMarker(t *testing.T) {
 		t.Fatal("parked older credentials over pending upload")
 	}
 }
+
+func TestVoluntaryReturnRequiresLocalCleanup(t *testing.T) {
+	c, home := newTestCore(t)
+	var stopped atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/agent/v1/stop" {
+			stopped.Store(true)
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+	configureLife(t, c, srv.URL)
+	startCore(t, c)
+	writeTestFile(t, filepath.Join(home, managedMarkerFile), "unknown")
+	if _, err := c.Call(t.Context(), "voluntary_return", nil); err == nil || !stopped.Load() || len(c.Snapshot().Lifecycle.Conflicts) == 0 {
+		t.Fatalf("cloud acknowledgement must not mask a local conflict: %v", err)
+	}
+}

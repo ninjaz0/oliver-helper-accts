@@ -220,6 +220,9 @@ func (c *Core) returnCurrent(ctx context.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !res.LocalCleaned {
+		return nil, errors.New("本机文件尚未清理完成，请先处理本机冲突")
+	}
 	if !res.CloudReturned {
 		return nil, errors.New("归还结果待核实")
 	}

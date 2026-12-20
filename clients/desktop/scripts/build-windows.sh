@@ -17,7 +17,7 @@ ARCHES="${ARCHES:-amd64 arm64}"
 GO_BIN="${GO_BIN:-$(command -v go || true)}"
 WINRES_MODULE="github.com/tc-hib/go-winres@v0.3.3"
 
-default_var() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\\(.*\\)\"/\\1/p" "$DESKTOP_DIR/version.go" | head -n1; }
+default_var() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\\(.*\\)\"[[:space:]]*$/\\1/p" "$DESKTOP_DIR/version.go" | head -n1; }
 APP_VERSION="${APP_VERSION:-$(default_var AppVersion)}"
 APP_BUILD="${APP_BUILD:-$(default_var AppBuild)}"
 
@@ -25,7 +25,7 @@ if [[ ! "$APP_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}(-[0-9A-Za-z.]+)?$ ]]; then
   echo "error: APP_VERSION must be SemVer like 1.3.0 (got '$APP_VERSION')" >&2
   exit 1
 fi
-if [[ ! "$APP_BUILD" =~ ^[0-9]+$ ]]; then
+if [[ ! "$APP_BUILD" =~ ^[1-9][0-9]*$ ]]; then
   echo "error: APP_BUILD must be a positive integer (got '$APP_BUILD')" >&2
   exit 1
 fi
@@ -47,19 +47,25 @@ winres() {
 }
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/oliver-accts-win.XXXXXX")"
+RESOURCE_PREFIX="rsrc_$$"
 cleanup() {
   rm -rf "$TMP_DIR"
-  rm -f "$DESKTOP_DIR"/rsrc_windows_*.syso
+  rm -f "$DESKTOP_DIR/${RESOURCE_PREFIX}_windows_"*.syso
 }
 trap cleanup EXIT
 mkdir -p "$DIST_DIR"
+DIST_DIR="$(cd "$DIST_DIR" && pwd)"
 
 echo "==> [1/4] Rendering icons"
-(cd "$DESKTOP_DIR" && "$GO_BIN" run ./cmd/genicons -out build)
+(cd "$DESKTOP_DIR" && "$GO_BIN" run ./cmd/genicons -out "$TMP_DIR/build")
 
 echo "==> [2/4] Embedding resources (icon, manifest, version $WIN_VERSION)"
 comma_arches="$(echo $ARCHES | tr ' ' ',')"
-(cd "$DESKTOP_DIR" && winres make --in build/windows/winres.json --out rsrc --arch "$comma_arches" \
+# --file-version and --product-version update VERSIONINFO only. Keep the
+# embedded assembly identity in sync with the same version override.
+sed -E 's/("version":[[:space:]]*)"[^"]*"/\1"'"$WIN_VERSION"'"/' \
+  "$DESKTOP_DIR/build/windows/winres.json" > "$TMP_DIR/build/windows/winres.json"
+(cd "$DESKTOP_DIR" && winres make --in "$TMP_DIR/build/windows/winres.json" --out "$RESOURCE_PREFIX" --arch "$comma_arches" \
   --product-version "$WIN_VERSION" --file-version "$WIN_VERSION")
 
 LDFLAGS="-H=windowsgui -s -w -X main.AppVersion=$APP_VERSION -X main.AppBuild=$APP_BUILD"

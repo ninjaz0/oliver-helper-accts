@@ -320,6 +320,20 @@ func (h *macHost) startSession(ctx context.Context) error {
 	}
 }
 
+// Called under op. A bad reply invalidates the viewer until a fresh hello
+// and snapshot succeed. Keep the session parent's lifetime independent.
+func (h *macHost) callClient(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	result, err := h.client.Call(ctx, method, raw)
+	if errors.Is(err, errIncompatible) {
+		h.client.conn.Close()
+		<-h.client.done
+		h.client = nil
+		h.markIncompatible()
+		h.refresh()
+	}
+	return result, err
+}
+
 func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any, error) {
 	if err := h.WaitReady(ctx); err != nil {
 		return nil, err
@@ -332,7 +346,11 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 	s := h.Snapshot()
 	if m == "get_snapshot" {
 		if h.client != nil {
-			return h.client.Call(ctx, m, raw)
+			result, err := h.callClient(ctx, m, raw)
+			if errors.Is(err, errIncompatible) {
+				return h.Snapshot(), nil
+			}
+			return result, err
 		}
 		return s, nil
 	}
@@ -378,7 +396,7 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 		}
 	}
 	if cloudChoice(m, raw) && h.client.hello.HostMode == "session" && h.Snapshot().Lifecycle.Intent != "session" {
-		if _, err := h.client.Call(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"session"}`)); err != nil {
+		if _, err := h.callClient(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"session"}`)); err != nil {
 			return nil, err
 		}
 	}
@@ -392,7 +410,7 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 		if h.Snapshot().Lifecycle.PendingReturn != nil {
 			return nil, errors.New("请先完成归还")
 		}
-		res, err := h.client.Call(ctx, m, raw)
+		res, err := h.callClient(ctx, m, raw)
 		if err != nil {
 			return nil, err
 		}
@@ -405,7 +423,7 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 		}
 		return r, h.unregister(ctx)
 	}
-	return h.client.Call(ctx, m, raw)
+	return h.callClient(ctx, m, raw)
 }
 
 func (h *macHost) setBackground(ctx context.Context, on bool) (backgroundState, error) {
@@ -448,10 +466,6 @@ func (h *macHost) enable(ctx context.Context) error {
 	if status == "requiresApproval" {
 		return nil
 	}
-	if status == "enabled" && h.client != nil && h.client.hello.HostMode == "background" && h.Snapshot().Lifecycle.Intent == "stopped" {
-		_, err := h.client.Call(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"auto"}`))
-		return err
-	}
 	if status != "enabled" {
 		if err := h.startSession(ctx); err != nil {
 			return err
@@ -459,7 +473,7 @@ func (h *macHost) enable(ctx context.Context) error {
 		if !h.ownsSession() {
 			return agent.ErrCoreLocked
 		}
-		if _, err := h.client.Call(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"auto"}`)); err != nil {
+		if _, err := h.callClient(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"auto"}`)); err != nil {
 			return err
 		}
 		h.detach()
@@ -485,9 +499,20 @@ func (h *macHost) enable(ctx context.Context) error {
 		}
 		select {
 		case <-ctx.Done():
-			return nil
+			return errors.New("尚未连接后台，请检查系统设置")
 		case <-time.After(100 * time.Millisecond):
 		}
+	}
+	status = h.service.status()
+	if status == "requiresApproval" {
+		return nil
+	}
+	if status != "enabled" || h.client == nil || h.client.hello.HostMode != "background" {
+		return errors.New("尚未确认后台运行，请检查系统设置")
+	}
+	if h.Snapshot().Lifecycle.Intent == "stopped" {
+		_, err := h.callClient(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"auto"}`))
+		return err
 	}
 	return nil
 }
@@ -510,7 +535,7 @@ func (h *macHost) stopHosting(ctx context.Context) (agent.StopResult, error) {
 		h.stopID = rand.Text()
 	}
 	params, _ := json.Marshal(map[string]string{"opId": h.stopID})
-	result, err := h.client.Call(ctx, "stop_hosting", params)
+	result, err := h.callClient(ctx, "stop_hosting", params)
 	if err != nil {
 		s := h.Snapshot()
 		s.Lifecycle.StopProgress = "unconfirmed"

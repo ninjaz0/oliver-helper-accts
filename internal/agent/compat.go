@@ -25,6 +25,10 @@ type Hello struct {
 	PID              int      `json:"pid"`
 }
 
+func compatibleVersions(protocol, schema int) bool {
+	return protocol == 2 && schema == SnapshotSchemaVersion
+}
+
 func handshake(mode string, protocol, schema int) Hello {
 	b := Build
 	if b == "" {
@@ -35,7 +39,7 @@ func handshake(mode string, protocol, schema int) Hello {
 	if b == "" {
 		b = "dev"
 	}
-	return Hello{2, SnapshotSchemaVersion, b, mode, slices.Clone(CoreMethods), protocol == 2 && schema == SnapshotSchemaVersion, os.Getpid()}
+	return Hello{2, SnapshotSchemaVersion, b, mode, slices.Clone(CoreMethods), compatibleVersions(protocol, schema), os.Getpid()}
 }
 
 // DefaultSocketPath follows HelperSupervisor.defaultSocketPath (UTF-8 byte lengths).

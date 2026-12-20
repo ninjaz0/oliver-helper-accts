@@ -72,6 +72,18 @@ func TestLifecycleSessionParent(t *testing.T) {
 	if !request("hello", `{"protocolVersion":2,"schemaVersion":2}`).OK {
 		t.Fatal("viewer negotiation")
 	}
+	if !srv.HasViewers() {
+		t.Fatal("compatible viewer not counted")
+	}
+	if r := request("hello", `{"protocolVersion":2,"schemaVersion":999,"sessionParent":true}`); !r.OK || r.Data.(map[string]any)["compatible"] != false || srv.HasViewers() || srv.HasSessionParent() {
+		t.Fatal("mismatched schema retained viewer or claimed parent")
+	}
+	if !request("export_diagnostics", "{}").OK || !request("get_snapshot", "{}").OK || request("stop_hosting", "{}").OK {
+		t.Fatal("incompatible peer must be read-only")
+	}
+	if !request("hello", `{"protocolVersion":2,"schemaVersion":2}`).OK {
+		t.Fatal("viewer renegotiation")
+	}
 	if request("update_preferences", `{"theme":"dark"}`).OK {
 		t.Fatal("mutation without dedicated session parent")
 	}

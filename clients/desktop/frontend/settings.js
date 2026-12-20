@@ -104,13 +104,11 @@ function settingRow({ title, desc, descWarn, end, id, strong }) {
     end ? h('div', { class: 'setting-row__end' }, end) : null);
 }
 
-async function op(key, fn, { onOK } = {}) {
+async function op(key, fn) {
   S.busy = key;
   render();
   try {
-    const res = await fn();
-    session.take(res);
-    if (onOK) onOK(res);
+    session.take(await fn());
     return true;
   } catch (e) {
     notices.error(e.message);
@@ -148,20 +146,8 @@ pages.accounts.append(slots.accounts, lifePanel, cloudSection, localSection);
 const lifeHandlers = {
   recheck: () => op('life:recheck', () => call('resolve_conflict', { action: 'recheck' })),
   keepLocal: () => op('life:keep', () => call('resolve_conflict', { action: 'keep_local' })),
-  retryReturn: () => op('life:retry', () => call('retry_pending_return'), {
-    onOK(res) {
-      if (res && res.localCleaned === false) {
-        notices.error('本机文件尚未清理完成，请先处理冲突或退出相关应用后重试');
-      }
-    },
-  }),
-  retryStop: () => op('life:stop', () => call('stop_hosting'), {
-    onOK(res) {
-      if (res && res.localCleaned === false) {
-        notices.error('已停止托管，但本机文件尚未清理完成，请先处理冲突或退出相关应用后重试');
-      }
-    },
-  }),
+  retryReturn: () => op('life:retry', () => call('retry_pending_return')),
+  retryStop: () => op('life:stop', () => call('stop_hosting')),
   exportDiagnostics: () => exportDiagnostics(),
 };
 
@@ -504,7 +490,7 @@ async function setBackground(enabled, revert) {
     notices.error(e.message);
     // A blocked turn-off keeps the off intent in Go (contract §3), so the switch
     // follows the shell's state rather than the value from before the call.
-    call('get_background_state').then((bg) => session.takeBackground(bg)).catch(() => {});
+    await call('get_background_state').then((bg) => session.takeBackground(bg)).catch(() => {});
   } finally {
     S.bgBusy = '';
     render();
@@ -594,13 +580,13 @@ function renderGeneral(snap, v) {
     if (!S.bgBusy) bgToggle.setAttribute('aria-checked', bg.enabled ? 'true' : 'false');
     // Turning hosting back on is refused while a conflict or pending return is open.
     const blockOn = !bg.enabled && lc.canEnableHosting === false;
-    bgToggle.disabled = !bg.supported || ro || !!S.bgBusy || blockOn;
+    bgToggle.disabled = !bg.supported || bg.systemStatus === 'notFound' || ro || !!S.bgBusy || blockOn;
     const bgDisabledReason = !bg.supported
       ? '移动到「应用程序」文件夹后可用'
       : ro
         ? (lc.readOnlyText || '当前为只读状态，暂不可更改')
         : blockOn
-          ? '请先完成待归还或处理本机冲突后再开启'
+          ? (lc.stopProgress === 'running' ? lc.stopProgressText : '请先完成待归还或处理本机冲突后再开启')
           : '';
     const bgSub = bgDisabledReason || bg.statusText || '';
     bgDesc.textContent = bgSub;

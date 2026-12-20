@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -63,8 +64,9 @@ func (m *mockDesktopController) snapshotEvents() []string {
 }
 
 type fakeClock struct {
-	mu sync.Mutex
-	t  time.Time
+	mu       sync.Mutex
+	t        time.Time
+	observed chan struct{}
 }
 
 func newFakeClock(start time.Time) *fakeClock {
@@ -74,13 +76,38 @@ func newFakeClock(start time.Time) *fakeClock {
 func (c *fakeClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.observed != nil {
+		close(c.observed)
+		c.observed = nil
+	}
 	return c.t
 }
 
-func (c *fakeClock) Advance(d time.Duration) {
+// After disconnect only the watcher reads the clock. Wait for each step so
+// a slow worker cannot merge ticks into a simulated sleep/wake jump.
+func (c *fakeClock) advanceOffline(t *testing.T, daemon *agent.Daemon, step time.Duration) {
+	t.Helper()
+	observed := make(chan struct{})
 	c.mu.Lock()
-	c.t = c.t.Add(d)
+	c.t = c.t.Add(step)
+	c.observed = observed
 	c.mu.Unlock()
+	select {
+	case <-observed:
+		_ = daemon.CurrentState() // serialize behind the entire watcher tick
+	case <-time.After(5 * time.Second):
+		t.Fatal("offline watcher did not observe the clock step")
+	}
+}
+
+func watchDisconnect(d *agent.Daemon) func() bool {
+	var disconnected atomic.Bool
+	d.OnEvent = func(ev agent.DaemonEvent) {
+		if ev.Kind == "connection" && ev.State == "reconnecting" {
+			disconnected.Store(true)
+		}
+	}
+	return disconnected.Load
 }
 
 func sharePush(grantID, accountID string, gen int64, accessTok string) hub.ServerMessage {
@@ -191,6 +218,10 @@ func TestModeAOfflineTimeoutWipeAndReconnectRecovery(t *testing.T) {
 	var dropFirst atomic.Pointer[context.CancelFunc]
 	var pushGen atomic.Int64
 	pushGen.Store(1)
+	push := func() hub.ServerMessage {
+		gen := pushGen.Load()
+		return sharePush("grt_a", "acc_a", gen, "at-gen-"+strconv.FormatInt(gen, 10))
+	}
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/agent/v1/stream" || !allowConnect.Load() {
@@ -207,7 +238,7 @@ func TestModeAOfflineTimeoutWipeAndReconnectRecovery(t *testing.T) {
 		dropFirst.Store(&ccancel)
 
 		_ = wsjson.Write(cctx, c, hub.ServerMessage{Type: "welcome", DeviceID: "dev_a"})
-		_ = wsjson.Write(cctx, c, sharePush("grt_a", "acc_a", pushGen.Load(), "at-gen-"+string(rune('0'+pushGen.Load()))))
+		_ = wsjson.Write(cctx, c, push())
 		for {
 			var m hub.AgentMessage
 			if err := wsjson.Read(cctx, c, &m); err != nil {
@@ -224,8 +255,7 @@ func TestModeAOfflineTimeoutWipeAndReconnectRecovery(t *testing.T) {
 					ServerTime: time.Now().UTC().Format(time.RFC3339),
 				})
 			} else if m.Type == "pull_request" {
-				gen := pushGen.Load()
-				_ = wsjson.Write(cctx, c, sharePush("grt_a", "acc_a", gen, "at-gen-"+string(rune('0'+gen))))
+				_ = wsjson.Write(cctx, c, push())
 			}
 		}
 	}))
@@ -235,6 +265,7 @@ func TestModeAOfflineTimeoutWipeAndReconnectRecovery(t *testing.T) {
 	mockDesk := &mockDesktopController{running: []agent.DesktopApp{{Name: "ChatGPT", Path: "/Applications/ChatGPT.app"}}}
 	d := agent.NewDaemon(ts.URL, ts.Client(), dir, []string{home})
 	d.Now = clk.Now
+	disconnected := watchDisconnect(d)
 	d.Desktop = agent.NewDesktopManager(mockDesk)
 	d.Desktop.Debounce = 0
 	d.WatchPeriod = 20 * time.Millisecond
@@ -257,17 +288,16 @@ func TestModeAOfflineTimeoutWipeAndReconnectRecovery(t *testing.T) {
 	if fn := dropFirst.Load(); fn != nil {
 		(*fn)()
 	}
-	time.Sleep(40 * time.Millisecond)
-	for i := 0; i < 30; i++ {
-		clk.Advance(5 * time.Second)
-		time.Sleep(25 * time.Millisecond)
+	eventually(t, disconnected)
+	for range 15 {
+		clk.advanceOffline(t, d, 10*time.Second)
 	}
 
 	// 3. Verify offline wipe restored personal auth, marked OfflineWiped=true, and fallback does NOT rewrite auth.json.
 	eventually(t, func() bool {
 		return d.CurrentState().OfflineWiped && string(readFile(t, filepath.Join(home, "auth.json"))) == personalAuth
 	})
-	time.Sleep(80 * time.Millisecond)
+	clk.advanceOffline(t, d, time.Second)
 	if got := string(readFile(t, filepath.Join(home, "auth.json"))); got != personalAuth {
 		t.Fatalf("fallback rewrote auth.json during offline wipe: %s", got)
 	}
@@ -393,6 +423,7 @@ func TestModeBOfflineParkProtectsRotatedRTOnReconnectActiveAndReturn(t *testing.
 			mockDesk := &mockDesktopController{running: []agent.DesktopApp{{Name: "Codex", Path: "/Applications/Codex.app"}}}
 			d := agent.NewDaemon(ts.URL, ts.Client(), dir, []string{home})
 			d.Now = clk.Now
+			disconnected := watchDisconnect(d)
 			d.Desktop = agent.NewDesktopManager(mockDesk)
 			d.Desktop.Debounce = 0
 			d.WatchPeriod = 20 * time.Millisecond
@@ -413,14 +444,13 @@ func TestModeBOfflineParkProtectsRotatedRTOnReconnectActiveAndReturn(t *testing.
 			if fn := dropConn.Load(); fn != nil {
 				(*fn)()
 			}
-			time.Sleep(40 * time.Millisecond)
+			eventually(t, disconnected)
 
 			writeAuth(t, home, "cg", "user", "rt-rotated-offline")
 
 			// Advance clock past OfflineWipeAfter (in 10s steps so no sleep-jump grace).
-			for i := 0; i < 15; i++ {
-				clk.Advance(10 * time.Second)
-				time.Sleep(25 * time.Millisecond)
+			for range 15 {
+				clk.advanceOffline(t, d, 10*time.Second)
 			}
 
 			// Verify offline-park.json exists with mode 0600 & contains rt-rotated-offline, while auth.json restored!
@@ -512,23 +542,20 @@ func TestSleepWakeAndStartupGraceBuffer(t *testing.T) {
 	_ = d.CurrentState() // barrier ensuring runOps initial tick at startTime completed
 
 	// Within the 15s startup reconnect grace buffer, auth.json must NOT be wiped yet!
-	clk.Advance(10 * time.Second)
-	time.Sleep(60 * time.Millisecond)
+	clk.advanceOffline(t, d, 10*time.Second)
 	if d.CurrentState().OfflineWiped {
 		t.Fatal("wiped prematurely inside startup 15s reconnect grace buffer")
 	}
 
 	// Simulate a 30-second host sleep/wake wall-clock jump (>15s) -> must refresh a fresh 15s wake buffer!
-	clk.Advance(30 * time.Second)
-	time.Sleep(60 * time.Millisecond)
+	clk.advanceOffline(t, d, 30*time.Second)
 	if d.CurrentState().OfflineWiped {
 		t.Fatal("wiped prematurely right after sleep/wake wall-clock jump")
 	}
 
 	// Advance past the 15s wake grace buffer in small steps -> now offline wipe must fire!
-	clk.Advance(10 * time.Second)
-	time.Sleep(40 * time.Millisecond)
-	clk.Advance(6 * time.Second)
+	clk.advanceOffline(t, d, 10*time.Second)
+	clk.advanceOffline(t, d, 6*time.Second)
 	eventually(t, func() bool {
 		return d.CurrentState().OfflineWiped && string(readFile(t, filepath.Join(home, "auth.json"))) == personalAuth
 	})

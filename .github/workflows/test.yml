@@ -34,8 +34,9 @@ jobs:
             Write-Warning 'MinGW race support unavailable. Running Windows tests without -race.'
             go test -count=1 ./...
           }
-      - name: Test desktop client (macOS)
-        if: runner.os == 'macOS'
+      # Linux builds the pure-Go shell stub, including the shared bridge and assets.
+      - name: Test desktop client (macOS and Linux)
+        if: runner.os != 'Windows'
         working-directory: clients/desktop
         run: |
           go vet ./...
@@ -47,12 +48,10 @@ jobs:
         run: |
           $env:CGO_ENABLED = '0'
           go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -count=1 ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go build -ldflags "-H=windowsgui" -o "$env:RUNNER_TEMP\OliverACCTS.exe" .
-      - name: Test desktop pure-Go packages (Linux)
-        if: runner.os == 'Linux'
-        working-directory: clients/desktop
-        run: go test -race -count=1 ./internal/... ./cmd/...
 
   cross-vet:
     runs-on: macos-latest

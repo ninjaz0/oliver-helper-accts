@@ -364,3 +364,61 @@ func TestSessionStopRequiresCleanup(t *testing.T) {
 		t.Fatal("unconfirmed stop reported success")
 	}
 }
+
+func TestIPCReplySchema(t *testing.T) {
+	for _, schema := range []int{0, agent.SnapshotSchemaVersion, agent.SnapshotSchemaVersion + 1} {
+		s := agent.LocalSnapshot{SchemaVersion: schema}
+		for method, value := range map[string]any{
+			"get_snapshot":         s,
+			"update_preferences":   s,
+			"stop_hosting":         agent.StopResult{Snapshot: s, LocalCleaned: true},
+			"retry_pending_return": agent.StopResult{Snapshot: s},
+			"request_swap":         agent.SwapIPCResult{Snapshot: s},
+		} {
+			data, err := json.Marshal(value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := decodeIPCResult(method, data)
+			if schema != agent.SnapshotSchemaVersion {
+				if err != errIncompatible || got != nil {
+					t.Fatalf("%s accepted schema %d", method, schema)
+				}
+			} else if err != nil {
+				t.Fatal(method, err)
+			} else if method == "retry_pending_return" && got.(agent.StopResult).LocalCleaned {
+				t.Fatal("incomplete cleanup reported as successful")
+			}
+		}
+	}
+}
+
+func TestMacEnableRequiresBackgroundHandshake(t *testing.T) {
+	for _, mode := range []string{"offline", "session", "background"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			h := testHost(dir, &fakeService{state: "enabled"})
+			defer h.detach()
+			s := agent.LocalSnapshot{Lifecycle: agent.LifecycleSnapshot{Intent: "stopped"}}
+			s.View = agent.BuildSnapshotView(s, time.Now())
+			h.publish(pushEvent{"snapshot", s})
+			ctx := t.Context()
+			if mode == "offline" {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				defer cancel()
+				time.AfterFunc(50*time.Millisecond, cancel)
+			} else {
+				localServer(t, dir, mode)
+			}
+			bg, err := h.setBackground(ctx, true)
+			if mode == "background" {
+				if err != nil || !bg.Enabled || !bg.Connected || h.Snapshot().Lifecycle.Intent != "auto" {
+					t.Fatal("newly attached service did not resume", bg, err)
+				}
+			} else if err == nil || bg.StatusText == "后台已运行" {
+				t.Fatal("unconfirmed background start reported success", bg)
+			}
+		})
+	}
+}

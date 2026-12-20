@@ -52,6 +52,8 @@ func quitChoices(bg backgroundState, s agent.LocalSnapshot) quitOptions {
 		q.Body = "仅退出界面后，后台仍会保持托管。"
 		if !bg.Connected {
 			q.Body = "尚未连接后台，仅退出界面不会更改托管设置。"
+		} else if s.Lifecycle.Intent == "stopped" {
+			q.Body = "托管已停用，仅退出界面不会更改系统后台设置。"
 		}
 		if !l.ReadOnly {
 			q.Options = append(q.Options, quitOption{"stop_and_quit", "停止托管并退出", "danger-ghost", false})
@@ -110,7 +112,13 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 		if s.View.Lifecycle.PendingReturn != nil {
 			res, err := b.core.Call(ctx, "retry_pending_return", nil)
 			r, ok := res.(agent.StopResult)
-			if err != nil || !ok || !r.LocalCleaned || !r.CloudReturned {
+			if err != nil || !ok {
+				return pending("归还结果待核实")
+			}
+			if !r.LocalCleaned {
+				return pending("本机文件尚未清理完成，请先处理本机冲突")
+			}
+			if !r.CloudReturned || r.PendingReturn != nil {
 				return pending("归还结果待核实")
 			}
 		} else if _, err := b.core.Call(ctx, "voluntary_return", nil); err != nil {

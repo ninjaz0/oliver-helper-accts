@@ -561,7 +561,7 @@ func TestQuitMatrix(t *testing.T) {
 func TestBridgeRejectsUntrustedLifecycleCalls(t *testing.T) {
 	b, core, h := newTestBridge(t)
 	h.untrusted = true
-	for _, m := range []string{"set_background_hosting", "stop_hosting", "set_hosting_intent", "apply_update", "apply_update_now", "quit_app"} {
+	for _, m := range []string{"set_background_hosting", "stop_hosting", "retry_pending_return", "set_hosting_intent", "apply_update", "apply_update_now", "quit_app"} {
 		if _, err := bcall(t, b, m, `{"enabled":true}`); err == nil {
 			t.Fatal(m)
 		}
@@ -581,7 +581,7 @@ func (readOnlyPeer) Snapshot() agent.LocalSnapshot {
 func TestReadOnlyBlocksAgentWritesAndUpdates(t *testing.T) {
 	b, c, h := newTestBridge(t)
 	b.core = readOnlyPeer{c}
-	for _, method := range []string{"stop_hosting", "set_background_hosting", "set_hosting_intent", "check_update", "apply_update", "check_update_now", "apply_update_now", "resolve_conflict", "switch_account", "update_preferences"} {
+	for _, method := range []string{"stop_hosting", "retry_pending_return", "set_background_hosting", "set_hosting_intent", "check_update", "apply_update", "check_update_now", "apply_update_now", "resolve_conflict", "switch_account", "update_preferences"} {
 		if _, err := bcall(t, b, method, `{"enabled":true}`); err == nil {
 			t.Fatalf("accepted %s", method)
 		}
@@ -594,5 +594,37 @@ func TestReadOnlyBlocksAgentWritesAndUpdates(t *testing.T) {
 	}
 	if len(c.methods()) > 0 || h.bg.Enabled {
 		t.Fatal("read-only calls reached the writer", c.methods())
+	}
+}
+
+type pendingPeer struct{ *fakeCore }
+
+func (pendingPeer) Snapshot() agent.LocalSnapshot {
+	s := agent.LocalSnapshot{Lifecycle: agent.LifecycleSnapshot{PendingReturn: &agent.PendingReturn{}}}
+	s.View = agent.BuildSnapshotView(s, time.Time{})
+	return s
+}
+
+func TestQuitReturnFirstRequiresCleanupAndReceipt(t *testing.T) {
+	for _, result := range []agent.StopResult{
+		{CloudReturned: true},
+		{LocalCleaned: true},
+		{LocalCleaned: true, CloudReturned: true, PendingReturn: &agent.PendingReturn{}},
+		{LocalCleaned: true, CloudReturned: true},
+	} {
+		b, core, host := newTestBridge(t)
+		b.core = pendingPeer{core}
+		core.results["retry_pending_return"] = result
+		got, err := bcall(t, b, "quit_app", `{"choice":"return_first"}`)
+		if err != nil || core.last().method != "retry_pending_return" {
+			t.Fatal(got, err)
+		}
+		if result.LocalCleaned && result.CloudReturned && result.PendingReturn == nil {
+			if host.quits != 1 || !got.(map[string]bool)["quitting"] {
+				t.Fatal("confirmed return did not quit")
+			}
+		} else if host.quits != 0 || got.(map[string]any)["pending"] != true || got.(map[string]any)["text"] == "" {
+			t.Fatal("incomplete return did not stay pending", got)
+		}
 	}
 }

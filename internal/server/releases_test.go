@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ninjaz0/oliver-helper-accts/internal/testutil"
 	"github.com/ninjaz0/oliver-helper-accts/internal/update"
 )
 
@@ -61,9 +62,6 @@ func TestReleaseHostingEndpoints(t *testing.T) {
 	secret := []byte("TOP-SECRET")
 	_ = os.WriteFile(filepath.Join(dir, ".hidden.dmg"), secret, 0o644)
 	_ = os.WriteFile(filepath.Join(base, "outside.dmg"), secret, 0o644)
-	if err := os.Symlink(filepath.Join(base, "outside.dmg"), filepath.Join(dir, "escape.dmg")); err != nil {
-		t.Fatal(err)
-	}
 	m := update.ReleaseManifest{
 		Version: "1.3.0", Build: 130, PublishedAt: "2026-12-20T00:00:00Z", Notes: "界面重设计",
 		DMG: &update.DMGArtifact{Filename: "OliverACCTS-1.3.0.dmg", URL: "/downloads/latest.dmg", SHA256: hexSum(dmg), Size: int64(len(dmg))},
@@ -114,10 +112,16 @@ func TestReleaseHostingEndpoints(t *testing.T) {
 	}
 
 	// 5. Traversal, hidden files, symlink escapes and unexpected shapes never leak.
+	t.Run("symlink", func(t *testing.T) {
+		testutil.Symlink(t, filepath.Join(base, "outside.dmg"), filepath.Join(dir, "escape.dmg"))
+		w := do("GET", "/downloads/escape.dmg", nil)
+		if w.Code == 200 || strings.Contains(w.Body.String(), "TOP-SECRET") {
+			t.Fatalf("symlink escape: %d %q", w.Code, w.Body.String())
+		}
+	})
 	for _, p := range []string{
 		"/downloads/manifest.json",
 		"/downloads/.hidden.dmg",
-		"/downloads/escape.dmg",
 		"/downloads/files/../manifest.json",
 		"/downloads/%2e%2e/outside.dmg",
 		"/downloads/..%2foutside.dmg",

@@ -1139,6 +1139,12 @@ export function createSession(render) {
         s.snap = snap;
         render();
       }
+      // Apply the pending/conflict state first, then let the caller's normal
+      // error handler keep the operation open and display a single notice.
+      if (res?.localCleaned === false) {
+        throw new Error(snap?.view?.lifecycle?.conflicts?.[0]?.text ||
+          '本机文件尚未清理完成，请先处理冲突或退出相关应用后重试');
+      }
     },
   };
   on('core:push', (msg) => {

@@ -23,6 +23,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -111,7 +112,15 @@ func readBundle(app string) (map[string]bundleFile, error) {
 			return err
 		}
 		s := sha256.Sum256(data)
-		files[rel] = bundleFile{rel: rel, mode: update.NormalizeMode(uint32(info.Mode().Perm())), data: data, sum: hex.EncodeToString(s[:])}
+		mode := update.NormalizeMode(uint32(info.Mode().Perm()))
+		if runtime.GOOS == "windows" {
+			// NTFS does not retain the bundle's POSIX executable bits.
+			mode = 0o644
+			if rel == "Contents/MacOS/OliverACCTS" || rel == "Contents/Helpers/accts-agent" {
+				mode = 0o755
+			}
+		}
+		files[rel] = bundleFile{rel: rel, mode: mode, data: data, sum: hex.EncodeToString(s[:])}
 		return nil
 	})
 	if err != nil {
@@ -242,6 +251,11 @@ func build(o options, stdout io.Writer) error {
 	files, err := readBundle(filepath.Clean(o.app))
 	if err != nil {
 		return err
+	}
+	for _, path := range []string{"Contents/MacOS/OliverACCTS", "Contents/Helpers/accts-agent"} {
+		if f, ok := files[path]; ok && f.mode&0o100 == 0 {
+			return fmt.Errorf("应用包文件不可执行: %s", path)
+		}
 	}
 	if err := os.MkdirAll(o.out, 0o755); err != nil {
 		return err

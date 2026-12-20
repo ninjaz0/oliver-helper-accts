@@ -156,16 +156,32 @@ func (c *ipcClient) Call(ctx context.Context, m string, raw json.RawMessage) (an
 	if err != nil {
 		return nil, err
 	}
-	if m == "stop_hosting" || m == "retry_pending_return" {
+	return decodeIPCResult(m, data)
+}
+
+// A successful hello does not make a later incompatible snapshot safe to
+// display or to use as confirmation of a completed stop.
+func decodeIPCResult(method string, data json.RawMessage) (any, error) {
+	switch method {
+	case "export_diagnostics", "check_update", "apply_update":
+		return data, nil
+	case "stop_hosting", "retry_pending_return":
 		var r agent.StopResult
-		if json.Unmarshal(data, &r) != nil {
+		if json.Unmarshal(data, &r) != nil || r.Snapshot.SchemaVersion != agent.SnapshotSchemaVersion {
 			return nil, errIncompatible
 		}
 		return r, nil
-	}
-	var s agent.LocalSnapshot
-	if json.Unmarshal(data, &s) == nil && s.SchemaVersion == agent.SnapshotSchemaVersion {
+	case "request_swap", "restore_personal", "renew_cert":
+		var wrapped struct{ Snapshot agent.LocalSnapshot }
+		if json.Unmarshal(data, &wrapped) != nil || wrapped.Snapshot.SchemaVersion != agent.SnapshotSchemaVersion {
+			return nil, errIncompatible
+		}
+		return data, nil
+	default:
+		var s agent.LocalSnapshot
+		if json.Unmarshal(data, &s) != nil || s.SchemaVersion != agent.SnapshotSchemaVersion {
+			return nil, errIncompatible
+		}
 		return s, nil
 	}
-	return data, nil
 }

@@ -20,7 +20,7 @@ SIGN_ID="${CODESIGN_IDENTITY:--}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-}"
 GO_BIN="${GO_BIN:-$(command -v go || true)}"
 
-default_var() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\\(.*\\)\"/\\1/p" "$DESKTOP_DIR/version.go" | head -n1; }
+default_var() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\\(.*\\)\"[[:space:]]*$/\\1/p" "$DESKTOP_DIR/version.go" | head -n1; }
 APP_VERSION="${APP_VERSION:-$(default_var AppVersion)}"
 APP_BUILD="${APP_BUILD:-$(default_var AppBuild)}"
 
@@ -28,7 +28,7 @@ if [[ ! "$APP_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}(-[0-9A-Za-z.]+)?$ ]]; then
   echo "error: APP_VERSION must be SemVer like 1.3.0 (got '$APP_VERSION')" >&2
   exit 1
 fi
-if [[ ! "$APP_BUILD" =~ ^[0-9]+$ ]]; then
+if [[ ! "$APP_BUILD" =~ ^[1-9][0-9]*$ ]]; then
   echo "error: APP_BUILD must be a positive integer (got '$APP_BUILD')" >&2
   exit 1
 fi

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ninjaz0/oliver-helper-accts/internal/testutil"
 	"github.com/ninjaz0/oliver-helper-accts/internal/update"
 )
 
@@ -85,7 +86,7 @@ func TestBuildReleaseWithDeltas(t *testing.T) {
 		t.Fatalf("expected 4 files (.DS_Store skipped), got %d", len(m.MacOS.Files))
 	}
 	for _, f := range m.MacOS.Files {
-		if runtime.GOOS != "windows" && (strings.Contains(f.Path, "/MacOS/") || strings.Contains(f.Path, "/Helpers/")) && f.Mode != 0o755 {
+		if (strings.Contains(f.Path, "/MacOS/") || strings.Contains(f.Path, "/Helpers/")) && f.Mode != 0o755 {
 			t.Fatalf("%s lost its executable bit: %o", f.Path, f.Mode)
 		}
 		if _, err := os.Stat(filepath.Join(out, "files", f.SHA256+".gz")); err != nil {
@@ -134,11 +135,29 @@ func TestBuildRejectsBadInput(t *testing.T) {
 	if err := run([]string{"-app", app, "-version", "1.0.0", "-build", "0", "-out", filepath.Join(root, "o")}, &log); err == nil {
 		t.Fatal("build 0 must be rejected")
 	}
-	if err := os.Symlink("/etc/hosts", filepath.Join(app, "Contents", "link")); err != nil {
+	t.Run("symlink", func(t *testing.T) {
+		testutil.Symlink(t, "Info.plist", filepath.Join(app, "Contents", "link"))
+		if err := run([]string{"-app", app, "-version", "1.0.0", "-build", "1", "-out", filepath.Join(root, "o")}, &log); err == nil {
+			t.Fatal("symlinks inside the bundle must be rejected")
+		}
+	})
+}
+
+func TestBuildRejectsNonExecutableHelper(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows synthesizes bundle modes")
+	}
+	dir := t.TempDir()
+	app := filepath.Join(dir, "OliverACCTS.app")
+	const helper = "Contents/Helpers/accts-agent"
+	writeApp(t, app, map[string][]byte{helper: []byte("helper")})
+	if err := os.Chmod(filepath.Join(app, helper), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := run([]string{"-app", app, "-version", "1.0.0", "-build", "1", "-out", filepath.Join(root, "o")}, &log); err == nil {
-		t.Fatal("symlinks inside the bundle must be rejected")
+	var log bytes.Buffer
+	err := run([]string{"-app", app, "-version", "1.0.0", "-build", "1", "-out", filepath.Join(dir, "out")}, &log)
+	if err == nil || !strings.Contains(err.Error(), helper) {
+		t.Fatalf("expected non-executable helper rejection, got %v", err)
 	}
 }
 

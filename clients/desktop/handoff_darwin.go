@@ -26,7 +26,7 @@ func (h *macHost) applyUpdate(ctx context.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	result, err := h.client.Call(ctx, "apply_update", raw)
+	result, err := h.callClient(ctx, "apply_update", raw)
 	if err != nil {
 		return nil, err
 	}

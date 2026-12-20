@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/testutil"
 )
 
 func sum(b []byte) string {
@@ -113,18 +115,18 @@ func TestPlanBundleUpdate(t *testing.T) {
 	}
 
 	// A symlinked component is never trusted: the file is downloaded in full.
-	if err := os.Remove(filepath.Join(app, "Contents/Resources/AppIcon.icns")); err != nil {
-		t.Fatal(err)
-	}
-	outside := filepath.Join(t.TempDir(), "icon")
-	_ = os.WriteFile(outside, icon, 0o644)
-	if err := os.Symlink(outside, filepath.Join(app, "Contents/Resources/AppIcon.icns")); err != nil {
-		t.Fatal(err)
-	}
-	plan, err = PlanBundleUpdate(app, m)
-	if err != nil || plan.UnchangedCount != 0 || plan.FullFileCount != 3 {
-		t.Fatalf("symlinked file must not count as unchanged: %+v err=%v", plan, err)
-	}
+	t.Run("symlink", func(t *testing.T) {
+		if err := os.Remove(filepath.Join(app, "Contents/Resources/AppIcon.icns")); err != nil {
+			t.Fatal(err)
+		}
+		outside := filepath.Join(t.TempDir(), "icon")
+		_ = os.WriteFile(outside, icon, 0o644)
+		testutil.Symlink(t, outside, filepath.Join(app, "Contents/Resources/AppIcon.icns"))
+		plan, err := PlanBundleUpdate(app, m)
+		if err != nil || plan.UnchangedCount != 0 || plan.FullFileCount != 3 {
+			t.Fatalf("symlinked file must not count as unchanged: %+v err=%v", plan, err)
+		}
+	})
 
 	// Traversal in the manifest is rejected outright.
 	bad := m
