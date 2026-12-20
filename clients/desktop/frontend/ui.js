@@ -331,8 +331,9 @@ export function swapDrawer({ onSubmit, onCancel }) {
 
 let noticeSeq = 0;
 
-// Notice actions that only change what this UI shows, so they stay usable in readOnly.
-const READONLY_SAFE_ACTIONS = new Set(['dismiss_desktop_hint']);
+// Notice actions still usable in readOnly. Every Go notice action is a Core write
+// (dismiss_desktop_hint included), which the bridge rejects while readOnly (contract §4).
+const READONLY_SAFE_ACTIONS = new Set();
 
 export class NoticeQueue {
   constructor(onChange) {
@@ -781,7 +782,9 @@ export function renderLifecycle(container, view, o) {
     nodes.push(lifeCard({ key: 'offline', tone: 'warn', ic: 'alert-triangle', items: [{ text: lc.longOfflineHint }] }));
   }
 
-  if (lc.statusLine && !shown.has(lc.statusLine)) {
+  // The stop-progress card already states the hosting state (「已停止托管」 vs the
+  // statusLine 「托管已停止」), so the status line is only for the other states.
+  if (lc.statusLine && !shown.has(lc.statusLine) && !(lc.stopProgress && lc.stopProgressText)) {
     nodes.push(lifeCard({ key: 'status', tone: 'info', ic: 'info', items: [{ text: lc.statusLine }] }));
   }
 
@@ -852,6 +855,10 @@ export function createQuitFlow(render) {
       } catch (e) {
         q.busy = '';
         q.error = e.message;
+        // Go rejects a choice that no longer matches get_quit_options (「请重新确认退出方式」)
+        // and the options may have changed meanwhile, so 重试 asks for them again
+        // instead of repeating a choice that keeps failing.
+        q.optionsFailed = true;
         q.open = true;
         render('open');
         return;
@@ -867,13 +874,34 @@ export function createQuitFlow(render) {
       q.open = true;
       render('open');
     },
-    retry() {
-      if (q.optionsFailed) {
-        q.reset();
-        q.start();
-      } else {
+    async retry() {
+      if (q.busy || q.quitting || q.loading) return;
+      if (!q.optionsFailed) {
         q.choose(q.lastChoice || 'quit');
+        return;
       }
+      // Ask Go again while the confirmation stays on screen (its 重试 shows busy).
+      const seq = ++q.seq;
+      q.loading = true;
+      render('busy');
+      let o;
+      try {
+        o = await call('get_quit_options');
+      } catch (e) {
+        if (seq !== q.seq) return;
+        q.loading = false;
+        q.error = e.message;
+        render('open');
+        return;
+      }
+      if (seq !== q.seq) return;
+      Object.assign(q, { loading: false, error: '', pending: false, pendingText: '', optionsFailed: false, lastChoice: '' });
+      if (!o || o.confirm === false) {
+        q.choose('quit');
+        return;
+      }
+      q.opts = o;
+      render('open');
     },
     cancel() {
       if (q.busy || q.quitting) return;
@@ -921,9 +949,9 @@ export function quitContent(q, { size, prefix, hint, titleId }) {
   const btns = [btn({ label: '取消', variant: sm ? 'ghost' : 'secondary', size: s, fkey: prefix + 'cancel',
     disabled: busyNow, onClick: () => q.cancel() })];
   if (q.pending || q.error) {
-    const choice = q.lastChoice;
+    const choice = q.optionsFailed ? '' : q.lastChoice;
     btns.push(btn({ label: '重试', icon: 'refresh', variant: 'primary', size: s, fkey: prefix + 'retry',
-      busy: busyNow, busyLabel: QUIT_BUSY[choice] || '退出中…', onClick: () => q.retry() }));
+      busy: busyNow || q.loading, busyLabel: q.loading ? '' : QUIT_BUSY[choice] || '退出中…', onClick: () => q.retry() }));
   } else {
     for (const opt of o.options || []) {
       if (!opt || !opt.choice) continue;

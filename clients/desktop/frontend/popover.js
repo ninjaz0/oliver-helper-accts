@@ -63,6 +63,8 @@ function render() {
   const lc = lifecycleOf(v);
   const ro = isReadOnly(v);
   renderHead(v);
+  // Read-only rejects every write (contract §4): a confirm drawer left open would only fail.
+  if (ro && S.drawer && S.drawer !== 'quit') closeDrawers(true, true);
   const list = notices.items(v, session.coreError, { exclude: lifecycleTexts(lc), readOnly: ro });
   renderNoticeSlot(slot, list, notices.page, noticeHandlers);
   renderLifecycle(life, v, {
@@ -75,7 +77,7 @@ function render() {
     apply: () => call('apply_update_now').catch((e) => notices.error(e.message)),
     details: () => call('open_window', { window: 'settings', tab: 'general', section: 'update' }).catch(() => {}),
   });
-  renderFoot(snap);
+  renderFoot(snap, ro);
   renderQuit(lc);
   returnDrawer.render();
   switchDrawer.render();
@@ -181,12 +183,12 @@ function renderActions(snap, v) {
   if (S.drawer === 'return' && !acts.some((a) => a.id === 'voluntary_return' && a.confirm)) closeDrawers(true);
 }
 
-function renderFoot(snap) {
+function renderFoot(snap, ro) {
   const portal = snap && snap.config && snap.config.portalUrl;
   preserveFocus(foot, () => fill(foot,
     btn({ label: '设置', icon: 'settings', variant: 'ghost', size: 'sm', fkey: 'foot:settings',
       onClick: () => call('open_window', { window: 'settings' }).catch((e) => notices.error(e.message)) }),
-    portal ? btn({ label: '门户', ext: true, variant: 'ghost', size: 'sm', fkey: 'foot:portal',
+    portal ? btn({ label: '门户', ext: true, variant: 'ghost', size: 'sm', fkey: 'foot:portal', disabled: ro,
       onClick: () => call('open_external', { url: portal }).catch((e) => notices.error(e.message)) }) : null,
     btn({ icon: 'power', iconOnly: true, variant: 'ghost', size: 'sm', title: '退出 Oliver ACCTS', cls: 'pop-foot__quit', fkey: 'foot:quit',
       busy: quit.loading || (!quit.open && (!!quit.busy || quit.quitting)),
@@ -204,6 +206,12 @@ function focusQuit() {
   if (el) el.focus({ preventScroll: true });
 }
 
+/** Focus goes back to the power button when the quit drawer closes under it. */
+function focusPower() {
+  const b = foot.querySelector('[data-fkey="foot:quit"]');
+  if (b && !b.disabled) b.focus({ preventScroll: true });
+}
+
 function onQuitChange(reason) {
   if (reason === 'open') {
     if (S.drawer !== 'quit') {
@@ -215,6 +223,7 @@ function onQuitChange(reason) {
     return;
   }
   if (reason === 'close') {
+    if (quitDrawer.contains(document.activeElement)) focusPower();
     setDrawer(quitDrawer, false);
     if (S.drawer === 'quit') S.drawer = null;
   }
@@ -266,6 +275,7 @@ function closeDrawers(silent, keepQuit) {
   // A quit already in flight cannot be cancelled; its drawer stays until it resolves.
   const quitLocked = !!quit.busy || quit.quitting || !!keepQuit;
   if (!quitLocked) {
+    if (quitDrawer.contains(document.activeElement)) focusPower();
     setDrawer(quitDrawer, false);
     if (quit.open || quit.loading) quit.reset();
   }

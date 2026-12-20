@@ -486,6 +486,9 @@ async function setBackground(enabled, revert) {
   } catch (e) {
     revert();
     notices.error(e.message);
+    // A blocked turn-off keeps the off intent in Go (contract §3), so the switch
+    // follows the shell's state rather than the value from before the call.
+    call('get_background_state').then((bg) => session.takeBackground(bg)).catch(() => {});
   } finally {
     S.bgBusy = '';
     render();
@@ -578,6 +581,7 @@ function renderGeneral(snap, v) {
     bgDesc.hidden = !bg.statusText;
     bgDesc.classList.toggle('is-warn', !!bg.needsApprovalAction || bg.systemStatus === 'requiresApproval' || bg.systemStatus === 'notFound');
     bgApprove.hidden = !bg.needsApprovalAction;
+    bgApprove.disabled = ro; // the bridge rejects open_login_items_settings while read-only
   }
 
   if (!S.expiryBusy) {
@@ -614,7 +618,7 @@ function renderGeneral(snap, v) {
     if (failed) end = btn({ label: '重试', variant: 'primary', size: 'sm', fkey: 'upd:retry', disabled: ro, onClick: applyUpdate });
     else if (!updating && u.canSelfUpdate) end = btn({ label: '立即更新', variant: 'primary', size: 'sm', fkey: 'upd:apply', disabled: ro, onClick: applyUpdate });
     else if (!updating && u.downloadUrl) {
-      end = btn({ label: '下载安装包', variant: 'secondary', size: 'sm', fkey: 'upd:download',
+      end = btn({ label: '下载安装包', variant: 'secondary', size: 'sm', fkey: 'upd:download', disabled: ro,
         onClick: () => call('open_external', { url: u.downloadUrl }).catch((e) => notices.error(e.message)) });
     }
     preserveFocus(updateRowInner, () => fill(updateRowInner,

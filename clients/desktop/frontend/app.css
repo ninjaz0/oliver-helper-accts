@@ -433,6 +433,9 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
 .pop-head .pill { margin-left: auto; }
 
 .pop-card { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+/* 生命周期卡片很多时（只读 + 冲突 + 待归还…）面板自身滚动，底栏与电源按钮始终留在 560 内 */
+.popover > .life-panel { flex: 0 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.popover > .life-panel > .life-card { flex-shrink: 0; }
 .pop-card .group-h { position: sticky; top: -4px; background: var(--surface-1); z-index: 1; }
 .pop-card .drawer { padding: 0 4px; }
 .pop-card .acct-item > .drawer { padding: 0 4px 4px; }
