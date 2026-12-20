@@ -36,6 +36,23 @@ public final class SettingsUIState {
     public init() {}
 }
 
+/// Self-update state: owned by AppStore so popover and settings share it.
+@MainActor
+@Observable
+public final class UpdateUIState {
+    /// Set only while a newer release is available.
+    public var availableUpdate: UpdateCheckResult?
+    public var lastResult: UpdateCheckResult?
+    public var lastCheckedAt: Date?
+    public var isChecking = false
+    public var isApplying = false
+    public var progress: UpdateProgress?
+    public var errorMessage: String?
+    /// True after a manual check that found nothing newer.
+    public var showUpToDate = false
+    public init() {}
+}
+
 @MainActor
 @Observable
 public final class LoginFormState {
@@ -60,6 +77,9 @@ public final class AppStore {
     public let popoverUI = PopoverUIState()
     public let settingsUI = SettingsUIState()
     public let loginForm = LoginFormState()
+    public let updateUI = UpdateUIState()
+    /// Bundle path, version, build and pid of this running app.
+    public let runtime = AppRuntimeInfo.current()
 
     private let supervisor: HelperSupervisor
     private let client: AgentIPCClient
@@ -68,6 +88,7 @@ public final class AppStore {
     public private(set) var hasPreparedShutdown = false
     private var reconnectTask: Task<Void, Never>?
     private var reconnectAttempt: Int = 0
+    private var updateLoopTask: Task<Void, Never>?
     private var lastNotifiedCertDays: Int?
     private var lastNotifiedGrantExpiryID: String?
     private var lastNotifiedConnection: String = ""
@@ -97,6 +118,12 @@ public final class AppStore {
                 }
             }
         )
+        client.setUpdateProgressHandler { [weak self] progress in
+            Task { @MainActor [weak self] in
+                guard let self, self.updateUI.isApplying else { return }
+                self.updateUI.progress = progress
+            }
+        }
 
         launchAndConnect()
     }
@@ -117,6 +144,8 @@ public final class AppStore {
         shuttingDown = true
         reconnectTask?.cancel()
         reconnectTask = nil
+        updateLoopTask?.cancel()
+        updateLoopTask = nil
         client.disconnect()
         supervisor.stop()
     }
@@ -133,6 +162,7 @@ public final class AppStore {
                 self.reconnectAttempt = 0
                 self.bannerError = nil
                 await self.refreshSnapshot()
+                self.startUpdateLoopIfNeeded()
                 return
             } catch {
                 // Helper not listening yet; start embedded helper.
@@ -160,6 +190,7 @@ public final class AppStore {
                     self.reconnectAttempt = 0
                     self.bannerError = nil
                     await self.refreshSnapshot()
+                    self.startUpdateLoopIfNeeded()
                     return
                 } catch {
                     try? await Task.sleep(nanoseconds: 150_000_000)
@@ -353,6 +384,93 @@ public final class AppStore {
         } catch {
             bannerError = error.localizedDescription
             return nil
+        }
+    }
+
+    // MARK: - Self-update
+
+    /// Checks 5 s after the helper first connects, then every 4 hours.
+    private func startUpdateLoopIfNeeded() {
+        guard updateLoopTask == nil, !shuttingDown else { return }
+        updateLoopTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            while !Task.isCancelled {
+                await self?.checkForUpdates(manual: false)
+                try? await Task.sleep(nanoseconds: 4 * 3600 * 1_000_000_000)
+            }
+        }
+    }
+
+    /// Asks the helper whether a newer release exists. Automatic checks stay
+    /// silent on network errors; manual checks surface them.
+    public func checkForUpdates(manual: Bool) async {
+        guard helperReady, !shuttingDown, !updateUI.isChecking, !updateUI.isApplying else { return }
+        updateUI.isChecking = true
+        if manual {
+            updateUI.errorMessage = nil
+            updateUI.showUpToDate = false
+        }
+        defer { updateUI.isChecking = false }
+
+        struct CheckParams: Encodable, Sendable {
+            let appPath: String
+            let currentVersion: String
+            let currentBuild: Int
+        }
+        let params = CheckParams(appPath: runtime.bundlePath, currentVersion: runtime.version, currentBuild: runtime.build)
+        do {
+            let raw = try await client.callRaw(method: "check_update", params: params, timeoutSeconds: 30)
+            let result = try JSONDecoder().decode(UpdateCheckResult.self, from: raw)
+            updateUI.lastResult = result
+            updateUI.lastCheckedAt = Date()
+            updateUI.availableUpdate = result.available ? result : nil
+            updateUI.showUpToDate = manual && !result.available
+            updateUI.errorMessage = nil
+        } catch {
+            if manual {
+                updateUI.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// Downloads, verifies and stages the update in the helper, then quits so
+    /// the detached swapper can replace the bundle and relaunch it.
+    public func applyUpdate() async {
+        guard helperReady, !updateUI.isApplying,
+              let target = updateUI.availableUpdate, target.canSelfUpdate else { return }
+        updateUI.isApplying = true
+        updateUI.errorMessage = nil
+        updateUI.progress = UpdateProgress(stage: "checking", percent: 0, detail: "正在检查更新…")
+
+        struct ApplyParams: Encodable, Sendable {
+            let appPath: String
+            let currentVersion: String
+            let currentBuild: Int
+            let hostPid: Int32
+        }
+        let params = ApplyParams(
+            appPath: runtime.bundlePath,
+            currentVersion: runtime.version,
+            currentBuild: runtime.build,
+            hostPid: runtime.pid
+        )
+        do {
+            let raw = try await client.callRaw(method: "apply_update", params: params, timeoutSeconds: 900)
+            let result = try JSONDecoder().decode(ApplyUpdateResult.self, from: raw)
+            guard result.relaunching else {
+                updateUI.isApplying = false
+                updateUI.progress = nil
+                return
+            }
+            updateUI.progress = UpdateProgress(stage: "relaunching", percent: 100, detail: "正在重启更新…")
+            // The helper already ran prepare_shutdown (Mode B lease parked).
+            hasPreparedShutdown = true
+            shutdown()
+            NSApp.terminate(nil)
+        } catch {
+            updateUI.isApplying = false
+            updateUI.progress = nil
+            updateUI.errorMessage = error.localizedDescription
         }
     }
 

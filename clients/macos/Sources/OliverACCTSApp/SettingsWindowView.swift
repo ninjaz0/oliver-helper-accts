@@ -560,6 +560,14 @@ struct SettingsWindowView: View {
                     ))
                 }
 
+                SectionCard("版本与更新") {
+                    versionRow
+                    if let update = store.updateUI.availableUpdate {
+                        CardDivider(leading: 46)
+                        updateDetailRow(update)
+                    }
+                }
+
                 settingsActionBar
             }
             .padding(18)
@@ -632,6 +640,109 @@ struct SettingsWindowView: View {
                 )
             }
         }
+    }
+
+    // MARK: - 版本与更新
+
+    private var versionRow: some View {
+        let updates = store.updateUI
+        return HStack(spacing: 12) {
+            SymbolTile(symbol: "arrow.triangle.2.circlepath", size: 24, tone: .neutral)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("当前版本 v\(store.runtime.version)")
+                    .font(.callout)
+                if let err = updates.errorMessage, !err.isEmpty, !updates.isApplying {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(Tone.danger.color)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if updates.showUpToDate {
+                    Label("已是最新版本", systemImage: "checkmark.circle.fill")
+                        .labelStyle(.titleAndIcon)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if store.runtime.build > 0 {
+                    Text("构建 \(store.runtime.build)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 12)
+            Button {
+                Task { await store.checkForUpdates(manual: true) }
+            } label: {
+                if updates.isChecking {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Text("检查更新")
+                }
+            }
+            .controlSize(.small)
+            .disabled(updates.isChecking || updates.isApplying || !store.helperReady)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private func updateSizePill(_ update: UpdateCheckResult) -> String {
+        let full = MinimalDisplay.formatBytes(update.fullDmgBytes > 0 ? update.fullDmgBytes : update.downloadBytes)
+        if update.isIncremental {
+            return "增量 \(MinimalDisplay.formatBytes(update.downloadBytes)) / 全量 \(full)"
+        }
+        return "全量 \(full)"
+    }
+
+    private func updateDetailRow(_ update: UpdateCheckResult) -> some View {
+        let updates = store.updateUI
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
+                Text("新版本 v\(update.latestVersion)")
+                    .font(.callout.weight(.semibold))
+                TagCapsule(text: updateSizePill(update), tone: .accent)
+                Spacer(minLength: 8)
+                if update.canSelfUpdate && !updates.isApplying {
+                    Button("立即更新") {
+                        Task { await store.applyUpdate() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(store.busyAction != nil || !store.helperReady)
+                }
+            }
+            if !update.notes.isEmpty {
+                Text(update.notes)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(4)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if updates.isApplying {
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView(value: min(max(updates.progress?.percent ?? 0, 0), 100), total: 100)
+                        .progressViewStyle(.linear)
+                    Text(updates.progress.map { MinimalDisplay.updateStageText($0) } ?? "正在检查更新…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else if !update.canSelfUpdate {
+                NoticeBanner(
+                    symbol: "info.circle.fill",
+                    text: update.blockReason ?? "当前无法应用内更新，请下载安装包更新",
+                    tone: .neutral
+                ) {
+                    if let raw = update.downloadUrl, let url = URL(string: raw) {
+                        Button("下载安装包") {
+                            NSWorkspace.shared.open(url)
+                        }
+                        .buttonStyle(SubtleButtonStyle())
+                    }
+                }
+            }
+        }
+        .padding(.leading, 46)
+        .padding(.trailing, 12)
+        .padding(.vertical, 10)
     }
 
     private func preferenceRow(_ title: String, symbol: String, isOn: Binding<Bool>) -> some View {

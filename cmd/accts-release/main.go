@@ -1,0 +1,359 @@
+// Command accts-release turns a built OliverACCTS.app (+ optional DMG) into a
+// hostable release directory for the Control Plane:
+//
+//	<out>/manifest.json
+//	<out>/OliverACCTS-<version>.dmg
+//	<out>/files/<sha256>.gz                    every bundle file, gzipped
+//	<out>/deltas/<from>-<to>-<hash>.oad        binary deltas from older bundles
+//
+// Copy <out> to the server's -releases-dir (default <data>/releases).
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/update"
+)
+
+func main() {
+	if err := run(os.Args[1:], os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, "accts-release:", err)
+		os.Exit(1)
+	}
+}
+
+type options struct {
+	app, dmg, version, notes, out, prevDir, publishedAt, minVersion string
+	build                                                           int
+}
+
+func run(args []string, stdout io.Writer) error {
+	fsFlags := flag.NewFlagSet("accts-release", flag.ContinueOnError)
+	var o options
+	fsFlags.StringVar(&o.app, "app", "dist/OliverACCTS.app", "built, signed OliverACCTS.app bundle")
+	fsFlags.StringVar(&o.dmg, "dmg", "", "installer disk image (optional)")
+	fsFlags.StringVar(&o.version, "version", "", "SemVer of this build, e.g. 1.3.0 (required)")
+	fsFlags.IntVar(&o.build, "build", 0, "monotonic build number, e.g. 130 (required)")
+	fsFlags.StringVar(&o.notes, "notes", "", "short plain-text release notes")
+	fsFlags.StringVar(&o.out, "out", "dist/release", "output release directory")
+	fsFlags.StringVar(&o.prevDir, "prev-dir", "", "optional dir with <oldVersion>/OliverACCTS.app bundles to diff against")
+	fsFlags.StringVar(&o.publishedAt, "published-at", "", "RFC3339 publish time (default: now)")
+	fsFlags.StringVar(&o.minVersion, "min-version", "", "optional minimum supported client version")
+	if err := fsFlags.Parse(args); err != nil {
+		return err
+	}
+	return build(o, stdout)
+}
+
+type bundleFile struct {
+	rel  string
+	mode uint32
+	data []byte
+	sum  string
+}
+
+// readBundle loads every regular file of an .app bundle (skipping .DS_Store).
+// Symlinks are rejected: the updater only reconstructs regular files.
+func readBundle(app string) (map[string]bundleFile, error) {
+	fi, err := os.Stat(app)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.IsDir() || !strings.HasSuffix(app, ".app") {
+		return nil, fmt.Errorf("%s 不是 .app 应用包", app)
+	}
+	files := map[string]bundleFile{}
+	err = filepath.WalkDir(app, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Name() == ".DS_Store" {
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(app, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if d.Type()&fs.ModeSymlink != 0 || !d.Type().IsRegular() {
+			return fmt.Errorf("不支持非普通文件 %s（请勿在应用包中使用符号链接）", rel)
+		}
+		if err := update.ValidateBundlePath(rel); err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		s := sha256.Sum256(data)
+		files[rel] = bundleFile{rel: rel, mode: update.NormalizeMode(uint32(info.Mode().Perm())), data: data, sum: hex.EncodeToString(s[:])}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(files) == 0 {
+		return nil, fmt.Errorf("%s 中没有文件", app)
+	}
+	return files, nil
+}
+
+func sha256Hex(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+// writeAtomic writes data via a temp file + rename so a half-written artifact
+// is never served.
+func writeAtomic(p string, data []byte, mode os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(p), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp.Name(), mode); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), p)
+}
+
+func gzipBytes(b []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := zw.Write(b); err != nil {
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// storeGz writes files/<sha>.gz once and returns the stored blob's digest and size.
+func storeGz(out string, f bundleFile) (string, int64, error) {
+	p := filepath.Join(out, "files", f.sum+".gz")
+	if existing, err := os.ReadFile(p); err == nil {
+		// Content-addressed: reuse, but only if it really decompresses to f.
+		if zr, err := gzip.NewReader(bytes.NewReader(existing)); err == nil {
+			plain, err := io.ReadAll(io.LimitReader(zr, int64(len(f.data))+1))
+			if err == nil && sha256Hex(plain) == f.sum {
+				return sha256Hex(existing), int64(len(existing)), nil
+			}
+		}
+	}
+	gz, err := gzipBytes(f.data)
+	if err != nil {
+		return "", 0, err
+	}
+	if err := writeAtomic(p, gz, 0o644); err != nil {
+		return "", 0, err
+	}
+	return sha256Hex(gz), int64(len(gz)), nil
+}
+
+func build(o options, stdout io.Writer) error {
+	if _, ok := parseVersion(o.version); !ok || !update.IsSafeArtifactName(o.version) {
+		return fmt.Errorf("-version 必须为 SemVer，例如 1.3.0（当前 %q）", o.version)
+	}
+	if o.build <= 0 {
+		return errors.New("-build 必须为正整数")
+	}
+	published := time.Now().UTC().Format(time.RFC3339)
+	if o.publishedAt != "" {
+		ts, err := time.Parse(time.RFC3339, o.publishedAt)
+		if err != nil {
+			return fmt.Errorf("-published-at 不是 RFC3339: %w", err)
+		}
+		published = ts.UTC().Format(time.RFC3339)
+	}
+	files, err := readBundle(filepath.Clean(o.app))
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(o.out, 0o755); err != nil {
+		return err
+	}
+
+	m := update.ReleaseManifest{
+		Version:     strings.TrimPrefix(o.version, "v"),
+		Build:       o.build,
+		PublishedAt: published,
+		Notes:       strings.TrimSpace(o.notes),
+		MinVersion:  strings.TrimSpace(o.minVersion),
+		MacOS:       &update.BundleRelease{},
+	}
+
+	paths := make([]string, 0, len(files))
+	for p := range files {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	gzSizes := map[string]int64{}
+	var gzTotal int64
+	for _, p := range paths {
+		f := files[p]
+		gzSum, gzSize, err := storeGz(o.out, f)
+		if err != nil {
+			return fmt.Errorf("压缩 %s 失败: %w", p, err)
+		}
+		gzSizes[p] = gzSize
+		gzTotal += gzSize
+		m.MacOS.Files = append(m.MacOS.Files, update.FileArtifact{
+			Path: p, SHA256: f.sum, Size: int64(len(f.data)), Mode: f.mode,
+			GzURL: "/downloads/files/" + f.sum + ".gz", GzSHA256: gzSum, GzSize: gzSize,
+		})
+	}
+
+	if o.dmg != "" {
+		data, err := os.ReadFile(o.dmg)
+		if err != nil {
+			return fmt.Errorf("读取安装包失败: %w", err)
+		}
+		name := "OliverACCTS-" + m.Version + ".dmg"
+		if err := writeAtomic(filepath.Join(o.out, name), data, 0o644); err != nil {
+			return err
+		}
+		m.DMG = &update.DMGArtifact{Filename: name, URL: "/downloads/latest.dmg", SHA256: sha256Hex(data), Size: int64(len(data))}
+	}
+
+	deltaBytes := int64(0)
+	if o.prevDir != "" {
+		deltas, total, err := buildDeltas(o, m.Version, files, gzSizes, stdout)
+		if err != nil {
+			return err
+		}
+		m.MacOS.Deltas, deltaBytes = deltas, total
+	}
+
+	if err := m.Validate(); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := writeAtomic(filepath.Join(o.out, update.ManifestFile), append(raw, '\n'), 0o644); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Oliver ACCTS %s (build %d)\n", m.Version, m.Build)
+	fmt.Fprintf(stdout, "  bundle files: %d (%.1f MB gzipped)\n", len(m.MacOS.Files), float64(gzTotal)/(1<<20))
+	if m.DMG != nil {
+		fmt.Fprintf(stdout, "  dmg:          %s (%.1f MB)\n", m.DMG.Filename, float64(m.DMG.Size)/(1<<20))
+	}
+	fmt.Fprintf(stdout, "  deltas:       %d (%.1f KB)\n", len(m.MacOS.Deltas), float64(deltaBytes)/1024)
+	fmt.Fprintf(stdout, "  manifest:     %s\n", filepath.Join(o.out, update.ManifestFile))
+	return nil
+}
+
+// buildDeltas diffs every changed file against each <prev-dir>/<ver>/OliverACCTS.app
+// and keeps a patch only when it is < 85% of the full gzipped file.
+func buildDeltas(o options, toVersion string, files map[string]bundleFile, gzSizes map[string]int64, stdout io.Writer) ([]update.DeltaArtifact, int64, error) {
+	entries, err := os.ReadDir(o.prevDir)
+	if err != nil {
+		return nil, 0, fmt.Errorf("读取 -prev-dir 失败: %w", err)
+	}
+	var out []update.DeltaArtifact
+	var total int64
+	seen := map[string]bool{} // path + source sha: one delta per distinct source
+	for _, e := range entries {
+		from := e.Name()
+		if !e.IsDir() || !update.IsSafeArtifactName(from) {
+			continue
+		}
+		if _, ok := parseVersion(from); !ok || update.CompareVersions(from, toVersion) >= 0 {
+			continue
+		}
+		oldApp := filepath.Join(o.prevDir, from, "OliverACCTS.app")
+		if _, err := os.Stat(oldApp); err != nil {
+			continue
+		}
+		old, err := readBundle(oldApp)
+		if err != nil {
+			return nil, 0, fmt.Errorf("读取旧版本 %s 失败: %w", from, err)
+		}
+		made := 0
+		for p, nf := range files {
+			of, ok := old[p]
+			if !ok || of.sum == nf.sum || seen[p+"\x00"+of.sum] {
+				continue
+			}
+			patch, err := update.CreateDelta(of.data, nf.data)
+			if err != nil {
+				return nil, 0, fmt.Errorf("生成 %s 增量失败: %w", p, err)
+			}
+			if int64(len(patch)) >= gzSizes[p]*85/100 {
+				continue
+			}
+			// Self-check before publishing.
+			if got, err := update.ApplyDelta(of.data, patch); err != nil || sha256Hex(got) != nf.sum {
+				return nil, 0, fmt.Errorf("增量自检失败 %s: %v", p, err)
+			}
+			patchSum := sha256Hex(patch)
+			name := fmt.Sprintf("%s-%s-%s.oad", from, toVersion, patchSum[:12])
+			if err := writeAtomic(filepath.Join(o.out, "deltas", name), patch, 0o644); err != nil {
+				return nil, 0, err
+			}
+			seen[p+"\x00"+of.sum] = true
+			out = append(out, update.DeltaArtifact{
+				FromVersion: from, Path: p, SourceSHA256: of.sum, TargetSHA256: nf.sum,
+				PatchURL: "/downloads/deltas/" + name, PatchSHA256: patchSum, PatchSize: int64(len(patch)),
+			})
+			total += int64(len(patch))
+			made++
+		}
+		fmt.Fprintf(stdout, "  delta from %s: %d file(s)\n", from, made)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Path != out[j].Path {
+			return out[i].Path < out[j].Path
+		}
+		return out[i].FromVersion < out[j].FromVersion
+	})
+	return out, total, nil
+}
+
+func parseVersion(v string) (string, bool) {
+	probe := update.ReleaseManifest{Version: v}
+	if err := probe.Validate(); err != nil {
+		return "", false
+	}
+	return v, true
+}

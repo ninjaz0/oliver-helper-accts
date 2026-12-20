@@ -431,3 +431,20 @@
   - Mode B 仅在首次送达（`last_ack_generation == 0`）推送 `token_push`；后续重连推送 `grant_state`（含 `generation`、`status`、`chatgptAccountId`），避免旧备份覆盖本地更新一代 RT。
   - 服务端成功落盘 `rt_upload` 后返回 `upload_ack`（`ok: true`）；Agent 收到确认后才清空持久化待上传队列。
   - 服务端发起 `lease_return` 后，Agent 先发 `return_upload` 等服务端返回 `return_uploaded` (`ok: true`)，本地幂等清理成功后再发 `return_ack` (`wiped: true`) 完成刷新权交回。
+
+---
+
+## 客户端发布与应用内增量更新
+
+1. **构建**：`APP_VERSION=1.3.0 APP_BUILD=130 BUILD_DMG=1 clients/macos/scripts/build-app.sh`（仅改写组装后 `.app` 内的 `Info.plist`）。
+2. **生成发布目录**：
+   ```sh
+   go run ./cmd/accts-release -app dist/OliverACCTS.app -dmg dist/OliverACCTS.dmg \
+     -version 1.3.0 -build 130 -notes "界面重设计，支持应用内增量更新" \
+     -out dist/release -prev-dir /path/with/<oldVersion>/OliverACCTS.app
+   ```
+   输出 `manifest.json`、`OliverACCTS-<version>.dmg`、`files/<sha256>.gz`（每个文件）与 `deltas/<from>-<to>-<hash>.oad`（仅当补丁 < 全量 gz 的 85%）。
+3. **发布**：将输出目录同步到服务端 `-releases-dir`（默认 `<data>/releases`），`manifest.json` 最后替换。
+4. **客户端 IPC**（`accts-agent serve-local`）：
+   - `check_update {appPath, currentVersion, currentBuild}` → `UpdateCheckResult`（未登录也可用）；`/Volumes/`、App Translocation 或目录不可写时 `canSelfUpdate=false` 并给出 `blockReason`。
+   - `apply_update {appPath, currentVersion, currentBuild, hostPid}`：逐文件选择「本地复用 / OAD1 增量 / 全量 gz」，全部 SHA-256 校验后写入 `<parent>/.OliverACCTS.app.staging-<pid>`；执行与 `prepare_shutdown` 相同的退出准备（B 模式租约先落盘 `offline-park.json`）；启动独立会话的 `/bin/sh` 交换程序（路径仅以位置参数传入），待应用退出后原子替换、清除隔离属性并重新打开，失败自动回滚。进度通过 `update_progress` 事件推送。

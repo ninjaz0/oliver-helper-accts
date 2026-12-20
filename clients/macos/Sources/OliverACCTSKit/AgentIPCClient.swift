@@ -95,6 +95,7 @@ public final class AgentIPCClient: @unchecked Sendable {
     private var seq: Int = 0
     private var snapshotHandler: (@Sendable (LocalSnapshot) -> Void)?
     private var disconnectHandler: (@Sendable () -> Void)?
+    private var updateProgressHandler: (@Sendable (UpdateProgress) -> Void)?
 
     public init(socketPath: String) {
         self.socketPath = socketPath
@@ -111,6 +112,13 @@ public final class AgentIPCClient: @unchecked Sendable {
         lock.withLock {
             snapshotHandler = onSnapshot
             disconnectHandler = onDisconnect
+        }
+    }
+
+    /// Receives `update_progress` push events while a self-update runs.
+    public func setUpdateProgressHandler(_ handler: @escaping @Sendable (UpdateProgress) -> Void) {
+        lock.withLock {
+            updateProgressHandler = handler
         }
     }
 
@@ -334,6 +342,18 @@ public final class AgentIPCClient: @unchecked Sendable {
                 let errMsg = (obj["error"] as? String) ?? "操作失败"
                 cont.resume(throwing: IPCError.remoteError(errMsg))
             }
+            return
+        }
+
+        if let event = obj["event"] as? String, event == "update_progress",
+           let dataVal = obj["data"],
+           let encoded = try? JSONSerialization.data(withJSONObject: dataVal),
+           let progress = try? JSONDecoder().decode(UpdateProgress.self, from: encoded) {
+            let handler: (@Sendable (UpdateProgress) -> Void)? = lock.withLock {
+                guard current?.gen == conn.gen else { return nil }
+                return updateProgressHandler
+            }
+            handler?(progress)
             return
         }
 

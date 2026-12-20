@@ -385,6 +385,150 @@ public struct SwapIPCResult: Decodable, Sendable {
     public var snapshot: LocalSnapshot
 }
 
+// MARK: - Self-update
+
+/// Result of the `check_update` IPC call. Every field decodes leniently so
+/// older or newer helpers never break the UI.
+public struct UpdateCheckResult: Codable, Equatable, Sendable {
+    public var available: Bool
+    public var currentVersion: String
+    public var currentBuild: Int
+    public var latestVersion: String
+    public var latestBuild: Int
+    public var publishedAt: String
+    public var notes: String
+    public var isIncremental: Bool
+    public var downloadBytes: Int64
+    public var fullDmgBytes: Int64
+    public var unchangedFiles: Int
+    public var deltaFiles: Int
+    public var fullFiles: Int
+    public var canSelfUpdate: Bool
+    public var blockReason: String?
+    public var downloadUrl: String?
+
+    public init(
+        available: Bool = false,
+        currentVersion: String = "",
+        currentBuild: Int = 0,
+        latestVersion: String = "",
+        latestBuild: Int = 0,
+        publishedAt: String = "",
+        notes: String = "",
+        isIncremental: Bool = false,
+        downloadBytes: Int64 = 0,
+        fullDmgBytes: Int64 = 0,
+        unchangedFiles: Int = 0,
+        deltaFiles: Int = 0,
+        fullFiles: Int = 0,
+        canSelfUpdate: Bool = false,
+        blockReason: String? = nil,
+        downloadUrl: String? = nil
+    ) {
+        self.available = available
+        self.currentVersion = currentVersion
+        self.currentBuild = currentBuild
+        self.latestVersion = latestVersion
+        self.latestBuild = latestBuild
+        self.publishedAt = publishedAt
+        self.notes = notes
+        self.isIncremental = isIncremental
+        self.downloadBytes = downloadBytes
+        self.fullDmgBytes = fullDmgBytes
+        self.unchangedFiles = unchangedFiles
+        self.deltaFiles = deltaFiles
+        self.fullFiles = fullFiles
+        self.canSelfUpdate = canSelfUpdate
+        self.blockReason = blockReason
+        self.downloadUrl = downloadUrl
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case available, currentVersion, currentBuild, latestVersion, latestBuild, publishedAt, notes
+        case isIncremental, downloadBytes, fullDmgBytes, unchangedFiles, deltaFiles, fullFiles
+        case canSelfUpdate, blockReason, downloadUrl
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        available = try c.decodeIfPresent(Bool.self, forKey: .available) ?? false
+        currentVersion = try c.decodeIfPresent(String.self, forKey: .currentVersion) ?? ""
+        currentBuild = try c.decodeIfPresent(Int.self, forKey: .currentBuild) ?? 0
+        latestVersion = try c.decodeIfPresent(String.self, forKey: .latestVersion) ?? ""
+        latestBuild = try c.decodeIfPresent(Int.self, forKey: .latestBuild) ?? 0
+        publishedAt = try c.decodeIfPresent(String.self, forKey: .publishedAt) ?? ""
+        notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        isIncremental = try c.decodeIfPresent(Bool.self, forKey: .isIncremental) ?? false
+        downloadBytes = try c.decodeIfPresent(Int64.self, forKey: .downloadBytes) ?? 0
+        fullDmgBytes = try c.decodeIfPresent(Int64.self, forKey: .fullDmgBytes) ?? 0
+        unchangedFiles = try c.decodeIfPresent(Int.self, forKey: .unchangedFiles) ?? 0
+        deltaFiles = try c.decodeIfPresent(Int.self, forKey: .deltaFiles) ?? 0
+        fullFiles = try c.decodeIfPresent(Int.self, forKey: .fullFiles) ?? 0
+        canSelfUpdate = try c.decodeIfPresent(Bool.self, forKey: .canSelfUpdate) ?? false
+        blockReason = try c.decodeIfPresent(String.self, forKey: .blockReason)
+        downloadUrl = try c.decodeIfPresent(String.self, forKey: .downloadUrl)
+    }
+}
+
+/// `update_progress` IPC push event.
+public struct UpdateProgress: Codable, Equatable, Sendable {
+    public var stage: String   // checking | downloading | verifying | installing | relaunching | failed
+    public var percent: Double // 0...100
+    public var detail: String
+
+    public init(stage: String, percent: Double = 0, detail: String = "") {
+        self.stage = stage
+        self.percent = percent
+        self.detail = detail
+    }
+
+    private enum CodingKeys: String, CodingKey { case stage, percent, detail }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        stage = try c.decodeIfPresent(String.self, forKey: .stage) ?? ""
+        percent = try c.decodeIfPresent(Double.self, forKey: .percent) ?? 0
+        detail = try c.decodeIfPresent(String.self, forKey: .detail) ?? ""
+    }
+}
+
+/// Result of the `apply_update` IPC call.
+public struct ApplyUpdateResult: Decodable, Sendable {
+    public var ok: Bool
+    public var relaunching: Bool
+    public var version: String?
+}
+
+/// Identity of the running app used for self-update requests.
+public struct AppRuntimeInfo: Equatable, Sendable {
+    /// Absolute path of the running `.app` bundle; "" when not launched from a bundle.
+    public let bundlePath: String
+    public let version: String
+    public let build: Int
+    public let pid: Int32
+
+    public init(bundlePath: String, version: String, build: Int, pid: Int32) {
+        self.bundlePath = bundlePath
+        self.version = version
+        self.build = build
+        self.pid = pid
+    }
+
+    public static func current() -> AppRuntimeInfo {
+        let bundle = Bundle.main
+        let info = bundle.infoDictionary ?? [:]
+        let version = (info["CFBundleShortVersionString"] as? String) ?? "0.0.0"
+        let build = Int((info["CFBundleVersion"] as? String) ?? "") ?? 0
+        let isApp = bundle.bundleURL.pathExtension == "app"
+        return AppRuntimeInfo(
+            bundlePath: isApp ? bundle.bundlePath : "",
+            version: version,
+            build: build,
+            pid: ProcessInfo.processInfo.processIdentifier
+        )
+    }
+}
+
 /// What the managed-pool swap control should show.
 public enum SwapControlState: Equatable, Sendable {
     case hidden
@@ -621,6 +765,39 @@ public enum MinimalDisplay {
         let f2 = ISO8601DateFormatter()
         f2.formatOptions = [.withInternetDateTime]
         return f2.date(from: raw)
+    }
+
+    /// Compact byte size, e.g. "380 KB" / "12.1 MB".
+    public static func formatBytes(_ bytes: Int64) -> String {
+        guard bytes > 0 else { return "0 KB" }
+        let kb = Double(bytes) / 1024
+        if kb < 1024 {
+            return "\(max(1, Int(kb.rounded()))) KB"
+        }
+        let mb = kb / 1024
+        if mb < 1024 {
+            return mb >= 100 ? "\(Int(mb.rounded())) MB" : String(format: "%.1f MB", mb)
+        }
+        return String(format: "%.1f GB", mb / 1024)
+    }
+
+    /// "增量 380 KB" or "全量 12.1 MB" for an available update.
+    public static func updateSizeLabel(_ result: UpdateCheckResult) -> String {
+        let size = formatBytes(result.downloadBytes)
+        return result.isIncremental ? "增量 \(size)" : "全量 \(size)"
+    }
+
+    /// One-line status for an in-flight update.
+    public static func updateStageText(_ progress: UpdateProgress) -> String {
+        switch progress.stage {
+        case "checking": return "正在检查更新…"
+        case "downloading": return progress.detail.isEmpty ? "下载更新文件…" : progress.detail
+        case "verifying": return "校验完整性…"
+        case "installing": return "正在准备重启…"
+        case "relaunching": return "正在重启更新…"
+        case "failed": return progress.detail.isEmpty ? "更新失败" : progress.detail
+        default: return progress.detail
+        }
     }
 
     public static func validateServerURL(_ raw: String, allowInsecureLoopback: Bool) -> String? {

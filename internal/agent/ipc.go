@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
@@ -172,6 +173,13 @@ type LocalIPCServer struct {
 	// PersonalWatchInterval is how often the primary CODEX_HOME login files are stat-polled
 	// for automatic personal-account detection. Set before Serve.
 	PersonalWatchInterval time.Duration
+
+	// UpdateHTTPClient overrides the HTTPS client used for self-update
+	// downloads (tests). UpdateLauncher overrides spawning the detached
+	// bundle swapper; it receives the swapper's positional arguments.
+	UpdateHTTPClient *http.Client
+	UpdateLauncher   func(args []string) error
+	updating         atomic.Bool
 
 	// opMu serializes all state-changing IPC calls across concurrent UI/peer connections.
 	opMu sync.Mutex
@@ -669,6 +677,26 @@ func (s *LocalIPCServer) startDaemonLocked() error {
 	return nil
 }
 
+// prepareShutdownLocked stops the daemon and parks any Mode B lease into
+// offline-park.json before clearing auth.json (never destroying its RT).
+// Requires s.opMu to be held.
+func (s *LocalIPCServer) prepareShutdownLocked() error {
+	s.stopDaemonLocked()
+	s.mu.Lock()
+	d := s.daemon
+	if s.isEnrolledLocked() {
+		s.connectionState = "disconnected"
+	}
+	s.mu.Unlock()
+	if d != nil {
+		return d.PrepareShutdown()
+	}
+	if s.Desktop != nil {
+		_ = s.Desktop.Flush()
+	}
+	return nil
+}
+
 // stopDaemonLocked requires s.opMu to be held.
 func (s *LocalIPCServer) stopDaemonLocked() {
 	s.mu.Lock()
@@ -851,6 +879,13 @@ func (s *LocalIPCServer) dispatch(ctx context.Context, method string, raw json.R
 	switch method {
 	case "get_snapshot":
 		return s.Snapshot(), nil
+
+	case "check_update":
+		return s.checkUpdate(ctx, raw)
+
+	case "apply_update":
+		// Downloads run without opMu; only the shutdown hand-off serializes.
+		return s.applyUpdate(ctx, raw)
 
 	case "dismiss_desktop_hint":
 		s.mu.Lock()
@@ -1061,19 +1096,8 @@ func (s *LocalIPCServer) dispatch(ctx context.Context, method string, raw json.R
 		return snap, nil
 
 	case "prepare_shutdown":
-		s.stopDaemonLocked()
-		s.mu.Lock()
-		d := s.daemon
-		if s.isEnrolledLocked() {
-			s.connectionState = "disconnected"
-		}
-		s.mu.Unlock()
-		if d != nil {
-			if err := d.PrepareShutdown(); err != nil {
-				return nil, err
-			}
-		} else if s.Desktop != nil {
-			_ = s.Desktop.Flush()
+		if err := s.prepareShutdownLocked(); err != nil {
+			return nil, err
 		}
 		snap := s.Snapshot()
 		s.broadcast(ipcPush{Event: "snapshot", Data: snap})
