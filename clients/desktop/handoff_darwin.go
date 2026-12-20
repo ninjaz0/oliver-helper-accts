@@ -104,7 +104,12 @@ func installedInode(path string) uint64 {
 	}
 	return st.Ino
 }
-func openApp(app string) error { return exec.Command("/usr/bin/open", "-n", app).Run() }
+
+// openApp relaunches the app after an update handoff or rollback. The new
+// process starts in the menu bar without popping the main panel.
+func openApp(app string) error {
+	return exec.Command("/usr/bin/open", "-n", app, "--args", silentLaunchArg).Run()
+}
 
 // This process has its own session. It never sends a termination signal.
 // Keep the lock through the exchange and launch, so even a racing UI must

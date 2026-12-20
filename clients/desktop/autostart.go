@@ -54,3 +54,27 @@ type unsupportedAutostart struct{}
 func (unsupportedAutostart) supported() bool        { return false }
 func (unsupportedAutostart) enabled() (bool, error) { return false, nil }
 func (unsupportedAutostart) setEnabled(bool) error  { return errAutostartUnsupported }
+
+// silentLoginBackend registers the login entry with silentLaunchArg so a login
+// launch starts in the tray instead of popping the main panel (Windows Run key;
+// SMAppService takes no arguments and is detected natively instead).
+type silentLoginBackend struct {
+	autostartBackend
+	enableWithArgs func(args []string) error
+}
+
+func (b silentLoginBackend) Enable() error { return b.enableWithArgs([]string{silentLaunchArg}) }
+
+// refreshLoginEntry rewrites an existing login entry so registrations made by
+// older builds (without silentLaunchArg) stop opening the panel at login.
+// A disabled or unsupported entry is left alone.
+func refreshLoginEntry(a autostarter) error {
+	if !a.supported() {
+		return nil
+	}
+	on, err := a.enabled()
+	if err != nil || !on {
+		return err
+	}
+	return a.setEnabled(true)
+}

@@ -7,5 +7,9 @@ func newAutostart(b autostartBackend) autostarter {
 	if !runningFromAppBundle() || b == nil {
 		return unsupportedAutostart{}
 	}
-	return backendAutostart{b: b}
+	return backendAutostart{b: silentLogin(b)}
 }
+
+// migrateAutostart: SMAppService login items carry no arguments; login launches
+// are recognised from the launch Apple event (launch_darwin.go).
+func migrateAutostart(autostarter) {}
