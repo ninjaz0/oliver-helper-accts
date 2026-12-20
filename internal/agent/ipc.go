@@ -34,6 +34,7 @@ type UIConfig struct {
 	InsecureLocal  bool     `json:"insecureLocal,omitempty"`
 	NotifyExpiry   bool     `json:"notifyExpiry"`
 	BackgroundMode bool     `json:"backgroundMode"`
+	Theme          string   `json:"theme,omitempty"` // "" | "system" | "light" | "dark"
 }
 
 // GrantSnapshot is the whitelisted, non-sensitive grant view exposed to local UI clients.
@@ -98,9 +99,10 @@ type ActiveAccountRef struct {
 	ID     string `json:"id,omitempty"`
 }
 
-// LocalSnapshot is the complete non-sensitive state pushed to local macOS UI clients.
+// LocalSnapshot is the complete non-sensitive state pushed to local desktop UI clients.
 // Never contains access_token, refresh_token, id_token, token hashes, device tokens, or private keys.
 type LocalSnapshot struct {
+	SchemaVersion    int                     `json:"schemaVersion"`
 	Enrolled         bool                    `json:"enrolled"`
 	AuthMode         string                  `json:"authMode"`        // "" | password | mtls
 	ConnectionState  string                  `json:"connectionState"` // unenrolled | disconnected | connecting | online | reconnecting | cert_expired | revoked
@@ -124,6 +126,7 @@ type LocalSnapshot struct {
 	TenantAccessMode string                  `json:"tenantAccessMode"` // single | pool_free | pool_managed
 	CanRequestSwap   bool                    `json:"canRequestSwap"`
 	PendingSwap      bool                    `json:"pendingSwap"`
+	View             SnapshotView            `json:"view"`
 }
 
 // LocalIPCServer hosts a 0600 same-UID Unix Domain Socket controlling one resident Daemon.
@@ -620,7 +623,8 @@ func (c *Core) Snapshot() LocalSnapshot {
 	desktopRunning := IsDesktopAppRunning()
 	appInfo.DesktopAppRunning = desktopRunning
 
-	return LocalSnapshot{
+	snap := LocalSnapshot{
+		SchemaVersion:    SnapshotSchemaVersion,
 		Enrolled:         enrolled,
 		AuthMode:         authMode,
 		ConnectionState:  connState,
@@ -645,6 +649,8 @@ func (c *Core) Snapshot() LocalSnapshot {
 		CanRequestSwap:   swapState.CanRequestSwap,
 		PendingSwap:      swapState.PendingSwap,
 	}
+	snap.View = BuildSnapshotView(snap, time.Now())
+	return snap
 }
 
 func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage) (any, error) {
@@ -1285,9 +1291,23 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			NotifyExpiry   *bool   `json:"notifyExpiry"`
 			BackgroundMode *bool   `json:"backgroundMode"`
 			PortalURL      *string `json:"portalUrl"`
+			Theme          *string `json:"theme"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, errors.New("参数格式无效")
+		}
+		var normalizedTheme *string
+		if p.Theme != nil {
+			t := strings.ToLower(strings.TrimSpace(*p.Theme))
+			switch t {
+			case "", "system", "light", "dark":
+				if t == "" {
+					t = "system"
+				}
+				normalizedTheme = &t
+			default:
+				return nil, errors.New("不支持的外观主题")
+			}
 		}
 		c.mu.Lock()
 		if p.NotifyExpiry != nil {
@@ -1298,6 +1318,9 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		}
 		if p.PortalURL != nil {
 			c.cfg.PortalURL = strings.TrimSpace(*p.PortalURL)
+		}
+		if normalizedTheme != nil {
+			c.cfg.Theme = *normalizedTheme
 		}
 		err := c.saveConfigLocked()
 		c.mu.Unlock()
