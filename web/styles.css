@@ -638,6 +638,9 @@ tbody tr:hover td {
   color: var(--ink-muted);
   margin-top: 2px;
 }
+.cell-note {
+  overflow-wrap: anywhere;
+}
 .banner .cell-sub {
   color: inherit;
   opacity: 0.85;

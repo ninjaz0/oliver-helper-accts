@@ -375,7 +375,7 @@ function render() {
               return `<div class="acc-tile">
                 <div class="acc-tile__head">
                   <div>
-                    <div class="cell-main">${esc(a.label)}</div>
+                    <div class="cell-main">${esc(a.email || a.label)}</div>
                     <div class="cell-sub">${esc(a.planType || 'ChatGPT')}${a.showActiveUsers && a.dispatchMode === 'share' ? ` · ${a.activeUsers} 人使用` : ''}</div>
                   </div>
                   <div class="cell-badges">
@@ -411,7 +411,7 @@ function render() {
                     <span>${esc(g.deviceName)}</span>
                   </div>
                 </td>
-                <td><div class="cell-main">${esc(g.accountLabel)}</div><div class="cell-sub">${esc(g.accountEmail)}</div></td>
+                <td><div class="cell-main">${esc(g.accountEmail || g.accountLabel)}</div></td>
                 <td>
                   <span class="badge ${grantStatusMeta(g.status).cls}">${esc(grantStatusMeta(g.status).label)}</span>
                 </td>
@@ -458,7 +458,7 @@ function render() {
                   <td><div class="cell-main">${esc(d.name)}</div><div class="cell-sub">${esc(d.os || '?')}/${esc(d.arch || '?')}</div></td>
                   <td><span class="dot ${dotCls}"></span> ${d.status === 'revoked' ? '已吊销' : d.online ? '在线' : `离线 (${fmtRelative(d.lastSeenAt)})`}</td>
                   <td>${envStr ? esc(envStr) : '<span class="muted">—</span>'}</td>
-                  <td>${activeG ? `${esc(activeG.accountLabel)}${standbyCount > 0 ? ` · +${standbyCount}` : ''}` : standbyCount > 0 ? `<span class="muted">待命 ${standbyCount}</span>` : '<span class="muted">—</span>'}</td>
+                  <td>${activeG ? `${esc(activeG.accountEmail || activeG.accountLabel)}${standbyCount > 0 ? ` · +${standbyCount}` : ''}` : standbyCount > 0 ? `<span class="muted">待命 ${standbyCount}</span>` : '<span class="muted">—</span>'}</td>
                   <td>
                     <div class="row-actions">
                       ${d.status === 'active'
@@ -558,9 +558,9 @@ function renderMyAccount(snap) {
     <div class="panel__head"><h2 class="panel__title">我的账号</h2>${swapBtn}</div>
     <div class="account-hero">
       <div class="account-hero__id">
-        <span class="account-hero__avatar" aria-hidden="true">${esc(([...(a.label || '').trim()][0] || '?').toUpperCase())}</span>
+        <span class="account-hero__avatar" aria-hidden="true">${esc(([...(a.email || a.label || '').trim()][0] || '?').toUpperCase())}</span>
         <div class="account-hero__text">
-          <div class="account-hero__name">${esc(a.label)}</div>
+          <div class="account-hero__name">${esc(a.email || a.label)}</div>
           <div class="cell-sub">${esc(a.planType || 'ChatGPT')}${a.showActiveUsers && a.dispatchMode === 'share' ? ` · ${a.activeUsers} 人使用` : ''}</div>
           ${hm ? `<div class="cell-badges account-hero__badges"><span class="badge ${hm.cls}">${esc(hm.label)}</span></div>` : ''}
         </div>
@@ -666,7 +666,7 @@ function openGrantModal(preselectAccountId = '') {
                 ? '<option value="">请重新选择</option>' : ''}
               ${eligible.length === 0
                 ? '<option value="">无可用账号</option>'
-                : eligible.map((a) => `<option value="${esc(a.id)}" ${a.id === selected?.id ? 'selected' : ''}>${esc(a.label)}${a.dispatchMode === 'share' && a.showActiveUsers ? ` (${a.activeUsers} 人使用)` : ''}</option>`).join('')}
+                : eligible.map((a) => `<option value="${esc(a.id)}" ${a.id === selected?.id ? 'selected' : ''}>${esc(a.email || a.label)}${a.dispatchMode === 'share' && a.showActiveUsers ? ` (${a.activeUsers} 人使用)` : ''}</option>`).join('')}
             </select>
           </div>
           <div class="field">

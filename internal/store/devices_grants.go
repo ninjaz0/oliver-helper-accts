@@ -1322,6 +1322,7 @@ func (s *Store) ListOpenGrantsForDevice(deviceID string) ([]DeviceGrantView, err
 				continue
 			}
 		}
+		v.Label = TenantAccountName(v.Email) // devices never see the admin label
 		v.ATExpiresAt = FormatTime(atExp)
 		v.StartsAt = FormatTime(startsAt)
 		v.EndsAt = FormatTime(endsAt)

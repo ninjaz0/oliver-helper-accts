@@ -183,7 +183,7 @@ func TestTenantModesSnapshotScopeAndValidation(t *testing.T) {
 		t.Fatalf("single tenant scope: %+v", snap.Accounts)
 	}
 	ts := snap.Tenants[0]
-	if ts.AccessMode != AccessSingle || ts.SingleAccountLabel != "single" || len(ts.SwapAutoTriggers) != 1 {
+	if ts.AccessMode != AccessSingle || ts.SingleAccountLabel != TenantAccountName("") || len(ts.SwapAutoTriggers) != 1 {
 		t.Fatalf("tenant mode snapshot: %+v", ts.TenantModeSnapshot)
 	}
 	ids, _ := st.ListTenantVisibleAccountIDs(ten)
@@ -292,5 +292,55 @@ func TestSwapRequestLifecycle(t *testing.T) {
 	snap := mustSnap(t, st, "platform", "")
 	if len(snap.SwapRequests) != 1 || snap.SwapRequests[0].Status != SwapRejected || snap.SwapRequests[0].OldAccountLabel != "a" {
 		t.Fatalf("snapshot swaps: %+v", snap.SwapRequests)
+	}
+}
+
+func TestTenantViewsShowEmailNotAdminLabel(t *testing.T) {
+	st := openTestStore(t)
+	const note, email = "admin note ----secret", "user@example.com"
+	acc, _, _, err := st.UpsertAccount(AccountUpsertInput{
+		Label: note, Email: email, ChatGPTAccountID: "cg-n", ChatGPTUserID: "u-n", PlanType: "plus",
+		Bundle: vault.TokenBundle{AccessToken: "at-n", RefreshToken: "rt-n", ChatGPTAccountID: "cg-n"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ten, err := st.CreateTenant(TenantInput{Name: "N", Username: "nu", Password: "password-123", MaxDevices: 2, MaxSharedGrants: 2,
+		Mode: &TenantModeConfig{AccessMode: AccessSingle, SingleAccountID: acc}}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateSwapRequest(SwapRequest{TenantID: ten, OldAccountID: acc, TriggerSource: SwapSourcePortal}); err != nil {
+		t.Fatal(err)
+	}
+	dev := registerTestDevice(t, st, ten)
+	if _, _, err := st.CreateShareGrant(acc, dev.ID, "", 60, "platform"); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := mustSnap(t, st, "tenant", ten)
+	if len(snap.Accounts) != 1 || snap.Accounts[0].Label != email || snap.Accounts[0].Email != email {
+		t.Fatalf("tenant account: %+v", snap.Accounts)
+	}
+	if got := snap.Tenants[0].SingleAccountLabel; got != email {
+		t.Fatalf("tenant single account label: %q", got)
+	}
+	if len(snap.Grants) != 1 || snap.Grants[0].AccountLabel != email {
+		t.Fatalf("tenant grants: %+v", snap.Grants)
+	}
+	if len(snap.SwapRequests) != 1 || snap.SwapRequests[0].OldAccountLabel != email {
+		t.Fatalf("tenant swap history: %+v", snap.SwapRequests)
+	}
+	grants, err := st.ListOpenGrantsForDevice(dev.ID)
+	if err != nil || len(grants) != 1 || grants[0].Label != email {
+		t.Fatalf("device grants: %+v err=%v", grants, err)
+	}
+
+	admin := mustSnap(t, st, "platform", "")
+	if a := mustFindAccount(t, admin, acc); a.Label != note || a.Email != email {
+		t.Fatalf("platform view must keep the admin label: %+v", a)
+	}
+	if admin.SwapRequests[0].OldAccountLabel != note {
+		t.Fatalf("platform swap history: %+v", admin.SwapRequests)
 	}
 }

@@ -289,7 +289,7 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		resp["grant"] = map[string]any{
 			"id":               g.ID,
 			"accountId":        g.AccountID,
-			"label":            acc.Label,
+			"label":            store.TenantAccountName(acc.Email),
 			"email":            acc.Email,
 			"chatgptAccountId": acc.ChatGPTAccountID,
 			"chatgptUserId":    acc.ChatGPTUserID,
