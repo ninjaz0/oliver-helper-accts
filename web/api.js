@@ -70,6 +70,7 @@ async function request(method, path, body, { signal, timeoutMs = 30000 } = {}) {
 }
 
 export const api = {
+  errorLogs: (path, method = 'GET', body) => request(method, `/api/${path}`, body),
   // Auth
   login: (key, opts) => request('POST', '/api/auth/login', { key }, opts),
   loginCredentials: (username, password, opts) => request('POST', '/api/auth/login', { username, password }, opts),

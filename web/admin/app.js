@@ -58,6 +58,7 @@ function setModalLocked(locked) {
 function openModal(title, bodyHTML, footHTML = '', { locked = false } = {}) {
   stopDeviceFlowPoll();
   setModalLocked(locked);
+  modal.classList.remove('error-detail');
   modalTitle.textContent = title;
   modalBody.innerHTML = bodyHTML;
   modalBody.scrollTop = 0;
@@ -371,13 +372,14 @@ function renderAll() {
   for (const btn of document.querySelectorAll('[data-platform-only="true"]')) {
     btn.hidden = !isPlatform;
   }
-  if (!isPlatform && (state.tab === 'accounts' || state.tab === 'tenants' || state.tab === 'swaps')) {
+  if (!isPlatform && (state.tab === 'accounts' || state.tab === 'tenants' || state.tab === 'swaps' || state.tab === 'errors')) {
     state.tab = 'overview';
   }
   if (!isPlatform && state.auditSubTab === 'token') {
     state.auditSubTab = 'audit';
   }
 
+  if (isPlatform) refreshErrorSummary();
   // Nav badges
   for (const btn of document.querySelectorAll('#sidebar-nav .nav__item')) {
     btn.classList.toggle('is-active', btn.dataset.tab === state.tab);
@@ -401,6 +403,7 @@ function renderAll() {
     devices: ['设备', ''],
     grants: ['授权', '发放授权'],
     swaps: ['换号审批', ''],
+    errors: ['报错', ''],
     audit: ['日志', isPlatform ? '接入账号' : '发放授权'],
   };
   const [title, ctaLabel] = metaMap[state.tab] || metaMap.overview;
@@ -429,6 +432,9 @@ function renderAll() {
       break;
     case 'swaps':
       ws.innerHTML = renderSwapRequests(snap);
+      break;
+    case 'errors':
+      renderErrors();
       break;
     case 'audit':
       renderAudit(snap);
@@ -2220,4 +2226,153 @@ $('#workspace').addEventListener('click', async (e) => {
   }
 });
 
+
+// --- Platform error inbox ---
+const reportNames = { manual: '反馈', crash: '崩溃', error: '错误' };
+const reportStates = { new: '新', triaged: '处理中', resolved: '已解决', ignored: '已忽略' };
+const serverState = r => r.resolvedAt ? '已处理' : r.reopened ? '复发' : '未处理';
+function options(labels, selected) {
+  return Object.entries(labels).map(([v, label]) => `<option value="${v}" ${v === selected ? 'selected' : ''}>${label}</option>`).join('');
+}
+async function refreshErrorSummary() {
+  try {
+    const { newReports, openServerErrors } = await api.errorLogs('error-logs/summary');
+    if (state.snap?.role !== 'platform') return;
+    const badge = $('#nav-error-count');
+    badge.textContent = newReports + openServerErrors;
+    badge.hidden = !(newReports + openServerErrors);
+    if ($('#report-count')) {
+      $('#report-count').textContent = newReports;
+      $('#server-count').textContent = openServerErrors;
+    }
+  } catch (err) {
+    if (state.tab === 'errors') toast(err.message, 'error');
+  }
+}
+
+function errorTime(t) {
+  const iso = new Date(t * 1000).toISOString();
+  return `<span class="num muted" title="${fmtDateTime(iso)}">${fmtRelative(iso)}</span>`;
+}
+function renderErrors() {
+  if ($('#error-list')) { $('#error-list').refresh(); return; }
+  $('#workspace').innerHTML = `<div class="panel"><div class="panel__head"><div class="toolbar">
+    <div class="segmented" id="error-tabs">
+      <button class="segmented__item is-active">客户端上报 (<span id="report-count">…</span>)</button>
+      <button class="segmented__item">服务端错误 (<span id="server-count">…</span>)</button>
+    </div>
+    <input type="search" class="input input--search" id="error-search" placeholder="搜索报错…">
+    <select class="input" aria-label="状态" id="error-filter"></select>
+    <select class="input" aria-label="类型" id="error-kind">${options({'':'全部类型', ...reportNames})}</select>
+    </div></div><div id="error-list"></div></div>`;
+  const slot = $('#error-list'), search = $('#error-search'), filter = $('#error-filter'), kind = $('#error-kind');
+  const tabs = [...$('#error-tabs').children];
+  let client = true, sequence = 0, timer, rows = [];
+  function selectTab(i) {
+    tabs.forEach((b, j) => b.classList.toggle('is-active', i === j));
+    client = i === 0;
+    filter.innerHTML = options(client ? { '':'全部状态', ...reportStates } : { all:'全部状态', open:'未处理', resolved:'已处理' });
+    kind.hidden = !client;
+    rows = [];
+    load();
+  }
+  async function load(more = false) {
+    const seq = ++sequence;
+    const query = new URLSearchParams({ q:search.value.trim(), limit:100 });
+    if (client) {
+      query.set('status', filter.value);
+      query.set('kind', kind.value);
+      if (more) query.set('before', rows.at(-1).createdAt + ',' + rows.at(-1).id);
+    } else query.set('state', filter.value);
+    const path = client ? 'client-reports' : 'server-errors';
+    try {
+      const page = await api.errorLogs(path + '?' + query);
+      if (seq !== sequence || !slot.isConnected) return;
+      rows = more ? rows.concat(page) : page;
+      const columns = client ? ['编号','类型','标题','租户 / 设备','版本 / 系统','状态','时间'] : ['级别','组件','消息','次数','首次出现','最近出现','状态'];
+      slot.innerHTML = rows.length ? `<div class="table-wrap"><table><thead><tr>${columns.map(c => `<th>${c}</th>`).join('')}</tr></thead><tbody>${rows.map(r => {
+        const id = r.id || r.fingerprint;
+        const title = r.title || r.description || r.message || '无标题';
+        const type = client ? reportNames[r.kind] : r.level === 'panic' ? '崩溃' : '错误';
+        const color = client ? {manual:'brand',error:'warn',crash:'danger'}[r.kind] : r.level === 'panic' ? 'danger' : 'warn';
+        const badge = `<span class="badge badge--${color}">${type}</span>`;
+        return `<tr tabindex="0" data-error="${esc(id)}">
+          ${client ? `<td class="mono">${esc(id)}</td><td>${badge}</td>` : `<td>${badge}</td><td>${esc(r.component)}</td>`}
+          <td><div class="cell-main error-title" title="${esc(title)}">${esc(title)}</div>${client && r.count > 1 ? ' ×' + r.count : ''}</td>
+          ${client ? `<td>${r.verified ? esc(r.tenantId + ' / ' + r.deviceId) : '<span class="badge badge--neutral">未验证</span>'}</td>
+            <td>${esc(r.appVersion)} / ${esc(r.os)}</td><td>${reportStates[r.status]}</td><td>${errorTime(r.createdAt)}</td>` :
+          `<td>${r.count}</td><td>${errorTime(r.firstSeen)}</td><td>${errorTime(r.lastSeen)}</td><td>${serverState(r)}</td>`}</tr>`;
+      }).join('')}</tbody></table></div>` : '<div class="empty"><div class="empty__title">暂无记录</div></div>';
+      if (client && page.length === 100) {
+        const moreBtn = document.createElement('button');
+        moreBtn.className = 'btn';
+        moreBtn.textContent = '加载更多';
+        moreBtn.onclick = () => load(true);
+        slot.append(moreBtn);
+      }
+      slot.onclick = e => {
+        const id = e.target.closest('[data-error]')?.dataset.error;
+        if (id) openError(path + '/' + encodeURIComponent(id), client, slot);
+      };
+      slot.onkeydown = e => { if (e.key === 'Enter' && e.target.dataset.error) e.target.click(); };
+    } catch (err) { if (slot.isConnected) toast(err.message, 'error'); }
+  }
+  slot.refresh = () => { if (rows.length <= 100) load(); };
+  tabs.forEach((b,i) => { b.onclick = () => selectTab(i); });
+  search.oninput = () => { clearTimeout(timer); timer = setTimeout(() => load(), 250); };
+  filter.onchange = kind.onchange = () => load();
+  selectTab(0);
+}
+
+async function openError(path, client, slot) {
+  try {
+    const r = await api.errorLogs(path);
+    if (!slot.isConnected || modal.open) return;
+    const p = r.payload || {}, d = p.diagnostics || {};
+    const block = (title, value, id, filter = '') => value ? `<details><summary>${title}</summary>
+      ${filter} <button class="btn" data-copy="${id}">复制</button><pre id="${id}" class="mono">${esc(value)}</pre></details>` : '';
+    const stack = block('崩溃栈', p.crash?.stack || r.stack, 'error-stack');
+    const logs = block('客户端日志', p.logs, 'error-logs', `<select id="log-level" aria-label="日志级别">${options({'':'全部级别', ERROR:'错误', WARN:'警告', INFO:'信息'})}</select>`);
+    const json = value => value && JSON.stringify(value, null, 2);
+    const details = client ? `<div class="toolbar">${reportNames[r.kind]} · ${errorTime(r.createdAt)}
+      <select class="input" aria-label="处理状态" id="report-status">${options(reportStates,r.status)}</select></div>
+      <strong>${esc(r.title)}</strong><pre>${esc(r.description || '未填写描述')}</pre>
+      <div>联系方式　${esc(r.contact || '未填写')}</div>
+      <div>环境　${esc([r.appVersion,r.os,r.arch,r.tenantId || '未验证',r.deviceId,d.connection,d.lifecycle?.intent,d.authMode].filter(Boolean).join(' / '))}</div>
+      ${stack}${logs}${block('界面错误',json(p.uiErrors),'error-ui')}${block('诊断信息',json(d),'error-data')}
+      <label class="field">管理员备注<textarea class="input" maxlength="4000" id="report-note">${esc(r.adminNote)}</textarea></label>` :
+      `<div>${serverState(r)} · 共 ${r.count} 次 · ${errorTime(r.lastSeen)}</div><pre>${esc(r.message)}</pre>${stack}${block('最近上下文', r.context, 'error-context')}`;
+    openModal(client ? r.id : '服务端错误 · ' + r.component, `<div class="form-stack">${details}</div>`,
+      `<button class="btn btn--danger" id="error-delete">删除</button>
+       ${client ? `<a class="btn" href="/api/${path}/download" download>下载 JSON</a>` : ''}
+       ${client || !r.resolvedAt ? `<button class="btn btn--primary" id="error-save">${client ? '保存' : '标记已处理'}</button>` : ''}`);
+    modal.classList.add('error-detail');
+    for (const b of modal.querySelectorAll('[data-copy]')) {
+      b.onclick = async () => toast(await copyText($('#' + b.dataset.copy).textContent) ? '已复制' : '复制失败');
+    }
+    if (logs) $('#log-level').onchange = e => {
+      $('#error-logs').textContent = p.logs.split('\n').filter(l => !e.target.value || l.includes(' ' + e.target.value + ' ')).join('\n');
+    };
+    $('#error-delete').onclick = () => openConfirmDialog({ title:'删除记录', message:'删除后无法恢复，确定继续吗？', confirmLabel:'删除',
+      onConfirm: async () => { await api.errorLogs(path,'DELETE'); renderErrorsAfterAction(); } });
+    const save = $('#error-save');
+    if (save) save.onclick = async () => {
+      setBusy(save, true, '保存中…');
+      try {
+        if (client) await api.errorLogs(path, 'PATCH', { status:$('#report-status').value, adminNote:$('#report-note').value });
+        else await api.errorLogs(path + '/resolve','POST',{});
+        if (save.isConnected) closeModal();
+        renderErrorsAfterAction();
+      } catch (err) { toast(err.message, 'error'); }
+      finally { setBusy(save, false); }
+    };
+    function renderErrorsAfterAction() {
+      if (!slot.isConnected) return;
+      slot.parentElement.remove();
+      renderErrors();
+      if (!client) $('#error-tabs').children[1].click();
+      refreshErrorSummary();
+    }
+  } catch (err) { toast(err.message, 'error'); }
+}
 boot();

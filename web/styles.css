@@ -1366,3 +1366,26 @@ dialog.modal::backdrop {
 #nav-swap-count {
   background: var(--brand);
 }
+
+/* Error inbox */
+dialog.modal.error-detail {
+  margin: 0 0 0 auto;
+  width: min(680px, 100vw);
+  height: 100dvh;
+  max-height: 100dvh;
+  border-radius: var(--radius-lg) 0 0 var(--radius-lg);
+}
+.error-detail pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 36dvh;
+  overflow: auto;
+  padding: 12px;
+  background: var(--surface-subtle);
+  border-radius: 8px;
+}
+.error-detail summary, #error-list tr[data-error] { cursor: pointer; }
+.error-detail summary { font-weight: 600; margin-bottom: 8px; }
+#error-list .error-title { max-width: 25vw; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#error-list .btn { margin: 12px; }
+#error-list td .btn { margin: 0; }
