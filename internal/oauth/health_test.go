@@ -250,3 +250,55 @@ func TestProbeCodexResponsesAndUsagePlan(t *testing.T) {
 		t.Fatalf("usage result: %+v %v", res, err)
 	}
 }
+
+func TestProbeCodexResponsesAutoDiscoversModelOn400(t *testing.T) {
+	var modelsCalls, respCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/backend-api/codex/models":
+			modelsCalls++
+			fmt.Fprint(w, `{"models":[
+				{"slug":"hidden-model","visibility":"hide","supported_in_api":true},
+				{"slug":"gpt-7.0-next","visibility":"list","supported_in_api":true}
+			]}`)
+		case "/backend-api/codex/responses":
+			respCalls++
+			var payload map[string]any
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &payload)
+			if payload["model"] == DefaultProbeModel {
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, `{"detail":"The model is not supported when using Codex with a ChatGPT account.","error":{"code":"model_not_found"}}`)
+				return
+			}
+			if payload["model"] != "gpt-7.0-next" {
+				t.Errorf("expected discovered model gpt-7.0-next, got %v", payload["model"])
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"type\":\"response.created\"}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n")
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient()
+	defer c.CloseIdleConnections()
+	c.ChatGPTBaseURL = srv.URL
+
+	if err := c.ProbeCodexResponses(t.Context(), "at-probe", "cg-1", ""); err != nil {
+		t.Fatalf("auto-discovered model probe should succeed: %v", err)
+	}
+	if modelsCalls != 1 || respCalls != 2 {
+		t.Fatalf("expected 1 models call and 2 responses calls, got models=%d resp=%d", modelsCalls, respCalls)
+	}
+	// Second probe should reuse the cached discovered model directly.
+	if err := c.ProbeCodexResponses(t.Context(), "at-probe", "cg-1", ""); err != nil {
+		t.Fatalf("cached model probe should succeed: %v", err)
+	}
+	if modelsCalls != 1 || respCalls != 3 {
+		t.Fatalf("expected cached model reuse (models=1, resp=3), got models=%d resp=%d", modelsCalls, respCalls)
+	}
+}

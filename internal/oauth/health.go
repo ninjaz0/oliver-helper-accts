@@ -31,8 +31,12 @@ const (
 	ProbeL2Usage     = "l2_usage"
 	ProbeL3Responses = "l3_responses"
 
-	// DefaultProbeModel is the cheapest Codex model used for L3 deep probes.
-	DefaultProbeModel = "gpt-5.1-codex-mini"
+	// DefaultProbeModel is the default Codex model used for L3 deep probes.
+	// If upstream retires it with 400 model_not_found, ProbeCodexResponses
+	// automatically discovers a current model via /backend-api/codex/models.
+	DefaultProbeModel = "gpt-6.3-astra"
+
+	probeModelCacheTTL = 6 * time.Hour
 )
 
 // UpstreamError keeps the HTTP status, headers and a bounded copy of the body
@@ -475,18 +479,148 @@ type streamError struct{ c Classification }
 
 func (e *streamError) Error() string { return "深度探测失败: " + e.c.Code }
 
+func (c *Client) currentProbeModel() string {
+	c.probeModelMu.Lock()
+	defer c.probeModelMu.Unlock()
+	if c.probeModel != "" && c.now().Sub(c.probeModelAt) < probeModelCacheTTL {
+		return c.probeModel
+	}
+	return DefaultProbeModel
+}
+
+func (c *Client) rememberProbeModel(slug string) {
+	slug = strings.TrimSpace(slug)
+	if slug == "" {
+		return
+	}
+	c.probeModelMu.Lock()
+	c.probeModel = slug
+	c.probeModelAt = c.now()
+	c.probeModelMu.Unlock()
+}
+
+func (c *Client) clientVersion() string {
+	ua := strings.TrimSpace(c.UserAgent)
+	if ua == "" {
+		ua = DefaultUserAgent
+	}
+	if i := strings.IndexByte(ua, '/'); i >= 0 {
+		rest := ua[i+1:]
+		if j := strings.IndexAny(rest, " \t("); j > 0 {
+			rest = rest[:j]
+		}
+		if rest = strings.TrimSpace(rest); rest != "" {
+			return rest
+		}
+	}
+	return "0.166.0"
+}
+
+func isUnsupportedModelError(err error) bool {
+	var ue *UpstreamError
+	if !errors.As(err, &ue) || ue.Status != http.StatusBadRequest {
+		return false
+	}
+	body := parseJSONBody(ue.Body)
+	for _, code := range structuredCodes(body) {
+		if code == "model_not_found" || code == "unsupported_model" || code == "invalid_model" {
+			return true
+		}
+	}
+	lower := strings.ToLower(string(ue.Body))
+	return strings.Contains(lower, "model_not_found") ||
+		(strings.Contains(lower, "model") && strings.Contains(lower, "not supported"))
+}
+
+// discoverProbeModel fetches /backend-api/codex/models and picks the first
+// listed API-supported model (excluding rejected) according to upstream priority.
+func (c *Client) discoverProbeModel(ctx context.Context, accessToken, chatgptAccountID, proxyURL, rejected string) (string, error) {
+	hc, err := c.httpClient(proxyURL, 20*time.Second)
+	if err != nil {
+		return "", err
+	}
+	endpoint := c.chatgptBase() + "/backend-api/codex/models?client_version=" + c.clientVersion()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", err
+	}
+	c.applyHeaders(req.Header)
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	if id := strings.TrimSpace(chatgptAccountID); id != "" {
+		req.Header.Set("chatgpt-account-id", id)
+	}
+	res, err := hc.Do(req)
+	if err != nil {
+		return "", requestError("查询可用模型失败", err)
+	}
+	defer res.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 4<<20))
+	if err != nil {
+		return "", requestError("读取模型列表失败", err)
+	}
+	if res.StatusCode != http.StatusOK {
+		return "", responseError("查询可用模型失败", res, raw[:min(len(raw), 64<<10)])
+	}
+	var parsed struct {
+		Models []struct {
+			Slug           string `json:"slug"`
+			Visibility     string `json:"visibility"`
+			SupportedInAPI bool   `json:"supported_in_api"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", errors.New("解析模型列表失败")
+	}
+	fallback := ""
+	for _, m := range parsed.Models {
+		slug := strings.TrimSpace(m.Slug)
+		if slug == "" || slug == rejected {
+			continue
+		}
+		if m.Visibility == "list" && m.SupportedInAPI {
+			return slug, nil
+		}
+		if fallback == "" && m.SupportedInAPI {
+			fallback = slug
+		}
+	}
+	if fallback != "" {
+		return fallback, nil
+	}
+	return "", errors.New("未找到可用的深度探测模型")
+}
+
 // ProbeCodexResponses sends the smallest possible streaming request to
-// /backend-api/codex/responses and closes the body after the first event.
+// /backend-api/codex/responses and closes the body after the first output event.
+// If upstream rejects the configured model with HTTP 400 model_not_found, it
+// discovers a live model from /backend-api/codex/models, caches it, and retries once.
 func (c *Client) ProbeCodexResponses(ctx context.Context, accessToken, chatgptAccountID, proxyURL string) error {
 	if strings.TrimSpace(accessToken) == "" {
 		return errors.New("缺少 access_token")
 	}
+	model := c.currentProbeModel()
+	err := c.probeCodexResponsesOnce(ctx, accessToken, chatgptAccountID, proxyURL, model)
+	if err == nil || !isUnsupportedModelError(err) {
+		return err
+	}
+	discovered, derr := c.discoverProbeModel(ctx, accessToken, chatgptAccountID, proxyURL, model)
+	if derr != nil || discovered == "" || discovered == model {
+		return err
+	}
+	if rerr := c.probeCodexResponsesOnce(ctx, accessToken, chatgptAccountID, proxyURL, discovered); rerr != nil {
+		return rerr
+	}
+	c.rememberProbeModel(discovered)
+	return nil
+}
+
+func (c *Client) probeCodexResponsesOnce(ctx context.Context, accessToken, chatgptAccountID, proxyURL, model string) error {
 	hc, err := c.httpClient(proxyURL, 30*time.Second)
 	if err != nil {
 		return err
 	}
 	payload, _ := json.Marshal(map[string]any{
-		"model":        DefaultProbeModel,
+		"model":        model,
 		"instructions": "Reply OK",
 		"input": []map[string]any{{
 			"role":    "user",

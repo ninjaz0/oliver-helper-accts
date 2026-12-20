@@ -53,6 +53,10 @@ type Client struct {
 
 	transportMu sync.Mutex
 	transports  map[string]*http.Transport
+
+	probeModelMu sync.Mutex
+	probeModel   string
+	probeModelAt time.Time
 }
 
 // NewClient constructs a Client using production Codex OAuth endpoints.
