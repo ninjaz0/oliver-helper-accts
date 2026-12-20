@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,13 @@ func TestAdminKeyPermissions(t *testing.T) {
 	key, err := loadOrCreateAdminKey(dir)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// The server currently requires POSIX permissions, even on Windows.
+	if runtime.GOOS == "windows" {
+		if _, err := loadOrCreateAdminKey(dir); err == nil || !strings.Contains(err.Error(), "0600") {
+			t.Fatalf("expected POSIX permission rejection: %v", err)
+		}
+		return
 	}
 	if same, err := loadOrCreateAdminKey(dir); err != nil || same != key {
 		t.Fatal("admin key was not preserved")
@@ -76,6 +84,10 @@ func TestServerStartupFailures(t *testing.T) {
 		if !errors.As(err, &exit) || exit.ExitCode() != 1 || !strings.Contains(string(out), want) {
 			t.Fatalf("expected exit 1 with %q, got %v %s", want, err, out)
 		}
+	}
+	if runtime.GOOS == "windows" {
+		fail("0700")
+		return
 	}
 	fail("listen tcp")
 	keyPath := filepath.Join(dir, "master.key")

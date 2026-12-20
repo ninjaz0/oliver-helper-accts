@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -78,7 +77,7 @@ func findRunningMacDesktopApps() []DesktopApp {
 	var order []string
 	for _, procName := range []string{"ChatGPT", "Codex"} {
 		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		out, err := exec.CommandContext(ctx, "pgrep", "-x", procName).Output()
+		out, err := newHiddenCommand(ctx, "pgrep", "-x", procName).Output()
 		cancel()
 		if err != nil {
 			continue
@@ -110,7 +109,7 @@ func findRunningMacDesktopApps() []DesktopApp {
 
 func resolveAppBundlePathForPID(pid int) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	out, err := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "comm=").Output()
+	out, err := newHiddenCommand(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "comm=").Output()
 	cancel()
 	if err != nil {
 		return ""
@@ -205,7 +204,7 @@ func (c *MacDesktopController) Relaunch(apps []DesktopApp) error {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := exec.CommandContext(ctx, "open", app.Path).Run()
+		err := newHiddenCommand(ctx, "open", app.Path).Run()
 		cancel()
 		if err != nil {
 			errs = append(errs, fmt.Errorf("拉起 %s 失败: %w", app.Name, err))

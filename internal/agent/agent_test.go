@@ -68,9 +68,10 @@ func TestCodexWriterStashConfigAndRestore(t *testing.T) {
 	}
 
 	// Verify auth.json content & 0600 mode
-	info, err := os.Stat(filepath.Join(codexHome, "auth.json"))
-	if err != nil || info.Mode().Perm() != 0600 {
-		t.Fatalf("expected 0600 auth.json, got err=%v mode=%o", err, info.Mode().Perm())
+	authPath := filepath.Join(codexHome, "auth.json")
+	info, err := os.Stat(authPath)
+	if err != nil || !agent.PrivateFileForTest(authPath, info) {
+		t.Fatalf("expected private auth.json, got err=%v info=%v", err, info)
 	}
 	live, _, err := w.ReadPrimaryAuth()
 	if err != nil {
@@ -615,7 +616,7 @@ func TestLeaseOfflineRestartAndReconciliation(t *testing.T) {
 			writeAuth(t, g.home, "cg", "user", "offline-rt")
 			eventually(t, func() bool { return g.d.CurrentState().Generation == 8 })
 			g.run.stop(t)
-			if info, err := os.Stat(g.pending); err != nil || info.Mode().Perm() != 0600 {
+			if info, err := os.Stat(g.pending); err != nil || !agent.PrivateFileForTest(g.pending, info) {
 				t.Fatalf("private queue missing or permissions wrong: %v", err)
 			}
 			var p hub.AgentMessage
@@ -1045,6 +1046,10 @@ func TestRenewIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Windows resolves the file ID lazily. Pin it before the path changes.
+	if !os.SameFile(before, before) {
+		t.Fatal("could not read file identity")
+	}
 	var calls atomic.Int32
 	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/agent/v1/cert/renew" || len(r.TLS.PeerCertificates) != 1 ||
@@ -1089,7 +1094,7 @@ func TestRenewIdentity(t *testing.T) {
 	if err != nil || fp != got || got == oldFP || calls.Load() != 2 {
 		t.Fatalf("wrong renewed fingerprint or request count: %v", err)
 	}
-	if after, err := os.Stat(path); err != nil || after.Mode().Perm() != 0600 || os.SameFile(before, after) {
+	if after, err := os.Stat(path); err != nil || !agent.PrivateFileForTest(path, after) || os.SameFile(before, after) {
 		t.Fatal("identity was not atomically replaced with private permissions")
 	}
 }

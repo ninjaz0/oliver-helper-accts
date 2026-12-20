@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+	"github.com/ninjaz0/oliver-helper-accts/web"
 )
 
 func noRedirectClient() *http.Client {
@@ -42,6 +43,15 @@ func TestWebRoutesPortalAtRootAdminUnderAdmin(t *testing.T) {
 		if res.StatusCode != http.StatusFound || res.Header.Get("Location") != want {
 			t.Fatalf("GET %s: want 302 -> %s, got %d -> %q", p, want, res.StatusCode, res.Header.Get("Location"))
 		}
+	}
+
+	_, styles := get("/styles.css")
+	if !strings.HasPrefix(styles, "@import url('./tokens.css');") {
+		t.Fatal("shared stylesheet must import the desktop tokens first")
+	}
+	res, tokens := get("/tokens.css")
+	if res.StatusCode != http.StatusOK || !strings.HasPrefix(res.Header.Get("Content-Type"), "text/css") || tokens != string(web.TokensCSS) || !strings.Contains(tokens, ":root {") {
+		t.Fatalf("GET /tokens.css: status=%d type=%q, expected shared desktop CSS", res.StatusCode, res.Header.Get("Content-Type"))
 	}
 
 	pages := map[string]string{"/": "portal.js", "/admin/": "app.js"}
