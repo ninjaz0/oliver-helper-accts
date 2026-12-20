@@ -53,45 +53,50 @@ func renderIcon(size: Int) -> Data? {
     let radius = rect.width * 0.225
     let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
 
-    // Rich violet gradient matching assets/icon.svg (#7c3aed -> #5b21b6)
+    // Refined obsidian graphite gradient matching web/favicon.svg (#1e2028 -> #111318)
     cg.saveGState()
     cg.addPath(path)
     cg.clip()
     let colors = [
-        NSColor(srgbRed: 0.545, green: 0.310, blue: 0.969, alpha: 1.0).cgColor,
-        NSColor(srgbRed: 0.420, green: 0.165, blue: 0.855, alpha: 1.0).cgColor
+        NSColor(srgbRed: 0.145, green: 0.153, blue: 0.188, alpha: 1.0).cgColor,
+        NSColor(srgbRed: 0.075, green: 0.082, blue: 0.102, alpha: 1.0).cgColor
     ] as CFArray
     if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0.0, 1.0]) {
         cg.drawLinearGradient(
             grad,
-            start: CGPoint(x: rect.minX, y: rect.maxY),
-            end: CGPoint(x: rect.maxX, y: rect.minY),
+            start: CGPoint(x: rect.midX, y: rect.maxY),
+            end: CGPoint(x: rect.midX, y: rect.minY),
             options: []
         )
     }
     cg.restoreGState()
 
-    // Subtle top highlight stroke
+    // Subtle top hairline highlight stroke
     cg.saveGState()
     cg.addPath(path)
-    cg.setStrokeColor(NSColor.white.withAlphaComponent(0.18).cgColor)
-    cg.setLineWidth(max(1.0, s * 0.012))
+    cg.setStrokeColor(NSColor.white.withAlphaComponent(0.14).cgColor)
+    cg.setLineWidth(max(1.0, s * 0.014))
     cg.strokePath()
     cg.restoreGState()
 
-    // Centered bold "OH" monogram matching assets/icon.svg
-    let font = NSFont.systemFont(ofSize: rect.width * 0.42, weight: .semibold)
-    let attrs: [NSAttributedString.Key: Any] = [
-        .font: font,
-        .foregroundColor: NSColor.white
-    ]
-    let str = NSAttributedString(string: "OH", attributes: attrs)
-    let textSize = str.size()
-    let drawPoint = CGPoint(
-        x: rect.midX - textSize.width / 2,
-        y: rect.midY - textSize.height / 2 + rect.height * 0.015
-    )
-    str.draw(at: drawPoint)
+    // Geometric brand mark matching web/favicon.svg: white ring + cobalt blue dot
+    let u = rect.width / 64.0
+    let ringCenter = CGPoint(x: rect.minX + 24.0 * u, y: rect.midY)
+    let ringRadius = 10.0 * u
+    cg.saveGState()
+    cg.setStrokeColor(NSColor.white.cgColor)
+    cg.setLineWidth(6.0 * u)
+    cg.addArc(center: ringCenter, radius: ringRadius, startAngle: 0, endAngle: .pi * 2, clockwise: false)
+    cg.strokePath()
+    cg.restoreGState()
+
+    let dotCenter = CGPoint(x: rect.minX + 45.5 * u, y: rect.midY)
+    let dotRadius = 5.5 * u
+    cg.saveGState()
+    cg.setFillColor(NSColor(srgbRed: 0.231, green: 0.510, blue: 0.965, alpha: 1.0).cgColor)
+    cg.addArc(center: dotCenter, radius: dotRadius, startAngle: 0, endAngle: .pi * 2, clockwise: false)
+    cg.fillPath()
+    cg.restoreGState()
 
     NSGraphicsContext.restoreGraphicsState()
     return rep.representation(using: .png, properties: [:])

@@ -438,7 +438,7 @@ private struct PopoverAccountRow: View {
     let isSwitching: Bool
     let action: () -> Void
 
-    @State private var isHovered = false
+    private var isHovered = State(initialValue: false)
     @Environment(\.isEnabled) private var isEnabled
 
     init(item: AccountSwitcherItem, isSwitching: Bool, action: @escaping () -> Void) {
@@ -496,9 +496,9 @@ private struct PopoverAccountRow: View {
         .buttonStyle(.plain)
         .opacity(isEnabled || item.isActive ? 1 : 0.6)
         .onHover { hovering in
-            isHovered = hovering
+            isHovered.wrappedValue = hovering
         }
-        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .animation(.easeOut(duration: 0.12), value: isHovered.wrappedValue)
     }
 
     @ViewBuilder
@@ -519,7 +519,7 @@ private struct PopoverAccountRow: View {
 
     private var rowFill: Color {
         if item.isActive { return Color.accentColor.opacity(0.12) }
-        if isHovered && isEnabled { return Color.primary.opacity(0.06) }
+        if isHovered.wrappedValue && isEnabled { return Color.primary.opacity(0.06) }
         return Color.clear
     }
 }

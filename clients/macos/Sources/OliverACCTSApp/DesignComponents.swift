@@ -182,7 +182,7 @@ struct CardDivider: View {
 struct HoverRow<Content: View>: View {
     let isSelected: Bool
     let content: Content
-    @State private var isHovered = false
+    private var isHovered = State(initialValue: false)
     @Environment(\.isEnabled) private var isEnabled
 
     init(isSelected: Bool = false, @ViewBuilder content: () -> Content) {
@@ -205,14 +205,14 @@ struct HoverRow<Content: View>: View {
             )
             .contentShape(Rectangle())
             .onHover { hovering in
-                isHovered = hovering
+                isHovered.wrappedValue = hovering
             }
-            .animation(.easeOut(duration: 0.12), value: isHovered)
+            .animation(.easeOut(duration: 0.12), value: isHovered.wrappedValue)
     }
 
     private var rowFill: Color {
         if isSelected { return Color.accentColor.opacity(0.10) }
-        if isHovered && isEnabled { return Color.primary.opacity(0.05) }
+        if isHovered.wrappedValue && isEnabled { return Color.primary.opacity(0.05) }
         return Color.clear
     }
 }
@@ -310,7 +310,7 @@ struct SubtleButtonStyle: ButtonStyle {
 
     private struct SubtleButtonBody: View {
         let configuration: ButtonStyleConfiguration
-        @State private var isHovered = false
+        private var isHovered = State(initialValue: false)
         @Environment(\.isEnabled) private var isEnabled
 
         init(configuration: ButtonStyleConfiguration) {
@@ -321,19 +321,19 @@ struct SubtleButtonStyle: ButtonStyle {
             configuration.label
                 .font(.caption)
                 .labelStyle(.titleAndIcon)
-                .foregroundStyle(isHovered && isEnabled ? Color.primary : Color.secondary)
+                .foregroundStyle(isHovered.wrappedValue && isEnabled ? Color.primary : Color.secondary)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 4)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(isHovered && isEnabled ? Color.primary.opacity(0.07) : Color.clear)
+                        .fill(isHovered.wrappedValue && isEnabled ? Color.primary.opacity(0.07) : Color.clear)
                 )
                 .opacity(isEnabled ? (configuration.isPressed ? 0.6 : 1) : 0.45)
                 .contentShape(Rectangle())
                 .onHover { hovering in
-                    isHovered = hovering
+                    isHovered.wrappedValue = hovering
                 }
-                .animation(.easeOut(duration: 0.12), value: isHovered)
+                .animation(.easeOut(duration: 0.12), value: isHovered.wrappedValue)
         }
     }
 }
