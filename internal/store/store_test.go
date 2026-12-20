@@ -218,7 +218,7 @@ func TestTenantSuspensionAndKeyVersionRaceWithoutTenantExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, kv1, err := st.LookupTenantByCredentials("life", "life-pass-1")
+	_, _, _, kv1, _, err := st.LookupTenantByCredentials("life", "life-pass-1")
 	if err != nil || kv1 != 1 {
 		t.Fatalf("expected kv=1, got %d err=%v", kv1, err)
 	}
@@ -240,10 +240,10 @@ func TestTenantSuspensionAndKeyVersionRaceWithoutTenantExpiry(t *testing.T) {
 	if _, _, _, err := st.LookupSession("sess-before-change"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("password change must revoke existing sessions, got %v", err)
 	}
-	if _, _, _, _, err := st.LookupTenantByCredentials("life", "life-pass-1"); !errors.Is(err, ErrNotFound) {
+	if _, _, _, _, _, err := st.LookupTenantByCredentials("life", "life-pass-1"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("old password must no longer authenticate, got %v", err)
 	}
-	if _, _, _, kv, err := st.LookupTenantByCredentials("life", "life-pass-2"); err != nil || kv != 2 {
+	if _, _, _, kv, _, err := st.LookupTenantByCredentials("life", "life-pass-2"); err != nil || kv != 2 {
 		t.Fatalf("new password must authenticate with kv=2, got kv=%d err=%v", kv, err)
 	}
 
@@ -1528,7 +1528,7 @@ func TestCreateTenantRequiresCredentialsAndDisablesLegacyKey(t *testing.T) {
 	if err := st.UpdateTenant(id1, TenantInput{Name: "KeyA", Username: "", Status: "active", MaxDevices: 10}, "platform"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, _, err := st.LookupTenantByCredentials("key-a", "password-a1"); err != nil {
+	if _, _, _, _, _, err := st.LookupTenantByCredentials("key-a", "password-a1"); err != nil {
 		t.Fatalf("username must survive an empty update, got %v", err)
 	}
 
@@ -1545,7 +1545,7 @@ func TestCreateTenantRequiresCredentialsAndDisablesLegacyKey(t *testing.T) {
 	if err := st.UpdateTenant("ten_legacy", TenantInput{Name: "Legacy", Username: "legacy", Password: "password-l1", Status: "active", MaxDevices: 10}, "platform"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, _, err := st.LookupTenantByCredentials("legacy", "password-l1"); err != nil {
+	if _, _, _, _, _, err := st.LookupTenantByCredentials("legacy", "password-l1"); err != nil {
 		t.Fatalf("legacy tenant should log in after configuring credentials, got %v", err)
 	}
 }

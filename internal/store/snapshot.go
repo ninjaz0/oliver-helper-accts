@@ -8,8 +8,11 @@ import (
 
 // DashboardSnapshot matches the GET /api/state contract in docs/api.md exactly.
 type DashboardSnapshot struct {
-	Role          string            `json:"role"`
+	Role string `json:"role"`
+	// TenantID is the scoped tenant for tenant sessions; for platform sessions
+	// it names the admin's own user account ("" when signed in with admin.key).
 	TenantID      string            `json:"tenantId"`
+	TenantName    string            `json:"tenantName"`
 	ServerTime    string            `json:"serverTime"`
 	AgentEndpoint string            `json:"agentEndpoint"`
 	Summary       SummarySnapshot   `json:"summary"`
@@ -42,6 +45,7 @@ type TenantSnapshot struct {
 	Username        string `json:"username"`
 	HasPassword     bool   `json:"hasPassword"`
 	Status          string `json:"status"`
+	IsAdmin         bool   `json:"isAdmin"`
 	PlanName        string `json:"planName"`
 	MaxDevices      int    `json:"maxDevices"`
 	MaxSharedGrants int    `json:"maxSharedGrants"`
@@ -249,7 +253,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 
 	// Tenants
 	tRows, err := tx.Query(
-		`SELECT t.id, t.name, t.username, (t.password_hash <> ''), t.status, t.plan_name, t.max_devices, t.max_shared_grants, t.max_leases, t.created_at,
+		`SELECT t.id, t.name, t.username, (t.password_hash <> ''), t.status, t.is_admin, t.plan_name, t.max_devices, t.max_shared_grants, t.max_leases, t.created_at,
 		        (SELECT count(*) FROM devices d WHERE d.tenant_id=t.id AND d.status='active'),
 		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND g.kind='share' AND g.status IN ('active','standby','returning')),
 		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND g.kind='lease' AND g.status IN ('active','returning'))
@@ -261,7 +265,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	for tRows.Next() {
 		var ts TenantSnapshot
 		var created int64
-		if err := tRows.Scan(&ts.ID, &ts.Name, &ts.Username, &ts.HasPassword, &ts.Status, &ts.PlanName, &ts.MaxDevices, &ts.MaxSharedGrants, &ts.MaxLeases, &created,
+		if err := tRows.Scan(&ts.ID, &ts.Name, &ts.Username, &ts.HasPassword, &ts.Status, &ts.IsAdmin, &ts.PlanName, &ts.MaxDevices, &ts.MaxSharedGrants, &ts.MaxLeases, &created,
 			&ts.ActiveDevices, &ts.ActiveShared, &ts.ActiveLeases); err != nil {
 			tRows.Close()
 			return snap, err

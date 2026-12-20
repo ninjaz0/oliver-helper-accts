@@ -599,6 +599,17 @@ a:hover {
 .segmented__item.is-active:disabled {
   opacity: 0.72;
 }
+/* Full-width variant with equal segments (e.g. login method switch). */
+.segmented.segmented--fill {
+  display: flex;
+  flex-wrap: nowrap;
+  width: 100%;
+  align-self: stretch;
+}
+.segmented--fill > .segmented__item {
+  flex: 1 1 0;
+  height: 30px;
+}
 
 /* Mode comparison strip */
 .mode-strip {

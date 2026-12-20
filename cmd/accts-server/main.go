@@ -171,6 +171,7 @@ func run() error {
 	keyFile := flag.String("key", "", "Server TLS private key PEM")
 	refreshLead := flag.Duration("refresh-lead", 60*time.Minute, "Proactive AT refresh lead time")
 	leaseTimeout := flag.Duration("lease-offline-timeout", 2*time.Hour, "Mark leased account LEASE_LOST after device offline duration")
+	releasesDir := flag.String("releases-dir", "", "Published desktop client releases (manifest.json + artifacts); default <data>/releases")
 	flag.Parse()
 
 	pubURL := strings.TrimSpace(*agentPublicURL)
@@ -222,10 +223,15 @@ func run() error {
 	if pubURL == "" && *agentListen != "" {
 		pubURL = "https://" + *agentListen
 	}
+	relDir := strings.TrimSpace(*releasesDir)
+	if relDir == "" {
+		relDir = filepath.Join(*dataDir, "releases")
+	}
 	srv := server.New(st, oa, coord, h, server.Config{
 		AdminKey:      adminKey,
 		AgentEndpoint: strings.TrimRight(pubURL, "/"),
 		TrustProxy:    *trustProxy,
+		ReleasesDir:   relDir,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

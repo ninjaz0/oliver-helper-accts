@@ -24,6 +24,9 @@ CREATE TABLE IF NOT EXISTS tenants (
     swap_auto_triggers TEXT NOT NULL DEFAULT 'banned,auth_invalid,downgraded',
     swap_silent_auto INTEGER NOT NULL DEFAULT 0,
     swap_daily_limit INTEGER NOT NULL DEFAULT 3,
+    -- 1 = this user may also sign in to the web Admin Console (platform role).
+    -- Never grants anything to desktop devices.
+    is_admin INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_username ON tenants(username) WHERE username <> '';

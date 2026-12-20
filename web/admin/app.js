@@ -1,4 +1,4 @@
-import { api, createStatePoller, setUnauthorizedHandler } from './api.js';
+import { api, createStatePoller, setUnauthorizedHandler } from '../api.js';
 import {
   esc,
   fmtDateTime,
@@ -24,7 +24,7 @@ import {
   probeLevelLabel,
   swapStatusMeta,
   swapSourceLabel,
-} from './format.js';
+} from '../format.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const toast = createToaster($('#toast-region'));
@@ -109,9 +109,19 @@ function showView(name) {
   $('#view-app').hidden = name !== 'app';
 }
 
+// The console is for platform sessions only; ordinary users belong on the portal.
+function leaveForPortal() {
+  poller.stop();
+  window.location.replace('/');
+}
+
 const poller = createStatePoller({
   canPoll: () => !document.hidden && !modal.open,
   onSnapshot(snap) {
+    if (snap.role !== 'platform') {
+      leaveForPortal();
+      return;
+    }
     if (state.snap.role !== snap.role || state.snap.tenantId !== snap.tenantId) {
       // Another tab changed the shared session. Discard stale forms and filters.
       resetWorkspace();
@@ -176,15 +186,43 @@ async function triggerAutoQuotaRefresh(force = false) {
   }
 }
 
+let loginMode = 'key';
+
+function setLoginMode(mode) {
+  loginMode = mode === 'account' ? 'account' : 'key';
+  for (const btn of document.querySelectorAll('#login-mode [data-login-mode]')) {
+    const active = btn.dataset.loginMode === loginMode;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-selected', String(active));
+  }
+  for (const el of document.querySelectorAll('#login-form [data-login-show]')) {
+    el.hidden = el.dataset.loginShow !== loginMode;
+  }
+  $('#login-error').hidden = true;
+}
+
+function focusLogin() {
+  (loginMode === 'key' ? $('#login-key') : ($('#login-user').value ? $('#login-pass') : $('#login-user'))).focus();
+}
+
+$('#login-mode').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-login-mode]');
+  if (!btn || btn.dataset.loginMode === loginMode) return;
+  setLoginMode(btn.dataset.loginMode);
+  focusLogin();
+});
+
 function returnToLogin() {
   poller.stop();
   resetWorkspace();
   $('#login-error').hidden = true;
-  const key = $('#login-key');
-  key.type = 'password';
-  key.value = '';
+  for (const id of ['#login-key', '#login-pass']) {
+    const inp = $(id);
+    inp.type = 'password';
+    inp.value = '';
+  }
   showView('login');
-  key.focus();
+  focusLogin();
 }
 
 setUnauthorizedHandler(() => {
@@ -197,7 +235,12 @@ async function boot() {
   showView('boot');
   $('#boot-error').hidden = true;
   try {
-    state.snap = await api.state();
+    const snap = await api.state();
+    if (snap.role !== 'platform') {
+      leaveForPortal();
+      return;
+    }
+    state.snap = snap;
     enterApp();
   } catch (err) {
     if (err.status === 401) return;
@@ -208,27 +251,42 @@ async function boot() {
 
 $('#btn-boot-retry').addEventListener('click', boot);
 
-$('#btn-toggle-key').addEventListener('click', () => {
-  const inp = $('#login-key');
-  inp.type = inp.type === 'password' ? 'text' : 'password';
-});
+for (const [btnId, inputId] of [['#btn-toggle-key', '#login-key'], ['#btn-toggle-pass', '#login-pass']]) {
+  $(btnId).addEventListener('click', () => {
+    const inp = $(inputId);
+    inp.type = inp.type === 'password' ? 'text' : 'password';
+  });
+}
 
 $('#login-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const errEl = $('#login-error');
   const submitBtn = $('#login-submit');
   const key = $('#login-key').value.trim();
+  const username = $('#login-user').value.trim();
+  const password = $('#login-pass').value;
   errEl.hidden = true;
-  if (!key) {
-    errEl.textContent = '请输入管理密钥';
+  if (loginMode === 'key' ? !key : (!username || !password)) {
+    errEl.textContent = loginMode === 'key' ? '请输入管理密钥' : '请输入账号和密码';
     errEl.hidden = false;
     return;
   }
   setBusy(submitBtn, true, '正在验证…');
   try {
-    await api.login(key);
+    const res = loginMode === 'key' ? await api.login(key) : await api.loginCredentials(username, password);
     $('#login-key').value = '';
-    state.snap = await api.state();
+    $('#login-pass').value = '';
+    if (res?.role !== 'platform') {
+      // A regular user signed in here: their session belongs to the portal.
+      leaveForPortal();
+      return;
+    }
+    const snap = await api.state();
+    if (snap.role !== 'platform') {
+      leaveForPortal();
+      return;
+    }
+    state.snap = snap;
     enterApp();
   } catch (err) {
     errEl.textContent = err.message || '登录失败';
@@ -307,7 +365,7 @@ function renderAll() {
   if (!snap) return;
   const isPlatform = snap.role === 'platform';
   $('#sidebar-role').textContent = isPlatform
-    ? '平台管理员'
+    ? (snap.tenantName ? `管理员 · ${snap.tenantName}` : '平台管理员')
     : `租户 · ${snap.tenants[0]?.name || snap.tenantId}`;
 
   for (const btn of document.querySelectorAll('[data-platform-only="true"]')) {
@@ -718,7 +776,7 @@ function renderTenantsAndPools(snap) {
                 const bindings = t.pools || [];
                 return `<tr>
                   <td>
-                    <div class="cell-main">${esc(t.name)}</div>
+                    <div class="cell-main">${esc(t.name)}${t.isAdmin ? ' <span class="badge badge--brand">管理员</span>' : ''}</div>
                     <div class="cell-sub">${t.username ? `<span class="mono">${esc(t.username)}</span> · ` : ''}${esc(t.planName)}</div>
                   </td>
                   <td>
@@ -1429,6 +1487,13 @@ function openTenantModal(existing = null) {
           </div>` : ''}
         </div>
         <div class="field">
+          <label class="checkbox-row">
+            <input type="checkbox" id="tf-admin" ${existing?.isAdmin ? 'checked' : ''}>
+            <span>同时具备平台管理员权限</span>
+          </label>
+          <span class="field__hint">网页登录后进入管理控制台；桌面客户端始终按普通用户授权。</span>
+        </div>
+        <div class="field">
           <span class="field__label">使用模式</span>
           <div class="segmented" id="tf-mode">
             ${[['single', '固定单账号'], ['pool_free', '自选号池'], ['pool_managed', '托管号池']].map(([k, lbl]) =>
@@ -1524,6 +1589,7 @@ function openTenantModal(existing = null) {
       swapAutoTriggers: [...document.querySelectorAll('#tenant-form input[name="swapTriggers"]:checked')].map((el) => el.value),
       swapSilentAuto: $('#tf-silent').checked,
       swapDailyLimit: $('#tf-swap-limit').value.trim() === '' ? 3 : Math.max(0, Number($('#tf-swap-limit').value) || 0),
+      isAdmin: $('#tf-admin').checked,
     };
     if (mode === 'single' && !payload.singleAccountId) {
       errEl.textContent = '请选择账号';

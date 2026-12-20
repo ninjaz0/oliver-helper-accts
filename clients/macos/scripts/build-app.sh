@@ -9,6 +9,19 @@ BUILD_DMG="${BUILD_DMG:-0}"
 SIGN_ID="${CODESIGN_IDENTITY:--}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-}"
 GO_BIN="${GO_BIN:-$(command -v go || true)}"
+# Optional release identity stamped into the assembled bundle only; the tracked
+# Resources/Info.plist stays untouched.
+APP_VERSION="${APP_VERSION:-}"
+APP_BUILD="${APP_BUILD:-}"
+
+if [[ -n "$APP_VERSION" && ! "$APP_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}(-[0-9A-Za-z.]+)?$ ]]; then
+  echo "error: APP_VERSION must be SemVer like 1.3.0 (got '$APP_VERSION')" >&2
+  exit 1
+fi
+if [[ -n "$APP_BUILD" && ! "$APP_BUILD" =~ ^[0-9]+$ ]]; then
+  echo "error: APP_BUILD must be a positive integer (got '$APP_BUILD')" >&2
+  exit 1
+fi
 
 if [[ -z "$GO_BIN" ]]; then
   echo "error: go toolchain not found in PATH (set GO_BIN or update PATH)" >&2
@@ -45,6 +58,12 @@ echo "==> [4/5] Assembling $APP_BUNDLE"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Helpers" "$APP_BUNDLE/Contents/Resources"
 cp "$MAC_DIR/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+if [[ -n "$APP_VERSION" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$APP_BUNDLE/Contents/Info.plist"
+fi
+if [[ -n "$APP_BUILD" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_BUILD" "$APP_BUNDLE/Contents/Info.plist"
+fi
 cp "$SWIFT_BIN" "$APP_BUNDLE/Contents/MacOS/OliverACCTS"
 cp "$TMP_DIR/accts-agent-universal" "$APP_BUNDLE/Contents/Helpers/accts-agent"
 cp "$TMP_DIR/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
@@ -62,7 +81,7 @@ else
 fi
 codesign --verify --deep --strict "$APP_BUNDLE"
 
-echo "Built: $APP_BUNDLE"
+echo "Built: $APP_BUNDLE ($(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_BUNDLE/Contents/Info.plist") build $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_BUNDLE/Contents/Info.plist"))"
 lipo -info "$APP_BUNDLE/Contents/Helpers/accts-agent"
 lipo -info "$APP_BUNDLE/Contents/MacOS/OliverACCTS"
 
@@ -83,3 +102,9 @@ if [[ "$BUILD_DMG" == "1" ]]; then
   fi
   echo "Built DMG: $DMG_OUT"
 fi
+
+# Publishing (run after BUILD_DMG=1):
+#   go run ./cmd/accts-release -app dist/OliverACCTS.app -dmg dist/OliverACCTS.dmg \
+#     -version "$APP_VERSION" -build "$APP_BUILD" -notes "…" -out dist/release \
+#     -prev-dir /path/with/<oldVersion>/OliverACCTS.app
+#   then copy dist/release/ to the server's -releases-dir (default <data>/releases).

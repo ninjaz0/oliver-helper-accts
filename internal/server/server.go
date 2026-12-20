@@ -28,7 +28,8 @@ const sessionCookieName = "accts_session"
 type Config struct {
 	AdminKey      string
 	AgentEndpoint string
-	TrustProxy    bool // trust X-Forwarded-Proto only behind a configured reverse proxy
+	TrustProxy    bool   // trust X-Forwarded-Proto only behind a configured reverse proxy
+	ReleasesDir   string // published desktop client releases (manifest.json + artifacts)
 }
 
 // Server ties together Store, OAuth Client, Coordinator, Hub, and embedded Web UI.
@@ -40,6 +41,7 @@ type Server struct {
 	adminKeyHash        string
 	agentEndpoint       string
 	trustProxy          bool
+	releasesDir         string
 	streamMu            sync.Mutex
 	closing             bool
 	requestWG, revokeWG sync.WaitGroup
@@ -55,6 +57,7 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		adminKeyHash:  store.HashSHA256(strings.TrimSpace(cfg.AdminKey)),
 		agentEndpoint: strings.TrimSpace(cfg.AgentEndpoint),
 		trustProxy:    cfg.TrustProxy,
+		releasesDir:   strings.TrimSpace(cfg.ReleasesDir),
 		flows:         newFlowManager(),
 	}
 }
@@ -100,9 +103,23 @@ func (s *Server) sessionHash(rawToken string) string {
 }
 
 type authCtx struct {
-	role       string // "platform" | "tenant"
+	role string // "platform" | "tenant"
+	// tenantID scopes every store query: always "" for platform sessions.
 	tenantID   string
 	tenantName string
+	// selfTenantID/selfTenantName name the user account behind a platform
+	// session opened with an is_admin tenant's credentials ("" for admin.key).
+	// They are identity only and never widen or narrow data access.
+	selfTenantID   string
+	selfTenantName string
+}
+
+// identity returns the tenant a frontend should treat as "my account".
+func (a authCtx) identity() (string, string) {
+	if a.role == "platform" {
+		return a.selfTenantID, a.selfTenantName
+	}
+	return a.tenantID, a.tenantName
 }
 
 func (a authCtx) actor() string {
@@ -167,11 +184,24 @@ func (s *Server) Handler() http.Handler {
 	// Agent HTTPS / WSS routes on the primary Control Plane domain (Bearer device token & optional mTLS).
 	s.registerAgentRoutes(mux)
 
-	// Static embedded frontend
+	// Published desktop client releases (public, read-only).
+	s.registerReleaseRoutes(mux)
+
+	// Static embedded frontend: "/" is the Customer Portal, "/admin/" the
+	// Admin Console; shared styles/scripts/favicon live at the root.
 	staticFS, err := fs.Sub(web.Assets, ".")
 	if err != nil {
 		log.Fatalf("embed web assets failed: %v", err)
 	}
+	redirect := func(to string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, to, http.StatusFound)
+		}
+	}
+	mux.HandleFunc("GET /admin", redirect("/admin/"))
+	// Legacy portal location (bookmarks, older desktop clients).
+	mux.HandleFunc("GET /portal", redirect("/"))
+	mux.HandleFunc("GET /portal/{$}", redirect("/"))
 	mux.Handle("/", http.FileServerFS(staticFS))
 
 	protected := http.NewCrossOriginProtection().Handler(mux)
@@ -203,7 +233,13 @@ func (s *Server) requireAuth(platformOnly bool, next func(http.ResponseWriter, *
 			writeErr(w, http.StatusForbidden, "仅平台管理员可执行此操作")
 			return
 		}
-		next(w, r, authCtx{role: role, tenantID: tenantID, tenantName: tenantName})
+		a := authCtx{role: role, tenantID: tenantID, tenantName: tenantName}
+		if role == "platform" {
+			// A user-backed admin session keeps its own tenant as identity
+			// only; platform data access is never tenant-scoped.
+			a = authCtx{role: role, selfTenantID: tenantID, selfTenantName: tenantName}
+		}
+		next(w, r, a)
 	}
 }
 
@@ -219,7 +255,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var role, tenantID, tenantName string
 	var tenantKeyVersion int64
 	if strings.TrimSpace(body.Username) != "" {
-		tid, tname, tstatus, tkv, err := s.store.LookupTenantByCredentials(body.Username, body.Password)
+		tid, tname, tstatus, tkv, tadmin, err := s.store.LookupTenantByCredentials(body.Username, body.Password)
 		if err != nil {
 			writeErr(w, http.StatusUnauthorized, "账号或密码错误")
 			return
@@ -229,7 +265,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusForbidden, "该账号已被暂停，请联系管理员")
 			return
 		}
+		// An is_admin user signs into a platform session that still records
+		// their own tenant identity. Desktop device login never sees this.
 		role = "tenant"
+		if tadmin {
+			role = "platform"
+		}
 		tenantID = tid
 		tenantName = tname
 		tenantKeyVersion = tkv
@@ -247,8 +288,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		_ = s.store.DeleteSession(s.sessionHash(old.Value))
 	}
 	rawTok := store.NewSecret()
-	if role == "tenant" {
-		if err := s.store.CreateTenantSession(s.sessionHash(rawTok), tenantID, tenantKeyVersion, 12*time.Hour); err != nil {
+	if tenantID != "" {
+		create := s.store.CreateTenantSession
+		if role == "platform" {
+			create = s.store.CreateAdminTenantSession
+		}
+		if err := create(s.sessionHash(rawTok), tenantID, tenantKeyVersion, 12*time.Hour); err != nil {
 			writeStoreErr(w, err)
 			return
 		}
@@ -292,10 +337,12 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, a authCtx) {
+	tid, tname := a.identity()
 	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
 		"role":       a.role,
-		"tenantId":   a.tenantID,
-		"tenantName": a.tenantName,
+		"tenantId":   tid,
+		"tenantName": tname,
 	})
 }
 
@@ -305,6 +352,8 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request, a authCtx) 
 		writeStoreErr(w, err)
 		return
 	}
+	// Platform snapshots stay unscoped; tenantId only names the admin's own account.
+	snap.TenantID, snap.TenantName = a.identity()
 	writeJSON(w, http.StatusOK, snap)
 }
 
@@ -812,6 +861,7 @@ func (s *Server) handleTenantCreate(w http.ResponseWriter, r *http.Request, a au
 		MaxLeases       int              `json:"maxLeases"`
 		PoolIDs         []string         `json:"poolIds"`
 		Pools           []tenantPoolBody `json:"pools"`
+		IsAdmin         *bool            `json:"isAdmin"`
 		tenantModeBody
 	}
 	if !decodeJSON(w, r, &body, 16384) {
@@ -823,6 +873,7 @@ func (s *Server) handleTenantCreate(w http.ResponseWriter, r *http.Request, a au
 		return
 	}
 	id, err := s.store.CreateTenant(store.TenantInput{
+		IsAdmin:         body.IsAdmin,
 		Name:            body.Name,
 		Username:        body.Username,
 		Password:        body.Password,
@@ -854,6 +905,7 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		MaxLeases       int              `json:"maxLeases"`
 		PoolIDs         []string         `json:"poolIds"`
 		Pools           []tenantPoolBody `json:"pools"`
+		IsAdmin         *bool            `json:"isAdmin"`
 		tenantModeBody
 	}
 	if !decodeJSON(w, r, &body, 16384) {
@@ -865,6 +917,7 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		return
 	}
 	devices, err := s.store.UpdateTenantWithSync(id, store.TenantInput{
+		IsAdmin:         body.IsAdmin,
 		Name:            body.Name,
 		Username:        body.Username,
 		Password:        body.Password,

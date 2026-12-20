@@ -64,6 +64,8 @@ struct MenuBarPopoverView: View {
                 }
             }
 
+            updateBanner
+
             if let err = store.bannerError, !err.isEmpty {
                 NoticeBanner(symbol: "exclamationmark.circle.fill", text: err, tone: .danger)
             } else if let ok = store.bannerNotice, !ok.isEmpty {
@@ -204,6 +206,71 @@ struct MenuBarPopoverView: View {
                 }
                 .buttonStyle(SubtleButtonStyle())
             }
+        }
+    }
+
+    // MARK: - Self-update
+
+    /// Compact cobalt banner shown only while a newer release is available.
+    @ViewBuilder
+    private var updateBanner: some View {
+        if let update = store.updateUI.availableUpdate {
+            let updating = store.updateUI.isApplying
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Tone.accent.color)
+                    Text("新版本 v\(update.latestVersion) · \(MinimalDisplay.updateSizeLabel(update))")
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if updating {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else if update.canSelfUpdate {
+                        Button("更新") {
+                            Task { await store.applyUpdate() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(store.busyAction != nil || isReturnInFlight)
+                    } else {
+                        Button("详情") {
+                            store.settingsUI.selectedTab = .settings
+                            openWindow(id: "settings")
+                            NSApp.activate(ignoringOtherApps: true)
+                        }
+                        .buttonStyle(SubtleButtonStyle())
+                    }
+                }
+                if updating, let progress = store.updateUI.progress {
+                    ProgressView(value: min(max(progress.percent, 0), 100), total: 100)
+                        .progressViewStyle(.linear)
+                        .controlSize(.small)
+                    Text(MinimalDisplay.updateStageText(progress))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else if let err = store.updateUI.errorMessage, !err.isEmpty {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundStyle(Tone.danger.color)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Tone.accent.color.opacity(0.10))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Tone.accent.color.opacity(0.22), lineWidth: 0.5)
+            )
         }
     }
 

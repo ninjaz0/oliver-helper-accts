@@ -60,6 +60,20 @@ export function fmtDate(iso) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
+// Human file size, e.g. 12.4 MB / 380 KB.
+export function fmtBytes(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v <= 0) return '—';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let x = v;
+  let i = 0;
+  while (x >= 1024 && i < units.length - 1) {
+    x /= 1024;
+    i++;
+  }
+  return `${i === 0 ? Math.round(x) : x >= 100 ? Math.round(x) : x.toFixed(1)} ${units[i]}`;
+}
+
 // End of the given local calendar day (23:59:59) as RFC3339, so a date picked
 // in UTC+8 is not shifted by the timezone offset. '' stays '' (permanent).
 export function endOfLocalDayISO(dateStr) {

@@ -391,4 +391,51 @@ struct OliverACCTSKitTests {
         #expect(diskAfter.contains("secret_rt_plus_1"))
         #expect(diskAfter.contains("ws-plus-1"))
     }
+
+    @Test("Decodes check_update results leniently and formats update sizes")
+    func decodesUpdateCheckResult() throws {
+        let json = """
+        {
+          "available": true,
+          "currentVersion": "1.2.0",
+          "currentBuild": 120,
+          "latestVersion": "1.3.0",
+          "latestBuild": 130,
+          "publishedAt": "2026-12-20T00:00:00Z",
+          "notes": "界面重设计，支持应用内增量更新",
+          "isIncremental": true,
+          "downloadBytes": 389120,
+          "fullDmgBytes": 12687769,
+          "unchangedFiles": 5,
+          "deltaFiles": 2,
+          "fullFiles": 1,
+          "canSelfUpdate": true
+        }
+        """
+        let result = try JSONDecoder().decode(UpdateCheckResult.self, from: Data(json.utf8))
+        #expect(result.available == true)
+        #expect(result.latestVersion == "1.3.0")
+        #expect(result.deltaFiles == 2)
+        #expect(result.blockReason == nil)
+        #expect(MinimalDisplay.updateSizeLabel(result) == "增量 380 KB")
+        #expect(MinimalDisplay.formatBytes(result.fullDmgBytes) == "12.1 MB")
+        #expect(MinimalDisplay.formatBytes(0) == "0 KB")
+
+        // Older helpers without self-update fields still decode.
+        let sparse = try JSONDecoder().decode(UpdateCheckResult.self, from: Data(#"{"available":false}"#.utf8))
+        #expect(sparse.canSelfUpdate == false)
+        #expect(sparse.latestVersion.isEmpty)
+
+        let blocked = try JSONDecoder().decode(
+            UpdateCheckResult.self,
+            from: Data(#"{"available":true,"latestVersion":"1.3.0","downloadBytes":12687769,"canSelfUpdate":false,"blockReason":"请先将应用拖入「应用程序」文件夹后再更新"}"#.utf8)
+        )
+        #expect(blocked.canSelfUpdate == false)
+        #expect(blocked.blockReason?.contains("应用程序") == true)
+        #expect(MinimalDisplay.updateSizeLabel(blocked) == "全量 12.1 MB")
+
+        let progress = try JSONDecoder().decode(UpdateProgress.self, from: Data(#"{"stage":"verifying","percent":92}"#.utf8))
+        #expect(MinimalDisplay.updateStageText(progress) == "校验完整性…")
+        #expect(MinimalDisplay.updateStageText(UpdateProgress(stage: "relaunching", percent: 100)) == "正在重启更新…")
+    }
 }
