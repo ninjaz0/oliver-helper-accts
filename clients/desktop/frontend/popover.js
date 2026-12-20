@@ -26,6 +26,26 @@ const updateBar = document.getElementById('update');
 const foot = document.getElementById('foot');
 const life = document.getElementById('life');
 
+const crashBanner = h('div', { class:'notice notice--warn crash-banner', hidden:true });
+head.after(crashBanner);
+async function refreshCrashes() {
+  crashBanner.hidden = true;
+  if (session.snap?.config?.autoSendCrashReports) return;
+  try {
+    const list = await call('get_pending_crashes');
+    if (!list?.length) return;
+    fill(crashBanner, h('div', { class:'notice__body' }, 'Oliver ACCTS 上次意外退出'),
+      h('div', { class:'notice__end' },
+        btn({ label:'发送报告', variant:'ghost', size:'sm', onClick:() =>
+          call('open_window', { window:'settings', tab:'general', section:'feedback',
+            prefill:{ kind:'crash', category:'crash', crashIds:list.map(c => c.id) } }).catch(e => notices.error(e.message)) }),
+        btn({ label:'忽略', variant:'ghost', size:'sm', onClick:async () => {
+          try { await call('dismiss_crash', { all:true }); crashBanner.hidden = true; }
+          catch (e) { notices.error(e.message); }
+        } })));
+    crashBanner.hidden = false;
+  } catch (e) { notices.error(e.message); }
+}
 const slot = noticeSlot();
 document.getElementById('notices').replaceWith(slot);
 
@@ -426,7 +446,7 @@ document.addEventListener('keydown', (e) => {
 installGuards({ onEscape });
 
 on('ui:shown', () => {
-  session.refresh();
+  session.refresh().then(refreshCrashes);
 });
 on('ui:hidden', () => {
   closeMenu();
@@ -441,5 +461,6 @@ on('ui:hidden', () => {
   await session.refresh();
   render();
   sendReady();
+  refreshCrashes();
 })();
 

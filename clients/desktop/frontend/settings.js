@@ -1,5 +1,5 @@
 // settings.js — settings window (docs/desktop-ui-design.md §6.2).
-import {
+import { openModal, spinner, reportButton,
   h, fill, icon, brand, btn, call, on, reconcile, setDrawer, preserveFocus, isMac, setTheme,
   statusPill, accountRow, swapChip, swapDrawer, NoticeQueue, noticeSlot, renderNoticeSlot,
   UPDATING, updateVisible, progressLine, toggle, toggleBusy, segmented, confirmDialog, moreButton,
@@ -407,13 +407,22 @@ updateDrawer.inert = true;
 const exportRow = h('div', { class: 'row setting-row' });
 const accountRowEl = h('div', { class: 'row setting-row' });
 const updateSection = section('版本与更新', null, h('div', { class: 'card' }, versionRow, updateDrawer));
-const maintSection = section('维护', null, h('div', { class: 'card' }, exportRow));
+const crashToggle = toggle({ checked:false, labelledby:'pref-crash', fkey:'pref:crash', onChange: async (enabled, revert) => {
+  toggleBusy(crashToggle, true);
+  try { session.take(await call('update_preferences', { autoSendCrashReports:enabled })); }
+  catch (e) { revert(); notices.error(e.message); }
+  finally { toggleBusy(crashToggle, false); render(); }
+} });
+const feedbackRow = settingRow({ title:'反馈问题', desc:'把问题和诊断日志发送给管理员',
+  end:btn({ label:'反馈…', variant:'tonal', size:'sm', onClick:() => feedbackDialog() }) });
+const maintSection = section('维护', null, h('div', { class: 'card' }, feedbackRow, exportRow));
 
 pages.general.append(slots.general,
   section('外观', null, h('div', { class: 'card' }, settingRow({ title: '主题', id: 'pref-theme', end: themeSeg }))),
   section('偏好', null, h('div', { class: 'card' },
     launchRow,
     bgRow,
+    toggleRow('自动发送崩溃报告', 'pref-crash', h('div', { class:'setting-row__desc' }, '意外退出后自动发送崩溃栈、诊断信息和最近日志'), crashToggle),
     toggleRow('授权到期前提醒', 'pref-expiry', expiryDesc, expiryToggle))),
   updateSection,
   maintSection,
@@ -607,6 +616,8 @@ function renderGeneral(snap, v) {
   if (!S.expiryBusy) {
     expiryToggle.setAttribute('aria-checked', snap && snap.config && snap.config.notifyExpiry ? 'true' : 'false');
   }
+  if (!crashToggle.hasAttribute('aria-disabled')) crashToggle.setAttribute('aria-checked', String(!!snap?.config?.autoSendCrashReports));
+  crashToggle.disabled = !snap || ro;
   expiryToggle.disabled = !snap || ro;
   toggleBusy(expiryToggle, S.expiryBusy);
   expiryDesc.textContent = (v && v.expiryReminder) || '';
@@ -646,6 +657,7 @@ function renderGeneral(snap, v) {
       h('div', { class: 'setting-row__text' },
         h('div', { class: 'setting-row__title is-strong' }, u.title || '新版本'),
         sub ? h('div', { class: 'setting-row__desc' + (failed ? ' is-warn' : '') }, h('span', { class: 'num' }, sub)) : null),
+      failed ? reportButton(sub || u.title || '更新失败', 'update') : null,
       end ? h('div', { class: 'setting-row__end' }, end) : null,
       updating ? progressLine(u) : null));
   }
@@ -755,7 +767,10 @@ document.addEventListener('keydown', (e) => {
 });
 
 on('ui:navigate', (p) => {
-  if (p && p.window === 'settings') setTab(p.tab || S.tab, p.section);
+  if (p && p.window === 'settings') {
+    setTab(p.tab || S.tab, p.section);
+    if (p.section === 'feedback') feedbackDialog(p.prefill || {});
+  }
 });
 on('ui:shown', () => {
   session.refresh();
@@ -778,3 +793,79 @@ on('ui:hidden', () => {
   call('ui_ready', { window: 'settings', width: window.innerWidth, height: window.innerHeight }).catch(() => {});
   finishBoot();
 })();
+
+async function feedbackDialog(prefill = {}) {
+  const crash = prefill.kind === 'crash';
+  let pending = [];
+  if (crash) {
+    try { pending = await call('get_pending_crashes'); }
+    catch (e) { notices.error(e.message); return; }
+    if (!pending.length) { notices.info('没有待发送的崩溃记录'); return; }
+  }
+  let busy = false;
+  const m = openModal({ role:'dialog', labelledby:'feedback-title', onCancel:() => { if (!busy) m.close(); } });
+  m.dialog.classList.add('feedback');
+  const category = h('select', { class:'input', 'aria-label':'问题类型' });
+  const names = crash ? { crash:'崩溃' } : { connect:'无法连接', switch:'切换账号', login:'登录绑定', update:'更新', other:'其他' };
+  for (const [value, label] of Object.entries(names)) category.append(h('option', { value }, label));
+  category.value = crash ? 'crash' : prefill.category || 'other';
+  const desc = h('textarea', { class:'input', maxlength:4000, placeholder:'发生了什么？你当时在做什么？', 'aria-label':'问题描述' });
+  const contact = h('input', { class:'input', maxlength:200, placeholder:'联系方式（可选）', 'aria-label':'联系方式' });
+  const logs = h('input', { type:'checkbox', checked:true });
+  const checks = pending.map(c => h('input', { type:'checkbox', checked:!prefill.crashIds?.length || prefill.crashIds.includes(c.id), value:c.id }));
+  const preview = h('textarea', { class:'input feedback-preview', readonly:true, hidden:true, 'aria-label':'将发送的内容' });
+  const status = h('div', { role:'status', class:'modal__body' });
+  const title = h('h2', { class:'modal__title', id:'feedback-title' }, '反馈问题');
+  const cancel = btn({ label:'取消', variant:'secondary', onClick:() => m.cancel() });
+  const show = btn({ label:'查看将发送的内容', variant:'ghost', size:'sm', onClick:() => submit(true) });
+  const send = btn({ label:'发送', variant:'primary', onClick:() => submit(false) });
+  function resetPreview() { preview.hidden = true; show.textContent = '查看将发送的内容'; }
+  m.dialog.addEventListener('input', resetPreview);
+  fill(m.dialog, title, category,
+    prefill.title ? h('div', { class:'modal__body' }, prefill.title) : null,
+    pending.map((c,i) => h('label', null, checks[i], c.process === 'desktop' ? '桌面端 ' : '后台服务 ', new Date(c.at).toLocaleString())),
+    h('label', null, crash ? '问题描述（可选）' : '问题描述（必填）', desc), contact,
+    h('div', { class:'feedback-options' }, h('label', null, logs, '附带诊断信息和最近日志'), show),
+    preview, h('div', { class:'setting-row__desc' }, '不会包含登录凭据或令牌，本机个人账号邮箱会被隐去。'),
+    status, h('div', { class:'modal__btns' }, cancel, send));
+  desc.focus();
+  async function submit(view) {
+    if (busy) return;
+    if (view && !preview.hidden) { resetPreview(); return; }
+    const crashIds = checks.filter(c => c.checked).map(c => c.value);
+    if (crash && !crashIds.length) { status.textContent = '请选择崩溃记录'; return; }
+    if (!view && !crash && !desc.value.trim()) { status.textContent = '请填写问题描述'; desc.focus(); return; }
+    const params = { kind:prefill.kind || 'manual', title:prefill.title || '', category:category.value,
+      description:desc.value.trim(), contact:contact.value.trim(), includeLogs:logs.checked, crashIds };
+    const trigger = view ? show : send;
+    const controls = [category, desc, contact, logs, ...checks, cancel, view ? send : show];
+    busy = true;
+    status.textContent = '';
+    controls.forEach(el => { el.disabled = true; });
+    trigger.setAttribute('aria-busy', 'true');
+    fill(trigger, spinner(), view ? '生成中…' : '发送中…');
+    try {
+      const result = await call(view ? 'preview_report' : 'submit_report', params);
+      if (view) {
+        preview.value = JSON.stringify(result, null, 2);
+        preview.hidden = false;
+        preview.focus();
+        return;
+      }
+      const done = btn({ label:'完成', variant:'primary', onClick:() => m.close() });
+      const copy = btn({ label:'复制编号', variant:'secondary', onClick:async () => {
+        try { await navigator.clipboard.writeText(result.id); copy.textContent = '已复制'; }
+        catch { status.textContent = '请手动复制编号 ' + result.id; }
+      } });
+      fill(m.dialog, title, h('p', { class:'modal__body' }, result.message), status,
+        h('div', { class:'modal__btns' }, result.id ? copy : null, done));
+      done.focus();
+    } catch (e) { status.textContent = e.message; }
+    finally {
+      busy = false;
+      trigger.removeAttribute('aria-busy');
+      trigger.textContent = view ? (preview.hidden ? '查看将发送的内容' : '收起预览') : '发送';
+      controls.forEach(el => { el.disabled = false; });
+    }
+  }
+}

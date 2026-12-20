@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -66,6 +67,7 @@ type macHost struct {
 	op             sync.Mutex // host transitions, including ownership of parent and child
 	client, parent *ipcClient
 	childDone      chan struct{}
+	childTail      *helperTail
 	childPID       int
 	stopID         string
 	closed         bool
@@ -240,6 +242,9 @@ func (h *macHost) detach() {
 		<-c.done
 	}
 	if p := h.parent; p != nil {
+		if h.childTail != nil && p.hello.PID == h.childPID {
+			h.childTail.expected.Store(true)
+		}
 		h.parent = nil
 		p.conn.Close()
 	}
@@ -285,13 +290,21 @@ func (h *macHost) startSession(ctx context.Context) error {
 		return errors.New("请检查安装")
 	}
 	cmd := exec.Command(h.helper, "serve-local", "-mode", "session", "-state-dir", h.dir)
+	tail := &helperTail{}
+	cmd.Stderr = tail
 	if err := cmd.Start(); err != nil {
 		return errors.New("无法开始本次运行，请检查安装")
 	}
 	done := make(chan struct{})
 	h.childDone = done
 	h.childPID = cmd.Process.Pid
-	go func() { _ = cmd.Wait(); close(done) }()
+	h.childTail = tail
+	go func() {
+		defer close(done)
+		if err := cmd.Wait(); err != nil && cmd.ProcessState != nil {
+			tail.exited(h.dir, cmd.ProcessState.ExitCode())
+		}
+	}()
 	for {
 		select {
 		case <-ctx.Done():
@@ -353,6 +366,12 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 			return result, err
 		}
 		return s, nil
+	}
+	if agent.IsReportMethod(m) {
+		if h.client == nil || !slices.Contains(h.client.hello.SupportedMethods, m) {
+			return nil, agent.ErrCoreNotReady
+		}
+		return h.callClient(ctx, m, raw)
 	}
 	if m == "export_diagnostics" && h.client == nil {
 		return map[string]any{"background": h.background(), "lifecycle": s.View.Lifecycle}, nil

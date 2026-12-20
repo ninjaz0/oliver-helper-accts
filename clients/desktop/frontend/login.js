@@ -1,5 +1,5 @@
 // login.js — login window (docs/desktop-ui-design.md §6.3).
-import { icon, brand, spinner, call, on, applyEnv, installGuards, finishBoot } from './ui.js';
+import { reportButton, icon, brand, spinner, call, on, applyEnv, installGuards, finishBoot } from './ui.js';
 
 const $ = (id) => document.getElementById(id);
 const form = $('form');
@@ -22,7 +22,7 @@ function setError(text, field) {
   user.removeAttribute('aria-invalid');
   pass.removeAttribute('aria-invalid');
   if (!text) return;
-  errorEl.append(icon('alert-circle'), Object.assign(document.createElement('span'), { textContent: text, title: text }));
+  errorEl.append(icon('alert-circle'), Object.assign(document.createElement('span'), { textContent: text, title: text }), reportButton(text, 'login'));
   if (field) {
     field.classList.add('is-invalid');
     field.setAttribute('aria-invalid', 'true');

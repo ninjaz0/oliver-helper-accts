@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/url"
 	"os"
@@ -70,11 +71,12 @@ type Shell struct {
 	coreDone   chan struct{}
 	coreReady  chan struct{}
 
-	winMu   sync.Mutex // serializes window creation
-	mu      sync.Mutex
-	windows map[string]*shellWindow
-	theme   string // applied preference: system | light | dark
-	coreErr string
+	feedbackPending bool
+	winMu           sync.Mutex // serializes window creation
+	mu              sync.Mutex
+	windows         map[string]*shellWindow
+	theme           string // applied preference: system | light | dark
+	coreErr         string
 
 	tray         *application.SystemTray
 	trayTone     string
@@ -122,6 +124,7 @@ func run() int {
 		s.queue.push(pushEvent{Event: "update_state", Data: st})
 	}, s.quit)
 	s.bridge = newBridge(core, s, s.updates, rt)
+	s.bridge.fallback.Dir = filepath.Join(cfgDir, "oliver-accts")
 
 	bindings := map[string]func(application.Window){}
 	if platformName == "mac" {
@@ -138,8 +141,8 @@ func run() int {
 			Middleware:     securityHeaders,
 			DisableLogging: true,
 		},
-		Logger:   slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),
-		LogLevel: slog.LevelWarn,
+		Logger:   slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, agent.ProcessLog(s.bridge.fallback.Dir, "desktop")), &slog.HandlerOptions{Level: slog.LevelInfo})),
+		LogLevel: slog.LevelInfo,
 		SingleInstance: &application.SingleInstanceOptions{
 			UniqueID: appBundleID,
 			OnSecondInstanceLaunch: func(application.SecondInstanceData) {
@@ -165,7 +168,12 @@ func run() int {
 		OnShutdown: s.shutdownCore,
 	})
 	s.autostart = newAutostart(s.app.Autostart)
-	s.notifier = newNotifier(wailsNotifyBackend())
+	s.notifier = newNotifier(wailsNotifyBackend(func() {
+		s.bridge.mu.Lock()
+		s.bridge.prefill = &feedbackPrefill{Kind: "crash", Category: "crash"}
+		s.bridge.mu.Unlock()
+		_ = s.openWindow(windowSettings, "general", "feedback")
+	}))
 
 	s.core.Subscribe(func(event string, data any) {
 		s.queue.push(pushEvent{Event: event, Data: data})
@@ -190,8 +198,13 @@ func run() int {
 
 // wailsNotifyBackend adapts the Wails notifications service. It is started manually
 // (not registered as a Service) so none of its methods are bound to JavaScript.
-func wailsNotifyBackend() notifyBackend {
+func wailsNotifyBackend(feedback func()) notifyBackend {
 	ns := notifications.New()
+	ns.OnNotificationResponse(func(r notifications.NotificationResult) {
+		if r.Error == nil && r.Response.ID == "crash-report" {
+			go feedback()
+		}
+	})
 	return notifyBackend{
 		Start: func() error {
 			return ns.ServiceStartup(context.Background(), application.ServiceOptions{})
@@ -250,6 +263,7 @@ func (s *Shell) onStarted() {
 	applyNativeTheme(s.currentTheme(), nil)
 	s.ensureWindow(windowPopover, nil) // warm the popover so the first click is instant
 	s.setupTray()
+	go s.checkCrashes()
 	go s.updates.run(s.coreCtx, s.coreReady, updateFirstCheckDelay, updateCheckInterval)
 	go watchAccessibility(s.stopWatch, s.broadcastEnv)
 }
@@ -699,6 +713,9 @@ func (s *Shell) uiReady(window string, width, height int) {
 	if pending {
 		s.reveal(window)
 	}
+	if window == windowSettings && first {
+		s.sendFeedbackNavigation()
+	}
 	s.emitQuit(window)
 }
 
@@ -728,11 +745,19 @@ func (s *Shell) openWindow(window, tab, section string) error {
 		if tab != "" {
 			extra.Set("tab", tab)
 		}
-		if section != "" {
+		if section == "feedback" {
+			s.mu.Lock()
+			s.feedbackPending = true
+			s.mu.Unlock()
+		} else if section != "" {
 			extra.Set("section", section)
 		}
 		s.showWindow(windowSettings, extra)
-		s.app.Event.Emit("ui:navigate", map[string]string{"window": windowSettings, "tab": tab, "section": section})
+		if section == "feedback" {
+			s.sendFeedbackNavigation()
+		} else {
+			s.app.Event.Emit("ui:navigate", map[string]string{"window": windowSettings, "tab": tab, "section": section})
+		}
 	case windowLogin:
 		s.showWindow(windowLogin, nil)
 		s.app.Event.Emit("ui:reset", map[string]string{"window": windowLogin})
@@ -936,4 +961,44 @@ func (s *Shell) shutdownCore() {
 		close(s.stopWatch)
 		s.queue.close()
 	})
+}
+
+func (s *Shell) sendFeedbackNavigation() {
+	s.mu.Lock()
+	sw := s.windows[windowSettings]
+	if !s.feedbackPending || sw == nil || !sw.ready {
+		s.mu.Unlock()
+		return
+	}
+	s.feedbackPending = false
+	s.mu.Unlock()
+	s.bridge.mu.Lock()
+	prefill := s.bridge.prefill
+	s.bridge.prefill = nil
+	s.bridge.mu.Unlock()
+	s.app.Event.Emit("ui:navigate", map[string]any{"window": windowSettings, "tab": "general", "section": "feedback", "prefill": prefill})
+}
+func (s *Shell) checkCrashes() {
+	select {
+	case <-s.coreReady:
+	case <-s.coreDone:
+	case <-time.After(5 * time.Second):
+	case <-s.coreCtx.Done():
+		return
+	}
+	list, err := agent.PendingCrashes(s.bridge.fallback.Dir)
+	if err != nil || len(list) == 0 {
+		return
+	}
+	if s.core.Snapshot().Config.AutoSendCrashReports {
+		if !s.core.background().Connected {
+			p := agent.ReportParams{Kind: "crash", Category: "crash", IncludeLogs: true, AppVersion: AppVersion, ShellLogs: agent.ProcessLog(s.bridge.fallback.Dir, "desktop").Tail(128 << 10)}
+			for _, c := range list {
+				p.CrashIDs = append(p.CrashIDs, c.ID)
+			}
+			_, _ = s.bridge.fallback.Call(s.coreCtx, "submit_report", p)
+		}
+		return
+	}
+	s.notifier.notify(notification{ID: "crash-report", Title: "Oliver ACCTS 上次意外退出", Body: "点按查看并发送崩溃报告。"})
 }

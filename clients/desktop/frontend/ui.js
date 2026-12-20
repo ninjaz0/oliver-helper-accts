@@ -26,6 +26,8 @@ export async function call(method, params) {
   }
 }
 
+window.attachErrorLog(item => call('record_ui_error', item).catch(() => {}));
+
 export function errorText(e) {
   if (!e) return '操作失败';
   if (typeof e === 'string') return e;
@@ -455,6 +457,9 @@ export function renderNoticeSlot(slot, list, page, handlers) {
   if (n.actionLabel) {
     end.append(btn({ label: n.actionLabel, variant: 'ghost', size: 'sm', fkey: 'notice:act:' + n.id, onClick: () => handlers.action(n) }));
   }
+  if ((n.priority === 2 || n.tone === 'danger' || n.id === 'last_error') && n.text) {
+    end.append(reportButton(n.text));
+  }
   if (n.dismissible) {
     end.append(btn({ icon: 'x', iconOnly: true, variant: 'ghost', size: 'sm', title: '关闭', cls: 'notice__x', fkey: 'notice:x', onClick: () => handlers.dismiss(n) }));
   }
@@ -625,7 +630,7 @@ export const modalOpen = () => !!activeModal;
  * click = onCancel. Returns {dialog, close}. `onEnter` runs for Enter unless focus
  * is on a button (a focused button activates itself).
  */
-function openModal({ role, labelledby, onCancel, onEnter }) {
+export function openModal({ role, labelledby, onCancel, onEnter }) {
   if (activeModal) activeModal.cancel();
   const prevFocus = document.activeElement;
   const dialog = h('div', { class: 'modal', role, 'aria-modal': 'true', 'aria-labelledby': labelledby });
@@ -636,7 +641,7 @@ function openModal({ role, labelledby, onCancel, onEnter }) {
     else if (e.key === 'Enter' && onEnter && !(document.activeElement && document.activeElement.tagName === 'BUTTON')) { e.preventDefault(); onEnter(); }
     else if (e.key === 'Tab') {
       e.preventDefault();
-      const focusables = [...dialog.querySelectorAll('button:not(:disabled)')];
+      const focusables = [...dialog.querySelectorAll('button:enabled,input:enabled,textarea:enabled,select:enabled')];
       if (!focusables.length) return;
       const i = focusables.indexOf(document.activeElement);
       focusables[(i + (e.shiftKey ? focusables.length - 1 : 1) + focusables.length) % focusables.length].focus();
@@ -1190,4 +1195,12 @@ export function createSession(render) {
   }
   on('ui:env', (env) => applyEnv(env));
   return s;
+}
+
+export function reportButton(title, category) {
+  category ||= /更新|下载|版本/.test(title) ? 'update' : /登录|绑定/.test(title) ? 'login' :
+    /切换|换号/.test(title) ? 'switch' : /连接|网络|服务/.test(title) ? 'connect' : 'other';
+  return btn({ label: '上报问题', size: 'sm', variant: 'ghost', onClick: () =>
+    call('open_window', { window:'settings', tab:'general', section:'feedback',
+      prefill:{ kind:'error', category, title } }).catch(() => {}) });
 }

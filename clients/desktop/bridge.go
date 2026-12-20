@@ -13,6 +13,7 @@ import (
 	"unicode"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
+	"github.com/ninjaz0/oliver-helper-accts/internal/report"
 )
 
 // coreCaller is the part of *agent.Core the bridge needs; tests substitute a fake.
@@ -76,6 +77,7 @@ const diagnosticsFileName = "oliver-accts-diagnostics.json"
 // to agent.CoreMethods. Anything not listed here or in agent.CoreMethods is rejected
 // before it reaches any code path.
 var shellMethods = map[string]bool{
+	"record_ui_error":           true,
 	"get_background_state":      true,
 	"set_background_hosting":    true,
 	"open_login_items_settings": true,
@@ -119,6 +121,9 @@ type Bridge struct {
 
 	mu         sync.Mutex
 	lastExport string
+	fallback   agent.Reporter
+	uiErrors   []report.UIError
+	prefill    *feedbackPrefill
 }
 
 func newBridge(core coreCaller, host shellHost, updates *updateController, rt runtimeInfo) *Bridge {
@@ -126,25 +131,29 @@ func newBridge(core coreCaller, host shellHost, updates *updateController, rt ru
 }
 
 // Call is invoked from JavaScript as Call.ByName("main.Bridge.Call", method, params).
-func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage) (any, error) {
+func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage) (result any, err error) {
+	defer b.recoverCall(&result, &err)
 	if !isBridgeMethod(method) {
 		return nil, fmt.Errorf("未知操作: %q", truncateForError(method))
 	}
 	params = normalizeParams(params)
 	switch method {
-	case "set_background_hosting", "set_hosting_intent", "stop_hosting", "retry_pending_return", "quit_app", "apply_update", "apply_update_now", "logout", "reset_identity":
+	case "preview_report", "submit_report", "dismiss_crash", "set_background_hosting", "set_hosting_intent", "stop_hosting", "retry_pending_return", "quit_app", "apply_update", "apply_update_now", "logout", "reset_identity":
 		if !b.host.trustedWindow(ctx) {
 			return nil, errors.New("请从应用窗口确认操作")
 		}
 	}
 	switch method {
-	case "set_appearance", "set_launch_at_login", "get_snapshot", "export_diagnostics", "export_diagnostics_file", "reveal_export", "get_desktop_state", "get_background_state", "get_quit_options", "get_launch_at_login", "ui_ready", "resize_popover", "open_window", "close_window", "open_external", "quit_app":
+	case "record_ui_error", "get_pending_crashes", "preview_report", "submit_report", "dismiss_crash", "set_appearance", "set_launch_at_login", "get_snapshot", "export_diagnostics", "export_diagnostics_file", "reveal_export", "get_desktop_state", "get_background_state", "get_quit_options", "get_launch_at_login", "ui_ready", "resize_popover", "open_window", "close_window", "open_external", "quit_app":
 	// open_external only hands a validated https URL to the browser; read-only users
 	// need it to reach the portal and the installer the read-only text points them to.
 	default:
 		if l := b.snapshot().View.Lifecycle; l.ReadOnly {
 			return nil, errors.New(l.ReadOnlyText)
 		}
+	}
+	if agent.IsReportMethod(method) {
+		return b.feedback(ctx, method, params)
 	}
 	if shellMethods[method] {
 		return b.callShell(ctx, method, params)
@@ -184,6 +193,8 @@ func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMes
 
 func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	switch method {
+	case "record_ui_error":
+		return b.recordUI(params)
 	case "get_background_state":
 		return b.host.desktopState().Background, nil
 	case "get_quit_options":
@@ -233,9 +244,10 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 
 	case "open_window":
 		var p struct {
-			Window  string `json:"window"`
-			Tab     string `json:"tab"`
-			Section string `json:"section"`
+			Window  string           `json:"window"`
+			Tab     string           `json:"tab"`
+			Section string           `json:"section"`
+			Prefill *feedbackPrefill `json:"prefill"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
@@ -249,6 +261,14 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 			return nil, errors.New("未知页面")
 		}
 		switch p.Section {
+		case "feedback":
+			if p.Window != windowSettings {
+				return nil, errors.New("请在设置中反馈问题")
+			}
+			p.Tab = "general"
+			b.mu.Lock()
+			b.prefill = p.Prefill
+			b.mu.Unlock()
 		case "", "update", "maintenance":
 		default:
 			return nil, errors.New("未知分区")

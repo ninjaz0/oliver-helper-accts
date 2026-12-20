@@ -231,6 +231,13 @@ func TestBridgeForwardsEveryCoreMethod(t *testing.T) {
 			t.Fatalf("%s: %v", m, err)
 		}
 		last := core.last()
+		if m == "submit_report" || m == "preview_report" {
+			var p agent.ReportParams
+			if last.method != m || json.Unmarshal(last.params, &p) != nil || p.ID != "x" || p.AppVersion != AppVersion {
+				t.Errorf("%s 未正确补充版本信息", m)
+			}
+			continue
+		}
 		if last.method != m || string(last.params) != `{"id":"x","n":1}` {
 			t.Errorf("%s forwarded as %s %s", m, last.method, last.params)
 		}
@@ -626,5 +633,60 @@ func TestQuitReturnFirstRequiresCleanupAndReceipt(t *testing.T) {
 		} else if host.quits != 0 || got.(map[string]any)["pending"] != true || got.(map[string]any)["text"] == "" {
 			t.Fatal("incomplete return did not stay pending", got)
 		}
+	}
+}
+
+func TestFeedbackBridge(t *testing.T) {
+	b, c, h := newTestBridge(t)
+	b.fallback.Dir = t.TempDir()
+	b.core = readOnlyPeer{c}
+	for _, m := range []string{"record_ui_error", "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report"} {
+		if !isBridgeMethod(m) {
+			t.Fatal(m)
+		}
+		if _, err := bcall(t, b, m, `{"message":"rt_SECRET","includeLogs":true}`); err != nil {
+			t.Fatal(m, err)
+		}
+	}
+	if strings.Contains(string(c.last().params), "SECRET") {
+		t.Fatal("日志未脱敏")
+	}
+	h.untrusted = true
+	for _, m := range []string{"dismiss_crash", "preview_report", "submit_report"} {
+		if _, err := bcall(t, b, m, "{}"); err == nil {
+			t.Fatal(m)
+		}
+	}
+	h.untrusted = false
+	if _, err := bcall(t, b, "open_window", `{"window":"settings","section":"feedback","prefill":{"kind":"error","title":"错误"}}`); err != nil || b.prefill == nil || b.prefill.Title != "错误" {
+		t.Fatal(err)
+	}
+	c.errs["preview_report"] = agent.ErrCoreNotReady
+	if _, err := bcall(t, b, "preview_report", `{"kind":"error","category":"other"}`); err != nil {
+		t.Fatal(err)
+	}
+	c.hook = func(string) { panic("令牌异常") }
+	if _, err := bcall(t, b, "get_snapshot", ""); err == nil || err.Error() != "操作异常，已记录" {
+		t.Fatal(err)
+	}
+	if list, err := agent.PendingCrashes(b.fallback.Dir); err != nil || len(list) != 1 {
+		t.Fatal(list, err)
+	}
+}
+func TestHelperExit(t *testing.T) {
+	dir := t.TempDir()
+	var h helperTail
+	_, _ = h.Write([]byte(strings.Repeat("a", 70000) + "\npassword=SECRET"))
+	if len(h.tail) != 65536 {
+		t.Fatal(len(h.tail))
+	}
+	h.exited(dir, 0)
+	h.expected.Store(true)
+	h.exited(dir, 2)
+	h.expected.Store(false)
+	h.exited(dir, -1)
+	list, err := agent.PendingCrashes(dir)
+	if err != nil || len(list) != 1 || list[0].ExitCode != -1 {
+		t.Fatal(list, err)
 	}
 }

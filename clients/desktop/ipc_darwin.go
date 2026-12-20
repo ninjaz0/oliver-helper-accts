@@ -163,7 +163,7 @@ func (c *ipcClient) Call(ctx context.Context, m string, raw json.RawMessage) (an
 // display or to use as confirmation of a completed stop.
 func decodeIPCResult(method string, data json.RawMessage) (any, error) {
 	switch method {
-	case "export_diagnostics", "check_update", "apply_update":
+	case "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report", "export_diagnostics", "check_update", "apply_update":
 		return data, nil
 	case "stop_hosting", "retry_pending_return":
 		var r agent.StopResult

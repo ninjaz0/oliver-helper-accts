@@ -588,3 +588,21 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
 /* 首帧（ui_ready 之前）不播放展开动画，保证上报的高度就是最终高度（§7.2） */
 .is-booting .notice-slot, .is-booting .drawer, .is-booting .seg__thumb,
 .is-booting .rail__pill, .is-booting .toggle, .is-booting .toggle__thumb { transition: none !important; }
+
+.modal.feedback {
+  width: min(520px, calc(100vw - 48px));
+  max-height: calc(100vh - 40px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  color: var(--ink-1);
+  font-size: var(--fs-body);
+}
+.feedback .input { display: block; width: 100%; color: var(--ink-1); }
+.feedback textarea.input { min-height: 86px; padding: 10px; resize: vertical; }
+.feedback textarea.feedback-preview { min-height: 160px; font: 12px/1.5 monospace; }
+.feedback [hidden], .crash-banner[hidden] { display: none; }
+.feedback input[type=checkbox] { vertical-align: middle; margin-right: 6px; }
+.feedback-options { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+.feedback .modal__body:empty { display: none; }
+.crash-banner { align-items: center; font-size: 12px; }
+.crash-banner .btn--sm { padding: 0 4px; }

@@ -1,17 +1,34 @@
-// Command OliverACCTS is the cross-platform (macOS + Windows) Wails v3 desktop client.
-// It renders the Graphite Tonal v1 UI
-// (docs/desktop-ui-design.md) from embedded HTML/CSS/JS.
+// Command OliverACCTS is the cross-platform Wails desktop client.
 package main
 
-import "os"
+import (
+	"fmt"
+	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
+	"os"
+	"path/filepath"
+	"runtime/debug"
+)
 
-func main() {
+func main() { os.Exit(startDesktop()) }
+func startDesktop() (code int) {
 	if handleInstaller() {
-		return
+		return 0
 	}
-	// Windows: verify the WebView2 runtime before Wails touches it (P6).
+	cfg, err := os.UserConfigDir()
+	if err != nil {
+		return 1
+	}
+	dir := filepath.Join(cfg, "oliver-accts")
+	defer agent.StartProcessLog(dir, "desktop", AppVersion)()
+	defer func() {
+		if v := recover(); v != nil {
+			agent.RecordCrash(dir, "desktop", "recovered_panic", 0, fmt.Sprint(v)+"\n"+string(debug.Stack()))
+			fmt.Fprintln(os.Stderr, "操作异常，已记录")
+			code = 1
+		}
+	}()
 	if !checkWebView2Runtime() {
-		os.Exit(1)
+		return 1
 	}
-	os.Exit(run())
+	return run()
 }
