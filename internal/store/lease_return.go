@@ -215,8 +215,15 @@ func (s *Store) finishLeaseReturn(grantID, accountID, deviceID string, generatio
 		return fmt.Errorf("%w: 请先上传并确认最新一代租约凭据", ErrConflict)
 	}
 	now := s.now().Unix()
+	// A return triggered by the end time, a suspended tenant, or a lapsed pool
+	// entitlement is an expiry; anything else is a manual revocation.
+	var expired bool
+	if err := tx.QueryRow(`SELECT (g.ends_at>0 AND g.ends_at<=?) OR t.status<>'active' OR (g.via_pool=1 AND NOT `+poolCoverSQL+`)
+		FROM grants g JOIN tenants t ON t.id=g.tenant_id WHERE g.id=?`, now, now, grantID).Scan(&expired); err != nil {
+		return err
+	}
 	status := GrantStatusRevoked
-	if l.endsAt <= now {
+	if expired {
 		status = GrantStatusExpired
 	}
 	if err := requireOne(tx.Exec(`UPDATE grants SET status=? WHERE id=? AND status IN ('active','returning')`, status, grantID)); err != nil {

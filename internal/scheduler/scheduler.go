@@ -363,9 +363,14 @@ func (c *Coordinator) sendTokens(g store.Grant, acc store.Account, bundle vault.
 	return true
 }
 
-// IssueGrant persists a pre-lease rotation independently of the grant transaction.
-// A device or quota race can fail the handoff but cannot roll back the new RT.
+// IssueGrant issues a custom-duration grant; see IssueGrantTerm.
 func (c *Coordinator) IssueGrant(ctx context.Context, accountID, deviceID, kind, scopeTenantID string, minutes int, actor string) (store.Grant, store.Account, bool, error) {
+	return c.IssueGrantTerm(ctx, accountID, deviceID, kind, scopeTenantID, store.GrantTerm{Minutes: minutes}, actor)
+}
+
+// IssueGrantTerm persists a pre-lease rotation independently of the grant transaction.
+// A device or quota race can fail the handoff but cannot roll back the new RT.
+func (c *Coordinator) IssueGrantTerm(ctx context.Context, accountID, deviceID, kind, scopeTenantID string, term store.GrantTerm, actor string) (store.Grant, store.Account, bool, error) {
 	defer c.lockAccount(accountID)()
 	var g store.Grant
 	var acc store.Account
@@ -373,12 +378,12 @@ func (c *Coordinator) IssueGrant(ctx context.Context, accountID, deviceID, kind,
 	var err error
 	switch kind {
 	case store.GrantShare:
-		g, acc, err = c.store.CreateShareGrant(accountID, deviceID, scopeTenantID, minutes, actor)
+		g, acc, err = c.store.CreateShareGrantTerm(accountID, deviceID, scopeTenantID, term, actor)
 		if err == nil {
 			acc, bundle, err = c.store.GetAccountTokens(accountID)
 		}
 	case store.GrantLease:
-		_, pre, err := c.store.ValidateGrantPreconditions(accountID, deviceID, kind, scopeTenantID, minutes)
+		_, pre, err := c.store.ValidateGrantPreconditionsTerm(accountID, deviceID, kind, scopeTenantID, term)
 		if err != nil {
 			return g, acc, false, err
 		}
@@ -394,7 +399,7 @@ func (c *Coordinator) IssueGrant(ctx context.Context, accountID, deviceID, kind,
 			return g, acc, false, err
 		}
 		bundle = res.Bundle
-		leased, updated, grantErr := c.store.CreateLeaseGrant(accountID, deviceID, scopeTenantID, minutes, rotatedGen, bundle, res.ATExpiresAt, actor)
+		leased, updated, grantErr := c.store.CreateLeaseGrantTerm(accountID, deviceID, scopeTenantID, term, rotatedGen, bundle, res.ATExpiresAt, actor)
 		if grantErr != nil {
 			return leased, updated, false, grantErr
 		}
@@ -434,6 +439,16 @@ func (c *Coordinator) PushCurrentStateToDevice(deviceID string) bool {
 	}
 	acc, bundle, err := c.store.GetAccountTokens(g.AccountID)
 	return err == nil && c.sendTokens(*g, acc, bundle)
+}
+
+// SyncGrantTerms tells devices whose grant end time changed (pool renewal or
+// shortening) to refresh: the active grant is re-sent with its new end time
+// and the grant list is refreshed for standby entries.
+func (c *Coordinator) SyncGrantTerms(deviceIDs []string) {
+	for _, id := range deviceIDs {
+		c.PushCurrentStateToDevice(id)
+		c.hub.Send(id, hub.ServerMessage{Type: "grants_updated"})
+	}
 }
 
 func (c *Coordinator) sendLeaseReturn(g store.Grant) bool {
@@ -578,7 +593,8 @@ func (c *Coordinator) runExpiryPass() {
 	}
 }
 
-// ExpireGrants also runs synchronously after a tenant suspension.
+// ExpireGrants also runs synchronously after tenant, pool, or account
+// membership changes so lapsed pool entitlements are reclaimed immediately.
 func (c *Coordinator) ExpireGrants() error {
 	expiredShares, returningLeases, lostLeases, err := c.store.ExpireGrants(int64(c.cfg.LeaseOfflineTimeout.Seconds()))
 	if err != nil {

@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS tenants (
     max_devices INTEGER NOT NULL DEFAULT 10 CHECK(max_devices >= 1),
     max_shared_grants INTEGER NOT NULL DEFAULT 10 CHECK(max_shared_grants >= 0),
     max_leases INTEGER NOT NULL DEFAULT 2 CHECK(max_leases >= 0),
+    -- Legacy column kept for compatibility; always 0. Expiry lives on tenant_pools.
     expires_at INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
@@ -30,6 +31,9 @@ CREATE TABLE IF NOT EXISTS pools (
 CREATE TABLE IF NOT EXISTS tenant_pools (
     tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     pool_id TEXT NOT NULL REFERENCES pools(id) ON DELETE CASCADE,
+    -- Per tenant x pool entitlement end (unix seconds); 0 = permanent.
+    -- Expired rows are kept so they can be renewed by editing the date.
+    expires_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (tenant_id, pool_id)
 );
 
@@ -114,6 +118,10 @@ CREATE TABLE IF NOT EXISTS grants (
     last_ack_generation INTEGER NOT NULL DEFAULT 0,
     return_uploaded_gen INTEGER NOT NULL DEFAULT 0,
     last_push_at INTEGER NOT NULL DEFAULT 0,
+    -- 1 when the grant is bound by the tenant's pool entitlement (reclaimed once no valid pool covers it).
+    via_pool INTEGER NOT NULL DEFAULT 0,
+    -- 1 when ends_at tracks the covering pools' expiry (0 = permanent while a permanent pool covers it).
+    follow_pool_expiry INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_grants_account_status ON grants(account_id, status);

@@ -1173,3 +1173,135 @@ func TestTenantLoginIsUsernamePasswordOnly(t *testing.T) {
 		t.Fatalf("new password login failed: %d %+v", code, resp)
 	}
 }
+
+func TestTenantPoolExpiryHTTPLifecycle(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	tenantID := f.device.TenantID
+	if err := f.store.CreateSession(f.sessionHash("tenant-session"), "tenant", tenantID, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	do := func(cookie, method, path string, in any, status int) map[string]any {
+		t.Helper()
+		var body []byte
+		if in != nil {
+			body, _ = json.Marshal(in)
+		}
+		req := httptest.NewRequest(method, path, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: cookie})
+		w := httptest.NewRecorder()
+		f.Handler().ServeHTTP(w, req)
+		var out map[string]any
+		_ = json.NewDecoder(w.Body).Decode(&out)
+		if w.Code != status {
+			t.Fatalf("%s %s: want %d, got %d %+v", method, path, status, w.Code, out)
+		}
+		return out
+	}
+	const admin, tenant = "admin-session", "tenant-session"
+	first := func(m map[string]any, key string) map[string]any {
+		t.Helper()
+		list, _ := m[key].([]any)
+		if len(list) == 0 {
+			t.Fatalf("%s is empty: %+v", key, m[key])
+		}
+		return list[0].(map[string]any)
+	}
+	readUntil := func(conn *websocket.Conn, match func(hub.ServerMessage) bool) hub.ServerMessage {
+		t.Helper()
+		for {
+			var m hub.ServerMessage
+			if err := wsjson.Read(ctx, conn, &m); err != nil {
+				t.Fatalf("waiting for message: %v", err)
+			}
+			if match(m) {
+				return m
+			}
+		}
+	}
+
+	pooled, _, _, err := f.store.UpsertAccount(store.AccountUpsertInput{
+		Label: "Pooled", ChatGPTAccountID: "cg-pooled", ChatGPTUserID: "u-pooled", ATExpiresAt: time.Now().Add(time.Hour).Unix(),
+		Bundle: vault.TokenBundle{AccessToken: "at-pooled", RefreshToken: "rt-pooled", ChatGPTAccountID: "cg-pooled"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside, _, _, err := f.store.UpsertAccount(store.AccountUpsertInput{
+		Label: "Outside", ChatGPTAccountID: "cg-outside", ChatGPTUserID: "u-outside",
+		Bundle: vault.TokenBundle{AccessToken: "at-outside", RefreshToken: "rt-outside", ChatGPTAccountID: "cg-outside"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Without any pool the tenant still has a working portal session.
+	st := do(tenant, http.MethodGet, "/api/state", nil, 200)
+	if pools := first(st, "tenants")["pools"].([]any); len(pools) != 0 || len(st["accounts"].([]any)) != 0 {
+		t.Fatalf("tenant without pools: %+v", st)
+	}
+	poolID := do(admin, http.MethodPost, "/api/pools", map[string]any{"name": "Plus", "accountIds": []string{pooled}}, 200)["id"].(string)
+	until := time.Now().Add(48 * time.Hour).UTC().Truncate(time.Second)
+	patchPools := func(pools []map[string]any) {
+		t.Helper()
+		do(admin, http.MethodPatch, "/api/tenants/"+tenantID, map[string]any{
+			"name": "Gateway", "status": "active", "maxDevices": 3, "pools": pools,
+		}, 200)
+	}
+	patchPools([]map[string]any{{"poolId": poolID, "expiresAt": until.Format(time.RFC3339)}})
+
+	st = do(tenant, http.MethodGet, "/api/state", nil, 200)
+	acc := first(st, "accounts")
+	if acc["atExpiresAt"] != "" || acc["availableUntil"] != until.Format(time.RFC3339) {
+		t.Fatalf("tenant view must hide the AT clock and show pool availability: %+v", acc)
+	}
+	tp := first(first(st, "tenants"), "pools")
+	if tp["poolName"] != "Plus" || tp["expired"] != false || tp["expiresAt"] != until.Format(time.RFC3339) || first(st, "tenants")["expiresAt"] != "" {
+		t.Fatalf("tenant pool binding: %+v", tp)
+	}
+	if a := first(do(admin, http.MethodGet, "/api/state", nil, 200), "accounts"); a["atExpiresAt"] == "" {
+		t.Fatalf("platform view keeps the AT clock: %+v", a)
+	}
+
+	conn := f.dial(t, ctx)
+	g := do(tenant, http.MethodPost, "/api/grants", map[string]any{
+		"accountId": pooled, "deviceId": f.device.ID, "kind": "share", "followPoolExpiry": true,
+	}, 200)
+	if g["endsAt"] != until.Format(time.RFC3339) || g["followPoolExpiry"] != true {
+		t.Fatalf("follow grant response: %+v", g)
+	}
+	grantID := g["id"].(string)
+	push := readUntil(conn, func(m hub.ServerMessage) bool { return m.Type == "token_push" })
+	if push.GrantID != grantID || push.EndsAt != until.Format(time.RFC3339) {
+		t.Fatalf("initial push: %+v", push)
+	}
+	// A platform cross-pool grant cannot follow a pool; a custom duration works.
+	do(admin, http.MethodPost, "/api/grants", map[string]any{"accountId": outside, "deviceId": f.device.ID, "kind": "share", "followPoolExpiry": true}, 400)
+	do(tenant, http.MethodPost, "/api/grants", map[string]any{"accountId": outside, "deviceId": f.device.ID, "kind": "share", "minutes": 30}, 403)
+
+	// Renewal is pushed to the device immediately with the new end time.
+	renewed := until.Add(30 * 24 * time.Hour)
+	patchPools([]map[string]any{{"poolId": poolID, "expiresAt": renewed.Format(time.RFC3339)}})
+	push = readUntil(conn, func(m hub.ServerMessage) bool { return m.Type == "token_push" })
+	if push.GrantID != grantID || push.EndsAt != renewed.Format(time.RFC3339) {
+		t.Fatalf("renewal push: %+v", push)
+	}
+	grant := first(do(tenant, http.MethodGet, "/api/state", nil, 200), "grants")
+	if grant["endsAt"] != renewed.Format(time.RFC3339) || grant["followPoolExpiry"] != true || grant["viaPool"] != true {
+		t.Fatalf("renewed grant snapshot: %+v", grant)
+	}
+
+	// Unbinding the pool reclaims the grant at once, but the tenant keeps its session.
+	patchPools([]map[string]any{})
+	wipe := readUntil(conn, func(m hub.ServerMessage) bool { return m.Type == "wipe" })
+	if wipe.GrantID != grantID {
+		t.Fatalf("reclaim wipe: %+v", wipe)
+	}
+	st = do(tenant, http.MethodGet, "/api/state", nil, 200)
+	if len(st["grants"].([]any)) != 0 || len(st["accounts"].([]any)) != 0 || len(st["devices"].([]any)) != 1 {
+		t.Fatalf("after unbinding: grants=%v accounts=%v devices=%v", st["grants"], st["accounts"], st["devices"])
+	}
+	do(tenant, http.MethodPost, "/api/grants", map[string]any{"accountId": pooled, "deviceId": f.device.ID, "kind": "share", "followPoolExpiry": true}, 403)
+}

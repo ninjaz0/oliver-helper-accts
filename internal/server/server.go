@@ -216,13 +216,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var role, tenantID, tenantName string
 	var tenantKeyVersion int64
 	if strings.TrimSpace(body.Username) != "" {
-		tid, tname, tstatus, texp, tkv, err := s.store.LookupTenantByCredentials(body.Username, body.Password)
+		tid, tname, tstatus, tkv, err := s.store.LookupTenantByCredentials(body.Username, body.Password)
 		if err != nil {
 			writeErr(w, http.StatusUnauthorized, "账号或密码错误")
 			return
 		}
-		if tstatus != "active" || (texp > 0 && texp <= s.store.Now().Unix()) {
-			writeErr(w, http.StatusForbidden, "该账号已被暂停或套餐已过期，请联系管理员")
+		// Tenants never expire; only an administrator suspension blocks login.
+		if tstatus != "active" {
+			writeErr(w, http.StatusForbidden, "该账号已被暂停，请联系管理员")
 			return
 		}
 		role = "tenant"
@@ -645,8 +646,12 @@ func (s *Server) handleAccountPatch(w http.ResponseWriter, r *http.Request, a au
 		writeErr(w, http.StatusBadRequest, oauth.SanitizeError(err))
 		return
 	}
-	if err := s.store.UpdateAccountMetaWithMode(id, body.Label, body.ProxyURL, body.DispatchMode, body.MaxShared, body.PoolIDs, a.actor()); err != nil {
+	devices, err := s.store.UpdateAccountMetaWithSync(id, body.Label, body.ProxyURL, body.DispatchMode, body.MaxShared, body.PoolIDs, a.actor())
+	if err != nil {
 		writeStoreErr(w, err)
+		return
+	}
+	if !s.applyPoolChange(w, devices) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -758,22 +763,55 @@ func parseOptionalRFC3339(raw string) (int64, error) {
 	return 0, fmt.Errorf("无效的时间格式: %s", raw)
 }
 
+// tenantPoolBody is one tenant x pool binding in a request; ExpiresAt is
+// RFC3339 or YYYY-MM-DD (end of that UTC day), "" meaning permanent.
+type tenantPoolBody struct {
+	PoolID    string `json:"poolId"`
+	ExpiresAt string `json:"expiresAt"`
+}
+
+func parseTenantPools(in []tenantPoolBody) ([]store.TenantPoolInput, error) {
+	if in == nil {
+		return nil, nil
+	}
+	out := make([]store.TenantPoolInput, 0, len(in))
+	for _, p := range in {
+		exp, err := parseOptionalRFC3339(p.ExpiresAt)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, store.TenantPoolInput{PoolID: p.PoolID, ExpiresAt: exp})
+	}
+	return out, nil
+}
+
+// applyPoolChange reclaims grants whose pool entitlement lapsed (Mode A wipe,
+// Mode B two-phase return) and syncs devices whose grant end time moved.
+func (s *Server) applyPoolChange(w http.ResponseWriter, devices []string) bool {
+	if err := s.coord.ExpireGrants(); err != nil {
+		writeStoreErr(w, err)
+		return false
+	}
+	s.coord.SyncGrantTerms(devices)
+	return true
+}
+
 func (s *Server) handleTenantCreate(w http.ResponseWriter, r *http.Request, a authCtx) {
 	var body struct {
-		Name            string   `json:"name"`
-		Username        string   `json:"username"`
-		Password        string   `json:"password"`
-		PlanName        string   `json:"planName"`
-		MaxDevices      int      `json:"maxDevices"`
-		MaxSharedGrants int      `json:"maxSharedGrants"`
-		MaxLeases       int      `json:"maxLeases"`
-		ExpiresAt       string   `json:"expiresAt"`
-		PoolIDs         []string `json:"poolIds"`
+		Name            string           `json:"name"`
+		Username        string           `json:"username"`
+		Password        string           `json:"password"`
+		PlanName        string           `json:"planName"`
+		MaxDevices      int              `json:"maxDevices"`
+		MaxSharedGrants int              `json:"maxSharedGrants"`
+		MaxLeases       int              `json:"maxLeases"`
+		PoolIDs         []string         `json:"poolIds"`
+		Pools           []tenantPoolBody `json:"pools"`
 	}
 	if !decodeJSON(w, r, &body, 16384) {
 		return
 	}
-	exp, err := parseOptionalRFC3339(body.ExpiresAt)
+	pools, err := parseTenantPools(body.Pools)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -786,8 +824,8 @@ func (s *Server) handleTenantCreate(w http.ResponseWriter, r *http.Request, a au
 		MaxDevices:      body.MaxDevices,
 		MaxSharedGrants: body.MaxSharedGrants,
 		MaxLeases:       body.MaxLeases,
-		ExpiresAt:       exp,
 		PoolIDs:         body.PoolIDs,
+		Pools:           pools,
 	}, a.actor())
 	if err != nil {
 		writeStoreErr(w, err)
@@ -799,26 +837,26 @@ func (s *Server) handleTenantCreate(w http.ResponseWriter, r *http.Request, a au
 func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a authCtx) {
 	id := r.PathValue("id")
 	var body struct {
-		Name            string   `json:"name"`
-		Username        string   `json:"username"`
-		Password        string   `json:"password"`
-		Status          string   `json:"status"`
-		PlanName        string   `json:"planName"`
-		MaxDevices      int      `json:"maxDevices"`
-		MaxSharedGrants int      `json:"maxSharedGrants"`
-		MaxLeases       int      `json:"maxLeases"`
-		ExpiresAt       string   `json:"expiresAt"`
-		PoolIDs         []string `json:"poolIds"`
+		Name            string           `json:"name"`
+		Username        string           `json:"username"`
+		Password        string           `json:"password"`
+		Status          string           `json:"status"`
+		PlanName        string           `json:"planName"`
+		MaxDevices      int              `json:"maxDevices"`
+		MaxSharedGrants int              `json:"maxSharedGrants"`
+		MaxLeases       int              `json:"maxLeases"`
+		PoolIDs         []string         `json:"poolIds"`
+		Pools           []tenantPoolBody `json:"pools"`
 	}
 	if !decodeJSON(w, r, &body, 16384) {
 		return
 	}
-	exp, err := parseOptionalRFC3339(body.ExpiresAt)
+	pools, err := parseTenantPools(body.Pools)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.store.UpdateTenant(id, store.TenantInput{
+	devices, err := s.store.UpdateTenantWithSync(id, store.TenantInput{
 		Name:            body.Name,
 		Username:        body.Username,
 		Password:        body.Password,
@@ -827,17 +865,15 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		MaxDevices:      body.MaxDevices,
 		MaxSharedGrants: body.MaxSharedGrants,
 		MaxLeases:       body.MaxLeases,
-		ExpiresAt:       exp,
 		PoolIDs:         body.PoolIDs,
-	}, a.actor()); err != nil {
+		Pools:           pools,
+	}, a.actor())
+	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	if body.Status == "suspended" || (exp > 0 && exp <= s.store.Now().Unix()) {
-		if err := s.coord.ExpireGrants(); err != nil {
-			writeStoreErr(w, err)
-			return
-		}
+	if !s.applyPoolChange(w, devices) {
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -869,8 +905,12 @@ func (s *Server) handlePoolUpdate(w http.ResponseWriter, r *http.Request, a auth
 	if !decodeJSON(w, r, &body, 16384) {
 		return
 	}
-	if err := s.store.UpdatePool(id, body.Name, body.Description, body.AccountIDs, a.actor()); err != nil {
+	devices, err := s.store.UpdatePoolWithSync(id, body.Name, body.Description, body.AccountIDs, a.actor())
+	if err != nil {
 		writeStoreErr(w, err)
+		return
+	}
+	if !s.applyPoolChange(w, devices) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -878,8 +918,12 @@ func (s *Server) handlePoolUpdate(w http.ResponseWriter, r *http.Request, a auth
 
 func (s *Server) handlePoolDelete(w http.ResponseWriter, r *http.Request, a authCtx) {
 	id := r.PathValue("id")
-	if err := s.store.DeletePool(id, a.actor()); err != nil {
+	devices, err := s.store.DeletePoolWithSync(id, a.actor())
+	if err != nil {
 		writeStoreErr(w, err)
+		return
+	}
+	if !s.applyPoolChange(w, devices) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -951,10 +995,11 @@ func (s *Server) handleDeviceRevoke(w http.ResponseWriter, r *http.Request, a au
 
 func (s *Server) handleGrantCreate(w http.ResponseWriter, r *http.Request, a authCtx) {
 	var body struct {
-		AccountID string `json:"accountId"`
-		DeviceID  string `json:"deviceId"`
-		Kind      string `json:"kind"`
-		Minutes   int    `json:"minutes"`
+		AccountID        string `json:"accountId"`
+		DeviceID         string `json:"deviceId"`
+		Kind             string `json:"kind"`
+		Minutes          int    `json:"minutes"`
+		FollowPoolExpiry bool   `json:"followPoolExpiry"`
 	}
 	if !decodeJSON(w, r, &body, 8192) {
 		return
@@ -967,7 +1012,8 @@ func (s *Server) handleGrantCreate(w http.ResponseWriter, r *http.Request, a aut
 			kind = store.GrantShare
 		}
 	}
-	g, acc, pushed, err := s.coord.IssueGrant(r.Context(), body.AccountID, body.DeviceID, kind, a.tenantID, body.Minutes, a.actor())
+	term := store.GrantTerm{Minutes: body.Minutes, FollowPoolExpiry: body.FollowPoolExpiry}
+	g, acc, pushed, err := s.coord.IssueGrantTerm(r.Context(), body.AccountID, body.DeviceID, kind, a.tenantID, term, a.actor())
 	if err != nil {
 		if errors.Is(err, store.ErrInvalid) || errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrForbidden) || errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrGenerationConflict) {
 			writeStoreErr(w, err)
@@ -977,10 +1023,12 @@ func (s *Server) handleGrantCreate(w http.ResponseWriter, r *http.Request, a aut
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id":         g.ID,
-		"status":     g.Status,
-		"generation": acc.Generation,
-		"pushed":     pushed,
+		"id":               g.ID,
+		"status":           g.Status,
+		"generation":       acc.Generation,
+		"pushed":           pushed,
+		"endsAt":           store.FormatTime(g.EndsAt),
+		"followPoolExpiry": g.FollowPoolExpiry,
 	})
 }
 

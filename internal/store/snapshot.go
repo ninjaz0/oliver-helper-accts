@@ -34,21 +34,33 @@ type SummarySnapshot struct {
 }
 
 type TenantSnapshot struct {
-	ID              string   `json:"id"`
-	Name            string   `json:"name"`
-	Username        string   `json:"username"`
-	HasPassword     bool     `json:"hasPassword"`
-	Status          string   `json:"status"`
-	PlanName        string   `json:"planName"`
-	MaxDevices      int      `json:"maxDevices"`
-	MaxSharedGrants int      `json:"maxSharedGrants"`
-	MaxLeases       int      `json:"maxLeases"`
-	ExpiresAt       string   `json:"expiresAt"`
-	PoolIDs         []string `json:"poolIds"`
-	ActiveDevices   int      `json:"activeDevices"`
-	ActiveShared    int      `json:"activeShared"`
-	ActiveLeases    int      `json:"activeLeases"`
-	CreatedAt       string   `json:"createdAt"`
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	Username        string `json:"username"`
+	HasPassword     bool   `json:"hasPassword"`
+	Status          string `json:"status"`
+	PlanName        string `json:"planName"`
+	MaxDevices      int    `json:"maxDevices"`
+	MaxSharedGrants int    `json:"maxSharedGrants"`
+	MaxLeases       int    `json:"maxLeases"`
+	// ExpiresAt is always "": tenants never expire, see Pools for per-pool expiry.
+	ExpiresAt string `json:"expiresAt"`
+	// PoolIDs lists only the currently unexpired pools.
+	PoolIDs []string `json:"poolIds"`
+	// Pools lists every bound pool including expired ones.
+	Pools         []TenantPoolSnapshot `json:"pools"`
+	ActiveDevices int                  `json:"activeDevices"`
+	ActiveShared  int                  `json:"activeShared"`
+	ActiveLeases  int                  `json:"activeLeases"`
+	CreatedAt     string               `json:"createdAt"`
+}
+
+// TenantPoolSnapshot is one tenant x pool binding; ExpiresAt "" means permanent.
+type TenantPoolSnapshot struct {
+	PoolID    string `json:"poolId"`
+	PoolName  string `json:"poolName"`
+	ExpiresAt string `json:"expiresAt"`
+	Expired   bool   `json:"expired"`
 }
 
 type PoolSnapshot struct {
@@ -60,27 +72,31 @@ type PoolSnapshot struct {
 }
 
 type AccountSnapshot struct {
-	ID               string         `json:"id"`
-	Label            string         `json:"label"`
-	Email            string         `json:"email"`
-	ChatGPTAccountID string         `json:"chatgptAccountId"`
-	PlanType         string         `json:"planType"`
-	DispatchMode     string         `json:"dispatchMode"`
-	Mode             string         `json:"mode"`
-	RefreshOwner     string         `json:"refreshOwner"`
-	Generation       int64          `json:"generation"`
-	ProxyURL         string         `json:"proxyUrl"`
-	HasRefreshToken  bool           `json:"hasRefreshToken"`
-	MaxShared        int            `json:"maxShared"`
-	ActiveGrants     int            `json:"activeGrants"`
-	ActiveUsers      int            `json:"activeUsers"`
-	ATExpiresAt      string         `json:"atExpiresAt"`
-	LastRefreshAt    string         `json:"lastRefreshAt"`
-	LastError        string         `json:"lastError"`
-	Quota            *QuotaSnapshot `json:"quota"`
-	QuotaUpdatedAt   string         `json:"quotaUpdatedAt"`
-	PoolIDs          []string       `json:"poolIds"`
-	CreatedAt        string         `json:"createdAt"`
+	ID               string `json:"id"`
+	Label            string `json:"label"`
+	Email            string `json:"email"`
+	ChatGPTAccountID string `json:"chatgptAccountId"`
+	PlanType         string `json:"planType"`
+	DispatchMode     string `json:"dispatchMode"`
+	Mode             string `json:"mode"`
+	RefreshOwner     string `json:"refreshOwner"`
+	Generation       int64  `json:"generation"`
+	ProxyURL         string `json:"proxyUrl"`
+	HasRefreshToken  bool   `json:"hasRefreshToken"`
+	MaxShared        int    `json:"maxShared"`
+	ActiveGrants     int    `json:"activeGrants"`
+	ActiveUsers      int    `json:"activeUsers"`
+	// ATExpiresAt is the internal access-token rotation deadline; "" in tenant views.
+	ATExpiresAt string `json:"atExpiresAt"`
+	// AvailableUntil is when the tenant's valid pools stop covering the account
+	// ("" = permanent). Only set in tenant views.
+	AvailableUntil string         `json:"availableUntil"`
+	LastRefreshAt  string         `json:"lastRefreshAt"`
+	LastError      string         `json:"lastError"`
+	Quota          *QuotaSnapshot `json:"quota"`
+	QuotaUpdatedAt string         `json:"quotaUpdatedAt"`
+	PoolIDs        []string       `json:"poolIds"`
+	CreatedAt      string         `json:"createdAt"`
 }
 
 type DeviceSnapshot struct {
@@ -115,6 +131,8 @@ type GrantSnapshot struct {
 	EndsAt            string `json:"endsAt"`
 	LastAckGeneration int64  `json:"lastAckGeneration"`
 	LastPushAt        string `json:"lastPushAt"`
+	ViaPool           bool   `json:"viaPool"`
+	FollowPoolExpiry  bool   `json:"followPoolExpiry"`
 }
 
 type TokenEventView struct {
@@ -173,19 +191,30 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		return snap, err
 	}
 	defer tx.Rollback()
-	// Map tenant -> pools and pool -> accounts
+	// Map tenant -> pools and pool -> accounts. A tenant view only sees its unexpired pools.
 	tenantPools := map[string][]string{}
-	rows, err := tx.Query(`SELECT tenant_id, pool_id FROM tenant_pools WHERE ?='' OR tenant_id=?`, tenantID, tenantID)
+	tenantPoolViews := map[string][]TenantPoolSnapshot{}
+	activePoolExp := map[string]int64{} // tenant view: unexpired pool -> expires_at (0 = permanent)
+	rows, err := tx.Query(`SELECT tp.tenant_id, tp.pool_id, p.name, tp.expires_at FROM tenant_pools tp JOIN pools p ON p.id = tp.pool_id
+		WHERE ?='' OR tp.tenant_id=? ORDER BY p.created_at DESC`, tenantID, tenantID)
 	if err != nil {
 		return snap, err
 	}
 	for rows.Next() {
-		var tid, pid string
-		if err := rows.Scan(&tid, &pid); err != nil {
+		var tid, pid, pname string
+		var exp int64
+		if err := rows.Scan(&tid, &pid, &pname, &exp); err != nil {
 			rows.Close()
 			return snap, err
 		}
-		tenantPools[tid] = append(tenantPools[tid], pid)
+		expired := exp > 0 && exp <= now
+		tenantPoolViews[tid] = append(tenantPoolViews[tid], TenantPoolSnapshot{PoolID: pid, PoolName: pname, ExpiresAt: FormatTime(exp), Expired: expired})
+		if !expired {
+			tenantPools[tid] = append(tenantPools[tid], pid)
+			if tenantID != "" {
+				activePoolExp[pid] = exp
+			}
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return snap, err
@@ -193,7 +222,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	poolAccounts := map[string][]string{}
 	accountPools := map[string][]string{}
 	rows, err = tx.Query(`SELECT pool_id, account_id FROM pool_accounts
-		WHERE ?='' OR pool_id IN (SELECT pool_id FROM tenant_pools WHERE tenant_id=?)`, tenantID, tenantID)
+		WHERE ?='' OR pool_id IN (SELECT pool_id FROM tenant_pools WHERE tenant_id=? AND (expires_at = 0 OR expires_at > ?))`, tenantID, tenantID, now)
 	if err != nil {
 		return snap, err
 	}
@@ -212,7 +241,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 
 	// Tenants
 	tRows, err := tx.Query(
-		`SELECT t.id, t.name, t.username, (t.password_hash <> ''), t.status, t.plan_name, t.max_devices, t.max_shared_grants, t.max_leases, t.expires_at, t.created_at,
+		`SELECT t.id, t.name, t.username, (t.password_hash <> ''), t.status, t.plan_name, t.max_devices, t.max_shared_grants, t.max_leases, t.created_at,
 		        (SELECT count(*) FROM devices d WHERE d.tenant_id=t.id AND d.status='active'),
 		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND g.kind='share' AND g.status IN ('active','standby','returning')),
 		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND g.kind='lease' AND g.status IN ('active','returning'))
@@ -223,15 +252,18 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	}
 	for tRows.Next() {
 		var ts TenantSnapshot
-		var exp, created int64
-		if err := tRows.Scan(&ts.ID, &ts.Name, &ts.Username, &ts.HasPassword, &ts.Status, &ts.PlanName, &ts.MaxDevices, &ts.MaxSharedGrants, &ts.MaxLeases, &exp, &created,
+		var created int64
+		if err := tRows.Scan(&ts.ID, &ts.Name, &ts.Username, &ts.HasPassword, &ts.Status, &ts.PlanName, &ts.MaxDevices, &ts.MaxSharedGrants, &ts.MaxLeases, &created,
 			&ts.ActiveDevices, &ts.ActiveShared, &ts.ActiveLeases); err != nil {
 			tRows.Close()
 			return snap, err
 		}
-		ts.ExpiresAt = FormatTime(exp)
 		ts.CreatedAt = FormatTime(created)
 		ts.PoolIDs = nonNilStrings(tenantPools[ts.ID])
+		ts.Pools = tenantPoolViews[ts.ID]
+		if ts.Pools == nil {
+			ts.Pools = []TenantPoolSnapshot{}
+		}
 		snap.Tenants = append(snap.Tenants, ts)
 	}
 	if err := tRows.Err(); err != nil {
@@ -244,7 +276,8 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	if tenantID == "" {
 		pRows, err = tx.Query(`SELECT id, name, description, created_at FROM pools ORDER BY created_at DESC`)
 	} else {
-		pRows, err = tx.Query(`SELECT p.id, p.name, p.description, p.created_at FROM pools p JOIN tenant_pools tp ON tp.pool_id = p.id WHERE tp.tenant_id = ? ORDER BY p.created_at DESC`, tenantID)
+		pRows, err = tx.Query(`SELECT p.id, p.name, p.description, p.created_at FROM pools p JOIN tenant_pools tp ON tp.pool_id = p.id
+			WHERE tp.tenant_id = ? AND (tp.expires_at = 0 OR tp.expires_at > ?) ORDER BY p.created_at DESC`, tenantID, now)
 	}
 	if err != nil {
 		return snap, err
@@ -285,8 +318,8 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 			 FROM accounts a
 			 JOIN pool_accounts pa ON pa.account_id = a.id
 			 JOIN tenant_pools tp ON tp.pool_id = pa.pool_id
-			 WHERE tp.tenant_id = ?
-			 ORDER BY a.created_at DESC`, tenantID,
+			 WHERE tp.tenant_id = ? AND (tp.expires_at = 0 OR tp.expires_at > ?)
+			 ORDER BY a.created_at DESC`, tenantID, now,
 		)
 	}
 	if err != nil {
@@ -315,11 +348,25 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 			}
 		}
 		as.HasRefreshToken = hasRT != 0
-		as.ATExpiresAt = FormatTime(atExp)
+		as.PoolIDs = nonNilStrings(accountPools[as.ID])
+		if tenantID == "" {
+			as.ATExpiresAt = FormatTime(atExp)
+		} else {
+			// Tenants see the real pool availability, never the internal AT rotation clock.
+			var until int64
+			for _, pid := range as.PoolIDs {
+				exp := activePoolExp[pid]
+				if exp == 0 {
+					until = 0
+					break
+				}
+				until = max(until, exp)
+			}
+			as.AvailableUntil = FormatTime(until)
+		}
 		as.LastRefreshAt = FormatTime(lastRef)
 		as.QuotaUpdatedAt = FormatTime(qUpd)
 		as.CreatedAt = FormatTime(created)
-		as.PoolIDs = nonNilStrings(accountPools[as.ID])
 		if qJSON != "" {
 			var q QuotaSnapshot
 			if json.Unmarshal([]byte(qJSON), &q) == nil {
@@ -396,14 +443,14 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	// Grants (active & returning first, then standby)
 	gRows, err := tx.Query(
 		`SELECT g.id, g.tenant_id, t.name, g.account_id, a.label, a.email, g.device_id, d.name,
-		        g.kind, g.status, g.starts_at, g.ends_at, g.last_ack_generation, g.last_push_at
+		        g.kind, g.status, g.starts_at, g.ends_at, g.last_ack_generation, g.last_push_at, g.via_pool, g.follow_pool_expiry
 		 FROM grants g
 		 JOIN tenants t ON t.id = g.tenant_id
 		 JOIN accounts a ON a.id = g.account_id
 		 JOIN devices d ON d.id = g.device_id
 		 WHERE (? = '' OR g.tenant_id = ?)
 		   AND g.status IN ('active','standby','returning')
-		 ORDER BY CASE g.status WHEN 'active' THEN 0 WHEN 'returning' THEN 1 ELSE 2 END, g.ends_at ASC`, tenantID, tenantID,
+		 ORDER BY CASE g.status WHEN 'active' THEN 0 WHEN 'returning' THEN 1 ELSE 2 END, CASE WHEN g.ends_at = 0 THEN 1 ELSE 0 END, g.ends_at ASC`, tenantID, tenantID,
 	)
 	if err != nil {
 		return snap, err
@@ -412,7 +459,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		var gs GrantSnapshot
 		var starts, ends, lastPush int64
 		if err := gRows.Scan(&gs.ID, &gs.TenantID, &gs.TenantName, &gs.AccountID, &gs.AccountLabel, &gs.AccountEmail,
-			&gs.DeviceID, &gs.DeviceName, &gs.Kind, &gs.Status, &starts, &ends, &gs.LastAckGeneration, &lastPush); err != nil {
+			&gs.DeviceID, &gs.DeviceName, &gs.Kind, &gs.Status, &starts, &ends, &gs.LastAckGeneration, &lastPush, &gs.ViaPool, &gs.FollowPoolExpiry); err != nil {
 			gRows.Close()
 			return snap, err
 		}

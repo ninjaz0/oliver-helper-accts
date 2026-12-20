@@ -4,6 +4,7 @@ import {
   fmtDateTime,
   fmtRelative,
   fmtRemaining,
+  fmtPoolExpiry,
   portalDispatchModeMeta,
   portalAccountModeMeta,
   portalGrantKindMeta,
@@ -204,12 +205,42 @@ tenantSelect.addEventListener('change', () => {
   render();
 });
 
+// Latest-ending binding first; permanent bindings ('' expiry) win.
+function widestBinding(bindings) {
+  let best = null;
+  for (const b of bindings) {
+    if (!best || !b.expiresAt || (best.expiresAt && Date.parse(b.expiresAt) > Date.parse(best.expiresAt))) best = b;
+    if (!best.expiresAt) break;
+  }
+  return best;
+}
+
+// Builds the tenant's view for both a tenant login and a platform preview.
+// Only accounts covered by an unexpired pool are usable; each carries the
+// covering pool's name and real availability (never the internal AT clock).
 function tenantContext(source, tenant) {
-  const pools = new Set(tenant.poolIds);
+  const poolNames = new Map(source.pools.map((p) => [p.id, p.name]));
+  const pools = (tenant.pools || []).map((b) => ({ ...b, poolName: b.poolName || poolNames.get(b.poolId) || '号池' }));
+  const activePools = pools.filter((b) => !b.expired);
+  const accounts = [];
+  for (const a of source.accounts) {
+    const covering = activePools.filter((b) => a.poolIds?.includes(b.poolId));
+    if (!covering.length) continue;
+    const best = widestBinding(covering);
+    accounts.push({
+      ...a,
+      poolIds: covering.map((b) => b.poolId),
+      poolName: best.poolName,
+      // The server computes this for tenant sessions; derive it for platform previews.
+      availableUntil: source.role === 'tenant' ? (a.availableUntil || '') : (best.expiresAt || ''),
+    });
+  }
   return {
     tenant,
+    pools,
+    activePools,
     agentEndpoint: source.agentEndpoint,
-    accounts: source.accounts.filter((a) => a.poolIds?.some((id) => pools.has(id))),
+    accounts,
     devices: source.devices.filter((d) => d.tenantId === tenant.id),
     grants: source.grants.filter((g) => g.tenantId === tenant.id),
     auditLogs: source.auditLogs.filter((log) => log.tenantId === tenant.id),
@@ -241,9 +272,8 @@ function render() {
     tenantSelect.replaceChildren();
   }
   $('#portal-tenant-name').textContent = tenant ? tenant.name : 'Oliver ACCTS';
-  $('#portal-tenant-meta').textContent = tenant
-    ? `${tenant.planName}${tenant.expiresAt ? ` · 至 ${fmtDateTime(tenant.expiresAt)}` : ''}`
-    : '';
+  // The tenant account itself never expires; validity lives on each pool.
+  $('#portal-tenant-meta').textContent = tenant ? tenant.planName : '';
   const content = $('#portal-content');
   if (!tenant) {
     content.innerHTML = `
@@ -287,11 +317,38 @@ function render() {
 
     <section class="panel">
       <div class="panel__head">
+        <h2 class="panel__title">我的号池</h2>
+        <span class="field__hint">${snap.activePools.length} 个有效</span>
+      </div>
+      ${snap.pools.length === 0
+        ? `<div class="empty"><div class="empty__title">暂未开通号池</div><div class="empty__desc">请联系管理员开通账号池。</div></div>`
+        : `<div class="portal-pool-grid">
+            ${snap.pools.map((b) => {
+              const { label, cls } = b.expired ? { label: '已过期', cls: 'badge--danger' } : fmtPoolExpiry(b.expiresAt);
+              const count = b.expired ? 0 : snap.accounts.filter((a) => a.poolIds.includes(b.poolId)).length;
+              return `<div class="pool-card ${b.expired ? 'is-expired' : ''}">
+                <div class="pool-card__head">
+                  <span class="pool-card__name">${esc(b.poolName)}</span>
+                  <span class="badge ${cls}">${esc(label)}</span>
+                </div>
+                <div class="pool-card__meta">
+                  <span>${b.expired ? '续期后恢复可用' : `${count} 个可用账号`}</span>
+                  <span class="num">${b.expiresAt ? `${b.expired ? '已于' : '至'} ${esc(fmtDateTime(b.expiresAt))}` : '长期有效'}</span>
+                </div>
+              </div>`;
+            }).join('')}
+          </div>`}
+    </section>
+
+    <section class="panel">
+      <div class="panel__head">
         <h2 class="panel__title">可用账号</h2>
-        <button type="button" class="btn btn--primary btn--sm" data-p-action="grant">分配授权</button>
+        <button type="button" class="btn btn--primary btn--sm" data-p-action="grant" ${snap.accounts.length ? '' : 'disabled'}>分配授权</button>
       </div>
       ${snap.accounts.length === 0
-        ? `<div class="empty"><div class="empty__title">暂无可用账号</div></div>`
+        ? snap.activePools.length === 0
+          ? `<div class="empty"><div class="empty__title">当前暂无有效账号池</div><div class="empty__desc">请联系管理员开通或续期，设备与历史记录不受影响。</div></div>`
+          : `<div class="empty"><div class="empty__title">暂无可用账号</div></div>`
         : `<div class="portal-account-grid">
             ${snap.accounts.map((a) => {
               const dm = portalDispatchModeMeta(a.dispatchMode);
@@ -315,7 +372,7 @@ function render() {
                 </div>
                 ${renderQuotaMini(a.quota, state.quotaRefreshing && !a.quota)}
                 <div class="acc-tile__foot">
-                  <span class="muted">${a.atExpiresAt ? esc(fmtRemaining(a.atExpiresAt)) : '正常'}</span>
+                  <span class="acc-tile__pool" title="所属号池有效期">${esc(a.poolName)} · ${esc(fmtPoolExpiry(a.availableUntil).label)}</span>
                   <button type="button" class="btn btn--sm" data-p-assign="${esc(a.id)}" ${canAssign ? '' : 'disabled'}>分配</button>
                 </div>
               </div>`;
@@ -344,7 +401,10 @@ function render() {
                   <span class="badge ${portalGrantKindMeta(g.kind).cls}">${portalGrantKindMeta(g.kind).label}</span>
                   <span class="badge ${grantStatusMeta(g.status).cls}">${esc(grantStatusMeta(g.status).label)}</span>
                 </td>
-                <td class="num">${esc(fmtRemaining(g.endsAt))}</td>
+                <td class="num">
+                  <div>${g.endsAt ? esc(fmtRemaining(g.endsAt)) : '永久'}</div>
+                  ${g.followPoolExpiry ? '<div class="cell-sub">跟随号池</div>' : ''}
+                </td>
                 <td>
                   <div class="row-actions">
                     ${g.kind === 'share' ? `<button type="button" class="btn btn--sm" data-p-rotate="${esc(g.id)}">换号</button>` : ''}
@@ -419,6 +479,8 @@ function openGrantModal(preselectAccountId = '') {
   const preAcc = snap.accounts.find((a) => a.id === preselectAccountId);
   let kind = preAcc?.dispatchMode === 'lease' ? 'lease' : 'share';
   let minutes = 1440;
+  // Tenant grants follow the pool's expiry by default.
+  let follow = true;
 
   function draw(accountId = preselectAccountId, deviceId = '') {
     const eligible = snap.accounts.filter((a) => {
@@ -427,6 +489,8 @@ function openGrantModal(preselectAccountId = '') {
       return a.dispatchMode === 'lease' && a.mode === 'idle' && a.hasRefreshToken;
     });
     const eligibleDevices = snap.devices.filter((d) => d.status === 'active' && (kind === 'share' || !leased.has(d.id)));
+    const selected = eligible.find((a) => a.id === accountId) || (accountId ? null : eligible[0]) || null;
+    const until = selected?.availableUntil || '';
     openModal(
       '分配授权',
       `
@@ -463,8 +527,15 @@ function openGrantModal(preselectAccountId = '') {
             </select>
           </div>
           <div class="field">
-            <label class="field__label" for="pg-min">时长（分钟）</label>
-            <input id="pg-min" class="input num" type="number" min="1" max="43200" value="${minutes}">
+            <span class="field__label">有效期</span>
+            <div class="segmented" id="pg-term">
+              <button type="button" class="segmented__item ${follow ? 'is-active' : ''}" data-term="follow">跟随号池到期</button>
+              <button type="button" class="segmented__item ${follow ? '' : 'is-active'}" data-term="custom">自定义时长</button>
+            </div>
+            ${follow
+              ? `<span class="field__hint">${!selected ? '请选择账号' : until ? `随号池于 ${esc(fmtDateTime(until))} 到期，续期后自动顺延` : '号池永久有效，授权长期有效直至收回'}</span>`
+              : `<input id="pg-min" class="input num" type="number" min="1" max="43200" value="${minutes}" aria-label="时长（分钟）">
+                 <span class="field__hint">单位：分钟，最长 30 天${until ? `；不会超过号池到期时间 ${esc(fmtDateTime(until))}` : ''}</span>`}
           </div>
           <div id="pg-err" class="form-error" hidden></div>
         </form>
@@ -472,13 +543,28 @@ function openGrantModal(preselectAccountId = '') {
       `<button type="button" class="btn" id="pg-cancel">取消</button>
        <button type="submit" form="pg-form" class="btn btn--primary" id="pg-submit" ${eligible.length && eligibleDevices.length ? '' : 'disabled'}>确认</button>`
     );
+    const readMinutes = () => {
+      const el = $('#pg-min');
+      if (el) minutes = Number(el.value) || minutes;
+    };
     $('#pg-cancel').addEventListener('click', closeModal);
     $('#pg-kind').addEventListener('click', (e) => {
       const b = e.target.closest('[data-k]');
       if (!b || b.dataset.k === kind || $('#pg-submit').dataset.origText) return;
       kind = b.dataset.k;
-      minutes = Number($('#pg-min').value);
+      readMinutes();
       draw($('#pg-acc').value || accountId, $('#pg-dev').value);
+    });
+    $('#pg-term').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-term]');
+      if (!b || (b.dataset.term === 'follow') === follow || $('#pg-submit').dataset.origText) return;
+      readMinutes();
+      follow = b.dataset.term === 'follow';
+      draw($('#pg-acc').value, $('#pg-dev').value);
+    });
+    $('#pg-acc').addEventListener('change', () => {
+      readMinutes();
+      draw($('#pg-acc').value, $('#pg-dev').value);
     });
     $('#pg-form').addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -495,12 +581,9 @@ function openGrantModal(preselectAccountId = '') {
             !current.devices.some((d) => d.id === deviceId && d.status === 'active')) {
           throw new Error('租户资源已变更，请重新选择账号和设备。');
         }
-        await api.createGrant({
-          accountId,
-          deviceId,
-          kind,
-          minutes: Number($('#pg-min').value) || 60,
-        });
+        await api.createGrant(follow
+          ? { accountId, deviceId, kind, followPoolExpiry: true }
+          : { accountId, deviceId, kind, minutes: Number($('#pg-min')?.value) || 60, followPoolExpiry: false });
         toast('授权分配成功', 'success');
         if (btn.isConnected) closeModal();
         await refresh(true);

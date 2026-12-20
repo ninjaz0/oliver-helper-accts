@@ -435,3 +435,36 @@ func TestReauthWaitsForInFlightRotation(t *testing.T) {
 		t.Fatalf("incorrect login state, generation=%d error=%v", a.Generation, err)
 	}
 }
+
+func TestFollowPoolLeaseFailsFastAndFollowsPool(t *testing.T) {
+	var calls atomic.Int32
+	c, id, dev := newTestLeaseCoordinator(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		json.NewEncoder(w).Encode(map[string]string{"access_token": "new-at", "refresh_token": "new-rt"})
+	})
+	follow := store.GrantTerm{FollowPoolExpiry: true}
+	// Outside every tenant pool: a tenant may not assign it and a platform
+	// cross-pool lease cannot follow a pool; both fail before consuming the RT.
+	if _, _, _, err := c.IssueGrantTerm(t.Context(), id, dev.ID, store.GrantLease, dev.TenantID, follow, "tenant"); !errors.Is(err, store.ErrForbidden) {
+		t.Fatalf("tenant lease outside pools: %v", err)
+	}
+	if _, _, _, err := c.IssueGrantTerm(t.Context(), id, dev.ID, store.GrantLease, "", follow, "platform"); !errors.Is(err, store.ErrInvalid) {
+		t.Fatalf("cross-pool follow lease: %v", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatal("rejected lease consumed RT")
+	}
+	pool, err := c.store.CreatePool("LeasePool", "", []string{id}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	until := c.store.Now().Add(72 * time.Hour).Unix()
+	if err := c.store.UpdateTenant(dev.TenantID, store.TenantInput{Name: "Test", Status: "active", MaxDevices: 10, MaxSharedGrants: 4, MaxLeases: 2,
+		Pools: []store.TenantPoolInput{{PoolID: pool, ExpiresAt: until}}}, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	g, _, _, err := c.IssueGrantTerm(t.Context(), id, dev.ID, store.GrantLease, dev.TenantID, follow, "tenant")
+	if err != nil || g.EndsAt != until || !g.FollowPoolExpiry || !g.ViaPool || calls.Load() != 1 {
+		t.Fatalf("follow lease: %+v err=%v calls=%d", g, err, calls.Load())
+	}
+}

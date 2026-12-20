@@ -201,20 +201,24 @@ func TestRevokedCertCannotReEnrollAndCertRenew(t *testing.T) {
 	}
 }
 
-func TestTenantSuspensionExpiryAndKeyVersionRace(t *testing.T) {
+func TestTenantSuspensionAndKeyVersionRaceWithoutTenantExpiry(t *testing.T) {
 	st := openTestStore(t)
 	now := time.Date(2026, 12, 19, 15, 0, 0, 0, time.UTC)
 	st.SetClock(func() time.Time { return now })
 
+	poolID, err := st.CreatePool("LifePool", "", nil, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
 	tenID, err := st.CreateTenant(TenantInput{
 		Name: "LifeTenant", Username: "life", Password: "life-pass-1",
 		MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 1,
-		ExpiresAt: now.Add(2 * time.Hour).Unix(),
+		Pools: []TenantPoolInput{{PoolID: poolID, ExpiresAt: now.Add(2 * time.Hour).Unix()}},
 	}, "platform")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, _, kv1, err := st.LookupTenantByCredentials("life", "life-pass-1")
+	_, _, _, kv1, err := st.LookupTenantByCredentials("life", "life-pass-1")
 	if err != nil || kv1 != 1 {
 		t.Fatalf("expected kv=1, got %d err=%v", kv1, err)
 	}
@@ -226,7 +230,7 @@ func TestTenantSuspensionExpiryAndKeyVersionRace(t *testing.T) {
 	// and every existing browser session is revoked immediately.
 	if err := st.UpdateTenant(tenID, TenantInput{
 		Name: "LifeTenant", Password: "life-pass-2", Status: "active", PlanName: "Pro",
-		MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 1, ExpiresAt: now.Add(2 * time.Hour).Unix(),
+		MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 1,
 	}, "platform"); err != nil {
 		t.Fatal(err)
 	}
@@ -236,10 +240,10 @@ func TestTenantSuspensionExpiryAndKeyVersionRace(t *testing.T) {
 	if _, _, _, err := st.LookupSession("sess-before-change"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("password change must revoke existing sessions, got %v", err)
 	}
-	if _, _, _, _, _, err := st.LookupTenantByCredentials("life", "life-pass-1"); !errors.Is(err, ErrNotFound) {
+	if _, _, _, _, err := st.LookupTenantByCredentials("life", "life-pass-1"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("old password must no longer authenticate, got %v", err)
 	}
-	if _, _, _, _, kv, err := st.LookupTenantByCredentials("life", "life-pass-2"); err != nil || kv != 2 {
+	if _, _, _, kv, err := st.LookupTenantByCredentials("life", "life-pass-2"); err != nil || kv != 2 {
 		t.Fatalf("new password must authenticate with kv=2, got kv=%d err=%v", kv, err)
 	}
 
@@ -252,7 +256,6 @@ func TestTenantSuspensionExpiryAndKeyVersionRace(t *testing.T) {
 	}
 	if err := st.UpdateTenant(tenID, TenantInput{
 		Name: "LifeTenant", Status: "suspended", PlanName: "Pro", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 1,
-		ExpiresAt: now.Add(2 * time.Hour).Unix(),
 	}, "platform"); err != nil {
 		t.Fatal(err)
 	}
@@ -260,10 +263,14 @@ func TestTenantSuspensionExpiryAndKeyVersionRace(t *testing.T) {
 		t.Fatal("expected suspended tenant session to fail lookup")
 	}
 
-	// Re-activate, create session, then advance clock past tenant expiry -> must reject!
+	if err := st.CreateTenantSession("sess-suspended", tenID, 2, time.Hour); !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "暂停") {
+		t.Fatalf("suspended tenant must not get a session, got %v", err)
+	}
+
+	// Re-activate, create session, then advance clock past the only pool's expiry:
+	// the tenant account itself never expires, so the session stays valid.
 	if err := st.UpdateTenant(tenID, TenantInput{
 		Name: "LifeTenant", Status: "active", PlanName: "Pro", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 1,
-		ExpiresAt: now.Add(2 * time.Hour).Unix(),
 	}, "platform"); err != nil {
 		t.Fatal(err)
 	}
@@ -271,8 +278,15 @@ func TestTenantSuspensionExpiryAndKeyVersionRace(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = now.Add(3 * time.Hour)
-	if _, _, _, err := st.LookupSession("sess-exp"); !errors.Is(err, ErrForbidden) {
-		t.Fatalf("expected expired tenant session rejected with ErrForbidden, got %v", err)
+	if role, tid, _, err := st.LookupSession("sess-exp"); err != nil || role != "tenant" || tid != tenID {
+		t.Fatalf("tenant session must survive pool expiry, got %s/%s err=%v", role, tid, err)
+	}
+	if err := st.CreateTenantSession("sess-after-pool-expiry", tenID, 2, time.Hour); err != nil {
+		t.Fatalf("login must still work after every pool expired: %v", err)
+	}
+	var tenantExp int64
+	if err := st.db.QueryRow(`SELECT expires_at FROM tenants WHERE id=?`, tenID).Scan(&tenantExp); err != nil || tenantExp != 0 {
+		t.Fatalf("tenants.expires_at must stay 0, got %d err=%v", tenantExp, err)
 	}
 }
 
@@ -1514,7 +1528,7 @@ func TestCreateTenantRequiresCredentialsAndDisablesLegacyKey(t *testing.T) {
 	if err := st.UpdateTenant(id1, TenantInput{Name: "KeyA", Username: "", Status: "active", MaxDevices: 10}, "platform"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, _, _, err := st.LookupTenantByCredentials("key-a", "password-a1"); err != nil {
+	if _, _, _, _, err := st.LookupTenantByCredentials("key-a", "password-a1"); err != nil {
 		t.Fatalf("username must survive an empty update, got %v", err)
 	}
 
@@ -1531,7 +1545,7 @@ func TestCreateTenantRequiresCredentialsAndDisablesLegacyKey(t *testing.T) {
 	if err := st.UpdateTenant("ten_legacy", TenantInput{Name: "Legacy", Username: "legacy", Password: "password-l1", Status: "active", MaxDevices: 10}, "platform"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, _, _, err := st.LookupTenantByCredentials("legacy", "password-l1"); err != nil {
+	if _, _, _, _, err := st.LookupTenantByCredentials("legacy", "password-l1"); err != nil {
 		t.Fatalf("legacy tenant should log in after configuring credentials, got %v", err)
 	}
 }

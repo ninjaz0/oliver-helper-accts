@@ -1,6 +1,10 @@
 package store
 
 // ExpireGrants classifies each grant exactly once under a single write lock.
+// A grant expires when its end time passes (ends_at = 0 is permanent), its
+// tenant is suspended, or, for pool-bound grants, no unexpired tenant pool
+// covers its account any more. Cross-pool grants issued explicitly by the
+// platform (via_pool = 0) are not affected by pool changes.
 // Undelivered leases are reclaimed locally and need no device notification.
 func (s *Store) ExpireGrants(offlineThresholdSec int64) (expiredShares, returningLeases, lostLeases []Grant, err error) {
 	tx, err := s.db.Begin()
@@ -12,7 +16,7 @@ func (s *Store) ExpireGrants(offlineThresholdSec int64) (expiredShares, returnin
 	cutoff := now - offlineThresholdSec
 	rows, err := tx.Query(`WITH candidates AS (SELECT g.id, g.tenant_id, g.account_id, g.device_id, g.kind, g.status, g.starts_at, g.ends_at,
 		g.last_ack_generation, g.last_push_at, g.created_at,
-		(g.ends_at<=? OR t.status<>'active' OR (t.expires_at<>0 AND t.expires_at<=?)) AS expired,
+		((g.ends_at>0 AND g.ends_at<=?) OR t.status<>'active' OR (g.via_pool=1 AND NOT `+poolCoverSQL+`)) AS expired,
 		(g.kind='lease' AND ?>0 AND g.starts_at<? AND d.last_seen_at<?) AS offline
 		FROM grants g JOIN tenants t ON t.id=g.tenant_id JOIN devices d ON d.id=g.device_id
 		WHERE g.status IN ('active','standby','returning'))
@@ -62,7 +66,7 @@ func (s *Store) ExpireGrants(offlineThresholdSec int64) (expiredShares, returnin
 		var action string
 		switch {
 		case g.Kind == GrantShare:
-			action = "共享授权到期或租户停用"
+			action = "共享授权到期、号池失效或租户停用"
 			_, err = tx.Exec(`UPDATE accounts SET mode='idle', updated_at=? WHERE id=? AND mode='shared'
 				AND NOT EXISTS(SELECT 1 FROM grants WHERE account_id=? AND kind='share' AND status IN ('active','standby'))`, now, g.AccountID, g.AccountID)
 		case g.Status == GrantStatusReturning:

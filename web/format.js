@@ -51,6 +51,37 @@ export function fmtRemaining(iso, nowMs = Date.now()) {
   return remHr > 0 ? `剩 ${days} 天 ${remHr} 小时` : `剩 ${days} 天`;
 }
 
+// Local calendar date (YYYY-MM-DD) for an RFC3339 instant, as used by <input type="date">.
+export function fmtDate(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+// End of the given local calendar day (23:59:59) as RFC3339, so a date picked
+// in UTC+8 is not shifted by the timezone offset. '' stays '' (permanent).
+export function endOfLocalDayISO(dateStr) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr || '');
+  if (!m) return '';
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 23, 59, 59).toISOString();
+}
+
+// Pool entitlement status: 永久 / 已过期 / 剩 X 天 (within 30 days) / 至 YYYY-MM-DD.
+export function fmtPoolExpiry(iso, nowMs = Date.now()) {
+  if (!iso) return { label: '永久', cls: 'badge--success', expired: false };
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return { label: '—', cls: 'badge--neutral', expired: false };
+  if (t <= nowMs) return { label: '已过期', cls: 'badge--danger', expired: true };
+  const days = (t - nowMs) / 86400000;
+  if (days <= 30) {
+    const label = days >= 2 ? `剩 ${Math.floor(days)} 天` : fmtRemaining(iso, nowMs);
+    return { label, cls: days <= 7 ? 'badge--warn' : 'badge--brand', expired: false };
+  }
+  return { label: `至 ${fmtDate(iso)}`, cls: 'badge--brand', expired: false };
+}
+
 export function shortID(s, len = 12) {
   if (!s) return '—';
   return s.length > len ? `${s.slice(0, len)}…` : s;

@@ -45,6 +45,7 @@
   ```
   - 平台管理员：`role: "platform"`, `tenantId: ""`
   - 租户管理员/客户：`role: "tenant"`, `tenantId: "t_..."`, `tenantName: "研发团队"`
+  - 用户（租户）账号长期有效、没有到期日：即使没有任何号池或号池已全部过期，仍可登录门户与桌面客户端、保持设备绑定并查看历史；仅当管理员将 `status` 设为 `suspended` 时返回 `403`「该账号已被暂停，请联系管理员」。
 
 ### `POST /api/auth/logout`
 - 请求：`{}`
@@ -87,8 +88,12 @@
       "maxDevices": 10,
       "maxSharedGrants": 10,
       "maxLeases": 2,
-      "expiresAt": "2027-01-19T00:00:00Z",
+      "expiresAt": "",
       "poolIds": ["pool_xxx"],
+      "pools": [
+        { "poolId": "pool_xxx", "poolName": "Plus 共享池", "expiresAt": "2027-01-20T15:59:59Z", "expired": false },
+        { "poolId": "pool_old", "poolName": "Pro 体验池", "expiresAt": "2026-12-01T15:59:59Z", "expired": true }
+      ],
       "activeDevices": 3,
       "activeShared": 2,
       "activeLeases": 1,
@@ -119,6 +124,7 @@
       "activeGrants": 2,
       "activeUsers": 2,
       "atExpiresAt": "2026-12-20T01:00:00Z",
+      "availableUntil": "",
       "lastRefreshAt": "2026-12-19T14:50:00Z",
       "lastError": "",
       "quota": {
@@ -178,7 +184,9 @@
       "startsAt": "2026-12-19T12:00:00Z",
       "endsAt": "2026-12-20T12:00:00Z",
       "lastAckGeneration": 4,
-      "lastPushAt": "2026-12-19T14:50:02Z"
+      "lastPushAt": "2026-12-19T14:50:02Z",
+      "viaPool": true,
+      "followPoolExpiry": false
     }
   ],
   "tokenEvents": [
@@ -208,6 +216,13 @@
 }
 ```
 > 注意：`quota` 字段如果从未探测过，为 `null`；前端展示为“未探测”。`accounts` 在租户视角下不会暴露 `proxyUrl` 和非本租户账号池的账号。
+>
+> 号池有效期字段：
+> - `tenants[].expiresAt` 固定为 `""`（租户本身不再有有效期，保留字段仅为兼容）。
+> - `tenants[].pools` 列出该租户绑定的全部号池（含已过期，`expired: true`），`expiresAt` 为该「租户 × 号池」的到期时间，`""` 表示永久。到期后绑定不会被删除，管理员修改日期即可续期。
+> - `tenants[].poolIds` 仅包含当前**未过期**的号池 ID。
+> - 租户视角下 `accounts` 只包含未过期号池内的账号，`poolIds` 只含有效号池，`atExpiresAt` 恒为 `""`（不向客户暴露内部 AT 轮换时间）；`availableUntil` 为覆盖该账号的有效号池中最晚的到期时间（任一覆盖号池为永久则为 `""`）。平台视角保留 `atExpiresAt`，`availableUntil` 为 `""`。`pools` 也只包含有效号池。
+> - `grants[].endsAt` 为 `""` 表示永久授权（只会因手动收回、租户暂停或所属号池失效而结束）；`viaPool` 表示授权受号池约束；`followPoolExpiry` 表示授权跟随号池到期。
 
 ---
 
@@ -297,11 +312,16 @@
 ## 4. 租户与账号池接口（仅平台管理员）
 
 - **`POST /api/tenants`**
-  - 请求：`{"name": "Acme 研发组", "username": "acme", "password": "至少 6 位", "planName": "Team Pro", "maxDevices": 10, "expiresAt": "2027-01-19T00:00:00Z", "poolIds": ["pool_xxx"]}`（`username` 与 `password` 必填；`expiresAt` 可空字符串表示永不过期；不设 A/B 授权数量上限）
+  - 请求：`{"name": "Acme 研发组", "username": "acme", "password": "至少 6 位", "planName": "Team Pro", "maxDevices": 10, "pools": [{"poolId": "pool_xxx", "expiresAt": "2027-01-20T15:59:59Z"}, {"poolId": "pool_yyy", "expiresAt": ""}]}`（`username` 与 `password` 必填；不设 A/B 授权数量上限）
+    - `pools[].expiresAt`：该号池对该租户的到期时间，RFC3339 或 `YYYY-MM-DD`（按 UTC 当天 23:59:59），空字符串表示永久。管理控制台按浏览器本地时区取所选日期的 23:59:59 再转成 RFC3339 提交。
+    - 兼容旧请求：只传 `poolIds` 时，新增号池为永久、保留号池沿用原到期时间。租户本身没有有效期，旧的 `expiresAt` 字段会被忽略。
   - 响应 `200`：`{"id": "ten_xxx"}`
 - **`PATCH /api/tenants/{id}`**
-  - 请求：`{"name": "...", "username": "...", "password": "留空不修改", "status": "active"|"suspended", "planName": "...", "maxDevices": 10, "expiresAt": "...", "poolIds": ["pool_xxx"]}`
+  - 请求：`{"name": "...", "username": "...", "password": "留空不修改", "status": "active"|"suspended", "planName": "...", "maxDevices": 10, "pools": [{"poolId": "pool_xxx", "expiresAt": "..."}]}`
+  - `pools` 会整体替换该租户的号池绑定（未出现的号池解除绑定）；`pools` 与 `poolIds` 都省略时保持绑定不变。
   - 响应 `200`：`{"ok": true}`（修改密码会立即吊销该租户全部浏览器会话；已配置的登录账号不可清空）
+  - 保存后立即对账：跟随号池到期的授权同步新到期时间（续期顺延、改永久变为永久、缩短压低），自定义时长授权只会被压低到号池到期时间，并向在线设备推送新的截止时间；已无任何有效号池覆盖的授权立即收回（A 模式下发 `wipe`，B 模式进入两阶段归还 `returning`）。
+- 号池到期、取消租户绑定、从号池移除账号（`PATCH /api/pools/{id}` 或 `PATCH /api/accounts/{id}` 的 `poolIds`）、删除号池（`DELETE /api/pools/{id}`）都会触发同样的对账与收回。平台管理员跨池直派的授权（`viaPool: false`）不受号池变更影响。
 - **`POST /api/pools`**
   - 请求：`{"name": "Plus 共享池", "description": "...", "accountIds": ["acc_xxx"]}`
   - 响应 `200`：`{"id": "pool_xxx"}`
@@ -334,16 +354,19 @@
       "accountId": "acc_xxx",
       "deviceId": "dev_xxx",
       "kind": "share",
-      "minutes": 1440
+      "minutes": 1440,
+      "followPoolExpiry": false
     }
     ```
     - `kind`：`"share"`（模式 A：共享下发 AT）或 `"lease"`（模式 B：独占租约，先强刷一代再转交 RT）
-    - `minutes`：1 到 43200（30 天）
+    - `followPoolExpiry`：`true` 时授权跟随号池到期，忽略 `minutes`：截止时间为覆盖该账号的有效号池中最晚的到期时间，任一覆盖号池为永久则授权永久（`endsAt: ""`）；之后号池续期/缩短/改永久会自动同步。要求账号在设备所属租户的有效号池内，否则返回 `400`。
+    - `minutes`：`followPoolExpiry` 为 `false`（默认）时必填，1 到 43200（30 天）；若授权受号池约束，超过号池到期时间的部分会被截断。
   - 约束：
     - A/B 模式在同一账号上互斥；`lease` 要求账号当前为 `idle` 且拥有真实 `refresh_token`。
     - 每台设备同一时刻最多持有 1 个活跃授权（避免本地 `~/.codex/auth.json` 冲突）。
-    - 租户需在有效期内、状态 `active`（不限制 A 共享账号并发数与租户 A/B 授权上限）。
-  - 响应 `200`：`{"id": "grt_xxx", "generation": 5, "pushed": true}`
+    - 租户状态需为 `active`（不限制 A 共享账号并发数与租户 A/B 授权上限）。
+    - 租户自助发放时账号必须位于本租户**未过期**的号池中，否则返回 `403`「该账号不在本租户的有效账号池中或所属号池已过期」。平台管理员发放给租户有效号池内的账号时同样受号池约束（`viaPool: true`）；发放给号池外账号视为跨池特批（`viaPool: false`），只能自定义时长，且不会因号池变更被收回。
+  - 响应 `200`：`{"id": "grt_xxx", "status": "active", "generation": 5, "pushed": true, "endsAt": "2027-01-20T15:59:59Z", "followPoolExpiry": true}`
 - **`POST /api/grants/{id}/release`**
   - 请求：`{"force": false}`
   - 行为：
@@ -351,7 +374,8 @@
     - 模式 B（`force: false`）：将授权置为 `returning` 并向在线设备推送 `lease_return`，等待设备回传最新 RT 并清空本地文件后收回刷新权；若设备已离线，前端可提示等待上线或使用 `force: true`（强制转为 `lease_lost` 并提醒管理员重登）。
   - 响应 `200`：`{"ok": true, "status": "revoked"|"returning"|"lease_lost"}`
 - **`POST /api/grants/{id}/rotate`**（仅模式 A，可选换号调度）
-  - 请求：`{"targetAccountId": ""}`（为空则自动从同池选择可用且额度充足的健康账号）
+  - 请求：`{"targetAccountId": ""}`（为空则自动从同一有效号池选择可用且额度充足的健康账号；已过期号池内的账号不可作为目标）
+  - 新授权继承原授权的号池约束：跟随号池到期的授权对齐目标账号的号池到期时间，自定义时长授权保留原截止时间并按目标账号的号池到期时间截断。
   - 响应 `200`：`{"ok": true, "grantId": "grt_new", "accountId": "acc_new"}`
 
 ---
@@ -360,8 +384,10 @@
 
 客户门户复用上述 `/api/auth/*`、`/api/state`、`/api/codes`、`/api/devices/{id}/revoke`、`/api/grants`、`/api/grants/{id}/release` 接口：
 - 使用租户账号密码登录后，`/api/state` 自动限定为本租户数据（`role: "tenant"`），包含：
-  - 本租户套餐与配额状态（设备数上限、A 模式并发上限、B 模式独占租约上限、到期时间）
-  - 可用账号池中允许分配的账号列表（含模式、健康状态、5h/7d 额度进度条，隐藏底层代理与敏感字段）
+  - 本租户套餐与配额状态（设备数上限、在线设备、A/B 模式授权数；租户本身长期有效，顶部只显示套餐名）
+  - 「我的号池」：逐个列出号池名称、有效账号数与到期状态（`剩 X 天` / `至 YYYY-MM-DD` / `永久` / `已过期`）；没有有效号池时提示联系管理员开通或续期，设备、授权与记录照常显示
+  - 有效号池中允许分配的账号列表（含模式、健康状态、5h/7d 额度进度条，并显示所属号池名与号池有效期；不显示内部 AT 轮换倒计时，隐藏底层代理与敏感字段）
+  - 分配授权默认「跟随号池到期」，也可切换为自定义时长；生效授权中 `endsAt` 为空显示「永久」
   - 本租户所有设备（含在线状态、检测到的 Codex CLI / 新版 ChatGPT 桌面端版本、当前绑定的授权）
   - 生成一次性设备注册码 + 一键复制跨平台 Agent 注册/启动命令（macOS / Linux / Windows）
   - 快捷分配授权 / 发起归还 / 吊销设备 / 查看本租户操作日志

@@ -4,6 +4,9 @@ import {
   fmtDateTime,
   fmtRelative,
   fmtRemaining,
+  fmtDate,
+  fmtPoolExpiry,
+  endOfLocalDayISO,
   shortID,
   dispatchModeMeta,
   accountModeMeta,
@@ -609,24 +612,29 @@ function renderTenantsAndPools(snap) {
       ${snap.tenants.length === 0
         ? `<div class="empty"><div class="empty__title">暂无租户</div><button type="button" class="btn btn--primary" data-action="new-tenant">新建租户</button></div>`
         : `<div class="table-wrap"><table>
-            <thead><tr><th>租户</th><th>状态 / 到期</th><th>设备 / 授权</th><th>账号池</th><th class="actions-heading">操作</th></tr></thead>
+            <thead><tr><th>租户</th><th>状态</th><th>设备 / 授权</th><th>账号池 · 有效期</th><th class="actions-heading">操作</th></tr></thead>
             <tbody>
               ${snap.tenants.map((t) => {
-                const pNames = (t.poolIds || []).map((pid) => (poolsById.get(pid) ? poolsById.get(pid).name : pid));
+                const bindings = t.pools || [];
                 return `<tr>
                   <td>
                     <div class="cell-main">${esc(t.name)}</div>
                     <div class="cell-sub">${t.username ? `<span class="mono">${esc(t.username)}</span> · ` : ''}${esc(t.planName)}</div>
                   </td>
                   <td>
-                    <div><span class="badge ${t.status === 'active' ? 'badge--success' : 'badge--danger'}">${t.status === 'active' ? '正常' : '暂停'}</span></div>
-                    <div class="cell-sub num">${t.expiresAt ? esc(fmtDateTime(t.expiresAt)) : '永久'}</div>
+                    <span class="badge ${t.status === 'active' ? 'badge--success' : 'badge--danger'}">${t.status === 'active' ? '正常' : '暂停'}</span>
                   </td>
                   <td class="num">
                     <div>设备 ${t.activeDevices}/${t.maxDevices}</div>
                     <div class="cell-sub">A 共享 ${t.activeShared} · B 独占 ${t.activeLeases}</div>
                   </td>
-                  <td>${pNames.length ? esc(pNames.join('、')) : '<span class="muted">—</span>'}</td>
+                  <td>${bindings.length
+                    ? `<ul class="pool-binding-list">${bindings.map((b) => {
+                      const expired = b.expired || fmtPoolExpiry(b.expiresAt).expired;
+                      const name = b.poolName || (poolsById.get(b.poolId)?.name ?? shortID(b.poolId, 10));
+                      return `<li class="pool-binding ${expired ? 'is-expired' : ''}"><span class="pool-binding__name">${esc(name)}</span><span class="pool-binding__exp">${esc(expired ? '已过期' : b.expiresAt ? `至 ${fmtDate(b.expiresAt)}` : '永久')}</span></li>`;
+                    }).join('')}</ul>`
+                    : '<span class="muted">—</span>'}</td>
                   <td>
                     <div class="row-actions">
                       <button type="button" class="btn btn--sm" data-tenant-edit="${esc(t.id)}">编辑</button>
@@ -1250,9 +1258,21 @@ function openEditAccountModal(acc) {
 
 function openTenantModal(existing = null) {
   const pools = state.snap.pools || [];
-  const selected = new Set((existing && existing.poolIds) || []);
-  const originalExpiry = existing?.expiresAt || '';
-  const expDate = originalExpiry.slice(0, 10);
+  // Every current binding, including expired ones, keyed by pool id.
+  const bound = new Map(((existing && existing.pools) || []).map((b) => [b.poolId, b]));
+  const poolRow = (p) => {
+    const b = bound.get(p.id);
+    const expired = Boolean(b && (b.expired || fmtPoolExpiry(b.expiresAt).expired));
+    return `<div class="pool-expiry-row ${b ? 'is-checked' : ''}" data-pool-row="${esc(p.id)}">
+      <label class="checkbox-row pool-expiry-row__name">
+        <input type="checkbox" name="poolIds" value="${esc(p.id)}" ${b ? 'checked' : ''}>
+        <span>${esc(p.name)}</span>
+        ${expired ? '<span class="badge badge--danger">已过期</span>' : ''}
+      </label>
+      <input type="date" class="input pool-expiry-row__date" data-pool-exp="${esc(p.id)}" aria-label="${esc(p.name)} 到期日（留空永久）"
+        value="${esc(b ? fmtDate(b.expiresAt) : '')}" ${b ? '' : 'disabled'}>
+    </div>`;
+  };
   openModal(
     existing ? `编辑 · ${existing.name}` : '新建租户',
     `
@@ -1282,26 +1302,21 @@ function openTenantModal(existing = null) {
             <label class="field__label" for="tf-dev">设备上限</label>
             <input id="tf-dev" class="input num" type="number" min="1" value="${existing ? existing.maxDevices : 10}">
           </div>
+          ${existing ? `
           <div class="field">
-            <label class="field__label" for="tf-exp">到期日（留空永久）</label>
-            <input id="tf-exp" class="input" type="date" value="${esc(expDate)}">
-          </div>
+            <label class="field__label" for="tf-status">状态</label>
+            <select id="tf-status" class="select">
+              <option value="active" ${existing.status === 'active' ? 'selected' : ''}>正常</option>
+              <option value="suspended" ${existing.status === 'suspended' ? 'selected' : ''}>暂停</option>
+            </select>
+          </div>` : ''}
         </div>
-        ${existing ? `
         <div class="field">
-          <label class="field__label" for="tf-status">状态</label>
-          <select id="tf-status" class="select">
-            <option value="active" ${existing.status === 'active' ? 'selected' : ''}>正常</option>
-            <option value="suspended" ${existing.status === 'suspended' ? 'selected' : ''}>暂停</option>
-          </select>
-        </div>` : ''}
-        <div class="field">
-          <span class="field__label">账号池</span>
+          <span class="field__label">账号池与有效期</span>
           ${pools.length === 0
             ? '<span class="field__hint">暂无账号池</span>'
-            : `<div class="check-list">
-                ${pools.map((p) => `<label class="checkbox-row"><input type="checkbox" name="poolIds" value="${esc(p.id)}" ${selected.has(p.id) ? 'checked' : ''}><span>${esc(p.name)}</span></label>`).join('')}
-              </div>`}
+            : `<div class="pool-expiry-list">${pools.map(poolRow).join('')}</div>
+               <span class="field__hint">用户账号长期有效；每个号池单独设置到期日，留空为永久。修改已过期号池的日期即可续期。</span>`}
         </div>
         <div id="tf-err" class="form-error" hidden></div>
       </form>
@@ -1310,21 +1325,33 @@ function openTenantModal(existing = null) {
      <button type="submit" form="tenant-form" class="btn btn--primary" id="tf-save">${existing ? '保存' : '创建'}</button>`
   );
   $('#tf-cancel').addEventListener('click', closeModal);
+  $('#tenant-form').addEventListener('change', (e) => {
+    const box = e.target.closest('input[name="poolIds"]');
+    if (!box) return;
+    const row = box.closest('[data-pool-row]');
+    row.classList.toggle('is-checked', box.checked);
+    row.querySelector('[data-pool-exp]').disabled = !box.checked;
+  });
   $('#tenant-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const errEl = $('#tf-err');
     errEl.hidden = true;
     const btn = $('#tf-save');
-    const editedDate = $('#tf-exp').value;
-    const poolIds = [...document.querySelectorAll('#tenant-form input[name="poolIds"]:checked')].map((el) => el.value);
+    const poolBindings = [...document.querySelectorAll('#tenant-form input[name="poolIds"]:checked')].map((el) => {
+      const poolId = el.value;
+      const date = document.querySelector(`#tenant-form [data-pool-exp="${CSS.escape(poolId)}"]`).value;
+      const prev = bound.get(poolId);
+      // Keep the exact stored instant when the date was not edited.
+      if (prev && date === fmtDate(prev.expiresAt)) return { poolId, expiresAt: prev.expiresAt || '' };
+      return { poolId, expiresAt: endOfLocalDayISO(date) };
+    });
     const payload = {
       name: $('#tf-name').value.trim(),
       username: $('#tf-user').value.trim(),
       password: $('#tf-pass').value,
       planName: $('#tf-plan').value.trim(),
       maxDevices: Number($('#tf-dev').value) || 10,
-      expiresAt: editedDate === expDate ? originalExpiry : editedDate,
-      poolIds,
+      pools: poolBindings,
     };
     if (existing) payload.status = $('#tf-status').value;
     if (!existing && (!payload.username || !payload.password)) {
@@ -1416,6 +1443,25 @@ function openGrantModal() {
   for (const g of snap.grants) grantCountByDev.set(g.deviceId, (grantCountByDev.get(g.deviceId) || 0) + 1);
   let kind = 'share';
   let minutes = 1440;
+  let term = '';
+  const tenantsById = new Map(snap.tenants.map((t) => [t.id, t]));
+  const poolsById = new Map(snap.pools.map((p) => [p.id, p]));
+  // A grant may follow pool expiry only when one of the device tenant's
+  // unexpired pools covers the account; returns the covering end or null.
+  function poolCoverage(accountId, deviceId) {
+    const dev = snap.devices.find((d) => d.id === deviceId);
+    const tenant = dev && tenantsById.get(dev.tenantId);
+    if (!tenant || !accountId) return null;
+    let covered = false;
+    let until = 0;
+    for (const b of tenant.pools || []) {
+      if (b.expired || !(poolsById.get(b.poolId)?.accountIds || []).includes(accountId)) continue;
+      if (!b.expiresAt) return { until: '' };
+      covered = true;
+      until = Math.max(until, Date.parse(b.expiresAt));
+    }
+    return covered ? { until: new Date(until).toISOString() } : null;
+  }
 
   function renderForm(accountId = '', deviceId = '') {
     const eligibleAccounts = snap.accounts.filter((a) => {
@@ -1426,6 +1472,13 @@ function openGrantModal() {
       return a.dispatchMode === 'lease' && a.mode === 'idle' && a.hasRefreshToken;
     });
     const eligibleDevices = snap.devices.filter((d) => d.status === 'active' && (kind === 'share' || !leasedDeviceIds.has(d.id)));
+    // Mirror what the <select>s will show: a stale choice renders "请重新选择".
+    const pick = (list, id) => (list.some((x) => x.id === id) ? id : id ? '' : (list[0]?.id || ''));
+    const selAccount = pick(eligibleAccounts, accountId);
+    const selDevice = pick(eligibleDevices, deviceId);
+    const coverage = poolCoverage(selAccount, selDevice);
+    // Default to following the pool whenever the account is covered.
+    const follow = coverage !== null && term !== 'custom';
 
     openModal(
       '发放授权',
@@ -1466,13 +1519,21 @@ function openGrantModal() {
           </div>
 
           <div class="field">
-            <span class="field__label">时长（分钟）</span>
-            <div class="segmented" id="gr-presets">
-              ${[[60, '1 小时'], [360, '6 小时'], [1440, '24 小时'], [10080, '7 天'], [43200, '30 天']].map(([m, lbl]) =>
-                `<button type="button" class="segmented__item ${minutes === m ? 'is-active' : ''}" data-min="${m}">${lbl}</button>`
-              ).join('')}
+            <span class="field__label">有效期</span>
+            <div class="segmented" id="gr-term">
+              <button type="button" class="segmented__item ${follow ? 'is-active' : ''}" data-term="follow" ${coverage ? '' : 'disabled'}>跟随号池到期</button>
+              <button type="button" class="segmented__item ${follow ? '' : 'is-active'}" data-term="custom">自定义时长</button>
             </div>
-            <input id="gr-minutes" class="input num" type="number" min="1" max="43200" value="${minutes}">
+            ${follow
+              ? `<span class="field__hint">${coverage.until ? `授权将于 ${esc(fmtDateTime(coverage.until))} 随号池到期，续费后自动顺延` : '号池为永久有效，授权长期有效直至收回'}</span>`
+              : `${coverage ? '' : '<span class="field__hint">该账号不在设备所属租户的有效号池中，仅可指定时长（跨池特批不受号池到期影响）</span>'}
+                <div class="segmented" id="gr-presets">
+                  ${[[60, '1 小时'], [360, '6 小时'], [1440, '24 小时'], [10080, '7 天'], [43200, '30 天']].map(([m, lbl]) =>
+                    `<button type="button" class="segmented__item ${minutes === m ? 'is-active' : ''}" data-min="${m}">${lbl}</button>`
+                  ).join('')}
+                </div>
+                <input id="gr-minutes" class="input num" type="number" min="1" max="43200" value="${minutes}">
+                ${coverage?.until ? `<span class="field__hint">超过号池到期日（${esc(fmtDateTime(coverage.until))}）的部分将自动截断</span>` : ''}`}
           </div>
 
           <div id="gr-err" class="form-error" hidden></div>
@@ -1482,15 +1543,32 @@ function openGrantModal() {
        <button type="submit" form="grant-form" class="btn btn--primary" id="gr-submit" ${eligibleAccounts.length && eligibleDevices.length ? '' : 'disabled'}>确认</button>`
     );
 
+    const readMinutes = () => {
+      const el = $('#gr-minutes');
+      if (el) minutes = Number(el.value) || minutes;
+    };
     $('#gr-cancel').addEventListener('click', closeModal);
     $('#gr-kind').addEventListener('click', (e) => {
       const b = e.target.closest('[data-k]');
       if (!b || b.dataset.k === kind || $('#gr-submit').dataset.origText) return;
       kind = b.dataset.k;
-      minutes = Number($('#gr-minutes').value);
+      readMinutes();
       renderForm($('#gr-acc').value || accountId, $('#gr-dev').value);
     });
-    $('#gr-presets').addEventListener('click', (e) => {
+    $('#gr-term').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-term]');
+      if (!b || b.disabled || $('#gr-submit').dataset.origText) return;
+      readMinutes();
+      term = b.dataset.term;
+      renderForm($('#gr-acc').value, $('#gr-dev').value);
+    });
+    for (const sel of ['#gr-acc', '#gr-dev']) {
+      $(sel).addEventListener('change', () => {
+        readMinutes();
+        renderForm($('#gr-acc').value, $('#gr-dev').value);
+      });
+    }
+    $('#gr-presets')?.addEventListener('click', (e) => {
       const b = e.target.closest('[data-min]');
       if (!b) return;
       minutes = Number(b.dataset.min);
@@ -1511,12 +1589,10 @@ function openGrantModal() {
         if (!selAcc || !selDev) {
           throw new Error('请选择账号和设备');
         }
-        const res = await api.createGrant({
-          accountId: selAcc,
-          deviceId: selDev,
-          kind,
-          minutes: Number($('#gr-minutes').value) || 60,
-        });
+        const followPool = follow && selAcc === selAccount && selDev === selDevice;
+        const res = await api.createGrant(followPool
+          ? { accountId: selAcc, deviceId: selDev, kind, followPoolExpiry: true }
+          : { accountId: selAcc, deviceId: selDev, kind, minutes: Number($('#gr-minutes')?.value) || 60, followPoolExpiry: false });
         toast(res.status === 'standby' ? '已加入待命列表' : res.pushed ? '已发放并推送' : '已发放，上线后同步', 'success');
         if (btn.isConnected) closeModal();
         await refreshState(true);

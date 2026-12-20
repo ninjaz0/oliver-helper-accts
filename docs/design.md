@@ -12,9 +12,9 @@
 ## 2. 模式 A：共享下发 Access Token (`share`)
 
 1. **服务端集中刷新**：调度器（刷新、过期、额度三个独立 goroutine）定期检查 `refresh_owner = 'server'` 且 `mode IN ('idle','shared')` 的账号；AT 剩余有效期低于 `max(1h, TTL/3)`（`at_expires_at = 0` 时按最小间隔限频）时，在账号锁内通过 `context.WithoutCancel` + 独立超时执行刷新，以 SQLite 事务 CAS（校验 `generation` 与 `refresh_owner`）写回加密保险库，递增 `generation`。
-2. **实时推送与有效期校验**：推送前实时校验授权未过期且租户处于 `active` 且未到期；推送给 A 模式设备的 `refresh_token` 强制为占位值（`accts_managed_at_only_do_not_refresh`）。
+2. **实时推送与有效期校验**：推送前实时校验授权未过期（`ends_at = 0` 为永久）、租户处于 `active`，且受号池约束的授权仍被该租户未过期的号池覆盖（租户本身长期有效，有效期按「租户 × 号池」单独设置）；推送给 A 模式设备的 `refresh_token` 强制为占位值（`accts_managed_at_only_do_not_refresh`）。
 3. **客户端兜底**：Agent 每 30 秒检查本地 AT 剩余有效期，若不足 30 分钟则向服务端发起 `pull_request`（服务端按账号退避策略合并刷新）。
-4. **撤销与换号**：`RotateShareGrant` 在单事务内先校验 `kind == 'share'` 与同池/租户池目标账号，再原子切换并严格保留原 `ends_at`（绝不延长过期时间）。撤销时发送带 `grantId` 的 `wipe`；Agent 仅在 marker 有效且 `grantId` 与内容归属匹配时清理并恢复个人备份。
+4. **撤销与换号**：`RotateShareGrant` 在单事务内先校验 `kind == 'share'` 与同池/租户池目标账号，再原子切换并保留原 `ends_at`（按目标账号的号池到期时间截断，绝不延长；跟随号池到期的授权对齐目标账号的号池到期时间）。撤销时发送带 `grantId` 的 `wipe`；Agent 仅在 marker 有效且 `grantId` 与内容归属匹配时清理并恢复个人备份。
 
 ## 3. 模式 B：独占租约 (`lease`) 与可靠交接协议
 

@@ -120,6 +120,10 @@ type Grant struct {
 	LastAckGeneration int64
 	LastPushAt        int64
 	CreatedAt         int64
+	// ViaPool marks grants bound by the tenant's pool entitlement.
+	ViaPool bool
+	// FollowPoolExpiry makes EndsAt track the covering pools' expiry (0 = permanent).
+	FollowPoolExpiry bool
 }
 
 // Device represents an enrolled Agent machine.
@@ -148,7 +152,6 @@ type Tenant struct {
 	MaxDevices      int
 	MaxSharedGrants int
 	MaxLeases       int
-	ExpiresAt       int64
 	CreatedAt       int64
 }
 
@@ -229,6 +232,9 @@ func (s *Store) initialize() error {
 		{"devices", "token_hash", `ALTER TABLE devices ADD COLUMN token_hash TEXT`},
 		{"devices", "grant_seq", `ALTER TABLE devices ADD COLUMN grant_seq INTEGER NOT NULL DEFAULT 0`},
 		{"grants", "return_uploaded_gen", `ALTER TABLE grants ADD COLUMN return_uploaded_gen INTEGER NOT NULL DEFAULT 0`},
+		{"grants", "via_pool", `ALTER TABLE grants ADD COLUMN via_pool INTEGER NOT NULL DEFAULT 0`},
+		{"grants", "follow_pool_expiry", `ALTER TABLE grants ADD COLUMN follow_pool_expiry INTEGER NOT NULL DEFAULT 0`},
+		{"tenant_pools", "expires_at", `ALTER TABLE tenant_pools ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`},
 	} {
 		var missing bool
 		if err := tx.QueryRow(`SELECT count(*)>0 AND count(*) FILTER (WHERE name=?)=0
@@ -266,10 +272,12 @@ func (s *Store) initialize() error {
 				last_ack_generation INTEGER NOT NULL DEFAULT 0,
 				return_uploaded_gen INTEGER NOT NULL DEFAULT 0,
 				last_push_at INTEGER NOT NULL DEFAULT 0,
+				via_pool INTEGER NOT NULL DEFAULT 0,
+				follow_pool_expiry INTEGER NOT NULL DEFAULT 0,
 				created_at INTEGER NOT NULL
 			)`,
-			`INSERT INTO grants_v12(id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, return_uploaded_gen, last_push_at, created_at)
-			 SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, return_uploaded_gen, last_push_at, created_at FROM grants`,
+			`INSERT INTO grants_v12(id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, return_uploaded_gen, last_push_at, via_pool, follow_pool_expiry, created_at)
+			 SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, return_uploaded_gen, last_push_at, via_pool, follow_pool_expiry, created_at FROM grants`,
 			`DROP TABLE grants`,
 			`ALTER TABLE grants_v12 RENAME TO grants`,
 			`CREATE INDEX IF NOT EXISTS idx_grants_account_status ON grants(account_id, status)`,
@@ -283,6 +291,9 @@ func (s *Store) initialize() error {
 				return err
 			}
 		}
+	}
+	if err := migrateTenantPoolExpiry(tx); err != nil {
+		return err
 	}
 	// Legacy accounts carry dispatch_mode='' (or only the column default when
 	// the column was just added). '' used to mean "both A and B", which let one
@@ -357,6 +368,34 @@ func (s *Store) initialize() error {
 	}
 	return tx.Commit()
 }
+
+// migrateTenantPoolExpiry moves the legacy tenant-wide expiry onto each of the
+// tenant's pool bindings exactly once, so a time-limited customer does not
+// silently become permanent, and marks open grants inside a tenant pool as
+// pool-bound so they are reclaimed together with the entitlement.
+func migrateTenantPoolExpiry(tx *sql.Tx) error {
+	var done bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM meta WHERE key=?)`, tenantPoolExpiryMigrationKey).Scan(&done); err != nil || done {
+		return err
+	}
+	for _, stmt := range []string{
+		`UPDATE tenant_pools SET expires_at = (SELECT t.expires_at FROM tenants t WHERE t.id = tenant_pools.tenant_id)
+		 WHERE expires_at = 0 AND EXISTS(SELECT 1 FROM tenants t WHERE t.id = tenant_pools.tenant_id AND t.expires_at > 0)`,
+		`UPDATE tenants SET expires_at = 0 WHERE expires_at <> 0`,
+		`UPDATE grants SET via_pool = 1
+		 WHERE via_pool = 0 AND status IN ('active','standby','returning') AND EXISTS(
+			SELECT 1 FROM tenant_pools tp JOIN pool_accounts pa ON pa.pool_id = tp.pool_id
+			WHERE tp.tenant_id = grants.tenant_id AND pa.account_id = grants.account_id)`,
+		`INSERT INTO meta(key, value) VALUES('` + tenantPoolExpiryMigrationKey + `', X'31')`,
+	} {
+		if _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+const tenantPoolExpiryMigrationKey = "tenant_pool_expiry_migrated_v1"
 
 func isForeignKeyErr(err error) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), "foreign key constraint failed")
@@ -516,7 +555,7 @@ func (s *Store) CreateSession(sessionSecretHash, role, tenantID string, ttl time
 	return tx.Commit()
 }
 
-// CreateTenantSession atomically verifies tenant status, expiry, and key_version before
+// CreateTenantSession atomically verifies tenant status and key_version before
 // issuing a browser session, closing the login vs password-change concurrency window.
 func (s *Store) CreateTenantSession(sessionSecretHash, tenantID string, expectedKeyVersion int64, ttl time.Duration) error {
 	now := s.now().Unix()
@@ -526,16 +565,16 @@ func (s *Store) CreateTenantSession(sessionSecretHash, tenantID string, expected
 	}
 	defer tx.Rollback()
 	var status string
-	var exp, kv int64
-	err = tx.QueryRow(`SELECT status, expires_at, key_version FROM tenants WHERE id = ?`, tenantID).Scan(&status, &exp, &kv)
+	var kv int64
+	err = tx.QueryRow(`SELECT status, key_version FROM tenants WHERE id = ?`, tenantID).Scan(&status, &kv)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
 	if err != nil {
 		return err
 	}
-	if status != "active" || (exp > 0 && exp <= now) {
-		return fmt.Errorf("%w: 租户已暂停或套餐已过期", ErrForbidden)
+	if status != "active" {
+		return fmt.Errorf("%w: 该账号已被暂停，请联系管理员", ErrForbidden)
 	}
 	if kv != expectedKeyVersion {
 		return fmt.Errorf("%w: 登录密码已变更，请重新登录", ErrForbidden)
@@ -562,16 +601,15 @@ func (s *Store) LookupSession(sessionSecretHash string) (role, tenantID, tenantN
 	}
 	if role == "tenant" && tenantID != "" {
 		var status string
-		var exp int64
-		err = s.db.QueryRow(`SELECT name, status, expires_at FROM tenants WHERE id = ?`, tenantID).Scan(&tenantName, &status, &exp)
+		err = s.db.QueryRow(`SELECT name, status FROM tenants WHERE id = ?`, tenantID).Scan(&tenantName, &status)
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", "", "", ErrNotFound
 		}
 		if err != nil {
 			return "", "", "", err
 		}
-		if status != "active" || (exp > 0 && exp <= now) {
-			return "", "", "", fmt.Errorf("%w: 租户已暂停或套餐已到期", ErrForbidden)
+		if status != "active" {
+			return "", "", "", fmt.Errorf("%w: 租户已暂停", ErrForbidden)
 		}
 	}
 	return role, tenantID, tenantName, nil
@@ -582,28 +620,40 @@ func (s *Store) DeleteSession(sessionSecretHash string) error {
 	return err
 }
 
-func (s *Store) LookupTenantByCredentials(username, password string) (id, name, status string, expiresAt, keyVersion int64, err error) {
+// LookupTenantByCredentials verifies a tenant login. Tenants never expire;
+// only the administrator-controlled status gates access.
+func (s *Store) LookupTenantByCredentials(username, password string) (id, name, status string, keyVersion int64, err error) {
 	u := normalizeUsername(username)
 	if u == "" || password == "" {
-		return "", "", "", 0, 0, ErrNotFound
+		return "", "", "", 0, ErrNotFound
 	}
 	var pwHash string
-	err = s.db.QueryRow(`SELECT id, name, status, expires_at, key_version, password_hash FROM tenants WHERE username = ?`, u).
-		Scan(&id, &name, &status, &expiresAt, &keyVersion, &pwHash)
+	err = s.db.QueryRow(`SELECT id, name, status, key_version, password_hash FROM tenants WHERE username = ?`, u).
+		Scan(&id, &name, &status, &keyVersion, &pwHash)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", "", 0, 0, ErrNotFound
+		return "", "", "", 0, ErrNotFound
 	}
 	if err != nil {
-		return "", "", "", 0, 0, err
+		return "", "", "", 0, err
 	}
 	if pwHash == "" || !VerifyPassword(password, pwHash) {
-		return "", "", "", 0, 0, ErrNotFound
+		return "", "", "", 0, ErrNotFound
 	}
-	return id, name, status, expiresAt, keyVersion, nil
+	return id, name, status, keyVersion, nil
 }
 
 // --- Tenants & Pools ---
 
+// TenantPoolInput binds a pool to a tenant until ExpiresAt (unix seconds, 0 = permanent).
+type TenantPoolInput struct {
+	PoolID    string
+	ExpiresAt int64
+}
+
+// TenantInput carries tenant settings. Tenants themselves never expire: each
+// pool binding carries its own expiry. Pools wins over PoolIDs when non-nil;
+// PoolIDs alone keeps the current expiry of retained pools (new ones are permanent).
+// Leaving both nil keeps the current bindings untouched on update.
 type TenantInput struct {
 	Name            string
 	Username        string
@@ -613,8 +663,57 @@ type TenantInput struct {
 	MaxDevices      int
 	MaxSharedGrants int
 	MaxLeases       int
-	ExpiresAt       int64
 	PoolIDs         []string
+	Pools           []TenantPoolInput
+}
+
+// poolBindings resolves the requested tenant pool bindings, or nil when unchanged.
+func (in TenantInput) poolBindings(current map[string]int64) ([]TenantPoolInput, error) {
+	var out []TenantPoolInput
+	switch {
+	case in.Pools != nil:
+		out = make([]TenantPoolInput, 0, len(in.Pools))
+		for _, p := range in.Pools {
+			if p.ExpiresAt < 0 {
+				return nil, fmt.Errorf("%w: 号池到期时间无效", ErrInvalid)
+			}
+			out = append(out, TenantPoolInput{PoolID: strings.TrimSpace(p.PoolID), ExpiresAt: p.ExpiresAt})
+		}
+	case in.PoolIDs != nil:
+		out = make([]TenantPoolInput, 0, len(in.PoolIDs))
+		for _, id := range in.PoolIDs {
+			id = strings.TrimSpace(id)
+			out = append(out, TenantPoolInput{PoolID: id, ExpiresAt: current[id]})
+		}
+	default:
+		return nil, nil
+	}
+	seen := map[string]bool{}
+	for _, p := range out {
+		if p.PoolID == "" {
+			return nil, fmt.Errorf("%w: 账号池 ID 不能为空", ErrInvalid)
+		}
+		if seen[p.PoolID] {
+			return nil, fmt.Errorf("%w: 账号池重复", ErrInvalid)
+		}
+		seen[p.PoolID] = true
+	}
+	return out, nil
+}
+
+func replaceTenantPoolsTx(tx *sql.Tx, tenantID string, pools []TenantPoolInput) error {
+	if _, err := tx.Exec(`DELETE FROM tenant_pools WHERE tenant_id = ?`, tenantID); err != nil {
+		return err
+	}
+	for _, p := range pools {
+		if _, err := tx.Exec(`INSERT INTO tenant_pools(tenant_id, pool_id, expires_at) VALUES(?,?,?)`, tenantID, p.PoolID, p.ExpiresAt); err != nil {
+			if isForeignKeyErr(err) {
+				return fmt.Errorf("%w: 指定的账号池不存在", ErrInvalid)
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 // CreateTenant creates a tenant whose console login is username + password only.
@@ -651,6 +750,10 @@ func (s *Store) CreateTenant(in TenantInput, actor string) (string, error) {
 	if strings.TrimSpace(in.PlanName) == "" {
 		in.PlanName = "Standard"
 	}
+	pools, err := in.poolBindings(nil)
+	if err != nil {
+		return "", err
+	}
 	id := NewID("ten")
 	now := s.now().Unix()
 
@@ -662,8 +765,8 @@ func (s *Store) CreateTenant(in TenantInput, actor string) (string, error) {
 
 	res, err := tx.Exec(
 		`INSERT INTO tenants(id, name, username, password_hash, key_hash, status, plan_name, max_devices, max_shared_grants, max_leases, expires_at, created_at)
-		 VALUES(?,?,?,?,?,'active',?,?,?,?,?,?) ON CONFLICT(name) DO NOTHING`,
-		id, name, username, pwHash, HashSHA256("disabled:"+NewSecret()), strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, in.ExpiresAt, now,
+		 VALUES(?,?,?,?,?,'active',?,?,?,?,0,?) ON CONFLICT(name) DO NOTHING`,
+		id, name, username, pwHash, HashSHA256("disabled:"+NewSecret()), strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, now,
 	)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
@@ -674,13 +777,8 @@ func (s *Store) CreateTenant(in TenantInput, actor string) (string, error) {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return "", fmt.Errorf("%w: 租户名称已存在", ErrConflict)
 	}
-	for _, pid := range in.PoolIDs {
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO tenant_pools(tenant_id, pool_id) VALUES(?,?)`, id, pid); err != nil {
-			if isForeignKeyErr(err) {
-				return "", fmt.Errorf("%w: 指定的账号池不存在", ErrInvalid)
-			}
-			return "", err
-		}
+	if err := replaceTenantPoolsTx(tx, id, pools); err != nil {
+		return "", err
 	}
 	if err := s.recordAuditTx(tx, id, actor, "创建租户", "tenant", id, fmt.Sprintf("%s (%s)", name, in.PlanName), now); err != nil {
 		return "", err
@@ -692,42 +790,71 @@ func (s *Store) CreateTenant(in TenantInput, actor string) (string, error) {
 }
 
 func (s *Store) UpdateTenant(id string, in TenantInput, actor string) error {
+	_, err := s.UpdateTenantWithSync(id, in, actor)
+	return err
+}
+
+// UpdateTenantWithSync updates a tenant and realigns its pool-bound grants with
+// the new pool expiries. It returns devices whose grant end time changed.
+// Grants left without any valid pool are reclaimed by the next ExpireGrants.
+func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([]string, error) {
 	name := strings.TrimSpace(in.Name)
 	if name == "" || len([]rune(name)) > 64 {
-		return fmt.Errorf("%w: 租户名称需为 1-64 个字符", ErrInvalid)
+		return nil, fmt.Errorf("%w: 租户名称需为 1-64 个字符", ErrInvalid)
 	}
 	username, err := validateUsername(in.Username)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var newPWHash string
 	if in.Password != "" {
 		newPWHash, err = HashPassword(in.Password)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if in.Status != "active" && in.Status != "suspended" {
 		in.Status = "active"
 	}
 	if in.MaxDevices < 1 {
-		return fmt.Errorf("%w: 设备上限至少为 1", ErrInvalid)
+		return nil, fmt.Errorf("%w: 设备上限至少为 1", ErrInvalid)
 	}
 	if in.MaxSharedGrants < 0 || in.MaxLeases < 0 {
-		return fmt.Errorf("%w: 配额上限不能为负", ErrInvalid)
+		return nil, fmt.Errorf("%w: 配额上限不能为负", ErrInvalid)
 	}
 	now := s.now().Unix()
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
 
 	var curUser, curPW string
 	if err := tx.QueryRow(`SELECT username, password_hash FROM tenants WHERE id=?`, id).Scan(&curUser, &curPW); errors.Is(err, sql.ErrNoRows) {
-		return ErrNotFound
+		return nil, ErrNotFound
 	} else if err != nil {
-		return err
+		return nil, err
+	}
+	current := map[string]int64{}
+	rows, err := tx.Query(`SELECT pool_id, expires_at FROM tenant_pools WHERE tenant_id=?`, id)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var pid string
+		var exp int64
+		if err := rows.Scan(&pid, &exp); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		current[pid] = exp
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	pools, err := in.poolBindings(current)
+	if err != nil {
+		return nil, err
 	}
 	// A configured login account can never be cleared; an empty input keeps it.
 	if username == "" {
@@ -736,53 +863,49 @@ func (s *Store) UpdateTenant(id string, in TenantInput, actor string) error {
 	pwHash := curPW
 	if newPWHash != "" {
 		if username == "" {
-			return fmt.Errorf("%w: 设置密码前请填写登录账号", ErrInvalid)
+			return nil, fmt.Errorf("%w: 设置密码前请填写登录账号", ErrInvalid)
 		}
 		pwHash = newPWHash
 	} else if username != "" && pwHash == "" {
-		return fmt.Errorf("%w: 首次配置登录账号时请同时设置密码", ErrInvalid)
+		return nil, fmt.Errorf("%w: 首次配置登录账号时请同时设置密码", ErrInvalid)
 	}
 
 	res, err := tx.Exec(
-		`UPDATE tenants SET name=?, username=?, password_hash=?, status=?, plan_name=?, max_devices=?, max_shared_grants=?, max_leases=?, expires_at=?, key_version=CASE WHEN ?<>'' THEN key_version+1 ELSE key_version END WHERE id=?`,
-		name, username, pwHash, in.Status, strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, in.ExpiresAt, newPWHash, id,
+		`UPDATE tenants SET name=?, username=?, password_hash=?, status=?, plan_name=?, max_devices=?, max_shared_grants=?, max_leases=?, expires_at=0, key_version=CASE WHEN ?<>'' THEN key_version+1 ELSE key_version END WHERE id=?`,
+		name, username, pwHash, in.Status, strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, newPWHash, id,
 	)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
-			return fmt.Errorf("%w: 租户名称或登录账号已被占用", ErrConflict)
+			return nil, fmt.Errorf("%w: 租户名称或登录账号已被占用", ErrConflict)
 		}
-		return err
+		return nil, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
+		return nil, ErrNotFound
 	}
 	if newPWHash != "" {
 		if _, err := tx.Exec(`DELETE FROM sessions WHERE tenant_id = ?`, id); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	if in.PoolIDs != nil {
-		if _, err := tx.Exec(`DELETE FROM tenant_pools WHERE tenant_id = ?`, id); err != nil {
-			return err
-		}
-		for _, pid := range in.PoolIDs {
-			if _, err := tx.Exec(`INSERT OR IGNORE INTO tenant_pools(tenant_id, pool_id) VALUES(?,?)`, id, pid); err != nil {
-				if isForeignKeyErr(err) {
-					return fmt.Errorf("%w: 指定的账号池不存在", ErrInvalid)
-				}
-				return err
-			}
+	if pools != nil {
+		if err := replaceTenantPoolsTx(tx, id, pools); err != nil {
+			return nil, err
 		}
 	}
 	if in.Status == "suspended" {
 		if _, err := tx.Exec(`DELETE FROM sessions WHERE tenant_id = ?`, id); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	if err := s.recordAuditTx(tx, id, actor, "更新租户", "tenant", id, fmt.Sprintf("%s [%s]", name, in.Status), now); err != nil {
-		return err
+	devices, err := reconcilePoolGrantsTx(tx, id, "", now)
+	if err != nil {
+		return nil, err
 	}
-	return tx.Commit()
+	if err := s.recordAuditTx(tx, id, actor, "更新租户", "tenant", id, fmt.Sprintf("%s [%s]", name, in.Status), now); err != nil {
+		return nil, err
+	}
+	return devices, tx.Commit()
 }
 
 func (s *Store) CreatePool(name, desc string, accountIDs []string, actor string) (string, error) {
@@ -821,63 +944,85 @@ func (s *Store) CreatePool(name, desc string, accountIDs []string, actor string)
 }
 
 func (s *Store) UpdatePool(id, name, desc string, accountIDs []string, actor string) error {
+	_, err := s.UpdatePoolWithSync(id, name, desc, accountIDs, actor)
+	return err
+}
+
+// UpdatePoolWithSync updates a pool and realigns pool-bound grants with the
+// new membership, returning devices whose grant end time changed.
+func (s *Store) UpdatePoolWithSync(id, name, desc string, accountIDs []string, actor string) ([]string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || len([]rune(name)) > 64 {
-		return fmt.Errorf("%w: 账号池名称需为 1-64 个字符", ErrInvalid)
+		return nil, fmt.Errorf("%w: 账号池名称需为 1-64 个字符", ErrInvalid)
 	}
 	now := s.now().Unix()
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
 	res, err := tx.Exec(`UPDATE pools SET name=?, description=? WHERE id=?`, name, strings.TrimSpace(desc), id)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
-			return fmt.Errorf("%w: 账号池名称已存在", ErrConflict)
+			return nil, fmt.Errorf("%w: 账号池名称已存在", ErrConflict)
 		}
-		return err
+		return nil, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
+		return nil, ErrNotFound
 	}
 	if accountIDs != nil {
 		if _, err := tx.Exec(`DELETE FROM pool_accounts WHERE pool_id = ?`, id); err != nil {
-			return err
+			return nil, err
 		}
 		for _, aid := range accountIDs {
 			if _, err := tx.Exec(`INSERT OR IGNORE INTO pool_accounts(pool_id, account_id) VALUES(?,?)`, id, aid); err != nil {
 				if isForeignKeyErr(err) {
-					return fmt.Errorf("%w: 指定的账号不存在", ErrInvalid)
+					return nil, fmt.Errorf("%w: 指定的账号不存在", ErrInvalid)
 				}
-				return err
+				return nil, err
 			}
 		}
 	}
-	if err := s.recordAuditTx(tx, "", actor, "更新账号池", "pool", id, name, now); err != nil {
-		return err
+	devices, err := reconcilePoolGrantsTx(tx, "", "", now)
+	if err != nil {
+		return nil, err
 	}
-	return tx.Commit()
+	if err := s.recordAuditTx(tx, "", actor, "更新账号池", "pool", id, name, now); err != nil {
+		return nil, err
+	}
+	return devices, tx.Commit()
 }
 
 func (s *Store) DeletePool(id, actor string) error {
+	_, err := s.DeletePoolWithSync(id, actor)
+	return err
+}
+
+// DeletePoolWithSync deletes a pool (and its tenant bindings) and realigns the
+// grants it covered, returning devices whose grant end time changed.
+func (s *Store) DeletePoolWithSync(id, actor string) ([]string, error) {
 	now := s.now().Unix()
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
 	var name string
 	if err := tx.QueryRow(`SELECT name FROM pools WHERE id=?`, id).Scan(&name); errors.Is(err, sql.ErrNoRows) {
-		return ErrNotFound
+		return nil, ErrNotFound
 	} else if err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := tx.Exec(`DELETE FROM pools WHERE id=?`, id); err != nil {
-		return err
+		return nil, err
+	}
+	devices, err := reconcilePoolGrantsTx(tx, "", "", now)
+	if err != nil {
+		return nil, err
 	}
 	if err := s.recordAuditTx(tx, "", actor, "删除账号池", "pool", id, name, now); err != nil {
-		return err
+		return nil, err
 	}
-	return tx.Commit()
+	return devices, tx.Commit()
 }

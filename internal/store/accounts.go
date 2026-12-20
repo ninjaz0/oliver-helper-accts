@@ -346,32 +346,47 @@ func (s *Store) UpdateAccountMeta(id, label, proxyURL string, maxShared int, poo
 
 // UpdateAccountMetaWithMode updates editable settings including optional dispatch_mode ("share" | "lease").
 func (s *Store) UpdateAccountMetaWithMode(id, label, proxyURL, dispatchMode string, maxShared int, poolIDs []string, actor string) error {
+	_, err := s.UpdateAccountMetaWithSync(id, label, proxyURL, dispatchMode, maxShared, poolIDs, actor)
+	return err
+}
+
+// UpdateAccountMetaWithSync is UpdateAccountMetaWithMode that also realigns the
+// account's pool-bound grants with its new pool membership, returning devices
+// whose grant end time changed.
+func (s *Store) UpdateAccountMetaWithSync(id, label, proxyURL, dispatchMode string, maxShared int, poolIDs []string, actor string) ([]string, error) {
 	label = strings.TrimSpace(label)
 	if label == "" || len([]rune(label)) > 64 {
-		return fmt.Errorf("%w: 账号标签需为 1-64 个字符", ErrInvalid)
+		return nil, fmt.Errorf("%w: 账号标签需为 1-64 个字符", ErrInvalid)
 	}
 	dispatchMode = strings.TrimSpace(dispatchMode)
 	if dispatchMode != "" && dispatchMode != GrantShare && dispatchMode != GrantLease {
-		return fmt.Errorf("%w: 分发模式仅支持 share 或 lease", ErrInvalid)
+		return nil, fmt.Errorf("%w: 分发模式仅支持 share 或 lease", ErrInvalid)
 	}
 	if maxShared < 0 || maxShared > 1000 {
-		return fmt.Errorf("%w: 共享上限须为 1-1000", ErrInvalid)
+		return nil, fmt.Errorf("%w: 共享上限须为 1-1000", ErrInvalid)
 	}
 	now := s.now().Unix()
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
+	devices, err := s.updateAccountMetaTx(tx, id, label, proxyURL, dispatchMode, maxShared, poolIDs, actor, now)
+	if err != nil {
+		return nil, err
+	}
+	return devices, tx.Commit()
+}
 
+func (s *Store) updateAccountMetaTx(tx *sql.Tx, id, label, proxyURL, dispatchMode string, maxShared int, poolIDs []string, actor string, now int64) ([]string, error) {
 	// A snapshot only exposes the proxy origin. Preserve hidden credentials
 	// when the administrator submits an unchanged proxy field.
 	var curProxy, curDispatch, curMode string
 	var curMax int
 	if err := tx.QueryRow(`SELECT proxy_url, dispatch_mode, mode, max_shared FROM accounts WHERE id=?`, id).Scan(&curProxy, &curDispatch, &curMode, &curMax); errors.Is(err, sql.ErrNoRows) {
-		return ErrNotFound
+		return nil, ErrNotFound
 	} else if err != nil {
-		return err
+		return nil, err
 	}
 	if curDispatch == "" {
 		// Unclassified legacy row: derive its effective mode so it is never
@@ -379,7 +394,7 @@ func (s *Store) UpdateAccountMetaWithMode(id, label, proxyURL, dispatchMode stri
 		// mistaken for a switch.
 		var openLease bool
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM grants WHERE account_id=? AND kind='lease' AND status IN ('active','returning'))`, id).Scan(&openLease); err != nil {
-			return err
+			return nil, err
 		}
 		curDispatch = GrantShare
 		if openLease || curMode == ModeLeased || curMode == ModeLeaseLost {
@@ -391,10 +406,10 @@ func (s *Store) UpdateAccountMetaWithMode(id, label, proxyURL, dispatchMode stri
 	} else if dispatchMode != curDispatch {
 		var openGrants int
 		if err := tx.QueryRow(`SELECT count(*) FROM grants WHERE account_id=? AND status IN ('active','standby','returning')`, id).Scan(&openGrants); err != nil {
-			return err
+			return nil, err
 		}
 		if openGrants > 0 {
-			return fmt.Errorf("%w: 账号存在生效中的授权，请先收回后再切换分发模式", ErrConflict)
+			return nil, fmt.Errorf("%w: 账号存在生效中的授权，请先收回后再切换分发模式", ErrConflict)
 		}
 	}
 	if dispatchMode == GrantLease {
@@ -412,28 +427,28 @@ func (s *Store) UpdateAccountMetaWithMode(id, label, proxyURL, dispatchMode stri
 	res, err := tx.Exec(`UPDATE accounts SET label=?, proxy_url=?, dispatch_mode=?, max_shared=?, updated_at=? WHERE id=?`,
 		label, strings.TrimSpace(proxyURL), dispatchMode, maxShared, now, id)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
+		return nil, ErrNotFound
 	}
 	if poolIDs != nil {
 		if _, err := tx.Exec(`DELETE FROM pool_accounts WHERE account_id = ?`, id); err != nil {
-			return err
+			return nil, err
 		}
 		for _, pid := range poolIDs {
 			if _, err := tx.Exec(`INSERT OR IGNORE INTO pool_accounts(pool_id, account_id) VALUES(?,?)`, pid, id); err != nil {
 				if isForeignKeyErr(err) {
-					return fmt.Errorf("%w: 指定的账号池不存在", ErrInvalid)
+					return nil, fmt.Errorf("%w: 指定的账号池不存在", ErrInvalid)
 				}
-				return err
+				return nil, err
 			}
 		}
 	}
 	if err := s.recordAuditTx(tx, "", actor, "更新账号配置", "account", id, label, now); err != nil {
-		return err
+		return nil, err
 	}
-	return tx.Commit()
+	return reconcilePoolGrantsTx(tx, "", id, now)
 }
 
 // DeleteAccount deletes an account if it has no active/returning grants.
@@ -655,13 +670,13 @@ func (s *Store) ListQuotaCandidates(staleSeconds int64) ([]Account, error) {
 	return scanAccounts(rows)
 }
 
-// ListTenantAccountIDs returns account IDs visible to a tenant via its assigned pools.
+// ListTenantAccountIDs returns account IDs visible to a tenant via its unexpired pools.
 func (s *Store) ListTenantAccountIDs(tenantID string) ([]string, error) {
 	rows, err := s.db.Query(
 		`SELECT DISTINCT pa.account_id
 		 FROM pool_accounts pa
 		 JOIN tenant_pools tp ON tp.pool_id = pa.pool_id
-		 WHERE tp.tenant_id = ?`, tenantID,
+		 WHERE tp.tenant_id = ? AND (tp.expires_at = 0 OR tp.expires_at > ?)`, tenantID, s.now().Unix(),
 	)
 	if err != nil {
 		return nil, err

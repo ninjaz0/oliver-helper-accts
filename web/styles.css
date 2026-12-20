@@ -876,6 +876,88 @@ tbody tr:hover td {
   background: #fafbfd;
 }
 
+/* Tenant modal: one row per pool with its own expiry date */
+.pool-expiry-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 260px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: #fafbfd;
+}
+.pool-expiry-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 170px;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+}
+.pool-expiry-row + .pool-expiry-row {
+  border-top: 1px solid var(--border);
+}
+.pool-expiry-row.is-checked {
+  background: var(--surface);
+}
+.pool-expiry-row__name {
+  align-items: center;
+  min-width: 0;
+}
+.pool-expiry-row__name input {
+  margin-top: 0;
+}
+.pool-expiry-row__name > span:not(.badge) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pool-expiry-row.is-checked .pool-expiry-row__name > span:not(.badge) {
+  color: var(--ink);
+  font-weight: 500;
+}
+.pool-expiry-row__date {
+  padding: 6px 10px;
+  font-size: var(--text-sm);
+}
+.pool-expiry-row__date:disabled {
+  visibility: hidden;
+}
+
+/* Tenant list: pool bindings with their expiry */
+.pool-binding-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.pool-binding {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: var(--text-sm);
+}
+.pool-binding__name {
+  color: var(--ink);
+  font-weight: 500;
+}
+.pool-binding__exp {
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+.pool-binding__exp::before {
+  content: "· ";
+}
+.pool-binding.is-expired .pool-binding__name {
+  color: var(--ink-muted);
+  text-decoration: line-through;
+}
+.pool-binding.is-expired .pool-binding__exp {
+  color: var(--danger);
+  font-weight: 600;
+}
+
 .form-error {
   font-size: var(--text-sm);
   color: var(--danger);
@@ -1094,6 +1176,9 @@ dialog.modal::backdrop {
   }
   .form-grid, .check-list {
     grid-template-columns: 1fr;
+  }
+  .pool-expiry-row {
+    grid-template-columns: minmax(0, 1fr) 140px;
   }
   .input--search {
     width: 100%;
