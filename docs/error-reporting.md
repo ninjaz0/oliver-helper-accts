@@ -1,6 +1,6 @@
 # 报错日志与客户端问题反馈 设计方案
 
-> 状态：待实现（分支 `aninjaz/error-reporting-logs`）
+> 状态：已实现（桌面端 0.3.0，构建号 300）（分支 `aninjaz/error-reporting-logs`）
 > 范围：服务端「报错」后台（服务端错误 + 客户端上报）、Agent 上报接口、桌面客户端（macOS / Windows，Wails）崩溃捕获与用户主动反馈。
 > 原则：**用户同意才上传**；**任何 Token / RT / AT / 私钥 / auth.json 内容绝不出本机**；所有上报内容在客户端与服务端各脱敏一次；体积、频率都有硬上限。
 

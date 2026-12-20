@@ -451,3 +451,59 @@
 4. **客户端 IPC**（`accts-agent serve-local`）：
    - `check_update {appPath, currentVersion, currentBuild}` → `UpdateCheckResult`（未登录也可用）。Windows 提供同源的 `downloadUrl` 和 `downloadBytes`，`canSelfUpdate=false`，请下载后手动更新。ARM64 客户端优先使用 ARM64 文件，缺少时使用 x64 文件。macOS 在 `/Volumes/`、App Translocation 或目录不可写时 `canSelfUpdate=false` 并给出 `blockReason`。
    - `apply_update {appPath, currentVersion, currentBuild, hostPid}` 仅用于 macOS，逐文件选择「本地复用 / OAD1 增量 / 全量 gz」，全部 SHA-256 校验后写入 `<parent>/.OliverACCTS.app.staging-<pid>`；执行与 `prepare_shutdown` 相同的退出准备（B 模式租约先落盘 `offline-park.json`）；启动独立会话的 `/bin/sh` 交换程序（路径仅以位置参数传入），待应用退出后原子替换、清除隔离属性并重新打开，失败自动回滚。进度通过 `update_progress` 事件推送。
+
+## 问题反馈与报错日志
+
+### 提交反馈
+
+`POST /agent/v1/reports` 接受 UTF-8 JSON。已登录设备使用现有 Bearer 或 mTLS 认证，租户和设备由服务端确定。未登录时通过主域名无凭证提交，专用 mTLS 监听端口仍要求客户端证书。带无效凭证的请求按认证错误返回，不自动降级。Agent 路由拒绝带 Origin 的请求。
+
+| 身份 | 原始 JSON 上限 | 滚动限额 |
+| --- | --- | --- |
+| 设备 | 2 MiB | 每台每小时 20 条、24 小时 100 条 |
+| 匿名 | 256 KiB | 每个来源 IP 每小时 5 条、全局每小时 60 条 |
+
+匿名限流使用 TCP 对端地址，反向代理后的用户可能共用同一额度。最多同时处理 8 个上报请求。参数错误返回 400，超出体积返回 413，超出频率或并发限制返回 429 和 `{"error":"上报过于频繁，请稍后再试"}`。
+
+```json
+{
+  "clientReportId": "2830224a-26bd-4d93-b5ff-53cfbb0efab0",
+  "kind": "error",
+  "category": "connect",
+  "title": "连接失败",
+  "description": "切换网络后一直在重连。",
+  "contact": "",
+  "appVersion": "0.3.0",
+  "os": "darwin",
+  "arch": "arm64",
+  "occurredAt": "2026-12-20T12:34:56Z",
+  "diagnostics": {"connection":"reconnecting"},
+  "logs": "2026-12-20T12:34:56.000Z WARN connection reconnecting",
+  "uiErrors": []
+}
+```
+
+- `clientReportId` 必填，客户端生成 UUID。服务端按设备和此值去重，匿名使用独立命名空间。首次成功返回 HTTP 200 和 `{"id":"R-7K3F9QXZ","duplicate":false}`，重复返回原编号和 `duplicate:true`，不再占额度或写审计。
+- `kind` 为 `manual | crash | error`，`category` 为 `connect | switch | login | update | crash | other`。标题保留首行至多 240 字，描述和联系方式分别最多 4000、200 字。
+- 可选的 `crash` 含 `process`、`exitCode` 和 `stack`。`uiErrors` 保留最近 30 项，每项含 `at`、`message`、`source`、`stack`。日志、合并后的栈各至多 512 KiB。服务端再次脱敏并计算指纹，将时间、诊断、日志、崩溃和界面错误压缩为 gzip JSON。客户端按照实际 JSON 体积裁剪附件后再预览。
+
+### 平台管理
+
+下列接口均要求平台会话。未登录返回 401，普通租户返回 403。列表返回数组，时间戳以 Unix 秒计。创建、修改、处理和删除均写审计日志。修改和删除成功返回 `{"ok":true}`。
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET | `/api/error-logs/summary` | 返回 `newReports` 和 `openServerErrors` |
+| GET | `/api/client-reports` | 用 `status, kind, tenant, device, q` 筛选。按创建时间和编号倒序，`limit` 最大 200。下一页传 `before=<createdAt>,<id>`，单独传秒数则取更早记录。含同指纹条数 `count`，省略 `payload` |
+| GET | `/api/client-reports/{id}` | 含解压后的 `payload`、处理状态、管理员备注和设备验证信息 |
+| GET | `/api/client-reports/{id}/download` | 以附件下载完整 JSON |
+| PATCH | `/api/client-reports/{id}` | 提交 `status` 或 `adminNote`，可同时提交。状态为 `new, triaged, resolved, ignored` |
+| DELETE | `/api/client-reports/{id}` | 删除反馈 |
+| GET | `/api/server-errors` | 按最近时间倒序，支持 `state=open|resolved|all`、`component` 和 `q` |
+| GET | `/api/server-errors/{fingerprint}` | 包含栈和最近上下文 JSON 字符串，`reopened` 为真表示复发 |
+| POST | `/api/server-errors/{fingerprint}/resolve` | 标记已处理，同指纹再次出现会自动重开 |
+| DELETE | `/api/server-errors/{fingerprint}` | 删除该指纹及累计记录 |
+
+### 本地反馈接口
+
+Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`preview_report` 和 `submit_report`，只读模式也可用。后两者接受类型、分类、标题、描述、联系方式、`includeLogs` 和 `crashIds`。桌面壳通过 `record_ui_error` 收集错误，发送前补充版本和可选附件。预览返回脱敏后的完整请求，提交时可传 `previewId`（预览的 `clientReportId`）锁定内容，预览失效须重新查看。返回 `status=sent|queued`、`message` 及发送成功时的 `id`。重试成功发出 `report_sent` 事件。自动发送由 `update_preferences` 的 `autoSendCrashReports` 控制，默认关闭。
