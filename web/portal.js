@@ -562,9 +562,7 @@ function renderMyAccount(snap) {
         <div class="account-hero__text">
           <div class="account-hero__name">${esc(a.label)}</div>
           <div class="cell-sub">${esc(a.planType || 'ChatGPT')}${a.showActiveUsers && a.dispatchMode === 'share' ? ` · ${a.activeUsers} 人使用` : ''}</div>
-          <div class="cell-badges account-hero__badges">
-            ${hm ? `<span class="badge ${hm.cls}">${esc(hm.label)}</span>` : ''}
-          </div>
+          ${hm ? `<div class="cell-badges account-hero__badges"><span class="badge ${hm.cls}">${esc(hm.label)}</span></div>` : ''}
         </div>
       </div>
       <div class="account-hero__quota">
