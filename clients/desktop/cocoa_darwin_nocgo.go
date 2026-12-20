@@ -12,6 +12,7 @@ func reduceTransparency() bool { return false }
 func setAppAppearance(int) {}
 
 func nativeResizeKeepTop(unsafe.Pointer, int, int) bool { return false }
+func nativeRoundWindow(unsafe.Pointer, float64)         {}
 func nativeService(int) int                             { return -1 }
 func userQuitEvent() bool                               { return false }
 

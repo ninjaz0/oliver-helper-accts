@@ -26,3 +26,9 @@ type popoverAnchor struct{}
 func resizeKeepingTop(handle unsafe.Pointer, w, h int) bool {
 	return nativeResizeKeepTop(handle, w, h)
 }
+
+// roundPopoverCorners clips the borderless popover to --r-window with a clear window
+// background, so the corners (and the system shadow) are rounded like a native panel.
+func roundPopoverCorners(handle unsafe.Pointer) {
+	nativeRoundWindow(handle, popoverCornerRadius)
+}

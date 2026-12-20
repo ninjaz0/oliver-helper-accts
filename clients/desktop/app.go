@@ -30,6 +30,7 @@ const (
 
 	popoverWidth         = 336
 	popoverInitialHeight = 380
+	popoverCornerRadius  = 12 // --r-window (macOS)
 
 	coreStopTimeout = 5 * time.Second
 	// firstFrameFallback shows a window even if the page never reports ui_ready (§7.2).
@@ -418,6 +419,12 @@ func (s *Shell) canvasColour() application.RGBA {
 	return application.NewRGB(0xF4, 0xF6, 0xF9)
 }
 
+// clearNativeBackground reports windows whose NSWindow background must stay clear
+// (the macOS popover draws its own rounded fill), so theme sync must not repaint it.
+func clearNativeBackground(name string) bool {
+	return platformName == "mac" && name == windowPopover
+}
+
 func windowsTheme(theme string) application.Theme {
 	switch theme {
 	case "dark":
@@ -457,7 +464,17 @@ func (s *Shell) windowOptions(name string, extra url.Values) application.Webview
 		o.AlwaysOnTop = true
 		o.Windows.HiddenOnTaskbar = true
 		o.Mac.WindowLevel = application.MacWindowLevelFloating
-		o.Mac.CornerRadius = 12 // --r-window
+		o.Mac.CornerRadius = popoverCornerRadius
+		if platformName == "mac" {
+			// The popover is a rounded panel: keep the NSWindow itself clear so its
+			// square frame never shows behind the clipped corners. With "Reduce
+			// transparency" the opaque fill comes from the page (.popover background).
+			o.BackgroundColour = application.NewRGBA(0, 0, 0, 0)
+			if !translucent {
+				o.BackgroundType = application.BackgroundTypeTransparent
+				o.Mac.Backdrop = application.MacBackdropTransparent
+			}
+		}
 		o.Mac.CollectionBehavior = application.MacWindowCollectionBehaviorCanJoinAllSpaces |
 			application.MacWindowCollectionBehaviorFullScreenAuxiliary |
 			application.MacWindowCollectionBehaviorIgnoresCycle
@@ -555,6 +572,7 @@ func (s *Shell) reveal(name string) {
 
 	if name == windowPopover {
 		s.positionPopover(sw)
+		roundPopoverCorners(sw.w.NativeWindow())
 	} else if first {
 		sw.w.Center()
 	}
@@ -875,7 +893,7 @@ func (s *Shell) syncNativeAppearance() {
 	colour := s.canvasColour()
 	for _, sw := range list {
 		handles = append(handles, sw.w.NativeWindow())
-		if detectBackdrop(sw.name) == backdropSolid {
+		if detectBackdrop(sw.name) == backdropSolid && !clearNativeBackground(sw.name) {
 			sw.w.SetBackgroundColour(colour)
 		}
 	}

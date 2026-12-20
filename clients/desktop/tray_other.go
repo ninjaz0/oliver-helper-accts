@@ -20,3 +20,5 @@ func popoverPhysicalBounds(dipW, dipH int, prev *popoverAnchor) (rectI, *popover
 }
 
 func resizeKeepingTop(unsafe.Pointer, int, int) bool { return false }
+
+func roundPopoverCorners(unsafe.Pointer) {}

@@ -4,8 +4,9 @@ package main
 
 /*
 #cgo CFLAGS: -x objective-c -fobjc-arc
-#cgo LDFLAGS: -framework AppKit
+#cgo LDFLAGS: -framework AppKit -framework QuartzCore
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
 
 static void acctsRunOnMain(void (^block)(void)) {
 	if ([NSThread isMainThread]) {
@@ -46,6 +47,46 @@ static void acctsResizeKeepTop(void *handle, int width, int height) {
 		frame.size.height = height;
 		frame.origin.y = top - height;
 		[window setFrame:frame display:YES animate:NO];
+		[window invalidateShadow];
+	});
+}
+
+// Give a borderless window real rounded corners: a clear, non-opaque window (Wails
+// paints BackgroundColour into the NSWindow, which fills the square corners), a
+// content view clipped to a continuous-curve radius, and a shadow re-derived from
+// that rounded alpha mask.
+static void acctsRoundWindow(void *handle, double radius) {
+	NSWindow *window = (__bridge NSWindow *)handle;
+	acctsRunOnMain(^{
+		[window setOpaque:NO];
+		[window setBackgroundColor:[NSColor clearColor]];
+		NSView *content = window.contentView;
+		content.wantsLayer = YES;
+		content.layer.cornerRadius = radius;
+		if (@available(macOS 11.0, *)) {
+			content.layer.cornerCurve = kCACornerCurveContinuous;
+		}
+		content.layer.masksToBounds = YES;
+		// Behind-window vibrancy is composited by the window server and can ignore
+		// the layer mask; give it a matching resizable rounded mask image.
+		for (NSView *sub in content.subviews) {
+			if (![sub isKindOfClass:[NSVisualEffectView class]]) {
+				continue;
+			}
+			CGFloat edge = radius * 2 + 1;
+			NSImage *mask = [NSImage imageWithSize:NSMakeSize(edge, edge)
+			                               flipped:NO
+			                        drawingHandler:^BOOL(NSRect rect) {
+				[[NSColor blackColor] setFill];
+				[[NSBezierPath bezierPathWithRoundedRect:rect xRadius:radius yRadius:radius] fill];
+				return YES;
+			}];
+			mask.capInsets = NSEdgeInsetsMake(radius, radius, radius, radius);
+			mask.resizingMode = NSImageResizingModeStretch;
+			((NSVisualEffectView *)sub).maskImage = mask;
+		}
+		[window setHasShadow:YES];
+		[window invalidateShadow];
 	});
 }
 */
@@ -63,4 +104,11 @@ func nativeResizeKeepTop(handle unsafe.Pointer, w, h int) bool {
 	}
 	C.acctsResizeKeepTop(handle, C.int(w), C.int(h))
 	return true
+}
+
+func nativeRoundWindow(handle unsafe.Pointer, radius float64) {
+	if handle == nil {
+		return
+	}
+	C.acctsRoundWindow(handle, C.double(radius))
 }
