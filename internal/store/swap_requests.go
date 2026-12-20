@@ -129,23 +129,23 @@ func (s *Store) CreateSwapRequest(in SwapRequest) (SwapRequest, error) {
 }
 
 // validateManagedTargetTx ensures target is dispatchable and belongs to an unexpired pool of tenantID.
-func validateManagedTargetTx(tx *sql.Tx, tenantID, target string, now int64) (label string, err error) {
+func validateManagedTargetTx(tx *sql.Tx, tenantID, target string, now int64) (label, email string, err error) {
 	var mode, owner, dispatch, health string
 	var rateReset int64
-	err = tx.QueryRow(`SELECT label, mode, refresh_owner, dispatch_mode, health_status, rate_limit_reset_at FROM accounts WHERE id=?`, target).
-		Scan(&label, &mode, &owner, &dispatch, &health, &rateReset)
+	err = tx.QueryRow(`SELECT label, email, mode, refresh_owner, dispatch_mode, health_status, rate_limit_reset_at FROM accounts WHERE id=?`, target).
+		Scan(&label, &email, &mode, &owner, &dispatch, &health, &rateReset)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", fmt.Errorf("%w: 目标账号不存在", ErrNotFound)
+		return "", "", fmt.Errorf("%w: 目标账号不存在", ErrNotFound)
 	}
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if owner != RefreshOwnerServer || (mode != ModeIdle && mode != ModeShared) || (dispatch == GrantLease && mode != ModeIdle) {
-		return "", fmt.Errorf("%w: 目标账号当前不可分配", ErrConflict)
+		return "", "", fmt.Errorf("%w: 目标账号当前不可分配", ErrConflict)
 	}
 	if health == HealthBanned || health == HealthAuthInvalid || health == HealthDowngraded ||
 		(health == HealthRateLimited && (rateReset == 0 || rateReset > now)) {
-		return "", fmt.Errorf("%w: 目标账号当前处于异常状态，不可分配", ErrConflict)
+		return "", "", fmt.Errorf("%w: 目标账号当前处于异常状态，不可分配", ErrConflict)
 	}
 	if dispatch == GrantLease {
 		var busy bool
@@ -153,20 +153,20 @@ func validateManagedTargetTx(tx *sql.Tx, tenantID, target string, now int64) (la
 			OR EXISTS(SELECT 1 FROM tenants t2 WHERE t2.id<>? AND t2.status='active'
 			  AND ((t2.access_mode='pool_managed' AND t2.current_account_id=?) OR (t2.access_mode='single' AND t2.single_account_id=?)))`,
 			target, tenantID, target, target).Scan(&busy); err != nil {
-			return "", err
+			return "", "", err
 		}
 		if busy {
-			return "", fmt.Errorf("%w: 目标独占账号已分配给其他租户或设备", ErrConflict)
+			return "", "", fmt.Errorf("%w: 目标独占账号已分配给其他租户或设备", ErrConflict)
 		}
 	}
 	covered, _, err := effectivePoolExpiryTx(tx, tenantID, target, now)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if !covered {
-		return "", fmt.Errorf("%w: 目标账号不在本租户的有效号池中或号池已过期", ErrForbidden)
+		return "", "", fmt.Errorf("%w: 目标账号不在本租户的有效号池中或号池已过期", ErrForbidden)
 	}
-	return label, nil
+	return label, email, nil
 }
 
 // CommitAutoSwapTx atomically checks daily limit, validates/picks a healthy target in the
@@ -226,7 +226,7 @@ func (s *Store) CommitAutoSwapTx(in SwapRequest, expectedOld, target string, dai
 			return in, "", err
 		}
 	}
-	label, err := validateManagedTargetTx(tx, in.TenantID, target, now)
+	label, email, err := validateManagedTargetTx(tx, in.TenantID, target, now)
 	if err != nil {
 		return in, "", err
 	}
@@ -261,7 +261,8 @@ func (s *Store) CommitAutoSwapTx(in SwapRequest, expectedOld, target string, dai
 	if err := s.recordAuditTx(tx, in.TenantID, actor, "自动换号", "swap_request", in.ID, auditDetail, now); err != nil {
 		return in, "", err
 	}
-	return in, label, tx.Commit()
+	// The new account name goes back to the tenant, so it is the email, not the admin label.
+	return in, TenantAccountName(email), tx.Commit()
 }
 
 // CommitApprovedSwapTx atomically validates the pending swap request, picks or validates
@@ -306,7 +307,7 @@ func (s *Store) CommitApprovedSwapTx(requestID, target, note, reviewer string) (
 	} else if target == current {
 		return SwapRequest{}, "", fmt.Errorf("%w: 目标账号与当前账号相同", ErrInvalid)
 	}
-	label, err := validateManagedTargetTx(tx, r.TenantID, target, now)
+	label, _, err := validateManagedTargetTx(tx, r.TenantID, target, now)
 	if err != nil {
 		return SwapRequest{}, "", err
 	}
@@ -420,7 +421,7 @@ func (s *Store) ResolveSwapRequest(id, status, newAccountID, note, reviewer stri
 // listSwapRequestsTx returns the newest 100 requests, pending first.
 func (s *Store) listSwapRequestsTx(tx *sql.Tx, tenantID string) ([]SwapRequestView, int, error) {
 	rows, err := tx.Query(`SELECT r.id, r.tenant_id, COALESCE(t.name,''), r.device_id, COALESCE(d.name,''),
-		r.old_account_id, COALESCE(ao.label,''), r.new_account_id, COALESCE(an.label,''), r.reason, r.trigger_source, r.probe_level,
+		r.old_account_id, COALESCE(ao.label,''), COALESCE(ao.email,''), r.new_account_id, COALESCE(an.label,''), COALESCE(an.email,''), r.reason, r.trigger_source, r.probe_level,
 		r.probe_health_status, r.probe_health_code, r.probe_detail, r.status, r.resolution_note, r.reviewed_by, r.created_at, r.resolved_at
 		FROM swap_requests r
 		LEFT JOIN tenants t ON t.id=r.tenant_id
@@ -438,8 +439,9 @@ func (s *Store) listSwapRequestsTx(tx *sql.Tx, tenantID string) ([]SwapRequestVi
 	for rows.Next() {
 		var v SwapRequestView
 		var created, resolved int64
-		if err := rows.Scan(&v.ID, &v.TenantID, &v.TenantName, &v.DeviceID, &v.DeviceName, &v.OldAccountID, &v.OldAccountLabel,
-			&v.NewAccountID, &v.NewAccountLabel, &v.Reason, &v.TriggerSource, &v.ProbeLevel, &v.ProbeHealthStatus, &v.ProbeHealthCode,
+		var oldEmail, newEmail string
+		if err := rows.Scan(&v.ID, &v.TenantID, &v.TenantName, &v.DeviceID, &v.DeviceName, &v.OldAccountID, &v.OldAccountLabel, &oldEmail,
+			&v.NewAccountID, &v.NewAccountLabel, &newEmail, &v.Reason, &v.TriggerSource, &v.ProbeLevel, &v.ProbeHealthStatus, &v.ProbeHealthCode,
 			&v.ProbeDetail, &v.Status, &v.ResolutionNote, &v.ReviewedBy, &created, &resolved); err != nil {
 			return nil, 0, err
 		}
@@ -452,6 +454,12 @@ func (s *Store) listSwapRequestsTx(tx *sql.Tx, tenantID string) ([]SwapRequestVi
 			v.ProbeHealthStatus, _ = tenantHealthText(v.ProbeHealthStatus)
 			v.ProbeHealthCode, v.ProbeLevel, v.ReviewedBy = "", "", ""
 			v.ProbeDetail = ""
+			if v.OldAccountID != "" {
+				v.OldAccountLabel = TenantAccountName(oldEmail)
+			}
+			if v.NewAccountID != "" {
+				v.NewAccountLabel = TenantAccountName(newEmail)
+			}
 		} else {
 			v.ProbeDetail = s.sanitizeText(v.ProbeDetail)
 		}

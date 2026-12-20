@@ -623,8 +623,8 @@ function renderAccountTable(snap) {
                 : (a.activeGrants > a.activeUsers ? `${a.activeUsers} 人 · ${a.activeGrants} 台` : `${a.activeUsers} 人使用`));
             return `<tr>
               <td>
-                <div class="cell-main">${esc(a.label)} ${a.planType ? `<span class="badge badge--neutral">${esc(a.planType)}</span>` : ''}</div>
-                <div class="cell-sub mono">${esc(a.email || '—')}</div>
+                <div class="cell-main">${esc(a.email || a.label)} ${a.planType ? `<span class="badge badge--neutral">${esc(a.planType)}</span>` : ''}</div>
+                ${a.email && a.label && a.label !== a.email ? `<div class="cell-sub cell-note" title="备注">${esc(a.label)}</div>` : ''}
                 ${a.proxyUrl ? `<div class="cell-sub mono">${esc(a.proxyUrl)}</div>` : ''}
                 ${a.lastError ? `<div class="cell-error">${esc(a.lastError)}</div>` : ''}
               </td>

@@ -81,6 +81,16 @@ type PoolSnapshot struct {
 	ShowActiveUsers bool `json:"showActiveUsers"`
 }
 
+// TenantAccountName is how an account is shown to tenants and their devices:
+// the detected login email. The admin label is an internal note that never
+// leaves platform-admin views.
+func TenantAccountName(email string) string {
+	if e := strings.TrimSpace(email); e != "" {
+		return e
+	}
+	return "ChatGPT 账号"
+}
+
 type AccountSnapshot struct {
 	ID               string `json:"id"`
 	Label            string `json:"label"`
@@ -355,6 +365,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 			as.ProxyURL = s.redactProxy(as.ProxyURL)
 			as.LastError = s.sanitizeText(as.LastError)
 		} else {
+			as.Label = TenantAccountName(as.Email)
 			as.LastError = ""
 			if as.Mode == ModeNeedsRelogin || as.Mode == ModeLeaseLost {
 				as.LastError = "账号凭据异常，等待平台管理员处理"
@@ -475,6 +486,9 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 			&gs.DeviceID, &gs.DeviceName, &gs.Kind, &gs.Status, &starts, &ends, &gs.LastAckGeneration, &lastPush, &gs.ViaPool, &gs.FollowPoolExpiry); err != nil {
 			gRows.Close()
 			return snap, err
+		}
+		if tenantID != "" {
+			gs.AccountLabel = TenantAccountName(gs.AccountEmail)
 		}
 		gs.DeviceOnline = deviceOnlineMap[gs.DeviceID]
 		gs.StartsAt = FormatTime(starts)
