@@ -161,6 +161,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/grants/{id}/release", s.requireAuth(false, s.handleGrantRelease))
 	mux.HandleFunc("POST /api/grants/{id}/rotate", s.requireAuth(false, s.handleGrantRotate))
 
+	// Health probes & managed-pool swap requests.
+	s.registerSwapRoutes(mux)
+
 	// Agent HTTPS / WSS routes on the primary Control Plane domain (Bearer device token & optional mTLS).
 	s.registerAgentRoutes(mux)
 
@@ -686,7 +689,7 @@ func (s *Server) handleAccountsCheckUsageBatch(w http.ResponseWriter, r *http.Re
 	}
 	var allowIDs []string
 	if a.role == "tenant" {
-		ids, err := s.store.ListTenantAccountIDs(a.tenantID)
+		ids, err := s.store.ListTenantVisibleAccountIDs(a.tenantID)
 		if err != nil {
 			writeStoreErr(w, err)
 			return
@@ -807,6 +810,7 @@ func (s *Server) handleTenantCreate(w http.ResponseWriter, r *http.Request, a au
 		MaxLeases       int              `json:"maxLeases"`
 		PoolIDs         []string         `json:"poolIds"`
 		Pools           []tenantPoolBody `json:"pools"`
+		tenantModeBody
 	}
 	if !decodeJSON(w, r, &body, 16384) {
 		return
@@ -826,6 +830,7 @@ func (s *Server) handleTenantCreate(w http.ResponseWriter, r *http.Request, a au
 		MaxLeases:       body.MaxLeases,
 		PoolIDs:         body.PoolIDs,
 		Pools:           pools,
+		Mode:            body.config(),
 	}, a.actor())
 	if err != nil {
 		writeStoreErr(w, err)
@@ -847,6 +852,7 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		MaxLeases       int              `json:"maxLeases"`
 		PoolIDs         []string         `json:"poolIds"`
 		Pools           []tenantPoolBody `json:"pools"`
+		tenantModeBody
 	}
 	if !decodeJSON(w, r, &body, 16384) {
 		return
@@ -867,6 +873,7 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		MaxLeases:       body.MaxLeases,
 		PoolIDs:         body.PoolIDs,
 		Pools:           pools,
+		Mode:            body.config(),
 	}, a.actor())
 	if err != nil {
 		writeStoreErr(w, err)
@@ -875,6 +882,7 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 	if !s.applyPoolChange(w, devices) {
 		return
 	}
+	s.syncTenantAccess(id)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -883,11 +891,15 @@ func (s *Server) handlePoolCreate(w http.ResponseWriter, r *http.Request, a auth
 		Name        string   `json:"name"`
 		Description string   `json:"description"`
 		AccountIDs  []string `json:"accountIds"`
+		poolVisibilityBody
 	}
 	if !decodeJSON(w, r, &body, 16384) {
 		return
 	}
 	id, err := s.store.CreatePool(body.Name, body.Description, body.AccountIDs, a.actor())
+	if err == nil {
+		err = s.applyPoolVisibility(id, body.poolVisibilityBody)
+	}
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -901,12 +913,17 @@ func (s *Server) handlePoolUpdate(w http.ResponseWriter, r *http.Request, a auth
 		Name        string   `json:"name"`
 		Description string   `json:"description"`
 		AccountIDs  []string `json:"accountIds"`
+		poolVisibilityBody
 	}
 	if !decodeJSON(w, r, &body, 16384) {
 		return
 	}
 	devices, err := s.store.UpdatePoolWithSync(id, body.Name, body.Description, body.AccountIDs, a.actor())
 	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if err := s.applyPoolVisibility(id, body.poolVisibilityBody); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -1004,6 +1021,9 @@ func (s *Server) handleGrantCreate(w http.ResponseWriter, r *http.Request, a aut
 	if !decodeJSON(w, r, &body, 8192) {
 		return
 	}
+	if !s.tenantMayAssign(w, a) {
+		return
+	}
 	kind := strings.TrimSpace(body.Kind)
 	if kind == "" && strings.TrimSpace(body.AccountID) != "" {
 		if acc, err := s.store.GetAccount(body.AccountID); err == nil && acc.DispatchMode != "" {
@@ -1076,6 +1096,9 @@ func (s *Server) handleGrantRotate(w http.ResponseWriter, r *http.Request, a aut
 		TargetAccountID string `json:"targetAccountId"`
 	}
 	if !decodeJSON(w, r, &body, 4096) {
+		return
+	}
+	if !s.tenantMayAssign(w, a) {
 		return
 	}
 	newGrant, _, err := s.store.RotateShareGrant(id, body.TargetAccountID, a.tenantID, a.actor())

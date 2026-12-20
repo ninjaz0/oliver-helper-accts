@@ -124,6 +124,9 @@ type LocalSnapshot struct {
 	DesktopRunning   bool                    `json:"desktopRunning"`
 	DesktopHint      bool                    `json:"desktopHint"`
 	Logs             []LocalLogEntry         `json:"logs"`
+	TenantAccessMode string                  `json:"tenantAccessMode"` // single | pool_free | pool_managed
+	CanRequestSwap   bool                    `json:"canRequestSwap"`
+	PendingSwap      bool                    `json:"pendingSwap"`
 }
 
 type ipcRequest struct {
@@ -183,6 +186,7 @@ type LocalIPCServer struct {
 	lastError       string
 	desktopHint     bool
 	cloudGrants     []store.DeviceGrantView
+	swapState       RemoteSwapState
 	logs            []LocalLogEntry
 	peers           map[*ipcPeer]struct{}
 
@@ -518,14 +522,15 @@ func (s *LocalIPCServer) refreshCloudGrants(ctx context.Context) error {
 	}
 	defer hc.CloseIdleConnections()
 	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	grants, err := FetchRemoteGrants(rctx, srvURL, hc)
+	remote, err := FetchRemoteDeviceState(rctx, srvURL, hc)
 	cancel()
 	if err != nil {
 		return err
 	}
 	s.mu.Lock()
 	if s.identityGen == gen {
-		s.cloudGrants = grants
+		s.cloudGrants = remote.Grants
+		s.swapState = remote.RemoteSwapState
 	}
 	s.mu.Unlock()
 	return nil
@@ -739,7 +744,11 @@ func (s *LocalIPCServer) Snapshot() LocalSnapshot {
 	logs := append([]LocalLogEntry{}, s.logs...)
 	authMode := s.authModeLocked()
 	enrolled := authMode != ""
+	swapState := s.swapState
 	s.mu.Unlock()
+	if !enrolled || swapState.TenantAccessMode == "" {
+		swapState = RemoteSwapState{TenantAccessMode: store.AccessPoolFree}
+	}
 	activeRef := ActiveAccountRef{Source: "none"}
 	if activePersonalID != "" {
 		activeRef = ActiveAccountRef{Source: "personal", ID: activePersonalID}
@@ -785,6 +794,9 @@ func (s *LocalIPCServer) Snapshot() LocalSnapshot {
 		DesktopRunning:   desktopRunning,
 		DesktopHint:      desktopHint,
 		Logs:             logs,
+		TenantAccessMode: swapState.TenantAccessMode,
+		CanRequestSwap:   swapState.CanRequestSwap,
+		PendingSwap:      swapState.PendingSwap,
 	}
 }
 
@@ -1298,6 +1310,9 @@ func (s *LocalIPCServer) dispatch(ctx context.Context, method string, raw json.R
 		snap := s.Snapshot()
 		s.broadcast(ipcPush{Event: "snapshot", Data: snap})
 		return snap, nil
+
+	case "request_swap":
+		return s.handleRequestSwap(ctx, raw)
 
 	case "voluntary_return":
 		err := s.runVoluntaryReturnLocked(ctx)

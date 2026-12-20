@@ -20,6 +20,7 @@ type DashboardSnapshot struct {
 	Grants        []GrantSnapshot   `json:"grants"`
 	TokenEvents   []TokenEventView  `json:"tokenEvents"`
 	AuditLogs     []AuditLogView    `json:"auditLogs"`
+	SwapRequests  []SwapRequestView `json:"swapRequests"`
 }
 
 type SummarySnapshot struct {
@@ -31,6 +32,8 @@ type SummarySnapshot struct {
 	OnlineDevices  int `json:"onlineDevices"`
 	ActiveGrants   int `json:"activeGrants"`
 	TotalTenants   int `json:"totalTenants"`
+
+	PendingSwapRequests int `json:"pendingSwapRequests"`
 }
 
 type TenantSnapshot struct {
@@ -53,6 +56,7 @@ type TenantSnapshot struct {
 	ActiveShared  int                  `json:"activeShared"`
 	ActiveLeases  int                  `json:"activeLeases"`
 	CreatedAt     string               `json:"createdAt"`
+	TenantModeSnapshot
 }
 
 // TenantPoolSnapshot is one tenant x pool binding; ExpiresAt "" means permanent.
@@ -69,6 +73,8 @@ type PoolSnapshot struct {
 	Description string   `json:"description"`
 	AccountIDs  []string `json:"accountIds"`
 	CreatedAt   string   `json:"createdAt"`
+
+	ShowActiveUsers bool `json:"showActiveUsers"`
 }
 
 type AccountSnapshot struct {
@@ -97,6 +103,7 @@ type AccountSnapshot struct {
 	QuotaUpdatedAt string         `json:"quotaUpdatedAt"`
 	PoolIDs        []string       `json:"poolIds"`
 	CreatedAt      string         `json:"createdAt"`
+	AccountHealthSnapshot
 }
 
 type DeviceSnapshot struct {
@@ -183,6 +190,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		Grants:        []GrantSnapshot{},
 		TokenEvents:   []TokenEventView{},
 		AuditLogs:     []AuditLogView{},
+		SwapRequests:  []SwapRequestView{},
 	}
 
 	// Scope membership and account data to the same SQLite snapshot.
@@ -310,16 +318,17 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		)
 	} else {
 		aRows, err = tx.Query(
-			`SELECT DISTINCT a.id, a.label, a.email, a.chatgpt_account_id, a.plan_type, a.dispatch_mode, a.mode, a.refresh_owner, a.generation,
+			`SELECT a.id, a.label, a.email, a.chatgpt_account_id, a.plan_type, a.dispatch_mode, a.mode, a.refresh_owner, a.generation,
 			        '', a.has_refresh_token, a.max_shared,
-			        (SELECT count(*) FROM grants g WHERE g.account_id=a.id AND g.tenant_id=tp.tenant_id AND g.status IN ('active','standby','returning')),
+			        (SELECT count(*) FROM grants g WHERE g.account_id=a.id AND g.tenant_id=? AND g.status IN ('active','standby','returning')),
 			        (SELECT count(DISTINCT g.tenant_id) FROM grants g WHERE g.account_id=a.id AND g.status IN ('active','standby','returning')),
 			        a.at_expires_at, a.last_refresh_at, a.last_error, a.quota_json, a.quota_updated_at, a.created_at
 			 FROM accounts a
-			 JOIN pool_accounts pa ON pa.account_id = a.id
-			 JOIN tenant_pools tp ON tp.pool_id = pa.pool_id
-			 WHERE tp.tenant_id = ? AND (tp.expires_at = 0 OR tp.expires_at > ?)
-			 ORDER BY a.created_at DESC`, tenantID, now,
+			 WHERE a.id IN (
+			   SELECT pa.account_id FROM pool_accounts pa JOIN tenant_pools tp ON tp.pool_id = pa.pool_id
+			   WHERE tp.tenant_id = ? AND (tp.expires_at = 0 OR tp.expires_at > ?)
+			   UNION SELECT single_account_id FROM tenants WHERE id = ? AND access_mode = 'single' AND single_account_id <> '')
+			 ORDER BY a.created_at DESC`, tenantID, tenantID, now, tenantID,
 		)
 	}
 	if err != nil {
@@ -523,7 +532,9 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	if err := lRows.Err(); err != nil {
 		return snap, err
 	}
-
+	if err := s.decorateSnapshotTx(tx, &snap, tenantID); err != nil {
+		return snap, err
+	}
 	return snap, nil
 }
 

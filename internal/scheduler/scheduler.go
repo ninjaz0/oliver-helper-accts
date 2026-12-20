@@ -62,6 +62,9 @@ type Coordinator struct {
 
 	usageMu     sync.Mutex
 	usageActive map[string]struct{}
+
+	healthOnce sync.Once
+	health     *healthState
 }
 
 func New(st *store.Store, oa *oauth.Client, h *hub.Hub, cfg Config) *Coordinator {
@@ -195,6 +198,9 @@ func (c *Coordinator) UpsertReauthAccount(in store.AccountUpsertInput) (string, 
 	if err == nil {
 		if in.ReauthAccountID != "" {
 			c.clearFailure(id)
+			if err := c.store.ResetAccountHealth(id); err != nil {
+				log.Printf("reset health for %s: %s", id, oauth.SanitizeError(err))
+			}
 		}
 		for _, did := range standbyDevices {
 			c.hub.Send(did, hub.ServerMessage{Type: "grants_updated"})
@@ -232,6 +238,7 @@ func (c *Coordinator) refreshLocked(ctx context.Context, acc store.Account, bund
 	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
 	defer cancel()
 	res, err := c.oauth.Refresh(refreshCtx, bundle.RefreshToken, acc.ProxyURL)
+	c.recordRefreshHealth(acc, err)
 	if err != nil {
 		msg := oauth.SanitizeError(err)
 		var saveErr error
@@ -462,24 +469,10 @@ func (c *Coordinator) sendLeaseReturn(g store.Grant) bool {
 	return c.hub.Send(g.DeviceID, msg)
 }
 
-// CheckAccountUsage probes /backend-api/wham/usage and persists the quota snapshot.
+// CheckAccountUsage probes /backend-api/wham/usage (L2), persists the quota
+// snapshot and the unified health classification.
 func (c *Coordinator) CheckAccountUsage(ctx context.Context, accountID string) (store.QuotaSnapshot, error) {
-	acc, bundle, err := c.store.GetAccountTokens(accountID)
-	if err != nil {
-		return store.QuotaSnapshot{}, err
-	}
-	cgAccID := bundle.ChatGPTAccountID
-	if cgAccID == "" {
-		cgAccID = acc.ChatGPTAccountID
-	}
-	q, err := c.oauth.FetchUsage(ctx, bundle.AccessToken, cgAccID, acc.ProxyURL)
-	if err != nil {
-		return store.QuotaSnapshot{}, err
-	}
-	if err := c.store.SaveAccountQuota(accountID, q); err != nil {
-		return store.QuotaSnapshot{}, err
-	}
-	return q, nil
+	return c.checkUsageHealth(ctx, accountID)
 }
 
 // RefreshUsageBatch probes /wham/usage concurrently (bounded to 4 workers) for accounts whose
@@ -659,5 +652,6 @@ func (c *Coordinator) Run(ctx context.Context) {
 	start(c.cfg.RefreshInterval, func() { c.runRefreshPass(ctx) })
 	start(c.cfg.ExpiryInterval, c.runExpiryPass)
 	start(c.cfg.QuotaInterval, func() { c.runQuotaPass(ctx) })
+	start(c.cfg.RefreshInterval, func() { c.runHealthPass(ctx) })
 	wg.Wait()
 }

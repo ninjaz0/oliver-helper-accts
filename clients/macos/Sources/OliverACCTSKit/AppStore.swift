@@ -9,6 +9,8 @@ import ServiceManagement
 public final class PopoverUIState {
     public var pendingLeaseSwitch: AccountSwitcherItem?
     public var confirmReturnLease = false
+    public var swapFormOpen = false
+    public var swapReason = ""
     public init() {}
 }
 
@@ -28,6 +30,9 @@ public final class SettingsUIState {
     public var confirmReturnLease = false
     public var pendingLeaseSwitch: AccountSwitcherItem?
     public var pendingRemoveSlot: PersonalSlotMeta?
+    public var swapFormOpen = false
+    public var swapReason = ""
+    public var swapFeedback: String?
     public init() {}
 }
 
@@ -253,6 +258,18 @@ public final class AppStore {
             } else {
                 self.bannerError = "目标账号尚未落盘，请稍后刷新"
             }
+        }
+    }
+
+    /// Asks the platform to swap the managed-pool account. Returns true when the request was accepted.
+    public func requestSwap(reason: String) async -> Bool {
+        struct SwapParams: Encodable, Sendable { let reason: String }
+        let params = SwapParams(reason: reason.trimmingCharacters(in: .whitespacesAndNewlines))
+        return await runAction("swap") {
+            let raw = try await self.client.callRaw(method: "request_swap", params: params, timeoutSeconds: 90)
+            let resp = try JSONDecoder().decode(SwapIPCResult.self, from: raw)
+            self.applySnapshot(resp.snapshot)
+            self.bannerNotice = resp.message.isEmpty ? (resp.autoSwapped ? "已自动换号" : "已提交换号申请") : resp.message
         }
     }
 

@@ -223,7 +223,7 @@ func (s *Store) initialize() error {
 	addedDispatchMode := false
 	// Existing tables need their columns before schema.sql installs indexes.
 	// Keep DDL, the vault check and backfill atomic even on a wrong key.
-	for _, column := range []struct{ table, name, ddl string }{
+	for _, column := range append([]struct{ table, name, ddl string }{
 		{"tenants", "key_version", `ALTER TABLE tenants ADD COLUMN key_version INTEGER NOT NULL DEFAULT 1`},
 		{"tenants", "username", `ALTER TABLE tenants ADD COLUMN username TEXT NOT NULL DEFAULT ''`},
 		{"tenants", "password_hash", `ALTER TABLE tenants ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`},
@@ -235,7 +235,7 @@ func (s *Store) initialize() error {
 		{"grants", "via_pool", `ALTER TABLE grants ADD COLUMN via_pool INTEGER NOT NULL DEFAULT 0`},
 		{"grants", "follow_pool_expiry", `ALTER TABLE grants ADD COLUMN follow_pool_expiry INTEGER NOT NULL DEFAULT 0`},
 		{"tenant_pools", "expires_at", `ALTER TABLE tenant_pools ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`},
-	} {
+	}, accessHealthColumns...) {
 		var missing bool
 		if err := tx.QueryRow(`SELECT count(*)>0 AND count(*) FILTER (WHERE name=?)=0
 			FROM pragma_table_info(?)`, column.name, column.table).Scan(&missing); err != nil {
@@ -665,6 +665,7 @@ type TenantInput struct {
 	MaxLeases       int
 	PoolIDs         []string
 	Pools           []TenantPoolInput
+	Mode            *TenantModeConfig // nil keeps the stored access mode
 }
 
 // poolBindings resolves the requested tenant pool bindings, or nil when unchanged.
@@ -778,6 +779,9 @@ func (s *Store) CreateTenant(in TenantInput, actor string) (string, error) {
 		return "", fmt.Errorf("%w: 租户名称已存在", ErrConflict)
 	}
 	if err := replaceTenantPoolsTx(tx, id, pools); err != nil {
+		return "", err
+	}
+	if err := applyTenantModeTx(tx, id, in.Mode, now); err != nil {
 		return "", err
 	}
 	if err := s.recordAuditTx(tx, id, actor, "创建租户", "tenant", id, fmt.Sprintf("%s (%s)", name, in.PlanName), now); err != nil {
@@ -897,6 +901,9 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 		if _, err := tx.Exec(`DELETE FROM sessions WHERE tenant_id = ?`, id); err != nil {
 			return nil, err
 		}
+	}
+	if err := applyTenantModeTx(tx, id, in.Mode, now); err != nil {
+		return nil, err
 	}
 	devices, err := reconcilePoolGrantsTx(tx, id, "", now)
 	if err != nil {

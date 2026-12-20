@@ -124,6 +124,11 @@ struct OliverACCTSKitTests {
         #expect(snap.cloudGrants.count == 2)
         #expect(snap.personalAccounts.count == 2)
         #expect(MinimalDisplay.deviceDisplayName(for: snap) == "oliver")
+        // Snapshots from older helpers carry no access-mode fields.
+        #expect(snap.tenantAccessMode == nil)
+        #expect(snap.canRequestSwap == nil)
+        #expect(snap.pendingSwap == nil)
+        #expect(MinimalDisplay.swapControlState(for: snap) == .hidden)
 
         let now = MinimalDisplay.parseISO8601("2026-12-20T02:00:00Z")!
         let items = MinimalDisplay.switcherItems(for: snap, now: now)
@@ -210,6 +215,48 @@ struct OliverACCTSKitTests {
                 #expect(!text.contains(bad))
             }
         }
+    }
+
+    @Test("Managed-pool swap fields decode and drive the swap control")
+    func decodesSwapState() throws {
+        let base = try JSONEncoder().encode(LocalSnapshot(enrolled: true, connectionState: "online"))
+        var obj = try #require(JSONSerialization.jsonObject(with: base) as? [String: Any])
+        obj["tenantAccessMode"] = "pool_managed"
+        obj["canRequestSwap"] = true
+        obj["pendingSwap"] = false
+        var snap = try JSONDecoder().decode(LocalSnapshot.self, from: JSONSerialization.data(withJSONObject: obj))
+        #expect(snap.tenantAccessMode == "pool_managed")
+        #expect(MinimalDisplay.swapControlState(for: snap) == .available)
+        #expect(MinimalDisplay.swapControlState(for: snap).label == "申请换号")
+
+        snap.pendingSwap = true
+        #expect(MinimalDisplay.swapControlState(for: snap) == .pending)
+        #expect(MinimalDisplay.swapControlState(for: snap).label == "换号审批中")
+
+        let single = LocalSnapshot(enrolled: true, connectionState: "online", tenantAccessMode: "single", canRequestSwap: false, pendingSwap: false)
+        #expect(MinimalDisplay.swapControlState(for: single) == .hidden)
+        #expect(MinimalDisplay.swapControlState(for: single).label == nil)
+
+        let loggedOut = LocalSnapshot(enrolled: false, canRequestSwap: true, pendingSwap: true)
+        #expect(MinimalDisplay.swapControlState(for: loggedOut) == .hidden)
+    }
+
+    @Test("Decodes request_swap IPC result")
+    func decodesSwapResult() throws {
+        let snapData = try JSONEncoder().encode(LocalSnapshot(enrolled: true, connectionState: "online", tenantAccessMode: "pool_managed", canRequestSwap: true, pendingSwap: true))
+        let snapObj = try JSONSerialization.jsonObject(with: snapData)
+        let payload: [String: Any] = [
+            "status": "pending",
+            "autoSwapped": false,
+            "message": "已提交换号申请，等待管理员审批",
+            "snapshot": snapObj,
+        ]
+        let res = try JSONDecoder().decode(SwapIPCResult.self, from: JSONSerialization.data(withJSONObject: payload))
+        #expect(res.status == "pending")
+        #expect(res.autoSwapped == false)
+        #expect(res.message == "已提交换号申请，等待管理员审批")
+        #expect(res.snapshot.pendingSwap == true)
+        #expect(MinimalDisplay.swapControlState(for: res.snapshot) == .pending)
     }
 
     @Test("Long socket path fallback hashes stateDir to isolate instances")

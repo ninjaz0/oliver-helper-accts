@@ -12,6 +12,8 @@ import {
   renderQuotaMini,
   createToaster,
   setBusy,
+  portalHealthMeta,
+  swapStatusMeta,
 } from '../format.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -219,26 +221,45 @@ function widestBinding(bindings) {
 // Only accounts covered by an unexpired pool are usable; each carries the
 // covering pool's name and real availability (never the internal AT clock).
 function tenantContext(source, tenant) {
-  const poolNames = new Map(source.pools.map((p) => [p.id, p.name]));
-  const pools = (tenant.pools || []).map((b) => ({ ...b, poolName: b.poolName || poolNames.get(b.poolId) || '号池' }));
+  const mode = tenant.accessMode || 'pool_free';
+  const target = mode === 'single' ? tenant.singleAccountId : tenant.currentAccountId;
+  const poolNames = new Map((source.pools || []).map((p) => [p.id, p.name]));
+  const pools = mode === 'single'
+    ? []
+    : (tenant.pools || []).map((b) => ({ ...b, poolName: b.poolName || poolNames.get(b.poolId) || '号池' }));
   const activePools = pools.filter((b) => !b.expired);
+  const shownPools = new Set((source.pools || []).filter((p) => p.showActiveUsers).map((p) => p.id));
   const accounts = [];
-  for (const a of source.accounts) {
-    const covering = activePools.filter((b) => a.poolIds?.includes(b.poolId));
-    if (!covering.length) continue;
-    const best = widestBinding(covering);
-    accounts.push({
-      ...a,
-      poolIds: covering.map((b) => b.poolId),
-      poolName: best.poolName,
-      // The server computes this for tenant sessions; derive it for platform previews.
-      availableUntil: source.role === 'tenant' ? (a.availableUntil || '') : (best.expiresAt || ''),
-    });
+  if (mode === 'single') {
+    const a = (source.accounts || []).find((x) => x.id === target);
+    if (a) {
+      accounts.push({ ...a, poolIds: [], poolName: '', availableUntil: '', showActiveUsers: false });
+    }
+  } else {
+    for (const a of source.accounts || []) {
+      if (mode === 'pool_managed' && a.id !== target) continue;
+      const covering = activePools.filter((b) => a.poolIds?.includes(b.poolId));
+      if (!covering.length && source.role === 'platform') continue;
+      if (!covering.length && mode === 'pool_free') continue;
+      const best = widestBinding(covering);
+      accounts.push({
+        ...a,
+        poolIds: covering.map((b) => b.poolId),
+        poolName: best?.poolName || '',
+        // The server computes this for tenant sessions; derive it for platform previews.
+        availableUntil: source.role === 'tenant' ? (a.availableUntil || '') : (best?.expiresAt || ''),
+        showActiveUsers: source.role === 'tenant' ? Boolean(a.showActiveUsers) : covering.some((b) => shownPools.has(b.poolId)),
+      });
+    }
   }
+  const swapRequests = (source.swapRequests || []).filter((r) => r.tenantId === tenant.id);
   return {
     tenant,
+    mode,
     pools,
     activePools,
+    swapRequests,
+    pendingSwap: swapRequests.some((r) => r.status === 'pending'),
     agentEndpoint: source.agentEndpoint,
     accounts,
     devices: source.devices.filter((d) => d.tenantId === tenant.id),
@@ -291,30 +312,8 @@ function render() {
   }
   const online = snap.devices.filter((d) => d.status === 'active' && d.online).length;
 
-  content.innerHTML = `
-    <section class="quota-cards">
-      <div class="quota-card">
-        <div class="quota-card__top">
-          <span class="quota-card__label">设备</span>
-          <span class="quota-card__num">${tenant.activeDevices} / ${tenant.maxDevices}</span>
-        </div>
-        <progress class="meter meter--brand" max="100" value="${pct(tenant.activeDevices, tenant.maxDevices)}"></progress>
-        <span class="field__hint">在线 ${online}</span>
-      </div>
-      <div class="quota-card">
-        <div class="quota-card__top">
-          <span class="quota-card__label">A 模式</span>
-          <span class="quota-card__num">${tenant.activeShared}</span>
-        </div>
-      </div>
-      <div class="quota-card">
-        <div class="quota-card__top">
-          <span class="quota-card__label">B 模式</span>
-          <span class="quota-card__num">${tenant.activeLeases}</span>
-        </div>
-      </div>
-    </section>
-
+  const quotaHTML = renderQuotaCards(tenant, online, snap.mode !== 'pool_free');
+  const accountsHTML = snap.mode === 'pool_free' ? `
     <section class="panel">
       <div class="panel__head">
         <h2 class="panel__title">我的号池</h2>
@@ -353,7 +352,8 @@ function render() {
             ${snap.accounts.map((a) => {
               const dm = portalDispatchModeMeta(a.dispatchMode);
               const mm = portalAccountModeMeta(a.mode);
-              const canAssign = a.refreshOwner === 'server' && (
+              const hm = portalHealthMeta(a.healthStatus);
+              const canAssign = a.refreshOwner === 'server' && !isBlockedHealth(a.healthStatus) && (
                 a.dispatchMode === 'lease'
                   ? (a.mode === 'idle' && a.hasRefreshToken)
                   : a.dispatchMode === 'share'
@@ -363,11 +363,12 @@ function render() {
                 <div class="acc-tile__head">
                   <div>
                     <div class="cell-main">${esc(a.label)}</div>
-                    <div class="cell-sub">${esc(a.planType || 'ChatGPT')}${a.dispatchMode === 'share' ? ` · ${a.activeUsers} 人使用` : ''}</div>
+                    <div class="cell-sub">${esc(a.planType || 'ChatGPT')}${a.showActiveUsers && a.dispatchMode === 'share' ? ` · ${a.activeUsers} 人使用` : ''}</div>
                   </div>
                   <div class="cell-badges">
                     <span class="badge ${dm.cls}">${esc(dm.label)}</span>
                     ${a.mode !== 'idle' || !a.dispatchMode ? `<span class="badge ${mm.cls}">${esc(mm.label)}</span>` : ''}
+                    ${hm ? `<span class="badge ${hm.cls}">${esc(hm.label)}</span>` : ''}
                   </div>
                 </div>
                 ${renderQuotaMini(a.quota, state.quotaRefreshing && !a.quota)}
@@ -380,6 +381,8 @@ function render() {
           </div>`}
     </section>
 
+` : renderMyAccount(snap);
+  const grantsHTML = snap.mode === 'pool_free' ? `
     <section class="panel">
       <div class="panel__head">
         <h2 class="panel__title">生效授权</h2>
@@ -416,6 +419,8 @@ function render() {
           </table></div>`}
     </section>
 
+` : '';
+  const devicesHTML = `
     <section class="panel">
       <div class="panel__head">
         <h2 class="panel__title">设备</h2>
@@ -450,6 +455,9 @@ function render() {
           </table></div>`}
     </section>
 
+`;
+  const swapsHTML = snap.mode === 'pool_managed' ? renderSwapHistory(snap) : '';
+  const logsHTML = `
     <section class="panel">
       <div class="panel__head">
         <h2 class="panel__title">最近记录</h2>
@@ -467,7 +475,164 @@ function render() {
             </tbody>
           </table></div>`}
     </section>
-  `;
+`;
+  content.innerHTML = quotaHTML + accountsHTML + grantsHTML + devicesHTML + swapsHTML + logsHTML;
+}
+
+function isBlockedHealth(status) {
+  return status === 'banned' || status === 'auth_invalid';
+}
+
+function renderQuotaCards(tenant, online, compact) {
+  return `
+    <section class="quota-cards">
+      <div class="quota-card">
+        <div class="quota-card__top">
+          <span class="quota-card__label">设备</span>
+          <span class="quota-card__num">${tenant.activeDevices} / ${tenant.maxDevices}</span>
+        </div>
+        <progress class="meter meter--brand" max="100" value="${pct(tenant.activeDevices, tenant.maxDevices)}"></progress>
+        <span class="field__hint">在线 ${online}</span>
+      </div>
+      ${compact ? '' : `<div class="quota-card">
+        <div class="quota-card__top">
+          <span class="quota-card__label">A 模式</span>
+          <span class="quota-card__num">${tenant.activeShared}</span>
+        </div>
+      </div>
+      <div class="quota-card">
+        <div class="quota-card__top">
+          <span class="quota-card__label">B 模式</span>
+          <span class="quota-card__num">${tenant.activeLeases}</span>
+        </div>
+      </div>`}
+    </section>
+
+`;
+}
+
+function renderMyAccount(snap) {
+  const a = snap.accounts[0];
+  const managed = snap.mode === 'pool_managed';
+  const poolsHTML = managed && snap.pools.length > 0 ? `
+    <section class="panel">
+      <div class="panel__head">
+        <h2 class="panel__title">我的号池</h2>
+        <span class="field__hint">${snap.activePools.length} 个有效</span>
+      </div>
+      <div class="portal-pool-grid">
+        ${snap.pools.map((b) => {
+          const { label, cls } = b.expired ? { label: '已过期', cls: 'badge--danger' } : fmtPoolExpiry(b.expiresAt);
+          return `<div class="pool-card ${b.expired ? 'is-expired' : ''}">
+            <div class="pool-card__head">
+              <span class="pool-card__name">${esc(b.poolName)}</span>
+              <span class="badge ${cls}">${esc(label)}</span>
+            </div>
+            <div class="pool-card__meta">
+              <span>${b.expired ? '续期后恢复可用' : '生效中'}</span>
+              <span class="num">${b.expiresAt ? `${b.expired ? '已于' : '至'} ${esc(fmtDateTime(b.expiresAt))}` : '长期有效'}</span>
+            </div>
+          </div>`;
+        }).join('')}
+      </div>
+    </section>` : '';
+  const swapBtn = managed && a
+    ? (snap.pendingSwap
+      ? '<button type="button" class="btn btn--sm" disabled>换号审批中</button>'
+      : '<button type="button" class="btn btn--primary btn--sm" data-p-action="swap">申请换号</button>')
+    : '';
+  if (!a) {
+    const emptyTitle = managed && snap.activePools.length === 0 ? '当前暂无有效账号池' : '暂未分配账号';
+    const emptyDesc = managed && snap.activePools.length === 0
+      ? '<div class="empty__desc">请联系管理员开通或续期，设备与历史记录不受影响。</div>'
+      : '';
+    return `${poolsHTML}<section class="panel">
+      <div class="panel__head"><h2 class="panel__title">我的账号</h2>${swapBtn}</div>
+      <div class="empty"><div class="empty__title">${emptyTitle}</div>${emptyDesc}</div>
+    </section>`;
+  }
+  const dm = portalDispatchModeMeta(a.dispatchMode);
+  const hm = portalHealthMeta(a.healthStatus);
+  const footParts = [];
+  if (managed && a.poolName) footParts.push(`${a.poolName} · ${fmtPoolExpiry(a.availableUntil).label}`);
+  if (a.healthStatus === 'rate_limited' && a.rateLimitResetAt) footParts.push(`限流恢复：${fmtRemaining(a.rateLimitResetAt)}`);
+  return `${poolsHTML}<section class="panel">
+    <div class="panel__head"><h2 class="panel__title">我的账号</h2>${swapBtn}</div>
+    <div class="portal-account-grid">
+      <div class="acc-tile">
+        <div class="acc-tile__head">
+          <div>
+            <div class="cell-main">${esc(a.label)}</div>
+            <div class="cell-sub">${esc(a.planType || 'ChatGPT')}${a.showActiveUsers && a.dispatchMode === 'share' ? ` · ${a.activeUsers} 人使用` : ''}</div>
+          </div>
+          <div class="cell-badges">
+            <span class="badge ${dm.cls}">${esc(dm.label)}</span>
+            ${hm ? `<span class="badge ${hm.cls}">${esc(hm.label)}</span>` : ''}
+          </div>
+        </div>
+        ${renderQuotaMini(a.quota, state.quotaRefreshing && !a.quota)}
+        ${footParts.length ? `<div class="acc-tile__foot"><span class="muted">${esc(footParts.join(' · '))}</span></div>` : ''}
+      </div>
+    </div>
+  </section>`;
+}
+
+function renderSwapHistory(snap) {
+  if (!snap.swapRequests.length) return '';
+  return `<section class="panel">
+    <div class="panel__head"><h2 class="panel__title">换号记录</h2></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>时间</th><th>原账号</th><th>新账号</th><th>状态</th></tr></thead>
+      <tbody>
+        ${snap.swapRequests.slice(0, 20).map((r) => {
+          const sm = swapStatusMeta(r.status);
+          return `<tr>
+            <td class="num muted">${esc(fmtDateTime(r.createdAt))}</td>
+            <td>${esc(r.oldAccountLabel || '—')}</td>
+            <td>${r.newAccountLabel ? esc(r.newAccountLabel) : '<span class="muted">—</span>'}</td>
+            <td><span class="badge ${sm.cls}">${esc(sm.label)}</span>${r.reason ? `<div class="cell-sub">${esc(r.reason)}</div>` : ''}</td>
+          </tr>`;
+        }).join('')}
+      </tbody>
+    </table></div>
+  </section>`;
+}
+
+function openSwapModal() {
+  const snap = state.context;
+  if (!snap || snap.mode !== 'pool_managed' || snap.pendingSwap) return;
+  openModal(
+    '申请换号',
+    `<form id="ps-form" class="form-stack">
+      <div class="field">
+        <label class="field__label" for="ps-reason">原因（可选）</label>
+        <input id="ps-reason" class="input" maxlength="200">
+      </div>
+      <div id="ps-err" class="form-error" hidden></div>
+    </form>`,
+    `<button type="button" class="btn" id="ps-cancel">取消</button>
+     <button type="submit" form="ps-form" class="btn btn--primary" id="ps-ok">提交</button>`
+  );
+  $('#ps-cancel').addEventListener('click', closeModal);
+  $('#ps-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = $('#ps-ok');
+    const errEl = $('#ps-err');
+    errEl.hidden = true;
+    setBusy(btn, true, '检测中…');
+    try {
+      const tenantId = state.snap?.role === 'platform' ? snap.tenant.id : '';
+      const res = await api.requestSwap($('#ps-reason').value.trim(), tenantId);
+      toast(res.message || (res.autoSwapped ? '已自动换号' : '已提交换号申请'), 'success');
+      if (btn.isConnected) closeModal();
+      await refresh(true);
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.hidden = false;
+    } finally {
+      setBusy(btn, false);
+    }
+  });
 }
 
 function openGrantModal(preselectAccountId = '') {
@@ -484,7 +649,7 @@ function openGrantModal(preselectAccountId = '') {
 
   function draw(accountId = preselectAccountId, deviceId = '') {
     const eligible = snap.accounts.filter((a) => {
-      if (a.refreshOwner !== 'server') return false;
+      if (a.refreshOwner !== 'server' || isBlockedHealth(a.healthStatus)) return false;
       if (kind === 'share') return a.dispatchMode === 'share' && (a.mode === 'idle' || a.mode === 'shared');
       return a.dispatchMode === 'lease' && a.mode === 'idle' && a.hasRefreshToken;
     });
@@ -604,6 +769,7 @@ $('#portal-content').addEventListener('click', async (e) => {
   const act = e.target.closest('[data-p-action]');
   if (act) {
     if (act.dataset.pAction === 'grant') openGrantModal();
+    else if (act.dataset.pAction === 'swap') openSwapModal();
     return;
   }
   const assignBtn = e.target.closest('[data-p-assign]');

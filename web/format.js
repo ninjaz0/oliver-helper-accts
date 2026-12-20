@@ -134,6 +134,70 @@ export function portalGrantKindMeta(kind) {
   return { label: 'A 模式', cls: 'badge--brand' };
 }
 
+// Account health from the three-level probe (admin wording).
+export function healthMeta(status) {
+  switch (status) {
+    case 'rate_limited':
+      return { label: '限流', cls: 'badge--warn' };
+    case 'downgraded':
+      return { label: '降级', cls: 'badge--warn' };
+    case 'banned':
+      return { label: '封禁', cls: 'badge--danger' };
+    case 'auth_invalid':
+      return { label: '失效', cls: 'badge--danger' };
+    case 'probe_error':
+      return { label: '探测异常', cls: 'badge--neutral' };
+    default:
+      return { label: '健康', cls: 'badge--success' };
+  }
+}
+
+// Customer-portal health wording: only states that matter to the user.
+export function portalHealthMeta(status) {
+  switch (status) {
+    case 'rate_limited':
+      return { label: '限流中', cls: 'badge--warn' };
+    case 'downgraded':
+      return { label: '会员已降级', cls: 'badge--warn' };
+    case 'banned':
+    case 'auth_invalid':
+      return { label: '账号异常', cls: 'badge--danger' };
+    default:
+      return null;
+  }
+}
+
+export function accessModeLabel(mode) {
+  if (mode === 'single') return '固定单账号';
+  if (mode === 'pool_managed') return '托管号池';
+  return '自选号池';
+}
+
+export function probeLevelLabel(level) {
+  return { l1_refresh: 'L1', l2_usage: 'L2', l3_responses: 'L3' }[level] || '';
+}
+
+export function swapStatusMeta(status) {
+  switch (status) {
+    case 'pending':
+      return { label: '待审批', cls: 'badge--warn' };
+    case 'auto_approved':
+      return { label: '自动换号', cls: 'badge--brand' };
+    case 'approved':
+      return { label: '已批准', cls: 'badge--success' };
+    case 'rejected':
+      return { label: '已驳回', cls: 'badge--neutral' };
+    case 'failed':
+      return { label: '失败', cls: 'badge--danger' };
+    default:
+      return { label: status || '—', cls: 'badge--neutral' };
+  }
+}
+
+export function swapSourceLabel(source) {
+  return { user_portal: '门户', user_client: '客户端', background_silent: '后台体检' }[source] || source || '—';
+}
+
 export function grantStatusMeta(status) {
   switch (status) {
     case 'active':

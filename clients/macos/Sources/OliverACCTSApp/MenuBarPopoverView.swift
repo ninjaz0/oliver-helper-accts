@@ -42,7 +42,9 @@ struct MenuBarPopoverView: View {
                 returnProgressRow
             }
 
-            if let target = ui.pendingLeaseSwitch {
+            if ui.swapFormOpen && swapState == .available {
+                swapForm
+            } else if let target = ui.pendingLeaseSwitch {
                 inlineConfirmBox(
                     text: "切换前将先归还当前 B 模式租约",
                     confirmLabel: "归还并切换"
@@ -77,6 +79,10 @@ struct MenuBarPopoverView: View {
             }
 
             actionButtons
+
+            if swapState != .hidden && !needsReturnRetry {
+                swapButton
+            }
 
             Divider()
 
@@ -319,6 +325,56 @@ struct MenuBarPopoverView: View {
                 Button(confirmLabel, action: onConfirm)
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+            }
+        }
+        .padding(8)
+        .background(Color.secondary.opacity(0.09))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+
+    // MARK: - Managed-pool swap
+
+    private var swapState: SwapControlState { MinimalDisplay.swapControlState(for: snap) }
+
+    @ViewBuilder
+    private var swapButton: some View {
+        if let label = swapState.label {
+            Button(label) {
+                ui.pendingLeaseSwitch = nil
+                ui.confirmReturnLease = false
+                ui.swapReason = ""
+                ui.swapFormOpen = true
+            }
+            .frame(maxWidth: .infinity)
+            .disabled(swapState != .available || store.busyAction != nil || isReturnInFlight)
+        }
+    }
+
+    private var swapForm: some View {
+        @Bindable var form = store.popoverUI
+        return VStack(alignment: .leading, spacing: 6) {
+            TextField("原因（可选）", text: $form.swapReason)
+                .textFieldStyle(.roundedBorder)
+                .font(.caption)
+            HStack(spacing: 8) {
+                Button("取消") { ui.swapFormOpen = false }
+                    .controlSize(.small)
+                Spacer()
+                if store.busyAction == "swap" {
+                    ProgressView().controlSize(.small)
+                }
+                Button("提交") {
+                    let reason = ui.swapReason
+                    Task {
+                        if await store.requestSwap(reason: reason) {
+                            ui.swapFormOpen = false
+                            ui.swapReason = ""
+                        }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(store.busyAction != nil)
             }
         }
         .padding(8)
