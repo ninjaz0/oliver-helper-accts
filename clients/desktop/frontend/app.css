@@ -255,6 +255,38 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
                                margin-top var(--dur-3) var(--ease-standard); }
 .drawer--gapless > .drawer__inner > .drawer__panel { margin-top: 0; }
 
+/* 退出确认（§6.1 底栏 / §5.14）：抽屉标题与提示行 */
+.drawer__title { font: var(--fw-semibold) var(--fs-label)/var(--lh-label) var(--font-sans); color: var(--ink-1); }
+.drawer__btns { flex-wrap: wrap; }
+.quit-line { display: flex; align-items: flex-start; gap: 6px;
+             font: var(--fw-regular) var(--fs-label)/18px var(--font-sans); overflow-wrap: anywhere; }
+.quit-line .icon { margin-top: 3px; }
+.quit-line--warn { color: var(--warn-ink); }
+.quit-line--danger { color: var(--danger-ink); }
+
+/* ---------- 5.14 生命周期卡片（冲突 / 待归还 / 只读 / 停止进度） ---------- */
+.life-panel { flex: none; display: flex; flex-direction: column; gap: 8px; }
+.life-card__main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+.life-card__item + .life-card__item { margin-top: 6px; }
+.life-card__head { font-size: var(--fs-label); line-height: 18px; font-weight: var(--fw-medium); color: var(--ink-1);
+                   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.life-card__text { overflow-wrap: anywhere; }
+.life-card__item .life-card__head + .life-card__text { color: var(--ink-2); }
+.life-card__sub { display: flex; align-items: flex-start; gap: 4px; margin-top: 4px;
+                  font: var(--fw-regular) var(--fs-caption)/var(--lh-caption) var(--font-sans); color: var(--ink-2); }
+.life-card__sub .icon { margin-top: 1px; }
+.life-card__btns { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin: 8px -2px 0 0; }
+.life-card .btn--sm { height: var(--h-sm); }
+.life-card .btn--secondary { color: var(--ink-1); }
+.life-card.notice--warn .btn--ghost { color: var(--warn-ink); }
+.life-card.notice--danger .btn--ghost { color: var(--danger-ink); }
+
+/* 需归还账号旁的长时间离线提示：与账号行文字列左对齐（8 + 28 + 10） */
+.acct-hint { display: flex; align-items: flex-start; gap: 4px; padding: 0 8px 6px 46px;
+             font: var(--fw-regular) var(--fs-caption)/var(--lh-caption) var(--font-sans); color: var(--warn-ink); }
+.acct-hint .icon { margin-top: 1px; }
+.acct-row.is-active + .acct-hint { margin-top: 2px; }
+
 /* ---------- 5.7 更新条 ---------- */
 .update-bar {
   height: 40px; background: var(--surface-1); border-radius: var(--r-sm); box-shadow: var(--ring-card);
@@ -347,7 +379,9 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
                         transition: opacity var(--dur-2) var(--ease-decel), transform var(--dur-2) var(--ease-decel); }
 .modal__title { margin: 0; font: var(--fw-semibold) var(--fs-title)/var(--lh-title) var(--font-sans); color: var(--ink-1); }
 .modal__body { margin: 0; font: var(--fw-regular) var(--fs-body)/20px var(--font-sans); color: var(--ink-2); }
-.modal__btns { margin-top: 8px; display: flex; justify-content: flex-end; gap: 8px; }
+.modal__btns { margin-top: 8px; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.modal .quit-line { font-size: var(--fs-body); line-height: 20px; }
+.modal .quit-line .icon { margin-top: 4px; }
 
 /* ---------- 5.12 ⋯ 菜单 ---------- */
 .menu { position: fixed; z-index: 50; min-width: 168px; padding: 4px; border-radius: var(--r-md);
