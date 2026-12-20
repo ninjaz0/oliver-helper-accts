@@ -85,6 +85,24 @@ export function grantKindMeta(kind) {
   return { label: 'A 共享', cls: 'badge--brand' };
 }
 
+// Customer-portal variants: plain "A 模式 / B 模式" labels, no 共享/独占 wording.
+export function portalDispatchModeMeta(dispatchMode) {
+  if (dispatchMode === 'lease') return { label: 'B 模式', cls: 'badge--success' };
+  if (dispatchMode === 'share') return { label: 'A 模式', cls: 'badge--brand' };
+  return { label: '未分类', cls: 'badge--warn' };
+}
+
+export function portalAccountModeMeta(mode) {
+  if (mode === 'shared') return { label: '使用中', cls: 'badge--brand' };
+  if (mode === 'leased') return { label: '使用中', cls: 'badge--success' };
+  return accountModeMeta(mode);
+}
+
+export function portalGrantKindMeta(kind) {
+  if (kind === 'lease') return { label: 'B 模式', cls: 'badge--success' };
+  return { label: 'A 模式', cls: 'badge--brand' };
+}
+
 export function grantStatusMeta(status) {
   switch (status) {
     case 'active':

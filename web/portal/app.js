@@ -4,9 +4,9 @@ import {
   fmtDateTime,
   fmtRelative,
   fmtRemaining,
-  dispatchModeMeta,
-  accountModeMeta,
-  grantKindMeta,
+  portalDispatchModeMeta,
+  portalAccountModeMeta,
+  portalGrantKindMeta,
   grantStatusMeta,
   renderQuotaMini,
   createToaster,
@@ -273,13 +273,13 @@ function render() {
       </div>
       <div class="quota-card">
         <div class="quota-card__top">
-          <span class="quota-card__label">A 共享</span>
+          <span class="quota-card__label">A 模式</span>
           <span class="quota-card__num">${tenant.activeShared}</span>
         </div>
       </div>
       <div class="quota-card">
         <div class="quota-card__top">
-          <span class="quota-card__label">B 独占</span>
+          <span class="quota-card__label">B 模式</span>
           <span class="quota-card__num">${tenant.activeLeases}</span>
         </div>
       </div>
@@ -294,8 +294,8 @@ function render() {
         ? `<div class="empty"><div class="empty__title">暂无可用账号</div></div>`
         : `<div class="portal-account-grid">
             ${snap.accounts.map((a) => {
-              const dm = dispatchModeMeta(a.dispatchMode);
-              const mm = accountModeMeta(a.mode);
+              const dm = portalDispatchModeMeta(a.dispatchMode);
+              const mm = portalAccountModeMeta(a.mode);
               const canAssign = a.refreshOwner === 'server' && (
                 a.dispatchMode === 'lease'
                   ? (a.mode === 'idle' && a.hasRefreshToken)
@@ -341,7 +341,7 @@ function render() {
                 </td>
                 <td><div class="cell-main">${esc(g.accountLabel)}</div><div class="cell-sub">${esc(g.accountEmail)}</div></td>
                 <td>
-                  <span class="badge ${grantKindMeta(g.kind).cls}">${grantKindMeta(g.kind).label}</span>
+                  <span class="badge ${portalGrantKindMeta(g.kind).cls}">${portalGrantKindMeta(g.kind).label}</span>
                   <span class="badge ${grantStatusMeta(g.status).cls}">${esc(grantStatusMeta(g.status).label)}</span>
                 </td>
                 <td class="num">${esc(fmtRemaining(g.endsAt))}</td>
@@ -434,8 +434,8 @@ function openGrantModal(preselectAccountId = '') {
           <div class="field">
             <span class="field__label">模式</span>
             <div class="segmented" id="pg-kind">
-              <button type="button" class="segmented__item ${kind === 'share' ? 'is-active' : ''}" data-k="share">A 共享</button>
-              <button type="button" class="segmented__item ${kind === 'lease' ? 'is-active' : ''}" data-k="lease">B 独占</button>
+              <button type="button" class="segmented__item ${kind === 'share' ? 'is-active' : ''}" data-k="share">A 模式</button>
+              <button type="button" class="segmented__item ${kind === 'lease' ? 'is-active' : ''}" data-k="lease">B 模式</button>
             </div>
           </div>
           <div class="field">
@@ -534,7 +534,7 @@ $('#portal-content').addEventListener('click', async (e) => {
     setBusy(rotBtn, true, '换号中');
     try {
       await api.rotateGrant(rotBtn.dataset.pRotate);
-      toast('已切换至其他可用共享账号', 'success');
+      toast('已切换至其他可用账号', 'success');
       await refresh(true);
     } catch (err) {
       if (err.status === 401) return;
@@ -563,7 +563,7 @@ $('#portal-content').addEventListener('click', async (e) => {
       setBusy(btn, true, '处理中…');
       try {
         await api.releaseGrant(gid, false);
-        toast(isLease ? '已通知设备归还租约' : '共享授权已收回', 'success');
+        toast(isLease ? '已通知设备归还租约' : '授权已收回', 'success');
         if (btn.isConnected) closeModal();
         await refresh(true);
       } catch (err) {
