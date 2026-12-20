@@ -83,6 +83,7 @@ type Shell struct {
 
 	popHeight    int
 	popAnchor    *popoverAnchor
+	popAtLaunch  bool // next reveal uses the launch spot, not the tray anchor
 	lastBlurHide time.Time
 	lastReveal   time.Time
 
@@ -142,8 +143,10 @@ func run() int {
 		LogLevel: slog.LevelWarn,
 		SingleInstance: &application.SingleInstanceOptions{
 			UniqueID: appBundleID,
-			OnSecondInstanceLaunch: func(application.SecondInstanceData) {
-				go s.openPopover()
+			OnSecondInstanceLaunch: func(d application.SecondInstanceData) {
+				if !hasSilentArg(d.Args) {
+					go s.openMainUI()
+				}
 			},
 		},
 		Mac: application.MacOptions{
@@ -178,6 +181,15 @@ func run() int {
 	s.app.Event.OnApplicationEvent(events.Common.ThemeChanged, func(*application.ApplicationEvent) {
 		go s.onSystemThemeChanged()
 	})
+	// Opening the app again while it runs (Finder, Launchpad, Spotlight, `open`)
+	// arrives as applicationShouldHandleReopen, not as a second instance. Wails'
+	// default listener would show every hidden window at its last position; the
+	// hook cancels that and shows the main panel instead.
+	s.app.Event.RegisterApplicationEventHook(events.Mac.ApplicationShouldHandleReopen, func(e *application.ApplicationEvent) {
+		e.Cancel()
+		go s.openMainUI()
+	})
+	watchLaunchEvent()
 
 	if err := s.app.Run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -252,6 +264,12 @@ func (s *Shell) onStarted() {
 	s.setupTray()
 	go s.updates.run(s.coreCtx, s.coreReady, updateFirstCheckDelay, updateCheckInterval)
 	go watchAccessibility(s.stopWatch, s.broadcastEnv)
+	go migrateAutostart(s.autostart)
+	// A hand-started launch shows the main panel: the tray icon may be hidden
+	// by the notch, a menu bar manager or the Windows overflow area.
+	if revealOnLaunch(os.Args, launchedAtLogin()) {
+		go s.openMainUI()
+	}
 }
 
 // deliver applies shell-side effects of a Core event and forwards it to every window.
@@ -581,6 +599,27 @@ func (s *Shell) togglePopover() {
 func (s *Shell) openPopover() {
 	s.mu.Lock()
 	s.popAnchor = nil // re-sample the tray / cursor position
+	s.popAtLaunch = false
+	s.mu.Unlock()
+	s.showWindow(windowPopover, nil)
+}
+
+// openMainUI shows the popover for a launch or reopen of the app. It does not
+// rely on the tray icon being visible: macOS places it at the top-right of the
+// screen under the mouse, Windows at the notification-area corner of the
+// monitor under the cursor. An open popover is only brought to the front.
+func (s *Shell) openMainUI() {
+	sw := s.ensureWindow(windowPopover, nil)
+	if sw.w.IsVisible() {
+		s.mu.Lock()
+		s.lastReveal = time.Now()
+		s.mu.Unlock()
+		sw.w.Focus()
+		return
+	}
+	s.mu.Lock()
+	s.popAnchor = nil
+	s.popAtLaunch = true
 	s.mu.Unlock()
 	s.showWindow(windowPopover, nil)
 }
@@ -600,12 +639,17 @@ func (s *Shell) onPopoverBlur() {
 	s.hideWindow(windowPopover)
 }
 
-// positionPopover places the popover under the macOS status item or next to the
-// Windows notification area, at the current content height.
+// positionPopover places the popover under the macOS status item (or, for a
+// launch, at the top-right of the screen) or next to the Windows notification
+// area, at the current content height.
 func (s *Shell) positionPopover(sw *shellWindow) {
 	s.mu.Lock()
 	h := s.popHeight
+	atLaunch := s.popAtLaunch
 	s.mu.Unlock()
+	if atLaunch && placeLaunchPopover(sw.w.NativeWindow(), popoverWidth, h) {
+		return
+	}
 	if rect, anchor, ok := popoverPhysicalBounds(popoverWidth, h, nil); ok {
 		s.mu.Lock()
 		s.popAnchor = anchor
@@ -906,7 +950,9 @@ func (s *Shell) requestQuit() {
 	s.pendingQuit = target
 	s.mu.Unlock()
 	if target == windowPopover {
-		s.openPopover()
+		// Not a tray click: keep an open popover where it is, otherwise use the
+		// launch spot, which is visible even when the status item is not.
+		s.openMainUI()
 	}
 	s.emitQuit(target)
 }

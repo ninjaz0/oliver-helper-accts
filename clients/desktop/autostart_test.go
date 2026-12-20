@@ -71,3 +71,59 @@ func TestUnsupportedAutostart(t *testing.T) {
 		}
 	}
 }
+
+func TestSilentLoginBackend(t *testing.T) {
+	f := &fakeAutostart{}
+	var got []string
+	b := silentLoginBackend{f, func(args []string) error {
+		got = args
+		f.on = true
+		return nil
+	}}
+	a := backendAutostart{b: b}
+	if err := a.setEnabled(true); err != nil || !f.on {
+		t.Fatalf("enable: %v on=%v", err, f.on)
+	}
+	if len(got) != 1 || got[0] != silentLaunchArg {
+		t.Fatalf("login entry args = %q, want [%q]", got, silentLaunchArg)
+	}
+	if f.enables != 0 {
+		t.Fatal("plain Enable() must not be used: it writes the entry without the silent flag")
+	}
+	// Disable and status still go to the wrapped backend.
+	if on, _ := a.enabled(); !on {
+		t.Fatal("enabled() should report the wrapped state")
+	}
+	if err := a.setEnabled(false); err != nil || f.on || f.disables != 1 {
+		t.Fatalf("disable: %v on=%v", err, f.on)
+	}
+}
+
+func TestRefreshLoginEntry(t *testing.T) {
+	newA := func(on bool) (*fakeAutostart, *int, autostarter) {
+		f := &fakeAutostart{on: on}
+		writes := 0
+		return f, &writes, backendAutostart{b: silentLoginBackend{f, func([]string) error {
+			writes++
+			f.on = true
+			return nil
+		}}}
+	}
+	// An existing entry (possibly from an older build) is rewritten with the flag.
+	if _, writes, a := newA(true); refreshLoginEntry(a) != nil || *writes != 1 {
+		t.Errorf("enabled entry: writes = %d", *writes)
+	}
+	// A disabled entry is never turned back on.
+	if f, writes, a := newA(false); refreshLoginEntry(a) != nil || *writes != 0 || f.on {
+		t.Errorf("disabled entry: writes = %d on=%v", *writes, f.on)
+	}
+	// Status errors are reported, nothing is written.
+	f, writes, a := newA(true)
+	f.fail = errors.New("registry unavailable")
+	if refreshLoginEntry(a) == nil || *writes != 0 {
+		t.Errorf("status error: writes = %d", *writes)
+	}
+	if refreshLoginEntry(unsupportedAutostart{}) != nil {
+		t.Error("unsupported autostart must be a no-op")
+	}
+}
