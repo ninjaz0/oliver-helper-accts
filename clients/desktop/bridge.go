@@ -247,7 +247,7 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 			return nil, errors.New("未知页面")
 		}
 		switch p.Section {
-		case "", "update":
+		case "", "update", "maintenance":
 		default:
 			return nil, errors.New("未知分区")
 		}

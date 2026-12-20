@@ -374,6 +374,7 @@ func TestBridgeWindowMethods(t *testing.T) {
 	}
 	for _, p := range []string{
 		`{"window":"settings","tab":"general","section":"update"}`,
+		`{"window":"settings","tab":"general","section":"maintenance"}`,
 		`{"window":"settings","tab":"accounts"}`,
 		`{"window":"login"}`,
 		`{"window":"popover"}`,
@@ -394,7 +395,7 @@ func TestBridgeWindowMethods(t *testing.T) {
 	if _, err := bcall(t, b, "close_window", `{"window":"login"}`); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(host.opened, []string{"settings/general/update", "settings/accounts", "login", "popover"}) ||
+	if !reflect.DeepEqual(host.opened, []string{"settings/general/update", "settings/general/maintenance", "settings/accounts", "login", "popover"}) ||
 		!reflect.DeepEqual(host.closed, []string{"login"}) || !reflect.DeepEqual(host.ready, []string{"popover"}) {
 		t.Errorf("host saw opened=%v closed=%v ready=%v", host.opened, host.closed, host.ready)
 	}
