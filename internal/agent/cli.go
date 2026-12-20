@@ -13,6 +13,10 @@ func LockCLI(dir, identity string, homes []string) (*Core, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := checkUpdateJournal(dir); err != nil {
+		unlock()
+		return nil, nil, err
+	}
 	c, err := NewCore(dir, identity, homes)
 	if err != nil {
 		unlock()

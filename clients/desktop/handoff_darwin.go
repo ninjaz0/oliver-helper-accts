@@ -19,7 +19,7 @@ const finishArg = "--finish-accts-update"
 var errHandoff = errors.New("无法确认更新交接，已暂停更新，请重新打开 Oliver ACCTS")
 
 func (h *macHost) applyUpdate(ctx context.Context) (any, error) {
-	if h.rt.AppPath == "" || h.client.hello.PID <= 0 || h.client.hello.HostMode == "session" && h.parent == nil {
+	if h.rt.AppPath == "" || h.client.hello.PID <= 0 || h.client.hello.HostMode == "session" && !h.ownsSession() {
 		return nil, errHandoff
 	}
 	raw, err := withRuntimeParams(nil, h.rt)
@@ -122,12 +122,23 @@ func (in installer) finish(dir, app string) error {
 	if err != nil || r == nil || r.App != app || r.Phase != "ready" || waitExit(ctx, r.HostPID) != nil || waitExit(ctx, r.HelperPID) != nil {
 		return errHandoff
 	}
+	return in.finishReady(ctx, dir, *r)
+}
+
+func (in installer) finishReady(ctx context.Context, dir string, expected agent.UpdateRecord) error {
 	unlock, err := agent.AcquireStateLock(dir)
 	if err != nil {
 		return errHandoff
 	}
 	defer unlock()
-	if in.status() != "notRegistered" || in.verify(ctx, app, r.Stage, dir) != nil {
+	// A concurrently launched UI may have retired the journal while we
+	// waited for the old processes. Never revive a cancelled transaction.
+	r, err := agent.ReadUpdateRecord(dir)
+	if err != nil || r == nil || *r != expected || r.Phase != "ready" {
+		return errHandoff
+	}
+	app := r.App
+	if in.status() != "notRegistered" || in.verify(ctx, app, r.Stage, dir) != nil || in.status() != "notRegistered" {
 		_ = in.launch(app)
 		return errHandoff
 	}
@@ -182,8 +193,9 @@ func recoverUpdate(dir, app string, service serviceManager) error {
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+	previous := r
 	r, err = agent.ReadUpdateRecord(dir)
-	if err != nil || r == nil || r.App != app {
+	if err != nil || r == nil || r.App != app || r.HelperPID != previous.HelperPID || r.HostPID != previous.HostPID {
 		unlock()
 		return errHandoff
 	}

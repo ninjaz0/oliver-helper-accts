@@ -83,3 +83,120 @@ func TestSocketFallback(t *testing.T) {
 		t.Fatal(p)
 	}
 }
+
+func TestCLIRefusesUnfinishedUpdate(t *testing.T) {
+	for _, phase := range []string{"prepared", "ready", "swapping", "committed", "invalid"} {
+		t.Run(phase, func(t *testing.T) {
+			c, home := newTestCore(t)
+			app := filepath.Join(c.stateDir, "test.app")
+			record := UpdateRecord{App: app, Stage: stagePath(app, 1), HostPID: 2, HelperPID: 1, Phase: phase}
+			if err := record.Save(c.stateDir); err != nil {
+				t.Fatal(err)
+			}
+			if _, release, err := LockCLI(c.stateDir, "", []string{home}); err == nil {
+				release()
+				t.Fatal("admitted CLI during update")
+			}
+			wantAbsent(t, filepath.Join(c.stateDir, "lifecycle.json"))
+			wantAbsent(t, filepath.Join(home, ".accts-home.lock"))
+			release, err := AcquireStateLock(c.stateDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			release()
+		})
+	}
+}
+
+func TestReadOnlyCoreRejectsMutations(t *testing.T) {
+	for _, reason := range []string{"invalid", "old-server"} {
+		t.Run(reason, func(t *testing.T) {
+			c, _ := newTestCore(t)
+			want := oldServer
+			if reason == "invalid" {
+				want = badState
+				writeTestFile(t, filepath.Join(c.stateDir, "lifecycle.json"), "{")
+			}
+			startCore(t, c)
+			c.lifeMu.Lock()
+			c.upgradeRequired = reason == "old-server"
+			c.lifeMu.Unlock()
+			if !c.Snapshot().View.Lifecycle.ReadOnly {
+				t.Error("missing read-only state")
+			}
+			for _, m := range CoreMethods {
+				_, err := c.Call(t.Context(), m, []byte("{"))
+				switch m {
+				case "hello":
+					continue
+				case "export_diagnostics", "get_snapshot":
+					if err != nil {
+						t.Fatal(m, err)
+					}
+				default:
+					if err == nil || err.Error() != want {
+						t.Errorf("%s passed the read-only guard: %v", m, err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestDisconnectedInvalidStateIsReadOnly(t *testing.T) {
+	for _, file := range []string{"ui-config.json", "lifecycle.json"} {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, file), "{")
+		if !InspectLocal(dir, "", []string{t.TempDir()}).View.Lifecycle.ReadOnly {
+			t.Errorf("invalid %s not read-only", file)
+		}
+		if _, err := CheckLocalUpdate(t.Context(), dir, []byte("{")); err == nil || err.Error() != badState {
+			t.Errorf("check-update passed invalid %s: %v", file, err)
+		}
+	}
+}
+
+func TestIncompatibleStashIsPreserved(t *testing.T) {
+	for _, raw := range []string{"null", `{"version":2,"futureSlots":["fixture"]}`} {
+		c, home := newTestCore(t)
+		writeTestFile(t, c.personalStash.path, raw)
+		writeTestFile(t, filepath.Join(home, "auth.json"), string(personalAuthJSON(t, "local@test", "ws", "at", "rt")))
+		if _, err := CheckCompat(c.stateDir, []string{home}, 2, SnapshotSchemaVersion); err == nil {
+			t.Error("incompatible stash accepted by update check")
+		}
+		if !InspectLocal(c.stateDir, "", []string{home}).View.Lifecycle.ReadOnly {
+			t.Error("disconnected UI allowed writes")
+		}
+		stop := startCore(t, c)
+		if !c.Snapshot().View.Lifecycle.ReadOnly {
+			t.Error("writer ignored incompatible stash")
+		}
+		_ = stop()
+		if data, err := os.ReadFile(c.personalStash.path); err != nil || string(data) != raw {
+			t.Fatal("incompatible stash overwritten")
+		}
+	}
+}
+
+func TestPausedPersonalWatcherDoesNotAdoptLogin(t *testing.T) {
+	for _, handoff := range []bool{true, false} {
+		c, home := newTestCore(t)
+		c.handoff.Store(handoff)
+		c.upgradeRequired = !handoff
+		writeTestFile(t, filepath.Join(home, "auth.json"), string(personalAuthJSON(t, "local@test", "ws", "at", "rt")))
+		if _, err := c.syncPersonal(); err != nil {
+			t.Fatal(err)
+		}
+		wantAbsent(t, c.personalStash.path)
+	}
+}
+
+func TestUpdateProgressRedactsCredentials(t *testing.T) {
+	c, _ := newTestCore(t)
+	var detail string
+	c.sinks[1] = func(_ string, data any) { detail = data.(UpdateProgress).Detail }
+	(&progressReporter{c: c}).report("failed", 0, "fetch https://example.test/file?access_token=fixture-secret", true)
+	if detail == "" || strings.Contains(detail, "fixture-secret") {
+		t.Fatal("unsafe update error sent to subscribers")
+	}
+}

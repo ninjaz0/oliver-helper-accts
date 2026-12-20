@@ -115,7 +115,8 @@ func InspectLocal(dir, identity string, homes []string) LocalSnapshot {
 	c.HostMode = "none"
 	l, err := loadLifecycle(dir)
 	c.life = l
-	if err != nil || c.daemon.loadErr != nil {
+	_, stashErr := c.personalStash.loadLocked()
+	if err != nil || stashErr != nil || c.invalidLife || c.daemon.loadErr != nil {
 		c.invalidate()
 	}
 	return c.Snapshot()

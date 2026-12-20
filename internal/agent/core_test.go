@@ -342,6 +342,7 @@ func TestCoreRunCancelledMidFlight(t *testing.T) {
 	c.cfg.ServerURL = "http://" + ln.Addr().String()
 	c.cfg.InsecureLocal = true
 	c.mu.Unlock()
+	saveFixture(t, c.configPath(), c.cfg)
 	if err := atomicWriteFile(c.tokenPath, []byte("devtok_SECRET\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -657,4 +658,22 @@ func TestSnapshotContainsNoSecrets(t *testing.T) {
 	if len(stages) < 9 {
 		t.Fatalf("audit covered only %d stages", len(stages))
 	}
+}
+
+func TestRunDropsStalePreLockIdentity(t *testing.T) {
+	dir, oldHome, home := t.TempDir(), t.TempDir(), t.TempDir()
+	path := filepath.Join(dir, "ui-config.json")
+	saveFixture(t, path, UIConfig{DeviceID: "old", TenantID: "old", Username: "old", CodexHomes: []string{oldHome}})
+	c, err := NewCore(dir, "", []string{home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another writer logged out between construction and lock acquisition.
+	saveFixture(t, path, UIConfig{Theme: "dark"})
+	startCore(t, c)
+	cfg := c.Snapshot().Config
+	if cfg.DeviceID != "" || cfg.Username != "" || cfg.TenantID != "" || cfg.Theme != "dark" || len(cfg.CodexHomes) != 1 || cfg.CodexHomes[0] != resolveHome(home) {
+		t.Fatal("retained stale identity or home")
+	}
+	wantAbsent(t, filepath.Join(oldHome, ".accts-home.lock"))
 }
