@@ -791,10 +791,11 @@ animation: flow 1.2s linear infinite;
                  transition: transform var(--dur-2) var(--ease-standard); }
 .toggle[aria-checked="true"] { background: var(--accent); }
 .toggle[aria-checked="true"] .toggle__thumb { transform: translateX(14px); }
-.toggle:disabled { opacity:.45; }
+.toggle:disabled, .toggle[aria-disabled="true"] { opacity:.45; }
 ```
 
 - 点击整行设置也能切换开关。行上加 `aria-labelledby` 指向标题。
+- 写入进行中（含确认对话框打开期间）开关设 `aria-disabled="true"`，忽略点击、空格和整行点击，但保留焦点；`disabled` 只用于不能更改的情况。
 - 写入失败时开关回弹到原状态，并在系统通道显示一条错误。
 
 ### 5.10 分段控件 SegmentedControl（外观：跟随系统 / 浅色 / 深色）
@@ -1120,7 +1121,7 @@ x: 0        80                                                  640
 2. **「偏好」卡片**
    - Windows 保留「开机自启」。macOS 分开设置「登录时显示菜单栏图标」和「登录 Mac 后在后台保持托管」。后台开关默认关闭，副行展示「待系统批准」「后台已运行」或具体待办。关闭后台前说明对当前托管的影响。
      - 第一行 `set_launch_at_login`：macOS 标题「登录时显示菜单栏图标」，Windows「开机自启」。
-     - 第二行仅 macOS 且 `get_desktop_state().background` 存在时显示：开关取 `background.enabled`，副行 `background.statusText`（`needsApprovalAction` 或系统状态为 `requiresApproval`/`notFound` 时用 `--warn-ink`）；`needsApprovalAction` 时开关左侧加 `btn--tonal btn--sm`「打开系统设置 ↗」（`open_login_items_settings`，点击不切换整行）。`supported:false`、只读或关闭状态下 `canEnableHosting:false` 时禁用。
+     - 第二行仅 macOS 且 `get_desktop_state().background` 存在时显示：开关取 `background.enabled`，副行 `background.statusText`（`needsApprovalAction` 或系统状态为 `requiresApproval`/`notFound` 时用 `--warn-ink`）；`needsApprovalAction` 时开关左侧加 `btn--tonal btn--sm`「打开系统设置 ↗」（`open_login_items_settings`，点击不切换整行）。`supported:false`、只读或关闭状态下 `canEnableHosting:false` 时禁用，副行改为说明原因：`supported:false` 时「移动到「应用程序」文件夹后可用」，只读时 `lifecycle.readOnlyText`，`canEnableHosting:false` 时「请先完成待归还或处理本机冲突后再开启」（后两者用 `--warn-ink`）；但系统状态为 `requiresApproval`/`notFound` 时副行始终保留 `statusText`，这是要先处理的事。
      - 开启前弹「在后台保持托管？」对话框说明影响（确认「开启」）；关闭前弹危险对话框「关闭后台托管？」——「将停止托管并归还当前账号。之后登录 Mac 时不会自动恢复托管。」（确认「停止并关闭」）。取消或 `set_background_hosting` 失败时开关回弹，失败时系统通道显示错误。`background_state` 推送随时刷新这一行。
    - 「授权到期前提醒」+ 开关，说明「到期前 1 小时提醒」（具体时长按 `view.go` 的实际值）。
    - 设置行**不加行首图标**。

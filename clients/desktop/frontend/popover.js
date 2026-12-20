@@ -292,7 +292,7 @@ async function op(key, fn) {
     session.take(await fn());
     return true;
   } catch (e) {
-    notices.error(e.message);
+    notices.error(e.message, e.until ? { until: e.until } : undefined);
     return false;
   } finally {
     S.busy = null;
@@ -358,7 +358,7 @@ const noticeHandlers = {
     if (n.onAction) return n.onAction();
     if (n.action === 'request_swap') return openDrawer('swap');
     if (n.action) {
-      call(n.action).then((res) => session.take(res)).catch((e) => notices.error(e.message));
+      call(n.action).then((res) => session.take(res)).catch((e) => notices.error(e.message, e.until ? { until: e.until } : undefined));
     }
   },
   dismiss(n) { notices.dismiss(n.id); },

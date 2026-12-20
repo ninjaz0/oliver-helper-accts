@@ -345,11 +345,14 @@ export class NoticeQueue {
     this.doneSince = 0;
   }
 
-  /** Priority 2: dismissible operation error. */
-  error(text) {
+  /**
+   * Priority 2: dismissible operation error. opts.until(view) drops it by itself
+   * once the state it describes is gone (e.g. the local conflict was resolved).
+   */
+  error(text, { until } = {}) {
     const id = 'err:' + ++noticeSeq;
     this.local = this.local.filter((n) => !(n.priority === 2 && n.text === text));
-    this.local.push({ id, priority: 2, tone: 'danger', icon: 'alert-circle', text, dismissible: true });
+    this.local.push({ id, priority: 2, tone: 'danger', icon: 'alert-circle', text, dismissible: true, until });
     this.onChange();
   }
 
@@ -378,6 +381,7 @@ export class NoticeQueue {
    * opts.readOnly: Go notices keep their text but lose write actions (contract §5).
    */
   items(view, coreError, opts = {}) {
+    this.local = this.local.filter((n) => !(n.until && n.until(view)));
     const list = [];
     if (coreError) list.push({ id: 'core_error', priority: 3, tone: 'danger', icon: 'alert-circle', text: coreError });
     for (let n of (view && view.notices) || []) {
@@ -547,11 +551,22 @@ export function toggle({ checked, disabled, labelledby, fkey, onChange }) {
   }, h('span', { class: 'toggle__thumb' }));
   t.addEventListener('click', (e) => {
     e.stopPropagation();
+    if (t.getAttribute('aria-disabled') === 'true') return; // write in flight (toggleBusy)
     const next = t.getAttribute('aria-checked') !== 'true';
     t.setAttribute('aria-checked', next ? 'true' : 'false');
     onChange(next, () => t.setAttribute('aria-checked', next ? 'false' : 'true'));
   });
   return t;
+}
+
+/**
+ * Marks a switch whose write is in flight: it ignores clicks, Space and row clicks
+ * but stays focusable (aria-disabled), so keyboard focus is not dropped to <body>
+ * and a confirm dialog can hand focus back. `disabled` stays for "cannot change".
+ */
+export function toggleBusy(t, busy) {
+  if (busy) t.setAttribute('aria-disabled', 'true');
+  else t.removeAttribute('aria-disabled');
 }
 
 export function segmented({ value, options, label, onChange }) {
@@ -680,6 +695,12 @@ export function lifecycleOf(view) {
 }
 
 export const isReadOnly = (view) => !!lifecycleOf(view).readOnly;
+
+/**
+ * NoticeQueue.error `until` for a StopResult with localCleaned:false: Go only reports
+ * that while a local conflict is open, so the notice goes once the conflict card does.
+ */
+export const conflictsResolved = (view) => !(lifecycleOf(view).conflicts || []).length;
 
 /** Texts shown by renderLifecycle(), so the notice slot next to it does not repeat them. */
 export function lifecycleTexts(lc) {
@@ -1142,8 +1163,10 @@ export function createSession(render) {
       // Apply the pending/conflict state first, then let the caller's normal
       // error handler keep the operation open and display a single notice.
       if (res?.localCleaned === false) {
-        throw new Error(snap?.view?.lifecycle?.conflicts?.[0]?.text ||
+        const err = new Error(snap?.view?.lifecycle?.conflicts?.[0]?.text ||
           '本机文件尚未清理完成，请先处理冲突或退出相关应用后重试');
+        if ((snap?.view?.lifecycle?.conflicts || []).length) err.until = conflictsResolved;
+        throw err;
       }
     },
   };

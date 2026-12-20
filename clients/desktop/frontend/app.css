@@ -352,7 +352,7 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
                  transition: transform var(--dur-2) var(--ease-standard); }
 .toggle[aria-checked="true"] { background: var(--accent); }
 .toggle[aria-checked="true"] .toggle__thumb { transform: translateX(14px); }
-.toggle:disabled { opacity: .45; }
+.toggle:disabled, .toggle[aria-disabled="true"] { opacity: .45; }
 
 /* ---------- 5.10 分段控件 ---------- */
 .seg { position: relative; display: grid; grid-template-columns: repeat(3, 1fr);
