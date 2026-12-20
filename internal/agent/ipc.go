@@ -271,8 +271,9 @@ func defaultServerURLFromEnv() string {
 	return DefaultServerURL
 }
 
+// The Customer Portal is served at the server root ("/portal/" redirects there).
 func defaultPortalURLFromEnv() string {
-	return defaultServerURLFromEnv() + "/portal/"
+	return defaultServerURLFromEnv() + "/"
 }
 
 func (s *LocalIPCServer) configPath() string {
@@ -285,6 +286,10 @@ func (s *LocalIPCServer) loadConfig() {
 		return
 	}
 	_ = json.Unmarshal(raw, &s.cfg)
+	// Migrate the legacy portal location to the root portal.
+	if base := strings.TrimRight(strings.TrimSpace(s.cfg.ServerURL), "/"); base != "" && s.cfg.PortalURL == base+"/portal/" {
+		s.cfg.PortalURL = base + "/"
+	}
 }
 
 func (s *LocalIPCServer) saveConfigLocked() error {
@@ -943,7 +948,7 @@ func (s *LocalIPCServer) dispatch(ctx context.Context, method string, raw json.R
 		s.cfg.TenantName = tenantName
 		s.cfg.CodexHomes = homes
 		if strings.TrimSpace(s.cfg.PortalURL) == "" {
-			s.cfg.PortalURL = srvURL + "/portal/"
+			s.cfg.PortalURL = srvURL + "/"
 		}
 		s.cloudGrants = []store.DeviceGrantView{}
 		s.swapState = RemoteSwapState{}

@@ -227,6 +227,7 @@ func (s *Store) initialize() error {
 		{"tenants", "key_version", `ALTER TABLE tenants ADD COLUMN key_version INTEGER NOT NULL DEFAULT 1`},
 		{"tenants", "username", `ALTER TABLE tenants ADD COLUMN username TEXT NOT NULL DEFAULT ''`},
 		{"tenants", "password_hash", `ALTER TABLE tenants ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`},
+		{"tenants", "is_admin", `ALTER TABLE tenants ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0`},
 		{"accounts", "dispatch_mode", `ALTER TABLE accounts ADD COLUMN dispatch_mode TEXT NOT NULL DEFAULT 'share' CHECK(dispatch_mode IN ('share','lease'))`},
 		{"accounts", "rt_fingerprint", `ALTER TABLE accounts ADD COLUMN rt_fingerprint TEXT NOT NULL DEFAULT ''`},
 		{"devices", "token_hash", `ALTER TABLE devices ADD COLUMN token_hash TEXT`},
@@ -558,6 +559,17 @@ func (s *Store) CreateSession(sessionSecretHash, role, tenantID string, ttl time
 // CreateTenantSession atomically verifies tenant status and key_version before
 // issuing a browser session, closing the login vs password-change concurrency window.
 func (s *Store) CreateTenantSession(sessionSecretHash, tenantID string, expectedKeyVersion int64, ttl time.Duration) error {
+	return s.createUserSession(sessionSecretHash, "tenant", tenantID, expectedKeyVersion, ttl)
+}
+
+// CreateAdminTenantSession issues a platform-role browser session for an
+// is_admin tenant, recording the tenant as the session's own identity. It
+// re-verifies status, key_version and is_admin inside the same transaction.
+func (s *Store) CreateAdminTenantSession(sessionSecretHash, tenantID string, expectedKeyVersion int64, ttl time.Duration) error {
+	return s.createUserSession(sessionSecretHash, "platform", tenantID, expectedKeyVersion, ttl)
+}
+
+func (s *Store) createUserSession(sessionSecretHash, role, tenantID string, expectedKeyVersion int64, ttl time.Duration) error {
 	now := s.now().Unix()
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -566,7 +578,8 @@ func (s *Store) CreateTenantSession(sessionSecretHash, tenantID string, expected
 	defer tx.Rollback()
 	var status string
 	var kv int64
-	err = tx.QueryRow(`SELECT status, key_version FROM tenants WHERE id = ?`, tenantID).Scan(&status, &kv)
+	var isAdmin bool
+	err = tx.QueryRow(`SELECT status, key_version, is_admin FROM tenants WHERE id = ?`, tenantID).Scan(&status, &kv, &isAdmin)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -579,16 +592,23 @@ func (s *Store) CreateTenantSession(sessionSecretHash, tenantID string, expected
 	if kv != expectedKeyVersion {
 		return fmt.Errorf("%w: 登录密码已变更，请重新登录", ErrForbidden)
 	}
+	if role == "platform" && !isAdmin {
+		return fmt.Errorf("%w: 该账号没有管理员权限", ErrForbidden)
+	}
 	if _, err := tx.Exec(`DELETE FROM sessions WHERE expires_at <= ?`, now); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`INSERT OR REPLACE INTO sessions(token_hash, role, tenant_id, expires_at) VALUES(?,?,?,?)`,
-		sessionSecretHash, "tenant", tenantID, now+int64(ttl.Seconds())); err != nil {
+		sessionSecretHash, role, tenantID, now+int64(ttl.Seconds())); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
+// LookupSession resolves a browser session. tenantID is the scoping tenant for
+// "tenant" sessions; for "platform" sessions it is the admin's own linked
+// tenant ("" for admin.key logins) and grants no extra scope. A user-backed
+// platform session dies as soon as its tenant is suspended or loses is_admin.
 func (s *Store) LookupSession(sessionSecretHash string) (role, tenantID, tenantName string, err error) {
 	now := s.now().Unix()
 	err = s.db.QueryRow(`SELECT role, tenant_id FROM sessions WHERE token_hash = ? AND expires_at > ?`,
@@ -599,9 +619,10 @@ func (s *Store) LookupSession(sessionSecretHash string) (role, tenantID, tenantN
 	if err != nil {
 		return "", "", "", err
 	}
-	if role == "tenant" && tenantID != "" {
+	if tenantID != "" {
 		var status string
-		err = s.db.QueryRow(`SELECT name, status FROM tenants WHERE id = ?`, tenantID).Scan(&tenantName, &status)
+		var isAdmin bool
+		err = s.db.QueryRow(`SELECT name, status, is_admin FROM tenants WHERE id = ?`, tenantID).Scan(&tenantName, &status, &isAdmin)
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", "", "", ErrNotFound
 		}
@@ -610,6 +631,9 @@ func (s *Store) LookupSession(sessionSecretHash string) (role, tenantID, tenantN
 		}
 		if status != "active" {
 			return "", "", "", fmt.Errorf("%w: 租户已暂停", ErrForbidden)
+		}
+		if role == "platform" && !isAdmin {
+			return "", "", "", fmt.Errorf("%w: 管理员权限已撤销", ErrForbidden)
 		}
 	}
 	return role, tenantID, tenantName, nil
@@ -621,25 +645,26 @@ func (s *Store) DeleteSession(sessionSecretHash string) error {
 }
 
 // LookupTenantByCredentials verifies a tenant login. Tenants never expire;
-// only the administrator-controlled status gates access.
-func (s *Store) LookupTenantByCredentials(username, password string) (id, name, status string, keyVersion int64, err error) {
+// only the administrator-controlled status gates access. isAdmin only matters
+// to the web console login; desktop device login must ignore it.
+func (s *Store) LookupTenantByCredentials(username, password string) (id, name, status string, keyVersion int64, isAdmin bool, err error) {
 	u := normalizeUsername(username)
 	if u == "" || password == "" {
-		return "", "", "", 0, ErrNotFound
+		return "", "", "", 0, false, ErrNotFound
 	}
 	var pwHash string
-	err = s.db.QueryRow(`SELECT id, name, status, key_version, password_hash FROM tenants WHERE username = ?`, u).
-		Scan(&id, &name, &status, &keyVersion, &pwHash)
+	err = s.db.QueryRow(`SELECT id, name, status, key_version, password_hash, is_admin FROM tenants WHERE username = ?`, u).
+		Scan(&id, &name, &status, &keyVersion, &pwHash, &isAdmin)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", "", 0, ErrNotFound
+		return "", "", "", 0, false, ErrNotFound
 	}
 	if err != nil {
-		return "", "", "", 0, err
+		return "", "", "", 0, false, err
 	}
 	if pwHash == "" || !VerifyPassword(password, pwHash) {
-		return "", "", "", 0, ErrNotFound
+		return "", "", "", 0, false, ErrNotFound
 	}
-	return id, name, status, keyVersion, nil
+	return id, name, status, keyVersion, isAdmin, nil
 }
 
 // --- Tenants & Pools ---
@@ -666,6 +691,9 @@ type TenantInput struct {
 	PoolIDs         []string
 	Pools           []TenantPoolInput
 	Mode            *TenantModeConfig // nil keeps the stored access mode
+	// IsAdmin also grants web Admin Console access with this account's
+	// credentials. nil keeps the stored value on update (false on create).
+	IsAdmin *bool
 }
 
 // poolBindings resolves the requested tenant pool bindings, or nil when unchanged.
@@ -765,9 +793,9 @@ func (s *Store) CreateTenant(in TenantInput, actor string) (string, error) {
 	defer tx.Rollback()
 
 	res, err := tx.Exec(
-		`INSERT INTO tenants(id, name, username, password_hash, key_hash, status, plan_name, max_devices, max_shared_grants, max_leases, expires_at, created_at)
-		 VALUES(?,?,?,?,?,'active',?,?,?,?,0,?) ON CONFLICT(name) DO NOTHING`,
-		id, name, username, pwHash, HashSHA256("disabled:"+NewSecret()), strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, now,
+		`INSERT INTO tenants(id, name, username, password_hash, key_hash, status, plan_name, max_devices, max_shared_grants, max_leases, expires_at, is_admin, created_at)
+		 VALUES(?,?,?,?,?,'active',?,?,?,?,0,?,?) ON CONFLICT(name) DO NOTHING`,
+		id, name, username, pwHash, HashSHA256("disabled:"+NewSecret()), strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, in.IsAdmin != nil && *in.IsAdmin, now,
 	)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
@@ -834,7 +862,8 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	defer tx.Rollback()
 
 	var curUser, curPW, oldMode, oldSingle string
-	if err := tx.QueryRow(`SELECT username, password_hash, access_mode, single_account_id FROM tenants WHERE id=?`, id).Scan(&curUser, &curPW, &oldMode, &oldSingle); errors.Is(err, sql.ErrNoRows) {
+	var curAdmin bool
+	if err := tx.QueryRow(`SELECT username, password_hash, access_mode, single_account_id, is_admin FROM tenants WHERE id=?`, id).Scan(&curUser, &curPW, &oldMode, &oldSingle, &curAdmin); errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {
 		return nil, err
@@ -874,9 +903,13 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 		return nil, fmt.Errorf("%w: 首次配置登录账号时请同时设置密码", ErrInvalid)
 	}
 
+	isAdmin := curAdmin
+	if in.IsAdmin != nil {
+		isAdmin = *in.IsAdmin
+	}
 	res, err := tx.Exec(
-		`UPDATE tenants SET name=?, username=?, password_hash=?, status=?, plan_name=?, max_devices=?, max_shared_grants=?, max_leases=?, expires_at=0, key_version=CASE WHEN ?<>'' THEN key_version+1 ELSE key_version END WHERE id=?`,
-		name, username, pwHash, in.Status, strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, newPWHash, id,
+		`UPDATE tenants SET name=?, username=?, password_hash=?, status=?, plan_name=?, max_devices=?, max_shared_grants=?, max_leases=?, expires_at=0, is_admin=?, key_version=CASE WHEN ?<>'' THEN key_version+1 ELSE key_version END WHERE id=?`,
+		name, username, pwHash, in.Status, strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, isAdmin, newPWHash, id,
 	)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
@@ -887,7 +920,9 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil, ErrNotFound
 	}
-	if newPWHash != "" {
+	// Any credential or privilege change ends every browser session of this
+	// user, including user-backed platform sessions.
+	if newPWHash != "" || isAdmin != curAdmin {
 		if _, err := tx.Exec(`DELETE FROM sessions WHERE tenant_id = ?`, id); err != nil {
 			return nil, err
 		}

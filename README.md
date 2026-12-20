@@ -43,8 +43,9 @@ GOOS=windows GOARCH=amd64 go build -o bin/accts-agent-windows-amd64.exe ./cmd/ac
   - `data/master.key`：AES-256-GCM Token 保险库主密钥（`0600`，也可通过环境变量 `ACCTS_MASTER_KEY` 提供）。**注意**：已有 `data/accts.db` 时若缺失或错配主密钥，服务将直接拒绝启动以防数据损坏。
   - `data/agent-server.crt` / `data/agent-server.key`：本机监听自动生成的 TLS 1.3 自签证书（公网部署请传入正式 `-cert` 与 `-key`）。
 - 浏览器访问：
-  - **管理控制台**：`http://127.0.0.1:8787/`
-  - **客户自助门户**：`http://127.0.0.1:8787/portal/`
+  - **用户门户**：`http://127.0.0.1:8787/`（旧地址 `/portal/` 自动跳转）
+  - **管理控制台**：`http://127.0.0.1:8787/admin/`（管理密钥，或勾选「同时具备平台管理员权限」的账号密码登录；管理员在 `/` 登录后自动进入控制台）
+- 客户端安装包：将 `go run ./cmd/accts-release …` 生成的发布目录放到 `data/releases/`（或 `-releases-dir`），用户门户即提供「下载客户端」，macOS 客户端自动检测并增量更新。
 
 ### 2. 在客户端电脑登记并运行 Agent
 

@@ -16,8 +16,18 @@
   - 收到 `401` 时自动切回对应登录界面并提示会话已过期。
   - 所有时间戳为 RFC3339 UTC 字符串（无值时为 `""` 或 `null`）；所有列表字段始终为数组 `[]`（不为 `null`）；所有 ID 为字符串。
 - **双端入口**：
-  - **管理控制台**：`/`（`web/index.html`，支持平台管理员与租户管理员登录）
-  - **客户门户**：`/portal/`（`web/portal/index.html`，租户客户自助查看配额、管理本租户设备、生成注册码、查看当前授权/租约、发起归还、生成 Agent 安装启动命令）
+  - **用户门户**：`/`（`web/index.html` + `portal.js` / `portal.css`，租户客户自助查看配额、管理本租户设备、查看当前授权/租约、发起归还、下载客户端）。`/portal`、`/portal/` 302 跳转到 `/`。
+  - **管理控制台**：`/admin/`（`web/admin/index.html` + `admin/app.js`；`/admin` 302 跳转到 `/admin/`）。登录方式：管理密钥，或 `is_admin` 账号的账号密码。
+  - 共享静态资源位于根路径：`/styles.css`、`/api.js`、`/format.js`、`/favicon.svg`。
+- **管理员双身份**：
+  - 租户可设置 `isAdmin`（「同时具备平台管理员权限」）。该账号通过 `POST /api/auth/login`（`username + password`）登录时获得 `role: "platform"` 会话，并记录其本人 `tenantId`。
+  - `POST /api/auth/login` 与 `GET /api/auth/me` 返回 `{ ok, role, tenantId, tenantName }`；平台会话下 `tenantId` 仅标识管理员本人账号（管理密钥登录时为 `""`），不限制数据范围。`GET /api/state` 的 `tenantId` / `tenantName` 同理。
+  - 撤销 `isAdmin`、修改密码或暂停该租户会立即使其全部网页会话失效。
+  - `POST /agent/v1/login`（桌面客户端设备登录）始终按普通租户授权，`isAdmin` 永不赋予设备任何管理权限。
+- **客户端发布（公开、无需登录）**：
+  - `GET /api/releases/latest`：返回 `<releases-dir>/manifest.json`（`ReleaseManifest`，见 `internal/update/manifest.go`）；未发布时 `404 {"error":"暂无可下载的客户端版本"}`。
+  - `GET /downloads/latest.dmg`：下载当前安装包（`Content-Disposition: attachment; filename="OliverACCTS-<version>.dmg"`）。
+  - `GET /downloads/<name>.dmg`、`/downloads/files/<sha256>.gz`、`/downloads/deltas/<id>.oad`：只读发布产物，支持 Range；拒绝隐藏文件、路径穿越与符号链接逃逸。
 - **视觉与设计要求**：
   - 简体中文；品牌标识 `OH`（见 `assets/icon.svg` / `web/favicon.svg`）+ `Oliver ACCTS`。
   - 专业、精致、克制的控制台美学（亮色主调，清晰的层次与留白，表格/状态徽章/进度条/模态框/抽屉体验优雅，适配桌面与移动端）。

@@ -586,6 +586,15 @@ a:hover {
   font-weight: 600;
   box-shadow: 0 0 0 1px var(--border), 0 1px 2px rgba(15, 23, 42, 0.06);
 }
+/* Full-width variant with equal segments (e.g. login method switch). */
+.segmented--fill {
+  display: flex;
+  flex-wrap: nowrap;
+}
+.segmented--fill > .segmented__item {
+  flex: 1 1 0;
+  height: 30px;
+}
 
 /* Mode comparison strip */
 .mode-strip {

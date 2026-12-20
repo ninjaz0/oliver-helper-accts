@@ -194,7 +194,8 @@ func (s *Store) LoginDevice(username, password, name, osName, arch, hostname str
 	appRaw, _ := json.Marshal(appInfo)
 
 	// Verify password outside write transaction so PBKDF2 does not hold the SQLite write lock.
-	tenantID, tenantName, tenantStatus, _, err := s.LookupTenantByCredentials(u, password)
+	// is_admin is deliberately ignored: desktop devices are always tenant-scoped.
+	tenantID, tenantName, tenantStatus, _, _, err := s.LookupTenantByCredentials(u, password)
 	if errors.Is(err, ErrNotFound) {
 		return Device{}, "", "", fmt.Errorf("%w: 账号或密码错误", ErrForbidden)
 	}

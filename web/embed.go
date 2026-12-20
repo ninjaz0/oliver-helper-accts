@@ -2,7 +2,7 @@ package web
 
 import "embed"
 
-// Assets embeds the compiled-in admin console and customer portal static files.
+// Assets embeds the compiled-in customer portal (served at /) and admin console (served at /admin/) static files.
 //
-//go:embed *.html *.css *.js *.svg portal
+//go:embed *.html *.css *.js *.svg admin
 var Assets embed.FS

@@ -77,6 +77,9 @@ export const api = {
   me: (opts) => request('GET', '/api/auth/me', undefined, opts),
   state: (opts) => request('GET', '/api/state', undefined, opts),
 
+  // Published desktop client (public; works before login)
+  latestRelease: (opts) => request('GET', '/api/releases/latest', undefined, opts),
+
   // Account onboarding
   startDeviceLogin: (payload, opts) => request('POST', '/api/accounts/login/device/start', payload, opts),
   pollDeviceLogin: (flowId, opts) => request('GET', `/api/accounts/login/device/${encodeURIComponent(flowId)}`, undefined, opts),

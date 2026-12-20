@@ -1,4 +1,4 @@
-import { api, createStatePoller, setUnauthorizedHandler } from '../api.js';
+import { api, createStatePoller, setUnauthorizedHandler } from './api.js';
 import {
   esc,
   fmtDateTime,
@@ -14,7 +14,10 @@ import {
   setBusy,
   portalHealthMeta,
   swapStatusMeta,
-} from '../format.js';
+  fmtBytes,
+  fmtDate,
+  copyText,
+} from './format.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const toast = createToaster($('#toast-region'));
@@ -28,7 +31,8 @@ const state = {
 };
 
 const modal = $('#portal-modal');
-function openModal(title, bodyHTML, footHTML = '') {
+function openModal(title, bodyHTML, footHTML = '', { compact = false } = {}) {
+  modal.classList.toggle('modal--compact', compact);
   $('#pm-title').textContent = title;
   $('#pm-body').innerHTML = bodyHTML;
   $('#pm-foot').innerHTML = footHTML;
@@ -130,8 +134,13 @@ $('#portal-login-form').addEventListener('submit', async (e) => {
   }
   setBusy(btn, true, '登录中…');
   try {
-    await api.loginCredentials(username, password);
+    const res = await api.loginCredentials(username, password);
     $('#portal-key').value = '';
+    if (res?.role === 'platform') {
+      // Administrators land in the Admin Console; 「用户门户」 brings them back.
+      window.location.href = '/admin/';
+      return;
+    }
     state.snap = await api.state();
     enterPortal();
   } catch (err) {
@@ -183,6 +192,10 @@ async function triggerPortalQuotaRefresh(force = false) {
 }
 
 function enterPortal() {
+  // An administrator previewing the portal starts on their own user account.
+  if (state.snap?.role === 'platform' && !state.selectedTenantId && state.snap.tenantId) {
+    state.selectedTenantId = state.snap.tenantId;
+  }
   showView('app');
   render();
   poller.start();
@@ -303,7 +316,7 @@ function render() {
     content.innerHTML = `
       <section class="panel empty">
         <h2 class="empty__title">暂无可用租户</h2>
-        ${isPlatform ? '<a class="btn btn--primary" href="../">前往控制台</a>' : ''}
+        ${isPlatform ? '<a class="btn btn--primary" href="/admin/">前往管理后台</a>' : ''}
       </section>`;
     return;
   }
@@ -429,7 +442,13 @@ function render() {
         <h2 class="panel__title">设备</h2>
       </div>
       ${snap.devices.length === 0
-        ? `<div class="empty"><div class="empty__title">暂无设备</div><div class="empty__desc">在客户端使用账号密码登录。</div></div>`
+        ? `<div class="empty">
+            <div class="empty__title">暂无设备</div>
+            <div class="empty__desc">在客户端使用账号密码登录。</div>
+            <button type="button" class="btn btn--primary btn--sm" data-open-download>
+              <svg class="icon"><use href="#i-download"></use></svg><span>下载客户端</span>
+            </button>
+          </div>`
         : `<div class="table-wrap"><table>
             <thead><tr><th>设备</th><th>状态</th><th>环境</th><th>授权</th><th class="actions-heading">操作</th></tr></thead>
             <tbody>
@@ -846,6 +865,75 @@ $('#portal-content').addEventListener('click', async (e) => {
       }
     });
   }
+});
+
+// --- Client download ---
+
+let downloadSeq = 0;
+
+function renderDownloadBody(rel) {
+  const dmg = rel?.dmg;
+  if (!dmg) {
+    return `<div class="empty dl-empty">
+      <span class="dl-empty__icon" aria-hidden="true"><svg class="icon"><use href="#i-laptop"></use></svg></span>
+      <div class="empty__title">暂未发布安装包，请联系管理员</div>
+    </div>`;
+  }
+  const published = rel.publishedAt ? fmtDate(rel.publishedAt) : '';
+  return `<div class="dl">
+    <div class="dl-hero">
+      <span class="brand-mark brand-mark--lg" aria-hidden="true"><svg class="brand-mark__glyph"><use href="#i-brand"></use></svg></span>
+      <div class="dl-hero__text">
+        <div class="dl-hero__title">Oliver ACCTS for macOS</div>
+        <div class="dl-hero__badges">
+          <span class="badge badge--brand num">v${esc(rel.version)}</span>
+          <span class="badge badge--neutral">Apple Silicon / Intel 通用版</span>
+        </div>
+        <div class="dl-hero__meta num">${esc(fmtBytes(dmg.size))}${published ? ` · ${esc(published)} 发布` : ''}</div>
+      </div>
+    </div>
+    <a class="btn btn--primary btn--lg btn--block" href="/downloads/latest.dmg" download>
+      <svg class="icon"><use href="#i-download"></use></svg><span>下载 macOS 安装包 (.dmg)</span>
+    </a>
+    ${rel.notes ? `<div class="dl-section">
+      <div class="dl-label">更新说明</div>
+      <p class="dl-notes">${esc(rel.notes)}</p>
+    </div>` : ''}
+    <ol class="dl-steps">
+      <li>打开安装包，将应用拖入「应用程序」</li>
+      <li>打开后使用当前账号密码登录，后续支持应用内增量更新</li>
+    </ol>
+    <div class="dl-sha">
+      <span class="dl-label">SHA-256</span>
+      <code class="dl-sha__value mono" title="${esc(dmg.sha256)}">${esc(dmg.sha256)}</code>
+      <button type="button" class="btn btn--sm" id="dl-copy-sha">复制</button>
+    </div>
+  </div>`;
+}
+
+async function openDownloadModal() {
+  const seq = ++downloadSeq;
+  openModal('客户端下载', '<div class="dl-loading muted">正在获取版本信息…</div>', '', { compact: true });
+  let rel = null;
+  try {
+    rel = await api.latestRelease();
+  } catch (err) {
+    if (err.status !== 404 && seq === downloadSeq && modal.open) {
+      $('#pm-body').innerHTML = `<div class="form-error">${esc(err.message || '无法获取版本信息')}</div>`;
+      return;
+    }
+  }
+  if (seq !== downloadSeq || !modal.open || $('#pm-title').textContent !== '客户端下载') return;
+  $('#pm-body').innerHTML = renderDownloadBody(rel);
+  const copyBtn = $('#dl-copy-sha');
+  copyBtn?.addEventListener('click', async () => {
+    const ok = await copyText(rel.dmg.sha256);
+    toast(ok ? '已复制 SHA-256' : '复制失败，请手动选择', ok ? 'success' : 'error');
+  });
+}
+
+document.addEventListener('click', (e) => {
+  if (e.target.closest('[data-open-download]')) openDownloadModal();
 });
 
 boot();

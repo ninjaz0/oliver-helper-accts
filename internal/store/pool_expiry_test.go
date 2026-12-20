@@ -263,7 +263,7 @@ func TestTenantWithoutValidPoolsStillSignsInAndBindsDevices(t *testing.T) {
 	f.now = f.now.Add(2 * time.Hour)
 
 	for _, tc := range []struct{ name, id string }{{"bare", bare}, {"lapsed", lapsed}} {
-		id, _, status, kv, err := f.st.LookupTenantByCredentials(tc.name, "password-123456")
+		id, _, status, kv, _, err := f.st.LookupTenantByCredentials(tc.name, "password-123456")
 		if err != nil || id != tc.id || status != "active" {
 			t.Fatalf("%s: credentials: id=%s status=%s err=%v", tc.name, id, status, err)
 		}
