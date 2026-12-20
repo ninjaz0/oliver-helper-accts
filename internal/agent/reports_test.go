@@ -349,3 +349,25 @@ func TestFallbackReadsPersistedConsent(t *testing.T) {
 		t.Fatal("unconfirmed destination allowed")
 	}
 }
+
+func TestAutoReportRefusalRetainsCrashesWithoutRepeatedRequests(t *testing.T) {
+	c, _ := newTestCore(t)
+	var calls atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer s.Close()
+	c.cfg.ServerURL, c.cfg.InsecureLocal, c.cfg.AutoSendCrashReports = s.URL, true, true
+	RecordCrash(c.stateDir, "desktop", "crash", 2, "fixture")
+	key := c.autoReportCrashes(t.Context(), "")
+	c.autoReportCrashes(t.Context(), key)
+	if list, err := PendingCrashes(c.stateDir); err != nil || len(list) != 1 || calls.Load() != 1 {
+		t.Fatal("refused crash lost or repeatedly submitted", err, calls.Load())
+	}
+	RecordCrash(c.stateDir, "desktop", "crash", 3, "new")
+	c.autoReportCrashes(t.Context(), key)
+	if calls.Load() != 2 {
+		t.Fatal("a new batch should be eligible")
+	}
+}

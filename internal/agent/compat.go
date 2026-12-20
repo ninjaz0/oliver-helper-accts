@@ -127,8 +127,14 @@ func InspectCloud(ctx context.Context, dir, identity string, homes []string) Loc
 	if !s.Enrolled || s.View.Lifecycle.ReadOnly {
 		return s
 	}
-	if _, err := ValidateServerURL(c.cfg.ServerURL, c.cfg.InsecureLocal); err != nil || c.unconfirmedServer || c.cfg.DeviceID == "" {
+	if _, err := ValidateServerURL(c.cfg.ServerURL, c.cfg.InsecureLocal); err != nil || c.unconfirmedServer {
 		s.CloudListHint = "无法确认云端账号，请检查登录配置"
+		return s
+	}
+	// v2 cannot match a returned profile without a local device ID. Keep the
+	// existing identity check and give older installations a recovery action.
+	if c.cfg.DeviceID == "" {
+		s.CloudListHint = "缺少设备标识，请重新登录后查看云端账号"
 		return s
 	}
 	if _, err := c.refreshCloudGrants(ctx); err != nil {

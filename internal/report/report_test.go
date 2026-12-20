@@ -22,3 +22,12 @@ func TestDiagnosticBoundaries(t *testing.T) {
 		t.Fatal(s, string(again))
 	}
 }
+
+func TestHomePathKeepsError(t *testing.T) {
+	if got := Diagnostic("/home/John Doe is not writable"); got != "~ is not writable" {
+		t.Fatal(got)
+	}
+	if got := Diagnostic("/Users/John Doe/.codex is not readable"); got != "~/.codex is not readable" {
+		t.Fatal(got)
+	}
+}

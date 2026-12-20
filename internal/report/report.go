@@ -80,10 +80,17 @@ var private = regexp.MustCompile(`(?i)token|password|authorization|cookie|secret
 
 // Paths can be embedded in JSON with doubled slashes and spaces in a username.
 var home = regexp.MustCompile(`(?i)(?:[A-Z]:)?[/\\]+(?:users|home)[/\\]+[^/\\\t\r\n"<>:|]+`)
+
+// A bare home path may be followed by an OS error instead of a separator.
+// Only restore known error suffixes so a multi-word username stays private.
+var pathError = regexp.MustCompile(`(?i) (?:is (?:not (?:writable|readable|accessible|a directory)|read-only)|does not exist|permission denied)\.?$`)
 var mail = regexp.MustCompile(`[\pL0-9_.+%-]+@[\pL0-9_.-]+`)
 
 func Diagnostic(s string) string {
-	return mail.ReplaceAllStringFunc(home.ReplaceAllString(redact.Text(s), "~"), redact.Email)
+	s = home.ReplaceAllStringFunc(redact.Text(s), func(path string) string {
+		return "~" + pathError.FindString(path)
+	})
+	return mail.ReplaceAllStringFunc(s, redact.Email)
 }
 
 func sanitize(v any, depth int, cloud bool) any {

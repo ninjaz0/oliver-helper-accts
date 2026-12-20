@@ -466,24 +466,39 @@ func (r *Reporter) retry(ctx context.Context) {
 	}
 }
 
+// A permanent refusal applies to this batch and identity for the current
+// session only. Keep the originals available for manual review and submission.
+func (c *Core) autoReportCrashes(ctx context.Context, refused string) string {
+	list, err := PendingCrashes(c.stateDir)
+	if err != nil || len(list) == 0 {
+		return ""
+	}
+	cfg, verified, err := c.reports.config()
+	if err != nil || !cfg.AutoSendCrashReports {
+		return ""
+	}
+	p := ReportParams{Kind: "crash", Category: "crash", IncludeLogs: true}
+	for _, item := range list {
+		p.CrashIDs = append(p.CrashIDs, item.ID)
+	}
+	key := targetKey(cfg, !verified) + strings.Join(p.CrashIDs, "\n")
+	if key == refused {
+		return refused
+	}
+	p.ShellLogs = ProcessLog(c.stateDir, "desktop").Tail(128 << 10)
+	if _, err := c.reports.Call(ctx, "submit_report", p); errors.Is(err, errRejected) {
+		return key
+	}
+	return ""
+}
+
 func (c *Core) reportLoop(ctx context.Context) {
 	ticker := time.NewTicker(30 * time.Minute)
 	defer ticker.Stop()
+	var refused string
 	for {
 		c.reports.retry(ctx)
-		if list, err := PendingCrashes(c.stateDir); err == nil && len(list) > 0 {
-			c.mu.Lock()
-			auto := c.cfg.AutoSendCrashReports
-			c.mu.Unlock()
-			if auto {
-				p := ReportParams{Kind: "crash", Category: "crash", IncludeLogs: true, ShellLogs: ProcessLog(c.stateDir, "desktop").Tail(128 << 10)}
-				for _, item := range list {
-					p.CrashIDs = append(p.CrashIDs, item.ID)
-				}
-				// Only a successful send or durable queue write consumes a crash.
-				_, _ = c.reports.Call(ctx, "submit_report", p)
-			}
-		}
+		refused = c.autoReportCrashes(ctx, refused)
 		select {
 		case <-ctx.Done():
 			return

@@ -264,3 +264,17 @@ func TestInspectCloudWithoutHosting(t *testing.T) {
 	wantAbsent(t, filepath.Join(home, "auth.json"))
 	wantAbsent(t, filepath.Join(c.stateDir, "lifecycle.json"))
 }
+
+func TestInspectCloudWithoutDeviceID(t *testing.T) {
+	c, home := newTestCore(t)
+	gw := newFakeGateway(t, nil, nil)
+	configureLife(t, c, gw.URL)
+	c.cfg.DeviceID = ""
+	if err := c.saveConfigLocked(); err != nil {
+		t.Fatal(err)
+	}
+	s := InspectCloud(t.Context(), c.stateDir, "", []string{home})
+	if !strings.Contains(s.CloudListHint, "重新登录") || gw.states.Load() != 0 {
+		t.Fatal("missing device ID must prompt re-login before accessing state", s.CloudListHint)
+	}
+}

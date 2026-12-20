@@ -700,7 +700,15 @@ function renderRail(v) {
   verBtn.setAttribute('aria-label', verBtn.title + (version ? '，当前 v' + version : ''));
 }
 
+function renderFeedbackIdentity() {
+  const hint = $('feedback-identity');
+  if (!hint) return;
+  hint.hidden = !!session.snap?.enrolled && session.desktop?.background?.connected !== false &&
+    !['revoked', 'cert_expired'].includes(session.snap?.connectionState);
+}
+
 function render() {
+  renderFeedbackIdentity();
   const snap = session.snap;
   const v = session.view;
   renderRail(v);
@@ -819,8 +827,6 @@ async function feedbackDialog(prefill = {}) {
   const cancel = btn({ label:'取消', variant:'secondary', onClick:() => m.cancel() });
   const show = btn({ label:'查看将发送的内容', variant:'ghost', size:'sm', onClick:() => submit(true) });
   const send = btn({ label:'发送', variant:'primary', onClick:() => submit(false) });
-  const unverified = !session.snap?.enrolled || session.desktop?.background?.connected === false ||
-    ['revoked', 'cert_expired'].includes(session.snap?.connectionState);
   let previewId = '';
   function resetPreview() { preview.hidden = true; show.textContent = '查看将发送的内容'; }
   m.dialog.addEventListener('input', () => { previewId = ''; resetPreview(); });
@@ -829,9 +835,10 @@ async function feedbackDialog(prefill = {}) {
     pending.map((c,i) => h('label', null, checks[i], c.process === 'desktop' ? '桌面端 ' : '后台服务 ', new Date(c.at).toLocaleString())),
     h('label', null, crash ? '问题描述（可选）' : '问题描述（必填）', desc), contact,
     h('div', { class:'feedback-options' }, h('label', null, logs, '附带诊断信息和最近日志'), show),
-    unverified ? h('div', { class:'setting-row__desc' }, '当前无法验证设备。反馈将以未验证身份发送，不含后台日志和诊断。') : null,
+    h('div', { id:'feedback-identity', class:'setting-row__desc' }, '当前无法验证设备。反馈将以未验证身份发送，不含后台日志和诊断。'),
     preview, h('div', { class:'setting-row__desc' }, '不会包含登录凭据或令牌，本机个人账号邮箱会被隐去。'),
     status, h('div', { class:'modal__btns' }, cancel, send));
+  renderFeedbackIdentity();
   desc.focus();
   async function submit(view) {
     if (busy) return;
