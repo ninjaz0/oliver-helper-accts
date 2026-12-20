@@ -26,8 +26,9 @@
   - `POST /agent/v1/login`（桌面客户端设备登录）始终按普通租户授权，`isAdmin` 永不赋予设备任何管理权限。
 - **客户端发布（公开、无需登录）**：
   - `GET /api/releases/latest`：返回 `<releases-dir>/manifest.json`（`ReleaseManifest`，见 `internal/update/manifest.go`）；未发布时 `404 {"error":"暂无可下载的客户端版本"}`。
-  - `GET /downloads/latest.dmg`：下载当前安装包（`Content-Disposition: attachment; filename="OliverACCTS-<version>.dmg"`）。
-  - `GET /downloads/<name>.dmg`、`/downloads/files/<sha256>.gz`、`/downloads/deltas/<id>.oad`：只读发布产物，支持 Range；拒绝隐藏文件、路径穿越与符号链接逃逸。
+  - `GET /downloads/latest.dmg`：下载当前 macOS 安装包（`Content-Disposition: attachment; filename="OliverACCTS-<version>.dmg"`）。
+  - `GET /downloads/latest-windows-amd64` 和 `GET /downloads/latest-windows-arm64` 分别下载当前 Windows x64 和 ARM64 文件。未发布对应架构时返回 `404`。
+  - `GET /downloads/<name>.dmg`、`/downloads/<name>.zip`、`/downloads/<name>.exe`、`/downloads/<name>.msi`、`/downloads/files/<sha256>.gz`、`/downloads/deltas/<id>.oad`：只读发布产物，支持 Range；拒绝隐藏文件、路径穿越与符号链接逃逸。
 - **视觉与设计要求**：
   - 简体中文；品牌标识 `OH`（见 `assets/icon.svg` / `web/favicon.svg`）+ `Oliver ACCTS`。
   - 专业、精致、克制的控制台美学（亮色主调，清晰的层次与留白，表格/状态徽章/进度条/模态框/抽屉体验优雅，适配桌面与移动端）。
@@ -443,8 +444,10 @@
      -version 1.3.0 -build 130 -notes "界面重设计，支持应用内增量更新" \
      -out dist/release -prev-dir /path/with/<oldVersion>/OliverACCTS.app
    ```
+   可按需追加 `-win-amd64 dist/x64.zip` 和 `-win-arm64 dist/arm64.exe`，两者均支持 ZIP、EXE 和 MSI。发布工具将文件保存为 `OliverACCTS-<version>-windows-<arch>.<ext>`，并将文件名、下载地址、SHA-256 和字节数写入清单的 `windows.amd64` 或 `windows.arm64`。不指定 Windows 文件时，清单省略 `windows`。
+
    输出 `manifest.json`、`OliverACCTS-<version>.dmg`、`files/<sha256>.gz`（每个文件）与 `deltas/<from>-<to>-<hash>.oad`（仅当补丁 < 全量 gz 的 85%）。
 3. **发布**：将输出目录同步到服务端 `-releases-dir`（默认 `<data>/releases`），`manifest.json` 最后替换。
 4. **客户端 IPC**（`accts-agent serve-local`）：
-   - `check_update {appPath, currentVersion, currentBuild}` → `UpdateCheckResult`（未登录也可用）；`/Volumes/`、App Translocation 或目录不可写时 `canSelfUpdate=false` 并给出 `blockReason`。
-   - `apply_update {appPath, currentVersion, currentBuild, hostPid}`：逐文件选择「本地复用 / OAD1 增量 / 全量 gz」，全部 SHA-256 校验后写入 `<parent>/.OliverACCTS.app.staging-<pid>`；执行与 `prepare_shutdown` 相同的退出准备（B 模式租约先落盘 `offline-park.json`）；启动独立会话的 `/bin/sh` 交换程序（路径仅以位置参数传入），待应用退出后原子替换、清除隔离属性并重新打开，失败自动回滚。进度通过 `update_progress` 事件推送。
+   - `check_update {appPath, currentVersion, currentBuild}` → `UpdateCheckResult`（未登录也可用）。Windows 提供同源的 `downloadUrl` 和 `downloadBytes`，`canSelfUpdate=false`，请下载后手动更新。ARM64 客户端优先使用 ARM64 文件，缺少时使用 x64 文件。macOS 在 `/Volumes/`、App Translocation 或目录不可写时 `canSelfUpdate=false` 并给出 `blockReason`。
+   - `apply_update {appPath, currentVersion, currentBuild, hostPid}` 仅用于 macOS，逐文件选择「本地复用 / OAD1 增量 / 全量 gz」，全部 SHA-256 校验后写入 `<parent>/.OliverACCTS.app.staging-<pid>`；执行与 `prepare_shutdown` 相同的退出准备（B 模式租约先落盘 `offline-park.json`）；启动独立会话的 `/bin/sh` 交换程序（路径仅以位置参数传入），待应用退出后原子替换、清除隔离属性并重新打开，失败自动回滚。进度通过 `update_progress` 事件推送。

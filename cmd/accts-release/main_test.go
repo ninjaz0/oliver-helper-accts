@@ -141,3 +141,53 @@ func TestBuildRejectsBadInput(t *testing.T) {
 		t.Fatal("symlinks inside the bundle must be rejected")
 	}
 }
+
+func TestDualPlatformRelease(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	writeApp(t, "dist/OliverACCTS.app", map[string][]byte{"Contents/Info.plist": []byte("app")})
+	for name, data := range map[string]string{"mac.dmg": "dmg", "x64.ZIP": "archive", "arm.exe": "executable", "x64.msi": "installer", "empty.zip": ""} {
+		if err := os.WriteFile(name, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	args := []string{"-version", "v0.2.0", "-build", "2", "-dmg", "mac.dmg", "-out", "release"}
+	var log bytes.Buffer
+	buildRelease := func(extra ...string) update.ReleaseManifest {
+		t.Helper()
+		log.Reset()
+		if err := run(append(args, extra...), &log); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile("release/manifest.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m update.ReleaseManifest
+		if err := json.Unmarshal(raw, &m); err != nil || m.Validate() != nil || m.MacOS == nil || m.DMG == nil {
+			t.Fatalf("bad manifest: %s (%v)", raw, err)
+		}
+		return m
+	}
+	check := func(a *update.WindowsArtifact, suffix, data string) {
+		t.Helper()
+		name := "OliverACCTS-0.2.0-windows-" + suffix
+		got, err := os.ReadFile(filepath.Join("release", name))
+		if err != nil || string(got) != data || a == nil || a.Filename != name || a.URL != "/downloads/"+name || a.Size != int64(len(data)) || a.SHA256 != sha256Hex(got) || !strings.Contains(log.String(), name) {
+			t.Fatalf("%s: %+v, %v, %s", name, a, err, log.String())
+		}
+	}
+	m := buildRelease("-win-amd64", "x64.ZIP", "-win-arm64", "arm.exe")
+	check(m.Windows.AMD64, "amd64.zip", "archive")
+	check(m.Windows.ARM64, "arm64.exe", "executable")
+	m = buildRelease("-win-amd64", "x64.msi")
+	check(m.Windows.AMD64, "amd64.msi", "installer")
+	if m.Windows.ARM64 != nil || buildRelease().Windows != nil {
+		t.Fatal("omitted artifacts must not be published")
+	}
+	for _, bad := range []string{"mac.dmg", "empty.zip", "missing.exe"} {
+		if err := run(append(args, "-win-arm64", bad), &log); err == nil {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+}

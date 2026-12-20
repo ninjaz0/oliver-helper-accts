@@ -1,8 +1,9 @@
-// Command accts-release turns a built OliverACCTS.app (+ optional DMG) into a
+// Command accts-release turns a built OliverACCTS.app (+ optional DMG and Windows downloads) into a
 // hostable release directory for the Control Plane:
 //
 //	<out>/manifest.json
 //	<out>/OliverACCTS-<version>.dmg
+//	<out>/OliverACCTS-<version>-windows-<arch>.<zip|exe|msi>
 //	<out>/files/<sha256>.gz                    every bundle file, gzipped
 //	<out>/deltas/<from>-<to>-<hash>.oad        binary deltas from older bundles
 //
@@ -37,6 +38,7 @@ func main() {
 }
 
 type options struct {
+	winAMD64, winARM64                                              string
 	app, dmg, version, notes, out, prevDir, publishedAt, minVersion string
 	build                                                           int
 }
@@ -46,6 +48,8 @@ func run(args []string, stdout io.Writer) error {
 	var o options
 	fsFlags.StringVar(&o.app, "app", "dist/OliverACCTS.app", "built, signed OliverACCTS.app bundle")
 	fsFlags.StringVar(&o.dmg, "dmg", "", "installer disk image (optional)")
+	fsFlags.StringVar(&o.winAMD64, "win-amd64", "", "optional Windows x64 download (.zip, .exe or .msi)")
+	fsFlags.StringVar(&o.winARM64, "win-arm64", "", "optional Windows ARM64 download (.zip, .exe or .msi)")
 	fsFlags.StringVar(&o.version, "version", "", "SemVer of this build, e.g. 1.3.0 (required)")
 	fsFlags.IntVar(&o.build, "build", 0, "monotonic build number, e.g. 130 (required)")
 	fsFlags.StringVar(&o.notes, "notes", "", "short plain-text release notes")
@@ -127,6 +131,10 @@ func sha256Hex(b []byte) string {
 // writeAtomic writes data via a temp file + rename so a half-written artifact
 // is never served.
 func writeAtomic(p string, data []byte, mode os.FileMode) error {
+	return writeAtomicFrom(p, bytes.NewReader(data), int64(len(data)), mode)
+}
+
+func writeAtomicFrom(p string, src io.Reader, size int64, mode os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
@@ -135,7 +143,7 @@ func writeAtomic(p string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(data); err != nil {
+	if _, err := io.CopyN(tmp, src, size); err != nil {
 		tmp.Close()
 		return err
 	}
@@ -150,6 +158,33 @@ func writeAtomic(p string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	return os.Rename(tmp.Name(), p)
+}
+
+func publishWindows(out, version, arch, src string) (*update.WindowsArtifact, error) {
+	if src == "" {
+		return nil, nil
+	}
+	name := "OliverACCTS-" + version + "-windows-" + arch + strings.ToLower(filepath.Ext(src))
+	if !update.IsWindowsArtifactName(name) {
+		return nil, fmt.Errorf("-win-%s 仅支持 .zip、.exe 或 .msi 文件", arch)
+	}
+	f, err := os.Open(src)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return nil, fmt.Errorf("-win-%s 需要非空的普通文件", arch)
+	}
+	h := sha256.New()
+	if err := writeAtomicFrom(filepath.Join(out, name), io.TeeReader(f, h), info.Size(), 0o644); err != nil {
+		return nil, err
+	}
+	return &update.WindowsArtifact{Filename: name, URL: "/downloads/" + name, SHA256: hex.EncodeToString(h.Sum(nil)), Size: info.Size()}, nil
 }
 
 func gzipBytes(b []byte) ([]byte, error) {
@@ -254,6 +289,18 @@ func build(o options, stdout io.Writer) error {
 		m.DMG = &update.DMGArtifact{Filename: name, URL: "/downloads/latest.dmg", SHA256: sha256Hex(data), Size: int64(len(data))}
 	}
 
+	if o.winAMD64 != "" || o.winARM64 != "" {
+		m.Windows = &update.WindowsRelease{}
+		m.Windows.AMD64, err = publishWindows(o.out, m.Version, "amd64", o.winAMD64)
+		if err != nil {
+			return err
+		}
+		m.Windows.ARM64, err = publishWindows(o.out, m.Version, "arm64", o.winARM64)
+		if err != nil {
+			return err
+		}
+	}
+
 	deltaBytes := int64(0)
 	if o.prevDir != "" {
 		deltas, total, err := buildDeltas(o, m.Version, files, gzSizes, stdout)
@@ -277,6 +324,13 @@ func build(o options, stdout io.Writer) error {
 	fmt.Fprintf(stdout, "  bundle files: %d (%.1f MB gzipped)\n", len(m.MacOS.Files), float64(gzTotal)/(1<<20))
 	if m.DMG != nil {
 		fmt.Fprintf(stdout, "  dmg:          %s (%.1f MB)\n", m.DMG.Filename, float64(m.DMG.Size)/(1<<20))
+	}
+	if m.Windows != nil {
+		for _, a := range []*update.WindowsArtifact{m.Windows.AMD64, m.Windows.ARM64} {
+			if a != nil {
+				fmt.Fprintf(stdout, "  windows:      %s (%.1f MB)\n", a.Filename, float64(a.Size)/(1<<20))
+			}
+		}
 	}
 	fmt.Fprintf(stdout, "  deltas:       %d (%.1f KB)\n", len(m.MacOS.Deltas), float64(deltaBytes)/1024)
 	fmt.Fprintf(stdout, "  manifest:     %s\n", filepath.Join(o.out, update.ManifestFile))

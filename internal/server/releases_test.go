@@ -141,3 +141,79 @@ func TestReleaseHostingEndpoints(t *testing.T) {
 }
 
 func bytesEqual(a, b []byte) bool { return string(a) == string(b) }
+
+func TestWindowsReleaseDownloads(t *testing.T) {
+	s := newGatewayFixture(t, nil)
+	dir := t.TempDir()
+	s.releasesDir = dir
+	h := s.Handler()
+	get := func(target, byteRange string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/downloads/"+target, nil)
+		if byteRange != "" {
+			req.Header.Set("Range", byteRange)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	write := func(name string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	win := &update.WindowsRelease{}
+	publish := func() {
+		raw, err := json.Marshal(update.ReleaseManifest{Version: "0.2.0", Windows: win})
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(update.ManifestFile, raw)
+	}
+	for _, tc := range []struct{ arch, ext, mime string }{
+		{"amd64", ".zip", "application/zip"},
+		{"arm64", ".exe", "application/vnd.microsoft.portable-executable"},
+		{"amd64", ".msi", "application/x-msi"},
+	} {
+		name := "OliverACCTS-0.2.0-windows-" + tc.arch + tc.ext
+		data := []byte(tc.arch + tc.ext)
+		write(name, data)
+		a := &update.WindowsArtifact{Filename: name, URL: "/downloads/" + name, Size: int64(len(data)), SHA256: hexSum(data)}
+		if tc.arch == "amd64" {
+			win.AMD64 = a
+		} else {
+			win.ARM64 = a
+		}
+		publish()
+		if win.ARM64 == nil && get("latest-windows-arm64", "").Code != 404 {
+			t.Fatal("missing arm64 must not serve amd64")
+		}
+		for _, target := range []string{"latest-windows-" + tc.arch, name} {
+			w := get(target, "")
+			if w.Code != 200 || w.Body.String() != string(data) || w.Header().Get("Content-Type") != tc.mime || w.Header().Get("Cache-Control") != "no-cache" || w.Header().Get("Content-Disposition") != `attachment; filename="`+name+`"` {
+				t.Fatalf("%s: %d %v %q", target, w.Code, w.Header(), w.Body.String())
+			}
+			w = get(target, "bytes=1-3")
+			if w.Code != 206 || w.Body.String() != string(data[1:4]) || w.Header().Get("Content-Range") != "bytes 1-3/9" {
+				t.Fatalf("range %s: %d %v %q", target, w.Code, w.Header(), w.Body.String())
+			}
+		}
+	}
+	for _, name := range []string{".hidden.zip", "a..b.exe", "../secret.msi", "files/private.exe", "a\\bad.zip", "test.zip/foo.msi"} {
+		if _, ok := allowedReleasePath(name); ok {
+			t.Fatalf("allowed %q", name)
+		}
+	}
+	write(".hidden.zip", []byte("hidden"))
+	write("a..b.exe", []byte("hidden"))
+	for _, target := range []string{".hidden.zip", "a..b.exe", "%2e%2e/secret.msi", "..%2fsecret.exe", "files%2fprivate.zip", "latest-windows-386"} {
+		if w := get(target, ""); w.Code != 404 {
+			t.Fatalf("%s: %d", target, w.Code)
+		}
+	}
+	win.AMD64.Filename = "manifest.json"
+	publish()
+	if w := get("latest-windows-amd64", ""); w.Code != 404 {
+		t.Fatalf("unsafe manifest filename: %d", w.Code)
+	}
+}
