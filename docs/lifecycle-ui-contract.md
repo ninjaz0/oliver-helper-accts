@@ -1,0 +1,83 @@
+# 生命周期 Stage 3 · 外壳与前端接口约定
+
+> 2026-12-20 · 作为 [agent-lifecycle.md](agent-lifecycle.md) §2/§5/§6 的实现约定。后端（Go 外壳、Core、macOS 后台）与前端（`clients/desktop/frontend`）**并行开发，均以本文为准**。如需改动字段，先改本文再改代码。所有面向用户的文案都由 Go 生成，前端只渲染，不拼接协议术语（不得出现 A/B、lease、grant、epoch、intent 等字样）。
+
+## 1. 快照：`view.lifecycle`
+
+`agent.SnapshotView` 新增 `Lifecycle LifecycleView \`json:"lifecycle"\``，由 `BuildSnapshotView` 从 `LocalSnapshot.Lifecycle` 推导：
+
+```jsonc
+{
+  "state": "idle",            // idle | hosting | stopping | stopped | pending_return | conflict | incompatible | server_upgrade
+  "statusLine": "",          // 一行状态，可空。例：「本机已停止，联网后需打开 ACCTS 完成归还」「归还结果待核实」
+  "stopProgress": "",        // "" | running | unconfirmed | done
+  "stopProgressText": "",    // 例：「正在停止托管…」「尚未确认停止」
+  "pendingReturn": null,     // 或 {"text": "…", "tone": "warn|danger", "canRetry": true, "contactAdmin": false}
+  "conflicts": [],           // [{"home": "~/.codex", "text": "登录可能仍在使用，请退出相关应用后重试"}]
+  "longOfflineHint": "",     // 「长时间离线可能需要重新授权，建议先归还」或 ""
+  "readOnly": false,         // true 时前端禁用切换/停止/更新等写操作，只保留诊断导出与退出
+  "readOnlyText": "",        // 例：「后台版本不兼容，请重新安装 Oliver ACCTS」「服务端需要升级」
+  "canEnableHosting": true   // 是否允许用户重新开启托管（无冲突、无待归还）
+}
+```
+
+`view.notices` 继续承载单槽优先级提示；冲突、待归还、只读三类同时也在 `notices` 中给出（tone: danger/warn），前端不必自行排序。
+
+## 2. 桌面状态：`get_desktop_state().background`
+
+```jsonc
+"background": {
+  "kind": "embedded",        // embedded（Windows 进程内 Core）| service（macOS 系统后台）| session（macOS 仅本次运行子进程）| none（未连接任何 Core）
+  "supported": true,         // macOS 仅在 .app 内运行且系统 ≥13 时为 true；Windows 恒为 false（没有独立后台开关）
+  "systemStatus": "notRegistered", // enabled | requiresApproval | notRegistered | notFound | unsupported
+  "enabled": false,          // 用户是否开启「登录 Mac 后在后台保持托管」
+  "connected": true,         // 与 Core 的 IPC hello 是否成功
+  "statusText": "后台未开启", // 设置副行：「待系统批准」「后台已运行」「后台未开启」「请检查安装」「正在连接后台…」
+  "needsApprovalAction": false // true 时显示「打开系统设置」按钮
+}
+```
+
+`launchAtLogin`/`launchAtLoginSupported` 保留：Windows 表示「开机自启」，macOS 表示「登录时显示菜单栏图标」。
+
+## 3. 新增 Bridge 外壳方法（加入 `shellMethods` 白名单）
+
+| 方法 | 参数 | 返回 | 说明 |
+|---|---|---|---|
+| `get_background_state` | — | `background` 对象 | 同 §2 |
+| `set_background_hosting` | `{"enabled": bool}` | `background` 对象 | 开：收尾本次运行子进程 → `SMAppService.agent.register` → 握手确认后才返回 `statusText:"后台已运行"`。关：先 `stop_hosting` 收尾成功再 `unregister`；收尾受阻返回错误文案且保持停用意图 |
+| `open_login_items_settings` | — | `{"ok":true}` | macOS 打开「系统设置 › 通用 › 登录项」；其他平台报错 |
+| `get_quit_options` | — | 见下 | 由 Go 按平台与状态决定退出确认内容 |
+| `quit_app` | `{"choice": "ui_only" \| "stop_and_quit" \| "return_first" \| "quit"}`（缺省 `quit`） | `{"quitting":true}` 或 `{"quitting":false,"pending":true,"text":"尚未确认停止"}` | `ui_only` 只关闭 IPC 退出界面；`stop_and_quit` 先停止托管并确认；`return_first` 先归还当前账号；`quit` 为无托管时直接退出 |
+
+`get_quit_options` 返回：
+
+```jsonc
+{
+  "confirm": true,                 // false 时前端直接 quit_app({choice:"quit"})
+  "title": "退出 Oliver ACCTS？",
+  "body": "仅退出界面后，后台仍会保持托管。",
+  "hint": "",                      // 可选第二行，如 longOfflineHint
+  "options": [                     // 按显示顺序，最后一个为默认（primary）之外的取消由前端固定追加
+    {"choice": "stop_and_quit", "label": "停止托管并退出", "variant": "danger-ghost"},
+    {"choice": "ui_only", "label": "仅退出界面", "variant": "primary", "default": true}
+  ]
+}
+```
+
+- macOS 后台已启用：`ui_only`（默认）+ `stop_and_quit`。
+- macOS 仅本次运行 / Windows 进程内且正在托管：正文「退出将暂停托管。」；有待归还账号时加 `return_first`「先归还再退出」，默认 `quit`「退出」。
+- 未托管：`confirm:false`。
+
+## 4. 推送事件
+
+- `quit_requested`（`{}`）：⌘Q、托盘菜单「退出」或系统菜单触发时，外壳**不直接退出**，而是显示弹窗并向弹窗推送此事件；前端调用 `get_quit_options` 并展示确认（弹窗内用抽屉，设置窗用模态）。系统注销/关机不推送，直接按 §5 系统退出处理。
+- `background_state`（`background` 对象）：后台系统状态或连接状态变化时推送。
+- 既有 `snapshot` 推送继续携带 `view.lifecycle`。
+
+## 5. 前端呈现（与 desktop-ui-design.md 一致）
+
+- 设置 › 通用 › 偏好：macOS 显示两个开关——「登录时显示菜单栏图标」（`set_launch_at_login`）和「登录 Mac 后在后台保持托管」（`set_background_hosting`，副行 `background.statusText`，需要时附「打开系统设置」按钮）。首次开启前以模态说明影响；关闭前以模态说明「将停止托管并归还当前账号」。Windows 只显示「开机自启」。
+- 弹窗/设置：`view.lifecycle.conflicts` 非空时显示冲突卡，按钮「重新检查」(`resolve_conflict {action:"recheck"}`) 与「保留当前登录」(`resolve_conflict {action:"keep_local"}`)。
+- `pendingReturn` 存在时显示待归还卡，`canRetry` 时提供「重试归还」(`retry_pending_return`)；`contactAdmin` 时为 danger 且无重试。
+- `readOnly` 时显示只读诊断横幅，禁用所有写操作按钮，保留「导出诊断」与「退出」。
+- 停止中显示 `stopProgressText`，不得用无限转圈替代；`unconfirmed` 时显示「尚未确认停止」与「重试」。
