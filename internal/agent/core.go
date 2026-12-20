@@ -86,6 +86,8 @@ type Core struct {
 	// Set before Run. LegacyV1 is an explicit compatibility opt-in, never
 	// inferred from enrollment, UI preferences or a failed v2 handshake.
 	HostMode                     string
+	SystemLaunch                 bool
+	stopping                     atomic.Bool
 	LegacyV1                     bool
 	Now, NowMono                 func() time.Time
 	DesktopRunning               func() bool
@@ -94,6 +96,7 @@ type Core struct {
 	invalidLife, upgradeRequired bool
 	confirm                      *confirmation
 	parent                       atomic.Bool
+	viewers                      atomic.Int32
 	locks                        homeLocks
 	cancelStream                 context.CancelFunc
 	cancelRun                    context.CancelFunc
@@ -115,6 +118,7 @@ type Core struct {
 	UpdateHTTPClient *http.Client
 	UpdateLauncher   func(args []string) error
 	updating         atomic.Bool
+	handoff          atomic.Bool
 
 	// opMu serializes all state-changing calls across concurrent UI clients.
 	opMu sync.Mutex
@@ -165,6 +169,10 @@ func NewCore(stateDir, identityPath string, explicitHomes []string) (*Core, erro
 		return nil, err
 	}
 	_ = os.Chmod(stateDir, 0700)
+	return loadCore(stateDir, identityPath, explicitHomes), nil
+}
+
+func loadCore(stateDir, identityPath string, explicitHomes []string) *Core {
 	if identityPath == "" {
 		identityPath = filepath.Join(stateDir, "device.pem")
 	}
@@ -221,7 +229,7 @@ func NewCore(stateDir, identityPath string, explicitHomes []string) (*Core, erro
 	if c.authModeLocked() != "" {
 		c.connectionState = "disconnected"
 	}
-	return c, nil
+	return c
 }
 
 // StateDir returns the data directory this Core manages.
@@ -272,12 +280,21 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	defer unlock()
 	defer c.locks.release()
 	defer c.runStopHooks()
+	if r, err := ReadUpdateRecord(c.stateDir); err != nil || r != nil {
+		return errors.New("更新交接未完成，请打开 Oliver ACCTS 修复")
+	}
 	if err := c.initializeLocal(); err != nil {
 		c.mu.Lock()
 		c.lockErr = err
 		c.lockErrAt = attempt
 		c.mu.Unlock()
 		return err
+	}
+
+	// An explicit stop survives launchd restarts. initializeLocal already
+	// completed crash recovery under both locks. Never start observers here.
+	if c.SystemLaunch && c.life.Intent != "auto" && !c.invalidLife {
+		return nil
 	}
 
 	c.mu.Lock()

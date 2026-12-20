@@ -1,0 +1,527 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
+)
+
+type serviceManager interface {
+	status() string
+	register() error
+	unregister() error
+	settings() error
+}
+type systemService struct{}
+
+func (systemService) status() string {
+	if !runningFromAppBundle() {
+		return "unsupported"
+	}
+	switch nativeService(0) {
+	case 0:
+		return "notRegistered"
+	case 1:
+		return "enabled"
+	case 2:
+		return "requiresApproval"
+	case 3:
+		return "notFound"
+	}
+	return "unsupported"
+}
+func (systemService) register() error {
+	if nativeService(1) != 1 {
+		return errors.New("无法开启后台，请检查系统设置")
+	}
+	return nil
+}
+func (systemService) unregister() error {
+	if nativeService(2) != 1 {
+		return errors.New("托管已停用，请在系统设置中关闭后台运行")
+	}
+	return nil
+}
+func (s systemService) settings() error {
+	if s.status() == "unsupported" || nativeService(3) != 1 {
+		return errUnsupported
+	}
+	return nil
+}
+
+type macHost struct {
+	dir, helper    string
+	rt             runtimeInfo
+	service        serviceManager
+	ready          chan struct{}
+	op             sync.Mutex // host transitions, including ownership of parent and child
+	client, parent *ipcClient
+	childDone      chan struct{}
+	childPID       int
+	stopID         string
+	closed         bool
+	mu             sync.Mutex // observers never wait on IPC
+	bg             backgroundState
+	snap           agent.LocalSnapshot
+	sink           func(string, any)
+}
+
+func newDesktopCore(dir string, rt runtimeInfo) (desktopCore, error) {
+	if err := recoverUpdate(dir, rt.AppPath, systemService{}); err != nil {
+		return nil, err
+	}
+	helper := filepath.Join(rt.AppPath, "Contents/Helpers/accts-agent")
+	if rt.AppPath == "" {
+		helper = os.Getenv("OLIVER_ACCTS_HELPER")
+	}
+	h := &macHost{dir: dir, helper: helper, service: systemService{}, rt: rt, ready: make(chan struct{})}
+	h.refresh()
+	return h, nil
+}
+func (h *macHost) Subscribe(fn func(string, any)) func() {
+	h.mu.Lock()
+	h.sink = fn
+	h.mu.Unlock()
+	return func() { h.mu.Lock(); h.sink = nil; h.mu.Unlock() }
+}
+func (h *macHost) Snapshot() agent.LocalSnapshot { h.mu.Lock(); defer h.mu.Unlock(); return h.snap }
+func (h *macHost) background() backgroundState   { h.mu.Lock(); defer h.mu.Unlock(); return h.bg }
+func (h *macHost) openLoginItems() error         { return h.service.settings() }
+func (h *macHost) publish(ev pushEvent) {
+	h.mu.Lock()
+	if s, ok := ev.Data.(agent.LocalSnapshot); ok {
+		h.snap = s
+	}
+	sink := h.sink
+	h.mu.Unlock()
+	if sink != nil {
+		sink(ev.Event, ev.Data)
+	}
+}
+
+func (h *macHost) refresh() {
+	status := h.service.status()
+	bg := backgroundState{Kind: "none", Supported: status != "unsupported", SystemStatus: status, Enabled: status == "enabled" || status == "requiresApproval", NeedsApprovalAction: status == "requiresApproval", StatusText: "后台未开启"}
+	switch status {
+	case "enabled":
+		bg.StatusText = "正在连接后台…"
+	case "requiresApproval":
+		bg.StatusText = "待系统批准"
+	case "notFound":
+		bg.StatusText = "请检查安装"
+	}
+	if h.client != nil {
+		bg.Connected = true
+		if h.client.hello.HostMode == "session" {
+			bg.Kind = "session"
+		} else {
+			bg.Kind = "service"
+			if status == "enabled" {
+				bg.StatusText = "后台已运行"
+			}
+		}
+	}
+	if bg.Kind == "service" && h.Snapshot().Lifecycle.Intent == "stopped" {
+		bg.Enabled = false
+		bg.StatusText = "托管已停用，请检查系统设置"
+	}
+	h.mu.Lock()
+	changed := bg != h.bg
+	h.bg = bg
+	h.mu.Unlock()
+	if changed {
+		h.publish(pushEvent{"background_state", bg})
+	}
+}
+func (h *macHost) WaitReady(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-h.ready:
+		return nil
+	}
+}
+func (h *macHost) Run(ctx context.Context) error {
+	h.op.Lock()
+	h.reconnect(ctx)
+	if h.client == nil && !h.Snapshot().View.Lifecycle.ReadOnly {
+		h.inspect(ctx)
+	}
+	close(h.ready)
+	h.op.Unlock()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			h.op.Lock()
+			h.closed = true
+			h.detach()
+			wait, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = h.waitChild(wait)
+			cancel()
+			h.op.Unlock()
+			return nil
+		case <-ticker.C:
+			if h.op.TryLock() {
+				h.reconnect(ctx)
+				h.op.Unlock()
+			}
+		}
+	}
+}
+func (h *macHost) inspect(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	data, err := exec.CommandContext(ctx, h.helper, "inspect-local", "-state-dir", h.dir).Output()
+	var s agent.LocalSnapshot
+	if err != nil || json.Unmarshal(data, &s) != nil || s.SchemaVersion != agent.SnapshotSchemaVersion {
+		s = agent.LocalSnapshot{Lifecycle: agent.LifecycleSnapshot{Phase: "incompatible"}}
+		s.View = agent.BuildSnapshotView(s, time.Now())
+	}
+	h.publish(pushEvent{"snapshot", s})
+}
+func (h *macHost) reconnect(ctx context.Context) {
+	if h.client != nil {
+		select {
+		case <-h.client.done:
+			h.client = nil
+			h.inspect(ctx)
+		default:
+		}
+	}
+	if h.client == nil {
+		_ = h.attach(ctx, 0)
+	}
+	h.refresh()
+}
+func (h *macHost) markIncompatible() {
+	s := agent.LocalSnapshot{Lifecycle: agent.LifecycleSnapshot{Phase: "incompatible"}}
+	s.View = agent.BuildSnapshotView(s, time.Now())
+	h.publish(pushEvent{"snapshot", s})
+}
+func (h *macHost) attach(ctx context.Context, expectedPID int) error {
+	c, err := dialIPC(ctx, agent.DefaultSocketPath(h.dir), false, h.publish)
+	if err != nil {
+		if errors.Is(err, errIncompatible) && !h.Snapshot().View.Lifecycle.ReadOnly {
+			h.markIncompatible()
+		}
+		return err
+	}
+	if expectedPID != 0 && c.hello.PID != expectedPID {
+		c.conn.Close()
+		return agent.ErrCoreLocked
+	}
+	result, err := c.Call(ctx, "get_snapshot", nil)
+	snap, ok := result.(agent.LocalSnapshot)
+	if err != nil || !ok {
+		c.conn.Close()
+		h.markIncompatible()
+		return errIncompatible
+	}
+	h.client = c
+	h.publish(pushEvent{"snapshot", snap})
+	h.refresh()
+	return nil
+}
+func (h *macHost) detach() {
+	if c := h.client; c != nil {
+		h.client = nil
+		c.conn.Close()
+		<-c.done
+	}
+	if p := h.parent; p != nil {
+		h.parent = nil
+		p.conn.Close()
+	}
+	h.refresh()
+}
+func (h *macHost) waitChild(ctx context.Context) error {
+	if h.childDone == nil {
+		return nil
+	}
+	select {
+	case <-h.childDone:
+		h.childDone = nil
+		h.childPID = 0
+		return nil
+	case <-ctx.Done():
+		return errors.New("尚未确认本次运行已结束")
+	}
+}
+
+func (h *macHost) startSession(ctx context.Context) error {
+	if h.client != nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	if err := h.waitChild(ctx); err != nil {
+		return err
+	}
+	if h.helper == "" {
+		return errors.New("请检查安装")
+	}
+	cmd := exec.Command(h.helper, "serve-local", "-mode", "session", "-state-dir", h.dir)
+	if err := cmd.Start(); err != nil {
+		return errors.New("无法开始本次运行，请检查安装")
+	}
+	done := make(chan struct{})
+	h.childDone = done
+	h.childPID = cmd.Process.Pid
+	go func() { _ = cmd.Wait(); close(done) }()
+	for {
+		select {
+		case <-ctx.Done():
+			return agent.ErrCoreNotReady
+		case <-done:
+			return agent.ErrCoreLocked
+		case <-time.After(60 * time.Millisecond):
+			// Identify our child before claiming its dedicated lifetime connection.
+			if err := h.attach(ctx, h.childPID); err != nil {
+				if errors.Is(err, agent.ErrCoreNotReady) {
+					continue
+				}
+				return err
+			}
+			p, err := dialIPC(ctx, agent.DefaultSocketPath(h.dir), true, nil)
+			if err != nil || p.hello.PID != h.childPID {
+				if p != nil {
+					p.conn.Close()
+				}
+				h.detach()
+				return errIncompatible
+			}
+			h.parent = p
+			return nil
+		}
+	}
+}
+
+func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any, error) {
+	if err := h.WaitReady(ctx); err != nil {
+		return nil, err
+	}
+	h.op.Lock()
+	defer h.op.Unlock()
+	if h.closed {
+		return nil, agent.ErrCoreNotReady
+	}
+	s := h.Snapshot()
+	if m == "get_snapshot" {
+		if h.client != nil {
+			return h.client.Call(ctx, m, raw)
+		}
+		return s, nil
+	}
+	if m == "export_diagnostics" && h.client == nil {
+		return map[string]any{"background": h.background(), "lifecycle": s.View.Lifecycle}, nil
+	}
+	if s.View.Lifecycle.ReadOnly && m != "export_diagnostics" {
+		return nil, errors.New(s.View.Lifecycle.ReadOnlyText)
+	}
+	if m == "set_hosting_intent" {
+		var p struct{ Intent string }
+		if json.Unmarshal(raw, &p) != nil || p.Intent != "session" && p.Intent != "stopped" {
+			return nil, errors.New("请在设置中更改后台托管")
+		}
+		if p.Intent == "stopped" {
+			m = "stop_hosting"
+		}
+		if p.Intent == "session" && h.service.status() == "enabled" {
+			return nil, errors.New("请先关闭系统后台")
+		}
+	}
+	if h.client == nil {
+		if m == "check_update" {
+			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, h.helper, "check-update", "-state-dir", h.dir)
+			cmd.Stdin = bytes.NewReader(raw)
+			data, err := cmd.Output()
+			var result agent.UpdateCheckResult
+			if err != nil || json.Unmarshal(data, &result) != nil {
+				return nil, errors.New("检查更新失败，请稍后重试")
+			}
+			return result, nil
+		}
+		if h.service.status() == "enabled" || m == "disconnect" {
+			return nil, agent.ErrCoreNotReady
+		}
+		if h.service.status() == "requiresApproval" && m != "set_hosting_intent" && m != "retry_pending_return" && m != "resolve_conflict" && m != "stop_hosting" {
+			return nil, errors.New("请在系统设置中允许后台运行")
+		}
+		if err := h.startSession(ctx); err != nil {
+			return nil, err
+		}
+	}
+	if cloudChoice(m, raw) && h.client.hello.HostMode == "session" && h.Snapshot().Lifecycle.Intent != "session" {
+		if _, err := h.client.Call(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"session"}`)); err != nil {
+			return nil, err
+		}
+	}
+	if m == "apply_update" {
+		return h.applyUpdate(ctx)
+	}
+	if m == "logout" || m == "reset_identity" {
+		if _, err := h.stopHosting(ctx); err != nil {
+			return nil, err
+		}
+		if h.Snapshot().Lifecycle.PendingReturn != nil {
+			return nil, errors.New("请先完成归还")
+		}
+		res, err := h.client.Call(ctx, m, raw)
+		if err != nil {
+			return nil, err
+		}
+		return res, h.unregister(ctx)
+	}
+	if m == "stop_hosting" && h.client.hello.HostMode == "background" {
+		r, err := h.stopHosting(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return r, h.unregister(ctx)
+	}
+	return h.client.Call(ctx, m, raw)
+}
+
+func (h *macHost) setBackground(ctx context.Context, on bool) (backgroundState, error) {
+	if err := h.WaitReady(ctx); err != nil {
+		return h.background(), err
+	}
+	h.op.Lock()
+	defer h.op.Unlock()
+	if h.closed {
+		return h.background(), agent.ErrCoreNotReady
+	}
+	h.refresh()
+	bg := h.background()
+	l := h.Snapshot().View.Lifecycle
+	if l.ReadOnly {
+		return bg, errors.New(l.ReadOnlyText)
+	}
+	if !bg.Supported {
+		return bg, errUnsupported
+	}
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	var err error
+	if on {
+		if !l.CanEnableHosting {
+			return bg, errors.New("请先完成归还或处理本机冲突")
+		}
+		err = h.enable(ctx)
+	} else {
+		err = h.disable(ctx)
+	}
+	h.refresh()
+	return h.background(), err
+}
+func (h *macHost) enable(ctx context.Context) error {
+	status := h.service.status()
+	if status == "notFound" {
+		return errors.New("请检查安装")
+	}
+	if status == "requiresApproval" {
+		return nil
+	}
+	if status == "enabled" && h.client != nil && h.client.hello.HostMode == "background" && h.Snapshot().Lifecycle.Intent == "stopped" {
+		_, err := h.client.Call(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"auto"}`))
+		return err
+	}
+	if status != "enabled" {
+		if err := h.startSession(ctx); err != nil {
+			return err
+		}
+		if h.parent == nil {
+			return agent.ErrCoreLocked
+		}
+		if _, err := h.client.Call(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"auto"}`)); err != nil {
+			return err
+		}
+		h.detach()
+		if err := h.waitChild(ctx); err != nil {
+			return err
+		}
+		release, err := agent.AcquireStateLock(h.dir)
+		if err != nil {
+			return agent.ErrCoreLocked
+		}
+		release()
+		if err = h.service.register(); err != nil {
+			return err
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for h.client == nil && h.service.status() == "enabled" {
+		if err := h.attach(ctx, 0); err == nil {
+			break
+		} else if !errors.Is(err, agent.ErrCoreNotReady) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return nil
+}
+func (h *macHost) disable(ctx context.Context) error {
+	if h.client == nil {
+		if h.service.status() == "enabled" {
+			return errors.New("无法连接后台，请先在系统设置中关闭后台运行")
+		}
+		if err := h.startSession(ctx); err != nil {
+			return err
+		}
+	}
+	if _, err := h.stopHosting(ctx); err != nil {
+		return err
+	}
+	return h.unregister(ctx)
+}
+func (h *macHost) stopHosting(ctx context.Context) (agent.StopResult, error) {
+	if h.stopID == "" {
+		h.stopID = rand.Text()
+	}
+	params, _ := json.Marshal(map[string]string{"opId": h.stopID})
+	result, err := h.client.Call(ctx, "stop_hosting", params)
+	if err != nil {
+		s := h.Snapshot()
+		s.Lifecycle.StopProgress = "unconfirmed"
+		s.View = agent.BuildSnapshotView(s, time.Now())
+		h.publish(pushEvent{"snapshot", s})
+		return agent.StopResult{}, err
+	}
+	r, ok := result.(agent.StopResult)
+	if !ok || r.OpID != h.stopID || !r.LocalCleaned || r.Snapshot.Lifecycle.Intent != "stopped" {
+		return r, errors.New("尚未确认停止，请先处理本机冲突")
+	}
+	h.stopID = ""
+	return r, nil
+}
+func (h *macHost) unregister(ctx context.Context) error {
+	status := h.service.status()
+	if status == "enabled" || status == "requiresApproval" {
+		if err := h.service.unregister(); err != nil {
+			return err
+		}
+		if h.service.status() != "notRegistered" {
+			return errors.New("后台停用尚未确认，请检查系统设置")
+		}
+	}
+	h.detach()
+	return h.waitChild(ctx)
+}

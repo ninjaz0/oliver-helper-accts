@@ -57,6 +57,8 @@ iconutil -c icns "$TMP_DIR/build/darwin/AppIcon.iconset" -o "$TMP_DIR/AppIcon.ic
 
 echo "==> [2/5] Building OliverACCTS v$APP_VERSION ($APP_BUILD) for arm64 + amd64"
 for arch in arm64 amd64; do
+  (cd "$ROOT_DIR" && GOOS=darwin GOARCH="$arch" "$GO_BIN" build -trimpath -buildvcs=false \
+    -ldflags "-s -w -X github.com/ninjaz0/oliver-helper-accts/internal/agent.Build=$APP_BUILD" -o "$TMP_DIR/accts-agent-$arch" ./cmd/accts-agent)
   (cd "$DESKTOP_DIR" && GOOS=darwin GOARCH="$arch" "$GO_BIN" build -trimpath -buildvcs=false \
     -tags production -ldflags "$LDFLAGS" -o "$TMP_DIR/OliverACCTS-$arch" .)
 done
@@ -67,6 +69,14 @@ lipo "$TMP_DIR/OliverACCTS" -verify_arch x86_64
 echo "==> [3/5] Assembling $APP_BUNDLE"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
+mkdir -p "$APP_BUNDLE/Contents/Helpers" "$APP_BUNDLE/Contents/Library/LaunchAgents"
+HELPER="$APP_BUNDLE/Contents/Helpers/accts-agent"
+lipo -create -output "$HELPER" "$TMP_DIR/accts-agent-arm64" "$TMP_DIR/accts-agent-amd64"
+lipo "$HELPER" -verify_arch arm64
+lipo "$HELPER" -verify_arch x86_64
+PLIST=com.oliver.accts.agent.plist
+plutil -lint "$DESKTOP_DIR/build/darwin/$PLIST"
+cp "$DESKTOP_DIR/build/darwin/$PLIST" "$APP_BUNDLE/Contents/Library/LaunchAgents/"
 cp "$DESKTOP_DIR/build/darwin/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$APP_BUNDLE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_BUILD" "$APP_BUNDLE/Contents/Info.plist"
@@ -77,10 +87,10 @@ chmod +x "$APP_BUNDLE/Contents/MacOS/OliverACCTS"
 
 echo "==> [4/5] Codesigning ($SIGN_ID)"
 if [[ "$SIGN_ID" == "-" ]]; then
-  codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/OliverACCTS"
+  codesign --force --sign - --identifier com.oliver.accts.agent "$HELPER"
   codesign --force --sign - "$APP_BUNDLE"
 else
-  codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP_BUNDLE/Contents/MacOS/OliverACCTS"
+  codesign --force --options runtime --timestamp --sign "$SIGN_ID" --identifier com.oliver.accts.agent "$HELPER"
   codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP_BUNDLE"
 fi
 codesign --verify --deep --strict "$APP_BUNDLE"

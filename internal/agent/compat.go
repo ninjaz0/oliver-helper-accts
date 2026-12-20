@@ -1,0 +1,123 @@
+package agent
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime/debug"
+	"slices"
+)
+
+// Build is injected into release helpers by the bundle builder.
+var Build string
+
+type Hello struct {
+	ProtocolVersion  int      `json:"protocolVersion"`
+	SchemaVersion    int      `json:"schemaVersion"`
+	Build            string   `json:"build"`
+	HostMode         string   `json:"hostMode"`
+	SupportedMethods []string `json:"supportedMethods"`
+	Compatible       bool     `json:"compatible"`
+	PID              int      `json:"pid"`
+}
+
+func handshake(mode string, protocol, schema int) Hello {
+	b := Build
+	if b == "" {
+		if info, ok := debug.ReadBuildInfo(); ok {
+			b = info.Main.Version
+		}
+	}
+	if b == "" {
+		b = "dev"
+	}
+	return Hello{2, SnapshotSchemaVersion, b, mode, slices.Clone(CoreMethods), protocol == 2 && (schema == 0 || schema == SnapshotSchemaVersion), os.Getpid()}
+}
+
+// DefaultSocketPath follows HelperSupervisor.defaultSocketPath (UTF-8 byte lengths).
+func DefaultSocketPath(dir string) string {
+	p := filepath.Join(dir, "agent.sock")
+	if len(p) < 96 {
+		return p
+	}
+	hash := sha256.Sum256([]byte(dir))
+	return filepath.Join(os.TempDir(), fmt.Sprintf("oliver-accts-%d-%x.sock", os.Getuid(), hash[:6]))
+}
+
+// CheckCompat deliberately avoids NewCore, locks, recovery, and all network I/O.
+// It accepts legacy markers but never interprets ownership as permission to write.
+func CheckCompat(dir string, homes []string, protocol, schema int) (Hello, error) {
+	h := handshake("check", protocol, schema)
+	fail := func() (Hello, error) { h.Compatible = false; return h, errors.New(badState) }
+	if !h.Compatible {
+		return fail()
+	}
+	l, err := loadLifecycle(dir)
+	if err != nil {
+		return fail()
+	}
+	var cfg UIConfig
+	raw, err := readOptionalFile(filepath.Join(dir, "ui-config.json"))
+	if err != nil || raw != nil && (bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &cfg) != nil) {
+		return fail()
+	}
+	if len(homes) == 0 {
+		homes = cfg.CodexHomes
+	}
+	homes = DiscoverCodexHomes(homes)
+	for home := range l.Baselines {
+		homes = append(homes, home)
+	}
+	if l.Op != nil {
+		for home := range l.Op.Homes {
+			homes = append(homes, home)
+		}
+	}
+	d := Daemon{StateDir: dir}
+	if len(homes) == 0 || d.loadLocalState() != nil {
+		return fail()
+	}
+	if raw, err := readOptionalFile(d.offlineParkPath()); err != nil || raw != nil && d.offlinePark == nil {
+		return fail()
+	}
+	st := d.state
+	if st.GrantID != "" && (st.AccountID == "" || st.Mode != "lease" && st.Mode != "share") {
+		return fail()
+	}
+	if p := l.PendingReturn; p != nil && (p.DeviceID != "" && p.DeviceID != cfg.DeviceID || st.GrantID != "" && (p.GrantID != st.GrantID || p.AccountID != st.AccountID)) {
+		return fail()
+	}
+	if stash, err := NewPersonalStash(dir).loadLocked(); err != nil || stash.Version != personalStashVersion {
+		return fail()
+	}
+	for _, home := range homes {
+		m, err := ReadMarker(home)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || m.ManagedBy != managedBy || m.Version < 0 || m.Version > 1 || m.Phase != "" && m.Phase != phasePreparing && m.Phase != phaseManaged && m.Phase != phaseRestoring {
+			return fail()
+		}
+		if _, _, err := readHome(home); err != nil {
+			return fail()
+		}
+	}
+	return h, nil
+}
+
+// InspectLocal supplies the disconnected UI without starting a writer or watcher.
+func InspectLocal(dir, identity string, homes []string) LocalSnapshot {
+	c := loadCore(dir, identity, homes)
+	c.HostMode = "none"
+	l, err := loadLifecycle(dir)
+	c.life = l
+	if err != nil || c.daemon.loadErr != nil {
+		c.invalidate()
+	}
+	return c.Snapshot()
+}
+func (c *Core) HasSessionParent() bool { return c.parent.Load() }

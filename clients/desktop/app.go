@@ -30,10 +30,7 @@ const (
 	popoverWidth         = 336
 	popoverInitialHeight = 380
 
-	// prepareShutdownTimeout bounds prepare_shutdown on quit (P3: 6 s, as in Swift).
-	prepareShutdownTimeout = 6 * time.Second
-	// coreStopTimeout bounds waiting for Core.Run to release the state lock.
-	coreStopTimeout = 8 * time.Second
+	coreStopTimeout = 5 * time.Second
 	// firstFrameFallback shows a window even if the page never reports ui_ready (§7.2).
 	firstFrameFallback = 500 * time.Millisecond
 	// trayClickAfterBlur: a tray click that arrives right after the popover hid itself
@@ -56,10 +53,10 @@ type shellWindow struct {
 }
 
 // Shell is the Wails desktop shell: tray, windows, appearance, notifications and the
-// lifecycle of the in-process agent.Core.
+// connection to the platform host.
 type Shell struct {
 	app       *application.App
-	core      *agent.Core
+	core      desktopCore
 	bridge    *Bridge
 	updates   *updateController
 	runtime   runtimeInfo
@@ -90,7 +87,7 @@ type Shell struct {
 	lastReveal   time.Time
 
 	quitting     atomic.Bool
-	skipPrepare  atomic.Bool
+	pendingQuit  string // protected by mu
 	shutdownOnce sync.Once
 	stopWatch    chan struct{}
 }
@@ -102,7 +99,7 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "无法定位配置目录:", err)
 		return 1
 	}
-	core, err := agent.NewCore(filepath.Join(cfgDir, "oliver-accts"), "", nil)
+	core, err := newDesktopCore(filepath.Join(cfgDir, "oliver-accts"), rt)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "初始化失败:", err)
 		return 1
@@ -123,10 +120,15 @@ func run() int {
 	s.coreCtx, s.coreCancel = context.WithCancel(context.Background())
 	s.updates = newUpdateController(core, rt, func(st updateState) {
 		s.queue.push(pushEvent{Event: "update_state", Data: st})
-	}, s.quitForUpdate)
+	}, s.quit)
 	s.bridge = newBridge(core, s, s.updates, rt)
 
+	bindings := map[string]func(application.Window){}
+	if platformName == "mac" {
+		bindings["Cmd+Q"] = func(application.Window) { go s.requestQuit() }
+	}
 	s.app = application.New(application.Options{
+		KeyBindings: bindings,
 		Name:        appName,
 		Description: "Oliver ACCTS 桌面端",
 		Icon:        brand.PNG(brand.TileIcon(256)),
@@ -151,8 +153,12 @@ func run() int {
 		Windows: application.WindowsOptions{
 			DisableQuitOnLastWindowClosed: true,
 		},
-		// Every quit path (tray menu, ⌘Q, logout, signals) funnels through here.
+
 		ShouldQuit: func() bool {
+			if !s.quitting.Load() && userQuitEvent() {
+				go s.requestQuit()
+				return false
+			}
 			s.shutdownCore()
 			return true
 		},
@@ -202,13 +208,14 @@ func wailsNotifyBackend() notifyBackend {
 	}
 }
 
-// runCore runs agent.Core until shutdown and reports readiness or lock failures.
+// runCore owns the platform host until shutdown and reports readiness or lock failures.
 func (s *Shell) runCore() {
 	go func() {
 		err := s.core.WaitReady(s.coreCtx)
 		switch {
 		case err == nil:
 			close(s.coreReady)
+			s.queue.push(pushEvent{Event: "background_state", Data: s.core.background()})
 			s.queue.push(pushEvent{Event: "snapshot", Data: s.core.Snapshot()})
 		case errors.Is(err, agent.ErrCoreLocked):
 			s.setCoreError(agent.ErrCoreLocked.Error())
@@ -296,7 +303,7 @@ func (s *Shell) newTray(tone string) *application.SystemTray {
 		menu.Add("打开主面板").OnClick(func(*application.Context) { go s.openPopover() })
 		menu.Add("设置…").OnClick(func(*application.Context) { go s.openWindow(windowSettings, "", "") })
 		menu.AddSeparator()
-		menu.Add("退出").OnClick(func(*application.Context) { s.quit() })
+		menu.Add("退出").OnClick(func(*application.Context) { go s.requestQuit() })
 		tray.SetMenu(menu)
 		tray.OnRightClick(func() { tray.OpenMenu() })
 	} else {
@@ -643,11 +650,23 @@ func (s *Shell) setPopoverHeight(h int) {
 
 // ---------- shellHost (bridge) ----------
 
+// Wails attaches the calling native window to binding contexts. Never trust
+// window names or process and bundle paths supplied by the page.
+func (s *Shell) trustedWindow(ctx context.Context) bool {
+	w, ok := ctx.Value(application.WindowKey).(*application.WebviewWindow)
+	if !ok || w == nil || s.quitting.Load() {
+		return false
+	}
+	sw := s.window(w.Name())
+	return sw != nil && sw.w == w && w.IsVisible()
+}
+
 func (s *Shell) desktopState() desktopState {
 	enabled, _ := s.autostart.enabled()
 	bds := backdrops()
 	return desktopState{
 		Runtime:                s.runtime,
+		Background:             s.core.background(),
 		LaunchAtLogin:          enabled,
 		LaunchAtLoginSupported: s.autostart.supported(),
 		Theme:                  s.currentTheme(),
@@ -680,6 +699,7 @@ func (s *Shell) uiReady(window string, width, height int) {
 	if pending {
 		s.reveal(window)
 	}
+	s.emitQuit(window)
 }
 
 // correctClientSize makes the WebView client area exactly the designed size. Windows
@@ -873,31 +893,41 @@ func (s *Shell) quit() {
 	}()
 }
 
-// quitForUpdate exits after a successful apply_update: the Core already ran
-// prepare_shutdown and launched the swapper, which waits for this process to exit.
-func (s *Shell) quitForUpdate() {
-	s.skipPrepare.Store(true)
-	s.quit()
+func (s *Shell) setBackground(ctx context.Context, on bool) (backgroundState, error) {
+	return s.core.setBackground(ctx, on)
+}
+func (s *Shell) openLoginItems() error { return s.core.openLoginItems() }
+func (s *Shell) requestQuit() {
+	target := windowPopover
+	if sw := s.window(windowSettings); sw != nil && sw.w.IsVisible() && sw.w.IsFocused() {
+		target = windowSettings
+	}
+	s.mu.Lock()
+	s.pendingQuit = target
+	s.mu.Unlock()
+	if target == windowPopover {
+		s.openPopover()
+	}
+	s.emitQuit(target)
+}
+func (s *Shell) emitQuit(target string) {
+	s.mu.Lock()
+	sw := s.windows[target]
+	ready := sw != nil && sw.ready && s.pendingQuit == target
+	if ready {
+		s.pendingQuit = ""
+	}
+	s.mu.Unlock()
+	if ready {
+		s.queue.push(pushEvent{Event: "quit_requested", Data: map[string]string{"window": target}})
+	}
 }
 
-// shutdownCore: prepare_shutdown (bounded, skipped after an update hand-off) →
-// cancel Core.Run → wait for it to release the state lock (bounded).
+// Cancellation disconnects the UI. Only an embedded host or the dedicated
+// parent of a session owns shutdown of the writer.
 func (s *Shell) shutdownCore() {
 	s.shutdownOnce.Do(func() {
 		s.quitting.Store(true)
-		if !s.skipPrepare.Load() && s.core.Ready() {
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				ctx, cancel := context.WithTimeout(context.Background(), prepareShutdownTimeout)
-				defer cancel()
-				_, _ = s.core.Call(ctx, "prepare_shutdown", nil)
-			}()
-			select {
-			case <-done:
-			case <-time.After(prepareShutdownTimeout):
-			}
-		}
 		s.coreCancel()
 		select {
 		case <-s.coreDone:

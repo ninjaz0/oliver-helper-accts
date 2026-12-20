@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
 )
@@ -82,10 +83,12 @@ type fakeHost struct {
 	dir       string
 	launch    bool
 	quits     int
+	untrusted bool
+	bg        backgroundState
 }
 
 func (h *fakeHost) desktopState() desktopState {
-	return desktopState{Platform: "mac", Theme: "system", Backdrops: map[string]string{}}
+	return desktopState{Background: h.bg, Platform: "mac", Theme: "system", Backdrops: map[string]string{}}
 }
 func (h *fakeHost) uiReady(window string, _, _ int) {
 	h.mu.Lock()
@@ -138,7 +141,13 @@ func (h *fakeHost) applyTheme(theme string) {
 	h.themes = append(h.themes, theme)
 	h.mu.Unlock()
 }
-func (h *fakeHost) quit() { h.quits++ }
+func (h *fakeHost) setBackground(ctx context.Context, on bool) (backgroundState, error) {
+	h.bg.Enabled = on
+	return h.bg, nil
+}
+func (h *fakeHost) openLoginItems() error              { return nil }
+func (h *fakeHost) trustedWindow(context.Context) bool { return !h.untrusted }
+func (h *fakeHost) quit()                              { h.quits++ }
 
 var testRuntime = runtimeInfo{AppPath: "/Applications/OliverACCTS.app", Version: "0.2.0", Build: 200, PID: 4242, Platform: "mac"}
 
@@ -195,6 +204,12 @@ func TestBridgeRejectsUnknownMethods(t *testing.T) {
 
 func TestBridgeForwardsEveryCoreMethod(t *testing.T) {
 	for _, m := range agent.CoreMethods {
+		if m == "hello" || m == "prepare_shutdown" {
+			if isBridgeMethod(m) {
+				t.Errorf("internal method %s exposed", m)
+			}
+			continue
+		}
 		if !isBridgeMethod(m) {
 			t.Errorf("Core method %q not callable through the bridge", m)
 		}
@@ -209,7 +224,7 @@ func TestBridgeForwardsEveryCoreMethod(t *testing.T) {
 	}
 	b, core, _ := newTestBridge(t)
 	for _, m := range agent.CoreMethods {
-		if m == "check_update" || m == "apply_update" {
+		if m == "hello" || m == "prepare_shutdown" || m == "check_update" || m == "apply_update" {
 			continue // covered by TestBridgeUpdateParams
 		}
 		if _, err := bcall(t, b, m, `{"id":"x","n":1}`); err != nil {
@@ -270,13 +285,13 @@ func TestBridgeUpdateParams(t *testing.T) {
 		t.Errorf("state after check = %+v", st)
 	}
 
-	// Caller-provided values win.
+	// Runtime identity cannot be changed from the webview.
 	if _, err := bcall(t, b, "check_update", `{"appPath":"/tmp/Other.app","currentBuild":7}`); err != nil {
 		t.Fatal(err)
 	}
 	_ = json.Unmarshal(core.last().params, &got)
-	if got["appPath"] != "/tmp/Other.app" || got["currentBuild"] != 7.0 || got["currentVersion"] != "0.2.0" {
-		t.Errorf("explicit params overridden: %v", got)
+	if got["appPath"] != testRuntime.AppPath || got["currentBuild"] != 200.0 || got["currentVersion"] != "0.2.0" {
+		t.Errorf("runtime params overridden: %v", got)
 	}
 
 	core.results["apply_update"] = map[string]any{"ok": true, "relaunching": true, "version": "0.2.1"}
@@ -477,5 +492,103 @@ func TestBridgeMiscShellMethods(t *testing.T) {
 	}
 	if _, err := bcall(t, b, "quit_app", ""); err != nil || host.quits != 1 {
 		t.Errorf("quit_app: %v quits=%d", err, host.quits)
+	}
+}
+
+func TestBridgeLifecycle(t *testing.T) {
+	b, core, h := newTestBridge(t)
+	for _, m := range []string{"get_background_state", "set_background_hosting", "open_login_items_settings", "get_quit_options", "quit_app"} {
+		if !shellMethods[m] || !isBridgeMethod(m) {
+			t.Fatalf("missing %s", m)
+		}
+	}
+	for _, p := range []string{"{}", `{"enabled":"true"}`, `{"enabled":null}`} {
+		if _, err := bcall(t, b, "set_background_hosting", p); err == nil {
+			t.Fatalf("accepted %s", p)
+		}
+	}
+	if _, err := bcall(t, b, "set_background_hosting", `{"enabled":true}`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bcall(t, b, "open_login_items_settings", ""); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := bcall(t, b, "get_background_state", ""); err != nil || !v.(backgroundState).Enabled {
+		t.Fatal(v, err)
+	}
+	if _, err := bcall(t, b, "quit_app", `{"choice":"quit"}`); err == nil {
+		t.Fatal("stale choice")
+	}
+	if _, err := bcall(t, b, "quit_app", `{"choice":"ui_only"}`); err != nil || h.quits != 1 || len(core.methods()) != 0 {
+		t.Fatal("UI quit mutated core", err, core.methods())
+	}
+}
+
+func TestQuitMatrix(t *testing.T) {
+	for _, tc := range []struct{ kind, state, mode, want string }{
+		{"none", "idle", "", ""},
+		{"service", "idle", "", "stop_and_quit,ui_only"},
+		{"service", "hosting", "lease", "stop_and_quit,ui_only"},
+		{"service", "incompatible", "", "ui_only"},
+		{"session", "idle", "", ""},
+		{"session", "hosting", "share", "quit"},
+		{"session", "hosting", "lease", "return_first,quit"},
+		{"embedded", "stopped", "", ""},
+		{"embedded", "hosting", "share", "quit"},
+		{"embedded", "hosting", "lease", "return_first,quit"},
+		{"embedded", "pending_return", "", "return_first,quit"},
+	} {
+		s := agent.LocalSnapshot{Grant: agent.GrantSnapshot{Mode: tc.mode, GrantID: "g"}, Lifecycle: agent.LifecycleSnapshot{Phase: tc.state}}
+		if tc.state == "pending_return" {
+			s.Lifecycle.PendingReturn = &agent.PendingReturn{}
+		}
+		s.View = agent.BuildSnapshotView(s, time.Time{})
+		q := quitChoices(backgroundState{Kind: tc.kind, Connected: true}, s)
+		var opts []string
+		for i, o := range q.Options {
+			if o.Default != (i == len(q.Options)-1) {
+				t.Errorf("default: %+v", q)
+			}
+			opts = append(opts, o.Choice)
+		}
+		if q.Confirm != (tc.want != "") || strings.Join(opts, ",") != tc.want {
+			t.Errorf("%+v got %+v", tc, q)
+		}
+	}
+}
+
+func TestBridgeRejectsUntrustedLifecycleCalls(t *testing.T) {
+	b, core, h := newTestBridge(t)
+	h.untrusted = true
+	for _, m := range []string{"set_background_hosting", "stop_hosting", "set_hosting_intent", "apply_update", "apply_update_now", "quit_app"} {
+		if _, err := bcall(t, b, m, `{"enabled":true}`); err == nil {
+			t.Fatal(m)
+		}
+	}
+	if len(core.methods()) != 0 || h.bg.Enabled || h.quits > 0 {
+		t.Fatal("side effects from untrusted caller")
+	}
+}
+
+type readOnlyPeer struct{ *fakeCore }
+
+func (readOnlyPeer) Snapshot() agent.LocalSnapshot {
+	s := agent.LocalSnapshot{Lifecycle: agent.LifecycleSnapshot{Phase: "incompatible"}}
+	s.View = agent.BuildSnapshotView(s, time.Time{})
+	return s
+}
+func TestReadOnlyBlocksAgentWritesAndUpdates(t *testing.T) {
+	b, c, h := newTestBridge(t)
+	b.core = readOnlyPeer{c}
+	for _, method := range []string{"stop_hosting", "set_background_hosting", "set_hosting_intent", "check_update", "apply_update", "check_update_now", "apply_update_now", "resolve_conflict", "switch_account", "update_preferences"} {
+		if _, err := bcall(t, b, method, `{"enabled":true}`); err == nil {
+			t.Fatalf("accepted %s", method)
+		}
+	}
+	if _, err := bcall(t, b, "set_appearance", `{"mode":"light"}`); err != nil || len(h.themes) != 1 {
+		t.Fatal(err)
+	}
+	if len(c.methods()) > 0 || h.bg.Enabled {
+		t.Fatal("read-only calls reached the writer", c.methods())
 	}
 }

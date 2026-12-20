@@ -9,8 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"runtime/debug"
-	"slices"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
@@ -18,6 +16,7 @@ import (
 )
 
 type helloParams struct {
+	SchemaVersion   int             `json:"schemaVersion"`
 	ProtocolVersion int             `json:"protocolVersion"`
 	ClientType      string          `json:"clientType"`
 	ClientBuild     json.RawMessage `json:"clientBuild"`
@@ -29,17 +28,18 @@ func (c *Core) hello(raw json.RawMessage) (any, error) {
 	if json.Unmarshal(raw, &p) != nil {
 		return nil, errors.New("握手参数无效")
 	}
-	build := "dev"
-	if info, ok := debug.ReadBuildInfo(); ok {
-		build = info.Main.Version
-	}
-	return map[string]any{"protocolVersion": 2, "schemaVersion": SnapshotSchemaVersion, "build": build, "hostMode": c.HostMode, "supportedMethods": slices.Clone(CoreMethods), "compatible": p.ProtocolVersion == 2}, nil
+	return handshake(c.HostMode, p.ProtocolVersion, p.SchemaVersion), nil
 }
 func (c *Core) permitted() bool {
 	return (c.HostMode != "session" || c.parent.Load()) && !c.invalidLife && len(c.life.Conflicts) == 0 && c.life.PendingReturn == nil && c.life.Op == nil &&
 		(c.life.Intent == "auto" || c.life.Intent == "session" && (c.HostMode == "embedded" || c.HostMode == "session" && c.parent.Load()))
 }
 func (c *Core) canResume(cfg UIConfig) bool {
+	// A parent belongs to this process only. A session on disk from a
+	// previous UI is never enough to resume on a new login.
+	if c.HostMode == "session" || c.life.Intent == "session" {
+		return false
+	}
 	t := c.life.TargetGrant
 	return c.permitted() && t != nil && t.ServerURL == cfg.ServerURL && t.TenantID != "" && (cfg.TenantID == "" || cfg.TenantID == t.TenantID) && t.DeviceID != "" && t.DeviceID == cfg.DeviceID && t.GrantID != "" && (t.Mode == "share" || t.Mode == "lease")
 }
@@ -113,9 +113,19 @@ func (c *Core) lifecycleCall(ctx context.Context, method string, raw json.RawMes
 			return c.stopHosting(ctx, p.OpID, "stop", false)
 		}
 		c.lifeMu.Lock()
+		if c.life.PendingReturn != nil || len(c.life.Conflicts) > 0 || c.life.Op != nil {
+			c.lifeMu.Unlock()
+			return nil, errors.New("请先完成归还或处理本机冲突")
+		}
+		c.life.LastStopID = ""
+		c.life.Receipt = ""
 		c.life.Epoch++
+		// A live session may be promoted without losing its verified target.
+		promote := c.HostMode == "session" && c.parent.Load() && c.life.Intent == "session" && p.Intent == "auto" && c.confirm != nil
 		c.life.Intent = p.Intent
-		c.life.TargetGrant = nil
+		if !promote {
+			c.life.TargetGrant = nil
+		}
 		err := c.saveLife()
 		c.lifeMu.Unlock()
 		if err != nil {
@@ -239,6 +249,15 @@ func (c *Core) stopHosting(ctx context.Context, id, reason string, retry bool) (
 	}
 	epoch := l.Epoch
 	c.lifeMu.Unlock()
+	if reason == "stop" {
+		c.stopping.Store(true)
+		c.emit("snapshot", c.Snapshot())
+		defer func() {
+			if c.stopping.Swap(false) {
+				c.emit("snapshot", c.Snapshot())
+			}
+		}()
+	}
 	c.stopDaemonLocked()
 	c.Desktop.CancelPending()
 	c.mu.Lock()
@@ -323,6 +342,7 @@ func (c *Core) stopHosting(ctx context.Context, id, reason string, retry bool) (
 	return c.stopResult(), nil
 }
 func (c *Core) stopResult() StopResult {
+	c.stopping.Store(false)
 	s := c.Snapshot()
 	c.lifeMu.Lock()
 	r := StopResult{c.life.LastStopID, len(c.life.Conflicts) == 0 && c.life.Op == nil, c.life.Receipt == "returned", s.Lifecycle.PendingReturn, c.life.Receipt, s}

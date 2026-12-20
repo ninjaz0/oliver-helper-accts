@@ -1,0 +1,305 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
+	"net"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+type fakeService struct {
+	state                    string
+	registrations, removals  int
+	onRegister, onUnregister func()
+}
+
+func (f *fakeService) status() string  { return f.state }
+func (f *fakeService) settings() error { return nil }
+func (f *fakeService) register() error {
+	f.registrations++
+	f.state = "enabled"
+	if f.onRegister != nil {
+		f.onRegister()
+	}
+	return nil
+}
+func (f *fakeService) unregister() error {
+	f.removals++
+	if f.onUnregister != nil {
+		f.onUnregister()
+	}
+	f.state = "notRegistered"
+	return nil
+}
+func testHost(dir string, f serviceManager) *macHost {
+	h := &macHost{dir: dir, service: f, ready: make(chan struct{})}
+	close(h.ready)
+	h.refresh()
+	return h
+}
+func localServer(t *testing.T, dir, mode string) (*agent.LocalIPCServer, context.CancelFunc, chan struct{}) {
+	t.Helper()
+	srv, err := agent.NewLocalIPCServer(dir, "", "", []string{filepath.Join(dir, "home")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.HostMode = mode
+	srv.DesktopRunning = func() bool { return false }
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := srv.Serve(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("server did not exit")
+		}
+	})
+	wait, stop := context.WithTimeout(ctx, 4*time.Second)
+	defer stop()
+	if err := srv.WaitReady(wait); err != nil {
+		t.Fatal(err)
+	}
+	return srv, cancel, done
+}
+func TestMacServiceTransitionAndTwoViewers(t *testing.T) {
+	dir := t.TempDir()
+	ctx := t.Context()
+	f := &fakeService{state: "notRegistered"}
+	h := testHost(dir, f)
+	_, _, done := localServer(t, dir, "session")
+	h.childDone = done
+	if err := h.attach(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	h.parent, err = dialIPC(ctx, agent.DefaultSocketPath(dir), true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var srv *agent.LocalIPCServer
+	var stop context.CancelFunc
+	f.onRegister = func() {
+		select {
+		case <-done:
+		default:
+			t.Fatal("registered before session exited")
+		}
+		if h.background().Connected || h.background().StatusText == "后台已运行" {
+			t.Fatal("premature ready")
+		}
+		srv, stop, _ = localServer(t, dir, "background")
+	}
+	bg, err := h.setBackground(ctx, true)
+	if err != nil || !bg.Connected || bg.Kind != "service" || bg.StatusText != "后台已运行" || f.registrations != 1 {
+		t.Fatalf("%+v %v", bg, err)
+	}
+	second := testHost(dir, f)
+	if err := second.attach(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	h.detach()
+	if release, err := agent.AcquireStateLock(dir); err == nil {
+		release()
+		t.Fatal("UI quit released service lock")
+	}
+	if _, err := second.Call(ctx, "update_preferences", json.RawMessage(`{"theme":"dark"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if srv.Snapshot().Config.Theme != "dark" {
+		t.Fatal("second viewer lost connection")
+	}
+	second.client.conn.Close()
+	<-second.client.done
+	second.reconnect(ctx)
+	if !second.background().Connected {
+		t.Fatal("failed reconnect")
+	}
+	f.state = "requiresApproval"
+	for range 3 {
+		second.reconnect(ctx)
+	}
+	if f.registrations != 1 || !second.background().NeedsApprovalAction {
+		t.Fatal("silently re-registered")
+	}
+	f.state = "enabled"
+	f.onUnregister = func() {
+		snap := srv.Snapshot()
+		if snap.Lifecycle.Intent != "stopped" || snap.View.Lifecycle.StopProgress != "done" {
+			t.Fatal("early unregister")
+		}
+		stop()
+	}
+	if _, err := second.setBackground(ctx, false); err != nil || f.removals != 1 {
+		t.Fatal("stop", err, f.removals)
+	}
+}
+func TestMacFailedStopKeepsService(t *testing.T) {
+	dir := t.TempDir()
+	srv, _, _ := localServer(t, dir, "background")
+	f := &fakeService{state: "enabled"}
+	h := testHost(dir, f)
+	if err := h.attach(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	defer h.detach()
+	home := filepath.Join(dir, "home")
+	if err := os.MkdirAll(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".accts-managed.json"), []byte("unknown"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.setBackground(t.Context(), false); err == nil || f.removals != 0 || srv.Snapshot().Lifecycle.Intent != "stopped" {
+		t.Fatal("unsafe unregister")
+	}
+}
+func TestMacIncompatiblePeer(t *testing.T) {
+	dir := t.TempDir()
+	ln, err := net.Listen("unix", agent.DefaultSocketPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		var msg wireMessage
+		if json.NewDecoder(c).Decode(&msg) == nil {
+			_ = json.NewEncoder(c).Encode(wireMessage{ID: msg.ID, OK: true, Data: json.RawMessage(`{"protocolVersion":1}`)})
+		}
+	}()
+	f := &fakeService{state: "enabled"}
+	h := testHost(dir, f)
+	h.reconnect(t.Context())
+	if h.background().Connected || !h.Snapshot().View.Lifecycle.ReadOnly {
+		t.Fatal("bad handshake accepted")
+	}
+	if _, err := h.setBackground(t.Context(), false); err == nil || f.removals != 0 {
+		t.Fatal("read-only violation")
+	}
+	if _, err := h.Call(t.Context(), "export_diagnostics", nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMacUpdateHandoff(t *testing.T) {
+	for _, scenario := range []string{"denied", "locked", "signature", "rollback", "commit", "approval"} {
+		t.Run(scenario, func(t *testing.T) {
+			dir := t.TempDir()
+			app := filepath.Join(dir, "OliverACCTS.app")
+			stage := filepath.Join(dir, ".OliverACCTS.app.staging-2147483647.app")
+			for _, p := range []string{app, stage} {
+				if err := os.Mkdir(p, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			old, newInode := installedInode(app), installedInode(stage)
+			r := agent.UpdateRecord{App: app, Stage: stage, HelperPID: 2147483647, HostPID: 2147483646, Phase: "ready", RestoreService: true}
+			if err := r.Save(dir); err != nil {
+				t.Fatal(err)
+			}
+			f := &fakeService{state: "notRegistered"}
+			if scenario == "denied" {
+				f.state = "enabled"
+			}
+			if scenario == "locked" {
+				release, err := agent.AcquireStateLock(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer release()
+			}
+			in := installer{f, func(context.Context, string, string, string) error {
+				if scenario == "signature" {
+					return errHandoff
+				}
+				return nil
+			}, func(path string) error {
+				if scenario == "rollback" && installedInode(path) == newInode {
+					return errHandoff
+				}
+				return nil
+			}}
+			err := in.finish(dir, app)
+			if scenario != "commit" && scenario != "approval" {
+				if err == nil || installedInode(app) != old {
+					t.Fatal("old bundle was not preserved")
+				}
+				return
+			}
+			if err != nil || installedInode(app) != newInode || installedInode(stage) != old {
+				t.Fatal("commit", err)
+			}
+			if scenario == "approval" {
+				f.state = "requiresApproval"
+			}
+			if err := recoverUpdate(dir, app, f); err != nil {
+				t.Fatal(err)
+			}
+			if err := recoverUpdate(dir, app, f); err != nil {
+				t.Fatal(err)
+			}
+			if f.registrations != map[string]int{"commit": 1, "approval": 0}[scenario] {
+				t.Fatal("wrong registration count")
+			}
+			if _, err := os.Stat(stage); !os.IsNotExist(err) {
+				t.Fatal("backup retained after commit")
+			}
+		})
+	}
+}
+
+// Exercise the actual bundled executable when running the packaging checks.
+func TestBundledSession(t *testing.T) {
+	helper := os.Getenv("ACCTS_TEST_BUNDLED_HELPER")
+	if helper == "" {
+		t.Skip("set ACCTS_TEST_BUNDLED_HELPER to run the bundle smoke test")
+	}
+	dir := t.TempDir()
+	t.Setenv("CODEX_HOME", filepath.Join(dir, "home"))
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	h := &macHost{service: &fakeService{state: "notRegistered"}, helper: helper, dir: dir, ready: make(chan struct{})}
+	done := make(chan struct{})
+	go func() { defer close(done); _ = h.Run(ctx) }()
+	if err := h.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if bg := h.background(); bg.Kind != "none" || bg.Connected || bg.Enabled {
+		t.Fatal(bg)
+	}
+	if files, _ := os.ReadDir(dir); len(files) != 0 {
+		t.Fatal("opening the UI started a writer")
+	}
+	if _, err := h.Call(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"session"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if bg := h.background(); bg.Kind != "session" || !bg.Connected || bg.Enabled {
+		t.Fatal(bg)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(6 * time.Second):
+		t.Fatal("session did not exit")
+	}
+	if release, err := agent.AcquireStateLock(dir); err != nil {
+		t.Fatal(err)
+	} else {
+		release()
+	}
+}

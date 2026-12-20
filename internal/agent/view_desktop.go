@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -99,6 +100,21 @@ func (v *SnapshotView) buildDesktop(s LocalSnapshot, now time.Time) {
 	if s.Enrolled {
 		v.HeaderTitle, v.HeaderSubtitle = v.DeviceDisplayName, strings.TrimSpace(s.Config.TenantName)
 	}
+	v.Lifecycle = lifecycleView(s)
+	// Only an explicit account action can allocate. Opening the UI or
+	// registering the login item cannot stand in for this choice.
+	if s.Lifecycle.ProtocolVersion == 2 && s.Enrolled && s.ConnectionState == "disconnected" && v.Lifecycle.CanEnableHosting && !v.IsReturnInFlight && !v.NeedsReturnRetry && s.ActiveAccount.Source != "cloud" {
+		label := "开始托管"
+		if s.Lifecycle.HostMode == "none" || s.Lifecycle.HostMode == "session" {
+			label = "仅本次运行"
+		}
+		action := ActionButtonView{ID: "connect", Label: label, Prominent: true}
+		if v.HasActiveLease {
+			v.PrimaryActions = []ActionButtonView{action, {ID: "voluntary_return", Label: "归还", Confirm: "归还当前账号并恢复原登录？"}}
+		} else {
+			v.PrimaryActions = []ActionButtonView{action}
+		}
+	}
 	v.Notices = v.desktopNotices(s, now)
 	v.Components = components(s)
 	home, _ := os.UserHomeDir()
@@ -126,6 +142,19 @@ func pillTone(status string) string {
 
 func (v *SnapshotView) desktopNotices(s LocalSnapshot, now time.Time) []DesktopNotice {
 	out := []DesktopNotice{}
+	l := v.Lifecycle
+	add := func(id, tone, text string) {
+		out = append(out, DesktopNotice{ID: id, Priority: NoticePriorityReturn, Tone: tone, Icon: "alert-circle", Text: text})
+	}
+	if l.ReadOnly {
+		add("lifecycle_readonly", "danger", l.ReadOnlyText)
+	}
+	if len(l.Conflicts) > 0 {
+		add("lifecycle_conflict", "danger", l.Conflicts[0].Text)
+	}
+	if p := l.PendingReturn; p != nil {
+		add("lifecycle_pending_return", p.Tone, p.Text)
+	}
 	if st := v.returnStepper(s); st != nil {
 		tone := "info"
 		if st.Failed {
@@ -311,4 +340,102 @@ func LoginErrorText(msg string) string {
 		return "无法连接服务器，请检查网络后重试。"
 	}
 	return msg
+}
+
+type LifecycleView struct {
+	State            string             `json:"state"`
+	StatusLine       string             `json:"statusLine"`
+	StopProgress     string             `json:"stopProgress"`
+	StopProgressText string             `json:"stopProgressText"`
+	PendingReturn    *PendingReturnView `json:"pendingReturn"`
+	Conflicts        []ConflictView     `json:"conflicts"`
+	LongOfflineHint  string             `json:"longOfflineHint"`
+	ReadOnly         bool               `json:"readOnly"`
+	ReadOnlyText     string             `json:"readOnlyText"`
+	CanEnableHosting bool               `json:"canEnableHosting"`
+}
+type PendingReturnView struct {
+	Text         string `json:"text"`
+	Tone         string `json:"tone"`
+	CanRetry     bool   `json:"canRetry"`
+	ContactAdmin bool   `json:"contactAdmin"`
+}
+type ConflictView struct {
+	Home string `json:"home"`
+	Text string `json:"text"`
+}
+
+func lifecycleView(s LocalSnapshot) LifecycleView {
+	l := s.Lifecycle
+	v := LifecycleView{State: "idle", Conflicts: []ConflictView{}}
+	if l.Intent == "stopped" {
+		v.State = "stopped"
+		v.StatusLine = "托管已停止"
+	}
+	if l.Phase == "active" || l.Phase == "hosting" {
+		v.State = "hosting"
+		v.StatusLine = "正在托管"
+	}
+	if s.Grant.Mode == "lease" && s.Grant.GrantID != "" || l.PendingReturn != nil {
+		v.LongOfflineHint = "长时间离线可能需要重新授权，建议先归还"
+	}
+	switch l.StopProgress {
+	case "running", "restoring", "stopping":
+		v.StopProgress = "running"
+		v.StopProgressText = "正在停止托管…"
+		v.State = "stopping"
+		v.StatusLine = v.StopProgressText
+	case "unconfirmed", "unknown", "failed":
+		v.StopProgress = "unconfirmed"
+		v.StopProgressText = "尚未确认停止"
+	case "returned", "done":
+		v.StopProgress = "done"
+		v.StopProgressText = "已停止托管"
+	}
+	if p := l.PendingReturn; p != nil {
+		r := &PendingReturnView{Text: pendingHint, Tone: "warn", CanRetry: true}
+		if p.Stage == "confirming" {
+			r.Text = "归还结果待核实"
+		}
+		if p.Stage == "isolated" || p.ReceiptStatus == "lease_lost" {
+			r.Text = lostHint
+			r.Tone = "danger"
+			r.CanRetry = false
+			r.ContactAdmin = true
+		}
+		v.State = "pending_return"
+		v.StatusLine = r.Text
+		v.PendingReturn = r
+	}
+	home, _ := os.UserHomeDir()
+	for _, path := range slices.Sorted(maps.Keys(l.Conflicts)) {
+		reason := l.Conflicts[path]
+		switch reason {
+		case busyLogin, badState:
+		default:
+			reason = changedLogin
+		}
+		v.Conflicts = append(v.Conflicts, ConflictView{AbbreviateHome(path, home), reason})
+	}
+	if len(v.Conflicts) > 0 {
+		v.State = "conflict"
+		v.StatusLine = v.Conflicts[0].Text
+	}
+	switch {
+	case l.Phase == "incompatible" || l.ProtocolVersion != 0 && l.ProtocolVersion != 2:
+		v.State = "incompatible"
+		v.ReadOnlyText = "后台版本不兼容，请重新安装 Oliver ACCTS"
+	case l.ServerUpgradeRequired:
+		v.State = "server_upgrade"
+		v.ReadOnlyText = "服务端需要升级"
+	}
+	v.ReadOnly = v.ReadOnlyText != ""
+	if v.ReadOnly {
+		v.StatusLine = v.ReadOnlyText
+		if v.PendingReturn != nil {
+			v.PendingReturn.CanRetry = false
+		}
+	}
+	v.CanEnableHosting = !v.ReadOnly && len(v.Conflicts) == 0 && v.PendingReturn == nil && v.StopProgress != "running"
+	return v
 }

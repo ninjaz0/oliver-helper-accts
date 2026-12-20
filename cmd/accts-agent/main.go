@@ -33,16 +33,18 @@ func main() {
 	codexHomesFlag := flag.String("codex-home", "", "Optional comma-separated CODEX_HOME directories (defaults to $CODEX_HOME or ~/.codex)")
 	socketPath := flag.String("socket", "", "Local Unix domain socket path for serve-local (defaults to <state-dir>/agent.sock)")
 	mode := flag.String("mode", "background", "serve-local: background or session")
+	protocol := flag.Int("protocol", 2, "Local protocol version")
+	schema := flag.Int("schema", agent.SnapshotSchemaVersion, "Snapshot schema version")
 	flag.Parse()
 	action := flag.Arg(0)
-	if flag.Arg(0) == "serve-local" && flag.NArg() > 1 {
+	if (action == "serve-local" || action == "check-compat" || action == "inspect-local" || action == "check-update") && flag.NArg() > 1 {
 		if err := flag.CommandLine.Parse(flag.Args()[1:]); err != nil {
 			log.Fatal(err)
 		}
 	}
 
 	if action == "" {
-		fmt.Fprintf(os.Stderr, "用法: accts-agent [选项] <enroll|run|status|return|renew|restore|serve-local>\n")
+		fmt.Fprintf(os.Stderr, "用法: accts-agent [选项] <enroll|run|status|return|renew|restore|serve-local|check-compat|inspect-local>\n")
 		flag.PrintDefaults()
 		os.Exit(2)
 	}
@@ -57,8 +59,36 @@ func main() {
 	}
 	codexHomes := agent.DiscoverCodexHomes(explicitHomes)
 
-	if err := os.MkdirAll(*stateDir, 0700); err != nil {
-		log.Fatal(err)
+	if action == "check-compat" {
+		h, err := agent.CheckCompat(*stateDir, explicitHomes, *protocol, *schema)
+		if json.NewEncoder(os.Stdout).Encode(h) != nil || err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	if action == "check-update" {
+		var params json.RawMessage
+		if json.NewDecoder(os.Stdin).Decode(&params) != nil {
+			os.Exit(1)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		result, err := agent.CheckLocalUpdate(ctx, *stateDir, params)
+		if err != nil || json.NewEncoder(os.Stdout).Encode(result) != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	if action == "inspect-local" {
+		if err := json.NewEncoder(os.Stdout).Encode(agent.InspectLocal(*stateDir, *identityPath, explicitHomes)); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	if action != "serve-local" {
+		if err := os.MkdirAll(*stateDir, 0700); err != nil {
+			log.Fatal(err)
+		}
 	}
 	idPath := *identityPath
 	if idPath == "" {
@@ -70,18 +100,32 @@ func main() {
 		defer stop()
 		srv, err := agent.NewLocalIPCServer(*stateDir, idPath, *socketPath, explicitHomes)
 		if err != nil {
-			log.Fatal(err)
+			log.Print("无法读取本机状态目录")
+			return
 		}
 		if *mode != "background" && *mode != "session" {
 			log.Fatal("无效的后台运行方式")
 		}
 		srv.HostMode = *mode
+		srv.SystemLaunch = *mode == "background"
+		if srv.SystemLaunch {
+			watchIntervention(ctx, srv)
+		}
+		if *mode == "session" {
+			// A parent that dies before hello cannot leave an orphan behind.
+			timer := time.AfterFunc(8*time.Second, func() {
+				if !srv.HasSessionParent() {
+					stop()
+				}
+			})
+			defer timer.Stop()
+		}
 		done := make(chan error, 1)
 		go func() { done <- srv.Serve(ctx) }()
 		select {
 		case err := <-done:
 			if err != nil && ctx.Err() == nil {
-				log.Fatal(err)
+				log.Print(err) // configuration or lock error: do not trigger a launchd restart loop
 			}
 		case <-ctx.Done():
 			shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)

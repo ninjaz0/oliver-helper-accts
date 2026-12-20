@@ -16,6 +16,7 @@ const SnapshotSchemaVersion = 2
 
 // SnapshotView contains display copy and controls derived from the public snapshot.
 type SnapshotView struct {
+	Lifecycle         LifecycleView         `json:"lifecycle"`
 	StatusText        string                `json:"statusText"`
 	StatusTone        string                `json:"statusTone"`
 	TrayTone          string                `json:"trayTone"`
