@@ -131,7 +131,7 @@ func probeWithMarker(home string, ev agentusage.Evidence, readMarker func(string
 func (c *Core) usageHTTPProvider() agentusage.HTTPClientSnapshot {
 	var empty agentusage.HTTPClientSnapshot
 	c.mu.Lock()
-	if c.unconfirmedServer || c.connectionState == "revoked" || c.connectionState == "cert_expired" || c.usageChangingIdentity.Load() {
+	if !c.canAuthenticateUploadLocked() || c.usageChangingIdentity.Load() {
 		c.mu.Unlock()
 		return empty
 	}
@@ -151,8 +151,7 @@ func (c *Core) usageHTTPProvider() agentusage.HTTPClientSnapshot {
 		return empty
 	}
 	c.mu.Lock()
-	valid := gen == c.identityGen && !c.usageChangingIdentity.Load() && !c.unconfirmedServer &&
-		c.connectionState != "revoked" && c.connectionState != "cert_expired" &&
+	valid := gen == c.identityGen && !c.usageChangingIdentity.Load() && c.canAuthenticateUploadLocked() &&
 		cfg.TenantID == c.cfg.TenantID && cfg.DeviceID == c.cfg.DeviceID && cfg.ServerURL == c.cfg.ServerURL
 	c.mu.Unlock()
 	if !valid {

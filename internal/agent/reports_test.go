@@ -283,7 +283,7 @@ func TestUnverifiedReportDoesNotAttachCredentialsOrAgentDetails(t *testing.T) {
 	defer server.Close()
 	c.cfg.ServerURL, c.cfg.InsecureLocal = server.URL, true
 	p := ReportParams{Kind: "manual", Category: "other", IncludeLogs: true, ShellLogs: "shell"}
-	for _, state := range []string{"revoked", "cert_expired"} {
+	for _, state := range []string{"revoked", "cert_expired", "login_required"} {
 		c.connectionState = "online"
 		prev, err := c.reports.Call(t.Context(), "preview_report", p)
 		if err != nil {

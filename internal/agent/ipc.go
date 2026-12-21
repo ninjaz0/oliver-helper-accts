@@ -280,6 +280,13 @@ func (c *Core) isEnrolledLocked() bool {
 	return c.authModeLocked() != ""
 }
 
+// Re-check at upload time. A saved login can still exist after the device
+// state endpoint has rejected it. Keep state refresh available for recovery.
+func (c *Core) canAuthenticateUploadLocked() bool {
+	return !c.unconfirmedServer && c.connectionState != "login_required" &&
+		c.connectionState != "revoked" && c.connectionState != "cert_expired"
+}
+
 func (c *Core) enqueueEvent(gen uint64, ev DaemonEvent) {
 	item := taggedDaemonEvent{gen: gen, ev: ev}
 	select {

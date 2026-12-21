@@ -406,7 +406,7 @@ func TestUsageHTTPProvider(t *testing.T) {
 	if !a.OK || !b.OK || a.Client == b.Client || a.Client.Transport == b.Client.Transport || a.DeviceID != "dev" || a.TenantID != "ten" {
 		t.Fatal("shared or invalid client")
 	}
-	for _, state := range []string{"revoked", "cert_expired"} {
+	for _, state := range []string{"revoked", "cert_expired", "login_required"} {
 		c.connectionState = state
 		if c.usageHTTPProvider().OK {
 			t.Fatal(state)

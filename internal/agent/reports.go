@@ -65,7 +65,7 @@ func IsReportMethod(m string) bool {
 var errReportTarget = errors.New("无法确认反馈接收服务器，请检查本机配置")
 
 func (c *Core) canVerifyReportLocked() bool {
-	return !c.unconfirmedServer && c.connectionState != "revoked" && c.connectionState != "cert_expired" && c.isEnrolledLocked()
+	return c.canAuthenticateUploadLocked() && c.isEnrolledLocked()
 }
 
 // AutoSendEnabled also works before the shell has a ready Core snapshot.
