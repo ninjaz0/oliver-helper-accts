@@ -601,7 +601,10 @@ func (c *Core) handleDaemonEvent(gen uint64, ev DaemonEvent) {
 	shouldRefreshGrants := false
 	broadcastSnapshot := true
 	c.mu.Lock()
-	if gen != c.identityGen {
+	// Only a running stream emits connection events. One still queued when
+	// the run returned is stale, like an event from a stopped run, and must
+	// not replace the final state with a connection that no longer exists.
+	if gen != c.identityGen || ev.Kind == "connection" && c.daemonExited {
 		c.mu.Unlock()
 		return
 	}
@@ -773,6 +776,7 @@ func (c *Core) startStream(selected string) error {
 	c.daemon = d
 	c.daemonCancel = cancel
 	c.daemonDone = done
+	c.daemonExited = false
 	c.connectionState = "connecting"
 	c.lastError = ""
 	c.mu.Unlock()
@@ -789,6 +793,7 @@ func (c *Core) startStream(selected string) error {
 			c.mu.Lock()
 			sameIdentity := c.identityGen == gen
 			if sameIdentity {
+				c.daemonExited = true
 				if c.connectionState != "cert_expired" && c.connectionState != "revoked" {
 					c.connectionState = "disconnected"
 				}

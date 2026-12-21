@@ -234,6 +234,91 @@ func TestBudgetWaitRecovery(t *testing.T) {
 	}
 }
 
+// The run writes its final state when it returns, but its own "online"
+// event can still be queued for the event pump. Delivered late, it showed a
+// connection that was gone, and a budget wait only resumes while disconnected.
+func TestLateConnectionEventAfterRunExit(t *testing.T) {
+	c, h := newTestCore(t)
+	writeTestFile(t, filepath.Join(h, "auth.json"), personalLogin)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/agent/v1/state":
+			_ = json.NewEncoder(w).Encode(map[string]any{"deviceId": "dev"})
+			return
+		case "/agent/v2/stream":
+		default:
+			w.WriteHeader(404)
+			return
+		}
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		ctx := r.Context()
+		for {
+			var q hub.AgentMessage
+			if wsjson.Read(ctx, conn, &q) != nil {
+				return
+			}
+			reply := map[string]any{"type": "verify_result", "decision": "active", "reqId": q.ReqID, "grantId": "g", "mode": "share", "accountId": "a", "deviceSeq": 3, "deviceId": "dev", "tenantId": "ten", "generation": 7, "serverTime": time.Now().Format(time.RFC3339), "endsAt": ""}
+			switch q.Type {
+			case "verify", "allocate":
+				_ = wsjson.Write(ctx, conn, reply)
+			case "activate":
+				reply["type"], reply["connId"] = "activated", 1
+				_ = wsjson.Write(ctx, conn, reply)
+				_ = wsjson.Write(ctx, conn, hub.ServerMessage{Type: "token_push", GrantID: "g", AccountID: "a", Mode: "share", DeviceSeq: 3, Generation: 7, AccessToken: "cloud"})
+			case "ack":
+				_ = wsjson.Write(ctx, conn, hub.ServerMessage{Type: "wipe", GrantID: "g", AccountID: "a", DeviceSeq: 4, Reason: "budget_wait", ReqID: "rule"})
+			}
+		}
+	}))
+	defer srv.Close()
+	configureLife(t, c, srv.URL)
+	l := emptyLife()
+	l.Intent = "auto"
+	l.TargetGrant = &TargetGrant{srv.URL, "ten", "dev", "g", "share"}
+	saveFixture(t, filepath.Join(c.stateDir, "lifecycle.json"), l)
+	stop := startCore(t, c)
+	defer stop()
+	lifeWait(t, func() bool {
+		s := c.Snapshot()
+		return s.ConnectionState == "disconnected" && s.OfflineWiped
+	})
+	before := c.Snapshot()
+	if before.LastError == "" {
+		t.Fatal("the stopped run left no reason")
+	}
+
+	// The pump handles events in order, so the marker proves the late
+	// event was handled before the state is read again.
+	handled := make(chan struct{})
+	c.subMu.Lock()
+	c.subSeq++
+	id := c.subSeq
+	c.sinks[id] = func(event string, _ any) {
+		if event == "test_marker" {
+			close(handled)
+		}
+	}
+	c.subMu.Unlock()
+	defer func() { c.subMu.Lock(); delete(c.sinks, id); c.subMu.Unlock() }()
+	c.mu.Lock()
+	gen := c.identityGen
+	c.mu.Unlock()
+	c.enqueueEvent(gen, DaemonEvent{Kind: "connection", State: "online"})
+	c.enqueueEvent(gen, DaemonEvent{Kind: "test_marker"})
+	select {
+	case <-handled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("event pump stalled")
+	}
+	if s := c.Snapshot(); s.ConnectionState != "disconnected" || s.LastError != before.LastError {
+		t.Fatalf("late event replaced the final state: %q %q", s.ConnectionState, s.LastError)
+	}
+}
+
 func TestBudgetCleanupNeverWipesReplacement(t *testing.T) {
 	s, m := usageStream(t, "share", false)
 	if ack, err := s.apply(t.Context(), m); err != nil || !ack.OK {

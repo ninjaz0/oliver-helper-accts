@@ -141,6 +141,7 @@ type Core struct {
 	daemon                 *Daemon
 	daemonCancel           context.CancelFunc
 	daemonDone             chan struct{}
+	daemonExited           bool // the current run returned by itself; its queued connection events are stale
 	identityGen            uint64
 	stateRefreshSeq        uint64
 	appliedStateRefreshSeq uint64
