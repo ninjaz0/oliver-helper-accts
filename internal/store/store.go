@@ -265,6 +265,7 @@ func (s *Store) initialize() error {
 		{"grants", "via_pool", `ALTER TABLE grants ADD COLUMN via_pool INTEGER NOT NULL DEFAULT 0`},
 		{"grants", "follow_pool_expiry", `ALTER TABLE grants ADD COLUMN follow_pool_expiry INTEGER NOT NULL DEFAULT 0`},
 		{"tenant_pools", "expires_at", `ALTER TABLE tenant_pools ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`},
+		{"exclusive_accounts", "login_verified", `ALTER TABLE exclusive_accounts ADD COLUMN login_verified INTEGER NOT NULL DEFAULT 0`},
 	}, accessHealthColumns...) {
 		var missing bool
 		if err := tx.QueryRow(`SELECT count(*)>0 AND count(*) FILTER (WHERE name=?)=0
@@ -341,6 +342,10 @@ func (s *Store) initialize() error {
 		if err := migrateExclusiveOwners(tx); err != nil {
 			return err
 		}
+	}
+	// After the grants rebuild above, which would drop its triggers.
+	if err := guardExclusiveCarriers(tx, s.now().Unix()); err != nil {
+		return err
 	}
 	if s.installationID, err = ensureInstallationID(tx); err != nil {
 		return err

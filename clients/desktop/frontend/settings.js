@@ -248,9 +248,12 @@ function renderAccounts(snap, v) {
   const title = exclusive ? '我的账号' : '云端账号';
   cloudSection.querySelector('.section-h > span').textContent = title;
   cloudCard.setAttribute('aria-label', title);
+  // Exclusive rows hold their own card list beside notices and the switch.
+  cloudCard.setAttribute('role', exclusive ? 'group' : 'list');
   const cloudNodes = [];
   if (chip) cloudNodes.push(swap.el);
-  if (snap?.enrolled) cloudNodes.push(...budgetRows(v));
+  // Pool budgets never apply to exclusive cards.
+  if (snap?.enrolled && !exclusive) cloudNodes.push(...budgetRows(v));
   if (!snap) {
     cloudNodes.push(h('div', { class: 'list-empty' }, '正在加载…'));
   } else if (!snap.enrolled) {

@@ -910,7 +910,7 @@ func (s *Store) CheckActiveGrantValid(deviceID string) (*Grant, bool, error) {
 	err := s.db.QueryRow(
 		`SELECT g.id, g.tenant_id, g.account_id, g.device_id, g.kind, g.status, d.device_seq, g.starts_at, g.ends_at,
 		        g.last_ack_generation, g.last_push_at, g.created_at, g.via_pool, g.follow_pool_expiry,
-		        (`+grantLiveSQL+` AND t.status='active' AND d.status='active')
+		        (`+grantLiveSQL+` AND t.status='active' AND d.status='active' AND `+exclusiveOwnedSQL+`)
 		 FROM grants g JOIN tenants t ON t.id=g.tenant_id JOIN devices d ON d.id=g.device_id AND d.tenant_id=t.id
 		 WHERE g.device_id=? AND g.status IN ('active','returning')`, now, now, deviceID,
 	).Scan(&g.ID, &g.TenantID, &g.AccountID, &g.DeviceID, &g.Kind, &g.Status, &g.DeviceSeq, &g.StartsAt, &g.EndsAt, &g.LastAckGeneration, &g.LastPushAt, &g.CreatedAt, &g.ViaPool, &g.FollowPoolExpiry, &valid)
@@ -1002,8 +1002,11 @@ func (s *Store) ReleaseGrant(grantID, scopeTenantID string, force bool, actor st
 				return "", g, err
 			}
 		}
-		if err := s.recordTokenEventTx(tx, g.AccountID, gen, actor, "wipe", "撤销 A 模式共享并下发清除: "+devName, now); err != nil {
-			return "", g, err
+		// An exclusive carrier has no credential history. The audit record suffices.
+		if !IsExclusiveID(g.AccountID) {
+			if err := s.recordTokenEventTx(tx, g.AccountID, gen, actor, "wipe", "撤销 A 模式共享并下发清除: "+devName, now); err != nil {
+				return "", g, err
+			}
 		}
 		if err := s.recordAuditTx(tx, g.TenantID, actor, "收回共享授权", "grant", g.ID, fmt.Sprintf("%s · %s", accLabel, devName), now); err != nil {
 			return "", g, err
@@ -1315,10 +1318,10 @@ func (s *Store) ListOpenGrantsForDevice(deviceID string) ([]DeviceGrantView, err
 		        g.kind, g.status, a.generation, a.at_expires_at, g.starts_at, g.ends_at,
 		        (`+grantLiveSQL+` AND t.status='active' AND d.status='active') AS valid
 		 FROM grants g
-		 JOIN accounts a ON a.id = g.account_id LEFT JOIN exclusive_accounts x ON x.id=a.exclusive_id
+		 JOIN accounts a ON a.id = g.account_id LEFT JOIN exclusive_accounts x ON x.id=a.exclusive_id AND x.tenant_id=g.tenant_id
 		 JOIN tenants t ON t.id = g.tenant_id
 		 JOIN devices d ON d.id = g.device_id AND d.tenant_id = t.id
-		 WHERE g.device_id = ? AND g.status IN ('active','standby','returning')
+		 WHERE g.device_id = ? AND g.status IN ('active','standby','returning') AND (a.exclusive_id IS NULL OR x.id IS NOT NULL)
 		 ORDER BY CASE g.status WHEN 'active' THEN 0 WHEN 'returning' THEN 1 ELSE 2 END, g.created_at ASC`,
 		now, now, deviceID,
 	)

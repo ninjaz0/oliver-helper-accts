@@ -269,7 +269,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	byOwner := map[string][]*ExclusiveCard{}
 	for i := range snap.ExclusiveAccounts {
 		a := &snap.ExclusiveAccounts[i]
-		if a.Status == "assigned" {
+		if a.TenantID != "" {
 			byOwner[a.TenantID] = append(byOwner[a.TenantID], a)
 		}
 	}
@@ -293,15 +293,6 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 			tRows.Close()
 			return snap, err
 		}
-		if ts.UserKind == UserKindExclusive {
-			cards := byOwner[ts.ID]
-			choice := effectiveExclusive(cards, ts.ExclusiveCurrentID, ts.ExclusiveAutoSwitch, now)
-			ts.ExclusiveCurrentID = choice.current
-			ts.ExclusiveAllExhausted = ts.ExclusiveAutoSwitch && choice.exhausted()
-			for _, a := range cards {
-				a.IsCurrent = a.ID == choice.current
-			}
-		}
 		ts.CreatedAt = FormatTime(created)
 		ts.PoolIDs = nonNilStrings(tenantPools[ts.ID])
 		ts.Pools = tenantPoolViews[ts.ID]
@@ -312,6 +303,23 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	}
 	if err := tRows.Err(); err != nil {
 		return snap, err
+	}
+	// The owner's list omits an expired selection that still decides the choice.
+	for i := range snap.Tenants {
+		ts := &snap.Tenants[i]
+		if ts.UserKind != UserKindExclusive {
+			continue
+		}
+		cards := byOwner[ts.ID]
+		choice, err := ownerChoiceTx(tx, ts.ID, ts.ExclusiveCurrentID, ts.ExclusiveAutoSwitch, cards, now)
+		if err != nil {
+			return snap, err
+		}
+		ts.ExclusiveCurrentID = choice.current
+		ts.ExclusiveAllExhausted = ts.ExclusiveAutoSwitch && choice.exhausted()
+		for _, a := range cards {
+			a.IsCurrent = a.ID == choice.current
+		}
 	}
 	snap.Summary.TotalTenants = len(snap.Tenants)
 
@@ -540,6 +548,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		eRows, err := tx.Query(
 			`SELECT e.id, e.account_id, a.label, e.generation, e.source, e.kind, e.detail, e.at
 			 FROM token_events e JOIN accounts a ON a.id = e.account_id
+			 WHERE a.exclusive_id IS NULL
 			 ORDER BY e.at DESC, e.rowid DESC LIMIT 150`,
 		)
 		if err != nil {

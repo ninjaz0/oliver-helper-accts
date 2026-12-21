@@ -24,6 +24,7 @@ import {
   fmtTokens,
   fmtExactInt,
   renderUsageTrendSVG,
+  fmtPlan,
 } from './format.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -33,6 +34,8 @@ const state = {
   snap: null,
   selectedTenantId: '',
   exclusivePending: new Set(),
+  // Auto-switch value being saved, per tenant; a poll must not flip it back.
+  exclusiveExpected: new Map(),
   context: null,
   quotaRefreshing: false,
   quotaController: null,
@@ -107,12 +110,14 @@ document.addEventListener('visibilitychange', () => {
 function watchExclusiveDeadlines(source, cards, now) {
   let cutoff = Infinity;
   for (const a of cards) {
-    cutoff = Math.min(cutoff, Date.parse(a.endsAt));
+    const end = Date.parse(a.endsAt);
+    if (Number.isFinite(end)) cutoff = Math.min(cutoff, end);
     for (const window of a.quota || []) {
       const reset = Date.parse(window.resetAt);
       if (reset > now) cutoff = Math.min(cutoff, reset);
     }
   }
+  if (cutoff === Infinity) return;
   function tick() {
     if (state.snap !== source) return;
     const current = portalTime(source);
@@ -136,6 +141,9 @@ function watchExclusiveDeadlines(source, cards, now) {
 function returnToLogin() {
   clearTimeout(exclusiveDeadline);
   clockSnapshot = null;
+  // A slow request from the old session must not lock the next one's controls.
+  state.exclusivePending = new Set();
+  state.exclusiveExpected = new Map();
   $('#toast-region').replaceChildren();
   poller.stop();
   closeModal();
@@ -382,8 +390,10 @@ function render() {
   $('#portal-tenant-name').textContent = tenant ? tenant.name : '';
   $('#portal-brand-tenant').hidden = !tenant;
   // The tenant account itself never expires; validity lives on each pool.
-  $('#portal-tenant-meta').textContent = tenant ? tenant.planName : '';
-  $('#portal-tenant-meta').hidden = !(tenant && tenant.planName);
+  // Exclusive cards carry their own Plus or Pro plan.
+  const planLabel = tenant && tenant.userKind !== 'exclusive' ? tenant.planName : '';
+  $('#portal-tenant-meta').textContent = planLabel;
+  $('#portal-tenant-meta').hidden = !planLabel;
   const content = $('#portal-content');
   if (!tenant) {
     content.innerHTML = `
@@ -406,7 +416,9 @@ function render() {
   const showExclusive = tenant.userKind === 'exclusive';
   const exclusive = showExclusive ? exclusiveForUser(source, tenant.id, now) : [];
   const quotaHTML = renderQuotaCards(tenant, online, showExclusive || snap.mode !== 'pool_free');
-  const accountsHTML = showExclusive ? exclusivePortal(exclusive, now, tenant, state.exclusivePending.has(tenant.id)) : snap.mode === 'pool_free' ? `
+  const expected = state.exclusiveExpected.get(tenant.id);
+  const shown = expected === undefined ? tenant : { ...tenant, exclusiveAutoSwitch: expected };
+  const accountsHTML = showExclusive ? exclusivePortal(exclusive, now, shown, state.exclusivePending.has(tenant.id)) : snap.mode === 'pool_free' ? `
     <section class="panel">
       <div class="panel__head">
         <h2 class="panel__title">我的号池</h2>
@@ -455,7 +467,7 @@ function render() {
                 <div class="acc-tile__head">
                   <div>
                     <div class="cell-main">${esc(a.email || a.label)}</div>
-                    <div class="cell-sub">${esc(a.planType || 'ChatGPT')}${a.showActiveUsers && a.dispatchMode === 'share' ? ` · ${a.activeUsers} 人使用` : ''}</div>
+                    <div class="cell-sub">${esc(fmtPlan(a.planType) || 'ChatGPT')}${a.showActiveUsers && a.dispatchMode === 'share' ? ` · ${a.activeUsers} 人使用` : ''}</div>
                   </div>
                   <div class="cell-badges">
                     ${a.mode !== 'idle' ? `<span class="badge ${mm.cls}">${esc(mm.label)}</span>` : ''}
@@ -525,7 +537,7 @@ function render() {
             </button>
           </div>`
         : `<div class="table-wrap"><table>
-            <thead><tr><th>设备</th><th>状态</th><th>环境</th><th>授权</th><th class="actions-heading">操作</th></tr></thead>
+            <thead><tr><th>设备</th><th>状态</th><th>环境</th>${showExclusive ? '' : '<th>授权</th>'}<th class="actions-heading">操作</th></tr></thead>
             <tbody>
               ${snap.devices.map((d) => {
                 const devGrants = grantsByDev.get(d.id) || [];
@@ -538,7 +550,7 @@ function render() {
                   <td><div class="cell-main">${esc(d.name)}</div><div class="cell-sub">${esc(d.os || '?')}/${esc(d.arch || '?')}</div></td>
                   <td><span class="dot ${dotCls}"></span> ${esc(deviceStatusText(d))}</td>
                   <td>${envStr ? esc(envStr) : '<span class="muted">—</span>'}</td>
-                  <td>${activeG ? `${esc(activeG.accountEmail || activeG.accountLabel)}${standbyCount > 0 ? ` · +${standbyCount}` : ''}` : standbyCount > 0 ? `<span class="muted">待命 ${standbyCount}</span>` : '<span class="muted">—</span>'}</td>
+                  ${showExclusive ? '' : `<td>${activeG ? `${esc(activeG.accountEmail || activeG.accountLabel)}${standbyCount > 0 ? ` · +${standbyCount}` : ''}` : standbyCount > 0 ? `<span class="muted">待命 ${standbyCount}</span>` : '<span class="muted">—</span>'}</td>`}
                   <td>
                     <div class="row-actions">
                       ${d.status === 'active'
@@ -648,7 +660,7 @@ function renderMyAccount(snap) {
         <span class="account-hero__avatar" aria-hidden="true">${esc(([...(a.email || a.label || '').trim()][0] || '?').toUpperCase())}</span>
         <div class="account-hero__text">
           <div class="account-hero__name">${esc(a.email || a.label)}</div>
-          <div class="cell-sub">${esc(a.planType || 'ChatGPT')}${a.showActiveUsers && a.dispatchMode === 'share' ? ` · ${a.activeUsers} 人使用` : ''}</div>
+          <div class="cell-sub">${esc(fmtPlan(a.planType) || 'ChatGPT')}${a.showActiveUsers && a.dispatchMode === 'share' ? ` · ${a.activeUsers} 人使用` : ''}</div>
           ${hm ? `<div class="cell-badges account-hero__badges"><span class="badge ${hm.cls}">${esc(hm.label)}</span></div>` : ''}
         </div>
       </div>
@@ -841,7 +853,10 @@ async function updateExclusivePreference(control) {
   if (tenant?.userKind !== 'exclusive' || state.exclusivePending.has(tenant.id)) return;
   const tenantId = state.snap.role === 'platform' ? tenant.id : undefined;
   const id = control.dataset.exclusiveCurrent;
-  state.exclusivePending.add(tenant.id);
+  const pending = state.exclusivePending;
+  const expected = state.exclusiveExpected;
+  pending.add(tenant.id);
+  if (!id) expected.set(tenant.id, control.checked);
   for (const el of document.querySelectorAll('[data-exclusive-current], [data-exclusive-auto-switch]')) {
     el.disabled = true;
   }
@@ -849,12 +864,16 @@ async function updateExclusivePreference(control) {
     if (id) await api.setExclusiveCurrent(id, tenantId);
     else await api.setExclusiveAutoSwitch(control.checked, tenantId);
   } catch (err) {
-    if (state.context?.tenant.id === tenant.id) toast(err.message, 'error');
+    expected.delete(tenant.id);
+    if (pending === state.exclusivePending && state.context?.tenant.id === tenant.id) toast(err.message, 'error');
   } finally {
-    // Enabling auto-switch can immediately select a different card.
-    await refresh(false);
-    state.exclusivePending.delete(tenant.id);
-    if (state.context?.tenant.id === tenant.id) render();
+    // Enabling auto-switch can immediately select a different card. The
+    // request already reported its own failure, so refresh quietly.
+    await refresh(true);
+    // Logging out meanwhile replaced these; a new session owns them now.
+    pending.delete(tenant.id);
+    expected.delete(tenant.id);
+    if (pending === state.exclusivePending && state.context?.tenant.id === tenant.id) render();
   }
 }
 

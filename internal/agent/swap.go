@@ -38,6 +38,7 @@ type RemoteDeviceState struct {
 	Budgets        []RemoteBudget          `json:"budgets"`
 	BudgetResumeID string                  `json:"budgetResumeId"`
 	BudgetCleanup  []budgetCleanup         `json:"budgetCleanup"`
+	ServerTime     string                  `json:"serverTime"`
 	RemoteDeviceProfile
 	RemoteSwapState
 }

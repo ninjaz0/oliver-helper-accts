@@ -92,6 +92,7 @@ func (c *Core) clearChoice() error {
 	c.lifeMu.Lock()
 	c.life.Epoch++
 	c.life.TargetGrant = nil
+	c.life.ExclusiveHold = true
 	err := c.saveLife()
 	c.lifeMu.Unlock()
 	if err != nil {
@@ -112,6 +113,7 @@ func (c *Core) selectCloud(id string) (any, error) {
 	c.lifeMu.Lock()
 	c.life.Epoch++
 	c.life.TargetGrant = nil
+	c.life.ExclusiveHold = false
 	st := c.daemon.CurrentState()
 	var err error
 	if st.GrantID == "" || st.OfflineWiped {

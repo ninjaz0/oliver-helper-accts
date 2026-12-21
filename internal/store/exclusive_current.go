@@ -105,13 +105,57 @@ func chooseExclusive(cards []*ExclusiveCard, stored string, now int64) exclusive
 }
 
 // Without automatic switching, losing the selected card ends delivery
-// until it is authorized again or the owner selects a new one.
+// until it is authorized again or the owner selects a new one. With it,
+// report the card that the next evaluation adopts.
 func effectiveExclusive(cards []*ExclusiveCard, stored string, auto bool, now int64) exclusiveChoice {
 	choice := chooseExclusive(cards, stored, now)
-	if !auto && stored != "" && choice.current != stored {
-		return exclusiveChoice{}
+	if !auto {
+		if stored != "" && choice.current != stored {
+			return exclusiveChoice{}
+		}
+		return choice
+	}
+	if choice.next != "" {
+		choice.current = choice.next
 	}
 	return choice
+}
+
+// ownerCardsTx returns the owner's unexpired cards in display order, plus an
+// expired stored selection. Only that card can tell expiry from a user who
+// never selected one.
+func ownerCardsTx(tx *sql.Tx, tenant, stored string, now int64) ([]*ExclusiveCard, error) {
+	rows, err := tx.Query(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE tenant_id=? AND (ends_at>? OR id=?)
+        ORDER BY created_at DESC,rowid DESC`, tenant, now, stored)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var cards []*ExclusiveCard
+	for rows.Next() {
+		a, err := scanExclusive(rows, now)
+		if err != nil {
+			return nil, err
+		}
+		cards = append(cards, &a)
+	}
+	return cards, rows.Err()
+}
+
+// ownerChoiceTx adds an expired stored selection that the caller's list omits.
+// chooseExclusive sorts its argument, so the caller's order is preserved.
+func ownerChoiceTx(tx *sql.Tx, tenant, stored string, auto bool, visible []*ExclusiveCard, now int64) (exclusiveChoice, error) {
+	cards := slices.Clone(visible)
+	if stored != "" && !slices.ContainsFunc(cards, func(a *ExclusiveCard) bool { return a.ID == stored }) {
+		a, err := scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=? AND tenant_id=? AND ends_at<=?`, stored, tenant, now), now)
+		switch {
+		case err == nil:
+			cards = append(cards, &a)
+		case !errors.Is(err, ErrNotFound):
+			return exclusiveChoice{}, err
+		}
+	}
+	return effectiveExclusive(cards, stored, auto, now), nil
 }
 
 func requireExclusiveTx(tx *sql.Tx, id string) error {
@@ -139,7 +183,7 @@ func requireExclusiveActor(tx *sql.Tx, tenant, actor string) error {
 			return err
 		}
 		if !valid {
-			return ErrForbidden
+			return fmt.Errorf("%w: 账号已停用或设备已失效，请联系管理员", ErrForbidden)
 		}
 	}
 	return nil
@@ -162,7 +206,11 @@ func (s *Store) SetExclusiveCurrent(tenant, id, actor string) error {
 		return err
 	}
 	if a.Status != "assigned" {
-		return fmt.Errorf("%w: 账号已到期或需要重新授权", ErrConflict)
+		return fmt.Errorf("%w: 账号已到期、需要重新授权或正在核验授权", ErrConflict)
+	}
+	// Keep the current card when the target cannot be delivered right now.
+	if a.ATExpiresAt <= now {
+		return fmt.Errorf("%w: 该账号授权正在续签，请稍后再试", ErrConflict)
 	}
 	if _, err = tx.Exec(`UPDATE tenants SET exclusive_current_id=? WHERE id=?`, id, tenant); err != nil {
 		return err
@@ -198,13 +246,8 @@ func (s *Store) setExclusiveAutoTx(tx *sql.Tx, tenant string, enabled bool, acto
 	if enabled {
 		detail = "已开启独享自动换号"
 	}
-	if err := s.recordAuditTx(tx, tenant, actor, "exclusive.auto_switch_set", "tenant", tenant, detail, now); err != nil {
-		return err
-	}
-	if enabled {
-		return s.evaluateExclusiveTx(tx, tenant, now)
-	}
-	return nil
+	// The caller commits through commitExclusive, which evaluates at once.
+	return s.recordAuditTx(tx, tenant, actor, "exclusive.auto_switch_set", "tenant", tenant, detail, now)
 }
 
 func (s *Store) ExclusiveAutoTenants() ([]string, error) {
@@ -220,54 +263,41 @@ func (s *Store) EvaluateExclusive(tenant string) error {
 		return err
 	}
 	defer tx.Rollback()
-	if err = s.evaluateExclusiveTx(tx, tenant, s.Now().Unix()); err != nil {
-		return err
-	}
-	return s.commitExclusive(tx, tenant, "", true)
+	// Notify devices only about an actual switch or delivery change.
+	return s.commitExclusive(tx, tenant, "", false)
 }
 
 // BEGIN IMMEDIATE serializes evaluation with manual changes and quota writes.
 // Read the switch, owner, current ID and candidate set inside that transaction.
-func (s *Store) evaluateExclusiveTx(tx *sql.Tx, tenant string, now int64) error {
+// The result reports whether the stored selection changed.
+func (s *Store) evaluateExclusiveTx(tx *sql.Tx, tenant string, now int64) (bool, error) {
 	var stored string
 	err := tx.QueryRow(`SELECT exclusive_current_id FROM tenants WHERE id=? AND user_kind='exclusive' AND exclusive_auto_switch=1 AND status='active'`, tenant).Scan(&stored)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
-	rows, err := tx.Query(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE tenant_id=? AND (ends_at>? OR id=?)`, tenant, now, stored)
+	cards, err := ownerCardsTx(tx, tenant, stored, now)
 	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	var cards []*ExclusiveCard
-	for rows.Next() {
-		a, err := scanExclusive(rows, now)
-		if err != nil {
-			return err
-		}
-		cards = append(cards, &a)
-	}
-	if err = rows.Err(); err != nil {
-		return err
+		return false, err
 	}
 	c := chooseExclusive(cards, stored, now)
 	// Remember the initial fallback so the next scan can detect its expiry.
 	next := cmp.Or(c.next, c.current)
 	if next == stored || next == "" {
-		return nil
+		return false, nil
 	}
 	if err = requireOne(tx.Exec(`UPDATE tenants SET exclusive_current_id=? WHERE id=? AND exclusive_current_id=? AND exclusive_auto_switch=1`, next, tenant, stored)); err != nil {
-		return err
+		return false, err
 	}
 	if c.next == "" {
-		return nil
+		return true, nil
 	}
 	from := c.current
 	if c.reason == "账号到期" {
 		from = stored
 	}
-	return s.recordAuditTx(tx, tenant, "scheduler", "exclusive.auto_switch", "exclusive", next, fmt.Sprintf("from=%s to=%s 原因=%s", from, next, c.reason), now)
+	return true, s.recordAuditTx(tx, tenant, "scheduler", "exclusive.auto_switch", "exclusive", next, fmt.Sprintf("from=%s to=%s 原因=%s", from, next, c.reason), now)
 }

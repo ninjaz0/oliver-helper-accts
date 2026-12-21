@@ -292,6 +292,8 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		"grants":   grants,
 	}
 	s.addAgentSwapState(resp, dev)
+	// Clients time expiry and quota resets against the server clock.
+	resp["serverTime"] = s.store.Now().UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)
 	state, err := s.store.ExclusiveState(dev.TenantID)
 	if err != nil {
 		writeStoreErr(w, err)
@@ -312,24 +314,28 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		if !valid {
 			g.Status = store.GrantStatusReturning
 		}
-		acc, err := s.store.DeliveryAccount(g.AccountID)
-		if err != nil {
+		acc, err := s.store.DeliveryAccount(g.AccountID, g.TenantID)
+		// A card that just stopped being deliverable is about to be revoked.
+		// Its list read must still succeed.
+		if err != nil && !(store.IsExclusiveID(g.AccountID) && errors.Is(err, store.ErrConflict)) {
 			writeStoreErr(w, err)
 			return
 		}
-		resp["grant"] = map[string]any{
-			"id":               g.ID,
-			"accountId":        g.AccountID,
-			"label":            store.TenantAccountName(acc.Email),
-			"email":            acc.Email,
-			"chatgptAccountId": acc.ChatGPTAccountID,
-			"chatgptUserId":    acc.ChatGPTUserID,
-			"planType":         acc.PlanType,
-			"kind":             g.Kind,
-			"status":           g.Status,
-			"generation":       acc.Generation,
-			"startsAt":         store.FormatTime(g.StartsAt),
-			"endsAt":           store.FormatTime(g.EndsAt),
+		if err == nil {
+			resp["grant"] = map[string]any{
+				"id":               g.ID,
+				"accountId":        g.AccountID,
+				"label":            store.TenantAccountName(acc.Email),
+				"email":            acc.Email,
+				"chatgptAccountId": acc.ChatGPTAccountID,
+				"chatgptUserId":    acc.ChatGPTUserID,
+				"planType":         acc.PlanType,
+				"kind":             g.Kind,
+				"status":           g.Status,
+				"generation":       acc.Generation,
+				"startsAt":         store.FormatTime(g.StartsAt),
+				"endsAt":           store.FormatTime(g.EndsAt),
+			}
 		}
 	}
 	if err := s.store.RecordClientPresence(dev.ID, r.Header.Get("X-ACCTS-Local-State")); err != nil {
@@ -730,7 +736,7 @@ func (s *Server) handleAgentMessage(ctx context.Context, dev store.Device, msg h
 			ack.DeviceSeq = 0
 			return ack
 		}
-		if acc, err := s.store.DeliveryAccount(active.AccountID); err == nil {
+		if acc, err := s.store.DeliveryAccount(active.AccountID, active.TenantID); err == nil {
 			ack.Generation = acc.Generation
 			if active.Kind == store.GrantShare && (msg.GrantID != active.ID || msg.Generation < acc.Generation) {
 				s.coord.PushCurrentStateToDevice(dev.ID)

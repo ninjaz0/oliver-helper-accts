@@ -135,10 +135,12 @@ export function createBudgetAdmin(ui) {
     const filter = $('#budget-filter');
     const selected = filter.value;
     const tenants = new Map(snap.tenants.map(t => [t.id, tenantLabel(t)]));
-    const opts = [option('', '全部租户'), ...Array.from(tenants, ([id, label]) => option(id, label))].join('');
+    // Exclusive users have no pool budgets; list one only for its old rules.
+    const choices = snap.tenants.filter(t => t.userKind !== 'exclusive' || (result.budgets || []).some(b => b.tenantId === t.id));
+    const opts = [option('', '全部租户'), ...choices.map(t => option(t.id, tenantLabel(t)))].join('');
     if (filter.innerHTML !== opts) {
       filter.innerHTML = opts;
-      filter.value = tenants.has(selected) ? selected : '';
+      filter.value = choices.some(t => t.id === selected) ? selected : '';
     }
     const rows = (result.budgets || []).filter(b => !filter.value || b.tenantId === filter.value);
     $('#budget-startup').innerHTML = (result.failedStarts || []).filter(f => !filter.value || f.tenantId === filter.value)
@@ -383,7 +385,8 @@ function modalSteps(ui, { title, body, previewLabel, saveLabel, read, preview, c
 }
 
 function openEditor(ui, snap, data, initial, saved) {
-  const tenants = snap.tenants.map(t => option(t.id, tenantLabel(t))).join('');
+  const tenants = snap.tenants.filter(t => t.userKind !== 'exclusive' || (initial.id && t.id === initial.tenantId))
+    .map(t => option(t.id, tenantLabel(t))).join('');
   const periodOptions = Object.entries(periods).map(([id, label]) => option(id, label)).join('');
   const tiers = Object.entries(plans).map(([id, p]) => option(id, p.label)).join('');
   const body = `

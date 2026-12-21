@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -13,16 +14,18 @@ import (
 )
 
 // Idle devices learn about late assignments via the existing presence read.
-// Only a fresh login can set hosting intent. A stopped device stays stopped.
+// Only a fresh login can set hosting intent. A stopped device stays stopped,
+// and so does a device whose user switched to a personal login.
 func (c *Core) followExclusive(ctx context.Context) {
 	// Pool users have nothing to follow; never queue behind a long operation.
 	c.mu.Lock()
 	skip := c.exclusive == nil && !c.exclusiveLogin
 	c.mu.Unlock()
-	if skip {
+	// A login, switch or restart in progress holds opMu. The next state
+	// read retries, so this never queues behind it.
+	if skip || !c.opMu.TryLock() {
 		return
 	}
-	c.opMu.Lock()
 	defer c.opMu.Unlock()
 	if ctx.Err() == nil {
 		c.followExclusiveLocked()
@@ -52,7 +55,7 @@ func (c *Core) followExclusiveLocked() {
 			return
 		}
 	}
-	start := ready && c.permitted() && c.life.TargetGrant == nil && c.desk.phase == ""
+	start := ready && c.permitted() && c.life.TargetGrant == nil && c.desk.phase == "" && !c.life.ExclusiveHold
 	c.lifeMu.Unlock()
 	if start {
 		if _, err := c.selectCloud(""); err != nil {
@@ -111,14 +114,27 @@ func (c *Core) changeExclusive(ctx context.Context, method string, raw json.RawM
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		c.triggerGrantsRefresh()
-		if res.StatusCode == 401 || res.StatusCode == 403 {
-			return nil, errStateUnauthorized
+		var reply struct {
+			Error string `json:"error"`
 		}
-		return nil, errors.New("账号状态已变化，操作失败，请刷新后重试")
+		_ = json.NewDecoder(io.LimitReader(res.Body, 4<<10)).Decode(&reply)
+		switch msg := UserErrorText(reply.Error); {
+		case res.StatusCode == http.StatusUnauthorized:
+			return nil, errStateUnauthorized
+		case msg != "":
+			return nil, errors.New(msg)
+		case res.StatusCode == http.StatusForbidden:
+			return nil, errors.New("账号已停用或设备已失效，请联系管理员")
+		default:
+			return nil, errors.New("账号状态已变化，操作失败，请刷新后重试")
+		}
 	}
 	// Never install credentials or change a current marker from the HTTP reply.
 	if _, err = c.refreshCloudGrants(ctx); err != nil {
 		c.triggerGrantsRefresh()
+	} else {
+		// A disconnected device starts on the new card now, not at the next poll.
+		c.followExclusive(ctx)
 	}
 	snap := c.Snapshot()
 	c.emit("snapshot", snap)

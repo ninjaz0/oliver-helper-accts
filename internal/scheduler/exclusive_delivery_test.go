@@ -1,10 +1,13 @@
 package scheduler
 
 import (
+	"encoding/base64"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
+	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
@@ -21,6 +24,7 @@ func TestExclusiveDeliveryFollowsTwoDevices(t *testing.T) {
 	check(f.st.UpdateTenant(u, store.TenantInput{Name: "owner", MaxDevices: 3, UserKind: "exclusive"}, "platform"))
 	_, one := f.device(u)
 	_, two := f.device(u)
+	idToken := map[string]string{}
 	login := func(id string, gen int64, at string) {
 		a, err := f.st.Exclusive(id)
 		check(err)
@@ -28,7 +32,12 @@ func TestExclusiveDeliveryFollowsTwoDevices(t *testing.T) {
 		if gen > 0 {
 			source = "refresh"
 		}
-		check(f.st.SaveExclusiveLogin(id, gen, store.AccountUpsertInput{Email: a.Email, PlanType: "pro", ChatGPTAccountID: id, ChatGPTUserID: id, ATExpiresAt: f.clock().Add(72 * time.Hour).Unix(), Bundle: vault.TokenBundle{AccessToken: at, RefreshToken: "rt-" + at, IDToken: "private-id", ChatGPTAccountID: id}, SourceKind: source, Actor: "test"}))
+		// One card keeps a stored id_token that Codex could not parse.
+		idToken[id] = "not-a-jwt"
+		if at != "one" {
+			idToken[id] = idTokenFor(a.Email, id)
+		}
+		check(f.st.SaveExclusiveLogin(id, gen, store.AccountUpsertInput{Email: a.Email, PlanType: "pro", ChatGPTAccountID: id, ChatGPTUserID: id, ATExpiresAt: f.clock().Add(72 * time.Hour).Unix(), Bundle: vault.TokenBundle{AccessToken: at, RefreshToken: "rt-" + at, IDToken: idToken[id], ChatGPTAccountID: id}, SourceKind: source, Actor: "test"}))
 	}
 	sample := func(id string, used float64) string {
 		a, err := f.st.Exclusive(id)
@@ -50,8 +59,18 @@ func TestExclusiveDeliveryFollowsTwoDevices(t *testing.T) {
 		t.Helper()
 		for _, ch := range []chan hub.ServerMessage{one, two} {
 			m := waitPush(t, ch, id)
-			if m.IDToken != "" || m.Mode != "share" || m.AccessToken != at || m.Generation != gen || m.RefreshToken != vault.PlaceholderRefreshToken {
+			if m.Mode != "share" || m.AccessToken != at || m.Generation != gen || m.RefreshToken != vault.PlaceholderRefreshToken {
 				t.Fatal("unexpected delivery")
+			}
+			// Codex reads auth.json only with a three-part id_token for this card.
+			claims, err := oauth.DecodeJWTClaims(m.IDToken)
+			if err != nil || claims.Email != m.Email || claims.OpenAIAuth == nil || claims.OpenAIAuth.ChatGPTAccountID != id || claims.OpenAIAuth.ChatGPTUserID != id {
+				t.Fatalf("id_token %q does not describe %s: %v", m.IDToken, id, err)
+			}
+			if stored := idToken[id]; strings.Count(stored, ".") == 2 && m.IDToken != stored {
+				t.Fatal("stored id_token was not delivered")
+			} else if strings.Count(stored, ".") != 2 && claims.OpenAIAuth.ChatGPTPlanType != "pro" {
+				t.Fatal("generated id_token lost the plan")
 			}
 			drain(ch)
 		}
@@ -90,4 +109,10 @@ func TestExclusiveDeliveryFollowsTwoDevices(t *testing.T) {
 			t.Fatal("missing expiry wipe")
 		}
 	}
+}
+
+// idTokenFor returns a signed-looking login id_token for the account.
+func idTokenFor(email, account string) string {
+	enc := base64.RawURLEncoding.EncodeToString
+	return enc([]byte(`{"alg":"RS256"}`)) + "." + enc([]byte(`{"email":"`+email+`","https://api.openai.com/auth":{"chatgpt_account_id":"`+account+`","chatgpt_user_id":"`+account+`","chatgpt_plan_type":"pro"}}`)) + ".sig"
 }

@@ -80,6 +80,10 @@ type Lifecycle struct {
 	Baselines      map[string]HomeBaseline `json:"baselines"`
 	LastStopID     string                  `json:"lastStopId,omitempty"`
 	Receipt        string                  `json:"receipt,omitempty"`
+	// Set when the user leaves the cloud account on this device. The device
+	// then ignores the server's exclusive selection until a new login or an
+	// explicit cloud selection, even if the remote pause never arrived.
+	ExclusiveHold bool `json:"exclusiveHold,omitempty"`
 }
 type LifecycleSnapshot struct {
 	WaitingForAccount     bool              `json:"waitingForAccount,omitempty"`

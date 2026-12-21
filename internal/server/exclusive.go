@@ -115,7 +115,8 @@ func (s *Server) registerExclusiveRoutes(mux *http.ServeMux) {
 }
 
 // Reject trailing entries and unknown fields, without reflecting any input.
-func decodeExclusive(w http.ResponseWriter, r *http.Request, dst any) bool {
+// invalid names what the caller must correct for this endpoint.
+func decodeExclusive(w http.ResponseWriter, r *http.Request, dst any, invalid string) bool {
 	mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if mt != "application/json" {
 		writeErr(w, http.StatusUnsupportedMediaType, "需要 application/json 请求体")
@@ -124,7 +125,7 @@ func decodeExclusive(w http.ResponseWriter, r *http.Request, dst any) bool {
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10))
 	d.DisallowUnknownFields()
 	if d.Decode(dst) != nil || d.Decode(new(any)) != io.EOF {
-		writeErr(w, http.StatusBadRequest, "请检查录入字段和有效天数，每次只能提交一条记录")
+		writeErr(w, http.StatusBadRequest, invalid)
 		return false
 	}
 	return true
@@ -146,7 +147,7 @@ func (s *Server) handleExclusiveAdd(w http.ResponseWriter, r *http.Request, a au
 		return
 	}
 	var body store.ExclusiveInput
-	if !decodeExclusive(w, r, &body) {
+	if !decodeExclusive(w, r, &body, "请检查录入字段和有效天数，每次只能提交一条记录") {
 		return
 	}
 	id, err := s.store.CreateExclusive(body, exclusiveActor(a))
@@ -242,7 +243,7 @@ func (s *Server) handleExclusiveAssign(w http.ResponseWriter, r *http.Request, a
 		TenantID string `json:"tenantId"`
 		SampleID string `json:"sampleId"`
 	}
-	if !decodeExclusive(w, r, &body) {
+	if !decodeExclusive(w, r, &body, "请选择用户并核验对应额度") {
 		return
 	}
 	if body.TenantID == "" || body.SampleID == "" {
@@ -285,7 +286,7 @@ func (s *Server) handleExclusiveCurrent(w http.ResponseWriter, r *http.Request, 
 		ID       string `json:"id"`
 		TenantID string `json:"tenantId"`
 	}
-	if !decodeExclusive(w, r, &body) {
+	if !decodeExclusive(w, r, &body, "请选择独享账号") {
 		return
 	}
 	tenant, err := exclusiveOwner(a, body.TenantID)
@@ -310,7 +311,7 @@ func (s *Server) handleExclusiveAutoSwitch(w http.ResponseWriter, r *http.Reques
 		Enabled  *bool  `json:"enabled"`
 		TenantID string `json:"tenantId"`
 	}
-	if !decodeExclusive(w, r, &body) {
+	if !decodeExclusive(w, r, &body, "请选择是否自动切换账号") {
 		return
 	}
 	tenant, err := exclusiveOwner(a, body.TenantID)
@@ -349,7 +350,7 @@ func (s *Server) handleAgentExclusive(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			ID string `json:"id"`
 		}
-		if !decodeExclusive(w, r, &body) {
+		if !decodeExclusive(w, r, &body, "请选择独享账号") {
 			return
 		}
 		id := strings.TrimSpace(body.ID)
@@ -362,7 +363,7 @@ func (s *Server) handleAgentExclusive(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Enabled *bool `json:"enabled"`
 		}
-		if !decodeExclusive(w, r, &body) {
+		if !decodeExclusive(w, r, &body, "请选择是否自动切换账号") {
 			return
 		}
 		if body.Enabled == nil {

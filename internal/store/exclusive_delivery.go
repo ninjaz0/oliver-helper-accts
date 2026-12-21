@@ -2,6 +2,8 @@ package store
 
 import (
 	"database/sql"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"strings"
 
@@ -11,9 +13,64 @@ import (
 // Exclusive cards and their carriers share an ID. Legacy accounts use acc_.
 func IsExclusiveID(id string) bool { return strings.HasPrefix(id, "exc_") }
 
+// A grant on a carrier row is valid only for the card's owner (alias g).
+const exclusiveOwnedSQL = `NOT EXISTS(SELECT 1 FROM exclusive_accounts ox WHERE ox.id=g.account_id AND ox.tenant_id IS NOT g.tenant_id)`
+
+// A release without exclusive cards lists carrier rows as ordinary accounts.
+// These triggers stay in the database file after a rollback, so that release
+// cannot grant a card to anyone but its owner. Startup closes any grant made
+// before the triggers existed and drops stray references to carrier rows.
+const exclusiveCarrierGuards = `
+CREATE TRIGGER IF NOT EXISTS grants_exclusive_owner BEFORE INSERT ON grants
+WHEN EXISTS(SELECT 1 FROM exclusive_accounts x WHERE x.id=NEW.account_id AND x.tenant_id IS NOT NEW.tenant_id)
+BEGIN SELECT RAISE(ABORT, 'exclusive_carrier_owner'); END;
+CREATE TRIGGER IF NOT EXISTS grants_exclusive_owner_update BEFORE UPDATE OF tenant_id,account_id ON grants
+WHEN EXISTS(SELECT 1 FROM exclusive_accounts x WHERE x.id=NEW.account_id AND x.tenant_id IS NOT NEW.tenant_id)
+BEGIN SELECT RAISE(ABORT, 'exclusive_carrier_owner'); END;`
+
+func guardExclusiveCarriers(tx *sql.Tx, now int64) error {
+	if _, err := tx.Exec(exclusiveCarrierGuards); err != nil {
+		return err
+	}
+	rows, err := tx.Query(`UPDATE grants SET status=CASE WHEN status='standby' OR ends_at=0 OR ends_at>? THEN 'revoked' ELSE 'expired' END,
+        return_outcome='revoked',closed_at=?
+        WHERE status IN ('active','standby','returning')
+        AND EXISTS(SELECT 1 FROM accounts a WHERE a.id=grants.account_id AND a.exclusive_id IS NOT NULL)
+        AND NOT EXISTS(SELECT 1 FROM exclusive_accounts x JOIN tenants t ON t.id=x.tenant_id
+            WHERE x.id=grants.account_id AND x.tenant_id=grants.tenant_id AND t.user_kind='exclusive')
+        RETURNING device_id`, now, now)
+	if err != nil {
+		return err
+	}
+	var devices []string
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		devices = append(devices, id)
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range devices {
+		if err = bumpDevice(tx, id); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec(`DELETE FROM pool_accounts WHERE account_id IN (SELECT id FROM accounts WHERE exclusive_id IS NOT NULL);
+        UPDATE tenants SET single_account_id='' WHERE single_account_id IN (SELECT id FROM accounts WHERE exclusive_id IS NOT NULL);
+        UPDATE tenants SET current_account_id='' WHERE current_account_id IN (SELECT id FROM accounts WHERE exclusive_id IS NOT NULL);`)
+	return err
+}
+
 // DeliveryAccount is separate from GetAccount so even a direct admin lookup
 // cannot pass an exclusive card to the pooled refresh or lease machinery.
-func (s *Store) DeliveryAccount(id string) (Account, error) {
+// An exclusive card is only described to its owner's grants. A rollback to a
+// release without these checks could otherwise leave another user's grant on
+// the carrier row.
+func (s *Store) DeliveryAccount(id, tenant string) (Account, error) {
 	if !IsExclusiveID(id) {
 		return s.GetAccount(id)
 	}
@@ -21,7 +78,7 @@ func (s *Store) DeliveryAccount(id string) (Account, error) {
 	if err != nil {
 		return Account{}, err
 	}
-	if a.Status != "assigned" {
+	if a.Status != "assigned" || tenant == "" || a.TenantID != tenant {
 		return Account{}, ErrConflict
 	}
 	return Account{
@@ -32,11 +89,11 @@ func (s *Store) DeliveryAccount(id string) (Account, error) {
 	}, nil
 }
 
-func (s *Store) DeliveryTokens(id string) (Account, vault.TokenBundle, error) {
+func (s *Store) DeliveryTokens(id, tenant string) (Account, vault.TokenBundle, error) {
 	if !IsExclusiveID(id) {
 		return s.GetAccountTokens(id)
 	}
-	a, err := s.DeliveryAccount(id)
+	a, err := s.DeliveryAccount(id, tenant)
 	if err != nil {
 		return a, vault.TokenBundle{}, err
 	}
@@ -44,9 +101,39 @@ func (s *Store) DeliveryTokens(id string) (Account, vault.TokenBundle, error) {
 		return a, vault.TokenBundle{}, ErrConflict
 	}
 	b, err := s.ExclusiveTokens(ExclusiveCard{ID: id, Generation: a.Generation})
+	if err != nil {
+		return a, vault.TokenBundle{}, err
+	}
 	b.RefreshToken = ""
-	b.IDToken = ""
-	return a, b, err
+	b.IDToken = deliveryIDToken(b.IDToken, a)
+	return a, b, nil
+}
+
+// Codex refuses an auth.json whose id_token is not a three-part JWT, so the
+// login's own id_token is delivered as pooled shares do. A card stored without
+// one gets an unsigned token that carries only the card's identity.
+func deliveryIDToken(stored string, a Account) string {
+	if p := strings.Split(stored, "."); len(p) == 3 && p[0] != "" && p[2] != "" {
+		var claims map[string]any
+		if raw, err := base64.RawURLEncoding.DecodeString(p[1]); err == nil && json.Unmarshal(raw, &claims) == nil && claims != nil {
+			return stored
+		}
+	}
+	auth := map[string]string{}
+	for k, v := range map[string]string{"chatgpt_account_id": a.ChatGPTAccountID, "chatgpt_user_id": a.ChatGPTUserID, "user_id": a.ChatGPTUserID, "chatgpt_plan_type": a.PlanType} {
+		if v != "" {
+			auth[k] = v
+		}
+	}
+	claims := map[string]any{"https://api.openai.com/auth": auth}
+	if a.Email != "" {
+		claims["email"] = a.Email
+	}
+	part := func(v any) string {
+		raw, _ := json.Marshal(v)
+		return base64.RawURLEncoding.EncodeToString(raw)
+	}
+	return part(map[string]string{"alg": "none", "typ": "JWT"}) + "." + part(claims) + "." + base64.RawURLEncoding.EncodeToString([]byte("unsigned"))
 }
 
 type ExclusiveState struct {
@@ -66,32 +153,45 @@ func exclusiveStateTx(tx *sql.Tx, tenant string, now int64) (ExclusiveState, err
 	}
 	if v.UserKind != UserKindExclusive || !active {
 		v.ExclusiveCurrentID = ""
+		if v.UserKind == UserKindExclusive {
+			v.ExclusiveAccounts = []ExclusiveCard{} // a suspended owner sees no cards
+		}
 		return v, nil
 	}
-	cards, err := listExclusive(tx, false, tenant, now)
+	cards, err := ownerCardsTx(tx, tenant, v.ExclusiveCurrentID, now)
 	if err != nil {
 		return v, err
 	}
-	ptrs := make([]*ExclusiveCard, len(cards))
-	for i := range cards {
-		ptrs[i] = &cards[i]
-		cards[i].TenantID = ""
+	choice, err := ownerChoiceTx(tx, tenant, v.ExclusiveCurrentID, v.ExclusiveAutoSwitch, cards, now)
+	if err != nil {
+		return v, err
 	}
-	choice := effectiveExclusive(ptrs, v.ExclusiveCurrentID, v.ExclusiveAutoSwitch, now)
 	v.ExclusiveCurrentID = choice.current
 	v.ExclusiveAllExhausted = v.ExclusiveAutoSwitch && choice.exhausted()
-	if cards == nil {
-		cards = []ExclusiveCard{}
-	}
-	v.ExclusiveAccounts = cards
-	for i := range v.ExclusiveAccounts {
-		a := &v.ExclusiveAccounts[i]
-		a.IsCurrent = a.ID == choice.current
+	v.ExclusiveAccounts = []ExclusiveCard{}
+	for _, a := range cards {
+		// The owner never sees an expired card or administrator-only fields.
+		if a.endsUnix <= now {
+			continue
+		}
+		card := *a
+		card.TenantID, card.CreatedAt, card.SampleID = "", "", ""
+		card.CanAssign = false
+		card.IsCurrent = card.ID == choice.current
+		v.ExclusiveAccounts = append(v.ExclusiveAccounts, card)
 	}
 	return v, nil
 }
 
+// Pool devices read their state often. Skip the transaction for them.
 func (s *Store) ExclusiveState(tenant string) (ExclusiveState, error) {
+	kind, err := s.TenantUserKind(tenant)
+	if err != nil {
+		return ExclusiveState{}, err
+	}
+	if kind != UserKindExclusive {
+		return ExclusiveState{UserKind: kind}, nil
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return ExclusiveState{}, err
@@ -120,21 +220,25 @@ func (s *Store) EnsureExclusiveDeviceGrant(tenant, device string) error {
 	if err = requireExclusiveActor(tx, tenant, DeviceOwner(device)); err != nil {
 		return err
 	}
-	// A login can race the expiry scan. Select the next eligible card before
-	// pinning any fallback, and reconcile all siblings in that transaction.
-	if err = s.evaluateExclusiveTx(tx, tenant, s.Now().Unix()); err != nil {
-		return err
-	}
+	// A login can race the expiry scan. commitExclusive selects the next
+	// eligible card before it pins any fallback or reconciles siblings.
 	return s.commitExclusive(tx, tenant, "", false)
 }
 
 // Compare and rotate in the same BEGIN IMMEDIATE transaction as the change
 // of owner/current card. No callbacks may run with the DB connection held.
+// Every path that can pin a card first applies the automatic switching rules
+// to the full candidate set, including an expired selection.
 func (s *Store) commitExclusive(tx *sql.Tx, tenant, refresh string, notify bool) error {
 	if tenant == "" {
 		return tx.Commit()
 	}
 	now := s.Now().Unix()
+	switched, err := s.evaluateExclusiveTx(tx, tenant, now)
+	if err != nil {
+		return err
+	}
+	notify = notify || switched
 	state, err := exclusiveStateTx(tx, tenant, now)
 	if err != nil {
 		return err
@@ -146,7 +250,9 @@ func (s *Store) commitExclusive(tx *sql.Tx, tenant, refresh string, notify bool)
 			break
 		}
 	}
-	rows, err := tx.Query(`SELECT id,dispatch_enabled FROM devices WHERE tenant_id=? AND status='active'`, tenant)
+	// Switching to a personal login or releasing the share pauses a device
+	// until its owner selects the cloud account again on that device.
+	rows, err := tx.Query(`SELECT id,dispatch_enabled=1 AND excluded_account_id='' FROM devices WHERE tenant_id=? AND status='active'`, tenant)
 	if err != nil {
 		return err
 	}

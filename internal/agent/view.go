@@ -17,6 +17,9 @@ const SnapshotSchemaVersion = 2
 // SnapshotView contains display copy and controls derived from the public snapshot.
 type SnapshotView struct {
 	*store.ExclusiveState
+	// ServerTime is the server clock when the snapshot was built; the UI
+	// advances it with a monotonic clock to time expiry and quota resets.
+	ServerTime        string                `json:"serverTime,omitempty"`
 	InstalledEmail    string                `json:"installedEmail,omitempty"`
 	Lifecycle         LifecycleView         `json:"lifecycle"`
 	StatusText        string                `json:"statusText"`

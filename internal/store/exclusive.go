@@ -186,14 +186,14 @@ func exclusiveWindows(plan string, q QuotaSnapshot, now int64) ([]ExclusiveWindo
 }
 
 const exclusiveColumns = `id,email,plan_type,COALESCE(tenant_id,''),created_at,ends_at,chatgpt_account_id,chatgpt_user_id,
-generation,at_expires_at,authorized_at,needs_relogin,quota_json,quota_updated_at,quota_error,sample_id`
+generation,at_expires_at,authorized_at,needs_relogin,login_verified,quota_json,quota_updated_at,quota_error,sample_id`
 
 func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCard, error) {
 	var a ExclusiveCard
 	var created, ends, sampled int64
 	var raw string
-	var relogin bool
-	err := row.Scan(&a.ID, &a.Email, &a.PlanType, &a.TenantID, &created, &ends, &a.AccountID, &a.UserID, &a.Generation, &a.ATExpiresAt, &a.AuthorizedAt, &relogin, &raw, &sampled, &a.QuotaError, &a.SampleID)
+	var relogin, verified bool
+	err := row.Scan(&a.ID, &a.Email, &a.PlanType, &a.TenantID, &created, &ends, &a.AccountID, &a.UserID, &a.Generation, &a.ATExpiresAt, &a.AuthorizedAt, &relogin, &verified, &raw, &sampled, &a.QuotaError, &a.SampleID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, ErrNotFound
 	}
@@ -227,6 +227,10 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 		a.Status = "pending"
 	case relogin:
 		a.Status = "needs_relogin"
+	case !verified:
+		// A new login is not delivered until a complete quota sample confirms
+		// its workspace and plan, including on a card that is already assigned.
+		a.Status = "quota_pending"
 	case a.TenantID != "":
 		a.Status = "assigned"
 	case a.QuotaError != "" || len(a.Quota) == 0:
@@ -248,13 +252,20 @@ func (s *Store) Exclusive(id string) (ExclusiveCard, error) {
 	return scanExclusive(s.db.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=?`, id), s.Now().Unix())
 }
 
+// The owner's query must use the tenant index. Administrators see history.
 func listExclusive(tx *sql.Tx, admin bool, tenantID string, now int64) ([]ExclusiveCard, error) {
-	if !admin && tenantID == "" {
+	var rows *sql.Rows
+	var err error
+	switch {
+	case admin:
+		rows, err = tx.Query(`SELECT ` + exclusiveColumns + ` FROM exclusive_accounts ORDER BY created_at DESC,rowid DESC`)
+	case tenantID != "":
+		rows, err = tx.Query(`SELECT `+exclusiveColumns+` FROM exclusive_accounts
+        WHERE tenant_id=? AND ends_at>? AND EXISTS(SELECT 1 FROM tenants WHERE id=? AND status='active')
+        ORDER BY created_at DESC,rowid DESC`, tenantID, now, tenantID)
+	default:
 		return nil, nil
 	}
-	rows, err := tx.Query(`SELECT `+exclusiveColumns+` FROM exclusive_accounts
-        WHERE ? OR (tenant_id=? AND ends_at>? AND EXISTS(SELECT 1 FROM tenants WHERE id=? AND status='active'))
-        ORDER BY created_at DESC,rowid DESC`, admin, tenantID, now, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -333,15 +344,18 @@ func (s *Store) SaveExclusiveLogin(id string, generation int64, in AccountUpsert
 	}
 	// A rotation invalidates the assignment proof, not the last known reading.
 	// A new login or a different plan must not inherit the previous windows.
+	// A login stays undeliverable until the quota check confirms it. A refresh
+	// keeps the verified workspace, which saveExclusiveAuth already compared.
 	plan := ExclusivePlan(in.PlanType)
 	keepReading := in.SourceKind == "refresh" && plan != "" && plan == a.PlanType && a.QuotaUpdatedAt != ""
 	_, err = tx.Exec(`UPDATE exclusive_accounts SET chatgpt_account_id=?,chatgpt_user_id=?,plan_type=?,enc_tokens=?,
 		rt_fingerprint=?,generation=generation+1,at_expires_at=?,authorized_at=?,needs_relogin=0,
+		login_verified=CASE WHEN ? THEN login_verified ELSE 0 END,
 		quota_json=CASE WHEN ? THEN quota_json ELSE '' END,
 		quota_updated_at=CASE WHEN ? THEN quota_updated_at ELSE 0 END,
 		quota_error=CASE WHEN ? THEN '授权已更新，等待重新核验额度' ELSE '' END,
 		sample_id='',checked_at=0 WHERE id=?`,
-		in.ChatGPTAccountID, in.ChatGPTUserID, plan, sealed, fp, in.ATExpiresAt, now, keepReading, keepReading, keepReading, id)
+		in.ChatGPTAccountID, in.ChatGPTUserID, plan, sealed, fp, in.ATExpiresAt, now, in.SourceKind == "refresh", keepReading, keepReading, keepReading, id)
 	if err != nil {
 		return exclusiveWriteErr(err)
 	}
@@ -390,15 +404,18 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 	defer tx.Rollback()
 	err = requireOne(tx.Exec(`UPDATE exclusive_accounts SET plan_type=?,needs_relogin=?,quota_error=?,sample_id=?,checked_at=?,
         quota_json=CASE WHEN ?<>'' THEN ? ELSE quota_json END,
-        quota_updated_at=CASE WHEN ?<>'' THEN ? ELSE quota_updated_at END
+        quota_updated_at=CASE WHEN ?<>'' THEN ? ELSE quota_updated_at END,
+        login_verified=CASE WHEN ?<>'' THEN 1 ELSE login_verified END
         WHERE id=? AND generation=? AND ends_at>? AND needs_relogin=0 AND enc_tokens IS NOT NULL`,
-		plan, relogin, problem, sample, now, sample, raw, sample, now, a.ID, a.Generation, now))
+		plan, relogin, problem, sample, now, sample, raw, sample, now, sample, a.ID, a.Generation, now))
 	if err != nil {
 		return false, err
 	}
 	if err = tx.QueryRow(`SELECT coalesce(tenant_id,'') FROM exclusive_accounts WHERE id=?`, a.ID).Scan(&a.TenantID); err != nil {
 		return false, err
 	}
+	// The caller evaluates the owner after any other sample. A verdict that
+	// ends delivery must close the grants in this transaction.
 	if relogin {
 		err = s.commitExclusive(tx, a.TenantID, "", true)
 	} else {
@@ -445,9 +462,6 @@ func (s *Store) AssignExclusive(id, tenantID, sampleID, actor string) error {
 	}
 	// New provisioning after all earlier cards expired starts a new selection.
 	if _, err = tx.Exec(`UPDATE tenants SET exclusive_current_id='' WHERE id=? AND exclusive_current_id<>'' AND NOT EXISTS(SELECT 1 FROM exclusive_accounts WHERE tenant_id=? AND id<>? AND ends_at>?)`, tenantID, tenantID, id, now); err != nil {
-		return err
-	}
-	if err = s.evaluateExclusiveTx(tx, tenantID, now); err != nil {
 		return err
 	}
 	if err = s.recordAuditTx(tx, tenantID, actor, "exclusive.assign", "exclusive", id, "独享账号已分配", now); err != nil {

@@ -37,6 +37,7 @@ import {
   toISOTime,
   renderUsageTrendSVG,
   renderQuotaHistorySVG,
+  fmtPlan,
 } from '../format.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -130,7 +131,8 @@ function closeModal() {
 function cancelDeviceFlow(flowId) {
   if (!flowId) return;
   api.cancelDeviceLogin(flowId).catch((err) => {
-    if (err.status !== 401 && state.snap) toast('服务端取消设备码登录失败，请检查网络', 'error');
+    // 404: the flow already ended (expired or server restarted).
+    if (err.status !== 401 && err.status !== 404 && state.snap) toast('服务端取消设备码登录失败，请检查网络', 'error');
   });
 }
 
@@ -425,6 +427,8 @@ $('#btn-primary-cta').addEventListener('click', () => {
   const isPlatform = state.snap && state.snap.role === 'platform';
   if (state.tab === 'tenants' && isPlatform) {
     openTenantModal();
+  } else if (state.tab === 'pools' && isPlatform) {
+    openPoolModal();
   } else if (state.tab === 'budgets' && isPlatform) {
     budgets.edit(state.snap);
   } else if (state.tab === 'grants') {
@@ -449,7 +453,7 @@ function renderAll() {
   for (const btn of document.querySelectorAll('[data-platform-only="true"]')) {
     btn.hidden = !isPlatform;
   }
-  if (!isPlatform && ['exclusive', 'accounts', 'tenants', 'swaps', 'errors', 'usage', 'budgets'].includes(state.tab)) {
+  if (!isPlatform && ['exclusive', 'accounts', 'tenants', 'pools', 'swaps', 'errors', 'usage', 'budgets'].includes(state.tab)) {
     state.tab = 'overview';
   }
   if (!isPlatform && state.auditSubTab === 'token') {
@@ -465,6 +469,7 @@ function renderAll() {
   alertEl.textContent = String(snap.summary.alertAccounts || 0);
   alertEl.hidden = !(snap.summary.alertAccounts > 0);
   $('#nav-tenants-count').textContent = String(snap.tenants.length);
+  $('#nav-pools-count').textContent = String(snap.pools.length);
   $('#nav-accounts-count').textContent = String(snap.accounts.length + (snap.exclusiveAccounts?.length || 0));
   $('#nav-devices-count').textContent = String(snap.devices.filter((d) => d.status === 'active').length);
   $('#nav-grants-count').textContent = String(snap.grants.length);
@@ -479,6 +484,7 @@ function renderAll() {
     accounts: ['账号管理', '添加账号'],
     exclusive: ['账号管理', '添加账号'],
     tenants: ['用户管理', '新建用户'],
+    pools: ['账号池', '新建账号池'],
     devices: ['设备', ''],
     grants: ['授权', '发放授权'],
     swaps: ['换号审批', ''],
@@ -506,7 +512,10 @@ function renderAll() {
       renderAccountManagement(snap);
       break;
     case 'tenants':
-      ws.innerHTML = renderTenantsAndPools(snap);
+      ws.innerHTML = renderTenants(snap);
+      break;
+    case 'pools':
+      ws.innerHTML = renderPools(snap);
       break;
     case 'devices':
       ws.innerHTML = renderDevices(snap);
@@ -741,7 +750,7 @@ function renderAccountTable(snap) {
                 : (a.activeGrants > a.activeUsers ? `${a.activeUsers} 人 · ${a.activeGrants} 台` : `${a.activeUsers} 人使用`));
             return `<tr>
               <td>
-                <div class="cell-main">${esc(a.email || a.label)} ${a.planType ? `<span class="badge badge--neutral">${esc(a.planType)}</span>` : ''}</div>
+                <div class="cell-main">${esc(a.email || a.label)} ${a.planType ? `<span class="badge badge--neutral">${esc(fmtPlan(a.planType))}</span>` : ''}</div>
                 ${a.email && a.label && a.label !== a.email ? `<div class="cell-sub cell-note" title="备注">${esc(a.label)}</div>` : ''}
                 ${a.proxyUrl ? `<div class="cell-sub mono">${esc(a.proxyUrl)}</div>` : ''}
                 ${a.lastError ? `<div class="cell-error">${esc(a.lastError)}</div>` : ''}
@@ -1473,7 +1482,7 @@ function renderSwapRequests(snap, budgets = []) {
 
 // --- Tenants & Pools Tab ---
 
-function renderTenantsAndPools(snap) {
+function renderTenants(snap) {
   const counts = new Map();
   const now = Date.parse(snap.serverTime) || Date.now();
   for (const card of snap.exclusiveAccounts || []) {
@@ -1482,7 +1491,6 @@ function renderTenantsAndPools(snap) {
     }
   }
   const poolsById = new Map(snap.pools.map((p) => [p.id, p]));
-  const accsById = new Map(snap.accounts.map((a) => [a.id, a]));
 
   return `
     <div class="panel">
@@ -1503,7 +1511,7 @@ function renderTenantsAndPools(snap) {
                 return `<tr>
                   <td>
                     <div class="cell-main">${esc(t.name)}${t.isAdmin ? ' <span class="badge badge--brand">管理员</span>' : ''}</div>
-                    <div class="cell-sub">${t.username ? `<span class="mono">${esc(t.username)}</span> · ` : ''}${esc(t.planName)}</div>
+                    <div class="cell-sub">${t.username ? `<span class="mono">${esc(t.username)}</span>${personal ? '' : ' · '}` : ''}${personal ? '' : esc(t.planName)}</div>
                   </td>
                   <td>
                     <span class="badge ${t.status === 'active' ? 'badge--success' : 'badge--danger'}">${t.status === 'active' ? '正常' : '暂停'}</span>
@@ -1535,13 +1543,18 @@ function renderTenantsAndPools(snap) {
             </tbody>
           </table></div>`}
     </div>
+  `;
+}
 
+// --- Pools Tab ---
+
+function renderPools(snap) {
+  const accsById = new Map(snap.accounts.map((a) => [a.id, a]));
+  return `
     <div class="panel">
       <div class="panel__head">
         <h2 class="panel__title">账号池</h2>
-        <button type="button" class="btn btn--sm" data-action="new-pool">
-          <svg class="icon"><use href="#i-plus"></use></svg><span>新建账号池</span>
-        </button>
+        <span class="field__hint">只供号池用户使用，独享账号不在池中</span>
       </div>
       ${snap.pools.length === 0
         ? `<div class="empty"><div class="empty__title">暂无账号池</div><button type="button" class="btn" data-action="new-pool">新建账号池</button></div>`
@@ -1583,6 +1596,15 @@ function renderDevices(snap) {
     if (!grantsByDev.has(g.deviceId)) grantsByDev.set(g.deviceId, []);
     grantsByDev.get(g.deviceId).push(g);
   }
+  // Exclusive devices follow their owner's current card; carrier grants are not listed.
+  const owners = new Map(snap.tenants.map((t) => [t.id, t]));
+  const cardEmails = new Map((snap.exclusiveAccounts || []).map((a) => [a.id, a.email]));
+  const exclusiveCell = (d) => {
+    const owner = owners.get(d.tenantId);
+    if (owner?.userKind !== 'exclusive') return '';
+    const email = cardEmails.get(owner.exclusiveCurrentId);
+    return `<div><span class="badge badge--brand">独享</span></div><div class="cell-sub">${email ? `跟随当前账号 · ${esc(email)}` : '暂无可用的独享账号'}</div>`;
+  };
 
   return `
     <div class="panel">
@@ -1619,11 +1641,11 @@ function renderDevices(snap) {
                     <div class="cell-main">${appParts.length ? esc(appParts.join(' · ')) : '<span class="muted">—</span>'}</div>
                   </td>
                   <td>
-                    ${activeG
+                    ${exclusiveCell(d) || (activeG
                       ? `<div><span class="badge ${grantKindMeta(activeG.kind).cls}">${grantKindMeta(activeG.kind).label}</span></div><div class="cell-sub">${esc(activeG.accountLabel)}${standbyCount > 0 ? ` · +${standbyCount}` : ''}</div>`
                       : standbyCount > 0
                         ? `<span class="muted">待命 ${standbyCount} 个</span>`
-                        : '<span class="muted">—</span>'}
+                        : '<span class="muted">—</span>')}
                   </td>
                   <td>
                     <div class="row-actions">
@@ -1810,6 +1832,13 @@ function pollDeviceFlow(flowId, box, showErr, onComplete) {
       }
     } catch (err) {
       if (signal.aborted) return;
+      // A missing flow will not come back: it expired or the server restarted.
+      if (err.status === 404) {
+        stopDeviceFlowPoll(false);
+        box.replaceChildren();
+        showErr('设备码已失效，请重新获取设备码');
+        return;
+      }
       if (++failures >= 3) {
         stopDeviceFlowPoll();
         box.replaceChildren();
@@ -2204,7 +2233,7 @@ function openTenantModal(existing = null) {
             <label class="field__label" for="tf-name">名称</label>
             <input id="tf-name" class="input" required value="${esc(existing ? existing.name : '')}" placeholder="用户名称">
           </div>
-          <div class="field">
+          <div class="field" data-fields="pool">
             <label class="field__label" for="tf-plan">套餐</label>
             <input id="tf-plan" class="input" value="${esc(existing ? existing.planName : 'Team Pro')}">
           </div>
@@ -2260,7 +2289,7 @@ function openTenantModal(existing = null) {
           <label class="field__label" for="tf-single">账号</label>
           <select id="tf-single" class="select">
             <option value="">选择账号</option>
-            ${accounts.map((a) => `<option value="${esc(a.id)}" ${existing?.singleAccountId === a.id ? 'selected' : ''}>${esc(a.label)} · ${esc(a.dispatchMode ? dispatchModeMeta(a.dispatchMode).label : (a.planType || a.mode))}</option>`).join('')}
+            ${accounts.map((a) => `<option value="${esc(a.id)}" ${existing?.singleAccountId === a.id ? 'selected' : ''}>${esc(a.label)} · ${esc(a.dispatchMode ? dispatchModeMeta(a.dispatchMode).label : (fmtPlan(a.planType) || a.mode))}</option>`).join('')}
           </select>
         </div>
         <div class="field" data-fields="bindings">
@@ -2357,7 +2386,8 @@ function openTenantModal(existing = null) {
       name: $('#tf-name').value.trim(),
       username: $('#tf-user').value.trim(),
       password: $('#tf-pass').value,
-      planName: $('#tf-plan').value.trim(),
+      // Exclusive users see each card's own plan; keep no customer plan label.
+      planName: userKind === 'pool' ? $('#tf-plan').value.trim() : (existing?.planName || ''),
       maxDevices: Number($('#tf-dev').value) || 10,
       ...tenantModePayload(userKind, mode, {
         exclusiveAutoSwitch: $('#tf-auto-switch').checked,
@@ -2424,7 +2454,7 @@ function openPoolModal(existing = null) {
           ${accounts.length === 0
             ? '<span class="field__hint">暂无账号</span>'
             : `<div class="check-list">
-                ${accounts.map((a) => `<label class="checkbox-row"><input type="checkbox" name="accountIds" value="${esc(a.id)}" ${selected.has(a.id) ? 'checked' : ''}><span>${esc(a.label)} (${esc(a.dispatchMode ? dispatchModeMeta(a.dispatchMode).label : (a.planType || a.mode))})</span></label>`).join('')}
+                ${accounts.map((a) => `<label class="checkbox-row"><input type="checkbox" name="accountIds" value="${esc(a.id)}" ${selected.has(a.id) ? 'checked' : ''}><span>${esc(a.label)} (${esc(a.dispatchMode ? dispatchModeMeta(a.dispatchMode).label : (fmtPlan(a.planType) || a.mode))})</span></label>`).join('')}
               </div>`}
         </div>
         <div id="pf-err" class="form-error" hidden></div>

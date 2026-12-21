@@ -252,15 +252,15 @@
 | `POST /api/exclusive/current` | `{"id":"exc_xxx"}` | `{"ok":true,"currentId":"exc_xxx"}` |
 | `PUT /api/exclusive/auto-switch` | `{"enabled":true}` | `{"ok":true,"enabled":true}` |
 
-卡不存在或不属于指定用户返回 404，已到期或需重新授权返回 409。`enabled` 必须是布尔值，开启时立即评估。更新后重新读取快照获取有效当前账号。审计动作分别为 `exclusive.current_set`、`exclusive.auto_switch_set` 和实际切换时的 `exclusive.auto_switch`。新建独享设备授权时记录 `exclusive.deliver`，只记录设备和卡 ID 等元数据。
+卡不存在或不属于指定用户返回 404。已到期、需重新授权、授权正在核验或续签时返回 409，原当前卡保持不变。`enabled` 必须是布尔值，开启时立即评估。更新后重新读取快照获取有效当前账号。审计动作分别为 `exclusive.current_set`、`exclusive.auto_switch_set` 和实际切换时的 `exclusive.auto_switch`。新建独享设备授权时记录 `exclusive.deliver`，只记录设备和卡 ID 等元数据。
 
 #### 独享设备接口
 
-设备使用现有 Bearer 凭据或客户端证书。只允许操作设备所属用户。两个写接口对无效或已撤销的设备返回 403。号池设备不返回下列扩展字段，调用两个写接口返回 409。请求必须为 `application/json`，上限 32 KiB，拒绝未知字段（含 `tenantId`）及尾随 JSON。缺少字段或格式不符返回 400，其他用户的卡返回 404，失效卡返回 409。
+设备使用现有 Bearer 凭据或客户端证书。只允许操作设备所属用户。两个写接口对无效或已撤销的设备、已停用的用户返回 403，`error` 说明原因。号池设备不返回下列扩展字段，调用两个写接口返回 409。请求必须为 `application/json`，上限 32 KiB，拒绝未知字段（含 `tenantId`）及尾随 JSON。缺少字段或格式不符返回 400，其他用户的卡返回 404，失效卡返回 409。
 
 | 方法和路径 | 请求与成功响应 |
 | --- | --- |
-| `GET /agent/v1/state` | 独享用户增加 `userKind: "exclusive"`、`exclusiveAutoSwitch`、`exclusiveCurrentId`、`exclusiveAllExhausted` 和 `exclusiveAccounts`。卡片仅含 `id`、`email`、`planType`、`endsAt`、`status` 及可选的 `quota`、`quotaUpdatedAt`、`quotaError`、`isCurrent`。有活动授权时 `grant` 使用该卡的邮箱和套餐。 |
+| `GET /agent/v1/state` | 独享用户增加 `userKind: "exclusive"`、`exclusiveAutoSwitch`、`exclusiveCurrentId`、`exclusiveAllExhausted` 和 `exclusiveAccounts`。用户被停用时 `exclusiveAccounts` 为 `[]`。卡片仅含 `id`、`email`、`planType`、`endsAt`、`status` 及可选的 `quota`、`quotaUpdatedAt`、`quotaError`、`isCurrent`。有活动授权时 `grant` 使用该卡的邮箱和套餐。所有设备另收到毫秒精度的 `serverTime`，客户端据此计算到期和重置时间。独享用户不返回号池额度规则，`budgets` 为空。 |
 | `POST /agent/v1/exclusive/current` | 提交 `{"id":"exc_xxx"}`，成功返回 `{"ok":true}`。 |
 | `PUT /agent/v1/exclusive/auto-switch` | 提交 `{"enabled":true}` 或 `{"enabled":false}`，成功返回 `{"ok":true}`。 |
 
@@ -554,12 +554,12 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | 方法 | 路径 | 权限及结果 |
 |---|---|---|
 | GET | `/api/budgets` | 登录后返回 `{enabled, budgets}`。用户只能读本人，隐藏停用规则、目标 ID 和账号标签。平台管理员可传 `tenantId` 过滤，另返回四档 `planSources`。已发布本地测算时还返回 `calibration` 和 `accountIds` |
-| POST | `/api/admin/budgets` | 仅平台管理员。返回 `{budget, affectedDevices, standby, message}`。单次预览不保存规则 |
+| POST | `/api/admin/budgets` | 仅平台管理员。返回 `{budget, affectedDevices, standby, message}`。单次预览不保存规则。只能为号池用户启用规则，个人独享用户返回 400，已有规则仍可停用 |
 | POST | `/api/admin/budgets/calibrate` | 仅平台管理员。传入 `{accountIds}` 试算，选 1 至 128 个独立的 Plus 账号。返回 `{calibration, planSources}`。确认发布时附 `publish=true` 和试算所得 `version`。基准未就绪或已变化时返回 409 |
 | POST | `/api/admin/budgets/retry-start` | 仅平台管理员。使用 `GET /api/budgets` 的 `failedStarts` 中的 `deviceId` 和 `firstAt` 重新核准一次采集启动。仅适用于首次采集已超时且已下发的 A 授权已关闭的设备。过期或重复请求返回 409 |
 | POST | `/agent/v1/usage/batches` | 设备的 A 模式高可信事件时间超前且在 5 分钟容差内时，响应中的 `deferred` 列出暂缓入账的 EID。客户端保留原事件并在后续批次重试 |
 | POST | `/api/admin/budgets/refresh-radar` | 仅平台管理员。空对象触发同步公开周估算与匹配价表，成功返回 `{ok:true}`。30 秒内重复刷新返回 429，公开来源失败返回 502，原缓存不被覆盖 |
-| GET | `/agent/v1/state` | 设备会收到 `budgets` 和 `budgetCleanup`。仅在服务端允许原设备继续时附带 `budgetResumeId` |
+| GET | `/agent/v1/state` | 设备会收到 `budgets` 和 `budgetCleanup`。仅在服务端允许原设备继续时附带 `budgetResumeId`。个人独享用户的 `budgets` 为空 |
 | POST | `/agent/v1/budget-cleanup` | 仅相应设备。传入任务的 `id`、`grantId`、`deviceSeq` 和 `status`（`clean` 或 `conflict`）。相同结果可以重试 |
 
 ### 套餐计价来源

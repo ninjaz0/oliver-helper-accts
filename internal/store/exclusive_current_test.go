@@ -254,7 +254,8 @@ func TestExclusiveExpiryPrefersTrustedTarget(t *testing.T) {
 	exclusiveOK(t, s.SetExclusiveAutoSwitch(u, true, "tenant"))
 	f.sample(b, 0, 100)
 	f.now = f.now.Add(time.Second)
-	f.wantCurrent(u, b, true, false) // c still has available quota
+	// The owner sees the trusted replacement the next scan adopts.
+	f.wantCurrent(u, c, true, false)
 	if err := s.SetExclusiveCurrent(u, a, "tenant"); !errors.Is(err, ErrConflict) {
 		t.Fatal(err)
 	}

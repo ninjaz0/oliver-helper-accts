@@ -504,7 +504,7 @@ func TestExclusiveUsageFailureRecovery(t *testing.T) {
 	}{
 		{"first usage unauthorized", "401", "needs_relogin", 0},
 		{"verification absent", "503", "quota_pending", 0},
-		{"unrecognized plan", "free", "quota_pending", 0},
+		{"unrecognized plan", "free", "needs_relogin", 0},
 		{"malformed metadata", "malformed", "quota_pending", 0},
 		{"changed plan", "pro", "needs_relogin", 0},
 		{"rejected cached access", "later401", "ready", 1},

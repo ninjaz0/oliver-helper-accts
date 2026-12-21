@@ -79,14 +79,14 @@ func (s *Store) ChangeBudget(in BudgetInput, actor string) (result BudgetChange,
 	}
 	if in.State != "off" || b.ID == "" {
 		var valid bool
-		if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tenants t WHERE t.id=?1 AND
+		if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tenants t WHERE t.id=?1 AND t.user_kind='pool' AND
             ((?2='account' AND EXISTS(SELECT 1 FROM accounts WHERE exclusive_id IS NULL AND id=?3 AND dispatch_mode='share'))
             OR (?2='pool' AND EXISTS(SELECT 1 FROM tenant_pools WHERE tenant_id=?1 AND pool_id=?3 AND (expires_at=0 OR expires_at>?4)))))`,
 			in.TenantID, in.Scope, in.TargetID, now.Unix()).Scan(&valid); err != nil {
 			return result, err
 		}
 		if !valid {
-			return result, fmt.Errorf("%w: 请选择有效的 A 模式账号或已分配的有效号池", ErrInvalid)
+			return result, fmt.Errorf("%w: 请选择号池用户的有效 A 模式账号或已分配的有效号池", ErrInvalid)
 		}
 	}
 	cal, _, err := publishedBudget(tx)

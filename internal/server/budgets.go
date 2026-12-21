@@ -104,6 +104,16 @@ func (s *Server) visibleBudgets(tenant string, admin bool) ([]store.Budget, erro
 	if !admin && tenant == "" {
 		return nil, store.ErrForbidden
 	}
+	if !admin {
+		// Pool budgets never apply to exclusive cards; hide retired rules.
+		kind, err := s.store.TenantUserKind(tenant)
+		if err != nil {
+			return nil, err
+		}
+		if kind == store.UserKindExclusive {
+			return []store.Budget{}, nil
+		}
+	}
 	all, err := s.store.Budgets(tenant)
 	if err != nil {
 		return nil, err

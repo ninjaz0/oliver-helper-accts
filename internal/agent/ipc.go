@@ -581,6 +581,9 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 	}
 	grantsChanged = grantsChanged || !reflect.DeepEqual(c.exclusive, remote.ExclusiveState)
 	c.exclusive = remote.ExclusiveState
+	if at, err := time.Parse(time.RFC3339Nano, remote.ServerTime); err == nil {
+		c.serverSkew, c.serverSkewKnown = time.Until(at), true
+	}
 	c.cloudGrants = remote.Grants
 	c.swapState = remote.RemoteSwapState
 	profileChanged := c.applyRemoteProfileLocked(authMode, remote)
@@ -704,6 +707,17 @@ func (c *Core) refreshAfterLogin(ctx context.Context) {
 	c.mu.Lock()
 	c.exclusiveLogin = true
 	c.mu.Unlock()
+	// A new login is a new choice, even for a user converted later.
+	c.lifeMu.Lock()
+	if c.life.ExclusiveHold {
+		c.life.ExclusiveHold = false
+		if err := c.saveLife(); err != nil {
+			c.mu.Lock()
+			c.lastError = UserErrorText(err.Error())
+			c.mu.Unlock()
+		}
+	}
+	c.lifeMu.Unlock()
 	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	_, err := c.refreshCloudGrants(rctx)
 	cancel()
@@ -960,6 +974,7 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 	c.mu.Lock()
 	cloudGrants := append([]store.DeviceGrantView{}, c.cloudGrants...)
 	exclusive := c.exclusive
+	skew, skewKnown := c.serverSkew, c.serverSkewKnown
 	budgets := slices.Clone(c.budgets)
 	budgetCleaned := st.GrantID != "" && c.budgetCleanedGrant == st.GrantID
 	fresh := c.budgetStateFresh
@@ -1006,6 +1021,9 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 		snap.CloudListHint = "请先在用户门户为这台设备分配授权，再开启托管。"
 	}
 	snap.View = BuildSnapshotView(snap, time.Now())
+	if skewKnown {
+		snap.View.ServerTime = time.Now().Add(skew).UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)
+	}
 	return snap
 }
 

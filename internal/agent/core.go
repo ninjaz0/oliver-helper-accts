@@ -156,6 +156,8 @@ type Core struct {
 	swapState              RemoteSwapState
 	exclusive              *store.ExclusiveState
 	exclusiveLogin         bool
+	serverSkew             time.Duration // server minus local clock, from the last state read
+	serverSkewKnown        bool
 	logs                   []LocalLogEntry
 
 	eventCh         chan taggedDaemonEvent

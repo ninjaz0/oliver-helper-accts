@@ -305,7 +305,7 @@ func (c *Coordinator) PullRefreshModeA(ctx context.Context, deviceID string) err
 		return err
 	}
 	defer c.lockAccount(g.AccountID)()
-	acc, bundle, err := c.store.DeliveryTokens(g.AccountID)
+	acc, bundle, err := c.store.DeliveryTokens(g.AccountID, g.TenantID)
 	if err != nil {
 		return err
 	}
@@ -466,7 +466,7 @@ func (c *Coordinator) PushCurrentStateToDevice(deviceID string) bool {
 		acc, err := c.store.GetAccount(g.AccountID)
 		return err == nil && c.sendTokens(*g, acc, vault.TokenBundle{})
 	}
-	acc, bundle, err := c.store.DeliveryTokens(g.AccountID)
+	acc, bundle, err := c.store.DeliveryTokens(g.AccountID, g.TenantID)
 	return err == nil && c.sendTokens(*g, acc, bundle)
 }
 

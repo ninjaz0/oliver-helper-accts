@@ -634,14 +634,18 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
 
 .exclusive-card {
   padding: 10px 12px;
-  font-size: var(--fs-caption);
-  line-height: 1.6;
-  color: var(--ink-2);
+  font-size: var(--fs-label);
+  line-height: var(--lh-label);
+  color: var(--ink-1);
   overflow-wrap: anywhere;
 }
 .exclusive-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.exclusive-line + .exclusive-line { margin: 4px 0; }
-.exclusive-line strong { font-size: var(--fs-label); font-weight: var(--fw-medium); color: var(--ink-1); }
+.exclusive-line + .exclusive-line { margin-top: 4px; }
+.exclusive-line strong { font-size: var(--fs-body); line-height: var(--lh-body); font-weight: var(--fw-medium); color: var(--ink-1); }
 .exclusive-line > :last-child { flex-shrink: 0; }
+.exclusive-meta { color: var(--ink-2); }
+.exclusive-quota { margin: 6px 0 2px; display: grid; gap: 2px; }
+.exclusive-sub { font-size: var(--fs-caption); line-height: var(--lh-caption); color: var(--ink-2); }
 .exclusive-current { color: var(--accent-ink); font-weight: var(--fw-medium); }
-.exclusive-warning { color: var(--warn-ink); }
+.exclusive-warning, .exclusive-warning .exclusive-sub { color: var(--warn-ink); }
+.exclusive-list { padding: 0; }

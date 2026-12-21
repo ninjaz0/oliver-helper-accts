@@ -9,6 +9,12 @@ export function esc(str) {
     .replaceAll("'", '&#39;');
 }
 
+// ChatGPT plan names as products spell them (plus -> Plus, pro -> Pro).
+export function fmtPlan(plan) {
+  const value = String(plan ?? '').trim();
+  return value ? value.charAt(0).toUpperCase() + value.slice(1) : '';
+}
+
 export function fmtDateTime(iso) {
   if (!iso) return '—';
   const d = new Date(iso);

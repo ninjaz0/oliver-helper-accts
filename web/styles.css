@@ -229,10 +229,6 @@ a:hover {
   color: var(--ink-muted);
   font-weight: 550;
 }
-.nav__item[data-tab="usage"] {
-  margin-top: 10px;
-  box-shadow: 0 -1px var(--border);
-}
 .nav__count + .nav__alert { margin-left: 0; }
 .nav__item {
   flex-shrink: 0;
@@ -783,6 +779,7 @@ tbody tr:hover td {
 .exclusive-notice { padding: 16px; }
 .exclusive-card.is-current { border-color: var(--brand); }
 .exclusive-card > .btn { align-self: flex-start; }
+.exclusive-badges { display: flex; flex-wrap: wrap; gap: 6px; }
 .exclusive-preferences { padding: 16px 16px 0; }
 .tenant-advanced { margin-top: 6px; font-size: var(--text-sm); }
 .tenant-advanced summary { cursor: pointer; color: var(--ink-secondary); }

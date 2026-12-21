@@ -455,3 +455,33 @@ func TestBudgetPendingPlanReviewOnlyThisWeek(t *testing.T) {
 		t.Fatal(next)
 	}
 }
+
+// Pool budgets cannot follow a user onto exclusive cards: conversion retires
+// the rules and no new rule can be saved for an exclusive user.
+func TestBudgetRulesStayWithPoolUsers(t *testing.T) {
+	f := newUsageFixture(t, 1)
+	s := f.st
+	in := allocation(f, 100)
+	in.State = "observe"
+	if _, err := s.ChangeBudget(in, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateTenant(f.tenant, TenantInput{Name: "UsageTenant", UserKind: UserKindExclusive, MaxDevices: 5}, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	list, err := s.Budgets(f.tenant)
+	if err != nil || len(list) != 1 || list[0].State != "off" {
+		t.Fatalf("rule still applies after conversion: %+v %v", list, err)
+	}
+	in.Version = list[0].Version
+	if _, err := s.ChangeBudget(in, "platform"); !errors.Is(err, ErrInvalid) {
+		t.Fatal("saved a pool budget for an exclusive user", err)
+	}
+	in.State = "off"
+	if _, err := s.ChangeBudget(in, "platform"); err != nil {
+		t.Fatal("cannot edit a retired rule", err)
+	}
+	if kind, err := s.TenantUserKind(f.tenant); err != nil || kind != UserKindExclusive {
+		t.Fatal(kind, err)
+	}
+}

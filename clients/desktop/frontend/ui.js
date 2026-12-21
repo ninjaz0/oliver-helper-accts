@@ -1070,6 +1070,7 @@ export function installGuards({ onEscape, onCloseShortcut } = {}) {
  * runs after every change. Returns the session object.
  */
 export function createSession(render) {
+  exclusiveRedraw = render;
   const s = {
     snap: null,
     desktop: null,
@@ -1079,7 +1080,7 @@ export function createSession(render) {
     async refresh() {
       try {
         const snap = await call('get_snapshot');
-        if (snap) { s.snap = snap; render(); }
+        if (snap) { s.snap = stampSnapshot(snap); render(); }
       } catch { /* the next core:push snapshot will catch up */ }
     },
     async refreshDesktop() {
@@ -1103,7 +1104,7 @@ export function createSession(render) {
     take(res) {
       const snap = res && typeof res === 'object' && res.snapshot ? res.snapshot : res;
       if (snap && typeof snap === 'object' && snap.view && 'connectionState' in snap) {
-        s.snap = snap;
+        s.snap = stampSnapshot(snap);
         render();
       }
       // Apply the pending/conflict state first, then let the caller's normal
@@ -1119,7 +1120,7 @@ export function createSession(render) {
   on('core:push', (msg) => {
     if (!msg) return;
     switch (msg.event) {
-      case 'snapshot': s.snap = msg.data; s.coreError = ''; render(); break;
+      case 'snapshot': s.snap = stampSnapshot(msg.data); s.coreError = ''; render(); break;
       case 'update_state': s.update = msg.data; render(); break;
       case 'core_error': s.coreError = (msg.data && msg.data.message) || '本地服务启动失败'; render(); break;
       case 'background_state': s.takeBackground(msg.data); break;
@@ -1146,56 +1147,154 @@ export function reportButton(title, category) {
       prefill:{ kind:'error', category, title } }).catch(() => {}) });
 }
 
-function exclusiveTerm(end, now) {
-  const seconds = Math.ceil((Date.parse(end) - now) / 1000);
-  if (!Number.isFinite(seconds)) return '期限未知';
-  if (seconds <= 0) return '已到期';
-  for (const [unit, size] of [['天', 86400], ['小时', 3600], ['分钟', 60], ['秒', 1]]) {
-    if (seconds >= size) return '剩余 ' + Math.floor(seconds / size) + ' ' + unit;
-  }
+// ---------- exclusive cards ----------
+
+// Snapshot arrival times: view.serverTime plus the time since arrival is the
+// server clock, whatever the local clock says. As in the portal, the larger
+// of the monotonic and wall-clock intervals covers a monotonic clock that
+// pauses while the computer sleeps, and never runs a deadline backwards.
+const viewClock = new WeakMap();
+export function stampSnapshot(snap) {
+  if (snap && typeof snap.view === 'object' && snap.view) viewClock.set(snap.view, [performance.now(), Date.now()]);
+  return snap;
 }
 
-function exclusiveQuota(card, seconds, now) {
-  const matches = (card.quota || []).filter(w => w.seconds === seconds);
-  if (matches.length !== 1 || card.quotaError) return '未知';
-  const { remaining, resetAt } = matches[0];
-  if (!Number.isFinite(remaining) || remaining < 0 || remaining > 100 ||
-      (resetAt && !(Date.parse(resetAt) > now))) return '未知';
-  if (remaining > 0 && remaining < 1) return '不足 1%';
-  return Math.floor(remaining) + '%';
+/** The server clock for a view, or the local clock for an older agent. */
+export function viewNow(view) {
+  const base = Date.parse(view?.serverTime || '');
+  const at = viewClock.get(view);
+  if (!Number.isFinite(base) || !at) return Date.now();
+  return base + Math.max(performance.now() - at[0], Date.now() - at[1]);
+}
+
+const pad2 = (n) => String(n).padStart(2, '0');
+function exclusiveDate(iso, withYear) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const day = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  return withYear ? `${d.getFullYear()}-${day}` : day;
+}
+
+// Same wording as the portal (web/format.js fmtRemaining).
+function exclusiveLeft(end, now) {
+  const sec = Math.floor((Date.parse(end) - now) / 1000);
+  if (!Number.isFinite(sec)) return '期限未知';
+  if (sec <= 0) return '已到期';
+  if (sec < 60) return `剩 ${sec} 秒`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `剩 ${min} 分钟`;
+  const hr = Math.floor(min / 60);
+  if (hr < 48) return min % 60 ? `剩 ${hr} 小时 ${min % 60} 分` : `剩 ${hr} 小时`;
+  return hr % 24 ? `剩 ${Math.floor(hr / 24)} 天 ${hr % 24} 小时` : `剩 ${Math.floor(hr / 24)} 天`;
+}
+
+const WINDOW_NAMES = { 18000: '5 小时', 604800: '周额度' };
+// Plus needs both windows; Pro has only the weekly window.
+const requiredWindows = (card) => card.planType === 'plus' ? [18000, 604800] : card.planType === 'pro' ? [604800] : [];
+// A window past its reset time is no longer a reading.
+const liveWindow = (card, seconds, now) => {
+  const w = (card.quota || []).find((q) => q.seconds === seconds);
+  return w && Number.isFinite(w.remaining) && w.remaining >= 0 && w.remaining <= 100 &&
+    !(w.resetAt && !(Date.parse(w.resetAt) > now)) ? w : null;
+};
+
+/** A required window last read at 0% before its reset: the card cannot be used now. */
+export function exclusiveExhausted(card, now) {
+  return requiredWindows(card).some((seconds) => liveWindow(card, seconds, now)?.remaining === 0);
+}
+
+function exclusiveQuota(card, now) {
+  const lines = (card.quota || []).length ? requiredWindows(card).map((seconds) => {
+    const w = liveWindow(card, seconds, now);
+    if (!w) return h('div', null, WINDOW_NAMES[seconds] + ' · 待更新');
+    const r = w.remaining;
+    const value = r === 0 ? '已耗尽' : r < 1 ? '不足 1%' : Number(r.toFixed(1)) + '%';
+    const reset = w.resetAt ? exclusiveDate(w.resetAt) + ' 重置' : r === 0 ? '重置时间待更新' : '';
+    return h('div', { class: r <= 10 ? 'exclusive-warning' : null },
+      WINDOW_NAMES[seconds] + ' ' + value, reset ? h('span', { class: 'exclusive-sub' }, ' · ' + reset) : null);
+  }) : [];
+  const note = card.quotaError || (!lines.length && card.status === 'quota_pending' ? '正在等待读数' : '');
+  return h('div', { class: 'exclusive-quota num' }, ...lines,
+    note ? h('div', { class: 'exclusive-warning' }, note) : null,
+    card.quotaUpdatedAt && lines.length ? h('div', { class: 'exclusive-sub' },
+      (note ? '上次读数 ' : '更新于 ') + exclusiveDate(card.quotaUpdatedAt)) : null);
+}
+
+// The current card first, then the order automatic switching tries.
+const byExclusiveOrder = (a, b) => (b.isCurrent === true) - (a.isCurrent === true) ||
+  (Date.parse(a.endsAt) || Infinity) - (Date.parse(b.endsAt) || Infinity) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
+// One switch node per window, so a click never loses focus to a rebuilt row.
+let autoRow, autoToggle, autoOp;
+function exclusiveAutoRow(view, busy, op) {
+  autoOp = op;
+  if (!autoRow) {
+    autoToggle = toggle({ checked: false, labelledby: 'exclusive-auto', fkey: 'exclusive-auto',
+      onChange: async (enabled, revert) => {
+        toggleBusy(autoToggle, true);
+        let ok = false;
+        try { ok = await autoOp('exclusive-auto', () => call('set_exclusive_auto_switch', { enabled })); }
+        finally { toggleBusy(autoToggle, false); }
+        if (!ok) revert();
+      } });
+    autoRow = h('div', { class: 'row exclusive-card exclusive-line' },
+      h('span', { id: 'exclusive-auto' }, '额度用完自动切换下一个账号'), autoToggle);
+  }
+  if (!autoToggle.hasAttribute('aria-disabled')) autoToggle.setAttribute('aria-checked', view.exclusiveAutoSwitch ? 'true' : 'false');
+  autoToggle.disabled = accountsLocked(view) || (!!busy && busy !== 'exclusive-auto');
+  return autoRow;
+}
+
+// Redraw at the next expiry, reset or countdown step while cards are shown.
+let exclusiveRedraw, exclusiveTimer;
+function scheduleExclusive(cards, now) {
+  clearTimeout(exclusiveTimer);
+  if (!exclusiveRedraw || !cards.length) return;
+  let next = 60000;
+  for (const a of cards) {
+    for (const t of [Date.parse(a.endsAt), ...(a.quota || []).map((w) => Date.parse(w.resetAt))]) {
+      if (t > now) next = Math.min(next, t - now + 50);
+    }
+    if (Date.parse(a.endsAt) - now < 60000) next = Math.min(next, 1000);
+  }
+  exclusiveTimer = setTimeout(() => exclusiveRedraw(), Math.max(next, 250));
+  exclusiveTimer?.unref?.();
 }
 
 // Server choice and the local installation may diverge while a switch is
 // pending, after a manual pause, or while a desktop app is still running.
-export function exclusiveRows(view, busy, op, now = Date.now()) {
+export function exclusiveRows(view, busy, op, now = viewNow(view)) {
   const locked = !!busy || accountsLocked(view);
-  const cards = view.exclusiveAccounts || [];
-  const usable = a => a.status === 'assigned' && Date.parse(a.endsAt) > now;
-  const rows = cards.map(a => {
-    const current = a.isCurrent && usable(a);
-    const status = current ? '正在使用' : usable(a) ? '可用' :
-      a.status === 'needs_relogin' ? '需重新授权' : Date.parse(a.endsAt) <= now ? '已到期' : '不可用';
+  const cards = (view.exclusiveAccounts || []).slice().sort(byExclusiveOrder);
+  const usable = (a) => a.status === 'assigned' && Date.parse(a.endsAt) > now;
+  scheduleExclusive(cards, now);
+  const items = cards.map((a) => {
+    const live = usable(a);
+    const current = a.isCurrent && live;
+    const empty = live && exclusiveExhausted(a, now);
+    const status = current ? (empty ? '正在使用 · 已耗尽' : '正在使用') : empty ? '已耗尽' : live ? '可用' :
+      a.status === 'needs_relogin' ? '需重新授权' : a.status === 'quota_pending' ? '核验中' :
+      Date.parse(a.endsAt) <= now ? '已到期' : '不可用';
+    const tone = empty || a.status === 'needs_relogin' ? 'exclusive-warning' : current ? 'exclusive-current' : '';
     const key = 'exclusive:' + a.id;
     const plan = a.planType === 'plus' ? 'Plus' : a.planType === 'pro' ? 'Pro' : '套餐未知';
     return h('div', { class: 'row exclusive-card', role: 'listitem' },
       h('div', { class: 'exclusive-line' },
-        h('strong', null, a.email), h('span', { class: current ? 'exclusive-current' : '' }, status)),
-      h('div', { class: 'exclusive-line' }, plan + ' · ' + exclusiveTerm(a.endsAt, now),
-        !current && usable(a) ? btn({
+        h('strong', null, a.email), h('span', { class: tone }, status)),
+      h('div', { class: 'exclusive-line exclusive-meta' }, plan + ' · ' + exclusiveLeft(a.endsAt, now),
+        !current && live && !empty ? btn({
           label: '切换到此账号', size: 'sm', variant: 'tonal', fkey: key,
           disabled: locked, busy: busy === key, busyLabel: '切换中…',
           onClick: () => op(key, () => call('set_exclusive_current', { id: a.id })),
         }) : null),
-      h('div', { class: 'num' }, '5 小时剩余 ' + exclusiveQuota(a, 18000, now) +
-        ' · 周额度剩余 ' + exclusiveQuota(a, 604800, now)),
-      a.quotaError ? h('div', { class: 'exclusive-warning' }, '额度暂时无法核验') : null);
+      exclusiveQuota(a, now),
+      h('div', { class: 'exclusive-sub' }, exclusiveDate(a.endsAt, true) + ' 到期'));
   });
-  if (!cards.some(usable)) rows.unshift(h('div', { class: 'list-empty' }, '暂无可用账号，请联系管理员'));
-  else if (view.exclusiveAllExhausted) rows.unshift(h('div', { class: 'row exclusive-card exclusive-warning' }, '所有账号额度都已用完，等待重置'));
-  rows.push(h('div', { class: 'row exclusive-card exclusive-line' },
-    h('span', { id: 'exclusive-auto' }, '额度用完自动切换下一个账号'),
-    toggle({ checked: view.exclusiveAutoSwitch, disabled: locked, labelledby: 'exclusive-auto', fkey: 'exclusive-auto',
-      onChange: enabled => op('exclusive-auto', () => call('set_exclusive_auto_switch', { enabled })) })));
-  rows.push(h('div', { class: 'row exclusive-card', role: 'status' }, '本机正在使用：' + (view.installedEmail || '未使用独享账号')));
+  const rows = [];
+  if (!cards.some(usable)) rows.push(h('div', { class: 'list-empty' }, '暂无可用账号，请联系管理员'));
+  else if (view.exclusiveAllExhausted) rows.push(h('div', { class: 'row exclusive-card exclusive-warning', role: 'status' }, '当前账号额度已用完，暂无已核实可用的替代账号'));
+  if (items.length) rows.push(h('div', { class: 'row exclusive-list', role: 'list', 'aria-label': '我的独享账号' }, ...items));
+  if (cards.some(usable)) rows.push(exclusiveAutoRow(view, busy, op));
+  rows.push(h('div', { class: 'row exclusive-card exclusive-meta', role: 'status' }, '本机正在使用：' + (view.installedEmail || '未使用独享账号')));
   return rows;
 }

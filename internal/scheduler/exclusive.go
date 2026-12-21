@@ -157,8 +157,10 @@ func (c *Coordinator) checkExclusiveLocked(ctx context.Context, id string, mayRe
 		if (usage.AccountID != "" && usage.AccountID != a.AccountID) || (usage.Email != "" && !strings.EqualFold(usage.Email, a.Email)) {
 			return fail("额度与授权账号不匹配，请重新授权", true)
 		}
+		// An explicit other plan is a verdict, not an outage. Stop delivery
+		// until the administrator confirms the subscription again.
 		if usage.PlanType != "" && store.ExclusivePlan(usage.PlanType) == "" {
-			return fail("当前套餐无法核验 Plus 或 Pro 额度", false)
+			return fail("额度返回的套餐不是 Plus 或 Pro，请确认订阅后重新授权", true)
 		}
 		return save(usage.PlanType, usage.Quota, "", false)
 	}

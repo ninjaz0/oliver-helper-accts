@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -23,6 +24,16 @@ func migrateExclusiveOwners(tx *sql.Tx) error {
         WHERE id IN (SELECT tenant_id FROM exclusive_accounts);
         DELETE FROM tenant_pools WHERE tenant_id IN (SELECT id FROM tenants WHERE user_kind='exclusive');`)
 	return err
+}
+
+// TenantUserKind reads only the user kind, without a write transaction.
+func (s *Store) TenantUserKind(tenant string) (string, error) {
+	var kind string
+	err := s.db.QueryRow(`SELECT user_kind FROM tenants WHERE id=?`, tenant).Scan(&kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return kind, err
 }
 
 // Check the existing bindings before replacing them. Sending pools:[] in the
@@ -72,6 +83,11 @@ func (s *Store) applyUserKindTx(tx *sql.Tx, id string, in TenantInput, old strin
 				return err
 			}
 			if err := cancelBudgetResumesTx(tx, id); err != nil {
+				return err
+			}
+			// Pool budgets cannot apply to exclusive cards. An administrator
+			// can still read or edit the retired rules.
+			if _, err := tx.Exec(`UPDATE budget_rules SET state='off',version=version+1 WHERE tenant_id=? AND state<>'off'`, id); err != nil {
 				return err
 			}
 		}

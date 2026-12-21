@@ -171,23 +171,27 @@ test('tabs clear their current identity when another tab changes the login', asy
 
 test('portal and admin use the effective current card and only assigned alternatives can be selected', () => {
   const active = { ...card, tenantId: user.id, status: 'assigned' };
-  const other = { ...active, id: 'e"><img src=x>' };
+  const other = { ...active, id: 'e"><img src=x>', quota: [{ seconds: 18000, remaining: 50, resetAt: later }, { seconds: 604800, remaining: 40 }] };
+  const empty = { ...active, id: 'empty' };
   const blocked = { ...active, id: 'blocked', status: 'needs_relogin' };
   const tenant = { ...user, exclusiveCurrentId: active.id, exclusiveAutoSwitch: true, exclusiveAllExhausted: true };
-  const cards = [active, other, blocked];
+  const cards = [other, empty, active, blocked];
   const html = exclusivePortal(cards, now, tenant);
   assert.equal(html.match(/当前使用/g).length, 1);
   assert.equal(html.match(/设为当前/g).length, 1);
   assert.match(html, /data-exclusive-current="e&quot;&gt;&lt;img src=x&gt;"/);
-  assert.doesNotMatch(html, /<img|data-exclusive-current="blocked"/);
+  assert.doesNotMatch(html, /<img|data-exclusive-current="blocked"|data-exclusive-current="empty"/);
+  assert.ok(html.indexOf('当前使用') < html.indexOf('data-exclusive-current'), 'current card is listed first');
+  assert.equal(html.match(/badge--warn">已耗尽/g).length, 2, 'exhausted cards carry a badge');
   assert.match(html, /data-exclusive-auto-switch[^>]*checked/);
-  assert.match(html, /所有账号额度都已用完，等待重置/);
+  assert.match(html, /当前账号额度已用完，暂无已核实可用的替代账号/);
   assert.match(html, /额度未知的账号不会被选中/);
   assert.match(renderExclusiveAdmin({ tenants: [tenant], exclusiveAccounts: cards }), /当前使用/);
   const fallback = exclusivePortal([{ ...active, isCurrent: true }], now, user);
   assert.match(fallback, /当前使用/);
-  assert.doesNotMatch(fallback, /设为当前|所有账号额度都已用完|\bchecked\b/);
-  assert.match(exclusivePortal([], now, user), /额度用完自动切换下一个账号/);
+  assert.doesNotMatch(fallback, /设为当前|当前账号额度已用完|\bchecked\b/);
+  assert.doesNotMatch(exclusivePortal([], now, user), /额度用完自动切换下一个账号/);
+  assert.match(exclusivePortal([{ ...other, planType: 'pro' }], now, user), /当前账号周额度用完时/);
   const busy = exclusivePortal(cards, now, tenant, true);
   assert.match(busy, /data-exclusive-auto-switch[^>]*disabled/);
   assert.match(busy, /data-exclusive-current[^>]*disabled/);
