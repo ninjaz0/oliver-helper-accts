@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/base64"
 	"errors"
 	"strings"
 	"testing"
@@ -324,5 +325,91 @@ func TestExclusiveOwnerReadsStayCheap(t *testing.T) {
 	state, err := s.ExclusiveState(f.tenant("regular"))
 	if err != nil || state.UserKind != UserKindPool || state.ExclusiveAccounts != nil {
 		t.Fatal("pool state", state, err)
+	}
+}
+
+// Automatic switching records leaving a card that needs a new login, though
+// no quota reading chose the replacement.
+func TestExclusiveAutoSwitchAuditsLostCard(t *testing.T) {
+	f := newPoolFixture(t)
+	s := f.st
+	u := exclusiveUser(t, s, "owner")
+	a := f.assign(u, "first", "plus")
+	b := f.assign(u, "second", "plus")
+	exclusiveOK(t, s.SetExclusiveCurrent(u, a, "tenant"))
+	exclusiveOK(t, s.SetExclusiveAutoSwitch(u, true, "tenant"))
+	if id := f.currentID(u); id != a {
+		t.Fatal("want first card current", id)
+	}
+	_, err := s.SaveExclusiveQuota(loadExclusiveTest(t, s, a), "plus", QuotaSnapshot{}, "授权已失效", true)
+	exclusiveOK(t, err)
+	exclusiveOK(t, s.EvaluateExclusive(u))
+	if id := f.currentID(u); id != b {
+		t.Fatal("want second card current", id)
+	}
+	var count int
+	var detail string
+	exclusiveOK(t, s.db.QueryRow(`SELECT count(*),coalesce(group_concat(detail),'') FROM audit_logs WHERE action='exclusive.auto_switch' AND tenant_id=?`, u).Scan(&count, &detail))
+	if count != 1 || detail != "from="+a+" to="+b+" 原因=当前账号需重新授权" {
+		t.Fatal(count, detail)
+	}
+}
+
+// A database from before login_verified keeps delivering logins whose
+// quota check already passed; an unchecked login still waits.
+func TestExclusiveLoginVerifiedBackfill(t *testing.T) {
+	f := newPoolFixture(t)
+	s := f.st
+	u := exclusiveUser(t, s, "owner")
+	checked := f.assign(u, "checked", "plus")
+	fresh, in := newExclusiveTest(t, s, "fresh@example.test")
+	exclusiveOK(t, s.SaveExclusiveLogin(fresh.ID, 0, in))
+	_, err := s.db.Exec(`ALTER TABLE exclusive_accounts DROP COLUMN login_verified`)
+	exclusiveOK(t, err)
+	exclusiveOK(t, s.initialize())
+	for id, want := range map[string]bool{checked: true, fresh.ID: false} {
+		var verified bool
+		exclusiveOK(t, s.db.QueryRow(`SELECT login_verified FROM exclusive_accounts WHERE id=?`, id).Scan(&verified))
+		if verified != want {
+			t.Fatal(id, verified)
+		}
+	}
+	if a := loadExclusiveTest(t, s, checked); a.Status != "assigned" {
+		t.Fatal(a.Status)
+	}
+}
+
+// Go's JSON and base64 decoders accept tokens that Codex refuses. Those get
+// the generated token instead, so Codex can always read auth.json.
+func TestDeliveryIDTokenMatchesCodexParser(t *testing.T) {
+	a := Account{Email: "card@example.test", ChatGPTAccountID: "ws-1", ChatGPTUserID: "user-1", PlanType: "plus"}
+	enc := func(v string) string { return base64.RawURLEncoding.EncodeToString([]byte(v)) }
+	jwt := func(payload string) string { return enc(`{"alg":"RS256"}`) + "." + enc(payload) + ".sig" }
+	good := jwt(`{"email":"Card@Example.test","https://api.openai.com/profile":{"email":"card@example.test"},` +
+		`"https://api.openai.com/auth":{"chatgpt_account_id":"ws-1","chatgpt_plan_type":"plus","chatgpt_account_is_fedramp":false}}`)
+	if deliveryIDToken(good, a) != good {
+		t.Fatal("readable login token replaced")
+	}
+	p := strings.Split(good, ".")
+	for name, bad := range map[string]string{
+		"padding":       p[0] + "." + p[1] + "==." + p[2],
+		"line break":    p[0] + "." + p[1][:4] + "\n" + p[1][4:] + "." + p[2],
+		"trailing bits": p[0] + ".e31." + p[2],
+		"no signature":  p[0] + "." + p[1] + ".",
+		"four parts":    good + ".x",
+		"null":          jwt(`null`),
+		"array":         jwt(`[]`),
+		"email type":    jwt(`{"email":5}`),
+		"auth type":     jwt(`{"https://api.openai.com/auth":"x"}`),
+		"fedramp type":  jwt(`{"https://api.openai.com/auth":{"chatgpt_account_is_fedramp":"no"}}`),
+		"profile type":  jwt(`{"https://api.openai.com/profile":{"email":1}}`),
+		"invalid utf8":  jwt("{\"email\":\"\xff\"}"),
+		"workspace":     jwt(`{"https://api.openai.com/auth":{"chatgpt_account_id":"ws-2"}}`),
+		"owner":         jwt(`{"email":"other@example.test"}`),
+	} {
+		got := deliveryIDToken(bad, a)
+		if got == bad || !codexReadable(got, a) {
+			t.Fatal(name, got)
+		}
 	}
 }

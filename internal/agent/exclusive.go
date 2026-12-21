@@ -132,9 +132,10 @@ func (c *Core) changeExclusive(ctx context.Context, method string, raw json.RawM
 	// Never install credentials or change a current marker from the HTTP reply.
 	if _, err = c.refreshCloudGrants(ctx); err != nil {
 		c.triggerGrantsRefresh()
-	} else {
-		// A disconnected device starts on the new card now, not at the next poll.
-		c.followExclusive(ctx)
+	} else if ctx.Err() == nil {
+		// A disconnected device starts on the new card now, not at the next
+		// poll. dispatch already holds opMu, so followExclusive would skip.
+		c.followExclusiveLocked()
 	}
 	snap := c.Snapshot()
 	c.emit("snapshot", snap)

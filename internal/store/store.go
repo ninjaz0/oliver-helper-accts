@@ -282,6 +282,14 @@ func (s *Store) initialize() error {
 			if column.table == "tenants" && column.name == "user_kind" {
 				addedUserKind = true
 			}
+			if column.table == "exclusive_accounts" && column.name == "login_verified" {
+				// A new login cleared the reading, so a kept Plus or Pro reading
+				// means a check already passed for the stored login.
+				if _, err := tx.Exec(`UPDATE exclusive_accounts SET login_verified=1
+					WHERE generation>0 AND needs_relogin=0 AND quota_json<>'' AND plan_type IN ('plus','pro')`); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	if _, err := tx.Exec(schemaSQL); err != nil {

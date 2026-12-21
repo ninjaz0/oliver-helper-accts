@@ -209,6 +209,9 @@ func TestExclusivePersonalSwitchHoldsDevice(t *testing.T) {
 	}
 	g.call(t, "switch_account", `{"source":"personal","id":"`+slots[0].ID+`"}`)
 	g.wait(t, "", "personal")
+	if !g.core.Snapshot().View.ExclusivePaused {
+		t.Fatal("paused device not shown as paused")
+	}
 	// The portal selects another card, and the scheduler keeps evaluating.
 	if err := g.db.SetExclusiveCurrent(g.tenant, b, "tenant"); err != nil {
 		t.Fatal(err)
@@ -237,5 +240,36 @@ func TestExclusivePersonalSwitchHoldsDevice(t *testing.T) {
 		t.Fatal("new card not listed as paused", g.core.Snapshot().CloudGrants)
 	}
 	g.call(t, "switch_account", `{"source":"cloud","id":"`+standby+`"}`)
+	g.wait(t, b, "second")
+	if g.core.Snapshot().View.ExclusivePaused {
+		t.Fatal("hosting device still shown as paused")
+	}
+}
+
+// Selecting a card on an idle device starts it before the call returns,
+// not at the next state poll about 15 seconds later.
+func TestExclusiveSelectionStartsIdleDevice(t *testing.T) {
+	g, ids := newExclusiveGateway(t, "first", "second")
+	a, b := ids[0], ids[1]
+	g.call(t, "login", `{"username":"demo","password":"password-managed-1"}`)
+	g.wait(t, a, "first")
+	g.waitAck(t, a)
+	// Without automatic switching, an expired card leaves the device idle.
+	g.offset.Store(int64(25 * time.Hour))
+	if err := g.sched.ExpireGrants(); err != nil {
+		t.Fatal(err)
+	}
+	g.wait(t, "", "personal")
+	until := time.Now().Add(5 * time.Second)
+	for s := g.core.Snapshot(); s.ConnectionState != "disconnected"; s = g.core.Snapshot() {
+		if time.Now().After(until) {
+			t.Fatal("device not idle after expiry", s.ConnectionState)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	g.call(t, "set_exclusive_current", `{"id":"`+b+`"}`)
+	if s := g.core.Snapshot(); s.ConnectionState == "disconnected" {
+		t.Fatalf("selection waits for the next poll: state=%s error=%s", s.ConnectionState, s.LastError)
+	}
 	g.wait(t, b, "second")
 }

@@ -104,6 +104,22 @@ func chooseExclusive(cards []*ExclusiveCard, stored string, now int64) exclusive
 	return c
 }
 
+// lostReason explains a switch away from a stored card that is neither
+// usable nor expired, so the scan never sampled a replacement for it.
+func lostReason(cards []*ExclusiveCard, stored string) string {
+	i := slices.IndexFunc(cards, func(a *ExclusiveCard) bool { return a.ID == stored })
+	switch {
+	case i < 0:
+		return "当前账号已收回"
+	case cards[i].Status == "needs_relogin":
+		return "当前账号需重新授权"
+	case cards[i].Status == "quota_pending":
+		return "当前账号额度待核验"
+	default:
+		return "当前账号不可用"
+	}
+}
+
 // Without automatic switching, losing the selected card ends delivery
 // until it is authorized again or the owner selects a new one. With it,
 // report the card that the next evaluation adopts.
@@ -293,7 +309,10 @@ func (s *Store) evaluateExclusiveTx(tx *sql.Tx, tenant string, now int64) (bool,
 		return false, err
 	}
 	if c.next == "" {
-		return true, nil
+		if stored == "" {
+			return true, nil // a first selection is not a switch
+		}
+		return true, s.recordAuditTx(tx, tenant, "scheduler", "exclusive.auto_switch", "exclusive", next, fmt.Sprintf("from=%s to=%s 原因=%s", stored, next, lostReason(cards, stored)), now)
 	}
 	from := c.current
 	if c.reason == "账号到期" {

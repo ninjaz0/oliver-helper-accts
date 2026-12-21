@@ -49,6 +49,9 @@ type SnapshotView struct {
 
 	// The cloud rows are the start controls when a choice is required.
 	ChooseHostingAccount bool `json:"chooseHostingAccount,omitempty"`
+	// This device ignores the selected card until the user starts hosting
+	// here, so a switch changes only the other devices.
+	ExclusivePaused bool `json:"exclusivePaused,omitempty"`
 }
 
 type AccountSwitcherItem struct {

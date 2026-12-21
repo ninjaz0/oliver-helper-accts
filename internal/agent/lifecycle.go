@@ -97,6 +97,7 @@ type LifecycleSnapshot struct {
 	DesktopPhase          string            `json:"desktopPhase,omitempty"`
 	ServerUpgradeRequired bool              `json:"serverUpgradeRequired"`
 	ProtocolVersion       int               `json:"protocolVersion"`
+	ExclusiveHold         bool              `json:"exclusiveHold,omitempty"`
 }
 
 func (l *Lifecycle) discardLegacyBusy() {
@@ -152,6 +153,7 @@ func (c *Core) lifecycleSnapshot() LifecycleSnapshot {
 	l := c.life
 	s := LifecycleSnapshot{DesktopPhase: c.desktopStatusLocked(), ProtocolVersion: 2, HostMode: c.HostMode, Intent: l.Intent, Epoch: l.Epoch, Conflicts: map[string]string{}, Phase: "idle", ServerUpgradeRequired: c.upgradeRequired}
 	s.WaitingForAccount = l.BudgetWait != nil && c.permitted()
+	s.ExclusiveHold = l.ExclusiveHold
 	if l.PendingReturn != nil {
 		p := *l.PendingReturn
 		s.PendingReturn = &p

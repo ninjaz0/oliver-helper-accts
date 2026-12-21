@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
@@ -109,15 +110,52 @@ func (s *Store) DeliveryTokens(id, tenant string) (Account, vault.TokenBundle, e
 	return a, b, nil
 }
 
-// Codex refuses an auth.json whose id_token is not a three-part JWT, so the
-// login's own id_token is delivered as pooled shares do. A card stored without
-// one gets an unsigned token that carries only the card's identity.
+// codexClaims are the id_token claims Codex reads. Every claim is optional,
+// but Codex rejects the whole auth.json when a present one has another type.
+type codexClaims struct {
+	Email   *string `json:"email"`
+	Profile *struct {
+		Email *string `json:"email"`
+	} `json:"https://api.openai.com/profile"`
+	Auth *struct {
+		PlanType  *string `json:"chatgpt_plan_type"`
+		UserID    *string `json:"chatgpt_user_id"`
+		LegacyID  *string `json:"user_id"`
+		AccountID *string `json:"chatgpt_account_id"`
+		FedRAMP   *bool   `json:"chatgpt_account_is_fedramp"`
+	} `json:"https://api.openai.com/auth"`
+}
+
+// codexReadable applies Codex's parse: three non-empty parts and a strict,
+// unpadded base64url JSON object. Go's decoder alone also accepts line
+// breaks and loose trailing bits, which Codex refuses.
+func codexReadable(token string, a Account) bool {
+	p := strings.Split(token, ".")
+	if len(p) != 3 || p[0] == "" || p[1] == "" || p[2] == "" || strings.ContainsAny(p[1], "\r\n") {
+		return false
+	}
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(p[1])
+	if err != nil || !utf8.Valid(raw) {
+		return false
+	}
+	var object map[string]json.RawMessage
+	var c codexClaims
+	if json.Unmarshal(raw, &object) != nil || object == nil || json.Unmarshal(raw, &c) != nil {
+		return false
+	}
+	// Saving the login already compared its identity; never describe another.
+	if c.Email != nil && a.Email != "" && !strings.EqualFold(*c.Email, a.Email) {
+		return false
+	}
+	return c.Auth == nil || c.Auth.AccountID == nil || a.ChatGPTAccountID == "" || *c.Auth.AccountID == a.ChatGPTAccountID
+}
+
+// Codex refuses an auth.json whose id_token it cannot parse, so the login's
+// own id_token is delivered as pooled shares do. A card stored without a
+// readable one gets an unsigned token that carries only the card's identity.
 func deliveryIDToken(stored string, a Account) string {
-	if p := strings.Split(stored, "."); len(p) == 3 && p[0] != "" && p[2] != "" {
-		var claims map[string]any
-		if raw, err := base64.RawURLEncoding.DecodeString(p[1]); err == nil && json.Unmarshal(raw, &claims) == nil && claims != nil {
-			return stored
-		}
+	if codexReadable(stored, a) {
+		return stored
 	}
 	auth := map[string]string{}
 	for k, v := range map[string]string{"chatgpt_account_id": a.ChatGPTAccountID, "chatgpt_user_id": a.ChatGPTUserID, "user_id": a.ChatGPTUserID, "chatgpt_plan_type": a.PlanType} {

@@ -1255,7 +1255,9 @@ function scheduleExclusive(cards, now) {
     for (const t of [Date.parse(a.endsAt), ...(a.quota || []).map((w) => Date.parse(w.resetAt))]) {
       if (t > now) next = Math.min(next, t - now + 50);
     }
-    if (Date.parse(a.endsAt) - now < 60000) next = Math.min(next, 1000);
+    // Count down each second only before expiry; an expired card waits for a snapshot.
+    const end = Date.parse(a.endsAt);
+    if (end > now && end - now < 60000) next = Math.min(next, 1000);
   }
   exclusiveTimer = setTimeout(() => exclusiveRedraw(), Math.max(next, 250));
   exclusiveTimer?.unref?.();
@@ -1293,6 +1295,7 @@ export function exclusiveRows(view, busy, op, now = viewNow(view)) {
   const rows = [];
   if (!cards.some(usable)) rows.push(h('div', { class: 'list-empty' }, '暂无可用账号，请联系管理员'));
   else if (view.exclusiveAllExhausted) rows.push(h('div', { class: 'row exclusive-card exclusive-warning', role: 'status' }, '当前账号额度已用完，暂无已核实可用的替代账号'));
+  if (view.exclusivePaused && cards.some(usable)) rows.push(h('div', { class: 'row exclusive-card exclusive-meta', role: 'note' }, '本机已暂停托管：切换账号不会更换本机登录，点击「开启托管」后才会使用当前账号。'));
   if (items.length) rows.push(h('div', { class: 'row exclusive-list', role: 'list', 'aria-label': '我的独享账号' }, ...items));
   if (cards.some(usable)) rows.push(exclusiveAutoRow(view, busy, op));
   rows.push(h('div', { class: 'row exclusive-card exclusive-meta', role: 'status' }, '本机正在使用：' + (view.installedEmail || '未使用独享账号')));

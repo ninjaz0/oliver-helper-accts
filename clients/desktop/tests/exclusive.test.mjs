@@ -21,11 +21,11 @@ globalThis.Node = Element;
 globalThis.document = { documentElement: new Element('html'), createElement: tag => new Element(tag),
   createElementNS: (_, tag) => new Element(tag), createTextNode: value => ({ text: value }) };
 const calls = [];
-globalThis.window = { attachErrorLog() {}, Call: { ByName: (...args) => calls.push(args) } };
+globalThis.window = { attachErrorLog() {}, Call: { ByName: (...args) => calls.push(args) }, Events: { On() {} } };
 const source = (await readFile(new URL('../frontend/ui.js', import.meta.url), 'utf8'))
-  .replace("import { Call, Events } from '/wails/runtime.js';", 'const {Call} = window;')
+  .replace("import { Call, Events } from '/wails/runtime.js';", 'const {Call, Events} = window;')
   .replace("export { NoticeQueue } from './notices.js';", '');
-const { exclusiveRows, exclusiveExhausted, stampSnapshot } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+const { exclusiveRows, exclusiveExhausted, stampSnapshot, createSession } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
 const now = Date.parse('2026-12-21T10:00:00Z');
 const card = { id: 'a', email: '<img src=x onerror=alert(1)>', status: 'assigned', planType: 'pro',
   endsAt: '2026-12-23T10:00:00Z', quota: [{seconds: 604800, remaining: 0}] };
@@ -92,4 +92,28 @@ test('exclusive switch and preference send only selected ID or boolean', async (
   assert.equal(toggle.disabled, false, 'the switch keeps focus during its own write');
   assert.equal(toggle, render(null).find(n => n.attrs.role === 'switch'), 'one switch node across renders');
   assert.equal(open.exclusiveAccounts[1].isCurrent, undefined);
+});
+
+test('a paused device says a switch does not change this computer', () => {
+  const live = { ...card, isCurrent: true, quota: [{ seconds: 604800, remaining: 50 }] };
+  const hint = v => texts(exclusiveRows(v, null, null, now)).includes('本机已暂停托管');
+  assert.ok(hint({ exclusiveAccounts: [live], exclusivePaused: true }));
+  assert.ok(!hint({ exclusiveAccounts: [live] }));
+  assert.ok(!hint({ exclusiveAccounts: [{ ...live, endsAt: '2026-12-20T10:00:00Z' }], exclusivePaused: true }), 'no card to switch to');
+});
+
+// Keep last: the session hook stays set for the rest of this file.
+test('an expired card waits for a snapshot instead of redrawing every second', () => {
+  const delays = [];
+  const real = globalThis.setTimeout;
+  globalThis.setTimeout = (_, ms) => { delays.push(ms); return 0; };
+  try {
+    createSession(() => {});
+    exclusiveRows({ exclusiveAccounts: [{ ...card, endsAt: '2026-12-21T09:59:00Z' }] }, null, null, now);
+    exclusiveRows({ exclusiveAccounts: [{ ...card, endsAt: '2026-12-21T10:00:30Z' }] }, null, null, now);
+  } finally {
+    globalThis.setTimeout = real;
+    createSession(null);
+  }
+  assert.deepEqual(delays, [60000, 1000]);
 });
