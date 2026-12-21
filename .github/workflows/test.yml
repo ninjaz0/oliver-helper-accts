@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          # The desktop module needs the newer Go (1.26); the root module (1.25) builds with it too.
+          # The desktop module needs the newer Go (1.26); the root module (1.26) uses the same toolchain.
           go-version-file: clients/desktop/go.mod
           # Key the module cache on both modules, not just the root go.sum.
           cache-dependency-path: |
@@ -64,7 +64,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          # The desktop module needs the newer Go (1.26); the root module (1.25) builds with it too.
+          # The desktop module needs the newer Go (1.26); the root module (1.26) uses the same toolchain.
           go-version-file: clients/desktop/go.mod
           # Key the module cache on both modules, not just the root go.sum.
           cache-dependency-path: |
