@@ -505,11 +505,12 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
 .rail__ver-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
 
 .content { position: absolute; inset: 0 0 0 var(--rail-width); display: flex; flex-direction: column; background: var(--canvas); }
+/* Keep the macOS title row at y=24..52, independent of the compact toolbar. */
 .page-head {
-  flex: none; height: var(--titlebar-height); padding: 0 24px; display: flex; align-items: center; gap: 10px;
+  flex: none; height: 64px; padding: 24px 24px 12px; display: flex; align-items: center; gap: 10px;
   --wails-draggable: drag;
 }
-[data-platform="windows"] .page-head { padding-top: 8px; --wails-draggable: none; }
+[data-platform="windows"] .page-head { height: var(--titlebar-height); padding: 8px 24px 0; --wails-draggable: none; }
 .page-head__title { margin: 0; font: var(--fw-semibold) var(--fs-display)/var(--lh-display) var(--font-sans); color: var(--ink-1); }
 .page-head .pill { --wails-draggable: no-drag; }
 .page-head__actions { margin-left: auto; display: flex; gap: 8px; --wails-draggable: no-drag; }

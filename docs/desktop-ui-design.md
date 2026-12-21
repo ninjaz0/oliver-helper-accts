@@ -1019,7 +1019,7 @@ background: var(--shell-bg); border-radius: var(--r-window); overflow: hidden;
 ```
 x: 0        84                                                  640
    ┌────────┬────────────────────────────────────────────────────┐ y=0
-   │ ● ● ●  │  账号  ● 在线                      [刷新] [登录]    │ 页头 40（可拖动）
+   │ ● ● ●  │  账号  ● 在线                      [刷新] [登录]    │ 页头 64（可拖动）
    │ (40)   ├────────────────────────────────────────────────────┤
    │ ╭────╮ │  （提示区）                                         │
    │ │ 👤 │ │  云端账号                           [⇄ 申请换号]    │ 分区标题 28
@@ -1086,11 +1086,11 @@ x: 0        84                                                  640
 **内容区 `.content`**（macOS x 84–640，Windows x 80–640）
 
 - **页头**
-  - macOS 高 40，`padding:0 24px`，`display:flex; align-items:center; gap:10px`。标题行的中线在 y=20，与红绿灯中心齐平。整个页头可拖动，按钮除外（按钮设 `--wails-draggable: no-drag`）。
-  - Windows：高 56，上内边距 8。
+  - macOS 高 64，`padding:24px 24px 12px`。标题行占 y=24..52，上边距和左右边距均为 24。滚动区另留 4px，内容从 y=68 开始。整个页头可拖动，按钮除外（按钮设 `--wails-draggable: no-drag`）。
+  - Windows 高 56，`padding:8px 24px 0`。
   - 标题 20/28、600。
   - 右侧 `margin-left:auto` 放页面级操作按钮（`btn--sm`，最多 2 个）。
-- **滚动区**：页头以下，`overflow-y:auto; padding: 4px 24px 24px`，内容宽 512。各分区之间间距 20。
+- **滚动区**：页头以下，`overflow-y:auto; padding: 4px 24px 24px`，内容宽度 macOS 508、Windows 512。各分区之间间距 20。
 - **分区标题**：高 28，`display:flex; align-items:center; justify-content:space-between`，文字 12/16、600、`ink-2`。分区标题和下面的卡片间距 4。
 - **设置行 `.setting-row`**：最小高度 44，内边距 `0 12px`，圆角 10，`gap:12px`。
   - 左侧文字列：标题 body/20、500、`ink-1`；可选说明 12/16、`ink-3`。
@@ -1243,7 +1243,7 @@ Go 端要监听这两个设置的变化（macOS：`NSWorkspaceAccessibilityDispl
 
 macOS 弹窗如果 Wails 只提供通用的半透明材质，而不是 `.popover` 材质，也可以接受：上面叠的 72% canvas 色调层会把不同材质的差异抹平。
 
-**可拖动区域**：设置窗和登录窗的顶部 52px，用 `--wails-draggable: drag`。区域内所有可交互元素设为 `no-drag`。
+**可拖动区域**：设置窗导航栏顶部 40px 和整个页头（64px），登录窗顶部 52px，用 `--wails-draggable: drag`。区域内所有可交互元素设为 `no-drag`。
 
 ### 7.2 首帧不闪烁的握手
 
