@@ -208,18 +208,14 @@ func (s *Store) IngestBatch(tenantID, deviceID string, req usage.UsageBatchReque
 	return resp, nil
 }
 
-// withinGrant enforces starts_at <= ts <= max(closed_at, ends_at) + 120s.
+// Actual closure supersedes the scheduled end. The grace period applies to
+// the event timestamp, independent of when a queued batch reaches the gateway.
 func withinGrant(g GrantAuth, loggedMs int64) bool {
 	if loggedMs < g.StartsAt*1000 {
 		return false
 	}
-	var upperSec int64
-	switch {
-	case g.ClosedAt > 0 && g.EndsAt > 0:
-		upperSec = max(g.ClosedAt, g.EndsAt)
-	case g.ClosedAt > 0:
-		upperSec = g.ClosedAt
-	case g.EndsAt > 0:
+	upperSec := g.ClosedAt
+	if upperSec == 0 {
 		upperSec = g.EndsAt
 	}
 	return upperSec <= 0 || loggedMs <= upperSec*1000+grantGraceMs

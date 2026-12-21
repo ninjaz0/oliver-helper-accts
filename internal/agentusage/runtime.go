@@ -40,9 +40,10 @@ type session struct {
 	status              StatusSnapshot
 	prev                *Evidence
 	confirmedHomes      []home
+	settle              *closingScan
 	lastHomes           []string
 	processEvidence     *Evidence
-	processSafe         bool
+	processSafeSince    time.Time
 	lastProbe, nextScan time.Time
 	gap                 time.Duration
 }
@@ -226,11 +227,15 @@ func (s *session) tick(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	s.processEvidence = nil
 	prior, confirmed := s.prev, s.confirmedHomes
 	// Resolving the client locks the Core and rebuilds TLS. A queue may
 	// survive a restart, so check it even when no grant is active.
-	grant := prior != nil || s.ev.Load().valid(s.cfg.Now(), s.cfg.NowMono())
+	evNow := s.ev.Load()
+	if s.settle != nil && !sameEvidence(evNow, s.settle.stopped) {
+		s.settle = nil
+	}
+	settleDue := s.settle != nil && !s.cfg.Now().Before(s.settle.due)
+	grant := prior != nil || evNow.valid(s.cfg.Now(), s.cfg.NowMono())
 	var pending bool
 	if !grant && s.cfg.HTTPProvider != nil {
 		if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM usage_outbox WHERE state=0)").Scan(&pending); err != nil {
@@ -239,7 +244,7 @@ func (s *session) tick(ctx context.Context) error {
 	}
 	var c HTTPClientSnapshot
 	var enrolled string
-	if (grant || pending) && s.cfg.HTTPProvider != nil {
+	if (grant || pending || settleDue) && s.cfg.HTTPProvider != nil {
 		c = s.cfg.HTTPProvider()
 		if c.Client != nil {
 			defer c.Client.CloseIdleConnections()
@@ -248,7 +253,7 @@ func (s *session) tick(ctx context.Context) error {
 			enrolled = namespace(c.ServerURL, c.TenantID, c.DeviceID)
 		}
 		c.OK = enrolled != ""
-		if c.OK && !grant {
+		if c.OK && !grant && !(settleDue && enrolled == s.ns) {
 			if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM usage_outbox WHERE target_ns=? AND state=0)", enrolled).Scan(&c.OK); err != nil {
 				return err
 			}
@@ -296,8 +301,21 @@ func (s *session) tick(ctx context.Context) error {
 	if prior != nil && s.prev == nil && c.OK && sameEvidence(ev, s.ev.Load()) && !ev.valid(now, s.cfg.NowMono()) &&
 		s.status.EnabledByServer && len(s.key) > 0 &&
 		namespace(prior.ServerURL, prior.TenantID, prior.DeviceID) == s.ns {
-		if err := s.scanClosed(ctx, ev, prior, confirmed, now); err != nil {
+		tail := &closingScan{prior: prior, stopped: ev, homes: confirmed, due: now.Add(time.Duration(usage.LegacyPendingIdleMs) * time.Millisecond)}
+		if err := s.scanClosed(ctx, tail, now); err != nil {
 			return err
+		}
+		if len(tail.pending) != 0 {
+			s.settle = tail
+		}
+	} else if settleDue {
+		tail := s.settle
+		s.settle = nil
+		if c.OK && s.status.EnabledByServer && len(s.key) != 0 && sameEvidence(ev, tail.stopped) &&
+			namespace(tail.prior.ServerURL, tail.prior.TenantID, tail.prior.DeviceID) == s.ns {
+			if err := s.scanClosed(ctx, tail, now); err != nil {
+				return err
+			}
 		}
 	}
 	if scan {
@@ -335,15 +353,27 @@ func (s *session) tick(ctx context.Context) error {
 	return nil
 }
 
+type closingScan struct {
+	prior, stopped *Evidence
+	homes          []home
+	due            time.Time
+	pending        map[string]bool
+}
+
 // A stop can fall between the last successful probe and the next scan.
-// Reuse the bounded file parser once, without reopening or extending coverage.
+// One delayed pass is restricted to files with a confirmed pending legacy
+// event, allowing a matching response record to supersede it before flush.
 // Only the frozen intervals in SQL can authorize an event. Never estimate
 // legacy events based on a process check performed after handback.
-func (s *session) scanClosed(ctx context.Context, ev, prior *Evidence, homes []home, now time.Time) error {
+func (s *session) scanClosed(ctx context.Context, tail *closingScan, now time.Time) error {
 	closed := *s
-	closed.prev = prior // creator identity for cursor redaction only
-	r := round{session: &closed, ctx: ctx, files: map[string]bool{}, remaining: MaxRoundBytes}
-	for _, h := range homes {
+	closed.prev = tail.prior // creator identity for cursor redaction only
+	r := round{session: &closed, ctx: ctx, files: map[string]bool{}, remaining: MaxRoundBytes, only: tail.pending}
+	if r.only == nil {
+		tail.pending = make(map[string]bool)
+		r.pending = tail.pending
+	}
+	for _, h := range tail.homes {
 		if !h.initialized || h.from >= h.to {
 			continue
 		}
@@ -361,7 +391,7 @@ func (s *session) scanClosed(ctx context.Context, ev, prior *Evidence, homes []h
 				if err != nil {
 					return err
 				}
-				if ctx.Err() != nil || !sameEvidence(s.ev.Load(), ev) {
+				if ctx.Err() != nil || !sameEvidence(s.ev.Load(), tail.stopped) {
 					return io.EOF
 				}
 				if entry.IsDir() {

@@ -466,6 +466,15 @@ func TestDeviceStatusAndSync(t *testing.T) {
 	if sum.DeviceStates[usage.StateActive] != 1 || len(sum.DeviceStates) != 1 {
 		t.Fatalf("device states: %+v", sum.DeviceStates)
 	}
+	s.SetNow(fixedClock(s.Now().Add(collectorTimeout)))
+	rows, err := s.TenantDeviceStatuses("t1")
+	if err != nil || len(rows) != 1 || rows[0].CollectionState != usage.StatePartial {
+		t.Fatalf("expired collector: %+v %v", rows, err)
+	}
+	sum, err = s.TenantSummary("t1", wideFilter())
+	if err != nil || sum.DeviceStates[usage.StatePartial] != 1 || sum.DeviceStates[usage.StateActive] != 0 {
+		t.Fatalf("expired summary: %+v %v", sum.DeviceStates, err)
+	}
 }
 
 // 4. Tenant scope hard-rejects empty tenant and isolates tenants.
@@ -1319,5 +1328,12 @@ func TestTakeBatchBounded(t *testing.T) {
 	q, a = s.takeBatch(nil, nil)
 	if len(q) != quotaQueueCap-auxBatchMax || len(a) != 0 {
 		t.Fatalf("second batch: quotas=%d acts=%d", len(q), len(a))
+	}
+}
+
+func TestEarlyGrantClosureBoundsUsage(t *testing.T) {
+	g := GrantAuth{StartsAt: 50, ClosedAt: 100, EndsAt: 500}
+	if !withinGrant(g, 220000) || withinGrant(g, 220001) {
+		t.Fatal("early closure must cap event time even before scheduled expiry")
 	}
 }

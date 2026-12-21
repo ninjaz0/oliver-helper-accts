@@ -33,7 +33,7 @@ const (
 
 	usageLimitWindow       = 10 * time.Minute
 	usageBatchDeviceLimit  = 60
-	usageBatchTenantLimit  = 300
+	usageBatchTenantLimit  = 60 * (int(usageLimitWindow/time.Second) / usageMinIntervalSeconds) // 60 continuously reporting devices
 	usageStatusDeviceLimit = 12
 	usageLimiterSweepEvery = time.Minute
 )

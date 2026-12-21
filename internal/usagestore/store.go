@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	_ "time/tzdata" // Keep the ledger available on hosts without a zoneinfo database.
 
 	_ "modernc.org/sqlite"
 )

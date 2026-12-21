@@ -296,7 +296,9 @@ func (s *session) upload(ctx context.Context, c HTTPClientSnapshot, now time.Tim
 				s.deferUpload(now, "invalid_ack", "")
 				return nil
 			}
-			s.status.LastSyncAt = now.UTC().Format(time.RFC3339)
+			if len(res.Accepted)+len(res.Duplicate) > 0 {
+				s.status.LastSyncAt = now.UTC().Format(time.RFC3339)
+			}
 		default:
 			return nil
 		}
@@ -308,7 +310,10 @@ func (s *session) upload(ctx context.Context, c HTTPClientSnapshot, now time.Tim
 
 func (s *session) sendStatus(ctx context.Context, c HTTPClientSnapshot, now time.Time) {
 	st := s.status
-	if now.Before(s.statusRetry) || now.Before(s.lastStatus.Add(min(time.Minute, s.cfg.StatusInterval))) ||
+	// The last active-to-idle transition has no subsequent periodic tick
+	// with a client. Send this final report even within the debounce window.
+	stopped := s.prev == nil && s.lastState == usage.StateActive && st.State != usage.StateActive
+	if now.Before(s.statusRetry) || !stopped && now.Before(s.lastStatus.Add(min(time.Minute, s.cfg.StatusInterval))) ||
 		(s.lastState == st.State && now.Before(s.nextStatus)) {
 		return
 	}

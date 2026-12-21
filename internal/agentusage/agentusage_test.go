@@ -536,7 +536,7 @@ func TestLegacyProcessCheckOncePerTick(t *testing.T) {
 			t.Fatal(started)
 		}
 		calls++
-		return calls > 1, true
+		return calls > 2, true
 	}
 	f.step(0)
 	for i := range 2 {
@@ -545,7 +545,7 @@ func TestLegacyProcessCheckOncePerTick(t *testing.T) {
 			f.write(prefix, legacyMeta+f.event(prefix+"1", 1)+f.event(prefix+"2", 1))
 		}
 		f.step(2)
-		if calls != i+1 || len(f.batches) != 1 || len(f.batches[0].Events) != 4 {
+		if calls != i+2 || len(f.batches) != 1 || len(f.batches[0].Events) != 4 {
 			t.Fatal(calls, f.batches)
 		}
 	}
@@ -587,5 +587,110 @@ func TestIdleForeignQueueNoRequests(t *testing.T) {
 	f.step(2)
 	if len(f.batches) != 2 || f.Snapshot().PendingOutbox != 0 {
 		t.Fatal(f.batches, f.Snapshot())
+	}
+}
+
+func TestFinalStatusAfterStop(t *testing.T) {
+	f := newFixture(t)
+	f.step(0)
+	for i := 0; i < 4; i++ {
+		f.step(15)
+	}
+	if f.reports[len(f.reports)-1].State != usage.StateActive {
+		t.Fatal("invalid precondition", f.reports)
+	}
+	f.PublishEvidence(Evidence{RunID: "run", Revision: 2})
+	for i := 0; i < 50; i++ {
+		f.step(15)
+	}
+	if f.reports[len(f.reports)-1].State == usage.StateActive {
+		t.Errorf("12min+ after stop, local=%s, reports=%+v", f.Snapshot().State, f.reports)
+	}
+}
+
+func TestEstimateAfterStaleProcess(t *testing.T) {
+	f := newFixture(t)
+	f.SetLocalOptions(LocalOptions{LegacyEstimation: true})
+	stale := true
+	f.cfg.HasStaleProcess = func(time.Time) (bool, bool) { return stale, true }
+	f.step(0)
+	f.write("a", legacyMeta+f.event("oldproc", 1))
+	f.step(2)
+	if len(f.batches) != 0 {
+		t.Fatal("invalid precondition")
+	}
+	f.write("a", f.event("same-oldproc-last-response", 1))
+	stale = false
+	f.step(2)
+	if len(f.batches) != 0 {
+		t.Errorf("old pre-takeover Codex process exited before next scan, posted %+v", f.batches)
+	}
+	f.write("a", f.event("after-safe-probe", 1))
+	f.step(2)
+	if len(f.batches) != 1 || len(f.batches[0].Events) != 1 {
+		t.Fatal(f.batches)
+	}
+}
+
+func TestRejectedBatchDoesNotAdvanceSync(t *testing.T) {
+	f := newFixture(t)
+	f.reply = func(b usage.UsageBatchRequest) (int, string, usage.UsageBatchResponse) {
+		return 200, "", usage.UsageBatchResponse{Rejected: []usage.RejectedEvent{{EID: b.Events[0].EID, Reason: "outside_grant_window"}}}
+	}
+	f.prepare(1)
+	if f.Snapshot().LastSyncAt != "" {
+		t.Errorf("all rejected, LastSyncAt=%s", f.Snapshot().LastSyncAt)
+	}
+}
+
+func TestPendingAfterStop(t *testing.T) {
+	for _, followup := range []bool{true, false} {
+		t.Run(fmt.Sprint("response=", followup), func(t *testing.T) {
+			f := newFixture(t)
+			f.step(0)
+			line := fmt.Sprintf(`{"type":"token_count","timestamp":%q,"info":{"last_token_usage":{"input_tokens":10,"output_tokens":2},"total_token_usage":{"input_tokens":10,"output_tokens":2}}}`+"\n", f.now.Add(time.Second).Format(time.RFC3339))
+			f.write("a", meta+line)
+			f.step(2)
+			f.PublishEvidence(Evidence{RunID: "run", Revision: 2})
+			f.step(2)
+			if len(f.batches) != 0 {
+				t.Fatal("flushed too early")
+			}
+			f.write("unrelated", meta+f.event("unrelated", -3))
+			want := usage.SourceLegacyTokenCount
+			if followup {
+				f.write("a", f.event("confirmed-request", -3))
+				want = usage.SourceResponseRecord
+			}
+			f.step(30)
+			f.step(30)
+			if len(f.batches) != 1 || len(f.batches[0].Events) != 1 || f.batches[0].Events[0].Source != want {
+				t.Fatal(f.batches)
+			}
+		})
+	}
+}
+
+func TestLargeBaselineDefersNewFilesUntilConfig(t *testing.T) {
+	f := newFixture(t)
+	for i := 0; i < MaxRoundFiles+1; i++ {
+		f.write(fmt.Sprintf("a%03d", i), "old\n")
+	}
+	f.client.Client.Transport = transport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/agent/v1/usage/config" && f.now.Before(f.evidence.StartedAt.Add(30*time.Second)) {
+			return &http.Response{StatusCode: 503, Header: http.Header{"Retry-After": []string{"30"}}, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+		}
+		return f.request(req)
+	})
+	f.step(0)
+	p := f.write("z", meta+f.event("fresh", 1))
+	check(t, os.Chtimes(p, f.now.Add(time.Second), f.now.Add(time.Second)))
+	f.step(3)
+	f.step(15)
+	f.step(15)
+	f.step(3)
+	f.step(3)
+	if len(f.batches) != 1 {
+		t.Fatalf("new managed session created during multi-pass baseline with config unavailable, got batches=%d, health=%s", len(f.batches), f.Snapshot().State)
 	}
 }

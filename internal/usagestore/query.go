@@ -28,6 +28,11 @@ const (
 	ByModel   = "model"
 
 	defaultQueryRange = 30 * 24 * time.Hour
+
+	// Clients send a report every five minutes. After two missed updates
+	// do not present a stopped or crashed collector as currently active.
+	collectorTimeout  = 10 * time.Minute
+	effectiveStateSQL = `CASE WHEN collection_state = 'active' AND updated_at <= ? THEN 'partial' ELSE collection_state END`
 )
 
 // UsageTotals are observed token sums. Cached/cache-write are subsets of
@@ -374,8 +379,8 @@ func (s *Store) summary(raw QueryFilter) (SummaryResult, error) {
 		return SummaryResult{}, err
 	}
 
-	q := "SELECT collection_state, COUNT(*) FROM usage_device_status WHERE 1 = 1"
-	var args []any
+	q := "SELECT " + effectiveStateSQL + ", COUNT(*) FROM usage_device_status WHERE 1 = 1"
+	args := []any{s.Now().Add(-collectorTimeout).Unix()}
 	if f.TenantID != "" {
 		q += " AND tenant_id = ?"
 		args = append(args, f.TenantID)
@@ -384,7 +389,7 @@ func (s *Store) summary(raw QueryFilter) (SummaryResult, error) {
 		q += " AND device_id = ?"
 		args = append(args, f.DeviceID)
 	}
-	st, err := tx.Query(q+" GROUP BY collection_state", args...)
+	st, err := tx.Query(q+" GROUP BY 1", args...)
 	if err != nil {
 		return SummaryResult{}, err
 	}
@@ -516,10 +521,10 @@ func (s *Store) breakdown(raw QueryFilter) ([]BreakdownRow, error) {
 }
 
 func (s *Store) deviceStatuses(tenantID string) ([]DeviceStatusRow, error) {
-	q := `SELECT device_id, tenant_id, collection_state, collector_version, last_sync_at, covered_seconds_24h,
+	q := `SELECT device_id, tenant_id, ` + effectiveStateSQL + `, collector_version, last_sync_at, covered_seconds_24h,
 		gap_not_managed_min, gap_agent_down_min, oversize_lines, unknown_format, dropped_outbox, updated_at
 		FROM usage_device_status`
-	var args []any
+	args := []any{s.Now().Add(-collectorTimeout).Unix()}
 	if tenantID != "" {
 		q += " WHERE tenant_id = ?"
 		args = append(args, tenantID)

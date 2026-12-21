@@ -197,6 +197,7 @@ func (s *session) probe(now time.Time, enrolled string) ([]home, error) {
 	if len(homes) > 0 {
 		s.prev = ev
 	}
+	s.observeProcesses(homes, now)
 	return homes, nil
 }
 
@@ -212,6 +213,29 @@ func dedicated(opts *LocalOptions, path string) bool {
 	return false
 }
 
+// Legacy records have no creator. Only consider events after this grant
+// was observed with no pre-takeover process still running. An unsafe or
+// unknown result ends that interval, even when no new files were scanned.
+func (s *session) observeProcesses(homes []home, now time.Time) {
+	opts := s.opts.Load()
+	if !sameEvidence(s.processEvidence, s.prev) {
+		s.processSafeSince = time.Time{}
+		s.processEvidence = s.prev
+	}
+	if s.prev != nil && !s.prev.StartedAt.IsZero() && s.cfg.HasStaleProcess != nil && opts != nil &&
+		slices.ContainsFunc(homes, func(h home) bool {
+			return !h.downgraded && (opts.LegacyEstimation || dedicated(opts, h.path))
+		}) {
+		if stale, known := s.cfg.HasStaleProcess(s.prev.StartedAt); known && !stale {
+			if s.processSafeSince.IsZero() {
+				s.processSafeSince = now
+			}
+			return
+		}
+	}
+	s.processSafeSince = time.Time{}
+}
+
 func (s *session) estimate(h home, e usage.ParsedEvent) bool {
 	opts := s.opts.Load()
 	if h.downgraded || opts == nil || (!opts.LegacyEstimation && !dedicated(opts, h.path)) ||
@@ -224,12 +248,7 @@ func (s *session) estimate(h home, e usage.ParsedEvent) bool {
 			return false
 		}
 	}
-	if !sameEvidence(s.processEvidence, s.prev) {
-		stale, known := s.cfg.HasStaleProcess(s.prev.StartedAt)
-		s.processSafe = known && !stale
-		s.processEvidence = s.prev
-	}
-	return s.processSafe
+	return sameEvidence(s.processEvidence, s.prev) && !s.processSafeSince.IsZero() && e.LoggedMs >= s.processSafeSince.UnixMilli()
 }
 
 // A nil event without an error is a local exclusion. No exclusion counters

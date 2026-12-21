@@ -29,19 +29,22 @@ func DirIdentity(path string) (string, bool, error) {
 
 type round struct {
 	*session
-	ctx         context.Context
-	dirs, files map[string]bool
-	remaining   int64
-	count       int
-	compressed  int64
-	cutoffHome  string
-	coldBefore  time.Time
+	ctx           context.Context
+	dirs, files   map[string]bool
+	remaining     int64
+	count         int
+	compressed    int64
+	cutoffHome    string
+	coldBefore    time.Time
+	pending, only map[string]bool
 }
 
 func (s *session) scan(ctx context.Context, homes []home) error {
 	r := round{session: s, ctx: ctx, dirs: map[string]bool{}, files: map[string]bool{}, remaining: MaxRoundBytes}
 	for _, h := range homes {
-		if h.initialized && (len(s.key) == 0 || h.from == h.to) {
+		// Once coverage has begun, an unavailable config must not advance
+		// the EOF baseline past files created while waiting for a key.
+		if h.initialized && h.from == h.to || len(s.key) == 0 && (h.initialized || h.from < h.to) {
 			continue
 		}
 		for _, name := range []string{"sessions", "archived_sessions"} {
@@ -131,7 +134,7 @@ func fingerprint(f *os.File, off int64) ([]byte, []byte, error) {
 
 func (r *round) file(h home, path string) error {
 	key, link, info, err := FileIdentity(path)
-	if err != nil || link || r.files[key] {
+	if err != nil || link || r.files[key] || r.only != nil && !r.only[key] {
 		return err
 	}
 	r.files[key] = true
@@ -168,6 +171,9 @@ func (r *round) file(h home, path string) error {
 		// This also skips all unchanged cold files. A pending legacy slot
 		// still needs an idle flush even if Windows retained an old mtime.
 		if same && (c.state.PendingLegacy == nil || h.to-c.state.PendingLegacy.ObservedAtMs < usage.LegacyPendingIdleMs) {
+			if r.pending != nil && c.state.PendingLegacy != nil && c.state.Meta.CreatorAccountID != "" && c.state.Meta.CreatorUserID != "" {
+				r.pending[key] = true
+			}
 			return nil
 		}
 	}
@@ -316,6 +322,8 @@ func (r *round) commit(h home, key string, c cursor, events []usage.ParsedEvent)
 			}
 			if w == nil {
 				c.state.PendingLegacy = nil
+			} else if r.pending != nil && w.Quality == usage.QualityObservedHigh {
+				r.pending[key] = true
 			}
 		}
 	}

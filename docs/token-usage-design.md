@@ -61,7 +61,7 @@
 | **6** | **v2 不自动重启桌面端导致旧进程缓存旧凭据** | 当前 v2 默认 `d.Desktop = nil`；切号后常驻 `app-server`/Desktop/CLI 仍持有旧内存凭据（CC Switch #7700）；旧个人进程在接管后甚至可新建无 Creator 线程。 | 对 Codex ≥ 0.179：严格要求事件落在有效覆盖区间内且 `(creator_account_id, creator_user_id)` **精确匹配**当前托管身份（不引入有泄露反例的 `tenant_certain`），任何不匹配直接判为本地 `ambiguous`/`excluded` 零上传。对 < 0.179 无 Creator 线程：见问题 #7。 |
 | **7** | **旧版无 `creator_*` 会话与 T3 Shadow Home 共享 `sessions/` 串台** | T3 Code Shadow Home 各自持有私有 `auth.json` 却软链接共享同一个 `sessions/`；旧版 Codex 会话无 `creator_*`，无法区分来自主 Home 还是影子 Home 或旧个人进程。 | **默认所有 Home 视作「混用」，对无 `creator_*` 的旧版会话一律不上传**（UI 引导升级 Codex ≥ 0.179）。仅当用户**本机主动**勾选「专用托管 Home」或「旧版估算模式」（禁止管理员远程开启）且未检测到共享软链接时，才附加三守卫（无接管前存活 Codex 进程、非派生/Fork 文件、第一方 `originator` 白名单）归入独立 `observed_estimated` 桶（不并入正式总数）；一旦检测到非托管 `auth.json` 身份自动降级回「混用」。同时用物理目录身份（Unix `dev:ino` / Windows Volume+FileID）去重扫描，禁止跟随未知 symlink/junction。 |
 | **8** | **首次上线/开启功能时存量历史日志引发“误归属雪崩”** | 已有 `~/.codex/sessions/` 存有数月个人或历史日志；首次设 `offset = EOF` 若落在半行会损坏下次解析；后续突然拷贝进来的旧归档文件也不能当成新会话。 | **高水位基线初始化**：采集器首次初始化某目录或本地 `usage.db` 损坏重建时，将 `horizon` 设为当前时间，记录已有文件当前 EOF；若末尾不是 `\n`，置 `DiscardUntilLF = true` 丢弃至下一换行。只对 `timestamp >= horizon` 且命中有效覆盖区间的事件建账，**严禁回溯历史**。 |
-| **9** | **v2 120s 确认窗、崩溃离线、Share `standby` 与迟到补报** | v2 本地确认严格受 120s 双时钟截止限制（不能按服务端 2h 失联补算）；Agent 崩溃期间无法证明磁盘未被替换；同一 Share Grant 可多次 `active ↔ standby`；注销/吊销设备无法通过 `requireDevice`。 | 采集器严格遵守 `Evidence` 的 `DeadlineWall` 与 `DeadlineMono`，崩溃后未确认空窗绝不补算；已确认并入本机 Outbox 的事件允许在 Grant 关闭后宽限期（45 天接收窗）内迟到补报。服务端 P0 校验 `grant.device_id == authed_device` 与 `starts_at <= ts <= max(closed_at, ends_at) + 120s`；同时在状态变更事务提交后异步尽力写入 `grant_activity_log` 留存切换轨迹（仅辅助解释，不做授权裁决）；设备已吊销则拒绝后续上报。 |
+| **9** | **v2 120s 确认窗、崩溃离线、Share `standby` 与迟到补报** | v2 本地确认严格受 120s 双时钟截止限制（不能按服务端 2h 失联补算）；Agent 崩溃期间无法证明磁盘未被替换；同一 Share Grant 可多次 `active ↔ standby`；注销/吊销设备无法通过 `requireDevice`。 | 采集器严格遵守 `Evidence` 的 `DeadlineWall` 与 `DeadlineMono`，崩溃后未确认空窗绝不补算；已确认并入本机 Outbox 的事件允许在 Grant 关闭后宽限期（45 天接收窗）内迟到补报。服务端 P0 校验 `grant.device_id == authed_device` 与 `starts_at <= ts <= coalesce(nullif(closed_at, 0), ends_at) + 120s`（已关闭以实际关闭时间为准，两者为零表示永久授权）；同时在状态变更事务提交后异步尽力写入 `grant_activity_log` 留存切换轨迹（仅辅助解释，不做授权裁决）；设备已吊销则拒绝后续上报。 |
 
 ### 模块 C：Codex 日志精确解析与去重（#10 - #15）
 
@@ -238,7 +238,7 @@ internal/
 | 接口 | 认证 | 说明 |
 |---|---|---|
 | `GET /agent/v1/usage/config` | mTLS / Bearer | 返回 `{ enabled, keyVersion, dedupKey, acceptWindowSeconds: 3888000, maxBatchEvents: 100, minIntervalSeconds: 30 }` |
-| `POST /agent/v1/usage/batches` | mTLS / Bearer | 请求体上限 `128 KiB`，单批最多 `100` 条事件、最多 `8` 个不同 `grantId`（P0 不启用 gzip 避开解压炸弹）。服务端从认证上下文推导 `tenant_id`/`device_id`，从 `accts.db` 一次性查 `grants` 校验归属与 `starts_at <= ts <= max(closed_at, ends_at) + 120s`，逐条返回 `{ accepted[], duplicate[], rejected[{eid, reason}], staleKey: bool }` |
+| `POST /agent/v1/usage/batches` | mTLS / Bearer | 请求体上限 `128 KiB`，单批最多 `100` 条事件、最多 `8` 个不同 `grantId`（P0 不启用 gzip 避开解压炸弹）。服务端从认证上下文推导 `tenant_id`/`device_id`，从 `accts.db` 一次性查 `grants` 校验归属与 `starts_at <= ts <= coalesce(nullif(closed_at, 0), ends_at) + 120s`（已关闭以实际关闭时间为准，两者为零表示永久授权），逐条返回 `{ accepted[], duplicate[], rejected[{eid, reason}], staleKey: bool }` |
 | `POST /agent/v1/usage/status` | mTLS / Bearer | 上报设备采集状态与粗粒度健康指标（`active|partial|paused_by_server|degraded|unsupported`、`covered_seconds_24h`、`gap_not_managed_min`、`gap_agent_down_min`、`oversize_lines`、`unknown_format`、`dropped_outbox`），限频每 5 分钟或状态切换时一次 |
 
 ### 7.2 Web 管理控制台与用户门户接口（严格遵守零构建 + CSP 契约）
