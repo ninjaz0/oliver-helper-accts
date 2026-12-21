@@ -8,6 +8,10 @@ Go 全栈的 ChatGPT / Codex 登录态分发系统（服务端 Control Plane + �
 
 在管理台「个人额度」里给用户设置单账号或号池上限。托管号池的个人余额跨设备和换号累计。可按固定 Token 或套餐比例分配。套餐逐档对比本地 Plus 测算与 CodexRadar 的周估算，样本不足或偏差超过 15% 时采用该档公开值。详见[配置、换号及测算说明](docs/a-mode-quota.md)和[接口约定](docs/api.md#a-模式个人额度)。
 
+## 个人独享账号
+
+管理员在后台录入并授权 ChatGPT Plus 或 Pro 账号，核验额度后分配给个人独享用户。服务端统一续签，真实 RT 不离开服务器。用户在门户或桌面端查看额度、切换当前账号，可开启额度用完自动换号。已开启托管的桌面端会自动跟随当前账号。详见[管理员操作说明](docs/exclusive/admin.md)和[验证记录](docs/exclusive/verification.md)。
+
 ## 核心设计原则
 
 - **单刷新权持有者（Single Refresh Owner）**：每个托管账号（按真实 RT HMAC 指纹与上游账号身份去重）在任意时刻只有一个刷新权持有者，避免 ChatGPT 一次性 `refresh_token` 被并发刷新导致 `refresh_token_reused` 吊销：
