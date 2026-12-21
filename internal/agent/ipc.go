@@ -318,12 +318,16 @@ func (c *Core) appendLogLocked(kind, detail string) {
 }
 
 func (c *Core) eventPump(ctx context.Context) {
+	// The collector is created once before starting this run's pump.
+	usageChanges := c.usage.Changes()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case item := <-c.eventCh:
 			c.handleDaemonEvent(item.gen, item.ev)
+		case <-usageChanges:
+			c.emit("snapshot", c.desktopSnapshot(c.DesktopRunning()))
 		}
 	}
 }

@@ -1337,3 +1337,23 @@ func TestEarlyGrantClosureBoundsUsage(t *testing.T) {
 		t.Fatal("early closure must cap event time even before scheduled expiry")
 	}
 }
+
+func TestSummaryDeviceCountersRespectEstimatedFilter(t *testing.T) {
+	s := newStore(t)
+	a := mkEvent("estimated", "g1", baseNow.Add(-time.Hour), usage.QualityObservedEstimated, 50, 5)
+	a.Source = usage.SourceLegacyTokenCount
+	b := a
+	b.EID = eidOf("duplicate")
+	ingest(t, s, "t1", "dev-a", a, b)
+	ingest(t, s, "t1", "dev-b", b)
+	a.Model = "gpt-4.1"
+	ingest(t, s, "t1", "dev-a", a)
+	for want, include := range []bool{false, true} {
+		f := wideFilter()
+		f.IncludeEstimated = include
+		sum, err := s.TenantSummary("t1", f)
+		if err != nil || sum.Estimated.EventCount != 2 || sum.Formal.EventCount != 0 || sum.ActiveDevices != want || sum.ConflictEvents != int64(want) || sum.PayloadConflicts != int64(want) {
+			t.Fatalf("includeEstimated=%t: %+v %v", include, sum, err)
+		}
+	}
+}

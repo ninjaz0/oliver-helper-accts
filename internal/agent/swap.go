@@ -62,7 +62,7 @@ func fetchRemoteDeviceState(ctx context.Context, serverURL string, hc *http.Clie
 	if err != nil {
 		return out, err
 	}
-	if res.StatusCode == http.StatusUnauthorized {
+	if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
 		return out, errStateUnauthorized
 	}
 	if len(body) > 2<<20 {

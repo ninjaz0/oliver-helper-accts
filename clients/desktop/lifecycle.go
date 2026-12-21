@@ -105,9 +105,10 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
+	localCore := bg.Kind == "session" || bg.Kind == "embedded"
 	switch p.Choice {
 	case "quit":
-		if bg.Kind == "session" && !s.View.Lifecycle.ReadOnly && (s.Grant.GrantID != "" || s.Lifecycle.DesktopPhase != "") {
+		if localCore && !s.View.Lifecycle.ReadOnly && (q.Confirm || s.Grant.GrantID != "" || s.Lifecycle.DesktopPhase != "") {
 			if _, err := b.core.Call(ctx, "prepare_shutdown", nil); err != nil {
 				return pending(agent.UserErrorText(err.Error()))
 			}
@@ -132,7 +133,7 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 		} else if _, err := b.core.Call(ctx, "voluntary_return", nil); err != nil {
 			return pending("归还结果待核实")
 		}
-		if bg.Kind == "session" {
+		if localCore {
 			if _, err := b.core.Call(ctx, "prepare_shutdown", nil); err != nil {
 				return pending(agent.UserErrorText(err.Error()))
 			}

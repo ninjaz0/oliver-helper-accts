@@ -694,3 +694,71 @@ func TestLargeBaselineDefersNewFilesUntilConfig(t *testing.T) {
 		t.Fatalf("new managed session created during multi-pass baseline with config unavailable, got batches=%d, health=%s", len(f.batches), f.Snapshot().State)
 	}
 }
+
+func TestRuntimeWakesOnOwnershipAndOptionChanges(t *testing.T) {
+	f := newFixture(t)
+	probed := make(chan struct{}, 1)
+	cfg := f.cfg
+	cfg.StateDir = t.TempDir()
+	cfg.ScanInterval, cfg.UploadInterval = time.Minute, time.Minute
+	cfg.Probe = func(path string, ev Evidence) ProbeResult {
+		if ev.Active {
+			notify(probed)
+		}
+		return f.cfg.Probe(path, ev)
+	}
+	r := New(cfg)
+	r.SetLocalOptions(LocalOptions{LegacyEstimation: true})
+	r.Start(t.Context())
+	defer func() { r.Stop(); <-r.Done() }()
+	await := func(ch <-chan struct{}, why string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatal(why, r.Snapshot())
+		}
+	}
+	await(r.Changes(), "missing idle state")
+	if !r.Snapshot().LegacyEstimation {
+		t.Fatal(r.Snapshot())
+	}
+	r.SetLocalOptions(LocalOptions{})
+	await(r.Changes(), "settings did not wake collector")
+	if r.Snapshot().LegacyEstimation {
+		t.Fatal(r.Snapshot())
+	}
+	r.PublishEvidence(f.evidence)
+	await(probed, "grant did not wake idle worker")
+	heartbeat := f.evidence
+	heartbeat.DeadlineWall = heartbeat.DeadlineWall.Add(time.Minute)
+	r.PublishEvidence(heartbeat)
+	select {
+	case <-r.wake:
+		t.Fatal("heartbeat rescheduled probe")
+	default:
+	}
+}
+
+func TestRuntimeCoalescesVisibleChanges(t *testing.T) {
+	r := New(Config{})
+	defer r.Stop()
+	st := r.Snapshot()
+	st.CoveredSeconds24h++
+	r.publish(st)
+	if len(r.Changes()) != 0 {
+		t.Fatal("elapsed coverage prompted desktop refresh")
+	}
+	st.State = usage.StateActive
+	r.publish(st)
+	st.LastSyncAt = "2026-12-20T10:00:00Z"
+	r.publish(st)
+	if len(r.Changes()) != 1 || r.Snapshot().LastSyncAt == "" {
+		t.Fatal("missing latest status")
+	}
+	<-r.Changes()
+	r.fail(usage.StateDegraded, "worker_panic")
+	if len(r.Changes()) != 1 {
+		t.Fatal("failed worker did not update desktop")
+	}
+}

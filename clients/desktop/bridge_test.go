@@ -713,3 +713,38 @@ func TestFeedbackBridgeSanitizesIOErrors(t *testing.T) {
 		}
 	}
 }
+
+type hostingPeer struct{ *fakeCore }
+
+func (hostingPeer) Snapshot() agent.LocalSnapshot {
+	var s agent.LocalSnapshot
+	s.Grant.GrantID, s.Grant.Mode = "test", "lease"
+	s.View.Lifecycle.State = "hosting"
+	return s
+}
+
+func TestLocalQuitWaitsForCleanup(t *testing.T) {
+	for _, kind := range []string{"session", "embedded"} {
+		for _, choice := range []string{"quit", "return_first"} {
+			for _, fail := range []bool{true, false} {
+				b, core, host := newTestBridge(t)
+				b.core = hostingPeer{core}
+				host.bg.Kind = kind
+				if fail {
+					core.errs["prepare_shutdown"] = errors.New("cleanup pending")
+				}
+				got, err := bcall(t, b, "quit_app", `{"choice":"`+choice+`"}`)
+				if err != nil || core.last().method != "prepare_shutdown" {
+					t.Fatalf("%s %s: %v %v", kind, choice, err, core.methods())
+				}
+				if fail {
+					if host.quits != 0 || got.(map[string]any)["pending"] != true {
+						t.Fatal("quit before local cleanup", got)
+					}
+				} else if host.quits != 1 || !got.(map[string]bool)["quitting"] {
+					t.Fatal("did not quit after cleanup", got)
+				}
+			}
+		}
+	}
+}

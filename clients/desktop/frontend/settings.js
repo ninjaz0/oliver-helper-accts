@@ -322,7 +322,7 @@ function renderEnv(snap, v) {
   const homes = (v && v.homeItems) || [];
   const paths = homes.map((x) => x.path);
   const locked = !!S.busy || accountsLocked(v);
-  const dedicated = snap?.config?.usageDedicatedHomes || [];
+  const dedicated = isMac() ? (snap?.config?.usageDedicatedHomes || []) : [];
   const homeRows = homes.map((x) => h('div', { class: 'row env-row env-row--2' },
     h('span', { class: 'env-row__lead', 'aria-hidden': 'true' }, icon('folder', 'icon--15')),
     h('div', { class: 'env-row__text' },
@@ -335,11 +335,11 @@ function renderEnv(snap, v) {
       moreButton(() => [
         ...(x.isPrimary ? [] : [{ label: '设为主目录', icon: 'star', disabled: locked || !x.canSetPrimary,
           onSelect: () => op('homes', () => call('update_codex_homes', { homes: [x.path, ...paths.filter((p) => p !== x.path)] })) }]),
-        { label: dedicated.includes(x.path) ? '取消专用托管目录' : '标记为专用托管目录（启用旧版估算）', icon: 'folder',
-          disabled: locked || !snap?.usage,
+        ...(isMac() ? [{ label: dedicated.includes(x.path) ? '取消专用托管目录' : '标记为专用托管目录（启用旧版估算）', icon: 'folder',
+          disabled: locked || !snap,
           onSelect: () => op('dedicated', () => call('update_preferences', {
             usageDedicatedHomes: dedicated.includes(x.path) ? dedicated.filter((p) => p !== x.path) : [...dedicated, x.path],
-          })) },
+          })) }] : []),
         { label: '移除', icon: 'trash', danger: true, disabled: locked || !x.canRemove, onSelect: () => removeHome(x, paths) },
       ], { fkey: 'home:' + x.path }))));
   const add = h('div', { class: 'row' }, btn({
@@ -425,6 +425,7 @@ const crashToggle = toggle({ checked:false, labelledby:'pref-crash', fkey:'pref:
 const usageStatus = h('div', { class: 'usage-status' });
 const usageNote = h('div', { class: 'usage-note setting-row__desc is-warn', hidden: true },
   '检测到曾登录非托管账号，相关专用目录已自动降级为混用。');
+const legacyDesc = h('div', { class: 'setting-row__desc' });
 const legacyToggle = toggle({ checked: false, labelledby: 'pref-legacy', fkey: 'pref:legacy', onChange: async (enabled, revert) => {
   toggleBusy(legacyToggle, true);
   try { session.take(await call('update_preferences', { usageLegacyEstimation: enabled })); }
@@ -468,8 +469,7 @@ pages.general.append(slots.general,
   section('用量统计与隐私', null, h('div', { class: 'card usage-card' },
     settingRow({ title: '平台托管账号用量统计', end: usageStatus,
       desc: '使用平台托管账号期间默认自动统计本机 Codex 已观测的 Token 数量、模型与时间；仅在本机解析 Token 计数字段，绝不提取、存储或上传提示词、代码、文件路径及本机个人账号数据。推荐使用 Codex 0.179 及以上版本以获得精准统计。' }),
-    toggleRow('旧版 Codex (< 0.179) 估算统计', 'pref-legacy', h('div', { class: 'setting-row__desc' },
-      '仅针对不含账号身份字段的旧版 Codex 日志启用本机估算，结果单独分列展示、不并入正式总数。若目录曾混用本机个人账号将自动降级停用。'), legacyToggle),
+    toggleRow('旧版 Codex (< 0.179) 估算统计', 'pref-legacy', legacyDesc, legacyToggle),
     usageNote)),
   updateSection,
   maintSection,
@@ -671,9 +671,12 @@ function renderGeneral(snap, v) {
 
   renderUsage(snap?.usage);
   if (!legacyToggle.hasAttribute('aria-disabled')) {
-    legacyToggle.setAttribute('aria-checked', String(!!snap?.config?.usageLegacyEstimation));
+    legacyToggle.setAttribute('aria-checked', String(mac && !!snap?.config?.usageLegacyEstimation));
   }
-  legacyToggle.disabled = !snap?.usage || ro;
+  legacyToggle.disabled = !mac || !snap || ro;
+  legacyDesc.textContent = mac
+    ? '仅对缺少账号身份字段的旧版日志进行本机估算。估算结果单独展示，目录曾混用个人账号时会自动停用。'
+    : 'Windows 暂不支持旧版估算。请升级至 Codex 0.179 或更高版本以统计托管账号用量。';
 
   // 版本与更新
   const u = session.update || (d.update || {});

@@ -18,11 +18,9 @@ import {
   USAGE_TZ,
   usageRange,
   usageTotals,
-  usageStateMeta,
+  renderUsageDeviceChip,
   fmtTokens,
   fmtExactInt,
-  fmtDurationCompact,
-  toISOTime,
   renderUsageTrendSVG,
 } from './format.js';
 
@@ -1188,19 +1186,7 @@ function renderPortalUsageDevices(res) {
     slot.innerHTML = '<div class="usage-portal__empty">暂无设备上报采集状态。使用平台托管账号并保持客户端运行后显示。</div>';
     return;
   }
-  slot.innerHTML = `<div class="usage-device-list">${list.map((d) => {
-    const sm = usageStateMeta(d.collectionState);
-    const sync = toISOTime(d.lastSyncAt);
-    return `<div class="usage-device-chip">
-      <div class="usage-device-chip__head">
-        <span class="cell-main">${esc(d.deviceName || '设备')}</span>
-        <span class="badge ${sm.cls}">${esc(sm.label)}</span>
-      </div>
-      <div class="cell-sub" ${sync ? `title="${esc(fmtDateTime(sync))}"` : ''}>
-        ${sync ? `同步于 ${esc(fmtRelative(sync))}` : '尚未同步'} · 近 24h 覆盖 ${esc(fmtDurationCompact(d.coveredSeconds24h))}
-      </div>
-    </div>`;
-  }).join('')}</div>`;
+  slot.innerHTML = `<div class="usage-device-list">${list.map(renderUsageDeviceChip).join('')}</div>`;
 }
 
 $('#portal-usage').addEventListener('click', (e) => {

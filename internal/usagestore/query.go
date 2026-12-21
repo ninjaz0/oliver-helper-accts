@@ -365,6 +365,9 @@ func (s *Store) summary(raw QueryFilter) (SummaryResult, error) {
 	devices := map[string]struct{}{}
 	for _, r := range rows {
 		addQuality(&res.Formal, &res.Estimated, r.quality, r.vals)
+		if !f.IncludeEstimated && r.quality != usage.QualityObservedHigh {
+			continue
+		}
 		if r.key == usage.ConflictDeviceID {
 			res.ConflictEvents += r.vals.n
 		} else if r.vals.n > 0 {
@@ -374,6 +377,10 @@ func (s *Store) summary(raw QueryFilter) (SummaryResult, error) {
 	res.ActiveDevices = len(devices)
 
 	dims, dimArgs := f.dimFilters()
+	if !f.IncludeEstimated {
+		dims += " AND quality = ?"
+		dimArgs = append(dimArgs, usage.QualityObservedHigh)
+	}
 	if err := tx.QueryRow("SELECT COUNT(*) FROM usage_event WHERE payload_conflict = 1 AND logged_ms >= ? AND logged_ms < ?"+dims,
 		append([]any{f.FromMs, f.ToMs}, dimArgs...)...).Scan(&res.PayloadConflicts); err != nil {
 		return SummaryResult{}, err

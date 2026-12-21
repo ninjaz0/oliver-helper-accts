@@ -27,6 +27,8 @@ type Runtime struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	done      chan struct{}
+	wake      chan struct{}
+	changes   chan struct{}
 }
 
 type session struct {
@@ -74,7 +76,8 @@ func New(cfg Config) *Runtime {
 		cfg.CollectorVersion = "unknown"
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &Runtime{cfg: cfg, ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	r := &Runtime{cfg: cfg, ctx: ctx, cancel: cancel, done: make(chan struct{}),
+		wake: make(chan struct{}, 1), changes: make(chan struct{}, 1)}
 	st := r.initial()
 	r.published.Store(&st)
 	return r
@@ -86,12 +89,38 @@ func (r *Runtime) initial() StatusSnapshot {
 
 func (r *Runtime) PublishEvidence(ev Evidence) {
 	ev.Homes = slices.Clone(ev.Homes)
-	r.ev.Store(&ev)
+	if prev := r.ev.Swap(&ev); !sameEvidence(prev, &ev) {
+		notify(r.wake)
+	}
 }
 func (r *Runtime) SetLocalOptions(opts LocalOptions) {
 	opts.DedicatedHomes = slices.Clone(opts.DedicatedHomes)
-	r.opts.Store(&opts)
+	if prev := r.opts.Swap(&opts); prev == nil || prev.LegacyEstimation != opts.LegacyEstimation || !slices.Equal(prev.DedicatedHomes, opts.DedicatedHomes) {
+		notify(r.wake)
+	}
 }
+
+// Readers always load the latest snapshot, so one queued signal is enough.
+func notify(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (r *Runtime) Changes() <-chan struct{} { return r.changes }
+
+func (r *Runtime) publish(st StatusSnapshot) {
+	old := r.published.Swap(&st)
+	// Avoid rebuilding the desktop inventory for each second of coverage.
+	if old.State != st.State || old.LastSyncAt != st.LastSyncAt || old.PendingOutbox != st.PendingOutbox ||
+		old.LastError != st.LastError || old.EnabledByServer != st.EnabledByServer ||
+		old.LegacyEstimation != st.LegacyEstimation || !slices.Equal(old.DedicatedHomes, st.DedicatedHomes) ||
+		!slices.Equal(old.AutoDowngradedHomes, st.AutoDowngradedHomes) {
+		notify(r.changes)
+	}
+}
+
 func (r *Runtime) Snapshot() StatusSnapshot {
 	st := *r.published.Load()
 	st.DedicatedHomes = slices.Clone(st.DedicatedHomes)
@@ -110,7 +139,7 @@ func (r *Runtime) Done() <-chan struct{} { return r.done }
 func (r *Runtime) fail(state, reason string) {
 	st := r.Snapshot()
 	st.State, st.LastError = state, reason
-	r.published.Store(&st)
+	r.publish(st)
 }
 
 func (r *Runtime) onPanic() {
@@ -182,6 +211,12 @@ func (r *Runtime) serve(ctx context.Context, panics *int) (panicked bool) {
 	// before a deadline and accidentally skip an entire probe.
 	tick := min(r.cfg.ProbeInterval, r.cfg.ScanInterval, r.cfg.UploadInterval, r.cfg.StatusInterval, r.cfg.ConfigInterval)
 	for ctx.Err() == nil {
+		// Consume only pre-existing changes. A change during I/O must trigger
+		// a new pass immediately, including a stop between two probes.
+		select {
+		case <-r.wake:
+		default:
+		}
 		if err := s.tick(ctx); err != nil {
 			if ctx.Err() != nil {
 				return false
@@ -193,6 +228,7 @@ func (r *Runtime) serve(ctx context.Context, panics *int) (panicked bool) {
 		select {
 		case <-ctx.Done():
 			return false
+		case <-r.wake:
 		case <-time.After(tick):
 		}
 	}
@@ -348,8 +384,7 @@ func (s *session) tick(ctx context.Context) error {
 	if c.OK {
 		s.sendStatus(ctx, c, now)
 	}
-	st := s.status
-	s.published.Store(&st)
+	s.publish(s.status)
 	return nil
 }
 

@@ -373,7 +373,7 @@ func TestInspectCloudWithoutDeviceID(t *testing.T) {
 	}
 }
 
-func TestIdleRevocationClearsAccountsOnUnauthorizedOnly(t *testing.T) {
+func TestIdleRevocationClearsAccountsOnAuthenticationFailure(t *testing.T) {
 	c, _ := newTestCore(t)
 	var status atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -392,16 +392,18 @@ func TestIdleRevocationClearsAccountsOnUnauthorizedOnly(t *testing.T) {
 	if _, err := c.refreshCloudGrants(t.Context()); err == nil || len(c.cloudGrants) != 1 {
 		t.Fatal("transient outage removed the cached account")
 	}
-	status.Store(http.StatusUnauthorized)
-	if changed, err := c.refreshCloudGrants(t.Context()); !changed || err == nil || len(c.cloudGrants) != 0 || c.connectionState != "login_required" || c.swapState.CanRequestSwap {
-		t.Fatal("stale device after revocation", c.cloudGrants, c.connectionState, err)
-	}
-	snap := InspectCloud(t.Context(), c.stateDir, "", c.cfg.CodexHomes)
-	if snap.ConnectionState != "login_required" || len(snap.View.PrimaryActions) != 1 || snap.View.PrimaryActions[0].ID != "login" {
-		t.Fatal("inspection should offer re-login", snap.ConnectionState, snap.View.PrimaryActions)
-	}
-	status.Store(0)
-	if changed, err := c.refreshCloudGrants(t.Context()); !changed || err != nil || c.connectionState != "disconnected" || len(c.cloudGrants) != 1 {
-		t.Fatal("valid response did not recover", c.connectionState, err)
+	for _, code := range []int32{http.StatusUnauthorized, http.StatusForbidden} {
+		status.Store(code)
+		if changed, err := c.refreshCloudGrants(t.Context()); !changed || err == nil || len(c.cloudGrants) != 0 || c.connectionState != "login_required" || c.swapState.CanRequestSwap {
+			t.Fatal("stale device after revocation", c.cloudGrants, c.connectionState, err)
+		}
+		snap := InspectCloud(t.Context(), c.stateDir, "", c.cfg.CodexHomes)
+		if snap.ConnectionState != "login_required" || len(snap.View.PrimaryActions) != 1 || snap.View.PrimaryActions[0].ID != "login" {
+			t.Fatal("inspection should offer re-login", snap.ConnectionState, snap.View.PrimaryActions)
+		}
+		status.Store(0)
+		if changed, err := c.refreshCloudGrants(t.Context()); !changed || err != nil || c.connectionState != "disconnected" || len(c.cloudGrants) != 1 {
+			t.Fatal("valid response did not recover", c.connectionState, err)
+		}
 	}
 }
