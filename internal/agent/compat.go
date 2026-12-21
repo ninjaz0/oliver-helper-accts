@@ -140,6 +140,9 @@ func InspectCloud(ctx context.Context, dir, identity string, homes []string) Loc
 		return s
 	}
 	if _, err := c.refreshCloudGrants(ctx); err != nil {
+		if errors.Is(err, errStateUnauthorized) {
+			return c.snapshot(nil)
+		}
 		s.CloudListHint = "云端账号加载失败，请检查网络后重试"
 		return s
 	}

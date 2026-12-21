@@ -151,7 +151,7 @@ func (v *SnapshotView) statusText(s LocalSnapshot) string {
 		return "重连中"
 	case "cert_expired":
 		return "凭证过期"
-	case "revoked":
+	case "revoked", "login_required":
 		return "已失效"
 	case "disconnected":
 		// v2 reconnects as "reconnecting"; "disconnected" means no stream is
@@ -171,7 +171,7 @@ func (v *SnapshotView) tones(s LocalSnapshot) (status, tray string) {
 		return "neutral", "gray"
 	case v.IsReturnInFlight || v.NeedsReturnRetry || s.PersonalSwitch || len(s.Lifecycle.Conflicts) > 0 || s.OfflineWiped || s.ConnectionState == "cert_expired" || s.ConnectionState == "reconnecting":
 		return "warning", "yellow"
-	case s.ConnectionState == "revoked":
+	case s.ConnectionState == "revoked" || s.ConnectionState == "login_required":
 		return "danger", "red"
 	case s.ConnectionState == "online":
 		if v.HasActiveLease {
@@ -220,6 +220,8 @@ func (v *SnapshotView) contextualNotice(s LocalSnapshot) *ViewNotice {
 	switch {
 	case v.NeedsReturnRetry:
 		return &ViewNotice{"return_retry", "warning", "归还中断，请点击重试完成归还。", false}
+	case s.ConnectionState == "login_required":
+		return &ViewNotice{"login_required", "danger", errStateUnauthorized.Error(), false}
 	case s.ConnectionState == "cert_expired":
 		return &ViewNotice{"cert_expired", "warning", "登录凭证已过期，本地登录未受影响。", false}
 	case s.ConnectionState == "revoked":
@@ -244,7 +246,7 @@ func (v *SnapshotView) primaryActions(s LocalSnapshot) []ActionButtonView {
 		return []ActionButtonView{}
 	case v.NeedsReturnRetry:
 		return []ActionButtonView{{ID: "voluntary_return", Label: "重试归还", Prominent: true}}
-	case !s.Enrolled || s.ConnectionState == "revoked" || s.ConnectionState == "cert_expired":
+	case !s.Enrolled || s.ConnectionState == "login_required" || s.ConnectionState == "revoked" || s.ConnectionState == "cert_expired":
 		label := "登录"
 		if s.Enrolled {
 			label = "重新登录"

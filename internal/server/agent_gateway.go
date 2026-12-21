@@ -306,8 +306,8 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.store.RecordClientPresence(dev.ID, r.Header.Get("X-ACCTS-Local-State")); err != nil {
-		writeStoreErr(w, err)
-		return
+		// A display-only write cannot invalidate an authenticated grant read.
+		log.Printf("记录客户端在线状态失败: %s", oauth.SanitizeError(err))
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

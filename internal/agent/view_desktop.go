@@ -234,6 +234,8 @@ func (v *SnapshotView) desktopNotices(s LocalSnapshot, now time.Time) []DesktopN
 	}
 	if s.Enrolled {
 		switch s.ConnectionState {
+		case "login_required":
+			out = append(out, DesktopNotice{ID: "login_required", Priority: NoticePriorityAuth, Tone: "danger", Icon: "alert-circle", Text: errStateUnauthorized.Error()})
 		case "revoked":
 			out = append(out, DesktopNotice{ID: "revoked", Priority: NoticePriorityAuth, Tone: "danger", Icon: "alert-circle", Text: "登录已失效，已恢复原登录。"})
 		case "cert_expired":
@@ -256,7 +258,7 @@ func (v *SnapshotView) desktopNotices(s LocalSnapshot, now time.Time) []DesktopN
 		// already explain revocation, expiry, conflicts, pending returns and
 		// read-only mode, and an online stream has no failure to report.
 		switch s.ConnectionState {
-		case "revoked", "cert_expired", "online":
+		case "revoked", "login_required", "cert_expired", "online":
 		default:
 			if l.ReadOnly || len(l.Conflicts) > 0 || l.PendingReturn != nil {
 				break

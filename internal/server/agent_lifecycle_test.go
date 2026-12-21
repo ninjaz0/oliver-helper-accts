@@ -375,3 +375,16 @@ func TestV2FirstLeaseSelection(t *testing.T) {
 		t.Fatal("selection replayed a previously delivered lease")
 	}
 }
+
+func TestPresenceWriteFailureStillReturnsGrants(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	g, _ := f.lease(t)
+	db := rawDB(t, f.dbPath)
+	if _, err := db.Exec("CREATE TRIGGER fail_presence BEFORE UPDATE OF last_client_seen_at ON devices BEGIN SELECT RAISE(ABORT, 'presence failed'); END"); err != nil {
+		t.Fatal(err)
+	}
+	state := f.call(t, "/agent/v1/state", nil, 200)
+	if grant, ok := state["grant"].(map[string]any); !ok || grant["id"] != g.ID {
+		t.Fatal("presence write hid the active grant")
+	}
+}

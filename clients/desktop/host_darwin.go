@@ -217,6 +217,10 @@ func (h *macHost) inspect(parent context.Context) {
 	h.refreshIdlePresence(parent, time.Now())
 }
 
+// Each idle check launches an isolated helper. Two 20-second intervals
+// still fit within the portal's 45-second presence window.
+const macIdleCheckInterval = 20 * time.Second
+
 // A Mac with background hosting off has no resident Core until the user
 // starts a session. Only the read-only helper may contact the server here.
 func (h *macHost) refreshIdlePresence(ctx context.Context, now time.Time) {
@@ -227,7 +231,7 @@ func (h *macHost) refreshIdlePresence(ctx context.Context, now time.Time) {
 	if !s.Enrolled || s.View.Lifecycle.ReadOnly {
 		return
 	}
-	h.nextCloudCheck = now.Add(agent.ClientPresenceInterval)
+	h.nextCloudCheck = now.Add(macIdleCheckInterval)
 	h.inspectSeq++
 	go h.inspectCloud(ctx, h.inspectSeq, s)
 }

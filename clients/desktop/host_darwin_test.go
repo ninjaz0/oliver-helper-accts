@@ -484,7 +484,7 @@ func TestMacIdlePresenceUsesOnlyReadOnlyHelper(t *testing.T) {
 	h.snap = s
 	for i := range 2 {
 		tick(now)
-		tick(now.Add(agent.ClientPresenceInterval - time.Millisecond))
+		tick(now.Add(macIdleCheckInterval - time.Millisecond))
 		select {
 		case snapshot := <-updates:
 			if snapshot.CloudListHint != "loaded" || snapshot.AppInfo.CodexCLIVersion != "fixture" || h.inspectSeq != uint64(i+1) || h.background().Connected {
@@ -493,7 +493,7 @@ func TestMacIdlePresenceUsesOnlyReadOnlyHelper(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("missing cloud snapshot")
 		}
-		now = now.Add(agent.ClientPresenceInterval)
+		now = now.Add(macIdleCheckInterval)
 	}
 	h.op.Lock()
 	h.client = &ipcClient{}

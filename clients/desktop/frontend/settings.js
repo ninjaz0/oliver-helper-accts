@@ -757,7 +757,7 @@ function renderFeedbackIdentity() {
   const hint = $('feedback-identity');
   if (!hint) return;
   hint.hidden = !!session.snap?.enrolled && session.desktop?.background?.connected !== false &&
-    !['revoked', 'cert_expired'].includes(session.snap?.connectionState);
+    !['revoked', 'login_required', 'cert_expired'].includes(session.snap?.connectionState);
 }
 
 function render() {

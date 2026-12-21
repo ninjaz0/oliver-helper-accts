@@ -14,6 +14,8 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
+var errStateUnauthorized = errors.New("设备登录凭证无效，请重新登录")
+
 // RemoteSwapState is the access-mode part of GET /agent/v1/state.
 type RemoteSwapState struct {
 	TenantAccessMode string `json:"tenantAccessMode"`
@@ -59,6 +61,9 @@ func fetchRemoteDeviceState(ctx context.Context, serverURL string, hc *http.Clie
 	body, err := io.ReadAll(io.LimitReader(res.Body, (2<<20)+1))
 	if err != nil {
 		return out, err
+	}
+	if res.StatusCode == http.StatusUnauthorized {
+		return out, errStateUnauthorized
 	}
 	if len(body) > 2<<20 {
 		return out, errors.New("服务端授权列表超过大小限制")

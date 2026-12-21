@@ -571,7 +571,7 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
   position: relative; height: 100%; padding: 32px 32px 12px; overflow-y: auto; display: flex; flex-direction: column;
   background: radial-gradient(120% 60% at 50% -10%, var(--glow) 0%, transparent 60%), var(--shell-bg);
 }
-[data-platform="windows"] .login { padding-top: 20px; }
+[data-platform="windows"] .login { padding-top: 36px; }
 .login__drag { position: absolute; inset: 0 0 auto 0; height: 52px; --wails-draggable: drag; }
 [data-platform="windows"] .login__drag { display: none; }
 .login__head { display: flex; flex-direction: column; align-items: center; text-align: center; }

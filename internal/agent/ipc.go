@@ -116,7 +116,7 @@ type LocalSnapshot struct {
 	SchemaVersion    int                        `json:"schemaVersion"`
 	Enrolled         bool                       `json:"enrolled"`
 	AuthMode         string                     `json:"authMode"`        // "" | password | mtls
-	ConnectionState  string                     `json:"connectionState"` // unenrolled | disconnected | connecting | online | reconnecting | cert_expired | revoked
+	ConnectionState  string                     `json:"connectionState"` // unenrolled | disconnected | connecting | online | reconnecting | cert_expired | revoked | login_required
 	LastError        string                     `json:"lastError,omitempty"`
 	Config           UIConfig                   `json:"config"`
 	Identity         IdentityInfo               `json:"identity"`
@@ -376,7 +376,7 @@ func (c *Core) refreshIdlePresence() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.LegacyV1 && !c.invalidLife && !c.upgradeRequired &&
-		(c.connectionState == "disconnected" || c.connectionState == "reconnecting") && c.isEnrolledLocked() {
+		(c.connectionState == "disconnected" || c.connectionState == "reconnecting" || c.connectionState == "login_required") && c.isEnrolledLocked() {
 		c.triggerGrantsRefresh()
 	}
 }
@@ -502,6 +502,26 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	remote, err := fetchRemoteDeviceState(rctx, srvURL, hc, c.localExecutionState())
 	cancel()
+	if errors.Is(err, errStateUnauthorized) {
+		c.mu.Lock()
+		if c.identityGen != gen || c.cfg.ServerURL != srvURL || reqSeq < c.appliedStateRefreshSeq || c.authModeLocked() != authMode {
+			c.mu.Unlock()
+			return false, err
+		}
+		c.supersedeGrantReadsLocked()
+		// A failed list request is not a return receipt or proof that the
+		// local login was restored. Only stream cleanup can mark revoked.
+		changed := len(c.cloudGrants) > 0 || c.swapState != (RemoteSwapState{})
+		c.cloudGrants = []store.DeviceGrantView{}
+		c.swapState = RemoteSwapState{}
+		switch c.connectionState {
+		case "disconnected", "unenrolled", "":
+			c.connectionState = "login_required"
+			changed = true
+		}
+		c.mu.Unlock()
+		return changed, err
+	}
 	if err != nil {
 		return false, err
 	}
@@ -515,6 +535,10 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 	}
 	c.appliedStateRefreshSeq = reqSeq
 	grantsChanged := !slices.Equal(c.cloudGrants, remote.Grants)
+	if c.connectionState == "login_required" {
+		c.connectionState = "disconnected"
+		grantsChanged = true
+	}
 	swapChanged := effectiveSwapState(c.swapState) != effectiveSwapState(remote.RemoteSwapState)
 	c.cloudGrants = remote.Grants
 	c.swapState = remote.RemoteSwapState
@@ -1315,7 +1339,10 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			}
 			return snap, nil
 		}
-		if _, err := c.refreshCloudGrants(ctx); err != nil {
+		if changed, err := c.refreshCloudGrants(ctx); err != nil {
+			if changed {
+				c.emit("snapshot", c.Snapshot())
+			}
 			return nil, err
 		}
 		c.mu.Lock()
@@ -1745,6 +1772,9 @@ type ConnectParams struct {
 func (c *Core) checkCloudGrant(ctx context.Context, id string) error {
 	changed, err := c.refreshCloudGrants(ctx)
 	if err != nil {
+		if changed {
+			c.emit("snapshot", c.Snapshot())
+		}
 		return fmt.Errorf("检查目标云端账号失败: %w", err)
 	}
 	c.mu.Lock()

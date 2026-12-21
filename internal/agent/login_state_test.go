@@ -372,3 +372,36 @@ func TestInspectCloudWithoutDeviceID(t *testing.T) {
 		t.Fatal("missing device ID must prompt re-login before accessing state", s.CloudListHint)
 	}
 }
+
+func TestIdleRevocationClearsAccountsOnUnauthorizedOnly(t *testing.T) {
+	c, _ := newTestCore(t)
+	var status atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if code := status.Load(); code != 0 {
+			w.WriteHeader(int(code))
+			return
+		}
+		w.Write([]byte(`{"grants":[{"id":"gr1","accountLabel":"cloud-alice"}],"deviceId":"dev","canRequestSwap":true}`))
+	}))
+	defer srv.Close()
+	configureLife(t, c, srv.URL)
+	if _, err := c.refreshCloudGrants(t.Context()); err != nil || len(c.cloudGrants) != 1 {
+		t.Fatal("initial grants", err, c.cloudGrants)
+	}
+	status.Store(http.StatusServiceUnavailable)
+	if _, err := c.refreshCloudGrants(t.Context()); err == nil || len(c.cloudGrants) != 1 {
+		t.Fatal("transient outage removed the cached account")
+	}
+	status.Store(http.StatusUnauthorized)
+	if changed, err := c.refreshCloudGrants(t.Context()); !changed || err == nil || len(c.cloudGrants) != 0 || c.connectionState != "login_required" || c.swapState.CanRequestSwap {
+		t.Fatal("stale device after revocation", c.cloudGrants, c.connectionState, err)
+	}
+	snap := InspectCloud(t.Context(), c.stateDir, "", c.cfg.CodexHomes)
+	if snap.ConnectionState != "login_required" || len(snap.View.PrimaryActions) != 1 || snap.View.PrimaryActions[0].ID != "login" {
+		t.Fatal("inspection should offer re-login", snap.ConnectionState, snap.View.PrimaryActions)
+	}
+	status.Store(0)
+	if changed, err := c.refreshCloudGrants(t.Context()); !changed || err != nil || c.connectionState != "disconnected" || len(c.cloudGrants) != 1 {
+		t.Fatal("valid response did not recover", c.connectionState, err)
+	}
+}
