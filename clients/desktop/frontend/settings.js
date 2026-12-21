@@ -1,7 +1,7 @@
 // settings.js — settings window (docs/desktop-ui-design.md §6.2).
 import { openModal, spinner, reportButton,
   h, fill, icon, brand, btn, call, on, reconcile, setDrawer, preserveFocus, isMac, setTheme,
-  statusPill, budgetRows, accountRow, swapChip, swapDrawer, NoticeQueue, noticeSlot, renderNoticeSlot,
+  statusPill, budgetRows, exclusiveRows, accountRow, swapChip, swapDrawer, NoticeQueue, noticeSlot, renderNoticeSlot,
   UPDATING, updateVisible, progressLine, toggle, toggleBusy, segmented, confirmDialog, moreButton,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
   lifecycleOf, isReadOnly, accountsLocked, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitDialog,
@@ -244,6 +244,10 @@ function renderAccounts(snap, v) {
   preserveFocus(cloudChipSlot, () => fill(cloudChipSlot, ...(chip ? [chip] : [])));
   if (S.swapOpen && (!chip || accountsLocked(v))) closeSwap(true);
 
+  const exclusive = snap?.enrolled && v.userKind === 'exclusive';
+  const title = exclusive ? '我的账号' : '云端账号';
+  cloudSection.querySelector('.section-h > span').textContent = title;
+  cloudCard.setAttribute('aria-label', title);
   const cloudNodes = [];
   if (chip) cloudNodes.push(swap.el);
   if (snap?.enrolled) cloudNodes.push(...budgetRows(v));
@@ -254,6 +258,8 @@ function renderAccounts(snap, v) {
       brand(40),
       h('div', { class: 'empty-state__title' }, '登录后即可使用云端账号'),
       btn({ label: '登录', variant: 'primary', size: 'sm', fkey: 'empty:login', onClick: openLogin })));
+  } else if (exclusive) {
+    cloudNodes.push(...exclusiveRows(v, S.busy, op));
   } else if (!cloud.length) {
     cloudNodes.push(h('div', { class: 'list-empty' }, snap.cloudListHint || '暂无可用账号'));
   } else {

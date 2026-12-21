@@ -1,7 +1,7 @@
 // popover.js — tray popover (docs/desktop-ui-design.md §6.1).
 import {
   h, fill, brand, btn, call, on, reconcile, setDrawer, preserveFocus, spinner,
-  statusPill, budgetRows, accountRow, groupHeader, swapChip, confirmDrawer, swapDrawer,
+  statusPill, budgetRows, exclusiveRows, accountRow, groupHeader, swapChip, confirmDrawer, swapDrawer,
   NoticeQueue, noticeSlot, renderNoticeSlot, renderUpdateBar,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
   lifecycleOf, isReadOnly, accountsLocked, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitContent,
@@ -167,6 +167,8 @@ function renderCard(snap, v) {
       brand(40),
       h('div', { class: 'empty-state__title' }, '登录后即可使用云端账号'),
       local.length ? h('div', { class: 'empty-state__sub' }, '本机账号仍可在下方切换') : null));
+  } else if (v.userKind === 'exclusive') {
+    nodes.push(groupHeader('我的账号'), ...exclusiveRows(v, S.busy, op));
   } else {
     const chip = swapChip(v.swapControl, {
       disabled: !!S.busy || accountsLocked(v),

@@ -25,6 +25,9 @@ func openCoverage(tx *sql.Tx, gid string, ms int64) error {
 	if err != nil {
 		return err
 	}
+	if IsExclusiveID(account) {
+		return nil
+	}
 	pool, err := accountingPool(tx, tenant, account, ms/1000)
 	if err != nil {
 		return err

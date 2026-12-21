@@ -16,6 +16,8 @@ const SnapshotSchemaVersion = 2
 
 // SnapshotView contains display copy and controls derived from the public snapshot.
 type SnapshotView struct {
+	*store.ExclusiveState
+	InstalledEmail    string                `json:"installedEmail,omitempty"`
 	Lifecycle         LifecycleView         `json:"lifecycle"`
 	StatusText        string                `json:"statusText"`
 	StatusTone        string                `json:"statusTone"`

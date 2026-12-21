@@ -631,3 +631,17 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
 .feedback .modal__body:empty { display: none; }
 .crash-banner { align-items: center; font-size: 12px; }
 .crash-banner .btn--sm { padding: 0 4px; }
+
+.exclusive-card {
+  padding: 10px 12px;
+  font-size: var(--fs-caption);
+  line-height: 1.6;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+.exclusive-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.exclusive-line + .exclusive-line { margin: 4px 0; }
+.exclusive-line strong { font-size: var(--fs-label); font-weight: var(--fw-medium); color: var(--ink-1); }
+.exclusive-line > :last-child { flex-shrink: 0; }
+.exclusive-current { color: var(--accent-ink); font-weight: var(--fw-medium); }
+.exclusive-warning { color: var(--warn-ink); }

@@ -174,6 +174,10 @@ type Store struct {
 	sanitizeText, redactProxy func(string) string
 	installationID            string
 	activity                  grantActivity
+	// Installed at coordinator startup. Serialize mutations through delivery
+	// so concurrent switches cannot publish their replacements out of order.
+	OnExclusiveDelivery func(ExclusiveDelivery)
+	exclusiveMu         sync.Mutex
 }
 
 // Open initializes SQLite with WAL, foreign keys, and busy_timeout.
@@ -234,6 +238,7 @@ func (s *Store) initialize() error {
 	// Set when dispatch_mode is added to a pre-v1.2 accounts table: every row
 	// then carries the column default and must be classified below.
 	addedDispatchMode := false
+	addedUserKind := false
 	// Existing tables need their columns before schema.sql installs indexes.
 	// Keep DDL, the vault check and backfill atomic even on a wrong key.
 	for _, column := range append([]struct{ table, name, ddl string }{
@@ -241,6 +246,7 @@ func (s *Store) initialize() error {
 		{"tenants", "username", `ALTER TABLE tenants ADD COLUMN username TEXT NOT NULL DEFAULT ''`},
 		{"tenants", "password_hash", `ALTER TABLE tenants ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`},
 		{"tenants", "is_admin", `ALTER TABLE tenants ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0`},
+		{"accounts", "exclusive_id", `ALTER TABLE accounts ADD COLUMN exclusive_id TEXT REFERENCES exclusive_accounts(id) CHECK(exclusive_id IS NULL OR exclusive_id=id)`},
 		{"accounts", "dispatch_mode", `ALTER TABLE accounts ADD COLUMN dispatch_mode TEXT NOT NULL DEFAULT 'share' CHECK(dispatch_mode IN ('share','lease'))`},
 		{"accounts", "rt_fingerprint", `ALTER TABLE accounts ADD COLUMN rt_fingerprint TEXT NOT NULL DEFAULT ''`},
 		{"devices", "token_hash", `ALTER TABLE devices ADD COLUMN token_hash TEXT`},
@@ -271,6 +277,9 @@ func (s *Store) initialize() error {
 			}
 			if column.table == "accounts" && column.name == "dispatch_mode" {
 				addedDispatchMode = true
+			}
+			if column.table == "tenants" && column.name == "user_kind" {
+				addedUserKind = true
 			}
 		}
 	}
@@ -328,6 +337,11 @@ func (s *Store) initialize() error {
 	if err := migrateTenantPoolExpiry(tx); err != nil {
 		return err
 	}
+	if addedUserKind {
+		if err := migrateExclusiveOwners(tx); err != nil {
+			return err
+		}
+	}
 	if s.installationID, err = ensureInstallationID(tx); err != nil {
 		return err
 	}
@@ -355,12 +369,19 @@ func (s *Store) initialize() error {
 	case errors.Is(err, sql.ErrNoRows):
 		var id string
 		var sealed []byte
-		err := tx.QueryRow(`SELECT id, enc_tokens FROM accounts ORDER BY rowid LIMIT 1`).Scan(&id, &sealed)
+		err := tx.QueryRow(`SELECT id, enc_tokens FROM accounts WHERE exclusive_id IS NULL ORDER BY rowid LIMIT 1`).Scan(&id, &sealed)
 		if err == nil {
 			if _, err := s.vault.Decrypt(id, sealed); err != nil {
 				return vault.ErrMasterKeyMismatch
 			}
-		} else if !errors.Is(err, sql.ErrNoRows) {
+		} else if errors.Is(err, sql.ErrNoRows) {
+			var email string
+			err = tx.QueryRow(`SELECT id, email, enc_profile FROM exclusive_accounts ORDER BY rowid LIMIT 1`).Scan(&id, &email, &sealed)
+			if err == nil && s.vault.VerifyExclusiveProfile(id, email, sealed) != nil {
+				return vault.ErrMasterKeyMismatch
+			}
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		check, err := s.vault.KeyCheckToken()
@@ -851,17 +872,19 @@ type TenantPoolInput struct {
 // PoolIDs alone keeps the current expiry of retained pools (new ones are permanent).
 // Leaving both nil keeps the current bindings untouched on update.
 type TenantInput struct {
-	Name            string
-	Username        string
-	Password        string
-	Status          string
-	PlanName        string
-	MaxDevices      int
-	MaxSharedGrants int
-	MaxLeases       int
-	PoolIDs         []string
-	Pools           []TenantPoolInput
-	Mode            *TenantModeConfig // nil keeps the stored access mode
+	UserKind            string
+	ExclusiveAutoSwitch *bool
+	Name                string
+	Username            string
+	Password            string
+	Status              string
+	PlanName            string
+	MaxDevices          int
+	MaxSharedGrants     int
+	MaxLeases           int
+	PoolIDs             []string
+	Pools               []TenantPoolInput
+	Mode                *TenantModeConfig // nil keeps the stored access mode
 	// IsAdmin also grants web Admin Console access with this account's
 	// credentials. nil keeps the stored value on update (false on create).
 	IsAdmin *bool
@@ -977,6 +1000,9 @@ func (s *Store) CreateTenant(in TenantInput, actor string) (string, error) {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return "", fmt.Errorf("%w: 租户名称已存在", ErrConflict)
 	}
+	if err := s.applyUserKindTx(tx, id, in, UserKindPool, pools, actor, now); err != nil {
+		return "", err
+	}
 	if err := replaceTenantPoolsTx(tx, id, pools); err != nil {
 		return "", err
 	}
@@ -1026,15 +1052,17 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 		return nil, fmt.Errorf("%w: 配额上限不能为负", ErrInvalid)
 	}
 	now := s.now().Unix()
+	s.exclusiveMu.Lock()
+	defer s.exclusiveMu.Unlock()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 
-	var curUser, curPW, oldMode, oldSingle string
+	var curUser, curPW, oldMode, oldSingle, oldKind string
 	var curAdmin bool
-	if err := tx.QueryRow(`SELECT username, password_hash, access_mode, single_account_id, is_admin FROM tenants WHERE id=?`, id).Scan(&curUser, &curPW, &oldMode, &oldSingle, &curAdmin); errors.Is(err, sql.ErrNoRows) {
+	if err := tx.QueryRow(`SELECT username, password_hash, access_mode, single_account_id, is_admin, user_kind FROM tenants WHERE id=?`, id).Scan(&curUser, &curPW, &oldMode, &oldSingle, &curAdmin, &oldKind); errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {
 		return nil, err
@@ -1098,6 +1126,9 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 			return nil, err
 		}
 	}
+	if err := s.applyUserKindTx(tx, id, in, oldKind, pools, actor, now); err != nil {
+		return nil, err
+	}
 	if pools != nil {
 		if err := replaceTenantPoolsTx(tx, id, pools); err != nil {
 			return nil, err
@@ -1113,6 +1144,15 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	}
 	if err := applyTenantModeTx(tx, id, in.Mode, now); err != nil {
 		return nil, err
+	}
+	var mixed bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM exclusive_accounts x JOIN tenants t ON x.tenant_id=t.id
+		WHERE t.id=? AND x.ends_at>? AND (t.is_admin<>0 OR t.access_mode<>'pool_free' OR EXISTS(
+			SELECT 1 FROM tenant_pools p WHERE p.tenant_id=t.id AND (p.expires_at=0 OR p.expires_at>?))))`, id, now, now).Scan(&mixed); err != nil {
+		return nil, err
+	}
+	if mixed {
+		return nil, fmt.Errorf("%w: 该用户仍有有效的独享账号，不能设为管理员或同时绑定号池、旧单账号", ErrConflict)
 	}
 	if err := validateBudgetPools(tx, now); err != nil {
 		return nil, err
@@ -1140,6 +1180,9 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	if err := s.recordAuditTx(tx, id, actor, "更新租户", "tenant", id, fmt.Sprintf("%s [%s]", name, in.Status), now); err != nil {
 		return nil, err
 	}
+	if oldKind == UserKindExclusive || in.UserKind == UserKindExclusive {
+		return devices, s.commitExclusive(tx, id, "", true)
+	}
 	return devices, tx.Commit()
 }
 
@@ -1166,7 +1209,7 @@ func (s *Store) CreatePool(name, desc string, accountIDs []string, actor string)
 	}
 	for _, aid := range accountIDs {
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO pool_accounts(pool_id, account_id) VALUES(?,?)`, id, aid); err != nil {
-			if isForeignKeyErr(err) {
+			if isForeignKeyErr(err) || strings.Contains(err.Error(), "exclusive_carrier") {
 				return "", fmt.Errorf("%w: 指定的账号不存在", ErrInvalid)
 			}
 			return "", err
@@ -1212,7 +1255,7 @@ func (s *Store) UpdatePoolWithSync(id, name, desc string, accountIDs []string, a
 		}
 		for _, aid := range accountIDs {
 			if _, err := tx.Exec(`INSERT OR IGNORE INTO pool_accounts(pool_id, account_id) VALUES(?,?)`, id, aid); err != nil {
-				if isForeignKeyErr(err) {
+				if isForeignKeyErr(err) || strings.Contains(err.Error(), "exclusive_carrier") {
 					return nil, fmt.Errorf("%w: 指定的账号不存在", ErrInvalid)
 				}
 				return nil, err

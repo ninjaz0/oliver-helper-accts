@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -111,6 +112,7 @@ type ActiveAccountRef struct {
 // LocalSnapshot is the complete non-sensitive state pushed to local desktop UI clients.
 // Never contains access_token, refresh_token, id_token, token hashes, device tokens, or private keys.
 type LocalSnapshot struct {
+	*store.ExclusiveState
 	Usage            *agentusage.StatusSnapshot `json:"usage,omitempty"`
 	Budgets          []RemoteBudget             `json:"budgets,omitempty"`
 	Lifecycle        LifecycleSnapshot          `json:"lifecycle"`
@@ -408,7 +410,7 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 			// A connected stream need not send a second change notification
 			// if fetching the replacement list failed the first time.
 			c.mu.Lock()
-			if c.connectionState == "online" && (retry || len(c.budgets) != 0 || len(c.budgetCleanup) != 0) {
+			if c.connectionState == "online" && (retry || c.exclusive != nil || len(c.budgets) != 0 || len(c.budgetCleanup) != 0) {
 				c.triggerGrantsRefresh()
 			}
 			c.mu.Unlock()
@@ -427,6 +429,7 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 			changed, err := c.refreshCloudGrants(ctx)
 			retry = err != nil
 			if !retry {
+				c.followExclusive(ctx)
 				c.resumeBudget(ctx)
 				c.acknowledgeBudgetCleanup(ctx)
 			}
@@ -530,9 +533,11 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 		c.supersedeGrantReadsLocked()
 		// A failed list request is not a return receipt or proof that the
 		// local login was restored. Only stream cleanup can mark revoked.
-		changed := len(c.cloudGrants) > 0 || len(c.budgets) > 0 || c.swapState != (RemoteSwapState{})
+		changed := len(c.cloudGrants) > 0 || len(c.budgets) > 0 || c.swapState != (RemoteSwapState{}) || c.exclusive != nil
 		c.cloudGrants = []store.DeviceGrantView{}
 		c.swapState = RemoteSwapState{}
+		c.exclusive = nil
+		c.exclusiveLogin = false
 		c.budgets, c.budgetCleanup = nil, nil
 		switch c.connectionState {
 		case "disconnected", "unenrolled", "":
@@ -571,6 +576,11 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 		grantsChanged = true
 	}
 	swapChanged := effectiveSwapState(c.swapState) != effectiveSwapState(remote.RemoteSwapState)
+	if remote.ExclusiveState != nil && remote.UserKind != store.UserKindExclusive {
+		remote.ExclusiveState = nil
+	}
+	grantsChanged = grantsChanged || !reflect.DeepEqual(c.exclusive, remote.ExclusiveState)
+	c.exclusive = remote.ExclusiveState
 	c.cloudGrants = remote.Grants
 	c.swapState = remote.RemoteSwapState
 	profileChanged := c.applyRemoteProfileLocked(authMode, remote)
@@ -617,6 +627,8 @@ func (c *Core) handleDaemonEvent(gen uint64, ev DaemonEvent) {
 		c.connectionState = "revoked"
 		c.cloudGrants = []store.DeviceGrantView{}
 		c.swapState = RemoteSwapState{}
+		c.exclusive = nil
+		c.exclusiveLogin = false
 		c.budgets, c.budgetCleanup = nil, nil
 		c.lastError = ev.Detail
 		c.appendLogLocked("revoked", ev.Detail)
@@ -686,15 +698,19 @@ func (c *Core) forgetStopReceipt() {
 	}
 }
 
-// refreshAfterLogin loads the read-only cloud account list (GET /agent/v1/state)
-// so a fresh login shows its accounts at once. It never allocates and a
-// failure does not fail the login; the background refresh retries once.
+// A fresh exclusive login opts into following the server selection. Pool
+// clients only read the list and still require an explicit selection.
 func (c *Core) refreshAfterLogin(ctx context.Context) {
+	c.mu.Lock()
+	c.exclusiveLogin = true
+	c.mu.Unlock()
 	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	_, err := c.refreshCloudGrants(rctx)
 	cancel()
 	if err != nil {
 		c.triggerGrantsRefresh()
+	} else {
+		c.followExclusiveLocked()
 	}
 }
 
@@ -943,6 +959,7 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 	// A slow inventory probe must not republish a grant retired meanwhile.
 	c.mu.Lock()
 	cloudGrants := append([]store.DeviceGrantView{}, c.cloudGrants...)
+	exclusive := c.exclusive
 	budgets := slices.Clone(c.budgets)
 	budgetCleaned := st.GrantID != "" && c.budgetCleanedGrant == st.GrantID
 	fresh := c.budgetStateFresh
@@ -951,6 +968,7 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 		lastErr = errBudgetStopped.Error()
 	}
 	snap := LocalSnapshot{
+		ExclusiveState:   exclusive,
 		Lifecycle:        lifecycle,
 		SchemaVersion:    SnapshotSchemaVersion,
 		Enrolled:         enrolled,
@@ -1177,6 +1195,8 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		}
 		c.cloudGrants = []store.DeviceGrantView{}
 		c.swapState = RemoteSwapState{}
+		c.exclusive = nil
+		c.exclusiveLogin = false
 		c.budgets, c.budgetCleanup = nil, nil
 		c.connectionState = "disconnected"
 		c.lastError = ""
@@ -1289,6 +1309,8 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		}
 		c.cloudGrants = []store.DeviceGrantView{}
 		c.swapState = RemoteSwapState{}
+		c.exclusive = nil
+		c.exclusiveLogin = false
 		c.budgets, c.budgetCleanup = nil, nil
 		c.connectionState = "disconnected"
 		c.lastError = ""
@@ -1432,6 +1454,8 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		c.emit("snapshot", snap)
 		return snap, nil
 
+	case "set_exclusive_current", "set_exclusive_auto_switch":
+		return c.changeExclusive(ctx, method, raw)
 	case "request_swap":
 		return c.handleRequestSwap(ctx, raw)
 
@@ -1793,6 +1817,8 @@ func (c *Core) handleLogoutOrResetLocked(ctx context.Context, isLogout bool) (an
 	c.cfg.Username = ""
 	c.cloudGrants = []store.DeviceGrantView{}
 	c.swapState = RemoteSwapState{}
+	c.exclusive = nil
+	c.exclusiveLogin = false
 	c.budgets, c.budgetCleanup = nil, nil
 	c.connectionState = "unenrolled"
 	c.lastError = ""

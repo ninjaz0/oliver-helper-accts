@@ -51,7 +51,7 @@ var CoreMethods = []string{
 	"pull_now",
 	"switch_account",
 	"remove_personal_slot",
-	"request_swap",
+	"request_swap", "set_exclusive_current", "set_exclusive_auto_switch",
 	"voluntary_return",
 	"renew_cert",
 	"restore_personal",
@@ -154,6 +154,8 @@ type Core struct {
 	budgetResumeID         string
 	budgetStateFresh       bool
 	swapState              RemoteSwapState
+	exclusive              *store.ExclusiveState
+	exclusiveLogin         bool
 	logs                   []LocalLogEntry
 
 	eventCh         chan taggedDaemonEvent

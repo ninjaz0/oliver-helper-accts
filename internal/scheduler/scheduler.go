@@ -99,7 +99,7 @@ func New(st *store.Store, oa *oauth.Client, h *hub.Hub, cfg Config) *Coordinator
 		cfg.QuotaStaleAfter = def.QuotaStaleAfter
 	}
 	st.SetLeaseOfflineTimeout(int64(cfg.LeaseOfflineTimeout.Seconds()))
-	return &Coordinator{
+	c := &Coordinator{
 		store:       st,
 		oauth:       oa,
 		hub:         h,
@@ -108,6 +108,8 @@ func New(st *store.Store, oa *oauth.Client, h *hub.Hub, cfg Config) *Coordinator
 		backoffs:    make(map[string]backoffState),
 		usageActive: make(map[string]struct{}),
 	}
+	st.OnExclusiveDelivery = c.deliverExclusive
+	return c
 }
 
 func (c *Coordinator) lockAccount(accountID string) func() {
@@ -303,7 +305,7 @@ func (c *Coordinator) PullRefreshModeA(ctx context.Context, deviceID string) err
 		return err
 	}
 	defer c.lockAccount(g.AccountID)()
-	acc, bundle, err := c.store.GetAccountTokens(g.AccountID)
+	acc, bundle, err := c.store.DeliveryTokens(g.AccountID)
 	if err != nil {
 		return err
 	}
@@ -311,7 +313,7 @@ func (c *Coordinator) PullRefreshModeA(ctx context.Context, deviceID string) err
 	if err != nil || !valid || current.ID != g.ID {
 		return err
 	}
-	if c.canAttempt(acc.ID) && c.refreshDue(acc) {
+	if !store.IsExclusiveID(acc.ID) && c.canAttempt(acc.ID) && c.refreshDue(acc) {
 		_, _, err = c.refreshLocked(ctx, acc, bundle, "响应设备兜底拉取请求", false)
 		if err == nil || errors.Is(err, oauth.ErrTerminalAuth) {
 			return err // A successful refresh already broadcast the fresh AT.
@@ -464,7 +466,7 @@ func (c *Coordinator) PushCurrentStateToDevice(deviceID string) bool {
 		acc, err := c.store.GetAccount(g.AccountID)
 		return err == nil && c.sendTokens(*g, acc, vault.TokenBundle{})
 	}
-	acc, bundle, err := c.store.GetAccountTokens(g.AccountID)
+	acc, bundle, err := c.store.DeliveryTokens(g.AccountID)
 	return err == nil && c.sendTokens(*g, acc, bundle)
 }
 
@@ -572,6 +574,7 @@ func (c *Coordinator) RefreshUsageBatch(ctx context.Context, accountIDs []string
 func (c *Coordinator) RunTick(ctx context.Context) {
 	c.runRefreshPass(ctx)
 	c.runExpiryPass(ctx)
+	c.runExclusivePass(ctx)
 }
 
 func (c *Coordinator) runRefreshPass(ctx context.Context) {
@@ -616,11 +619,24 @@ func (c *Coordinator) runExpiryPass(ctx context.Context) {
 // ExpireGrants also runs synchronously after tenant, pool, or account
 // membership changes so lapsed pool entitlements are reclaimed immediately.
 func (c *Coordinator) ExpireGrants() error {
+	// Offer a replacement before generic expiry can wipe the old share.
+	tenants, err := c.store.ExclusiveAutoTenants()
+	if err != nil {
+		return err
+	}
+	for _, tenant := range tenants {
+		if err := c.store.EvaluateExclusive(tenant); err != nil {
+			c.reportError("", "独享自动换号评估失败")
+		}
+	}
 	expiredShares, returningLeases, lostLeases, err := c.store.ExpireGrants(int64(c.cfg.LeaseOfflineTimeout.Seconds()))
 	if err != nil {
 		return err
 	}
 	for _, g := range expiredShares {
+		if store.IsExclusiveID(g.AccountID) {
+			c.hub.Send(g.DeviceID, hub.ServerMessage{Type: "grants_updated"})
+		}
 		if g.PreviousStatus == store.GrantStatusStandby {
 			c.hub.Send(g.DeviceID, hub.ServerMessage{Type: "grants_updated"})
 			continue
@@ -717,6 +733,7 @@ func (c *Coordinator) Run(ctx context.Context) {
 		}
 	})
 	start(c.cfg.RefreshInterval, func() { c.runRefreshPass(ctx) })
+	start(c.cfg.RefreshInterval, func() { c.runExclusivePass(ctx) })
 	start(c.cfg.ExpiryInterval, func() { c.runExpiryPass(ctx) })
 	start(c.cfg.QuotaInterval, func() { c.runQuotaPass(ctx) })
 	start(c.cfg.RefreshInterval, func() { c.runHealthPass(ctx) })

@@ -132,7 +132,7 @@ func (s *Store) CreateSwapRequest(in SwapRequest) (SwapRequest, error) {
 func validateManagedTargetTx(tx *sql.Tx, tenantID, target string, now int64) (label, email string, err error) {
 	var mode, owner, dispatch, health string
 	var rateReset int64
-	err = tx.QueryRow(`SELECT label, email, mode, refresh_owner, dispatch_mode, health_status, rate_limit_reset_at FROM accounts WHERE id=?`, target).
+	err = tx.QueryRow(`SELECT label, email, mode, refresh_owner, dispatch_mode, health_status, rate_limit_reset_at FROM accounts WHERE exclusive_id IS NULL AND id=?`, target).
 		Scan(&label, &email, &mode, &owner, &dispatch, &health, &rateReset)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", fmt.Errorf("%w: 目标账号不存在", ErrNotFound)

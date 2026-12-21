@@ -1,0 +1,93 @@
+package scheduler
+
+import (
+	"testing"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
+)
+
+func TestExclusiveDeliveryFollowsTwoDevices(t *testing.T) {
+	f := newHealthFixture(t)
+	u := f.tenant(nil)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(f.st.UpdateTenant(u, store.TenantInput{Name: "owner", MaxDevices: 3, UserKind: "exclusive"}, "platform"))
+	_, one := f.device(u)
+	_, two := f.device(u)
+	login := func(id string, gen int64, at string) {
+		a, err := f.st.Exclusive(id)
+		check(err)
+		source := "login"
+		if gen > 0 {
+			source = "refresh"
+		}
+		check(f.st.SaveExclusiveLogin(id, gen, store.AccountUpsertInput{Email: a.Email, PlanType: "pro", ChatGPTAccountID: id, ChatGPTUserID: id, ATExpiresAt: f.clock().Add(72 * time.Hour).Unix(), Bundle: vault.TokenBundle{AccessToken: at, RefreshToken: "rt-" + at, IDToken: "private-id", ChatGPTAccountID: id}, SourceKind: source, Actor: "test"}))
+	}
+	sample := func(id string, used float64) string {
+		a, err := f.st.Exclusive(id)
+		check(err)
+		_, err = f.st.SaveExclusiveQuota(a, "pro", store.QuotaSnapshot{HasPrimaryWindow: true, PrimaryWindowSeconds: 604800, PrimaryUsedPercent: used}, "", false)
+		check(err)
+		a, err = f.st.Exclusive(id)
+		check(err)
+		return a.SampleID
+	}
+	add := func(name string, days int64) string {
+		id, err := f.st.CreateExclusive(store.ExclusiveInput{Email: name + "@example.test", Password: "fake-password", TOTPSecret: "JBSWY3DPEHPK3PXP", ValidDays: days}, "test")
+		check(err)
+		login(id, 0, name)
+		check(f.st.AssignExclusive(id, u, sample(id, 0), "platform"))
+		return id
+	}
+	assertPush := func(id, at string, gen int64) {
+		t.Helper()
+		for _, ch := range []chan hub.ServerMessage{one, two} {
+			m := waitPush(t, ch, id)
+			if m.IDToken != "" || m.Mode != "share" || m.AccessToken != at || m.Generation != gen || m.RefreshToken != vault.PlaceholderRefreshToken {
+				t.Fatal("unexpected delivery")
+			}
+			drain(ch)
+		}
+	}
+	a := add("one", 1)
+	assertPush(a, "one", 1)
+	b := add("two", 2)
+	check(f.st.SetExclusiveCurrent(u, b, "tenant"))
+	assertPush(b, "two", 1)
+	login(b, 1, "fresh")
+	assertPush(b, "fresh", 2)
+	sample(b, 100)
+	check(f.st.SetExclusiveAutoSwitch(u, true, "tenant"))
+	assertPush(a, "one", 1)
+	f.advance(24 * time.Hour)
+	sample(b, 0)
+	f.coord.runExpiryPass(t.Context())
+	assertPush(b, "fresh", 2)
+	check(f.st.SetExclusiveAutoSwitch(u, false, "tenant"))
+	add("third", 3)
+	f.advance(24 * time.Hour)
+	f.coord.runExpiryPass(t.Context())
+	check(f.st.EvaluateExclusive(u))
+	for _, ch := range []chan hub.ServerMessage{one, two} {
+		wiped := false
+		for len(ch) > 0 {
+			m := <-ch
+			if m.Type == "token_push" {
+				t.Fatal("disabled auto switch replaced an expired login")
+			}
+			if m.Type == "wipe" && m.AccountID == b {
+				wiped = true
+			}
+		}
+		if !wiped {
+			t.Fatal("missing expiry wipe")
+		}
+	}
+}

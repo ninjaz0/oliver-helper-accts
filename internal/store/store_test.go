@@ -390,7 +390,12 @@ func TestExistingDBWithWrongMasterKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.db.Exec(`DELETE FROM meta; DROP INDEX idx_accounts_rt_fingerprint; ALTER TABLE accounts DROP COLUMN rt_fingerprint`); err != nil {
+	// Recreate a pre-fingerprint database, including removal of the newer
+	// exclusive-account guards that reference the column being dropped.
+	if _, err := st.db.Exec(`DELETE FROM meta;
+		DROP TRIGGER accounts_exclusive_insert; DROP TRIGGER accounts_exclusive_update;
+		DROP TABLE exclusive_accounts;
+		DROP INDEX idx_accounts_rt_fingerprint; ALTER TABLE accounts DROP COLUMN rt_fingerprint`); err != nil {
 		t.Fatal(err)
 	}
 	st.Close()
@@ -399,6 +404,10 @@ func TestExistingDBWithWrongMasterKey(t *testing.T) {
 	defer st.Close()
 	if _, _, _, err := st.UpsertAccount(in); !errors.Is(err, ErrConflict) {
 		t.Fatalf("legacy fingerprint was not migrated: %v", err)
+	}
+	var guards int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN ('accounts_exclusive_insert','accounts_exclusive_update')`).Scan(&guards); err != nil || guards != 2 {
+		t.Fatalf("exclusive guards not installed during upgrade: %d, %v", guards, err)
 	}
 	if _, err := st.db.Exec(`DELETE FROM accounts`); err != nil {
 		t.Fatal(err)

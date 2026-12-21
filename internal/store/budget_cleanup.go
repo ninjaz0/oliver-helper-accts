@@ -58,7 +58,7 @@ func (s *Store) stopBudgetsTx(tx *sql.Tx, full bool) ([]BudgetCleanup, error) {
       coalesce((SELECT b.id FROM budget_rules b JOIN tenants t ON t.id=b.tenant_id WHERE b.tenant_id=g.tenant_id AND b.scope='pool' AND b.state='enforce' AND t.access_mode='pool_managed'),''),
       EXISTS(SELECT 1 FROM budget_swap_waits w JOIN budget_rules b ON b.tenant_id=w.tenant_id AND b.target_id=w.pool_id
          WHERE w.tenant_id=g.tenant_id AND b.scope='pool' AND b.state='enforce')
-      FROM grants g WHERE g.kind='share' AND g.status IN ('active','standby')
+      FROM grants g WHERE NOT EXISTS(SELECT 1 FROM accounts a WHERE a.id=g.account_id AND a.exclusive_id IS NOT NULL) AND g.kind='share' AND g.status IN ('active','standby')
       AND EXISTS(SELECT 1 FROM budget_rules b WHERE b.tenant_id=g.tenant_id AND b.state='enforce')`)
 	if err != nil {
 		return nil, err

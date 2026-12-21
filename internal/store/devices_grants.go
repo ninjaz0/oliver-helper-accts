@@ -484,14 +484,11 @@ func (s *Store) ValidateGrantPreconditionsTerm(accountID, deviceID, kind, scopeT
 		return "", acc, fmt.Errorf("%w: 设备已被吊销", ErrConflict)
 	}
 
-	if err := requireActiveTenantTx(tx, tenantID); err != nil {
+	// Tenant admins may only assign accounts from their tenant's unexpired pools.
+	if _, _, err := resolveGrantTermTx(tx, tenantID, accountID, scopeTenantID, term, now); err != nil {
 		return "", acc, err
 	}
 	if err := budgetCheckQ(tx, tenantID, accountID, kind, now); err != nil {
-		return "", acc, err
-	}
-	// Tenant admins may only assign accounts from their tenant's unexpired pools.
-	if _, _, err := resolveGrantTermTx(tx, tenantID, accountID, scopeTenantID, term, now); err != nil {
 		return "", acc, err
 	}
 
@@ -632,14 +629,11 @@ func (s *Store) CreateShareGrantTerm(accountID, deviceID, scopeTenantID string, 
 		return Grant{}, Account{}, fmt.Errorf("%w: 设备已吊销", ErrConflict)
 	}
 
-	if err := requireActiveTenantTx(tx, tenantID); err != nil {
+	viaPool, endsAt, err := resolveGrantTermTx(tx, tenantID, accountID, scopeTenantID, term, now)
+	if err != nil {
 		return Grant{}, Account{}, err
 	}
 	if err := budgetCheckQ(tx, tenantID, accountID, GrantShare, now); err != nil {
-		return Grant{}, Account{}, err
-	}
-	viaPool, endsAt, err := resolveGrantTermTx(tx, tenantID, accountID, scopeTenantID, term, now)
-	if err != nil {
 		return Grant{}, Account{}, err
 	}
 
@@ -662,7 +656,7 @@ func (s *Store) CreateShareGrantTerm(accountID, deviceID, scopeTenantID string, 
 
 	var mode, dispatchMode, owner, accLabel, health string
 	var gen int64
-	err = tx.QueryRow(`SELECT mode, dispatch_mode, refresh_owner, label, generation, health_status FROM accounts WHERE id=?`, accountID).
+	err = tx.QueryRow(`SELECT mode, dispatch_mode, refresh_owner, label, generation, health_status FROM accounts WHERE exclusive_id IS NULL AND id=?`, accountID).
 		Scan(&mode, &dispatchMode, &owner, &accLabel, &gen, &health)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Grant{}, Account{}, ErrNotFound
@@ -761,9 +755,6 @@ func (s *Store) CreateLeaseGrantTerm(accountID, deviceID, scopeTenantID string, 
 	}
 
 	// Re-verify tenant status and pool entitlement inside the immediate write tx.
-	if err := requireActiveTenantTx(tx, tenantID); err != nil {
-		return Grant{}, Account{}, err
-	}
 	viaPool, endsAt, err := resolveGrantTermTx(tx, tenantID, accountID, scopeTenantID, term, now)
 	if err != nil {
 		return Grant{}, Account{}, err
@@ -778,7 +769,7 @@ func (s *Store) CreateLeaseGrantTerm(accountID, deviceID, scopeTenantID string, 
 	}
 
 	var accLabel, currentFP, dispatchMode, health string
-	err = tx.QueryRow(`SELECT label, rt_fingerprint, dispatch_mode, health_status FROM accounts WHERE id=?`, accountID).Scan(&accLabel, &currentFP, &dispatchMode, &health)
+	err = tx.QueryRow(`SELECT label, rt_fingerprint, dispatch_mode, health_status FROM accounts WHERE exclusive_id IS NULL AND id=?`, accountID).Scan(&accLabel, &currentFP, &dispatchMode, &health)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Grant{}, Account{}, ErrNotFound
 	}
@@ -874,16 +865,19 @@ func insertGrantTx(tx *sql.Tx, g Grant) error {
 	return err
 }
 
-// requireActiveTenantTx rejects suspended tenants. Tenants themselves never expire.
+// Grant creation, rotation and selection require an active pool user.
 func requireActiveTenantTx(q queryRower, tenantID string) error {
-	var status string
-	if err := q.QueryRow(`SELECT status FROM tenants WHERE id=?`, tenantID).Scan(&status); errors.Is(err, sql.ErrNoRows) {
+	var status, kind string
+	if err := q.QueryRow(`SELECT status,user_kind FROM tenants WHERE id=?`, tenantID).Scan(&status, &kind); errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	} else if err != nil {
 		return err
 	}
 	if status != "active" {
 		return fmt.Errorf("%w: 租户已暂停", ErrForbidden)
+	}
+	if kind == UserKindExclusive {
+		return fmt.Errorf("%w: 独享用户不能使用旧设备授权", ErrConflict)
 	}
 	return nil
 }
@@ -973,6 +967,9 @@ func (s *Store) ReleaseGrant(grantID, scopeTenantID string, force bool, actor st
 	}
 	if scopeTenantID != "" && scopeTenantID != g.TenantID {
 		return "", g, ErrForbidden
+	}
+	if IsExclusiveID(g.AccountID) && actor != DeviceOwner(g.DeviceID) {
+		return "", g, fmt.Errorf("%w: 请通过独享账号管理调整授权", ErrConflict)
 	}
 	if g.Status != GrantStatusActive && g.Status != GrantStatusStandby && g.Status != GrantStatusReturning {
 		return "", g, fmt.Errorf("%w: 授权已结束", ErrConflict)
@@ -1083,7 +1080,7 @@ func (s *Store) RotateShareGrant(grantID, targetAccountID, scopeTenantID, actor 
 	if scopeTenantID != "" && scopeTenantID != old.TenantID {
 		return newGrant, newAcc, ErrForbidden
 	}
-	if old.Kind != GrantShare {
+	if old.Kind != GrantShare || IsExclusiveID(old.AccountID) {
 		return newGrant, newAcc, fmt.Errorf("%w: 仅 A 模式共享授权支持一键换号", ErrConflict)
 	}
 	live, err := grantStillLiveTx(tx, old, now)
@@ -1141,7 +1138,7 @@ func (s *Store) RotateShareGrant(grantID, targetAccountID, scopeTenantID, actor 
 
 	var tMode, tDispatch, tOwner, tLabel, tHealth string
 	var tGen, tATExp int64
-	err = tx.QueryRow(`SELECT mode, dispatch_mode, refresh_owner, label, generation, at_expires_at, health_status FROM accounts WHERE id=?`, target).
+	err = tx.QueryRow(`SELECT mode, dispatch_mode, refresh_owner, label, generation, at_expires_at, health_status FROM accounts WHERE exclusive_id IS NULL AND id=?`, target).
 		Scan(&tMode, &tDispatch, &tOwner, &tLabel, &tGen, &tATExp, &tHealth)
 	if errors.Is(err, sql.ErrNoRows) {
 		return newGrant, newAcc, ErrNotFound
@@ -1314,11 +1311,11 @@ type DeviceGrantView struct {
 func (s *Store) ListOpenGrantsForDevice(deviceID string) ([]DeviceGrantView, error) {
 	now := s.now().Unix()
 	rows, err := s.db.Query(
-		`SELECT g.id, g.account_id, a.label, a.email, a.chatgpt_account_id, a.chatgpt_user_id, a.plan_type,
+		`SELECT g.id, g.account_id, a.label, coalesce(x.email,a.email), coalesce(x.chatgpt_account_id,a.chatgpt_account_id), coalesce(x.chatgpt_user_id,a.chatgpt_user_id), coalesce(x.plan_type,a.plan_type),
 		        g.kind, g.status, a.generation, a.at_expires_at, g.starts_at, g.ends_at,
 		        (`+grantLiveSQL+` AND t.status='active' AND d.status='active') AS valid
 		 FROM grants g
-		 JOIN accounts a ON a.id = g.account_id
+		 JOIN accounts a ON a.id = g.account_id LEFT JOIN exclusive_accounts x ON x.id=a.exclusive_id
 		 JOIN tenants t ON t.id = g.tenant_id
 		 JOIN devices d ON d.id = g.device_id AND d.tenant_id = t.id
 		 WHERE g.device_id = ? AND g.status IN ('active','standby','returning')
@@ -1398,7 +1395,17 @@ func (s *Store) switchGrant(deviceID, targetGrantID string, seq *int64, reasons 
 	}
 
 	if err := requireActiveTenantTx(tx, tenantID); err != nil {
-		return nil, "", err
+		// An exclusive device can pause or resume only its server-selected share.
+		var allowed bool
+		if check := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM grants g JOIN accounts a ON a.id=g.account_id
+ JOIN tenants t ON t.id=g.tenant_id WHERE g.device_id=? AND t.id=? AND t.status='active'
+ AND t.user_kind='exclusive' AND g.kind='share' AND a.exclusive_id IS NOT NULL
+ AND g.status IN ('standby','active') AND (?='' OR g.id=?))`, deviceID, tenantID, targetGrantID, targetGrantID).Scan(&allowed); check != nil {
+			return nil, "", check
+		}
+		if !allowed {
+			return nil, "", err
+		}
 	}
 
 	// Inspect current active/returning grant if any.

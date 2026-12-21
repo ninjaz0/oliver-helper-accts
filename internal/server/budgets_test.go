@@ -322,6 +322,12 @@ func TestBudgetCancelResume(t *testing.T) {
 			cfg := usageConfig(t, e, d)
 			g, _ := liveBudgetShare(t, e, d, ids[0])
 			ev := usageEvent(t, dedupKey(t, cfg), "late-event", g.ID, time.Now().UnixMilli())
+			// Coverage is [from_ms, to_ms). SQLite truncates the closing
+			// instant to milliseconds. Keep this pre-stop event inside the
+			// interval even if revocation finishes in the same millisecond.
+			if reason == "exhausted_then_topped_up" {
+				time.Sleep(time.Until(time.UnixMilli(ev.LoggedMs + 2)))
+			}
 			if _, err := e.store.ApplyAccountHealth(store.HealthUpdate{AccountID: ids[0], Status: store.HealthBanned, Code: "banned"}); err != nil {
 				t.Fatal(err)
 			}

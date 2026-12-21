@@ -115,14 +115,26 @@
         </button>
         <button type="button" class="nav__item" data-tab="accounts" data-platform-only="true">
           <svg class="icon"><use href="#i-key"></use></svg>
-          <span>账号</span>
+          <span>账号管理</span>
+          <span class="nav__count" id="nav-accounts-count">0</span>
           <span class="nav__alert" id="nav-alert-count" hidden>0</span>
         </button>
         <button type="button" class="nav__item" data-tab="tenants" data-platform-only="true">
           <svg class="icon"><use href="#i-tenants"></use></svg>
-          <span>租户与池</span>
+          <span>用户管理</span>
           <span class="nav__count" id="nav-tenants-count">0</span>
         </button>
+        <div class="nav__group">号池管理</div>
+        <button type="button" class="nav__item" data-tab="budgets" data-platform-only="true">
+          <svg class="icon"><use href="#i-budget"></use></svg>
+          <span>个人额度</span>
+        </button>
+        <button type="button" class="nav__item" data-tab="swaps" data-platform-only="true">
+          <svg class="icon"><use href="#i-refresh"></use></svg>
+          <span>换号审批</span>
+          <span class="nav__alert" id="nav-swap-count" hidden>0</span>
+        </button>
+        <div class="nav__group">设备管理</div>
         <button type="button" class="nav__item" data-tab="devices">
           <svg class="icon"><use href="#i-devices"></use></svg>
           <span>设备</span>
@@ -135,25 +147,17 @@
         </button>
         <button type="button" class="nav__item" data-tab="usage" data-platform-only="true">
           <svg class="icon"><use href="#i-usage"></use></svg>
-          <span>用量</span>
+          <span>用量统计</span>
         </button>
-        <button type="button" class="nav__item" data-tab="budgets" data-platform-only="true">
-          <svg class="icon"><use href="#i-budget"></use></svg>
-          <span>个人额度</span>
-        </button>
-        <button type="button" class="nav__item" data-tab="swaps" data-platform-only="true">
-          <svg class="icon"><use href="#i-refresh"></use></svg>
-          <span>换号审批</span>
-          <span class="nav__alert" id="nav-swap-count" hidden>0</span>
+        <div class="nav__group">系统日志</div>
+        <button type="button" class="nav__item" data-tab="audit">
+          <svg class="icon"><use href="#i-audit"></use></svg>
+          <span>审计</span>
         </button>
         <button type="button" class="nav__item" data-tab="errors" data-platform-only="true" hidden>
           <svg class="icon"><use href="#i-errors"></use></svg>
-          <span>报错</span>
+          <span>错误</span>
           <span class="nav__alert" id="nav-error-count" hidden>0</span>
-        </button>
-        <button type="button" class="nav__item" data-tab="audit">
-          <svg class="icon"><use href="#i-audit"></use></svg>
-          <span>日志</span>
         </button>
       </nav>
       <div class="sidebar__foot">
@@ -186,7 +190,7 @@
           </button>
           <button type="button" class="btn btn--primary btn--sm" id="btn-primary-cta">
             <svg class="icon"><use href="#i-plus"></use></svg>
-            <span id="btn-primary-cta-text">接入账号</span>
+            <span id="btn-primary-cta-text">添加账号</span>
           </button>
         </div>
       </header>

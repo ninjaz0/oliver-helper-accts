@@ -88,7 +88,7 @@ func (s *Store) LookupUsageDisplayNames(tenantIDs, accountIDs, deviceIDs []strin
 	}
 	ids := uniqueNonEmpty(accountIDs)
 	err := forEachChunk(ids, func(chunk []string) error {
-		rows, err := s.db.Query(`SELECT id, label, email, plan_type FROM accounts WHERE id IN (`+placeholders(len(chunk))+`)`, stringArgs(chunk)...)
+		rows, err := s.db.Query(`SELECT a.id, coalesce(x.email,a.label), coalesce(x.email,a.email), coalesce(x.plan_type,a.plan_type) FROM accounts a LEFT JOIN exclusive_accounts x ON x.id=a.exclusive_id WHERE a.id IN (`+placeholders(len(chunk))+`)`, stringArgs(chunk)...)
 		if err != nil {
 			return err
 		}

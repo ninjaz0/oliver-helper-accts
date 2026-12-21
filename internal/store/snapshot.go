@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"strings"
+	"time"
 )
 
 // DashboardSnapshot matches the GET /api/state contract in docs/api.md exactly.
@@ -11,19 +12,20 @@ type DashboardSnapshot struct {
 	Role string `json:"role"`
 	// TenantID is the scoped tenant for tenant sessions; for platform sessions
 	// it names the admin's own user account ("" when signed in with admin.key).
-	TenantID      string            `json:"tenantId"`
-	TenantName    string            `json:"tenantName"`
-	ServerTime    string            `json:"serverTime"`
-	AgentEndpoint string            `json:"agentEndpoint"`
-	Summary       SummarySnapshot   `json:"summary"`
-	Tenants       []TenantSnapshot  `json:"tenants"`
-	Pools         []PoolSnapshot    `json:"pools"`
-	Accounts      []AccountSnapshot `json:"accounts"`
-	Devices       []DeviceSnapshot  `json:"devices"`
-	Grants        []GrantSnapshot   `json:"grants"`
-	TokenEvents   []TokenEventView  `json:"tokenEvents"`
-	AuditLogs     []AuditLogView    `json:"auditLogs"`
-	SwapRequests  []SwapRequestView `json:"swapRequests"`
+	TenantID          string            `json:"tenantId"`
+	TenantName        string            `json:"tenantName"`
+	ServerTime        string            `json:"serverTime"`
+	AgentEndpoint     string            `json:"agentEndpoint"`
+	Summary           SummarySnapshot   `json:"summary"`
+	Tenants           []TenantSnapshot  `json:"tenants"`
+	Pools             []PoolSnapshot    `json:"pools"`
+	Accounts          []AccountSnapshot `json:"accounts"`
+	ExclusiveAccounts []ExclusiveCard   `json:"exclusiveAccounts,omitempty"`
+	Devices           []DeviceSnapshot  `json:"devices"`
+	Grants            []GrantSnapshot   `json:"grants"`
+	TokenEvents       []TokenEventView  `json:"tokenEvents"`
+	AuditLogs         []AuditLogView    `json:"auditLogs"`
+	SwapRequests      []SwapRequestView `json:"swapRequests"`
 }
 
 type SummarySnapshot struct {
@@ -40,26 +42,31 @@ type SummarySnapshot struct {
 }
 
 type TenantSnapshot struct {
-	ID              string `json:"id"`
-	Name            string `json:"name"`
-	Username        string `json:"username"`
-	HasPassword     bool   `json:"hasPassword"`
-	Status          string `json:"status"`
-	IsAdmin         bool   `json:"isAdmin"`
-	PlanName        string `json:"planName"`
-	MaxDevices      int    `json:"maxDevices"`
-	MaxSharedGrants int    `json:"maxSharedGrants"`
-	MaxLeases       int    `json:"maxLeases"`
+	UserKind              string `json:"userKind"`
+	ExclusiveAutoSwitch   bool   `json:"exclusiveAutoSwitch"`
+	ExclusiveCurrentID    string `json:"exclusiveCurrentId"`
+	ExclusiveAllExhausted bool   `json:"exclusiveAllExhausted,omitempty"`
+	ID                    string `json:"id"`
+	Name                  string `json:"name"`
+	Username              string `json:"username"`
+	HasPassword           bool   `json:"hasPassword"`
+	Status                string `json:"status"`
+	IsAdmin               bool   `json:"isAdmin"`
+	PlanName              string `json:"planName"`
+	MaxDevices            int    `json:"maxDevices"`
+	MaxSharedGrants       int    `json:"maxSharedGrants"`
+	MaxLeases             int    `json:"maxLeases"`
 	// ExpiresAt is always "": tenants never expire, see Pools for per-pool expiry.
 	ExpiresAt string `json:"expiresAt"`
 	// PoolIDs lists only the currently unexpired pools.
 	PoolIDs []string `json:"poolIds"`
 	// Pools lists every bound pool including expired ones.
-	Pools         []TenantPoolSnapshot `json:"pools"`
-	ActiveDevices int                  `json:"activeDevices"`
-	ActiveShared  int                  `json:"activeShared"`
-	ActiveLeases  int                  `json:"activeLeases"`
-	CreatedAt     string               `json:"createdAt"`
+	Pools               []TenantPoolSnapshot `json:"pools"`
+	ActiveDevices       int                  `json:"activeDevices"`
+	ActiveShared        int                  `json:"activeShared"`
+	ActiveLeases        int                  `json:"activeLeases"`
+	HasExclusiveHistory bool                 `json:"hasExclusiveHistory,omitempty"`
+	CreatedAt           string               `json:"createdAt"`
 	TenantModeSnapshot
 }
 
@@ -182,13 +189,14 @@ type AuditLogView struct {
 
 // BuildSnapshot constructs a role-scoped state snapshot without ever exposing encrypted or plain tokens.
 func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn func(deviceID string) bool) (DashboardSnapshot, error) {
-	now := s.now().Unix()
+	current := s.now()
+	now := current.Unix()
 	onlineCutoff := now - 45
 
 	snap := DashboardSnapshot{
 		Role:          role,
 		TenantID:      tenantID,
-		ServerTime:    FormatTime(now),
+		ServerTime:    current.UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano),
 		AgentEndpoint: agentEndpoint,
 		Tenants:       []TenantSnapshot{},
 		Pools:         []PoolSnapshot{},
@@ -206,6 +214,10 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		return snap, err
 	}
 	defer tx.Rollback()
+	snap.ExclusiveAccounts, err = listExclusive(tx, role == "platform", tenantID, now)
+	if err != nil {
+		return snap, err
+	}
 	// Map tenant -> pools and pool -> accounts. A tenant view only sees its unexpired pools.
 	tenantPools := map[string][]string{}
 	tenantPoolViews := map[string][]TenantPoolSnapshot{}
@@ -254,12 +266,20 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		return snap, err
 	}
 
+	byOwner := map[string][]*ExclusiveCard{}
+	for i := range snap.ExclusiveAccounts {
+		a := &snap.ExclusiveAccounts[i]
+		if a.Status == "assigned" {
+			byOwner[a.TenantID] = append(byOwner[a.TenantID], a)
+		}
+	}
 	// Tenants
 	tRows, err := tx.Query(
 		`SELECT t.id, t.name, t.username, (t.password_hash <> ''), t.status, t.is_admin, t.plan_name, t.max_devices, t.max_shared_grants, t.max_leases, t.created_at,
 		        (SELECT count(*) FROM devices d WHERE d.tenant_id=t.id AND d.status='active'),
-		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND g.kind='share' AND g.status IN ('active','standby','returning')),
-		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND g.kind='lease' AND g.status IN ('active','returning'))
+		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND g.account_id NOT IN (SELECT id FROM accounts WHERE exclusive_id IS NOT NULL) AND g.kind='share' AND g.status IN ('active','standby','returning')),
+		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND g.kind='lease' AND g.status IN ('active','returning')),
+		        EXISTS(SELECT 1 FROM exclusive_accounts x WHERE x.tenant_id=t.id), t.user_kind, t.exclusive_auto_switch, t.exclusive_current_id
 		 FROM tenants t WHERE (? = '' OR t.id = ?) ORDER BY t.created_at DESC`, tenantID, tenantID,
 	)
 	if err != nil {
@@ -269,9 +289,18 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		var ts TenantSnapshot
 		var created int64
 		if err := tRows.Scan(&ts.ID, &ts.Name, &ts.Username, &ts.HasPassword, &ts.Status, &ts.IsAdmin, &ts.PlanName, &ts.MaxDevices, &ts.MaxSharedGrants, &ts.MaxLeases, &created,
-			&ts.ActiveDevices, &ts.ActiveShared, &ts.ActiveLeases); err != nil {
+			&ts.ActiveDevices, &ts.ActiveShared, &ts.ActiveLeases, &ts.HasExclusiveHistory, &ts.UserKind, &ts.ExclusiveAutoSwitch, &ts.ExclusiveCurrentID); err != nil {
 			tRows.Close()
 			return snap, err
+		}
+		if ts.UserKind == UserKindExclusive {
+			cards := byOwner[ts.ID]
+			choice := effectiveExclusive(cards, ts.ExclusiveCurrentID, ts.ExclusiveAutoSwitch, now)
+			ts.ExclusiveCurrentID = choice.current
+			ts.ExclusiveAllExhausted = ts.ExclusiveAutoSwitch && choice.exhausted()
+			for _, a := range cards {
+				a.IsCurrent = a.ID == choice.current
+			}
 		}
 		ts.CreatedAt = FormatTime(created)
 		ts.PoolIDs = nonNilStrings(tenantPools[ts.ID])
@@ -321,7 +350,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 			        (SELECT count(*) FROM grants g WHERE g.account_id=a.id AND g.status IN ('active','standby','returning')),
 			        (SELECT count(DISTINCT g.tenant_id) FROM grants g WHERE g.account_id=a.id AND g.status IN ('active','standby','returning')),
 			        a.at_expires_at, a.last_refresh_at, a.last_error, a.quota_json, a.quota_updated_at, a.created_at
-			 FROM accounts a ORDER BY a.created_at DESC`,
+			 FROM accounts a WHERE a.exclusive_id IS NULL ORDER BY a.created_at DESC`,
 		)
 	} else {
 		aRows, err = tx.Query(
@@ -331,7 +360,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 			        (SELECT count(DISTINCT g.tenant_id) FROM grants g WHERE g.account_id=a.id AND g.status IN ('active','standby','returning')),
 			        a.at_expires_at, a.last_refresh_at, a.last_error, a.quota_json, a.quota_updated_at, a.created_at
 			 FROM accounts a
-			 WHERE a.id IN (
+			 WHERE a.exclusive_id IS NULL AND a.id IN (
 			   SELECT pa.account_id FROM pool_accounts pa JOIN tenant_pools tp ON tp.pool_id = pa.pool_id
 			   WHERE tp.tenant_id = ? AND (tp.expires_at = 0 OR tp.expires_at > ?)
 			   UNION SELECT single_account_id FROM tenants WHERE id = ? AND access_mode = 'single' AND single_account_id <> '')
@@ -477,7 +506,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		 JOIN tenants t ON t.id = g.tenant_id
 		 JOIN accounts a ON a.id = g.account_id
 		 JOIN devices d ON d.id = g.device_id
-		 WHERE (? = '' OR g.tenant_id = ?)
+		 WHERE a.exclusive_id IS NULL AND (? = '' OR g.tenant_id = ?)
 		   AND g.status IN ('active','standby','returning')
 		 ORDER BY CASE g.status WHEN 'active' THEN 0 WHEN 'returning' THEN 1 ELSE 2 END, CASE WHEN g.ends_at = 0 THEN 1 ELSE 0 END, g.ends_at ASC`, tenantID, tenantID,
 	)

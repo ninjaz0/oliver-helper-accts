@@ -1,4 +1,5 @@
-import { api, createStatePoller, setUnauthorizedHandler } from './api.js';
+import { api, createStatePoller, setUnauthorizedHandler, watchSessionChanges } from './api.js';
+import { exclusiveForUser, exclusivePortal } from './exclusive.js';
 import { budgetWarnings, managedStopReason, renderPortalBudgets } from './budgets.js';
 import {
   esc,
@@ -31,6 +32,7 @@ const toast = createToaster($('#toast-region'));
 const state = {
   snap: null,
   selectedTenantId: '',
+  exclusivePending: new Set(),
   context: null,
   quotaRefreshing: false,
   quotaController: null,
@@ -77,8 +79,64 @@ const poller = createStatePoller({
   onError: (err) => toast(err.message || '刷新失败', 'error'),
 });
 const refresh = poller.refresh;
+let exclusiveDeadline;
+let clockSnapshot, clockBase, clockStarted, wallStarted;
+
+function portalTime(source) {
+  if (clockSnapshot !== source) {
+    clockSnapshot = source;
+    clockBase = Date.parse(source.serverTime);
+    clockStarted = performance.now();
+    wallStarted = Date.now();
+  }
+  // Some platforms pause the monotonic clock while asleep. A wall-clock
+  // rollback must never extend the deadline seen before suspend.
+  const elapsed = Math.max(performance.now() - clockStarted, Date.now() - wallStarted);
+  return Number.isFinite(clockBase) ? clockBase + elapsed : Date.now();
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && state.snap?.exclusiveAccounts?.length) {
+    render();
+    refresh(true);
+  }
+});
+
+// At a quota reset or account deadline rebuild the affected view. During the
+// last minute only touch the countdown so focused controls stay in place.
+function watchExclusiveDeadlines(source, cards, now) {
+  let cutoff = Infinity;
+  for (const a of cards) {
+    cutoff = Math.min(cutoff, Date.parse(a.endsAt));
+    for (const window of a.quota || []) {
+      const reset = Date.parse(window.resetAt);
+      if (reset > now) cutoff = Math.min(cutoff, reset);
+    }
+  }
+  function tick() {
+    if (state.snap !== source) return;
+    const current = portalTime(source);
+    const left = cutoff - current;
+    if (left <= 0) { render(); refresh(true); return; }
+    let delay = Math.min(left, 2147483647);
+    if (left <= 60000) {
+      const second = Math.floor(current / 1000) * 1000;
+      for (const el of document.querySelectorAll('[data-exclusive-expiry]')) {
+        el.textContent = fmtRemaining(el.dateTime, second);
+      }
+      delay = Math.min(delay, second + 1000 - current);
+    } else {
+      delay = Math.min(delay, left - 60000);
+    }
+    exclusiveDeadline = setTimeout(tick, Math.ceil(delay));
+  }
+  tick();
+}
 
 function returnToLogin() {
+  clearTimeout(exclusiveDeadline);
+  clockSnapshot = null;
+  $('#toast-region').replaceChildren();
   poller.stop();
   closeModal();
   state.quotaController?.abort();
@@ -105,10 +163,12 @@ function returnToLogin() {
   (user || key).focus();
 }
 
+watchSessionChanges(returnToLogin);
 setUnauthorizedHandler(() => {
   if (!$('#portal-login').hidden) return;
+  const expired = Boolean(state.snap);
   returnToLogin();
-  toast('会话已过期，请重新登录', 'error');
+  if (expired) toast('会话已过期，请重新登录', 'error');
 });
 
 async function boot() {
@@ -178,7 +238,7 @@ $('#btn-portal-logout').addEventListener('click', async (e) => {
 });
 
 async function triggerPortalQuotaRefresh(force = false) {
-  if (!state.snap || !state.context?.accounts?.length) return;
+  if (!state.snap || !state.context?.accounts?.length || state.context.tenant.userKind === 'exclusive') return;
   if (state.quotaRefreshing && !force) return;
   state.quotaController?.abort();
   const controller = new AbortController();
@@ -202,6 +262,7 @@ async function triggerPortalQuotaRefresh(force = false) {
 }
 
 function enterPortal() {
+  $('#toast-region').replaceChildren();
   // An administrator previewing the portal starts on their own user account.
   if (state.snap?.role === 'platform' && !state.selectedTenantId && state.snap.tenantId) {
     state.selectedTenantId = state.snap.tenantId;
@@ -294,6 +355,7 @@ function tenantContext(source, tenant) {
 }
 
 function render() {
+  clearTimeout(exclusiveDeadline);
   const source = state.snap;
   if (!source) return;
   const isPlatform = source.role === 'platform';
@@ -340,8 +402,11 @@ function render() {
   }
   const online = snap.devices.filter((d) => d.status === 'active' && d.online).length;
 
-  const quotaHTML = renderQuotaCards(tenant, online, snap.mode !== 'pool_free');
-  const accountsHTML = snap.mode === 'pool_free' ? `
+  const now = portalTime(source);
+  const showExclusive = tenant.userKind === 'exclusive';
+  const exclusive = showExclusive ? exclusiveForUser(source, tenant.id, now) : [];
+  const quotaHTML = renderQuotaCards(tenant, online, showExclusive || snap.mode !== 'pool_free');
+  const accountsHTML = showExclusive ? exclusivePortal(exclusive, now, tenant, state.exclusivePending.has(tenant.id)) : snap.mode === 'pool_free' ? `
     <section class="panel">
       <div class="panel__head">
         <h2 class="panel__title">我的号池</h2>
@@ -408,7 +473,7 @@ function render() {
     </section>
 
 ` : renderMyAccount(snap);
-  const grantsHTML = snap.mode === 'pool_free' ? `
+  const grantsHTML = !showExclusive && snap.mode === 'pool_free' ? `
     <section class="panel">
       <div class="panel__head">
         <h2 class="panel__title">已分配授权</h2>
@@ -450,7 +515,8 @@ function render() {
       <div class="panel__head">
         <h2 class="panel__title">设备</h2>
       </div>
-      ${snap.devices.length === 0
+      ${showExclusive ? '<div class="empty__desc exclusive-notice">已登录桌面端的电脑会自动跟随当前账号上号</div>' : ''}
+      ${showExclusive && !snap.devices.length ? '' : snap.devices.length === 0
         ? `<div class="empty">
             <div class="empty__title">暂无设备</div>
             <div class="empty__desc">在客户端使用账号密码登录。</div>
@@ -487,9 +553,15 @@ function render() {
     </section>
 
 `;
-  const swapsHTML = snap.mode === 'pool_managed' ? renderSwapHistory(snap) : '';
+  const swapsHTML = !showExclusive && snap.mode === 'pool_managed' ? renderSwapHistory(snap) : '';
   content.innerHTML = quotaHTML + accountsHTML + grantsHTML + devicesHTML + swapsHTML;
-  syncPortalUsage();
+  if (showExclusive) {
+    resetPortalUsage();
+    resetPortalBudgets();
+    if (exclusive.length) watchExclusiveDeadlines(source, exclusive, now);
+  } else {
+    syncPortalUsage();
+  }
 }
 
 function isBlockedHealth(status) {
@@ -764,9 +836,37 @@ function openGrantModal(preselectAccountId = '') {
   draw();
 }
 
+async function updateExclusivePreference(control) {
+  const tenant = state.context?.tenant;
+  if (tenant?.userKind !== 'exclusive' || state.exclusivePending.has(tenant.id)) return;
+  const tenantId = state.snap.role === 'platform' ? tenant.id : undefined;
+  const id = control.dataset.exclusiveCurrent;
+  state.exclusivePending.add(tenant.id);
+  for (const el of document.querySelectorAll('[data-exclusive-current], [data-exclusive-auto-switch]')) {
+    el.disabled = true;
+  }
+  try {
+    if (id) await api.setExclusiveCurrent(id, tenantId);
+    else await api.setExclusiveAutoSwitch(control.checked, tenantId);
+  } catch (err) {
+    if (state.context?.tenant.id === tenant.id) toast(err.message, 'error');
+  } finally {
+    // Enabling auto-switch can immediately select a different card.
+    await refresh(false);
+    state.exclusivePending.delete(tenant.id);
+    if (state.context?.tenant.id === tenant.id) render();
+  }
+}
+
+$('#portal-content').addEventListener('change', (e) => {
+  if (e.target.matches('[data-exclusive-auto-switch]')) updateExclusivePreference(e.target);
+});
+
 $('#portal-content').addEventListener('click', async (e) => {
   const snap = state.context;
   if (!snap) return;
+  const current = e.target.closest('[data-exclusive-current]');
+  if (current) return updateExclusivePreference(current);
   const act = e.target.closest('[data-p-action]');
   if (act) {
     if (act.dataset.pAction === 'grant') openGrantModal();

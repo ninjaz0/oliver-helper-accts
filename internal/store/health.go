@@ -24,6 +24,9 @@ const (
 // in initialize(); every default keeps existing rows behaving as before.
 var accessHealthColumns = []struct{ table, name, ddl string }{
 	{"pools", "show_active_users", `ALTER TABLE pools ADD COLUMN show_active_users INTEGER NOT NULL DEFAULT 1`},
+	{"tenants", "user_kind", `ALTER TABLE tenants ADD COLUMN user_kind TEXT NOT NULL DEFAULT 'pool' CHECK(user_kind IN ('exclusive','pool'))`},
+	{"tenants", "exclusive_auto_switch", `ALTER TABLE tenants ADD COLUMN exclusive_auto_switch INTEGER NOT NULL DEFAULT 0`},
+	{"tenants", "exclusive_current_id", `ALTER TABLE tenants ADD COLUMN exclusive_current_id TEXT NOT NULL DEFAULT ''`},
 	{"tenants", "access_mode", `ALTER TABLE tenants ADD COLUMN access_mode TEXT NOT NULL DEFAULT 'pool_free' CHECK(access_mode IN ('single','pool_free','pool_managed'))`},
 	{"tenants", "single_account_id", `ALTER TABLE tenants ADD COLUMN single_account_id TEXT NOT NULL DEFAULT ''`},
 	{"tenants", "current_account_id", `ALTER TABLE tenants ADD COLUMN current_account_id TEXT NOT NULL DEFAULT ''`},
@@ -94,7 +97,7 @@ func (s *Store) GetAccountHealth(accountID string) (AccountHealth, error) {
 func getAccountHealth(q interface{ QueryRow(string, ...any) *sql.Row }, accountID string) (AccountHealth, error) {
 	h := AccountHealth{AccountID: accountID}
 	err := q.QueryRow(`SELECT health_status, health_code, health_reason, health_probe_level, health_checked_at,
-		rate_limit_reset_at, consec_403_count, consec_401_count, expected_plan_type FROM accounts WHERE id=?`, accountID).
+		rate_limit_reset_at, consec_403_count, consec_401_count, expected_plan_type FROM accounts WHERE exclusive_id IS NULL AND id=?`, accountID).
 		Scan(&h.Status, &h.Code, &h.Reason, &h.ProbeLevel, &h.CheckedAt, &h.RateLimitResetAt, &h.Consec403, &h.Consec401, &h.ExpectedPlanType)
 	if errors.Is(err, sql.ErrNoRows) {
 		return h, ErrNotFound
@@ -188,7 +191,7 @@ func (s *Store) ApplyAccountHealth(u HealthUpdate) (AccountHealth, error) {
 	}
 	if next.Status != cur.Status && next.Status != HealthHealthy {
 		var gen int64
-		_ = tx.QueryRow(`SELECT generation FROM accounts WHERE id=?`, u.AccountID).Scan(&gen)
+		_ = tx.QueryRow(`SELECT generation FROM accounts WHERE exclusive_id IS NULL AND id=?`, u.AccountID).Scan(&gen)
 		if err := s.recordTokenEventTx(tx, u.AccountID, gen, "health", "error", fmt.Sprintf("健康状态 %s (%s)", next.Status, next.Code), now); err != nil {
 			return cur, err
 		}
@@ -198,7 +201,7 @@ func (s *Store) ApplyAccountHealth(u HealthUpdate) (AccountHealth, error) {
 
 func (s *Store) strikeWindow(tx *sql.Tx, accountID string) int64 {
 	var at int64
-	_ = tx.QueryRow(`SELECT consec_403_window_at FROM accounts WHERE id=?`, accountID).Scan(&at)
+	_ = tx.QueryRow(`SELECT consec_403_window_at FROM accounts WHERE exclusive_id IS NULL AND id=?`, accountID).Scan(&at)
 	return at
 }
 
@@ -230,9 +233,9 @@ func (s *Store) MarkTeamLinkedBanned(chatgptAccountID, sourceAccountID, code, re
 
 // ResetAccountHealth clears the classification after an administrator re-login.
 func (s *Store) ResetAccountHealth(accountID string) error {
-	_, err := s.db.Exec(`UPDATE accounts SET health_status='healthy', health_code='', health_reason='', health_probe_level='',
-		health_checked_at=0, rate_limit_reset_at=0, consec_403_count=0, consec_403_window_at=0, consec_401_count=0 WHERE id=?`, accountID)
-	return err
+	res, err := s.db.Exec(`UPDATE accounts SET health_status='healthy', health_code='', health_reason='', health_probe_level='',
+		health_checked_at=0, rate_limit_reset_at=0, consec_403_count=0, consec_403_window_at=0, consec_401_count=0 WHERE exclusive_id IS NULL AND id=?`, accountID)
+	return requireOne(res, err)
 }
 
 // RecoverExpiredRateLimits returns rate-limited accounts to healthy once their reset point passed,

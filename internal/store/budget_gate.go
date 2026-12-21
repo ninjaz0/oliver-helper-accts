@@ -192,7 +192,7 @@ func grantBudgetGate(q BudgetQuery, gid, device string, now int64, heartbeat boo
 	var pushed int64
 	err := q.QueryRow(`SELECT g.tenant_id,g.account_id,g.kind,g.last_push_at,(SELECT pool_id FROM budget_coverage WHERE grant_id=g.id ORDER BY id DESC LIMIT 1)
 		FROM grants g WHERE g.id=? AND g.device_id=?`, gid, device).Scan(&tenant, &account, &kind, &pushed, &pinned)
-	if err != nil || kind != GrantShare {
+	if err != nil || kind != GrantShare || IsExclusiveID(account) {
 		return false, 0, err
 	}
 	applies, deadline, err := budgetGate(q, tenant, account, now, heartbeat)

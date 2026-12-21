@@ -17,6 +17,7 @@ type deviceFlow struct {
 	DispatchMode    string
 	MaxShared       int
 	ReauthAccountID string
+	exclusive       *exclusiveTarget
 	UserCode        string
 	VerificationURL string
 	IntervalSec     int
@@ -45,17 +46,19 @@ type pkceFlow struct {
 }
 
 type flowManager struct {
-	closed  bool
-	wg      sync.WaitGroup
-	mu      sync.Mutex
-	devices map[string]*deviceFlow
-	pkces   map[string]*pkceFlow
+	closed            bool
+	wg                sync.WaitGroup
+	mu                sync.Mutex
+	devices           map[string]*deviceFlow
+	pkces             map[string]*pkceFlow
+	startingExclusive map[string]bool
 }
 
 func newFlowManager() *flowManager {
 	return &flowManager{
-		devices: make(map[string]*deviceFlow),
-		pkces:   make(map[string]*pkceFlow),
+		devices:           make(map[string]*deviceFlow),
+		pkces:             make(map[string]*pkceFlow),
+		startingExclusive: make(map[string]bool),
 	}
 }
 
@@ -139,7 +142,14 @@ func (m *flowManager) claimPKCEFlow(flowID string, now time.Time) (*pkceFlow, bo
 	return pf, true
 }
 
-func (s *Server) startDeviceFlow(ctx context.Context, label, proxyURL, dispatchMode string, maxShared int, reauthAccountID string) (*deviceFlow, error) {
+func (s *Server) startDeviceFlow(ctx context.Context, label, proxyURL, dispatchMode string, maxShared int, reauthAccountID string, exclusive *exclusiveTarget) (*deviceFlow, error) {
+	if exclusive != nil {
+		release, err := s.reserveExclusiveStart(exclusive)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
 	if reauthAccountID != "" {
 		acc, err := s.store.GetAccount(reauthAccountID)
 		if err != nil {
@@ -165,6 +175,7 @@ func (s *Server) startDeviceFlow(ctx context.Context, label, proxyURL, dispatchM
 		DispatchMode:    dispatchMode,
 		MaxShared:       maxShared,
 		ReauthAccountID: reauthAccountID,
+		exclusive:       exclusive,
 		UserCode:        ch.UserCode,
 		VerificationURL: ch.VerificationURL,
 		IntervalSec:     ch.IntervalSec,
@@ -180,17 +191,40 @@ func (s *Server) startDeviceFlow(ctx context.Context, label, proxyURL, dispatchM
 		cancel()
 		return nil, context.Canceled
 	}
+	if exclusive != nil {
+		// Exclude concurrent cancellation between the final check and
+		// registering the poller. An invalidated target gets no device code.
+		if err := s.validateExclusiveStart(exclusive); err != nil {
+			s.flows.mu.Unlock()
+			cancel()
+			return nil, err
+		}
+		for _, old := range s.flows.devices {
+			if old.exclusive == nil || old.exclusive.id != exclusive.id {
+				continue
+			}
+			if old.Status == "completing" || (old.Status == "pending" && old.exclusive.session != exclusive.session) {
+				s.flows.mu.Unlock()
+				cancel()
+				return nil, errExclusiveFlowInProgress
+			}
+			if old.Status == "pending" {
+				old.Status = "cancelled"
+				old.cancel()
+			}
+		}
+	}
 	s.flows.devices[f.ID] = f
 	s.flows.wg.Go(func() {
 		defer s.errors.RecoverGo("flows")
 		defer cancel()
-		s.pollDeviceFlow(flowCtx, f.ID, ch.DeviceAuthID, ch.UserCode, proxyURL, time.Duration(ch.IntervalSec)*time.Second)
+		s.pollDeviceFlow(flowCtx, f.ID, ch.DeviceAuthID, ch.UserCode, proxyURL, time.Duration(ch.IntervalSec)*time.Second, exclusive)
 	})
 	s.flows.mu.Unlock()
 	return f, nil
 }
 
-func (s *Server) pollDeviceFlow(ctx context.Context, flowID, deviceAuthID, userCode, proxyURL string, interval time.Duration) {
+func (s *Server) pollDeviceFlow(ctx context.Context, flowID, deviceAuthID, userCode, proxyURL string, interval time.Duration, exclusive *exclusiveTarget) {
 	if interval < 2*time.Second {
 		interval = 2 * time.Second
 	}
@@ -219,7 +253,11 @@ func (s *Server) pollDeviceFlow(ctx context.Context, flowID, deviceAuthID, userC
 			}
 			misses++
 			if misses >= 5 {
-				s.finishDeviceFlowError(flowID, fmt.Sprintf("轮询设备码授权失败: %v", err))
+				if exclusive != nil {
+					s.finishDeviceFlowError(flowID, "暂时无法确认授权状态，请重新授权")
+				} else {
+					s.finishDeviceFlowError(flowID, fmt.Sprintf("轮询设备码授权失败: %v", err))
+				}
 				return
 			}
 			continue
@@ -240,7 +278,16 @@ func (s *Server) pollDeviceFlow(ctx context.Context, flowID, deviceAuthID, userC
 		authRes, err := s.oauth.ExchangeDeviceCode(exCtx, res.AuthorizationCode, res.CodeVerifier, proxy)
 		cancel()
 		if err != nil {
-			s.finishDeviceFlowError(flowID, fmt.Sprintf("换取 OAuth 令牌失败: %v", err))
+			if exclusive != nil {
+				s.finishDeviceFlowError(flowID, "未能完成授权，请核对登录后重试")
+			} else {
+				s.finishDeviceFlowError(flowID, fmt.Sprintf("换取 OAuth 令牌失败: %v", err))
+			}
+			return
+		}
+
+		if exclusive != nil {
+			s.finishExclusiveFlow(flowID, exclusive, authRes)
 			return
 		}
 
@@ -269,19 +316,22 @@ func (s *Server) pollDeviceFlow(ctx context.Context, flowID, deviceAuthID, userC
 		}
 
 		s.postReloginCleanup(accID, prevRT, proxy, wipedDevices)
-
-		s.flows.mu.Lock()
-		if cur, ok := s.flows.devices[flowID]; ok {
-			cur.Status = "completed"
-			cur.AccountID = accID
-			cur.Email = authRes.UserInfo.Email
-			cur.PlanType = authRes.UserInfo.PlanType
-			if cur.cancel != nil {
-				cur.cancel()
-			}
-		}
-		s.flows.mu.Unlock()
+		s.finishDeviceFlow(flowID, accID, authRes.UserInfo.Email, authRes.UserInfo.PlanType)
 		return
+	}
+}
+
+func (s *Server) finishDeviceFlow(flowID, id, email, plan string) {
+	s.flows.mu.Lock()
+	defer s.flows.mu.Unlock()
+	if cur := s.flows.devices[flowID]; cur != nil && cur.Status == "completing" {
+		cur.Status = "completed"
+		cur.AccountID = id
+		cur.Email = email
+		cur.PlanType = plan
+		if cur.cancel != nil {
+			cur.cancel()
+		}
 	}
 }
 

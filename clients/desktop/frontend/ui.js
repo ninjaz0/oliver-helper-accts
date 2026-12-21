@@ -1145,3 +1145,57 @@ export function reportButton(title, category) {
     call('open_window', { window:'settings', tab:'general', section:'feedback',
       prefill:{ kind:'error', category, title } }).catch(() => {}) });
 }
+
+function exclusiveTerm(end, now) {
+  const seconds = Math.ceil((Date.parse(end) - now) / 1000);
+  if (!Number.isFinite(seconds)) return '期限未知';
+  if (seconds <= 0) return '已到期';
+  for (const [unit, size] of [['天', 86400], ['小时', 3600], ['分钟', 60], ['秒', 1]]) {
+    if (seconds >= size) return '剩余 ' + Math.floor(seconds / size) + ' ' + unit;
+  }
+}
+
+function exclusiveQuota(card, seconds, now) {
+  const matches = (card.quota || []).filter(w => w.seconds === seconds);
+  if (matches.length !== 1 || card.quotaError) return '未知';
+  const { remaining, resetAt } = matches[0];
+  if (!Number.isFinite(remaining) || remaining < 0 || remaining > 100 ||
+      (resetAt && !(Date.parse(resetAt) > now))) return '未知';
+  if (remaining > 0 && remaining < 1) return '不足 1%';
+  return Math.floor(remaining) + '%';
+}
+
+// Server choice and the local installation may diverge while a switch is
+// pending, after a manual pause, or while a desktop app is still running.
+export function exclusiveRows(view, busy, op, now = Date.now()) {
+  const locked = !!busy || accountsLocked(view);
+  const cards = view.exclusiveAccounts || [];
+  const usable = a => a.status === 'assigned' && Date.parse(a.endsAt) > now;
+  const rows = cards.map(a => {
+    const current = a.isCurrent && usable(a);
+    const status = current ? '正在使用' : usable(a) ? '可用' :
+      a.status === 'needs_relogin' ? '需重新授权' : Date.parse(a.endsAt) <= now ? '已到期' : '不可用';
+    const key = 'exclusive:' + a.id;
+    const plan = a.planType === 'plus' ? 'Plus' : a.planType === 'pro' ? 'Pro' : '套餐未知';
+    return h('div', { class: 'row exclusive-card', role: 'listitem' },
+      h('div', { class: 'exclusive-line' },
+        h('strong', null, a.email), h('span', { class: current ? 'exclusive-current' : '' }, status)),
+      h('div', { class: 'exclusive-line' }, plan + ' · ' + exclusiveTerm(a.endsAt, now),
+        !current && usable(a) ? btn({
+          label: '切换到此账号', size: 'sm', variant: 'tonal', fkey: key,
+          disabled: locked, busy: busy === key, busyLabel: '切换中…',
+          onClick: () => op(key, () => call('set_exclusive_current', { id: a.id })),
+        }) : null),
+      h('div', { class: 'num' }, '5 小时剩余 ' + exclusiveQuota(a, 18000, now) +
+        ' · 周额度剩余 ' + exclusiveQuota(a, 604800, now)),
+      a.quotaError ? h('div', { class: 'exclusive-warning' }, '额度暂时无法核验') : null);
+  });
+  if (!cards.some(usable)) rows.unshift(h('div', { class: 'list-empty' }, '暂无可用账号，请联系管理员'));
+  else if (view.exclusiveAllExhausted) rows.unshift(h('div', { class: 'row exclusive-card exclusive-warning' }, '所有账号额度都已用完，等待重置'));
+  rows.push(h('div', { class: 'row exclusive-card exclusive-line' },
+    h('span', { id: 'exclusive-auto' }, '额度用完自动切换下一个账号'),
+    toggle({ checked: view.exclusiveAutoSwitch, disabled: locked, labelledby: 'exclusive-auto', fkey: 'exclusive-auto',
+      onChange: enabled => op('exclusive-auto', () => call('set_exclusive_auto_switch', { enabled })) })));
+  rows.push(h('div', { class: 'row exclusive-card', role: 'status' }, '本机正在使用：' + (view.installedEmail || '未使用独享账号')));
+  return rows;
+}

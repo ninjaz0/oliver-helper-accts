@@ -11,6 +11,9 @@ import (
 
 // Tenant access modes.
 const (
+	UserKindPool      = "pool"
+	UserKindExclusive = "exclusive"
+
 	AccessSingle      = "single"
 	AccessPoolFree    = "pool_free"
 	AccessPoolManaged = "pool_managed"
@@ -36,6 +39,7 @@ type TenantModeConfig struct {
 
 // TenantAccess is the access-mode view of a tenant used by dispatch logic.
 type TenantAccess struct {
+	UserKind         string
 	TenantID         string
 	Name             string
 	Username         string
@@ -90,14 +94,14 @@ func splitTriggers(raw string) []string {
 	return NormalizeSwapTriggers(strings.Split(raw, ","))
 }
 
-const tenantAccessCols = `id, name, username, status, access_mode, single_account_id, current_account_id,
+const tenantAccessCols = `id, name, username, status, user_kind, access_mode, single_account_id, current_account_id,
 	swap_policy, swap_auto_triggers, swap_silent_auto, swap_daily_limit`
 
 func scanTenantAccess(row interface{ Scan(...any) error }) (TenantAccess, error) {
 	var t TenantAccess
 	var triggers string
 	var silent int
-	err := row.Scan(&t.TenantID, &t.Name, &t.Username, &t.Status, &t.AccessMode, &t.SingleAccountID, &t.CurrentAccountID,
+	err := row.Scan(&t.TenantID, &t.Name, &t.Username, &t.Status, &t.UserKind, &t.AccessMode, &t.SingleAccountID, &t.CurrentAccountID,
 		&t.SwapPolicy, &triggers, &silent, &t.SwapDailyLimit)
 	if errors.Is(err, sql.ErrNoRows) {
 		return t, ErrNotFound
@@ -140,7 +144,7 @@ func (s *Store) ListManagedTenantsForAccount(accountID string) ([]TenantAccess, 
 // current account is still covered by a valid pool and is in a severe health state.
 func (s *Store) ListSilentSwapTenants() ([]TenantAccess, []string, error) {
 	now := s.now().Unix()
-	rows, err := s.db.Query(`SELECT t.id, t.name, t.username, t.status, t.access_mode, t.single_account_id, t.current_account_id,
+	rows, err := s.db.Query(`SELECT t.id, t.name, t.username, t.status, t.user_kind, t.access_mode, t.single_account_id, t.current_account_id,
 		t.swap_policy, t.swap_auto_triggers, t.swap_silent_auto, t.swap_daily_limit,
 		CASE WHEN a.health_status='healthy' OR a.health_status='probe_error' THEN
 			CASE WHEN a.mode IN ('needs_relogin','lease_lost') THEN 'auth_invalid' ELSE a.health_status END
@@ -160,7 +164,7 @@ func (s *Store) ListSilentSwapTenants() ([]TenantAccess, []string, error) {
 		var t TenantAccess
 		var triggers, state string
 		var silent int
-		if err := rows.Scan(&t.TenantID, &t.Name, &t.Username, &t.Status, &t.AccessMode, &t.SingleAccountID, &t.CurrentAccountID,
+		if err := rows.Scan(&t.TenantID, &t.Name, &t.Username, &t.Status, &t.UserKind, &t.AccessMode, &t.SingleAccountID, &t.CurrentAccountID,
 			&t.SwapPolicy, &triggers, &silent, &t.SwapDailyLimit, &state); err != nil {
 			return nil, nil, err
 		}
@@ -204,7 +208,7 @@ func applyTenantModeTx(tx *sql.Tx, tenantID string, cfg *TenantModeConfig, now i
 			return fmt.Errorf("%w: 固定单账号模式请选择账号", ErrInvalid)
 		}
 		var exists bool
-		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM accounts WHERE id=?)`, single).Scan(&exists); err != nil {
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM accounts WHERE exclusive_id IS NULL AND id=?)`, single).Scan(&exists); err != nil {
 			return err
 		}
 		if !exists {

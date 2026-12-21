@@ -451,3 +451,82 @@ func TestReviewRegressionsModeTransitionsPoolExpiryAndVoluntaryReturn(t *testing
 		t.Fatalf("expected exactly one winner between Approve and Reject: e1=%v e2=%v", e1, e2)
 	}
 }
+
+func TestExclusiveSkipsLegacyDispatchAndSwap(t *testing.T) {
+	f := newHealthFixture(t)
+	tenant := f.tenant(nil)
+	if err := f.st.UpdateTenant(tenant, store.TenantInput{Name: "personal", MaxDevices: 3, UserKind: store.UserKindExclusive}, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	dev, ch := f.device(tenant)
+	if pushed, err := f.coord.EnsureTenantDeviceAutoGrant(t.Context(), dev); err != nil || pushed {
+		t.Fatal(pushed, err)
+	}
+	f.coord.SyncTenantDevices(t.Context(), tenant)
+	if _, err := f.coord.RequestSwap(t.Context(), tenant, dev, store.SwapSourcePortal, ""); err != ErrSwapUnsupported {
+		t.Fatal(err)
+	}
+	if activeAccount(t, f.st, dev) != "" || len(ch) > 0 {
+		t.Fatal("unexpected dispatch")
+	}
+}
+
+func TestExclusiveExpiryScanPrefersAvailableCard(t *testing.T) {
+	f := newHealthFixture(t)
+	s := f.st
+	tenant := f.tenant(nil)
+	if err := s.UpdateTenant(tenant, store.TenantInput{Name: "expiry", UserKind: store.UserKindExclusive, MaxDevices: 1}, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	sample := func(id string, used float64) store.ExclusiveCard {
+		t.Helper()
+		a, err := s.Exclusive(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ok, err := s.SaveExclusiveQuota(a, "pro", store.QuotaSnapshot{HasPrimaryWindow: true, PrimaryWindowSeconds: 604800, PrimaryUsedPercent: used}, "", false)
+		if !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+		a, err = s.Exclusive(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	add := func(name string, days int64) string {
+		t.Helper()
+		email := name + "@example.test"
+		id, err := s.CreateExclusive(store.ExclusiveInput{Email: email, Password: "fake-password", TOTPSecret: "JBSWY3DPEHPK3PXP", ValidDays: days}, "platform")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = s.SaveExclusiveLogin(id, 0, store.AccountUpsertInput{
+			Email: email, PlanType: "pro", ChatGPTAccountID: id, ChatGPTUserID: id, ATExpiresAt: f.clock().Add(72 * time.Hour).Unix(),
+			Bundle: vault.TokenBundle{AccessToken: "at-" + id, RefreshToken: "rt-" + id, ChatGPTAccountID: id}, SourceKind: "login", Actor: "platform",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err = s.AssignExclusive(id, tenant, sample(id, 0).SampleID, "platform"); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	add("first", 1)
+	b, c := add("second", 2), add("third", 3)
+	if err := s.SetExclusiveAutoSwitch(tenant, true, "tenant"); err != nil {
+		t.Fatal(err)
+	}
+	f.advance(time.Minute)
+	if ids, err := s.ExclusiveDue(60, 600); err != nil || len(ids) != 3 {
+		t.Fatal(ids, err)
+	}
+	f.advance(24*time.Hour - time.Minute)
+	sample(b, 100)
+	sample(c, 0)
+	f.coord.runExpiryPass(t.Context())
+	state, err := s.BuildSnapshot("tenant", tenant, "", nil)
+	if err != nil || state.Tenants[0].ExclusiveCurrentID != c {
+		t.Fatal(state.Tenants, err)
+	}
+}

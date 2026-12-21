@@ -94,6 +94,9 @@
     {
       "id": "ten_xxx",
       "name": "Acme 研发组",
+      "userKind": "pool",
+      "exclusiveAutoSwitch": false,
+      "exclusiveCurrentId": "",
       "status": "active",
       "planName": "Team Pro",
       "maxDevices": 10,
@@ -238,7 +241,34 @@
 
 ---
 
+### 独享当前账号与自动换号
+
+`GET /api/state` 的 `tenants[]` 在管理员和本人门户视图中均包含 `userKind`（`exclusive` 或 `pool`）、`exclusiveAutoSwitch`（布尔，默认关闭）、`exclusiveCurrentId`（字符串）。当前卡须属于该用户、未到期且状态为 `assigned`。首次未指定时按 `endsAt`、`id` 升序选第一张有效卡。关闭自动换号时，已选卡失效会停止下发，当前 ID 返回空字符串，用户可手动选择其他有效卡。`exclusiveAccounts[].isCurrent` 仅在该卡为当前卡时返回 `true`。自动换号开启且当前卡确认耗尽、暂无可信目标时返回 `tenants[].exclusiveAllExhausted: true`，其他情况省略。候选卡读数未知也会导致没有可信目标。切换规则见[管理员说明](exclusive/admin.md#当前账号与自动换号)。
+
+两个接口都使用浏览器会话和 `application/json`。门户会话按登录身份限定归属，可省略 `tenantId`，指定他人返回 403。平台管理员须额外提交 `"tenantId":"ten_xxx"`，遗漏返回 400。非独享用户返回 409。
+
+| 方法和路径 | 门户请求示例 | 成功响应（200） |
+| --- | --- | --- |
+| `POST /api/exclusive/current` | `{"id":"exc_xxx"}` | `{"ok":true,"currentId":"exc_xxx"}` |
+| `PUT /api/exclusive/auto-switch` | `{"enabled":true}` | `{"ok":true,"enabled":true}` |
+
+卡不存在或不属于指定用户返回 404，已到期或需重新授权返回 409。`enabled` 必须是布尔值，开启时立即评估。更新后重新读取快照获取有效当前账号。审计动作分别为 `exclusive.current_set`、`exclusive.auto_switch_set` 和实际切换时的 `exclusive.auto_switch`。新建独享设备授权时记录 `exclusive.deliver`，只记录设备和卡 ID 等元数据。
+
+#### 独享设备接口
+
+设备使用现有 Bearer 凭据或客户端证书。只允许操作设备所属用户。两个写接口对无效或已撤销的设备返回 403。号池设备不返回下列扩展字段，调用两个写接口返回 409。请求必须为 `application/json`，上限 32 KiB，拒绝未知字段（含 `tenantId`）及尾随 JSON。缺少字段或格式不符返回 400，其他用户的卡返回 404，失效卡返回 409。
+
+| 方法和路径 | 请求与成功响应 |
+| --- | --- |
+| `GET /agent/v1/state` | 独享用户增加 `userKind: "exclusive"`、`exclusiveAutoSwitch`、`exclusiveCurrentId`、`exclusiveAllExhausted` 和 `exclusiveAccounts`。卡片仅含 `id`、`email`、`planType`、`endsAt`、`status` 及可选的 `quota`、`quotaUpdatedAt`、`quotaError`、`isCurrent`。有活动授权时 `grant` 使用该卡的邮箱和套餐。 |
+| `POST /agent/v1/exclusive/current` | 提交 `{"id":"exc_xxx"}`，成功返回 `{"ok":true}`。 |
+| `PUT /agent/v1/exclusive/auto-switch` | 提交 `{"enabled":true}` 或 `{"enabled":false}`，成功返回 `{"ok":true}`。 |
+
+门户、管理员与设备复用同一选择逻辑。多设备可同时使用当前卡。服务端统一续签，按 A 共享协议发送 AT 和占位 RT。通过 `grants_updated` 通知在线设备重读列表，替换使用已有的授权切换与重新核验流程。每台设备只有一个独享授权，截止时间等于卡的截止时间。撤销时沿用共享清理流程。凭据只通过受校验的下发通道传输。
+
 ## 3. 账号接入与管理接口（仅平台管理员 `role == "platform"`）
+
+独享账号使用单独的 [录入、授权、查额和分配接口](exclusive/admin.md#接口约定)。`GET /api/state` 可额外返回 `exclusiveAccounts` 和 `tenants[].hasExclusiveHistory`。快照的 `serverTime` 保留到毫秒，客户端应按 RFC3339 解析可选的小数秒。这些账号不计入旧 `accounts`、号池或旧授权。设备码查询和取消沿用 3.1 的路径，独享流程仅允许发起登录的管理员会话操作。
 
 ### 3.1 方式一：设备码登录（推荐，服务器免浏览器）
 
@@ -322,6 +352,10 @@
 ---
 
 ## 4. 租户与账号池接口（仅平台管理员）
+
+创建和更新用户均可提交 `userKind` 和 `exclusiveAutoSwitch`。省略类型时创建默认 `pool`，更新保留原值。独享用户可提交 `"userKind":"exclusive","exclusiveAutoSwitch":true`，不能绑定号池、固定单账号或手动签发 A/B 授权。`accessMode` 仅对号池用户生效。切回号池模式会清空当前卡和自动换号偏好。仍有未到期独享卡，或转为独享前尚有未释放的授权、有效号池绑定，均返回 409。
+
+升级时仅在首次新增 `user_kind` 列的事务中回填。凡有独享账号归属记录（含过期）的用户均设为独享。若这些用户已恢复旧模式，原模式、账号 ID 和号池绑定先备份至 `meta` 的 `exclusive.previous_access.<用户ID>`，再解除旧绑定。已有授权仍走正常收回或归还流程。后续启动不会改写管理员手动选择的类型。
 
 - **`POST /api/tenants`**
   - 请求：`{"name": "Acme 研发组", "username": "acme", "password": "至少 6 位", "planName": "Team Pro", "maxDevices": 10, "pools": [{"poolId": "pool_xxx", "expiresAt": "2027-01-20T15:59:59Z"}, {"poolId": "pool_yyy", "expiresAt": ""}]}`（`username` 与 `password` 必填；不设 A/B 授权数量上限）

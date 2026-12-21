@@ -261,6 +261,9 @@ func (c *Core) returnCurrent(ctx context.Context) (any, error) {
 	return res.Snapshot, nil
 }
 func (c *Core) stopHosting(ctx context.Context, id, reason string, retry bool) (StopResult, error) {
+	c.mu.Lock()
+	c.exclusiveLogin = false
+	c.mu.Unlock()
 	c.lifeMu.Lock()
 	c.mu.Lock()
 	d := c.daemon

@@ -49,6 +49,8 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /agent/v1/logout", wrap(s.handleAgentLogout))
 	mux.HandleFunc("POST /agent/v1/register", wrap(s.handleAgentRegister))
 	mux.HandleFunc("GET /agent/v1/state", wrap(s.handleAgentState))
+	mux.HandleFunc("POST /agent/v1/exclusive/current", wrap(s.handleAgentExclusive))
+	mux.HandleFunc("PUT /agent/v1/exclusive/auto-switch", wrap(s.handleAgentExclusive))
 	mux.HandleFunc("POST /agent/v1/budget-cleanup", wrap(s.handleBudgetCleanup))
 	mux.HandleFunc("POST /agent/v1/grants/switch", wrap(s.handleAgentGrantSwitch))
 	mux.HandleFunc("POST /agent/v1/lease/return", wrap(s.handleAgentLeaseReturnHTTP))
@@ -105,15 +107,19 @@ func (s *Server) requireCert(w http.ResponseWriter, r *http.Request) (string, ti
 }
 
 func (s *Server) requireDevice(w http.ResponseWriter, r *http.Request) (store.Device, time.Time, bool) {
+	return s.requireDeviceWithStatus(w, r, http.StatusUnauthorized)
+}
+
+func (s *Server) requireDeviceWithStatus(w http.ResponseWriter, r *http.Request, denied int) (store.Device, time.Time, bool) {
 	if auth := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(auth, "Bearer ") {
 		rawTok := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
 		if rawTok == "" {
-			writeErr(w, http.StatusUnauthorized, "缺少设备登录凭证")
+			writeErr(w, denied, "缺少设备登录凭证")
 			return store.Device{}, time.Time{}, false
 		}
 		dev, err := s.store.LookupActiveDeviceByTokenHash(store.HashSHA256(rawTok))
 		if errors.Is(err, store.ErrNotFound) {
-			writeErr(w, http.StatusUnauthorized, "设备未登录或已被吊销")
+			writeErr(w, denied, "设备未登录或已被吊销")
 		} else if err != nil {
 			writeStoreErr(w, err)
 		}
@@ -126,7 +132,7 @@ func (s *Server) requireDevice(w http.ResponseWriter, r *http.Request) (store.De
 	}
 	dev, err := s.store.LookupActiveDeviceByCert(fp)
 	if errors.Is(err, store.ErrNotFound) {
-		writeErr(w, http.StatusUnauthorized, "设备未注册或已被吊销")
+		writeErr(w, denied, "设备未注册或已被吊销")
 	} else if err != nil {
 		// Agents interpret 401 as positive proof of revocation.
 		writeStoreErr(w, err)
@@ -152,13 +158,14 @@ func (s *Server) handleAgentLogin(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
-	// The v2 client binds a device before the user chooses a grant.
+	// V2 pool users choose later. Exclusive devices receive only the server-selected share.
 	if r.Header.Get("X-Accts-Protocol") == "2" {
 		if err := s.store.UseProtocolV2(dev.ID); err != nil {
 			writeStoreErr(w, err)
 			return
 		}
-	} else {
+	}
+	if r.Header.Get("X-Accts-Protocol") != "2" || s.isExclusiveDevice(dev) {
 		actx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		s.autoGrantDevice(actx, dev.ID)
 		cancel()
@@ -252,6 +259,9 @@ func (s *Server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if s.isExclusiveDevice(dev) {
+		s.autoGrantDevice(r.Context(), dev.ID)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deviceId":   dev.ID,
 		"tenantId":   dev.TenantID,
@@ -282,6 +292,18 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		"grants":   grants,
 	}
 	s.addAgentSwapState(resp, dev)
+	state, err := s.store.ExclusiveState(dev.TenantID)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if state.UserKind == store.UserKindExclusive {
+		resp["userKind"] = state.UserKind
+		resp["exclusiveAutoSwitch"] = state.ExclusiveAutoSwitch
+		resp["exclusiveCurrentId"] = state.ExclusiveCurrentID
+		resp["exclusiveAllExhausted"] = state.ExclusiveAllExhausted
+		resp["exclusiveAccounts"] = state.ExclusiveAccounts
+	}
 	if err := s.addAgentBudgets(resp, dev); err != nil {
 		writeStoreErr(w, err)
 		return
@@ -290,7 +312,7 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		if !valid {
 			g.Status = store.GrantStatusReturning
 		}
-		acc, err := s.store.GetAccount(g.AccountID)
+		acc, err := s.store.DeliveryAccount(g.AccountID)
 		if err != nil {
 			writeStoreErr(w, err)
 			return
@@ -708,7 +730,7 @@ func (s *Server) handleAgentMessage(ctx context.Context, dev store.Device, msg h
 			ack.DeviceSeq = 0
 			return ack
 		}
-		if acc, err := s.store.GetAccount(active.AccountID); err == nil {
+		if acc, err := s.store.DeliveryAccount(active.AccountID); err == nil {
 			ack.Generation = acc.Generation
 			if active.Kind == store.GrantShare && (msg.GrantID != active.ID || msg.Generation < acc.Generation) {
 				s.coord.PushCurrentStateToDevice(dev.ID)

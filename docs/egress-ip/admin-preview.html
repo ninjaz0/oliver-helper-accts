@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <title>用户出口 IP · Oliver ACCTS 管理台原型</title>
+  <style>
+    :root{
+      --ink:var(--foreground,light-dark(#11141a,#eef1f6));
+      --paper:var(--card,light-dark(#fff,#191c24));
+      --base:var(--background,light-dark(#fff,#111318));
+      --sub:color-mix(in srgb,var(--muted-foreground,light-dark(#5b6372,#acb4c2)) 80%,var(--ink));
+      --edge:var(--border,light-dark(#e2e6ee,#343a46));
+      --tint:color-mix(in srgb,var(--ink) 4%,transparent);
+      --blue:var(--chart-1,light-dark(#1d4ed8,#8fb6ff));
+      --live:var(--success,light-dark(#047857,#34d399));
+      --dim:color-mix(in srgb,var(--blue) 9%,transparent);
+      --round:var(--radius,12px);
+      --mono:var(--font-mono,ui-monospace,"SF Mono",Menlo,Consolas,monospace)
+    }
+    *{box-sizing:border-box}
+    body{margin:0;font:14px/1.55 var(--font-sans,-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",system-ui,sans-serif);color:var(--ink);font-variant-numeric:tabular-nums}
+    main{max-width:990px;margin:auto}
+    [hidden]{display:none!important}
+    h1,h2,p{margin:0}h1,h2{text-wrap:balance}p{text-wrap:pretty}
+    h1{font-size:19px;line-height:28px;font-weight:600}h2{font-size:15px;font-weight:600}
+    button,select{font:inherit;color:inherit;cursor:pointer;max-width:100%}
+    select,button{border:1px solid var(--edge);border-radius:7px;background:var(--paper);font-size:13px;min-height:32px;padding:4px 8px}
+    button:disabled{cursor:default;opacity:.42}
+    button:not(:disabled):hover,select:hover{background:var(--tint);border-color:var(--sub)}
+    :focus-visible{outline:2px solid var(--blue);outline-offset:3px}
+    svg{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle}
+    .bar,.pair,.stamp,.tools,.device,.geo,.filter,.nav,.pill,.bread{display:flex;align-items:center;gap:8px}
+    .bar{justify-content:space-between;gap:10px;flex-wrap:wrap}
+    .bread{font-size:12px;color:var(--sub)}
+    .bread b{font-weight:550;color:var(--ink)}
+    .brand{width:23px;height:23px}
+    .scope{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--sub)}
+    .scope::before{content:"";display:inline-block;width:6px;height:6px;background:var(--blue);border-radius:50%}
+    .who{margin:19px 0 18px;gap:12px}
+    .who label{font-size:13px;color:var(--sub)}
+    #user{font-weight:600;font-size:15px;padding:6px 10px;max-width:min(300px,72vw)}
+    .stamp{font-size:12px;color:var(--sub);gap:6px}
+    .live{color:var(--live);display:inline-flex;align-items:center;gap:5px}
+    .live::before{content:"";width:6px;height:6px;background:currentColor;border-radius:50%}
+    #refresh{width:32px;padding:0;display:grid;place-items:center;margin-left:2px}
+    .muted,small{color:var(--sub);font-size:12px;font-weight:400}
+    .sectionhead{margin:16px 0 10px}
+    .historyhead{margin-top:25px}
+    .box{border:1px solid var(--edge);border-radius:var(--round);overflow:hidden}
+    .cell{padding:14px 16px;background:var(--paper)}
+    .cell+.cell,.cell+details,details+details{border-top:1px solid var(--edge)}
+    .current{display:grid;grid-template-columns:minmax(126px, .76fr) minmax(0,2.15fr);align-items:center;gap:16px}
+    .device{align-items:flex-start;gap:9px}
+    .device>svg{margin-top:2px;width:19px;height:19px;color:var(--sub)}
+    .device b{display:block;overflow-wrap:anywhere;font-weight:600;font-size:13px}
+    .address{display:grid;grid-template-columns:38px minmax(0,1fr) max-content;align-items:baseline;gap:9px;font-size:13px}
+    .address+.address{margin-top:8px}
+    .tag{font-size:11px;color:var(--blue);font-weight:600;line-height:20px;background:var(--dim);padding:0 5px;white-space:nowrap;border-radius:5px;display:inline-block;text-align:center}
+    .v6{background:var(--tint);color:var(--sub)}
+    code{font:13px/1.52 var(--mono);overflow-wrap:anywhere;color:var(--ink);font-variant-numeric:tabular-nums}
+    .geo{font-size:12px;color:var(--sub);gap:4px}
+    .geo svg{width:13px;height:13px;align-self:center}
+    .filter{gap:6px;flex-wrap:wrap}
+    .filter select{font-size:12px;padding-right:5px;min-width:68px}
+    .demo{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:10px}
+    .demo label{font-size:12px;color:var(--sub);margin-right:auto}
+    .demo select,.demo button{font-size:12px;min-height:30px}
+    #simresult{font-size:12px;color:var(--sub);margin:5px 0 0;text-align:right}
+    #simresult:empty{display:none}
+    .strip{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;padding:10px 16px;background:var(--tint);font-size:12px;color:var(--sub);border-bottom:1px solid var(--edge)}
+    details{background:var(--paper)}
+    summary{list-style:none;display:grid;grid-template-columns:88px 36px minmax(0,1fr) minmax(95px,max-content) 16px;gap:12px;align-items:center;padding:12px 16px;cursor:pointer;font-size:13px}
+    summary::-webkit-details-marker{display:none}
+    summary:focus-visible{outline-offset:-3px}
+    summary:hover{background:var(--tint)}
+    .event{display:flex;align-items:baseline;gap:6px;flex-wrap:wrap;font-size:12px;margin-bottom:2px}
+    .event b{font-weight:550}.event small{overflow-wrap:anywhere}
+    summary time{font-variant-numeric:tabular-nums}
+    .chev{color:var(--sub)}
+    details[open] .chev{transform:rotate(90deg)}
+    details[open] summary{background:var(--tint)}
+    .more{padding:12px 16px 13px;display:grid;grid-template-columns:96px minmax(0,1fr);gap:5px 9px;font-size:12px}
+    .more span{color:var(--sub)}.more code{font-size:12px}.more div{overflow-wrap:anywhere}
+    .empty{padding:22px 16px;text-align:center;color:var(--sub);font-size:13px}
+    .empty button{margin-top:10px}
+    .nav{justify-content:space-between;padding:10px 0;gap:6px;font-size:12px;color:var(--sub)}
+    .nav button{color:var(--ink);min-height:29px;font-size:12px}
+    footer{margin:8px 0 4px;font-size:12px;color:var(--sub);line-height:1.7}
+    footer a{color:inherit;text-underline-offset:2px}
+    @media(min-width:850px){.current{grid-template-columns:minmax(188px,.85fr) minmax(0,2fr)}.address{grid-template-columns:42px minmax(0,1fr) minmax(172px,.5fr)}.address code,summary code{font-size:14px}}
+    @media(max-width:610px){
+      .who{margin:14px 0}.stamp{width:100%}#refresh{margin-left:auto}
+      .current{grid-template-columns:minmax(0,1fr);gap:10px}
+      .device{align-items:center}.device>svg{margin:0}.device b{display:inline;margin-right:8px}
+      .cell{padding:13px}.address{grid-template-columns:36px minmax(0,1fr);gap:2px 9px}
+      .address .geo,.address .why{grid-column:2}
+      .filter{width:100%}.filter select{flex:auto;min-width:0;max-width:39%}
+      .demo label{width:100%}.demo select{max-width:100%;flex:1;min-width:100px}
+      .demo button,.demo select{padding:4px 6px}
+      .historyhead{margin-top:19px}
+      summary{grid-template-columns:68px minmax(0,1fr) 16px;grid-template-areas:"when event more" "family geo more";gap:5px 8px;padding:12px}
+      summary time{grid-area:when;font-size:12px;align-self:start}summary .data{grid-area:event}summary .geo{grid-area:geo}summary .tag{grid-area:family;justify-self:start}summary .chev{grid-area:more}
+      .more{grid-template-columns:70px minmax(0,1fr);padding:12px}
+      .strip{padding:9px 12px}.bread{gap:6px}
+    }
+    @media(max-width:390px){.brandword{display:none}.filter select{font-size:12px;padding:3px}.stamp{font-size:11px}code{font-size:12px}.nav .muted{font-size:11px}}
+  </style>
+</head>
+<body>
+<svg width="0" height="0" style="display:none" aria-hidden="true"><defs>
+  <symbol id="laptop" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="12" rx="2"/><path d="M4 16 2 20h20l-2-4M10 18h4"/></symbol>
+  <symbol id="monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4M8 21h8"/></symbol>
+  <symbol id="chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="pin" viewBox="0 0 24 24"><path d="M20 10c0 5.4-8 12-8 12S4 15.4 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="2.7"/></symbol>
+  <symbol id="repeat" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14-4l-2 2m0-5v5h5M4 13a8 8 0 0 0 14 4l2-2m0 5v-5h-5"/></symbol>
+</defs></svg>
+<main>
+  <header class="bar">
+    <div class="bread">
+      <svg viewBox="0 0 64 64" class="brand" aria-hidden="true"><rect width="64" height="64" rx="16" fill="var(--ink)" stroke="none"/><circle cx="24" cy="32" r="10" stroke="var(--base)" stroke-width="6"/><circle cx="45.5" cy="32" r="5.5" fill="var(--blue)" stroke="none"/></svg>
+      <b class="brandword">Oliver ACCTS</b><span>设备</span><svg aria-hidden="true"><use href="#chevron"/></svg><h1>出口 IP</h1>
+    </div>
+    <div class="scope">平台管理员 · 示例数据</div>
+  </header>
+  <div class="bar who">
+    <div class="pair"><label for="user">用户</label><select id="user"></select></div>
+    <div class="stamp"><span class="live">每 5 秒刷新</span><span id="clock"></span><button id="refresh" aria-label="立即刷新示例数据" title="立即刷新"><svg aria-hidden="true"><use href="#repeat"/></svg></button></div>
+  </div>
+  <section aria-labelledby="now-title">
+    <div class="bar sectionhead"><div class="pair"><h2 id="now-title">当前地址</h2><small id="amount"></small></div><span class="muted">ACCTS 入口观测</span></div>
+    <div id="current" class="box"></div>
+    <div id="demo" class="demo">
+      <label for="target">模拟下一轮 · 推进 5 秒</label>
+      <select id="target" aria-label="选择模拟设备和地址族"></select>
+      <button id="change">模拟换址</button>
+      <button id="gap">模拟断档</button>
+    </div>
+    <div id="simresult" role="status"></div>
+  </section>
+  <section aria-labelledby="then-title">
+    <div class="bar sectionhead historyhead">
+      <h2 id="then-title">地址变化</h2>
+      <div class="filter">
+        <select id="device" aria-label="筛选设备"></select>
+        <select id="family" aria-label="筛选地址族"><option value="0">全部地址族</option><option value="4">IPv4</option><option value="6">IPv6</option></select>
+        <select id="days" aria-label="查询时间范围"><option value="1">24 小时</option><option value="7">近 7 天</option><option value="30">近 30 天</option><option value="180" selected>近 180 天</option></select>
+      </div>
+    </div>
+    <div class="box">
+      <div class="strip"><span>按开始时间倒序 · 北京时间</span><span id="summary" role="status"></span></div>
+      <div id="rows"></div>
+    </div>
+    <div class="nav"><span id="count"></span><div class="pair"><button id="prev">上一页</button><button id="next">下一页</button></div></div>
+  </section>
+  <footer>IP 地区为出口的估算归属地，使用代理时可能显示节点所在地。示例使用保留地址和模拟地区，不连接真实服务器。</footer>
+</main>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const escapeHTML = text => String(text).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+const icon = id => `<svg aria-hidden="true"><use href="#${id}"/></svg>`;
+const day = 86400, now0 = Math.floor(Date.now() / 1000);
+const hangzhou = '中国 · 浙江 · 杭州', shanghai = '中国 · 上海', singapore = '新加坡', taipei = '中国 · 台湾 · 台北';
+const sample = [
+  { name:'林清', id:'lin.q', devices:[
+    { id:'d1', name:'MacBook Pro', platform:'macOS · 笔记本', icon:'laptop', current:true },
+    { id:'d2', name:'设计工作站', platform:'Windows · 台式机', icon:'monitor', current:true },
+    { id:'d0', name:'原办公电脑', platform:'macOS', icon:'monitor', current:false }
+  ], spans:[
+    ['d1',4,1260,null,'203.0.113.42',hangzhou,'change'],
+    ['d1',6,1870,null,'2001:db8:320:4::28',hangzhou,'return'],
+    ['d1',6,2735,1870,'','','gap'],
+    ['d2',4,3820,null,'198.51.100.17',shanghai,'change'],
+    ['d1',6,8120,2740,'2001:db8:320:4::28',hangzhou,'first'],
+    ['d1',4,day+31800,1265,'198.51.100.86',shanghai,'change'],
+    ['d2',6,2*day+2000,null,'','','gap'],
+    ['d2',6,3*day,2*day+2005,'2001:db8:2380:5:848f:a9dc:405c:393e',shanghai,'first'],
+    ['d2',4,5*day,3825,'192.0.2.39',singapore,'first'],
+    ['d1',4,20*day,day+31805,'192.0.2.100',singapore,'first'],
+    ['d0',4,201*day,42*day,'203.0.113.116',hangzhou,'first']
+  ]},
+  { name:'沈悦', id:'shen.y', devices:[
+    { id:'s1', name:'移动工作站', platform:'Windows · 笔记本', icon:'laptop', current:true }
+  ], spans:[
+    ['s1',6,425,null,'2001:db8:7ab8:75c1:2d9c:34a0:23b4:1ffa',singapore,'change'],
+    ['s1',4,2960,null,'192.0.2.58','地区未知','return'],
+    ['s1',4,3280,2960,'','','gap'],
+    ['s1',4,3*day,3285,'192.0.2.58','地区未知','first'],
+    ['s1',6,9*day,430,'2001:db8:100:5::111',taipei,'first']
+  ]},
+  { name:'许航', id:'xu.h', devices:[
+    { id:'x1', name:'Mac mini', platform:'macOS · 台式机', icon:'monitor', current:true }
+  ], spans:[
+    ['x1',4,4200,null,'','','gap'],
+    ['x1',6,4200,null,'','','gap'],
+    ['x1',4,8200,4205,'203.0.113.90',hangzhou,'first'],
+    ['x1',6,8210,4205,'2001:db8:fe:230::98',hangzhou,'first']
+  ]},
+  { name:'赵川', id:'zhao.c', devices:[], spans:[] }
+];
+const dateText = (stamp, mode='full') => {
+  const iso = new Date((stamp + 8*3600)*1000).toISOString();
+  const time = iso.slice(11,19);
+  if (mode==='time') return time;
+  if (mode==='day') return iso.slice(5,10);
+  return iso.slice(0,10)+' '+time;
+};
+const familyTag = family => `<span class="tag v${family}">IPv${family}</span>`;
+const place = region => `<span class="geo">${icon('pin')}${escapeHTML(region)}</span>`;
+const selected = () => sample.find(u => u.id === el('user').value);
+const size=5;
+let page=0, refreshed=now0, steps=0, changes=0;
+const wallTime=()=>Math.floor(Date.now()/1000);
+const sampleTime=()=>now0+5*(steps+Math.floor((wallTime()-now0)/5));
+const fill = (node, values) => node.replaceChildren(...values.map(([id, title]) => new Option(title, id)));
+function deviceView(user,device){
+  const addresses = [4,6].map(family=>{
+    const row = user.spans.find(([id,f,,end,ip])=>id===device.id && family===f && end===null && ip);
+    return `<div class="address">${familyTag(family)}${row
+      ? '<code>'+escapeHTML(row[4])+'</code>'+place(row[5])
+      : '<span class="muted">未知</span><span class="muted why">未收到有效样本</span>'}</div>`;
+  }).join('');
+  return `<div class="cell current"><div class="device">${icon(device.icon)}<div><b>${escapeHTML(device.name)}</b><small>${escapeHTML(device.platform)}</small></div></div><div>${addresses}</div></div>`;
+}
+function history(user, family, device, days, asOf){
+  const cutoff = asOf - days*day;
+  const list = user.spans.map(([id,f,age,until,ip,region,type])=>({
+    id, family:f, key:id+"-"+f+"-"+age, first:now0-age, last:until===null?asOf:now0-until,
+    ip, region, type, open:until===null, dev:user.devices.find(d=>d.id===id)
+  }));
+  return list.filter(x=>(family===0 || family===x.family) && (!device || device===x.id) && x.last>=cutoff && x.first<=asOf && !(x.type==='gap' && !x.open && x.last===cutoff))
+    .sort((a,b)=> b.first-a.first || a.family-b.family || a.id.localeCompare(b.id))
+    .map(x=>{
+      const prior=list.find(y=>y.id===x.id && y.family===x.family && y.ip && y.last>=cutoff && y.last<x.first);
+      return {...x,prior,before:x.first<cutoff,first:Math.max(x.first,cutoff)};
+    });
+}
+function detail(x){
+  const type = x.type==='gap'?(x.before?'窗口前已断档':'观测断档'):x.before?'窗口前已观测':x.type==='change'?'地址变化':x.type==='return'?'恢复观测':'首次观测';
+  const last = x.open ? (x.type==='gap'?'尚未恢复':dateText(x.last)) : dateText(x.last);
+  const line = x.type==='gap' ? `<span class="muted">${x.open?'持续至今':'至 '+dateText(x.last,'day')+' '+dateText(x.last,'time')}</span>` : `<code>${escapeHTML(x.ip)}</code>`;
+  const prior = x.prior && !x.before
+    ? `<span>前次地址</span><div><code>${escapeHTML(x.prior.ip)}</code> · ${escapeHTML(x.prior.region)}</div><span>前次末见</span><div>${dateText(x.prior.last)}</div>` : '';
+  const hint = x.before?'本段在时间窗口之前已经开始，仅展示所选范围内的部分。':x.type==='gap'?'这段时间未收到该地址族的有效样本。':x.type==='change'?'地址在前次末见与本次首见之间发生变化。':x.type==='return'?'断档后重新收到样本，不能据此确定断档期间的地址。':'所示时间为服务器收到有效样本的时间。';
+  return `<details data-key="${x.key}">
+  <summary><time datetime="${new Date(x.first*1000).toISOString()}">${dateText(x.first,'day')}<br><span class="muted">${dateText(x.first,'time')}</span></time>
+    ${familyTag(x.family)}<div class="data"><div class="event"><b>${type}</b><small>${escapeHTML(x.dev.name)}${x.dev.current?'':' · 已退出'}</small></div>${line}</div>
+    ${x.ip ? place(x.region) : '<span class="geo">无观测</span>'}<span class="chev">${icon('chevron')}</span>
+  </summary>
+  <div class="more">${prior}<span>${x.before?'窗口起点':x.type==='gap'?'断档开始':'首次看到'}</span><div>${dateText(x.first)}</div>
+    <span>${x.type==='gap'?'恢复时间':'末次看到'}</span><div${x.open && x.type!=='gap'?' data-last':''}>${last}</div>
+    <span>说明</span><div>${hint}</div>
+  </div></details>`;
+}
+function showHistory(keep=false){
+  const open=new Set(keep?Array.from(el('rows').querySelectorAll('details[open]'),e=>e.dataset.key):[]);
+  const focused=keep && document.activeElement?.closest('#rows details')?.dataset.key;
+  const user=selected(), rows=history(user,Number(el('family').value),el('device').value,Number(el('days').value),refreshed);
+  const total=Math.ceil(rows.length/size);
+  page=Math.min(page,Math.max(0,total-1));
+  if(el('summary').textContent!==rows.length+' 条记录') el('summary').textContent=rows.length+' 条记录';
+  const view=rows.slice(page*size,page*size+size);
+  const version=JSON.stringify([user.id,page,rows.length,view.map(x=>[x.key,x.first,x.open,x.prior?.key])]);
+  if(keep && el('rows').dataset.version===version){
+    el('rows').querySelectorAll('[data-last]').forEach(node=>{node.textContent=dateText(refreshed)});
+    return;
+  }
+  const emptyFocus=keep && document.activeElement?.id==='clear';
+  el('rows').innerHTML=view.map(detail).join('') || '<div class="empty">'+(user.devices.length
+    ? '没有符合筛选条件的记录。<br><button id="clear">清除筛选条件</button>'
+    : '暂无地址历史，请切换用户查看。')+'</div>';
+  el('rows').querySelectorAll('details').forEach(node=>{
+    node.open=open.has(node.dataset.key);
+    if(focused===node.dataset.key) node.querySelector('summary').focus({preventScroll:true});
+  });
+  if(el('clear')) el('clear').onclick=()=>{page=0;el('family').value='0';el('device').value='';el('days').value='180';showHistory()};
+  if(emptyFocus) el('clear')?.focus({preventScroll:true});
+  el('count').textContent=total?'第 '+(page+1)+' / '+total+' 页 · 展开查看首末时间和前次地址':'';
+  el('prev').disabled=page===0;
+  el('next').disabled=page>=total-1;
+  el('prev').parentElement.parentElement.hidden=total===0;
+  el('rows').dataset.version=version;
+}
+function renderDevices(){
+  const user=selected(), devices=user.devices.filter(d=>d.current);
+  el('amount').textContent=devices.length+' 台设备';
+  const markup=devices.map(d=>deviceView(user,d)).join('') || '<div class="empty">此用户暂无设备，请切换用户查看。</div>';
+  if(renderDevices.last!==markup){
+    el('current').innerHTML=markup;
+    renderDevices.last=markup;
+  }
+}
+function refresh(){
+  refreshed=sampleTime();
+  el('clock').textContent=dateText(wallTime()+steps*5,'time')+' 更新';
+  renderDevices();
+  showHistory(true);
+}
+function targetRow(){
+  const [id,family]=el('target').value.split('/');
+  return selected().spans.find(x=>x[0]===id && x[1]===Number(family) && x[3]===null);
+}
+function setupDemo(){
+  const row=targetRow();
+  el('demo').hidden=!row;
+  el('simresult').textContent='';
+  if(row){
+    el('change').disabled=!row[4];
+    el('gap').textContent=row[4]?'模拟断档':'恢复观测';
+  }
+}
+function simulate(change){
+  const user=selected(), old=targetRow();
+  if(!old || (change && !old[4])) return;
+  const [id,family]=old, previous=user.spans.find(x=>x[0]===id && x[1]===family && x[4]);
+  const last=sampleTime();
+  steps++;
+  const first=last+5;
+  old[3]=now0-(old[4]?last:first);
+  let ip='',region='',type='gap';
+  if(change){
+    const n=120+(changes++%100);
+    ip=family===4?'203.0.113.'+n:'2001:db8:51::'+n.toString(16);
+    region=old[5]===shanghai?hangzhou:shanghai;
+    type='change';
+  }else if(!old[4]){
+    ip=previous?.[4] || (family===4?'192.0.2.99':'2001:db8:5::99');
+    region=previous?.[5] || hangzhou;
+    type='return';
+  }
+  user.spans.unshift([id,family,now0-first,null,ip,region,type]);
+  if(el('device').value && el('device').value!==id) el('device').value='';
+  if(el('family').value!=='0' && Number(el('family').value)!==family) el('family').value='0';
+  page=0;
+  setupDemo();
+  refresh();
+  const name=user.devices.find(d=>d.id===id).name;
+  el('simresult').textContent=dateText(first,'time')+' · '+name+' · IPv'+family+' '+(change?'已换址':ip?'已恢复，保留断档前的记录':'已断档，当前地址未知');
+}
+function reset(){
+  const devices=selected().devices;
+  page=0;
+  el('family').value='0';el('days').value='180';
+  fill(el('device'),[['','全部设备'],...devices.map(d=>[d.id,d.name+(d.current?'':' · 已退出')])]);
+  fill(el('target'),devices.filter(d=>d.current).flatMap(d=>[4,6].map(f=>[d.id+'/'+f,d.name+' · IPv'+f])));
+  setupDemo();
+  refresh();
+}
+el('change').onclick=()=>simulate(true);
+el('gap').onclick=()=>simulate(false);
+el('target').onchange=setupDemo;
+fill(el('user'),sample.map(u=>[u.id,u.name+'  ·  '+u.id]));
+el('user').onchange=reset;
+for(const id of ['family','device','days']) el(id).onchange=()=>{page=0;showHistory()};
+el('prev').onclick=()=>{page--;showHistory()};
+el('next').onclick=()=>{page++;showHistory()};
+el('refresh').onclick=refresh;
+reset();
+setInterval(()=>{if(!document.hidden) refresh()},5000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden) refresh()});
+</script>
+</body>
+</html>

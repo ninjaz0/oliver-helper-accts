@@ -33,6 +33,7 @@ type RemoteDeviceProfile struct {
 
 // RemoteDeviceState is the subset of GET /agent/v1/state the local UI needs.
 type RemoteDeviceState struct {
+	*store.ExclusiveState
 	Grants         []store.DeviceGrantView `json:"grants"`
 	Budgets        []RemoteBudget          `json:"budgets"`
 	BudgetResumeID string                  `json:"budgetResumeId"`

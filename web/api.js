@@ -10,6 +10,38 @@ export class APIError extends Error {
 }
 
 let unauthorizedHandler = null;
+let announceSessionChange = () => {};
+
+// Cookies are shared by tabs, including across the portal and admin console.
+// Signal only the event. Never send credentials or an identity to another tab.
+export function watchSessionChanges(clearView) {
+  const key = 'accts-session-change';
+  const invalidate = () => {
+    clearView();
+    window.location.reload();
+  };
+  let channel;
+  try {
+    if (typeof window.BroadcastChannel === 'function') channel = new window.BroadcastChannel(key);
+  } catch { /* Fall through to the storage event when messaging is unavailable. */ }
+  if (channel) {
+    channel.onmessage = invalidate;
+    announceSessionChange = () => channel.postMessage('changed');
+  } else {
+    window.addEventListener('storage', (e) => {
+      if (e.key === key && e.newValue) invalidate();
+    });
+    announceSessionChange = () => {
+      try {
+        localStorage.setItem(key, 'changed');
+        localStorage.removeItem(key);
+      } catch { /* Browser storage may be disabled. */ }
+    };
+  }
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted) invalidate();
+  });
+}
 
 export function setUnauthorizedHandler(fn) {
   unauthorizedHandler = fn;
@@ -56,6 +88,7 @@ async function request(method, path, body, { signal, timeoutMs = 30000 } = {}) {
     if (!res.ok) {
       throw new APIError(data?.error || `请求失败 (${res.status})`, res.status);
     }
+    if (path === '/api/auth/login' || path === '/api/auth/logout') announceSessionChange();
     return data;
   } catch (err) {
     if (err instanceof APIError) throw err;
@@ -92,7 +125,16 @@ export const api = {
   // Published desktop client (public; works before login)
   latestRelease: (opts) => request('GET', '/api/releases/latest', undefined, opts),
 
+  // Exclusive preferences. Only platform sessions specify a tenant.
+  setExclusiveCurrent: (id, tenantId) => request('POST', '/api/exclusive/current', { id, tenantId }),
+  setExclusiveAutoSwitch: (enabled, tenantId) => request('PUT', '/api/exclusive/auto-switch', { enabled, tenantId }),
+
   // Account onboarding
+  addExclusive: (body) => request('POST', '/api/admin/exclusive', body),
+  authorizeExclusive: (id) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/authorize`, {}),
+  checkExclusive: (id, { signal } = {}) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/check`, {}, { signal, timeoutMs: 75000 }),
+  assignExclusive: (id, tenantId, sampleId) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/assign`, { tenantId, sampleId }),
+  discardExclusive: (id) => request('DELETE', `/api/admin/exclusive/${encodeURIComponent(id)}/draft`),
   startDeviceLogin: (payload, opts) => request('POST', '/api/accounts/login/device/start', payload, opts),
   pollDeviceLogin: (flowId, opts) => request('GET', `/api/accounts/login/device/${encodeURIComponent(flowId)}`, undefined, opts),
   cancelDeviceLogin: (flowId, opts) => request('POST', `/api/accounts/login/device/${encodeURIComponent(flowId)}/cancel`, {}, opts),

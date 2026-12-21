@@ -434,8 +434,11 @@ func nestedErr(body map[string]any) map[string]any {
 
 // UsageResult is the parsed /backend-api/wham/usage response.
 type UsageResult struct {
-	Quota    store.QuotaSnapshot
-	PlanType string
+	Quota             store.QuotaSnapshot
+	PlanType          string
+	AccountID         string `json:"-"`
+	Email             string `json:"-"`
+	IdentityMalformed bool   `json:"-"`
 }
 
 // ClassifyUsage inspects a successful usage response for subscription
@@ -730,8 +733,13 @@ func (c *Client) FetchUsageResult(ctx context.Context, accessToken, chatgptAccou
 		return out, err
 	}
 	var plan struct {
-		PlanType string `json:"plan_type"`
+		PlanType  string `json:"plan_type"`
+		AccountID string `json:"account_id"`
+		Email     string `json:"email"`
 	}
-	_ = json.Unmarshal(raw, &plan)
-	return UsageResult{Quota: q, PlanType: strings.TrimSpace(plan.PlanType)}, nil
+	// Existing pool probes tolerate optional metadata. Only a caller binding a
+	// reading to a particular login needs to reject malformed identity fields.
+	metadataErr := json.Unmarshal(raw, &plan)
+	return UsageResult{Quota: q, PlanType: strings.TrimSpace(plan.PlanType), AccountID: strings.TrimSpace(plan.AccountID),
+		Email: strings.TrimSpace(plan.Email), IdentityMalformed: metadataErr != nil}, nil
 }

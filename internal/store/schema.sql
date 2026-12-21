@@ -17,6 +17,9 @@ CREATE TABLE IF NOT EXISTS tenants (
     max_leases INTEGER NOT NULL DEFAULT 2 CHECK(max_leases >= 0),
     -- Legacy column kept for compatibility; always 0. Expiry lives on tenant_pools.
     expires_at INTEGER NOT NULL DEFAULT 0,
+    user_kind TEXT NOT NULL DEFAULT 'pool' CHECK(user_kind IN ('exclusive','pool')),
+    exclusive_auto_switch INTEGER NOT NULL DEFAULT 0,
+    exclusive_current_id TEXT NOT NULL DEFAULT '',
     access_mode TEXT NOT NULL DEFAULT 'pool_free' CHECK(access_mode IN ('single','pool_free','pool_managed')),
     single_account_id TEXT NOT NULL DEFAULT '',
     current_account_id TEXT NOT NULL DEFAULT '',
@@ -49,6 +52,7 @@ CREATE TABLE IF NOT EXISTS tenant_pools (
 );
 
 CREATE TABLE IF NOT EXISTS accounts (
+    exclusive_id TEXT REFERENCES exclusive_accounts(id) CHECK(exclusive_id IS NULL OR exclusive_id=id),
     id TEXT PRIMARY KEY,
     label TEXT NOT NULL,
     email TEXT NOT NULL DEFAULT '',
@@ -267,3 +271,49 @@ CREATE TABLE IF NOT EXISTS report_limits (
     at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_report_limits ON report_limits(device_id, at);
+
+-- A delivery carrier has no upstream identity or credentials of its own.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_exclusive_carrier ON accounts(exclusive_id) WHERE exclusive_id IS NOT NULL;
+CREATE TRIGGER IF NOT EXISTS pool_no_exclusive BEFORE INSERT ON pool_accounts
+WHEN EXISTS(SELECT 1 FROM accounts WHERE id=NEW.account_id AND exclusive_id IS NOT NULL)
+BEGIN SELECT RAISE(ABORT, 'exclusive_carrier'); END;
+
+-- NULL enc_tokens means that the admin has not completed device authorization.
+CREATE TABLE IF NOT EXISTS exclusive_accounts (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    enc_profile BLOB NOT NULL,
+    created_at INTEGER NOT NULL,
+    ends_at INTEGER NOT NULL CHECK(ends_at > created_at),
+    tenant_id TEXT REFERENCES tenants(id),
+    chatgpt_account_id TEXT NOT NULL DEFAULT '',
+    chatgpt_user_id TEXT NOT NULL DEFAULT '',
+    plan_type TEXT NOT NULL DEFAULT '',
+    enc_tokens BLOB,
+    rt_fingerprint TEXT NOT NULL DEFAULT '',
+    generation INTEGER NOT NULL DEFAULT 0,
+    at_expires_at INTEGER NOT NULL DEFAULT 0,
+    authorized_at INTEGER NOT NULL DEFAULT 0,
+    needs_relogin INTEGER NOT NULL DEFAULT 0,
+    quota_json TEXT NOT NULL DEFAULT '',
+    quota_updated_at INTEGER NOT NULL DEFAULT 0,
+    quota_error TEXT NOT NULL DEFAULT '',
+    sample_id TEXT NOT NULL DEFAULT '',
+    checked_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_exclusive_owner ON exclusive_accounts(tenant_id, ends_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_exclusive_identity ON exclusive_accounts(chatgpt_account_id, chatgpt_user_id)
+    WHERE chatgpt_account_id <> '' AND chatgpt_user_id <> '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_exclusive_rt ON exclusive_accounts(rt_fingerprint) WHERE rt_fingerprint <> '';
+
+-- Legacy onboarding and refresh have several write paths. Protect all of them.
+CREATE TRIGGER IF NOT EXISTS accounts_exclusive_insert BEFORE INSERT ON accounts
+WHEN EXISTS (SELECT 1 FROM exclusive_accounts x WHERE x.email=trim(NEW.email)
+    OR (x.chatgpt_account_id<>'' AND x.chatgpt_account_id=NEW.chatgpt_account_id AND (NEW.chatgpt_user_id='' OR x.chatgpt_user_id=NEW.chatgpt_user_id))
+    OR (x.rt_fingerprint<>'' AND x.rt_fingerprint=NEW.rt_fingerprint))
+BEGIN SELECT RAISE(ABORT, 'exclusive_identity_conflict'); END;
+CREATE TRIGGER IF NOT EXISTS accounts_exclusive_update BEFORE UPDATE OF email,chatgpt_account_id,chatgpt_user_id,rt_fingerprint ON accounts
+WHEN EXISTS (SELECT 1 FROM exclusive_accounts x WHERE x.email=trim(NEW.email)
+    OR (x.chatgpt_account_id<>'' AND x.chatgpt_account_id=NEW.chatgpt_account_id AND (NEW.chatgpt_user_id='' OR x.chatgpt_user_id=NEW.chatgpt_user_id))
+    OR (x.rt_fingerprint<>'' AND x.rt_fingerprint=NEW.rt_fingerprint))
+BEGIN SELECT RAISE(ABORT, 'exclusive_identity_conflict'); END;

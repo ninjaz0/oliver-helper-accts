@@ -102,6 +102,9 @@ func resolveGrantTermTx(q queryRower, tenantID, accountID, scopeTenantID string,
 	if err := term.validate(); err != nil {
 		return false, 0, err
 	}
+	if err := requireActiveTenantTx(q, tenantID); err != nil {
+		return false, 0, err
+	}
 	if term.ForceDirect && scopeTenantID == "" && !term.FollowPoolExpiry {
 		return false, now + int64(term.Minutes)*60, nil
 	}

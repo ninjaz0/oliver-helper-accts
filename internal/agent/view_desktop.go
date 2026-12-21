@@ -120,6 +120,12 @@ func (v *SnapshotView) startActions(accessMode string) []ActionButtonView {
 }
 
 func (v *SnapshotView) buildDesktop(s LocalSnapshot, now time.Time) {
+	if s.Enrolled && s.ExclusiveState != nil {
+		v.ExclusiveState = s.ExclusiveState
+		if s.ActiveAccount.Source == "cloud" && s.ActiveAccount.ID == s.Grant.GrantID && !s.OfflineWiped && !s.Grant.ReturnWiped {
+			v.InstalledEmail = s.Grant.Email
+		}
+	}
 	v.PillTone = pillTone(v.StatusText)
 	v.HeaderTitle, v.HeaderSubtitle = "Oliver ACCTS", ""
 	if s.Enrolled {

@@ -22,12 +22,14 @@ func (s *Server) registerSwapRoutes(mux *http.ServeMux) {
 
 // tenantModeBody is embedded in the tenant create/update request bodies.
 type tenantModeBody struct {
-	AccessMode       *string  `json:"accessMode"`
-	SingleAccountID  string   `json:"singleAccountId"`
-	SwapPolicy       string   `json:"swapPolicy"`
-	SwapAutoTriggers []string `json:"swapAutoTriggers"`
-	SwapSilentAuto   bool     `json:"swapSilentAuto"`
-	SwapDailyLimit   *int     `json:"swapDailyLimit"`
+	UserKind            string   `json:"userKind"`
+	ExclusiveAutoSwitch *bool    `json:"exclusiveAutoSwitch"`
+	AccessMode          *string  `json:"accessMode"`
+	SingleAccountID     string   `json:"singleAccountId"`
+	SwapPolicy          string   `json:"swapPolicy"`
+	SwapAutoTriggers    []string `json:"swapAutoTriggers"`
+	SwapSilentAuto      bool     `json:"swapSilentAuto"`
+	SwapDailyLimit      *int     `json:"swapDailyLimit"`
 }
 
 func (b tenantModeBody) config() *store.TenantModeConfig {
@@ -120,6 +122,10 @@ func (s *Server) tenantMayAssign(w http.ResponseWriter, a authCtx) bool {
 	t, err := s.store.GetTenantAccess(a.tenantID)
 	if err != nil {
 		writeStoreErr(w, err)
+		return false
+	}
+	if t.UserKind == store.UserKindExclusive {
+		writeErr(w, http.StatusForbidden, "个人独享用户不能操作号池授权")
 		return false
 	}
 	if t.AccessMode != store.AccessPoolFree {

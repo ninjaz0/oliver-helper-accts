@@ -196,6 +196,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/state", s.requireAuth(false, s.handleState))
 
 	// Accounts onboarding & lifecycle (platform only)
+	s.registerExclusiveRoutes(mux)
 	mux.HandleFunc("POST /api/accounts/login/device/start", s.requireAuth(true, s.handleDeviceLoginStart))
 	mux.HandleFunc("GET /api/accounts/login/device/{flowId}", s.requireAuth(true, s.handleDeviceLoginPoll))
 	mux.HandleFunc("POST /api/accounts/login/device/{flowId}/cancel", s.requireAuth(true, s.handleDeviceLoginCancel))
@@ -341,7 +342,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if old, err := r.Cookie(sessionCookieName); err == nil && old.Value != "" {
-		_ = s.store.DeleteSession(s.sessionHash(old.Value))
+		s.endBrowserSession(s.sessionHash(old.Value))
 	}
 	rawTok := store.NewSecret()
 	if tenantID != "" {
@@ -378,7 +379,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
-		_ = s.store.DeleteSession(s.sessionHash(c.Value))
+		s.endBrowserSession(s.sessionHash(c.Value))
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
@@ -435,11 +436,15 @@ func (s *Server) handleDeviceLoginStart(w http.ResponseWriter, r *http.Request, 
 		writeErr(w, http.StatusBadRequest, oauth.SanitizeError(err))
 		return
 	}
-	f, err := s.startDeviceFlow(r.Context(), body.Label, body.ProxyURL, dm, body.MaxShared, body.ReauthAccountID)
+	f, err := s.startDeviceFlow(r.Context(), body.Label, body.ProxyURL, dm, body.MaxShared, body.ReauthAccountID, nil)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, oauth.SanitizeError(err))
 		return
 	}
+	writeDeviceChallenge(w, f)
+}
+
+func writeDeviceChallenge(w http.ResponseWriter, f *deviceFlow) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"flowId":          f.ID,
 		"userCode":        f.UserCode,
@@ -453,7 +458,7 @@ func (s *Server) handleDeviceLoginPoll(w http.ResponseWriter, r *http.Request, _
 	flowID := r.PathValue("flowId")
 	s.flows.mu.Lock()
 	f, ok := s.flows.devices[flowID]
-	if !ok {
+	if !ok || (f.exclusive != nil && f.exclusive.session != s.exclusiveSession(r)) {
 		s.flows.mu.Unlock()
 		writeErr(w, http.StatusNotFound, "登录流程不存在或已过期")
 		return
@@ -478,6 +483,14 @@ func (s *Server) handleDeviceLoginPoll(w http.ResponseWriter, r *http.Request, _
 
 func (s *Server) handleDeviceLoginCancel(w http.ResponseWriter, r *http.Request, _ authCtx) {
 	flowID := r.PathValue("flowId")
+	s.flows.mu.Lock()
+	f := s.flows.devices[flowID]
+	foreign := f != nil && f.exclusive != nil && f.exclusive.session != s.exclusiveSession(r)
+	s.flows.mu.Unlock()
+	if foreign {
+		writeErr(w, http.StatusNotFound, "登录流程不存在或已过期")
+		return
+	}
 	s.flows.cancelDeviceFlow(flowID)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -934,17 +947,19 @@ func (s *Server) handleTenantCreate(w http.ResponseWriter, r *http.Request, a au
 		return
 	}
 	id, err := s.store.CreateTenant(store.TenantInput{
-		IsAdmin:         body.IsAdmin,
-		Name:            body.Name,
-		Username:        body.Username,
-		Password:        body.Password,
-		PlanName:        body.PlanName,
-		MaxDevices:      body.MaxDevices,
-		MaxSharedGrants: body.MaxSharedGrants,
-		MaxLeases:       body.MaxLeases,
-		PoolIDs:         body.PoolIDs,
-		Pools:           pools,
-		Mode:            body.config(),
+		UserKind:            body.UserKind,
+		ExclusiveAutoSwitch: body.ExclusiveAutoSwitch,
+		IsAdmin:             body.IsAdmin,
+		Name:                body.Name,
+		Username:            body.Username,
+		Password:            body.Password,
+		PlanName:            body.PlanName,
+		MaxDevices:          body.MaxDevices,
+		MaxSharedGrants:     body.MaxSharedGrants,
+		MaxLeases:           body.MaxLeases,
+		PoolIDs:             body.PoolIDs,
+		Pools:               pools,
+		Mode:                body.config(),
 	}, a.actor())
 	if err != nil {
 		writeStoreErr(w, err)
@@ -978,18 +993,20 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		return
 	}
 	devices, err := s.store.UpdateTenantWithSync(id, store.TenantInput{
-		IsAdmin:         body.IsAdmin,
-		Name:            body.Name,
-		Username:        body.Username,
-		Password:        body.Password,
-		Status:          body.Status,
-		PlanName:        body.PlanName,
-		MaxDevices:      body.MaxDevices,
-		MaxSharedGrants: body.MaxSharedGrants,
-		MaxLeases:       body.MaxLeases,
-		PoolIDs:         body.PoolIDs,
-		Pools:           pools,
-		Mode:            body.config(),
+		UserKind:            body.UserKind,
+		ExclusiveAutoSwitch: body.ExclusiveAutoSwitch,
+		IsAdmin:             body.IsAdmin,
+		Name:                body.Name,
+		Username:            body.Username,
+		Password:            body.Password,
+		Status:              body.Status,
+		PlanName:            body.PlanName,
+		MaxDevices:          body.MaxDevices,
+		MaxSharedGrants:     body.MaxSharedGrants,
+		MaxLeases:           body.MaxLeases,
+		PoolIDs:             body.PoolIDs,
+		Pools:               pools,
+		Mode:                body.config(),
 	}, a.actor())
 	if err != nil {
 		writeStoreErr(w, err)

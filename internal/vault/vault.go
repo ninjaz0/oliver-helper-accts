@@ -250,6 +250,35 @@ func (v *Vault) Encrypt(accountID string, bundle TokenBundle) ([]byte, error) {
 	return v.seal(plain, aad(accountID))
 }
 
+func exclusiveProfileAAD(id, email string) []byte {
+	return []byte("oliver-accts:exclusive:profile:v1:" + id + "\x00" + email)
+}
+
+// SealExclusiveProfile keeps the administrator's private fields out of token
+// bundles. Bind the ciphertext to the immutable record and login identity.
+func (v *Vault) SealExclusiveProfile(id, email, password, seed string) ([]byte, error) {
+	if id == "" || email == "" || password == "" || seed == "" {
+		return nil, errors.New("incomplete exclusive profile")
+	}
+	plain, err := json.Marshal(struct{ Password, TOTPSecret string }{password, seed})
+	if err != nil {
+		return nil, err
+	}
+	defer clear(plain)
+	return v.seal(plain, exclusiveProfileAAD(id, email))
+}
+
+// VerifyExclusiveProfile checks the key when recovering a database without a
+// vault check token. Do not expose either profile field to the caller.
+func (v *Vault) VerifyExclusiveProfile(id, email string, sealed []byte) error {
+	plain, err := v.open(sealed, exclusiveProfileAAD(id, email))
+	clear(plain)
+	if err != nil {
+		return ErrMasterKeyMismatch
+	}
+	return nil
+}
+
 func (v *Vault) seal(plain, additionalData []byte) ([]byte, error) {
 	nonce := make([]byte, v.aead.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {

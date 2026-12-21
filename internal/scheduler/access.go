@@ -29,6 +29,10 @@ func (c *Coordinator) EnsureTenantDeviceAutoGrant(ctx context.Context, deviceID 
 	if errors.Is(err, store.ErrNotFound) {
 		return false, nil
 	}
+	if err == nil && t.UserKind == store.UserKindExclusive {
+		defer c.lockTenant(t.TenantID)()
+		return c.EnsureExclusiveDeviceGrant(t.TenantID, deviceID)
+	}
 	if err != nil || t.AccessMode == store.AccessPoolFree {
 		return false, err
 	}
@@ -46,7 +50,7 @@ func (c *Coordinator) SyncTenantDevices(ctx context.Context, tenantID string) {
 
 func (c *Coordinator) syncTenantDevicesLocked(ctx context.Context, tenantID, extraDevice string) {
 	t, err := c.store.GetTenantAccess(tenantID)
-	if err != nil || t.AccessMode == store.AccessPoolFree {
+	if err != nil || t.UserKind == store.UserKindExclusive || t.AccessMode == store.AccessPoolFree {
 		return
 	}
 	devices, err := c.store.ListTenantActiveDevices(tenantID)
@@ -103,6 +107,9 @@ func (c *Coordinator) Allocate(ctx context.Context, id string, conn uint64, seq 
 	}
 	if err = c.store.EnableDispatch(id, seq); err != nil {
 		return err
+	}
+	if t.UserKind == store.UserKindExclusive {
+		return c.store.EnsureExclusiveDeviceGrant(t.TenantID, id)
 	}
 	_, err = c.dispatchLocked(ctx, t.TenantID, id, session, true)
 	return err
@@ -172,7 +179,7 @@ func (c *Coordinator) dispatchLocked(ctx context.Context, tenantID, deviceID str
 		return false, err
 	}
 	now := c.store.Now().Unix()
-	if !t.Active(now) || t.AccessMode == store.AccessPoolFree {
+	if !t.Active(now) || t.UserKind == store.UserKindExclusive || t.AccessMode == store.AccessPoolFree {
 		return false, nil
 	}
 	target := t.TargetAccountID()
@@ -365,7 +372,7 @@ func (c *Coordinator) RequestSwap(ctx context.Context, tenantID, deviceID, sourc
 	if err != nil {
 		return SwapOutcome{}, err
 	}
-	if t.AccessMode != store.AccessPoolManaged {
+	if t.UserKind == store.UserKindExclusive || t.AccessMode != store.AccessPoolManaged {
 		return SwapOutcome{}, ErrSwapUnsupported
 	}
 	if !t.Active(c.store.Now().Unix()) {
@@ -416,7 +423,7 @@ func (c *Coordinator) RequestSwap(ctx context.Context, tenantID, deviceID, sourc
 	if t, err = c.store.GetTenantAccess(tenantID); err != nil {
 		return SwapOutcome{}, err
 	}
-	if t.AccessMode != store.AccessPoolManaged {
+	if t.UserKind == store.UserKindExclusive || t.AccessMode != store.AccessPoolManaged {
 		return SwapOutcome{}, ErrSwapUnsupported
 	}
 	if !t.Active(c.store.Now().Unix()) {

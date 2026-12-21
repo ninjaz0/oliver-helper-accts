@@ -1,0 +1,605 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>独享上号器 · Oliver ACCTS 交互样稿</title>
+<style>
+:root {
+  color-scheme:light dark;
+  --ink:var(--foreground,#19202b);
+  --sub:color-mix(in srgb,var(--ink) 74%,var(--panel));
+  --panel:var(--card,#fff);
+  --canvas:var(--secondary,#f2f4f8);
+  --line:var(--border,#dce2ec);
+  --soft:color-mix(in srgb,var(--ink) 6%,var(--panel));
+  --blue:var(--chart-1,#225ce9);
+  --link:color-mix(in srgb,var(--info,#1952cc) 77%,var(--ink));
+  --onblue:#fff;
+  --focus:var(--ring,#2563eb);
+  --accent-bg:color-mix(in srgb,var(--blue) 10%,var(--panel));
+  --amber:color-mix(in srgb,var(--warning,#935300) 47%,var(--ink));
+  --good:var(--success,#0b755b);
+  --rad:var(--radius,14px);
+  --num:var(--font-mono,ui-monospace,"SF Mono",Consolas,monospace);
+}
+@media(prefers-color-scheme:dark) {
+  :root{--ink:var(--foreground,#f0f3fa);--sub:color-mix(in srgb,var(--ink) 75%,var(--panel));
+    --panel:var(--card,#21252d);--canvas:var(--secondary,#171a20);
+    --line:var(--border,#414651);--blue:var(--chart-1,#6096ff);
+    --link:color-mix(in srgb,var(--info,#95bbff) 57%,var(--ink));--amber:color-mix(in srgb,var(--warning,#ffcb8e) 70%,var(--ink));--good:var(--success,#7ed6bd)}
+}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.55 var(--font-sans,-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI","Microsoft YaHei",sans-serif);color:var(--ink);font-variant-numeric:tabular-nums}
+main{max-width:708px;margin:0 auto;min-width:0}
+button,input,select{font:inherit;color:inherit}
+button,select{cursor:pointer}
+button{display:inline-flex;align-items:center;justify-content:center;gap:5px;border:none;background:none;border-radius:9px;padding:7px 10px;line-height:1.4;min-height:32px;font-weight:500;transition:background-color .14s}
+button:hover:not(:disabled){background:var(--soft)}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+button:disabled{cursor:default;opacity:.53}
+button svg,span svg,.ico{width:16px;height:16px;flex-shrink:0;display:block}
+button.primary{background:#225be0;color:var(--onblue);font-weight:600;min-height:38px}
+button.primary:hover:not(:disabled){background:#194fc7}
+button.soft,.segment{background:var(--soft)}
+button.soft:hover{background:color-mix(in srgb,var(--ink) 12%,var(--panel))}
+button.link{color:var(--link)}
+button.action{padding:5px;min-width:30px;min-height:30px;color:var(--sub)}
+button.action:hover{color:var(--link)}
+button.full{width:100%}
+h1,h2,h3,p{margin:0}
+h1{font-size:19px;font-weight:600}
+h2{font-size:16px;font-weight:600}
+h3{font-size:13px;font-weight:600}
+strong{font-weight:600}
+small,.small{font-size:12px;color:var(--sub)}
+.row{display:flex;align-items:center;gap:8px;min-width:0}
+.between{justify-content:space-between}
+.wrap{flex-wrap:wrap}
+.col{display:flex;flex-direction:column;gap:12px;min-width:0}
+.grow{flex:1;min-width:0}
+.dim{color:var(--sub)}
+.mono{font-family:var(--num)}
+.tabbar{display:flex;gap:8px;align-items:center;justify-content:space-between;margin:4px 0 18px}
+.segment{display:flex;align-items:stretch;gap:3px;padding:3px;border-radius:11px;min-width:0}
+.segment button{color:var(--sub);font-size:13px;padding:6px 12px;min-height:30px;white-space:nowrap;flex:1}
+.segment button[aria-pressed=true]{background:var(--panel);color:var(--ink);box-shadow:0 1px 3px #0002;font-weight:600}
+.stage{display:grid;grid-template-columns:336px minmax(0,1fr);gap:28px;align-items:start}
+.panel{border-radius:var(--rad);background:var(--panel);padding:16px;box-shadow:0 0 0 1px var(--line),0 5px 16px #1427480c;min-width:0}
+.desktop{background:var(--canvas);width:100%;max-width:336px;margin:0 auto;position:relative;font-size:13px}
+.appmark{display:inline-flex;align-items:center;gap:8px;font-weight:600}
+.appmark svg{width:23px;height:23px;flex-shrink:0}
+.head{margin-bottom:12px}
+.head .state{color:var(--sub);font-size:12px;gap:5px;padding:4px 6px;min-height:27px}
+.state svg{width:14px;height:14px}
+.surface{background:var(--panel);border-radius:12px;padding:12px;box-shadow:0 0 0 1px color-mix(in srgb,var(--ink) 5%,transparent)}
+.switch{position:relative;min-width:0;margin:0 0 9px}
+.identity{display:flex;align-items:center;gap:7px;min-height:32px;width:100%;text-align:left;justify-content:flex-start;padding:3px 0}
+.identity .mail{font-size:14px;font-weight:600;overflow-wrap:anywhere}
+.identity .tag{flex-shrink:0}
+.tag{background:var(--accent-bg);color:var(--link);font-size:11px;font-weight:600;display:inline-flex;padding:2px 7px;border-radius:7px;white-space:nowrap}
+.tag.warning,.alert{color:var(--amber);background:color-mix(in srgb,var(--amber) 10%,var(--panel))}
+.tag.good{color:var(--good);background:color-mix(in srgb,var(--good) 9%,var(--panel))}
+.float{position:absolute;top:calc(100% + 4px);left:-4px;right:-4px;z-index:4;padding:5px;background:var(--panel);box-shadow:0 4px 18px #07153626,0 0 0 1px var(--line);border-radius:12px}
+.float button{width:100%;justify-content:space-between;text-align:left;font-size:13px;padding:9px}
+.float button[aria-pressed=true]{color:var(--link);background:var(--accent-bg)}
+.line{display:flex;align-items:center;min-height:45px;gap:6px;border-top:1px solid var(--soft)}
+.line label{font-size:12px;color:var(--sub);width:56px;flex-shrink:0}
+.line .mono{font-size:13px;overflow-wrap:anywhere}
+.secret{letter-spacing:2px}
+.code{font:600 21px/1.2 var(--num);letter-spacing:1px;white-space:nowrap}
+.clock{position:relative;display:inline-grid;place-items:center;color:var(--link);width:28px;height:28px;font-size:11px;font-weight:600;flex-shrink:0}
+.clock svg{position:absolute;width:100%;height:100%;transform:rotate(-90deg)}
+.clock b{font-weight:600}
+.meter{height:6px;border-radius:10px;background:var(--soft);overflow:hidden;margin:6px 0 0}
+.meter i{display:block;height:100%;background:var(--blue);border-radius:inherit}
+.meter.week i{background:var(--good)}
+.quota{margin:10px 0;display:flex;flex-direction:column;gap:11px}
+.quota-head{height:22px}
+.quota-head small{font-size:11px}
+.quota-name{font-size:12px;font-weight:500}
+.quota-name small{font-size:11px}
+.term{padding:3px 2px;gap:4px}
+.term small{display:block;font-size:11px}
+.term .term-icon{color:var(--sub);padding-right:4px}
+.term .remaining{font-weight:600}
+.desktop .primary{margin-top:11px}
+.explain{padding:6px 0 0;gap:16px}
+.explain>p,.note{color:var(--sub);font-size:13px;line-height:1.75}
+.control{display:flex;flex-direction:column;gap:7px}
+.eyebrow{font-size:12px;color:var(--sub);font-weight:500}
+.choices{display:flex;flex-wrap:wrap;gap:6px}
+.choices button{font-size:12px;border-radius:8px;background:var(--soft);color:var(--sub);min-height:32px;padding:5px 10px}
+.choices button[aria-pressed=true]{background:var(--accent-bg);color:var(--link);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--link) 45%,transparent);font-weight:600}
+.rule{border-top:1px solid var(--line);padding-top:12px}
+.callout{padding:12px;border-radius:10px;background:var(--soft);font-size:13px}
+.alert{padding:10px 12px;border-radius:10px;font-size:12px;margin-bottom:8px}
+.empty{text-align:center;min-height:218px;justify-content:center;align-items:center;padding:20px 13px}
+.empty svg.large{width:32px;height:32px;color:var(--sub)}
+footer{font-size:11px;color:var(--sub);margin-top:15px;min-height:22px}
+#message{color:var(--link);font-size:12px;line-height:1.5;min-height:20px}
+.page{gap:14px}
+.page .row label{font-weight:500}
+.form-label{font-size:12px;color:var(--sub);margin-bottom:4px;display:block}
+.field,input,select{border:1px solid var(--line);border-radius:9px;min-height:36px;padding:7px 10px;font-size:13px;background:var(--panel);display:block;width:100%;min-width:0}
+.field{overflow-wrap:anywhere}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.steps{display:flex;flex-direction:column;gap:13px;margin:0;padding:0;list-style:none}
+.steps li{display:flex;align-items:flex-start;gap:10px;color:var(--sub);font-size:13px}
+.steps .stepno{display:inline-grid;place-items:center;flex-shrink:0;width:22px;height:22px;border-radius:50%;background:var(--soft);font-size:12px}
+.steps .current{font-weight:600;color:var(--ink)}
+.steps .current .stepno{background:#225be0;color:#fff}
+.steps .done .stepno{color:var(--good)}
+.caption{font-size:12px;color:var(--sub)}
+.device-state{display:flex;gap:8px;flex-wrap:wrap;color:var(--sub);font-size:12px}
+.device-state>span{border-radius:8px;padding:5px 8px;background:var(--soft)}
+.auth-cta{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;margin-top:9px}
+.auth-cta button.primary{margin:0}
+.notice{color:var(--link);display:block;font-size:12px;line-height:1.55}
+.control.aux{border-top:1px solid var(--line);padding-top:12px}
+.compact{font-size:12px}.compact .ico{width:14px;height:14px}
+[hidden]{display:none!important}
+@media(max-width:630px){
+  .stage{display:flex;flex-direction:column;gap:12px;align-items:stretch}
+  .explain,.page{width:100%;max-width:404px;margin:0 auto}
+  .explain{gap:12px}
+  .segment button{padding:6px 9px}
+  .tabbar{gap:5px;margin:3px 0 12px}
+  .tabbar .link{font-size:12px;padding:4px}
+  main{max-width:410px}
+}
+@media(max-width:345px){.segment button{font-size:12px;padding:5px 7px}.panel{padding:12px}.code{font-size:18px}.line label{width:49px}.line{gap:3px}.grid2{grid-template-columns:1fr}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<main>
+  <div class="tabbar">
+    <nav class="segment" id="nav" aria-label="预览页面"></nav>
+    <button class="link" data-act="reset" aria-label="重置演示">重置演示</button>
+  </div>
+  <div id="stage" class="stage"></div>
+  <footer><div id="message" role="status" aria-live="polite"></div>交互样稿 · 全部为虚构数据，离线运行，不读取或写入系统剪贴板。</footer>
+</main>
+<script>
+'use strict'
+const get=id=>document.getElementById(id)
+const art={
+  eye:'<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>',
+  hide:'<path d="m3 3 18 18M10 5.2c6.8-1 12 6.8 12 6.8s-1.3 2.1-3.8 4M6.2 6.5A19 19 0 0 0 2 12s3.8 7 10 7a11 11 0 0 0 4.8-1.2M10 10a3 3 0 0 0 4 4"/>',
+  copy:'<rect x="8" y="8" width="12" height="13" rx="2.4"/><path d="M15 4V3H5a2 2 0 0 0-2 2v10h1"/>',
+  lock:'<rect x="4" y="10" width="16" height="11" rx="3"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 14v3"/>',
+  open:'<rect x="4" y="10" width="16" height="11" rx="3"/><path d="M7 10V7a5 5 0 0 1 9.5-2M12 14v3"/>',
+  down:'<path d="m6 9 6 6 6-6"/>',
+  tick:'<path d="m4 12 5 5L20 6"/>',
+  calendar:'<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4m8-4v4"/>',
+  external:'<path d="M14 4h6v6M11 13l9-9M9 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-3"/>',
+  update:'<path d="M4 10a8 8 0 0 1 14-3l2 3m0-6v6h-6M20 14a8 8 0 0 1-14 3l-2-3m0 6v-6h6"/>',
+  account:'<circle cx="12" cy="8" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/>',
+  download:'<path d="M12 3v12m-5-5 5 5 5-5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>',
+  next:'<path d="M5 12h14m-6-6 6 6-6 6"/>'
+}
+const icon=(key,cls='')=>`<svg class="ico ${cls}" width="16" height="16" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${art[key]}</svg>`
+const brand=`<span class="appmark"><svg width="23" height="23" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="15" fill="#18181b"/><circle cx="24" cy="32" r="10" fill="none" stroke="#fff" stroke-width="6"/><circle cx="45.5" cy="32" r="5.5" fill="#3b82f6"/></svg>Oliver ACCTS</span>`
+const btn=(label,act,cls='',extra='')=>`<button type="button" class="${cls}" data-act="${act}" ${extra}>${label}</button>`
+const action=(label,act,img,extra='')=>btn(icon(img),act,'action',`aria-label="${label}" title="${label}" ${extra}`)
+const choices=(choices,current,prefix)=>choices.map(([val,label])=>btn(label,`${prefix}:${val}`,'',`aria-pressed="${current===val}"`)).join('')
+const control=(label,items,selected,prefix)=>`<div class="control"><span class="eyebrow">${label}</span><div class="choices">${choices(items,selected,prefix)}</div></div>`
+const tag=(text,cls='')=>`<span class="tag ${cls}">${text}</span>`
+const D=86400000
+const z=x=>String(x).padStart(2,'0')
+const date=(time,year=true)=>{
+  const d=new Date(time)
+  return `${year?d.getFullYear()+'-':''}${z(d.getMonth()+1)}-${z(d.getDate())} ${z(d.getHours())}:${z(d.getMinutes())}`
+}
+const fixtures={
+  plus:{plan:'Plus',email:'lin.work@example.com',code:['082 941','534 028','761 983','240 136'],sample:'Plus·Demo7',windows:[['5 小时',72,131],['本周',46,4160]]},
+  pro:{plan:'Pro',email:'lin.lab@example.com',code:['475 061','620 354','908 513','356 240'],sample:'Pro·Demo3',windows:[['本周',83,2680]]}
+}
+let s
+function initial(){
+  const now=Date.now()
+  return {page:'desktop',ids:['plus','pro'],id:'plus',mode:'multi',scene:{plus:'ready',pro:'ready'},
+    expires:{plus:now+18*D,pro:now+26*D}, sampleAt:{plus:now-60000,pro:now-120000},base:now,
+    visibleTo:0,active:'',busy:null,lost:false,device:'one',other:'',locked:false,menu:false,flow:false,invite:'none',registered:true,downloaded:true,
+    pending:[],check:'ok',first:{},sessions:{one:[],two:[]},authorizing:false,zero:{plus:false,pro:false},limit:2,secondJoined:false,offline:{one:false,two:false},refreshed:{plus:0,pro:0},focusMode:true,
+    platform:'macOS',draft:'plus',days:30,request:0,joined:true,quota:true,inviteType:'plain',reserved:'both',nonce:0,created:{plus:now-12*D,pro:now-4*D},verified:{plus:true,pro:true},draftAdded:{plus:true,pro:true},phase:'issue'}
+}
+function note(t=''){get('message').textContent=t}
+function clearSensitive(){s.menu=false;s.visibleTo=0;s.request++}
+function leaveCard(){clearSensitive();s.authorizing=false}
+function needsLogin(id=s.id){return !!s.first[id]&&s.first[id]!==s.device&&!s.sessions[s.device].includes(id)}
+function syncCount(){s.mode=!s.ids.length?'empty':s.ids.length===1?'single':'multi'}
+function pendingText(){return s.pending.length?'另有 '+s.pending.length+' 个账号待补发，额度更新后自动添加。':''}
+function currentOn(d){return (s.device===d?s.active:s.other)}
+function deviceSummary(){return '<div class="device-state">'+['one','two'].map((d,i)=>'<span>电脑 '+(i+1)+' · '+(currentOn(d)?fixtures[currentOn(d)].plan:'未上号')+'</span>').join('')+'</div>'}
+function jump(page){leaveCard();s.page=page;paint()}
+function choose(id){if(s.busy||!s.ids.includes(id))return;leaveCard();s.id=id;paint();note('已切换至 '+fixtures[id].email+'，查看资料不会更改本机登录。')}
+function viewState(id){return s.offline[s.device]?'offline':s.scene[id]}
+function resetAt(id,mins){return (s.refreshed[id]||s.base)+mins*60000}
+function remaining(ms){
+  if(ms>=D)return '剩 '+Math.ceil(ms/D)+' 天'
+  if(ms>=3600000)return '剩 '+Math.floor(ms/3600000)+' 小时'
+  if(ms>=60000)return '剩 '+Math.floor(ms/60000)+' 分钟'
+  return '剩 '+Math.max(0,Math.floor(ms/1000))+' 秒'
+}
+function mark(name){return name==='expired'?'已到期':name==='offline'?'已离线':name==='unlinked'?'额度待更新':'可用'}
+function desktop(){
+  const id=s.id,c=fixtures[id],state=viewState(id),offline=state==='offline'
+  const canAccess=!offline&&!s.locked
+  const shell=content=>`<section aria-label="桌面端主面板" class="desktop panel">
+    <header class="row head between">${brand}${tag(s.device==='one'?'电脑 1':'电脑 2')}</header>${content}</section>`
+  if(!s.joined)return shell(`<section class="surface empty col">${icon('account','large')}<h2>登录 Oliver ACCTS</h2><p class="dim">使用刚注册的门户账号 lin-demo 登录</p>${btn('模拟登录','signin','primary full')}</section>`)
+  if(!s.ids.length)return shell(`<section class="surface empty col">${icon('account','large')}<h2>${s.pending.length?'正在等待补发':s.lost?'暂无可用账号':'等待管理员开通'}</h2><p class="dim">${s.pending.length?'额度恢复后自动补发，无需重新注册。':s.lost?'已失效的账号已移除。':'已登录 lin-demo。分配后，你的账号会出现在这里。'}</p>${btn('刷新账号列表','reload','soft')}</section>`)
+  const email=c.email
+  const opts=s.ids.map(k=>btn(`<span class="grow">${fixtures[k].email}<br><small>${fixtures[k].plan} · ${mark(viewState(k))}</small></span>${s.id===k?icon('tick'):''}`,'choose:'+k,'',`aria-pressed="${s.id===k}"`)).join('')
+  const who=`<span class="mail grow" id="mail">${email}</span>${tag(c.plan)}`
+  const heading=`<div class="switch"><div class="row">${s.ids.length>1?btn(who+icon('down'),'menu','identity',`aria-expanded="${s.menu}" aria-label="切换账号，当前 ${email}"`):`<div class="identity">${who}</div>`}${action('复制邮箱','copy:email','copy')}</div>${s.menu?`<div class="float" aria-label="选择账号">${opts}</div>`:''}</div>`
+  const shown=canAccess&&s.visibleTo>Date.now()
+  const ring=`<span class="clock"><svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="14" stroke="currentColor" opacity=".14" fill="none" stroke-width="2.6"/><circle id="arc" cx="16" cy="16" r="14" stroke="currentColor" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-dasharray="87.97" /></svg><b id="sec"></b></span>`
+  const fields=canAccess?`<div class="line"><label>密码</label><span id="pw" class="mono grow ${shown?'':'secret'}">${shown?c.sample:'••••••••'}</span>${action(shown?'隐藏密码':'显示密码','eye',shown?'hide':'eye',`aria-pressed="${shown}"`)}${action('复制密码','copy:password','copy')}</div>
+    <div class="line"><label>两步码</label><span id="code" class="code grow"></span>${ring}${action('复制当前验证码','copy:code','copy')}</div>`:
+    `<div class="callout col">${offline?'网络已断开，暂时无法查看密码和动态码。':'切换期间已收起登录资料。'}</div>`
+  const rows=c.windows.map(([name,pct,mins],i)=>[name,s.zero[id]&&i===0?0:pct,mins,s.scene[id]==='unlinked'||resetAt(id,mins)<=Date.now()]).map(([name,pct,mins,unknown])=>`<div class="quota-row" data-until="${unknown?'':resetAt(id,mins)}"><div class="row between quota-name"><span>${name}</span><small class="grow">${unknown?'待更新':date(resetAt(id,mins),false)+' 重置'}</small><strong>${unknown?'—':pct+'%'}</strong></div>
+    ${unknown?'':`<div class="meter ${name==='本周'?'week':''}" role="meter" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100" aria-label="${name}剩余额度"><i style="width:${pct}%"></i></div>`}</div>`).join('')
+  const quota=`<section class="surface quota"><div class="row quota-head"><h3>剩余额度</h3><small class="grow" id="sample">${state==='unlinked'?'待更新':offline?'离线 · 上次读数 '+date(s.sampleAt[id],false):'更新于 '+date(s.sampleAt[id],false)}</small>${action('刷新额度','refresh','update',offline||state==='unlinked'?'disabled':'')}</div>${rows}${state==='unlinked'?'<small>暂时无法更新额度，等待重试。</small>':''}</section>`
+  const until=s.expires[id]
+  const term=`<div class="term row"><span class="term-icon">${icon('calendar')}</span><div class="grow"><strong>服务有效期</strong><small id="end">${date(until)} 到期 · 本地时间</small></div><span class="remaining">${remaining(until-Date.now())}</span></div>`
+  const first=!s.active
+  const active=s.active===id
+  const label=s.busy?s.busy:active?'退出本机登录':needsLogin()?'首次在此电脑登录':first?'一键上号':'切换到此账号'
+  const detail=s.authorizing?'用上方资料在此电脑登录一次。取消会保留原登录。':s.busy?'正在核对本机状态':active?'本机正在使用 · ChatGPT 与 Codex CLI':first?'本机未上号 · ChatGPT 与 Codex CLI':'本机当前使用 '+fixtures[s.active].email
+  return shell(`<section class="surface">${heading}${fields}</section>${quota}${term}
+    ${s.authorizing?`<div class="auth-cta">${btn("模拟完成外部登录","finish-login","primary")}${btn("取消","cancel-login","soft")}</div>`:btn(label,active?'stop':'launch',(active?'soft':'primary')+' full',`style="margin-top:9px" ${s.busy||offline?'disabled':''}`)}
+    <small id="login-status" style="text-align:center;display:block;margin-top:6px">${detail}</small>${s.pending.length?`<small class="notice">${pendingText()}</small>`:''}`)
+}
+function desktopControls(){
+  const choice=control('账号数量',[['single','单账号'],['multi','多账号'],['empty','未分配']],s.mode,'mode')
+  const who=s.ids.length>1?control('查看资料',s.ids.map(k=>[k,fixtures[k].plan+' · '+(k==='plus'?'工作':'研究')]),s.id,'choose'):''
+  const scenario=s.ids.length?control('当前账号',[['ready','正常'],['unlinked','额度异常'],['offline','离线'],['expired','模拟到期']],viewState(s.id),'scene'):''
+  const computer=s.ids.length?control('选择电脑',[['one','电脑 1'],['two','电脑 2']],s.device,'device'):''
+  let body='等待分配期间可以正常登录。管理员分配账号后，客户端会自动加载资料。'
+  if(s.ids.length){
+    const k=viewState(s.id)
+    body=k==='offline'?'已隐藏密码和动态码。保留同一账号的上次额度读数和采样时间，跨重置点后清空。':
+      k==='unlinked'?'首分配前必须读到额度。这里演示分配后暂时读不到新数据，此时不猜测剩余额度。':
+      needsLogin()?'另一台电脑已经使用了这个账号的后台授权。本机首次使用时，用卡片资料登录一次，以后可以直接切换。':
+      s.device==='two'?'每个账号的第一台电脑使用后台授权。换号只影响本机，同一账号的额度和期限在两台电脑上保持一致。':
+      s.id==='plus'?'点击眼睛看示例密码，15 秒后自动隐藏。两步码每 30 秒刷新。可选 Pro 查看另一张卡，再切换本机登录。':
+      'Pro 只展示周额度。切换本机登录时，先确认新账号可用，再处理旧登录。另一台电脑保持原状。'
+  }
+  return `<aside class="col explain"><h2>桌面主界面</h2>${choice}${who}${computer}${s.ids.length?deviceSummary():''}${scenario}<p class="rule">${body}</p>${btn('从发邀请码开始体验'+icon('next'),'start','soft full')}</aside>`
+}
+function preIds(){return s.reserved==='both'?['plus','pro']:[s.reserved]}
+function recoveryPanel(){
+  if(!s.pending.length)return ''
+  return `<div class="callout col"><strong>待补发 · ${s.pending.length} 个账号</strong><small>只保留给 lin-demo。无需再次核销邀请码，有效期继续计算。</small>${btn('模拟额度恢复并补发','recover','soft full')}</div>`
+}
+function recover(){
+  if(!s.registered||!s.pending.length)return
+  const ready=s.pending.filter(k=>s.expires[k]>Date.now()&&!s.ids.includes(k)&&s.scene[k]!=='expired')
+  s.pending=[]
+  if(!ready.length){paint();note('已超出账号有效期，停止补发。');return}
+  s.ids.push(...ready)
+  if(!s.ids.includes(s.id))s.id=s.ids[0]
+  for(const k of ready){s.sampleAt[k]=Date.now();s.scene[k]='ready'}
+  syncCount()
+  paint()
+  note('已复核并补发 '+ready.length+' 个账号，原登录和截止时间不变。')
+}
+function flowSteps(){
+  const step=s.invite!=='issued'&&!s.registered?0:!s.registered?1:!s.downloaded?2:!s.joined?3:!s.ids.length&&!s.pending.length?4:5
+  const labels=['管理员选择邀请方式','注册并核销邀请码','选择平台并下载','在客户端登录',s.inviteType==='plain'?'管理员核对后分配':!s.registered?'逐个核对预留账号':s.pending.length?'已发 '+s.ids.length+' 个，待补发 '+s.pending.length+' 个':'已分配预留账号',s.pending.length&&!s.ids.length?'等待首次额度核验':'查看资料并一键上号']
+  const go=['admin','portal','portal','desktop','admin','desktop'][step]
+  const lead=['普通码只开通门户。预绑码可预留一个或多个账号，兑换时再核对期限、归属与额度。','演示用户通过邀请码注册，门户账号和上游账号分别管理。','本次下载使用模拟动作，不会下载安装包。','在独享客户端使用门户身份登录，查看分配结果。','后台核对门户用户后即可分配，有效期从添加账号时计算。',s.ids.length>1?'开通完成。选卡可以查看资料，点击上号才会更改本机登录。':'已完成开通。可返回管理后台再分配一个账号，每个账号分别计时。']
+  return `<aside class="col explain"><h2>从注册到上号</h2><ol class="steps">${labels.map((x,i)=>`<li class="${i<step?'done':i===step?'current':''}"><span class="stepno">${i<step?icon('tick'):i+1}</span>${x}</li>`).join('')}</ol>
+  <p class="rule">${step===5&&s.pending.length?'现有账号可正常使用。待补发账号仅显示数量，核验成功后自动出现。':lead[step]}</p>
+  ${s.page==='portal'&&!s.registered&&s.inviteType==='pre'&&s.invite==='issued'?control('模拟注册时重新查额',s.reserved==='both'?[['ok','全部成功'],['partial','一个超时'],['fail','全部超时']]:[['ok','成功'],['fail','超时']],s.check,'check'):''}
+  ${s.page!=='admin'?recoveryPanel():''}
+  ${s.page==='desktop'&&s.joined&&s.ids.length?control('选择电脑',[['one','电脑 1'],['two','电脑 2']],s.device,'device')+deviceSummary():''}
+  ${s.page===go?'':btn('前往'+({admin:'管理后台',portal:'用户门户',desktop:'桌面端'})[go]+icon('next'),'page:'+go,'primary full')}
+  ${step===5&&s.page==='desktop'&&s.ids.length===1&&!s.pending.length?btn('再分配一个账号','page:admin','soft full'):''}
+  ${btn('返回账号状态演示','reset','link full')}</aside>`
+}
+function portal(){
+  const previewInvite=s.invite==='issued'
+  const title=`<header class="row between">${brand}<small>accts.nevas.dev</small></header>`
+  const signup=`<h1>邀请码注册</h1><p class="note">注册后使用同一个门户账号登录客户端。</p>
+    <div><span class="form-label">邀请码</span><div class="field mono">${previewInvite?'DEMO-ACCT-'+z(s.nonce):'等待管理员发码'}</div></div>
+    <div><span class="form-label">门户用户名</span><div class="field">lin-demo</div></div>
+    <div><span class="form-label">门户密码</span><div class="field mono secret">••••••••••</div></div>
+    <small>${s.inviteType==='plain'?'普通邀请码，注册后等待分配。':'预绑邀请码，领取人已核验（模拟）。'}</small>
+    ${btn('注册并继续','register','primary full',previewInvite?'':'disabled')}`
+  const download=`<div>${tag(s.flow?'注册成功':'已登录','good')}</div><h1>下载 Oliver ACCTS</h1>
+    <p class="note">在客户端使用 <strong>lin-demo</strong> 登录。${s.ids.length?'已分配 '+s.ids.length+' 个账号。':s.pending.length?'已完成登记。':'管理员分配账号后会自动显示。'}${s.pending.length?'还有 '+s.pending.length+' 个待补发。':''}</p>
+    ${control('系统与架构',[['macOS','macOS'],['Windows x64','Win x64'],['Windows ARM64','Win ARM64']],s.platform,'platform')}
+    ${btn(icon('download')+'模拟下载 · '+s.platform,'download','primary full')}
+    ${s.downloaded?btn('前往桌面端'+icon('next'),'page:desktop','soft full'):''}
+    <p class="caption">安装包不包含密码、验证码或个人信息。</p>`
+  return `<section class="panel page col">${title}${s.registered?download:signup}</section>`
+}
+function zeroPanel(id){
+  const [name,_,mins]=fixtures[id].windows[0]
+  const exhausted=s.zero[id]
+  return `<div class="col" style="gap:6px">${control('模拟 '+fixtures[id].plan+' 的'+name+'额度',[['normal','有剩余'],['zero','剩余 0%']],exhausted?'zero':'normal','balance')}
+  ${exhausted?`<div class="alert" style="margin:0">${name}额度已耗尽 · ${date(s.base+mins*60000,false)} 重置。读数有效，仍可分配。</div>`:''}</div>`
+}
+function admin(){
+  const title=`<header class="row between">${brand}${tag('管理后台')}</header>`
+  if(!s.registered){
+    const issued=s.invite==='issued',pre=s.inviteType==='pre'
+    return `<section class="panel page col">${title}<h1>注册邀请</h1>
+    ${issued?`<p class="note">${pre?'已预留 '+(s.reserved==='both'?'两个账号':'一个账号'):'只开通门户'}。完整邀请码仅在生成后展示一次。</p>
+    <div class="callout"><div class="row between"><strong class="mono">DEMO-ACCT-${z(s.nonce)}</strong>${tag('未使用','good')}</div><small>演示码已带入注册页，可用一次。</small></div>
+    ${btn('用户前往注册'+icon('next'),'page:portal','primary full')}${btn('撤销邀请码','revoke-invite','soft full')}`:`
+    ${control('邀请方式',[['plain','仅注册'],['pre','预绑账号']],s.inviteType,'invite')}
+    ${pre?`${control('预留已添加的账号',[['plus','Plus'],['pro','Pro'],['both','两个都选']],s.reserved,'reserve')}
+    <div class="callout col"><span>领取人 · lin-demo@example.com</span>${btn(s.quota?'额度已核验 · 模拟未通过':'额度未通过 · 重新核验','quota','soft full')}
+    <small>${s.quota?'均在有效期内，兑换时会再次校验。':'预留前必须成功读取所有所选账号的对应窗口。'}</small></div>${s.quota?zeroPanel(preIds()[0]):''}`:'<p class="note">用户注册后可先下载安装，管理员随后按人分配账号。</p>'}
+    <div class="row between"><span>使用次数</span><strong>1 次</strong></div><div class="row between"><span>有效时间</span><strong>48 小时</strong></div>
+    ${s.invite==='revoked'?'<p class="alert">已撤销，原邀请码不再有效。</p>':''}
+    ${btn('生成邀请码','issue','primary full',pre&&!s.quota?'disabled':'')}`}</section>`
+  }
+  const c=fixtures[s.draft],exists=s.ids.includes(s.draft),added=s.draftAdded[s.draft],pending=s.pending.includes(s.draft),expired=s.scene[s.draft]==='expired'
+  return `<section class="panel page col">${title}<div class="row between"><h1>${pending?'保留待补发':expired?'已到期':exists?'管理账号':added?'分配已有账号':'添加账号'}</h1>${tag('lin-demo')}</div>
+    ${control('模拟账号',[['plus','工作 · Plus'],['pro','研究 · Pro']],s.draft,'draft')}
+    <div><span class="form-label">账号邮箱</span><div class="field mono">${c.email}</div></div>
+    <div class="grid2"><div><span class="form-label">密码</span><div class="field">••••••••</div></div><div><span class="form-label">两步验证</span><div class="field">已配置验证器</div></div></div>
+    <div class="row between"><span>额度核验</span>${pending?tag('等待恢复','warning'):expired?tag('已停止','warning'):exists?tag(s.scene[s.draft]==='unlinked'?'待更新':'已核验','good'):btn(s.quota?'已核验 · 模拟失败':'未通过 · 重新核验','quota','soft')}</div>
+    ${!pending&&!expired&&s.quota&&!exists?zeroPanel(s.draft):''}
+    <div class="caption">${added?'添加于 '+date(s.created[s.draft])+' · 有效期已开始':'管理员已登录演示账号，保存时立即开始计时。'}</div>
+    <div><label for="days" class="form-label">${exists?'续期天数':'有效天数'}</label><input type="number" id="days" min="1" step="1" inputmode="numeric" value="${s.days}">
+    <small id="estimate"></small></div>
+    ${!exists&&!pending&&!expired&&!s.quota?'<small>未通过额度核验，无法首次分配。</small>':''}
+    ${pending?recoveryPanel():expired?'<small>到期账号已从用户端移除，原分配操作已关闭。</small>':btn(exists?'确认续期':added?'分配给 lin-demo':'添加并分配给 lin-demo','assign','primary full')}
+    ${control('lin-demo 的设备上限',[['1','1 台'],['2','2 台']],String(s.limit),'limit')}
+    ${s.secondJoined?'<small>两台电脑均已登记。降低上限不会自动踢出已登记设备。</small>':''}
+    <small>示例资料已预填。已保存的密码和验证器密钥不在后台回显。</small></section>`
+}
+function otherControls(){
+  const adminPage=s.page==='admin'
+  return `<aside class="col explain"><h2>${adminPage?'账号按人分配':'门户注册与下载'}</h2>
+    <p>${adminPage?'添加时填有效天数，保存即计时。管理员登录并读到对应额度后方可首次分配。续期从原截止和现在两者中更晚的时刻开始。':'当前是已注册用户看到的下载页。完整体验会从一张未使用的邀请码开始，走到客户端取得第一张账号卡。'}</p>
+    <p class="rule">${adminPage?'每张卡只属于一名用户。分配另一张卡不会改变前一张的到期时间，切换账号也不会重置计时。':'首次安装后使用门户身份登录。已分配账号数量决定客户端是否显示多账号选择器。'}</p>
+    ${btn('从发邀请码开始体验'+icon('next'),'start','soft full')}${btn('查看桌面主界面','page:desktop','link full')}</aside>`
+}
+function updateEstimate(){
+  const input=get('days')
+  if(!input)return
+  const n=Number(input.value)
+  const ok=Number.isSafeInteger(n)&&n>=1&&Number.isFinite(new Date(Date.now()+n*D).getTime())
+  const allocated=s.ids.includes(s.draft),saved=s.draftAdded[s.draft]
+  const base=allocated?Math.max(Date.now(),s.expires[s.draft]):saved?s.created[s.draft]:Date.now()
+  if(saved&&!allocated){input.value=String(Math.round((s.expires[s.draft]-base)/D));input.disabled=true}
+  get('estimate').textContent=ok?'预计到期 '+date(saved&&!allocated?s.expires[s.draft]:base+n*D)+' · 本地时间':'请输入有效的正整数天数'
+  const assign=document.querySelector('[data-act=assign]')
+  if(assign)assign.disabled=!ok||(!s.ids.includes(s.draft)&&!s.quota)
+  if(ok)s.days=n
+}
+function paint(){
+  get('nav').innerHTML=choices([['desktop','桌面端'],['portal','用户门户'],['admin','管理后台']],s.page,'page')
+  get('stage').innerHTML=(s.page==='desktop'?desktop():s.page==='admin'?admin():portal())+(s.flow?flowSteps():s.page==='desktop'?desktopControls():otherControls())
+  updateEstimate()
+  tick()
+}
+function enforceTerm(){
+  const due=[...s.ids,...s.pending].filter(k=>s.expires[k]<=Date.now())
+  if(!due.length)return false
+  for(const k of due)expire(k,false)
+  paint()
+  note('已移除到期账号。其他账号仍可正常使用。')
+  return true
+}
+function tick(){
+  const now=Date.now()
+  if(enforceTerm())return
+  if(Array.from(document.querySelectorAll('.quota-row[data-until]')).some(el=>el.dataset.until&&Number(el.dataset.until)<=now)){paint();return}
+  const term=document.querySelector('.remaining')
+  if(term&&s.id){const label=remaining(s.expires[s.id]-now);if(term.textContent!==label)term.textContent=label}
+  if(s.visibleTo&&now>=s.visibleTo){s.visibleTo=0;paint();note('密码已自动隐藏。');return}
+  const code=get('code')
+  if(!code)return
+  if(!s.focusMode||document.hidden){
+    code.textContent='••• •••'
+    get('sec')?.parentElement.setAttribute('hidden','')
+    return
+  }
+  get('sec')?.parentElement.removeAttribute('hidden')
+  const seconds=Math.ceil((30000-now%30000)/1000)
+  const next=fixtures[s.id].code[Math.floor(now/30000)%4]
+  if(code.textContent!==next)code.textContent=next
+  if(get('sec').textContent!==String(seconds)){
+    get('sec').textContent=seconds
+    get('arc').setAttribute('stroke-dashoffset',String(87.97*(1-seconds/30)))
+    const copy=document.querySelector('[data-act="copy:code"]')
+    copy.disabled=seconds<=2
+    copy.title=copy.disabled?'即将换码，请稍候':'复制当前验证码'
+  }
+}
+function setMode(v){
+  s=initial()
+  s.mode=v
+  if(v==='single')s.ids=['plus']
+  if(v==='empty'){s.ids=[];s.active='';s.draftAdded={plus:false,pro:false}}
+  paint()
+}
+function begin(){
+  s=initial()
+  Object.assign(s,{page:'admin',flow:true,registered:false,downloaded:false,joined:false,ids:[],active:'',other:'',draftAdded:{plus:false,pro:false}})
+  paint()
+}
+function expire(was=s.id,manual=true){
+  if(was===s.id){
+    leaveCard()
+    s.busy=null
+    s.locked=false
+  }
+  for(const d of ['one','two'])s.sessions[d]=s.sessions[d].filter(k=>k!==was)
+  delete s.first[was]
+  if(manual)s.expires[was]=Date.now()
+  s.pending=s.pending.filter(k=>k!==was)
+  s.ids=s.ids.filter(k=>k!==was)
+  s.scene[was]='expired'
+  if(s.id===was)s.id=s.ids[0]||''
+  s.lost=true
+  if(s.active===was)s.active=''
+  if(s.other===was)s.other=''
+  syncCount()
+  if(manual){paint();note('已移除到期账号，仅回收与它相关的受管登录。')}
+}
+function setDevice(d){
+  if(s.device===d)return
+  if(d==='two'&&s.limit===1&&!s.secondJoined)return note('已达后台设置的设备上限，不能登记电脑 2。')
+  if(d==='two')s.secondJoined=true
+  leaveCard()
+  s.device=d
+  ;[s.active,s.other]=[s.other,s.active]
+  s.id=s.active||s.ids[0]
+  paint()
+  note('已切换到另一台模拟电脑。')
+}
+function actLogin(stop,verified=false){
+  if(s.busy||!s.joined||!s.ids.includes(s.id)||s.offline[s.device])return
+  leaveCard()
+  if(!stop&&needsLogin()&&!verified){
+    s.authorizing=true
+    paint()
+    note('仅模拟外部账号登录。ACCTS 不要求二次验证。')
+    return
+  }
+  const a=s,id=s.id
+  s.locked=true
+  s.busy=stop?'正在归还登录…':'正在核验目标账号…'
+  paint()
+  const valid=()=>s===a&&s.ids.includes(id)&&s.id===id&&s.busy&&s.expires[id]>Date.now()
+  setTimeout(()=>{
+    if(!valid())return
+    s.busy=stop?'正在恢复原登录…':'正在应用登录…'
+    paint()
+  },370)
+  setTimeout(()=>{
+    if(!valid())return
+    if(stop)s.sessions[s.device]=s.sessions[s.device].filter(k=>k!==id)
+    else{
+      if(!s.first[id])s.first[id]=s.device
+      if(!s.sessions[s.device].includes(id))s.sessions[s.device].push(id)
+    }
+    s.active=stop?'':id
+    s.busy=null
+    s.locked=false
+    paint()
+    note(stop?'演示完成，已退出本机托管登录。':'演示完成，本机 ChatGPT 桌面端与 Codex CLI 已切换。')
+  },980)
+}
+function handle(target){
+  if(enforceTerm())return
+  const [a,v]=target.dataset.act.split(':')
+  if(s.busy&&a!=='reset'&&!(a==='scene'&&v==='expired'))return
+  note()
+  switch(a){
+    case 'reset':s=initial();paint();return
+    case 'page':jump(v);return
+    case 'start':begin();return
+    case 'signin':if(s.registered&&s.downloaded){s.joined=true;paint()}else{jump('portal');note('请先完成注册和下载演示。')}return
+    case 'reload':note(s.pending.length?'已刷新，仍在等待读取额度。':'已刷新，暂无可用账号。');return
+    case 'menu':s.menu=!s.menu;s.visibleTo=0;paint();if(s.menu)document.querySelector('.float button')?.focus({preventScroll:true});return
+    case 'choose':choose(v);return
+    case 'eye':if(!get('pw'))return;s.visibleTo=s.visibleTo?0:Date.now()+15000;paint();document.querySelector('[data-act=eye]')?.focus({preventScroll:true});note(s.visibleTo?'仅展示示例密码，15 秒后自动隐藏。':'密码已隐藏。');return
+    case 'copy':{
+      const kind={email:'邮箱',password:'密码',code:'当前验证码'}[v]
+      if(v==='code'&&Math.ceil((30000-Date.now()%30000)/1000)<=2)return note('验证码即将刷新，请稍候。')
+      note(`模拟复制${kind}，未改动系统剪贴板。`);return
+    }
+    case 'refresh':s.sampleAt[s.id]=Date.now();if(fixtures[s.id].windows.some(w=>resetAt(s.id,w[2])<=Date.now()))s.refreshed[s.id]=Date.now();paint();note('仅刷新当前账号的模拟读数。');return
+    case 'stop':actLogin(true);return
+    case 'launch':actLogin(false);return
+    case 'finish-login':if(s.authorizing)actLogin(false,true);return
+    case 'cancel-login':leaveCard();paint();note('本机原登录已保留。');return
+    case 'mode':setMode(v);return
+    case 'device':setDevice(v);return
+    case 'scene':
+      leaveCard()
+      if(v==='expired'){s.busy=null;s.locked=false;expire();return}
+      s.offline[s.device]=v==='offline'
+      if(v!=='offline')s.scene[s.id]=v
+      paint();return
+    case 'invite':s.inviteType=v;s.quota=true;paint();return
+    case 'reserve':s.reserved=v;paint();return
+    case 'check':s.check=v;paint();return
+    case 'recover':recover();return
+    case 'limit':s.limit=Number(v);paint();note('设备上限已更改，限制后续登记。');return
+    case 'balance':s.zero[s.registered?s.draft:preIds()[0]]=v==='zero';paint();return
+    case 'issue':
+      if(s.inviteType==='pre'&&!s.quota)return
+      s.invite='issued';s.check='ok';s.nonce++;paint();note('已生成一次性演示码。');return
+    case 'revoke-invite':s.invite='revoked';paint();return
+    case 'register':
+      if(s.invite!=='issued')return
+      if(s.inviteType==='pre'){
+        const items=preIds()
+        items.forEach(k=>s.draftAdded[k]=true)
+        s.pending=items.filter((_,i)=>s.check==='fail'||(s.check==='partial'&&i===1))
+        s.ids=items.filter(k=>!s.pending.includes(k))
+        s.ids.forEach(k=>s.sampleAt[k]=Date.now())
+        s.id=s.ids[0]||''
+        s.draft=s.pending[0]||s.id
+        syncCount()
+      }
+      s.invite='used';s.registered=true;paint();note('注册成功，演示码已核销。');return
+    case 'platform':s.platform=v;paint();return
+    case 'download':s.downloaded=true;jump('desktop');note('模拟下载完成，没有安装任何软件。');return
+    case 'draft':s.draft=v;s.quota=true;s.days=30;paint();return
+    case 'quota':s.quota=!s.quota;paint();return
+    case 'assign':{
+      const id=s.draft,exists=s.ids.includes(id)
+      if(!s.registered||target.disabled||s.pending.includes(id)||s.scene[id]==='expired'||(!exists&&!s.quota))return
+      if(exists){s.expires[id]=Math.max(Date.now(),s.expires[id])+s.days*D}
+      else{
+        if(!s.draftAdded[id]){
+          s.created[id]=Date.now()
+          s.draftAdded[id]=true
+          s.expires[id]=s.created[id]+s.days*D
+        }
+        if(s.expires[id]<=Date.now())return note('已过期，不能分配。请先重置演示。')
+        s.ids.push(id)
+        s.scene[id]='ready'
+        s.lost=false
+        s.sampleAt[id]=Date.now()
+        syncCount()
+      }
+      s.id=id
+      s.draft=id==='plus'?'pro':'plus'
+      s.days=30
+      jump('desktop');note(exists?'已延长本账号的演示有效期。':'额度已核验，已分配至 lin-demo。')
+      return
+    }
+  }
+}
+document.addEventListener('click',e=>{
+  const target=e.target.closest('button[data-act]')
+  if(target&&!target.disabled){handle(target);return}
+  if(s.menu&&!e.target.closest('.switch')){s.menu=false;paint()}
+})
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&(s.menu||s.visibleTo||s.authorizing)){leaveCard();paint();note()}
+})
+document.addEventListener('input',e=>{if(e.target.id==='days')updateEstimate()})
+function privacy(){
+  s.focusMode=false
+  clearSensitive()
+  if(s.page==='desktop')paint()
+}
+function focusCard(){
+  s.focusMode=true
+  if(s.page==='desktop')paint()
+}
+window.addEventListener('blur',privacy)
+document.addEventListener('visibilitychange',()=>{if(document.hidden)privacy();else if(document.hasFocus())focusCard()})
+window.addEventListener('focus',focusCard)
+s=initial()
+paint()
+setInterval(tick,250)
+</script>
+</body>
+</html>

@@ -1,0 +1,84 @@
+# 独享账号录入与分配验证记录
+
+2026-12-21 · 本地工作区，相对 `faee624` 验证。使用方法见[管理员操作说明](admin.md)。
+
+## 桌面下发补充验证
+
+独享测试使用临时 SQLite、模拟授权和独立登录目录。两台模拟设备验证手动换号、额度切换、续签推送和到期处理。V2 生命周期夹具通过本地 TLS 网关登录，接收当前卡，调用开关与切换接口，检查替换后的登录文件，再模拟到期并核对个人登录恢复。设备接口测试包括跨类型隔离、字段检查、失效授权和用量批次。前端使用模拟 DOM 检查文本转义、未知额度、开关和按钮。
+
+**待实机验收**　macOS 和 Windows 上 ChatGPT 桌面端与 Codex CLI 的真实登录、长期续签、切换和退出恢复。此次未使用真实账号、未改动本机真实登录文件，也未部署。
+
+本轮使用 Go 1.26.0，设置 `GOTOOLCHAIN=local GOPROXY=off`。桌面模块使用短路径临时目录，避免本地套接字路径过长。macOS 链接器提示部分对象的目标版本与链接目标不一致，未更改构建设置。
+
+| 目录 | 已通过的命令 | 结果 |
+| --- | --- | --- |
+| 根目录 | `go build ./...`、`go vet ./...`、`go test ./internal/...`、`go test -race ./internal/...` | 14 个含测试的包通过 |
+| `clients/desktop` | `go build ./...`、`go test ./...`、`go test -race ./...` | 3 个包通过 |
+| 根目录 | `node --test web/tests/*.mjs` | 24 项通过 |
+| `clients/desktop` | `node --test tests/*.mjs` | 5 项通过 |
+
+### 本轮桌面接入改动清单
+
+按本轮实际修改的文件列出，部分文件同时包含上一轮未提交的改动。
+
+| 目录 | 文件 |
+| --- | --- |
+| `internal/store` | [schema.sql](../../internal/store/schema.sql)、[store.go](../../internal/store/store.go)、[exclusive.go](../../internal/store/exclusive.go)、[exclusive_current.go](../../internal/store/exclusive_current.go)、[exclusive_delivery.go](../../internal/store/exclusive_delivery.go)、[exclusive_delivery_test.go](../../internal/store/exclusive_delivery_test.go)、[accounts.go](../../internal/store/accounts.go)、[devices_grants.go](../../internal/store/devices_grants.go)、[lifecycle.go](../../internal/store/lifecycle.go)、[access_modes.go](../../internal/store/access_modes.go)、[health.go](../../internal/store/health.go)、[snapshot.go](../../internal/store/snapshot.go)、[swap_requests.go](../../internal/store/swap_requests.go)、[usage_lookup.go](../../internal/store/usage_lookup.go)、[budget_cleanup.go](../../internal/store/budget_cleanup.go)、[budget_coverage.go](../../internal/store/budget_coverage.go)、[budget_gate.go](../../internal/store/budget_gate.go)、[budget_rules.go](../../internal/store/budget_rules.go) |
+| `internal/scheduler` | [access.go](../../internal/scheduler/access.go)、[scheduler.go](../../internal/scheduler/scheduler.go)、[exclusive.go](../../internal/scheduler/exclusive.go)、[exclusive_delivery_test.go](../../internal/scheduler/exclusive_delivery_test.go) |
+| `internal/server` | [agent_gateway.go](../../internal/server/agent_gateway.go)、[exclusive.go](../../internal/server/exclusive.go)、[exclusive_agent_test.go](../../internal/server/exclusive_agent_test.go) |
+| `internal/agent` | [core.go](../../internal/agent/core.go)、[ipc.go](../../internal/agent/ipc.go)、[lifecycle_ipc.go](../../internal/agent/lifecycle_ipc.go)、[stream_v2.go](../../internal/agent/stream_v2.go)、[swap.go](../../internal/agent/swap.go)、[view.go](../../internal/agent/view.go)、[view_desktop.go](../../internal/agent/view_desktop.go)、[exclusive.go](../../internal/agent/exclusive.go)、[exclusive_integration_test.go](../../internal/agent/exclusive_integration_test.go) |
+| `clients/desktop` | [bridge.go](../../clients/desktop/bridge.go)、[frontend/ui.js](../../clients/desktop/frontend/ui.js)、[frontend/popover.js](../../clients/desktop/frontend/popover.js)、[frontend/settings.js](../../clients/desktop/frontend/settings.js)、[frontend/app.css](../../clients/desktop/frontend/app.css)、[tests/exclusive.test.mjs](../../clients/desktop/tests/exclusive.test.mjs) |
+| `web` | [portal.js](../../web/portal.js) |
+| `docs` | [api.md](../../docs/api.md)、[exclusive/README.md](../../docs/exclusive/README.md)、[exclusive/admin.md](../../docs/exclusive/admin.md)、[exclusive/desktop-delivery.md](../../docs/exclusive/desktop-delivery.md)、[exclusive/verification.md](../../docs/exclusive/verification.md) |
+
+## 前一轮录入和分配验证
+
+管理员录入资料并本人授权。服务端自动核对身份、识别套餐、查额和维护授权，管理员随后可将一个或多个账号分配给已有普通门户用户。个人门户显示本人名下仍在有效期内的账号摘要。
+
+三组交互实测使用实际的 Go HTTP 处理器、内嵌管理后台和门户、临时 SQLite 数据库及独立 Chrome 会话。修改传输要求后，用本机 HTTPS 测试服务复跑了主要场景。外部授权页、令牌响应和额度响应来自本机模拟服务。三名 GPT‑6.3 Astra 分别执行了录入、分配、门户场景。没有使用生产数据库或真人登录凭据。
+
+## 审查和修复
+
+初审由 Claude Cage 的 Opus 5.5 和 Antigravity 的 Gemini 4 Neon 分别完成。前者附意见通过，后者要求修改。下面合并了审查、用户实测和补充故障测试中的重复发现。
+
+| 场景 | 修复后的验证结果 |
+| --- | --- |
+| 单行粘贴、切换分栏、纠错 | 单行末尾可有换行。密码中的分隔符可用分栏录入。切换时保留输入。纠正错误后清除旧提示，多行仍拒绝。 |
+| 取消或关闭授权 | 取消、Esc、关闭和点击遮罩均会刷新列表。已保存的账号保留原计时。仅未授权记录可删除。等待设备码期间删除资料、登出或到期，均不会向浏览器返回设备码或留下轮询。 |
+| 多个管理员 | 其他会话不能查看、取消或抢占仍有效的授权流程。用两个 Chrome 会话确认了冲突时显示预计等待分钟数，发起人取消后另一管理员拿到新设备码。发起人会话失效后可重新申请，登出后原授权页的确认无法完成绑定。 |
+| 代理和网页隐私 | 明文请求即使来自本机也返回 403。接受直接 HTTPS 或受信代理声明的唯一 HTTPS 值。代理到服务端采用 TLS 时仍会核对浏览器到代理的协议。卡片、报错和审计不返回录入密码、验证器密钥或令牌。 |
+| 续签成功但紧接着查额失败 | 模拟 HTTP 503，已分配卡仍归原用户，两个未重置窗口和最后成功时间保留，旧样本不可分配。 |
+| 额度缺失、耗尽、跨重置 | Plus 缺一个窗口不可分配，补齐后可用。Pro 只展示周额度。明确剩余 0% 有耗尽和重置提醒，仍可分配。单个窗口重置不删除其他未重置窗口。 |
+| 中断、额度变化、并发 | 取消普通查额不会误报上游故障。慢响应期间刷新列表仍可进入分配。过期样本不能反复提交，复核后使用新名单和新读数。 |
+| 归属和用户资格 | 两个管理员向不同用户并发提交 16 次，只有一位用户获得账号。其他用户看不到该邮箱。提交时不能再点取消，冲突时直接显示归属。用户被暂停后不会继续出现在新名单中。 |
+| 旧授权和角色 | 有效独享账号、旧号池和旧设备授权不能混用。不能将持有有效独享账号的用户提升为管理员。所有卡片到期后不再阻止切换。 |
+| 多张卡、跨标签和到期 | 同一用户的多张卡分别到期，门户只隐藏到期的那一张。最后一张消失后保持独享空状态。退出或换人登录会通知其他标签清屏。首次进入不再误报会话过期。 |
+| 不同屏幕宽度 | 测试覆盖 320、375、390 和 1366 像素宽度。窄屏下关键按钮可见，长邮箱可换行，授权弹窗被拦截时仍能从页面继续。 |
+
+集中修复后，Claude Cage 的 Opus 5.5 复审通过，并提出三条非阻断意见。随后收紧了传输要求，修复了在等待设备码时删除资料的竞态，并补充其他管理员的预计等待时间。
+
+补测还发现，快照的服务器时间取整到秒，可能让门户延迟近一秒移除卡片。现已保留毫秒精度。同一台机器的一次 Chrome 对照测试中，页面移除卡片相对截止时间的延迟由 796 毫秒缩短至 18 毫秒。该结果受网络、浏览器调度和休眠影响，不能作为固定的延迟保证。服务端始终在截止时刻按账号过滤。
+
+**最终复审通过。** Claude Cage 的 Opus 5.5 复核了上述三项修改和时间精度，给出 `APPROVE`，未发现阻断项。复审中独立通过了服务端和存储模块的静态检查、三轮独享账号竞态测试和全部 23 项 JavaScript 测试。
+
+运行时需留意两点。数据库繁忙时，登记授权前的复查可能短暂延迟其他设备码的轮询和取消。启用 `-trust-proxy` 后，即使后端启用了 TLS，缺少受信协议头的直连录入也会返回 403。
+
+## 前一轮可重复的检查
+
+```sh
+go vet ./...
+go test -race -count=1 ./...
+go build -o /dev/null ./cmd/accts-server
+node --test clients/desktop/tests/*.test.mjs web/tests/*.test.mjs
+GOOS=windows CGO_ENABLED=0 go vet ./...
+GOOS=linux CGO_ENABLED=0 go vet ./...
+(cd clients/desktop && go vet ./... && go test -race -count=1 ./...)
+```
+
+以上检查均已在本机通过。JavaScript 共 23 项，其中网页 20 项、桌面端 3 项。根模块和 macOS 桌面模块分别执行了竞态测试。macOS 桌面测试使用较短的临时目录，以免本地通信路径过长。链接器报告部分对象的 macOS 目标版本与链接目标不一致，本次未修改桌面构建设置。
+
+既有预算测试在事件与关闭时间落在同一毫秒时偶发失败。仅调整测试的时间间隔，使其符合左闭右开区间，未改预算计算逻辑。
+
+## 前一轮未验证范围
+
+未进行线上部署或外部账号实登。过期后保留加密记录，未向外部服务吊销授权。实际授权服务是否对目标账号开放设备码、额度响应中的 `account_id` 是否对应授权工作区，以及长周期真实续签仍需在接入时确认。前一轮未验收邀请码、桌面上号或到期后的外部会话清理。本地对 Windows 和 Linux 只做了交叉静态检查，未做桌面实机验证。

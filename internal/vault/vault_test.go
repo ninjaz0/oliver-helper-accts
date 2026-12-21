@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,6 +13,33 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestExclusiveProfileBoundToRecord(t *testing.T) {
+	v, err := New(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id, email, password, seed = "demo", "demo@example.test", " ---- 中文 $% ! ", "EXAMPLE"
+	sealed, err := v.SealExclusiveProfile(id, email, password, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.VerifyExclusiveProfile(id, email, sealed); err != nil {
+		t.Fatal(err)
+	}
+	if v.VerifyExclusiveProfile(id+"2", email, sealed) == nil || v.VerifyExclusiveProfile(id, "other@example.test", sealed) == nil {
+		t.Fatal("profile was not bound to its ID and email")
+	}
+	raw, err := v.open(sealed, exclusiveProfileAAD(id, email))
+	defer clear(raw)
+	var body struct{ Password, TOTPSecret string }
+	if err != nil || json.Unmarshal(raw, &body) != nil || body.Password != password || body.TOTPSecret != seed {
+		t.Fatal("profile fields did not survive encrypted round trip")
+	}
+	if _, err := v.Decrypt(id, sealed); err == nil {
+		t.Fatal("profile could be read as an OAuth credential")
+	}
+}
 
 func TestVaultEncryptDecryptAndAAD(t *testing.T) {
 	key := make([]byte, 32)

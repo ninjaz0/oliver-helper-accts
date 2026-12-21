@@ -122,7 +122,7 @@ export function shortID(s, len = 12) {
 }
 
 export function dispatchModeMeta(dispatchMode) {
-  if (dispatchMode === 'lease') return { label: 'B 独占', cls: 'badge--success' };
+  if (dispatchMode === 'lease') return { label: '单设备租用', cls: 'badge--success' };
   if (dispatchMode === 'share') return { label: 'A 共享', cls: 'badge--brand' };
   // Never present an unknown value as "A / B": an account is dispatchable in exactly one mode.
   return { label: '未分类', cls: 'badge--warn' };
@@ -135,7 +135,7 @@ export function accountModeMeta(mode) {
     case 'shared':
       return { label: 'A 共享中', cls: 'badge--brand' };
     case 'leased':
-      return { label: 'B 独占中', cls: 'badge--success' };
+      return { label: '租用中', cls: 'badge--success' };
     case 'needs_relogin':
       return { label: '需重登', cls: 'badge--warn' };
     case 'lease_lost':
@@ -146,7 +146,7 @@ export function accountModeMeta(mode) {
 }
 
 export function grantKindMeta(kind) {
-  if (kind === 'lease') return { label: 'B 独占', cls: 'badge--success' };
+  if (kind === 'lease') return { label: '单设备租用', cls: 'badge--success' };
   return { label: 'A 共享', cls: 'badge--brand' };
 }
 
@@ -190,8 +190,9 @@ export function portalHealthMeta(status) {
   }
 }
 
-export function accessModeLabel(mode) {
-  if (mode === 'single') return '固定单账号';
+export function accessModeLabel(mode, userKind) {
+  if (userKind === 'exclusive' || mode === 'exclusive') return '个人独享';
+  if (mode === 'single') return '固定单账号（旧）';
   if (mode === 'pool_managed') return '托管号池';
   return '自选号池';
 }
