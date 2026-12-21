@@ -1,0 +1,383 @@
+package usagestore
+
+import (
+	"database/sql"
+	"errors"
+	"strings"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/usage"
+)
+
+// Rejection reasons returned per event in UsageBatchResponse.Rejected.
+const (
+	RejectInvalidEvent       = "invalid_event"
+	RejectTenantErased       = "tenant_erased"
+	RejectBeforeKeyEffective = "before_key_effective"
+	RejectOutOfWindow        = "out_of_window"
+	RejectUnknownGrant       = "unknown_grant"
+	RejectOutsideGrantWindow = "outside_grant_window"
+)
+
+const (
+	futureSkewMs int64 = 5 * 60 * 1000
+	grantGraceMs int64 = 120_000
+	retentionMs  int64 = int64(usage.RetentionDays) * 24 * 3600 * 1000
+)
+
+// GrantAuth is the authorization snapshot of one grant, looked up by the
+// caller from accts.db (grant.device_id == authenticated device) before the
+// batch is ingested.
+type GrantAuth struct {
+	AccountID string
+	StartsAt  int64 // unix seconds
+	EndsAt    int64 // unix seconds (0 = permanent)
+	ClosedAt  int64 // unix seconds (0 = still open)
+}
+
+type bucketKey struct {
+	hourUTC   int64
+	accountID string
+	deviceID  string
+	model     string
+	quality   int
+}
+
+type tokenSums struct {
+	n, inp, cached, cacheWrite, outp, reasoning int64
+}
+
+func (t *tokenSums) add(o tokenSums, sign int64) {
+	t.n += sign * o.n
+	t.inp += sign * o.inp
+	t.cached += sign * o.cached
+	t.cacheWrite += sign * o.cacheWrite
+	t.outp += sign * o.outp
+	t.reasoning += sign * o.reasoning
+}
+
+func (t tokenSums) zero() bool { return t == tokenSums{} }
+
+func emptyBatchResponse(keyVersion int) usage.UsageBatchResponse {
+	return usage.UsageBatchResponse{
+		Accepted:   []string{},
+		Duplicate:  []string{},
+		Rejected:   []usage.RejectedEvent{},
+		KeyVersion: keyVersion,
+	}
+}
+
+// IngestBatch idempotently records a batch of usage events for an
+// authenticated (tenant, device). Every event gets exactly one verdict
+// (accepted / duplicate / rejected); a single bad event never fails the batch.
+// grants maps grant id to its authorization snapshot; grants not present (or
+// not owned by the device) are rejected as unknown_grant.
+func (s *Store) IngestBatch(tenantID, deviceID string, req usage.UsageBatchRequest, grants map[string]GrantAuth) (usage.UsageBatchResponse, error) {
+	keyVer, effFromMs := s.keyState()
+	resp := emptyBatchResponse(keyVer)
+	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(deviceID) == "" {
+		return resp, errors.New("usagestore: tenant and device are required")
+	}
+	if deviceID == usage.ConflictDeviceID {
+		return resp, errors.New("usagestore: reserved device id")
+	}
+	if req.KeyVersion != keyVer {
+		resp.StaleKey = true
+		return resp, nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return emptyBatchResponse(keyVer), err
+	}
+	defer tx.Rollback()
+
+	var erasedBeforeMs int64
+	err = tx.QueryRow("SELECT erased_before_ms FROM tenant_erasure_tombstones WHERE tenant_id = ?", tenantID).Scan(&erasedBeforeMs)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return emptyBatchResponse(keyVer), err
+	}
+	nowMs := s.Now().UnixMilli()
+	minAllowedMs := nowMs - usage.AcceptWindowSeconds*1000
+	maxAllowedMs := nowMs + futureSkewMs
+
+	insert, err := tx.Prepare(`INSERT INTO usage_event(tenant_id, eid, device_id, account_id, grant_id, logged_ms, hour_utc, received_ms,
+		model, service_tier, source, quality, semantics, key_version, inp, cached, cache_write, outp, reasoning, reported)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(tenant_id, eid) DO NOTHING RETURNING eid`)
+	if err != nil {
+		return emptyBatchResponse(keyVer), err
+	}
+	defer insert.Close()
+
+	// delta only ever holds credits (accepted events and _conflict
+	// destinations). Debits of a cross-device migration are applied
+	// immediately and guarded, so a credit is only made when its paired debit
+	// actually succeeded and no bucket can go negative.
+	delta := map[bucketKey]*tokenSums{}
+	addDelta := func(k bucketKey, v tokenSums) {
+		d := delta[k]
+		if d == nil {
+			d = &tokenSums{}
+			delta[k] = d
+		}
+		d.add(v, 1)
+	}
+	flush := func() error {
+		if err := flushBuckets(tx, tenantID, delta); err != nil {
+			return err
+		}
+		clear(delta)
+		return nil
+	}
+	reject := func(eid, reason string) {
+		resp.Rejected = append(resp.Rejected, usage.RejectedEvent{EID: eid, Reason: reason})
+	}
+
+	for _, ev := range req.Events {
+		if ev.Validate() != nil {
+			reject(ev.EID, RejectInvalidEvent)
+			continue
+		}
+		eid, err := usage.DecodeEID(ev.EID)
+		if err != nil {
+			reject(ev.EID, RejectInvalidEvent)
+			continue
+		}
+		if erasedBeforeMs > 0 && ev.LoggedMs <= erasedBeforeMs {
+			reject(ev.EID, RejectTenantErased)
+			continue
+		}
+		if effFromMs > 0 && ev.LoggedMs < effFromMs {
+			reject(ev.EID, RejectBeforeKeyEffective)
+			continue
+		}
+		if ev.LoggedMs < minAllowedMs || ev.LoggedMs > maxAllowedMs {
+			reject(ev.EID, RejectOutOfWindow)
+			continue
+		}
+		g, ok := grants[ev.GrantID]
+		if !ok || g.AccountID == "" {
+			reject(ev.EID, RejectUnknownGrant)
+			continue
+		}
+		if !withinGrant(g, ev.LoggedMs) {
+			reject(ev.EID, RejectOutsideGrantWindow)
+			continue
+		}
+
+		hourUTC := (ev.LoggedMs / 3_600_000) * 3600
+		t := ev.Tokens
+		vals := tokenSums{n: 1, inp: t.Input, cached: t.CachedInput, cacheWrite: t.CacheWriteInput, outp: t.Output, reasoning: t.ReasoningOutput}
+		var returned []byte
+		err = insert.QueryRow(tenantID, eid[:], deviceID, g.AccountID, ev.GrantID, ev.LoggedMs, hourUTC, nowMs,
+			ev.Model, ev.ServiceTier, ev.Source, ev.Quality, ev.Semantics, keyVer,
+			t.Input, t.CachedInput, t.CacheWriteInput, t.Output, t.ReasoningOutput, t.ReportedTotal).Scan(&returned)
+		if err == nil {
+			resp.Accepted = append(resp.Accepted, ev.EID)
+			addDelta(bucketKey{hourUTC, g.AccountID, deviceID, ev.Model, ev.Quality}, vals)
+			continue
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return emptyBatchResponse(keyVer), err
+		}
+		if err := s.handleDuplicate(tx, tenantID, deviceID, eid[:], g.AccountID, ev, addDelta, flush); err != nil {
+			return emptyBatchResponse(keyVer), err
+		}
+		resp.Duplicate = append(resp.Duplicate, ev.EID)
+	}
+
+	if err := flush(); err != nil {
+		return emptyBatchResponse(keyVer), err
+	}
+	// Only a batch that actually synced something (accepted or already
+	// known events) advances last_sync_at; an all-rejected batch does not.
+	// The upsert also records the sync when the first batch arrives before
+	// the device's first status report.
+	if len(resp.Accepted)+len(resp.Duplicate) > 0 {
+		nowSec := nowMs / 1000
+		if _, err := tx.Exec(`INSERT INTO usage_device_status(device_id, tenant_id, collection_state, last_sync_at, updated_at)
+			VALUES(?, ?, ?, ?, ?)
+			ON CONFLICT(device_id) DO UPDATE SET last_sync_at = excluded.last_sync_at, updated_at = excluded.updated_at`,
+			deviceID, tenantID, usage.StateActive, nowSec, nowSec); err != nil {
+			return emptyBatchResponse(keyVer), err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return emptyBatchResponse(keyVer), err
+	}
+	return resp, nil
+}
+
+// withinGrant enforces starts_at <= ts <= max(closed_at, ends_at) + 120s.
+func withinGrant(g GrantAuth, loggedMs int64) bool {
+	if loggedMs < g.StartsAt*1000 {
+		return false
+	}
+	var upperSec int64
+	switch {
+	case g.ClosedAt > 0 && g.EndsAt > 0:
+		upperSec = max(g.ClosedAt, g.EndsAt)
+	case g.ClosedAt > 0:
+		upperSec = g.ClosedAt
+	case g.EndsAt > 0:
+		upperSec = g.EndsAt
+	}
+	return upperSec <= 0 || loggedMs <= upperSec*1000+grantGraceMs
+}
+
+type existingEvent struct {
+	deviceID  string
+	hourUTC   int64
+	accountID string
+	model     string
+	quality   int
+	vals      tokenSums
+}
+
+func (s *Store) handleDuplicate(tx *sql.Tx, tenantID, deviceID string, eid []byte, accountID string, ev usage.WireUsageEvent,
+	addDelta func(bucketKey, tokenSums), flush func() error) error {
+	var ex existingEvent
+	var deviceConflict int
+	err := tx.QueryRow(`SELECT device_id, hour_utc, account_id, model, quality, inp, cached, cache_write, outp, reasoning, device_conflict
+		FROM usage_event WHERE tenant_id = ? AND eid = ?`, tenantID, eid).Scan(
+		&ex.deviceID, &ex.hourUTC, &ex.accountID, &ex.model, &ex.quality,
+		&ex.vals.inp, &ex.vals.cached, &ex.vals.cacheWrite, &ex.vals.outp, &ex.vals.reasoning, &deviceConflict)
+	if err != nil {
+		return err
+	}
+	t := ev.Tokens
+	payloadMatch := ex.accountID == accountID && ex.model == ev.Model &&
+		ex.vals.inp == t.Input && ex.vals.cached == t.CachedInput && ex.vals.cacheWrite == t.CacheWriteInput &&
+		ex.vals.outp == t.Output && ex.vals.reasoning == t.ReasoningOutput
+
+	if ex.deviceID == deviceID {
+		if !payloadMatch {
+			_, err = tx.Exec("UPDATE usage_event SET payload_conflict = 1 WHERE tenant_id = ? AND eid = ?", tenantID, eid)
+		}
+		return err
+	}
+	if !payloadMatch {
+		_, err = tx.Exec("UPDATE usage_event SET payload_conflict = 1, xdev_dup_count = xdev_dup_count + 1 WHERE tenant_id = ? AND eid = ?", tenantID, eid)
+		return err
+	}
+	// Same payload from another device (e.g. a synced ~/.codex): migrate the
+	// original device's bucket to _conflict exactly once (monotonic update).
+	var orig existingEvent
+	err = tx.QueryRow(`UPDATE usage_event SET device_conflict = 1, xdev_dup_count = xdev_dup_count + 1
+		WHERE tenant_id = ? AND eid = ? AND device_id <> ? AND device_conflict = 0
+		RETURNING device_id, hour_utc, account_id, model, quality, inp, cached, cache_write, outp, reasoning`,
+		tenantID, eid, deviceID).Scan(&orig.deviceID, &orig.hourUTC, &orig.accountID, &orig.model, &orig.quality,
+		&orig.vals.inp, &orig.vals.cached, &orig.vals.cacheWrite, &orig.vals.outp, &orig.vals.reasoning)
+	switch {
+	case err == nil:
+		orig.vals.n = 1
+		// The original may have been accepted earlier in this same batch:
+		// make pending credits visible before debiting its bucket.
+		if err := flush(); err != nil {
+			return err
+		}
+		src := bucketKey{orig.hourUTC, orig.accountID, orig.deviceID, orig.model, orig.quality}
+		debited, err := debitBucket(tx, tenantID, src, orig.vals)
+		if err != nil {
+			return err
+		}
+		if debited {
+			addDelta(bucketKey{orig.hourUTC, orig.accountID, usage.ConflictDeviceID, orig.model, orig.quality}, orig.vals)
+		}
+		return nil
+	case errors.Is(err, sql.ErrNoRows):
+		_, err = tx.Exec("UPDATE usage_event SET xdev_dup_count = xdev_dup_count + 1 WHERE tenant_id = ? AND eid = ?", tenantID, eid)
+		return err
+	default:
+		return err
+	}
+}
+
+// debitBucket subtracts one event's tokens from bucket k only when the bucket
+// still holds at least that much, and reports whether the debit happened. A
+// missing or too-small bucket (e.g. already erased) is left untouched so the
+// paired _conflict credit is skipped and totals never drift or go negative.
+func debitBucket(tx *sql.Tx, tenantID string, k bucketKey, v tokenSums) (bool, error) {
+	where := " WHERE tenant_id = ? AND hour_utc = ? AND account_id = ? AND device_id = ? AND model = ? AND quality = ?"
+	res, err := tx.Exec(`UPDATE usage_hourly SET event_count = event_count - ?, inp = inp - ?, cached = cached - ?,
+		cache_write = cache_write - ?, outp = outp - ?, reasoning = reasoning - ?`+where+`
+		AND event_count >= ? AND inp >= ? AND cached >= ? AND cache_write >= ? AND outp >= ? AND reasoning >= ?`,
+		v.n, v.inp, v.cached, v.cacheWrite, v.outp, v.reasoning,
+		tenantID, k.hourUTC, k.accountID, k.deviceID, k.model, k.quality,
+		v.n, v.inp, v.cached, v.cacheWrite, v.outp, v.reasoning)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n != 1 {
+		return false, err
+	}
+	if _, err := tx.Exec("DELETE FROM usage_hourly"+where+" AND event_count <= 0",
+		tenantID, k.hourUTC, k.accountID, k.deviceID, k.model, k.quality); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// flushBuckets applies accumulated (non-negative) credits to usage_hourly.
+func flushBuckets(tx *sql.Tx, tenantID string, delta map[bucketKey]*tokenSums) error {
+	for k, d := range delta {
+		if d.zero() {
+			continue
+		}
+		if d.n > 0 {
+			if _, err := tx.Exec(`INSERT INTO usage_hourly(tenant_id, hour_utc, account_id, device_id, model, quality,
+				event_count, inp, cached, cache_write, outp, reasoning) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+				ON CONFLICT(tenant_id, hour_utc, account_id, device_id, model, quality) DO UPDATE SET
+				event_count = event_count + excluded.event_count, inp = inp + excluded.inp, cached = cached + excluded.cached,
+				cache_write = cache_write + excluded.cache_write, outp = outp + excluded.outp, reasoning = reasoning + excluded.reasoning`,
+				tenantID, k.hourUTC, k.accountID, k.deviceID, k.model, k.quality,
+				d.n, d.inp, d.cached, d.cacheWrite, d.outp, d.reasoning); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// UpsertDeviceStatus records the coarse collection health of a device. When
+// synced is true last_sync_at is set to now; otherwise it is preserved.
+func (s *Store) UpsertDeviceStatus(tenantID, deviceID string, req usage.UsageStatusRequest, synced bool) error {
+	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(deviceID) == "" {
+		return errors.New("usagestore: tenant and device are required")
+	}
+	if deviceID == usage.ConflictDeviceID {
+		return errors.New("usagestore: reserved device id")
+	}
+	if err := req.Validate(); err != nil {
+		return err
+	}
+	nowSec := s.Now().Unix()
+	var syncAt int64
+	if synced {
+		syncAt = nowSec
+	}
+	_, err := s.db.Exec(`INSERT INTO usage_device_status(device_id, tenant_id, collection_state, collector_version, last_sync_at,
+		covered_seconds_24h, gap_not_managed_min, gap_agent_down_min, oversize_lines, unknown_format, dropped_outbox, updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(device_id) DO UPDATE SET tenant_id = excluded.tenant_id, collection_state = excluded.collection_state,
+		collector_version = excluded.collector_version,
+		last_sync_at = CASE WHEN excluded.last_sync_at > 0 THEN excluded.last_sync_at ELSE usage_device_status.last_sync_at END,
+		covered_seconds_24h = excluded.covered_seconds_24h, gap_not_managed_min = excluded.gap_not_managed_min,
+		gap_agent_down_min = excluded.gap_agent_down_min, oversize_lines = excluded.oversize_lines,
+		unknown_format = excluded.unknown_format, dropped_outbox = excluded.dropped_outbox, updated_at = excluded.updated_at`,
+		deviceID, tenantID, req.State, req.CollectorVersion, syncAt,
+		req.CoveredSeconds24h, req.GapNotManagedMin, req.GapAgentDownMin, req.OversizeLines, req.UnknownFormat, req.DroppedOutbox, nowSec)
+	return err
+}
+
+// TouchDeviceSync updates last_sync_at for an existing device status row.
+func (s *Store) TouchDeviceSync(tenantID, deviceID string) error {
+	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(deviceID) == "" {
+		return errors.New("usagestore: tenant and device are required")
+	}
+	nowSec := s.Now().Unix()
+	_, err := s.db.Exec("UPDATE usage_device_status SET last_sync_at = ?, updated_at = ? WHERE device_id = ? AND tenant_id = ?",
+		nowSec, nowSec, deviceID, tenantID)
+	return err
+}

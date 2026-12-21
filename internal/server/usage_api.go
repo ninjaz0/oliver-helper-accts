@@ -1,0 +1,574 @@
+package server
+
+import (
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+	"github.com/ninjaz0/oliver-helper-accts/internal/usage"
+	"github.com/ninjaz0/oliver-helper-accts/internal/usagestore"
+)
+
+// Usage views are on-demand endpoints, deliberately separate from the
+// /api/state snapshot poll. Platform sessions read through the Platform*
+// queries (optionally narrowed by ?tenantId=); tenant sessions always read
+// through Tenant*(a.tenantID, …) and any client-supplied tenantId is ignored.
+
+const (
+	defaultUsageTimezone   = "Asia/Shanghai"
+	defaultUsageRange      = 30 * 24 * time.Hour
+	defaultQuotaRange      = 7 * 24 * time.Hour
+	maxUsageFilterValueLen = 128
+)
+
+func (s *Server) registerUsageRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/usage/summary", s.requireAuth(false, s.handleUsageSummary))
+	mux.HandleFunc("GET /api/usage/series", s.requireAuth(false, s.handleUsageSeries))
+	mux.HandleFunc("GET /api/usage/breakdown", s.requireAuth(false, s.handleUsageBreakdown))
+	mux.HandleFunc("GET /api/usage/devices", s.requireAuth(false, s.handleUsageDevices))
+	mux.HandleFunc("GET /api/admin/accounts/{id}/quota-history", s.requireAuth(true, s.handleAdminAccountQuotaHistory))
+	mux.HandleFunc("POST /api/admin/tenants/{id}/usage/erase", s.requireAuth(true, s.handleAdminTenantUsageErase))
+}
+
+func (s *Server) usageNow() time.Time {
+	if s.usageStore != nil {
+		return s.usageStore.Now()
+	}
+	return s.store.Now()
+}
+
+func (s *Server) usageDefaultTimezone() string {
+	if s.usageStore != nil && s.usageStore.PlatformTimezone() != "" {
+		return s.usageStore.PlatformTimezone()
+	}
+	return defaultUsageTimezone
+}
+
+func invalidUsageFilter(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", usagestore.ErrInvalidFilter, fmt.Sprintf(format, args...))
+}
+
+// parseUsageTime accepts RFC 3339 (with or without fractional seconds) or a
+// unix-milliseconds integer. Empty returns 0.
+func parseUsageTime(name, raw string) (int64, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	if ms, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		if ms <= 0 {
+			return 0, invalidUsageFilter("%s 必须为正的毫秒时间戳", name)
+		}
+		return ms, nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil || t.UnixMilli() <= 0 {
+		return 0, invalidUsageFilter("%s 时间格式无效", name)
+	}
+	return t.UnixMilli(), nil
+}
+
+// parseUsageRange returns [from, to) in unix ms, defaulting to the last span.
+func (s *Server) parseUsageRange(r *http.Request, span time.Duration) (int64, int64, error) {
+	q := r.URL.Query()
+	from, err := parseUsageTime("from", q.Get("from"))
+	if err != nil {
+		return 0, 0, err
+	}
+	to, err := parseUsageTime("to", q.Get("to"))
+	if err != nil {
+		return 0, 0, err
+	}
+	if to == 0 {
+		to = s.usageNow().UnixMilli()
+	}
+	if from == 0 {
+		from = to - span.Milliseconds()
+	}
+	if from <= 0 || to <= from {
+		return 0, 0, invalidUsageFilter("时间范围无效")
+	}
+	return from, to, nil
+}
+
+func usageFilterValue(name, raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if len(v) > maxUsageFilterValueLen {
+		return "", invalidUsageFilter("%s 过长", name)
+	}
+	return v, nil
+}
+
+// parseUsageFilter builds the query filter. The tenant filter is honoured for
+// platform sessions only; tenant sessions are scoped by the handler.
+func (s *Server) parseUsageFilter(r *http.Request, a authCtx) (usagestore.QueryFilter, error) {
+	q := r.URL.Query()
+	var f usagestore.QueryFilter
+	var err error
+	if f.FromMs, f.ToMs, err = s.parseUsageRange(r, defaultUsageRange); err != nil {
+		return f, err
+	}
+	f.Timezone = strings.TrimSpace(q.Get("tz"))
+	if f.Timezone == "" {
+		f.Timezone = s.usageDefaultTimezone()
+	}
+	if len(f.Timezone) > 64 || strings.EqualFold(f.Timezone, "Local") {
+		return f, invalidUsageFilter("时区无效")
+	}
+	if _, err := time.LoadLocation(f.Timezone); err != nil {
+		return f, invalidUsageFilter("时区无效")
+	}
+	switch g := strings.TrimSpace(q.Get("granularity")); g {
+	case "":
+		f.Granularity = usagestore.GranularityDay
+	case usagestore.GranularityDay, usagestore.GranularityHour:
+		f.Granularity = g
+	default:
+		return f, invalidUsageFilter("粒度仅支持 hour 或 day")
+	}
+	switch strings.ToLower(strings.TrimSpace(q.Get("includeEstimated"))) {
+	case "1", "true":
+		f.IncludeEstimated = true
+	}
+	for _, p := range []struct {
+		name string
+		dst  *string
+	}{{"accountId", &f.AccountID}, {"deviceId", &f.DeviceID}, {"model", &f.Model}, {"by", &f.By}} {
+		if *p.dst, err = usageFilterValue(p.name, q.Get(p.name)); err != nil {
+			return f, err
+		}
+	}
+	if a.role == "platform" {
+		if f.TenantID, err = usageFilterValue("tenantId", q.Get("tenantId")); err != nil {
+			return f, err
+		}
+	}
+	return f, nil
+}
+
+func writeUsageErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, usagestore.ErrInvalidFilter):
+		msg := strings.TrimPrefix(err.Error(), usagestore.ErrInvalidFilter.Error()+": ")
+		writeErr(w, http.StatusBadRequest, msg)
+	case errors.Is(err, usagestore.ErrTenantRequired):
+		writeErr(w, http.StatusForbidden, "无权访问该用量数据")
+	default:
+		if rw, ok := w.(*responseStatus); ok {
+			rw.msg = "usage query: " + err.Error()
+		}
+		log.Printf("usage query failed: %s", oauth.SanitizeError(err))
+		writeErr(w, http.StatusInternalServerError, "服务端内部错误")
+	}
+}
+
+func formatUsageMs(ms int64) string {
+	if ms <= 0 {
+		return ""
+	}
+	return time.UnixMilli(ms).UTC().Format(time.RFC3339Nano)
+}
+
+func formatUsageSec(sec int64) string {
+	if sec <= 0 {
+		return ""
+	}
+	return time.Unix(sec, 0).UTC().Format(time.RFC3339)
+}
+
+func formatUsageSecPtr(sec *int64) string {
+	if sec == nil {
+		return ""
+	}
+	return formatUsageSec(*sec)
+}
+
+func shortUsageKey(key string) string {
+	if len(key) > 8 {
+		return key[:8]
+	}
+	return key
+}
+
+type usageSummaryResponse struct {
+	Enabled          bool                   `json:"enabled"`
+	From             string                 `json:"from"`
+	To               string                 `json:"to"`
+	Timezone         string                 `json:"timezone"`
+	Formal           usagestore.UsageTotals `json:"formal"`
+	Estimated        usagestore.UsageTotals `json:"estimated"`
+	ActiveDevices    int                    `json:"activeDevices"`
+	ConflictEvents   int64                  `json:"conflictEvents"`
+	PayloadConflicts int64                  `json:"payloadConflicts"`
+	DeviceStates     map[string]int         `json:"deviceStates"`
+}
+
+func (s *Server) handleUsageSummary(w http.ResponseWriter, r *http.Request, a authCtx) {
+	f, err := s.parseUsageFilter(r, a)
+	if err != nil {
+		writeUsageErr(w, err)
+		return
+	}
+	out := usageSummaryResponse{
+		Enabled:      s.usageStore != nil && s.usageEnabled(),
+		From:         formatUsageMs(f.FromMs),
+		To:           formatUsageMs(f.ToMs),
+		Timezone:     f.Timezone,
+		DeviceStates: map[string]int{},
+	}
+	if s.usageStore == nil {
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+	var res usagestore.SummaryResult
+	if a.role == "platform" {
+		res, err = s.usageStore.PlatformSummary(f)
+	} else {
+		res, err = s.usageStore.TenantSummary(a.tenantID, f)
+	}
+	if err != nil {
+		writeUsageErr(w, err)
+		return
+	}
+	out.From, out.To, out.Timezone = formatUsageMs(res.FromMs), formatUsageMs(res.ToMs), res.Timezone
+	out.Formal, out.Estimated = res.Formal, res.Estimated
+	out.ActiveDevices, out.ConflictEvents = res.ActiveDevices, res.ConflictEvents
+	if a.role == "platform" {
+		// Payload conflicts are a platform-internal anomaly signal.
+		out.PayloadConflicts = res.PayloadConflicts
+	}
+	if res.DeviceStates != nil {
+		out.DeviceStates = res.DeviceStates
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleUsageSeries(w http.ResponseWriter, r *http.Request, a authCtx) {
+	f, err := s.parseUsageFilter(r, a)
+	if err != nil {
+		writeUsageErr(w, err)
+		return
+	}
+	points := []usagestore.SeriesPoint{}
+	if s.usageStore != nil {
+		var got []usagestore.SeriesPoint
+		if a.role == "platform" {
+			got, err = s.usageStore.PlatformSeries(f)
+		} else {
+			got, err = s.usageStore.TenantSeries(a.tenantID, f)
+		}
+		if err != nil {
+			writeUsageErr(w, err)
+			return
+		}
+		if got != nil {
+			points = got
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"timezone": f.Timezone, "granularity": f.Granularity, "points": points})
+}
+
+type usageBreakdownRow struct {
+	Key       string                 `json:"key"`
+	Label     string                 `json:"label"`
+	SubLabel  string                 `json:"subLabel"`
+	Deleted   bool                   `json:"deleted"`
+	Conflict  bool                   `json:"conflict"`
+	Formal    usagestore.UsageTotals `json:"formal"`
+	Estimated usagestore.UsageTotals `json:"estimated"`
+}
+
+func (s *Server) handleUsageBreakdown(w http.ResponseWriter, r *http.Request, a authCtx) {
+	f, err := s.parseUsageFilter(r, a)
+	if err != nil {
+		writeUsageErr(w, err)
+		return
+	}
+	if f.By == "" {
+		f.By = usagestore.ByModel
+	}
+	switch f.By {
+	case usagestore.ByTenant:
+		if a.role != "platform" {
+			writeErr(w, http.StatusForbidden, "仅平台管理员可按租户查看用量")
+			return
+		}
+	case usagestore.ByAccount, usagestore.ByDevice, usagestore.ByModel:
+	default:
+		writeErr(w, http.StatusBadRequest, "by 仅支持 tenant、account、device 或 model")
+		return
+	}
+	rows := []usageBreakdownRow{}
+	if s.usageStore == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"by": f.By, "rows": rows})
+		return
+	}
+	var raw []usagestore.BreakdownRow
+	if a.role == "platform" {
+		raw, err = s.usageStore.PlatformBreakdown(f)
+	} else {
+		raw, err = s.usageStore.TenantBreakdown(a.tenantID, f)
+	}
+	if err != nil {
+		writeUsageErr(w, err)
+		return
+	}
+	keys := make([]string, 0, len(raw))
+	for _, row := range raw {
+		if row.Key != usage.ConflictDeviceID {
+			keys = append(keys, row.Key)
+		}
+	}
+	// Live names come from accts.db at query time; each lookup is independent,
+	// so rows of deleted tenants/accounts/devices are kept and labelled.
+	var names store.UsageDisplayNames
+	switch f.By {
+	case usagestore.ByTenant:
+		names, err = s.store.LookupUsageDisplayNames(keys, nil, nil)
+	case usagestore.ByAccount:
+		names, err = s.store.LookupUsageDisplayNames(nil, keys, nil)
+	case usagestore.ByDevice:
+		names, err = s.store.LookupUsageDisplayNames(nil, nil, keys)
+	}
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	for _, row := range raw {
+		out := usageBreakdownRow{Key: row.Key, Formal: row.Formal, Estimated: row.Estimated}
+		short := shortUsageKey(row.Key)
+		switch f.By {
+		case usagestore.ByTenant:
+			if name, ok := names.Tenants[row.Key]; ok {
+				out.Label = name
+			} else {
+				out.Label, out.Deleted = "已删除租户 ("+short+")", true
+			}
+		case usagestore.ByAccount:
+			acc, ok := names.Accounts[row.Key]
+			switch {
+			case ok && !acc.Deleted && a.role == "platform":
+				out.Label, out.SubLabel = acc.Label, acc.PlanType
+			case ok && !acc.Deleted:
+				// Tenants never see the platform's internal account label.
+				out.Label, out.SubLabel = acc.TenantName, acc.PlanType
+			case a.role == "platform":
+				out.Label, out.Deleted = "已删除账号 ("+short+")", true
+			default:
+				out.Label, out.Deleted = "已删除账号", true
+			}
+		case usagestore.ByDevice:
+			if row.Key == usage.ConflictDeviceID {
+				out.Label, out.Conflict = "跨设备冲突（重复同步）", true
+			} else if name, ok := names.Devices[row.Key]; ok {
+				out.Label = name
+			} else {
+				out.Label, out.Deleted = "已删除设备 ("+short+")", true
+			}
+		case usagestore.ByModel:
+			if row.Key == "unknown" {
+				out.Label = "未知模型"
+			} else {
+				out.Label = row.Key
+			}
+		}
+		rows = append(rows, out)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"by": f.By, "rows": rows})
+}
+
+type usageDeviceRow struct {
+	DeviceID          string `json:"deviceId"`
+	DeviceName        string `json:"deviceName"`
+	TenantID          string `json:"tenantId"`
+	TenantName        string `json:"tenantName"`
+	Deleted           bool   `json:"deleted"`
+	CollectionState   string `json:"collectionState"`
+	CollectorVersion  string `json:"collectorVersion"`
+	LastSyncAt        string `json:"lastSyncAt"`
+	CoveredSeconds24h int64  `json:"coveredSeconds24h"`
+	GapNotManagedMin  int64  `json:"gapNotManagedMin"`
+	GapAgentDownMin   int64  `json:"gapAgentDownMin"`
+	OversizeLines     int64  `json:"oversizeLines"`
+	UnknownFormat     int64  `json:"unknownFormat"`
+	DroppedOutbox     int64  `json:"droppedOutbox"`
+	UpdatedAt         string `json:"updatedAt"`
+}
+
+func (s *Server) handleUsageDevices(w http.ResponseWriter, r *http.Request, a authCtx) {
+	devices := []usageDeviceRow{}
+	if s.usageStore == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"devices": devices})
+		return
+	}
+	var raw []usagestore.DeviceStatusRow
+	var err error
+	if a.role == "platform" {
+		tenantID, ferr := usageFilterValue("tenantId", r.URL.Query().Get("tenantId"))
+		if ferr != nil {
+			writeUsageErr(w, ferr)
+			return
+		}
+		raw, err = s.usageStore.PlatformDeviceStatuses(tenantID)
+	} else {
+		raw, err = s.usageStore.TenantDeviceStatuses(a.tenantID)
+	}
+	if err != nil {
+		writeUsageErr(w, err)
+		return
+	}
+	tenantIDs := make([]string, 0, len(raw))
+	deviceIDs := make([]string, 0, len(raw))
+	for _, row := range raw {
+		tenantIDs = append(tenantIDs, row.TenantID)
+		deviceIDs = append(deviceIDs, row.DeviceID)
+	}
+	names, err := s.store.LookupUsageDisplayNames(tenantIDs, nil, deviceIDs)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	for _, row := range raw {
+		d := usageDeviceRow{
+			DeviceID: row.DeviceID, TenantID: row.TenantID,
+			CollectionState: row.CollectionState, CollectorVersion: row.CollectorVersion,
+			LastSyncAt: formatUsageSec(row.LastSyncAt), UpdatedAt: formatUsageSec(row.UpdatedAt),
+			CoveredSeconds24h: row.CoveredSeconds24h, GapNotManagedMin: row.GapNotManagedMin, GapAgentDownMin: row.GapAgentDownMin,
+			OversizeLines: row.OversizeLines, UnknownFormat: row.UnknownFormat, DroppedOutbox: row.DroppedOutbox,
+		}
+		if name, ok := names.Devices[row.DeviceID]; ok {
+			d.DeviceName = name
+		} else {
+			d.DeviceName, d.Deleted = "已删除设备 ("+shortUsageKey(row.DeviceID)+")", true
+		}
+		if name, ok := names.Tenants[row.TenantID]; ok {
+			d.TenantName = name
+		} else {
+			d.TenantName = "已删除租户 (" + shortUsageKey(row.TenantID) + ")"
+		}
+		devices = append(devices, d)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"devices": devices})
+}
+
+type quotaHistoryPoint struct {
+	HourUTC                string   `json:"hourUtc"`
+	SampledAt              string   `json:"sampledAt"`
+	PrimaryPercent         *float64 `json:"primaryPercent"`
+	PrimaryWindowSeconds   *int64   `json:"primaryWindowSeconds"`
+	PrimaryResetAt         string   `json:"primaryResetAt"`
+	SecondaryPercent       *float64 `json:"secondaryPercent"`
+	SecondaryWindowSeconds *int64   `json:"secondaryWindowSeconds"`
+	SecondaryResetAt       string   `json:"secondaryResetAt"`
+}
+
+func (s *Server) handleAdminAccountQuotaHistory(w http.ResponseWriter, r *http.Request, _ authCtx) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" || len(id) > maxUsageFilterValueLen {
+		writeErr(w, http.StatusBadRequest, "账号 ID 无效")
+		return
+	}
+	fromMs, toMs, err := s.parseUsageRange(r, defaultQuotaRange)
+	if err != nil {
+		writeUsageErr(w, err)
+		return
+	}
+	points := []quotaHistoryPoint{}
+	if s.usageStore != nil {
+		// Include the hour bucket that contains `from`.
+		fromSec := (fromMs / 1000) / 3600 * 3600
+		raw, err := s.usageStore.AccountQuotaHistory(id, fromSec, (toMs+999)/1000)
+		if err != nil {
+			writeUsageErr(w, err)
+			return
+		}
+		for _, p := range raw {
+			points = append(points, quotaHistoryPoint{
+				HourUTC:                formatUsageSec(p.HourUTC),
+				SampledAt:              formatUsageSec(p.SampledAt),
+				PrimaryPercent:         p.PrimaryPercent,
+				PrimaryWindowSeconds:   p.PrimaryWindowSeconds,
+				PrimaryResetAt:         formatUsageSecPtr(p.PrimaryResetAt),
+				SecondaryPercent:       p.SecondaryPercent,
+				SecondaryWindowSeconds: p.SecondaryWindowSeconds,
+				SecondaryResetAt:       formatUsageSecPtr(p.SecondaryResetAt),
+			})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"accountId": id, "points": points})
+}
+
+// validUsageTenantID accepts the tenant id shape used by accts.db
+// ("ten_<hex>") and similar safe identifiers.
+func validUsageTenantID(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for _, c := range id {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// handleAdminTenantUsageErase records an erasure tombstone and returns at
+// once; the deletion runs in the usage store's background loop. Retries while
+// it is pending keep the original cutoff.
+func (s *Server) handleAdminTenantUsageErase(w http.ResponseWriter, r *http.Request, a authCtx) {
+	id := r.PathValue("id")
+	if !validUsageTenantID(id) {
+		writeErr(w, http.StatusBadRequest, "租户 ID 无效")
+		return
+	}
+	if s.usageStore == nil {
+		writeErr(w, http.StatusServiceUnavailable, "用量存储未启用")
+		return
+	}
+	exists, err := s.store.TenantExists(id)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if !exists {
+		// Deleted tenants may still have usage history to erase.
+		hasData, err := s.usageStore.HasTenantData(id)
+		if err != nil {
+			writeUsageErr(w, err)
+			return
+		}
+		if !hasData {
+			writeErr(w, http.StatusNotFound, "租户不存在")
+			return
+		}
+	}
+	req, err := s.usageStore.RequestTenantErasure(id)
+	if err != nil {
+		if errors.Is(err, usagestore.ErrTenantRequired) {
+			writeErr(w, http.StatusBadRequest, "租户 ID 无效")
+			return
+		}
+		writeUsageErr(w, err)
+		return
+	}
+	cutoff := time.UnixMilli(req.ErasedBeforeMs).UTC().Format(time.RFC3339)
+	detail := fmt.Sprintf("cutoff=%s", cutoff)
+	if req.AlreadyPending {
+		detail += " (重复请求，沿用原截止时间)"
+	}
+	if err := s.store.RecordAudit(id, a.actor(), "擦除租户历史用量", "tenant", id, detail); err != nil {
+		// The tombstone is durable and retries keep its cutoff, so a retry
+		// after this error records the audit without widening the erasure.
+		log.Printf("usage erasure audit failed for tenant %s: %s", id, oauth.SanitizeError(err))
+		writeStoreErr(w, err)
+		return
+	}
+	log.Printf("usage erasure requested for tenant %s (cutoff %s, already pending %v)", id, cutoff, req.AlreadyPending)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tenantId": id, "status": "pending", "erasedBefore": cutoff})
+}

@@ -69,6 +69,17 @@ async function request(method, path, body, { signal, timeoutMs = 30000 } = {}) {
   }
 }
 
+// Query string from a plain object: drops empty values, booleans become 1/0.
+function query(params = {}) {
+  const q = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null || value === '') continue;
+    q.set(key, typeof value === 'boolean' ? (value ? '1' : '0') : String(value));
+  }
+  const s = q.toString();
+  return s ? `?${s}` : '';
+}
+
 export const api = {
   errorLogs: (path, method = 'GET', body) => request(method, `/api/${path}`, body),
   // Auth
@@ -117,6 +128,18 @@ export const api = {
   requestSwap: (reason = '', tenantId = '', opts) => request('POST', '/api/swap-requests', { reason, tenantId }, { timeoutMs: 90000, ...opts }),
   approveSwap: (id, targetAccountId = '', note = '', opts) => request('POST', `/api/swap-requests/${encodeURIComponent(id)}/approve`, { targetAccountId, note }, { timeoutMs: 90000, ...opts }),
   rejectSwap: (id, note = '', opts) => request('POST', `/api/swap-requests/${encodeURIComponent(id)}/reject`, { note }, opts),
+
+  // Observed token usage (on demand; never part of /api/state polling).
+  // params: { from, to, tz, granularity, includeEstimated, tenantId, accountId, deviceId, by }
+  usageSummary: (params, opts) => request('GET', `/api/usage/summary${query(params)}`, undefined, opts),
+  usageSeries: (params, opts) => request('GET', `/api/usage/series${query(params)}`, undefined, opts),
+  usageBreakdown: (params, opts) => request('GET', `/api/usage/breakdown${query(params)}`, undefined, opts),
+  usageDevices: (params, opts) => request('GET', `/api/usage/devices${query(params)}`, undefined, opts),
+  // Upstream quota percentages (platform only). Never mixed with token counts.
+  accountQuotaHistory: (accountId, params, opts) =>
+    request('GET', `/api/admin/accounts/${encodeURIComponent(accountId)}/quota-history${query(params)}`, undefined, opts),
+  eraseTenantUsage: (tenantId, opts) =>
+    request('POST', `/api/admin/tenants/${encodeURIComponent(tenantId)}/usage/erase`, {}, { timeoutMs: 90000, ...opts }),
 };
 
 // A refresh requested during a fetch (e.g. after a mutation) invalidates that

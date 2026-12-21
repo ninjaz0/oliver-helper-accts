@@ -53,6 +53,12 @@ type Coordinator struct {
 		Record(context.Context, string, string, string, map[string]string)
 		RecoverGo(string)
 	}
+	// OnQuotaSample, when set, receives every quota snapshot persisted from a
+	// successful L2 /wham/usage probe. It must never block (e.g. hand off to
+	// usagestore.EnqueueQuotaSample); panics are recovered. It is observation
+	// only: it never triggers upstream calls, refreshes or health changes.
+	OnQuotaSample func(accountID string, sampledAt int64, q store.QuotaSnapshot)
+
 	store *store.Store
 	oauth *oauth.Client
 	hub   *hub.Hub

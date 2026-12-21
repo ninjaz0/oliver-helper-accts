@@ -250,3 +250,150 @@ func TestTokenBundleRedactionAndKeyDecoding(t *testing.T) {
 		}
 	}
 }
+
+func TestUsageDedupKeyDerivation(t *testing.T) {
+	key := bytes.Repeat([]byte{7}, 32)
+	v, err := New(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	same, err := New(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := New(bytes.Repeat([]byte{8}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const inst = "0123456789abcdef0123456789abcdef"
+	mustKey := func(v *Vault, inst, tenant string, ver int) []byte {
+		t.Helper()
+		k, err := v.DeriveUsageDedupKey(inst, tenant, ver)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(k) != 32 {
+			t.Fatalf("expected 32-byte key, got %d", len(k))
+		}
+		return k
+	}
+	mustCheck := func(v *Vault, inst string, ver int) []byte {
+		t.Helper()
+		c, err := v.UsageDedupKeyCheck(inst, ver)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(c) != 32 {
+			t.Fatalf("expected 32-byte check, got %d", len(c))
+		}
+		return c
+	}
+
+	base := mustKey(v, inst, "ten_a", 1)
+	// Deterministic across calls and across Vault instances with the same key;
+	// independent of later mutation of the caller's key buffer and of returned slices.
+	key[0] ^= 0xff
+	if again := mustKey(v, inst, "ten_a", 1); !bytes.Equal(base, again) {
+		t.Fatal("derivation must be deterministic and independent of the caller's key buffer")
+	}
+	if !bytes.Equal(base, mustKey(same, inst, "ten_a", 1)) {
+		t.Fatal("same master key must reproduce the same dedup key")
+	}
+	base[0] ^= 0xff
+	if bytes.Equal(base, mustKey(v, inst, "ten_a", 1)) {
+		t.Fatal("mutating a returned key must not affect later derivations")
+	}
+	base[0] ^= 0xff
+
+	seen := map[string]string{hex.EncodeToString(base): "base"}
+	distinct := func(name string, b []byte) {
+		t.Helper()
+		h := hex.EncodeToString(b)
+		if prev, ok := seen[h]; ok {
+			t.Fatalf("%s collides with %s", name, prev)
+		}
+		seen[h] = name
+	}
+	distinct("tenant", mustKey(v, inst, "ten_b", 1))
+	distinct("version", mustKey(v, inst, "ten_a", 2))
+	distinct("installation", mustKey(v, "fedcba9876543210fedcba9876543210", "ten_a", 1))
+	distinct("master key", mustKey(other, inst, "ten_a", 1))
+	// Boundary shifting between installation and tenant must not collide.
+	distinct("shifted", mustKey(v, inst+"t", "en_a", 1))
+
+	check := mustCheck(v, inst, 1)
+	if !bytes.Equal(check, mustCheck(same, inst, 1)) {
+		t.Fatal("key check must be deterministic")
+	}
+	distinct("check", check)
+	distinct("check version", mustCheck(v, inst, 2))
+	distinct("check installation", mustCheck(v, "fedcba9876543210fedcba9876543210", 1))
+	distinct("check master key", mustCheck(other, inst, 1))
+
+	// Domain separation from the fingerprint HMAC path.
+	for _, fp := range []string{
+		v.Fingerprint("rt", "secret"),
+		v.Fingerprint("accts/usage-dedup/v1", inst+"|ten_a"),
+		v.Fingerprint("accts/usage-dedup/check", inst+"|v1"),
+	} {
+		distinct("fingerprint "+fp[:8], mustHex(t, fp))
+	}
+}
+
+func TestUsageDedupKeyRejectsInvalidInput(t *testing.T) {
+	v, err := New(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		inst, tenant string
+		ver          int
+	}{
+		{"", "ten_a", 1},
+		{"inst", "", 1},
+		{"inst", "ten_a", 0},
+		{"inst", "ten_a", -1},
+		{"in|st", "ten_a", 1},
+	} {
+		if k, err := v.DeriveUsageDedupKey(tc.inst, tc.tenant, tc.ver); err == nil || k != nil {
+			t.Fatalf("DeriveUsageDedupKey(%q,%q,%d) must fail", tc.inst, tc.tenant, tc.ver)
+		}
+	}
+	for _, tc := range []struct {
+		inst string
+		ver  int
+	}{{"", 1}, {"inst", 0}, {"inst", -3}, {"in|st", 1}} {
+		if c, err := v.UsageDedupKeyCheck(tc.inst, tc.ver); err == nil || c != nil {
+			t.Fatalf("UsageDedupKeyCheck(%q,%d) must fail", tc.inst, tc.ver)
+		}
+	}
+}
+
+func TestVaultFormattingDoesNotLeakUsageKeys(t *testing.T) {
+	key := bytes.Repeat([]byte{0x5c}, 32)
+	v, err := New(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dedup, err := v.DeriveUsageDedupKey("inst", "ten_a", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	formatted := fmt.Sprintf("%v %+v %#v", v, v, *v)
+	for _, secret := range [][]byte{key, dedup} {
+		for _, enc := range []string{hex.EncodeToString(secret), string(secret), fmt.Sprint(secret)} {
+			if strings.Contains(formatted, enc) {
+				t.Fatal("vault formatting leaked key material")
+			}
+		}
+	}
+}
+
+func mustHex(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}

@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ninjaz0/oliver-helper-accts/internal/agentusage"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
@@ -84,6 +85,12 @@ type coreSubscriber struct {
 // all UI operations. It is transport-agnostic: the Unix socket server (ServeUnix) and
 // in-process desktop shells both drive it through Run, Call, Subscribe and Snapshot.
 type Core struct {
+	usage                 *agentusage.Runtime
+	usageRev              atomic.Uint64
+	usageRunID            string
+	usageEvidence         agentusage.Evidence
+	usageChangingIdentity atomic.Bool
+
 	reports    Reporter
 	reportWake chan struct{}
 	// Set before Run. LegacyV1 is an explicit compatibility opt-in, never
@@ -300,6 +307,7 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	}
 
 	c.mu.Lock()
+	c.initUsageLocked()
 	shouldStart := !c.invalidLife && c.isEnrolledLocked() && (c.LegacyV1 || c.canResume(c.cfg))
 	c.mu.Unlock()
 
@@ -322,6 +330,7 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 		}
 	}
 
+	c.usage.Start(ctx)
 	var wg sync.WaitGroup
 	wg.Go(func() { c.reportLoop(ctx) })
 	wg.Go(func() { c.deadlineLoop(ctx) })
@@ -358,6 +367,7 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	c.opMu.Unlock()
 
 	<-ctx.Done()
+	c.usage.Stop()
 
 	c.mu.Lock()
 	c.ready = false

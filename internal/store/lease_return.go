@@ -122,10 +122,10 @@ func (s *Store) saveLeaseTokens(grantID, accountID, deviceID string, generation 
 	if err != nil {
 		return 0, false, err
 	}
-	defer tx.Rollback()
+	defer s.rollbackTx(tx)
 	l, err := loadLease(tx, grantID, accountID, deviceID)
 	if err != nil {
-		return 0, false, rejectLeaseContact(tx, grantID, accountID, deviceID, reason, err)
+		return 0, false, s.rejectLeaseContact(tx, grantID, accountID, deviceID, reason, err)
 	}
 	if err := l.checkIdentity(bundle, incomingAccID, incomingUserID); err != nil {
 		return 0, false, err
@@ -155,11 +155,11 @@ func (s *Store) saveLeaseTokens(grantID, accountID, deviceID string, generation 
 				return 0, false, err
 			}
 		}
-		return l.generation, false, tx.Commit()
+		return l.generation, false, s.commitTx(tx)
 	}
 	if returning && generation == l.generation {
 		if fp == l.fingerprint && l.uploaded == generation {
-			return generation, false, tx.Commit()
+			return generation, false, s.commitTx(tx)
 		}
 		// A final on-disk rotation can precede the device watcher's increment.
 		// Give it a distinct generation so a delayed confirmation cannot match.
@@ -208,7 +208,7 @@ func (s *Store) saveLeaseTokens(grantID, accountID, deviceID string, generation 
 	if err := s.recordTokenEventTx(tx, accountID, generation, owner, kind, fmt.Sprintf("租约凭据已备份 (Gen #%d)", generation), now); err != nil {
 		return 0, false, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitTx(tx); err != nil {
 		return 0, false, err
 	}
 	return generation, true, nil
@@ -232,10 +232,10 @@ func (s *Store) finishLeaseReturn(grantID, accountID, deviceID string, generatio
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer s.rollbackTx(tx)
 	l, err := loadLease(tx, grantID, accountID, deviceID)
 	if err != nil {
-		return rejectLeaseContact(tx, grantID, accountID, deviceID, reason, err)
+		return s.rejectLeaseContact(tx, grantID, accountID, deviceID, reason, err)
 	}
 	if undeliveredOnly && (l.lastAck != 0 || l.lastPush != 0) || !undeliveredOnly && (l.uploaded <= 0 || generation != l.uploaded || l.generation != l.uploaded) {
 		return fmt.Errorf("%w: 请先上传并确认最新一代租约凭据", ErrConflict)
@@ -281,7 +281,11 @@ func (s *Store) finishLeaseReturn(grantID, accountID, deviceID string, generatio
 	if err := s.recordAuditTx(tx, l.tenantID, owner, "完成租约归还", "grant", grantID, fmt.Sprintf("%s · %s", l.label, l.deviceName), now); err != nil {
 		return err
 	}
-	return tx.Commit()
+	action := status
+	if outcome == "returned" {
+		action = GrantActivityReturned
+	}
+	return s.commitTx(tx, GrantActivityEvent{GrantID: grantID, TenantID: l.tenantID, DeviceID: deviceID, AccountID: accountID, Action: action})
 }
 
 // CompleteLeaseReturn is the legacy single-request protocol. A nil bundle
@@ -343,7 +347,7 @@ func (s *Store) LeaseReturnReceipt(id, gid string, generation int64) (ReturnRece
 
 // A device stopping just as its own lease times out must remain stopped.
 // Do not let a mismatched grant, or a replay against a newer grant, stop it.
-func rejectLeaseContact(tx *sql.Tx, gid, aid, id, reason string, cause error) error {
+func (s *Store) rejectLeaseContact(tx *sql.Tx, gid, aid, id, reason string, cause error) error {
 	if reason == "stop" && errors.Is(cause, ErrForbidden) {
 		var lost bool
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM grants WHERE id=? AND account_id=? AND device_id=? AND return_outcome='lease_lost')
@@ -356,5 +360,5 @@ func rejectLeaseContact(tx *sql.Tx, gid, aid, id, reason string, cause error) er
 			}
 		}
 	}
-	return rejectContact(tx, cause)
+	return s.rejectContact(tx, cause)
 }

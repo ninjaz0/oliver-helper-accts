@@ -541,3 +541,41 @@ func TestRequestErrorAndDecodeJWTEdgeCases(t *testing.T) {
 		}
 	}
 }
+
+func TestParseUsageWindowPresence(t *testing.T) {
+	c := NewClient()
+	defer c.CloseIdleConnections()
+	for _, tc := range []struct {
+		name                     string
+		body                     string
+		hasPrimary, hasSecondary bool
+		primary, secondary       float64
+	}{
+		{"no rate limit", `{}`, false, false, 0, 0},
+		{"null windows", `{"rate_limit":{"allowed":true,"primary_window":null,"secondary_window":null}}`, false, false, 0, 0},
+		{"missing windows", `{"rate_limit":{"allowed":true}}`, false, false, 0, 0},
+		{"explicit zero primary only", `{"rate_limit":{"allowed":true,"primary_window":{"used_percent":0,"limit_window_seconds":18000}}}`, true, false, 0, 0},
+		{"explicit zero secondary only", `{"rate_limit":{"allowed":true,"secondary_window":{"used_percent":0}}}`, false, true, 0, 0},
+		{"both windows", `{"rate_limit":{"allowed":true,"primary_window":{"used_percent":12.5},"secondary_window":{"used_percent":0}}}`, true, true, 12.5, 0},
+		{"null primary percent", `{"rate_limit":{"allowed":true,"primary_window":{"used_percent":null}}}`, false, false, 0, 0},
+		{"explicit zero primary percent", `{"rate_limit":{"allowed":true,"primary_window":{"used_percent":0}}}`, true, false, 0, 0},
+		{"missing percents", `{"rate_limit":{"allowed":true,"primary_window":{"limit_window_seconds":18000},"secondary_window":{"used_percent":null}}}`, false, false, 0, 0},
+		{"null secondary percent with primary", `{"rate_limit":{"allowed":true,"primary_window":{"used_percent":7},"secondary_window":{"used_percent":null}}}`, true, false, 7, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snap, err := c.parseUsage([]byte(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if snap.HasPrimaryWindow != tc.hasPrimary || snap.HasSecondaryWindow != tc.hasSecondary {
+				t.Fatalf("presence = (%v,%v), want (%v,%v)", snap.HasPrimaryWindow, snap.HasSecondaryWindow, tc.hasPrimary, tc.hasSecondary)
+			}
+			if snap.PrimaryUsedPercent != tc.primary || snap.SecondaryUsedPercent != tc.secondary {
+				t.Fatalf("percent = (%v,%v), want (%v,%v)", snap.PrimaryUsedPercent, snap.SecondaryUsedPercent, tc.primary, tc.secondary)
+			}
+			if !snap.Allowed {
+				t.Fatal("allowed must be preserved")
+			}
+		})
+	}
+}

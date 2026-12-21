@@ -185,6 +185,7 @@ func (c *Coordinator) probeLocked(ctx context.Context, acc store.Account, bundle
 		if err := c.store.SaveAccountQuota(acc.ID, usage.Quota); err != nil {
 			return ProbeResult{}, "", usage, err
 		}
+		c.emitQuotaSample(acc.ID, c.store.Now().Unix(), usage.Quota)
 		expected := h.ExpectedPlanType
 		if expected == "" && oauth.IsPaidPlan(acc.PlanType) {
 			expected = acc.PlanType
@@ -214,6 +215,22 @@ func (c *Coordinator) probeLocked(ctx context.Context, acc store.Account, bundle
 		res.Quota = &q
 	}
 	return res, cl.Status, usage, probeErr
+}
+
+// emitQuotaSample hands a persisted quota snapshot to the optional
+// OnQuotaSample observer. The observer is non-blocking by contract; a panic
+// in it is recovered so it can never affect probing, health or locking.
+func (c *Coordinator) emitQuotaSample(accountID string, sampledAt int64, q store.QuotaSnapshot) {
+	fn := c.OnQuotaSample
+	if fn == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("quota sample hook panic for %s: %v", accountID, r)
+		}
+	}()
+	fn(accountID, sampledAt, q)
 }
 
 // recordRefreshHealth is the L1 hook called from every server-side refresh.

@@ -60,6 +60,10 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /agent/v1/lease/return/receipt", wrap(s.handleReceipt))
 	mux.HandleFunc("POST /agent/v1/stop", wrap(s.handleStop))
 	mux.HandleFunc("POST /agent/v1/swap-request", wrap(s.handleAgentSwapRequest))
+	// Usage channel: never touches device liveness or lease state.
+	mux.HandleFunc("GET /agent/v1/usage/config", wrap(s.handleAgentUsageConfig))
+	mux.HandleFunc("POST /agent/v1/usage/batches", wrap(s.handleAgentUsageBatches))
+	mux.HandleFunc("POST /agent/v1/usage/status", wrap(s.handleAgentUsageStatus))
 }
 
 // AgentHandler serves the dedicated mTLS Agent API & bidirectional WebSocket stream.

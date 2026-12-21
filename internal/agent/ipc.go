@@ -16,6 +16,7 @@ import (
 
 	"time"
 
+	"github.com/ninjaz0/oliver-helper-accts/internal/agentusage"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
@@ -25,20 +26,22 @@ const DefaultServerURL = "https://accts.nevas.dev"
 
 // UIConfig stores non-sensitive desktop client preferences in <stateDir>/ui-config.json (0600).
 type UIConfig struct {
-	TenantID             string   `json:"tenantId,omitempty"`
-	ServerURL            string   `json:"serverUrl"`
-	CAPath               string   `json:"caPath,omitempty"`
-	DeviceName           string   `json:"deviceName,omitempty"`
-	Username             string   `json:"username,omitempty"`
-	TenantName           string   `json:"tenantName,omitempty"`
-	DeviceID             string   `json:"deviceId,omitempty"`
-	PortalURL            string   `json:"portalUrl,omitempty"`
-	CodexHomes           []string `json:"codexHomes,omitempty"`
-	InsecureLocal        bool     `json:"insecureLocal,omitempty"`
-	AutoSendCrashReports bool     `json:"autoSendCrashReports"`
-	NotifyExpiry         bool     `json:"notifyExpiry"`
-	BackgroundMode       bool     `json:"backgroundMode"`
-	Theme                string   `json:"theme,omitempty"` // "" | "system" | "light" | "dark"
+	UsageLegacyEstimation bool     `json:"usageLegacyEstimation,omitempty"`
+	UsageDedicatedHomes   []string `json:"usageDedicatedHomes,omitempty"`
+	TenantID              string   `json:"tenantId,omitempty"`
+	ServerURL             string   `json:"serverUrl"`
+	CAPath                string   `json:"caPath,omitempty"`
+	DeviceName            string   `json:"deviceName,omitempty"`
+	Username              string   `json:"username,omitempty"`
+	TenantName            string   `json:"tenantName,omitempty"`
+	DeviceID              string   `json:"deviceId,omitempty"`
+	PortalURL             string   `json:"portalUrl,omitempty"`
+	CodexHomes            []string `json:"codexHomes,omitempty"`
+	InsecureLocal         bool     `json:"insecureLocal,omitempty"`
+	AutoSendCrashReports  bool     `json:"autoSendCrashReports"`
+	NotifyExpiry          bool     `json:"notifyExpiry"`
+	BackgroundMode        bool     `json:"backgroundMode"`
+	Theme                 string   `json:"theme,omitempty"` // "" | "system" | "light" | "dark"
 }
 
 // GrantSnapshot is the whitelisted, non-sensitive grant view exposed to local UI clients.
@@ -108,33 +111,34 @@ type ActiveAccountRef struct {
 // LocalSnapshot is the complete non-sensitive state pushed to local desktop UI clients.
 // Never contains access_token, refresh_token, id_token, token hashes, device tokens, or private keys.
 type LocalSnapshot struct {
-	Lifecycle        LifecycleSnapshot       `json:"lifecycle"`
-	SchemaVersion    int                     `json:"schemaVersion"`
-	Enrolled         bool                    `json:"enrolled"`
-	AuthMode         string                  `json:"authMode"`        // "" | password | mtls
-	ConnectionState  string                  `json:"connectionState"` // unenrolled | disconnected | connecting | online | reconnecting | cert_expired | revoked
-	LastError        string                  `json:"lastError,omitempty"`
-	Config           UIConfig                `json:"config"`
-	Identity         IdentityInfo            `json:"identity"`
-	Grant            GrantSnapshot           `json:"grant"`
-	CloudGrants      []store.DeviceGrantView `json:"cloudGrants"`
-	CloudListHint    string                  `json:"cloudListHint,omitempty"`
-	PersonalAccounts []PersonalSlotMeta      `json:"personalAccounts"`
-	ActiveAccount    ActiveAccountRef        `json:"activeAccount"`
-	HasPendingUpload bool                    `json:"hasPendingUpload"`
-	OfflineWiped     bool                    `json:"offlineWiped"`
-	PersonalSwitch   bool                    `json:"personalSwitch"`
-	HasStash         bool                    `json:"hasStash"`
-	ReturnStage      string                  `json:"returnStage,omitempty"` // "" | uploading | wiping | confirming | done | failed
-	Homes            []HomeStatus            `json:"homes"`
-	AppInfo          store.AppInfo           `json:"appInfo"`
-	DesktopRunning   bool                    `json:"desktopRunning"`
-	DesktopHint      bool                    `json:"desktopHint"`
-	Logs             []LocalLogEntry         `json:"logs"`
-	TenantAccessMode string                  `json:"tenantAccessMode"` // single | pool_free | pool_managed
-	CanRequestSwap   bool                    `json:"canRequestSwap"`
-	PendingSwap      bool                    `json:"pendingSwap"`
-	View             SnapshotView            `json:"view"`
+	Usage            *agentusage.StatusSnapshot `json:"usage,omitempty"`
+	Lifecycle        LifecycleSnapshot          `json:"lifecycle"`
+	SchemaVersion    int                        `json:"schemaVersion"`
+	Enrolled         bool                       `json:"enrolled"`
+	AuthMode         string                     `json:"authMode"`        // "" | password | mtls
+	ConnectionState  string                     `json:"connectionState"` // unenrolled | disconnected | connecting | online | reconnecting | cert_expired | revoked
+	LastError        string                     `json:"lastError,omitempty"`
+	Config           UIConfig                   `json:"config"`
+	Identity         IdentityInfo               `json:"identity"`
+	Grant            GrantSnapshot              `json:"grant"`
+	CloudGrants      []store.DeviceGrantView    `json:"cloudGrants"`
+	CloudListHint    string                     `json:"cloudListHint,omitempty"`
+	PersonalAccounts []PersonalSlotMeta         `json:"personalAccounts"`
+	ActiveAccount    ActiveAccountRef           `json:"activeAccount"`
+	HasPendingUpload bool                       `json:"hasPendingUpload"`
+	OfflineWiped     bool                       `json:"offlineWiped"`
+	PersonalSwitch   bool                       `json:"personalSwitch"`
+	HasStash         bool                       `json:"hasStash"`
+	ReturnStage      string                     `json:"returnStage,omitempty"` // "" | uploading | wiping | confirming | done | failed
+	Homes            []HomeStatus               `json:"homes"`
+	AppInfo          store.AppInfo              `json:"appInfo"`
+	DesktopRunning   bool                       `json:"desktopRunning"`
+	DesktopHint      bool                       `json:"desktopHint"`
+	Logs             []LocalLogEntry            `json:"logs"`
+	TenantAccessMode string                     `json:"tenantAccessMode"` // single | pool_free | pool_managed
+	CanRequestSwap   bool                       `json:"canRequestSwap"`
+	PendingSwap      bool                       `json:"pendingSwap"`
+	View             SnapshotView               `json:"view"`
 }
 
 // LocalIPCServer hosts a 0600 same-UID Unix Domain Socket controlling one resident Daemon.
@@ -227,6 +231,8 @@ func (c *Core) loadConfig() error {
 	if len(c.cfg.CodexHomes) == 0 {
 		c.cfg.CodexHomes = slices.Clone(c.configDefaults.CodexHomes)
 	}
+	c.cfg.CodexHomes = DiscoverCodexHomes(c.cfg.CodexHomes)
+	c.cfg.UsageDedicatedHomes = dedicatedSubset(c.cfg.UsageDedicatedHomes, c.cfg.CodexHomes)
 	if c.cfg.DeviceName == "" {
 		c.cfg.DeviceName = c.configDefaults.DeviceName
 	}
@@ -714,6 +720,9 @@ func (c *Core) startStream(selected string) error {
 // offline-park.json before clearing auth.json (never destroying its RT).
 // Requires s.opMu to be held.
 func (c *Core) prepareShutdownLocked() error {
+	c.lifeMu.Lock()
+	c.freezeUsage()
+	c.lifeMu.Unlock()
 	c.stopDaemonLocked()
 	c.mu.Lock()
 	d := c.daemon
@@ -817,6 +826,8 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 	c.mu.Lock()
 	cfg := c.cfg
 	cfg.CodexHomes = slices.Clone(cfg.CodexHomes)
+	cfg.UsageDedicatedHomes = slices.Clone(cfg.UsageDedicatedHomes)
+	collector := c.usage
 	d := c.daemon
 	c.mu.Unlock()
 
@@ -904,6 +915,10 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 		CanRequestSwap:   swapState.CanRequestSwap,
 		PendingSwap:      swapState.PendingSwap,
 	}
+	if collector != nil {
+		status := collector.Snapshot()
+		snap.Usage = &status
+	}
 	snap.View = BuildSnapshotView(snap, time.Now())
 	return snap
 }
@@ -957,19 +972,38 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 
 	case "export_diagnostics":
 		snap := c.Snapshot()
+		// Diagnostics can also be attached to a remote report. Keep state
+		// and counts, excluding local paths, identities and free-form text.
+		snap.AppInfo.CodexHomes = nil
+		snap.Identity.Error = ""
+		for i := range snap.Homes {
+			snap.Homes[i].Path, snap.Homes[i].MarkerGrantID = "", ""
+		}
+		for i := range snap.Logs {
+			snap.Logs[i].Detail = ""
+		}
+		for i := range snap.View.Lifecycle.Conflicts {
+			snap.View.Lifecycle.Conflicts[i].Home = ""
+		}
 		return map[string]any{
-			"exportedAt":        time.Now().UTC().Format(time.RFC3339),
-			"os":                runtime.GOOS,
-			"arch":              runtime.GOARCH,
-			"authMode":          snap.AuthMode,
-			"lifecycle":         snap.View.Lifecycle,
-			"connection":        snap.ConnectionState,
-			"lastError":         oauth.SanitizeText(snap.LastError),
-			"identity":          snap.Identity,
-			"grant":             snap.Grant,
+			"exportedAt": time.Now().UTC().Format(time.RFC3339),
+			"os":         runtime.GOOS,
+			"arch":       runtime.GOARCH,
+			"authMode":   snap.AuthMode,
+			"lifecycle":  snap.View.Lifecycle,
+			"connection": snap.ConnectionState,
+			"hasError":   snap.LastError != "",
+			"usage":      snap.Usage,
+			"identity":   snap.Identity,
+			"grant": GrantSnapshot{
+				Mode: snap.Grant.Mode, Generation: snap.Grant.Generation,
+				PausedCloud: snap.Grant.PausedCloud, OfflineWiped: snap.Grant.OfflineWiped,
+				Returning: snap.Grant.Returning, ReturnWiped: snap.Grant.ReturnWiped,
+				RestoredBackup: snap.Grant.RestoredBackup,
+			},
 			"cloudGrantCount":   len(snap.CloudGrants),
 			"personalSlotCount": len(snap.PersonalAccounts),
-			"activeAccount":     snap.ActiveAccount,
+			"activeAccount":     ActiveAccountRef{Source: snap.ActiveAccount.Source},
 			"hasStash":          snap.HasStash,
 			"offlineWiped":      snap.OfflineWiped,
 			"personalSwitch":    snap.PersonalSwitch,
@@ -991,6 +1025,11 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 	}
 	if err := c.allowChange(method); err != nil {
 		return nil, err
+	}
+	switch method {
+	case "login", "logout", "enroll", "reset_identity", "renew_cert":
+		c.usageChangingIdentity.Store(true)
+		defer c.usageChangingIdentity.Store(false)
 	}
 	switch method {
 	case "stop_hosting", "set_hosting_intent", "resolve_conflict", "retry_pending_return":
@@ -1060,6 +1099,8 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		c.cfg.DeviceID = devID
 		c.cfg.TenantName = tenantName
 		c.cfg.CodexHomes = homes
+		c.cfg.UsageDedicatedHomes = dedicatedSubset(c.cfg.UsageDedicatedHomes, homes)
+		c.syncUsageOptionsLocked()
 		if strings.TrimSpace(c.cfg.PortalURL) == "" {
 			c.cfg.PortalURL = srvURL + "/"
 		}
@@ -1169,6 +1210,8 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		c.cfg.TenantName = tenantName
 		c.cfg.InsecureLocal = p.InsecureLocal
 		c.cfg.CodexHomes = homes
+		c.cfg.UsageDedicatedHomes = dedicatedSubset(c.cfg.UsageDedicatedHomes, homes)
+		c.syncUsageOptionsLocked()
 		if strings.TrimSpace(p.PortalURL) != "" {
 			c.cfg.PortalURL = strings.TrimSpace(p.PortalURL)
 		}
@@ -1467,9 +1510,14 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		}
 
 		c.mu.Lock()
-		prevHomes := append([]string{}, c.cfg.CodexHomes...)
+		prevHomes, prevDedicated := c.cfg.CodexHomes, c.cfg.UsageDedicatedHomes
 		c.cfg.CodexHomes = homes
+		c.cfg.UsageDedicatedHomes = dedicatedSubset(prevDedicated, homes)
 		err := c.saveConfigLocked()
+		if err != nil {
+			c.cfg.CodexHomes, c.cfg.UsageDedicatedHomes = prevHomes, prevDedicated
+		}
+		c.syncUsageOptionsLocked()
 		c.mu.Unlock()
 		if err != nil {
 			return nil, err
@@ -1501,7 +1549,8 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		if wasRunning {
 			if err := c.startDaemonLocked(); err != nil {
 				c.mu.Lock()
-				c.cfg.CodexHomes = prevHomes
+				c.cfg.CodexHomes, c.cfg.UsageDedicatedHomes = prevHomes, prevDedicated
+				c.syncUsageOptionsLocked()
 				_ = c.saveConfigLocked()
 				c.mu.Unlock()
 				return nil, err
@@ -1517,11 +1566,13 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 
 	case "update_preferences":
 		var p struct {
-			AutoSendCrashReports *bool   `json:"autoSendCrashReports"`
-			NotifyExpiry         *bool   `json:"notifyExpiry"`
-			BackgroundMode       *bool   `json:"backgroundMode"`
-			PortalURL            *string `json:"portalUrl"`
-			Theme                *string `json:"theme"`
+			UsageLegacyEstimation *bool     `json:"usageLegacyEstimation"`
+			UsageDedicatedHomes   *[]string `json:"usageDedicatedHomes"`
+			AutoSendCrashReports  *bool     `json:"autoSendCrashReports"`
+			NotifyExpiry          *bool     `json:"notifyExpiry"`
+			BackgroundMode        *bool     `json:"backgroundMode"`
+			PortalURL             *string   `json:"portalUrl"`
+			Theme                 *string   `json:"theme"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, errors.New("参数格式无效")
@@ -1541,6 +1592,18 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		}
 		c.mu.Lock()
 		prev := c.cfg
+		if p.UsageDedicatedHomes != nil {
+			paths := *p.UsageDedicatedHomes
+			allowed := dedicatedSubset(paths, c.cfg.CodexHomes)
+			if len(allowed) != len(paths) || len(paths) > 0 && !slices.Equal(DiscoverCodexHomes(paths), paths) {
+				c.mu.Unlock()
+				return nil, errors.New("专用托管目录必须是已配置的凭据目录")
+			}
+			c.cfg.UsageDedicatedHomes = allowed
+		}
+		if p.UsageLegacyEstimation != nil {
+			c.cfg.UsageLegacyEstimation = *p.UsageLegacyEstimation
+		}
 		if p.AutoSendCrashReports != nil {
 			c.cfg.AutoSendCrashReports = *p.AutoSendCrashReports
 		}
@@ -1559,6 +1622,8 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		err := c.saveConfigLocked()
 		if err != nil {
 			c.cfg = prev
+		} else if p.UsageDedicatedHomes != nil || p.UsageLegacyEstimation != nil {
+			c.syncUsageOptionsLocked()
 		}
 		c.mu.Unlock()
 		if err != nil {

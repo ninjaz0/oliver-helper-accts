@@ -534,10 +534,11 @@ func (c *Client) fetchUsageRaw(ctx context.Context, accessToken, chatgptAccountI
 func (c *Client) parseUsage(raw []byte) (store.QuotaSnapshot, error) {
 	var snap store.QuotaSnapshot
 	type window struct {
-		UsedPercent        float64 `json:"used_percent"`
-		LimitWindowSeconds int64   `json:"limit_window_seconds"`
-		ResetAfterSeconds  int64   `json:"reset_after_seconds"`
-		ResetAt            int64   `json:"reset_at"`
+		// Pointer so an explicit 0% is distinguishable from a missing/null value.
+		UsedPercent        *float64 `json:"used_percent"`
+		LimitWindowSeconds int64    `json:"limit_window_seconds"`
+		ResetAfterSeconds  int64    `json:"reset_after_seconds"`
+		ResetAt            int64    `json:"reset_at"`
 	}
 	var payload struct {
 		RateLimit *struct {
@@ -573,15 +574,24 @@ func (c *Client) parseUsage(raw []byte) (store.QuotaSnapshot, error) {
 	if payload.RateLimit != nil {
 		snap.Allowed = payload.RateLimit.Allowed
 		snap.LimitReached = payload.RateLimit.LimitReached
-		if payload.RateLimit.PrimaryWindow != nil {
-			snap.PrimaryUsedPercent = payload.RateLimit.PrimaryWindow.UsedPercent
-			snap.PrimaryWindowSeconds = payload.RateLimit.PrimaryWindow.LimitWindowSeconds
-			snap.PrimaryResetAt = windowReset(payload.RateLimit.PrimaryWindow)
+		// A window only counts as present when it reports a percentage; a
+		// window object with a missing/null used_percent must not be
+		// recorded as an explicit 0%.
+		if w := payload.RateLimit.PrimaryWindow; w != nil {
+			snap.HasPrimaryWindow = w.UsedPercent != nil
+			if w.UsedPercent != nil {
+				snap.PrimaryUsedPercent = *w.UsedPercent
+			}
+			snap.PrimaryWindowSeconds = w.LimitWindowSeconds
+			snap.PrimaryResetAt = windowReset(w)
 		}
-		if payload.RateLimit.SecondaryWindow != nil {
-			snap.SecondaryUsedPercent = payload.RateLimit.SecondaryWindow.UsedPercent
-			snap.SecondaryWindowSeconds = payload.RateLimit.SecondaryWindow.LimitWindowSeconds
-			snap.SecondaryResetAt = windowReset(payload.RateLimit.SecondaryWindow)
+		if w := payload.RateLimit.SecondaryWindow; w != nil {
+			snap.HasSecondaryWindow = w.UsedPercent != nil
+			if w.UsedPercent != nil {
+				snap.SecondaryUsedPercent = *w.UsedPercent
+			}
+			snap.SecondaryWindowSeconds = w.LimitWindowSeconds
+			snap.SecondaryResetAt = windowReset(w)
 		}
 	}
 	if payload.Credits != nil {

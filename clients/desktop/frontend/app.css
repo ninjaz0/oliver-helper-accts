@@ -534,6 +534,11 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
 .setting-row.is-toggle-row { cursor: default; }
 .setting-row .update-bar__progress { border-radius: 0 0 var(--r-sm) var(--r-sm); }
 
+.usage-card .setting-row__text { padding: 12px 0; gap: 4px; }
+.usage-status { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; color: var(--ink-3);
+                font: var(--fw-regular) var(--fs-caption)/var(--lh-caption) var(--font-sans); }
+.usage-note { padding: 0 12px 12px; }
+
 /* 组件行与凭据目录行 */
 .env-row { position: relative; display: flex; align-items: center; gap: 10px; height: var(--h-row); padding: 0 8px; }
 .env-row--2 { height: var(--h-row-2); }
@@ -562,26 +567,28 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
 
 /* ---------- 6.3 登录窗 ---------- */
 .login {
-  position: relative; height: 100%; padding: 44px 32px 24px; display: flex; flex-direction: column;
+  position: relative; height: 100%; padding: 32px 32px 12px; overflow-y: auto; display: flex; flex-direction: column;
   background: radial-gradient(120% 60% at 50% -10%, var(--glow) 0%, transparent 60%), var(--shell-bg);
 }
-[data-platform="windows"] .login { padding-top: 36px; }
+[data-platform="windows"] .login { padding-top: 20px; }
 .login__drag { position: absolute; inset: 0 0 auto 0; height: 52px; --wails-draggable: drag; }
 [data-platform="windows"] .login__drag { display: none; }
 .login__head { display: flex; flex-direction: column; align-items: center; text-align: center; }
 .login__brand { --wails-draggable: drag; }
 [data-platform="windows"] .login__brand { --wails-draggable: none; }
-.login__title { margin: 16px 0 0; font: var(--fw-semibold) var(--fs-display)/var(--lh-display) var(--font-sans); color: var(--ink-1); }
+.login__title { margin: 8px 0 0; font: var(--fw-semibold) var(--fs-display)/var(--lh-display) var(--font-sans); color: var(--ink-1); }
 .login__sub { margin: 4px 0 0; font: var(--fw-regular) var(--fs-label)/var(--lh-label) var(--font-sans); color: var(--ink-3); }
-.login__form { margin-top: 24px; display: flex; flex-direction: column; }
-.login__form .field + .field { margin-top: 14px; }
+.login__form { margin-top: 12px; display: flex; flex-direction: column; }
+.login__form .field + .field { margin-top: 10px; }
 .login__error { height: 20px; margin-top: 6px; display: flex; align-items: center; gap: 6px;
                 font: var(--fw-regular) var(--fs-label)/var(--lh-label) var(--font-sans); color: var(--danger-ink);
                 white-space: nowrap; overflow: hidden; }
 .login__error .icon { width: 14px; height: 14px; }
 .login__error > span { overflow: hidden; text-overflow: ellipsis; }
-.login__submit { margin-top: 16px; }
-.login__skip { margin: 8px auto 0; }
+.login__submit { margin-top: 4px; }
+.login__usage { margin: 8px 0 0; color: var(--ink-3);
+                font: var(--fw-regular) var(--fs-caption)/var(--lh-caption) var(--font-sans); }
+.login__skip { margin: 4px auto 0; }
 
 /* 第二个分组标题 */
 .group-h--second { margin-top: 8px; }

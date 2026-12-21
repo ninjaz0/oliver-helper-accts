@@ -1,0 +1,301 @@
+package server
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"math"
+	"mime"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
+	"github.com/ninjaz0/oliver-helper-accts/internal/usage"
+	"github.com/ninjaz0/oliver-helper-accts/internal/usagestore"
+)
+
+// The usage channel is an independent, best-effort side channel: its
+// handlers authenticate the device but never touch devices.last_seen_at,
+// contact checks, lease liveness or any grant state, and they read accts.db
+// at most once per request (a single grant lookup that releases the
+// connection before usage.db is written).
+
+const (
+	usageMinIntervalSeconds = 30
+	usageStatusMaxBytes     = 8 << 10
+	usageDisabledRetryAfter = 300
+
+	usageLimitWindow       = 10 * time.Minute
+	usageBatchDeviceLimit  = 60
+	usageBatchTenantLimit  = 300
+	usageStatusDeviceLimit = 12
+	usageLimiterSweepEvery = time.Minute
+)
+
+// usageLimiter is a small fixed-window rate limiter for the usage channel.
+type usageLimiter struct {
+	mu        sync.Mutex
+	now       func() time.Time
+	windows   map[string]*usageWindow
+	lastSweep time.Time
+}
+
+type usageWindow struct {
+	start  time.Time
+	length time.Duration
+	n      int
+}
+
+type usageQuota struct {
+	key    string
+	max    int
+	window time.Duration
+}
+
+func newUsageLimiter() *usageLimiter {
+	return &usageLimiter{now: time.Now, windows: make(map[string]*usageWindow)}
+}
+
+// allow admits one request only if every quota has room, counting it against
+// all of them; otherwise nothing is counted and the longest wait is returned.
+func (l *usageLimiter) allow(quotas ...usageQuota) (bool, time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	if now.Sub(l.lastSweep) >= usageLimiterSweepEvery {
+		for k, w := range l.windows {
+			if now.Sub(w.start) >= w.length {
+				delete(l.windows, k)
+			}
+		}
+		l.lastSweep = now
+	}
+	var wait time.Duration
+	for _, q := range quotas {
+		w := l.windows[q.key]
+		if w == nil || now.Sub(w.start) >= w.length {
+			continue
+		}
+		if w.n >= q.max {
+			wait = max(wait, w.start.Add(w.length).Sub(now))
+		}
+	}
+	if wait > 0 {
+		return false, wait
+	}
+	for _, q := range quotas {
+		w := l.windows[q.key]
+		if w == nil || now.Sub(w.start) >= w.length {
+			w = &usageWindow{start: now, length: q.window}
+			l.windows[q.key] = w
+		}
+		w.n++
+	}
+	return true, 0
+}
+
+// admitUsage applies the rate limit, answering 429 + Retry-After on refusal.
+func (s *Server) admitUsage(w http.ResponseWriter, quotas ...usageQuota) bool {
+	ok, wait := s.usageLimits.allow(quotas...)
+	if ok {
+		return true
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(wait.Seconds())))))
+	writeErr(w, http.StatusTooManyRequests, "用量上报过于频繁，请稍后重试")
+	return false
+}
+
+func (s *Server) usageEnabled() bool { return s.usageOn }
+
+func (s *Server) handleAgentUsageConfig(w http.ResponseWriter, r *http.Request) {
+	dev, _, ok := s.requireDevice(w, r)
+	if !ok {
+		return
+	}
+	if s.usageStore == nil || s.vault == nil {
+		writeJSON(w, http.StatusOK, usage.UsageConfigResponse{Enabled: false})
+		return
+	}
+	keyVer := s.usageStore.KeyVersion()
+	resp := usage.UsageConfigResponse{
+		Enabled:             false,
+		KeyVersion:          keyVer,
+		AcceptWindowSeconds: usage.AcceptWindowSeconds,
+		MaxBatchEvents:      usage.MaxBatchEvents,
+		MinIntervalSeconds:  usageMinIntervalSeconds,
+	}
+	if !s.usageEnabled() {
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	key, err := s.vault.DeriveUsageDedupKey(s.store.InstallationID(), dev.TenantID, keyVer)
+	if err != nil {
+		log.Printf("usage dedup key derivation failed: %s", oauth.SanitizeError(err))
+		writeErr(w, http.StatusInternalServerError, "服务端内部错误")
+		return
+	}
+	resp.Enabled = true
+	resp.DedupKey = base64.StdEncoding.EncodeToString(key)
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleAgentUsageBatches(w http.ResponseWriter, r *http.Request) {
+	dev, _, ok := s.requireDevice(w, r)
+	if !ok {
+		return
+	}
+	if s.usageStore == nil {
+		w.Header().Set("Retry-After", strconv.Itoa(usageDisabledRetryAfter))
+		writeErr(w, http.StatusServiceUnavailable, "用量采集服务未启用")
+		return
+	}
+	if !s.usageEnabled() {
+		w.Header().Set("Retry-After", strconv.Itoa(usageDisabledRetryAfter))
+		writeErr(w, http.StatusServiceUnavailable, "用量采集已由服务端暂停")
+		return
+	}
+	if !s.admitUsage(w,
+		usageQuota{key: "batch/device/" + dev.ID, max: usageBatchDeviceLimit, window: usageLimitWindow},
+		usageQuota{key: "batch/tenant/" + dev.TenantID, max: usageBatchTenantLimit, window: usageLimitWindow},
+	) {
+		return
+	}
+	// No compressed bodies: a small gzip payload could inflate without bound.
+	if ce := strings.TrimSpace(r.Header.Get("Content-Encoding")); ce != "" && !strings.EqualFold(ce, "identity") {
+		writeErr(w, http.StatusUnsupportedMediaType, "用量上报不接受压缩请求体")
+		return
+	}
+	raw, ok := readUsageBody(w, r, usage.MaxBatchBytes)
+	if !ok {
+		return
+	}
+	var req usage.UsageBatchRequest
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil || dec.More() {
+		writeErr(w, http.StatusBadRequest, "请求 JSON 格式有误")
+		return
+	}
+	if len(req.Events) == 0 || len(req.Events) > usage.MaxBatchEvents {
+		writeErr(w, http.StatusBadRequest, "单批事件数量必须为 1 到 "+strconv.Itoa(usage.MaxBatchEvents))
+		return
+	}
+	seen := make(map[string]struct{}, usage.MaxBatchGrants)
+	grantIDs := make([]string, 0, usage.MaxBatchGrants)
+	for _, ev := range req.Events {
+		if strings.TrimSpace(ev.GrantID) == "" {
+			continue
+		}
+		if _, dup := seen[ev.GrantID]; dup {
+			continue
+		}
+		seen[ev.GrantID] = struct{}{}
+		grantIDs = append(grantIDs, ev.GrantID)
+		if len(grantIDs) > usage.MaxBatchGrants {
+			writeErr(w, http.StatusBadRequest, "单批授权数量不能超过 "+strconv.Itoa(usage.MaxBatchGrants))
+			return
+		}
+	}
+	// One read against accts.db; the connection is released before usage.db is written.
+	infos, err := s.store.LookupGrantsForUsage(dev.ID, grantIDs)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	grants := make(map[string]usagestore.GrantAuth, len(infos))
+	for id, g := range infos {
+		if g.TenantID != dev.TenantID || g.DeviceID != dev.ID {
+			continue
+		}
+		grants[id] = usagestore.GrantAuth{AccountID: g.AccountID, StartsAt: g.StartsAt, EndsAt: g.EndsAt, ClosedAt: g.ClosedAt}
+	}
+	resp, err := s.usageStore.IngestBatch(dev.TenantID, dev.ID, req, grants)
+	if err != nil {
+		if rw, ok := w.(*responseStatus); ok {
+			rw.msg = "usage ingest: " + err.Error()
+		}
+		log.Printf("usage ingest failed: %s", oauth.SanitizeError(err))
+		writeErr(w, http.StatusInternalServerError, "用量入库失败，请稍后重试")
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleAgentUsageStatus(w http.ResponseWriter, r *http.Request) {
+	dev, _, ok := s.requireDevice(w, r)
+	if !ok {
+		return
+	}
+	if s.usageStore == nil {
+		w.Header().Set("Retry-After", strconv.Itoa(usageDisabledRetryAfter))
+		writeErr(w, http.StatusServiceUnavailable, "用量采集服务未启用")
+		return
+	}
+	if !s.admitUsage(w, usageQuota{key: "status/device/" + dev.ID, max: usageStatusDeviceLimit, window: usageLimitWindow}) {
+		return
+	}
+	raw, ok := readUsageBody(w, r, usageStatusMaxBytes)
+	if !ok {
+		return
+	}
+	var req usage.UsageStatusRequest
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(&req); err != nil || dec.More() {
+		writeErr(w, http.StatusBadRequest, "请求 JSON 格式有误")
+		return
+	}
+	if err := req.Validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, "采集状态无效")
+		return
+	}
+	if err := s.usageStore.UpsertDeviceStatus(dev.TenantID, dev.ID, req, false); err != nil {
+		if rw, ok := w.(*responseStatus); ok {
+			rw.msg = "usage status: " + err.Error()
+		}
+		log.Printf("usage status failed: %s", oauth.SanitizeError(err))
+		writeErr(w, http.StatusInternalServerError, "服务端内部错误")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// readUsageBody reads a JSON body of at most limit bytes, answering 415 for a
+// non-JSON content type and 413 when the body is too large (so the agent
+// splits the batch instead of retrying it unchanged).
+func readUsageBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
+	if ct := r.Header.Get("Content-Type"); ct != "" {
+		if mt, _, _ := mime.ParseMediaType(ct); mt != "application/json" {
+			writeErr(w, http.StatusUnsupportedMediaType, "需要 application/json 请求体")
+			return nil, false
+		}
+	}
+	if r.ContentLength > limit {
+		writeErr(w, http.StatusRequestEntityTooLarge, "请求体过大，请拆分后重试")
+		return nil, false
+	}
+	if r.Body == nil {
+		writeErr(w, http.StatusBadRequest, "请求 JSON 格式有误")
+		return nil, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "请求体过大，请拆分后重试")
+		} else {
+			writeErr(w, http.StatusBadRequest, "读取请求体失败")
+		}
+		return nil, false
+	}
+	if int64(len(raw)) > limit {
+		writeErr(w, http.StatusRequestEntityTooLarge, "请求体过大，请拆分后重试")
+		return nil, false
+	}
+	return raw, true
+}

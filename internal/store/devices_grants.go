@@ -316,7 +316,9 @@ func (s *Store) LogoutDevice(deviceID string) error {
 		shares = append(shares, r)
 	}
 	rows.Close()
+	var events []GrantActivityEvent
 	for _, sh := range shares {
+		events = append(events, GrantActivityEvent{GrantID: sh.id, TenantID: tenantID, DeviceID: deviceID, AccountID: sh.accID, Action: GrantActivityRevoked})
 		if _, err := tx.Exec(`UPDATE grants SET status='revoked',return_outcome='revoked',closed_at=? WHERE id=?`, now, sh.id); err != nil {
 			return err
 		}
@@ -333,7 +335,7 @@ func (s *Store) LogoutDevice(deviceID string) error {
 	if err := s.recordAuditTx(tx, tenantID, DeviceOwner(deviceID), "设备退出登录", "device", deviceID, name, now); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commitTx(tx, events...)
 }
 
 // IsGrantClosedForDevice reports whether a lease grant already completed return/expiry on this device.
@@ -404,8 +406,10 @@ func (s *Store) RevokeDevice(deviceID, scopeTenantID, reason, actor string) (rev
 	}
 	rows.Close()
 
+	var events []GrantActivityEvent
 	for _, g := range affected {
 		revokedAccountIDs = append(revokedAccountIDs, g.accID)
+		events = append(events, GrantActivityEvent{GrantID: g.id, TenantID: tenantID, DeviceID: deviceID, AccountID: g.accID, Action: GrantActivityRevoked})
 		if _, err := tx.Exec(`UPDATE grants SET status='revoked',return_outcome='revoked',closed_at=? WHERE id=?`, now, g.id); err != nil {
 			return nil, err
 		}
@@ -439,7 +443,7 @@ func (s *Store) RevokeDevice(deviceID, scopeTenantID, reason, actor string) (rev
 	if err := s.recordAuditTx(tx, tenantID, actor, "吊销设备", "device", deviceID, fmt.Sprintf("%s: %s", name, truncateErr(reason)), now); err != nil {
 		return nil, err
 	}
-	return revokedAccountIDs, tx.Commit()
+	return revokedAccountIDs, s.commitTx(tx, events...)
 }
 
 // --- Grants & Leases ---
@@ -698,7 +702,11 @@ func (s *Store) CreateShareGrantTerm(accountID, deviceID, scopeTenantID string, 
 	if err := s.recordAuditTx(tx, tenantID, actor, "发放共享授权", "grant", g.ID, fmt.Sprintf("%s -> %s (%s)", accLabel, devName, term.label()), now); err != nil {
 		return Grant{}, Account{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	action := GrantActivityActivated
+	if g.Status == GrantStatusStandby {
+		action = GrantActivityStandby
+	}
+	if err := s.commitTx(tx, grantEvent(g, action)); err != nil {
 		return Grant{}, Account{}, err
 	}
 	acc, err := s.GetAccount(accountID)
@@ -786,8 +794,8 @@ func (s *Store) CreateLeaseGrantTerm(accountID, deviceID, scopeTenantID string, 
 	}
 	// If the device currently has an active Mode A share grant, demote it to standby
 	// so the newly issued Mode B lease becomes the sole active grant on the device.
-	var demotedShareID string
-	_ = tx.QueryRow(`SELECT id FROM grants WHERE device_id=? AND kind='share' AND status='active' LIMIT 1`, deviceID).Scan(&demotedShareID)
+	var demotedShareID, demotedAccountID string
+	_ = tx.QueryRow(`SELECT id, account_id FROM grants WHERE device_id=? AND kind='share' AND status='active' LIMIT 1`, deviceID).Scan(&demotedShareID, &demotedAccountID)
 	if demotedShareID != "" {
 		if _, err := tx.Exec(`UPDATE grants SET status='standby' WHERE id=?`, demotedShareID); err != nil {
 			return Grant{}, Account{}, err
@@ -840,7 +848,11 @@ func (s *Store) CreateLeaseGrantTerm(accountID, deviceID, scopeTenantID string, 
 	if err := s.recordAuditTx(tx, tenantID, actor, "发放独占租约", "grant", g.ID, fmt.Sprintf("%s -> %s (%s)", accLabel, devName, term.label()), now); err != nil {
 		return Grant{}, Account{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	var events []GrantActivityEvent
+	if demotedShareID != "" {
+		events = append(events, GrantActivityEvent{GrantID: demotedShareID, TenantID: tenantID, DeviceID: deviceID, AccountID: demotedAccountID, Action: GrantActivityStandby})
+	}
+	if err := s.commitTx(tx, append(events, grantEvent(g, GrantActivityActivated))...); err != nil {
 		return Grant{}, Account{}, err
 	}
 	acc, err := s.GetAccount(accountID)
@@ -994,7 +1006,7 @@ func (s *Store) ReleaseGrant(grantID, scopeTenantID string, force bool, actor st
 			return "", g, err
 		}
 		g.Status = GrantStatusRevoked
-		return GrantStatusRevoked, g, tx.Commit()
+		return GrantStatusRevoked, g, s.commitTx(tx, grantEvent(g, GrantActivityRevoked))
 	}
 
 	// Mode B lease:
@@ -1018,7 +1030,7 @@ func (s *Store) ReleaseGrant(grantID, scopeTenantID string, force bool, actor st
 			return "", g, err
 		}
 		g.Status = GrantStatusRevoked
-		return ModeLeaseLost, g, tx.Commit()
+		return ModeLeaseLost, g, s.commitTx(tx, grantEvent(g, GrantActivityRevoked))
 	}
 
 	if g.Status == GrantStatusReturning {
@@ -1188,7 +1200,11 @@ func (s *Store) RotateShareGrant(grantID, targetAccountID, scopeTenantID, actor 
 	if err := s.recordAuditTx(tx, old.TenantID, actor, "A 模式换号", "grant", newGrant.ID, fmt.Sprintf("%s -> %s", tLabel, devName), now); err != nil {
 		return newGrant, newAcc, err
 	}
-	if err := tx.Commit(); err != nil {
+	action := GrantActivityActivated
+	if newGrant.Status == GrantStatusStandby {
+		action = GrantActivityStandby
+	}
+	if err := s.commitTx(tx, grantEvent(old, GrantActivityRevoked), grantEvent(newGrant, action)); err != nil {
 		return newGrant, newAcc, err
 	}
 	newAcc, err = s.GetAccount(target)
@@ -1354,9 +1370,9 @@ func (s *Store) switchGrant(deviceID, targetGrantID string, seq *int64, reasons 
 	if err != nil {
 		return nil, "", err
 	}
-	defer tx.Rollback()
+	defer s.rollbackTx(tx)
 	if seq != nil {
-		if err = enableDispatchTx(tx, deviceID, *seq); err != nil {
+		if err = s.enableDispatchTx(tx, deviceID, *seq); err != nil {
 			return nil, "", err
 		}
 	}
@@ -1410,7 +1426,7 @@ func (s *Store) switchGrant(deviceID, targetGrantID string, seq *int64, reasons 
 						return nil, "", ErrForbidden
 					}
 				}
-				return &cur, "", tx.Commit()
+				return &cur, "", s.commitTx(tx)
 			}
 			return nil, "", fmt.Errorf("%w: 当前为独占租约，请先完成归还后再切换账号", ErrConflict)
 		}
@@ -1418,13 +1434,14 @@ func (s *Store) switchGrant(deviceID, targetGrantID string, seq *int64, reasons 
 			if !curLive {
 				return nil, "", fmt.Errorf("%w: 目标授权已到期", ErrConflict)
 			}
-			return &cur, "", tx.Commit()
+			return &cur, "", s.commitTx(tx)
 		}
 		// Demote active share grant to standby so the unique active index opens cleanly.
 		if _, err := tx.Exec(`UPDATE grants SET status='standby' WHERE id=?`, cur.ID); err != nil {
 			return nil, "", err
 		}
 		previousGrantID = cur.ID
+		s.queueGrantActivity(tx, grantEvent(cur, GrantActivityStandby))
 	}
 
 	if targetGrantID == "" {
@@ -1445,7 +1462,7 @@ func (s *Store) switchGrant(deviceID, targetGrantID string, seq *int64, reasons 
 				return nil, "", err
 			}
 		}
-		return nil, previousGrantID, tx.Commit()
+		return nil, previousGrantID, s.commitTx(tx)
 	}
 
 	var target Grant
@@ -1495,7 +1512,7 @@ func (s *Store) switchGrant(deviceID, targetGrantID string, seq *int64, reasons 
 	if err := s.recordAuditTx(tx, tenantID, DeviceOwner(deviceID), "切换云端账号", "grant", target.ID, fmt.Sprintf("%s -> %s", devName, accLabel), now); err != nil {
 		return nil, "", err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitTx(tx, grantEvent(target, GrantActivityActivated)); err != nil {
 		return nil, "", err
 	}
 	return &target, previousGrantID, nil

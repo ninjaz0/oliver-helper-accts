@@ -1,0 +1,322 @@
+package agentusage
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/usage"
+)
+
+type uploader struct {
+	ns                                        string
+	key                                       []byte
+	version, limit                            int
+	interval                                  time.Duration
+	nextConfig, nextUpload, nextStatus, retry time.Time
+	statusRetry, lastStatus                   time.Time
+	backoff                                   time.Duration
+	lastState                                 string
+}
+
+func (s *session) bind(ns string) error {
+	s.uploader = uploader{ns: ns, limit: usage.MaxBatchEvents, interval: s.cfg.UploadInterval}
+	s.status = s.initial()
+	s.gap = 0
+	var paused bool
+	if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM meta WHERE k=? AND v='1')", "paused:"+ns).Scan(&paused); err != nil {
+		return err
+	}
+	s.status.EnabledByServer = !paused
+	return nil
+}
+
+func decodeKey(k string) []byte {
+	if b, err := hex.DecodeString(k); err == nil && len(b) == 32 {
+		return b
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if b, err := enc.DecodeString(k); err == nil && len(b) == 32 {
+			return b
+		}
+	}
+	return nil
+}
+
+func (s *session) deferUpload(now time.Time, reason, after string) {
+	s.status.LastError = reason
+	s.backoff = min(max(s.backoff*2, 30*time.Second), 15*time.Minute)
+	s.retry = retryAt(now, after, s.backoff)
+}
+
+func retryAt(now time.Time, after string, wait time.Duration) time.Time {
+	if seconds, err := strconv.ParseInt(after, 10, 32); err == nil && seconds > 0 {
+		wait = time.Duration(seconds) * time.Second
+	} else if until, err := http.ParseTime(after); err == nil && until.After(now) {
+		wait = until.Sub(now)
+	}
+	return now.Add(wait)
+}
+
+// Restrict redirects to avoid forwarding tenant payloads to a different origin.
+func (s *session) request(ctx context.Context, c HTTPClientSnapshot, now time.Time, endpoint string, body []byte, out any) int {
+	retry := s.retry
+	if endpoint == "status" {
+		retry = s.statusRetry
+	}
+	if now.Before(retry) || !c.OK || c.Client == nil || namespace(c.ServerURL, c.TenantID, c.DeviceID) != s.ns {
+		return 0
+	}
+	fail := func(reason, after string) {
+		if endpoint == "status" {
+			s.statusRetry = retryAt(now, after, 30*time.Second)
+			return
+		}
+		s.deferUpload(now, reason, after)
+	}
+	method := http.MethodGet
+	if body != nil {
+		method = http.MethodPost
+	}
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.ServerURL, "/")+"/agent/v1/usage/"+endpoint, bytes.NewReader(body))
+	if err != nil {
+		fail("invalid_endpoint", "")
+		return 0
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	client := *c.Client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		fail("network", "")
+		return 0
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusNoContent:
+		if out != nil {
+			b, err := io.ReadAll(io.LimitReader(resp.Body, usage.MaxBatchBytes+1))
+			if err != nil || len(b) > usage.MaxBatchBytes || json.Unmarshal(b, out) != nil {
+				fail("invalid_reply", "")
+				return 0
+			}
+		}
+		if endpoint != "status" {
+			s.backoff = 0
+			s.status.LastError = ""
+		}
+	case http.StatusRequestEntityTooLarge:
+		if endpoint != "batches" {
+			fail("request_size", "")
+		}
+	case http.StatusUnauthorized, http.StatusForbidden:
+		fail("unauthorized", resp.Header.Get("Retry-After"))
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		fail("unavailable", resp.Header.Get("Retry-After"))
+	default:
+		fail("http_error", "")
+	}
+	return resp.StatusCode
+}
+
+func (s *session) config(ctx context.Context, c HTTPClientSnapshot, now time.Time) error {
+	var cfg struct {
+		usage.UsageConfigResponse
+		Enabled *bool `json:"enabled"`
+	}
+	if s.request(ctx, c, now, "config", nil, &cfg) != http.StatusOK {
+		return nil
+	}
+	if cfg.Enabled == nil {
+		s.deferUpload(now, "invalid_config", "")
+		return nil
+	}
+	key := decodeKey(cfg.DedupKey)
+	if *cfg.Enabled && (key == nil || cfg.KeyVersion <= 0) {
+		s.deferUpload(now, "invalid_key", "")
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec("INSERT OR REPLACE INTO meta VALUES(?,?)", "paused:"+s.ns, !*cfg.Enabled); err != nil {
+		return err
+	}
+	window := cfg.AcceptWindowSeconds
+	if window <= 0 {
+		window = usage.AcceptWindowSeconds
+	}
+	window = min(max(window, 86400), usage.RetentionDays*86400)
+	if _, err = tx.Exec(`INSERT INTO ns_stats(target_ns,accept_window_seconds) VALUES(?,?)
+ ON CONFLICT(target_ns) DO UPDATE SET accept_window_seconds=excluded.accept_window_seconds`, s.ns, window); err != nil {
+		return err
+	}
+	if *cfg.Enabled {
+		if err = drop(tx, "target_ns=? AND key_version<>?", s.ns, cfg.KeyVersion); err != nil {
+			return err
+		}
+	} else {
+		if _, err = tx.Exec("UPDATE auth_coverage SET closed=1 WHERE closed=0"); err != nil {
+			return err
+		}
+		key = nil
+		s.prev = nil
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	s.status.EnabledByServer = *cfg.Enabled
+	s.key, s.version = key, cfg.KeyVersion
+	s.limit = usage.MaxBatchEvents
+	if cfg.MaxBatchEvents > 0 {
+		s.limit = min(s.limit, cfg.MaxBatchEvents)
+	}
+	s.interval = max(s.cfg.UploadInterval, time.Duration(cfg.MinIntervalSeconds)*time.Second)
+	s.nextConfig = now.Add(s.cfg.ConfigInterval)
+	return nil
+}
+
+func (s *session) batch() (usage.UsageBatchRequest, []byte, error) {
+	b := usage.UsageBatchRequest{KeyVersion: s.version}
+	rows, err := s.db.Query(`SELECT payload FROM usage_outbox WHERE state=0 AND target_ns=? AND key_version=? ORDER BY logged_ms,rowid LIMIT ?`, s.ns, s.version, s.limit)
+	if err != nil {
+		return b, nil, err
+	}
+	defer rows.Close()
+	grants := map[string]bool{}
+	var body []byte
+	for rows.Next() {
+		var payload []byte
+		if err = rows.Scan(&payload); err != nil {
+			return b, nil, err
+		}
+		var e usage.WireUsageEvent
+		if err = json.Unmarshal(payload, &e); err != nil {
+			return b, nil, err
+		}
+		grants[e.GrantID] = true
+		if len(grants) > usage.MaxBatchGrants {
+			break
+		}
+		b.Events = append(b.Events, e)
+		next, err := json.Marshal(b)
+		if err != nil {
+			return b, nil, err
+		}
+		if len(next) > usage.MaxBatchBytes {
+			if len(b.Events) == 1 {
+				return b, nil, nil
+			}
+			b.Events = b.Events[:len(b.Events)-1]
+			break
+		}
+		body = next
+	}
+	return b, body, rows.Err()
+}
+
+// Cursor and event were committed together. Terminal replies can delete rows
+// directly. If an ACK is lost, the same EID is safe to send again.
+func (s *session) acknowledge(sent []usage.WireUsageEvent, res usage.UsageBatchResponse) error {
+	accepted := map[string]bool{}
+	for _, id := range res.Accepted {
+		accepted[id] = true
+	}
+	for _, id := range res.Duplicate {
+		accepted[id] = true
+	}
+	for _, item := range res.Rejected {
+		if !accepted[item.EID] {
+			accepted[item.EID] = false
+		}
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, e := range sent {
+		ok, answered := accepted[e.EID]
+		if !answered {
+			continue
+		}
+		if ok {
+			_, err = tx.Exec("DELETE FROM usage_outbox WHERE target_ns=? AND eid=?", s.ns, e.EID)
+		} else {
+			err = drop(tx, "target_ns=? AND eid=?", s.ns, e.EID)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *session) upload(ctx context.Context, c HTTPClientSnapshot, now time.Time) error {
+	for len(s.key) > 0 && !now.Before(s.retry) {
+		b, body, err := s.batch()
+		if err != nil || len(b.Events) == 0 {
+			return err
+		}
+		var res usage.UsageBatchResponse
+		code := http.StatusRequestEntityTooLarge
+		if body != nil {
+			code = s.request(ctx, c, now, "batches", body, &res)
+		}
+		switch code {
+		case http.StatusServiceUnavailable:
+			s.nextConfig = s.retry
+			return nil
+		case http.StatusRequestEntityTooLarge:
+			if len(b.Events) > 1 {
+				s.limit = len(b.Events) / 2
+				continue
+			}
+			res.Rejected = []usage.RejectedEvent{{EID: b.Events[0].EID}}
+		case http.StatusOK:
+			if res.StaleKey {
+				s.key = nil
+				s.nextConfig = time.Time{}
+				return s.config(ctx, c, now)
+			}
+			if len(res.Accepted)+len(res.Duplicate)+len(res.Rejected) == 0 {
+				s.deferUpload(now, "invalid_ack", "")
+				return nil
+			}
+			s.status.LastSyncAt = now.UTC().Format(time.RFC3339)
+		default:
+			return nil
+		}
+		s.nextUpload = now.Add(s.interval)
+		return s.acknowledge(b.Events, res)
+	}
+	return nil
+}
+
+func (s *session) sendStatus(ctx context.Context, c HTTPClientSnapshot, now time.Time) {
+	st := s.status
+	if now.Before(s.statusRetry) || now.Before(s.lastStatus.Add(min(time.Minute, s.cfg.StatusInterval))) ||
+		(s.lastState == st.State && now.Before(s.nextStatus)) {
+		return
+	}
+	s.lastStatus = now
+	s.nextStatus = now.Add(s.cfg.StatusInterval)
+	s.lastState = st.State
+	report := usage.UsageStatusRequest{State: st.State, CollectorVersion: st.CollectorVersion, CoveredSeconds24h: st.CoveredSeconds24h,
+		GapNotManagedMin: int64(s.gap / time.Minute), OversizeLines: st.OversizeLines, UnknownFormat: st.UnknownFormat, DroppedOutbox: st.DroppedOutbox}
+	body, _ := json.Marshal(report)
+	s.request(ctx, c, now, "status", body, nil)
+}

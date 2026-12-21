@@ -19,17 +19,21 @@ func (s *Store) beginContact(id string) (*sql.Tx, int64, error) {
 		return nil, 0, err
 	}
 	now := s.now().Unix()
-	if _, _, _, err = s.expireTx(tx, now, s.offlineSeconds, id); err != nil {
+	_, _, _, events, err := s.expireTx(tx, now, s.offlineSeconds, id)
+	if err != nil {
 		tx.Rollback()
 		return nil, 0, err
 	}
+	// Contact-time expiries are reported once the caller commits via
+	// commitTx/rejectContact; callers must defer rollbackTx.
+	s.queueGrantActivity(tx, events...)
 	return tx, now, nil
 }
 
 // A stale request may itself have discovered a lost lease. Commit that
 // decision even when refusing the operation that prompted the check.
-func rejectContact(tx *sql.Tx, reason error) error {
-	if err := tx.Commit(); err != nil {
+func (s *Store) rejectContact(tx *sql.Tx, reason error) error {
+	if err := s.commitTx(tx); err != nil {
 		return err
 	}
 	return reason
@@ -78,16 +82,41 @@ func (s *Store) StopDispatch(id string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer s.rollbackTx(tx)
 	// Pause a share in place. A lease must stay open until wipe confirmation.
-	if _, err = tx.Exec(`UPDATE grants SET status='standby' WHERE device_id=? AND status='active' AND kind='share'
- AND EXISTS(SELECT 1 FROM devices WHERE id=? AND dispatch_enabled=1)`, id, id); err != nil {
+	const pause = `UPDATE grants SET status='standby' WHERE device_id=? AND status='active' AND kind='share'
+ AND EXISTS(SELECT 1 FROM devices WHERE id=? AND dispatch_enabled=1)`
+	var paused []GrantActivityEvent
+	if s.grantActivityEnabled() {
+		paused, err = scanGrantEvents(tx, pause+` RETURNING id,tenant_id,device_id,account_id`, GrantActivityStandby, id, id)
+	} else {
+		_, err = tx.Exec(pause, id, id)
+	}
+	if err != nil {
 		return err
 	}
 	if err = stopTx(tx, id); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commitTx(tx, paused...)
+}
+
+// scanGrantEvents runs a grant query returning (id, tenant_id, device_id, account_id).
+func scanGrantEvents(tx *sql.Tx, query, action string, args ...any) ([]GrantActivityEvent, error) {
+	rows, err := tx.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []GrantActivityEvent
+	for rows.Next() {
+		ev := GrantActivityEvent{Action: action}
+		if err := rows.Scan(&ev.GrantID, &ev.TenantID, &ev.DeviceID, &ev.AccountID); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
 }
 
 // EnableDispatch consumes the sequence from an interactive verification.
@@ -97,27 +126,27 @@ func (s *Store) EnableDispatch(id string, seq int64) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	if err = enableDispatchTx(tx, id, seq); err != nil {
+	defer s.rollbackTx(tx)
+	if err = s.enableDispatchTx(tx, id, seq); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commitTx(tx)
 }
 
-func enableDispatchTx(tx *sql.Tx, id string, seq int64) error {
+func (s *Store) enableDispatchTx(tx *sql.Tx, id string, seq int64) error {
 	d, err := dispatchState(tx, id)
 	if err != nil {
 		return err
 	}
 	if d.Protocol < 2 || d.Seq != seq {
-		return rejectContact(tx, ErrConflict)
+		return s.rejectContact(tx, ErrConflict)
 	}
 	var allowed bool
 	if err = tx.QueryRow(`SELECT t.status='active' AND NOT EXISTS(SELECT 1 FROM grants WHERE device_id=d.id AND status='returning') FROM devices d JOIN tenants t ON t.id=d.tenant_id WHERE d.id=?`, id).Scan(&allowed); err != nil {
 		return err
 	}
 	if !allowed {
-		return rejectContact(tx, ErrForbidden)
+		return s.rejectContact(tx, ErrForbidden)
 	}
 	if _, err = tx.Exec(`UPDATE devices SET dispatch_enabled=1,excluded_account_id='',device_seq=device_seq+1,grant_seq=grant_seq+1 WHERE id=? AND (dispatch_enabled=0 OR excluded_account_id<>'')`, id); err != nil {
 		return err
@@ -163,7 +192,7 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 	if err != nil {
 		return v, err
 	}
-	defer tx.Rollback()
+	defer s.rollbackTx(tx)
 	d, err := dispatchState(tx, id)
 	if err != nil {
 		return v, err
@@ -194,7 +223,7 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 	switch c.Type {
 	case "connect", "legacy_heartbeat":
 		if d.Protocol >= 2 || !d.Enabled {
-			return v, rejectContact(tx, ErrForbidden)
+			return v, s.rejectContact(tx, ErrForbidden)
 		}
 		validHeartbeat := c.GrantID == v.GrantID && (status == GrantStatusActive || status == GrantStatusReturning || c.GrantID == "")
 		if v.Mode == GrantLease && c.Generation != 0 && c.Generation != v.Generation {
@@ -203,7 +232,7 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 		touch = matched && (c.Type == "connect" || validHeartbeat)
 	case "verify":
 		if d.Protocol < 2 || !matched || c.Seq > d.Seq || c.Seq < 0 || c.Intent != "interactive" && c.Intent != "resume" {
-			return v, rejectContact(tx, ErrConflict)
+			return v, s.rejectContact(tx, ErrConflict)
 		}
 		if c.Intent == "resume" && v.Decision != "returning" && (!d.Enabled || c.GrantID == "") {
 			v.Decision = "none"
@@ -218,14 +247,14 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 		}
 		touch = v.Decision == "active"
 	default:
-		return v, rejectContact(tx, ErrInvalid)
+		return v, s.rejectContact(tx, ErrInvalid)
 	}
 	if touch {
 		if err = touchTx(tx, id, now, c.AppInfo); err != nil {
 			return v, err
 		}
 	}
-	return v, tx.Commit()
+	return v, s.commitTx(tx)
 }
 
 // PreparePush checks the exact version again at delivery time. A failed
@@ -243,7 +272,7 @@ func (s *Store) CheckDelivery(id, gid string, seq, gen int64, stateOnly, legacy 
 	if err != nil {
 		return 0, 0, err
 	}
-	defer tx.Rollback()
+	defer s.rollbackTx(tx)
 	var current, ends, firstPush int64
 	var acknowledged bool
 	err = tx.QueryRow(`SELECT d.device_seq,g.ends_at,g.last_push_at,g.kind='lease' AND g.last_ack_generation>0
@@ -253,7 +282,7 @@ func (s *Store) CheckDelivery(id, gid string, seq, gen int64, stateOnly, legacy 
  AND (d.protocol_version=1 OR t.access_mode='pool_free' OR g.account_id=CASE WHEN t.access_mode='single' THEN t.single_account_id ELSE t.current_account_id END)
  AND d.dispatch_enabled=1 AND d.excluded_account_id<>g.account_id AND a.generation=?`, gid, id, gen).Scan(&current, &ends, &firstPush, &acknowledged)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && (stateOnly != acknowledged || !legacy && seq != current) {
-		return 0, 0, rejectContact(tx, ErrConflict)
+		return 0, 0, s.rejectContact(tx, ErrConflict)
 	}
 	if err != nil {
 		return 0, 0, err
@@ -263,7 +292,7 @@ func (s *Store) CheckDelivery(id, gid string, seq, gen int64, stateOnly, legacy 
 			return 0, 0, err
 		}
 	}
-	return current, ends, tx.Commit()
+	return current, ends, s.commitTx(tx)
 }
 
 func (s *Store) RecordGrantPush(gid string) error {
@@ -281,10 +310,10 @@ func (s *Store) RecordGrantAck(gid, id string, gen int64) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer s.rollbackTx(tx)
 	_, err = tx.Exec(`UPDATE grants SET last_ack_generation=MAX(last_ack_generation,?) WHERE id=? AND device_id=? AND status IN ('active','returning') AND ? <= (SELECT generation FROM accounts WHERE id=grants.account_id)`, gen, gid, id, gen)
 	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commitTx(tx)
 }
