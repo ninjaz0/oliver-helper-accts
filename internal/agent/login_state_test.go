@@ -90,7 +90,7 @@ func checkNotHosting(t *testing.T, step string, s LocalSnapshot) {
 	if v.StatusText != "未托管" || v.PillTone != "idle" {
 		t.Fatalf("%s: status %q tone %q", step, v.StatusText, v.PillTone)
 	}
-	if len(v.PrimaryActions) != 1 || v.PrimaryActions[0].ID != "connect" || v.PrimaryActions[0].Label != "开始托管" {
+	if len(v.PrimaryActions) != 1 || v.PrimaryActions[0].ID != "connect" || v.PrimaryActions[0].Label != "开启托管" {
 		t.Fatalf("%s: actions %+v", step, v.PrimaryActions)
 	}
 	if v.Lifecycle.StopProgress != "" || v.Lifecycle.StopProgressText != "" {
@@ -162,7 +162,7 @@ func TestRunEnrolledStoppedLoadsCloudAccounts(t *testing.T) {
 	}
 }
 
-// pool_free (or nothing assignable): 「仅本次运行」 without a chosen account must
+// pool_free (or nothing assignable): 「开启托管」 without a chosen account must
 // end with a clear message and a refreshed list, not a generic verdict.
 func TestInteractiveStartWithoutAssignableAccount(t *testing.T) {
 	c, _ := newTestCore(t)
@@ -193,7 +193,7 @@ func TestInteractiveStartWithoutAssignableAccount(t *testing.T) {
 				"deviceSeq": 1, "generation": 0, "endsAt": "", "serverTime": time.Now().UTC().Format(time.RFC3339)})
 		}
 	}
-	gw := newFakeGateway(t, []store.DeviceGrantView{{ID: "g1", AccountID: "a1", Kind: "share", Status: "standby"}}, stream)
+	gw := newFakeGateway(t, nil, stream)
 	configureLife(t, c, gw.URL)
 	startCore(t, c)
 	lifeWait(t, func() bool { return gw.states.Load() >= 1 })
@@ -221,6 +221,35 @@ func TestInteractiveStartWithoutAssignableAccount(t *testing.T) {
 	}
 }
 
+func TestStartRechecksDisplayedGrantWithoutChoosingAnother(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		grants []store.DeviceGrantView
+	}{
+		{"revoked", nil},
+		{"replaced", []store.DeviceGrantView{{ID: "new", Kind: "share", Status: "standby"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, home := newTestCore(t)
+			gw := newFakeGateway(t, tc.grants, nil)
+			configureLife(t, c, gw.URL)
+			startCore(t, c)
+			lifeCall(t, c, "set_hosting_intent", `{"intent":"session"}`)
+			_, err := c.Call(t.Context(), "connect", json.RawMessage(`{"grantId":"old"}`))
+			if err == nil || err.Error() != "目标云端账号不可用或已失效" {
+				t.Fatal("stale start accepted", err)
+			}
+			s := c.Snapshot()
+			if !slices.Equal(s.CloudGrants, tc.grants) || s.ConnectionState != "disconnected" || gw.seen("GET /agent/v2/stream") != 0 {
+				t.Fatal("stale start did not resync safely", s.CloudGrants, s.ConnectionState)
+			}
+			if _, err := os.Stat(filepath.Join(home, "auth.json")); !os.IsNotExist(err) {
+				t.Fatal("stale start changed the login")
+			}
+		})
+	}
+}
+
 // Clicking this device's own active exclusive account in the cloud list is a
 // valid choice; leases in any other state stay rejected.
 func TestSwitchAccountAcceptsOwnActiveLease(t *testing.T) {
@@ -239,6 +268,71 @@ func TestSwitchAccountAcceptsOwnActiveLease(t *testing.T) {
 		t.Fatalf("own active lease rejected: %v", err)
 	}
 	lifeWait(t, func() bool { return gw.seen("GET /agent/v2/stream") > 0 })
+}
+
+func TestSwitchRejectedPublishesUpdatedCloudList(t *testing.T) {
+	c, _ := newTestCore(t)
+	gw := newFakeGateway(t, []store.DeviceGrantView{{ID: "new", Kind: "share", Status: "standby"}}, nil)
+	configureLife(t, c, gw.URL)
+	c.cloudGrants = []store.DeviceGrantView{{ID: "old", Kind: "share", Status: "active"}}
+	c.daemon.state = LocalState{GrantID: "old", Mode: "share", OfflineWiped: true}
+	updates := make(chan LocalSnapshot, 1)
+	defer c.Subscribe(func(event string, data any) {
+		if event == "snapshot" {
+			updates <- data.(LocalSnapshot)
+		}
+	})()
+	if _, err := c.switchAccount(t.Context(), json.RawMessage(`{"source":"cloud","id":"old"}`)); err == nil || err.Error() != "目标云端账号不可用或已失效" {
+		t.Fatal("missing grant accepted", err)
+	}
+	select {
+	case s := <-updates:
+		if len(s.View.SwitcherItems) != 1 || s.View.SwitcherItems[0].TargetID != "new" || s.Grant.GrantID != "old" || !s.OfflineWiped {
+			t.Fatal("incorrect selectable grants or discarded local recovery record", s.View.SwitcherItems)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("failed switch did not update the UI")
+	}
+	if gw.seen("") != 1 || gw.states.Load() != 1 {
+		t.Fatal("failed switch should only query the device list")
+	}
+}
+
+func TestRetiredGrantCannotReappearFromOlderRefresh(t *testing.T) {
+	c, _ := newTestCore(t)
+	started, release := make(chan struct{}), make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = w.Write([]byte(`{"deviceId":"dev","grants":[{"id":"old","kind":"share","status":"active"}]}`))
+	}))
+	defer ts.Close()
+	configureLife(t, c, ts.URL)
+	c.cloudGrants = []store.DeviceGrantView{{ID: "old", Kind: "share", Status: "active"}, {ID: "keep", Kind: "share", Status: "standby"}}
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.refreshCloudGrants(t.Context())
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("list request never started")
+	}
+	c.retireCloudGrant(t.Context(), c.daemon, "old")
+	c.retireCloudGrant(t.Context(), &Daemon{}, "keep")
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	s := c.Snapshot()
+	if len(s.CloudGrants) != 1 || s.CloudGrants[0].ID != "keep" || len(s.View.SwitcherItems) != 1 || s.View.SwitcherItems[0].TargetID != "keep" {
+		t.Fatal("stale refresh or old stream changed the current grants", s.CloudGrants)
+	}
 }
 
 func TestInspectCloudWithoutHosting(t *testing.T) {

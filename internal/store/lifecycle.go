@@ -142,6 +142,20 @@ func (s *Store) TouchDeviceHeartbeat(id string, info *AppInfo) error {
 	return err
 }
 
+// RecordClientPresence is only for display. Reading the account list cannot
+// renew a lease (last_seen_at), enable dispatch or activate a connection.
+func (s *Store) RecordClientPresence(id, local string) error {
+	switch local {
+	case "switching", "cleanup", "clean", "conflict", "installed", "unconfirmed":
+	default:
+		local = ""
+	}
+	now := s.now().Unix()
+	_, err := s.db.Exec(`UPDATE devices SET last_client_seen_at=?,client_local_state=?
+ WHERE id=? AND status='active' AND (last_client_seen_at<? OR (last_client_seen_at=? AND client_local_state<>?))`, now, local, id, now, now, local)
+	return err
+}
+
 // CheckContact validates and renews in one immediate transaction. In particular
 // a resume request cannot discover and silently adopt a replacement grant.
 func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {

@@ -135,6 +135,17 @@ func TestDesktopReturnStepper(t *testing.T) {
 	}
 }
 
+func TestDesktopRunningBeforeInventory(t *testing.T) {
+	for _, s := range []LocalSnapshot{{DesktopRunning: true}, {AppInfo: store.AppInfo{DesktopAppRunning: true}}} {
+		if got := components(s)[1]; got.State != "ok" || got.StateText != "运行中" {
+			t.Errorf("running desktop shown as missing before first probe: %+v", got)
+		}
+	}
+	if got := components(LocalSnapshot{AppInfo: store.AppInfo{CodexHomes: []string{}}})[1]; got.State != "missing" {
+		t.Errorf("absent desktop shown as installed: %+v", got)
+	}
+}
+
 func TestDesktopComponentsAndHomes(t *testing.T) {
 	s := LocalSnapshot{
 		AppInfo:        store.AppInfo{CodexCLIVersion: "0.50.0", DesktopAppName: "ChatGPT", DesktopAppVersion: "1.2"},
@@ -304,10 +315,58 @@ func TestLifecycleView(t *testing.T) {
 	}
 }
 
+func TestStartActionUsesDisplayedCloudGrants(t *testing.T) {
+	first := store.DeviceGrantView{ID: "g1", AccountID: "a1", Kind: "share", Status: "standby"}
+	second := store.DeviceGrantView{ID: "g2", AccountID: "a2", Kind: "share", Status: "active"}
+	lease := store.DeviceGrantView{ID: "lease", Kind: "lease", Status: "active"}
+	closed := store.DeviceGrantView{ID: "closed", Kind: "lease", Status: "returning"}
+	for _, tt := range []struct {
+		name, mode string
+		grants     []store.DeviceGrantView
+		target     string
+		choose     bool
+	}{
+		{"personal only", store.AccessPoolFree, nil, "", false},
+		{"one standby", store.AccessPoolFree, []store.DeviceGrantView{first}, "g1", false},
+		{"one active", store.AccessPoolFree, []store.DeviceGrantView{second}, "g2", false},
+		{"one exclusive", store.AccessPoolFree, []store.DeviceGrantView{lease}, "lease", false},
+		{"ignore closed", store.AccessPoolFree, []store.DeviceGrantView{closed, first}, "g1", false},
+		{"explicit choice", store.AccessPoolFree, []store.DeviceGrantView{first, second}, "", true},
+		{"single policy", store.AccessSingle, []store.DeviceGrantView{first}, "", false},
+		{"managed policy", store.AccessPoolManaged, []store.DeviceGrantView{first, second}, "", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := LocalSnapshot{
+				Enrolled: true, ConnectionState: "disconnected", TenantAccessMode: tt.mode,
+				Lifecycle:   LifecycleSnapshot{ProtocolVersion: 2, HostMode: "none", Intent: "stopped"},
+				CloudGrants: tt.grants, Grant: GrantSnapshot{GrantID: "old", Mode: "share"},
+				PersonalAccounts: []PersonalSlotMeta{{ID: "personal"}}, LastError: errNoGrant.Error(),
+			}
+			v := BuildSnapshotView(s, time.Now())
+			if v.ChooseHostingAccount != tt.choose || slices.Contains(noticeIDs(v.Notices), "last_error") != (len(tt.grants) == 0) {
+				t.Fatalf("choice=%v notices=%v", v.ChooseHostingAccount, v.Notices)
+			}
+			if tt.choose {
+				if len(v.PrimaryActions) != 0 || len(v.SwitcherItems) != 3 {
+					t.Fatal("ambiguous start must use the visible rows")
+				}
+				return
+			}
+			if len(v.PrimaryActions) != 1 || v.PrimaryActions[0].ID != "connect" {
+				t.Fatal(v.PrimaryActions)
+			}
+			p := v.PrimaryActions[0].Params
+			if (p == nil) != (tt.target == "") || p != nil && p.GrantID != tt.target {
+				t.Fatalf("params=%+v, want grant %q", p, tt.target)
+			}
+		})
+	}
+}
+
 func TestLifecycleNoticeIDsAndExplicitStart(t *testing.T) {
 	s := LocalSnapshot{Enrolled: true, ConnectionState: "disconnected", Lifecycle: LifecycleSnapshot{ProtocolVersion: 2, HostMode: "none", Intent: "stopped"}}
 	v := BuildSnapshotView(s, time.Now())
-	if len(v.PrimaryActions) != 1 || v.PrimaryActions[0].ID != "connect" || v.PrimaryActions[0].Label != "仅本次运行" {
+	if len(v.PrimaryActions) != 1 || v.PrimaryActions[0].ID != "connect" || v.PrimaryActions[0].Label != "开启托管" {
 		t.Fatal(v.PrimaryActions)
 	}
 	s.Lifecycle.ServerUpgradeRequired = true
@@ -359,21 +418,21 @@ func TestUserErrorText(t *testing.T) {
 // 「未托管」 with a start button, not 「离线」 with an auto-reconnect promise.
 func TestV2NotHostingView(t *testing.T) {
 	now := time.Now()
-	for _, tc := range []struct{ hostMode, label string }{{"session", "仅本次运行"}, {"none", "仅本次运行"}, {"background", "开始托管"}, {"embedded", "开始托管"}} {
-		s := LocalSnapshot{Enrolled: true, ConnectionState: "disconnected", Lifecycle: LifecycleSnapshot{ProtocolVersion: 2, HostMode: tc.hostMode, Intent: "stopped"},
+	for _, hostMode := range []string{"session", "none", "background", "embedded"} {
+		s := LocalSnapshot{Enrolled: true, ConnectionState: "disconnected", Lifecycle: LifecycleSnapshot{ProtocolVersion: 2, HostMode: hostMode, Intent: "stopped"},
 			CloudGrants: []store.DeviceGrantView{{ID: "g", Kind: "share", Status: "standby", Email: "a@example.com"}}}
 		v := BuildSnapshotView(s, now)
 		if v.StatusText != "未托管" || v.PillTone != "idle" || v.StatusTone != "neutral" {
-			t.Errorf("%s: status %q %q %q", tc.hostMode, v.StatusText, v.PillTone, v.StatusTone)
+			t.Errorf("%s: status %q %q %q", hostMode, v.StatusText, v.PillTone, v.StatusTone)
 		}
-		if len(v.PrimaryActions) != 1 || v.PrimaryActions[0].ID != "connect" || v.PrimaryActions[0].Label != tc.label {
-			t.Errorf("%s: actions %+v", tc.hostMode, v.PrimaryActions)
+		if len(v.PrimaryActions) != 1 || v.PrimaryActions[0].ID != "connect" || v.PrimaryActions[0].Label != "开启托管" {
+			t.Errorf("%s: actions %+v", hostMode, v.PrimaryActions)
 		}
 		if ids := noticeIDs(v.Notices); slices.Contains(ids, "offline") || len(ids) != 0 {
-			t.Errorf("%s: notices %v", tc.hostMode, ids)
+			t.Errorf("%s: notices %v", hostMode, ids)
 		}
 		if v.Lifecycle.StopProgress != "" || len(v.SwitcherItems) != 1 {
-			t.Errorf("%s: stop %q items %d", tc.hostMode, v.Lifecycle.StopProgress, len(v.SwitcherItems))
+			t.Errorf("%s: stop %q items %d", hostMode, v.Lifecycle.StopProgress, len(v.SwitcherItems))
 		}
 	}
 
@@ -442,5 +501,30 @@ func TestLastErrorNotice(t *testing.T) {
 		if slices.Contains(noticeIDs(BuildSnapshotView(s, now).Notices), "last_error") {
 			t.Errorf("%s: duplicate last_error notice", name)
 		}
+	}
+}
+
+func TestDesktopShowsOneRecoveryAction(t *testing.T) {
+	s := LocalSnapshot{Enrolled: true, ConnectionState: "disconnected", DesktopHint: true, DesktopRunning: true, OfflineWiped: true, LastError: busyLogin,
+		Lifecycle: LifecycleSnapshot{ProtocolVersion: 2, Intent: "stopped", PendingReturn: &PendingReturn{ReceiptStatus: "returned"}, StopProgress: "unconfirmed"}}
+	for phase, action := range map[string]string{"waiting_cleanup": "重试清理", "waiting_install": "重试", "waiting_personal": "重试", "open_failed": "打开 ChatGPT", "install": "", "cleanup": "", "reopening": ""} {
+		s.Lifecycle.DesktopPhase = phase
+		v := BuildSnapshotView(s, time.Now())
+		if len(v.Notices) != 1 || v.Notices[0].ID != "desktop_transition" || v.Notices[0].ActionLabel != action || v.Lifecycle.CanEnableHosting || v.Lifecycle.StatusLine != "" || v.Notice != nil || len(v.PrimaryActions) > 0 {
+			t.Fatalf("%s: unexpected notices %+v", phase, v.Notices)
+		}
+		if phase == "waiting_cleanup" && !strings.Contains(v.Notices[0].Text, "云端已停用") {
+			t.Fatal("cloud receipt missing")
+		}
+	}
+	s.Lifecycle.Conflicts = map[string]string{"/test": changedLogin}
+	v := BuildSnapshotView(s, time.Now())
+	if len(v.Notices) != 1 || v.Notices[0].ID != "lifecycle_conflict" || v.Lifecycle.DesktopPhase != "" {
+		t.Fatal("ownership should take priority")
+	}
+	s = LocalSnapshot{Enrolled: true, DesktopRunning: true, DesktopHint: true, ConnectionState: "online", ActiveAccount: ActiveAccountRef{Source: "cloud", ID: "g"}, Lifecycle: LifecycleSnapshot{ProtocolVersion: 2, Phase: "active"}}
+	v = BuildSnapshotView(s, time.Now())
+	if v.StatusText != "托管中" || len(v.Notices) != 0 {
+		t.Fatal("running alone produced a warning")
 	}
 }

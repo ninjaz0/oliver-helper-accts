@@ -4,7 +4,7 @@ import {
   statusPill, accountRow, groupHeader, swapChip, confirmDrawer, swapDrawer,
   NoticeQueue, noticeSlot, renderNoticeSlot, renderUpdateBar,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
-  lifecycleOf, isReadOnly, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitContent,
+  lifecycleOf, isReadOnly, accountsLocked, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitContent,
 } from './ui.js';
 
 const MAX_HEIGHT = 560;
@@ -84,7 +84,7 @@ function render() {
   const ro = isReadOnly(v);
   renderHead(v);
   // Read-only rejects every write (contract §4): a confirm drawer left open would only fail.
-  if (ro && S.drawer && S.drawer !== 'quit') closeDrawers(true, true);
+  if ((ro || lc.conflicts?.length) && S.drawer && S.drawer !== 'quit') closeDrawers(true, true);
   const list = notices.items(v, session.coreError, { exclude: lifecycleTexts(lc), readOnly: ro });
   renderNoticeSlot(slot, list, notices.page, noticeHandlers);
   renderLifecycle(life, v, {
@@ -135,13 +135,14 @@ function renderHead(v) {
 }
 
 function rowsFor(items, v, listEl) {
-  const locked = !!S.busy || v.isReturnInFlight || isReadOnly(v);
+  const locked = !!S.busy || accountsLocked(v);
   listEl.classList.toggle('is-locked', locked);
   const hintId = hintRowId(v);
   const nodes = [];
   for (const item of items) {
     nodes.push(accountRow(item, {
       mode: 'popover',
+      disabled: accountsLocked(v),
       switching: S.busy === 'switch:' + item.id,
       onClick: onRowClick,
     }));
@@ -168,10 +169,10 @@ function renderCard(snap, v) {
       local.length ? h('div', { class: 'empty-state__sub' }, '本机账号仍可在下方切换') : null));
   } else {
     const chip = swapChip(v.swapControl, {
-      disabled: !!S.busy || v.isReturnInFlight || isReadOnly(v),
+      disabled: !!S.busy || accountsLocked(v),
       onClick: () => toggleDrawer('swap'),
     });
-    if (cloud.length || chip) nodes.push(groupHeader('云端', chip));
+    if (cloud.length || chip) nodes.push(groupHeader(v.chooseHostingAccount ? '云端 · 选择账号开启托管' : '云端', chip));
     if (chip) nodes.push(swap.el);
     if (cloud.length) nodes.push(rowsFor(cloud, v, cloudList));
     else nodes.push(h('div', { class: 'list-empty' }, snap.cloudListHint || '暂无可用账号'));
@@ -329,7 +330,7 @@ function runAction(a) {
     toggleDrawer('return');
     return;
   }
-  op(a.id, () => call(a.id));
+  op(a.id, () => call(a.id, a.params));
 }
 
 async function doReturn() {
@@ -342,7 +343,7 @@ async function doReturn() {
 
 function onRowClick(item) {
   const v = session.view;
-  if (!v || S.busy || v.isReturnInFlight || item.isActive || isReadOnly(v)) return;
+  if (!v || S.busy || item.isActive || accountsLocked(v)) return;
   if (v.hasActiveLease) {
     if (S.drawer && S.drawer.type === 'switch' && S.drawer.item.id === item.id) closeDrawers();
     else openDrawer({ type: 'switch', item });

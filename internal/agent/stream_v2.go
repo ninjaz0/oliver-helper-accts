@@ -16,10 +16,11 @@ import (
 )
 
 var errVerdict = errors.New("无法核准当前授权，已暂停托管")
+var errDeviceRevoked = errors.New("设备授权已撤销，请重新登录")
 
 // errNoGrant ends an interactive start without a chosen account when the
 // server has nothing to assign automatically (e.g. a pool_free tenant).
-var errNoGrant = errors.New("暂无可自动分配的云端账号，请在下方选择可用账号或联系管理员")
+var errNoGrant = errors.New("这台设备暂无可用的云端账号，请在门户查看分配情况或联系管理员")
 var errReturning = errors.New("授权需要归还")
 
 type sentAt struct{ wall, mono time.Time }
@@ -93,7 +94,7 @@ func (c *Core) deadlineLoop(ctx context.Context) {
 			c.mu.Lock()
 			d := c.daemon
 			c.mu.Unlock()
-			if err := c.cleanup(d); err != nil {
+			if err := c.cleanup(d); err != nil && !errors.Is(err, context.Canceled) {
 				c.invalidate()
 			}
 		}
@@ -130,13 +131,16 @@ func readV2(ctx context.Context, conn *websocket.Conn) (hub.ServerMessage, error
 }
 
 type v2Stream struct {
-	core     *Core
-	d        *Daemon
-	epoch    uint64
-	cfg      UIConfig
-	conn     *websocket.Conn
-	target   TargetGrant
-	verified hub.ServerMessage
+	core       *Core
+	d          *Daemon
+	epoch      uint64
+	cfg        UIConfig
+	conn       *websocket.Conn
+	target     TargetGrant
+	verified   hub.ServerMessage
+	change     *hub.ServerMessage
+	firstLease *leaseDelivery
+	readFrame  func(context.Context) (hub.ServerMessage, error)
 }
 
 func (s *v2Stream) current(ctx context.Context) bool {
@@ -149,7 +153,29 @@ func (s *v2Stream) allowed(ctx context.Context) error {
 	if !s.current(ctx) || c.confirm != nil && !c.confirm.valid(c.clock()) {
 		return errVerdict
 	}
-	return c.checkHomes(s.d)
+	return s.checkHomes()
+}
+
+// Read-only authorization checks never require an application to quit.
+func (s *v2Stream) checkHomes() error {
+	c := s.core
+	if err := c.verifyFiles(s.d); err != nil {
+		return err
+	}
+	// Never ask an app to quit for an unsupported login or malformed config.
+	for _, home := range s.d.Writer.Homes {
+		if _, err := ReadMarker(home); err == nil {
+			continue
+		}
+		auth, cfg, err := readHome(home)
+		_, _, _, ok := personalIdentity(auth)
+		_, configErr := credentialStore(cfg)
+		if err != nil || configErr != nil || auth != nil && !ok {
+			c.conflict(home, changedLogin)
+			return errors.Join(errors.New(changedLogin), c.saveLife())
+		}
+	}
+	return nil
 }
 
 func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint64) error {
@@ -160,6 +186,19 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		s := &v2Stream{core: c, d: d, epoch: epoch}
 		c.lifeMu.Lock()
 		if !s.current(ctx) {
+			if c.life.Epoch == epoch && c.life.Op != nil && (c.desk.phase == "cleanup" || c.desk.phase == "waiting_cleanup") {
+				waiting := c.desk.phase == "waiting_cleanup"
+				c.lifeMu.Unlock()
+				if waiting {
+					return errDesktopBusy
+				}
+				select {
+				case <-time.After(100 * time.Millisecond):
+					continue
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
 			c.lifeMu.Unlock()
 			return errVerdict
 		}
@@ -168,6 +207,9 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		c.mu.Unlock()
 		if t := c.life.TargetGrant; t != nil {
 			s.target = *t
+			if pending := c.desk.firstLease; pending != nil && pending.epoch == epoch && t.Mode == "lease" && t.GrantID == pending.grant {
+				s.firstLease = pending
+			}
 		}
 		streamCtx, cancel := context.WithCancel(ctx)
 		c.cancelStream = cancel
@@ -191,6 +233,10 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			}
 			conn.CloseNow()
 		}
+		// Deadline cleanup cancels this connection, not the user's target.
+		if streamCtx.Err() != nil && ctx.Err() == nil {
+			err = context.Canceled
+		}
 		cancel()
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -200,7 +246,8 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		if res != nil {
 			status = res.StatusCode
 		}
-		cert := status == 401 || status == 403 || websocket.CloseStatus(err) == hub.CloseCodeCertExpired || websocket.CloseStatus(err) == hub.CloseCodeDeviceRevoked
+		revoked := errors.Is(err, errDeviceRevoked) || websocket.CloseStatus(err) == hub.CloseCodeDeviceRevoked
+		cert := status == 401 || status == 403 || websocket.CloseStatus(err) == hub.CloseCodeCertExpired || revoked
 		c.lifeMu.Lock()
 		c.cancelStream = nil
 		if c.life.Epoch != epoch {
@@ -215,15 +262,45 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		if cert {
 			terminal = true
 			err = certExpiredError()
+			if revoked {
+				err = errDeviceRevoked
+				c.mu.Lock()
+				c.supersedeGrantReadsLocked()
+				c.cloudGrants = nil
+				c.mu.Unlock()
+			}
+		}
+		if errors.Is(err, errDesktopBusy) {
+			c.confirm = nil
+			c.lifeMu.Unlock()
+			return err
+		}
+		// A replacement confirmation authorizes only the new grant. A
+		// network failure before delivery cannot extend the displaced login.
+		if !terminal && c.life.ReplacingGrant != "" && c.life.Op == nil {
+			if e := c.cleanup(d); e != nil {
+				c.lifeMu.Unlock()
+				return e
+			}
+			if c.life.Op != nil {
+				c.lifeMu.Unlock()
+				return errDesktopBusy
+			}
 		}
 		if terminal || len(c.life.Conflicts) != 0 {
 			if errors.Is(err, errReturning) {
 				c.queueReturn(d.CurrentState(), "user_return")
 				c.life.TargetGrant = nil
 			}
+			if errors.Is(err, errVerdict) && len(c.life.Conflicts) == 0 || cert {
+				c.life.TargetGrant = nil
+			}
 			if e := c.cleanup(d); e != nil {
 				err = e
 			}
+			// The existing revoked notification asserts that local cleanup
+			// finished. A blocked cleanup must keep its own recovery prompt.
+			restored := errors.Is(err, errDeviceRevoked) && c.life.Op == nil && len(c.life.Conflicts) == 0 && !c.invalidLife
 			c.lifeMu.Unlock()
 			if errors.Is(err, errReturning) {
 				select {
@@ -231,7 +308,9 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 				default:
 				}
 			}
-			if cert {
+			if restored {
+				d.emit(DaemonEvent{Kind: "revoked", Detail: errDeviceRevoked.Error()})
+			} else if cert && !revoked {
 				d.emit(DaemonEvent{Kind: "cert_expired"})
 			}
 			return err
@@ -254,13 +333,23 @@ func (s *v2Stream) exchange(ctx context.Context, out hub.AgentMessage, kind stri
 	defer cancel()
 	var frame any = out
 	if out.Type == "verify" {
-		frame = map[string]any{"type": out.Type, "reqId": out.ReqID, "grantId": out.GrantID, "mode": out.Mode, "intent": out.Intent, "generation": out.Generation, "deviceSeq": out.DeviceSeq}
+		frame = map[string]any{"type": out.Type, "reqId": out.ReqID, "grantId": out.GrantID, "mode": out.Mode, "intent": out.Intent, "generation": out.Generation, "deviceSeq": out.DeviceSeq, "acceptChanges": true}
+		if out.Intent == "replace" {
+			frame.(map[string]any)["previousGrantId"] = out.PreviousGrantID
+			frame.(map[string]any)["accountId"] = out.AccountID
+		}
 	}
 	if err := wsjson.Write(ctx, s.conn, frame); err != nil {
 		return hub.ServerMessage{}, sent, err
 	}
 	for {
-		m, err := readV2(ctx, s.conn)
+		var m hub.ServerMessage
+		var err error
+		if s.readFrame != nil {
+			m, err = s.readFrame(ctx)
+		} else {
+			m, err = readV2(ctx, s.conn)
+		}
 		if err != nil {
 			return m, sent, err
 		}
@@ -270,11 +359,17 @@ func (s *v2Stream) exchange(ctx context.Context, out hub.AgentMessage, kind stri
 		if m.Type == "welcome" || m.Type == "ping" || m.Type == "grants_updated" {
 			continue
 		}
+		if s.change != nil && m.Type == "heartbeat_ack" && m.ConnID == s.verified.ConnID && sameGrant(s.verified, m) && m.Decision == "active" {
+			continue
+		}
 		if m.ReqID != out.ReqID || m.Type != kind {
 			return m, sent, errVerdict
 		}
 		if kind != "upload_ack" && (m.DeviceID != s.cfg.DeviceID || s.cfg.TenantID != "" && m.TenantID != s.cfg.TenantID || s.target.TenantID != "" && m.TenantID != s.target.TenantID || m.DeviceSeq < out.DeviceSeq) {
 			return m, sent, errVerdict
+		}
+		if (kind == "verify_result" || kind == "activated") && m.GrantID == out.GrantID && closedDecision(m.Decision) {
+			s.core.retireCloudGrant(ctx, s.d, m.GrantID)
 		}
 		return m, sent, nil
 	}
@@ -292,9 +387,22 @@ func (s *v2Stream) handshake(ctx context.Context, selected string) error {
 	if !interactive && (s.target.ServerURL != s.cfg.ServerURL || s.target.DeviceID != s.cfg.DeviceID) {
 		return errVerdict
 	}
+	if p := s.firstLease; p != nil && st.GrantID != p.grant {
+		q.Generation = p.generation
+		q.DeviceSeq = p.seq
+	}
+	if m := s.change; m != nil {
+		q.Intent = "replace"
+		q.PreviousGrantID = m.PreviousGrantID
+		q.AccountID = m.AccountID
+		q.DeviceSeq = m.DeviceSeq
+	}
 	v, _, err := s.exchange(ctx, q, "verify_result")
 	if err != nil {
 		return err
+	}
+	if s.change != nil && !sameGrant(*s.change, v) {
+		return errVerdict
 	}
 	if v.Decision == "returning" && v.GrantID == st.GrantID {
 		return errReturning
@@ -356,7 +464,10 @@ func (s *v2Stream) handshake(ctx context.Context, selected string) error {
 			return errVerdict
 		}
 	} else if v.Mode == "lease" && !interactive {
-		return errVerdict
+		p := s.firstLease
+		if p == nil || p.epoch != s.epoch || p.grant != v.GrantID || p.account != v.AccountID || p.generation != v.Generation || p.seq != v.DeviceSeq {
+			return errVerdict
+		}
 	}
 	if v.EndsAt != "" {
 		end, err := time.Parse(time.RFC3339, v.EndsAt)
@@ -373,7 +484,7 @@ func (s *v2Stream) handshake(ctx context.Context, selected string) error {
 	if err != nil {
 		return err
 	}
-	if !sameGrant(v, ack) || ack.Generation != v.Generation {
+	if !sameGrant(v, ack) || ack.Generation != v.Generation || s.change != nil && s.change.ConnID != ack.ConnID {
 		return errVerdict
 	}
 	a, err := confirmed(ack, sent)
@@ -382,7 +493,7 @@ func (s *v2Stream) handshake(ctx context.Context, selected string) error {
 	}
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
-	if !s.current(ctx) || !a.valid(c.clock()) || c.confirm != nil && !c.confirm.valid(c.clock()) || c.checkHomes(d) != nil {
+	if !s.current(ctx) || !a.valid(c.clock()) || c.confirm != nil && !c.confirm.valid(c.clock()) || s.checkHomes() != nil {
 		return errVerdict
 	}
 	if v.Mode == "lease" && st.GrantID == v.GrantID {
@@ -401,6 +512,10 @@ func (s *v2Stream) handshake(ctx context.Context, selected string) error {
 	c.confirm = a
 	c.upgradeRequired = false
 	c.life.TargetGrant = &TargetGrant{s.cfg.ServerURL, ack.TenantID, ack.DeviceID, ack.GrantID, ack.Mode}
+	c.life.ReplacingGrant = ""
+	if st.Mode == "share" && !st.OfflineWiped && st.GrantID != ack.GrantID {
+		c.life.ReplacingGrant = st.GrantID
+	}
 	c.mu.Lock()
 	c.cfg.TenantID = ack.TenantID
 	err = c.saveConfigLocked()
@@ -412,6 +527,10 @@ func (s *v2Stream) handshake(ctx context.Context, selected string) error {
 }
 func sameGrant(v, m hub.ServerMessage) bool {
 	return m.DeviceID == v.DeviceID && m.TenantID == v.TenantID && m.GrantID == v.GrantID && m.AccountID == v.AccountID && m.DeviceSeq == v.DeviceSeq && m.Mode == v.Mode
+}
+
+func closedDecision(decision string) bool {
+	return decision == "revoked" || decision == "lost" || decision == "returning"
 }
 
 func (s *v2Stream) active(ctx context.Context) error {
@@ -436,10 +555,57 @@ func (s *v2Stream) active(ctx context.Context) error {
 			}
 		}
 	}()
+	// There is only one websocket reader, including during re-verification.
+	s.readFrame = func(ctx context.Context) (hub.ServerMessage, error) {
+		select {
+		case <-ctx.Done():
+			return hub.ServerMessage{}, ctx.Err()
+		case r := <-frames:
+			return r.msg, r.err
+		}
+	}
 	beat := time.NewTicker(d.HeartbeatSec)
 	defer beat.Stop()
 	watch := time.NewTicker(d.WatchPeriod)
 	defer watch.Stop()
+	// File transitions may spend seconds waiting for a graceful quit. Keep
+	// this loop reading: a revoke/stop must cancel an in-flight installation.
+	type applied struct {
+		ack hub.AgentMessage
+		err error
+	}
+	// Do not let heartbeats for a new grant keep a displaced login on
+	// disk indefinitely when the corresponding push never arrives.
+	deliveryDeadline := func() <-chan time.Time {
+		st := d.CurrentState()
+		if st.Mode == "share" && st.GrantID != "" && st.GrantID != v.GrantID && !st.OfflineWiped {
+			return time.After(d.heartbeatTimeout())
+		}
+		return nil
+	}
+	delivery := deliveryDeadline()
+	var applying chan applied
+	var abort context.CancelFunc
+	var queued *hub.ServerMessage
+	startApply := func(m hub.ServerMessage) {
+		child, stop := context.WithCancel(ctx)
+		abort = stop
+		done := make(chan applied, 1)
+		applying = done
+		go func() {
+			ack, err := s.apply(child, m)
+			done <- applied{ack, err}
+		}()
+	}
+	cancelApply := func() {
+		if applying != nil {
+			abort()
+			<-applying
+			applying = nil
+		}
+		queued = nil
+	}
+	defer cancelApply()
 	var req, uploadID string
 	var sent sentAt
 	var timeout <-chan time.Time
@@ -455,6 +621,24 @@ func (s *v2Stream) active(ctx context.Context) error {
 			return ctx.Err()
 		case <-timeout:
 			return context.DeadlineExceeded
+		case <-delivery:
+			return context.DeadlineExceeded
+		case a := <-applying:
+			abort()
+			applying = nil
+			if errors.Is(a.err, errDesktopBusy) {
+				return a.err
+			}
+			if a.err != nil {
+				return errVerdict
+			}
+			if err := send(a.ack); err != nil {
+				return err
+			}
+			if queued != nil {
+				startApply(*queued)
+				queued = nil
+			}
 		case <-beat.C:
 			c.lifeMu.Lock()
 			valid := s.current(ctx) && c.confirm.valid(c.clock())
@@ -478,11 +662,14 @@ func (s *v2Stream) active(ctx context.Context) error {
 				}
 			}
 		case <-watch.C:
+			if applying != nil {
+				continue
+			}
 			if v.Mode == "share" {
 				st := d.CurrentState()
 				if !st.OfflineWiped && st.GrantID == v.GrantID {
 					c.lifeMu.Lock()
-					valid := s.current(ctx) && c.confirm.valid(c.clock()) && c.verifyFiles(d, false) == nil
+					valid := s.current(ctx) && c.confirm.valid(c.clock()) && c.verifyFiles(d) == nil
 					c.lifeMu.Unlock()
 					if !valid {
 						return errVerdict
@@ -514,6 +701,9 @@ func (s *v2Stream) active(ctx context.Context) error {
 				if req == "" || m.ReqID != req || m.ConnID != v.ConnID {
 					continue
 				}
+				if m.GrantID == v.GrantID && m.DeviceID == v.DeviceID && m.TenantID == v.TenantID && m.DeviceSeq >= v.DeviceSeq && closedDecision(m.Decision) {
+					c.retireCloudGrant(ctx, d, v.GrantID)
+				}
 				if m.Decision == "returning" && m.GrantID == v.GrantID {
 					return errReturning
 				}
@@ -534,12 +724,16 @@ func (s *v2Stream) active(ctx context.Context) error {
 				req = ""
 				timeout = nil
 			case "token_push", "grant_state":
-				ack, err := s.apply(ctx, m)
-				if err != nil {
-					return errVerdict
-				}
-				if err = send(ack); err != nil {
-					return err
+				delivery = nil
+				if applying != nil {
+					if m.GrantID != v.GrantID || m.Mode != v.Mode || m.DeviceSeq != v.DeviceSeq || m.AccountID != v.AccountID {
+						return errVerdict
+					}
+					if queued == nil || m.Generation >= queued.Generation {
+						queued = &m
+					}
+				} else {
+					startApply(m)
 				}
 			case "upload_ack":
 				if m.ReqID == uploadID && uploadID != "" && m.OK && m.GrantID == v.GrantID && m.AccountID == v.AccountID {
@@ -553,17 +747,50 @@ func (s *v2Stream) active(ctx context.Context) error {
 					}
 					c.lifeMu.Unlock()
 				}
+			case "grant_changed":
+				if m.DeviceSeq <= v.DeviceSeq {
+					continue
+				}
+				if m.ConnID != v.ConnID || m.DeviceID != v.DeviceID || m.TenantID != v.TenantID || m.PreviousGrantID != v.GrantID || v.Mode != m.Mode || m.AccountID == "" || m.GrantID == "" || (v.GrantID == m.GrantID && v.AccountID != m.AccountID) {
+					return errVerdict
+				}
+				if v.Mode == "share" && m.GrantID != v.GrantID {
+					c.retireCloudGrant(ctx, d, v.GrantID)
+				}
+				cancelApply()
+				if v.Mode == "lease" {
+					if v.GrantID != m.GrantID {
+						return errVerdict
+					}
+					// Resume the same lease on a fresh stream so outstanding restricted
+					// uploads are reconciled by the ordinary generation checks.
+					return errors.New("正在重新核验独占授权")
+				}
+				s.target = TargetGrant{s.cfg.ServerURL, m.TenantID, m.DeviceID, m.GrantID, m.Mode}
+				s.change = &m
+				if err := s.handshake(ctx, ""); err != nil {
+					return errVerdict
+				}
+				s.change = nil
+				v = s.verified
+				delivery = deliveryDeadline()
+				req, uploadID, timeout = "", "", nil
+				d.emit(DaemonEvent{Kind: "grants_updated"})
 			case "grants_updated":
 				d.emit(DaemonEvent{Kind: "grants_updated"})
 			case "lease_return":
 				if m.GrantID == v.GrantID && (m.DeviceSeq == 0 || m.DeviceSeq >= v.DeviceSeq) {
+					c.retireCloudGrant(ctx, d, v.GrantID)
 					return errReturning
 				}
 			case "wipe":
 				if m.GrantID == v.GrantID && (m.DeviceSeq == 0 || m.DeviceSeq >= v.DeviceSeq) {
+					c.retireCloudGrant(ctx, d, v.GrantID)
 					return errVerdict
 				}
-			case "revoked", "error":
+			case "revoked":
+				return errDeviceRevoked
+			case "error":
 				return errVerdict
 			}
 		}
@@ -578,7 +805,7 @@ func (s *v2Stream) apply(ctx context.Context, m hub.ServerMessage) (hub.AgentMes
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
 	var ack hub.AgentMessage
-	if !s.current(ctx) || !c.confirm.valid(c.clock()) || c.confirm.connID != v.ConnID || m.GrantID != v.GrantID || m.Mode != v.Mode || m.AccountID != v.AccountID || m.DeviceSeq != v.DeviceSeq || m.Generation < c.confirm.generation || !c.confirm.shorten(m.EndsAt) || !c.confirm.valid(c.clock()) || c.checkHomes(d) != nil {
+	if !s.current(ctx) || !c.confirm.valid(c.clock()) || c.confirm.connID != v.ConnID || m.GrantID != v.GrantID || m.Mode != v.Mode || m.AccountID != v.AccountID || m.DeviceSeq != v.DeviceSeq || m.Generation < c.confirm.generation || !c.confirm.shorten(m.EndsAt) || !c.confirm.valid(c.clock()) || s.checkHomes() != nil {
 		return ack, errVerdict
 	}
 	st := d.CurrentState()
@@ -590,6 +817,13 @@ func (s *v2Stream) apply(ctx context.Context, m hub.ServerMessage) (hub.AgentMes
 			if st.Generation < m.Generation {
 				return ack, errVerdict
 			}
+			if st.DeviceSeq != m.DeviceSeq || st.EndsAt != m.EndsAt {
+				var err error
+				d.serial(func() { d.state.DeviceSeq = m.DeviceSeq; d.state.updateMetadata(m); err = d.saveLocalStateLocked() })
+				if err != nil {
+					return ack, err
+				}
+			}
 			return hub.AgentMessage{Type: "ack", OK: true, Generation: st.Generation, GrantID: st.GrantID, AccountID: st.AccountID}, nil
 		}
 		if d.offlinePark == nil && (m.Type == "grant_state" || m.AccessToken == "" || !validLeasePush(m)) {
@@ -600,6 +834,29 @@ func (s *v2Stream) apply(ctx context.Context, m hub.ServerMessage) (hub.AgentMes
 		}
 	} else if m.Type != "token_push" || m.AccessToken == "" {
 		return ack, errVerdict
+	}
+	installed := st.GrantID == m.GrantID && st.AccountID == m.AccountID && st.Mode == m.Mode && !st.OfflineWiped && !st.ReturnWiped
+	if !installed {
+		if st.Mode == "lease" && st.GrantID != "" && st.GrantID != m.GrantID {
+			return ack, errVerdict
+		}
+		finish, err := c.enterDesktopLocked(ctx, "install")
+		if err != nil {
+			if errors.Is(err, errDesktopBusy) && m.Mode == "lease" && m.GrantID != st.GrantID {
+				c.desk.firstLease = &leaseDelivery{s.epoch, m.GrantID, m.AccountID, m.DeviceSeq, m.Generation}
+			}
+			return ack, err
+		}
+		defer finish()
+		// The reader continues to process revocations while the app quits.
+		if !s.current(ctx) || !c.confirm.valid(c.clock()) || c.confirm.connID != v.ConnID || c.confirm.grantID != v.GrantID || m.Generation < c.confirm.generation || s.checkHomes() != nil {
+			return ack, errVerdict
+		}
+		if st.GrantID != "" && st.GrantID != m.GrantID && !st.OfflineWiped {
+			if err = c.restoreHomes(d, true); err != nil || !s.current(ctx) || !c.confirm.valid(c.clock()) {
+				return ack, errVerdict
+			}
+		}
 	}
 	if err := c.beginOp("applying", m.GrantID, d.Writer.Homes); err != nil {
 		return ack, err
@@ -621,7 +878,11 @@ func (s *v2Stream) apply(ctx context.Context, m hub.ServerMessage) (hub.AgentMes
 	if err != nil {
 		return ack, err
 	}
+	if err = c.verifyFiles(d); err != nil {
+		return ack, err
+	}
 	c.life.Op = nil
+	c.desk.firstLease = nil
 	c.confirm.generation = m.Generation
 	return ack, c.saveLife()
 }
@@ -644,7 +905,7 @@ func (s *v2Stream) rotation(ctx context.Context) (*hub.AgentMessage, error) {
 	if st.GrantID != s.verified.GrantID {
 		return nil, nil
 	}
-	if c.verifyFiles(d, false) != nil {
+	if c.verifyFiles(d) != nil {
 		return nil, errVerdict
 	}
 	var msg *hub.AgentMessage

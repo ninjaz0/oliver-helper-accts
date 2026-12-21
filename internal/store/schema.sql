@@ -110,6 +110,8 @@ CREATE TABLE IF NOT EXISTS devices (
     excluded_account_id TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','revoked')),
     last_seen_at INTEGER NOT NULL DEFAULT 0,
+    last_client_seen_at INTEGER NOT NULL DEFAULT 0,
+    client_local_state TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_devices_tenant ON devices(tenant_id);

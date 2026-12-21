@@ -27,7 +27,7 @@ func LockCLI(dir, identity string, homes []string) (*Core, func(), error) {
 		release()
 		return nil, nil, errors.New("命令行目录与本机配置不符，请先在客户端核对目录")
 	}
-	if err = c.initializeLocal(); err == nil && (c.invalidLife || len(c.life.Conflicts) != 0) {
+	if err = c.initializeLocal(); err == nil && (c.invalidLife || c.life.Op != nil || len(c.life.Conflicts) != 0) {
 		err = errors.New(c.lastError)
 	}
 	if err != nil {

@@ -3,10 +3,13 @@ package agent
 import (
 	"maps"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
 // Desktop (Wails) presentation fields. They are additive to SnapshotView so older
@@ -94,6 +97,28 @@ type AccountCardView struct {
 	LogoutHint string `json:"logoutHint,omitempty"`
 }
 
+func (v *SnapshotView) startActions(accessMode string) []ActionButtonView {
+	action := ActionButtonView{ID: "connect", Label: "开启托管", Prominent: true}
+	if v.HasActiveLease {
+		return []ActionButtonView{action, {ID: "voluntary_return", Label: "归还", Confirm: "归还当前账号并恢复原登录？"}}
+	}
+	if accessMode == store.AccessPoolFree {
+		// Bind the click to the grant shown in this window. On Mac a new
+		// helper may handle the click without the idle window's list.
+		for _, item := range v.SwitcherItems {
+			if item.Source != "cloud" {
+				continue
+			}
+			if action.Params != nil {
+				v.ChooseHostingAccount = true
+				return []ActionButtonView{}
+			}
+			action.Params = &ConnectParams{GrantID: item.TargetID}
+		}
+	}
+	return []ActionButtonView{action}
+}
+
 func (v *SnapshotView) buildDesktop(s LocalSnapshot, now time.Time) {
 	v.PillTone = pillTone(v.StatusText)
 	v.HeaderTitle, v.HeaderSubtitle = "Oliver ACCTS", ""
@@ -104,18 +129,19 @@ func (v *SnapshotView) buildDesktop(s LocalSnapshot, now time.Time) {
 	// Only an explicit account action can allocate. Opening the UI or
 	// registering the login item cannot stand in for this choice.
 	if s.Lifecycle.ProtocolVersion == 2 && s.Enrolled && s.ConnectionState == "disconnected" && v.Lifecycle.CanEnableHosting && !v.IsReturnInFlight && !v.NeedsReturnRetry && s.ActiveAccount.Source != "cloud" {
-		label := "开始托管"
-		if s.Lifecycle.HostMode == "none" || s.Lifecycle.HostMode == "session" {
-			label = "仅本次运行"
-		}
-		action := ActionButtonView{ID: "connect", Label: label, Prominent: true}
-		if v.HasActiveLease {
-			v.PrimaryActions = []ActionButtonView{action, {ID: "voluntary_return", Label: "归还", Confirm: "归还当前账号并恢复原登录？"}}
-		} else {
-			v.PrimaryActions = []ActionButtonView{action}
+		v.PrimaryActions = v.startActions(s.TenantAccessMode)
+	}
+	if s.Lifecycle.ProtocolVersion == 2 && s.ConnectionState == "disconnected" && s.OfflineWiped && v.Lifecycle.CanEnableHosting && s.Lifecycle.Intent != "stopped" {
+		for _, g := range s.CloudGrants {
+			if g.ID != "" && g.ID != s.Grant.GrantID && g.Status == "active" {
+				v.Notices = []DesktopNotice{{ID: "new_grant", Priority: NoticePriorityPaused, Tone: "info", Icon: "info", Text: "有新授权，点击「开启托管」即可使用。"}}
+				break
+			}
 		}
 	}
-	v.Notices = v.desktopNotices(s, now)
+	if v.Notices == nil {
+		v.Notices = v.desktopNotices(s, now)
+	}
 	v.Components = components(s)
 	home, _ := os.UserHomeDir()
 	v.HomeItems = v.homeItems(s, home)
@@ -127,17 +153,52 @@ func (v *SnapshotView) buildDesktop(s LocalSnapshot, now time.Time) {
 // pillTone maps the status word to the StatusPill tone (design §5.4).
 func pillTone(status string) string {
 	switch status {
-	case "在线":
+	case "在线", "托管中":
 		return "ok"
-	case "连接中", "重连中", "归还中":
+	case "连接中", "重连中", "归还中", "清理中", "重开中", "切换中":
 		return "busy"
-	case "已暂停", "离线", "待重试", "已暂清":
+	case "已暂停", "离线", "待重试", "已暂清", "待清理", "待退出", "待打开":
 		return "warn"
 	case "凭证过期", "已失效":
 		return "danger"
 	default:
 		return "idle"
 	}
+}
+
+func transitionNotice(s LocalSnapshot) DesktopNotice {
+	n := DesktopNotice{ID: "desktop_transition", Priority: NoticePriorityReturn, Tone: "info", Icon: "info", Text: "正在切换账号…"}
+	switch s.Lifecycle.DesktopPhase {
+	case "install", "personal":
+		if s.DesktopRunning && runtime.GOOS == "darwin" {
+			n.Text = "正在切换账号，ChatGPT 将自动重新打开。"
+		}
+	case "cleanup":
+		n.Text = "正在恢复原登录…"
+	case "reopening":
+		n.Text = "正在重新打开 ChatGPT…"
+	case "waiting_cleanup":
+		n.Text = "ChatGPT 未退出，本机待清理。"
+		if s.Lifecycle.HostMode == "none" {
+			n.Text = "上次清理未完成，请重新检查。"
+		}
+		if p := s.Lifecycle.PendingReturn; p != nil && p.ReceiptStatus == "returned" {
+			n.Text = "云端已停用，本机待清理。"
+		}
+		n.ActionLabel = "重试清理"
+	case "waiting_install", "waiting_personal":
+		n.Text = "ChatGPT 未退出，登录未改动。"
+		n.ActionLabel = "重试"
+	case "open_failed":
+		n.Text = "未能重新打开 ChatGPT。"
+		n.ActionLabel = "打开 ChatGPT"
+	}
+	if n.ActionLabel != "" {
+		n.Tone = "warn"
+		n.Icon = "alert-triangle"
+		n.Action = "retry_desktop"
+	}
+	return n
 }
 
 func (v *SnapshotView) desktopNotices(s LocalSnapshot, now time.Time) []DesktopNotice {
@@ -151,9 +212,18 @@ func (v *SnapshotView) desktopNotices(s LocalSnapshot, now time.Time) []DesktopN
 	}
 	if len(l.Conflicts) > 0 {
 		add("lifecycle_conflict", "danger", l.Conflicts[0].Text)
+		if !l.ReadOnly && s.Lifecycle.ProtocolVersion == 2 {
+			return out
+		}
+	}
+	if l.DesktopPhase != "" {
+		return []DesktopNotice{transitionNotice(s)}
 	}
 	if p := l.PendingReturn; p != nil {
 		add("lifecycle_pending_return", p.Tone, p.Text)
+		if s.Lifecycle.ProtocolVersion == 2 {
+			return out
+		}
 	}
 	if st := v.returnStepper(s); st != nil {
 		tone := "info"
@@ -173,7 +243,7 @@ func (v *SnapshotView) desktopNotices(s LocalSnapshot, now time.Time) []DesktopN
 		case s.PersonalSwitch:
 			out = append(out, DesktopNotice{ID: "personal_switch", Priority: NoticePriorityPaused, Tone: "warn", Icon: "alert-triangle", Text: "检测到账号已切换，已暂停同步。"})
 		case s.OfflineWiped:
-			out = append(out, DesktopNotice{ID: "offline_wiped", Priority: NoticePriorityPaused, Tone: "warn", Icon: "alert-triangle", Text: "已断线，暂清托管登录，重连后自动恢复。"})
+			out = append(out, DesktopNotice{ID: "offline_wiped", Priority: NoticePriorityPaused, Tone: "warn", Icon: "alert-triangle", Text: offlineWipedText(s)})
 		case s.ConnectionState == "disconnected" && s.Lifecycle.ProtocolVersion != 2:
 			// Only the legacy stream retries from "disconnected". A v2
 			// "disconnected" is 「未托管」 and never reconnects by itself.
@@ -191,12 +261,16 @@ func (v *SnapshotView) desktopNotices(s LocalSnapshot, now time.Time) []DesktopN
 			if l.ReadOnly || len(l.Conflicts) > 0 || l.PendingReturn != nil {
 				break
 			}
+			// A later grant refresh supersedes an earlier empty allocation.
+			if s.LastError == errNoGrant.Error() && slices.ContainsFunc(s.CloudGrants, selectableGrant) {
+				break
+			}
 			if text := UserErrorText(s.LastError); text != "" {
 				out = append(out, DesktopNotice{ID: "last_error", Priority: NoticePriorityError, Tone: "warn", Icon: "alert-triangle", Text: text})
 			}
 		}
 	}
-	if s.DesktopHint && s.DesktopRunning {
+	if s.DesktopHint && s.DesktopRunning && s.Lifecycle.ProtocolVersion != 2 {
 		out = append(out, DesktopNotice{ID: "desktop_hint", Priority: NoticePriorityHint, Tone: "info", Icon: "info", Text: "ChatGPT 正在运行，未生效请重启。", Action: "dismiss_desktop_hint", ActionLabel: "知道了"})
 	}
 	slices.SortStableFunc(out, func(a, b DesktopNotice) int { return a.Priority - b.Priority })
@@ -266,10 +340,10 @@ func components(s LocalSnapshot) []ComponentView {
 	}
 	desk := ComponentView{ID: "desktop_app", Title: "ChatGPT 桌面端", Version: a.DesktopAppVersion, State: "ok", StateText: "已安装"}
 	switch {
-	case a.DesktopAppName == "" && a.DesktopAppVersion == "":
-		desk.State, desk.StateText = "missing", "未安装"
 	case s.DesktopRunning || a.DesktopAppRunning:
 		desk.StateText = "运行中"
+	case a.DesktopAppName == "" && a.DesktopAppVersion == "":
+		desk.State, desk.StateText = "missing", "未安装"
 	}
 	emb := ComponentView{ID: "embedded_cli", Title: "内置 CLI", Version: a.DesktopEmbeddedCLIVersion, State: "ok", StateText: "已安装"}
 	if a.DesktopEmbeddedCLIVersion == "" {
@@ -283,7 +357,9 @@ func (v *SnapshotView) homeItems(s LocalSnapshot, userHome string) []HomeItemVie
 	lease := v.HasActiveLease || v.NeedsReturnRetry || v.IsReturnInFlight
 	for _, h := range s.Homes {
 		detail := "未托管"
-		if h.MarkerPhase != "" {
+		if _, conflict := s.Lifecycle.Conflicts[h.Path]; conflict {
+			detail = "已暂停"
+		} else if h.MarkerPhase != "" {
 			detail = "已托管"
 		}
 		if h.HasBackup {
@@ -316,6 +392,9 @@ func AbbreviateHome(path, home string) string {
 }
 
 func (v *SnapshotView) restoreRow(s LocalSnapshot) SettingRowView {
+	if len(v.Lifecycle.Conflicts) > 0 {
+		return SettingRowView{Detail: "请先在「账号」中处理本机冲突", Warn: true}
+	}
 	managed := s.ActiveAccount.Source == "cloud" || s.Grant.GrantID != "" ||
 		slices.ContainsFunc(s.Homes, func(h HomeStatus) bool { return h.MarkerPhase != "" })
 	switch {
@@ -455,6 +534,7 @@ func hasHan(s string) bool {
 }
 
 type LifecycleView struct {
+	DesktopPhase     string             `json:"desktopPhase,omitempty"`
 	State            string             `json:"state"`
 	StatusLine       string             `json:"statusLine"`
 	StopProgress     string             `json:"stopProgress"`
@@ -551,6 +631,12 @@ func lifecycleView(s LocalSnapshot) LifecycleView {
 			v.PendingReturn.CanRetry = false
 		}
 	}
-	v.CanEnableHosting = !v.ReadOnly && len(v.Conflicts) == 0 && v.PendingReturn == nil && v.StopProgress != "running"
+	if !v.ReadOnly && len(v.Conflicts) == 0 && l.DesktopPhase != "" {
+		v.DesktopPhase = l.DesktopPhase
+		v.StatusLine = ""
+		v.StopProgress, v.StopProgressText = "", ""
+		v.LongOfflineHint = ""
+	}
+	v.CanEnableHosting = v.DesktopPhase == "" && !v.ReadOnly && len(v.Conflicts) == 0 && v.PendingReturn == nil && v.StopProgress != "running"
 	return v
 }

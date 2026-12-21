@@ -145,7 +145,7 @@ func TestMismatchAndStopDoNotRenew(t *testing.T) {
 func TestLifecycleMigrationAndReopen(t *testing.T) {
 	st := openTestStore(t)
 	g, _, _ := makeLease(t, st)
-	for _, col := range []string{"devices.protocol_version", "devices.device_seq", "devices.dispatch_enabled", "devices.excluded_account_id", "grants.last_push_at", "grants.return_outcome", "grants.final_generation", "grants.closed_at"} {
+	for _, col := range []string{"devices.protocol_version", "devices.device_seq", "devices.dispatch_enabled", "devices.excluded_account_id", "devices.last_client_seen_at", "devices.client_local_state", "grants.last_push_at", "grants.return_outcome", "grants.final_generation", "grants.closed_at"} {
 		table, column, _ := strings.Cut(col, ".")
 		if _, err := st.db.Exec("ALTER TABLE " + table + " DROP COLUMN " + column); err != nil {
 			t.Fatal(err)

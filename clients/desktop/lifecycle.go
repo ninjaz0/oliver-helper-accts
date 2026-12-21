@@ -59,10 +59,12 @@ func quitChoices(bg backgroundState, s agent.LocalSnapshot) quitOptions {
 			q.Options = append(q.Options, quitOption{"stop_and_quit", "停止托管并退出", "danger-ghost", false})
 		}
 		q.Options = append(q.Options, quitOption{"ui_only", "仅退出界面", "primary", true})
-	} else if l.State == "hosting" || l.PendingReturn != nil || s.ActiveAccount.Source == "cloud" || l.State == "stopping" {
+	} else if l.State == "hosting" || l.PendingReturn != nil || s.ActiveAccount.Source == "cloud" || l.State == "stopping" || l.State == "conflict" && s.Grant.GrantID != "" {
 		q.Confirm = true
 		q.Body = "退出将暂停托管。"
-		if !l.ReadOnly && (l.PendingReturn != nil && l.PendingReturn.CanRetry || l.PendingReturn == nil && s.Grant.Mode == "lease") {
+		if l.State == "conflict" {
+			q.Body = "托管已暂停，本机冲突仍需处理。"
+		} else if !l.ReadOnly && (l.PendingReturn != nil && l.PendingReturn.CanRetry || l.PendingReturn == nil && s.Grant.Mode == "lease") {
 			q.Options = append(q.Options, quitOption{"return_first", "先归还再退出", "danger-ghost", false})
 		}
 		q.Options = append(q.Options, quitOption{"quit", "退出", "primary", true})
@@ -104,6 +106,12 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	switch p.Choice {
+	case "quit":
+		if bg.Kind == "session" && !s.View.Lifecycle.ReadOnly && (s.Grant.GrantID != "" || s.Lifecycle.DesktopPhase != "") {
+			if _, err := b.core.Call(ctx, "prepare_shutdown", nil); err != nil {
+				return pending(agent.UserErrorText(err.Error()))
+			}
+		}
 	case "stop_and_quit":
 		if _, err := b.host.setBackground(ctx, false); err != nil {
 			return pending("尚未确认停止")
@@ -124,6 +132,11 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 		} else if _, err := b.core.Call(ctx, "voluntary_return", nil); err != nil {
 			return pending("归还结果待核实")
 		}
+		if bg.Kind == "session" {
+			if _, err := b.core.Call(ctx, "prepare_shutdown", nil); err != nil {
+				return pending(agent.UserErrorText(err.Error()))
+			}
+		}
 	}
 	b.host.quit()
 	return map[string]bool{"quitting": true}, nil
@@ -143,7 +156,7 @@ func cloudChoice(method string, raw json.RawMessage) bool {
 
 // choiceIntent is the hosting intent the macOS shell records before an
 // explicit cloud choice, or "" when none is needed. A session child needs
-// 「仅本次运行」; an enabled background service whose intent is stopped (for
+// the session intent; an enabled background service whose intent is stopped (for
 // example after keeping the local login in a conflict) needs auto again, but
 // only while hosting may be enabled (no conflict or pending return).
 func choiceIntent(method string, raw json.RawMessage, hostMode, serviceStatus string, s agent.LocalSnapshot) string {

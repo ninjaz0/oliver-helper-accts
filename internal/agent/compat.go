@@ -121,9 +121,11 @@ func InspectLocal(dir, identity string, homes []string) LocalSnapshot {
 
 // InspectCloud refreshes the disconnected account list without starting a
 // writer, activating a session, or persisting the returned device profile.
+// The shell keeps the app inventory from InspectLocal. The short-lived cloud
+// helper has no shared probe cache and must not launch the CLI on each poll.
 func InspectCloud(ctx context.Context, dir, identity string, homes []string) LocalSnapshot {
 	c := inspectionCore(dir, identity, homes)
-	s := c.Snapshot()
+	s := c.snapshot(nil)
 	if !s.Enrolled || s.View.Lifecycle.ReadOnly {
 		return s
 	}
@@ -141,14 +143,20 @@ func InspectCloud(ctx context.Context, dir, identity string, homes []string) Loc
 		s.CloudListHint = "云端账号加载失败，请检查网络后重试"
 		return s
 	}
-	return c.Snapshot()
+	return c.snapshot(nil)
 }
 
 func inspectionCore(dir, identity string, homes []string) *Core {
 	c := loadCore(dir, identity, homes)
 	c.HostMode = "none"
 	l, err := loadLifecycle(dir)
+	// Read-only inspection must not strand an old "app open" record in the
+	// conflict UI. Only the locked session helper may persist the migration.
+	l.discardLegacyBusy()
 	c.life = l
+	if l.Op != nil && len(l.Conflicts) == 0 {
+		c.desk.phase = "waiting_cleanup"
+	}
 	_, stashErr := c.personalStash.loadLocked()
 	if err != nil || stashErr != nil || c.invalidLife || c.daemon.loadErr != nil {
 		c.invalidate()

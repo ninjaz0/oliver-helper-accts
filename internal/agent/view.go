@@ -40,6 +40,9 @@ type SnapshotView struct {
 	Restore        SettingRowView  `json:"restore"`
 	AccountCard    AccountCardView `json:"accountCard"`
 	ExpiryReminder string          `json:"expiryReminder"`
+
+	// The cloud rows are the start controls when a choice is required.
+	ChooseHostingAccount bool `json:"chooseHostingAccount,omitempty"`
 }
 
 type AccountSwitcherItem struct {
@@ -68,11 +71,12 @@ type ViewNotice struct {
 }
 
 type ActionButtonView struct {
-	ID        string `json:"id"`
-	Label     string `json:"label"`
-	Prominent bool   `json:"prominent"`
-	Disabled  bool   `json:"disabled"`
-	Confirm   string `json:"confirm"` // Empty if the action runs immediately.
+	ID        string         `json:"id"`
+	Params    *ConnectParams `json:"params,omitempty"`
+	Label     string         `json:"label"`
+	Prominent bool           `json:"prominent"`
+	Disabled  bool           `json:"disabled"`
+	Confirm   string         `json:"confirm"` // Empty if the action runs immediately.
 }
 
 func BuildSnapshotView(s LocalSnapshot, now time.Time) SnapshotView {
@@ -103,6 +107,23 @@ func NeedsReturnRetry(s LocalSnapshot) bool {
 }
 
 func (v *SnapshotView) statusText(s LocalSnapshot) string {
+	if len(s.Lifecycle.Conflicts) > 0 {
+		return "已暂停"
+	}
+	switch s.Lifecycle.DesktopPhase {
+	case "waiting_cleanup":
+		return "待清理"
+	case "waiting_install", "waiting_personal":
+		return "待退出"
+	case "open_failed":
+		return "待打开"
+	case "cleanup":
+		return "清理中"
+	case "reopening":
+		return "重开中"
+	case "install", "personal":
+		return "切换中"
+	}
 	switch {
 	case !s.Enrolled:
 		return "未登录"
@@ -110,13 +131,19 @@ func (v *SnapshotView) statusText(s LocalSnapshot) string {
 		return "归还中"
 	case v.NeedsReturnRetry:
 		return "待重试"
-	case s.PersonalSwitch:
+	case s.PersonalSwitch || len(s.Lifecycle.Conflicts) > 0:
 		return "已暂停"
 	case s.OfflineWiped && s.ConnectionState != "online":
 		return "已暂清"
 	}
 	switch s.ConnectionState {
 	case "online":
+		if s.Lifecycle.ProtocolVersion == 2 {
+			if s.ActiveAccount.Source == "cloud" && !s.OfflineWiped {
+				return "托管中"
+			}
+			return "连接中"
+		}
 		return "在线"
 	case "connecting":
 		return "连接中"
@@ -142,7 +169,7 @@ func (v *SnapshotView) tones(s LocalSnapshot) (status, tray string) {
 	switch {
 	case !s.Enrolled:
 		return "neutral", "gray"
-	case v.IsReturnInFlight || v.NeedsReturnRetry || s.PersonalSwitch || s.OfflineWiped || s.ConnectionState == "cert_expired" || s.ConnectionState == "reconnecting":
+	case v.IsReturnInFlight || v.NeedsReturnRetry || s.PersonalSwitch || len(s.Lifecycle.Conflicts) > 0 || s.OfflineWiped || s.ConnectionState == "cert_expired" || s.ConnectionState == "reconnecting":
 		return "warning", "yellow"
 	case s.ConnectionState == "revoked":
 		return "danger", "red"
@@ -176,7 +203,20 @@ func swapControl(s LocalSnapshot) SwapControlView {
 	return SwapControlView{State: "hidden"}
 }
 
+func offlineWipedText(s LocalSnapshot) string {
+	if s.Lifecycle.ProtocolVersion == 2 && s.ConnectionState == "disconnected" {
+		return "已暂时移除托管登录。重新开启托管时会核对授权。"
+	}
+	if s.Lifecycle.ProtocolVersion == 2 {
+		return "已暂时移除托管登录，联网后自动核验。"
+	}
+	return "已断线，暂清托管登录，重连后自动恢复。"
+}
+
 func (v *SnapshotView) contextualNotice(s LocalSnapshot) *ViewNotice {
+	if len(s.Lifecycle.Conflicts) > 0 || s.Lifecycle.DesktopPhase != "" {
+		return nil
+	}
 	switch {
 	case v.NeedsReturnRetry:
 		return &ViewNotice{"return_retry", "warning", "归还中断，请点击重试完成归还。", false}
@@ -187,8 +227,8 @@ func (v *SnapshotView) contextualNotice(s LocalSnapshot) *ViewNotice {
 	case s.PersonalSwitch:
 		return &ViewNotice{"personal_switch", "warning", "检测到账号已切换，已暂停同步。", false}
 	case s.OfflineWiped:
-		return &ViewNotice{"offline_wiped", "warning", "已断线，暂清托管登录，重连后自动恢复。", false}
-	case s.DesktopHint && s.DesktopRunning:
+		return &ViewNotice{"offline_wiped", "warning", offlineWipedText(s), false}
+	case s.DesktopHint && s.DesktopRunning && s.Lifecycle.ProtocolVersion != 2:
 		return &ViewNotice{"desktop_hint", "accent", "ChatGPT 正在运行，未生效请重启。", true}
 	default:
 		return nil
@@ -198,6 +238,10 @@ func (v *SnapshotView) contextualNotice(s LocalSnapshot) *ViewNotice {
 // IDs match Core methods. The shell additionally gates actions on readiness and local busy state.
 func (v *SnapshotView) primaryActions(s LocalSnapshot) []ActionButtonView {
 	switch {
+	case len(s.Lifecycle.Conflicts) > 0 || s.Lifecycle.DesktopPhase != "":
+		// The conflict card has the recovery actions. The Core would reject
+		// the normal account operations until the files have been rechecked.
+		return []ActionButtonView{}
 	case v.NeedsReturnRetry:
 		return []ActionButtonView{{ID: "voluntary_return", Label: "重试归还", Prominent: true}}
 	case !s.Enrolled || s.ConnectionState == "revoked" || s.ConnectionState == "cert_expired":
@@ -230,6 +274,11 @@ func planTitle(plan string) string {
 	}, plan)
 }
 
+func selectableGrant(g store.DeviceGrantView) bool {
+	return g.ID != "" && (g.Kind == store.GrantShare && (g.Status == store.GrantStatusActive || g.Status == store.GrantStatusStandby) ||
+		g.Kind == store.GrantLease && g.Status == store.GrantStatusActive)
+}
+
 func switcherItems(s LocalSnapshot, now time.Time) []AccountSwitcherItem {
 	items := make([]AccountSwitcherItem, 0, len(s.CloudGrants)+len(s.PersonalAccounts))
 	addCloud := func(g store.DeviceGrantView) {
@@ -250,13 +299,19 @@ func switcherItems(s LocalSnapshot, now time.Time) []AccountSwitcherItem {
 			IsLease:  g.Kind == "lease",
 		})
 	}
-	// The active token push can arrive before the refreshed grant list.
+	// v2 keeps the previous grant on disk for cleanup, recovery and returns.
+	// Only the device's open assignments belong in the switcher. Older
+	// snapshots can still deliver the live account before the first list.
 	g := s.Grant
-	if g.GrantID != "" && !slices.ContainsFunc(s.CloudGrants, func(c store.DeviceGrantView) bool { return c.ID == g.GrantID }) {
+	if s.Lifecycle.ProtocolVersion != 2 && !s.OfflineWiped && !g.Returning && !g.ReturnWiped &&
+		g.GrantID != "" && s.ActiveAccount.Source == "cloud" && s.ActiveAccount.ID == g.GrantID &&
+		!slices.ContainsFunc(s.CloudGrants, func(c store.DeviceGrantView) bool { return c.ID == g.GrantID }) {
 		addCloud(store.DeviceGrantView{ID: g.GrantID, Email: g.Email, PlanType: g.PlanType, Kind: g.Mode, EndsAt: g.EndsAt})
 	}
 	for _, g := range s.CloudGrants {
-		addCloud(g)
+		if selectableGrant(g) || (s.Lifecycle.ProtocolVersion != 2 && g.Status == "" && g.ID != "") {
+			addCloud(g)
+		}
 	}
 	counts := make(map[string]int)
 	for _, p := range s.PersonalAccounts {

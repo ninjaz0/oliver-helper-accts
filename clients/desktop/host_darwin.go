@@ -24,11 +24,18 @@ type serviceManager interface {
 }
 type systemService struct{}
 
+const missingAgent = "后台组件缺失或损坏，请重新安装 Oliver ACCTS"
+
 func (systemService) status() string {
-	if !runningFromAppBundle() {
+	app := detectAppPath()
+	if app == "" {
 		return "unsupported"
 	}
-	switch nativeService(0) {
+	return serviceStatus(app, nativeService(0))
+}
+
+func serviceStatus(app string, status int) string {
+	switch status {
 	case 0:
 		return "notRegistered"
 	case 1:
@@ -36,13 +43,19 @@ func (systemService) status() string {
 	case 2:
 		return "requiresApproval"
 	case 3:
+		// A fresh install can report SMAppServiceStatusNotFound until its
+		// first register(). Allow an explicit attempt, but don't assume the
+		// service is unregistered for update handoff or automatic recovery.
+		if bundledAgentReady(app) {
+			return "unconfirmed"
+		}
 		return "notFound"
 	}
 	return "unsupported"
 }
-func (systemService) register() error {
-	if nativeService(1) != 1 {
-		return errors.New("无法开启后台，请检查系统设置")
+func (s systemService) register() error {
+	if nativeService(1) != 1 && s.status() != "requiresApproval" {
+		return errors.New("无法注册后台服务，请将 Oliver ACCTS 移到「应用程序」并检查系统设置中的后台运行权限")
 	}
 	return nil
 }
@@ -67,6 +80,7 @@ type macHost struct {
 	op             sync.Mutex // host transitions, including ownership of parent and child
 	client, parent *ipcClient
 	inspectSeq     uint64 // protected by op, rejects obsolete read-only snapshots
+	nextCloudCheck time.Time
 	childDone      chan struct{}
 	childTail      *helperTail
 	childPID       int
@@ -119,8 +133,10 @@ func (h *macHost) refresh() {
 		bg.StatusText = "正在连接后台…"
 	case "requiresApproval":
 		bg.StatusText = "待系统批准"
+	case "unconfirmed":
+		bg.StatusText = "开启时将向 macOS 注册后台服务"
 	case "notFound":
-		bg.StatusText = "请检查安装"
+		bg.StatusText = missingAgent
 	}
 	if h.client != nil {
 		bg.Connected = true
@@ -177,6 +193,7 @@ func (h *macHost) Run(ctx context.Context) error {
 		case <-ticker.C:
 			if h.op.TryLock() {
 				h.reconnect(ctx)
+				h.refreshIdlePresence(ctx, time.Now())
 				h.op.Unlock()
 			}
 		}
@@ -194,9 +211,25 @@ func (h *macHost) inspect(parent context.Context) {
 	}
 	if s.Enrolled && !s.View.Lifecycle.ReadOnly {
 		s.CloudListHint = "正在加载云端账号…"
-		go h.inspectCloud(parent, h.inspectSeq, s)
 	}
 	h.publish(pushEvent{"snapshot", s})
+	h.nextCloudCheck = time.Time{}
+	h.refreshIdlePresence(parent, time.Now())
+}
+
+// A Mac with background hosting off has no resident Core until the user
+// starts a session. Only the read-only helper may contact the server here.
+func (h *macHost) refreshIdlePresence(ctx context.Context, now time.Time) {
+	if h.client != nil || h.closed || now.Before(h.nextCloudCheck) {
+		return
+	}
+	s := h.Snapshot()
+	if !s.Enrolled || s.View.Lifecycle.ReadOnly {
+		return
+	}
+	h.nextCloudCheck = now.Add(agent.ClientPresenceInterval)
+	h.inspectSeq++
+	go h.inspectCloud(ctx, h.inspectSeq, s)
 }
 
 // The helper alone reads device credentials. Never delay the first local
@@ -213,8 +246,12 @@ func (h *macHost) inspectCloud(parent context.Context, seq uint64, local agent.L
 	}
 	if err != nil || json.Unmarshal(data, &remote) != nil || remote.SchemaVersion != agent.SnapshotSchemaVersion ||
 		remote.Config.DeviceID != local.Config.DeviceID || remote.Config.ServerURL != local.Config.ServerURL || remote.Config.TenantID != local.Config.TenantID {
-		local.CloudListHint = "云端账号加载失败，请重新打开应用"
+		local.CloudListHint = "云端账号加载失败，稍后自动重试"
 		remote = local
+	} else {
+		remote.AppInfo = local.AppInfo
+		remote.DesktopRunning = local.DesktopRunning
+		remote.View = agent.BuildSnapshotView(remote, time.Now())
 	}
 	h.publish(pushEvent{"snapshot", remote})
 }
@@ -434,7 +471,7 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 		if h.service.status() == "enabled" || m == "disconnect" {
 			return nil, agent.ErrCoreNotReady
 		}
-		if h.service.status() == "requiresApproval" && m != "set_hosting_intent" && m != "retry_pending_return" && m != "resolve_conflict" && m != "stop_hosting" {
+		if h.service.status() == "requiresApproval" && m != "set_hosting_intent" && m != "retry_pending_return" && m != "retry_desktop" && m != "resolve_conflict" && m != "stop_hosting" {
 			return nil, errors.New("请在系统设置中允许后台运行")
 		}
 		if err := h.startSession(ctx); err != nil {
@@ -507,7 +544,7 @@ func (h *macHost) setBackground(ctx context.Context, on bool) (backgroundState, 
 func (h *macHost) enable(ctx context.Context) error {
 	status := h.service.status()
 	if status == "notFound" {
-		return errors.New("请检查安装")
+		return errors.New(missingAgent)
 	}
 	if status == "requiresApproval" {
 		return nil
@@ -590,6 +627,9 @@ func (h *macHost) stopHosting(ctx context.Context) (agent.StopResult, error) {
 		return agent.StopResult{}, err
 	}
 	r, ok := result.(agent.StopResult)
+	if ok && r.Snapshot.Lifecycle.DesktopPhase == "waiting_cleanup" {
+		return r, errors.New("ChatGPT 尚未退出，退出后将自动重试")
+	}
 	if !ok || r.OpID != h.stopID || !r.LocalCleaned || r.Snapshot.Lifecycle.Intent != "stopped" {
 		return r, errors.New("尚未确认停止，请先处理本机冲突")
 	}

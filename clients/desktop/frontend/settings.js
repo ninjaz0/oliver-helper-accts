@@ -4,7 +4,7 @@ import { openModal, spinner, reportButton,
   statusPill, accountRow, swapChip, swapDrawer, NoticeQueue, noticeSlot, renderNoticeSlot,
   UPDATING, updateVisible, progressLine, toggle, toggleBusy, segmented, confirmDialog, moreButton,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
-  lifecycleOf, isReadOnly, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitDialog,
+  lifecycleOf, isReadOnly, accountsLocked, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitDialog,
 } from './ui.js';
 
 const TABS = [
@@ -192,7 +192,7 @@ async function doSwap(reason) {
 
 async function switchTo(item) {
   const v = session.view;
-  if (!v || S.busy || isReadOnly(v)) return;
+  if (!v || S.busy || accountsLocked(v)) return;
   if (v.hasActiveLease) {
     const ok = await confirmDialog({ title: '归还并切换？', body: '将先归还当前账号，再切换到目标账号。', confirmLabel: '归还并切换' });
     if (!ok) return;
@@ -206,10 +206,12 @@ async function removeLocal(item) {
 }
 
 function settingsRow(item, v) {
-  const locked = !!S.busy || v.isReturnInFlight || isReadOnly(v);
+  const locked = !!S.busy || accountsLocked(v);
   const actions = [];
+  const choose = v.chooseHostingAccount && item.source === 'cloud';
   const sw = btn({
-    label: '切换', variant: 'secondary', size: 'sm', cls: 'acct-row__switch' + (item.isActive ? ' is-placeholder' : ''),
+    label: choose ? '开启托管' : '切换', variant: 'secondary', size: 'sm',
+    cls: choose ? '' : 'acct-row__switch' + (item.isActive ? ' is-placeholder' : ''),
     disabled: locked || item.isActive, fkey: 'switch:' + item.id, onClick: () => switchTo(item),
   });
   if (item.isActive) { sw.setAttribute('aria-hidden', 'true'); sw.tabIndex = -1; }
@@ -235,11 +237,11 @@ function renderAccounts(snap, v) {
   });
 
   const chip = snap && snap.enrolled ? swapChip(v.swapControl, {
-    disabled: !!S.busy || v.isReturnInFlight || isReadOnly(v),
+    disabled: !!S.busy || accountsLocked(v),
     onClick: () => (S.swapOpen ? closeSwap() : openSwap()),
   }) : null;
   preserveFocus(cloudChipSlot, () => fill(cloudChipSlot, ...(chip ? [chip] : [])));
-  if (S.swapOpen && !chip) closeSwap(true);
+  if (S.swapOpen && (!chip || accountsLocked(v))) closeSwap(true);
 
   const cloudNodes = [];
   if (chip) cloudNodes.push(swap.el);
@@ -292,7 +294,7 @@ async function runAction(a) {
     const ok = await confirmDialog({ title: '确认归还？', body: '将上传最新凭据并恢复原登录。', confirmLabel: '确认归还' });
     if (!ok) return;
   }
-  op(a.id, () => call(a.id));
+  op(a.id, () => call(a.id, a.params));
 }
 
 // ---------- env page ----------
@@ -319,7 +321,7 @@ function renderEnv(snap, v) {
 
   const homes = (v && v.homeItems) || [];
   const paths = homes.map((x) => x.path);
-  const locked = !!S.busy || isReadOnly(v);
+  const locked = !!S.busy || accountsLocked(v);
   const homeRows = homes.map((x) => h('div', { class: 'row env-row env-row--2' },
     h('span', { class: 'env-row__lead', 'aria-hidden': 'true' }, icon('folder', 'icon--15')),
     h('div', { class: 'env-row__text' },
@@ -603,7 +605,7 @@ function renderGeneral(snap, v) {
         : blockOn
           ? (lc.stopProgress === 'running' ? lc.stopProgressText : '请先完成待归还或处理本机冲突后再开启')
           : '';
-    // 「待系统批准」/「请检查安装」 is what has to be fixed first (even a resolved
+    // Approval or missing components have to be fixed first (even a resolved
     // conflict would not turn hosting on), so it is never replaced by the disabled reason.
     const bgSub = (sysWarn && bg.statusText) || bgDisabledReason || bg.statusText || '';
     bgDesc.textContent = bgSub;

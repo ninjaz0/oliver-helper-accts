@@ -13,7 +13,8 @@
   "stopProgress": "",        // "" | running | unconfirmed | done
   "stopProgressText": "",    // 例：「正在停止托管…」「尚未确认停止」
   "pendingReturn": null,     // 或 {"text": "…", "tone": "warn|danger", "canRetry": true, "contactAdmin": false}
-  "conflicts": [],           // [{"home": "~/.codex", "text": "登录可能仍在使用，请退出相关应用后重试"}]
+  "desktopPhase": "",       // 可省略。install | personal | cleanup | reopening | waiting_install | waiting_personal | waiting_cleanup | open_failed
+  "conflicts": [],           // [{"home": "~/.codex", "text": "登录或配置已变化，无法确认归属，已保留现场"}]
   "longOfflineHint": "",     // 「长时间离线可能需要重新授权，建议先归还」或 ""
   "readOnly": false,         // true 时前端禁用切换/停止/更新等写操作，只保留诊断导出与退出
   "readOnlyText": "",        // 例：「后台版本不兼容，请重新安装 Oliver ACCTS」「服务端需要升级」
@@ -23,16 +24,18 @@
 
 `view.notices` 继续承载单槽优先级提示；冲突、待归还、只读三类同时也在 `notices` 中给出（tone: danger/warn），前端不必自行排序。三类提示使用固定 `id`：`lifecycle_conflict`、`lifecycle_pending_return`、`lifecycle_readonly`，前端据此与生命周期卡片去重。
 
+RC2 由两个窗口共用 `desktop_transition` 提示。等待应用退出时显示「重试」或「重试清理」，普通切换可选「稍后」，重新打开窗口后恢复提示。重开失败时显示「打开 ChatGPT」。这些操作调用 `retry_desktop`，按后台当前阶段执行，不从前端接收应用路径或凭据。等待期间保留归还数据，隐藏重复的进度卡和暂清提示。文件归属冲突优先于应用退出提示。
+
 ## 2. 桌面状态：`get_desktop_state().background`
 
 ```jsonc
 "background": {
-  "kind": "embedded",        // embedded（Windows 进程内 Core）| service（macOS 系统后台）| session（macOS 仅本次运行子进程）| none（未连接任何 Core）
+  "kind": "embedded",        // embedded（Windows 进程内 Core）| service（macOS 系统后台）| session（macOS 会话子进程）| none（未连接任何 Core）
   "supported": true,         // macOS 仅在 .app 内运行且系统 ≥13 时为 true；Windows 恒为 false（没有独立后台开关）
-  "systemStatus": "notRegistered", // enabled | requiresApproval | notRegistered | notFound | unsupported
+  "systemStatus": "notRegistered", // enabled | requiresApproval | notRegistered | unconfirmed | notFound | unsupported
   "enabled": false,          // 用户是否开启「登录 Mac 后在后台保持托管」
   "connected": true,         // 与 Core 的 IPC hello 是否成功
-  "statusText": "后台未开启", // 设置副行：「待系统批准」「后台已运行」「后台未开启」「请检查安装」「正在连接后台…」
+  "statusText": "后台未开启", // 设置副行：「待系统批准」「后台已运行」「后台未开启」「开启时将向 macOS 注册后台服务」「正在连接后台…」
   "needsApprovalAction": false // true 时显示「打开系统设置」按钮
 }
 ```
@@ -65,7 +68,7 @@
 ```
 
 - macOS 后台已启用：`ui_only`（默认）+ `stop_and_quit`。
-- macOS 仅本次运行 / Windows 进程内且正在托管：正文「退出将暂停托管。」；有待归还账号时加 `return_first`「先归还再退出」，默认 `quit`「退出」。
+- macOS 会话进程 / Windows 进程内且正在托管：正文「退出将暂停托管。」；有待归还账号时加 `return_first`「先归还再退出」，默认 `quit`「退出」。
 - 未托管：`confirm:false`。
 
 ## 4. 推送事件
@@ -78,6 +81,11 @@
 - 既有 `snapshot` 推送继续携带 `view.lifecycle`。
 
 ## 5. 前端呈现（与 desktop-ui-design.md 一致）
+
+- 手动启动按钮统一为「开启托管」。系统尚未确认注册且组件完整时，`unconfirmed` 允许手动注册。组件缺失或损坏时，`notFound` 禁用开关并提示重装。
+- 自选号池未托管且没有待处理的独占租约时，若只有一个可选云端账号，「开启托管」会将当前按钮的 `params.grantId` 传给 `connect`。客户端重新核实这条授权，收回或换号后刷新列表，等待用户重新选择。多个可选账号时，`view.chooseHostingAccount` 为真，从账号行点选。打开窗口、刷新和本机账号均不会触发选号。单账号模式与托管号池沿用服务端分配策略。
+- 发生本机冲突时显示「已暂停」，去掉云端账号选中标记，禁用切换和恢复，保留冲突卡片中的处理操作。
+- 设置和菜单栏的云端账号列表只展示服务端分配给本设备的生效授权和备用共享授权。收回或换号时移除旧授权，保留其他有效授权。正在归还的账号只显示归还进度。本机为恢复或归还保留的记录不得补入列表。
 
 - 设置 › 通用 › 偏好：macOS 显示两个开关——「登录时显示菜单栏图标」（`set_launch_at_login`）和「登录 Mac 后在后台保持托管」（`set_background_hosting`，副行 `background.statusText`，需要时附「打开系统设置」按钮）。首次开启前以模态说明影响；关闭前以模态说明「将停止托管并归还当前账号」。Windows 只显示「开机自启」。
 - 弹窗/设置：`view.lifecycle.conflicts` 非空时显示冲突卡，按钮「重新检查」(`resolve_conflict {action:"recheck"}`) 与「保留当前登录」(`resolve_conflict {action:"keep_local"}`)。

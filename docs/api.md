@@ -35,7 +35,7 @@
   - **状态徽章语义清晰**：
     - 账号模式：`idle`（空闲 · 灰）、`shared`（A 模式共享 · 蓝/紫）、`leased`（B 模式独占 · 绿/青）、`needs_relogin`（需重登 · 琥珀/橙）、`lease_lost`（租约失联 · 红）。
     - 刷新权持有者：`server`（服务端托管）vs `device:<id>`（设备独占）。
-    - 设备在线状态：`online: true`（绿点在线）、`online: false`（离线）、`status: "revoked"`（已吊销）。
+    - 设备的 `online` 表示托管已连接或近 45 秒有客户端联系，`hosting` 表示托管连接已激活。`lastSeenAt` 取最近一次有效联系时间。已吊销设备始终显示「已吊销」。
   - 严禁伪造演示数据；所有视图真实绑定后端接口。
 
 ---
@@ -168,6 +168,7 @@
       "certFingerprint": "a1b2c3d4e5f6...",
       "status": "active",
       "online": true,
+      "hosting": true,
       "lastSeenAt": "2026-12-19T15:09:50Z",
       "appInfo": {
         "codexCliVersion": "0.166.0",
@@ -405,13 +406,15 @@
 
 ---
 
-## 8. Agent mTLS 网关接口协议 (v1.1 加固版)
+## 8. Agent mTLS 网关接口协议
+
+`/agent/v2/stream` 从 RC2 支持在线授权变更。通过核验帧中的 `acceptChanges` 声明能力。服务端仅可向原激活连接发送不含登录内容的 `grant_changed`，包括 `connId`、`deviceId`、`tenantId`、`previousGrantId`、`grantId`、`accountId`、`mode` 与递增的 `deviceSeq`。共享授权在 15 秒内用 `verify` 和 `intent=replace` 回送匹配的新旧授权、账号、模式与序号，服务端消费一次许可并核对数据库，再按普通激活流程交付。停止和连接替换使许可作废。列表通知 `grants_updated` 仅用于刷新显示。
 
 所有 Agent 端点仅部署在独立的 TLS 1.3 mTLS 监听端口（`ClientAuth: RequireAnyClientCert`），应用层按客户端证书 SHA-256 指纹核对设备身份与永久吊销表。
 
 ### HTTP 端点
 - **`POST /agent/v1/register`**：使用一次性注册码绑定设备 Ed25519 证书指纹（已被吊销的证书指纹永久禁止重新注册）。
-- **`GET /agent/v1/state`**：核对设备状态与当前活跃授权（401 表示确认吊销/未注册，403 表示证书无效或过期）。
+- **`GET /agent/v1/state`**：核对设备状态与当前活跃授权。成功查询会更新门户设备在线时间，不延长独占授权（401 表示确认吊销/未注册，403 表示证书无效或过期）。可选请求头 `X-ACCTS-Local-State` 仅允许 `installed`、`clean`、`switching`、`cleanup`、`conflict`、`unconfirmed`。门户设备的 `localState` 另可为 `stopped_cleanup`，表示派发停用且本机仍待清理。上报不改变授权，过期后不用于推断本机已清理。
 - **`POST /agent/v1/lease/return/upload`**（两阶段归还 · 阶段 1）：
   - 请求：`{"grantId":"...","accountId":"...","generation":5,"accessToken":"...","refreshToken":"...","idToken":"...","chatgptAccountId":"...","atExpiresAt":"..."}`
   - 行为：严格校验 `grantId`、`accountId`、`deviceId`、JWT `chatgpt_account_id`/`chatgpt_user_id`；将最新 RT 持久化入库并将 grant 维持在 `returning`（**不释放 `refresh_owner`**）。响应 `200`：`{"ok":true,"generation":5}`。

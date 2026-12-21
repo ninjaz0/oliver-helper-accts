@@ -177,7 +177,12 @@ func TestLifecycleEvidence(t *testing.T) {
 			before := readTestFile(t, auth)
 			startCore(t, c)
 			snap := c.Snapshot()
-			if kind == "rotation" {
+			if kind == "desktop" {
+				if len(snap.Lifecycle.Conflicts) != 0 || snap.Lifecycle.DesktopPhase != "waiting_cleanup" {
+					t.Fatal("occupied is not an ownership conflict", snap.Lifecycle)
+				}
+				wantFile(t, auth, before)
+			} else if kind == "rotation" {
 				wantFile(t, auth, personalLogin)
 				if !strings.Contains(readTestFile(t, c.daemon.offlineParkPath()), "new-rt") || snap.Grant.Generation != 8 {
 					t.Fatal("lost rotation")

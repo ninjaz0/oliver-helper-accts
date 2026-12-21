@@ -102,12 +102,21 @@ func TestV2PermanentShareAndRevocation(t *testing.T) {
 	if ack := c.request(m, "heartbeat_ack"); ack["decision"] != "active" || ack["endsAt"] != "" || ack["connId"] != activated["connId"] {
 		t.Fatal("invalid heartbeat")
 	}
+	checkHosting := func(want bool) {
+		t.Helper()
+		snap, err := f.store.BuildSnapshot("tenant", f.device.TenantID, "", f.hub.IsOnline)
+		if err != nil || len(snap.Devices) != 1 || !snap.Devices[0].Online || snap.Devices[0].Hosting != want {
+			t.Fatalf("expected a recently active device with hosting=%v, err=%v", want, err)
+		}
+	}
+	checkHosting(true)
 	if _, _, err = f.store.ReleaseGrant(g.ID, "", false, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	if ack := c.request(m, "heartbeat_ack"); ack["decision"] != "revoked" || f.hub.IsOnline(g.DeviceID) {
 		t.Fatal("revoked session still dispatchable")
 	}
+	checkHosting(false)
 }
 
 func TestV2InteractiveAllocateStopAndReconnect(t *testing.T) {
@@ -223,8 +232,28 @@ func TestReadOnlyAndRenewDoNotExtendLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	offset.Store(100)
+	checkPresence := func(online bool) {
+		t.Helper()
+		snap, err := f.store.BuildSnapshot("tenant", f.device.TenantID, "", f.hub.IsOnline)
+		if err != nil || len(snap.Devices) != 1 || len(snap.Grants) != 1 {
+			t.Fatalf("invalid portal state: %v", err)
+		}
+		d := snap.Devices[0]
+		if d.Online != online || snap.Grants[0].DeviceOnline != online || (snap.Summary.OnlineDevices == 1) != online ||
+			d.Hosting || f.hub.IsDispatchEligible(d.ID) {
+			t.Fatalf("client presence %v, want %v, hosting %v", d.Online, online, d.Hosting)
+		}
+		if online && d.LastSeenAt != store.FormatTime(f.store.Now().Unix()) {
+			t.Fatal("portal did not show the last client contact")
+		}
+	}
+	checkPresence(false)
 	f.call(t, "/agent/v1/state", nil, 200)
+	checkPresence(true)
+	offset.Store(146)
+	checkPresence(false)
 	f.call(t, "/agent/v1/grants", nil, 200)
+	checkPresence(true)
 	next := makeClientCert(t)
 	f.call(t, "/agent/v1/cert/renew", map[string]string{"newCertPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: next.Certificate[0]}))}, 200)
 	cert, err := x509.ParseCertificate(next.Certificate[0])

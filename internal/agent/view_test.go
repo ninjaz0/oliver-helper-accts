@@ -163,6 +163,43 @@ func TestViewSwap(t *testing.T) {
 	}
 }
 
+func TestV2SwitcherUsesOnlyOpenCloudGrants(t *testing.T) {
+	now := time.Now()
+	old := store.DeviceGrantView{ID: "old", Kind: "share", Status: "active", Email: "old@example.test"}
+	replacement := store.DeviceGrantView{ID: "next", Kind: "share", Status: "active", Email: "new@example.test"}
+	other := store.DeviceGrantView{ID: "other", Kind: "share", Status: "standby"}
+	for _, tc := range []struct {
+		name   string
+		grants []store.DeviceGrantView
+		want   []string
+	}{
+		{"recalled", []store.DeviceGrantView{}, []string{"personal:local"}},
+		{"replaced", []store.DeviceGrantView{replacement, other}, []string{"cloud:next", "cloud:other", "personal:local"}},
+		{"still assigned after cleanup", []store.DeviceGrantView{old}, []string{"cloud:old", "personal:local"}},
+		{"closed entries", []store.DeviceGrantView{
+			{ID: "old", Kind: "share", Status: "revoked"}, {ID: "expired", Kind: "share", Status: "expired"},
+			{ID: "leaving", Kind: "lease", Status: "returning"}, other,
+		}, []string{"cloud:other", "personal:local"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := LocalSnapshot{Lifecycle: LifecycleSnapshot{ProtocolVersion: 2}, Enrolled: true, ConnectionState: "disconnected",
+				Grant: GrantSnapshot{GrantID: old.ID, Mode: old.Kind, Email: old.Email}, OfflineWiped: true,
+				CloudGrants: tc.grants, PersonalAccounts: []PersonalSlotMeta{{ID: "local"}},
+			}
+			var ids []string
+			for _, item := range BuildSnapshotView(s, now).SwitcherItems {
+				ids = append(ids, item.ID)
+				if item.IsActive {
+					t.Fatal("unconfirmed account shown as active")
+				}
+			}
+			if !slices.Equal(ids, tc.want) {
+				t.Fatalf("switcher = %v, want %v", ids, tc.want)
+			}
+		})
+	}
+}
+
 func TestViewSwitcher(t *testing.T) {
 	now, _ := ParseISO8601("2026-12-20T02:00:00Z")
 	const end = "2026-12-20T07:00:00Z"

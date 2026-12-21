@@ -35,6 +35,11 @@ export class NoticeQueue {
   }
 
   dismiss(id) {
+    if (id === 'desktop_transition') {
+      this.deferred = this.waiting;
+      this.onChange();
+      return;
+    }
     if (id === 'last_error') {
       this.lastErrorDismissed = this.lastErrorShown;
       this.onChange();
@@ -46,6 +51,7 @@ export class NoticeQueue {
   }
 
   clearTransient() {
+    this.deferred = null;
     this.local = this.local.filter((n) => n.priority !== 2);
   }
 
@@ -60,11 +66,20 @@ export class NoticeQueue {
     if (coreError) list.push({ id: 'core_error', priority: 3, tone: 'danger', icon: 'alert-circle', text: coreError });
     // Only the Go view knows when a failure is relevant and safe to show.
     const notices = view?.notices || [];
+    if (view?.lifecycle?.desktopPhase) {
+      this.local = this.local.filter(n => !/ChatGPT 尚未退出|本机文件尚未清理/.test(n.text));
+    }
+    this.waiting = view?.lifecycle?.desktopPhase;
+    if (this.deferred !== this.waiting) this.deferred = null;
     const failure = notices.find(n => n.id === 'last_error');
     if (failure?.text !== this.lastErrorShown) this.lastErrorDismissed = '';
     this.lastErrorShown = failure?.text;
     for (let n of notices) {
       if (n.id === 'last_error') continue;
+      if (n.id === 'desktop_transition' && ['waiting_install', 'waiting_personal'].includes(this.waiting)) {
+        if (this.deferred) continue;
+        n = { ...n, defer: true };
+      }
       if (opts.exclude && !n.stepper && (opts.exclude.has('id:' + n.id) || opts.exclude.has(n.text))) continue;
       if (opts.readOnly && n.action && !READONLY_SAFE_ACTIONS.has(n.action)) n = { ...n, action: '', actionLabel: '' };
       if (n.stepper && n.stepper.done) {

@@ -1,13 +1,9 @@
 package agent
 
 import (
-	"context"
 	"errors"
-	"fmt"
-	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -41,176 +37,19 @@ func DefaultDesktopController() DesktopController {
 	return NewMacDesktopController()
 }
 
-// MacDesktopController stops and relaunches running ChatGPT.app / Codex.app without osascript
-// (avoiding macOS Automation permission dialogs) and never launches apps that were not running.
+// MacDesktopController only manages desktop apps in the current login session.
 type MacDesktopController struct {
 	GracefulTimeout time.Duration
-	KillTimeout     time.Duration
 }
 
 func NewMacDesktopController() *MacDesktopController {
-	return &MacDesktopController{
-		GracefulTimeout: 3 * time.Second,
-		KillTimeout:     1 * time.Second,
-	}
-}
-
-func (c *MacDesktopController) gracefulTimeout() time.Duration {
-	if c.GracefulTimeout > 0 {
-		return c.GracefulTimeout
-	}
-	return 3 * time.Second
-}
-
-func (c *MacDesktopController) killTimeout() time.Duration {
-	if c.KillTimeout > 0 {
-		return c.KillTimeout
-	}
-	return 1 * time.Second
-}
-
-func findRunningMacDesktopApps() []DesktopApp {
-	if runtime.GOOS != "darwin" {
-		return nil
-	}
-	byPath := map[string]*DesktopApp{}
-	var order []string
-	for _, procName := range []string{"ChatGPT", "Codex"} {
-		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		out, err := newHiddenCommand(ctx, "pgrep", "-x", procName).Output()
-		cancel()
-		if err != nil {
-			continue
-		}
-		for _, line := range strings.Fields(string(out)) {
-			pid, err := strconv.Atoi(strings.TrimSpace(line))
-			if err != nil || pid <= 0 {
-				continue
-			}
-			appPath := resolveAppBundlePathForPID(pid)
-			if appPath == "" {
-				continue
-			}
-			app, ok := byPath[appPath]
-			if !ok {
-				app = &DesktopApp{Name: procName, Path: appPath}
-				byPath[appPath] = app
-				order = append(order, appPath)
-			}
-			app.PIDs = append(app.PIDs, pid)
-		}
-	}
-	result := make([]DesktopApp, 0, len(order))
-	for _, p := range order {
-		result = append(result, *byPath[p])
-	}
-	return result
-}
-
-func resolveAppBundlePathForPID(pid int) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	out, err := newHiddenCommand(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "comm=").Output()
-	cancel()
-	if err != nil {
-		return ""
-	}
-	return extractAppBundlePath(strings.TrimSpace(string(out)))
-}
-
-func extractAppBundlePath(execPath string) string {
-	execPath = strings.TrimSpace(execPath)
-	if execPath == "" {
-		return ""
-	}
-	idx := strings.Index(execPath, ".app/")
-	if idx <= 0 {
-		return ""
-	}
-	bundlePath := filepath.Clean(execPath[:idx+4])
-	info, err := os.Stat(bundlePath)
-	if err != nil || !info.IsDir() {
-		return ""
-	}
-	return bundlePath
+	return &MacDesktopController{GracefulTimeout: 4 * time.Second}
 }
 
 func invalidateDesktopRunningCache() {
 	desktopRunningCache.Lock()
 	desktopRunningCache.expires = time.Time{}
 	desktopRunningCache.Unlock()
-}
-
-func (c *MacDesktopController) StopRunning() ([]DesktopApp, error) {
-	if runtime.GOOS != "darwin" {
-		return nil, nil
-	}
-	apps := findRunningMacDesktopApps()
-	if len(apps) == 0 {
-		return nil, nil
-	}
-	defer invalidateDesktopRunningCache()
-
-	var pids []int
-	var firstErr error
-	for _, app := range apps {
-		for _, pid := range app.PIDs {
-			pids = append(pids, pid)
-			if err := signalTerm(pid); err != nil && firstErr == nil {
-				firstErr = fmt.Errorf("停止 %s (PID %d) 失败: %w", app.Name, pid, err)
-			}
-		}
-	}
-
-	waitExited := func(timeout, poll time.Duration) []int {
-		deadline := time.Now().Add(timeout)
-		for {
-			var alive []int
-			for _, pid := range pids {
-				if processAlive(pid) {
-					alive = append(alive, pid)
-				}
-			}
-			if len(alive) == 0 || !time.Now().Before(deadline) {
-				return alive
-			}
-			time.Sleep(poll)
-		}
-	}
-
-	remaining := waitExited(c.gracefulTimeout(), 100*time.Millisecond)
-	if len(remaining) > 0 {
-		pids = remaining
-		for _, pid := range remaining {
-			if err := signalKill(pid); err != nil && firstErr == nil {
-				firstErr = fmt.Errorf("强制终止进程 (PID %d) 失败: %w", pid, err)
-			}
-		}
-		remaining = waitExited(c.killTimeout(), 50*time.Millisecond)
-		if len(remaining) > 0 && firstErr == nil {
-			firstErr = fmt.Errorf("应用未能完全退出 (剩余 %d 个进程)", len(remaining))
-		}
-	}
-	return apps, firstErr
-}
-
-func (c *MacDesktopController) Relaunch(apps []DesktopApp) error {
-	if runtime.GOOS != "darwin" || len(apps) == 0 {
-		return nil
-	}
-	defer invalidateDesktopRunningCache()
-	var errs []error
-	for _, app := range apps {
-		if strings.TrimSpace(app.Path) == "" {
-			continue
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := newHiddenCommand(ctx, "open", app.Path).Run()
-		cancel()
-		if err != nil {
-			errs = append(errs, fmt.Errorf("拉起 %s 失败: %w", app.Name, err))
-		}
-	}
-	return errors.Join(errs...)
 }
 
 // DesktopManager serializes stop -> mutate -> relaunch around identity-changing auth.json
@@ -314,19 +153,27 @@ func (m *DesktopManager) Run(immediate bool, mutate func() error) error {
 	stopped, stopErr := m.ctrl.StopRunning()
 	merged := mergeDesktopApps(carried, stopped)
 
+	if stopErr != nil {
+		// A partial stop must never grant permission to overwrite a live login.
+		err := stopErr
+		if len(merged) > 0 {
+			err = errors.Join(err, m.ctrl.Relaunch(merged))
+		}
+		if cb != nil {
+			cb(merged, err)
+		}
+		return err
+	}
 	mutateErr := mutate()
 
 	if len(merged) == 0 {
-		if stopErr != nil && cb != nil {
-			cb(nil, stopErr)
-		}
 		return mutateErr
 	}
 
 	if immediate || debounce <= 0 {
 		relaunchErr := m.ctrl.Relaunch(merged)
 		if cb != nil {
-			cb(merged, errors.Join(stopErr, relaunchErr))
+			cb(merged, relaunchErr)
 		}
 		return mutateErr
 	}
@@ -335,7 +182,6 @@ func (m *DesktopManager) Run(immediate bool, mutate func() error) error {
 	m.pending = mergeDesktopApps(m.pending, merged)
 	m.timerGen++
 	gen := m.timerGen
-	pendingStopErr := stopErr
 	m.timer = time.AfterFunc(debounce, func() {
 		m.mu.Lock()
 		if m.timerGen != gen {
@@ -352,7 +198,7 @@ func (m *DesktopManager) Run(immediate bool, mutate func() error) error {
 		}
 		rErr := m.ctrl.Relaunch(toLaunch)
 		if notify != nil {
-			notify(toLaunch, errors.Join(pendingStopErr, rErr))
+			notify(toLaunch, rErr)
 		}
 	})
 	m.mu.Unlock()

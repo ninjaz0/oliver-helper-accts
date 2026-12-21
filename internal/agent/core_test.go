@@ -40,6 +40,8 @@ func newTestCore(t *testing.T) (*Core, string) {
 		t.Fatal(err)
 	}
 	c.PersonalWatchInterval = 20 * time.Millisecond
+	// The temporary CODEX_HOME is not used by the developer's running app.
+	c.DesktopRunning = func() bool { return false }
 	return c, home
 }
 

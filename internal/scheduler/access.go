@@ -121,6 +121,22 @@ func (c *Coordinator) notifyReleased(status string, g store.Grant, reason string
 	}
 }
 
+// PushReplacement is called only by the path that actually rotated a share.
+// Never infer consent from the contents or order of a device's grant list.
+func (c *Coordinator) PushReplacement(previous string, g store.Grant) bool {
+	if g.Status == store.GrantStatusActive {
+		session := c.hub.Current(g.DeviceID)
+		if session.Protocol == 2 && session.Activated && session.GrantID == previous {
+			cur, valid, err := c.store.CheckActiveGrantValid(g.DeviceID)
+			state, e := c.store.DispatchState(g.DeviceID)
+			if err == nil && valid && e == nil && state.Enabled && state.Excluded != g.AccountID && cur.ID == g.ID && cur.AccountID == g.AccountID && c.hub.OfferChange(session, previous, *cur) {
+				return true
+			}
+		}
+	}
+	return c.pushAfterChange(g.DeviceID, g)
+}
+
 func (c *Coordinator) pushAfterChange(deviceID string, g store.Grant) bool {
 	if g.Status == store.GrantStatusStandby {
 		c.hub.Send(deviceID, hub.ServerMessage{Type: "grants_updated"})
@@ -228,7 +244,7 @@ func (c *Coordinator) dispatchLocked(ctx context.Context, tenantID, deviceID str
 					GrantID: ng.ID, AccountID: target, Kind: ng.Kind, Status: ng.Status,
 					EndsAt: ng.EndsAt, ViaPool: ng.ViaPool, FollowPoolExpiry: ng.FollowPoolExpiry,
 				}
-				pushed = c.pushAfterChange(deviceID, ng) || pushed
+				pushed = c.PushReplacement(g.GrantID, ng) || pushed
 				continue
 			}
 		}

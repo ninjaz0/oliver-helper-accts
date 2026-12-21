@@ -1201,7 +1201,7 @@ func (s *Server) handleGrantRotate(w http.ResponseWriter, r *http.Request, a aut
 	if newGrant.Status == store.GrantStatusStandby {
 		s.hub.Send(newGrant.DeviceID, hub.ServerMessage{Type: "grants_updated"})
 	} else {
-		s.coord.PushCurrentStateToDevice(newGrant.DeviceID)
+		s.coord.PushReplacement(id, newGrant)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,

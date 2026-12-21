@@ -243,7 +243,7 @@ func (w *CodexWriter) applyHome(home string, next ManagedMarker, auth []byte) er
 		return err
 	}
 	if w.expected != nil {
-		if !managed && !w.expected[home].matches(current, cfg) || managed && (prev.Phase != phaseManaged || prev.GrantID != next.GrantID || !prev.ownsAuth(current) || optionalSHA(cfg) != prev.ConfigManagedSHA256) {
+		if !managed && !w.expected[home].matches(current, cfg) || managed && (prev.Phase != phaseManaged || prev.GrantID != next.GrantID || prev.AccountID != next.AccountID || !prev.ownsAuth(current) || !prev.acceptsConfig(cfg)) {
 			return errors.New(changedLogin)
 		}
 	}
@@ -281,7 +281,10 @@ func (w *CodexWriter) applyHome(home string, next ManagedMarker, auth []byte) er
 		next.Version = prev.Version
 	}
 	next.ConfigManagedSHA256 = fileSHA256(out)
-	if next.ConfigCreatedByAgent {
+	if managed && prev.ConfigManagedSHA256 != "" {
+		// A refresh must not claim edits made since the original takeover.
+		next.ConfigManagedSHA256 = prev.ConfigManagedSHA256
+	} else if next.ConfigCreatedByAgent {
 		// A later token push must never turn user additions into disposable
 		// agent content, even after a lost marker.
 		next.ConfigManagedSHA256 = fileSHA256([]byte(fileStoreSetting + "\n"))
@@ -296,6 +299,9 @@ func (w *CodexWriter) applyHome(home string, next ManagedMarker, auth []byte) er
 		if err := atomicWriteFile(cfgPath, out, 0600); err != nil {
 			return err
 		}
+	}
+	if err := checkUnchanged(cfgPath, out); err != nil {
+		return err
 	}
 	if err := checkUnchanged(authPath, current); err != nil {
 		return err
@@ -418,6 +424,10 @@ func isProvenOwnedByGrant(m *ManagedMarker, raw []byte, st LocalState) bool {
 }
 
 func (w *CodexWriter) restoreHome(home string, m *ManagedMarker) (bool, error) {
+	return w.restoreHomeWithConfig(home, m, nil)
+}
+
+func (w *CodexWriter) restoreHomeWithConfig(home string, m *ManagedMarker, config *configRestore) (bool, error) {
 	stash := w.homeStashDir(home)
 	authPath, backup := filepath.Join(home, "auth.json"), filepath.Join(stash, "auth.json.bak")
 	saved, err := readOptionalFile(backup)
@@ -468,7 +478,12 @@ func (w *CodexWriter) restoreHome(home string, m *ManagedMarker) (bool, error) {
 			return false, err
 		}
 	}
-	if err := restoreConfig(home, stash, m); err != nil {
+	if config != nil {
+		err = config.apply(home, stash)
+	} else {
+		err = restoreConfig(home, stash, m)
+	}
+	if err != nil {
 		return restored, err
 	}
 	return restored, removeFile(filepath.Join(home, managedMarkerFile))
@@ -587,119 +602,6 @@ func ensureFileCredentialStore(cfgPath string) error {
 		return err
 	}
 	return atomicWriteFile(cfgPath, out, 0600)
-}
-
-// Work on byte ranges so comments, quoted keys, the BOM and line endings
-// survive the edit. A table header can start only at a statement boundary.
-func fileCredentialConfig(raw []byte) ([]byte, error) {
-	s := string(raw)
-	newline := "\n"
-	if strings.Contains(s, "\r\n") {
-		newline = "\r\n"
-	}
-	insert := 0
-	if strings.HasPrefix(s, "\uFEFF") {
-		insert = len("\uFEFF")
-	}
-	for pos := insert; pos < len(s); {
-		line := pos
-		for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
-			pos++
-		}
-		if pos < len(s) && s[pos] == '[' {
-			insert = line
-			break
-		}
-		end, err := tomlStatementEnd(s, pos)
-		if err != nil {
-			return nil, err
-		}
-		if key, value, ok := strings.Cut(s[pos:end], "="); ok {
-			switch strings.TrimSpace(key) {
-			case "cli_auth_credentials_store", "\"cli_auth_credentials_store\"", "'cli_auth_credentials_store'":
-				start := end - len(strings.TrimLeft(value, " \t"))
-				stop := end - len(value) + len(strings.TrimRight(value, " \t"))
-				if start >= stop {
-					return nil, errors.New("config.toml 中的 cli_auth_credentials_store 缺少值")
-				}
-				return []byte(s[:start] + "\"file\"" + s[stop:]), nil
-			}
-		}
-		// Skip the trailing comment and newline.
-		n := strings.IndexByte(s[end:], '\n')
-		if n < 0 {
-			break
-		}
-		pos = end + n + 1
-	}
-	return []byte(s[:insert] + fileStoreSetting + newline + s[insert:]), nil
-}
-
-func tomlStatementEnd(s string, pos int) (int, error) {
-	depth := 0
-	for pos < len(s) {
-		switch s[pos] {
-		case '#', '\r', '\n':
-			if depth == 0 {
-				return pos, nil
-			}
-			if s[pos] == '#' {
-				n := strings.IndexByte(s[pos:], '\n')
-				if n < 0 {
-					return 0, errors.New("config.toml 数组或内联表未闭合")
-				}
-				pos += n
-			}
-		case '[', '{':
-			depth++
-		case ']', '}':
-			depth--
-		case '"', '\'':
-			next, err := tomlStringEnd(s, pos)
-			if err != nil {
-				return 0, err
-			}
-			pos = next
-			continue
-		}
-		pos++
-	}
-	if depth != 0 {
-		return 0, errors.New("config.toml 数组或内联表未闭合")
-	}
-	return pos, nil
-}
-
-func tomlStringEnd(s string, pos int) (int, error) {
-	quote := s[pos]
-	multi := pos+2 < len(s) && s[pos+1] == quote && s[pos+2] == quote
-	pos++
-	if multi {
-		pos += 2
-	}
-	for pos < len(s) {
-		switch {
-		case quote == '"' && s[pos] == '\\':
-			pos += 2
-		case s[pos] == quote:
-			if !multi {
-				return pos + 1, nil
-			}
-			// One or two quotes may immediately precede the closing triple.
-			start := pos
-			for pos < len(s) && s[pos] == quote {
-				pos++
-			}
-			if pos-start >= 3 {
-				return pos, nil
-			}
-		case !multi && (s[pos] == '\r' || s[pos] == '\n'):
-			return 0, errors.New("config.toml 单行字符串未闭合")
-		default:
-			pos++
-		}
-	}
-	return 0, errors.New("config.toml 字符串未闭合")
 }
 
 func readRegularFile(path string) ([]byte, error) {

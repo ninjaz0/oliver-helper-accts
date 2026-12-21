@@ -24,6 +24,23 @@ static void notifyIntervention(void) {
 }
 #import <ServiceManagement/ServiceManagement.h>
 #import <CoreServices/CoreServices.h>
+#include <stdlib.h>
+
+static int bundledAgentReady(const char *appPath) {
+ @autoreleasepool {
+   NSURL *app=[NSURL fileURLWithPath:[NSString stringWithUTF8String:appPath] isDirectory:YES];
+   NSURL *plist=[app URLByAppendingPathComponent:@"Contents/Library/LaunchAgents/com.oliver.accts.agent.plist"];
+   NSDictionary *job=[NSDictionary dictionaryWithContentsOfURL:plist error:nil];
+   NSString *program=@"Contents/Helpers/accts-agent";
+   NSURL *helper=[app URLByAppendingPathComponent:program];
+   NSNumber *regular=nil;
+   return [job[@"Label"] isEqual:@"com.oliver.accts.agent"] &&
+          [job[@"BundleProgram"] isEqual:program] &&
+          [helper getResourceValue:&regular forKey:NSURLIsRegularFileKey error:nil] && regular.boolValue &&
+          [NSFileManager.defaultManager isExecutableFileAtPath:helper.path];
+ }
+}
+
 static int agentService(int op) {
  @autoreleasepool {
  if (@available(macOS 13.0,*)) {
@@ -48,6 +65,14 @@ static int userTermination(void){
 }
 */
 import "C"
+
+import "unsafe"
+
+func bundledAgentReady(app string) bool {
+	path := C.CString(app)
+	defer C.free(unsafe.Pointer(path))
+	return C.bundledAgentReady(path) != 0
+}
 
 func userQuitEvent() bool      { return C.userTermination() != 0 }
 func nativeService(op int) int { return int(C.agentService(C.int(op))) }

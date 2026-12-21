@@ -3,6 +3,7 @@ package hub
 import (
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/coder/websocket"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
@@ -21,6 +22,7 @@ const (
 
 // ServerMessage is sent from the Control Plane to a connected Agent over WebSocket.
 type ServerMessage struct {
+	PreviousGrantID  string `json:"previousGrantId,omitempty"`
 	ReqID            string `json:"reqId,omitempty"`
 	ConnID           uint64 `json:"connId,omitempty"`
 	Decision         string `json:"decision,omitempty"`
@@ -51,6 +53,8 @@ type ServerMessage struct {
 
 // AgentMessage is sent from a connected Agent to the Control Plane over WebSocket.
 type AgentMessage struct {
+	PreviousGrantID  string         `json:"previousGrantId,omitempty"`
+	AcceptChanges    bool           `json:"acceptChanges,omitempty"`
 	ReqID            string         `json:"reqId,omitempty"`
 	Intent           string         `json:"intent,omitempty"`
 	DeviceSeq        int64          `json:"deviceSeq,omitempty"`
@@ -147,10 +151,13 @@ type Session struct {
 type connEntry struct {
 	Session
 
-	send    chan ServerMessage
-	closeCh chan CloseDirective
-	closeFn func()
-	closing bool
+	send           chan ServerMessage
+	closeCh        chan CloseDirective
+	closeFn        func()
+	closing        bool
+	acceptsChanges bool
+	offer          *ServerMessage
+	offerUntil     time.Time
 }
 
 // Hub tracks online Agent WebSocket connections and delivers real-time server commands.
@@ -232,6 +239,7 @@ func (h *Hub) SetActivated(deviceID string, id uint64, value bool) bool {
 	if e == nil || e.closing || e.ID != id || e.Stopped {
 		return false
 	}
+	e.offer = nil
 	e.Activated = value
 	if !value {
 		e.GrantID = ""
@@ -248,6 +256,7 @@ func (h *Hub) Retire(deviceID string, session Session) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if e := h.conns[deviceID]; e != nil && e.Protocol == 2 && e.Session == session {
+		e.offer = nil
 		e.Activated = false
 		e.GrantID = ""
 		e.Seq = 0
@@ -258,9 +267,64 @@ func (h *Hub) Stop(deviceID string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if e := h.conns[deviceID]; e != nil {
+		e.offer = nil
 		e.Stopped = true
 		e.Activated = false
 	}
+}
+
+// Opt in on the verified socket. Older agents continue to receive list updates.
+func (h *Hub) EnableChanges(device string, conn uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if e := h.conns[device]; e != nil && e.ID == conn && e.Protocol == 2 && !e.Stopped && !e.closing {
+		e.acceptsChanges = true
+	}
+}
+
+// OfferChange atomically retires the old delivery route and queues only the
+// identifiers of an approved rotation. A reconnect cannot inherit the offer.
+func (h *Hub) OfferChange(session Session, previous string, g store.Grant) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	e := h.conns[g.DeviceID]
+	if e == nil || e.Session != session || !e.acceptsChanges || e.closing || e.Stopped || !e.Activated ||
+		previous == "" || e.GrantID != previous || g.Status != store.GrantStatusActive || (g.Kind != store.GrantShare && !(g.Kind == store.GrantLease && g.ID == previous)) ||
+		g.ID == "" || g.TenantID == "" || g.AccountID == "" || g.DeviceSeq <= e.Seq {
+		return false
+	}
+	m := ServerMessage{Type: "grant_changed", ConnID: e.ID, DeviceID: g.DeviceID, TenantID: g.TenantID, PreviousGrantID: previous, GrantID: g.ID, AccountID: g.AccountID, Mode: g.Kind, DeviceSeq: g.DeviceSeq}
+	select {
+	case e.send <- m:
+		e.Activated = false
+		e.offer = &m
+		e.offerUntil = time.Now().Add(15 * time.Second)
+		return true
+	default:
+		return false
+	}
+}
+
+// Old frames already in transit must neither renew the old grant nor tear down
+// the connection while the replacement is being verified.
+func (h *Hub) Replacing(device string, conn uint64, msg AgentMessage) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	e := h.conns[device]
+	return e != nil && e.ID == conn && e.offer != nil && !e.Stopped && !e.closing && time.Now().Before(e.offerUntil) && msg.GrantID == e.GrantID && msg.DeviceSeq == e.Seq
+}
+
+func (h *Hub) TakeChange(device, tenant string, conn uint64, msg AgentMessage) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	e := h.conns[device]
+	if e == nil || e.ID != conn || e.offer == nil || e.closing || e.Stopped {
+		return false
+	}
+	m := e.offer
+	e.offer = nil
+	return time.Now().Before(e.offerUntil) && m.TenantID == tenant && m.PreviousGrantID == msg.PreviousGrantID &&
+		m.GrantID == msg.GrantID && m.Mode == msg.Mode && m.DeviceSeq == msg.DeviceSeq && m.AccountID == msg.AccountID
 }
 
 // Activate queues the confirmation before exposing this session to dispatch.
@@ -274,6 +338,7 @@ func (h *Hub) Activate(deviceID string, id uint64, ack ServerMessage) bool {
 	}
 	select {
 	case e.send <- ack:
+		e.offer = nil
 		e.GrantID, e.Seq, e.Activated = ack.GrantID, ack.DeviceSeq, true
 		return true
 	default:

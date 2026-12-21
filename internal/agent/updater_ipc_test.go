@@ -193,7 +193,8 @@ func TestSelfUpdateCheckApplyAndModeBPreservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ipcSrv.LegacyV1 = true // This fixture exercises the legacy auto-dispatch protocol.
+	ipcSrv.LegacyV1 = true                               // This fixture exercises the legacy auto-dispatch protocol.
+	ipcSrv.DesktopRunning = func() bool { return false } // The host app does not use this temporary CODEX_HOME.
 	var launchMu sync.Mutex
 	var launched []string
 	ipcSrv.UpdateLauncher = func(args []string) error {

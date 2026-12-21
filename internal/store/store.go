@@ -240,6 +240,8 @@ func (s *Store) initialize() error {
 		{"devices", "device_seq", `ALTER TABLE devices ADD COLUMN device_seq INTEGER NOT NULL DEFAULT 0`},
 		{"devices", "dispatch_enabled", `ALTER TABLE devices ADD COLUMN dispatch_enabled INTEGER NOT NULL DEFAULT 1`},
 		{"devices", "excluded_account_id", `ALTER TABLE devices ADD COLUMN excluded_account_id TEXT NOT NULL DEFAULT ''`},
+		{"devices", "client_local_state", `ALTER TABLE devices ADD COLUMN client_local_state TEXT NOT NULL DEFAULT ''`},
+		{"devices", "last_client_seen_at", `ALTER TABLE devices ADD COLUMN last_client_seen_at INTEGER NOT NULL DEFAULT 0`},
 		{"grants", "last_push_at", `ALTER TABLE grants ADD COLUMN last_push_at INTEGER NOT NULL DEFAULT 0`},
 		{"grants", "return_outcome", `ALTER TABLE grants ADD COLUMN return_outcome TEXT NOT NULL DEFAULT ''`},
 		{"grants", "final_generation", `ALTER TABLE grants ADD COLUMN final_generation INTEGER NOT NULL DEFAULT 0`},

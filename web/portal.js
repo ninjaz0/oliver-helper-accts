@@ -2,7 +2,7 @@ import { api, createStatePoller, setUnauthorizedHandler } from './api.js';
 import {
   esc,
   fmtDateTime,
-  fmtRelative,
+  deviceStatusText,
   fmtRemaining,
   fmtPoolExpiry,
   portalAccountModeMeta,
@@ -456,7 +456,7 @@ function render() {
                 const dotCls = d.status === 'revoked' ? 'dot--revoked' : d.online ? 'dot--online' : 'dot--offline';
                 return `<tr>
                   <td><div class="cell-main">${esc(d.name)}</div><div class="cell-sub">${esc(d.os || '?')}/${esc(d.arch || '?')}</div></td>
-                  <td><span class="dot ${dotCls}"></span> ${d.status === 'revoked' ? '已吊销' : d.online ? '在线' : `离线 (${fmtRelative(d.lastSeenAt)})`}</td>
+                  <td><span class="dot ${dotCls}"></span> ${esc(deviceStatusText(d))}</td>
                   <td>${envStr ? esc(envStr) : '<span class="muted">—</span>'}</td>
                   <td>${activeG ? `${esc(activeG.accountEmail || activeG.accountLabel)}${standbyCount > 0 ? ` · +${standbyCount}` : ''}` : standbyCount > 0 ? `<span class="muted">待命 ${standbyCount}</span>` : '<span class="muted">—</span>'}</td>
                   <td>

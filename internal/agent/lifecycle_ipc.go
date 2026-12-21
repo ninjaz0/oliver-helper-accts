@@ -59,7 +59,7 @@ func (c *Core) allowChange(method string) error {
 		return nil
 	}
 	switch method {
-	case "check_update", "dismiss_desktop_hint":
+	case "check_update", "dismiss_desktop_hint", "retry_desktop":
 		return nil
 	case "apply_update":
 		if len(c.life.Conflicts) > 0 {
@@ -74,6 +74,9 @@ func (c *Core) allowChange(method string) error {
 	}
 	if c.life.PendingReturn != nil {
 		return errors.New(pendingHint)
+	}
+	if c.desk.phase != "" && c.desk.phase != "open_failed" {
+		return errDesktopBusy
 	}
 	if method == "login" || method == "enroll" {
 		c.mu.Lock()
@@ -103,7 +106,26 @@ func (c *Core) selectCloud(id string) (any, error) {
 	if !allowed {
 		return nil, errors.New("请先明确开启托管并处理待办")
 	}
-	if err := c.clearChoice(); err != nil {
+	// Do not take down a working desktop just to discover that the
+	// requested target is unavailable. Retire the old share at commit.
+	c.stopDaemonLocked()
+	c.lifeMu.Lock()
+	c.life.Epoch++
+	c.life.TargetGrant = nil
+	st := c.daemon.CurrentState()
+	var err error
+	if st.GrantID == "" || st.OfflineWiped {
+		// An explicit choice may follow a personal login made since startup.
+		// Capture that login before the network round trip, never afterwards.
+		err = c.cleanup(c.daemon)
+		if err == nil && !c.permitted() {
+			err = errors.New(changedLogin)
+		}
+	} else {
+		err = c.saveLife()
+	}
+	c.lifeMu.Unlock()
+	if err != nil {
 		return nil, err
 	}
 	if err := c.startStream(id); err != nil {
@@ -152,6 +174,11 @@ func (c *Core) lifecycleCall(ctx context.Context, method string, raw json.RawMes
 		if err := c.prepareShutdownLocked(); err != nil {
 			return nil, err
 		}
+		if promote {
+			if err := c.finishDesktop(ctx); err != nil {
+				return nil, err
+			}
+		}
 	case "resolve_conflict":
 		if p.Action != "keep_local" && p.Action != "recheck" {
 			return nil, errors.New("无效冲突操作")
@@ -175,7 +202,7 @@ func (c *Core) lifecycleCall(ctx context.Context, method string, raw json.RawMes
 			}
 		}
 		err = c.cleanup(c.daemon)
-		resolved := len(c.life.Conflicts) == 0
+		resolved := len(c.life.Conflicts) == 0 && c.life.Op == nil
 		c.lifeMu.Unlock()
 		if err != nil {
 			return nil, err
@@ -223,6 +250,9 @@ func (c *Core) returnCurrent(ctx context.Context) (any, error) {
 		return nil, err
 	}
 	if !res.LocalCleaned {
+		if res.Snapshot.Lifecycle.DesktopPhase != "" {
+			return nil, errDesktopBusy
+		}
 		return nil, errors.New("本机文件尚未清理完成，请先处理本机冲突")
 	}
 	if !res.CloudReturned {
@@ -253,6 +283,8 @@ func (c *Core) stopHosting(ctx context.Context, id, reason string, retry bool) (
 			l.Intent = "stopped"
 		}
 		l.Epoch++
+		c.desk.phase, c.desk.personal, c.desk.cloud, c.desk.retry = "", "", "", false
+		c.desk.firstLease = nil
 		l.TargetGrant = nil
 		l.LastStopID = id
 		l.Receipt = "unknown"
@@ -286,34 +318,44 @@ func (c *Core) stopHosting(ctx context.Context, id, reason string, retry bool) (
 	hc, _, hcErr := c.buildClientLocked()
 	cfg := c.cfg
 	c.mu.Unlock()
-	c.lifeMu.Lock()
-	if err := c.cleanup(d); err != nil {
-		c.lifeMu.Unlock()
-		return StopResult{}, err
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if hc != nil {
+		defer hc.CloseIdleConnections()
 	}
-	clean := len(l.Conflicts) == 0
+	c.lifeMu.Lock()
 	var p PendingReturn
 	if l.PendingReturn != nil {
 		p = *l.PendingReturn
 	}
-	c.lifeMu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
+	_, urlErr := ValidateServerURL(cfg.ServerURL, cfg.InsecureLocal)
+	remoteOK := hcErr == nil && hc != nil && urlErr == nil && (p.DeviceID == "" || p.DeviceID == cfg.DeviceID)
 	status := "unknown"
-	if p.ReceiptStatus == "lease_lost" {
+	if p.ReceiptStatus == "lease_lost" || p.ReceiptStatus == "returned" {
 		status = p.ReceiptStatus
 	}
-	if hcErr == nil && hc != nil {
-		defer hc.CloseIdleConnections()
-		if _, err := ValidateServerURL(cfg.ServerURL, cfg.InsecureLocal); err == nil && (p.DeviceID == "" || p.DeviceID == cfg.DeviceID) {
-			if p.GrantID == "" || p.Reason == "stop" && d.CurrentState().Mode == "share" {
-				if _, err := postJSON(ctx, hc, cfg.ServerURL+"/agent/v1/stop", struct{}{}); err == nil {
-					status = "returned"
-				}
-			} else if clean {
-				status = c.sendReturn(ctx, hc, cfg.ServerURL, d, p, epoch)
-			}
+	// Stop dispatch concurrently with the graceful quit. A stop receipt for
+	// a share does not establish that local cleanup succeeded.
+	var stopped chan bool
+	lease := d.CurrentState().Mode == "lease" && p.GrantID != ""
+	if remoteOK && status == "unknown" && (p.GrantID == "" || p.Reason == "stop") {
+		stopped = make(chan bool, 1)
+		go func() { _, e := postJSON(ctx, hc, cfg.ServerURL+"/agent/v1/stop", struct{}{}); stopped <- e == nil }()
+	}
+	err := c.cleanup(d)
+	clean := err == nil && len(l.Conflicts) == 0 && l.Op == nil
+	c.lifeMu.Unlock()
+	if stopped != nil {
+		if <-stopped && !lease {
+			status = "returned"
 		}
+	}
+	// Disabling dispatch can never substitute for a lease return receipt.
+	if clean && remoteOK && status == "unknown" && (stopped == nil || lease) {
+		status = c.sendReturn(ctx, hc, cfg.ServerURL, d, p, epoch)
+	}
+	if err != nil {
+		return StopResult{}, err
 	}
 	c.lifeMu.Lock()
 	if epoch != l.Epoch {
@@ -328,7 +370,7 @@ func (c *Core) stopHosting(ctx context.Context, id, reason string, retry bool) (
 		}
 	}
 	l.Receipt = status
-	if status == "returned" && len(l.Conflicts) == 0 {
+	if status == "returned" && len(l.Conflicts) == 0 && l.Op == nil {
 		// Record a verified receipt before retiring the only private copy.
 		// Recovery can finish the retirement after either file rename.
 		if err := c.saveLife(); err != nil {
@@ -360,6 +402,12 @@ func (c *Core) stopHosting(ctx context.Context, id, reason string, retry bool) (
 	}
 	c.mu.Unlock()
 	c.lifeMu.Unlock()
+	if reason == "stop" && clean {
+		if e := c.finishDesktop(ctx); e != nil {
+			return c.stopResult(), e
+		}
+	}
+	c.triggerGrantsRefresh()
 	return c.stopResult(), nil
 }
 func (c *Core) stopResult() StopResult {
@@ -427,7 +475,7 @@ func (c *Core) sendReturn(ctx context.Context, hc *http.Client, server string, d
 		}
 		if p.FinalGeneration == 0 || p.FinalGeneration < st.Generation {
 			c.lifeMu.Lock()
-			safe := c.life.Epoch == epoch && c.checkHomes(d) == nil && d.validateReturn(st, st.Generation)
+			safe := c.life.Epoch == epoch && c.life.Op == nil && c.verifyFiles(d) == nil && d.validateReturn(st, st.Generation)
 			c.lifeMu.Unlock()
 			if !safe {
 				return "unknown"
@@ -465,7 +513,7 @@ func (c *Core) sendReturn(ctx context.Context, hc *http.Client, server string, d
 		p.FinalGeneration = st.Generation
 	}
 	c.lifeMu.Lock()
-	safe := c.life.Epoch == epoch && c.checkHomes(d) == nil && d.validateReturn(st, p.FinalGeneration)
+	safe := c.life.Epoch == epoch && c.life.Op == nil && c.verifyFiles(d) == nil && d.validateReturn(st, p.FinalGeneration)
 	c.lifeMu.Unlock()
 	if !safe {
 		return "unknown"

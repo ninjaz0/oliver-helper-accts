@@ -98,6 +98,9 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 	if stream.protocol == 1 {
 		return s.handleAgentMessage(ctx, dev, msg), true
 	}
+	if (msg.Type == "ack" || msg.Type == "pull_request" || msg.Type == "heartbeat") && s.hub.Replacing(dev.ID, stream.id, msg) {
+		return nil, true
+	}
 	if msg.Type == "ack" || msg.Type == "pull_request" || msg.Type == "wipe_ack" {
 		if !session.Activated || session.GrantID != msg.GrantID || msg.DeviceSeq != session.Seq {
 			return fail()
@@ -111,10 +114,18 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 	kind := "verify_result"
 	switch msg.Type {
 	case "verify":
-		if msg.Intent != "resume" && msg.Intent != "interactive" {
+		if msg.Intent == "replace" {
+			if !s.hub.TakeChange(dev.ID, dev.TenantID, stream.id, msg) {
+				return fail()
+			}
+			contact.Intent = "resume"
+		} else if msg.Intent != "resume" && msg.Intent != "interactive" {
 			return fail()
 		}
 		s.hub.Deactivate(dev.ID, stream.id)
+		if msg.AcceptChanges {
+			s.hub.EnableChanges(dev.ID, stream.id)
+		}
 		stream.pending = store.Verdict{}
 		stream.interactive = false
 	case "allocate":
@@ -139,7 +150,10 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 		kind = "activated"
 	case "heartbeat":
 		if !session.Activated || session.GrantID != msg.GrantID || session.Seq != msg.DeviceSeq {
-			s.hub.Deactivate(dev.ID, stream.id)
+			if s.hub.Replacing(dev.ID, stream.id, msg) {
+				return nil, true
+			}
+			s.hub.Retire(dev.ID, session)
 			return fail()
 		}
 		kind = "heartbeat_ack"
@@ -154,6 +168,9 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 	reply := hub.ServerMessage{Type: kind, ReqID: msg.ReqID, Decision: v.Decision, DeviceID: dev.ID, TenantID: dev.TenantID, GrantID: v.GrantID, AccountID: v.AccountID, Mode: v.Mode, DeviceSeq: v.Seq, Generation: v.Generation, ServerTime: store.FormatTime(v.ServerTime), EndsAt: store.FormatTime(v.EndsAt)}
 	switch kind {
 	case "verify_result":
+		if msg.Intent == "replace" && (v.Decision != "active" || v.Seq != msg.DeviceSeq || v.GrantID != msg.GrantID || v.AccountID != msg.AccountID || v.Mode != msg.Mode) {
+			return fail()
+		}
 		stream.interactive = msg.Type == "verify" && msg.Intent == "interactive" && v.Decision != "returning"
 		if msg.Type != "allocate" && v.Mode == store.GrantLease && msg.Generation != v.Generation {
 			// The client must reconcile generations and verify again.
@@ -174,7 +191,18 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 	case "heartbeat_ack":
 		reply.ConnID = stream.id
 		if v.Decision != "active" {
-			s.hub.Deactivate(dev.ID, stream.id)
+			// A renewal can race an in-flight heartbeat before the scheduler
+			// queues the notification. Only reconcile the exact same live grant.
+			if v.Seq > session.Seq && v.GrantID == session.GrantID && v.Decision == "none" {
+				g, valid, e := s.store.CheckActiveGrantValid(dev.ID)
+				if e == nil && valid && g.ID == session.GrantID && g.AccountID == v.AccountID && s.hub.OfferChange(session, session.GrantID, *g) {
+					return nil, true
+				}
+			}
+			if s.hub.Replacing(dev.ID, stream.id, msg) {
+				return nil, true
+			}
+			s.hub.Retire(dev.ID, session)
 		}
 	}
 	return &reply, true

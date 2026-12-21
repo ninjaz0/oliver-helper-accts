@@ -502,6 +502,8 @@ func (s *Shell) windowOptions(name string, extra url.Values) application.Webview
 		o.MaximiseButtonState = application.ButtonDisabled
 		o.FullscreenButtonState = application.ButtonDisabled
 		o.Mac.TitleBar = application.MacTitleBarHiddenInset
+		// Use AppKit's compact spacing to center the controls over the rail.
+		o.Mac.TitleBar.ToolbarStyle = application.MacToolbarStyleUnifiedCompact
 		o.Mac.TabbingMode = application.MacWindowTabbingModeDisallowed
 	case windowLogin:
 		o.Title = "登录 Oliver ACCTS"

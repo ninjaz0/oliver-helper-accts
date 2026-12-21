@@ -301,6 +301,10 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 			"endsAt":           store.FormatTime(g.EndsAt),
 		}
 	}
+	if err := s.store.RecordClientPresence(dev.ID, r.Header.Get("X-ACCTS-Local-State")); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 

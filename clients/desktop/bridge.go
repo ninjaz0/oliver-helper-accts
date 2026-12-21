@@ -138,7 +138,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 	}
 	params = normalizeParams(params)
 	switch method {
-	case "update_preferences", "preview_report", "submit_report", "dismiss_crash", "set_background_hosting", "set_hosting_intent", "stop_hosting", "retry_pending_return", "quit_app", "apply_update", "apply_update_now", "logout", "reset_identity":
+	case "update_preferences", "preview_report", "submit_report", "dismiss_crash", "set_background_hosting", "set_hosting_intent", "stop_hosting", "retry_pending_return", "retry_desktop", "quit_app", "apply_update", "apply_update_now", "logout", "reset_identity":
 		if !b.host.trustedWindow(ctx) {
 			return nil, errors.New("请从应用窗口确认操作")
 		}

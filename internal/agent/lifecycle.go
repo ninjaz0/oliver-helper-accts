@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -58,6 +59,8 @@ type HomeConflict struct {
 	ExpectedAbsent  bool      `json:"expectedAbsent"`
 }
 type HomeBaseline struct {
+	PersonalSHA  string    `json:"personalSha,omitempty"`
+	StoreSHA     string    `json:"storeSha,omitempty"`
 	AuthSHA      string    `json:"authSha"`
 	ConfigSHA    string    `json:"configSha"`
 	AuthAbsent   bool      `json:"authAbsent"`
@@ -65,16 +68,17 @@ type HomeBaseline struct {
 	RecordedAt   time.Time `json:"recordedAt"`
 }
 type Lifecycle struct {
-	Version       int                     `json:"version"`
-	Intent        string                  `json:"intent"`
-	Epoch         uint64                  `json:"epoch"`
-	TargetGrant   *TargetGrant            `json:"targetGrant"`
-	Op            *LocalOp                `json:"op"`
-	PendingReturn *PendingReturn          `json:"pendingReturn"`
-	Conflicts     map[string]HomeConflict `json:"conflicts"`
-	Baselines     map[string]HomeBaseline `json:"baselines"`
-	LastStopID    string                  `json:"lastStopId,omitempty"`
-	Receipt       string                  `json:"receipt,omitempty"`
+	ReplacingGrant string                  `json:"replacingGrant,omitempty"`
+	Version        int                     `json:"version"`
+	Intent         string                  `json:"intent"`
+	Epoch          uint64                  `json:"epoch"`
+	TargetGrant    *TargetGrant            `json:"targetGrant"`
+	Op             *LocalOp                `json:"op"`
+	PendingReturn  *PendingReturn          `json:"pendingReturn"`
+	Conflicts      map[string]HomeConflict `json:"conflicts"`
+	Baselines      map[string]HomeBaseline `json:"baselines"`
+	LastStopID     string                  `json:"lastStopId,omitempty"`
+	Receipt        string                  `json:"receipt,omitempty"`
 }
 type LifecycleSnapshot struct {
 	Intent                string            `json:"intent"`
@@ -84,10 +88,18 @@ type LifecycleSnapshot struct {
 	PendingReturn         *PendingReturn    `json:"pendingReturn"`
 	Conflicts             map[string]string `json:"conflicts"`
 	StopProgress          string            `json:"stopProgress"`
+	DesktopPhase          string            `json:"desktopPhase,omitempty"`
 	ServerUpgradeRequired bool              `json:"serverUpgradeRequired"`
 	ProtocolVersion       int               `json:"protocolVersion"`
 }
 
+func (l *Lifecycle) discardLegacyBusy() {
+	for h, conflict := range l.Conflicts {
+		if conflict.Reason == busyLogin {
+			delete(l.Conflicts, h)
+		}
+	}
+}
 func emptyLife() Lifecycle {
 	return Lifecycle{Version: 1, Intent: "stopped", Conflicts: map[string]HomeConflict{}, Baselines: map[string]HomeBaseline{}}
 }
@@ -132,7 +144,7 @@ func (c *Core) lifecycleSnapshot() LifecycleSnapshot {
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
 	l := c.life
-	s := LifecycleSnapshot{ProtocolVersion: 2, HostMode: c.HostMode, Intent: l.Intent, Epoch: l.Epoch, Conflicts: map[string]string{}, Phase: "idle", ServerUpgradeRequired: c.upgradeRequired}
+	s := LifecycleSnapshot{DesktopPhase: c.desktopStatusLocked(), ProtocolVersion: 2, HostMode: c.HostMode, Intent: l.Intent, Epoch: l.Epoch, Conflicts: map[string]string{}, Phase: "idle", ServerUpgradeRequired: c.upgradeRequired}
 	if l.PendingReturn != nil {
 		p := *l.PendingReturn
 		s.PendingReturn = &p
@@ -186,7 +198,7 @@ func (c *Core) conflict(h, reason string) error {
 	c.life.Conflicts[h] = HomeConflict{h, reason, time.Now(), b.AuthSHA, b.AuthAbsent}
 	c.mu.Lock()
 	c.lastError = reason
-	c.desktopHint = reason == busyLogin
+	c.desktopHint = false
 	c.mu.Unlock()
 	return errors.New(reason)
 }
@@ -234,19 +246,26 @@ func (c *Core) initializeLocal() error {
 	if c.LegacyV1 {
 		return nil
 	}
+	// RC1 persisted a process observation as a file ownership conflict.
+	// Keep the journal, expected contents and all actual ownership failures.
+	c.life.discardLegacyBusy()
 	if p := c.life.PendingReturn; p != nil {
 		if p.DeviceID != "" && p.DeviceID != c.cfg.DeviceID || d.state.GrantID != "" && (p.GrantID != d.state.GrantID || p.AccountID != d.state.AccountID) {
 			c.invalidate()
 			return nil
 		}
-		if p.ReceiptStatus == "returned" && len(c.life.Conflicts) == 0 {
+		if p.ReceiptStatus == "returned" {
+			if err := c.cleanup(d); err != nil {
+				return err
+			}
+			if len(c.life.Conflicts) > 0 || c.life.Op != nil {
+				return nil
+			}
 			if err := d.ClearLocalState(); err != nil {
 				return err
 			}
 			c.life.PendingReturn = nil
-			if err := c.saveLife(); err != nil {
-				return err
-			}
+			return c.saveLife()
 		} else {
 			c.mu.Lock()
 			c.lastError = pendingHint
@@ -265,32 +284,64 @@ func (c *Core) initializeLocal() error {
 }
 
 func baseline(auth, cfg []byte) HomeBaseline {
-	return HomeBaseline{optionalSHA(auth), optionalSHA(cfg), auth == nil, cfg == nil, time.Now()}
+	b := HomeBaseline{AuthSHA: optionalSHA(auth), ConfigSHA: optionalSHA(cfg), AuthAbsent: auth == nil, ConfigAbsent: cfg == nil, RecordedAt: time.Now()}
+	// A desktop token refresh is acceptable only with the same complete
+	// account + user identity. Hash-only or email-only slots cannot prove it.
+	if id, ui, acc, ok := personalIdentity(auth); ok && ui.ChatGPTUserID != "" && acc != "" && ui.ChatGPTAccountID == acc {
+		b.PersonalSHA = fileSHA256([]byte(id))
+	}
+	if store, err := credentialStore(cfg); err == nil {
+		b.StoreSHA = fileSHA256([]byte("absent"))
+		if store.present() {
+			b.StoreSHA = fileSHA256([]byte("present:" + store.value))
+		}
+	}
+	return b
+}
+
+// Only refresh a completed baseline. Recovery in the middle of a rename
+// still requires the exact bytes pinned in the journal.
+func (c *Core) acceptsBaseline(h string, auth, cfg []byte, st LocalState) bool {
+	b, ok := c.life.Baselines[h]
+	if !ok {
+		return false
+	}
+	if b.matches(auth, cfg) {
+		return true
+	}
+	if op := c.life.Op; op != nil && (op.Homes[h].Phase == "restoring_files" || op.Homes[h].Phase == "applying") {
+		return false
+	}
+	next := baseline(auth, cfg)
+	sameConfig := b.matchesConfig(cfg) || b.StoreSHA != "" && next.StoreSHA == b.StoreSHA
+	sameLogin := b.AuthAbsent == next.AuthAbsent && b.AuthSHA == next.AuthSHA ||
+		b.PersonalSHA != "" && next.PersonalSHA == b.PersonalSHA && !c.personalStash.isManagedRefreshToken(auth, st)
+	if !sameConfig || !sameLogin {
+		return false
+	}
+	c.life.Baselines[h] = next
+	return true
 }
 func (b HomeBaseline) matches(auth, cfg []byte) bool {
-	return b.AuthAbsent == (auth == nil) && b.ConfigAbsent == (cfg == nil) && b.AuthSHA == optionalSHA(auth) && b.ConfigSHA == optionalSHA(cfg)
+	return b.AuthAbsent == (auth == nil) && b.AuthSHA == optionalSHA(auth) && b.matchesConfig(cfg)
+}
+func (b HomeBaseline) matchesConfig(cfg []byte) bool {
+	return b.ConfigAbsent == (cfg == nil) && b.ConfigSHA == optionalSHA(cfg)
 }
 func readHome(h string) ([]byte, []byte, error) {
 	a, ae := readOptionalFile(filepath.Join(h, "auth.json"))
 	b, be := readOptionalFile(filepath.Join(h, "config.toml"))
 	return a, b, errors.Join(ae, be)
 }
-func (c *Core) checkHomes(d *Daemon) error {
-	return c.verifyFiles(d, c.DesktopRunning())
-}
-func (c *Core) verifyFiles(d *Daemon, running bool) error {
+func (c *Core) verifyFiles(d *Daemon) error {
 	st := d.CurrentState()
 	for _, h := range c.lifeHomes() {
 		a, b, err := readHome(h)
 		m, me := ReadMarker(h)
-		if running {
-			c.conflict(h, busyLogin)
+		if err == nil && errors.Is(me, os.ErrNotExist) && c.acceptsBaseline(h, a, b, st) && (st.OfflineWiped || st.GrantID == "" || !slices.Contains(d.Writer.TargetHomes(st.Mode), h)) {
 			continue
 		}
-		if err == nil && errors.Is(me, os.ErrNotExist) && c.life.Baselines[h].matches(a, b) && (st.OfflineWiped || st.GrantID == "" || !slices.Contains(d.Writer.TargetHomes(st.Mode), h)) {
-			continue
-		}
-		if err == nil && me == nil && m.Phase == phaseManaged && !st.OfflineWiped && isProvenOwnedByGrant(m, a, st) && optionalSHA(b) == m.ConfigManagedSHA256 {
+		if err == nil && me == nil && m.Phase == phaseManaged && !st.OfflineWiped && isProvenOwnedByGrant(m, a, st) && m.acceptsConfig(b) {
 			continue
 		}
 		c.conflict(h, changedLogin)
@@ -317,6 +368,12 @@ func (c *Core) beginOp(kind, gid string, homes []string) error {
 // handler. Pin expected originals before consuming any backup or marker.
 func (c *Core) cleanup(d *Daemon) error {
 	c.confirm = nil
+	return c.restoreHomes(d, false)
+}
+
+// restoreHomes is also used within a confirmed identity change. In that case
+// the caller already owns the desktop transition and the new confirmation.
+func (c *Core) restoreHomes(d *Daemon, desktopHeld bool) error {
 	if c.invalidLife {
 		return errors.New(badState)
 	}
@@ -325,12 +382,25 @@ func (c *Core) cleanup(d *Daemon) error {
 	if err := c.beginOp("restoring", st.GrantID, homes); err != nil {
 		return err
 	}
-	running := c.DesktopRunning()
-	codexWriteMu.Lock()
-	defer codexWriteMu.Unlock()
+	op := c.life.Op
 	leaseHome := ""
+	changing := map[string]bool{}
 	for _, h := range homes {
-		if m, err := ReadMarker(h); err == nil && m.Mode == "lease" {
+		m, err := ReadMarker(h)
+		if err != nil {
+			continue
+		}
+		if _, blocked := c.life.Conflicts[h]; !blocked {
+			// Verify ownership and backups before disturbing any app. Repeat
+			// the check after quit, including any last-minute lease rotation.
+			probe := st
+			if err := c.recoverHome(h, d, &probe, c.life.Op.Homes[h], true); err != nil {
+				c.conflict(h, err.Error())
+			} else {
+				changing[h] = true
+			}
+		}
+		if m.Mode == "lease" {
 			if leaseHome != "" {
 				c.conflict(leaseHome, changedLogin)
 				c.conflict(h, changedLogin)
@@ -338,16 +408,39 @@ func (c *Core) cleanup(d *Daemon) error {
 			leaseHome = h
 		}
 	}
+	if len(changing) > 0 && !desktopHeld {
+		if c.desk.phase == "waiting_cleanup" && !c.desk.retry {
+			return c.saveLife()
+		}
+		finish, err := c.enterDesktopLocked(context.Background(), "cleanup")
+		if errors.Is(err, errDesktopBusy) {
+			return c.saveLife()
+		}
+		if err != nil {
+			return err
+		}
+		defer finish()
+		if c.life.Op != op {
+			return context.Canceled
+		}
+		st = d.CurrentState()
+	}
+	codexWriteMu.Lock()
+	defer codexWriteMu.Unlock()
 	for _, h := range homes {
 		progress := c.life.Op.Homes[h]
 		if conflict, blocked := c.life.Conflicts[h]; blocked {
 			c.mu.Lock()
 			c.lastError = conflict.Reason
-			c.desktopHint = conflict.Reason == busyLogin
+			c.desktopHint = false
 			c.mu.Unlock()
 			continue
 		}
-		err := c.recoverHome(h, d, &st, progress, running)
+		if _, e := ReadMarker(h); e == nil && !changing[h] {
+			c.conflict(h, changedLogin)
+			continue
+		}
+		err := c.recoverHome(h, d, &st, progress, false)
 		if err != nil {
 			c.conflict(h, err.Error())
 		} else {
@@ -373,9 +466,10 @@ func (c *Core) cleanup(d *Daemon) error {
 		}
 	}
 	c.life.Op = nil
+	c.life.ReplacingGrant = ""
 	return c.saveLife()
 }
-func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpState, running bool) error {
+func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpState, probe bool) error {
 	unknown := errors.New(changedLogin)
 	auth, cfg, err := readHome(h)
 	if err != nil {
@@ -390,27 +484,30 @@ func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpS
 				return unknown
 			}
 		}
-		if recorded && (c.life.TargetGrant != nil || c.life.PendingReturn != nil || progress.Phase == "clean" || progress.Phase == "restoring_files") && !b.matches(auth, cfg) {
+		if recorded && (c.life.TargetGrant != nil || c.life.PendingReturn != nil || progress.Phase == "clean" || progress.Phase == "restoring_files") && !c.acceptsBaseline(h, auth, cfg, *st) {
 			return unknown
 		}
 		if st.GrantID != "" && !st.OfflineWiped && !st.ReturnWiped && slices.Contains(d.Writer.TargetHomes(st.Mode), h) && (!recorded || !b.matches(auth, cfg)) && progress.Phase != "applying" && progress.Phase != "clean" {
 			return unknown
 		}
-		c.life.Baselines[h] = baseline(auth, cfg)
+		if !probe {
+			c.life.Baselines[h] = baseline(auth, cfg)
+		}
 		return nil
 	}
 	if err != nil || m.ManagedBy != managedBy || m.Version < 0 || m.Version > 1 || m.GrantID == "" || m.AccountID == "" || m.Mode != "share" && m.Mode != "lease" || m.Phase != phaseManaged && m.Phase != phasePreparing && m.Phase != phaseRestoring {
 		return unknown
-	}
-	if running {
-		return errors.New(busyLogin)
 	}
 
 	if progress.Phase == "clean" || progress.GrantID != "" && progress.GrantID != m.GrantID {
 		return unknown
 	}
 	if t := c.life.TargetGrant; t != nil && (t.GrantID != m.GrantID || t.Mode != m.Mode) {
-		return unknown
+		// A verified handoff may be interrupted before the old share was
+		// restored. Ownership still has to match both local state and marker.
+		if c.life.ReplacingGrant != m.GrantID || st.Mode != "share" || st.GrantID != m.GrantID || st.AccountID != m.AccountID || progress.GrantID != st.GrantID {
+			return unknown
+		}
 	}
 	if st.GrantID == "" || progress.Phase == "applying" && progress.GrantID == m.GrantID && st.OfflineWiped && st.Mode == "share" && st.GrantID != m.GrantID {
 		*st = LocalState{GrantID: m.GrantID, AccountID: m.AccountID, Mode: m.Mode, Generation: m.Generation, ChatGPTUserID: m.ChatGPTUserID, ChatGPTAccountID: m.ChatGPTAccountID, LastRTHash: m.RefreshSHA256}
@@ -432,14 +529,27 @@ func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpS
 			savedCfg = cfg
 		}
 	}
-	if m.Version == 0 && !m.ConfigCreatedByAgent && savedCfg == nil && m.Phase != phaseRestoring {
+	// A crash can leave a merged config on disk after consuming the old
+	// backup. Only the exact result pinned in the restore journal counts.
+	configDone := recorded && progress.Phase == "restoring_files" && m.Phase == phaseRestoring && b.matchesConfig(cfg)
+	if !configDone && !m.ConfigCreatedByAgent && savedCfg == nil {
 		return unknown
 	}
-	if m.Version == 1 && (optionalSHA(saved) != m.OriginalAuthSHA || optionalSHA(savedCfg) != m.OriginalConfigSHA) {
+	if m.Version == 1 && (optionalSHA(saved) != m.OriginalAuthSHA ||
+		optionalSHA(savedCfg) != m.OriginalConfigSHA && !(configDone && savedCfg == nil)) {
 		return unknown
 	}
-	if optionalSHA(cfg) != m.ConfigManagedSHA256 && (m.Phase == phaseManaged || optionalSHA(cfg) != optionalSHA(savedCfg)) {
-		return unknown
+	config := configRestore{before: cfg, after: savedCfg}
+	if configDone {
+		config.after = cfg
+	} else if optionalSHA(cfg) != m.ConfigManagedSHA256 && (m.Phase == phaseManaged || optionalSHA(cfg) != optionalSHA(savedCfg)) {
+		if !m.acceptsConfig(cfg) {
+			return unknown
+		}
+		config.after, err = restoreStoreSetting(cfg, savedCfg)
+		if err != nil || progress.Phase == "restoring_files" && !b.matchesConfig(config.after) {
+			return unknown
+		}
 	}
 	if m.Phase != phaseManaged && optionalSHA(auth) == optionalSHA(saved) {
 		if m.Mode == "lease" && m.Phase == phasePreparing && d.offlinePark == nil && progress.Phase == "applying" {
@@ -462,6 +572,9 @@ func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpS
 				return unknown
 			}
 		}
+		if probe {
+			return nil
+		}
 		if m.Mode == "lease" {
 			if st.ChatGPTUserID == "" {
 				st.ChatGPTUserID = m.ChatGPTUserID
@@ -474,7 +587,10 @@ func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpS
 			}
 		}
 	}
-	c.life.Baselines[h] = baseline(saved, savedCfg)
+	if probe {
+		return nil
+	}
+	c.life.Baselines[h] = baseline(saved, config.after)
 	c.life.Op.Homes[h] = HomeOpState{"restoring_files", m.GrantID}
 	if err := c.saveLife(); err != nil {
 		return err
@@ -491,7 +607,7 @@ func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpS
 	if err := m.write(h, phaseRestoring); err != nil {
 		return unknown
 	}
-	restored, err := d.Writer.restoreHome(h, m)
+	restored, err := d.Writer.restoreHomeWithConfig(h, m, &config)
 	if err != nil {
 		return unknown
 	}

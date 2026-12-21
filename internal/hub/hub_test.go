@@ -4,6 +4,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
@@ -167,5 +168,66 @@ func TestBuildGrantStateAndDisconnectFallback(t *testing.T) {
 	msg := <-send
 	if msg.Type != "revoked" || msg.Reason != "bye" {
 		t.Fatalf("expected revoked message on fallback send channel, got %+v", msg)
+	}
+}
+
+func TestLiveGrantChangeIsBoundAndSingleUse(t *testing.T) {
+	for _, tc := range []string{"accept", "legacy", "new-socket", "stop", "wrong-tenant", "wrong-grant", "new-seq", "not-active", "expired"} {
+		t.Run(tc, func(t *testing.T) {
+			h := New()
+			ch := make(chan ServerMessage, 4)
+			conn := h.RegisterSession("device", 2, ch, nil, func() {})
+			if tc != "legacy" {
+				h.EnableChanges("device", conn)
+			}
+			if !h.Activate("device", conn, ServerMessage{Type: "activated", GrantID: "old", DeviceSeq: 4}) {
+				t.Fatal("cannot activate")
+			}
+			<-ch
+			g := store.Grant{DeviceID: "device", TenantID: "tenant", Kind: store.GrantShare, Status: store.GrantStatusActive, AccountID: "account", ID: "new", DeviceSeq: 5}
+			if tc == "not-active" {
+				g.Status = store.GrantStatusStandby
+			}
+			session := h.Current("device")
+			if h.OfferChange(session, "other", g) {
+				t.Fatal("wrong source accepted")
+			}
+			ok := h.OfferChange(session, "old", g)
+			if tc == "legacy" || tc == "not-active" {
+				if ok || len(ch) != 0 || !h.IsOnline("device") {
+					t.Fatal("unsolicited handoff")
+				}
+				return
+			}
+			if !ok || h.IsOnline("device") || h.OfferChange(session, "old", g) {
+				t.Fatal("did not retire the delivery route")
+			}
+			m := <-ch
+			if m.Type != "grant_changed" || m.ConnID != conn || m.AccessToken != "" || m.RefreshToken != "" || m.IDToken != "" {
+				t.Fatal("invalid change notice")
+			}
+			if !h.Replacing("device", conn, AgentMessage{GrantID: "old", DeviceSeq: 4}) {
+				t.Fatal("late frame not recognized")
+			}
+			tenant := "tenant"
+			q := AgentMessage{Type: "verify", Intent: "replace", PreviousGrantID: m.PreviousGrantID, GrantID: m.GrantID, AccountID: m.AccountID, Mode: m.Mode, DeviceSeq: m.DeviceSeq}
+			switch tc {
+			case "new-socket":
+				conn = h.RegisterSession("device", 2, ch, nil, func() {})
+			case "stop":
+				h.Stop("device")
+			case "wrong-tenant":
+				tenant = "other"
+			case "wrong-grant":
+				q.GrantID = "other"
+			case "new-seq":
+				q.DeviceSeq++
+			case "expired":
+				h.conns["device"].offerUntil = time.Time{}
+			}
+			if h.TakeChange("device", tenant, conn, q) != (tc == "accept") || h.TakeChange("device", tenant, conn, q) {
+				t.Fatal("invalid or replayed offer")
+			}
+		})
 	}
 }

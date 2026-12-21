@@ -553,7 +553,9 @@ func (c *Core) applyUpdateForPlatform(ctx context.Context, raw json.RawMessage, 
 			return fail(err)
 		}
 	}
+	c.handoff.Store(true)
 	if err := c.prepareShutdownLocked(); err != nil {
+		c.handoff.Store(false)
 		if managed {
 			_ = ClearUpdateRecord(c.stateDir)
 		}
@@ -571,6 +573,7 @@ func (c *Core) applyUpdateForPlatform(ctx context.Context, raw json.RawMessage, 
 		launch = spawnBundleSwapper
 	}
 	if err := launch(args); err != nil {
+		c.handoff.Store(false)
 		c.resumeAfterAbortLocked()
 		return fail(fmt.Errorf("启动更新程序失败: %w", err))
 	}

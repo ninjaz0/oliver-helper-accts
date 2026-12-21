@@ -26,3 +26,19 @@ test('do not repeat lifecycle, core, or local errors', () => {
   q.error(failure.text);
   assert.equal(q.items(view, '').length, 1);
 });
+
+test('defer a refused quit until the window reopens, without hiding cleanup', () => {
+  const queue = new NoticeQueue(() => {});
+  const v = { lifecycle: { desktopPhase: 'waiting_install' }, notices: [{ id: 'desktop_transition', action: 'retry_desktop', priority: 1 }] };
+  queue.error('ChatGPT 尚未退出，退出后将自动重试');
+  const items = queue.items(v);
+  assert.equal(items.length, 1);
+  assert.ok(items[0].defer);
+  queue.dismiss(items[0].id);
+  assert.deepEqual(queue.items(v), []);
+  queue.clearTransient();
+  assert.equal(queue.items(v).length, 1);
+  queue.dismiss(items[0].id);
+  v.lifecycle.desktopPhase = 'waiting_cleanup';
+  assert.equal(queue.items(v).length, 1);
+});

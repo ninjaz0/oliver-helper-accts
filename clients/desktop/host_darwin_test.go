@@ -73,10 +73,19 @@ func localServer(t *testing.T, dir, mode string) (*agent.LocalIPCServer, context
 	return srv, cancel, done
 }
 func TestMacServiceTransitionAndTwoViewers(t *testing.T) {
+	for _, status := range []string{"notRegistered", "unconfirmed"} {
+		t.Run(status, func(t *testing.T) { testMacServiceTransition(t, status) })
+	}
+}
+
+func testMacServiceTransition(t *testing.T, status string) {
 	dir := t.TempDir()
 	ctx := t.Context()
-	f := &fakeService{state: "notRegistered"}
+	f := &fakeService{state: status}
 	h := testHost(dir, f)
+	if bg := h.background(); !bg.Supported || bg.Enabled || bg.SystemStatus != status || f.registrations != 0 {
+		t.Fatalf("unexpected initial state: %+v", bg)
+	}
 	_, _, done := localServer(t, dir, "session")
 	h.childDone = done
 	if err := h.attach(ctx, 0); err != nil {
@@ -424,7 +433,7 @@ func TestMacEnableRequiresBackgroundHandshake(t *testing.T) {
 }
 
 // keep_local after a conflict leaves an enabled background service with a
-// stopped intent. 「开始托管」 or a cloud account must re-enable hosting instead
+// stopped intent. 「开启托管」 or a cloud account must re-enable hosting instead
 // of failing with 「请先明确开启托管并处理待办」.
 func TestMacBackgroundStoppedChoiceEnablesHosting(t *testing.T) {
 	dir := t.TempDir()
@@ -442,5 +451,55 @@ func TestMacBackgroundStoppedChoiceEnablesHosting(t *testing.T) {
 	}
 	if srv.Snapshot().Lifecycle.Intent != "auto" {
 		t.Fatalf("intent %q", srv.Snapshot().Lifecycle.Intent)
+	}
+}
+
+func TestMacIdlePresenceUsesOnlyReadOnlyHelper(t *testing.T) {
+	dir := t.TempDir()
+	h := testHost(dir, &fakeService{state: "unconfirmed"})
+	h.helper = filepath.Join(dir, "agent")
+	s := agent.LocalSnapshot{SchemaVersion: agent.SnapshotSchemaVersion, Enrolled: true, CloudListHint: "loaded"}
+	fixture, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\n[ \"$1\" = inspect-cloud ] || exit 1\ncat <<'JSON'\n" + string(fixture) + "\nJSON\n"
+	if err := os.WriteFile(h.helper, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	updates := make(chan agent.LocalSnapshot, 2)
+	defer h.Subscribe(func(_ string, data any) { updates <- data.(agent.LocalSnapshot) })()
+	tick := func(now time.Time) {
+		h.op.Lock()
+		defer h.op.Unlock()
+		h.refreshIdlePresence(t.Context(), now)
+	}
+	now := time.Now()
+	tick(now)
+	if h.inspectSeq != 0 {
+		t.Fatal("contacted the server while logged out")
+	}
+	s.CloudListHint = ""
+	s.AppInfo.CodexCLIVersion = "fixture"
+	h.snap = s
+	for i := range 2 {
+		tick(now)
+		tick(now.Add(agent.ClientPresenceInterval - time.Millisecond))
+		select {
+		case snapshot := <-updates:
+			if snapshot.CloudListHint != "loaded" || snapshot.AppInfo.CodexCLIVersion != "fixture" || h.inspectSeq != uint64(i+1) || h.background().Connected {
+				t.Fatal("idle presence started hosting or polled unexpectedly")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing cloud snapshot")
+		}
+		now = now.Add(agent.ClientPresenceInterval)
+	}
+	h.op.Lock()
+	h.client = &ipcClient{}
+	h.op.Unlock()
+	tick(now)
+	if h.inspectSeq != 2 {
+		t.Fatal("host polled while an agent was connected")
 	}
 }

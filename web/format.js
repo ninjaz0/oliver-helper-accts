@@ -34,6 +34,26 @@ export function fmtRelative(iso, nowMs = Date.now()) {
   return fmtRemaining(iso, nowMs);
 }
 
+export function deviceStatusText(device) {
+  if (device.status === 'revoked') return '已吊销';
+  if (!device.online) {
+    const suffix = device.localState === 'unconfirmed' ? ' · 本机状态未确认' : '';
+    return `离线 (${fmtRelative(device.lastSeenAt)})${suffix}`;
+  }
+  if (!device.hosting) {
+    switch (device.localState) {
+      case 'stopped_cleanup': return '在线 · 云端已停用，本机待清理';
+      case 'cleanup': return '在线 · 本机待清理';
+      case 'switching': return '在线 · 等待切换';
+      case 'conflict': return '在线 · 本机登录待核对';
+      case 'unconfirmed': return '在线 · 本机状态未确认';
+      case 'installed': return '在线 · 托管连接中断';
+    }
+  }
+  if (device.hosting == null) return '在线';
+  return device.hosting ? '在线 · 托管中' : '在线 · 未托管';
+}
+
 export function fmtRemaining(iso, nowMs = Date.now()) {
   if (!iso) return '永久';
   const t = Date.parse(iso);

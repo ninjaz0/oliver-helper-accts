@@ -3,6 +3,7 @@ import {
   esc,
   fmtDateTime,
   fmtRelative,
+  deviceStatusText,
   fmtRemaining,
   fmtDate,
   fmtPoolExpiry,
@@ -881,7 +882,7 @@ function renderDevices(snap) {
                 if (ai.desktopAppName) appParts.push(`${ai.desktopAppName} ${ai.desktopAppVersion || ''}`.trim());
                 if (ai.codexCliVersion) appParts.push(`CLI ${ai.codexCliVersion}`);
                 const dotCls = d.status === 'revoked' ? 'dot--revoked' : d.online ? 'dot--online' : 'dot--offline';
-                const stText = d.status === 'revoked' ? '已吊销' : d.online ? '在线' : `离线 (${fmtRelative(d.lastSeenAt)})`;
+                const stText = deviceStatusText(d);
                 return `<tr>
                   <td>
                     <div class="cell-main">${esc(d.name)}</div>
@@ -921,6 +922,7 @@ function renderDevices(snap) {
 // --- Grants Tab ---
 
 function renderGrants(snap) {
+  const devicesById = new Map(snap.devices.map((d) => [d.id, d]));
   const accsById = new Map(snap.accounts.map((a) => [a.id, a]));
 
   return `
@@ -972,7 +974,7 @@ function renderGrants(snap) {
                       ${g.kind === 'share'
                         ? `<button type="button" class="btn btn--sm" data-grant-rotate="${esc(g.id)}">换号</button>
                            <button type="button" class="btn btn--ghost-danger btn--sm" data-grant-release="${esc(g.id)}" data-grant-kind="share">收回</button>`
-                        : `<button type="button" class="btn btn--sm" data-grant-release="${esc(g.id)}" data-grant-kind="lease" data-grant-online="${g.deviceOnline ? '1' : '0'}">${g.status === 'returning' ? '催还 / 强收' : '归还'}</button>`}
+                        : `<button type="button" class="btn btn--sm" data-grant-release="${esc(g.id)}" data-grant-kind="lease" data-grant-hosting="${(devicesById.get(g.deviceId)?.hosting ?? g.deviceOnline) ? '1' : '0'}">${g.status === 'returning' ? '催还 / 强收' : '归还'}</button>`}
                     </div>
                   </td>
                 </tr>`;
@@ -2178,7 +2180,7 @@ $('#workspace').addEventListener('click', async (e) => {
   if (relGrantBtn) {
     const gid = relGrantBtn.dataset.grantRelease;
     const gKind = relGrantBtn.dataset.grantKind;
-    const online = relGrantBtn.dataset.grantOnline === '1';
+    const hosting = relGrantBtn.dataset.grantHosting === '1';
 
     if (gKind === 'share') {
       openConfirmDialog({
@@ -2195,7 +2197,7 @@ $('#workspace').addEventListener('click', async (e) => {
         '归还租约',
         `
           <div class="form-stack">
-            <p>${online ? '设备在线：建议优雅归还，自动回传凭据并恢复空闲。' : '设备离线：优雅归还将在上线后执行；强制收回会标记账号失联。'}</p>
+            <p>${hosting ? '托管已连接，建议优雅归还，自动回传凭据并恢复空闲。' : '托管未连接，优雅归还将在重新连接后执行。强制收回会标记账号失联。'}</p>
             <div id="rel-err" class="form-error" hidden></div>
           </div>
         `,

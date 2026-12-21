@@ -39,7 +39,7 @@ var CoreMethods = []string{
 	"get_snapshot",
 	"check_update",
 	"apply_update",
-	"dismiss_desktop_hint",
+	"dismiss_desktop_hint", "retry_desktop",
 	"export_diagnostics", "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report",
 	"login",
 	"logout",
@@ -110,6 +110,7 @@ type Core struct {
 	tokenPath     string
 	personalStash *PersonalStash
 	Desktop       *DesktopManager
+	desk          desktopTransition
 
 	// PersonalWatchInterval is how often the primary CODEX_HOME login files are stat-polled
 	// for automatic personal-account detection. Set before Run.
@@ -276,6 +277,14 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	if err := checkUpdateJournal(c.stateDir); err != nil {
 		return err
 	}
+	c.mu.Lock()
+	c.runCtx = ctx
+	c.mu.Unlock()
+	c.lifeMu.Lock()
+	c.desk.phase, c.desk.personal, c.desk.cloud, c.desk.retry = "", "", "", false
+	c.desk.pending, c.desk.reopenAt = nil, time.Time{}
+	c.desk.firstLease = nil
+	c.lifeMu.Unlock()
 	if err := c.initializeLocal(); err != nil {
 		c.mu.Lock()
 		c.lockErr = err
@@ -291,7 +300,6 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	}
 
 	c.mu.Lock()
-	c.runCtx = ctx
 	shouldStart := !c.invalidLife && c.isEnrolledLocked() && (c.LegacyV1 || c.canResume(c.cfg))
 	c.mu.Unlock()
 
@@ -317,6 +325,7 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	var wg sync.WaitGroup
 	wg.Go(func() { c.reportLoop(ctx) })
 	wg.Go(func() { c.deadlineLoop(ctx) })
+	wg.Go(func() { c.desktopLoop(ctx) })
 	wg.Go(func() { c.eventPump(ctx) })
 	wg.Go(func() { c.grantsRefreshLoop(ctx) })
 	wg.Go(func() { c.personalWatchLoop(ctx, watchFP, watchKey) })

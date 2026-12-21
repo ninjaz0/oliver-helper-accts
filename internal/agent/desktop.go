@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
@@ -72,7 +73,7 @@ func resolveHome(path string) string {
 var appInfoCache struct {
 	sync.Mutex
 	expires time.Time
-	info    store.AppInfo
+	info    atomic.Pointer[store.AppInfo]
 }
 
 // DetectAppInfo collects read-only local Codex CLI and ChatGPT/Codex Desktop App metadata.
@@ -81,10 +82,21 @@ func DetectAppInfo(codexHomes []string) store.AppInfo {
 	appInfoCache.Lock()
 	defer appInfoCache.Unlock()
 	if time.Now().After(appInfoCache.expires) {
-		appInfoCache.info = probeAppInfo()
+		info := probeAppInfo()
+		appInfoCache.info.Store(&info)
 		appInfoCache.expires = time.Now().Add(10 * time.Minute)
 	}
-	info := appInfoCache.info
+	return cachedAppInfo(codexHomes)
+}
+
+// Desktop transitions must not launch or wait for a CLI version probe. Keep
+// the last completed inventory available even while the next probe is running.
+func cachedAppInfo(codexHomes []string) store.AppInfo {
+	last := appInfoCache.info.Load()
+	if last == nil {
+		return store.AppInfo{}
+	}
+	info := *last
 	info.CodexHomes = append([]string{}, codexHomes...)
 	return info
 }
@@ -104,9 +116,18 @@ func probeAppInfo() store.AppInfo {
 }
 
 func probeCodexVersion(bin string) string {
+	// Some CLI versions create tmp/arg0-* even for --version. A read-only
+	// inventory must never create files in the user's credential directory.
+	home, err := os.MkdirTemp("", "accts-version-*")
+	if err != nil {
+		return ""
+	}
+	defer os.RemoveAll(home)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, err := newHiddenCommand(ctx, bin, "--version").Output()
+	cmd := newHiddenCommand(ctx, bin, "--version")
+	cmd.Env = append(cmd.Environ(), "CODEX_HOME="+home)
+	out, err := cmd.Output()
 	if err != nil {
 		return ""
 	}

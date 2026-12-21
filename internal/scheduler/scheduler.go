@@ -356,9 +356,13 @@ func (c *Coordinator) sendTokens(g store.Grant, acc store.Account, bundle vault.
 		return false
 	}
 	if session.Protocol >= 2 && (session.GrantID != cur.ID || session.Seq != cur.DeviceSeq) {
-		// A changed grant requires a fresh verify/activate, even on a live stream.
+		// A renewal may advance the device sequence without replacing the login.
+		if session.GrantID == cur.ID && c.hub.OfferChange(session, cur.ID, *cur) {
+			return true
+		}
+		// A different ID needs an explicit rotation from PushReplacement.
 		c.hub.SendTo(g.DeviceID, session.ID, hub.ServerMessage{Type: "grants_updated", DeviceSeq: cur.DeviceSeq})
-		c.hub.Deactivate(g.DeviceID, session.ID)
+		c.hub.Retire(g.DeviceID, session)
 		return false
 	}
 	if cur.Kind == store.GrantLease {

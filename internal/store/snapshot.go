@@ -131,6 +131,8 @@ type DeviceSnapshot struct {
 	CertFingerprint string  `json:"certFingerprint"`
 	Status          string  `json:"status"`
 	Online          bool    `json:"online"`
+	Hosting         bool    `json:"hosting"`
+	LocalState      string  `json:"localState,omitempty"`
 	LastSeenAt      string  `json:"lastSeenAt"`
 	AppInfo         AppInfo `json:"appInfo"`
 	CreatedAt       string  `json:"createdAt"`
@@ -182,15 +184,6 @@ type AuditLogView struct {
 func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn func(deviceID string) bool) (DashboardSnapshot, error) {
 	now := s.now().Unix()
 	onlineCutoff := now - 45
-	isOnline := func(deviceID, status string, lastSeen int64) bool {
-		if status != "active" {
-			return false
-		}
-		if onlineFn != nil && onlineFn(deviceID) {
-			return true
-		}
-		return lastSeen >= onlineCutoff
-	}
 
 	snap := DashboardSnapshot{
 		Role:          role,
@@ -416,7 +409,8 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 
 	// Devices
 	dRows, err := tx.Query(
-		`SELECT d.id, d.tenant_id, t.name, d.name, d.os, d.arch, d.hostname, d.cert_fingerprint, d.status, d.last_seen_at, d.app_info_json, d.created_at
+		`SELECT d.id, d.tenant_id, t.name, d.name, d.os, d.arch, d.hostname, d.cert_fingerprint, d.status,
+		        max(d.last_seen_at, d.last_client_seen_at), d.app_info_json, d.created_at, d.last_client_seen_at, d.client_local_state, d.dispatch_enabled
 		 FROM devices d JOIN tenants t ON t.id = d.tenant_id
 		 WHERE (? = '' OR d.tenant_id = ?)
 		 ORDER BY d.created_at DESC`, tenantID, tenantID,
@@ -428,16 +422,27 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	for dRows.Next() {
 		var ds DeviceSnapshot
 		var fp sql.NullString
-		var lastSeen, created int64
+		var lastSeen, created, clientSeen int64
+		var enabled bool
 		var appRaw string
-		if err := dRows.Scan(&ds.ID, &ds.TenantID, &ds.TenantName, &ds.Name, &ds.OS, &ds.Arch, &ds.Hostname, &fp, &ds.Status, &lastSeen, &appRaw, &created); err != nil {
+		if err := dRows.Scan(&ds.ID, &ds.TenantID, &ds.TenantName, &ds.Name, &ds.OS, &ds.Arch, &ds.Hostname, &fp, &ds.Status, &lastSeen, &appRaw, &created, &clientSeen, &ds.LocalState, &enabled); err != nil {
 			dRows.Close()
 			return snap, err
 		}
 		ds.CertFingerprint = fp.String
 		ds.LastSeenAt = FormatTime(lastSeen)
 		ds.CreatedAt = FormatTime(created)
-		ds.Online = isOnline(ds.ID, ds.Status, lastSeen)
+		ds.Hosting = ds.Status == "active" && onlineFn != nil && onlineFn(ds.ID)
+		ds.Online = ds.Status == "active" && (ds.Hosting || lastSeen >= onlineCutoff)
+		// Client reports are informational. Never infer a completed cleanup
+		// from a stale report, a disabled dispatch flag or a closed websocket.
+		if ds.Hosting || ds.Status != "active" {
+			ds.LocalState = ""
+		} else if clientSeen < onlineCutoff && ds.LocalState != "" {
+			ds.LocalState = "unconfirmed"
+		} else if ds.LocalState == "cleanup" && !enabled {
+			ds.LocalState = "stopped_cleanup"
+		}
 		deviceOnlineMap[ds.ID] = ds.Online
 		if ds.Online {
 			snap.Summary.OnlineDevices++

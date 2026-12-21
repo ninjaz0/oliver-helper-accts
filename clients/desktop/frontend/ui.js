@@ -229,7 +229,7 @@ export function accountRow(item, o) {
   if (o.switching) cls.push('is-switching');
   if (o.disabled) cls.push('is-disabled');
   if (sub) cls.push('has-sub');
-  const clickable = o.mode === 'popover' && !item.isActive;
+  const clickable = o.mode === 'popover' && !item.isActive && !o.disabled;
   if (clickable) cls.push('is-clickable');
 
   const lead = h('span', { class: 'acct-row__lead', 'aria-hidden': 'true' },
@@ -245,6 +245,7 @@ export function accountRow(item, o) {
   const row = h(tag, {
     class: cls.join(' '),
     type: tag === 'button' ? 'button' : null,
+    disabled: tag === 'button' && o.disabled,
     role: tag === 'button' ? null : 'listitem',
     'aria-current': item.isActive ? 'true' : null,
     'aria-label': [item.title, sub, meta, item.isActive ? '当前使用' : ''].filter(Boolean).join('，'),
@@ -372,6 +373,9 @@ export function renderNoticeSlot(slot, list, page, handlers) {
   slot.inert = false;
   const n = list[Math.min(page, list.length - 1)];
   const end = h('div', { class: 'notice__end' });
+  if (n.defer) {
+    end.append(btn({ label: '稍后', variant: 'ghost', size: 'sm', fkey: 'notice:defer', onClick: () => handlers.dismiss(n) }));
+  }
   if (n.actionLabel) {
     end.append(btn({ label: n.actionLabel, variant: 'ghost', size: 'sm', fkey: 'notice:act:' + n.id, onClick: () => handlers.action(n) }));
   }
@@ -625,6 +629,8 @@ export const isReadOnly = (view) => !!lifecycleOf(view).readOnly;
  */
 export const conflictsResolved = (view) => !(lifecycleOf(view).conflicts || []).length;
 
+export const accountsLocked = (view) => isReadOnly(view) || !!lifecycleOf(view).desktopPhase || !conflictsResolved(view) || !!view?.isReturnInFlight;
+
 /** Texts shown by renderLifecycle(), so the notice slot next to it does not repeat them. */
 export function lifecycleTexts(lc) {
   const s = new Set();
@@ -681,7 +687,13 @@ export function renderLifecycle(container, view, o) {
     shown.add(lc.readOnlyText);
   }
 
-  if (lc.stopProgress && lc.stopProgress !== 'done' && lc.stopProgressText) {
+  if (lc.desktopPhase || ro) {
+    preserveFocus(container, () => fill(container, nodes));
+    container.hidden = !nodes.length;
+    return;
+  }
+  const showStop = !(lc.conflicts || []).length && !lc.pendingReturn;
+  if (showStop && lc.stopProgress && lc.stopProgress !== 'done' && lc.stopProgressText) {
     const unconfirmed = lc.stopProgress === 'unconfirmed';
     nodes.push(lifeCard({
       key: 'stop', tone: unconfirmed ? 'warn' : 'info', ic: unconfirmed ? 'alert-triangle' : 'hourglass',
@@ -690,7 +702,7 @@ export function renderLifecycle(container, view, o) {
         busy: busy === 'life:stop', busyLabel: '重试中…', disabled: lock('life:stop'), onClick: o.handlers.retryStop })] : null,
     }));
     shown.add(lc.stopProgressText);
-  } else if (lc.stopProgress === 'done' && lc.stopProgressText) {
+  } else if (showStop && lc.stopProgress === 'done' && lc.stopProgressText) {
     nodes.push(lifeCard({ key: 'stop', tone: 'success', ic: 'check-circle', items: [{ text: lc.stopProgressText }] }));
     shown.add(lc.stopProgressText);
   }
@@ -711,7 +723,7 @@ export function renderLifecycle(container, view, o) {
   }
 
   const pr = lc.pendingReturn;
-  if (pr && pr.text) {
+  if (!conflicts.length && pr && pr.text) {
     const danger = pr.tone === 'danger' || !!pr.contactAdmin;
     const canRetry = !!pr.canRetry && !pr.contactAdmin;
     nodes.push(lifeCard({
@@ -722,13 +734,13 @@ export function renderLifecycle(container, view, o) {
         busy: busy === 'life:retry', busyLabel: '归还中…', disabled: lock('life:retry'), onClick: o.handlers.retryReturn })] : null,
     }));
     shown.add(pr.text);
-  } else if (lc.longOfflineHint && !o.hintPlaced) {
+  } else if (!conflicts.length && lc.longOfflineHint && !o.hintPlaced) {
     nodes.push(lifeCard({ key: 'offline', tone: 'warn', ic: 'alert-triangle', items: [{ text: lc.longOfflineHint }] }));
   }
 
   // The stop-progress card already states the hosting state (「已停止托管」 vs the
   // statusLine 「托管已停止」), so the status line is only for the other states.
-  if (lc.statusLine && !shown.has(lc.statusLine) && !(lc.stopProgress && lc.stopProgressText)) {
+  if (lc.state !== 'hosting' && lc.statusLine && !shown.has(lc.statusLine) && !(lc.stopProgress && lc.stopProgressText)) {
     nodes.push(lifeCard({ key: 'status', tone: 'info', ic: 'info', items: [{ text: lc.statusLine }] }));
   }
 
@@ -1085,7 +1097,7 @@ export function createSession(render) {
       }
       // Apply the pending/conflict state first, then let the caller's normal
       // error handler keep the operation open and display a single notice.
-      if (res?.localCleaned === false) {
+      if (res?.localCleaned === false && !snap?.view?.lifecycle?.desktopPhase) {
         const err = new Error(snap?.view?.lifecycle?.conflicts?.[0]?.text ||
           '本机文件尚未清理完成，请先处理冲突或退出相关应用后重试');
         if ((snap?.view?.lifecycle?.conflicts || []).length) err.until = conflictsResolved;
