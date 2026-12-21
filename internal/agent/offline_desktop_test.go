@@ -446,7 +446,7 @@ func TestModeBOfflineParkProtectsRotatedRTOnReconnectActiveAndReturn(t *testing.
 			}
 			eventually(t, disconnected)
 
-			writeAuth(t, home, "cg", "user", "rt-rotated-offline")
+			writeAuth(t, d, "cg", "user", "rt-rotated-offline")
 
 			// Advance clock past OfflineWipeAfter (in 10s steps so no sleep-jump grace).
 			for range 15 {

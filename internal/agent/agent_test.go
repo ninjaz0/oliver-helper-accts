@@ -273,7 +273,7 @@ func grantMessage(kind string) hub.ServerMessage {
 	return hub.ServerMessage{Type: kind, Mode: store.GrantLease, GrantID: "lease", AccountID: "acc", Generation: 7}
 }
 
-func writeAuth(t *testing.T, home, account, user, rt string) {
+func authFixture(t *testing.T, account, user, rt string) []byte {
 	t.Helper()
 	jwt := identityToken(account, user)
 	raw, err := json.Marshal(agent.CodexAuthFile{
@@ -283,11 +283,12 @@ func writeAuth(t *testing.T, home, account, user, rt string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(home, "auth.json")
-	if err := os.WriteFile(path+".tmp", raw, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(path+".tmp", path); err != nil {
+	return raw
+}
+
+func writeAuth(t *testing.T, d *agent.Daemon, account, user, rt string) {
+	t.Helper()
+	if err := d.ReplaceLoginForTest(authFixture(t, account, user, rt), false); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -472,7 +473,7 @@ func TestStreamReturnAndDuplicateCommands(t *testing.T) {
 	if st := g.d.CurrentState(); st.ChatGPTAccountID != "cg" || st.ChatGPTUserID != "user" {
 		t.Fatal("missing JWT identity fallback")
 	}
-	writeAuth(t, g.home, "cg", "user", "final-rt")
+	writeAuth(t, g.d, "cg", "user", "final-rt")
 	g.send(grantMessage("lease_return"))
 	up := g.receive("return_upload")
 	if up.RefreshToken != "final-rt" || up.Generation != 8 || up.ChatGPTUserID != "user" || !g.d.CurrentState().Returning {
@@ -531,7 +532,7 @@ func TestStreamWipeFailureAndRetry(t *testing.T) {
 				g.send(state)
 				g.receive("return_upload")
 				// A rotation between phase 1 and its ACK must be committed too.
-				writeAuth(t, g.home, "cg", "user", "even-newer")
+				writeAuth(t, g.d, "cg", "user", "even-newer")
 				req.Type, req.OK = "return_uploaded", true
 				g.send(req)
 				if up := g.receive("return_upload"); up.Generation != 8 || up.RefreshToken != "even-newer" {
@@ -580,12 +581,10 @@ func TestLeaseRefusesForeignLogin(t *testing.T) {
 		t.Run(tc.account+"-"+tc.user, func(t *testing.T) {
 			g := newGateway(t, "", "", 10*time.Millisecond)
 			g.push(leasePush())
-			if tc.account == "cg" && tc.user == "user" {
-				if err := os.Remove(filepath.Join(g.home, ".accts-managed.json")); err != nil {
-					t.Fatal(err)
-				}
+			removeMarker := tc.account == "cg" && tc.user == "user"
+			if err := g.d.ReplaceLoginForTest(authFixture(t, tc.account, tc.user, "private-rt"), removeMarker); err != nil {
+				t.Fatal(err)
 			}
-			writeAuth(t, g.home, tc.account, tc.user, "private-rt")
 			foreign := readFile(t, g.auth)
 			g.receive("heartbeat")
 			g.receive("heartbeat")
@@ -614,7 +613,7 @@ func TestLeaseOfflineRestartAndReconciliation(t *testing.T) {
 			if err := g.conn.Close(hub.CloseCodeServerClosing, "offline"); err != nil {
 				t.Fatal(err)
 			}
-			writeAuth(t, g.home, "cg", "user", "offline-rt")
+			writeAuth(t, g.d, "cg", "user", "offline-rt")
 			eventually(t, func() bool { return g.d.CurrentState().Generation == 8 })
 			g.run.stop(t)
 			if info, err := os.Stat(g.pending); err != nil || !agent.PrivateFileForTest(g.pending, info) {
@@ -680,7 +679,7 @@ func TestPendingReturnSupersedesOldConfirmationAfterCrash(t *testing.T) {
 	g.receive("return_upload")
 	old := g.d.CurrentState()
 	old.ReturnUploadedGen = old.Generation
-	writeAuth(t, g.home, "cg", "user", "newer-return")
+	writeAuth(t, g.d, "cg", "user", "newer-return")
 	g.send(grantMessage("lease_return"))
 	g.receive("return_upload")
 	g.run.stop(t)
@@ -713,12 +712,12 @@ func TestPendingReturnSupersedesOldConfirmationAfterCrash(t *testing.T) {
 func TestPendingUploadRechecksLoginAfterRestart(t *testing.T) {
 	g := newGateway(t, "", "", time.Hour)
 	g.push(leasePush())
-	writeAuth(t, g.home, "cg", "user", "queued-rt")
+	writeAuth(t, g.d, "cg", "user", "queued-rt")
 	g.send(grantMessage("grant_state"))
 	g.receive("rt_upload")
 	g.run.stop(t)
 	pending := readFile(t, g.pending)
-	writeAuth(t, g.home, "cg", "someone-else", "private-rt")
+	writeAuth(t, g.d, "cg", "someone-else", "private-rt")
 	foreign := readFile(t, g.auth)
 	g = newGateway(t, g.home, g.dir, 10*time.Millisecond)
 	g.send(grantMessage("grant_state"))
@@ -740,7 +739,7 @@ func TestWatcherRetriesStatePersistence(t *testing.T) {
 	if err := os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeAuth(t, g.home, "cg", "user", "retry-rt")
+	writeAuth(t, g.d, "cg", "user", "retry-rt")
 	eventually(t, func() bool { return g.d.CurrentState().Generation == 8 })
 	readFile(t, g.pending)
 	g.barrier()
@@ -794,7 +793,7 @@ func TestVoluntaryReturn(t *testing.T) {
 			g.run.stop(t)
 			gen := int64(7)
 			if mode == store.GrantLease {
-				writeAuth(t, g.home, "cg", "user", "http-final")
+				writeAuth(t, g.d, "cg", "user", "http-final")
 				gen++
 			}
 			managed := readFile(t, g.auth)
@@ -932,7 +931,7 @@ func TestConcurrentVoluntaryReturnRechecksGeneration(t *testing.T) {
 	if !d.CurrentState().Returning || d.VoluntaryReturn(ctx) == nil {
 		t.Fatal("accepted overlapping HTTP returns")
 	}
-	writeAuth(t, g.home, "cg", "user", "during-http")
+	writeAuth(t, d, "cg", "user", "during-http")
 	eventually(t, func() bool { return d.CurrentState().Generation == 8 })
 	close(release)
 	if err := <-done; err == nil || !bytes.Contains(readFile(t, g.auth), []byte("during-http")) || d.CurrentState().Generation != 8 {
