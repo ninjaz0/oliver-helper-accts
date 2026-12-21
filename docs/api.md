@@ -30,7 +30,7 @@
   - `GET /downloads/latest-windows-amd64` 和 `GET /downloads/latest-windows-arm64` 分别下载当前 Windows x64 和 ARM64 文件。未发布对应架构时返回 `404`。
   - `GET /downloads/<name>.dmg`、`/downloads/<name>.zip`、`/downloads/<name>.exe`、`/downloads/<name>.msi`、`/downloads/files/<sha256>.gz`、`/downloads/deltas/<id>.oad`：只读发布产物，支持 Range；拒绝隐藏文件、路径穿越与符号链接逃逸。
 - **视觉与设计要求**：
-  - 简体中文；品牌标识 `OH`（见 `assets/icon.svg` / `web/favicon.svg`）+ `Oliver ACCTS`。
+  - 使用简体中文，品牌标识由深色底上的白环、蓝点（见 `assets/icon.svg` / `web/favicon.svg`）和 `Oliver ACCTS` 字标组成。
   - 专业、精致、克制的控制台美学（亮色主调，清晰的层次与留白，表格/状态徽章/进度条/模态框/抽屉体验优雅，适配桌面与移动端）。
   - **状态徽章语义清晰**：
     - 账号模式：`idle`（空闲 · 灰）、`shared`（A 模式共享 · 蓝/紫）、`leased`（B 模式独占 · 绿/青）、`needs_relogin`（需重登 · 琥珀/橙）、`lease_lost`（租约失联 · 红）。

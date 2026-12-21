@@ -1,4 +1,4 @@
-<img src="assets/icon.svg" width="56" height="56" alt="OH">
+<img src="assets/icon.svg" width="56" height="56" alt="Oliver ACCTS">
 
 # Oliver ACCTS
 
