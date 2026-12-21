@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
 	"net"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
 type fakeService struct {
@@ -399,6 +401,50 @@ func TestIPCReplySchema(t *testing.T) {
 				t.Fatal("incomplete cleanup reported as successful")
 			}
 		}
+	}
+}
+
+func TestIPCRefreshesOldHelperExpiry(t *testing.T) {
+	s := notifySnap("online")
+	s.SchemaVersion = agent.SnapshotSchemaVersion
+	s.Lifecycle.ProtocolVersion = 2
+	s.ActiveAccount = agent.ActiveAccountRef{Source: "cloud", ID: "g"}
+	s.Grant = agent.GrantSnapshot{GrantID: "g", Mode: "share", EndsAt: time.Now().Add(2 * time.Minute).Format(time.RFC3339)}
+	s.CloudGrants = []store.DeviceGrantView{{ID: "g", Kind: "share", Status: "active"}}
+	s.View.Notices = []agent.DesktopNotice{{ID: "helper_warning", Priority: 4}, {ID: "grant_expiring", Text: "当前账号即将到期，剩 2 分钟。"}}
+	s.View.PrimaryActions = []agent.ActionButtonView{{ID: "custom_action"}}
+	for method, payload := range map[string]any{
+		"get_snapshot": s,
+		"request_swap": agent.SwapIPCResult{Status: "pending", Snapshot: s},
+		"stop_hosting": agent.StopResult{Snapshot: s},
+	} {
+		raw, _ := json.Marshal(payload)
+		got, err := decodeIPCResult(method, raw)
+		if err != nil {
+			t.Fatal(method, err)
+		}
+		var actual agent.LocalSnapshot
+		if method == "get_snapshot" {
+			actual = got.(agent.LocalSnapshot)
+		} else {
+			b, err := json.Marshal(got)
+			var wrapped agent.SwapIPCResult
+			if err != nil || json.Unmarshal(b, &wrapped) != nil || method == "request_swap" && wrapped.Status != "pending" {
+				t.Fatal("lost envelope", method, err)
+			}
+			actual = wrapped.Snapshot
+		}
+		v := actual.View
+		if len(v.Notices) != 1 || v.Notices[0].ID != "helper_warning" || len(v.SwitcherItems) != 1 || v.SwitcherItems[0].Remaining != "长期有效" ||
+			len(v.PrimaryActions) != 1 || v.PrimaryActions[0].ID != "custom_action" {
+			t.Fatal(method, v.Notices, v.SwitcherItems, v.PrimaryActions)
+		}
+	}
+	s.CloudGrants[0].EndsAt = time.Now().Add(45 * time.Minute).Format(time.RFC3339)
+	refreshGrantDisplay(&s)
+	if n := s.View.Notices; len(n) != 2 || n[0].ID != "helper_warning" || n[1].ID != "grant_expiring" ||
+		n[1].Text != "当前授权即将到期，"+s.View.SwitcherItems[0].Remaining+"。" {
+		t.Fatal("lost real expiry or changed helper warning", n)
 	}
 }
 

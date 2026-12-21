@@ -234,7 +234,7 @@
 > - `tenants[].pools` 列出该租户绑定的全部号池（含已过期，`expired: true`），`expiresAt` 为该「租户 × 号池」的到期时间，`""` 表示永久。到期后绑定不会被删除，管理员修改日期即可续期。
 > - `tenants[].poolIds` 仅包含当前**未过期**的号池 ID。
 > - 租户视角下 `accounts` 只包含未过期号池内的账号，`poolIds` 只含有效号池，`atExpiresAt` 恒为 `""`（不向客户暴露内部 AT 轮换时间）；`availableUntil` 为覆盖该账号的有效号池中最晚的到期时间（任一覆盖号池为永久则为 `""`）。平台视角保留 `atExpiresAt`，`availableUntil` 为 `""`。`pools` 也只包含有效号池。
-> - `grants[].endsAt` 为 `""` 表示永久授权（只会因手动收回、租户暂停或所属号池失效而结束）；`viaPool` 表示授权受号池约束；`followPoolExpiry` 表示授权跟随号池到期。
+> - `grants[].endsAt` 为 `""` 表示授权没有固定到期日。`viaPool` 表示授权受号池约束，`followPoolExpiry` 表示授权跟随号池到期。手动收回、租户暂停、号池失效或额度核验失败仍可结束授权。设备展示授权期限时使用列表中的值，流式确认和下发时的 `endsAt` 可能因额度核验而提前。
 
 ---
 

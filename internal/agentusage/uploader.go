@@ -23,7 +23,7 @@ type uploader struct {
 	nextConfig, nextUpload, nextStatus, retry time.Time
 	statusRetry, lastStatus                   time.Time
 	backoff                                   time.Duration
-	lastState, lastGrant                      string
+	lastState, lastGrant, lastReason          string
 }
 
 func (s *session) bind(ns string) error {
@@ -324,18 +324,26 @@ func (s *session) sendStatus(ctx context.Context, c HTTPClientSnapshot, now time
 	// with a client. Send this final report even within the debounce window.
 	stopped := s.prev == nil && s.lastState == usage.StateActive && st.State != usage.StateActive
 	if now.Before(s.statusRetry) || !stopped && now.Before(s.lastStatus.Add(min(time.Minute, s.cfg.StatusInterval))) ||
-		(s.lastState == st.State && s.lastGrant == grant && now.Before(s.nextStatus)) {
+		(s.lastState == st.State && s.lastGrant == grant && s.lastReason == st.PartialReason && now.Before(s.nextStatus)) {
 		return
 	}
 	report := usage.UsageStatusRequest{State: st.State, CollectorVersion: st.CollectorVersion, CoveredSeconds24h: st.CoveredSeconds24h,
 		GapNotManagedMin: int64(s.gap / time.Minute), OversizeLines: st.OversizeLines, UnknownFormat: st.UnknownFormat, DroppedOutbox: st.DroppedOutbox}
 	body, _ := json.Marshal(report)
+	ev := s.ev.Load()
 	// Failed reports use the independent status retry timer. Treating an
 	// attempt as a receipt could lose the full activation grace period.
 	switch s.request(ctx, c, now, "status", body, nil) {
 	case http.StatusOK, http.StatusNoContent:
 		s.lastStatus = now
 		s.nextStatus = now.Add(s.cfg.StatusInterval)
-		s.lastState, s.lastGrant = st.State, grant
+		s.lastState, s.lastGrant, s.lastReason = st.State, grant, st.PartialReason
+		// A final idle report is useful to the server but must not erase
+		// the last collection result when exporting diagnostics after a stop.
+		if ev.valid(now, s.cfg.NowMono()) && namespace(ev.ServerURL, ev.TenantID, ev.DeviceID) == s.ns {
+			s.status.LastManagedState = st.State
+			s.status.LastManagedReason = st.PartialReason
+			s.status.LastManagedReportAt = now.UTC().Format(time.RFC3339)
+		}
 	}
 }

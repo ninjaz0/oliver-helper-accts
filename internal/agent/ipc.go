@@ -55,7 +55,7 @@ type GrantSnapshot struct {
 	Email            string `json:"email"`
 	PlanType         string `json:"planType"`
 	ATExpiresAt      string `json:"atExpiresAt"`
-	EndsAt           string `json:"endsAt"`
+	EndsAt           string `json:"endsAt"` // Last delivery cutoff. Use CurrentGrantExpiry for reminders.
 	ChatGPTAccountID string `json:"chatgptAccountId"`
 	ChatGPTUserID    string `json:"chatgptUserId"`
 	PausedCloud      bool   `json:"pausedCloud,omitempty"`
@@ -140,6 +140,8 @@ type LocalSnapshot struct {
 	CanRequestSwap   bool                       `json:"canRequestSwap"`
 	PendingSwap      bool                       `json:"pendingSwap"`
 	View             SnapshotView               `json:"view"`
+
+	UsageCheckPending bool `json:"usageCheckPending,omitempty"`
 }
 
 // LocalIPCServer hosts a 0600 same-UID Unix Domain Socket controlling one resident Daemon.
@@ -554,6 +556,9 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 	c.appliedStateRefreshSeq = reqSeq
 	grantsChanged := !slices.Equal(c.cloudGrants, remote.Grants)
 	budgetsChanged := !slices.Equal(c.budgets, remote.Budgets)
+	if c.usage != nil && budgetsChanged && startsBudgetCheck(c.budgets, remote.Budgets) {
+		c.usage.RequestStatus()
+	}
 	c.budgets, c.budgetCleanup = remote.Budgets, remote.BudgetCleanup
 	c.budgetResumeID = remote.BudgetResumeID
 	c.budgetStateFresh = true
@@ -939,7 +944,12 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 	c.mu.Lock()
 	cloudGrants := append([]store.DeviceGrantView{}, c.cloudGrants...)
 	budgets := slices.Clone(c.budgets)
+	budgetCleaned := st.GrantID != "" && c.budgetCleanedGrant == st.GrantID
+	fresh := c.budgetStateFresh
 	c.mu.Unlock()
+	if budgetCleaned && st.OfflineWiped && connState == "disconnected" && lastErr == errVerdict.Error() {
+		lastErr = errBudgetStopped.Error()
+	}
 	snap := LocalSnapshot{
 		Lifecycle:        lifecycle,
 		SchemaVersion:    SnapshotSchemaVersion,
@@ -971,6 +981,11 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 	if collector != nil {
 		status := collector.Snapshot()
 		snap.Usage = &status
+		snap.UsageCheckPending = c.usageCheckPending(&snap)
+	}
+	if enrolled && fresh && st.OfflineWiped && connState == "disconnected" && snap.TenantAccessMode == store.AccessPoolFree &&
+		len(cloudGrants) == 0 && slices.ContainsFunc(budgets, func(b RemoteBudget) bool { return b.State == "enforce" && b.Status == "ok" }) {
+		snap.CloudListHint = "请先在用户门户为这台设备分配授权，再开启托管。"
 	}
 	snap.View = BuildSnapshotView(snap, time.Now())
 	return snap
@@ -1039,15 +1054,18 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			snap.View.Lifecycle.Conflicts[i].Home = ""
 		}
 		return map[string]any{
-			"exportedAt": time.Now().UTC().Format(time.RFC3339),
-			"os":         runtime.GOOS,
-			"arch":       runtime.GOARCH,
-			"authMode":   snap.AuthMode,
-			"lifecycle":  snap.View.Lifecycle,
-			"connection": snap.ConnectionState,
-			"hasError":   snap.LastError != "",
-			"usage":      snap.Usage,
-			"identity":   snap.Identity,
+			"exportedAt":        time.Now().UTC().Format(time.RFC3339),
+			"os":                runtime.GOOS,
+			"arch":              runtime.GOARCH,
+			"authMode":          snap.AuthMode,
+			"lifecycle":         snap.View.Lifecycle,
+			"connection":        snap.ConnectionState,
+			"hasError":          snap.LastError != "",
+			"budgetStopReason":  snap.budgetStopReason(),
+			"grantExpiry":       snap.CurrentGrantExpiry(),
+			"usageCheckPending": snap.UsageCheckPending,
+			"usage":             snap.Usage,
+			"identity":          snap.Identity,
 			"grant": GrantSnapshot{
 				Mode: snap.Grant.Mode, Generation: snap.Grant.Generation,
 				PausedCloud: snap.Grant.PausedCloud, OfflineWiped: snap.Grant.OfflineWiped,

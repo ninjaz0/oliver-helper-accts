@@ -16,9 +16,37 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 )
 
+func TestBudgetCheckOnlyWhenEnforcementStarts(t *testing.T) {
+	observe := []RemoteBudget{{ID: "rule", State: "observe"}}
+	enforce := []RemoteBudget{{ID: "rule", State: "enforce"}}
+	next := []RemoteBudget{{ID: "rule", State: "enforce", CheckedAt: 20, Used: 4}}
+	if startsBudgetCheck(nil, observe) || !startsBudgetCheck(observe, enforce) || startsBudgetCheck(enforce, next) ||
+		!startsBudgetCheck(next, append(next, RemoteBudget{ID: "second", State: "enforce"})) || startsBudgetCheck(next, nil) {
+		t.Fatal("expected a recheck only for a newly enforced rule")
+	}
+}
+
+func TestSuccessfulPushRetiresPreviousBudgetCleanup(t *testing.T) {
+	stream, push := usageStream(t, "share", false)
+	c := stream.core
+	c.budgetCleanedGrant = push.GrantID
+	if ack, err := stream.apply(t.Context(), push); err != nil || !ack.OK {
+		t.Fatal(ack, err)
+	}
+	if err := c.cleanup(stream.d); err != nil {
+		t.Fatal(err)
+	}
+	c.connectionState, c.lastError = "disconnected", errVerdict.Error()
+	s := c.snapshot(nil)
+	if !s.OfflineWiped || s.Grant.GrantID != push.GrantID || s.budgetStopReason() != "" || s.LastError != errVerdict.Error() {
+		t.Fatal("previous cleanup attributed to a later stop", s.OfflineWiped, s.budgetStopReason(), s.LastError)
+	}
+}
+
 func TestBudgetWaitRecovery(t *testing.T) {
-	for _, tc := range []string{"refill", "spent", "stop", "changed_login", "expired_cycle", "unrelated_pool", "late_usage", "different_access", "canceled_while_offline"} {
+	for _, tc := range []string{"refill", "spent", "unavailable", "missed_wipe", "stop", "changed_login", "expired_cycle", "unrelated_pool", "late_usage", "different_access", "canceled_while_offline"} {
 		t.Run(tc, func(t *testing.T) {
+			interrupted := tc == "unavailable" || tc == "missed_wipe"
 			c, h := newTestCore(t)
 			auth := filepath.Join(h, "auth.json")
 			writeTestFile(t, auth, personalLogin)
@@ -42,6 +70,10 @@ func TestBudgetWaitRecovery(t *testing.T) {
 						b.ResetAt += 604800
 					}
 					state := map[string]any{"deviceId": "dev", "tenantAccessMode": "pool_managed", "budgets": []RemoteBudget{b}}
+					if interrupted {
+						b.Status, b.Managed = "ok", false
+						state["tenantAccessMode"], state["budgets"] = "pool_free", []RemoteBudget{b}
+					}
 					if stage == 2 && tc != "canceled_while_offline" {
 						state["budgetResumeId"] = "rule"
 					}
@@ -114,6 +146,11 @@ func TestBudgetWaitRecovery(t *testing.T) {
 							reason := "budget_wait"
 							if tc == "spent" {
 								reason = "budget_exhausted"
+							} else if tc == "unavailable" {
+								reason = "budget_unavailable"
+							} else if tc == "missed_wipe" {
+								_ = wsjson.Write(ctx, conn, hub.ServerMessage{Type: "error"})
+								continue
 							}
 							_ = wsjson.Write(ctx, conn, hub.ServerMessage{Type: "wipe", GrantID: g, AccountID: a, DeviceSeq: 4, Reason: reason, ReqID: "rule"})
 						}
@@ -134,8 +171,23 @@ func TestBudgetWaitRecovery(t *testing.T) {
 			})
 			s := c.Snapshot()
 			wantFile(t, auth, personalLogin)
-			if s.Lifecycle.WaitingForAccount != (tc != "spent") {
+			if s.Lifecycle.WaitingForAccount != (tc != "spent" && !interrupted) {
 				t.Fatalf("unexpected wait flag: %+v", s.Lifecycle)
+			}
+			if interrupted {
+				code, text := "budget_unavailable", "用量或额度未通过核验"
+				if tc == "missed_wipe" {
+					code, text = "budget_check", "额度检查"
+				}
+				if s.View.StatusText != "已暂停" || len(s.View.Notices) != 1 || !strings.Contains(s.View.Notices[0].Text, text) ||
+					!strings.Contains(s.CloudListHint, "分配授权") || s.View.Budgets[0].Balance != "剩余 40" || streams.Load() != 1 {
+					t.Fatalf("unexpected stop: %+v %q", s.View, s.CloudListHint)
+				}
+				diag := lifeCall(t, c, "export_diagnostics", "").(map[string]any)
+				if diag["budgetStopReason"] != code {
+					t.Fatalf("wrong diagnostic reason %v", diag["budgetStopReason"])
+				}
+				return
 			}
 			if tc == "spent" {
 				if s.View.Budgets[0].Balance != "额度已用尽" {

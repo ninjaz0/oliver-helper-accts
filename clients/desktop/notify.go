@@ -133,17 +133,15 @@ func (r *notifyRules) snapshot(s agent.LocalSnapshot, now time.Time) []notificat
 			Body:  fmt.Sprintf("剩余 %d 天，建议尽快续期。", id.DaysRemaining),
 		})
 	}
-	if g := s.Grant; g.GrantID != "" && g.EndsAt != "" {
-		if ends, ok := agent.ParseISO8601(g.EndsAt); ok {
-			rem := ends.Sub(now)
-			if rem > 0 && rem <= agent.GrantExpiryNotifyWindow && r.lastGrantExpiryID != g.GrantID {
-				r.lastGrantExpiryID = g.GrantID
-				out = append(out, notification{
-					ID:    "grant-expiring-" + g.GrantID,
-					Title: "当前授权即将到期",
-					Body:  fmt.Sprintf("剩余约 %d 分钟。", max(1, int(rem/time.Minute))),
-				})
-			}
+	if ends, ok := agent.ParseISO8601(s.CurrentGrantExpiry().EndsAt); ok {
+		rem := ends.Sub(now)
+		if rem > 0 && rem <= agent.GrantExpiryNotifyWindow && r.lastGrantExpiryID != s.Grant.GrantID {
+			r.lastGrantExpiryID = s.Grant.GrantID
+			out = append(out, notification{
+				ID:    "grant-expiring-" + s.Grant.GrantID,
+				Title: "当前授权即将到期",
+				Body:  fmt.Sprintf("剩余约 %d 分钟。", max(1, int(rem/time.Minute))),
+			})
 		}
 	}
 	return out

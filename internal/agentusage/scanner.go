@@ -101,7 +101,19 @@ func (r *round) walk(h home, path string, recursive bool) error {
 				}
 			}
 		case strings.HasSuffix(entry.Name(), ".jsonl.zst"):
-			r.compressed++
+			// Codex retains compressed history in both trees. An archive
+			// predating this home's confirmed interval cannot describe a
+			// gap in it. Keep changes during coverage unverified.
+			info, err := entry.Info()
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if info.Mode().IsRegular() && info.Size() > 0 && info.ModTime().UnixMilli() >= h.from {
+				r.compressed++
+			}
 		case strings.HasSuffix(entry.Name(), ".jsonl") && entry.Type().IsRegular():
 			if err = r.file(h, p); err != nil && !os.IsNotExist(err) {
 				return err

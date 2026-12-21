@@ -337,6 +337,37 @@ func TestStatusDebounce(t *testing.T) {
 	}
 }
 
+func TestRecheckReportsSameGrantBeforeStartupTimeout(t *testing.T) {
+	f := newFixture(t)
+	f.evidence.Mode = "share"
+	f.PublishEvidence(f.evidence)
+	f.step(0)
+	for range 4 {
+		f.step(15)
+	}
+	if len(f.reports) != 2 || f.lastState != usage.StateActive {
+		t.Fatal(f.reports)
+	}
+	f.RequestStatus()
+	f.RequestStatus()
+	for range 3 {
+		f.step(15)
+	}
+	if len(f.reports) != 2 {
+		t.Fatal("bypassed debounce", f.reports)
+	}
+	f.step(15)
+	if len(f.reports) != 3 || f.lastState != usage.StateActive || f.reports[2].CoveredSeconds24h != 120 {
+		t.Fatal("missing fresh report or interrupted ownership", f.reports)
+	}
+	for range 12 {
+		f.step(15)
+	}
+	if len(f.reports) != 3 {
+		t.Fatal("rule change caused recurring rechecks", f.reports)
+	}
+}
+
 func TestStatusConfirmsReactivatedBudgetWithinGrace(t *testing.T) {
 	for _, tc := range []string{"manual_restart", "instant_replacement", "slow_identity", "retry"} {
 		t.Run(tc, func(t *testing.T) {

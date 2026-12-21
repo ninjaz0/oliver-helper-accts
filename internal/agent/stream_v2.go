@@ -931,6 +931,11 @@ func (s *v2Stream) apply(ctx context.Context, m hub.ServerMessage) (hub.AgentMes
 	if err := c.saveLife(); err != nil {
 		return ack, err
 	}
+	// A cleanup receipt describes only the previous installation, even
+	// when this verified delivery reuses the same grant ID.
+	c.mu.Lock()
+	c.budgetCleanedGrant = ""
+	c.mu.Unlock()
 	s.activateUsage(d.CurrentState())
 	return ack, nil
 }

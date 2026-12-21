@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
 func notifySnap(conn string) agent.LocalSnapshot {
@@ -124,6 +125,36 @@ func TestNotifyGrantExpiringOncePerGrant(t *testing.T) {
 	bad.Grant.EndsAt = "soon"
 	if got := r.snapshot(bad, now); len(got) != 0 {
 		t.Errorf("unparsable end: %v", ids(got))
+	}
+}
+
+func TestNotifyGrantExpiryIgnoresCollectionCutoff(t *testing.T) {
+	var r notifyRules
+	now := time.Date(2026, 12, 21, 14, 4, 28, 0, time.UTC)
+	s := notifySnap("online")
+	s.Lifecycle.ProtocolVersion = 2
+	s.ActiveAccount = agent.ActiveAccountRef{Source: "cloud", ID: "g"}
+	s.Grant = agent.GrantSnapshot{GrantID: "g", AccountID: "a", Mode: "share", EndsAt: "2026-12-21T14:06:55Z"}
+	row := store.DeviceGrantView{ID: "g", AccountID: "a", Kind: "share", Status: "active"}
+	for _, rows := range [][]store.DeviceGrantView{
+		nil, {{ID: "old", AccountID: "a", Kind: "share", Status: "active", EndsAt: s.Grant.EndsAt}}, {row},
+	} {
+		s.CloudGrants = rows
+		if got := r.snapshot(s, now); len(got) != 0 {
+			t.Fatalf("temporary deadline triggered OS notification: %+v", got)
+		}
+	}
+	// The check must not consume this grant's one real expiry reminder.
+	s.CloudGrants[0].EndsAt = now.Add(45 * time.Minute).Format(time.RFC3339)
+	if got := r.snapshot(s, now); len(got) != 0 {
+		t.Fatalf("too early: %+v", got)
+	}
+	if got := r.snapshot(s, now.Add(15*time.Minute)); len(got) != 1 ||
+		got[0].ID != "grant-expiring-g" || got[0].Body != "剩余约 30 分钟。" {
+		t.Fatalf("real expiry lost after initial check: %+v", got)
+	}
+	if got := r.snapshot(s, now.Add(20*time.Minute)); len(got) != 0 {
+		t.Fatalf("duplicate: %+v", got)
 	}
 }
 

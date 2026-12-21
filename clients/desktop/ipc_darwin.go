@@ -99,6 +99,7 @@ func (c *ipcClient) read(negotiated <-chan struct{}, emit func(pushEvent)) {
 			if json.Unmarshal(msg.Data, &s) != nil || s.SchemaVersion != agent.SnapshotSchemaVersion {
 				return
 			}
+			refreshGrantDisplay(&s)
 			data = s
 		case "update_progress":
 			var p agent.UpdateProgress
@@ -159,6 +160,27 @@ func (c *ipcClient) Call(ctx context.Context, m string, raw json.RawMessage) (an
 	return decodeIPCResult(m, data)
 }
 
+// A compatible background helper can outlive an app upgrade. Replace only
+// the expiry notice and row formatting. Preserve unrelated helper notices.
+func refreshGrantDisplay(s *agent.LocalSnapshot) {
+	if s.Lifecycle.ProtocolVersion != 2 || len(s.CloudGrants) == 0 && s.Grant.GrantID == "" {
+		return
+	}
+	v := agent.BuildSnapshotView(*s, time.Now())
+	s.View.SwitcherItems = v.SwitcherItems
+	isExpiry := func(n agent.DesktopNotice) bool { return n.ID == "grant_expiring" }
+	notices := slices.DeleteFunc(s.View.Notices, isExpiry)
+	if i := slices.IndexFunc(v.Notices, isExpiry); i >= 0 {
+		n := v.Notices[i]
+		at := slices.IndexFunc(notices, func(other agent.DesktopNotice) bool { return other.Priority > n.Priority })
+		if at < 0 {
+			at = len(notices)
+		}
+		notices = slices.Insert(notices, at, n)
+	}
+	s.View.Notices = notices
+}
+
 // A successful hello does not make a later incompatible snapshot safe to
 // display or to use as confirmation of a completed stop.
 func decodeIPCResult(method string, data json.RawMessage) (any, error) {
@@ -170,18 +192,27 @@ func decodeIPCResult(method string, data json.RawMessage) (any, error) {
 		if json.Unmarshal(data, &r) != nil || r.Snapshot.SchemaVersion != agent.SnapshotSchemaVersion {
 			return nil, errIncompatible
 		}
+		refreshGrantDisplay(&r.Snapshot)
 		return r, nil
 	case "request_swap", "restore_personal", "renew_cert":
-		var wrapped struct{ Snapshot agent.LocalSnapshot }
-		if json.Unmarshal(data, &wrapped) != nil || wrapped.Snapshot.SchemaVersion != agent.SnapshotSchemaVersion {
+		var fields map[string]json.RawMessage
+		var s agent.LocalSnapshot
+		if json.Unmarshal(data, &fields) != nil || json.Unmarshal(fields["snapshot"], &s) != nil || s.SchemaVersion != agent.SnapshotSchemaVersion {
 			return nil, errIncompatible
 		}
-		return data, nil
+		refreshGrantDisplay(&s)
+		snapshot, err := json.Marshal(s)
+		if err != nil {
+			return nil, err
+		}
+		fields["snapshot"] = snapshot
+		return fields, nil
 	default:
 		var s agent.LocalSnapshot
 		if json.Unmarshal(data, &s) != nil || s.SchemaVersion != agent.SnapshotSchemaVersion {
 			return nil, errIncompatible
 		}
+		refreshGrantDisplay(&s)
 		return s, nil
 	}
 }

@@ -16,7 +16,7 @@ import (
 // shells keep decoding the snapshot unchanged; the copy rules mirror
 // docs/desktop-ui-design.md §5.4, §5.5 and §6.
 
-// GrantExpiryNotifyWindow is how long before a cloud account ends that the shell
+// GrantExpiryNotifyWindow is how long before a cloud grant ends that the shell
 // sends a system notification (when NotifyExpiry is enabled).
 const GrantExpiryNotifyWindow = 30 * time.Minute
 
@@ -138,7 +138,7 @@ func (v *SnapshotView) buildDesktop(s LocalSnapshot, now time.Time) {
 	} else if s.Lifecycle.ProtocolVersion == 2 && s.ConnectionState == "disconnected" && s.OfflineWiped && v.Lifecycle.CanEnableHosting && s.Lifecycle.Intent != "stopped" {
 		for _, g := range s.CloudGrants {
 			if g.ID != "" && g.ID != s.Grant.GrantID && g.Status == "active" {
-				v.Notices = []DesktopNotice{{ID: "new_grant", Priority: NoticePriorityPaused, Tone: "info", Icon: "info", Text: "有新授权，点击「开启托管」即可使用。"}}
+				v.Notices = []DesktopNotice{{ID: "new_grant", Priority: NoticePriorityPaused, Tone: "info", Icon: "info", Text: "已有新授权。点击「开启托管」重新核验。"}}
 				break
 			}
 		}
@@ -259,6 +259,21 @@ func (v *SnapshotView) desktopNotices(s LocalSnapshot, now time.Time) []DesktopN
 		}
 		if n, ok := v.expiringNotice(s, now); ok {
 			out = append(out, n)
+		} else if s.UsageCheckPending && s.Usage != nil && !s.Usage.NeedsNewSession && v.HasActiveShare {
+			n := DesktopNotice{ID: "usage_check", Priority: NoticePriorityPaused, Tone: "info", Icon: "info",
+				Text: "正在核验用量采集。若持续无法确认，托管可能暂停。"}
+			switch s.Usage.PartialReason {
+			case "compressed_in_window":
+				n.Tone, n.Icon = "warn", "alert-triangle"
+				n.Text = "部分用量记录已压缩，无法核验。请在「通用」中导出诊断并联系管理员。"
+			case "sync_error":
+				n.Tone, n.Icon = "warn", "alert-triangle"
+				n.Text = "用量暂未同步，正在重试。请检查网络连接。"
+			case "collector_error":
+				n.Tone, n.Icon = "warn", "alert-triangle"
+				n.Text = "本机用量采集失败，托管可能暂停。请在「通用」中导出诊断并联系管理员。"
+			}
+			out = append(out, n)
 		}
 		// Why the last start or connection failed. Cards and notices above
 		// already explain revocation, expiry, conflicts, pending returns and
@@ -273,7 +288,10 @@ func (v *SnapshotView) desktopNotices(s LocalSnapshot, now time.Time) []DesktopN
 			if s.LastError == errNoGrant.Error() && slices.ContainsFunc(s.CloudGrants, selectableGrant) {
 				break
 			}
-			if s.LastError == errBudgetWait.Error() || s.LastError == errBudgetExhausted.Error() && slices.ContainsFunc(s.Budgets, func(b RemoteBudget) bool { return b.Status == "exhausted" }) {
+			if s.budgetStopReason() != "" || s.LastError == errBudgetWait.Error() {
+				break
+			}
+			if s.LastError == errBudgetExhausted.Error() && slices.ContainsFunc(s.Budgets, func(b RemoteBudget) bool { return b.Status == "exhausted" }) {
 				break
 			}
 			if text := UserErrorText(s.LastError); text != "" {
@@ -289,11 +307,11 @@ func (v *SnapshotView) desktopNotices(s LocalSnapshot, now time.Time) []DesktopN
 }
 
 func (v *SnapshotView) expiringNotice(s LocalSnapshot, now time.Time) (DesktopNotice, bool) {
-	g := s.Grant
-	if s.ActiveAccount.Source != "cloud" || g.GrantID == "" || v.IsReturnInFlight || v.NeedsReturnRetry {
+	if s.ActiveAccount.Source != "cloud" || v.IsReturnInFlight || v.NeedsReturnRetry {
 		return DesktopNotice{}, false
 	}
-	end, ok := ParseISO8601(g.EndsAt)
+	expiry := s.CurrentGrantExpiry()
+	end, ok := ParseISO8601(expiry.EndsAt)
 	if !ok {
 		return DesktopNotice{}, false
 	}
@@ -302,7 +320,7 @@ func (v *SnapshotView) expiringNotice(s LocalSnapshot, now time.Time) (DesktopNo
 		return DesktopNotice{}, false
 	}
 	n := DesktopNotice{ID: "grant_expiring", Priority: NoticePriorityExpiring, Tone: "warn", Icon: "hourglass",
-		Text: "当前账号即将到期，" + FormatRemaining(g.EndsAt, now) + "。"}
+		Text: "当前授权即将到期，" + FormatRemaining(expiry.EndsAt, now) + "。"}
 	if v.SwapControl.State == "available" {
 		n.Action, n.ActionLabel = "request_swap", v.SwapControl.Label
 	}

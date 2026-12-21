@@ -56,6 +56,10 @@ type HTTPClientSnapshot struct {
 // Home lists use opaque local labels. Only usage.UsageStatusRequest goes on the wire.
 type StatusSnapshot struct {
 	State               string   `json:"state"`
+	PartialReason       string   `json:"partialReason,omitempty"`
+	LastManagedState    string   `json:"lastManagedState,omitempty"`
+	LastManagedReason   string   `json:"lastManagedReason,omitempty"`
+	LastManagedReportAt string   `json:"lastManagedReportAt,omitempty"`
 	EnabledByServer     bool     `json:"enabledByServer"`
 	CollectorVersion    string   `json:"collectorVersion"`
 	LastSyncAt          string   `json:"lastSyncAt,omitempty"`

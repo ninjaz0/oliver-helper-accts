@@ -284,6 +284,63 @@ func TestLegacyIdleAndArchive(t *testing.T) {
 	}
 }
 
+func TestShareWithCompressedHistoryStillConfirmsLiveUsage(t *testing.T) {
+	f := newFixture(t)
+	f.cfg.ScanInterval = 30 * time.Second
+	f.evidence.Mode = "share"
+	f.PublishEvidence(f.evidence)
+	for _, dir := range []string{"sessions/2026/12/19", "archived_sessions"} {
+		path := filepath.Join(f.root, dir, "history.jsonl.zst")
+		check(t, os.MkdirAll(filepath.Dir(path), 0700))
+		check(t, os.WriteFile(path, []byte("compressed history"), 0600))
+		before := f.now.Add(-time.Hour)
+		check(t, os.Chtimes(path, before, before))
+	}
+	f.step(0)
+	f.write("live", meta+f.event("current", 1))
+	for range 13 {
+		f.step(15)
+	}
+	if len(f.batches) != 1 || len(f.batches[0].Events) != 1 || f.Snapshot().CoveredSeconds24h != 195 {
+		t.Fatalf("expected continuous coverage and one live event: %+v", f.Snapshot())
+	}
+	if len(f.reports) < 2 || f.reports[1].State != usage.StateActive || f.reports[1].CoveredSeconds24h >= 180 {
+		t.Fatalf("live usage was uploaded but not confirmed within the startup window: %+v", f.reports)
+	}
+}
+
+func TestCompressedChangeInCoverageIsNotSilentlyAccepted(t *testing.T) {
+	f := newFixture(t)
+	f.evidence.Mode = "share"
+	f.PublishEvidence(f.evidence)
+	path := filepath.Join(f.root, "sessions", "recent.jsonl.zst")
+	check(t, os.WriteFile(path, []byte("unreadable"), 0600))
+	before := f.now.Add(-time.Second)
+	check(t, os.Chtimes(path, before, before))
+	f.step(0)
+	for range 4 {
+		f.step(15)
+	}
+	if f.lastState != usage.StateActive {
+		t.Fatal(f.reports)
+	}
+	check(t, os.Chtimes(path, f.now, f.now))
+	for range 4 {
+		f.step(15)
+	}
+	s := f.Snapshot()
+	if s.State != usage.StatePartial || s.PartialReason != "compressed_in_window" || f.lastState != usage.StatePartial {
+		t.Fatal("unverified archive was ignored", s, f.reports)
+	}
+	f.PublishEvidence(Evidence{Revision: 2})
+	f.step(60)
+	stopped := f.Snapshot()
+	if stopped.PartialReason != "inactive" || stopped.LastManagedState != usage.StatePartial ||
+		stopped.LastManagedReason != s.PartialReason || stopped.LastManagedReportAt != s.LastManagedReportAt || s.LastManagedReportAt == "" {
+		t.Fatal("lost pre-stop health", stopped)
+	}
+}
+
 func TestSymlinkAndPhysicalDedup(t *testing.T) {
 	f := newFixture(t)
 	f.evidence.Homes = append(f.evidence.Homes, f.root+"/.")
@@ -292,6 +349,7 @@ func TestSymlinkAndPhysicalDedup(t *testing.T) {
 	p := f.write("a", meta+f.event("same", 1))
 	check(t, os.Link(p, filepath.Join(f.root, "sessions", "b.jsonl")))
 	check(t, os.WriteFile(p+".zst", []byte("binary"), 0600))
+	check(t, os.Chtimes(p+".zst", f.now, f.now))
 	f.step(2)
 	var n int
 	check(t, f.db.QueryRow("SELECT count(*) FROM rollout_cursors").Scan(&n))
@@ -744,11 +802,23 @@ func TestRuntimeCoalescesVisibleChanges(t *testing.T) {
 	r := New(Config{})
 	defer r.Stop()
 	st := r.Snapshot()
+	st.PartialReason = "inactive"
+	r.publish(st)
+	if len(r.Changes()) != 0 {
+		t.Fatal("first idle probe prompted desktop refresh")
+	}
 	st.CoveredSeconds24h++
 	r.publish(st)
 	if len(r.Changes()) != 0 {
 		t.Fatal("elapsed coverage prompted desktop refresh")
 	}
+	st.PartialReason = "unconfirmed_coverage"
+	r.publish(st)
+	if len(r.Changes()) != 1 {
+		t.Fatal("reason-only change did not refresh desktop")
+	}
+	<-r.Changes()
+	st.PartialReason = ""
 	st.State = usage.StateActive
 	r.publish(st)
 	st.LastSyncAt = "2026-12-20T10:00:00Z"
@@ -760,6 +830,21 @@ func TestRuntimeCoalescesVisibleChanges(t *testing.T) {
 	r.fail(usage.StateDegraded, "worker_panic")
 	if len(r.Changes()) != 1 {
 		t.Fatal("failed worker did not update desktop")
+	}
+}
+
+func TestRuntimeReportsLocalCollectorFailures(t *testing.T) {
+	r := New(Config{})
+	defer r.Stop()
+	for _, reason := range []string{"storage_unavailable", "collection_failed", "worker_panic"} {
+		r.fail(usage.StatePartial, reason)
+		if st := r.Snapshot(); st.PartialReason != "collector_error" || st.LastError != reason {
+			t.Fatal(st)
+		}
+	}
+	r.fail(usage.StateDegraded, "worker_panic")
+	if st := r.Snapshot(); st.PartialReason != "collector_error" || st.State != usage.StateDegraded {
+		t.Fatal(st)
 	}
 }
 

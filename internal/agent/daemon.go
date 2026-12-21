@@ -1301,7 +1301,8 @@ func (st *LocalState) updateMetadata(msg hub.ServerMessage) {
 	st.Email = firstStr(msg.Email, st.Email)
 	st.PlanType = firstStr(msg.PlanType, st.PlanType)
 	if msg.Type == "token_push" || msg.Type == "grant_state" {
-		// Server always sends authoritative endsAt (empty string means permanent).
+		// A delivery cutoff may include a budget deadline. Clear any old
+		// cutoff on an unbounded push. The UI resolves the term separately.
 		st.EndsAt = msg.EndsAt
 	} else {
 		st.EndsAt = firstStr(msg.EndsAt, st.EndsAt)

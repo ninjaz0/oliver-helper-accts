@@ -42,11 +42,43 @@ type budgetCleanup struct {
 	Status    string `json:"status,omitempty"`
 }
 
+// CheckedAt and balances change frequently. Only a newly enforced rule
+// starts a collection check on an already running device.
+func startsBudgetCheck(previous, current []RemoteBudget) bool {
+	for _, b := range current {
+		if b.State == "enforce" && !slices.ContainsFunc(previous, func(old RemoteBudget) bool {
+			return old.ID == b.ID && old.State == "enforce"
+		}) {
+			return true
+		}
+	}
+	return false
+}
+
 var (
 	errBudgetWait        = errors.New("等待同一号池的可用账号")
 	errBudgetExhausted   = errors.New("本期个人额度已用尽")
 	errBudgetUnavailable = errors.New("用量或个人额度待核对，已暂停托管")
+	errBudgetStopped     = errors.New("服务端已根据额度检查结果暂停托管")
 )
+
+// Diagnostics use only known codes, never the text of a stream error.
+func (s LocalSnapshot) budgetStopReason() string {
+	if !s.OfflineWiped || s.ConnectionState != "disconnected" || s.Lifecycle.ProtocolVersion != 2 {
+		return ""
+	}
+	switch s.LastError {
+	case errBudgetUnavailable.Error():
+		return "budget_unavailable"
+	case errBudgetStopped.Error():
+		return "budget_check"
+	case errBudgetExhausted.Error():
+		return "budget_exhausted"
+	case errBudgetWait.Error():
+		return "budget_wait"
+	}
+	return ""
+}
 
 // Only a matching wipe on an actively verified share can create a wait.
 // Viewing a pool's status or enabling a login item can never do so.
@@ -207,6 +239,14 @@ func (c *Core) acknowledgeBudgetCleanup(ctx context.Context) {
 	}
 	for i := range tasks {
 		tasks[i].Status = c.budgetCleanupStatus(tasks[i], d)
+		// The confirmation deadline can expire before the wipe arrives.
+		// A receipt for that same grant still explains the stop, but does
+		// not tell us whether it was exhaustion or a collection failure.
+		if tasks[i].Status == "clean" && d.CurrentState().GrantID == tasks[i].GrantID {
+			c.mu.Lock()
+			c.budgetCleanedGrant = tasks[i].GrantID
+			c.mu.Unlock()
+		}
 	}
 	c.lifeMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)

@@ -136,6 +136,8 @@ func (v *SnapshotView) statusText(s LocalSnapshot) string {
 		return "已暂停"
 	case s.Lifecycle.WaitingForAccount && s.ConnectionState == "disconnected":
 		return "等待账号"
+	case s.budgetStopReason() != "":
+		return "已暂停"
 	case s.OfflineWiped && s.ConnectionState != "online":
 		return "已暂清"
 	}
@@ -214,6 +216,14 @@ func swapControl(s LocalSnapshot) SwapControlView {
 func offlineWipedText(s LocalSnapshot) string {
 	if s.Lifecycle.WaitingForAccount {
 		return "同池有可用账号后将重新核对额度并继续托管。"
+	}
+	switch s.budgetStopReason() {
+	case "budget_unavailable":
+		return "用量或额度未通过核验，托管已暂停。请联系管理员核对采集状态。已打开的 ChatGPT 会话可能仍可使用。"
+	case "budget_check":
+		return "服务端已根据额度检查结果暂停托管。请联系管理员核对原因。已打开的 ChatGPT 会话可能仍可使用。"
+	case "budget_exhausted":
+		return "个人额度已用尽，托管已暂停。额度恢复后请重新开启托管。"
 	}
 	if s.Lifecycle.ProtocolVersion == 2 && s.ConnectionState == "disconnected" {
 		return "已暂时移除托管登录。重新开启托管时会核对授权。"
@@ -305,9 +315,13 @@ func switcherItems(s LocalSnapshot, now time.Time) []AccountSwitcherItem {
 		if g.Label != "" && g.Email != "" && g.Label != g.Email {
 			sub = g.Label
 		}
+		remaining := FormatRemaining(g.EndsAt, now)
+		if g.EndsAt == "" && selectableGrant(g) {
+			remaining = "长期有效"
+		}
 		items = append(items, AccountSwitcherItem{
 			ID: "cloud:" + g.ID, Source: "cloud", TargetID: g.ID, Title: title, Subtitle: sub,
-			Tag: "云端", TagTone: "accent", Remaining: FormatRemaining(g.EndsAt, now),
+			Tag: "云端", TagTone: "accent", Remaining: remaining,
 			IsActive: s.ActiveAccount.Source == "cloud" && s.ActiveAccount.ID == g.ID,
 			IsLease:  g.Kind == "lease",
 		})

@@ -24,6 +24,7 @@ type Runtime struct {
 	opts      atomic.Pointer[LocalOptions]
 	published atomic.Pointer[StatusSnapshot]
 	started   atomic.Bool
+	recheck   atomic.Bool
 	ctx       context.Context
 	cancel    context.CancelFunc
 	done      chan struct{}
@@ -88,7 +89,9 @@ func New(cfg Config) *Runtime {
 }
 
 func (r *Runtime) initial() StatusSnapshot {
-	return StatusSnapshot{State: usage.StatePartial, EnabledByServer: true, CollectorVersion: r.cfg.CollectorVersion}
+	// No live evidence yet. The first idle probe must not broadcast a
+	// second, identical desktop snapshot during personal account detection.
+	return StatusSnapshot{State: usage.StatePartial, PartialReason: "inactive", EnabledByServer: true, CollectorVersion: r.cfg.CollectorVersion}
 }
 
 func (r *Runtime) PublishEvidence(ev Evidence) {
@@ -97,6 +100,14 @@ func (r *Runtime) PublishEvidence(ev Evidence) {
 		notify(r.wake)
 	}
 }
+
+// A rule can start enforcing while the grant stays the same. Ask the worker
+// for a fresh report without resetting its probe history or retry limits.
+func (r *Runtime) RequestStatus() {
+	r.recheck.Store(true)
+	notify(r.wake)
+}
+
 func (r *Runtime) SetLocalOptions(opts LocalOptions) {
 	opts.DedicatedHomes = slices.Clone(opts.DedicatedHomes)
 	if prev := r.opts.Swap(&opts); prev == nil || prev.LegacyEstimation != opts.LegacyEstimation || !slices.Equal(prev.DedicatedHomes, opts.DedicatedHomes) {
@@ -117,7 +128,7 @@ func (r *Runtime) Changes() <-chan struct{} { return r.changes }
 func (r *Runtime) publish(st StatusSnapshot) {
 	old := r.published.Swap(&st)
 	// Avoid rebuilding the desktop inventory for each second of coverage.
-	if old.State != st.State || old.LastSyncAt != st.LastSyncAt || old.PendingOutbox != st.PendingOutbox ||
+	if old.State != st.State || old.PartialReason != st.PartialReason || old.LastSyncAt != st.LastSyncAt || old.PendingOutbox != st.PendingOutbox ||
 		old.LastError != st.LastError || old.EnabledByServer != st.EnabledByServer || old.NeedsNewSession != st.NeedsNewSession ||
 		old.LegacyEstimation != st.LegacyEstimation || !slices.Equal(old.DedicatedHomes, st.DedicatedHomes) ||
 		!slices.Equal(old.AutoDowngradedHomes, st.AutoDowngradedHomes) {
@@ -142,7 +153,10 @@ func (r *Runtime) Done() <-chan struct{} { return r.done }
 
 func (r *Runtime) fail(state, reason string) {
 	st := r.Snapshot()
-	st.State, st.LastError = state, reason
+	st.State, st.LastError, st.PartialReason = state, reason, ""
+	if state == usage.StatePartial || state == usage.StateDegraded {
+		st.PartialReason = "collector_error"
+	}
 	r.publish(st)
 }
 
@@ -267,6 +281,10 @@ func (s *session) tick(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	recheck := s.recheck.Swap(false)
+	if recheck {
+		s.nextStatus = time.Time{}
+	}
 	prior, confirmed := s.prev, s.confirmedHomes
 	// Resolving the client locks the Core and rebuilds TLS. A queue may
 	// survive a restart, so check it even when no grant is active.
@@ -310,7 +328,7 @@ func (s *session) tick(ctx context.Context) error {
 		s.prev = nil
 	}
 	ev := s.ev.Load()
-	scan := !now.Before(s.nextScan)
+	scan := recheck || !now.Before(s.nextScan)
 	var homes []home
 	if scan || !sameEvidence(ev, s.prev) || !now.Before(s.lastProbe.Add(s.cfg.ProbeInterval)) || !ev.valid(now, s.cfg.NowMono()) {
 		var err error
@@ -512,11 +530,22 @@ func (s *session) refresh(now time.Time) error {
 	st.CoveredSeconds24h = covered / 1000
 	gap := s.identityGap
 	st.NeedsNewSession = s.prev != nil && gap.grant == s.prev.GrantID && gap.mismatch > 0 && gap.mismatch >= gap.matched
+	st.State, st.PartialReason = usage.StatePartial, ""
 	switch {
 	case !st.EnabledByServer:
 		st.State = usage.StatePausedByServer
-	case s.prev == nil || confirmed == 0 || confirmed < len(s.prev.Homes) || len(s.key) == 0 || st.LastError != "" || s.compressed > 0 || st.NeedsNewSession:
-		st.State = usage.StatePartial
+	case !s.ev.Load().valid(now, s.cfg.NowMono()):
+		st.PartialReason = "inactive"
+	case st.LastError != "":
+		st.PartialReason = "sync_error"
+	case len(s.key) == 0:
+		st.PartialReason = "awaiting_config"
+	case s.prev == nil || confirmed == 0 || confirmed < len(s.prev.Homes):
+		st.PartialReason = "unconfirmed_coverage"
+	case st.NeedsNewSession:
+		st.PartialReason = "previous_account"
+	case s.compressed > 0:
+		st.PartialReason = "compressed_in_window"
 	default:
 		st.State = usage.StateActive
 	}

@@ -47,7 +47,7 @@ func TestDesktopNoticeQueue(t *testing.T) {
 		t.Fatalf("queue = %v", got)
 	}
 	exp := v.Notices[0]
-	if exp.Tone != "warn" || exp.Icon != "hourglass" || exp.Action != "request_swap" || exp.ActionLabel != "申请换号" || exp.Text != "当前账号即将到期，剩 45 分钟。" {
+	if exp.Tone != "warn" || exp.Icon != "hourglass" || exp.Action != "request_swap" || exp.ActionLabel != "申请换号" || exp.Text != "当前授权即将到期，剩 45 分钟。" {
 		t.Errorf("expiring = %+v", exp)
 	}
 	if h := v.Notices[1]; h.Action != "dismiss_desktop_hint" || h.ActionLabel != "知道了" || h.Tone != "info" {
