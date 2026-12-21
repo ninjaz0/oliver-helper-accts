@@ -135,3 +135,70 @@ func TestColdFilesSkippedAfterInitialization(t *testing.T) {
 		t.Fatal(n, f.batches)
 	}
 }
+
+func TestAppendToPreexistingManagedSession(t *testing.T) {
+	f := newFixture(t)
+	f.write("a", meta+f.event("pre", -100))
+	f.step(0)
+	f.write("a", f.event("new", 1))
+	f.step(3)
+	f.step(3)
+	if len(f.batches) != 1 || len(f.batches[0].Events) != 1 {
+		t.Fatalf("preexisting managed session with one post-baseline record, got batches=%d, health=%s", len(f.batches), f.Snapshot().State)
+	}
+}
+
+func TestNewSessionDuringMultiRoundBaseline(t *testing.T) {
+	f := newFixture(t)
+	for i := 0; i < MaxRoundFiles+1; i++ {
+		f.write(fmt.Sprintf("a%03d", i), "old\n")
+	}
+	f.step(0)
+	p := f.write("z", meta+f.event("fresh", 1))
+	check(t, os.Chtimes(p, f.now.Add(time.Second), f.now.Add(time.Second)))
+	f.step(3)
+	f.step(3)
+	if len(f.batches) != 1 {
+		t.Fatalf("new managed session created during multi-pass baseline: got batches=%d, health=%s", len(f.batches), f.Snapshot().State)
+	}
+}
+
+func TestUnattributedMetadataNotPersisted(t *testing.T) {
+	f := newFixture(t)
+	f.step(0)
+	f.write("personal", strings.Replace(legacyMeta, "thread", "personal-thread-id", 1)+`{"type":"turn_context","payload":{"model":"private-model"}}`+"\n"+f.event("not-managed", 1))
+	f.step(2)
+	var state string
+	check(t, f.db.QueryRow("SELECT parser_state FROM rollout_cursors").Scan(&state))
+	if strings.Contains(state, "personal-thread-id") || strings.Contains(state, "private-model") {
+		t.Errorf("private data saved under default policy: %s", state)
+	}
+}
+
+func TestSessionResumesAfterSwitchBack(t *testing.T) {
+	f := newFixture(t)
+	f.step(0)
+	f.write("managed-A", meta+f.event("first", 1))
+	f.step(2)
+	e := f.evidence
+	e.Revision++
+	e.GrantID = "B"
+	e.AccountID = "other"
+	e.ChatGPTAccountID = "other-cg"
+	e.ChatGPTUserID = "other-user"
+	e.StartedAt = f.now.Add(time.Second)
+	f.PublishEvidence(e)
+	f.step(2)
+	f.write("managed-A", f.event("other-account", 1))
+	f.step(2)
+	a := f.evidence
+	a.Revision += 2
+	a.StartedAt = f.now.Add(time.Second)
+	f.PublishEvidence(a)
+	f.step(2)
+	f.write("managed-A", f.event("again", 1))
+	f.step(2)
+	if len(f.batches) != 2 || f.batches[1].Events[0].GrantID != a.GrantID {
+		t.Errorf("return to A: got batches=%d, health=%s", len(f.batches), f.Snapshot().State)
+	}
+}

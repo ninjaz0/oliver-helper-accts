@@ -201,7 +201,10 @@ func (r *round) file(h home, path string) error {
 	}
 	c.size, c.mtime = fi.Size(), fi.ModTime().UnixNano()
 	var events []usage.ParsedEvent
-	if !h.initialized {
+	// Initializing a large home may span many probes. Only skip to EOF on
+	// the first observation or for files older than the confirmed interval.
+	// Later arrivals still have to pass the per-event coverage check.
+	if !h.initialized && (h.from == h.to || len(r.key) == 0 || fi.ModTime().UnixMilli() < h.from) {
 		c.offset = c.size
 		if c.size > 0 {
 			var b [1]byte
@@ -211,6 +214,27 @@ func (r *round) file(h home, path string) error {
 			c.state.DiscardUntilLF = b[0] != '\n'
 		}
 	} else {
+		// EOF baselines and redacted cursors have no creator identity. Recover
+		// just the header on append, never replay events before the checkpoint.
+		if c.offset > 0 && c.state.MetaStatus == usage.MetaInit && c.size > c.offset {
+			limit := min(c.size, int64(usage.MaxSessionMetaBytes+1))
+			var header usage.CodexParserState
+			// A one-byte budget lets ParseChunk consume at most its first line.
+			result, err := usage.ParseChunk(io.NewSectionReader(f, 0, limit), &header, 1, h.to, filepath.Base(path))
+			if err != nil {
+				return err
+			}
+			if result.BytesConsumed == 0 && limit > usage.MaxSessionMetaBytes {
+				header.MetaStatus = usage.MetaUnreadable
+			}
+			c.state.Meta, c.state.MetaStatus = header.Meta, header.MetaStatus
+			// One buffer of read-ahead is included in fingerprintBudget.
+			if result.BytesConsumed == 0 {
+				r.remaining -= limit
+			} else {
+				r.remaining -= result.BytesConsumed
+			}
+		}
 		// Limit the reader as well as ParseChunk: its first line may otherwise
 		// exceed the parser budget. Never read past the observed EOF.
 		n := min(c.size-c.offset, r.remaining)
@@ -295,20 +319,22 @@ func (r *round) commit(h home, key string, c cursor, events []usage.ParsedEvent)
 			}
 		}
 	}
-	// Do not retain personal creator IDs, thread IDs, models, or cumulative
-	// counts. Keep only a skip marker for a known foreign session.
+	// Do not persist session details for unverified creators. A different
+	// grant may own this file later, so distinguish redaction from corruption.
 	m := &c.state.Meta
-	if (m.CreatorAccountID != "" && m.CreatorAccountID != r.prev.ChatGPTAccountID) ||
-		(m.CreatorUserID != "" && m.CreatorUserID != r.prev.ChatGPTUserID) {
-		c.state = usage.CodexParserState{MetaStatus: usage.MetaUnreadable, DiscardUntilLF: c.state.DiscardUntilLF}
+	owned := m.CreatorAccountID == r.prev.ChatGPTAccountID && m.CreatorUserID == r.prev.ChatGPTUserID
+	legacy := m.CreatorAccountID == "" && m.CreatorUserID == "" && c.state.MetaStatus == usage.MetaOK &&
+		r.estimate(h, usage.ParsedEvent{Originator: m.Originator, IsDerived: m.IsDerived, LoggedMs: h.to})
+	if !owned && !legacy {
+		status := usage.MetaInit
+		if c.state.MetaStatus == usage.MetaUnreadable {
+			status = usage.MetaUnreadable
+		}
+		c.state = usage.CodexParserState{MetaStatus: status, DiscardUntilLF: c.state.DiscardUntilLF}
 	} else {
 		m.ForkedFromID, m.ParentThreadID, m.CLIVersion = "", "", ""
 		if !usage.IsFirstPartyOriginator(m.Originator) {
 			m.Originator = ""
-		}
-		opts := r.opts.Load()
-		if (m.CreatorAccountID == "" || m.CreatorUserID == "") && (h.downgraded || opts == nil || (!opts.LegacyEstimation && !dedicated(opts, h.path))) {
-			c.state.PrevTotal = nil
 		}
 	}
 	oversize, unknown := c.state.OversizeLines, c.state.UnknownFormatLines

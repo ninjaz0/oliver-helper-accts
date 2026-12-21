@@ -50,12 +50,43 @@ func usageStream(t *testing.T, mode string, broken bool) (*v2Stream, hub.ServerM
 	return s, m
 }
 
-func TestUsagePartialApplyRollback(t *testing.T) {
+func TestUsageInvalidConfigPreflight(t *testing.T) {
 	s, m := usageStream(t, "share", true)
-	c := s.core
-	before := c.usageRev.Load()
 	if _, err := s.apply(t.Context(), m); err == nil {
 		t.Fatal("expected second home to fail")
+	}
+	for _, home := range s.core.cfg.CodexHomes {
+		wantAbsent(t, filepath.Join(home, "auth.json"))
+		wantAbsent(t, filepath.Join(home, managedMarkerFile))
+	}
+	if s.core.life.Op != nil || s.core.usageEvidence.Active {
+		t.Fatal("invalid config must fail before starting takeover")
+	}
+}
+
+func TestUsagePartialApplyRollback(t *testing.T) {
+	s, m := usageStream(t, "share", false)
+	c := s.core
+	before := c.usageRev.Load()
+	if err := s.checkHomes(); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a second home changing after preflight. Drive the same journal
+	// and writer used by apply without a racy concurrent filesystem mutation.
+	if err := c.beginOp("applying", m.GrantID, s.d.Writer.Homes); err != nil {
+		t.Fatal(err)
+	}
+	second := c.cfg.CodexHomes[1]
+	cfg := filepath.Join(second, "config.toml")
+	writeTestFile(t, cfg, "cli_auth_credentials_store =\n")
+	s.d.Writer.expected = c.life.Baselines
+	_, err := s.d.applyPush(m)
+	s.d.Writer.expected = nil
+	if err == nil {
+		t.Fatal("expected second home to fail")
+	}
+	if err := os.Remove(cfg); err != nil {
+		t.Fatal(err)
 	}
 	first := c.cfg.CodexHomes[0]
 	if marker, err := ReadMarker(first); err != nil || marker.Phase != phaseManaged {
