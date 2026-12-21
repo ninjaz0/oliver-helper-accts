@@ -1214,6 +1214,7 @@ function exclusiveQuota(card, now) {
       WINDOW_NAMES[seconds] + ' ' + value, reset ? h('span', { class: 'exclusive-sub' }, ' · ' + reset) : null);
   }) : [];
   const note = card.quotaError || (!lines.length && card.status === 'quota_pending' ? '正在等待读数' : '');
+  if (!lines.length && !note) lines.push(h('div', null, '额度待更新'));
   return h('div', { class: 'exclusive-quota num' }, ...lines,
     note ? h('div', { class: 'exclusive-warning' }, note) : null,
     card.quotaUpdatedAt && lines.length ? h('div', { class: 'exclusive-sub' },
@@ -1274,7 +1275,9 @@ export function exclusiveRows(view, busy, op, now = viewNow(view)) {
     const live = usable(a);
     const current = a.isCurrent && live;
     const empty = live && exclusiveExhausted(a, now);
-    const status = current ? (empty ? '正在使用 · 已耗尽' : '正在使用') : empty ? '已耗尽' : live ? '可用' :
+    // Without one current reading the card may work, but its quota is not known.
+    const known = requiredWindows(a).some((seconds) => liveWindow(a, seconds, now));
+    const status = current ? (empty ? '正在使用 · 已耗尽' : '正在使用') : empty ? '已耗尽' : live ? (known ? '可用' : '额度未知') :
       a.status === 'needs_relogin' ? '需重新授权' : a.status === 'quota_pending' ? '核验中' :
       Date.parse(a.endsAt) <= now ? '已到期' : '不可用';
     const tone = empty || a.status === 'needs_relogin' ? 'exclusive-warning' : current ? 'exclusive-current' : '';
@@ -1294,7 +1297,7 @@ export function exclusiveRows(view, busy, op, now = viewNow(view)) {
   });
   const rows = [];
   if (!cards.some(usable)) rows.push(h('div', { class: 'list-empty' }, '暂无可用账号，请联系管理员'));
-  else if (view.exclusiveAllExhausted) rows.push(h('div', { class: 'row exclusive-card exclusive-warning', role: 'status' }, '当前账号额度已用完，暂无已核实可用的替代账号'));
+  else if (view.exclusiveAllExhausted) rows.push(h('div', { class: 'row exclusive-card exclusive-warning', role: 'status' }, '当前账号额度已用完，暂无已核实可用的替代账号。有账号恢复额度后会自动使用。'));
   if (view.exclusivePaused && cards.some(usable)) rows.push(h('div', { class: 'row exclusive-card exclusive-meta', role: 'note' }, '本机已暂停托管：切换账号不会更换本机登录，点击「开启托管」后才会使用当前账号。'));
   if (items.length) rows.push(h('div', { class: 'row exclusive-list', role: 'list', 'aria-label': '我的独享账号' }, ...items));
   if (cards.some(usable)) rows.push(exclusiveAutoRow(view, busy, op));

@@ -406,8 +406,44 @@ $('#btn-refresh').addEventListener('click', async () => {
   setBusy(btn, false);
 });
 
+// Exclusive account events are stored under stable IDs; older events are
+// already stored in Chinese. Unknown values are shown as stored.
+const AUDIT_ACTIONS = {
+  'exclusive.add': '添加独享账号', 'exclusive.login': '独享账号授权', 'exclusive.refresh': '独享账号续签',
+  'exclusive.assign': '分配独享账号', 'exclusive.discard': '删除独享账号', 'exclusive.deliver': '下发独享账号',
+  'exclusive.current_set': '设置当前账号', 'exclusive.auto_switch_set': '设置自动换号', 'exclusive.auto_switch': '自动换号',
+};
+const auditAction = (action) => AUDIT_ACTIONS[action] || action;
+function auditActor(actor) {
+  const who = (id) => state.snap?.tenants?.find((t) => t.id === id)?.name || shortID(id, 10);
+  if (actor === 'platform') return '平台管理员';
+  if (actor === 'scheduler' || actor?.startsWith('system:')) return '系统任务';
+  if (actor?.startsWith('platform:')) return '管理员 ' + who(actor.slice(9));
+  if (actor?.startsWith('tenant:')) return '用户 ' + who(actor.slice(7));
+  if (actor?.startsWith('device:')) return '设备 ' + shortID(actor.slice(7), 10);
+  return actor;
+}
+
+// Off screen on narrow layouts, the closed navigation must not take focus.
+const narrowNav = window.matchMedia('(max-width: 820px)');
+function setNav(open) {
+  const btn = $('#btn-mobile-menu');
+  $('#sidebar').classList.toggle('is-open', open);
+  $('#sidebar').inert = narrowNav.matches && !open;
+  btn.setAttribute('aria-expanded', String(open));
+  btn.setAttribute('aria-label', open ? '关闭导航' : '打开导航');
+}
+setNav(false);
+narrowNav.addEventListener('change', () => setNav(false));
 $('#btn-mobile-menu').addEventListener('click', () => {
-  $('#sidebar').classList.toggle('is-open');
+  const open = !$('#sidebar').classList.contains('is-open');
+  setNav(open);
+  if (open) $('#sidebar-nav [data-tab]')?.focus();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || !$('#sidebar').classList.contains('is-open')) return;
+  setNav(false);
+  $('#btn-mobile-menu').focus();
 });
 
 $('#sidebar-nav').addEventListener('click', (e) => {
@@ -416,7 +452,7 @@ $('#sidebar-nav').addEventListener('click', (e) => {
   const prevTab = state.tab;
   state.tab = btn.dataset.tab;
   if (state.tab === 'accounts') state.accountScope = 'all';
-  $('#sidebar').classList.remove('is-open');
+  setNav(false);
   renderAll();
   if (state.tab === 'accounts' && prevTab !== 'accounts') {
     triggerAutoQuotaRefresh(false);
@@ -603,7 +639,7 @@ function renderOverview(snap) {
               <thead><tr><th>操作</th><th>详情</th><th>时间</th></tr></thead>
               <tbody>
                 ${recentAudit.map((l) => `<tr>
-                  <td><div class="cell-main">${esc(l.action)}</div><div class="cell-sub mono">${esc(l.actor)}</div></td>
+                  <td><div class="cell-main">${esc(auditAction(l.action))}</div><div class="cell-sub">${esc(auditActor(l.actor))}</div></td>
                   <td>${esc(l.detail || '—')}</td>
                   <td class="num muted">${esc(fmtRelative(l.at))}</td>
                 </tr>`).join('')}
@@ -1788,8 +1824,8 @@ function renderAuditTable(snap) {
           <tbody>
             ${items.map((l) => `<tr>
               <td class="num muted">${esc(fmtDateTime(l.at))}</td>
-              <td class="mono">${esc(l.actor)}</td>
-              <td class="cell-main">${esc(l.action)}</td>
+              <td>${esc(auditActor(l.actor))}</td>
+              <td class="cell-main">${esc(auditAction(l.action))}</td>
               <td class="mono muted">${esc(l.targetType)} ${esc(shortID(l.targetId, 10))}</td>
               <td>${esc(l.detail)}</td>
             </tr>`).join('')}

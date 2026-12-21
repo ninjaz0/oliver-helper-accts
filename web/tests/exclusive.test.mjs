@@ -184,7 +184,8 @@ test('portal and admin use the effective current card and only assigned alternat
   assert.ok(html.indexOf('当前使用') < html.indexOf('data-exclusive-current'), 'current card is listed first');
   assert.equal(html.match(/badge--warn">已耗尽/g).length, 2, 'exhausted cards carry a badge');
   assert.match(html, /data-exclusive-auto-switch[^>]*checked/);
-  assert.match(html, /当前账号额度已用完，暂无已核实可用的替代账号/);
+  assert.match(html, /当前账号额度已用完，暂无已核实可用的替代账号。有账号恢复额度后会自动使用。/);
+  assert.match(html, /class="exclusive-card is-current" tabindex="-1"/, 'a switch can move focus to the new current card');
   assert.match(html, /额度未知的账号不会被选中/);
   assert.match(renderExclusiveAdmin({ tenants: [tenant], exclusiveAccounts: cards }), /当前使用/);
   const fallback = exclusivePortal([{ ...active, isCurrent: true }], now, user);

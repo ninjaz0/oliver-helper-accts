@@ -1240,6 +1240,13 @@ tbody tr:hover td {
   color: var(--brand-hover);
   word-break: break-all;
 }
+.highlight-code--wrap {
+  flex-wrap: wrap;
+}
+.highlight-code__val--code {
+  white-space: nowrap;
+  word-break: normal;
+}
 .highlight-code__val--sm {
   font-size: 0.95rem;
   letter-spacing: 0;

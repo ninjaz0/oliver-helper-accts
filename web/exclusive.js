@@ -57,7 +57,7 @@ function portalCard(a, tenant, now, busy) {
   const current = isCurrentCard(a, tenant);
   const empty = a.status === 'assigned' && exclusiveExhausted(a, now);
   const exhausted = '<span class="badge badge--warn">已耗尽</span>';
-  return `<article class="exclusive-card${current ? ' is-current' : ''}">
+  return `<article class="exclusive-card${current ? ' is-current' : ''}"${current ? ` tabindex="-1" aria-label="${esc(a.email)} · 正在使用"` : ''}>
     <div class="exclusive-window__head"><strong>${esc(a.email)}</strong><span class="badge badge--brand">${esc(exclusivePlan(a))}</span></div>
     ${current ? `<div class="exclusive-badges"><span class="badge badge--success">当前使用</span>${empty ? exhausted : ''}</div>`
       : empty ? `<div>${exhausted}</div>`
@@ -81,7 +81,7 @@ export function exclusivePortal(cards, now = Date.now(), tenant = {}, busy = fal
         <span>额度用完自动切换下一个账号</span>
       </label>
       <p class="field__hint" id="exclusive-auto-help">当前账号${limit}用完时，自动切到下一个仍有额度的账号；额度未知的账号不会被选中；恢复后不会自动切回。</p>
-      ${tenant.exclusiveAllExhausted ? '<p class="cell-error" role="status">当前账号额度已用完，暂无已核实可用的替代账号</p>' : ''}
+      ${tenant.exclusiveAllExhausted ? '<p class="cell-error" role="status">当前账号额度已用完，暂无已核实可用的替代账号。有账号恢复额度后会自动使用。</p>' : ''}
     </div>` : '';
   return `<section class="panel"><div class="panel__head">
     <h2 class="panel__title">我的独享账号</h2><span class="field__hint">${cards.length} 个账号 · 本地时间</span></div>

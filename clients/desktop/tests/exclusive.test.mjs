@@ -94,6 +94,20 @@ test('exclusive switch and preference send only selected ID or boolean', async (
   assert.equal(open.exclusiveAccounts[1].isCurrent, undefined);
 });
 
+test('a card without a current reading is not called available', () => {
+  const unknown = { ...card, id: 'u', quota: [] };
+  const failed = { ...card, id: 'f', quota: [], quotaError: '额度读取失败' };
+  const live = { ...card, id: 'l', quota: [{ seconds: 604800, remaining: 50 }] };
+  const items = exclusiveRows({ exclusiveAccounts: [unknown, failed, live] }, null, null, now)
+    .find(row => row.attrs.role === 'list').children;
+  const of = id => items.find(item => item.text.includes(id === 'l' ? '50%' : id === 'f' ? '额度读取失败' : '额度待更新')).text;
+  assert.ok(of('u').includes('额度未知') && !of('u').includes('可用'), of('u'));
+  assert.ok(of('f').includes('额度未知') && !of('f').includes('可用'), of('f'));
+  assert.ok(of('l').includes('可用'), of('l'));
+  assert.ok(items.every(item => item.all().some(n => n.tag === 'button')), 'every live card can still be selected');
+  assert.ok(texts(exclusiveRows(view, null, null, now)).includes('有账号恢复额度后会自动使用'));
+});
+
 test('a paused device says a switch does not change this computer', () => {
   const live = { ...card, isCurrent: true, quota: [{ seconds: 604800, remaining: 50 }] };
   const hint = v => texts(exclusiveRows(v, null, null, now)).includes('本机已暂停托管');

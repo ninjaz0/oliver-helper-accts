@@ -247,8 +247,8 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
         return;
       }
       box.innerHTML = `<div class="cell-note">请在授权页确认 <strong>${esc(targetEmail)}</strong>，并按提示输入下方设备码。</div>
-        <div class="highlight-code"><div><div class="field__hint">设备码 · 与两步验证码不同</div>
-        <div class="highlight-code__val">${esc(res.userCode)}</div></div><button type="button" id="exclusive-copy" class="btn btn--sm">复制设备码</button></div>
+        <div class="highlight-code highlight-code--wrap"><div><div class="field__hint">设备码 · 与两步验证码不同</div>
+        <div class="highlight-code__val highlight-code__val--code">${esc(res.userCode)}</div></div><button type="button" id="exclusive-copy" class="btn btn--sm">复制设备码</button></div>
         <div class="toolbar"><a class="btn btn--primary" target="_blank" rel="noopener noreferrer" href="${esc(url)}">打开授权页</a>
           <span class="field__hint" role="status">等待授权，完成后自动核验额度…</span></div>
         <div class="field__hint">取消后保留录入记录，请同时关闭授权页面。</div>`;

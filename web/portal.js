@@ -362,6 +362,15 @@ function tenantContext(source, tenant) {
   };
 }
 
+// A selector for the focused control inside root, or '' when focus is elsewhere.
+const FOCUS_KEYS = ['data-exclusive-auto-switch', 'data-exclusive-current', 'data-p-action', 'data-p-assign', 'data-p-rotate', 'data-p-revoke', 'data-open-download'];
+function focusKey(root) {
+  const el = document.activeElement;
+  if (!el || !root.contains(el)) return '';
+  const attr = FOCUS_KEYS.find((name) => el.hasAttribute(name));
+  return attr ? `[${attr}="${CSS.escape(el.getAttribute(attr))}"]` : '';
+}
+
 function render() {
   clearTimeout(exclusiveDeadline);
   const source = state.snap;
@@ -527,7 +536,7 @@ function render() {
       <div class="panel__head">
         <h2 class="panel__title">设备</h2>
       </div>
-      ${showExclusive ? '<div class="empty__desc exclusive-notice">已登录桌面端的电脑会自动跟随当前账号上号</div>' : ''}
+      ${showExclusive ? '<div class="empty__desc exclusive-notice">已开启托管的电脑会自动跟随当前账号上号</div>' : ''}
       ${showExclusive && !snap.devices.length ? '' : snap.devices.length === 0
         ? `<div class="empty">
             <div class="empty__title">暂无设备</div>
@@ -566,7 +575,10 @@ function render() {
 
 `;
   const swapsHTML = !showExclusive && snap.mode === 'pool_managed' ? renderSwapHistory(snap) : '';
+  // innerHTML replaces every control; keep keyboard focus on the same one.
+  const focused = focusKey(content);
   content.innerHTML = quotaHTML + accountsHTML + grantsHTML + devicesHTML + swapsHTML;
+  if (focused) content.querySelector(focused)?.focus();
   if (showExclusive) {
     resetPortalUsage();
     resetPortalBudgets();
@@ -860,9 +872,11 @@ async function updateExclusivePreference(control) {
   for (const el of document.querySelectorAll('[data-exclusive-current], [data-exclusive-auto-switch]')) {
     el.disabled = true;
   }
+  let switched = false;
   try {
     if (id) await api.setExclusiveCurrent(id, tenantId);
     else await api.setExclusiveAutoSwitch(control.checked, tenantId);
+    switched = !!id;
   } catch (err) {
     expected.delete(tenant.id);
     if (pending === state.exclusivePending && state.context?.tenant.id === tenant.id) toast(err.message, 'error');
@@ -873,7 +887,17 @@ async function updateExclusivePreference(control) {
     // Logging out meanwhile replaced these; a new session owns them now.
     pending.delete(tenant.id);
     expected.delete(tenant.id);
-    if (pending === state.exclusivePending && state.context?.tenant.id === tenant.id) render();
+    if (pending === state.exclusivePending && state.context?.tenant.id === tenant.id) {
+      render();
+      // Disabling the control dropped focus. A switched card's button is gone,
+      // so focus the new current card; otherwise return to the same control.
+      const content = $('#portal-content');
+      if (!content.contains(document.activeElement)) {
+        (switched ? content.querySelector('.exclusive-card.is-current')
+          : content.querySelector(id ? `[data-exclusive-current="${CSS.escape(id)}"]` : '[data-exclusive-auto-switch]'))?.focus();
+      }
+      if (switched) toast('已切换当前账号', 'success');
+    }
   }
 }
 

@@ -514,6 +514,19 @@ function openEditor(ui, snap, data, initial, saved) {
     field('reason').value = '';
     $('#budget-extra').hidden = !current;
     field('state').querySelector('[value="off"]').disabled = !current;
+    // Personal budgets never apply to an exclusive user. The server refuses
+    // any change but turning the old rule off, so offer only that.
+    if (current && tenant()?.userKind === 'exclusive') {
+      const off = current.state === 'off';
+      for (const name of ['mode', 'tokens', 'period', 'plan', 'percent', 'extra']) field(name).disabled = true;
+      for (const value of ['observe', 'enforce']) field('state').querySelector(`[value="${value}"]`).disabled = true;
+      field('state').value = 'off';
+      field('state').disabled = field('reason').disabled = off;
+      $('#budget-preview').hidden = off;
+      $('#budget-cancel').textContent = off ? '关闭' : '取消';
+      note.hidden = false;
+      note.textContent = '该用户已改为个人独享，个人额度不再适用。' + (off ? '此规则已停用，仅供查看。' : '只能停用此规则。');
+    }
     updateHints();
   }
 
