@@ -499,11 +499,13 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
 .rail__ver-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
 
 .content { position: absolute; inset: 0 0 0 80px; display: flex; flex-direction: column; background: var(--canvas); }
+/* macOS：标题行 y=24..52，上留白与左右 24 一致，行底对齐导航栏起点 y=52；
+   有意不和红绿灯（中线 y=26）对齐，避免 20px 粗标题贴着窗口顶边。 */
 .page-head {
-  flex: none; height: 52px; padding: 0 24px; display: flex; align-items: center; gap: 10px;
+  flex: none; height: 64px; padding: 24px 24px 12px; display: flex; align-items: center; gap: 10px;
   --wails-draggable: drag;
 }
-[data-platform="windows"] .page-head { height: 56px; padding-top: 8px; --wails-draggable: none; }
+[data-platform="windows"] .page-head { height: 56px; padding: 8px 24px 0; --wails-draggable: none; }
 .page-head__title { margin: 0; font: var(--fw-semibold) var(--fs-display)/var(--lh-display) var(--font-sans); color: var(--ink-1); }
 .page-head .pill { --wails-draggable: no-drag; }
 .page-head__actions { margin-left: auto; display: flex; gap: 8px; --wails-draggable: no-drag; }
