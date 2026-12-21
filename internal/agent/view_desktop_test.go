@@ -528,3 +528,25 @@ func TestDesktopShowsOneRecoveryAction(t *testing.T) {
 		t.Fatal("running alone produced a warning")
 	}
 }
+
+// A fresh login starts with the stopped intent until its next state read
+// sets hosting; only a stop or a personal switch is a pause.
+func TestExclusivePausedAfterLogin(t *testing.T) {
+	s := LocalSnapshot{Enrolled: true, ExclusiveState: &store.ExclusiveState{UserKind: store.UserKindExclusive}}
+	s.Lifecycle.Intent = "stopped"
+	if !BuildSnapshotView(s, time.Now()).ExclusivePaused {
+		t.Fatal("stopped device not shown as paused")
+	}
+	s.ExclusiveLoginPending = true
+	if BuildSnapshotView(s, time.Now()).ExclusivePaused {
+		t.Fatal("fresh login shown as paused")
+	}
+	s.Lifecycle.Intent, s.ExclusiveLoginPending = "auto", false
+	if BuildSnapshotView(s, time.Now()).ExclusivePaused {
+		t.Fatal("hosting device shown as paused")
+	}
+	s.Lifecycle.ExclusiveHold = true
+	if !BuildSnapshotView(s, time.Now()).ExclusivePaused {
+		t.Fatal("personal switch not shown as paused")
+	}
+}

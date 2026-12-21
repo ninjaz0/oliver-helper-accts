@@ -173,7 +173,9 @@ func newExclusiveGateway(t *testing.T, cards ...string) (*exclusiveGateway, []st
 	t.Cleanup(cancel)
 	g.ctx = ctx
 	check(g.core.WaitReady(ctx))
-	t.Cleanup(func() { g.core.ShutdownLocal(t.Context()) })
+	// t.Context() is canceled before cleanups run, so it would not wait for
+	// Run to stop writing into the state directory TempDir removes.
+	t.Cleanup(func() { g.core.ShutdownLocal(context.Background()) })
 	return g, ids
 }
 
@@ -267,9 +269,17 @@ func TestExclusiveSelectionStartsIdleDevice(t *testing.T) {
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
+	if g.core.Snapshot().View.ExclusivePaused {
+		t.Fatal("an expired card shown as a paused device")
+	}
 	g.call(t, "set_exclusive_current", `{"id":"`+b+`"}`)
 	if s := g.core.Snapshot(); s.ConnectionState == "disconnected" {
 		t.Fatalf("selection waits for the next poll: state=%s error=%s", s.ConnectionState, s.LastError)
 	}
 	g.wait(t, b, "second")
+	g.call(t, "stop_hosting", `{}`)
+	g.wait(t, "", "personal")
+	if !g.core.Snapshot().View.ExclusivePaused {
+		t.Fatal("stopped device not shown as paused")
+	}
 }

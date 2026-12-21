@@ -387,8 +387,16 @@ func TestDeliveryIDTokenMatchesCodexParser(t *testing.T) {
 	jwt := func(payload string) string { return enc(`{"alg":"RS256"}`) + "." + enc(payload) + ".sig" }
 	good := jwt(`{"email":"Card@Example.test","https://api.openai.com/profile":{"email":"card@example.test"},` +
 		`"https://api.openai.com/auth":{"chatgpt_account_id":"ws-1","chatgpt_plan_type":"plus","chatgpt_account_is_fedramp":false}}`)
-	if deliveryIDToken(good, a) != good {
-		t.Fatal("readable login token replaced")
+	for name, ok := range map[string]string{
+		"login":   good,
+		"spacing": jwt(` { "email" : "card@example.test" , "https://api.openai.com/profile" : null , "https://api.openai.com/auth" : { "chatgpt_account_is_fedramp" : true , "chatgpt_plan_type" : null } } `),
+		// serde matches names exactly, so a differently cased one is just unknown.
+		"other case":       jwt(`{"EMAIL":5,"Email":"other@example.test","email":"card@example.test"}`),
+		"profile identity": jwt(`{"https://api.openai.com/profile":{"email":"CARD@example.test"}}`),
+	} {
+		if deliveryIDToken(ok, a) != ok {
+			t.Fatal("readable login token replaced:", name)
+		}
 	}
 	p := strings.Split(good, ".")
 	for name, bad := range map[string]string{
@@ -406,6 +414,12 @@ func TestDeliveryIDTokenMatchesCodexParser(t *testing.T) {
 		"invalid utf8":  jwt("{\"email\":\"\xff\"}"),
 		"workspace":     jwt(`{"https://api.openai.com/auth":{"chatgpt_account_id":"ws-2"}}`),
 		"owner":         jwt(`{"email":"other@example.test"}`),
+		"profile owner": jwt(`{"https://api.openai.com/profile":{"email":"other@example.test"}}`),
+		"fedramp null":  jwt(`{"https://api.openai.com/auth":{"chatgpt_account_is_fedramp":null}}`),
+		"plan type":     jwt(`{"https://api.openai.com/auth":{"chatgpt_plan_type":7}}`),
+		"repeated":      jwt(`{"email":"card@example.test","email":"other@example.test"}`),
+		"repeated auth": jwt(`{"https://api.openai.com/auth":{"chatgpt_account_id":"ws-1","chatgpt_account_id":"ws-2"}}`),
+		"two values":    jwt(`{} {}`),
 	} {
 		got := deliveryIDToken(bad, a)
 		if got == bad || !codexReadable(got, a) {

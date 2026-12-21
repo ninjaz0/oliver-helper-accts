@@ -1,10 +1,12 @@
 package store
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"unicode/utf8"
 
@@ -110,25 +112,48 @@ func (s *Store) DeliveryTokens(id, tenant string) (Account, vault.TokenBundle, e
 	return a, b, nil
 }
 
-// codexClaims are the id_token claims Codex reads. Every claim is optional,
-// but Codex rejects the whole auth.json when a present one has another type.
-type codexClaims struct {
-	Email   *string `json:"email"`
-	Profile *struct {
-		Email *string `json:"email"`
-	} `json:"https://api.openai.com/profile"`
-	Auth *struct {
-		PlanType  *string `json:"chatgpt_plan_type"`
-		UserID    *string `json:"chatgpt_user_id"`
-		LegacyID  *string `json:"user_id"`
-		AccountID *string `json:"chatgpt_account_id"`
-		FedRAMP   *bool   `json:"chatgpt_account_is_fedramp"`
-	} `json:"https://api.openai.com/auth"`
+// codexObject reads one JSON object the way serde reads Codex's claims:
+// names match exactly and none repeats. Go's decoder alone matches names
+// case-insensitively and keeps the last of repeated ones.
+func codexObject(raw []byte) (map[string]json.RawMessage, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return nil, false
+	}
+	m := map[string]json.RawMessage{}
+	for dec.More() {
+		t, err := dec.Token()
+		name, ok := t.(string)
+		if _, repeated := m[name]; err != nil || !ok || repeated {
+			return nil, false
+		}
+		var v json.RawMessage
+		if dec.Decode(&v) != nil {
+			return nil, false
+		}
+		m[name] = v
+	}
+	if t, err := dec.Token(); err != nil || t != json.Delim('}') {
+		return nil, false
+	}
+	_, err := dec.Token()
+	return m, err == io.EOF
 }
 
-// codexReadable applies Codex's parse: three non-empty parts and a strict,
-// unpadded base64url JSON object. Go's decoder alone also accepts line
-// breaks and loose trailing bits, which Codex refuses.
+// codexNested reads an optional object claim; null counts as absent.
+func codexNested(claims map[string]json.RawMessage, name string) (map[string]json.RawMessage, bool) {
+	v, found := claims[name]
+	if !found || string(v) == "null" {
+		return nil, true
+	}
+	return codexObject(v)
+}
+
+// codexReadable applies Codex's parse of the id_token: three non-empty parts,
+// a strict unpadded base64url JSON object, and each claim Codex declares with
+// its type. Every claim is optional, but Codex rejects the whole auth.json
+// when a present one has another type, and its fedramp flag is a plain bool,
+// so null is an error there rather than absent.
 func codexReadable(token string, a Account) bool {
 	p := strings.Split(token, ".")
 	if len(p) != 3 || p[0] == "" || p[1] == "" || p[2] == "" || strings.ContainsAny(p[1], "\r\n") {
@@ -138,16 +163,37 @@ func codexReadable(token string, a Account) bool {
 	if err != nil || !utf8.Valid(raw) {
 		return false
 	}
-	var object map[string]json.RawMessage
-	var c codexClaims
-	if json.Unmarshal(raw, &object) != nil || object == nil || json.Unmarshal(raw, &c) != nil {
+	claims, ok := codexObject(raw)
+	profile, okProfile := codexNested(claims, "https://api.openai.com/profile")
+	auth, okAuth := codexNested(claims, "https://api.openai.com/auth")
+	if !ok || !okProfile || !okAuth {
 		return false
+	}
+	var email, profileEmail, accountID *string
+	for _, c := range []struct {
+		claims map[string]json.RawMessage
+		name   string
+		value  **string
+	}{
+		{claims, "email", &email}, {profile, "email", &profileEmail}, {auth, "chatgpt_account_id", &accountID},
+		{auth, "chatgpt_plan_type", new(*string)}, {auth, "chatgpt_user_id", new(*string)}, {auth, "user_id", new(*string)},
+	} {
+		if v, found := c.claims[c.name]; found && json.Unmarshal(v, c.value) != nil {
+			return false
+		}
+	}
+	if v, found := auth["chatgpt_account_is_fedramp"]; found && string(v) != "true" && string(v) != "false" {
+		return false
+	}
+	// Codex shows the profile email when the token has no top-level one.
+	if email == nil {
+		email = profileEmail
 	}
 	// Saving the login already compared its identity; never describe another.
-	if c.Email != nil && a.Email != "" && !strings.EqualFold(*c.Email, a.Email) {
+	if email != nil && a.Email != "" && !strings.EqualFold(*email, a.Email) {
 		return false
 	}
-	return c.Auth == nil || c.Auth.AccountID == nil || a.ChatGPTAccountID == "" || *c.Auth.AccountID == a.ChatGPTAccountID
+	return accountID == nil || a.ChatGPTAccountID == "" || *accountID == a.ChatGPTAccountID
 }
 
 // Codex refuses an auth.json whose id_token it cannot parse, so the login's

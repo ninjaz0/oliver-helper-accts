@@ -144,6 +144,8 @@ type LocalSnapshot struct {
 	View             SnapshotView               `json:"view"`
 
 	UsageCheckPending bool `json:"usageCheckPending,omitempty"`
+	// A fresh exclusive login that has not yet chosen its hosting intent.
+	ExclusiveLoginPending bool `json:"exclusiveLoginPending,omitempty"`
 }
 
 // LocalIPCServer hosts a 0600 same-UID Unix Domain Socket controlling one resident Daemon.
@@ -973,7 +975,7 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 	// A slow inventory probe must not republish a grant retired meanwhile.
 	c.mu.Lock()
 	cloudGrants := append([]store.DeviceGrantView{}, c.cloudGrants...)
-	exclusive := c.exclusive
+	exclusive, loginPending := c.exclusive, c.exclusiveLogin
 	skew, skewKnown := c.serverSkew, c.serverSkewKnown
 	budgets := slices.Clone(c.budgets)
 	budgetCleaned := st.GrantID != "" && c.budgetCleanedGrant == st.GrantID
@@ -1020,6 +1022,7 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 		len(cloudGrants) == 0 && slices.ContainsFunc(budgets, func(b RemoteBudget) bool { return b.State == "enforce" && b.Status == "ok" }) {
 		snap.CloudListHint = "请先在用户门户为这台设备分配授权，再开启托管。"
 	}
+	snap.ExclusiveLoginPending = loginPending
 	snap.View = BuildSnapshotView(snap, time.Now())
 	if skewKnown {
 		snap.View.ServerTime = time.Now().Add(skew).UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)

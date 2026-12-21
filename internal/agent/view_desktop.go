@@ -125,7 +125,9 @@ func (v *SnapshotView) buildDesktop(s LocalSnapshot, now time.Time) {
 		if s.ActiveAccount.Source == "cloud" && s.ActiveAccount.ID == s.Grant.GrantID && !s.OfflineWiped && !s.Grant.ReturnWiped {
 			v.InstalledEmail = s.Grant.Email
 		}
-		v.ExclusivePaused = v.InstalledEmail == "" && (s.Lifecycle.ExclusiveHold || s.Lifecycle.Intent == "stopped")
+		// A fresh login sets the intent at its next state read; until then
+		// the default stopped intent is not a pause the user chose.
+		v.ExclusivePaused = v.InstalledEmail == "" && !s.ExclusiveLoginPending && (s.Lifecycle.ExclusiveHold || s.Lifecycle.Intent == "stopped")
 	}
 	v.PillTone = pillTone(v.StatusText)
 	v.HeaderTitle, v.HeaderSubtitle = "Oliver ACCTS", ""
