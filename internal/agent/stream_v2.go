@@ -87,6 +87,7 @@ func (c *Core) deadlineLoop(ctx context.Context) {
 		c.lifeMu.Lock()
 		expired := c.confirm != nil && !c.confirm.valid(c.clock())
 		if expired {
+			c.freezeUsage()
 			if c.cancelStream != nil {
 				c.cancelStream()
 			}
@@ -397,6 +398,7 @@ func (s *v2Stream) handshake(ctx context.Context, selected string) error {
 			return errVerdict
 		}
 	}
+	c.freezeUsage()
 	s.verified = ack
 	c.confirm = a
 	c.upgradeRequired = false
@@ -526,6 +528,7 @@ func (s *v2Stream) active(ctx context.Context) error {
 				valid := err == nil && s.current(ctx) && c.confirm.valid(now) && next.valid(now) && now.wall.Sub(sent.wall) < d.heartbeatTimeout() && now.mono.Sub(sent.mono) < d.heartbeatTimeout()
 				if valid {
 					c.confirm = next
+					s.extendUsage()
 				}
 				c.lifeMu.Unlock()
 				if !valid {
@@ -590,6 +593,7 @@ func (s *v2Stream) apply(ctx context.Context, m hub.ServerMessage) (hub.AgentMes
 			if st.Generation < m.Generation {
 				return ack, errVerdict
 			}
+			s.activateUsage(st)
 			return hub.AgentMessage{Type: "ack", OK: true, Generation: st.Generation, GrantID: st.GrantID, AccountID: st.AccountID}, nil
 		}
 		if d.offlinePark == nil && (m.Type == "grant_state" || m.AccessToken == "" || !validLeasePush(m)) {
@@ -621,9 +625,16 @@ func (s *v2Stream) apply(ctx context.Context, m hub.ServerMessage) (hub.AgentMes
 	if err != nil {
 		return ack, err
 	}
+	if err := c.verifyFiles(d, false); err != nil {
+		return ack, err
+	}
 	c.life.Op = nil
 	c.confirm.generation = m.Generation
-	return ack, c.saveLife()
+	if err := c.saveLife(); err != nil {
+		return ack, err
+	}
+	s.activateUsage(d.CurrentState())
+	return ack, nil
 }
 
 func validLeasePush(m hub.ServerMessage) bool {

@@ -3,6 +3,7 @@ package vault
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -28,6 +29,11 @@ var (
 const (
 	keyCheckAAD     = "oliver-accts:vault:v1:key-check"
 	keyCheckPayload = "oliver-accts:vault:v1:ok"
+
+	// usageDedupRootInfo separates the usage dedup key tree from every other
+	// use of the master key (AES-GCM sealing and the fingerprint HMAC).
+	usageDedupRootInfo = "oliver-accts:vault:v1:usage-dedup-root"
+	usageDedupKeyLen   = 32
 )
 
 // PlaceholderRefreshToken is written to Mode A (share) devices so Codex never
@@ -59,6 +65,9 @@ func (b TokenBundle) HasRefreshToken() bool {
 type Vault struct {
 	aead              cipher.AEAD
 	newFingerprintMAC func() hash.Hash
+	// usageKey derives a usage dedup subkey for an HKDF info string. The root
+	// it closes over never appears in struct formatting.
+	usageKey func(info string) ([]byte, error)
 }
 
 // New constructs a Vault from a 32-byte AES-256 key.
@@ -78,9 +87,16 @@ func New(key []byte) (*Vault, error) {
 	derive := hmac.New(sha256.New, key)
 	derive.Write([]byte("oliver-accts:vault:v1:fingerprint"))
 	subkey := derive.Sum(nil)
+	usageRoot, err := hkdf.Key(sha256.New, key, nil, usageDedupRootInfo, usageDedupKeyLen)
+	if err != nil {
+		return nil, err
+	}
 	return &Vault{
 		aead:              aead,
 		newFingerprintMAC: func() hash.Hash { return hmac.New(sha256.New, subkey) },
+		usageKey: func(info string) ([]byte, error) {
+			return hkdf.Key(sha256.New, usageRoot, nil, info, usageDedupKeyLen)
+		},
 	}, nil
 }
 
@@ -184,6 +200,39 @@ func (v *Vault) Fingerprint(purpose, secret string) string {
 	mac := v.newFingerprintMAC()
 	mac.Write([]byte(purpose + ":" + secret))
 	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// DeriveUsageDedupKey returns the tenant-scoped 32-byte HMAC key that agents
+// use to compute usage event IDs. It is derived on demand (never stored) from
+// the master key, so a rebuilt agent database or a new device of the same
+// tenant reproduces identical event IDs, while different tenants, server
+// installations and key versions never share a key.
+func (v *Vault) DeriveUsageDedupKey(installationID, tenantID string, keyVersion int) ([]byte, error) {
+	// A '|' inside the installation ID would make the info string ambiguous.
+	if !validInstallationID(installationID) || tenantID == "" || keyVersion < 1 {
+		return nil, errors.New("usage dedup key requires installation, tenant and a positive key version")
+	}
+	return v.usageKey(fmt.Sprintf("accts/usage-dedup/v%d|%s|%s", keyVersion, installationID, tenantID))
+}
+
+// UsageDedupKeyCheck returns a 32-byte value that changes whenever the master
+// key, installation or key version changes, so usage.db can detect a restored
+// or re-keyed server without storing any dedup key.
+func (v *Vault) UsageDedupKeyCheck(installationID string, keyVersion int) ([]byte, error) {
+	if !validInstallationID(installationID) || keyVersion < 1 {
+		return nil, errors.New("usage dedup key check requires installation and a positive key version")
+	}
+	subkey, err := v.usageKey(fmt.Sprintf("accts/usage-dedup/check|%s|v%d", installationID, keyVersion))
+	if err != nil {
+		return nil, err
+	}
+	mac := hmac.New(sha256.New, subkey)
+	mac.Write([]byte("ok"))
+	return mac.Sum(nil), nil
+}
+
+func validInstallationID(id string) bool {
+	return id != "" && !strings.Contains(id, "|")
 }
 
 // Encrypt seals a TokenBundle bound to accountID via GCM AAD.

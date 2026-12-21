@@ -165,6 +165,10 @@ func (c *Core) lifecycleSnapshot() LifecycleSnapshot {
 // lifeMu serializes lifecycle transitions and the local parts of v2
 // callbacks. Never hold it during network I/O or while joining workers.
 func (c *Core) saveLife() error {
+	// stopHosting and clearChoice advance Epoch before their first write.
+	if c.usageEvidence.Epoch != c.life.Epoch || c.usageEvidence.Active && !c.permitted() {
+		c.freezeUsage()
+	}
 	if c.invalidLife {
 		return errors.New(badState)
 	}
@@ -182,6 +186,7 @@ func (c *Core) invalidate() {
 	c.conflict(c.stateDir, badState)
 }
 func (c *Core) conflict(h, reason string) error {
+	c.freezeUsage()
 	b := c.life.Baselines[h]
 	c.life.Conflicts[h] = HomeConflict{h, reason, time.Now(), b.AuthSHA, b.AuthAbsent}
 	c.mu.Lock()
@@ -302,6 +307,7 @@ func (c *Core) verifyFiles(d *Daemon, running bool) error {
 }
 
 func (c *Core) beginOp(kind, gid string, homes []string) error {
+	c.freezeUsage()
 	if c.life.Op == nil {
 		c.life.Op = &LocalOp{ID: rand.Text(), Kind: kind, Phase: kind, Homes: map[string]HomeOpState{}}
 	}
@@ -316,6 +322,7 @@ func (c *Core) beginOp(kind, gid string, homes []string) error {
 // cleanup is resumable even if the previous process never ran a shutdown
 // handler. Pin expected originals before consuming any backup or marker.
 func (c *Core) cleanup(d *Daemon) error {
+	c.freezeUsage()
 	c.confirm = nil
 	if c.invalidLife {
 		return errors.New(badState)

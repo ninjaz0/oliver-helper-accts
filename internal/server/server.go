@@ -19,6 +19,8 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/scheduler"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+	"github.com/ninjaz0/oliver-helper-accts/internal/usagestore"
+	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 	"github.com/ninjaz0/oliver-helper-accts/web"
 )
 
@@ -35,6 +37,14 @@ type Config struct {
 	AgentEndpoint string
 	TrustProxy    bool   // trust X-Forwarded-Proto only behind a configured reverse proxy
 	ReleasesDir   string // published desktop client releases (manifest.json + artifacts)
+
+	// UsageStore is the separate usage ledger (data/usage.db). Optional: when
+	// nil the usage endpoints degrade gracefully (disabled / empty / 503).
+	UsageStore *usagestore.Store
+	// Vault is used only to derive tenant usage dedup keys.
+	Vault *vault.Vault
+	// UsageEnabled is the server-wide usage collection switch (nil = enabled).
+	UsageEnabled *bool
 }
 
 // Server ties together Store, OAuth Client, Coordinator, Hub, and embedded Web UI.
@@ -55,6 +65,10 @@ type Server struct {
 	closing             bool
 	requestWG, revokeWG sync.WaitGroup
 	flows               *flowManager
+	usageStore          *usagestore.Store
+	vault               *vault.Vault
+	usageOn             bool
+	usageLimits         *usageLimiter
 }
 
 func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub.Hub, cfg Config) *Server {
@@ -80,6 +94,10 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		trustProxy:     cfg.TrustProxy,
 		releasesDir:    strings.TrimSpace(cfg.ReleasesDir),
 		flows:          newFlowManager(),
+		usageStore:     cfg.UsageStore,
+		vault:          cfg.Vault,
+		usageOn:        cfg.UsageEnabled == nil || *cfg.UsageEnabled,
+		usageLimits:    newUsageLimiter(),
 	}
 }
 
@@ -199,6 +217,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/grants", s.requireAuth(false, s.handleGrantCreate))
 	mux.HandleFunc("POST /api/grants/{id}/release", s.requireAuth(false, s.handleGrantRelease))
 	mux.HandleFunc("POST /api/grants/{id}/rotate", s.requireAuth(false, s.handleGrantRotate))
+
+	// Observed token usage (independent of /api/state polling).
+	s.registerUsageRoutes(mux)
 
 	// Health probes & managed-pool swap requests.
 	s.registerSwapRoutes(mux)

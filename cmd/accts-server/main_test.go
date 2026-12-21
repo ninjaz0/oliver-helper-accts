@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
 func TestAdminKeyPermissions(t *testing.T) {
@@ -74,7 +76,7 @@ func TestServerStartupFailures(t *testing.T) {
 	t.Setenv("ACCTS_TEST_DIR", dir)
 	t.Setenv("ACCTS_TEST_ADDR", listener.Addr().String())
 	t.Setenv("ACCTS_TEST_SERVER_CHILD", "1")
-	fail := func(want string) {
+	fail := func(want string, also ...string) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
@@ -84,12 +86,31 @@ func TestServerStartupFailures(t *testing.T) {
 		if !errors.As(err, &exit) || exit.ExitCode() != 1 || !strings.Contains(string(out), want) {
 			t.Fatalf("expected exit 1 with %q, got %v %s", want, err, out)
 		}
+		for _, w := range also {
+			if !strings.Contains(string(out), w) {
+				t.Fatalf("expected output to contain %q, got %s", w, out)
+			}
+		}
 	}
 	if runtime.GOOS == "windows" {
 		fail("0700")
 		return
 	}
 	fail("listen tcp")
+	// The usage ledger lives in its own database next to accts.db.
+	if _, err := os.Stat(filepath.Join(dir, "usage.db")); err != nil {
+		t.Fatalf("usage.db was not created: %v", err)
+	}
+	// A corrupt usage.db degrades usage statistics but never blocks startup:
+	// the server still gets as far as binding its listener.
+	usagePath := filepath.Join(dir, "usage.db")
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		os.Remove(usagePath + suffix)
+	}
+	if err := os.WriteFile(usagePath, []byte(strings.Repeat("not a sqlite database ", 512)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fail("listen tcp", "用量库初始化失败")
 	keyPath := filepath.Join(dir, "master.key")
 	if err := os.Remove(keyPath); err != nil {
 		t.Fatal(err)
@@ -97,5 +118,108 @@ func TestServerStartupFailures(t *testing.T) {
 	fail("master key missing")
 	if _, err := os.Stat(keyPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("missing database key silently replaced")
+	}
+}
+
+func TestResolveUsageEnabled(t *testing.T) {
+	for _, c := range []struct {
+		set, val bool
+		env      string
+		want     bool
+		err      bool
+	}{
+		{false, true, "", true, false},
+		{false, true, "0", false, false},
+		{false, true, "false", false, false},
+		{false, true, " OFF ", false, false},
+		{false, true, "1", true, false},
+		{false, true, "maybe", false, true},
+		{true, true, "0", true, false},   // an explicit flag wins over the env
+		{true, false, "1", false, false}, // in both directions
+	} {
+		got, err := resolveUsageEnabled(c.set, c.val, c.env)
+		if (err != nil) != c.err || (err == nil && got != c.want) {
+			t.Errorf("%+v: got %v, %v", c, got, err)
+		}
+	}
+}
+
+func TestQuotaSampleFrom(t *testing.T) {
+	reset := time.Unix(1_900_000_000, 0).UTC()
+	s := quotaSampleFrom("acc", 123, store.QuotaSnapshot{
+		HasPrimaryWindow: true, PrimaryUsedPercent: 0, PrimaryWindowSeconds: 18000, PrimaryResetAt: reset.Format(time.RFC3339),
+		// A missing secondary window carries zero values that must not become 0%.
+		SecondaryUsedPercent: 0, SecondaryWindowSeconds: 0,
+	})
+	if s.AccountID != "acc" || s.SampledAt != 123 {
+		t.Fatalf("identity: %+v", s)
+	}
+	if s.PrimaryPercent == nil || *s.PrimaryPercent != 0 || s.PrimaryWindowSeconds == nil || *s.PrimaryWindowSeconds != 18000 ||
+		s.PrimaryResetAt == nil || *s.PrimaryResetAt != reset.Unix() {
+		t.Fatalf("primary: %+v", s)
+	}
+	if s.SecondaryPercent != nil || s.SecondaryWindowSeconds != nil || s.SecondaryResetAt != nil {
+		t.Fatalf("absent secondary window must stay nil: %+v", s)
+	}
+	s = quotaSampleFrom("acc", 1, store.QuotaSnapshot{HasSecondaryWindow: true, SecondaryUsedPercent: 42.5, SecondaryResetAt: "not-a-time"})
+	if s.PrimaryPercent != nil || s.SecondaryPercent == nil || *s.SecondaryPercent != 42.5 || s.SecondaryResetAt != nil || s.SecondaryWindowSeconds != nil {
+		t.Fatalf("secondary only: %+v", s)
+	}
+}
+
+func TestOpenUsageStoreDegrades(t *testing.T) {
+	keyCheck := func(inst string, ver int) ([]byte, error) { return []byte("check-" + inst), nil }
+	dir := t.TempDir()
+	// Healthy database opens.
+	us := openUsageStore(dir, "inst-1", keyCheck, "Asia/Shanghai", true)
+	if us == nil {
+		t.Fatal("healthy usage.db did not open")
+	}
+	us.Close()
+
+	// Invalid timezone: degraded, no panic, no error.
+	if us := openUsageStore(dir, "inst-1", keyCheck, "Not/AZone", true); us != nil {
+		us.Close()
+		t.Fatal("invalid timezone must degrade")
+	}
+
+	// Corrupt file: degraded.
+	bad := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bad, "usage.db"), []byte(strings.Repeat("garbage!", 1024)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if us := openUsageStore(bad, "inst-1", keyCheck, "Asia/Shanghai", true); us != nil {
+		us.Close()
+		t.Fatal("corrupt usage.db must degrade")
+	}
+	if us := openUsageStore(bad, "inst-1", keyCheck, "Asia/Shanghai", false); us != nil {
+		us.Close()
+		t.Fatal("corrupt usage.db must degrade when disabled too")
+	}
+
+	// Unwritable location (data dir is a regular file): degraded.
+	file := filepath.Join(t.TempDir(), "plain-file")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if us := openUsageStore(file, "inst-1", keyCheck, "Asia/Shanghai", true); us != nil {
+		us.Close()
+		t.Fatal("unwritable usage.db path must degrade")
+	}
+
+	// Disabled and never created: skipped without creating the file.
+	empty := t.TempDir()
+	if us := openUsageStore(empty, "inst-1", keyCheck, "Asia/Shanghai", false); us != nil {
+		us.Close()
+		t.Fatal("disabled usage must not create usage.db")
+	}
+	if _, err := os.Stat(filepath.Join(empty, "usage.db")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("usage.db created while disabled: %v", err)
+	}
+	// Disabled but existing history: still opened for viewing.
+	if us := openUsageStore(dir, "inst-1", keyCheck, "Asia/Shanghai", false); us == nil {
+		t.Fatal("existing usage.db must open while disabled")
+	} else {
+		us.Close()
 	}
 }

@@ -320,17 +320,24 @@ function renderEnv(snap, v) {
   const homes = (v && v.homeItems) || [];
   const paths = homes.map((x) => x.path);
   const locked = !!S.busy || isReadOnly(v);
+  const dedicated = snap?.config?.usageDedicatedHomes || [];
   const homeRows = homes.map((x) => h('div', { class: 'row env-row env-row--2' },
     h('span', { class: 'env-row__lead', 'aria-hidden': 'true' }, icon('folder', 'icon--15')),
     h('div', { class: 'env-row__text' },
       h('div', { class: 'env-row__path' },
         h('span', { class: 'mono', title: x.path }, x.displayPath),
-        x.isPrimary ? h('span', { class: 'tag' }, '主目录') : null),
+        x.isPrimary ? h('span', { class: 'tag' }, '主目录') : null,
+        dedicated.includes(x.path) ? h('span', { class: 'tag' }, '专用目录') : null),
       h('div', { class: 'env-row__sub' }, x.detail)),
     h('div', { class: 'env-row__end' },
       moreButton(() => [
         ...(x.isPrimary ? [] : [{ label: '设为主目录', icon: 'star', disabled: locked || !x.canSetPrimary,
           onSelect: () => op('homes', () => call('update_codex_homes', { homes: [x.path, ...paths.filter((p) => p !== x.path)] })) }]),
+        { label: dedicated.includes(x.path) ? '取消专用托管目录' : '标记为专用托管目录（启用旧版估算）', icon: 'folder',
+          disabled: locked || !snap?.usage,
+          onSelect: () => op('dedicated', () => call('update_preferences', {
+            usageDedicatedHomes: dedicated.includes(x.path) ? dedicated.filter((p) => p !== x.path) : [...dedicated, x.path],
+          })) },
         { label: '移除', icon: 'trash', danger: true, disabled: locked || !x.canRemove, onSelect: () => removeHome(x, paths) },
       ], { fkey: 'home:' + x.path }))));
   const add = h('div', { class: 'row' }, btn({
@@ -413,6 +420,38 @@ const crashToggle = toggle({ checked:false, labelledby:'pref-crash', fkey:'pref:
   catch (e) { revert(); notices.error(e.message); }
   finally { toggleBusy(crashToggle, false); render(); }
 } });
+const usageStatus = h('div', { class: 'usage-status' });
+const usageNote = h('div', { class: 'usage-note setting-row__desc is-warn', hidden: true },
+  '检测到曾登录非托管账号，相关专用目录已自动降级为混用。');
+const legacyToggle = toggle({ checked: false, labelledby: 'pref-legacy', fkey: 'pref:legacy', onChange: async (enabled, revert) => {
+  toggleBusy(legacyToggle, true);
+  try { session.take(await call('update_preferences', { usageLegacyEstimation: enabled })); }
+  catch (e) { revert(); notices.error(e.message); }
+  finally { toggleBusy(legacyToggle, false); render(); }
+} });
+
+function renderUsage(usage) {
+  let statusText = '待托管 / 部分覆盖';
+  let pillTone = 'idle';
+  let detail = '';
+  if (usage?.enabledByServer === false || usage?.state === 'paused_by_server') {
+    statusText = '服务端已暂停';
+  } else if (usage?.state === 'active') {
+    statusText = '运行中';
+    pillTone = 'ok';
+    if (usage.lastSyncAt) detail = '最近同步 ' + new Date(usage.lastSyncAt).toLocaleTimeString();
+  } else if (usage?.state === 'degraded') {
+    statusText = '异常降级';
+    pillTone = 'warn';
+  } else if (usage?.state === 'unsupported') {
+    statusText = '暂不支持';
+  } else if (usage?.pendingOutbox > 0) {
+    detail = usage.pendingOutbox + ' 条待同步';
+  }
+  fill(usageStatus, statusPill({ statusText, pillTone }), detail || null);
+  usageNote.hidden = !usage?.autoDowngradedHomes?.length;
+}
+
 const feedbackRow = settingRow({ title:'反馈问题', desc:'把问题和诊断日志发送给管理员',
   end:btn({ label:'反馈…', variant:'tonal', size:'sm', onClick:() => feedbackDialog() }) });
 const maintSection = section('维护', null, h('div', { class: 'card' }, feedbackRow, exportRow));
@@ -424,6 +463,12 @@ pages.general.append(slots.general,
     bgRow,
     toggleRow('自动发送崩溃报告', 'pref-crash', h('div', { class:'setting-row__desc' }, '发送崩溃栈、诊断和最近日志。后台未连接或设备未验证时以未验证身份发送，不含后台日志和诊断。'), crashToggle),
     toggleRow('授权到期前提醒', 'pref-expiry', expiryDesc, expiryToggle))),
+  section('用量统计与隐私', null, h('div', { class: 'card usage-card' },
+    settingRow({ title: '平台托管账号用量统计', end: usageStatus,
+      desc: '使用平台托管账号期间默认自动统计本机 Codex 已观测的 Token 数量、模型与时间；仅在本机解析 Token 计数字段，绝不提取、存储或上传提示词、代码、文件路径及本机个人账号数据。推荐使用 Codex 0.179 及以上版本以获得精准统计。' }),
+    toggleRow('旧版 Codex (< 0.179) 估算统计', 'pref-legacy', h('div', { class: 'setting-row__desc' },
+      '仅针对不含账号身份字段的旧版 Codex 日志启用本机估算，结果单独分列展示、不并入正式总数。若目录曾混用本机个人账号将自动降级停用。'), legacyToggle),
+    usageNote)),
   updateSection,
   maintSection,
   section('账户', null, h('div', { class: 'card' }, accountRowEl)));
@@ -622,6 +667,12 @@ function renderGeneral(snap, v) {
   toggleBusy(expiryToggle, S.expiryBusy);
   expiryDesc.textContent = (v && v.expiryReminder) || '';
 
+  renderUsage(snap?.usage);
+  if (!legacyToggle.hasAttribute('aria-disabled')) {
+    legacyToggle.setAttribute('aria-checked', String(!!snap?.config?.usageLegacyEstimation));
+  }
+  legacyToggle.disabled = !snap?.usage || ro;
+
   // 版本与更新
   const u = session.update || (d.update || {});
   const checking = S.checking || !!u.checking;
@@ -780,11 +831,18 @@ on('ui:navigate', (p) => {
     if (p.section === 'feedback') feedbackDialog(p.prefill || {});
   }
 });
+// The collector publishes independently of daemon push events.
+let settingsVisible = true;
+setInterval(() => {
+  if (settingsVisible && !document.hidden && S.tab === 'general') session.refresh();
+}, 15000);
 on('ui:shown', () => {
+  settingsVisible = true;
   session.refresh();
   session.refreshDesktop();
 });
 on('ui:hidden', () => {
+  settingsVisible = false;
   closeMenu();
   closeSwap(true);
   notices.clearTransient();

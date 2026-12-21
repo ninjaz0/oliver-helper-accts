@@ -354,3 +354,396 @@ export function setBusy(btn, busy, label) {
     }
   }
 }
+
+// ===== Observed token usage =====
+// All usage views are Beijing natural days / hours (Asia/Shanghai has no DST).
+
+export const USAGE_TZ = 'Asia/Shanghai';
+const BJ_OFFSET_MS = 8 * 3600000;
+const HOUR_MS = 3600000;
+const DAY_MS = 86400000;
+
+function rfc3339(ms) {
+  return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+function bjDate(ms) {
+  return new Date(ms + BJ_OFFSET_MS).toISOString().slice(0, 10);
+}
+function bjHour(ms) {
+  return new Date(ms + BJ_OFFSET_MS).toISOString().slice(11, 13);
+}
+function finiteNum(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+// Epoch milliseconds from an RFC3339 string or a numeric epoch (seconds or ms).
+export function toEpochMs(v) {
+  if (v === null || v === undefined || v === '') return null;
+  if (typeof v === 'number') {
+    if (!Number.isFinite(v) || v <= 0) return null;
+    return v < 1e12 ? v * 1000 : v;
+  }
+  const t = Date.parse(v);
+  return Number.isNaN(t) ? null : t;
+}
+
+// ISO string for fmtDateTime/fmtRelative from any epoch/RFC3339 value ('' when absent).
+export function toISOTime(v) {
+  const ms = toEpochMs(v);
+  return ms === null ? '' : new Date(ms).toISOString();
+}
+
+// Query window for a preset: 1 day = the last 24 Beijing hours (hourly);
+// N days = N Beijing calendar days ending today (daily). `buckets` lists every
+// expected bucket key so charts can show empty periods as zero.
+export function usageRange(days, nowMs = Date.now()) {
+  const to = rfc3339(Math.ceil(nowMs / 1000) * 1000 + 1000);
+  if (days <= 1) {
+    const start = Math.floor(nowMs / HOUR_MS) * HOUR_MS - 23 * HOUR_MS;
+    return {
+      from: rfc3339(start),
+      to,
+      granularity: 'hour',
+      buckets: Array.from({ length: 24 }, (_, i) => start + i * HOUR_MS),
+    };
+  }
+  const today = Math.floor((nowMs + BJ_OFFSET_MS) / DAY_MS) * DAY_MS - BJ_OFFSET_MS;
+  const start = today - (days - 1) * DAY_MS;
+  return {
+    from: rfc3339(start),
+    to,
+    granularity: 'day',
+    buckets: Array.from({ length: days }, (_, i) => bjDate(start + i * DAY_MS)),
+  };
+}
+
+const TOTAL_FIELDS = ['eventCount', 'input', 'nonCachedInput', 'cachedInput', 'cacheWriteInput', 'output', 'reasoningOutput', 'observedTotal'];
+
+// Normalised UsageTotals (missing fields read as 0).
+export function usageTotals(t) {
+  const out = {};
+  for (const k of TOTAL_FIELDS) out[k] = finiteNum(t?.[k]);
+  return out;
+}
+
+// Compact token count: 0, 842, 12.4K, 3.28M, 1.05B.
+export function fmtTokens(n) {
+  if (n === null || n === undefined || n === '' || !Number.isFinite(Number(n))) return '—';
+  const v = Number(n);
+  const sign = v < 0 ? '-' : '';
+  let a = Math.abs(v);
+  if (a < 1000) return `${sign}${Math.round(a)}`;
+  const units = ['K', 'M', 'B', 'T'];
+  let i = -1;
+  while (i < units.length - 1 && a >= 1000) {
+    a /= 1000;
+    i++;
+  }
+  let digits = a >= 100 ? 0 : a >= 10 ? 1 : 2;
+  let s = a.toFixed(digits);
+  // 999.96K rounds to "1000K": promote to the next unit instead.
+  if (Number(s) >= 1000 && i < units.length - 1) {
+    a /= 1000;
+    i++;
+    digits = 2;
+    s = a.toFixed(digits);
+  }
+  return `${sign}${String(Number(s))}${units[i]}`;
+}
+
+// Exact integer with thousands separators, for tooltips and details.
+export function fmtExactInt(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v)) return '—';
+  return Math.round(v).toLocaleString('en-US');
+}
+
+// Device usage-collection state badge.
+export function usageStateMeta(state) {
+  switch (state) {
+    case 'active':
+      return { label: '采集中', cls: 'badge--success' };
+    case 'partial':
+      return { label: '部分覆盖', cls: 'badge--warn' };
+    case 'paused_by_server':
+      return { label: '服务端已暂停', cls: 'badge--neutral' };
+    case 'degraded':
+      return { label: '采集异常', cls: 'badge--danger' };
+    case 'unsupported':
+      return { label: '暂不支持', cls: 'badge--neutral' };
+    default:
+      return { label: state ? String(state) : '未上报', cls: 'badge--neutral' };
+  }
+}
+
+// 4 小时 12 分 / 35 分 / 不足 1 分.
+export function fmtDurationCompact(sec) {
+  if (sec === null || sec === undefined || sec === '' || !Number.isFinite(Number(sec))) return '—';
+  const s = Math.max(0, Math.floor(Number(sec)));
+  if (s === 0) return '0 分';
+  if (s < 60) return '不足 1 分';
+  const days = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (days > 0) return h > 0 ? `${days} 天 ${h} 小时` : `${days} 天`;
+  if (h > 0) return m > 0 ? `${h} 小时 ${m} 分` : `${h} 小时`;
+  return `${m} 分`;
+}
+
+function niceScale(max, ticks = 4) {
+  const raw = max / ticks;
+  const mag = 10 ** Math.floor(Math.log10(raw));
+  let step = mag * 10;
+  for (const m of [1, 2, 2.5, 5, 10]) {
+    if (m * mag * ticks >= max) {
+      step = m * mag;
+      break;
+    }
+  }
+  step = Math.max(1, step);
+  return { step, top: step * ticks };
+}
+
+const pctStr = (v) => `${Number(v.toFixed(3))}%`;
+
+// Stacked daily/hourly token bars as inline SVG markup (no script, no handlers).
+// Formal segments: non-cached input · cache write (if any) · cached input · output.
+// The legacy estimate, when shown, is a separate thin bar and never stacked on top.
+export function renderUsageTrendSVG(points, { granularity = 'day', showEstimated = false, buckets = null, height = 220 } = {}) {
+  const list = Array.isArray(points) ? points : [];
+  const empty = '<div class="usage-chart-empty">所选时间范围内暂无已观测用量</div>';
+  if (list.length === 0) return empty;
+
+  const hourly = granularity === 'hour';
+  const keyOf = (bucket) => {
+    if (hourly) {
+      const t = toEpochMs(bucket);
+      return t === null ? null : Math.floor(t / HOUR_MS) * HOUR_MS;
+    }
+    return /^\d{4}-\d{2}-\d{2}/.test(String(bucket ?? '')) ? String(bucket).slice(0, 10) : null;
+  };
+
+  let cols = list.map((p) => ({ key: keyOf(p.bucket), raw: p.bucket, p }));
+  if (Array.isArray(buckets) && buckets.length) {
+    const byKey = new Map(cols.filter((c) => c.key !== null).map((c) => [c.key, c.p]));
+    if (buckets.some((k) => byKey.has(k))) {
+      cols = buckets.map((k) => ({ key: k, raw: k, p: byKey.get(k) || null }));
+    }
+  }
+  const data = cols.map((c) => {
+    const f = usageTotals(c.p?.formal);
+    const e = usageTotals(c.p?.estimated);
+    const label = c.key === null ? String(c.raw ?? '') : hourly ? `${bjHour(c.key)}:00` : c.key.slice(5);
+    const when = c.key === null ? String(c.raw ?? '') : hourly ? `${bjDate(c.key)} ${bjHour(c.key)}:00` : c.key;
+    return { f, e, label, when };
+  });
+
+  const formalSum = (f) => f.nonCachedInput + f.cacheWriteInput + f.cachedInput + f.output;
+  const maxV = Math.max(0, ...data.map((d) => Math.max(formalSum(d.f), showEstimated ? d.e.observedTotal : 0)));
+  if (maxV <= 0) return empty;
+  const hasWrite = data.some((d) => d.f.cacheWriteInput > 0);
+  const hasEst = showEstimated && data.some((d) => d.e.observedTotal > 0);
+
+  const H = Math.max(140, Number(height) || 220);
+  const top = 10;
+  const bottom = 24;
+  const plotH = H - top - bottom;
+  const { step, top: topV } = niceScale(maxV);
+  const y = (v) => top + plotH * (1 - v / topV);
+
+  const n = data.length;
+  const slot = 100 / n;
+  const fw = slot * (hasEst ? 0.5 : 0.62);
+  const ew = hasEst ? slot * 0.2 : 0;
+  const gap = hasEst ? slot * 0.05 : 0;
+  const groupW = fw + gap + ew;
+
+  let axis = '';
+  let grid = '';
+  for (let i = 0; i <= 4; i++) {
+    const v = step * i;
+    const yy = y(v).toFixed(1);
+    grid += `<line class="uc-grid${i === 0 ? ' uc-grid--base' : ''}" x1="0" x2="100%" y1="${yy}" y2="${yy}"></line>`;
+    axis += `<text class="uc-tick" x="40" y="${(y(v) + 4).toFixed(1)}" text-anchor="end">${esc(fmtTokens(v))}</text>`;
+  }
+
+  const every = Math.max(1, Math.ceil(n / (hourly ? 8 : n <= 14 ? n : 10)));
+  let bars = '';
+  let labels = '';
+  data.forEach((d, i) => {
+    const x0 = i * slot + (slot - groupW) / 2;
+    const segs = [
+      ['input', d.f.nonCachedInput],
+      ['write', d.f.cacheWriteInput],
+      ['cached', d.f.cachedInput],
+      ['output', d.f.output],
+    ];
+    let cum = 0;
+    let rects = '';
+    for (const [cls, v] of segs) {
+      if (v <= 0) continue;
+      const y1 = y(cum);
+      cum += v;
+      const y2 = y(cum);
+      const h = Math.max(1, y1 - y2);
+      rects += `<rect class="uc-seg uc-seg--${cls}" x="${pctStr(x0)}" width="${pctStr(fw)}" y="${(y1 - h).toFixed(1)}" height="${h.toFixed(1)}"></rect>`;
+    }
+    if (hasEst && d.e.observedTotal > 0) {
+      const h = Math.max(1, y(0) - y(d.e.observedTotal));
+      rects += `<rect class="uc-seg uc-seg--est" x="${pctStr(x0 + fw + gap)}" width="${pctStr(ew)}" y="${(y(0) - h).toFixed(1)}" height="${h.toFixed(1)}"></rect>`;
+    }
+    const tip = [
+      `${d.when}（北京时间）`,
+      `正式合计 ${fmtExactInt(d.f.observedTotal)} Token · ${fmtExactInt(d.f.eventCount)} 次请求`,
+      `非缓存输入 ${fmtExactInt(d.f.nonCachedInput)}`,
+      `缓存命中 ${fmtExactInt(d.f.cachedInput)}`,
+      ...(d.f.cacheWriteInput > 0 ? [`缓存写入 ${fmtExactInt(d.f.cacheWriteInput)}`] : []),
+      `输出 ${fmtExactInt(d.f.output)}（其中推理 ${fmtExactInt(d.f.reasoningOutput)}）`,
+      ...(showEstimated ? [`旧版估算 ${fmtExactInt(d.e.observedTotal)}（独立分列，未计入正式合计）`] : []),
+    ].join('\n');
+    bars += `<g class="uc-col"><title>${esc(tip)}</title><rect class="uc-hit" x="${pctStr(i * slot)}" width="${pctStr(slot)}" y="${top}" height="${plotH}"></rect>${rects}</g>`;
+    if (i % every === 0) {
+      labels += `<text class="uc-tick" x="${pctStr((i + 0.5) * slot)}" y="${H - 7}" text-anchor="middle">${esc(d.label)}</text>`;
+    }
+  });
+
+  const legend = [
+    ['input', '非缓存输入'],
+    ...(hasWrite ? [['write', '缓存写入']] : []),
+    ['cached', '缓存命中'],
+    ['output', '输出（含推理）'],
+    ...(hasEst ? [['est', '旧版估算（独立分列）']] : []),
+  ].map(([cls, label]) => `<span class="usage-legend__item"><span class="usage-legend__swatch usage-legend__swatch--${cls}"></span>${label}</span>`).join('');
+
+  return `<div class="usage-chart">
+    <div class="usage-chart__frame">
+      <svg class="usage-chart__axis" width="44" height="${H}" aria-hidden="true">${axis}</svg>
+      <svg class="usage-chart__plot" width="100%" height="${H}" role="img" aria-label="Token 用量趋势，共 ${n} 个${hourly ? '小时' : '自然日'}">${grid}${bars}${labels}</svg>
+    </div>
+    <div class="usage-legend">${legend}</div>
+  </div>`;
+}
+
+function quotaPct(v) {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : null;
+}
+
+function windowLabel(sec) {
+  const s = Number(sec);
+  if (!Number.isFinite(s) || s <= 0) return '';
+  if (s >= DAY_MS / 1000 && s % (DAY_MS / 1000) === 0) return `${s / 86400}d`;
+  if (s >= 3600) return `${Math.round(s / 3600)}h`;
+  return `${Math.round(s / 60)}m`;
+}
+
+const fmtPct = (v) => (v === null ? '—' : `${Math.round(v * 10) / 10}%`);
+
+// Upstream quota usage (%) as step lines on a fixed 0–100% axis. Null samples
+// are gaps (never drawn as 0%). Percentages only; never mixed with token counts.
+export function renderQuotaHistorySVG(points, { from = '', to = '', height = 200 } = {}) {
+  const pts = (Array.isArray(points) ? points : [])
+    .map((p) => ({
+      t: toEpochMs(p.hourUtc),
+      sampled: toEpochMs(p.sampledAt),
+      p1: quotaPct(p.primaryPercent),
+      p2: quotaPct(p.secondaryPercent),
+      w1: windowLabel(p.primaryWindowSeconds),
+      w2: windowLabel(p.secondaryWindowSeconds),
+    }))
+    .filter((p) => p.t !== null)
+    .sort((a, b) => a.t - b.t);
+  if (!pts.length || pts.every((p) => p.p1 === null && p.p2 === null)) {
+    return '<div class="usage-chart-empty">所选时间范围内暂无额度采样</div>';
+  }
+
+  const tMin = Math.min(toEpochMs(from) ?? pts[0].t, pts[0].t);
+  const tMax = Math.max(toEpochMs(to) ?? 0, pts[pts.length - 1].t + HOUR_MS);
+  const VB = 1000;
+  const H = Math.max(140, Number(height) || 200);
+  const top = 10;
+  const bottom = 24;
+  const plotH = H - top - bottom;
+  const x = (t) => ((t - tMin) / (tMax - tMin)) * VB;
+  const y = (v) => plotH * (1 - v / 100);
+
+  const pathFor = (field) => {
+    let d = '';
+    let prevEnd = null;
+    pts.forEach((p, i) => {
+      const v = p[field];
+      if (v === null) {
+        prevEnd = null;
+        return;
+      }
+      const next = pts[i + 1];
+      const end = next && next.t - p.t <= HOUR_MS * 1.5 ? next.t : p.t + HOUR_MS;
+      const yy = y(v).toFixed(2);
+      if (prevEnd !== null && p.t - prevEnd <= HOUR_MS * 0.5) d += `V${yy}`;
+      else d += `M${x(p.t).toFixed(2)} ${yy}`;
+      d += `H${x(end).toFixed(2)}`;
+      prevEnd = end;
+    });
+    return d;
+  };
+
+  let axis = '';
+  let grid = '';
+  for (const v of [0, 25, 50, 75, 100]) {
+    const yy = y(v).toFixed(2);
+    grid += `<line class="uc-grid${v === 0 ? ' uc-grid--base' : ''}" x1="0" x2="${VB}" y1="${yy}" y2="${yy}" vector-effect="non-scaling-stroke"></line>`;
+    axis += `<text class="uc-tick" x="40" y="${(top + y(v) + 4).toFixed(1)}" text-anchor="end">${v}%</text>`;
+  }
+
+  const lastLabel = (field) => [...pts].reverse().find((p) => p[field])?.[field] || '';
+  const w1 = lastLabel('w1');
+  const w2 = lastLabel('w2');
+  const name1 = `主窗口${w1 ? ` ${w1}` : ''}`;
+  const name2 = `次窗口${w2 ? ` ${w2}` : ''}`;
+
+  let hits = '';
+  for (const p of pts) {
+    const x0 = x(p.t);
+    const w = Math.max(0.5, x(p.t + HOUR_MS) - x0);
+    const tip = [
+      `${bjDate(p.t)} ${bjHour(p.t)}:00（北京时间）`,
+      `${p.w1 ? `主窗口 ${p.w1}` : name1}：${fmtPct(p.p1)}`,
+      `${p.w2 ? `次窗口 ${p.w2}` : name2}：${fmtPct(p.p2)}`,
+      ...(p.sampled ? [`采样于 ${fmtDateTime(new Date(p.sampled).toISOString())}`] : []),
+    ].join('\n');
+    hits += `<rect class="uq-hit" x="${x0.toFixed(2)}" width="${w.toFixed(2)}" y="0" height="${plotH}"><title>${esc(tip)}</title></rect>`;
+  }
+
+  const span = tMax - tMin;
+  let labels = '';
+  const ticks = 6;
+  for (let i = 0; i <= ticks; i++) {
+    const t = tMin + (span * i) / ticks;
+    const text = span <= 2 * DAY_MS ? `${bjHour(t)}:00` : bjDate(t).slice(5);
+    const anchor = i === 0 ? 'start' : i === ticks ? 'end' : 'middle';
+    labels += `<text class="uc-tick" x="${pctStr((100 * i) / ticks)}" y="${H - 7}" text-anchor="${anchor}">${esc(text)}</text>`;
+  }
+
+  const d1 = pathFor('p1');
+  const d2 = pathFor('p2');
+  return `<div class="usage-chart">
+    <div class="usage-chart__frame">
+      <svg class="usage-chart__axis" width="44" height="${H}" aria-hidden="true">${axis}</svg>
+      <svg class="usage-chart__plot" width="100%" height="${H}" role="img" aria-label="上游额度使用率历史（百分比）">
+        <svg x="0" y="${top}" width="100%" height="${plotH}" viewBox="0 0 ${VB} ${plotH}" preserveAspectRatio="none" overflow="visible">
+          ${grid}${hits}
+          ${d2 ? `<path class="uq-line uq-line--secondary" d="${d2}" vector-effect="non-scaling-stroke"></path>` : ''}
+          ${d1 ? `<path class="uq-line uq-line--primary" d="${d1}" vector-effect="non-scaling-stroke"></path>` : ''}
+        </svg>
+        ${labels}
+      </svg>
+    </div>
+    <div class="usage-legend">
+      <span class="usage-legend__item"><span class="usage-legend__swatch usage-legend__swatch--primary"></span>${esc(name1)}</span>
+      <span class="usage-legend__item"><span class="usage-legend__swatch usage-legend__swatch--secondary"></span>${esc(name2)}</span>
+      <span class="usage-legend__item muted">空白 = 该时段无上游窗口数据（非 0%）</span>
+    </div>
+  </div>`;
+}

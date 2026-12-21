@@ -24,6 +24,16 @@ import {
   probeLevelLabel,
   swapStatusMeta,
   swapSourceLabel,
+  USAGE_TZ,
+  usageRange,
+  usageTotals,
+  usageStateMeta,
+  fmtTokens,
+  fmtExactInt,
+  fmtDurationCompact,
+  toISOTime,
+  renderUsageTrendSVG,
+  renderQuotaHistorySVG,
 } from '../format.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -41,7 +51,39 @@ const state = {
   activeDeviceFlowId: null,
   quotaRefreshing: false,
   quotaController: null,
+  usage: newUsageState(),
 };
+
+// Usage tab state. Data is loaded on demand only (never via /api/state polling).
+function newUsageState() {
+  return {
+    range: '7d',
+    tenantId: '',
+    accountId: '',
+    // Drill-down filters set from the breakdown table (deviceId may be '_conflict').
+    deviceId: '',
+    deviceLabel: '',
+    model: '',
+    modelLabel: '',
+    quotaAccountId: '',
+    includeEstimated: false,
+    by: 'tenant',
+    window: null,
+    controller: null,
+    breakdownController: null,
+    quotaController: null,
+  };
+}
+
+function abortUsage() {
+  const u = state.usage;
+  u.controller?.abort();
+  u.breakdownController?.abort();
+  u.quotaController?.abort();
+  u.controller = null;
+  u.breakdownController = null;
+  u.quotaController = null;
+}
 
 const modal = $('#modal');
 const modalTitle = $('#modal-title');
@@ -140,6 +182,8 @@ function resetWorkspace() {
   state.quotaController?.abort();
   state.quotaController = null;
   state.quotaRefreshing = false;
+  abortUsage();
+  state.usage = newUsageState();
   state.snap = null;
   state.tab = 'overview';
   state.accountFilter = 'all';
@@ -326,6 +370,7 @@ $('#btn-refresh').addEventListener('click', async () => {
   if (state.tab === 'accounts' && state.snap?.role === 'platform') {
     await triggerAutoQuotaRefresh(true);
   }
+  if (state.tab === 'usage') loadUsage({ quota: true });
   await refreshState(false);
   setBusy(btn, false);
 });
@@ -372,7 +417,7 @@ function renderAll() {
   for (const btn of document.querySelectorAll('[data-platform-only="true"]')) {
     btn.hidden = !isPlatform;
   }
-  if (!isPlatform && (state.tab === 'accounts' || state.tab === 'tenants' || state.tab === 'swaps' || state.tab === 'errors')) {
+  if (!isPlatform && ['accounts', 'tenants', 'swaps', 'errors', 'usage'].includes(state.tab)) {
     state.tab = 'overview';
   }
   if (!isPlatform && state.auditSubTab === 'token') {
@@ -403,6 +448,7 @@ function renderAll() {
     devices: ['设备', ''],
     grants: ['授权', '发放授权'],
     swaps: ['换号审批', ''],
+    usage: ['用量', ''],
     errors: ['报错', ''],
     audit: ['日志', isPlatform ? '接入账号' : '发放授权'],
   };
@@ -414,6 +460,7 @@ function renderAll() {
   $('#btn-primary-cta-text').textContent = ctaLabel;
 
   const ws = $('#workspace');
+  if (state.tab !== 'usage') abortUsage();
   switch (state.tab) {
     case 'overview':
       ws.innerHTML = renderOverview(snap);
@@ -432,6 +479,9 @@ function renderAll() {
       break;
     case 'swaps':
       ws.innerHTML = renderSwapRequests(snap);
+      break;
+    case 'usage':
+      renderUsage(snap);
       break;
     case 'errors':
       renderErrors();
@@ -683,6 +733,579 @@ function renderHealthCell(a) {
       <span class="badge ${hm.cls}">${esc(hm.label)}</span>${level ? `<span class="cell-sub mono">${esc(level)}${esc(reset)}</span>` : ''}
     </div>
     ${a.healthStatus && a.healthStatus !== 'healthy' && a.healthReason ? `<div class="cell-sub">${esc(a.healthReason)}</div>` : ''}`;
+}
+
+// --- Usage Tab (observed Codex tokens; upstream quota % kept strictly separate) ---
+
+const USAGE_RANGES = [
+  ['24h', 1, '24 小时'],
+  ['7d', 7, '7 天'],
+  ['30d', 30, '30 天'],
+  ['90d', 90, '90 天'],
+];
+const USAGE_BY = [
+  ['tenant', '按租户', '租户'],
+  ['account', '按账号', '账号'],
+  ['device', '按设备', '设备'],
+  ['model', '按模型', '模型'],
+];
+const USAGE_STATE_ORDER = { degraded: 0, partial: 1, unsupported: 2, paused_by_server: 3, active: 4 };
+
+function usageRangeDays(range) {
+  return (USAGE_RANGES.find(([k]) => k === range) || USAGE_RANGES[1])[1];
+}
+
+function usageRangeText(range) {
+  const days = usageRangeDays(range);
+  return days <= 1 ? '近 24 小时 · 按小时' : `近 ${days} 个自然日 · 按日`;
+}
+
+function usageBaseParams() {
+  const u = state.usage;
+  const win = u.window || usageRange(usageRangeDays(u.range));
+  return {
+    from: win.from,
+    to: win.to,
+    tz: USAGE_TZ,
+    includeEstimated: u.includeEstimated,
+    tenantId: u.tenantId,
+    accountId: u.accountId,
+    deviceId: u.deviceId,
+    model: u.model,
+  };
+}
+
+function usageError(err) {
+  return `<div class="usage-section-error">加载失败：${esc(err?.message || '未知错误')}</div>`;
+}
+
+function setStale(selectors, stale) {
+  for (const sel of selectors) $(sel)?.classList.toggle('is-stale', stale);
+}
+
+// Replace <option>s only when the list changed so polling never closes an open dropdown.
+function setSelectOptions(sel, opts, value) {
+  if (!sel) return;
+  const sig = JSON.stringify(opts);
+  if (sel.dataset.sig !== sig) {
+    sel.replaceChildren(...opts.map(([v, label]) => new Option(label, v)));
+    sel.dataset.sig = sig;
+  }
+  if (sel.value !== value) sel.value = value;
+}
+
+function renderUsage(snap) {
+  if (!$('#usage-root')) {
+    $('#workspace').innerHTML = `
+      <div id="usage-root" class="usage-root">
+        <div class="usage-note">
+          <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
+          <span>口径：客户端上报的本机 Codex 已观测 Token 用量（不含云端任务与普通 ChatGPT 聊天），默认按北京时间（UTC+8）自然日统计；正式总数仅含高置信归属记录，严禁作为自动扣费凭证。</span>
+        </div>
+        <div class="usage-note usage-note--warn" id="usage-disabled" hidden>
+          <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+          <span>服务端已全局停用用量采集，客户端暂不上报新记录；以下仅为历史数据。</span>
+        </div>
+
+        <div class="panel usage-filter-panel">
+          <div class="panel__head">
+            <div class="usage-filters">
+              <div class="segmented" id="usage-range" role="tablist" aria-label="时间范围">
+                ${USAGE_RANGES.map(([k, , label]) => `<button type="button" class="segmented__item" role="tab" data-usage-range="${k}">${label}</button>`).join('')}
+              </div>
+              <select class="select" id="usage-tenant" aria-label="按租户筛选"></select>
+              <select class="select" id="usage-account" aria-label="按账号筛选"></select>
+              <span class="usage-chips" id="usage-chips"></span>
+              <label class="checkbox-row"><input type="checkbox" id="usage-est"><span>显示旧版 Codex 估算（单独分列，不并入正式总数）</span></label>
+              <span class="usage-est-note" id="usage-est-note" hidden></span>
+              <span class="usage-filters__spacer"></span>
+              <span class="usage-updated" id="usage-updated"></span>
+              <button type="button" class="btn btn--ghost-danger btn--sm" id="usage-erase" data-usage-erase hidden>擦除该租户历史用量</button>
+            </div>
+          </div>
+        </div>
+
+        <section class="kpi-grid kpi-grid--usage" id="usage-kpis"><div class="usage-loading">加载中…</div></section>
+
+        <div class="panel">
+          <div class="panel__head">
+            <div>
+              <h2 class="panel__title">Token 用量趋势</h2>
+              <div class="usage-panel-sub" id="usage-trend-sub"></div>
+            </div>
+          </div>
+          <div class="panel__body" id="usage-trend"><div class="usage-loading">加载中…</div></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel__head">
+            <h2 class="panel__title">用量分布</h2>
+            <div class="segmented" id="usage-by" role="tablist" aria-label="分布维度">
+              ${USAGE_BY.map(([k, label]) => `<button type="button" class="segmented__item" role="tab" data-usage-by="${k}">${label}</button>`).join('')}
+            </div>
+          </div>
+          <div id="usage-breakdown"><div class="usage-loading">加载中…</div></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel__head">
+            <div>
+              <h2 class="panel__title">设备采集状态</h2>
+              <div class="usage-panel-sub">客户端每 5 分钟或状态切换时上报；仅统计使用平台托管账号期间的本机记录。</div>
+            </div>
+          </div>
+          <div id="usage-devices"><div class="usage-loading">加载中…</div></div>
+        </div>
+
+        <div class="panel panel--quota">
+          <div class="panel__head">
+            <div>
+              <h2 class="panel__title">上游额度使用率历史（% · 非 Token，仅供对照）</h2>
+              <div class="usage-panel-sub usage-panel-sub--quota">此面板为服务端定期探测的账号共享配额百分比，与 Token 数量不可换算，不计算覆盖率或差额。</div>
+            </div>
+            <select class="select select--sm" id="usage-quota-account" aria-label="选择账号查看额度历史"></select>
+          </div>
+          <div class="panel__body" id="usage-quota"></div>
+        </div>
+      </div>
+    `;
+    syncUsageFilters(snap);
+    loadUsage({ quota: true });
+    return;
+  }
+  syncUsageFilters(snap);
+}
+
+function syncUsageFilters(snap) {
+  const u = state.usage;
+  for (const btn of document.querySelectorAll('#usage-range [data-usage-range]')) {
+    const active = btn.dataset.usageRange === u.range;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-selected', String(active));
+  }
+  for (const btn of document.querySelectorAll('#usage-by [data-usage-by]')) {
+    const active = btn.dataset.usageBy === u.by;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-selected', String(active));
+  }
+
+  const tenants = snap.tenants.filter((t) => t.status === 'active' || t.id === u.tenantId);
+  const tenantOpts = [['', '全部租户'], ...tenants.map((t) => [t.id, t.name])];
+  if (u.tenantId && !tenants.some((t) => t.id === u.tenantId)) tenantOpts.push([u.tenantId, '已删除租户']);
+  setSelectOptions($('#usage-tenant'), tenantOpts, u.tenantId);
+
+  const accountOpts = snap.accounts.map((a) => [a.id, a.email || a.label]);
+  const withMissing = (opts, id) => (id && !opts.some(([v]) => v === id) ? [...opts, [id, '已删除账号']] : opts);
+  setSelectOptions($('#usage-account'), withMissing([['', '全部账号'], ...accountOpts], u.accountId), u.accountId);
+  setSelectOptions($('#usage-quota-account'), withMissing([['', '选择账号…'], ...accountOpts], u.quotaAccountId), u.quotaAccountId);
+
+  const est = $('#usage-est');
+  if (est) est.checked = u.includeEstimated;
+  const chips = $('#usage-chips');
+  if (chips) {
+    const list = [
+      u.deviceId ? ['device', '设备', u.deviceLabel || (u.deviceId === '_conflict' ? '跨设备冲突' : shortID(u.deviceId, 12))] : null,
+      u.model ? ['model', '模型', u.modelLabel || u.model] : null,
+    ].filter(Boolean);
+    const sig = JSON.stringify(list);
+    if (chips.dataset.sig !== sig) {
+      chips.dataset.sig = sig;
+      chips.innerHTML = list.map(([kind, dim, label]) => `<span class="usage-chip">
+        <span class="usage-chip__dim">${esc(dim)}</span><span class="usage-chip__label">${esc(label)}</span>
+        <button type="button" class="usage-chip__clear" data-usage-clear="${esc(kind)}" aria-label="清除${esc(dim)}筛选" title="清除${esc(dim)}筛选">×</button>
+      </span>`).join('');
+    }
+    chips.hidden = !list.length;
+  }
+  const erase = $('#usage-erase');
+  if (erase) erase.hidden = !u.tenantId;
+  const sub = $('#usage-trend-sub');
+  if (sub) sub.textContent = `${usageRangeText(u.range)}（北京时间）· 悬停柱形查看精确数值`;
+}
+
+async function loadUsage({ quota = false } = {}) {
+  const u = state.usage;
+  if (!$('#usage-root')) return;
+  u.controller?.abort();
+  const controller = new AbortController();
+  u.controller = controller;
+  u.window = usageRange(usageRangeDays(u.range));
+  const win = u.window;
+  const base = usageBaseParams();
+  const opts = { signal: controller.signal };
+
+  loadUsageBreakdown();
+  if (quota) loadQuotaHistory();
+
+  setStale(['#usage-kpis', '#usage-trend', '#usage-devices'], true);
+  $('#usage-updated').textContent = '加载中…';
+  const [summary, series, devices] = await Promise.allSettled([
+    api.usageSummary(base, opts),
+    api.usageSeries({ ...base, granularity: win.granularity }, opts),
+    api.usageDevices({ tenantId: u.tenantId }, opts),
+  ]);
+  if (u.controller !== controller || controller.signal.aborted || !$('#usage-root')) return;
+  u.controller = null;
+  setStale(['#usage-kpis', '#usage-trend', '#usage-devices'], false);
+  if ([summary, series, devices].some((r) => r.status === 'rejected' && r.reason?.status === 401)) return;
+
+  renderUsageSummary(summary);
+  $('#usage-trend').innerHTML = series.status === 'fulfilled'
+    ? renderUsageTrendSVG(series.value?.points, {
+      granularity: series.value?.granularity || win.granularity,
+      showEstimated: u.includeEstimated,
+      buckets: win.buckets,
+    })
+    : usageError(series.reason);
+  renderUsageDevices(devices);
+  const failed = [summary, series, devices].some((r) => r.status === 'rejected');
+  $('#usage-updated').textContent = failed ? '部分数据加载失败' : `更新于 ${fmtDateTime(new Date().toISOString()).slice(11)}`;
+}
+
+function renderUsageSummary(res) {
+  const slot = $('#usage-kpis');
+  if (res.status === 'rejected') {
+    $('#usage-disabled').hidden = true;
+    slot.innerHTML = usageError(res.reason);
+    return;
+  }
+  const s = res.value || {};
+  $('#usage-disabled').hidden = s.enabled !== false;
+  const f = usageTotals(s.formal);
+  const e = usageTotals(s.estimated);
+  const conflictEvents = Number(s.conflictEvents) || 0;
+  const payloadConflicts = Number(s.payloadConflicts) || 0;
+  const states = Object.entries(s.deviceStates || {})
+    .filter(([, n]) => Number(n) > 0)
+    .sort(([a], [b]) => (USAGE_STATE_ORDER[b] ?? -1) - (USAGE_STATE_ORDER[a] ?? -1))
+    .map(([k, n]) => `${usageStateMeta(k).label} ${Number(n)}`);
+  const value = (v) => `<div class="kpi-card__value" title="${esc(fmtExactInt(v))} Token">${esc(fmtTokens(v))}</div>`;
+  // Legacy estimates appear as a KPI only when explicitly requested; otherwise
+  // just note that hidden estimates exist next to the checkbox.
+  const showEst = state.usage.includeEstimated && e.observedTotal > 0;
+  const note = $('#usage-est-note');
+  if (note) {
+    const hiddenEst = !state.usage.includeEstimated && e.observedTotal > 0;
+    note.hidden = !hiddenEst;
+    note.textContent = hiddenEst ? `另有 ${fmtTokens(e.observedTotal)} 旧版估算未显示` : '';
+    note.title = hiddenEst ? `${fmtExactInt(e.observedTotal)} Token · ${fmtExactInt(e.eventCount)} 次请求` : '';
+  }
+
+  slot.innerHTML = `
+    <div class="kpi-card">
+      <div class="kpi-card__label">已观测总 Token（正式）</div>
+      ${value(f.observedTotal)}
+      <div class="kpi-card__sub">${esc(fmtExactInt(f.eventCount))} 次请求</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-card__label">输入 Token</div>
+      ${value(f.input)}
+      <div class="kpi-card__sub" title="非缓存 ${esc(fmtExactInt(f.nonCachedInput))} · 缓存命中 ${esc(fmtExactInt(f.cachedInput))}${f.cacheWriteInput ? ` · 缓存写入 ${esc(fmtExactInt(f.cacheWriteInput))}` : ''}">非缓存 ${esc(fmtTokens(f.nonCachedInput))} · 缓存命中 ${esc(fmtTokens(f.cachedInput))}${f.cacheWriteInput ? ` · 缓存写入 ${esc(fmtTokens(f.cacheWriteInput))}` : ''}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-card__label">输出 Token</div>
+      ${value(f.output)}
+      <div class="kpi-card__sub" title="${esc(fmtExactInt(f.reasoningOutput))}">其中推理 ${esc(fmtTokens(f.reasoningOutput))}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-card__label">活跃采集设备</div>
+      <div class="kpi-card__value">${esc(fmtExactInt(s.activeDevices || 0))}</div>
+      <div class="kpi-card__sub">
+        ${states.length ? esc(states.join(' · ')) : '暂无状态上报'}
+        ${conflictEvents > 0 || payloadConflicts > 0 ? `<span class="kpi-card__badges">
+          ${conflictEvents > 0 ? `<span class="badge badge--warn" title="同一请求被多台设备上报，已按单调规则只计一次">跨设备冲突 ${esc(fmtExactInt(conflictEvents))}</span>` : ''}
+          ${payloadConflicts > 0 ? `<span class="badge badge--danger" title="同一事件的重复上报内容不一致，已保留首次记录">载荷冲突 ${esc(fmtExactInt(payloadConflicts))}</span>` : ''}
+        </span>` : ''}
+      </div>
+    </div>
+    ${showEst ? `<div class="kpi-card kpi-card--estimated">
+      <div class="kpi-card__label">旧版估算 Token（独立分列）</div>
+      ${value(e.observedTotal)}
+      <div class="kpi-card__sub">${esc(fmtExactInt(e.eventCount))} 次请求 · 未计入正式总数</div>
+    </div>` : ''}
+  `;
+}
+
+async function loadUsageBreakdown() {
+  const u = state.usage;
+  const slot = $('#usage-breakdown');
+  if (!slot) return;
+  u.breakdownController?.abort();
+  const controller = new AbortController();
+  u.breakdownController = controller;
+  const by = u.by;
+  slot.classList.add('is-stale');
+  try {
+    const res = await api.usageBreakdown({ ...usageBaseParams(), by }, { signal: controller.signal });
+    if (u.breakdownController !== controller || !slot.isConnected) return;
+    slot.innerHTML = renderUsageBreakdownTable(res, by);
+  } catch (err) {
+    if (u.breakdownController !== controller || !slot.isConnected || err.status === 401) return;
+    slot.innerHTML = usageError(err);
+  } finally {
+    if (u.breakdownController === controller) {
+      u.breakdownController = null;
+      slot.classList.remove('is-stale');
+    }
+  }
+}
+
+function usageNumCell(v, cls = '', sub = '') {
+  return `<td class="usage-num ${cls}" title="${esc(fmtExactInt(v))}">${esc(fmtTokens(v))}${sub ? `<div class="cell-sub">${sub}</div>` : ''}</td>`;
+}
+
+function renderUsageBreakdownTable(res, by) {
+  const snap = state.snap;
+  const showEst = state.usage.includeEstimated;
+  const dimName = (USAGE_BY.find(([k]) => k === by) || USAGE_BY[0])[2];
+  const rows = (res?.rows || [])
+    .map((r) => ({ ...r, f: usageTotals(r.formal), e: usageTotals(r.estimated) }))
+    .sort((a, b) => b.f.observedTotal - a.f.observedTotal || b.e.observedTotal - a.e.observedTotal);
+  if (!rows.length) {
+    return '<div class="empty"><div class="empty__title">所选范围内暂无记录</div></div>';
+  }
+  const total = rows.reduce((n, r) => n + r.f.observedTotal, 0);
+  const tenantIds = new Set(snap.tenants.map((t) => t.id));
+  const accountIds = new Set(snap.accounts.map((a) => a.id));
+  return `<div class="table-wrap"><table>
+    <thead><tr>
+      <th>${esc(dimName)}</th>
+      <th class="usage-num">正式总 Token</th>
+      <th class="usage-num">非缓存输入</th>
+      <th class="usage-num">缓存命中</th>
+      <th class="usage-num">输出（含推理）</th>
+      <th class="usage-num">请求次数</th>
+      ${showEst ? '<th class="usage-num usage-num--est">旧版估算</th>' : ''}
+    </tr></thead>
+    <tbody>
+      ${rows.map((r) => {
+        const name = r.label || (r.deleted ? `已删除${dimName}` : r.key || '—');
+        // Tenants/accounts drill only while they still exist (their filters are
+        // selects); devices (incl. _conflict and deleted ones) and models
+        // always drill, shown as removable filter chips.
+        const canDrill = (by === 'tenant' && !r.deleted && tenantIds.has(r.key))
+          || (by === 'account' && !r.deleted && accountIds.has(r.key))
+          || ((by === 'device' || by === 'model') && r.key);
+        const drill = canDrill
+          ? `data-usage-drill="${esc(by)}" data-usage-key="${esc(r.key)}" data-usage-label="${esc(name)}" tabindex="0" title="点击按此${esc(dimName)}筛选"`
+          : '';
+        const share = total > 0 ? `占 ${(Math.round((r.f.observedTotal / total) * 1000) / 10).toFixed(1)}%` : '';
+        return `<tr ${drill}>
+          <td>
+            <div class="cell-main ${by === 'model' ? 'mono' : ''}">${esc(name)}</div>
+            ${r.subLabel ? `<div class="cell-sub">${esc(r.subLabel)}</div>` : ''}
+            ${r.deleted || r.conflict ? `<div class="usage-flags">
+              ${r.deleted ? '<span class="badge badge--neutral">已删除</span>' : ''}
+              ${r.conflict ? '<span class="badge badge--warn" title="该维度存在被多台设备重复上报的请求，已只计一次">跨设备冲突</span>' : ''}
+            </div>` : ''}
+          </td>
+          ${usageNumCell(r.f.observedTotal, 'usage-num--strong', esc(share))}
+          ${usageNumCell(r.f.nonCachedInput, '', r.f.cacheWriteInput ? `缓存写入 ${esc(fmtTokens(r.f.cacheWriteInput))}` : '')}
+          ${usageNumCell(r.f.cachedInput)}
+          ${usageNumCell(r.f.output, '', r.f.reasoningOutput ? `推理 ${esc(fmtTokens(r.f.reasoningOutput))}` : '')}
+          <td class="usage-num">${esc(fmtExactInt(r.f.eventCount))}</td>
+          ${showEst ? usageNumCell(r.e.observedTotal, 'usage-num--est') : ''}
+        </tr>`;
+      }).join('')}
+    </tbody>
+  </table></div>`;
+}
+
+function renderUsageDevices(res) {
+  const slot = $('#usage-devices');
+  if (res.status === 'rejected') {
+    slot.innerHTML = usageError(res.reason);
+    return;
+  }
+  const list = (res.value?.devices || []).slice().sort((a, b) =>
+    (USAGE_STATE_ORDER[a.collectionState] ?? -1) - (USAGE_STATE_ORDER[b.collectionState] ?? -1)
+    || (toEpochMsSafe(b.lastSyncAt) - toEpochMsSafe(a.lastSyncAt)));
+  if (!list.length) {
+    slot.innerHTML = `<div class="empty"><div class="empty__title">暂无设备上报采集状态</div><div class="empty__desc">客户端升级至支持用量采集的版本并使用平台托管账号后显示。</div></div>`;
+    return;
+  }
+  slot.innerHTML = `<div class="table-wrap"><table>
+    <thead><tr><th>设备</th><th>所属租户</th><th>采集状态</th><th>24h 覆盖</th><th>最近同步</th><th>异常指标</th></tr></thead>
+    <tbody>
+      ${list.map((d) => {
+        const sm = usageStateMeta(d.collectionState);
+        const sync = toISOTime(d.lastSyncAt);
+        const gaps = [
+          Number(d.gapNotManagedMin) > 0 ? `非托管 ${fmtExactInt(d.gapNotManagedMin)} 分` : '',
+          Number(d.gapAgentDownMin) > 0 ? `客户端未运行 ${fmtExactInt(d.gapAgentDownMin)} 分` : '',
+        ].filter(Boolean).join(' · ');
+        const anomalies = [
+          ['超长行', d.oversizeLines, 'badge--warn'],
+          ['未知格式', d.unknownFormat, 'badge--warn'],
+          ['丢弃队列', d.droppedOutbox, 'badge--danger'],
+        ].filter(([, n]) => Number(n) > 0);
+        return `<tr>
+          <td>
+            <div class="cell-main">${esc(d.deviceName || (d.deleted ? '已删除设备' : shortID(d.deviceId, 12)))}</div>
+            <div class="usage-flags">
+              ${d.deleted ? '<span class="badge badge--neutral">已删除</span>' : ''}
+              ${d.collectorVersion ? `<span class="cell-sub mono">采集器 ${esc(d.collectorVersion)}</span>` : ''}
+            </div>
+          </td>
+          <td>${esc(d.tenantName || shortID(d.tenantId, 12))}</td>
+          <td><span class="badge ${sm.cls}">${esc(sm.label)}</span></td>
+          <td class="num">
+            <div>${esc(fmtDurationCompact(d.coveredSeconds24h))}</div>
+            ${gaps ? `<div class="cell-sub">${esc(gaps)}</div>` : ''}
+          </td>
+          <td class="num" ${sync ? `title="${esc(fmtDateTime(sync))}"` : ''}>${esc(sync ? fmtRelative(sync) : '从未')}</td>
+          <td>${anomalies.length
+            ? `<div class="usage-flags">${anomalies.map(([label, n, cls]) => `<span class="badge ${cls}">${label} ${esc(fmtExactInt(n))}</span>`).join('')}</div>`
+            : '<span class="muted">无</span>'}</td>
+        </tr>`;
+      }).join('')}
+    </tbody>
+  </table></div>`;
+}
+
+function toEpochMsSafe(v) {
+  const iso = toISOTime(v);
+  return iso ? Date.parse(iso) : 0;
+}
+
+async function loadQuotaHistory() {
+  const u = state.usage;
+  const slot = $('#usage-quota');
+  if (!slot) return;
+  u.quotaController?.abort();
+  u.quotaController = null;
+  if (!u.quotaAccountId) {
+    slot.classList.remove('is-stale');
+    slot.innerHTML = '<div class="usage-chart-empty">选择一个账号以查看其上游 5h / 7d 额度使用率历史</div>';
+    return;
+  }
+  const controller = new AbortController();
+  u.quotaController = controller;
+  const win = u.window || usageRange(usageRangeDays(u.range));
+  if (!slot.firstElementChild) slot.innerHTML = '<div class="usage-loading">加载中…</div>';
+  slot.classList.add('is-stale');
+  try {
+    const res = await api.accountQuotaHistory(u.quotaAccountId, { from: win.from, to: win.to }, { signal: controller.signal });
+    if (u.quotaController !== controller || !slot.isConnected) return;
+    slot.innerHTML = renderQuotaHistorySVG(res?.points, { from: win.from, to: win.to });
+  } catch (err) {
+    if (u.quotaController !== controller || !slot.isConnected || err.status === 401) return;
+    slot.innerHTML = usageError(err);
+  } finally {
+    if (u.quotaController === controller) {
+      u.quotaController = null;
+      slot.classList.remove('is-stale');
+    }
+  }
+}
+
+function handleUsageClick(e) {
+  const u = state.usage;
+  const rangeBtn = e.target.closest('[data-usage-range]');
+  if (rangeBtn) {
+    if (rangeBtn.dataset.usageRange !== u.range) {
+      u.range = rangeBtn.dataset.usageRange;
+      syncUsageFilters(state.snap);
+      loadUsage({ quota: true });
+    }
+    return true;
+  }
+  const byBtn = e.target.closest('[data-usage-by]');
+  if (byBtn) {
+    if (byBtn.dataset.usageBy !== u.by) {
+      u.by = byBtn.dataset.usageBy;
+      syncUsageFilters(state.snap);
+      loadUsageBreakdown();
+    }
+    return true;
+  }
+  const drill = e.target.closest('[data-usage-drill]');
+  if (drill) {
+    const key = drill.dataset.usageKey;
+    let quota = false;
+    if (drill.dataset.usageDrill === 'tenant') {
+      u.tenantId = key;
+      u.by = 'account';
+    } else if (drill.dataset.usageDrill === 'account') {
+      u.accountId = key;
+      quota = u.quotaAccountId !== key;
+      u.quotaAccountId = key;
+      u.by = 'device';
+    } else if (drill.dataset.usageDrill === 'device') {
+      u.deviceId = key;
+      u.deviceLabel = drill.dataset.usageLabel || '';
+      u.by = 'model';
+    } else if (drill.dataset.usageDrill === 'model') {
+      u.model = key;
+      u.modelLabel = drill.dataset.usageLabel || '';
+      u.by = u.deviceId ? 'account' : 'device';
+    }
+    syncUsageFilters(state.snap);
+    loadUsage({ quota });
+    return true;
+  }
+  const clear = e.target.closest('[data-usage-clear]');
+  if (clear) {
+    if (clear.dataset.usageClear === 'device') {
+      u.deviceId = '';
+      u.deviceLabel = '';
+    } else if (clear.dataset.usageClear === 'model') {
+      u.model = '';
+      u.modelLabel = '';
+    }
+    syncUsageFilters(state.snap);
+    loadUsage();
+    return true;
+  }
+  if (e.target.closest('[data-usage-erase]')) {
+    const tid = u.tenantId;
+    const t = state.snap.tenants.find((x) => x.id === tid);
+    const name = t ? t.name : tid;
+    if (!tid) return true;
+    openConfirmDialog({
+      title: `擦除历史用量 · ${name}`,
+      message: `将永久擦除租户「${name}」在用量库中的全部历史 Token 记录（后台异步执行，不可撤销）。租户、账号、设备与授权本身不受影响。`,
+      confirmLabel: '擦除',
+      lockPending: true,
+      onConfirm: async () => {
+        await api.eraseTenantUsage(tid);
+        toast('已提交擦除任务，后台完成后数据将不再显示', 'success');
+        if (state.tab === 'usage') loadUsage();
+      },
+    });
+    return true;
+  }
+  return false;
+}
+
+function handleUsageChange(e) {
+  const u = state.usage;
+  const id = e.target.id;
+  if (id === 'usage-tenant') {
+    u.tenantId = e.target.value;
+    // Devices belong to one tenant: a device filter never carries over.
+    u.deviceId = '';
+    u.deviceLabel = '';
+    if (u.tenantId && u.by === 'tenant') u.by = 'account';
+  } else if (id === 'usage-account') {
+    u.accountId = e.target.value;
+    if (u.accountId && u.quotaAccountId !== u.accountId) {
+      u.quotaAccountId = u.accountId;
+      syncUsageFilters(state.snap);
+      loadUsage({ quota: true });
+      return;
+    }
+  } else if (id === 'usage-est') {
+    u.includeEstimated = e.target.checked;
+  } else if (id === 'usage-quota-account') {
+    u.quotaAccountId = e.target.value;
+    loadQuotaHistory();
+    return;
+  } else {
+    return;
+  }
+  syncUsageFilters(state.snap);
+  loadUsage();
 }
 
 // --- Swap Requests Tab ---
@@ -1929,6 +2552,13 @@ $('#workspace').addEventListener('input', (e) => {
   if (!e.isComposing && !e.target.dataset.composing) applySearch(e.target);
 });
 
+$('#workspace').addEventListener('change', (e) => {
+  if (state.snap && state.tab === 'usage') handleUsageChange(e);
+});
+$('#workspace').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && e.target.matches?.('[data-usage-drill]')) e.target.click();
+});
+
 $('#workspace').addEventListener('click', async (e) => {
   const snap = state.snap;
   if (!snap) return;
@@ -1941,6 +2571,8 @@ $('#workspace').addEventListener('click', async (e) => {
     triggerAutoQuotaRefresh(false);
     return;
   }
+
+  if (state.tab === 'usage' && handleUsageClick(e)) return;
 
   const gotoTab = e.target.closest('[data-goto-tab]');
   if (gotoTab) {

@@ -31,6 +31,7 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/scheduler"
 	"github.com/ninjaz0/oliver-helper-accts/internal/server"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+	"github.com/ninjaz0/oliver-helper-accts/internal/usagestore"
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
@@ -154,6 +155,68 @@ func validateAgentPublicURL(raw string) error {
 	return nil
 }
 
+// resolveUsageEnabled applies the -usage-enabled flag when given explicitly,
+// otherwise ACCTS_USAGE_ENABLED, otherwise the default (enabled).
+func resolveUsageEnabled(flagSet, flagVal bool, env string) (bool, error) {
+	if flagSet {
+		return flagVal, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(env)) {
+	case "":
+		return flagVal, nil
+	case "1", "true", "yes", "on":
+		return true, nil
+	case "0", "false", "no", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("ACCTS_USAGE_ENABLED 取值无效: %q", env)
+	}
+}
+
+// quotaSampleFrom converts a persisted /wham/usage snapshot into a usage.db
+// sample. Absent windows stay nil (never 0%), as do unparsable reset times.
+// openUsageStore opens data/usage.db. Any failure (corrupt file, unwritable
+// path, invalid timezone, damaged key metadata) only disables usage
+// statistics: it never blocks the licensing core from starting. When usage
+// collection is disabled and usage.db does not exist yet it is not created.
+func openUsageStore(dataDir, installationID string, keyCheck usagestore.KeyCheckFunc, timezone string, enabled bool) *usagestore.Store {
+	path := filepath.Join(dataDir, "usage.db")
+	if !enabled {
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+	}
+	us, err := usagestore.Open(path, installationID, keyCheck, usagestore.Config{PlatformTimezone: timezone})
+	if err != nil {
+		log.Printf("警告: 用量库初始化失败，已降级关闭用量统计（主授权服务正常运行）: %s", oauth.SanitizeError(err))
+		return nil
+	}
+	return us
+}
+
+func quotaSampleFrom(accountID string, sampledAt int64, q store.QuotaSnapshot) usagestore.QuotaSample {
+	sample := usagestore.QuotaSample{AccountID: accountID, SampledAt: sampledAt}
+	window := func(percent float64, seconds int64, resetAt string) (*float64, *int64, *int64) {
+		p := percent
+		var secs, reset *int64
+		if seconds > 0 {
+			secs = &seconds
+		}
+		if t, err := time.Parse(time.RFC3339, strings.TrimSpace(resetAt)); err == nil && t.Unix() > 0 {
+			r := t.Unix()
+			reset = &r
+		}
+		return &p, secs, reset
+	}
+	if q.HasPrimaryWindow {
+		sample.PrimaryPercent, sample.PrimaryWindowSeconds, sample.PrimaryResetAt = window(q.PrimaryUsedPercent, q.PrimaryWindowSeconds, q.PrimaryResetAt)
+	}
+	if q.HasSecondaryWindow {
+		sample.SecondaryPercent, sample.SecondaryWindowSeconds, sample.SecondaryResetAt = window(q.SecondaryUsedPercent, q.SecondaryWindowSeconds, q.SecondaryResetAt)
+	}
+	return sample
+}
+
 func main() {
 	if err := run(); err != nil {
 		log.Printf("server error: %s", oauth.SanitizeError(err))
@@ -172,7 +235,20 @@ func run() error {
 	refreshLead := flag.Duration("refresh-lead", 60*time.Minute, "Proactive AT refresh lead time")
 	leaseTimeout := flag.Duration("lease-offline-timeout", 2*time.Hour, "Mark leased account LEASE_LOST after device offline duration")
 	releasesDir := flag.String("releases-dir", "", "Published desktop client releases (manifest.json + artifacts); default <data>/releases")
+	usageEnabledFlag := flag.Bool("usage-enabled", true, "Collect observed Codex token usage from managed devices (env ACCTS_USAGE_ENABLED when the flag is not set)")
+	usageTZ := flag.String("usage-tz", "Asia/Shanghai", "IANA timezone for usage day archives and default usage views")
 	flag.Parse()
+
+	usageFlagSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "usage-enabled" {
+			usageFlagSet = true
+		}
+	})
+	usageEnabled, err := resolveUsageEnabled(usageFlagSet, *usageEnabledFlag, os.Getenv("ACCTS_USAGE_ENABLED"))
+	if err != nil {
+		return err
+	}
 
 	pubURL := strings.TrimSpace(*agentPublicURL)
 	if err := validateAgentPublicURL(pubURL); err != nil {
@@ -208,6 +284,21 @@ func run() error {
 		return err
 	}
 	defer st.Close()
+	// usage.db is a separate database so usage ingestion never contends with
+	// the single accts.db connection that serves leases and heartbeats. It is
+	// optional: if it cannot be opened, usage statistics are disabled and the
+	// licensing core keeps serving (usageStore == nil).
+	usageStore := openUsageStore(*dataDir, st.InstallationID(), v.UsageDedupKeyCheck, strings.TrimSpace(*usageTZ), usageEnabled)
+	if usageStore != nil {
+		defer usageStore.Close()
+		// Both hooks are non-blocking hand-offs to usage.db's bounded queues.
+		st.SetOnGrantActivity(func(ev store.GrantActivityEvent) {
+			usageStore.EnqueueGrantActivity(usagestore.GrantActivityRecord{
+				GrantID: ev.GrantID, TenantID: ev.TenantID, DeviceID: ev.DeviceID, AccountID: ev.AccountID, Action: ev.Action, AtMs: ev.AtMs,
+			})
+		})
+		defer st.SetOnGrantActivity(nil)
+	}
 	adminKey, err := loadOrCreateAdminKey(*dataDir)
 	if err != nil {
 		return err
@@ -219,6 +310,11 @@ func run() error {
 	cfg.RefreshLead = *refreshLead
 	cfg.LeaseOfflineTimeout = *leaseTimeout
 	coord := scheduler.New(st, oa, h, cfg)
+	if usageStore != nil {
+		coord.OnQuotaSample = func(accountID string, sampledAt int64, q store.QuotaSnapshot) {
+			usageStore.EnqueueQuotaSample(quotaSampleFrom(accountID, sampledAt, q))
+		}
+	}
 
 	if pubURL == "" && *agentListen != "" {
 		pubURL = "https://" + *agentListen
@@ -232,10 +328,19 @@ func run() error {
 		AgentEndpoint: strings.TrimRight(pubURL, "/"),
 		TrustProxy:    *trustProxy,
 		ReleasesDir:   relDir,
+		UsageStore:    usageStore,
+		Vault:         v,
+		UsageEnabled:  &usageEnabled,
 	})
+	if !usageEnabled {
+		log.Println("Token 用量采集已由服务端停用 (-usage-enabled=false)")
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if usageStore != nil {
+		usageStore.StartBackground(ctx)
+	}
 
 	webServer := &http.Server{
 		Addr:              *listenAddr,
@@ -326,5 +431,13 @@ func run() error {
 	coordWG.Wait()
 	srv.Wait()
 	oa.CloseIdleConnections()
+	// Every producer (HTTP handlers, scheduler, grant hooks) has stopped:
+	// drain the auxiliary queues and close usage.db before accts.db.
+	st.SetOnGrantActivity(nil)
+	if usageStore != nil {
+		if err := usageStore.Close(); err != nil {
+			log.Printf("usage store close: %s", oauth.SanitizeError(err))
+		}
+	}
 	return listenerErr
 }

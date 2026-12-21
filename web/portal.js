@@ -15,6 +15,15 @@ import {
   fmtBytes,
   fmtDate,
   copyText,
+  USAGE_TZ,
+  usageRange,
+  usageTotals,
+  usageStateMeta,
+  fmtTokens,
+  fmtExactInt,
+  fmtDurationCompact,
+  toISOTime,
+  renderUsageTrendSVG,
 } from './format.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -26,6 +35,8 @@ const state = {
   context: null,
   quotaRefreshing: false,
   quotaController: null,
+  // Usage section: loaded on demand per tenant scope, never via /api/state polling.
+  usage: { days: 30, by: 'device', key: null, window: null, controller: null, breakdownController: null },
 };
 
 const modal = $('#portal-modal');
@@ -74,6 +85,7 @@ function returnToLogin() {
   state.quotaController?.abort();
   state.quotaController = null;
   state.quotaRefreshing = false;
+  resetPortalUsage();
   state.snap = null;
   state.selectedTenantId = '';
   state.context = null;
@@ -204,6 +216,7 @@ $('#btn-portal-refresh').addEventListener('click', async () => {
   const btn = $('#btn-portal-refresh');
   setBusy(btn, true);
   await triggerPortalQuotaRefresh(true);
+  if (!$('#portal-usage').hidden) loadPortalUsage();
   await refresh(false);
   setBusy(btn, false);
 });
@@ -316,6 +329,7 @@ function render() {
         <h2 class="empty__title">暂无可用租户</h2>
         ${isPlatform ? '<a class="btn btn--primary" href="/admin/">前往管理后台</a>' : ''}
       </section>`;
+    syncPortalUsage();
     return;
   }
   const snap = state.context;
@@ -475,6 +489,7 @@ function render() {
 `;
   const swapsHTML = snap.mode === 'pool_managed' ? renderSwapHistory(snap) : '';
   content.innerHTML = quotaHTML + accountsHTML + grantsHTML + devicesHTML + swapsHTML;
+  syncPortalUsage();
 }
 
 function isBlockedHealth(status) {
@@ -937,6 +952,273 @@ async function openDownloadModal() {
 
 document.addEventListener('click', (e) => {
   if (e.target.closest('[data-open-download]')) openDownloadModal();
+});
+
+
+// --- Observed token usage (tenant-scoped; never platform totals or upstream quota %) ---
+
+const PU_BY = { device: '设备', model: '模型', account: '账号' };
+const PU_STATE_ORDER = { degraded: 0, partial: 1, unsupported: 2, paused_by_server: 3, active: 4 };
+
+function puAbort() {
+  const u = state.usage;
+  u.controller?.abort();
+  u.breakdownController?.abort();
+  u.controller = null;
+  u.breakdownController = null;
+}
+
+// Scope params: every usage request names an explicit tenant. A tenant
+// session is additionally scoped by the server; naming the tenant anyway means
+// that if another tab swaps the shared cookie for an admin session, the
+// request still returns only this tenant's usage, never platform-wide totals.
+// With no known tenant (or a platform session without a selected tenant) no
+// usage request is made at all and the section stays hidden.
+function puScope() {
+  const src = state.snap;
+  if (!src || !state.context) return null;
+  const tid = src.role === 'platform'
+    ? (state.selectedTenantId || '')
+    : (state.selectedTenantId || src.tenantId || '');
+  if (!tid || (state.context.tenant?.id && state.context.tenant.id !== tid)) return null;
+  return { key: `${src.role}:${tid}`, params: { tenantId: tid } };
+}
+
+function puBaseParams() {
+  const scope = puScope();
+  if (!scope) return null;
+  const u = state.usage;
+  const win = u.window || usageRange(u.days);
+  return { from: win.from, to: win.to, tz: USAGE_TZ, includeEstimated: false, ...scope.params };
+}
+
+function puError(err) {
+  return `<div class="usage-section-error">加载失败：${esc(err?.message || '未知错误')}</div>`;
+}
+
+// Called after every portal render: shows the section and (re)loads when the scope changes.
+function syncPortalUsage() {
+  const section = $('#portal-usage');
+  const scope = puScope();
+  section.hidden = !scope;
+  if (!scope) {
+    puAbort();
+    state.usage.key = null;
+    return;
+  }
+  if (scope.key !== state.usage.key) {
+    state.usage.key = scope.key;
+    for (const id of ['#pu-summary', '#pu-trend', '#pu-breakdown', '#pu-devices']) {
+      $(id).innerHTML = '<div class="usage-loading">加载中…</div>';
+    }
+    loadPortalUsage();
+  }
+}
+
+function resetPortalUsage() {
+  puAbort();
+  state.usage.key = null;
+  state.usage.window = null;
+  $('#portal-usage').hidden = true;
+  for (const id of ['#pu-summary', '#pu-trend', '#pu-breakdown', '#pu-devices']) $(id).replaceChildren();
+}
+
+function syncPortalUsageControls() {
+  const u = state.usage;
+  for (const btn of document.querySelectorAll('#pu-range [data-pu-range]')) {
+    const active = Number(btn.dataset.puRange) === u.days;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-selected', String(active));
+  }
+  for (const btn of document.querySelectorAll('#pu-by [data-pu-by]')) {
+    const active = btn.dataset.puBy === u.by;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-selected', String(active));
+  }
+  $('#pu-sub').textContent = `近 ${u.days} 个自然日 · 北京时间 · 按日`;
+}
+
+async function loadPortalUsage() {
+  const u = state.usage;
+  const scope = puScope();
+  if (!scope) return;
+  u.controller?.abort();
+  const controller = new AbortController();
+  u.controller = controller;
+  u.window = usageRange(u.days);
+  const win = u.window;
+  const base = puBaseParams();
+  if (!base) return;
+  const opts = { signal: controller.signal };
+  syncPortalUsageControls();
+  loadPortalBreakdown();
+
+  const slots = ['#pu-summary', '#pu-trend', '#pu-devices'];
+  for (const id of slots) $(id).classList.add('is-stale');
+  const [summary, series, devices] = await Promise.allSettled([
+    // The legacy estimate is requested only to disclose it separately; it never joins the formal total.
+    api.usageSummary({ ...base, includeEstimated: true }, opts),
+    api.usageSeries({ ...base, granularity: win.granularity }, opts),
+    api.usageDevices(scope.params, opts),
+  ]);
+  if (u.controller !== controller || controller.signal.aborted) return;
+  u.controller = null;
+  for (const id of slots) $(id).classList.remove('is-stale');
+  if ([summary, series, devices].some((r) => r.status === 'rejected' && r.reason?.status === 401)) return;
+
+  renderPortalUsageSummary(summary);
+  $('#pu-trend').innerHTML = series.status === 'fulfilled'
+    ? renderUsageTrendSVG(series.value?.points, {
+      granularity: series.value?.granularity || win.granularity,
+      showEstimated: false,
+      buckets: win.buckets,
+      height: 200,
+    })
+    : puError(series.reason);
+  renderPortalUsageDevices(devices);
+}
+
+function renderPortalUsageSummary(res) {
+  const slot = $('#pu-summary');
+  if (res.status === 'rejected') {
+    slot.innerHTML = puError(res.reason);
+    return;
+  }
+  const s = res.value || {};
+  const f = usageTotals(s.formal);
+  const e = usageTotals(s.estimated);
+  const cell = (label, v, hint) => `<div class="quota-card">
+      <div class="quota-card__top">
+        <span class="quota-card__label">${label}</span>
+        <span class="quota-card__num" title="${esc(fmtExactInt(v))}">${esc(fmtTokens(v))}</span>
+      </div>
+      <span class="quota-card__hint">${hint}</span>
+    </div>`;
+  slot.innerHTML = `
+    <section class="quota-cards usage-portal__cards">
+      ${cell('已观测总 Token（正式）', f.observedTotal, '输入 + 输出')}
+      ${cell('输入', f.input, `非缓存 ${esc(fmtTokens(f.nonCachedInput))} · 缓存命中 ${esc(fmtTokens(f.cachedInput))}`)}
+      ${cell('输出（含推理）', f.output, `其中推理 ${esc(fmtTokens(f.reasoningOutput))}`)}
+      <div class="quota-card">
+        <div class="quota-card__top">
+          <span class="quota-card__label">请求次数</span>
+          <span class="quota-card__num">${esc(fmtExactInt(f.eventCount))}</span>
+        </div>
+        <span class="quota-card__hint">${s.enabled === false ? '平台已暂停统计' : '已验证归属的请求'}</span>
+      </div>
+    </section>
+    ${e.observedTotal > 0
+      ? `<div class="usage-est-pill"><span class="badge badge--neutral" title="${esc(fmtExactInt(e.observedTotal))}">另含旧版 Codex 估算 ${esc(fmtTokens(e.observedTotal))}（未计入正式总数）</span></div>`
+      : ''}
+  `;
+}
+
+async function loadPortalBreakdown() {
+  const u = state.usage;
+  const slot = $('#pu-breakdown');
+  const base = puBaseParams();
+  if (!base) return;
+  u.breakdownController?.abort();
+  const controller = new AbortController();
+  u.breakdownController = controller;
+  const by = u.by;
+  syncPortalUsageControls();
+  slot.classList.add('is-stale');
+  try {
+    const res = await api.usageBreakdown({ ...base, by }, { signal: controller.signal });
+    if (u.breakdownController !== controller) return;
+    slot.innerHTML = renderPortalBreakdown(res, by);
+  } catch (err) {
+    if (u.breakdownController !== controller || err.status === 401) return;
+    slot.innerHTML = puError(err);
+  } finally {
+    if (u.breakdownController === controller) {
+      u.breakdownController = null;
+      slot.classList.remove('is-stale');
+    }
+  }
+}
+
+function renderPortalBreakdown(res, by) {
+  const dim = PU_BY[by] || '设备';
+  const rows = (res?.rows || [])
+    .map((r) => ({ ...r, f: usageTotals(r.formal) }))
+    .filter((r) => r.f.observedTotal > 0 || r.f.eventCount > 0)
+    .sort((a, b) => b.f.observedTotal - a.f.observedTotal);
+  if (!rows.length) return '<div class="empty"><div class="empty__title">所选范围内暂无记录</div></div>';
+  const total = rows.reduce((n, r) => n + r.f.observedTotal, 0);
+  const num = (v, sub = '') => `<td class="usage-num" title="${esc(fmtExactInt(v))}">${esc(fmtTokens(v))}${sub ? `<div class="cell-sub">${sub}</div>` : ''}</td>`;
+  return `<div class="table-wrap"><table>
+    <thead><tr>
+      <th>${dim}</th>
+      <th class="usage-num">正式总 Token</th>
+      <th class="usage-num">输入（非缓存 / 缓存命中）</th>
+      <th class="usage-num">输出（含推理）</th>
+      <th class="usage-num">请求次数</th>
+    </tr></thead>
+    <tbody>
+      ${rows.map((r) => {
+        const name = r.label || (r.deleted ? `已删除${dim}` : r.key || '—');
+        const share = total > 0 ? `占 ${((r.f.observedTotal / total) * 100).toFixed(1)}%` : '';
+        return `<tr>
+          <td>
+            <div class="cell-main ${by === 'model' ? 'mono' : ''}">${esc(name)}</div>
+            ${r.subLabel ? `<div class="cell-sub">${esc(r.subLabel)}</div>` : ''}
+            ${r.deleted ? '<div class="usage-flags"><span class="badge badge--neutral">已删除</span></div>' : ''}
+          </td>
+          ${num(r.f.observedTotal, esc(share))}
+          ${num(r.f.input, `${esc(fmtTokens(r.f.nonCachedInput))} / ${esc(fmtTokens(r.f.cachedInput))}`)}
+          ${num(r.f.output, r.f.reasoningOutput ? `推理 ${esc(fmtTokens(r.f.reasoningOutput))}` : '')}
+          <td class="usage-num">${esc(fmtExactInt(r.f.eventCount))}</td>
+        </tr>`;
+      }).join('')}
+    </tbody>
+  </table></div>`;
+}
+
+function renderPortalUsageDevices(res) {
+  const slot = $('#pu-devices');
+  if (res.status === 'rejected') {
+    slot.innerHTML = puError(res.reason);
+    return;
+  }
+  const list = (res.value?.devices || []).filter((d) => !d.deleted).sort((a, b) =>
+    (PU_STATE_ORDER[a.collectionState] ?? -1) - (PU_STATE_ORDER[b.collectionState] ?? -1));
+  if (!list.length) {
+    slot.innerHTML = '<div class="usage-portal__empty">暂无设备上报采集状态。使用平台托管账号并保持客户端运行后显示。</div>';
+    return;
+  }
+  slot.innerHTML = `<div class="usage-device-list">${list.map((d) => {
+    const sm = usageStateMeta(d.collectionState);
+    const sync = toISOTime(d.lastSyncAt);
+    return `<div class="usage-device-chip">
+      <div class="usage-device-chip__head">
+        <span class="cell-main">${esc(d.deviceName || '设备')}</span>
+        <span class="badge ${sm.cls}">${esc(sm.label)}</span>
+      </div>
+      <div class="cell-sub" ${sync ? `title="${esc(fmtDateTime(sync))}"` : ''}>
+        ${sync ? `同步于 ${esc(fmtRelative(sync))}` : '尚未同步'} · 近 24h 覆盖 ${esc(fmtDurationCompact(d.coveredSeconds24h))}
+      </div>
+    </div>`;
+  }).join('')}</div>`;
+}
+
+$('#portal-usage').addEventListener('click', (e) => {
+  const u = state.usage;
+  const rangeBtn = e.target.closest('[data-pu-range]');
+  if (rangeBtn) {
+    const days = Number(rangeBtn.dataset.puRange);
+    if (days !== u.days) {
+      u.days = days;
+      loadPortalUsage();
+    }
+    return;
+  }
+  const byBtn = e.target.closest('[data-pu-by]');
+  if (byBtn && byBtn.dataset.puBy !== u.by) {
+    u.by = byBtn.dataset.puBy;
+    loadPortalBreakdown();
+  }
 });
 
 boot();

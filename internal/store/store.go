@@ -14,6 +14,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
@@ -65,6 +67,10 @@ type QuotaSnapshot struct {
 	HasCredits             bool    `json:"hasCredits"`
 	Unlimited              bool    `json:"unlimited"`
 	Balance                string  `json:"balance"`
+	// HasPrimaryWindow / HasSecondaryWindow distinguish a missing window
+	// from an explicit 0% reading.
+	HasPrimaryWindow   bool `json:"hasPrimaryWindow,omitempty"`
+	HasSecondaryWindow bool `json:"hasSecondaryWindow,omitempty"`
 }
 
 // AppInfo records detected client Codex CLI and Desktop App metadata.
@@ -165,6 +171,8 @@ type Store struct {
 	vault                     *vault.Vault
 	now                       func() time.Time
 	sanitizeText, redactProxy func(string) string
+	installationID            string
+	activity                  grantActivity
 }
 
 // Open initializes SQLite with WAL, foreign keys, and busy_timeout.
@@ -314,6 +322,9 @@ func (s *Store) initialize() error {
 	if err := migrateTenantPoolExpiry(tx); err != nil {
 		return err
 	}
+	if s.installationID, err = ensureInstallationID(tx); err != nil {
+		return err
+	}
 	// Legacy accounts carry dispatch_mode='' (or only the column default when
 	// the column was just added). '' used to mean "both A and B", which let one
 	// account appear in both dispatch pools; classify each into exactly one.
@@ -415,6 +426,142 @@ func migrateTenantPoolExpiry(tx *sql.Tx) error {
 }
 
 const tenantPoolExpiryMigrationKey = "tenant_pool_expiry_migrated_v1"
+
+// ensureInstallationID returns this database's permanent 128-bit identity,
+// creating it on first use. It binds usage dedup keys and backups to this
+// accts.db and must never change once written.
+func ensureInstallationID(tx *sql.Tx) (string, error) {
+	var id string
+	err := tx.QueryRow(`SELECT CAST(value AS TEXT) FROM meta WHERE key='installation_id'`).Scan(&id)
+	switch {
+	case err == nil:
+		if strings.TrimSpace(id) == "" {
+			return "", errors.New("meta installation_id is empty")
+		}
+		return id, nil
+	case !errors.Is(err, sql.ErrNoRows):
+		return "", err
+	}
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	id = hex.EncodeToString(raw)
+	if _, err := tx.Exec(`INSERT INTO meta(key, value) VALUES('installation_id', ?)`, id); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+// InstallationID returns the permanent random identity of this accts.db.
+func (s *Store) InstallationID() string { return s.installationID }
+
+// Grant activity actions reported to OnGrantActivity hooks.
+const (
+	GrantActivityActivated = "activated"
+	GrantActivityStandby   = "standby"
+	GrantActivityRevoked   = "revoked"
+	GrantActivityExpired   = "expired"
+	GrantActivityReturned  = "returned"
+)
+
+// GrantActivityEvent describes a committed grant state transition.
+type GrantActivityEvent struct {
+	GrantID   string
+	TenantID  string
+	DeviceID  string
+	AccountID string
+	Action    string // "activated" | "standby" | "revoked" | "expired" | "returned"
+	AtMs      int64
+}
+
+func grantEvent(g Grant, action string) GrantActivityEvent {
+	return GrantActivityEvent{GrantID: g.ID, TenantID: g.TenantID, DeviceID: g.DeviceID, AccountID: g.AccountID, Action: action}
+}
+
+// grantActivity holds the optional hook and the events discovered by a
+// contact transaction (see beginContact) until that transaction commits.
+type grantActivity struct {
+	hook    atomic.Pointer[func(GrantActivityEvent)]
+	mu      sync.Mutex
+	pending map[*sql.Tx][]GrantActivityEvent
+}
+
+// SetOnGrantActivity installs (or, with nil, removes) a hook called after a
+// grant state transition commits. It runs synchronously on the committing
+// goroutine after the database connection is released, so it must not block;
+// a panic in the hook is recovered and logged.
+func (s *Store) SetOnGrantActivity(fn func(GrantActivityEvent)) {
+	if fn == nil {
+		s.activity.hook.Store(nil)
+		return
+	}
+	s.activity.hook.Store(&fn)
+}
+
+func (s *Store) grantActivityEnabled() bool { return s.activity.hook.Load() != nil }
+
+// queueGrantActivity defers events until commitTx(tx) succeeds.
+func (s *Store) queueGrantActivity(tx *sql.Tx, events ...GrantActivityEvent) {
+	if len(events) == 0 || !s.grantActivityEnabled() {
+		return
+	}
+	s.activity.mu.Lock()
+	defer s.activity.mu.Unlock()
+	if s.activity.pending == nil {
+		s.activity.pending = make(map[*sql.Tx][]GrantActivityEvent)
+	}
+	s.activity.pending[tx] = append(s.activity.pending[tx], events...)
+}
+
+func (s *Store) takeGrantActivity(tx *sql.Tx) []GrantActivityEvent {
+	s.activity.mu.Lock()
+	defer s.activity.mu.Unlock()
+	events := s.activity.pending[tx]
+	delete(s.activity.pending, tx)
+	return events
+}
+
+// commitTx commits tx and only then reports its queued events plus events.
+func (s *Store) commitTx(tx *sql.Tx, events ...GrantActivityEvent) error {
+	err := tx.Commit()
+	queued := s.takeGrantActivity(tx)
+	if err != nil {
+		return err
+	}
+	s.emitGrantActivity(append(queued, events...)...)
+	return nil
+}
+
+// rollbackTx rolls back tx (a no-op once committed) and drops queued events.
+func (s *Store) rollbackTx(tx *sql.Tx) {
+	_ = tx.Rollback()
+	s.takeGrantActivity(tx)
+}
+
+// emitGrantActivity must only be called after the transition has committed.
+func (s *Store) emitGrantActivity(events ...GrantActivityEvent) {
+	hook := s.activity.hook.Load()
+	if hook == nil || len(events) == 0 {
+		return
+	}
+	at := s.now().UnixMilli()
+	for _, ev := range events {
+		if ev.AtMs == 0 {
+			ev.AtMs = at
+		}
+		callGrantActivity(*hook, ev)
+	}
+}
+
+func callGrantActivity(fn func(GrantActivityEvent), ev GrantActivityEvent) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("grant activity hook panicked: %v", r)
+		}
+	}()
+	fn(ev)
+}
 
 func isForeignKeyErr(err error) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), "foreign key constraint failed")

@@ -202,14 +202,15 @@ func (s *Store) UpsertAccount(in AccountUpsertInput) (accountID string, prevRT s
 		}
 
 		// Collect devices holding active/returning grants (for wipe) and standby grants (for list refresh).
-		rows, err := tx.Query(`SELECT device_id, status FROM grants WHERE account_id = ? AND status IN ('active','standby','returning')`, accountID)
+		rows, err := tx.Query(`SELECT id, tenant_id, device_id, status FROM grants WHERE account_id = ? AND status IN ('active','standby','returning')`, accountID)
 		if err != nil {
 			return "", "", nil, err
 		}
 		var standbyDevices []string
+		var activityEvents []GrantActivityEvent
 		for rows.Next() {
-			var did, gst string
-			if err := rows.Scan(&did, &gst); err != nil {
+			var gid, tid, did, gst string
+			if err := rows.Scan(&gid, &tid, &did, &gst); err != nil {
 				rows.Close()
 				return "", "", nil, err
 			}
@@ -217,6 +218,11 @@ func (s *Store) UpsertAccount(in AccountUpsertInput) (accountID string, prevRT s
 				standbyDevices = append(standbyDevices, did)
 			} else {
 				wipedDevices = append(wipedDevices, did)
+			}
+			if s.grantActivityEnabled() {
+				activityEvents = append(activityEvents, GrantActivityEvent{
+					GrantID: gid, TenantID: tid, DeviceID: did, AccountID: accountID, Action: GrantActivityRevoked,
+				})
 			}
 		}
 		if err := rows.Err(); err != nil {
@@ -261,7 +267,7 @@ func (s *Store) UpsertAccount(in AccountUpsertInput) (accountID string, prevRT s
 		if err := s.recordAuditTx(tx, "", in.Actor, "账号重新登录", "account", accountID, label, now); err != nil {
 			return "", "", nil, err
 		}
-		return accountID, prevRT, wipedDevices, tx.Commit()
+		return accountID, prevRT, wipedDevices, s.commitTx(tx, activityEvents...)
 	}
 
 	if dispatchMode == "" {
@@ -596,8 +602,8 @@ func (s *Store) MarkAccountLeaseLost(accountID, reason, actor string) (string, e
 	if mode != ModeLeased {
 		return "", fmt.Errorf("%w: 仅独占租约中的账号可标记为失联", ErrConflict)
 	}
-	var deviceID, tenantID string
-	_ = tx.QueryRow(`SELECT device_id, tenant_id FROM grants WHERE account_id=? AND kind='lease' AND status IN ('active','returning') LIMIT 1`, accountID).Scan(&deviceID, &tenantID)
+	var grantID, deviceID, tenantID string
+	_ = tx.QueryRow(`SELECT id, device_id, tenant_id FROM grants WHERE account_id=? AND kind='lease' AND status IN ('active','returning') LIMIT 1`, accountID).Scan(&grantID, &deviceID, &tenantID)
 	if _, err := tx.Exec(`UPDATE grants SET status='revoked',return_outcome='lease_lost',closed_at=? WHERE account_id=? AND status IN ('active','returning')`, now, accountID); err != nil {
 		return "", err
 	}
@@ -617,7 +623,11 @@ func (s *Store) MarkAccountLeaseLost(accountID, reason, actor string) (string, e
 	if err := s.recordAuditTx(tx, tenantID, actor, "标记租约失联", "account", accountID, fmt.Sprintf("%s: %s", label, truncateErr(reason)), now); err != nil {
 		return "", err
 	}
-	return deviceID, tx.Commit()
+	var events []GrantActivityEvent
+	if s.grantActivityEnabled() && grantID != "" {
+		events = []GrantActivityEvent{{GrantID: grantID, TenantID: tenantID, DeviceID: deviceID, AccountID: accountID, Action: GrantActivityRevoked}}
+	}
+	return deviceID, s.commitTx(tx, events...)
 }
 
 // SaveAccountQuota stores the latest /backend-api/wham/usage snapshot.

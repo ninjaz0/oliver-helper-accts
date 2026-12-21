@@ -20,6 +20,7 @@
     <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19h14"/></symbol>
     <symbol id="i-laptop" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="11" rx="1.8"/><path d="M2.5 19h19"/></symbol>
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></symbol>
     <symbol id="i-admin" viewBox="0 0 24 24"><path d="M12 3 5 6v5.5c0 4.2 2.9 8 7 9.5 4.1-1.5 7-5.3 7-9.5V6l-7-3Z"/><path d="m9.5 12 1.8 1.8 3.4-3.6"/></symbol>
   </svg>
 
@@ -70,6 +71,7 @@
           <div id="portal-login-error" class="form-error" role="alert" hidden></div>
           <button type="submit" class="btn btn--primary btn--lg btn--block" id="portal-login-submit">登录</button>
         </form>
+        <p class="auth-note">使用平台托管账号期间将自动统计本机 Codex 可验证的 Token 用量（不含提示词、代码及个人账号数据）。</p>
         <div class="auth-foot">
           <a href="/admin/">管理密钥登录</a>
         </div>
@@ -121,6 +123,42 @@
         <select class="select" id="portal-tenant-select"></select>
       </div>
       <div class="portal-content" id="portal-content"></div>
+
+      <!-- Observed token usage: tenant-scoped, loaded on demand (never part of /api/state). -->
+      <section class="panel usage-portal" id="portal-usage" hidden>
+        <div class="panel__head">
+          <div>
+            <h2 class="panel__title">用量统计</h2>
+            <div class="usage-panel-sub" id="pu-sub">北京时间 · 按日</div>
+          </div>
+          <div class="segmented" id="pu-range" role="tablist" aria-label="时间范围">
+            <button type="button" class="segmented__item" role="tab" aria-selected="false" data-pu-range="7">7 天</button>
+            <button type="button" class="segmented__item is-active" role="tab" aria-selected="true" data-pu-range="30">30 天</button>
+            <button type="button" class="segmented__item" role="tab" aria-selected="false" data-pu-range="90">90 天</button>
+          </div>
+        </div>
+        <div class="usage-portal__body">
+          <div class="usage-note">
+            <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
+            <span>基于本机 Codex 日志统计，仅包含使用平台托管账号期间可验证的记录，不含提示词、代码、云端任务及本机个人账号消费。</span>
+          </div>
+          <div id="pu-summary"></div>
+          <div id="pu-trend"></div>
+        </div>
+        <div class="usage-portal__bar">
+          <h3 class="usage-portal__title">用量分布</h3>
+          <div class="segmented" id="pu-by" role="tablist" aria-label="分布维度">
+            <button type="button" class="segmented__item is-active" role="tab" aria-selected="true" data-pu-by="device">按设备</button>
+            <button type="button" class="segmented__item" role="tab" aria-selected="false" data-pu-by="model">按模型</button>
+            <button type="button" class="segmented__item" role="tab" aria-selected="false" data-pu-by="account">按账号</button>
+          </div>
+        </div>
+        <div id="pu-breakdown"></div>
+        <div class="usage-portal__bar">
+          <h3 class="usage-portal__title">设备采集状态</h3>
+        </div>
+        <div class="usage-portal__devices" id="pu-devices"></div>
+      </section>
     </main>
   </div>
 
