@@ -222,3 +222,32 @@ func waitFor(t *testing.T, cond func() bool) {
 		time.Sleep(2 * time.Millisecond)
 	}
 }
+
+func TestBudgetWarningsOncePerRuleCycle(t *testing.T) {
+	r := &notifyRules{}
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	s := notifySnap("online")
+	b := agent.RemoteBudget{ID: "rule", State: "enforce", Status: "ok", Limit: 100, ResetAt: now.Add(time.Hour).Unix(), Warning: 80}
+	for i, threshold := range []int{80, 80, 95, 80, 95, 100, 100} {
+		b.Warning = threshold
+		if threshold == 100 {
+			b.Status = "exhausted"
+		}
+		s.Budgets = []agent.RemoteBudget{b}
+		got := r.snapshot(s, now)
+		if (len(got) == 1) != (i == 0 || i == 2 || i == 5) {
+			t.Fatalf("threshold %d at %d: %+v", threshold, i, got)
+		}
+	}
+	b.State = "observe"
+	b.ResetAt += 86400
+	b.Warning, b.Status = 80, "ok"
+	s.Budgets = []agent.RemoteBudget{b}
+	if got := r.snapshot(s, now); len(got) != 0 {
+		t.Fatal("trial rule should not notify", got)
+	}
+	s.Budgets[0].State = "enforce"
+	if got := r.snapshot(s, now); len(got) != 1 {
+		t.Fatal("new period needs a fresh warning", got)
+	}
+}

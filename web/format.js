@@ -274,25 +274,28 @@ export function renderQuotaMini(quota, loading = false) {
   if (!quota) {
     return loading ? '<span class="muted">刷新中…</span>' : '<span class="muted">—</span>';
   }
-  const p5 = Math.max(0, Math.min(100, Number(quota.primaryUsedPercent || 0)));
-  const p7 = Math.max(0, Math.min(100, Number(quota.secondaryUsedPercent || 0)));
   const barCls = (pct) => (pct >= 90 ? 'meter--danger' : pct >= 70 ? 'meter--warn' : 'meter--brand');
+  // Upstream can return just a weekly window, in either slot. Only a presence
+  // flag distinguishes an explicit 0% from the zero value of an absent field.
+  // Older snapshots without flags can still establish nonzero readings.
+  const rows = ['primary', 'secondary'].map((key, index) => {
+    const pct = quotaPct(quota[`${key}UsedPercent`]);
+    const present = index ? quota.hasSecondaryWindow : quota.hasPrimaryWindow;
+    if (pct === null || present === false || (!present && pct === 0)) return '';
+    const label = windowLabel(quota[`${key}WindowSeconds`]) || (index ? '次窗' : '主窗');
+    return `<div class="quota-row">
+      <span class="quota-label">${label}</span>
+      <progress aria-label="账号 ${label} 已用" class="meter ${barCls(pct)}" max="100" value="${pct}"></progress>
+      <span class="quota-val num">${fmtPct(pct)}</span>
+    </div>`;
+  }).join('');
   const limitTag = quota.limitReached ? '<span class="badge badge--danger">限流中</span>' : '';
   const creditText = quota.hasCredits
     ? `<span class="quota-credit">余额 ${quota.unlimited ? '无限' : esc(quota.balance || '0')}</span>`
     : '';
   return `
     <div class="quota-stack">
-      <div class="quota-row">
-        <span class="quota-label">5h</span>
-        <progress class="meter ${barCls(p5)}" max="100" value="${p5.toFixed(0)}"></progress>
-        <span class="quota-val num">${p5.toFixed(0)}%</span>
-      </div>
-      <div class="quota-row">
-        <span class="quota-label">7d</span>
-        <progress class="meter ${barCls(p7)}" max="100" value="${p7.toFixed(0)}"></progress>
-        <span class="quota-val num">${p7.toFixed(0)}%</span>
-      </div>
+      ${rows || '<span class="muted">暂无窗口读数</span>'}
       ${limitTag || creditText ? `<div class="quota-foot">${limitTag}${creditText}</div>` : ''}
     </div>
   `;
@@ -743,8 +746,8 @@ export function renderQuotaHistorySVG(points, { from = '', to = '', height = 200
     const w = Math.max(0.5, x(p.t + HOUR_MS) - x0);
     const tip = [
       `${bjDate(p.t)} ${bjHour(p.t)}:00（北京时间）`,
-      `${p.w1 ? `主窗口 ${p.w1}` : name1}：${fmtPct(p.p1)}`,
-      `${p.w2 ? `次窗口 ${p.w2}` : name2}：${fmtPct(p.p2)}`,
+      ...(p.p1 !== null ? [`${p.w1 ? `主窗口 ${p.w1}` : name1} · ${fmtPct(p.p1)}`] : []),
+      ...(p.p2 !== null ? [`${p.w2 ? `次窗口 ${p.w2}` : name2} · ${fmtPct(p.p2)}`] : []),
       ...(p.sampled ? [`采样于 ${fmtDateTime(new Date(p.sampled).toISOString())}`] : []),
     ].join('\n');
     hits += `<rect class="uq-hit" x="${x0.toFixed(2)}" width="${w.toFixed(2)}" y="0" height="${plotH}"><title>${esc(tip)}</title></rect>`;
@@ -775,8 +778,8 @@ export function renderQuotaHistorySVG(points, { from = '', to = '', height = 200
       </svg>
     </div>
     <div class="usage-legend">
-      <span class="usage-legend__item"><span class="usage-legend__swatch usage-legend__swatch--primary"></span>${esc(name1)}</span>
-      <span class="usage-legend__item"><span class="usage-legend__swatch usage-legend__swatch--secondary"></span>${esc(name2)}</span>
+      ${d1 ? `<span class="usage-legend__item"><span class="usage-legend__swatch usage-legend__swatch--primary"></span>${esc(name1)}</span>` : ''}
+      ${d2 ? `<span class="usage-legend__item"><span class="usage-legend__swatch usage-legend__swatch--secondary"></span>${esc(name2)}</span>` : ''}
       <span class="usage-legend__item muted">空白 = 该时段无上游窗口数据（非 0%）</span>
     </div>
   </div>`;

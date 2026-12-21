@@ -267,7 +267,26 @@ func (s *session) attributeEvent(tx *sql.Tx, h home, e usage.ParsedEvent) (*usag
 	if err != nil {
 		return nil, err
 	}
+	tracking := s.prev != nil && s.prev.Mode == "share" && s.prev.GrantID == grant && h.closedAt == 0
+	gap := &s.identityGap
+	if tracking && gap.grant != grant {
+		gap.grant, gap.mismatch, gap.matched = grant, 0, 0
+	}
 	if (e.CreatorAccountID != "" && e.CreatorAccountID != account) || (e.CreatorUserID != "" && e.CreatorUserID != user) {
+		// A conversation kept open through a managed replacement can still
+		// carry its original creator. Only signal a previously confirmed
+		// managed identity in this home. Ignore private sessions silently.
+		if tracking && e.CreatorAccountID != "" && e.CreatorUserID != "" && e.LoggedMs > gap.mismatch {
+			var known bool
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM auth_coverage
+				WHERE target_ns=? AND home_key=? AND closed=1 AND to_ms>from_ms AND to_ms<=?
+				AND cg_account_id=? AND cg_user_id=?)`, s.ns, h.key, e.LoggedMs, e.CreatorAccountID, e.CreatorUserID).Scan(&known); err != nil {
+				return nil, err
+			}
+			if known {
+				gap.mismatch = e.LoggedMs
+			}
+		}
 		return nil, nil
 	}
 	quality := usage.QualityObservedHigh
@@ -294,6 +313,9 @@ func (s *session) attributeEvent(tx *sql.Tx, h home, e usage.ParsedEvent) (*usag
 	w := usage.WireUsageEvent{EID: usage.EncodeEID(id), GrantID: grant, LoggedMs: e.LoggedMs, Semantics: usage.SemanticsV1, Source: e.Source, Quality: quality, Model: e.Model, ServiceTier: e.ServiceTier, Tokens: e.Tokens}
 	if w.Validate() != nil || strings.Contains(w.Model, "/") {
 		return nil, nil
+	}
+	if tracking && quality == usage.QualityObservedHigh {
+		gap.matched = max(gap.matched, e.LoggedMs)
 	}
 	return &w, nil
 }

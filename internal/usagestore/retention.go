@@ -137,6 +137,8 @@ func (s *Store) HasTenantData(tenantID string) (bool, error) {
 		EXISTS(SELECT 1 FROM usage_event WHERE tenant_id = ?1) OR
 		EXISTS(SELECT 1 FROM usage_hourly WHERE tenant_id = ?1) OR
 		EXISTS(SELECT 1 FROM usage_day_archive WHERE tenant_id = ?1) OR
+		EXISTS(SELECT 1 FROM budget_rollup WHERE tenant_id = ?1) OR
+		EXISTS(SELECT 1 FROM budget_coverage WHERE tenant_id = ?1) OR
 		EXISTS(SELECT 1 FROM usage_device_status WHERE tenant_id = ?1) OR
 		EXISTS(SELECT 1 FROM tenant_erasure_tombstones WHERE tenant_id = ?1)`, tenantID).Scan(&found)
 	if err != nil {
@@ -180,6 +182,14 @@ func (s *Store) RequestTenantErasure(tenantID string) (ErasureRequest, error) {
 		ON CONFLICT(tenant_id) DO UPDATE SET erased_before_ms = excluded.erased_before_ms,
 		status = excluded.status, updated_at = excluded.updated_at`,
 		tenantID, cutoff, tombstonePending, now.Unix()); err != nil {
+		return ErasureRequest{}, err
+	}
+	if err := bumpBudgetRevision(tx, tenantID); err != nil {
+		return ErasureRequest{}, err
+	}
+	if _, err := tx.Exec(`INSERT INTO budget_probe_floor(account_id,through_ms)
+		SELECT DISTINCT account_id, ?2 FROM usage_event WHERE tenant_id=?1 AND logged_ms<=?2
+		ON CONFLICT(account_id) DO UPDATE SET through_ms=max(through_ms,excluded.through_ms)`, tenantID, cutoff); err != nil {
 		return ErasureRequest{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -268,6 +278,12 @@ func (s *Store) eraseTenantBatch(tenantID string, beforeMs int64, limit int) (in
 		args []any
 	}{
 		{"DELETE FROM usage_event WHERE rowid IN (SELECT rowid FROM usage_event WHERE tenant_id = ? AND logged_ms <= ? LIMIT ?)",
+			[]any{tenantID, beforeMs, limit}},
+		{"DELETE FROM budget_rollup WHERE rowid IN (SELECT rowid FROM budget_rollup WHERE tenant_id = ? AND last_ms <= ? LIMIT ?)",
+			[]any{tenantID, beforeMs, limit}},
+		{"DELETE FROM budget_boundary WHERE rowid IN (SELECT rowid FROM budget_boundary WHERE tenant_id = ? AND at_ms <= ? LIMIT ?)",
+			[]any{tenantID, beforeMs, limit}},
+		{"DELETE FROM budget_coverage WHERE rowid IN (SELECT rowid FROM budget_coverage WHERE tenant_id = ? AND at_ms <= ? LIMIT ?)",
 			[]any{tenantID, beforeMs, limit}},
 		{"DELETE FROM usage_hourly WHERE rowid IN (SELECT rowid FROM usage_hourly WHERE tenant_id = ? AND hour_utc < ? LIMIT ?)",
 			[]any{tenantID, erasureCutoffHour(beforeMs), limit}},

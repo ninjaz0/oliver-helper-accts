@@ -548,6 +548,13 @@ func (s *Server) handleAdminTenantUsageErase(w http.ResponseWriter, r *http.Requ
 			return
 		}
 	}
+	s.budgetMu.Lock()
+	defer s.budgetMu.Unlock()
+	if err := s.store.FreezeBudgets(id); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	s.signalBudget()
 	req, err := s.usageStore.RequestTenantErasure(id)
 	if err != nil {
 		if errors.Is(err, usagestore.ErrTenantRequired) {

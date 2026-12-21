@@ -56,6 +56,7 @@ var (
 
 // QuotaSnapshot stores parsed /backend-api/wham/usage fields.
 type QuotaSnapshot struct {
+	SamplePlanType         string  `json:"-"` // only on a fresh successful probe
 	Allowed                bool    `json:"allowed"`
 	LimitReached           bool    `json:"limitReached"`
 	PrimaryUsedPercent     float64 `json:"primaryUsedPercent"`
@@ -320,6 +321,9 @@ func (s *Store) initialize() error {
 				return err
 			}
 		}
+	}
+	if _, err := tx.Exec(budgetSchema + "\n" + budgetSwapSchema); err != nil {
+		return fmt.Errorf("budget schema: %w", err)
 	}
 	if err := migrateTenantPoolExpiry(tx); err != nil {
 		return err
@@ -1100,12 +1104,25 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 		}
 	}
 	if in.Status == "suspended" {
+		if err := cancelBudgetResumesTx(tx, id); err != nil {
+			return nil, err
+		}
 		if _, err := tx.Exec(`DELETE FROM sessions WHERE tenant_id = ?`, id); err != nil {
 			return nil, err
 		}
 	}
 	if err := applyTenantModeTx(tx, id, in.Mode, now); err != nil {
 		return nil, err
+	}
+	if err := validateBudgetPools(tx, now); err != nil {
+		return nil, err
+	}
+	if pools != nil {
+		if _, err = tx.Exec(`DELETE FROM budget_resumes WHERE rule_id IN (
+            SELECT b.id FROM budget_rules b WHERE b.tenant_id=? AND NOT EXISTS (
+                SELECT 1 FROM tenant_pools tp WHERE tp.tenant_id=b.tenant_id AND tp.pool_id=b.target_id AND (tp.expires_at=0 OR tp.expires_at>?)))`, id, now); err != nil {
+			return nil, err
+		}
 	}
 	var newMode string
 	if err := tx.QueryRow(`SELECT access_mode FROM tenants WHERE id=?`, id).Scan(&newMode); err != nil {
@@ -1201,6 +1218,9 @@ func (s *Store) UpdatePoolWithSync(id, name, desc string, accountIDs []string, a
 				return nil, err
 			}
 		}
+	}
+	if err := validateBudgetPools(tx, now); err != nil {
+		return nil, err
 	}
 	devices, err := reconcilePoolGrantsTx(tx, "", "", now)
 	if err != nil {

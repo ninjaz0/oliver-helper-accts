@@ -48,6 +48,10 @@ type session struct {
 	processSafeSince    time.Time
 	lastProbe, nextScan time.Time
 	gap                 time.Duration
+	identityGap         struct {
+		grant             string
+		mismatch, matched int64
+	}
 }
 
 func New(cfg Config) *Runtime {
@@ -114,7 +118,7 @@ func (r *Runtime) publish(st StatusSnapshot) {
 	old := r.published.Swap(&st)
 	// Avoid rebuilding the desktop inventory for each second of coverage.
 	if old.State != st.State || old.LastSyncAt != st.LastSyncAt || old.PendingOutbox != st.PendingOutbox ||
-		old.LastError != st.LastError || old.EnabledByServer != st.EnabledByServer ||
+		old.LastError != st.LastError || old.EnabledByServer != st.EnabledByServer || old.NeedsNewSession != st.NeedsNewSession ||
 		old.LegacyEstimation != st.LegacyEstimation || !slices.Equal(old.DedicatedHomes, st.DedicatedHomes) ||
 		!slices.Equal(old.AutoDowngradedHomes, st.AutoDowngradedHomes) {
 		notify(r.changes)
@@ -506,10 +510,12 @@ func (s *session) refresh(now time.Time) error {
 		return err
 	}
 	st.CoveredSeconds24h = covered / 1000
+	gap := s.identityGap
+	st.NeedsNewSession = s.prev != nil && gap.grant == s.prev.GrantID && gap.mismatch > 0 && gap.mismatch >= gap.matched
 	switch {
 	case !st.EnabledByServer:
 		st.State = usage.StatePausedByServer
-	case s.prev == nil || confirmed == 0 || confirmed < len(s.prev.Homes) || len(s.key) == 0 || st.LastError != "" || s.compressed > 0:
+	case s.prev == nil || confirmed == 0 || confirmed < len(s.prev.Homes) || len(s.key) == 0 || st.LastError != "" || s.compressed > 0 || st.NeedsNewSession:
 		st.State = usage.StatePartial
 	default:
 		st.State = usage.StateActive

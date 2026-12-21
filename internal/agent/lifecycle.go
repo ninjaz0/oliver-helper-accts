@@ -68,6 +68,7 @@ type HomeBaseline struct {
 	RecordedAt   time.Time `json:"recordedAt"`
 }
 type Lifecycle struct {
+	BudgetWait     *budgetWait             `json:"budgetWait,omitempty"`
 	ReplacingGrant string                  `json:"replacingGrant,omitempty"`
 	Version        int                     `json:"version"`
 	Intent         string                  `json:"intent"`
@@ -81,6 +82,7 @@ type Lifecycle struct {
 	Receipt        string                  `json:"receipt,omitempty"`
 }
 type LifecycleSnapshot struct {
+	WaitingForAccount     bool              `json:"waitingForAccount,omitempty"`
 	Intent                string            `json:"intent"`
 	Epoch                 uint64            `json:"epoch"`
 	HostMode              string            `json:"hostMode"`
@@ -145,6 +147,7 @@ func (c *Core) lifecycleSnapshot() LifecycleSnapshot {
 	defer c.lifeMu.Unlock()
 	l := c.life
 	s := LifecycleSnapshot{DesktopPhase: c.desktopStatusLocked(), ProtocolVersion: 2, HostMode: c.HostMode, Intent: l.Intent, Epoch: l.Epoch, Conflicts: map[string]string{}, Phase: "idle", ServerUpgradeRequired: c.upgradeRequired}
+	s.WaitingForAccount = l.BudgetWait != nil && c.permitted()
 	if l.PendingReturn != nil {
 		p := *l.PendingReturn
 		s.PendingReturn = &p
@@ -177,6 +180,9 @@ func (c *Core) lifecycleSnapshot() LifecycleSnapshot {
 // lifeMu serializes lifecycle transitions and the local parts of v2
 // callbacks. Never hold it during network I/O or while joining workers.
 func (c *Core) saveLife() error {
+	if w := c.life.BudgetWait; w != nil && (w.Epoch != c.life.Epoch || c.life.Intent == "stopped" || c.life.TargetGrant != nil || len(c.life.Conflicts) != 0) {
+		c.life.BudgetWait = nil
+	}
 	// stopHosting and clearChoice advance Epoch before their first write.
 	if c.usageEvidence.Epoch != c.life.Epoch || c.usageEvidence.Active && !c.permitted() {
 		c.freezeUsage()
@@ -235,6 +241,9 @@ func (c *Core) initializeLocal() error {
 		c.connectionState = "unenrolled"
 	}
 	c.daemon = d
+	if w := c.life.BudgetWait; w != nil && (c.life.Intent != "auto" || c.HostMode == "session" || !w.matches(c.cfg, c.life.Epoch)) {
+		c.life.BudgetWait = nil
+	}
 	c.mu.Unlock()
 	_, stashErr := c.personalStash.loadLocked()
 	if err != nil || cfgErr != nil || stashErr != nil || d.loadErr != nil || (d.state.GrantID != "" && (d.state.AccountID == "" || d.state.Mode != "lease" && d.state.Mode != "share")) {
@@ -491,7 +500,7 @@ func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpS
 				return unknown
 			}
 		}
-		if recorded && (c.life.TargetGrant != nil || c.life.PendingReturn != nil || progress.Phase == "clean" || progress.Phase == "restoring_files") && !c.acceptsBaseline(h, auth, cfg, *st) {
+		if recorded && (c.life.TargetGrant != nil || c.life.BudgetWait != nil || c.life.PendingReturn != nil || progress.Phase == "clean" || progress.Phase == "restoring_files") && !c.acceptsBaseline(h, auth, cfg, *st) {
 			return unknown
 		}
 		if st.GrantID != "" && !st.OfflineWiped && !st.ReturnWiped && slices.Contains(d.Writer.TargetHomes(st.Mode), h) && (!recorded || !b.matches(auth, cfg)) && progress.Phase != "applying" && progress.Phase != "clean" {

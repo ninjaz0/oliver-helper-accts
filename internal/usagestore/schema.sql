@@ -123,3 +123,111 @@ CREATE TABLE IF NOT EXISTS tenant_erasure_tombstones (
     status           TEXT    NOT NULL CHECK (status IN ('pending', 'done')),
     updated_at       INTEGER NOT NULL
 ) STRICT;
+
+-- A grant's historical attribution is captured alongside the first accepted
+-- event. Existing report rows without this evidence are deliberately uncharged.
+CREATE TABLE IF NOT EXISTS budget_attribution (
+    tenant_id TEXT NOT NULL,
+    eid BLOB NOT NULL,
+    kind TEXT NOT NULL,
+    pool_id TEXT NOT NULL,
+    eligible INTEGER NOT NULL CHECK (eligible IN (0,1)),
+    PRIMARY KEY (tenant_id, eid)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_ue_account_time ON usage_event (account_id, logged_ms);
+
+CREATE TABLE IF NOT EXISTS budget_revision (
+    tenant_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL CHECK (revision >= 1)
+) STRICT;
+
+-- Preserve sub-hour start times of one-off packs when compacting the 90-day
+-- raw ledger. No event, device or grant identifier survives compaction.
+CREATE TABLE IF NOT EXISTS budget_boundary (
+    tenant_id TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, at_ms)
+) STRICT;
+CREATE TABLE IF NOT EXISTS budget_rollup (
+    tenant_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    pool_id TEXT NOT NULL,
+    start_ms INTEGER NOT NULL,
+    model TEXT NOT NULL,
+    service_tier TEXT NOT NULL,
+    first_ms INTEGER NOT NULL,
+    last_ms INTEGER NOT NULL,
+    net INTEGER NOT NULL,
+    cached INTEGER NOT NULL,
+    written INTEGER NOT NULL,
+    outp INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, start_ms, account_id, pool_id, model, service_tier)
+) STRICT;
+
+-- Use the same mapping for a first insert and for splitting a bucket when
+-- an allocation starts mid-hour. An erasure creates a permanent split too.
+CREATE VIEW IF NOT EXISTS budget_source AS
+SELECT e.tenant_id, e.eid, e.account_id, a.pool_id, e.model, e.service_tier, e.logged_ms,
+       max(e.hour_utc * 1000, coalesce(t.erased_before_ms+1,0),
+           coalesce((SELECT max(at_ms) FROM budget_boundary
+                     WHERE tenant_id=e.tenant_id AND at_ms<=e.logged_ms),0)) AS start_ms,
+       e.inp-e.cached-e.cache_write AS net, e.cached, e.cache_write AS written, e.outp
+  FROM usage_event e JOIN budget_attribution a USING (tenant_id,eid)
+  LEFT JOIN tenant_erasure_tombstones t USING (tenant_id)
+ WHERE a.eligible=1 AND e.logged_ms>coalesce(t.erased_before_ms,0);
+
+-- One credit per newly accepted event, committed with the raw ledger and
+-- revision. Duplicates never insert a second attribution.
+CREATE TRIGGER IF NOT EXISTS budget_credit AFTER INSERT ON budget_attribution
+WHEN NEW.eligible=1
+BEGIN
+    INSERT INTO budget_rollup(tenant_id,account_id,pool_id,start_ms,model,service_tier,
+                                first_ms,last_ms,net,cached,written,outp)
+    SELECT tenant_id,account_id,pool_id,start_ms,model,service_tier,
+           logged_ms,logged_ms,net,cached,written,outp
+      FROM budget_source WHERE tenant_id=NEW.tenant_id AND eid=NEW.eid
+    ON CONFLICT DO UPDATE SET
+      first_ms=min(first_ms,excluded.first_ms), last_ms=max(last_ms,excluded.last_ms),
+      net=net+excluded.net, cached=cached+excluded.cached,
+      written=written+excluded.written, outp=outp+excluded.outp;
+END;
+
+CREATE TRIGGER IF NOT EXISTS budget_retire AFTER DELETE ON usage_event
+BEGIN
+    DELETE FROM budget_attribution WHERE tenant_id=OLD.tenant_id AND eid=OLD.eid;
+END;
+
+-- Retain the numerical samples used to validate a Plus reference no longer
+-- than the matching raw ledger. The existing hourly report remains unchanged.
+CREATE TABLE IF NOT EXISTS budget_probe (
+    account_id TEXT NOT NULL,
+    sampled_at INTEGER NOT NULL,
+    plan TEXT NOT NULL,
+    extra INTEGER NOT NULL,
+    primary_percent REAL,
+    primary_window_seconds INTEGER,
+    primary_reset_at INTEGER,
+    secondary_percent REAL,
+    secondary_window_seconds INTEGER,
+    secondary_reset_at INTEGER
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_bp_account_time ON budget_probe(account_id,sampled_at);
+CREATE INDEX IF NOT EXISTS idx_bp_time ON budget_probe(sampled_at);
+
+-- Never match the upstream account's aggregate against an incomplete ledger
+-- after one participant has been erased. This marker has no tenant identity.
+CREATE TABLE IF NOT EXISTS budget_probe_floor (
+    account_id TEXT PRIMARY KEY,
+    through_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS budget_coverage (
+    tenant_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    healthy INTEGER NOT NULL,
+    gap_managed INTEGER NOT NULL,
+    gap_agent INTEGER NOT NULL,
+    UNIQUE (tenant_id,device_id,at_ms)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_bc_time ON budget_coverage(at_ms);

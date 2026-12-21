@@ -67,6 +67,7 @@ type StatusSnapshot struct {
 	LegacyEstimation    bool     `json:"legacyEstimation"`
 	DedicatedHomes      []string `json:"dedicatedHomes,omitempty"`
 	AutoDowngradedHomes []string `json:"autoDowngradedHomes,omitempty"`
+	NeedsNewSession     bool     `json:"needsNewSession,omitempty"`
 	LastError           string   `json:"lastError,omitempty"`
 }
 

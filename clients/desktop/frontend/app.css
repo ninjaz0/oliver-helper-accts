@@ -76,6 +76,19 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
                       height: 1px; background: var(--hairline); }
 
 /* ---------- 5.2 账号行 ---------- */
+.personal-budget { --meter-ink: var(--accent-ink); padding: 10px 12px;
+  font-size: var(--fs-caption); line-height: var(--lh-caption); color: var(--ink-2); overflow-wrap: anywhere; }
+.personal-budget--warn { --meter-ink: var(--warn-ink); }
+.personal-budget--danger { --meter-ink: var(--danger-ink); }
+.personal-budget__head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
+  font-size: var(--fs-label); font-weight: var(--fw-medium); color: var(--ink-1); margin-bottom: 4px; }
+.personal-budget__balance { color: var(--meter-ink); flex: none; }
+.personal-budget progress { display: block; width: 100%; height: 4px; margin: 6px 0;
+  -webkit-appearance: none; appearance: none; border: none; border-radius: 99px; overflow: hidden; }
+.personal-budget progress::-webkit-progress-bar { background: var(--surface-3); }
+.personal-budget progress::-webkit-progress-value { background: var(--meter-ink); border-radius: 99px; }
+.personal-budget__time { color: var(--ink-3); margin-top: 2px; }
+
 .acct-list.is-locked { pointer-events: none; }
 .acct-item { position: relative; }
 .acct-row {

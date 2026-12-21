@@ -129,6 +129,13 @@ export const api = {
   approveSwap: (id, targetAccountId = '', note = '', opts) => request('POST', `/api/swap-requests/${encodeURIComponent(id)}/approve`, { targetAccountId, note }, { timeoutMs: 90000, ...opts }),
   rejectSwap: (id, note = '', opts) => request('POST', `/api/swap-requests/${encodeURIComponent(id)}/reject`, { note }, opts),
 
+  // Personal A-mode budgets are distinct from an account's upstream limits.
+  budgets: (tenantId, opts) => request('GET', `/api/budgets${query({ tenantId })}`, undefined, opts),
+  saveBudget: (payload, opts) => request('POST', '/api/admin/budgets', payload, opts),
+  refreshBudgetRadar: () => request('POST', '/api/admin/budgets/refresh-radar', {}),
+  retryBudgetStartup: (deviceId, firstAt) => request('POST', '/api/admin/budgets/retry-start', { deviceId, firstAt }),
+  calibrateBudget: (payload, opts) => request('POST', '/api/admin/budgets/calibrate', payload, opts),
+
   // Observed token usage (on demand; never part of /api/state polling).
   // params: { from, to, tz, granularity, includeEstimated, tenantId, accountId, deviceId, by }
   usageSummary: (params, opts) => request('GET', `/api/usage/summary${query(params)}`, undefined, opts),

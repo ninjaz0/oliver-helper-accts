@@ -454,6 +454,9 @@ func (s *Store) updateAccountMetaTx(tx *sql.Tx, id, label, proxyURL, dispatchMod
 	if err := s.recordAuditTx(tx, "", actor, "更新账号配置", "account", id, label, now); err != nil {
 		return nil, err
 	}
+	if err := validateBudgetPools(tx, now); err != nil {
+		return nil, err
+	}
 	return reconcilePoolGrantsTx(tx, "", id, now)
 }
 

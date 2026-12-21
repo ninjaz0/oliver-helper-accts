@@ -222,7 +222,37 @@ func applyTenantModeTx(tx *sql.Tx, tenantID string, cfg *TenantModeConfig, now i
 			WHERE tp.tenant_id=tenants.id AND pa.account_id=tenants.current_account_id
 			  AND (tp.expires_at=0 OR tp.expires_at>?)) THEN current_account_id ELSE '' END
 		WHERE id=?`, mode, single, policy, triggers, boolToInt(cfg.SwapSilentAuto), cfg.SwapDailyLimit, mode, now, tenantID)
-	return err
+	if err != nil {
+		return err
+	}
+	return applyBudgetModeTx(tx, tenantID, mode, now)
+}
+
+// applyBudgetModeTx keeps a mode change from bypassing an enforced pool
+// budget: leaving pool_managed cancels any waiting resume, and a managed
+// tenant keeps its current account only inside the enforced pool and within
+// its personal account budget.
+func applyBudgetModeTx(tx *sql.Tx, tenantID, mode string, now int64) error {
+	if mode != AccessPoolManaged {
+		if err := cancelBudgetResumesTx(tx, tenantID); err != nil {
+			return err
+		}
+		return deleteBudgetWaitTx(tx, tenantID)
+	}
+	var current string
+	if err := tx.QueryRow(`SELECT current_account_id FROM tenants WHERE id=?`, tenantID).Scan(&current); err != nil || current == "" {
+		return err
+	}
+	switch err := budgetTargetCheckQ(tx, tenantID, current, now); {
+	case errors.Is(err, ErrBudgetOutsidePool), errors.Is(err, ErrAccountBudget):
+		_, err = tx.Exec(`UPDATE tenants SET current_account_id='' WHERE id=? AND current_account_id=?`, tenantID, current)
+		return err
+	case err != nil && !errors.Is(err, ErrForbidden):
+		return err
+	}
+	// Pool exhaustion or unverifiable usage keeps the binding; dispatch and
+	// the budget cleanup refuse service until the budget allows it again.
+	return nil
 }
 
 // retireDisallowedSingleGrantsTx converts open standalone grants on oldSingle
@@ -290,6 +320,48 @@ func (s *Store) ClearStaleManagedTargets(tenantID string) ([]string, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	// An enforced pool budget narrows coverage to that pool only.
+	var bound [][2]string
+	rows, err = tx.Query(`SELECT id, current_account_id FROM tenants
+		WHERE access_mode='pool_managed' AND current_account_id<>'' AND (?='' OR id=?)`, tenantID, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var id, cur string
+		if err := rows.Scan(&id, &cur); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		bound = append(bound, [2]string{id, cur})
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, b := range bound {
+		pool, err := budgetPoolQ(tx, b[0])
+		if err != nil {
+			return nil, err
+		}
+		if pool == "" {
+			continue
+		}
+		in, err := accountInPoolQ(tx, b[0], pool, b[1], now)
+		if err != nil {
+			return nil, err
+		}
+		if in {
+			continue
+		}
+		if _, err := tx.Exec(`UPDATE tenants SET current_account_id='' WHERE id=? AND current_account_id=?`, b[0], b[1]); err != nil {
+			return nil, err
+		}
+		if !seen[b[0]] {
+			seen[b[0]] = true
+			affected = append(affected, b[0])
+		}
+	}
 	return affected, tx.Commit()
 }
 
@@ -323,6 +395,9 @@ func (s *Store) BindGrantToPoolExpiry(grantID string) (Grant, error) {
 	if err != nil {
 		return g, err
 	}
+	if err := budgetCheckQ(tx, g.TenantID, g.AccountID, g.Kind, now); err != nil {
+		return g, err
+	}
 	has, effExp, err := effectivePoolExpiryTx(tx, g.TenantID, g.AccountID, now)
 	if err != nil {
 		return g, err
@@ -344,10 +419,20 @@ func (s *Store) BindGrantToPoolExpiry(grantID string) (Grant, error) {
 	return g, tx.Commit()
 }
 
-// HasValidPoolForAccount reports whether an unexpired pool of tenantID currently covers accountID.
+// HasValidPoolForAccount reports whether an unexpired pool of tenantID
+// currently covers accountID. A pool_managed tenant with an enforced pool
+// budget is covered only by that pool.
 func (s *Store) HasValidPoolForAccount(tenantID, accountID string) (bool, error) {
-	has, _, err := effectivePoolExpiryTx(s.db, tenantID, accountID, s.now().Unix())
-	return has, err
+	now := s.now().Unix()
+	has, _, err := effectivePoolExpiryTx(s.db, tenantID, accountID, now)
+	if err != nil || !has {
+		return has, err
+	}
+	pool, err := budgetPoolQ(s.db, tenantID)
+	if err != nil || pool == "" {
+		return has, err
+	}
+	return accountInPoolQ(s.db, tenantID, pool, accountID, now)
 }
 
 // SetTenantCurrentAccount atomically moves a managed tenant from expected to next.
@@ -367,6 +452,9 @@ func (s *Store) SetTenantCurrentAccount(tenantID, expected, next, actor string) 
 		if !allowed {
 			return fmt.Errorf("%w: 目标账号不在本租户的有效号池中或号池已过期", ErrForbidden)
 		}
+		if err := budgetAssignmentQ(tx, tenantID, next, now); err != nil {
+			return err
+		}
 	}
 	res, err := tx.Exec(`UPDATE tenants SET current_account_id=? WHERE id=? AND access_mode='pool_managed' AND current_account_id=?`, next, tenantID, expected)
 	if err != nil {
@@ -374,6 +462,12 @@ func (s *Store) SetTenantCurrentAccount(tenantID, expected, next, actor string) 
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
 		return fmt.Errorf("%w: 当前账号已变更，请重试", ErrConflict)
+	}
+	if next != "" {
+		// Served again: a waiting budget tenant has resumed.
+		if err := deleteBudgetWaitTx(tx, tenantID); err != nil {
+			return err
+		}
 	}
 	var label string
 	_ = tx.QueryRow(`SELECT label FROM accounts WHERE id=?`, next).Scan(&label)
@@ -386,15 +480,23 @@ func (s *Store) SetTenantCurrentAccount(tenantID, expected, next, actor string) 
 // PickManagedAccount selects the healthiest dispatchable account from the
 // tenant's pools: healthy before diagnostic states, then the fewest open
 // grants, then the most 5h quota left. Leased or busy B accounts are skipped.
+// With an enforced pool budget only that pool is used (see pickBudgetAccountQ).
 func (s *Store) PickManagedAccount(tenantID string, exclude ...string) (string, error) {
 	return pickManagedAccountQ(s.db, tenantID, s.now().Unix(), exclude...)
 }
 
-type queryExecutor interface {
-	Query(string, ...any) (*sql.Rows, error)
-}
-
-func pickManagedAccountQ(q queryExecutor, tenantID string, now int64, exclude ...string) (string, error) {
+func pickManagedAccountQ(q BudgetQuery, tenantID string, now int64, exclude ...string) (string, error) {
+	pool, err := budgetPoolQ(q, tenantID)
+	if err != nil {
+		return "", err
+	}
+	if pool != "" {
+		target, stop, err := pickBudgetAccountQ(q, tenantID, pool, now, "", exclude...)
+		if stop != nil {
+			return "", stop
+		}
+		return target, err
+	}
 	rows, err := q.Query(`SELECT DISTINCT a.id, a.dispatch_mode, a.health_status, a.quota_json,
 		(SELECT count(*) FROM grants g WHERE g.account_id=a.id AND g.status IN ('active','standby','returning')) AS cur
 		FROM accounts a
@@ -551,12 +653,15 @@ func (s *Store) ExtendShareGrant(grantID string, endsAt int64) error {
 		return err
 	}
 	defer tx.Rollback()
-	var deviceID string
-	err = tx.QueryRow(`UPDATE grants SET ends_at=? WHERE id=? AND kind='share' AND status IN ('active','standby') AND follow_pool_expiry=0 AND ends_at>? AND ends_at<? RETURNING device_id`, endsAt, grantID, now, endsAt).Scan(&deviceID)
+	var deviceID, tenant, account string
+	err = tx.QueryRow(`UPDATE grants SET ends_at=? WHERE id=? AND kind='share' AND status IN ('active','standby') AND follow_pool_expiry=0 AND ends_at>? AND ends_at<? RETURNING device_id,tenant_id,account_id`, endsAt, grantID, now, endsAt).Scan(&deviceID, &tenant, &account)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
+		return err
+	}
+	if err = budgetCheckQ(tx, tenant, account, GrantShare, now); err != nil {
 		return err
 	}
 	if err = bumpDevice(tx, deviceID); err != nil {

@@ -19,6 +19,8 @@ const (
 // successful /wham/usage probe. Nil fields mean the window was absent.
 type QuotaSample struct {
 	AccountID              string
+	PlanType               string
+	ExtraCredits           bool
 	SampledAt              int64 // unix seconds
 	PrimaryPercent         *float64
 	PrimaryWindowSeconds   *int64
@@ -120,6 +122,16 @@ func (s *Store) writeAux(quotas []QuotaSample, acts []GrantActivityRecord, stric
 			continue
 		}
 		hour := (q.SampledAt / 3600) * 3600
+		// Preserve each probe (including unusable ones). Otherwise a bad
+		// reading or intervening plan change would silently join two samples.
+		if _, err := tx.Exec(`INSERT INTO budget_probe(account_id,sampled_at,plan,extra,
+			primary_percent,primary_window_seconds,primary_reset_at,
+			secondary_percent,secondary_window_seconds,secondary_reset_at)
+			VALUES(?,?,?,?,?,?,?,?,?,?)`, q.AccountID, q.SampledAt, strings.ToLower(strings.TrimSpace(q.PlanType)), q.ExtraCredits,
+			nullF(q.PrimaryPercent), nullI(q.PrimaryWindowSeconds), nullI(q.PrimaryResetAt),
+			nullF(q.SecondaryPercent), nullI(q.SecondaryWindowSeconds), nullI(q.SecondaryResetAt)); err != nil {
+			return err
+		}
 		// Keep the latest sample of each account hour.
 		if _, err := tx.Exec(`INSERT INTO account_quota_hourly(account_id, hour_utc, sampled_at, primary_percent, primary_window_seconds,
 			primary_reset_at, secondary_percent, secondary_window_seconds, secondary_reset_at) VALUES(?,?,?,?,?,?,?,?,?)

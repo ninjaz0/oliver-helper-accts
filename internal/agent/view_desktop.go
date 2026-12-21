@@ -126,12 +126,16 @@ func (v *SnapshotView) buildDesktop(s LocalSnapshot, now time.Time) {
 		v.HeaderTitle, v.HeaderSubtitle = v.DeviceDisplayName, strings.TrimSpace(s.Config.TenantName)
 	}
 	v.Lifecycle = lifecycleView(s)
+	v.Budgets = budgetViews(s)
 	// Only an explicit account action can allocate. Opening the UI or
 	// registering the login item cannot stand in for this choice.
 	if s.Lifecycle.ProtocolVersion == 2 && s.Enrolled && s.ConnectionState == "disconnected" && v.Lifecycle.CanEnableHosting && !v.IsReturnInFlight && !v.NeedsReturnRetry && s.ActiveAccount.Source != "cloud" {
 		v.PrimaryActions = v.startActions(s.TenantAccessMode)
 	}
-	if s.Lifecycle.ProtocolVersion == 2 && s.ConnectionState == "disconnected" && s.OfflineWiped && v.Lifecycle.CanEnableHosting && s.Lifecycle.Intent != "stopped" {
+	if s.Lifecycle.WaitingForAccount && s.Enrolled && s.ConnectionState == "disconnected" {
+		v.PrimaryActions = []ActionButtonView{{ID: "stop_hosting", Label: "停止等待"}}
+		v.SwapControl = SwapControlView{State: "hidden"}
+	} else if s.Lifecycle.ProtocolVersion == 2 && s.ConnectionState == "disconnected" && s.OfflineWiped && v.Lifecycle.CanEnableHosting && s.Lifecycle.Intent != "stopped" {
 		for _, g := range s.CloudGrants {
 			if g.ID != "" && g.ID != s.Grant.GrantID && g.Status == "active" {
 				v.Notices = []DesktopNotice{{ID: "new_grant", Priority: NoticePriorityPaused, Tone: "info", Icon: "info", Text: "有新授权，点击「开启托管」即可使用。"}}
@@ -157,7 +161,7 @@ func pillTone(status string) string {
 		return "ok"
 	case "连接中", "重连中", "归还中", "清理中", "重开中", "切换中":
 		return "busy"
-	case "已暂停", "离线", "待重试", "已暂清", "待清理", "待退出", "待打开":
+	case "已暂停", "离线", "待重试", "已暂清", "待清理", "待退出", "待打开", "等待账号":
 		return "warn"
 	case "凭证过期", "已失效":
 		return "danger"
@@ -244,6 +248,8 @@ func (v *SnapshotView) desktopNotices(s LocalSnapshot, now time.Time) []DesktopN
 		switch {
 		case s.PersonalSwitch:
 			out = append(out, DesktopNotice{ID: "personal_switch", Priority: NoticePriorityPaused, Tone: "warn", Icon: "alert-triangle", Text: "检测到账号已切换，已暂停同步。"})
+		case s.Usage != nil && s.Usage.NeedsNewSession && v.HasActiveShare:
+			out = append(out, DesktopNotice{ID: "usage_identity_gap", Priority: NoticePriorityPaused, Tone: "warn", Icon: "alert-triangle", Text: "旧对话的用量无法归属。请在当前账号下新建对话。"})
 		case s.OfflineWiped:
 			out = append(out, DesktopNotice{ID: "offline_wiped", Priority: NoticePriorityPaused, Tone: "warn", Icon: "alert-triangle", Text: offlineWipedText(s)})
 		case s.ConnectionState == "disconnected" && s.Lifecycle.ProtocolVersion != 2:
@@ -265,6 +271,9 @@ func (v *SnapshotView) desktopNotices(s LocalSnapshot, now time.Time) []DesktopN
 			}
 			// A later grant refresh supersedes an earlier empty allocation.
 			if s.LastError == errNoGrant.Error() && slices.ContainsFunc(s.CloudGrants, selectableGrant) {
+				break
+			}
+			if s.LastError == errBudgetWait.Error() || s.LastError == errBudgetExhausted.Error() && slices.ContainsFunc(s.Budgets, func(b RemoteBudget) bool { return b.Status == "exhausted" }) {
 				break
 			}
 			if text := UserErrorText(s.LastError); text != "" {

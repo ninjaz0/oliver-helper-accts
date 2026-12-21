@@ -33,7 +33,10 @@ type RemoteDeviceProfile struct {
 
 // RemoteDeviceState is the subset of GET /agent/v1/state the local UI needs.
 type RemoteDeviceState struct {
-	Grants []store.DeviceGrantView `json:"grants"`
+	Grants         []store.DeviceGrantView `json:"grants"`
+	Budgets        []RemoteBudget          `json:"budgets"`
+	BudgetResumeID string                  `json:"budgetResumeId"`
+	BudgetCleanup  []budgetCleanup         `json:"budgetCleanup"`
 	RemoteDeviceProfile
 	RemoteSwapState
 }
@@ -85,7 +88,7 @@ func fetchRemoteDeviceState(ctx context.Context, serverURL string, hc *http.Clie
 
 // SwapResult is the response of POST /agent/v1/swap-request.
 type SwapResult struct {
-	Status          string `json:"status"` // auto_approved | pending
+	Status          string `json:"status"` // auto_approved | pending | waiting
 	AutoSwapped     bool   `json:"autoSwapped"`
 	Duplicate       bool   `json:"duplicate"`
 	NewAccountLabel string `json:"newAccountLabel,omitempty"`
@@ -167,6 +170,8 @@ func (c *Core) handleRequestSwap(ctx context.Context, raw json.RawMessage) (any,
 	_, _ = c.refreshCloudGrants(ctx)
 	msg := "已提交换号申请，等待管理员审批"
 	switch {
+	case res.Status == "waiting":
+		msg = "号池内暂无可用账号，正在等待补号或额度恢复"
 	case res.AutoSwapped:
 		msg = "已自动换号"
 		if res.NewAccountLabel != "" {

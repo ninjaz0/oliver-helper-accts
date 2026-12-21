@@ -197,6 +197,15 @@ func (c *Coordinator) dispatchLocked(ctx context.Context, tenantID, deviceID str
 	if target == "" || target == d.Excluded {
 		return false, nil
 	}
+	// Enforced personal budgets gate every delivery, renewal, rotation and
+	// standby promotion. A used-up single account is replaced by the budget
+	// pass; a used-up pool budget or unverifiable usage stops here.
+	if err := c.store.BudgetTargetAllowed(tenantID, target); err != nil {
+		if errors.Is(err, store.ErrForbidden) {
+			return false, nil
+		}
+		return false, err
+	}
 	acc, err := c.store.GetAccount(target)
 	if err != nil {
 		return false, err
@@ -329,9 +338,13 @@ func (c *Coordinator) RenewAutoGrants(ctx context.Context) {
 	}
 }
 
+// BudgetSwapWaiting is the SwapOutcome status of an enforced budget tenant
+// waiting for an account of its pool.
+const BudgetSwapWaiting = "waiting"
+
 // SwapOutcome is returned to the portal and the desktop client.
 type SwapOutcome struct {
-	Status          string       `json:"status"` // auto_approved | pending
+	Status          string       `json:"status"` // auto_approved | pending | waiting
 	AutoSwapped     bool         `json:"autoSwapped"`
 	Duplicate       bool         `json:"duplicate"`
 	RequestID       string       `json:"requestId"`
@@ -364,7 +377,17 @@ func (c *Coordinator) RequestSwap(ctx context.Context, tenantID, deviceID, sourc
 		return SwapOutcome{Status: store.SwapPending, Duplicate: true, RequestID: p.ID, Message: "换号申请审批中"}, nil
 	}
 	current := t.CurrentAccountID
+	if current != "" {
+		if err := c.store.CheckBudget(tenantID, current, store.GrantShare); err != nil && !errors.Is(err, store.ErrAccountBudget) {
+			return SwapOutcome{}, err
+		}
+	}
 	if current == "" {
+		if waiting, err := c.store.BudgetWaiting(tenantID); err != nil {
+			return SwapOutcome{}, err
+		} else if waiting {
+			return SwapOutcome{Status: BudgetSwapWaiting, Message: "号池内暂无可用账号，正在等待"}, nil
+		}
 		if deviceID != "" {
 			unlock := c.lockTenant(tenantID)
 			_, _ = c.ensureDeviceLocked(ctx, tenantID, deviceID)
@@ -416,12 +439,36 @@ func (c *Coordinator) RequestSwap(ctx context.Context, tenantID, deviceID, sourc
 		return SwapOutcome{}, fmt.Errorf("%w: 当前账号所属号池已过期或无可用权限，请刷新后重试", store.ErrConflict)
 	}
 
+	// Enforced pool budget: a confirmed ban, a real window exhaustion or a
+	// used-up account budget moves within the pool without consuming the
+	// automatic allowance; a used-up pool budget refuses any swap.
+	pool, err := c.store.BudgetSwapPool(tenantID)
+	if err != nil {
+		return SwapOutcome{}, err
+	} else if pool != "" {
+		if err := c.store.BudgetTargetAllowed(tenantID, current); err != nil && !errors.Is(err, store.ErrAccountBudget) {
+			return SwapOutcome{}, err
+		}
+		res, err := c.budgetSwapLocked(ctx, tenantID, current)
+		switch {
+		case err != nil:
+			return SwapOutcome{}, err
+		case res.Swapped:
+			return SwapOutcome{Status: store.SwapAutoApproved, AutoSwapped: true, RequestID: res.RequestID,
+				NewAccountID: res.NewAccountID, Message: "已在号池内自动换号", Probe: &probe}, nil
+		case res.Waiting:
+			return SwapOutcome{Status: BudgetSwapWaiting, Message: "号池内暂无可用账号，正在等待", Probe: &probe}, nil
+		case res.Stopped:
+			return SwapOutcome{}, store.ErrPoolBudget
+		}
+	}
+
 	req := store.SwapRequest{
 		TenantID: tenantID, DeviceID: deviceID, OldAccountID: current, Reason: reason, TriggerSource: source,
 		ProbeLevel: probe.Level, ProbeHealthStatus: probe.Status, ProbeHealthCode: probe.Code, ProbeDetail: probe.Detail(),
 	}
 	out := SwapOutcome{Probe: &probe}
-	if t.SwapPolicy == store.SwapPolicyAuto && t.TriggerAllowed(probe.Status) {
+	if !budgetLegacySkip(pool, probe.Status) && t.SwapPolicy == store.SwapPolicyAuto && t.TriggerAllowed(probe.Status) {
 		req.ReviewedBy = autoActor
 		saved, label, err := c.store.CommitAutoSwapTx(req, current, "", t.SwapDailyLimit)
 		if err == nil {
@@ -513,7 +560,9 @@ func (c *Coordinator) notifyTenantDevices(tenantID string) {
 
 // RunSilentSwapPass replaces the current account of every pool_managed tenant
 // with silent auto swap whose account a background check found unusable.
+// Enforced pool budget tenants are handled first by RunBudgetSwapPass.
 func (c *Coordinator) RunSilentSwapPass(ctx context.Context) {
+	c.RunBudgetSwapPass(ctx)
 	defer c.lockKey("silent-swap")()
 	tenants, states, err := c.store.ListSilentSwapTenants()
 	if err != nil {
@@ -562,6 +611,9 @@ func (c *Coordinator) silentSwapTenant(ctx context.Context, tenantID, old string
 		state = store.HealthAuthInvalid
 	}
 	if !t.TriggerAllowed(state) {
+		return
+	}
+	if pool, err := c.store.BudgetSwapPool(tenantID); err != nil || budgetLegacySkip(pool, state) {
 		return
 	}
 	req := store.SwapRequest{

@@ -50,10 +50,11 @@ type Config struct {
 
 // Store is the server-side usage ledger.
 type Store struct {
-	db             *sql.DB
-	installationID string
-	platformTZ     string
-	platformLoc    *time.Location
+	db               *sql.DB
+	installationID   string
+	budgetGeneration string
+	platformTZ       string
+	platformLoc      *time.Location
 
 	mu         sync.RWMutex
 	keyVersion int
@@ -200,7 +201,8 @@ func (s *Store) verifyKey(keyCheck KeyCheckFunc) error {
 		// re-accept already counted events.
 		var hasData int
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM usage_event) OR EXISTS(SELECT 1 FROM usage_hourly)
-			OR EXISTS(SELECT 1 FROM usage_day_archive)`).Scan(&hasData); err != nil {
+			OR EXISTS(SELECT 1 FROM usage_day_archive) OR EXISTS(SELECT 1 FROM budget_rollup)
+			OR EXISTS(SELECT 1 FROM budget_revision)`).Scan(&hasData); err != nil {
 			return fmt.Errorf("usagestore: inspect ledger: %w", err)
 		}
 		if hasData != 0 {
@@ -265,6 +267,14 @@ func (s *Store) verifyKey(keyCheck KeyCheckFunc) error {
 			}
 		}
 	}
+	// A fresh usage.db (including one initialized under the same installation
+	// ID) must never look like a valid all-zero snapshot from the original DB.
+	if _, err := tx.Exec("INSERT OR IGNORE INTO meta(k,v) VALUES('budget_generation', randomblob(16))"); err != nil {
+		return err
+	}
+	if err := tx.QueryRow("SELECT lower(hex(v)) FROM meta WHERE k = 'budget_generation' AND length(v)=16").Scan(&s.budgetGeneration); err != nil {
+		return fmt.Errorf("usagestore: budget generation: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -292,6 +302,9 @@ func (s *Store) Ping() error { return s.db.Ping() }
 
 // InstallationID returns the installation id the store was opened with.
 func (s *Store) InstallationID() string { return s.installationID }
+
+// BudgetGeneration identifies this instance of the usage ledger.
+func (s *Store) BudgetGeneration() string { return s.budgetGeneration }
 
 // KeyVersion returns the current dedup key version.
 func (s *Store) KeyVersion() int {
@@ -392,6 +405,24 @@ func (s *Store) runMaintenance(ctx context.Context) {
 		for i := 0; i < 200 && !stopped(); i++ {
 			if n, err := s.PruneOldEvents(maintenanceBatch); err != nil || n < maintenanceBatch {
 				return
+			}
+		}
+	})
+	safe(func() {
+		cutoff := s.Now().UnixMilli() - retentionMs
+		for _, q := range []string{
+			"DELETE FROM budget_probe_floor WHERE rowid IN (SELECT rowid FROM budget_probe_floor WHERE through_ms < ? LIMIT ?)",
+			"DELETE FROM budget_probe WHERE rowid IN (SELECT rowid FROM budget_probe WHERE sampled_at < ?/1000 LIMIT ?)",
+			"DELETE FROM budget_coverage WHERE rowid IN (SELECT rowid FROM budget_coverage WHERE at_ms < ? LIMIT ?)",
+		} {
+			for i := 0; i < 200 && !stopped(); i++ {
+				res, err := s.db.Exec(q, cutoff, maintenanceBatch)
+				if err != nil {
+					return
+				}
+				if n, err := res.RowsAffected(); err != nil || n < maintenanceBatch {
+					break
+				}
 			}
 		}
 	})

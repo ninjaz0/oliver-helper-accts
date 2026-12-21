@@ -466,12 +466,12 @@ func parseTime(s string) int64 {
 }
 
 type eventFields struct {
-	Timestamp   string         `json:"timestamp"`
-	ThreadID    string         `json:"thread_id"`
-	ResponseID  string         `json:"response_id"`
-	Model       *string        `json:"model"`
-	ServiceTier *string        `json:"service_tier"`
-	Usage       RawTokenCounts `json:"usage"`
+	Timestamp   string          `json:"timestamp"`
+	ThreadID    string          `json:"thread_id"`
+	ResponseID  string          `json:"response_id"`
+	Model       *string         `json:"model"`
+	ServiceTier json.RawMessage `json:"service_tier"`
+	Usage       RawTokenCounts  `json:"usage"`
 	Info        *struct {
 		Total RawTokenCounts  `json:"total_token_usage"`
 		Last  *RawTokenCounts `json:"last_token_usage"`
@@ -480,8 +480,26 @@ type eventFields struct {
 
 type eventBody struct {
 	eventFields
-	Type   string       `json:"type"`
-	Record *eventFields `json:"record"`
+	Type           string       `json:"type"`
+	Record         *eventFields `json:"record"`
+	ThreadSettings *struct {
+		ThreadID    string          `json:"thread_id"`
+		Model       *string         `json:"model"`
+		ServiceTier json.RawMessage `json:"service_tier"`
+	} `json:"thread_settings"`
+}
+
+// Missing fields inherit the thread setting. An explicit reset or an
+// unsupported value must never leave a previous priority tier in force.
+func eventTier(raw json.RawMessage, inherited string) string {
+	if raw == nil {
+		return inherited
+	}
+	var tier string
+	if json.Unmarshal(raw, &tier) != nil {
+		return ""
+	}
+	return NormalizeServiceTier(tier)
 }
 
 func (s *CodexParserState) parseEvent(kind string, data []byte, nowMs int64, result *ParseResult) {
@@ -524,10 +542,28 @@ func (s *CodexParserState) parseEvent(kind string, data []byte, nowMs int64, res
 	if e.Model != nil {
 		model = NormalizeModel(*e.Model)
 	}
-	if e.ServiceTier != nil {
-		tier = NormalizeServiceTier(*e.ServiceTier)
-	}
+	tier = eventTier(e.ServiceTier, tier)
 	if kind == "turn_context" || kind == "thread_settings_applied" {
+		// Forked histories can contain parent settings. Never carry those
+		// onto the next response, even when the response itself is local.
+		id := e.ThreadID
+		if nested := body.ThreadSettings; nested != nil {
+			if nested.ThreadID != "" {
+				if id != "" && id != nested.ThreadID {
+					return
+				}
+				id = nested.ThreadID
+			}
+			if nested.Model != nil {
+				model = NormalizeModel(*nested.Model)
+			}
+			tier = eventTier(nested.ServiceTier, tier)
+		}
+		// turn_context is emitted per turn, normally without a thread ID.
+		// Do not discard its model in a rollout with an underscore in its ID.
+		if (kind == "thread_settings_applied" && s.Meta.IsDerived && id == "") || (id != "" && s.Meta.ThreadID != "" && id != s.Meta.ThreadID) {
+			return
+		}
 		s.CurrentModel, s.CurrentTier = model, tier
 		return
 	}

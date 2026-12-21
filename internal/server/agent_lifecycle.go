@@ -47,11 +47,12 @@ func (s *Server) registerStream(dev store.Device, protocol int, send chan hub.Se
 }
 
 type agentStream struct {
-	id          uint64
-	protocol    int
-	pending     store.Verdict
-	interactive bool
-	allocated   bool
+	id             uint64
+	protocol       int
+	pending        store.Verdict
+	interactive    bool
+	allocated      bool
+	budgetResumeID string
 }
 
 func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *agentStream, msg hub.AgentMessage) (*hub.ServerMessage, bool) {
@@ -114,6 +115,13 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 	kind := "verify_result"
 	switch msg.Type {
 	case "verify":
+		if msg.BudgetResumeID != "" && (msg.Intent != "interactive" || !msg.BudgetCapable || !s.store.CanResumeBudget(dev.TenantID, dev.ID, msg.BudgetResumeID)) {
+			return fail()
+		}
+		stream.budgetResumeID = msg.BudgetResumeID
+		if err := s.store.BudgetCapability(dev.ID, msg.BudgetCapable); err != nil {
+			return fail()
+		}
 		if msg.Intent == "replace" {
 			if !s.hub.TakeChange(dev.ID, dev.TenantID, stream.id, msg) {
 				return fail()
@@ -129,6 +137,9 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 		stream.pending = store.Verdict{}
 		stream.interactive = false
 	case "allocate":
+		if stream.budgetResumeID != msg.BudgetResumeID || msg.BudgetResumeID != "" && !s.store.CanResumeBudget(dev.TenantID, dev.ID, msg.BudgetResumeID) {
+			return fail()
+		}
 		if !stream.interactive || stream.allocated || session.Activated {
 			return fail()
 		}
@@ -165,6 +176,9 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 		s.hub.Deactivate(dev.ID, stream.id)
 		return fail()
 	}
+	if stream.budgetResumeID != "" && v.Decision == "active" && (v.Mode != store.GrantShare || !s.store.CanResumeBudget(dev.TenantID, dev.ID, stream.budgetResumeID)) {
+		return fail()
+	}
 	reply := hub.ServerMessage{Type: kind, ReqID: msg.ReqID, Decision: v.Decision, DeviceID: dev.ID, TenantID: dev.TenantID, GrantID: v.GrantID, AccountID: v.AccountID, Mode: v.Mode, DeviceSeq: v.Seq, Generation: v.Generation, ServerTime: store.FormatTime(v.ServerTime), EndsAt: store.FormatTime(v.EndsAt)}
 	switch kind {
 	case "verify_result":
@@ -186,6 +200,7 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 		if !s.hub.Activate(dev.ID, stream.id, reply) {
 			return nil, false
 		}
+		stream.budgetResumeID = ""
 		s.coord.PushCurrentStateToDevice(dev.ID)
 		return nil, true
 	case "heartbeat_ack":

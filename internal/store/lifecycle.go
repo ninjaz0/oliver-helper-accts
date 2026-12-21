@@ -73,6 +73,9 @@ func (s *Store) UseProtocolV2(id string) error {
 }
 
 func stopTx(tx *sql.Tx, id string) error {
+	if _, err := tx.Exec("DELETE FROM budget_resumes WHERE device_id=?", id); err != nil {
+		return err
+	}
 	_, err := tx.Exec(`UPDATE devices SET dispatch_enabled=0,device_seq=device_seq+1,grant_seq=grant_seq+1 WHERE id=? AND status='active' AND dispatch_enabled=1`, id)
 	return err
 }
@@ -218,6 +221,14 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 	case status == GrantStatusActive && d.Enabled && v.AccountID != d.Excluded:
 		v.Decision = "active"
 	}
+	if v.Decision == "active" && v.Mode == GrantShare {
+		applies, until, check := grantBudgetGate(tx, v.GrantID, id, now, c.Type == "heartbeat")
+		if check != nil {
+			v.Decision = "none"
+		} else if applies {
+			v.EndsAt = earlier(v.EndsAt, until)
+		}
+	}
 	matched := (c.AccountID == "" || c.AccountID == v.AccountID) && (c.Mode == "" || c.Mode == v.Mode)
 	touch := false
 	switch c.Type {
@@ -287,7 +298,23 @@ func (s *Store) CheckDelivery(id, gid string, seq, gen int64, stateOnly, legacy 
 	if err != nil {
 		return 0, 0, err
 	}
+	applies, until, check := grantBudgetGate(tx, gid, id, now, false)
+	if check != nil {
+		return 0, 0, s.rejectContact(tx, check)
+	}
+	if applies {
+		ends = earlier(ends, until)
+		if _, err = tx.Exec(`UPDATE budget_devices SET first_at=? WHERE device_id=? AND first_at=0`, now, id); err != nil {
+			return 0, 0, err
+		}
+	}
+	if err = openCoverage(tx, gid, s.Now().UnixMilli()); err != nil {
+		return 0, 0, err
+	}
 	if !stateOnly && firstPush == 0 {
+		if _, err = tx.Exec("DELETE FROM budget_resumes WHERE device_id=?", id); err != nil {
+			return 0, 0, err
+		}
 		if err = requireOne(tx.Exec(`UPDATE grants SET last_push_at=? WHERE id=?`, now, gid)); err != nil {
 			return 0, 0, err
 		}

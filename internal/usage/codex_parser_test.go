@@ -318,3 +318,46 @@ func TestSessionMetaPrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestThreadSettingsAndTierReset(t *testing.T) {
+	var s CodexParserState
+	settings := func(extra string) string {
+		return envelope("event_msg", `{"type":"thread_settings_applied","thread_settings":{`+extra+`}}`)
+	}
+	parse(t, &s, metadata("")+envelope("turn_context", `{"model":"a","service_tier":"default"}`)+
+		settings(`"model":"b","service_tier":"PRIORITY"`))
+	// The next scan may resume in a different process.
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resumed CodexParserState
+	if err := json.Unmarshal(b, &resumed); err != nil {
+		t.Fatal(err)
+	}
+	for i, tc := range []struct{ input, model, tier string }{
+		{"", "b", "priority"},
+		{settings(`"model":"c"`), "c", "priority"},
+		{settings(`"thread_id":"foreign","service_tier":"flex","model":"wrong"`), "c", "priority"},
+		{envelope("turn_context", `{"thread_id":"other","service_tier":"default"}`), "c", "priority"},
+		{settings(`"service_tier":null`), "c", ""},
+		{settings(`"service_tier":"fast"`), "c", "fast"},
+		{settings(`"service_tier":{"unsupported":true}`), "c", ""},
+		{settings(`"service_tier":"other-plan"`), "c", "other-plan"},
+	} {
+		ev := parse(t, &resumed, tc.input+record(fmt.Sprint(i), 1))
+		if len(ev) != 1 || ev[0].Model != tc.model || ev[0].ServiceTier != tc.tier || ev[0].Tokens.ObservedTotal() != 15 {
+			t.Errorf("case %d: %+v", i, ev)
+		}
+	}
+}
+
+func TestForkedSettingsDoNotInheritParentTier(t *testing.T) {
+	var s CodexParserState
+	events := parse(t, &s, metadata(`,"forked_from_id":"parent"`)+
+		envelope("thread_settings_applied", `{"thread_settings":{"service_tier":"priority"}}`)+record("a", 1)+
+		envelope("thread_settings_applied", `{"thread_id":"t","thread_settings":{"service_tier":"default"}}`)+record("b", 1))
+	if len(events) != 2 || events[0].ServiceTier != "" || events[1].ServiceTier != "default" {
+		t.Fatal(events)
+	}
+}

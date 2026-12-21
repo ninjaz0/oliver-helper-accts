@@ -75,7 +75,13 @@ type notifyRules struct {
 	lastCertDays        int
 	certDaysSet         bool
 	lastGrantExpiryID   string
+	budgetWarnings      map[string]budgetWarning
 	lastDesktopFailedAt time.Time
+}
+
+type budgetWarning struct {
+	resetAt   int64
+	threshold int
 }
 
 func (r *notifyRules) snapshot(s agent.LocalSnapshot, now time.Time) []notification {
@@ -93,6 +99,28 @@ func (r *notifyRules) snapshot(s agent.LocalSnapshot, now time.Time) []notificat
 		return []notification{{ID: "revoked", Title: "登录已失效", Body: "已清除托管登录并恢复原登录。"}}
 	}
 	var out []notification
+	for _, b := range s.Budgets {
+		if b.ID == "" || b.State != "enforce" || b.Status != "ok" && b.Status != "waiting" && b.Status != "exhausted" ||
+			b.Warning != 80 && b.Warning != 95 && b.Warning != 100 || b.ResetAt > 0 && b.ResetAt <= now.Unix() {
+			continue
+		}
+		if r.budgetWarnings == nil {
+			r.budgetWarnings = make(map[string]budgetWarning)
+		}
+		if seen := r.budgetWarnings[b.ID]; seen.resetAt == b.ResetAt && seen.threshold >= b.Warning {
+			continue
+		}
+		r.budgetWarnings[b.ID] = budgetWarning{b.ResetAt, b.Warning}
+		// Keep account labels and exact usage out of lock-screen notifications.
+		n := notification{ID: fmt.Sprintf("budget-%s-%d-%d", b.ID, b.ResetAt, b.Warning), Title: "个人额度提醒", Body: fmt.Sprintf("本期个人额度已使用至少 %d%%。", b.Warning)}
+		if b.Warning == 100 {
+			n.Body = "本期个人额度已用尽，请打开 Oliver ACCTS 查看详情。"
+			if b.Limit == 0 {
+				n.Body = "个人额度已暂停，请打开 Oliver ACCTS 查看详情。"
+			}
+		}
+		out = append(out, n)
+	}
 	id := s.Identity
 	if s.AuthMode == "mtls" && id.Exists && !id.Expired && id.NotAfter != "" &&
 		id.DaysRemaining >= 0 && id.DaysRemaining <= 14 &&

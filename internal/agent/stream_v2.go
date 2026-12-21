@@ -140,6 +140,8 @@ type v2Stream struct {
 	target     TargetGrant
 	verified   hub.ServerMessage
 	change     *hub.ServerMessage
+	waitID     string
+	resumeID   string
 	firstLease *leaseDelivery
 	readFrame  func(context.Context) (hub.ServerMessage, error)
 }
@@ -211,6 +213,12 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			if pending := c.desk.firstLease; pending != nil && pending.epoch == epoch && t.Mode == "lease" && t.GrantID == pending.grant {
 				s.firstLease = pending
 			}
+		} else if w := c.life.BudgetWait; w != nil {
+			if selected != "" || !w.matches(s.cfg, epoch) {
+				c.lifeMu.Unlock()
+				return errVerdict
+			}
+			s.resumeID = w.BudgetID
 		}
 		streamCtx, cancel := context.WithCancel(ctx)
 		c.cancelStream = cancel
@@ -242,7 +250,8 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		terminal := errors.Is(err, errVerdict) || errors.Is(err, errReturning) || errors.Is(err, errNoGrant)
+		budgetStop := errors.Is(err, errBudgetWait) || errors.Is(err, errBudgetExhausted) || errors.Is(err, errBudgetUnavailable)
+		terminal := budgetStop || errors.Is(err, errVerdict) || errors.Is(err, errReturning) || errors.Is(err, errNoGrant)
 		var status int
 		if res != nil {
 			status = res.StatusCode
@@ -268,6 +277,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 				c.mu.Lock()
 				c.supersedeGrantReadsLocked()
 				c.cloudGrants = nil
+				c.budgets, c.budgetCleanup = nil, nil
 				c.mu.Unlock()
 			}
 		}
@@ -289,11 +299,16 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			}
 		}
 		if terminal || len(c.life.Conflicts) != 0 {
+			if errors.Is(err, errBudgetWait) {
+				c.beginBudgetWait(s)
+			} else if !errors.Is(err, errNoGrant) {
+				c.life.BudgetWait = nil
+			}
 			if errors.Is(err, errReturning) {
 				c.queueReturn(d.CurrentState(), "user_return")
 				c.life.TargetGrant = nil
 			}
-			if errors.Is(err, errVerdict) && len(c.life.Conflicts) == 0 || cert {
+			if errors.Is(err, errVerdict) && len(c.life.Conflicts) == 0 || cert || budgetStop {
 				c.life.TargetGrant = nil
 			}
 			if e := c.cleanup(d); e != nil {
@@ -332,9 +347,16 @@ func (s *v2Stream) exchange(ctx context.Context, out hub.AgentMessage, kind stri
 	sent := s.core.clock()
 	ctx, cancel := context.WithTimeout(ctx, s.d.heartbeatTimeout())
 	defer cancel()
+	if out.Type == "verify" || out.Type == "allocate" {
+		out.BudgetCapable = s.core.usage != nil
+		out.BudgetResumeID = s.resumeID
+	}
 	var frame any = out
 	if out.Type == "verify" {
-		frame = map[string]any{"type": out.Type, "reqId": out.ReqID, "grantId": out.GrantID, "mode": out.Mode, "intent": out.Intent, "generation": out.Generation, "deviceSeq": out.DeviceSeq, "acceptChanges": true}
+		frame = map[string]any{"type": out.Type, "reqId": out.ReqID, "grantId": out.GrantID, "mode": out.Mode, "intent": out.Intent, "generation": out.Generation, "deviceSeq": out.DeviceSeq, "acceptChanges": true, "budgetCapable": out.BudgetCapable}
+		if out.BudgetResumeID != "" {
+			frame.(map[string]any)["budgetResumeId"] = out.BudgetResumeID
+		}
 		if out.Intent == "replace" {
 			frame.(map[string]any)["previousGrantId"] = out.PreviousGrantID
 			frame.(map[string]any)["accountId"] = out.AccountID
@@ -405,6 +427,9 @@ func (s *v2Stream) handshake(ctx context.Context, selected string) error {
 	if s.change != nil && !sameGrant(*s.change, v) {
 		return errVerdict
 	}
+	if s.resumeID != "" && v.Decision != "none" && v.Mode != "share" {
+		return errVerdict
+	}
 	if v.Decision == "returning" && v.GrantID == st.GrantID {
 		return errReturning
 	}
@@ -421,6 +446,9 @@ func (s *v2Stream) handshake(ctx context.Context, selected string) error {
 			c.triggerGrantsRefresh()
 			return errNoGrant
 		}
+	}
+	if s.resumeID != "" && v.Mode != "share" {
+		return errVerdict
 	}
 	if v.Decision != "active" || v.Generation <= 0 || v.GrantID == "" || v.AccountID == "" || v.Mode != "lease" && v.Mode != "share" || q.GrantID != "" && q.GrantID != v.GrantID || q.Mode != "" && q.Mode != v.Mode || st.Mode == "lease" && st.GrantID != "" && st.GrantID != v.GrantID || st.GrantID == v.GrantID && st.AccountID != v.AccountID {
 		return errVerdict
@@ -511,6 +539,7 @@ func (s *v2Stream) handshake(ctx context.Context, selected string) error {
 	}
 	c.freezeUsage()
 	s.verified = ack
+	s.resumeID = ""
 	c.confirm = a
 	c.upgradeRequired = false
 	c.life.TargetGrant = &TargetGrant{s.cfg.ServerURL, ack.TenantID, ack.DeviceID, ack.GrantID, ack.Mode}
@@ -789,6 +818,17 @@ func (s *v2Stream) active(ctx context.Context) error {
 			case "wipe":
 				if m.GrantID == v.GrantID && (m.DeviceSeq == 0 || m.DeviceSeq >= v.DeviceSeq) {
 					c.retireCloudGrant(ctx, d, v.GrantID)
+					if v.Mode == "share" && m.DeviceSeq > 0 {
+						switch m.Reason {
+						case "budget_wait":
+							s.waitID = m.ReqID
+							return errBudgetWait
+						case "budget_exhausted":
+							return errBudgetExhausted
+						case "budget_unavailable":
+							return errBudgetUnavailable
+						}
+					}
 					return errVerdict
 				}
 			case "revoked":

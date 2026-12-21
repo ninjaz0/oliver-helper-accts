@@ -112,6 +112,7 @@ type ActiveAccountRef struct {
 // Never contains access_token, refresh_token, id_token, token hashes, device tokens, or private keys.
 type LocalSnapshot struct {
 	Usage            *agentusage.StatusSnapshot `json:"usage,omitempty"`
+	Budgets          []RemoteBudget             `json:"budgets,omitempty"`
 	Lifecycle        LifecycleSnapshot          `json:"lifecycle"`
 	SchemaVersion    int                        `json:"schemaVersion"`
 	Enrolled         bool                       `json:"enrolled"`
@@ -404,13 +405,11 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 			c.refreshIdlePresence()
 			// A connected stream need not send a second change notification
 			// if fetching the replacement list failed the first time.
-			if retry {
-				c.mu.Lock()
-				if c.connectionState == "online" {
-					c.triggerGrantsRefresh()
-				}
-				c.mu.Unlock()
+			c.mu.Lock()
+			if c.connectionState == "online" && (retry || len(c.budgets) != 0 || len(c.budgetCleanup) != 0) {
+				c.triggerGrantsRefresh()
 			}
+			c.mu.Unlock()
 		case epoch := <-c.returnRequests:
 			// The stream cannot join itself. Retry on the serialized command
 			// path after the restricted connection has been retired.
@@ -425,6 +424,10 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 		case <-c.grantsRefreshCh:
 			changed, err := c.refreshCloudGrants(ctx)
 			retry = err != nil
+			if !retry {
+				c.resumeBudget(ctx)
+				c.acknowledgeBudgetCleanup(ctx)
+			}
 			if changed {
 				c.emit("snapshot", c.Snapshot())
 			}
@@ -435,6 +438,9 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 func (c *Core) supersedeGrantReadsLocked() {
 	c.stateRefreshSeq++
 	c.appliedStateRefreshSeq = c.stateRefreshSeq
+	// A pre-wipe state read cannot confirm availability or cancel a new
+	// wait. Require a subsequent accepted response for either decision.
+	c.budgetStateFresh = false
 }
 
 // A matched stream event can retire a row before the next GET completes.
@@ -522,9 +528,10 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 		c.supersedeGrantReadsLocked()
 		// A failed list request is not a return receipt or proof that the
 		// local login was restored. Only stream cleanup can mark revoked.
-		changed := len(c.cloudGrants) > 0 || c.swapState != (RemoteSwapState{})
+		changed := len(c.cloudGrants) > 0 || len(c.budgets) > 0 || c.swapState != (RemoteSwapState{})
 		c.cloudGrants = []store.DeviceGrantView{}
 		c.swapState = RemoteSwapState{}
+		c.budgets, c.budgetCleanup = nil, nil
 		switch c.connectionState {
 		case "disconnected", "unenrolled", "":
 			c.connectionState = "login_required"
@@ -546,6 +553,14 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 	}
 	c.appliedStateRefreshSeq = reqSeq
 	grantsChanged := !slices.Equal(c.cloudGrants, remote.Grants)
+	budgetsChanged := !slices.Equal(c.budgets, remote.Budgets)
+	c.budgets, c.budgetCleanup = remote.Budgets, remote.BudgetCleanup
+	c.budgetResumeID = remote.BudgetResumeID
+	c.budgetStateFresh = true
+	if c.lastError == errBudgetExhausted.Error() && !slices.ContainsFunc(c.budgets, func(b RemoteBudget) bool { return b.Status == "exhausted" }) {
+		c.lastError = ""
+		budgetsChanged = true
+	}
 	if c.connectionState == "login_required" {
 		c.connectionState = "disconnected"
 		grantsChanged = true
@@ -559,7 +574,7 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 			log.Printf("保存本地配置失败: %s", oauth.SanitizeError(err))
 		}
 	}
-	return grantsChanged || swapChanged || profileChanged, nil
+	return grantsChanged || swapChanged || profileChanged || budgetsChanged, nil
 }
 
 func (c *Core) handleDaemonEvent(gen uint64, ev DaemonEvent) {
@@ -597,6 +612,7 @@ func (c *Core) handleDaemonEvent(gen uint64, ev DaemonEvent) {
 		c.connectionState = "revoked"
 		c.cloudGrants = []store.DeviceGrantView{}
 		c.swapState = RemoteSwapState{}
+		c.budgets, c.budgetCleanup = nil, nil
 		c.lastError = ev.Detail
 		c.appendLogLocked("revoked", ev.Detail)
 	case "personal_switch":
@@ -922,6 +938,7 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 	// A slow inventory probe must not republish a grant retired meanwhile.
 	c.mu.Lock()
 	cloudGrants := append([]store.DeviceGrantView{}, c.cloudGrants...)
+	budgets := slices.Clone(c.budgets)
 	c.mu.Unlock()
 	snap := LocalSnapshot{
 		Lifecycle:        lifecycle,
@@ -934,6 +951,7 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 		Identity:         InspectIdentity(c.identityPath),
 		Grant:            toGrantSnapshot(st),
 		CloudGrants:      cloudGrants,
+		Budgets:          budgets,
 		PersonalAccounts: personalSlots,
 		ActiveAccount:    activeRef,
 		HasPendingUpload: hasPending,
@@ -1141,6 +1159,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		}
 		c.cloudGrants = []store.DeviceGrantView{}
 		c.swapState = RemoteSwapState{}
+		c.budgets, c.budgetCleanup = nil, nil
 		c.connectionState = "disconnected"
 		c.lastError = ""
 		_ = c.saveConfigLocked()
@@ -1252,6 +1271,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		}
 		c.cloudGrants = []store.DeviceGrantView{}
 		c.swapState = RemoteSwapState{}
+		c.budgets, c.budgetCleanup = nil, nil
 		c.connectionState = "disconnected"
 		c.lastError = ""
 		_ = c.saveConfigLocked()
@@ -1755,6 +1775,7 @@ func (c *Core) handleLogoutOrResetLocked(ctx context.Context, isLogout bool) (an
 	c.cfg.Username = ""
 	c.cloudGrants = []store.DeviceGrantView{}
 	c.swapState = RemoteSwapState{}
+	c.budgets, c.budgetCleanup = nil, nil
 	c.connectionState = "unenrolled"
 	c.lastError = ""
 	if err := c.saveConfigLocked(); err != nil {

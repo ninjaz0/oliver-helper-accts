@@ -53,6 +53,7 @@ func (e WireUsageEvent) Validate() error {
 type UsageBatchResponse struct {
 	Accepted   []string        `json:"accepted"`
 	Duplicate  []string        `json:"duplicate"`
+	Deferred   []string        `json:"deferred,omitempty"` // retry with the original EID
 	Rejected   []RejectedEvent `json:"rejected"`
 	StaleKey   bool            `json:"staleKey"`
 	KeyVersion int             `json:"keyVersion"`

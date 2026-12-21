@@ -69,6 +69,11 @@ type Server struct {
 	vault               *vault.Vault
 	usageOn             bool
 	usageLimits         *usageLimiter
+	budgetMu            sync.Mutex
+	budgetWake          chan struct{}
+	radarClient         *http.Client
+	radarMu             sync.Mutex
+	radarAttempt        time.Time
 }
 
 func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub.Hub, cfg Config) *Server {
@@ -98,6 +103,8 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		vault:          cfg.Vault,
 		usageOn:        cfg.UsageEnabled == nil || *cfg.UsageEnabled,
 		usageLimits:    newUsageLimiter(),
+		budgetWake:     make(chan struct{}, 1),
+		radarClient:    &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
 }
 
@@ -220,6 +227,11 @@ func (s *Server) Handler() http.Handler {
 
 	// Observed token usage (independent of /api/state polling).
 	s.registerUsageRoutes(mux)
+	mux.HandleFunc("GET /api/budgets", s.requireAuth(false, s.handleBudgets))
+	mux.HandleFunc("POST /api/admin/budgets", s.requireAuth(true, s.handleBudgetChange))
+	mux.HandleFunc("POST /api/admin/budgets/refresh-radar", s.requireAuth(true, s.handleRadarRefresh))
+	mux.HandleFunc("POST /api/admin/budgets/calibrate", s.requireAuth(true, s.handleCalibration))
+	mux.HandleFunc("POST /api/admin/budgets/retry-start", s.requireAuth(true, s.handleRetryBudgetStartup))
 
 	// Health probes & managed-pool swap requests.
 	s.registerSwapRoutes(mux)
@@ -895,6 +907,7 @@ func (s *Server) applyPoolChange(w http.ResponseWriter, devices []string) bool {
 	}
 	s.coord.SyncGrantTerms(devices)
 	s.reconcileManagedTenants()
+	s.signalBudget()
 	return true
 }
 

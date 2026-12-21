@@ -1,7 +1,7 @@
 // popover.js — tray popover (docs/desktop-ui-design.md §6.1).
 import {
   h, fill, brand, btn, call, on, reconcile, setDrawer, preserveFocus, spinner,
-  statusPill, accountRow, groupHeader, swapChip, confirmDrawer, swapDrawer,
+  statusPill, budgetRows, accountRow, groupHeader, swapChip, confirmDrawer, swapDrawer,
   NoticeQueue, noticeSlot, renderNoticeSlot, renderUpdateBar,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
   lifecycleOf, isReadOnly, accountsLocked, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitContent,
@@ -174,6 +174,7 @@ function renderCard(snap, v) {
     });
     if (cloud.length || chip) nodes.push(groupHeader(v.chooseHostingAccount ? '云端 · 选择账号开启托管' : '云端', chip));
     if (chip) nodes.push(swap.el);
+    nodes.push(...budgetRows(v));
     if (cloud.length) nodes.push(rowsFor(cloud, v, cloudList));
     else nodes.push(h('div', { class: 'list-empty' }, snap.cloudListHint || '暂无可用账号'));
   }
@@ -310,8 +311,9 @@ async function op(key, fn) {
   S.busy = key;
   render();
   try {
-    session.take(await fn());
-    return true;
+    const result = await fn();
+    session.take(result);
+    return result ?? true;
   } catch (e) {
     notices.error(e.message, e.until ? { until: e.until } : undefined);
     return false;
@@ -363,12 +365,12 @@ async function doSwitch(item) {
 async function doSwap(reason) {
   swap.busy = true;
   swap.render();
-  const ok = await op('swap', () => call('request_swap', { reason: reason.trim() }));
+  const result = await op('swap', () => call('request_swap', { reason: reason.trim() }));
   swap.busy = false;
-  if (ok) {
+  if (result) {
     swap.input.value = '';
     closeDrawers();
-    notices.info('已提交换号申请');
+    notices.info(result.message || '已提交换号申请');
   } else {
     render();
   }
@@ -464,4 +466,3 @@ on('ui:hidden', () => {
   sendReady();
   refreshCrashes();
 })();
-

@@ -185,7 +185,9 @@ func (c *Coordinator) probeLocked(ctx context.Context, acc store.Account, bundle
 		if err := c.store.SaveAccountQuota(acc.ID, usage.Quota); err != nil {
 			return ProbeResult{}, "", usage, err
 		}
-		c.emitQuotaSample(acc.ID, c.store.Now().Unix(), usage.Quota)
+		sample := usage.Quota
+		sample.SamplePlanType = usage.PlanType
+		c.emitQuotaSample(acc.ID, c.store.Now().Unix(), sample)
 		expected := h.ExpectedPlanType
 		if expected == "" && oauth.IsPaidPlan(acc.PlanType) {
 			expected = acc.PlanType

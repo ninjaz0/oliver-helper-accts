@@ -148,6 +148,10 @@ type Core struct {
 	lastError              string
 	desktopHint            bool
 	cloudGrants            []store.DeviceGrantView
+	budgets                []RemoteBudget
+	budgetCleanup          []budgetCleanup
+	budgetResumeID         string
+	budgetStateFresh       bool
 	swapState              RemoteSwapState
 	logs                   []LocalLogEntry
 

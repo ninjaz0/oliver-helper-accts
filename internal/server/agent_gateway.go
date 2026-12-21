@@ -49,6 +49,7 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /agent/v1/logout", wrap(s.handleAgentLogout))
 	mux.HandleFunc("POST /agent/v1/register", wrap(s.handleAgentRegister))
 	mux.HandleFunc("GET /agent/v1/state", wrap(s.handleAgentState))
+	mux.HandleFunc("POST /agent/v1/budget-cleanup", wrap(s.handleBudgetCleanup))
 	mux.HandleFunc("POST /agent/v1/grants/switch", wrap(s.handleAgentGrantSwitch))
 	mux.HandleFunc("POST /agent/v1/lease/return", wrap(s.handleAgentLeaseReturnHTTP))
 	mux.HandleFunc("POST /agent/v1/lease/return/upload", wrap(s.handleAgentLeaseReturnHTTP))
@@ -281,6 +282,10 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		"grants":   grants,
 	}
 	s.addAgentSwapState(resp, dev)
+	if err := s.addAgentBudgets(resp, dev); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
 	if g != nil && (valid || g.Kind == store.GrantLease) {
 		if !valid {
 			g.Status = store.GrantStatusReturning
@@ -594,6 +599,17 @@ func (s *Server) writeAgentStream(ctx context.Context, conn *websocket.Conn, dev
 			session := s.hub.Current(dev.ID)
 			if session.ID != connID || session.Stopped && msg.Decision == "active" {
 				continue
+			}
+			if msg.Decision == "active" && msg.Mode == store.GrantShare {
+				until, err := s.store.BudgetConfirmation(dev.ID, msg.GrantID, msg.DeviceSeq, msg.Type == "heartbeat_ack")
+				if err != nil {
+					continue
+				}
+				if until > 0 {
+					if e, err := time.Parse(time.RFC3339, msg.EndsAt); err != nil || e.Unix() > until {
+						msg.EndsAt = store.FormatTime(until)
+					}
+				}
 			}
 			if msg.Type == "token_push" || msg.Type == "grant_state" {
 				if !certNotAfter.IsZero() && !s.store.Now().Before(certNotAfter) {

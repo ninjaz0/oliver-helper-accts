@@ -1,4 +1,5 @@
 import { api, createStatePoller, setUnauthorizedHandler } from './api.js';
+import { budgetWarnings, managedStopReason, renderPortalBudgets } from './budgets.js';
 import {
   esc,
   fmtDateTime,
@@ -84,6 +85,7 @@ function returnToLogin() {
   state.quotaController = null;
   state.quotaRefreshing = false;
   resetPortalUsage();
+  resetPortalBudgets();
   state.snap = null;
   state.selectedTenantId = '';
   state.context = null;
@@ -560,7 +562,7 @@ function renderMyAccount(snap) {
       : '';
     return `${poolsHTML}<section class="panel">
       <div class="panel__head"><h2 class="panel__title">我的账号</h2>${swapBtn}</div>
-      <div class="empty"><div class="empty__title">${emptyTitle}</div>${emptyDesc}</div>
+      <div class="empty"><div class="empty__title" ${managed && snap.activePools.length ? 'id="managed-empty"' : ''}>${emptyTitle}</div>${emptyDesc}</div>
     </section>`;
   }
   const hm = portalHealthMeta(a.healthStatus);
@@ -579,7 +581,7 @@ function renderMyAccount(snap) {
         </div>
       </div>
       <div class="account-hero__quota">
-        <div class="account-hero__label">额度</div>
+        <div class="account-hero__label">账号窗口已用</div>
         ${renderQuotaMini(a.quota, state.quotaRefreshing && !a.quota)}
       </div>
     </div>
@@ -994,10 +996,59 @@ function puError(err) {
   return `<div class="usage-section-error">加载失败：${esc(err?.message || '未知错误')}</div>`;
 }
 
+let budgetRequest;
+const seenBudgetWarnings = new Map();
+function resetPortalBudgets() {
+  budgetRequest?.abort();
+  budgetRequest = null;
+  seenBudgetWarnings.clear();
+  const section = $('#portal-budgets');
+  section.hidden = true;
+  section.replaceChildren();
+}
+
+// Refresh current balances independently of the historic usage range. Do not
+// keep a balance or an account name visible across a tenant/session switch.
+async function syncPortalBudgets(scope) {
+  const section = $('#portal-budgets');
+  if (section.dataset.scope !== scope?.key) resetPortalBudgets();
+  if (!scope || budgetRequest) return;
+  section.dataset.scope = scope.key;
+  const controller = new AbortController();
+  budgetRequest = controller;
+  try {
+    const res = await api.budgets(scope.params.tenantId, { signal: controller.signal });
+    if (controller.signal.aborted || scope.key !== puScope()?.key) return;
+    const html = renderPortalBudgets(res, state.context);
+    section.innerHTML = html;
+    section.hidden = !html;
+    if (state.context.mode === 'pool_managed') {
+      const reason = managedStopReason(res, state.context);
+      const empty = $('#managed-empty');
+      if (empty) empty.textContent = reason || '暂未分配账号';
+      const swap = $('[data-p-action="swap"]');
+      if (swap && state.context.accounts[0]?.dispatchMode === 'share') {
+        swap.disabled = Boolean(reason);
+        swap.textContent = reason || '申请换号';
+      }
+    }
+    if (state.snap.role === 'tenant' && res.enabled !== false) {
+      for (const message of budgetWarnings(res, state.context, seenBudgetWarnings)) toast(message);
+    }
+  } catch (err) {
+    if (controller.signal.aborted || err.status === 401) return;
+    section.innerHTML = '<div class="budget-notice">暂时无法核对个人额度，请稍后刷新。</div>';
+    section.hidden = false;
+  } finally {
+    if (budgetRequest === controller) budgetRequest = null;
+  }
+}
+
 // Called after every portal render: shows the section and (re)loads when the scope changes.
 function syncPortalUsage() {
   const section = $('#portal-usage');
   const scope = puScope();
+  syncPortalBudgets(scope);
   section.hidden = !scope;
   if (!scope) {
     puAbort();

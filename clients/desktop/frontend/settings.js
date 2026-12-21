@@ -1,7 +1,7 @@
 // settings.js — settings window (docs/desktop-ui-design.md §6.2).
 import { openModal, spinner, reportButton,
   h, fill, icon, brand, btn, call, on, reconcile, setDrawer, preserveFocus, isMac, setTheme,
-  statusPill, accountRow, swapChip, swapDrawer, NoticeQueue, noticeSlot, renderNoticeSlot,
+  statusPill, budgetRows, accountRow, swapChip, swapDrawer, NoticeQueue, noticeSlot, renderNoticeSlot,
   UPDATING, updateVisible, progressLine, toggle, toggleBusy, segmented, confirmDialog, moreButton,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
   lifecycleOf, isReadOnly, accountsLocked, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitDialog,
@@ -108,8 +108,9 @@ async function op(key, fn) {
   S.busy = key;
   render();
   try {
-    session.take(await fn());
-    return true;
+    const result = await fn();
+    session.take(result);
+    return result ?? true;
   } catch (e) {
     notices.error(e.message, e.until ? { until: e.until } : undefined);
     return false;
@@ -179,12 +180,12 @@ function closeSwap(silent) {
 async function doSwap(reason) {
   swap.busy = true;
   swap.render();
-  const ok = await op('swap', () => call('request_swap', { reason: reason.trim() }));
+  const result = await op('swap', () => call('request_swap', { reason: reason.trim() }));
   swap.busy = false;
-  if (ok) {
+  if (result) {
     swap.input.value = '';
     closeSwap();
-    notices.info('已提交换号申请');
+    notices.info(result.message || '已提交换号申请');
   } else {
     swap.render();
   }
@@ -245,6 +246,7 @@ function renderAccounts(snap, v) {
 
   const cloudNodes = [];
   if (chip) cloudNodes.push(swap.el);
+  if (snap?.enrolled) cloudNodes.push(...budgetRows(v));
   if (!snap) {
     cloudNodes.push(h('div', { class: 'list-empty' }, '正在加载…'));
   } else if (!snap.enrolled) {
@@ -439,6 +441,10 @@ function renderUsage(usage) {
   let detail = '';
   if (usage?.enabledByServer === false || usage?.state === 'paused_by_server') {
     statusText = '服务端已暂停';
+  } else if (usage?.needsNewSession) {
+    statusText = '旧对话未计入';
+    detail = '请在当前账号下新建对话';
+    pillTone = 'warn';
   } else if (usage?.state === 'active') {
     statusText = '运行中';
     pillTone = 'ok';

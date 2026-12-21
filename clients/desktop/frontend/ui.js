@@ -213,6 +213,17 @@ export function statusPill(view) {
     (view && view.statusText) || '未登录');
 }
 
+export function budgetRows(view) {
+  return (view?.budgets || []).map((b) => h('div', { class: 'row personal-budget num personal-budget--' + b.tone },
+    h('div', { class: 'personal-budget__head' },
+      h('span', { class: 'ellipsis', title: b.name }, b.name),
+      h('span', { class: 'personal-budget__balance' }, b.balance)),
+    b.percent >= 0 ? h('progress', { max: 100, value: b.percent, 'aria-label': b.detail }) : null,
+    h('div', {}, b.detail),
+    b.footnote ? h('div', { class: 'personal-budget__time' }, b.footnote) : null,
+  ));
+}
+
 // ---------- account rows (§5.2) ----------
 
 /**

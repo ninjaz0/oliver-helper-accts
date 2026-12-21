@@ -487,6 +487,9 @@ func (s *Store) ValidateGrantPreconditionsTerm(accountID, deviceID, kind, scopeT
 	if err := requireActiveTenantTx(tx, tenantID); err != nil {
 		return "", acc, err
 	}
+	if err := budgetCheckQ(tx, tenantID, accountID, kind, now); err != nil {
+		return "", acc, err
+	}
 	// Tenant admins may only assign accounts from their tenant's unexpired pools.
 	if _, _, err := resolveGrantTermTx(tx, tenantID, accountID, scopeTenantID, term, now); err != nil {
 		return "", acc, err
@@ -630,6 +633,9 @@ func (s *Store) CreateShareGrantTerm(accountID, deviceID, scopeTenantID string, 
 	}
 
 	if err := requireActiveTenantTx(tx, tenantID); err != nil {
+		return Grant{}, Account{}, err
+	}
+	if err := budgetCheckQ(tx, tenantID, accountID, GrantShare, now); err != nil {
 		return Grant{}, Account{}, err
 	}
 	viaPool, endsAt, err := resolveGrantTermTx(tx, tenantID, accountID, scopeTenantID, term, now)
@@ -1117,6 +1123,9 @@ func (s *Store) RotateShareGrant(grantID, targetAccountID, scopeTenantID, actor 
 			return newGrant, newAcc, fmt.Errorf("%w: 该设备已分配目标账号", ErrConflict)
 		}
 	}
+	if err := budgetCheckQ(tx, old.TenantID, target, GrantShare, now); err != nil {
+		return newGrant, newAcc, err
+	}
 	// Tenant-chosen accounts are always pool bound; otherwise inherit the original binding.
 	viaPool := old.ViaPool || scopeTenantID != ""
 	targetCovered, targetExp, err := effectivePoolExpiryTx(tx, old.TenantID, target, now)
@@ -1431,6 +1440,9 @@ func (s *Store) switchGrant(deviceID, targetGrantID string, seq *int64, reasons 
 			return nil, "", fmt.Errorf("%w: 当前为独占租约，请先完成归还后再切换账号", ErrConflict)
 		}
 		if targetGrantID == cur.ID {
+			if err := budgetCheckQ(tx, tenantID, cur.AccountID, cur.Kind, now); err != nil {
+				return nil, "", err
+			}
 			if !curLive {
 				return nil, "", fmt.Errorf("%w: 目标授权已到期", ErrConflict)
 			}
@@ -1478,6 +1490,9 @@ func (s *Store) switchGrant(deviceID, targetGrantID string, seq *int64, reasons 
 	}
 	if target.Kind != GrantShare || (target.Status != GrantStatusStandby && target.Status != GrantStatusActive) {
 		return nil, "", fmt.Errorf("%w: 该授权不可切换激活", ErrConflict)
+	}
+	if err := budgetCheckQ(tx, tenantID, target.AccountID, target.Kind, now); err != nil {
+		return nil, "", err
 	}
 	if live, err := grantStillLiveTx(tx, target, now); err != nil {
 		return nil, "", err

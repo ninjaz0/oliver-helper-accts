@@ -208,12 +208,23 @@ func (s *Server) handleAgentUsageBatches(w http.ResponseWriter, r *http.Request)
 		writeStoreErr(w, err)
 		return
 	}
+	coverage, err := s.store.LookupBudgetCoverage(dev.ID, grantIDs)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	for id, c := range coverage {
+		if _, live := infos[id]; !live && c.ClosedAt > 0 {
+			infos[id] = c.UsageGrantInfo
+		}
+	}
 	grants := make(map[string]usagestore.GrantAuth, len(infos))
 	for id, g := range infos {
 		if g.TenantID != dev.TenantID || g.DeviceID != dev.ID {
 			continue
 		}
-		grants[id] = usagestore.GrantAuth{AccountID: g.AccountID, StartsAt: g.StartsAt, EndsAt: g.EndsAt, ClosedAt: g.ClosedAt}
+		c := coverage[id]
+		grants[id] = usagestore.GrantAuth{Kind: g.Kind, PoolID: c.PoolID, ActiveRanges: c.Ranges, AccountID: g.AccountID, StartsAt: g.StartsAt, EndsAt: g.EndsAt, ClosedAt: g.ClosedAt}
 	}
 	resp, err := s.usageStore.IngestBatch(dev.TenantID, dev.ID, req, grants)
 	if err != nil {
@@ -223,6 +234,9 @@ func (s *Server) handleAgentUsageBatches(w http.ResponseWriter, r *http.Request)
 		log.Printf("usage ingest failed: %s", oauth.SanitizeError(err))
 		writeErr(w, http.StatusInternalServerError, "用量入库失败，请稍后重试")
 		return
+	}
+	if len(resp.Accepted) > 0 {
+		s.signalBudget()
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -260,6 +274,10 @@ func (s *Server) handleAgentUsageStatus(w http.ResponseWriter, r *http.Request) 
 		}
 		log.Printf("usage status failed: %s", oauth.SanitizeError(err))
 		writeErr(w, http.StatusInternalServerError, "服务端内部错误")
+		return
+	}
+	if err := s.store.BudgetDeviceReport(dev.ID, req.State); err != nil {
+		writeStoreErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

@@ -33,6 +33,22 @@ func TestTerminalACKs(t *testing.T) {
 	}
 }
 
+func TestDeferredFastClockKeepsOriginalEID(t *testing.T) {
+	f := newFixture(t)
+	f.reply = func(b usage.UsageBatchRequest) (int, string, usage.UsageBatchResponse) {
+		return 200, "", usage.UsageBatchResponse{Deferred: []string{b.Events[0].EID}}
+	}
+	f.prepare(1)
+	if len(f.batches) != 1 || f.Snapshot().PendingOutbox != 1 || f.Snapshot().LastError != "" {
+		t.Fatal(f.Snapshot())
+	}
+	f.reply = nil
+	f.step(2)
+	if len(f.batches) != 2 || f.batches[1].Events[0].EID != f.batches[0].Events[0].EID || f.Snapshot().PendingOutbox != 0 || f.Snapshot().DroppedOutbox != 0 {
+		t.Fatal(f.Snapshot())
+	}
+}
+
 func TestStaleKey(t *testing.T) {
 	f := newFixture(t)
 	f.reply = func(b usage.UsageBatchRequest) (int, string, usage.UsageBatchResponse) {
@@ -318,5 +334,64 @@ func TestStatusDebounce(t *testing.T) {
 	f.step(1)
 	if len(f.reports) != 2 || f.reports[1].State != usage.StateActive {
 		t.Fatal(f.reports)
+	}
+}
+
+func TestStatusConfirmsReactivatedBudgetWithinGrace(t *testing.T) {
+	for _, tc := range []string{"manual_restart", "instant_replacement", "slow_identity", "retry"} {
+		t.Run(tc, func(t *testing.T) {
+			f := newFixture(t)
+			f.cfg.ScanInterval = 30 * time.Second
+			f.cfg.UploadInterval = 30 * time.Second
+			f.evidence.Mode = "share"
+			f.PublishEvidence(f.evidence)
+			f.step(0)
+			for range 4 {
+				f.step(15)
+			}
+			if f.lastState != usage.StateActive || f.lastGrant != "grant" {
+				t.Fatal("initial coverage not delivered", f.reports)
+			}
+			f.evidence.Revision++
+			if tc == "manual_restart" {
+				f.PublishEvidence(Evidence{Revision: f.evidence.Revision})
+				f.step(1)
+				if f.lastState != usage.StatePartial {
+					t.Fatal("stopped device should report partial", f.reports)
+				}
+				f.evidence.Revision++
+			}
+			retried := false
+			if tc == "retry" {
+				f.client.Client.Transport = transport(func(req *http.Request) (*http.Response, error) {
+					resp, err := f.request(req)
+					if !retried && req.URL.Path == "/agent/v1/usage/status" && f.reports[len(f.reports)-1].State == usage.StateActive {
+						retried = true
+						resp.StatusCode = http.StatusServiceUnavailable
+					}
+					return resp, err
+				})
+			}
+			f.evidence.GrantID, f.evidence.AccountID = "next", "other"
+			f.evidence.ChatGPTAccountID, f.evidence.ChatGPTUserID = "new-cg", "new-user"
+			f.PublishEvidence(f.evidence)
+			f.nonManaged = tc == "slow_identity"
+			f.step(1)
+			if f.Snapshot().State != usage.StatePartial {
+				t.Fatal("first probe cannot prove continuous coverage")
+			}
+			started := f.now
+			for elapsed := 15; elapsed < 180 && f.lastGrant != "next"; elapsed += 15 {
+				f.nonManaged = tc == "slow_identity" && elapsed < 90
+				f.step(15)
+			}
+			if f.lastState != usage.StateActive || f.lastGrant != "next" || tc == "retry" && !retried {
+				t.Fatalf("missing healthy report within 180s: %+v", f.reports)
+			}
+			want := map[string]time.Duration{"manual_restart": 60, "instant_replacement": 60, "slow_identity": 105, "retry": 90}
+			if elapsed := f.now.Sub(started); elapsed != want[tc]*time.Second {
+				t.Fatalf("unexpected confirmation time %v: %+v", elapsed, f.reports)
+			}
+		})
 	}
 }

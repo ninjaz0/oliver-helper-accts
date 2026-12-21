@@ -762,3 +762,32 @@ func TestRuntimeCoalescesVisibleChanges(t *testing.T) {
 		t.Fatal("failed worker did not update desktop")
 	}
 }
+
+func TestPreviousManagedConversationRequiresFreshSession(t *testing.T) {
+	f := newFixture(t)
+	f.evidence.Mode = "share"
+	f.PublishEvidence(f.evidence)
+	f.step(0)
+	f.write("old", meta+f.event("original", 1))
+	f.step(2)
+	f.evidence.Revision++
+	f.evidence.GrantID, f.evidence.AccountID = "replacement", "new-account"
+	f.evidence.ChatGPTAccountID, f.evidence.ChatGPTUserID = "new-cg", "new-user"
+	f.PublishEvidence(f.evidence)
+	f.step(1)
+	f.write("personal", strings.Replace(meta, `"cg"`, `"private"`, 1)+f.event("private-use", 1))
+	f.step(2)
+	if f.Snapshot().NeedsNewSession || len(f.batches) != 1 {
+		t.Fatal("private conversation should be ignored", f.Snapshot(), f.batches)
+	}
+	f.write("old", f.event("continued", 1))
+	f.step(2)
+	if got := f.Snapshot(); !got.NeedsNewSession || got.State != usage.StatePartial || len(f.batches) != 1 {
+		t.Fatal("old conversation attributed to new grant or gap not signalled", got, f.batches)
+	}
+	f.write("fresh", strings.NewReplacer(`"cg"`, `"new-cg"`, `"user"`, `"new-user"`).Replace(meta)+f.event("fresh", 1))
+	f.step(2)
+	if got := f.Snapshot(); got.NeedsNewSession || got.State != usage.StateActive || len(f.batches) != 2 || f.batches[1].Events[0].GrantID != "replacement" {
+		t.Fatal("new conversation must resume accounting", got, f.batches)
+	}
+}

@@ -23,7 +23,7 @@ type uploader struct {
 	nextConfig, nextUpload, nextStatus, retry time.Time
 	statusRetry, lastStatus                   time.Time
 	backoff                                   time.Duration
-	lastState                                 string
+	lastState, lastGrant                      string
 }
 
 func (s *session) bind(ns string) error {
@@ -292,7 +292,7 @@ func (s *session) upload(ctx context.Context, c HTTPClientSnapshot, now time.Tim
 				s.nextConfig = time.Time{}
 				return s.config(ctx, c, now)
 			}
-			if len(res.Accepted)+len(res.Duplicate)+len(res.Rejected) == 0 {
+			if len(res.Accepted)+len(res.Duplicate)+len(res.Deferred)+len(res.Rejected) == 0 {
 				s.deferUpload(now, "invalid_ack", "")
 				return nil
 			}
@@ -310,18 +310,32 @@ func (s *session) upload(ctx context.Context, c HTTPClientSnapshot, now time.Tim
 
 func (s *session) sendStatus(ctx context.Context, c HTTPClientSnapshot, now time.Time) {
 	st := s.status
+	// A replacement can finish between probes. Its first healthy coverage
+	// must reach the server even if the last grant also reported "active".
+	// The grant ID is local debounce state, never an extra wire identifier.
+	grant := ""
+	if st.State == usage.StateActive {
+		if s.prev == nil || !s.stillActive(s.prev) {
+			return
+		}
+		grant = s.prev.GrantID
+	}
 	// The last active-to-idle transition has no subsequent periodic tick
 	// with a client. Send this final report even within the debounce window.
 	stopped := s.prev == nil && s.lastState == usage.StateActive && st.State != usage.StateActive
 	if now.Before(s.statusRetry) || !stopped && now.Before(s.lastStatus.Add(min(time.Minute, s.cfg.StatusInterval))) ||
-		(s.lastState == st.State && now.Before(s.nextStatus)) {
+		(s.lastState == st.State && s.lastGrant == grant && now.Before(s.nextStatus)) {
 		return
 	}
-	s.lastStatus = now
-	s.nextStatus = now.Add(s.cfg.StatusInterval)
-	s.lastState = st.State
 	report := usage.UsageStatusRequest{State: st.State, CollectorVersion: st.CollectorVersion, CoveredSeconds24h: st.CoveredSeconds24h,
 		GapNotManagedMin: int64(s.gap / time.Minute), OversizeLines: st.OversizeLines, UnknownFormat: st.UnknownFormat, DroppedOutbox: st.DroppedOutbox}
 	body, _ := json.Marshal(report)
-	s.request(ctx, c, now, "status", body, nil)
+	// Failed reports use the independent status retry timer. Treating an
+	// attempt as a receipt could lose the full activation grace period.
+	switch s.request(ctx, c, now, "status", body, nil) {
+	case http.StatusOK, http.StatusNoContent:
+		s.lastStatus = now
+		s.nextStatus = now.Add(s.cfg.StatusInterval)
+		s.lastState, s.lastGrant = st.State, grant
+	}
 }

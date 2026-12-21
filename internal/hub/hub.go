@@ -53,6 +53,8 @@ type ServerMessage struct {
 
 // AgentMessage is sent from a connected Agent to the Control Plane over WebSocket.
 type AgentMessage struct {
+	BudgetResumeID   string         `json:"budgetResumeId,omitempty"`
+	BudgetCapable    bool           `json:"budgetCapable,omitempty"`
 	PreviousGrantID  string         `json:"previousGrantId,omitempty"`
 	AcceptChanges    bool           `json:"acceptChanges,omitempty"`
 	ReqID            string         `json:"reqId,omitempty"`

@@ -35,6 +35,7 @@ type SnapshotView struct {
 	HeaderTitle    string          `json:"headerTitle"`
 	HeaderSubtitle string          `json:"headerSubtitle,omitempty"`
 	Notices        []DesktopNotice `json:"notices"`
+	Budgets        []BudgetView    `json:"budgets,omitempty"`
 	Components     []ComponentView `json:"components"`
 	HomeItems      []HomeItemView  `json:"homeItems"`
 	Restore        SettingRowView  `json:"restore"`
@@ -133,6 +134,8 @@ func (v *SnapshotView) statusText(s LocalSnapshot) string {
 		return "待重试"
 	case s.PersonalSwitch || len(s.Lifecycle.Conflicts) > 0:
 		return "已暂停"
+	case s.Lifecycle.WaitingForAccount && s.ConnectionState == "disconnected":
+		return "等待账号"
 	case s.OfflineWiped && s.ConnectionState != "online":
 		return "已暂清"
 	}
@@ -193,6 +196,11 @@ func deviceDisplayName(c UIConfig) string {
 
 func swapControl(s LocalSnapshot) SwapControlView {
 	if s.Enrolled && s.TenantAccessMode == "pool_managed" {
+		for _, b := range s.Budgets {
+			if b.Managed && b.Status == "waiting" {
+				return SwapControlView{State: "hidden"}
+			}
+		}
 		if s.PendingSwap {
 			return SwapControlView{"pending", "换号审批中"}
 		}
@@ -204,6 +212,9 @@ func swapControl(s LocalSnapshot) SwapControlView {
 }
 
 func offlineWipedText(s LocalSnapshot) string {
+	if s.Lifecycle.WaitingForAccount {
+		return "同池有可用账号后将重新核对额度并继续托管。"
+	}
 	if s.Lifecycle.ProtocolVersion == 2 && s.ConnectionState == "disconnected" {
 		return "已暂时移除托管登录。重新开启托管时会核对授权。"
 	}

@@ -512,3 +512,55 @@
 Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`preview_report` 和 `submit_report`，只读模式也可用。后两者接受类型、分类、标题、描述、联系方式、`includeLogs` 和 `crashIds`。桌面壳通过 `record_ui_error` 收集错误，发送前补充版本和可选附件。预览返回脱敏后的完整请求，提交时可传 `previewId`（预览的 `clientReportId`）锁定内容，预览失效须重新查看。返回 `status=sent|queued`、`message` 及发送成功时的 `id`。重试成功发出 `report_sent` 事件。自动发送由 `update_preferences` 的 `autoSendCrashReports` 控制，默认关闭。
 
 当 Core 不可用时，桌面壳仅以匿名身份提交用户填写的内容、壳日志、界面错误和壳采集的崩溃记录（包括壳观察到的子进程非预期退出）。桌面壳拉起的会话子进程异常退出时优先采用同一进程的运行时崩溃栈，其他后台进程的崩溃栈等 Core 恢复后处理。设备被吊销或证书过期时，新报告使用未验证身份，不附后台日志和诊断。发件箱按服务端地址和原身份范围重试，匿名报告重试时仍为匿名。
+
+## A 模式个人额度
+
+详细规则见[配置说明](a-mode-quota.md)。时间戳 `checkedAt`、`resetAt` 和 `nextCheckAt` 使用 Unix 秒。`resetAt=0` 代表一次性总包。个人周从北京时间周一零点开始。
+
+| 方法 | 路径 | 权限及结果 |
+|---|---|---|
+| GET | `/api/budgets` | 登录后返回 `{enabled, budgets}`。用户只能读本人，隐藏停用规则、目标 ID 和账号标签。平台管理员可传 `tenantId` 过滤，另返回四档 `planSources`。已发布本地测算时还返回 `calibration` 和 `accountIds` |
+| POST | `/api/admin/budgets` | 仅平台管理员。返回 `{budget, affectedDevices, standby, message}`。单次预览不保存规则 |
+| POST | `/api/admin/budgets/calibrate` | 仅平台管理员。传入 `{accountIds}` 试算，选 1 至 128 个独立的 Plus 账号。返回 `{calibration, planSources}`。确认发布时附 `publish=true` 和试算所得 `version`。基准未就绪或已变化时返回 409 |
+| POST | `/api/admin/budgets/retry-start` | 仅平台管理员。使用 `GET /api/budgets` 的 `failedStarts` 中的 `deviceId` 和 `firstAt` 重新核准一次采集启动。仅适用于首次采集已超时且已下发的 A 授权已关闭的设备。过期或重复请求返回 409 |
+| POST | `/agent/v1/usage/batches` | 设备的 A 模式高可信事件时间超前且在 5 分钟容差内时，响应中的 `deferred` 列出暂缓入账的 EID。客户端保留原事件并在后续批次重试 |
+| POST | `/api/admin/budgets/refresh-radar` | 仅平台管理员。空对象触发同步公开周估算与匹配价表，成功返回 `{ok:true}`。30 秒内重复刷新返回 429，公开来源失败返回 502，原缓存不被覆盖 |
+| GET | `/agent/v1/state` | 设备会收到 `budgets` 和 `budgetCleanup`。仅在服务端允许原设备继续时附带 `budgetResumeId` |
+| POST | `/agent/v1/budget-cleanup` | 仅相应设备。传入任务的 `id`、`grantId`、`deviceSeq` 和 `status`（`clean` 或 `conflict`）。相同结果可以重试 |
+
+### 套餐计价来源
+
+- `planSources` 逐档给出 `plan`、`source`、`reason`、`version`、`capacity`、可比的 `localMicroUsd` 和公开读数 `radar`。公开读数包括 `microUsd`、`samples`、`priceVersion`、`updatedAt` 和 `expiresAt`，时间为 Unix 秒。
+- 本地已验证时，用 Plus 折算值乘以 1、10、20、50 后分别与各档公布值比较。偏差不超过 15% 用 `local`。缺样、不可比或偏差超过 15% 用 `codexradar`，直接使用该档周金额。缺少可靠来源时返回 `pending`。
+- 已生效规则上的 `source` 和 `calibrationVersion` 锁定在本期，公开估算附带 `sourceAt`。`limit`、`used`、`remaining`、`extra` 在 `codexradar` 口径下是整数微美元，1 美元等于 1,000,000 微美元。管理台按 API 等价美元展示及输入补额。本地套餐使用加权单位。固定量仍为 Token。
+- 预览后将 `budget.calibrationVersion` 作为 `expectedCalibration` 传入保存接口。若生效版本发生变化，返回 409 并要求重新预览。
+
+### 处理用量异常
+
+- 已执行的周套餐处于待核对状态时，管理员可显式设置 `reviewRemaining=true`，使用 `mode=tokens`、`period=week`、`state=enforce`、剩余 `tokens`、`extra=0`、原规则版本和必填的 `reason`。通过预览后保存。本周从核准时刻计量，历史记录保留，下周恢复原定规则。正常规则、过期请求和重复确认均不允许这样调整。
+- 用量库代际变化或修订回退时，受影响规则进入 `frozen`，保留最近一次核实的累计。管理员在调整界面明确填写可用剩余额度与原因后重新核准。正常规则继续对账。
+
+### 额度写入与预览
+
+下面的请求预览给某用户分配每周一百万 Token 的影响。确认时将 `preview` 改为 `false`。已存在的规则必须带上读取到的 `version`。并发编辑和跨周期版本冲突返回 409，需刷新并重新预览。
+
+```json
+{
+  "tenantId": "tenant_example",
+  "scope": "pool",
+  "targetId": "pool_example",
+  "version": 0,
+  "state": "enforce",
+  "mode": "tokens",
+  "period": "week",
+  "tokens": 1000000,
+  "extra": 0,
+  "preview": true
+}
+```
+
+- `scope` 为 `pool` 或 `account`。`targetId` 对应号池或 A 账号 ID。每个用户、范围和目标只保留一条规则。
+- `state` 支持 `observe`、`enforce`、`off`。仅 `enforce` 拦截交付。采集已关闭或无法核对时，开启执行返回 503。`extra` 表示本期补额总数，修改时须填写 `reason`。
+- `mode=tokens` 支持 `once`、`day`、`week`、`month`。`mode=plan` 只支持 `week`，同时填写 `plan`（`plus`、`pro100`、`pro200` 或 `pro500`）及 `basisPoints`（2500 代表 25%）。尚无有效基准时不能执行套餐。更改周期、计量方式或档位时通过 `next` 返回下期配置。
+- 规则包含 `limit`、`used`、`remaining`、`warning`、`status`。状态有 `ok`、`waiting`、`exhausted`、`pending`、`stale`、`frozen`、`off`。提醒值为 0、80、95、100。等待时可读取 `waitMessage` 和 `nextCheckAt`，管理员另可见待清理、冲突和不兼容设备数。
+- 设备 v2 在 `verify` 时声明 `budgetCapable`。`wipe` 原因包括 `budget_wait`、`budget_exhausted` 和 `budget_unavailable`。仅匹配当前已核验授权的 `budget_wait` 可创建等待意图，`reqId` 为规则 ID。恢复时 `verify` 和 `allocate` 必须携带同一 `budgetResumeId`，服务端按规则、周期、设备和权限再次检查。手动换号结果 `status=waiting` 表示正在等同池账号。

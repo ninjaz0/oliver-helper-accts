@@ -195,7 +195,7 @@ func openUsageStore(dataDir, installationID string, keyCheck usagestore.KeyCheck
 }
 
 func quotaSampleFrom(accountID string, sampledAt int64, q store.QuotaSnapshot) usagestore.QuotaSample {
-	sample := usagestore.QuotaSample{AccountID: accountID, SampledAt: sampledAt}
+	sample := usagestore.QuotaSample{AccountID: accountID, SampledAt: sampledAt, PlanType: q.SamplePlanType, ExtraCredits: q.HasCredits || q.Unlimited}
 	window := func(percent float64, seconds int64, resetAt string) (*float64, *int64, *int64) {
 		p := percent
 		var secs, reset *int64
@@ -385,6 +385,8 @@ func run() error {
 	}
 
 	var coordWG sync.WaitGroup
+	coordWG.Go(func() { srv.RunBudgets(ctx) })
+	coordWG.Go(func() { srv.RunBudgetRadar(ctx) })
 	coordWG.Go(func() { coord.Run(ctx) })
 	errCh := make(chan error, len(listeners))
 	for _, l := range listeners {

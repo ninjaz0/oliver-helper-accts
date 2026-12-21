@@ -166,6 +166,10 @@ func validateManagedTargetTx(tx *sql.Tx, tenantID, target string, now int64) (la
 	if !covered {
 		return "", "", fmt.Errorf("%w: 目标账号不在本租户的有效号池中或号池已过期", ErrForbidden)
 	}
+	// Manual, approved and automatic swaps all honor an enforced pool budget.
+	if err := budgetAssignmentQ(tx, tenantID, target, now); err != nil {
+		return "", "", err
+	}
 	return label, email, nil
 }
 
@@ -211,8 +215,8 @@ func (s *Store) CommitAutoSwapTx(in SwapRequest, expectedOld, target string, dai
 	}
 	if dailyLimit > 0 {
 		var autoCount int
-		if err := tx.QueryRow(`SELECT count(*) FROM swap_requests WHERE tenant_id=? AND status='auto_approved' AND created_at>?`,
-			in.TenantID, now-86400).Scan(&autoCount); err != nil {
+		if err := tx.QueryRow(`SELECT count(*) FROM swap_requests WHERE tenant_id=? AND status='auto_approved' AND reviewed_by<>? AND created_at>?`,
+			in.TenantID, budgetSwapActor, now-86400).Scan(&autoCount); err != nil {
 			return in, "", err
 		}
 		if autoCount >= dailyLimit {
@@ -369,10 +373,11 @@ func (s *Store) FindPendingSwapRequest(tenantID string) (*SwapRequest, error) {
 }
 
 // CountAutoSwaps counts automatic swaps of a tenant in the last 24 hours.
+// Budget pool swaps (banned, exhausted, account budget) are not counted.
 func (s *Store) CountAutoSwaps(tenantID string) (int, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT count(*) FROM swap_requests WHERE tenant_id=? AND status='auto_approved' AND created_at>?`,
-		tenantID, s.now().Unix()-86400).Scan(&n)
+	err := s.db.QueryRow(`SELECT count(*) FROM swap_requests WHERE tenant_id=? AND status='auto_approved' AND reviewed_by<>? AND created_at>?`,
+		tenantID, budgetSwapActor, s.now().Unix()-86400).Scan(&n)
 	return n, err
 }
 

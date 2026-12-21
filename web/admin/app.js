@@ -1,4 +1,5 @@
 import { api, createStatePoller, setUnauthorizedHandler } from '../api.js';
+import { createBudgetAdmin } from './budgets.js';
 import {
   esc,
   fmtDateTime,
@@ -176,8 +177,18 @@ const poller = createStatePoller({
   onError: (err) => toast(err.message || '刷新失败', 'error'),
 });
 const refreshState = poller.refresh;
+const budgets = createBudgetAdmin({
+  workspace: $('#workspace'), openModal, closeModal, setModalLocked, toast, refreshState, openConfirmDialog,
+  openAudit() {
+    state.auditSearch = 'budget';
+    state.auditSubTab = 'audit';
+    state.tab = 'audit';
+    renderAll();
+  },
+});
 
 function resetWorkspace() {
+  budgets.reset();
   setModalLocked(false);
   closeModal();
   state.quotaController?.abort();
@@ -396,6 +407,8 @@ $('#btn-primary-cta').addEventListener('click', () => {
   const isPlatform = state.snap && state.snap.role === 'platform';
   if (state.tab === 'tenants' && isPlatform) {
     openTenantModal();
+  } else if (state.tab === 'budgets' && isPlatform) {
+    budgets.edit(state.snap);
   } else if (state.tab === 'grants') {
     openGrantModal();
   } else if (isPlatform) {
@@ -418,7 +431,7 @@ function renderAll() {
   for (const btn of document.querySelectorAll('[data-platform-only="true"]')) {
     btn.hidden = !isPlatform;
   }
-  if (!isPlatform && ['accounts', 'tenants', 'swaps', 'errors', 'usage'].includes(state.tab)) {
+  if (!isPlatform && ['accounts', 'tenants', 'swaps', 'errors', 'usage', 'budgets'].includes(state.tab)) {
     state.tab = 'overview';
   }
   if (!isPlatform && state.auditSubTab === 'token') {
@@ -450,6 +463,7 @@ function renderAll() {
     grants: ['授权', '发放授权'],
     swaps: ['换号审批', ''],
     usage: ['用量', ''],
+    budgets: ['个人额度', '设置额度'],
     errors: ['报错', ''],
     audit: ['日志', isPlatform ? '接入账号' : '发放授权'],
   };
@@ -462,6 +476,7 @@ function renderAll() {
 
   const ws = $('#workspace');
   if (state.tab !== 'usage') abortUsage();
+  if (state.tab !== 'budgets') budgets.reset();
   switch (state.tab) {
     case 'overview':
       ws.innerHTML = renderOverview(snap);
@@ -479,10 +494,13 @@ function renderAll() {
       ws.innerHTML = renderGrants(snap);
       break;
     case 'swaps':
-      ws.innerHTML = renderSwapRequests(snap);
+      loadSwapRequests(snap);
       break;
     case 'usage':
       renderUsage(snap);
+      break;
+    case 'budgets':
+      budgets.render(snap);
       break;
     case 'errors':
       renderErrors();
@@ -660,7 +678,7 @@ function renderAccountTable(snap) {
             <th>账号</th>
             <th>模式 / 状态</th>
             <th>AT / 代际</th>
-            <th>5h / 7d 额度</th>
+            <th>账号窗口已用</th>
             <th>使用 / 池</th>
             <th class="actions-heading">操作</th>
           </tr>
@@ -711,6 +729,7 @@ function renderAccountTable(snap) {
                   <button type="button" class="btn btn--sm" data-acc-usage="${esc(a.id)}">测额</button>
                   <button type="button" class="btn btn--sm" data-acc-probe="${esc(a.id)}">深测</button>
                   <button type="button" class="btn btn--sm" data-acc-edit="${esc(a.id)}">编辑</button>
+                  ${a.dispatchMode === 'share' ? `<button type="button" class="btn btn--sm" data-budget-account="${esc(a.id)}">个人额度</button>` : ''}
                   ${a.mode === 'leased'
                     ? `<button type="button" class="btn btn--ghost-danger btn--sm" data-acc-lost="${esc(a.id)}">标失联</button>`
                     : ''}
@@ -862,7 +881,7 @@ function renderUsage(snap) {
           <div class="panel__head">
             <div>
               <h2 class="panel__title">上游额度使用率历史（% · 非 Token，仅供对照）</h2>
-              <div class="usage-panel-sub usage-panel-sub--quota">此面板为服务端定期探测的账号共享配额百分比，与 Token 数量不可换算，不计算覆盖率或差额。</div>
+              <div class="usage-panel-sub usage-panel-sub--quota">此处显示整个账号的使用率。个人余额和 Plus 基准请查看「个人额度」。</div>
             </div>
             <select class="select select--sm" id="usage-quota-account" aria-label="选择账号查看额度历史"></select>
           </div>
@@ -1177,7 +1196,7 @@ async function loadQuotaHistory() {
   u.quotaController = null;
   if (!u.quotaAccountId) {
     slot.classList.remove('is-stale');
-    slot.innerHTML = '<div class="usage-chart-empty">选择一个账号以查看其上游 5h / 7d 额度使用率历史</div>';
+    slot.innerHTML = '<div class="usage-chart-empty">选择一个账号查看窗口使用率历史</div>';
     return;
   }
   const controller = new AbortController();
@@ -1265,7 +1284,7 @@ function handleUsageClick(e) {
     if (!tid) return true;
     openConfirmDialog({
       title: `擦除历史用量 · ${name}`,
-      message: `将永久擦除租户「${name}」在用量库中的全部历史 Token 记录（后台异步执行，不可撤销）。租户、账号、设备与授权本身不受影响。`,
+      message: `将永久擦除租户「${name}」的全部历史 Token 记录，操作不可撤销。执行个人额度限制的 A 模式授权将暂停，请在「个人额度」重新核准剩余额度或等待下期重置。`,
       confirmLabel: '擦除',
       lockPending: true,
       onConfirm: async () => {
@@ -1311,7 +1330,25 @@ function handleUsageChange(e) {
 
 // --- Swap Requests Tab ---
 
-function renderSwapRequests(snap) {
+// Constrain the picker as well as the server-side approval transaction.
+// Read budgets only when there is an actual decision to make.
+async function loadSwapRequests(snap) {
+  const workspace = $('#workspace');
+  if (!snap.swapRequests?.some(r => r.status === 'pending')) {
+    workspace.innerHTML = renderSwapRequests(snap);
+    return;
+  }
+  if (!$('[data-swap-target]')) workspace.innerHTML = '<div class="usage-loading">正在核对换号范围…</div>';
+  try {
+    const data = await api.budgets('');
+    if (state.snap === snap && state.tab === 'swaps') workspace.innerHTML = renderSwapRequests(snap, data.budgets);
+  } catch (err) {
+    if (state.snap !== snap || state.tab !== 'swaps' || err.status === 401) return;
+    workspace.innerHTML = '<div class="budget-notice">暂时无法核对个人额度，换号时由服务端重新校验。</div>' + renderSwapRequests(snap);
+  }
+}
+
+function renderSwapRequests(snap, budgets = []) {
   const reqs = snap.swapRequests || [];
   const accounts = snap.accounts || [];
   const tenantsById = new Map((snap.tenants || []).map((t) => [t.id, t]));
@@ -1322,15 +1359,20 @@ function renderSwapRequests(snap) {
       ${reqs.length === 0
         ? '<div class="empty"><div class="empty__title">暂无换号申请</div></div>'
         : `<div class="table-wrap"><table>
-            <thead><tr><th>租户</th><th>原账号</th><th>用户原因</th><th>探测结论</th><th>状态</th><th class="actions-heading">操作</th></tr></thead>
+            <thead><tr><th>租户</th><th>原账号</th><th>换号原因</th><th>探测结论</th><th>状态</th><th class="actions-heading">操作</th></tr></thead>
             <tbody>
               ${reqs.map((r) => {
                 const sm = swapStatusMeta(r.status);
                 const hm = r.probeHealthStatus ? healthMeta(r.probeHealthStatus) : null;
                 const level = probeLevelLabel(r.probeLevel);
                 const tenant = tenantsById.get(r.tenantId);
+                const rules = (budgets || []).filter(b => b.tenantId === r.tenantId && b.state === 'enforce');
+                const managed = rules.find(b => b.managed);
+                const stopped = managed && !['ok', 'waiting'].includes(managed.status);
+                const excluded = new Set(rules.filter(b => b.scope === 'account' && b.status !== 'ok').map(b => b.targetId));
                 const allowedIds = new Set();
                 for (const b of (tenant?.pools || [])) {
+                  if (managed && b.poolId !== managed.targetId) continue;
                   if (b.expired || fmtPoolExpiry(b.expiresAt).expired) continue;
                   const pool = poolsById.get(b.poolId);
                   if (pool) for (const aid of (pool.accountIds || [])) allowedIds.add(aid);
@@ -1339,6 +1381,8 @@ function renderSwapRequests(snap) {
                   a.id !== r.oldAccountId &&
                   a.id !== tenant?.currentAccountId &&
                   allowedIds.has(a.id) &&
+                  (!managed || a.dispatchMode === 'share') &&
+                  !excluded.has(a.id) &&
                   a.refreshOwner === 'server' &&
                   (a.mode === 'idle' || a.mode === 'shared') &&
                   (a.dispatchMode !== 'lease' || a.mode === 'idle') &&
@@ -1367,11 +1411,12 @@ function renderSwapRequests(snap) {
                   </td>
                   <td>
                     ${r.status === 'pending' ? `<div class="row-actions">
-                      <select class="select select--sm" data-swap-target="${esc(r.id)}">
+                      ${stopped ? '<span class="badge badge--warn">个人额度受限</span>' : ''}
+                      <select class="select select--sm" data-swap-target="${esc(r.id)}" ${stopped ? 'disabled' : ''}>
                         <option value="">自动选择</option>
                         ${candidates.map((a) => `<option value="${esc(a.id)}">${esc(a.label)} · ${esc(healthMeta(a.healthStatus).label)}</option>`).join('')}
                       </select>
-                      <button type="button" class="btn btn--primary btn--sm" data-swap-approve="${esc(r.id)}">批准换号</button>
+                      <button type="button" class="btn btn--primary btn--sm" data-swap-approve="${esc(r.id)}" ${stopped ? 'disabled' : ''}>批准换号</button>
                       <button type="button" class="btn btn--ghost-danger btn--sm" data-swap-reject="${esc(r.id)}">驳回</button>
                     </div>` : ''}
                   </td>
@@ -1431,6 +1476,7 @@ function renderTenantsAndPools(snap) {
                   <td>
                     <div class="row-actions">
                       <button type="button" class="btn btn--sm" data-tenant-edit="${esc(t.id)}">编辑</button>
+                      <button type="button" class="btn btn--sm" data-budget-tenant="${esc(t.id)}">个人额度</button>
                     </div>
                   </td>
                 </tr>`;
@@ -1466,6 +1512,7 @@ function renderTenantsAndPools(snap) {
                   <td>
                     <div class="row-actions">
                       <button type="button" class="btn btn--sm" data-pool-edit="${esc(p.id)}">编辑</button>
+                      <button type="button" class="btn btn--sm" data-budget-pool="${esc(p.id)}">个人额度</button>
                       <button type="button" class="btn btn--ghost-danger btn--sm" data-pool-del="${esc(p.id)}">删除</button>
                     </div>
                   </td>
@@ -2161,8 +2208,9 @@ function openTenantModal(existing = null) {
           </div>
           <label class="checkbox-row"><input type="checkbox" id="tf-silent" ${existing?.swapSilentAuto ? 'checked' : ''}><span>后台检出异常时静默自动换号</span></label>
           <div class="field">
-            <label class="field__label" for="tf-swap-limit">每日自动换号上限（0 为不限）</label>
+            <label class="field__label" for="tf-swap-limit">24 小时内自动换号上限（0 为不限）</label>
             <input id="tf-swap-limit" class="input num" type="number" min="0" value="${existing?.swapDailyLimit ?? 3}">
+            <span class="field__hint">执行个人池额度后，确认账号封禁或窗口耗尽时在原池自动换号，不占上述次数。</span>
           </div>
         </div>
         <div id="tf-err" class="form-error" hidden></div>
@@ -2514,6 +2562,10 @@ function openConfirmDialog({ title, message, confirmLabel, danger = true, withRe
     setBusy(btn, true, '处理中…');
     try {
       const keepOpen = (await onConfirm(reason)) === true;
+      if (lockPending && btn.isConnected) {
+        setModalLocked(false);
+        $('#cfm-cancel').disabled = false;
+      }
       if (!keepOpen && btn.isConnected) closeModal();
       await refreshState(true);
     } catch (err) {
@@ -2575,6 +2627,13 @@ $('#workspace').addEventListener('click', async (e) => {
   }
 
   if (state.tab === 'usage' && handleUsageClick(e)) return;
+
+  const budgetBtn = e.target.closest('[data-budget-tenant], [data-budget-pool], [data-budget-account]');
+  if (budgetBtn && snap.role === 'platform') {
+    const { budgetTenant, budgetPool, budgetAccount } = budgetBtn.dataset;
+    budgets.edit(snap, { tenantId: budgetTenant, scope: budgetAccount ? 'account' : budgetPool ? 'pool' : '', targetId: budgetAccount || budgetPool });
+    return;
+  }
 
   const gotoTab = e.target.closest('[data-goto-tab]');
   if (gotoTab) {
@@ -2639,7 +2698,7 @@ $('#workspace').addEventListener('click', async (e) => {
     setBusy(usageBtn, true, '探测中');
     try {
       await api.checkAccountUsage(usageBtn.dataset.accUsage);
-      toast('已刷新 5h/7d 额度快照', 'success');
+      toast('已刷新账号额度快照', 'success');
       await refreshState(true);
     } catch (err) {
       if (err.status === 401) return;
