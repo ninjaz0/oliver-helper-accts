@@ -31,11 +31,24 @@ CREATE TABLE IF NOT EXISTS tenants (
     -- 1 = this user may also sign in to the web Admin Console (platform role).
     -- Never grants anything to desktop devices.
     is_admin INTEGER NOT NULL DEFAULT 0,
+    -- Set once at registration. invited_by is empty for official codes.
+    invited_by TEXT NOT NULL DEFAULT '',
+    invite_code TEXT NOT NULL DEFAULT '',
+    price_group TEXT NOT NULL DEFAULT '',
+    -- 0, or until when the current password is a temporary one.
+    temp_password_until INTEGER NOT NULL DEFAULT 0,
+    -- Two-step codes of administrators.
+    enc_totp BLOB,
+    totp_ready INTEGER NOT NULL DEFAULT 0,
+    totp_last INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_tenants_price_group ON tenants(price_group) WHERE price_group<>'';
+CREATE INDEX IF NOT EXISTS idx_tenants_invited ON tenants(invited_by) WHERE invited_by<>'';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_username ON tenants(username) WHERE username <> '';
 
 CREATE TABLE IF NOT EXISTS pools (
+    version INTEGER NOT NULL DEFAULT 1,
     id TEXT PRIMARY KEY,
     name TEXT UNIQUE NOT NULL,
     description TEXT NOT NULL DEFAULT '',
@@ -108,6 +121,8 @@ CREATE TABLE IF NOT EXISTS devices (
     hostname TEXT NOT NULL DEFAULT '',
     app_info_json TEXT NOT NULL DEFAULT '{}',
     cert_fingerprint TEXT UNIQUE,
+    cert_issued_at INTEGER NOT NULL DEFAULT 0,
+    cert_expires_at INTEGER NOT NULL DEFAULT 0,
     token_hash TEXT UNIQUE,
     grant_seq INTEGER NOT NULL DEFAULT 0,
     protocol_version INTEGER NOT NULL DEFAULT 1,
@@ -116,6 +131,8 @@ CREATE TABLE IF NOT EXISTS devices (
     excluded_account_id TEXT NOT NULL DEFAULT '',
     -- The exclusive card this computer uses; '' until one is first delivered.
     exclusive_current_id TEXT NOT NULL DEFAULT '',
+    exclusive_switch_reason TEXT NOT NULL DEFAULT '',
+    exclusive_switch_at INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','revoked')),
     last_seen_at INTEGER NOT NULL DEFAULT 0,
     last_client_seen_at INTEGER NOT NULL DEFAULT 0,
@@ -151,6 +168,7 @@ CREATE TABLE IF NOT EXISTS grants (
     starts_at INTEGER NOT NULL,
     ends_at INTEGER NOT NULL,
     last_ack_generation INTEGER NOT NULL DEFAULT 0,
+    last_ack_at INTEGER NOT NULL DEFAULT 0,
     return_uploaded_gen INTEGER NOT NULL DEFAULT 0,
     last_push_at INTEGER NOT NULL DEFAULT 0,
     return_outcome TEXT NOT NULL DEFAULT '',
@@ -199,7 +217,14 @@ CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
     role TEXT NOT NULL CHECK(role IN ('platform','tenant')),
     tenant_id TEXT NOT NULL DEFAULT '',
-    expires_at INTEGER NOT NULL
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    seen_at INTEGER NOT NULL DEFAULT 0,
+    -- When the second factor was last proved; needed for changes to money.
+    verified_at INTEGER NOT NULL DEFAULT 0,
+    ip TEXT NOT NULL DEFAULT '',
+    agent TEXT NOT NULL DEFAULT '',
+    restricted TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
 
@@ -227,6 +252,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_swap_requests_tenant_pending ON swap_reque
 
 -- 客户端上报（用户主动反馈 / 崩溃 / 错误提示处一键上报）
 CREATE TABLE IF NOT EXISTS client_reports (
+    version INTEGER NOT NULL DEFAULT 1,
     id TEXT PRIMARY KEY,                 -- 对用户展示的短编号，如 R-7K3F9Q（大写，无易混字符）
     request_hash TEXT NOT NULL UNIQUE,
     tenant_id TEXT NOT NULL DEFAULT '',  -- 未认证上报为空
@@ -300,13 +326,16 @@ CREATE TABLE IF NOT EXISTS exclusive_accounts (
     at_expires_at INTEGER NOT NULL DEFAULT 0,
     authorized_at INTEGER NOT NULL DEFAULT 0,
     needs_relogin INTEGER NOT NULL DEFAULT 0,
-    -- 0 after an interactive login until a complete quota sample confirms it.
+    -- Retired: a saved login is enough to deliver a card.
     login_verified INTEGER NOT NULL DEFAULT 0,
     quota_json TEXT NOT NULL DEFAULT '',
     quota_updated_at INTEGER NOT NULL DEFAULT 0,
     quota_error TEXT NOT NULL DEFAULT '',
     sample_id TEXT NOT NULL DEFAULT '',
-    checked_at INTEGER NOT NULL DEFAULT 0
+    checked_at INTEGER NOT NULL DEFAULT 0,
+    -- Service starts at delivery. Until then ends_at is a far-future placeholder.
+    service_days INTEGER NOT NULL DEFAULT 28 CHECK(service_days>0),
+    service_started_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_exclusive_owner ON exclusive_accounts(tenant_id, ends_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_exclusive_identity ON exclusive_accounts(chatgpt_account_id, chatgpt_user_id)
@@ -324,3 +353,55 @@ WHEN EXISTS (SELECT 1 FROM exclusive_accounts x WHERE x.email=trim(NEW.email)
     OR (x.chatgpt_account_id<>'' AND x.chatgpt_account_id=NEW.chatgpt_account_id AND (NEW.chatgpt_user_id='' OR x.chatgpt_user_id=NEW.chatgpt_user_id))
     OR (x.rt_fingerprint<>'' AND x.rt_fingerprint=NEW.rt_fingerprint))
 BEGIN SELECT RAISE(ABORT, 'exclusive_identity_conflict'); END;
+
+-- Account metadata edits also change pool membership.
+CREATE TRIGGER IF NOT EXISTS pool_edit_version AFTER UPDATE OF name,description,show_active_users ON pools
+WHEN NEW.name<>OLD.name OR NEW.description<>OLD.description OR NEW.show_active_users<>OLD.show_active_users
+BEGIN UPDATE pools SET version=version+1 WHERE id=NEW.id; END;
+CREATE TRIGGER IF NOT EXISTS pool_member_added AFTER INSERT ON pool_accounts
+BEGIN UPDATE pools SET version=version+1 WHERE id=NEW.pool_id; END;
+CREATE TRIGGER IF NOT EXISTS pool_member_removed AFTER DELETE ON pool_accounts
+BEGIN UPDATE pools SET version=version+1 WHERE id=OLD.pool_id; END;
+
+-- Sanitized batch-import reconciliation receipts (never stores tokens, raw JSON or proxy secrets).
+CREATE TABLE IF NOT EXISTS import_receipts (
+    actor_key TEXT NOT NULL,
+    client_batch_id TEXT NOT NULL,
+    item_index INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending','committed','failed','unknown','interrupted')),
+    account_id TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (actor_key, client_batch_id, item_index)
+);
+CREATE INDEX IF NOT EXISTS idx_import_receipts_updated ON import_receipts(updated_at);
+
+-- Rules survive removing and re-adding members: the stable key is the
+-- customer and allocation, never a grant, credential or device.
+CREATE TABLE IF NOT EXISTS budget_rules (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    scope TEXT NOT NULL CHECK(scope IN ('pool','account')),
+    target_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('off','observe','enforce')),
+    version INTEGER NOT NULL,
+    policy TEXT NOT NULL,
+    next_policy TEXT NOT NULL DEFAULT '',
+    start_ms INTEGER NOT NULL,
+    end_at INTEGER NOT NULL,
+    extra INTEGER NOT NULL DEFAULT 0,
+    calibration TEXT NOT NULL DEFAULT '',
+    cap INTEGER NOT NULL CHECK(cap>=0),
+    spent INTEGER NOT NULL DEFAULT 0 CHECK(spent>=0),
+    checked_at INTEGER NOT NULL DEFAULT 0,
+    generation TEXT NOT NULL DEFAULT '',
+    revision INTEGER NOT NULL DEFAULT 0,
+    uncertain INTEGER NOT NULL DEFAULT 0,
+    uncertain_reason TEXT NOT NULL DEFAULT '',
+    frozen INTEGER NOT NULL DEFAULT 0,
+    enforced INTEGER NOT NULL DEFAULT 0,
+    exhaustion_seq INTEGER NOT NULL DEFAULT 0,
+    exhaustion_latched INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(tenant_id,scope,target_id)
+);

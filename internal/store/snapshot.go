@@ -79,6 +79,7 @@ type TenantPoolSnapshot struct {
 }
 
 type PoolSnapshot struct {
+	Version     int64    `json:"version,omitempty"`
 	ID          string   `json:"id"`
 	Name        string   `json:"name"`
 	Description string   `json:"description"`
@@ -129,6 +130,12 @@ type AccountSnapshot struct {
 }
 
 type DeviceSnapshot struct {
+	CertIssuedAt    string `json:"certIssuedAt,omitempty"`
+	CertExpiresAt   string `json:"certExpiresAt,omitempty"`
+	ActiveGrants    int    `json:"activeGrants"`
+	StandbyGrants   int    `json:"standbyGrants"`
+	ReturningGrants int    `json:"returningGrants"`
+
 	ID              string  `json:"id"`
 	TenantID        string  `json:"tenantId"`
 	TenantName      string  `json:"tenantName"`
@@ -145,8 +152,13 @@ type DeviceSnapshot struct {
 	AppInfo         AppInfo `json:"appInfo"`
 	CreatedAt       string  `json:"createdAt"`
 	// The exclusive card this computer uses, for an exclusive owner.
-	ExclusiveCurrentID    string `json:"exclusiveCurrentId,omitempty"`
-	ExclusiveAllExhausted bool   `json:"exclusiveAllExhausted,omitempty"`
+	ExclusiveCurrentID     string `json:"exclusiveCurrentId,omitempty"`
+	ExclusiveAllExhausted  bool   `json:"exclusiveAllExhausted,omitempty"`
+	ExclusiveDeliveryState string `json:"exclusiveDeliveryState,omitempty"` // selected | pending_sync | confirmed | revoked
+	ExclusiveConfirmedAt   string `json:"exclusiveConfirmedAt,omitempty"`
+	// Why and when this computer last changed cards. Empty if it never has.
+	ExclusiveLastSwitchReason string `json:"exclusiveLastSwitchReason,omitempty"`
+	ExclusiveLastSwitchAt     string `json:"exclusiveLastSwitchAt,omitempty"`
 }
 
 type GrantSnapshot struct {
@@ -319,9 +331,9 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	// Pools
 	var pRows *sql.Rows
 	if tenantID == "" {
-		pRows, err = tx.Query(`SELECT id, name, description, created_at FROM pools ORDER BY created_at DESC`)
+		pRows, err = tx.Query(`SELECT id, name, description, created_at, version FROM pools ORDER BY created_at DESC`)
 	} else {
-		pRows, err = tx.Query(`SELECT p.id, p.name, p.description, p.created_at FROM pools p JOIN tenant_pools tp ON tp.pool_id = p.id
+		pRows, err = tx.Query(`SELECT p.id, p.name, p.description, p.created_at, 0 FROM pools p JOIN tenant_pools tp ON tp.pool_id = p.id
 			WHERE tp.tenant_id = ? AND (tp.expires_at = 0 OR tp.expires_at > ?) ORDER BY p.created_at DESC`, tenantID, now)
 	}
 	if err != nil {
@@ -330,7 +342,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	for pRows.Next() {
 		var ps PoolSnapshot
 		var created int64
-		if err := pRows.Scan(&ps.ID, &ps.Name, &ps.Description, &created); err != nil {
+		if err := pRows.Scan(&ps.ID, &ps.Name, &ps.Description, &created, &ps.Version); err != nil {
 			pRows.Close()
 			return snap, err
 		}
@@ -349,7 +361,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 			`SELECT a.id, a.label, a.email, a.chatgpt_account_id, a.plan_type, a.dispatch_mode, a.mode, a.refresh_owner, a.generation,
 			        a.proxy_url, a.has_refresh_token, a.max_shared,
 			        (SELECT count(*) FROM grants g WHERE g.account_id=a.id AND g.status IN ('active','standby','returning')),
-			        (SELECT count(DISTINCT g.tenant_id) FROM grants g WHERE g.account_id=a.id AND g.status IN ('active','standby','returning')),
+			        (SELECT count(DISTINCT g.tenant_id) FROM grants g WHERE g.account_id=a.id AND g.status='active'),
 			        a.at_expires_at, a.last_refresh_at, a.last_error, a.quota_json, a.quota_updated_at, a.created_at
 			 FROM accounts a WHERE a.deleted_at=0 AND a.exclusive_id IS NULL ORDER BY a.created_at DESC`,
 		)
@@ -358,7 +370,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 			`SELECT a.id, a.label, a.email, a.chatgpt_account_id, a.plan_type, a.dispatch_mode, a.mode, a.refresh_owner, a.generation,
 			        '', a.has_refresh_token, a.max_shared,
 			        (SELECT count(*) FROM grants g WHERE g.account_id=a.id AND g.tenant_id=? AND g.status IN ('active','standby','returning')),
-			        (SELECT count(DISTINCT g.tenant_id) FROM grants g WHERE g.account_id=a.id AND g.status IN ('active','standby','returning')),
+			        (SELECT count(DISTINCT g.tenant_id) FROM grants g WHERE g.account_id=a.id AND g.status='active'),
 			        a.at_expires_at, a.last_refresh_at, a.last_error, a.quota_json, a.quota_updated_at, a.created_at
 			 FROM accounts a
 			 WHERE a.deleted_at=0 AND a.exclusive_id IS NULL AND a.id IN (
@@ -443,7 +455,10 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	// Devices
 	dRows, err := tx.Query(
 		`SELECT d.id, d.tenant_id, t.name, d.name, d.os, d.arch, d.hostname, d.cert_fingerprint, d.status,
-		        max(d.last_seen_at, d.last_client_seen_at), d.app_info_json, d.created_at, d.last_client_seen_at, d.client_local_state, d.dispatch_enabled, d.exclusive_current_id
+		        max(d.last_seen_at, d.last_client_seen_at), d.app_info_json, d.created_at, d.last_client_seen_at, d.client_local_state, d.dispatch_enabled, d.exclusive_current_id,d.exclusive_switch_reason,d.exclusive_switch_at,d.cert_issued_at,d.cert_expires_at,
+ (SELECT count(*) FROM grants g WHERE g.device_id=d.id AND g.status='active'),
+ (SELECT count(*) FROM grants g WHERE g.device_id=d.id AND g.status='standby'),
+ (SELECT count(*) FROM grants g WHERE g.device_id=d.id AND g.status='returning')
 		 FROM devices d JOIN tenants t ON t.id = d.tenant_id
 		 WHERE (? = '' OR d.tenant_id = ?)
 		 ORDER BY d.created_at DESC`, tenantID, tenantID,
@@ -455,14 +470,18 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	for dRows.Next() {
 		var ds DeviceSnapshot
 		var fp sql.NullString
-		var lastSeen, created, clientSeen int64
+		var lastSeen, created, clientSeen, switched, issued, expires int64
 		var enabled bool
 		var appRaw string
-		if err := dRows.Scan(&ds.ID, &ds.TenantID, &ds.TenantName, &ds.Name, &ds.OS, &ds.Arch, &ds.Hostname, &fp, &ds.Status, &lastSeen, &appRaw, &created, &clientSeen, &ds.LocalState, &enabled, &ds.ExclusiveCurrentID); err != nil {
+		if err := dRows.Scan(&ds.ID, &ds.TenantID, &ds.TenantName, &ds.Name, &ds.OS, &ds.Arch, &ds.Hostname, &fp, &ds.Status, &lastSeen, &appRaw, &created, &clientSeen, &ds.LocalState, &enabled, &ds.ExclusiveCurrentID, &ds.ExclusiveLastSwitchReason, &switched, &issued, &expires, &ds.ActiveGrants, &ds.StandbyGrants, &ds.ReturningGrants); err != nil {
 			dRows.Close()
 			return snap, err
 		}
 		ds.CertFingerprint = fp.String
+		if switched > 0 {
+			ds.ExclusiveLastSwitchAt = FormatTime(switched)
+		}
+		ds.CertIssuedAt, ds.CertExpiresAt = FormatTime(issued), FormatTime(expires)
 		ds.LastSeenAt = FormatTime(lastSeen)
 		ds.CreatedAt = FormatTime(created)
 		ds.Hosting = ds.Status == "active" && onlineFn != nil && onlineFn(ds.ID)
@@ -497,11 +516,46 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 			autoSwitch[ts.ID] = ts.ExclusiveAutoSwitch
 		}
 	}
+	type exclDelivery struct {
+		accountID string
+		ackGen    int64
+		cardGen   int64
+		lastPush  int64
+		lastAck   int64
+		status    string
+	}
+	exclByDevice := map[string]exclDelivery{}
+	exRows, err := tx.Query(
+		`SELECT g.device_id, g.account_id, g.last_ack_generation, x.generation, g.last_push_at, g.last_ack_at, g.status
+		 FROM grants g
+		 JOIN exclusive_accounts x ON x.id = g.account_id
+		 WHERE (? = '' OR g.tenant_id = ?) AND g.status IN ('active','returning')`, tenantID, tenantID,
+	)
+	if err != nil {
+		return snap, err
+	}
+	for exRows.Next() {
+		var devID string
+		var d exclDelivery
+		if err := exRows.Scan(&devID, &d.accountID, &d.ackGen, &d.cardGen, &d.lastPush, &d.lastAck, &d.status); err != nil {
+			exRows.Close()
+			return snap, err
+		}
+		exclByDevice[devID] = d
+	}
+	if err := exRows.Err(); err != nil {
+		return snap, err
+	}
 	for i := range snap.Devices {
 		ds := &snap.Devices[i]
 		auto, exclusive := autoSwitch[ds.TenantID]
-		if !exclusive || ds.Status != "active" {
+		if !exclusive {
+			ds.ExclusiveCurrentID, ds.ExclusiveLastSwitchReason, ds.ExclusiveLastSwitchAt = "", "", ""
+			continue
+		}
+		if ds.Status != "active" {
 			ds.ExclusiveCurrentID = ""
+			ds.ExclusiveDeliveryState = "revoked"
 			continue
 		}
 		// The owner's list omits an expired selection that still decides the choice.
@@ -511,6 +565,19 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		}
 		ds.ExclusiveCurrentID = choice.current
 		ds.ExclusiveAllExhausted = auto && choice.exhausted()
+		if ds.ExclusiveCurrentID == "" {
+			continue
+		}
+		del, hasDel := exclByDevice[ds.ID]
+		switch {
+		case hasDel && del.accountID == ds.ExclusiveCurrentID && del.status == GrantStatusActive && del.ackGen > 0 && del.ackGen == del.cardGen:
+			ds.ExclusiveDeliveryState = "confirmed"
+			ds.ExclusiveConfirmedAt = FormatTime(del.lastAck)
+		case hasDel && del.accountID == ds.ExclusiveCurrentID && del.lastPush > 0:
+			ds.ExclusiveDeliveryState = "pending_sync"
+		default:
+			ds.ExclusiveDeliveryState = "selected"
+		}
 	}
 	if tenantID != "" {
 		for i := range snap.Accounts {
@@ -590,17 +657,8 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	// Audit logs are an administrator-only record. Tenant snapshots (portal,
 	// desktop helper) always carry an empty list so no activity history leaks.
 	if role == "platform" {
-		// Every page with exit addresses that is opened leaves a record. They
-		// are listed separately, see EgressViews, or they would hide the rest.
-		lRows, err := tx.Query(
-			`SELECT id, tenant_id, actor, action, target_type, target_id, detail, at
-			 FROM audit_logs WHERE (? = '' OR tenant_id = ?) AND action NOT LIKE 'egress.view%'
-			 ORDER BY at DESC, rowid DESC LIMIT 200`, tenantID, tenantID,
-		)
+		snap.AuditLogs, _, err = s.auditLogsTx(tx, HistoryFilter{TenantID: tenantID, Limit: 200}, false)
 		if err != nil {
-			return snap, err
-		}
-		if snap.AuditLogs, err = s.auditRows(lRows, snap.AuditLogs); err != nil {
 			return snap, err
 		}
 	}

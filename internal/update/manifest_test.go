@@ -3,6 +3,7 @@ package update
 import (
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -35,6 +36,38 @@ func TestWindowsManifest(t *testing.T) {
 			if err := m.Validate(); !errors.Is(err, ErrInvalidManifest) {
 				t.Fatalf("accepted %+v: %v", bad, err)
 			}
+		}
+	}
+}
+
+func TestManifestPublishLimits(t *testing.T) {
+	m := ReleaseManifest{Version: "1.2.3", Build: 2, PublishedAt: "2026-01-01T00:00:00Z"}
+	if m.Validate() != nil || m.ValidateForPublish() == nil {
+		t.Fatal("empty reader probe must not be publishable")
+	}
+	name := ArtifactPrefix(m.Version, m.Build, sum(nil)) + ".dmg"
+	m.DMG = &DMGArtifact{Filename: name, URL: "/downloads/" + name, SHA256: sum(nil), Size: 1}
+	for _, v := range []string{"1.2.4", "1.2", "01.0.0", "1.2.3-rc.01"} {
+		m.MinVersion = v
+		if m.ValidateForPublish() == nil {
+			t.Fatalf("accepted minVersion %q", v)
+		}
+	}
+	m.MinVersion = m.Version
+	m.Notes = "<>&"
+	base, err := m.MarshalForPublish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range []int{MaxManifestBytes - 1, MaxManifestBytes, MaxManifestBytes + 1} {
+		m.Notes = "<>&" + strings.Repeat("x", size-len(base))
+		raw, err := m.MarshalForPublish()
+		if size > MaxManifestBytes {
+			if err == nil || !strings.Contains(err.Error(), strconv.Itoa(size)) {
+				t.Fatalf("expected measured size, got %v", err)
+			}
+		} else if err != nil || len(raw) != size || raw[size-1] != '\n' {
+			t.Fatalf("size %d: got %d, %v", size, len(raw), err)
 		}
 	}
 }

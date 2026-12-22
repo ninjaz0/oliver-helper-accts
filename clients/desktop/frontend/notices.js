@@ -11,7 +11,7 @@ export class NoticeQueue {
     this.page = 0;
     this.prevKeys = new Set();
     this.shownPriority = Infinity;
-    this.doneSince = 0;
+    this.doneSince = new Map();
   }
 
   /**
@@ -28,6 +28,7 @@ export class NoticeQueue {
   /** Priority 7: transient info / success that disappears after ttl. */
   info(text, { tone = 'success', action, actionLabel, onAction, ttl } = {}) {
     const id = 'info:' + ++noticeSeq;
+    if (action) this.local = this.local.filter(n => n.localAction !== action);
     const ic = tone === 'success' ? 'check-circle' : 'info';
     this.local.push({ id, priority: 7, tone, icon: ic, text, actionLabel, onAction, localAction: action });
     setTimeout(() => this.dismiss(id), ttl || (onAction ? 8000 : 4000));
@@ -45,6 +46,8 @@ export class NoticeQueue {
       this.onChange();
       return;
     }
+    const dismissed = this.local.find(n => n.id === id);
+    if (dismissed && dismissed.text === this.lastErrorShown) this.lastErrorDismissed = dismissed.text;
     const before = this.local.length;
     this.local = this.local.filter((n) => n.id !== id);
     if (this.local.length !== before) this.onChange();
@@ -61,8 +64,20 @@ export class NoticeQueue {
    * opts.readOnly: Go notices keep their text but lose write actions (contract §5).
    */
   items(view, coreError, opts = {}) {
-    this.local = this.local.filter((n) => !(n.until && n.until(view)));
+    if (this.identity !== opts.identity) {
+      if (this.identity !== undefined) this.local = [];
+      this.identity = opts.identity;
+      this.lastErrorDismissed = this.deferred = null;
+      this.doneSince.clear();
+      this.prevKeys.clear();
+      this.page = 0;
+    }
+    const done = new Set();
+    const pending = view?.lifecycle?.pendingReturn;
+    this.local = this.local.filter(n => !n.until?.(view) && !opts.exclude?.has(n.text) &&
+      n.text !== coreError && !(pending && (pending.text === n.text || /归还.*待核实/.test(n.text))));
     const list = [];
+    if (opts.readError) list.push({ id: 'retry', priority: 0, text: opts.readError, tone: 'warn', actionLabel: '重试', onAction: opts.retry });
     if (coreError) list.push({ id: 'core_error', priority: 3, tone: 'danger', icon: 'alert-circle', text: coreError });
     // Only the Go view knows when a failure is relevant and safe to show.
     const notices = view?.notices || [];
@@ -72,26 +87,31 @@ export class NoticeQueue {
     this.waiting = view?.lifecycle?.desktopPhase;
     if (this.deferred !== this.waiting) this.deferred = null;
     const failure = notices.find(n => n.id === 'last_error');
-    if (failure?.text !== this.lastErrorShown) this.lastErrorDismissed = '';
+    const errorVersion = JSON.stringify([failure?.text, failure?.action, failure?.tone, this.waiting, opts.batch]);
+    if (errorVersion !== this.errorVersion) this.lastErrorDismissed = '';
+    this.errorVersion = errorVersion;
     this.lastErrorShown = failure?.text;
     for (let n of notices) {
       if (n.id === 'last_error') continue;
       if (n.id === 'desktop_transition' && ['waiting_install', 'waiting_personal'].includes(this.waiting)) {
         if (this.deferred) continue;
-        n = { ...n, defer: true };
+        n = { ...n, text: (n.text || '') + '退出 ChatGPT 后自动重试。', defer: true };
       }
       if (opts.exclude && !n.stepper && (opts.exclude.has('id:' + n.id) || opts.exclude.has(n.text))) continue;
       if (opts.readOnly && n.action && !READONLY_SAFE_ACTIONS.has(n.action)) n = { ...n, action: '', actionLabel: '' };
       if (n.stepper && n.stepper.done) {
-        if (!this.doneSince) {
-          this.doneSince = Date.now();
-          setTimeout(() => this.onChange(), 1600);
+        const key = JSON.stringify([opts.batch, n.id, n.action, n.stepper.title]);
+        done.add(key);
+        if (!this.doneSince.has(key)) {
+          this.doneSince.set(key, Date.now());
+          setTimeout(() => this.onChange(), 1800)?.unref?.();
         }
-        if (Date.now() - this.doneSince > 1500) continue;
+        if (Date.now() - this.doneSince.get(key) >= 1800) continue;
       }
       list.push(n);
     }
-    if (!list.some((n) => n.stepper && n.stepper.done)) this.doneSince = 0;
+    for (const key of this.doneSince.keys()) if (!done.has(key)) this.doneSince.delete(key);
+    this.local = this.local.filter(local => !list.some(n => n.text === local.text));
     if (opts.egress) {
       list.push({ id: 'egress', priority: 6, tone: 'info', icon: 'info', dismissible: true, actionLabel: '查看说明',
         text: '从此版本起，服务器可在登录期间记录本机的公网 IP，供管理员查看。' });
@@ -106,8 +126,10 @@ export class NoticeQueue {
     list.sort((a, b) => a.priority - b.priority);
 
     // A newly arrived item that outranks the one on screen jumps back to page 1.
-    const keys = new Set(list.map((n) => n.id));
-    if (list.some((n) => !this.prevKeys.has(n.id) && n.priority < this.shownPriority)) this.page = 0;
+    const key = n => JSON.stringify([n.id, opts.batch, this.waiting, n.action, n.priority, n.tone,
+      n.stepper?.steps?.map(step => step.state), n.stepper?.failed, n.priority <= 2 || n.tone === 'danger' ? n.text : '']);
+    const keys = new Set(list.map(key));
+    if (list.some((n) => !this.prevKeys.has(key(n)) && n.priority < this.shownPriority)) this.page = 0;
     this.prevKeys = keys;
     if (this.page >= list.length) this.page = 0;
     this.shownPriority = list.length ? list[this.page].priority : Infinity;

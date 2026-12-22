@@ -300,7 +300,7 @@ func (s *Store) CheckDelivery(id, gid string, seq, gen int64, stateOnly, legacy 
  AND (d.protocol_version=1 OR t.access_mode='pool_free' OR g.account_id=CASE WHEN t.access_mode='single' THEN t.single_account_id ELSE t.current_account_id END)
  AND (a.exclusive_id IS NULL OR (t.user_kind='exclusive' AND t.status='active' AND g.kind='share' AND d.exclusive_current_id=a.exclusive_id
  AND EXISTS(SELECT 1 FROM exclusive_accounts x WHERE x.id=a.exclusive_id AND x.tenant_id=t.id
- AND x.generation=a.generation AND x.needs_relogin=0 AND x.login_verified=1 AND x.ends_at=g.ends_at AND x.at_expires_at>?)))
+ AND x.generation=a.generation AND x.needs_relogin=0 AND x.ends_at=g.ends_at AND x.at_expires_at>?)))
  AND d.dispatch_enabled=1 AND d.excluded_account_id<>g.account_id AND a.generation=?`, gid, id, now, gen).Scan(&current, &ends, &firstPush, &acknowledged)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && (stateOnly != acknowledged || !legacy && seq != current) {
 		return 0, 0, s.rejectContact(tx, ErrConflict)
@@ -343,12 +343,14 @@ func (s *Store) RecordGrantPush(gid string) error {
 }
 
 func (s *Store) RecordGrantAck(gid, id string, gen int64) error {
-	tx, _, err := s.beginContact(id)
+	tx, now, err := s.beginContact(id)
 	if err != nil {
 		return err
 	}
 	defer s.rollbackTx(tx)
-	_, err = tx.Exec(`UPDATE grants SET last_ack_generation=MAX(last_ack_generation,?) WHERE id=? AND device_id=? AND status IN ('active','returning') AND ? <= (SELECT generation FROM accounts WHERE id=grants.account_id)`, gen, gid, id, gen)
+	_, err = tx.Exec(`UPDATE grants SET last_ack_generation=?1,last_ack_at=?2
+		WHERE id=?3 AND device_id=?4 AND status IN ('active','returning') AND ?1>=last_ack_generation
+		AND ?1 <= (SELECT generation FROM accounts WHERE id=grants.account_id)`, gen, now, gid, id)
 	if err != nil {
 		return err
 	}

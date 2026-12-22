@@ -81,6 +81,10 @@ func TestCalibratePlusFromObservedUsage(t *testing.T) {
 		t.Fatal("unselected account", c)
 	}
 	c := run("a", "a")
+	detailed, parts, err := s.CalibratePlusDetails([]string{"a", "a", "b"}, nil)
+	if err != nil || !reflect.DeepEqual(c, detailed) || len(parts) != 2 || parts[0].AccountID != "a" || parts[0].Samples != 3 || parts[1].Samples != 0 || parts[1].Reason == "" {
+		t.Fatal(detailed, parts, err)
+	}
 	if !c.Ready || c.Error != 0 || c.Accounts != 1 || c.Samples != 3 || c.ValidationSamples != 1 || c.Version == "" || c.Capacity != 100000 || c.Reference != "gpt-5" {
 		t.Fatal(c)
 	}

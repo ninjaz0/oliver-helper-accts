@@ -63,6 +63,9 @@ type StatusSnapshot struct {
 	EnabledByServer     bool     `json:"enabledByServer"`
 	CollectorVersion    string   `json:"collectorVersion"`
 	LastSyncAt          string   `json:"lastSyncAt,omitempty"`
+	BacklogFiles        int64    `json:"backlogFiles,omitempty"`
+	OldestPendingAt     string   `json:"oldestPendingAt,omitempty"`
+	CoverageGapReason   string   `json:"coverageGapReason,omitempty"`
 	PendingOutbox       int      `json:"pendingOutbox"`
 	CoveredSeconds24h   int64    `json:"coveredSeconds24h"`
 	DroppedOutbox       int64    `json:"droppedOutbox"`

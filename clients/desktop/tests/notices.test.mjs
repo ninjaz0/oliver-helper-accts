@@ -51,3 +51,38 @@ test('defer a refused quit until the window reopens, without hiding cleanup', ()
   v.lifecycle.desktopPhase = 'waiting_cleanup';
   assert.equal(queue.items(v).length, 1);
 });
+
+test('a completed stepper expires once per source batch, even at clock zero', t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
+  const q = new NoticeQueue(() => {});
+  const v = { notices: [{ id: 'return', priority: 1, stepper: { done: true } }] };
+  assert.equal(q.items(v).length, 1);
+  t.mock.timers.tick(1800);
+  assert.deepEqual(q.items(v), []);
+  t.mock.timers.tick(100);
+  assert.deepEqual(q.items(v), []);
+  assert.equal(q.items(v, '', { batch: 2 }).length, 1);
+});
+
+test('one dismissal covers local and pushed copies, but not another login', () => {
+  const q = new NoticeQueue(() => {});
+  q.error(failure.text);
+  const items = q.items(view, '', { identity: 'A' });
+  q.dismiss(items[0].id);
+  assert.deepEqual(q.items(view, '', { identity: 'A' }), []);
+  assert.equal(q.items(view, '', { identity: 'B' }).length, 1);
+});
+
+test('pending lifecycle consumes the local error and a changed failure takes priority', () => {
+  const q = new NoticeQueue(() => {});
+  q.error('归还结果待核实');
+  assert.deepEqual(q.items({ lifecycle: { pendingReturn: {} } }), []);
+  assert.deepEqual(q.items({}), []);
+  const v = { notices: [failure, { id: 'hint', priority: 6, text: '提醒' }] };
+  q.items(v);
+  q.next();
+  q.items(v);
+  assert.equal(q.page, 1);
+  q.items({ notices: [{ ...failure, text: '新的失败' }, v.notices[1]] });
+  assert.equal(q.page, 0);
+});

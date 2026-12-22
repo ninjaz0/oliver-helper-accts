@@ -44,9 +44,17 @@ const liveWindow = (card, seconds, now) => {
     !(w.resetAt && !(Date.parse(w.resetAt) > now)) ? w : null;
 };
 
-/** A required window last read at 0% before its reset: the card cannot be used now. */
+// Match the service's ExclusiveSampleTTL. Historical values remain useful as
+// readings but cannot prove that a card is exhausted or ready for auto-switch.
+const SAMPLE_MS = 60000;
+function trustedQuota(card, now) {
+  const age = now - Date.parse(card.quotaUpdatedAt);
+  const windows = requiredWindows(card);
+  return card.status === 'assigned' && !card.quotaError && age >= 0 && age < SAMPLE_MS &&
+    windows.length > 0 && windows.every(seconds => liveWindow(card, seconds, now));
+}
 export function exclusiveExhausted(card, now) {
-  return requiredWindows(card).some((seconds) => liveWindow(card, seconds, now)?.remaining === 0);
+  return trustedQuota(card, now) && requiredWindows(card).some(seconds => liveWindow(card, seconds, now).remaining === 0);
 }
 
 const isUsable = (card, now) => card.status === 'assigned' && Date.parse(card.endsAt) > now;
@@ -57,8 +65,7 @@ function stateText(card, now) {
       Date.parse(card.endsAt) <= now ? '已到期' : '不可用';
   }
   if (exclusiveExhausted(card, now)) return '额度已用完';
-  // Without one current reading the card may work, but its quota is not known.
-  return requiredWindows(card).some((seconds) => liveWindow(card, seconds, now)) ? '可用' : '额度待更新';
+  return trustedQuota(card, now) ? '可用' : '额度待核验';
 }
 
 function blockedText(card, now) {
@@ -87,7 +94,7 @@ const watching = () => !document.hidden && document.hasFocus();
  * Secrets live only in this closure, for the card on screen, while the window
  * has focus.
  */
-export function createExclusiveCard({ op, onError, redraw }) {
+export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit }) {
   let view = null, busy = null, shown = false;
   let viewed = '', picked = false;    // the card on screen, and whether the user chose it
   let password = null;                // {value, until}
@@ -95,18 +102,28 @@ export function createExclusiveCard({ op, onError, redraw }) {
   let codeError = '', retryAt = 0;
   let asking = 0, reading = false;    // current code request; a password request is running
   let epoch = 0;                      // moves when the card or the focus changes
-  let copied = '';
+  let copied = '', copySeq = 0, autoStatus = '', refreshStatus = '';
+  let windowVisible = true, menu = false, focused = true, menuKey, cardKey, autoExpected;
+  let copyNotice;
+  const visible = () => windowVisible && focused && shown && watching();
+  const same = (turn, id) => turn === epoch && id === viewed && visible() && !menu && !accountsLocked(view);
   let redrawTimer, tickTimer, copiedTimer;
   let dom = {};
   let autoRow, autoToggle;
 
   const cards = () => (view?.exclusiveAccounts || []).slice().sort(byTerm);
   const current = () => cards().find((a) => a.id === viewed);
-  const signing = () => busy === 'exclusive-login' || busy === 'exclusive-logout';
+  const signing = () => !!view?.exclusiveSwitching || busy === 'exclusive-login' || busy === 'exclusive-logout';
   /** The login details of this card may be on screen now. */
-  const open = (card) => shown && !!card && isUsable(card, viewNow(view)) && !signing();
+  const open = (card) => visible() && !menu && !accountsLocked(view) && !!card && isUsable(card, viewNow(view)) && !signing();
 
   function forget() {
+    clearTimeout(copiedTimer);
+    copySeq++;
+    reading = false;
+    copied = refreshStatus = autoStatus = '';
+    autoExpected = undefined;
+    if (copyNotice) copyNotice.textContent = '';
     password = code = null;
     codeError = '';
     retryAt = 0;
@@ -115,7 +132,7 @@ export function createExclusiveCard({ op, onError, redraw }) {
   }
 
   function choose(id) {
-    if (id === viewed) return;
+    if (id === viewed || !cards().some(a => a.id === id)) return;
     forget();
     copied = '';
     viewed = id;
@@ -127,9 +144,7 @@ export function createExclusiveCard({ op, onError, redraw }) {
 
   // Offline, both fields go away together and a code read retries.
   function offline() {
-    password = code = null;
-    asking++;
-    epoch++;
+    forget();
     retryAt = elapsed() + RETRY_MS;
     codeError = OFFLINE;
   }
@@ -141,7 +156,7 @@ export function createExclusiveCard({ op, onError, redraw }) {
     const start = elapsed();
     try {
       const res = await call('exclusive_secret', { id, field: 'code' });
-      if (turn !== asking || !watching()) return;
+      if (turn !== asking || id !== viewed || !open(current())) return;
       if (!/^\d{6}$/.test(res?.value)) throw new Error('服务器响应无效，请稍后重试');
       // Counting from the request start never shows a code past its end.
       code = { value: res.value, until: start + Math.min(PERIOD * 1000, Math.max(0, res.expiresInMs || 0)) };
@@ -151,7 +166,7 @@ export function createExclusiveCard({ op, onError, redraw }) {
       // An offline notice may still stand where the code belongs.
       if (had || !dom.code) redraw(); else paint();
     } catch (e) {
-      if (turn !== asking) return;
+      if (turn !== asking || id !== viewed || !open(current())) return;
       const before = codeError;
       if (isOffline(e)) offline();
       else {
@@ -167,6 +182,7 @@ export function createExclusiveCard({ op, onError, redraw }) {
     if (password) return password.value;
     const turn = epoch;
     reading = true;
+    redraw();
     try {
       const res = await call('exclusive_secret', { id: card.id, field: 'password' });
       if (typeof res?.value !== 'string' || !res.value) throw new Error('服务器响应无效，请稍后重试');
@@ -175,38 +191,48 @@ export function createExclusiveCard({ op, onError, redraw }) {
       if (turn !== epoch) return null;
       if (!isOffline(e)) throw e;
       offline();
+      redraw();
       return null;
-    } finally { reading = false; }
+    } finally { if (turn === epoch) reading = false; }
   }
 
   async function togglePassword(card) {
-    if (reading) return;
+    if (watching()) focused = true;
+    if (reading || !open(card) || viewed !== card.id) return;
+    const turn = epoch;
     if (password) { password = null; redraw(); return; }
     try {
       const value = await readPassword(card);
-      if (value != null) password = { value, until: elapsed() + PASSWORD_MS };
+      if (value != null && same(turn, card.id) && open(current())) password = { value, until: elapsed() + PASSWORD_MS };
     } catch (e) { onError(e.message); }
     redraw();
   }
 
   async function copy(kind, card) {
-    if (reading) return;
+    const turn = epoch;
+    if (!same(turn, card.id) || (kind !== 'email' && (reading || !open(card)))) return;
+    const seq = ++copySeq;
+    clearTimeout(copiedTimer);
+    copied = '';
+    const valid = () => seq === copySeq && same(turn, card.id) && (kind === 'email' || open(current()));
     try {
       let text = card.email;
       if (kind === 'password') text = await readPassword(card);
       if (kind === 'code') text = codeLeft() > CODE_GUARD ? code.value : null;
+      if (!valid()) return;
       if (text == null) { redraw(); return; }
       if (kind === 'email') await copyText(text);
       else {
         const end = kind === 'code' ? code.until - elapsed() : Date.parse(card.endsAt) - viewNow(view);
         await copySecret(text, Math.min(CLIP_MS, end));
       }
+      if (!valid()) return;
       copied = kind;
       clearTimeout(copiedTimer);
-      copiedTimer = setTimeout(() => { copied = ''; redraw(); }, COPIED_MS);
+      copiedTimer = setTimeout(() => { if (valid()) { copied = ''; redraw(); } }, COPIED_MS);
       copiedTimer?.unref?.();
-    } catch (e) { onError(e.message); }
-    redraw();
+    } catch (e) { if (valid()) onError(e.message); }
+    if (valid()) redraw();
   }
 
   const codeLeft = () => (code ? Math.max(0, Math.ceil((code.until - elapsed()) / 1000)) : 0);
@@ -221,7 +247,9 @@ export function createExclusiveCard({ op, onError, redraw }) {
     dom.code.classList.toggle('is-hidden', !left);
     dom.seconds.textContent = left ? String(left) : '';
     dom.arc.setAttribute('stroke-dashoffset', String(RING * (1 - left / PERIOD)));
-    dom.copyCode.disabled = left <= CODE_GUARD;
+    dom.copyCode.disabled = reading || left <= CODE_GUARD;
+    const hint = left > 0 && left <= CODE_GUARD ? '即将刷新，请稍候' : '';
+    if (dom.guard.textContent !== hint) dom.guard.textContent = hint;
   }
 
   function tick() {
@@ -249,14 +277,21 @@ export function createExclusiveCard({ op, onError, redraw }) {
   }
 
   function leave() {
+    focused = false;
     stopTick();
-    const had = password || code;
     forget();
-    if (had) redraw();
+    showMask();
+    paint();
+    if (menu) closeMenu();
+    if (shown) redraw();
+  }
+  function resume() {
+    focused = true;
+    if (shown && windowVisible) { redraw(); startTick(); }
   }
   window.addEventListener('blur', leave);
-  window.addEventListener('focus', () => startTick());
-  document.addEventListener('visibilitychange', () => (document.hidden ? leave() : startTick()));
+  window.addEventListener('focus', resume);
+  document.addEventListener('visibilitychange', () => document.hidden ? leave() : resume());
 
   // Redraw at the next expiry, reset or countdown step while cards are shown.
   function schedule(list, now) {
@@ -269,7 +304,9 @@ export function createExclusiveCard({ op, onError, redraw }) {
       }
       // Count down each second only before expiry; an expired card waits for a snapshot.
       const end = Date.parse(a.endsAt);
-      if (end > now && end - now < 60000) next = Math.min(next, 1000);
+      const staleAt = Date.parse(a.quotaUpdatedAt) + SAMPLE_MS;
+      if (end > now && staleAt > now) next = Math.min(next, staleAt - now + 10);
+      if (end > now) next = Math.min(next, end - now <= 60000 ? 1000 : end - now - 60000 + 20);
     }
     redrawTimer = setTimeout(redraw, Math.max(next, 250));
     redrawTimer?.unref?.();
@@ -280,7 +317,7 @@ export function createExclusiveCard({ op, onError, redraw }) {
   const act = (label, name, key, onClick, extra) => btn({
     icon: name, iconOnly: true, variant: 'ghost', size: 'sm', title: label, cls: 'xc-act', fkey: 'xc:' + key, onClick, ...extra,
   });
-  const copyButton = (kind, label, card, extra) => act(copied !== kind ? label : kind === 'email' ? '已复制' : '已复制，最多保留 15 秒',
+  const copyButton = (kind, label, card, extra) => act(copied !== kind ? label : kind === 'email' ? '已复制' : '已复制，最迟 15 秒后尝试清空，系统占用时自动重试',
     copied === kind ? 'check' : 'copy', 'copy-' + kind, () => copy(kind, card), extra);
 
   function identity(card, list, now) {
@@ -293,15 +330,36 @@ export function createExclusiveCard({ op, onError, redraw }) {
       }, ...who, icon('chevron-down'));
       b.addEventListener('click', () => {
         if (b.getAttribute('aria-expanded') === 'true') { closeMenu(); return; }
-        if (password) { password = null; showMask(); }
+        if (!visible() || viewed !== card.id || signing()) return;
+        menu = true;
+        stopTick();
+        forget();
+        showMask();
+        paint();
+        for (const [button, label] of [[dom.copyEmail, '复制邮箱'], [dom.copyPassword, '复制密码'], [dom.copyCode, '复制当前验证码']]) {
+          if (!button) continue;
+          button.replaceChildren(icon('copy'));
+          button.title = label;
+          button.setAttribute('aria-label', label);
+        }
+        const turn = epoch;
         openMenu(b, list.map((a) => ({
-          label: a.email, checked: a.id === viewed, onSelect: () => choose(a.id),
+          label: a.email, checked: a.id === viewed, onSelect: () => { if (turn === epoch && visible()) choose(a.id); },
           detail: planName(a) + ' · ' + stateText(a, now) + (a.email === view.installedEmail ? ' · 本机使用中' : ''),
-        })), true, row);
+        })), true, row, () => {
+          menu = false;
+          const restore = b;
+          queueMicrotask(() => {
+            if (!visible()) return;
+            const refocus = document.activeElement === restore || !restore?.isConnected && document.activeElement === document.body;
+            redraw();
+            if (refocus) document.querySelector('[data-fkey="xc:pick"],[data-fkey="xc:copy-email"]')?.focus();
+          });
+        });
       });
       row.append(b);
     } else row.append(h('div', { class: 'xc-pick' }, ...who));
-    row.append(copyButton('email', '复制邮箱', card));
+    row.append(dom.copyEmail = copyButton('email', '复制邮箱', card));
     return row;
   }
 
@@ -316,8 +374,7 @@ export function createExclusiveCard({ op, onError, redraw }) {
   }
 
   function details(card, now) {
-    dom = {};
-    const blocked = signing() ? '切换期间已收起登录资料。' : !isUsable(card, now) ? blockedText(card, now) : codeError;
+    const blocked = accountsLocked(view) ? '当前只读或操作受限，已收起登录资料。' : signing() ? '切换期间已收起登录资料。' : !isUsable(card, now) ? blockedText(card, now) : codeError;
     if (blocked) return [h('div', { class: 'xc-callout', role: 'status' }, blocked)];
     dom.password = h('span', { class: 'xc-value mono' + (password ? '' : ' is-hidden') }, password ? password.value : MASK);
     dom.code = h('span', { class: 'xc-code' });
@@ -325,15 +382,19 @@ export function createExclusiveCard({ op, onError, redraw }) {
     const ring = svg('svg', { viewBox: '0 0 32 32' }, svg('circle', { class: 'xc-ring__track', cx: 16, cy: 16, r: 14 }),
       dom.arc = svg('circle', { class: 'xc-ring__arc', cx: 16, cy: 16, r: 14, 'stroke-dasharray': RING }));
     dom.copyCode = copyButton('code', '复制当前验证码', card);
+    dom.guard = h('small', { role: 'status', class: 'xc-warn' });
     const rows = [
       h('div', { class: 'xc-line' }, h('span', { class: 'xc-label' }, '密码'), dom.password,
-        dom.eye = act(password ? '隐藏密码' : '显示密码', password ? 'eye-off' : 'eye', 'eye', () => togglePassword(card)),
-        copyButton('password', '复制密码', card)),
+        dom.eye = act(password ? '隐藏密码' : '显示密码', password ? 'eye-off' : 'eye', 'eye', () => togglePassword(card), { disabled: reading }),
+        dom.copyPassword = copyButton('password', '复制密码', card, { disabled: reading })),
       h('div', { class: 'xc-line' }, h('span', { class: 'xc-label' }, '两步码'), dom.code,
         h('span', { class: 'xc-ring', 'aria-hidden': 'true' }, ring, dom.seconds), dom.copyCode),
+      dom.guard,
+      reading ? h('small', { role: 'status' }, '正在读取密码，暂不能复制两步码') : null,
+      copyNotice = copied && copied !== 'email' ? h('small', { role: 'status' }, '已复制，最迟 15 秒后尝试清空，系统占用时自动重试') : null,
     ];
     paint();
-    return rows;
+    return rows.filter(Boolean);
   }
 
   function quota(card, now) {
@@ -341,22 +402,31 @@ export function createExclusiveCard({ op, onError, redraw }) {
     const rows = list.map((seconds) => {
       const w = liveWindow(card, seconds, now), name = WINDOW_NAMES[seconds];
       const r = w?.remaining;
-      const value = !w ? '—' : r === 0 ? '已用完' : r < 1 ? '不足 1%' : Number(r.toFixed(1)) + '%';
-      const reset = !w ? '待更新' : w.resetAt ? dateText(w.resetAt) + ' 重置' : r === 0 ? '重置时间待更新' : '';
+      const value = !w ? '—' : r === 0 ? (trustedQuota(card, now) ? '已用完' : '上次 0%') : r < 1 ? '不足 1%' : Number(r.toFixed(1)) + '%';
+      const reset = !w ? '待更新 · 待核验' : w.resetAt ? dateText(w.resetAt) + ' 重置' : r === 0 ? '重置时间待更新' : '';
       return h('div', { class: 'xc-window' + (w && r <= 10 ? ' is-low' : '') },
         h('div', { class: 'xc-window__head' }, h('span', null, name), h('small', null, reset), h('strong', null, value)),
         w ? h('progress', { class: seconds === 604800 ? 'is-week' : null, max: 100, value: r, 'aria-label': name + '剩余额度' }) : null);
     });
-    const note = card.quotaError || (card.status === 'quota_pending' ? '正在等待读数' : '');
-    const refreshing = busy === 'exclusive-refresh';
+    const uncertain = stateText(card, now) === '额度待核验' || card.status === 'quota_pending';
+    const note = [card.quotaError, uncertain ? '额度待核验，请刷新重查' : '', refreshStatus].filter(Boolean).join(' · ');
+    const refreshing = refreshStatus === '正在刷新…';
     const cut = codeError === OFFLINE;
     return h('div', { class: 'xc-surface xc-quota num' },
       h('div', { class: 'xc-quota__head' }, h('h3', null, '剩余额度'),
-        h('small', null, card.quotaUpdatedAt ? (cut ? '离线 · 上次读数 ' : note ? '上次读数 ' : '更新于 ') + dateText(card.quotaUpdatedAt) : '待更新'),
+        h('small', null, card.quotaUpdatedAt ? (cut ? '离线 · 上次读数 ' : uncertain ? '上次读数 ' : '更新于 ') + dateText(card.quotaUpdatedAt) : '待更新'),
         h('button', {
           type: 'button', class: 'btn btn--ghost btn--sm btn--icon xc-act', title: '刷新额度', 'aria-label': '刷新额度',
-          'aria-busy': refreshing ? 'true' : null, dataset: { fkey: 'xc:refresh' }, disabled: !!busy || cut || !isUsable(card, now),
-          on: { click: () => op('exclusive-refresh', () => call('refresh_exclusive', { id: card.id })) },
+          'aria-busy': refreshing ? 'true' : null, dataset: { fkey: 'xc:refresh' }, disabled: !!busy || cut || accountsLocked(view) || signing() || !isUsable(card, now) && card.status !== 'quota_pending',
+          on: { click: async () => {
+            const turn = epoch, valid = () => same(turn, card.id);
+            if (!valid() || busy || signing() || cut) return;
+            refreshStatus = '正在刷新…';
+            const ok = await op('exclusive-refresh', () => call('refresh_exclusive', { id: card.id }), valid);
+            if (!valid()) return;
+            refreshStatus = ok ? '已请求刷新' : '刷新失败';
+            redraw();
+          } },
         }, refreshing ? spinner() : icon('refresh'))),
       ...rows, note ? h('div', { class: 'xc-warn' }, note) : null);
   }
@@ -366,16 +436,24 @@ export function createExclusiveCard({ op, onError, redraw }) {
     if (!autoRow) {
       autoToggle = toggle({ checked: false, labelledby: 'exclusive-auto', fkey: 'exclusive-auto',
         onChange: async (enabled, revert) => {
+          const turn = epoch, id = viewed, valid = () => same(turn, id);
+          if (!valid() || codeError === OFFLINE || signing()) { revert(); return; }
           toggleBusy(autoToggle, true);
-          let ok = false;
-          try { ok = await op('exclusive-auto', () => call('set_exclusive_auto_switch', { enabled })); }
+          autoStatus = '保存中…';
+          let ok;
+          try { ok = await op('exclusive-auto', () => call('set_exclusive_auto_switch', { enabled }), valid); }
           finally { toggleBusy(autoToggle, false); }
-          if (!ok) revert();
+          if (valid()) {
+            autoExpected = ok ? enabled : undefined;
+            autoStatus = !ok ? '保存失败' : view.exclusiveAutoSwitch === enabled ? '已确认' : '保存结果待核实';
+            if (ok && view.exclusiveAutoSwitch !== enabled) refresh?.();
+          }
+          redraw();
         } });
       autoRow = h('div', { class: 'xc-auto' }, h('span', { id: 'exclusive-auto' }, '额度用完自动切换'), autoToggle);
     }
     if (!autoToggle.hasAttribute('aria-disabled')) autoToggle.setAttribute('aria-checked', view.exclusiveAutoSwitch ? 'true' : 'false');
-    autoToggle.disabled = accountsLocked(view) || (!!busy && busy !== 'exclusive-auto');
+    autoToggle.disabled = codeError === OFFLINE || signing() || accountsLocked(view) || (!!busy && busy !== 'exclusive-auto');
     return autoRow;
   }
 
@@ -406,7 +484,7 @@ export function createExclusiveCard({ op, onError, redraw }) {
         disabled: !!busy || accountsLocked(view) || empty || (pending && !!installed) ||
           // Signing out and cancelling stay possible without a network.
           (!active && !pending && (!isUsable(card, now) || codeError === OFFLINE)),
-        onClick: () => op(key, run),
+        onClick: () => active && confirmExit ? confirmExit(run) : op(key, run),
       }),
       h('div', { class: 'xc-status', role: 'status' }, status));
   }
@@ -414,12 +492,23 @@ export function createExclusiveCard({ op, onError, redraw }) {
   // ---------- render ----------
 
   function render(v, busyKey) {
+    if (view && (v.installedEmail !== view.installedEmail || v.exclusiveCurrentId !== view.exclusiveCurrentId ||
+        v.exclusiveSwitching !== view.exclusiveSwitching)) {
+      forget();
+      if (menu) closeMenu();
+    }
     view = v;
     busy = busyKey;
     shown = true;
     const now = viewNow(v);
     const list = cards();
-    schedule(list, now);
+    const signature = JSON.stringify(list.map(a => [a.id, a.email, stateText(a, now)]));
+    if (menu && (signature !== menuKey || signing() || accountsLocked(view) || !visible())) {
+      forget();
+      closeMenu();
+    }
+    menuKey = signature;
+    if (windowVisible) schedule(list, now);
     if (!list.length) {
       stopTick();
       forget();
@@ -429,7 +518,7 @@ export function createExclusiveCard({ op, onError, redraw }) {
       return [h('div', { class: 'xc-surface empty-state' }, icon('user', 'xc-empty'),
         h('div', { class: 'empty-state__title' }, '等待管理员开通'),
         h('div', { class: 'empty-state__sub' }, '分配后，你的账号会出现在这里。'),
-        btn({ label: '刷新账号列表', variant: 'secondary', size: 'sm', fkey: 'xc:reload', disabled: !!busy,
+        btn({ label: '刷新账号列表', variant: 'secondary', size: 'sm', fkey: 'xc:reload', disabled: !!busy || accountsLocked(v),
           busy: busy === 'exclusive-reload', busyLabel: '刷新中…', onClick: () => op('exclusive-reload', () => call('pull_now')) }))];
     }
     // Follow this computer's card until the user looks at another one.
@@ -440,16 +529,31 @@ export function createExclusiveCard({ op, onError, redraw }) {
       if (next !== viewed) { forget(); viewed = next; }
     }
     const card = current();
-    if (!open(card)) forget();
+    const fingerprint = JSON.stringify([card.id, card.email, card.status, card.endsAt, card.isCurrent]);
+    if (fingerprint !== cardKey) {
+      forget();
+      cardKey = fingerprint;
+    }
+    if (autoExpected !== undefined && view.exclusiveAutoSwitch === autoExpected) {
+      autoStatus = '已确认';
+      autoExpected = undefined;
+    }
+    dom = {};
+    if (!open(card) && (password || code || reading || signing() || accountsLocked(v) || tickTimer)) {
+      stopTick();
+      forget();
+    }
     const nodes = [
       v.exclusiveAllExhausted ? h('div', { class: 'xc-callout xc-callout--warn', role: 'status' },
-        '所有账号的额度都已用完，恢复后会自动使用。') : null,
+        list.every(a => exclusiveExhausted(a, now)) ? '所有账号的额度都已用完，恢复后会自动使用。' :
+          '当前账号额度已用完，暂无已确认可用的替代账号。') : null,
       h('div', { class: 'xc-surface' }, identity(card, list, now), ...details(card, now)),
       quota(card, now),
       h('div', { class: 'xc-term' }, icon('calendar'),
         h('div', { class: 'xc-term__text' }, h('strong', null, '服务有效期'), h('small', { class: 'num' }, dateText(card.endsAt, true) + ' 到期 · 本地时间')),
         h('span', { class: 'xc-term__left num' }, termLeft(card.endsAt, now))),
       list.some((a) => isUsable(a, now)) ? auto() : null,
+      autoStatus ? h('small', { role: 'status' }, autoStatus) : null,
       login(card, now),
     ].filter(Boolean);
     queueMicrotask(startTick);
@@ -469,6 +573,7 @@ export function createExclusiveCard({ op, onError, redraw }) {
     hide() {
       if (!shown) return;
       shown = false;
+      if (menu) closeMenu();
       stopTick();
       clearTimeout(redrawTimer);
       forget();
@@ -477,7 +582,8 @@ export function createExclusiveCard({ op, onError, redraw }) {
       dom = {};
     },
     /** The window closed: the next opening starts on this computer's card. */
-    reset() { leave(); picked = false; },
+    reset() { windowVisible = false; clearTimeout(redrawTimer); leave(); picked = false; },
+    show() { windowVisible = true; resume(); },
   };
 }
 

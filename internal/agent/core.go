@@ -37,12 +37,13 @@ var (
 // Every transport (Unix socket, Wails in-process bindings) goes through this list.
 var CoreMethods = []string{
 	"hello", "stop_hosting", "retry_pending_return", "resolve_conflict", "set_hosting_intent",
+	"stop_hosting_if_match", "retry_pending_return_if_match", "update_preferences_if_match",
 	"get_snapshot",
 	"check_update",
 	"apply_update",
 	"dismiss_desktop_hint", "retry_desktop",
-	"export_diagnostics", "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report",
-	"login",
+	"export_diagnostics", "retry_crash_report", "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report", "get_report_outbox", "delete_queued_report",
+	"login", "login_at_server", "logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match",
 	"logout",
 	"enroll",
 	"connect",
@@ -99,6 +100,9 @@ type Core struct {
 	SystemLaunch                 bool
 	stopping                     atomic.Bool
 	LegacyV1                     bool
+	beforeWrite                  func(string) error // tests only
+	leaseGone                    bool
+	keepLogin                    bool // an explicit CLI restore, see releaseKept
 	Now, NowMono                 func() time.Time
 	DesktopRunning               func() bool
 	lifeMu                       sync.Mutex

@@ -20,6 +20,16 @@ func (b *Bridge) desktopState() desktopState {
 		_, err := os.Stat(filepath.Join(dir, egressNoticeFile))
 		s.EgressNotice = os.IsNotExist(err)
 	}
+	snap := b.snapshot()
+	s.serverTarget = loginTarget(snap)
+	b.mu.Lock()
+	s.ThemeSessionOnly = b.sessionTheme != ""
+	b.mu.Unlock()
+	s.PreferencesReason = snap.View.Lifecycle.ReadOnlyText
+	if !s.Background.Connected && (s.Background.SystemStatus == "requiresApproval" || s.Background.SystemStatus == "enabled") {
+		s.PreferencesReason = "请先批准并连接系统后台"
+	}
+	s.PreferencesWritable = !snap.View.Lifecycle.ReadOnly && s.PreferencesReason == ""
 	return s
 }
 

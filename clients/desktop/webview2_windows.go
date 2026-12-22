@@ -45,25 +45,28 @@ func webView2Installed() bool {
 // explains the problem in a native message box, optionally opens Microsoft's download
 // page, and returns false so main exits cleanly instead of crashing inside WebView2.
 func checkWebView2Runtime() bool {
-	if webView2Installed() {
-		return true
-	}
-	const (
-		mbYesNo         = 0x00000004
-		mbIconWarning   = 0x00000030
-		mbSetForeground = 0x00010000
-		idYes           = 6
-	)
-	text := "Oliver ACCTS 需要 Microsoft Edge WebView2 运行时来显示界面，但这台电脑上还没有安装。\n\n" +
-		"点击“是”打开微软官方下载页面，安装完成后再重新打开 Oliver ACCTS。"
-	caption := "缺少 WebView2 运行时"
-	textPtr, _ := windows.UTF16PtrFromString(text)
-	captionPtr, _ := windows.UTF16PtrFromString(caption)
-	ret, _ := windows.MessageBox(0, textPtr, captionPtr, mbYesNo|mbIconWarning|mbSetForeground)
-	if ret == idYes {
+	return ensureWebView2(webView2Installed, func(text string) bool {
+		msg, _ := windows.UTF16PtrFromString(text)
+		title, _ := windows.UTF16PtrFromString("缺少 WebView2 运行时")
+		result, _ := windows.MessageBox(0, msg, title, 0x00000004|0x00000030|0x00010000)
+		return result == 6
+	}, func() error {
 		verb, _ := windows.UTF16PtrFromString("open")
 		target, _ := windows.UTF16PtrFromString(webView2DownloadURL)
-		_ = windows.ShellExecute(0, verb, target, nil, nil, windows.SW_SHOWNORMAL)
+		return windows.ShellExecute(0, verb, target, nil, nil, windows.SW_SHOWNORMAL)
+	})
+}
+
+func ensureWebView2(installed func() bool, ask func(string) bool, open func() error) bool {
+	if installed() {
+		return true
+	}
+	text := "Oliver ACCTS 需要 Microsoft Edge WebView2 运行时。是否打开微软官方下载页面？安装后请重新启动 Oliver ACCTS。"
+	for ask(text) {
+		if open() == nil {
+			break
+		}
+		text = "无法打开浏览器。可按 Ctrl+C 复制本对话框文字，手动打开以下地址。\n" + webView2DownloadURL + "\n是否重试？"
 	}
 	return false
 }

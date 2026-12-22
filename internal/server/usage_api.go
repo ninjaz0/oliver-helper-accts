@@ -28,6 +28,7 @@ const (
 )
 
 func (s *Server) registerUsageRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/usage/report", s.requireAuth(false, s.handleUsageBreakdown))
 	mux.HandleFunc("GET /api/usage/summary", s.requireAuth(false, s.handleUsageSummary))
 	mux.HandleFunc("GET /api/usage/series", s.requireAuth(false, s.handleUsageSeries))
 	mux.HandleFunc("GET /api/usage/breakdown", s.requireAuth(false, s.handleUsageBreakdown))
@@ -198,6 +199,7 @@ func shortUsageKey(key string) string {
 
 type usageSummaryResponse struct {
 	Enabled          bool                   `json:"enabled"`
+	Available        bool                   `json:"available"` // false when the usage store failed to open
 	From             string                 `json:"from"`
 	To               string                 `json:"to"`
 	Timezone         string                 `json:"timezone"`
@@ -217,6 +219,7 @@ func (s *Server) handleUsageSummary(w http.ResponseWriter, r *http.Request, a au
 	}
 	out := usageSummaryResponse{
 		Enabled:      s.usageStore != nil && s.usageEnabled(),
+		Available:    s.usageAvailable(),
 		From:         formatUsageMs(f.FromMs),
 		To:           formatUsageMs(f.ToMs),
 		Timezone:     f.Timezone,
@@ -290,12 +293,27 @@ func (s *Server) handleUsageBreakdown(w http.ResponseWriter, r *http.Request, a 
 		writeUsageErr(w, err)
 		return
 	}
+	report := r.Pattern == "GET /api/usage/report"
+	customer := a.role != "platform" || r.URL.Query().Get("view") == "customer"
+	if customer {
+		if a.role != "platform" {
+			f.TenantID = a.tenantID
+		}
+		if f.TenantID == "" {
+			writeErr(w, 400, "客户视图必须指定租户")
+			return
+		}
+	}
+	if report && f.Granularity != usagestore.GranularityDay {
+		writeErr(w, 400, "报表仅支持 day 粒度")
+		return
+	}
 	if f.By == "" {
 		f.By = usagestore.ByModel
 	}
 	switch f.By {
 	case usagestore.ByTenant:
-		if a.role != "platform" {
+		if customer {
 			writeErr(w, http.StatusForbidden, "仅平台管理员可按租户查看用量")
 			return
 		}
@@ -304,21 +322,76 @@ func (s *Server) handleUsageBreakdown(w http.ResponseWriter, r *http.Request, a 
 		writeErr(w, http.StatusBadRequest, "by 仅支持 tenant、account、device 或 model")
 		return
 	}
-	rows := []usageBreakdownRow{}
-	if s.usageStore == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"by": f.By, "rows": rows})
-		return
+	result := usagestore.ReportResult{}
+	if s.usageStore != nil {
+		switch {
+		case report && customer:
+			result, err = s.usageStore.TenantReport(f.TenantID, f)
+		case report:
+			result, err = s.usageStore.QueryReport(f)
+		case customer:
+			result.Breakdown, err = s.usageStore.TenantBreakdown(f.TenantID, f)
+		default:
+			result.Breakdown, err = s.usageStore.PlatformBreakdown(f)
+		}
+		if err != nil {
+			writeUsageErr(w, err)
+			return
+		}
 	}
-	var raw []usagestore.BreakdownRow
-	if a.role == "platform" {
-		raw, err = s.usageStore.PlatformBreakdown(f)
-	} else {
-		raw, err = s.usageStore.TenantBreakdown(a.tenantID, f)
-	}
+	rows, err := s.projectUsageRows(f, result.Breakdown, customer)
 	if err != nil {
-		writeUsageErr(w, err)
+		writeStoreErr(w, err)
 		return
 	}
+	if !report {
+		writeJSON(w, 200, map[string]any{"by": f.By, "rows": rows})
+		return
+	}
+	if customer {
+		result.Summary.PayloadConflicts = 0
+	}
+	if result.Summary.DeviceStates == nil {
+		result.Summary.DeviceStates = map[string]int{}
+	}
+	if result.Daily == nil {
+		result.Daily = []usagestore.SeriesPoint{}
+	}
+	writeJSON(w, 200, map[string]any{"enabled": s.usageStore != nil && s.usageEnabled(), "available": s.usageAvailable(), "from": formatUsageMs(f.FromMs), "to": formatUsageMs(f.ToMs), "timezone": f.Timezone, "by": f.By, "summary": result.Summary, "daily": result.Daily, "breakdown": rows})
+}
+
+// Resolve labels from the same customer snapshot that drives the portal.
+// A global name lookup would reveal the current owner’s email after removal.
+func (s *Server) customerAccounts(tenant string) (map[string]store.UsageAccountDisplay, error) {
+	if tenant == "" {
+		return nil, store.ErrForbidden
+	}
+	snap, err := s.store.BuildSnapshot("tenant", tenant, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]store.UsageAccountDisplay, len(snap.Accounts)+len(snap.ExclusiveAccounts))
+	for _, a := range snap.Accounts {
+		out[a.ID] = store.UsageAccountDisplay{TenantName: store.TenantAccountName(a.Email), PlanType: a.PlanType}
+	}
+	for _, a := range snap.ExclusiveAccounts {
+		out[a.ID] = store.UsageAccountDisplay{TenantName: store.TenantAccountName(a.Email), PlanType: a.PlanType}
+	}
+	return out, nil
+}
+
+func removedAccountLabel(tenant, id string) string {
+	// Keep the legacy filter key. The display alias is independent of dates
+	// and sort order, and scoped to this tenant even for shared accounts.
+	return "已移除账号 #" + store.HashSHA256(tenant + "\x00" + id)[:12]
+}
+
+func (s *Server) projectUsageRows(f usagestore.QueryFilter, raw []usagestore.BreakdownRow, customer bool) ([]usageBreakdownRow, error) {
+	rows := make([]usageBreakdownRow, 0, len(raw))
+	if len(raw) == 0 {
+		return rows, nil
+	}
+	var err error
 	keys := make([]string, 0, len(raw))
 	for _, row := range raw {
 		if row.Key != usage.ConflictDeviceID {
@@ -332,13 +405,16 @@ func (s *Server) handleUsageBreakdown(w http.ResponseWriter, r *http.Request, a 
 	case usagestore.ByTenant:
 		names, err = s.store.LookupUsageDisplayNames(keys, nil, nil)
 	case usagestore.ByAccount:
-		names, err = s.store.LookupUsageDisplayNames(nil, keys, nil)
+		if customer {
+			names.Accounts, err = s.customerAccounts(f.TenantID)
+		} else {
+			names, err = s.store.LookupUsageDisplayNames(nil, keys, nil)
+		}
 	case usagestore.ByDevice:
 		names, err = s.store.LookupUsageDisplayNames(nil, nil, keys)
 	}
 	if err != nil {
-		writeStoreErr(w, err)
-		return
+		return nil, err
 	}
 	for _, row := range raw {
 		out := usageBreakdownRow{Key: row.Key, Formal: row.Formal, Estimated: row.Estimated}
@@ -353,17 +429,17 @@ func (s *Server) handleUsageBreakdown(w http.ResponseWriter, r *http.Request, a 
 		case usagestore.ByAccount:
 			acc, ok := names.Accounts[row.Key]
 			switch {
-			case ok && !acc.Deleted && a.role == "platform":
+			case ok && !acc.Deleted && !customer:
 				out.Label, out.SubLabel = acc.Label, acc.PlanType
 			case ok && !acc.Deleted:
 				// Tenants never see the platform's internal account label.
 				out.Label, out.SubLabel = acc.TenantName, acc.PlanType
-			case ok && acc.Deleted && a.role == "platform" && acc.Label != "":
+			case ok && acc.Deleted && !customer && acc.Label != "":
 				out.Label, out.SubLabel, out.Deleted = acc.Label, acc.PlanType, true
-			case a.role == "platform":
+			case !customer:
 				out.Label, out.Deleted = "已删除账号 ("+short+")", true
 			default:
-				out.Label, out.Deleted = "已移除的账号", true
+				out.Label, out.Deleted = removedAccountLabel(f.TenantID, row.Key), true
 			}
 		case usagestore.ByDevice:
 			if row.Key == usage.ConflictDeviceID {
@@ -382,7 +458,7 @@ func (s *Server) handleUsageBreakdown(w http.ResponseWriter, r *http.Request, a 
 		}
 		rows = append(rows, out)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"by": f.By, "rows": rows})
+	return rows, nil
 }
 
 type usageDeviceRow struct {
@@ -401,6 +477,7 @@ type usageDeviceRow struct {
 	UnknownFormat     int64  `json:"unknownFormat"`
 	DroppedOutbox     int64  `json:"droppedOutbox"`
 	UpdatedAt         string `json:"updatedAt"`
+	StatusReportedAt  string `json:"statusReportedAt"`
 }
 
 func (s *Server) handleUsageDevices(w http.ResponseWriter, r *http.Request, a authCtx) {
@@ -425,31 +502,37 @@ func (s *Server) handleUsageDevices(w http.ResponseWriter, r *http.Request, a au
 		writeUsageErr(w, err)
 		return
 	}
-	tenantIDs := make([]string, 0, len(raw))
-	deviceIDs := make([]string, 0, len(raw))
-	for _, row := range raw {
-		tenantIDs = append(tenantIDs, row.TenantID)
-		deviceIDs = append(deviceIDs, row.DeviceID)
-	}
-	names, err := s.store.LookupUsageDisplayNames(tenantIDs, nil, deviceIDs)
+	// The ledger retains the last device report even after revocation.
+	snap, err := s.store.BuildSnapshot(a.role, a.tenantID, "", nil)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
+	}
+	devicesByID := make(map[string]store.DeviceSnapshot, len(snap.Devices))
+	for _, d := range snap.Devices {
+		devicesByID[d.ID] = d
+	}
+	tenants := make(map[string]string, len(snap.Tenants))
+	for _, t := range snap.Tenants {
+		tenants[t.ID] = t.Name
 	}
 	for _, row := range raw {
 		d := usageDeviceRow{
 			DeviceID: row.DeviceID, TenantID: row.TenantID,
 			CollectionState: row.CollectionState, CollectorVersion: row.CollectorVersion,
-			LastSyncAt: formatUsageSec(row.LastSyncAt), UpdatedAt: formatUsageSec(row.UpdatedAt),
+			StatusReportedAt: formatUsageSec(row.StatusReportedAt), LastSyncAt: formatUsageSec(row.LastSyncAt), UpdatedAt: formatUsageSec(row.UpdatedAt),
 			CoveredSeconds24h: row.CoveredSeconds24h, GapNotManagedMin: row.GapNotManagedMin, GapAgentDownMin: row.GapAgentDownMin,
 			OversizeLines: row.OversizeLines, UnknownFormat: row.UnknownFormat, DroppedOutbox: row.DroppedOutbox,
 		}
-		if name, ok := names.Devices[row.DeviceID]; ok {
-			d.DeviceName = name
+		if device, ok := devicesByID[row.DeviceID]; ok && device.TenantID == row.TenantID {
+			d.DeviceName = device.Name
+			if device.Status == "revoked" {
+				d.CollectionState = "revoked"
+			}
 		} else {
 			d.DeviceName, d.Deleted = "已删除设备 ("+shortUsageKey(row.DeviceID)+")", true
 		}
-		if name, ok := names.Tenants[row.TenantID]; ok {
+		if name, ok := tenants[row.TenantID]; ok {
 			d.TenantName = name
 		} else {
 			d.TenantName = "已删除租户 (" + shortUsageKey(row.TenantID) + ")"
@@ -580,4 +663,10 @@ func (s *Server) handleAdminTenantUsageErase(w http.ResponseWriter, r *http.Requ
 	}
 	log.Printf("usage erasure requested for tenant %s (cutoff %s, already pending %v)", id, cutoff, req.AlreadyPending)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tenantId": id, "status": "pending", "erasedBefore": cutoff})
+}
+
+// usageAvailable is false when the store should be open but is not. That is a
+// fault, unlike collection being turned off.
+func (s *Server) usageAvailable() bool {
+	return s.usageStore != nil || !s.usageOn && !s.usageFailed
 }

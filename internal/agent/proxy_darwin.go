@@ -9,7 +9,7 @@ package agent
 #include <CFNetwork/CFNetwork.h>
 
 typedef struct {
-	int ok;
+	int ok, pac;
 	int httpEnable, httpsEnable, socksEnable, excludeSimple;
 	int httpPort, httpsPort, socksPort;
 	char httpHost[256], httpsHost[256], socksHost[256];
@@ -55,6 +55,7 @@ static void acctsReadProxy(acctsProxyInfo *out) {
 		return;
 	}
 	out->ok = 1;
+ out->pac = acctsInt(d, CFSTR("ProxyAutoConfigEnable"));
 	out->httpEnable = acctsInt(d, CFSTR("HTTPEnable"));
 	out->httpPort = acctsInt(d, CFSTR("HTTPPort"));
 	acctsString(d, CFSTR("HTTPProxy"), out->httpHost, (CFIndex)sizeof(out->httpHost));
@@ -100,7 +101,7 @@ func readSystemProxy() proxySettings {
 	if info.ok == 0 {
 		return proxySettings{}
 	}
-	var p proxySettings
+	p := proxySettings{PAC: info.pac != 0}
 	if info.httpEnable != 0 {
 		p.HTTP = joinProxyHost(C.GoString(&info.httpHost[0]), int(info.httpPort))
 	}

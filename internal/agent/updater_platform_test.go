@@ -23,7 +23,8 @@ func TestCheckUpdateForPlatform(t *testing.T) {
 		size                    int64
 		available               bool
 	}{
-		{"Mac ignores Windows", "darwin", "arm64", "0.1.1", dmg, both, "/downloads/latest.dmg", 100, true},
+		{"Mac ignores Windows", "darwin", "arm64", "0.1.1", dmg, both, "/downloads/mac.dmg", 100, true},
+		{"unsupported", "linux", "amd64", "0.1.1", dmg, both, "", 0, false},
 		{"x64", "windows", "amd64", "0.1.0", dmg, both, x64.URL, 200, true},
 		{"ARM64", "windows", "arm64", "0.1.1", dmg, both, arm.URL, 300, true},
 		{"ARM64 fallback", "windows", "arm64", "0.1.1", nil, &update.WindowsRelease{AMD64: x64}, x64.URL, 200, true},

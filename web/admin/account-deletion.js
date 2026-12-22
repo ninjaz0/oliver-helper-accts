@@ -59,7 +59,7 @@ function impact(p, historical = false) {
   </div>`;
 }
 
-export function deletionPreview(p, { reason = '', revokeUpstream = true, changed = false, now = Date.now() } = {}) {
+export function deletionPreview(p, { reason = '', revokeUpstream = true, orderAction = '', changed = false, now = Date.now() } = {}) {
   const stops = p.users.some(u => u.devices.some(d => ['active', 'returning'].includes(d.status)));
   return `<div class="form-stack deletion-preview">
     ${changed ? '<p class="form-error" role="alert">影响范围已变化。请查看最新预览，再次确认。</p>' : ''}
@@ -71,6 +71,9 @@ export function deletionPreview(p, { reason = '', revokeUpstream = true, changed
       ${p.passwordViewedAt ? `<p>上次查看密码于 ${fmtDateTime(p.passwordViewedAt)}。已查看的密码无法收回，请更改密码并检查登录设备。</p>` : ''}
     </div>` : ''}
     ${impact(p)}
+    ${p.order ? `<fieldset class="fieldset-plain field"><legend class="field__label">未到期的订单 · ${esc(p.order.name)}</legend>
+      ${[['reissue', '补发新卡，保留剩余时间'], ['refund', '按剩余时间退款到用户余额'], ['none', '不处理，订单直接结束']].map(([id, text]) =>
+        `<label class="checkbox-row"><input type="radio" name="deletion-order" value="${id}" ${id === orderAction ? 'checked' : ''}><span>${text}</span></label>`).join('')}</fieldset>` : ''}
     ${stops ? '<p class="deletion-warning">正在使用此账号的设备会停止托管，不会自动换号。离线设备需重新上线才能处理清理。</p>' : ''}
     ${p.kind === 'lease' ? '<p>租约立即关闭，无需等待电脑归还。设备上的新登录可能仍然有效。</p>' : ''}
     <div class="field">
@@ -88,9 +91,10 @@ export function deletionPreview(p, { reason = '', revokeUpstream = true, changed
 }
 
 function actorName(actor, tenants) {
-  if (actor === 'platform') return '管理密钥';
-  if (actor?.startsWith('platform:')) {
-    const id = actor.slice('platform:'.length);
+  if (actor === 'platform' || actor === 'platform_key') return '管理密钥';
+  // 0.5.2 recorded platform:, later versions record admin:.
+  if (/^(admin|platform):/.test(actor)) {
+    const id = actor.slice(actor.indexOf(':') + 1);
     return tenants.find(t => t.id === id)?.name || `管理员 · ${id}`;
   }
   return actor || '管理员';
@@ -133,7 +137,7 @@ export function deletionHistory(page, offset, tenants, attentionOnly = false) {
 export function createDeletionAdmin({ snapshot, openModal, closeModal, setModalLocked, toast, refreshState }) {
   const cancel = '<button type="button" class="btn" id="deletion-cancel">取消</button>';
   async function open(id, options = {}) {
-    openModal('删除账号', '<p id="deletion-loading" role="status">正在核对影响范围…</p>', cancel);
+    openModal('删除账号', '<p id="deletion-loading" role="status">正在核对影响范围…</p>', cancel, { accountId: id });
     const loading = $('#deletion-loading');
     $('#deletion-cancel').onclick = closeModal;
     let preview;
@@ -152,7 +156,7 @@ export function createDeletionAdmin({ snapshot, openModal, closeModal, setModalL
       return;
     }
     openModal('删除账号', deletionPreview(preview, { ...options, now: Date.parse(snapshot()?.serverTime) || Date.now() }),
-      cancel + '<button type="button" class="btn btn--danger" id="deletion-confirm">确认删除</button>');
+      cancel + '<button type="button" class="btn btn--danger" id="deletion-confirm">确认删除</button>', { accountId: id });
     const submit = $('#deletion-confirm');
     const back = $('#deletion-cancel');
     const reason = $('#deletion-reason');
@@ -170,6 +174,14 @@ export function createDeletionAdmin({ snapshot, openModal, closeModal, setModalL
       if (submit.disabled || !submit.isConnected) return;
       const data = { reason: reason.value.trim(), revokeUpstream: revoke?.checked ?? options.revokeUpstream ?? true };
       errorBox.hidden = true;
+      if (preview.order) {
+        data.orderAction = document.querySelector('[name="deletion-order"]:checked')?.value;
+        if (!data.orderAction) {
+          errorBox.textContent = '请选择如何处理未到期的订单';
+          errorBox.hidden = false;
+          return;
+        }
+      }
       busy(true);
       let result;
       try {

@@ -37,13 +37,16 @@ type PendingLegacyEvent struct {
 
 // CodexParserState is checkpointed together with the committed byte offset.
 type CodexParserState struct {
-	LedgerMode                                      LedgerMode
-	MetaStatus                                      MetaStatus
-	DiscardUntilLF                                  bool
-	Meta                                            SessionMeta
-	CurrentModel, CurrentTier                       string
-	PrevTotal                                       *TokenCounts
-	PendingLegacy                                   *PendingLegacyEvent
+	LedgerMode                LedgerMode
+	MetaStatus                MetaStatus
+	DiscardUntilLF            bool
+	Meta                      SessionMeta
+	CurrentModel, CurrentTier string
+	PrevTotal                 *TokenCounts
+	PendingLegacy             *PendingLegacyEvent
+	// An idle flush may precede the matching response across a restart.
+	IdleLegacy                                      *PendingLegacyEvent `json:",omitempty"`
+	MatchedResponse                                 []byte              `json:",omitempty"`
 	OversizeLines, UnknownFormatLines, AnomalyCount int64
 }
 
@@ -136,6 +139,16 @@ func typeName(b []byte) []byte {
 // IsSessionMetaPrefix recognizes a top-level metadata type in the first fragment.
 func IsSessionMetaPrefix(prefix []byte) bool {
 	return string(typeName(prefix)) == "session_meta"
+}
+
+// IsUsageLinePrefix excludes unrelated large payloads from warnings when
+// the scanner must drain a line across multiple rounds.
+func IsUsageLinePrefix(b []byte) bool {
+	switch lineKind(b) {
+	case "session_meta", "token_count", "token_usage_record", "turn_context", "thread_settings_applied":
+		return true
+	}
+	return false
 }
 
 func lineKind(b []byte) string {
@@ -284,6 +297,7 @@ func ParseChunk(r io.Reader, state *CodexParserState, maxBytes, nowMs int64, fil
 			// A pending slot predating the first metadata has no proven owner.
 			// Never attach the newly discovered creator to that slot.
 			state.PendingLegacy = nil
+			state.IdleLegacy, state.MatchedResponse = nil, nil
 			state.PrevTotal = nil
 			state.Meta = meta
 			state.MetaStatus = MetaOK
@@ -589,11 +603,18 @@ func (s *CodexParserState) parseEvent(kind string, data []byte, nowMs int64, res
 	if p := s.PendingLegacy; p != nil {
 		// The slot was admitted only after verifying C-P == L. Consequently
 		// matching its last vector also matches its verified baseline delta.
-		if tokens.Equal(p.Last) {
+		if logged == p.LoggedMs && tokens.Equal(p.Last) {
 			s.PendingLegacy = nil
 		} else {
 			s.emitPending(result)
 		}
+	}
+	// Do not merge two distinct requests just because their counts match.
+	// The timestamp and thread must agree at the format boundary. A replay
+	// of that response must also stay suppressed after the first match.
+	if s.duplicatesIdleLegacy(e.ResponseID, logged, tokens) {
+		s.LedgerMode = LedgerRequest
+		return
 	}
 	s.LedgerMode = LedgerRequest
 	event := s.event()
@@ -646,6 +667,7 @@ func (s *CodexParserState) legacy(e *eventFields, logged int64, model, tier stri
 		return
 	}
 	s.emitPending(result)
+	s.IdleLegacy = nil
 	s.PendingLegacy = &PendingLegacyEvent{ThreadID: s.Meta.ThreadID, RolloutID: s.Meta.RolloutID,
 		LoggedMs: logged, Model: model, ServiceTier: tier, Total: total, Last: last, ObservedAtMs: nowMs}
 }
@@ -664,6 +686,9 @@ func FlushPending(state *CodexParserState, nowMs int64, force bool) *ParsedEvent
 	state.PendingLegacy = nil
 	if state.MetaStatus == MetaUnreadable || state.MetaStatus == MetaDerivedSkip || state.Meta.IsDerived {
 		return nil
+	}
+	if !force {
+		state.IdleLegacy = p
 	}
 	event := state.event()
 	event.ThreadID, event.RolloutID = p.ThreadID, p.RolloutID

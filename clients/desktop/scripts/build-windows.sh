@@ -10,6 +10,15 @@
 #   GO_WINRES                go-winres binary (default: go-winres in PATH, else `go run` the pinned module)
 set -euo pipefail
 
+# Unset keeps the official endpoint. Explicit ACCTS_SERVER_URL='' builds
+# an unconfigured package that requires a server choice before first login.
+ACCTS_SERVER_URL="${ACCTS_SERVER_URL-https://accts.nevas.dev}"
+if [[ -n "$ACCTS_SERVER_URL" && ! "$ACCTS_SERVER_URL" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?(/[a-zA-Z0-9._~/-]*)?$ ]]; then
+  echo "error: ACCTS_SERVER_URL must be an HTTPS base URL or empty" >&2
+  exit 1
+fi
+SERVER_FLAG="-X github.com/ninjaz0/oliver-helper-accts/internal/agent.DefaultServerURL=${ACCTS_SERVER_URL%/}"
+
 DESKTOP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ROOT_DIR="$(cd "$DESKTOP_DIR/../.." && pwd)"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
@@ -21,10 +30,6 @@ default_var() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\\(.*\\)\"[[
 APP_VERSION="${APP_VERSION:-$(default_var AppVersion)}"
 APP_BUILD="${APP_BUILD:-$(default_var AppBuild)}"
 
-if [[ ! "$APP_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}(-[0-9A-Za-z.]+)?$ ]]; then
-  echo "error: APP_VERSION must be SemVer like 1.3.0 (got '$APP_VERSION')" >&2
-  exit 1
-fi
 if [[ ! "$APP_BUILD" =~ ^[1-9][0-9]{0,4}$ ]] || (( APP_BUILD > 65535 )); then
   echo "error: APP_BUILD must be between 1 and 65535 (got '$APP_BUILD')" >&2
   exit 1
@@ -33,9 +38,10 @@ if [[ -z "$GO_BIN" ]]; then
   echo "error: go toolchain not found in PATH (set GO_BIN or update PATH)" >&2
   exit 1
 fi
+(cd "$ROOT_DIR" && "$GO_BIN" run ./cmd/accts-release -check-version -version "$APP_VERSION")
 
 # Keep the Windows resource build number in sync with the updater.
-NUMERIC="${APP_VERSION%%-*}"
+NUMERIC="${APP_VERSION%%[-+]*}"
 IFS=. read -r V1 V2 V3 <<<"$NUMERIC"
 WIN_VERSION="${V1:-0}.${V2:-0}.${V3:-0}.$APP_BUILD"
 
@@ -68,7 +74,7 @@ sed -E 's/("version":[[:space:]]*)"[^"]*"/\1"'"$WIN_VERSION"'"/' \
 (cd "$DESKTOP_DIR" && winres make --in "$TMP_DIR/build/windows/winres.json" --out "$RESOURCE_PREFIX" --arch "$comma_arches" \
   --product-version "$WIN_VERSION" --file-version "$WIN_VERSION")
 
-LDFLAGS="-H=windowsgui -s -w -X main.AppVersion=$APP_VERSION -X main.AppBuild=$APP_BUILD"
+LDFLAGS="-H=windowsgui -s -w -X main.AppVersion=$APP_VERSION -X main.AppBuild=$APP_BUILD $SERVER_FLAG"
 step=3
 for arch in $ARCHES; do
   echo "==> [$step/4] Building windows/$arch"

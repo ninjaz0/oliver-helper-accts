@@ -46,7 +46,8 @@ func (p ProbeResult) matches(e *Evidence) bool {
 }
 
 type home struct {
-	path, key               string
+	path, key, identity     string
+	coverageID              int64
 	initialized, downgraded bool
 	from, to, closedAt      int64
 }
@@ -94,9 +95,11 @@ func (s *session) probe(now time.Time, enrolled string) ([]home, error) {
 			if !s.stillActive(ev) {
 				break
 			}
-			if _, link, err := DirIdentity(path); err != nil || link {
+			id, link, err := DirIdentity(path)
+			if err != nil || link {
 				continue
 			}
+			h.identity = id
 			result := s.cfg.Probe(path, *ev)
 			if _, err := s.db.Exec(`INSERT INTO home_flags(home_key,downgraded) VALUES(?,?)
  ON CONFLICT(home_key) DO UPDATE SET downgraded=max(downgraded,excluded.downgraded)`, h.key, result.NonManagedIdentity); err != nil {
@@ -181,11 +184,12 @@ func (s *session) probe(now time.Time, enrolled string) ([]home, error) {
 	for i := range homes {
 		h := &homes[i]
 		id := open[h.key]
-		if id != 0 && prior.GrantID == ev.GrantID && prior.AccountID == ev.AccountID && prior.ChatGPTAccountID == ev.ChatGPTAccountID && prior.ChatGPTUserID == ev.ChatGPTUserID {
+		if id != 0 && slices.ContainsFunc(s.confirmedHomes, func(old home) bool { return old.key == h.key && old.identity == h.identity }) && prior.GrantID == ev.GrantID && prior.AccountID == ev.AccountID && prior.ChatGPTAccountID == ev.ChatGPTAccountID && prior.ChatGPTUserID == ev.ChatGPTUserID {
+			h.coverageID = id
 			err = tx.QueryRow("UPDATE auth_coverage SET closed=0,to_ms=? WHERE id=? RETURNING from_ms", h.to, id).Scan(&h.from)
 		} else {
-			_, err = tx.Exec(`INSERT INTO auth_coverage(target_ns,home_key,revision,grant_id,account_id,cg_account_id,cg_user_id,from_ms,to_ms)
- VALUES(?,?,?,?,?,?,?,?,?)`, ns, h.key, strconv.FormatUint(ev.Revision, 10), ev.GrantID, ev.AccountID, ev.ChatGPTAccountID, ev.ChatGPTUserID, h.from, h.to)
+			err = tx.QueryRow(`INSERT INTO auth_coverage(target_ns,home_key,revision,grant_id,account_id,cg_account_id,cg_user_id,from_ms,to_ms)
+ VALUES(?,?,?,?,?,?,?,?,?) RETURNING id`, ns, h.key, strconv.FormatUint(ev.Revision, 10), ev.GrantID, ev.AccountID, ev.ChatGPTAccountID, ev.ChatGPTUserID, h.from, h.to).Scan(&h.coverageID)
 		}
 		if err != nil {
 			return nil, err
@@ -238,7 +242,7 @@ func (s *session) observeProcesses(homes []home, now time.Time) {
 
 func (s *session) estimate(h home, e usage.ParsedEvent) bool {
 	opts := s.opts.Load()
-	if h.downgraded || opts == nil || (!opts.LegacyEstimation && !dedicated(opts, h.path)) ||
+	if h.closedAt != 0 || h.downgraded || opts == nil || (!opts.LegacyEstimation && !dedicated(opts, h.path)) ||
 		e.IsDerived || !usage.IsFirstPartyOriginator(e.Originator) || s.cfg.HasStaleProcess == nil ||
 		s.prev == nil || s.prev.StartedAt.IsZero() || e.LoggedMs < h.from {
 		return false
@@ -259,13 +263,16 @@ func (s *session) attributeEvent(tx *sql.Tx, h home, e usage.ParsedEvent) (*usag
 	}
 	var grant, account, user string
 	err := tx.QueryRow(`SELECT grant_id,cg_account_id,cg_user_id FROM auth_coverage
- WHERE target_ns=? AND home_key=? AND to_ms>from_ms AND from_ms<=? AND to_ms>=? ORDER BY id DESC LIMIT 1`,
-		s.ns, h.key, e.LoggedMs, e.LoggedMs).Scan(&grant, &account, &user)
+ WHERE target_ns=? AND home_key=? AND to_ms>from_ms AND from_ms<=? AND to_ms>=? AND (?=0 OR (id=? AND closed=1 AND from_ms=? AND to_ms=?)) ORDER BY id DESC LIMIT 1`,
+		s.ns, h.key, e.LoggedMs, e.LoggedMs, h.closedAt, h.coverageID, h.from, h.closedAt).Scan(&grant, &account, &user)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if h.closedAt != 0 && (s.prev == nil || grant != s.prev.GrantID || account != s.prev.ChatGPTAccountID || user != s.prev.ChatGPTUserID) {
+		return nil, nil
 	}
 	tracking := s.prev != nil && s.prev.Mode == "share" && s.prev.GrantID == grant && h.closedAt == 0
 	gap := &s.identityGap

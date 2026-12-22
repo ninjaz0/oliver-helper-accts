@@ -145,6 +145,11 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) registerErrorRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/reports", s.requireAuth(true, s.handleHistory))
+	mux.HandleFunc("PATCH /api/reports/{id}", s.requireAuth(true, s.handleErrors))
+	mux.HandleFunc("GET /api/token-events", s.requireAuth(true, s.handleHistory))
+	mux.HandleFunc("GET /api/audit-logs", s.requireAuth(true, s.handleHistory))
+	mux.HandleFunc("GET /api/swap-requests", s.requireAuth(false, s.handleHistory))
 	mux.HandleFunc("GET /api/error-logs/summary", s.requireAuth(true, func(w http.ResponseWriter, r *http.Request, a authCtx) {
 		reports, open, err := s.store.ErrorSummary()
 		if err != nil {
@@ -158,9 +163,60 @@ func (s *Server) registerErrorRoutes(mux *http.ServeMux) {
 	}
 }
 
+func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request, a authCtx) {
+	q := r.URL.Query()
+	f := store.HistoryFilter{TenantID: strings.TrimSpace(q.Get("tenantId")), Status: q.Get("status"), TargetType: q.Get("targetType"), Query: q.Get("q")}
+	if a.role != "platform" {
+		if a.tenantID == "" || (f.TenantID != "" && f.TenantID != a.tenantID) {
+			writeStoreErr(w, store.ErrForbidden)
+			return
+		}
+		f.TenantID = a.tenantID
+	}
+	for key, dst := range map[string]*int{"limit": &f.Limit, "offset": &f.Offset} {
+		if raw := q.Get(key); raw != "" {
+			v, err := strconv.Atoi(raw)
+			if err != nil || v < 0 || (key == "limit" && (v < 1 || v > 200)) {
+				writeErr(w, 400, "分页参数无效")
+				return
+			}
+			*dst = v
+		}
+	}
+	var items any
+	var total int
+	var err error
+	switch r.Pattern {
+	case "GET /api/audit-logs":
+		items, total, err = s.store.AuditLogsPage(f)
+	case "GET /api/swap-requests":
+		if a.role == "platform" {
+			items, total, err = s.store.AdminSwapRequestsPage(f)
+		} else {
+			items, total, err = s.store.SwapRequestsPage(f)
+		}
+	case "GET /api/token-events":
+		items, total, err = s.store.TokenEventsPage(f)
+	case "GET /api/reports":
+		tenant := f.TenantID
+		if tenant == "" {
+			tenant = q.Get("tenant")
+		}
+		items, total, err = s.store.ReportsPage(store.ReportFilter{Tenant: tenant, Status: f.Status, Kind: q.Get("kind"), Device: q.Get("device"), Query: f.Query, Limit: f.Limit}, f.Offset)
+	default:
+		writeStoreErr(w, store.ErrNotFound)
+		return
+	}
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"items": items, "total": total})
+}
+
 func (s *Server) handleErrors(w http.ResponseWriter, r *http.Request, a authCtx) {
 	id := r.PathValue("id")
-	client := strings.Contains(r.Pattern, "/client-reports")
+	client := strings.Contains(r.Pattern, "/client-reports") || r.Pattern == "PATCH /api/reports/{id}"
 	if r.Method == "GET" || r.Method == "HEAD" {
 		q := r.URL.Query()
 		before, cur, _ := strings.Cut(q.Get("before"), ",")
@@ -209,7 +265,10 @@ func (s *Server) handleErrors(w http.ResponseWriter, r *http.Request, a authCtx)
 		writeJSON(w, 200, rows[0])
 		return
 	}
-	var p struct{ Status, AdminNote *string }
+	var p struct {
+		Status, AdminNote *string
+		ExpectedVersion   *int64 `json:"expectedVersion"`
+	}
 	action := "server_error.delete"
 	if client {
 		action = "client_report.delete"
@@ -230,7 +289,21 @@ func (s *Server) handleErrors(w http.ResponseWriter, r *http.Request, a authCtx)
 			*p.AdminNote = report.Limit(redact.Text(*p.AdminNote), 4000)
 		}
 	}
-	if err := s.store.ChangeError(a.actor(), action, id, p.Status, p.AdminNote); err != nil {
+	if raw := r.URL.Query().Get("expectedVersion"); client && r.Method == "DELETE" && raw != "" {
+		version, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			writeErr(w, 400, "报告版本无效")
+			return
+		}
+		p.ExpectedVersion = &version
+	}
+	var err error
+	if client && p.ExpectedVersion != nil {
+		err = s.store.ChangeReportVersioned(a.actor(), action, id, p.Status, p.AdminNote, *p.ExpectedVersion)
+	} else {
+		err = s.store.ChangeError(a.actor(), action, id, p.Status, p.AdminNote)
+	}
+	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}

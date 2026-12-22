@@ -286,29 +286,19 @@ func (s *Store) CommitAutoSwapTx(in SwapRequest, expectedOld, target string, dai
 // target in the tenant's unexpired pools, updates current_account_id, and marks the request approved.
 func (s *Store) CommitApprovedSwapTx(requestID, target, note, reviewer string) (SwapRequest, string, error) {
 	now := s.now().Unix()
-	note = cleanSwapText(note, 200)
+	note = strings.TrimSpace(note)
+	if len([]rune(note)) > 200 {
+		return SwapRequest{}, "", fmt.Errorf("%w: 审批说明最多 200 字", ErrInvalid)
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return SwapRequest{}, "", err
 	}
 	defer tx.Rollback()
 
-	r, err := scanSwap(tx.QueryRow(`SELECT `+swapCols+` FROM swap_requests WHERE id=?`, requestID))
+	r, t, err := approvableSwapTx(tx, requestID, now)
 	if err != nil {
 		return SwapRequest{}, "", err
-	}
-	if r.Status != SwapPending {
-		return SwapRequest{}, "", fmt.Errorf("%w: 申请不存在或已处理", ErrConflict)
-	}
-	t, err := scanTenantAccess(tx.QueryRow(`SELECT `+tenantAccessCols+` FROM tenants WHERE id=?`, r.TenantID))
-	if err != nil {
-		return SwapRequest{}, "", err
-	}
-	if !t.Active(now) {
-		return SwapRequest{}, "", fmt.Errorf("%w: 租户已暂停", ErrForbidden)
-	}
-	if t.AccessMode != AccessPoolManaged {
-		return SwapRequest{}, "", fmt.Errorf("%w: 租户已不是托管号池模式", ErrConflict)
 	}
 	current := t.CurrentAccountID
 	if current != r.OldAccountID {
@@ -347,7 +337,7 @@ func (s *Store) CommitApprovedSwapTx(requestID, target, note, reviewer string) (
 	if err := s.recordAuditTx(tx, r.TenantID, reviewer, "托管号池切换当前账号", "tenant", r.TenantID, label, now); err != nil {
 		return SwapRequest{}, "", err
 	}
-	if err := s.recordAuditTx(tx, r.TenantID, reviewer, "批准换号", "swap_request", requestID, cleanSwapText(note, 120), now); err != nil {
+	if err := s.recordAuditTx(tx, r.TenantID, reviewer, "批准换号", "swap_request", requestID, note, now); err != nil {
 		return SwapRequest{}, "", err
 	}
 	r.Status, r.NewAccountID, r.ResolutionNote, r.ReviewedBy, r.ResolvedAt = SwapApproved, target, note, reviewer, now
@@ -410,6 +400,10 @@ func (s *Store) RecentSwapDecision(tenantID, oldAccountID string) (bool, error) 
 
 // ResolveSwapRequest closes a pending request (approve/reject/fail).
 func (s *Store) ResolveSwapRequest(id, status, newAccountID, note, reviewer string) error {
+	note = strings.TrimSpace(note)
+	if len([]rune(note)) > 200 {
+		return fmt.Errorf("%w: 审批说明最多 200 字", ErrInvalid)
+	}
 	if status != SwapApproved && status != SwapRejected && status != SwapFailed {
 		return fmt.Errorf("%w: 无效的审批结果", ErrInvalid)
 	}
@@ -422,7 +416,7 @@ func (s *Store) ResolveSwapRequest(id, status, newAccountID, note, reviewer stri
 	var tenantID string
 	err = tx.QueryRow(`UPDATE swap_requests SET status=?, new_account_id=CASE WHEN ?<>'' THEN ? ELSE new_account_id END,
 		resolution_note=?, reviewed_by=?, resolved_at=? WHERE id=? AND status='pending' RETURNING tenant_id`,
-		status, newAccountID, newAccountID, cleanSwapText(note, 200), reviewer, now, id).Scan(&tenantID)
+		status, newAccountID, newAccountID, note, reviewer, now, id).Scan(&tenantID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("%w: 申请不存在或已处理", ErrConflict)
 	}
@@ -430,7 +424,7 @@ func (s *Store) ResolveSwapRequest(id, status, newAccountID, note, reviewer stri
 		return err
 	}
 	action := map[string]string{SwapApproved: "批准换号", SwapRejected: "驳回换号", SwapFailed: "换号失败"}[status]
-	if err := s.recordAuditTx(tx, tenantID, reviewer, action, "swap_request", id, cleanSwapText(note, 120), now); err != nil {
+	if err := s.recordAuditTx(tx, tenantID, reviewer, action, "swap_request", id, note, now); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -438,6 +432,22 @@ func (s *Store) ResolveSwapRequest(id, status, newAccountID, note, reviewer stri
 
 // listSwapRequestsTx returns the newest 100 requests, pending first.
 func (s *Store) listSwapRequestsTx(tx *sql.Tx, tenantID string) ([]SwapRequestView, int, error) {
+	return s.swapPageTx(tx, HistoryFilter{TenantID: tenantID, Limit: 100}, true, tenantID != "")
+}
+
+// A page of pending requests starts with the one that has waited longest.
+func (s *Store) swapPageTx(tx *sql.Tx, f HistoryFilter, pendingOnlyCount, redact bool) ([]SwapRequestView, int, error) {
+	tenantID := f.TenantID
+	const filter = ` WHERE (?1='' OR r.tenant_id=?1) AND (?2='' OR r.status=?2)
+ AND (?3='' OR instr(lower(r.id||' '||r.reason||' '||r.resolution_note||' '||r.device_id),lower(?3))>0)`
+	var total int
+	if pendingOnlyCount {
+		if err := tx.QueryRow("SELECT count(*) FROM swap_requests WHERE status='pending' AND (?1='' OR tenant_id=?1)", tenantID).Scan(&total); err != nil {
+			return nil, 0, err
+		}
+	} else if err := tx.QueryRow("SELECT count(*) FROM swap_requests r"+filter, tenantID, f.Status, f.Query).Scan(&total); err != nil {
+		return nil, 0, err
+	}
 	rows, err := tx.Query(`SELECT r.id, r.tenant_id, COALESCE(t.name,''), r.device_id, COALESCE(d.name,''),
 		r.old_account_id, COALESCE(ao.label,''), COALESCE(ao.email,''), r.new_account_id, COALESCE(an.label,''), COALESCE(an.email,''), r.reason, r.trigger_source, r.probe_level,
 		r.probe_health_status, r.probe_health_code, r.probe_detail, r.status, r.resolution_note, r.reviewed_by, r.created_at, r.resolved_at, COALESCE(ao.deleted_at<>0,0),COALESCE(an.deleted_at<>0,0)
@@ -446,14 +456,14 @@ func (s *Store) listSwapRequestsTx(tx *sql.Tx, tenantID string) ([]SwapRequestVi
 		LEFT JOIN devices d ON d.id=r.device_id
 		LEFT JOIN accounts ao ON ao.id=r.old_account_id
 		LEFT JOIN accounts an ON an.id=r.new_account_id
-		WHERE (?='' OR r.tenant_id=?)
-		ORDER BY CASE r.status WHEN 'pending' THEN 0 ELSE 1 END, r.created_at DESC, r.rowid DESC LIMIT 100`, tenantID, tenantID)
+		 `+filter+` ORDER BY CASE r.status WHEN 'pending' THEN 0 ELSE 1 END,
+		 CASE WHEN ?2='pending' THEN r.created_at ELSE -r.created_at END,
+		 CASE WHEN ?2='pending' THEN r.rowid ELSE -r.rowid END LIMIT ?4 OFFSET ?5`, tenantID, f.Status, f.Query, pageSize(f.Limit), max(f.Offset, 0))
 	if err != nil {
 		return nil, 0, err
 	}
 	defer rows.Close()
 	out := []SwapRequestView{}
-	pending := 0
 	for rows.Next() {
 		var v SwapRequestView
 		var created, resolved int64
@@ -465,10 +475,7 @@ func (s *Store) listSwapRequestsTx(tx *sql.Tx, tenantID string) ([]SwapRequestVi
 			return nil, 0, err
 		}
 		v.CreatedAt, v.ResolvedAt = FormatTime(created), FormatTime(resolved)
-		if v.Status == SwapPending {
-			pending++
-		}
-		if tenantID != "" {
+		if redact {
 			// Tenants see the outcome only, never internal probe diagnostics.
 			v.ProbeHealthStatus, _ = tenantHealthText(v.ProbeHealthStatus)
 			v.ProbeHealthCode, v.ProbeLevel, v.ReviewedBy = "", "", ""
@@ -490,5 +497,87 @@ func (s *Store) listSwapRequestsTx(tx *sql.Tx, tenantID string) ([]SwapRequestVi
 		}
 		out = append(out, v)
 	}
-	return out, pending, rows.Err()
+	return out, total, rows.Err()
+}
+
+// approvableSwapTx loads a pending request that its tenant may still receive.
+func approvableSwapTx(tx *sql.Tx, requestID string, now int64) (r SwapRequest, t TenantAccess, err error) {
+	if r, err = scanSwap(tx.QueryRow(`SELECT `+swapCols+` FROM swap_requests WHERE id=?`, requestID)); err != nil {
+		return r, t, err
+	}
+	if r.Status != SwapPending {
+		return r, t, fmt.Errorf("%w: 申请不存在或已处理", ErrConflict)
+	}
+	if t, err = scanTenantAccess(tx.QueryRow(`SELECT `+tenantAccessCols+` FROM tenants WHERE id=?`, r.TenantID)); err != nil {
+		return r, t, err
+	}
+	if !t.Active(now) {
+		return r, t, fmt.Errorf("%w: 用户已暂停，恢复后才能批准", ErrForbidden)
+	}
+	if t.AccessMode != AccessPoolManaged {
+		return r, t, fmt.Errorf("%w: 用户已不是托管号池模式", ErrConflict)
+	}
+	return r, t, nil
+}
+
+// SwapTarget says whether approving a request with this account would succeed.
+type SwapTarget struct {
+	AccountID string `json:"accountId"`
+	Label     string `json:"label"`
+	Eligible  bool   `json:"eligible"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// SwapTargets checks each account in the tenant's unexpired pools with the
+// rules that the approval applies, without changing anything.
+func (s *Store) SwapTargets(requestID string) ([]SwapTarget, error) {
+	now := s.now().Unix()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	r, t, err := approvableSwapTx(tx, requestID, now)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(`SELECT DISTINCT a.id,a.label FROM accounts a JOIN pool_accounts pa ON pa.account_id=a.id
+		JOIN tenant_pools tp ON tp.pool_id=pa.pool_id
+		WHERE tp.tenant_id=? AND (tp.expires_at=0 OR tp.expires_at>?) AND a.exclusive_id IS NULL AND a.id NOT IN (?,?)
+		ORDER BY a.label,a.id`, r.TenantID, now, r.OldAccountID, t.CurrentAccountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []SwapTarget{}
+	for rows.Next() {
+		var v SwapTarget
+		if err := rows.Scan(&v.AccountID, &v.Label); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		v := &out[i]
+		_, _, err := validateManagedTargetTx(tx, r.TenantID, v.AccountID, now)
+		switch {
+		case err == nil:
+			v.Eligible = true
+		case errors.Is(err, ErrBudgetNoCandidate):
+			if v.Reason, err = quotaDenialQ(tx, v.AccountID, now); err != nil {
+				return nil, err
+			}
+		case errors.Is(err, ErrConflict), errors.Is(err, ErrForbidden), errors.Is(err, ErrNotFound):
+			var ok bool
+			if _, v.Reason, ok = strings.Cut(err.Error(), ": "); !ok {
+				v.Reason = err.Error()
+			}
+		default:
+			return nil, err
+		}
+	}
+	return out, nil
 }

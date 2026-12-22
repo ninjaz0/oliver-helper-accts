@@ -14,13 +14,6 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
-func platformActor(a authCtx) string {
-	if a.selfTenantID != "" {
-		return "platform:" + a.selfTenantID
-	}
-	return a.actor()
-}
-
 func (s *Server) registerExclusiveRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/exclusive/current", s.requireAuth(false, s.handleExclusiveCurrent))
 	mux.HandleFunc("PUT /api/exclusive/auto-switch", s.requireAuth(false, s.handleExclusiveAutoSwitch))
@@ -74,7 +67,7 @@ func (s *Server) handleExclusiveAdd(w http.ResponseWriter, r *http.Request, a au
 		return
 	}
 	guard := store.NewLoginGuard(a.session, store.Account{})
-	id, err := s.store.CreateExclusiveDraft(body, platformActor(a), &guard)
+	id, err := s.store.CreateExclusiveDraft(body, a.actor(), &guard)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -103,14 +96,14 @@ func (s *Server) handleExclusiveAssign(w http.ResponseWriter, r *http.Request, a
 		TenantID string `json:"tenantId"`
 		SampleID string `json:"sampleId"`
 	}
-	if !decodeStrictJSON(w, r, &body, "请选择用户并核验对应额度") {
+	if !decodeStrictJSON(w, r, &body, "请选择要分配的用户") {
 		return
 	}
-	if body.TenantID == "" || body.SampleID == "" {
-		writeErr(w, http.StatusBadRequest, "请选择用户并核验对应额度")
+	if body.TenantID == "" {
+		writeErr(w, http.StatusBadRequest, "请选择要分配的用户")
 		return
 	}
-	if err := s.store.AssignExclusive(r.PathValue("id"), body.TenantID, body.SampleID, platformActor(a)); err != nil {
+	if err := s.store.AssignExclusive(r.PathValue("id"), body.TenantID, body.SampleID, a.actor()); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -119,7 +112,7 @@ func (s *Server) handleExclusiveAssign(w http.ResponseWriter, r *http.Request, a
 
 func (s *Server) handleExclusiveDiscard(w http.ResponseWriter, r *http.Request, a authCtx) {
 	id := r.PathValue("id")
-	if err := s.store.DiscardExclusiveDraft(id, platformActor(a)); err != nil {
+	if err := s.store.DiscardExclusiveDraft(id, a.actor()); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -165,7 +158,7 @@ func (s *Server) handleExclusiveCurrent(w http.ResponseWriter, r *http.Request, 
 		writeErr(w, http.StatusBadRequest, "请选择要切换的电脑")
 		return
 	}
-	if err = s.store.SetExclusiveCurrent(tenant, device, id, platformActor(a)); err != nil {
+	if err = s.store.SetExclusiveCurrent(tenant, device, id, a.actor()); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -189,7 +182,7 @@ func (s *Server) handleExclusiveAutoSwitch(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, "请指定是否开启自动换号")
 		return
 	}
-	if err = s.store.SetExclusiveAutoSwitch(tenant, *body.Enabled, platformActor(a)); err != nil {
+	if err = s.store.SetExclusiveAutoSwitch(tenant, *body.Enabled, a.actor()); err != nil {
 		writeStoreErr(w, err)
 		return
 	}

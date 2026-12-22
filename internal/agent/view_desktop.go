@@ -399,7 +399,14 @@ func components(s LocalSnapshot) []ComponentView {
 	if a.CodexCLIVersion == "" {
 		cli.State, cli.StateText = "missing", "未安装"
 	}
-	desk := ComponentView{ID: "desktop_app", Title: "ChatGPT 桌面端", Version: a.DesktopAppVersion, State: "ok", StateText: "已安装"}
+	title := "桌面应用"
+	switch strings.ToLower(strings.TrimSpace(a.DesktopAppName)) {
+	case "codex":
+		title = "Codex 桌面端"
+	case "chatgpt":
+		title = "ChatGPT 桌面端"
+	}
+	desk := ComponentView{ID: "desktop_app", Title: title, Version: a.DesktopAppVersion, State: "ok", StateText: "已安装"}
 	switch {
 	case s.DesktopRunning || a.DesktopAppRunning:
 		desk.StateText = "运行中"
@@ -410,7 +417,25 @@ func components(s LocalSnapshot) []ComponentView {
 	if a.DesktopEmbeddedCLIVersion == "" {
 		emb.State, emb.StateText = "missing", "未安装"
 	}
-	return []ComponentView{cli, desk, emb}
+	rows := []ComponentView{cli, desk, emb}
+	for i, row := range rows {
+		if row.State == "missing" {
+			rows[i].StateText = "未检测到"
+			if s.InventoryStatus == "not_probed" {
+				rows[i].State = "unknown"
+				rows[i].StateText = "未探测"
+			}
+		}
+	}
+	if cli.Version == "" {
+		switch s.CLIProbeStatus {
+		case "timeout":
+			rows[0].State, rows[0].StateText = "warn", "探测超时"
+		case "empty", "failed":
+			rows[0].State, rows[0].StateText = "warn", "探测失败"
+		}
+	}
+	return rows
 }
 
 func (v *SnapshotView) homeItems(s LocalSnapshot, userHome string) []HomeItemView {
@@ -700,4 +725,32 @@ func lifecycleView(s LocalSnapshot) LifecycleView {
 	}
 	v.CanEnableHosting = v.DesktopPhase == "" && !v.ReadOnly && len(v.Conflicts) == 0 && v.PendingReturn == nil && v.StopProgress != "running"
 	return v
+}
+
+// SanitizedLifecycleDiagnostic projects only known states and booleans.
+// Free-form text and display paths must never enter a diagnostic attachment.
+func SanitizedLifecycleDiagnostic(v LifecycleView) LifecycleView {
+	out := LifecycleView{ReadOnly: v.ReadOnly, CanEnableHosting: v.CanEnableHosting, Conflicts: make([]ConflictView, len(v.Conflicts))}
+	switch v.State {
+	case "idle", "stopped", "hosting", "stopping", "pending_return", "conflict", "incompatible", "server_upgrade":
+		out.State = v.State
+	}
+	switch v.StopProgress {
+	case "running", "unconfirmed", "done":
+		out.StopProgress = v.StopProgress
+	}
+	switch v.DesktopPhase {
+	case "waiting_cleanup", "open_failed", "waiting_apply", "closing", "opening":
+		out.DesktopPhase = v.DesktopPhase
+	}
+	for i, item := range v.Conflicts {
+		switch item.Text {
+		case busyLogin, badState, changedLogin:
+			out.Conflicts[i].Text = item.Text
+		}
+	}
+	if p := v.PendingReturn; p != nil {
+		out.PendingReturn = &PendingReturnView{CanRetry: p.CanRetry, ContactAdmin: p.ContactAdmin}
+	}
+	return out
 }

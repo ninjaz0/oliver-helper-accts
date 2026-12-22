@@ -594,3 +594,59 @@ func TestConfirmationTellsTheUsageDeadline(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewDetailsAreAdminOnly(t *testing.T) {
+	e := newUsageEnv(t, usageEnvOpts{})
+	id := budgetAccount(t, e, "reference", "plus")
+	session := e.tenantSession(t, e.tenant)
+	const path = "/api/admin/budgets/calibrate"
+	args := map[string]any{"accountIds": []string{id}}
+	budgetPOST(t, e, session, path, args, 403)
+	res := budgetPOST(t, e, "admin-session", path, args, 200)
+	parts := rowsOf(t, res, "contributions")
+	if len(parts) != 1 || parts[0]["accountId"] != id || num(parts[0]["samples"]) != 0 || parts[0]["reason"] == "" {
+		t.Fatal(parts)
+	}
+	cal := budget.Calibration{Version: "fixture", Ready: true, Capacity: 100000, Weights: []budget.Weight{{Model: "other", ServiceTier: "standard", Input: 1}}}
+	if err := e.store.PublishBudget(cal, []string{id}, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	pool, err := e.store.CreatePool("review", "", []string{id}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, PoolIDs: []string{pool}}, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	in := store.BudgetInput{TenantID: e.tenant, Scope: "pool", TargetID: pool, State: "enforce", BudgetPolicy: store.BudgetPolicy{Mode: "plan", Period: "week", Plan: "plus", BasisPoints: 2500}}
+	budgetPOST(t, e, "admin-session", "/api/admin/budgets", in, 200)
+	d := e.primary()
+	cfg := usageConfig(t, e, d)
+	g, _ := liveBudgetShare(t, e, d, id)
+	ev := usageEvent(t, dedupKey(t, cfg), "unpriced", g.ID, time.Now().UnixMilli())
+	ev.ServiceTier = "priority"
+	postBatch(t, e, d, usage.UsageBatchRequest{KeyVersion: cfg.KeyVersion, Events: []usage.WireUsageEvent{ev}}, 200)
+	if err := e.reconcileBudgets(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	rules, err := e.store.Budgets(e.tenant)
+	if err != nil || len(rules) != 1 {
+		t.Fatal(rules, err)
+	}
+	url := "/api/budgets?tenantId=" + e.tenant + "&reviewId=" + rules[0].ID
+	rows := rowsOf(t, e.web(t, "admin-session", "GET", url, 200), "budgets")
+	items := rowsOf(t, rows[0], "unmetered")
+	if len(items) != 1 || items[0]["model"] != "gpt-5" || items[0]["serviceTier"] != "priority" || num(items[0]["tokens"]) != 150 {
+		t.Fatal(items)
+	}
+	for _, who := range []string{session, "admin-session"} {
+		view := url
+		if who == "admin-session" {
+			view += "&view=customer"
+		}
+		out := string(mustJSON(t, e.web(t, who, "GET", view, 200)))
+		if strings.Contains(out, "unmetered") || strings.Contains(out, "contributions") || strings.Contains(out, "gpt-5") {
+			t.Fatal(out)
+		}
+	}
+}

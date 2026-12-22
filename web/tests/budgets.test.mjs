@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { api } from '../api.js';
 import { basisPoints, budgetPayload, calibrationSummary, sourceSummary } from '../admin/budgets.js';
-import { budgetTime, budgetWarnings, managedStopReason, renderBudget, renderPortalBudgets, ruleLabel } from '../budgets.js';
+import { createWarningHistory, budgetTime, budgetWarnings, managedStopReason, renderBudget, renderPortalBudgets, ruleLabel } from '../budgets.js';
 import { renderQuotaHistorySVG, renderQuotaMini } from '../format.js';
 
 const fixed = {
@@ -211,4 +211,100 @@ test('temporary review of a pending weekly plan is an explicit admin operation',
     assert.doesNotMatch(renderBudget({ ...b, status }, { edit: true }), /data-review-remaining/);
   }
   assert.doesNotMatch(renderBudget({ ...b, state: 'observe' }, { edit: true }), /data-review-remaining/);
+});
+
+test('visible account IDs resolve only inside the current customer projection', () => {
+  const b = { ...row, scope: 'account', visibleAccountId: 'a1', targetId: '', name: 'private' };
+  const ctx = { ...context, accounts: [...context.accounts, { id: 'a2', email: 'second@example.test' }] };
+  const html = renderPortalBudgets({ budgets: [b, { ...b, id: 'r2', visibleAccountId: 'a2' }] }, ctx);
+  assert.match(html, /current@example.test[^]*second@example.test/);
+  const hidden = renderPortalBudgets({ budgets: [{ ...b, visibleAccountId: 'unknown', targetId: 'a1' }] }, ctx);
+  assert.doesNotMatch(hidden, /@example|private|unknown/);
+});
+
+test('exhaustion events repeat after replenishment but lower thresholds stay deduplicated', () => {
+  const seen = new Map();
+  const b = { ...row, resetAt: 0, period: 'once', warning: 95, exhaustionSeq: 1 };
+  const messages = () => budgetWarnings({ budgets: [b] }, context, seen);
+  assert.match(messages()[0], /95%/);
+  Object.assign(b, { status: 'exhausted', warning: 100, limit: 0 });
+  assert.match(messages()[0], /已暂停/);
+  assert.deepEqual(messages(), []);
+  Object.assign(b, { status: 'ok', warning: 80, limit: 1000 });
+  assert.deepEqual(messages(), []);
+  Object.assign(b, { status: 'exhausted', warning: 100, exhaustionSeq: 2 });
+  assert.match(messages()[0], /已用尽/);
+  assert.deepEqual(messages(), []);
+});
+
+test('budget reset uncertainty hides previous balances and next checks show seconds', () => {
+  const b = { ...row, startMs: (row.resetAt - 86400) * 1000, extra: 1, extraExpiresAt: row.resetAt };
+  const clock = { now: () => row.resetAt * 1000 - 5, inBand: () => true };
+  const html = renderPortalBudgets({ budgets: [b] }, { ...context, clock });
+  assert.match(html, /起算/);
+  assert.doesNotMatch(html, /补额截止/);
+  assert.match(html, /待.*核对/);
+  assert.doesNotMatch(html, /400,000/);
+  const pending = renderBudget({ ...row, status: 'pending', unknownReason: 'incomplete_usage', nextCheckAt: row.resetAt + 15 });
+  assert.match(pending, /记录不完整/);
+  assert.match(pending, /预计复核.*:15/);
+});
+
+test('expired plans and adjustments disappear at reset, including during an outage', () => {
+  const rule = { ...row, next: { mode: 'plan', plan: 'pro100', basisPoints: 10000 }, extra: 7 };
+  const render = ms => renderPortalBudgets({ budgets: [rule] }, { ...context, clock: { now: () => ms } });
+  assert.match(render(row.resetAt * 1000 - 1), /下期生效[^]*本期补额/);
+  const html = render(row.resetAt * 1000);
+  assert.match(html, /新周期待核对/);
+  assert.doesNotMatch(html, /执行中|下期生效|Pro 100|本期补额|含补额|400,000/);
+});
+
+test('billing problems distinguish missing prices, weights, incomplete windows and legacy data', () => {
+  for (const [unknownReason, message] of [
+    ['missing_price', /缺少模型价格.*管理员核准/], ['missing_weight', /缺少模型权重.*管理员核准/],
+    ['incomplete_window', /记录暂不完整.*重试/], ['unknown', /原因未知/],
+    ['erased', /记录已清除/], ['overflow', /超出范围/],
+  ]) assert.match(renderBudget({ ...row, status: 'pending', unknownReason }), message);
+});
+
+test('exhaustion history survives reload, resets on login or logout and tolerates blocked storage', t => {
+  const storage = new Map();
+  globalThis.window = { sessionStorage: {
+    getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k),
+  } };
+  t.after(() => { delete globalThis.window; });
+  const b = { ...row, status: 'exhausted', warning: 100, exhaustionSeq: 1 };
+  let history = createWarningHistory();
+  const count = key => history.warnings(key, { budgets: [b] }, context).length;
+  assert.equal(count('login-a'), 1);
+  history = createWarningHistory();
+  assert.equal(count('login-a'), 0);
+  b.exhaustionSeq++;
+  assert.equal(count('login-a'), 1);
+  history = createWarningHistory();
+  assert.equal(count('login-a'), 0);
+  assert.equal(count('login-b'), 1);
+  history.clear();
+  assert.equal(storage.size, 0);
+  Object.defineProperty(window, 'sessionStorage', { get() { throw Error('disabled'); } });
+  assert.equal(count('login-c'), 1);
+  assert.equal(count('login-c'), 0);
+});
+
+test('review basis distinguishes missing weight by model, tier and count', async () => {
+  const { reviewBasis, radarFailure } = await import('../admin/budgets.js');
+  const html = reviewBasis({ version: 9, used: 34, unknownReason: 'missing_weight',
+    unmetered: [{ model: '<model>', serviceTier: 'fast', tokens: 1234, reason: 'missing_weight' }] });
+  assert.match(html, /版本 9.*缺少权重.*已计量 34/);
+  assert.match(html, /&lt;model&gt; · fast · 1,234 Token/);
+  const conflict = { code: 'price_version_conflict', details: { required: 4, public: 6 } };
+  assert.match(radarFailure(conflict), /v4.*v6.*暂无缓存/);
+  assert.match(radarFailure(conflict, [{ radar: {} }]), /v4.*v6.*已保留/);
+});
+
+test('calibration lists both qualifying and excluded accounts', () => {
+  const html = calibrationSummary({ samples: 2 }, false,
+    [{ accountId: 'a', samples: 2 }, { accountId: 'b', samples: 0, reason: '采集缺口' }], [{ id: 'a', label: '<test>' }]);
+  assert.match(html, /&lt;test&gt; · a · 2 个合格周样本/);
+  assert.match(html, /b · 0 个合格周样本 · 采集缺口/);
 });

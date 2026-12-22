@@ -126,6 +126,15 @@ func run() int {
 		s.queue.push(pushEvent{Event: "update_state", Data: st})
 	}, s.quit)
 	s.bridge = newBridge(core, s, s.updates, rt)
+	s.bridge.clip.warn = func() { s.queue.push(pushEvent{"clipboard_warning", map[string]string{"message": clipboardWarning}}) }
+	s.queue.prepareSnapshot = func(data any) any {
+		result := s.bridge.presentResult(data, s.bridge.revision.Add(1))
+		if snap, ok := result.(desktopSnapshot); ok && rt.Platform == "mac" && !core.background().Connected {
+			snap.Cached = true
+			return snap
+		}
+		return result
+	}
 	s.bridge.fallback.Dir = filepath.Join(cfgDir, "oliver-accts")
 
 	bindings := map[string]func(application.Window){}
@@ -172,7 +181,9 @@ func run() int {
 		OnShutdown: s.shutdownCore,
 	})
 	s.autostart = newAutostart(s.app.Autostart)
-	s.notifier = newNotifier(wailsNotifyBackend(func() {
+	s.notifier = newNotifier(wailsNotifyBackend(func(status string) {
+		s.queue.push(pushEvent{"notification_status", map[string]string{"status": status}})
+	}, func() {
 		s.bridge.mu.Lock()
 		s.bridge.prefill = &feedbackPrefill{Kind: "crash", Category: "crash"}
 		s.bridge.mu.Unlock()
@@ -211,7 +222,7 @@ func run() int {
 
 // wailsNotifyBackend adapts the Wails notifications service. It is started manually
 // (not registered as a Service) so none of its methods are bound to JavaScript.
-func wailsNotifyBackend(feedback func()) notifyBackend {
+func wailsNotifyBackend(changed func(string), feedback func()) notifyBackend {
 	ns := notifications.New()
 	ns.OnNotificationResponse(func(r notifications.NotificationResult) {
 		if r.Error == nil && r.Response.ID == "crash-report" {
@@ -222,12 +233,9 @@ func wailsNotifyBackend(feedback func()) notifyBackend {
 		Start: func() error {
 			return ns.ServiceStartup(context.Background(), application.ServiceOptions{})
 		},
-		Authorize: func() (bool, error) {
-			if ok, err := ns.CheckNotificationAuthorization(); err == nil && ok {
-				return true, nil
-			}
-			return ns.RequestNotificationAuthorization()
-		},
+		Changed:   changed,
+		Check:     ns.CheckNotificationAuthorization,
+		Authorize: ns.RequestNotificationAuthorization,
 		Send: func(n notification) error {
 			return ns.SendNotification(notifications.NotificationOptions{ID: n.ID, Title: n.Title, Body: n.Body})
 		},
@@ -291,7 +299,7 @@ func (s *Shell) onStarted() {
 func (s *Shell) deliver(ev pushEvent) {
 	switch ev.Event {
 	case "snapshot":
-		if snap, ok := ev.Data.(agent.LocalSnapshot); ok {
+		if snap, ok := ev.Data.(desktopSnapshot); ok {
 			s.onSnapshot(snap)
 		}
 	case "update_progress":
@@ -307,12 +315,15 @@ func (s *Shell) deliver(ev pushEvent) {
 	s.app.Event.Emit("core:push", ev)
 }
 
-func (s *Shell) onSnapshot(snap agent.LocalSnapshot) {
+func (s *Shell) onSnapshot(snap desktopSnapshot) {
 	s.setTrayTone(snap.View.TrayTone, snap.View.StatusText)
-	for _, n := range s.rules.snapshot(snap, time.Now()) {
+	for _, n := range s.rules.snapshotWithSequences(snap.LocalSnapshot, time.Now(), snap.exhaustion) {
 		s.notifier.notify(n)
 	}
-	if t := normalizeTheme(snap.Config.Theme); t != s.currentTheme() {
+	s.bridge.mu.Lock()
+	override := s.bridge.sessionTheme
+	s.bridge.mu.Unlock()
+	if t := normalizeTheme(snap.Config.Theme); override == "" && !snap.ThemeSessionOnly && t != s.currentTheme() {
 		s.applyTheme(t)
 	}
 }
@@ -530,12 +541,16 @@ func (s *Shell) ensureWindow(name string, extra url.Values) *shellWindow {
 	opts := s.windowOptions(name, extra)
 	sw := &shellWindow{name: name, targetW: opts.Width, targetH: opts.Height}
 	sw.w = s.app.Window.NewWithOptions(opts)
+	sw.w.OnWindowEvent(events.Common.WindowFocus, func(*application.WindowEvent) { s.notifier.refresh() })
 	sw.w.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
 		if s.quitting.Load() {
 			return
 		}
 		e.Cancel()
-		go s.hideWindow(name)
+		if name == windowLogin {
+			s.app.Event.Emit("ui:reset", map[string]string{"window": name})
+		}
+		go s.hideNativeWindow(name)
 	})
 	if name == windowPopover {
 		sw.w.OnWindowEvent(events.Common.WindowLostFocus, func(*application.WindowEvent) {
@@ -602,6 +617,12 @@ func (s *Shell) reveal(name string) {
 }
 
 func (s *Shell) hideWindow(name string) {
+	if name == windowLogin {
+		s.app.Event.Emit("ui:reset", map[string]string{"window": name})
+	}
+	s.hideNativeWindow(name)
+}
+func (s *Shell) hideNativeWindow(name string) {
 	sw := s.window(name)
 	if sw == nil {
 		return
@@ -697,6 +718,9 @@ func (s *Shell) positionPopover(sw *shellWindow) {
 	s.trayMu.Unlock()
 	if tray != nil {
 		_ = tray.PositionWindow(sw.w, trayWindowOffset)
+		if popoverAnchorsToTray {
+			resizeKeepingTop(sw.w.NativeWindow(), popoverWidth, h)
+		}
 	}
 }
 
@@ -740,13 +764,17 @@ func (s *Shell) trustedWindow(ctx context.Context) bool {
 }
 
 func (s *Shell) desktopState() desktopState {
-	enabled, _ := s.autostart.enabled()
+	enabled, supported, err := s.launchAtLogin()
+	s.notifier.refresh()
 	bds := backdrops()
 	return desktopState{
 		Runtime:                s.runtime,
 		Background:             s.core.background(),
 		LaunchAtLogin:          enabled,
-		LaunchAtLoginSupported: s.autostart.supported(),
+		LaunchAtLoginSupported: supported,
+		LaunchAtLoginStatus:    loginItemStatus(enabled, supported, err),
+		NotificationStatus:     s.notifier.status(),
+		NotificationScope:      []string{"grant_expiry", "certificate", "revocation", "budget"},
 		Theme:                  s.currentTheme(),
 		Backdrop:               bds[windowSettings],
 		Backdrops:              bds,
@@ -914,7 +942,12 @@ func (s *Shell) launchAtLogin() (bool, bool, error) {
 	return enabled, true, nil
 }
 
-func (s *Shell) setLaunchAtLogin(enabled bool) error { return s.autostart.setEnabled(enabled) }
+func (s *Shell) setLaunchAtLogin(enabled bool) error {
+	if _, _, err := s.launchAtLogin(); err != nil {
+		return err
+	}
+	return s.autostart.setEnabled(enabled)
+}
 
 // applyTheme syncs NSAppearance / DWM dark mode and the solid window background with
 // the preference, then tells every page (§7.3).
@@ -961,12 +994,16 @@ func (s *Shell) onSystemThemeChanged() {
 
 // broadcastEnv sends ui:env {theme, platform, backdrop, backdrops} to every page.
 func (s *Shell) broadcastEnv() {
+	s.bridge.mu.Lock()
+	sessionOnly := s.bridge.sessionTheme != ""
+	s.bridge.mu.Unlock()
 	bds := backdrops()
 	s.app.Event.Emit("ui:env", map[string]any{
-		"theme":     s.currentTheme(),
-		"platform":  platformName,
-		"backdrop":  bds[windowSettings],
-		"backdrops": bds,
+		"theme":            s.currentTheme(),
+		"themeSessionOnly": sessionOnly,
+		"platform":         platformName,
+		"backdrop":         bds[windowSettings],
+		"backdrops":        bds,
 	})
 }
 

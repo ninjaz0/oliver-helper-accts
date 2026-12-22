@@ -236,6 +236,7 @@ func (e *egressEnv) get(session, path string, status int) (string, http.Header) 
 	e.t.Helper()
 	req := httptest.NewRequest(http.MethodGet, path, nil)
 	if session != "" {
+		req.Header.Set("X-User-Active", "1")
 		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
 	}
 	w := httptest.NewRecorder()
@@ -1101,8 +1102,8 @@ func TestEveryAccessLeavesARecord(t *testing.T) {
 			t.Fatalf("crowds the general record: %+v", l)
 		}
 	}
-	audits("platform egress.view_current USER tenant USER 成功", "platform egress.view_history USER tenant USER 成功", "platform egress.view_history USER device DEVICE 成功",
-		"platform egress.view_list    成功", "platform egress.view_history "+e.device.TenantID+" device DEVICE 已拒绝")
+	audits("platform_key egress.view_current USER tenant USER 成功", "platform_key egress.view_history USER tenant USER 成功", "platform_key egress.view_history USER device DEVICE 成功",
+		"platform_key egress.view_list    成功", "platform_key egress.view_history "+e.device.TenantID+" device DEVICE 已拒绝")
 
 	// Refreshes of an open page are summed up per session.
 	for range 12 {
@@ -1111,37 +1112,37 @@ func TestEveryAccessLeavesARecord(t *testing.T) {
 	}
 	audits()
 	get("second-session", current+"&poll=1") // never opened explicitly
-	audits("platform egress.view_current USER tenant USER 成功")
+	audits("platform_key egress.view_current USER tenant USER 成功")
 	e.flushEgressViews(false)
 	audits()
 	now = now.Add(egressViewIdle)
 	e.flushEgressViews(false)
-	audits("platform egress.view_current USER tenant USER 自动刷新 12 次，历时 1 分 0 秒")
+	audits("platform_key egress.view_current USER tenant USER 自动刷新 12 次，历时 1 分 0 秒")
 	get("first-session", current+"&poll=1")
-	audits("platform egress.view_current USER tenant USER 成功")
+	audits("platform_key egress.view_current USER tenant USER 成功")
 
 	// Turning a page, or a list of other computers, is never just a refresh.
 	other := e.login("desktop").begin(false)
 	get("first-session", list+"&poll=1")
-	audits("platform egress.view_list    成功")
+	audits("platform_key egress.view_list    成功")
 	get("first-session", list+"&poll=1")
 	audits()
 	get("first-session", "current?poll=1&deviceIds="+other.id)
-	audits("platform egress.view_list    成功")
+	audits("platform_key egress.view_list    成功")
 	other.send(1, exitB4, "204")
 	page, _ := e.web("first-session", "/api/admin/egress/"+history+"&limit=1", 200)
-	audits("platform egress.view_history USER tenant USER 成功")
+	audits("platform_key egress.view_history USER tenant USER 成功")
 	get("first-session", history+"&limit=1&poll=1")
 	audits()
 	get("first-session", history+"&limit=1&poll=1&cursor="+page["next"].(string))
-	audits("platform egress.view_history USER tenant USER 成功")
+	audits("platform_key egress.view_history USER tenant USER 成功")
 	now = now.Add(egressViewIdle)
 	e.flushEgressViews(false)
 	if _, err := db.Exec(`DELETE FROM audit_logs WHERE action LIKE 'egress.%'`); err != nil {
 		t.Fatal(err)
 	}
 	get("first-session", current)
-	audits("platform egress.view_current USER tenant USER 成功")
+	audits("platform_key egress.view_current USER tenant USER 成功")
 
 	// A page left open is written down every hour and at shutdown.
 	for range 61 {
@@ -1149,9 +1150,9 @@ func TestEveryAccessLeavesARecord(t *testing.T) {
 		get("first-session", current+"&poll=1")
 		e.flushEgressViews(false)
 	}
-	audits("platform egress.view_current USER tenant USER 自动刷新 60 次，历时 60 分 0 秒")
+	audits("platform_key egress.view_current USER tenant USER 自动刷新 60 次，历时 60 分 0 秒")
 	e.flushEgressViews(true)
-	audits("platform egress.view_current USER tenant USER 自动刷新 1 次，历时 1 分 0 秒")
+	audits("platform_key egress.view_current USER tenant USER 自动刷新 1 次，历时 1 分 0 秒")
 
 	// No record, no address. That includes a page that is already open: at the
 	// latest when its refreshes cannot be written down.

@@ -110,6 +110,10 @@ func (s *Server) loginStart(method string) func(http.ResponseWriter, *http.Reque
 				writeErr(w, 400, oauth.SanitizeError(err))
 				return
 			}
+			if !s.validNewLabel(pool.Label, pool.ReauthAccountID) {
+				writeErr(w, 400, "账号备注最多 64 个字符")
+				return
+			}
 		}
 		if opts.RequestID == "" {
 			opts.RequestID = store.NewID("req")
@@ -128,7 +132,7 @@ func (s *Server) loginStart(method string) func(http.ResponseWriter, *http.Reque
 			target: loginTarget{exclusiveID: id, reauthID: pool.ReauthAccountID}}
 		ctx, reply := s.reserveLogin(r.Context(), f)
 		if reply == nil {
-			reply = s.prepareLogin(ctx, f, pool, platformActor(a))
+			reply = s.prepareLogin(ctx, f, pool, a.actor())
 			if reply.code != 200 && f.replace != "" {
 				reply = s.settleReplaced(f, reply)
 			}

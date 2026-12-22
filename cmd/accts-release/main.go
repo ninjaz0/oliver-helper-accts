@@ -2,12 +2,12 @@
 // hostable release directory for the Control Plane:
 //
 //	<out>/manifest.json
-//	<out>/OliverACCTS-<version>.dmg
-//	<out>/OliverACCTS-<version>-windows-<arch>.<zip|exe|msi>
+//	<out>/OliverACCTS-<version>-b<build>-<hash>.dmg
+//	<out>/OliverACCTS-<version>-b<build>-<hash>-windows-<arch>.<zip|exe|msi>
 //	<out>/files/<sha256>.gz                    every bundle file, gzipped
 //	<out>/deltas/<from>-<to>-<hash>.oad        binary deltas from older bundles
 //
-// Copy <out> to the server's -releases-dir (default <data>/releases).
+// Run against the destination release directory to enforce publication ordering.
 package main
 
 import (
@@ -15,7 +15,6 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -23,7 +22,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -39,6 +37,7 @@ func main() {
 }
 
 type options struct {
+	windowsOnly                                                     bool
 	winAMD64, winARM64                                              string
 	app, dmg, version, notes, out, prevDir, publishedAt, minVersion string
 	build                                                           int
@@ -47,7 +46,9 @@ type options struct {
 func run(args []string, stdout io.Writer) error {
 	fsFlags := flag.NewFlagSet("accts-release", flag.ContinueOnError)
 	var o options
-	fsFlags.StringVar(&o.app, "app", "dist/OliverACCTS.app", "built, signed OliverACCTS.app bundle")
+	validate := fsFlags.Bool("check-version", false, "仅校验发行版本号")
+	fsFlags.BoolVar(&o.windowsOnly, "windows-only", false, "replace latest with Windows downloads only (omit macOS)")
+	fsFlags.StringVar(&o.app, "app", "", "built, signed bundle (default dist/OliverACCTS.app)")
 	fsFlags.StringVar(&o.dmg, "dmg", "", "installer disk image (optional)")
 	fsFlags.StringVar(&o.winAMD64, "win-amd64", "", "optional Windows x64 download (.zip, .exe or .msi)")
 	fsFlags.StringVar(&o.winARM64, "win-arm64", "", "optional Windows ARM64 download (.zip, .exe or .msi)")
@@ -57,9 +58,28 @@ func run(args []string, stdout io.Writer) error {
 	fsFlags.StringVar(&o.out, "out", "dist/release", "output release directory")
 	fsFlags.StringVar(&o.prevDir, "prev-dir", "", "optional dir with <oldVersion>/OliverACCTS.app bundles to diff against")
 	fsFlags.StringVar(&o.publishedAt, "published-at", "", "RFC3339 publish time (default: now)")
-	fsFlags.StringVar(&o.minVersion, "min-version", "", "optional minimum supported client version")
+	fsFlags.StringVar(&o.minVersion, "min-version", "", "advisory minimum supported SemVer (does not block updates)")
 	if err := fsFlags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
+	}
+	if fsFlags.NArg() != 0 {
+		return errors.New("不接受位置参数")
+	}
+	if *validate {
+		if !update.IsSemVer(o.version) {
+			return errors.New("发行版本号无效")
+		}
+		return nil
+	}
+	if o.windowsOnly {
+		if o.app != "" || o.dmg != "" || o.prevDir != "" || o.winAMD64 == "" && o.winARM64 == "" {
+			return errors.New("-windows-only 需要 Windows 制品，不能指定 -app、-dmg 或 -prev-dir")
+		}
+	} else if o.app == "" {
+		o.app = "dist/OliverACCTS.app"
 	}
 	return build(o, stdout)
 }
@@ -107,19 +127,15 @@ func readBundle(app string) (map[string]bundleFile, error) {
 		if err != nil {
 			return err
 		}
+		if info.Size() > update.MaxDeltaTarget {
+			return fmt.Errorf("%s 超过单文件更新限制", rel)
+		}
 		data, err := os.ReadFile(p)
 		if err != nil {
 			return err
 		}
 		s := sha256.Sum256(data)
 		mode := update.NormalizeMode(uint32(info.Mode().Perm()))
-		if runtime.GOOS == "windows" {
-			// NTFS does not retain the bundle's POSIX executable bits.
-			mode = 0o644
-			if rel == "Contents/MacOS/OliverACCTS" || rel == "Contents/Helpers/accts-agent" {
-				mode = 0o755
-			}
-		}
 		files[rel] = bundleFile{rel: rel, mode: mode, data: data, sum: hex.EncodeToString(s[:])}
 		return nil
 	})
@@ -137,7 +153,7 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(s[:])
 }
 
-// writeAtomic writes data via a temp file + rename so a half-written artifact
+// writeAtomic writes data via a temp file + link so a half-written artifact
 // is never served.
 func writeAtomic(p string, data []byte, mode os.FileMode) error {
 	return writeAtomicFrom(p, bytes.NewReader(data), int64(len(data)), mode)
@@ -166,34 +182,72 @@ func writeAtomicFrom(p string, src io.Reader, size int64, mode os.FileMode) erro
 	if err := os.Chmod(tmp.Name(), mode); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), p)
+	if err := os.Link(tmp.Name(), p); err != nil {
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		a, _, err := update.HashFile(tmp.Name())
+		if err != nil {
+			return err
+		}
+		b, _, err := update.HashFile(p)
+		if err != nil {
+			return err
+		}
+		if a != b {
+			return fmt.Errorf("拒绝覆盖不同内容: %s", p)
+		}
+	}
+	return nil
 }
 
-func publishWindows(out, version, arch, src string) (*update.WindowsArtifact, error) {
+func stageInstaller(stage string, m update.ReleaseManifest, arch, src string, files map[string]bundleFile) (*update.WindowsArtifact, error) {
 	if src == "" {
 		return nil, nil
 	}
-	name := "OliverACCTS-" + version + "-windows-" + arch + strings.ToLower(filepath.Ext(src))
-	if !update.IsWindowsArtifactName(name) {
+	ext := strings.ToLower(filepath.Ext(src))
+	if arch != "" && !update.IsWindowsArtifactName("installer"+ext) {
 		return nil, fmt.Errorf("-win-%s 仅支持 .zip、.exe 或 .msi 文件", arch)
+	}
+	fi, err := os.Stat(src)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() || fi.Size() == 0 {
+		return nil, fmt.Errorf("%s 需要非空的普通文件", src)
 	}
 	f, err := os.Open(src)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() || info.Size() == 0 {
-		return nil, fmt.Errorf("-win-%s 需要非空的普通文件", arch)
-	}
+	tmp := filepath.Join(stage, ".installer"+ext)
 	h := sha256.New()
-	if err := writeAtomicFrom(filepath.Join(out, name), io.TeeReader(f, h), info.Size(), 0o644); err != nil {
+	if err := writeAtomicFrom(tmp, io.TeeReader(f, h), fi.Size(), 0644); err != nil {
 		return nil, err
 	}
-	return &update.WindowsArtifact{Filename: name, URL: "/downloads/" + name, SHA256: hex.EncodeToString(h.Sum(nil)), Size: info.Size()}, nil
+	sum := hex.EncodeToString(h.Sum(nil))
+	name := update.ArtifactPrefix(m.Version, m.Build, sum)
+	if arch == "" {
+		name += ".dmg"
+		err = verifyDMG(tmp, files)
+	} else {
+		name += "-windows-" + arch + ext
+		err = verifyWindows(tmp, arch, m.Version, m.Build)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("校验 %s: %w", src, err)
+	}
+	if !update.IsSafeArtifactName(name) {
+		return nil, fmt.Errorf("制品名无效: %s", name)
+	}
+	if err := os.Link(tmp, filepath.Join(stage, name)); err != nil {
+		return nil, err
+	}
+	if err := os.Remove(tmp); err != nil {
+		return nil, err
+	}
+	return &update.WindowsArtifact{Filename: name, URL: "/downloads/" + name, SHA256: sum, Size: fi.Size()}, nil
 }
 
 func gzipBytes(b []byte) ([]byte, error) {
@@ -213,20 +267,11 @@ func gzipBytes(b []byte) ([]byte, error) {
 
 // storeGz writes files/<sha>.gz once and returns the stored blob's digest and size.
 func storeGz(out string, f bundleFile) (string, int64, error) {
-	p := filepath.Join(out, "files", f.sum+".gz")
-	if existing, err := os.ReadFile(p); err == nil {
-		// Content-addressed: reuse, but only if it really decompresses to f.
-		if zr, err := gzip.NewReader(bytes.NewReader(existing)); err == nil {
-			plain, err := io.ReadAll(io.LimitReader(zr, int64(len(f.data))+1))
-			if err == nil && sha256Hex(plain) == f.sum {
-				return sha256Hex(existing), int64(len(existing)), nil
-			}
-		}
-	}
 	gz, err := gzipBytes(f.data)
 	if err != nil {
 		return "", 0, err
 	}
+	p := filepath.Join(out, "files", sha256Hex(gz)+".gz")
 	if err := writeAtomic(p, gz, 0o644); err != nil {
 		return "", 0, err
 	}
@@ -234,11 +279,14 @@ func storeGz(out string, f bundleFile) (string, int64, error) {
 }
 
 func build(o options, stdout io.Writer) error {
-	if _, ok := parseVersion(o.version); !ok || !update.IsSafeArtifactName(o.version) {
+	if !update.IsSemVer(o.version) {
 		return fmt.Errorf("-version 必须为 SemVer，例如 1.3.0（当前 %q）", o.version)
 	}
 	if o.build <= 0 {
 		return errors.New("-build 必须为正整数")
+	}
+	if o.minVersion != "" && (!update.IsSemVer(o.minVersion) || update.CompareVersions(o.minVersion, o.version) > 0) {
+		return fmt.Errorf("-min-version 必须为不高于 %s 的 SemVer", o.version)
 	}
 	published := time.Now().UTC().Format(time.RFC3339)
 	if o.publishedAt != "" {
@@ -248,26 +296,45 @@ func build(o options, stdout io.Writer) error {
 		}
 		published = ts.UTC().Format(time.RFC3339)
 	}
-	files, err := readBundle(filepath.Clean(o.app))
+	var files map[string]bundleFile
+	var err error
+	if !o.windowsOnly {
+		files, err = readBundle(filepath.Clean(o.app))
+		if err != nil {
+			return err
+		}
+		if err := verifyBundle(files, o.version, o.build); err != nil {
+			return err
+		}
+	}
+	out, err := filepath.Abs(o.out)
 	if err != nil {
 		return err
 	}
-	for _, path := range []string{"Contents/MacOS/OliverACCTS", "Contents/Helpers/accts-agent"} {
-		if f, ok := files[path]; ok && f.mode&0o100 == 0 {
-			return fmt.Errorf("应用包文件不可执行: %s", path)
-		}
-	}
-	if err := os.MkdirAll(o.out, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(out), 0755); err != nil {
 		return err
 	}
+	stage, err := os.MkdirTemp(filepath.Dir(out), ".accts-stage-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	if !o.windowsOnly {
+		if err := verifySignature(stage, files); err != nil {
+			return err
+		}
+	}
+	o.out = stage
 
 	m := update.ReleaseManifest{
-		Version:     strings.TrimPrefix(o.version, "v"),
+		Version:     o.version,
 		Build:       o.build,
 		PublishedAt: published,
 		Notes:       strings.TrimSpace(o.notes),
-		MinVersion:  strings.TrimSpace(o.minVersion),
-		MacOS:       &update.BundleRelease{},
+		MinVersion:  o.minVersion,
+	}
+	if !o.windowsOnly {
+		m.MacOS = &update.BundleRelease{}
 	}
 
 	paths := make([]string, 0, len(files))
@@ -287,29 +354,25 @@ func build(o options, stdout io.Writer) error {
 		gzTotal += gzSize
 		m.MacOS.Files = append(m.MacOS.Files, update.FileArtifact{
 			Path: p, SHA256: f.sum, Size: int64(len(f.data)), Mode: f.mode,
-			GzURL: "/downloads/files/" + f.sum + ".gz", GzSHA256: gzSum, GzSize: gzSize,
+			GzURL: "/downloads/files/" + gzSum + ".gz", GzSHA256: gzSum, GzSize: gzSize,
 		})
 	}
 
 	if o.dmg != "" {
-		data, err := os.ReadFile(o.dmg)
+		a, err := stageInstaller(stage, m, "", o.dmg, files)
 		if err != nil {
-			return fmt.Errorf("读取安装包失败: %w", err)
-		}
-		name := "OliverACCTS-" + m.Version + ".dmg"
-		if err := writeAtomic(filepath.Join(o.out, name), data, 0o644); err != nil {
 			return err
 		}
-		m.DMG = &update.DMGArtifact{Filename: name, URL: "/downloads/latest.dmg", SHA256: sha256Hex(data), Size: int64(len(data))}
+		m.DMG = (*update.DMGArtifact)(a)
 	}
 
 	if o.winAMD64 != "" || o.winARM64 != "" {
 		m.Windows = &update.WindowsRelease{}
-		m.Windows.AMD64, err = publishWindows(o.out, m.Version, "amd64", o.winAMD64)
+		m.Windows.AMD64, err = stageInstaller(stage, m, "amd64", o.winAMD64, nil)
 		if err != nil {
 			return err
 		}
-		m.Windows.ARM64, err = publishWindows(o.out, m.Version, "arm64", o.winARM64)
+		m.Windows.ARM64, err = stageInstaller(stage, m, "arm64", o.winARM64, nil)
 		if err != nil {
 			return err
 		}
@@ -324,18 +387,11 @@ func build(o options, stdout io.Writer) error {
 		m.MacOS.Deltas, deltaBytes = deltas, total
 	}
 
-	if err := m.Validate(); err != nil {
-		return err
-	}
-	raw, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := writeAtomic(filepath.Join(o.out, update.ManifestFile), append(raw, '\n'), 0o644); err != nil {
+	if err := promote(stage, out, m, o.publishedAt == ""); err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "Oliver ACCTS %s (build %d)\n", m.Version, m.Build)
-	fmt.Fprintf(stdout, "  bundle files: %d (%.1f MB gzipped)\n", len(m.MacOS.Files), float64(gzTotal)/(1<<20))
+	fmt.Fprintf(stdout, "  bundle files: %d (%.1f MB gzipped)\n", len(files), float64(gzTotal)/(1<<20))
 	if m.DMG != nil {
 		fmt.Fprintf(stdout, "  dmg:          %s (%.1f MB)\n", m.DMG.Filename, float64(m.DMG.Size)/(1<<20))
 	}
@@ -346,8 +402,10 @@ func build(o options, stdout io.Writer) error {
 			}
 		}
 	}
-	fmt.Fprintf(stdout, "  deltas:       %d (%.1f KB)\n", len(m.MacOS.Deltas), float64(deltaBytes)/1024)
-	fmt.Fprintf(stdout, "  manifest:     %s\n", filepath.Join(o.out, update.ManifestFile))
+	if m.MacOS != nil {
+		fmt.Fprintf(stdout, "  deltas:       %d (%.1f KB)\n", len(m.MacOS.Deltas), float64(deltaBytes)/1024)
+	}
+	fmt.Fprintf(stdout, "  manifest:     %s\n", filepath.Join(out, update.ManifestFile))
 	return nil
 }
 
@@ -363,7 +421,7 @@ func buildDeltas(o options, toVersion string, files map[string]bundleFile, gzSiz
 	seen := map[string]bool{} // path + source sha: one delta per distinct source
 	for _, e := range entries {
 		from := e.Name()
-		if !e.IsDir() || !update.IsSafeArtifactName(from) {
+		if !e.IsDir() || !update.IsSafeArtifactName(strings.ReplaceAll(from, "+", "_")) {
 			continue
 		}
 		if _, ok := parseVersion(from); !ok || update.CompareVersions(from, toVersion) >= 0 {
@@ -395,7 +453,7 @@ func buildDeltas(o options, toVersion string, files map[string]bundleFile, gzSiz
 				return nil, 0, fmt.Errorf("增量自检失败 %s: %v", p, err)
 			}
 			patchSum := sha256Hex(patch)
-			name := fmt.Sprintf("%s-%s-%s.oad", from, toVersion, patchSum[:12])
+			name := fmt.Sprintf("%s-%s-%s.oad", strings.ReplaceAll(from, "+", "_"), strings.ReplaceAll(toVersion, "+", "_"), patchSum[:12])
 			if err := writeAtomic(filepath.Join(o.out, "deltas", name), patch, 0o644); err != nil {
 				return nil, 0, err
 			}

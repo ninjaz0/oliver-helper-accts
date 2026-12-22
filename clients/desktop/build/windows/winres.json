@@ -9,7 +9,7 @@
       "0409": {
         "identity": {
           "name": "com.oliver.accts",
-          "version": "0.5.2.520"
+          "version": "0.6.0.600"
         },
         "description": "Oliver ACCTS",
         "minimum-os": "win10",
@@ -33,29 +33,29 @@
     "#1": {
       "0000": {
         "fixed": {
-          "file_version": "0.5.2.520",
-          "product_version": "0.5.2.520"
+          "file_version": "0.6.0.600",
+          "product_version": "0.6.0.600"
         },
         "info": {
           "0409": {
             "CompanyName": "Oliver ACCTS",
             "FileDescription": "Oliver ACCTS",
-            "FileVersion": "0.5.2",
+            "FileVersion": "0.6.0",
             "InternalName": "OliverACCTS",
             "LegalCopyright": "Oliver ACCTS",
             "OriginalFilename": "OliverACCTS.exe",
             "ProductName": "Oliver ACCTS",
-            "ProductVersion": "0.5.2"
+            "ProductVersion": "0.6.0"
           },
           "0804": {
             "CompanyName": "Oliver ACCTS",
             "FileDescription": "Oliver ACCTS",
-            "FileVersion": "0.5.2",
+            "FileVersion": "0.6.0",
             "InternalName": "OliverACCTS",
             "LegalCopyright": "Oliver ACCTS",
             "OriginalFilename": "OliverACCTS.exe",
             "ProductName": "Oliver ACCTS",
-            "ProductVersion": "0.5.2"
+            "ProductVersion": "0.6.0"
           }
         }
       }

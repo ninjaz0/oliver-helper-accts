@@ -99,8 +99,8 @@ func TestShowActiveUsersNeverLeaksToTenants(t *testing.T) {
 			}
 		}
 	}
-	if a := mustFindAccount(t, mustSnap(t, st, "platform", ""), hidden); !a.ShowActiveUsers || a.ActiveUsers != 2 {
-		t.Fatalf("platform always sees active users: %+v", a)
+	if a := mustFindAccount(t, mustSnap(t, st, "platform", ""), hidden); !a.ShowActiveUsers || a.ActiveUsers != 0 || a.ActiveGrants != 2 {
+		t.Fatalf("standby grants must not count as active users: %+v", a)
 	}
 }
 

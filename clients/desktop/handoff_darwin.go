@@ -14,6 +14,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+var errRestoreRegistration = errors.New("更新后未能恢复系统后台，请在设置中重新开启")
+
+func restoreNotice(dir string) string { return filepath.Join(dir, "background-registration-failed") }
+
 const finishArg = "--finish-accts-update"
 
 var errHandoff = errors.New("无法确认更新交接，已暂停更新，请重新打开 Oliver ACCTS")
@@ -223,7 +227,9 @@ func recoverUpdate(dir, app string, service serviceManager) error {
 	if r.RestoreService && service.status() == "notRegistered" {
 		// Consume the authorization once. Never retry after withdrawal or failure.
 		if err := service.register(); err != nil {
-			return err
+			// The notice conveys no authorization to start another service.
+			_ = os.Mkdir(restoreNotice(dir), 0700)
+			return errRestoreRegistration
 		}
 	}
 	return nil

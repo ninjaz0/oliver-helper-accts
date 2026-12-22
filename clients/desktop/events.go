@@ -12,10 +12,11 @@ type pushEvent struct {
 // delivery. Order is preserved, except that a newer "snapshot" replaces any
 // snapshot still waiting, so a slow WebView never falls behind on stale state.
 type eventQueue struct {
-	mu     sync.Mutex
-	cond   *sync.Cond
-	items  []pushEvent
-	closed bool
+	mu              sync.Mutex
+	cond            *sync.Cond
+	items           []pushEvent
+	closed          bool
+	prepareSnapshot func(any) any
 }
 
 func newEventQueue() *eventQueue {
@@ -31,6 +32,9 @@ func (q *eventQueue) push(ev pushEvent) {
 		return
 	}
 	if ev.Event == "snapshot" {
+		if q.prepareSnapshot != nil {
+			ev.Data = q.prepareSnapshot(ev.Data)
+		}
 		for i, it := range q.items {
 			if it.Event == "snapshot" {
 				q.items = append(q.items[:i], q.items[i+1:]...)

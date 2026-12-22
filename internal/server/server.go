@@ -11,10 +11,13 @@ import (
 	"io/fs"
 	"log"
 	"mime"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
@@ -48,6 +51,10 @@ type Config struct {
 	UsageEnabled *bool
 	// Egress is exit address observation (nil = not part of this deployment).
 	Egress *EgressConfig
+	// UsageFailed reports that the usage store exists but could not be opened.
+	UsageFailed bool
+	// Payments is the top-up channel (nil = users cannot top up themselves).
+	Payments PaymentChannel
 }
 
 // Server ties together Store, OAuth Client, Coordinator, Hub, and embedded Web UI.
@@ -71,6 +78,8 @@ type Server struct {
 	usageStore          *usagestore.Store
 	vault               *vault.Vault
 	usageOn             bool
+	usageFailed         bool
+	usageProbe          chan struct{}
 	usageLimits         *usageLimiter
 	budgetMu            sync.Mutex
 	budgetWake          chan struct{}
@@ -78,6 +87,9 @@ type Server struct {
 	radarMu             sync.Mutex
 	radarAttempt        time.Time
 	egress              *egressServer
+	puzzles             *puzzles
+	pay                 PaymentChannel
+	shopWake            chan struct{}
 }
 
 func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub.Hub, cfg Config) *Server {
@@ -106,9 +118,14 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		usageStore:     cfg.UsageStore,
 		vault:          cfg.Vault,
 		usageOn:        cfg.UsageEnabled == nil || *cfg.UsageEnabled,
+		usageFailed:    cfg.UsageFailed,
+		usageProbe:     make(chan struct{}, 1),
 		usageLimits:    newUsageLimiter(),
 		budgetWake:     make(chan struct{}, 1),
 		egress:         newEgressServer(cfg.Egress),
+		puzzles:        newPuzzles(),
+		pay:            cfg.Payments,
+		shopWake:       make(chan struct{}, 1),
 		radarClient:    &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
 }
@@ -157,6 +174,7 @@ func (s *Server) sessionHash(rawToken string) string {
 
 type authCtx struct {
 	session string
+	info    store.SessionInfo
 	role    string // "platform" | "tenant"
 	// tenantID scopes every store query: always "" for platform sessions.
 	tenantID   string
@@ -166,6 +184,13 @@ type authCtx struct {
 	// They are identity only and never widen or narrow data access.
 	selfTenantID   string
 	selfTenantName string
+}
+
+func sessionIdentity(role, id, name string) authCtx {
+	if role == "platform" {
+		return authCtx{role: role, selfTenantID: id, selfTenantName: name}
+	}
+	return authCtx{role: role, tenantID: id, tenantName: name}
 }
 
 // identity returns the tenant a frontend should treat as "my account".
@@ -178,26 +203,63 @@ func (a authCtx) identity() (string, string) {
 
 func (a authCtx) actor() string {
 	if a.role == "platform" {
-		return "platform"
+		if a.selfTenantID != "" {
+			return "admin:" + a.selfTenantID
+		}
+		return "platform_key"
 	}
 	return "tenant:" + a.tenantID
+}
+
+// A long ledger query may hold its sole connection. Limit both the wait
+// time and the number of outstanding probes so /healthz stays responsive.
+func (s *Server) usageHealthy(ctx context.Context) bool {
+	if s.usageStore == nil {
+		return false
+	}
+	select {
+	case s.usageProbe <- struct{}{}:
+	default:
+		return false
+	}
+	result := make(chan bool, 1)
+	go func() {
+		defer func() { <-s.usageProbe }()
+		result <- s.usageStore.Ping() == nil
+	}()
+	select {
+	case ok := <-result:
+		return ok
+	case <-ctx.Done():
+		return false
+	case <-time.After(250 * time.Millisecond):
+		return false
+	}
 }
 
 // Handler returns the main Control Plane HTTP handler (Admin Console + Customer Portal + REST API).
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		status := http.StatusOK
 		if s.store.Ping() != nil {
-			http.Error(w, "unavailable", http.StatusServiceUnavailable)
-			return
+			status = http.StatusServiceUnavailable
 		}
-		_, _ = io.WriteString(w, "ok\n")
+		healthy := s.usageHealthy(r.Context())
+		reason := ""
+		if !healthy && (s.usageOn || s.usageFailed || s.usageStore != nil) {
+			reason = "用量库不可用"
+		}
+		writeJSON(w, status, map[string]any{"ok": status == 200, "usageEnabled": s.usageOn, "usageHealthy": healthy, "usageError": reason})
 	})
 
 	// Auth endpoints
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
 	mux.HandleFunc("GET /api/auth/me", s.requireAuth(false, s.handleMe))
+
+	s.registerAuthRoutes(mux)
+	s.registerShopRoutes(mux)
 
 	// Snapshot
 	mux.HandleFunc("GET /api/state", s.requireAuth(false, s.handleState))
@@ -213,8 +275,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/accounts/login/pkce/start", s.requireAuth(true, s.loginStart(linkMethod)))
 	mux.HandleFunc("POST /api/accounts/login/pkce/complete", s.requireAuth(true, s.handlePKCEComplete))
 	mux.HandleFunc("POST /api/accounts/import", s.requireAuth(true, s.handleAccountImport))
+	mux.HandleFunc("GET /api/import-receipts/{batchId}", s.requireAuth(true, s.handleImportReceiptGet))
 	mux.HandleFunc("PATCH /api/accounts/{id}", s.requireAuth(true, s.handleAccountPatch))
 	mux.HandleFunc("POST /api/accounts/{id}/refresh", s.requireAuth(true, s.handleAccountRefresh))
+	mux.HandleFunc("POST /api/portal/check-usage", s.requireAuth(false, s.handleAccountsCheckUsageBatch))
 	mux.HandleFunc("POST /api/accounts/check-usage", s.requireAuth(false, s.handleAccountsCheckUsageBatch))
 	mux.HandleFunc("POST /api/accounts/{id}/check-usage", s.requireAuth(true, s.handleAccountCheckUsage))
 	mux.HandleFunc("POST /api/accounts/{id}/mark-lost", s.requireAuth(true, s.handleAccountMarkLost))
@@ -228,6 +292,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/tenants/{id}", s.requireAuth(true, s.handleTenantUpdate))
 	mux.HandleFunc("POST /api/pools", s.requireAuth(true, s.handlePoolCreate))
 	mux.HandleFunc("PATCH /api/pools/{id}", s.requireAuth(true, s.handlePoolUpdate))
+	mux.HandleFunc("GET /api/pools/{id}/delete-preview", s.requireAuth(true, s.handlePoolPreview))
+	mux.HandleFunc("POST /api/pools/{id}/membership-preview", s.requireAuth(true, s.handlePoolPreview))
+	mux.HandleFunc("GET /api/tenants/{id}/pools/{poolId}/unbind-preview", s.requireAuth(true, s.handlePoolPreview))
 	mux.HandleFunc("DELETE /api/pools/{id}", s.requireAuth(true, s.handlePoolDelete))
 
 	// Devices & enrollment codes (platform + tenant)
@@ -242,6 +309,7 @@ func (s *Server) Handler() http.Handler {
 	// Observed token usage (independent of /api/state polling).
 	s.registerUsageRoutes(mux)
 	mux.HandleFunc("GET /api/budgets", s.requireAuth(false, s.handleBudgets))
+	mux.HandleFunc("GET /api/budgets/eligibility", s.requireAuth(false, s.handleBudgetEligibility))
 	mux.HandleFunc("POST /api/admin/budgets", s.requireAuth(true, s.handleBudgetChange))
 	mux.HandleFunc("POST /api/admin/budgets/refresh-radar", s.requireAuth(true, s.handleRadarRefresh))
 	mux.HandleFunc("POST /api/admin/budgets/calibrate", s.requireAuth(true, s.handleCalibration))
@@ -275,7 +343,28 @@ func (s *Server) Handler() http.Handler {
 	// Legacy portal location (bookmarks, older desktop clients).
 	mux.HandleFunc("GET /portal", redirect("/"))
 	mux.HandleFunc("GET /portal/{$}", redirect("/"))
-	mux.Handle("/", http.FileServerFS(staticFS))
+	files := http.FileServerFS(staticFS)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api" && !strings.HasPrefix(r.URL.Path, "/api/") {
+			files.ServeHTTP(w, r)
+			return
+		}
+		// The catch-all file handler otherwise hides ServeMux's 405.
+		var allowed []string
+		probe := r.Clone(r.Context())
+		for _, method := range []string{"DELETE", "GET", "HEAD", "PATCH", "POST", "PUT"} {
+			probe.Method = method
+			if _, pattern := mux.Handler(probe); pattern != "" && pattern != "/" {
+				allowed = append(allowed, method)
+			}
+		}
+		if len(allowed) > 0 {
+			w.Header().Set("Allow", strings.Join(allowed, ", "))
+			writeErr(w, 405, "接口不支持此请求方法")
+			return
+		}
+		writeErr(w, 404, "接口不存在")
+	})
 
 	protected := http.NewCrossOriginProtection().Handler(mux)
 	return s.trackRequests(func(w http.ResponseWriter, r *http.Request) {
@@ -300,7 +389,7 @@ func (s *Server) requireAuth(platformOnly bool, next func(http.ResponseWriter, *
 		session := s.sessionHash(c.Value)
 		role, tenantID, tenantName, err := s.store.LookupSession(session)
 		if err != nil && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, store.ErrForbidden) {
-			writeStoreErr(w, err)
+			writeErr(w, 503, "暂时无法核验会话，请稍后重试")
 			return
 		}
 		if err != nil {
@@ -312,95 +401,114 @@ func (s *Server) requireAuth(platformOnly bool, next func(http.ResponseWriter, *
 			writeErr(w, http.StatusForbidden, "仅平台管理员可执行此操作")
 			return
 		}
-		a := authCtx{role: role, tenantID: tenantID, tenantName: tenantName}
-		if role == "platform" {
-			// A user-backed admin session keeps its own tenant as identity
-			// only; platform data access is never tenant-scoped.
-			a = authCtx{role: role, selfTenantID: tenantID, selfTenantName: tenantName}
-		}
+		a := sessionIdentity(role, tenantID, tenantName)
 		a.session = session
-		next(w, r, a)
+		if s.allowSession(w, r, &a) {
+			next(w, r, a)
+		}
 	}
+}
+
+func (s *Server) isAdminKey(key string) bool {
+	return subtle.ConstantTimeCompare([]byte(store.HashSHA256(strings.TrimSpace(key))), []byte(s.adminKeyHash)) == 1
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Key      string `json:"key"`
-		Username string `json:"username"`
-		Password string `json:"password"`
+		Key       string `json:"key"`
+		Username  string `json:"username"`
+		Password  string `json:"password"`
+		Code      string `json:"code"`      // two-step code of an administrator
+		Challenge string `json:"challenge"` // a solved puzzle, when asked for
+		Answer    string `json:"answer"`
 	}
 	if !decodeJSON(w, r, &body, 8192) {
 		return
 	}
-	var role, tenantID, tenantName string
-	var tenantKeyVersion int64
-	if strings.TrimSpace(body.Username) != "" {
-		tid, tname, tstatus, tkv, tadmin, err := s.store.LookupTenantByCredentials(body.Username, body.Password)
-		if err != nil {
-			writeErr(w, http.StatusUnauthorized, "账号或密码错误")
-			return
-		}
-		// Tenants never expire; only an administrator suspension blocks login.
-		if tstatus != "active" {
-			writeErr(w, http.StatusForbidden, "该账号已被暂停，请联系管理员")
-			return
-		}
-		// An is_admin user signs into a platform session that still records
-		// their own tenant identity. Desktop device login never sees this.
-		role = "tenant"
-		if tadmin {
-			role = "platform"
-		}
-		tenantID = tid
-		tenantName = tname
-		tenantKeyVersion = tkv
-	} else {
+	src := s.loginSource(r)
+	if strings.TrimSpace(body.Username) == "" {
 		// Key login is reserved for the platform admin key; tenants sign in with username + password.
-		keyHash := store.HashSHA256(strings.TrimSpace(body.Key))
-		if subtle.ConstantTimeCompare([]byte(keyHash), []byte(s.adminKeyHash)) != 1 {
+		wait, err := s.store.AdmitAdminKey(src)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		if wait > 0 {
+			tooMany(w, wait)
+			return
+		}
+		ok := s.isAdminKey(body.Key)
+		if err := s.store.AdminKeyResult(src, ok); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		if !ok {
 			writeErr(w, http.StatusUnauthorized, "管理密钥无效")
 			return
 		}
+		s.openSession(w, r, "platform", "", 0, "", true)
+		return
+	}
+	solved := body.Challenge != "" && s.puzzles.solved(body.Challenge, body.Answer)
+	if !s.admitLogin(w, body.Username, src, solved, false) {
+		return
+	}
+	tid, _, status, version, admin, err := s.store.LookupTenantByCredentials(body.Username, body.Password)
+	if errors.Is(err, store.ErrNotFound) {
+		_ = s.store.RecordAuth(body.Username, "web", false, src, r.UserAgent())
+		writeErr(w, http.StatusUnauthorized, "账号或密码错误")
+		return
+	}
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	// Tenants never expire; only an administrator suspension blocks login.
+	if status != "active" {
+		writeErr(w, http.StatusForbidden, "该账号已被暂停，请联系管理员")
+		return
+	}
+	temporary, err := s.store.MustChangePassword(tid)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	// An is_admin user signs into a platform session that still records
+	// their own tenant identity. Desktop device login never sees this.
+	role, restricted, verified := "tenant", "", false
+	if admin {
 		role = "platform"
-	}
-
-	if old, err := r.Cookie(sessionCookieName); err == nil && old.Value != "" {
-		if err := s.endBrowserSession(s.sessionHash(old.Value)); err != nil {
+		ready, err := s.store.HasTOTP(tid)
+		if err != nil {
 			writeStoreErr(w, err)
 			return
 		}
-	}
-	rawTok := store.NewSecret()
-	if tenantID != "" {
-		create := s.store.CreateTenantSession
-		if role == "platform" {
-			create = s.store.CreateAdminTenantSession
-		}
-		if err := create(s.sessionHash(rawTok), tenantID, tenantKeyVersion, 12*time.Hour); err != nil {
-			writeStoreErr(w, err)
+		switch {
+		case !ready:
+			restricted = store.RestrictTOTP
+		case strings.TrimSpace(body.Code) == "":
+			// The password was right. The attempt stays counted until the
+			// code is right too, so codes cannot be guessed freely.
+			writeCode(w, http.StatusUnauthorized, "totp_required", "请输入两步验证码")
 			return
-		}
-	} else {
-		if err := s.store.CreateSession(s.sessionHash(rawTok), role, tenantID, 12*time.Hour); err != nil {
-			writeStoreErr(w, err)
-			return
+		default:
+			if err := s.store.CheckTOTP(tid, body.Code); err != nil {
+				_ = s.store.RecordAuth(body.Username, "web", false, src, r.UserAgent())
+				writeStoreErr(w, err)
+				return
+			}
+			verified = true
 		}
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    rawTok,
-		Path:     "/",
-		MaxAge:   12 * 3600,
-		HttpOnly: true,
-		Secure:   s.secureRequest(r),
-		SameSite: http.SameSiteStrictMode,
-	})
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"role":       role,
-		"tenantId":   tenantID,
-		"tenantName": tenantName,
-	})
+	if temporary {
+		restricted = store.RestrictPassword
+	}
+	if err := s.store.LoginSucceeded(body.Username, src); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	_ = s.store.RecordAuth(body.Username, "web", true, src, r.UserAgent())
+	s.openSession(w, r, role, tid, version, restricted, verified)
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -425,10 +533,13 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, a authCtx) {
 	tid, tname := a.identity()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"role":       a.role,
-		"tenantId":   tid,
-		"tenantName": tname,
+		"ok":           true,
+		"role":         a.role,
+		"tenantId":     tid,
+		"tenantName":   tname,
+		"selfTenantId": tid,
+		"actor":        a.actor(),
+		"restricted":   a.info.Restricted, // what has to be done first, if anything
 	})
 }
 
@@ -441,13 +552,44 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request, a authCtx) 
 	// Platform snapshots stay unscoped; tenantId only names the admin's own account.
 	snap.TenantID, snap.TenantName = a.identity()
 	snap.AccountLoginFlows = a.role == "platform"
-	writeJSON(w, http.StatusOK, snap)
+	writeJSON(w, http.StatusOK, struct {
+		store.DashboardSnapshot
+		SelfTenantID  string `json:"selfTenantId"`
+		Actor         string `json:"actor"`
+		LoginInstance string `json:"loginInstance"`
+	}{snap, snap.TenantID, a.actor(), store.HashSHA256("portal-budget-warnings:v1:" + a.session)[:32]})
 }
 
 // --- Account Onboarding ---
 
+// Match the limit that editing applies. A re-login may resubmit the label the
+// account already has, which can predate that limit.
+func (s *Server) validNewLabel(label, reauthAccountID string) bool {
+	label = strings.TrimSpace(label)
+	if utf8.RuneCountInString(label) <= 64 {
+		return true
+	}
+	if reauthAccountID == "" {
+		return false
+	}
+	acc, err := s.store.GetAccount(reauthAccountID)
+	// An account that cannot be read is reported by the caller's own check.
+	return err != nil || strings.TrimSpace(acc.Label) == label
+}
+
+func (s *Server) handleImportReceiptGet(w http.ResponseWriter, r *http.Request, a authCtx) {
+	batchID := strings.TrimSpace(r.PathValue("batchId"))
+	items, err := s.store.GetImportBatch(a.actor(), batchID)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"clientBatchId": batchID, "items": items})
+}
+
 func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a authCtx) {
 	var body struct {
+		ClientBatchID   string `json:"clientBatchId"`
 		Label           string `json:"label"`
 		ProxyURL        string `json:"proxyUrl"`
 		DispatchMode    string `json:"dispatchMode"`
@@ -466,6 +608,10 @@ func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a a
 	}
 	if err := oauth.ValidateProxyURL(body.ProxyURL); err != nil {
 		writeErr(w, http.StatusBadRequest, oauth.SanitizeError(err))
+		return
+	}
+	if !s.validNewLabel(body.Label, body.ReauthAccountID) {
+		writeErr(w, http.StatusBadRequest, "账号备注最多 64 个字符")
 		return
 	}
 	entries, err := importEntries(body.Payload)
@@ -492,20 +638,62 @@ func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a a
 		}
 	}
 	guard := store.NewLoginGuard(a.session, original)
+	batchID := strings.TrimSpace(body.ClientBatchID)
+	if batchID != "" {
+		existing, existed, err := s.store.ReserveImportBatch(a.actor(), batchID, len(entries))
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		if existed {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":            true,
+				"reconciled":    true,
+				"clientBatchId": batchID,
+				"items":         existing,
+			})
+			return
+		}
+		_, _ = s.store.PruneImportReceipts(7 * 86400)
+	}
 	imported := make([]map[string]any, 0, len(entries))
 	failed := make([]map[string]any, 0)
 	firstStatus, firstError := 0, ""
+	// Recovery infers from the last saved receipt which entries were started.
+	// Import nothing more once a receipt could not be saved.
+	stopped := false
+	mark := func(index int, status, accountID, detail string) {
+		if err := s.store.MarkImportItem(a.actor(), batchID, index, status, accountID, detail); err != nil {
+			log.Printf("import receipt for item %d not saved: %s", index+1, oauth.SanitizeError(err))
+			stopped = true
+		}
+	}
+	if batchID != "" {
+		defer func() { _ = s.store.SettleImportBatch(a.actor(), batchID) }()
+	}
 	fail := func(index, status int, msg string) {
 		if firstStatus == 0 {
 			firstStatus, firstError = status, msg
 		}
 		failed = append(failed, map[string]any{"index": index, "error": msg})
+		if batchID != "" {
+			mark(index-1, store.ImportReceiptFailed, "", msg)
+		}
 	}
 	seen := make(map[string]int)
 	for i, entry := range entries {
 		idx := i + 1
 		if r.Context().Err() != nil {
+			if batchID != "" {
+				for rem := i; rem < len(entries); rem++ {
+					mark(rem, store.ImportReceiptUnknown, "", "连接中断，未处理")
+				}
+			}
 			return // An already started rotation has been committed before moving on.
+		}
+		if stopped {
+			fail(idx, http.StatusInternalServerError, "前一项的结果未能保存，导入已停止，本项未处理")
+			continue
 		}
 		items, err := oauth.ParseImportedPayloads(string(entry), s.store.Now())
 		if err != nil || len(items) != 1 {
@@ -559,9 +747,15 @@ func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a a
 				ui.Email, ui.PlanType = saved.Email, saved.PlanType
 			}
 		}
+		if batchID != "" {
+			mark(i, store.ImportReceiptCommitted, id, "")
+		}
 		imported = append(imported, map[string]any{"index": idx, "accountId": id, "email": ui.Email, "planType": ui.PlanType})
 	}
 	resp := map[string]any{"ok": len(failed) == 0, "imported": imported, "failed": failed}
+	if batchID != "" {
+		resp["clientBatchId"] = batchID
+	}
 	status := http.StatusOK
 	if len(imported) == 0 {
 		status, resp["error"] = firstStatus, firstError
@@ -672,30 +866,47 @@ func (s *Server) handleAccountsCheckUsageBatch(w http.ResponseWriter, r *http.Re
 	var body struct {
 		Force bool `json:"force"`
 	}
-	if r.ContentLength > 0 {
-		if !decodeJSON(w, r, &body, 1024) {
-			return
-		}
+	if r.ContentLength != 0 && !decodeJSON(w, r, &body, 1024) {
+		return
 	}
+	tenant := strings.TrimSpace(r.URL.Query().Get("tenantId"))
+	if a.role != "platform" {
+		if tenant != "" && tenant != a.tenantID {
+			writeStoreErr(w, store.ErrForbidden)
+			return
+		}
+		tenant = a.tenantID
+	}
+	if tenant == "" && (a.role != "platform" || r.Pattern == "POST /api/portal/check-usage" || r.URL.Query().Has("tenantId")) {
+		writeErr(w, 400, "请指定要核对的租户")
+		return
+	}
+	scope := "platform"
 	var allowIDs []string
-	if a.role == "tenant" {
-		ids, err := s.store.ListTenantVisibleAccountIDs(a.tenantID)
-		if err != nil {
-			writeStoreErr(w, err)
-			return
+	var err error
+	if tenant != "" {
+		scope = "tenant"
+		allowIDs, err = s.store.ListTenantVisibleAccountIDs(tenant)
+		if allowIDs == nil {
+			allowIDs = []string{}
 		}
-		if len(ids) == 0 {
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "checked": 0, "failed": 0})
-			return
-		}
-		allowIDs = ids
 	}
 	minAge := 30 * time.Second
 	if body.Force {
 		minAge = 0
 	}
-	checked, failed := s.coord.RefreshUsageBatch(r.Context(), allowIDs, minAge)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "checked": checked, "failed": failed})
+	var checked, failed, skipped int
+	if err == nil {
+		checked, failed, skipped, err = s.coord.RefreshUsageBatchResult(r.Context(), allowIDs, minAge)
+	}
+	out := map[string]any{"ok": err == nil && (checked > 0 || failed == 0), "checked": checked, "failed": failed, "skipped": skipped, "scope": scope, "candidateError": ""}
+	if err != nil {
+		out["error"] = "无法读取查额候选列表"
+		out["candidateError"] = out["error"]
+		writeJSON(w, 503, out)
+		return
+	}
+	writeJSON(w, 200, out)
 }
 
 func (s *Server) handleAccountCheckUsage(w http.ResponseWriter, r *http.Request, _ authCtx) {
@@ -733,7 +944,7 @@ func (s *Server) handleAccountMarkLost(w http.ResponseWriter, r *http.Request, a
 
 func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request, a authCtx) {
 	id := r.PathValue("id")
-	if err := s.store.DeleteAccount(id, platformActor(a)); err != nil {
+	if err := s.store.DeleteAccount(id, a.actor()); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -810,6 +1021,9 @@ func (s *Server) handleTenantCreate(w http.ResponseWriter, r *http.Request, a au
 	if !decodeJSON(w, r, &body, 16384) {
 		return
 	}
+	if body.IsAdmin != nil && *body.IsAdmin && !s.fresh(w, a) {
+		return
+	}
 	pools, err := parseTenantPools(body.Pools)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -851,15 +1065,31 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		PoolIDs         []string         `json:"poolIds"`
 		Pools           []tenantPoolBody `json:"pools"`
 		IsAdmin         *bool            `json:"isAdmin"`
+		// Pool ID to the impactDigest returned by its unbind preview.
+		UnbindDigests map[string]string `json:"unbindDigests"`
 		tenantModeBody
 	}
 	if !decodeJSON(w, r, &body, 16384) {
+		return
+	}
+	if id == a.selfTenantID && (strings.TrimSpace(body.Status) == "suspended" || (body.IsAdmin != nil && !*body.IsAdmin)) {
+		writeCodedErr(w, 409, "self_lockout", "不能停用本人账号或撤销自己的管理员权限，请由其他管理员操作", nil)
 		return
 	}
 	pools, err := parseTenantPools(body.Pools)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if body.Password != "" || body.IsAdmin != nil {
+		admin, err := s.store.IsAdmin(id)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		if (body.Password != "" || *body.IsAdmin != admin) && !s.fresh(w, a) {
+			return
+		}
 	}
 	devices, err := s.store.UpdateTenantWithSync(id, store.TenantInput{
 		UserKind:            body.UserKind,
@@ -876,6 +1106,7 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		PoolIDs:             body.PoolIDs,
 		Pools:               pools,
 		Mode:                body.config(),
+		UnbindDigests:       body.UnbindDigests,
 	}, a.actor())
 	if err != nil {
 		writeStoreErr(w, err)
@@ -916,15 +1147,35 @@ func (s *Server) handlePoolCreate(w http.ResponseWriter, r *http.Request, a auth
 func (s *Server) handlePoolUpdate(w http.ResponseWriter, r *http.Request, a authCtx) {
 	id := r.PathValue("id")
 	var body struct {
-		Name        string   `json:"name"`
-		Description string   `json:"description"`
-		AccountIDs  []string `json:"accountIds"`
+		Name            string   `json:"name"`
+		Description     string   `json:"description"`
+		AccountIDs      []string `json:"accountIds"`
+		ExpectedVersion *int64   `json:"expectedVersion"`
+		ExpectedDigest  *string  `json:"expectedDigest"`
 		poolVisibilityBody
 	}
 	if !decodeJSON(w, r, &body, 16384) {
 		return
 	}
-	devices, err := s.store.UpdatePoolWithSync(id, body.Name, body.Description, body.AccountIDs, a.actor())
+	var devices []string
+	var err error
+	if body.ExpectedVersion == nil && body.ExpectedDigest == nil {
+		devices, err = s.store.UpdatePoolWithSync(id, body.Name, body.Description, body.AccountIDs, a.actor())
+	} else {
+		preview, e := s.store.PreviewPoolMembershipChange(id, body.AccountIDs)
+		if e != nil {
+			writeStoreErr(w, e)
+			return
+		}
+		version, digest := preview.Version, preview.ImpactDigest
+		if body.ExpectedVersion != nil {
+			version = *body.ExpectedVersion
+		}
+		if body.ExpectedDigest != nil {
+			digest = *body.ExpectedDigest
+		}
+		devices, err = s.store.UpdatePoolConfirmed(id, body.Name, body.Description, body.AccountIDs, version, digest, a.actor())
+	}
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -939,9 +1190,68 @@ func (s *Server) handlePoolUpdate(w http.ResponseWriter, r *http.Request, a auth
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (s *Server) handlePoolPreview(w http.ResponseWriter, r *http.Request, _ authCtx) {
+	id := r.PathValue("id")
+	var impact store.PoolImpact
+	var err error
+	switch {
+	case r.PathValue("poolId") != "":
+		// The other pools that the same edit unbinds.
+		impact, err = s.store.PreviewTenantPoolUnbind(id, r.PathValue("poolId"), r.URL.Query()["with"]...)
+	case r.Method == http.MethodPost:
+		var body struct {
+			AccountIDs []string `json:"accountIds"`
+		}
+		if !decodeJSON(w, r, &body, 16384) {
+			return
+		}
+		impact, err = s.store.PreviewPoolMembershipChange(id, body.AccountIDs)
+	default:
+		impact, err = s.store.PreviewPoolDelete(id)
+	}
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, 200, impact)
+}
+
 func (s *Server) handlePoolDelete(w http.ResponseWriter, r *http.Request, a authCtx) {
 	id := r.PathValue("id")
-	devices, err := s.store.DeletePoolWithSync(id, a.actor())
+	p, err := s.store.PreviewPoolDelete(id)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if len(p.EnforceRules) > 0 {
+		writeStoreErr(w, &store.PoolConflict{Code: "pool_enforced", Impact: p})
+		return
+	}
+	digest := r.URL.Query().Get("expectedDigest")
+	if r.ContentLength != 0 {
+		var body struct {
+			ExpectedDigest string `json:"expectedDigest"`
+		}
+		if !decodeJSON(w, r, &body, 2048) {
+			return
+		}
+		if body.ExpectedDigest != "" {
+			if digest != "" && body.ExpectedDigest != digest {
+				writeErr(w, 400, "两处确认摘要不一致")
+				return
+			}
+			digest = body.ExpectedDigest
+		}
+	}
+	if len(p.Active)+len(p.Standby)+len(p.Lease)+len(p.Shortened) > 0 && digest != p.ImpactDigest {
+		writeCodedErr(w, 409, "pool_impact_confirm_required", "请重新核对受影响的授权并确认删除", &p)
+		return
+	}
+	// Pin even an empty preview so a concurrent grant cannot be silently lost.
+	if digest == "" {
+		digest = p.ImpactDigest
+	}
+	devices, err := s.store.DeletePoolConfirmed(id, digest, a.actor())
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -949,10 +1259,23 @@ func (s *Server) handlePoolDelete(w http.ResponseWriter, r *http.Request, a auth
 	if !s.applyPoolChange(w, devices) {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, 200, map[string]any{"ok": true, "impact": p, "reconciledDevices": len(devices)})
 }
 
 // --- Devices & Codes ---
+
+func externalEndpoint(ep string) bool {
+	u, err := url.Parse(ep)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || oauth.ValidateProxyURL(ep) != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" || u.Port() == "0" || host == "*" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.Contains(host, "%") {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip == nil || ip.IsGlobalUnicast()
+}
 
 func (s *Server) handleCodeCreate(w http.ResponseWriter, r *http.Request, a authCtx) {
 	var body struct {
@@ -979,18 +1302,17 @@ func (s *Server) handleCodeCreate(w http.ResponseWriter, r *http.Request, a auth
 		writeStoreErr(w, err)
 		return
 	}
-	ep := s.agentEndpoint
-	if ep == "" {
-		ep = "https://127.0.0.1:8788"
+	cmd, reason := "", "未配置可供外部设备使用的 HTTPS 入口，请联系管理员核实地址和证书"
+	if ep := s.agentEndpoint; externalEndpoint(ep) {
+		quoted := "'" + strings.ReplaceAll(ep, "'", `'"'"'`) + "'"
+		cmd = fmt.Sprintf(`./accts-agent -server %s -name '我的工作站' enroll`, quoted)
+		reason = ""
 	}
-	// The agent prompts for the one-time code on stdin, keeping it out of
-	// shell history and the process list. Quote the endpoint as a literal.
-	quoted := "'" + strings.ReplaceAll(ep, "'", `'"'"'`) + "'"
-	cmd := fmt.Sprintf(`./accts-agent -server %s -name '我的工作站' enroll`, quoted)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"code":         code,
-		"expiresAt":    store.FormatTime(exp),
-		"agentCommand": cmd,
+		"code":               code,
+		"expiresAt":          store.FormatTime(exp),
+		"agentCommand":       cmd,
+		"agentCommandReason": reason,
 	})
 }
 
@@ -1002,17 +1324,23 @@ func (s *Server) handleDeviceRevoke(w http.ResponseWriter, r *http.Request, a au
 	if !decodeJSON(w, r, &body, 8192) {
 		return
 	}
-	_, err := s.store.RevokeDevice(id, a.tenantID, body.Reason, a.actor())
-	if err != nil {
+	if err := s.revokeDevice(id, a.tenantID, body.Reason, a.actor()); err != nil {
 		writeStoreErr(w, err)
 		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) revokeDevice(id, scope, reason, actor string) error {
+	if _, err := s.store.RevokeDevice(id, scope, reason, actor); err != nil {
+		return err
 	}
 	s.endEgressDevice(id)
 	s.hub.Disconnect(id, &hub.ServerMessage{
 		Type:   "revoked",
 		Reason: "设备已被管理员吊销，请清空本地托管凭据",
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	return nil
 }
 
 // --- Grants & Leases ---
@@ -1040,7 +1368,7 @@ func (s *Server) handleGrantCreate(w http.ResponseWriter, r *http.Request, a aut
 		}
 	}
 	term := store.GrantTerm{Minutes: body.Minutes, FollowPoolExpiry: body.FollowPoolExpiry}
-	g, acc, pushed, err := s.coord.IssueGrantTerm(r.Context(), body.AccountID, body.DeviceID, kind, a.tenantID, term, a.actor())
+	res, err := s.coord.IssueGrantTermWithStatus(r.Context(), body.AccountID, body.DeviceID, kind, a.tenantID, term, a.actor())
 	if err != nil {
 		if errors.Is(err, store.ErrInvalid) || errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrForbidden) || errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrGenerationConflict) {
 			writeStoreErr(w, err)
@@ -1049,20 +1377,33 @@ func (s *Server) handleGrantCreate(w http.ResponseWriter, r *http.Request, a aut
 		writeErr(w, http.StatusBadGateway, oauth.SanitizeError(err))
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"id":               g.ID,
-		"status":           g.Status,
-		"generation":       acc.Generation,
-		"pushed":           pushed,
-		"endsAt":           store.FormatTime(g.EndsAt),
-		"followPoolExpiry": g.FollowPoolExpiry,
-	})
+	if res.DeliveryState == "prep_failed" || res.DeliveryState == "queue_full" {
+		s.errors.Record(r.Context(), "error", "grants", res.DeliveryReason, map[string]string{
+			"grantId":       res.Grant.ID,
+			"deviceId":      body.DeviceID,
+			"deliveryState": res.DeliveryState,
+		})
+	}
+	resp := map[string]any{
+		"id":               res.Grant.ID,
+		"status":           res.Grant.Status,
+		"generation":       res.Account.Generation,
+		"pushed":           res.Pushed,
+		"deliveryState":    res.DeliveryState,
+		"endsAt":           store.FormatTime(res.Grant.EndsAt),
+		"followPoolExpiry": res.Grant.FollowPoolExpiry,
+	}
+	if res.DeliveryReason != "" {
+		resp["deliveryReason"] = res.DeliveryReason
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleGrantRelease(w http.ResponseWriter, r *http.Request, a authCtx) {
 	id := r.PathValue("id")
 	var body struct {
-		Force bool `json:"force"`
+		Force          bool   `json:"force"`
+		ExpectedStatus string `json:"expectedStatus"`
 	}
 	if !decodeJSON(w, r, &body, 4096) {
 		return
@@ -1076,17 +1417,18 @@ func (s *Server) handleGrantRelease(w http.ResponseWriter, r *http.Request, a au
 			return
 		}
 	}
-	status, g, err := s.store.ReleaseGrant(id, a.tenantID, body.Force, a.actor())
+	status, g, err := s.store.ReleaseGrantExpected(id, a.tenantID, body.Force, strings.TrimSpace(body.ExpectedStatus), a.actor())
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	delivery := hub.SendOffline
 	switch status {
 	case store.GrantStatusRevoked:
 		if g.PreviousStatus == store.GrantStatusStandby {
-			s.hub.Send(g.DeviceID, hub.ServerMessage{Type: "grants_updated"})
+			delivery = s.hub.SendWithStatus(g.DeviceID, hub.ServerMessage{Type: "grants_updated"})
 		} else {
-			s.hub.Send(g.DeviceID, hub.ServerMessage{
+			delivery = s.hub.SendWithStatus(g.DeviceID, hub.ServerMessage{
 				Type:      "wipe",
 				GrantID:   g.ID,
 				AccountID: g.AccountID,
@@ -1094,22 +1436,29 @@ func (s *Server) handleGrantRelease(w http.ResponseWriter, r *http.Request, a au
 			})
 		}
 	case store.GrantStatusReturning:
-		s.coord.PushCurrentStateToDevice(g.DeviceID)
+		delivery = s.coord.PushCurrentStateToDeviceWithStatus(g.DeviceID)
 	case store.ModeLeaseLost:
-		s.hub.Send(g.DeviceID, hub.ServerMessage{
+		// A device without the record keeps the login until it is returned.
+		delivery = s.hub.SendWithStatus(g.DeviceID, hub.ServerMessage{
 			Type:      "lease_return",
 			GrantID:   g.ID,
 			AccountID: g.AccountID,
 			Reason:    "独占租约已被强制收回",
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": status})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"status":        status,
+		"delivered":     delivery == hub.SendQueued,
+		"deliveryState": string(delivery),
+	})
 }
 
 func (s *Server) handleGrantRotate(w http.ResponseWriter, r *http.Request, a authCtx) {
 	id := r.PathValue("id")
 	var body struct {
 		TargetAccountID string `json:"targetAccountId"`
+		ExpectedStatus  string `json:"expectedStatus"`
 	}
 	if !decodeJSON(w, r, &body, 4096) {
 		return
@@ -1117,7 +1466,13 @@ func (s *Server) handleGrantRotate(w http.ResponseWriter, r *http.Request, a aut
 	if !s.tenantMayAssign(w, a) {
 		return
 	}
-	newGrant, _, err := s.store.RotateShareGrant(id, body.TargetAccountID, a.tenantID, a.actor())
+	newGrant, _, err := s.store.RotateShareGrantExpected(id, body.TargetAccountID, a.tenantID, body.ExpectedStatus, a.actor())
+	if store.DenialCode(err) == "grant_status_changed" {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"code": "grant_status_changed", "currentStatus": newGrant.Status, "error": cleanErrMsg(err),
+		})
+		return
+	}
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -1148,9 +1503,14 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64)
 			return false
 		}
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBytes))
-	if err := dec.Decode(dst); err != nil && !errors.Is(err, io.EOF) {
-		writeErr(w, http.StatusBadRequest, "请求 JSON 格式有误")
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBytes))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		writeErr(w, 413, "请求体过大")
+		return false
+	}
+	if err != nil || (len(data) > 0 && json.Unmarshal(data, dst) != nil) {
+		writeErr(w, 400, "请求 JSON 格式有误")
 		return false
 	}
 	return true
@@ -1174,13 +1534,36 @@ func writeStoreErr(w http.ResponseWriter, err error) {
 	if rw, ok := w.(*responseStatus); ok && status >= 500 {
 		rw.msg = err.Error()
 	}
-	writeErr(w, status, msg)
+	var conflict *store.PoolConflict
+	if errors.As(err, &conflict) {
+		code := conflict.Code
+		if code == "pool_impact_changed" {
+			code = "pool_impact_conflict"
+		}
+		writeCodedErr(w, status, code, msg, &conflict.Impact)
+		return
+	}
+	writeCodedErr(w, status, store.DenialCode(err), msg, nil)
+}
+
+func writeCodedErr(w http.ResponseWriter, status int, code, msg string, impact *store.PoolImpact) {
+	if code == "" {
+		writeErr(w, status, msg)
+		return
+	}
+	body := map[string]any{"error": msg, "code": code}
+	if impact != nil {
+		body["impact"] = impact
+	}
+	writeJSON(w, status, body)
 }
 
 func storeErrorResponse(err error) (int, string) {
 	switch {
 	case errors.Is(err, scheduler.ErrImportRefresh):
 		return http.StatusBadGateway, oauth.SanitizeError(err)
+	case errors.Is(err, store.ErrBusy):
+		return http.StatusServiceUnavailable, "登录请求过多，请稍后再试"
 	case errors.Is(err, store.ErrInvalid):
 		return http.StatusBadRequest, cleanErrMsg(err)
 	case errors.Is(err, store.ErrForbidden):

@@ -125,7 +125,7 @@ func ServeUnix(ctx context.Context, c *Core, socketPath string) error           
 - 托盘：4 种状态图标。Mac 用 template 图标加彩色状态点；`core:push` 收到 snapshot 后按 `view.statusTone` 切换图标。
 - 弹窗（宽 300）：顶行、统一账号切换列表、2 个操作按钮、异常条、底栏。窗口懒创建，之后只隐藏不销毁，失焦即隐藏。
 - 设置窗（520×380，3 个标签）：`CODEX_HOME` 列表用 Wails 自带的目录选择对话框；导出日志用保存对话框。
-- 登录窗：密码只从 JS 传给 `Call("login")` 一次，前端不缓存，调用后立即清空输入框。
+- 登录窗显示目标站点。地址可编辑时调用 `login_at_server`，只读时调用 `login`。提交时清空密码框，改地址或隐藏窗口也会清空。
 - `SMAppService.mainApp` 控制菜单栏自启，`SMAppService.agent` 控制独立后台。界面通过握手和快照展示实际运行状态。后台未获批准时不代为启动。
 - 门户链接用系统浏览器打开（`Browser.OpenURL`），**WebView 里不导航到任何外部页面**。
 - 已启用后台时，「仅退出界面」只断开 UI 连接。「停止托管并退出」先保存停止意图，再依次核对本机收尾、云端归还和后台停用结果。超时保留待办。
@@ -180,7 +180,7 @@ jobs:
   - 开机自启写 `HKCU\...\Run`；启动时检查 WebView2，缺失就用系统对话框提示并给出下载链接。
   - 背景材质用 Mica；不支持的系统（Win10）退回纯色。
 - 构建：在 Mac 上交叉编译 amd64 和 arm64；用 `go-winres` 写入图标、版本号和 DPI manifest；链接参数加 `-H windowsgui`。
-- 安装包：按用户安装的 MSI（WiX）或 NSIS，不需要管理员权限；如果以后接入自动更新，MSI 必须带 `REBOOT=ReallySuppress`。
+- Windows 构建脚本为两个架构各生成仅含 `OliverACCTS.exe` 的 ZIP。发布工具也接受 EXE 和 MSI。客户端检查更新后提供下载链接，由用户手动安装。
 - 签名：不签名会触发 SmartScreen 警告。beta 阶段可以先接受；正式版需要代码签名证书（例如 Azure Trusted Signing）。
 - 用 UTM / Parallels 里的 Windows 11 ARM 跑一遍第 6.4 节的冒烟清单，再发给第一批用户。
 

@@ -16,27 +16,41 @@
     <div class="login__head">
       <div class="login__brand" id="brand"></div>
       <h1 class="login__title">登录 Oliver ACCTS</h1>
-      <p class="login__sub">使用管理员分配的账号登录</p>
     </div>
     <form class="login__form" id="form" novalidate>
-      <div class="field">
-        <label class="field__label" for="username">账号</label>
-        <input class="input" id="username" name="username" type="text" autocomplete="username"
-               spellcheck="false" autocapitalize="off" autocorrect="off" maxlength="128">
+      <div class="login__site">
+        <div id="target" dir="ltr" role="status">正在核实登录站点…</div>
+        <span id="source"></span>
+        <button type="button" class="btn btn--ghost btn--sm" id="retry" hidden>重新核实</button>
       </div>
-      <div class="field">
-        <label class="field__label" for="password">密码</label>
-        <div class="pw">
-          <input class="input" id="password" name="password" type="password" autocomplete="current-password"
-                 spellcheck="false" autocapitalize="off" autocorrect="off" maxlength="256">
-          <button class="btn btn--ghost btn--icon pw__eye" id="eye" type="button" aria-label="显示密码" title="显示密码"></button>
+      <div class="login__body">
+        <details id="address" hidden>
+          <summary>服务器地址</summary>
+          <input class="input" type="url" id="server" autocomplete="off" spellcheck="false"
+                 aria-label="服务器地址" placeholder="输入完整 HTTPS 地址">
+        </details>
+        <div class="field">
+          <label class="field__label" for="username">账号</label>
+          <input class="input" id="username" name="username" type="text" autocomplete="username"
+                 spellcheck="false" autocapitalize="off" autocorrect="off" maxlength="128">
         </div>
+        <div class="field">
+          <label class="field__label" for="password">密码</label>
+          <div class="pw">
+            <input class="input" id="password" name="password" type="password" autocomplete="current-password"
+                   spellcheck="false" autocapitalize="off" autocorrect="off" maxlength="256">
+            <button class="btn btn--ghost btn--icon pw__eye" id="eye" type="button" aria-label="显示密码" title="显示密码"></button>
+          </div>
+        </div>
+        <div class="login__error" id="error" role="alert" aria-live="assertive"></div>
+        <p class="login__usage">登录即知悉，使用平台托管账号期间将自动统计本机 Codex 可验证的 Token 用量（不含提示词、代码及本机个人账号数据）。</p>
+        <p class="login__usage">服务器启用出口观测后，登录并运行软件期间约每 5 秒记录一次 ACCTS 看到的本机公网 IP 并估算地区，供平台管理员查看，保留 180 天。退出登录或完全退出软件即停止。</p>
       </div>
-      <div class="login__error" id="error" role="alert" aria-live="assertive"></div>
-      <button class="btn btn--primary btn--lg btn--block login__submit" id="submit" type="submit">登录</button>
-      <p class="login__usage">登录即知悉：使用平台托管账号期间将自动统计本机 Codex 可验证的 Token 用量（不含提示词、代码及本机个人账号数据）。</p>
-      <p class="login__usage">服务器启用出口观测后，登录并运行软件期间约每 5 秒记录一次 ACCTS 看到的本机公网 IP 并估算地区，供平台管理员查看，保留 180 天。退出登录或完全退出软件即停止。</p>
-      <button class="btn btn--ghost btn--sm login__skip" id="skip" type="button">暂不登录</button>
+      <div class="login__actions">
+        <button class="btn btn--primary btn--lg btn--block" id="submit" type="submit" disabled>登录</button>
+        <button class="btn btn--ghost btn--sm" id="skip" type="button">暂不登录</button>
+        <span id="reopen"></span>
+      </div>
     </form>
   </main>
 </body>

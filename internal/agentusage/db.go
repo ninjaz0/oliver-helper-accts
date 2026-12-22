@@ -34,6 +34,17 @@ CREATE TABLE IF NOT EXISTS auth_coverage(
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS open_home ON auth_coverage(home_key) WHERE closed=0;
 CREATE INDEX IF NOT EXISTS interval_lookup ON auth_coverage(target_ns,home_key,to_ms);
+CREATE TABLE IF NOT EXISTS scan_queue(
+ seq INTEGER PRIMARY KEY, target_ns TEXT NOT NULL, home_key TEXT NOT NULL, file_key TEXT NOT NULL, since_ms INTEGER NOT NULL,
+ UNIQUE(target_ns,home_key,file_key)
+) STRICT;
+CREATE INDEX IF NOT EXISTS scan_age ON scan_queue(since_ms);
+CREATE TABLE IF NOT EXISTS rollout_checks(
+ seq INTEGER PRIMARY KEY, home_key TEXT NOT NULL,file_key TEXT NOT NULL,
+ start INTEGER NOT NULL, size INTEGER NOT NULL, digest BLOB NOT NULL,
+ UNIQUE(home_key,file_key,start)
+) STRICT;
+CREATE INDEX IF NOT EXISTS check_order ON rollout_checks(home_key,file_key,seq);
 CREATE TABLE IF NOT EXISTS rollout_cursors(
  home_key TEXT NOT NULL,file_key TEXT NOT NULL,committed_offset INTEGER NOT NULL,
  observed_size INTEGER NOT NULL,mtime_ns INTEGER NOT NULL,head_hash BLOB NOT NULL,guard_hash BLOB NOT NULL,
@@ -104,6 +115,9 @@ func (s *session) open() error {
 	err = s.initDB(path, now)
 	var se *sqlite.Error
 	if !errors.Is(err, errCorrupt) && !(errors.As(err, &se) && (se.Code()&255 == 11 || se.Code()&255 == 26)) {
+		if err == nil {
+			return s.restoreClosing()
+		}
 		return err
 	}
 	if s.db != nil {
@@ -234,6 +248,10 @@ func drop(tx *sql.Tx, condition string, args ...any) error {
 }
 
 func (s *session) prune(tx *sql.Tx, now time.Time) error {
+	// Removed files cannot consume queue slots indefinitely.
+	if _, err := tx.Exec("DELETE FROM scan_queue WHERE since_ms<?", now.UnixMilli()-usage.AcceptWindowSeconds*1000); err != nil {
+		return err
+	}
 	// Leave one day for retries. Each queue keeps its own server window
 	// even when another tenant is enrolled or config is unavailable.
 	const cutoff = `? - 1000 * max(86400, coalesce((SELECT accept_window_seconds FROM ns_stats WHERE target_ns=q.target_ns), ?) - 86400)`

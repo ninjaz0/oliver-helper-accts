@@ -23,7 +23,7 @@ func (s *Server) handleAccountDeletion(w http.ResponseWriter, r *http.Request, a
 	if !decodeStrictJSON(w, r, &in, "请重新预览并确认删除信息") {
 		return
 	}
-	result, err := s.store.ConfirmAccountDeletion(r.PathValue("id"), platformActor(a), in)
+	result, err := s.store.ConfirmAccountDeletion(r.PathValue("id"), a.actor(), in)
 	if err != nil {
 		writeStoreErr(w, err)
 		return

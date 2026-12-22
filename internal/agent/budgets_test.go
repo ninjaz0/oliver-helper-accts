@@ -167,7 +167,8 @@ func TestBudgetWaitRecovery(t *testing.T) {
 			defer stop()
 			lifeWait(t, func() bool {
 				s := c.Snapshot()
-				return s.ConnectionState == "disconnected" && s.OfflineWiped && len(s.Budgets) == 1 && acknowledgements.Load() > 0
+				return s.ConnectionState == "disconnected" && s.OfflineWiped && len(s.Budgets) == 1 && acknowledgements.Load() > 0 &&
+					(!interrupted || s.CloudListHint != "")
 			})
 			s := c.Snapshot()
 			wantFile(t, auth, personalLogin)
@@ -198,6 +199,13 @@ func TestBudgetWaitRecovery(t *testing.T) {
 			if s.View.Budgets[0].Balance != "剩余 40" || s.View.PrimaryActions[0].ID != "stop_hosting" {
 				t.Fatal(s.View.Budgets, s.View.PrimaryActions)
 			}
+			// The wait can begin before the first state response. It belongs to a
+			// period only once that response was seen while disconnected.
+			lifeWait(t, func() bool {
+				c.lifeMu.Lock()
+				defer c.lifeMu.Unlock()
+				return c.life.BudgetWait != nil && c.life.BudgetWait.ResetAt != 0
+			})
 			if tc == "stop" {
 				lifeCall(t, c, "stop_hosting", "")
 			}

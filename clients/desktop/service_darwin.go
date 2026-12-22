@@ -47,6 +47,7 @@ static int agentService(int op) {
  SMAppService *s=[SMAppService agentServiceWithPlistName:@"com.oliver.accts.agent.plist"];
  if (!s) return 3;
  switch(op) {
+ case 4:return (int)SMAppService.mainAppService.status;
  case 1:return [s registerAndReturnError:nil];
  case 2:return [s unregisterAndReturnError:nil];
  case 3:dispatch_async(dispatch_get_main_queue(),^{[SMAppService openSystemSettingsLoginItems];});return 1;

@@ -31,6 +31,7 @@ func TestRadarRefreshAndPersonalAllowance(t *testing.T) {
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	hits := 0
+	conflict := true
 	e.radarClient.Transport = publicTransport(func(r *http.Request) (*http.Response, error) {
 		hits++
 		if r.Method != "GET" || r.Body != nil || r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
@@ -45,11 +46,20 @@ func TestRadarRefreshAndPersonalAllowance(t *testing.T) {
 		default:
 			t.Fatal("unexpected URL", r.URL)
 		}
+		if conflict && r.URL.String() == budget.PriceURL {
+			reply = strings.Replace(reply, `"version":19`, `"version":20`, 1)
+		}
 		return &http.Response{Header: http.Header{}, StatusCode: 200, Body: io.NopCloser(strings.NewReader(reply))}, nil
 	})
 	const path = "/api/admin/budgets/refresh-radar"
 	session := e.tenantSession(t, e.tenant)
 	budgetPOST(t, e, session, path, map[string]any{}, 403)
+	failure := budgetPOST(t, e, "admin-session", path, map[string]any{}, 502)
+	details, ok := failure["details"].(map[string]any)
+	if !ok || failure["code"] != "price_version_conflict" || num(details["required"]) != 19 || num(details["public"]) != 20 {
+		t.Fatal(failure)
+	}
+	e.radarAttempt, hits, conflict = time.Time{}, 0, false
 	budgetPOST(t, e, "admin-session", path, map[string]any{}, 200)
 	budgetPOST(t, e, "admin-session", path, map[string]any{}, 429)
 	if hits != 2 {

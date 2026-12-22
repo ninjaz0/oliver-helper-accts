@@ -118,8 +118,8 @@ func TestExclusiveAuthorizationToAssignment(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	card, err := f.store.Exclusive(id)
-	if err != nil || card.Status != "quota_pending" || card.CanAssign || probes.Load() != 1 || card.Generation != 1 {
-		t.Fatal("incomplete Plus should not qualify", card.Status, err)
+	if err != nil || card.Status != "ready" || !card.CanAssign || probes.Load() != 1 || card.Generation != 1 {
+		t.Fatal("an incomplete reading must not block a saved login", card.Status, err)
 	}
 	exclusiveRequest(t, f, "POST", path+"/authorize", session, nil, 409)
 	exclusiveRequest(t, f, "DELETE", path+"/draft", session, nil, 409)
@@ -510,9 +510,9 @@ func TestExclusiveUsageFailureRecovery(t *testing.T) {
 		fresh                 int32
 	}{
 		{"first usage unauthorized", "401", "needs_relogin", 0},
-		{"verification absent", "503", "quota_pending", 0},
+		{"verification absent", "503", "ready", 0},
 		{"unrecognized plan", "free", "needs_relogin", 0},
-		{"malformed metadata", "malformed", "quota_pending", 0},
+		{"malformed metadata", "malformed", "ready", 0},
 		{"changed plan", "pro", "needs_relogin", 0},
 		{"rejected cached access", "later401", "ready", 1},
 		{"authorization rejected twice", "twice401", "needs_relogin", 1},

@@ -1,3 +1,5 @@
+import { quotaFreshness } from './freshness.js';
+
 // Shared formatting, DOM helpers, clipboard, and toast utilities.
 
 export function esc(str) {
@@ -64,7 +66,7 @@ export function fmtRemaining(iso, nowMs = Date.now()) {
   if (!iso) return '永久';
   const t = Date.parse(iso);
   if (Number.isNaN(t)) return '—';
-  const sec = Math.floor((t - nowMs) / 1000);
+  const sec = Math.ceil((t - nowMs) / 1000);
   if (sec <= 0) return '已过期';
   if (sec < 60) return `剩 ${sec} 秒`;
   const min = Math.floor(sec / 60);
@@ -166,6 +168,8 @@ export function portalAccountModeMeta(mode) {
 // Account health from the three-level probe (admin wording).
 export function healthMeta(status) {
   switch (status) {
+    case 'pending':
+      return { label: '状态待复核', cls: 'badge--warn' };
     case 'rate_limited':
       return { label: '限流', cls: 'badge--warn' };
     case 'downgraded':
@@ -184,6 +188,8 @@ export function healthMeta(status) {
 // Customer-portal health wording: only states that matter to the user.
 export function portalHealthMeta(status) {
   switch (status) {
+    case 'pending':
+      return { label: '状态待复核', cls: 'badge--warn' };
     case 'rate_limited':
       return { label: '限流中', cls: 'badge--warn' };
     case 'downgraded':
@@ -277,10 +283,11 @@ export function fmtOwner(owner, devicesById) {
   return { text: owner, cls: 'owner--none' };
 }
 
-export function renderQuotaMini(quota, loading = false) {
+export function renderQuotaMini(quota, loading = false, clock = Date, rateLimitResetAt) {
   if (!quota) {
     return loading ? '<span class="muted">刷新中…</span>' : '<span class="muted">—</span>';
   }
+  const freshness = quotaFreshness(quota, clock, rateLimitResetAt);
   const barCls = (pct) => (pct >= 90 ? 'meter--danger' : pct >= 70 ? 'meter--warn' : 'meter--brand');
   // Upstream can return just a weekly window, in either slot. Only a presence
   // flag distinguishes an explicit 0% from the zero value of an absent field.
@@ -290,13 +297,15 @@ export function renderQuotaMini(quota, loading = false) {
     const present = index ? quota.hasSecondaryWindow : quota.hasPrimaryWindow;
     if (pct === null || present === false || (!present && pct === 0)) return '';
     const label = windowLabel(quota[`${key}WindowSeconds`]) || (index ? '次窗' : '主窗');
+    if (freshness[key].stale) return `<div class="quota-stale">${label} · ${freshness[key].label}</div>`;
     return `<div class="quota-row">
       <span class="quota-label">${label}</span>
       <progress aria-label="账号 ${label} 已用" class="meter ${barCls(pct)}" max="100" value="${pct}"></progress>
-      <span class="quota-val num">${fmtPct(pct)}</span>
+      <span class="quota-val num">${esc(fmtPct(pct))}</span>
     </div>`;
   }).join('');
-  const limitTag = quota.limitReached ? '<span class="badge badge--danger">限流中</span>' : '';
+  const limitTag = freshness.limitStale ? '<span class="badge badge--warn">限流状态待复核</span>' :
+    freshness.limitReached ? '<span class="badge badge--danger">限流中</span>' : '';
   const creditText = quota.hasCredits
     ? `<span class="quota-credit">余额 ${quota.unlimited ? '无限' : esc(quota.balance || '0')}</span>`
     : '';
@@ -461,7 +470,29 @@ const TOTAL_FIELDS = ['eventCount', 'input', 'nonCachedInput', 'cachedInput', 'c
 export function usageTotals(t) {
   const out = {};
   for (const k of TOTAL_FIELDS) out[k] = finiteNum(t?.[k]);
+  if (t?.cacheWriteInput == null) out.cacheWriteInput = finiteNum(t?.cacheWrite);
+  if (t?.nonCachedInput == null) out.nonCachedInput = Math.max(0, out.input - out.cachedInput - out.cacheWriteInput);
+  if (t?.input == null) out.input = out.nonCachedInput + out.cachedInput + out.cacheWriteInput;
+  if (t?.observedTotal == null) out.observedTotal = out.input + out.output;
   return out;
+}
+
+export function fmtMicroUSD(value) {
+  if (!/^-?\d+$/.test(String(value)) || (typeof value === 'number' && !Number.isSafeInteger(value))) return '—';
+  const micro = BigInt(value);
+  const abs = micro < 0n ? -micro : micro;
+  const fraction = String(abs % 1000000n).padStart(6, '0').replace(/0+$/, '').padEnd(2, '0');
+  return `US$${micro < 0n ? '-' : ''}${(abs / 1000000n).toLocaleString('en-US')}.${fraction}`;
+}
+
+export function fmtRatio(part, total) {
+  if (part == null || part === '' || !Number.isFinite(+part) || !Number.isFinite(+total) || total <= 0) return '—';
+  const value = (part / total) * 100;
+  const rounded = Number(value.toFixed(2));
+  if (part > 0 && !rounded) return '<0.01%';
+  if (+part < +total && rounded === 100) return '>99.99%';
+  if (+part > +total && rounded === 100) return '>100%';
+  return `${rounded}%`;
 }
 
 // Compact token count: 0, 842, 12.4K, 3.28M, 1.05B.
@@ -558,14 +589,8 @@ function niceScale(max, ticks = 4) {
 
 const pctStr = (v) => `${Number(v.toFixed(3))}%`;
 
-// Stacked daily/hourly token bars as inline SVG markup (no script, no handlers).
-// Formal segments: non-cached input · cache write (if any) · cached input · output.
-// The legacy estimate, when shown, is a separate thin bar and never stacked on top.
-export function renderUsageTrendSVG(points, { granularity = 'day', showEstimated = false, buckets = null, height = 220 } = {}) {
+function trendRows(points, { granularity, buckets }) {
   const list = Array.isArray(points) ? points : [];
-  const empty = '<div class="usage-chart-empty">所选时间范围内暂无已观测用量</div>';
-  if (list.length === 0) return empty;
-
   const hourly = granularity === 'hour';
   const keyOf = (bucket) => {
     if (hourly) {
@@ -582,14 +607,25 @@ export function renderUsageTrendSVG(points, { granularity = 'day', showEstimated
       cols = buckets.map((k) => ({ key: k, raw: k, p: byKey.get(k) || null }));
     }
   }
-  const data = cols.map((c) => {
+  return cols.map((c, index) => {
     const f = usageTotals(c.p?.formal);
     const e = usageTotals(c.p?.estimated);
-    const label = c.key === null ? String(c.raw ?? '') : hourly ? `${bjHour(c.key)}:00` : c.key.slice(5);
+    const label = c.key === null ? `#${index + 1}` : hourly ? `${bjHour(c.key)}:00` : c.key.slice(5);
     const when = c.key === null ? String(c.raw ?? '') : hourly ? `${bjDate(c.key)} ${bjHour(c.key)}:00` : c.key;
     return { f, e, label, when };
   });
+}
 
+// Stacked daily/hourly token bars as inline SVG markup (no script, no handlers).
+// Formal segments: non-cached input · cache write (if any) · cached input · output.
+// The legacy estimate, when shown, is a separate thin bar and never stacked on top.
+export function renderUsageTrendSVG(points, opts = {}) {
+  return trendSVG(trendRows(points, opts), opts);
+}
+
+function trendSVG(data, { granularity, showEstimated = false, height = 220 }) {
+  const empty = '<div class="usage-chart-empty">所选时间范围内暂无已观测用量</div>';
+  const hourly = granularity === 'hour';
   const formalSum = (f) => f.nonCachedInput + f.cacheWriteInput + f.cachedInput + f.output;
   const maxV = Math.max(0, ...data.map((d) => Math.max(formalSum(d.f), showEstimated ? d.e.observedTotal : 0)));
   if (maxV <= 0) return empty;
@@ -619,7 +655,11 @@ export function renderUsageTrendSVG(points, { granularity = 'day', showEstimated
     axis += `<text class="uc-tick" x="40" y="${(y(v) + 4).toFixed(1)}" text-anchor="end">${esc(fmtTokens(v))}</text>`;
   }
 
-  const every = Math.max(1, Math.ceil(n / (hourly ? 8 : n <= 14 ? n : 10)));
+  // At most four labels on the 240px minimum plot. Center each on a
+  // real column, avoiding clipped endpoints and collisions with the axis.
+  const ticks = Math.min(n, 4);
+  const labelIndices = new Set(Array.from({ length: ticks }, (_, i) => Math.floor((i + 0.5) * n / ticks)));
+  let hasTiny = false;
   let bars = '';
   let labels = '';
   data.forEach((d, i) => {
@@ -632,13 +672,19 @@ export function renderUsageTrendSVG(points, { granularity = 'day', showEstimated
     ];
     let cum = 0;
     let rects = '';
-    for (const [cls, v] of segs) {
-      if (v <= 0) continue;
-      const y1 = y(cum);
-      cum += v;
-      const y2 = y(cum);
-      const h = Math.max(1, y1 - y2);
-      rects += `<rect class="uc-seg uc-seg--${cls}" x="${pctStr(x0)}" width="${pctStr(fw)}" y="${(y1 - h).toFixed(1)}" height="${h.toFixed(1)}"></rect>`;
+    const total = formalSum(d.f);
+    if (total > 0 && y(0) - y(total) < 2) {
+      hasTiny = true;
+      rects = `<rect class="uc-tiny" x="${pctStr(x0)}" width="${pctStr(fw)}" y="${y(0) - 2}" height="2"></rect>`;
+    } else {
+      for (const [cls, v] of segs) {
+        if (v <= 0) continue;
+        const y1 = y(cum);
+        cum += v;
+        const y2 = y(cum);
+        const h = y1 - y2;
+        rects += `<rect class="uc-seg uc-seg--${cls}" x="${pctStr(x0)}" width="${pctStr(fw)}" y="${y2}" height="${h}"></rect>`;
+      }
     }
     if (hasEst && d.e.observedTotal > 0) {
       const h = Math.max(1, y(0) - y(d.e.observedTotal));
@@ -654,8 +700,8 @@ export function renderUsageTrendSVG(points, { granularity = 'day', showEstimated
       ...(showEstimated ? [`旧版估算 ${fmtExactInt(d.e.observedTotal)}（独立分列，未计入正式合计）`] : []),
     ].join('\n');
     bars += `<g class="uc-col"><title>${esc(tip)}</title><rect class="uc-hit" x="${pctStr(i * slot)}" width="${pctStr(slot)}" y="${top}" height="${plotH}"></rect>${rects}</g>`;
-    if (i % every === 0) {
-      labels += `<text class="uc-tick" x="${pctStr((i + 0.5) * slot)}" y="${H - 7}" text-anchor="middle">${esc(d.label)}</text>`;
+    if (labelIndices.has(i)) {
+      labels += `<text class="uc-tick" x="${pctStr(Math.max(10, Math.min(90, (i + 0.5) * slot)))}" y="${H - 7}" text-anchor="middle">${esc(d.label)}</text>`;
     }
   });
 
@@ -664,6 +710,7 @@ export function renderUsageTrendSVG(points, { granularity = 'day', showEstimated
     ...(hasWrite ? [['write', '缓存写入']] : []),
     ['cached', '缓存命中'],
     ['output', '输出（含推理）'],
+    ...(hasTiny ? [['tiny', '微量（非零）']] : []),
     ...(hasEst ? [['est', '旧版估算（独立分列）']] : []),
   ].map(([cls, label]) => `<span class="usage-legend__item"><span class="usage-legend__swatch usage-legend__swatch--${cls}"></span>${label}</span>`).join('');
 
@@ -674,6 +721,29 @@ export function renderUsageTrendSVG(points, { granularity = 'day', showEstimated
     </div>
     <div class="usage-legend">${legend}</div>
   </div>`;
+}
+
+// Native details works with touch, keyboard, and screen readers without
+// event handlers. Gaps, timezone and estimates use the very same SVG rows.
+export function renderUsageTrendChart(points, opts = {}) {
+  const rows = trendRows(points, opts);
+  const svg = trendSVG(rows, opts);
+  if (!rows.length) return svg;
+  const name = opts.granularity === 'hour' ? '逐小时明细' : '逐日明细';
+  const headers = ['北京时间', '正式合计', '请求数', '输入合计', '非缓存输入', '缓存读取', '缓存写入', '输出（含推理）', '其中推理'];
+  if (opts.showEstimated) headers.push('旧版估算（另列）');
+  const content = rows.map(({ when, f, e }) => {
+    const values = [f.observedTotal, f.eventCount, f.input, f.nonCachedInput, f.cachedInput, f.cacheWriteInput, f.output, f.reasoningOutput];
+    if (opts.showEstimated) values.push(e.observedTotal);
+    return `<tr><th scope="row">${esc(when)}</th>${values.map(v => `<td>${fmtExactInt(v)}</td>`).join('')}</tr>`;
+  }).join('');
+  return `${svg}<details class="usage-details"><summary>${name}（${rows.length}）</summary>
+    <div class="table-scroll" role="region" aria-label="${name}，可横向滚动" tabindex="0">
+      <table><caption>Token 用量 · ${name}</caption>
+        <thead><tr>${headers.map(h => `<th scope="col">${h}</th>`).join('')}</tr></thead>
+        <tbody>${content}</tbody>
+      </table>
+    </div></details>`;
 }
 
 function quotaPct(v) {
@@ -690,7 +760,7 @@ function windowLabel(sec) {
   return `${Math.round(s / 60)}m`;
 }
 
-const fmtPct = (v) => (v === null ? '—' : `${Math.round(v * 10) / 10}%`);
+const fmtPct = v => fmtRatio(v, 100);
 
 // Upstream quota usage (%) as step lines on a fixed 0–100% axis. Null samples
 // are gaps (never drawn as 0%). Percentages only; never mixed with token counts.
@@ -769,7 +839,7 @@ export function renderQuotaHistorySVG(points, { from = '', to = '', height = 200
 
   const span = tMax - tMin;
   let labels = '';
-  const ticks = 6;
+  const ticks = 3;
   for (let i = 0; i <= ticks; i++) {
     const t = tMin + (span * i) / ticks;
     const text = span <= 2 * DAY_MS ? `${bjHour(t)}:00` : bjDate(t).slice(5);

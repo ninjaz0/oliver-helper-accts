@@ -16,6 +16,7 @@ class Element {
   removeAttribute(k) { delete this.attrs[k]; }
   addEventListener(k, fn) { this[k] = fn; }
   replaceChildren(...nodes) { this.children = nodes; }
+  remove() {}
   append(...nodes) { this.children.push(...nodes); }
   set textContent(v) { this.children = [v]; }
   get text() { return this.children.map(n => n.text ?? n).join(''); }
@@ -42,7 +43,7 @@ const { createExclusiveCard, exclusiveExhausted, termLeft } = await import(await
 const HOUR = 3600000, DAY = 24 * HOUR;
 const at = ms => new Date(Date.now() + ms).toISOString();
 const plus = () => ({ id: 'a', email: 'a@example.test', status: 'assigned', planType: 'plus', isCurrent: true, endsAt: at(18 * DAY - HOUR),
-  quotaUpdatedAt: at(-60000), quota: [{ seconds: 18000, remaining: 72, resetAt: at(HOUR) }, { seconds: 604800, remaining: 46.04, resetAt: at(DAY) }] });
+  quotaUpdatedAt: at(-10000), quota: [{ seconds: 18000, remaining: 72, resetAt: at(HOUR) }, { seconds: 604800, remaining: 46.04, resetAt: at(DAY) }] });
 const pro = () => ({ id: 'b', email: 'b@example.test', status: 'assigned', planType: 'pro', endsAt: at(26 * DAY),
   quota: [{ seconds: 604800, remaining: 83, resetAt: at(DAY) }] });
 const secrets = (_, p) => p?.field === 'code' ? { value: '761983', expiresInMs: 30000 } : p?.field === 'password' ? { value: 'pw-' + p.id } : {};
@@ -327,4 +328,97 @@ test('an expired card waits for a snapshot instead of redrawing every second', (
     mount({ exclusiveAccounts: [{ ...plus(), quota: [], endsAt: at(30000) }] });
   } finally { globalThis.setTimeout = real; }
   assert.deepEqual(delays, [60000, 1000]);
+});
+
+test('a late clipboard acknowledgement cannot follow A to B or back to A', async t => {
+  let finish;
+  t.mock.method(window.Clipboard, 'SetText', () => new Promise(resolve => { finish = resolve; }));
+  const m = mount({ exclusiveAccounts: [plus(), pro()] });
+  await settle();
+  const pending = m.click('xc:copy-email');
+  m.view = { exclusiveAccounts: [pro()] };
+  m.draw();
+  m.view = { exclusiveAccounts: [plus()] };
+  m.draw();
+  finish();
+  await pending;
+  assert.equal(m.find('xc:copy-email').attrs['aria-label'], '复制邮箱');
+});
+
+test('read-only, switching and native hide stop reads even during redraws', async () => {
+  const m = mount({ exclusiveAccounts: [plus()] });
+  await m.click('xc:eye');
+  m.view.lifecycle = { readOnly: true };
+  calls = [];
+  m.draw();
+  assert.ok(!m.text().includes('pw-a') && !m.text().includes('761 983'));
+  assert.ok(m.find('xc:refresh').disabled);
+  m.view.lifecycle = {};
+  m.view.exclusiveSwitching = true;
+  m.draw();
+  await settle();
+  m.card.reset();
+  m.view.exclusiveSwitching = false;
+  m.draw();
+  await settle();
+  assert.deepEqual(calls, []);
+  m.card.show();
+  await settle();
+  assert.equal(calls.length, 1);
+});
+
+test('unverified zero is distinct from confirmed exhaustion', () => {
+  const old = { ...plus(), quotaError: '上次查询失败', quota: [{ seconds: 18000, remaining: 0 }] };
+  const m = mount({ exclusiveAccounts: [old, pro()], exclusiveAllExhausted: true });
+  assert.equal(exclusiveExhausted(old, Date.now()), false);
+  assert.match(m.text(), /待核验/);
+  assert.doesNotMatch(m.text(), /所有账号的额度都已用完/);
+});
+
+test('a stale zero and a partial Plus sample are marked for verification', () => {
+  const now = Date.now();
+  const quota = [{ seconds: 18000, remaining: 0 }, { seconds: 604800, remaining: 40 }];
+  assert.equal(exclusiveExhausted({ ...plus(), quota, quotaUpdatedAt: at(-61000) }, now), false);
+  assert.equal(exclusiveExhausted({ ...plus(), quota: quota.slice(0, 1) }, now), false);
+  assert.equal(exclusiveExhausted({ ...plus(), quota }, now), true);
+});
+
+test('opening the picker invalidates a password even if the menu has already closed', async t => {
+  const task = Promise.withResolvers();
+  reply = (method, p) => p.field === 'password' ? task.promise : secrets(method, p);
+  const m = mount({ exclusiveAccounts: [plus(), pro()] });
+  await settle();
+  const pending = m.click('xc:eye');
+  const noop = () => {};
+  Object.assign(Element.prototype, { focus: noop, getBoundingClientRect: () => ({ top: 12, bottom: 36, width: 220 }) });
+  Object.assign(document, { body: new Element('body'), removeEventListener: noop });
+  window.removeEventListener = noop;
+  t.after(() => {
+    delete Element.prototype.focus;
+    delete Element.prototype.getBoundingClientRect;
+    delete document.body;
+    delete document.removeEventListener;
+    delete window.removeEventListener;
+  });
+  await m.click('xc:pick');
+  assert.doesNotMatch(m.text(), /761 983/);
+  listeners.keydown({ key: 'Escape', preventDefault: noop, stopPropagation: noop });
+  task.resolve({ value: 'never-shown' });
+  await pending;
+  assert.doesNotMatch(m.text(), /never-shown/);
+});
+
+test('a slow password read visibly disables the guarded code action', async () => {
+  const task = Promise.withResolvers();
+  reply = (method, p) => p.field === 'password' ? task.promise : secrets(method, p);
+  const m = mount({ exclusiveAccounts: [plus()] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(m.find('xc:copy-code').disabled, false);
+  const pending = m.find('xc:eye').click({ stopPropagation() {} });
+  assert.equal(m.find('xc:copy-code').disabled, true);
+  assert.match(m.text(), /暂不能复制两步码/);
+  task.resolve({ value: 'fixture' });
+  await pending;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(m.find('xc:copy-code').disabled, false);
 });

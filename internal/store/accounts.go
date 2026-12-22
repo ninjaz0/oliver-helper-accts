@@ -516,7 +516,7 @@ func (s *Store) UpdateAccountMetaWithMode(id, label, proxyURL, dispatchMode stri
 // whose grant end time changed.
 func (s *Store) UpdateAccountMetaWithSync(id, label, proxyURL, dispatchMode string, maxShared int, poolIDs []string, actor string) ([]string, error) {
 	label = strings.TrimSpace(label)
-	if label == "" || len([]rune(label)) > 64 {
+	if label == "" {
 		return nil, fmt.Errorf("%w: 账号标签需为 1-64 个字符", ErrInvalid)
 	}
 	dispatchMode = strings.TrimSpace(dispatchMode)
@@ -542,12 +542,17 @@ func (s *Store) UpdateAccountMetaWithSync(id, label, proxyURL, dispatchMode stri
 func (s *Store) updateAccountMetaTx(tx *sql.Tx, id, label, proxyURL, dispatchMode string, maxShared int, poolIDs []string, actor string, now int64) ([]string, error) {
 	// A snapshot only exposes the proxy origin. Preserve hidden credentials
 	// when the administrator submits an unchanged proxy field.
-	var curProxy, curDispatch, curMode string
+	var curLabel, curProxy, curDispatch, curMode string
 	var curMax int
-	if err := tx.QueryRow(`SELECT proxy_url, dispatch_mode, mode, max_shared FROM accounts WHERE deleted_at=0 AND exclusive_id IS NULL AND id=?`, id).Scan(&curProxy, &curDispatch, &curMode, &curMax); errors.Is(err, sql.ErrNoRows) {
+	if err := tx.QueryRow(`SELECT label, proxy_url, dispatch_mode, mode, max_shared FROM accounts WHERE deleted_at=0 AND exclusive_id IS NULL AND id=?`, id).Scan(&curLabel, &curProxy, &curDispatch, &curMode, &curMax); errors.Is(err, sql.ErrNoRows) {
 		return nil, deletedOrMissing(tx, id)
 	} else if err != nil {
 		return nil, err
+	}
+	// An older or imported label may exceed the limit. Leaving it unchanged
+	// must not block edits to other fields.
+	if label != curLabel && len([]rune(label)) > 64 {
+		return nil, fmt.Errorf("%w: 账号标签需为 1-64 个字符", ErrInvalid)
 	}
 	if curDispatch == "" {
 		// Unclassified legacy row: derive its effective mode so it is never

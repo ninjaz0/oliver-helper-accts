@@ -84,7 +84,7 @@ func TestUpdateCheck(t *testing.T) {
 	// A failed check keeps the previous result and records the error.
 	core.errs["check_update"] = errors.New("网络不可用")
 	st, err = u.check(context.Background(), true)
-	if err == nil || st.CheckError != "网络不可用" || st.Phase != updLatest || st.Checking {
+	if err == nil || st.CheckError != "网络不可用" || st.Phase != updLatest || st.Checking || st.Manual {
 		t.Errorf("check failure: %v %+v", err, st)
 	}
 	delete(core.errs, "check_update")

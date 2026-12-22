@@ -63,7 +63,7 @@ func TestDeletionAPIPreviewConfirmCleanupAndReplay(t *testing.T) {
 		t.Fatal("preview caused external effects")
 	}
 	r := f.call(t, path, input, 200)
-	if r["deletedAt"] == nil || r["reason"] != input["reason"] || r["revokeStatus"] != "skipped" || r["actor"] != "platform" {
+	if r["deletedAt"] == nil || r["reason"] != input["reason"] || r["revokeStatus"] != "skipped" || r["actor"] != "platform_key" {
 		t.Fatal("incomplete receipt", r)
 	}
 	if !cancelled || f.flows.byID["old"].status != "cancelled" || f.flows.byID["old"].message != "账号已删除，请刷新列表" ||

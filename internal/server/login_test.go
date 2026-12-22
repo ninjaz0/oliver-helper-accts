@@ -157,7 +157,7 @@ func TestLoginExclusiveLinkIsolationAndCommitBeforeLogout(t *testing.T) {
 	release()
 	f.flows.wg.Wait()
 	card, err := f.store.Exclusive(id)
-	if err != nil || card.Generation != 1 || card.EndsAt != before.EndsAt || card.AccountID != "ws" || card.Status != "quota_pending" || card.CanAssign || exchanges.Load() != 1 {
+	if err != nil || card.Generation != 1 || card.EndsAt != before.EndsAt || card.AccountID != "ws" || card.Status != "ready" || !card.CanAssign || exchanges.Load() != 1 {
 		t.Fatalf("saved card lost or incorrectly verified: %v %v", card.Status, err)
 	}
 	f.flows.mu.Lock()
@@ -542,17 +542,17 @@ func TestLoginExpiryAtDeadline(t *testing.T) {
 			exclusiveRequest(t, f, "POST", test.root+"/pkce/complete", adminLogin, loginCallback(t, flow), 409)
 		})
 	}
-	// Both methods are also bounded by the card, even if the login
-	// session is fresh and the provider would allow more time.
-	seconds.Store(2*86400 - 5)
+	// A card in stock does not age, so it can be authorized long after its
+	// service term would have passed.
+	seconds.Store(9 * 86400)
 	if err := f.store.CreateSession(f.sessionHash(adminLogin), "platform", "", time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	flow := exclusiveRequest(t, f, "POST", root+"/pkce/start", adminLogin, map[string]any{}, 200)
-	if flow["expiresAt"] != now.Add(48*time.Hour).Format(time.RFC3339) {
-		t.Fatal("not bounded by card")
+	if flow["expiresAt"] != now.Add(9*24*time.Hour+15*time.Minute).Format(time.RFC3339) {
+		t.Fatal("stock card bounded the login", flow["expiresAt"])
 	}
-	seconds.Add(5)
+	seconds.Add(15 * 60)
 	loginStatus(t, f, flow["flowId"], "expired")
 }
 

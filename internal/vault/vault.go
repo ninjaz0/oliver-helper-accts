@@ -328,3 +328,14 @@ func (v *Vault) open(sealed, additionalData []byte) ([]byte, error) {
 	}
 	return plain, nil
 }
+
+// SealSecret encrypts a short text for one purpose and one owner.
+func (v *Vault) SealSecret(purpose, id, secret string) ([]byte, error) {
+	return v.seal([]byte(secret), []byte("oliver-accts:"+purpose+":v1:"+id))
+}
+
+// OpenSecret reverses SealSecret for the same purpose and owner.
+func (v *Vault) OpenSecret(purpose, id string, sealed []byte) (string, error) {
+	plain, err := v.open(sealed, []byte("oliver-accts:"+purpose+":v1:"+id))
+	return string(plain), err
+}

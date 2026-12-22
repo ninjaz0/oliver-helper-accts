@@ -1,0 +1,523 @@
+// Exercise the actual modules against a local DOM and Wails event bus, without a running host.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
+
+const source = file => readFileSync(new URL('../frontend/' + file, import.meta.url), 'utf8');
+const moduleURL = code => 'data:text/javascript;base64,' + Buffer.from(code).toString('base64');
+const flush = () => new Promise(resolve => setImmediate(resolve));
+const snap = (hostRevision, extra = {}) => ({ hostRevision, version: 'v1', homesVersion: 'h1', config: {},
+  serverUrl: 'https://example.test:8443', serverEditable: true, view: { lifecycle: {} }, ...extra });
+
+class Element {
+  dataset = {};
+  style = { setProperty() {} };
+  attrs = {};
+  children = [];
+  listeners = {};
+  names = new Set();
+  value = '';
+  classList = { add: k => this.names.add(k), remove: k => this.names.delete(k),
+    contains: k => this.names.has(k), toggle: (k, on) => on ? this.names.add(k) : this.names.delete(k) };
+  constructor(tag) { this.tagName = tag.toUpperCase(); }
+  set className(value) { this.names = new Set(value.split(' ')); }
+  get childNodes() { return this.children; }
+  get firstElementChild() { return this.children[0]; }
+  get textContent() { return this.children.map(c => c.textContent ?? c).join(''); }
+  set textContent(text) { this.children = [text]; }
+  setAttribute(k, v) { this.attrs[k] = v; }
+  getAttribute(k) { return this.attrs[k]; }
+  hasAttribute(k) { return k in this.attrs; }
+  removeAttribute(k) { delete this.attrs[k]; }
+  addEventListener(k, fn) { (this.listeners[k] ||= []).push(fn); }
+  emit(k, e = {}) { for (const fn of this.listeners[k] || []) fn({ preventDefault() {}, target: this, ...e }); }
+  append(...els) { this.children.push(...els); }
+  replaceChildren(...els) { this.children = els; }
+  insertBefore(el) { this.append(el); }
+  remove() { this.removed = true; }
+  after(el) { document.body.append(el); }
+  replaceWith(el) { this.remove(); document.body.append(el); }
+  getBoundingClientRect() { return { top: 5, bottom: 35, height: 30 }; }
+  focus() { document.activeElement = this; }
+  scrollIntoView() {}
+  setSelectionRange() {}
+  all() { return [this, ...this.children.flatMap(c => c instanceof Element ? c.all() : [])]; }
+  contains(el) { return this.all().includes(el); }
+  querySelector(q) {
+    if (q === '.section-h > span') return this.children[0].children[0];
+    if (q.startsWith('.')) return this.all().find(n => n.names.has(q.slice(1)));
+    if (q.includes('data-fkey')) return this.all().find(n => n.dataset.fkey === q.split('"')[1]);
+    return this.all().find(n => n.tagName === q.toUpperCase());
+  }
+}
+
+let instance = 0;
+async function page(name, respond = () => undefined) {
+  const calls = [], events = {}, ids = {};
+  const html = new Element('html'), body = new Element('body');
+  html.dataset.window = name;
+  globalThis.Node = Element;
+  globalThis.CSS = { escape: String };
+  globalThis.location = { search: '' };
+  globalThis.requestAnimationFrame = fn => fn();
+  const doc = globalThis.document = Object.assign(new Element('document'), {
+    body, documentElement: html, hasFocus: () => true, activeElement: body,
+    createElement: tag => new Element(tag), createTextNode: text => ({ textContent: text }),
+    createElementNS: (_, tag) => new Element(tag), getElementById: id => ids[id] || body.all().find(n => n.id === id),
+  });
+  doc.append(body);
+  if (name === 'popover') {
+    body.className = 'popover';
+    globalThis.ResizeObserver = class { observe() {} };
+  }
+  const rail = new Element('nav');
+  rail.className = 'rail';
+  body.append(rail);
+  if (name) for (const [, tag, id] of source(name + '.html').matchAll(/<(\w+) [^>]*?id="([^"]+)"/g)) {
+    ids[id] = new Element(tag);
+    body.append(ids[id]);
+  }
+  globalThis.window = Object.assign(new Element('window'), { attachErrorLog() {},
+    Events: { On: (event, fn) => (events[event] ||= []).push(fn) },
+    Call: { ByName: async (_, method, params) => {
+      calls.push([method, params]);
+      return respond(method, params) ?? (method === 'get_snapshot' ? snap(1) : {});
+    } },
+  });
+  const emit = (event, data) => (events[event] || []).forEach(fn => fn({ data }));
+  const ui = moduleURL(source('ui.js').replace("import { Call, Clipboard, Events } from '/wails/runtime.js';",
+    'const {Call, Clipboard, Events} = window;').replace("'./notices.js'", JSON.stringify(moduleURL(source('notices.js')))) + '\n//' + ++instance);
+  const shared = await import(ui);
+  let app;
+  if (name) {
+    const replaceUI = s => s.replace("'./ui.js'", JSON.stringify(ui));
+    const exports = { login: 'doLogin, session', settings: 'session, changeHomes, changeDedicated, feedbackDialog, outbox, setTab, componentsCard, homesCard, expiryDesc',
+      popover: 'session, onRowClick, overlay, S, closeDrawers, quit, doSwitch' }[name];
+    app = await import(moduleURL(replaceUI(source(name + '.js'))
+      .replace("'./exclusive.js'", JSON.stringify(moduleURL(replaceUI(source('exclusive.js')))))
+      .replace('setInterval(() => {', 'void (() => {') + '\nexport { ' + exports + ' };'));
+  }
+  await flush();
+  return { app, shared, ids, calls, emit, body };
+}
+
+test('window events require exact routing, broadcasts still reach the session', async () => {
+  const { shared, emit } = await page('login');
+  const hits = [];
+  for (const event of ['ui:shown', 'ui:hidden', 'ui:reset', 'ui:navigate']) {
+    shared.onWindow(event, () => hits.push(event));
+    for (const target of [undefined, 'settings', 'popover', 'login']) emit(event, { window: target });
+  }
+  assert.deepEqual(hits, ['ui:shown', 'ui:hidden', 'ui:reset', 'ui:navigate']);
+});
+
+test('late reads, older pushes, stale caches and previous sessions cannot win', async () => {
+  const reads = [];
+  const { shared, emit } = await page('', () => new Promise(resolve => reads.push(resolve)));
+  const s = shared.createSession(() => {});
+  const one = s.refresh(), two = s.refresh();
+  reads[1](snap(2)); await two;
+  reads[0](snap(1)); await one;
+  assert.equal(s.snap.hostRevision, 2);
+  const three = s.refresh();
+  emit('core:push', { event: 'snapshot', data: snap(4) });
+  reads[2](snap(3)); await three;
+  emit('core:push', { event: 'snapshot', data: snap(1) });
+  assert.equal(s.snap.hostRevision, 4);
+  emit('core:push', { event: 'core_error', data: { message: '离线' } });
+  assert.throws(() => s.take(snap(5, { busy: true })), /待核实/);
+  assert.equal(s.coreError, '离线');
+  assert.equal(s.view.lifecycle.readOnly, true);
+  const old = s.epoch;
+  s.take(snap(6, { enrolled: true }));
+  assert.equal(s.take(snap(7), old), false);
+  assert.equal(s.coreError, '');
+  assert.equal(s.snap.hostRevision, 6);
+});
+
+test('reveal timeout, blur, hidden and reset synchronously restore privacy', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { ids: { password, eye }, emit } = await page('login');
+  for (const event of ['timeout', 'blur', 'ui:hidden', 'ui:reset']) {
+    password.value = 'fixture';
+    eye.emit('click');
+    assert.equal(password.type, 'text');
+    if (event === 'timeout') t.mock.timers.tick(15000);
+    else if (event === 'blur') window.emit('blur');
+    else emit(event, { window: 'login' });
+    assert.equal(password.type, 'password');
+    assert.equal(eye.attrs['aria-label'], '显示密码');
+    if (event.startsWith('ui:')) assert.equal(password.value, '');
+  }
+});
+
+test('login validates HTTPS, clears on edit and every failure, retains account and focus', async () => {
+  let message;
+  const { app, ids, calls } = await page('login', m => { if (m === 'login_at_server') throw Error(message); });
+  const { username, password, server, eye } = ids;
+  assert.match(ids.target.textContent, /example.test:8443/);
+  password.value = 'fixture';
+  eye.emit('click');
+  server.value = 'http://wrong.test'; server.emit('input');
+  assert.equal(password.value, '');
+  assert.equal(password.type, 'password');
+  username.value = 'demo';
+  for (const url of ['http://wrong.test', 'https://user@host', 'https://host:0', 'https://host?query']) {
+    server.value = url; password.value = 'fixture';
+    await app.doLogin();
+    assert.equal(password.value, '');
+  }
+  assert.ok(!calls.some(([method]) => method === 'login_at_server'));
+  server.value = 'https://self.test:9443'; server.emit('input');
+  for (message of ['账号或密码错误', '网络超时', '桥接异常']) {
+    password.value = 'fixture';
+    eye.emit('click');
+    const pending = app.doLogin();
+    assert.equal(password.type, 'password');
+    await pending;
+    assert.equal(calls.at(-1)[1].serverUrl, server.value);
+    assert.equal(username.value, 'demo');
+    assert.equal(password.value, '');
+    assert.equal(document.activeElement, password);
+  }
+});
+
+test('slow prefill does not replace user input or steal focus', async () => {
+  const read = Promise.withResolvers();
+  const { ids } = await page('login', m => m === 'get_snapshot' ? read.promise : {});
+  ids.username.value = 'new'; ids.username.emit('compositionstart');
+  ids.password.focus();
+  read.resolve(snap(1, { config: { username: 'old' } }));
+  await flush();
+  assert.equal(ids.username.value, 'new');
+  assert.equal(document.activeElement, ids.password);
+});
+
+test('account operation is exclusive and only the owner unlocks', async () => {
+  const { shared } = await page('');
+  const state = {}, pending = Promise.withResolvers();
+  const session = shared.createSession(() => {});
+  const op = shared.createOperation(state, session, {}, () => {}, () => false);
+  const first = op('return', () => pending.promise);
+  assert.equal(await op('switch', () => assert.fail()), false);
+  assert.equal(state.busy, 'return');
+  pending.resolve(true);
+  await first;
+  assert.ok(!state.busy);
+  const item = { id: 'a', source: 'cloud', targetId: 'a', title: 'A' };
+  const a = snap(1, { grant: { grantId: 'g', generation: 1 }, view: { switcherItems: [item] } });
+  const binding = shared.confirmationKey(a, item);
+  a.grant.generation++;
+  assert.notEqual(shared.confirmationKey(a, item), binding);
+  assert.equal(shared.confirmationKey(a, { ...item, targetId: 'other' }), null);
+});
+
+test('settings outbox shows tracking IDs and deletes only the confirmed queued report', async () => {
+  const data = { queued: [{ status: 'queued', clientReportId: 'item-a', at: 1 }],
+    recent: [{ status: 'sent', clientReportId: 'item-b', id: 'receipt', at: 1 }] };
+  const { app, calls } = await page('settings', m => {
+    if (m === 'get_report_outbox') return structuredClone(data);
+    if (m === 'delete_queued_report') data.queued = [];
+  });
+  app.setTab('general');
+  await flush();
+  assert.match(app.outbox.textContent, /receipt/);
+  const remove = app.outbox.all().find(el => el.dataset.fkey === 'delete:item-a');
+  remove.emit('click'); remove.emit('click');
+  await flush();
+  assert.deepEqual(calls.filter(([m]) => m === 'delete_queued_report'), [['delete_queued_report', { id: 'item-a' }]]);
+  assert.doesNotMatch(app.outbox.textContent, /item-a/);
+});
+
+test('429 and queue full retain feedback text and selected crash without dismissal', async () => {
+  let error = '429';
+  const { app, body, calls } = await page('settings', m => {
+    if (m === 'get_pending_crashes') return [{ id: 'crash', at: 1 }];
+    if (m === 'submit_report') throw Error(error);
+  });
+  await app.feedbackDialog({ kind: 'crash' });
+  const dialog = body.querySelector('.feedback');
+  const desc = dialog.querySelector('textarea');
+  desc.value = 'keep this draft';
+  const send = dialog.all().find(el => el.textContent === '发送');
+  for (error of ['429', '反馈发件箱已满（20 条）']) {
+    send.emit('click'); await flush();
+    assert.match(dialog.textContent, /限流|发件箱已满/);
+    assert.equal(desc.value, 'keep this draft');
+    assert.deepEqual(calls.filter(([m]) => m === 'submit_report').at(-1)[1].crashIds, ['crash']);
+  }
+  assert.ok(!calls.some(([m]) => m === 'dismiss_crash'));
+});
+
+test('directory confirmation captures homesVersion and reloads on conflict', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { app, body, calls } = await page('settings', m => {
+    if (m === 'set_codex_homes_if_match') throw Error('操作冲突');
+  });
+  const pending = app.changeHomes(app.session.snap, ['/home/demo'], '添加目录', '/home/demo');
+  await flush(); // reads the state again before asking
+  assert.equal(document.activeElement.textContent, '取消');
+  body.querySelector('.modal').all().find(n => n.tagName === 'BUTTON' && n.textContent === '添加目录').emit('click');
+  await pending;
+  assert.deepEqual(calls.find(([m]) => m === 'set_codex_homes_if_match')[1], { expectedVersion: 'h1', homes: ['/home/demo'] });
+  assert.equal(calls.filter(([m]) => m === 'get_snapshot').length, 4); // before asking, after the answer, after the conflict
+  assert.match(body.textContent, /操作冲突/);
+  app.setTab('env');
+  assert.match(app.homesCard.textContent, /重新核对/);
+  assert.match(app.homesCard.textContent, /demo/);
+});
+
+test('popover withdraws a changed lease and closing the drawer does not release the operation', async () => {
+  const item = { id: 'row', source: 'cloud', targetId: 'other', title: '目标账户' };
+  const lease = revision => snap(revision, { version: 'v' + revision, enrolled: true,
+    grant: { grantId: 'g', generation: revision }, view: { hasActiveLease: true, switcherItems: [item] } });
+  const task = Promise.withResolvers();
+  const { app, calls, emit } = await page('popover', m => {
+    if (m === 'get_snapshot') return lease(1);
+    if (m === 'switch_account_if_match') return task.promise;
+  });
+  app.onRowClick(item);
+  assert.equal(document.activeElement.textContent, '取消');
+  emit('core:push', { event: 'snapshot', data: lease(2) });
+  assert.equal(app.overlay.hidden, true);
+  app.onRowClick(item);
+  const done = app.doSwitch(item);
+  app.closeDrawers();
+  app.onRowClick(item);
+  await app.quit.start();
+  assert.equal(app.S.drawer, null);
+  assert.equal(app.S.busy, 'switch:row');
+  assert.deepEqual(calls.at(-1), ['switch_account_if_match', { expectedVersion: 'v2', source: 'cloud', id: 'other' }]);
+  task.resolve(lease(3));
+  await done;
+  assert.equal(app.S.busy, null);
+});
+
+test('pending stop requires a separate explicit choice and keeps the confirmed version', async () => {
+  const { shared, calls } = await page('', (method, params) => {
+    if (method === 'get_quit_options') return { confirm: true, expectedVersion: 'v1', options: [{ choice: 'ui_only' }] };
+    if (method === 'quit_app') return params.acceptPending ? { quitting: true } : {
+      pending: true, exit: { localCleaned: true, cloudStatus: 'unconfirmed', systemStatus: 'disabled' } };
+  });
+  const session = shared.createSession(() => {});
+  session.take(snap(1));
+  const flow = shared.createQuitFlow(() => {}, session, () => false);
+  await flow.start();
+  await flow.choose('stop_and_quit');
+  assert.ok(flow.pending && flow.acceptPending && !flow.quitting);
+  assert.match(flow.pendingText, /本机已停止，账号仍待归还，联网后请重新打开处理/);
+  assert.equal(calls.at(-1)[1].expectedVersion, 'v1');
+  await flow.choose('stop_and_quit', true);
+  assert.equal(flow.quitting, true);
+});
+
+test('native hide cancels a slow quit options read', async () => {
+  const options = Promise.withResolvers();
+  const { app, calls, emit } = await page('popover', m => m === 'get_quit_options' ? options.promise : undefined);
+  const pending = app.quit.start();
+  assert.equal(app.quit.loading, true);
+  emit('ui:hidden', { window: 'popover' });
+  options.resolve({ confirm: false });
+  await pending;
+  assert.ok(!calls.some(([method]) => method === 'quit_app'));
+});
+
+test('bound login never sends a server override and hiding during submission invalidates the reply', async () => {
+  const task = Promise.withResolvers();
+  const { app, ids, emit, calls } = await page('login', m => {
+    if (m === 'get_snapshot') return snap(1, { serverEditable: false, serverSource: 'bound' });
+    if (m === 'login') return task.promise;
+  });
+  assert.equal(ids.address.hidden, true);
+  ids.username.value = 'demo'; ids.password.value = 'fixture';
+  const pending = app.doLogin();
+  assert.deepEqual(calls.at(-1), ['login', { username: 'demo', password: 'fixture' }]);
+  emit('ui:hidden', { window: 'login' });
+  assert.equal(ids.password.value, '');
+  assert.equal(ids.username.value, '');
+  task.resolve({});
+  await pending;
+  assert.ok(!calls.some(([method]) => method === 'close_window'));
+});
+
+test('a report preview is cleared when the device binding changes', async () => {
+  const { app, body, calls, emit } = await page('settings', m => {
+    if (m === 'get_report_outbox') return { anonymous: false, diagnosticsAvailable: true };
+    if (m === 'preview_report') return { clientReportId: 'fixture' };
+  });
+  await app.feedbackDialog();
+  const dialog = body.querySelector('.feedback');
+  dialog.querySelector('textarea').value = 'draft';
+  dialog.all().find(n => n.textContent === '查看将发送的内容').emit('click');
+  await flush();
+  const preview = dialog.querySelector('.feedback-preview');
+  assert.match(preview.value, /fixture/);
+  emit('core:push', { event: 'snapshot', data: snap(2, { config: { bindingId: 'other' } }) });
+  assert.equal(preview.value, '');
+  dialog.all().find(n => n.textContent === '发送').emit('click');
+  assert.ok(!calls.some(([method]) => method === 'submit_report'));
+});
+
+test('clipboard warning uses only local fixed copy', async () => {
+  const { shared, emit } = await page('');
+  const session = shared.createSession(() => {});
+  const messages = [];
+  session.onWarning = text => messages.push(text);
+  emit('core:push', { event: 'clipboard_warning', data: { message: 'untrusted' } });
+  assert.deepEqual(messages, ['剪贴板被占用，请稍后手动清空']);
+});
+
+test('a queued older push cannot win over a newer read or clear a subsequent startup error', async () => {
+  const read = Promise.withResolvers();
+  const { emit, shared } = await page('', () => read.promise);
+  const session = shared.createSession(() => {});
+  session.take(snap(1));
+  const pending = session.refresh();
+  emit('core:push', { event: 'snapshot', data: snap(2) });
+  emit('core:push', { event: 'core_error', data: { message: '启动失败' } });
+  read.resolve(snap(3));
+  await pending;
+  assert.equal(session.snap.hostRevision, 3);
+  assert.equal(session.coreError, '启动失败');
+  session.take(snap(4, { cached: true }));
+  assert.equal(session.coreError, '启动失败');
+  session.take(snap(5));
+  assert.equal(session.coreError, '');
+});
+
+test('legacy quit retains UI-only and version conflicts require a new decision', async () => {
+  let version;
+  const { shared, calls } = await page('', (m, p) => {
+    if (m === 'get_quit_options') return { confirm: true, expectedVersion: version,
+      options: [{ choice: 'stop_and_quit' }, { choice: 'ui_only' }] };
+    if (m === 'quit_app' && p.choice === 'stop_and_quit') throw Error('操作冲突，请重新确认');
+    if (m === 'quit_app') return { quitting: true };
+  });
+  const session = shared.createSession(() => {});
+  session.take(snap(1, { version: undefined }));
+  let q = shared.createQuitFlow(() => {}, session, () => false);
+  await q.start();
+  assert.ok(q.open);
+  assert.deepEqual(q.opts.options, [{ choice: 'ui_only' }]);
+  assert.match(q.opts.body, /升级/);
+  await q.choose('ui_only');
+  assert.ok(q.quitting);
+  version = 'v1';
+  session.take(snap(2));
+  q = shared.createQuitFlow(() => {}, session, () => false);
+  await q.start();
+  await q.choose('stop_and_quit');
+  assert.equal(calls.at(-1)[0], 'get_snapshot');
+  assert.ok(!q.open && !q.quitting);
+});
+
+test('login puts focus on the invalid field and binds feedback to the visible HTTPS site', async () => {
+  let message = '账号不存在';
+  const { app, ids, calls } = await page('login', m => { if (m === 'login_at_server') throw Error(message); });
+  const { server, username, password, error } = ids;
+  for (const [url, name, field] of [['bad', '', server], ['https://b.test', '', username], ['https://b.test', 'fixture', username]]) {
+    server.value = url;
+    server.emit('input');
+    username.value = name;
+    password.value = 'fixture';
+    await app.doLogin();
+    assert.equal(document.activeElement, field);
+    assert.equal(field.attrs['aria-invalid'], 'true');
+    assert.equal(password.value, '');
+  }
+  message = '连接超时';
+  password.value = 'fixture';
+  await app.doLogin();
+  assert.equal(password.attrs['aria-invalid'], undefined);
+  assert.match(error.textContent, /重新输入密码/);
+  error.querySelector('button').emit('click');
+  assert.equal(calls.at(-1)[1].prefill.loginSite, server.value);
+});
+
+test('edited login site requires explicit confirmation and excludes logs', async () => {
+  const { app, body, calls } = await page('settings');
+  await app.feedbackDialog({ kind: 'error', category: 'login', loginSite: 'https://b.test' });
+  const dialog = body.querySelector('.feedback');
+  dialog.querySelector('textarea').value = 'fixture';
+  const send = dialog.all().find(el => el.textContent === '发送');
+  send.emit('click');
+  assert.ok(!calls.some(([m]) => m === 'submit_report'));
+  assert.match(dialog.textContent, /https:\/\/b.test/);
+  dialog.all().find(el => el.type === 'checkbox').checked = true;
+  send.emit('click');
+  const p = calls.find(([m]) => m === 'submit_report')[1];
+  assert.equal(p.loginSite, 'https://b.test');
+  assert.ok(p.confirmed && !p.includeLogs);
+  await flush();
+});
+
+test('retry is a real page and scrolling resets only on changed notice content', async () => {
+  const { shared } = await page('');
+  const slot = shared.noticeSlot(), inner = slot.firstElementChild;
+  const q = new shared.NoticeQueue(() => {});
+  const view = { notices: [{ id: 'a', priority: 1, text: 'first' }, { id: 'b', priority: 2, text: 'second' }] };
+  function draw() {
+    const list = q.items(view, '', { readError: '刷新失败' });
+    shared.renderNoticeSlot(slot, list, q.page, {});
+    return list[q.page].id;
+  }
+  assert.equal(draw(), 'retry');
+  q.next();
+  assert.equal(draw(), 'a');
+  inner.scrollTop = 180;
+  draw();
+  assert.equal(inner.scrollTop, 180);
+  view.notices[0].text = 'replacement';
+  draw();
+  assert.equal(inner.scrollTop, 0);
+  q.next();
+  assert.equal(draw(), 'b');
+});
+
+test('reopening settings requests a fresh inventory and ignores an obsolete probe', async () => {
+  const probes = [];
+  const { app, emit } = await page('settings', m => {
+    if (m === 'probe_components') return new Promise(resolve => probes.push(resolve));
+  });
+  app.setTab('env');
+  for (const event of ['ui:shown', 'ui:hidden', 'ui:shown']) emit(event, { window: 'settings' });
+  assert.equal(probes.length, 2);
+  const result = version => ({ inventoryAt: '2026-01-01T01:00:00Z', components: [{ title: 'CLI', version }] });
+  probes[1](result('new'));
+  await flush();
+  probes[0](result('old'));
+  await flush();
+  assert.match(app.componentsCard.textContent, /new/);
+  assert.doesNotMatch(app.componentsCard.textContent, /old/);
+});
+
+test('dedicated directory conflict keeps the selected path and the original version', async () => {
+  const home = '/fixture/path';
+  const { app, body, calls } = await page('settings', m => {
+    if (m === 'get_snapshot') return snap(1, { view: { lifecycle: {}, homeItems: [{ path: home }] } });
+    if (m === 'update_preferences_if_match') throw Error('操作冲突');
+  });
+  app.setTab('env');
+  const pending = app.changeDedicated(app.session.snap, home, true);
+  body.querySelector('.modal').all().find(n => n.tagName === 'BUTTON' && n.textContent === '授权').emit('click');
+  await pending;
+  assert.deepEqual(calls.find(([m]) => m === 'update_preferences_if_match')[1],
+    { expectedVersion: 'h1', usageDedicatedHomes: [home] });
+  assert.match(app.homesCard.textContent, /重新核对/);
+});
+
+test('settings distinguish notification states and show global versus removable queue counts', async () => {
+  const { app } = await page('settings', m => {
+    if (m === 'get_report_outbox') return { used: 20, queued: [], recent: [{ clientReportId: 'item', status: 'rejected', at: 1 }], recoverable: ['item'] };
+  });
+  app.setTab('general');
+  await flush();
+  assert.match(app.outbox.textContent, /20 \/ 20.*可清理 0/);
+  assert.match(app.outbox.textContent, /重发崩溃报告/);
+  for (const [notificationStatus, text] of [['disabled', /系统已关闭/], ['unknown', /待核实/],
+    ['unavailable', /不可用/], ['delivery_failed', /投递失败/], ['available', /渠道可用/]]) {
+    app.session.desktop = { notificationStatus };
+    app.setTab('general');
+    assert.match(app.expiryDesc.textContent, text);
+  }
+});

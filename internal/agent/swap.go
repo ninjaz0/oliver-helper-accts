@@ -25,6 +25,7 @@ type RemoteSwapState struct {
 
 // RemoteDeviceProfile is the non-sensitive tenant/device profile part of GET /agent/v1/state.
 type RemoteDeviceProfile struct {
+	TenantID   string `json:"tenantId"`
 	DeviceID   string `json:"deviceId"`
 	DeviceName string `json:"name"`
 	TenantName string `json:"tenantName"`

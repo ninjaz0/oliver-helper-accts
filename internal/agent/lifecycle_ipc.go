@@ -241,6 +241,7 @@ func (c *Core) lifecycleCall(ctx context.Context, method string, raw json.RawMes
 }
 
 type StopResult struct {
+	Exit          ExitStatus     `json:"exit"`
 	OpID          string         `json:"opId"`
 	LocalCleaned  bool           `json:"localCleaned"`
 	CloudReturned bool           `json:"cloudReturned"`
@@ -354,7 +355,7 @@ func (c *Core) stopHosting(ctx context.Context, id, reason string, retry bool) (
 		p = *l.PendingReturn
 	}
 	_, urlErr := ValidateServerURL(cfg.ServerURL, cfg.InsecureLocal)
-	remoteOK := hcErr == nil && hc != nil && urlErr == nil && (p.DeviceID == "" || p.DeviceID == cfg.DeviceID)
+	remoteOK := hcErr == nil && hc != nil && urlErr == nil && (p.GrantID == "" || p.DeviceID != "" && p.DeviceID == cfg.DeviceID)
 	status := "unknown"
 	if p.ReceiptStatus == "lease_lost" || p.ReceiptStatus == "returned" {
 		status = p.ReceiptStatus
@@ -362,7 +363,9 @@ func (c *Core) stopHosting(ctx context.Context, id, reason string, retry bool) (
 	// Stop dispatch concurrently with the graceful quit. A stop receipt for
 	// a share does not establish that local cleanup succeeded.
 	var stopped chan bool
-	lease := d.CurrentState().Mode == "lease" && p.GrantID != ""
+	// Without its local record a pending return may well be a lease.
+	st := d.CurrentState()
+	lease := p.GrantID != "" && (st.GrantID != p.GrantID || st.Mode != "share")
 	if remoteOK && status == "unknown" && (p.GrantID == "" || p.Reason == "stop") {
 		stopped = make(chan bool, 1)
 		go func() { _, e := postJSON(ctx, hc, cfg.ServerURL+"/agent/v1/stop", struct{}{}); stopped <- e == nil }()
@@ -439,8 +442,12 @@ func (c *Core) stopResult() StopResult {
 	c.stopping.Store(false)
 	s := c.Snapshot()
 	c.lifeMu.Lock()
-	r := StopResult{c.life.LastStopID, len(c.life.Conflicts) == 0 && c.life.Op == nil, c.life.Receipt == "returned", s.Lifecycle.PendingReturn, c.life.Receipt, s}
+	r := StopResult{ExitStatus{}, c.life.LastStopID, len(c.life.Conflicts) == 0 && c.life.Op == nil, c.life.Receipt == "returned", s.Lifecycle.PendingReturn, c.life.Receipt, s}
 	c.lifeMu.Unlock()
+	r.Exit = ExitStatus{r.LocalCleaned, "unconfirmed", "unknown"}
+	if r.CloudReturned {
+		r.Exit.CloudStatus = "confirmed"
+	}
 	c.emit("snapshot", s)
 	return r
 }
@@ -488,6 +495,9 @@ func receipt(ctx context.Context, hc *http.Client, base string, p PendingReturn)
 func (c *Core) sendReturn(ctx context.Context, hc *http.Client, server string, d *Daemon, p PendingReturn, epoch uint64) string {
 	base := server + "/agent/v1/lease/return/"
 	st := d.CurrentState()
+	if st.GrantID == "" && p.GrantID != "" {
+		return receipt(ctx, hc, base, p)
+	}
 	if st.GrantID != p.GrantID || st.AccountID != p.AccountID || !st.OfflineWiped {
 		return "unknown"
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"runtime"
@@ -20,6 +21,7 @@ var (
 	clipUser32   = windows.NewLazySystemDLL("user32.dll")
 	clipKernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
+	clipHas      = clipUser32.NewProc("IsClipboardFormatAvailable")
 	clipOpen     = clipUser32.NewProc("OpenClipboard")
 	clipClose    = clipUser32.NewProc("CloseClipboard")
 	clipEmpty    = clipUser32.NewProc("EmptyClipboard")
@@ -46,15 +48,25 @@ func clipFormat(name string) uintptr {
 
 // withClipboard runs fn with the clipboard open. Open and close must happen on
 // one thread, and another program may hold the clipboard for a moment.
-func withClipboard(fn func() error) error {
+func withClipboard(ctx context.Context, fn func() error) error {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Second)
+		defer cancel()
+	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	for until := time.Now().Add(time.Second); ; time.Sleep(5 * time.Millisecond) {
+	for {
+		if ctx.Err() != nil {
+			return errCopy
+		}
 		if ok, _, _ := clipOpen.Call(0); ok != 0 {
 			break
 		}
-		if time.Now().After(until) {
+		select {
+		case <-ctx.Done():
 			return errCopy
+		case <-time.After(5 * time.Millisecond):
 		}
 	}
 	defer clipClose.Call()
@@ -90,8 +102,11 @@ func clipRead(format uintptr) []byte {
 		return nil
 	}
 	n, _, _ := clipSize.Call(h)
+	if n == 0 || n > 1<<20 {
+		return nil
+	}
 	p, _, _ := clipLock.Call(h)
-	if p == 0 || n == 0 {
+	if p == 0 {
 		return nil
 	}
 	defer clipUnlock.Call(h)
@@ -102,10 +117,10 @@ func clipRead(format uintptr) []byte {
 
 // setSecretClipboard keeps the text out of clipboard history (Win+V) and cloud
 // sync. A random marker beside it identifies this copy when clearing.
-func setSecretClipboard(text string) (uint64, error) {
+func setSecretClipboard(ctx context.Context, text string) (clipToken, error) {
 	units, err := windows.UTF16FromString(text)
 	if err != nil {
-		return 0, errCopy
+		return clipToken{}, errCopy
 	}
 	value := make([]byte, 0, 2*len(units))
 	for _, u := range units {
@@ -113,7 +128,7 @@ func setSecretClipboard(text string) (uint64, error) {
 	}
 	marker := make([]byte, 8)
 	rand.Read(marker)
-	err = withClipboard(func() error {
+	err = withClipboard(ctx, func() error {
 		if ok, _, _ := clipEmpty.Call(); ok == 0 {
 			return errCopy
 		}
@@ -135,15 +150,37 @@ func setSecretClipboard(text string) (uint64, error) {
 		}
 		return nil
 	})
-	return binary.LittleEndian.Uint64(marker), err
+	return clipToken{marker: binary.LittleEndian.Uint64(marker)}, err
 }
 
-func clearSecretClipboard(token uint64) {
-	_ = withClipboard(func() error {
-		// The block may be larger than the marker written into it.
-		if data := clipRead(clipFormat("OliverACCTS.Secret")); len(data) >= 8 && binary.LittleEndian.Uint64(data) == token {
-			clipEmpty.Call()
+func clearSecretClipboard(ctx context.Context, token clipToken) clearResult {
+	result := clearRetryableError
+	_ = withClipboard(ctx, func() error {
+		format := clipFormat("OliverACCTS.Secret")
+		if format == 0 {
+			return errCopy
+		}
+		// Whoever copies next empties the clipboard first, so a missing marker
+		// proves replacement. A marker that cannot be read does not. The sequence
+		// number is no proof either: closing the clipboard raises it once more.
+		if ok, _, _ := clipHas.Call(format); ok == 0 {
+			result = clearReplaced
+			return nil
+		}
+		data := clipRead(format)
+		if len(data) < 8 {
+			return errCopy
+		}
+		if binary.LittleEndian.Uint64(data) != token.marker {
+			result = clearReplaced
+			return nil
+		}
+		if ctx.Err() == nil {
+			if ok, _, _ := clipEmpty.Call(); ok != 0 {
+				result = clearCleared
+			}
 		}
 		return nil
 	})
+	return result
 }

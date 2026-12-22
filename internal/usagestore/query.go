@@ -1,6 +1,7 @@
 package usagestore
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -32,7 +33,7 @@ const (
 	// Clients send a report every five minutes. After two missed updates
 	// do not present a stopped or crashed collector as currently active.
 	collectorTimeout  = 10 * time.Minute
-	effectiveStateSQL = `CASE WHEN collection_state = 'active' AND updated_at <= ? THEN 'partial' ELSE collection_state END`
+	effectiveStateSQL = `CASE WHEN collection_state = 'active' AND (status_reported_at = 0 OR status_reported_at <= ?) THEN 'partial' ELSE collection_state END`
 )
 
 // UsageTotals are observed token sums. Cached/cache-write are subsets of
@@ -112,6 +113,7 @@ type DeviceStatusRow struct {
 	OversizeLines     int64  `json:"oversizeLines"`
 	UnknownFormat     int64  `json:"unknownFormat"`
 	DroppedOutbox     int64  `json:"droppedOutbox"`
+	StatusReportedAt  int64  `json:"statusReportedAt"` // Unix seconds, zero for legacy/sync-only rows
 	UpdatedAt         int64  `json:"updatedAt"`
 }
 
@@ -181,6 +183,51 @@ func (s *Store) TenantDeviceStatuses(tenantID string) ([]DeviceStatusRow, error)
 	return s.deviceStatuses(tenantID)
 }
 
+type ReportResult struct {
+	Summary   SummaryResult  `json:"summary"`
+	Daily     []SeriesPoint  `json:"daily"`
+	Breakdown []BreakdownRow `json:"breakdown"`
+}
+
+// QueryReport reads all three sections from one snapshot. Daily buckets
+// include archived days, which cannot be resolved to individual hours.
+func (s *Store) QueryReport(raw QueryFilter) (ReportResult, error) {
+	f, err := s.normalize(raw)
+	if err != nil {
+		return ReportResult{}, err
+	}
+	if f.Granularity != GranularityDay {
+		return ReportResult{}, fmt.Errorf("%w: report requires daily granularity", ErrInvalidFilter)
+	}
+	tx, err := s.readTx()
+	if err != nil {
+		return ReportResult{}, err
+	}
+	defer tx.Rollback()
+	var result ReportResult
+	if result.Summary, err = s.summaryTx(tx, f); err != nil {
+		return ReportResult{}, err
+	}
+	if result.Daily, err = s.seriesTx(tx, f); err != nil {
+		return ReportResult{}, err
+	}
+	if result.Breakdown, err = s.breakdownTx(tx, f); err != nil {
+		return ReportResult{}, err
+	}
+	return result, nil
+}
+
+func (s *Store) TenantReport(tenantID string, raw QueryFilter) (ReportResult, error) {
+	f, err := tenantScope(tenantID, raw)
+	if err != nil {
+		return ReportResult{}, err
+	}
+	if f.By == ByTenant {
+		return ReportResult{}, fmt.Errorf("%w: breakdown by tenant is not allowed in tenant scope", ErrInvalidFilter)
+	}
+	return s.QueryReport(f)
+}
+
 // ---- implementation ----
 
 type normFilter struct {
@@ -243,7 +290,9 @@ type aggRow struct {
 // readTx starts the transaction every multi-table read runs in, so a
 // concurrent ArchiveOldHourly move (hourly -> day archive) is observed either
 // entirely before or entirely after: never double counted, never a gap.
-func (s *Store) readTx() (*sql.Tx, error) { return s.db.Begin() }
+func (s *Store) readTx() (*sql.Tx, error) {
+	return s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+}
 
 // collect aggregates hourly (and optionally archive) rows in range, grouped by
 // quality, optionally by hour/day, and optionally by keyCol. It must run inside
@@ -351,12 +400,17 @@ func (s *Store) summary(raw QueryFilter) (SummaryResult, error) {
 	if err != nil {
 		return SummaryResult{}, err
 	}
-	res := SummaryResult{FromMs: f.FromMs, ToMs: f.ToMs, Timezone: f.Timezone, DeviceStates: map[string]int{}}
 	tx, err := s.readTx()
 	if err != nil {
 		return SummaryResult{}, err
 	}
 	defer tx.Rollback()
+	return s.summaryTx(tx, f)
+}
+
+func (s *Store) summaryTx(tx *sql.Tx, f normFilter) (SummaryResult, error) {
+	res := SummaryResult{FromMs: f.FromMs, ToMs: f.ToMs, Timezone: f.Timezone, DeviceStates: map[string]int{}}
+
 	// Estimated is always reported separately in the summary (never merged into Formal).
 	rows, err := s.collect(tx, f, "device_id", false, true, false)
 	if err != nil {
@@ -417,12 +471,17 @@ func (s *Store) series(raw QueryFilter) ([]SeriesPoint, error) {
 	if err != nil {
 		return nil, err
 	}
-	day := f.Granularity == GranularityDay
 	tx, err := s.readTx()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
+	return s.seriesTx(tx, f)
+}
+
+func (s *Store) seriesTx(tx *sql.Tx, f normFilter) ([]SeriesPoint, error) {
+	day := f.Granularity == GranularityDay
+
 	rows, err := s.collect(tx, f, "", true, day, !f.IncludeEstimated)
 	if err != nil {
 		return nil, err
@@ -478,6 +537,15 @@ func (s *Store) breakdown(raw QueryFilter) ([]BreakdownRow, error) {
 	if err != nil {
 		return nil, err
 	}
+	tx, err := s.readTx()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	return s.breakdownTx(tx, f)
+}
+
+func (s *Store) breakdownTx(tx *sql.Tx, f normFilter) ([]BreakdownRow, error) {
 	var keyCol string
 	switch f.By {
 	case ByTenant:
@@ -491,11 +559,7 @@ func (s *Store) breakdown(raw QueryFilter) ([]BreakdownRow, error) {
 	default:
 		return nil, fmt.Errorf("%w: invalid breakdown dimension %q", ErrInvalidFilter, f.By)
 	}
-	tx, err := s.readTx()
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
+
 	rows, err := s.collect(tx, f, keyCol, false, true, !f.IncludeEstimated)
 	if err != nil {
 		return nil, err
@@ -529,7 +593,7 @@ func (s *Store) breakdown(raw QueryFilter) ([]BreakdownRow, error) {
 
 func (s *Store) deviceStatuses(tenantID string) ([]DeviceStatusRow, error) {
 	q := `SELECT device_id, tenant_id, ` + effectiveStateSQL + `, collector_version, last_sync_at, covered_seconds_24h,
-		gap_not_managed_min, gap_agent_down_min, oversize_lines, unknown_format, dropped_outbox, updated_at
+		gap_not_managed_min, gap_agent_down_min, oversize_lines, unknown_format, dropped_outbox, status_reported_at, updated_at
 		FROM usage_device_status`
 	args := []any{s.Now().Add(-collectorTimeout).Unix()}
 	if tenantID != "" {
@@ -545,7 +609,7 @@ func (s *Store) deviceStatuses(tenantID string) ([]DeviceStatusRow, error) {
 	for rows.Next() {
 		var r DeviceStatusRow
 		if err := rows.Scan(&r.DeviceID, &r.TenantID, &r.CollectionState, &r.CollectorVersion, &r.LastSyncAt, &r.CoveredSeconds24h,
-			&r.GapNotManagedMin, &r.GapAgentDownMin, &r.OversizeLines, &r.UnknownFormat, &r.DroppedOutbox, &r.UpdatedAt); err != nil {
+			&r.GapNotManagedMin, &r.GapAgentDownMin, &r.OversizeLines, &r.UnknownFormat, &r.DroppedOutbox, &r.StatusReportedAt, &r.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -36,6 +37,7 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 	"github.com/ninjaz0/oliver-helper-accts/internal/usagestore"
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
+	"github.com/ninjaz0/oliver-helper-accts/internal/zpay"
 )
 
 func loadOrCreateAdminKey(dir string) (string, error) {
@@ -182,19 +184,19 @@ func resolveUsageEnabled(flagSet, flagVal bool, env string) (bool, error) {
 // path, invalid timezone, damaged key metadata) only disables usage
 // statistics: it never blocks the licensing core from starting. When usage
 // collection is disabled and usage.db does not exist yet it is not created.
-func openUsageStore(dataDir, installationID string, keyCheck usagestore.KeyCheckFunc, timezone string, enabled bool) *usagestore.Store {
+func openUsageStore(dataDir, installationID string, keyCheck usagestore.KeyCheckFunc, timezone string, enabled bool) (us *usagestore.Store, failed bool) {
 	path := filepath.Join(dataDir, "usage.db")
 	if !enabled {
 		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-			return nil
+			return nil, false
 		}
 	}
 	us, err := usagestore.Open(path, installationID, keyCheck, usagestore.Config{PlatformTimezone: timezone})
 	if err != nil {
 		log.Printf("警告: 用量库初始化失败，已降级关闭用量统计（主授权服务正常运行）: %s", oauth.SanitizeError(err))
-		return nil
+		return nil, true
 	}
-	return us
+	return us, false
 }
 
 // egressOptions are the flags of exit address observation, see docs/egress-ip.
@@ -301,11 +303,48 @@ func main() {
 	}
 }
 
+var version, revision, modified string
+
+func buildIdentity() string {
+	info, _ := debug.ReadBuildInfo()
+	return formatBuild(info, version, revision, modified)
+}
+func formatBuild(info *debug.BuildInfo, version, revision, modified string) string {
+	if info != nil {
+		if version == "" {
+			version = info.Main.Version
+		}
+		for _, setting := range info.Settings {
+			switch setting.Key {
+			case "vcs.revision":
+				if revision == "" {
+					revision = setting.Value[:min(len(setting.Value), 12)]
+				}
+			case "vcs.modified":
+				if modified == "" {
+					modified = setting.Value
+				}
+			}
+		}
+	}
+	if version == "" || version == "(devel)" {
+		version = "dev"
+	}
+	if revision == "" {
+		revision = "unknown"
+	}
+	if modified == "" {
+		modified = "unknown"
+	}
+	return fmt.Sprintf("accts-server %s revision=%s modified=%s", version, revision, modified)
+}
+
 func run() error {
+	showVersion := flag.Bool("version", false, "Print server build information and exit")
 	listenAddr := flag.String("listen", "127.0.0.1:8787", "Control Plane Web/API listen address")
 	agentListen := flag.String("agent-listen", "127.0.0.1:8788", "Dedicated mTLS Agent Gateway listen address (empty to disable)")
 	agentPublicURL := flag.String("agent-public-url", "", "Public https://host:port shown in enrollment commands")
-	trustProxy := flag.Bool("trust-proxy", false, "Trust X-Forwarded-Proto from a trusted reverse proxy for Secure cookies and HSTS")
+	trustProxy := flag.Bool("trust-proxy", false, "Trust proxy headers for Secure cookies, HSTS, HTTPS checks and client IP rate limits")
 	dataDir := flag.String("data", "data", "Private state directory (mode 0700)")
 	certFile := flag.String("cert", "", "Server TLS certificate PEM")
 	keyFile := flag.String("key", "", "Server TLS private key PEM")
@@ -324,6 +363,37 @@ func run() error {
 	flag.StringVar(&egressOpts.geoDB, "egress-geo-db", "", "DB-IP City Lite MMDB file for the region of an exit address; default <data>/geo/dbip-city-lite.mmdb")
 	egressGeoInstall := flag.String("egress-geo-install", "", "Check this MMDB file, install it as -egress-geo-db and exit. A running server switches to it within a minute")
 	flag.Parse()
+	if flag.NArg() != 0 {
+		return errors.New("不接受位置参数，布尔参数请使用 -参数名=false 或 -参数名=true")
+	}
+	if *showVersion {
+		fmt.Println(buildIdentity())
+		return nil
+	}
+	log.Print(buildIdentity())
+	for _, opt := range []struct {
+		name string
+		d    time.Duration
+	}{{"refresh-lead", *refreshLead}, {"lease-offline-timeout", *leaseTimeout}} {
+		if opt.d <= 0 || opt.d%time.Second != 0 {
+			return fmt.Errorf("-%s 必须为正整数秒，例如 60s 或 1h", opt.name)
+		}
+	}
+	for _, opt := range []struct{ name, addr string }{{"listen", *listenAddr}, {"agent-listen", *agentListen}} {
+		if opt.name == "agent-listen" && opt.addr == "" {
+			continue
+		}
+		_, port, err := net.SplitHostPort(opt.addr)
+		if err != nil {
+			return fmt.Errorf("-%s 监听地址无效: %w", opt.name, err)
+		}
+		if port == "" {
+			return fmt.Errorf("-%s 缺少端口", opt.name)
+		}
+		if _, err := net.ResolveTCPAddr("tcp", opt.addr); err != nil {
+			return fmt.Errorf("-%s 监听地址无效: %w", opt.name, err)
+		}
+	}
 
 	usageFlagSet := false
 	flag.Visit(func(f *flag.Flag) {
@@ -373,6 +443,9 @@ func run() error {
 		return errors.New("非本机监听 -listen 必须配置 -cert 和 -key 启用 TLS")
 	}
 
+	if !hasTLS && *agentListen != "" && !isLoopbackListen(*agentListen) {
+		return errors.New("非本机监听 -agent-listen 必须提供 -cert 和 -key")
+	}
 	if err := os.MkdirAll(*dataDir, 0700); err != nil {
 		return err
 	}
@@ -386,20 +459,24 @@ func run() error {
 		return statErr
 	}
 	dbExists := statErr == nil
+	keySource := "master.key"
+	if strings.TrimSpace(os.Getenv("ACCTS_MASTER_KEY")) != "" {
+		keySource = "ACCTS_MASTER_KEY"
+	}
 	v, err := vault.LoadExistingOrCreate(*dataDir, dbExists)
 	if err != nil {
-		return err
+		return fmt.Errorf("数据库 %s，主密钥来源 %s，请核对同一实例的密钥和数据库备份: %w", dbPath, keySource, err)
 	}
 	st, err := store.Open(dbPath, v)
 	if err != nil {
-		return err
+		return fmt.Errorf("数据库 %s，主密钥来源 %s，请核对同一实例的密钥和数据库备份: %w", dbPath, keySource, err)
 	}
 	defer st.Close()
 	// usage.db is a separate database so usage ingestion never contends with
 	// the single accts.db connection that serves leases and heartbeats. It is
 	// optional: if it cannot be opened, usage statistics are disabled and the
 	// licensing core keeps serving (usageStore == nil).
-	usageStore := openUsageStore(*dataDir, st.InstallationID(), v.UsageDedupKeyCheck, strings.TrimSpace(*usageTZ), usageEnabled)
+	usageStore, usageFailed := openUsageStore(*dataDir, st.InstallationID(), v.UsageDedupKeyCheck, strings.TrimSpace(*usageTZ), usageEnabled)
 	if usageStore != nil {
 		defer usageStore.Close()
 		// Both hooks are non-blocking hand-offs to usage.db's bounded queues.
@@ -427,6 +504,35 @@ func run() error {
 		return err
 	}
 
+	// Bind both endpoints before starting background work or reporting readiness.
+	var cert tls.Certificate
+	if hasTLS || *agentListen != "" {
+		ac, ak := *certFile, *keyFile
+		if !hasTLS {
+			ac, ak, err = ensureSelfSignedAgentCert(*dataDir)
+			if err != nil {
+				return fmt.Errorf("生成本机自签证书失败: %w", err)
+			}
+		}
+		cert, err = tls.LoadX509KeyPair(ac, ak)
+		if err != nil {
+			return fmt.Errorf("加载 TLS 证书失败: %w", err)
+		}
+	}
+	webSocket, err := net.Listen("tcp", *listenAddr)
+	if err != nil {
+		return fmt.Errorf("Control Plane 监听失败: %w", err)
+	}
+	defer webSocket.Close()
+	var agentSocket net.Listener
+	if *agentListen != "" {
+		agentSocket, err = net.Listen("tcp", *agentListen)
+		if err != nil {
+			return fmt.Errorf("mTLS Agent Gateway 监听失败: %w", err)
+		}
+		defer agentSocket.Close()
+	}
+
 	oa := oauth.NewClient()
 	h := hub.New()
 	cfg := scheduler.DefaultConfig()
@@ -439,14 +545,23 @@ func run() error {
 		}
 	}
 
-	if pubURL == "" && *agentListen != "" {
-		pubURL = "https://" + *agentListen
-	}
 	relDir := strings.TrimSpace(*releasesDir)
 	if relDir == "" {
 		relDir = filepath.Join(*dataDir, "releases")
 	}
+	channel, err := zpay.New(zpay.Config{
+		PID: os.Getenv("ACCTS_ZPAY_PID"), Key: os.Getenv("ACCTS_ZPAY_KEY"), CID: os.Getenv("ACCTS_ZPAY_CID"),
+		Gateway: os.Getenv("ACCTS_ZPAY_GATEWAY"), PublicURL: os.Getenv("ACCTS_PUBLIC_URL"),
+	})
+	if err != nil {
+		return err
+	}
+	var payments server.PaymentChannel // a nil client must stay a nil interface
+	if channel != nil {
+		payments = channel
+	}
 	srv = server.New(st, oa, coord, h, server.Config{
+		Payments:      payments,
 		AdminKey:      adminKey,
 		AgentEndpoint: strings.TrimRight(pubURL, "/"),
 		TrustProxy:    *trustProxy,
@@ -455,6 +570,7 @@ func run() error {
 		Vault:         v,
 		UsageEnabled:  &usageEnabled,
 		Egress:        egressCfg,
+		UsageFailed:   usageFailed,
 	})
 	if !usageEnabled {
 		log.Println("Token 用量采集已由服务端停用 (-usage-enabled=false)")
@@ -486,25 +602,13 @@ func run() error {
 	}
 
 	type listener struct {
-		name     string
-		httpSrv  *http.Server
-		certPath string
-		keyPath  string
+		name    string
+		httpSrv *http.Server
+		socket  net.Listener
+		secure  bool
 	}
-	var listeners []listener
-	listeners = append(listeners, listener{name: "Control Plane", httpSrv: webServer, certPath: *certFile, keyPath: *keyFile})
-
-	if *agentListen != "" {
-		ac, ak := *certFile, *keyFile
-		if !hasTLS {
-			if !isLoopbackListen(*agentListen) {
-				return errors.New("非本机监听 -agent-listen 必须提供 -cert 和 -key")
-			}
-			ac, ak, err = ensureSelfSignedAgentCert(*dataDir)
-			if err != nil {
-				return fmt.Errorf("生成本机自签证书失败: %v", err)
-			}
-		}
+	listeners := []listener{{"Control Plane", webServer, webSocket, hasTLS}}
+	if agentSocket != nil {
 		agentSrv := &http.Server{
 			Addr:              *agentListen,
 			Handler:           srv.AgentHandler(),
@@ -514,24 +618,28 @@ func run() error {
 			WriteTimeout:      60 * time.Second,
 			IdleTimeout:       120 * time.Second,
 		}
-		listeners = append(listeners, listener{name: "mTLS Agent Gateway", httpSrv: agentSrv, certPath: ac, keyPath: ak})
+		listeners = append(listeners, listener{"mTLS Agent Gateway", agentSrv, agentSocket, true})
 	}
 
 	var coordWG sync.WaitGroup
 	coordWG.Go(func() { srv.RunBudgets(ctx) })
 	coordWG.Go(func() { srv.RunBudgetRadar(ctx) })
 	coordWG.Go(func() { srv.RunEgress(ctx) })
+	coordWG.Go(func() { srv.RunShop(ctx) })
 	coordWG.Go(func() { coord.Run(ctx) })
 	errCh := make(chan error, len(listeners))
 	for _, l := range listeners {
 		go func() {
-			if l.certPath != "" {
-				log.Printf("%s listening on https://%s", l.name, l.httpSrv.Addr)
-				errCh <- l.httpSrv.ListenAndServeTLS(l.certPath, l.keyPath)
+			var serveErr error
+			if l.secure {
+				l.httpSrv.TLSConfig.Certificates = []tls.Certificate{cert}
+				log.Printf("%s listening on https://%s", l.name, l.socket.Addr())
+				serveErr = l.httpSrv.ServeTLS(l.socket, "", "")
 			} else {
-				log.Printf("%s listening on http://%s", l.name, l.httpSrv.Addr)
-				errCh <- l.httpSrv.ListenAndServe()
+				log.Printf("%s listening on http://%s", l.name, l.socket.Addr())
+				serveErr = l.httpSrv.Serve(l.socket)
 			}
+			errCh <- fmt.Errorf("%s: %w", l.name, serveErr)
 		}()
 	}
 

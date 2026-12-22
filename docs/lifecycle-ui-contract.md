@@ -1,6 +1,6 @@
 # 生命周期 Stage 3 · 外壳与前端接口约定
 
-> 2026-12-20 · 作为 [agent-lifecycle.md](agent-lifecycle.md) §2/§5/§6 的实现约定。后端（Go 外壳、Core、macOS 后台）与前端（`clients/desktop/frontend`）**并行开发，均以本文为准**。如需改动字段，先改本文再改代码。所有面向用户的文案都由 Go 生成，前端只渲染，不拼接协议术语（不得出现 A/B、lease、grant、epoch、intent 等字样）。
+> 本文说明 [后台运行与恢复](agent-lifecycle.md) 的桌面端接口。Core 提供状态和操作，外壳负责窗口与系统设置，前端按快照显示结果。
 
 ## 1. 快照：`view.lifecycle`
 
@@ -22,7 +22,13 @@
 }
 ```
 
-`view.notices` 继续承载单槽优先级提示；冲突、待归还、只读三类同时也在 `notices` 中给出（tone: danger/warn），前端不必自行排序。三类提示使用固定 `id`：`lifecycle_conflict`、`lifecycle_pending_return`、`lifecycle_readonly`，前端据此与生命周期卡片去重。
+桌面快照另含 `hostRevision`，按读取发起或推送入队顺序编号。前端忽略较早的结果。`stale` 或 `busy` 时保留已知状态并转为只读，重新读取后核对结果。登录目标由 `serverUrl, serverSource, serverEditable` 指明。
+
+切换账号、归还和退出登录分别调用 `switch_account_if_match`、`return_if_match` 和 `logout_if_match`，把确认时的 `version` 作为 `expectedVersion`。更改目录调用 `set_codex_homes_if_match`，传 `homes` 和基于 `homesVersion` 的 `expectedVersion`。版本过期须刷新后重新确认。
+
+托管已停止时，选择云端账号会重新开启托管。宿主在 `switch_account_if_match` 中附 `hostingIntent`（`session` 或 `auto`），Core 在同一次操作锁内先核对 `expectedVersion`，再开启托管并切换。不要先单独调用 `set_hosting_intent`，它会使已确认的版本失效。停止托管、重试归还和修改专用目录同样提供 `stop_hosting_if_match`、`retry_pending_return_if_match` 和 `update_preferences_if_match`。
+
+`view.notices` 提供按优先级排列的提示；冲突、待归还、只读三类同时也在 `notices` 中给出（tone: danger/warn），前端不必自行排序。三类提示使用固定 `id`：`lifecycle_conflict`、`lifecycle_pending_return`、`lifecycle_readonly`，前端据此与生命周期卡片去重。
 
 RC2 由两个窗口共用 `desktop_transition` 提示。等待应用退出时显示「重试」或「重试清理」，普通切换可选「稍后」，重新打开窗口后恢复提示。重开失败时显示「打开 ChatGPT」。这些操作调用 `retry_desktop`，按后台当前阶段执行，不从前端接收应用路径或凭据。等待期间保留归还数据，隐藏重复的进度卡和暂清提示。文件归属冲突优先于应用退出提示。
 
@@ -42,7 +48,7 @@ RC2 由两个窗口共用 `desktop_transition` 提示。等待应用退出时显
 }
 ```
 
-`launchAtLogin`/`launchAtLoginSupported` 保留：Windows 表示「开机自启」，macOS 表示「登录时显示菜单栏图标」。
+`launchAtLogin` 和 `launchAtLoginSupported` 分别给出开关和支持情况。`launchAtLoginStatus` 区分 `disabled`、`unknown`、`unsupported`、macOS 的 `enabled` 或 `requiresApproval`、Windows 的 `registered`。Windows 注册自启项后仍可能受系统设置限制。
 
 ## 3. 新增 Bridge 外壳方法（加入 `shellMethods` 白名单）
 
@@ -52,12 +58,15 @@ RC2 由两个窗口共用 `desktop_transition` 提示。等待应用退出时显
 | `set_background_hosting` | `{"enabled": bool}` | `background` 对象 | 开：收尾本次运行子进程 → `SMAppService.agent.register` → 握手确认后才返回 `statusText:"后台已运行"`。关：先 `stop_hosting` 收尾成功再 `unregister`；收尾受阻返回错误文案且保持停用意图 |
 | `open_login_items_settings` | — | `{"ok":true}` | macOS 打开「系统设置 › 通用 › 登录项」；其他平台报错 |
 | `get_quit_options` | — | 见下 | 由 Go 按平台与状态决定退出确认内容 |
-| `quit_app` | `{"choice": "ui_only" \| "stop_and_quit" \| "return_first" \| "quit"}`（缺省 `quit`） | `{"quitting":true}` 或 `{"quitting":false,"pending":true,"text":"尚未确认停止"}` | `ui_only` 只关闭 IPC 退出界面；`stop_and_quit` 先停止托管并确认；`return_first` 先归还当前账号；`quit` 为无托管时直接退出 |
+| `quit_app` | `{choice, expectedVersion, acceptPending}`，默认选择 `quit` | 返回 `{quitting, exit}`，未完成时另含 `pending:true, text`。外壳重新检查可用选项，安装更新期间拒绝退出 |
+
+`exit` 分别报告 `localCleaned`、`cloudStatus` 和 `systemStatus`。选择 `stop_and_quit` 后，若已清理本机、系统后台状态已确认但仍待云端归还，可重新核对并选「仍然退出」（`acceptPending:true`）。保留待办，联网后重新打开处理。
 
 `get_quit_options` 返回：
 
 ```jsonc
 {
+  "expectedVersion": "…",         // 当前快照版本，有值时返回
   "confirm": true,                 // false 时前端直接 quit_app({choice:"quit"})
   "title": "退出 Oliver ACCTS？",
   "body": "仅退出界面后，后台仍会保持托管。",
@@ -69,9 +78,9 @@ RC2 由两个窗口共用 `desktop_transition` 提示。等待应用退出时显
 }
 ```
 
-- macOS 后台已启用：`ui_only`（默认）+ `stop_and_quit`。
-- macOS 会话进程 / Windows 进程内且正在托管：正文「退出将暂停托管。」；有待归还账号时加 `return_first`「先归还再退出」，默认 `quit`「退出」。
-- 未托管：`confirm:false`。
+- macOS 独立后台模式默认仅退出界面（`ui_only`），可写时另提供 `stop_and_quit`。
+- 会话进程和 Windows 进程内 Core 在托管、停止或待归还等状态下确认退出，默认 `quit`。可重试归还或持有独占租约时可选 `return_first`，只读或冲突时不提供。首次归还须提交 `expectedVersion`，已有待办则重试原归还。
+- 无需确认时返回 `confirm:false`。
 
 ## 4. 推送事件
 
@@ -79,7 +88,7 @@ RC2 由两个窗口共用 `desktop_transition` 提示。等待应用退出时显
 
 - `quit_requested`（`{"window":"popover"|"settings"}`）：⌘Q、托盘菜单「退出」或系统菜单触发时，外壳**不直接退出**。触发时设置窗位于前台则 `window:"settings"`，由设置窗弹模态；否则显示弹窗并 `window:"popover"`，由弹窗抽屉处理。各窗口只处理与自己匹配的事件；前端调用 `get_quit_options` 并展示确认（弹窗内用抽屉，设置窗用模态）。系统注销/关机不推送，直接按 §5 系统退出处理。
 - `background_state`（`background` 对象）：后台系统状态或连接状态变化时推送。
-- 只读（协议不兼容）时禁止一切写操作，包括检查和安装应用更新；仅外观、菜单栏图标开关、导出诊断和 `open_external`（门户、下载安装包）可用。「尚未确认停止」的重试调用 `stop_hosting`。`resolve_conflict` 不带 `path` 时作用于全部冲突。
+- 只读时禁用账号、目录和托管变更，以及检查和安装更新。仍可使用本次会话外观、登录项、反馈和发件箱、诊断、`open_external` 和退出。「尚未确认停止」的重试调用 `stop_hosting`。`resolve_conflict` 不带 `path` 时作用于全部冲突。
 - 既有 `snapshot` 推送继续携带 `view.lifecycle`。
 
 ## 5. 前端呈现（与 desktop-ui-design.md 一致）
@@ -92,5 +101,5 @@ RC2 由两个窗口共用 `desktop_transition` 提示。等待应用退出时显
 - 设置 › 通用 › 偏好：macOS 显示两个开关——「登录时显示菜单栏图标」（`set_launch_at_login`）和「登录 Mac 后在后台保持托管」（`set_background_hosting`，副行 `background.statusText`，需要时附「打开系统设置」按钮）。首次开启前以模态说明影响；关闭前以模态说明「将停止托管并归还当前账号」。Windows 只显示「开机自启」。
 - 弹窗/设置：`view.lifecycle.conflicts` 非空时显示冲突卡，按钮「重新检查」(`resolve_conflict {action:"recheck"}`) 与「保留当前登录」(`resolve_conflict {action:"keep_local"}`)。
 - `pendingReturn` 存在时显示待归还卡，`canRetry` 时提供「重试归还」(`retry_pending_return`)；`contactAdmin` 时为 danger 且无重试。
-- `readOnly` 时显示只读诊断横幅，禁用所有写操作按钮，保留「导出诊断」与「退出」。
+- `readOnly` 时显示只读诊断横幅，按第 4 节限制操作。
 - 停止中显示 `stopProgressText`，不得用无限转圈替代；`unconfirmed` 时显示「尚未确认停止」与「重试」。

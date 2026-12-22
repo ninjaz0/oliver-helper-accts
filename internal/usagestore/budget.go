@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"math/big"
+	"sort"
 	"strings"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/budget"
@@ -55,17 +56,61 @@ func (s *Store) BudgetTotals(windows []budget.Window) ([]budget.Total, error) {
 	defer tx.Rollback()
 	cutoff := s.Now().UnixMilli() - retentionMs
 	for i, w := range windows {
-		if w.Generation != s.BudgetGeneration() {
-			w.Previous = nil
-		}
-		if out[i], err = windowTotal(tx, w, cutoff); err != nil {
+		if out[i], err = windowTotal(tx, w, cutoff, nil); err != nil {
 			return nil, err
 		}
 	}
 	return out, tx.Commit()
 }
 
-func windowTotal(tx *sql.Tx, w budget.Window, cutoff int64) (budget.Total, error) {
+type UnmeteredUsage struct {
+	Model       string `json:"model"`
+	ServiceTier string `json:"serviceTier"`
+	Reason      string `json:"reason"`
+	Tokens      int64  `json:"tokens"`
+}
+
+type missingUsage map[[3]string]int64
+
+func (m missingUsage) add(model, tier, reason string, counts ...int64) {
+	if m == nil {
+		return
+	}
+	for _, n := range counts {
+		m[[3]string{model, tier, reason}] += n
+	}
+}
+
+// BudgetReview collects diagnostics on demand, outside the periodic reconciler.
+func (s *Store) BudgetReview(w budget.Window) (budget.Total, []UnmeteredUsage, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return budget.Total{}, nil, err
+	}
+	defer tx.Rollback()
+	missing := missingUsage{}
+	total, err := windowTotal(tx, w, s.Now().UnixMilli()-retentionMs, missing)
+	if err != nil {
+		return budget.Total{}, nil, err
+	}
+	items := make([]UnmeteredUsage, 0, len(missing))
+	for key, n := range missing {
+		items = append(items, UnmeteredUsage{Model: key[0], ServiceTier: key[1], Reason: key[2], Tokens: n})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		if a.Model != b.Model {
+			return a.Model < b.Model
+		}
+		if a.ServiceTier != b.ServiceTier {
+			return a.ServiceTier < b.ServiceTier
+		}
+		return a.Reason < b.Reason
+	})
+	return total, items, nil
+}
+
+func windowTotal(tx *sql.Tx, w budget.Window, cutoff int64, missing missingUsage) (budget.Total, error) {
 	var t budget.Total
 	if strings.TrimSpace(w.TenantID) == "" || strings.TrimSpace(w.TargetID) == "" ||
 		(w.Scope != "account" && w.Scope != "pool") || w.FromMs < 0 || (w.ToMs != 0 && w.ToMs <= w.FromMs) {
@@ -78,14 +123,14 @@ func windowTotal(tx *sql.Tx, w budget.Window, cutoff int64) (budget.Total, error
 		return t, err
 	}
 	if erased > 0 && w.FromMs <= erased {
-		t.Unknown = true
+		t.Unknown, t.UnknownReason = true, budget.ReasonErased
 		return t, nil
 	}
 	if w.Calibration != nil && w.Calibration.Radar != nil {
-		return radarTotal(tx, w, t, cutoff)
+		return radarTotal(tx, w, t, cutoff, missing)
 	}
 	if c := w.Calibration; c != nil && (!c.Ready || c.Capacity <= 0 || len(c.Weights) == 0) {
-		t.Unknown = true
+		t.Unknown, t.UnknownReason = true, budget.ReasonMissingBaseline
 		return t, nil
 	}
 
@@ -124,13 +169,23 @@ func windowTotal(tx *sql.Tx, w budget.Window, cutoff int64) (budget.Total, error
 			return t, err
 		}
 		weights, ok := weightsFor(w.Calibration, model, tier)
-		if partial || !ok {
-			t.Unknown = true
+		if partial {
+			t.Unknown, t.UnknownReason = true, budget.ReasonIncompleteWindow
+			continue
+		}
+		if !ok {
+			missing.add(model, tier, budget.ReasonMissingWeight, values[:]...)
+			if !t.Unknown {
+				t.Unknown, t.UnknownReason = true, budget.ReasonMissingWeight
+			}
 			continue
 		}
 		for i, n := range values {
 			if n > 0 && weights[i] <= 0 {
-				t.Unknown = true
+				missing.add(model, tier, budget.ReasonMissingWeight, n)
+				if !t.Unknown {
+					t.Unknown, t.UnknownReason = true, budget.ReasonMissingWeight
+				}
 				continue
 			}
 			var amount big.Int
@@ -153,37 +208,50 @@ func windowTotal(tx *sql.Tx, w budget.Window, cutoff int64) (budget.Total, error
 
 // Radar allowances are weekly. Price the original deduplicated responses,
 // not the hourly roll-up: long context and rounding apply per response.
-func radarTotal(tx *sql.Tx, w budget.Window, t budget.Total, cutoff int64) (budget.Total, error) {
+func radarTotal(tx *sql.Tx, w budget.Window, t budget.Total, cutoff int64, missing missingUsage) (budget.Total, error) {
 	c := w.Calibration
-	if !c.Ready || c.Capacity <= 0 || c.Prices == nil || c.Prices.Version != c.PriceVersion || c.Radar.PriceVersion != c.PriceVersion ||
-		w.ToMs == 0 || w.ToMs-w.FromMs > 7*86400000 || w.FromMs < cutoff {
-		t.Unknown = true
+	if !c.Ready || c.Capacity <= 0 {
+		t.Unknown, t.UnknownReason = true, budget.ReasonMissingBaseline
 		return t, nil
 	}
-	if w.Previous != nil && w.Previous.Revision == t.Revision && !w.Previous.Unknown {
-		t.Used = w.Previous.Used
+	if c.Prices == nil || c.Prices.Version != c.PriceVersion || c.Radar.PriceVersion != c.PriceVersion {
+		t.Unknown, t.UnknownReason = true, budget.ReasonMissingPrice
 		return t, nil
 	}
+	if w.ToMs == 0 || w.ToMs-w.FromMs > 7*86400000 || w.FromMs < cutoff {
+		t.Unknown, t.UnknownReason = true, budget.ReasonIncompleteWindow
+		return t, nil
+	}
+	// A tenant revision alone cannot prove that a cached amount used this
+	// exact start, end, target and price book. Reprice the bounded week.
 	field := "account_id"
 	if w.Scope == "pool" {
 		field = "pool_id"
 	}
-	rows, err := tx.Query(`SELECT model,logged_ms,net,cached,written,outp FROM budget_source
+	rows, err := tx.Query(`SELECT model,service_tier,logged_ms,net,cached,written,outp FROM budget_source
 		WHERE tenant_id=? AND `+field+`=? AND logged_ms>=? AND logged_ms<?`, w.TenantID, w.TargetID, w.FromMs, w.ToMs)
 	if err != nil {
 		return t, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var model string
+		var model, tier string
 		var at int64
 		var counts [4]int64
-		if err := rows.Scan(&model, &at, &counts[0], &counts[1], &counts[2], &counts[3]); err != nil {
+		if err := rows.Scan(&model, &tier, &at, &counts[0], &counts[1], &counts[2], &counts[3]); err != nil {
 			return t, err
 		}
 		amount, ok := c.Prices.CostMicroUSD(model, at, counts)
-		if !ok || amount > math.MaxInt64-t.Used {
-			t.Unknown = true
+		if !ok {
+			missing.add(model, tier, budget.ReasonMissingPrice, counts[:]...)
+			t.Unknown, t.UnknownReason = true, budget.ReasonMissingPrice
+			continue
+		}
+		if amount > math.MaxInt64-t.Used {
+			missing.add(model, tier, budget.ReasonOverflow, counts[:]...)
+			if !t.Unknown {
+				t.Unknown, t.UnknownReason = true, budget.ReasonOverflow
+			}
 			continue
 		}
 		t.Used += amount

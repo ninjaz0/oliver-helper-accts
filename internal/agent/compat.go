@@ -17,6 +17,8 @@ import (
 var Build string
 
 type Hello struct {
+	WriteReady       *bool    `json:"writeReady,omitempty"`
+	WriteBlock       string   `json:"writeBlock,omitempty"`
 	ProtocolVersion  int      `json:"protocolVersion"`
 	SchemaVersion    int      `json:"schemaVersion"`
 	Build            string   `json:"build"`
@@ -33,17 +35,20 @@ func compatibleVersions(protocol, schema int) bool {
 	return protocol == 2 && schema == SnapshotSchemaVersion
 }
 
-func handshake(mode string, protocol, schema int) Hello {
+func BuildVersion() string {
 	b := Build
 	if b == "" {
 		if info, ok := debug.ReadBuildInfo(); ok {
 			b = info.Main.Version
 		}
 	}
-	if b == "" {
+	if b == "" || b == "(devel)" {
 		b = "dev"
 	}
-	return Hello{2, SnapshotSchemaVersion, b, mode, slices.Clone(CoreMethods), compatibleVersions(protocol, schema), os.Getpid(), true}
+	return b
+}
+func handshake(mode string, protocol, schema int) Hello {
+	return Hello{nil, "", 2, SnapshotSchemaVersion, BuildVersion(), mode, slices.Clone(CoreMethods), compatibleVersions(protocol, schema), os.Getpid(), true}
 }
 
 // DefaultSocketPath follows HelperSupervisor.defaultSocketPath (UTF-8 byte lengths).
@@ -60,7 +65,23 @@ func DefaultSocketPath(dir string) string {
 // It accepts legacy markers but never interprets ownership as permission to write.
 func CheckCompat(dir string, homes []string, protocol, schema int) (Hello, error) {
 	h := handshake("check", protocol, schema)
-	fail := func() (Hello, error) { h.Compatible = false; return h, errors.New(badState) }
+	ready := false
+	h.WriteReady = &ready
+	fail := func() (Hello, error) {
+		h.Compatible = false
+		if h.WriteBlock == "" {
+			h.WriteBlock = badState
+		}
+		return h, errors.New(h.WriteBlock)
+	}
+	record, e := ReadUpdateRecord(dir)
+	if e != nil {
+		h.WriteBlock = e.Error()
+		return fail()
+	}
+	if record != nil {
+		h.WriteBlock = "更新交接未完成"
+	}
 	if !h.Compatible {
 		return fail()
 	}
@@ -114,6 +135,13 @@ func CheckCompat(dir string, homes []string, protocol, schema int) (Hello, error
 			return fail()
 		}
 	}
+	if err := NewCodexWriter(homes, dir).checkPendingPush(); err != nil && h.WriteBlock == "" {
+		h.WriteBlock = err.Error()
+	}
+	if st.Cleanup != nil && h.WriteBlock == "" {
+		h.WriteBlock = "上次清理未完成，请重启恢复"
+	}
+	ready = h.WriteBlock == ""
 	return h, nil
 }
 

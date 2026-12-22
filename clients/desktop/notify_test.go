@@ -1,9 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -280,5 +282,87 @@ func TestBudgetWarningsOncePerRuleCycle(t *testing.T) {
 	s.Budgets[0].State = "enforce"
 	if got := r.snapshot(s, now); len(got) != 1 {
 		t.Fatal("new period needs a fresh warning", got)
+	}
+}
+
+func TestBudgetReplenishedAndExhaustedAgain(t *testing.T) {
+	r := &notifyRules{}
+	s := notifySnap("online")
+	s.Budgets = []agent.RemoteBudget{{ID: "a", State: "enforce", Status: "exhausted", Warning: 100, Limit: 10, ResetAt: 500}}
+	now := time.Unix(1, 0)
+	first := r.snapshot(s, now)
+	s.Budgets[0].Remaining = 5
+	s.Budgets[0].Status = "ok"
+	s.Budgets[0].Warning = 0
+	if len(r.snapshot(s, now)) != 0 {
+		t.Fatal("unexpected notification on top-up")
+	}
+	s.Budgets[0].Remaining = 0
+	s.Budgets[0].Status = "exhausted"
+	s.Budgets[0].Warning = 100
+	second := r.snapshot(s, now)
+	if len(first) != 1 || len(second) != 1 || first[0].ID == second[0].ID || len(r.snapshot(s, now)) != 0 {
+		t.Fatal(first, second)
+	}
+	r = &notifyRules{}
+	for i, seq := range []int64{1, 1, 2, 1, 2} {
+		if _, sent := r.budgetWarning(s.Budgets[0], seq); sent != (i == 0 || i == 2) {
+			t.Fatalf("seq %d at %d", seq, i)
+		}
+	}
+}
+func TestNotificationConsentRecovery(t *testing.T) {
+	var allowed atomic.Bool
+	var prompts, sent atomic.Int32
+	n := &backendNotifier{needsConsent: true, b: notifyBackend{
+		Check:     func() (bool, error) { return allowed.Load(), nil },
+		Authorize: func() (bool, error) { prompts.Add(1); return false, nil },
+		Send:      func(notification) error { sent.Add(1); return nil },
+	}}
+	n.notify(notification{})
+	waitFor(t, func() bool { return n.status() == "denied" })
+	allowed.Store(true)
+	n.refresh()
+	waitFor(t, func() bool { return n.status() == "authorized" })
+	n.notify(notification{})
+	waitFor(t, func() bool { return sent.Load() == 1 })
+	if prompts.Load() != 1 {
+		t.Fatal("requested again")
+	}
+}
+
+func TestNewHelperBudgetCountersSurviveOldSnapshotType(t *testing.T) {
+	var r notifyRules
+	for i, n := range []int64{1, 1, 2, 2} {
+		raw, _ := json.Marshal(map[string]any{"budgets": []any{map[string]any{"id": "rule", "warning": 100, "state": "enforce", "status": "exhausted", "limit": 50, "exhaustionSeq": n}}})
+		s := notifySnap("online")
+		if err := json.Unmarshal(raw, &s); err != nil {
+			t.Fatal(err)
+		}
+		pushed := pushSnapshot(s, raw).(desktopSnapshot)
+		got := r.snapshotWithSequences(pushed.LocalSnapshot, time.Now(), pushed.exhaustion)
+		if (len(got) == 1) != (i%2 == 0) {
+			t.Fatal(i, got)
+		}
+	}
+}
+
+func TestNotificationChannelStates(t *testing.T) {
+	status := "disabled"
+	n := &backendNotifier{channelStatus: func() string { return status }}
+	if n.ready(false) || n.status() != "disabled" {
+		t.Fatal(n.status())
+	}
+	status = "unknown"
+	if !n.ready(false) || n.status() != "unknown" {
+		t.Fatal(n.status())
+	}
+	status = "authorized"
+	if !n.ready(false) || n.status() != "authorized" {
+		t.Fatal(n.status())
+	}
+	n = &backendNotifier{b: notifyBackend{Start: func() error { return errors.New("failed") }}}
+	if n.ready(false) || n.status() != "unavailable" {
+		t.Fatal(n.status())
 	}
 }

@@ -27,6 +27,9 @@ func TestChoiceIntent(t *testing.T) {
 	}{
 		{"session start", "connect", connect, "session", "notRegistered", stopped, "session"},
 		{"session cloud pick", "switch_account", cloud, "session", "notRegistered", stopped, "session"},
+		{"session confirmed cloud pick", "switch_account_if_match", cloud, "session", "notRegistered", stopped, "session"},
+		{"background confirmed cloud pick", "switch_account_if_match", cloud, "background", "enabled", stopped, "auto"},
+		{"confirmed personal pick", "switch_account_if_match", json.RawMessage(`{"source":"personal","id":"p"}`), "session", "notRegistered", stopped, ""},
 		{"session exclusive card", "set_exclusive_current", json.RawMessage(`{"id":"exc_1"}`), "session", "notRegistered", stopped, "session"},
 		{"background exclusive card", "set_exclusive_current", json.RawMessage(`{"id":"exc_1"}`), "background", "enabled", stopped, "auto"},
 		{"exclusive secret", "exclusive_secret", json.RawMessage(`{"id":"exc_1","field":"code"}`), "session", "notRegistered", stopped, ""},
@@ -45,5 +48,17 @@ func TestChoiceIntent(t *testing.T) {
 		if got := choiceIntent(tc.method, tc.raw, tc.mode, tc.service, tc.s); got != tc.want {
 			t.Errorf("%s: choiceIntent = %q, want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestExitDimensionsAreIndependent(t *testing.T) {
+	r := withStopExit(agent.StopResult{LocalCleaned: true, PendingReturn: &agent.PendingReturn{}}, "disabled")
+	if !r.Exit.LocalCleaned || r.Exit.CloudStatus != "unconfirmed" || r.Exit.SystemStatus != "disabled" {
+		t.Fatal(r.Exit)
+	}
+	snap := agent.LocalSnapshot{Exit: &agent.ExitStatus{LocalCleaned: true, CloudStatus: "confirmed", SystemStatus: "unknown"}}
+	result := withSystemExit(snap, "unconfirmed")
+	if !result.Exit.LocalCleaned || result.Exit.CloudStatus != "confirmed" || result.Exit.SystemStatus != "unconfirmed" || snap.Exit.SystemStatus != "unknown" {
+		t.Fatal(result.Exit)
 	}
 }

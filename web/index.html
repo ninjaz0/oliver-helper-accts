@@ -25,6 +25,7 @@
   </svg>
 
   <div id="toast-region" class="toast-region" aria-live="polite"></div>
+  <div id="session-notice" role="status"></div>
 
   <!-- Boot -->
   <main id="portal-boot" class="center-stage">
@@ -33,12 +34,13 @@
         <span class="brand-mark brand-mark--lg" aria-hidden="true"><svg class="brand-mark__glyph"><use href="#i-brand"></use></svg></span>
         <div>
           <div class="auth-brand__name">Oliver ACCTS</div>
-          <div class="auth-brand__sub">连接中…</div>
+          <div id="boot-title" class="auth-brand__sub" role="status">连接中…</div>
         </div>
       </div>
       <div id="portal-boot-err" class="form-stack" hidden>
-        <p class="form-error" id="portal-boot-err-msg"></p>
+        <p class="form-error" role="alert" id="portal-boot-err-msg"></p>
         <button type="button" class="btn btn--primary" id="btn-portal-retry">重试</button>
+        <button type="button" class="btn" id="boot-logout">退出登录</button>
       </div>
     </section>
   </main>
@@ -54,6 +56,31 @@
             <div class="auth-brand__sub">客户门户</div>
           </div>
         </div>
+        <div class="segmented segmented--fill" id="auth-mode" role="group" aria-label="登录或注册">
+          <button type="button" class="segmented__item is-active" aria-pressed="true" data-auth-mode="login">登录</button>
+          <button type="button" class="segmented__item" aria-pressed="false" data-auth-mode="register">注册</button>
+        </div>
+        <div id="auth-step" hidden></div>
+        <form id="register-form" class="form-stack" novalidate hidden>
+          <div class="field">
+            <label class="field__label" for="reg-invite">邀请码</label>
+            <input id="reg-invite" class="input mono" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="向邀请你的人索取">
+          </div>
+          <div class="field">
+            <label class="field__label" for="reg-user">登录账号</label>
+            <input id="reg-user" class="input" type="text" autocomplete="username" autocapitalize="off" spellcheck="false">
+          </div>
+          <div class="field">
+            <label class="field__label" for="reg-pass">密码</label>
+            <input id="reg-pass" class="input" type="password" autocomplete="new-password" placeholder="至少 10 位">
+          </div>
+          <div class="field">
+            <label class="field__label" for="reg-again">再次输入密码</label>
+            <input id="reg-again" class="input" type="password" autocomplete="new-password">
+          </div>
+          <div id="register-error" class="form-error" role="alert" hidden></div>
+          <button type="submit" class="btn btn--primary btn--lg btn--block">注册并登录</button>
+        </form>
         <form id="portal-login-form" class="form-stack" novalidate>
           <div class="field">
             <label class="field__label" for="portal-user">账号</label>
@@ -63,10 +90,14 @@
             <label class="field__label" for="portal-key">密码</label>
             <div class="input-group">
               <input id="portal-key" class="input" type="password" autocomplete="current-password" spellcheck="false" placeholder="输入密码" required>
-              <button type="button" class="input-group__btn" id="btn-portal-toggle-key" aria-label="显示或隐藏密码">
+              <button type="button" class="input-group__btn" id="btn-portal-toggle-key" aria-label="显示密码" aria-pressed="false">
                 <svg class="icon"><use href="#i-eye"></use></svg>
               </button>
             </div>
+          </div>
+          <div class="field" id="portal-code-field" hidden>
+            <label class="field__label" for="portal-code">两步验证码</label>
+            <input id="portal-code" class="input" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6 位数字">
           </div>
           <div id="portal-login-error" class="form-error" role="alert" hidden></div>
           <button type="submit" class="btn btn--primary btn--lg btn--block" id="portal-login-submit">登录</button>
@@ -119,39 +150,60 @@
 
     <main class="portal-main">
       <div class="portal-context" id="portal-context" hidden>
-        <label class="field__label" for="portal-tenant-select">当前租户</label>
+        <label class="field__label" for="portal-tenant-select">查看用户</label>
         <select class="select" id="portal-tenant-select"></select>
+        <strong id="preview-target" role="status"></strong>
       </div>
+      <div class="portal-sync">
+        <span id="sync-at"></span>
+        <div id="sync-warning" role="alert" hidden></div>
+        <div id="check-result" role="status"></div>
+        <div id="snapshot-result" role="status"></div>
+      </div>
+      <nav class="segmented portal-nav" id="portal-nav" aria-label="门户导航" hidden>
+        <button type="button" class="segmented__item is-active" aria-current="page" data-view="service">我的服务</button>
+        <button type="button" class="segmented__item" data-view="shop">商店</button>
+        <button type="button" class="segmented__item" data-view="orders">订单</button>
+        <button type="button" class="segmented__item" data-view="wallet">钱包</button>
+        <button type="button" class="segmented__item" data-view="invite">邀请好友</button>
+        <button type="button" class="segmented__item" data-view="security">账号安全</button>
+      </nav>
+      <div id="shop-notice" class="banner banner--warn" role="status" hidden></div>
+      <div id="portal-shop" class="portal-content" hidden></div>
+      <div id="portal-service">
       <section id="portal-budgets" class="panel" hidden></section>
       <div class="portal-content" id="portal-content"></div>
+
+      <div id="cli-root" hidden></div>
+      <section id="portal-history" class="panel" hidden></section>
 
       <!-- Observed token usage: tenant-scoped, loaded on demand (never part of /api/state). -->
       <section class="panel usage-portal" id="portal-usage" hidden>
         <div class="panel__head">
           <div>
             <h2 class="panel__title">用量统计</h2>
-            <div class="usage-panel-sub" id="pu-sub">北京时间 · 按日</div>
+            <div class="usage-panel-sub" id="pu-sub" role="status">北京时间 · 按日</div>
           </div>
-          <div class="segmented" id="pu-range" role="tablist" aria-label="时间范围">
-            <button type="button" class="segmented__item" role="tab" aria-selected="false" data-pu-range="7">7 天</button>
-            <button type="button" class="segmented__item is-active" role="tab" aria-selected="true" data-pu-range="30">30 天</button>
-            <button type="button" class="segmented__item" role="tab" aria-selected="false" data-pu-range="90">90 天</button>
+          <div class="segmented" id="pu-range" role="group" aria-label="时间范围">
+            <button type="button" class="segmented__item" aria-pressed="false" data-pu-range="7">7 天</button>
+            <button type="button" class="segmented__item is-active" aria-pressed="true" data-pu-range="30">30 天</button>
+            <button type="button" class="segmented__item" aria-pressed="false" data-pu-range="90">90 天</button>
           </div>
         </div>
         <div class="usage-portal__body">
           <div class="usage-note">
             <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
-            <span>基于本机 Codex 日志统计，仅包含使用平台托管账号期间可验证的记录，不含提示词、代码、云端任务及本机个人账号消费。</span>
+            <span>日期范围仅控制历史观测用量，个人额度按当前周期核算。基于本机 Codex 日志统计，仅包含使用平台托管账号期间可验证的记录，不含提示词、代码、云端任务及本机个人账号消费。</span>
           </div>
-          <div id="pu-summary"></div>
+          <div id="pu-summary" aria-live="polite"></div>
           <div id="pu-trend"></div>
         </div>
         <div class="usage-portal__bar">
           <h3 class="usage-portal__title">用量分布</h3>
-          <div class="segmented" id="pu-by" role="tablist" aria-label="分布维度">
-            <button type="button" class="segmented__item is-active" role="tab" aria-selected="true" data-pu-by="device">按设备</button>
-            <button type="button" class="segmented__item" role="tab" aria-selected="false" data-pu-by="model">按模型</button>
-            <button type="button" class="segmented__item" role="tab" aria-selected="false" data-pu-by="account">按账号</button>
+          <div class="segmented" id="pu-by" role="group" aria-label="分布维度">
+            <button type="button" class="segmented__item is-active" aria-pressed="true" data-pu-by="device">按设备</button>
+            <button type="button" class="segmented__item" aria-pressed="false" data-pu-by="model">按模型</button>
+            <button type="button" class="segmented__item" aria-pressed="false" data-pu-by="account">按账号</button>
           </div>
         </div>
         <div id="pu-breakdown"></div>
@@ -160,10 +212,11 @@
         </div>
         <div class="usage-portal__devices" id="pu-devices"></div>
       </section>
+      </div>
     </main>
   </div>
 
-  <dialog id="portal-modal" class="modal">
+  <dialog id="portal-modal" aria-labelledby="pm-title" class="modal">
     <div class="modal__head">
       <h2 class="modal__title" id="pm-title"></h2>
       <button type="button" class="modal__close" id="pm-close" aria-label="关闭">

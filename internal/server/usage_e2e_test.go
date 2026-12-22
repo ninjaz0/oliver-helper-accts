@@ -94,7 +94,9 @@ func TestUsageEndToEndAgentToWebAPI(t *testing.T) {
 					OK:        true,
 				}
 			},
-			ProbeInterval:  250 * time.Millisecond,
+			// A stall of twice this interval ends the confirmed time span, and
+			// usage logged in between is left out on purpose.
+			ProbeInterval:  5 * time.Second,
 			ScanInterval:   100 * time.Millisecond,
 			UploadInterval: 50 * time.Millisecond,
 			StatusInterval: 100 * time.Millisecond,
@@ -150,7 +152,7 @@ func TestUsageEndToEndAgentToWebAPI(t *testing.T) {
 
 	// Wait until devA uploads and summary reflects 1500 tokens.
 	waitSummaryTotal := func(want float64, wantConflicts float64) map[string]any {
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(30 * time.Second)
 		var last map[string]any
 		for time.Now().Before(deadline) {
 			last = e.web(t, "admin-session", http.MethodGet, "/api/usage/summary?tz=Asia/Shanghai", http.StatusOK)
@@ -192,15 +194,15 @@ func TestUsageEndToEndAgentToWebAPI(t *testing.T) {
 		t.Fatalf("expected single _conflict row after cross-device sync, got %v", devRows)
 	}
 
-	// Verify tenant view sees exact 1x total and safe TenantAccountName (NEVER admin internal label!).
+	// A direct grant alone does not put the account in the visible list.
 	tSess := e.tenantSession(t, e.tenant)
 	tAcc := e.web(t, tSess, http.MethodGet, "/api/usage/breakdown?by=account", http.StatusOK)
 	rawTenantJSON, _ := json.Marshal(tAcc)
 	if bytes.Contains(rawTenantJSON, []byte("Internal-Admin-Secret-Label")) {
 		t.Fatalf("admin internal label leaked to tenant breakdown: %s", rawTenantJSON)
 	}
-	if !bytes.Contains(rawTenantJSON, []byte("team-e2e@example.com")) {
-		t.Fatalf("expected TenantAccountName in tenant breakdown: %s", rawTenantJSON)
+	if bytes.Contains(rawTenantJSON, []byte("team-e2e@example.com")) || !bytes.Contains(rawTenantJSON, []byte(removedAccountLabel(e.tenant, accID))) {
+		t.Fatalf("expected anonymous history in tenant breakdown: %s", rawTenantJSON)
 	}
 
 	// Verify usage channel NEVER touched devices.last_seen_at.

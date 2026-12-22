@@ -2,13 +2,16 @@ import { api } from '../api.js';
 import { bindMethods, methodPicker } from './account-login.js';
 import { esc, fmtDateTime, fmtRemaining, setBusy } from '../format.js';
 import { exclusivePlan, exclusiveQuota, exclusiveDevices } from '../exclusive.js';
+import { isUncertain, validTOTPSeed } from './flows.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const labels = {
   pending: ['待授权', 'neutral'], needs_relogin: ['需重新授权', 'danger'],
-  quota_pending: ['额度待核验', 'warn'], recheck: ['分配前复核', 'neutral'],
+  renewing: ['正在续签', 'warn'],
   ready: ['可分配', 'success'], assigned: ['已分配', 'brand'], expired: ['已到期', 'neutral'],
 };
+
+export const exclusiveStatusLabel = status => labels[status]?.[0] || '待核对';
 
 function parseLine(line) {
   const parts = line.replace(/\r?\n$/, '').split('----');
@@ -20,8 +23,7 @@ function parseLine(line) {
 function entryError(entry) {
   if (!entry) return '请填写一行，分隔符有歧义时请用分栏填写。';
   if (!/^[^@\s]+@[^@\s]+$/.test(entry.email) || !entry.password.trim()) return '请检查邮箱和密码。';
-  const seed = entry.totpSecret.trim().replaceAll(' ', '');
-  if (!/^[A-Z2-7]{16,205}={0,6}$/i.test(seed)) return '请输入 Base32 验证器密钥，不能使用当期验证码。';
+  if (!validTOTPSeed(entry.totpSecret)) return '请输入完整的 Base32 验证器密钥，不能使用当期验证码。';
   return '';
 }
 
@@ -44,8 +46,8 @@ function accountRow(a, users, devices, checking, now) {
   } else if (a.status === 'pending' || a.status === 'needs_relogin') {
     actions = action('authorize', a.status === 'pending' ? '继续授权' : '重新授权', 'btn--primary');
   } else if (a.status !== 'expired') {
-    actions = action('check', '核验额度');
-    if (!a.tenantId && ['ready', 'recheck'].includes(a.status)) actions += action('assign', a.canAssign ? '分配' : '复核并分配', 'btn--primary');
+    actions = action('check', '刷新额度');
+    if (a.canAssign) actions += action('assign', '分配', 'btn--primary');
   }
   actions += `<button type="button" class="btn btn--sm btn--ghost-danger" data-acc-del="${esc(a.id)}">删除</button>`;
   const user = users.get(a.tenantId);
@@ -56,34 +58,36 @@ function accountRow(a, users, devices, checking, now) {
       ${using ? `<span class="badge badge--success">${using} 台电脑使用</span>` : ''}
       <div class="cell-sub">${a.tenantId ? esc(user?.name || user?.username || '已分配') : '尚未分配'}</div></td>
     <td><div class="exclusive-label">剩余额度</div>${exclusiveQuota(a, now)}</td>
-    <td class="num"><div>${esc(fmtRemaining(a.endsAt, now))}</div>
-      <div class="cell-sub">${esc(fmtDateTime(a.endsAt))} 到期</div><div class="cell-sub">${esc(fmtDateTime(a.createdAt))} 添加</div></td>
+    <td class="num">${a.endsAt ? `<div>${esc(fmtRemaining(a.endsAt, now))}</div>
+      <div class="cell-sub">${esc(fmtDateTime(a.endsAt))} 到期</div>` : `<div>未开始计时</div><div class="cell-sub">交付后 ${a.serviceDays} 天</div>`}<div class="cell-sub">${esc(fmtDateTime(a.createdAt))} 添加</div></td>
     <td><div class="row-actions">${actions || '—'}</div></td></tr>`;
 }
 
-export function renderExclusiveAdmin(snap, checks = new Map()) {
+// total counts all cards when the list has been narrowed by a search or filter.
+export function renderExclusiveAdmin(snap, checks = new Map(), total = (snap.exclusiveAccounts || []).length) {
   const cards = snap.exclusiveAccounts || [];
   const users = new Map(snap.tenants.map((t) => [t.id, t]));
   // Judge expiry and resets by the server clock, as the status badges do.
   const now = Date.parse(snap.serverTime) || Date.now();
   return `<section class="panel"><div class="panel__head">
-    <h2 class="panel__title">独享账号 · ${cards.length}</h2>
-    <span class="field__hint">每个账号仅分配给一人，有效期从添加时开始</span>
+    <h2 class="panel__title">独享账号 · ${cards.length === total ? total : `${cards.length} / ${total}`}</h2>
+    <span class="field__hint">每个账号仅分配给一人，有效期从交付时开始</span>
   </div>${cards.length ? `<div class="table-wrap"><table class="exclusive-table">
     <thead><tr><th>账号 / 套餐</th><th>状态 / 用户</th><th>剩余额度</th><th>服务有效期</th><th class="actions-heading">操作</th></tr></thead>
     <tbody>${cards.map((a) => accountRow(a, users, snap.devices, checks.has(a.id), now)).join('')}</tbody></table></div>` :
-    `<div class="empty"><div class="empty__title">还没有独享账号</div><div class="empty__desc">录入资料后，前往授权页确认登录。核验额度后即可分配。</div></div>`}</section>`;
+    total ? '<div class="empty"><div class="empty__title">没有匹配的独享账号</div></div>' :
+    `<div class="empty"><div class="empty__title">还没有独享账号</div><div class="empty__desc">录入资料后，前往授权页确认登录。授权成功即可分配或在商店出售。</div></div>`}</section>`;
 }
 
 const cancel = '<button type="button" class="btn" id="exclusive-cancel">取消</button>';
 const errorBox = '<div class="form-error" role="alert" id="exclusive-error" hidden></div>';
 
 export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModal, toast, refreshState,
-  openLogin, setModalLocked }) {
+  openLogin, setModalLocked, showList, redraw }) {
   const checks = new Map();
-  function render(snap) {
+  function render(snap, total) {
     const slot = $('#exclusive-slot', workspace);
-    if (slot) slot.innerHTML = renderExclusiveAdmin(snap, checks);
+    if (slot) slot.innerHTML = renderExclusiveAdmin(snap, checks, total);
   }
   function reset() {
     for (const check of checks.values()) check.abort();
@@ -108,11 +112,11 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
         <button type="button" class="segmented__item" aria-pressed="false" data-entry="fields">分栏填写</button>
       </div>
       <div id="exclusive-fields"></div>
-      <div class="field"><label class="field__label" for="exclusive-days">有效天数</label>
-        <input type="number" class="input" id="exclusive-days" min="1" step="1" inputmode="numeric" required value="30">
+      <div class="field"><label class="field__label" for="exclusive-days">服务天数</label>
+        <input type="number" class="input" id="exclusive-days" min="1" step="1" inputmode="numeric" required value="28">
         <div class="field__hint" id="exclusive-estimate"></div></div>
       ${methodPicker()}
-      <div class="banner banner--info"><div class="banner__body">保存后按每 24 小时一天计时。授权页需要你本人确认，取消授权不会暂停计时。</div></div>
+      <div class="banner banner--info"><div class="banner__body">入库后不计时，交付给用户时开始计算。授权页需要你本人确认。授权完成后，服务天数和账号资料都不能再修改，请先核对。商店订单按商品的天数交付。</div></div>
       ${errorBox}</form>`, `${cancel}<button type="submit" form="exclusive-form" class="btn btn--primary" id="exclusive-submit">保存并生成授权链接</button>`);
     const form = $('#exclusive-form');
     const fields = $('#exclusive-fields', form);
@@ -142,8 +146,10 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
     const seed = $('#exclusive-seed', split);
     const preview = $('#exclusive-preview', form);
     const updatePreview = () => { preview.textContent = line.value ? intakePreview(line.value) : '账号----密码----2FA密钥'; };
-    let edited;
+    let edited, current;
     function selectMode(mode) {
+      if (mode === current) return;
+      current = mode;
       const single = mode === 'line';
       err.hidden = true;
       if (single && edited === 'fields') {
@@ -175,20 +181,16 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       const raw = e.clipboardData?.getData('text/plain') || '';
       if (/[\r\n]/.test(raw.replace(/\r?\n$/, ''))) {
         e.preventDefault();
-        line.value = '';
-        line.oninput();
-        showError(err, '请只粘贴一行资料。');
+        showError(err, `已拦截多行内容，每次只能录入一行。${line.value ? '原有内容未改动。' : ''}`);
       }
     };
     form.querySelectorAll('[data-entry]').forEach((tab) => { tab.onclick = () => selectMode(tab.dataset.entry); });
     selectMode('line');
     days.oninput = () => {
       const n = days.valueAsNumber;
-      const date = new Date(Date.now() + n * 86400000);
-      const valid = Number.isInteger(n) && n > 0 && date.getUTCFullYear() <= 9999;
-      days.setCustomValidity(valid ? '' : '请输入有效的正整数天数，到期年份不能超过 9999');
-      $('#exclusive-estimate').textContent = valid
-        ? `预计 ${fmtDateTime(date)} 到期 · 本地时间` : '请输入有效的正整数天数';
+      const valid = Number.isInteger(n) && n > 0 && n <= 3650;
+      days.setCustomValidity(valid ? '' : '请输入 1 至 3650 的整数天数');
+      $('#exclusive-estimate').textContent = valid ? '手动分配时从分配开始计算' : '请输入 1 至 3650 的整数天数';
     };
     days.oninput();
     form.onsubmit = async (e) => {
@@ -213,25 +215,22 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
         if (!id) throw new Error('未收到独享账号编号');
         fields.replaceChildren();
         if (!form.isConnected) return;
+        // The card exists from here on. Any later step returns to its list.
         setModalLocked(false);
+        showList();
         openLogin({ card: { id, email: targetEmail, status: 'pending' }, startMethod: method });
       } catch (error) {
         if (form.isConnected) {
-          if (!error.status || error.status >= 500 || error.status < 400) {
-            fields.replaceChildren();
-            showError(err, '保存结果未确认。请先返回列表核对，若已有记录请点「继续授权」。');
-            $('#exclusive-cancel').disabled = false;
-            $('#exclusive-cancel').textContent = '返回列表';
-            $('#exclusive-cancel').onclick = closeModal;
-            setModalLocked(false);
-            refreshState(false);
-            return;
-          }
-          showError(err, error.message);
+          const unsure = isUncertain(error);
+          showError(err, unsure ? '保存结果待核对。请先在独享列表中查找该邮箱，确认不存在后再重新提交。' : error.message);
           enabled.forEach((el) => { el.disabled = false; });
           $('#exclusive-cancel').disabled = false;
           setModalLocked(false);
           setBusy(submit, false);
+          if (unsure) {
+            submit.textContent = '已核对未保存，重新提交';
+            refreshState(true);
+          }
         }
       }
     };
@@ -239,103 +238,124 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
 
   // A dashboard poll replaces table rows. Keep the pending request keyed by
   // account, and tie the next step to its dialog instead of the old row.
-  async function check(id, assignNext) {
+  async function check(id) {
     if (checks.has(id)) return;
     const controller = new AbortController();
+    const email = snapshot().exclusiveAccounts?.find((item) => item.id === id)?.email || id;
     checks.set(id, controller);
-    let progress;
-    if (assignNext) {
-      openModal('复核并分配', '<div role="status" id="exclusive-checking">正在核验额度和可选用户…</div>',
-        cancel, { accountId: id, onClose: () => controller.abort() });
-      progress = $('#exclusive-checking');
-      $('#exclusive-cancel').onclick = closeModal;
-    }
-    render(snapshot());
+    redraw();
     try {
       const a = await api.checkExclusive(id, { signal: controller.signal });
       if (controller.signal.aborted) return;
-      const previous = snapshot();
       await refreshState(false);
-      if (controller.signal.aborted || (progress && !progress.isConnected)) return;
+      if (controller.signal.aborted) return;
       const latest = snapshot()?.exclusiveAccounts?.find((item) => item.id === id);
-      if (assignNext && latest?.canAssign && previous !== snapshot()) {
-        assign(latest);
-        return;
-      }
-      if (progress) closeModal();
-      const reason = latest?.quotaError || a.quotaError || (assignNext && (latest?.tenantId || a.tenantId)
-        ? '账号已有归属，请查看最新列表' : assignNext ? '当前无法分配，请刷新列表后重试' : '');
-      toast(reason || '已更新额度', reason ? 'error' : 'success');
+      const reason = latest?.quotaError || a.quotaError;
+      toast(`${email}：${reason || '已更新额度'}`, reason ? 'error' : 'success');
     } catch (err) {
       if (controller.signal.aborted) return;
-      if (progress?.isConnected) closeModal();
-      toast(err.message, 'error');
+      toast(`${email}：${err.message}`, 'error');
       if (err.status === 409 || err.status === 404) await refreshState(true);
     } finally {
       if (checks.get(id) === controller) {
         checks.delete(id);
-        if (snapshot() && $('.exclusive-table', workspace)) render(snapshot());
+        if (snapshot()) redraw();
       }
     }
   }
 
   function assign(a) {
-    const users = eligibleUsers(snapshot());
-    const zero = a.quota.some((w) => w.remaining === 0);
+    let users = eligibleUsers(snapshot());
     openModal('分配独享账号', `<form id="exclusive-assign" class="form-stack">
-      <div class="cell-note"><strong>${esc(a.email)}</strong> · ${esc(exclusivePlan(a))}<div class="cell-sub">${esc(fmtDateTime(a.endsAt))} 到期 · 不重新计时</div></div>
-      <div><div class="field__label">剩余额度</div>${exclusiveQuota(a)}</div>
-      ${zero ? '<div class="banner banner--info"><div class="banner__body">当前有额度已耗尽。仍可分配，重置前使用可能受限。</div></div>' : ''}
+      <div class="cell-note"><strong>${esc(a.email)}</strong> · ${esc(exclusivePlan(a))}<div class="cell-sub">从分配时开始计算 ${a.serviceDays} 天</div></div>
+      <div class="banner banner--warn" id="exclusive-queue" role="status" hidden><div class="banner__body"></div></div>
       <div class="field"><label class="field__label" for="exclusive-owner">门户用户</label>
-        <select id="exclusive-owner" class="select" required>
-          <option value="">选择用户</option>${users.map((u) => `<option value="${esc(u.id)}">${esc(u.name)} · ${esc(u.username)}</option>`).join('')}</select>
-        <div class="field__hint">${users.length ? '只显示可登录、非管理员的个人独享用户。' : '先在用户管理新建「个人独享」用户。'}</div></div>
-      ${errorBox}</form>`, `${cancel}<button type="submit" form="exclusive-assign" id="exclusive-confirm" class="btn btn--primary" ${users.length ? '' : 'disabled'}>${zero ? '仍然分配' : '确认分配'}</button>`, { accountId: a.id });
-    $('#exclusive-cancel').onclick = closeModal;
+        <select id="exclusive-owner" class="select" required></select>
+        <div class="field__hint" id="exclusive-users-hint"></div></div>
+      <div class="banner banner--danger"><div class="banner__body" id="exclusive-review"></div></div>
+      <label class="checkbox-row"><input type="checkbox" id="exclusive-agree" required>
+        <span>我已核对账号和用户，了解分配后无法撤回</span></label>
+      ${errorBox}</form>`, `${cancel}<button type="submit" form="exclusive-assign" id="exclusive-confirm" class="btn btn--primary">确认分配</button>`,
+    { accountId: a.id });
     const form = $('#exclusive-assign');
     const btn = $('#exclusive-confirm');
     const owner = $('#exclusive-owner', form);
+    const agree = $('#exclusive-agree', form);
+    const err = $('#exclusive-error', form);
     const cancelBtn = $('#exclusive-cancel');
-    let needsCheck = false;
-    const setSubmitting = (busy) => {
-      setModalLocked(busy);
-      cancelBtn.disabled = busy;
-      owner.disabled = busy || needsCheck;
-      setBusy(btn, busy, '分配中…');
-    };
+    let submitting = false;
+    cancelBtn.onclick = closeModal;
+    // Paid orders wait for the same cards. Say so before one is given away.
+    api.shopAdmin().then(({ overview }) => {
+      const waiting = overview.waiting?.[a.planType] || 0;
+      if (!waiting || !form.isConnected) return;
+      const banner = $('#exclusive-queue', form);
+      banner.firstElementChild.textContent = `当前有 ${waiting} 个 ${exclusivePlan(a)} 订单在排队。手动分配会占用这张卡，排队的用户要继续等待。`;
+      banner.hidden = false;
+    }).catch(() => {});
+    function review() {
+      const user = users.find((u) => u.id === owner.value);
+      $('#exclusive-review', form).textContent = `${a.email} 将归属 ${user ? `${user.name}（${user.username}）` : '所选用户'}，服务 ${a.serviceDays} 天。` +
+        '分配后归属不可撤回，到期也不能转交他人，重新授权不会更改服务期限。';
+    }
+    function fillUsers(selected = '') {
+      owner.replaceChildren(new Option('选择用户', ''), ...users.map((u) => new Option(`${u.name} · ${u.username}`, u.id)));
+      owner.value = users.some((u) => u.id === selected) ? selected : '';
+      $('#exclusive-users-hint', form).textContent = users.length
+        ? '只显示可登录、非管理员的个人独享用户。' : '先在用户管理新建「个人独享」用户。';
+      agree.checked = false;
+      review();
+    }
+    function sync() {
+      setModalLocked(submitting);
+      cancelBtn.disabled = owner.disabled = agree.disabled = submitting;
+      setBusy(btn, submitting, '分配中…');
+      if (!submitting) btn.disabled = !users.length;
+    }
+    fillUsers();
+    sync();
+    owner.onchange = () => { agree.checked = false; err.hidden = true; review(); };
     form.onsubmit = async (e) => {
       e.preventDefault();
-      if (btn.disabled) return;
-      if (needsCheck) {
-        check(a.id, true);
-        return;
-      }
-      setSubmitting(true);
+      if (btn.disabled || submitting) return;
+      submitting = true;
+      err.hidden = true;
+      sync();
+      const chosen = owner.value;
       try {
-        await api.assignExclusive(a.id, owner.value, a.sampleId);
+        await api.assignExclusive(a.id, chosen);
         if (!form.isConnected) return;
-        setSubmitting(false);
+        submitting = false;
+        sync();
         closeModal();
-        toast('账号已分配给该用户', 'success');
+        const user = users.find((u) => u.id === chosen);
+        toast(`${a.email} 已分配给 ${user?.name || '该用户'}`, 'success');
         await refreshState(true);
       } catch (error) {
+        if (!form.isConnected || error.status === 401) return;
+        const { adopted } = await refreshState(true);
         if (!form.isConnected) return;
-        if (error.status === 409 || error.status === 404) {
-          needsCheck = true;
-          await refreshState(false);
-          if (!form.isConnected) return;
-          const latest = snapshot()?.exclusiveAccounts?.find((item) => item.id === a.id);
-          if (!latest || latest.tenantId || ['expired', 'needs_relogin'].includes(latest.status)) {
-            setSubmitting(false);
-            closeModal();
-            toast(error.message, 'error');
-            return;
-          }
-          owner.replaceChildren(new Option('重新核验后选择用户', ''));
+        submitting = false;
+        const latest = adopted && snapshot()?.exclusiveAccounts?.find((item) => item.id === a.id);
+        const recipient = latest?.tenantId && snapshot().tenants.find((t) => t.id === latest.tenantId);
+        if (adopted && !latest?.canAssign) {
+          sync();
+          closeModal();
+          if (latest?.tenantId === chosen) toast(`${a.email} 已分配给 ${recipient?.name || '该用户'}`, 'success');
+          else toast(`${a.email}：${recipient ? `已归属 ${recipient.name}，未作更改` : error.message}`, 'error');
+          return;
         }
-        setSubmitting(false);
-        showError($('#exclusive-error', form), error.message);
-        if (needsCheck) btn.textContent = '重新核验';
+        // The server has just confirmed that nobody owns this card.
+        if (error.code === 'tenant_ineligible' && adopted) {
+          users = eligibleUsers(snapshot()).filter((u) => u.id !== chosen);
+          fillUsers();
+          sync();
+          showError(err, '所选用户当前不符合分配条件，请改选其他用户。');
+          owner.focus();
+          return;
+        }
+        sync();
+        showError(err, !adopted && isUncertain(error) ? '分配结果待核对。请刷新列表，确认账号仍未分配后再重试。' : error.message);
       }
     };
   }
@@ -347,11 +367,8 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
     const a = snapshot().exclusiveAccounts?.find((card) => card.id === id);
     if (!a) return;
     if (action === 'authorize') openLogin({ card: a });
-    if (action === 'check') check(id, false);
-    if (action === 'assign') {
-      if (a.canAssign) assign(a);
-      else check(id, true);
-    }
+    if (action === 'check') check(id);
+    if (action === 'assign' && a.canAssign) assign(a);
   });
   return { add, render, reset };
 }

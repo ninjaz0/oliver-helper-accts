@@ -1,6 +1,6 @@
 import { api } from '../api.js';
 import { esc, fmtExactInt, setBusy } from '../format.js';
-import { apiEquivalent, budgetTime, plans, periods, renderBudget, ruleLabel } from '../budgets.js';
+import { apiEquivalent, budgetTime, currentBudget, plans, periods, renderBudget, ruleLabel } from '../budgets.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const option = (id, label) => `<option value="${esc(id)}">${esc(label)}</option>`;
@@ -26,7 +26,7 @@ function amount(value, label) {
 
 // Strict allow-list, never echo response-only identity or accounting fields.
 export function budgetPayload(values, current) {
-  if (!values.tenantId || !values.targetId) throw new Error('请选择租户和适用范围');
+  if (!values.tenantId || !values.targetId) throw new Error('请选择用户和适用范围');
   const plan = values.mode === 'plan';
   let extra;
   if (current?.source === 'codexradar') {
@@ -51,7 +51,7 @@ export function budgetPayload(values, current) {
 }
 
 export function sourceSummary(sources = []) {
-  if (!sources.length) return '';
+  if (!sources?.length) return '<p class="budget-notice">未提供套餐基准，请刷新核对。</p>';
   const rows = sources.map(s => {
     const q = s.radar;
     const diff = s.localMicroUsd && q?.microUsd ? Math.abs(s.localMicroUsd - q.microUsd) * 100 / q.microUsd : null;
@@ -61,8 +61,9 @@ export function sourceSummary(sources = []) {
     return `<div class="budget-source">
       <div class="budget-line"><strong>${esc(plans[s.plan]?.label || '')}</strong>
         <span class="badge badge--${s.source === 'pending' ? 'warn' : 'brand'}">${source}</span></div>
-      <div class="budget-balance">${s.source === 'codexradar' ? apiEquivalent(q.microUsd) :
+      <div class="budget-balance">${s.source === 'codexradar' && q ? apiEquivalent(q.microUsd) :
         s.source === 'local' ? fmtExactInt(s.capacity) + ' 加权单位' : '—'}</div>
+      <div class="cell-sub">${s.version ? '基准版本 ' + esc(s.version) : '无版本信息'} · ${hasBaseline(sources, s.plan) ? '可用' : '无可用基准'}</div>
       <div class="cell-sub">${why}${diff === null ? '' : ' · 相差 ' + diff.toFixed(2) + '%'}</div>
       <div class="cell-sub">本地折算 ${s.localMicroUsd ? apiEquivalent(s.localMicroUsd) : '—'}</div>
       <div class="cell-sub">公开估算 ${q ? apiEquivalent(q.microUsd) : '—'}</div>
@@ -74,7 +75,25 @@ export function sourceSummary(sources = []) {
     <p class="field__hint">适用于新周期。<a href="https://codexradar.com/#overview-quota" target="_blank" rel="noopener noreferrer">CodexRadar 周额度估算 ↗</a> 按 API 等价美元展示，仅用于计量。已有周期保持原基准。</p>`;
 }
 
-export function calibrationSummary(c, published = false) {
+export function radarFailure(err, sources = []) {
+  const cached = sources.filter(s => s.radar);
+  const message = err.code === 'price_version_conflict' && err.details
+    ? `周额度要求价表 v${err.details.required}，公开价表为 v${err.details.public}。`
+    : err.message;
+  return message + (cached.length ? ' 已保留原读数，请核对版本和时间。' : ' 暂无缓存读数。');
+}
+
+export function reviewBasis(rule) {
+  const reasons = { missing_price: '缺少价格', missing_weight: '缺少权重', missing_baseline: '缺少基准',
+    overflow: '金额超出范围', erased: '历史用量已清除', incomplete_window: '核算窗口不完整', incomplete_usage: '用量记录不完整', unknown: '原因未记录' };
+  const reason = rule.unknownReason || rule.reviewReason;
+  const used = rule.source === 'codexradar' ? apiEquivalent(rule.used) : fmtExactInt(rule.used) + ' 加权单位';
+  const lines = (rule.unmetered || []).map(m => `<li>${esc(m.model || '未知模型')} · ${esc(m.serviceTier || '未知档位')} · ${fmtExactInt(m.tokens)} Token · ${esc(reasons[m.reason] || m.reason)}</li>`);
+  return `<p>版本 ${esc(rule.version)} · ${esc(reasons[reason] || reason || '待核对')} · 已计量 ${used}</p>` +
+    (lines.length ? `<ul aria-label="未计量明细">${lines.join('')}</ul>` : '<p>暂无可核对的逐项明细。</p>');
+}
+
+export function calibrationSummary(c, published = false, contributions = [], accounts = []) {
   if (!c) return '<span class="muted">尚未发布本地测算。已有有效公开读数的档位可直接使用。</span>';
   const valid = c.ready && c.capacity > 0;
   const title = c.capacity > 0 ? `1 份 Plus ≈ ${fmtExactInt(c.capacity)} 加权单位 / 周` : '基准待测';
@@ -88,6 +107,10 @@ export function calibrationSummary(c, published = false) {
   return `<div class="budget-line"><strong>${title}</strong>
     <span class="badge badge--${valid ? 'success' : 'warn'}">${valid ? published ? '已发布' : '可发布' : '样本待验证'}</span></div>
     <div class="cell-sub">${rows.filter(Boolean).join(' · ')}</div>
+    ${contributions.length ? `<ul aria-label="账号样本贡献">${contributions.map(d => {
+      const account = accounts.find(a => a.id === d.accountId);
+      return `<li>${account ? esc(accountLabel(account)) + ' · ' : ''}${esc(d.accountId)} · ${fmtExactInt(d.samples)} 个合格周样本${d.reason ? ' · ' + esc(d.reason) : ''}</li>`;
+    }).join('')}</ul>` : ''}
     ${c.fromAt && c.toAt ? `<div class="cell-sub">采样时间 ${budgetTime(c.fromAt)} 至 ${budgetTime(c.toAt)}（北京时间）</div>` : ''}
     ${c.minCapacity && c.maxCapacity ? `<div class="cell-sub">训练样本每周估计范围 ${fmtExactInt(c.minCapacity)} 至 ${fmtExactInt(c.maxCapacity)} 加权单位</div>` : ''}
     ${c.reason ? `<p>${esc(c.reason)}</p>` : ''}
@@ -100,9 +123,9 @@ export function calibrationSummary(c, published = false) {
 
 const page = `<section class="panel" id="budget-list">
   <div class="panel__head">
-    <div><h2 class="panel__title">A 模式额度规则</h2><p class="panel__sub">同一租户的设备共用余额，换号不重置。时间均为北京时间。</p></div>
+    <div><h2 class="panel__title">A 模式额度规则</h2><p class="panel__sub">同一用户的设备共用余额，换号不重置。时间均为北京时间。</p></div>
     <div class="row-actions">
-      <select class="select select--sm" id="budget-filter" aria-label="按租户筛选"></select>
+      <select class="select select--sm" id="budget-filter" aria-label="按用户筛选"></select>
       <button type="button" class="btn btn--sm" id="budget-log">操作记录</button>
     </div>
   </div>
@@ -123,10 +146,11 @@ const page = `<section class="panel" id="budget-list">
 </section>`;
 
 export function createBudgetAdmin(ui) {
-  const { workspace, openModal, closeModal, setModalLocked, toast, refreshState, openAudit } = ui;
-  let request, result, snap;
+  const { workspace, openModal, setModalLocked, toast, refreshState, openAudit } = ui;
+  let request, result, snap, expiry;
 
   function reset() {
+    clearTimeout(expiry);
     request?.abort();
     request = result = snap = null;
   }
@@ -137,20 +161,40 @@ export function createBudgetAdmin(ui) {
     const tenants = new Map(snap.tenants.map(t => [t.id, tenantLabel(t)]));
     // Exclusive users have no pool budgets; list one only for its old rules.
     const choices = snap.tenants.filter(t => t.userKind !== 'exclusive' || (result.budgets || []).some(b => b.tenantId === t.id));
-    const opts = [option('', '全部租户'), ...choices.map(t => option(t.id, tenantLabel(t)))].join('');
+    const opts = [option('', '全部用户'), ...choices.map(t => option(t.id, tenantLabel(t)))].join('');
     if (filter.innerHTML !== opts) {
       filter.innerHTML = opts;
       filter.value = choices.some(t => t.id === selected) ? selected : '';
     }
     const rows = (result.budgets || []).filter(b => !filter.value || b.tenantId === filter.value);
+    clearTimeout(expiry);
+    const now = ui.clock.now();
+    let next = Infinity;
+    for (const b of rows) {
+      for (const deadline of [b.resetAt, b.checkedAt && b.checkedAt + 60, b.nextCheckAt]) {
+        if (deadline * 1000 > now) next = Math.min(next, deadline * 1000 - now);
+      }
+    }
+    if (Number.isFinite(next)) expiry = setTimeout(() => {
+      if (result && $('#budget-list')) ui.preserveView(draw);
+    }, Math.min(Math.ceil(next), 2147483647));
     $('#budget-startup').innerHTML = (result.failedStarts || []).filter(f => !filter.value || f.tenantId === filter.value)
       .map(f => `<div class="budget-notice">${esc(tenants.get(f.tenantId) || '')} · ${esc(f.name)} · ${budgetTime(f.firstAt)} 首次采集超时
         <button type="button" class="btn btn--sm" data-retry-start="${esc(f.deviceId)}">允许重试</button></div>`).join('');
     $('#budget-disabled').hidden = result.enabled !== false;
+    $('#budget-disabled').textContent = result.available === false
+      ? '用量库打开失败，暂时无法核对或执行额度。请查看服务端日志。' : '用量采集已停用，执行前请先恢复采集。';
     $('#budget-rows').innerHTML = rows.length
-      ? rows.map(b => renderBudget(b, { tenant: tenants.get(b.tenantId), edit: true })).join('')
+      ? rows.map(b => {
+        if (b.resetAt && b.resetAt * 1000 <= now && b.state !== 'off') {
+          return `<div class="budget-notice">${esc(tenants.get(b.tenantId))} · ${esc(b.name)} 本期已结束，请刷新核对新周期。</div>`;
+        }
+        return renderBudget(currentBudget(b, ui.clock), { tenant: tenants.get(b.tenantId), edit: true, clock: ui.clock }) +
+          (b.state === 'enforce' && b.next?.mode === 'plan' && !hasBaseline(result.planSources, b.next.plan)
+            ? '<p class="budget-notice">下期预约当前缺少可用基准，结转时将重新检查。</p>' : '');
+      }).join('')
       : `<div class="empty"><h3 class="empty__title">还没有个人额度规则</h3>
-        <p class="empty__desc">可为一个租户设置整个号池或单个共享账号的上限。</p>
+        <p class="empty__desc">可为一个用户设置整个号池或单个共享账号的上限。</p>
         <button type="button" class="btn btn--sm" data-budget-new>设置额度</button></div>`;
     const baseline = $('#budget-baseline');
     const expanded = $('details', baseline)?.open;
@@ -174,7 +218,7 @@ export function createBudgetAdmin(ui) {
           message: `请确认设备「${failed.name}」已恢复网络和用量采集。下次启用托管时允许重新验证 3 分钟，个人余额保持不变。`,
           async onConfirm() {
             await api.retryBudgetStartup(id, failed.firstAt);
-            toast('已允许重试，请在该设备重新开启托管', 'success');
+            return '已允许重试，请在该设备重新开启托管';
           },
         });
       });
@@ -190,7 +234,8 @@ export function createBudgetAdmin(ui) {
             toast('已刷新 CodexRadar 周额度', 'success');
           }
         } catch (err) {
-          toast(err.message, 'error');
+          if (!button.isConnected) return;
+          toast(radarFailure(err, result?.planSources), 'error');
         } finally {
           setBusy(button, false);
         }
@@ -210,7 +255,7 @@ export function createBudgetAdmin(ui) {
       const data = await api.budgets('', { signal: controller.signal });
       if (controller.signal.aborted) return;
       result = data;
-      draw();
+      ui.preserveView(draw);
     } catch (err) {
       if (controller.signal.aborted || err.status === 401) return;
       result = null;
@@ -226,7 +271,6 @@ export function createBudgetAdmin(ui) {
     request?.abort();
     request = null;
     setModalLocked(false);
-    closeModal();
     toast(message, 'success');
     refreshState();
   }
@@ -246,17 +290,46 @@ export function createBudgetAdmin(ui) {
     }
   }
 
-  function reviewRemaining(rule) {
-    if (!rule || snap.role !== 'platform') return;
-    const tenant = snap.tenants.find(t => t.id === rule.tenantId);
-    const name = tenant ? tenantLabel(tenant) : rule.tenantId;
-    modalSteps(ui, {
+  async function reviewRemaining(initial) {
+    if (!initial || snap.role !== 'platform') return;
+    const tenant = snap.tenants.find(t => t.id === initial.tenantId);
+    const name = tenant ? tenantLabel(tenant) : initial.tenantId;
+    const latest = async () => {
+      const data = await api.budgetReview(initial.tenantId, initial.id);
+      return data.budgets.find(b => b.id === initial.id && b.tenantId === initial.tenantId && b.scope === initial.scope &&
+        b.targetId === initial.targetId && b.state === 'enforce' && b.mode === 'plan' && b.status === 'pending' &&
+        b.resetAt === initial.resetAt && (!b.resetAt || b.resetAt * 1000 > ui.clock.now()));
+    };
+    openModal('核准本周剩余 Token', '<div id="review-loading">读取核准依据…</div>');
+    const loading = $('#review-loading');
+    let rule;
+    try {
+      rule = await latest();
+    } catch (err) {
+      if (loading.isConnected) loading.textContent = err.message;
+      return;
+    }
+    if (!loading.isConnected) return;
+    if (!rule) {
+      loading.textContent = '规则或周期已变化，请刷新后核对。';
+      return;
+    }
+    const form = modalSteps(ui, {
       title: '核准本周剩余 Token', previewLabel: '预览影响', saveLabel: '确认核准',
       body: `<strong>${esc(name)} · ${esc(rule.name)}</strong>
+        <div id="review-basis">${reviewBasis(rule)}</div>
         <p>本周套餐用量无法完整核对。请先复核历史用量，再填写从现在到周一零点允许使用的 Token 总量。原补额不再另计，下周按原计划执行。</p>
         <label class="field">本周剩余 Token<input class="input" name="tokens" inputmode="numeric"></label>
         <label class="field">复核原因<input class="input" name="reason" maxlength="200"></label>`,
+      async conflict() {
+        const updated = await latest();
+        if (!form.isConnected) return '';
+        rule = updated;
+        $('#review-basis', form).innerHTML = rule ? reviewBasis(rule) : '规则已变化，不能继续核准。';
+        return rule ? '已更新核准依据，草稿已保留，请重新预览。' : '请关闭后刷新列表。';
+      },
       read(form) {
+        if (!rule || rule.resetAt && rule.resetAt * 1000 <= ui.clock.now()) throw new Error('核准依据已失效，请刷新。');
         const reason = form.elements.reason.value.trim();
         if (!reason) throw new Error('请填写复核原因');
         const { tenantId, scope, targetId, version } = rule;
@@ -268,9 +341,9 @@ export function createBudgetAdmin(ui) {
         return { html: renderBudget(res.budget, { tenant: name, name: rule.name, preview: true }) +
           `<p>影响 ${fmtExactInt(res.affectedDevices)} 台设备。${esc(res.message)}</p>`, confirmed: true };
       },
-      async commit(input) {
+      async commit(input, _, token) {
         await api.saveBudget(input);
-        saved('已核准本周剩余 Token');
+        if (ui.dialogs.isCurrent(token)) saved('已核准本周剩余 Token');
       },
     });
   }
@@ -296,12 +369,12 @@ export function createBudgetAdmin(ui) {
         return { accountIds };
       },
       async preview(input) {
-        const { calibration, planSources } = await api.calibrateBudget({ ...input, publish: false, version: '' });
-        return { html: sourceSummary(planSources) + calibrationSummary(calibration), confirmed: calibration?.ready && calibration.version };
+        const { calibration, planSources, contributions } = await api.calibrateBudget({ ...input, publish: false, version: '' });
+        return { html: sourceSummary(planSources) + calibrationSummary(calibration, false, contributions, accounts), confirmed: calibration?.ready && calibration.version };
       },
-      async commit(input, version) {
+      async commit(input, version, token) {
         await api.calibrateBudget({ ...input, publish: true, version });
-        saved('已发布 Plus 周额度基准');
+        if (ui.dialogs.isCurrent(token)) saved('已发布 Plus 周额度基准');
       },
     });
   }
@@ -311,7 +384,7 @@ export function createBudgetAdmin(ui) {
 
 // The second action is a separate button. Enter previews, it never saves.
 // Changing any field invalidates both the preview and its exact payload.
-function modalSteps(ui, { title, body, previewLabel, saveLabel, read, preview, commit }) {
+function modalSteps(ui, { title, body, previewLabel, saveLabel, read, preview, commit, conflict }) {
   ui.openModal(title, `<form id="budget-editor" class="form-stack" novalidate>
     <fieldset class="form-stack">${body}</fieldset>
     <div class="form-error" role="alert" hidden></div>
@@ -343,14 +416,15 @@ function modalSteps(ui, { title, body, previewLabel, saveLabel, read, preview, c
         invalidate();
         throw new Error('内容已变更，请重新预览');
       }
+      if (write) {
+        const result = await ui.dialogs.runPending((_, token) => commit(input, prepared.confirmed, token));
+        if (result && !result.ok && !result.uncertain) throw result.error;
+        return;
+      }
       fields.disabled = cancel.disabled = true;
       ui.setModalLocked(true);
       error.hidden = true;
-      setBusy(button, true, write ? '正在保存…' : '正在核对…');
-      if (write) {
-        await commit(input, prepared.confirmed);
-        return;
-      }
+      setBusy(button, true, '正在核对…');
       invalidate();
       const { html, confirmed } = await preview(input);
       if (!form.isConnected) return;
@@ -365,11 +439,19 @@ function modalSteps(ui, { title, body, previewLabel, saveLabel, read, preview, c
     } catch (err) {
       if (!form.isConnected) return;
       invalidate();
-      error.textContent = err.message;
+      let message = err.message;
+      if (err.status === 409 && conflict) {
+        fields.disabled = cancel.disabled = true;
+        ui.setModalLocked(true);
+        try { message += ' ' + await conflict(); }
+        catch { message += ' 无法读取最新版本，请保留草稿，稍后重新预览。'; }
+        if (!form.isConnected) return;
+      }
+      error.textContent = message;
       error.hidden = false;
       error.scrollIntoView({ block: 'nearest' });
     } finally {
-      if (form.isConnected) {
+      if (form.isConnected && !ui.dialogs.pending) {
         ui.setModalLocked(false);
         fields.disabled = cancel.disabled = false;
         setBusy(button, false);
@@ -384,14 +466,18 @@ function modalSteps(ui, { title, body, previewLabel, saveLabel, read, preview, c
   return form;
 }
 
+export function hasBaseline(sources, plan) {
+  return !!sources?.some(s => s.plan === plan && ['local', 'codexradar'].includes(s.source) && s.capacity > 0);
+}
+
 function openEditor(ui, snap, data, initial, saved) {
   const tenants = snap.tenants.filter(t => t.userKind !== 'exclusive' || (initial.id && t.id === initial.tenantId))
     .map(t => option(t.id, tenantLabel(t))).join('');
   const periodOptions = Object.entries(periods).map(([id, label]) => option(id, label)).join('');
   const tiers = Object.entries(plans).map(([id, p]) => option(id, p.label)).join('');
   const body = `
-    <label class="field"><span class="field__label">租户</span>
-      <select name="tenantId" class="select">${option('', '选择租户')}${tenants}</select></label>
+    <label class="field"><span class="field__label">用户</span>
+      <select name="tenantId" class="select">${option('', '选择用户')}${tenants}</select></label>
     <div class="form-grid">
       <label class="field"><span class="field__label">适用范围</span>
         <select class="select" name="scope"><option value="pool">整个号池</option><option value="account">单个共享账号</option></select></label>
@@ -430,7 +516,26 @@ function openEditor(ui, snap, data, initial, saved) {
     title: 'A 模式个人额度', body, previewLabel: '预览影响', saveLabel: '确认保存',
     read() {
       const values = Object.fromEntries(Array.from(form.elements).filter(e => e.name).map(e => [e.name, e.value]));
-      return budgetPayload(values, current);
+      const input = budgetPayload(values, current);
+      if (input.mode === 'plan' && input.state === 'enforce' &&
+          (!current || current.plan !== input.plan || current.state !== 'enforce' || current.status === 'frozen') &&
+          !hasBaseline(data.planSources, input.plan)) {
+        throw new Error('当前档位缺少可用基准，无法执行或预约。请刷新基准后重新打开，或选择观察。');
+      }
+      return input;
+    },
+    async conflict() {
+      const latest = await api.budgets('');
+      if (!form.isConnected) return '';
+      data = latest;
+      current = data.budgets?.find(b => b.tenantId === field('tenantId').value &&
+        b.scope === field('scope').value && b.targetId === field('targetId').value);
+      const note = $('#budget-current');
+      note.hidden = false;
+      note.textContent = current ? '远端版本 ' + current.version + ' · ' + ruleLabel(current) +
+        (current.next ? ' · 下期 ' + ruleLabel(current.next) : '') : '远端无此规则';
+      updateHints();
+      return '本地草稿已保留，请对照新版本后重新预览。';
     },
     async preview(input) {
       const res = await api.saveBudget({ ...input, preview: true });
@@ -440,19 +545,28 @@ function openEditor(ui, snap, data, initial, saved) {
       const html = `<strong>生效预览</strong>
         ${renderBudget(b, { tenant: tenantLabel(tenant()), name: field('targetId').selectedOptions[0].textContent, preview: true })}
         <p>影响 ${fmtExactInt(res.affectedDevices)} 台设备 · ${fmtExactInt(res.standby)} 份备用授权</p>
-        ${active && !impact ? '<p>该租户只在此号池内自动换号，当前账号用尽或被封时优先选择可用的 Plus 账号。</p>' : ''}
+        ${active && !impact ? '<p>该用户只在此号池内自动换号，当前账号用尽或被封时优先选择可用的 Plus 账号。</p>' : ''}
         ${res.message || impact ? `<p class="${impact ? 'form-error' : ''}">${esc(res.message || '保存后将停止该范围内的 A 模式授权。')}</p>` : ''}`;
       return { html, confirmed: { version: b.calibrationVersion } };
     },
-    async commit(input, confirmed) {
+    async commit(input, confirmed, token) {
       const res = await api.saveBudget({ ...input, preview: false, expectedCalibration: confirmed.version });
-      saved(`已保存个人额度规则。${res.message || ''}`);
+      if (ui.dialogs.isCurrent(token)) saved(`已保存个人额度规则。${res.message || ''}`);
     },
   });
   const field = name => form.elements.namedItem(name);
   const tenant = () => snap.tenants.find(t => t.id === field('tenantId').value);
 
   function updateHints() {
+    if (tenant()?.userKind !== 'exclusive') {
+      const fixed = current?.period === 'once' && current.status !== 'frozen' &&
+        field('state').value !== 'off' && (current.state === 'enforce' || field('state').value !== 'enforce');
+      if (fixed) {
+        field('period').value = 'once';
+        field('mode').value = 'tokens';
+      }
+      field('period').disabled = field('mode').disabled = fixed;
+    }
     const plan = field('mode').value === 'plan';
     $('[data-fields="plan"]', form).hidden = !plan;
     $('[data-fields="tokens"]', form).hidden = plan;
@@ -504,12 +618,10 @@ function openEditor(ui, snap, data, initial, saved) {
     field('mode').value = policy?.mode || 'tokens';
     field('tokens').value = policy?.mode === 'tokens' ? policy.tokens : '';
     field('period').value = policy?.period || 'week';
-    const fixedPack = current?.period === 'once' && current.state === 'enforce' && current.status !== 'frozen';
     for (const name of ['mode', 'tokens', 'period', 'plan', 'percent', 'extra', 'state', 'reason']) field(name).disabled = false;
     for (const value of ['observe', 'enforce']) field('state').querySelector(`[value="${value}"]`).disabled = false;
     $('#budget-preview').hidden = false;
     $('#budget-cancel').textContent = '取消';
-    field('period').disabled = field('mode').disabled = fixedPack;
     field('percent').value = policy?.mode === 'plan' ? policy.basisPoints / 100 : 100;
     field('plan').value = policy?.plan || 'plus';
     field('state').value = current?.state || 'observe';

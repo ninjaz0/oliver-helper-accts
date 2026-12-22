@@ -160,11 +160,23 @@ func (s *Server) handleAgentLogin(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body, 32768) {
 		return
 	}
+	src := s.loginSource(r)
+	if !s.admitLogin(w, body.Username, src, false, true) {
+		return
+	}
 	dev, tenantName, token, err := s.store.LoginDevice(body.Username, body.Password, body.Name, body.OS, body.Arch, body.Hostname, body.AppInfo)
 	if err != nil {
+		if errors.Is(err, store.ErrForbidden) {
+			_ = s.store.RecordAuth(body.Username, "desktop", false, src, body.Name)
+		}
 		writeStoreErr(w, err)
 		return
 	}
+	if err := s.store.LoginSucceeded(body.Username, src); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	_ = s.store.RecordAuth(body.Username, "desktop", true, src, dev.Name)
 	// V2 pool users choose later. Exclusive devices receive only the server-selected share.
 	if r.Header.Get("X-Accts-Protocol") == "2" {
 		if err := s.store.UseProtocolV2(dev.ID); err != nil {
@@ -237,7 +249,16 @@ func (s *Server) handleAgentCertRenew(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordCertValidity(dev.ID, cert)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "fingerprint": newFP})
+}
+
+// Registration/renewal has already committed. A concurrent pin change
+// must not be overwritten or turn success into a retry of a consumed code.
+func (s *Server) recordCertValidity(id string, cert *x509.Certificate) {
+	if err := s.store.RecordDeviceCertValidity(id, certFingerprint(cert), cert.NotBefore.Unix(), cert.NotAfter.Unix()); err != nil {
+		s.errors.Record(context.Background(), "error", "agent", "设备证书有效期未写入", map[string]string{"deviceId": id})
+	}
 }
 
 func (s *Server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
@@ -261,6 +282,7 @@ func (s *Server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordCertValidity(dev.ID, r.TLS.PeerCertificates[0])
 	if r.Header.Get("X-Accts-Protocol") == "2" {
 		if err := s.store.UseProtocolV2(dev.ID); err != nil {
 			writeStoreErr(w, err)
@@ -832,7 +854,12 @@ func (s *Server) handleAgentMessage(ctx context.Context, dev store.Device, msg h
 			return reply
 		}
 	case "wipe_ack":
-		log.Printf("agent %s wiped grant (restoredBackup=%t)", dev.ID, msg.RestoredBackup)
+		if msg.Wiped {
+			log.Printf("agent %s wiped grant (restoredBackup=%t)", dev.ID, msg.RestoredBackup)
+		} else {
+			log.Printf("warning: agent %s did not confirm wipe (restoredBackup=%t)", dev.ID, msg.RestoredBackup)
+			s.errors.Record(context.Background(), "warn", "agent", "设备未确认清理成功", map[string]string{"deviceId": dev.ID})
+		}
 	}
 	return nil
 }
