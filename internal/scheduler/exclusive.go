@@ -140,6 +140,9 @@ func (c *Coordinator) checkExclusiveLocked(ctx context.Context, id string, mayRe
 			}
 			res.Bundle.IDToken = cmp.Or(res.Bundle.IDToken, b.IDToken)
 			if err = c.saveExclusiveAuth(a, res, true, "scheduler"); err != nil {
+				if errors.Is(err, store.ErrAccountDeleted) {
+					c.revokeDeletedRotation(a.ID, a.Generation, a.AccountID, a.UserID, "", res)
+				}
 				if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrInvalid) {
 					return fail("续签身份无法确认，请重新授权", true)
 				}
@@ -199,7 +202,7 @@ func (c *Coordinator) runExclusivePass(ctx context.Context) {
 		if !c.canAttempt(id) {
 			continue
 		}
-		if _, err = c.CheckExclusive(ctx, id); err != nil && ctx.Err() == nil && !errors.Is(err, store.ErrConflict) {
+		if _, err = c.CheckExclusive(ctx, id); err != nil && ctx.Err() == nil && !errors.Is(err, store.ErrConflict) && !errors.Is(err, store.ErrAccountDeleted) {
 			c.recordFailure(id)
 			c.reportError(id, "独享账号维护失败")
 		}

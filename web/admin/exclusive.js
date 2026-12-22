@@ -46,7 +46,7 @@ function accountRow(a, users, devices, checking, now) {
     actions = action('check', '核验额度');
     if (!a.tenantId && ['ready', 'recheck'].includes(a.status)) actions += action('assign', a.canAssign ? '分配' : '复核并分配', 'btn--primary');
   }
-  if (a.status === 'pending' || a.canDiscard) actions += action('discard', '删除录入', 'btn--ghost-danger');
+  actions += `<button type="button" class="btn btn--sm btn--ghost-danger" data-acc-del="${esc(a.id)}">删除</button>`;
   const user = users.get(a.tenantId);
   const using = exclusiveDevices(a, devices).length;
   return `<tr>
@@ -78,7 +78,7 @@ const cancel = '<button type="button" class="btn" id="exclusive-cancel">取消</
 const errorBox = '<div class="form-error" role="alert" id="exclusive-error" hidden></div>';
 
 export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModal, toast, refreshState,
-  openConfirmDialog, pollDeviceFlow, cancelDeviceFlow, setModalLocked }) {
+  pollDeviceFlow, cancelDeviceFlow, setModalLocked }) {
   const checks = new Map();
   function render(snap) {
     const slot = $('#exclusive-slot', workspace);
@@ -228,7 +228,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
 
   async function authorize(id, targetEmail, popup = prepareWindow()) {
     openModal('确认账号授权', `<div class="form-stack"><div id="exclusive-flow" class="form-stack">正在获取设备码…</div>${errorBox}</div>`,
-      '<button type="button" class="btn" id="exclusive-cancel">取消授权</button>', { onClose: () => refreshState(true) });
+      '<button type="button" class="btn" id="exclusive-cancel">取消授权</button>', { accountId: id, onClose: () => refreshState(true) });
     const box = $('#exclusive-flow');
     const err = $('#exclusive-error');
     $('#exclusive-cancel').onclick = closeModal;
@@ -276,7 +276,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
     let progress;
     if (assignNext) {
       openModal('复核并分配', '<div role="status" id="exclusive-checking">正在核验额度和可选用户…</div>',
-        cancel, { onClose: () => controller.abort() });
+        cancel, { accountId: id, onClose: () => controller.abort() });
       progress = $('#exclusive-checking');
       $('#exclusive-cancel').onclick = closeModal;
     }
@@ -320,7 +320,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
         <select id="exclusive-owner" class="select" required>
           <option value="">选择用户</option>${users.map((u) => `<option value="${esc(u.id)}">${esc(u.name)} · ${esc(u.username)}</option>`).join('')}</select>
         <div class="field__hint">${users.length ? '只显示可登录、非管理员的个人独享用户。' : '先在用户管理新建「个人独享」用户。'}</div></div>
-      ${errorBox}</form>`, `${cancel}<button type="submit" form="exclusive-assign" id="exclusive-confirm" class="btn btn--primary" ${users.length ? '' : 'disabled'}>${zero ? '仍然分配' : '确认分配'}</button>`);
+      ${errorBox}</form>`, `${cancel}<button type="submit" form="exclusive-assign" id="exclusive-confirm" class="btn btn--primary" ${users.length ? '' : 'disabled'}>${zero ? '仍然分配' : '确认分配'}</button>`, { accountId: a.id });
     $('#exclusive-cancel').onclick = closeModal;
     const form = $('#exclusive-assign');
     const btn = $('#exclusive-confirm');
@@ -382,10 +382,6 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       if (a.canAssign) assign(a);
       else check(id, true);
     }
-    if (action === 'discard') openConfirmDialog({
-      title: '删除未授权的录入记录', message: `将删除 ${a.email} 的录入资料。已授权的账号无法通过此操作移除。`,
-      confirmLabel: '删除录入', lockPending: true, onConfirm: async () => { await api.discardExclusive(id); },
-    });
   });
   return { add, render, reset };
 }

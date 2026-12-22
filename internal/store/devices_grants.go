@@ -656,10 +656,10 @@ func (s *Store) CreateShareGrantTerm(accountID, deviceID, scopeTenantID string, 
 
 	var mode, dispatchMode, owner, accLabel, health string
 	var gen int64
-	err = tx.QueryRow(`SELECT mode, dispatch_mode, refresh_owner, label, generation, health_status FROM accounts WHERE exclusive_id IS NULL AND id=?`, accountID).
+	err = tx.QueryRow(`SELECT mode, dispatch_mode, refresh_owner, label, generation, health_status FROM accounts WHERE deleted_at=0 AND exclusive_id IS NULL AND id=?`, accountID).
 		Scan(&mode, &dispatchMode, &owner, &accLabel, &gen, &health)
 	if errors.Is(err, sql.ErrNoRows) {
-		return Grant{}, Account{}, ErrNotFound
+		return Grant{}, Account{}, deletedOrMissing(tx, accountID)
 	}
 	if err != nil {
 		return Grant{}, Account{}, err
@@ -769,9 +769,9 @@ func (s *Store) CreateLeaseGrantTerm(accountID, deviceID, scopeTenantID string, 
 	}
 
 	var accLabel, currentFP, dispatchMode, health string
-	err = tx.QueryRow(`SELECT label, rt_fingerprint, dispatch_mode, health_status FROM accounts WHERE exclusive_id IS NULL AND id=?`, accountID).Scan(&accLabel, &currentFP, &dispatchMode, &health)
+	err = tx.QueryRow(`SELECT label, rt_fingerprint, dispatch_mode, health_status FROM accounts WHERE deleted_at=0 AND exclusive_id IS NULL AND id=?`, accountID).Scan(&accLabel, &currentFP, &dispatchMode, &health)
 	if errors.Is(err, sql.ErrNoRows) {
-		return Grant{}, Account{}, ErrNotFound
+		return Grant{}, Account{}, deletedOrMissing(tx, accountID)
 	}
 	if err != nil {
 		return Grant{}, Account{}, err
@@ -948,6 +948,19 @@ func (s *Store) ListActiveShareGrantsForAccount(accountID string) ([]Grant, erro
 // ReleaseGrant releases a Mode A grant immediately or initiates/forces Mode B lease return.
 // Returns final status ("revoked" | "returning" | "lease_lost"), grant info, and deviceID to notify.
 func (s *Store) ReleaseGrant(grantID, scopeTenantID string, force bool, actor string) (status string, g Grant, err error) {
+	return s.releaseGrant(grantID, scopeTenantID, force, actor, "")
+}
+
+// ReleaseForTarget refuses a stale reconciliation, e.g. when the intended
+// target was deleted while a check was in progress.
+func (s *Store) ReleaseForTarget(grantID, tenantID, target, actor string) (string, Grant, error) {
+	if target == "" || tenantID == "" {
+		return "", Grant{}, ErrInvalid
+	}
+	return s.releaseGrant(grantID, tenantID, false, actor, target)
+}
+
+func (s *Store) releaseGrant(grantID, scopeTenantID string, force bool, actor, target string) (status string, g Grant, err error) {
 	now := s.now().Unix()
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -967,6 +980,15 @@ func (s *Store) ReleaseGrant(grantID, scopeTenantID string, force bool, actor st
 	}
 	if scopeTenantID != "" && scopeTenantID != g.TenantID {
 		return "", g, ErrForbidden
+	}
+	if target != "" {
+		t, err := scanTenantAccess(tx.QueryRow(`SELECT `+tenantAccessCols+` FROM tenants WHERE id=?`, g.TenantID))
+		if err != nil {
+			return "", g, err
+		}
+		if t.TargetAccountID() != target {
+			return "", g, ErrCurrentChanged
+		}
 	}
 	if IsExclusiveID(g.AccountID) && actor != DeviceOwner(g.DeviceID) {
 		return "", g, fmt.Errorf("%w: 请通过独享账号管理调整授权", ErrConflict)
@@ -1141,10 +1163,10 @@ func (s *Store) RotateShareGrant(grantID, targetAccountID, scopeTenantID, actor 
 
 	var tMode, tDispatch, tOwner, tLabel, tHealth string
 	var tGen, tATExp int64
-	err = tx.QueryRow(`SELECT mode, dispatch_mode, refresh_owner, label, generation, at_expires_at, health_status FROM accounts WHERE exclusive_id IS NULL AND id=?`, target).
+	err = tx.QueryRow(`SELECT mode, dispatch_mode, refresh_owner, label, generation, at_expires_at, health_status FROM accounts WHERE deleted_at=0 AND exclusive_id IS NULL AND id=?`, target).
 		Scan(&tMode, &tDispatch, &tOwner, &tLabel, &tGen, &tATExp, &tHealth)
 	if errors.Is(err, sql.ErrNoRows) {
-		return newGrant, newAcc, ErrNotFound
+		return newGrant, newAcc, deletedOrMissing(tx, target)
 	}
 	if err != nil {
 		return newGrant, newAcc, err

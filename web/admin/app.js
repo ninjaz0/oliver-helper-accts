@@ -1,5 +1,6 @@
 import { api, createStatePoller, setUnauthorizedHandler, watchSessionChanges } from '../api.js';
 import { createBudgetAdmin } from './budgets.js';
+import { createDeletionAdmin } from './account-deletion.js';
 import { initialUserKind, tenantFields, tenantModePayload, userModeLabel } from './tenants.js';
 import { createEgressAdmin } from './egress.js';
 import { createExclusiveAdmin } from './exclusive.js';
@@ -48,6 +49,7 @@ const state = {
   snap: null,
   tab: 'overview',
   accountScope: 'all',
+  deletionAttentionOnly: false,
   accountFilter: 'all',
   accountSearch: '',
   auditSubTab: 'token',
@@ -106,8 +108,9 @@ function setModalLocked(locked) {
   $('#modal-close').hidden = locked;
 }
 
-function openModal(title, bodyHTML, footHTML = '', { locked = false, onClose } = {}) {
+function openModal(title, bodyHTML, footHTML = '', { locked = false, onClose, accountId = '' } = {}) {
   stopDeviceFlowPoll();
+  modal.dataset.accountId = accountId;
   modalOnClose = onClose;
   setModalLocked(locked);
   modal.classList.remove('error-detail');
@@ -123,6 +126,7 @@ function closeModal() {
   if (modalLocked) return;
   const onClose = modalOnClose;
   modalOnClose = null;
+  delete modal.dataset.accountId;
   stopDeviceFlowPoll();
   if (modal.open) modal.close();
   modalTitle.textContent = '';
@@ -173,7 +177,7 @@ function leaveForPortal() {
 }
 
 const poller = createStatePoller({
-  canPoll: () => !document.hidden && !modal.open,
+  canPoll: () => !document.hidden && (!modal.open || (!modalLocked && Boolean(modal.dataset.accountId))),
   onSnapshot(snap) {
     if (snap.role !== 'platform') {
       leaveForPortal();
@@ -183,15 +187,24 @@ const poller = createStatePoller({
       // Another tab changed the shared session. Discard stale forms and filters.
       resetWorkspace();
     }
+    const target = modal.dataset.accountId;
+    if (modal.open && !modalLocked && target &&
+        !snap.accounts.some(a => a.id === target) && !snap.exclusiveAccounts?.some(a => a.id === target)) {
+      closeModal();
+      toast('账号已移除，已关闭相关窗口。');
+    }
     state.snap = snap;
     renderAll();
   },
   onError: (err) => toast(err.message || '刷新失败', 'error'),
 });
 const refreshState = poller.refresh;
+const deletions = createDeletionAdmin({
+  snapshot: () => state.snap, openModal, closeModal, setModalLocked, toast, refreshState,
+});
 const exclusive = createExclusiveAdmin({
   workspace: $('#workspace'), snapshot: () => state.snap, openModal, closeModal, setModalLocked,
-  toast, refreshState, openConfirmDialog, pollDeviceFlow, cancelDeviceFlow,
+  toast, refreshState, pollDeviceFlow, cancelDeviceFlow,
 });
 const egress = createEgressAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, rerender: renderAll, refreshState });
 const budgets = createBudgetAdmin({
@@ -206,6 +219,8 @@ const budgets = createBudgetAdmin({
 
 function resetWorkspace() {
   exclusive.reset();
+  $('#deletion-alert').hidden = true;
+  $('#deletion-alert-text').textContent = '';
   budgets.reset();
   egress.reset();
   setModalLocked(false);
@@ -219,6 +234,7 @@ function resetWorkspace() {
   state.tab = 'overview';
   state.accountFilter = 'all';
   state.accountScope = 'all';
+  state.deletionAttentionOnly = false;
   state.accountSearch = '';
   state.auditSubTab = 'token';
   state.auditSearch = '';
@@ -259,7 +275,7 @@ async function triggerAutoQuotaRefresh(force = false) {
         el.textContent = '';
         el.hidden = true;
       }
-      if (state.tab === 'accounts' && state.snap) renderAccountTable(state.snap);
+      if (state.tab === 'accounts' && state.snap && $('#acc-table-slot')) renderAccountTable(state.snap);
     }
   }
 }
@@ -508,6 +524,10 @@ function renderAll() {
   }
 
   if (isPlatform) refreshErrorSummary();
+  const attention = isPlatform && snap.summary.deletionAttention;
+  $('#deletion-alert').hidden = !attention;
+  $('#deletion-alert-text').textContent = attention
+    ? `${attention} 个已删除账号的登录撤销尚未成功，请在 ChatGPT 设置中检查会话并退出所有设备。` : '';
   // Nav badges
   for (const btn of document.querySelectorAll('#sidebar-nav .nav__item')) {
     btn.classList.toggle('is-active', btn.dataset.tab === ({ exclusive: 'accounts', egress: 'devices' }[state.tab] || state.tab));
@@ -718,18 +738,23 @@ function renderAccountManagement(snap) {
         <button type="button" class="segmented__item" data-tab="accounts" data-scope="all">全部账号</button>
         <button type="button" class="segmented__item" data-tab="exclusive" data-scope="exclusive">独享账号</button>
         <button type="button" class="segmented__item" data-tab="accounts" data-scope="pool">号池账号</button>
+        <button type="button" class="segmented__item" data-tab="accounts" data-scope="deleted">已删除</button>
       </div>
       <div id="exclusive-slot"></div>
-      <div id="pool-accounts-slot"></div>`;
+      <div id="pool-accounts-slot"></div>
+      <div id="deleted-accounts-slot" hidden></div>`;
   }
   for (const btn of document.querySelectorAll('#account-segments [data-scope]')) {
     btn.classList.toggle('is-active', btn.dataset.scope === scope);
     btn.setAttribute('aria-pressed', String(btn.dataset.scope === scope));
   }
-  $('#exclusive-slot').hidden = scope === 'pool';
-  $('#pool-accounts-slot').hidden = scope === 'exclusive';
-  if (scope !== 'pool') exclusive.render(snap);
-  if (scope !== 'exclusive') renderAccounts(snap);
+  $('#exclusive-slot').hidden = !['all', 'exclusive'].includes(scope);
+  $('#pool-accounts-slot').hidden = !['all', 'pool'].includes(scope);
+  const history = $('#deleted-accounts-slot');
+  history.hidden = scope !== 'deleted';
+  if (!history.hidden) deletions.history(history, state.deletionAttentionOnly);
+  if (!$('#exclusive-slot').hidden) exclusive.render(snap);
+  if (!$('#pool-accounts-slot').hidden) renderAccounts(snap);
 }
 
 function renderAccounts(snap) {
@@ -847,9 +872,7 @@ function renderAccountTable(snap) {
                   ${a.mode === 'leased'
                     ? `<button type="button" class="btn btn--ghost-danger btn--sm" data-acc-lost="${esc(a.id)}">标失联</button>`
                     : ''}
-                  ${a.activeGrants === 0
-                    ? `<button type="button" class="btn btn--ghost-danger btn--sm" data-acc-del="${esc(a.id)}">删除</button>`
-                    : ''}
+                  <button type="button" class="btn btn--ghost-danger btn--sm" data-acc-del="${esc(a.id)}">删除</button>
                 </div>
               </td>
             </tr>`;
@@ -1585,7 +1608,7 @@ function renderTenants(snap) {
                   <td>
                     <div class="cell-main">${esc(userModeLabel(t, counts.get(t.id)))}${!personal && t.accessMode === 'pool_managed' && t.currentAccountLabel ? ` <span class="cell-sub">· 当前 ${esc(t.currentAccountLabel)}</span>` : ''}</div>
                     ${personal ? '' : t.accessMode === 'single'
-                      ? `<div class="cell-sub">${esc(t.singleAccountLabel || '—')}</div>`
+                      ? `<div class="cell-sub">${esc(t.singleAccountLabel || '未指定账号')}</div>`
                       : (bindings.length
                         ? `<ul class="pool-binding-list">${bindings.map((b) => {
                           const expired = b.expired || fmtPoolExpiry(b.expiresAt).expired;
@@ -2008,7 +2031,8 @@ function openOnboardingModal(reauthAccount = null) {
         <div id="ob-err" class="form-error" role="alert" hidden></div>
       </div>
     `,
-    `<button type="button" class="btn" id="ob-close">关闭</button>`
+    `<button type="button" class="btn" id="ob-close">关闭</button>`,
+    { accountId: reauthAccount?.id }
   );
 
   $('#ob-close').addEventListener('click', closeModal);
@@ -2259,7 +2283,8 @@ function openEditAccountModal(acc) {
       </form>
     `,
     `<button type="button" class="btn" id="ea-cancel">取消</button>
-     <button type="submit" form="edit-acc-form" class="btn btn--primary" id="ea-save">保存</button>`
+     <button type="submit" form="edit-acc-form" class="btn btn--primary" id="ea-save">保存</button>`,
+    { accountId: acc.id }
   );
   $('#ea-cancel').addEventListener('click', closeModal);
   if (!modeLocked) {
@@ -2396,7 +2421,7 @@ function openTenantModal(existing = null) {
         <div class="field" data-fields="single">
           <label class="field__label" for="tf-single">账号</label>
           <select id="tf-single" class="select">
-            <option value="">选择账号</option>
+            <option value="">${existing?.accessMode === 'single' && !existing.singleAccountId ? '未指定账号' : '选择账号'}</option>
             ${accounts.map((a) => `<option value="${esc(a.id)}" ${existing?.singleAccountId === a.id ? 'selected' : ''}>${esc(a.label)} · ${esc(a.dispatchMode ? dispatchModeMeta(a.dispatchMode).label : (fmtPlan(a.planType) || a.mode))}</option>`).join('')}
           </select>
         </div>
@@ -2508,7 +2533,8 @@ function openTenantModal(existing = null) {
       }),
       isAdmin: $('#tf-admin').checked,
     };
-    if (payload.accessMode === 'single' && !payload.singleAccountId) {
+    const unassigned = existing?.accessMode === 'single' && !existing.singleAccountId;
+    if (payload.accessMode === 'single' && !payload.singleAccountId && !unassigned) {
       errEl.textContent = '请选择账号';
       errEl.hidden = false;
       return;
@@ -2824,6 +2850,17 @@ function openConfirmDialog({ title, message, confirmLabel, danger = true, withRe
 
 // --- Delegated Workspace Event Listeners ---
 
+$('#deletion-review').addEventListener('click', () => {
+  if (state.snap?.role !== 'platform') return;
+  state.tab = 'accounts';
+  state.accountScope = 'deleted';
+  state.deletionAttentionOnly = true;
+  const slot = $('#deleted-accounts-slot');
+  if (slot) slot.dataset.offset = '0';
+  renderAll();
+  $('#account-segments [data-scope="deleted"]').focus();
+});
+
 // Polls use the last committed query. Never replace a live search input.
 function applySearch(input) {
   if (input.id === 'acc-search' && input.value !== state.accountSearch) {
@@ -2857,13 +2894,23 @@ $('#workspace').addEventListener('click', async (e) => {
   const snap = state.snap;
   if (!snap) return;
 
+  const page = e.target.closest('[data-deletion-offset], [data-deletion-filter]');
+  if (page) {
+    if (page.dataset.deletionFilter) state.deletionAttentionOnly = page.dataset.deletionFilter === 'attention';
+    await deletions.history($('#deleted-accounts-slot'), state.deletionAttentionOnly, Number(page.dataset.deletionOffset || 0));
+    return;
+  }
   const segment = e.target.closest('#account-segments [data-scope]');
   if (segment) {
     const prevTab = state.tab;
     state.tab = segment.dataset.tab;
-    state.accountScope = segment.dataset.scope === 'pool' ? 'pool' : 'all';
+    state.accountScope = segment.dataset.scope;
+    if (state.accountScope === 'deleted') {
+      state.deletionAttentionOnly = false;
+      $('#deleted-accounts-slot').dataset.offset = '0';
+    }
     renderAll();
-    if (state.tab === 'accounts' && prevTab !== 'accounts') triggerAutoQuotaRefresh(false);
+    if (state.tab === 'accounts' && prevTab !== 'accounts' && state.accountScope !== 'deleted') triggerAutoQuotaRefresh(false);
     return;
   }
 
@@ -3055,17 +3102,7 @@ $('#workspace').addEventListener('click', async (e) => {
 
   const delAccBtn = e.target.closest('[data-acc-del]');
   if (delAccBtn) {
-    const acc = snap.accounts.find((a) => a.id === delAccBtn.dataset.accDel);
-    if (!acc) return;
-    openConfirmDialog({
-      title: `删除 · ${acc.label}`,
-      message: '永久删除该账号及相关记录，不可撤销。',
-      confirmLabel: '删除',
-      onConfirm: async () => {
-        await api.deleteAccount(acc.id);
-        toast('已删除', 'success');
-      },
-    });
+    if (snap.role === 'platform') await deletions.open(delAccBtn.dataset.accDel);
     return;
   }
 

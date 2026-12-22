@@ -174,6 +174,12 @@ func (c *Coordinator) dispatchLocked(ctx context.Context, tenantID, deviceID str
 		return false, err
 	}
 
+	if !interactive && session.GrantID != "" {
+		closed, err := c.store.SessionNeedsCleanup(deviceID, session.GrantID)
+		if err != nil || closed {
+			return false, err
+		}
+	}
 	t, err := c.store.GetTenantAccess(tenantID)
 	if err != nil {
 		return false, err
@@ -242,7 +248,7 @@ func (c *Coordinator) dispatchLocked(ctx context.Context, tenantID, deviceID str
 		if g.Kind == store.GrantLease {
 			waitingReturn = true
 			if g.Status == store.GrantStatusActive {
-				status, rg, err := c.store.ReleaseGrant(g.GrantID, "", false, autoActor)
+				status, rg, err := c.store.ReleaseForTarget(g.GrantID, tenantID, target, autoActor)
 				if err == nil {
 					c.notifyReleased(status, rg, "")
 				}
@@ -264,7 +270,7 @@ func (c *Coordinator) dispatchLocked(ctx context.Context, tenantID, deviceID str
 				continue
 			}
 		}
-		status, rg, err := c.store.ReleaseGrant(g.GrantID, "", false, autoActor)
+		status, rg, err := c.store.ReleaseForTarget(g.GrantID, tenantID, target, autoActor)
 		if err == nil {
 			c.notifyReleased(status, rg, "账号已切换")
 			pushed = true
@@ -301,7 +307,7 @@ func (c *Coordinator) dispatchLocked(ctx context.Context, tenantID, deviceID str
 		term = store.GrantTerm{FollowPoolExpiry: true}
 	}
 	term.DispatchAllowed = func(current store.DispatchState) bool {
-		return allowed(current) && current.Excluded != target
+		return allowed(current) && current.Excluded != target && (interactive || session.GrantID == "" || current.Seq == d.Seq)
 	}
 	switch acc.DispatchMode {
 	case store.GrantShare:
@@ -488,6 +494,8 @@ func (c *Coordinator) RequestSwap(ctx context.Context, tenantID, deviceID, sourc
 		}
 		req.ReviewedBy = ""
 		switch {
+		case errors.Is(err, store.ErrCurrentChanged):
+			return SwapOutcome{}, err
 		case errors.Is(err, store.ErrSwapDailyLimit):
 			req.ProbeDetail += "；已达每日自动换号上限"
 		case errors.Is(err, store.ErrConflict):
@@ -636,6 +644,8 @@ func (c *Coordinator) silentSwapTenant(ctx context.Context, tenantID, old string
 	} else {
 		req.ReviewedBy = ""
 		switch {
+		case errors.Is(err, store.ErrCurrentChanged):
+			return
 		case errors.Is(err, store.ErrSwapDailyLimit):
 			req.ProbeDetail += "；已达每日自动换号上限"
 		case errors.Is(err, store.ErrConflict):

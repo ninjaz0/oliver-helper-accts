@@ -94,6 +94,28 @@ func (m *flowManager) CancelAll() {
 	}
 }
 
+func (m *flowManager) cancelAccount(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, f := range m.devices {
+		if f.ReauthAccountID != id && (f.exclusive == nil || f.exclusive.id != id) {
+			continue
+		}
+		if f.Status == "pending" || f.Status == "completing" {
+			f.Status = "failed"
+			f.Error = "账号已删除，请刷新列表"
+			if f.cancel != nil {
+				f.cancel()
+			}
+		}
+	}
+	for k, f := range m.pkces {
+		if f.ReauthAccountID == id {
+			delete(m.pkces, k)
+		}
+	}
+}
+
 // cancelDeviceFlow atomically cancels a device flow only if it is still pending.
 // Returns true if the flow was cancelled (or already cancelled), false if already completing/completed.
 func (m *flowManager) cancelDeviceFlow(flowID string) bool {
@@ -212,6 +234,13 @@ func (s *Server) startDeviceFlow(ctx context.Context, label, proxyURL, dispatchM
 				old.Status = "cancelled"
 				old.cancel()
 			}
+		}
+	}
+	if reauthAccountID != "" {
+		if _, err := s.store.GetAccount(reauthAccountID); err != nil {
+			s.flows.mu.Unlock()
+			cancel()
+			return nil, err
 		}
 	}
 	s.flows.devices[f.ID] = f
@@ -381,6 +410,12 @@ func (s *Server) startPKCEFlow(label, proxyURL, dispatchMode string, maxShared i
 	if s.flows.closed {
 		s.flows.mu.Unlock()
 		return nil, nil, context.Canceled
+	}
+	if reauthAccountID != "" {
+		if _, err := s.store.GetAccount(reauthAccountID); err != nil {
+			s.flows.mu.Unlock()
+			return nil, nil, err
+		}
 	}
 	s.flows.pkces[pf.ID] = pf
 	s.flows.mu.Unlock()

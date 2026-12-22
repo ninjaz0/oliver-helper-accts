@@ -273,10 +273,13 @@ func TestReadOnlyAndRenewDoNotExtendLease(t *testing.T) {
 	}
 	offset.Store(101)
 	rec := f.call(t, "/agent/v1/lease/return/receipt?grantId="+g.ID, nil, 200)
-	if rec["status"] != "lease_lost" || rec["closedAt"] == "" {
+	if rec["status"] != "returning" || rec["closedAt"] == "" {
 		t.Fatal(rec)
 	}
-	f.call(t, "/agent/v1/lease/return/confirm", hub.AgentMessage{GrantID: g.ID, AccountID: a.ID, Generation: a.Generation, Wiped: true}, 409)
+	f.call(t, "/agent/v1/lease/return/confirm", hub.AgentMessage{GrantID: g.ID, AccountID: a.ID, Generation: a.Generation, Wiped: true}, 200)
+	if got, err := f.store.GetAccount(a.ID); err != nil || got.Mode != store.ModeLeaseLost || got.RefreshOwner != store.RefreshOwnerNone {
+		t.Fatalf("cleanup must leave the account lost: %s %v", got.Mode, err)
+	}
 }
 
 func TestV2LeaseDeliveryAndExpiry(t *testing.T) {

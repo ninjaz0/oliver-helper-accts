@@ -101,7 +101,7 @@ export function renderBudget(b, { name, tenant, edit = false, preview = false } 
       <div class="cell-sub">${esc(ruleLabel(b))}${b.source === 'codexradar' ? ' · API 等价估算' : b.source === 'local' ? ' · 平台估算' : ''}</div>
       ${b.next ? `<div class="cell-sub">下期生效 · ${esc(ruleLabel(b.next, true))}</div>` : ''}
       <div class="cell-badges">${budgetStatus(b)}</div>
-      ${edit && b.mode === 'plan' && b.state === 'enforce' && b.status === 'pending' ? `<button type="button" class="btn btn--sm" data-review-remaining="${esc(b.id)}">核准本周剩余 Token</button>` : ''}
+      ${edit && !b.deleted && b.mode === 'plan' && b.state === 'enforce' && b.status === 'pending' ? `<button type="button" class="btn btn--sm" data-review-remaining="${esc(b.id)}">核准本周剩余 Token</button>` : ''}
     </div>
     <div class="budget-amount">${remaining(b)}</div>
     <div class="budget-times">
@@ -110,7 +110,8 @@ export function renderBudget(b, { name, tenant, edit = false, preview = false } 
       ${b.sourceAt ? `<div class="cell-sub">周估算采于 ${budgetTime(b.sourceAt)}</div>` : ''}
       ${edit && b.calibrationVersion ? `<div class="cell-sub">基准 ${esc(b.calibrationVersion)}</div>` : ''}
     </div>
-    ${edit ? `<button type="button" class="btn btn--sm" data-budget-edit="${esc(b.id)}">调整</button>` : ''}
+    ${edit && b.deleted ? '<span class="cell-sub">账号已删除 · 只读</span>' : ''}
+    ${edit && !b.deleted ? `<button type="button" class="btn btn--sm" data-budget-edit="${esc(b.id)}">调整</button>` : ''}
     ${b.status === 'waiting' && (b.waitMessage || b.nextCheckAt) ? `<p class="budget-help">${esc(b.waitMessage)}${b.nextCheckAt ? ` · 下次复核 ${budgetTime(b.nextCheckAt)}` : ''}</p>` : ''}
     ${info && !edit && !preview ? `<p class="budget-help">${info}</p>` : ''}
     ${edit || preview ? deviceNotes(b) : ''}

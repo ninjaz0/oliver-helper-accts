@@ -43,7 +43,7 @@ func (s *Store) decorateSnapshotTx(tx *sql.Tx, snap *DashboardSnapshot, tenantID
 			return l
 		}
 		var l, email string
-		_ = tx.QueryRow(`SELECT label, email FROM accounts WHERE id=?`, id).Scan(&l, &email)
+		_ = tx.QueryRow(`SELECT label, email FROM accounts WHERE id=? AND deleted_at=0`, id).Scan(&l, &email)
 		if tenantID != "" {
 			return TenantAccountName(email)
 		}

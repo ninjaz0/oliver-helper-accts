@@ -134,7 +134,6 @@ export const api = {
   authorizeExclusive: (id) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/authorize`, {}),
   checkExclusive: (id, { signal } = {}) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/check`, {}, { signal, timeoutMs: 75000 }),
   assignExclusive: (id, tenantId, sampleId) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/assign`, { tenantId, sampleId }),
-  discardExclusive: (id) => request('DELETE', `/api/admin/exclusive/${encodeURIComponent(id)}/draft`),
   startDeviceLogin: (payload, opts) => request('POST', '/api/accounts/login/device/start', payload, opts),
   pollDeviceLogin: (flowId, opts) => request('GET', `/api/accounts/login/device/${encodeURIComponent(flowId)}`, undefined, opts),
   cancelDeviceLogin: (flowId, opts) => request('POST', `/api/accounts/login/device/${encodeURIComponent(flowId)}/cancel`, {}, opts),
@@ -148,7 +147,9 @@ export const api = {
   checkAccountUsage: (id, opts) => request('POST', `/api/accounts/${encodeURIComponent(id)}/check-usage`, {}, opts),
   checkAllUsage: (force = false, opts) => request('POST', '/api/accounts/check-usage', { force }, opts),
   markAccountLost: (id, reason, opts) => request('POST', `/api/accounts/${encodeURIComponent(id)}/mark-lost`, { reason }, opts),
-  deleteAccount: (id, opts) => request('DELETE', `/api/accounts/${encodeURIComponent(id)}`, undefined, opts),
+  previewAccountDeletion: (id, opts) => request('GET', `/api/accounts/${encodeURIComponent(id)}/deletion`, undefined, opts),
+  confirmAccountDeletion: (id, payload, opts) => request('POST', `/api/accounts/${encodeURIComponent(id)}/deletion`, payload, opts),
+  accountDeletions: (params, opts) => request('GET', `/api/account-deletions${query(params)}`, undefined, opts),
   probeAccount: (id, deep = true, opts) => request('POST', `/api/accounts/${encodeURIComponent(id)}/probe`, { deep }, { timeoutMs: 90000, ...opts }),
 
   // Tenants & Pools

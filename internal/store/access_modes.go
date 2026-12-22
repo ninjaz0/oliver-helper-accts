@@ -204,15 +204,26 @@ func applyTenantModeTx(tx *sql.Tx, tenantID string, cfg *TenantModeConfig, now i
 	single := ""
 	if mode == AccessSingle {
 		single = strings.TrimSpace(cfg.SingleAccountID)
+		var valid bool
 		if single == "" {
-			return fmt.Errorf("%w: 固定单账号模式请选择账号", ErrInvalid)
-		}
-		var exists bool
-		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM accounts WHERE exclusive_id IS NULL AND id=?)`, single).Scan(&exists); err != nil {
-			return err
-		}
-		if !exists {
-			return fmt.Errorf("%w: 指定的账号不存在", ErrInvalid)
+			// Deletion can leave a fixed account unassigned. Editing unrelated
+			// tenant settings must still work, but creating this state cannot.
+			if err := tx.QueryRow(`SELECT access_mode='single' AND single_account_id='' FROM tenants WHERE id=?`, tenantID).Scan(&valid); err != nil {
+				return err
+			}
+			if !valid {
+				return fmt.Errorf("%w: 固定单账号模式请选择账号", ErrInvalid)
+			}
+		} else {
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM accounts WHERE deleted_at=0 AND exclusive_id IS NULL AND id=?)`, single).Scan(&valid); err != nil {
+				return err
+			}
+			if !valid {
+				if errors.Is(deletedOrMissing(tx, single), ErrAccountDeleted) {
+					return errDeletedReference
+				}
+				return fmt.Errorf("%w: 指定的账号不存在", ErrInvalid)
+			}
 		}
 		// Single-account mode is standalone; never leave stale pool bindings attached.
 		if _, err := tx.Exec(`DELETE FROM tenant_pools WHERE tenant_id = ?`, tenantID); err != nil {

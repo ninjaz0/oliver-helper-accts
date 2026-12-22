@@ -53,9 +53,10 @@ test('admin only sees allowed operations and untrusted labels are escaped', () =
   assert.match(render({ status: 'recheck', canAssign: false }), /复核并分配/);
   for (const status of ['pending', 'quota_pending', 'needs_relogin', 'assigned', 'expired']) {
     assert.doesNotMatch(render({ status }), /data-exclusive="assign"/);
+    assert.match(render({ status }), /data-acc-del="e">删除/);
   }
   assert.match(render({ status: 'pending' }), /继续授权/);
-  assert.match(render({ status: 'expired', canDiscard: true }), /删除录入/);
+  assert.match(render({ status: 'expired', canDiscard: true }), /data-acc-del="e">删除/);
   assert.doesNotMatch(render({ status: 'expired' }), /data-exclusive=/);
   assert.match(render({ status: 'needs_relogin' }), /重新授权/);
   assert.doesNotMatch(render({ email: '<img src=x>', quotaError: '<script>test</script>' }), /<(?:script|img)/);

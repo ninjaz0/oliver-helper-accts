@@ -71,6 +71,9 @@ func (s *Store) ChangeBudget(in BudgetInput, actor string) (result BudgetChange,
 	if len(existing) > 0 {
 		b = existing[0]
 	}
+	if b.Deleted {
+		return result, errDeletedReference
+	}
 	if b.Version != in.Version {
 		return result, fmt.Errorf("%w: 额度已被修改，请刷新后重试", ErrConflict)
 	}
@@ -80,7 +83,7 @@ func (s *Store) ChangeBudget(in BudgetInput, actor string) (result BudgetChange,
 	if in.State != "off" || b.ID == "" {
 		var valid bool
 		if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tenants t WHERE t.id=?1 AND t.user_kind='pool' AND
-            ((?2='account' AND EXISTS(SELECT 1 FROM accounts WHERE exclusive_id IS NULL AND id=?3 AND dispatch_mode='share'))
+            ((?2='account' AND EXISTS(SELECT 1 FROM accounts WHERE deleted_at=0 AND exclusive_id IS NULL AND id=?3 AND dispatch_mode='share'))
             OR (?2='pool' AND EXISTS(SELECT 1 FROM tenant_pools WHERE tenant_id=?1 AND pool_id=?3 AND (expires_at=0 OR expires_at>?4)))))`,
 			in.TenantID, in.Scope, in.TargetID, now.Unix()).Scan(&valid); err != nil {
 			return result, err

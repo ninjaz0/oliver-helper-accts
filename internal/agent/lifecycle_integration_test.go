@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -58,6 +57,7 @@ func (a *simulatedApp) Relaunch(apps []agent.DesktopApp) error {
 
 func TestLifecycleGatewayInteractiveRestartStop(t *testing.T) { runLifecycleGateway(t, "closed") }
 func TestLifecycleGatewayLiveReplacement(t *testing.T)        { runLifecycleGateway(t, "running") }
+func TestLifecycleGatewayAccountDeleted(t *testing.T)         { runLifecycleGateway(t, "delete") }
 func TestLifecycleGatewayLiveRecall(t *testing.T)             { runLifecycleGateway(t, "recall") }
 func TestLifecycleGatewayDeviceRevoked(t *testing.T)          { runLifecycleGateway(t, "device_revoked") }
 func TestLifecycleGatewayRefusal(t *testing.T)                { runLifecycleGateway(t, "refuse") }
@@ -85,6 +85,7 @@ func runLifecycleGateway(t *testing.T, scenario string) {
 	sched := scheduler.New(db, oa, h, scheduler.DefaultConfig())
 	srv := server.New(db, oa, sched, h, server.Config{AdminKey: "admin-fixture-12345678901234567"})
 	ts := httptest.NewTLSServer(srv.Handler())
+	defer srv.Wait()
 	defer ts.Close()
 	defer srv.Shutdown()
 	aid, _, _, err := db.UpsertAccount(store.AccountUpsertInput{Label: "fixture", ChatGPTAccountID: "cg", ChatGPTUserID: "user", ATExpiresAt: time.Now().Add(time.Hour).Unix(), Bundle: vault.TokenBundle{AccessToken: "fixture-at", RefreshToken: "fixture-rt", ChatGPTAccountID: "cg"}})
@@ -221,27 +222,11 @@ func runLifecycleGateway(t *testing.T, scenario string) {
 	if assigned != "" && grant != assigned {
 		t.Fatal("start did not activate the displayed grant")
 	}
-	if scenario == "recall" || scenario == "device_revoked" {
+	if scenario == "delete" || scenario == "recall" || scenario == "device_revoked" {
 		eventually("first account visible", func() bool {
 			return len(s.View.SwitcherItems) == 1 && s.View.SwitcherItems[0].TargetID == grant && s.View.SwitcherItems[0].IsActive
 		})
-		client := ts.Client()
-		client.Jar, err = cookiejar.New(nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		post := func(path, body string) {
-			t.Helper()
-			resp, err := client.Post(ts.URL+path, "application/json", bytes.NewBufferString(body))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer resp.Body.Close()
-			if resp.StatusCode != 200 {
-				t.Fatalf("%s: status %d", path, resp.StatusCode)
-			}
-		}
-		post("/api/auth/login", `{"key":"admin-fixture-12345678901234567"}`)
+		post := cleanupAdmin(t, ts)
 		if scenario == "device_revoked" {
 			post("/api/devices/"+id+"/revoke", `{}`)
 			eventually("device revocation clears every cloud row", func() bool {
@@ -249,7 +234,15 @@ func runLifecycleGateway(t *testing.T, scenario string) {
 			})
 			return
 		}
-		post("/api/grants/"+grant+"/release", `{}`)
+		if scenario == "delete" {
+			p, err := db.PreviewAccountDeletion(aid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			post("/api/accounts/"+aid+"/deletion", `{"impactVersion":"`+p.ImpactVersion+`","revokeUpstream":false}`)
+		} else {
+			post("/api/grants/"+grant+"/release", `{}`)
+		}
 		eventually("recalled account removed after cleanup", func() bool {
 			return s.OfflineWiped && s.ConnectionState == "disconnected" && s.Lifecycle.DesktopPhase == "" &&
 				len(s.CloudGrants) == 0 && len(s.View.SwitcherItems) == 0

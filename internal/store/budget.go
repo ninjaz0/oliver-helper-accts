@@ -65,6 +65,7 @@ type Budget struct {
 	ID                 string              `json:"id"`
 	Name               string              `json:"name"`
 	Managed            bool                `json:"managed"`
+	Deleted            bool                `json:"deleted,omitempty"`
 	Next               *BudgetPolicy       `json:"next,omitempty"`
 	Limit              int64               `json:"limit"`
 	Used               int64               `json:"used"`
@@ -228,8 +229,8 @@ func budgetJSON(v any) string {
 }
 
 const budgetSelect = `SELECT b.id,b.tenant_id,b.scope,b.target_id,b.state,b.version,b.policy,b.next_policy,b.start_ms,b.end_at,b.extra,b.calibration,b.cap,b.spent,b.checked_at,b.generation,b.revision,b.uncertain,b.frozen,b.enforced,
-    CASE b.scope WHEN 'pool' THEN coalesce(p.name,'已删除的号池') ELSE coalesce(a.label,'已删除的账号') END,
-    b.scope='pool' AND t.access_mode='pool_managed' AND b.state='enforce'
+    CASE b.scope WHEN 'pool' THEN coalesce(p.name,'已删除的号池') WHEN 'account' THEN CASE WHEN a.deleted_at<>0 THEN '已删除 · '||coalesce(nullif(a.email,''),a.label) ELSE coalesce(a.label,'已删除的账号') END END,
+    b.scope='pool' AND t.access_mode='pool_managed' AND b.state='enforce', COALESCE(a.deleted_at<>0,0)
     FROM budget_rules b JOIN tenants t ON b.tenant_id=t.id
     LEFT JOIN pools p ON b.scope='pool' AND p.id=b.target_id
     LEFT JOIN accounts a ON b.scope='account' AND a.id=b.target_id `
@@ -244,7 +245,7 @@ func readBudgets(q BudgetQuery, now int64, filter string, args ...any) ([]Budget
 	for rows.Next() {
 		var b Budget
 		var policy, next, cal string
-		if err := rows.Scan(&b.ID, &b.TenantID, &b.Scope, &b.TargetID, &b.State, &b.Version, &policy, &next, &b.StartMs, &b.ResetAt, &b.Extra, &cal, &b.Limit, &b.Used, &b.CheckedAt, &b.Generation, &b.Revision, &b.Unknown, &b.Frozen, &b.Enforced, &b.Name, &b.Managed); err != nil {
+		if err := rows.Scan(&b.ID, &b.TenantID, &b.Scope, &b.TargetID, &b.State, &b.Version, &policy, &next, &b.StartMs, &b.ResetAt, &b.Extra, &cal, &b.Limit, &b.Used, &b.CheckedAt, &b.Generation, &b.Revision, &b.Unknown, &b.Frozen, &b.Enforced, &b.Name, &b.Managed, &b.Deleted); err != nil {
 			return nil, err
 		}
 		if err = json.Unmarshal([]byte(policy), &b.BudgetPolicy); err != nil {
@@ -308,7 +309,7 @@ func (s *Store) PublishBudget(c budget.Calibration, accounts []string, actor str
 	defer tx.Rollback()
 	for _, id := range accounts {
 		var plus bool
-		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM accounts WHERE id=? AND lower(trim(plan_type))='plus')", id).Scan(&plus); err != nil {
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM accounts WHERE deleted_at=0 AND exclusive_id IS NULL AND id=? AND lower(trim(plan_type))='plus')", id).Scan(&plus); err != nil {
 			return err
 		}
 		if !plus {

@@ -93,15 +93,23 @@ func TestTimedOutContactCannotResurrectLease(t *testing.T) {
 				err = st.RecordGrantPush(g.ID)
 			default:
 				v, e := st.CheckContact(g.DeviceID, Contact{Type: operation, Intent: "resume", GrantID: g.ID, Mode: g.Kind, Generation: a.Generation, Seq: g.DeviceSeq})
-				if e != nil || v.Decision != "lost" {
+				if e != nil || v.Decision != "returning" {
 					t.Fatalf("decision %+v %v", v, e)
 				}
 			}
-			if (operation == "upload" || operation == "sync" || operation == "confirm" || operation == "push") && err == nil {
-				t.Fatal("late operation accepted")
+			if wantErr := operation == "sync" || operation == "push"; (err != nil) != wantErr {
+				t.Fatalf("late operation %s: %v", operation, err)
+			}
+			got, err := st.GetAccount(a.ID)
+			if err != nil || got.Mode != ModeLeaseLost || got.RefreshOwner != RefreshOwnerNone || got.Generation != a.Generation {
+				t.Fatalf("lost lease was reactivated: %s %s %d, %v", got.Mode, got.RefreshOwner, got.Generation, err)
 			}
 			r, err := st.LeaseReturnReceipt(g.DeviceID, g.ID, 0)
-			if err != nil || r.Status != "lease_lost" || r.ClosedAt == "" || r.FinalGeneration != 0 {
+			want, gen := "returning", int64(0)
+			if operation == "confirm" {
+				want, gen = "returned", a.Generation
+			}
+			if err != nil || !r.Late || r.Status != want || r.ClosedAt == "" || r.FinalGeneration != gen {
 				t.Fatalf("receipt %+v %v", r, err)
 			}
 			if other, _ := st.LeaseReturnReceipt("other", g.ID, 0); other.Status != "unknown" {

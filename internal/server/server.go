@@ -213,6 +213,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/accounts/check-usage", s.requireAuth(false, s.handleAccountsCheckUsageBatch))
 	mux.HandleFunc("POST /api/accounts/{id}/check-usage", s.requireAuth(true, s.handleAccountCheckUsage))
 	mux.HandleFunc("POST /api/accounts/{id}/mark-lost", s.requireAuth(true, s.handleAccountMarkLost))
+	mux.HandleFunc("GET /api/account-deletions", s.requireAuth(true, s.handleDeletedAccounts))
+	mux.HandleFunc("GET /api/accounts/{id}/deletion", s.requireAuth(true, s.handleAccountDeletionPreview))
+	mux.HandleFunc("POST /api/accounts/{id}/deletion", s.requireAuth(true, s.handleAccountDeletion))
 	mux.HandleFunc("DELETE /api/accounts/{id}", s.requireAuth(true, s.handleAccountDelete))
 
 	// Tenants & Pools (platform only)
@@ -741,7 +744,11 @@ func (s *Server) wipeRevokedGrant(accountID, deviceID, reason string) {
 		return
 	}
 	if grantID != "" {
-		s.hub.Send(deviceID, hub.ServerMessage{Type: "wipe", GrantID: grantID, AccountID: accountID, Reason: reason})
+		kind := "wipe"
+		if r, err := s.store.LeaseReturnReceipt(deviceID, grantID, 0); err == nil && r.Status == "returning" {
+			kind = "lease_return"
+		}
+		s.hub.Send(deviceID, hub.ServerMessage{Type: kind, GrantID: grantID, AccountID: accountID, Reason: reason})
 	}
 }
 
@@ -873,10 +880,11 @@ func (s *Server) handleAccountMarkLost(w http.ResponseWriter, r *http.Request, a
 
 func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request, a authCtx) {
 	id := r.PathValue("id")
-	if err := s.store.DeleteAccount(id, a.actor()); err != nil {
+	if err := s.store.DeleteAccount(id, platformActor(a)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.afterDeletion(id)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1236,7 +1244,7 @@ func (s *Server) handleGrantRelease(w http.ResponseWriter, r *http.Request, a au
 		s.coord.PushCurrentStateToDevice(g.DeviceID)
 	case store.ModeLeaseLost:
 		s.hub.Send(g.DeviceID, hub.ServerMessage{
-			Type:      "wipe",
+			Type:      "lease_return",
 			GrantID:   g.ID,
 			AccountID: g.AccountID,
 			Reason:    "独占租约已被强制收回",

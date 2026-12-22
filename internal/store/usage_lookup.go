@@ -88,7 +88,7 @@ func (s *Store) LookupUsageDisplayNames(tenantIDs, accountIDs, deviceIDs []strin
 	}
 	ids := uniqueNonEmpty(accountIDs)
 	err := forEachChunk(ids, func(chunk []string) error {
-		rows, err := s.db.Query(`SELECT a.id, coalesce(x.email,a.label), coalesce(x.email,a.email), coalesce(x.plan_type,a.plan_type) FROM accounts a LEFT JOIN exclusive_accounts x ON x.id=a.exclusive_id WHERE a.id IN (`+placeholders(len(chunk))+`)`, stringArgs(chunk)...)
+		rows, err := s.db.Query(`SELECT a.id, coalesce(x.email,a.label), coalesce(x.email,a.email), coalesce(x.plan_type,a.plan_type),a.deleted_at<>0 FROM accounts a LEFT JOIN exclusive_accounts x ON x.id=a.exclusive_id WHERE a.id IN (`+placeholders(len(chunk))+`)`, stringArgs(chunk)...)
 		if err != nil {
 			return err
 		}
@@ -96,10 +96,17 @@ func (s *Store) LookupUsageDisplayNames(tenantIDs, accountIDs, deviceIDs []strin
 		for rows.Next() {
 			var a UsageAccountDisplay
 			var email string
-			if err := rows.Scan(&a.ID, &a.Label, &email, &a.PlanType); err != nil {
+			if err := rows.Scan(&a.ID, &a.Label, &email, &a.PlanType, &a.Deleted); err != nil {
 				return err
 			}
 			a.TenantName = TenantAccountName(email)
+			if a.Deleted {
+				a.Label = ""
+				if email != "" {
+					a.Label = "已删除 · " + email
+				}
+				a.TenantName = "已移除的账号"
+			}
 			out.Accounts[a.ID] = a
 		}
 		return rows.Err()
