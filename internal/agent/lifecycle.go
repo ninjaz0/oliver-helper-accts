@@ -198,7 +198,12 @@ func (c *Core) saveLife() error {
 	}
 	b, err := json.MarshalIndent(c.life, "", "  ")
 	if err == nil {
-		err = atomicWriteFile(filepath.Join(c.stateDir, "lifecycle.json"), b, 0600)
+		if c.beforeWrite != nil {
+			err = c.beforeWrite(filepath.Join(c.stateDir, "lifecycle.json"))
+		}
+		if err == nil {
+			err = atomicWriteFile(filepath.Join(c.stateDir, "lifecycle.json"), b, 0600)
+		}
 	}
 	if err != nil {
 		c.invalidate()
@@ -337,6 +342,7 @@ func (c *Core) releaseKept(d *Daemon) error {
 	codexWriteMu.Lock()
 	defer codexWriteMu.Unlock()
 	st := d.CurrentState()
+	hosted, returned := false, false
 	for _, h := range c.lifeHomes() {
 		auth, _, err := readHome(h)
 		if err != nil {
@@ -345,45 +351,66 @@ func (c *Core) releaseKept(d *Daemon) error {
 		m, err := ReadMarker(h)
 		if err == nil {
 			if m.ManagedBy != managedBy || m.Version < 0 || m.Version > 1 || m.GrantID == "" || m.AccountID == "" || st.GrantID != "" && (m.GrantID != st.GrantID || m.AccountID != st.AccountID) {
+				hosted = true
 				continue
 			}
-			if classifyLogin(m, auth, st) == loginManaged || m.Phase != phaseManaged && optionalSHA(auth) == m.OriginalAuthSHA {
+			kind := classifyLogin(m, auth, st)
+			original := m.Version == 1 && optionalSHA(auth) == m.OriginalAuthSHA
+			if kind == loginManaged {
+				hosted = true
 				continue
-			}
-			if m.Mode == "lease" && st.GrantID != "" && d.offlinePark == nil {
-				// A rotation that never reached the server is the only copy.
-				if p := d.pendingUpload; p != nil && p.GrantID == st.GrantID && p.AccountID == st.AccountID && hashToken(p.RefreshToken) == st.LastRTHash {
-					raw, e := json.Marshal(CodexAuthFile{Tokens: CodexAuthTokens{AccessToken: p.AccessToken, RefreshToken: p.RefreshToken, IDToken: p.IDToken, AccountID: p.ChatGPTAccountID}})
-					if e == nil {
-						e = parkLease(d, &st, raw)
-					}
-					if e != nil {
-						return errors.New("无法安全暂存独占登录，已保留现场")
-					}
-				}
 			}
 			if _, err = d.Writer.restoreHome(h, m); err != nil {
 				return err
 			}
-			if m.Mode == "lease" && st.GrantID != "" && d.offlinePark == nil {
-				if err = d.ClearLocalState(); err != nil {
-					return err
-				}
-				st = d.CurrentState()
-			}
+			returned = kind == loginPersonal || original
 		} else if !errors.Is(err, os.ErrNotExist) {
+			hosted = true
 			continue
 		}
 		auth, cfg, err := readHome(h)
 		if err != nil {
 			return err
 		}
-		if !leftoverLogin(auth, st) {
-			c.life.Baselines[h] = baseline(auth, cfg)
-			if op := c.life.Op; op != nil {
-				delete(op.Homes, h)
+		if leftoverLogin(auth, st) {
+			hosted = true
+			continue
+		}
+		c.life.Baselines[h] = baseline(auth, cfg)
+		if op := c.life.Op; op != nil {
+			delete(op.Homes, h)
+		}
+	}
+	if !hosted && st.Mode == "lease" && st.GrantID != "" && !st.ReturnWiped && !(st.OfflineWiped && st.ReturnUploadedGen > 0) {
+		parked := false
+		var err error
+		d.serial(func() {
+			if parked, err = d.parkQueued(); err == nil && !parked && returned && st.ReturnUploadedGen > 0 {
+				// The server already has the final version.
+				d.state.ReturnWiped, parked = true, true
+				err = d.saveLocalStateLocked()
+			}
+		})
+		if err != nil {
+			return err
+		}
+		if !parked {
+			// Nothing is left to give back. A pending return could never
+			// finish and would block every later sign-in.
+			if p := c.life.PendingReturn; p != nil && p.GrantID == st.GrantID && p.ReceiptStatus == "unknown" {
+				c.life.PendingReturn = nil
+			}
+			if err = c.saveLife(); err != nil {
+				return err
+			}
+			if err = d.ClearLocalState(); err != nil {
+				return err
 			}
 		}
+	}
+	// A cleanup ordered by the server may have retired the grant before.
+	if p := c.life.PendingReturn; p != nil && !hosted && d.CurrentState().GrantID == "" && p.FinalGeneration == 0 && p.ReceiptStatus == "unknown" {
+		c.life.PendingReturn = nil
 	}
 	return c.saveLife()
 }
@@ -711,7 +738,7 @@ func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpS
 	} else {
 		m.AuthSHA256 = ""
 	}
-	if err := m.write(h, phaseRestoring); err != nil {
+	if err := d.Writer.writeMarker(h, m, phaseRestoring); err != nil {
 		return unknown
 	}
 	restored, err := d.Writer.restoreHomeWithConfig(h, m, &config)

@@ -129,8 +129,12 @@ func (w *CodexWriter) undoPush() error {
 		return err
 	}
 	for _, f := range files {
-		if !allowed[f.Path] && len(f.After) > 0 && f.Home != "" && !slices.Contains(w.Homes, f.Home) {
-			return fmt.Errorf("上次写入未完成，且涉及目录 %s。请用 -codex-home 提供当时的全部目录后重试", f.Home)
+		home := f.Home
+		if home == "" && slices.Contains([]string{managedMarkerFile, "auth.json", "config.toml"}, filepath.Base(f.Path)) && filepath.Dir(filepath.Dir(f.Path)) != w.StashDir {
+			home = filepath.Dir(f.Path) // a journal without directories
+		}
+		if !allowed[f.Path] && len(f.After) > 0 && home != "" && !slices.Contains(w.Homes, home) {
+			return fmt.Errorf("上次写入未完成，且涉及目录 %s。请用 -codex-home 提供当时的全部目录后重试", home)
 		}
 	}
 	for _, f := range files {

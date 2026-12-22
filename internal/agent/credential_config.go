@@ -122,6 +122,12 @@ func restoreStoreSetting(current, saved []byte) ([]byte, error) {
 	return []byte(s[:live.line] + rest), nil
 }
 
+func sameStoreSetting(a, b []byte) bool {
+	x, e1 := credentialStore(a)
+	y, e2 := credentialStore(b)
+	return e1 == nil && e2 == nil && x.present() == y.present() && x.value == y.value
+}
+
 // The lifecycle journal pins the expected result before auth is restored.
 // Compare the original bytes again at commit, even for a no-op.
 type configRestore struct{ before, after []byte }

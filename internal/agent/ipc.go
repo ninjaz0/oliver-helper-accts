@@ -189,6 +189,7 @@ func (s *LocalIPCServer) SocketPath() string { return s.socketPath }
 // newDaemon wires a Daemon to this core's desktop manager, personal stash, and event pump.
 func (c *Core) newDaemon(gen uint64, serverURL string, hc *http.Client, bearerToken string, homes []string) *Daemon {
 	d := NewDaemon(serverURL, hc, c.stateDir, homes)
+	d.Writer.beforeWrite = c.beforeWrite
 	d.Desktop = c.Desktop
 	d.Now = c.Now
 	if !c.LegacyV1 {

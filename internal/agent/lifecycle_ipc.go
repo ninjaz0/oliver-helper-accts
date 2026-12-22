@@ -349,7 +349,9 @@ func (c *Core) stopHosting(ctx context.Context, id, reason string, retry bool) (
 	// Stop dispatch concurrently with the graceful quit. A stop receipt for
 	// a share does not establish that local cleanup succeeded.
 	var stopped chan bool
-	lease := d.CurrentState().Mode == "lease" && p.GrantID != ""
+	// Without its local record a pending return may well be a lease.
+	st := d.CurrentState()
+	lease := p.GrantID != "" && (st.GrantID != p.GrantID || st.Mode != "share")
 	if remoteOK && status == "unknown" && (p.GrantID == "" || p.Reason == "stop") {
 		stopped = make(chan bool, 1)
 		go func() { _, e := postJSON(ctx, hc, cfg.ServerURL+"/agent/v1/stop", struct{}{}); stopped <- e == nil }()
@@ -479,6 +481,9 @@ func receipt(ctx context.Context, hc *http.Client, base string, p PendingReturn)
 func (c *Core) sendReturn(ctx context.Context, hc *http.Client, server string, d *Daemon, p PendingReturn, epoch uint64) string {
 	base := server + "/agent/v1/lease/return/"
 	st := d.CurrentState()
+	if st.GrantID == "" && p.GrantID != "" {
+		return receipt(ctx, hc, base, p)
+	}
 	if st.GrantID != p.GrantID || st.AccountID != p.AccountID || !st.OfflineWiped {
 		return "unknown"
 	}

@@ -92,6 +92,7 @@ func (c *Core) RestoreCLI() error {
 	// Record the choice first. Recorded conflicts are judged again below, and
 	// come back if they still hold.
 	c.keepLogin = true
+	before := c.daemon.CurrentState()
 	c.life.Intent = "stopped"
 	c.life.Epoch++
 	c.life.TargetGrant = nil
@@ -102,11 +103,23 @@ func (c *Core) RestoreCLI() error {
 	if err := c.InitializeCLI(); err != nil {
 		return err
 	}
+	if st := c.daemon.CurrentState(); before.Mode == "lease" && before.GrantID != "" && st.GrantID == "" {
+		c.leaseGone = true
+		for p := st.PendingWipeAck; p != nil; p = p.Previous {
+			if p.GrantID == before.GrantID {
+				c.leaseGone = false
+			}
+		}
+	}
 	if c.daemon.CurrentState().Mode == "share" && c.life.PendingReturn == nil {
 		return c.daemon.ClearLocalState()
 	}
 	return nil
 }
+
+// LeaseGone reports that the last restore found no copy of the exclusive login
+// that could be given back.
+func (c *Core) LeaseGone() bool { return c.leaseGone }
 func (c *Core) ReturnCLI(ctx context.Context, server, ca string, insecure bool) error {
 	if c.life.PendingReturn == nil && c.daemon.CurrentState().GrantID == "" {
 		return errors.New("没有待归还的授权")

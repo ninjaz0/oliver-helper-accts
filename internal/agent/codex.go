@@ -507,14 +507,19 @@ func (w *CodexWriter) restoreHomeWithConfig(home string, m *ManagedMarker, confi
 		}
 
 		if original != nil && !bytes.Equal(original, cfg) && optionalSHA(cfg) != m.ConfigManagedSHA256 {
-			if optionalSHA(original) != m.OriginalConfigSHA || !m.acceptsConfig(cfg) {
-				return false, errors.New(changedLogin)
+			if m.Phase == phaseRestoring && sameStoreSetting(cfg, original) {
+				// Restored before the interruption, only the backup is left.
+				config = &configRestore{before: cfg, after: cfg}
+			} else {
+				if optionalSHA(original) != m.OriginalConfigSHA || !m.acceptsConfig(cfg) {
+					return false, errors.New(changedLogin)
+				}
+				merged, e := restoreStoreSetting(cfg, original)
+				if e != nil {
+					return false, e
+				}
+				config = &configRestore{before: cfg, after: merged}
 			}
-			merged, e := restoreStoreSetting(cfg, original)
-			if e != nil {
-				return false, e
-			}
-			config = &configRestore{before: cfg, after: merged}
 		}
 	}
 	if owned && !alreadyRestored {

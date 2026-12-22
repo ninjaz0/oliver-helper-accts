@@ -247,6 +247,9 @@ func (s cliIO) execute(ctx context.Context, o options) (result error) {
 		if err = c.RestoreCLI(); err != nil {
 			return err
 		}
+		if c.LeaseGone() {
+			return success("已保留当前登录并退出托管。本机没有可归还的独占登录，请联系管理员处理该授权")
+		}
 		return success("已完成本机恢复，未归还的独占登录保留在私有暂存区")
 	case "return":
 		if err = c.ReturnCLI(ctx, o.server, o.ca, o.insecure); err != nil {

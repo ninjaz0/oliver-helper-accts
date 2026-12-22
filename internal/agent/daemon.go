@@ -1424,6 +1424,9 @@ func (d *Daemon) wipe(msg hub.ServerMessage) hub.AgentMessage {
 	}
 	receipt := &PendingWipeAck{DeviceID: d.connectedDevice, Type: "wipe_ack", GrantID: d.state.GrantID, AccountID: d.state.AccountID, Generation: msg.Generation, Server: d.ServerURL}
 	// A resumed cleanup answers the server and device that ordered it.
+	if plan := d.state.Cleanup; plan != nil && plan.Unclear {
+		return wipeReply(msg, "wipe_ack", false, errors.New("上次清理未完成，请重启恢复"))
+	}
 	if plan := d.state.Cleanup; plan != nil && plan.Receipt != nil {
 		if !plan.Receipt.boundTo(d) {
 			return wipeReply(msg, "wipe_ack", false, errors.New("清理由其他连接发起，请重启完成"))

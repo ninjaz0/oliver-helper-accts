@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
@@ -18,6 +19,11 @@ type cleanupPlan struct {
 	Offline  bool              `json:"offline,omitempty"`
 	Homes    map[string]string `json:"homes"`
 	Restored bool              `json:"restoredBackup"`
+	// Homes whose saved original goes back, for an accurate receipt.
+	Backups map[string]bool `json:"backups,omitempty"`
+	// An explicit restore kept a login that might be the lease. Nothing may be
+	// confirmed, and a queued rotation is still the only known copy.
+	Unclear bool `json:"unclear,omitempty"`
 }
 
 type loginKind int
@@ -89,7 +95,7 @@ func (d *Daemon) cleanHomes(grant string, offline bool, receipt *PendingWipeAck)
 			cp := *receipt
 			receipt = &cp
 		}
-		plan = &cleanupPlan{Receipt: receipt, Offline: offline, Homes: map[string]string{}, Restored: st.RestoredBackup}
+		plan = &cleanupPlan{Receipt: receipt, Offline: offline, Homes: map[string]string{}, Backups: map[string]bool{}, Restored: st.RestoredBackup}
 		for _, home := range d.Writer.Homes {
 			m, err := ReadMarker(home)
 			if errors.Is(err, os.ErrNotExist) {
@@ -129,7 +135,7 @@ func (d *Daemon) cleanHomes(grant string, offline bool, receipt *PendingWipeAck)
 				case kind == loginPersonal || kind == loginUnclear && d.keepLogin:
 					plan.Homes[home] = optionalSHA(live)
 					if kind == loginUnclear {
-						plan.Receipt = nil
+						plan.Receipt, plan.Unclear = nil, true
 					}
 					continue
 				case kind == loginUnclear:
@@ -143,13 +149,18 @@ func (d *Daemon) cleanHomes(grant string, offline bool, receipt *PendingWipeAck)
 				return false, errors.New(changedLogin)
 			}
 			plan.Homes[home] = optionalSHA(saved)
-			plan.Restored = plan.Restored || saved != nil
+			if saved != nil {
+				plan.Backups[home] = true
+			}
 		}
 		st.Cleanup = plan
 		if err := d.saveLocalStateLocked(); err != nil {
 			st.Cleanup = nil
 			return false, err
 		}
+	}
+	if plan.Backups == nil {
+		plan.Backups = map[string]bool{}
 	}
 	for home := range plan.Homes {
 		if !slices.Contains(d.Writer.Homes, home) {
@@ -193,7 +204,10 @@ func (d *Daemon) cleanHomes(grant string, offline bool, receipt *PendingWipeAck)
 				// Signed in after the plan was saved.
 				plan.Homes[home], expected = optionalSHA(live), optionalSHA(live)
 				if kind == loginUnclear {
-					plan.Receipt = nil
+					plan.Receipt, plan.Unclear = nil, true
+				}
+				if saved != nil {
+					delete(plan.Backups, home)
 				}
 				if err := d.saveLocalStateLocked(); err != nil {
 					return false, err
@@ -205,6 +219,9 @@ func (d *Daemon) cleanHomes(grant string, offline bool, receipt *PendingWipeAck)
 		if original := optionalSHA(saved); expected != original && (live == nil || optionalSHA(live) == original) &&
 			(m.Version == 0 || m.OriginalAuthSHA == original || m.Phase == phaseRestoring) && (saved == nil || !m.ownsAuth(saved)) {
 			plan.Homes[home], expected = original, original
+			if saved != nil {
+				plan.Backups[home] = true
+			}
 			if err := d.saveLocalStateLocked(); err != nil {
 				return false, err
 			}
@@ -229,7 +246,7 @@ func (d *Daemon) cleanHomes(grant string, offline bool, receipt *PendingWipeAck)
 			}
 		}
 	}
-	return plan.Restored, nil
+	return plan.Restored || len(plan.Backups) > 0, nil
 }
 
 func validState(st LocalState) bool {
@@ -434,7 +451,18 @@ func (d *Daemon) resumeCleanup() error {
 	if err != nil {
 		return err
 	}
-	if plan = d.state.Cleanup; plan != nil && plan.Receipt != nil {
+	if plan = d.state.Cleanup; plan != nil && plan.Unclear {
+		parked, err := d.parkQueued()
+		if err != nil {
+			return err
+		}
+		if !parked {
+			return d.clearState()
+		}
+		d.state.Cleanup, d.state.OfflineWiped, d.state.RestoredBackup = nil, true, restored
+		return d.saveLocalStateLocked()
+	}
+	if plan != nil && plan.Receipt != nil {
 		receipt := *plan.Receipt
 		receipt.RestoredBackup = restored
 		return d.clearWithReceipt(&receipt)
@@ -445,6 +473,32 @@ func (d *Daemon) resumeCleanup() error {
 		return d.saveLocalStateLocked()
 	}
 	return d.clearState()
+}
+
+// parkQueued keeps a rotation that never reached the server. The queue is the
+// only copy once the lease has left the login directory.
+func (d *Daemon) parkQueued() (bool, error) {
+	st, p := d.state, d.pendingUpload
+	if st.Mode != "lease" || st.GrantID == "" {
+		return false, nil
+	}
+	if d.offlinePark != nil && d.offlinePark.GrantID == st.GrantID && d.offlinePark.AccountID == st.AccountID {
+		return true, nil
+	}
+	if p == nil || p.GrantID != st.GrantID || p.AccountID != st.AccountID || p.RefreshToken == "" || hashToken(p.RefreshToken) != st.LastRTHash {
+		return false, nil
+	}
+	park := OfflinePark{GrantID: st.GrantID, AccountID: st.AccountID, Generation: st.Generation, ChatGPTAccountID: p.ChatGPTAccountID, ChatGPTUserID: p.ChatGPTUserID, ATExpiresAt: p.ATExpiresAt, ParkedAt: d.now().UTC().Format(time.RFC3339),
+		Tokens: CodexAuthTokens{IDToken: p.IDToken, AccessToken: p.AccessToken, RefreshToken: p.RefreshToken, AccountID: p.ChatGPTAccountID}}
+	raw, err := json.Marshal(park)
+	if err == nil {
+		err = atomicWriteFile(d.offlineParkPath(), raw, 0600)
+	}
+	if err != nil {
+		return false, errors.New("无法安全暂存独占登录，已保留现场")
+	}
+	d.offlinePark = &park
+	return true, nil
 }
 
 func (w *CodexWriter) homesDigest(mode string) string {

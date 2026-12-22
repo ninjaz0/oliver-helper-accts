@@ -100,6 +100,8 @@ type Core struct {
 	SystemLaunch                 bool
 	stopping                     atomic.Bool
 	LegacyV1                     bool
+	beforeWrite                  func(string) error // tests only
+	leaseGone                    bool
 	keepLogin                    bool // an explicit CLI restore, see releaseKept
 	Now, NowMono                 func() time.Time
 	DesktopRunning               func() bool
