@@ -1987,6 +1987,9 @@ func (c *Core) switchAccount(ctx context.Context, raw json.RawMessage) (any, err
 		if !c.personalStash.HasSlot(w, p.ID) {
 			return nil, errors.New("目标本机账号不存在")
 		}
+		if err := c.personalStash.canSaveCurrent(w); err != nil {
+			return nil, err
+		}
 	case "cloud":
 		if !enrolled || srvURL == "" {
 			return nil, errors.New("请先登录")

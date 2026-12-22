@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
@@ -513,7 +514,7 @@ func (c *Core) isLocalLogin(auth []byte, st LocalState) bool {
 		return true
 	}
 	var doc CodexAuthFile
-	return json.Unmarshal(auth, &doc) == nil && doc.Tokens.RefreshToken != vault.PlaceholderRefreshToken && !c.personalStash.isManagedRefreshToken(auth, st)
+	return json.Unmarshal(auth, &doc) == nil && strings.TrimSpace(doc.Tokens.RefreshToken) != vault.PlaceholderRefreshToken && !c.personalStash.isManagedRefreshToken(auth, st)
 }
 
 func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpState, probe bool) error {

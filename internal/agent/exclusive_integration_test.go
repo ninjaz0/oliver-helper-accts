@@ -321,6 +321,45 @@ func TestExclusiveTakesOverOtherLogins(t *testing.T) {
 	}
 }
 
+// Such a login cannot be kept in the list of personal accounts. Switching to
+// one of those is refused before it costs the user the running account.
+func TestSwitchKeepsHostingOverALoginThatCannotBeSaved(t *testing.T) {
+	g, ids := newExclusiveGateway(t, "first")
+	g.app.running.Store(true)
+	// Sign in once with an ordinary login, which is then listed.
+	g.signIn(t, ids[0])
+	g.wait(t, ids[0], "first")
+	g.call(t, "restore_personal", "")
+	slots := g.core.Snapshot().PersonalAccounts
+	if len(slots) != 1 {
+		t.Fatalf("personal accounts: %+v", slots)
+	}
+	const key = `{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}`
+	g.personal = key
+	if err := os.WriteFile(g.path, []byte(key), 0600); err != nil {
+		t.Fatal(err)
+	}
+	g.call(t, "set_hosting_intent", `{"intent":"auto"}`)
+	g.call(t, "set_exclusive_current", `{"id":"`+ids[0]+`"}`)
+	g.wait(t, ids[0], "first")
+	hosted, err := os.ReadFile(g.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quits := g.app.quits.Load()
+	raw, _ := json.Marshal(map[string]string{"source": "personal", "id": slots[0].ID})
+	if _, err := g.core.Call(t.Context(), "switch_account", raw); err == nil || !strings.Contains(err.Error(), "非 ChatGPT 登录格式") {
+		t.Fatal(err)
+	}
+	if now, _ := os.ReadFile(g.path); string(now) != string(hosted) || g.app.quits.Load() != quits || g.core.Snapshot().ConnectionState != "online" {
+		t.Fatal("a refused switch stopped hosting")
+	}
+	g.call(t, "restore_personal", "")
+	if data, err := os.ReadFile(g.path); err != nil || string(data) != key {
+		t.Fatalf("login not put back: %s %v", data, err)
+	}
+}
+
 // A login from the server without its marker, or a file nobody can read, is
 // still never replaced, nor is ChatGPT asked to quit for it. The reason has to
 // reach the log, which is all that a report has.

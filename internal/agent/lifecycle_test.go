@@ -16,6 +16,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
+	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
 func lifeWait(t *testing.T, fn func() bool) {
@@ -568,4 +569,38 @@ func TestVoluntaryReturnRequiresLocalCleanup(t *testing.T) {
 	if _, err := c.Call(t.Context(), "voluntary_return", nil); err == nil || !stopped.Load() || len(c.Snapshot().Lifecycle.Conflicts) == 0 {
 		t.Fatalf("cloud acknowledgement must not mask a local conflict: %v", err)
 	}
+}
+
+// The one rule for every place that meets an auth.json without a marker.
+func TestIsLocalLogin(t *testing.T) {
+	c, _ := newTestCore(t)
+	st := LocalState{LastRTHash: hashToken("leased")}
+	token := func(rt string) string { return `{"tokens":{"access_token":"at","refresh_token":"` + rt + `"}}` }
+	for auth, want := range map[string]bool{
+		personalLogin: true,
+		`{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}`: true,
+		`{"tokens":null}`:                    true,
+		`{}`:                                 true,
+		token(vault.PlaceholderRefreshToken): false,
+		token(" " + vault.PlaceholderRefreshToken + `\n`): false,
+		token("leased"):   false,
+		token(" leased "): false,
+		`{"tokens":`:      false,
+		``:                false,
+	} {
+		if c.isLocalLogin([]byte(auth), st) != want {
+			t.Errorf("%q: want %v", auth, want)
+		}
+		// A directory added in the settings goes by the same rule.
+		home := t.TempDir()
+		writeTestFile(t, filepath.Join(home, "auth.json"), auth)
+		c.personalStash.stateDir = c.stateDir
+		if err := c.lockNewHomes([]string{home}); (err == nil) != (want || strings.Contains(auth, "leased")) {
+			t.Errorf("adding a directory with %q: %v", auth, err)
+		}
+	}
+	if !c.isLocalLogin(nil, st) {
+		t.Error("no file at all")
+	}
+	c.locks.release()
 }
