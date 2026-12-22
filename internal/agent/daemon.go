@@ -280,6 +280,11 @@ func (d *Daemon) loadLocalState() error {
 		return err
 	}
 	st := &d.state
+	if d.offlinePark != nil && p.GrantID == st.GrantID && p.AccountID == st.AccountID && p.Generation < d.offlinePark.Generation {
+		// Parked after one more rotation. The park replaces this entry when it
+		// is sent, and refusing to load would leave no command that works.
+		return nil
+	}
 	if st.Mode != store.GrantLease || st.GrantID == "" || p.GrantID != st.GrantID || p.AccountID != st.AccountID ||
 		(p.Type != "rt_upload" && p.Type != "return_upload") || p.Generation < st.Generation {
 		return errors.New("待上传队列与本地租约不匹配")
@@ -631,14 +636,20 @@ func (d *Daemon) performOfflineWipeLocked(reason string, immediateRestart bool) 
 		var park OfflinePark
 		var restored bool
 		err := d.desktopRun(immediateRestart, func() error {
-			if d.offlinePark != nil && d.offlinePark.GrantID == st.GrantID && d.offlinePark.AccountID == st.AccountID &&
-				strings.TrimSpace(d.offlinePark.Tokens.RefreshToken) != "" {
+			var upload hub.AgentMessage
+			err := errors.New("缺少有效的离线暂存凭据")
+			if !d.hasPark() || d.liveLeaseNewer() {
+				upload, err = d.readLease()
+			}
+			if err != nil {
+				// Nothing readable is newer than the park or the queue. What is
+				// signed in now is judged again before anything is replaced.
+				parked, e := d.parkQueued()
+				if e != nil || !parked {
+					return errors.Join(err, e)
+				}
 				park = *d.offlinePark
 			} else {
-				upload, err := d.readLease()
-				if err != nil {
-					return err
-				}
 				gen := st.Generation
 				if hashToken(upload.RefreshToken) != st.LastRTHash {
 					gen++

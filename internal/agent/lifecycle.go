@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -343,6 +344,7 @@ func (c *Core) releaseKept(d *Daemon) error {
 	defer codexWriteMu.Unlock()
 	st := d.CurrentState()
 	hosted, returned := false, false
+	settled := c.life.PendingReturn != nil && c.life.PendingReturn.ReceiptStatus == "returned" && c.life.PendingReturn.GrantID == st.GrantID
 	for _, h := range c.lifeHomes() {
 		auth, _, err := readHome(h)
 		if err != nil {
@@ -354,7 +356,7 @@ func (c *Core) releaseKept(d *Daemon) error {
 				hosted = true
 				continue
 			}
-			kind := classifyLogin(m, auth, st)
+			kind := d.classify(m, auth)
 			original := m.Version == 1 && optionalSHA(auth) == m.OriginalAuthSHA
 			if kind == loginManaged {
 				hosted = true
@@ -367,6 +369,10 @@ func (c *Core) releaseKept(d *Daemon) error {
 		} else if !errors.Is(err, os.ErrNotExist) {
 			hosted = true
 			continue
+		} else if auth == nil && st.GrantID != "" && !st.OfflineWiped && !st.ReturnWiped && slices.Contains(d.Writer.TargetHomes(st.Mode), h) && d.Writer.takenOver(d.Writer.homeStashDir(h)) {
+			// Never restored, and yet empty. A directory that was moved away
+			// took the hosted login along.
+			return fmt.Errorf("登录目录 %s 中的托管登录不见了，目录可能已被移走。请放回原目录后重试。如已删除，请先在 Codex 中重新登录再重试", h)
 		}
 		auth, cfg, err := readHome(h)
 		if err != nil {
@@ -381,7 +387,10 @@ func (c *Core) releaseKept(d *Daemon) error {
 			delete(op.Homes, h)
 		}
 	}
-	if !hosted && st.Mode == "lease" && st.GrantID != "" && !st.ReturnWiped && !(st.OfflineWiped && st.ReturnUploadedGen > 0) {
+	if !hosted && !settled && st.Mode == "lease" && st.GrantID != "" && !st.ReturnWiped && !(st.OfflineWiped && st.ReturnUploadedGen > 0) {
+		if err := errors.Join(d.checkManagedHomes(), d.checkUnlisted()); err != nil {
+			return err
+		}
 		parked := false
 		var err error
 		d.serial(func() {
@@ -403,7 +412,7 @@ func (c *Core) releaseKept(d *Daemon) error {
 			if err = c.saveLife(); err != nil {
 				return err
 			}
-			if err = d.ClearLocalState(); err != nil {
+			if err = errors.Join(d.Writer.retireBackupsLocked(), d.ClearLocalState()); err != nil {
 				return err
 			}
 		}
@@ -589,7 +598,10 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld bool) error {
 	}
 	if st.GrantID != "" {
 		st.OfflineWiped = true
-		if st.Mode == "lease" && d.offlinePark == nil && !st.ReturnWiped && st.ReturnUploadedGen == 0 {
+		// The server confirmed the return, so the copy may already be retired.
+		p := c.life.PendingReturn
+		settled := p != nil && p.ReceiptStatus == "returned" && p.GrantID == st.GrantID
+		if st.Mode == "lease" && !settled && d.offlinePark == nil && !st.ReturnWiped && st.ReturnUploadedGen == 0 {
 			c.conflict(homes[0], changedLogin)
 			return c.saveLife()
 		}
