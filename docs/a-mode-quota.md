@@ -163,7 +163,7 @@
 
 ### 用量暂时不可核对
 
-用量库区分缺少基准、价格或权重、计量窗口不完整、数据已擦除和计算溢出。网页列表的 `unknownReason` 取规则的 `reviewReason`。缺少套餐基准时为 `missing_baseline`，计量输入不完整时统一为 `incomplete_usage`，冻结时为 `ledger_mismatch`。CodexRadar 按当前规则的起止毫秒、目标和价表逐条重算去重后的响应，长上下文判断和舍入均按响应处理。窗口超过七天、缺少结束时间或起点早于可用明细时，记为窗口不完整。
+用量库区分缺少基准、价格或权重、计量窗口不完整、数据已擦除和计算溢出。网页列表的 `unknownReason` 取规则的 `reviewReason`。缺少套餐基准、价格或权重时分别为 `missing_baseline`、`missing_price`、`missing_weight`，窗口不完整为 `incomplete_window`，数据已擦除为 `erased`，溢出为 `overflow`，旧数据没有记录原因时为 `unknown`，冻结时为 `ledger_mismatch`。CodexRadar 按当前规则的起止毫秒、目标和价表逐条重算去重后的响应，长上下文判断和舍入均按响应处理。窗口超过七天、缺少结束时间或起点早于可用明细时，记为窗口不完整。
 
 服务端快照有效期 60 秒。超时后禁止新的受限交付，已激活且仍有余额的会话只允许心跳，宽限截止点为最近核对时间加 360 秒。个人已耗尽、记录已冻结或权益失效不适用这段宽限。
 

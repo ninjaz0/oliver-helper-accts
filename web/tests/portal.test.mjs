@@ -163,13 +163,14 @@ test('grant and swap permissions wait for both responses and obey known stops in
   const ctx = { tenant: { id: 't' }, clock, pools: [{ poolId: 'p', poolName: 'pool' }],
     accounts: ['a', 'b'].map(id => ({ id, poolIds: ['p'], dispatchMode: 'share' })) };
   const allow = { canGrant: true, canSwapOut: true };
-  const s = { tenantId: 't', controller: new AbortController(), eligibleUntil: now + 60000, eligibility: { a: allow, b: allow } };
+  let s;
   const rule = { tenantId: 't', state: 'enforce', scope: 'account', visibleAccountId: 'a', status: 'exhausted', limit: 0 };
   let budget, rules;
   t.mock.method(api, 'budgets', () => budget.promise);
   t.mock.method(api, 'getBudgetEligibility', () => rules.promise);
   for (const pool of [false, true]) {
     for (const rulesFirst of [false, true]) {
+      s = { tenantId: 't', controller: new AbortController() };
       budget = Promise.withResolvers();
       rules = Promise.withResolvers();
       const running = syncBudgets(s, clock, () => {});
@@ -191,6 +192,18 @@ test('grant and swap permissions wait for both responses and obey known stops in
       assert.equal(read().b.canGrant, !pool);
     }
   }
+  // A later poll keeps the previous answer, except for a stop it reports.
+  s = { tenantId: 't', controller: new AbortController(), eligibleUntil: now + 60000, eligibility: { a: allow, b: allow } };
+  budget = Promise.withResolvers();
+  rules = Promise.withResolvers();
+  const polling = syncBudgets(s, clock, () => {});
+  assert.ok(eligibility(s, ctx).a.canGrant && eligibility(s, ctx).b.canGrant);
+  budget.resolve({ budgets: [rule] });
+  await budget.promise;
+  assert.ok(!eligibility(s, ctx).a.canGrant && eligibility(s, ctx).b.canGrant);
+  assert.deepEqual(eligibility(s, { ...ctx, clock: { now: () => now + 60001 } }).b, undefined);
+  rules.resolve({ tenantId: 't', eligibility: { a: allow, b: allow } });
+  await polling;
   budget = Promise.withResolvers();
   rules = Promise.withResolvers();
   const failed = syncBudgets(s, clock, () => {});

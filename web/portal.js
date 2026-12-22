@@ -627,7 +627,9 @@ export function eligibleAccounts(ctx, rules, budgets) {
 }
 
 export function eligibility(s = state.scope, ctx = state.context) {
-  const allowed = !s.loadingBudget && !s.budgetError && !s.eligibilityError &&
+  // While a poll is loading, the previous pair stays valid for its minute so
+  // that controls do not flicker. Known stops still apply at once.
+  const allowed = !s.budgetError && !s.eligibilityError &&
     s.eligibleUntil && !windowFreshness(s.eligibleUntil, ctx.clock).stale;
   return eligibleAccounts(ctx, allowed ? s.eligibility : {}, s.budget?.budgets);
 }
