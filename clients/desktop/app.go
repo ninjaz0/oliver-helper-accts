@@ -507,7 +507,7 @@ func (s *Shell) windowOptions(name string, extra url.Values) application.Webview
 		o.Mac.TabbingMode = application.MacWindowTabbingModeDisallowed
 	case windowLogin:
 		o.Title = "登录 Oliver ACCTS"
-		o.Width, o.Height = 360, 460
+		o.Width, o.Height = 360, 508
 		o.MaximiseButtonState = application.ButtonDisabled
 		o.Mac.TitleBar = application.MacTitleBarHidden
 		o.Mac.TabbingMode = application.MacWindowTabbingModeDisallowed

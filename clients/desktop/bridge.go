@@ -57,6 +57,8 @@ type desktopState struct {
 	Platform               string            `json:"platform"`
 	Update                 updateState       `json:"update"`
 	CoreError              string            `json:"coreError,omitempty"`
+	// EgressNotice: the user has not been told about exit address observation.
+	EgressNotice bool `json:"egressNotice,omitempty"`
 }
 
 // Window names shared with the frontend's data-window attribute.
@@ -84,6 +86,7 @@ var shellMethods = map[string]bool{
 	"open_login_items_settings": true,
 	"get_quit_options":          true,
 	"get_desktop_state":         true,
+	"ack_egress_notice":         true,
 	"ui_ready":                  true,
 	"resize_popover":            true,
 	"open_window":               true,
@@ -148,7 +151,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		}
 	}
 	switch method {
-	case "record_ui_error", "get_pending_crashes", "preview_report", "submit_report", "dismiss_crash", "set_appearance", "set_launch_at_login", "get_snapshot", "export_diagnostics", "export_diagnostics_file", "reveal_export", "get_desktop_state", "get_background_state", "get_quit_options", "get_launch_at_login", "ui_ready", "resize_popover", "open_window", "close_window", "open_external", "quit_app":
+	case "record_ui_error", "get_pending_crashes", "preview_report", "submit_report", "dismiss_crash", "set_appearance", "set_launch_at_login", "get_snapshot", "export_diagnostics", "export_diagnostics_file", "reveal_export", "get_desktop_state", "ack_egress_notice", "get_background_state", "get_quit_options", "get_launch_at_login", "ui_ready", "resize_popover", "open_window", "close_window", "open_external", "quit_app":
 	// open_external only hands a validated https URL to the browser; read-only users
 	// need it to reach the portal and the installer the read-only text points them to.
 	default:
@@ -195,6 +198,9 @@ func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMes
 		}
 		return nil, err
 	}
+	if method == "login" {
+		b.ackEgressNotice() // the login window says it
+	}
 	if method == "update_preferences" {
 		if snap, ok := res.(agent.LocalSnapshot); ok && hasKey(params, "theme") {
 			b.host.applyTheme(normalizeTheme(snap.Config.Theme))
@@ -239,7 +245,10 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		}
 		return map[string]bool{"ok": true}, nil
 	case "get_desktop_state":
-		return b.host.desktopState(), nil
+		return b.desktopState(), nil
+	case "ack_egress_notice":
+		b.ackEgressNotice()
+		return b.desktopState(), nil
 
 	case "ui_ready":
 		var p struct {
@@ -294,7 +303,7 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 			b.mu.Lock()
 			b.prefill = p.Prefill
 			b.mu.Unlock()
-		case "", "update", "maintenance":
+		case "", "update", "maintenance", "privacy":
 		default:
 			return nil, errors.New("未知分区")
 		}

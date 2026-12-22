@@ -17,6 +17,9 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
 )
 
+// egressNotice is what the desktop client says when signing in.
+const egressNotice = "设备运行期间，服务器约每 5 秒记录一次本机的公网出口 IP 并估算地区，供平台管理员查看，保留 180 天。停止运行即停止记录。"
+
 func main() {
 	cfgDir, err := os.UserConfigDir()
 	if err != nil {
@@ -254,6 +257,7 @@ func main() {
 		}
 		fmt.Printf("设备注册成功！\n  设备 ID: %s\n  所属租户: %s\n  证书指纹: %s\n  下一步执行: accts-agent -server %q %srun\n",
 			devID, tenantName, fp[:16]+"...", *serverURL, hint)
+		fmt.Println(egressNotice)
 
 	case "renew":
 		rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -268,6 +272,7 @@ func main() {
 		d := agent.NewDaemon(*serverURL, hc, *stateDir, codexHomes)
 		d.PersonalStash = agent.NewPersonalStash(*stateDir)
 		log.Printf("Oliver ACCTS Agent 启动 (CODEX_HOME=%v, 指纹=%s...)", codexHomes, fp[:12])
+		log.Print(egressNotice)
 		ectx, cancel := context.WithCancel(ctx)
 		observed := make(chan struct{})
 		go func() {

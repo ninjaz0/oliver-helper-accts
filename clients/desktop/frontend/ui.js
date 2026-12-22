@@ -1099,6 +1099,15 @@ export function createSession(render) {
     update: null,
     coreError: '',
     get view() { return s.snap ? s.snap.view : null; },
+    /** Whether a signed-in user still has to be told about exit address observation. */
+    get egressNotice() { return !!(s.desktop?.egressNotice && s.snap?.enrolled); },
+    /** Hides that notice for good, after showing the details if wanted. */
+    async egressRead(details) {
+      if (details) call('open_window', { window: 'settings', tab: 'general', section: 'privacy' }).catch(() => {});
+      s.desktop = { ...s.desktop, egressNotice: false };
+      render();
+      call('ack_egress_notice').catch(() => {});
+    },
     async refresh() {
       try {
         const snap = await call('get_snapshot');

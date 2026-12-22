@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -61,6 +62,37 @@ func waitNotes(t *testing.T, dir, want string) {
 		if time.Now().After(until) || len(got) > len(want) {
 			t.Fatalf("helper runs %q, want %q", got, want)
 		}
+	}
+}
+
+// The login window explains observation. A user who was signed in before this
+// version existed gets a notice, once.
+func TestEgressNotice(t *testing.T) {
+	b, core, _ := newTestBridge(t)
+	b.fallback.Dir = t.TempDir()
+	pending := func() bool {
+		t.Helper()
+		s, err := bcall(t, b, "get_desktop_state", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.(desktopState).EgressNotice
+	}
+	if !pending() {
+		t.Fatal("no notice for a user of an earlier version")
+	}
+	core.errs["login"] = errors.New("账号或密码错误")
+	if _, err := bcall(t, b, "login", `{}`); err == nil || !pending() {
+		t.Fatal("a failed login counts", err)
+	}
+	delete(core.errs, "login")
+	if _, err := bcall(t, b, "login", `{}`); err != nil || pending() {
+		t.Fatal("told twice after signing in", err)
+	}
+
+	b.fallback.Dir = t.TempDir()
+	if s, err := bcall(t, b, "ack_egress_notice", ""); err != nil || s.(desktopState).EgressNotice || pending() {
+		t.Fatal("comes back after it was read", err)
 	}
 }
 

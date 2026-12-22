@@ -3,9 +3,32 @@ package main
 import (
 	"context"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"time"
 )
+
+// egressNoticeFile marks a user who has been told what exit address
+// observation does. The login window tells everyone who signs in. Those who
+// were signed in when this version arrived see a notice once.
+const egressNoticeFile = "egress-notice"
+
+func (b *Bridge) desktopState() desktopState {
+	s := b.host.desktopState()
+	if dir := b.fallback.Dir; dir != "" {
+		_, err := os.Stat(filepath.Join(dir, egressNoticeFile))
+		s.EgressNotice = os.IsNotExist(err)
+	}
+	return s
+}
+
+func (b *Bridge) ackEgressNotice() {
+	if dir := b.fallback.Dir; dir != "" {
+		// Without the file the notice comes back, which is all that happens.
+		_ = os.WriteFile(filepath.Join(dir, egressNoticeFile), nil, 0o600)
+	}
+}
 
 // egressHelperRetry is the wait after a helper that ended by itself.
 const egressHelperRetry = time.Minute
