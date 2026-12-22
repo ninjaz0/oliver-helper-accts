@@ -31,7 +31,7 @@
 | 21 短暂切换 | 自动 | `TestEveryChangeAndGapIsKept` 含设计稿中的示例表 | — |
 | 22 断档前后同址 | 自动、实跑 | 同上，恢复后另起一段 | — |
 | 23 崩溃与写入失败 | 自动、实跑 | `TestRestartRestoresTheTimeline`、`TestBusyDatabasesRefuseReports`、`TestOverloadIsRefusedInsteadOfQueued`、`TestFullDiskIsNotConfirmed`。负载中强杀服务端 8 次，4,718 个已确认样本全部在库，无重复和残缺记录 | — |
-| 24 地区 | 自动 | `TestRegionIsKeptPerSegment`、`TestDamagedOrMissingFileKeepsTheLastValidOne`、`TestInstallValidatesAndKeepsThePreviousFile`、`TestCorruptBytesNeverPanicOrHang` | 真实 DB-IP 文件抽样 |
+| 24 地区 | 自动、实跑 | `TestRegionIsKeptPerSegment`、`TestDamagedOrMissingFileKeepsTheLastValidOne`、`TestInstallValidatesAndKeepsThePreviousFile`、`TestCorruptBytesNeverPanicOrHang`。用 2026 年 12 月的真实 DB-IP 库实跑安装、20 万次随机查询和 18 个已知地址 | — |
 | 25 180 天 | 自动 | `TestWindowCutsRecordsAndEarlierAddresses`、`TestOpenRecordsSurviveTheRetentionLimit`、`TestShorterRangeShowsWhatReachesIn` | — |
 | 26 注销与删除 | 自动 | `TestDeletedUserBecomesUnreadableAtOnceAndIsErased`、`TestDevicesWithoutRecordsAreRemovedCompletely`、`TestAdminReads` | — |
 | 27 权限 | 自动 | `TestAddressesAndTicketsDoNotLeak`、`TestAdminReads`、`TestHistoryRejectsMixedQueries` | — |
@@ -47,3 +47,4 @@
 - **启动后恢复观测。** 停止期间的空白不算断档。再次启动且地址未变时另起一段，标为「重新开始」。
 - **会话配额。** 每台设备 10 分钟内最多 120 次协商，足够连续开关后台。
 - **地区库读取。** 仓库内自带只读解析，未增加第三方依赖。
+- **地区名称。** DB-IP City Lite 只有国家名带中文，省州和城市是英文，按「优先中文，其次英文」显示，例如「中国 · Zhejiang · Hangzhou」。香港、澳门、台湾在库中与国家并列，按原型显示在「中国」之下。

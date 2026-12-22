@@ -10,6 +10,7 @@ import (
 // language to a name; nil levels are left out.
 type MMDBPlace struct {
 	Country, Region, City map[string]string
+	ISO                   string // of the country, optional
 }
 
 // MMDBFile describes a synthetic region database for tests.
@@ -167,8 +168,14 @@ func (d *mmdbData) uint(kind int, v uint64) {
 	d.buf = append(d.buf, b...)
 }
 
-func (d *mmdbData) names(m map[string]string) {
-	d.header(7, 1)
+func (d *mmdbData) names(m map[string]string, iso string) {
+	if iso == "" {
+		d.header(7, 1)
+	} else {
+		d.header(7, 2)
+		d.str("iso_code")
+		d.str(iso)
+	}
 	d.str("names")
 	d.header(7, len(m))
 	for lang, name := range m {
@@ -192,15 +199,15 @@ func (d *mmdbData) place(p MMDBPlace) {
 	d.buf = append(d.buf, make([]byte, 8)...)
 	if p.Country != nil {
 		d.str("country")
-		d.names(p.Country)
+		d.names(p.Country, p.ISO)
 	}
 	if p.Region != nil {
 		d.str("subdivisions")
 		d.header(11, 1)
-		d.names(p.Region)
+		d.names(p.Region, "")
 	}
 	if p.City != nil {
 		d.str("city")
-		d.names(p.City)
+		d.names(p.City, "")
 	}
 }

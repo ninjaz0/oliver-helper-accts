@@ -163,6 +163,16 @@ func place(r *reader, addr netip.Addr) (Place, error) {
 	if subs, _ := rec["subdivisions"].([]any); len(subs) > 0 {
 		p.Region = name(subs[0])
 	}
+	// The files list these next to countries. The console shows them as the
+	// design does, for example 中国 · 台湾 · Taipei.
+	country, _ := rec["country"].(map[string]any)
+	iso, _ := country["iso_code"].(string)
+	if region := map[string]string{"HK": "香港", "MO": "澳门", "TW": "台湾"}[iso]; region != "" {
+		if p.City == "" {
+			p.City = p.Region
+		}
+		p.Country, p.Region = "中国", region
+	}
 	if p != (Place{}) {
 		p.Version = version(r)
 	}
