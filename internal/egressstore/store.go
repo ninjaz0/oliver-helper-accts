@@ -47,7 +47,10 @@ const (
 	sweepEvery = time.Second
 	sweepBatch = 200
 
-	writeSlots      = 512
+	// writeSlots bounds the memory of waiting requests: a thousand computers
+	// that all report both families in the same moment. That takes a fraction
+	// of maxQueue, which is the limit that matters on a slow disk.
+	writeSlots      = 2048
 	maintainEvery   = time.Hour
 	maintainBatch   = 500
 	maintainTimeout = 5 * time.Second
