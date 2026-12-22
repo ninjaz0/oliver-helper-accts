@@ -19,20 +19,20 @@
 | 07 只看 ACCTS 入口 | 自动 | 模拟网络中出现任何其他目标即失败。页面注明「ACCTS 入口观测」和分流限制 | 分流环境真机 |
 | 08 每轮每族一次请求 | 自动 | `TestEgressKeepsItsPace` 每族 12 轮 12 次，协商单独计数。`TestEgressWithOneFamily` 只有 IPv4 时每轮一次 | — |
 | 09 入口配置有误 | 自动、实跑 | `TestEntrySelfCheckFindsMistakes` 8 种错误，`TestEntrySelfCheckReadsPublishedRecords` 解析。用真实 Caddy 和 nginx 跑通文档中的配置，漏加来源头时能报出 | 正式入口从外网核验 |
-| 10 单栈与转换网络 | 自动 | `TestOneFamilyWithoutEntry`、`TestSourceOfAReport` 按实际族核对，错族不入库。`TestEgressBehindATranslatingGateway` 纯 IPv6 网络经转换网关到达 IPv4 入口 | 真实的 NAT64 网络 |
+| 10 单栈与转换网络 | 自动 | `TestOneFamilyWithoutEntry`、`TestSourceOfAReport` 按实际族核对，错族不入库。`TestEgressBehindATranslatingGateway` 纯 IPv6 网络经转换网关到达 IPv4 入口，`TestEgressStartsOverAtOnceWithOneFamily` 单栈设备的恢复速度 | 真实的 NAT64 网络 |
 | 11 代理 | 自动 | `TestEgressGoesThroughTheProxy` 仅 IPv4 的 CONNECT 和 SOCKS5 代理到 IPv6 入口，故障不直连，`TestEgressChecksTheEntryCertificate` | 系统代理和代理例外真机 |
 | 12 换址及时出现 | 自动、实跑 | `TestEgressKeepsItsPace` 每轮新连接，`TestEveryChangeAndGapIsKept`。实跑换址在下一轮出现 | — |
 | 13 伪造来源 | 自动 | `TestSourceOfAReport`、`TestEgressSettings`，自检每 5 分钟发送伪造头 | 正式反向代理 |
 | 14 规范化与特殊地址 | 自动 | `TestPublicNormalisesAndFiltersAddresses`、`TestInvalidSamplesNeverReachTheDatabase` | — |
 | 15 凭据不外泄 | 自动 | 模拟入口检查无主凭据、Cookie、证书，`TestEgressEntryCannotRedirect`、`TestTrustedEntryOnlyAllowsNamesDerivedFromTheServer`、`TestTicketsOpenNothingElse` | — |
-| 16 固定节拍 | 自动 | `TestEgressKeepsItsPace` 分别卡住拨号、握手、响应 | — |
+| 16 固定节拍 | 自动 | `TestEgressKeepsItsPace` 分别卡住拨号（含解析）、握手、响应，`TestEgressGivesUpOnASilentProxy` 卡住代理的 CONNECT 和 SOCKS5 协商 | — |
 | 17 休眠与限流 | 自动 | `TestEgressAfterSleep`、`TestEgressSkipsMissedRounds`、`TestEgressHonoursRateLimits`、`TestEgressNegotiationLimitHolds`、`TestEgressOutage`、`TestEgressAnswerCutOff` | 真机合盖休眠 |
 | 18 去重与迟到 | 自动 | `TestFamiliesSettleIndependently`、`TestRoundsOutsideTheScheduleAreRefused` | — |
 | 19 单族失联 | 自动 | `TestFamiliesSettleIndependently`、`TestSecondFamilyMayFollowUntilTheEarlierDeadline` | — |
 | 20 两族都没有请求 | 自动、实跑 | `TestSilenceOpensOneGapFromTheFirstMissingRound`、`TestStoppingOnPurposeLeavesNoGap` | — |
 | 21 短暂切换 | 自动 | `TestEveryChangeAndGapIsKept` 含设计稿中的示例表 | — |
 | 22 断档前后同址 | 自动、实跑 | 同上，恢复后另起一段 | — |
-| 23 崩溃与写入失败 | 自动、实跑 | `TestRestartRestoresTheTimeline`、`TestClockPutBackBeforeARestart`、`TestSweepAlwaysEnds`、`TestBusyDatabasesRefuseReports`、`TestOverloadIsRefusedInsteadOfQueued`、`TestFullDiskIsNotConfirmed`。负载中强杀服务端 8 次，4,718 个已确认样本全部在库，无重复和残缺记录 | — |
+| 23 崩溃与写入失败 | 自动、实跑 | `TestRestartRestoresTheTimeline`、`TestClockPutBackBeforeARestart`、`TestClockCorrectionKeepsRecordsInOrder`、`TestSweepAlwaysEnds`、`TestBusyDatabasesRefuseReports`、`TestOverloadIsRefusedInsteadOfQueued`、`TestFullDiskIsNotConfirmed`。负载中强杀服务端 8 次，4,718 个已确认样本全部在库，无重复和残缺记录 | — |
 | 24 地区 | 自动、实跑 | `TestRegionIsKeptPerSegment`、`TestDamagedOrMissingFileKeepsTheLastValidOne`、`TestInstallValidatesAndKeepsThePreviousFile`、`TestCorruptBytesNeverPanicOrHang`。用 2026 年 12 月的真实 DB-IP 库实跑安装、20 万次随机查询和 18 个已知地址 | — |
 | 25 180 天 | 自动 | `TestWindowCutsRecordsAndEarlierAddresses`、`TestOpenRecordsSurviveTheRetentionLimit`、`TestShorterRangeShowsWhatReachesIn`、`TestCurrentKeepsWithinTheRetention`、`TestPagesWhileTheWindowMoves`、`TestHistoryMatchesASimpleFilter` 随机历史对比 | — |
 | 26 注销与删除 | 自动 | `TestDeletedUserBecomesUnreadableAtOnceAndIsErased`、`TestDevicesWithoutRecordsAreRemovedCompletely`、`TestAdminReads` | — |
@@ -46,7 +46,7 @@
 - **只观测 IPv4。** 见上。设计稿中的双入口域名、防火墙和 AAAA 记录首版都不需要。
 - **首轮放宽到 5 秒。** 每个会话的第一轮要先建立到入口的连接，允许在会话就绪后 5 秒内到达，之后各轮仍为预计时间加 3 秒。
 - **新增「未观测到」。** 本次运行开始后一直没有收到某族的样本，单独标为「未观测到」，与中途出现的「观测断档」区分。
-- **有序交接不产生断档。** 每个采集者正常停止时都结束自己的会话。8 秒内有新会话开始就接着原来的记录，不另起一段。崩溃和强杀不发送结束，仍由服务端超时开断档。
+- **有序交接不产生断档。** 每个采集者正常停止时都结束自己的会话。距最后一次样本 8 秒内有新会话开始，就接着原来的记录，不另起一段。崩溃和强杀不发送结束，仍由服务端超时开断档。
 - **启动后恢复观测。** 停止期间的空白不算断档。再次启动且地址未变时另起一段，标为「重新开始」。
 - **撤销与写入用一把读写锁排队**，没有按设备分锁。两个数据库本来就各只有一个连接，分锁不会更快。撤销最多等待在途请求 2 秒。
 - **会话配额。** 每台设备 10 分钟内最多 120 次协商，足够连续开关后台。

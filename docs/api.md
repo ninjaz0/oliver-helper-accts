@@ -602,7 +602,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 
 ## 出口 IP 观测
 
-规则见[设计](egress-ip/README.md)，参数和入口要求见[部署与维护](egress-ip/operations.md)。未启用时，设备接口返回 `{"enabled":false}`，管理接口返回 `{"enabled":false,"serverTime":"…"}`。时间为带毫秒的 RFC 3339 UTC。完整地址只出现在下面的 `current` 和 `history` 中，不进入 `/api/state`、用户门户和设备响应。
+规则见[设计](egress-ip/README.md)，参数和入口要求见[部署与维护](egress-ip/operations.md)。未启用时，设备接口返回 `{"enabled":false,"retryAfterMs":600000}`，管理接口返回 `{"enabled":false,"serverTime":"…"}`。时间为带毫秒的 RFC 3339 UTC。完整地址只出现在下面的 `current` 和 `history` 中，不进入 `/api/state`、用户门户和设备响应。
 
 ### 设备接口
 
@@ -630,7 +630,8 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 
 - **`GET /api/admin/egress/current`**：传 `tenantId`，或最多 200 个以逗号分隔的 `deviceIds`，二选一。
   - 返回 `{enabled, problem, serverTime, revision, entries, geo, devices, past}`。`revision` 和 `past`（已退出但仍有记录的设备）只在按用户查询时返回。
-  - `entries[].state` 为 `ok`、`problem`（附 `reason`）、`unknown`（尚未自检）或 `unconfigured`。
+  - `entries[].state` 为 `ok`、`problem`（附 `reason`）、`unknown`（尚未自检）或 `unconfigured`，`checkedAt` 为最近一次自检时间。
+  - `devices[].active` 表示设备已登录且用户未暂停。
   - `devices[].families[].state` 为 `seen`（附 `ip`、`place`、`firstSeen`、`lastSeen`）、`waiting`（本轮待测）、`unknown`（附 `since`）、`stopped`、`never`（从未上报）或 `unconfigured`。`record` 对应历史中未结束的记录。早于 180 天的 `firstSeen` 和 `since` 不返回。
 - **`GET /api/admin/egress/history`**：必传 `tenantId`，可选 `deviceId`、`family`（4 或 6）、`days`（1 至 180）、`limit`（默认 20，最多 100）、`cursor`。
   - 返回 `{enabled, records, next, total, totalMore, revision, from, asOf}`，按开始时间倒序。`next` 只能用于相同的查询条件。

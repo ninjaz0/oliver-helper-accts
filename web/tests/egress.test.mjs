@@ -141,6 +141,31 @@ test('a failed refresh hides the present addresses and keeps the history with a 
   assert.equal(s.model.failed, '观测库无法打开');
 });
 
+test('a history that could not be read comes back by itself', async (t) => {
+  const s = server(t);
+  s.model.open({ tenantId: 'anna' });
+  (await s.next('history')).fail(503, '出口观测暂不可读');
+  await s.reply('current', present('223.5.5.42'));
+  assert.equal(s.model.history.page, null);
+  assert.match(s.model.history.failed, /暂不可读/);
+  s.model.read(true);
+  await s.reply('current', present('223.5.5.42'));
+  await s.reply('history', page());
+  assert.equal(s.model.history.failed, '');
+  assert.equal(s.model.history.page.records.length, 1);
+});
+
+test('a server that does not observe is asked once', async (t) => {
+  const s = server(t);
+  s.model.open({ devices: ['d1'] });
+  await s.reply('current', { enabled: false, serverTime: at });
+  s.clock = 60000;
+  s.model.read(true);
+  assert.equal(s.calls.length, 0);
+  s.model.read();
+  assert.equal(s.calls.length, 1, 'the refresh button asks again');
+});
+
 test('a session without the role loses all addresses at once', async (t) => {
   const s = await opened(t);
   s.model.read(true);

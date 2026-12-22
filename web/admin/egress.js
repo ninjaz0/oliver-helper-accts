@@ -56,6 +56,8 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
   }
 
   async function read(poll = false) {
+    // Observation is switched on with a restart of the server, not in between.
+    if (poll && m.current?.enabled === false) return;
     if (m.current && now() - okAt > STALE) {
       m.current = null;
       changed();
@@ -95,6 +97,7 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
   // follow carries what is new in the present over to the history on screen.
   function follow(got) {
     const h = m.history;
+    if (h?.failed && !h.page && !paging) load(true); // The server is back.
     if (!h?.page) return;
     const seen = new Map((got.devices || []).flatMap((d) => d.families || []).map((f) => [f.record, f.lastSeen]));
     for (const r of h.page.records) {
@@ -476,10 +479,7 @@ export function createEgressAdmin({ workspace, snapshot, rerender, refreshState 
     // enabled says whether the device list has the column.
     get enabled() { return model.enabled; },
     choose(tenantId, deviceId = '') { chosen = { tenantId, deviceId }; close(); },
-    refresh() {
-      if (model.target) model.read(true);
-      if (model.history?.failed) model.turn();
-    },
+    refresh() { if (model.target) model.read(); },
     list, user, close, reset,
   };
 }
