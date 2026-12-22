@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
@@ -49,7 +50,8 @@ type accountLock struct {
 
 // Coordinator serializes per-account token operations and runs background maintenance loops.
 type Coordinator struct {
-	Recorder interface {
+	exclusiveQueued atomic.Int64
+	Recorder        interface {
 		Record(context.Context, string, string, string, map[string]string)
 		RecoverGo(string)
 	}
@@ -392,42 +394,56 @@ func (c *Coordinator) broadcastModeATokens(acc store.Account, bundle vault.Token
 // sendTokens revalidates the exact grant after loading credentials. Never
 // substitute a replacement grant or replay an acknowledged lease backup.
 func (c *Coordinator) sendTokens(g store.Grant, acc store.Account, bundle vault.TokenBundle) bool {
+	return c.sendTokensWithStatus(g, acc, bundle) == hub.SendQueued
+}
+
+func (c *Coordinator) sendTokensWithStatus(g store.Grant, acc store.Account, bundle vault.TokenBundle) hub.SendStatus {
 	session := c.hub.Current(g.DeviceID)
 	d, err := c.store.DispatchState(g.DeviceID)
 	if err != nil || !d.Enabled || !session.Activated || session.Protocol < d.Protocol || d.Excluded == acc.ID {
-		return false
+		return hub.SendOffline
 	}
 	cur, valid, err := c.store.CheckActiveGrantValid(g.DeviceID)
 	if err != nil || !valid || cur.ID != g.ID || cur.AccountID != acc.ID || cur.Status != store.GrantStatusActive {
-		return false
+		return hub.SendMismatch
 	}
 	if session.Protocol >= 2 && (session.GrantID != cur.ID || session.Seq != cur.DeviceSeq) {
 		// A renewal may advance the device sequence without replacing the login.
 		if session.GrantID == cur.ID && c.hub.OfferChange(session, cur.ID, *cur) {
-			return true
+			return hub.SendQueued
 		}
 		// A different ID needs an explicit rotation from PushReplacement.
 		c.hub.SendTo(g.DeviceID, session.ID, hub.ServerMessage{Type: "grants_updated", DeviceSeq: cur.DeviceSeq})
 		c.hub.Retire(g.DeviceID, session)
-		return false
+		return hub.SendMismatch
 	}
 	if cur.Kind == store.GrantLease {
 		if acc.RefreshOwner != store.DeviceOwner(g.DeviceID) || acc.Mode != store.ModeLeased {
-			return false
+			return hub.SendMismatch
 		}
 		if cur.LastAckGeneration > 0 {
 			if _, _, err := c.store.CheckDelivery(g.DeviceID, g.ID, cur.DeviceSeq, acc.Generation, true, false); err != nil {
-				return false
+				return hub.SendMismatch
 			}
-			return c.hub.SendTo(g.DeviceID, session.ID, hub.BuildGrantState(*cur, acc, false))
+			return c.hub.SendToWithStatus(g.DeviceID, session.ID, hub.BuildGrantState(*cur, acc, false))
 		}
 	} else if acc.Mode != store.ModeShared || acc.RefreshOwner != store.RefreshOwnerServer {
-		return false
+		return hub.SendMismatch
 	}
 	if err := c.store.PreparePush(g.DeviceID, g.ID, cur.DeviceSeq, acc.Generation); err != nil {
-		return false
+		return hub.SendMismatch
 	}
-	return c.hub.SendTo(g.DeviceID, session.ID, hub.BuildTokenPush(*cur, acc, bundle))
+	return c.hub.SendToWithStatus(g.DeviceID, session.ID, hub.BuildTokenPush(*cur, acc, bundle))
+}
+
+// GrantIssueResult separates the committed grant state from the subsequent
+// device delivery outcome so a post-commit delivery issue never hides a commit.
+type GrantIssueResult struct {
+	Grant          store.Grant
+	Account        store.Account
+	Pushed         bool
+	DeliveryState  string // standby | queued | offline | queue_full | prep_failed
+	DeliveryReason string
 }
 
 // IssueGrant issues a custom-duration grant; see IssueGrantTerm.
@@ -438,6 +454,13 @@ func (c *Coordinator) IssueGrant(ctx context.Context, accountID, deviceID, kind,
 // IssueGrantTerm persists a pre-lease rotation independently of the grant transaction.
 // A device or quota race can fail the handoff but cannot roll back the new RT.
 func (c *Coordinator) IssueGrantTerm(ctx context.Context, accountID, deviceID, kind, scopeTenantID string, term store.GrantTerm, actor string) (store.Grant, store.Account, bool, error) {
+	res, err := c.IssueGrantTermWithStatus(ctx, accountID, deviceID, kind, scopeTenantID, term, actor)
+	return res.Grant, res.Account, res.Pushed, err
+}
+
+// IssueGrantTermWithStatus commits the grant and reports post-commit delivery
+// separately instead of failing the HTTP request after the database commit.
+func (c *Coordinator) IssueGrantTermWithStatus(ctx context.Context, accountID, deviceID, kind, scopeTenantID string, term store.GrantTerm, actor string) (GrantIssueResult, error) {
 	defer c.lockAccount(accountID)()
 	var g store.Grant
 	var acc store.Account
@@ -446,66 +469,108 @@ func (c *Coordinator) IssueGrantTerm(ctx context.Context, accountID, deviceID, k
 	switch kind {
 	case store.GrantShare:
 		g, acc, err = c.store.CreateShareGrantTerm(accountID, deviceID, scopeTenantID, term, actor)
-		if err == nil {
-			acc, bundle, err = c.store.GetAccountTokens(accountID)
+		if err != nil {
+			return GrantIssueResult{}, err
 		}
+		if g.Status == store.GrantStatusStandby {
+			c.hub.Send(g.DeviceID, hub.ServerMessage{Type: "grants_updated"})
+			return GrantIssueResult{Grant: g, Account: acc, Pushed: false, DeliveryState: "standby"}, nil
+		}
+		var loaded store.Account
+		loaded, bundle, err = c.store.GetAccountTokens(accountID)
+		if err != nil {
+			c.reportError(accountID, "授权已提交但读取下发材料失败: "+oauth.SanitizeError(err))
+			return GrantIssueResult{
+				Grant:          g,
+				Account:        acc,
+				Pushed:         false,
+				DeliveryState:  "prep_failed",
+				DeliveryReason: "授权已提交，但设备下发准备失败，请稍后刷新核对",
+			}, nil
+		}
+		acc = loaded
 	case store.GrantLease:
 		_, pre, err := c.store.ValidateGrantPreconditionsTerm(accountID, deviceID, kind, scopeTenantID, term)
 		if err != nil {
-			return g, acc, false, err
+			return GrantIssueResult{}, err
 		}
 		current, old, err := c.store.GetAccountTokens(accountID)
 		if err != nil {
-			return g, acc, false, err
+			return GrantIssueResult{}, err
 		}
 		if current.Generation != pre.Generation || current.Mode != store.ModeIdle {
-			return g, acc, false, store.ErrGenerationConflict
+			return GrantIssueResult{}, store.ErrGenerationConflict
 		}
 		rotatedGen, res, err := c.refreshLocked(ctx, current, old, "独占租约发放前强刷", true)
 		if err != nil {
-			return g, acc, false, err
+			return GrantIssueResult{}, err
 		}
 		bundle = res.Bundle
 		leased, updated, grantErr := c.store.CreateLeaseGrantTerm(accountID, deviceID, scopeTenantID, term, rotatedGen, bundle, res.ATExpiresAt, actor)
 		if grantErr != nil {
-			return leased, updated, false, grantErr
+			return GrantIssueResult{}, grantErr
 		}
 		g, acc = leased, updated
 	default:
-		return g, acc, false, fmt.Errorf("%w: 无效的授权模式，仅支持 share 或 lease", store.ErrInvalid)
+		return GrantIssueResult{}, fmt.Errorf("%w: 无效的授权模式，仅支持 share 或 lease", store.ErrInvalid)
 	}
-	if err != nil {
-		return g, acc, false, err
-	}
-	if g.Status == store.GrantStatusStandby {
-		c.hub.Send(g.DeviceID, hub.ServerMessage{Type: "grants_updated"})
-		return g, acc, false, nil
-	}
-	pushed := c.sendTokens(g, acc, bundle)
+	status := c.sendTokensWithStatus(g, acc, bundle)
+	pushed := status == hub.SendQueued
 	if g.DemotedGrantID != "" {
 		c.hub.Send(g.DeviceID, hub.ServerMessage{Type: "grants_updated"})
 	}
-	return g, acc, pushed, nil
+	deliveryState := "offline"
+	deliveryReason := ""
+	switch status {
+	case hub.SendQueued:
+		deliveryState = "queued"
+	case hub.SendQueueFull:
+		deliveryState = "queue_full"
+		deliveryReason = "授权已提交，但设备消息队列已满，请稍后确认同步状态"
+		c.reportError(accountID, "授权已提交但设备消息队列已满")
+	case hub.SendMismatch:
+		deliveryState = "offline"
+		deliveryReason = "授权已提交，等待设备同步最新会话"
+	default:
+		deliveryState = "offline"
+	}
+	return GrantIssueResult{
+		Grant:          g,
+		Account:        acc,
+		Pushed:         pushed,
+		DeliveryState:  deliveryState,
+		DeliveryReason: deliveryReason,
+	}, nil
 }
 
 // PushCurrentStateToDevice sends no credentials for invalid or returning grants.
 func (c *Coordinator) PushCurrentStateToDevice(deviceID string) bool {
+	return c.PushCurrentStateToDeviceWithStatus(deviceID) == hub.SendQueued
+}
+
+func (c *Coordinator) PushCurrentStateToDeviceWithStatus(deviceID string) hub.SendStatus {
 	g, valid, err := c.store.CheckActiveGrantValid(deviceID)
 	if err != nil || g == nil {
-		return false
+		return hub.SendOffline
 	}
 	if g.Status == store.GrantStatusReturning {
-		return c.sendLeaseReturn(*g)
+		return c.sendLeaseReturnWithStatus(*g)
 	}
 	if !valid {
-		return false
+		return hub.SendMismatch
 	}
 	if g.Kind == store.GrantLease && g.LastAckGeneration > 0 {
 		acc, err := c.store.GetAccount(g.AccountID)
-		return err == nil && c.sendTokens(*g, acc, vault.TokenBundle{})
+		if err != nil {
+			return hub.SendOffline
+		}
+		return c.sendTokensWithStatus(*g, acc, vault.TokenBundle{})
 	}
 	acc, bundle, err := c.store.DeliveryTokens(g.AccountID, g.TenantID)
-	return err == nil && c.sendTokens(*g, acc, bundle)
+	if err != nil {
+		return hub.SendOffline
+	}
+	return c.sendTokensWithStatus(*g, acc, bundle)
 }
 
 // SyncGrantTerms tells devices whose grant end time changed (pool renewal or
@@ -519,14 +584,18 @@ func (c *Coordinator) SyncGrantTerms(deviceIDs []string) {
 }
 
 func (c *Coordinator) sendLeaseReturn(g store.Grant) bool {
+	return c.sendLeaseReturnWithStatus(g) == hub.SendQueued
+}
+
+func (c *Coordinator) sendLeaseReturnWithStatus(g store.Grant) hub.SendStatus {
 	acc, err := c.store.GetAccount(g.AccountID)
 	if err != nil || acc.RefreshOwner != store.DeviceOwner(g.DeviceID) {
-		return false
+		return hub.SendMismatch
 	}
 	msg := hub.BuildGrantState(g, acc, false)
 	msg.Type = "lease_return"
 	msg.Reason = "租约已到期或被管理员收回，请上传最新凭据并清空本地文件"
-	return c.hub.Send(g.DeviceID, msg)
+	return c.hub.SendWithStatus(g.DeviceID, msg)
 }
 
 // CheckAccountUsage probes /backend-api/wham/usage (L2), persists the quota
@@ -535,16 +604,26 @@ func (c *Coordinator) CheckAccountUsage(ctx context.Context, accountID string) (
 	return c.checkUsageHealth(ctx, accountID)
 }
 
-// RefreshUsageBatch probes /wham/usage concurrently (bounded to 4 workers) for accounts whose
-// quota snapshot is missing or older than minAge. If accountIDs is non-empty, restricts to those IDs.
-func (c *Coordinator) RefreshUsageBatch(ctx context.Context, accountIDs []string, minAge time.Duration) (checked, failed int) {
+// RefreshUsageBatch preserves the original counters for existing callers.
+func (c *Coordinator) RefreshUsageBatch(ctx context.Context, accountIDs []string, minAge time.Duration) (int, int) {
+	checked, failed, _, _ := c.RefreshUsageBatchResult(ctx, accountIDs, minAge)
+	return checked, failed
+}
+
+// RefreshUsageBatchResult treats only a nil scope as platform-wide. Skipped
+// includes ineligible, fresh or busy IDs within an explicit tenant scope.
+func (c *Coordinator) RefreshUsageBatchResult(ctx context.Context, accountIDs []string, minAge time.Duration) (checked, failed, skipped int, err error) {
+	if accountIDs != nil && len(accountIDs) == 0 {
+		return 0, 0, 0, nil
+	}
 	staleSec := int64(minAge.Seconds())
 	if staleSec < 0 {
 		staleSec = 0
 	}
 	candidates, err := c.store.ListQuotaCandidates(staleSec)
 	if err != nil {
-		return 0, 0
+		c.reportError("", "查额候选列表读取失败")
+		return 0, 0, 0, err
 	}
 	var allow map[string]struct{}
 	if accountIDs != nil {
@@ -562,8 +641,9 @@ func (c *Coordinator) RefreshUsageBatch(ctx context.Context, accountIDs []string
 		}
 		ids = append(ids, acc.ID)
 	}
-	if len(ids) == 0 {
-		return 0, 0
+	total := len(ids)
+	if allow != nil {
+		total = len(allow)
 	}
 
 	sem := make(chan struct{}, 4)
@@ -608,7 +688,7 @@ func (c *Coordinator) RefreshUsageBatch(ctx context.Context, accountIDs []string
 		})
 	}
 	wg.Wait()
-	return checked, failed
+	return checked, failed, total - checked - failed, nil
 }
 
 // RunTick executes one refresh + expiry cycle (exported for deterministic tests).
@@ -737,6 +817,7 @@ func (c *Coordinator) ReconcileManagedTenants(ctx context.Context) {
 func (c *Coordinator) runQuotaPass(ctx context.Context) {
 	candidates, err := c.store.ListQuotaCandidates(int64(c.cfg.QuotaStaleAfter.Seconds()))
 	if err != nil {
+		c.reportError("", "定时查额候选列表读取失败")
 		return
 	}
 	for _, acc := range candidates {
@@ -787,3 +868,5 @@ func (c *Coordinator) reportError(id, msg string) {
 		c.Recorder.Record(context.Background(), "error", "scheduler", msg, map[string]string{"accountId": id})
 	}
 }
+
+func (c *Coordinator) ExclusiveQueued() int64 { return c.exclusiveQueued.Load() }

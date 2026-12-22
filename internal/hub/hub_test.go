@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"encoding/json"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -229,5 +230,18 @@ func TestLiveGrantChangeIsBoundAndSingleUse(t *testing.T) {
 				t.Fatal("invalid or replayed offer")
 			}
 		})
+	}
+}
+
+func TestNegativeReturnAckIsExplicit(t *testing.T) {
+	raw, err := json.Marshal(AgentMessage{Type: "return_ack", OK: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ack struct {
+		OK *bool `json:"ok"`
+	}
+	if err = json.Unmarshal(raw, &ack); err != nil || ack.OK == nil || *ack.OK {
+		t.Fatalf("%s %v", raw, err)
 	}
 }

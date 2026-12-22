@@ -1285,7 +1285,7 @@ func TestIngestLastSyncOnlyWhenSynced(t *testing.T) {
 	s.SetNow(fixedClock(syncAt))
 	ingest(t, s, "t1", "dev-a", mkEvent("first", "g1", baseNow.Add(-time.Minute), 1, 10, 5))
 	rows, _ := s.TenantDeviceStatuses("t1")
-	if len(rows) != 1 || rows[0].LastSyncAt != syncAt.Unix() || rows[0].CollectionState != usage.StateActive {
+	if len(rows) != 1 || rows[0].LastSyncAt != syncAt.Unix() || rows[0].CollectionState != usage.StatePartial || rows[0].StatusReportedAt != 0 {
 		t.Fatalf("first batch before status: %+v", rows)
 	}
 	s.SetNow(fixedClock(syncAt.Add(time.Hour)))
@@ -1355,5 +1355,93 @@ func TestSummaryDeviceCountersRespectEstimatedFilter(t *testing.T) {
 		if err != nil || sum.Estimated.EventCount != 2 || sum.Formal.EventCount != 0 || sum.ActiveDevices != want || sum.ConflictEvents != int64(want) || sum.PayloadConflicts != int64(want) {
 			t.Fatalf("includeEstimated=%t: %+v %v", include, sum, err)
 		}
+	}
+}
+
+func TestReportSnapshotDuringLateIngest(t *testing.T) {
+	s := newStore(t)
+	f := wideFilter()
+	f.By = ByModel
+	at := baseNow.Add(-time.Hour)
+	ingest(t, s, "t", "d", mkEvent("estimate", "g1", at, usage.QualityObservedEstimated, 40, 10))
+	done := make(chan error, 1)
+	go func() {
+		for i := range 60 {
+			e := mkEvent(fmt.Sprint(i), "g1", at, usage.QualityObservedHigh, 100, 5)
+			e.Model = fmt.Sprintf("m%d", i%3)
+			if _, err := s.IngestBatch("t", "d", usage.UsageBatchRequest{KeyVersion: s.KeyVersion(), Events: []usage.WireUsageEvent{e}}, defaultGrants()); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	for range 60 {
+		r, err := s.TenantReport("t", f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var daily, groups UsageTotals
+		add := func(a *UsageTotals, b UsageTotals) {
+			a.add(tokenSums{n: b.EventCount, inp: b.Input, cached: b.CachedInput, cacheWrite: b.CacheWriteInput, outp: b.Output, reasoning: b.ReasoningOutput})
+		}
+		for _, p := range r.Daily {
+			add(&daily, p.Formal)
+		}
+		for _, p := range r.Breakdown {
+			add(&groups, p.Formal)
+		}
+		if daily != groups || daily != r.Summary.Formal || daily.CacheWriteInput != daily.EventCount*10 || r.Summary.Estimated.ObservedTotal != 50 {
+			t.Fatal(r)
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.TenantReport("", f); !errors.Is(err, ErrTenantRequired) {
+		t.Fatal(err)
+	}
+}
+
+func TestReportTimeIndependentOfBatch(t *testing.T) {
+	s := newStore(t)
+	e := mkEvent("old", "g1", baseNow.Add(-time.Hour), 1, 10, 1)
+	ingest(t, s, "t", "d", e)
+	get := func() DeviceStatusRow {
+		rows, err := s.TenantDeviceStatuses("t")
+		if err != nil || len(rows) != 1 {
+			t.Fatal(rows, err)
+		}
+		return rows[0]
+	}
+	if x := get(); x.StatusReportedAt != 0 || x.CollectionState == usage.StateActive {
+		t.Fatal(x)
+	}
+	if err := s.UpsertDeviceStatus("t", "d", usage.UsageStatusRequest{State: usage.StateActive, CoveredSeconds24h: 900}, false); err != nil {
+		t.Fatal(err)
+	}
+	s.SetNow(fixedClock(baseNow.Add(collectorTimeout)))
+	ingest(t, s, "t", "d", e)
+	ingest(t, s, "t", "d", mkEvent("new", "g1", baseNow, 1, 10, 1))
+	if x := get(); x.StatusReportedAt != baseNow.Unix() || x.LastSyncAt != s.Now().Unix() || x.CollectionState != usage.StatePartial || x.CoveredSeconds24h != 900 {
+		t.Fatal(x)
+	}
+}
+
+func TestLegacyStatusMigrationDoesNotInventSampleTime(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.db")
+	s := openAt(t, path, "inst", "secret", baseNow)
+	if err := s.UpsertDeviceStatus("t", "d", usage.UsageStatusRequest{State: usage.StateActive, CoveredSeconds24h: 123}, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("ALTER TABLE usage_device_status DROP COLUMN status_reported_at"); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = openAt(t, path, "inst", "secret", baseNow)
+	defer s.Close()
+	rows, err := s.TenantDeviceStatuses("t")
+	if err != nil || len(rows) != 1 || rows[0].StatusReportedAt != 0 || rows[0].LastSyncAt != baseNow.Unix() || rows[0].CoveredSeconds24h != 123 || rows[0].CollectionState != usage.StatePartial {
+		t.Fatal(rows, err)
 	}
 }

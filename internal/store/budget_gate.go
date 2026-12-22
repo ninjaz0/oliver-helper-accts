@@ -18,6 +18,60 @@ func budgetPoolQ(q BudgetQuery, tenant string) (string, error) {
 func (s *Store) CheckBudget(tenant, account, kind string) error {
 	return budgetCheckQ(s.db, tenant, account, kind, s.Now().Unix())
 }
+
+// AccountEligibility summarizes read-only A-mode grant and swap-out eligibility
+// derived from the same health and budget gate rules enforced at write time.
+type AccountEligibility struct {
+	AccountID  string `json:"accountId"`
+	CanGrant   bool   `json:"canGrant"`
+	CanSwapOut bool   `json:"canSwapOut"`
+	Code       string `json:"code,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+}
+
+// EvaluateAccountEligibility evaluates visible accounts for tenantID without
+// disclosing hidden accounts or pool rules.
+func (s *Store) EvaluateAccountEligibility(tenantID string, accountIDs []string) (map[string]AccountEligibility, error) {
+	out := make(map[string]AccountEligibility, len(accountIDs))
+	if tenantID == "" || len(accountIDs) == 0 {
+		return out, nil
+	}
+	now := s.Now().Unix()
+	for _, aid := range accountIDs {
+		var health, dispatchMode, mode, owner string
+		err := s.db.QueryRow(
+			`SELECT health_status, dispatch_mode, mode, refresh_owner FROM accounts WHERE exclusive_id IS NULL AND id=?`, aid,
+		).Scan(&health, &dispatchMode, &mode, &owner)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return nil, err
+		}
+		res := AccountEligibility{AccountID: aid, CanGrant: true, CanSwapOut: true}
+		if err := checkGrantHealth(health); err != nil {
+			res.CanGrant = false
+			res.Code = DenialCode(err)
+			res.Reason = err.Error()
+			out[aid] = res
+			continue
+		}
+		if dispatchMode == GrantShare {
+			if _, _, err := budgetGate(s.db, tenantID, aid, now, false); err != nil {
+				res.CanGrant = false
+				res.Code = DenialCode(err)
+				res.Reason = err.Error()
+				// Pool-level exhaustion or missing verification blocks swapping too;
+				// single-account exhaustion still allows swapping out to another account.
+				if errors.Is(err, ErrPoolBudget) || errors.Is(err, ErrBudgetData) || errors.Is(err, ErrForbidden) {
+					res.CanSwapOut = false
+				}
+			}
+		}
+		out[aid] = res
+	}
+	return out, nil
+}
 func budgetCheckQ(q BudgetQuery, tenant, account, kind string, now int64) error {
 	if kind != GrantShare {
 		return nil

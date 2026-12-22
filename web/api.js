@@ -6,11 +6,24 @@ export class APIError extends Error {
     super(message || '请求失败');
     this.name = 'APIError';
     this.status = status;
-    this.reason = data?.reason;
-    this.flow = data?.flow;
+    for (const key of ['reason', 'flow', 'code', 'impact', 'imported', 'failed', 'details', 'currentStatus']) {
+      if (data && Object.hasOwn(data, key)) this[key] = data[key];
+    }
   }
 }
 
+const noticeKey = 'accts-session-notice';
+export function consumeSessionChangeNotice() {
+  try {
+    const reason = window.sessionStorage.getItem(noticeKey);
+    window.sessionStorage.removeItem(noticeKey);
+    if (reason === 'changed') return '其他标签页已变更会话，未提交内容已清除。';
+    if (reason === 'restored') return '已从历史记录恢复并重新核对会话，未提交内容已清除。';
+  } catch { /* storage disabled */ }
+  return '';
+}
+
+let loginGeneration = 0;
 let unauthorizedHandler = null;
 let announceSessionChange = () => {};
 
@@ -18,20 +31,25 @@ let announceSessionChange = () => {};
 // Signal only the event. Never send credentials or an identity to another tab.
 export function watchSessionChanges(clearView) {
   const key = 'accts-session-change';
-  const invalidate = () => {
-    clearView();
-    window.location.reload();
+  const invalidate = (reason) => {
+    try {
+      loginGeneration++;
+      clearView();
+    } finally {
+      try { window.sessionStorage.setItem(noticeKey, reason); } catch { /* storage disabled */ }
+      window.location.reload();
+    }
   };
   let channel;
   try {
     if (typeof window.BroadcastChannel === 'function') channel = new window.BroadcastChannel(key);
   } catch { /* Fall through to the storage event when messaging is unavailable. */ }
   if (channel) {
-    channel.onmessage = invalidate;
+    channel.onmessage = () => invalidate('changed');
     announceSessionChange = () => channel.postMessage('changed');
   } else {
     window.addEventListener('storage', (e) => {
-      if (e.key === key && e.newValue) invalidate();
+      if (e.key === key && e.newValue) invalidate('changed');
     });
     announceSessionChange = () => {
       try {
@@ -41,7 +59,7 @@ export function watchSessionChanges(clearView) {
     };
   }
   window.addEventListener('pageshow', (event) => {
-    if (event.persisted) invalidate();
+    if (event.persisted) invalidate('restored');
   });
 }
 
@@ -50,6 +68,7 @@ export function setUnauthorizedHandler(fn) {
 }
 
 async function request(method, path, body, { signal, timeoutMs = 30000 } = {}) {
+  const generation = loginGeneration;
   const controller = new AbortController();
   const opts = {
     method,
@@ -68,8 +87,13 @@ async function request(method, path, body, { signal, timeoutMs = 30000 } = {}) {
   const timer = setTimeout(abort, timeoutMs);
   try {
     const res = await fetch(path, opts);
+    // A late response from a stopped session must not clear a new identity.
+    controller.signal.throwIfAborted();
     if (res.status === 401 && path !== '/api/auth/login' && path !== '/api/auth/logout') {
-      unauthorizedHandler?.();
+      if (generation === loginGeneration) {
+        loginGeneration++;
+        unauthorizedHandler?.();
+      }
       // Session cleanup may abort the request before its body can be read.
       throw new APIError('会话已过期，请重新登录', 401);
     }
@@ -81,6 +105,7 @@ async function request(method, path, body, { signal, timeoutMs = 30000 } = {}) {
     }
 
     const text = await res.text();
+    controller.signal.throwIfAborted();
     let data;
     try {
       data = JSON.parse(text);
@@ -90,12 +115,15 @@ async function request(method, path, body, { signal, timeoutMs = 30000 } = {}) {
     if (!res.ok) {
       throw new APIError(data?.error || `请求失败 (${res.status})`, res.status, data);
     }
-    if (path === '/api/auth/login' || path === '/api/auth/logout') announceSessionChange();
+    if (path === '/api/auth/login' || path === '/api/auth/logout') {
+      loginGeneration++;
+      announceSessionChange();
+    }
     return data;
   } catch (err) {
     if (err instanceof APIError) throw err;
     if (controller.signal.aborted) {
-      throw new APIError(signal?.aborted ? '请求已取消' : '请求超时，请重试', 0);
+      throw new APIError(signal?.aborted ? '请求已取消' : '请求超时，请核对最新状态', 0);
     }
     throw new APIError('无法连接到服务器，请检查服务是否已启动', 0);
   } finally {
@@ -117,6 +145,24 @@ function query(params = {}) {
 
 export const api = {
   errorLogs: (path, method = 'GET', body) => request(method, `/api/${path}`, body),
+  getUsageReport: (params, opts) => request('GET', `/api/usage/report${query({ granularity: 'day', ...params })}`, undefined, opts),
+  getBudgetEligibility: (tenantId, opts) => request('GET', `/api/budgets/eligibility${query({ tenantId })}`, undefined, opts),
+  postPortalCheckUsage: ({ tenantId, force = false } = {}, opts) =>
+    request('POST', `/api/portal/check-usage${query({ tenantId })}`, { force }, opts),
+  getPoolDeletePreview: (id, opts) => request('GET', `/api/pools/${encodeURIComponent(id)}/delete-preview`, undefined, opts),
+  postPoolMembershipPreview: (id, accountIds, opts) =>
+    request('POST', `/api/pools/${encodeURIComponent(id)}/membership-preview`, { accountIds }, opts),
+  getTenantPoolUnbindPreview: (tenantId, poolId, others = [], opts) =>
+    request('GET', `/api/tenants/${encodeURIComponent(tenantId)}/pools/${encodeURIComponent(poolId)}/unbind-preview${
+      others.length ? '?' + new URLSearchParams(others.map(id => ['with', id])) : ''}`, undefined, opts),
+  getImportReceipt: (batchId, opts) => request('GET', `/api/import-receipts/${encodeURIComponent(batchId)}`, undefined, opts),
+  listSwapRequests: (params, opts) => request('GET', `/api/swap-requests${query(params)}`, undefined, opts),
+  swapTargets: (id, opts) => request('GET', `/api/swap-requests/${encodeURIComponent(id)}/targets`, undefined, opts),
+  listTokenEvents: (params, opts) => request('GET', `/api/token-events${query(params)}`, undefined, opts),
+  listAuditLogs: (params, opts) => request('GET', `/api/audit-logs${query(params)}`, undefined, opts),
+  listReports: (params, opts) => request('GET', `/api/reports${query(params)}`, undefined, opts),
+  createRegistrationCode: (payload = {}, opts) => request('POST', '/api/codes', payload, opts),
+
   // Auth
   login: (key, opts) => request('POST', '/api/auth/login', { key }, opts),
   loginCredentials: (username, password, opts) => request('POST', '/api/auth/login', { username, password }, opts),
@@ -128,8 +174,8 @@ export const api = {
   latestRelease: (opts) => request('GET', '/api/releases/latest', undefined, opts),
 
   // Exclusive preferences. Only platform sessions specify a tenant.
-  setExclusiveCurrent: (id, deviceId, tenantId) => request('POST', '/api/exclusive/current', { id, deviceId, tenantId }),
-  setExclusiveAutoSwitch: (enabled, tenantId) => request('PUT', '/api/exclusive/auto-switch', { enabled, tenantId }),
+  setExclusiveCurrent: (id, deviceId, tenantId, opts) => request('POST', '/api/exclusive/current', { id, deviceId, tenantId }, opts),
+  setExclusiveAutoSwitch: (enabled, tenantId, opts) => request('PUT', '/api/exclusive/auto-switch', { enabled, tenantId }, opts),
 
   // Account onboarding
   addExclusive: (body) => request('POST', '/api/admin/exclusive', body),
@@ -164,15 +210,20 @@ export const api = {
   updateTenant: (id, payload, opts) => request('PATCH', `/api/tenants/${encodeURIComponent(id)}`, payload, opts),
   createPool: (payload, opts) => request('POST', '/api/pools', payload, opts),
   updatePool: (id, payload, opts) => request('PATCH', `/api/pools/${encodeURIComponent(id)}`, payload, opts),
-  deletePool: (id, opts) => request('DELETE', `/api/pools/${encodeURIComponent(id)}`, undefined, opts),
+  deletePool: (id, opts) => request('DELETE', `/api/pools/${encodeURIComponent(id)}${query({ expectedDigest: opts?.expectedDigest })}`, undefined, opts),
 
   // Devices
   revokeDevice: (id, reason, opts) => request('POST', `/api/devices/${encodeURIComponent(id)}/revoke`, { reason }, opts),
 
   // Grants & Leases
   createGrant: (payload, opts) => request('POST', '/api/grants', payload, opts),
-  releaseGrant: (id, force = false, opts) => request('POST', `/api/grants/${encodeURIComponent(id)}/release`, { force }, opts),
-  rotateGrant: (id, targetAccountId = '', opts) => request('POST', `/api/grants/${encodeURIComponent(id)}/rotate`, { targetAccountId }, opts),
+  releaseGrant(id, options = false, legacyOpts) {
+    const { force = false, expectedStatus, ...opts } = typeof options === 'boolean'
+      ? { ...legacyOpts, force: options } : options;
+    return request('POST', `/api/grants/${encodeURIComponent(id)}/release`, { force, expectedStatus }, opts);
+  },
+  rotateGrant: (id, targetAccountId = '', { expectedStatus, ...opts } = {}) =>
+    request('POST', `/api/grants/${encodeURIComponent(id)}/rotate`, { targetAccountId, expectedStatus }, opts),
 
   // Managed-pool swap requests
   requestSwap: (reason = '', tenantId = '', opts) => request('POST', '/api/swap-requests', { reason, tenantId }, { timeoutMs: 90000, ...opts }),
@@ -180,6 +231,7 @@ export const api = {
   rejectSwap: (id, note = '', opts) => request('POST', `/api/swap-requests/${encodeURIComponent(id)}/reject`, { note }, opts),
 
   // Personal A-mode budgets are distinct from an account's upstream limits.
+  budgetReview: (tenantId, reviewId, opts) => request('GET', `/api/budgets${query({ tenantId, reviewId })}`, undefined, opts),
   budgets: (tenantId, opts) => request('GET', `/api/budgets${query({ tenantId })}`, undefined, opts),
   saveBudget: (payload, opts) => request('POST', '/api/admin/budgets', payload, opts),
   refreshBudgetRadar: () => request('POST', '/api/admin/budgets/refresh-radar', {}),
@@ -205,64 +257,147 @@ export const api = {
   egressViews: ({ summary, ...opts } = {}) => request('GET', '/api/admin/egress/views' + (summary ? '?summary=1' : ''), undefined, opts),
 };
 
-// A refresh requested during a fetch (e.g. after a mutation) invalidates that
-// snapshot. Coalesce all such requests into one follow-up before polling again.
-export function createStatePoller({ canPoll, onSnapshot, onError }) {
-  let requestSeq = 0;
-  let inFlight = null;
-  let controller = null;
-  let timer;
-  let reportErrors = false;
-
-  function schedule() {
-    timer = setTimeout(() => {
-      if (canPoll()) refresh(true);
-      else schedule();
-    }, 8000);
+// One manager per independent request stream. Identity matters even for A → B → A.
+export function createLatestRequest() {
+  let current, controller;
+  let version = 0;
+  function abort() {
+    current = null;
+    controller?.abort();
   }
+  return {
+    next(key) {
+      abort();
+      controller = new AbortController();
+      current = Object.freeze({ key, version: ++version, signal: controller.signal });
+      return current;
+    },
+    isCurrent: token => !!token && token === current && !token.signal.aborted,
+    abort,
+  };
+}
 
-  async function load(signal) {
-    let seq;
-    do {
-      seq = requestSeq;
+// sentMs and recvMs must come from the same timer. The server sampled its
+// clock somewhere inside that interval. No assumption of symmetric latency.
+export function createServerClock({ monotonic = () => performance.now(), wall = Date.now } = {}) {
+  let sample;
+  function reading() {
+    if (!sample) return { time: wall(), error: Infinity };
+    const elapsed = Math.max(0, monotonic() - sample.tick);
+    const drift = wall() - sample.wall - elapsed;
+    // A sleeping monotonic clock and a wall-clock jump are indistinguishable.
+    // Widen the band until the next sample; never resurrect an expired value.
+    sample.drift = Math.max(sample.drift, Math.abs(drift) > 1000 ? Math.abs(drift) : 0);
+    sample.elapsed = Math.max(sample.elapsed, elapsed, drift > 1000 ? elapsed + drift : 0);
+    return { time: sample.mid + sample.elapsed, error: sample.error + sample.drift };
+  }
+  return {
+    record(serverTimeISO, sentMs, recvMs) {
+      const stamp = Date.parse(serverTimeISO);
+      if (![stamp, sentMs, recvMs].every(Number.isFinite) || recvMs < sentMs ||
+          (sample && (stamp < sample.stamp || sentMs < sample.sentMs))) return false;
+      const half = (recvMs - sentMs) / 2;
+      // Reject a delayed sample wholly behind our previous lower bound.
+      const previous = reading();
+      if (stamp + 2 * half + 1 < previous.time - previous.error) return false;
+      const mid = stamp + half;
+      sample = { stamp, sentMs, mid, error: half, tick: monotonic(), wall: wall(), elapsed: 0, drift: 0 };
+      return true;
+    },
+    now: () => reading().time,
+    uncertaintyMs: () => reading().error,
+    inBand(deadlineMs) {
+      const { time, error } = reading();
+      return Math.abs(deadlineMs - time) <= error;
+    },
+  };
+}
+
+// Coalesce invalidated snapshots into a follow-up. Only the most recent
+// refresh caller can claim adoption, even when callers share a fetch loop.
+export function createStatePoller({
+  canPoll = () => true, onSnapshot, onError, onStatusChange, clock,
+  intervalMs = 8000, staleMs = 24000, loadState = api.state,
+}) {
+  let version = 0;
+  let session;
+  const initial = () => ({ lastSyncedAt: null, consecutiveFailures: 0, stale: true, offline: false, lastError: null });
+  let status = initial();
+  function publish(next) {
+    status = next;
+    onStatusChange?.({ ...status });
+  }
+  function schedule(s) {
+    if (s !== session) return;
+    s.timer = setTimeout(() => {
+      if (canPoll()) refresh(true);
+      else schedule(s);
+    }, intervalMs);
+  }
+  async function load(s) {
+    while (session === s) {
+      const seq = version;
+      const sent = performance.now();
       try {
-        const snap = await api.state({ signal });
-        if (seq === requestSeq) onSnapshot(snap);
-      } catch (err) {
-        if (seq === requestSeq && reportErrors) onError(err);
+        const snap = await loadState({ signal: s.controller.signal });
+        if (seq !== version) continue;
+        const received = performance.now();
+        const calibrated = clock?.record(snap.serverTime, sent, received);
+        const adopted = calibrated !== false && onSnapshot(snap, { version: seq, sentMs: sent, recvMs: received }) !== false;
+        if (seq !== version) continue;
+        if (adopted) {
+          clearTimeout(s.expiry);
+          s.expiry = setTimeout(() => {
+            if (session === s && !status.stale) publish({ ...status, stale: true });
+          }, staleMs);
+          publish({ ...initial(), lastSyncedAt: Date.now(), stale: false });
+        }
+        if (seq === version) return { adopted, version: seq, ok: true, error: null };
+      } catch (error) {
+        if (seq !== version) continue;
+        const failures = status.consecutiveFailures + 1;
+        publish({ ...status, stale: true, offline: error.status === 0 || globalThis.navigator?.onLine === false,
+          consecutiveFailures: failures, lastError: error });
+        if (s.report || (!onStatusChange && failures === 2)) onError?.(error);
+        if (seq === version) return { adopted: false, version: seq, ok: false, error };
       }
-    } while (!signal.aborted && seq !== requestSeq);
-
-    if (!signal.aborted) {
-      inFlight = null;
-      reportErrors = false;
-      schedule();
     }
   }
-
-  function refresh(silent = false) {
-    if (!controller) return;
-    clearTimeout(timer);
-    requestSeq++;
-    if (!silent) reportErrors = true;
-    inFlight ??= load(controller.signal);
-    return inFlight;
+  async function refresh(silent = false) {
+    const s = session;
+    const seq = ++version;
+    const skipped = { adopted: false, version: seq, ok: false, error: null };
+    if (!s) return skipped;
+    clearTimeout(s.timer);
+    if (!silent) s.report = true;
+    s.flight ??= load(s);
+    let result = await s.flight;
+    if (s !== session || seq !== version) return skipped;
+    // A refresh can arrive between load resolving and this continuation.
+    if (result.version !== seq) {
+      s.flight = load(s);
+      result = await s.flight;
+      if (s !== session || seq !== version) return skipped;
+    }
+    s.flight = null;
+    s.report = false;
+    schedule(s);
+    return result;
   }
-
   function stop() {
-    clearTimeout(timer);
-    requestSeq++;
-    controller?.abort();
-    controller = null;
-    inFlight = null;
-    reportErrors = false;
+    const s = session;
+    if (!s) return;
+    session = null;
+    version++;
+    clearTimeout(s.timer);
+    clearTimeout(s.expiry);
+    status = initial();
+    s.controller.abort();
   }
-
   function start() {
     stop();
-    controller = new AbortController();
-    schedule();
+    session = { controller: new AbortController() };
+    schedule(session);
   }
-
-  return { start, stop, refresh };
+  return { start, stop, refresh, get status() { return { ...status }; } };
 }

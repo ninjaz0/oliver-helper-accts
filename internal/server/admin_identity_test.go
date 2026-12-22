@@ -139,7 +139,7 @@ func TestAdminUserDualIdentityAndDesktopBoundary(t *testing.T) {
 	if code != 200 || resp["role"] != "platform" || resp["tenantId"] != opsID || resp["tenantName"] != "Ops" || resp["ok"] != true {
 		t.Fatalf("admin user login: %d %+v", code, resp)
 	}
-	if code, me := send(ops, http.MethodGet, "/api/auth/me", nil); code != 200 || me["role"] != "platform" || me["tenantId"] != opsID {
+	if code, me := send(ops, http.MethodGet, "/api/auth/me", nil); code != 200 || me["role"] != "platform" || me["tenantId"] != opsID || me["actor"] != "admin:"+opsID || me["selfTenantId"] != opsID {
 		t.Fatalf("me: %d %+v", code, me)
 	}
 	var snap store.DashboardSnapshot
@@ -173,6 +173,14 @@ func TestAdminUserDualIdentityAndDesktopBoundary(t *testing.T) {
 		t.Fatalf("admin user must reach platform-only endpoints, got %d", code)
 	}
 
+	for _, change := range []map[string]any{{"isAdmin": false}, {"status": "suspended"}} {
+		if code, res := send(ops, "PATCH", "/api/tenants/"+opsID, change); code != 409 || res["code"] != "self_lockout" {
+			t.Fatalf("self change: %d %v", code, res)
+		}
+	}
+	if code, res := send(ops, "GET", "/api/audit-logs?q=admin:"+opsID, nil); code != 200 || num(res["total"]) < 1 {
+		t.Fatalf("audit actor: %d %v", code, res)
+	}
 	// 2. Regular users stay tenant-scoped.
 	plain := newClient()
 	if code, resp := send(plain, http.MethodPost, "/api/auth/login", map[string]string{"username": "plain", "password": "plain-password-1"}); code != 200 || resp["role"] != "tenant" || resp["tenantId"] != plainID {

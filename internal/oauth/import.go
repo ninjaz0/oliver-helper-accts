@@ -33,14 +33,19 @@ func ParseImportedPayloads(raw string, now time.Time) ([]ImportedAccount, error)
 	switch trimmed[0] {
 	case '[':
 		if err := json.Unmarshal([]byte(trimmed), &entries); err != nil {
-			return nil, fmt.Errorf("JSON 数组格式错误: %w", err)
+			return nil, errors.New("JSON 数组格式错误")
 		}
 	case '{':
 		var wrapper struct {
-			Accounts []json.RawMessage `json:"accounts"`
+			Accounts json.RawMessage `json:"accounts"`
 		}
-		if json.Unmarshal([]byte(trimmed), &wrapper) == nil && len(wrapper.Accounts) > 0 {
-			entries = wrapper.Accounts
+		if err := json.Unmarshal([]byte(trimmed), &wrapper); err != nil {
+			return nil, errors.New("JSON 对象格式错误")
+		}
+		if wrapper.Accounts != nil {
+			if err := json.Unmarshal(wrapper.Accounts, &entries); err != nil || len(entries) == 0 {
+				return nil, errors.New("accounts 必须为非空数组")
+			}
 		} else {
 			entries = []json.RawMessage{json.RawMessage(trimmed)}
 		}
@@ -95,7 +100,7 @@ func parseOneImported(raw json.RawMessage, now time.Time) (ImportedAccount, erro
 		tokenBlock
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return ImportedAccount{}, err
+		return ImportedAccount{}, errors.New("JSON 对象或字段格式错误")
 	}
 	if err := ValidateProxyURL(doc.ProxyURL); err != nil {
 		return ImportedAccount{}, fmt.Errorf("proxy_url: %w", err)

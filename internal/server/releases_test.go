@@ -4,12 +4,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/testutil"
 	"github.com/ninjaz0/oliver-helper-accts/internal/update"
@@ -137,10 +140,10 @@ func TestReleaseHostingEndpoints(t *testing.T) {
 		}
 	}
 
-	// 6. A broken manifest is treated as "no release".
+	// 6. A broken publication is retryable.
 	_ = os.WriteFile(filepath.Join(dir, update.ManifestFile), []byte(`{"version":"1.3.0","macos":{"files":[{"path":"../x"}]}}`), 0o644)
-	if w := do("GET", "/api/releases/latest", nil); w.Code != 404 {
-		t.Fatalf("invalid manifest must 404, got %d", w.Code)
+	if w := do("GET", "/api/releases/latest", nil); w.Code != 503 || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("invalid manifest must 503, got %d", w.Code)
 	}
 }
 
@@ -217,7 +220,126 @@ func TestWindowsReleaseDownloads(t *testing.T) {
 	}
 	win.AMD64.Filename = "manifest.json"
 	publish()
-	if w := get("latest-windows-amd64", ""); w.Code != 404 {
+	if w := get("latest-windows-amd64", ""); w.Code != 503 {
 		t.Fatalf("unsafe manifest filename: %d", w.Code)
+	}
+}
+
+func TestReleaseDownloadSnapshotsAndErrors(t *testing.T) {
+	s := newGatewayFixture(t, nil)
+	dir := t.TempDir()
+	s.releasesDir = dir
+	h := s.Handler()
+	check := func(target string, status int, cache string, headers ...string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest("GET", target, nil)
+		for i := 0; i < len(headers); i += 2 {
+			r.Header.Set(headers[i], headers[i+1])
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		got := w.Result().Header
+		if w.Code != status || got.Get("Cache-Control") != cache || status >= 400 && (got.Get("Content-Disposition") != "" || strings.Contains(got.Get("Content-Type"), "diskimage")) {
+			t.Fatalf("%s: %d %v", target, w.Code, got)
+		}
+		return w
+	}
+	write := func(name string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const latest = "/api/releases/latest"
+	const alias = "/downloads/latest.dmg"
+	const immutable = "public, max-age=31536000, immutable"
+	check(alias, 404, "no-store")
+	check("/downloads/files/"+hexSum(nil)+".gz", 404, "no-store")
+	check("/downloads/deltas/absent.oad", 404, "no-store")
+	for _, raw := range []string{"{", strings.Repeat(" ", update.MaxManifestBytes+1)} {
+		write(update.ManifestFile, []byte(raw))
+		for _, url := range []string{latest, alias, "/downloads/latest-windows-arm64"} {
+			check(url, 503, "no-store")
+		}
+	}
+	publish := func(build int, body string) string {
+		sum := hexSum([]byte(body))
+		name := update.ArtifactPrefix("1.0.0", build, sum) + ".dmg"
+		m := update.ReleaseManifest{Version: "1.0.0", Build: build, DMG: &update.DMGArtifact{Filename: name, URL: "/downloads/" + name, SHA256: sum, Size: int64(len(body))}}
+		raw, _ := json.Marshal(m)
+		write(update.ManifestFile, raw)
+		return name
+	}
+	first := publish(1, "original")
+	for _, url := range []string{latest, alias, "/downloads/" + first} {
+		check(url, 503, "no-store")
+	}
+	write(first, []byte("original"))
+	check(latest, 200, "no-cache")
+	pinned := "/downloads/" + first
+	etag := check(pinned, 200, immutable).Header().Get("ETag")
+	check(pinned, 206, immutable, "Range", "bytes=1-2")
+	check(pinned, 304, immutable, "If-None-Match", etag)
+	check(pinned, 412, "no-store", "If-Match", `"wrong"`)
+	for _, url := range []string{alias, pinned} {
+		check(url, 416, "no-store", "Range", "bytes=999-")
+	}
+	for _, bad := range []string{"short", "modified"} {
+		write(first, []byte(bad))
+		for _, url := range []string{latest, alias, pinned} {
+			check(url, 503, "no-store")
+		}
+		write(first, []byte("original"))
+		check(latest, 200, "no-cache")
+	}
+	second := publish(2, "next")
+	write(second, []byte("next"))
+	if check(pinned, 200, immutable).Body.String() != "original" || check(alias, 200, "no-cache", "If-None-Match", etag).Body.String() != "next" {
+		t.Fatal("pinned and latest downloads crossed generations")
+	}
+	check("/downloads/latest-windows-arm64", 404, "no-store")
+}
+
+// Scale down one minute to exercise many deadline renewals over real TCP.
+type slowReleaseWriter struct {
+	http.ResponseWriter
+	renewals *atomic.Int32
+}
+
+func (w slowReleaseWriter) SetWriteDeadline(deadline time.Time) error {
+	if time.Until(deadline) > 50*time.Second {
+		w.renewals.Add(1)
+	}
+	return http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(150 * time.Millisecond))
+}
+func (w slowReleaseWriter) Write(p []byte) (int, error) {
+	time.Sleep(20 * time.Millisecond)
+	return w.ResponseWriter.Write(p)
+}
+
+func TestReleaseSlowDownloadRenewsWriteDeadline(t *testing.T) {
+	s := newGatewayFixture(t, nil)
+	s.releasesDir = t.TempDir()
+	data := []byte(strings.Repeat("slow", 128<<10))
+	name := update.ArtifactPrefix("1.0.0", 1, hexSum(data)) + ".dmg"
+	if err := os.WriteFile(filepath.Join(s.releasesDir, name), data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	h := s.Handler()
+	var renewals atomic.Int32
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.ServeHTTP(slowReleaseWriter{w, &renewals}, r)
+	}))
+	ts.Config.WriteTimeout = 150 * time.Millisecond
+	ts.Start()
+	defer ts.Close()
+	res, err := ts.Client().Get(ts.URL + "/downloads/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, err := io.ReadAll(res.Body)
+	if err != nil || hexSum(b) != hexSum(data) || renewals.Load() < 3 {
+		t.Fatalf("read %d bytes with %d renewals: %v", len(b), renewals.Load(), err)
 	}
 }

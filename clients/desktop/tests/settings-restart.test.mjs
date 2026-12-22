@@ -12,42 +12,50 @@ function page(restoreRestartsDesktop, answer) {
   const asked = [];
   const calls = [];
   const call = async (method, params) => {
-    calls.push([method, params?.homes]);
+    calls.push([method, params?.homes, params?.expectedVersion]);
     return { path: '/new' };
   };
   // The page still shows ChatGPT as closed, but it was started since.
   const session = {
+    epoch: 1,
+    snap: { homesVersion: 'h1' },
     view: { restoreRestartsDesktop: false },
     async refresh() { session.view = { restoreRestartsDesktop }; },
   };
-  const fns = new Function('session', 'confirmDialog', 'op', 'call', 'notices',
-    source.slice(from, to) + '; return { setPrimaryHome, removeHome, addHome, doRestore };')(
-    session, async (d) => { asked.push(d.body); return answer; }, (_, run) => run(), call, {});
-  return { ...fns, asked, calls, changes: () => calls.filter(([m]) => m === 'update_codex_homes').map(([, homes]) => homes) };
+  const key = s => s?.homesVersion;
+  const fns = new Function('session', 'confirmDialog', 'op', 'call', 'notices', 'S', 'render', 'identityKey', 'confirmationKey',
+    source.slice(from, to) + '; return { changeHomes, addHome, doRestore };')(
+    session, async (d) => { asked.push(d.body); return answer; }, (_, run) => run(), call, { error() {}, info() {} }, {}, () => {}, key, key);
+  return { ...fns, session, asked, calls,
+    changes: () => calls.filter(([m]) => m === 'set_codex_homes_if_match').map(([, homes, version]) => [homes, version]) };
 }
 
 const changes = {
-  add: [(p) => p.addHome(['/a', '/b']), ['/a', '/b', '/new']],
-  primary: [(p) => p.setPrimaryHome({ path: '/b' }, ['/a', '/b']), ['/b', '/a']],
-  remove: [(p) => p.removeHome({ path: '/b' }, ['/a', '/b']), ['/a']],
+  add: [(p) => p.addHome(p.session.snap, ['/a', '/b']), ['/a', '/b', '/new']],
+  primary: [(p) => p.changeHomes(p.session.snap, ['/b', '/a'], '设为主目录', '/b'), ['/b', '/a']],
+  remove: [(p) => p.changeHomes(p.session.snap, ['/a'], '移除目录', '/b'), ['/a']],
 };
 for (const [name, [run, homes]] of Object.entries(changes)) {
   test(`changing the directories warns about running tasks first · ${name}`, async () => {
+    const settle = () => new Promise(resolve => setImmediate(resolve));
     const refused = page(true, false);
     await run(refused);
+    await settle();
     assert.equal(refused.asked.length, 1);
     assert.match(refused.asked[0], /会重启 ChatGPT，运行中的任务会中断/);
     assert.deepEqual(refused.changes(), []);
 
     const agreed = page(true, true);
     await run(agreed);
-    assert.deepEqual(agreed.changes(), [homes]);
+    await settle();
+    assert.deepEqual(agreed.changes(), [[homes, 'h1']]);
 
     const harmless = page(false, true);
     await run(harmless);
-    assert.doesNotMatch(harmless.asked.join(), /中断/);
-    assert.equal(harmless.asked.length, name === 'remove' ? 1 : 0);
-    assert.deepEqual(harmless.changes(), [homes]);
+    await settle();
+    assert.equal(harmless.asked.length, 1);
+    assert.doesNotMatch(harmless.asked[0], /中断/);
+    assert.deepEqual(harmless.changes(), [[homes, 'h1']]);
   });
 }
 

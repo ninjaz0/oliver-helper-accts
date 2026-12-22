@@ -2,7 +2,10 @@ package store
 
 import (
 	"errors"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 )
 
 // insertBudgetRule writes an enforced rule directly, so the swap logic is
@@ -121,5 +124,124 @@ func TestBudgetSwapAgainstRealBudgetGate(t *testing.T) {
 	}
 	if _, err := st.PickManagedAccount(tenant); !errors.Is(err, ErrBudgetData) {
 		t.Fatalf("stale data must stop the pick: %v", err)
+	}
+}
+
+// The list offered to an administrator must agree with the approval itself.
+func TestSwapTargetsMatchApproval(t *testing.T) {
+	st := openTestStore(t)
+	now := time.Now().Truncate(time.Second)
+	st.SetClock(func() time.Time { return now })
+	good := QuotaSnapshot{Allowed: true, HasPrimaryWindow: true, PrimaryWindowSeconds: 18000}
+	ids := map[string]string{}
+	var members []string
+	for _, name := range []string{"current", "stale", "none", "spent", "banned", "personal", "usable"} {
+		ids[name] = addHealthAccount(t, st, "tg-"+name, "cg-"+name)
+		members = append(members, ids[name])
+	}
+	save := func(name string, q QuotaSnapshot) {
+		t.Helper()
+		if err := st.SaveAccountQuota(ids[name], q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("stale", good)
+	now = now.Add(20 * time.Minute)
+	for _, name := range []string{"current", "banned", "personal", "usable"} {
+		save(name, good)
+	}
+	spent := good
+	spent.PrimaryUsedPercent = 100
+	save("spent", spent)
+	for name := range ids {
+		status := HealthHealthy
+		if name == "banned" {
+			status = HealthBanned
+		}
+		if _, err := st.ApplyAccountHealth(HealthUpdate{AccountID: ids[name], Status: status}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pool, err := st.CreatePool("targets", "", members, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenant, err := st.CreateTenant(TenantInput{Name: "tg", Username: "tg-user", Password: "password-123", MaxDevices: 3,
+		PoolIDs: []string{pool}, Mode: &TenantModeConfig{AccessMode: AccessPoolManaged}}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertBudgetRule(t, st, tenant, "pool", pool, 1000, 100)
+	insertBudgetRule(t, st, tenant, "account", ids["personal"], 10, 10)
+	if err := st.SetTenantCurrentAccount(tenant, "", ids["current"], "platform"); err != nil {
+		t.Fatal(err)
+	}
+	req, err := st.CreateSwapRequest(SwapRequest{TenantID: tenant, OldAccountID: ids["current"], TriggerSource: SwapSourcePortal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A suspended user cannot be approved, so nothing may be offered.
+	setStatus := func(status string) {
+		t.Helper()
+		if _, err := st.db.Exec(`UPDATE tenants SET status=? WHERE id=?`, status, tenant); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setStatus("suspended")
+	if _, err := st.SwapTargets(req.ID); !errors.Is(err, ErrForbidden) {
+		t.Fatal("offered targets for a suspended user", err)
+	}
+	setStatus("active")
+	targets, err := st.SwapTargets(req.ID)
+	if err != nil || len(targets) != len(ids)-1 {
+		t.Fatal(targets, err)
+	}
+	reasons := map[string]string{
+		ids["stale"]: "超过 15 分钟", ids["none"]: "没有额度读数", ids["spent"]: "已用尽", ids["banned"]: "异常状态", ids["personal"]: "额度",
+	}
+	for _, v := range targets {
+		if v.Eligible != (v.AccountID == ids["usable"]) || !strings.Contains(v.Reason, reasons[v.AccountID]) || !v.Eligible && v.Reason == "" {
+			t.Errorf("%+v", v)
+		}
+		if !v.Eligible {
+			if _, _, err := st.CommitApprovedSwapTx(req.ID, v.AccountID, "", "platform"); err == nil {
+				t.Fatal("approved an account listed as unusable", v)
+			}
+		}
+	}
+	if _, _, err := st.CommitApprovedSwapTx(req.ID, ids["usable"], "", "platform"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SwapTargets(req.ID); !errors.Is(err, ErrConflict) {
+		t.Fatal("a decided request still lists targets", err)
+	}
+}
+
+func TestPendingSwapPagesStartWithTheOldest(t *testing.T) {
+	st := openTestStore(t)
+	now := time.Now().Truncate(time.Second)
+	st.SetClock(func() time.Time { return now })
+	var want []string
+	for i := range 3 {
+		tenant, err := st.CreateTenant(TenantInput{Name: "p" + strconv.Itoa(i), Username: "page-" + strconv.Itoa(i), Password: "password-123", MaxDevices: 1}, "platform")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := st.CreateSwapRequest(SwapRequest{TenantID: tenant, TriggerSource: SwapSourcePortal})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, r.ID)
+		now = now.Add(time.Minute)
+	}
+	for i, id := range want {
+		items, total, err := st.AdminSwapRequestsPage(HistoryFilter{Status: SwapPending, Limit: 1, Offset: i})
+		if err != nil || total != 3 || len(items) != 1 || items[0].ID != id {
+			t.Fatal(i, items, total, err)
+		}
+	}
+	all, _, err := st.AdminSwapRequestsPage(HistoryFilter{Limit: 1})
+	if err != nil || all[0].ID != want[2] {
+		t.Fatal("the full history starts with the newest", all, err)
 	}
 }

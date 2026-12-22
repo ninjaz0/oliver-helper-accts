@@ -1,19 +1,15 @@
 # 报错日志与客户端问题反馈 设计方案
 
 > 状态：已实现（桌面端 0.3.0，构建号 300）（分支 `aninjaz/error-reporting-logs`）
-> 范围：服务端「报错」后台（服务端错误 + 客户端上报）、Agent 上报接口、桌面客户端（macOS / Windows，Wails）崩溃捕获与用户主动反馈。
+> 范围：服务端「错误」后台（服务端错误 + 客户端上报）、Agent 上报接口、桌面客户端（macOS / Windows，Wails）崩溃捕获与用户主动反馈。
 > 原则：**用户同意才上传**；**任何 Token / RT / AT / 私钥 / auth.json 内容绝不出本机**；所有上报内容在客户端与服务端各脱敏一次；体积、频率都有硬上限。
 
 ---
 
-## 0. 现状（实现前必须先读）
+## 0. 现状
 
-- 服务端：`internal/server/server.go`（管理/门户 API，`requireAuth(platformOnly, h)`）、`internal/server/agent_gateway.go`（Agent 接口，`requireDevice` 校验设备证书/令牌，见 `swap_handlers.go:handleAgentSwapRequest` 作为最接近的范例）。
-- 存储：`internal/store/schema.sql` + `store.go` 的迁移方式；已有 `audit_logs`、`token_events`。`store.go:safeDiagnostic` 与 `oauth.SanitizeText`（会截断到 240 字符）是现有脱敏工具。
-- 管理后台：`web/admin/app.js`（侧栏：总览/账号/租户与池/设备/授权/换号审批/日志）。「日志」页现在只有 Token 与审计两个子页。
-- Agent Core：`internal/agent/ipc.go`（`appendLogLocked` 仅保留内存中 50 条；`export_diagnostics` 已存在）、`core.go`、`swap.go:RequestRemoteSwap`（Agent → 服务端 HTTP 调用范例）。`IsAllowedCoreMethod` 是 IPC 白名单。
-- 桌面端：`clients/desktop/bridge.go`（JS → Go 唯一入口，`shellMethods` 白名单 + `trustedWindow` 校验）、`host_darwin.go` / `host_windows.go`（拉起 `accts-agent serve-local` 子进程）、`frontend/settings.js`（通用 → 维护分区已有「导出诊断」）、`frontend/popover.js`、`frontend/ui.js`。
-- 目前没有持久化日志文件，也没有崩溃捕获（`log` 写 stderr，slog 只写 Warn 到 stderr）。
+- 服务端在 `internal/server/reports.go` 处理上报和管理员查询，管理台「错误」显示客户端上报和服务端错误。
+- Agent 与桌面端分别记录滚动日志和崩溃信息。macOS 连接独立 Core，Windows 使用进程内 Core。桌面端通过 `clients/desktop/bridge.go` 处理预览、提交和发件箱操作。
 
 ---
 
@@ -24,6 +20,8 @@
 ```sql
 -- 客户端上报（用户主动反馈 / 崩溃 / 错误提示处一键上报）
 CREATE TABLE IF NOT EXISTS client_reports (
+    version INTEGER NOT NULL DEFAULT 1,
+    request_hash TEXT NOT NULL UNIQUE,
     id TEXT PRIMARY KEY,                 -- 对用户展示的短编号，如 R-7K3F9Q（大写，无易混字符）
     tenant_id TEXT NOT NULL DEFAULT '',  -- 未认证上报为空
     device_id TEXT NOT NULL DEFAULT '',
@@ -61,12 +59,13 @@ CREATE TABLE IF NOT EXISTS server_errors (
     count INTEGER NOT NULL DEFAULT 1,
     first_seen INTEGER NOT NULL,
     last_seen INTEGER NOT NULL,
+    reopened INTEGER NOT NULL DEFAULT 0,
     resolved_at INTEGER NOT NULL DEFAULT 0 -- 标记已处理；之后再次出现则自动清零并视为「复发」
 );
 CREATE INDEX IF NOT EXISTS idx_server_errors_last ON server_errors(last_seen DESC);
 ```
 
-保留策略（挂到已有的周期性清理里，没有就在 scheduler 中加一个每小时任务）：
+每小时清理一次。
 - `client_reports`：保留 90 天；总数超过 5000 条时删除最旧的 `resolved`/`ignored`，再删最旧的。
 - `server_errors`：`last_seen` 超过 30 天的删除；总行数上限 2000。
 
@@ -88,7 +87,7 @@ CREATE INDEX IF NOT EXISTS idx_server_errors_last ON server_errors(last_seen DES
 `POST /agent/v1/reports`
 
 - 认证：优先 `requireDevice`（成功则 `verified=1`，填 tenant/device）。**未认证也允许**（登录页/绑定页出问题是最常见场景），但：`verified=0`，单 IP 每小时 5 条、全局未认证每小时 60 条、body ≤ 64 KiB。匿名报告最多并发处理 4 条，只保留最近 500 条。
-- 已认证：单设备每小时 20 条、每天 100 条；body ≤ 2 MB（gzip 前 JSON）。超限返回 429 `{"error":"上报过于频繁，请稍后再试"}`。
+- 已认证：单设备每小时 20 条、每天 100 条；原始 JSON ≤ 2 MiB。超出体积返回 413，超过频率或并发限制返回 429 `{"error":"上报过于频繁，请稍后再试"}`。
 - 请求体：
 
 ```json
@@ -109,19 +108,20 @@ CREATE INDEX IF NOT EXISTS idx_server_errors_last ON server_errors(last_seen DES
 - 服务端：所有字符串字段再过一次 `redact.Text`；字段长度截断；`kind/category` 白名单；`fingerprint` 服务端计算；`payload` = gzip(diagnostics/logs/crash/uiErrors)。
 - 响应：`{"id":"R-7K3F9Q","duplicate":false}`。
 - 写一条 `audit_logs`（actor = device:<id> 或 anonymous，action = `client_report.create`）。
-- 需要同时出现在 `docs/api.md`。
+- 同一设备重复提交相同 `clientReportId` 返回原编号和 `duplicate:true`，匿名使用独立的去重范围。
 
 ### 1.4 管理 API（`requireAuth(true, ...)`，仅平台管理员）
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/error-logs/summary` | `{newReports, openServerErrors}`，供侧栏角标 |
+| GET | `/api/reports` | 返回 `{items,total}`，`limit` 默认 200（1–200），`offset` 从 0 开始。可按 `tenantId` 或 `tenant`、`status`、`kind`、`device`、`q` 筛选 |
 | GET | `/api/client-reports?status=&kind=&tenant=&device=&q=&before=&limit=` | 列表（不含 payload），按 `created_at` 倒序，游标分页，limit ≤ 200 |
 | GET | `/api/client-reports/{id}` | 详情，含解压后的 payload |
 | GET | `/api/client-reports/{id}/download` | 下载完整 JSON（`Content-Disposition: attachment`） |
-| PATCH | `/api/client-reports/{id}` | `{status?, adminNote?}` |
+| PATCH | `/api/client-reports/{id}` 或 `/api/reports/{id}` | 至少提交 `status` 或 `adminNote`。可附 `expectedVersion`，版本已变或已删除时返回 409 `report_version`，需重新读取 |
 | DELETE | `/api/client-reports/{id}` | 删除 |
-| GET | `/api/server-errors?state=open|resolved|all&component=&q=` | 列表 |
+| GET | `/api/server-errors?state=&component=&q=` | `state` 可选 `open`、`resolved`、`all` |
 | GET | `/api/server-errors/{fingerprint}` | 详情（含 stack、context） |
 | POST | `/api/server-errors/{fingerprint}/resolve` | 标记已处理 |
 | DELETE | `/api/server-errors/{fingerprint}` | 删除 |
@@ -130,7 +130,7 @@ CREATE INDEX IF NOT EXISTS idx_server_errors_last ON server_errors(last_seen DES
 
 ### 1.5 管理后台 UI（`web/admin/app.js` + `web/styles.css`）
 
-- 侧栏在「日志」上方新增 **「报错」**（图标：警示三角，沿用现有 icon 风格），右侧数字 = 新上报数 + 未处理服务端错误数（为 0 时与其他项一致显示 `0` 或不显示——跟随现有侧栏约定）。仅平台管理员可见。
+- 侧栏在「日志」上方新增 **「错误」**（图标：警示三角，沿用现有 icon 风格），右侧数字 = 新上报数 + 未处理服务端错误数（为 0 时与其他项一致显示 `0` 或不显示——跟随现有侧栏约定）。仅平台管理员可见。
 - 页面两个分段子页（沿用「日志」页 `segmented` 组件）：**客户端上报 (n)** ｜ **服务端错误 (n)**，顶部搜索框 + 状态筛选（全部/新/处理中/已解决/已忽略）。
 - 客户端上报表格列：编号、类型徽标（崩溃=红、错误=橙、反馈=蓝）、标题、租户 / 设备（未认证显示「未验证」灰色徽标）、版本 / 系统、状态、时间（相对时间，悬停显示绝对时间，复用 `web/format.js`）。同指纹的条数在标题后显示 `×n`。
 - 点击行打开右侧详情抽屉（沿用现有抽屉/对话框样式）：
@@ -169,14 +169,16 @@ CREATE INDEX IF NOT EXISTS idx_server_errors_last ON server_errors(last_seen DES
 | `get_pending_crashes` | 返回待上报崩溃列表（id、进程、时间、首行摘要） |
 | `dismiss_crash` | `{id}` 或 `{all:true}`，删除本地崩溃记录 |
 | `preview_report` | 参数同 `submit_report`，返回**将要上传的完整内容**（已脱敏），供 UI「查看将发送的内容」 |
-| `submit_report` | `{kind, category, title?, description, contact?, includeLogs:bool, crashIds?:[], uiErrors?:[], shellLogs?:string}` → 组装、脱敏、发送；失败写入 outbox，返回 `{status:"sent"|"queued", id?, message}` |
+| `submit_report` | 提交类型、分类、标题、描述、联系方式、`includeLogs` 及可选 `crashIds`。传 `previewId` 可锁定刚预览的内容，失效后须重新预览。返回 `clientReportId, anonymous, status, message`，发送成功另含 `id` |
+| `get_report_outbox` | 返回当前目标与身份的 `anonymous, diagnosticsAvailable, queued, recent, recoverable, used`。摘要包含 `clientReportId, status, at` 和可选的服务端编号 `id` |
+| `delete_queued_report` | 用 `{id: clientReportId}` 删除当前身份的待发项，成功返回 `true` |
 
 - 组装内容：`export_diagnostics` 结构 + `agent.log` 尾部（最近 ≤ 384 KB，按行截断）+ 选中的崩溃栈 + UI 传入的 `uiErrors`/`shellLogs`（桌面壳日志尾部，≤ 128 KB）。
-- 隐私：**本机个人账号**的邮箱/标签一律打码（`a***@gmail.com`）；云端授权账号标签保留；`homes` 路径中的用户名替换为 `~`；不包含 `auth.json`、`personal-stash.json`、证书/私钥任何内容。
+- 隐私保护包括在预览前脱敏、按编码后的实际体积裁剪附件。未勾选附带日志时不添加后台诊断、日志和界面错误。请核对预览，避免在自由文本中输入敏感信息。
 - 设备身份有效时认证上报。未登录、证书过期或设备已吊销时以未验证身份发送，不附后台诊断和后台日志。单次请求超时 30 秒。
 - 服务器拒绝认证时保留未发送的崩溃记录。已认证的预览和待发报告不会自动转成未验证报告。
-- Outbox：`<state-dir>/reports/outbox/<clientReportId>.json`（`0600`，最多 20 个，超限删最旧），连接成功后、以及每 30 分钟后台重试；成功后删除并 `emit("report_sent", {id})`。
-- 提交成功后 `appendLogLocked("report", "已提交问题反馈 R-xxxx")`。
+- 暂时无法发送时写入 `<state-dir>/reports/outbox/<clientReportId>.json`（`0600`）。所有身份合计最多 20 条，满时保留原队列并提示本次未保存。Core 启动、连接成功及每 30 分钟重试。限流、明确拒收等错误直接提示，不作为离线成功。
+- 队列重试沿用原目标和身份。目标未确认时保留，身份不符超过 7 天后记为 `expired`。结案先写回执再移除待发项，发出 `report_sent` 或 `report_failed`，附 `clientReportId, status, id`。`reports/receipts.json` 只存摘要，每个目标保留最近 20 条，读写时清理超过 7 天的回执。
 - 新增偏好 `autoSendCrashReports bool`（默认 false），走现有 `update_preferences`。为 true 时检测到崩溃自动以 `kind=crash`、`includeLogs=true` 发送，不弹窗。
 
 ### 2.4 共享脱敏包
@@ -204,7 +206,7 @@ CREATE INDEX IF NOT EXISTS idx_server_errors_last ON server_errors(last_seen DES
 ### 3.3 Bridge 方法（`shellMethods` + 只读模式放行列表）
 
 - `record_ui_error`、`get_pending_crashes`（合并壳与 Agent 两侧的崩溃）、`dismiss_crash`、`preview_report`、`submit_report`（壳附加 `shellLogs` 与壳侧崩溃后转发给 Core）。
-- `submit_report` / `preview_report` / `dismiss_crash` 需要 `trustedWindow`。
+- `submit_report` / `preview_report` / `dismiss_crash` / `get_report_outbox` / `delete_queued_report` 需要 `trustedWindow`。
 - **只读模式（ReadOnly）也必须允许上报**——出问题时最需要它。
 - 后台不可用时，桌面端从本机配置读取自动发送偏好。未验证报告仅附桌面端日志、界面错误和选中的崩溃记录，包括本次会话子进程的异常退出。网络失败时暂存本机，后台恢复后重试。
 

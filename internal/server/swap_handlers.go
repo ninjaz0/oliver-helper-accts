@@ -16,6 +16,7 @@ import (
 func (s *Server) registerSwapRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/accounts/{id}/probe", s.requireAuth(true, s.handleAccountProbe))
 	mux.HandleFunc("POST /api/swap-requests", s.requireAuth(false, s.handleSwapRequestCreate))
+	mux.HandleFunc("GET /api/swap-requests/{id}/targets", s.requireAuth(true, s.handleSwapTargets))
 	mux.HandleFunc("POST /api/swap-requests/{id}/approve", s.requireAuth(true, s.handleSwapApprove))
 	mux.HandleFunc("POST /api/swap-requests/{id}/reject", s.requireAuth(true, s.handleSwapReject))
 }
@@ -282,4 +283,13 @@ func (s *Server) handleAgentSwapRequest(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, tenantSwapView(out, true))
+}
+
+func (s *Server) handleSwapTargets(w http.ResponseWriter, r *http.Request, _ authCtx) {
+	targets, err := s.store.SwapTargets(r.PathValue("id"))
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"targets": targets})
 }

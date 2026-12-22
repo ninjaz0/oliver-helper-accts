@@ -23,8 +23,12 @@ import (
 type proxySettings struct {
 	HTTP, HTTPS, SOCKS string
 	Bypass             []string
+	PAC                bool
 	BypassLocal        bool // <local> / ExcludeSimpleHostnames: names without a dot
 }
+
+func (p proxySettings) pacOnly() bool { return p.PAC && p.HTTP == "" && p.HTTPS == "" && p.SOCKS == "" }
+func PACOnly() bool                   { return cachedSystemProxy().pacOnly() }
 
 type proxyEnv struct{ all, noProxy string }
 

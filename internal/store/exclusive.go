@@ -119,25 +119,28 @@ func exclusiveWriteErr(err error) error {
 // ExclusiveCard contains display-only metadata. No login material or provider
 // identity claims are serialized into the shared dashboard snapshot.
 type ExclusiveCard struct {
-	ID             string            `json:"id"`
-	Email          string            `json:"email"`
-	PlanType       string            `json:"planType"`
-	TenantID       string            `json:"tenantId,omitempty"`
-	CreatedAt      string            `json:"createdAt,omitempty"`
-	EndsAt         string            `json:"endsAt"`
-	Status         string            `json:"status"`
-	Quota          []ExclusiveWindow `json:"quota,omitempty"`
-	QuotaUpdatedAt string            `json:"quotaUpdatedAt,omitempty"`
-	QuotaError     string            `json:"quotaError,omitempty"`
-	SampleID       string            `json:"sampleId,omitempty"`
-	CanAssign      bool              `json:"canAssign,omitempty"`
-	CanDiscard     bool              `json:"canDiscard,omitempty"`
-	IsCurrent      bool              `json:"isCurrent,omitempty"`
-	Generation     int64             `json:"-"`
-	AccountID      string            `json:"-"`
-	UserID         string            `json:"-"`
-	ATExpiresAt    int64             `json:"-"`
-	AuthorizedAt   int64             `json:"-"`
+	ID               string            `json:"id"`
+	Email            string            `json:"email"`
+	PlanType         string            `json:"planType"`
+	TenantID         string            `json:"tenantId,omitempty"`
+	CreatedAt        string            `json:"createdAt,omitempty"`
+	EndsAt           string            `json:"endsAt"`
+	Status           string            `json:"status"`
+	Quota            []ExclusiveWindow `json:"quota,omitempty"`
+	AutoCandidate    bool              `json:"autoCandidate"`
+	QuotaValidUntil  string            `json:"quotaValidUntil,omitempty"`
+	QuotaUpdatedAt   string            `json:"quotaUpdatedAt,omitempty"`
+	QuotaError       string            `json:"quotaError,omitempty"`
+	SampleID         string            `json:"sampleId,omitempty"`
+	ConfirmExpiresAt string            `json:"confirmExpiresAt,omitempty"`
+	CanAssign        bool              `json:"canAssign,omitempty"`
+	CanDiscard       bool              `json:"canDiscard,omitempty"`
+	IsCurrent        bool              `json:"isCurrent,omitempty"`
+	Generation       int64             `json:"-"`
+	AccountID        string            `json:"-"`
+	UserID           string            `json:"-"`
+	ATExpiresAt      int64             `json:"-"`
+	AuthorizedAt     int64             `json:"-"`
 
 	sampledAt int64
 	endsUnix  int64
@@ -250,8 +253,23 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 		a.Status = "ready"
 		a.CanAssign = true
 	}
+	reason, trusted := a.quotaState(now)
+	a.AutoCandidate = trusted && reason == ""
+	if a.CanAssign || trusted {
+		deadline := min(sampled+ExclusiveSampleTTL, ends, a.ATExpiresAt)
+		for _, w := range a.Quota {
+			if w.ResetAt != "" {
+				if t, e := time.Parse(time.RFC3339, w.ResetAt); e == nil && t.Unix() > 0 && t.Unix() < deadline {
+					deadline = t.Unix()
+				}
+			}
+		}
+		a.QuotaValidUntil = FormatTime(deadline)
+		a.ConfirmExpiresAt = a.QuotaValidUntil
+	}
 	if !a.CanAssign {
 		a.SampleID = ""
+		a.ConfirmExpiresAt = ""
 	}
 	a.CanDiscard = a.Generation == 0 && a.TenantID == ""
 	return a, nil
@@ -292,6 +310,7 @@ func listExclusive(tx *sql.Tx, admin bool, tenantID string, now int64) ([]Exclus
 		if !admin {
 			a.CreatedAt = ""
 			a.SampleID = ""
+			a.ConfirmExpiresAt = ""
 			a.CanAssign = false
 		}
 		out = append(out, a)
@@ -479,16 +498,16 @@ func (s *Store) AssignExclusive(id, tenantID, sampleID, actor string) error {
 		return err
 	}
 	if !eligible {
-		return fmt.Errorf("%w: 请选择可登录、没有旧授权的个人独享普通用户", ErrConflict)
+		return conflict("tenant_ineligible", "请选择可登录、没有旧授权的个人独享普通用户")
 	}
 	if a.TenantID != "" {
 		if a.TenantID == tenantID && a.Status != "expired" {
 			return nil
 		}
-		return fmt.Errorf("%w: 账号已有归属", ErrConflict)
+		return conflict("already_assigned", "账号已有归属")
 	}
 	if !a.CanAssign || a.SampleID != sampleID {
-		return fmt.Errorf("%w: 额度核验已变更或过期，请重新核验后再分配", ErrConflict)
+		return conflict("sample_changed", "额度核验已变更或过期，请重新核验后再分配")
 	}
 	if err = requireOne(tx.Exec(`UPDATE exclusive_accounts SET tenant_id=? WHERE id=? AND tenant_id IS NULL AND sample_id=? AND ends_at>?`, tenantID, id, sampleID, now)); err != nil {
 		return err

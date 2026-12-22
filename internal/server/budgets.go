@@ -13,6 +13,7 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+	"github.com/ninjaz0/oliver-helper-accts/internal/usagestore"
 )
 
 func (s *Server) signalBudget() {
@@ -101,6 +102,12 @@ func (s *Server) reconcileBudgets(ctx context.Context) error {
 }
 
 func (s *Server) visibleBudgets(tenant string, admin bool) ([]store.Budget, error) {
+	return s.budgetList(tenant, admin, nil)
+}
+
+// remember is only supplied by the Web projection. Device callers never
+// receive an account reference, including through nested budget responses.
+func (s *Server) budgetList(tenant string, admin bool, remember func(store.Budget)) ([]store.Budget, error) {
 	if !admin && tenant == "" {
 		return nil, store.ErrForbidden
 	}
@@ -147,6 +154,9 @@ func (s *Server) visibleBudgets(tenant string, admin bool) ([]store.Budget, erro
 			}
 		}
 		if !admin {
+			if remember != nil {
+				remember(b)
+			}
 			b.TargetID = ""
 		}
 		out = append(out, b)
@@ -155,21 +165,71 @@ func (s *Server) visibleBudgets(tenant string, admin bool) ([]store.Budget, erro
 }
 
 func (s *Server) handleBudgets(w http.ResponseWriter, r *http.Request, a authCtx) {
-	id := r.URL.Query().Get("tenantId")
-	admin := a.role == "platform"
-	if !admin {
+	id := strings.TrimSpace(r.URL.Query().Get("tenantId"))
+	admin := a.role == "platform" && r.URL.Query().Get("view") != "customer"
+	if a.role != "platform" {
 		if id != "" && id != a.tenantID {
 			writeStoreErr(w, store.ErrForbidden)
 			return
 		}
 		id = a.tenantID
 	}
-	list, err := s.visibleBudgets(id, admin)
+	if !admin && id == "" {
+		writeErr(w, 400, "客户视图必须指定租户")
+		return
+	}
+	targets := map[string]string{}
+	list, err := s.budgetList(id, admin, func(b store.Budget) {
+		if b.Scope == "account" {
+			targets[b.ID] = b.TargetID
+		}
+	})
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	resp := map[string]any{"budgets": list, "enabled": s.usageOn && s.usageStore != nil}
+	type webBudget struct {
+		store.Budget
+		Unmetered        []usagestore.UnmeteredUsage `json:"unmetered,omitempty"`
+		UnknownReason    string                      `json:"unknownReason"`
+		VisibleAccountID string                      `json:"visibleAccountId,omitempty"`
+	}
+	var visible map[string]store.UsageAccountDisplay
+	if len(targets) > 0 {
+		visible, err = s.customerAccounts(id)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+	}
+	rows := make([]webBudget, 0, len(list))
+	for _, b := range list {
+		row := webBudget{Budget: b, UnknownReason: b.ReviewReason}
+		if admin && b.ID == r.URL.Query().Get("reviewId") && b.Status == "pending" && b.Calibration != nil && s.usageOn && s.usageStore != nil {
+			if c := b.Calibration; c.Radar != nil {
+				c.Prices, err = s.store.BudgetPrices(c.PriceVersion)
+				if err != nil {
+					writeStoreErr(w, err)
+					return
+				}
+			}
+			total, missing, err := s.usageStore.BudgetReview(b.Window())
+			if err != nil {
+				writeUsageErr(w, err)
+				return
+			}
+			if total.Unknown && b.Generation == s.usageStore.BudgetGeneration() && b.Revision == total.Revision {
+				row.UnknownReason, row.Unmetered = total.UnknownReason, missing
+			}
+		}
+		if account := targets[b.ID]; account != "" {
+			if _, ok := visible[account]; ok {
+				row.VisibleAccountID = account
+			}
+		}
+		rows = append(rows, row)
+	}
+	resp := map[string]any{"budgets": rows, "enabled": s.usageOn && s.usageStore != nil, "available": s.usageAvailable()}
 	if admin {
 		cal, ids, err := s.store.PublishedBudget()
 		if err != nil {
@@ -199,6 +259,33 @@ func (s *Server) handleBudgets(w http.ResponseWriter, r *http.Request, a authCtx
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (s *Server) handleBudgetEligibility(w http.ResponseWriter, r *http.Request, a authCtx) {
+	tenantID := strings.TrimSpace(r.URL.Query().Get("tenantId"))
+	if a.role != "platform" {
+		if tenantID != "" && tenantID != a.tenantID {
+			writeStoreErr(w, store.ErrForbidden)
+			return
+		}
+		tenantID = a.tenantID
+	}
+	if tenantID == "" {
+		writeErr(w, http.StatusBadRequest, "必须指定租户")
+		return
+	}
+	ids, err := s.store.ListTenantVisibleAccountIDs(tenantID)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	eligibility, err := s.store.EvaluateAccountEligibility(tenantID, ids)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"tenantId": tenantID, "eligibility": eligibility})
+}
+
 func (s *Server) handleRetryBudgetStartup(w http.ResponseWriter, r *http.Request, a authCtx) {
 	var in struct {
 		DeviceID string `json:"deviceId"`
@@ -212,6 +299,39 @@ func (s *Server) handleRetryBudgetStartup(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+// The store checks scheduled plan changes inside its write transaction.
+// Fresh enforcement also requires a usable source before the first period.
+func (s *Server) changeBudget(in store.BudgetInput, actor string) (store.BudgetChange, error) {
+	s.budgetMu.Lock()
+	defer s.budgetMu.Unlock()
+	if in.Mode == "plan" && in.State == "enforce" && budget.PlanFactor(in.Plan) != 0 {
+		cal, _, err := s.store.PublishedBudget()
+		if err != nil {
+			return store.BudgetChange{}, err
+		}
+		radar, err := s.store.BudgetRadar()
+		if err != nil {
+			return store.BudgetChange{}, err
+		}
+		if selected, _ := budget.Select(in.Plan, cal, radar, s.store.Now().Unix()); selected == nil {
+			if in.Version != 0 {
+				// An unchanged running policy can keep its pinned source.
+				current, err := s.store.Budgets(in.TenantID)
+				if err != nil {
+					return store.BudgetChange{}, err
+				}
+				for _, b := range current {
+					if b.TargetID == in.TargetID && b.Scope == in.Scope && (b.Version != in.Version || (b.Enforced && b.Calibration != nil && b.Plan == in.Plan && !b.Frozen)) {
+						return s.store.ChangeBudget(in, actor)
+					}
+				}
+			}
+			return store.BudgetChange{}, &store.CodedError{Code: "missing_baseline", Err: fmt.Errorf("%w: 套餐没有可用基准，请先刷新基准", store.ErrConflict)}
+		}
+	}
+	return s.store.ChangeBudget(in, actor)
 }
 
 func (s *Server) handleBudgetChange(w http.ResponseWriter, r *http.Request, a authCtx) {
@@ -229,9 +349,7 @@ func (s *Server) handleBudgetChange(w http.ResponseWriter, r *http.Request, a au
 		writeErr(w, 503, "用量暂时无法核对，请稍后重试")
 		return
 	}
-	s.budgetMu.Lock()
-	change, err := s.store.ChangeBudget(in, a.actor())
-	s.budgetMu.Unlock()
+	change, err := s.changeBudget(in, a.actor())
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -306,7 +424,7 @@ func (s *Server) handleCalibration(w http.ResponseWriter, r *http.Request, a aut
 			return
 		}
 	}
-	c, err := s.usageStore.CalibratePlusWithPrices(body.AccountIDs, prices)
+	c, contributions, err := s.usageStore.CalibratePlusDetails(body.AccountIDs, prices)
 	if err != nil {
 		writeUsageErr(w, err)
 		return
@@ -322,7 +440,7 @@ func (s *Server) handleCalibration(w http.ResponseWriter, r *http.Request, a aut
 		}
 		s.signalBudget()
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"calibration": c, "planSources": budget.Decisions(&c, radar, s.store.Now().Unix())})
+	writeJSON(w, http.StatusOK, map[string]any{"calibration": c, "contributions": contributions, "planSources": budget.Decisions(&c, radar, s.store.Now().Unix())})
 }
 
 func (s *Server) addAgentBudgets(resp map[string]any, dev store.Device) error {

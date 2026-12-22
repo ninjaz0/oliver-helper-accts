@@ -1,5 +1,6 @@
 import { api } from '../api.js';
 import { copyText, esc, fmtDateTime, safeOAuthURL } from '../format.js';
+import { importOutcome, importSummary, keepEntries, newBatchId } from './flows.js';
 
 const names = { pkce: '授权链接', device: '设备码', import: '导入 JSON' };
 const actions = { pkce: '生成授权链接', device: '获取设备码', import: '导入' };
@@ -50,7 +51,7 @@ function poolFields(account) {
       }).join('')}
     </div></div>
     <div class="field"><label class="field__label" for="ob-label">备注</label>
-      <input id="ob-label" class="input" value="${esc(account?.label || '')}" placeholder="留空使用邮箱"></div>
+      <input id="ob-label" class="input" ${account ? '' : 'maxlength="64"'} value="${esc(account?.label || '')}" placeholder="留空使用邮箱"></div>
     <div class="field"><label class="field__label" for="ob-proxy">出口代理（可选）</label>
       <input id="ob-proxy" class="input mono" autocomplete="off" spellcheck="false" value="${esc(account?.proxyUrl || '')}" placeholder="http://… 或 socks5://…"></div>
     <div id="login-import" class="form-stack" hidden>
@@ -58,6 +59,7 @@ function poolFields(account) {
         <label class="btn btn--sm">选择文件<input type="file" id="imp-file" accept=".json,application/json" hidden></label></div>
         <textarea id="imp-payload" class="textarea" autocomplete="off" spellcheck="false" placeholder="粘贴凭据 JSON 对象或数组"></textarea></div>
       <label class="checkbox-row"><input type="checkbox" id="imp-force" checked>导入后立即刷新（使旧端失效）</label>
+      <span class="field__hint">仅含 access token 的凭据没有可轮换的 refresh token，会跳过刷新，其他端不受影响。</span>
     </div>`;
 }
 
@@ -508,24 +510,96 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
       if (fileReading) return;
       const payload = $('#imp-payload').value.trim();
       if (!payload) { showError('请填写或选择凭据 JSON。'); return; }
-      const body = { ...options(), forceRefresh: $('#imp-force').checked, payload };
+      await sendImport({ ...options(), clientBatchId: newBatchId(), forceRefresh: $('#imp-force').checked, payload });
+    }
+    // The server runs each batch ID once and answers a repeat with the stored
+    // result, so the same request can be sent again after a lost reply.
+    async function sendImport(request) {
       lock('正在导入，请勿重复操作…');
+      let outcome, failure;
       try {
-        const result = await api.importAccounts(body);
-        if (!active()) return;
-        saved = true;
-        onSaved({ imported: result.imported, failed: result.failed });
+        outcome = importOutcome(await api.importAccounts(request, { timeoutMs: 120000 }));
       } catch (err) {
-        if (!active()) return;
-        if (!err.status || err.status >= 500) {
-          pause('导入结果未确认，请返回列表核对后再试。', false);
-          return;
-        }
-        if ((err.status === 404 || err.status === 409) && targetId) {
+        failure = err;
+        outcome = importOutcome(err);
+      }
+      if (!active() || failure?.status === 401) return;
+      if (failure && failure.status >= 400 && failure.status < 500 && failure.status !== 408 && !(outcome?.items.length > 1)) {
+        if ((failure.status === 404 || failure.status === 409) && targetId) {
           if (await closeIfTargetDeleted()) return;
         }
-        ready(err.message);
+        ready(outcome?.items[0].detail || failure.message);
+        return;
       }
+      if (outcome) await showImport(outcome, request);
+      else verifyImport(request);
+    }
+    // The connection was lost. Entries may already be saved, so the form stays
+    // closed until the server's receipt is known.
+    function verifyImport(request, now = false) {
+      busy = false;
+      paused = true;
+      announce('导入结果待核对。部分凭据可能已经写入，请先查询结果，不要重复导入。');
+      stage.hidden = false;
+      stage.innerHTML = `<div class="field__hint">批次号 <span class="mono">${esc(request.clientBatchId)}</span></div>
+        <div class="toolbar">${button('imp-verify', '查询导入结果', true)}${button('imp-resend', '重新提交同一批次')}</div>`;
+      const verify = $('#imp-verify'), resend = $('#imp-resend');
+      resend.hidden = true;
+      verify.onclick = async () => {
+        verify.disabled = resend.disabled = true;
+        showError();
+        try {
+          const outcome = importOutcome(await api.getImportReceipt(request.clientBatchId));
+          if (active()) await showImport(outcome, request);
+        } catch (err) {
+          if (!active()) return;
+          verify.disabled = resend.disabled = false;
+          if (err.status !== 404) { showError(err.message); return; }
+          resend.hidden = false;
+          showError('暂未查到这个批次，原请求可能仍在途中。可以稍后再查，或用同一批次号重新提交，服务端不会重复导入。');
+        }
+      };
+      resend.onclick = () => sendImport(request);
+      if (now) return verify.onclick();
+      verify.focus();
+    }
+    async function showImport(outcome, request) {
+      const committed = outcome.items.filter((it) => it.status === 'committed');
+      if (committed.length === outcome.items.length) {
+        saved = true;
+        await onSaved({ imported: committed });
+        return;
+      }
+      await refreshState(true);
+      if (!active()) return;
+      busy = false;
+      paused = true;
+      const accounts = new Map((snapshot()?.accounts || []).map((a) => [a.id, a]));
+      const labels = { committed: '已导入', failed: '失败', unknown: '未处理', interrupted: '待核对' };
+      const tones = { committed: 'success', failed: 'danger' };
+      const rows = outcome.items.map((it) => {
+        const saved = accounts.get(it.accountId);
+        return `<tr><td class="num">${it.index}</td>
+          <td><span class="badge badge--${tones[it.status] || 'warn'}">${labels[it.status] || '处理中'}</span></td>
+          <td>${esc(saved?.email || saved?.label || it.detail || it.accountId || '—')}</td></tr>`;
+      });
+      let left = '';
+      if (outcome.settled) {
+        // Offer a retry only if the remaining entries are certain.
+        const indexes = outcome.items.filter((it) => ['failed', 'unknown'].includes(it.status)).map((it) => it.index);
+        try { left = indexes.length ? keepEntries(request.payload, indexes, outcome.items.length) : ''; } catch { /* no retry */ }
+      }
+      announce(importSummary(outcome));
+      stage.hidden = false;
+      stage.innerHTML = `<div class="table-wrap import-results"><table>
+          <thead><tr><th>序号</th><th>结果</th><th>账号 / 原因</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>
+        <div class="toolbar">${outcome.settled ? '' : button('imp-refresh', '刷新结果', true)}${left ? button('imp-retry', '仅保留未导入项并返回') : ''}</div>`;
+      if (!outcome.settled) $('#imp-refresh').onclick = () => verifyImport(request, true);
+      if (left) $('#imp-retry').onclick = () => {
+        ready();
+        payloadInput.value = left;
+        payloadInput.focus();
+      };
     }
     function cancelOnClose(id) {
       api.cancelLogin(id).catch((err) => {

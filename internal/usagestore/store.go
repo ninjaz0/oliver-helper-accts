@@ -154,6 +154,16 @@ func (s *Store) init(keyCheck KeyCheckFunc) error {
 	if _, err := s.db.Exec(schemaSQL); err != nil {
 		return fmt.Errorf("usagestore: apply schema: %w", err)
 	}
+	// Old updated_at can reflect a batch alone. Leave the sample time unknown.
+	var hasReportTime bool
+	if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('usage_device_status') WHERE name='status_reported_at')").Scan(&hasReportTime); err != nil {
+		return err
+	}
+	if !hasReportTime {
+		if _, err := s.db.Exec("ALTER TABLE usage_device_status ADD COLUMN status_reported_at INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
 	if _, err := s.db.Exec(fmt.Sprintf("PRAGMA user_version=%d", schemaVersion)); err != nil {
 		return fmt.Errorf("usagestore: set user_version: %w", err)
 	}

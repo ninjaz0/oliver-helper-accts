@@ -376,4 +376,36 @@ func runLifecycleGateway(t *testing.T, scenario string) {
 	if replay.Snapshot.Lifecycle.Epoch != stop.Snapshot.Lifecycle.Epoch {
 		t.Fatal("duplicate stop changed epoch")
 	}
+	if scenario != "assigned" {
+		return
+	}
+	// Choosing the account again also turns hosting back on, but only if the
+	// confirmation still matches what this computer shows.
+	choose := func(version, intent string) error {
+		raw, _ := json.Marshal(map[string]string{"expectedVersion": version, "source": "cloud", "id": assigned, "hostingIntent": intent})
+		_, err := core.Call(t.Context(), "switch_account_if_match", raw)
+		return err
+	}
+	// An idle Mac confirms the version read before its helper process starts.
+	inspected := agent.InspectCloud(t.Context(), dir, "", []string{home}).Version
+	if err := core.ShutdownLocal(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	start()
+	current := core.Snapshot().Version
+	if inspected == "" || inspected != current {
+		t.Fatalf("inspected version %q, running version %q", inspected, current)
+	}
+	for _, c := range [][2]string{{"stale", "auto"}, {current, ""}, {current, "stopped"}} {
+		if err := choose(c[0], c[1]); err == nil || core.Snapshot().Lifecycle.Intent != "stopped" {
+			t.Fatalf("version %q with intent %q started hosting: %v", c[0], c[1], err)
+		}
+	}
+	if err := choose(current, "auto"); err != nil {
+		t.Fatal(err)
+	}
+	wait()
+	if s.Grant.GrantID != assigned || s.Lifecycle.Intent != "auto" {
+		t.Fatal("the chosen account did not resume", s.Grant.GrantID, s.Lifecycle.Intent)
+	}
 }

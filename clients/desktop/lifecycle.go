@@ -10,13 +10,17 @@ import (
 )
 
 type backgroundState struct {
-	Kind                string `json:"kind"`
-	Supported           bool   `json:"supported"`
-	SystemStatus        string `json:"systemStatus"`
-	Enabled             bool   `json:"enabled"`
-	Connected           bool   `json:"connected"`
-	StatusText          string `json:"statusText"`
-	NeedsApprovalAction bool   `json:"needsApprovalAction"`
+	LegacyStop          bool              `json:"legacyStop,omitempty"`
+	LegacyRetry         bool              `json:"legacyRetry,omitempty"`
+	Exit                *agent.ExitStatus `json:"exit,omitempty"`
+	RestoreFailed       bool              `json:"restoreFailed,omitempty"`
+	Kind                string            `json:"kind"`
+	Supported           bool              `json:"supported"`
+	SystemStatus        string            `json:"systemStatus"`
+	Enabled             bool              `json:"enabled"`
+	Connected           bool              `json:"connected"`
+	StatusText          string            `json:"statusText"`
+	NeedsApprovalAction bool              `json:"needsApprovalAction"`
 }
 
 type desktopCore interface {
@@ -37,16 +41,17 @@ type quitOption struct {
 	Default bool   `json:"default,omitempty"`
 }
 type quitOptions struct {
-	Confirm bool         `json:"confirm"`
-	Title   string       `json:"title"`
-	Body    string       `json:"body"`
-	Hint    string       `json:"hint"`
-	Options []quitOption `json:"options"`
+	ExpectedVersion string       `json:"expectedVersion,omitempty"`
+	Confirm         bool         `json:"confirm"`
+	Title           string       `json:"title"`
+	Body            string       `json:"body"`
+	Hint            string       `json:"hint"`
+	Options         []quitOption `json:"options"`
 }
 
 func quitChoices(bg backgroundState, s agent.LocalSnapshot) quitOptions {
 	l := s.View.Lifecycle
-	q := quitOptions{Title: "退出 Oliver ACCTS？", Options: []quitOption{}, Hint: l.LongOfflineHint}
+	q := quitOptions{ExpectedVersion: s.Version, Title: "退出 Oliver ACCTS？", Options: []quitOption{}, Hint: l.LongOfflineHint}
 	if bg.Kind == "service" || bg.Enabled && bg.Kind != "session" {
 		q.Confirm = true
 		q.Body = "仅退出界面后，后台仍会保持托管。"
@@ -55,7 +60,9 @@ func quitChoices(bg backgroundState, s agent.LocalSnapshot) quitOptions {
 		} else if s.Lifecycle.Intent == "stopped" {
 			q.Body = "托管已停用，仅退出界面不会更改系统后台设置。"
 		}
-		if !l.ReadOnly {
+		if bg.LegacyStop {
+			q.Body += "停止托管前请先升级后台组件。"
+		} else if !l.ReadOnly {
 			q.Options = append(q.Options, quitOption{"stop_and_quit", "停止托管并退出", "danger-ghost", false})
 		}
 		q.Options = append(q.Options, quitOption{"ui_only", "仅退出界面", "primary", true})
@@ -64,6 +71,8 @@ func quitChoices(bg backgroundState, s agent.LocalSnapshot) quitOptions {
 		q.Body = "退出将暂停托管。"
 		if l.State == "conflict" {
 			q.Body = "托管已暂停，本机冲突仍需处理。"
+		} else if l.PendingReturn != nil && bg.LegacyRetry {
+			q.Body += "归还前请先升级后台组件。"
 		} else if !l.ReadOnly && (l.PendingReturn != nil && l.PendingReturn.CanRetry || l.PendingReturn == nil && s.Grant.Mode == "lease") {
 			q.Options = append(q.Options, quitOption{"return_first", "先归还再退出", "danger-ghost", false})
 		}
@@ -78,7 +87,10 @@ func (b *Bridge) snapshot() agent.LocalSnapshot {
 	return agent.LocalSnapshot{}
 }
 func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) {
-	var p struct{ Choice string }
+	var p struct {
+		Choice, ExpectedVersion string
+		AcceptPending           bool
+	}
 	if err := decodeParams(raw, &p); err != nil {
 		return nil, err
 	}
@@ -97,11 +109,21 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 	if !valid {
 		return nil, errors.New("请重新确认退出方式")
 	}
+	if (p.Choice == "stop_and_quit" || p.Choice == "return_first") && (p.ExpectedVersion == "" || p.ExpectedVersion != s.Version) {
+		return nil, errors.New("账号状态已变化，请刷新后重新确认退出方式")
+	}
 	if b.updates.busyUpdating() {
 		return nil, errors.New("更新正在进行中")
 	}
+	exit := agent.ExitStatus{CloudStatus: "not_applicable", SystemStatus: "not_applicable"}
+	if p.Choice == "ui_only" {
+		exit.SystemStatus = "unchanged"
+	}
+	if s.Lifecycle.PendingReturn != nil || s.Grant.Mode == "lease" {
+		exit.CloudStatus = "unconfirmed"
+	}
 	pending := func(text string) (any, error) {
-		return map[string]any{"quitting": false, "pending": true, "text": text}, nil
+		return map[string]any{"quitting": false, "pending": true, "text": text, "exit": exit}, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
@@ -114,33 +136,62 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 			}
 		}
 	case "stop_and_quit":
-		if _, err := b.host.setBackground(ctx, false); err != nil {
+		exit.SystemStatus = "unconfirmed"
+		params, _ := json.Marshal(map[string]string{"expectedVersion": p.ExpectedVersion})
+		res, err := b.core.Call(ctx, "stop_hosting_if_match", params)
+		if err != nil {
+			return nil, errors.New(agent.UserErrorText(err.Error()))
+		}
+		r, ok := res.(agent.StopResult)
+		if !ok {
 			return pending("尚未确认停止")
+		}
+		exit = r.Exit
+		if !r.LocalCleaned {
+			return pending("本机清理尚未完成")
+		}
+		if exit.SystemStatus == "unconfirmed" {
+			return pending("本机已停止，请检查系统后台是否已关闭")
+		}
+		if r.PendingReturn != nil && !p.AcceptPending {
+			return pending("本机已停止，账号仍待归还。联网后请重新打开处理")
 		}
 	case "return_first":
 		if s.View.Lifecycle.PendingReturn != nil {
-			res, err := b.core.Call(ctx, "retry_pending_return", nil)
+			params, _ := json.Marshal(map[string]string{"expectedVersion": p.ExpectedVersion})
+			res, err := b.core.Call(ctx, "retry_pending_return_if_match", params)
+			if err != nil {
+				return nil, errors.New(agent.UserErrorText(err.Error()))
+			}
 			r, ok := res.(agent.StopResult)
-			if err != nil || !ok {
+			if !ok {
 				return pending("归还结果待核实")
 			}
+			exit = r.Exit
 			if !r.LocalCleaned {
 				return pending("本机文件尚未清理完成，请先处理本机冲突")
 			}
 			if !r.CloudReturned || r.PendingReturn != nil {
 				return pending("归还结果待核实")
 			}
-		} else if _, err := b.core.Call(ctx, "voluntary_return", nil); err != nil {
-			return pending("归还结果待核实")
+		} else {
+			params, _ := json.Marshal(map[string]string{"expectedVersion": p.ExpectedVersion})
+			if _, err := b.core.Call(ctx, "return_if_match", params); err != nil {
+				return pending(agent.UserErrorText(err.Error()))
+			}
 		}
+		exit.CloudStatus = "confirmed"
 		if localCore {
 			if _, err := b.core.Call(ctx, "prepare_shutdown", nil); err != nil {
 				return pending(agent.UserErrorText(err.Error()))
 			}
 		}
 	}
+	if localCore && (p.Choice == "quit" || p.Choice == "return_first") && !s.View.Lifecycle.ReadOnly {
+		exit.LocalCleaned = true
+	}
 	b.host.quit()
-	return map[string]bool{"quitting": true}, nil
+	return map[string]any{"quitting": true, "exit": exit}, nil
 }
 
 var errUnsupported = errors.New("当前系统不支持独立后台")
@@ -155,7 +206,18 @@ func cloudChoice(method string, raw json.RawMessage) bool {
 	if json.Unmarshal(raw, &p) != nil || p.ID == "" {
 		return false
 	}
-	return method == "set_exclusive_current" || method == "switch_account" && p.Source == "cloud"
+	return method == "set_exclusive_current" || (method == "switch_account" || method == "switch_account_if_match") && p.Source == "cloud"
+}
+
+// withHostingIntent lets the Core check the confirmed version before it starts
+// hosting. A separate call first would itself make that version stale.
+func withHostingIntent(raw json.RawMessage, intent string) (json.RawMessage, error) {
+	params := map[string]any{}
+	if err := json.Unmarshal(raw, &params); err != nil {
+		return nil, err
+	}
+	params["hostingIntent"] = intent
+	return json.Marshal(params)
 }
 
 // choiceIntent is the hosting intent the macOS shell records before an
@@ -172,6 +234,56 @@ func choiceIntent(method string, raw json.RawMessage, hostMode, serviceStatus st
 		return "session"
 	case hostMode == "background" && serviceStatus == "enabled" && s.Lifecycle.Intent == "stopped" && s.View.Lifecycle.CanEnableHosting:
 		return "auto"
+	}
+	return ""
+}
+
+var errUpgradeHelper = errors.New("当前后台版本不支持此操作，请升级后台组件并重启后重试")
+
+func requiresCapability(m string) bool {
+	switch m {
+	case "stop_hosting_if_match", "retry_pending_return_if_match", "update_preferences_if_match", "login_at_server", "logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match":
+		return true
+	}
+	return false
+}
+
+func withSystemExit(s agent.LocalSnapshot, system string) agent.LocalSnapshot {
+	exit := agent.ExitStatus{LocalCleaned: true, CloudStatus: "unconfirmed"}
+	if s.Exit != nil {
+		exit = *s.Exit
+	}
+	exit.SystemStatus = system
+	s.Exit = &exit
+	return s
+}
+
+func withStopExit(r agent.StopResult, system string) agent.StopResult {
+	r.Exit.LocalCleaned = r.LocalCleaned
+	r.Exit.SystemStatus = system
+	if r.PendingReturn != nil {
+		r.Exit.CloudStatus = "unconfirmed"
+	} else if r.CloudReturned {
+		r.Exit.CloudStatus = "confirmed"
+	} else if r.Exit.CloudStatus == "" {
+		r.Exit.CloudStatus = "unconfirmed"
+	}
+	return r
+}
+
+func requiredMethod(m string) string {
+	switch m {
+	case "logout":
+		return "logout_if_match"
+	case "switch_account":
+		return "switch_account_if_match"
+	case "voluntary_return":
+		return "return_if_match"
+	case "update_codex_homes":
+		return "set_codex_homes_if_match"
+	}
+	if requiresCapability(m) {
+		return m
 	}
 	return ""
 }

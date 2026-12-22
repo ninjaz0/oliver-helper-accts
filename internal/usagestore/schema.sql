@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS usage_device_status (
     tenant_id           TEXT    NOT NULL,
     collection_state    TEXT    NOT NULL,
     collector_version   TEXT    NOT NULL DEFAULT '',
+    status_reported_at INTEGER NOT NULL DEFAULT 0,
     last_sync_at        INTEGER NOT NULL DEFAULT 0,
     covered_seconds_24h INTEGER NOT NULL DEFAULT 0,
     gap_not_managed_min INTEGER NOT NULL DEFAULT 0,

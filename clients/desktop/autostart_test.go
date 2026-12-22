@@ -127,3 +127,9 @@ func TestRefreshLoginEntry(t *testing.T) {
 		t.Error("unsupported autostart must be a no-op")
 	}
 }
+
+func TestLoginItemReadFailureIsNotDisabled(t *testing.T) {
+	if loginItemStatus(false, true, errAutostartUnsupported) != "unknown" || loginItemStatus(false, false, nil) != "unsupported" {
+		t.Fatal("unavailable launch state reported as disabled")
+	}
+}

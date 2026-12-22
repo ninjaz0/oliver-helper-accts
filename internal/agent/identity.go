@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -26,6 +28,14 @@ func ValidateServerURL(raw string, allowInsecureLoopback bool) (*url.URL, error)
 	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(raw, "#") {
 		return nil, errors.New("服务端地址必须包含主机名，且不能包含用户信息、查询参数或片段")
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return nil, errors.New("服务器端口无效")
+	}
+	if p := u.Port(); p != "" {
+		if n, e := strconv.ParseUint(p, 10, 16); e != nil || n == 0 {
+			return nil, errors.New("服务器端口无效")
+		}
 	}
 	if u.Scheme == "https" {
 		return u, nil
@@ -122,6 +132,7 @@ func ReplaceIdentityPEM(path string, combinedPEM []byte) error {
 
 // IdentityInfo describes non-sensitive mTLS certificate metadata for UI display.
 type IdentityInfo struct {
+	RenewalStage    string `json:"renewalStage,omitempty"`
 	Exists          bool   `json:"exists"`
 	Fingerprint     string `json:"fingerprint,omitempty"`
 	NotBefore       string `json:"notBefore,omitempty"`
@@ -136,8 +147,20 @@ type IdentityInfo struct {
 // InspectIdentity reads certificate validity and file permissions without returning private keys.
 func InspectIdentity(path string) IdentityInfo {
 	var out IdentityInfo
-	if _, err := os.Lstat(path + ".pending"); err == nil {
+	var m renewal
+	if _, err := os.Lstat(path + ".pending"); !errors.Is(err, os.ErrNotExist) {
 		out.HasPendingRenew = true
+		out.RenewalStage = "unknown"
+	}
+	if raw, err := readOptionalFile(path + ".pending.json"); err != nil || raw != nil {
+		out.HasPendingRenew = true
+		out.RenewalStage = "unknown"
+		if json.Unmarshal(raw, &m) == nil {
+			switch m.Stage {
+			case "prepared", "maybe_submitted", "verified_submitted", "published":
+				out.RenewalStage = m.Stage
+			}
+		}
 	}
 	info, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -155,6 +178,11 @@ func InspectIdentity(path string) IdentityInfo {
 		return out
 	}
 	out.Fingerprint = fp
+	if m.Stage == "prepared" && m.OpID != "" && m.Server != "" && m.Previous == fp && m.Fingerprint != "" && m.Fingerprint != fp {
+		if _, candidate, err := LoadOrCreateIdentity(path+".pending", false); err == nil && candidate == m.Fingerprint {
+			out.HasPendingRenew = false
+		}
+	}
 	if len(cert.Certificate) > 0 {
 		if x509Cert, err := x509.ParseCertificate(cert.Certificate[0]); err == nil {
 			out.NotBefore = x509Cert.NotBefore.UTC().Format(time.RFC3339)

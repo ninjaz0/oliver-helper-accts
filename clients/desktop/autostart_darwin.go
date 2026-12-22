@@ -13,3 +13,13 @@ func newAutostart(b autostartBackend) autostarter {
 // migrateAutostart: SMAppService login items carry no arguments; login launches
 // are recognised from the launch Apple event (launch_darwin.go).
 func migrateAutostart(autostarter) {}
+
+func systemLoginItemStatus(enabled bool) string {
+	if nativeService(4) == 2 {
+		return "requiresApproval"
+	}
+	if enabled {
+		return "enabled"
+	}
+	return "disabled"
+}

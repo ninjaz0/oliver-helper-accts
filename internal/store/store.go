@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -146,6 +147,8 @@ type Device struct {
 	Hostname        string
 	AppInfoJSON     string
 	CertFingerprint string
+	CertIssuedAt    int64
+	CertExpiresAt   int64
 	TokenHash       string
 	GrantSeq        int64
 	ProtocolVersion int
@@ -243,6 +246,18 @@ func (s *Store) initialize() error {
 	addedDispatchMode := false
 	addedUserKind := false
 	addedDeviceCard := false
+	addedExhaustion := false
+	// Development builds created this table without the interrupted status.
+	// It holds a week of diagnostics at most and no released version has it.
+	var oldReceipts bool
+	if err := tx.QueryRow(`SELECT count(*)>0 FROM sqlite_master WHERE name='import_receipts' AND sql NOT LIKE '%interrupted%'`).Scan(&oldReceipts); err != nil {
+		return err
+	}
+	if oldReceipts {
+		if _, err := tx.Exec(`DROP TABLE import_receipts`); err != nil {
+			return err
+		}
+	}
 	// Existing tables need their columns before schema.sql installs indexes.
 	// Keep DDL, the vault check and backfill atomic even on a wrong key.
 	for _, column := range append([]struct{ table, name, ddl string }{
@@ -254,6 +269,13 @@ func (s *Store) initialize() error {
 		{"accounts", "exclusive_id", `ALTER TABLE accounts ADD COLUMN exclusive_id TEXT REFERENCES exclusive_accounts(id) CHECK(exclusive_id IS NULL OR exclusive_id=id)`},
 		{"accounts", "dispatch_mode", `ALTER TABLE accounts ADD COLUMN dispatch_mode TEXT NOT NULL DEFAULT 'share' CHECK(dispatch_mode IN ('share','lease'))`},
 		{"accounts", "rt_fingerprint", `ALTER TABLE accounts ADD COLUMN rt_fingerprint TEXT NOT NULL DEFAULT ''`},
+		{"budget_rules", "uncertain_reason", `ALTER TABLE budget_rules ADD COLUMN uncertain_reason TEXT NOT NULL DEFAULT ''`},
+		{"budget_rules", "exhaustion_seq", `ALTER TABLE budget_rules ADD COLUMN exhaustion_seq INTEGER NOT NULL DEFAULT 0`},
+		{"budget_rules", "exhaustion_latched", `ALTER TABLE budget_rules ADD COLUMN exhaustion_latched INTEGER NOT NULL DEFAULT 0`},
+		{"devices", "cert_issued_at", `ALTER TABLE devices ADD COLUMN cert_issued_at INTEGER NOT NULL DEFAULT 0`},
+		{"devices", "cert_expires_at", `ALTER TABLE devices ADD COLUMN cert_expires_at INTEGER NOT NULL DEFAULT 0`},
+		{"client_reports", "version", `ALTER TABLE client_reports ADD COLUMN version INTEGER NOT NULL DEFAULT 1`},
+		{"pools", "version", `ALTER TABLE pools ADD COLUMN version INTEGER NOT NULL DEFAULT 1`},
 		{"devices", "token_hash", `ALTER TABLE devices ADD COLUMN token_hash TEXT`},
 		{"devices", "grant_seq", `ALTER TABLE devices ADD COLUMN grant_seq INTEGER NOT NULL DEFAULT 0`},
 		{"devices", "protocol_version", `ALTER TABLE devices ADD COLUMN protocol_version INTEGER NOT NULL DEFAULT 1`},
@@ -261,8 +283,11 @@ func (s *Store) initialize() error {
 		{"devices", "dispatch_enabled", `ALTER TABLE devices ADD COLUMN dispatch_enabled INTEGER NOT NULL DEFAULT 1`},
 		{"devices", "excluded_account_id", `ALTER TABLE devices ADD COLUMN excluded_account_id TEXT NOT NULL DEFAULT ''`},
 		{"devices", "exclusive_current_id", `ALTER TABLE devices ADD COLUMN exclusive_current_id TEXT NOT NULL DEFAULT ''`},
+		{"devices", "exclusive_switch_reason", `ALTER TABLE devices ADD COLUMN exclusive_switch_reason TEXT NOT NULL DEFAULT ''`},
+		{"devices", "exclusive_switch_at", `ALTER TABLE devices ADD COLUMN exclusive_switch_at INTEGER NOT NULL DEFAULT 0`},
 		{"devices", "client_local_state", `ALTER TABLE devices ADD COLUMN client_local_state TEXT NOT NULL DEFAULT ''`},
 		{"devices", "last_client_seen_at", `ALTER TABLE devices ADD COLUMN last_client_seen_at INTEGER NOT NULL DEFAULT 0`},
+		{"grants", "last_ack_at", `ALTER TABLE grants ADD COLUMN last_ack_at INTEGER NOT NULL DEFAULT 0`},
 		{"grants", "last_push_at", `ALTER TABLE grants ADD COLUMN last_push_at INTEGER NOT NULL DEFAULT 0`},
 		{"grants", "return_outcome", `ALTER TABLE grants ADD COLUMN return_outcome TEXT NOT NULL DEFAULT ''`},
 		{"grants", "final_generation", `ALTER TABLE grants ADD COLUMN final_generation INTEGER NOT NULL DEFAULT 0`},
@@ -282,6 +307,9 @@ func (s *Store) initialize() error {
 		if missing {
 			if _, err := tx.Exec(column.ddl); err != nil {
 				return err
+			}
+			if column.table == "budget_rules" && column.name == "exhaustion_latched" {
+				addedExhaustion = true
 			}
 			if column.table == "accounts" && column.name == "dispatch_mode" {
 				addedDispatchMode = true
@@ -325,6 +353,7 @@ func (s *Store) initialize() error {
 				starts_at INTEGER NOT NULL,
 				ends_at INTEGER NOT NULL,
 				last_ack_generation INTEGER NOT NULL DEFAULT 0,
+				last_ack_at INTEGER NOT NULL DEFAULT 0,
 				return_uploaded_gen INTEGER NOT NULL DEFAULT 0,
 				last_push_at INTEGER NOT NULL DEFAULT 0,
 				return_outcome TEXT NOT NULL DEFAULT '',
@@ -335,8 +364,8 @@ func (s *Store) initialize() error {
 				follow_pool_expiry INTEGER NOT NULL DEFAULT 0,
 				created_at INTEGER NOT NULL
 			)`,
-			`INSERT INTO grants_v12(id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, late_returned_at, via_pool, follow_pool_expiry, created_at)
-			 SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, late_returned_at, via_pool, follow_pool_expiry, created_at FROM grants`,
+			`INSERT INTO grants_v12(id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, last_ack_at, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, late_returned_at, via_pool, follow_pool_expiry, created_at)
+			 SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, last_ack_at, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, late_returned_at, via_pool, follow_pool_expiry, created_at FROM grants`,
 			`DROP TABLE grants`,
 			`ALTER TABLE grants_v12 RENAME TO grants`,
 			`CREATE INDEX IF NOT EXISTS idx_grants_account_status ON grants(account_id, status)`,
@@ -356,6 +385,12 @@ func (s *Store) initialize() error {
 	}
 	if _, err := tx.Exec(accountDeletionSchema); err != nil {
 		return fmt.Errorf("account deletion schema: %w", err)
+	}
+	if addedExhaustion {
+		if _, err := tx.Exec(`UPDATE budget_rules SET exhaustion_seq=1,exhaustion_latched=1
+ WHERE state<>'off' AND cap>0 AND spent>=cap AND checked_at>0 AND uncertain=0 AND frozen=0`); err != nil {
+			return err
+		}
 	}
 	if err := migrateTenantPoolExpiry(tx); err != nil {
 		return err
@@ -377,6 +412,9 @@ func (s *Store) initialize() error {
 		return err
 	}
 	if s.installationID, err = ensureInstallationID(tx); err != nil {
+		return err
+	}
+	if err := closeInterruptedImports(tx, "", "", s.now().Unix()); err != nil {
 		return err
 	}
 	// Legacy accounts carry dispatch_mode='' (or only the column default when
@@ -924,6 +962,10 @@ type TenantInput struct {
 	PoolIDs             []string
 	Pools               []TenantPoolInput
 	Mode                *TenantModeConfig // nil keeps the stored access mode
+	// UnbindDigests maps each pool being unbound to the impact the
+	// administrator reviewed. nil skips the check. Otherwise the update is
+	// refused if an impact has changed or an unbound pool was not reviewed.
+	UnbindDigests map[string]string
 	// IsAdmin also grants web Admin Console access with this account's
 	// credentials. nil keeps the stored value on update (false on create).
 	IsAdmin *bool
@@ -1127,6 +1169,20 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	if err != nil {
 		return nil, err
 	}
+	if in.UnbindDigests != nil && pools != nil {
+		var removed []string
+		for pool := range current {
+			if !slices.ContainsFunc(pools, func(p TenantPoolInput) bool { return p.PoolID == pool }) {
+				removed = append(removed, pool)
+			}
+		}
+		slices.Sort(removed)
+		for _, pool := range removed {
+			if err := confirmUnbindTx(tx, id, pool, in.UnbindDigests[pool], removed, now); err != nil {
+				return nil, err
+			}
+		}
+	}
 	// A configured login account can never be cleared; an empty input keeps it.
 	if username == "" {
 		username = curUser
@@ -1216,6 +1272,17 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	if err != nil {
 		return nil, err
 	}
+	if newPWHash != "" {
+		if err := s.recordAuditTx(tx, id, actor, "重置密码", "tenant", id, "", now); err != nil {
+			return nil, err
+		}
+	}
+	if isAdmin != curAdmin {
+		role := map[bool]string{true: "管理员", false: "普通用户"}
+		if err := s.recordAuditTx(tx, id, actor, "变更管理员权限", "tenant", id, role[curAdmin]+" → "+role[isAdmin], now); err != nil {
+			return nil, err
+		}
+	}
 	if err := s.recordAuditTx(tx, id, actor, "更新租户", "tenant", id, fmt.Sprintf("%s [%s]", name, in.Status), now); err != nil {
 		return nil, err
 	}
@@ -1268,6 +1335,9 @@ func (s *Store) UpdatePool(id, name, desc string, accountIDs []string, actor str
 // UpdatePoolWithSync updates a pool and realigns pool-bound grants with the
 // new membership, returning devices whose grant end time changed.
 func (s *Store) UpdatePoolWithSync(id, name, desc string, accountIDs []string, actor string) ([]string, error) {
+	return s.updatePool(id, name, desc, accountIDs, actor, 0, nil)
+}
+func (s *Store) updatePool(id, name, desc string, accountIDs []string, actor string, version int64, digest *string) ([]string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || len([]rune(name)) > 64 {
 		return nil, fmt.Errorf("%w: 账号池名称需为 1-64 个字符", ErrInvalid)
@@ -1278,6 +1348,18 @@ func (s *Store) UpdatePoolWithSync(id, name, desc string, accountIDs []string, a
 		return nil, err
 	}
 	defer tx.Rollback()
+	if digest != nil {
+		p, err := poolImpactTx(tx, id, "membership", "", accountIDs, now)
+		if err != nil {
+			return nil, err
+		}
+		if version != p.Version {
+			return nil, &PoolConflict{"pool_version", p}
+		}
+		if err = p.verify(digest); err != nil {
+			return nil, err
+		}
+	}
 	res, err := tx.Exec(`UPDATE pools SET name=?, description=? WHERE id=?`, name, strings.TrimSpace(desc), id)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
@@ -1322,12 +1404,22 @@ func (s *Store) DeletePool(id, actor string) error {
 // DeletePoolWithSync deletes a pool (and its tenant bindings) and realigns the
 // grants it covered, returning devices whose grant end time changed.
 func (s *Store) DeletePoolWithSync(id, actor string) ([]string, error) {
+	return s.deletePool(id, actor, nil)
+}
+func (s *Store) deletePool(id, actor string, digest *string) ([]string, error) {
 	now := s.now().Unix()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
+	p, err := poolImpactTx(tx, id, "delete", "", nil, now)
+	if err != nil {
+		return nil, err
+	}
+	if err = p.verify(digest); err != nil {
+		return nil, err
+	}
 	var name string
 	if err := tx.QueryRow(`SELECT name FROM pools WHERE id=?`, id).Scan(&name); errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound

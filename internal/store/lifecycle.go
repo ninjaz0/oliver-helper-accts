@@ -343,12 +343,14 @@ func (s *Store) RecordGrantPush(gid string) error {
 }
 
 func (s *Store) RecordGrantAck(gid, id string, gen int64) error {
-	tx, _, err := s.beginContact(id)
+	tx, now, err := s.beginContact(id)
 	if err != nil {
 		return err
 	}
 	defer s.rollbackTx(tx)
-	_, err = tx.Exec(`UPDATE grants SET last_ack_generation=MAX(last_ack_generation,?) WHERE id=? AND device_id=? AND status IN ('active','returning') AND ? <= (SELECT generation FROM accounts WHERE id=grants.account_id)`, gen, gid, id, gen)
+	_, err = tx.Exec(`UPDATE grants SET last_ack_generation=?1,last_ack_at=?2
+		WHERE id=?3 AND device_id=?4 AND status IN ('active','returning') AND ?1>=last_ack_generation
+		AND ?1 <= (SELECT generation FROM accounts WHERE id=grants.account_id)`, gen, now, gid, id)
 	if err != nil {
 		return err
 	}

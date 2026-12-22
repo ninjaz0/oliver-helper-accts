@@ -33,7 +33,19 @@ func TestExclusiveDevicesChooseSeparately(t *testing.T) {
 		}
 	}
 	want(a, a)
+	reason := func(device, want string) {
+		t.Helper()
+		for _, d := range mustSnap(t, s, "tenant", u).Devices {
+			if d.ID == device && (d.ExclusiveLastSwitchReason != want || (d.ExclusiveLastSwitchAt == "") != (want == "")) {
+				t.Fatalf("switch %q at %q, want %q", d.ExclusiveLastSwitchReason, d.ExclusiveLastSwitchAt, want)
+			}
+		}
+	}
+	reason(two, "") // the first card is not a switch
 	exclusiveOK(t, s.SetExclusiveCurrent(u, two, b, "tenant"))
+	reason(two, "手动选择")
+	exclusiveOK(t, s.SetExclusiveCurrent(u, two, b, "platform_key"))
+	reason(two, "手动选择") // choosing the same card again changes nothing
 	want(a, b)
 	// Two computers may also share a card.
 	exclusiveOK(t, s.SetExclusiveCurrent(u, one, b, DeviceOwner(one)))
@@ -48,6 +60,9 @@ func TestExclusiveDevicesChooseSeparately(t *testing.T) {
 	if !strings.HasPrefix(detail, "device="+two+" from="+b+" to="+c) {
 		t.Fatal(detail)
 	}
+	_, why, _ := strings.Cut(detail, "原因=")
+	reason(two, "自动切换，"+why)
+	reason(one, "手动选择")
 
 	stranger := f.device(exclusiveUser(t, s, "stranger"))
 	for _, device := range []string{"", "missing", stranger} {
@@ -148,5 +163,83 @@ func TestExclusiveSecretOnlyForLiveOwner(t *testing.T) {
 				t.Fatal("still refreshable")
 			}
 		})
+	}
+}
+
+func TestExclusiveConfirmationAndCandidateValidity(t *testing.T) {
+	f := newPoolFixture(t)
+	s := f.st
+	u := exclusiveUser(t, s, "candidate")
+	d := f.device(u)
+	id := f.assign(u, "fresh", "plus")
+	exclusiveOK(t, s.EvaluateExclusive(u))
+	g := f.activeGrant(d)
+	exclusiveOK(t, s.RecordGrantPush(g.ID))
+	snap := func() DashboardSnapshot { return mustSnap(t, s, "tenant", u) }
+	card := func() ExclusiveCard { return snap().ExclusiveAccounts[0] }
+	if c := card(); !c.AutoCandidate || c.QuotaValidUntil != FormatTime(f.unix(time.Minute)) || c.SampleID != "" {
+		t.Fatal(c)
+	}
+	if snap().Devices[0].ExclusiveConfirmedAt != "" {
+		t.Fatal("push without ACK")
+	}
+	f.now = f.now.Add(10 * time.Minute)
+	exclusiveOK(t, s.RecordGrantAck(g.ID, d, card().Generation))
+	if got := snap().Devices[0].ExclusiveConfirmedAt; got != FormatTime(f.unix(0)) {
+		t.Fatal(got)
+	}
+	if c := card(); c.AutoCandidate || c.QuotaValidUntil != "" {
+		t.Fatal(c)
+	}
+	f.sample(id, 100, 0)
+	if c := card(); c.AutoCandidate || c.QuotaValidUntil == "" {
+		t.Fatal(c)
+	}
+	f.sample(id, 10, 0)
+	_, err := s.db.Exec("UPDATE exclusive_accounts SET at_expires_at=? WHERE id=?", f.unix(5*time.Second), id)
+	exclusiveOK(t, err)
+	if c := card(); !c.AutoCandidate || c.QuotaValidUntil != FormatTime(f.unix(5*time.Second)) {
+		t.Fatal(c)
+	}
+	f.now = f.now.Add(5 * time.Second)
+	if c := card(); c.AutoCandidate || c.QuotaValidUntil != "" || c.Status != "assigned" {
+		t.Fatal(c)
+	}
+	for _, change := range []string{"quota_updated_at=quota_updated_at+30", "sample_id=''"} {
+		_, err = s.db.Exec("UPDATE exclusive_accounts SET at_expires_at=?, "+change+" WHERE id=?", f.unix(time.Hour), id)
+		exclusiveOK(t, err)
+		if c := card(); c.AutoCandidate || c.QuotaValidUntil != "" {
+			t.Fatal(c)
+		}
+	}
+}
+
+func TestPortalLegacyColumnsUpgrade(t *testing.T) {
+	f := newPoolFixture(t)
+	s := f.st
+	u := exclusiveUser(t, s, "legacy")
+	d := f.device(u)
+	f.assign(u, "legacy", "plus")
+	exclusiveOK(t, s.EvaluateExclusive(u))
+	exclusiveOK(t, s.RecordGrantPush(f.activeGrant(d).ID))
+	for _, stmt := range []string{
+		"UPDATE grants SET last_ack_generation=1",
+		"ALTER TABLE grants DROP COLUMN last_ack_at",
+		"INSERT INTO budget_rules(id,tenant_id,scope,target_id,state,version,policy,start_ms,end_at,cap,uncertain) VALUES('old','" + u + "','account','a','observe',1,'{}',1,0,1,1)",
+		"ALTER TABLE budget_rules DROP COLUMN uncertain_reason",
+	} {
+		_, err := s.db.Exec(stmt)
+		exclusiveOK(t, err)
+	}
+	for range 2 {
+		exclusiveOK(t, s.initialize())
+		device := mustSnap(t, s, "tenant", u).Devices[0]
+		if device.ExclusiveDeliveryState != "confirmed" || device.ExclusiveConfirmedAt != "" {
+			t.Fatal(device)
+		}
+		rows, err := s.Budgets(u)
+		if err != nil || len(rows) != 1 || rows[0].ReviewReason != "unknown" {
+			t.Fatal(rows, err)
+		}
 	}
 }

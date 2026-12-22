@@ -71,7 +71,7 @@
 | **11** | **旧版 `token_count` 累计交错、限额重放与 `fill_to_context_window` 暴涨** | 累计差分曾致 6–8x 高估（#3011）；`rate_limits` 刷新在不同时间重发相同快照；窗口填满写出 `input=0, output=0, total=40000`。 | 严格过滤 `info == nil` 及 `last.input + last.output == 0`；旧格式状态机维护单调累计校验（`C == P` 忽略、`C < P` 重建基线、`C - P == L` 才采信 `L`，其余跳过并计异常）；绝不对无校验的累计值直接做差。 |
 | **12** | **新旧格式混用、`compacted` 恢复快照误记与中途升级双计** | Codex 0.179+ 同时存在 `token_usage_record`、`compacted.latest_token_usage_record` 与 `token_count`；`compacted` 是状态恢复快照（易把基线前或区间外历史重复入账）；同文件升级版本可能先旧后新产生边界双计。 | **三态账本 `LedgerMode (Unknown / Legacy / Request)`**：`LedgerRequest` 下仅采信带非空 `response_id` 的 `token_usage_record.usage`，永久忽略后续 `token_count`（`turn_context` 不重置模式）；`LedgerLegacy` 保留 1 个持久化待定槽（pending，同事务落盘），若紧接出现向量/基线匹配的 `token_usage_record` 则丢弃旧槽并永久升至 `LedgerRequest`，否则空闲 30s 提交。**P0 不解析、不主动入账 `compacted`**（零分配跳过；P1 经实测后评估远程压缩补记，且区分 `snapshot_seen` 与 `counted` 状态）。 |
 | **13** | **Fork / Subagent / Revert 复制父会话导致 1.85x+ 虚高** | Fork/子代理复制父会话并重打时间戳（1s 内），若个人历史线程被平台号 Fork，复制的 `response_id` 在平台账本中也是首次出现；Revert 还会产生 `<thread_id>_<rollout_id>` 导致两者不等。 | **归属校验永远先于去重入账**。分别提取 `thread_id` 与 `rollout_id`；解析 `session_meta`（仅采信首条）中的 `forked_from_id`、`source.subagent.thread_spawn.parent_thread_id`、`history_base` 及文件名 `<thread_id>_<rollout_id>`；对新版带 `response_id` 事件核对 `record.thread_id == current_thread_id` 与归属；对旧版无 `response_id` 派生文件在 P0 直接跳过不确定继承段（不靠不稳定的 1s 规则或删 `thread_id` 碰运气）。 |
-| **14** | **归档移动（`archived_sessions/`）与 `.jsonl.zst` 压缩/解压重放** | Codex 归档移动路径、压缩为 `.jsonl.zst` 及恢复解压为 `.jsonl` 会改变路径或使物理字节偏移失效。 | 游标按物理文件标识（`file_key = dev:ino` / Volume+FileID）与逻辑 `(thread_id, rollout_id)` 关联；`sessions/` 与 `archived_sessions/` 移动靠文件标识无缝续读；P0 识别 `.jsonl.zst` 并跳过（防误解析二进制压缩流与重复计数），P1 引入受限流式 Zstd 解压与逻辑游标恢复。 |
+| **14** | **归档移动（`archived_sessions/`）与 `.jsonl.zst` 压缩/解压重放** | Codex 归档移动路径、压缩为 `.jsonl.zst` 及恢复解压为 `.jsonl` 会改变路径或使物理字节偏移失效。 | 游标按物理文件标识（`file_key = dev:ino` / Volume+FileID）与逻辑 `(thread_id, rollout_id)` 关联；`sessions/` 与 `archived_sessions/` 移动靠文件标识无缝续读；跳过 `.jsonl.zst`，仅统计本次覆盖起点以来修改的非空压缩文件。 |
 | **15** | **超大单行 OOM、半行写入、Windows `mtime` 不刷新与文件共享锁冲突** | `session_meta` 可含巨型 `base_instructions`、普通消息含几十 MB 图片 base64；Go 默认 `bufio.Scanner` 64KB 卡死；Windows 活跃文件 `mtime` 不变（#7219）；Go Windows `os.Open` 缺 `FILE_SHARE_DELETE` 会阻塞 Codex 重命名/压缩。 | **分级限流流式读取**：`bufio.NewReaderSize(f, 64<<10)` + `ReadSlice('\n')`；非目标行首块识别后零分配排空至 `\n`；token 事件上限 256 KiB；`session_meta` 用 `json.Decoder` 流式跳过大字段（兜底上限 2 MiB，超限将整文件标 `meta_unreadable` 排除）；单轮预算 16 MiB、64 文件、并发 1。严格分离 `observed_size` 与 `committed_byte_offset`（仅推进至完整 `\n`），以 `(size, mtime_ns)` 或未完预算触发扫描，续读前校验 `file_key` + 头部 4KB + 断点前 64B 保护哈希。Windows 专用 `CreateFileW` 传 `FILE_SHARE_READ \| FILE_SHARE_WRITE \| FILE_SHARE_DELETE`，每轮即开即读即关不长持句柄。 |
 
 ### 模块 D：上报同步、服务端性能与跨库运维（#16 - #18）
@@ -182,13 +182,14 @@ internal/
 
 ### 5.2 Codex 日志增量解析器规范
 
-- **文件发现与防重**：遍历各目标 Home 的 `sessions/`（递归）与 `archived_sessions/`（平铺）下的 `*.jsonl`（P0 识别 `*.jsonl.zst` 并记录跳过计数不解析）；按物理目录身份去重，严禁跟随未知 symlink/junction 与未确认网络挂载；跳过 `mtime < (最早未闭覆盖区间起点 - 24h)` 的冷文件。
+- **文件发现与防重**。递归遍历各目标 Home 的 `sessions/` 与 `archived_sessions/`，按物理身份去重并跳过符号链接。只解析 `.jsonl`，忽略历史压缩文件，覆盖期内修改的非空 `.jsonl.zst` 计入压缩文件统计。
 - **读取与内存硬上限**：
   - `bufio.NewReaderSize(f, 64<<10)` + `ReadSlice('\n')`；
   - Windows 用 `CreateFileW(..., FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)`，每轮即开即读即关；
   - 首块（64 KiB）识别非目标类型行直接零分配排空至 `\n`；
-  - 目标行分级上限：`token_usage_record` / `token_count` / `turn_context` / `thread_settings_applied` 为 **256 KiB**；`session_meta` 使用 `json.Decoder` 按 token 流式读取白名单字段并跳过 `base_instructions`/`dynamic_tools`（兜底硬上限 **2 MiB**，超限整文件标 `meta_unreadable` 排除）；**P0 不解析 `compacted` 行（零分配排空）**；
-  - 单轮硬预算：**16 MiB 读取字节、64 个文件、并发度 1、同时最多解析 1 条大行**；预算耗尽未读完的文件下轮无视 `size/mtime` 继续。
+  - 目标行分级上限：`token_usage_record` / `token_count` / `turn_context` / `thread_settings_applied` 为 **256 KiB**；`session_meta` 使用 `json.Decoder` 按 token 流式读取白名单字段并跳过 `base_instructions`/`dynamic_tools`（兜底硬上限 **2 MiB**，超限整文件标 `meta_unreadable` 排除）；**不解析 `compacted` 行（零分配排空）**；
+- **轮转扫描**。文件清点与内容读取分开。各目录交错加入 `scan_queue`，每轮最多读 16 MiB、64 个文件。游标和排队进度一同提交，未读完的文件轮转续读。归还收尾时固定覆盖区间、文件身份及读取上限，重启后可继续，不把之后追加的个人记录算入原授权。
+- **本机诊断**。`backlogFiles`、`oldestPendingAt` 表示积压文件数和最早等待时间。`coverageGapReason` 可为 `closing_incomplete`、`file_unreadable`、`scan_budget` 或 `parse_gap`。
 - **半行与替换检测**：仅推进 `committed_byte_offset` 到最后一个完整 `\n`；首次初始化 EOF 不在 `\n` 时设 `DiscardUntilLF = true`；续读前校验 `file_key` + 文件头 4 KiB 哈希 + 断点前 64B 保护哈希，不符或文件缩小则按替换/截断重读（不清空已上传去重事实）。
 - **三态账本与幂等键**：
   - `LedgerUnknown → LedgerRequest`（见到带非空 `response_id` 的合法 `token_usage_record`）：只入账 `record.usage`，永久忽略后续 `token_count`，`turn_context` 不重置模式；
@@ -238,16 +239,17 @@ internal/
 | 接口 | 认证 | 说明 |
 |---|---|---|
 | `GET /agent/v1/usage/config` | mTLS / Bearer | 返回 `{ enabled, keyVersion, dedupKey, acceptWindowSeconds: 3888000, maxBatchEvents: 100, minIntervalSeconds: 30 }` |
-| `POST /agent/v1/usage/batches` | mTLS / Bearer | 请求体上限 `128 KiB`，单批最多 `100` 条事件、最多 `8` 个不同 `grantId`（P0 不启用 gzip 避开解压炸弹）。服务端从认证上下文推导 `tenant_id`/`device_id`，从 `accts.db` 一次性查 `grants` 校验归属与 `starts_at <= ts <= coalesce(nullif(closed_at, 0), ends_at) + 120s`（已关闭以实际关闭时间为准，两者为零表示永久授权），逐条返回 `{ accepted[], duplicate[], rejected[{eid, reason}], staleKey: bool }` |
-| `POST /agent/v1/usage/status` | mTLS / Bearer | 上报设备采集状态与粗粒度健康指标（`active|partial|paused_by_server|degraded|unsupported`、`covered_seconds_24h`、`gap_not_managed_min`、`gap_agent_down_min`、`oversize_lines`、`unknown_format`、`dropped_outbox`），限频每 5 分钟或状态切换时一次 |
+| `POST /agent/v1/usage/batches` | mTLS / Bearer | 请求体上限 `128 KiB`，单批最多 `100` 条事件、最多 `8` 个不同 `grantId`（P0 不启用 gzip 避开解压炸弹）。服务端从认证上下文推导 `tenant_id`/`device_id`，从 `accts.db` 查询授权和额度覆盖记录，校验归属与 `starts_at <= ts <= coalesce(nullif(closed_at, 0), ends_at) + 120s`（已关闭以实际关闭时间为准，两者为零表示永久授权），返回 `accepted, duplicate, rejected, staleKey, keyVersion` 及可选 `deferred`。时钟超前不超过 5 分钟的 A 模式高可信事件暂缓入账，保留原 EID 重试 |
+| `POST /agent/v1/usage/status` | mTLS / Bearer | 上报设备采集状态与粗粒度健康指标（`active`、`partial`、`paused_by_server`、`degraded`、`unsupported`、`covered_seconds_24h`、`gap_not_managed_min`、`gap_agent_down_min`、`oversize_lines`、`unknown_format`、`dropped_outbox`），客户端通常每 5 分钟或状态变化时上报，服务端每台设备每 10 分钟限 12 次 |
 
 ### 7.2 Web 管理控制台与用户门户接口（严格遵守零构建 + CSP 契约）
 
 不向 `GET /api/state` 塞趋势或明细，新增独立按需接口（内部强分离 `PlatformUsage` 与强拒空 `tenantID` 的 `TenantUsage`）：
+- `GET /api/usage/report` 在同一读事务中返回 `summary, daily, breakdown`，仅支持日粒度。租户限定本人。平台使用 `view=customer` 时须给出 `tenantId`。客户视图隐藏内部账号标签，不可见账号显示租户专属别名。详见[用量报表](api.md#用量报表)。
 - `GET /api/usage/summary?from=...&to=...&tz=Asia/Shanghai&includeEstimated=0&tenantId=...&accountId=...&deviceId=...`
 - `GET /api/usage/series?from=...&to=...&tz=Asia/Shanghai&granularity=hour|day&includeEstimated=0&accountId=...&tenantId=...&deviceId=...`
 - `GET /api/usage/breakdown?by=tenant|account|device|model&from=...&to=...&tz=Asia/Shanghai&includeEstimated=0&tenantId=...&accountId=...&deviceId=...`
-- `GET /api/usage/devices?tenantId=...`（返回设备采集状态列表，按权限隔离）
+- `GET /api/usage/devices?tenantId=...`（按权限返回设备采集状态。`lastSyncAt` 为同步时间，`statusReportedAt` 为状态报告时间，收到用量批次不能代替采集健康确认）
 - `GET /api/admin/accounts/{id}/quota-history?from=...&to=...`（仅平台管理员）：返回 `account_quota_hourly` 独立百分比序列。
 - `POST /api/admin/tenants/{id}/usage/erase`（仅平台管理员）：触发租户历史用量异步幂等擦除。
 
@@ -257,7 +259,7 @@ internal/
 - **用户门户（`/`）**：展示**本租户名下已观测用量**（汇总卡片 + 按日趋势 + 设备/模型分布），严禁显示上游账号总用量或其他租户数据；明确提示使用条款与统计口径（「使用平台托管账号期间将自动统计本机 Codex 已观测 Token 用量，不含提示词、代码及本机个人账号数据」）。
 - **桌面客户端（Wails v3）**：
   - **登录窗口**：在登录说明中明确告知使用平台托管账号期间自动统计可验证的 Codex Token 用量，本机个人账号完全不采集。
-  - **设置 → 通用（「统计与隐私」区）**：展示托管账号用量采集状态（面向托管账号默认强制开启，明确说明仅统计 Token/模型/时间，绝不上传提示词、代码、路径与个人账号数据）、最近同步时间与状态；提供本机专属高级选项「专用托管目录 / 旧版 Codex (< 0.179) 估算」（默认关闭，仅用户本机可开，检测到非托管登录自动降级）。
+  - **设置 → 通用（「统计与隐私」区）**：展示托管账号用量采集状态（面向托管账号默认强制开启，明确说明仅统计 Token/模型/时间，绝不上传提示词、代码、路径与个人账号数据）、最近同步时间与状态；显示积压文件、最早待处理时间和采集缺口。旧版估算默认关闭，macOS 可在目录菜单单独标记专用托管目录，检测到非托管登录后自动降级。
 
 ---
 

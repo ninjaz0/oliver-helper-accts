@@ -2,6 +2,7 @@ package update
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
@@ -136,5 +137,24 @@ func TestPlanBundleUpdate(t *testing.T) {
 	}
 	if _, err := PlanBundleUpdate(app, ReleaseManifest{Version: "1.3.0"}); !errors.Is(err, ErrNoBundleRelease) {
 		t.Fatalf("expected ErrNoBundleRelease, got %v", err)
+	}
+}
+
+func TestReleaseSemVerOrder(t *testing.T) {
+	versions := []string{"0.5.1-rc.2", "0.5.1-rc.10", "0.5.1-rc.10.1", "0.5.1-rc.9999999999999999999999999", "0.5.1-rc.a", "0.5.1", "9999999999999999999999999.0.0"}
+	for i, x := range versions {
+		for j, y := range versions {
+			if CompareVersions(x, y) != cmp.Compare(i, j) {
+				t.Fatalf("bad order %s %s", x, y)
+			}
+		}
+	}
+	for _, v := range []string{"1", "1.0", "v1.0.0", "1.02.0", "0.0.0-01", "1.2.3-rc..2", "1.2.3+", "1.2.3-a_b", " 1.2.3"} {
+		if IsSemVer(v) {
+			t.Errorf("accepted %s", v)
+		}
+	}
+	if !IsSemVer("1.0.0-rc-1+prod.00") || CompareVersions("1.0.0+abc", "1.0.0+def") != 0 || !IsNewer("1.0.0+abc", 1, ReleaseManifest{Version: "1.0.0+def", Build: 2}) {
+		t.Fatal("metadata precedence")
 	}
 }

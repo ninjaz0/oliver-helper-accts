@@ -254,3 +254,9 @@
     --danger: #DC2626;
   }
 }
+
+/* Web-only accessibility and narrow table layout. */
+:root:not([data-window]) {
+  --web-focus-color: #1749b4;
+  --web-sticky-width: min(38vw, 12rem);
+}

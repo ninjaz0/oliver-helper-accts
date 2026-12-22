@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -111,7 +112,14 @@ func (s *Server) prepareLogin(ctx context.Context, f *loginFlow, pool poolOption
 	if err != nil {
 		msg := "暂时无法生成授权链接，请稍后重试"
 		if f.method == deviceMethod {
-			msg = "暂时无法获取设备码，请确认已启用设备码登录后重试"
+			msg = "上游未返回设备码，请确认该账号已启用设备码登录后重试"
+			var network *oauth.RequestError
+			if errors.As(err, &network) {
+				msg = "服务器无法连接授权服务，请检查服务器网络后重试"
+				if f.target.exclusiveID != "" {
+					msg += "。资料已保存，无需重新录入"
+				}
+			}
 		}
 		m.finishLocked(f, "failed", "start_failed", msg)
 		return loginError(502, "start_failed", msg)

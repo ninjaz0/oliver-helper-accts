@@ -17,7 +17,8 @@ const source = (await readFile(new URL('../frontend/ui.js', import.meta.url), 'u
   .replace("export { NoticeQueue } from './notices.js';", '');
 const { createSession } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
 const settle = () => new Promise(resolve => setImmediate(resolve));
-const snap = enrolled => ({ enrolled, view: {}, connectionState: 'disconnected' });
+let revision = 0;
+const snap = enrolled => ({ hostRevision: ++revision, enrolled, view: {}, connectionState: 'disconnected' });
 const push = enrolled => events.get('core:push')({ data: { event: 'snapshot', data: snap(enrolled) } });
 
 function fixture(ack = () => ({})) {

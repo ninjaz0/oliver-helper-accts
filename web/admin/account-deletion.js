@@ -88,9 +88,10 @@ export function deletionPreview(p, { reason = '', revokeUpstream = true, changed
 }
 
 function actorName(actor, tenants) {
-  if (actor === 'platform') return '管理密钥';
-  if (actor?.startsWith('platform:')) {
-    const id = actor.slice('platform:'.length);
+  if (actor === 'platform' || actor === 'platform_key') return '管理密钥';
+  // 0.5.2 recorded platform:, later versions record admin:.
+  if (/^(admin|platform):/.test(actor)) {
+    const id = actor.slice(actor.indexOf(':') + 1);
     return tenants.find(t => t.id === id)?.name || `管理员 · ${id}`;
   }
   return actor || '管理员';

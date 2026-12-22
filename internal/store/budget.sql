@@ -1,28 +1,3 @@
--- Rules survive removing and re-adding members: the stable key is the
--- customer and allocation, never a grant, credential or device.
-CREATE TABLE IF NOT EXISTS budget_rules (
-    id TEXT PRIMARY KEY,
-    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    scope TEXT NOT NULL CHECK(scope IN ('pool','account')),
-    target_id TEXT NOT NULL,
-    state TEXT NOT NULL CHECK(state IN ('off','observe','enforce')),
-    version INTEGER NOT NULL,
-    policy TEXT NOT NULL,
-    next_policy TEXT NOT NULL DEFAULT '',
-    start_ms INTEGER NOT NULL,
-    end_at INTEGER NOT NULL,
-    extra INTEGER NOT NULL DEFAULT 0,
-    calibration TEXT NOT NULL DEFAULT '',
-    cap INTEGER NOT NULL CHECK(cap>=0),
-    spent INTEGER NOT NULL DEFAULT 0 CHECK(spent>=0),
-    checked_at INTEGER NOT NULL DEFAULT 0,
-    generation TEXT NOT NULL DEFAULT '',
-    revision INTEGER NOT NULL DEFAULT 0,
-    uncertain INTEGER NOT NULL DEFAULT 0,
-    frozen INTEGER NOT NULL DEFAULT 0,
-    enforced INTEGER NOT NULL DEFAULT 0,
-    UNIQUE(tenant_id,scope,target_id)
-);
 CREATE TABLE IF NOT EXISTS budget_calibration (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
     account_ids TEXT NOT NULL, published TEXT NOT NULL
@@ -98,3 +73,19 @@ CREATE TABLE IF NOT EXISTS budget_radar (
 CREATE TABLE IF NOT EXISTS budget_prices (
     version INTEGER PRIMARY KEY, book TEXT NOT NULL
 );
+
+-- Only a known balance can re-arm an exhaustion notification. In particular
+-- an incomplete ledger total may transiently read as zero. A zero limit is
+-- an administrative pause. Sequence numbers survive calendar rollover.
+CREATE TRIGGER IF NOT EXISTS budget_exhaustion
+AFTER UPDATE OF cap,spent,checked_at,uncertain,frozen,start_ms,state ON budget_rules
+WHEN NEW.start_ms<>OLD.start_ms OR
+     (NEW.state<>'off' AND NEW.cap>0 AND NEW.checked_at>0 AND NEW.uncertain=0 AND NEW.frozen=0
+      AND (NEW.end_at=0 OR NEW.checked_at<NEW.end_at)
+      AND (NEW.spent>=NEW.cap)<>OLD.exhaustion_latched)
+BEGIN
+    UPDATE budget_rules SET
+        exhaustion_latched=CASE WHEN NEW.start_ms<>OLD.start_ms THEN 0 ELSE NEW.spent>=NEW.cap END,
+        exhaustion_seq=exhaustion_seq+(NEW.start_ms=OLD.start_ms AND NEW.spent>=NEW.cap)
+    WHERE id=NEW.id;
+END;

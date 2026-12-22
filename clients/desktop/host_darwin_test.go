@@ -155,7 +155,7 @@ func testMacServiceTransition(t *testing.T, status string) {
 		}
 		stop()
 	}
-	if _, err := second.setBackground(ctx, false); err != nil || f.removals != 1 {
+	if bg, err := second.setBackground(ctx, false); err != nil || f.removals != 1 || bg.Exit == nil || !bg.Exit.LocalCleaned || bg.Exit.SystemStatus != "disabled" {
 		t.Fatal("stop", err, f.removals)
 	}
 }
@@ -572,6 +572,33 @@ func TestMacBackgroundStoppedChoiceEnablesHosting(t *testing.T) {
 	}
 }
 
+// The confirmed form of the same choice must pass the version check first.
+// Starting hosting beforehand would make the confirmed version stale.
+func TestMacStoppedConfirmedChoiceEnablesHosting(t *testing.T) {
+	dir := t.TempDir()
+	srv, _, _ := localServer(t, dir, "background")
+	h := testHost(dir, &fakeService{state: "enabled"})
+	if err := h.attach(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	defer h.detach()
+	choose := func(version string) error {
+		raw, _ := json.Marshal(map[string]string{"expectedVersion": version, "source": "cloud", "id": "g"})
+		_, err := h.Call(t.Context(), "switch_account_if_match", raw)
+		return err
+	}
+	if err := choose("stale"); err == nil || srv.Snapshot().Lifecycle.Intent != "stopped" {
+		t.Fatal("a stale confirmation started hosting", err)
+	}
+	// The fixture is signed out, so the choice itself cannot complete.
+	if err := choose(srv.Snapshot().Version); err == nil || strings.Contains(err.Error(), "操作冲突") {
+		t.Fatal(err)
+	}
+	if srv.Snapshot().Lifecycle.Intent != "auto" {
+		t.Fatalf("intent %q", srv.Snapshot().Lifecycle.Intent)
+	}
+}
+
 func TestMacIdlePresenceUsesOnlyReadOnlyHelper(t *testing.T) {
 	dir := t.TempDir()
 	h := testHost(dir, &fakeService{state: "unconfirmed"})
@@ -599,13 +626,14 @@ func TestMacIdlePresenceUsesOnlyReadOnlyHelper(t *testing.T) {
 	}
 	s.CloudListHint = ""
 	s.AppInfo.CodexCLIVersion = "fixture"
+	s.CLIProbeStatus, s.InventoryAt, s.InventoryStatus = "ok", "now", "probed"
 	h.snap = s
 	for i := range 2 {
 		tick(now)
 		tick(now.Add(macIdleCheckInterval - time.Millisecond))
 		select {
 		case snapshot := <-updates:
-			if snapshot.CloudListHint != "loaded" || snapshot.AppInfo.CodexCLIVersion != "fixture" || h.inspectSeq != uint64(i+1) || h.background().Connected {
+			if snapshot.InventoryAt != "now" || snapshot.CLIProbeStatus != "ok" || snapshot.InventoryStatus != "probed" || snapshot.CloudListHint != "loaded" || snapshot.AppInfo.CodexCLIVersion != "fixture" || h.inspectSeq != uint64(i+1) || h.background().Connected {
 				t.Fatal("idle presence started hosting or polled unexpectedly")
 			}
 		case <-time.After(3 * time.Second):
@@ -619,5 +647,142 @@ func TestMacIdlePresenceUsesOnlyReadOnlyHelper(t *testing.T) {
 	tick(now)
 	if h.inspectSeq != 2 {
 		t.Fatal("host polled while an agent was connected")
+	}
+}
+
+func TestOfflineExportPreservesDisplay(t *testing.T) {
+	h := testHost(t.TempDir(), &fakeService{state: "notRegistered"})
+	h.snap.View.Lifecycle = agent.LifecycleView{State: "conflict", Conflicts: []agent.ConflictView{{Home: "/Volumes/ARCHIVE/.codex", Text: "/private/secret"}}}
+	b, _, shell := newTestBridge(t)
+	b.core = h
+	for range 2 {
+		v, err := h.Call(t.Context(), "export_diagnostics", nil)
+		data, _ := json.Marshal(v)
+		if err != nil || strings.ContainsAny(string(data), "/\\") {
+			t.Fatal(err, string(data))
+		}
+		_, err = bcall(t, b, "export_diagnostics_file", "")
+		if err != nil || strings.ContainsAny(string(shell.saved), "/\\") || !strings.Contains(string(shell.saved), "conflict") || h.Snapshot().View.Lifecycle.Conflicts[0].Home != "/Volumes/ARCHIVE/.codex" {
+			t.Fatal(err, string(shell.saved))
+		}
+	}
+}
+
+func TestBusySnapshotAndCancelledWriter(t *testing.T) {
+	h := testHost(t.TempDir(), &fakeService{state: "notRegistered"})
+	h.snap.Version = "last"
+	h.op.Lock()
+	defer h.op.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	v, err := h.Call(ctx, "get_snapshot", nil)
+	if err != nil || !v.(desktopSnapshot).Stale || !v.(desktopSnapshot).Busy || v.(desktopSnapshot).Version != "last" {
+		t.Fatal(v, err)
+	}
+	if _, err = h.Call(ctx, "logout_if_match", nil); err != context.DeadlineExceeded {
+		t.Fatal(err)
+	}
+	c := &ipcClient{}
+	c.serial.Lock()
+	defer c.serial.Unlock()
+	ctx2, stop := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer stop()
+	if _, err = c.request(ctx2, "logout_if_match", nil); err != context.DeadlineExceeded || c.seq != 0 {
+		t.Fatal(err, c.seq)
+	}
+}
+
+func TestOldPeerCannotDowngrade(t *testing.T) {
+	h := testHost(t.TempDir(), &fakeService{state: "enabled"})
+	h.client = &ipcClient{hello: agent.Hello{SupportedMethods: []string{"login", "logout", "voluntary_return", "switch_account", "update_codex_homes", "stop_hosting"}}}
+	for _, m := range []string{"stop_hosting_if_match", "retry_pending_return_if_match", "login_at_server", "logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match", "logout", "voluntary_return", "switch_account", "update_codex_homes"} {
+		if _, err := h.Call(t.Context(), m, nil); err != errUpgradeHelper || h.client.seq != 0 || h.stopID != "" {
+			t.Fatal(m, err)
+		}
+	}
+}
+
+type failingRegistration struct{ fakeService }
+
+func (f *failingRegistration) register() error { f.registrations++; return errUnsupported }
+
+func TestRecoveryFailureIsVisibleOnceWithoutReplaying(t *testing.T) {
+	dir := t.TempDir()
+	app := filepath.Join(dir, "OliverACCTS.app")
+	stage := filepath.Join(dir, ".OliverACCTS.app.staging-2147483647.app")
+	r := agent.UpdateRecord{App: app, Stage: stage, HelperPID: 2147483647, HostPID: 2147483646, Phase: "committed", RestoreService: true}
+	if err := r.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	f := &failingRegistration{fakeService{state: "notRegistered"}}
+	if err := recoverUpdate(dir, app, f); err != errRestoreRegistration {
+		t.Fatal(err)
+	}
+	if err := recoverUpdate(dir, app, f); err != nil || f.registrations != 1 {
+		t.Fatal(err)
+	}
+	for range 2 {
+		core, err := newDesktopCore(dir, runtimeInfo{AppPath: app})
+		if err != nil || !core.background().RestoreFailed {
+			t.Fatal("missing recovery status", err)
+		}
+	}
+}
+
+func TestConditionalLogoutDoesNotStopOnConflict(t *testing.T) {
+	dir := t.TempDir()
+	srv, _, _ := localServer(t, dir, "background")
+	f := &fakeService{state: "enabled"}
+	h := testHost(dir, f)
+	if err := h.attach(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	defer h.detach()
+	before := srv.Snapshot()
+	if _, err := h.Call(t.Context(), "logout_if_match", json.RawMessage(`{"expectedVersion":"stale"}`)); err == nil || !strings.Contains(err.Error(), "冲突") {
+		t.Fatal(err)
+	}
+	after := srv.Snapshot()
+	if after.Version != before.Version || after.Lifecycle.Epoch != before.Lifecycle.Epoch || f.removals != 0 || h.stopID != "" {
+		t.Fatal("stale logout stopped hosting")
+	}
+}
+
+func TestConditionalStopAndOldPreferencePeer(t *testing.T) {
+	dir := t.TempDir()
+	srv, _, _ := localServer(t, dir, "background")
+	f := &fakeService{state: "enabled"}
+	h := testHost(dir, f)
+	if err := h.attach(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	defer h.detach()
+	before := srv.Snapshot()
+	if _, err := h.Call(t.Context(), "stop_hosting_if_match", json.RawMessage(`{"expectedVersion":"old"}`)); err == nil || !strings.Contains(err.Error(), "冲突") {
+		t.Fatal(err)
+	}
+	if f.removals != 0 || h.stopID != "" || srv.Snapshot().Version != before.Version {
+		t.Fatal("stale stop changed state")
+	}
+	raw := json.RawMessage(`{"expectedVersion":"old","usageDedicatedHomes":[]}`)
+	if _, err := h.Call(t.Context(), "update_preferences_if_match", raw); err == nil {
+		t.Fatal("ignored version")
+	}
+	h.client.hello.SupportedMethods = []string{"update_preferences", "stop_hosting"}
+	h.refresh()
+	q := quitChoices(h.background(), h.Snapshot())
+	if len(q.Options) != 1 || q.Options[0].Choice != "ui_only" || !strings.Contains(q.Body, "升级") {
+		t.Fatal(q)
+	}
+	if _, err := h.Call(t.Context(), "update_preferences_if_match", raw); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDisconnectedReadMarksCache(t *testing.T) {
+	h := testHost(t.TempDir(), &fakeService{state: "unconfirmed"})
+	v, err := h.Call(t.Context(), "get_snapshot", nil)
+	if err != nil || !v.(desktopSnapshot).Cached {
+		t.Fatal(v, err)
 	}
 }

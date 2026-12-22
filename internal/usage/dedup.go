@@ -59,3 +59,22 @@ func DecodeEID(s string) ([32]byte, error) {
 	}
 	return eid, nil
 }
+
+// Both wire EID domains are immutable. Resolve only an exact local match
+// before constructing a response EID, without checkpointing its raw ID.
+func (s *CodexParserState) duplicatesIdleLegacy(response string, logged int64, counts TokenCounts) bool {
+	if s.IdleLegacy == nil && len(s.MatchedResponse) == 0 {
+		return false
+	}
+	digest := sha256.Sum256([]byte(response))
+	if len(s.MatchedResponse) > 0 {
+		return hmac.Equal(s.MatchedResponse, digest[:])
+	}
+	p := s.IdleLegacy
+	s.IdleLegacy = nil
+	if p.ThreadID == "" || p.ThreadID != s.Meta.ThreadID || logged != p.LoggedMs || !counts.Equal(p.Last) {
+		return false
+	}
+	s.MatchedResponse = digest[:]
+	return true
+}

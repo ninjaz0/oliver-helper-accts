@@ -15,12 +15,36 @@ func TestSecretPasteboard(t *testing.T) {
 	if err != nil || second == first {
 		t.Fatal("copies share a token", err)
 	}
-	clearSecretPasteboard(board, first)
-	if got := pasteboardChanges(board); got != second {
+	if clearSecretPasteboard(board, first) != clearReplaced {
+		t.Fatal("expected replacement")
+	}
+	if got := pasteboardChanges(board); got != second.changes {
 		t.Fatal("cleared a later copy")
 	}
-	clearSecretPasteboard(board, second)
-	if got := pasteboardChanges(board); got == second {
+	if clearSecretPasteboard(board, second) != clearCleared {
+		t.Fatal("clear failed")
+	}
+	if got := pasteboardChanges(board); got == second.changes {
 		t.Fatal("secret left on the pasteboard")
+	}
+}
+
+func TestPasteboardMarkerAndFailedRead(t *testing.T) {
+	const board = "com.oliver.accts.test.secret.marker"
+	token, err := setSecretPasteboard(board, "synthetic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong := token
+	wrong.marker++
+	if clearSecretPasteboard(board, wrong) != clearReplaced || pasteboardChanges(board) != token.changes {
+		t.Fatal("wrong marker cleared")
+	}
+	if clearSecretPasteboard(board, token) != clearCleared {
+		t.Fatal("clear failed")
+	}
+	token.changes = pasteboardChanges(board)
+	if clearSecretPasteboard(board, token) != clearRetryableError {
+		t.Fatal("missing marker is not proof of replacement")
 	}
 }

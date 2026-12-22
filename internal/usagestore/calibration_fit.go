@@ -193,21 +193,26 @@ func fitPlus(weeks []plusWeek, prices *budget.PriceBook) budget.Calibration {
 func weeklyAPIValue(weeks []plusWeek, c *budget.Calibration) int64 {
 	grouped := map[string][]float64{}
 	for _, w := range weeks {
-		var total, points float64
+		var total int64
+		var points float64
 		for _, row := range w.rows {
 			if _, ok := weightsFor(c, row.key.model, row.key.tier); !ok {
 				continue
 			}
-			if row.unpriced {
+			if row.unpriced || row.microUSD > math.MaxInt64-total {
 				return 0
 			}
-			total += float64(row.microUSD)
+			total += row.microUSD
 			points += row.points
 		}
 		if points < minWeeklyChange || total <= 0 {
 			return 0
 		}
-		grouped[w.account] = append(grouped[w.account], total*100/points)
+		projection := float64(total) * 100 / points
+		if projection >= math.MaxInt64 || math.IsNaN(projection) {
+			return 0
+		}
+		grouped[w.account] = append(grouped[w.account], projection)
 	}
 	var values []float64
 	for _, v := range grouped {

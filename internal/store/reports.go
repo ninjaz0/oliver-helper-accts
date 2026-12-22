@@ -14,6 +14,7 @@ import (
 var ErrReportLimit = errors.New("上报过于频繁，请稍后再试")
 
 type ClientReport struct {
+	Version     int64           `json:"version"`
 	ID          string          `json:"id"`
 	TenantID    string          `json:"tenantId"`
 	DeviceID    string          `json:"deviceId"`
@@ -124,18 +125,39 @@ type ReportFilter struct {
 }
 
 func (s *Store) Reports(f ReportFilter) ([]ClientReport, error) {
-	if f.Limit <= 0 || f.Limit > 200 {
-		f.Limit = 200
+	return reportsQuery(s.db, f, 0)
+}
+
+const reportsFrom = ` FROM client_reports a WHERE (?1='' OR id=?1) AND (?2='' OR status=?2) AND (?3='' OR kind=?3) AND (?4='' OR tenant_id=?4) AND (?5='' OR device_id=?5)
+ AND (?6=0 OR (created_at,id)<(?6,?7)) AND instr(lower(id||' '||title||' '||description||' '||contact||' '||device_id||' '||tenant_id),lower(?8))>0`
+
+func (f ReportFilter) args() []any {
+	return []any{f.ID, f.Status, f.Kind, f.Tenant, f.Device, f.Before, f.BeforeID, f.Query}
+}
+
+// ReportsPage counts and reads the same snapshot, even past the last page.
+func (s *Store) ReportsPage(f ReportFilter, offset int) ([]ClientReport, int, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, 0, err
 	}
+	defer tx.Rollback()
+	var total int
+	if err := tx.QueryRow("SELECT count(*)"+reportsFrom, f.args()...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	out, err := reportsQuery(tx, f, offset)
+	return out, total, err
+}
+
+func reportsQuery(q BudgetQuery, f ReportFilter, offset int) ([]ClientReport, error) {
 	blob := "NULL"
 	if f.ID != "" {
 		blob = "payload"
 	}
-	rows, err := s.db.Query(`SELECT id,tenant_id,device_id,verified,kind,category,title,description,contact,app_version,os,arch,fingerprint,
- (SELECT count(*) FROM client_reports b WHERE b.fingerprint=a.fingerprint),payload_size,status,admin_note,client_ip,created_at,updated_at,`+blob+`
- FROM client_reports a WHERE (?='' OR id=?) AND (?='' OR status=?) AND (?='' OR kind=?) AND (?='' OR tenant_id=?) AND (?='' OR device_id=?)
- AND (?=0 OR (created_at,id)<(?,?)) AND instr(lower(id||' '||title||' '||description||' '||contact||' '||device_id||' '||tenant_id),lower(?))>0
- ORDER BY created_at DESC,id DESC LIMIT ?`, f.ID, f.ID, f.Status, f.Status, f.Kind, f.Kind, f.Tenant, f.Tenant, f.Device, f.Device, f.Before, f.Before, f.BeforeID, f.Query, f.Limit)
+	rows, err := q.Query(`SELECT version,id,tenant_id,device_id,verified,kind,category,title,description,contact,app_version,os,arch,fingerprint,
+ (SELECT count(*) FROM client_reports b WHERE b.fingerprint=a.fingerprint AND (?4='' OR b.tenant_id=?4)),payload_size,status,admin_note,client_ip,created_at,updated_at,`+blob+reportsFrom+
+		" ORDER BY created_at DESC,id DESC LIMIT ?9 OFFSET ?10", append(f.args(), pageSize(f.Limit), max(0, offset))...)
 	if err != nil {
 		return nil, err
 	}
@@ -144,7 +166,7 @@ func (s *Store) Reports(f ReportFilter) ([]ClientReport, error) {
 	for rows.Next() {
 		var r ClientReport
 		var raw []byte
-		if err = rows.Scan(&r.ID, &r.TenantID, &r.DeviceID, &r.Verified, &r.Kind, &r.Category, &r.Title, &r.Description, &r.Contact, &r.AppVersion, &r.OS, &r.Arch, &r.Fingerprint, &r.Count, &r.PayloadSize, &r.Status, &r.AdminNote, &r.ClientIP, &r.CreatedAt, &r.UpdatedAt, &raw); err != nil {
+		if err = rows.Scan(&r.Version, &r.ID, &r.TenantID, &r.DeviceID, &r.Verified, &r.Kind, &r.Category, &r.Title, &r.Description, &r.Contact, &r.AppVersion, &r.OS, &r.Arch, &r.Fingerprint, &r.Count, &r.PayloadSize, &r.Status, &r.AdminNote, &r.ClientIP, &r.CreatedAt, &r.UpdatedAt, &raw); err != nil {
 			return nil, err
 		}
 		if len(raw) > 0 {
@@ -209,6 +231,19 @@ func (s *Store) ErrorSummary() (int, int, error) {
 }
 
 func (s *Store) ChangeError(actor, action, id string, status, note *string) error {
+	return s.changeError(actor, action, id, status, note, nil)
+}
+
+// ChangeReportVersioned rejects stale edits and deletes, including two
+// different updates in the same Unix second.
+func (s *Store) ChangeReportVersioned(actor, action, id string, status, note *string, version int64) error {
+	if action != "client_report.update" && action != "client_report.delete" {
+		return ErrInvalid
+	}
+	return s.changeError(actor, action, id, status, note, &version)
+}
+
+func (s *Store) changeError(actor, action, id string, status, note *string, version *int64) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -218,9 +253,9 @@ func (s *Store) ChangeError(actor, action, id string, status, note *string) erro
 	var res sql.Result
 	switch action {
 	case "client_report.update":
-		res, err = tx.Exec("UPDATE client_reports SET status=coalesce(?,status),admin_note=coalesce(?,admin_note),updated_at=? WHERE id=?", status, note, now, id)
+		res, err = tx.Exec("UPDATE client_reports SET status=coalesce(?,status),admin_note=coalesce(?,admin_note),updated_at=?,version=version+1 WHERE id=? AND (? IS NULL OR version=?)", status, note, now, id, version, version)
 	case "client_report.delete":
-		res, err = tx.Exec("DELETE FROM client_reports WHERE id=?", id)
+		res, err = tx.Exec("DELETE FROM client_reports WHERE id=? AND (? IS NULL OR version=?)", id, version, version)
 	case "server_error.resolve":
 		res, err = tx.Exec("UPDATE server_errors SET resolved_at=?,reopened=0 WHERE fingerprint=?", now, id)
 	case "server_error.delete":
@@ -232,6 +267,9 @@ func (s *Store) ChangeError(actor, action, id string, status, note *string) erro
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
+		if version != nil {
+			return conflict("report_version", "问题报告已更新或删除")
+		}
 		return ErrNotFound
 	}
 	target, _, _ := strings.Cut(action, ".")

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
@@ -198,16 +199,44 @@ func (c *Coordinator) runExclusivePass(ctx context.Context) {
 		c.reportError("", "无法读取独享账号维护列表")
 		return
 	}
-	for _, id := range ids {
-		if ctx.Err() != nil {
+	c.exclusiveWorkers(ctx, ids, func(id string) {
+		if !c.canAttempt(id) {
 			return
 		}
-		if !c.canAttempt(id) {
-			continue
-		}
-		if _, err = c.CheckExclusive(ctx, id); err != nil && ctx.Err() == nil && !errors.Is(err, store.ErrConflict) && !errors.Is(err, store.ErrAccountDeleted) {
+		if _, err := c.CheckExclusive(ctx, id); err != nil && ctx.Err() == nil && !errors.Is(err, store.ErrConflict) && !errors.Is(err, store.ErrAccountDeleted) {
 			c.recordFailure(id)
 			c.reportError(id, "独享账号维护失败")
+		}
+	})
+}
+
+const exclusiveConcurrency = 4
+
+func (c *Coordinator) exclusiveWorkers(ctx context.Context, ids []string, check func(string)) {
+	var wg sync.WaitGroup
+	jobs := make(chan string)
+	c.exclusiveQueued.Store(int64(len(ids)))
+	defer c.exclusiveQueued.Store(0)
+	for range min(exclusiveConcurrency, len(ids)) {
+		wg.Go(func() {
+			if c.Recorder != nil {
+				defer c.Recorder.RecoverGo("scheduler")
+			}
+			for id := range jobs {
+				c.exclusiveQueued.Add(-1)
+				if ctx.Err() == nil {
+					check(id)
+				}
+			}
+		})
+	}
+	defer wg.Wait()
+	defer close(jobs)
+	for _, id := range ids {
+		select {
+		case <-ctx.Done():
+			return
+		case jobs <- id:
 		}
 	}
 }

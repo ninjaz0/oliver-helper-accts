@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -101,8 +102,17 @@ func cachedAppInfo(codexHomes []string) store.AppInfo {
 	return info
 }
 
+type inventoryProbe struct {
+	Status string
+	At     time.Time
+}
+
+var lastInventoryProbe atomic.Pointer[inventoryProbe]
+
 func probeAppInfo() store.AppInfo {
-	info := store.AppInfo{CodexCLIVersion: probeCodexVersion("codex")}
+	version, status := probeCodexCLI("codex")
+	lastInventoryProbe.Store(&inventoryProbe{status, time.Now().UTC()})
+	info := store.AppInfo{CodexCLIVersion: version}
 
 	switch runtime.GOOS {
 	case "darwin":
@@ -115,12 +125,13 @@ func probeAppInfo() store.AppInfo {
 	return info
 }
 
-func probeCodexVersion(bin string) string {
+func probeCodexVersion(bin string) string { version, _ := probeCodexCLI(bin); return version }
+func probeCodexCLI(bin string) (string, string) {
 	// Some CLI versions create tmp/arg0-* even for --version. A read-only
 	// inventory must never create files in the user's credential directory.
 	home, err := os.MkdirTemp("", "accts-version-*")
 	if err != nil {
-		return ""
+		return "", "failed"
 	}
 	defer os.RemoveAll(home)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -128,13 +139,22 @@ func probeCodexVersion(bin string) string {
 	cmd := newHiddenCommand(ctx, bin, "--version")
 	cmd.Env = append(cmd.Environ(), "CODEX_HOME="+home)
 	out, err := cmd.Output()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return "", "timeout"
+	}
+	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+		return "", "not_found"
+	}
 	if err != nil {
-		return ""
+		return "", "failed"
 	}
 	s := strings.TrimSpace(string(out))
 	s = strings.TrimPrefix(s, "codex-cli ")
 	s = strings.TrimPrefix(s, "codex ")
-	return strings.TrimSpace(s)
+	if strings.TrimSpace(s) == "" {
+		return "", "empty"
+	}
+	return strings.TrimSpace(s), "ok"
 }
 
 var plistKeyValRe = regexp.MustCompile(`(?s)<key>([^<]+)</key>\s*<string>([^<]*)</string>`)

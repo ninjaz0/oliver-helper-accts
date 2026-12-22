@@ -11,6 +11,15 @@
 #   GO_BIN                   Go toolchain (default: go in PATH; needs Go ≥ 1.26)
 set -euo pipefail
 
+# Unset keeps the official endpoint. Explicit ACCTS_SERVER_URL='' builds
+# an unconfigured package that requires a server choice before first login.
+ACCTS_SERVER_URL="${ACCTS_SERVER_URL-https://accts.nevas.dev}"
+if [[ -n "$ACCTS_SERVER_URL" && ! "$ACCTS_SERVER_URL" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?(/[a-zA-Z0-9._~/-]*)?$ ]]; then
+  echo "error: ACCTS_SERVER_URL must be an HTTPS base URL or empty" >&2
+  exit 1
+fi
+SERVER_FLAG="-X github.com/ninjaz0/oliver-helper-accts/internal/agent.DefaultServerURL=${ACCTS_SERVER_URL%/}"
+
 DESKTOP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ROOT_DIR="$(cd "$DESKTOP_DIR/../.." && pwd)"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
@@ -24,10 +33,6 @@ default_var() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\\(.*\\)\"[[
 APP_VERSION="${APP_VERSION:-$(default_var AppVersion)}"
 APP_BUILD="${APP_BUILD:-$(default_var AppBuild)}"
 
-if [[ ! "$APP_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}(-[0-9A-Za-z.]+)?$ ]]; then
-  echo "error: APP_VERSION must be SemVer like 1.3.0 (got '$APP_VERSION')" >&2
-  exit 1
-fi
 if [[ ! "$APP_BUILD" =~ ^[1-9][0-9]*$ ]]; then
   echo "error: APP_BUILD must be a positive integer (got '$APP_BUILD')" >&2
   exit 1
@@ -40,12 +45,13 @@ if [[ -z "$GO_BIN" ]]; then
   echo "error: go toolchain not found in PATH (set GO_BIN or update PATH)" >&2
   exit 1
 fi
+(cd "$ROOT_DIR" && "$GO_BIN" run ./cmd/accts-release -check-version -version "$APP_VERSION")
 
 export MACOSX_DEPLOYMENT_TARGET=14.0
 export CGO_ENABLED=1
 export CGO_CFLAGS="${CGO_CFLAGS:-} -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
 export CGO_LDFLAGS="${CGO_LDFLAGS:-} -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
-LDFLAGS="-s -w -X main.AppVersion=$APP_VERSION -X main.AppBuild=$APP_BUILD"
+LDFLAGS="-s -w -X main.AppVersion=$APP_VERSION -X main.AppBuild=$APP_BUILD $SERVER_FLAG"
 
 mkdir -p "$DIST_DIR"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/oliver-accts-desktop.XXXXXX")"
@@ -58,7 +64,7 @@ iconutil -c icns "$TMP_DIR/build/darwin/AppIcon.iconset" -o "$TMP_DIR/AppIcon.ic
 echo "==> [2/5] Building OliverACCTS v$APP_VERSION ($APP_BUILD) for arm64 + amd64"
 for arch in arm64 amd64; do
   (cd "$ROOT_DIR" && GOOS=darwin GOARCH="$arch" "$GO_BIN" build -trimpath -buildvcs=false \
-    -ldflags "-s -w -X github.com/ninjaz0/oliver-helper-accts/internal/agent.Build=$APP_BUILD -X github.com/ninjaz0/oliver-helper-accts/internal/agent.AppVersion=$APP_VERSION" -o "$TMP_DIR/accts-agent-$arch" ./cmd/accts-agent)
+    -ldflags "-s -w -X github.com/ninjaz0/oliver-helper-accts/internal/agent.Build=$APP_BUILD -X github.com/ninjaz0/oliver-helper-accts/internal/agent.AppVersion=$APP_VERSION $SERVER_FLAG" -o "$TMP_DIR/accts-agent-$arch" ./cmd/accts-agent)
   (cd "$DESKTOP_DIR" && GOOS=darwin GOARCH="$arch" "$GO_BIN" build -trimpath -buildvcs=false \
     -tags production -ldflags "$LDFLAGS" -o "$TMP_DIR/OliverACCTS-$arch" .)
 done

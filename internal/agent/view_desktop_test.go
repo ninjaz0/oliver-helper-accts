@@ -159,7 +159,7 @@ func TestDesktopComponentsAndHomes(t *testing.T) {
 	want := []ComponentView{
 		{"codex_cli", "Codex CLI", "0.50.0", "ok", "已安装"},
 		{"desktop_app", "ChatGPT 桌面端", "1.2", "ok", "运行中"},
-		{"embedded_cli", "内置 CLI", "", "missing", "未安装"},
+		{"embedded_cli", "内置 CLI", "", "missing", "未检测到"},
 	}
 	if !slices.Equal(v.Components, want) {
 		t.Errorf("components = %+v", v.Components)

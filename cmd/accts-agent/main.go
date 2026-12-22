@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
-	"flag"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -11,140 +13,387 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
+	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 )
 
 // egressNotice is what the desktop client says when signing in.
 const egressNotice = "服务器启用出口观测后，Agent 运行期间约每 5 秒记录一次 ACCTS 看到的本机公网 IP 并估算地区，供平台管理员查看，保留 180 天。停止运行即停止记录。"
 
+type cliIO struct {
+	in          io.Reader
+	out, stderr io.Writer
+	configDir   func() (string, error)
+}
+
 func main() {
-	cfgDir, err := os.UserConfigDir()
+	os.Exit(runCLI(context.Background(), os.Args[1:], cliIO{os.Stdin, os.Stdout, os.Stderr, os.UserConfigDir}))
+}
+func runCLI(ctx context.Context, args []string, streams cliIO) int {
+	o, err := parseArgs(args)
 	if err != nil {
-		log.Fatal(err)
+		if o.json {
+			_ = streams.encode(writeResult{Action: o.action, ErrorCode: "invalid_arguments", Message: oauth.SanitizeError(err)})
+		}
+		fmt.Fprintln(streams.stderr, err)
+		_ = usage(streams.stderr)
+		return 2
 	}
-	defaultStateDir := filepath.Join(cfgDir, "oliver-accts")
-
-	serverURL := flag.String("server", "", "Control Plane Agent Gateway URL (e.g. https://127.0.0.1:8788)")
-	insecureLocal := flag.Bool("insecure-local", false, "Allow plain HTTP for loopback testing only")
-	caPath := flag.String("ca", "", "Trusted server CA / self-signed server cert PEM")
-	stateDir := flag.String("state-dir", defaultStateDir, "Private directory for device certificate and stash")
-	identityPath := flag.String("identity", "", "Device Ed25519 mTLS identity PEM (defaults to <state-dir>/device.pem)")
-	name := flag.String("name", "", "Device display name for enroll")
-	code := flag.String("code", "", "One-time enrollment code (reads from stdin if omitted during enroll)")
-	codexHomesFlag := flag.String("codex-home", "", "Optional comma-separated CODEX_HOME directories (defaults to $CODEX_HOME or ~/.codex)")
-	socketPath := flag.String("socket", "", "Local Unix domain socket path for serve-local (defaults to <state-dir>/agent.sock)")
-	mode := flag.String("mode", "background", "serve-local: background or session")
-	protocol := flag.Int("protocol", 2, "Local protocol version")
-	schema := flag.Int("schema", agent.SnapshotSchemaVersion, "Snapshot schema version")
-	flag.Parse()
-	action := flag.Arg(0)
-	switch action {
-	case "serve-local", "check-compat", "inspect-local", "inspect-cloud", "check-update", "observe-egress":
-		if flag.NArg() > 1 {
-			if err := flag.CommandLine.Parse(flag.Args()[1:]); err != nil {
-				log.Fatal(err)
+	switch {
+	case o.help:
+		err = usage(streams.out)
+	case o.action == "version":
+		_, err = fmt.Fprintln(streams.out, agent.BuildVersion())
+	default:
+		if o.dir == "" {
+			var dir string
+			dir, err = streams.configDir()
+			o.dir = filepath.Join(dir, "oliver-accts")
+			if err != nil && o.json {
+				_ = streams.encode(writeResult{Action: o.action, ErrorCode: "config_dir", Message: oauth.SanitizeError(err)})
 			}
 		}
-	}
-
-	if action == "" {
-		fmt.Fprintf(os.Stderr, "用法: accts-agent [选项] <enroll|run|status|return|renew|restore|serve-local|check-compat|inspect-local|inspect-cloud|check-update|observe-egress>\n")
-		flag.PrintDefaults()
-		os.Exit(2)
-	}
-
-	if action == "serve-local" || action == "run" {
-		defer agent.StartProcessLog(*stateDir, "agent", agent.Build)()
-	}
-	var explicitHomes []string
-	if strings.TrimSpace(*codexHomesFlag) != "" {
-		for _, p := range strings.Split(*codexHomesFlag, ",") {
-			if strings.TrimSpace(p) != "" {
-				explicitHomes = append(explicitHomes, strings.TrimSpace(p))
+		if err == nil {
+			if o.identity == "" {
+				o.identity = filepath.Join(o.dir, "device.pem")
 			}
+			ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			err = streams.execute(ctx, o)
 		}
 	}
-	codexHomes := agent.DiscoverCodexHomes(explicitHomes)
+	if err != nil {
+		fmt.Fprintln(streams.stderr, oauth.SanitizeError(err))
+		return 1
+	}
+	return 0
+}
+func (s cliIO) encode(v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	n, err := s.out.Write(b)
+	if err == nil && n != len(b) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+func (s cliIO) readCode(ctx context.Context) (code string, err error) {
+	if f, ok := s.in.(*os.File); ok {
+		restore, e := hideEcho(f)
+		if e != nil {
+			return "", e
+		}
+		if restore != nil {
+			defer func() { err = errors.Join(err, restore()); fmt.Fprintln(s.stderr) }()
+			fmt.Fprint(s.stderr, "请输入一次性设备注册码 ")
+		}
+	}
+	result := make(chan string, 1)
+	go func() {
+		scan := bufio.NewScanner(s.in)
+		if scan.Scan() {
+			result <- strings.TrimSpace(scan.Text())
+		} else {
+			result <- ""
+		}
+	}()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case code = <-result:
+		if code == "" {
+			return "", errors.New("未读取到注册码")
+		}
+		return code, ctx.Err()
+	}
+}
 
-	if action == "check-compat" {
-		h, err := agent.CheckCompat(*stateDir, explicitHomes, *protocol, *schema)
-		if json.NewEncoder(os.Stdout).Encode(h) != nil || err != nil {
-			os.Exit(1)
-		}
-		return
+type writeResult struct {
+	Action         string `json:"action"`
+	OK             bool   `json:"ok"`
+	Message        string `json:"message"`
+	ErrorCode      string `json:"errorCode"`
+	LocalCleaned   bool   `json:"localCleaned"`
+	CloudConfirmed bool   `json:"cloudConfirmed"`
+	Pending        bool   `json:"pending"`
+}
+
+func (s cliIO) execute(ctx context.Context, o options) (result error) {
+	r := writeResult{Action: o.action}
+	if o.json {
+		defer func() {
+			r.OK = result == nil
+			if result != nil {
+				r.Message = oauth.SanitizeError(result)
+				r.ErrorCode = o.action + "_failed"
+			}
+			result = errors.Join(result, s.encode(r))
+		}()
 	}
-	if action == "check-update" {
-		var params json.RawMessage
-		if json.NewDecoder(os.Stdin).Decode(&params) != nil {
-			os.Exit(1)
+	success := func(message string) error {
+		r.Message = message
+		r.CloudConfirmed = o.action != "restore"
+		if o.json {
+			return nil
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		_, err := fmt.Fprintln(s.out, message)
+		return err
+	}
+	switch o.action {
+	case "check-compat":
+		h, err := agent.CheckCompat(o.dir, o.homes, o.protocol, o.schema)
+		return errors.Join(err, s.encode(h))
+	case "inspect-local":
+		return s.encode(agent.InspectLocal(o.dir, o.identity, o.homes))
+	case "inspect-cloud":
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		result, err := agent.CheckLocalUpdate(ctx, *stateDir, params)
-		if err != nil || json.NewEncoder(os.Stdout).Encode(result) != nil {
-			os.Exit(1)
-		}
-		return
-	}
-	if action == "inspect-cloud" {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		return s.encode(agent.InspectCloud(ctx, o.dir, o.identity, o.homes))
+	case "check-update":
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		if err := json.NewEncoder(os.Stdout).Encode(agent.InspectCloud(ctx, *stateDir, *identityPath, explicitHomes)); err != nil {
-			os.Exit(1)
+		input := make(chan []byte, 1)
+		go func() {
+			b, err := io.ReadAll(io.LimitReader(s.in, 65537))
+			if err != nil || len(b) > 65536 {
+				b = nil
+			}
+			input <- bytes.TrimSpace(b)
+		}()
+		var b []byte
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case b = <-input:
 		}
-		return
-	}
-	if action == "inspect-local" {
-		if err := json.NewEncoder(os.Stdout).Encode(agent.InspectLocal(*stateDir, *identityPath, explicitHomes)); err != nil {
-			os.Exit(1)
+		if !json.Valid(b) || b[0] != '{' {
+			return errors.New("更新检查输入无效，需要单个 JSON 对象")
 		}
-		return
-	}
-	if action == "observe-egress" {
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		res, err := agent.CheckLocalUpdate(ctx, o.dir, b)
+		if err != nil {
+			return fmt.Errorf("检查更新失败 %w", err)
+		}
+		return s.encode(res)
+	case "serve-local":
+		return serveLocal(ctx, o)
+	case "observe-egress":
+		ctx, stop := context.WithCancel(ctx)
 		defer stop()
 		go func() {
 			// The desktop shell holds the other end. It closes when the shell
 			// no longer wants this, and also when it crashes.
-			_, _ = io.Copy(io.Discard, os.Stdin)
+			_, _ = io.Copy(io.Discard, s.in)
 			stop()
 		}()
-		agent.ObserveEgress(ctx, *stateDir, *identityPath)
-		return
-	}
-	if action != "serve-local" {
-		if err := os.MkdirAll(*stateDir, 0700); err != nil {
-			log.Fatal(err)
-		}
-	}
-	idPath := *identityPath
-	if idPath == "" {
-		idPath = filepath.Join(*stateDir, "device.pem")
-	}
-
-	if action == "serve-local" {
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
-		srv, err := agent.NewLocalIPCServer(*stateDir, idPath, *socketPath, explicitHomes)
+		agent.ObserveEgress(ctx, o.dir, o.identity)
+		return nil
+	case "status":
+		state, err := agent.ReadCLIStatus(o.dir, o.identity, o.homes)
 		if err != nil {
-			log.Print("无法读取本机状态目录")
-			return
+			return err
 		}
-		if *mode != "background" && *mode != "session" {
-			log.Fatal("无效的后台运行方式")
+		if o.server != "" {
+			cert, _, err := agent.LoadOrCreateIdentity(o.identity, false)
+			if err != nil {
+				return err
+			}
+			hc, err := agent.NewMTLSClient(cert, o.ca)
+			if err != nil {
+				return err
+			}
+			defer hc.CloseIdleConnections()
+			ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			state["remote"], err = agent.FetchRemoteState(ctx, o.server, hc)
+			if err != nil {
+				return err
+			}
 		}
-		srv.HostMode = *mode
-		srv.SystemLaunch = *mode == "background"
+		return s.encode(state)
+	case "enroll":
+		if o.name == "" {
+			o.name, _ = os.Hostname()
+		}
+		if strings.TrimSpace(o.name) == "" {
+			return errors.New("需要指定 -name")
+		}
+		if o.code == "" {
+			var err error
+			o.code, err = s.readCode(ctx)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	lock := agent.LockCLI
+	if o.action == "renew" || o.action == "enroll" {
+		lock = agent.LockIdentityCLI
+	}
+	c, release, err := lock(o.dir, o.identity, o.homes)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if o.json {
+		defer func() {
+			clean, pending := c.CLIWriteState()
+			r.LocalCleaned = (o.action == "restore" || o.action == "return") && clean
+			r.Pending = pending || agent.InspectIdentity(o.identity).HasPendingRenew
+		}()
+	}
+	if o.action != "run" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+	}
+	switch o.action {
+	case "restore":
+		if err = c.RestoreCLI(); err != nil {
+			return err
+		}
+		if c.LeaseGone() {
+			return success("已保留当前登录并退出托管。本机没有可归还的独占登录，请联系管理员处理该授权")
+		}
+		return success("已完成本机恢复，未归还的独占登录保留在私有暂存区")
+	case "return":
+		if err = c.ReturnCLI(ctx, o.server, o.ca, o.insecure); err != nil {
+			return err
+		}
+		return success("已核实归还并恢复本机登录")
+	}
+	if err = c.CheckCLIIdentity(o.action, o.server); err != nil {
+		return err
+	}
+	if agent.PACOnly() {
+		fmt.Fprintln(s.stderr, "系统仅配置了 PAC，本程序不解析 PAC，请按需设置 HTTPS_PROXY")
+	}
+	if o.ca != "" {
+		hc, err := agent.NewBearerClient("", o.ca)
+		if err != nil {
+			return err
+		}
+		hc.CloseIdleConnections()
+	}
+	if o.action == "run" || o.action == "renew" {
+		info := agent.InspectIdentity(o.identity)
+		if info.Expired && !info.HasPendingRenew {
+			return errors.New("设备证书已过期，无法续期。请保留原数据目录和归还待办，联系管理员核实设备后重新登记")
+		}
+		if o.action == "run" && info.NotAfter != "" && info.DaysRemaining <= 14 {
+			fmt.Fprintf(s.stderr, "证书即将过期，请在到期前执行 accts-agent renew -server %q 并沿用当前身份和 CA 参数\n", o.server)
+		}
+	}
+	cert, fp, err := agent.LoadOrCreateIdentity(o.identity, o.action == "enroll")
+	if err != nil {
+		return err
+	}
+	hc, err := agent.NewMTLSClient(cert, o.ca)
+	if err != nil {
+		return err
+	}
+	defer hc.CloseIdleConnections()
+	switch o.action {
+	case "enroll":
+		if err = c.EnrollCLI(ctx, o.server, o.ca, o.insecure, hc, o.code, o.name); err != nil {
+			return err
+		}
+		fmt.Fprintln(s.stderr, egressNotice)
+		return success(fmt.Sprintf("设备注册成功，指纹 %.16s…\n运行参数 server=%q ca=%q insecure-local=%t state-dir=%q identity=%q codex-home-path=%q", fp, o.server, o.ca, o.insecure, o.dir, o.identity, c.CLIHomes()))
+	case "renew":
+		fp, err = c.RenewCLI(ctx, o.server, hc)
+		if err != nil {
+			return err
+		}
+		return success("设备证书已续期，新指纹 " + fp)
+	case "run":
+		defer agent.StartProcessLog(o.dir, "agent", agent.Build)()
+		defer func() {
+			if result != nil {
+				log.Printf("level=ERROR 常驻连接终止 %s", oauth.SanitizeError(result))
+			}
+		}()
+		if err = c.InitializeCLI(); err != nil {
+			return err
+		}
+		d := agent.NewDaemon(o.server, hc, o.dir, c.CLIHomes())
+		d.PersonalStash = agent.NewPersonalStash(o.dir)
+		events := make(chan string, 32)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			last := ""
+			for line := range events {
+				if line != last {
+					fmt.Fprintln(s.stderr, line)
+					last = line
+				}
+			}
+		}()
+		// A deferred desktop relaunch may finish after the daemon stops.
+		var eventMu sync.Mutex
+		closed := false
+		d.OnEvent = func(ev agent.DaemonEvent) {
+			eventMu.Lock()
+			defer eventMu.Unlock()
+			if closed {
+				return
+			}
+			line := oauth.SanitizeText(ev.Kind + " " + ev.State + " " + ev.Detail)
+			select {
+			case events <- line:
+			default:
+			}
+		}
+		fmt.Fprintln(s.stderr, egressNotice)
+		ectx, cancel := context.WithCancel(ctx)
+		observed := make(chan struct{})
+		go func() {
+			defer close(observed)
+			agent.ObserveEgressCLI(ectx, o.dir, o.server, o.ca, o.insecure, o.identity)
+		}()
+		err = d.Run(ctx)
+		cancel()
+		<-observed
+		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+			err = nil
+		}
+		err = errors.Join(err, d.PrepareShutdown())
+		eventMu.Lock()
+		closed = true
+		close(events)
+		eventMu.Unlock()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+		}
+		return err
+	}
+	return errUsage
+}
+func serveLocal(parent context.Context, o options) error {
+	defer agent.StartProcessLog(o.dir, "agent", agent.Build)()
+	ctx, stop := context.WithCancel(parent)
+	defer stop()
+	srv, err := agent.NewLocalIPCServer(o.dir, o.identity, o.socket, o.homes)
+	if err == nil {
+		srv.HostMode = o.mode
+		srv.SystemLaunch = o.mode == "background"
 		if srv.SystemLaunch {
 			watchIntervention(ctx, srv)
-		}
-		if *mode == "session" {
-			// A parent that dies before hello cannot leave an orphan behind.
+		} else {
 			timer := time.AfterFunc(8*time.Second, func() {
 				if !srv.HasSessionParent() {
+					log.Print("level=WARN 父进程握手超时，结束会话")
 					stop()
 				}
 			})
@@ -153,165 +402,26 @@ func main() {
 		done := make(chan error, 1)
 		go func() { done <- srv.Serve(ctx) }()
 		select {
-		case err := <-done:
-			if err != nil && ctx.Err() == nil {
-				log.Print(err) // configuration or lock error: do not trigger a launchd restart loop
+		case err = <-done:
+			if ctx.Err() != nil {
+				return nil
 			}
 		case <-ctx.Done():
 			shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			_ = srv.ShutdownLocal(shutdown)
+			err = srv.ShutdownLocal(shutdown)
 			select {
 			case <-done:
 			case <-shutdown.Done():
+				return shutdown.Err()
 			}
 		}
-		return
 	}
-
-	var core *agent.Core
-	switch action {
-	case "restore", "return", "enroll", "renew", "run":
-		var release func()
-		core, release, err = agent.LockCLI(*stateDir, idPath, explicitHomes)
-		if err != nil {
-			log.Fatal(err)
-		}
-		defer release()
-		codexHomes = core.CLIHomes()
-		if action == "restore" {
-			if err := core.RestoreCLI(); err != nil {
-				log.Fatal(err)
-			}
-			fmt.Println("已完成本机恢复，未归还的独占登录保留在私有暂存区")
-			return
-		}
-		if action == "return" {
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			if err := core.ReturnCLI(ctx, *serverURL, *caPath, *insecureLocal); err != nil {
-				log.Fatal(err)
-			}
-			fmt.Println("已核实归还并恢复本机登录")
-			return
-		}
-		if core.Snapshot().Lifecycle.PendingReturn != nil && action != "renew" {
-			log.Fatal("请先完成待归还事项")
-		}
-	}
-	if action == "status" && *serverURL == "" {
-		d := agent.NewDaemon("", nil, *stateDir, codexHomes)
-		out := map[string]any{
-			"localState": d.CurrentState(),
-			"hasStash":   d.Writer.HasStash(),
-			"appInfo":    agent.DetectAppInfo(codexHomes),
-		}
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(out)
-		return
-	}
-
-	if _, err := agent.ValidateServerURL(*serverURL, *insecureLocal); err != nil {
-		log.Fatalf("-server 地址无效: %v", err)
-	}
-
-	cert, fp, err := agent.LoadOrCreateIdentity(idPath, action == "enroll")
 	if err != nil {
-		log.Fatalf("加载设备证书失败 (%s): %v", idPath, err)
+		log.Printf("level=ERROR 本机服务启动或退出失败 %s", oauth.SanitizeError(err))
+		if o.mode == "background" && os.Getppid() == 1 {
+			return nil
+		}
 	}
-	hc, err := agent.NewMTLSClient(cert, *caPath)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	switch action {
-	case "enroll":
-		devName := strings.TrimSpace(*name)
-		if devName == "" {
-			if h, err := os.Hostname(); err == nil && h != "" {
-				devName = h
-			} else {
-				log.Fatal("enroll 需要通过 -name 指定设备名称")
-			}
-		}
-		enrollCode := strings.TrimSpace(*code)
-		if enrollCode == "" {
-			fmt.Fprint(os.Stderr, "请输入一次性设备注册码: ")
-			if _, err := fmt.Fscanln(os.Stdin, &enrollCode); err != nil {
-				log.Fatal("未读取到注册码")
-			}
-		}
-		rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		devID, tenantName, err := agent.Enroll(rctx, *serverURL, hc, enrollCode, devName, codexHomes)
-		cancel()
-		if err != nil {
-			log.Fatal(err)
-		}
-		hint := caFlagHint(*caPath)
-		if *insecureLocal {
-			hint += "-insecure-local "
-		}
-		fmt.Printf("设备注册成功！\n  设备 ID: %s\n  所属租户: %s\n  证书指纹: %s\n  下一步执行: accts-agent -server %q %srun\n",
-			devID, tenantName, fp[:16]+"...", *serverURL, hint)
-		fmt.Println(egressNotice)
-
-	case "renew":
-		rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		newFP, err := agent.RenewIdentity(rctx, *serverURL, hc, idPath)
-		cancel()
-		if err != nil {
-			log.Fatal(err)
-		}
-		fmt.Printf("设备证书已续期，新指纹 %s。请重启正在运行的 Agent。\n", newFP)
-
-	case "run":
-		d := agent.NewDaemon(*serverURL, hc, *stateDir, codexHomes)
-		d.PersonalStash = agent.NewPersonalStash(*stateDir)
-		log.Printf("Oliver ACCTS Agent 启动 (CODEX_HOME=%v, 指纹=%s...)", codexHomes, fp[:12])
-		log.Print(egressNotice)
-		ectx, cancel := context.WithCancel(ctx)
-		observed := make(chan struct{})
-		go func() {
-			defer close(observed)
-			agent.ObserveEgressCLI(ectx, *stateDir, *serverURL, *caPath, *insecureLocal, idPath)
-		}()
-		err := d.Run(ctx)
-		cancel()
-		<-observed
-		if err != nil && ctx.Err() == nil {
-			log.Fatal(err)
-		}
-
-	case "status":
-		d := agent.NewDaemon(*serverURL, hc, *stateDir, codexHomes)
-		rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		remote, err := agent.FetchRemoteState(rctx, *serverURL, hc)
-		cancel()
-		if err != nil {
-			log.Fatal(err)
-		}
-		out := map[string]any{
-			"remote":     remote,
-			"localState": d.CurrentState(),
-			"hasStash":   d.Writer.HasStash(),
-			"appInfo":    agent.DetectAppInfo(codexHomes),
-		}
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(out)
-
-	default:
-		log.Fatalf("未知子命令 %q，支持: enroll, run, status, return, renew, restore, serve-local", action)
-	}
-}
-
-func caFlagHint(ca string) string {
-	if ca == "" {
-		return ""
-	}
-	return fmt.Sprintf("-ca %q ", ca)
+	return err
 }

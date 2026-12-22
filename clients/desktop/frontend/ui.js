@@ -47,6 +47,12 @@ export function on(name, fn) {
   return Events.On(name, (ev) => fn(ev ? ev.data : undefined));
 }
 
+export function onWindow(name, fn) {
+  return on(name, payload => {
+    if (payload?.window === WINDOW && WINDOW) fn(payload);
+  });
+}
+
 export function setTheme(theme) {
   if (theme === 'light' || theme === 'dark') root.dataset.theme = theme;
   else delete root.dataset.theme;
@@ -371,7 +377,8 @@ function stepperEl(st) {
     if (s.state === 'done') node.append(icon('check'));
     if (s.state === 'failed') node.append('!');
     nodes.append(node);
-    labels.append(h('span', { class: 'stepper__label is-' + s.state }, s.label));
+    const state = { done: '完成', active: '进行中', pending: '等待', failed: '失败' }[s.state];
+    labels.append(h('span', { class: 'stepper__label is-' + s.state }, s.label, h('small', null, state)));
   });
   return h('div', { class: 'stepper', role: 'group', 'aria-label': st.title },
     h('div', { class: 'stepper__title' }, st.title), nodes, labels);
@@ -391,12 +398,13 @@ export function renderNoticeSlot(slot, list, page, handlers) {
   }
   slot.inert = false;
   const n = list[Math.min(page, list.length - 1)];
+  const content = JSON.stringify([page, n.id, n.text, n.tone, n.action, n.stepper]);
   const end = h('div', { class: 'notice__end' });
   if (n.defer) {
     end.append(btn({ label: '稍后', variant: 'ghost', size: 'sm', fkey: 'notice:defer', onClick: () => handlers.dismiss(n) }));
   }
   if (n.actionLabel) {
-    end.append(btn({ label: n.actionLabel, variant: 'ghost', size: 'sm', fkey: 'notice:act:' + n.id, onClick: () => handlers.action(n) }));
+    end.append(btn({ label: n.actionLabel, variant: 'ghost', size: 'sm', disabled: !!handlers.busy && !n.onAction, fkey: 'notice:act:' + n.id, onClick: () => handlers.action(n) }));
   }
   if ((n.priority === 2 || n.tone === 'danger' || n.id === 'last_error' || n.id === 'offline' || n.stepper?.failed) && n.text) {
     end.append(reportButton(n.text));
@@ -418,6 +426,8 @@ export function renderNoticeSlot(slot, list, page, handlers) {
     role: tone === 'danger' || tone === 'warn' ? 'alert' : 'status',
   }, n.stepper ? null : icon(n.icon || 'info', 'notice__icon'), body, end.childNodes.length ? end : null);
   preserveFocus(inner, () => fill(inner, el));
+  if (inner.noticeContent !== content) inner.scrollTop = 0;
+  inner.noticeContent = content;
   if (!slot.classList.contains('is-open')) {
     void slot.offsetHeight; // start the expand transition from 0fr
     slot.classList.add('is-open');
@@ -425,7 +435,7 @@ export function renderNoticeSlot(slot, list, page, handlers) {
 }
 
 export function noticeSlot() {
-  const slot = h('div', { class: 'notice-slot', 'aria-live': 'polite' }, h('div', { class: 'notice-slot__inner' }));
+  const slot = h('div', { class: 'notice-slot' }, h('div', { class: 'notice-slot__inner', tabIndex: 0 }));
   slot.inert = true;
   return slot;
 }
@@ -597,9 +607,12 @@ export function openModal({ role, labelledby, onCancel, onEnter }) {
       if (done) return;
       done = true;
       if (activeModal === api) activeModal = null;
+      scrim.inert = true;
       scrim.classList.remove('is-open');
       setTimeout(() => scrim.remove(), 140);
-      if (prevFocus && prevFocus.isConnected) prevFocus.focus({ preventScroll: true });
+      const trigger = prevFocus?.isConnected ? prevFocus : prevFocus?.dataset.fkey &&
+        document.querySelector(`[data-fkey="${CSS.escape(prevFocus.dataset.fkey)}"]`);
+      trigger?.focus();
     },
   };
   activeModal = api;
@@ -610,13 +623,14 @@ export function openModal({ role, labelledby, onCancel, onEnter }) {
 }
 
 /** confirmDialog({title, body, confirmLabel, danger}) → Promise<boolean> */
-export function confirmDialog({ title, body, confirmLabel, danger }) {
+export function confirmDialog({ title, body, confirmLabel, danger, register }) {
   return new Promise((resolve) => {
     const titleId = 'modal-title-' + ++modalSeq;
     const m = openModal({
       role: danger ? 'alertdialog' : 'dialog', labelledby: titleId,
-      onCancel: () => close(false), onEnter: danger ? null : () => close(true),
+      onCancel: () => close(false),
     });
+    register?.(m.cancel);
     const cancel = btn({ label: '取消', variant: 'secondary', onClick: () => close(false) });
     const ok = btn({ label: confirmLabel, variant: danger ? 'danger' : 'primary', onClick: () => close(true) });
     fill(m.dialog,
@@ -627,7 +641,7 @@ export function confirmDialog({ title, body, confirmLabel, danger }) {
       m.close();
       resolve(result);
     }
-    (danger ? cancel : ok).focus();
+    cancel.focus();
   });
 }
 
@@ -777,7 +791,7 @@ const QUIT_BUSY = { stop_and_quit: '停止中…', return_first: '归还中…' 
  * in a modal; both call render(reason) and read the fields below. It never
  * pretends to have quit: a pending quit_app result stays on screen with a retry.
  */
-export function createQuitFlow(render) {
+export function createQuitFlow(render, session, blocked) {
   const q = {
     open: false,       // confirmation visible
     loading: false,    // waiting for get_quit_options
@@ -790,10 +804,22 @@ export function createQuitFlow(render) {
     optionsFailed: false,
     lastChoice: '',
     seq: 0,
+    validate() {
+      if (!q.open || q.busy || q.optionsFailed) return;
+      if (q.binding !== confirmationKey(session.snap)) {
+        q.cancel();
+        session.onWarning?.('账号状态已变化，请重新确认退出方式');
+      }
+    },
     async start() {
+      if (blocked()) return;
       if (q.open || q.loading || q.busy || q.quitting) { render('focus'); return; }
+      return q.loadOptions();
+    },
+    async loadOptions() {
       const seq = ++q.seq;
       q.loading = true;
+      render(q.open ? 'busy' : 'loading');
       let o;
       try {
         o = await call('get_quit_options');
@@ -807,17 +833,43 @@ export function createQuitFlow(render) {
         return;
       }
       if (seq !== q.seq) return;
-      q.loading = false;
-      if (!o || o.confirm === false) {
+      Object.assign(q, { loading: false, error: '', pending: false, pendingText: '', optionsFailed: false, lastChoice: '' });
+      if (o?.confirm === false) {
+        q.binding = confirmationKey(session.snap);
+        q.opts = o;
         q.choose('quit');
         return;
       }
+      if (o?.options && !o.expectedVersion) {
+        const safe = o.options.filter(x => !['return_first', 'stop_and_quit'].includes(x.choice));
+        if (safe.length !== o.options.length) {
+          o.options = safe;
+          o.body = [o.body, '停止托管或归还前请先升级后台组件。'].filter(Boolean).join('');
+        }
+      }
+      const destructive = o?.options?.some(x => ['return_first', 'stop_and_quit'].includes(x.choice));
+      if (!o || (destructive && (!o.expectedVersion || !confirmationKey(session.snap) || session.snap?.stale)) ||
+          (o.expectedVersion && o.expectedVersion !== session.snap?.version)) {
+        q.reset();
+        render('close');
+        session.refresh();
+        session.onWarning?.('账号状态已变化，请重新确认退出方式');
+        return;
+      }
+      q.binding = confirmationKey(session.snap);
+      q.identity = identityKey(session.snap);
       q.opts = o;
       q.open = true;
       render('open');
     },
-    async choose(choice) {
-      if (q.busy || q.quitting) return;
+    async choose(choice, acceptPending = false) {
+      if (blocked() || q.busy || q.quitting || q.loading) return;
+      if (q.open && q.binding !== confirmationKey(session.snap)) {
+        q.cancel();
+        session.onWarning?.('账号状态已变化，请重新确认退出方式');
+        return;
+      }
+      const epoch = session.epoch;
       q.busy = choice;
       q.lastChoice = choice;
       q.error = '';
@@ -826,9 +878,28 @@ export function createQuitFlow(render) {
       render('busy');
       let res;
       try {
-        res = await call('quit_app', { choice });
+        if (acceptPending) {
+          // Stopping may already have unregistered the service. Ask the host
+          // which exit is still valid, never replay the old stop blindly.
+          const latest = await call('get_quit_options');
+          if (epoch !== session.epoch || q.binding !== confirmationKey(session.snap) || latest.expectedVersion !== session.snap?.version) {
+            throw new Error('账号状态已变化，请重新确认退出方式');
+          }
+          if (!latest.confirm || latest.options?.some(x => x.choice === 'quit')) choice = 'quit';
+          else if (latest.options?.some(x => x.choice === 'ui_only')) choice = 'ui_only';
+          else throw new Error('请重新确认退出方式');
+          q.opts = latest;
+        }
+        res = await call('quit_app', { choice, expectedVersion: q.opts?.expectedVersion, acceptPending });
       } catch (e) {
         q.busy = '';
+        if (epoch !== session.epoch) return q.cancel();
+        if (/重新确认|操作冲突/.test(e.message)) {
+          q.cancel();
+          session.onWarning?.(e.message);
+          await session.refresh();
+          return;
+        }
         q.error = e.message;
         // Go rejects a choice that no longer matches get_quit_options (「请重新确认退出方式」)
         // and the options may have changed meanwhile, so 重试 asks for them again
@@ -844,8 +915,18 @@ export function createQuitFlow(render) {
         return;
       }
       q.busy = '';
+      if (epoch !== session.epoch) return q.cancel();
       q.pending = true;
-      q.pendingText = (res && res.text) || '';
+      if (q.binding !== confirmationKey(session.snap) && (!res?.exit?.localCleaned ||
+          q.identity !== identityKey(session.snap))) {
+        q.cancel();
+        session.onWarning?.('账号状态已变化，请重新确认退出方式');
+        return;
+      }
+      q.binding = confirmationKey(session.snap);
+      q.acceptPending = choice === 'stop_and_quit' && res?.exit?.localCleaned &&
+        res.exit.cloudStatus === 'unconfirmed' && res.exit.systemStatus !== 'unconfirmed';
+      q.pendingText = q.acceptPending ? exitText(res.exit) : [...new Set([res?.text, exitText(res?.exit)].filter(Boolean))].join('。');
       q.open = true;
       render('open');
     },
@@ -855,28 +936,7 @@ export function createQuitFlow(render) {
         q.choose(q.lastChoice || 'quit');
         return;
       }
-      // Ask Go again while the confirmation stays on screen (its 重试 shows busy).
-      const seq = ++q.seq;
-      q.loading = true;
-      render('busy');
-      let o;
-      try {
-        o = await call('get_quit_options');
-      } catch (e) {
-        if (seq !== q.seq) return;
-        q.loading = false;
-        q.error = e.message;
-        render('open');
-        return;
-      }
-      if (seq !== q.seq) return;
-      Object.assign(q, { loading: false, error: '', pending: false, pendingText: '', optionsFailed: false, lastChoice: '' });
-      if (!o || o.confirm === false) {
-        q.choose('quit');
-        return;
-      }
-      q.opts = o;
-      render('open');
+      return q.loadOptions();
     },
     cancel() {
       if (q.busy || q.quitting) return;
@@ -886,15 +946,12 @@ export function createQuitFlow(render) {
     reset() {
       q.seq++;
       Object.assign(q, { open: false, loading: false, opts: null, busy: '', pending: false, pendingText: '',
-        error: '', optionsFailed: false, lastChoice: '' });
+        error: '', acceptPending: false, optionsFailed: false, lastChoice: '' });
     },
     /** Choice key that should receive focus when the confirmation opens. */
-    focusKey() {
-      const d = q.opts && (q.opts.options || []).find((x) => x.default);
-      // (Written as one expression: assets_test reads `return '<name>';` as an icon.)
-      return q.pending || q.error ? 'retry' : d ? 'opt:' + d.choice : 'cancel';
-    },
+    focusKey: () => 'cancel',
   };
+  q.summary = () => accountSummary(session.snap);
   return q;
 }
 
@@ -909,7 +966,8 @@ export function quitContent(q, { size, prefix, hint, titleId }) {
   const kids = [];
   if (o.title) kids.push(h(sm ? 'div' : 'h2', { class: sm ? 'drawer__title' : 'modal__title', id: titleId }, o.title));
   else if (!sm) kids.push(h('h2', { class: 'modal__title', id: titleId }, '退出 Oliver ACCTS'));
-  if (o.body) kids.push(h(sm ? 'div' : 'p', { class: sm ? 'drawer__text' : 'modal__body' }, o.body));
+  if (q.summary) kids.push(h('div', { class: 'drawer__text' }, q.summary()));
+  if (!q.pending && o.body) kids.push(h(sm ? 'div' : 'p', { class: sm ? 'drawer__text' : 'modal__body' }, o.body));
   const second = o.hint || hint;
   if (second && second !== o.body) {
     kids.push(h('div', { class: 'quit-line quit-line--warn' }, icon('alert-triangle', 'icon--12'), h('span', null, second)));
@@ -921,9 +979,12 @@ export function quitContent(q, { size, prefix, hint, titleId }) {
     kids.push(h('div', { class: 'quit-line quit-line--danger', role: 'alert' }, icon('alert-circle', 'icon--12'), h('span', null, q.error)));
   }
   const s = sm ? 'sm' : undefined;
-  const btns = [btn({ label: '取消', variant: sm ? 'ghost' : 'secondary', size: s, fkey: prefix + 'cancel',
+  const btns = [btn({ label: q.acceptPending && q.pending ? '留在界面' : '取消', variant: sm ? 'ghost' : 'secondary', size: s, fkey: prefix + 'cancel',
     disabled: busyNow, onClick: () => q.cancel() })];
-  if (q.pending || q.error) {
+  if (q.pending && q.acceptPending) {
+    btns.push(btn({ label: '仍然退出', variant: 'danger', size: s, disabled: busyNow,
+      onClick: () => q.choose(q.lastChoice, true) }));
+  } else if (q.pending || q.error) {
     const choice = q.optionsFailed ? '' : q.lastChoice;
     btns.push(btn({ label: '重试', icon: 'refresh', variant: 'primary', size: s, fkey: prefix + 'retry',
       busy: busyNow || q.loading, busyLabel: q.loading ? '' : QUIT_BUSY[choice] || '退出中…', onClick: () => q.retry() }));
@@ -980,7 +1041,7 @@ export function moreButton(getItems, { fkey, label = '更多操作' } = {}) {
 }
 
 /** width: the menu spans this element, e.g. for an account picker. */
-export function openMenu(trigger, items, focusFirst, width) {
+export function openMenu(trigger, items, focusFirst, width, onClose) {
   closeMenu();
   const menu = h('div', { class: 'menu', role: 'menu' });
   const entries = [];
@@ -1038,6 +1099,8 @@ export function openMenu(trigger, items, focusFirst, width) {
   document.addEventListener('keydown', onKey, true);
   document.addEventListener('mousedown', onDown, true);
   window.addEventListener('blur', onBlur);
+  const onScroll = e => { if (!menu.contains(e.target)) close(false); };
+  document.addEventListener('scroll', onScroll, true);
   window.addEventListener('resize', onBlur);
   function close(refocus) {
     if (activeMenu !== api) return;
@@ -1045,9 +1108,12 @@ export function openMenu(trigger, items, focusFirst, width) {
     document.removeEventListener('keydown', onKey, true);
     document.removeEventListener('mousedown', onDown, true);
     window.removeEventListener('blur', onBlur);
+    document.removeEventListener('scroll', onScroll, true);
     window.removeEventListener('resize', onBlur);
     trigger.setAttribute('aria-expanded', 'false');
+    menu.inert = true;
     menu.classList.remove('is-open');
+    onClose?.();
     setTimeout(() => menu.remove(), 130);
     if (refocus && trigger.isConnected) trigger.focus({ preventScroll: true });
   }
@@ -1064,6 +1130,8 @@ export function installGuards({ onEscape, onCloseShortcut } = {}) {
     if (!e.target.closest('input,textarea')) e.preventDefault();
   });
   document.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.defaultPrevented) return;
+    if (e.target.closest?.('input,textarea,select,[contenteditable]') && e.key.startsWith('Arrow')) return;
     const mod = e.metaKey || e.ctrlKey;
     if (mod && ['=', '+', '-', '_', '0'].includes(e.key)) { e.preventDefault(); return; }
     if (mod && ['r', 'R', 'p', 'P', 'f', 'F', 'g', 'G', 'u', 'U', 's', 'S', 'o', 'O', 'n', 'N'].includes(e.key)) { e.preventDefault(); return; }
@@ -1092,40 +1160,59 @@ export function installGuards({ onEscape, onCloseShortcut } = {}) {
  * Shared page state: snapshot, desktop state, update state, core error. `render`
  * runs after every change. Returns the session object.
  */
-export function createSession(render) {
-  let desktopRead = 0;
-  let updateSeq = 0;
-  let bgSeq = 0;
-  let coreErrSeq = 0;
-  let checkingNotice = false;
-  let noticeAck;
+export function identityKey(snap) {
+  const c = snap?.config || {};
+  return JSON.stringify([snap?.enrolled, c.serverUrl, c.tenantId, c.deviceId, c.bindingId, c.username]);
+}
 
-  // The login window explains observation before sign-in. A window that
-  // was already open may learn about the change by push or by refresh.
-  function takeSnapshot(snap) {
-    const signedIn = !s.snap?.enrolled && snap?.enrolled;
-    s.snap = stampSnapshot(snap);
-    if (signedIn) {
-      // Even the first snapshot can arrive after the login window marked
-      // an earlier desktop response as out of date. A background event
-      // alone may also have filled in part of s.desktop.
+export function createSession(render) {
+  let requestSeq = 0, sessionEpoch = 0, hostRevision = 0, desktopSeq = 0;
+  let healthSeq = 0, updateSeq = 0, bgSeq = 0, retry, failures = 0;
+  let checkingNotice = false, noticeAck;
+  function retryLater() {
+    clearTimeout(retry);
+    if (s.visible && failures < 3) retry = setTimeout(() => s.refresh(), 1000 * 2 ** failures++);
+  }
+  function receive(snap, health = healthSeq) {
+    if (!snap?.view || !Number.isSafeInteger(snap.hostRevision) || snap.hostRevision <= hostRevision) return false;
+    hostRevision = snap.hostRevision;
+    clearTimeout(retry);
+    const wasEnrolled = s.snap?.enrolled;
+    if (snap.stale || snap.busy) {
+      s.readError = '后台忙，显示上次状态，等待重新核实';
+      retryLater();
+      // A cache may predate a newer live push. Keep that push and freeze writes.
+      const base = s.snap || snap;
+      s.snap = stampSnapshot({ ...base, stale: true, view: { ...base.view,
+        lifecycle: { ...base.view.lifecycle, readOnly: true, readOnlyText: s.readError } } });
+    } else {
+      if (s.snap && identityKey(s.snap) !== identityKey(snap)) sessionEpoch++;
+      s.snap = stampSnapshot(snap);
+      if (!snap.cached && health === healthSeq) s.coreError = '';
+      s.readError = '';
+      failures = 0;
+    }
+    // The login window explains observation before sign-in. Check again whether
+    // that happened, also when the first snapshot is already signed in or a
+    // background event alone has filled in part of s.desktop.
+    if (!wasEnrolled && s.snap.enrolled) {
       checkingNotice = true;
       s.refreshDesktop();
     }
+    render();
+    if (snap.exit && !snap.stale && !snap.busy && !snap.enrolled) s.onLogout?.(snap.exit);
+    return true;
   }
-
   const s = {
-    snap: null,
-    desktop: null,
-    update: null,
-    coreError: '',
-    get view() { return s.snap ? s.snap.view : null; },
+    snap: null, desktop: null, update: null, coreError: '', readError: '', visible: true,
+    get epoch() { return sessionEpoch; },
+    get view() { return s.snap?.view; },
     /** Whether a signed-in user still has to be told about exit address observation. */
     get egressNotice() { return !!(!checkingNotice && s.desktop?.egressNotice && s.snap?.enrolled); },
     /** Hides that notice for good, after showing the details if wanted. */
     async egressRead(details) {
       if (details) call('open_window', { window: 'settings', tab: 'general', section: 'privacy' }).catch(() => {});
-      desktopRead++;
+      desktopSeq++;
       checkingNotice = false;
       s.desktop = { ...s.desktop, egressNotice: false };
       const ack = noticeAck = call('ack_egress_notice').catch(() => {});
@@ -1134,95 +1221,177 @@ export function createSession(render) {
       if (noticeAck === ack) noticeAck = undefined;
     },
     async refresh() {
+      const seq = ++requestSeq, epoch = sessionEpoch, rev = hostRevision, health = healthSeq;
       try {
-        const previous = s.snap;
         const snap = await call('get_snapshot');
-        if (snap && previous === s.snap) { takeSnapshot(snap); render(); }
-      } catch { /* the next core:push snapshot will catch up */ }
+        if (seq !== requestSeq || epoch !== sessionEpoch) return;
+        if (rev !== hostRevision && (!snap?.view || identityKey(snap) !== identityKey(s.snap))) return;
+        if (!snap?.view || !snap.hostRevision) throw new Error('请更新后台组件并重试');
+        receive(snap, health);
+      } catch (e) {
+        if (seq !== requestSeq || epoch !== sessionEpoch || rev !== hostRevision) return;
+        s.readError = (s.snap ? '刷新失败，显示上次状态。' : '加载失败。') + e.message;
+        retryLater();
+        render();
+      }
     },
     async refreshDesktop() {
-      const read = ++desktopRead;
-      const uSeq = updateSeq;
-      const bSeq = bgSeq;
-      const eSeq = coreErrSeq;
+      const seq = ++desktopSeq, health = healthSeq, update = updateSeq, bg = bgSeq;
       try {
         if (noticeAck) {
           await noticeAck;
-          if (read !== desktopRead) return;
+          if (seq !== desktopSeq) return;
         }
-        const desktop = await call('get_desktop_state');
-        if (read !== desktopRead) return;
-        s.desktop = bSeq === bgSeq ? desktop : { ...desktop, background: s.desktop?.background };
-        applyEnv(s.desktop);
-        if (uSeq === updateSeq && s.desktop.update) s.update = s.desktop.update;
-        if (eSeq === coreErrSeq) s.coreError = s.desktop.coreError || '';
+        const d = await call('get_desktop_state');
+        if (seq !== desktopSeq) return;
+        if (bg !== bgSeq) d.background = s.desktop?.background;
+        s.desktop = d;
+        applyEnv(d);
+        if (d.update && update === updateSeq) s.update = d.update;
+        if (health === healthSeq && d.coreError && (!s.snap || s.snap.stale || s.snap.cached)) s.coreError = d.coreError;
       } catch {
-        if (read !== desktopRead || !checkingNotice) return;
-        // If the shell cannot confirm, keep the earlier disclosure.
+        // Retain the last known shell capabilities and the earlier disclosure.
+        if (seq !== desktopSeq || !checkingNotice) return;
       }
       checkingNotice = false;
       render();
     },
-    /** quit_requested handler, set by the page (popover: drawer, settings: modal). */
-    onQuitRequested: null,
-    /** Applies a get_background_state / set_background_hosting / background_state payload. */
+    async updateNow(method) {
+      const seq = ++updateSeq;
+      const result = await call(method);
+      if (seq === updateSeq && result) s.update = result;
+      render();
+    },
     takeBackground(bg) {
       if (!bg || typeof bg !== 'object') return;
       bgSeq++;
-      s.desktop = { ...(s.desktop || {}), background: bg };
+      s.desktop = { ...s.desktop, background: bg };
       render();
     },
-    /** Applies a Core method result that is a full snapshot (or StopResult wrapping one). */
-    take(res) {
-      const snap = res && typeof res === 'object' && res.snapshot ? res.snapshot : res;
-      if (snap && typeof snap === 'object' && snap.view && 'connectionState' in snap) {
-        takeSnapshot(snap);
-        render();
-      }
-      // Apply the pending/conflict state first, then let the caller's normal
-      // error handler keep the operation open and display a single notice.
+    async preference(method, params) {
+      const epoch = sessionEpoch;
+      const result = await call(method, params);
+      return s.take(result, epoch);
+    },
+    take(res, epoch = sessionEpoch) {
+      const snap = res?.snapshot || res;
+      if (epoch !== sessionEpoch) return false;
+      if (snap?.view) receive(snap);
+      if (snap?.stale || snap?.busy) throw new Error('后台忙，操作结果待核实');
       if (res?.localCleaned === false && !snap?.view?.lifecycle?.desktopPhase) {
         const err = new Error(snap?.view?.lifecycle?.conflicts?.[0]?.text ||
           '本机文件尚未清理完成，请先处理冲突或退出相关应用后重试');
-        if ((snap?.view?.lifecycle?.conflicts || []).length) err.until = conflictsResolved;
+        if (snap?.view?.lifecycle?.conflicts?.length) err.until = conflictsResolved;
         throw err;
       }
+      return true;
     },
   };
-  on('core:push', (msg) => {
-    if (!msg) return;
-    switch (msg.event) {
-      case 'snapshot': {
-        takeSnapshot(msg.data);
-        coreErrSeq++;
-        s.coreError = '';
-        render();
-        break;
-      }
+  function invalidate() {
+    sessionEpoch++;
+    desktopSeq++;
+    clearTimeout(retry);
+    failures = 0;
+  }
+  onWindow('ui:hidden', () => { s.visible = false; invalidate(); });
+  onWindow('ui:reset', invalidate);
+  onWindow('ui:shown', () => {
+    s.visible = true;
+    // Hiding the window dropped the answer to a pending check.
+    if (checkingNotice) s.refreshDesktop();
+  });
+  const clipboardWarning = () => s.onWarning?.('剪贴板被占用，请稍后手动清空');
+  on('core:push', msg => {
+    switch (msg?.event) {
+      case 'snapshot': receive(msg.data); break;
       case 'update_state': updateSeq++; s.update = msg.data; render(); break;
-      case 'core_error': coreErrSeq++; s.coreError = (msg.data && msg.data.message) || '本地服务启动失败'; render(); break;
+      case 'core_error': healthSeq++; s.coreError = msg.data?.message || '本地服务启动失败'; render(); break;
       case 'background_state': s.takeBackground(msg.data); break;
-      case 'quit_requested': quitRequested(msg.data); break;
-      default: break;
+      case 'quit_requested': s.onQuitRequested?.(msg.data || {}); break;
+      case 'report_sent': case 'report_failed': s.onReport?.(); break;
+      case 'clipboard_warning': clipboardWarning(); break;
+      case 'notification_status': s.refreshDesktop(); break;
     }
   });
-  // Contract §4 names the shell pushes but not their channel: accept them both as
-  // core:push {event} and as plain Wails events. The quit flow ignores a repeat.
-  on('background_state', (data) => s.takeBackground(data));
-  on('quit_requested', (data) => quitRequested(data));
-  function quitRequested(data) {
-    if (s.onQuitRequested) s.onQuitRequested(data || {});
-  }
-  on('ui:env', (env) => applyEnv(env));
+  on('secretclip:warning', clipboardWarning);
+  on('secretclip:failed', clipboardWarning);
+  on('background_state', data => s.takeBackground(data));
+  on('quit_requested', data => s.onQuitRequested?.(data || {}));
+  on('ui:env', env => {
+    applyEnv(env);
+    if (s.desktop && env?.theme) s.desktop.theme = env.theme;
+  });
   return s;
 }
 
-export function reportButton(title, category) {
+export function exitText(exit, logout = false) {
+  if (!exit) return '';
+  const cloud = { confirmed: '云端已确认', unconfirmed: '云端尚未确认', not_applicable: '' };
+  const system = { unknown: '系统后台状态未知', unconfirmed: '系统后台状态待核实', disabled: '系统后台已关闭', unchanged: '系统后台未变更' };
+  if (logout) {
+    return [exit.localCleaned ? '本机已退出登录' : '本机退出尚未确认',
+      exit.cloudStatus === 'unconfirmed' ? '设备名额可能仍被占用，请联系管理员核实' : cloud[exit.cloudStatus],
+      system[exit.systemStatus]].filter(Boolean).join('，');
+  }
+  return [exit.localCleaned ? '本机已停止' : '本机清理尚未确认',
+    exit.localCleaned && exit.cloudStatus === 'unconfirmed' ? '账号仍待归还，联网后请重新打开处理' : cloud[exit.cloudStatus],
+    system[exit.systemStatus]].filter(Boolean).join('，');
+}
+
+export function createOperation(state, session, notices, render, blocked) {
+  let owner;
+  return async (key, fn, current = () => true) => {
+    if (owner || blocked(key) || isReadOnly(session.view)) return false;
+    const token = owner = Symbol(key), epoch = session.epoch;
+    state.busy = key;
+    try {
+      render();
+      const result = await fn();
+      if (!session.take(result, epoch) || !current()) return false;
+      if (result?.exit && key !== 'logout') notices.info(exitText(result.exit), { tone: 'info', ttl: 12000 });
+      return result ?? true;
+    } catch (e) {
+      if (epoch === session.epoch && current()) notices.error(e.message, { until: e.until });
+      if (key.startsWith('home') || /冲突|重新确认/.test(e.message)) session.refresh();
+      return false;
+    } finally {
+      if (owner === token) {
+        owner = state.busy = null;
+        render();
+      }
+    }
+  };
+}
+
+export function confirmationKey(snap, item) {
+  const v = snap?.view, g = snap?.grant;
+  const target = item && v?.switcherItems?.find(i => i.id === item.id && i.source === item.source &&
+    i.targetId === item.targetId && i.title === item.title && !i.isActive);
+  if (item && (!target || !item.targetId)) return null;
+  if (v?.hasActiveLease && (!g?.grantId || !Number.isSafeInteger(g.generation))) return null;
+  return JSON.stringify([identityKey(snap), snap?.version, snap?.homesVersion, g?.grantId, g?.generation,
+    v?.hasActiveLease, snap?.activeAccount, isReadOnly(v), accountsLocked(v),
+    v?.installedEmail, v?.exclusiveSwitching, v?.exclusiveAccounts?.map(a => [a.id, a.status, a.isCurrent]), v?.accountCard?.canLogout, v?.lifecycle?.state,
+    v?.primaryActions?.map(a => [a.id, a.disabled, a.confirm]), target?.source, target?.targetId]);
+}
+
+export function accountSummary(snap, item) {
+  const mask = text => text ? Array.from(text)[0] + '•••' + (text.length > 4 ? text.slice(-2) : '') : '未选择';
+  const source = snap?.view?.switcherItems?.find(i => i.isActive);
+  return '当前账号 ' + mask(source?.title || snap?.view?.installedEmail || snap?.config?.username) +
+    (snap?.view?.hasActiveLease ? '（租约 ' + mask(snap.grant?.grantId) + '）' : '') +
+    (item ? ' → ' + (item.source === 'cloud' ? '云端 ' : '本机 ') + mask(item.title) : '');
+}
+
+export function reportButton(title, category, loginSite) {
   category ||= /更新|下载|版本/.test(title) ? 'update' : /登录|绑定/.test(title) ? 'login' :
     /切换|换号/.test(title) ? 'switch' : /连接|网络|服务/.test(title) ? 'connect' : 'other';
-  return btn({ label: '上报问题', size: 'sm', variant: 'ghost', onClick: () =>
+  const b = btn({ label: '上报问题', size: 'sm', variant: 'ghost', onClick: () =>
     call('open_window', { window:'settings', tab:'general', section:'feedback',
-      prefill:{ kind:'error', category, title } }).catch(() => {}) });
+      prefill:{ kind:'error', category, title, loginSite } }).catch(() => {
+        b.textContent = '打开失败，重试';
+      }) });
+  return b;
 }
 
 // ---------- server clock ----------

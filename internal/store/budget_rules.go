@@ -75,7 +75,7 @@ func (s *Store) ChangeBudget(in BudgetInput, actor string) (result BudgetChange,
 		return result, errDeletedReference
 	}
 	if b.Version != in.Version {
-		return result, fmt.Errorf("%w: 额度已被修改，请刷新后重试", ErrConflict)
+		return result, conflict("budget_version", "额度已被修改，请刷新后重试")
 	}
 	if b.Extra != in.Extra && in.Reason == "" {
 		return result, fmt.Errorf("%w: 请填写临时补额原因", ErrInvalid)
@@ -132,6 +132,7 @@ func (s *Store) ChangeBudget(in BudgetInput, actor string) (result BudgetChange,
 		b.StartMs = now.UnixMilli()
 		b.ResetAt = nextReset(now, in.Period)
 		b.Used, b.CheckedAt, b.Unknown, b.Frozen = 0, 0, false, false
+		b.UncertainReason = ""
 		b.Enforced = in.State == "enforce"
 		b.Calibration = nil
 		if in.Mode == "plan" {
@@ -143,6 +144,11 @@ func (s *Store) ChangeBudget(in BudgetInput, actor string) (result BudgetChange,
 	} else if in.State != "off" && (b.Mode != in.Mode || b.Period != in.Period || b.Plan != in.Plan) {
 		if b.ResetAt == 0 {
 			return result, fmt.Errorf("%w: 一次性总包没有下个周期，可调整上限或补额", ErrConflict)
+		}
+		if in.Mode == "plan" && in.State == "enforce" && (b.Next == nil || *b.Next != in.BudgetPolicy || b.State != "enforce") {
+			if selected, _ := budget.Select(in.Plan, cal, radar, now.Unix()); selected == nil {
+				return result, conflict("missing_baseline", "预约执行的套餐没有可用基准，请先刷新基准")
+			}
 		}
 		next := in.BudgetPolicy
 		b.Next = &next
@@ -179,9 +185,12 @@ func (s *Store) ChangeBudget(in BudgetInput, actor string) (result BudgetChange,
 		return result, err
 	}
 	if in.ExpectedCalibration != "" && in.ExpectedCalibration != b.CalibrationVersion {
-		return result, fmt.Errorf("%w: 周额度基准已更新，请重新预览", ErrConflict)
+		return result, conflict("budget_calibration", "周额度基准已更新，请重新预览")
 	}
 	if err = writeBudget(tx, b); err != nil {
+		return result, err
+	}
+	if err = tx.QueryRow("SELECT exhaustion_seq FROM budget_rules WHERE id=?", b.ID).Scan(&b.ExhaustionSeq); err != nil {
 		return result, err
 	}
 	if err = validateBudgetPools(tx, now.Unix()); err != nil {
@@ -236,6 +245,7 @@ func rollBudget(b *Budget, now time.Time, cal *budget.Calibration, radar budget.
 	b.StartMs = start.UnixMilli()
 	b.Generation, b.Revision = "", 0
 	b.Used, b.Extra, b.CheckedAt, b.Frozen, b.Unknown = 0, 0, 0, false, false
+	b.UncertainReason = ""
 	b.Version++
 	b.Calibration = nil
 	if b.Mode == "plan" {
@@ -341,11 +351,15 @@ func (s *Store) ApplyBudgetTotals(list []Budget, totals []budget.Total, generati
 		}
 		unknown := t.Unknown || b.Mode == "plan" && b.Calibration == nil
 		if b.Mode == "plan" && b.Calibration == nil {
-			t.Used = 0
+			t.Used, t.UnknownReason = 0, budget.ReasonMissingBaseline
 		}
-		res, e := tx.Exec(`UPDATE budget_rules SET spent=?,uncertain=?,checked_at=?,generation=?,revision=?
+		reason := ""
+		if unknown {
+			reason = reconciliationReason(t.UnknownReason)
+		}
+		res, e := tx.Exec(`UPDATE budget_rules SET spent=?,uncertain=?,uncertain_reason=?,checked_at=?,generation=?,revision=?
          WHERE id=? AND version=? AND start_ms=? AND frozen=0 AND (generation='' OR generation=?) AND
-         (revision<? OR (revision=? AND checked_at<=?))`, t.Used, unknown, at, generation, t.Revision, b.ID, b.Version, b.StartMs, generation, t.Revision, t.Revision, at)
+         (revision<? OR (revision=? AND checked_at<=?))`, t.Used, unknown, reason, at, generation, t.Revision, b.ID, b.Version, b.StartMs, generation, t.Revision, t.Revision, at)
 		if e != nil {
 			return e
 		}

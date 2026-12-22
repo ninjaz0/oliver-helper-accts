@@ -468,3 +468,34 @@ func TestFollowPoolLeaseFailsFastAndFollowsPool(t *testing.T) {
 		t.Fatalf("follow lease: %+v err=%v calls=%d", g, err, calls.Load())
 	}
 }
+
+func TestBlockedHealthNeverContactsUpstream(t *testing.T) {
+	for _, kind := range []string{store.GrantShare, store.GrantLease} {
+		for _, status := range []string{store.HealthBanned, store.HealthAuthInvalid} {
+			t.Run(kind+"/"+status, func(t *testing.T) {
+				c, id, dev := newTestCoordinatorWithMode(t, func(w http.ResponseWriter, r *http.Request) {
+					t.Error("blocked account contacted upstream")
+					w.WriteHeader(500)
+				}, kind)
+				if _, err := c.store.ApplyAccountHealth(store.HealthUpdate{AccountID: id, Status: status, Code: status}); err != nil {
+					t.Fatal(err)
+				}
+				_, _, _, err := c.IssueGrant(t.Context(), id, dev.ID, kind, "", 60, "platform_key")
+				if store.DenialCode(err) != status {
+					t.Fatalf("wanted %s, got %v", status, err)
+				}
+			})
+		}
+	}
+}
+
+func TestQuotaBatchEmptyScopeAndQueryFailure(t *testing.T) {
+	c, _, _ := newTestCoordinator(t, func(w http.ResponseWriter, r *http.Request) { t.Error("empty scope contacted upstream") })
+	if checked, failed, skipped, err := c.RefreshUsageBatchResult(t.Context(), []string{}, 0); err != nil || checked+failed+skipped != 0 {
+		t.Fatal(checked, failed, skipped, err)
+	}
+	c.store.Close()
+	if _, _, _, err := c.RefreshUsageBatchResult(t.Context(), nil, 0); err == nil {
+		t.Fatal("candidate failure reported success")
+	}
+}

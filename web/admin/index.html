@@ -8,6 +8,32 @@
   <link rel="icon" href="../favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../styles.css">
   <script type="module" src="app.js"></script>
+  <style>
+    #nav-shade { position: fixed; inset: 0; background: #10182870; z-index: 45; }
+    #sidebar.is-open { z-index: 46; }
+    #sync-banner { margin: 12px 16px; }
+    .impact, .review-copy { white-space: pre-line; overflow-wrap: anywhere; }
+    .impact { padding: 12px; background: var(--surface); border: 1px solid var(--border); }
+    .pager { display: flex; gap: 8px; align-items: center; padding: 12px; flex-wrap: wrap; }
+    .toolbar, .segmented { flex-wrap: wrap; }
+    .toolbar > * { min-width: 0; max-width: 100%; }
+    @media (max-width: 820px) {
+      .table-wrap tr > :first-child:not([colspan]) {
+        position: sticky; left: 0; background: var(--surface); z-index: 1;
+        min-width: min(34vw, 180px); max-width: min(34vw, 180px); white-space: normal; overflow-wrap: anywhere;
+        border-right: 1px solid var(--border);
+      }
+      .table-wrap td:first-child * { white-space: normal; overflow-wrap: anywhere; }
+      .topbar { flex-wrap: wrap; gap: 8px; }
+      #page-meta { display: block; white-space: normal; }
+    }
+    /* These tables become cards here, so no column needs to stay in view. */
+    @media (max-width: 820px) {
+      .table-wrap :is(.exclusive-table, .device-table) tr > :first-child:not([colspan]) {
+        position: static; min-width: 0; max-width: none; border-right: 0;
+      }
+    }
+  </style>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -102,6 +128,7 @@
 
   <!-- Main Dashboard Shell -->
   <div id="view-app" class="shell" hidden>
+    <div id="nav-shade" hidden aria-hidden="true"></div>
     <aside id="sidebar" class="sidebar">
       <div class="sidebar__brand">
         <span class="brand-mark" aria-hidden="true"><svg class="brand-mark__glyph"><use href="#i-brand"></use></svg></span>
@@ -110,6 +137,7 @@
           <div class="sidebar__role" id="sidebar-role">平台</div>
         </div>
       </div>
+      <button type="button" id="nav-close" class="btn mobile-menu-btn">关闭导航</button>
       <nav class="nav" id="sidebar-nav" aria-label="主导航">
         <button type="button" class="nav__item is-active" data-tab="overview">
           <svg class="icon"><use href="#i-overview"></use></svg>
@@ -187,14 +215,14 @@
             <svg class="icon"><use href="#i-menu"></use></svg>
           </button>
           <div>
-            <h1 class="topbar__heading" id="page-title">总览</h1>
+            <h1 class="topbar__heading" id="page-title" tabindex="-1">总览</h1>
             <div class="topbar__meta" id="page-meta" hidden></div>
           </div>
         </div>
         <div class="topbar__actions">
           <button type="button" class="btn btn--sm" id="btn-refresh">
             <svg class="icon"><use href="#i-refresh"></use></svg>
-            <span>刷新</span>
+            <span>刷新列表</span>
           </button>
           <button type="button" class="btn btn--primary btn--sm" id="btn-primary-cta">
             <svg class="icon"><use href="#i-plus"></use></svg>
@@ -207,6 +235,7 @@
         <span id="deletion-alert-text"></span>
         <button type="button" class="btn btn--sm" id="deletion-review">查看记录</button>
       </aside>
+      <div id="sync-banner" class="banner banner--danger" role="status" hidden></div>
       <main class="workspace" id="workspace"></main>
     </div>
   </div>

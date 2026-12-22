@@ -454,7 +454,14 @@ func (g *gateway) barrier() {
 
 func (g *gateway) assertRestored() {
 	g.t.Helper()
-	if string(readFile(g.t, g.auth)) != personalAuth || g.d.CurrentState() != (agent.LocalState{}) {
+	st := g.d.CurrentState()
+	if p := st.PendingWipeAck; p != nil {
+		if p.Type != "wipe_ack" && p.Type != "return_ack" {
+			g.t.Fatal("invalid cleanup receipt")
+		}
+		st.PendingWipeAck = nil
+	}
+	if string(readFile(g.t, g.auth)) != personalAuth || st != (agent.LocalState{}) {
 		g.t.Fatal("personal auth or local state not restored")
 	}
 	requireAbsent(g.t, g.pending)
@@ -998,9 +1005,14 @@ func TestDisconnectRequiresConfirmedRevocation(t *testing.T) {
 			t.Cleanup(ts.Close)
 			d := agent.NewDaemon(ts.URL, ts.Client(), g.dir, []string{g.home})
 			run := startDaemon(t, d)
-			expired := tc.code == hub.CloseCodeCertExpired || tc.dial == 403 || tc.state == 403
-			if expired || tc.state == 401 {
-				if err := run.wait(t); err == nil || (expired && !strings.Contains(err.Error(), "accts-agent renew")) {
+			expired := tc.code == hub.CloseCodeCertExpired
+			denied := tc.dial == 403 || tc.state == 403
+			if tc.code == hub.CloseCodeReplaced {
+				if e := run.wait(t); e == nil || dials.Load() != 1 {
+					t.Fatal("replaced connection must stay stopped", e)
+				}
+			} else if expired || denied || tc.state == 401 {
+				if err := run.wait(t); err == nil || strings.Contains(err.Error(), "accts-agent renew") || expired && !strings.Contains(err.Error(), "已过期") || denied && !strings.Contains(err.Error(), "拒绝访问") {
 					t.Fatalf("wrong terminal result: %v", err)
 				}
 			} else {
@@ -1084,7 +1096,17 @@ func TestRenewIdentity(t *testing.T) {
 	if _, err := agent.RenewIdentity(t.Context(), ts.URL, hc, path); err == nil || !bytes.Equal(readFile(t, path), original) {
 		t.Fatal("rejected renewal modified the old identity")
 	}
-	requireAbsent(t, path+".pending")
+	// Even a proxy-generated 409 cannot prove that the request was never committed.
+	pending := readFile(t, path+".pending")
+	if len(pending) == 0 {
+		t.Fatal("missing candidate")
+	}
+	// Simulate independent operator reconciliation before a new operation.
+	for _, suffix := range []string{".pending", ".pending.json"} {
+		if err := os.Remove(path + suffix); err != nil {
+			t.Fatal(err)
+		}
+	}
 	got, err := agent.RenewIdentity(t.Context(), ts.URL, hc, path)
 	if err != nil {
 		t.Fatal(err)
@@ -1139,5 +1161,51 @@ func TestPermanentGrantUpdateClearsStaleEndsAt(t *testing.T) {
 	g.barrier()
 	if got := g.d.CurrentState().EndsAt; got != "" {
 		t.Fatalf("permanent grant_state must clear stale local endsAt, got %q", got)
+	}
+}
+
+func TestV1ReconnectReplaysCleanupBeforeHeartbeat(t *testing.T) {
+	for _, kind := range []string{"wipe_ack", "return_ack"} {
+		t.Run(kind, func(t *testing.T) {
+			home, dir := t.TempDir(), t.TempDir()
+			ack := agent.PendingWipeAck{Type: kind, GrantID: "lease", AccountID: "acc", Generation: 7, RestoredBackup: true}
+			data, err := json.Marshal(agent.LocalState{PendingWipeAck: &ack})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(filepath.Join(dir, "agent-state.json"), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			g := newGateway(t, home, dir, time.Hour)
+			got := g.receive(kind)
+			if !got.Wiped || !got.RestoredBackup || got.Generation != 7 {
+				t.Fatal(got)
+			}
+			assertTokenFree(t, got)
+			if kind == "return_ack" {
+				if got.ReqID == "" {
+					t.Fatal("no confirmation requested")
+				}
+				msg := grantMessage("return_confirmed")
+				msg.OK = true
+				msg.ReqID = got.ReqID
+				g.send(msg)
+			} else {
+				g.receive("heartbeat")
+				g.send(hub.ServerMessage{Type: "heartbeat_ack"})
+			}
+			g.barrier()
+			if g.d.CurrentState().PendingWipeAck != nil {
+				t.Fatal("receipt still pending")
+			}
+			request := "wipe"
+			if kind == "return_ack" {
+				request = "lease_return"
+			}
+			g.send(grantMessage(request))
+			if again := g.receive(kind); again != got {
+				t.Fatal("changed receipt", again)
+			}
+		})
 	}
 }

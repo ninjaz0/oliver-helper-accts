@@ -61,6 +61,9 @@ func TestServerStartupFailures(t *testing.T) {
 		flag.CommandLine = flag.NewFlagSet("accts-server", flag.ExitOnError)
 		os.Args = append([]string{"accts-server", "-data", os.Getenv("ACCTS_TEST_DIR"), "-listen", os.Getenv("ACCTS_TEST_ADDR"), "-agent-listen", "127.0.0.1:0"},
 			strings.Fields(os.Getenv("ACCTS_TEST_ARGS"))...)
+		if arg := os.Getenv("ACCTS_TEST_ARG"); arg != "" {
+			os.Args = append(os.Args, arg)
+		}
 		main()
 		return
 	}
@@ -94,6 +97,26 @@ func TestServerStartupFailures(t *testing.T) {
 			}
 		}
 	}
+	for _, name := range []string{"-refresh-lead", "-lease-offline-timeout"} {
+		for _, d := range []string{"0", "-1s", "1500ms"} {
+			t.Setenv("ACCTS_TEST_ARG", name+"="+d)
+			fail(name, "正整数秒")
+		}
+	}
+	t.Setenv("ACCTS_TEST_ARG", "-version")
+	if out, err := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestServerStartupFailures$").CombinedOutput(); err != nil || !strings.Contains(string(out), "revision=") {
+		t.Fatalf("version: %s %v", out, err)
+	}
+	for _, arg := range []string{"-listen=bad", "-agent-listen=127.0.0.1:70000", "-agent-listen=127.0.0.1:"} {
+		t.Setenv("ACCTS_TEST_ARG", arg)
+		fail(strings.Split(arg, "=")[0])
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatalf("unexpected startup writes: %v %v", files, err)
+	}
+	t.Setenv("ACCTS_TEST_ARG", "false")
+	fail("位置参数")
+	t.Setenv("ACCTS_TEST_ARG", "")
 	if runtime.GOOS == "windows" {
 		fail("0700")
 		return
@@ -268,14 +291,14 @@ func TestOpenUsageStoreDegrades(t *testing.T) {
 	keyCheck := func(inst string, ver int) ([]byte, error) { return []byte("check-" + inst), nil }
 	dir := t.TempDir()
 	// Healthy database opens.
-	us := openUsageStore(dir, "inst-1", keyCheck, "Asia/Shanghai", true)
+	us, _ := openUsageStore(dir, "inst-1", keyCheck, "Asia/Shanghai", true)
 	if us == nil {
 		t.Fatal("healthy usage.db did not open")
 	}
 	us.Close()
 
 	// Invalid timezone: degraded, no panic, no error.
-	if us := openUsageStore(dir, "inst-1", keyCheck, "Not/AZone", true); us != nil {
+	if us, failed := openUsageStore(dir, "inst-1", keyCheck, "Not/AZone", true); us != nil || !failed {
 		us.Close()
 		t.Fatal("invalid timezone must degrade")
 	}
@@ -285,11 +308,11 @@ func TestOpenUsageStoreDegrades(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(bad, "usage.db"), []byte(strings.Repeat("garbage!", 1024)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if us := openUsageStore(bad, "inst-1", keyCheck, "Asia/Shanghai", true); us != nil {
+	if us, failed := openUsageStore(bad, "inst-1", keyCheck, "Asia/Shanghai", true); us != nil || !failed {
 		us.Close()
 		t.Fatal("corrupt usage.db must degrade")
 	}
-	if us := openUsageStore(bad, "inst-1", keyCheck, "Asia/Shanghai", false); us != nil {
+	if us, failed := openUsageStore(bad, "inst-1", keyCheck, "Asia/Shanghai", false); us != nil || !failed {
 		us.Close()
 		t.Fatal("corrupt usage.db must degrade when disabled too")
 	}
@@ -299,14 +322,14 @@ func TestOpenUsageStoreDegrades(t *testing.T) {
 	if err := os.WriteFile(file, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if us := openUsageStore(file, "inst-1", keyCheck, "Asia/Shanghai", true); us != nil {
+	if us, failed := openUsageStore(file, "inst-1", keyCheck, "Asia/Shanghai", true); us != nil || !failed {
 		us.Close()
 		t.Fatal("unwritable usage.db path must degrade")
 	}
 
 	// Disabled and never created: skipped without creating the file.
 	empty := t.TempDir()
-	if us := openUsageStore(empty, "inst-1", keyCheck, "Asia/Shanghai", false); us != nil {
+	if us, failed := openUsageStore(empty, "inst-1", keyCheck, "Asia/Shanghai", false); us != nil || failed {
 		us.Close()
 		t.Fatal("disabled usage must not create usage.db")
 	}
@@ -314,7 +337,7 @@ func TestOpenUsageStoreDegrades(t *testing.T) {
 		t.Fatalf("usage.db created while disabled: %v", err)
 	}
 	// Disabled but existing history: still opened for viewing.
-	if us := openUsageStore(dir, "inst-1", keyCheck, "Asia/Shanghai", false); us == nil {
+	if us, failed := openUsageStore(dir, "inst-1", keyCheck, "Asia/Shanghai", false); us == nil || failed {
 		t.Fatal("existing usage.db must open while disabled")
 	} else {
 		us.Close()

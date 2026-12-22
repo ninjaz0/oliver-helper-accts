@@ -1,114 +1,110 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"slices"
-	"sync"
+	"strings"
 	"testing"
 	"time"
-
-	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
-	"github.com/ninjaz0/oliver-helper-accts/internal/egress"
 )
 
-// The test binary runs as accts-agent itself.
-func TestMain(m *testing.M) {
-	if os.Getenv("ACCTS_TEST_AGENT") != "" {
-		main()
-		return
-	}
-	os.Exit(m.Run())
-}
+type forbiddenInput struct{}
 
-// startObserver runs "accts-agent observe-egress" and returns how to end it
-// the way the desktop shell does.
-func startObserver(t *testing.T, dir string) (stop func()) {
-	t.Helper()
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
+func (forbiddenInput) Read([]byte) (int, error) { panic("unexpected input") }
+func isolatedIO(out, stderr io.Writer) cliIO {
+	return cliIO{forbiddenInput{}, out, stderr, func() (string, error) { panic("unexpected config lookup") }}
+}
+func TestEarlyExit(t *testing.T) {
+	for _, cmd := range commands {
+		for _, argv := range [][]string{{cmd.name, "--help"}, {"-h", cmd.name}, {"help", cmd.name}} {
+			var out, diag bytes.Buffer
+			if rc := runCLI(t.Context(), argv, isolatedIO(&out, &diag)); rc != 0 || diag.Len() != 0 || !strings.Contains(out.String(), cmd.name) {
+				t.Fatal(argv, rc, diag.String())
+			}
+		}
 	}
-	cmd := exec.Command(exe, "observe-egress", "-state-dir", dir)
-	cmd.Env = append(os.Environ(), "ACCTS_TEST_AGENT=1", "CODEX_HOME="+t.TempDir())
-	cmd.Stderr = t.Output()
-	hold, err := cmd.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	return func() {
-		t.Helper()
-		hold.Close()
-		kill := time.AfterFunc(10*time.Second, func() { _ = cmd.Process.Kill() })
-		defer kill.Stop()
-		if err := cmd.Wait(); err != nil {
-			t.Fatal("the observer did not end by itself:", err)
+	for _, line := range []string{"", "bogus", "status -misspelled", "restore extra", "enroll -code SECRET", "renew -server bad://", "serve-local -mode bad", "check-update -- garbage"} {
+		var diag bytes.Buffer
+		if rc := runCLI(t.Context(), strings.Fields(line), isolatedIO(io.Discard, &diag)); rc != 2 || diag.Len() == 0 || strings.Contains(diag.String(), "SECRET") {
+			t.Fatal(line, rc, diag.String())
 		}
 	}
 }
-
-func TestObserveEgressWithoutLogin(t *testing.T) {
-	dir := t.TempDir()
-	stop := startObserver(t, dir)
-	time.Sleep(300 * time.Millisecond)
-	stop()
-	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
-		t.Fatal("wrote something without a login", files, err)
+func TestVersionAndRootHelp(t *testing.T) {
+	for _, arg := range []string{"version", "-h", "--help", "help"} {
+		var out bytes.Buffer
+		if rc := runCLI(t.Context(), []string{arg}, isolatedIO(&out, io.Discard)); rc != 0 || out.Len() == 0 {
+			t.Fatal(arg, rc)
+		}
+		if arg != "version" {
+			for _, cmd := range commands {
+				if !strings.Contains(out.String(), cmd.name) {
+					t.Fatal(cmd.name)
+				}
+			}
+		}
+	}
+}
+func TestStatusDoesNotCreateDirectories(t *testing.T) {
+	root := t.TempDir()
+	var out bytes.Buffer
+	if rc := runCLI(t.Context(), []string{"status", "-state-dir", filepath.Join(root, "missing"), "-codex-home-path", filepath.Join(root, "home")}, isolatedIO(&out, io.Discard)); rc != 0 || !json.Valid(out.Bytes()) {
+		t.Fatal(rc, out.String())
+	}
+	if f, e := os.ReadDir(root); e != nil || len(f) > 0 {
+		t.Fatal(f, e)
 	}
 }
 
-func TestObserveEgressUntilTheShellEnds(t *testing.T) {
-	var mu sync.Mutex
-	var seen []string
-	var origin string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		body, _ := io.ReadAll(r.Body)
-		seen = append(seen, r.URL.Path+" "+r.Header.Get("Authorization")+" "+string(body))
-		switch r.URL.Path {
-		case egress.SessionPath:
-			_ = json.NewEncoder(w).Encode(egress.SessionResponse{Enabled: true, Session: "s1", RenewAfterMs: 480000,
-				Entries: []egress.Entry{{Family: egress.V4, Origin: origin, Ticket: "ticket"}}})
-		case egress.ObservePath:
-			w.WriteHeader(http.StatusNoContent)
-		}
-	}))
-	defer srv.Close()
-	origin = srv.URL
+type shortOutput struct{}
 
-	dir := t.TempDir()
-	cfg, _ := json.Marshal(agent.UIConfig{ServerURL: srv.URL, InsecureLocal: true, DeviceID: "dev", Username: "demo"})
-	for name, data := range map[string][]byte{"ui-config.json": cfg, "device-token": []byte("secret")} {
-		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
-			t.Fatal(err)
+func (shortOutput) Write([]byte) (int, error) { return 0, nil }
+func TestOutputFailure(t *testing.T) {
+	var diag bytes.Buffer
+	if rc := runCLI(t.Context(), []string{"status", "-state-dir", t.TempDir()}, isolatedIO(shortOutput{}, &diag)); rc != 1 || diag.Len() == 0 {
+		t.Fatal(rc, diag.String())
+	}
+}
+func TestUpdateInputErrors(t *testing.T) {
+	for _, raw := range []string{"", "null", "[]", "{", "{}{}"} {
+		var out, diag bytes.Buffer
+		s := isolatedIO(&out, &diag)
+		s.in = strings.NewReader(raw)
+		if rc := runCLI(t.Context(), []string{"check-update", "-state-dir", t.TempDir()}, s); rc != 1 || out.Len() > 0 || diag.Len() == 0 {
+			t.Fatal(rc, out.String(), diag.String())
 		}
 	}
-	stop := startObserver(t, dir)
-	want := []string{egress.SessionPath + " Bearer secret {}", egress.ObservePath + ` Bearer ticket {"round_seq":1}`}
-	for until := time.Now().Add(4 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		mu.Lock()
-		got := slices.Clone(seen)
-		mu.Unlock()
-		if slices.Equal(got, want) {
-			break
-		}
-		if time.Now().After(until) {
-			t.Fatalf("requests %q", got)
-		}
+}
+func TestCancelEnrollmentBeforeLock(t *testing.T) {
+	r, w := io.Pipe()
+	defer w.Close()
+	defer r.Close()
+	root := t.TempDir()
+	s := isolatedIO(io.Discard, io.Discard)
+	s.in = r
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan int, 1)
+	go func() {
+		done <- runCLI(ctx, []string{"enroll", "-server", "https://example.invalid", "-state-dir", root}, s)
+	}()
+	if _, err := io.WriteString(w, "partial"); err != nil {
+		t.Fatal(err)
 	}
-	stop()
-	mu.Lock()
-	defer mu.Unlock()
-	if got := seen[len(want):]; !slices.Equal(got, []string{egress.EndPath + ` Bearer secret {"session":"s1"}`}) {
-		t.Fatalf("after the shell: %q", got)
+	cancel()
+	select {
+	case rc := <-done:
+		if rc != 1 {
+			t.Fatal(rc)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("blocked reading code")
+	}
+	if files, e := os.ReadDir(root); e != nil || len(files) > 0 {
+		t.Fatal(files, e)
 	}
 }
