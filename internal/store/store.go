@@ -827,8 +827,13 @@ func (s *Store) createUserSession(sessionSecretHash, role, tenantID string, expe
 // tenant ("" for admin.key logins) and grants no extra scope. A user-backed
 // platform session dies as soon as its tenant is suspended or loses is_admin.
 func (s *Store) LookupSession(sessionSecretHash string) (role, tenantID, tenantName string, err error) {
-	now := s.now().Unix()
-	err = s.db.QueryRow(`SELECT role, tenant_id FROM sessions WHERE token_hash = ? AND expires_at > ?`,
+	return lookupSession(s.db, sessionSecretHash, s.now().Unix())
+}
+
+type rowQuerier interface{ QueryRow(string, ...any) *sql.Row }
+
+func lookupSession(q rowQuerier, sessionSecretHash string, now int64) (role, tenantID, tenantName string, err error) {
+	err = q.QueryRow(`SELECT role, tenant_id FROM sessions WHERE token_hash = ? AND expires_at > ?`,
 		sessionSecretHash, now).Scan(&role, &tenantID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", "", ErrNotFound
@@ -839,7 +844,7 @@ func (s *Store) LookupSession(sessionSecretHash string) (role, tenantID, tenantN
 	if tenantID != "" {
 		var status string
 		var isAdmin bool
-		err = s.db.QueryRow(`SELECT name, status, is_admin FROM tenants WHERE id = ?`, tenantID).Scan(&tenantName, &status, &isAdmin)
+		err = q.QueryRow(`SELECT name, status, is_admin FROM tenants WHERE id = ?`, tenantID).Scan(&tenantName, &status, &isAdmin)
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", "", "", ErrNotFound
 		}

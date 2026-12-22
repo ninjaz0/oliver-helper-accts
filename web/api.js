@@ -2,10 +2,12 @@
 // Strict CSP safe, same-origin HttpOnly cookies, zero secret storage in browser.
 
 export class APIError extends Error {
-  constructor(message, status) {
+  constructor(message, status, data) {
     super(message || '请求失败');
     this.name = 'APIError';
     this.status = status;
+    this.reason = data?.reason;
+    this.flow = data?.flow;
   }
 }
 
@@ -86,7 +88,7 @@ async function request(method, path, body, { signal, timeoutMs = 30000 } = {}) {
       if (res.ok) throw new APIError('服务端返回的 JSON 无效', res.status);
     }
     if (!res.ok) {
-      throw new APIError(data?.error || `请求失败 (${res.status})`, res.status);
+      throw new APIError(data?.error || `请求失败 (${res.status})`, res.status, data);
     }
     if (path === '/api/auth/login' || path === '/api/auth/logout') announceSessionChange();
     return data;
@@ -131,7 +133,12 @@ export const api = {
 
   // Account onboarding
   addExclusive: (body) => request('POST', '/api/admin/exclusive', body),
-  authorizeExclusive: (id) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/authorize`, {}),
+  authorizeExclusive: (id, body = {}) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/authorize`, body),
+  startExclusivePKCE: (id, body) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/pkce/start`, body),
+  completeExclusivePKCE: (id, body) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/pkce/complete`, body),
+  loginProgress: (id, opts) => request('GET', `/api/accounts/login/flows/${encodeURIComponent(id)}`, undefined, opts),
+  lookupLogin: (requestId, opts) => request('POST', '/api/accounts/login/flows/lookup', { requestId }, opts),
+  cancelLogin: (id) => request('POST', `/api/accounts/login/flows/${encodeURIComponent(id)}/cancel`, {}),
   checkExclusive: (id, { signal } = {}) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/check`, {}, { signal, timeoutMs: 75000 }),
   assignExclusive: (id, tenantId, sampleId) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/assign`, { tenantId, sampleId }),
   discardExclusive: (id) => request('DELETE', `/api/admin/exclusive/${encodeURIComponent(id)}/draft`),

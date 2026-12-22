@@ -8,12 +8,13 @@ import (
 )
 
 func TestFlowManagerAtomicPKCEClaimAndDeviceCancelRace(t *testing.T) {
-	fm := newFlowManager()
+	fm := newFlowManager(time.Now)
+	defer fm.CancelAll()
 	now := time.Now()
-	fm.pkces["pkce_1"] = &pkceFlow{
-		ID:        "pkce_1",
-		State:     "state-xyz",
-		ExpiresAt: now.Add(10 * time.Minute),
+	fm.byID["pkce_1"] = &loginFlow{method: linkMethod, status: "pending",
+		id:      "pkce_1",
+		state:   "state-xyz",
+		expires: now.Add(10 * time.Minute),
 	}
 
 	// 16 concurrent claims: exactly 1 must succeed.
@@ -23,7 +24,9 @@ func TestFlowManagerAtomicPKCEClaimAndDeviceCancelRace(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if pf, ok := fm.claimPKCEFlow("pkce_1", now); ok && pf.ID == "pkce_1" {
+			fm.mu.Lock()
+			defer fm.mu.Unlock()
+			if _, ok := fm.claimLocked(fm.byID["pkce_1"], "state-xyz"); ok {
 				winners.Add(1)
 			}
 		}()
@@ -33,11 +36,12 @@ func TestFlowManagerAtomicPKCEClaimAndDeviceCancelRace(t *testing.T) {
 		t.Fatalf("expected exactly 1 PKCE claim winner, got %d", winners.Load())
 	}
 
-	// Concurrent device cancel vs claimDeviceFlowForCompletion: mutually exclusive!
+	// Concurrent device cancel vs claim: mutually exclusive!
 	for trial := 0; trial < 50; trial++ {
 		id := "flow_race"
 		fm.mu.Lock()
-		fm.devices[id] = &deviceFlow{ID: id, Status: "pending", ExpiresAt: now.Add(time.Minute)}
+		f := &loginFlow{id: id, method: deviceMethod, status: "pending", expires: now.Add(time.Minute)}
+		fm.byID[id] = f
 		fm.mu.Unlock()
 
 		var claimed, cancelled atomic.Bool
@@ -45,17 +49,24 @@ func TestFlowManagerAtomicPKCEClaimAndDeviceCancelRace(t *testing.T) {
 		rwg.Add(2)
 		go func() {
 			defer rwg.Done()
-			if _, _, _, _, _, ok := fm.claimDeviceFlowForCompletion(id); ok {
+			fm.mu.Lock()
+			defer fm.mu.Unlock()
+			if _, ok := fm.claimLocked(f, ""); ok {
 				claimed.Store(true)
 			}
 		}()
 		go func() {
 			defer rwg.Done()
-			if fm.cancelDeviceFlow(id) {
+			fm.mu.Lock()
+			defer fm.mu.Unlock()
+			if fm.cancelLocked(f) {
 				cancelled.Store(true)
 			}
 		}()
 		rwg.Wait()
+		if f.timer != nil {
+			f.timer.Stop()
+		}
 		if claimed.Load() == cancelled.Load() {
 			t.Fatalf("trial %d: expected mutually exclusive claim vs cancel, got claimed=%v cancelled=%v", trial, claimed.Load(), cancelled.Load())
 		}

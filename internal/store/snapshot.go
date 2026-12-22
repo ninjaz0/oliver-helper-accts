@@ -9,7 +9,8 @@ import (
 
 // DashboardSnapshot matches the GET /api/state contract in docs/api.md exactly.
 type DashboardSnapshot struct {
-	Role string `json:"role"`
+	AccountLoginFlows bool   `json:"accountLoginFlows,omitempty"`
+	Role              string `json:"role"`
 	// TenantID is the scoped tenant for tenant sessions; for platform sessions
 	// it names the admin's own user account ("" when signed in with admin.key).
 	TenantID          string            `json:"tenantId"`

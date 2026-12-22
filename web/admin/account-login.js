@@ -1,0 +1,424 @@
+import { api } from '../api.js';
+import { copyText, esc, fmtDateTime, safeOAuthURL } from '../format.js';
+
+const names = { pkce: '授权链接', device: '设备码', import: '导入 JSON' };
+const actions = { pkce: '生成授权链接', device: '获取设备码', import: '导入' };
+const hint = {
+  pkce: '生成后手动打开或复制链接。登录后，回到这里粘贴浏览器最后跳转的完整地址。',
+  device: '打开设备验证页，输入一次性设备码并确认登录。完成后这里会自动更新。',
+  import: '可粘贴凭据或选择本机文件。重登只接受一条凭据。',
+};
+const button = (id, text, primary = false) =>
+  `<button type="button" class="btn${primary ? ' btn--primary' : ''}" id="${id}">${text}</button>`;
+
+export function methodPicker(pool = false) {
+  const methods = pool ? ['pkce', 'device', 'import'] : ['pkce', 'device'];
+  return `<div class="field">
+    <span class="field__label">授权方式</span>
+    <div class="segmented" role="group" aria-label="授权方式">
+      ${methods.map((m) => `<button type="button" data-login-method="${m}"
+        class="segmented__item${m === 'pkce' ? ' is-active' : ''}" aria-pressed="${m === 'pkce'}">${names[m]}</button>`).join('')}
+    </div>
+    <div class="field__hint" data-login-hint>${hint.pkce}</div>
+  </div>`;
+}
+
+// Both the profile form and returning accounts use the same passive selector.
+export function bindMethods(root, change) {
+  const buttons = root.querySelectorAll('[data-login-method]');
+  function select(method) {
+    for (const el of buttons) {
+      const chosen = method === el.dataset.loginMethod;
+      el.classList.toggle('is-active', chosen);
+      el.setAttribute('aria-pressed', String(chosen));
+    }
+    root.querySelector('[data-login-hint]').textContent = hint[method];
+    change(method, actions[method]);
+  }
+  for (const el of buttons) el.onclick = () => select(el.dataset.loginMethod);
+  select('pkce');
+  return select;
+}
+
+function poolFields(account) {
+  const lease = account?.dispatchMode === 'lease';
+  return `<div class="field"><span class="field__label">分发模式</span>
+    <div class="segmented" role="group" aria-label="分发模式">
+      ${[['share', 'A 共享'], ['lease', '单设备租用']].map(([mode, label]) => {
+        const active = (mode === 'lease') === lease;
+        return `<button type="button" class="segmented__item${active ? ' is-active' : ''}" aria-pressed="${active}" data-dm="${mode}">${label}</button>`;
+      }).join('')}
+    </div></div>
+    <div class="field"><label class="field__label" for="ob-label">备注</label>
+      <input id="ob-label" class="input" value="${esc(account?.label || '')}" placeholder="留空使用邮箱"></div>
+    <div class="field"><label class="field__label" for="ob-proxy">出口代理（可选）</label>
+      <input id="ob-proxy" class="input mono" autocomplete="off" spellcheck="false" value="${esc(account?.proxyUrl || '')}" placeholder="http://… 或 socks5://…"></div>
+    <div id="login-import" class="form-stack" hidden>
+      <div class="field"><div class="toolbar"><label class="field__label" for="imp-payload">凭据 JSON</label>
+        <label class="btn btn--sm">选择文件<input type="file" id="imp-file" accept=".json,application/json" hidden></label></div>
+        <textarea id="imp-payload" class="textarea" autocomplete="off" spellcheck="false" placeholder="粘贴凭据 JSON 对象或数组"></textarea></div>
+      <label class="checkbox-row"><input type="checkbox" id="imp-force" checked>导入后立即刷新（使旧端失效）</label>
+    </div>`;
+}
+
+function instructions(card, account) {
+  if (card) {
+    const reauth = card.status === 'needs_relogin';
+    return `<div class="banner banner--info"><div class="banner__body cell-note">
+      <strong>${esc(card.email)}</strong><br>
+      ${reauth ? '请确认原工作区。重新授权保留归属和有效期。' : '资料已保存并开始计时。请本人在授权页选对 Plus 或 Pro 工作区，确认后将直接绑定并查额。'}
+      取消授权会保留原资料和截止时间。</div></div>`;
+  }
+  return account ? '<div class="banner banner--info"><div class="banner__body">重登成功后会作废原凭据和设备授权，请核对原账号和工作区。</div></div>' : '';
+}
+
+export function challengeHTML(flow) {
+  const device = flow.method === 'device';
+  const url = safeOAuthURL(device ? flow.verificationUrl : flow.authorizeUrl, flow.method);
+  if (!url || (device && !flow.userCode) || (!device && flow.method !== 'pkce')) return '';
+  return `${device ? `<div class="highlight-code highlight-code--wrap">
+    <div><div class="field__hint">一次性设备码 · 与两步验证码不同</div>
+      <div class="highlight-code__val highlight-code__val--code">${esc(flow.userCode)}</div></div>
+    ${button('login-copy', '复制设备码')}</div>` : ''}
+    <div class="toolbar__group">
+      <a class="btn btn--primary" id="login-open" target="_blank" rel="noopener noreferrer" href="${esc(url)}">${device ? '打开设备验证页' : '打开授权页'}</a>
+      ${device ? '' : button('login-copy', '复制链接')}
+    </div>
+    <input type="text" class="input mono" aria-label="手动复制授权内容" id="login-manual" readonly hidden>
+    ${device ? '<div class="field__hint">请本人输入上方设备码并确认登录，完成后这里会自动更新。</div>' :
+      `<form class="field" id="login-submit" autocomplete="off">
+        <label class="field__label" for="login-callback">登录后，粘贴最后跳转的完整地址</label>
+        <input class="input mono" id="login-callback" autocomplete="off" autocapitalize="off" spellcheck="false"
+          placeholder="http://localhost:1455/auth/callback?…" required aria-describedby="login-callback-hint">
+        <div class="field__hint" id="login-callback-hint">本机页面可能无法打开。请从地址栏复制含 code 和 state 的完整地址，只在此处提交，切勿发给他人。</div>
+        <div><button type="submit" class="btn btn--primary">提交完整地址</button></div>
+      </form>`}`;
+}
+
+function requestID() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (v) => v.toString(16).padStart(2, '0')).join('');
+}
+
+const waiting = (flow) => flow?.status === 'pending' || flow?.status === 'starting';
+
+// One controller per modal. Progress reads may be discarded, starts and
+// submissions are reconciled by ID and never automatically replayed.
+export function createAccountLogin({ openModal, closeModal, snapshot, refreshState, toast, onSaved }) {
+  return function openLogin({ card, account, startMethod } = {}) {
+    if (!snapshot()?.accountLoginFlows) {
+      toast('服务端尚未支持新版授权，请升级并刷新页面。', 'error');
+      return;
+    }
+    if (card && (!window.isSecureContext || window.location.protocol !== 'https:')) {
+      toast('请通过 HTTPS 打开管理后台授权。', 'error');
+      return;
+    }
+    const title = card ? (card.status === 'needs_relogin' ? '重新授权独享账号' : '授权独享账号')
+      : account ? `重新登录 · ${account.label}` : '添加号池账号';
+    let flow, params, method, timer, controller, lookup, previous;
+    let revision = 0, failures = 0, busy = false, owned = false, disposed = false, paused = false, saved = false;
+    openModal(title, `<div class="form-stack" id="account-login">
+      ${instructions(card, account)}
+      <div id="login-config" class="form-stack">
+        ${methodPicker(!card)}${card ? '' : poolFields(account)}
+      </div>
+      <div id="login-status" class="field__hint" role="status" hidden></div>
+      <div id="login-stage" class="form-stack" hidden></div>
+      <div id="login-error" class="form-error" role="alert" hidden></div>
+    </div>`, button('login-close', '关闭') + button('login-start', actions.pkce, true), { onClose: dispose });
+    const root = document.querySelector('#account-login');
+    const $ = (sel) => root.querySelector(sel);
+    const config = $('#login-config'), stage = $('#login-stage'), status = $('#login-status'), error = $('#login-error');
+    const startButton = document.querySelector('#login-start'), close = document.querySelector('#login-close');
+    const active = () => !disposed && root.isConnected;
+    const showError = (message = '') => { error.textContent = message; error.hidden = !message; };
+    const announce = (message = '') => { status.textContent = message; status.hidden = !message; };
+    close.onclick = closeModal;
+    const select = bindMethods(root, (value, action) => {
+      method = value;
+      startButton.textContent = action;
+      showError();
+      if (!card) $('#login-import').hidden = method !== 'import';
+    });
+    const modes = root.querySelectorAll('[data-dm]');
+    for (const el of modes) el.onclick = () => {
+      for (const other of modes) {
+        other.classList.toggle('is-active', el === other);
+        other.setAttribute('aria-pressed', String(el === other));
+      }
+    };
+    const file = $('#imp-file');
+    if (file) file.onchange = async () => {
+      const selected = file.files[0];
+      if (!selected) return;
+      try {
+        const text = await selected.text();
+        if (active() && selected === file.files[0] && !busy) $('#imp-payload').value = text;
+      } catch { if (active()) showError('读取文件失败，请重新选择或粘贴 JSON。'); }
+    };
+    function options() {
+      if (card) return {};
+      return { label: $('#ob-label').value.trim(), proxyUrl: $('#ob-proxy').value.trim(),
+        dispatchMode: $('[data-dm][aria-pressed="true"]').dataset.dm, reauthAccountId: account?.id || '' };
+    }
+    function stopReads() {
+      revision++;
+      clearTimeout(timer);
+      controller?.abort();
+      controller = null;
+    }
+    function lock(message) {
+      stopReads();
+      busy = true;
+      paused = false;
+      close.textContent = '返回列表';
+      config.hidden = startButton.hidden = stage.hidden = true;
+      stage.replaceChildren();
+      showError();
+      announce(message);
+    }
+    function ready(message = '') {
+      stopReads();
+      busy = owned = paused = false;
+      failures = 0;
+      flow = lookup = previous = params = null;
+      stage.replaceChildren();
+      config.hidden = startButton.hidden = false;
+      stage.hidden = true;
+      close.textContent = '关闭';
+      announce();
+      select(method);
+      showError(message);
+    }
+    function schedule() {
+      clearTimeout(timer);
+      if (active() && !paused && !busy && (flow || lookup)) {
+        timer = setTimeout(read, flow?.method === 'pkce' && flow.status === 'pending' ? 6000 : 2500);
+      }
+    }
+    function pause(message, retry = true) {
+      stopReads();
+      paused = true;
+      busy = false;
+      close.textContent = '返回列表';
+      announce('请先核对授权进度，勿重复提交。');
+      stage.innerHTML = retry ? `<div>${button('login-read', '重新查询')}</div>` : '';
+      stage.hidden = !retry;
+      if (retry) $('#login-read').onclick = () => read();
+      showError(message);
+    }
+    async function read(note = '') {
+      if (!active() || busy || (!flow && !lookup)) return;
+      stopReads();
+      const seq = revision;
+      controller = new AbortController();
+      const opts = { signal: controller.signal, timeoutMs: 10000 };
+      try {
+        const result = lookup ? await api.lookupLogin(lookup, opts) : await api.loginProgress(flow.flowId, opts);
+        if (!active() || seq !== revision) return;
+        failures = 0;
+        // Leave a callback the operator is typing untouched on ordinary polls.
+        const visible = result.status !== 'pending' || !stage.hidden;
+        if (!paused && !lookup && !note && visible && result.status === flow.status) { schedule(); return; }
+        paused = false;
+        if (previous && ['failed', 'cancelled', 'expired'].includes(result.status)) {
+          ({ flow, owned } = previous);
+          lookup = previous = null;
+          return read('切换未完成，已重新查询原授权。');
+        }
+        if (lookup) owned = true;
+        lookup = null;
+        if (result.status !== 'starting') previous = null;
+        update(result, note);
+      } catch (err) {
+        if (!active() || seq !== revision) return;
+        if ([401, 403, 404].includes(err.status)) {
+          pause('无法确认授权进度，请返回列表核对账号状态。', false);
+        } else if (++failures >= 3 || paused || note) {
+          pause('暂时无法查询进度，授权可能仍在继续。');
+        } else schedule();
+      }
+    }
+    function update(result, note = '') {
+      busy = paused = false;
+      if (result.status === 'completed') {
+        flow = null;
+        saved = true;
+        onSaved({ card, accountId: result.accountId });
+        return;
+      }
+      if (!waiting(result) && result.status !== 'completing') {
+        if (result.reason === 'check_result') { pause('保存结果待确认，请返回列表核对。', false); return; }
+        ready(result.error || (result.reason === 'replaced' ? '本次授权已被替换，请使用新页面。' : '本次授权已结束。'));
+        return;
+      }
+      const same = result.flowId === flow?.flowId;
+      flow = same ? { ...flow, ...result } : result;
+      method = flow.method;
+      showError(note);
+      stage.hidden = true;
+      stage.replaceChildren();
+      close.textContent = '返回列表';
+      if (flow.status === 'completing') {
+        flow = result;
+        announce('正在处理授权，可返回列表。完成后请核对账号状态。');
+      } else if (flow.status === 'starting') {
+        announce('正在准备授权…');
+      } else {
+        renderPending();
+      }
+      schedule();
+    }
+    function renderPending() {
+      const other = method === 'device' ? 'pkce' : 'device';
+      const html = challengeHTML(flow);
+      const hasMaterial = Boolean(flow.userCode || flow.authorizeUrl || flow.verificationUrl);
+      if (hasMaterial && !html) {
+        // If cancellation is inconclusive, a subsequent progress read must
+        // never merge the rejected material back into the dialog.
+        flow = { flowId: flow.flowId, method, status: 'pending' };
+        cancel('授权地址或设备码异常，已停止使用。');
+        return;
+      }
+      const prefix = html ? '等待完成' : owned ? '未收到授权材料，可重新生成' : '当前会话已有授权，替换会使原页面失效';
+      announce(`${prefix} · ${names[method]} · 最晚 ${fmtDateTime(flow.expiresAt)}`);
+      close.textContent = owned ? '关闭并请求取消' : '返回列表';
+      stage.hidden = false;
+      stage.innerHTML = `${html}<div class="toolbar__group">
+        ${button('login-switch', '改用' + names[other])}
+        ${button('login-restart', html ? '重新生成' : '替换原授权')}
+        ${button('login-cancel', card ? '取消授权' : '取消并修改设置')}</div>`;
+      $('#login-switch').onclick = () => start(other);
+      $('#login-restart').onclick = () => start(method);
+      $('#login-cancel').onclick = () => cancel();
+      if (!html) return;
+      $('#login-copy').onclick = async (event) => {
+        const btn = event.currentTarget;
+        const value = method === 'device' ? flow.userCode : $('#login-open').href;
+        const ok = await copyText(value);
+        if (!active() || !btn.isConnected) return;
+        if (ok) { btn.textContent = '已复制'; return; }
+        const manual = $('#login-manual');
+        manual.hidden = false;
+        manual.value = value;
+        manual.select();
+        showError('无法自动复制，请手动复制选中的内容。');
+      };
+      const form = $('#login-submit');
+      if (form) form.onsubmit = (event) => {
+        event.preventDefault();
+        const input = $('#login-callback');
+        const url = input.value.trim();
+        input.value = '';
+        if (url) submit(url);
+        else showError('请粘贴完整的本机回调地址。');
+      };
+    }
+    async function start(next) {
+      if (busy) return;
+      params ??= options();
+      const id = requestID();
+      const body = { ...params, requestId: id, replaceFlowId: flow?.flowId || '' };
+      lock(next === 'device' ? '正在获取设备码…' : '正在生成授权链接…');
+      try {
+        const result = card
+          ? await (next === 'device' ? api.authorizeExclusive : api.startExclusivePKCE)(card.id, body)
+          : await (next === 'device' ? api.startDeviceLogin : api.startPKCE)(body);
+        if (!active()) { if (waiting(result)) cancelOnClose(result.flowId); return; }
+        if (!result.flowId || !result.status || result.method !== next) {
+          if (result.flowId) cancelOnClose(result.flowId);
+          pause('服务端版本不匹配，请刷新后核对列表。', false);
+          return;
+        }
+        owned = true;
+        update(result);
+      } catch (err) {
+        if (!active()) {
+          if (!err.status) api.lookupLogin(id).then((r) => { if (waiting(r)) cancelOnClose(r.flowId); }).catch(() => {});
+          return;
+        }
+        busy = false;
+        if (err.flow && !flow) { owned = false; update(err.flow, err.message); return; }
+        if (!err.status || (err.status >= 500 && !err.reason) || err.status < 400) {
+          previous = flow && { flow, owned };
+          lookup = id;
+          return read('启动响应未确认，请核对进度。');
+        }
+        if (flow) return read(err.message);
+        ready(err.message);
+      }
+    }
+    async function cancel(note = '') {
+      if (busy || !flow) return;
+      lock('正在取消授权…');
+      try {
+        const result = await api.cancelLogin(flow.flowId);
+        if (!active()) return;
+        if (result.status === 'cancelled') {
+          ready(note);
+          announce('已取消本次授权，请关闭原授权页面。');
+          return;
+        }
+      } catch { if (!active()) return; }
+      busy = false;
+      read('请核对授权进度，取消可能未生效。');
+    }
+    async function submit(callbackUrl) {
+      if (busy || !flow) return;
+      const body = { flowId: flow.flowId, callbackUrl };
+      lock('正在提交授权，请勿重复操作…');
+      try {
+        const result = card ? await api.completeExclusivePKCE(card.id, body) : await api.completePKCE(body);
+        if (!active()) return;
+        if (card && result?.flowId === flow.flowId && ['completing', 'completed'].includes(result.status)) update(result);
+        else if (result.ok && result.accountId) update({ status: 'completed', accountId: result.accountId });
+        else { busy = false; read('请确认保存结果。'); }
+      } catch (err) {
+        if (!active()) return;
+        busy = false;
+        if (['invalid_callback', 'callback_mismatch'].includes(err.reason)) {
+          update(flow, err.message);
+          $('#login-callback')?.focus();
+        } else read('已提交地址，正在核对处理结果。');
+      }
+    }
+    async function importJSON() {
+      const payload = $('#imp-payload').value.trim();
+      if (!payload) { showError('请填写或选择凭据 JSON。'); return; }
+      const body = { ...options(), forceRefresh: $('#imp-force').checked, payload };
+      lock('正在导入，请勿重复操作…');
+      try {
+        const result = await api.importAccounts(body);
+        if (!active()) return;
+        saved = true;
+        onSaved({ imported: result.imported, failed: result.failed });
+      } catch (err) {
+        if (!active()) return;
+        if (!err.status || err.status >= 500) pause('导入结果未确认，请返回列表核对后再试。', false);
+        else ready(err.message);
+      }
+    }
+    function cancelOnClose(id) {
+      api.cancelLogin(id).catch((err) => {
+        if (snapshot() && err.status !== 401) toast('取消未确认，请核对账号列表。', 'error');
+      });
+    }
+    function dispose() {
+      disposed = true;
+      stopReads();
+      document.removeEventListener('visibilitychange', foreground);
+      if (owned && waiting(flow)) cancelOnClose(flow.flowId);
+      if (lookup) api.lookupLogin(lookup).then((r) => { if (waiting(r)) cancelOnClose(r.flowId); }).catch(() => {});
+      if (previous?.owned && waiting(previous.flow) && previous.flow !== flow) cancelOnClose(previous.flow.flowId);
+      if (!saved && (card || flow || busy)) refreshState(true);
+    }
+    function foreground() {
+      if (!document.hidden && !paused && !busy && (flow || lookup)) read();
+    }
+    document.addEventListener('visibilitychange', foreground);
+    startButton.onclick = () => {
+      if (!busy && !startButton.hidden) return method === 'import' ? importJSON() : start(method);
+    };
+    if (startMethod) { select(startMethod); start(startMethod); }
+  };
+}

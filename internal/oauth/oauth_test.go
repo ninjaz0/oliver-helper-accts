@@ -579,3 +579,31 @@ func TestParseUsageWindowPresence(t *testing.T) {
 		})
 	}
 }
+
+func TestDevicePollRespectsRetryAfter(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	var after string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", after)
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer up.Close()
+	c := NewClient()
+	c.AuthBaseURL = up.URL
+	c.Now = func() time.Time { return now }
+	defer c.CloseIdleConnections()
+	for _, tc := range []struct {
+		header string
+		delay  time.Duration
+	}{{"7", 7 * time.Second}, {now.Add(time.Minute).Format(http.TimeFormat), time.Minute}, {"86400", 15 * time.Minute}, {"invalid", 0}} {
+		after = tc.header
+		v, err := c.PollDeviceAuthOnce(t.Context(), "id", "user", "")
+		if tc.delay == 0 {
+			if err == nil {
+				t.Fatal("invalid rate limit accepted")
+			}
+		} else if err != nil || !v.Pending || v.RetryAfter != tc.delay {
+			t.Fatalf("expected %v, got %v %v", tc.delay, v, err)
+		}
+	}
+}

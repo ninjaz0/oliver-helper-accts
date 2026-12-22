@@ -2,387 +2,296 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 
-	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
-type deviceFlow struct {
-	ID              string
-	Label           string
-	ProxyURL        string
-	DispatchMode    string
-	MaxShared       int
-	ReauthAccountID string
-	exclusive       *exclusiveTarget
-	UserCode        string
-	VerificationURL string
-	IntervalSec     int
-	ExpiresAt       time.Time
+const (
+	deviceMethod = "device"
+	linkMethod   = "pkce"
+)
 
-	Status    string // pending | completing | completed | failed | cancelled
-	AccountID string
-	Email     string
-	PlanType  string
-	Error     string
-
-	cancel context.CancelFunc
+type loginTarget struct {
+	exclusiveID, reauthID string
 }
 
-type pkceFlow struct {
-	ID              string
-	Label           string
-	ProxyURL        string
-	DispatchMode    string
-	MaxShared       int
-	ReauthAccountID string
-	State           string
-	CodeVerifier    string
-	RedirectURI     string
-	ExpiresAt       time.Time
+type loginRequest struct {
+	session, requestID string
+}
+
+// Only the request handler, or the single worker that won the claim, owns
+// these fields. They are never serialized in a progress response.
+type loginWork struct {
+	target             loginTarget
+	pool               poolOptions
+	guard              store.LoginGuard
+	actor              string
+	generation         int64
+	verifier, redirect string
+}
+
+type loginFlow struct {
+	id, method                       string
+	request                          loginRequest
+	target                           loginTarget
+	digest, replace                  string
+	expires                          time.Time
+	status, reason, message          string
+	accountID, email, plan           string
+	work                             loginWork
+	state, userCode, verificationURL string
+	cancel                           context.CancelFunc
+	timer                            *time.Timer
+}
+
+func (f *loginFlow) waiting() bool {
+	return f.status == "starting" || f.status == "pending"
+}
+
+// Called under mu. Return a detached snapshot, never the mutable flow.
+func (f *loginFlow) progress() map[string]any {
+	out := map[string]any{"flowId": f.id, "method": f.method, "status": f.status,
+		"expiresAt": f.expires.UTC().Format(time.RFC3339), "canCancel": f.waiting()}
+	if f.reason != "" {
+		out["reason"] = f.reason
+	}
+	if f.message != "" {
+		out["error"] = f.message
+	}
+	if f.accountID != "" {
+		out["accountId"] = f.accountID
+	}
+	return out
 }
 
 type flowManager struct {
-	closed            bool
-	wg                sync.WaitGroup
-	mu                sync.Mutex
-	devices           map[string]*deviceFlow
-	pkces             map[string]*pkceFlow
-	startingExclusive map[string]bool
+	mu        sync.Mutex
+	wg        sync.WaitGroup
+	closed    bool
+	now       func() time.Time
+	byID      map[string]*loginFlow
+	byRequest map[loginRequest]*loginFlow
+	imports   map[string]bool
 }
 
-func newFlowManager() *flowManager {
-	return &flowManager{
-		devices:           make(map[string]*deviceFlow),
-		pkces:             make(map[string]*pkceFlow),
-		startingExclusive: make(map[string]bool),
+func newFlowManager(now func() time.Time) *flowManager {
+	return &flowManager{now: now, byID: make(map[string]*loginFlow), byRequest: make(map[loginRequest]*loginFlow), imports: make(map[string]bool)}
+}
+
+func (f *loginFlow) clearChallenge() {
+	if f.cancel != nil {
+		f.cancel()
+		f.cancel = nil
+	}
+	if f.timer != nil {
+		f.timer.Stop()
+		f.timer = nil
+	}
+	f.work = loginWork{}
+	f.state, f.userCode, f.verificationURL = "", "", ""
+}
+
+func (m *flowManager) finishLocked(f *loginFlow, status, reason, message string) {
+	f.clearChallenge()
+	f.status, f.reason, f.message = status, reason, message
+	if !m.closed {
+		f.timer = time.AfterFunc(10*time.Minute, func() {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			delete(m.byID, f.id)
+			delete(m.byRequest, f.request)
+		})
 	}
 }
 
-func (m *flowManager) cleanupLocked(now time.Time) {
-	for id, f := range m.devices {
-		if now.After(f.ExpiresAt.Add(10 * time.Minute)) {
-			if f.cancel != nil {
-				f.cancel()
-			}
-			delete(m.devices, id)
-		}
-	}
-	for id, f := range m.pkces {
-		if now.After(f.ExpiresAt) {
-			delete(m.pkces, id)
-		}
+func (m *flowManager) expireLocked(f *loginFlow) {
+	if f != nil && f.waiting() && !m.now().Before(f.expires) {
+		m.finishLocked(f, "expired", "expired", "授权已过期，请重新发起")
 	}
 }
 
-// CancelAll cancels all pending background device-login pollers (used during server shutdown).
+// Timeouts also run with no further HTTP requests. The synchronous check in
+// every transition handles delayed timers and the exact deadline boundary.
+func (m *flowManager) scheduleLocked(f *loginFlow) {
+	if f.timer != nil {
+		f.timer.Stop()
+	}
+	f.timer = time.AfterFunc(f.expires.Sub(m.now()), func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.expireLocked(f)
+	})
+}
+
 func (m *flowManager) CancelAll() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.closed = true
-	clear(m.pkces)
-	for _, f := range m.devices {
-		if f.Status == "pending" {
-			f.Status = "cancelled"
-			if f.cancel != nil {
-				f.cancel()
-			}
+	for _, f := range m.byID {
+		if f.waiting() {
+			m.finishLocked(f, "cancelled", "shutdown", "")
+		}
+		if f.timer != nil {
+			f.timer.Stop()
 		}
 	}
 }
 
-// cancelDeviceFlow atomically cancels a device flow only if it is still pending.
-// Returns true if the flow was cancelled (or already cancelled), false if already completing/completed.
-func (m *flowManager) cancelDeviceFlow(flowID string) bool {
+func (m *flowManager) invalidate(reason string, match func(*loginFlow) bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	f, ok := m.devices[flowID]
-	if !ok {
-		return true
-	}
-	if f.Status == "pending" {
-		f.Status = "cancelled"
-		if f.cancel != nil {
-			f.cancel()
+	for _, f := range m.byID {
+		if f.waiting() && match(f) {
+			m.finishLocked(f, "cancelled", reason, "")
 		}
-		return true
 	}
-	return f.Status == "cancelled"
 }
 
-// claimDeviceFlowForCompletion atomically transitions pending -> completing so a concurrent
-// cancel cannot race with OAuth token exchange and vault persistence.
-func (m *flowManager) claimDeviceFlowForCompletion(flowID string) (label, proxy, dispatchMode string, maxShared int, reauthID string, ok bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	f, exists := m.devices[flowID]
-	if !exists || f.Status != "pending" {
-		return "", "", "", 0, "", false
+func (s *Server) endBrowserSession(hash string) error {
+	if err := s.store.DeleteSession(hash); err != nil {
+		return err
 	}
-	f.Status = "completing"
-	return f.Label, f.ProxyURL, f.DispatchMode, f.MaxShared, f.ReauthAccountID, true
+	s.flows.invalidate("session_ended", func(f *loginFlow) bool { return f.request.session == hash })
+	return nil
 }
 
-// claimPKCEFlow atomically claims and removes a non-expired PKCE flow so concurrent
-// completion requests cannot redeem the same flow twice.
-func (m *flowManager) claimPKCEFlow(flowID string, now time.Time) (*pkceFlow, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	pf, ok := m.pkces[flowID]
-	if !ok {
-		return nil, false
-	}
-	delete(m.pkces, flowID)
-	if now.After(pf.ExpiresAt) {
-		return nil, false
-	}
-	return pf, true
+func (m *flowManager) cancelTarget(target loginTarget) {
+	m.invalidate("target_changed", func(f *loginFlow) bool { return f.target == target })
 }
 
-func (s *Server) startDeviceFlow(ctx context.Context, label, proxyURL, dispatchMode string, maxShared int, reauthAccountID string, exclusive *exclusiveTarget) (*deviceFlow, error) {
-	if exclusive != nil {
-		release, err := s.reserveExclusiveStart(exclusive)
-		if err != nil {
-			return nil, err
-		}
-		defer release()
+func (m *flowManager) ownedLocked(id, session, method string) *loginFlow {
+	f := m.byID[id]
+	if f == nil || f.request.session != session || (method != "" && f.method != method) {
+		return nil
 	}
-	if reauthAccountID != "" {
-		acc, err := s.store.GetAccount(reauthAccountID)
-		if err != nil {
-			return nil, err
-		}
-		if proxyURL == "" || proxyURL == oauth.RedactProxyURL(acc.ProxyURL) {
-			proxyURL = acc.ProxyURL
-		}
-		if label == "" {
-			label = acc.Label
-		}
-	}
-	ch, err := s.oauth.StartDeviceAuth(ctx, proxyURL)
-	if err != nil {
-		return nil, err
-	}
-
-	flowCtx, cancel := context.WithDeadline(context.Background(), ch.ExpiresAt)
-	f := &deviceFlow{
-		ID:              store.NewID("flow"),
-		Label:           label,
-		ProxyURL:        proxyURL,
-		DispatchMode:    dispatchMode,
-		MaxShared:       maxShared,
-		ReauthAccountID: reauthAccountID,
-		exclusive:       exclusive,
-		UserCode:        ch.UserCode,
-		VerificationURL: ch.VerificationURL,
-		IntervalSec:     ch.IntervalSec,
-		ExpiresAt:       ch.ExpiresAt,
-		Status:          "pending",
-		cancel:          cancel,
-	}
-
-	s.flows.mu.Lock()
-	s.flows.cleanupLocked(s.store.Now())
-	if s.flows.closed {
-		s.flows.mu.Unlock()
-		cancel()
-		return nil, context.Canceled
-	}
-	if exclusive != nil {
-		// Exclude concurrent cancellation between the final check and
-		// registering the poller. An invalidated target gets no device code.
-		if err := s.validateExclusiveStart(exclusive); err != nil {
-			s.flows.mu.Unlock()
-			cancel()
-			return nil, err
-		}
-		for _, old := range s.flows.devices {
-			if old.exclusive == nil || old.exclusive.id != exclusive.id {
-				continue
-			}
-			if old.Status == "completing" || (old.Status == "pending" && old.exclusive.session != exclusive.session) {
-				s.flows.mu.Unlock()
-				cancel()
-				return nil, errExclusiveFlowInProgress
-			}
-			if old.Status == "pending" {
-				old.Status = "cancelled"
-				old.cancel()
-			}
-		}
-	}
-	s.flows.devices[f.ID] = f
-	s.flows.wg.Go(func() {
-		defer s.errors.RecoverGo("flows")
-		defer cancel()
-		s.pollDeviceFlow(flowCtx, f.ID, ch.DeviceAuthID, ch.UserCode, proxyURL, time.Duration(ch.IntervalSec)*time.Second, exclusive)
-	})
-	s.flows.mu.Unlock()
-	return f, nil
+	m.expireLocked(f)
+	return f
 }
 
-func (s *Server) pollDeviceFlow(ctx context.Context, flowID, deviceAuthID, userCode, proxyURL string, interval time.Duration, exclusive *exclusiveTarget) {
-	if interval < 2*time.Second {
-		interval = 2 * time.Second
+func (m *flowManager) cancelLocked(f *loginFlow) bool {
+	m.expireLocked(f)
+	if f.waiting() {
+		m.finishLocked(f, "cancelled", "cancelled", "")
 	}
-	misses := 0
-	for {
-		select {
-		case <-ctx.Done():
-			s.flows.mu.Lock()
-			if f, ok := s.flows.devices[flowID]; ok && f.Status == "pending" {
-				if ctx.Err() == context.DeadlineExceeded {
-					f.Status = "failed"
-					f.Error = "设备码已过期，请重新发起登录"
-				} else {
-					f.Status = "cancelled"
-				}
-			}
-			s.flows.mu.Unlock()
-			return
-		case <-time.After(interval):
-		}
+	return f.status == "cancelled"
+}
 
-		res, err := s.oauth.PollDeviceAuthOnce(ctx, deviceAuthID, userCode, proxyURL)
-		if err != nil {
-			if ctx.Err() != nil {
-				continue
-			}
-			misses++
-			if misses >= 5 {
-				if exclusive != nil {
-					s.finishDeviceFlowError(flowID, "暂时无法确认授权状态，请重新授权")
-				} else {
-					s.finishDeviceFlowError(flowID, fmt.Sprintf("轮询设备码授权失败: %v", err))
-				}
-				return
-			}
+// Match both id and original operation. Independent new pool accounts have
+// no natural key; only an explicit replacement refers to a previous one.
+func (m *flowManager) replacementLocked(f *loginFlow) *loginFlow {
+	old := m.ownedLocked(f.replace, f.request.session, "")
+	if old == nil || old.status != "pending" || old.target != f.target || old.digest != f.digest {
+		return nil
+	}
+	return old
+}
+
+// No database transaction or provider call may take this lock. Session
+// reads here finish before invalidation, which follows the database commit.
+func (s *Server) checkAvailabilityLocked(f *loginFlow) *loginReply {
+	m := s.flows
+	if m.closed {
+		return loginError(503, "shutdown", "服务正在关闭")
+	}
+	if f.target == (loginTarget{}) && f.replace == "" {
+		return nil
+	}
+	if f.target.reauthID != "" && m.imports[f.target.reauthID] {
+		return loginError(409, "flow_busy", "该账号正在导入，请稍后刷新列表")
+	}
+	var replacing *loginFlow
+	if f.replace != "" {
+		replacing = m.replacementLocked(f)
+		if replacing == nil {
+			return loginError(409, "target_changed", "原授权或参数已变更，请核对进度")
+		}
+	}
+	for _, old := range m.byID {
+		if old.target != f.target || old == replacing {
 			continue
 		}
-		misses = 0
-		if res.Pending {
+		if f.target == (loginTarget{}) && old.replace != f.replace {
 			continue
 		}
-
-		// Atomically claim pending -> completing before exchanging authorization code.
-		label, proxy, dispatchMode, maxSh, reauthID, claimed := s.flows.claimDeviceFlowForCompletion(flowID)
-		if !claimed {
-			return
+		m.expireLocked(old)
+		if !old.waiting() && old.status != "completing" {
+			continue
 		}
-
-		// Protect token exchange & vault persistence from request/poller ctx cancellation.
-		exCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		authRes, err := s.oauth.ExchangeDeviceCode(exCtx, res.AuthorizationCode, res.CodeVerifier, proxy)
-		cancel()
-		if err != nil {
-			if exclusive != nil {
-				s.finishDeviceFlowError(flowID, "未能完成授权，请核对登录后重试")
-			} else {
-				s.finishDeviceFlowError(flowID, fmt.Sprintf("换取 OAuth 令牌失败: %v", err))
+		if old.request.session == f.request.session {
+			reply := loginError(409, "flow_busy", "此账号已有授权流程，请先核对进度")
+			reply.body["flow"] = old.progress()
+			return reply
+		}
+		if old.waiting() {
+			role, _, _, err := s.store.LookupSession(old.request.session)
+			if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrForbidden) || (err == nil && role != "platform") {
+				m.finishLocked(old, "cancelled", "session_ended", "")
+				continue
 			}
-			return
+			if err != nil {
+				return loginStoreError(err)
+			}
+			minutes := max(1, (old.expires.Sub(m.now())+time.Minute-1)/time.Minute)
+			return loginError(409, "flow_busy", fmt.Sprintf("另一会话正在授权，请联系发起人取消，或约 %d 分钟后重试", minutes))
 		}
-
-		if exclusive != nil {
-			s.finishExclusiveFlow(flowID, exclusive, authRes)
-			return
-		}
-
-		accID, prevRT, wipedDevices, err := s.coord.UpsertReauthAccount(store.AccountUpsertInput{
-			ReauthAccountID:  reauthID,
-			Label:            label,
-			Email:            authRes.UserInfo.Email,
-			ChatGPTAccountID: authRes.UserInfo.ChatGPTAccountID,
-			ChatGPTUserID:    authRes.UserInfo.ChatGPTUserID,
-			OrgID:            authRes.UserInfo.OrgID,
-			PlanType:         authRes.UserInfo.PlanType,
-			DispatchMode:     dispatchMode,
-			SetDispatchMode:  dispatchMode != "",
-			ProxyURL:         proxy,
-			MaxShared:        maxSh,
-			SetMaxShared:     maxSh > 0,
-			ATExpiresAt:      authRes.ATExpiresAt,
-			Bundle:           authRes.Bundle,
-			SourceKind:       "login",
-			Detail:           "通过设备码完成 OAuth 授权",
-			Actor:            "platform",
-		})
-		if err != nil {
-			s.finishDeviceFlowError(flowID, fmt.Sprintf("写入保险库失败: %v", err))
-			return
-		}
-
-		s.postReloginCleanup(accID, prevRT, proxy, wipedDevices)
-		s.finishDeviceFlow(flowID, accID, authRes.UserInfo.Email, authRes.UserInfo.PlanType)
-		return
+		return loginError(409, "flow_busy", "正在处理授权，请稍后刷新列表")
 	}
+	return nil
 }
 
-func (s *Server) finishDeviceFlow(flowID, id, email, plan string) {
-	s.flows.mu.Lock()
-	defer s.flows.mu.Unlock()
-	if cur := s.flows.devices[flowID]; cur != nil && cur.Status == "completing" {
-		cur.Status = "completed"
-		cur.AccountID = id
-		cur.Email = email
-		cur.PlanType = plan
-		if cur.cancel != nil {
-			cur.cancel()
+func (s *Server) reserveLogin(ctx context.Context, f *loginFlow) (context.Context, *loginReply) {
+	m := s.flows
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if old := m.byRequest[f.request]; old != nil {
+		if old.target != f.target || old.method != f.method || old.digest != f.digest || old.replace != f.replace {
+			return nil, loginError(409, "request_conflict", "启动编号已用于其他授权")
 		}
+		m.expireLocked(old)
+		return nil, &loginReply{code: 200, body: old.progress()}
 	}
+	if reply := s.checkAvailabilityLocked(f); reply != nil {
+		return nil, reply
+	}
+	ctx, f.cancel = context.WithCancel(ctx)
+	m.byID[f.id], m.byRequest[f.request] = f, f
+	m.scheduleLocked(f)
+	return ctx, nil
 }
 
-func (s *Server) finishDeviceFlowError(flowID, msg string) {
-	s.flows.mu.Lock()
-	defer s.flows.mu.Unlock()
-	if f, ok := s.flows.devices[flowID]; ok && (f.Status == "pending" || f.Status == "completing") {
-		f.Status = "failed"
-		f.Error = oauth.SanitizeText(msg)
-		if f.cancel != nil {
-			f.cancel()
-		}
+// Synchronous JSON re-login shares the target lock, including the time
+// spent rotating a supplied refresh token. Batch additions stay independent.
+func (s *Server) reserveImport(session, id string) (func(), *loginReply) {
+	m := s.flows
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f := &loginFlow{request: loginRequest{session: session}, target: loginTarget{reauthID: id}}
+	if reply := s.checkAvailabilityLocked(f); reply != nil {
+		return nil, reply
 	}
+	m.imports[id] = true
+	return func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		delete(m.imports, id)
+	}, nil
 }
 
-func (s *Server) startPKCEFlow(label, proxyURL, dispatchMode string, maxShared int, reauthAccountID string) (*pkceFlow, *oauth.PKCEChallenge, error) {
-	if reauthAccountID != "" {
-		acc, err := s.store.GetAccount(reauthAccountID)
-		if err != nil {
-			return nil, nil, err
-		}
-		if proxyURL == "" || proxyURL == oauth.RedactProxyURL(acc.ProxyURL) {
-			proxyURL = acc.ProxyURL
-		}
-		if label == "" {
-			label = acc.Label
-		}
+func (m *flowManager) claimLocked(f *loginFlow, state string) (loginWork, bool) {
+	m.expireLocked(f)
+	if m.closed || f.status != "pending" {
+		return loginWork{}, false
 	}
-	ch, err := s.oauth.StartPKCE()
-	if err != nil {
-		return nil, nil, err
+	if f.method == linkMethod && (state == "" || subtle.ConstantTimeCompare([]byte(state), []byte(f.state)) != 1) {
+		return loginWork{}, false
 	}
-	pf := &pkceFlow{
-		ID:              store.NewID("pkce"),
-		Label:           label,
-		ProxyURL:        proxyURL,
-		DispatchMode:    dispatchMode,
-		MaxShared:       maxShared,
-		ReauthAccountID: reauthAccountID,
-		State:           ch.State,
-		CodeVerifier:    ch.CodeVerifier,
-		RedirectURI:     ch.RedirectURI,
-		ExpiresAt:       ch.ExpiresAt,
-	}
-	s.flows.mu.Lock()
-	s.flows.cleanupLocked(s.store.Now())
-	if s.flows.closed {
-		s.flows.mu.Unlock()
-		return nil, nil, context.Canceled
-	}
-	s.flows.pkces[pf.ID] = pf
-	s.flows.mu.Unlock()
-	return pf, ch, nil
+	work := f.work
+	f.status = "completing"
+	f.clearChallenge()
+	return work, true
 }

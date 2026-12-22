@@ -187,6 +187,11 @@ func (c *Coordinator) UpsertReauthAccount(in store.AccountUpsertInput) (string, 
 	if in.ReauthAccountID != "" {
 		defer c.lockAccount(in.ReauthAccountID)()
 	}
+	if in.Login != nil {
+		if err := c.store.CheckLogin(*in.Login, in.ReauthAccountID); err != nil {
+			return "", "", nil, err
+		}
+	}
 	if in.ForceRefresh && in.Bundle.HasRefreshToken() {
 		if err := c.store.CheckAccountImport(in); err != nil {
 			return "", "", nil, err

@@ -14,9 +14,9 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
-// Commit only results returned directly by the provider's device exchange or
+// Commit only results returned directly by the provider's code exchange or
 // refresh. Never accept user-supplied token bundles in the exclusive flow.
-func (c *Coordinator) saveExclusiveAuth(a store.ExclusiveCard, res *oauth.AuthResult, refresh bool, actor string) error {
+func (c *Coordinator) saveExclusiveAuth(a store.ExclusiveCard, res *oauth.AuthResult, refresh bool, actor string, guard *store.LoginGuard) error {
 	ui := res.UserInfo
 	b := res.Bundle
 	source := "login"
@@ -40,26 +40,29 @@ func (c *Coordinator) saveExclusiveAuth(a store.ExclusiveCard, res *oauth.AuthRe
 	}
 	return c.store.SaveExclusiveLogin(a.ID, a.Generation, store.AccountUpsertInput{
 		Email: ui.Email, ChatGPTAccountID: ui.ChatGPTAccountID, ChatGPTUserID: ui.ChatGPTUserID, PlanType: ui.PlanType,
-		ATExpiresAt: res.ATExpiresAt, Bundle: b, Actor: actor, SourceKind: source,
+		ATExpiresAt: res.ATExpiresAt, Bundle: b, Actor: actor, SourceKind: source, Login: guard,
 	})
 }
 
-// CompleteExclusive performs a fresh quota check even if the admin closes the
-// page after approving the device. A quota outage must not lose a valid login.
-func (c *Coordinator) CompleteExclusive(ctx context.Context, id string, generation int64, res *oauth.AuthResult, actor string) error {
+// CompleteExclusive reports the commit independently from the quota
+// probe. Once credentials have rotated, retry only the probe.
+func (c *Coordinator) CompleteExclusive(ctx context.Context, id string, generation int64, res *oauth.AuthResult, actor string, guard store.LoginGuard) (saved bool, err error) {
 	defer c.lockAccount(id)()
 	a, err := c.store.Exclusive(id)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if a.Generation != generation || (a.Status != "pending" && a.Status != "needs_relogin") {
-		return fmt.Errorf("%w: 该账号已授权、已到期或授权已变更", store.ErrConflict)
+		return false, fmt.Errorf("%w: 该账号已授权、已到期或授权已变更", store.ErrConflict)
 	}
-	if err = c.saveExclusiveAuth(a, res, false, actor); err != nil {
-		return err
+	if a.AccountID == "" && store.ExclusivePlan(res.UserInfo.PlanType) == "" {
+		return false, fmt.Errorf("%w: 首次授权须确认 Plus 或 Pro 套餐，请核对工作区后重试", store.ErrInvalid)
+	}
+	if err = c.saveExclusiveAuth(a, res, false, actor, &guard); err != nil {
+		return false, err
 	}
 	c.clearFailure(id)
-	return c.checkExclusiveLocked(ctx, id, false)
+	return true, c.checkExclusiveLocked(ctx, id, false)
 }
 
 func (c *Coordinator) CheckExclusive(ctx context.Context, id string) (store.ExclusiveCard, error) {
@@ -139,7 +142,7 @@ func (c *Coordinator) checkExclusiveLocked(ctx context.Context, id string, mayRe
 				return fail("暂时无法续签，稍后重试", false)
 			}
 			res.Bundle.IDToken = cmp.Or(res.Bundle.IDToken, b.IDToken)
-			if err = c.saveExclusiveAuth(a, res, true, "scheduler"); err != nil {
+			if err = c.saveExclusiveAuth(a, res, true, "scheduler", nil); err != nil {
 				if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrInvalid) {
 					return fail("续签身份无法确认，请重新授权", true)
 				}

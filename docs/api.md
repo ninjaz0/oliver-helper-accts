@@ -269,9 +269,28 @@
 
 ## 3. 账号接入与管理接口（仅平台管理员 `role == "platform"`）
 
-独享账号使用单独的 [录入、授权、查额和分配接口](exclusive/admin.md#接口约定)。`GET /api/state` 可额外返回 `exclusiveAccounts` 和 `tenants[].hasExclusiveHistory`。快照的 `serverTime` 保留到毫秒，客户端应按 RFC3339 解析可选的小数秒。这些账号不计入旧 `accounts`、号池或旧授权。设备码查询和取消沿用 3.1 的路径，独享流程仅允许发起登录的管理员会话操作。
+独享账号使用单独的 [录入、授权、查额和分配接口](exclusive/admin.md#接口约定)。`GET /api/state` 可额外返回 `exclusiveAccounts` 和 `tenants[].hasExclusiveHistory`。快照的 `serverTime` 保留到毫秒，客户端应按 RFC3339 解析可选的小数秒。这些账号不计入旧 `accounts`、号池或旧授权。管理员快照含 `accountLoginFlows: true`，供控制台确认新接口可用。新旧授权入口均绑定发起管理员的当前浏览器会话。
 
-### 3.1 方式一：设备码登录（推荐，服务器免浏览器）
+### 账号授权进度
+
+控制台的五个入口默认选中授权链接，点击主按钮才发起。设备码和独享链接最长等待 15 分钟，号池链接 30 分钟。独享以卡片截止时间和授权截止时间中更早者为准。仅设备码由服务器轮询上游。
+
+| 接口 | 行为 |
+|---|---|
+| `POST /api/admin/exclusive/{id}/authorize` | 原设备码入口，沿用空体、`null`、`{}` 或传启动参数。 |
+| `POST /api/admin/exclusive/{id}/pkce/start` | HTTPS，提交 `{}` 或启动参数。只认路径中的独享记录，响应字段与号池链接启动相同。 |
+| `POST /api/admin/exclusive/{id}/pkce/complete` | HTTPS，字段同号池完成接口。202 表示已受理。请按原编号查进度，收到 `completed` 后再看原卡的额度核验结果。 |
+| `POST /api/accounts/login/flows/lookup` | 传 `{"requestId":"…"}`，用于启动响应丢失后定位进度。 |
+| `GET /api/accounts/login/flows/{flowId}` | 返回 `flowId`、`method`（`pkce` 或 `device`）、`status`、`canCancel`、`expiresAt` 及可选 `accountId`、`reason`、`error`。不返回授权材料。 |
+| `POST /api/accounts/login/flows/{flowId}/cancel` | 提交 `{}`。200 和 `status=cancelled` 才确认已取消。处理中或终态不可取消时返回 409 和当前阶段。 |
+
+- 启动参数均可省略。`requestId` 在当前会话中标识一次明确发起，限定 1–96 位英文字母、数字、下划线或短横线。相同编号和参数只返回已有进度，改变参数返回 409。`replaceFlowId` 必须指向当前会话、同目标、同配置下的等待项。新挑战准备成功后才替换旧项。
+- 每张独享卡或每个号池重登账号只接受一个活动授权。冲突返回 409 和 `flow_busy`，仅原会话可收到 `flow` 进度。不同号池新增任务互不占用。未登录返回 401，非管理员返回 403，跨会话读写流程或找不到流程均返回 404。
+- `starting`、`pending` 允许取消。`completing` 表示已经受理，禁止再次兑换。`completed` 表示已保存。`cancelled`、`expired`、`failed` 表示已结束，`reason=check_result` 时需核对账号列表。终态自结束起保留 10 分钟。登记和互斥均在单进程内，服务重启后先核对列表。
+- 回填仅接受 16 KiB 内的一个 JSON 对象。回调必须为 HTTP 本机 `localhost:1455` 或 `127.0.0.1:1455` 的 `/auth/callback`，含唯一非空 `code` 和 `state`。格式错误或本次 `state` 不匹配返回 400，不消耗原流程。提交结果未知时只查进度，不自动重交。
+- 保存事务复核原会话、权限和目标版本。登出或失权先提交时不再写入本次授权。已保存的账号不受登出影响。请勿记录链接、回调、设备码或凭据。
+
+### 3.1 设备码登录
 
 - **`POST /api/accounts/login/device/start`**
   - 请求：`{"label": "主号-02", "proxyUrl": "", "dispatchMode": "share", "reauthAccountId": ""}`（`reauthAccountId` 非空时用于对 `needs_relogin` / `lease_lost` 账号重新登录）
@@ -285,7 +304,7 @@
       "expiresAt": "2026-12-19T15:25:00Z"
     }
     ```
-- **`GET /api/accounts/login/device/{flowId}`**（前端每 3 秒轮询直到非 `pending`）
+- **`GET /api/accounts/login/device/{flowId}`**（旧设备客户端兼容接口，等待时仅原会话可读取设备码）
   - 响应 `200`：
     ```json
     {
@@ -301,26 +320,30 @@
     ```
     - `status` 枚举：`pending` | `completed` | `failed` | `cancelled`
 - **`POST /api/accounts/login/device/{flowId}/cancel`**
-  - 请求：`{}` -> 响应 `200`：`{"ok": true}`
+  - 提交 `{}`，取消成功返回 `200` 和 `ok=true`。不能取消时按上述进度语义返回 409。
 
-### 3.2 方式二：1455 回调 URL 粘贴（PKCE S256）
+### 3.2 授权链接（默认，PKCE S256）
 
 - **`POST /api/accounts/login/pkce/start`**
   - 请求：`{"label": "主号-03", "proxyUrl": "", "dispatchMode": "share", "reauthAccountId": ""}`
   - 响应 `200`：
     ```json
     {
-      "flowId": "pkce_xxx",
+      "flowId": "flow_xxx",
       "authorizeUrl": "https://auth.openai.com/oauth/authorize?...",
       "redirectUri": "http://localhost:1455/auth/callback",
       "expiresAt": "2026-12-19T15:40:00Z"
     }
     ```
 - **`POST /api/accounts/login/pkce/complete`**
-  - 请求：`{"flowId": "pkce_xxx", "callbackUrl": "http://localhost:1455/auth/callback?code=...&state=..."}`
+  - 请求：`{"flowId": "flow_xxx", "callbackUrl": "http://localhost:1455/auth/callback?code=...&state=..."}`
   - 响应 `200`：`{"ok": true, "accountId": "acc_xxx", "email": "...", "planType": "plus"}`
 
-### 3.3 方式三：导入 `auth.json` / sub2api 凭据 JSON
+号池链接沿用同步完成，200 才表示已保存。已消费的流程返回 409，提交响应丢失时可走通用进度查询。
+
+### 3.3 导入 `auth.json` / sub2api 凭据 JSON
+
+只支持号池。指定 `reauthAccountId` 时限单条，并与两种交互授权共用重登互斥。批量新增逐条处理。部分成功时返回 200、`ok=false`、`imported` 和 `failed`，以 `index` 标明原条目序号。已提交项不会因后续会话失效回滚。
 
 - **`POST /api/accounts/import`**
   - 请求：
