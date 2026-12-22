@@ -453,6 +453,37 @@ func TestEgressWithOneFamily(t *testing.T) {
 	})
 }
 
+// Without IPv6, on this computer or at the server, nothing is ever accepted
+// for it. That must not make the sessions for IPv4 start over more slowly.
+func TestEgressStartsOverAtOnceWithOneFamily(t *testing.T) {
+	for _, where := range []string{"computer", "server"} {
+		t.Run(where, func(t *testing.T) {
+			runEgressSim(t, func(s *egressSim) {
+				s.token, s.onlyV4 = "anna", where == "server"
+				s.dialing = func(_ context.Context, host string) (net.Conn, error) {
+					if host == "v6."+simHost {
+						return nil, errors.New("network is unreachable")
+					}
+					return nil, nil
+				}
+				s.sampled = func(w http.ResponseWriter, _ *http.Request, _ string, round int64) bool {
+					if round%3 != 0 {
+						return false
+					}
+					refuse(w, http.StatusConflict, egress.CodeResync)
+					return true
+				}
+				s.start()
+				// Rounds 1, 2 and 3 of every session, the third becomes the first
+				// of the next one.
+				if got := matching(s.after(3599), " v4 1"); len(got) != 360 {
+					t.Fatal(len(got), "sessions in an hour, want 360")
+				}
+			})
+		})
+	}
+}
+
 // Acceptance 17: one round after waking up, none for the time asleep. The
 // clock was changed meanwhile, too.
 func TestEgressAfterSleep(t *testing.T) {
@@ -1058,6 +1089,37 @@ func TestEgressGoesThroughTheProxy(t *testing.T) {
 	}
 	if len(v6.peers) != 2 {
 		t.Fatal(v6.peers)
+	}
+}
+
+// Acceptance 16: a proxy that takes the connection and then says nothing costs
+// no more than the time of the round, and the connection to it is closed.
+func TestEgressGivesUpOnASilentProxy(t *testing.T) {
+	for _, scheme := range []string{"http", "socks5"} {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		closed := make(chan error, 1)
+		go func() {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+			_, err = io.Copy(io.Discard, c)
+			closed <- err
+		}()
+		start := time.Now()
+		got, _ := realEgress(t, &url.URL{Scheme: scheme, Host: ln.Addr().String()}, nil, egress.Entry{Family: 4, Origin: "https://v4." + simHost})
+		if took := time.Since(start); got.status != 0 || got.trouble() != "超时" || took > egress.Budget+time.Second {
+			t.Fatal(scheme, got, got.trouble(), took)
+		}
+		if err := <-closed; err != nil {
+			t.Fatal(scheme, "connection left open:", err)
+		}
 	}
 }
 
