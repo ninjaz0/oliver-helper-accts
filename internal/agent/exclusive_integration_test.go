@@ -25,9 +25,11 @@ import (
 )
 
 type exclusiveGateway struct {
+	server         *httptest.Server
 	db             *store.Store
 	sched          *scheduler.Coordinator
 	core           *agent.Core
+	app            *simulatedApp
 	offset         *atomic.Int64
 	tenant         string
 	path, personal string
@@ -192,7 +194,9 @@ func newExclusiveGateway(t *testing.T, cards ...string) (*exclusiveGateway, []st
 		}
 		handler.ServeHTTP(w, r)
 	}))
+	g.server = ts
 	g.hub = h
+	t.Cleanup(srv.Wait)
 	t.Cleanup(ts.Close)
 	t.Cleanup(srv.Shutdown)
 	g.tenant, err = db.CreateTenant(store.TenantInput{Name: "demo", Username: "demo", Password: "password-managed-1", MaxDevices: 2, UserKind: "exclusive"}, "platform")
@@ -221,9 +225,9 @@ func newExclusiveGateway(t *testing.T, cards ...string) (*exclusiveGateway, []st
 	check(os.WriteFile(g.path, []byte(g.personal), 0600))
 	g.core, err = agent.NewCore(dir, "", []string{home})
 	check(err)
-	app := &simulatedApp{}
-	g.core.DesktopRunning = app.running.Load
-	g.core.Desktop = agent.NewDesktopManager(app)
+	g.app = &simulatedApp{}
+	g.core.DesktopRunning = g.app.running.Load
+	g.core.Desktop = agent.NewDesktopManager(g.app)
 	g.core.HostMode = "background"
 	go func() { _ = g.core.Run(t.Context()) }()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
@@ -253,6 +257,202 @@ func TestExclusiveLifecycleGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.wait(t, "", "personal")
+}
+
+// Nobody has to quit ChatGPT to sign in, change the account or sign out, not
+// even where it cannot ask about running tasks, as on Windows.
+func TestExclusiveClicksRestartDesktop(t *testing.T) {
+	g, ids := newExclusiveGateway(t, "first", "second")
+	g.app.running.Store(true)
+	g.app.cannotAsk.Store(true)
+	restarted := func(times int32) {
+		t.Helper()
+		for until := time.Now().Add(5 * time.Second); g.app.opens.Load() != times || !g.app.running.Load(); time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(until) {
+				t.Fatalf("quit %d and opened %d times, want %d: %+v", g.app.quits.Load(), g.app.opens.Load(), times, g.core.Snapshot().Lifecycle)
+			}
+		}
+		if g.app.quits.Load() != times {
+			t.Fatalf("quit %d times for %d changes", g.app.quits.Load(), times)
+		}
+	}
+	g.signIn(t, ids[0])
+	g.wait(t, ids[0], "first")
+	restarted(1)
+	g.call(t, "set_exclusive_current", `{"id":"`+ids[1]+`"}`)
+	g.wait(t, ids[1], "second")
+	restarted(2)
+	g.call(t, "restore_personal", "")
+	g.wait(t, "", "personal")
+	restarted(3)
+}
+
+// The login on this computer need not be a ChatGPT account. Codex also keeps an
+// API key in auth.json. The click has to install the card, and signing out has
+// to bring back the same bytes.
+func TestExclusiveTakesOverOtherLogins(t *testing.T) {
+	jwt := makeFullJWT("x@example.test", "inner", "user", time.Now().Add(time.Hour).Unix())
+	for name, auth := range map[string]string{
+		"api key":            `{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}`,
+		"no tokens":          `{"OPENAI_API_KEY":null,"tokens":null,"last_refresh":null}`,
+		"empty object":       `{}`,
+		"ambiguous identity": `{"tokens":{"id_token":"` + jwt + `","access_token":"` + jwt + `","refresh_token":"rt","account_id":"outer"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			g, ids := newExclusiveGateway(t, "first")
+			g.app.running.Store(true)
+			g.personal = auth
+			if err := os.WriteFile(g.path, []byte(auth), 0600); err != nil {
+				t.Fatal(err)
+			}
+			g.signIn(t, ids[0])
+			g.wait(t, ids[0], "first")
+			g.call(t, "restore_personal", "")
+			if data, err := os.ReadFile(g.path); err != nil || string(data) != auth {
+				t.Fatalf("login not put back: %s %v", data, err)
+			}
+			if s := g.core.Snapshot(); len(s.Lifecycle.Conflicts) != 0 || s.View.InstalledEmail != "" {
+				t.Fatalf("not signed out: %+v", s.Lifecycle)
+			}
+			g.call(t, "set_hosting_intent", `{"intent":"auto"}`)
+			g.call(t, "set_exclusive_current", `{"id":"`+ids[0]+`"}`)
+			g.wait(t, ids[0], "first")
+		})
+	}
+}
+
+// Adding a directory restarts hosting. That goes on by itself, also if hosting
+// was only started for this session, and covers the new directory.
+func TestAddedDirectoryKeepsHosting(t *testing.T) {
+	for _, intent := range []string{"auto", "session"} {
+		t.Run(intent, func(t *testing.T) {
+			g, ids := newExclusiveGateway(t, "first")
+			g.app.running.Store(true)
+			g.signIn(t, ids[0])
+			g.wait(t, ids[0], "first")
+			if intent == "session" {
+				// As on Windows, and on a Mac without the background service.
+				g.core.ShutdownLocal(g.ctx)
+				core, err := agent.NewCore(g.dir, "", []string{filepath.Dir(g.path)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				core.DesktopRunning, core.Desktop, core.HostMode = g.app.running.Load, agent.NewDesktopManager(g.app), "session"
+				agent.AttachSessionParent(core)
+				go func() { _ = core.Run(t.Context()) }()
+				t.Cleanup(func() { core.ShutdownLocal(context.Background()) })
+				if err := core.WaitReady(g.ctx); err != nil {
+					t.Fatal(err)
+				}
+				g.core = core
+			}
+			g.call(t, "set_hosting_intent", `{"intent":"`+intent+`"}`)
+			g.call(t, "set_exclusive_current", `{"id":"`+ids[0]+`"}`)
+			g.wait(t, ids[0], "first")
+
+			const key = `{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}`
+			added := filepath.Join(t.TempDir(), "auth.json")
+			if err := os.WriteFile(added, []byte(key), 0600); err != nil {
+				t.Fatal(err)
+			}
+			homes, _ := json.Marshal(map[string][]string{"homes": {filepath.Dir(g.path), filepath.Dir(added)}})
+			g.call(t, "update_codex_homes", string(homes))
+			g.wait(t, ids[0], "first")
+			for until := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				if data, _ := os.ReadFile(added); strings.Contains(string(data), "at-first") {
+					break
+				}
+				if time.Now().After(until) {
+					t.Fatal("the new directory is not hosted")
+				}
+			}
+			g.call(t, "restore_personal", "")
+			for path, want := range map[string]string{g.path: g.personal, added: key} {
+				if data, err := os.ReadFile(path); err != nil || string(data) != want {
+					t.Fatalf("%s not put back: %s %v", path, data, err)
+				}
+			}
+			// Without hosting it only changes the list.
+			homes, _ = json.Marshal(map[string][]string{"homes": {filepath.Dir(g.path)}})
+			g.call(t, "update_codex_homes", string(homes))
+			if s := g.core.Snapshot(); s.ConnectionState != "disconnected" {
+				t.Fatal("started hosting by itself:", s.ConnectionState)
+			}
+		})
+	}
+}
+
+// Such a login cannot be kept in the list of personal accounts. Switching to
+// one of those is refused before it costs the user the running account.
+func TestSwitchKeepsHostingOverALoginThatCannotBeSaved(t *testing.T) {
+	g, ids := newExclusiveGateway(t, "first")
+	g.app.running.Store(true)
+	// Sign in once with an ordinary login, which is then listed.
+	g.signIn(t, ids[0])
+	g.wait(t, ids[0], "first")
+	g.call(t, "restore_personal", "")
+	slots := g.core.Snapshot().PersonalAccounts
+	if len(slots) != 1 {
+		t.Fatalf("personal accounts: %+v", slots)
+	}
+	const key = `{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}`
+	g.personal = key
+	if err := os.WriteFile(g.path, []byte(key), 0600); err != nil {
+		t.Fatal(err)
+	}
+	g.call(t, "set_hosting_intent", `{"intent":"auto"}`)
+	g.call(t, "set_exclusive_current", `{"id":"`+ids[0]+`"}`)
+	g.wait(t, ids[0], "first")
+	hosted, err := os.ReadFile(g.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quits := g.app.quits.Load()
+	raw, _ := json.Marshal(map[string]string{"source": "personal", "id": slots[0].ID})
+	if _, err := g.core.Call(t.Context(), "switch_account", raw); err == nil || !strings.Contains(err.Error(), "非 ChatGPT 登录格式") {
+		t.Fatal(err)
+	}
+	if now, _ := os.ReadFile(g.path); string(now) != string(hosted) || g.app.quits.Load() != quits || g.core.Snapshot().ConnectionState != "online" {
+		t.Fatal("a refused switch stopped hosting")
+	}
+	g.call(t, "restore_personal", "")
+	if data, err := os.ReadFile(g.path); err != nil || string(data) != key {
+		t.Fatalf("login not put back: %s %v", data, err)
+	}
+}
+
+// A login from the server without its marker, or a file nobody can read, is
+// still never replaced, nor is ChatGPT asked to quit for it. The reason has to
+// reach the log, which is all that a report has.
+func TestExclusiveRefusesUnownedLogin(t *testing.T) {
+	for name, auth := range map[string]string{
+		"managed":  `{"tokens":{"access_token":"at","refresh_token":"` + vault.PlaceholderRefreshToken + `"}}`,
+		"unusable": `{"tokens":`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			g, ids := newExclusiveGateway(t, "first")
+			g.app.running.Store(true)
+			release := g.holdStreams(t)
+			g.signIn(t, ids[0])
+			g.waitHeld(t)
+			// Written after the click, so only the check on the stream sees it.
+			if err := os.WriteFile(g.path, []byte(auth), 0600); err != nil {
+				t.Fatal(err)
+			}
+			release()
+			for until := time.Now().Add(5 * time.Second); len(g.core.Snapshot().Lifecycle.Conflicts) == 0 || g.core.Snapshot().ConnectionState != "disconnected"; time.Sleep(10 * time.Millisecond) {
+				if time.Now().After(until) {
+					t.Fatalf("not refused: %+v", g.core.Snapshot().Lifecycle)
+				}
+			}
+			if data, _ := os.ReadFile(g.path); string(data) != auth || g.app.quits.Load() != 0 {
+				t.Fatalf("quit %d times, disk=%s", g.app.quits.Load(), data)
+			}
+			if data, _ := os.ReadFile(filepath.Join(g.dir, "logs", "agent.log")); !strings.Contains(string(data), "WARN connection disconnected ") {
+				t.Fatalf("reason not logged: %s", data)
+			}
+		})
+	}
 }
 
 // A user who switches this computer to a personal login keeps it, even
@@ -469,5 +669,32 @@ func TestExclusiveSecretStaysInMemory(t *testing.T) {
 	})
 	if err != nil || strings.Contains(files, "fake-password") || strings.Contains(files, "JBSWY3DPEHPK3PXP") {
 		t.Fatal("private field kept on this computer", err)
+	}
+}
+
+func TestExclusiveDeletionRestoresPersonalLogin(t *testing.T) {
+	g, ids := newExclusiveGateway(t, "closing", "idle")
+	id := ids[0]
+	g.signIn(t, id)
+	g.wait(t, id, "closing")
+	g.waitAck(t, id)
+	p, err := g.db.PreviewAccountDeletion(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := cleanupAdmin(t, g.server)
+	post("/api/accounts/"+id+"/deletion", `{"impactVersion":"`+p.ImpactVersion+`","revokeUpstream":false}`)
+	g.wait(t, "", "personal")
+	raw, err := os.ReadFile(g.path)
+	if err != nil || string(raw) != g.personal {
+		t.Fatal("personal backup was changed", err)
+	}
+	s := g.core.Snapshot()
+	d, err := g.db.DispatchState(s.Config.DeviceID)
+	if err != nil || d.Enabled {
+		t.Fatal("previously active card is still enabled", err)
+	}
+	if _, err := g.db.Exclusive(ids[1]); err != nil {
+		t.Fatal("unrelated card deleted", err)
 	}
 }

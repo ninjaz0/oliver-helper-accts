@@ -1,5 +1,6 @@
 import { api } from '../api.js';
-import { copyText, esc, fmtDateTime, fmtRemaining, safeOAuthURL, setBusy } from '../format.js';
+import { bindMethods, methodPicker } from './account-login.js';
+import { esc, fmtDateTime, fmtRemaining, setBusy } from '../format.js';
 import { exclusivePlan, exclusiveQuota, exclusiveDevices } from '../exclusive.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -46,10 +47,10 @@ function accountRow(a, users, devices, checking, now) {
     actions = action('check', '核验额度');
     if (!a.tenantId && ['ready', 'recheck'].includes(a.status)) actions += action('assign', a.canAssign ? '分配' : '复核并分配', 'btn--primary');
   }
-  if (a.status === 'pending' || a.canDiscard) actions += action('discard', '删除录入', 'btn--ghost-danger');
+  actions += `<button type="button" class="btn btn--sm btn--ghost-danger" data-acc-del="${esc(a.id)}">删除</button>`;
   const user = users.get(a.tenantId);
   const using = exclusiveDevices(a, devices).length;
-  return `<tr>
+  return `<tr data-account-row="${esc(a.id)}">
     <td><div class="cell-main cell-note">${esc(a.email)}</div><div class="cell-sub">${esc(exclusivePlan(a))}</div></td>
     <td><span class="badge badge--${tone}">${label}</span>
       ${using ? `<span class="badge badge--success">${using} 台电脑使用</span>` : ''}
@@ -78,7 +79,7 @@ const cancel = '<button type="button" class="btn" id="exclusive-cancel">取消</
 const errorBox = '<div class="form-error" role="alert" id="exclusive-error" hidden></div>';
 
 export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModal, toast, refreshState,
-  openConfirmDialog, pollDeviceFlow, cancelDeviceFlow, setModalLocked }) {
+  openLogin, setModalLocked }) {
   const checks = new Map();
   function render(snap) {
     const slot = $('#exclusive-slot', workspace);
@@ -97,8 +98,12 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       toast('请通过 HTTPS 打开管理后台，再录入账号。', 'error');
       return;
     }
+    if (!snapshot()?.accountLoginFlows) {
+      toast('服务端尚未支持新版授权，请升级并刷新页面。', 'error');
+      return;
+    }
     openModal('添加独享账号', `<form class="form-stack" id="exclusive-form" autocomplete="off">
-      <div class="segmented">
+      <div class="segmented" role="group" aria-label="资料录入方式">
         <button type="button" class="segmented__item is-active" aria-pressed="true" data-entry="line">单行粘贴</button>
         <button type="button" class="segmented__item" aria-pressed="false" data-entry="fields">分栏填写</button>
       </div>
@@ -106,13 +111,19 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       <div class="field"><label class="field__label" for="exclusive-days">有效天数</label>
         <input type="number" class="input" id="exclusive-days" min="1" step="1" inputmode="numeric" required value="30">
         <div class="field__hint" id="exclusive-estimate"></div></div>
+      ${methodPicker()}
       <div class="banner banner--info"><div class="banner__body">保存后按每 24 小时一天计时。授权页需要你本人确认，取消授权不会暂停计时。</div></div>
-      ${errorBox}</form>`, `${cancel}<button type="submit" form="exclusive-form" class="btn btn--primary" id="exclusive-submit">添加并授权</button>`);
+      ${errorBox}</form>`, `${cancel}<button type="submit" form="exclusive-form" class="btn btn--primary" id="exclusive-submit">保存并生成授权链接</button>`);
     const form = $('#exclusive-form');
     const fields = $('#exclusive-fields', form);
     const days = $('#exclusive-days', form);
     const err = $('#exclusive-error', form);
     const submit = $('#exclusive-submit');
+    let method;
+    bindMethods(form, (next, action) => {
+      method = next;
+      submit.textContent = '保存并' + action;
+    });
     $('#exclusive-cancel').onclick = closeModal;
     const input = (name, label, type = 'password', placeholder = '') => `<div class="field">
       <label class="field__label" for="exclusive-${name}">${label}</label>
@@ -197,15 +208,25 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       $('#exclusive-cancel').disabled = true;
       const enabled = form.querySelectorAll('input:enabled,button:enabled');
       enabled.forEach((el) => { el.disabled = true; });
-      const popup = prepareWindow();
       try {
         const { id } = await api.addExclusive({ ...data, validDays });
+        if (!id) throw new Error('未收到独享账号编号');
         fields.replaceChildren();
-        if (!form.isConnected) { popup?.close(); return; }
-        authorize(id, targetEmail, popup);
+        if (!form.isConnected) return;
+        setModalLocked(false);
+        openLogin({ card: { id, email: targetEmail, status: 'pending' }, startMethod: method });
       } catch (error) {
-        popup?.close();
         if (form.isConnected) {
+          if (!error.status || error.status >= 500 || error.status < 400) {
+            fields.replaceChildren();
+            showError(err, '保存结果未确认。请先返回列表核对，若已有记录请点「继续授权」。');
+            $('#exclusive-cancel').disabled = false;
+            $('#exclusive-cancel').textContent = '返回列表';
+            $('#exclusive-cancel').onclick = closeModal;
+            setModalLocked(false);
+            refreshState(false);
+            return;
+          }
           showError(err, error.message);
           enabled.forEach((el) => { el.disabled = false; });
           $('#exclusive-cancel').disabled = false;
@@ -214,57 +235,6 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
         }
       }
     };
-  }
-
-  // Open during the click, then navigate only after validating the provider URL.
-  // If the browser blocks it, the dialog still offers an explicit verification link.
-  function prepareWindow() {
-    try {
-      const popup = window.open('about:blank', '_blank');
-      if (popup) popup.opener = null;
-      return popup;
-    } catch { return null; }
-  }
-
-  async function authorize(id, targetEmail, popup = prepareWindow()) {
-    openModal('确认账号授权', `<div class="form-stack"><div id="exclusive-flow" class="form-stack">正在获取设备码…</div>${errorBox}</div>`,
-      '<button type="button" class="btn" id="exclusive-cancel">取消授权</button>', { onClose: () => refreshState(true) });
-    const box = $('#exclusive-flow');
-    const err = $('#exclusive-error');
-    $('#exclusive-cancel').onclick = closeModal;
-    const failed = (message) => {
-      if (!box.isConnected) return;
-      box.textContent = '本次授权未完成，请返回列表核对最新状态。';
-      showError(err, message);
-      $('#exclusive-cancel').textContent = '返回列表';
-    };
-    try {
-      const res = await api.authorizeExclusive(id);
-      const url = safeOAuthURL(res.verificationUrl);
-      if (!url || !box.isConnected) {
-        popup?.close();
-        cancelDeviceFlow(res.flowId);
-        failed('验证地址不受信任');
-        return;
-      }
-      box.innerHTML = `<div class="cell-note">请在授权页确认 <strong>${esc(targetEmail)}</strong>，并按提示输入下方设备码。</div>
-        <div class="highlight-code highlight-code--wrap"><div><div class="field__hint">设备码 · 与两步验证码不同</div>
-        <div class="highlight-code__val highlight-code__val--code">${esc(res.userCode)}</div></div><button type="button" id="exclusive-copy" class="btn btn--sm">复制设备码</button></div>
-        <div class="toolbar"><a class="btn btn--primary" target="_blank" rel="noopener noreferrer" href="${esc(url)}">打开授权页</a>
-          <span class="field__hint" role="status">等待授权，完成后自动核验额度…</span></div>
-        <div class="field__hint">取消后保留录入记录，请同时关闭授权页面。</div>`;
-      $('#exclusive-copy').onclick = async () => toast(await copyText(res.userCode) ? '设备码已复制' : '请手动复制设备码');
-      try { if (popup && !popup.closed) popup.location.replace(url); } catch { /* explicit link above */ }
-      pollDeviceFlow(res.flowId, box, failed, async () => {
-        await closeModal();
-        const card = snapshot()?.exclusiveAccounts?.find((a) => a.id === id);
-        if (card?.canAssign) toast('授权成功，额度已核验，可以分配', 'success');
-        else toast(card?.quotaError || '授权流程已完成，请查看账号状态', card?.quotaError ? 'error' : 'success');
-      });
-    } catch (error) {
-      popup?.close();
-      failed(error.message);
-    }
   }
 
   // A dashboard poll replaces table rows. Keep the pending request keyed by
@@ -276,7 +246,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
     let progress;
     if (assignNext) {
       openModal('复核并分配', '<div role="status" id="exclusive-checking">正在核验额度和可选用户…</div>',
-        cancel, { onClose: () => controller.abort() });
+        cancel, { accountId: id, onClose: () => controller.abort() });
       progress = $('#exclusive-checking');
       $('#exclusive-cancel').onclick = closeModal;
     }
@@ -320,7 +290,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
         <select id="exclusive-owner" class="select" required>
           <option value="">选择用户</option>${users.map((u) => `<option value="${esc(u.id)}">${esc(u.name)} · ${esc(u.username)}</option>`).join('')}</select>
         <div class="field__hint">${users.length ? '只显示可登录、非管理员的个人独享用户。' : '先在用户管理新建「个人独享」用户。'}</div></div>
-      ${errorBox}</form>`, `${cancel}<button type="submit" form="exclusive-assign" id="exclusive-confirm" class="btn btn--primary" ${users.length ? '' : 'disabled'}>${zero ? '仍然分配' : '确认分配'}</button>`);
+      ${errorBox}</form>`, `${cancel}<button type="submit" form="exclusive-assign" id="exclusive-confirm" class="btn btn--primary" ${users.length ? '' : 'disabled'}>${zero ? '仍然分配' : '确认分配'}</button>`, { accountId: a.id });
     $('#exclusive-cancel').onclick = closeModal;
     const form = $('#exclusive-assign');
     const btn = $('#exclusive-confirm');
@@ -376,16 +346,12 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
     const { exclusive: action, id } = btn.dataset;
     const a = snapshot().exclusiveAccounts?.find((card) => card.id === id);
     if (!a) return;
-    if (action === 'authorize') authorize(id, a.email);
+    if (action === 'authorize') openLogin({ card: a });
     if (action === 'check') check(id, false);
     if (action === 'assign') {
       if (a.canAssign) assign(a);
       else check(id, true);
     }
-    if (action === 'discard') openConfirmDialog({
-      title: '删除未授权的录入记录', message: `将删除 ${a.email} 的录入资料。已授权的账号无法通过此操作移除。`,
-      confirmLabel: '删除录入', lockPending: true, onConfirm: async () => { await api.discardExclusive(id); },
-    });
   });
   return { add, render, reset };
 }

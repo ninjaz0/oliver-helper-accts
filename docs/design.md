@@ -5,7 +5,7 @@
 **最高不变量（Single Refresh Owner）**：每个托管账号（按真实 RT HMAC 指纹与上游账号身份去重）在任意时刻只能有一个「刷新权持有者」（`refresh_owner`）：
 - `server`：账号处于 `idle` 或 `shared`（模式 A）时，仅服务端持有并使用真实 `refresh_token`，定时提前续签。
 - `device:<device_id>`：账号处于 `leased`（模式 B）时，服务端先在账号锁内强制刷新出**确认已轮换的新一代 RT** 并先落盘入库（确保后续移交失败绝不丢 RT），再将完整 token 下发给唯一租约设备的**单个权威 `CODEX_HOME`**，随后服务端停止刷新该账号；设备原生运行 Codex 自主轮换，Agent 监听落盘变化并附带单调递增的 `generation` 实时回传服务端备份。
-- `none`：账号处于 `lease_lost` 隔离态，调度器禁止触碰旧 RT，必须由管理员重新登录。
+- `none` 表示不再持有刷新权。失联账号需要管理员重新登录。已删除的历史行禁止重新启用。
 
 **模式互斥**：单个账号同一时刻只能处于 `idle`、`shared`（模式 A）、`leased`（模式 B）、`needs_relogin`、`lease_lost` 之一。A 模式与 B 模式在同一账号上严格互斥；同一台设备同一时刻最多持有 1 个活跃/归还中授权（数据库层部分唯一索引保证）。
 
@@ -30,6 +30,12 @@
    - **阶段 1（上传最终凭据）**：设备冻结托管态，核对本地 `auth.json` 仍属于目标托管账号，将最新 RT 上传至服务端（WS `return_upload` 或 HTTP `POST /agent/v1/lease/return/upload`）。服务端核验身份与代际后加密持久化最终凭据并把 grant 保持在 `returning`（**此时不恢复 `refresh_owner = 'server'`**），返回 `return_uploaded` / HTTP `200`。
    - **阶段 2（清理并移交刷新权）**：设备仅在收到阶段 1 确认后执行幂等 `WipeAndRestoreForGrant`；**确认本地清理成功后**发送 `return_ack`（`wiped: true`）或 HTTP `POST /agent/v1/lease/return/confirm`。服务端核验 `wiped == true` 且已有有效最新凭据后，才将 `refresh_owner` 收回 `server` 并恢复 `idle`。
    - 设备离线超时后，只有从未推送且未确认的租约（`last_push_at == 0` 且 `last_ack_generation == 0`）可按未送达收回。已尝试推送但确认丢失的租约也要按可能送达处理，进入 `lease_lost` 隔离。判定见[到期扫描](../internal/store/expiry.go)。
+
+### 关闭后的清理
+
+删除与补办归还采用不同的完成条件。删除在数据库事务提交时生效，原授权立即退出开放集合。若租约曾尝试下发，设备上线后仍能用原授权报告本机清理。服务端单独记录补办时间，保留关闭原因和时间，不恢复刷新权。强制收回、失联以及管理员重新登录也允许这种清理。
+
+历史行以 `deleted_at` 标记，保留旧用量与审计所需的关联。后台撤销和原设备的回执独立跟踪。见[删除验证和恢复注意事项](account-deletion/verification.md)。
 
 ## 4. 客户端 Agent 个人凭据保护与崩溃安全
 

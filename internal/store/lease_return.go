@@ -18,6 +18,61 @@ type leaseState struct {
 	generation, lastAck, lastPush, uploaded, endsAt int64
 }
 
+// These grants are terminal. Older clients still need the return handshake
+// before discarding their private copy. Never reopen the lease, change its
+// original outcome, or use a credential from a late upload.
+const closedLeaseSQL = `g.kind='lease' AND g.status IN ('revoked','expired')
+ AND g.return_outcome IN ('account_deleted','lease_lost','revoked')
+ AND (g.last_push_at>0 OR g.last_ack_generation>0 OR g.return_uploaded_gen>0)`
+
+func (s *Store) lateCleanup(tx *sql.Tx, grantID, accountID, deviceID string, gen, now int64, confirm bool, reason string) (int64, error) {
+	var tenantID string
+	var uploaded, returnedAt, final int64
+	err := tx.QueryRow(`SELECT g.tenant_id,g.return_uploaded_gen,g.late_returned_at,g.final_generation
+ FROM grants g JOIN devices d ON d.id=g.device_id AND d.tenant_id=g.tenant_id
+ WHERE g.id=? AND g.account_id=? AND g.device_id=? AND d.status='active' AND `+closedLeaseSQL,
+		grantID, accountID, deviceID).Scan(&tenantID, &uploaded, &returnedAt, &final)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, s.rejectLeaseContact(tx, grantID, accountID, deviceID, reason, ErrForbidden)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if returnedAt != 0 {
+		return final, s.commitTx(tx)
+	}
+	if reason == "stop" {
+		// A retry for an old lease must not suspend a different grant.
+		var current bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM grants WHERE device_id=? AND status IN ('active','returning'))`, deviceID).Scan(&current); err != nil {
+			return 0, err
+		}
+		if !current {
+			if err := stopTx(tx, deviceID); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if !confirm {
+		gen = max(gen, uploaded)
+		if gen != uploaded {
+			if err := requireOne(tx.Exec(`UPDATE grants SET return_uploaded_gen=? WHERE id=?`, gen, grantID)); err != nil {
+				return 0, err
+			}
+		}
+	} else {
+		// The device may have rotated after staging its return. The receipt
+		// attests to cleanup, not to any generation being safe to reuse.
+		if err := requireOne(tx.Exec(`UPDATE grants SET late_returned_at=?,final_generation=? WHERE id=?`, now, gen, grantID)); err != nil {
+			return 0, err
+		}
+		if err := s.recordAuditTx(tx, tenantID, DeviceOwner(deviceID), "补办租约归还", "grant", grantID, "设备已确认清理", now); err != nil {
+			return 0, err
+		}
+	}
+	return gen, s.commitTx(tx)
+}
+
 func loadLease(tx *sql.Tx, grantID, accountID, deviceID string) (leaseState, error) {
 	var l leaseState
 	err := tx.QueryRow(`SELECT g.status,g.tenant_id, a.label, d.name, a.chatgpt_account_id, a.chatgpt_user_id,
@@ -103,8 +158,8 @@ func (s *Store) AcceptLeaseTokenUpload(grantID, accountID, deviceID string, gene
 	return changed, err
 }
 
-// StageLeaseReturnUpload durably saves the final bundle. The device retains
-// refresh ownership until a matching wipe acknowledgement is committed.
+// StageLeaseReturnUpload saves a final bundle only for an open lease.
+// Terminal leases may acknowledge cleanup without submitting credentials.
 func (s *Store) StageLeaseReturnUpload(grantID, accountID, deviceID string, generation int64, bundle vault.TokenBundle, incomingAccID, incomingUserID string, atExpiresAt int64, reasons ...string) (int64, error) {
 	reason, err := returnReason(reasons)
 	if err != nil {
@@ -115,7 +170,7 @@ func (s *Store) StageLeaseReturnUpload(grantID, accountID, deviceID string, gene
 }
 
 func (s *Store) saveLeaseTokens(grantID, accountID, deviceID string, generation int64, bundle vault.TokenBundle, incomingAccID, incomingUserID string, atExpiresAt int64, returning bool, reason string) (int64, bool, error) {
-	if !bundle.HasRefreshToken() || strings.TrimSpace(bundle.AccessToken) == "" || generation <= 0 {
+	if generation <= 0 {
 		return 0, false, fmt.Errorf("%w: 上传的凭据或代际不完整", ErrInvalid)
 	}
 	tx, now, err := s.beginContact(deviceID)
@@ -125,7 +180,14 @@ func (s *Store) saveLeaseTokens(grantID, accountID, deviceID string, generation 
 	defer s.rollbackTx(tx)
 	l, err := loadLease(tx, grantID, accountID, deviceID)
 	if err != nil {
+		if returning && errors.Is(err, ErrForbidden) {
+			gen, err := s.lateCleanup(tx, grantID, accountID, deviceID, generation, now, false, reason)
+			return gen, false, err
+		}
 		return 0, false, s.rejectLeaseContact(tx, grantID, accountID, deviceID, reason, err)
+	}
+	if !bundle.HasRefreshToken() || strings.TrimSpace(bundle.AccessToken) == "" {
+		return 0, false, fmt.Errorf("%w: 上传的凭据或代际不完整", ErrInvalid)
 	}
 	if err := l.checkIdentity(bundle, incomingAccID, incomingUserID); err != nil {
 		return 0, false, err
@@ -235,6 +297,10 @@ func (s *Store) finishLeaseReturn(grantID, accountID, deviceID string, generatio
 	defer s.rollbackTx(tx)
 	l, err := loadLease(tx, grantID, accountID, deviceID)
 	if err != nil {
+		if !undeliveredOnly && generation > 0 && errors.Is(err, ErrForbidden) {
+			_, err := s.lateCleanup(tx, grantID, accountID, deviceID, generation, now, true, reason)
+			return err
+		}
 		return s.rejectLeaseContact(tx, grantID, accountID, deviceID, reason, err)
 	}
 	if undeliveredOnly && (l.lastAck != 0 || l.lastPush != 0) || !undeliveredOnly && (l.uploaded <= 0 || generation != l.uploaded || l.generation != l.uploaded) {
@@ -321,6 +387,7 @@ type ReturnReceipt struct {
 	Status          string `json:"status"`
 	FinalGeneration int64  `json:"finalGeneration"`
 	ClosedAt        string `json:"closedAt"`
+	Late            bool   `json:"-"`
 }
 
 // LeaseReturnReceipt never infers a successful handoff from a closed grant.
@@ -329,14 +396,21 @@ func (s *Store) LeaseReturnReceipt(id, gid string, generation int64) (ReturnRece
 	unknown := ReturnReceipt{GrantID: gid, DeviceID: id, Status: "unknown"}
 	r := unknown
 	var closed int64
+	var lateAt int64
 	err := s.db.QueryRow(`SELECT CASE WHEN status='returning' THEN status WHEN return_outcome<>'' THEN return_outcome ELSE 'unknown' END,
- CASE WHEN status='returning' THEN return_uploaded_gen ELSE final_generation END,closed_at
- FROM grants WHERE device_id=? AND id=? AND kind='lease'`, id, gid).Scan(&r.Status, &r.FinalGeneration, &closed)
+ CASE WHEN status='returning' THEN return_uploaded_gen ELSE final_generation END,closed_at,late_returned_at,`+closedLeaseSQL+`
+ FROM grants g WHERE device_id=? AND id=? AND kind='lease'`, id, gid).Scan(&r.Status, &r.FinalGeneration, &closed, &lateAt, &r.Late)
 	if errors.Is(err, sql.ErrNoRows) {
 		return unknown, nil
 	}
 	if err != nil {
 		return unknown, err
+	}
+	if r.Late {
+		r.Status = "returning"
+		if lateAt != 0 {
+			r.Status = "returned"
+		}
 	}
 	if generation > 0 && r.FinalGeneration != 0 && generation != r.FinalGeneration {
 		return unknown, nil

@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket/wsjson"
 	"github.com/ninjaz0/oliver-helper-accts/internal/budget"
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
@@ -518,5 +520,77 @@ func TestBudgetRestoredLedgerIsolatedAndReapproved(t *testing.T) {
 		if err = e.store.CheckBudget(e.tenant, id, store.GrantShare); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// The device must know which part of a deadline a renewal can move.
+func TestConfirmationTellsTheUsageDeadline(t *testing.T) {
+	for _, limited := range []bool{true, false} {
+		t.Run(fmt.Sprintf("limited=%v", limited), func(t *testing.T) {
+			var e *usageEnv
+			var account string
+			if limited {
+				var ids []string
+				e, _, ids = budgetManaged(t, 1000, 1)
+				account = ids[0]
+			} else {
+				e = newUsageEnv(t, usageEnvOpts{})
+				account = budgetAccount(t, e, "unlimited", "plus")
+			}
+			d := e.primary()
+			if err := e.store.BudgetCapability(d.dev.ID, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.store.UseProtocolV2(d.dev.ID); err != nil {
+				t.Fatal(err)
+			}
+			g, a, err := e.store.CreateShareGrant(account, d.dev.ID, "", 60, "platform")
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := dialV2(t, e.gatewayFixture)
+			check := func(m map[string]any) {
+				t.Helper()
+				by, sent := m["verifyBy"].(string)
+				if !sent || m["decision"] != "active" {
+					t.Fatalf("%v", m)
+				}
+				if !limited {
+					if by != "" || m["endsAt"] != store.FormatTime(g.EndsAt) {
+						t.Fatalf("unlimited grant ends %v, verify by %q", m["endsAt"], by)
+					}
+					return
+				}
+				end, err := time.Parse(time.RFC3339, by)
+				if err != nil || m["endsAt"] != by || end.Unix() >= g.EndsAt {
+					t.Fatalf("ends %v, verify by %q, term %v", m["endsAt"], by, store.FormatTime(g.EndsAt))
+				}
+			}
+			msg := hub.AgentMessage{Type: "verify", Intent: "interactive", GrantID: g.ID, Mode: "share", DeviceSeq: g.DeviceSeq, BudgetCapable: true}
+			check(c.request(msg, "verify_result"))
+			msg = hub.AgentMessage{Type: "activate", GrantID: g.ID, AccountID: account, Mode: "share", DeviceSeq: g.DeviceSeq, Generation: a.Generation}
+			check(c.request(msg, "activated"))
+			if !limited {
+				return
+			}
+			// The check right before sending may find an earlier deadline than
+			// the decision had, also if the grant itself ends before both.
+			now := e.store.Now()
+			at := func(d time.Duration) string { return store.FormatTime(now.Add(d).Unix()) }
+			due := at(time.Hour)
+			e.hub.SendTo(d.dev.ID, e.hub.Current(d.dev.ID).ID, hub.ServerMessage{Type: "heartbeat_ack", ReqID: "r", Decision: "active",
+				GrantID: g.ID, AccountID: account, Mode: "share", DeviceSeq: g.DeviceSeq, ServerTime: at(0), EndsAt: at(time.Second), VerifyBy: &due})
+			m := map[string]any{}
+			for m["type"] != "heartbeat_ack" { // the login itself may come first
+				m = nil
+				if err := wsjson.Read(c.ctx, c.conn, &m); err != nil {
+					t.Fatal(err)
+				}
+			}
+			by, err := time.Parse(time.RFC3339, m["verifyBy"].(string))
+			if err != nil || !by.Before(now.Add(10*time.Minute)) || m["endsAt"] != at(time.Second) {
+				t.Fatalf("ends %v, verify by %v", m["endsAt"], m["verifyBy"])
+			}
+		})
 	}
 }

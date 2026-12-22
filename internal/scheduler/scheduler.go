@@ -64,8 +64,9 @@ type Coordinator struct {
 	hub   *hub.Hub
 	cfg   Config
 
-	locksMu  sync.Mutex
-	accLocks map[string]*accountLock
+	revokeWake chan struct{}
+	locksMu    sync.Mutex
+	accLocks   map[string]*accountLock
 
 	backoffMu sync.Mutex
 	backoffs  map[string]backoffState
@@ -73,8 +74,9 @@ type Coordinator struct {
 	usageMu     sync.Mutex
 	usageActive map[string]struct{}
 
-	healthOnce sync.Once
-	health     *healthState
+	healthOnce   sync.Once
+	health       *healthState
+	afterL2Probe func() // test hook invoked between L2 and L3 in probeAccount
 }
 
 func New(st *store.Store, oa *oauth.Client, h *hub.Hub, cfg Config) *Coordinator {
@@ -105,6 +107,7 @@ func New(st *store.Store, oa *oauth.Client, h *hub.Hub, cfg Config) *Coordinator
 		hub:         h,
 		cfg:         cfg,
 		accLocks:    make(map[string]*accountLock),
+		revokeWake:  make(chan struct{}, 1),
 		backoffs:    make(map[string]backoffState),
 		usageActive: make(map[string]struct{}),
 	}
@@ -182,21 +185,35 @@ func (c *Coordinator) UpsertReauthAccount(in store.AccountUpsertInput) (string, 
 		}
 	}
 	if in.SourceKind == "import" && in.Bundle.HasRefreshToken() {
-		defer c.lockKey("import:" + store.HashSHA256(in.Bundle.RefreshToken))()
+		defer c.lockLogin(in.Bundle.RefreshToken)()
 	}
 	if in.ReauthAccountID != "" {
 		defer c.lockAccount(in.ReauthAccountID)()
 	}
-	if in.ForceRefresh && in.Bundle.HasRefreshToken() {
-		if err := c.store.CheckAccountImport(in); err != nil {
+	if in.Login != nil {
+		if err := c.store.CheckLogin(*in.Login, in.ReauthAccountID); err != nil {
 			return "", "", nil, err
 		}
+	}
+	var pf store.ImportPreflight
+	var refreshRes *oauth.AuthResult
+	if in.ForceRefresh && in.Bundle.HasRefreshToken() {
+		var err error
+		pf, err = c.store.PreflightAccountImport(in)
+		if err != nil {
+			return "", "", nil, err
+		}
+		in.SourceRTFingerprint = pf.SourceFingerprint
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		res, err := c.oauth.Refresh(ctx, in.Bundle.RefreshToken, in.ProxyURL)
 		cancel()
 		if err != nil {
 			return "", "", nil, fmt.Errorf("%w: %s", ErrImportRefresh, oauth.SanitizeError(err))
 		}
+		// Keep the answer as it came. The ID token added below is only from the
+		// submitted form, which may still be rejected.
+		answer := *res
+		refreshRes = &answer
 		in.Email = cmp.Or(res.UserInfo.Email, in.Email)
 		in.ChatGPTAccountID = cmp.Or(res.UserInfo.ChatGPTAccountID, in.ChatGPTAccountID)
 		in.ChatGPTUserID = cmp.Or(res.UserInfo.ChatGPTUserID, in.ChatGPTUserID)
@@ -208,20 +225,38 @@ func (c *Coordinator) UpsertReauthAccount(in store.AccountUpsertInput) (string, 
 	var standbyDevices []string
 	in.OnStandbyDevices = func(ids []string) { standbyDevices = append([]string{}, ids...) }
 	id, prev, devices, err := c.store.UpsertAccount(in)
-	if err == nil {
-		if in.ReauthAccountID != "" {
-			c.clearFailure(id)
-			c.invalidateL3(id)
-			if err := c.store.ResetAccountHealth(id); err != nil {
-				c.reportError("", oauth.SanitizeError(err))
-				log.Printf("reset health for %s: %s", id, oauth.SanitizeError(err))
+	if err != nil {
+		if pf.Managed && refreshRes != nil && refreshRes.RotatedRT && refreshRes.Bundle.HasRefreshToken() {
+			// A forced reauth already rotated this account's live server-owned RT.
+			// Never drop the new RT: either preserve it on the still-active account
+			// (keeping concurrent metadata edits intact) or queue revocation if deleted.
+			if pf.ChatGPTUserID == "" || refreshRes.UserInfo.ChatGPTUserID == "" || refreshRes.UserInfo.ChatGPTUserID == pf.ChatGPTUserID {
+				preserved, pErr := c.store.PreserveManagedRotation(
+					in.ReauthAccountID, pf.Generation, pf.SourceFingerprint, pf.ChatGPTAccountID, pf.ChatGPTUserID,
+					refreshRes.Bundle, refreshRes.UserInfo.Email, refreshRes.UserInfo.ChatGPTAccountID, refreshRes.UserInfo.PlanType, refreshRes.ATExpiresAt,
+				)
+				if pErr != nil {
+					c.reportError(in.ReauthAccountID, "未能保存强制重登期间的轮换令牌")
+				}
+				if !preserved {
+					c.revokeDeletedRotation(in.ReauthAccountID, pf.Generation, pf.ChatGPTAccountID, pf.ChatGPTUserID, in.ProxyURL, refreshRes)
+				}
 			}
 		}
-		for _, did := range standbyDevices {
-			c.hub.Send(did, hub.ServerMessage{Type: "grants_updated"})
+		return id, prev, devices, err
+	}
+	if in.ReauthAccountID != "" {
+		c.clearFailure(id)
+		c.invalidateL3(id)
+		if err := c.store.ResetAccountHealth(id); err != nil {
+			c.reportError("", oauth.SanitizeError(err))
+			log.Printf("reset health for %s: %s", id, oauth.SanitizeError(err))
 		}
 	}
-	return id, prev, devices, err
+	for _, did := range standbyDevices {
+		c.hub.Send(did, hub.ServerMessage{Type: "grants_updated"})
+	}
+	return id, prev, devices, nil
 }
 
 var ErrImportRefresh = errors.New("导入强刷失败")
@@ -279,6 +314,9 @@ func (c *Coordinator) refreshLocked(ctx context.Context, acc store.Account, bund
 	gen, err := c.store.CommitServerRefresh(acc.ID, acc.Generation, res.Bundle, res.UserInfo.Email,
 		res.UserInfo.ChatGPTAccountID, res.UserInfo.PlanType, res.ATExpiresAt, reason)
 	if err != nil {
+		if errors.Is(err, store.ErrGenerationConflict) {
+			c.revokeDeletedRotation(acc.ID, acc.Generation, acc.ChatGPTAccountID, acc.ChatGPTUserID, acc.ProxyURL, res)
+		}
 		return 0, nil, err
 	}
 	c.clearFailure(acc.ID)
@@ -557,6 +595,9 @@ func (c *Coordinator) RefreshUsageBatch(ctx context.Context, accountIDs []string
 			pctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 			_, err := c.CheckAccountUsage(pctx, id)
 			cancel()
+			if errors.Is(err, store.ErrAccountDeleted) {
+				return
+			}
 			mu.Lock()
 			if err != nil {
 				failed++
@@ -588,7 +629,7 @@ func (c *Coordinator) runRefreshPass(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := c.refreshCandidate(ctx, acc); err != nil {
+		if err := c.refreshCandidate(ctx, acc); err != nil && !errors.Is(err, store.ErrAccountDeleted) && !errors.Is(err, store.ErrGenerationConflict) {
 			log.Printf("scheduler refresh account %s failed: %s", acc.ID, oauth.SanitizeError(err))
 		}
 	}
@@ -653,7 +694,7 @@ func (c *Coordinator) ExpireGrants() error {
 	}
 	for _, g := range lostLeases {
 		c.hub.Send(g.DeviceID, hub.ServerMessage{
-			Type:      "wipe",
+			Type:      "lease_return",
 			GrantID:   g.ID,
 			AccountID: g.AccountID,
 			Reason:    "租约失联已失效，请清除本地凭据",
@@ -709,6 +750,7 @@ func (c *Coordinator) runQuotaPass(ctx context.Context) {
 // Run starts the background refresh, lease expiry, and quota polling goroutines until ctx is cancelled.
 func (c *Coordinator) Run(ctx context.Context) {
 	var wg sync.WaitGroup
+	wg.Go(func() { c.runRevocations(ctx) })
 	start := func(interval time.Duration, pass func()) {
 		wg.Go(func() {
 			if c.Recorder != nil {

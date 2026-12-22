@@ -12,13 +12,23 @@ Go 全栈的 ChatGPT / Codex 登录态分发系统（服务端 Control Plane + �
 
 管理员在后台录入并授权 ChatGPT Plus 或 Pro 账号，核验额度后分配给个人独享用户。服务端统一续签，真实 RT 不离开服务器。用户在桌面端查看密码、两步码、额度和有效期，一键上号，每台电脑可以使用不同的账号，并可开启额度用完自动换号。详见[管理员操作说明](docs/exclusive/admin.md)和[验证记录](docs/exclusive/verification.md)。
 
+## 出口 IP 观测
+
+平台管理员可在设备列表看到每台设备当前的公网 IP 和估算地区，并按用户查看近 180 天的换址和断档。地址由 ACCTS 自己的入口观测，每 5 秒一次，不访问第三方，也不影响派发和托管。默认关闭，首版只观测 IPv4，启用时在反向代理加一行配置即可。详见[设计](docs/egress-ip/README.md)、[部署与维护](docs/egress-ip/operations.md)和[验收记录](docs/egress-ip/verification.md)。
+
+## 从平台删除托管账号
+
+管理员可在「账号管理」里选中号池账号或独享卡，预览影响后确认删除。在用、待命、归还中、未到期的记录都能处理。删除会关闭该账号的授权、解除绑定并保留历史。当前版本不会自动分配替代账号。默认请求撤销平台保存的登录，可以在确认前取消勾选。
+
+在「账号管理 → 已删除」查看上游处理结果与设备回执。B 租约可在关闭后补办归还。详见[实际行为和验证范围](docs/account-deletion/verification.md)与[管理接口](docs/api.md#删除托管账号)。
+
 ## 核心设计原则
 
 - **单刷新权持有者（Single Refresh Owner）**：每个托管账号（按真实 RT HMAC 指纹与上游账号身份去重）在任意时刻只有一个刷新权持有者，避免 ChatGPT 一次性 `refresh_token` 被并发刷新导致 `refresh_token_reused` 吊销：
   - **模式 A（共享下发 AT）**：`refresh_owner = server`。服务端在 AT 到期前集中续签并实时推送给所有在线设备；客户端 `~/.codex/auth.json` 中仅写入占位 RT（`accts_managed_at_only_do_not_refresh`），绝不下发真实 RT。
   - **模式 B（独占租约）**：`refresh_owner = device:<id>`。发放前服务端先强制刷新并确认拿到新一代 RT（优先落盘保护，避免移交失败丢 RT），再转交单台设备的唯一权威 `CODEX_HOME`，同时停止服务端刷新；Agent 顶层常驻 watcher 跨断线监听本地 `auth.json` 变化，校对上游账号身份后附带单调递增 `generation` 回传服务端备份，并支持重连防回滚与两阶段可靠归还。
 - **A / B 模式互斥**：单个账号同一时刻只能处于 `idle`、`shared`（A）、`leased`（B）、`needs_relogin`、`lease_lost` 之一；单台设备同一时刻最多持有 1 个活跃/归还中授权（数据库层部分唯一索引约束）。
-- **三种登录接入**：设备码登录（推荐，服务端免浏览器）、1455 PKCE 回调 URL 粘贴（强校验完整回调地址与 `state`）、导入 `auth.json` / sub2api JSON（支持导入时强制轮换 RT 与去重校验）。
+- **[添加与重新授权账号](docs/account-authorization/README.md)** 支持授权链接（默认，手动打开并回填完整 1455 地址）或设备码。独享账号沿用原资料与有效期，号池另可导入 `auth.json` / sub2api JSON，支持强制刷新和去重。管理员登出会使尚未保存的授权失效。
 - **安全与个人凭据保护**：
   - AES-256-GCM 凭据保险库（AAD 绑定 `account_id`，启动强制主密钥一致性自检，已有数据库时严禁静默生成新密钥）。
   - TLS 1.3 控制面与 mTLS 设备证书网关（永久吊销证书指纹表 `revoked_certs`、支持到期前 `renew` 证书轮换、自定义 WS 关闭码 `4001/4002/4003/4004`）。

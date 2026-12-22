@@ -95,7 +95,7 @@ func TestUsagePartialApplyRollback(t *testing.T) {
 	if c.life.Op == nil || c.usageEvidence.Active || c.usageRev.Load() != before+1 {
 		t.Fatal("partial activation", c.usageEvidence)
 	}
-	if err := c.cleanup(s.d); err != nil {
+	if err := c.cleanup(s.d, false); err != nil {
 		t.Fatal(err)
 	}
 	wantAbsent(t, filepath.Join(first, "auth.json"))
@@ -173,7 +173,7 @@ wait:
 		!next.DeadlineWall.After(e.DeadlineWall) || !next.DeadlineMono.After(e.DeadlineMono) {
 		t.Fatal(e, next)
 	}
-	if err := c.cleanup(s.d); err != nil {
+	if err := c.cleanup(s.d, false); err != nil {
 		t.Fatal(err)
 	}
 	s.extendUsage()

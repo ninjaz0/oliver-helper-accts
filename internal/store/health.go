@@ -97,10 +97,10 @@ func (s *Store) GetAccountHealth(accountID string) (AccountHealth, error) {
 func getAccountHealth(q interface{ QueryRow(string, ...any) *sql.Row }, accountID string) (AccountHealth, error) {
 	h := AccountHealth{AccountID: accountID}
 	err := q.QueryRow(`SELECT health_status, health_code, health_reason, health_probe_level, health_checked_at,
-		rate_limit_reset_at, consec_403_count, consec_401_count, expected_plan_type FROM accounts WHERE exclusive_id IS NULL AND id=?`, accountID).
+		rate_limit_reset_at, consec_403_count, consec_401_count, expected_plan_type FROM accounts WHERE deleted_at=0 AND exclusive_id IS NULL AND id=?`, accountID).
 		Scan(&h.Status, &h.Code, &h.Reason, &h.ProbeLevel, &h.CheckedAt, &h.RateLimitResetAt, &h.Consec403, &h.Consec401, &h.ExpectedPlanType)
 	if errors.Is(err, sql.ErrNoRows) {
-		return h, ErrNotFound
+		return h, deletedOrMissing(q, accountID)
 	}
 	return h, err
 }
@@ -191,7 +191,7 @@ func (s *Store) ApplyAccountHealth(u HealthUpdate) (AccountHealth, error) {
 	}
 	if next.Status != cur.Status && next.Status != HealthHealthy {
 		var gen int64
-		_ = tx.QueryRow(`SELECT generation FROM accounts WHERE exclusive_id IS NULL AND id=?`, u.AccountID).Scan(&gen)
+		_ = tx.QueryRow(`SELECT generation FROM accounts WHERE deleted_at=0 AND exclusive_id IS NULL AND id=?`, u.AccountID).Scan(&gen)
 		if err := s.recordTokenEventTx(tx, u.AccountID, gen, "health", "error", fmt.Sprintf("健康状态 %s (%s)", next.Status, next.Code), now); err != nil {
 			return cur, err
 		}
@@ -201,7 +201,7 @@ func (s *Store) ApplyAccountHealth(u HealthUpdate) (AccountHealth, error) {
 
 func (s *Store) strikeWindow(tx *sql.Tx, accountID string) int64 {
 	var at int64
-	_ = tx.QueryRow(`SELECT consec_403_window_at FROM accounts WHERE exclusive_id IS NULL AND id=?`, accountID).Scan(&at)
+	_ = tx.QueryRow(`SELECT consec_403_window_at FROM accounts WHERE deleted_at=0 AND exclusive_id IS NULL AND id=?`, accountID).Scan(&at)
 	return at
 }
 
@@ -213,8 +213,22 @@ func (s *Store) MarkTeamLinkedBanned(chatgptAccountID, sourceAccountID, code, re
 		return nil, nil
 	}
 	now := s.now().Unix()
-	rows, err := s.db.Query(`UPDATE accounts SET health_status='banned', health_code=?, health_reason=?, health_checked_at=?, rate_limit_reset_at=0
-		WHERE chatgpt_account_id=? AND id<>? AND health_status<>'banned' RETURNING id`,
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var workspace string
+	if err := tx.QueryRow(`SELECT chatgpt_account_id FROM accounts WHERE id=? AND deleted_at=0 AND exclusive_id IS NULL`, sourceAccountID).Scan(&workspace); errors.Is(err, sql.ErrNoRows) {
+		return nil, deletedOrMissing(tx, sourceAccountID)
+	} else if err != nil {
+		return nil, err
+	}
+	if workspace != chatgptAccountID {
+		return nil, ErrGenerationConflict
+	}
+	rows, err := tx.Query(`UPDATE accounts SET health_status='banned', health_code=?, health_reason=?, health_checked_at=?, rate_limit_reset_at=0
+		WHERE deleted_at=0 AND chatgpt_account_id=? AND id<>? AND health_status<>'banned' RETURNING id`,
 		code, truncateErr(reason), now, chatgptAccountID, sourceAccountID)
 	if err != nil {
 		return nil, err
@@ -228,13 +242,16 @@ func (s *Store) MarkTeamLinkedBanned(chatgptAccountID, sourceAccountID, code, re
 		}
 		ids = append(ids, id)
 	}
-	return ids, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ids, tx.Commit()
 }
 
 // ResetAccountHealth clears the classification after an administrator re-login.
 func (s *Store) ResetAccountHealth(accountID string) error {
 	res, err := s.db.Exec(`UPDATE accounts SET health_status='healthy', health_code='', health_reason='', health_probe_level='',
-		health_checked_at=0, rate_limit_reset_at=0, consec_403_count=0, consec_403_window_at=0, consec_401_count=0 WHERE exclusive_id IS NULL AND id=?`, accountID)
+		health_checked_at=0, rate_limit_reset_at=0, consec_403_count=0, consec_403_window_at=0, consec_401_count=0 WHERE deleted_at=0 AND exclusive_id IS NULL AND id=?`, accountID)
 	return requireOne(res, err)
 }
 

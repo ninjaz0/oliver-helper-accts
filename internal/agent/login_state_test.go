@@ -15,6 +15,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"github.com/ninjaz0/oliver-helper-accts/internal/egress"
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
@@ -33,6 +34,10 @@ type fakeGateway struct {
 func newFakeGateway(t *testing.T, grants []store.DeviceGrantView, stream http.HandlerFunc) *fakeGateway {
 	g := &fakeGateway{grants: grants, stream: stream}
 	g.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == egress.SessionPath {
+			w.WriteHeader(404) // like a server without it; egress_test.go covers the rest
+			return
+		}
 		g.mu.Lock()
 		g.paths = append(g.paths, r.Method+" "+r.URL.Path)
 		g.mu.Unlock()
@@ -45,7 +50,7 @@ func newFakeGateway(t *testing.T, grants []store.DeviceGrantView, stream http.Ha
 				w.WriteHeader(401)
 				return
 			}
-			json.NewEncoder(w).Encode(map[string]any{"deviceId": "dev", "tenantName": "Nevas", "grants": g.grants, "tenantAccessMode": "pool_free"})
+			json.NewEncoder(w).Encode(map[string]any{"deviceId": "dev", "tenantName": "Nevas", "grants": append([]store.DeviceGrantView{}, g.grants...), "tenantAccessMode": "pool_free"})
 		case "POST /agent/v1/logout", "POST /agent/v1/stop":
 			json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		case "GET /agent/v2/stream":

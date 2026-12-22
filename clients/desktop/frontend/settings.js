@@ -84,7 +84,7 @@ function setTab(tab, section) {
     scroll.scrollTop = 0;
   }
   render();
-  const target = section === 'update' ? updateSection : section === 'maintenance' ? maintSection : null;
+  const target = { update: updateSection, maintenance: maintSection, privacy: privacySection }[section];
   if (target) {
     requestAnimationFrame(() => target.scrollIntoView({ block: 'start', behavior: changed ? 'auto' : 'smooth' }));
   }
@@ -125,13 +125,14 @@ async function op(key, fn) {
 const noticeHandlers = {
   action(n) {
     if (n.onAction) return n.onAction();
+    if (n.id === 'egress') return session.egressRead(true);
     if (n.action === 'request_swap') {
       setTab('accounts');
       return openSwap();
     }
     if (n.action) call(n.action).then((res) => session.take(res)).catch((e) => notices.error(e.message, e.until ? { until: e.until } : undefined));
   },
-  dismiss(n) { notices.dismiss(n.id); },
+  dismiss(n) { if (n.id === 'egress') session.egressRead(); else notices.dismiss(n.id); },
   next() { notices.next(); },
 };
 
@@ -348,7 +349,7 @@ function renderEnv(snap, v) {
     h('div', { class: 'env-row__end' },
       moreButton(() => [
         ...(x.isPrimary ? [] : [{ label: '设为主目录', icon: 'star', disabled: locked || !x.canSetPrimary,
-          onSelect: () => op('homes', () => call('update_codex_homes', { homes: [x.path, ...paths.filter((p) => p !== x.path)] })) }]),
+          onSelect: () => setPrimaryHome(x, paths) }]),
         ...(isMac() ? [{ label: dedicated.includes(x.path) ? '取消专用托管目录' : '标记为专用托管目录（启用旧版估算）', icon: 'folder',
           disabled: locked || !snap,
           onSelect: () => op('dedicated', () => call('update_preferences', {
@@ -370,8 +371,26 @@ function renderEnv(snap, v) {
   })));
 }
 
+// Every change of the directories puts the original login back first. Where
+// ChatGPT cannot ask about running tasks itself, that ends them unasked.
+// ChatGPT may have been started since the last push, so look again first.
+async function restartNote() {
+  await session.refresh();
+  return session.view?.restoreRestartsDesktop ? '会重启 ChatGPT，运行中的任务会中断。' : '';
+}
+
+async function confirmRestart(title, confirmLabel) {
+  const note = await restartNote();
+  return !note || confirmDialog({ title, body: '更改目录后会继续托管当前账号。' + note, confirmLabel });
+}
+
+async function setPrimaryHome(x, paths) {
+  if (!await confirmRestart('更换主目录？', '更换')) return;
+  op('homes', () => call('update_codex_homes', { homes: [x.path, ...paths.filter((p) => p !== x.path)] }));
+}
+
 async function removeHome(x, paths) {
-  const ok = await confirmDialog({ title: '移除这个凭据目录？', body: '不再管理该目录，目录里的文件不会被删除。', confirmLabel: '移除', danger: true });
+  const ok = await confirmDialog({ title: '移除这个凭据目录？', body: '不再管理该目录，目录里的文件不会被删除。' + await restartNote(), confirmLabel: '移除', danger: true });
   if (ok) op('homes', () => call('update_codex_homes', { homes: paths.filter((p) => p !== x.path) }));
 }
 
@@ -384,11 +403,12 @@ async function addHome(paths) {
     return;
   }
   if (!res || res.cancelled || !res.path || paths.includes(res.path)) return;
+  if (!await confirmRestart('添加这个凭据目录？', '添加')) return;
   op('home:add', () => call('update_codex_homes', { homes: [...paths, res.path] }));
 }
 
 async function doRestore() {
-  const ok = await confirmDialog({ title: '恢复原登录？', body: '将退出当前托管并恢复接管前的本机登录。', confirmLabel: '恢复' });
+  const ok = await confirmDialog({ title: '恢复原登录？', body: '将退出当前托管并恢复接管前的本机登录。' + await restartNote(), confirmLabel: '恢复' });
   if (ok) op('restore', () => call('restore_personal'));
 }
 
@@ -477,6 +497,14 @@ const feedbackRow = settingRow({ title:'反馈问题', desc:'把问题和诊断�
   end:btn({ label:'反馈…', variant:'tonal', size:'sm', onClick:() => feedbackDialog() }) });
 const maintSection = section('维护', null, h('div', { class: 'card' }, feedbackRow, exportRow));
 
+const privacySection = section('用量统计与隐私', null, h('div', { class: 'card usage-card' },
+  settingRow({ title: '平台托管账号用量统计', end: usageStatus,
+    desc: '使用平台托管账号期间默认自动统计本机 Codex 已观测的 Token 数量、模型与时间；仅在本机解析 Token 计数字段，绝不提取、存储或上传提示词、代码、文件路径及本机个人账号数据。推荐使用 Codex 0.179 及以上版本以获得精准统计。' }),
+  toggleRow('旧版 Codex (< 0.179) 估算统计', 'pref-legacy', legacyDesc, legacyToggle),
+  usageNote,
+  settingRow({ title: '出口 IP 观测',
+    desc: '服务器开启此功能后，只要软件在运行且已登录（包括托盘、后台运行和未开启托管时），约每 5 秒记录一次 ACCTS 服务器看到的本机公网 IP，并据此估算国家和城市，不使用定位。平台管理员可查看当前地址和变化记录，记录保留 180 天。使用代理或分流时，这个地址可能与其他应用或网站看到的不同。不记录其他网络活动。退出登录或完全退出软件即停止。' })));
+
 pages.general.append(slots.general,
   section('外观', null, h('div', { class: 'card' }, settingRow({ title: '主题', id: 'pref-theme', end: themeSeg }))),
   section('偏好', null, h('div', { class: 'card' },
@@ -484,11 +512,7 @@ pages.general.append(slots.general,
     bgRow,
     toggleRow('自动发送崩溃报告', 'pref-crash', h('div', { class:'setting-row__desc' }, '发送崩溃栈、诊断和最近日志。后台未连接或设备未验证时以未验证身份发送，不含后台日志和诊断。'), crashToggle),
     toggleRow('授权到期前提醒', 'pref-expiry', expiryDesc, expiryToggle))),
-  section('用量统计与隐私', null, h('div', { class: 'card usage-card' },
-    settingRow({ title: '平台托管账号用量统计', end: usageStatus,
-      desc: '使用平台托管账号期间默认自动统计本机 Codex 已观测的 Token 数量、模型与时间；仅在本机解析 Token 计数字段，绝不提取、存储或上传提示词、代码、文件路径及本机个人账号数据。推荐使用 Codex 0.179 及以上版本以获得精准统计。' }),
-    toggleRow('旧版 Codex (< 0.179) 估算统计', 'pref-legacy', legacyDesc, legacyToggle),
-    usageNote)),
+  privacySection,
   updateSection,
   maintSection,
   section('账户', null, h('div', { class: 'card' }, accountRowEl)));
@@ -628,7 +652,7 @@ async function exportDiagnostics() {
 }
 
 async function doLogout() {
-  const ok = await confirmDialog({ title: '退出登录？', body: '退出后将恢复原登录并释放当前设备名额。', confirmLabel: '退出登录', danger: true });
+  const ok = await confirmDialog({ title: '退出登录？', body: '退出后将恢复原登录并释放当前设备名额。' + await restartNote(), confirmLabel: '退出登录', danger: true });
   if (ok) op('logout', () => call('logout'));
 }
 
@@ -791,7 +815,7 @@ function render() {
   // the other pages keep them as notices (contract §1).
   const lc = lifecycleOf(v);
   const ro = isReadOnly(v);
-  const list = notices.items(v, session.coreError, { exclude: S.tab === 'accounts' ? lifecycleTexts(lc) : null, readOnly: ro });
+  const list = notices.items(v, session.coreError, { exclude: S.tab === 'accounts' ? lifecycleTexts(lc) : null, readOnly: ro, egress: session.egressNotice });
   for (const [id, slot] of Object.entries(slots)) {
     renderNoticeSlot(slot, id === S.tab ? list : [], notices.page, noticeHandlers);
   }

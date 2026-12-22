@@ -229,6 +229,8 @@
   ]
 }
 ```
+> `accounts[].proxyRev` 仅平台管理员可见，代理有任何改动时都会变化，包括 `proxyUrl` 中隐去的登录信息。它不能还原代理内容。
+>
 > 注意：`quota` 字段如果从未探测过，为 `null`；前端展示为“未探测”。`accounts` 在租户视角下不会暴露 `proxyUrl` 和非本租户账号池的账号。
 >
 > 号池有效期字段：
@@ -269,9 +271,28 @@
 
 ## 3. 账号接入与管理接口（仅平台管理员 `role == "platform"`）
 
-独享账号使用单独的 [录入、授权、查额和分配接口](exclusive/admin.md#接口约定)。`GET /api/state` 可额外返回 `exclusiveAccounts` 和 `tenants[].hasExclusiveHistory`。快照的 `serverTime` 保留到毫秒，客户端应按 RFC3339 解析可选的小数秒。这些账号不计入旧 `accounts`、号池或旧授权。设备码查询和取消沿用 3.1 的路径，独享流程仅允许发起登录的管理员会话操作。
+独享账号使用单独的 [录入、授权、查额和分配接口](exclusive/admin.md#接口约定)。`GET /api/state` 可额外返回 `exclusiveAccounts` 和 `tenants[].hasExclusiveHistory`。快照的 `serverTime` 保留到毫秒，客户端应按 RFC3339 解析可选的小数秒。这些账号不计入旧 `accounts`、号池或旧授权。管理员快照含 `accountLoginFlows: true`，供控制台确认新接口可用。新旧授权入口均绑定发起管理员的当前浏览器会话。
 
-### 3.1 方式一：设备码登录（推荐，服务器免浏览器）
+### 账号授权进度
+
+控制台的五个入口默认选中授权链接，点击主按钮才发起。设备码和独享链接最长等待 15 分钟，号池链接 30 分钟。独享以卡片截止时间和授权截止时间中更早者为准。仅设备码由服务器轮询上游。
+
+| 接口 | 行为 |
+|---|---|
+| `POST /api/admin/exclusive/{id}/authorize` | 原设备码入口，沿用空体、`null`、`{}` 或传启动参数。 |
+| `POST /api/admin/exclusive/{id}/pkce/start` | HTTPS，提交 `{}` 或启动参数。只认路径中的独享记录，响应字段与号池链接启动相同。 |
+| `POST /api/admin/exclusive/{id}/pkce/complete` | HTTPS，字段同号池完成接口。202 表示已受理。请按原编号查进度，收到 `completed` 后再看原卡的额度核验结果。 |
+| `POST /api/accounts/login/flows/lookup` | 传 `{"requestId":"…"}`，用于启动响应丢失后定位进度。 |
+| `GET /api/accounts/login/flows/{flowId}` | 返回 `flowId`、`method`（`pkce` 或 `device`）、`status`、`canCancel`、`expiresAt` 及可选 `accountId`、`reason`、`error`。不返回授权材料。 |
+| `POST /api/accounts/login/flows/{flowId}/cancel` | 提交 `{}`。200 和 `status=cancelled` 才确认已取消。处理中或终态不可取消时返回 409 和当前阶段。 |
+
+- 启动参数均可省略。`requestId` 在当前会话中标识一次明确发起，限定 1–96 位英文字母、数字、下划线或短横线。相同编号和参数只返回已有进度，改变参数返回 409。`replaceFlowId` 必须指向当前会话、同目标、同配置下的等待项。新挑战准备成功后才替换旧项。
+- 每张独享卡或每个号池重登账号只接受一个活动授权。冲突返回 409 和 `flow_busy`，仅原会话可收到 `flow` 进度。不同号池新增任务互不占用。未登录返回 401，非管理员返回 403，跨会话读写流程或找不到流程均返回 404。
+- `starting`、`pending` 允许取消。`completing` 表示已经受理，禁止再次兑换。`completed` 表示已保存。`cancelled`、`expired`、`failed` 表示已结束，`reason=check_result` 时需核对账号列表。终态自结束起保留 10 分钟。登记和互斥均在单进程内，服务重启后先核对列表。
+- 回填仅接受 16 KiB 内的一个 JSON 对象。回调必须为 HTTP 本机 `localhost:1455` 或 `127.0.0.1:1455` 的 `/auth/callback`，含唯一非空 `code` 和 `state`。格式错误或本次 `state` 不匹配返回 400，不消耗原流程。提交结果未知时只查进度，不自动重交。
+- 保存事务复核原会话、权限和目标版本。登出或失权先提交时不再写入本次授权。已保存的账号不受登出影响。请勿记录链接、回调、设备码或凭据。
+
+### 3.1 设备码登录
 
 - **`POST /api/accounts/login/device/start`**
   - 请求：`{"label": "主号-02", "proxyUrl": "", "dispatchMode": "share", "reauthAccountId": ""}`（`reauthAccountId` 非空时用于对 `needs_relogin` / `lease_lost` 账号重新登录）
@@ -285,7 +306,7 @@
       "expiresAt": "2026-12-19T15:25:00Z"
     }
     ```
-- **`GET /api/accounts/login/device/{flowId}`**（前端每 3 秒轮询直到非 `pending`）
+- **`GET /api/accounts/login/device/{flowId}`**（旧设备客户端兼容接口，等待时仅原会话可读取设备码）
   - 响应 `200`：
     ```json
     {
@@ -301,26 +322,30 @@
     ```
     - `status` 枚举：`pending` | `completed` | `failed` | `cancelled`
 - **`POST /api/accounts/login/device/{flowId}/cancel`**
-  - 请求：`{}` -> 响应 `200`：`{"ok": true}`
+  - 提交 `{}`，取消成功返回 `200` 和 `ok=true`。不能取消时按上述进度语义返回 409。
 
-### 3.2 方式二：1455 回调 URL 粘贴（PKCE S256）
+### 3.2 授权链接（默认，PKCE S256）
 
 - **`POST /api/accounts/login/pkce/start`**
   - 请求：`{"label": "主号-03", "proxyUrl": "", "dispatchMode": "share", "reauthAccountId": ""}`
   - 响应 `200`：
     ```json
     {
-      "flowId": "pkce_xxx",
+      "flowId": "flow_xxx",
       "authorizeUrl": "https://auth.openai.com/oauth/authorize?...",
       "redirectUri": "http://localhost:1455/auth/callback",
       "expiresAt": "2026-12-19T15:40:00Z"
     }
     ```
 - **`POST /api/accounts/login/pkce/complete`**
-  - 请求：`{"flowId": "pkce_xxx", "callbackUrl": "http://localhost:1455/auth/callback?code=...&state=..."}`
+  - 请求：`{"flowId": "flow_xxx", "callbackUrl": "http://localhost:1455/auth/callback?code=...&state=..."}`
   - 响应 `200`：`{"ok": true, "accountId": "acc_xxx", "email": "...", "planType": "plus"}`
 
-### 3.3 方式三：导入 `auth.json` / sub2api 凭据 JSON
+号池链接沿用同步完成，200 才表示已保存。已消费的流程返回 409，提交响应丢失时可走通用进度查询。
+
+### 3.3 导入 `auth.json` / sub2api 凭据 JSON
+
+只支持号池。指定 `reauthAccountId` 时限单条，并与两种交互授权共用重登互斥。批量新增逐条处理。部分成功时返回 200、`ok=false`、`imported` 和 `failed`，以 `index` 标明原条目序号。已提交项不会因后续会话失效回滚。
 
 - **`POST /api/accounts/import`**
   - 请求：
@@ -345,10 +370,42 @@
   - 请求：`{}` -> 响应 `200`：`{"ok": true, "generation": 5, "atExpiresAt": "..."}`
 - **`POST /api/accounts/{id}/check-usage`**：立即探测 `/backend-api/wham/usage` 额度
   - 请求：`{}` -> 响应 `200`：`{"ok": true, "quota": {...}}`
-- **`POST /api/accounts/{id}/mark-lost`**：强制将失联租约账号标记为 `lease_lost`（并向设备下发清除队列）
+- **`POST /api/accounts/{id}/mark-lost`** 将失联租约账号标记为 `lease_lost`。已尝试下发的租约通知原设备补办归还。
   - 请求：`{"reason": "设备离线超时"}` -> 响应 `200`：`{"ok": true}`
-- **`DELETE /api/accounts/{id}`**：删除空闲/异常账号（存在活跃授权时返回 `409`）
+- **`DELETE /api/accounts/{id}`** 保留旧版号池入口。使用中、待命或归还中返回 `409`。允许删除时会保留历史并默认请求撤销登录。
   - 响应 `200`：`{"ok": true}`
+
+### 删除托管账号
+
+以下接口只允许平台管理员会话。未登录返回 `401`，普通用户返回 `403`。号池账号和独享卡使用相同的内部 ID 路径。成功响应设置 `Cache-Control: no-store`。
+
+| 接口 | 行为 |
+| --- | --- |
+| `GET /api/accounts/{id}/deletion` | 预览，在本地事务中演练后回滚。未知 ID 返回 `404`。已删除的 ID 返回原删除记录。 |
+| `POST /api/accounts/{id}/deletion` | 确认并返回删除记录。重复请求不会再次通知、撤销或更改原决定。 |
+| `GET /api/account-deletions?limit=25&offset=0&attention=0` | 返回 `records`、当前筛选的总数 `total`、全部需处理数 `attention`。按删除时间倒序，同秒按 ID 排序。每页 1 至 100 条，偏移量非负。`attention=1` 只看重试中和失败的记录。 |
+
+预览含 `id`、`kind`（`share`、`lease`、`exclusive`）、`label`、`email`、`planType`、`mode`、`revokeAvailable`、`impactVersion` 和下列列表。按需返回 `accessExpiresAt`、`ownerId`、`serviceEndsAt`、`passwordViewedAt`。时间使用 RFC 3339。
+
+- `users[]` 列出受影响的用户和绑定，含 `tenantId`、`name`、`accessMode`、`bound` 和 `devices[]`。每台设备可能有多条历史租约，使用 `grantId` 区分。设备记录的 `status` 是删除时的授权状态。
+- `pools[]` 含 `id`、`name` 和 `noAvailable`。该提示是删除当时的库存估算，不保证任何用户可用。
+- `pendingRequests[]` 是将结束的换号申请 ID。`budgets[]` 是将停用并保留的单号规则，含 `id`、`state`、`version`。
+
+确认使用 `application/json`，传回预览中的 64 位十六进制 `impactVersion`。可选的 `reason` 最多 200 个字符，只给管理员查看。`revokeUpstream` 默认 `true`。未知字段、无效摘要和超长原因返回 `400`。请求中不传账号凭据或替代账号。
+
+```json
+{
+  "impactVersion": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "reason": "结束托管",
+  "revokeUpstream": true
+}
+```
+
+确认时影响范围或管理员登录授权已变化，返回 `409`。重新获取预览并请管理员再次确认。普通续签和最近在线时间变化不要求再次确认。响应丢失时可用同一请求重试。
+
+记录额外包含 `deletedAt`、`actor`、可选的 `reason` 和 `revokeStatus`。`skipped` 表示取消勾选，`unavailable` 表示没有可撤销登录，`pending` 等待执行，`retry` 退避重试，`accepted` 上游请求获 2xx 响应，`failed` 处理失败。管理员的 `/api/state` 在存在重试或失败时给出 `summary.deletionAttention`。
+
+历史列表另外更新设备的 `lastSeenAt`、`returnedAt` 和 `cleanup`。`not_sent` 表示无下发记录，`unconfirmed` 没有清理证据，`awaiting_return` 等待补办，`returned` 已收到回执，`revoked` 设备被吊销。上游响应和设备回执都不能证明所有应用已经退出。
 
 ---
 
@@ -448,6 +505,9 @@
 所有 Agent 端点仅部署在独立的 TLS 1.3 mTLS 监听端口（`ClientAuth: RequireAnyClientCert`），应用层按客户端证书 SHA-256 指纹核对设备身份与永久吊销表。
 
 ### HTTP 端点
+
+**已关闭租约的补办归还**。以下普通归还流程只适用于开放的租约。若原租约已因删除、失联、强制收回或重新登录而关闭，且有下发尝试、确认或已暂存的归还，则允许原设备继续完成清理。`GET /agent/v1/lease/return/receipt?grantId=...` 在等待时返回 `returning`，收到 `wiped=true` 和正代际后返回 `returned`。可附 `generation` 查询指定代际的回执。阶段一可只传原授权 ID、账号 ID 和代际。服务端忽略旧客户端附带的凭据，不恢复账号或刷新权。原关闭时间与原因保留，补办时间单独记录。设备身份和租户归属仍须匹配。
+
 - **`POST /agent/v1/register`**：使用一次性注册码绑定设备 Ed25519 证书指纹（已被吊销的证书指纹永久禁止重新注册）。
 - **`GET /agent/v1/state`**：核对设备状态与当前活跃授权。成功查询会更新门户设备在线时间，不延长独占授权（401 表示确认吊销/未注册，403 表示证书无效或过期）。可选请求头 `X-ACCTS-Local-State` 仅允许 `installed`、`clean`、`switching`、`cleanup`、`conflict`、`unconfirmed`。门户设备的 `localState` 另可为 `stopped_cleanup`，表示派发停用且本机仍待清理。上报不改变授权，过期后不用于推断本机已清理。
 - **`POST /agent/v1/lease/return/upload`**（两阶段归还 · 阶段 1）：
@@ -599,3 +659,47 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 - `mode=tokens` 支持 `once`、`day`、`week`、`month`。`mode=plan` 只支持 `week`，同时填写 `plan`（`plus`、`pro100`、`pro200` 或 `pro500`）及 `basisPoints`（2500 代表 25%）。尚无有效基准时不能执行套餐。更改周期、计量方式或档位时通过 `next` 返回下期配置。
 - 规则包含 `limit`、`used`、`remaining`、`warning`、`status`。状态有 `ok`、`waiting`、`exhausted`、`pending`、`stale`、`frozen`、`off`。提醒值为 0、80、95、100。等待时可读取 `waitMessage` 和 `nextCheckAt`，管理员另可见待清理、冲突和不兼容设备数。
 - 设备 v2 在 `verify` 时声明 `budgetCapable`。`wipe` 原因包括 `budget_wait`、`budget_exhausted` 和 `budget_unavailable`。仅匹配当前已核验授权的 `budget_wait` 可创建等待意图，`reqId` 为规则 ID。恢复时 `verify` 和 `allocate` 必须携带同一 `budgetResumeId`，服务端按规则、周期、设备和权限再次检查。手动换号结果 `status=waiting` 表示正在等同池账号。
+
+## 出口 IP 观测
+
+规则见[设计](egress-ip/README.md)，参数和入口要求见[部署与维护](egress-ip/operations.md)。未启用时，设备接口返回 `{"enabled":false,"retryAfterMs":600000}`，管理接口返回 `{"enabled":false,"serverTime":"…"}`。时间为带毫秒的 RFC 3339 UTC。完整地址只出现在下面的 `current` 和 `history` 中，不进入 `/api/state`、用户门户和设备响应。
+
+### 设备接口
+
+| 方法 | 路径 | 认证与结果 |
+|---|---|---|
+| POST | `/api/agent/egress/session` | 主站和 mTLS 网关，使用设备原有认证。请求 `{"session":"可选，续票时传当前会话"}`，返回 `{enabled, session, renewAfterMs, retryAfterMs, entries:[{family, origin, ticket}]}`。`session` 与传入的一致时只换票、轮次继续，不一致时从第 1 轮重新开始。每台设备 10 分钟内最多 120 次，超出返回 429 |
+| POST | `/api/agent/egress/session/end` | 同上。请求 `{"session":"…"}`。软件退出时调用，不影响其他会话 |
+| POST | `/api/agent/egress/observe` | 仅主站监听，`Authorization: Bearer <观测票>`。请求只有 `{"round_seq":1}`，不接受地址、时间或设备。已落库或重复时返回 204 |
+| GET | `/api/agent/egress/check` | 服务端自检专用，外部请求一律 404 |
+
+观测票只在一个入口、一个地址族和一个会话内有效，10 分钟过期，不能读取任何内容。`observe` 的失败响应带 `code`：
+
+| 状态 | `code` | 客户端处理 |
+|---|---|---|
+| 401 | `ticket` | 票无效或已过期，重新协商后补发本轮 |
+| 409 | `late` | 本轮已结算，忽略 |
+| 409 | `resync` | 轮次与服务器不符，开始新会话 |
+| 422 | `source` | 连接没有该族的公网来源，等下一轮 |
+| 429 | — | 按 `Retry-After` 等待，每票每分钟 30 次 |
+| 408、503 | `unavailable` | 暂时无法写入，等下一轮 |
+
+### 管理接口
+
+仅平台会话。无会话返回 401，普通用户返回 403。响应均为 `Cache-Control: private, no-store`。
+
+- **`GET /api/admin/egress/current`**：传 `tenantId`，或最多 200 个以逗号分隔的 `deviceIds`，二选一。
+  - 返回 `{enabled, problem, serverTime, revision, entries, geo, devices, past}`。`revision` 和 `past`（已退出但仍有记录的设备）只在按用户查询时返回。
+  - 历史记录全部清除后，`revision` 可以省略，等价于零。`past` 省略时表示没有可选的已退出设备。原选中的设备消失后，管理页清除该筛选，按一次新的查看记录审计。
+  - `entries[].state` 为 `ok`、`problem`（附 `reason`）、`unknown`（尚未自检）或 `unconfigured`，`checkedAt` 为最近一次自检时间。
+  - `devices[].active` 表示设备已登录且用户未暂停。
+  - `devices[].families[].state` 为 `seen`（附 `ip`、`place`、`firstSeen`、`lastSeen`）、`waiting`（本轮待测）、`unknown`（附 `since`）、`stopped`、`never`（从未上报）或 `unconfigured`。`record` 对应历史中未结束的记录。早于 180 天的 `firstSeen` 和 `since` 不返回。
+- **`GET /api/admin/egress/history`**：必传 `tenantId`，可选 `deviceId`、`family`（4 或 6）、`days`（1 至 180）、`limit`（默认 20，最多 100）、`cursor`。
+  - 返回 `{enabled, records, next, total, totalMore, revision, from, asOf}`，按开始时间倒序。`next` 只能用于相同的查询条件。
+  - 翻页固定原始查询时刻 `asOf`，同时按当前服务端时间执行 180 天的保留限制。清理时被裁剪的记录可能再次出现在后页，管理页按记录 ID 去重。
+  - 记录的 `kind` 为 `address` 或 `gap`，`event` 为 `first`、`change`、`resume`（断档后恢复）、`restart`（停止后重新开始）、`gap`、`absent`（开始后从未观测到）。`startedBeforeWindow` 表示真正的开始早于查询范围，此时不返回更早的地址。
+  - 混用其他用户的设备或游标返回 400，用户不存在返回 404，正在清除返回 409。从未上报的设备返回空列表。
+- **`GET /api/admin/egress/views`** 返回 `{enabled, views}`。仅平台管理员可读。即使观测已停用，仍可查看最近 200 条查看记录，字段同 `auditLogs`。这些记录不占用 `/api/state` 的 `auditLogs`。观测未启用且没有查看记录时，管理台隐藏此入口。
+  打开普通审计页时用 `?summary=1`，只返回 `{enabled, hasViews}`。选中「出口 IP 查看记录」后再请求明细。
+
+前两个接口在返回数据前写入审计，写入失败则不返回数据。已打开的页面自动刷新时传 `poll=1`，按会话和目标合并为一条「自动刷新 N 次」，最长一小时写一次。翻页、换用户或换一批设备不算刷新，单独记录。

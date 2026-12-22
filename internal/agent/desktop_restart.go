@@ -10,40 +10,37 @@ import (
 	"time"
 )
 
-// DesktopApp identifies a currently running ChatGPT or Codex desktop app bundle.
+// DesktopApp identifies a currently running ChatGPT or Codex desktop app.
 type DesktopApp struct {
 	Name string // "ChatGPT" | "Codex"
-	Path string // e.g. "/Applications/ChatGPT.app"
+	Path string // what reopens it, e.g. "/Applications/ChatGPT.app"
 	PIDs []int
 }
 
+// Closing ChatGPT for Windows from outside skips its own question about running
+// tasks. On a Mac it quits normally and can still ask.
+var desktopCannotAsk = runtime.GOOS == "windows"
+
 // DesktopController abstracts stopping and relaunching running desktop apps for testability.
 type DesktopController interface {
-	StopRunning() ([]DesktopApp, error)
+	// StopRunning asks the apps to quit and returns those that did. Without
+	// interrupt it leaves an app alone that would drop a running task unasked.
+	StopRunning(interrupt bool) ([]DesktopApp, error)
 	Relaunch(apps []DesktopApp) error
 }
 
 type noopDesktopController struct{}
 
-func (noopDesktopController) StopRunning() ([]DesktopApp, error) { return nil, nil }
-func (noopDesktopController) Relaunch([]DesktopApp) error        { return nil }
+func (noopDesktopController) StopRunning(bool) ([]DesktopApp, error) { return nil, nil }
+func (noopDesktopController) Relaunch([]DesktopApp) error            { return nil }
 
-// DefaultDesktopController returns the macOS desktop controller in production
-// and a no-op controller on non-darwin OSes or under `go test`.
+// DefaultDesktopController returns the controller of this platform. Tests get
+// a no-op one, so they can never close the ChatGPT of whoever runs them.
 func DefaultDesktopController() DesktopController {
-	if runtime.GOOS != "darwin" || testing.Testing() {
+	if testing.Testing() {
 		return noopDesktopController{}
 	}
-	return NewMacDesktopController()
-}
-
-// MacDesktopController only manages desktop apps in the current login session.
-type MacDesktopController struct {
-	GracefulTimeout time.Duration
-}
-
-func NewMacDesktopController() *MacDesktopController {
-	return &MacDesktopController{GracefulTimeout: 4 * time.Second}
+	return newPlatformDesktopController()
 }
 
 func invalidateDesktopRunningCache() {
@@ -131,6 +128,12 @@ func FormatDesktopAppNames(apps []DesktopApp) string {
 // If immediate is false and Debounce > 0, rapid consecutive mutations keep the app stopped
 // and coalesce into a single relaunch once writes settle.
 func (m *DesktopManager) Run(immediate bool, mutate func() error) error {
+	return m.RunWithInterrupt(immediate, true, mutate)
+}
+
+// RunWithInterrupt is Run with explicit control over whether StopRunning may
+// interrupt an application that cannot ask about running tasks (e.g. Windows).
+func (m *DesktopManager) RunWithInterrupt(immediate, interrupt bool, mutate func() error) error {
 	if m == nil {
 		return mutate()
 	}
@@ -150,7 +153,7 @@ func (m *DesktopManager) Run(immediate bool, mutate func() error) error {
 	debounce := m.Debounce
 	m.mu.Unlock()
 
-	stopped, stopErr := m.ctrl.StopRunning()
+	stopped, stopErr := m.ctrl.StopRunning(interrupt)
 	merged := mergeDesktopApps(carried, stopped)
 
 	if stopErr != nil {

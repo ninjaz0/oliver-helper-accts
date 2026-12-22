@@ -146,7 +146,7 @@ func ServeUnix(ctx context.Context, c *Core, socketPath string) error           
 |---|---|---|
 | 状态目录锁 | `flock_windows.go`：`LockFileEx(EXCLUSIVE \| FAIL_IMMEDIATELY)`，参考 Magpie `internal/filelock` | [flock_other.go](../internal/agent/flock_other.go) 是空实现 |
 | 子进程不弹黑框 | 所有 `exec.Command` 改走一个 helper，Windows 下设置 `CREATE_NO_WINDOW` | `desktop.go` 的 `--version` 探测会弹出控制台窗口 |
-| 桌面端进程 | `desktop_proc_windows.go`：`OpenProcess` / `GetExitCodeProcess` / `TerminateProcess`；Windows v1 **只显示“请重启 ChatGPT”提示，不自动重启** | [desktop_proc_other.go](../internal/agent/desktop_proc_other.go) 全部是空操作；`desktop_restart.go` 只支持 darwin |
+| 桌面端进程 | `desktop_proc_windows.go` 与 `desktop_control_windows.go`：校验当前会话、用户 SID 与包/签名身份，只申请查询与等待权限，通过 `WM_QUERYENDSESSION` / `WM_ENDSESSION`（`ENDSESSION_CLOSEAPP`）正常请求退出并等待主进程与内置后端退出，不强杀，写入后按原应用重开（详见[后台运行说明](agent-lifecycle.md#归属冲突如何处理)） | macOS 与 Windows 均已接入自动重启；Linux 无桌面客户端，保持空操作 |
 | `auth.json` 替换 | `codex.go` 的 `replaceFile` 已经有 Windows 重试（10→80ms）；补测试：目标被另一个句柄打开时能成功；必要时改成 `ReplaceFileW`，并先解析软链接（参考 CC Switch `commit_staged`） | 已有部分处理 |
 | 文件权限 | **Windows 上 `0600` / `0700` 基本不起作用**。状态目录放在 `%APPDATA%\oliver-accts`，默认只有本用户可访问；`device.pem` 和 `device-token` 另外显式设置只允许当前用户 SID 的 DACL | 现在依赖 Unix 权限位 |
 | Unix socket | Windows 版不监听 socket；`ServeUnix` 只在 unix 平台编译 | `ipc_peer_other.go` 直接报错，不影响 |
@@ -253,7 +253,7 @@ macOS 在独立进程中管理登录凭据和私钥，Windows 首版由同进程
 3. 切到个人账号再切回 → 个人暂存没有丢失。
 4. 独占模式归还：上传 → 清理 → 完成；中途断网后能重试。
 5. 证书续期；被吊销后自动恢复原登录。
-6. ChatGPT 桌面端运行时切换 → 出现提示（Mac 上会自动重启桌面端）。
+6. ChatGPT 桌面端运行时一键上号/切号/退出登录 → macOS 与 Windows 均自动正常退出并重新打开。Windows 真机验收时另需检查窗口隐藏到后台、应用拒绝退出、超时与内置后端进程仍在运行时的保留现场行为，确认不强杀进程且不误关独立的 Codex CLI。
 7. 再启动一个实例 → 已有实例的窗口被唤起，没有出现第二个托盘图标。
 8. macOS 分别验证菜单栏和后台登录项的四种组合及系统撤回许可。Windows 验证托盘自启。
 9. macOS 后台模式仅退出界面后，后台继续持锁。停止成功后后台释放锁，重启不接回原账号。用第二个锁请求验证互斥。另跑[后台恢复验收清单](agent-lifecycle.md)。

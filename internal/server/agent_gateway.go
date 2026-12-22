@@ -18,6 +18,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"github.com/ninjaz0/oliver-helper-accts/internal/egress"
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
@@ -69,12 +70,16 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /agent/v1/usage/config", wrap(s.handleAgentUsageConfig))
 	mux.HandleFunc("POST /agent/v1/usage/batches", wrap(s.handleAgentUsageBatches))
 	mux.HandleFunc("POST /agent/v1/usage/status", wrap(s.handleAgentUsageStatus))
+	// Exit address observation: only tickets come from here.
+	mux.HandleFunc("POST "+egress.SessionPath, wrap(s.handleEgressSession))
+	mux.HandleFunc("POST "+egress.EndPath, wrap(s.handleEgressEnd))
 }
 
 // AgentHandler serves the dedicated mTLS Agent API & bidirectional WebSocket stream.
 func (s *Server) AgentHandler() http.Handler {
 	mux := http.NewServeMux()
 	s.registerAgentRoutes(mux)
+	s.registerEgressRoutes(mux)
 	return s.trackRequests(mux.ServeHTTP)
 }
 
@@ -191,6 +196,7 @@ func (s *Server) handleAgentLogout(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
+	s.endEgressDevice(dev.ID)
 	s.hub.DisconnectWithCode(dev.ID, hub.CloseCodeDeviceRevoked, "device logged out", nil)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -276,6 +282,9 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Taken before the grants are read. A device compares it with the time of
+	// a stream decision to tell which of the two knows the newer term.
+	serverTime := s.store.Now().UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)
 	g, valid, err := s.store.CheckActiveGrantValid(dev.ID)
 	if err != nil {
 		writeStoreErr(w, err)
@@ -295,7 +304,7 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 	}
 	s.addAgentSwapState(resp, dev)
 	// Clients time expiry and quota resets against the server clock.
-	resp["serverTime"] = s.store.Now().UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)
+	resp["serverTime"] = serverTime
 	state, err := s.store.ExclusiveState(dev.TenantID, dev.ID)
 	if err != nil {
 		writeStoreErr(w, err)
@@ -317,9 +326,16 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 			g.Status = store.GrantStatusReturning
 		}
 		acc, err := s.store.DeliveryAccount(g.AccountID, g.TenantID)
-		// A card that just stopped being deliverable is about to be revoked.
-		// Its list read must still succeed.
-		if err != nil && !(store.IsExclusiveID(g.AccountID) && errors.Is(err, store.ErrConflict)) {
+		// A deletion can commit between reading the grants and looking up
+		// the account. Do not turn that race into a device-wide 404.
+		if errors.Is(err, store.ErrNotFound) {
+			current, listErr := s.store.ListOpenGrantsForDevice(dev.ID)
+			if listErr != nil {
+				writeStoreErr(w, listErr)
+				return
+			}
+			resp["grants"] = current
+		} else if err != nil && !(store.IsExclusiveID(g.AccountID) && errors.Is(err, store.ErrConflict)) {
 			writeStoreErr(w, err)
 			return
 		}
@@ -453,18 +469,29 @@ func (s *Server) handleAgentLeaseReturnHTTP(w http.ResponseWriter, r *http.Reque
 		writeStoreErr(w, err)
 		return
 	}
-	if g == nil || g.ID != msg.GrantID || g.AccountID != msg.AccountID {
-		// Idempotent phase-2 confirm: if this exact lease already completed on the server
-		// (e.g. previous HTTP response was lost on the wire), return 200 OK instead of 409.
-		if r.URL.Path == "/agent/v1/lease/return/confirm" && body.Wiped != nil && *body.Wiped {
-			receipt, rerr := s.store.LeaseReturnReceipt(dev.ID, msg.GrantID, msg.Generation)
-			if closed, cerr := s.store.IsGrantClosedForDevice(msg.GrantID, msg.AccountID, dev.ID); cerr == nil && closed && rerr == nil && receipt.Status == "returned" && msg.Generation == receipt.FinalGeneration {
-				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "returned"})
-				return
-			}
+	current := g != nil && g.ID == msg.GrantID && g.AccountID == msg.AccountID
+	if !current {
+		// A closed lease can finish cleanup on its original device, even if
+		// that device already holds a different grant. Never touch the latter.
+		closed, err := s.store.IsGrantClosedForDevice(msg.GrantID, msg.AccountID, dev.ID)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
 		}
-		writeErr(w, http.StatusConflict, "请求与设备当前授权不匹配")
-		return
+		receipt, err := s.store.LeaseReturnReceipt(dev.ID, msg.GrantID, 0)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		if closed && r.URL.Path == "/agent/v1/lease/return/confirm" && body.Wiped != nil && *body.Wiped &&
+			receipt.Status == "returned" && msg.Generation == receipt.FinalGeneration {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "returned"})
+			return
+		}
+		if !closed || !receipt.Late || r.URL.Path == "/agent/v1/lease/return" {
+			writeErr(w, http.StatusConflict, "请求与设备当前授权不匹配")
+			return
+		}
 	}
 	status := "returned"
 	switch {
@@ -476,7 +503,7 @@ func (s *Server) handleAgentLeaseReturnHTTP(w http.ResponseWriter, r *http.Reque
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "generation": gen})
 		return
-	case g.Kind == store.GrantShare:
+	case current && g.Kind == store.GrantShare:
 		if msg.Reason == "stop" {
 			_, _, err = s.store.SwitchActiveGrant(dev.ID, "", "stop")
 		} else {
@@ -486,7 +513,7 @@ func (s *Server) handleAgentLeaseReturnHTTP(w http.ResponseWriter, r *http.Reque
 			status = store.GrantStatusRevoked
 		}
 	case r.URL.Path == "/agent/v1/lease/return/confirm":
-		err = s.store.ConfirmLeaseReturnWipe(g.ID, g.AccountID, dev.ID, msg.Generation, body.Wiped != nil && *body.Wiped, msg.Reason)
+		err = s.store.ConfirmLeaseReturnWipe(msg.GrantID, msg.AccountID, dev.ID, msg.Generation, body.Wiped != nil && *body.Wiped, msg.Reason)
 	case body.Wiped != nil && !*body.Wiped:
 		err = store.ErrConflict
 	default:
@@ -503,9 +530,9 @@ func (s *Server) handleAgentLeaseReturnHTTP(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": status})
-	if msg.Reason != "stop" {
+	if current && msg.Reason != "stop" {
 		if g.Kind == store.GrantLease {
-			s.afterLeaseReturn(dev.ID, g.AccountID)
+			s.afterLeaseReturn(dev.ID, g.ID, g.AccountID)
 		} else {
 			s.hub.Retire(dev.ID, s.hub.Current(dev.ID))
 		}
@@ -581,10 +608,14 @@ func writeAgentFrame(ctx context.Context, conn *websocket.Conn, msg hub.ServerMe
 	wctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if msg.Decision != "" {
+		verifyBy := ""
+		if msg.VerifyBy != nil {
+			verifyBy = *msg.VerifyBy
+		}
 		return wsjson.Write(wctx, conn, map[string]any{
 			"type": msg.Type, "reqId": msg.ReqID, "decision": msg.Decision, "deviceId": msg.DeviceID, "tenantId": msg.TenantID,
 			"grantId": msg.GrantID, "accountId": msg.AccountID, "mode": msg.Mode, "deviceSeq": msg.DeviceSeq, "generation": msg.Generation,
-			"serverTime": msg.ServerTime, "endsAt": msg.EndsAt, "connId": msg.ConnID,
+			"serverTime": msg.ServerTime, "endsAt": msg.EndsAt, "verifyBy": verifyBy, "connId": msg.ConnID,
 		})
 	}
 	if msg.Type == "upload_ack" || msg.Type == "return_uploaded" || msg.Type == "return_confirmed" {
@@ -630,15 +661,30 @@ func (s *Server) writeAgentStream(ctx context.Context, conn *websocket.Conn, dev
 			if session.ID != connID || session.Stopped && msg.Decision == "active" {
 				continue
 			}
+			if msg.Decision == "active" && msg.Mode == store.GrantLease {
+				if closed, err := s.store.SessionNeedsCleanup(dev.ID, msg.GrantID); err != nil || closed {
+					continue
+				}
+			}
 			if msg.Decision == "active" && msg.Mode == store.GrantShare {
 				until, err := s.store.BudgetConfirmation(dev.ID, msg.GrantID, msg.DeviceSeq, msg.Type == "heartbeat_ack")
 				if err != nil {
 					continue
 				}
 				if until > 0 {
-					if e, err := time.Parse(time.RFC3339, msg.EndsAt); err != nil || e.Unix() > until {
-						msg.EndsAt = store.FormatTime(until)
+					// Either may be the earlier one, and the term may end first.
+					limit := func(at string) string {
+						if e, err := time.Parse(time.RFC3339, at); err != nil || e.Unix() > until {
+							return store.FormatTime(until)
+						}
+						return at
 					}
+					verifyBy := ""
+					if msg.VerifyBy != nil {
+						verifyBy = *msg.VerifyBy
+					}
+					verifyBy = limit(verifyBy)
+					msg.EndsAt, msg.VerifyBy = limit(msg.EndsAt), &verifyBy
 				}
 			}
 			if msg.Type == "token_push" || msg.Type == "grant_state" {

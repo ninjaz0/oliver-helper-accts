@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
@@ -275,7 +276,7 @@ func (c *Core) initializeLocal() error {
 			return nil
 		}
 		if p.ReceiptStatus == "returned" {
-			if err := c.cleanup(d); err != nil {
+			if err := c.cleanup(d, true); err != nil {
 				return err
 			}
 			if len(c.life.Conflicts) > 0 || c.life.Op != nil {
@@ -300,7 +301,7 @@ func (c *Core) initializeLocal() error {
 	if d.state.Returning && c.life.PendingReturn == nil {
 		c.queueReturn(d.state, "user_return")
 	}
-	return c.cleanup(d)
+	return c.cleanup(d, false)
 }
 
 func baseline(auth, cfg []byte) HomeBaseline {
@@ -387,15 +388,27 @@ func (c *Core) beginOp(kind, gid string, homes []string) error {
 
 // cleanup is resumable even if the previous process never ran a shutdown
 // handler. Pin expected originals before consuming any backup or marker.
-func (c *Core) cleanup(d *Daemon) error {
+// ended means that the hosted login is over or the user explicitly asked for it.
+func (c *Core) cleanup(d *Daemon, ended bool) error {
 	c.freezeUsage()
+	// Asking the app to quit releases lifeMu. An answer that arrives then can
+	// still bring the deadline of a deferred cleanup forward.
+	if ended {
+		c.desk.waitConfirm = nil
+	} else if c.confirm != nil {
+		c.desk.waitConfirm = c.confirm
+	}
 	c.confirm = nil
-	return c.restoreHomes(d, false)
+	err := c.restoreHomes(d, false, ended)
+	if c.life.Op == nil {
+		c.desk.waitConfirm = nil
+	}
+	return err
 }
 
 // restoreHomes is also used within a confirmed identity change. In that case
 // the caller already owns the desktop transition and the new confirmation.
-func (c *Core) restoreHomes(d *Daemon, desktopHeld bool) error {
+func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt bool) error {
 	if c.invalidLife {
 		return errors.New(badState)
 	}
@@ -431,10 +444,10 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld bool) error {
 		}
 	}
 	if len(changing) > 0 && !desktopHeld {
-		if c.desk.phase == "waiting_cleanup" && !c.desk.retry {
+		if c.desk.phase == "waiting_cleanup" && !c.desk.retry && !interrupt {
 			return c.saveLife()
 		}
-		finish, err := c.enterDesktopLocked(context.Background(), "cleanup")
+		finish, err := c.enterDesktopLocked(context.Background(), "cleanup", interrupt)
 		if errors.Is(err, errDesktopBusy) {
 			return c.saveLife()
 		}
@@ -491,6 +504,19 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld bool) error {
 	c.life.ReplacingGrant = ""
 	return c.saveLife()
 }
+
+// isLocalLogin reports whether an auth.json without a marker belongs to this
+// computer, so that a takeover may back it up and put it back later. That needs
+// no ChatGPT account: it may hold an API key, or nothing after a sign-out. Only
+// a login known to come from the server, or an unreadable file, is refused.
+func (c *Core) isLocalLogin(auth []byte, st LocalState) bool {
+	if auth == nil {
+		return true
+	}
+	var doc CodexAuthFile
+	return json.Unmarshal(auth, &doc) == nil && strings.TrimSpace(doc.Tokens.RefreshToken) != vault.PlaceholderRefreshToken && !c.personalStash.isManagedRefreshToken(auth, st)
+}
+
 func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpState, probe bool) error {
 	unknown := errors.New(changedLogin)
 	auth, cfg, err := readHome(h)
@@ -500,11 +526,8 @@ func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpS
 	m, err := ReadMarker(h)
 	b, recorded := c.life.Baselines[h]
 	if errors.Is(err, os.ErrNotExist) {
-		if auth != nil {
-			var doc CodexAuthFile
-			if json.Unmarshal(auth, &doc) != nil || doc.Tokens.RefreshToken == vault.PlaceholderRefreshToken || c.personalStash.isManagedRefreshToken(auth, *st) {
-				return unknown
-			}
+		if !c.isLocalLogin(auth, *st) {
+			return unknown
 		}
 		if recorded && (c.life.TargetGrant != nil || c.life.BudgetWait != nil || c.life.PendingReturn != nil || progress.Phase == "clean" || progress.Phase == "restoring_files") && !c.acceptsBaseline(h, auth, cfg, *st) {
 			return unknown

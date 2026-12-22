@@ -3,7 +3,6 @@ package agent
 import (
 	"maps"
 	"os"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -155,8 +154,12 @@ func (v *SnapshotView) buildDesktop(s LocalSnapshot, now time.Time) {
 			}
 		}
 	}
+	v.RestartsDesktop = desktopCannotAsk && s.Enrolled && s.DesktopRunning && v.Lifecycle.CanEnableHosting && s.ActiveAccount.Source != "cloud"
+	v.RestoreRestartsDesktop = desktopCannotAsk && s.Enrolled && s.DesktopRunning && s.ActiveAccount.Source == "cloud"
 	if v.Notices == nil {
 		v.Notices = v.desktopNotices(s, now)
+	} else if v.RestartsDesktop && v.ExclusiveState == nil {
+		v.Notices = append(v.Notices, DesktopNotice{ID: "desktop_restart", Priority: NoticePriorityHint, Tone: "info", Icon: "info", Text: "ChatGPT 正在运行，切换账号时会自动重启，运行中的任务会中断。"})
 	}
 	if v.ExclusiveState != nil {
 		// The account card has its own sign-in and sign-out buttons.
@@ -196,7 +199,7 @@ func transitionNotice(s LocalSnapshot) DesktopNotice {
 	n := DesktopNotice{ID: "desktop_transition", Priority: NoticePriorityReturn, Tone: "info", Icon: "info", Text: "正在切换账号…"}
 	switch s.Lifecycle.DesktopPhase {
 	case "install", "personal":
-		if s.DesktopRunning && runtime.GOOS == "darwin" {
+		if s.DesktopRunning {
 			n.Text = "正在切换账号，ChatGPT 将自动重新打开。"
 		}
 	case "cleanup":
@@ -223,6 +226,10 @@ func transitionNotice(s LocalSnapshot) DesktopNotice {
 		n.Tone = "warn"
 		n.Icon = "alert-triangle"
 		n.Action = "retry_desktop"
+	}
+	if desktopCannotAsk && strings.HasPrefix(s.Lifecycle.DesktopPhase, "waiting_") {
+		// Closing its window would only hide it.
+		n.Text = strings.TrimPrefix(n.Text, "ChatGPT 未退出，") + "重试会重启 ChatGPT 并中断任务，也可自行按 Ctrl+Q 退出。"
 	}
 	return n
 }
@@ -320,6 +327,9 @@ func (v *SnapshotView) desktopNotices(s LocalSnapshot, now time.Time) []DesktopN
 				out = append(out, DesktopNotice{ID: "last_error", Priority: NoticePriorityError, Tone: "warn", Icon: "alert-triangle", Text: text})
 			}
 		}
+	}
+	if v.RestartsDesktop && v.ExclusiveState == nil { // The exclusive card says so at its button.
+		out = append(out, DesktopNotice{ID: "desktop_restart", Priority: NoticePriorityHint, Tone: "info", Icon: "info", Text: "ChatGPT 正在运行，切换账号时会自动重启，运行中的任务会中断。"})
 	}
 	if s.DesktopHint && s.DesktopRunning && s.Lifecycle.ProtocolVersion != 2 {
 		out = append(out, DesktopNotice{ID: "desktop_hint", Priority: NoticePriorityHint, Tone: "info", Icon: "info", Text: "ChatGPT 正在运行，未生效请重启。", Action: "dismiss_desktop_hint", ActionLabel: "知道了"})

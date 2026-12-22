@@ -107,7 +107,7 @@ func (c *Core) clearChoice() error {
 	if err != nil {
 		return err
 	}
-	return c.prepareShutdownLocked()
+	return c.prepareShutdownLocked(true)
 }
 func (c *Core) selectCloud(id string) (any, error) {
 	c.lifeMu.Lock()
@@ -128,7 +128,7 @@ func (c *Core) selectCloud(id string) (any, error) {
 	if st.GrantID == "" || st.OfflineWiped {
 		// An explicit choice may follow a personal login made since startup.
 		// Capture that login before the network round trip, never afterwards.
-		err = c.cleanup(c.daemon)
+		err = c.cleanup(c.daemon, true)
 		if err == nil && !c.permitted() {
 			err = errors.New(changedLogin)
 		}
@@ -170,9 +170,16 @@ func (c *Core) lifecycleCall(ctx context.Context, method string, raw json.RawMes
 		}
 		c.life.LastStopID = ""
 		c.life.Receipt = ""
-		c.life.Epoch++
 		// A live session may be promoted without losing its verified target.
-		promote := c.HostMode == "session" && c.parent.Load() && c.life.Intent == "session" && p.Intent == "auto" && c.confirm != nil
+		// If that got stuck on the way, a retry goes on with the same target.
+		// Any other choice since then has moved the epoch.
+		promote := c.HostMode == "session" && c.parent.Load() && p.Intent == "auto" &&
+			(c.life.Intent == "session" && c.confirm != nil || c.promoteEpoch != 0 && c.promoteEpoch == c.life.Epoch && c.life.TargetGrant != nil)
+		c.life.Epoch++
+		c.promoteEpoch = 0
+		if promote {
+			c.promoteEpoch = c.life.Epoch
+		}
 		c.life.Intent = p.Intent
 		if !promote {
 			c.life.TargetGrant = nil
@@ -182,7 +189,7 @@ func (c *Core) lifecycleCall(ctx context.Context, method string, raw json.RawMes
 		if err != nil {
 			return nil, err
 		}
-		if err := c.prepareShutdownLocked(); err != nil {
+		if err := c.prepareShutdownLocked(true); err != nil {
 			return nil, err
 		}
 		if promote {
@@ -212,7 +219,7 @@ func (c *Core) lifecycleCall(ctx context.Context, method string, raw json.RawMes
 				delete(c.life.Conflicts, path)
 			}
 		}
-		err = c.cleanup(c.daemon)
+		err = c.cleanup(c.daemon, true)
 		resolved := len(c.life.Conflicts) == 0 && c.life.Op == nil
 		c.lifeMu.Unlock()
 		if err != nil {
@@ -279,7 +286,14 @@ func (c *Core) stopHosting(ctx context.Context, id, reason string, retry bool) (
 	l := &c.life
 	same := id != "" && id == l.LastStopID
 	if same && l.PendingReturn == nil {
+		reopen := l.Op == nil && len(c.desk.pending) > 0
 		c.lifeMu.Unlock()
+		// Stopping is done, but the app it closed was not opened again.
+		if reopen {
+			if err := c.finishDesktop(ctx); err != nil {
+				return c.stopResult(), err
+			}
+		}
 		return c.stopResult(), nil
 	}
 	if retry && l.PendingReturn == nil {
@@ -353,7 +367,7 @@ func (c *Core) stopHosting(ctx context.Context, id, reason string, retry bool) (
 		stopped = make(chan bool, 1)
 		go func() { _, e := postJSON(ctx, hc, cfg.ServerURL+"/agent/v1/stop", struct{}{}); stopped <- e == nil }()
 	}
-	err := c.cleanup(d)
+	err := c.cleanup(d, true)
 	clean := err == nil && len(l.Conflicts) == 0 && l.Op == nil
 	c.lifeMu.Unlock()
 	if stopped != nil {

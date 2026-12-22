@@ -75,6 +75,17 @@ test('the card shows the account, its quota, its term and one sign-in button', a
   assert.deepEqual(m.nodes().filter(n => n.tag === 'progress').map(n => n.attrs.max ?? n.max), ['100', '100']);
 });
 
+test('the button says when it interrupts ChatGPT', () => {
+  const warning = /会重启 ChatGPT，运行中的任务会中断/;
+  assert.match(mount({ exclusiveAccounts: [plus()], restartsDesktop: true }).text(), warning);
+  assert.doesNotMatch(mount({ exclusiveAccounts: [plus()] }).text(), warning);
+  // Signing out and changing the account close it as well.
+  for (const installedEmail of [plus().email, 'other@example.test']) {
+    assert.match(mount({ exclusiveAccounts: [plus()], installedEmail, restoreRestartsDesktop: true }).text(), warning);
+    assert.doesNotMatch(mount({ exclusiveAccounts: [plus()], installedEmail }).text(), warning);
+  }
+});
+
 test('untrusted text stays text and Pro has only the weekly window', () => {
   const m = mount({ exclusiveAccounts: [{ ...pro(), email: '<img src=x onerror=alert(1)>' }] });
   assert.ok(m.text().includes('<img src=x') && !m.nodes().some(n => n.tag === 'img'));

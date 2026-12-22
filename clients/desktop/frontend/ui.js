@@ -1093,32 +1093,82 @@ export function installGuards({ onEscape, onCloseShortcut } = {}) {
  * runs after every change. Returns the session object.
  */
 export function createSession(render) {
+  let desktopRead = 0;
+  let updateSeq = 0;
+  let bgSeq = 0;
+  let coreErrSeq = 0;
+  let checkingNotice = false;
+  let noticeAck;
+
+  // The login window explains observation before sign-in. A window that
+  // was already open may learn about the change by push or by refresh.
+  function takeSnapshot(snap) {
+    const signedIn = !s.snap?.enrolled && snap?.enrolled;
+    s.snap = stampSnapshot(snap);
+    if (signedIn) {
+      // Even the first snapshot can arrive after the login window marked
+      // an earlier desktop response as out of date. A background event
+      // alone may also have filled in part of s.desktop.
+      checkingNotice = true;
+      s.refreshDesktop();
+    }
+  }
+
   const s = {
     snap: null,
     desktop: null,
     update: null,
     coreError: '',
     get view() { return s.snap ? s.snap.view : null; },
+    /** Whether a signed-in user still has to be told about exit address observation. */
+    get egressNotice() { return !!(!checkingNotice && s.desktop?.egressNotice && s.snap?.enrolled); },
+    /** Hides that notice for good, after showing the details if wanted. */
+    async egressRead(details) {
+      if (details) call('open_window', { window: 'settings', tab: 'general', section: 'privacy' }).catch(() => {});
+      desktopRead++;
+      checkingNotice = false;
+      s.desktop = { ...s.desktop, egressNotice: false };
+      const ack = noticeAck = call('ack_egress_notice').catch(() => {});
+      render();
+      await ack;
+      if (noticeAck === ack) noticeAck = undefined;
+    },
     async refresh() {
       try {
+        const previous = s.snap;
         const snap = await call('get_snapshot');
-        if (snap) { s.snap = stampSnapshot(snap); render(); }
+        if (snap && previous === s.snap) { takeSnapshot(snap); render(); }
       } catch { /* the next core:push snapshot will catch up */ }
     },
     async refreshDesktop() {
+      const read = ++desktopRead;
+      const uSeq = updateSeq;
+      const bSeq = bgSeq;
+      const eSeq = coreErrSeq;
       try {
-        s.desktop = await call('get_desktop_state');
+        if (noticeAck) {
+          await noticeAck;
+          if (read !== desktopRead) return;
+        }
+        const desktop = await call('get_desktop_state');
+        if (read !== desktopRead) return;
+        s.desktop = bSeq === bgSeq ? desktop : { ...desktop, background: s.desktop?.background };
         applyEnv(s.desktop);
-        if (s.desktop.update) s.update = s.desktop.update;
-        s.coreError = s.desktop.coreError || '';
-        render();
-      } catch { /* keep the previous state */ }
+        if (uSeq === updateSeq && s.desktop.update) s.update = s.desktop.update;
+        if (eSeq === coreErrSeq) s.coreError = s.desktop.coreError || '';
+      } catch {
+        if (read !== desktopRead || !checkingNotice) return;
+        // If the shell cannot confirm, keep the earlier disclosure.
+      }
+      checkingNotice = false;
+      render();
     },
     /** quit_requested handler, set by the page (popover: drawer, settings: modal). */
     onQuitRequested: null,
     /** Applies a get_background_state / set_background_hosting / background_state payload. */
     takeBackground(bg) {
       if (!bg || typeof bg !== 'object') return;
+      bgSeq++;
       s.desktop = { ...(s.desktop || {}), background: bg };
       render();
     },
@@ -1126,7 +1176,7 @@ export function createSession(render) {
     take(res) {
       const snap = res && typeof res === 'object' && res.snapshot ? res.snapshot : res;
       if (snap && typeof snap === 'object' && snap.view && 'connectionState' in snap) {
-        s.snap = stampSnapshot(snap);
+        takeSnapshot(snap);
         render();
       }
       // Apply the pending/conflict state first, then let the caller's normal
@@ -1142,9 +1192,15 @@ export function createSession(render) {
   on('core:push', (msg) => {
     if (!msg) return;
     switch (msg.event) {
-      case 'snapshot': s.snap = stampSnapshot(msg.data); s.coreError = ''; render(); break;
-      case 'update_state': s.update = msg.data; render(); break;
-      case 'core_error': s.coreError = (msg.data && msg.data.message) || '本地服务启动失败'; render(); break;
+      case 'snapshot': {
+        takeSnapshot(msg.data);
+        coreErrSeq++;
+        s.coreError = '';
+        render();
+        break;
+      }
+      case 'update_state': updateSeq++; s.update = msg.data; render(); break;
+      case 'core_error': coreErrSeq++; s.coreError = (msg.data && msg.data.message) || '本地服务启动失败'; render(); break;
       case 'background_state': s.takeBackground(msg.data); break;
       case 'quit_requested': quitRequested(msg.data); break;
       default: break;

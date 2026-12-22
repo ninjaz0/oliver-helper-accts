@@ -1,26 +1,37 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
 var errDesktopBusy = errors.New("ChatGPT 尚未退出，退出后将自动重试")
 
-// All fields except io are protected by lifeMu. Relaunch requests are deliberately
+// A resumed change normally reopens the app itself once it is installed. If
+// the server takes longer than this to answer, reopen without waiting for it.
+const desktopReopenGrace = 10 * time.Second
+
+// All fields except io and asked are protected by lifeMu. Relaunch requests are deliberately
 // process-local: a new login session must never replay an old request to open an app.
 type desktopTransition struct {
-	firstLease *leaseDelivery
-	io         sync.Mutex
-	phase      string
-	retry      bool
-	personal   string
-	cloud      string
-	pending    []DesktopApp
-	reopenAt   time.Time
+	firstLease  *leaseDelivery
+	asked       atomic.Bool   // An explicit account/hosting change by the user is running. Set with opMu held.
+	chosen      bool          // The user started the current stream and is waiting for its login.
+	waitConfirm *confirmation // Retains serverEndsAt while waiting_cleanup defers an offline timeout.
+	io          sync.Mutex
+	phase       string
+	retry       bool
+	personal    string
+	cloud       string
+	pending     []DesktopApp
+	reopenAt    time.Time
 }
 
 // A refused first installation can re-request the same undelivered
@@ -44,7 +55,9 @@ func (c *Core) desktopStatusLocked() string {
 // Called with lifeMu. Do not hold file/lifecycle locks while asking another
 // application to quit. Stop, expiry and connection replacement can preempt us.
 // The returned function runs after the last local write with lifeMu held.
-func (c *Core) enterDesktopLocked(request context.Context, phase string) (func(), error) {
+// Pass interrupt if the user waits for the change or the current login is over.
+// Merely losing contact with the server must not cost them a running task.
+func (c *Core) enterDesktopLocked(request context.Context, phase string, interrupt bool) (func(), error) {
 	t := &c.desk
 	epoch := c.life.Epoch
 	ctx := c.runCtx
@@ -75,7 +88,7 @@ func (c *Core) enterDesktopLocked(request context.Context, phase string) (func()
 	var stopped []DesktopApp
 	var err error
 	if ctx.Err() == nil && request.Err() == nil && (running || c.DesktopRunning()) {
-		stopped, err = c.Desktop.ctrl.StopRunning()
+		stopped, err = c.Desktop.ctrl.StopRunning(interrupt)
 		if err == nil && c.DesktopRunning() {
 			err = errDesktopBusy
 		}
@@ -88,9 +101,7 @@ func (c *Core) enterDesktopLocked(request context.Context, phase string) (func()
 		}
 		// One bounded interval coalesces cleanup + immediate restore, including
 		// the initial cold-start reconciliation. Never wait for the network.
-		if len(t.pending) > 0 && t.reopenAt.IsZero() {
-			t.reopenAt = time.Now().Add(c.Desktop.Debounce)
-		}
+		c.reopenSoonLocked()
 		t.io.Unlock()
 	}
 	if epoch != c.life.Epoch || ctx.Err() != nil || request.Err() != nil || c.handoff.Load() {
@@ -99,10 +110,30 @@ func (c *Core) enterDesktopLocked(request context.Context, phase string) (func()
 	}
 	if err != nil {
 		t.phase = "waiting_" + phase
+		t.reopenAt = time.Time{}
 		finish()
 		return nil, errDesktopBusy
 	}
 	return finish, nil
+}
+
+// scheduleReopenLocked arranges the one outstanding reopen, at most wait from
+// now. There is none while a change is running or waits for the app to quit:
+// whatever ends that change calls this again.
+func (c *Core) scheduleReopenLocked(wait time.Duration) {
+	t := &c.desk
+	if t.phase != "" || len(t.pending) == 0 {
+		return
+	}
+	if at := time.Now().Add(wait); t.reopenAt.IsZero() || at.Before(t.reopenAt) {
+		t.reopenAt = at
+	}
+}
+
+func (c *Core) reopenSoonLocked() {
+	if len(c.desk.pending) > 0 {
+		c.scheduleReopenLocked(c.Desktop.Debounce)
+	}
 }
 
 func (c *Core) retryDesktop() (any, error) {
@@ -131,7 +162,10 @@ func (c *Core) desktopLoop(ctx context.Context) {
 		t := &c.desk
 		wait := t.phase == "waiting_cleanup" || t.phase == "waiting_install" || t.phase == "waiting_personal"
 		retry := t.retry
-		launch := len(t.pending) > 0 && t.phase != "open_failed" && !t.reopenAt.IsZero() && !time.Now().Before(t.reopenAt)
+		if t.reopenAt.IsZero() {
+			c.scheduleReopenLocked(desktopReopenGrace)
+		}
+		launch := !wait && t.phase == "" && len(t.pending) > 0 && !t.reopenAt.IsZero() && !time.Now().Before(t.reopenAt)
 		c.lifeMu.Unlock()
 		if launch {
 			c.reopenDesktop(ctx)
@@ -146,15 +180,27 @@ func (c *Core) desktopLoop(ctx context.Context) {
 // immediately after the IPC reply. Flush its one outstanding reopen first.
 func (c *Core) finishDesktop(ctx context.Context) error {
 	c.lifeMu.Lock()
-	if len(c.desk.pending) > 0 {
-		c.desk.reopenAt = time.Now()
+	t := &c.desk
+	switch t.phase {
+	case "waiting_cleanup":
+		c.lifeMu.Unlock()
+		return errDesktopBusy
+	case "waiting_install", "waiting_personal", "open_failed":
+		// Nothing was written yet, and leaving gives the change up. Only the
+		// app that was closed for it remains to be opened.
+		t.phase, t.personal, t.cloud, t.retry = "", "", "", false
 	}
+	c.scheduleReopenLocked(0)
 	c.lifeMu.Unlock()
 	c.reopenDesktop(ctx)
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
-	if c.desk.phase == "open_failed" {
+	if t.phase == "open_failed" {
 		return errors.New("未能重新打开 ChatGPT")
+	}
+	if len(t.pending) > 0 {
+		// It has not quite quit, or there was no time left. desktopLoop goes on.
+		return cmp.Or(ctx.Err(), errDesktopBusy)
 	}
 	return nil
 }
@@ -164,7 +210,7 @@ func (c *Core) reopenDesktop(ctx context.Context) {
 	t.io.Lock()
 	defer t.io.Unlock()
 	c.lifeMu.Lock()
-	if ctx.Err() != nil || c.runCtx == nil || c.runCtx.Err() != nil || c.handoff.Load() || t.phase == "open_failed" || len(t.pending) == 0 || time.Now().Before(t.reopenAt) {
+	if ctx.Err() != nil || c.runCtx == nil || c.runCtx.Err() != nil || c.handoff.Load() || t.phase != "" || len(t.pending) == 0 || time.Now().Before(t.reopenAt) {
 		c.lifeMu.Unlock()
 		return
 	}
@@ -174,6 +220,13 @@ func (c *Core) reopenDesktop(ctx context.Context) {
 	c.lifeMu.Unlock()
 	err := c.Desktop.ctrl.Relaunch(apps)
 	c.lifeMu.Lock()
+	if errors.Is(err, errDesktopBusy) && t.phase == "" {
+		// Part of it still runs and would keep the old login. Try again.
+		t.pending = mergeDesktopApps(apps, t.pending)
+		c.scheduleReopenLocked(time.Second)
+		c.lifeMu.Unlock()
+		return
+	}
 	if err != nil && t.phase == "" {
 		t.phase = "open_failed"
 		t.pending = apps
@@ -196,11 +249,14 @@ func (c *Core) resumeDesktop(ctx context.Context) {
 		c.opMu.Unlock()
 		return
 	}
+	retry := t.retry
+	t.asked.Store(retry)
 	t.phase, t.personal, t.cloud, t.retry = "", "", "", false
 	epoch := c.life.Epoch
 	pending := c.life.PendingReturn != nil
 	c.lifeMu.Unlock()
 	var err error
+	streaming := false
 	if pending {
 		var r StopResult
 		r, err = c.stopHosting(ctx, "", "", true)
@@ -216,7 +272,7 @@ func (c *Core) resumeDesktop(ctx context.Context) {
 		c.stopDaemonLocked()
 		c.lifeMu.Lock()
 		if phase == "waiting_cleanup" {
-			err = c.cleanup(c.daemon)
+			err = c.cleanup(c.daemon, retry)
 			if t.phase == "waiting_cleanup" {
 				t.personal = slot
 			}
@@ -225,8 +281,10 @@ func (c *Core) resumeDesktop(ctx context.Context) {
 		c.lifeMu.Unlock()
 		if resume {
 			err = c.startStream("")
+			streaming = err == nil
 		}
 	}
+	switching := slot != "" || cloud != ""
 	if err == nil && (slot != "" || cloud != "") && c.lifecycleSnapshot().DesktopPhase != "waiting_cleanup" {
 		source := "personal"
 		if cloud != "" {
@@ -234,6 +292,13 @@ func (c *Core) resumeDesktop(ctx context.Context) {
 		}
 		raw, _ := json.Marshal(map[string]string{"source": source, "id": slot})
 		_, err = c.switchAccount(ctx, raw)
+	}
+	t.asked.Store(false)
+	if err != nil || !streaming && !switching {
+		// Nothing is left that could still install a login and reopen the app.
+		c.lifeMu.Lock()
+		c.reopenSoonLocked()
+		c.lifeMu.Unlock()
 	}
 	c.opMu.Unlock()
 	if err != nil && !errors.Is(err, errDesktopBusy) {
@@ -244,6 +309,94 @@ func (c *Core) resumeDesktop(ctx context.Context) {
 	c.emit("snapshot", c.Snapshot())
 }
 
+// activeTerm returns when an active grant in the list ends, zero for never.
+func activeTerm(grants []store.DeviceGrantView, id string) (time.Time, bool) {
+	for _, g := range grants {
+		if g.ID != id {
+			continue
+		}
+		if g.Status != store.GrantStatusActive {
+			break
+		}
+		if g.EndsAt == "" {
+			return time.Time{}, true
+		}
+		end, err := time.Parse(time.RFC3339, g.EndsAt)
+		return end, err == nil
+	}
+	return time.Time{}, false
+}
+
+// waitingVerdictLocked tells whether an accepted server answer ended the grant
+// that a deferred cleanup belongs to. Called with lifeMu held.
+func (c *Core) waitingVerdictLocked(read grantRead) (ended, returning bool) {
+	if c.desk.phase != "waiting_cleanup" || c.life.TargetGrant == nil {
+		return false, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if read.gen != c.identityGen || read.seq != c.appliedStateRefreshSeq {
+		return false, false // the next read decides
+	}
+	switch read.answer {
+	case grantsRefused:
+		return true, false
+	case grantsListed:
+		for _, g := range c.cloudGrants {
+			if g.ID == c.life.TargetGrant.GrantID {
+				returning = g.Status == store.GrantStatusReturning
+				return g.Status != store.GrantStatusActive, returning
+			}
+		}
+		return true, false
+	}
+	return false, false
+}
+
+// escalateWaitingCleanup upgrades an offline-deferred cleanup to an
+// interrupting cleanup once a read-only server check confirms the grant has
+// been revoked, deleted, expired, or placed into returning state. A check that
+// was not made, failed, or was overtaken confirms nothing.
+func (c *Core) escalateWaitingCleanup(ctx context.Context, read grantRead) bool {
+	c.lifeMu.Lock()
+	ended, _ := c.waitingVerdictLocked(read)
+	c.lifeMu.Unlock()
+	if !ended {
+		return false
+	}
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	c.lifeMu.Lock()
+	// Another command may have changed the target or read a newer list.
+	ended, returning := c.waitingVerdictLocked(read)
+	c.mu.Lock()
+	d := c.daemon
+	c.mu.Unlock()
+	if !ended || d == nil {
+		c.lifeMu.Unlock()
+		return false
+	}
+	target := *c.life.TargetGrant
+	st := d.CurrentState()
+	// For an installed Mode B lease, a missing/deleted grant must still run the
+	// two-phase late return path so the server records device cleanup evidence.
+	leaseReturn := read.answer == grantsListed && (returning || (target.Mode == "lease" && st.Mode == "lease" && st.GrantID == target.GrantID))
+	if leaseReturn {
+		c.queueReturn(st, "user_return")
+	}
+	c.life.TargetGrant = nil
+	c.desk.waitConfirm = nil
+	if err := c.cleanup(d, true); err != nil && !errors.Is(err, context.Canceled) {
+		c.invalidate()
+	}
+	needReturn := leaseReturn && c.life.Op == nil && c.desk.phase != "waiting_cleanup" && c.life.PendingReturn != nil
+	c.lifeMu.Unlock()
+	if needReturn && ctx.Err() == nil {
+		_, _ = c.stopHosting(ctx, "", "", true)
+	}
+	return true
+}
+
 func (c *Core) switchPersonal(ctx context.Context, d *Daemon, w *CodexWriter, slot string, paused bool) (PersonalSlotMeta, error) {
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
@@ -251,7 +404,7 @@ func (c *Core) switchPersonal(ctx context.Context, d *Daemon, w *CodexWriter, sl
 	if err := c.verifyFiles(d); err != nil {
 		return meta, err
 	}
-	finish, err := c.enterDesktopLocked(ctx, "personal")
+	finish, err := c.enterDesktopLocked(ctx, "personal", true)
 	if err != nil {
 		if errors.Is(err, errDesktopBusy) {
 			c.desk.personal = slot

@@ -188,6 +188,10 @@ func (d *Daemon) clearOfflinePark() error {
 }
 
 func (d *Daemon) desktopRun(immediate bool, mutate func() error) error {
+	return d.desktopRunWithInterrupt(immediate, true, mutate)
+}
+
+func (d *Daemon) desktopRunWithInterrupt(immediate, interrupt bool, mutate func() error) error {
 	mgr := d.Desktop
 	if mgr == nil {
 		return mutate()
@@ -201,7 +205,7 @@ func (d *Daemon) desktopRun(immediate bool, mutate func() error) error {
 			d.emit(DaemonEvent{Kind: "desktop_restarted", Detail: "已重启 " + names})
 		}
 	})
-	return mgr.Run(immediate, mutate)
+	return mgr.RunWithInterrupt(immediate, interrupt, mutate)
 }
 
 func (d *Daemon) loadLocalState() error {
@@ -529,7 +533,7 @@ func (d *Daemon) performOfflineWipeLocked(reason string, immediateRestart bool) 
 	case store.GrantShare:
 		d.cachedShare = nil
 		var restored bool
-		err := d.desktopRun(immediateRestart, func() error {
+		err := d.desktopRunWithInterrupt(immediateRestart, immediateRestart, func() error {
 			var wErr error
 			restored, wErr = d.Writer.WipeAndRestoreForGrant(st.GrantID)
 			return wErr
@@ -552,7 +556,7 @@ func (d *Daemon) performOfflineWipeLocked(reason string, immediateRestart bool) 
 		// concurrent RT rotation between read and wipe.
 		var park OfflinePark
 		var restored bool
-		err := d.desktopRun(immediateRestart, func() error {
+		err := d.desktopRunWithInterrupt(immediateRestart, immediateRestart, func() error {
 			if d.offlinePark != nil && d.offlinePark.GrantID == st.GrantID && d.offlinePark.AccountID == st.AccountID &&
 				strings.TrimSpace(d.offlinePark.Tokens.RefreshToken) != "" {
 				park = *d.offlinePark
@@ -1204,10 +1208,9 @@ func (d *Daemon) handleHeartbeatAckLocked(msg hub.ServerMessage) {
 				d.emit(DaemonEvent{Kind: "grant", Detail: "授权已失效"})
 				return
 			}
-			var wipeErr error
-			_ = d.desktopRun(false, func() error {
-				_, wipeErr = d.Writer.WipeAndRestoreForGrant(d.state.GrantID)
-				return wipeErr
+			wipeErr := d.desktopRun(false, func() error {
+				_, err := d.Writer.WipeAndRestoreForGrant(d.state.GrantID)
+				return err
 			})
 			if wipeErr == nil {
 				_ = d.clearState()
@@ -1246,9 +1249,10 @@ func (d *Daemon) wipe(msg hub.ServerMessage) hub.AgentMessage {
 			needRestart = true
 		}
 		if needRestart {
-			_ = d.desktopRun(false, func() error {
-				restored, err = d.Writer.WipeAndRestoreForGrant(msg.GrantID)
-				return err
+			err = d.desktopRun(false, func() error {
+				var wErr error
+				restored, wErr = d.Writer.WipeAndRestoreForGrant(msg.GrantID)
+				return wErr
 			})
 		} else {
 			restored, err = d.Writer.WipeAndRestoreForGrant(msg.GrantID)
@@ -1783,7 +1787,7 @@ func (d *Daemon) wipeForReturn(generation int64) (*hub.AgentMessage, error) {
 	var newer *hub.AgentMessage
 	var restored bool
 	var opErr error
-	_ = d.desktopRun(false, func() error {
+	runErr := d.desktopRun(false, func() error {
 		if d.state.Mode == store.GrantLease {
 			// Desktop apps are now stopped; re-check disk for any final rotation before wiping.
 			m, err := d.Writer.ReadPrimaryMarker()
@@ -1815,6 +1819,9 @@ func (d *Daemon) wipeForReturn(generation int64) (*hub.AgentMessage, error) {
 	})
 	if newer != nil || opErr != nil {
 		return newer, opErr
+	}
+	if runErr != nil {
+		return nil, runErr
 	}
 	d.state.ReturnWiped, d.state.RestoredBackup = true, restored
 	d.cachedShare = nil

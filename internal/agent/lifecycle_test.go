@@ -16,6 +16,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
+	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
 func lifeWait(t *testing.T, fn func() bool) {
@@ -210,19 +211,21 @@ func TestLifecycleEvidence(t *testing.T) {
 func TestLifecycleDeadline(t *testing.T) {
 	start := time.Unix(1000, 0)
 	for _, tc := range []struct {
-		name       string
-		wall, mono int
-		ends       string
-		valid      bool
+		name         string
+		wall, mono   int
+		ends         string
+		valid, ended bool
 	}{
-		{"119", 119, 119, "", true}, {"120", 120, 120, "", false}, {"sleep", 3600, 1, "", false}, {"mono", 119, 120, "", false}, {"rollback", -1, 1, "", false}, {"short", 4, 4, start.Add(4 * time.Second).Format(time.RFC3339), false},
+		{"119", 119, 119, "", true, false}, {"120", 120, 120, "", false, false}, {"sleep", 3600, 1, "", false, false}, {"mono", 119, 120, "", false, false}, {"rollback", -1, 1, "", false, false},
+		{"short", 4, 4, start.Add(4 * time.Second).Format(time.RFC3339), false, true}, {"offline", 120, 120, start.Add(time.Hour).Format(time.RFC3339), false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, err := confirmed(hub.ServerMessage{Decision: "active", ReqID: "r", ConnID: 1, ServerTime: start.Format(time.RFC3339), EndsAt: tc.ends}, sentAt{start, start})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if a.valid(sentAt{start.Add(time.Duration(tc.wall) * time.Second), start.Add(time.Duration(tc.mono) * time.Second)}) != tc.valid {
+			now := sentAt{start.Add(time.Duration(tc.wall) * time.Second), start.Add(time.Duration(tc.mono) * time.Second)}
+			if a.valid(now) != tc.valid || a.ended(now) != tc.ended {
 				t.Fatal("deadline mismatch")
 			}
 		})
@@ -566,4 +569,43 @@ func TestVoluntaryReturnRequiresLocalCleanup(t *testing.T) {
 	if _, err := c.Call(t.Context(), "voluntary_return", nil); err == nil || !stopped.Load() || len(c.Snapshot().Lifecycle.Conflicts) == 0 {
 		t.Fatalf("cloud acknowledgement must not mask a local conflict: %v", err)
 	}
+}
+
+// The one rule for every place that meets an auth.json without a marker.
+func TestIsLocalLogin(t *testing.T) {
+	c, _ := newTestCore(t)
+	st := LocalState{LastRTHash: hashToken("leased")}
+	token := func(rt string) string { return `{"tokens":{"access_token":"at","refresh_token":"` + rt + `"}}` }
+	c.personalStash.stateDir = c.stateDir
+	saveFixture(t, filepath.Join(c.stateDir, "pending-upload.json"), hub.AgentMessage{Type: "rt_upload", RefreshToken: "queued"})
+	for _, tc := range []struct {
+		auth  string
+		local bool
+		added bool // also as a new directory, which has no state to compare with
+	}{
+		{personalLogin, true, true},
+		{`{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}`, true, true},
+		{`{"tokens":null}`, true, true},
+		{`{}`, true, true},
+		{token(vault.PlaceholderRefreshToken), false, false},
+		{token(" " + vault.PlaceholderRefreshToken + `\n`), false, false},
+		{token("leased"), false, true},
+		{token(" leased "), false, true},
+		{token("queued"), false, false},
+		{`{"tokens":`, false, false},
+		{``, false, false},
+	} {
+		if c.isLocalLogin([]byte(tc.auth), st) != tc.local {
+			t.Errorf("%q: want %v", tc.auth, tc.local)
+		}
+		home := t.TempDir()
+		writeTestFile(t, filepath.Join(home, "auth.json"), tc.auth)
+		if err := c.lockNewHomes([]string{home}); (err == nil) != tc.added {
+			t.Errorf("adding a directory with %q: %v", tc.auth, err)
+		}
+	}
+	if !c.isLocalLogin(nil, st) {
+		t.Error("no file at all")
+	}
+	c.locks.release()
 }

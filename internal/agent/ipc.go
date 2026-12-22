@@ -409,8 +409,11 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 			c.refreshIdlePresence()
 			// A connected stream need not send a second change notification
 			// if fetching the replacement list failed the first time.
+			c.lifeMu.Lock()
+			waitingCleanup := c.desk.phase == "waiting_cleanup" && c.life.TargetGrant != nil
+			c.lifeMu.Unlock()
 			c.mu.Lock()
-			if c.connectionState == "online" && (retry || c.exclusive != nil || len(c.budgets) != 0 || len(c.budgetCleanup) != 0) {
+			if waitingCleanup || c.connectionState == "online" && (retry || c.exclusive != nil || len(c.budgets) != 0 || len(c.budgetCleanup) != 0) {
 				c.triggerGrantsRefresh()
 			}
 			c.mu.Unlock()
@@ -419,15 +422,18 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 			// path after the restricted connection has been retired.
 			c.opMu.Lock()
 			c.lifeMu.Lock()
-			current := epoch == c.life.Epoch && c.life.PendingReturn != nil
+			current := epoch == c.life.Epoch && c.life.PendingReturn != nil && c.desk.phase != "waiting_cleanup" && c.life.Op == nil
 			c.lifeMu.Unlock()
 			if current && ctx.Err() == nil {
 				_, _ = c.stopHosting(ctx, "", "", true)
 			}
 			c.opMu.Unlock()
 		case <-c.grantsRefreshCh:
-			changed, err := c.refreshCloudGrants(ctx)
+			changed, read, err := c.readCloudGrants(ctx)
 			retry = err != nil
+			if c.escalateWaitingCleanup(ctx, read) {
+				changed = true
+			}
 			if !retry {
 				c.followExclusive(ctx)
 				c.resumeBudget(ctx)
@@ -504,7 +510,29 @@ func (c *Core) applyRemoteProfileLocked(authMode string, remote RemoteDeviceStat
 	return changed
 }
 
+// grantRead tells what one request for the grant list established. The zero
+// value is for a request that was not made, failed, or was overtaken by a newer
+// one or a change of identity. The cached list then proves nothing new.
+type grantRead struct {
+	answer grantAnswer
+	gen    uint64 // the identity that asked
+	seq    uint64 // the last accepted read then, a newer one replaces this answer
+}
+type grantAnswer int
+
+const (
+	grantsListed  grantAnswer = iota + 1 // The list is the server's current one.
+	grantsRefused                        // 401 or 403 for the current credentials.
+)
+
 func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
+	changed, _, err := c.readCloudGrants(ctx)
+	return changed, err
+}
+
+// readCloudGrants must be called without lifeMu.
+func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
+	var none grantRead
 	c.mu.Lock()
 	gen := c.identityGen
 	c.stateRefreshSeq++
@@ -518,9 +546,10 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 	}
 	c.mu.Unlock()
 	if authMode == "" || err != nil {
-		return false, err
+		return false, none, err
 	}
 	defer hc.CloseIdleConnections()
+	reqSent := c.clock()
 	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	remote, err := fetchRemoteDeviceState(rctx, srvURL, hc, c.localExecutionState())
 	cancel()
@@ -528,7 +557,7 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 		c.mu.Lock()
 		if c.identityGen != gen || c.cfg.ServerURL != srvURL || reqSeq < c.appliedStateRefreshSeq || c.authModeLocked() != authMode {
 			c.mu.Unlock()
-			return false, err
+			return false, none, err
 		}
 		c.supersedeGrantReadsLocked()
 		// A failed list request is not a return receipt or proof that the
@@ -543,19 +572,22 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 			c.connectionState = "login_required"
 			changed = true
 		}
+		read := grantRead{grantsRefused, gen, c.appliedStateRefreshSeq}
 		c.mu.Unlock()
-		return changed, err
+		return changed, read, err
 	}
 	if err != nil {
-		return false, err
+		return false, none, err
 	}
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.LegacyV1 && remote.DeviceID != "" && remote.DeviceID != c.cfg.DeviceID {
-		return false, errors.New("设备身份不匹配")
+		return false, none, errors.New("设备身份不匹配")
 	}
 	if c.identityGen != gen || reqSeq < c.appliedStateRefreshSeq || c.connectionState == "revoked" || c.authModeLocked() != authMode {
-		return false, nil
+		return false, none, nil
 	}
 	c.appliedStateRefreshSeq = reqSeq
 	grantsChanged := !slices.Equal(c.cloudGrants, remote.Grants)
@@ -582,6 +614,16 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 	c.exclusive = remote.ExclusiveState
 	if at, err := time.Parse(time.RFC3339Nano, remote.ServerTime); err == nil {
 		c.serverSkew, c.serverSkewKnown = time.Until(at), true
+		c.listServerTime, c.listSent = at, reqSent
+		// A cleanup that waits since before this process started has no
+		// deadline yet.
+		if t := c.life.TargetGrant; t != nil && c.desk.phase == "waiting_cleanup" && c.desk.waitConfirm == nil {
+			if term, ok := activeTerm(remote.Grants, t.GrantID); ok && !term.IsZero() {
+				c.desk.waitConfirm = &confirmation{grantID: t.GrantID, mode: t.Mode, sent: reqSent, serverTime: at, serverEndsAt: term}
+			}
+		}
+	} else {
+		c.listServerTime = time.Time{}
 	}
 	c.cloudGrants = remote.Grants
 	c.swapState = remote.RemoteSwapState
@@ -591,7 +633,7 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 			log.Printf("保存本地配置失败: %s", oauth.SanitizeError(err))
 		}
 	}
-	return grantsChanged || swapChanged || profileChanged || budgetsChanged, nil
+	return grantsChanged || swapChanged || profileChanged || budgetsChanged, grantRead{grantsListed, gen, reqSeq}, nil
 }
 
 func (c *Core) handleDaemonEvent(gen uint64, ev DaemonEvent) {
@@ -739,11 +781,30 @@ func (c *Core) startDaemonLocked() error {
 	return c.startStream("")
 }
 
+// continueHosting goes on with the account that a change of settings stopped.
+// Unlike startDaemonLocked it knows that this process was hosting, so a session
+// goes on as well. It reports false if there is nothing to go on with. Requires
+// s.opMu to be held.
+func (c *Core) continueHosting() (bool, error) {
+	if !c.LegacyV1 {
+		c.lifeMu.Lock()
+		ok := c.permitted() && c.life.TargetGrant != nil
+		c.lifeMu.Unlock()
+		if !ok {
+			return false, nil
+		}
+	}
+	return true, c.startStream("")
+}
+
 func (c *Core) startStream(selected string) error {
 	c.lifeMu.Lock()
 	epoch := c.life.Epoch
 	c.lifeMu.Unlock()
 	c.stopDaemonLocked()
+	c.lifeMu.Lock()
+	c.desk.chosen = c.desk.asked.Load()
+	c.lifeMu.Unlock()
 
 	c.mu.Lock()
 	if c.runCtx == nil || c.runCtx.Err() != nil {
@@ -789,6 +850,8 @@ func (c *Core) startStream(selected string) error {
 					c.connectionState = "disconnected"
 				}
 				c.lastError = oauth.SanitizeError(err)
+				// Without this a report shows only that connecting began.
+				_ = ProcessLog(c.stateDir, "agent").Line("WARN", "connection", c.connectionState+" "+c.lastError)
 			}
 			c.mu.Unlock()
 			if sameIdentity {
@@ -803,7 +866,7 @@ func (c *Core) startStream(selected string) error {
 // prepareShutdownLocked stops the daemon and parks any Mode B lease into
 // offline-park.json before clearing auth.json (never destroying its RT).
 // Requires s.opMu to be held.
-func (c *Core) prepareShutdownLocked() error {
+func (c *Core) prepareShutdownLocked(interrupt bool) error {
 	c.lifeMu.Lock()
 	c.freezeUsage()
 	c.lifeMu.Unlock()
@@ -821,7 +884,7 @@ func (c *Core) prepareShutdownLocked() error {
 	}
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
-	if err := c.cleanup(d); err != nil {
+	if err := c.cleanup(d, interrupt); err != nil {
 		return err
 	}
 	if len(c.life.Conflicts) > 0 {
@@ -1134,6 +1197,13 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 	// All state-changing methods are serialized across peers.
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
+	switch method {
+	case "login", "enroll", "connect", "switch_account", "set_hosting_intent",
+		"set_exclusive_current", "set_exclusive_auto_switch", "restore_personal",
+		"stop_hosting", "retry_pending_return", "resolve_conflict", "retry_desktop":
+		c.desk.asked.Store(true)
+		defer c.desk.asked.Store(false)
+	}
 
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -1148,6 +1218,11 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 	case "login", "logout", "enroll", "reset_identity", "renew_cert":
 		c.usageChangingIdentity.Store(true)
 		defer c.usageChangingIdentity.Store(false)
+		// A renewed certificate only replaces the old one at the end.
+		if method != "renew_cert" {
+			c.holdEgress(true)
+		}
+		defer c.holdEgress(false)
 	}
 	switch method {
 	case "stop_hosting", "set_hosting_intent", "resolve_conflict", "retry_pending_return":
@@ -1231,6 +1306,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		_ = c.saveConfigLocked()
 		c.appendLogLocked("login", fmt.Sprintf("已登录 (%s)", username))
 		c.mu.Unlock()
+		c.holdEgress(false)
 		c.forgetStopReceipt()
 
 		if err := c.startDaemonLocked(); err != nil {
@@ -1344,6 +1420,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		_ = c.saveConfigLocked()
 		c.appendLogLocked("enroll", fmt.Sprintf("设备已绑定 (%s)", tenantName))
 		c.mu.Unlock()
+		c.holdEgress(false)
 		c.forgetStopReceipt()
 
 		if err := c.startDaemonLocked(); err != nil {
@@ -1389,7 +1466,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		if c.HostMode == "background" {
 			return c.Snapshot(), nil
 		}
-		if err := c.prepareShutdownLocked(); err != nil {
+		if err := c.prepareShutdownLocked(true); err != nil {
 			return nil, err
 		}
 		if err := c.finishDesktop(ctx); err != nil {
@@ -1400,7 +1477,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		return snap, nil
 
 	case "disconnect":
-		if err := c.prepareShutdownLocked(); err != nil {
+		if err := c.prepareShutdownLocked(true); err != nil {
 			return nil, err
 		}
 		c.mu.Lock()
@@ -1503,6 +1580,12 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 
 	case "renew_cert":
 		// Stop old daemon FIRST so old cert cannot race a 401 revocation wipe while renewing.
+		c.mu.Lock()
+		restart := c.startDaemonLocked
+		if c.daemonCancel != nil {
+			restart = func() error { _, err := c.continueHosting(); return err }
+		}
+		c.mu.Unlock()
 		c.stopDaemonLocked()
 		c.mu.Lock()
 		srvURL := c.cfg.ServerURL
@@ -1522,14 +1605,14 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		newFP, err := RenewIdentity(rctx, srvURL, hc, c.identityPath)
 		cancel()
 		if err != nil {
-			_ = c.startDaemonLocked()
+			_ = restart()
 			return nil, err
 		}
 		c.mu.Lock()
 		c.identityGen++
 		c.appendLogLocked("renew", "设备证书已续期")
 		c.mu.Unlock()
-		if err := c.startDaemonLocked(); err != nil {
+		if err := restart(); err != nil {
 			return nil, err
 		}
 		snap := c.Snapshot()
@@ -1620,7 +1703,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			return nil, err
 		}
 		if !c.LegacyV1 {
-			if err := c.prepareShutdownLocked(); err != nil {
+			if err := c.prepareShutdownLocked(true); err != nil {
 				return nil, err
 			}
 		}
@@ -1673,8 +1756,10 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 				return nil, err
 			}
 		}
+		started := false
 		if wasRunning {
-			if err := c.startDaemonLocked(); err != nil {
+			started, err = c.continueHosting()
+			if err != nil {
 				c.mu.Lock()
 				c.cfg.CodexHomes, c.cfg.UsageDedicatedHomes = prevHomes, prevDedicated
 				c.syncUsageOptionsLocked()
@@ -1682,7 +1767,8 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 				c.mu.Unlock()
 				return nil, err
 			}
-		} else {
+		}
+		if !started {
 			c.mu.Lock()
 			c.daemon = c.newDaemon(c.identityGen, c.cfg.ServerURL, nil, "", homes)
 			c.mu.Unlock()
@@ -1925,6 +2011,9 @@ func (c *Core) switchAccount(ctx context.Context, raw json.RawMessage) (any, err
 	case "personal":
 		if !c.personalStash.HasSlot(w, p.ID) {
 			return nil, errors.New("目标本机账号不存在")
+		}
+		if err := c.personalStash.canSaveCurrent(w); err != nil {
+			return nil, err
 		}
 	case "cloud":
 		if !enrolled || srvURL == "" {

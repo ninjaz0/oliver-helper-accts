@@ -61,7 +61,7 @@ func (c *Core) lockNewHomes(homes []string) error {
 			return errors.New("新增目录中存在未处理的托管标记")
 		}
 		a, _, err := readHome(h)
-		if err != nil || a != nil && (isSuspectedManagedAuth(a, LocalState{}, false) || c.personalStash.isManagedRefreshToken(a, LocalState{})) {
+		if err != nil || !c.isLocalLogin(a, LocalState{}) {
 			return errors.New(changedLogin)
 		}
 	}

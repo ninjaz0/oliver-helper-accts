@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -26,12 +25,16 @@ import (
 
 type simulatedApp struct {
 	running, refuse, failOpen atomic.Bool
+	cannotAsk                 atomic.Bool // like ChatGPT for Windows, about running tasks
 	quits, opens              atomic.Int32
 }
 
-func (a *simulatedApp) StopRunning() ([]agent.DesktopApp, error) {
+func (a *simulatedApp) StopRunning(interrupt bool) ([]agent.DesktopApp, error) {
 	if !a.running.Load() {
 		return nil, nil
+	}
+	if a.cannotAsk.Load() && !interrupt {
+		return nil, errors.New("a task may be running")
 	}
 	a.quits.Add(1)
 	if a.refuse.Load() {
@@ -54,10 +57,12 @@ func (a *simulatedApp) Relaunch(apps []agent.DesktopApp) error {
 
 func TestLifecycleGatewayInteractiveRestartStop(t *testing.T) { runLifecycleGateway(t, "closed") }
 func TestLifecycleGatewayLiveReplacement(t *testing.T)        { runLifecycleGateway(t, "running") }
+func TestLifecycleGatewayAccountDeleted(t *testing.T)         { runLifecycleGateway(t, "delete") }
 func TestLifecycleGatewayLiveRecall(t *testing.T)             { runLifecycleGateway(t, "recall") }
 func TestLifecycleGatewayDeviceRevoked(t *testing.T)          { runLifecycleGateway(t, "device_revoked") }
 func TestLifecycleGatewayRefusal(t *testing.T)                { runLifecycleGateway(t, "refuse") }
 func TestLifecycleGatewayRetryOpen(t *testing.T)              { runLifecycleGateway(t, "open_failed") }
+func TestLifecycleGatewayUnattendedResume(t *testing.T)       { runLifecycleGateway(t, "resume") }
 func TestLifecycleGatewayStartAssignedShare(t *testing.T)     { runLifecycleGateway(t, "assigned") }
 
 func runLifecycleGateway(t *testing.T, scenario string) {
@@ -65,6 +70,7 @@ func runLifecycleGateway(t *testing.T, scenario string) {
 	app.running.Store(scenario != "closed")
 	app.refuse.Store(scenario == "refuse")
 	app.failOpen.Store(scenario == "open_failed")
+	app.cannotAsk.Store(true)
 	key := make([]byte, 32)
 	rand.Read(key)
 	v, _ := vault.New(key)
@@ -79,6 +85,7 @@ func runLifecycleGateway(t *testing.T, scenario string) {
 	sched := scheduler.New(db, oa, h, scheduler.DefaultConfig())
 	srv := server.New(db, oa, sched, h, server.Config{AdminKey: "admin-fixture-12345678901234567"})
 	ts := httptest.NewTLSServer(srv.Handler())
+	defer srv.Wait()
 	defer ts.Close()
 	defer srv.Shutdown()
 	aid, _, _, err := db.UpsertAccount(store.AccountUpsertInput{Label: "fixture", ChatGPTAccountID: "cg", ChatGPTUserID: "user", ATExpiresAt: time.Now().Add(time.Hour).Unix(), Bundle: vault.TokenBundle{AccessToken: "fixture-at", RefreshToken: "fixture-rt", ChatGPTAccountID: "cg"}})
@@ -98,6 +105,13 @@ func runLifecycleGateway(t *testing.T, scenario string) {
 	home, dir := t.TempDir(), t.TempDir()
 	auth := filepath.Join(home, "auth.json")
 	var core *agent.Core
+	var slept atomic.Bool
+	now := func() time.Time {
+		if slept.Load() {
+			return time.Now().Add(time.Hour)
+		}
+		return time.Now()
+	}
 	start := func() {
 		core, err = agent.NewCore(dir, "", []string{home})
 		if err != nil {
@@ -106,6 +120,7 @@ func runLifecycleGateway(t *testing.T, scenario string) {
 		core.DesktopRunning = app.running.Load
 		core.Desktop = agent.NewDesktopManager(app)
 		core.HostMode = "background"
+		core.Now, core.NowMono = now, now
 		go func(c *agent.Core) { _ = c.Run(t.Context()) }(core)
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
@@ -207,27 +222,11 @@ func runLifecycleGateway(t *testing.T, scenario string) {
 	if assigned != "" && grant != assigned {
 		t.Fatal("start did not activate the displayed grant")
 	}
-	if scenario == "recall" || scenario == "device_revoked" {
+	if scenario == "delete" || scenario == "recall" || scenario == "device_revoked" {
 		eventually("first account visible", func() bool {
 			return len(s.View.SwitcherItems) == 1 && s.View.SwitcherItems[0].TargetID == grant && s.View.SwitcherItems[0].IsActive
 		})
-		client := ts.Client()
-		client.Jar, err = cookiejar.New(nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		post := func(path, body string) {
-			t.Helper()
-			resp, err := client.Post(ts.URL+path, "application/json", bytes.NewBufferString(body))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer resp.Body.Close()
-			if resp.StatusCode != 200 {
-				t.Fatalf("%s: status %d", path, resp.StatusCode)
-			}
-		}
-		post("/api/auth/login", `{"key":"admin-fixture-12345678901234567"}`)
+		post := cleanupAdmin(t, ts)
 		if scenario == "device_revoked" {
 			post("/api/devices/"+id+"/revoke", `{}`)
 			eventually("device revocation clears every cloud row", func() bool {
@@ -235,7 +234,15 @@ func runLifecycleGateway(t *testing.T, scenario string) {
 			})
 			return
 		}
-		post("/api/grants/"+grant+"/release", `{}`)
+		if scenario == "delete" {
+			p, err := db.PreviewAccountDeletion(aid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			post("/api/accounts/"+aid+"/deletion", `{"impactVersion":"`+p.ImpactVersion+`","revokeUpstream":false}`)
+		} else {
+			post("/api/grants/"+grant+"/release", `{}`)
+		}
 		eventually("recalled account removed after cleanup", func() bool {
 			return s.OfflineWiped && s.ConnectionState == "disconnected" && s.Lifecycle.DesktopPhase == "" &&
 				len(s.CloudGrants) == 0 && len(s.View.SwitcherItems) == 0
@@ -320,6 +327,28 @@ func runLifecycleGateway(t *testing.T, scenario string) {
 		}
 		return
 	}
+	// Hosting that resumes by itself finds the user at work in ChatGPT with
+	// their own login. It may only be restarted once they agree.
+	unattended := func(resume func()) {
+		t.Helper()
+		quits, opens := app.quits.Load(), app.opens.Load()
+		app.running.Store(true)
+		resume()
+		eventually("resume waits for the user", func() bool { return s.Lifecycle.DesktopPhase == "waiting_install" })
+		if _, err := os.Stat(auth); !os.IsNotExist(err) || app.quits.Load() != quits {
+			t.Fatal("resume interrupted the desktop")
+		}
+		call("retry_desktop", "")
+		wait()
+		eventually("restart after the click", func() bool { return app.opens.Load() == opens+1 && app.running.Load() })
+	}
+	if scenario == "resume" {
+		eventually("initial restart", func() bool { return app.opens.Load() == 1 })
+		app.running.Store(false)
+		slept.Store(true)
+		eventually("temporary cleanup", func() bool { return s.OfflineWiped })
+		unattended(func() {})
+	}
 	app.running.Store(false)
 	if err := core.ShutdownLocal(t.Context()); err != nil {
 		t.Fatal(err)
@@ -327,8 +356,12 @@ func runLifecycleGateway(t *testing.T, scenario string) {
 	if _, err := os.Stat(auth); !os.IsNotExist(err) {
 		t.Fatal("shutdown retained share")
 	}
-	start()
-	wait()
+	if scenario == "resume" {
+		unattended(start)
+	} else {
+		start()
+		wait()
+	}
 	if s.Grant.GrantID != grant {
 		t.Fatal("restart adopted another grant")
 	}

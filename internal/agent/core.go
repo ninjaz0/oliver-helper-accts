@@ -158,7 +158,13 @@ type Core struct {
 	exclusive              *store.ExclusiveState
 	serverSkew             time.Duration // server minus local clock, from the last state read
 	serverSkewKnown        bool
+	listServerTime         time.Time // when the server made cloudGrants, zero if unknown
+	listSent               sentAt    // when they were requested
+	promoteEpoch           uint64    // a session that has yet to be handed to the background, see set_hosting_intent
 	logs                   []LocalLogEntry
+
+	egressWake chan struct{}
+	egressHold bool // the login is changing, guarded by mu
 
 	eventCh         chan taggedDaemonEvent
 	returnRequests  chan uint64
@@ -213,6 +219,7 @@ func loadCore(stateDir, identityPath string, explicitHomes []string) *Core {
 		PersonalWatchInterval: 2 * time.Second,
 		connectionState:       "unenrolled",
 		cloudGrants:           []store.DeviceGrantView{},
+		egressWake:            make(chan struct{}, 1),
 		eventCh:               make(chan taggedDaemonEvent, 128),
 		returnRequests:        make(chan uint64, 1),
 		grantsRefreshCh:       make(chan struct{}, 1),
@@ -347,6 +354,7 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	wg.Go(func() { c.eventPump(ctx) })
 	wg.Go(func() { c.grantsRefreshLoop(ctx) })
 	wg.Go(func() { c.personalWatchLoop(ctx, watchFP, watchKey) })
+	wg.Go(func() { newEgressCollector(c.stateDir, c.egressLogin, c.egressWake).run(ctx) })
 
 	c.opMu.Lock()
 	if shouldStart {
@@ -385,7 +393,7 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 
 	c.Desktop.CancelPending()
 	c.opMu.Lock()
-	if err := c.prepareShutdownLocked(); err != nil {
+	if err := c.prepareShutdownLocked(false); err != nil {
 		log.Printf("本地收尾未完成: %s", oauth.SanitizeError(err))
 	}
 	c.opMu.Unlock()

@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS tenant_pools (
 );
 
 CREATE TABLE IF NOT EXISTS accounts (
+    deleted_at INTEGER NOT NULL DEFAULT 0,
     exclusive_id TEXT REFERENCES exclusive_accounts(id) CHECK(exclusive_id IS NULL OR exclusive_id=id),
     id TEXT PRIMARY KEY,
     label TEXT NOT NULL,
@@ -155,6 +156,7 @@ CREATE TABLE IF NOT EXISTS grants (
     return_outcome TEXT NOT NULL DEFAULT '',
     final_generation INTEGER NOT NULL DEFAULT 0,
     closed_at INTEGER NOT NULL DEFAULT 0,
+    late_returned_at INTEGER NOT NULL DEFAULT 0,
     -- 1 when the grant is bound by the tenant's pool entitlement (reclaimed once no valid pool covers it).
     via_pool INTEGER NOT NULL DEFAULT 0,
     -- 1 when ends_at tracks the covering pools' expiry (0 = permanent while a permanent pool covers it).

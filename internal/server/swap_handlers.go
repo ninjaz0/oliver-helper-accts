@@ -89,9 +89,12 @@ func (s *Server) reconcileManagedTenants() {
 }
 
 // Only a live managed swap may continue after confirmation.
-func (s *Server) afterLeaseReturn(deviceID, returnedAccountID string) {
+func (s *Server) afterLeaseReturn(deviceID, grantID, returnedAccountID string) {
 	session := s.hub.Current(deviceID)
-	if !session.Activated {
+	if !session.Activated || session.GrantID != "" && session.GrantID != grantID {
+		return
+	}
+	if receipt, err := s.store.LeaseReturnReceipt(deviceID, grantID, 0); err != nil || receipt.Late {
 		return
 	}
 	s.revokeWG.Go(func() {

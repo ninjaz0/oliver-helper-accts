@@ -167,6 +167,7 @@ type Verdict struct {
 	Decision                            string
 	GrantID, AccountID, Mode            string
 	Seq, Generation, ServerTime, EndsAt int64
+	VerifyBy                            int64 // The part of EndsAt that is a usage check, not the grant's term.
 }
 
 func (s *Store) TouchDeviceHeartbeat(id string, info *AppInfo) error {
@@ -202,14 +203,20 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 	}
 	v = Verdict{Decision: "none", Seq: d.Seq, ServerTime: now}
 	var status, outcome, access, target string
+	var late, cleaned bool
 	err = tx.QueryRow(`SELECT g.id,g.account_id,g.kind,g.status,g.return_outcome,a.generation,g.ends_at,
- t.access_mode,CASE WHEN t.access_mode='single' THEN t.single_account_id ELSE t.current_account_id END
+ t.access_mode,CASE WHEN t.access_mode='single' THEN t.single_account_id ELSE t.current_account_id END,
+ `+closedLeaseSQL+`,g.late_returned_at>0
  FROM grants g JOIN accounts a ON a.id=g.account_id JOIN tenants t ON t.id=g.tenant_id
- WHERE g.device_id=? AND ((?<>'' AND g.id=?) OR (?='' AND g.status IN ('active','returning')))`, id, c.GrantID, c.GrantID, c.GrantID).Scan(&v.GrantID, &v.AccountID, &v.Mode, &status, &outcome, &v.Generation, &v.EndsAt, &access, &target)
+ WHERE g.device_id=? AND ((?<>'' AND g.id=?) OR (?='' AND g.status IN ('active','returning')))`, id, c.GrantID, c.GrantID, c.GrantID).Scan(&v.GrantID, &v.AccountID, &v.Mode, &status, &outcome, &v.Generation, &v.EndsAt, &access, &target, &late, &cleaned)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return v, err
 	}
 	switch {
+	case cleaned:
+		v.Decision = "revoked"
+	case late && d.Protocol >= 2 && c.GrantID == v.GrantID:
+		v.Decision = "returning"
 	case outcome == ModeLeaseLost:
 		v.Decision = "lost"
 	case status == GrantStatusReturning:
@@ -226,7 +233,7 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 		if check != nil {
 			v.Decision = "none"
 		} else if applies {
-			v.EndsAt = earlier(v.EndsAt, until)
+			v.EndsAt, v.VerifyBy = earlier(v.EndsAt, until), until
 		}
 	}
 	matched := (c.AccountID == "" || c.AccountID == v.AccountID) && (c.Mode == "" || c.Mode == v.Mode)
@@ -245,7 +252,7 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 		if d.Protocol < 2 || !matched || c.Seq > d.Seq || c.Seq < 0 || c.Intent != "interactive" && c.Intent != "resume" {
 			return v, s.rejectContact(tx, ErrConflict)
 		}
-		if c.Intent == "resume" && v.Decision != "returning" && (!d.Enabled || c.GrantID == "") {
+		if c.Intent == "resume" && v.Decision != "returning" && v.Decision != "revoked" && (!d.Enabled || c.GrantID == "") {
 			v.Decision = "none"
 		}
 		touch = c.GrantID != "" && v.Decision == "active" && (v.Mode != GrantLease || v.Generation == c.Generation)
@@ -346,4 +353,13 @@ func (s *Store) RecordGrantAck(gid, id string, gen int64) error {
 		return err
 	}
 	return s.commitTx(tx)
+}
+
+// SessionNeedsCleanup fences a connected device between a forced closure
+// and receipt of the cleanup instruction. It never starts a new grant.
+func (s *Store) SessionNeedsCleanup(deviceID, grantID string) (bool, error) {
+	var blocked bool
+	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM grants g WHERE g.device_id=? AND g.id=?
+	 AND (g.return_outcome='account_deleted' OR (`+closedLeaseSQL+`)))`, deviceID, grantID).Scan(&blocked)
+	return blocked, err
 }

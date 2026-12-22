@@ -182,14 +182,14 @@ func TestExclusiveRenewalAndIdentityGuard(t *testing.T) {
 	at := demoToken("example@example.test", "pro", "ws-1")
 	res := mockExclusiveResult(at, "mock-rotation-1", clock.Add(time.Minute).Unix())
 	wrong := mockExclusiveResult(demoToken("other@example.test", "pro", "ws-2"), "other", clock.Add(time.Hour).Unix())
-	if err = f.coord.CompleteExclusive(t.Context(), id, 0, wrong, "platform"); err == nil || queries.Load() != 0 {
+	if err = f.completeExclusive(t.Context(), id, 0, wrong, "platform"); err == nil || queries.Load() != 0 {
 		t.Fatal("wrong user was bound")
 	}
 	free := mockExclusiveResult(demoToken("example@example.test", "free", "ws-1"), "mock-free", clock.Add(time.Hour).Unix())
-	if err = f.coord.CompleteExclusive(t.Context(), id, 0, free, "platform"); err == nil || queries.Load() != 0 {
+	if err = f.completeExclusive(t.Context(), id, 0, free, "platform"); err == nil || queries.Load() != 0 {
 		t.Fatal("bound unsupported plan")
 	}
-	if err = f.coord.CompleteExclusive(t.Context(), id, 0, res, "platform"); err != nil {
+	if err = f.completeExclusive(t.Context(), id, 0, res, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	a, err := f.store.Exclusive(id)
@@ -220,7 +220,7 @@ func TestExclusiveRenewalAndIdentityGuard(t *testing.T) {
 	}
 	wrongAccount.Store(false)
 	res = mockExclusiveResult(at, "mock-rotation-2", clock.Add(time.Minute).Unix())
-	if err = f.coord.CompleteExclusive(t.Context(), id, a.Generation, res, "platform"); err != nil {
+	if err = f.completeExclusive(t.Context(), id, a.Generation, res, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	deny.Store(true)
@@ -235,6 +235,11 @@ func TestExclusiveRenewalAndIdentityGuard(t *testing.T) {
 	if rotations.Load() != 2 {
 		t.Fatal("invalid_grant retried")
 	}
+}
+
+func (f *gatewayFixture) completeExclusive(ctx context.Context, id string, gen int64, res *oauth.AuthResult, actor string) error {
+	_, err := f.coord.CompleteExclusive(ctx, id, gen, res, actor, store.NewLoginGuard(f.sessionHash("admin-session"), store.Account{}))
+	return err
 }
 
 func mockExclusiveResult(at, rt string, expires int64) *oauth.AuthResult {
@@ -395,8 +400,10 @@ func TestExclusiveChallengeInvalidatedDuringStart(t *testing.T) {
 			}
 			f.flows.mu.Lock()
 			defer f.flows.mu.Unlock()
-			if len(f.flows.devices) != 0 || len(f.flows.startingExclusive) != 0 {
-				t.Fatal("orphaned device flow or reservation")
+			for _, flow := range f.flows.byID {
+				if flow.waiting() || flow.status == "completing" || flow.cancel != nil || flow.userCode != "" {
+					t.Fatal("orphaned device flow or reservation")
+				}
 			}
 		})
 	}
@@ -438,8 +445,8 @@ func TestExclusiveAuthorizationRecoversAfterSessionEnds(t *testing.T) {
 	f.flows.mu.Lock()
 	defer f.flows.mu.Unlock()
 	for _, flow := range []map[string]any{start, newStart} {
-		if live := f.flows.devices[flow["flowId"].(string)]; live != nil && live.Status != "cancelled" {
-			t.Errorf("flow not cancelled: %s", live.Status)
+		if live := f.flows.byID[flow["flowId"].(string)]; live != nil && live.status != "cancelled" {
+			t.Errorf("flow not cancelled: %s", live.status)
 		}
 	}
 }
@@ -464,7 +471,7 @@ func TestExclusiveCancelledCheckPreservesSample(t *testing.T) {
 	const admin = "admin-session"
 	id := exclusiveRequest(t, f, "POST", root, admin, map[string]any{"line": fakeProfile, "validDays": 3}, 201)["id"].(string)
 	res := mockExclusiveResult(demoToken("example@example.test", "pro", "ws-1"), "mock-rotation-1", time.Now().Add(time.Hour).Unix())
-	if err := f.coord.CompleteExclusive(t.Context(), id, 0, res, "platform"); err != nil {
+	if err := f.completeExclusive(t.Context(), id, 0, res, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	before, err := f.store.Exclusive(id)
@@ -547,7 +554,7 @@ func TestExclusiveUsageFailureRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			res := mockExclusiveResult(at, "mock-first", time.Now().Add(time.Hour).Unix())
-			if err = f.coord.CompleteExclusive(t.Context(), id, 0, res, "platform"); err != nil {
+			if err = f.completeExclusive(t.Context(), id, 0, res, "platform"); err != nil {
 				t.Fatal(err)
 			}
 			if tc.fresh > 0 {
@@ -587,7 +594,7 @@ func TestExclusiveRotationKeepsLastGoodAssignedQuota(t *testing.T) {
 	const root = "/api/admin/exclusive"
 	id := exclusiveRequest(t, f, "POST", root, "admin-session", map[string]any{"line": fakeProfile, "validDays": 1}, 201)["id"].(string)
 	res := mockExclusiveResult(token, "mock-rotation-1", now.Add(time.Minute).Unix())
-	if err := f.coord.CompleteExclusive(t.Context(), id, 0, res, "platform"); err != nil {
+	if err := f.completeExclusive(t.Context(), id, 0, res, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	before, err := f.store.Exclusive(id)

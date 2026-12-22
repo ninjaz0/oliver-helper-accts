@@ -76,13 +76,13 @@ func TestDesktopPreferencesSurviveWatchRefreshAndRestore(t *testing.T) {
 				t.Fatal(err)
 			}
 			c.DesktopRunning = func() bool { return false }
-			if err = c.cleanup(c.daemon); err != nil || len(c.life.Conflicts) > 0 {
+			if err = c.cleanup(c.daemon, false); err != nil || len(c.life.Conflicts) > 0 {
 				t.Fatalf("restore: %v, conflicts: %v", err, c.life.Conflicts)
 			}
 			wantFile(t, cfg, tc.restored)
 			wantFile(t, filepath.Join(home, "auth.json"), personalLogin)
 			wantAbsent(t, filepath.Join(home, managedMarkerFile))
-			if err = c.cleanup(c.daemon); err != nil || len(c.life.Conflicts) > 0 {
+			if err = c.cleanup(c.daemon, false); err != nil || len(c.life.Conflicts) > 0 {
 				t.Fatal("not idempotent", err, c.life.Conflicts)
 			}
 		})
@@ -216,7 +216,7 @@ func TestRunningDesktopDoesNotBlockReadOnlyPreflight(t *testing.T) {
 	for _, parked := range []bool{false, true} {
 		c, _ := managedShare(t, "")
 		if parked {
-			if err := c.cleanup(c.daemon); err != nil {
+			if err := c.cleanup(c.daemon, false); err != nil {
 				t.Fatal(err)
 			}
 		}

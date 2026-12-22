@@ -2,10 +2,12 @@
 // Strict CSP safe, same-origin HttpOnly cookies, zero secret storage in browser.
 
 export class APIError extends Error {
-  constructor(message, status) {
+  constructor(message, status, data) {
     super(message || '请求失败');
     this.name = 'APIError';
     this.status = status;
+    this.reason = data?.reason;
+    this.flow = data?.flow;
   }
 }
 
@@ -86,7 +88,7 @@ async function request(method, path, body, { signal, timeoutMs = 30000 } = {}) {
       if (res.ok) throw new APIError('服务端返回的 JSON 无效', res.status);
     }
     if (!res.ok) {
-      throw new APIError(data?.error || `请求失败 (${res.status})`, res.status);
+      throw new APIError(data?.error || `请求失败 (${res.status})`, res.status, data);
     }
     if (path === '/api/auth/login' || path === '/api/auth/logout') announceSessionChange();
     return data;
@@ -131,10 +133,14 @@ export const api = {
 
   // Account onboarding
   addExclusive: (body) => request('POST', '/api/admin/exclusive', body),
-  authorizeExclusive: (id) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/authorize`, {}),
+  authorizeExclusive: (id, body = {}) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/authorize`, body),
+  startExclusivePKCE: (id, body) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/pkce/start`, body),
+  completeExclusivePKCE: (id, body) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/pkce/complete`, body),
+  loginProgress: (id, opts) => request('GET', `/api/accounts/login/flows/${encodeURIComponent(id)}`, undefined, opts),
+  lookupLogin: (requestId, opts) => request('POST', '/api/accounts/login/flows/lookup', { requestId }, opts),
+  cancelLogin: (id) => request('POST', `/api/accounts/login/flows/${encodeURIComponent(id)}/cancel`, {}),
   checkExclusive: (id, { signal } = {}) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/check`, {}, { signal, timeoutMs: 75000 }),
   assignExclusive: (id, tenantId, sampleId) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/assign`, { tenantId, sampleId }),
-  discardExclusive: (id) => request('DELETE', `/api/admin/exclusive/${encodeURIComponent(id)}/draft`),
   startDeviceLogin: (payload, opts) => request('POST', '/api/accounts/login/device/start', payload, opts),
   pollDeviceLogin: (flowId, opts) => request('GET', `/api/accounts/login/device/${encodeURIComponent(flowId)}`, undefined, opts),
   cancelDeviceLogin: (flowId, opts) => request('POST', `/api/accounts/login/device/${encodeURIComponent(flowId)}/cancel`, {}, opts),
@@ -148,7 +154,9 @@ export const api = {
   checkAccountUsage: (id, opts) => request('POST', `/api/accounts/${encodeURIComponent(id)}/check-usage`, {}, opts),
   checkAllUsage: (force = false, opts) => request('POST', '/api/accounts/check-usage', { force }, opts),
   markAccountLost: (id, reason, opts) => request('POST', `/api/accounts/${encodeURIComponent(id)}/mark-lost`, { reason }, opts),
-  deleteAccount: (id, opts) => request('DELETE', `/api/accounts/${encodeURIComponent(id)}`, undefined, opts),
+  previewAccountDeletion: (id, opts) => request('GET', `/api/accounts/${encodeURIComponent(id)}/deletion`, undefined, opts),
+  confirmAccountDeletion: (id, payload, opts) => request('POST', `/api/accounts/${encodeURIComponent(id)}/deletion`, payload, opts),
+  accountDeletions: (params, opts) => request('GET', `/api/account-deletions${query(params)}`, undefined, opts),
   probeAccount: (id, deep = true, opts) => request('POST', `/api/accounts/${encodeURIComponent(id)}/probe`, { deep }, { timeoutMs: 90000, ...opts }),
 
   // Tenants & Pools
@@ -189,6 +197,12 @@ export const api = {
     request('GET', `/api/admin/accounts/${encodeURIComponent(accountId)}/quota-history${query(params)}`, undefined, opts),
   eraseTenantUsage: (tenantId, opts) =>
     request('POST', `/api/admin/tenants/${encodeURIComponent(tenantId)}/usage/erase`, {}, { timeoutMs: 90000, ...opts }),
+
+  // Observed exit addresses (platform only, never part of /api/state).
+  // poll marks an automatic refresh of a page that is already open.
+  egressCurrent: (params, opts) => request('GET', `/api/admin/egress/current${query(params)}`, undefined, opts),
+  egressHistory: (params, opts) => request('GET', `/api/admin/egress/history${query(params)}`, undefined, opts),
+  egressViews: ({ summary, ...opts } = {}) => request('GET', '/api/admin/egress/views' + (summary ? '?summary=1' : ''), undefined, opts),
 };
 
 // A refresh requested during a fetch (e.g. after a mutation) invalidates that

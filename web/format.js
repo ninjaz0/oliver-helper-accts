@@ -318,9 +318,16 @@ function parseWebURL(raw) {
   }
 }
 
-export function safeOAuthURL(raw) {
+export function safeOAuthURL(raw, method) {
   const url = parseWebURL(raw);
-  if (!url) return '';
+  if (!url || url.hash) return '';
+  if (method === 'device' && (url.pathname !== '/codex/device' || url.search)) return '';
+  if (method === 'pkce') {
+    const q = url.searchParams;
+    if (url.pathname !== '/oauth/authorize' ||
+      ['state', 'code_challenge', 'code_challenge_method', 'redirect_uri'].some((k) => q.getAll(k).length !== 1 || !q.get(k)) ||
+      q.get('redirect_uri') !== 'http://localhost:1455/auth/callback' || q.get('code_challenge_method') !== 'S256') return '';
+  }
   if (url.protocol === 'https:' && url.hostname === 'auth.openai.com' && !url.port) return url.href;
   const local = (host) => host === '127.0.0.1' || host === 'localhost';
   return local(globalThis.location?.hostname) && local(url.hostname) ? url.href : '';

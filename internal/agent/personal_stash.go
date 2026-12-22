@@ -126,6 +126,31 @@ func isSuspectedManagedAuth(raw []byte, st LocalState, hasPending bool) bool {
 	return accMatch && userMatch
 }
 
+var errNotChatGPTLogin = errors.New("当前 auth.json 非 ChatGPT 登录格式，为防丢失已停止覆盖")
+
+// canSaveCurrent reports whether the login a switch would replace can be kept
+// as a personal account. While hosting that is the backup, not the live file.
+// Only a ChatGPT login can: an API key has no place in the list, so nobody
+// could bring it back. Asked before anything is stopped for the switch.
+func (ps *PersonalStash) canSaveCurrent(w *CodexWriter) error {
+	home := w.PrimaryHome()
+	if home == "" {
+		return nil
+	}
+	path := filepath.Join(home, "auth.json")
+	if m, err := ReadMarker(home); err == nil && m.ManagedBy == managedBy {
+		path = filepath.Join(w.homeStashDir(home), "auth.json.bak")
+	}
+	raw, err := readOptionalFile(path)
+	if err != nil || raw == nil {
+		return err
+	}
+	if _, _, _, ok := personalIdentity(raw); !ok {
+		return errNotChatGPTLogin
+	}
+	return nil
+}
+
 // isManagedRefreshToken reports whether live auth carries a refresh token the agent knows as managed:
 // the current grant's last RT, a queued pending upload, or an offline-parked lease. This holds even if
 // in-memory daemon state is stale or the managed marker was removed externally.
@@ -448,7 +473,7 @@ func (ps *PersonalStash) SwitchToPersonalSlot(w *CodexWriter, slotID string, man
 			return PersonalSlotMeta{}, errors.New("检测到未归还的独占租约凭据，拒绝覆盖")
 		}
 		if id, _ := upsertSlotEntry(f, before, now); id == "" {
-			return PersonalSlotMeta{}, errors.New("当前 auth.json 非 ChatGPT 登录格式，为防丢失已停止覆盖")
+			return PersonalSlotMeta{}, errNotChatGPTLogin
 		}
 		// Persist source login to disk BEFORE mutating any live files or markers.
 		if err := ps.saveLocked(f); err != nil {

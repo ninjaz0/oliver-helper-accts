@@ -394,6 +394,7 @@ func TestExistingDBWithWrongMasterKey(t *testing.T) {
 	// exclusive-account guards that reference the column being dropped.
 	if _, err := st.db.Exec(`DELETE FROM meta;
 		DROP TRIGGER accounts_exclusive_insert; DROP TRIGGER accounts_exclusive_update;
+		DROP TRIGGER account_revoking_insert; DROP TRIGGER account_revoking_update;
 		DROP TRIGGER grants_exclusive_owner; DROP TRIGGER grants_exclusive_owner_update;
 		DROP TABLE exclusive_accounts;
 		DROP INDEX idx_accounts_rt_fingerprint; ALTER TABLE accounts DROP COLUMN rt_fingerprint`); err != nil {

@@ -19,6 +19,15 @@ test('show only the user-facing failure selected by the Go view', () => {
   assert.equal(q.items({ notices: [changed] }, '')[0].text, changed.text);
 });
 
+test('tell a signed-in user once about exit address observation, after anything urgent', () => {
+  const q = new NoticeQueue(() => {});
+  assert.deepEqual(q.items({ notices: [] }, ''), []);
+  const [first, second] = q.items(view, '', { egress: true, readOnly: true });
+  assert.equal(first.id, 'last_error');
+  assert.match(second.text, /公网 IP，供管理员查看/);
+  assert.ok(second.dismissible && second.actionLabel);
+});
+
 test('do not repeat lifecycle, core, or local errors', () => {
   const q = new NoticeQueue(() => {});
   assert.deepEqual(q.items(view, '', { exclude: new Set([failure.text]) }), []);
