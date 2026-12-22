@@ -1014,5 +1014,8 @@ func (s *Store) ShopOverview(dayStart int64) (ShopOverview, error) {
 		v.Stock[plan], v.Waiting[plan] = stock, waiting
 	}
 	v.Mismatches, err = s.WalletMismatches()
+	if v.Mismatches == nil {
+		v.Mismatches = []string{} // the page reads its length
+	}
 	return v, err
 }
