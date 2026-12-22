@@ -175,7 +175,8 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
     // Cancel older reads before dropping an expired filter or page.
     if (missing || revision < h.revision) {
       Object.assign(h, firstPage(), { deviceId: missing ? '' : h.deviceId, page: null, revision: 0 });
-      return load(true);
+      // Changing from one device to the whole user is a new audited read.
+      return load(!missing);
     }
     if (!h.page) {
       if (!paging) load(true); // The server is back.

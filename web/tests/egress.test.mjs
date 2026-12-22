@@ -110,6 +110,7 @@ test('an expired device and the last revision disappear together, even with a hi
   assert.equal(s.model.history.deviceId, '');
   assert.equal(JSON.stringify(s.model).includes('223.5.5.42'), false);
   assert.equal(s.calls[0].params.deviceId, '');
+  assert.equal(s.calls[0].params.poll, false, 'a broader device selection needs a separate audit event');
   await s.reply('history', { enabled: true, total: 0, records: [] });
   s.model.read(true);
   await s.reply('current', { enabled: true, serverTime: offset(10000) });
