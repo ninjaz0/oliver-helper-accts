@@ -24,7 +24,7 @@ export const productTerms = p => p.effect === 'manual' ? effects.manual : `${eff
 export function orderStatus(o) {
   if (o.status === 'queued') return o.effect === 'manual' ? ['等待处理', 'warn'] : [o.ahead ? `排队中 · 前面 ${o.ahead} 单` : '排队中 · 下一个', 'warn'];
   if (o.status === 'aftersale') return [o.reissue ? `等待补发${o.ahead ? ` · 前面 ${o.ahead} 单` : ''}` : '售后中 · 已暂停计时', 'danger'];
-  return { active: ['使用中', 'success'], ended: ['已结束', 'neutral'], cancelled: ['已取消', 'neutral'], refunded: ['已退款', 'neutral'] }[o.status] || ['待核对', 'neutral'];
+  return { active: ['使用中', 'success'], ended: [o.effect === 'exclusive' ? '已结束' : '已完成', 'neutral'], cancelled: ['已取消', 'neutral'], refunded: ['已退款', 'neutral'] }[o.status] || ['待核对', 'neutral'];
 }
 
 export const renewable = (orders, plan) => orders.filter(o => o.effect === 'exclusive' && o.status === 'active' && (!plan || o.plan === plan));

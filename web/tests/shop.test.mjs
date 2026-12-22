@@ -40,6 +40,8 @@ test('orders show their place, what can be cancelled and what can be renewed', (
   assert.equal(orderStatus({ ...order, status: 'queued', ahead: 3 })[0], '排队中 · 前面 3 单');
   assert.equal(orderStatus({ ...order, status: 'queued', effect: 'manual' })[0], '等待处理');
   assert.equal(orderStatus({ ...order, status: 'aftersale', reissue: true, ahead: 0 })[0], '等待补发');
+  assert.equal(orderStatus({ ...order, status: 'ended' })[0], '已结束');
+  assert.equal(orderStatus({ ...order, status: 'ended', effect: 'exclusive_renew' })[0], '已完成');
   assert.match(orderCard({ ...order, status: 'queued', ahead: 0 }), /data-cancel-order="o1"/);
   assert.doesNotMatch(orderCard(order, true), /data-cancel-order/);
   assert.match(orderCard(order, true), /data-renew="o1"/);
