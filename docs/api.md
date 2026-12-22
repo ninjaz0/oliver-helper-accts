@@ -631,11 +631,11 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 - **`GET /api/admin/egress/current`**：传 `tenantId`，或最多 200 个以逗号分隔的 `deviceIds`，二选一。
   - 返回 `{enabled, problem, serverTime, revision, entries, geo, devices, past}`。`revision` 和 `past`（已退出但仍有记录的设备）只在按用户查询时返回。
   - `entries[].state` 为 `ok`、`problem`（附 `reason`）、`unknown`（尚未自检）或 `unconfigured`。
-  - `devices[].families[].state` 为 `seen`（附 `ip`、`place`、`firstSeen`、`lastSeen`）、`waiting`（本轮待测）、`unknown`（附 `since`）、`stopped`、`never`（从未上报）或 `unconfigured`。`record` 对应历史中未结束的记录。
+  - `devices[].families[].state` 为 `seen`（附 `ip`、`place`、`firstSeen`、`lastSeen`）、`waiting`（本轮待测）、`unknown`（附 `since`）、`stopped`、`never`（从未上报）或 `unconfigured`。`record` 对应历史中未结束的记录。早于 180 天的 `firstSeen` 和 `since` 不返回。
 - **`GET /api/admin/egress/history`**：必传 `tenantId`，可选 `deviceId`、`family`（4 或 6）、`days`（1 至 180）、`limit`（默认 20，最多 100）、`cursor`。
   - 返回 `{enabled, records, next, total, totalMore, revision, from, asOf}`，按开始时间倒序。`next` 只能用于相同的查询条件。
   - 记录的 `kind` 为 `address` 或 `gap`，`event` 为 `first`、`change`、`resume`（断档后恢复）、`restart`（停止后重新开始）、`gap`、`absent`（开始后从未观测到）。`startedBeforeWindow` 表示真正的开始早于查询范围，此时不返回更早的地址。
-  - 混用其他用户的设备或游标返回 400，用户不存在返回 404，正在清除返回 409。
+  - 混用其他用户的设备或游标返回 400，用户不存在返回 404，正在清除返回 409。从未上报的设备返回空列表。
 - **`GET /api/admin/egress/views`**：最近 200 条查看记录，返回 `{views}`，字段同 `auditLogs`。这些记录不再占用 `/api/state` 的 `auditLogs`。
 
-前两个接口在返回数据前写入审计，写入失败则不返回数据。已打开的页面自动刷新时传 `poll=1`，按会话和目标合并为一条「自动刷新 N 次」。
+前两个接口在返回数据前写入审计，写入失败则不返回数据。已打开的页面自动刷新时传 `poll=1`，按会话和目标合并为一条「自动刷新 N 次」，最长一小时写一次。翻页、换用户或换一批设备不算刷新，单独记录。

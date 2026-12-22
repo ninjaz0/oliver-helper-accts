@@ -151,7 +151,7 @@ test('a session without the role loses all addresses at once', async (t) => {
   assert.equal(s.model.history.page, null);
 });
 
-test('the device list is read in parts and leaves one access record', async (t) => {
+test('a long device list is read in parts', async (t) => {
   const s = server(t);
   const devices = Array.from({ length: 150 }, (_, i) => `d${i}`);
   s.model.open({ devices });
@@ -162,7 +162,7 @@ test('the device list is read in parts and leaves one access record', async (t) 
   await s.settle();
   const second = await s.next('current');
   assert.equal(second.params.deviceIds, devices.slice(100).join(','));
-  assert.equal(second.params.poll, true);
+  assert.equal(second.params.poll, false);
   second.answer(present('2.2.2.2'));
   await s.settle();
   assert.equal(s.model.current.devices.length, 2);

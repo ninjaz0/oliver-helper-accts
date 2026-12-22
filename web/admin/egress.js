@@ -48,7 +48,7 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
     let all;
     for (let i = 0; i < devices.length; i += DEVICES_PER_READ) {
       const deviceIds = devices.slice(i, i + DEVICES_PER_READ).join(',');
-      const got = await client.egressCurrent({ deviceIds, poll: poll || i > 0 }, opts);
+      const got = await client.egressCurrent({ deviceIds, poll }, opts);
       if (!got.enabled || got.problem) return got;
       all = { ...got, devices: [...(all?.devices || []), ...(got.devices || [])] };
     }

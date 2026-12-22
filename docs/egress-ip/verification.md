@@ -32,9 +32,9 @@
 | 20 两族都没有请求 | 自动、实跑 | `TestSilenceOpensOneGapFromTheFirstMissingRound`、`TestStoppingOnPurposeLeavesNoGap` | — |
 | 21 短暂切换 | 自动 | `TestEveryChangeAndGapIsKept` 含设计稿中的示例表 | — |
 | 22 断档前后同址 | 自动、实跑 | 同上，恢复后另起一段 | — |
-| 23 崩溃与写入失败 | 自动、实跑 | `TestRestartRestoresTheTimeline`、`TestBusyDatabasesRefuseReports`、`TestOverloadIsRefusedInsteadOfQueued`、`TestFullDiskIsNotConfirmed`。负载中强杀服务端 8 次，4,718 个已确认样本全部在库，无重复和残缺记录 | — |
+| 23 崩溃与写入失败 | 自动、实跑 | `TestRestartRestoresTheTimeline`、`TestClockPutBackBeforeARestart`、`TestSweepAlwaysEnds`、`TestBusyDatabasesRefuseReports`、`TestOverloadIsRefusedInsteadOfQueued`、`TestFullDiskIsNotConfirmed`。负载中强杀服务端 8 次，4,718 个已确认样本全部在库，无重复和残缺记录 | — |
 | 24 地区 | 自动、实跑 | `TestRegionIsKeptPerSegment`、`TestDamagedOrMissingFileKeepsTheLastValidOne`、`TestInstallValidatesAndKeepsThePreviousFile`、`TestCorruptBytesNeverPanicOrHang`。用 2026 年 12 月的真实 DB-IP 库实跑安装、20 万次随机查询和 18 个已知地址 | — |
-| 25 180 天 | 自动 | `TestWindowCutsRecordsAndEarlierAddresses`、`TestOpenRecordsSurviveTheRetentionLimit`、`TestShorterRangeShowsWhatReachesIn` | — |
+| 25 180 天 | 自动 | `TestWindowCutsRecordsAndEarlierAddresses`、`TestOpenRecordsSurviveTheRetentionLimit`、`TestShorterRangeShowsWhatReachesIn`、`TestCurrentKeepsWithinTheRetention`、`TestPagesWhileTheWindowMoves`、`TestHistoryMatchesASimpleFilter` 随机历史对比 | — |
 | 26 注销与删除 | 自动 | `TestDeletedUserBecomesUnreadableAtOnceAndIsErased`、`TestDevicesWithoutRecordsAreRemovedCompletely`、`TestAdminReads` | — |
 | 27 权限 | 自动 | `TestAddressesAndTicketsDoNotLeak`、`TestAdminReads`、`TestHistoryRejectsMixedQueries` | — |
 | 28 日志与缓存 | 自动、实跑 | `TestAddressesAndTicketsDoNotLeak`、`TestEveryAccessLeavesARecord`。浏览器实跑确认不写存储和 URL，退出后页面无地址 | 正式反向代理的日志 |
@@ -45,9 +45,10 @@
 
 - **只观测 IPv4。** 见上。设计稿中的双入口域名、防火墙和 AAAA 记录首版都不需要。
 - **首轮放宽到 5 秒。** 每个会话的第一轮要先建立到入口的连接，允许在会话就绪后 5 秒内到达，之后各轮仍为预计时间加 3 秒。
-- **新增「未观测到」。** 开始采集后从未收到某族的样本，单独标为「未观测到」，与「观测断档」区分，避免把没有 IPv6 的设备显示成中断。
+- **新增「未观测到」。** 本次运行开始后一直没有收到某族的样本，单独标为「未观测到」，与中途出现的「观测断档」区分。
 - **有序交接不产生断档。** 每个采集者正常停止时都结束自己的会话。8 秒内有新会话开始就接着原来的记录，不另起一段。崩溃和强杀不发送结束，仍由服务端超时开断档。
 - **启动后恢复观测。** 停止期间的空白不算断档。再次启动且地址未变时另起一段，标为「重新开始」。
+- **撤销与写入用一把读写锁排队**，没有按设备分锁。两个数据库本来就各只有一个连接，分锁不会更快。撤销最多等待在途请求 2 秒。
 - **会话配额。** 每台设备 10 分钟内最多 120 次协商，足够连续开关后台。
 - **地区库读取。** 仓库内自带只读解析，未增加第三方依赖。
 - **地区名称。** DB-IP City Lite 只有国家名带中文，省州和城市是英文，按「优先中文，其次英文」显示，例如「中国 · Zhejiang · Hangzhou」。香港、澳门、台湾在库中与国家并列，按原型显示在「中国」之下。
