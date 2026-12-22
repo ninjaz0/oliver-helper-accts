@@ -128,6 +128,35 @@ func TestDamagedOrMissingFileKeepsTheLastValidOne(t *testing.T) {
 	}
 }
 
+func TestPermissionsAreTriedAgain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "city.mmdb")
+	write(t, path, testutil.MMDBFile{})
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := os.Open(path); err == nil {
+		f.Close()
+		t.Skip("this user may read everything")
+	}
+	now := time.Now()
+	db := Open(path, func() time.Time { return now })
+	defer db.Close()
+	if s := db.Status(); s.Loaded || s.Problem != "无法读取地区库文件" {
+		t.Fatalf("%+v", s)
+	}
+	now = now.Add(refreshEvery)
+	if err := db.Refresh(); err != nil {
+		t.Fatal("reported again", err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(refreshEvery)
+	if s := db.Status(); !s.Loaded || s.Problem != "" {
+		t.Fatalf("not loaded although it may be read now: %+v", s)
+	}
+}
+
 func TestCorruptBytesNeverPanicOrHang(t *testing.T) {
 	good := testutil.BuildMMDB(testutil.MMDBFile{Records: testRecords})
 	rnd := rand.New(rand.NewPCG(1, 2))

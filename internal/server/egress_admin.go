@@ -169,7 +169,7 @@ func (s *Server) handleEgressCurrent(w http.ResponseWriter, r *http.Request, a a
 			return
 		}
 	}
-	view := egressView{action: "egress.view_list"}
+	view := egressView{action: "egress.view_list", part: q.Get("deviceIds")}
 	if tenantID != "" {
 		if !s.egressTenant(w, tenantID) {
 			return
@@ -303,7 +303,7 @@ func (s *Server) handleEgressHistory(w http.ResponseWriter, r *http.Request, a a
 	if !s.egressTenant(w, query.TenantID) {
 		return
 	}
-	view := egressView{action: "egress.view_history", tenant: query.TenantID, targetType: "tenant", target: query.TenantID}
+	view := egressView{action: "egress.view_history", tenant: query.TenantID, targetType: "tenant", target: query.TenantID, part: query.Cursor}
 	if query.DeviceID != "" {
 		view.targetType, view.target = "device", query.DeviceID
 	}
@@ -381,9 +381,11 @@ func egressReadFailed(w http.ResponseWriter, what string, err error) {
 }
 
 // egressView is one kind of access: who looked at what, never what was seen.
+// part tells pages of a history and lists of devices apart. Looking at another
+// one is an access of its own, not a refresh.
 type egressView struct {
-	action, tenant, targetType, target string
-	refused                            bool
+	action, tenant, targetType, target, part string
+	refused                                  bool
 }
 
 type egressViewKey struct {
@@ -486,6 +488,10 @@ func (s *Server) flushEgressViews(all bool) {
 		detail := fmt.Sprintf("自动刷新 %d 次，历时 %d 分 %d 秒", d.count, sec/60, sec%60)
 		if err := s.store.RecordAudit(d.key.tenant, d.actor, d.key.action, d.key.targetType, d.key.target, detail); err != nil {
 			log.Printf("记录出口 IP 访问汇总失败: %s", oauth.SanitizeError(err))
+			// The next refresh has to leave a record itself, or gets nothing.
+			e.views.mu.Lock()
+			delete(e.views.open, d.key)
+			e.views.mu.Unlock()
 		}
 	}
 }

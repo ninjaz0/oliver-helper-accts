@@ -343,6 +343,11 @@ func run() error {
 		egressOpts.geoDB = filepath.Join(*dataDir, "geo", "dbip-city-lite.mmdb")
 	}
 	if *egressGeoInstall != "" {
+		// On a new server this may come before the first start, which insists
+		// on a private directory.
+		if err := os.MkdirAll(*dataDir, 0700); err != nil {
+			return err
+		}
 		installed, err := geoip.Install(*egressGeoInstall, egressOpts.geoDB)
 		if err != nil {
 			return fmt.Errorf("地区库未更换: %w", err)
@@ -359,6 +364,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	defer egressCfg.Geo.Close()
 	hasTLS := *certFile != "" && *keyFile != ""
 	if (*certFile == "") != (*keyFile == "") {
 		return errors.New("-cert 与 -key 必须同时指定")

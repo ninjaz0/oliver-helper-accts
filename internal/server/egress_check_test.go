@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -97,6 +99,29 @@ func TestEntrySelfCheckFindsMistakes(t *testing.T) {
 		if state, _, _ := e.Server.egress.health.state(egress.V4); state != "problem" {
 			t.Errorf("%s: reports stopped, yet the entry is %q", want, state)
 		}
+	}
+
+	// Nor is it worth an entry on the error list, until they stop.
+	e.at(0)
+	e.reopen(func(c *EgressConfig) { c.Entries = map[egress.Family]string{egress.V4: closed.URL} })
+	reported := func() string {
+		var out strings.Builder
+		log.SetOutput(&out)
+		defer log.SetOutput(os.Stderr)
+		e.checkEgressEntries(t.Context())
+		return out.String()
+	}
+	e.Server.egress.health.arrived(egress.V4)
+	if out := reported(); out != "" {
+		t.Errorf("reports arrive, yet: %s", out)
+	}
+	e.at(egressFresh.Seconds())
+	if out := reported(); !strings.Contains(out, "服务器无法连接此入口") {
+		t.Errorf("reports stopped: %q", out)
+	}
+	e.Server.egress.health.arrived(egress.V4)
+	if out := reported(); !strings.Contains(out, "恢复正常") {
+		t.Errorf("reports arrive again: %q", out)
 	}
 
 	// The IPv6 entry is reached over IPv6 only.

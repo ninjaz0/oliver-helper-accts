@@ -43,11 +43,12 @@ type egressHealth struct {
 }
 
 type egressEntryHealth struct {
-	arrived time.Time // latest recorded sample
-	faulty  time.Time // latest report whose source the entry failed to pass on
-	fault   string
-	checked time.Time
-	problem string // result of the latest self-check
+	arrived  time.Time // latest recorded sample
+	faulty   time.Time // latest report whose source the entry failed to pass on
+	fault    string
+	checked  time.Time
+	problem  string // result of the latest self-check
+	reported string // the problem that administrators were told last
 	// unreachable means only that this server could not get through. A host
 	// behind NAT may be unable to reach its own public address, and agents may
 	// trust a private CA that this host does not.
@@ -99,7 +100,7 @@ func (h *egressHealth) state(fam egress.Family) (state, reason string, checked t
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	f, now := h.of(fam), h.clock()
-	works := !f.arrived.IsZero() && now.Sub(f.arrived) < egressFresh
+	works := f.works(now)
 	switch {
 	case !works && !f.faulty.IsZero() && now.Sub(f.faulty) < egressFresh:
 		return "problem", f.fault, f.faulty
@@ -109,6 +110,11 @@ func (h *egressHealth) state(fam egress.Family) (state, reason string, checked t
 		return "ok", "", f.checked
 	}
 	return "unknown", "", time.Time{}
+}
+
+// works reports whether a sample arrived lately.
+func (f *egressEntryHealth) works(now time.Time) bool {
+	return !f.arrived.IsZero() && now.Sub(f.arrived) < egressFresh
 }
 
 func (h *egressHealth) begin(entry egressEntry) (string, error) {
@@ -272,8 +278,12 @@ func (s *Server) checkEgressEntries(ctx context.Context) {
 			}
 			e.health.mu.Lock()
 			f := e.health.of(entry.family)
-			changed := f.problem != problem
 			f.checked, f.problem, f.unreachable = e.health.clock(), problem, unreachable
+			if unreachable && f.works(f.checked) {
+				problem = "" // It is this server that cannot get through.
+			}
+			changed := f.reported != problem
+			f.reported = problem
 			e.health.mu.Unlock()
 			switch {
 			case changed && problem != "":

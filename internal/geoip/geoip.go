@@ -67,6 +67,9 @@ func Open(path string, now func() time.Time) *DB {
 }
 
 func (d *DB) Close() {
+	if d == nil {
+		return
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.file != nil {
@@ -96,14 +99,22 @@ func (d *DB) Refresh() error {
 	if err != nil {
 		// Report it once, not on every check.
 		known := d.problem
-		if d.problem = "无法读取地区库文件"; known == d.problem {
+		if d.problem = errUnreadable.Error(); known == d.problem {
 			return nil
 		}
-		return errors.New(d.problem)
+		return errUnreadable
 	}
 	f, r, err := open(d.path)
 	if err != nil {
+		known := d.problem
 		d.problem = err.Error()
+		if errors.Is(err, errUnreadable) {
+			// Permissions can change without a trace in the file. Try again
+			// next time, but report it once.
+			if d.tried = nil; known == d.problem {
+				return nil
+			}
+		}
 		return err
 	}
 	if d.file != nil {
@@ -202,10 +213,12 @@ func name(v any) string {
 	return ""
 }
 
+var errUnreadable = errors.New("无法读取地区库文件")
+
 func open(path string) (*os.File, *reader, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, nil, errors.New("无法读取地区库文件")
+		return nil, nil, errUnreadable
 	}
 	r, err := check(f)
 	if err != nil {

@@ -180,6 +180,10 @@ func TestInstallRegionFile(t *testing.T) {
 	if err != nil || len(entries) != 1 || entries[0].Name() != "geo" {
 		t.Fatalf("data directory: %v %v", entries, err)
 	}
+	// The server refuses to start on a directory that others may enter.
+	if info, err := os.Stat(filepath.Join(dir, "data")); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0700 {
+		t.Fatalf("data directory: %v %v", info.Mode(), err)
+	}
 	if out, err := install(filepath.Join(dir, "missing")); err == nil || !strings.Contains(out, "地区库未更换") {
 		t.Fatalf("missing file: %v %s", err, out)
 	}

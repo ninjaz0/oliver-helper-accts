@@ -1091,6 +1091,29 @@ func TestEveryAccessLeavesARecord(t *testing.T) {
 	get("first-session", current+"&poll=1")
 	audits("platform egress.view_current USER tenant USER 成功")
 
+	// Turning a page, or a list of other computers, is never just a refresh.
+	other := e.login("desktop").begin(false)
+	get("first-session", list+"&poll=1")
+	audits("platform egress.view_list    成功")
+	get("first-session", list+"&poll=1")
+	audits()
+	get("first-session", "current?poll=1&deviceIds="+other.id)
+	audits("platform egress.view_list    成功")
+	other.send(1, exitB4, "204")
+	page, _ := e.web("first-session", "/api/admin/egress/"+history+"&limit=1", 200)
+	audits("platform egress.view_history USER tenant USER 成功")
+	get("first-session", history+"&limit=1&poll=1")
+	audits()
+	get("first-session", history+"&limit=1&poll=1&cursor="+page["next"].(string))
+	audits("platform egress.view_history USER tenant USER 成功")
+	now = now.Add(egressViewIdle)
+	e.flushEgressViews(false)
+	if _, err := db.Exec(`DELETE FROM audit_logs WHERE action LIKE 'egress.%'`); err != nil {
+		t.Fatal(err)
+	}
+	get("first-session", current)
+	audits("platform egress.view_current USER tenant USER 成功")
+
 	// A page left open is written down every hour and at shutdown.
 	for range 61 {
 		now = now.Add(time.Minute)
@@ -1101,11 +1124,17 @@ func TestEveryAccessLeavesARecord(t *testing.T) {
 	e.flushEgressViews(true)
 	audits("platform egress.view_current USER tenant USER 自动刷新 1 次，历时 1 分 0 秒")
 
-	// No record, no address.
+	// No record, no address. That includes a page that is already open: at the
+	// latest when its refreshes cannot be written down.
+	get("first-session", current)
+	get("first-session", current+"&poll=1")
 	if _, err := db.Exec(`CREATE TRIGGER no_audit BEFORE INSERT ON audit_logs BEGIN SELECT RAISE(ABORT, 'full'); END`); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{current, history, list} {
+	now = now.Add(egressViewSpan)
+	get("first-session", current+"&poll=1")
+	e.flushEgressViews(false)
+	for _, path := range []string{current, history, list, current + "&poll=1"} {
 		out, _ := e.web("first-session", "/api/admin/egress/"+path, 500)
 		if raw, _ := json.Marshal(out); strings.Contains(string(raw), exitA4) {
 			t.Fatalf("%s answered without a record: %s", path, raw)
