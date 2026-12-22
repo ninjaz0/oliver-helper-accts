@@ -516,6 +516,7 @@ func (c *Core) applyRemoteProfileLocked(authMode string, remote RemoteDeviceStat
 type grantRead struct {
 	answer grantAnswer
 	gen    uint64 // the identity that asked
+	seq    uint64 // the last accepted read then, a newer one replaces this answer
 }
 type grantAnswer int
 
@@ -571,14 +572,13 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 			c.connectionState = "login_required"
 			changed = true
 		}
+		read := grantRead{grantsRefused, gen, c.appliedStateRefreshSeq}
 		c.mu.Unlock()
-		return changed, grantRead{grantsRefused, gen}, err
+		return changed, read, err
 	}
 	if err != nil {
 		return false, none, err
 	}
-	// Accept a renewal and move a waiting cleanup's deadline in one step, or
-	// deadlineLoop could still act on the old one in between.
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
 	c.mu.Lock()
@@ -614,7 +614,16 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 	c.exclusive = remote.ExclusiveState
 	if at, err := time.Parse(time.RFC3339Nano, remote.ServerTime); err == nil {
 		c.serverSkew, c.serverSkewKnown = time.Until(at), true
-		c.renewWaitLocked(remote.Grants, at, reqSent)
+		c.listServerTime, c.listSent = at, reqSent
+		// A cleanup that waits since before this process started has no
+		// deadline yet.
+		if t := c.life.TargetGrant; t != nil && c.desk.phase == "waiting_cleanup" && c.desk.waitConfirm == nil {
+			if term, ok := activeTerm(remote.Grants, t.GrantID); ok && !term.IsZero() {
+				c.desk.waitConfirm = &confirmation{grantID: t.GrantID, mode: t.Mode, sent: reqSent, serverTime: at, serverEndsAt: term}
+			}
+		}
+	} else {
+		c.listServerTime = time.Time{}
 	}
 	c.cloudGrants = remote.Grants
 	c.swapState = remote.RemoteSwapState
@@ -624,7 +633,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 			log.Printf("保存本地配置失败: %s", oauth.SanitizeError(err))
 		}
 	}
-	return grantsChanged || swapChanged || profileChanged || budgetsChanged, grantRead{grantsListed, gen}, nil
+	return grantsChanged || swapChanged || profileChanged || budgetsChanged, grantRead{grantsListed, gen, reqSeq}, nil
 }
 
 func (c *Core) handleDaemonEvent(gen uint64, ev DaemonEvent) {

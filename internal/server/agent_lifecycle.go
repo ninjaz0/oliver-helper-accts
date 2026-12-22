@@ -179,7 +179,8 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 	if stream.budgetResumeID != "" && v.Decision == "active" && (v.Mode != store.GrantShare || !s.store.CanResumeBudget(dev.TenantID, dev.ID, stream.budgetResumeID)) {
 		return fail()
 	}
-	reply := hub.ServerMessage{Type: kind, ReqID: msg.ReqID, Decision: v.Decision, DeviceID: dev.ID, TenantID: dev.TenantID, GrantID: v.GrantID, AccountID: v.AccountID, Mode: v.Mode, DeviceSeq: v.Seq, Generation: v.Generation, ServerTime: store.FormatTime(v.ServerTime), EndsAt: store.FormatTime(v.EndsAt)}
+	verifyBy := store.FormatTime(v.VerifyBy)
+	reply := hub.ServerMessage{VerifyBy: &verifyBy, Type: kind, ReqID: msg.ReqID, Decision: v.Decision, DeviceID: dev.ID, TenantID: dev.TenantID, GrantID: v.GrantID, AccountID: v.AccountID, Mode: v.Mode, DeviceSeq: v.Seq, Generation: v.Generation, ServerTime: store.FormatTime(v.ServerTime), EndsAt: store.FormatTime(v.EndsAt)}
 	switch kind {
 	case "verify_result":
 		if msg.Intent == "replace" && (v.Decision != "active" || v.Seq != msg.DeviceSeq || v.GrantID != msg.GrantID || v.AccountID != msg.AccountID || v.Mode != msg.Mode) {

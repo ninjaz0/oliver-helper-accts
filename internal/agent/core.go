@@ -158,6 +158,8 @@ type Core struct {
 	exclusive              *store.ExclusiveState
 	serverSkew             time.Duration // server minus local clock, from the last state read
 	serverSkewKnown        bool
+	listServerTime         time.Time // when the server made cloudGrants, zero if unknown
+	listSent               sentAt    // when they were requested
 	logs                   []LocalLogEntry
 
 	egressWake chan struct{}

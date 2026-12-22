@@ -69,7 +69,7 @@ func TestBudgetWaitRecovery(t *testing.T) {
 					if stage == 2 && tc == "expired_cycle" {
 						b.ResetAt += 604800
 					}
-					state := map[string]any{"deviceId": "dev", "tenantAccessMode": "pool_managed", "budgets": []RemoteBudget{b}}
+					state := map[string]any{"deviceId": "dev", "grants": []any{}, "tenantAccessMode": "pool_managed", "budgets": []RemoteBudget{b}}
 					if interrupted {
 						b.Status, b.Managed = "ok", false
 						state["tenantAccessMode"], state["budgets"] = "pool_free", []RemoteBudget{b}
@@ -243,7 +243,7 @@ func TestLateConnectionEventAfterRunExit(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/agent/v1/state":
-			_ = json.NewEncoder(w).Encode(map[string]any{"deviceId": "dev"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"deviceId": "dev", "grants": []any{}})
 			return
 		case "/agent/v2/stream":
 		default:
@@ -371,7 +371,7 @@ func TestBudgetManualRequestWaitsWithoutApprovalOrImplicitConsent(t *testing.T) 
 		case "/agent/v1/swap-request":
 			_, _ = w.Write([]byte(`{"status":"waiting","autoSwapped":false}`))
 		case "/agent/v1/state":
-			_, _ = w.Write([]byte(`{"deviceId":"dev","tenantAccessMode":"pool_managed","canRequestSwap":true,"budgets":[{"id":"rule","managed":true,"scope":"pool","state":"enforce","status":"waiting","period":"week","limit":100,"used":60,"remaining":40,"waitMessage":"当前账号用量窗口已用尽","nextCheckAt":1704067200}]}`))
+			_, _ = w.Write([]byte(`{"deviceId":"dev","grants":[],"tenantAccessMode":"pool_managed","canRequestSwap":true,"budgets":[{"id":"rule","managed":true,"scope":"pool","state":"enforce","status":"waiting","period":"week","limit":100,"used":60,"remaining":40,"waitMessage":"当前账号用量窗口已用尽","nextCheckAt":1704067200}]}`))
 		case "/agent/v2/stream":
 			t.Error("viewing a wait is not consent to activate")
 			w.WriteHeader(http.StatusForbidden)

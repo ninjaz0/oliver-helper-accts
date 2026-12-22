@@ -179,13 +179,26 @@ func (c *Core) desktopLoop(ctx context.Context) {
 // immediately after the IPC reply. Flush its one outstanding reopen first.
 func (c *Core) finishDesktop(ctx context.Context) error {
 	c.lifeMu.Lock()
+	t := &c.desk
+	switch t.phase {
+	case "waiting_cleanup":
+		c.lifeMu.Unlock()
+		return errDesktopBusy
+	case "waiting_install", "waiting_personal", "open_failed":
+		// Nothing was written yet, and leaving gives the change up. Only the
+		// app that was closed for it remains to be opened.
+		t.phase, t.personal, t.cloud, t.retry = "", "", "", false
+	}
 	c.scheduleReopenLocked(0)
 	c.lifeMu.Unlock()
 	c.reopenDesktop(ctx)
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
-	if c.desk.phase == "open_failed" {
+	if t.phase == "open_failed" {
 		return errors.New("未能重新打开 ChatGPT")
+	}
+	if len(t.pending) > 0 && ctx.Err() == nil {
+		return errDesktopBusy // It has not quite quit. desktopLoop goes on.
 	}
 	return nil
 }
@@ -205,6 +218,13 @@ func (c *Core) reopenDesktop(ctx context.Context) {
 	c.lifeMu.Unlock()
 	err := c.Desktop.ctrl.Relaunch(apps)
 	c.lifeMu.Lock()
+	if errors.Is(err, errDesktopBusy) && t.phase == "" {
+		// Part of it still runs and would keep the old login. Try again.
+		t.pending = mergeDesktopApps(apps, t.pending)
+		c.scheduleReopenLocked(time.Second)
+		c.lifeMu.Unlock()
+		return
+	}
 	if err != nil && t.phase == "" {
 		t.phase = "open_failed"
 		t.pending = apps
@@ -287,41 +307,6 @@ func (c *Core) resumeDesktop(ctx context.Context) {
 	c.emit("snapshot", c.Snapshot())
 }
 
-// renewWaitLocked moves the deadline of a deferred cleanup along with the
-// grant's term, so that a renewed grant does not interrupt a running task on
-// the old one. It never restores c.confirm or any hosting permission. Called
-// with lifeMu and mu held, right before grants replaces the last list: the
-// deadline and the list it came from become visible together.
-func (c *Core) renewWaitLocked(grants []store.DeviceGrantView, server time.Time, sent sentAt) {
-	target := c.life.TargetGrant
-	if c.desk.phase != "waiting_cleanup" || target == nil {
-		return
-	}
-	term, ok := activeTerm(grants, target.GrantID)
-	if !ok {
-		return
-	}
-	w := confirmation{grantID: target.GrantID}
-	if c.desk.waitConfirm != nil {
-		w = *c.desk.waitConfirm
-	} else if term.IsZero() {
-		return
-	}
-	// The server may confirm a share for less than its term, until usage has
-	// to be verified again. The list only has the term and cannot extend that.
-	if w.verifyBy.IsZero() && target.Mode != "lease" && !w.serverEndsAt.IsZero() && !w.serverEndsAt.Equal(term) {
-		if last, ok := activeTerm(c.cloudGrants, target.GrantID); !ok || !w.serverEndsAt.Equal(last) {
-			w.verifyBy = w.serverEndsAt
-		}
-	}
-	w.serverEndsAt = term
-	if !w.verifyBy.IsZero() && (term.IsZero() || w.verifyBy.Before(term)) {
-		w.serverEndsAt = w.verifyBy
-	}
-	w.sent, w.serverTime = sent, server
-	c.desk.waitConfirm = &w
-}
-
 // activeTerm returns when an active grant in the list ends, zero for never.
 func activeTerm(grants []store.DeviceGrantView, id string) (time.Time, bool) {
 	for _, g := range grants {
@@ -348,8 +333,8 @@ func (c *Core) waitingVerdictLocked(read grantRead) (ended, returning bool) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if read.gen != c.identityGen {
-		return false, false
+	if read.gen != c.identityGen || read.seq != c.appliedStateRefreshSeq {
+		return false, false // the next read decides
 	}
 	switch read.answer {
 	case grantsRefused:

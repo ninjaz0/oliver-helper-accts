@@ -1,14 +1,17 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -683,39 +686,51 @@ func stateServer(t *testing.T, c *Core, answer func(w http.ResponseWriter)) {
 }
 
 func listed(w http.ResponseWriter, server time.Time, grants ...store.DeviceGrantView) {
-	_ = json.NewEncoder(w).Encode(map[string]any{"deviceId": "dev", "grants": grants, "serverTime": server.UTC().Format(time.RFC3339Nano)})
+	_ = json.NewEncoder(w).Encode(map[string]any{"deviceId": "dev", "grants": append([]store.DeviceGrantView{}, grants...), "serverTime": server.UTC().Format(time.RFC3339Nano)})
 }
 
-// A renewal read while a cleanup waits moves its deadline. The list has only
-// the term of the grant: a shorter confirmation, for verifying usage, stays.
+// A list requested after the last confirmation knows when the grant ends now,
+// whether it was read before or during the wait. It never moves the deadline
+// for verifying usage.
 func TestRenewalMovesTheDeadlineOfAWaitingCleanup(t *testing.T) {
 	const none = time.Duration(0)
+	type lists []time.Duration // the grant's term in each list, from now on
+	due := func(d time.Duration) *time.Duration { return &d }
 	for _, tc := range []struct {
-		name                       string
-		mode                       string
-		confirmed, last, term, end time.Duration // from now on, none for never
-		unlisted                   bool
-		skew                       time.Duration
+		name      string
+		mode      string
+		confirmed time.Duration
+		verify    *time.Duration // nil if the server does not tell
+		before    lists          // accepted before the cleanup waits
+		during    lists
+		end       time.Duration
+		skew      time.Duration
 	}{
-		{name: "renewed", confirmed: time.Minute, last: time.Minute, term: time.Hour, end: time.Hour},
-		{name: "renewed for good", confirmed: time.Minute, last: time.Minute, term: none, end: none},
-		{name: "shortened", confirmed: time.Hour, last: time.Hour, term: time.Minute, end: time.Minute},
-		{name: "server clock ahead", confirmed: time.Minute, last: time.Minute, term: time.Hour, end: time.Hour, skew: 5 * time.Hour},
-		{name: "server clock behind", confirmed: time.Minute, last: time.Minute, term: time.Hour, end: time.Hour, skew: -5 * time.Hour},
-		{name: "permanent, usage due", confirmed: time.Minute, last: none, term: none, end: time.Minute},
-		{name: "limited, usage due", confirmed: time.Minute, last: time.Hour, term: time.Hour, end: time.Minute},
-		{name: "renewed, usage due", confirmed: time.Minute, last: time.Hour, term: 9 * time.Hour, end: time.Minute},
-		{name: "ends before usage is due", confirmed: time.Hour, last: 2 * time.Hour, term: time.Minute, end: time.Minute},
-		{name: "unknown before", confirmed: time.Minute, unlisted: true, term: time.Hour, end: time.Minute},
-		{name: "lease has no usage deadline", mode: "lease", confirmed: time.Minute, unlisted: true, term: time.Hour, end: time.Hour},
+		{name: "not renewed", confirmed: time.Minute, verify: due(none), end: time.Minute},
+		{name: "renewed", confirmed: time.Minute, verify: due(none), during: lists{time.Hour}, end: time.Hour},
+		{name: "renewed before", confirmed: time.Minute, verify: due(none), before: lists{time.Hour}, end: time.Hour},
+		{name: "renewed before, read again", confirmed: time.Minute, verify: due(none), before: lists{time.Hour}, during: lists{time.Hour, time.Hour}, end: time.Hour},
+		{name: "renewed for good", confirmed: time.Minute, verify: due(none), during: lists{none}, end: none},
+		{name: "shortened", confirmed: time.Hour, verify: due(none), during: lists{time.Minute}, end: time.Minute},
+		{name: "server clock ahead", confirmed: time.Minute, verify: due(none), during: lists{time.Hour}, end: time.Hour, skew: 5 * time.Hour},
+		{name: "server clock behind", confirmed: time.Minute, verify: due(none), during: lists{time.Hour}, end: time.Hour, skew: -5 * time.Hour},
+		{name: "permanent, usage due", confirmed: time.Minute, verify: due(time.Minute), before: lists{none}, during: lists{none}, end: time.Minute},
+		{name: "renewed, usage due", confirmed: time.Minute, verify: due(time.Minute), before: lists{time.Hour}, during: lists{9 * time.Hour}, end: time.Minute},
+		{name: "ends before usage is due", confirmed: time.Hour, verify: due(time.Hour), during: lists{time.Minute}, end: time.Minute},
+		{name: "term meets the usage deadline in between", confirmed: time.Minute, verify: due(time.Minute), before: lists{none}, during: lists{time.Minute, none}, end: time.Minute},
+		{name: "term is the usage deadline", confirmed: time.Minute, verify: due(time.Minute), during: lists{none}, end: time.Minute},
+		{name: "older server", confirmed: time.Minute, during: lists{time.Hour}, end: time.Minute},
+		{name: "older server, lease", mode: "lease", confirmed: time.Minute, during: lists{time.Hour}, end: time.Hour},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, h := managedShare(t, "")
 			app := desktopForTest(c)
+			app.cannotAsk = true
 			managed := readTestFile(t, filepath.Join(h, "auth.json"))
 			now := time.Now().Truncate(time.Second)
 			c.Now = func() time.Time { return now }
 			c.NowMono = c.Now
+			c.runCtx, c.ready = t.Context(), true
 			server := now.Add(tc.skew)
 			at := func(d time.Duration) string {
 				if d == none {
@@ -723,82 +738,131 @@ func TestRenewalMovesTheDeadlineOfAWaitingCleanup(t *testing.T) {
 				}
 				return server.Add(d).UTC().Format(time.RFC3339)
 			}
-			grant := func(d time.Duration) store.DeviceGrantView {
-				return store.DeviceGrantView{ID: "g", Status: "active", EndsAt: at(d)}
+			mode := cmp.Or(tc.mode, "share")
+			sent := now.Add(-30 * time.Second)
+			m := hub.ServerMessage{Decision: "active", ReqID: "r", ConnID: 1, GrantID: "g", Mode: mode,
+				ServerTime: server.Add(-30 * time.Second).UTC().Format(time.RFC3339), EndsAt: at(tc.confirmed)}
+			if tc.verify != nil {
+				by := at(*tc.verify)
+				m.VerifyBy = &by
 			}
-			if tc.mode != "" {
-				c.life.TargetGrant.Mode = tc.mode
+			var err error
+			if c.confirm, err = confirmed(m, sentAt{sent, sent}); err != nil {
+				t.Fatal(err)
 			}
-			if !tc.unlisted {
-				c.cloudGrants = []store.DeviceGrantView{grant(tc.last)}
-			}
-			c.desk.phase = "waiting_cleanup"
-			before := now.Add(-2 * time.Minute)
-			c.desk.waitConfirm = &confirmation{grantID: "g", sent: sentAt{before, before},
-				serverTime: server.Add(-2 * time.Minute), serverEndsAt: server.Add(tc.confirmed)}
-			stateServer(t, c, func(w http.ResponseWriter) { listed(w, server, grant(tc.term)) })
-			// The second read must come to the same result as the first.
-			for range 2 {
-				_, read, err := c.readCloudGrants(t.Context())
-				if err != nil || c.escalateWaitingCleanup(t.Context(), read) {
-					t.Fatal("active grant ended", err)
-				}
-				w := c.desk.waitConfirm
-				if c.confirm != nil || c.desk.phase != "waiting_cleanup" || w == nil {
-					t.Fatal("a list may only move the deadline", c.confirm, c.desk.phase, w)
-				}
-				ended := func(d time.Duration) bool { return w.ended(sentAt{now.Add(d), now.Add(d)}) }
-				if tc.end == none {
-					if ended(1000 * time.Hour) {
-						t.Fatal("ends although it was renewed for good")
+			var term time.Duration
+			stateServer(t, c, func(w http.ResponseWriter) {
+				listed(w, server, store.DeviceGrantView{ID: "g", Status: "active", EndsAt: at(term)})
+			})
+			read := func(terms lists) {
+				for _, term = range terms {
+					_, read, err := c.readCloudGrants(t.Context())
+					if err != nil || c.escalateWaitingCleanup(t.Context(), read) {
+						t.Fatal("active grant ended", err)
 					}
-				} else if ended(tc.end-time.Second) || !ended(tc.end+time.Second) {
-					t.Fatal("ends at", w.serverEndsAt, "want", at(tc.end))
 				}
+			}
+			read(tc.before)
+			// The confirmation lapses without contact, the app does not quit.
+			c.lifeMu.Lock()
+			prev := c.confirm
+			if err := c.cleanup(c.daemon, false); err != nil || c.desk.phase != "waiting_cleanup" {
+				t.Fatal(err, c.desk.phase)
+			}
+			c.desk.waitConfirm = prev
+			c.lifeMu.Unlock()
+			read(tc.during)
+			c.lifeMu.Lock()
+			defer c.lifeMu.Unlock()
+			if c.confirm != nil || c.desk.phase != "waiting_cleanup" {
+				t.Fatal("a list may only move the deadline", c.confirm, c.desk.phase)
+			}
+			ended := func(d time.Duration) bool {
+				return c.grantEndedLocked(c.desk.waitConfirm, sentAt{now.Add(d), now.Add(d)})
+			}
+			if tc.end == none {
+				if ended(1000 * time.Hour) {
+					t.Fatal("ends although it was renewed for good")
+				}
+			} else if ended(tc.end-time.Second) || !ended(tc.end+time.Second) {
+				t.Fatal("does not end after", tc.end)
 			}
 			wantFile(t, filepath.Join(h, "auth.json"), managed)
-			if app.quits.Load() != 0 {
+			if app.quits.Load() != 1 || !app.running.Load() {
 				t.Fatal("interrupted a task")
 			}
 		})
 	}
 }
 
-// deadlineLoop must never see an accepted renewal next to the old deadline.
-func TestRenewalAndDeadlineChangeTogether(t *testing.T) {
-	c, _ := managedShare(t, "")
-	desktopForTest(c)
-	now := time.Now().UTC().Truncate(time.Second)
-	c.desk.phase = "waiting_cleanup"
-	c.desk.waitConfirm = &confirmation{grantID: "g", sent: c.clock(), serverTime: now, serverEndsAt: now}
-	c.cloudGrants = []store.DeviceGrantView{{ID: "g", Status: "active", EndsAt: now.Format(time.RFC3339)}}
-	var hour atomic.Int64
-	stateServer(t, c, func(w http.ResponseWriter) {
-		listed(w, now, store.DeviceGrantView{ID: "g", Status: "active", EndsAt: now.Add(time.Duration(hour.Add(1)) * time.Hour).Format(time.RFC3339)})
-	})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for range 20 {
-			if _, _, err := c.readCloudGrants(t.Context()); err != nil {
-				t.Error(err)
-			}
-		}
-	}()
-	for running := true; running; {
-		select {
-		case <-done:
-			running = false
-		default:
-		}
-		c.lifeMu.Lock()
-		c.mu.Lock()
-		term, _ := activeTerm(c.cloudGrants, "g")
-		end := c.desk.waitConfirm.serverEndsAt
-		c.mu.Unlock()
-		c.lifeMu.Unlock()
-		if !end.Equal(term) {
-			t.Fatal("deadline", end, "differs from the accepted term", term)
+// The same through deadlineLoop, with the renewal read before the cleanup
+// starts and while the app is being asked to quit.
+func TestRenewalBeforeTheWaitSparesTheTask(t *testing.T) {
+	for _, during := range []bool{false, true} {
+		for _, renewed := range []bool{true, false} {
+			t.Run(fmt.Sprintf("during=%v renewed=%v", during, renewed), func(t *testing.T) {
+				c, h := managedShare(t, "")
+				app := desktopForTest(c)
+				app.cannotAsk = true
+				auth := filepath.Join(h, "auth.json")
+				managed := readTestFile(t, auth)
+				var skew atomic.Int64
+				base := time.Now().Truncate(time.Second)
+				c.Now = func() time.Time { return base.Add(time.Duration(skew.Load())) }
+				c.NowMono = c.Now
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				c.runCtx, c.ready = ctx, true
+				never := ""
+				var err error
+				c.confirm, err = confirmed(hub.ServerMessage{Decision: "active", ReqID: "r", ConnID: 1, GrantID: "g", Mode: "share", VerifyBy: &never,
+					ServerTime: base.UTC().Format(time.RFC3339), EndsAt: base.Add(130 * time.Second).UTC().Format(time.RFC3339)}, c.clock())
+				if err != nil {
+					t.Fatal(err)
+				}
+				term := 130 * time.Second
+				if renewed {
+					term = time.Hour
+				}
+				stateServer(t, c, func(w http.ResponseWriter) {
+					listed(w, c.Now(), store.DeviceGrantView{ID: "g", Status: "active", EndsAt: base.Add(term).UTC().Format(time.RFC3339)})
+				})
+				read := func() {
+					if _, _, err := c.readCloudGrants(ctx); err != nil {
+						t.Error(err)
+					}
+				}
+				if during {
+					app.onQuit = sync.OnceFunc(read)
+				} else {
+					skew.Store(int64(60 * time.Second))
+					read()
+				}
+				skew.Store(int64(121 * time.Second))
+				loop := make(chan struct{})
+				go func() { c.deadlineLoop(ctx); close(loop) }()
+				waiting := func() bool {
+					c.lifeMu.Lock()
+					defer c.lifeMu.Unlock()
+					return c.desk.phase == "waiting_cleanup" && c.desk.waitConfirm != nil
+				}
+				lifeWait(t, waiting)
+				skew.Store(int64(131 * time.Second))
+				if renewed {
+					time.Sleep(350 * time.Millisecond) // deadlineLoop looks every 100ms
+					if !waiting() || !app.running.Load() {
+						t.Fatal("interrupted a task of a renewed grant")
+					}
+					wantFile(t, auth, managed)
+				} else {
+					lifeWait(t, func() bool { return !app.running.Load() })
+				}
+				cancel()
+				<-loop
+				if !renewed {
+					wantFile(t, auth, personalLogin)
+				}
+			})
 		}
 	}
 }
@@ -811,7 +875,18 @@ func TestWaitingCleanupNeedsAnAcceptedAnswer(t *testing.T) {
 		prepare func(c *Core) // while the request is under way
 		login   bool
 		ends    bool
+		later   func(c *Core) // after it was accepted, before it is acted on
+		body    string
 	}{
+		{name: "no list", status: 200, login: true, body: `{}`},
+		{name: "null list", status: 200, login: true, body: `{"deviceId":"dev","grants":null}`},
+		{name: "refusal replaced by a list", status: 401, login: true, later: func(c *Core) {
+			c.stateRefreshSeq++
+			c.appliedStateRefreshSeq = c.stateRefreshSeq
+			c.cloudGrants = []store.DeviceGrantView{{ID: "g", Status: "active"}}
+		}},
+		{name: "list replaced by a refusal", status: 200, login: true, later: func(c *Core) { c.supersedeGrantReadsLocked() }},
+		{name: "login changed afterwards", status: 200, login: true, later: func(c *Core) { c.identityGen++ }},
 		{name: "signed out"},
 		{name: "server down", status: 503, login: true},
 		{name: "overtaken", status: 200, login: true, prepare: func(c *Core) { c.supersedeGrantReadsLocked(); c.stateRefreshSeq++; c.appliedStateRefreshSeq++ }},
@@ -844,6 +919,10 @@ func TestWaitingCleanupNeedsAnAcceptedAnswer(t *testing.T) {
 					w.WriteHeader(tc.status)
 					return
 				}
+				if tc.body != "" {
+					_, _ = w.Write([]byte(tc.body))
+					return
+				}
 				listed(w, time.Now())
 			})
 			c.runCtx, c.ready = t.Context(), true
@@ -854,6 +933,11 @@ func TestWaitingCleanupNeedsAnAcceptedAnswer(t *testing.T) {
 				}
 			}
 			_, read, _ := c.readCloudGrants(t.Context())
+			if tc.later != nil {
+				c.mu.Lock()
+				tc.later(c)
+				c.mu.Unlock()
+			}
 			if c.escalateWaitingCleanup(t.Context(), read) != tc.ends || (app.quits.Load() != 0) != tc.ends || (c.life.TargetGrant == nil) != tc.ends {
 				t.Fatalf("read=%+v quits=%d target=%v", read, app.quits.Load(), c.life.TargetGrant)
 			}
@@ -928,6 +1012,78 @@ func TestDesktopLoopArrangesAForgottenReopen(t *testing.T) {
 	if wait := time.Until(c.desk.reopenAt); wait <= 0 || wait > desktopReopenGrace {
 		t.Fatal("reopens in", wait)
 	}
+	// And once that time has come, it is opened.
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
+	c.runCtx, c.desk.reopenAt = ctx, time.Now()
+	loop = make(chan struct{})
+	go func() { c.desktopLoop(ctx); close(loop) }()
+	lifeWait(t, func() bool { return c.Desktop.ctrl.(*controlledDesktop).opens.Load() == 1 })
+	cancel()
+	<-loop
+}
+
+type lingeringDesktop struct {
+	controlledDesktop
+	lingers atomic.Bool
+}
+
+func (a *lingeringDesktop) Relaunch(apps []DesktopApp) error {
+	if a.lingers.Load() {
+		return errDesktopBusy
+	}
+	return a.controlledDesktop.Relaunch(apps)
+}
+
+// Leaving gives up an installation that waits for the app to quit. The app is
+// opened again first, and leaving has to wait while part of it still runs.
+func TestLeavingReopensTheAppOfAWaitingInstall(t *testing.T) {
+	for _, phase := range []string{"waiting_install", "waiting_personal", "open_failed"} {
+		t.Run(phase, func(t *testing.T) {
+			c, _ := newTestCore(t)
+			app := &lingeringDesktop{}
+			app.lingers.Store(true)
+			c.Desktop = NewDesktopManager(app)
+			c.DesktopRunning = app.running.Load
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c.runCtx, c.ready = ctx, true
+			c.desk.phase = phase
+			c.desk.pending = []DesktopApp{{Path: "/Applications/ChatGPT.app", Name: "ChatGPT"}}
+			leave := func() error {
+				c.opMu.Lock()
+				defer c.opMu.Unlock()
+				return cmp.Or(c.prepareShutdownLocked(true), c.finishDesktop(ctx))
+			}
+			if err := leave(); !errors.Is(err, errDesktopBusy) || len(c.desk.pending) != 1 || app.opens.Load() != 0 {
+				t.Fatal("left although the app could not be opened yet:", err, c.desk.pending, app.opens.Load())
+			}
+			app.lingers.Store(false)
+			if err := leave(); err != nil || len(c.desk.pending) != 0 || app.opens.Load() != 1 {
+				t.Fatal("app stays closed:", err, c.desk.pending, app.opens.Load())
+			}
+		})
+	}
+	// Without a second attempt the loop opens it as soon as that is possible.
+	c, _ := newTestCore(t)
+	app := &lingeringDesktop{}
+	app.lingers.Store(true)
+	c.Desktop = NewDesktopManager(app)
+	c.DesktopRunning = app.running.Load
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c.runCtx, c.ready = ctx, true
+	c.desk.phase = "waiting_install"
+	c.desk.pending = []DesktopApp{{Path: "/Applications/ChatGPT.app"}}
+	if err := c.finishDesktop(ctx); !errors.Is(err, errDesktopBusy) {
+		t.Fatal(err)
+	}
+	loop := make(chan struct{})
+	go func() { c.desktopLoop(ctx); close(loop) }()
+	app.lingers.Store(false)
+	lifeWait(t, func() bool { return app.opens.Load() == 1 })
+	cancel()
+	<-loop
 }
 
 // streamCase runs active against a server that sends what script returns.
@@ -971,6 +1127,7 @@ func TestLateHeartbeatAnswerKeepsItsDeadline(t *testing.T) {
 		{"over", time.Second, 2 * time.Second, errConfirmExpired, true},
 		{"over and late", time.Second, 9 * time.Second, errConfirmExpired, true},
 		{"late", 30 * time.Second, 9 * time.Second, context.DeadlineExceeded, false},
+		{"after the confirmation lapsed", 180 * time.Second, 125 * time.Second, errConfirmExpired, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _ := managedShare(t, "")
@@ -1079,8 +1236,8 @@ func TestEscalateWaitingCleanupReturnsDeletedModeBLease(t *testing.T) {
 				if gen == 0 {
 					gen, _ = in["generation"].(float64)
 				}
-				if in["grantId"] != "g" || gen != 7 || !wiped && in["accountId"] != "a" {
-					t.Errorf("%s for another login: grant=%v account=%v generation=%v", r.URL.Path, in["grantId"], in["accountId"], gen)
+				if in["grantId"] != "g" || gen != 7 || in["accountId"] != "a" || wiped && in["wiped"] != true {
+					t.Errorf("%s for another login: grant=%v account=%v generation=%v wiped=%v", r.URL.Path, in["grantId"], in["accountId"], gen, in["wiped"])
 				}
 			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1124,7 +1281,7 @@ func TestEscalateWaitingCleanupReturnsDeletedModeBLease(t *testing.T) {
 			c.cloudGrants = nil // deleted account's grant absent from open grants list
 			c.mu.Unlock()
 
-			if !c.escalateWaitingCleanup(t.Context(), grantRead{grantsListed, c.identityGen}) {
+			if !c.escalateWaitingCleanup(t.Context(), grantRead{grantsListed, c.identityGen, c.appliedStateRefreshSeq}) {
 				t.Fatal("expected escalation for missing deleted lease")
 			}
 			auth := filepath.Join(h, "auth.json")

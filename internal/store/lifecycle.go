@@ -167,6 +167,7 @@ type Verdict struct {
 	Decision                            string
 	GrantID, AccountID, Mode            string
 	Seq, Generation, ServerTime, EndsAt int64
+	VerifyBy                            int64 // The part of EndsAt that is a usage check, not the grant's term.
 }
 
 func (s *Store) TouchDeviceHeartbeat(id string, info *AppInfo) error {
@@ -232,7 +233,7 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 		if check != nil {
 			v.Decision = "none"
 		} else if applies {
-			v.EndsAt = earlier(v.EndsAt, until)
+			v.EndsAt, v.VerifyBy = earlier(v.EndsAt, until), until
 		}
 	}
 	matched := (c.AccountID == "" || c.AccountID == v.AccountID) && (c.Mode == "" || c.Mode == v.Mode)

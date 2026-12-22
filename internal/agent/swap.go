@@ -80,7 +80,9 @@ func fetchRemoteDeviceState(ctx context.Context, serverURL string, hc *http.Clie
 		return out, err
 	}
 	if out.Grants == nil {
-		out.Grants = []store.DeviceGrantView{}
+		// Every server sends a list, if only an empty one. Without it the
+		// answer must not look as if all grants were gone.
+		return out, errors.New("服务端返回的授权列表无效")
 	}
 	if out.TenantAccessMode == "" {
 		out.TenantAccessMode = store.AccessPoolFree

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -32,14 +33,14 @@ func (c *Core) clock() sentAt { return sentAt{c.Now().Round(0), c.NowMono()} }
 // ordinary stream traffic can create or extend a confirmation.
 type confirmation struct {
 	connID                                   uint64
-	reqID, grantID                           string
+	reqID, grantID, mode                     string
 	deviceSeq, generation                    int64
 	deadlineMono, deadlineWall, serverEndsAt time.Time
 	last                                     sentAt
 	sent                                     sentAt
 	serverTime                               time.Time
-	// Set while a cleanup is deferred, if serverEndsAt was earlier than the
-	// grant's own term. See renewWaitLocked.
+	// The part of serverEndsAt that is not the grant's term: usage has to be
+	// verified again by then. A renewal does not move it.
 	verifyBy time.Time
 }
 
@@ -48,12 +49,24 @@ func confirmed(m hub.ServerMessage, send sentAt) (*confirmation, error) {
 	if err != nil || m.Decision != "active" || m.ConnID == 0 || m.ReqID == "" || m.DeviceSeq < 0 {
 		return nil, errVerdict
 	}
-	a := &confirmation{connID: m.ConnID, reqID: m.ReqID, grantID: m.GrantID, deviceSeq: m.DeviceSeq, generation: m.Generation, sent: send, last: send, serverTime: server, deadlineMono: send.mono.Add(120 * time.Second), deadlineWall: send.wall.Add(120 * time.Second)}
+	a := &confirmation{connID: m.ConnID, reqID: m.ReqID, grantID: m.GrantID, mode: m.Mode, deviceSeq: m.DeviceSeq, generation: m.Generation, sent: send, last: send, serverTime: server, deadlineMono: send.mono.Add(120 * time.Second), deadlineWall: send.wall.Add(120 * time.Second)}
 	if !a.shorten(m.EndsAt) {
 		return nil, errVerdict
 	}
+	// Servers before 0.5.2 do not tell. Then shorten has assumed the worse.
+	if m.VerifyBy != nil {
+		a.verifyBy = time.Time{}
+		if *m.VerifyBy != "" {
+			if a.verifyBy, err = time.Parse(time.RFC3339, *m.VerifyBy); err != nil {
+				return nil, errVerdict
+			}
+		}
+	}
 	return a, nil
 }
+
+// shorten applies the deadline of a further message. It never moves one back,
+// only a new confirmation does. For a share it may be a usage check.
 func (a *confirmation) shorten(ends string) bool {
 	if ends == "" {
 		return true
@@ -62,12 +75,47 @@ func (a *confirmation) shorten(ends string) bool {
 	if err != nil || !end.After(a.serverTime) {
 		return false
 	}
-	a.serverEndsAt = end
+	if a.serverEndsAt.IsZero() || end.Before(a.serverEndsAt) {
+		a.serverEndsAt = end
+		if a.mode != "lease" {
+			a.verifyBy = end
+		}
+	}
 	if deadline := a.sent.wall.Add(end.Sub(a.serverTime)); deadline.Before(a.deadlineWall) {
 		a.deadlineWall = deadline
 		a.deadlineMono = a.sent.mono.Add(end.Sub(a.serverTime))
 	}
 	return true
+}
+
+// supersede takes over the deadlines of a newer answer that came too late to
+// confirm anything. The time this confirmation is valid can only get shorter.
+func (a *confirmation) supersede(n *confirmation) {
+	a.sent, a.serverTime, a.serverEndsAt, a.verifyBy = n.sent, n.serverTime, n.serverEndsAt, n.verifyBy
+	if n.deadlineWall.Before(a.deadlineWall) {
+		a.deadlineWall, a.deadlineMono = n.deadlineWall, n.deadlineMono
+	}
+}
+
+// grantEndedLocked is ended for the grant rather than for one confirmation. A
+// list requested later knows better when the grant itself ends, it may have
+// been renewed. The list does not have the deadline for verifying usage, so
+// that one stays. This never makes a confirmation valid again. Called with
+// lifeMu held.
+func (c *Core) grantEndedLocked(a *confirmation, now sentAt) bool {
+	if a == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	term, ok := activeTerm(c.cloudGrants, a.grantID)
+	if !ok || c.listServerTime.IsZero() || !c.listSent.mono.After(a.sent.mono) {
+		return a.ended(now)
+	}
+	passed := func(end, server time.Time, sent sentAt) bool {
+		return !end.IsZero() && !now.wall.Before(sent.wall.Add(end.Sub(server)))
+	}
+	return passed(term, c.listServerTime, c.listSent) || passed(a.verifyBy, a.serverTime, a.sent)
 }
 
 // ended reports that the server's own deadline has passed, as opposed to a
@@ -98,10 +146,10 @@ func (c *Core) deadlineLoop(ctx context.Context) {
 		c.lifeMu.Lock()
 		now := c.clock()
 		expired := c.confirm != nil && !c.confirm.valid(now)
-		escalate := !expired && c.desk.phase == "waiting_cleanup" && c.desk.waitConfirm != nil && c.desk.waitConfirm.ended(now)
+		escalate := !expired && c.desk.phase == "waiting_cleanup" && c.grantEndedLocked(c.desk.waitConfirm, now)
 		if expired {
 			prev := c.confirm
-			ended := prev.ended(now)
+			ended := c.grantEndedLocked(prev, now)
 			c.freezeUsage()
 			if c.cancelStream != nil {
 				c.cancelStream()
@@ -338,7 +386,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		}
 		if errors.Is(err, errConfirmExpired) {
 			prev := c.confirm
-			ended := prev != nil && prev.ended(c.clock())
+			ended := c.grantEndedLocked(prev, c.clock())
 			if e := c.cleanup(d, ended); e != nil && !errors.Is(e, context.Canceled) {
 				c.invalidate()
 			}
@@ -861,9 +909,12 @@ func (s *v2Stream) active(ctx context.Context) error {
 				case err == nil && confirmValid && nextValid && timely:
 					c.confirm = next
 					s.extendUsage()
-				case err == nil && confirmValid && !next.serverEndsAt.IsZero() &&
-					(c.confirm.serverEndsAt.IsZero() || next.serverEndsAt.Before(c.confirm.serverEndsAt)):
-					c.confirm.shorten(m.EndsAt)
+				case err == nil && c.life.Epoch == s.epoch:
+					// Also when the last confirmation has lapsed meanwhile and
+					// a cleanup already waits with it.
+					if a := cmp.Or(c.confirm, c.desk.waitConfirm); a != nil && a.grantID == next.grantID && !a.sent.mono.After(next.sent.mono) {
+						a.supersede(next)
+					}
 				}
 				c.lifeMu.Unlock()
 				if err != nil || !cur {

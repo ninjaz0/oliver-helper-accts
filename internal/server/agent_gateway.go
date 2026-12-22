@@ -605,10 +605,14 @@ func writeAgentFrame(ctx context.Context, conn *websocket.Conn, msg hub.ServerMe
 	wctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if msg.Decision != "" {
+		verifyBy := ""
+		if msg.VerifyBy != nil {
+			verifyBy = *msg.VerifyBy
+		}
 		return wsjson.Write(wctx, conn, map[string]any{
 			"type": msg.Type, "reqId": msg.ReqID, "decision": msg.Decision, "deviceId": msg.DeviceID, "tenantId": msg.TenantID,
 			"grantId": msg.GrantID, "accountId": msg.AccountID, "mode": msg.Mode, "deviceSeq": msg.DeviceSeq, "generation": msg.Generation,
-			"serverTime": msg.ServerTime, "endsAt": msg.EndsAt, "connId": msg.ConnID,
+			"serverTime": msg.ServerTime, "endsAt": msg.EndsAt, "verifyBy": verifyBy, "connId": msg.ConnID,
 		})
 	}
 	if msg.Type == "upload_ack" || msg.Type == "return_uploaded" || msg.Type == "return_confirmed" {
@@ -665,8 +669,11 @@ func (s *Server) writeAgentStream(ctx context.Context, conn *websocket.Conn, dev
 					continue
 				}
 				if until > 0 {
+					verifyBy := store.FormatTime(until)
 					if e, err := time.Parse(time.RFC3339, msg.EndsAt); err != nil || e.Unix() > until {
-						msg.EndsAt = store.FormatTime(until)
+						msg.EndsAt, msg.VerifyBy = verifyBy, &verifyBy
+					} else if msg.VerifyBy == nil || *msg.VerifyBy == "" {
+						msg.VerifyBy = &verifyBy
 					}
 				}
 			}

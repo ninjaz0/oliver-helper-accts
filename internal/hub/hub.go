@@ -45,10 +45,13 @@ type ServerMessage struct {
 	RefreshToken     string `json:"refreshToken,omitempty"`
 	ATExpiresAt      string `json:"atExpiresAt,omitempty"`
 	EndsAt           string `json:"endsAt,omitempty"`
-	Reason           string `json:"reason,omitempty"`
-	OK               bool   `json:"ok,omitempty"`
-	Error            string `json:"error,omitempty"`
-	RequestUpload    bool   `json:"requestUpload,omitempty"`
+	// Set on v2 decisions: until when usage must be verified again, empty for
+	// no such deadline. EndsAt already includes it.
+	VerifyBy      *string `json:"verifyBy,omitempty"`
+	Reason        string  `json:"reason,omitempty"`
+	OK            bool    `json:"ok,omitempty"`
+	Error         string  `json:"error,omitempty"`
+	RequestUpload bool    `json:"requestUpload,omitempty"`
 }
 
 // AgentMessage is sent from a connected Agent to the Control Plane over WebSocket.
