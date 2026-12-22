@@ -43,6 +43,7 @@ func TestWindowsReplaceKeepsLateSave(t *testing.T) {
 		dst := filepath.Join(t.TempDir(), "auth.json")
 		writeTestFile(t, dst, "old!")
 		done := make(chan error, 1)
+		opened := false
 		w := &CodexWriter{beforeReplace: func(p string) {
 			ptr, err := windows.UTF16PtrFromString(p)
 			if err != nil {
@@ -53,6 +54,7 @@ func TestWindowsReplaceKeepsLateSave(t *testing.T) {
 				t.Fatal(err)
 			}
 			f := os.NewFile(uintptr(h), p)
+			opened = true
 			time.AfterFunc(35*time.Millisecond, func() {
 				_, err := f.WriteAt([]byte(save), 0)
 				if e := f.Close(); err == nil {
@@ -62,6 +64,9 @@ func TestWindowsReplaceKeepsLateSave(t *testing.T) {
 			})
 		}}
 		err := w.replaceUnchanged(dst, []byte("old!"), []byte("managed"))
+		if !opened {
+			t.Fatal("not reached", err)
+		}
 		if e := <-done; e != nil {
 			t.Fatal(e)
 		}

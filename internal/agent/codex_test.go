@@ -448,7 +448,7 @@ matrix = [
 				writeTestFile(t, path, tc.input)
 			}
 			for range 2 {
-				if err := ensureFileCredentialStore(path); err != nil {
+				if err := (&CodexWriter{}).ensureFileCredentialStore(path); err != nil {
 					t.Fatal(err)
 				}
 				wantFile(t, path, tc.want)

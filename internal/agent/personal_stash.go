@@ -492,7 +492,7 @@ func (ps *PersonalStash) SwitchToPersonalSlot(w *CodexWriter, slotID string, man
 	}
 
 	// Ensure Codex reads auth.json rather than shadowed Keychain items.
-	if err := ensureFileCredentialStore(cfgPath); err != nil {
+	if err := w.ensureFileCredentialStore(cfgPath); err != nil {
 		return PersonalSlotMeta{}, fmt.Errorf("更新 config.toml 失败: %w", err)
 	}
 

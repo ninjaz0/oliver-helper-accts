@@ -88,7 +88,13 @@ func (w *CodexWriter) replaceUnchanged(path string, before, data []byte) error {
 		if w.beforeReplace != nil {
 			w.beforeReplace(dst)
 		}
-		return replaceFile(src, dst, func() error { return checkUnchanged(dst, before) })
+		check := func() error { return checkUnchanged(dst, before) }
+		// First of all: on Windows the replacement also changes permissions, and
+		// a link placed here meanwhile would pass them on to its target.
+		if err := check(); err != nil {
+			return err
+		}
+		return replaceFile(src, dst, check)
 	})
 }
 

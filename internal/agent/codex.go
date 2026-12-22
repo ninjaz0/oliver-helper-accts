@@ -664,7 +664,7 @@ func (w *CodexWriter) HasStash() bool {
 const fileStoreSetting = "cli_auth_credentials_store = \"file\""
 
 // ensureFileCredentialStore edits just the root credential store setting.
-func ensureFileCredentialStore(cfgPath string) error {
+func (w *CodexWriter) ensureFileCredentialStore(cfgPath string) error {
 	raw, err := readOptionalFile(cfgPath)
 	if err != nil {
 		return err
@@ -673,7 +673,7 @@ func ensureFileCredentialStore(cfgPath string) error {
 	if err != nil || bytes.Equal(raw, out) {
 		return err
 	}
-	return atomicWriteFile(cfgPath, out, 0600)
+	return w.replaceUnchanged(cfgPath, raw, out)
 }
 
 func readRegularFile(path string) ([]byte, error) {
