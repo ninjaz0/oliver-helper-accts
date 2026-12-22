@@ -92,11 +92,9 @@ type Store struct {
 	slots chan struct{}
 
 	mu    sync.Mutex
-	now   func() time.Time
-	mono  func() time.Duration // a clock that is never set
-	last  time.Time            // the latest time handed out
-	read  time.Duration        // mono at that moment
-	ahead time.Duration        // of the system clock, after it was put back
+	clock func() (time.Time, time.Duration) // wall reading and elapsed time since open
+	last  time.Time                         // last corrected wall time
+	read  time.Duration                     // elapsed time at that reading
 
 	wake      chan struct{}
 	stop      chan struct{}
@@ -138,8 +136,12 @@ func Open(path string, cfg Config) (*Store, error) {
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(0)
 	db.SetConnMaxIdleTime(0)
-	start := time.Now()
-	s := &Store{db: db, cfg: cfg, now: cfg.Now, mono: func() time.Duration { return time.Since(start) }, slots: make(chan struct{}, writeSlots), wake: make(chan struct{}, 1), stop: make(chan struct{})}
+	start := cfg.Now()
+	s := &Store{db: db, cfg: cfg, slots: make(chan struct{}, writeSlots), wake: make(chan struct{}, 1), stop: make(chan struct{})}
+	s.clock = func() (time.Time, time.Duration) {
+		read := cfg.Now()
+		return read, read.Sub(start)
+	}
 	if err := s.init(); err != nil {
 		db.Close()
 		return nil, err
@@ -210,23 +212,16 @@ func (s *Store) Close() error {
 func (s *Store) Now() time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	wall, mono := s.now(), s.mono()
+	// Sub uses the monotonic readings of time.Now. Strip them from the
+	// wall times before comparing, or a backwards correction is invisible.
+	wall, mono := s.clock()
 	passed := max(0, mono-s.read)
-	s.ahead = max(0, s.ahead-passed/10)
-	now := wall.Add(s.ahead)
-	if now.Before(s.last) {
-		now = s.last.Add(passed)
-		s.ahead = now.Sub(wall)
+	now := wall.Round(0)
+	if floor := s.last.Add(passed - passed/10); floor.After(now) {
+		now = floor
 	}
 	s.last, s.read = now, mono
 	return now.Truncate(time.Millisecond).UTC()
-}
-
-// SetNow replaces the clock. For tests.
-func (s *Store) SetNow(fn func() time.Time) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.now, s.last, s.ahead = fn, time.Time{}, 0
 }
 
 func (s *Store) write(ctx context.Context, fn func(*sql.Tx) error) error {

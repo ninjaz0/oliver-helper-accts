@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -681,7 +682,7 @@ func TestOneDeviceNeverMovesBetweenUsers(t *testing.T) {
 func TestClockCorrectionKeepsRecordsInOrder(t *testing.T) {
 	r := newRig(t, Config{})
 	passed := 100.0
-	r.s.mono = func() time.Duration { return time.Duration(passed * float64(time.Second)) }
+	r.s.clock = func() (time.Time, time.Duration) { return r.now, time.Duration(passed * float64(time.Second)) }
 	r.at(100)
 	r.begin("a1")
 	last := r.s.Now()
@@ -705,6 +706,62 @@ func TestClockCorrectionKeepsRecordsInOrder(t *testing.T) {
 	}
 	if got := r.spans("a1", 4); strings.Contains(got, "gap") || strings.Contains(got, ",") {
 		t.Fatal(got)
+	}
+}
+
+func TestClockReturnsToWallTimeAfterCorrection(t *testing.T) {
+	r := newRig(t, Config{})
+	var elapsed time.Duration
+	r.s.clock = func() (time.Time, time.Duration) { return r.now, elapsed }
+	// Ten minutes pass with the system clock an hour behind.
+	for i := 1; i <= 120; i++ {
+		elapsed = time.Duration(i) * 5 * time.Second
+		r.now = t0.Add(elapsed - time.Hour)
+		if got, want := r.s.Now(), t0.Add(elapsed * 9 / 10); !got.Equal(want) {
+			t.Fatalf("sample %d: got %v, want %v", i, got, want)
+		}
+	}
+	r.now = t0.Add(elapsed)
+	for range 5 {
+		if got := r.s.Now(); !got.Equal(r.now) {
+			t.Fatalf("after correction: got %v, want %v", got, r.now)
+		}
+		elapsed += 5 * time.Second
+		r.now = r.now.Add(5 * time.Second)
+	}
+}
+
+// Simulate a system correction, keeping the elapsed time independent of the
+// displayed time. Use real time.Now values so the wall readings carry a
+// monotonic component, as they do in a running server.
+func TestClockUnderRandomCorrections(t *testing.T) {
+	r := newRig(t, Config{})
+	r.now = time.Now()
+	r.reopen()
+	var elapsed time.Duration
+	r.s.clock = func() (time.Time, time.Duration) { return r.now, elapsed }
+	last, upper := r.s.Now(), r.now.Round(0)
+	if r.s.last != r.s.last.Round(0) {
+		t.Fatal("store is comparing monotonic readings instead of wall times")
+	}
+	rnd := rand.New(rand.NewPCG(7, 7))
+	for i := range 20000 {
+		step := time.Duration(rnd.Int64N(int64(10 * time.Second)))
+		elapsed += step
+		upper = upper.Add(step)
+		r.now = r.now.Add(step)
+		if rnd.IntN(50) == 0 {
+			r.now = r.now.Add(time.Duration(rnd.Int64N(int64(2*time.Hour))) - time.Hour)
+		}
+		wall := r.now.Round(0)
+		if wall.After(upper) {
+			upper = wall
+		}
+		now := r.s.Now()
+		if now.Sub(last) < step-step/10-time.Millisecond || now.Add(time.Millisecond).Before(wall) || now.After(upper) {
+			t.Fatalf("step %d, %v elapsed: %v follows %v, wall %v, at most %v", i, step, now, last, wall, upper)
+		}
+		last = now
 	}
 }
 
