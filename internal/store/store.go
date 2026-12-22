@@ -1239,6 +1239,17 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	if err != nil {
 		return nil, err
 	}
+	if newPWHash != "" {
+		if err := s.recordAuditTx(tx, id, actor, "重置密码", "tenant", id, "", now); err != nil {
+			return nil, err
+		}
+	}
+	if isAdmin != curAdmin {
+		role := map[bool]string{true: "管理员", false: "普通用户"}
+		if err := s.recordAuditTx(tx, id, actor, "变更管理员权限", "tenant", id, role[curAdmin]+" → "+role[isAdmin], now); err != nil {
+			return nil, err
+		}
+	}
 	if err := s.recordAuditTx(tx, id, actor, "更新租户", "tenant", id, fmt.Sprintf("%s [%s]", name, in.Status), now); err != nil {
 		return nil, err
 	}

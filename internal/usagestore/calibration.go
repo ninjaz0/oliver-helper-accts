@@ -45,29 +45,46 @@ func (s *Store) CalibratePlus(accountIDs []string) (budget.Calibration, error) {
 }
 
 func (s *Store) CalibratePlusWithPrices(accountIDs []string, prices *budget.PriceBook) (budget.Calibration, error) {
+	c, _, err := s.CalibratePlusDetails(accountIDs, prices)
+	return c, err
+}
+
+type SampleContribution struct {
+	AccountID string `json:"accountId"`
+	Samples   int    `json:"samples"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+func (s *Store) CalibratePlusDetails(accountIDs []string, prices *budget.PriceBook) (budget.Calibration, []SampleContribution, error) {
+	var details []SampleContribution
 	ids := make(map[string]bool)
 	for _, id := range accountIDs {
 		if id == "" || strings.TrimSpace(id) != id {
-			return budget.Calibration{}, errors.New("usagestore: invalid calibration account")
+			return budget.Calibration{}, nil, errors.New("usagestore: invalid calibration account")
 		}
-		ids[id] = true
+		if !ids[id] {
+			details = append(details, SampleContribution{AccountID: id})
+			ids[id] = true
+		}
 	}
 	if len(ids) == 0 {
-		return budget.Calibration{Reason: "请选择专用于标定的 Plus 账号"}, nil
+		return budget.Calibration{Reason: "请选择专用于标定的 Plus 账号"}, nil, nil
 	}
 	var weeks []plusWeek
 	now := s.Now()
-	for id := range ids {
-		samples, err := s.accountWeeks(id, now, prices)
+	for i := range details {
+		d := &details[i]
+		samples, err := s.accountWeeks(d.AccountID, now, prices, d)
 		if err != nil {
-			return budget.Calibration{}, err
+			return budget.Calibration{}, nil, err
 		}
+		d.Samples = len(samples)
 		weeks = append(weeks, samples...)
 	}
-	return fitPlus(weeks, prices), nil
+	return fitPlus(weeks, prices), details, nil
 }
 
-func (s *Store) accountWeeks(account string, now time.Time, prices *budget.PriceBook) ([]plusWeek, error) {
+func (s *Store) accountWeeks(account string, now time.Time, prices *budget.PriceBook, d *SampleContribution) ([]plusWeek, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
@@ -75,16 +92,19 @@ func (s *Store) accountWeeks(account string, now time.Time, prices *budget.Price
 	defer tx.Rollback()
 	spans, err := probeIntervals(tx, account, now)
 	if err != nil || len(spans) == 0 {
+		d.Reason = "没有连续有效且已结束的 Plus 周窗口读数"
 		return nil, err
 	}
 	if err = matchTokens(tx, account, spans, prices); err != nil {
 		return nil, err
 	}
 
+	var invalid, gaps, matched bool
 	owners := make(map[collectorKey][]coveragePoint)
 	for i := range spans {
 		p := &spans[i]
 		if p.invalid || p.owner.device == "" {
+			invalid = invalid || p.invalid
 			continue
 		}
 		history, ok := owners[p.owner]
@@ -97,12 +117,28 @@ func (s *Store) accountWeeks(account string, now time.Time, prices *budget.Price
 		}
 		if !covered(history, p.startMs, p.endMs) {
 			p.invalid = true
+			gaps = true
+		} else {
+			matched = true
 		}
 	}
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
-	return usableWeeks(account, spans), nil
+	weeks := usableWeeks(account, spans)
+	if len(weeks) == 0 {
+		switch {
+		case matched:
+			d.Reason = "有效周用量变化未达到 10 个百分点或已达 100%"
+		case gaps:
+			d.Reason = "采集状态不连续或存在缺口"
+		case invalid:
+			d.Reason = "用量来源、模型或档位混杂，或记录不符合采集要求"
+		default:
+			d.Reason = "探测区间内无匹配用量"
+		}
+	}
+	return weeks, nil
 }
 
 // Invalid samples break continuity. In particular the primary field is not

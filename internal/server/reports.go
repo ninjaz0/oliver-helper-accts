@@ -147,6 +147,7 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 func (s *Server) registerErrorRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/reports", s.requireAuth(true, s.handleHistory))
 	mux.HandleFunc("PATCH /api/reports/{id}", s.requireAuth(true, s.handleErrors))
+	mux.HandleFunc("GET /api/token-events", s.requireAuth(true, s.handleHistory))
 	mux.HandleFunc("GET /api/audit-logs", s.requireAuth(true, s.handleHistory))
 	mux.HandleFunc("GET /api/swap-requests", s.requireAuth(false, s.handleHistory))
 	mux.HandleFunc("GET /api/error-logs/summary", s.requireAuth(true, func(w http.ResponseWriter, r *http.Request, a authCtx) {
@@ -189,7 +190,13 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request, a authCtx
 	case "GET /api/audit-logs":
 		items, total, err = s.store.AuditLogsPage(f)
 	case "GET /api/swap-requests":
-		items, total, err = s.store.SwapRequestsPage(f)
+		if a.role == "platform" {
+			items, total, err = s.store.AdminSwapRequestsPage(f)
+		} else {
+			items, total, err = s.store.SwapRequestsPage(f)
+		}
+	case "GET /api/token-events":
+		items, total, err = s.store.TokenEventsPage(f)
 	case "GET /api/reports":
 		tenant := f.TenantID
 		if tenant == "" {

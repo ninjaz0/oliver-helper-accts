@@ -71,3 +71,12 @@ test('hidden controls retain server preferences and limits, unchanged switches a
   assert.deepEqual(payload, { accessMode: 'pool_free', maxLeases: 1, maxSharedGrants: 2,
     swapSilentAuto: false, swapDailyLimit: 0, swapAutoTriggers: [], swapPolicy: 'manual' });
 });
+
+test('new non-managed users never send stale policy fields', () => {
+  const previous = { swapPolicy: 'auto', swapAutoTriggers: ['x'], swapSilentAuto: true, swapDailyLimit: 8 };
+  for (const mode of ['pool_free', 'single']) {
+    const body = tenantModePayload('pool', mode, previous);
+    preserveHiddenSettings(body, null);
+    for (const key of Object.keys(previous)) assert.ok(!Object.hasOwn(body, key));
+  }
+});

@@ -352,7 +352,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 			`SELECT a.id, a.label, a.email, a.chatgpt_account_id, a.plan_type, a.dispatch_mode, a.mode, a.refresh_owner, a.generation,
 			        a.proxy_url, a.has_refresh_token, a.max_shared,
 			        (SELECT count(*) FROM grants g WHERE g.account_id=a.id AND g.status IN ('active','standby','returning')),
-			        (SELECT count(DISTINCT g.tenant_id) FROM grants g WHERE g.account_id=a.id AND g.status IN ('active','standby','returning')),
+			        (SELECT count(DISTINCT g.tenant_id) FROM grants g WHERE g.account_id=a.id AND g.status='active'),
 			        a.at_expires_at, a.last_refresh_at, a.last_error, a.quota_json, a.quota_updated_at, a.created_at
 			 FROM accounts a WHERE a.exclusive_id IS NULL ORDER BY a.created_at DESC`,
 		)
@@ -361,7 +361,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 			`SELECT a.id, a.label, a.email, a.chatgpt_account_id, a.plan_type, a.dispatch_mode, a.mode, a.refresh_owner, a.generation,
 			        '', a.has_refresh_token, a.max_shared,
 			        (SELECT count(*) FROM grants g WHERE g.account_id=a.id AND g.tenant_id=? AND g.status IN ('active','standby','returning')),
-			        (SELECT count(DISTINCT g.tenant_id) FROM grants g WHERE g.account_id=a.id AND g.status IN ('active','standby','returning')),
+			        (SELECT count(DISTINCT g.tenant_id) FROM grants g WHERE g.account_id=a.id AND g.status='active'),
 			        a.at_expires_at, a.last_refresh_at, a.last_error, a.quota_json, a.quota_updated_at, a.created_at
 			 FROM accounts a
 			 WHERE a.exclusive_id IS NULL AND a.id IN (

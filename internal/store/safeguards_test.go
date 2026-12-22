@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -265,5 +266,76 @@ func TestSafeguardMigrationIsIdempotent(t *testing.T) {
 		if _, err := f.st.Reports(ReportFilter{}); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestAdminSensitiveChangesHaveSeparateAuditEntries(t *testing.T) {
+	f := newPoolFixture(t)
+	id := f.tenant("operator")
+	admin := true
+	input := TenantInput{Name: "operator", MaxDevices: 10, IsAdmin: &admin, Password: "new-secret-value"}
+	if err := f.st.UpdateTenant(id, input, "admin:author"); err != nil {
+		t.Fatal(err)
+	}
+	input.Password = ""
+	if err := f.st.UpdateTenant(id, input, "admin:author"); err != nil {
+		t.Fatal(err)
+	}
+	entries, _, err := f.st.AuditLogsPage(HistoryFilter{TenantID: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	for _, v := range entries {
+		if v.Actor != "admin:author" {
+			continue
+		}
+		counts[v.Action]++
+		if strings.Contains(v.Detail, "new-secret-value") || v.Action == "重置密码" && v.Detail != "" ||
+			v.Action == "变更管理员权限" && v.Detail != "普通用户 → 管理员" {
+			t.Fatal(v.Action)
+		}
+	}
+	if counts["重置密码"] != 1 || counts["变更管理员权限"] != 1 {
+		t.Fatal(counts)
+	}
+}
+
+func TestTokenHistoryBeyondSnapshot(t *testing.T) {
+	f := newPoolFixture(t)
+	id := f.account("历史样本", GrantShare)
+	for i := range 154 {
+		if _, err := f.st.db.Exec("INSERT INTO token_events(id,account_id,generation,source,kind,detail,at) VALUES(?,?,?,'test','error','Bearer sensitive',?)", fmt.Sprint(i), id, i, f.st.Now().Unix()+1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, total, err := f.st.TokenEventsPage(HistoryFilter{Query: "sensitive"}); err != nil || total != 0 {
+		t.Fatal("matched redacted detail", total, err)
+	}
+	for _, query := range []string{"历史样本", "异常", ""} {
+		list, count, err := f.st.TokenEventsPage(HistoryFilter{Query: query, Offset: 150, Limit: 2})
+		if err != nil || count < 154 || len(list) != 2 || list[0].Generation != 3 || list[1].Generation != 2 || strings.Contains(list[0].Detail, "sensitive") {
+			t.Fatal(list, count, err)
+		}
+	}
+}
+
+func TestLegacySwapAuditRecoversMatchingNote(t *testing.T) {
+	f := newPoolFixture(t)
+	id := f.tenant("legacy-review")
+	req, err := f.st.CreateSwapRequest(SwapRequest{TenantID: id, TriggerSource: SwapSourcePortal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	note := strings.Repeat("字", 120) + "末尾"
+	if err = f.st.ResolveSwapRequest(req.ID, SwapRejected, "", note, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.st.db.Exec("UPDATE audit_logs SET detail=substr(detail,1,120) WHERE target_id=?", req.ID); err != nil {
+		t.Fatal(err)
+	}
+	logs, n, err := f.st.AuditLogsPage(HistoryFilter{TenantID: id, Query: "末尾"})
+	if err != nil || n != 1 || logs[0].Detail != note {
+		t.Fatal(logs, err)
 	}
 }

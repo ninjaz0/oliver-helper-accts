@@ -13,6 +13,7 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+	"github.com/ninjaz0/oliver-helper-accts/internal/usagestore"
 )
 
 func (s *Server) signalBudget() {
@@ -189,8 +190,9 @@ func (s *Server) handleBudgets(w http.ResponseWriter, r *http.Request, a authCtx
 	}
 	type webBudget struct {
 		store.Budget
-		UnknownReason    string `json:"unknownReason"`
-		VisibleAccountID string `json:"visibleAccountId,omitempty"`
+		Unmetered        []usagestore.UnmeteredUsage `json:"unmetered,omitempty"`
+		UnknownReason    string                      `json:"unknownReason"`
+		VisibleAccountID string                      `json:"visibleAccountId,omitempty"`
 	}
 	var visible map[string]store.UsageAccountDisplay
 	if len(targets) > 0 {
@@ -203,6 +205,23 @@ func (s *Server) handleBudgets(w http.ResponseWriter, r *http.Request, a authCtx
 	rows := make([]webBudget, 0, len(list))
 	for _, b := range list {
 		row := webBudget{Budget: b, UnknownReason: b.ReviewReason}
+		if admin && b.ID == r.URL.Query().Get("reviewId") && b.Status == "pending" && b.Calibration != nil && s.usageOn && s.usageStore != nil {
+			if c := b.Calibration; c.Radar != nil {
+				c.Prices, err = s.store.BudgetPrices(c.PriceVersion)
+				if err != nil {
+					writeStoreErr(w, err)
+					return
+				}
+			}
+			total, missing, err := s.usageStore.BudgetReview(b.Window())
+			if err != nil {
+				writeUsageErr(w, err)
+				return
+			}
+			if total.Unknown && b.Generation == s.usageStore.BudgetGeneration() && b.Revision == total.Revision {
+				row.UnknownReason, row.Unmetered = total.UnknownReason, missing
+			}
+		}
 		if account := targets[b.ID]; account != "" {
 			if _, ok := visible[account]; ok {
 				row.VisibleAccountID = account
@@ -405,7 +424,7 @@ func (s *Server) handleCalibration(w http.ResponseWriter, r *http.Request, a aut
 			return
 		}
 	}
-	c, err := s.usageStore.CalibratePlusWithPrices(body.AccountIDs, prices)
+	c, contributions, err := s.usageStore.CalibratePlusDetails(body.AccountIDs, prices)
 	if err != nil {
 		writeUsageErr(w, err)
 		return
@@ -421,7 +440,7 @@ func (s *Server) handleCalibration(w http.ResponseWriter, r *http.Request, a aut
 		}
 		s.signalBudget()
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"calibration": c, "planSources": budget.Decisions(&c, radar, s.store.Now().Unix())})
+	writeJSON(w, http.StatusOK, map[string]any{"calibration": c, "contributions": contributions, "planSources": budget.Decisions(&c, radar, s.store.Now().Unix())})
 }
 
 func (s *Server) addAgentBudgets(resp map[string]any, dev store.Device) error {

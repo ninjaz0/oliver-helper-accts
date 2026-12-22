@@ -156,6 +156,7 @@ export const api = {
     request('GET', `/api/tenants/${encodeURIComponent(tenantId)}/pools/${encodeURIComponent(poolId)}/unbind-preview`, undefined, opts),
   getImportReceipt: (batchId, opts) => request('GET', `/api/accounts/import-receipts/${encodeURIComponent(batchId)}`, undefined, opts),
   listSwapRequests: (params, opts) => request('GET', `/api/swap-requests${query(params)}`, undefined, opts),
+  listTokenEvents: (params, opts) => request('GET', `/api/token-events${query(params)}`, undefined, opts),
   listAuditLogs: (params, opts) => request('GET', `/api/audit-logs${query(params)}`, undefined, opts),
   listReports: (params, opts) => request('GET', `/api/reports${query(params)}`, undefined, opts),
   createRegistrationCode: (payload = {}, opts) => request('POST', '/api/codes', payload, opts),
@@ -222,6 +223,7 @@ export const api = {
   rejectSwap: (id, note = '', opts) => request('POST', `/api/swap-requests/${encodeURIComponent(id)}/reject`, { note }, opts),
 
   // Personal A-mode budgets are distinct from an account's upstream limits.
+  budgetReview: (tenantId, reviewId, opts) => request('GET', `/api/budgets${query({ tenantId, reviewId })}`, undefined, opts),
   budgets: (tenantId, opts) => request('GET', `/api/budgets${query({ tenantId })}`, undefined, opts),
   saveBudget: (payload, opts) => request('POST', '/api/admin/budgets', payload, opts),
   refreshBudgetRadar: () => request('POST', '/api/admin/budgets/refresh-radar', {}),

@@ -27,10 +27,12 @@ export function tenantModePayload(userKind, mode, values) {
     userKind, exclusiveAutoSwitch: false, accessMode: mode,
     singleAccountId: fields.single ? values.singleAccountId : '',
     pools: fields.bindings ? values.pools : [],
-    swapPolicy: values.swapPolicy,
-    swapAutoTriggers: values.swapAutoTriggers,
-    swapSilentAuto: values.swapSilentAuto,
-    swapDailyLimit: values.swapDailyLimit,
+    ...(fields.managed && {
+      swapPolicy: values.swapPolicy,
+      swapAutoTriggers: values.swapAutoTriggers,
+      swapSilentAuto: values.swapSilentAuto,
+      swapDailyLimit: values.swapDailyLimit,
+    }),
   };
 }
 

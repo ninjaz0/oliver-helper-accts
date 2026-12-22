@@ -211,6 +211,13 @@ func TestBudgetWeightedPrecisionAndUnknown(t *testing.T) {
 		if got := totals(t, s, w)[0]; !got.Unknown || got.UnknownReason != budget.ReasonMissingWeight {
 			t.Fatalf("unpriced %d %+v", i, got)
 		}
+		got, missing, err := s.BudgetReview(w)
+		if err != nil || got != totals(t, s, w)[0] || len(missing) != 1 || missing[0].Tokens <= 0 || missing[0].Reason != budget.ReasonMissingWeight {
+			t.Fatal(got, missing, err)
+		}
+		if i == 2 && (missing[0].Tokens != 105 || missing[0].Model != v.Model || missing[0].ServiceTier != tier) {
+			t.Fatal(missing)
+		}
 	}
 }
 
@@ -311,6 +318,13 @@ func TestRadarWindowRebaseAndReasons(t *testing.T) {
 	if got.Unknown || got.Used != 4 {
 		t.Fatal(got)
 	}
+	book := c.Prices
+	c.Prices = &budget.PriceBook{Version: 1}
+	review, missing, err := s.BudgetReview(w)
+	if err != nil || review != totals(t, s, w)[0] || len(missing) != 1 || missing[0].Tokens != 30 || missing[0].Reason != budget.ReasonMissingPrice {
+		t.Fatal(review, missing, err)
+	}
+	c.Prices = book
 	w.Previous = &got
 	w.FromMs++
 	if v := totals(t, s, w)[0]; v.Unknown || v.Used != 2 {

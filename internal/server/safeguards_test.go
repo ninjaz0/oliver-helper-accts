@@ -227,13 +227,20 @@ func TestWebBudgetVisibilityAndBaseline(t *testing.T) {
 func TestCustomerHistoryPagination(t *testing.T) {
 	e := newUsageEnv(t, usageEnvOpts{})
 	for range 3 {
-		if _, err := e.store.CreateSwapRequest(store.SwapRequest{TenantID: e.tenant, TriggerSource: store.SwapSourcePortal, Status: store.SwapRejected, ProbeDetail: "internal-only"}); err != nil {
+		if _, err := e.store.CreateSwapRequest(store.SwapRequest{TenantID: e.tenant, TriggerSource: store.SwapSourcePortal, Status: store.SwapRejected, ReviewedBy: "admin:reviewer", ProbeDetail: "internal-only"}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	session := e.tenantSession(t, e.tenant)
+	e.web(t, session, "GET", "/api/token-events", 403)
+	e.web(t, session, "GET", "/api/swap-requests?tenantId=other", 403)
+	page := e.web(t, "admin-session", "GET", "/api/swap-requests?tenantId="+e.tenant, 200)
+	row := rowsOf(t, page, "items")[0]
+	if row["reviewedBy"] != "admin:reviewer" || row["probeDetail"] != "internal-only" {
+		t.Fatal(row)
+	}
 	result := e.web(t, session, "GET", "/api/swap-requests?status=rejected&limit=1&offset=1", 200)
-	if num(result["total"]) != 3 || len(rowsOf(t, result, "items")) != 1 || strings.Contains(string(mustJSON(t, result)), "internal-only") {
+	if num(result["total"]) != 3 || len(rowsOf(t, result, "items")) != 1 || strings.Contains(string(mustJSON(t, result)), "internal-only") || strings.Contains(string(mustJSON(t, result)), "admin:reviewer") {
 		t.Fatal(result)
 	}
 	result = e.web(t, session, "GET", "/api/swap-requests?status=rejected&offset=3", 200)

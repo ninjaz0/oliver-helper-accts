@@ -41,6 +41,15 @@ func publicBudgetData(ctx context.Context, client *http.Client, url string) ([]b
 
 var errRadarBusy = errors.New("周额度正在刷新或刚刚刷新过，请稍后重试")
 
+type priceConflict struct {
+	Required int `json:"required"`
+	Public   int `json:"public"`
+}
+
+func (e *priceConflict) Error() string {
+	return fmt.Sprintf("周额度要求价表 v%d，公开价表为 v%d", e.Required, e.Public)
+}
+
 func (s *Server) refreshRadar(ctx context.Context) error {
 	if !s.radarMu.TryLock() {
 		return errRadarBusy
@@ -77,7 +86,7 @@ func (s *Server) refreshRadar(ctx context.Context) error {
 			return err
 		}
 		if book.Version != version {
-			return fmt.Errorf("周额度使用价表 v%d，当前公开价表为 v%d", version, book.Version)
+			return &priceConflict{Required: version, Public: book.Version}
 		}
 	}
 	if err := s.store.SaveBudgetRadar(r, book); err != nil {
@@ -113,6 +122,11 @@ func (s *Server) handleRadarRefresh(w http.ResponseWriter, r *http.Request, a au
 	if err := s.refreshRadar(r.Context()); err != nil {
 		if errors.Is(err, errRadarBusy) {
 			writeErr(w, 429, err.Error())
+			return
+		}
+		var conflict *priceConflict
+		if errors.As(err, &conflict) {
+			writeJSON(w, 502, map[string]any{"code": "price_version_conflict", "error": conflict.Error(), "details": conflict})
 			return
 		}
 		log.Printf("手动刷新 CodexRadar 周额度失败: %v", err)

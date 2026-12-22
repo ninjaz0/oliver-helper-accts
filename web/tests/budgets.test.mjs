@@ -290,3 +290,21 @@ test('exhaustion history survives reload, resets on login or logout and tolerate
   assert.equal(count('login-c'), 1);
   assert.equal(count('login-c'), 0);
 });
+
+test('review basis distinguishes missing weight by model, tier and count', async () => {
+  const { reviewBasis, radarFailure } = await import('../admin/budgets.js');
+  const html = reviewBasis({ version: 9, used: 34, unknownReason: 'missing_weight',
+    unmetered: [{ model: '<model>', serviceTier: 'fast', tokens: 1234, reason: 'missing_weight' }] });
+  assert.match(html, /版本 9.*缺少权重.*已计量 34/);
+  assert.match(html, /&lt;model&gt; · fast · 1,234 Token/);
+  const conflict = { code: 'price_version_conflict', details: { required: 4, public: 6 } };
+  assert.match(radarFailure(conflict), /v4.*v6.*暂无缓存/);
+  assert.match(radarFailure(conflict, [{ radar: {} }]), /v4.*v6.*已保留/);
+});
+
+test('calibration lists both qualifying and excluded accounts', () => {
+  const html = calibrationSummary({ samples: 2 }, false,
+    [{ accountId: 'a', samples: 2 }, { accountId: 'b', samples: 0, reason: '采集缺口' }], [{ id: 'a', label: '<test>' }]);
+  assert.match(html, /&lt;test&gt; · a · 2 个合格周样本/);
+  assert.match(html, /b · 0 个合格周样本 · 采集缺口/);
+});

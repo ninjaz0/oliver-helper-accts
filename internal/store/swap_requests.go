@@ -273,7 +273,10 @@ func (s *Store) CommitAutoSwapTx(in SwapRequest, expectedOld, target string, dai
 // target in the tenant's unexpired pools, updates current_account_id, and marks the request approved.
 func (s *Store) CommitApprovedSwapTx(requestID, target, note, reviewer string) (SwapRequest, string, error) {
 	now := s.now().Unix()
-	note = cleanSwapText(note, 200)
+	note = strings.TrimSpace(note)
+	if len([]rune(note)) > 200 {
+		return SwapRequest{}, "", fmt.Errorf("%w: 审批说明最多 200 字", ErrInvalid)
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return SwapRequest{}, "", err
@@ -334,7 +337,7 @@ func (s *Store) CommitApprovedSwapTx(requestID, target, note, reviewer string) (
 	if err := s.recordAuditTx(tx, r.TenantID, reviewer, "托管号池切换当前账号", "tenant", r.TenantID, label, now); err != nil {
 		return SwapRequest{}, "", err
 	}
-	if err := s.recordAuditTx(tx, r.TenantID, reviewer, "批准换号", "swap_request", requestID, cleanSwapText(note, 120), now); err != nil {
+	if err := s.recordAuditTx(tx, r.TenantID, reviewer, "批准换号", "swap_request", requestID, note, now); err != nil {
 		return SwapRequest{}, "", err
 	}
 	r.Status, r.NewAccountID, r.ResolutionNote, r.ReviewedBy, r.ResolvedAt = SwapApproved, target, note, reviewer, now
@@ -397,6 +400,10 @@ func (s *Store) RecentSwapDecision(tenantID, oldAccountID string) (bool, error) 
 
 // ResolveSwapRequest closes a pending request (approve/reject/fail).
 func (s *Store) ResolveSwapRequest(id, status, newAccountID, note, reviewer string) error {
+	note = strings.TrimSpace(note)
+	if len([]rune(note)) > 200 {
+		return fmt.Errorf("%w: 审批说明最多 200 字", ErrInvalid)
+	}
 	if status != SwapApproved && status != SwapRejected && status != SwapFailed {
 		return fmt.Errorf("%w: 无效的审批结果", ErrInvalid)
 	}
@@ -409,7 +416,7 @@ func (s *Store) ResolveSwapRequest(id, status, newAccountID, note, reviewer stri
 	var tenantID string
 	err = tx.QueryRow(`UPDATE swap_requests SET status=?, new_account_id=CASE WHEN ?<>'' THEN ? ELSE new_account_id END,
 		resolution_note=?, reviewed_by=?, resolved_at=? WHERE id=? AND status='pending' RETURNING tenant_id`,
-		status, newAccountID, newAccountID, cleanSwapText(note, 200), reviewer, now, id).Scan(&tenantID)
+		status, newAccountID, newAccountID, note, reviewer, now, id).Scan(&tenantID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("%w: 申请不存在或已处理", ErrConflict)
 	}
@@ -417,7 +424,7 @@ func (s *Store) ResolveSwapRequest(id, status, newAccountID, note, reviewer stri
 		return err
 	}
 	action := map[string]string{SwapApproved: "批准换号", SwapRejected: "驳回换号", SwapFailed: "换号失败"}[status]
-	if err := s.recordAuditTx(tx, tenantID, reviewer, action, "swap_request", id, cleanSwapText(note, 120), now); err != nil {
+	if err := s.recordAuditTx(tx, tenantID, reviewer, action, "swap_request", id, note, now); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -425,10 +432,10 @@ func (s *Store) ResolveSwapRequest(id, status, newAccountID, note, reviewer stri
 
 // listSwapRequestsTx returns the newest 100 requests, pending first.
 func (s *Store) listSwapRequestsTx(tx *sql.Tx, tenantID string) ([]SwapRequestView, int, error) {
-	return s.swapPageTx(tx, HistoryFilter{TenantID: tenantID, Limit: 100}, true)
+	return s.swapPageTx(tx, HistoryFilter{TenantID: tenantID, Limit: 100}, true, tenantID != "")
 }
 
-func (s *Store) swapPageTx(tx *sql.Tx, f HistoryFilter, pendingOnlyCount bool) ([]SwapRequestView, int, error) {
+func (s *Store) swapPageTx(tx *sql.Tx, f HistoryFilter, pendingOnlyCount, redact bool) ([]SwapRequestView, int, error) {
 	tenantID := f.TenantID
 	const filter = ` WHERE (?1='' OR r.tenant_id=?1) AND (?2='' OR r.status=?2)
  AND (?3='' OR instr(lower(r.id||' '||r.reason||' '||r.resolution_note||' '||r.device_id),lower(?3))>0)`
@@ -464,7 +471,7 @@ func (s *Store) swapPageTx(tx *sql.Tx, f HistoryFilter, pendingOnlyCount bool) (
 			return nil, 0, err
 		}
 		v.CreatedAt, v.ResolvedAt = FormatTime(created), FormatTime(resolved)
-		if tenantID != "" {
+		if redact {
 			// Tenants see the outcome only, never internal probe diagnostics.
 			v.ProbeHealthStatus, _ = tenantHealthText(v.ProbeHealthStatus)
 			v.ProbeHealthCode, v.ProbeLevel, v.ReviewedBy = "", "", ""
