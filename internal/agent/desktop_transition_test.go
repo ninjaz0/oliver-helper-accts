@@ -179,7 +179,10 @@ func TestLostContactKeepsDesktopTasks(t *testing.T) {
 			lifeWait(t, func() bool {
 				c.lifeMu.Lock()
 				defer c.lifeMu.Unlock()
-				return c.confirm == nil && c.desk.phase != "cleanup"
+				if ended {
+					return c.confirm == nil && c.life.Op == nil
+				}
+				return c.confirm == nil && c.desk.phase == "waiting_cleanup"
 			})
 			cancel()
 			<-done
@@ -795,6 +798,83 @@ func TestRenewalMovesTheDeadlineOfAWaitingCleanup(t *testing.T) {
 	}
 }
 
+// The list and the stream use separate connections. The clock of the server
+// tells which answer is newer, not the order of the requests.
+func TestNewerTermByServerTime(t *testing.T) {
+	base := time.Now().Truncate(time.Second)
+	at := func(sec float64) time.Time { return base.Add(time.Duration(sec * float64(time.Second))) }
+	for _, tc := range []struct {
+		name           string
+		sent, answered float64 // the list, the decision is sent at 15 and made in second 15
+		end            float64
+	}{
+		{"asked before, made after", 14, 17, 3600},
+		{"asked after, made after", 16, 17, 3600},
+		{"asked after, made before", 16, 13, 20}, // the server set its clock
+		{"same second, asked after", 15.2, 15.4, 3600},
+		{"same second, asked before", 14.9, 15.4, 20},
+	} {
+		c, _ := managedShare(t, "")
+		c.cloudGrants = []store.DeviceGrantView{{ID: "g", Status: "active", EndsAt: at(3600).UTC().Format(time.RFC3339)}}
+		c.listServerTime, c.listSent = at(tc.answered), sentAt{at(tc.sent), at(tc.sent)}
+		a := &confirmation{grantID: "g", sent: sentAt{at(15), at(15)}, serverTime: at(15), serverEndsAt: at(20)}
+		ended := func(sec float64) bool { return c.grantEndedLocked(a, sentAt{at(sec), at(sec)}) }
+		if ended(tc.end-4) || !ended(tc.end+4) {
+			t.Error(tc.name, "does not end at", tc.end)
+		}
+	}
+}
+
+// An answer that arrives while the app is being asked to quit still counts.
+func TestLateAnswerDuringCleanupBringsTheDeadlineForward(t *testing.T) {
+	c, h := managedShare(t, "")
+	app := desktopForTest(c)
+	app.cannotAsk = true
+	base := time.Now().Truncate(time.Second)
+	var skew atomic.Int64
+	c.Now = func() time.Time { return base.Add(time.Duration(skew.Load())) }
+	c.NowMono = c.Now
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c.runCtx, c.ready = ctx, true
+	decision := func(sent, by time.Duration) hub.ServerMessage {
+		until := base.Add(by).UTC().Format(time.RFC3339)
+		return hub.ServerMessage{Decision: "active", ReqID: "r", ConnID: 1, GrantID: "g", Mode: "share", VerifyBy: &until,
+			ServerTime: base.Add(sent).UTC().Format(time.RFC3339), EndsAt: until}
+	}
+	var err error
+	if c.confirm, err = confirmed(decision(0, 360*time.Second), c.clock()); err != nil {
+		t.Fatal(err)
+	}
+	app.onQuit = sync.OnceFunc(func() {
+		c.lifeMu.Lock()
+		defer c.lifeMu.Unlock()
+		sent := base.Add(15 * time.Second)
+		next, err := confirmed(decision(15*time.Second, 135*time.Second), sentAt{sent, sent})
+		if a := cmp.Or(c.confirm, c.desk.waitConfirm); err != nil || a == nil {
+			t.Error("no confirmation to update", err)
+		} else {
+			a.supersede(next)
+		}
+	})
+	skew.Store(int64(121 * time.Second))
+	loop := make(chan struct{})
+	go func() { c.deadlineLoop(ctx); close(loop) }()
+	lifeWait(t, func() bool {
+		c.lifeMu.Lock()
+		defer c.lifeMu.Unlock()
+		return c.desk.phase == "waiting_cleanup"
+	})
+	if !app.running.Load() {
+		t.Fatal("interrupted too early")
+	}
+	skew.Store(int64(136 * time.Second))
+	lifeWait(t, func() bool { return !app.running.Load() })
+	cancel()
+	<-loop
+	wantFile(t, filepath.Join(h, "auth.json"), personalLogin)
+}
+
 // The same through deadlineLoop, with the renewal read before the cleanup
 // starts and while the app is being asked to quit.
 func TestRenewalBeforeTheWaitSparesTheTask(t *testing.T) {
@@ -1021,6 +1101,92 @@ func TestDesktopLoopArrangesAForgottenReopen(t *testing.T) {
 	lifeWait(t, func() bool { return c.Desktop.ctrl.(*controlledDesktop).opens.Load() == 1 })
 	cancel()
 	<-loop
+}
+
+// Neither running out of time nor asking again may report that all is done
+// while the app is still closed.
+func TestUnfinishedReopenIsNotReportedAsDone(t *testing.T) {
+	setup := func(t *testing.T) (*Core, *lingeringDesktop) {
+		c, _ := newTestCore(t)
+		configureLife(t, c, newFakeGateway(t, nil, nil).URL)
+		app := &lingeringDesktop{}
+		app.lingers.Store(true)
+		c.Desktop = NewDesktopManager(app)
+		c.DesktopRunning = app.running.Load
+		c.runCtx, c.ready = t.Context(), true
+		c.life.Intent = "session"
+		c.desk.pending = []DesktopApp{{Path: "/Applications/ChatGPT.app", Name: "ChatGPT"}}
+		return c, app
+	}
+	t.Run("timeout", func(t *testing.T) {
+		c, app := setup(t)
+		c.desk.phase = "waiting_install"
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := c.finishDesktop(ctx); !errors.Is(err, context.Canceled) || len(c.desk.pending) != 1 {
+			t.Fatal(err, c.desk.pending)
+		}
+		app.lingers.Store(false)
+		if err := c.finishDesktop(t.Context()); err != nil || app.opens.Load() != 1 {
+			t.Fatal(err, app.opens.Load())
+		}
+	})
+	t.Run("same stop", func(t *testing.T) {
+		c, app := setup(t)
+		stop := func() (StopResult, error) {
+			c.opMu.Lock()
+			defer c.opMu.Unlock()
+			return c.stopHosting(t.Context(), "op", "stop", false)
+		}
+		for range 2 {
+			if _, err := stop(); !errors.Is(err, errDesktopBusy) || app.opens.Load() != 0 {
+				t.Fatal("reported as stopped:", err)
+			}
+		}
+		app.lingers.Store(false)
+		for range 2 {
+			if r, err := stop(); err != nil || !r.LocalCleaned || r.OpID != "op" || app.opens.Load() != 1 {
+				t.Fatal(err, r.LocalCleaned, r.OpID, app.opens.Load())
+			}
+		}
+	})
+}
+
+// Moving a session to the background can get stuck on opening the app again.
+// Trying again keeps the account, unless something else was chosen since.
+func TestRetriedPromotionKeepsTheTarget(t *testing.T) {
+	for _, other := range []bool{false, true} {
+		c, _ := managedShare(t, "")
+		app := &lingeringDesktop{}
+		app.running.Store(true)
+		app.lingers.Store(true)
+		c.Desktop = NewDesktopManager(app)
+		c.DesktopRunning = app.running.Load
+		c.runCtx, c.ready = t.Context(), true
+		c.HostMode = "session"
+		c.parent.Store(true)
+		var err error
+		if c.confirm, err = confirmed(hub.ServerMessage{Decision: "active", ReqID: "r", ConnID: 1, GrantID: "g", Mode: "share",
+			ServerTime: time.Now().UTC().Format(time.RFC3339)}, c.clock()); err != nil {
+			t.Fatal(err)
+		}
+		promote := func() error {
+			c.opMu.Lock()
+			defer c.opMu.Unlock()
+			_, err := c.lifecycleCall(t.Context(), "set_hosting_intent", json.RawMessage(`{"intent":"auto"}`))
+			return err
+		}
+		if err := promote(); !errors.Is(err, errDesktopBusy) || c.life.TargetGrant == nil {
+			t.Fatal(err, c.life.TargetGrant)
+		}
+		if other {
+			c.life.Epoch++ // like every other choice
+		}
+		app.lingers.Store(false)
+		if err := promote(); err != nil || (c.life.TargetGrant == nil) != other {
+			t.Fatal(other, err, c.life.TargetGrant)
+		}
+	}
 }
 
 type lingeringDesktop struct {

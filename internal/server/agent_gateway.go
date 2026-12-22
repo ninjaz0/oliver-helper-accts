@@ -282,6 +282,9 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Taken before the grants are read. A device compares it with the time of
+	// a stream decision to tell which of the two knows the newer term.
+	serverTime := s.store.Now().UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)
 	g, valid, err := s.store.CheckActiveGrantValid(dev.ID)
 	if err != nil {
 		writeStoreErr(w, err)
@@ -301,7 +304,7 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 	}
 	s.addAgentSwapState(resp, dev)
 	// Clients time expiry and quota resets against the server clock.
-	resp["serverTime"] = s.store.Now().UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)
+	resp["serverTime"] = serverTime
 	state, err := s.store.ExclusiveState(dev.TenantID, dev.ID)
 	if err != nil {
 		writeStoreErr(w, err)
@@ -669,12 +672,19 @@ func (s *Server) writeAgentStream(ctx context.Context, conn *websocket.Conn, dev
 					continue
 				}
 				if until > 0 {
-					verifyBy := store.FormatTime(until)
-					if e, err := time.Parse(time.RFC3339, msg.EndsAt); err != nil || e.Unix() > until {
-						msg.EndsAt, msg.VerifyBy = verifyBy, &verifyBy
-					} else if msg.VerifyBy == nil || *msg.VerifyBy == "" {
-						msg.VerifyBy = &verifyBy
+					// Either may be the earlier one, and the term may end first.
+					limit := func(at string) string {
+						if e, err := time.Parse(time.RFC3339, at); err != nil || e.Unix() > until {
+							return store.FormatTime(until)
+						}
+						return at
 					}
+					verifyBy := ""
+					if msg.VerifyBy != nil {
+						verifyBy = *msg.VerifyBy
+					}
+					verifyBy = limit(verifyBy)
+					msg.EndsAt, msg.VerifyBy = limit(msg.EndsAt), &verifyBy
 				}
 			}
 			if msg.Type == "token_push" || msg.Type == "grant_state" {

@@ -390,10 +390,14 @@ func (c *Core) beginOp(kind, gid string, homes []string) error {
 // ended means that the hosted login is over or the user explicitly asked for it.
 func (c *Core) cleanup(d *Daemon, ended bool) error {
 	c.freezeUsage()
-	c.confirm = nil
+	// Asking the app to quit releases lifeMu. An answer that arrives then can
+	// still bring the deadline of a deferred cleanup forward.
 	if ended {
 		c.desk.waitConfirm = nil
+	} else if c.confirm != nil {
+		c.desk.waitConfirm = c.confirm
 	}
+	c.confirm = nil
 	err := c.restoreHomes(d, false, ended)
 	if c.life.Op == nil {
 		c.desk.waitConfirm = nil

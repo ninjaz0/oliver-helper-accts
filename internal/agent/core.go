@@ -160,6 +160,7 @@ type Core struct {
 	serverSkewKnown        bool
 	listServerTime         time.Time // when the server made cloudGrants, zero if unknown
 	listSent               sentAt    // when they were requested
+	promoteEpoch           uint64    // a session that has yet to be handed to the background, see set_hosting_intent
 	logs                   []LocalLogEntry
 
 	egressWake chan struct{}

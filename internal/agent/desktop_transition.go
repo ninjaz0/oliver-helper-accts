@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -197,8 +198,9 @@ func (c *Core) finishDesktop(ctx context.Context) error {
 	if t.phase == "open_failed" {
 		return errors.New("未能重新打开 ChatGPT")
 	}
-	if len(t.pending) > 0 && ctx.Err() == nil {
-		return errDesktopBusy // It has not quite quit. desktopLoop goes on.
+	if len(t.pending) > 0 {
+		// It has not quite quit, or there was no time left. desktopLoop goes on.
+		return cmp.Or(ctx.Err(), errDesktopBusy)
 	}
 	return nil
 }

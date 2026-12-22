@@ -98,8 +98,8 @@ func (a *confirmation) supersede(n *confirmation) {
 }
 
 // grantEndedLocked is ended for the grant rather than for one confirmation. A
-// list requested later knows better when the grant itself ends, it may have
-// been renewed. The list does not have the deadline for verifying usage, so
+// list the server made later knows better when the grant itself ends, it may
+// have been renewed. The list does not have the deadline for verifying usage, so
 // that one stays. This never makes a confirmation valid again. Called with
 // lifeMu held.
 func (c *Core) grantEndedLocked(a *confirmation, now sentAt) bool {
@@ -109,13 +109,22 @@ func (c *Core) grantEndedLocked(a *confirmation, now sentAt) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	term, ok := activeTerm(c.cloudGrants, a.grantID)
-	if !ok || c.listServerTime.IsZero() || !c.listSent.mono.After(a.sent.mono) {
+	if !ok || c.listServerTime.IsZero() || !c.listNewerLocked(a) {
 		return a.ended(now)
 	}
 	passed := func(end, server time.Time, sent sentAt) bool {
 		return !end.IsZero() && !now.wall.Before(sent.wall.Add(end.Sub(server)))
 	}
 	return passed(term, c.listServerTime, c.listSent) || passed(a.verifyBy, a.serverTime, a.sent)
+}
+
+// listNewerLocked compares by the clock of the server. The list and the stream
+// use separate connections, so requests may arrive in another order than they
+// were sent. Only that order is left within the same second, which is all the
+// precision a stream decision has. Called with mu held.
+func (c *Core) listNewerLocked(a *confirmation) bool {
+	list, decision := c.listServerTime.Unix(), a.serverTime.Unix()
+	return list > decision || list == decision && c.listSent.mono.After(a.sent.mono)
 }
 
 // ended reports that the server's own deadline has passed, as opposed to a
@@ -159,9 +168,6 @@ func (c *Core) deadlineLoop(ctx context.Context) {
 			c.mu.Unlock()
 			if err := c.cleanup(d, ended); err != nil && !errors.Is(err, context.Canceled) {
 				c.invalidate()
-			}
-			if !ended && c.desk.phase == "waiting_cleanup" {
-				c.desk.waitConfirm = prev
 			}
 		} else if escalate {
 			c.desk.waitConfirm = nil
@@ -391,9 +397,6 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 				c.invalidate()
 			}
 			if c.desk.phase == "waiting_cleanup" {
-				if !ended && prev != nil {
-					c.desk.waitConfirm = prev
-				}
 				c.lifeMu.Unlock()
 				return errDesktopBusy
 			}

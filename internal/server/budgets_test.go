@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket/wsjson"
 	"github.com/ninjaz0/oliver-helper-accts/internal/budget"
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
@@ -569,6 +570,27 @@ func TestConfirmationTellsTheUsageDeadline(t *testing.T) {
 			check(c.request(msg, "verify_result"))
 			msg = hub.AgentMessage{Type: "activate", GrantID: g.ID, AccountID: account, Mode: "share", DeviceSeq: g.DeviceSeq, Generation: a.Generation}
 			check(c.request(msg, "activated"))
+			if !limited {
+				return
+			}
+			// The check right before sending may find an earlier deadline than
+			// the decision had, also if the grant itself ends before both.
+			now := e.store.Now()
+			at := func(d time.Duration) string { return store.FormatTime(now.Add(d).Unix()) }
+			due := at(time.Hour)
+			e.hub.SendTo(d.dev.ID, e.hub.Current(d.dev.ID).ID, hub.ServerMessage{Type: "heartbeat_ack", ReqID: "r", Decision: "active",
+				GrantID: g.ID, AccountID: account, Mode: "share", DeviceSeq: g.DeviceSeq, ServerTime: at(0), EndsAt: at(time.Second), VerifyBy: &due})
+			m := map[string]any{}
+			for m["type"] != "heartbeat_ack" { // the login itself may come first
+				m = nil
+				if err := wsjson.Read(c.ctx, c.conn, &m); err != nil {
+					t.Fatal(err)
+				}
+			}
+			by, err := time.Parse(time.RFC3339, m["verifyBy"].(string))
+			if err != nil || !by.Before(now.Add(10*time.Minute)) || m["endsAt"] != at(time.Second) {
+				t.Fatalf("ends %v, verify by %v", m["endsAt"], m["verifyBy"])
+			}
 		})
 	}
 }
