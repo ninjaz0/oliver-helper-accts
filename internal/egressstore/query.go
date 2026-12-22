@@ -38,7 +38,8 @@ type FamilyNow struct {
 	State State
 	// Record is the open record in the history, 0 if there is none.
 	Record int64
-	// Addr, Place, First and Last are set for StateSeen only.
+	// Addr, Place, First and Last are set for StateSeen only. First and Since
+	// are zero if that was before the retention window.
 	Addr        netip.Addr
 	Place       geoip.Place
 	First, Last time.Time
@@ -67,7 +68,7 @@ func (s *Store) Current(ctx context.Context, deviceIDs []string) (map[string]Dev
 		args[i] = id
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT d.device_id, t.tenant_id, d.last_round, h.family, h.live, h.seen_round, h.due_at,
-		COALESCE(h.miss_at, 0), h.span, COALESCE(s.kind, ''), s.ip, COALESCE(s.start_at, 0), COALESCE(s.end_at, 0),
+		COALESCE(h.miss_at, 0), h.span, COALESCE(s.kind, ''), s.ip, COALESCE(s.start_at, 0), COALESCE(s.end_at, 0), COALESCE(s.clipped, 0),
 		COALESCE(s.country, ''), COALESCE(s.region, ''), COALESCE(s.city, ''), COALESCE(s.geo_version, '')
 		FROM device d JOIN tenant t ON t.id = d.tenant AND t.erasing = 0 JOIN head h ON h.device = d.id
 		LEFT JOIN span s ON s.id = h.span WHERE d.device_id IN (?`+strings.Repeat(", ?", len(args)-1)+")", args...)
@@ -76,14 +77,21 @@ func (s *Store) Current(ctx context.Context, deviceIDs []string) (map[string]Dev
 	}
 	defer rows.Close()
 	now := s.Now().UnixMilli()
+	// begun is empty if the time has expired and must not be shown.
+	begun := func(at int64) time.Time {
+		if at < now-Retention.Milliseconds() {
+			return time.Time{}
+		}
+		return millis(at)
+	}
 	for rows.Next() {
 		var id, tenant, kind string
 		var family egress.Family
-		var live bool
+		var live, clipped bool
 		var last, seen, due, miss, record, start, end int64
 		var ip []byte
 		var p geoip.Place
-		if err := rows.Scan(&id, &tenant, &last, &family, &live, &seen, &due, &miss, &record, &kind, &ip, &start, &end,
+		if err := rows.Scan(&id, &tenant, &last, &family, &live, &seen, &due, &miss, &record, &kind, &ip, &start, &end, &clipped,
 			&p.Country, &p.Region, &p.City, &p.Version); err != nil {
 			return nil, err
 		}
@@ -92,18 +100,21 @@ func (s *Store) Current(ctx context.Context, deviceIDs []string) (map[string]Dev
 			d = DeviceNow{TenantID: tenant, Family: map[egress.Family]FamilyNow{}}
 			out[id] = d
 		}
+		if clipped {
+			start = 0
+		}
 		var f FamilyNow
 		switch {
 		case !live:
 			f.State = StateStopped
 		case kind == "gap":
-			f.State, f.Since = StateUnknown, millis(start)
+			f.State, f.Since = StateUnknown, begun(start)
 		case now >= miss:
-			f.State, f.Since = StateUnknown, millis(due)
+			f.State, f.Since = StateUnknown, begun(due)
 		case kind == "" || seen < last:
 			f.State = StateWaiting
 		default:
-			f = FamilyNow{State: StateSeen, Place: p, First: millis(start), Last: millis(end)}
+			f = FamilyNow{State: StateSeen, Place: p, First: begun(start), Last: millis(end)}
 			f.Addr, _ = netip.AddrFromSlice(ip)
 		}
 		f.Record = record
@@ -129,10 +140,12 @@ type KnownDevice struct {
 	Running      bool
 }
 
-// Devices lists the devices of a user that still have records.
+// Devices lists the devices of a user that report or still have records.
 func (s *Store) Devices(ctx context.Context, tenantID string) ([]KnownDevice, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT d.device_id, d.name, d.os, d.session_id <> '' FROM device d
-		JOIN tenant t ON t.id = d.tenant AND t.erasing = 0 WHERE t.tenant_id = ? ORDER BY d.id DESC LIMIT 1000`, tenantID)
+		JOIN tenant t ON t.id = d.tenant AND t.erasing = 0 WHERE t.tenant_id = ? AND (d.session_id <> ''
+			OR EXISTS (SELECT 1 FROM span s WHERE s.device = d.id AND (s.open = 1 OR s.end_at >= ?)))
+		ORDER BY d.id DESC LIMIT 1000`, tenantID, s.Now().Add(-Retention).UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -225,9 +238,11 @@ func (s *Store) History(ctx context.Context, q Query) (Page, error) {
 			return Page{}, ErrCursor
 		}
 	}
-	// A window that was opened a while ago must not reach past the retention.
-	from := max(at.AsOf-int64(q.Days)*24*time.Hour.Milliseconds(), now-Retention.Milliseconds())
-	page := Page{From: millis(from), AsOf: millis(at.AsOf)}
+	// The window stays the same from page to page. What expires in the
+	// meantime is hidden, so nothing older than keep is shown.
+	from := at.AsOf - int64(q.Days)*24*time.Hour.Milliseconds()
+	keep := max(from, now-Retention.Milliseconds())
+	page := Page{From: millis(keep), AsOf: millis(at.AsOf)}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -237,17 +252,21 @@ func (s *Store) History(ctx context.Context, q Query) (Page, error) {
 	var tenant, device int64
 	var erasing bool
 	err = tx.QueryRow("SELECT id, revision, erasing FROM tenant WHERE tenant_id = ?", q.TenantID).Scan(&tenant, &page.Revision, &erasing)
-	if errors.Is(err, sql.ErrNoRows) && q.DeviceID == "" {
-		return page, nil
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return Page{}, err
 	}
-	if err == nil && erasing {
+	if erasing {
 		return Page{}, ErrErasing
 	}
-	if err == nil && q.DeviceID != "" {
-		err = tx.QueryRow("SELECT id FROM device WHERE device_id = ? AND tenant = ?", q.DeviceID, tenant).Scan(&device)
+	if q.DeviceID != "" {
+		var owner int64
+		err = tx.QueryRow("SELECT id, tenant FROM device WHERE device_id = ?", q.DeviceID).Scan(&device, &owner)
+		if err == nil && owner != tenant {
+			return Page{}, ErrInvalid
+		}
 	}
 	if errors.Is(err, sql.ErrNoRows) {
-		return Page{}, ErrInvalid
+		return page, nil // Nothing was ever reported.
 	}
 	if err != nil {
 		return Page{}, err
@@ -256,7 +275,7 @@ func (s *Store) History(ctx context.Context, q Query) (Page, error) {
 	inside, across := q.parts(device)
 	args := func(start, id int64, limit int) []any {
 		return []any{sql.Named("tenant", tenant), sql.Named("device", device), sql.Named("family", q.Family),
-			sql.Named("from", from), sql.Named("start", start), sql.Named("id", id), sql.Named("limit", limit)}
+			sql.Named("from", from), sql.Named("keep", keep), sql.Named("start", start), sql.Named("id", id), sql.Named("limit", limit)}
 	}
 	if err := tx.QueryRow("SELECT count(*) FROM (SELECT * FROM ("+inside+") UNION ALL SELECT * FROM ("+across+"))",
 		args(math.MaxInt64, math.MaxInt64, maxCount+1)...).Scan(&page.Total); err != nil {
@@ -284,9 +303,12 @@ func (s *Store) History(ctx context.Context, q Query) (Page, error) {
 				return err
 			}
 			r.Addr, _ = netip.AddrFromSlice(ip)
-			r.Start, r.End, r.StartedBefore = millis(began), millis(ended), start == cut
-			if r.StartedBefore {
-				r.Start = millis(from)
+			r.Start, r.End = millis(began), millis(ended)
+			if start == cut || began < keep {
+				r.Start, r.StartedBefore = millis(keep), true
+			}
+			if start == cut {
+				began = cut
 			}
 			page.Records, devices, starts = append(page.Records, r), append(devices, device), append(starts, began)
 		}
@@ -306,11 +328,7 @@ func (s *Store) History(ctx context.Context, q Query) (Page, error) {
 	if len(page.Records) > q.Limit {
 		page.Records = page.Records[:q.Limit]
 		last := page.Records[q.Limit-1]
-		next := cursor{Tenant: q.TenantID, Device: q.DeviceID, Family: q.Family, Days: q.Days, AsOf: at.AsOf, Start: starts[q.Limit-1], ID: last.ID}
-		if last.StartedBefore {
-			next.Start = cut
-		}
-		page.Next = next.String()
+		page.Next = cursor{Tenant: q.TenantID, Device: q.DeviceID, Family: q.Family, Days: q.Days, AsOf: at.AsOf, Start: starts[q.Limit-1], ID: last.ID}.String()
 	}
 	for i := range page.Records {
 		r := &page.Records[i]
@@ -331,7 +349,7 @@ func (s *Store) History(ctx context.Context, q Query) (Page, error) {
 			return Page{}, err
 		}
 		// The earlier address follows the same window as the records.
-		if last >= from {
+		if last >= keep {
 			b.Addr, _ = netip.AddrFromSlice(ip)
 			b.Last = millis(last)
 			r.Before = &b
@@ -349,18 +367,21 @@ const byStart, byID = "s.start_at DESC, s.id DESC", "s.id DESC"
 
 // parts selects the ids of the records that begin inside the window, and of
 // those that began before it and reach into it. A device and family has at
-// most one of the latter: its latest record before the window. Looking that
-// one up directly keeps a short window cheap for a user with a long history.
+// most one of the latter: the one that a cleaning has cut meanwhile, which is
+// then its earliest, or its latest record before the window. Looking these up
+// directly keeps a short window cheap for a user with a long history.
 //
 // An address that was last seen exactly at the start is still visible. A gap
 // that ended exactly then is not, because gaps are half open.
 func (q Query) parts(device int64) (inside, across string) {
-	inside = `SELECT s.id FROM span s WHERE s.tenant = @tenant AND s.start_at >= @from AND s.clipped = 0 AND (s.start_at, s.id) < (@start, @id)`
-	across = `SELECT s.id FROM device d JOIN (SELECT 4 AS family UNION ALL SELECT 6) f JOIN span s ON s.id = (
-			SELECT x.id FROM span x WHERE x.device = d.id AND x.family = f.family AND x.start_at <= @from AND (x.start_at < @from OR x.clipped = 1)
-			ORDER BY x.start_at DESC, x.id DESC LIMIT 1)
-		WHERE d.tenant = @tenant AND s.id < @id
-		AND (s.kind = 'address' AND s.end_at >= @from OR s.kind = 'gap' AND (s.open = 1 OR s.end_at > @from))`
+	const visible = ` AND (s.kind = 'address' AND s.end_at >= @keep OR s.kind = 'gap' AND (s.open = 1 OR s.end_at > @keep))`
+	inside = `SELECT s.id FROM span s WHERE s.tenant = @tenant AND s.start_at >= @from AND s.clipped = 0 AND (s.start_at, s.id) < (@start, @id)` + visible
+	across = `SELECT s.id FROM device d JOIN (SELECT 4 AS family UNION ALL SELECT 6) f JOIN span s ON s.id = COALESCE(
+			(SELECT CASE WHEN x.clipped = 1 THEN x.id END FROM span x WHERE x.device = d.id AND x.family = f.family AND x.start_at >= @from
+				ORDER BY x.start_at, x.id LIMIT 1),
+			(SELECT x.id FROM span x WHERE x.device = d.id AND x.family = f.family AND x.start_at < @from
+				ORDER BY x.start_at DESC, x.id DESC LIMIT 1))
+		WHERE d.tenant = @tenant AND s.id < @id` + visible
 	if device != 0 {
 		inside += " AND s.device = @device"
 		across += " AND d.id = @device"

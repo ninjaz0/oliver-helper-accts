@@ -675,21 +675,20 @@ func TestOneDeviceNeverMovesBetweenUsers(t *testing.T) {
 	}
 }
 
+// The system clock is set back while the server runs: time stands still until
+// it has caught up. TestClockPutBackBeforeARestart has the other case.
 func TestClockCorrectionKeepsRecordsInOrder(t *testing.T) {
 	r := newRig(t, Config{})
 	r.at(100).begin("a1")
 	r.want(r.send("a1", 1, a4), Recorded)
-	// The system clock is set back. Within the process time stands still.
 	r.at(40)
 	if now := r.s.Now(); !now.Equal(t0.Add(100 * time.Second)) {
 		t.Fatalf("clock went back to %v", now)
 	}
-	// After a restart the stored timeline still wins.
-	r.reopen()
-	r.begin("a1")
-	r.at(41)
-	r.want(r.send("a1", 1, b4), Recorded)
-	r.timeline("a1", 4, "first A 100-100, change B 100.001-100.001..")
+	r.at(101)
+	if now := r.s.Now(); !now.Equal(t0.Add(101 * time.Second)) {
+		t.Fatalf("clock stands still at %v", now)
+	}
 }
 
 // Acceptance 23: a sample that does not fit on the disk is not confirmed, and

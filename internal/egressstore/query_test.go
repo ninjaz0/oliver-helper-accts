@@ -1,11 +1,14 @@
 package egressstore
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
+	"math/rand/v2"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -178,7 +181,6 @@ func TestHistoryRejectsMixedQueries(t *testing.T) {
 	}
 	for name, q := range map[string]Query{
 		"device of another user": {TenantID: "t_a", DeviceID: "b1", Days: 7},
-		"unknown device":         {TenantID: "t_a", DeviceID: "zz", Days: 7},
 		"no user":                {Days: 7},
 		"no range":               {TenantID: "t_a"},
 		"range too long":         {TenantID: "t_a", Days: 181},
@@ -519,6 +521,299 @@ func BenchmarkObserve(b *testing.B) {
 		}
 		if v, err := s.Observe(b.Context(), Sample{DeviceID: fmt.Sprint("d", dev), SessionID: sess[dev], Round: int64(round), Family: fam, Addr: netip.MustParseAddr(ip), At: now}); v != Recorded || err != nil {
 			b.Fatal(v, err)
+		}
+	}
+}
+
+// The clock of the server ran ahead, was put right, and the server restarted.
+func TestClockPutBackBeforeARestart(t *testing.T) {
+	r := newRig(t, Config{})
+	r.at(100).begin("a1")
+	r.want(r.send("a1", 1, a4), Recorded)
+	r.want(r.send("a1", 1, a6), Recorded)
+	r.at(40).reopen()
+	r.timeline("a1", 4, "first A 40-40..") // not in the future any more
+	r.begin("a1")
+	r.at(41)
+	r.want(r.send("a1", 1, b4), Recorded)
+	r.at(56).sweep()
+	r.timeline("a1", 4, "first A 40-40, change B 41-41, gap 46-..")
+	r.begin("a1")
+	r.at(57)
+	r.want(r.send("a1", 1, b4), Recorded)
+	r.timeline("a1", 4, "first A 40-40, change B 41-41, gap 46-57, resume B 57-57..")
+
+	// A record that was cut at the retention limit stays visible.
+	r.at(200 * day).sweep()
+	if err := r.s.Maintain(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	r.at(200*day - 1).reopen()
+	if got := r.lines(r.history(Query{TenantID: "t_a", Days: 180, Family: 4})); got != "a1/4 gap 1727999- started before" {
+		t.Fatalf("after the clock went back a second: %q", got)
+	}
+}
+
+// Whatever a device is stuck in, the sweep looks at it once and goes on.
+func TestSweepAlwaysEnds(t *testing.T) {
+	asked := 0
+	r := newRig(t, Config{Active: func(_ context.Context, ids []string) (map[string]bool, error) {
+		asked++
+		out := map[string]bool{}
+		for _, id := range ids {
+			out[id] = true
+		}
+		return out, nil
+	}})
+	for i := range 2*sweepBatch + 1 {
+		dev := fmt.Sprintf("a%d", i)
+		r.begin(dev)
+		r.want(r.send(dev, 1, a4), Recorded)
+	}
+	if _, err := r.s.db.Exec("UPDATE span SET end_at = end_at + 3600000"); err != nil {
+		t.Fatal(err)
+	}
+	r.at(60)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	if err := r.s.Sweep(ctx); err != nil || asked != 3 {
+		t.Fatalf("%d batches for %d devices: %v", asked, 2*sweepBatch+1, err)
+	}
+}
+
+// Turning the page while the window moves on neither repeats nor skips records.
+func TestPagesWhileTheWindowMoves(t *testing.T) {
+	r := newRig(t, Config{})
+	for _, dev := range []string{"a1", "a2"} {
+		r.begin(dev)
+		if err := r.s.End(t.Context(), dev, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.s.db.Exec("DELETE FROM span")
+	r.at(200 * day)
+	edge := 20 * day
+	r.insert("a2", 4, "address", edge-5, edge+500, a4)
+	r.insert("a1", 4, "address", edge, edge+500, a4)
+	r.insert("a1", 4, "address", edge+600, edge+700, b4)
+	r.insert("a1", 6, "address", edge+0.5, edge+500, a6)
+	for _, limit := range []int{1, 2, 3} {
+		for _, step := range []float64{0, 1, 550} {
+			r.at(200 * day)
+			r.reopen()
+			var ids []int64
+			for q := (Query{TenantID: "t_a", Days: 180, Limit: limit}); ; {
+				p := r.history(q)
+				for _, rec := range p.Records {
+					ids = append(ids, rec.ID)
+					if cutoff := r.now.Add(-Retention); rec.Start.Before(cutoff) {
+						t.Errorf("limit %d, step %v: starts %v, the window at %v", limit, step, rec.Start, cutoff)
+					}
+				}
+				if q.Cursor = p.Next; p.Next == "" {
+					break
+				}
+				r.at(200*day + step)
+			}
+			seen := map[int64]bool{}
+			for _, id := range ids {
+				if seen[id] {
+					t.Errorf("limit %d, step %v: record %d twice in %v", limit, step, id, ids)
+				}
+				seen[id] = true
+			}
+			if step < 500 && len(seen) != 4 {
+				t.Errorf("limit %d, step %v: %d records in %v", limit, step, len(seen), ids)
+			}
+		}
+	}
+}
+
+// What is shown as present follows the same limit as the history.
+func TestCurrentKeepsWithinTheRetention(t *testing.T) {
+	r := newRig(t, Config{})
+	r.begin("a1")
+	r.want(r.send("a1", 1, a4), Recorded)
+	r.at(9.5).sweep()
+	now := func() map[egress.Family]FamilyNow {
+		t.Helper()
+		m, err := r.s.Current(t.Context(), []string{"a1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m["a1"].Family
+	}
+	if f := now()[4]; f.State != StateUnknown || !f.Since.Equal(t0.Add(5*time.Second)) {
+		t.Fatalf("%+v", f)
+	}
+	r.at(180*day + 1800)
+	if f := now()[4]; f.State != StateUnknown || !f.Since.IsZero() {
+		t.Fatalf("shows when it began although that has expired: %+v", f)
+	}
+	if err := r.s.Maintain(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if f := now()[4]; f.State != StateUnknown || !f.Since.IsZero() {
+		t.Fatalf("shows where the record was cut: %+v", f)
+	}
+	r.begin("a1")
+	r.want(r.send("a1", 1, a4), Recorded)
+	if f := now()[4]; f.State != StateSeen || f.First.IsZero() {
+		t.Fatalf("%+v", f)
+	}
+	if _, err := r.s.db.Exec("UPDATE span SET start_at = start_at - ? WHERE open = 1", Retention.Milliseconds()+1); err != nil {
+		t.Fatal(err)
+	}
+	if f := now()[4]; f.State != StateSeen || !f.First.IsZero() || f.Last.IsZero() {
+		t.Fatalf("shows a first observation that has expired: %+v", f)
+	}
+
+	// A computer whose records have all expired is not listed, also before
+	// the next cleaning.
+	r.begin("a2")
+	r.want(r.send("a2", 1, a4), Recorded)
+	if err := r.s.End(t.Context(), "a2", ""); err != nil {
+		t.Fatal(err)
+	}
+	listed := func() string {
+		t.Helper()
+		devices, err := r.s.Devices(t.Context(), "t_a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, d := range devices {
+			ids = append(ids, d.ID)
+		}
+		return strings.Join(ids, " ")
+	}
+	if got := listed(); got != "a2 a1" {
+		t.Fatal(got)
+	}
+	r.at(361*day + 1800)
+	if got := listed(); got != "a1" {
+		t.Fatalf("%q, a2 has expired", got)
+	}
+}
+
+// A computer that never reported has an empty history. One of another user
+// is refused.
+func TestHistoryOfADeviceWithoutRecords(t *testing.T) {
+	r := newRig(t, Config{})
+	r.begin("b1")
+	for _, tenant := range []string{"t_unknown", "t_b"} {
+		if p := r.history(Query{TenantID: tenant, DeviceID: "a1", Days: 30}); len(p.Records) != 0 || p.Total != 0 || p.AsOf.IsZero() {
+			t.Fatalf("%s: %+v", tenant, p)
+		}
+	}
+	r.begin("a1")
+	for _, tenant := range []string{"t_unknown", "t_b"} {
+		if _, err := r.s.History(t.Context(), Query{TenantID: tenant, DeviceID: "a1", Days: 30}); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("%s reads a device of another user: %v", tenant, err)
+		}
+	}
+}
+
+// Random histories, compared with the obvious way to select and sort them.
+func TestHistoryMatchesASimpleFilter(t *testing.T) {
+	seed := uint64(time.Now().UnixNano())
+	rnd := rand.New(rand.NewPCG(seed, 1))
+	r := newRig(t, Config{})
+	devices := []string{"a1", "a2", "b1"}
+	type row struct {
+		id         int64
+		dev        string
+		fam        egress.Family
+		gap        bool
+		start, end float64
+	}
+	for range 150 {
+		if _, err := r.s.db.Exec("DELETE FROM span"); err != nil {
+			t.Fatal(err)
+		}
+		// Edges matter most, so many records begin or end exactly on one.
+		asOf := 400 * day
+		q := Query{TenantID: "t_a", Days: []int{1, 7, 180}[rnd.IntN(3)], Limit: 1 + rnd.IntN(5)}
+		if rnd.IntN(3) == 0 {
+			q.DeviceID = "a1"
+		}
+		if rnd.IntN(3) == 0 {
+			q.Family = 4
+		}
+		from := asOf - float64(q.Days)*day
+		r.at(asOf - 1).reopen()
+		var rows []row
+		for _, dev := range devices {
+			r.begin(dev) // a cleaning may have removed it
+			if err := r.s.End(t.Context(), dev, ""); err != nil {
+				t.Fatal(err)
+			}
+			for _, fam := range egress.Families {
+				at := from - rnd.Float64()*3*day
+				for range rnd.IntN(7) {
+					if rnd.IntN(4) == 0 && at < from {
+						at = from
+					}
+					end := at + math.Round(rnd.Float64()*float64(q.Days)*day/4)
+					if rnd.IntN(4) == 0 && at < from {
+						end = from
+					}
+					x := row{dev: dev, fam: fam, gap: rnd.IntN(3) == 0, start: at, end: min(end, asOf-1)}
+					if x.end <= x.start {
+						break
+					}
+					kind, ip := "address", map[egress.Family]string{4: a4, 6: a6}[fam]
+					if x.gap {
+						kind, ip = "gap", ""
+					}
+					r.insert(dev, fam, kind, x.start, x.end, ip)
+					if err := r.s.db.QueryRow("SELECT max(id) FROM span").Scan(&x.id); err != nil {
+						t.Fatal(err)
+					}
+					rows = append(rows, x)
+					at = x.end + math.Round(rnd.Float64()*2)
+				}
+			}
+		}
+		if rnd.IntN(2) == 0 {
+			r.at(asOf)
+			if err := r.s.Maintain(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var inside, across []row
+		for _, x := range rows {
+			switch {
+			case x.dev[0] != 'a' || q.DeviceID != "" && x.dev != q.DeviceID || q.Family != 0 && x.fam != q.Family,
+				x.end < from || x.gap && x.end == from:
+			case x.start >= from:
+				inside = append(inside, x)
+			default:
+				across = append(across, x)
+			}
+		}
+		slices.SortFunc(inside, func(a, b row) int { return cmp.Or(cmp.Compare(b.start, a.start), cmp.Compare(b.id, a.id)) })
+		slices.SortFunc(across, func(a, b row) int { return cmp.Compare(b.id, a.id) })
+		var want, got []string
+		for i, x := range append(inside, across...) {
+			want = append(want, fmt.Sprint(x.id, i >= len(inside)))
+		}
+		r.at(asOf)
+		for total := -1; ; {
+			p := r.history(q)
+			if total >= 0 && p.Total != total || p.Total != len(want) {
+				t.Fatalf("seed %d: %d in total, want %d", seed, p.Total, len(want))
+			}
+			total = p.Total
+			for _, rec := range p.Records {
+				got = append(got, fmt.Sprint(rec.ID, rec.StartedBefore))
+			}
+			if q.Cursor = p.Next; p.Next == "" {
+				break
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("seed %d, %+v\n got  %v\n want %v", seed, q, got, want)
 		}
 	}
 }

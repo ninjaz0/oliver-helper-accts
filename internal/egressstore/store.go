@@ -162,7 +162,29 @@ func (s *Store) init() error {
 	if _, err := s.db.Exec(fmt.Sprintf("PRAGMA user_version=%d", schemaVersion)); err != nil {
 		return fmt.Errorf("egressstore: set user_version: %w", err)
 	}
+	if err := s.settleClock(); err != nil {
+		return fmt.Errorf("egressstore: settle clock: %w", err)
+	}
 	return nil
+}
+
+// settleClock pulls times in the future back to now. The clock was put right
+// since they were written. Left alone, records would not follow each other and
+// rounds could not be settled until the clock has caught up with them.
+func (s *Store) settleClock() error {
+	return s.write(context.Background(), func(tx *sql.Tx) error {
+		now := s.Now().UnixMilli()
+		for _, q := range []string{
+			"UPDATE span SET start_at = min(start_at, ?1), end_at = min(end_at, ?1) WHERE start_at > ?1 OR end_at > ?1",
+			"UPDATE device SET ref_at = min(ref_at, ?1), round_deadline = min(round_deadline, ?1 + ?3) WHERE ref_at > ?1 OR round_deadline > ?1 + ?3",
+			"UPDATE head SET due_at = min(due_at, ?1 + ?2), miss_at = min(miss_at, ?1 + ?2 + ?3) WHERE due_at > ?1 + ?2 OR miss_at > ?1 + ?2 + ?3",
+		} {
+			if _, err := tx.Exec(q, now, interval, budget); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // Close stops the background work and closes the database. It is idempotent.
@@ -177,7 +199,8 @@ func (s *Store) Close() error {
 }
 
 // Now returns the store's clock. It never runs backwards within a process, so
-// a corrected system clock cannot put records out of order.
+// a corrected system clock cannot put records out of order. For a correction
+// between two processes see settleClock.
 func (s *Store) Now() time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -336,21 +336,34 @@ func (s *Store) end(tx *sql.Tx, d *device, known bool) error {
 
 // Sweep opens gaps for rounds that are overdue although no request arrived.
 func (s *Store) Sweep(ctx context.Context) error {
-	for {
-		n, err := s.sweepSome(ctx)
+	// Each device is looked at once, even if it cannot be settled now.
+	for after := int64(0); ; {
+		n, err := s.sweepSome(ctx, &after)
 		if err != nil || n < sweepBatch {
 			return err
 		}
 	}
 }
 
-func (s *Store) sweepSome(ctx context.Context) (int, error) {
+func (s *Store) sweepSome(ctx context.Context, after *int64) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, maintainTimeout)
 	defer cancel()
 	limit := s.Now().Add(-sweepGrace).UnixMilli()
-	ids, err := column[string](s.db, `SELECT DISTINCT d.device_id FROM head h JOIN device d ON d.id = h.device
-		WHERE h.miss_at IS NOT NULL AND h.miss_at <= ? LIMIT ?`, limit, sweepBatch)
-	if err != nil || len(ids) == 0 {
+	rows, err := s.db.QueryContext(ctx, `SELECT d.id, d.device_id FROM device d WHERE d.id > ?1 AND d.id IN (SELECT device FROM head
+		WHERE miss_at IS NOT NULL AND miss_at <= ?2) ORDER BY d.id LIMIT ?3`, *after, limit, sweepBatch)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(after, &id); err != nil {
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil || len(ids) == 0 {
 		return 0, err
 	}
 	// Ask before the write transaction: the licensing database may be busy.
