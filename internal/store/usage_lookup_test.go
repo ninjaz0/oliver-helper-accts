@@ -165,6 +165,10 @@ func TestLookupUsageDisplayNamesSurvivesDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	retired, err := f.st.GetAccount(f.acc[1])
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := f.st.DeleteAccount(f.acc[1], "platform"); err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +203,7 @@ func TestLookupUsageDisplayNamesSurvivesDeletion(t *testing.T) {
 	if a := names.Accounts[f.acc[0]]; a != (UsageAccountDisplay{ID: f.acc[0], Label: acc0.Label, TenantName: acc0.Email, PlanType: "plus"}) {
 		t.Fatalf("live account: %+v", a)
 	}
-	if a := names.Accounts[f.acc[1]]; a != (UsageAccountDisplay{ID: f.acc[1], Deleted: true}) {
+	if a := names.Accounts[f.acc[1]]; a != (UsageAccountDisplay{ID: f.acc[1], Deleted: true, Label: "已删除 · " + retired.Email, TenantName: "已移除的账号", PlanType: retired.PlanType}) {
 		t.Fatalf("deleted account: %+v", a)
 	}
 	if a := names.Accounts[noEmail]; a.TenantName != TenantAccountName("") || a.Label != "admin-note" || a.PlanType != "team" || a.Deleted {

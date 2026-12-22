@@ -75,6 +75,8 @@ func cleanSwapText(s string, limit int) string {
 	return s
 }
 
+var ErrCurrentChanged = fmt.Errorf("%w: 当前账号已变更，请重试", ErrConflict)
+
 // CreateSwapRequest inserts a swap request record.
 func (s *Store) CreateSwapRequest(in SwapRequest) (SwapRequest, error) {
 	now := s.now().Unix()
@@ -99,6 +101,17 @@ func (s *Store) CreateSwapRequest(in SwapRequest) (SwapRequest, error) {
 		return in, err
 	}
 	defer tx.Rollback()
+	if in.Status == SwapPending {
+		var stale bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM account_deletions WHERE account_id IN (?1,?2))
+		 OR EXISTS(SELECT 1 FROM tenants WHERE id=?3 AND access_mode='pool_managed' AND current_account_id<>?1)`,
+			in.OldAccountID, in.NewAccountID, in.TenantID).Scan(&stale); err != nil {
+			return in, err
+		}
+		if stale {
+			return in, ErrCurrentChanged
+		}
+	}
 	if _, err := tx.Exec(`INSERT INTO swap_requests(id, tenant_id, device_id, old_account_id, new_account_id, reason, trigger_source,
 		probe_level, probe_health_status, probe_health_code, probe_detail, status, resolution_note, reviewed_by, created_at, resolved_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -132,7 +145,7 @@ func (s *Store) CreateSwapRequest(in SwapRequest) (SwapRequest, error) {
 func validateManagedTargetTx(tx *sql.Tx, tenantID, target string, now int64) (label, email string, err error) {
 	var mode, owner, dispatch, health string
 	var rateReset int64
-	err = tx.QueryRow(`SELECT label, email, mode, refresh_owner, dispatch_mode, health_status, rate_limit_reset_at FROM accounts WHERE exclusive_id IS NULL AND id=?`, target).
+	err = tx.QueryRow(`SELECT label, email, mode, refresh_owner, dispatch_mode, health_status, rate_limit_reset_at FROM accounts WHERE deleted_at=0 AND exclusive_id IS NULL AND id=?`, target).
 		Scan(&label, &email, &mode, &owner, &dispatch, &health, &rateReset)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", fmt.Errorf("%w: 目标账号不存在", ErrNotFound)
@@ -204,7 +217,7 @@ func (s *Store) CommitAutoSwapTx(in SwapRequest, expectedOld, target string, dai
 		return in, "", fmt.Errorf("%w: 租户状态或使用模式不允许自动换号", ErrForbidden)
 	}
 	if t.CurrentAccountID != expectedOld {
-		return in, "", fmt.Errorf("%w: 当前账号已变更，请重试", ErrConflict)
+		return in, "", ErrCurrentChanged
 	}
 	var hasPending bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM swap_requests WHERE tenant_id=? AND status='pending')`, in.TenantID).Scan(&hasPending); err != nil {
@@ -240,7 +253,7 @@ func (s *Store) CommitAutoSwapTx(in SwapRequest, expectedOld, target string, dai
 		return in, "", err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
-		return in, "", fmt.Errorf("%w: 当前账号已变更，请重试", ErrConflict)
+		return in, "", ErrCurrentChanged
 	}
 	in.NewAccountID = target
 	if _, err := tx.Exec(`INSERT INTO swap_requests(id, tenant_id, device_id, old_account_id, new_account_id, reason, trigger_source,
@@ -298,12 +311,12 @@ func (s *Store) CommitApprovedSwapTx(requestID, target, note, reviewer string) (
 		return SwapRequest{}, "", fmt.Errorf("%w: 租户已不是托管号池模式", ErrConflict)
 	}
 	current := t.CurrentAccountID
+	if current != r.OldAccountID {
+		return SwapRequest{}, "", ErrCurrentChanged
+	}
 	target = strings.TrimSpace(target)
 	if target == "" {
 		exclude := []string{r.OldAccountID}
-		if current != "" && current != r.OldAccountID {
-			exclude = append(exclude, current)
-		}
 		target, err = pickManagedAccountQ(tx, r.TenantID, now, exclude...)
 		if err != nil {
 			return SwapRequest{}, "", err
@@ -427,7 +440,7 @@ func (s *Store) ResolveSwapRequest(id, status, newAccountID, note, reviewer stri
 func (s *Store) listSwapRequestsTx(tx *sql.Tx, tenantID string) ([]SwapRequestView, int, error) {
 	rows, err := tx.Query(`SELECT r.id, r.tenant_id, COALESCE(t.name,''), r.device_id, COALESCE(d.name,''),
 		r.old_account_id, COALESCE(ao.label,''), COALESCE(ao.email,''), r.new_account_id, COALESCE(an.label,''), COALESCE(an.email,''), r.reason, r.trigger_source, r.probe_level,
-		r.probe_health_status, r.probe_health_code, r.probe_detail, r.status, r.resolution_note, r.reviewed_by, r.created_at, r.resolved_at
+		r.probe_health_status, r.probe_health_code, r.probe_detail, r.status, r.resolution_note, r.reviewed_by, r.created_at, r.resolved_at, COALESCE(ao.deleted_at<>0,0),COALESCE(an.deleted_at<>0,0)
 		FROM swap_requests r
 		LEFT JOIN tenants t ON t.id=r.tenant_id
 		LEFT JOIN devices d ON d.id=r.device_id
@@ -445,9 +458,10 @@ func (s *Store) listSwapRequestsTx(tx *sql.Tx, tenantID string) ([]SwapRequestVi
 		var v SwapRequestView
 		var created, resolved int64
 		var oldEmail, newEmail string
+		var oldDeleted, newDeleted bool
 		if err := rows.Scan(&v.ID, &v.TenantID, &v.TenantName, &v.DeviceID, &v.DeviceName, &v.OldAccountID, &v.OldAccountLabel, &oldEmail,
 			&v.NewAccountID, &v.NewAccountLabel, &newEmail, &v.Reason, &v.TriggerSource, &v.ProbeLevel, &v.ProbeHealthStatus, &v.ProbeHealthCode,
-			&v.ProbeDetail, &v.Status, &v.ResolutionNote, &v.ReviewedBy, &created, &resolved); err != nil {
+			&v.ProbeDetail, &v.Status, &v.ResolutionNote, &v.ReviewedBy, &created, &resolved, &oldDeleted, &newDeleted); err != nil {
 			return nil, 0, err
 		}
 		v.CreatedAt, v.ResolvedAt = FormatTime(created), FormatTime(resolved)
@@ -467,6 +481,12 @@ func (s *Store) listSwapRequestsTx(tx *sql.Tx, tenantID string) ([]SwapRequestVi
 			}
 		} else {
 			v.ProbeDetail = s.sanitizeText(v.ProbeDetail)
+		}
+		if oldDeleted {
+			v.OldAccountLabel = deletedAccountLabel(tenantID, oldEmail)
+		}
+		if newDeleted {
+			v.NewAccountLabel = deletedAccountLabel(tenantID, newEmail)
 		}
 		out = append(out, v)
 	}

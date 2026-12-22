@@ -48,6 +48,12 @@ var (
 )
 
 func accountWriteError(err error) error {
+	if err != nil && strings.Contains(err.Error(), "account_deleted") {
+		return errDeletedReference
+	}
+	if err != nil && strings.Contains(err.Error(), "login_revoked") {
+		return errRevokedLogin
+	}
 	if err != nil && strings.Contains(err.Error(), "exclusive_identity_conflict") {
 		return errExclusiveIdentity
 	}
@@ -69,6 +75,9 @@ func checkReauthIdentity(oldAccount, oldUser, newAccount, newUser string) error 
 // consumed by a forced import. UpsertAccount rechecks at the write boundary.
 func (s *Store) CheckAccountImport(in AccountUpsertInput) error {
 	fp := s.rtFingerprint(in.Bundle)
+	if err := s.checkRevocation(fp); err != nil {
+		return err
+	}
 	var exclusive bool
 	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM exclusive_accounts WHERE email=trim(?)
 		OR (rt_fingerprint<>'' AND rt_fingerprint=?)
@@ -82,9 +91,9 @@ func (s *Store) CheckAccountImport(in AccountUpsertInput) error {
 	if in.ReauthAccountID != "" {
 		var account, user, owner, oldFP string
 		err := s.db.QueryRow(`SELECT chatgpt_account_id, chatgpt_user_id, refresh_owner, rt_fingerprint
-			FROM accounts WHERE exclusive_id IS NULL AND id=?`, in.ReauthAccountID).Scan(&account, &user, &owner, &oldFP)
+			FROM accounts WHERE deleted_at=0 AND exclusive_id IS NULL AND id=?`, in.ReauthAccountID).Scan(&account, &user, &owner, &oldFP)
 		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNotFound
+			return deletedOrMissing(s.db, in.ReauthAccountID)
 		}
 		if err != nil {
 			return err
@@ -105,7 +114,7 @@ func (s *Store) CheckAccountImport(in AccountUpsertInput) error {
 		}
 	}
 	var exists bool
-	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM accounts WHERE id<>? AND
+	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM accounts WHERE deleted_at=0 AND id<>? AND
 		((rt_fingerprint<>'' AND rt_fingerprint=?) OR
 		 (chatgpt_account_id<>'' AND chatgpt_user_id<>'' AND chatgpt_account_id=? AND chatgpt_user_id=?)))`,
 		in.ReauthAccountID, fp, in.ChatGPTAccountID, in.ChatGPTUserID).Scan(&exists)
@@ -170,11 +179,11 @@ func (s *Store) UpsertAccount(in AccountUpsertInput) (accountID string, prevRT s
 		var curLabel, curProxy, curDispatch, oldAccount, oldUser, oldOwner, oldFP string
 		var curMax int
 		err = tx.QueryRow(
-			`SELECT enc_tokens, generation, label, proxy_url, dispatch_mode, max_shared, chatgpt_account_id, chatgpt_user_id, refresh_owner, rt_fingerprint FROM accounts WHERE exclusive_id IS NULL AND id = ?`,
+			`SELECT enc_tokens, generation, label, proxy_url, dispatch_mode, max_shared, chatgpt_account_id, chatgpt_user_id, refresh_owner, rt_fingerprint FROM accounts WHERE deleted_at=0 AND exclusive_id IS NULL AND id = ?`,
 			accountID,
 		).Scan(&existingEnc, &gen, &curLabel, &curProxy, &curDispatch, &curMax, &oldAccount, &oldUser, &oldOwner, &oldFP)
 		if errors.Is(err, sql.ErrNoRows) {
-			return "", "", nil, ErrNotFound
+			return "", "", nil, deletedOrMissing(tx, accountID)
 		}
 		if err != nil {
 			return "", "", nil, err
@@ -335,7 +344,7 @@ func getAccount(q interface{ QueryRow(string, ...any) *sql.Row }, id string) (Ac
 		        mode, refresh_owner, generation, proxy_url, has_refresh_token, max_shared,
 		        at_expires_at, last_refresh_at, last_error, quota_json, quota_updated_at,
 		        enc_tokens, created_at, updated_at
-		 FROM accounts WHERE exclusive_id IS NULL AND id = ?`, id,
+		 FROM accounts WHERE deleted_at=0 AND exclusive_id IS NULL AND id = ?`, id,
 	).Scan(
 		&a.ID, &a.Label, &a.Email, &a.ChatGPTAccountID, &a.ChatGPTUserID, &a.OrgID, &a.PlanType, &a.DispatchMode,
 		&a.Mode, &a.RefreshOwner, &a.Generation, &a.ProxyURL, &hasRT, &a.MaxShared,
@@ -343,7 +352,7 @@ func getAccount(q interface{ QueryRow(string, ...any) *sql.Row }, id string) (Ac
 		&a.EncTokens, &a.CreatedAt, &a.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
-		return a, ErrNotFound
+		return a, deletedOrMissing(q, id)
 	}
 	a.HasRefreshToken = hasRT != 0
 	return a, err
@@ -403,8 +412,8 @@ func (s *Store) updateAccountMetaTx(tx *sql.Tx, id, label, proxyURL, dispatchMod
 	// when the administrator submits an unchanged proxy field.
 	var curProxy, curDispatch, curMode string
 	var curMax int
-	if err := tx.QueryRow(`SELECT proxy_url, dispatch_mode, mode, max_shared FROM accounts WHERE exclusive_id IS NULL AND id=?`, id).Scan(&curProxy, &curDispatch, &curMode, &curMax); errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
+	if err := tx.QueryRow(`SELECT proxy_url, dispatch_mode, mode, max_shared FROM accounts WHERE deleted_at=0 AND exclusive_id IS NULL AND id=?`, id).Scan(&curProxy, &curDispatch, &curMode, &curMax); errors.Is(err, sql.ErrNoRows) {
+		return nil, deletedOrMissing(tx, id)
 	} else if err != nil {
 		return nil, err
 	}
@@ -450,7 +459,7 @@ func (s *Store) updateAccountMetaTx(tx *sql.Tx, id, label, proxyURL, dispatchMod
 		return nil, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return nil, ErrNotFound
+		return nil, deletedOrMissing(tx, id)
 	}
 	if poolIDs != nil {
 		if _, err := tx.Exec(`DELETE FROM pool_accounts WHERE account_id = ?`, id); err != nil {
@@ -474,35 +483,14 @@ func (s *Store) updateAccountMetaTx(tx *sql.Tx, id, label, proxyURL, dispatchMod
 	return reconcilePoolGrantsTx(tx, "", id, now)
 }
 
-// DeleteAccount deletes an account if it has no active/returning grants.
+// DeleteAccount preserves the legacy idle-only contract. Active removal
+// requires the explicit, versioned preview and confirmation endpoints.
 func (s *Store) DeleteAccount(id, actor string) error {
-	now := s.now().Unix()
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	var label string
-	if err := tx.QueryRow(`SELECT label FROM accounts WHERE exclusive_id IS NULL AND id=?`, id).Scan(&label); errors.Is(err, sql.ErrNoRows) {
+	if IsExclusiveID(id) {
 		return ErrNotFound
-	} else if err != nil {
-		return err
 	}
-	var active int
-	if err := tx.QueryRow(`SELECT count(*) FROM grants WHERE account_id=? AND status IN ('active','standby','returning')`, id).Scan(&active); err != nil {
-		return err
-	}
-	if active > 0 {
-		return fmt.Errorf("%w: 账号存在活跃、待命授权或归还中租约，请先收回", ErrConflict)
-	}
-	if _, err := tx.Exec(`DELETE FROM accounts WHERE exclusive_id IS NULL AND id=?`, id); err != nil {
-		return err
-	}
-	if err := s.recordAuditTx(tx, "", actor, "删除账号", "account", id, label, now); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err := s.runAccountDeletion(id, actor, DeletionInput{}, legacyPoolDeletion)
+	return err
 }
 
 // CommitServerRefresh atomically saves a server-side token refresh using CAS on generation and refresh_owner='server'.
@@ -526,7 +514,7 @@ func (s *Store) CommitServerRefresh(accountID string, expectedGen int64, bundle 
 		     chatgpt_account_id=CASE WHEN ?<>'' THEN ? ELSE chatgpt_account_id END,
 		     plan_type=CASE WHEN ?<>'' THEN ? ELSE plan_type END,
 		     updated_at=?
-		 WHERE exclusive_id IS NULL AND id=? AND generation=? AND refresh_owner=? AND mode IN ('idle','shared')`,
+		 WHERE deleted_at=0 AND exclusive_id IS NULL AND id=? AND generation=? AND refresh_owner=? AND mode IN ('idle','shared')`,
 		sealed, s.rtFingerprint(bundle), nextGen, boolToInt(bundle.HasRefreshToken()), atExpiresAt, now,
 		email, email, chatgptAccID, chatgptAccID, planType, planType,
 		now, accountID, expectedGen, RefreshOwnerServer,
@@ -558,7 +546,7 @@ func (s *Store) MarkAccountNeedsRelogin(accountID string, expectedGen int64, rea
 	var gen int64
 	var label string
 	err = tx.QueryRow(`UPDATE accounts SET mode=?, last_error=?, updated_at=?
-		WHERE exclusive_id IS NULL AND id=? AND refresh_owner='server' AND (?<=0 OR generation=?)
+		WHERE deleted_at=0 AND exclusive_id IS NULL AND id=? AND refresh_owner='server' AND (?<=0 OR generation=?)
 		RETURNING generation, label`, ModeNeedsRelogin, reason, now, accountID, expectedGen, expectedGen).Scan(&gen, &label)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrGenerationConflict
@@ -577,7 +565,7 @@ func (s *Store) MarkAccountNeedsRelogin(accountID string, expectedGen int64, rea
 
 // RecordAccountTransientError records a non-terminal refresh error for this generation only.
 func (s *Store) RecordAccountTransientError(accountID string, expectedGen int64, reason string) error {
-	res, err := s.db.Exec(`UPDATE accounts SET last_error=?, updated_at=? WHERE exclusive_id IS NULL AND id=? AND refresh_owner='server'
+	res, err := s.db.Exec(`UPDATE accounts SET last_error=?, updated_at=? WHERE deleted_at=0 AND exclusive_id IS NULL AND id=? AND refresh_owner='server'
 		AND (?<=0 OR generation=?)`, s.sanitizeText(reason), s.now().Unix(), accountID, expectedGen, expectedGen)
 	return requireOne(res, err)
 }
@@ -611,8 +599,8 @@ func (s *Store) MarkAccountLeaseLost(accountID, reason, actor string) (string, e
 
 	var mode, label string
 	var gen int64
-	if err := tx.QueryRow(`SELECT mode, label, generation FROM accounts WHERE exclusive_id IS NULL AND id=?`, accountID).Scan(&mode, &label, &gen); errors.Is(err, sql.ErrNoRows) {
-		return "", ErrNotFound
+	if err := tx.QueryRow(`SELECT mode, label, generation FROM accounts WHERE deleted_at=0 AND exclusive_id IS NULL AND id=?`, accountID).Scan(&mode, &label, &gen); errors.Is(err, sql.ErrNoRows) {
+		return "", deletedOrMissing(tx, accountID)
 	} else if err != nil {
 		return "", err
 	}
@@ -654,9 +642,9 @@ func (s *Store) SaveAccountQuota(accountID string, q QuotaSnapshot) error {
 	if err != nil {
 		return err
 	}
-	res, err := s.db.Exec(`UPDATE accounts SET quota_json=?, quota_updated_at=?, updated_at=? WHERE exclusive_id IS NULL AND id=?`,
+	res, err := s.db.Exec(`UPDATE accounts SET quota_json=?, quota_updated_at=?, updated_at=? WHERE deleted_at=0 AND exclusive_id IS NULL AND id=?`,
 		string(raw), now, now, accountID)
-	return requireOne(res, err)
+	return quotaWriteError(s.db, accountID, requireOne(res, err))
 }
 
 // ListRefreshCandidates returns server-owned idle/shared accounts that have a real RT
@@ -669,7 +657,7 @@ func (s *Store) ListRefreshCandidates(refreshLeadSeconds int64) ([]Account, erro
 		        at_expires_at, last_refresh_at, last_error, quota_json, quota_updated_at,
 		        enc_tokens, created_at, updated_at
 		 FROM accounts
-		 WHERE exclusive_id IS NULL AND refresh_owner = ? AND mode IN ('idle','shared') AND has_refresh_token = 1
+		 WHERE deleted_at=0 AND exclusive_id IS NULL AND refresh_owner = ? AND mode IN ('idle','shared') AND has_refresh_token = 1
 		   AND ((at_expires_at = 0 AND last_refresh_at <= ?)
 		        OR (at_expires_at > 0 AND at_expires_at - ? <= MAX(?, (at_expires_at - last_refresh_at) / 3)))`,
 		RefreshOwnerServer, now-600, now, refreshLeadSeconds,
@@ -690,7 +678,7 @@ func (s *Store) ListQuotaCandidates(staleSeconds int64) ([]Account, error) {
 		        at_expires_at, last_refresh_at, last_error, quota_json, quota_updated_at,
 		        enc_tokens, created_at, updated_at
 		 FROM accounts
-		 WHERE exclusive_id IS NULL AND mode IN ('idle','shared','leased') AND (quota_updated_at = 0 OR quota_updated_at <= ?)`,
+		 WHERE deleted_at=0 AND exclusive_id IS NULL AND mode IN ('idle','shared','leased') AND (quota_updated_at = 0 OR quota_updated_at <= ?)`,
 		cutoff,
 	)
 	if err != nil {

@@ -79,7 +79,7 @@ func (s *Store) CreateExclusive(in ExclusiveInput, actor string) (string, error)
 		return "", err
 	}
 	var exists bool
-	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM accounts WHERE trim(email)=? COLLATE NOCASE)`, in.Email).Scan(&exists); err != nil {
+	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM accounts WHERE deleted_at=0 AND trim(email)=? COLLATE NOCASE)`, in.Email).Scan(&exists); err != nil {
 		return "", err
 	}
 	if exists {
@@ -104,7 +104,7 @@ func exclusiveWriteErr(err error) error {
 	if err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed: exclusive_accounts.") {
 		return errExclusiveIdentity
 	}
-	return err
+	return accountWriteError(err)
 }
 
 // ExclusiveCard contains display-only metadata. No login material or provider
@@ -249,7 +249,11 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 }
 
 func (s *Store) Exclusive(id string) (ExclusiveCard, error) {
-	return scanExclusive(s.db.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=?`, id), s.Now().Unix())
+	a, err := scanExclusive(s.db.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=?`, id), s.Now().Unix())
+	if errors.Is(err, ErrNotFound) {
+		err = deletedOrMissing(s.db, id)
+	}
+	return a, err
 }
 
 // The owner's query must use the tenant index. Administrators see history.
@@ -292,6 +296,9 @@ func (s *Store) ExclusiveTokens(a ExclusiveCard) (vault.TokenBundle, error) {
 	err := s.db.QueryRow(`SELECT enc_tokens FROM exclusive_accounts
         WHERE id=? AND generation=? AND ends_at>? AND needs_relogin=0 AND enc_tokens IS NOT NULL`, a.ID, a.Generation, s.Now().Unix()).Scan(&enc)
 	if errors.Is(err, sql.ErrNoRows) {
+		if cause := deletedOrMissing(s.db, a.ID); cause != ErrNotFound {
+			return vault.TokenBundle{}, cause
+		}
 		return vault.TokenBundle{}, fmt.Errorf("%w: 登录已变更或失效，请刷新列表", ErrConflict)
 	}
 	if err != nil {
@@ -312,6 +319,9 @@ func (s *Store) SaveExclusiveLogin(id string, generation int64, in AccountUpsert
 	defer tx.Rollback()
 	now := s.Now().Unix()
 	a, err := scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=?`, id), now)
+	if errors.Is(err, ErrNotFound) {
+		return deletedOrMissing(tx, id)
+	}
 	if err != nil {
 		return err
 	}
@@ -329,8 +339,8 @@ func (s *Store) SaveExclusiveLogin(id string, generation int64, in AccountUpsert
 	}
 	fp := s.rtFingerprint(in.Bundle)
 	var conflict bool
-	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM accounts WHERE trim(email)=? COLLATE NOCASE OR rt_fingerprint=?
-        OR (chatgpt_account_id=? AND (chatgpt_user_id='' OR chatgpt_user_id=?)))`,
+	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM accounts WHERE deleted_at=0 AND (trim(email)=? COLLATE NOCASE OR rt_fingerprint=?
+        OR (chatgpt_account_id=? AND (chatgpt_user_id='' OR chatgpt_user_id=?))))`,
 		a.Email, fp, in.ChatGPTAccountID, in.ChatGPTUserID).Scan(&conflict)
 	if err != nil {
 		return err
@@ -409,7 +419,7 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
         WHERE id=? AND generation=? AND ends_at>? AND needs_relogin=0 AND enc_tokens IS NOT NULL`,
 		plan, relogin, problem, sample, now, sample, raw, sample, now, sample, a.ID, a.Generation, now))
 	if err != nil {
-		return false, err
+		return false, quotaWriteError(tx, a.ID, err)
 	}
 	if err = tx.QueryRow(`SELECT coalesce(tenant_id,'') FROM exclusive_accounts WHERE id=?`, a.ID).Scan(&a.TenantID); err != nil {
 		return false, err
@@ -434,6 +444,9 @@ func (s *Store) AssignExclusive(id, tenantID, sampleID, actor string) error {
 	defer tx.Rollback()
 	now := s.Now().Unix()
 	a, err := scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=?`, id), now)
+	if errors.Is(err, ErrNotFound) {
+		return deletedOrMissing(tx, id)
+	}
 	if err != nil {
 		return err
 	}
@@ -471,21 +484,11 @@ func (s *Store) AssignExclusive(id, tenantID, sampleID, actor string) error {
 }
 
 func (s *Store) DiscardExclusiveDraft(id, actor string) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
+	if !IsExclusiveID(id) {
+		return ErrConflict
 	}
-	defer tx.Rollback()
-	if err = requireOne(tx.Exec(`DELETE FROM exclusive_accounts WHERE id=? AND generation=0 AND tenant_id IS NULL`, id)); err != nil {
-		if errors.Is(err, ErrGenerationConflict) {
-			return fmt.Errorf("%w: 仅可删除从未授权的录入记录", ErrConflict)
-		}
-		return err
-	}
-	if err = s.recordAuditTx(tx, "", actor, "exclusive.discard", "exclusive", id, "未授权的独享资料已移除", s.Now().Unix()); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err := s.runAccountDeletion(id, actor, DeletionInput{}, legacyDraftDeletion)
+	return err
 }
 
 // ExclusiveDue lists only server-held authorizations that need maintenance.

@@ -358,10 +358,12 @@ func (s *Server) handleUsageBreakdown(w http.ResponseWriter, r *http.Request, a 
 			case ok && !acc.Deleted:
 				// Tenants never see the platform's internal account label.
 				out.Label, out.SubLabel = acc.TenantName, acc.PlanType
+			case ok && acc.Deleted && a.role == "platform" && acc.Label != "":
+				out.Label, out.SubLabel, out.Deleted = acc.Label, acc.PlanType, true
 			case a.role == "platform":
 				out.Label, out.Deleted = "已删除账号 ("+short+")", true
 			default:
-				out.Label, out.Deleted = "已删除账号", true
+				out.Label, out.Deleted = "已移除的账号", true
 			}
 		case usagestore.ByDevice:
 			if row.Key == usage.ConflictDeviceID {

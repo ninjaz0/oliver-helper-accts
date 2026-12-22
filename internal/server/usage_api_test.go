@@ -698,7 +698,7 @@ func TestUsageBreakdownDeletedEntitiesAndTenantLabels(t *testing.T) {
 		}
 		accRows := rowsOf(t, e.web(t, sess, http.MethodGet, "/api/usage/breakdown?by=account", http.StatusOK), "rows")
 		dr := rowByKey(accRows, gone)
-		wantLabel := "已删除账号"
+		wantLabel := "已移除的账号"
 		if sess == "admin-session" {
 			wantLabel = "已删除账号 (" + gone[:8] + ")"
 		}

@@ -39,6 +39,7 @@ type SummarySnapshot struct {
 	TotalTenants   int `json:"totalTenants"`
 
 	PendingSwapRequests int `json:"pendingSwapRequests"`
+	DeletionAttention   int `json:"deletionAttention,omitempty"`
 }
 
 type TenantSnapshot struct {
@@ -215,6 +216,12 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		return snap, err
 	}
 	defer tx.Rollback()
+	if role == "platform" {
+		err = tx.QueryRow(`SELECT count(*) FROM account_deletions WHERE revoke_status IN ('retry','failed')`).Scan(&snap.Summary.DeletionAttention)
+		if err != nil {
+			return snap, err
+		}
+	}
 	snap.ExclusiveAccounts, err = listExclusive(tx, role == "platform", tenantID, now)
 	if err != nil {
 		return snap, err
@@ -342,7 +349,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 			        (SELECT count(*) FROM grants g WHERE g.account_id=a.id AND g.status IN ('active','standby','returning')),
 			        (SELECT count(DISTINCT g.tenant_id) FROM grants g WHERE g.account_id=a.id AND g.status IN ('active','standby','returning')),
 			        a.at_expires_at, a.last_refresh_at, a.last_error, a.quota_json, a.quota_updated_at, a.created_at
-			 FROM accounts a WHERE a.exclusive_id IS NULL ORDER BY a.created_at DESC`,
+			 FROM accounts a WHERE a.deleted_at=0 AND a.exclusive_id IS NULL ORDER BY a.created_at DESC`,
 		)
 	} else {
 		aRows, err = tx.Query(
@@ -352,7 +359,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 			        (SELECT count(DISTINCT g.tenant_id) FROM grants g WHERE g.account_id=a.id AND g.status IN ('active','standby','returning')),
 			        a.at_expires_at, a.last_refresh_at, a.last_error, a.quota_json, a.quota_updated_at, a.created_at
 			 FROM accounts a
-			 WHERE a.exclusive_id IS NULL AND a.id IN (
+			 WHERE a.deleted_at=0 AND a.exclusive_id IS NULL AND a.id IN (
 			   SELECT pa.account_id FROM pool_accounts pa JOIN tenant_pools tp ON tp.pool_id = pa.pool_id
 			   WHERE tp.tenant_id = ? AND (tp.expires_at = 0 OR tp.expires_at > ?)
 			   UNION SELECT single_account_id FROM tenants WHERE id = ? AND access_mode = 'single' AND single_account_id <> '')
@@ -519,7 +526,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		 JOIN tenants t ON t.id = g.tenant_id
 		 JOIN accounts a ON a.id = g.account_id
 		 JOIN devices d ON d.id = g.device_id
-		 WHERE a.exclusive_id IS NULL AND (? = '' OR g.tenant_id = ?)
+		 WHERE a.deleted_at=0 AND a.exclusive_id IS NULL AND (? = '' OR g.tenant_id = ?)
 		   AND g.status IN ('active','standby','returning')
 		 ORDER BY CASE g.status WHEN 'active' THEN 0 WHEN 'returning' THEN 1 ELSE 2 END, CASE WHEN g.ends_at = 0 THEN 1 ELSE 0 END, g.ends_at ASC`, tenantID, tenantID,
 	)
@@ -551,7 +558,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	// Token events (platform only or visible accounts)
 	if tenantID == "" {
 		eRows, err := tx.Query(
-			`SELECT e.id, e.account_id, a.label, e.generation, e.source, e.kind, e.detail, e.at
+			`SELECT e.id, e.account_id, CASE WHEN a.deleted_at<>0 THEN '已删除 · '||COALESCE(NULLIF(a.email,''),a.label) ELSE a.label END, e.generation, e.source, e.kind, e.detail, e.at
 			 FROM token_events e JOIN accounts a ON a.id = e.account_id
 			 WHERE a.exclusive_id IS NULL
 			 ORDER BY e.at DESC, e.rowid DESC LIMIT 150`,

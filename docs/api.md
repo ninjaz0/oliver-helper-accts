@@ -345,10 +345,42 @@
   - 请求：`{}` -> 响应 `200`：`{"ok": true, "generation": 5, "atExpiresAt": "..."}`
 - **`POST /api/accounts/{id}/check-usage`**：立即探测 `/backend-api/wham/usage` 额度
   - 请求：`{}` -> 响应 `200`：`{"ok": true, "quota": {...}}`
-- **`POST /api/accounts/{id}/mark-lost`**：强制将失联租约账号标记为 `lease_lost`（并向设备下发清除队列）
+- **`POST /api/accounts/{id}/mark-lost`** 将失联租约账号标记为 `lease_lost`。已尝试下发的租约通知原设备补办归还。
   - 请求：`{"reason": "设备离线超时"}` -> 响应 `200`：`{"ok": true}`
-- **`DELETE /api/accounts/{id}`**：删除空闲/异常账号（存在活跃授权时返回 `409`）
+- **`DELETE /api/accounts/{id}`** 保留旧版号池入口。使用中、待命或归还中返回 `409`。允许删除时会保留历史并默认请求撤销登录。
   - 响应 `200`：`{"ok": true}`
+
+### 删除托管账号
+
+以下接口只允许平台管理员会话。未登录返回 `401`，普通用户返回 `403`。号池账号和独享卡使用相同的内部 ID 路径。成功响应设置 `Cache-Control: no-store`。
+
+| 接口 | 行为 |
+| --- | --- |
+| `GET /api/accounts/{id}/deletion` | 预览，在本地事务中演练后回滚。未知 ID 返回 `404`。已删除的 ID 返回原删除记录。 |
+| `POST /api/accounts/{id}/deletion` | 确认并返回删除记录。重复请求不会再次通知、撤销或更改原决定。 |
+| `GET /api/account-deletions?limit=25&offset=0&attention=0` | 返回 `records`、当前筛选的总数 `total`、全部需处理数 `attention`。按删除时间倒序，同秒按 ID 排序。每页 1 至 100 条，偏移量非负。`attention=1` 只看重试中和失败的记录。 |
+
+预览含 `id`、`kind`（`share`、`lease`、`exclusive`）、`label`、`email`、`planType`、`mode`、`revokeAvailable`、`impactVersion` 和下列列表。按需返回 `accessExpiresAt`、`ownerId`、`serviceEndsAt`、`passwordViewedAt`。时间使用 RFC 3339。
+
+- `users[]` 列出受影响的用户和绑定，含 `tenantId`、`name`、`accessMode`、`bound` 和 `devices[]`。每台设备可能有多条历史租约，使用 `grantId` 区分。设备记录的 `status` 是删除时的授权状态。
+- `pools[]` 含 `id`、`name` 和 `noAvailable`。该提示是删除当时的库存估算，不保证任何用户可用。
+- `pendingRequests[]` 是将结束的换号申请 ID。`budgets[]` 是将停用并保留的单号规则，含 `id`、`state`、`version`。
+
+确认使用 `application/json`，传回预览中的 64 位十六进制 `impactVersion`。可选的 `reason` 最多 200 个字符，只给管理员查看。`revokeUpstream` 默认 `true`。未知字段、无效摘要和超长原因返回 `400`。请求中不传账号凭据或替代账号。
+
+```json
+{
+  "impactVersion": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "reason": "结束托管",
+  "revokeUpstream": true
+}
+```
+
+确认时影响范围或管理员登录授权已变化，返回 `409`。重新获取预览并请管理员再次确认。普通续签和最近在线时间变化不要求再次确认。响应丢失时可用同一请求重试。
+
+记录额外包含 `deletedAt`、`actor`、可选的 `reason` 和 `revokeStatus`。`skipped` 表示取消勾选，`unavailable` 表示没有可撤销登录，`pending` 等待执行，`retry` 退避重试，`accepted` 上游请求获 2xx 响应，`failed` 处理失败。管理员的 `/api/state` 在存在重试或失败时给出 `summary.deletionAttention`。
+
+历史列表另外更新设备的 `lastSeenAt`、`returnedAt` 和 `cleanup`。`not_sent` 表示无下发记录，`unconfirmed` 没有清理证据，`awaiting_return` 等待补办，`returned` 已收到回执，`revoked` 设备被吊销。上游响应和设备回执都不能证明所有应用已经退出。
 
 ---
 
@@ -448,6 +480,9 @@
 所有 Agent 端点仅部署在独立的 TLS 1.3 mTLS 监听端口（`ClientAuth: RequireAnyClientCert`），应用层按客户端证书 SHA-256 指纹核对设备身份与永久吊销表。
 
 ### HTTP 端点
+
+**已关闭租约的补办归还**。以下普通归还流程只适用于开放的租约。若原租约已因删除、失联、强制收回或重新登录而关闭，且有下发尝试、确认或已暂存的归还，则允许原设备继续完成清理。`GET /agent/v1/lease/return/receipt?grantId=...` 在等待时返回 `returning`，收到 `wiped=true` 和正代际后返回 `returned`。可附 `generation` 查询指定代际的回执。阶段一可只传原授权 ID、账号 ID 和代际。服务端忽略旧客户端附带的凭据，不恢复账号或刷新权。原关闭时间与原因保留，补办时间单独记录。设备身份和租户归属仍须匹配。
+
 - **`POST /agent/v1/register`**：使用一次性注册码绑定设备 Ed25519 证书指纹（已被吊销的证书指纹永久禁止重新注册）。
 - **`GET /agent/v1/state`**：核对设备状态与当前活跃授权。成功查询会更新门户设备在线时间，不延长独占授权（401 表示确认吊销/未注册，403 表示证书无效或过期）。可选请求头 `X-ACCTS-Local-State` 仅允许 `installed`、`clean`、`switching`、`cleanup`、`conflict`、`unconfirmed`。门户设备的 `localState` 另可为 `stopped_cleanup`，表示派发停用且本机仍待清理。上报不改变授权，过期后不用于推断本机已清理。
 - **`POST /agent/v1/lease/return/upload`**（两阶段归还 · 阶段 1）：

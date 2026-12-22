@@ -97,7 +97,7 @@ func (s *Server) exclusiveSession(r *http.Request) string {
 	return s.sessionHash(cookie.Value)
 }
 
-func exclusiveActor(a authCtx) string {
+func platformActor(a authCtx) string {
 	if a.selfTenantID != "" {
 		return "platform:" + a.selfTenantID
 	}
@@ -116,7 +116,7 @@ func (s *Server) registerExclusiveRoutes(mux *http.ServeMux) {
 
 // Reject trailing entries and unknown fields, without reflecting any input.
 // invalid names what the caller must correct for this endpoint.
-func decodeExclusive(w http.ResponseWriter, r *http.Request, dst any, invalid string) bool {
+func decodeStrictJSON(w http.ResponseWriter, r *http.Request, dst any, invalid string) bool {
 	mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if mt != "application/json" {
 		writeErr(w, http.StatusUnsupportedMediaType, "需要 application/json 请求体")
@@ -147,10 +147,10 @@ func (s *Server) handleExclusiveAdd(w http.ResponseWriter, r *http.Request, a au
 		return
 	}
 	var body store.ExclusiveInput
-	if !decodeExclusive(w, r, &body, "请检查录入字段和有效天数，每次只能提交一条记录") {
+	if !decodeStrictJSON(w, r, &body, "请检查录入字段和有效天数，每次只能提交一条记录") {
 		return
 	}
-	id, err := s.store.CreateExclusive(body, exclusiveActor(a))
+	id, err := s.store.CreateExclusive(body, platformActor(a))
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -188,7 +188,7 @@ func (s *Server) handleExclusiveAuthorize(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusConflict, "账号已授权或已到期，请刷新列表")
 		return
 	}
-	target := &exclusiveTarget{id: card.ID, generation: card.Generation, actor: exclusiveActor(a), session: s.exclusiveSession(r)}
+	target := &exclusiveTarget{id: card.ID, generation: card.Generation, actor: platformActor(a), session: s.exclusiveSession(r)}
 	f, err := s.startDeviceFlow(r.Context(), "", "", "", 0, "", target)
 	if err != nil {
 		if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrForbidden) {
@@ -243,14 +243,14 @@ func (s *Server) handleExclusiveAssign(w http.ResponseWriter, r *http.Request, a
 		TenantID string `json:"tenantId"`
 		SampleID string `json:"sampleId"`
 	}
-	if !decodeExclusive(w, r, &body, "请选择用户并核验对应额度") {
+	if !decodeStrictJSON(w, r, &body, "请选择用户并核验对应额度") {
 		return
 	}
 	if body.TenantID == "" || body.SampleID == "" {
 		writeErr(w, http.StatusBadRequest, "请选择用户并核验对应额度")
 		return
 	}
-	if err := s.store.AssignExclusive(r.PathValue("id"), body.TenantID, body.SampleID, exclusiveActor(a)); err != nil {
+	if err := s.store.AssignExclusive(r.PathValue("id"), body.TenantID, body.SampleID, platformActor(a)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -259,7 +259,7 @@ func (s *Server) handleExclusiveAssign(w http.ResponseWriter, r *http.Request, a
 
 func (s *Server) handleExclusiveDiscard(w http.ResponseWriter, r *http.Request, a authCtx) {
 	id := r.PathValue("id")
-	if err := s.store.DiscardExclusiveDraft(id, exclusiveActor(a)); err != nil {
+	if err := s.store.DiscardExclusiveDraft(id, platformActor(a)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -287,7 +287,7 @@ func (s *Server) handleExclusiveCurrent(w http.ResponseWriter, r *http.Request, 
 		DeviceID string `json:"deviceId"`
 		TenantID string `json:"tenantId"`
 	}
-	if !decodeExclusive(w, r, &body, "请选择独享账号") {
+	if !decodeStrictJSON(w, r, &body, "请选择独享账号") {
 		return
 	}
 	tenant, err := exclusiveOwner(a, body.TenantID)
@@ -305,7 +305,7 @@ func (s *Server) handleExclusiveCurrent(w http.ResponseWriter, r *http.Request, 
 		writeErr(w, http.StatusBadRequest, "请选择要切换的电脑")
 		return
 	}
-	if err = s.store.SetExclusiveCurrent(tenant, device, id, exclusiveActor(a)); err != nil {
+	if err = s.store.SetExclusiveCurrent(tenant, device, id, platformActor(a)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -317,7 +317,7 @@ func (s *Server) handleExclusiveAutoSwitch(w http.ResponseWriter, r *http.Reques
 		Enabled  *bool  `json:"enabled"`
 		TenantID string `json:"tenantId"`
 	}
-	if !decodeExclusive(w, r, &body, "请选择是否自动切换账号") {
+	if !decodeStrictJSON(w, r, &body, "请选择是否自动切换账号") {
 		return
 	}
 	tenant, err := exclusiveOwner(a, body.TenantID)
@@ -329,7 +329,7 @@ func (s *Server) handleExclusiveAutoSwitch(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, "请指定是否开启自动换号")
 		return
 	}
-	if err = s.store.SetExclusiveAutoSwitch(tenant, *body.Enabled, exclusiveActor(a)); err != nil {
+	if err = s.store.SetExclusiveAutoSwitch(tenant, *body.Enabled, platformActor(a)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -356,7 +356,7 @@ func (s *Server) handleAgentExclusive(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			ID string `json:"id"`
 		}
-		if !decodeExclusive(w, r, &body, "请选择独享账号") {
+		if !decodeStrictJSON(w, r, &body, "请选择独享账号") {
 			return
 		}
 		id := strings.TrimSpace(body.ID)
@@ -369,7 +369,7 @@ func (s *Server) handleAgentExclusive(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Enabled *bool `json:"enabled"`
 		}
-		if !decodeExclusive(w, r, &body, "请选择是否自动切换账号") {
+		if !decodeStrictJSON(w, r, &body, "请选择是否自动切换账号") {
 			return
 		}
 		if body.Enabled == nil {
@@ -389,7 +389,7 @@ func (s *Server) handleAgentExclusive(w http.ResponseWriter, r *http.Request) {
 // The store checks ownership again in the transaction that reads the card.
 func (s *Server) agentExclusiveCard(w http.ResponseWriter, r *http.Request, dst any, id *string) (store.Device, bool) {
 	d, _, ok := s.requireDeviceWithStatus(w, r, http.StatusForbidden)
-	if !ok || !decodeExclusive(w, r, dst, "请选择独享账号") {
+	if !ok || !decodeStrictJSON(w, r, dst, "请选择独享账号") {
 		return d, false
 	}
 	if *id = strings.TrimSpace(*id); *id == "" {

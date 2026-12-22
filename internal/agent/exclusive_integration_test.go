@@ -25,6 +25,7 @@ import (
 )
 
 type exclusiveGateway struct {
+	server         *httptest.Server
 	db             *store.Store
 	sched          *scheduler.Coordinator
 	core           *agent.Core
@@ -192,7 +193,9 @@ func newExclusiveGateway(t *testing.T, cards ...string) (*exclusiveGateway, []st
 		}
 		handler.ServeHTTP(w, r)
 	}))
+	g.server = ts
 	g.hub = h
+	t.Cleanup(srv.Wait)
 	t.Cleanup(ts.Close)
 	t.Cleanup(srv.Shutdown)
 	g.tenant, err = db.CreateTenant(store.TenantInput{Name: "demo", Username: "demo", Password: "password-managed-1", MaxDevices: 2, UserKind: "exclusive"}, "platform")
@@ -469,5 +472,32 @@ func TestExclusiveSecretStaysInMemory(t *testing.T) {
 	})
 	if err != nil || strings.Contains(files, "fake-password") || strings.Contains(files, "JBSWY3DPEHPK3PXP") {
 		t.Fatal("private field kept on this computer", err)
+	}
+}
+
+func TestExclusiveDeletionRestoresPersonalLogin(t *testing.T) {
+	g, ids := newExclusiveGateway(t, "closing", "idle")
+	id := ids[0]
+	g.signIn(t, id)
+	g.wait(t, id, "closing")
+	g.waitAck(t, id)
+	p, err := g.db.PreviewAccountDeletion(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := cleanupAdmin(t, g.server)
+	post("/api/accounts/"+id+"/deletion", `{"impactVersion":"`+p.ImpactVersion+`","revokeUpstream":false}`)
+	g.wait(t, "", "personal")
+	raw, err := os.ReadFile(g.path)
+	if err != nil || string(raw) != g.personal {
+		t.Fatal("personal backup was changed", err)
+	}
+	s := g.core.Snapshot()
+	d, err := g.db.DispatchState(s.Config.DeviceID)
+	if err != nil || d.Enabled {
+		t.Fatal("previously active card is still enabled", err)
+	}
+	if _, err := g.db.Exclusive(ids[1]); err != nil {
+		t.Fatal("unrelated card deleted", err)
 	}
 }

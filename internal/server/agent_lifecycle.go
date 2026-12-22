@@ -246,9 +246,9 @@ func (s *Server) confirmReturn(dev store.Device, msg hub.AgentMessage) *hub.Serv
 		}
 		_, reply.Error = storeErrorResponse(err)
 	} else if msg.Reason == "stop" {
-		s.hub.Stop(dev.ID)
+		s.syncStop(dev.ID)
 	} else {
-		s.afterLeaseReturn(dev.ID, msg.AccountID)
+		s.afterLeaseReturn(dev.ID, msg.GrantID, msg.AccountID)
 	}
 	return reply
 }

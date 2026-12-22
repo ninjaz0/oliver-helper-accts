@@ -1883,3 +1883,54 @@ tr[data-usage-drill] {
   .budget-amount, .budget-times { grid-column: 1 / -1; }
   .budget-times { display: flex; flex-wrap: wrap; gap: 0 10px; }
 }
+
+/* Account removal and retained administrator records */
+.deletion-alert, .deletion-warning {
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+}
+.deletion-alert { margin: 16px 28px 0; flex-wrap: wrap; }
+.deletion-alert span { flex: 1 1 280px; }
+.deletion-preview, .deletion-history { font-size: var(--text-sm); overflow-wrap: anywhere; }
+.deletion-impact { display: grid; gap: 10px; }
+.deletion-impact h3 { font-size: var(--text-sm); }
+.deletion-user { padding: 10px 12px; border-radius: var(--radius-sm); background: var(--surface-subtle); }
+.deletion-user strong { font-weight: 600; margin-right: 8px; }
+.deletion-user ul { margin: 4px 0 0; padding: 0; list-style: none; }
+.deletion-user li { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
+.deletion-consent { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; font-weight: 500; }
+.deletion-consent input { flex: none; width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--brand); }
+.deletion-history details { border-top: 1px solid var(--hairline); }
+.deletion-history summary {
+  display: grid;
+  grid-template-columns: 12px minmax(0, 1.5fr) minmax(0, 1fr) minmax(135px, .7fr);
+  align-items: center;
+  gap: 12px;
+  padding: 14px 20px;
+  cursor: pointer;
+}
+.deletion-history summary::-webkit-details-marker { display: none; }
+.deletion-history summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border: solid var(--ink-muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+}
+.deletion-history details[open] > summary::before { transform: rotate(45deg); }
+.deletion-history summary:hover { background: var(--surface-subtle); }
+.deletion-history summary .badge { justify-self: end; }
+.deletion-history summary .cell-sub { display: block; }
+.deletion-detail { display: grid; gap: 12px; padding: 0 20px 18px 44px; }
+.deletion-pages { display: flex; justify-content: flex-end; gap: 12px; align-items: center; padding: 12px 20px; border-top: 1px solid var(--hairline); }
+@media (max-width: 680px) {
+  .deletion-alert { margin-inline: 12px; gap: 8px; }
+  .deletion-history summary { grid-template-columns: 10px minmax(0, 1fr); padding: 12px; gap: 6px 10px; }
+  .deletion-history summary > span { grid-column: 2; }
+  .deletion-history summary .badge { justify-self: start; }
+  .deletion-detail { padding: 0 12px 14px; }
+}

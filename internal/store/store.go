@@ -25,6 +25,9 @@ import (
 //go:embed schema.sql
 var schemaSQL string
 
+//go:embed account_deletion.sql
+var accountDeletionSchema string
+
 // Account modes matching the state machine in docs/design.md.
 const (
 	ModeIdle         = "idle"
@@ -185,7 +188,7 @@ func Open(path string, v *vault.Vault) (*Store, error) {
 	if v == nil {
 		return nil, errors.New("vault is required")
 	}
-	db, err := sql.Open("sqlite", path+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_txlock=immediate")
+	db, err := sql.Open("sqlite", path+"?_pragma=foreign_keys(1)&_pragma=secure_delete(1)&_pragma=busy_timeout(5000)&_txlock=immediate")
 	if err != nil {
 		return nil, err
 	}
@@ -247,6 +250,7 @@ func (s *Store) initialize() error {
 		{"tenants", "username", `ALTER TABLE tenants ADD COLUMN username TEXT NOT NULL DEFAULT ''`},
 		{"tenants", "password_hash", `ALTER TABLE tenants ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`},
 		{"tenants", "is_admin", `ALTER TABLE tenants ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0`},
+		{"accounts", "deleted_at", `ALTER TABLE accounts ADD COLUMN deleted_at INTEGER NOT NULL DEFAULT 0`},
 		{"accounts", "exclusive_id", `ALTER TABLE accounts ADD COLUMN exclusive_id TEXT REFERENCES exclusive_accounts(id) CHECK(exclusive_id IS NULL OR exclusive_id=id)`},
 		{"accounts", "dispatch_mode", `ALTER TABLE accounts ADD COLUMN dispatch_mode TEXT NOT NULL DEFAULT 'share' CHECK(dispatch_mode IN ('share','lease'))`},
 		{"accounts", "rt_fingerprint", `ALTER TABLE accounts ADD COLUMN rt_fingerprint TEXT NOT NULL DEFAULT ''`},
@@ -262,6 +266,7 @@ func (s *Store) initialize() error {
 		{"grants", "last_push_at", `ALTER TABLE grants ADD COLUMN last_push_at INTEGER NOT NULL DEFAULT 0`},
 		{"grants", "return_outcome", `ALTER TABLE grants ADD COLUMN return_outcome TEXT NOT NULL DEFAULT ''`},
 		{"grants", "final_generation", `ALTER TABLE grants ADD COLUMN final_generation INTEGER NOT NULL DEFAULT 0`},
+		{"grants", "late_returned_at", `ALTER TABLE grants ADD COLUMN late_returned_at INTEGER NOT NULL DEFAULT 0`},
 		{"grants", "closed_at", `ALTER TABLE grants ADD COLUMN closed_at INTEGER NOT NULL DEFAULT 0`},
 		{"grants", "return_uploaded_gen", `ALTER TABLE grants ADD COLUMN return_uploaded_gen INTEGER NOT NULL DEFAULT 0`},
 		{"grants", "via_pool", `ALTER TABLE grants ADD COLUMN via_pool INTEGER NOT NULL DEFAULT 0`},
@@ -325,12 +330,13 @@ func (s *Store) initialize() error {
 				return_outcome TEXT NOT NULL DEFAULT '',
 				final_generation INTEGER NOT NULL DEFAULT 0,
 				closed_at INTEGER NOT NULL DEFAULT 0,
+				late_returned_at INTEGER NOT NULL DEFAULT 0,
 				via_pool INTEGER NOT NULL DEFAULT 0,
 				follow_pool_expiry INTEGER NOT NULL DEFAULT 0,
 				created_at INTEGER NOT NULL
 			)`,
-			`INSERT INTO grants_v12(id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, via_pool, follow_pool_expiry, created_at)
-			 SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, via_pool, follow_pool_expiry, created_at FROM grants`,
+			`INSERT INTO grants_v12(id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, late_returned_at, via_pool, follow_pool_expiry, created_at)
+			 SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, late_returned_at, via_pool, follow_pool_expiry, created_at FROM grants`,
 			`DROP TABLE grants`,
 			`ALTER TABLE grants_v12 RENAME TO grants`,
 			`CREATE INDEX IF NOT EXISTS idx_grants_account_status ON grants(account_id, status)`,
@@ -347,6 +353,9 @@ func (s *Store) initialize() error {
 	}
 	if _, err := tx.Exec(budgetSchema + "\n" + budgetSwapSchema); err != nil {
 		return fmt.Errorf("budget schema: %w", err)
+	}
+	if _, err := tx.Exec(accountDeletionSchema); err != nil {
+		return fmt.Errorf("account deletion schema: %w", err)
 	}
 	if err := migrateTenantPoolExpiry(tx); err != nil {
 		return err
@@ -394,7 +403,7 @@ func (s *Store) initialize() error {
 	case errors.Is(err, sql.ErrNoRows):
 		var id string
 		var sealed []byte
-		err := tx.QueryRow(`SELECT id, enc_tokens FROM accounts WHERE exclusive_id IS NULL ORDER BY rowid LIMIT 1`).Scan(&id, &sealed)
+		err := tx.QueryRow(`SELECT id, enc_tokens FROM accounts WHERE deleted_at=0 AND exclusive_id IS NULL ORDER BY rowid LIMIT 1`).Scan(&id, &sealed)
 		if err == nil {
 			if _, err := s.vault.Decrypt(id, sealed); err != nil {
 				return vault.ErrMasterKeyMismatch
@@ -421,7 +430,7 @@ func (s *Store) initialize() error {
 	}
 
 	// Also backfill databases that already had the column but never wrote it.
-	rows, err := tx.Query(`SELECT id, enc_tokens FROM accounts WHERE rt_fingerprint='' AND has_refresh_token=1`)
+	rows, err := tx.Query(`SELECT id, enc_tokens FROM accounts WHERE deleted_at=0 AND rt_fingerprint='' AND has_refresh_token=1`)
 	if err != nil {
 		return err
 	}
@@ -1237,7 +1246,7 @@ func (s *Store) CreatePool(name, desc string, accountIDs []string, actor string)
 			if isForeignKeyErr(err) || strings.Contains(err.Error(), "exclusive_carrier") {
 				return "", fmt.Errorf("%w: 指定的账号不存在", ErrInvalid)
 			}
-			return "", err
+			return "", accountWriteError(err)
 		}
 	}
 	if err := s.recordAuditTx(tx, "", actor, "创建账号池", "pool", id, name, now); err != nil {
@@ -1283,7 +1292,7 @@ func (s *Store) UpdatePoolWithSync(id, name, desc string, accountIDs []string, a
 				if isForeignKeyErr(err) || strings.Contains(err.Error(), "exclusive_carrier") {
 					return nil, fmt.Errorf("%w: 指定的账号不存在", ErrInvalid)
 				}
-				return nil, err
+				return nil, accountWriteError(err)
 			}
 		}
 	}

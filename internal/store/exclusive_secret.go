@@ -40,6 +40,9 @@ func ownedExclusiveTx(tx *sql.Tx, tenant, device, id string, now int64) (Exclusi
 		return ExclusiveCard{}, err
 	}
 	a, err := scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=? AND tenant_id=?`, id, tenant), now)
+	if errors.Is(err, ErrNotFound) {
+		return a, fmt.Errorf("%w: 账号已移除或不再可用，请刷新列表", ErrNotFound)
+	}
 	if err != nil {
 		return a, err
 	}

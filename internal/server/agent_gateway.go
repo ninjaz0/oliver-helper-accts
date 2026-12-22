@@ -317,9 +317,16 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 			g.Status = store.GrantStatusReturning
 		}
 		acc, err := s.store.DeliveryAccount(g.AccountID, g.TenantID)
-		// A card that just stopped being deliverable is about to be revoked.
-		// Its list read must still succeed.
-		if err != nil && !(store.IsExclusiveID(g.AccountID) && errors.Is(err, store.ErrConflict)) {
+		// A deletion can commit between reading the grants and looking up
+		// the account. Do not turn that race into a device-wide 404.
+		if errors.Is(err, store.ErrNotFound) {
+			current, listErr := s.store.ListOpenGrantsForDevice(dev.ID)
+			if listErr != nil {
+				writeStoreErr(w, listErr)
+				return
+			}
+			resp["grants"] = current
+		} else if err != nil && !(store.IsExclusiveID(g.AccountID) && errors.Is(err, store.ErrConflict)) {
 			writeStoreErr(w, err)
 			return
 		}
@@ -453,18 +460,29 @@ func (s *Server) handleAgentLeaseReturnHTTP(w http.ResponseWriter, r *http.Reque
 		writeStoreErr(w, err)
 		return
 	}
-	if g == nil || g.ID != msg.GrantID || g.AccountID != msg.AccountID {
-		// Idempotent phase-2 confirm: if this exact lease already completed on the server
-		// (e.g. previous HTTP response was lost on the wire), return 200 OK instead of 409.
-		if r.URL.Path == "/agent/v1/lease/return/confirm" && body.Wiped != nil && *body.Wiped {
-			receipt, rerr := s.store.LeaseReturnReceipt(dev.ID, msg.GrantID, msg.Generation)
-			if closed, cerr := s.store.IsGrantClosedForDevice(msg.GrantID, msg.AccountID, dev.ID); cerr == nil && closed && rerr == nil && receipt.Status == "returned" && msg.Generation == receipt.FinalGeneration {
-				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "returned"})
-				return
-			}
+	current := g != nil && g.ID == msg.GrantID && g.AccountID == msg.AccountID
+	if !current {
+		// A closed lease can finish cleanup on its original device, even if
+		// that device already holds a different grant. Never touch the latter.
+		closed, err := s.store.IsGrantClosedForDevice(msg.GrantID, msg.AccountID, dev.ID)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
 		}
-		writeErr(w, http.StatusConflict, "请求与设备当前授权不匹配")
-		return
+		receipt, err := s.store.LeaseReturnReceipt(dev.ID, msg.GrantID, 0)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		if closed && r.URL.Path == "/agent/v1/lease/return/confirm" && body.Wiped != nil && *body.Wiped &&
+			receipt.Status == "returned" && msg.Generation == receipt.FinalGeneration {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "returned"})
+			return
+		}
+		if !closed || !receipt.Late || r.URL.Path == "/agent/v1/lease/return" {
+			writeErr(w, http.StatusConflict, "请求与设备当前授权不匹配")
+			return
+		}
 	}
 	status := "returned"
 	switch {
@@ -476,7 +494,7 @@ func (s *Server) handleAgentLeaseReturnHTTP(w http.ResponseWriter, r *http.Reque
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "generation": gen})
 		return
-	case g.Kind == store.GrantShare:
+	case current && g.Kind == store.GrantShare:
 		if msg.Reason == "stop" {
 			_, _, err = s.store.SwitchActiveGrant(dev.ID, "", "stop")
 		} else {
@@ -486,7 +504,7 @@ func (s *Server) handleAgentLeaseReturnHTTP(w http.ResponseWriter, r *http.Reque
 			status = store.GrantStatusRevoked
 		}
 	case r.URL.Path == "/agent/v1/lease/return/confirm":
-		err = s.store.ConfirmLeaseReturnWipe(g.ID, g.AccountID, dev.ID, msg.Generation, body.Wiped != nil && *body.Wiped, msg.Reason)
+		err = s.store.ConfirmLeaseReturnWipe(msg.GrantID, msg.AccountID, dev.ID, msg.Generation, body.Wiped != nil && *body.Wiped, msg.Reason)
 	case body.Wiped != nil && !*body.Wiped:
 		err = store.ErrConflict
 	default:
@@ -503,9 +521,9 @@ func (s *Server) handleAgentLeaseReturnHTTP(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": status})
-	if msg.Reason != "stop" {
+	if current && msg.Reason != "stop" {
 		if g.Kind == store.GrantLease {
-			s.afterLeaseReturn(dev.ID, g.AccountID)
+			s.afterLeaseReturn(dev.ID, g.ID, g.AccountID)
 		} else {
 			s.hub.Retire(dev.ID, s.hub.Current(dev.ID))
 		}
@@ -629,6 +647,11 @@ func (s *Server) writeAgentStream(ctx context.Context, conn *websocket.Conn, dev
 			session := s.hub.Current(dev.ID)
 			if session.ID != connID || session.Stopped && msg.Decision == "active" {
 				continue
+			}
+			if msg.Decision == "active" && msg.Mode == store.GrantLease {
+				if closed, err := s.store.SessionNeedsCleanup(dev.ID, msg.GrantID); err != nil || closed {
+					continue
+				}
 			}
 			if msg.Decision == "active" && msg.Mode == store.GrantShare {
 				until, err := s.store.BudgetConfirmation(dev.ID, msg.GrantID, msg.DeviceSeq, msg.Type == "heartbeat_ack")

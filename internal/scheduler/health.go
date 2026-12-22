@@ -205,6 +205,9 @@ func (c *Coordinator) probeLocked(ctx context.Context, acc store.Account, bundle
 	}
 	if cl.TeamLinked {
 		if ids, err := c.store.MarkTeamLinkedBanned(acc.ChatGPTAccountID, acc.ID, cl.Code, "同工作区账号已停用"); err != nil {
+			if errors.Is(err, store.ErrAccountDeleted) {
+				return ProbeResult{}, "", nil, err
+			}
 			c.reportError("", oauth.SanitizeError(err))
 			log.Printf("team-linked ban for %s: %s", acc.ID, oauth.SanitizeError(err))
 		} else if len(ids) > 0 {
@@ -318,6 +321,9 @@ func (c *Coordinator) checkUsageHealth(ctx context.Context, accountID string) (s
 	}
 	res, _, usage, err := c.probeLocked(ctx, acc, bundle, oauth.ProbeL2Usage)
 	unlock()
+	if err != nil && usage != nil {
+		return store.QuotaSnapshot{}, err
+	}
 	if store.IsSevereHealth(res.Status) {
 		c.RunSilentSwapPass(ctx)
 	}
