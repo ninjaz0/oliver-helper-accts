@@ -48,6 +48,8 @@ type Config struct {
 	Vault *vault.Vault
 	// UsageEnabled is the server-wide usage collection switch (nil = enabled).
 	UsageEnabled *bool
+	// UsageFailed reports that the usage store exists but could not be opened.
+	UsageFailed bool
 }
 
 // Server ties together Store, OAuth Client, Coordinator, Hub, and embedded Web UI.
@@ -71,6 +73,7 @@ type Server struct {
 	usageStore          *usagestore.Store
 	vault               *vault.Vault
 	usageOn             bool
+	usageFailed         bool
 	usageProbe          chan struct{}
 	usageLimits         *usageLimiter
 	budgetMu            sync.Mutex
@@ -106,6 +109,7 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		usageStore:     cfg.UsageStore,
 		vault:          cfg.Vault,
 		usageOn:        cfg.UsageEnabled == nil || *cfg.UsageEnabled,
+		usageFailed:    cfg.UsageFailed,
 		usageProbe:     make(chan struct{}, 1),
 		usageLimits:    newUsageLimiter(),
 		budgetWake:     make(chan struct{}, 1),
@@ -227,7 +231,7 @@ func (s *Server) Handler() http.Handler {
 		}
 		healthy := s.usageHealthy(r.Context())
 		reason := ""
-		if !healthy && (s.usageOn || s.usageStore != nil) {
+		if !healthy && (s.usageOn || s.usageFailed || s.usageStore != nil) {
 			reason = "用量库不可用"
 		}
 		writeJSON(w, status, map[string]any{"ok": status == 200, "usageEnabled": s.usageOn, "usageHealthy": healthy, "usageError": reason})
@@ -574,23 +578,12 @@ func (s *Server) handleDeviceLoginPoll(w http.ResponseWriter, r *http.Request, _
 }
 
 func (s *Server) handleDeviceLoginCancel(w http.ResponseWriter, r *http.Request, _ authCtx) {
-	flowID := r.PathValue("flowId")
-	s.flows.mu.Lock()
-	f := s.flows.devices[flowID]
-	missing := f == nil || f.exclusive != nil && f.exclusive.session != s.exclusiveSession(r)
-	s.flows.mu.Unlock()
-	if missing {
+	phase, ok := s.flows.cancelForSession(r.PathValue("flowId"), s.exclusiveSession(r))
+	if !ok {
 		writeErr(w, http.StatusNotFound, "登录流程不存在或已过期")
 		return
 	}
-	cancelled := s.flows.cancelDeviceFlow(flowID)
-	phase := "cancelled"
-	s.flows.mu.Lock()
-	if cur := s.flows.devices[flowID]; cur != nil {
-		phase = cur.Status
-	}
-	s.flows.mu.Unlock()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cancelled": cancelled, "phase": phase})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cancelled": phase == "cancelled", "phase": phase})
 }
 
 func (s *Server) handlePKCEStart(w http.ResponseWriter, r *http.Request, _ authCtx) {
@@ -761,10 +754,17 @@ func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a a
 	imported := make([]map[string]any, 0, len(entries))
 	failed := make([]map[string]any, 0)
 	firstStatus, firstError := 0, ""
+	// Recovery infers from the last saved receipt which entries were started.
+	// Import nothing more once a receipt could not be saved.
+	stopped := false
 	mark := func(index int, status, accountID, detail string) {
 		if err := s.store.MarkImportItem(a.actor(), batchID, index, status, accountID, detail); err != nil {
 			log.Printf("import receipt for item %d not saved: %s", index+1, oauth.SanitizeError(err))
+			stopped = true
 		}
+	}
+	if batchID != "" {
+		defer func() { _ = s.store.SettleImportBatch(a.actor(), batchID) }()
 	}
 	fail := func(index, status int, msg string) {
 		if firstStatus == 0 {
@@ -785,6 +785,10 @@ func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a a
 				}
 			}
 			return // An already started rotation has been committed before moving on.
+		}
+		if stopped {
+			fail(idx, http.StatusInternalServerError, "前一项的结果未能保存，导入已停止，本项未处理")
+			continue
 		}
 		items, err := oauth.ParseImportedPayloads(string(entry), s.store.Now())
 		if err != nil || len(items) != 1 {
@@ -1272,7 +1276,8 @@ func (s *Server) handlePoolPreview(w http.ResponseWriter, r *http.Request, _ aut
 	var err error
 	switch {
 	case r.PathValue("poolId") != "":
-		impact, err = s.store.PreviewTenantPoolUnbind(id, r.PathValue("poolId"))
+		// The other pools that the same edit unbinds.
+		impact, err = s.store.PreviewTenantPoolUnbind(id, r.PathValue("poolId"), r.URL.Query()["with"]...)
 	case r.Method == http.MethodPost:
 		var body struct {
 			AccountIDs []string `json:"accountIds"`

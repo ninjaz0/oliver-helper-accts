@@ -194,14 +194,14 @@ func TestOpenUsageStoreDegrades(t *testing.T) {
 	keyCheck := func(inst string, ver int) ([]byte, error) { return []byte("check-" + inst), nil }
 	dir := t.TempDir()
 	// Healthy database opens.
-	us := openUsageStore(dir, "inst-1", keyCheck, "Asia/Shanghai", true)
+	us, _ := openUsageStore(dir, "inst-1", keyCheck, "Asia/Shanghai", true)
 	if us == nil {
 		t.Fatal("healthy usage.db did not open")
 	}
 	us.Close()
 
 	// Invalid timezone: degraded, no panic, no error.
-	if us := openUsageStore(dir, "inst-1", keyCheck, "Not/AZone", true); us != nil {
+	if us, failed := openUsageStore(dir, "inst-1", keyCheck, "Not/AZone", true); us != nil || !failed {
 		us.Close()
 		t.Fatal("invalid timezone must degrade")
 	}
@@ -211,11 +211,11 @@ func TestOpenUsageStoreDegrades(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(bad, "usage.db"), []byte(strings.Repeat("garbage!", 1024)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if us := openUsageStore(bad, "inst-1", keyCheck, "Asia/Shanghai", true); us != nil {
+	if us, failed := openUsageStore(bad, "inst-1", keyCheck, "Asia/Shanghai", true); us != nil || !failed {
 		us.Close()
 		t.Fatal("corrupt usage.db must degrade")
 	}
-	if us := openUsageStore(bad, "inst-1", keyCheck, "Asia/Shanghai", false); us != nil {
+	if us, failed := openUsageStore(bad, "inst-1", keyCheck, "Asia/Shanghai", false); us != nil || !failed {
 		us.Close()
 		t.Fatal("corrupt usage.db must degrade when disabled too")
 	}
@@ -225,14 +225,14 @@ func TestOpenUsageStoreDegrades(t *testing.T) {
 	if err := os.WriteFile(file, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if us := openUsageStore(file, "inst-1", keyCheck, "Asia/Shanghai", true); us != nil {
+	if us, failed := openUsageStore(file, "inst-1", keyCheck, "Asia/Shanghai", true); us != nil || !failed {
 		us.Close()
 		t.Fatal("unwritable usage.db path must degrade")
 	}
 
 	// Disabled and never created: skipped without creating the file.
 	empty := t.TempDir()
-	if us := openUsageStore(empty, "inst-1", keyCheck, "Asia/Shanghai", false); us != nil {
+	if us, failed := openUsageStore(empty, "inst-1", keyCheck, "Asia/Shanghai", false); us != nil || failed {
 		us.Close()
 		t.Fatal("disabled usage must not create usage.db")
 	}
@@ -240,7 +240,7 @@ func TestOpenUsageStoreDegrades(t *testing.T) {
 		t.Fatalf("usage.db created while disabled: %v", err)
 	}
 	// Disabled but existing history: still opened for viewing.
-	if us := openUsageStore(dir, "inst-1", keyCheck, "Asia/Shanghai", false); us == nil {
+	if us, failed := openUsageStore(dir, "inst-1", keyCheck, "Asia/Shanghai", false); us == nil || failed {
 		t.Fatal("existing usage.db must open while disabled")
 	} else {
 		us.Close()

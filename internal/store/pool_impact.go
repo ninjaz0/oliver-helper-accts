@@ -65,23 +65,25 @@ func (s *Store) PreviewPoolMembershipChange(id string, members []string) (PoolIm
 	return s.previewPool(id, "membership", "", members)
 }
 
-func (s *Store) PreviewTenantPoolUnbind(tenant, id string) (PoolImpact, error) {
+// Pass every pool that the same edit unbinds. Two pools that cover one account
+// each look harmless alone, but losing both ends its grants.
+func (s *Store) PreviewTenantPoolUnbind(tenant, id string, others ...string) (PoolImpact, error) {
 	if tenant == "" {
 		return PoolImpact{}, ErrInvalid
 	}
-	return s.previewPool(id, "unbind", tenant, nil)
+	return s.previewPool(id, "unbind", tenant, nil, others...)
 }
 
-func (s *Store) previewPool(id, action, tenant string, members []string) (PoolImpact, error) {
+func (s *Store) previewPool(id, action, tenant string, members []string, others ...string) (PoolImpact, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return PoolImpact{}, err
 	}
 	defer tx.Rollback()
-	return poolImpactTx(tx, id, action, tenant, members, s.now().Unix())
+	return poolImpactTx(tx, id, action, tenant, members, s.now().Unix(), others...)
 }
 
-func poolImpactTx(tx *sql.Tx, id, action, tenant string, members []string, now int64) (PoolImpact, error) {
+func poolImpactTx(tx *sql.Tx, id, action, tenant string, members []string, now int64, others ...string) (PoolImpact, error) {
 	p := PoolImpact{
 		PoolID: id, Action: action, TenantID: tenant,
 		RemovedAccountIDs: []string{}, Bindings: []ImpactBinding{}, EnforceRules: []ImpactRule{},
@@ -152,6 +154,10 @@ func poolImpactTx(tx *sql.Tx, id, action, tenant string, members []string, now i
 
 	// Only an unexpired binding can cause a loss. A NULL aggregate means
 	// no remaining cover, distinct from a permanent (zero) expiry.
+	gone, err := json.Marshal(append([]string{}, others...))
+	if err != nil {
+		return p, err
+	}
 	removed, err := json.Marshal(p.RemovedAccountIDs)
 	if err != nil {
 		return p, err
@@ -159,12 +165,12 @@ func poolImpactTx(tx *sql.Tx, id, action, tenant string, members []string, now i
 	rows, err = tx.Query(`SELECT g.id,g.tenant_id,g.account_id,g.device_id,g.kind,g.status,g.ends_at,
  (SELECT CASE WHEN min(tp.expires_at)=0 THEN 0 ELSE max(tp.expires_at) END
   FROM tenant_pools tp JOIN pool_accounts pa ON pa.pool_id=tp.pool_id
-  WHERE tp.pool_id<>?1 AND tp.tenant_id=g.tenant_id AND pa.account_id=g.account_id
+  WHERE tp.pool_id<>?1 AND tp.pool_id NOT IN (SELECT value FROM json_each(?5)) AND tp.tenant_id=g.tenant_id AND pa.account_id=g.account_id
   AND (tp.expires_at=0 OR tp.expires_at>?2))
  FROM grants g JOIN tenant_pools old ON old.tenant_id=g.tenant_id AND old.pool_id=?1
  WHERE g.via_pool=1 AND g.status IN ('active','standby') AND (g.ends_at=0 OR g.ends_at>?2)
  AND (old.expires_at=0 OR old.expires_at>?2) AND (?3='' OR g.tenant_id=?3)
- AND g.account_id IN (SELECT value FROM json_each(?4)) ORDER BY g.id`, id, now, tenant, string(removed))
+ AND g.account_id IN (SELECT value FROM json_each(?4)) ORDER BY g.id`, id, now, tenant, string(removed), string(gone))
 	if err != nil {
 		return p, err
 	}
@@ -259,8 +265,10 @@ func (s *Store) UnbindTenantPoolConfirmed(tenant, id, expectedDigest, actor stri
 	return devices, tx.Commit()
 }
 
-func confirmUnbindTx(tx *sql.Tx, tenant, pool, digest string, now int64) error {
-	p, err := poolImpactTx(tx, pool, "unbind", tenant, nil, now)
+// confirmUnbindTx refuses an edit unless its author reviewed every binding it
+// removes, including one that somebody else added in the meantime.
+func confirmUnbindTx(tx *sql.Tx, tenant, pool, digest string, removed []string, now int64) error {
+	p, err := poolImpactTx(tx, pool, "unbind", tenant, nil, now, removed...)
 	if err != nil {
 		return err
 	}

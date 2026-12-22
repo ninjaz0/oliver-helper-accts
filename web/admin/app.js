@@ -245,6 +245,11 @@ const exclusive = createExclusiveAdmin({
     if ($('#acc-search')) $('#acc-search').value = '';
     renderAll();
   },
+  focusCard(id) {
+    const action = document.querySelector(`[data-exclusive][data-id="${CSS.escape(id)}"]`);
+    action?.scrollIntoView({ block: 'center' });
+    action?.focus({ preventScroll: true });
+  },
 });
 const budgets = createBudgetAdmin({
   workspace: $('#workspace'), openModal, closeModal, setModalLocked, preserveView, dialogs, toast, refreshState, openConfirmDialog, clock,
@@ -464,7 +469,7 @@ const AUDIT_ACTIONS = {
   'exclusive.add': '添加独享账号', 'exclusive.login': '独享账号授权', 'exclusive.refresh': '独享账号续签',
   'exclusive.assign': '分配独享账号', 'exclusive.discard': '删除独享账号', 'exclusive.deliver': '下发独享账号',
   'exclusive.current_set': '设置当前账号', 'exclusive.auto_switch_set': '设置自动换号', 'exclusive.auto_switch': '自动换号',
-  'exclusive.password_view': '查看独享账号密码',
+  'exclusive.password_view': '查看独享账号密码', '创建租户': '创建用户', '更新租户': '更新用户',
 };
 const auditAction = (action) => AUDIT_ACTIONS[action] || action;
 function auditActor(actor) {
@@ -477,6 +482,15 @@ function auditActor(actor) {
   if (actor?.startsWith('tenant:')) return '用户 ' + who(actor.slice(7));
   if (actor?.startsWith('device:')) return '设备 ' + shortID(actor.slice(7), 10);
   return actor;
+}
+
+// The log stores stable IDs. Translate the words this page shows for them.
+export function auditQuery(text, tenants = []) {
+  const q = text.replace(/^(管理员|用户)\s+(?=\S)/, '');
+  const action = Object.entries(AUDIT_ACTIONS).find(([, name]) => name === text)?.[0];
+  const actor = { '管理员': 'admin:', '平台密钥': 'platform_key', '平台管理员（历史记录）': 'platform', '平台管理员': 'platform',
+    '系统任务': 'scheduler', '系统': 'scheduler', '用户': 'tenant:', '设备': 'device:' };
+  return action || (Object.hasOwn(actor, text) ? actor[text] : tenants.find(t => t.name === q)?.id || text);
 }
 
 // Off screen on narrow layouts, the closed navigation must not take focus.
@@ -1306,6 +1320,18 @@ async function loadUsage({ quota = false } = {}) {
     })
     : usageError(series.reason);
   renderUsageDevices(devices);
+  u.unavailable = summary.value?.available === false;
+  if (u.unavailable) {
+    // Zeros would read as a real measurement.
+    u.breakdownController?.abort();
+    u.breakdownController = null;
+    for (const id of ['#usage-kpis', '#usage-trend', '#usage-devices', '#usage-breakdown']) {
+      $(id).classList.remove('is-stale');
+      $(id).innerHTML = '<div class="empty"><div class="empty__title">统计暂不可用</div></div>';
+    }
+    $('#usage-updated').textContent = '用量库不可用，恢复后请刷新';
+    return;
+  }
   const failed = [summary, series, devices].some((r) => r.status === 'rejected');
   $('#usage-updated').textContent = failed ? '部分数据加载失败' : `更新于 ${fmtDateTime(new Date().toISOString()).slice(11)}`;
 }
@@ -1389,7 +1415,7 @@ async function loadUsageBreakdown() {
   try {
     const res = await api.usageBreakdown({ ...usageBaseParams(), by }, { signal: controller.signal });
     if (u.breakdownController !== controller || !slot.isConnected) return;
-    slot.innerHTML = renderUsageBreakdownTable(res, by);
+    slot.innerHTML = u.unavailable ? '<div class="empty"><div class="empty__title">统计暂不可用</div></div>' : renderUsageBreakdownTable(res, by);
   } catch (err) {
     if (u.breakdownController !== controller || !slot.isConnected || err.status === 401) return;
     slot.innerHTML = usageError(err);
@@ -1803,6 +1829,16 @@ function renderTenants(snap) {
 
 // --- Pools Tab ---
 
+export function poolProblems(ids, alerts) {
+  const counts = new Map();
+  for (const id of ids) {
+    const reason = alerts.get('pool:' + id);
+    if (reason) counts.set(reason, (counts.get(reason) || 0) + 1);
+  }
+  const total = [...counts.values()].reduce((a, b) => a + b, 0);
+  return total ? `<div class="cell-error">异常 ${total} 个 · ${[...counts].map(([reason, n]) => `${esc(reason)} ${n}`).join('，')}</div>` : '';
+}
+
 // Accounts that the grant dialog would offer right now.
 function grantableAccounts(snap) {
   return new Set(validateGrantDraft(snap).accountOptions.filter(a => !a.disabled).map(a => a.id));
@@ -1825,11 +1861,12 @@ export function poolOccupancy(ids, accounts) {
 function renderPools(snap) {
   const accsById = new Map(snap.accounts.map((a) => [a.id, a]));
   const grantable = grantableAccounts(snap);
+  const alerts = adminAlerts(snap);
   return `
     <div class="panel">
       <div class="panel__head">
         <h2 class="panel__title">账号池</h2>
-        <span class="field__hint">不含独享账号。占用含主用、待命和归还中。可发放按发放授权时的条件计算，共享账号占用后仍可发放。</span>
+        <span class="field__hint">不含独享账号。占用含主用、待命和归还中。可发放只看账号自身条件，共享账号占用后仍可发放，具体用户和设备的限制在发放时核对。</span>
       </div>
       ${snap.pools.length === 0
         ? `<div class="empty"><div class="empty__title">暂无账号池</div><button type="button" class="btn" data-action="new-pool">新建账号池</button></div>`
@@ -1847,6 +1884,7 @@ function renderPools(snap) {
                   <td>
                     <div class="cell-main num">可发放 ${(p.accountIds || []).filter(id => grantable.has(id)).length} / ${names.length} 个</div>
                     <div class="cell-sub">${poolOccupancy(p.accountIds || [], accsById)}</div>
+                    ${poolProblems(p.accountIds || [], alerts)}
                     <div class="cell-sub">${names.length ? esc(names.slice(0, 6).join('、')) + (names.length > 6 ? '…' : '') : '—'}</div>
                   </td>
                   <td>
@@ -2111,9 +2149,7 @@ async function renderAuditTable(snap) {
   const tab = state.auditSubTab;
   const filters = historyFilters(tab);
   const q = state.auditSearch.trim();
-  const alias = Object.entries(AUDIT_ACTIONS).find(([, name]) => name === q);
-  const actors = { '管理员': 'admin:', '平台密钥': 'platform_key', '平台管理员（历史记录）': 'platform', '平台管理员': 'platform' };
-  const search = tab === 'audit' ? alias?.[0] || (Object.hasOwn(actors, q) ? actors[q] : q) : q;
+  const search = tab === 'audit' ? auditQuery(q, snap.tenants) : q;
   const list = { token: api.listTokenEvents, swaps: api.listSwapRequests, audit: api.listAuditLogs }[tab];
   let page;
   try {
@@ -2206,7 +2242,7 @@ function pollDeviceFlow(flowId, box, showErr, onComplete, onProgress) {
       if (err.status === 404) {
         stopDeviceFlowPoll(false);
         box.replaceChildren();
-        showErr('服务端已没有这次授权的记录。请先刷新列表核对，确认账号未接入后再重新获取设备码。');
+        showErr('服务端已没有这次授权的记录。请先核对账号列表，确认未接入后再重新获取设备码。', true);
         return;
       }
       if (++failures >= 3) {
@@ -2214,9 +2250,9 @@ function pollDeviceFlow(flowId, box, showErr, onComplete, onProgress) {
         // Ask to cancel, then offer a new code only if this one is over.
         const outcome = await api.cancelDeviceLogin(flowId).then(cancelOutcome, () => null);
         box.replaceChildren();
-        showErr(outcome?.cancelled || outcome?.ended
-          ? '连续 3 次检查授权状态失败，本次授权已取消，请重新获取设备码。'
-          : '无法确认授权结果。账号可能已经接入，请先刷新列表核对，确认没有后再重新获取设备码。');
+        const over = !!(outcome?.cancelled || outcome?.ended);
+        showErr(over ? '连续 3 次检查授权状态失败，本次授权已取消，请重新获取设备码。'
+          : '无法确认授权结果，账号可能已经接入。请先核对账号列表，确认没有后再重新获取设备码。', !over);
         return;
       }
     }
@@ -2351,8 +2387,8 @@ function openOnboardingModal(reauthAccount = null) {
   }
 
   // --- Device code
-  function renderDevice(again = false) {
-    stage.innerHTML = `<button type="button" class="btn btn--primary" id="btn-start-device">${again ? '重新获取设备码' : '获取设备码'}</button>`;
+  function renderDevice(again = false, unsure = false) {
+    stage.innerHTML = `<button type="button" class="btn ${unsure ? '' : 'btn--primary'}" id="btn-start-device">${unsure ? '已核对未接入，重新获取设备码' : again ? '重新获取设备码' : '获取设备码'}</button>`;
     $('#btn-start-device').onclick = startDevice;
   }
   async function startDevice(ev) {
@@ -2360,12 +2396,13 @@ function openOnboardingModal(reauthAccount = null) {
     errEl.hidden = true;
     setBusy(btn, true, '获取中…');
     lockConfig(true);
-    const failed = (message) => {
+    const failed = (message, unsure = false) => {
       if (!live()) return;
       stopCountdown();
       lockConfig(false);
-      renderDevice(true);
+      renderDevice(true, unsure);
       showErr(message);
+      if (unsure) refreshState(true);
     };
     let res;
     try {
@@ -3008,16 +3045,23 @@ function openTenantModal(existing = null) {
         notices.push(b.poolId + ' 截止 ' + new Date(b.expiresAt).toString());
       }
     }
-    const read = task => Promise.all(removed.map(id => api.getTenantPoolUnbindPreview(existing.id, id, task)));
+    const read = task => Promise.all(removed.map(id => api.getTenantPoolUnbindPreview(existing.id, id, removed.filter(other => other !== id), task)));
     if ((removed.length || notices.length) && !review.prepared) return review.load(read, notices.join('\n'));
     const reviewed = review.prepared;
     if (existing && userKind === 'pool' && !removed.length && payload.pools.length === bound.size &&
         payload.pools.every(b => bound.has(b.poolId) && (bound.get(b.poolId).expiresAt || '') === b.expiresAt)) {
       delete payload.pools;
     }
-    if (removed.length) payload.unbindDigests = Object.fromEntries(reviewed.map(p => [p.poolId, p.impactDigest]));
+    // Sent even when empty: a binding that somebody else added since this form
+    // opened would otherwise be removed without review.
+    if (existing && payload.pools) payload.unbindDigests = Object.fromEntries((removed.length ? reviewed : []).map(p => [p.poolId, p.impactDigest]));
     const outcome = await saveModal(() => existing ? api.updateTenant(existing.id, payload) : api.createTenant(payload), existing ? '已保存用户 ' + payload.name : '已创建用户 ' + payload.name);
-    if (outcome?.error?.status === 409 && removed.length) await review.load(read, '请核对最新影响及保留的草稿。');
+    if (outcome?.error?.status !== 409) return;
+    const added = outcome.error.impact?.poolId;
+    if (added && !removed.includes(added)) {
+      const name = state.snap.pools.find(p => p.id === added)?.name || added;
+      dialogs.announce(`号池「${name}」是在你打开此窗口后新增的绑定，本次未保存。请关闭后重新编辑。`);
+    } else if (removed.length) await review.load(read, '请核对最新影响及保留的草稿。');
   });
 }
 
@@ -3350,7 +3394,7 @@ function openGrantModal() {
 
 function accountName(a, id) {
   if (!a) return id;
-  if (!a.email) return [a.label, shortID(a.id, 10)].filter(Boolean).join(' · ');
+  if (!a.email) return [a.label, a.id].filter(Boolean).join(' · ');
   return a.label && a.label !== a.email ? `${a.label}（${a.email}）` : a.email;
 }
 
@@ -3385,7 +3429,7 @@ async function approveSwapRequest(id) {
 
 export function swapTargetField(targets) {
   const usable = targets.filter(t => t.eligible);
-  const name = t => esc(targets.some(o => o !== t && o.label === t.label) ? `${t.label} · ${shortID(t.accountId, 10)}` : t.label);
+  const name = t => esc(targets.some(o => o !== t && o.label === t.label) ? `${t.label} · ${t.accountId}` : t.label);
   return `<div class="field"><label class="field__label" for="swap-target">目标账号（${usable.length} 个可用）</label>
     <select class="select" id="swap-target" ${usable.length ? '' : 'disabled'}>
       <option value="">${usable.length ? '自动选择' : '没有可用账号'}</option>

@@ -356,7 +356,7 @@
   - 同一操作人重复提交同号、同数量批次时，只返回 `{ok:true, reconciled:true, clientBatchId, items}`，不比较内容或重新导入。数量不同返回 409 `import_batch_conflict`。
 - **`GET /api/accounts/import-receipts/{batchId}`**
   - 响应丢失时按原操作人查询，管理密钥登录共用同一操作人。返回 `{clientBatchId, items}`，不存在返回 404。回执 `index` 从 **0** 开始，`status` 为 `pending | committed | failed | unknown | interrupted`，另可含 `accountId, detail, createdAt, updatedAt`。
-  - `unknown` 表示连接或服务中断时尚未轮到该项，没有写入。`interrupted` 表示服务停止时该项可能正在处理，须在账号列表核对。`failed` 和 `unknown` 可用新批次号重试。响应丢失或查询返回 404 时，用原批次号重新提交同一请求。
+  - `unknown` 表示连接或服务中断时尚未轮到该项，没有写入。`interrupted` 表示该项可能已经处理但结果没有保存，须在账号列表核对。任一结果保存失败后，本批其余项不再处理。`failed` 和 `unknown` 可用新批次号重试。响应丢失或查询返回 404 时，用原批次号重新提交同一请求。
   - 回执不存凭据原文。完成批次自最后更新起保留 7 天，创建新批次时清理，仍有 `pending` 的批次保留。服务启动时结清上次遗留的 `pending`。
 
 ### 3.4 账号维护操作
@@ -396,7 +396,7 @@
 - **`PATCH /api/tenants/{id}`**
   - 请求：`{"name": "...", "username": "...", "password": "留空不修改", "status": "active"|"suspended", "planName": "...", "maxDevices": 10, "pools": [{"poolId": "pool_xxx", "expiresAt": "..."}]}`
   - 管理员停用本人或撤销本人管理员权限返回 409 `self_lockout`。
-  - 可选 `unbindDigests` 以号池 ID 为键、解绑预演的 `impactDigest` 为值。任一影响已变化时整个请求不生效，返回 409 `pool_impact_conflict` 和最新 `impact`。省略时不校验。
+  - 可选 `unbindDigests` 以号池 ID 为键、解绑预演的 `impactDigest` 为值。任一影响已变化，或实际解绑的号池未经预演（例如他人刚新增的绑定）时，整个请求不生效，返回 409 `pool_impact_conflict` 和最新 `impact`。省略时不校验，没有解绑时传空对象。
   - `pools` 会整体替换该租户的号池绑定（未出现的号池解除绑定）；`pools` 与 `poolIds` 都省略时保持绑定不变。
   - 响应 `200`：`{"ok": true}`（修改密码会立即吊销该租户全部浏览器会话；已配置的登录账号不可清空）
   - 保存后立即对账：跟随号池到期的授权同步新到期时间（续期顺延、改永久变为永久、缩短压低），自定义时长授权只会被压低到号池到期时间，并向在线设备推送新的截止时间；已无任何有效号池覆盖的授权立即收回（A 模式下发 `wipe`，B 模式进入两阶段归还 `returning`）。
@@ -415,7 +415,7 @@
 | --- | --- |
 | `GET /api/pools/{id}/delete-preview` | 删除整个号池（`delete`） |
 | `POST /api/pools/{id}/membership-preview` | 提交 `{accountIds}` 预演成员替换（`membership`）。省略保留原成员，空数组移除全部 |
-| `GET /api/tenants/{id}/pools/{poolId}/unbind-preview` | 解绑该租户的一个号池（`unbind`）。再用租户 PATCH 更新绑定，并在 `unbindDigests` 中提交预演摘要 |
+| `GET /api/tenants/{id}/pools/{poolId}/unbind-preview` | 解绑该租户的一个号池（`unbind`）。再用租户 PATCH 更新绑定，并在 `unbindDigests` 中提交预演摘要。同一次编辑解绑多个号池时，用可重复的查询参数 `with` 传入其余号池，影响按全部解绑后计算 |
 
 预演直接返回 `poolId, version, action, impactDigest`，解绑另含 `tenantId`。`removedAccountIds, bindings, enforceRules` 列出移除的账号、绑定和执行中规则。`active, standby, lease, shortened` 分列受影响的活动授权、待命授权、租约及期限缩短的授权。这里的 `expiresAt, endsAt, newEndsAt` 使用 Unix 秒。
 
@@ -481,7 +481,7 @@
 
 - `POST /api/swap-requests` 提交 `{reason}`，平台还须指定 `tenantId`。返回 `{ok, status, autoSwapped, duplicate, requestId, newAccountId, newAccountLabel, message}`。有探测结果时平台可见 `probe`，租户只得到 `healthStatus`。
 - 管理员用 `POST /api/swap-requests/{id}/approve` 指定可选 `targetAccountId, note`，返回同上。用 `POST /api/swap-requests/{id}/reject` 提交 `note`，返回 `{ok:true, status:"rejected"}`。`note` 最多 200 字，超出返回 400，审计保存全文。
-- 管理员用 `GET /api/swap-requests/{id}/targets` 读取可选目标，返回 `{targets:[{accountId, label, eligible, reason}]}`。范围是该用户有效号池中除原账号和当前账号外的账号，按批准时的同一套规则判断，不改变任何状态。申请已处理返回 409。
+- 管理员用 `GET /api/swap-requests/{id}/targets` 读取可选目标，返回 `{targets:[{accountId, label, eligible, reason}]}`。范围是该用户有效号池中除原账号和当前账号外的账号，按批准时的同一套规则判断，不改变任何状态。申请已处理或用户已不是托管模式返回 409，用户已暂停返回 403。
 
 下列 GET 接口均返回 `{items, total}`。查询参数 `limit` 为 1–200，默认 200，`offset` 从 0 开始，越界或格式错误返回 400。均可按 `tenantId` 和 `q` 筛选。
 

@@ -283,22 +283,9 @@ func (s *Store) CommitApprovedSwapTx(requestID, target, note, reviewer string) (
 	}
 	defer tx.Rollback()
 
-	r, err := scanSwap(tx.QueryRow(`SELECT `+swapCols+` FROM swap_requests WHERE id=?`, requestID))
+	r, t, err := approvableSwapTx(tx, requestID, now)
 	if err != nil {
 		return SwapRequest{}, "", err
-	}
-	if r.Status != SwapPending {
-		return SwapRequest{}, "", fmt.Errorf("%w: 申请不存在或已处理", ErrConflict)
-	}
-	t, err := scanTenantAccess(tx.QueryRow(`SELECT `+tenantAccessCols+` FROM tenants WHERE id=?`, r.TenantID))
-	if err != nil {
-		return SwapRequest{}, "", err
-	}
-	if !t.Active(now) {
-		return SwapRequest{}, "", fmt.Errorf("%w: 租户已暂停", ErrForbidden)
-	}
-	if t.AccessMode != AccessPoolManaged {
-		return SwapRequest{}, "", fmt.Errorf("%w: 租户已不是托管号池模式", ErrConflict)
 	}
 	current := t.CurrentAccountID
 	target = strings.TrimSpace(target)
@@ -493,6 +480,26 @@ func (s *Store) swapPageTx(tx *sql.Tx, f HistoryFilter, pendingOnlyCount, redact
 	return out, total, rows.Err()
 }
 
+// approvableSwapTx loads a pending request that its tenant may still receive.
+func approvableSwapTx(tx *sql.Tx, requestID string, now int64) (r SwapRequest, t TenantAccess, err error) {
+	if r, err = scanSwap(tx.QueryRow(`SELECT `+swapCols+` FROM swap_requests WHERE id=?`, requestID)); err != nil {
+		return r, t, err
+	}
+	if r.Status != SwapPending {
+		return r, t, fmt.Errorf("%w: 申请不存在或已处理", ErrConflict)
+	}
+	if t, err = scanTenantAccess(tx.QueryRow(`SELECT `+tenantAccessCols+` FROM tenants WHERE id=?`, r.TenantID)); err != nil {
+		return r, t, err
+	}
+	if !t.Active(now) {
+		return r, t, fmt.Errorf("%w: 用户已暂停，恢复后才能批准", ErrForbidden)
+	}
+	if t.AccessMode != AccessPoolManaged {
+		return r, t, fmt.Errorf("%w: 用户已不是托管号池模式", ErrConflict)
+	}
+	return r, t, nil
+}
+
 // SwapTarget says whether approving a request with this account would succeed.
 type SwapTarget struct {
 	AccountID string `json:"accountId"`
@@ -510,14 +517,7 @@ func (s *Store) SwapTargets(requestID string) ([]SwapTarget, error) {
 		return nil, err
 	}
 	defer tx.Rollback()
-	r, err := scanSwap(tx.QueryRow(`SELECT `+swapCols+` FROM swap_requests WHERE id=?`, requestID))
-	if err != nil {
-		return nil, err
-	}
-	if r.Status != SwapPending {
-		return nil, fmt.Errorf("%w: 申请不存在或已处理", ErrConflict)
-	}
-	t, err := scanTenantAccess(tx.QueryRow(`SELECT `+tenantAccessCols+` FROM tenants WHERE id=?`, r.TenantID))
+	r, t, err := approvableSwapTx(tx, requestID, now)
 	if err != nil {
 		return nil, err
 	}

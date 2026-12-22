@@ -152,8 +152,9 @@ export const api = {
   getPoolDeletePreview: (id, opts) => request('GET', `/api/pools/${encodeURIComponent(id)}/delete-preview`, undefined, opts),
   postPoolMembershipPreview: (id, accountIds, opts) =>
     request('POST', `/api/pools/${encodeURIComponent(id)}/membership-preview`, { accountIds }, opts),
-  getTenantPoolUnbindPreview: (tenantId, poolId, opts) =>
-    request('GET', `/api/tenants/${encodeURIComponent(tenantId)}/pools/${encodeURIComponent(poolId)}/unbind-preview`, undefined, opts),
+  getTenantPoolUnbindPreview: (tenantId, poolId, others = [], opts) =>
+    request('GET', `/api/tenants/${encodeURIComponent(tenantId)}/pools/${encodeURIComponent(poolId)}/unbind-preview${
+      others.length ? '?' + new URLSearchParams(others.map(id => ['with', id])) : ''}`, undefined, opts),
   getImportReceipt: (batchId, opts) => request('GET', `/api/accounts/import-receipts/${encodeURIComponent(batchId)}`, undefined, opts),
   listSwapRequests: (params, opts) => request('GET', `/api/swap-requests${query(params)}`, undefined, opts),
   swapTargets: (id, opts) => request('GET', `/api/swap-requests/${encodeURIComponent(id)}/targets`, undefined, opts),

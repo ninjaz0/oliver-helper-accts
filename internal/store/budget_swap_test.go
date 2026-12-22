@@ -180,6 +180,18 @@ func TestSwapTargetsMatchApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A suspended user cannot be approved, so nothing may be offered.
+	setStatus := func(status string) {
+		t.Helper()
+		if _, err := st.db.Exec(`UPDATE tenants SET status=? WHERE id=?`, status, tenant); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setStatus("suspended")
+	if _, err := st.SwapTargets(req.ID); !errors.Is(err, ErrForbidden) {
+		t.Fatal("offered targets for a suspended user", err)
+	}
+	setStatus("active")
 	targets, err := st.SwapTargets(req.ID)
 	if err != nil || len(targets) != len(ids)-1 {
 		t.Fatal(targets, err)

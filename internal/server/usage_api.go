@@ -219,7 +219,7 @@ func (s *Server) handleUsageSummary(w http.ResponseWriter, r *http.Request, a au
 	}
 	out := usageSummaryResponse{
 		Enabled:      s.usageStore != nil && s.usageEnabled(),
-		Available:    s.usageStore != nil || !s.usageEnabled(),
+		Available:    s.usageAvailable(),
 		From:         formatUsageMs(f.FromMs),
 		To:           formatUsageMs(f.ToMs),
 		Timezone:     f.Timezone,
@@ -661,4 +661,10 @@ func (s *Server) handleAdminTenantUsageErase(w http.ResponseWriter, r *http.Requ
 	}
 	log.Printf("usage erasure requested for tenant %s (cutoff %s, already pending %v)", id, cutoff, req.AlreadyPending)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tenantId": id, "status": "pending", "erasedBefore": cutoff})
+}
+
+// usageAvailable is false when the store should be open but is not. That is a
+// fault, unlike collection being turned off.
+func (s *Server) usageAvailable() bool {
+	return s.usageStore != nil || !s.usageOn && !s.usageFailed
 }

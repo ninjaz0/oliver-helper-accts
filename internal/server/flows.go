@@ -113,6 +113,24 @@ func (m *flowManager) cancelDeviceFlow(flowID string) bool {
 	return f.Status == "cancelled"
 }
 
+// cancelForSession finds, cancels and reads a flow under one lock, so expiry
+// cleanup in between cannot turn a vanished flow into a confirmed cancellation.
+func (m *flowManager) cancelForSession(flowID, session string) (phase string, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f := m.devices[flowID]
+	if f == nil || f.exclusive != nil && f.exclusive.session != session {
+		return "", false
+	}
+	if f.Status == "pending" {
+		f.Status = "cancelled"
+		if f.cancel != nil {
+			f.cancel()
+		}
+	}
+	return f.Status, true
+}
+
 // claimDeviceFlowForCompletion atomically transitions pending -> completing so a concurrent
 // cancel cannot race with OAuth token exchange and vault persistence.
 func (m *flowManager) claimDeviceFlowForCompletion(flowID string) (label, proxy, dispatchMode string, maxShared int, reauthID string, ok bool) {

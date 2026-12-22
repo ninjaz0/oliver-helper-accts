@@ -229,7 +229,7 @@ func (s *Server) handleBudgets(w http.ResponseWriter, r *http.Request, a authCtx
 		}
 		rows = append(rows, row)
 	}
-	resp := map[string]any{"budgets": rows, "enabled": s.usageOn && s.usageStore != nil}
+	resp := map[string]any{"budgets": rows, "enabled": s.usageOn && s.usageStore != nil, "available": s.usageAvailable()}
 	if admin {
 		cal, ids, err := s.store.PublishedBudget()
 		if err != nil {

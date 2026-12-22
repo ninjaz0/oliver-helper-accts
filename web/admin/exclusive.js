@@ -82,7 +82,7 @@ const cancel = '<button type="button" class="btn" id="exclusive-cancel">取消</
 const errorBox = '<div class="form-error" role="alert" id="exclusive-error" hidden></div>';
 
 export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModal, toast, refreshState,
-  openConfirmDialog, pollDeviceFlow, cancelDeviceFlow, stopDeviceFlowPoll, setModalLocked, showList, redraw, clock }) {
+  openConfirmDialog, pollDeviceFlow, cancelDeviceFlow, stopDeviceFlowPoll, setModalLocked, showList, focusCard, redraw, clock }) {
   const checks = new Map();
   function render(snap, total) {
     const slot = $('#exclusive-slot', workspace);
@@ -220,6 +220,10 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
           $('#exclusive-cancel').disabled = false;
           setModalLocked(false);
           setBusy(submit, false);
+          if (unsure) {
+            submit.textContent = '已核对未保存，重新提交';
+            refreshState(true);
+          }
         }
       }
     };
@@ -240,7 +244,14 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
     openModal('确认账号授权', `<div class="form-stack">
       ${saved ? '<div class="banner banner--info"><div class="banner__body">录入资料已保存并开始计时。授权未完成也可稍后从列表继续。</div></div>' : ''}
       <div id="exclusive-flow" class="form-stack">正在获取设备码…</div>${errorBox}</div>`,
-      '<button type="button" class="btn" id="exclusive-cancel">关闭</button>', { onClose: () => { stopCountdown(); return refreshState(true); } });
+      '<button type="button" class="btn" id="exclusive-cancel">关闭</button>', {
+        async onClose() {
+          stopCountdown();
+          const result = await refreshState(true);
+          if (saved) focusCard(id);
+          return result;
+        },
+      });
     const box = $('#exclusive-flow');
     const err = $('#exclusive-error');
     const closeBtn = $('#exclusive-cancel');
@@ -255,7 +266,8 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       closeBtn.textContent = '返回列表';
       closeBtn.onclick = closeModal;
     };
-    const failed = (message) => ended(`${targetEmail} 的录入记录已保留，本次授权未完成。可从列表重新发起。`, message);
+    const failed = (message, unsure) => ended(unsure ? `${targetEmail} 的录入记录已保留，授权结果待核对。`
+      : `${targetEmail} 的录入记录已保留，本次授权未完成。可从列表重新发起。`, message);
     try {
       const res = await api.authorizeExclusive(id);
       const url = safeOAuthURL(res.verificationUrl);

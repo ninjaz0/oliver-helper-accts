@@ -168,16 +168,30 @@ func loadImportBatchTx(tx *sql.Tx, actorKey, batchID string) ([]ImportReceiptIte
 	return out, rows.Err()
 }
 
-// closeInterruptedImports settles batches left open by a server that stopped.
+// SettleImportBatch closes a batch that will not receive more results.
+func (s *Store) SettleImportBatch(actorKey, batchID string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := closeInterruptedImports(tx, strings.TrimSpace(actorKey), strings.TrimSpace(batchID), s.now().Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// closeInterruptedImports settles one batch, or with an empty batch ID every
+// batch left open by a server that stopped.
 // Entries run in order, so only those up to the first one after the last
 // recorded result can have been in progress. Later entries never started.
-func closeInterruptedImports(tx *sql.Tx, now int64) error {
+func closeInterruptedImports(tx *sql.Tx, actorKey, batchID string, now int64) error {
 	_, err := tx.Exec(`WITH done AS (
 		SELECT actor_key a, client_batch_id b, coalesce(max(item_index) FILTER (WHERE status<>'pending'),-1)+1 AS last
-		FROM import_receipts GROUP BY 1,2)
-	UPDATE import_receipts SET updated_at=?,
+		FROM import_receipts WHERE ?1='' OR client_batch_id=?1 AND actor_key=?2 GROUP BY 1,2)
+	UPDATE import_receipts SET updated_at=?3,
 		status=CASE WHEN item_index<=last THEN 'interrupted' ELSE 'unknown' END,
 		detail=CASE WHEN item_index<=last THEN '服务中断，请在账号列表核对' ELSE '服务中断，未处理' END
-	FROM done WHERE status='pending' AND actor_key=a AND client_batch_id=b`, now)
+	FROM done WHERE status='pending' AND actor_key=a AND client_batch_id=b`, batchID, actorKey, now)
 	return err
 }

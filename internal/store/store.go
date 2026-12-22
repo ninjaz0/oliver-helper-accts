@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -243,6 +244,17 @@ func (s *Store) initialize() error {
 	addedUserKind := false
 	addedDeviceCard := false
 	addedExhaustion := false
+	// Development builds created this table without the interrupted status.
+	// It holds a week of diagnostics at most and no released version has it.
+	var oldReceipts bool
+	if err := tx.QueryRow(`SELECT count(*)>0 FROM sqlite_master WHERE name='import_receipts' AND sql NOT LIKE '%interrupted%'`).Scan(&oldReceipts); err != nil {
+		return err
+	}
+	if oldReceipts {
+		if _, err := tx.Exec(`DROP TABLE import_receipts`); err != nil {
+			return err
+		}
+	}
 	// Existing tables need their columns before schema.sql installs indexes.
 	// Keep DDL, the vault check and backfill atomic even on a wrong key.
 	for _, column := range append([]struct{ table, name, ddl string }{
@@ -393,7 +405,7 @@ func (s *Store) initialize() error {
 	if s.installationID, err = ensureInstallationID(tx); err != nil {
 		return err
 	}
-	if err := closeInterruptedImports(tx, s.now().Unix()); err != nil {
+	if err := closeInterruptedImports(tx, "", "", s.now().Unix()); err != nil {
 		return err
 	}
 	// Legacy accounts carry dispatch_mode='' (or only the column default when
@@ -937,7 +949,8 @@ type TenantInput struct {
 	Pools               []TenantPoolInput
 	Mode                *TenantModeConfig // nil keeps the stored access mode
 	// UnbindDigests maps each pool being unbound to the impact the
-	// administrator reviewed. The update is refused if any impact has changed.
+	// administrator reviewed. nil skips the check. Otherwise the update is
+	// refused if an impact has changed or an unbound pool was not reviewed.
 	UnbindDigests map[string]string
 	// IsAdmin also grants web Admin Console access with this account's
 	// credentials. nil keeps the stored value on update (false on create).
@@ -1142,12 +1155,18 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	if err != nil {
 		return nil, err
 	}
-	for pool, digest := range in.UnbindDigests {
-		if _, bound := current[pool]; !bound {
-			continue // already unbound, so nothing is left to lose
+	if in.UnbindDigests != nil && pools != nil {
+		var removed []string
+		for pool := range current {
+			if !slices.ContainsFunc(pools, func(p TenantPoolInput) bool { return p.PoolID == pool }) {
+				removed = append(removed, pool)
+			}
 		}
-		if err := confirmUnbindTx(tx, id, pool, digest, now); err != nil {
-			return nil, err
+		slices.Sort(removed)
+		for _, pool := range removed {
+			if err := confirmUnbindTx(tx, id, pool, in.UnbindDigests[pool], removed, now); err != nil {
+				return nil, err
+			}
 		}
 	}
 	// A configured login account can never be cleared; an empty input keeps it.

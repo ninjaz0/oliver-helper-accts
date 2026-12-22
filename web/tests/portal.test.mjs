@@ -192,6 +192,22 @@ test('grant and swap permissions wait for both responses and obey known stops in
       assert.equal(read().b.canGrant, !pool);
     }
   }
+  // A later poll that loses permissions applies the loss before budgets arrive.
+  s = { tenantId: 't', controller: new AbortController(), eligibleUntil: now + 60000, eligibility: { a: allow, b: allow, c: allow } };
+  budget = Promise.withResolvers();
+  rules = Promise.withResolvers();
+  let redraws = 0;
+  const losing = syncBudgets(s, clock, () => redraws++);
+  rules.resolve({ tenantId: 't', eligibility: { a: { canGrant: false, canSwapOut: true, reason: '已用尽' }, b: allow, d: allow } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(redraws, 1);
+  assert.deepEqual([eligibility(s, ctx).a.canGrant, eligibility(s, ctx).a.canSwapOut, eligibility(s, ctx).a.reason], [false, true, '已用尽']);
+  assert.ok(eligibility(s, ctx).b.canGrant);
+  assert.equal(eligibility(s, ctx).c, undefined);
+  assert.equal(eligibility(s, ctx).d, undefined, 'a new permission waits for the complete pair');
+  budget.resolve({ budgets: [] });
+  await losing;
+  assert.ok(eligibility(s, ctx).d.canGrant);
   // A later poll keeps the previous answer, except for a stop it reports.
   s = { tenantId: 't', controller: new AbortController(), eligibleUntil: now + 60000, eligibility: { a: allow, b: allow } };
   budget = Promise.withResolvers();

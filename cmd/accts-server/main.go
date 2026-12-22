@@ -180,19 +180,19 @@ func resolveUsageEnabled(flagSet, flagVal bool, env string) (bool, error) {
 // path, invalid timezone, damaged key metadata) only disables usage
 // statistics: it never blocks the licensing core from starting. When usage
 // collection is disabled and usage.db does not exist yet it is not created.
-func openUsageStore(dataDir, installationID string, keyCheck usagestore.KeyCheckFunc, timezone string, enabled bool) *usagestore.Store {
+func openUsageStore(dataDir, installationID string, keyCheck usagestore.KeyCheckFunc, timezone string, enabled bool) (us *usagestore.Store, failed bool) {
 	path := filepath.Join(dataDir, "usage.db")
 	if !enabled {
 		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-			return nil
+			return nil, false
 		}
 	}
 	us, err := usagestore.Open(path, installationID, keyCheck, usagestore.Config{PlatformTimezone: timezone})
 	if err != nil {
 		log.Printf("警告: 用量库初始化失败，已降级关闭用量统计（主授权服务正常运行）: %s", oauth.SanitizeError(err))
-		return nil
+		return nil, true
 	}
-	return us
+	return us, false
 }
 
 func quotaSampleFrom(accountID string, sampledAt int64, q store.QuotaSnapshot) usagestore.QuotaSample {
@@ -364,7 +364,7 @@ func run() error {
 	// the single accts.db connection that serves leases and heartbeats. It is
 	// optional: if it cannot be opened, usage statistics are disabled and the
 	// licensing core keeps serving (usageStore == nil).
-	usageStore := openUsageStore(*dataDir, st.InstallationID(), v.UsageDedupKeyCheck, strings.TrimSpace(*usageTZ), usageEnabled)
+	usageStore, usageFailed := openUsageStore(*dataDir, st.InstallationID(), v.UsageDedupKeyCheck, strings.TrimSpace(*usageTZ), usageEnabled)
 	if usageStore != nil {
 		defer usageStore.Close()
 		// Both hooks are non-blocking hand-offs to usage.db's bounded queues.
@@ -433,6 +433,7 @@ func run() error {
 		UsageStore:    usageStore,
 		Vault:         v,
 		UsageEnabled:  &usageEnabled,
+		UsageFailed:   usageFailed,
 	})
 	if !usageEnabled {
 		log.Println("Token 用量采集已由服务端停用 (-usage-enabled=false)")

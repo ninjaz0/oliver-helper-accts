@@ -1,6 +1,7 @@
 package server
 
 import (
+	"database/sql"
 	"io"
 	"net/http"
 	"strings"
@@ -178,5 +179,35 @@ func TestImportRepeatedAfterLostReply(t *testing.T) {
 	}
 	if imports != 1 {
 		t.Fatal("accounts", imports)
+	}
+}
+
+// Once a result cannot be saved, a restart can no longer tell which entries
+// were started. Nothing more may be imported, and the lost one needs review.
+func TestImportStopsWhenAReceiptIsLost(t *testing.T) {
+	e := newUsageEnv(t, usageEnvOpts{})
+	db, err := sql.Open("sqlite", e.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TRIGGER lost BEFORE UPDATE ON import_receipts WHEN NEW.status='committed' AND NEW.item_index=1
+		BEGIN SELECT RAISE(ABORT,'disk'); END`); err != nil {
+		t.Fatal(err)
+	}
+	body := map[string]any{"clientBatchId": "b", "payload": `[{"access_token":"at-1","refresh_token":"rt-1"},{"access_token":"at-2","refresh_token":"rt-2"},{"access_token":"at-3","refresh_token":"rt-3"}]`}
+	got := controlRequest(t, e.gatewayFixture, "admin-session", http.MethodPost, "/api/accounts/import", body, http.StatusOK)
+	if len(rowsOf(t, got, "imported")) != 2 || len(rowsOf(t, got, "failed")) != 1 {
+		t.Fatal(got)
+	}
+	receipt := controlRequest(t, e.gatewayFixture, "admin-session", http.MethodGet, "/api/accounts/import-receipts/b", nil, http.StatusOK)
+	for i, want := range []string{"committed", "interrupted", "failed"} {
+		if status := rowsOf(t, receipt, "items")[i]["status"]; status != want {
+			t.Fatalf("item %d: %v, want %s", i, status, want)
+		}
+	}
+	snap, err := e.store.BuildSnapshot("platform", "", "", nil)
+	if err != nil || len(snap.Accounts) != 2 {
+		t.Fatal("imported after the receipt was lost", len(snap.Accounts), err)
 	}
 }

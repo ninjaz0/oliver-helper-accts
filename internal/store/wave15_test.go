@@ -175,3 +175,29 @@ func TestImportReceiptsSettleAfterRestart(t *testing.T) {
 		}
 	}
 }
+
+// Development databases have the table without the interrupted status.
+func TestImportReceiptsReplaceDevelopmentTable(t *testing.T) {
+	s := newPoolFixture(t).st
+	var ddl string
+	if err := s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE name='import_receipts'`).Scan(&ddl); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`DROP TABLE import_receipts;` + strings.Replace(ddl, ",'interrupted'", "", 1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ReserveImportBatch("admin", "old", 2); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := s.initialize(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := s.ReserveImportBatch("admin", "new", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkImportItem("admin", "new", 0, ImportReceiptInterrupted, "", ""); err != nil {
+		t.Fatal(err)
+	}
+}

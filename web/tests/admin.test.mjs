@@ -31,7 +31,7 @@ const state = api.state;
 api.state = function initialRead(opts) {
   return api.state === initialRead ? new Promise(() => {}) : api.state(opts);
 };
-const { matchesSearch, sortByExpiry, adminAlerts, describeImpact, pageQuery, reportChanges, preserveView, renderSwapRequests, historyFilters, movePage, markPendingRows, runRow, nextGrantExpiry, renderGrants, poolOccupancy, swapTargetField } = await import('../admin/app.js');
+const { matchesSearch, sortByExpiry, adminAlerts, describeImpact, pageQuery, reportChanges, preserveView, renderSwapRequests, historyFilters, movePage, markPendingRows, runRow, nextGrantExpiry, renderGrants, poolOccupancy, poolProblems, auditQuery, swapTargetField } = await import('../admin/app.js');
 api.state = state;
 
 test('poll restores the same entity/action, horizontal scroll, viewport and selection', () => {
@@ -199,6 +199,21 @@ test('grant deadlines skip permanent and past grants, and sticky cells identify 
 test('pool occupancy counts accounts separately from grants and missing data', () => {
   const accounts = new Map([['a', { activeGrants: 3 }], ['b', { activeGrants: 0 }]]);
   assert.equal(poolOccupancy(['a', 'b', 'c'], accounts), '已占用 1 个 · 未占用 1 个 · 共 3 份授权 · 待核对 1 个');
+});
+
+test('pool problems are counted by reason', () => {
+  const alerts = new Map([['pool:a', '封禁'], ['pool:b', '封禁'], ['pool:c', '需重登'], ['exclusive:d', 'x']]);
+  assert.match(poolProblems(['a', 'b', 'c', 'd'], alerts), /异常 3 个 · 封禁 2，需重登 1/);
+  assert.equal(poolProblems(['d'], alerts), '');
+});
+
+test('audit search accepts the words that the page shows', () => {
+  const tenants = [{ id: 'ten_1', name: '张三' }];
+  assert.equal(auditQuery('更新用户', tenants), '更新租户');
+  assert.equal(auditQuery('系统任务', tenants), 'scheduler');
+  assert.equal(auditQuery('张三', tenants), 'ten_1');
+  assert.equal(auditQuery('管理员 张三', tenants), 'ten_1');
+  assert.equal(auditQuery('acc_9', tenants), 'acc_9');
 });
 
 test('review shows escaped diagnostics and decision time', () => {

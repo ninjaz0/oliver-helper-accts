@@ -339,3 +339,60 @@ func TestLegacySwapAuditRecoversMatchingNote(t *testing.T) {
 		t.Fatal(logs, err)
 	}
 }
+
+// Two pools cover one account. Each unbinding alone keeps the grant alive.
+func TestUnbindReviewCoversTheWholeEdit(t *testing.T) {
+	f := newPoolFixture(t)
+	account, other := f.account("both", GrantShare), f.account("later", GrantShare)
+	one, two, late := f.pool("one", account), f.pool("two", account), f.pool("late", other)
+	tenant := f.tenant("joint", TenantPoolInput{PoolID: one}, TenantPoolInput{PoolID: two})
+	device := f.device(tenant)
+	if _, _, err := f.st.CreateShareGrantTerm(account, device, tenant, GrantTerm{FollowPoolExpiry: true}, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	preview := func(pool string, others ...string) PoolImpact {
+		t.Helper()
+		p, err := f.st.PreviewTenantPoolUnbind(tenant, pool, others...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	if alone := preview(one); len(alone.Active) != 0 {
+		t.Fatal(alone)
+	}
+	a, b := preview(one, two), preview(two, one)
+	if len(a.Active) != 1 || len(b.Active) != 1 {
+		t.Fatal("joint loss not shown", a, b)
+	}
+	save := func(digests map[string]string, pools ...TenantPoolInput) error {
+		return f.st.UpdateTenant(tenant, TenantInput{Name: "joint", MaxDevices: 3, Pools: append([]TenantPoolInput{}, pools...), UnbindDigests: digests}, "platform")
+	}
+	bound := func() int {
+		t.Helper()
+		var n int
+		if err := f.st.db.QueryRow(`SELECT count(*) FROM tenant_pools WHERE tenant_id=?`, tenant).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	var conflict *PoolConflict
+	// Reviewed one at a time, the loss was never shown.
+	if err := save(map[string]string{one: preview(one).ImpactDigest, two: preview(two).ImpactDigest}); !errors.As(err, &conflict) || bound() != 2 {
+		t.Fatal(err, bound())
+	}
+	// Somebody binds another pool while the reviewed edit is open.
+	if err := save(nil, TenantPoolInput{PoolID: one}, TenantPoolInput{PoolID: two}, TenantPoolInput{PoolID: late}); err != nil {
+		t.Fatal(err)
+	}
+	reviewed := map[string]string{one: a.ImpactDigest, two: b.ImpactDigest}
+	if err := save(reviewed); !errors.As(err, &conflict) || conflict.Impact.PoolID != late || bound() != 3 {
+		t.Fatal(err, conflict, bound())
+	}
+	if err := save(map[string]string{}, TenantPoolInput{PoolID: one}, TenantPoolInput{PoolID: two}); !errors.As(err, &conflict) || bound() != 3 {
+		t.Fatal("an edit that removes nothing on screen dropped a new binding", err)
+	}
+	if err := save(reviewed, TenantPoolInput{PoolID: late}); err != nil || bound() != 1 {
+		t.Fatal(err, bound())
+	}
+}

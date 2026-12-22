@@ -590,6 +590,10 @@ export async function syncBudgets(s, clock, redraw) {
     }),
     api.getBudgetEligibility(s.tenantId, opts).then(res => {
       if (res.tenantId !== s.tenantId || !res.eligibility) throw new Error('资格不匹配');
+      if (!opts.signal.aborted && s.eligibility) {
+        s.eligibility = withoutRevoked(s.eligibility, res.eligibility);
+        redraw();
+      }
       return res.eligibility;
     }),
   ]);
@@ -602,6 +606,15 @@ export async function syncBudgets(s, clock, redraw) {
     s.eligibleUntil = started + 60000;
   }
   redraw();
+}
+
+// Keep only the permissions that both answers give.
+function withoutRevoked(old, latest) {
+  return Object.fromEntries(Object.entries(old).filter(([id]) => latest[id]).map(([id, rule]) => {
+    const next = latest[id];
+    const lost = rule.canGrant && !next.canGrant || rule.canSwapOut && !next.canSwapOut;
+    return [id, lost ? { ...next, canGrant: rule.canGrant && next.canGrant, canSwapOut: rule.canSwapOut && next.canSwapOut } : rule];
+  }));
 }
 
 export function eligibleAccounts(ctx, rules, budgets) {

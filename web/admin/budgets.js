@@ -182,6 +182,8 @@ export function createBudgetAdmin(ui) {
       .map(f => `<div class="budget-notice">${esc(tenants.get(f.tenantId) || '')} · ${esc(f.name)} · ${budgetTime(f.firstAt)} 首次采集超时
         <button type="button" class="btn btn--sm" data-retry-start="${esc(f.deviceId)}">允许重试</button></div>`).join('');
     $('#budget-disabled').hidden = result.enabled !== false;
+    $('#budget-disabled').textContent = result.available === false
+      ? '用量库打开失败，暂时无法核对或执行额度。请查看服务端日志。' : '用量采集已停用，执行前请先恢复采集。';
     $('#budget-rows').innerHTML = rows.length
       ? rows.map(b => {
         if (b.resetAt && b.resetAt * 1000 <= now && b.state !== 'off') {
