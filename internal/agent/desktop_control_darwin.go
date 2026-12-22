@@ -89,7 +89,18 @@ func isPlatformDesktopAppRunning() bool {
 	return C.desktopList(&apps[0], 1) != 0
 }
 
-func (c *MacDesktopController) StopRunning() ([]DesktopApp, error) {
+// macDesktopController only manages desktop apps in the current login session.
+type macDesktopController struct {
+	GracefulTimeout time.Duration
+}
+
+func newPlatformDesktopController() DesktopController {
+	// ChatGPT can take several seconds to quit even when idle. If it quits
+	// after we gave up, it stays closed like one that its user has closed.
+	return &macDesktopController{GracefulTimeout: 15 * time.Second}
+}
+
+func (c *macDesktopController) StopRunning(bool) ([]DesktopApp, error) {
 	var entries [16]C.ACCTSDesktop
 	n := int(C.desktopList(&entries[0], C.int(len(entries))))
 	if n < 0 {
@@ -134,7 +145,7 @@ func (c *MacDesktopController) StopRunning() ([]DesktopApp, error) {
 	return stopped, nil
 }
 
-func (*MacDesktopController) Relaunch(apps []DesktopApp) error {
+func (*macDesktopController) Relaunch(apps []DesktopApp) error {
 	defer invalidateDesktopRunningCache()
 	var errs []error
 	for _, app := range apps {

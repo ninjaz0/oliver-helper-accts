@@ -5,15 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 var errDesktopBusy = errors.New("ChatGPT 尚未退出，退出后将自动重试")
 
-// All fields except io are protected by lifeMu. Relaunch requests are deliberately
+// All fields except io and asked are protected by lifeMu. Relaunch requests are deliberately
 // process-local: a new login session must never replay an old request to open an app.
 type desktopTransition struct {
 	firstLease *leaseDelivery
+	asked      atomic.Bool // An operation of the user is running. Set with opMu held.
+	chosen     bool        // The user started the current stream and is waiting for its login.
 	io         sync.Mutex
 	phase      string
 	retry      bool
@@ -44,7 +47,9 @@ func (c *Core) desktopStatusLocked() string {
 // Called with lifeMu. Do not hold file/lifecycle locks while asking another
 // application to quit. Stop, expiry and connection replacement can preempt us.
 // The returned function runs after the last local write with lifeMu held.
-func (c *Core) enterDesktopLocked(request context.Context, phase string) (func(), error) {
+// Pass interrupt if the user waits for the change or the current login is over.
+// Merely losing contact with the server must not cost them a running task.
+func (c *Core) enterDesktopLocked(request context.Context, phase string, interrupt bool) (func(), error) {
 	t := &c.desk
 	epoch := c.life.Epoch
 	ctx := c.runCtx
@@ -75,7 +80,7 @@ func (c *Core) enterDesktopLocked(request context.Context, phase string) (func()
 	var stopped []DesktopApp
 	var err error
 	if ctx.Err() == nil && request.Err() == nil && (running || c.DesktopRunning()) {
-		stopped, err = c.Desktop.ctrl.StopRunning()
+		stopped, err = c.Desktop.ctrl.StopRunning(interrupt)
 		if err == nil && c.DesktopRunning() {
 			err = errDesktopBusy
 		}
@@ -196,6 +201,7 @@ func (c *Core) resumeDesktop(ctx context.Context) {
 		c.opMu.Unlock()
 		return
 	}
+	t.asked.Store(t.retry)
 	t.phase, t.personal, t.cloud, t.retry = "", "", "", false
 	epoch := c.life.Epoch
 	pending := c.life.PendingReturn != nil
@@ -216,7 +222,7 @@ func (c *Core) resumeDesktop(ctx context.Context) {
 		c.stopDaemonLocked()
 		c.lifeMu.Lock()
 		if phase == "waiting_cleanup" {
-			err = c.cleanup(c.daemon)
+			err = c.cleanup(c.daemon, false)
 			if t.phase == "waiting_cleanup" {
 				t.personal = slot
 			}
@@ -235,6 +241,7 @@ func (c *Core) resumeDesktop(ctx context.Context) {
 		raw, _ := json.Marshal(map[string]string{"source": source, "id": slot})
 		_, err = c.switchAccount(ctx, raw)
 	}
+	t.asked.Store(false)
 	c.opMu.Unlock()
 	if err != nil && !errors.Is(err, errDesktopBusy) {
 		c.mu.Lock()
@@ -251,7 +258,7 @@ func (c *Core) switchPersonal(ctx context.Context, d *Daemon, w *CodexWriter, sl
 	if err := c.verifyFiles(d); err != nil {
 		return meta, err
 	}
-	finish, err := c.enterDesktopLocked(ctx, "personal")
+	finish, err := c.enterDesktopLocked(ctx, "personal", true)
 	if err != nil {
 		if errors.Is(err, errDesktopBusy) {
 			c.desk.personal = slot

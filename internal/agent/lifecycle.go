@@ -275,7 +275,7 @@ func (c *Core) initializeLocal() error {
 			return nil
 		}
 		if p.ReceiptStatus == "returned" {
-			if err := c.cleanup(d); err != nil {
+			if err := c.cleanup(d, true); err != nil {
 				return err
 			}
 			if len(c.life.Conflicts) > 0 || c.life.Op != nil {
@@ -300,7 +300,7 @@ func (c *Core) initializeLocal() error {
 	if d.state.Returning && c.life.PendingReturn == nil {
 		c.queueReturn(d.state, "user_return")
 	}
-	return c.cleanup(d)
+	return c.cleanup(d, false)
 }
 
 func baseline(auth, cfg []byte) HomeBaseline {
@@ -387,15 +387,16 @@ func (c *Core) beginOp(kind, gid string, homes []string) error {
 
 // cleanup is resumable even if the previous process never ran a shutdown
 // handler. Pin expected originals before consuming any backup or marker.
-func (c *Core) cleanup(d *Daemon) error {
+// ended means that the hosted login is over, not just out of contact.
+func (c *Core) cleanup(d *Daemon, ended bool) error {
 	c.freezeUsage()
 	c.confirm = nil
-	return c.restoreHomes(d, false)
+	return c.restoreHomes(d, false, ended || c.desk.asked.Load())
 }
 
 // restoreHomes is also used within a confirmed identity change. In that case
 // the caller already owns the desktop transition and the new confirmation.
-func (c *Core) restoreHomes(d *Daemon, desktopHeld bool) error {
+func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt bool) error {
 	if c.invalidLife {
 		return errors.New(badState)
 	}
@@ -431,10 +432,10 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld bool) error {
 		}
 	}
 	if len(changing) > 0 && !desktopHeld {
-		if c.desk.phase == "waiting_cleanup" && !c.desk.retry {
+		if c.desk.phase == "waiting_cleanup" && !c.desk.retry && !interrupt {
 			return c.saveLife()
 		}
-		finish, err := c.enterDesktopLocked(context.Background(), "cleanup")
+		finish, err := c.enterDesktopLocked(context.Background(), "cleanup", interrupt)
 		if errors.Is(err, errDesktopBusy) {
 			return c.saveLife()
 		}

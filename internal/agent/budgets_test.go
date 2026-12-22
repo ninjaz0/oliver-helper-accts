@@ -33,7 +33,7 @@ func TestSuccessfulPushRetiresPreviousBudgetCleanup(t *testing.T) {
 	if ack, err := stream.apply(t.Context(), push); err != nil || !ack.OK {
 		t.Fatal(ack, err)
 	}
-	if err := c.cleanup(stream.d); err != nil {
+	if err := c.cleanup(stream.d, false); err != nil {
 		t.Fatal(err)
 	}
 	c.connectionState, c.lastError = "disconnected", errVerdict.Error()

@@ -516,6 +516,9 @@ func TestDesktopShowsOneRecoveryAction(t *testing.T) {
 		if phase == "waiting_cleanup" && !strings.Contains(v.Notices[0].Text, "云端已停用") {
 			t.Fatal("cloud receipt missing")
 		}
+		if phase == "install" && !strings.Contains(v.Notices[0].Text, "自动重新打开") {
+			t.Fatal("restart not announced")
+		}
 	}
 	s.Lifecycle.Conflicts = map[string]string{"/test": changedLogin}
 	v := BuildSnapshotView(s, time.Now())
@@ -526,6 +529,33 @@ func TestDesktopShowsOneRecoveryAction(t *testing.T) {
 	v = BuildSnapshotView(s, time.Now())
 	if v.StatusText != "托管中" || len(v.Notices) != 0 {
 		t.Fatal("running alone produced a warning")
+	}
+}
+
+// Where ChatGPT cannot ask about running tasks itself, say so beforehand.
+func TestDesktopWarnsAboutTasksWhereItCannotAsk(t *testing.T) {
+	defer func(v bool) { desktopCannotAsk = v }(desktopCannotAsk)
+	idle := LocalSnapshot{Enrolled: true, DesktopRunning: true, ConnectionState: "disconnected", Lifecycle: LifecycleSnapshot{ProtocolVersion: 2, Intent: "stopped"}}
+	waiting := idle
+	waiting.Lifecycle.DesktopPhase = "waiting_cleanup"
+	hosting := LocalSnapshot{Enrolled: true, DesktopRunning: true, ConnectionState: "online", ActiveAccount: ActiveAccountRef{Source: "cloud", ID: "g"}, Lifecycle: LifecycleSnapshot{ProtocolVersion: 2, Phase: "active"}}
+	closed := idle
+	closed.DesktopRunning = false
+	for _, desktopCannotAsk = range []bool{true, false} {
+		for name, tc := range map[string]struct {
+			s    LocalSnapshot
+			warn bool
+		}{"idle": {idle, true}, "waiting": {waiting, true}, "hosting": {hosting, false}, "closed": {closed, false}} {
+			want := tc.warn && desktopCannotAsk
+			v := BuildSnapshotView(tc.s, time.Now())
+			if warned := len(v.Notices) == 1 && strings.Contains(v.Notices[0].Text, "中断"); warned != want {
+				t.Errorf("%s, cannotAsk=%v: %+v", name, desktopCannotAsk, v.Notices)
+			}
+			tc.s.ExclusiveState = &store.ExclusiveState{UserKind: store.UserKindExclusive}
+			if v = BuildSnapshotView(tc.s, time.Now()); v.RestartsDesktop != (want && name == "idle") || name == "idle" && len(v.Notices) != 0 {
+				t.Errorf("exclusive %s, cannotAsk=%v: %v %+v", name, desktopCannotAsk, v.RestartsDesktop, v.Notices)
+			}
+		}
 	}
 }
 

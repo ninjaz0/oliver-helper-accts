@@ -54,6 +54,8 @@ type SnapshotView struct {
 	ExclusivePaused bool `json:"exclusivePaused,omitempty"`
 	// The selected card is on its way to this computer.
 	ExclusiveSwitching bool `json:"exclusiveSwitching,omitempty"`
+	// Taking over the login will cut off tasks running in ChatGPT.
+	RestartsDesktop bool `json:"restartsDesktop,omitempty"`
 }
 
 type AccountSwitcherItem struct {

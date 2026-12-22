@@ -65,6 +65,12 @@ func (a *confirmation) shorten(ends string) bool {
 	}
 	return true
 }
+
+// ended reports that the server's own deadline has passed, as opposed to a
+// confirmation that lapsed without contact.
+func (a *confirmation) ended(now sentAt) bool {
+	return !a.serverEndsAt.IsZero() && !now.wall.Before(a.sent.wall.Add(a.serverEndsAt.Sub(a.serverTime)))
+}
 func (a *confirmation) valid(now sentAt) bool {
 	if a == nil || now.wall.Before(a.last.wall) || now.mono.Before(a.last.mono) {
 		return false
@@ -95,7 +101,7 @@ func (c *Core) deadlineLoop(ctx context.Context) {
 			c.mu.Lock()
 			d := c.daemon
 			c.mu.Unlock()
-			if err := c.cleanup(d); err != nil && !errors.Is(err, context.Canceled) {
+			if err := c.cleanup(d, c.confirm.ended(c.clock())); err != nil && !errors.Is(err, context.Canceled) {
 				c.invalidate()
 			}
 		}
@@ -290,7 +296,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		// A replacement confirmation authorizes only the new grant. A
 		// network failure before delivery cannot extend the displaced login.
 		if !terminal && c.life.ReplacingGrant != "" && c.life.Op == nil {
-			if e := c.cleanup(d); e != nil {
+			if e := c.cleanup(d, true); e != nil {
 				c.lifeMu.Unlock()
 				return e
 			}
@@ -312,7 +318,8 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			if errors.Is(err, errVerdict) && len(c.life.Conflicts) == 0 || cert || budgetStop {
 				c.life.TargetGrant = nil
 			}
-			if e := c.cleanup(d); e != nil {
+			// An outdated server says nothing about the grant.
+			if e := c.cleanup(d, terminal && status != 404); e != nil {
 				err = e
 			}
 			// The existing revoked notification asserts that local cleanup
@@ -885,7 +892,10 @@ func (s *v2Stream) apply(ctx context.Context, m hub.ServerMessage) (hub.AgentMes
 		if st.Mode == "lease" && st.GrantID != "" && st.GrantID != m.GrantID {
 			return ack, errVerdict
 		}
-		finish, err := c.enterDesktopLocked(ctx, "install")
+		// Moving on from a hosted login is part of hosting. Taking over again
+		// by itself, say when the network returns, is not worth a task.
+		hosted := st.GrantID != "" && !st.OfflineWiped && !st.ReturnWiped
+		finish, err := c.enterDesktopLocked(ctx, "install", hosted || c.desk.chosen)
 		if err != nil {
 			if errors.Is(err, errDesktopBusy) && m.Mode == "lease" && m.GrantID != st.GrantID {
 				c.desk.firstLease = &leaseDelivery{s.epoch, m.GrantID, m.AccountID, m.DeviceSeq, m.Generation}
@@ -898,7 +908,7 @@ func (s *v2Stream) apply(ctx context.Context, m hub.ServerMessage) (hub.AgentMes
 			return ack, errVerdict
 		}
 		if st.GrantID != "" && st.GrantID != m.GrantID && !st.OfflineWiped {
-			if err = c.restoreHomes(d, true); err != nil || !s.current(ctx) || !c.confirm.valid(c.clock()) {
+			if err = c.restoreHomes(d, true, true); err != nil || !s.current(ctx) || !c.confirm.valid(c.clock()) {
 				return ack, errVerdict
 			}
 		}
@@ -928,6 +938,7 @@ func (s *v2Stream) apply(ctx context.Context, m hub.ServerMessage) (hub.AgentMes
 	}
 	c.life.Op = nil
 	c.desk.firstLease = nil
+	c.desk.chosen = false
 	c.confirm.generation = m.Generation
 	if err := c.saveLife(); err != nil {
 		return ack, err

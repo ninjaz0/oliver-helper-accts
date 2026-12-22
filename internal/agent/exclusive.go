@@ -216,6 +216,13 @@ func (c *Core) changeExclusive(ctx context.Context, method string, raw json.RawM
 	// choice, which the server has withdrawn: start again on this one.
 	c.lifeMu.Lock()
 	confirmed := c.life.TargetGrant != nil
+	if !idle && confirmed {
+		st := c.daemon.CurrentState()
+		if c.life.TargetGrant.GrantID != grant || st.OfflineWiped || st.ReturnWiped {
+			// Honor this explicit user click if the live stream delivers the switch.
+			c.desk.chosen = true
+		}
+	}
 	c.lifeMu.Unlock()
 	switch {
 	case !idle && confirmed:

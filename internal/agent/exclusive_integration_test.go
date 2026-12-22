@@ -28,6 +28,7 @@ type exclusiveGateway struct {
 	db             *store.Store
 	sched          *scheduler.Coordinator
 	core           *agent.Core
+	app            *simulatedApp
 	offset         *atomic.Int64
 	tenant         string
 	path, personal string
@@ -221,9 +222,9 @@ func newExclusiveGateway(t *testing.T, cards ...string) (*exclusiveGateway, []st
 	check(os.WriteFile(g.path, []byte(g.personal), 0600))
 	g.core, err = agent.NewCore(dir, "", []string{home})
 	check(err)
-	app := &simulatedApp{}
-	g.core.DesktopRunning = app.running.Load
-	g.core.Desktop = agent.NewDesktopManager(app)
+	g.app = &simulatedApp{}
+	g.core.DesktopRunning = g.app.running.Load
+	g.core.Desktop = agent.NewDesktopManager(g.app)
 	g.core.HostMode = "background"
 	go func() { _ = g.core.Run(t.Context()) }()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
@@ -253,6 +254,34 @@ func TestExclusiveLifecycleGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.wait(t, "", "personal")
+}
+
+// Nobody has to quit ChatGPT to sign in, change the account or sign out, not
+// even where it cannot ask about running tasks, as on Windows.
+func TestExclusiveClicksRestartDesktop(t *testing.T) {
+	g, ids := newExclusiveGateway(t, "first", "second")
+	g.app.running.Store(true)
+	g.app.cannotAsk.Store(true)
+	restarted := func(times int32) {
+		t.Helper()
+		for until := time.Now().Add(5 * time.Second); g.app.opens.Load() != times || !g.app.running.Load(); time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(until) {
+				t.Fatalf("quit %d and opened %d times, want %d: %+v", g.app.quits.Load(), g.app.opens.Load(), times, g.core.Snapshot().Lifecycle)
+			}
+		}
+		if g.app.quits.Load() != times {
+			t.Fatalf("quit %d times for %d changes", g.app.quits.Load(), times)
+		}
+	}
+	g.signIn(t, ids[0])
+	g.wait(t, ids[0], "first")
+	restarted(1)
+	g.call(t, "set_exclusive_current", `{"id":"`+ids[1]+`"}`)
+	g.wait(t, ids[1], "second")
+	restarted(2)
+	g.call(t, "restore_personal", "")
+	g.wait(t, "", "personal")
+	restarted(3)
 }
 
 // A user who switches this computer to a personal login keeps it, even
