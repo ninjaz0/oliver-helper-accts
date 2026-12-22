@@ -33,18 +33,21 @@ export function productPayload(v, current) {
 
 /** What an administrator can do with an order now. */
 export function orderActions(o) {
+  const answer = o.help ? ['answer'] : [];
   if (o.status === 'queued') return o.effect === 'manual' ? ['complete', 'cancel'] : ['cancel'];
-  if (o.effect === 'exclusive' && (o.status === 'active' || o.status === 'aftersale')) return o.reissue ? ['refund'] : ['reissue', 'refund'];
+  if (o.effect === 'exclusive' && (o.status === 'active' || o.status === 'aftersale')) return [...answer, ...(o.reissue ? [] : ['reissue']), 'refund'];
   return [];
 }
 
 const actionText = {
+  answer: ['回复申请', '已回复', '只回复用户并结束这次售后申请，不更换账号，也不退款。补发或退款会自动结束申请。'],
   complete: ['标记完成', '已完成', '确认人工服务已经处理完毕。'],
   cancel: ['取消并退款', '订单已取消，金额已退回', '付款金额按原来的余额类型全额退回。'],
   reissue: ['补发新卡', '已转入补发', '收回当前的卡，按进入售后时的剩余时间补发一张新卡。没有库存时排在队首。'],
   refund: ['退款', '已退款', '按剩余时间比例退回余额，并收回当前的卡。'],
 };
 const alertNames = {
+  order_help: '用户申请售后',
   account_guessing: '账号被反复尝试登录', admin_key_used: '使用了管理密钥', admin_key_failed: '管理密钥登录失败', signup_burst: '邀请码短时间大量注册', large_adjust: '大额手动加款',
   payment_foreign: '收到其他站点的支付通知', payment_mismatch: '付款与充值单不一致', payment_unknown: '付款找不到充值单', refund_unclear: '退款结果不明确', wallet_mismatch: '钱包与流水不一致',
 };
@@ -111,7 +114,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
   const panel = (title, body, extra = '') => `<section class="panel"><div class="panel__head"><h2 class="panel__title">${title}</h2><div class="toolbar">${extra}</div></div>${body}</section>`;
   const orderRow = o => `<tr><td class="mono">${esc(o.id)}<div class="cell-sub">${esc(fmtDateTime(o.paidAt))}</div></td><td>${esc(o.tenantName)}${o.groupName ? `<div class="cell-sub">${esc(o.groupName)}</div>` : ''}</td>
     <td>${esc(o.name)}<div class="cell-sub">${esc(productTerms(o))}</div></td><td class="num">${yuan(o.cash + o.bonus)}${o.refundedCash + o.refundedBonus ? `<div class="cell-sub">已退 ${yuan(o.refundedCash + o.refundedBonus)}</div>` : ''}</td>
-    <td>${badge(orderStatus(o))}<div class="cell-sub">${o.endsAt ? esc(fmtDateTime(o.endsAt)) + ' 到期' : ''}</div></td><td>${esc(o.cardEmail || '—')}</td>
+    <td>${badge(orderStatus(o))}<div class="cell-sub">${o.endsAt ? esc(fmtDateTime(o.endsAt)) + ' 到期' : ''}</div>${o.help ? `<div class="cell-error">申请售后：${esc(o.help)}</div>` : ''}</td><td>${esc(o.cardEmail || '—')}</td>
     <td><div class="row-actions">${button(`data-order="${esc(o.id)}"`, '处理')}</div></td></tr>`;
   const topupRow = t => `<tr><td class="mono">${esc(t.no)}<div class="cell-sub">${esc(fmtDateTime(t.createdAt))}</div></td><td>${esc(t.tenantName)}</td><td class="num">${yuan(t.amount)}</td>
     <td>${badge(topupNames[t.status] || ['待核对', 'neutral'])}${t.problem ? `<div class="cell-error">${esc(t.problem)}</div>` : ''}</td><td class="mono">${esc(t.providerNo || '—')}</td>
@@ -124,7 +127,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       return (o.mismatches?.length ? `<div class="banner banner--danger" role="alert"><div class="banner__body">${o.mismatches.length} 个用户的余额与流水不一致，请先暂停商店再核对：${esc(o.mismatches.map(nameOf).join('、'))}</div></div>` : '') +
         `<div class="kpi-grid">${kpi('今日充值', yuan(o.todayTopups), '北京时间')}${kpi('今日订单', yuan(o.todayOrders), `退款 ${yuan(o.todayRefunds)}`)}
           ${kpi('可售库存', plan(o.stock), '已授权且未分配')}${kpi('排队待交付', plan(o.waiting), `人工服务 ${o.manual}`)}
-          ${kpi('售后中', o.aftersale, `7 天内到期 ${o.endingSoon}`)}${kpi('用户余额合计', yuan(o.balances), `待核对充值 ${o.topupIssues}`)}</div>` +
+          ${kpi('售后中', o.aftersale, `用户申请 ${o.help} · 7 天内到期 ${o.endingSoon}`)}${kpi('用户余额合计', yuan(o.balances), `待核对充值 ${o.topupIssues}`)}</div>` +
         panel('商店设置', `<form id="shop-settings" class="form-stack shop-form" novalidate>
           <label class="checkbox-row"><input type="checkbox" id="set-paused" ${s.paused ? 'checked' : ''}><span>暂停商店。停止下单和充值，已有服务不受影响</span></label>
           <div class="form-grid">${field('set-rebate', '返利比例（%）', input('set-rebate', plain(s.rebateBp), 'inputmode="decimal"'))}${field('set-days', '返利到账天数', input('set-days', s.rebateDays, 'type="number" min="0" max="90"'))}
@@ -283,10 +286,10 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
         ${o.cardEmail ? `<div><dt>账号</dt><dd>${esc(o.cardEmail)}</dd></div>` : ''}${o.endsAt ? `<div><dt>到期</dt><dd>${esc(fmtDateTime(o.endsAt))}</dd></div>` : ''}</dl>
       <h3 class="field__label">处理记录</h3><ul class="shop-events">${detail.events.map(e => `<li><span class="num muted">${esc(fmtDateTime(e.at))}</span> ${esc(e.status === 'queued' ? '等待交付' : orderStatus({ ...o, status: e.status, reissue: false })[0])}
         ${e.note ? ` · ${esc(e.note)}` : ''}</li>`).join('')}</ul>`,
-    '<button type="button" class="btn" data-modal-cancel>关闭</button>' + actions.map(a => `<button type="button" class="btn ${a === 'complete' || a === 'reissue' ? 'btn--primary' : 'btn--ghost-danger'}" data-order-action="${a}">${actionText[a][0]}</button>`).join(''));
+    '<button type="button" class="btn" data-modal-cancel>关闭</button>' + actions.map(a => `<button type="button" class="btn ${a === 'complete' || a === 'reissue' || a === 'answer' ? 'btn--primary' : 'btn--ghost-danger'}" data-order-action="${a}">${actionText[a][0]}</button>`).join(''));
     for (const btn of document.querySelectorAll('[data-order-action]')) btn.onclick = () => {
       const act = btn.dataset.orderAction, [name, done, text] = actionText[act];
-      edit(name + ' · ' + o.tenantName, `<p>${esc(text)}${act === 'refund' && detail.refund ? ` 预计退回 ${yuan(detail.refund.cash + detail.refund.bonus)}。` : ''}</p>${field('o-note', '处理说明', input('o-note', '', 'maxlength="200"'), '记录在订单里')}`, {
+      edit(name + ' · ' + o.tenantName, `<p>${esc(text)}${act === 'refund' && detail.refund ? ` 预计退回 ${yuan(detail.refund.cash + detail.refund.bonus)}。` : ''}</p>${field('o-note', act === 'answer' ? '回复内容' : '处理说明', input('o-note', '', 'maxlength="200"'), act === 'answer' ? '用户会看到' : '记录在订单里')}`, {
         confirm: name, danger: act === 'refund' || act === 'cancel', message: done, build: form => ({ note: value(form, 'o-note').trim() }),
         send: body => api.shopChange('POST', `/orders/${encodeURIComponent(o.id)}/${act}`, body),
       });

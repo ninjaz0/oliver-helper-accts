@@ -340,7 +340,8 @@ type InviteView struct {
 	Invited  int64         `json:"invited"`
 	Pending  int64         `json:"pending"`
 	Earned   int64         `json:"earned"`
-	RebateBP int64         `json:"rebateBp"`
+	RebateBP int64         `json:"rebateBp"` // products may have their own
+	Days     int64         `json:"rebateDays"`
 	Rebates  []RebateEntry `json:"rebates"`
 }
 
@@ -373,7 +374,7 @@ func (s *Store) Invite(tenant string) (InviteView, error) {
 	if err != nil {
 		return v, err
 	}
-	v.RebateBP = set.RebateBP
+	v.RebateBP, v.Days = set.RebateBP, set.RebateDays
 	if err = s.db.QueryRow(`SELECT (SELECT count(*) FROM tenants WHERE invited_by=?1),
  COALESCE((SELECT sum(amount) FROM rebates WHERE tenant_id=?1 AND status='pending'),0),
  COALESCE((SELECT sum(amount) FROM rebates WHERE tenant_id=?1 AND status='paid'),0)`, tenant).Scan(&v.Invited, &v.Pending, &v.Earned); err != nil {

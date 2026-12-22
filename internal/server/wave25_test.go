@@ -101,6 +101,8 @@ func TestAccountLabelLimitKeepsExistingLabelsEditable(t *testing.T) {
 	id := addShareAccount(t, e.store, long)
 	edit := map[string]any{"label": long, "dispatchMode": "lease"}
 	call(http.MethodPatch, "/api/accounts/"+id, edit, http.StatusOK)
+	payload = `{"access_token":"at-label","refresh_token":"rt-label"}`
+	call(http.MethodPost, "/api/accounts/import", map[string]any{"label": long + "x", "reauthAccountId": id, "payload": payload}, http.StatusBadRequest)
 	edit["label"] = long + "x"
 	call(http.MethodPatch, "/api/accounts/"+id, edit, http.StatusBadRequest)
 }

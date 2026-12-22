@@ -62,10 +62,12 @@ export function orderCard(o, canRenew) {
   return `<article class="shop-order"><div class="shop-order__main">
       <div><strong>${esc(o.name)}</strong> <span class="badge badge--${tone}">${esc(label)}</span></div>
       <div class="cell-sub">${esc(times.join(' · '))}</div>
-      <div class="cell-sub">订单号 <span class="mono">${esc(o.id)}</span>${o.cardEmail ? ` · 账号 ${esc(o.cardEmail)}` : ''}</div></div>
+      <div class="cell-sub">订单号 <span class="mono">${esc(o.id)}</span>${o.cardEmail ? ` · 账号 ${esc(o.cardEmail)}` : ''}</div>
+      ${o.help ? `<div class="cell-sub">售后申请处理中：${esc(o.help)}</div>` : ''}${o.helpReply ? `<div class="cell-sub">管理员回复：${esc(o.helpReply)}</div>` : ''}</div>
     <div class="shop-order__side"><strong class="num">${yuan(o.cash + o.bonus)}</strong>
       ${refunded ? `<span class="cell-sub">已退 ${yuan(refunded)}</span>` : ''}
       <div class="row-actions">${o.status === 'queued' ? `<button type="button" class="btn btn--sm" data-cancel-order="${esc(o.id)}">取消并退款</button>` : ''}
+      ${o.effect === 'exclusive' && !o.help && (o.status === 'active' || o.status === 'aftersale') ? `<button type="button" class="btn btn--sm" data-help="${esc(o.id)}">申请售后</button>` : ''}
       ${canRenew ? `<button type="button" class="btn btn--sm btn--primary" data-renew="${esc(o.id)}">续期</button>` : ''}</div></div></article>`;
 }
 
@@ -119,7 +121,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     <div><span class="cell-sub">充值余额</span><span class="num">${yuan(w.cash)}</span></div><div><span class="cell-sub">返利余额</span><span class="num">${yuan(w.bonus)}</span></div></div>`;
 
   const views = {
-    shop: () => load('shop', task => Promise.all([api.shop(task), api.orders({ limit: 100 }, task)]), ([data, list]) => {
+    shop: () => load('shop', task => Promise.all([api.shop(task), api.orders({ status: 'active', limit: 100 }, task)]), ([data, list]) => {
       shop = data; orders = list.orders;
       root.innerHTML = (shop.paused ? '<div class="banner banner--info" role="status"><div class="banner__body">商店维护中，暂时不能下单和充值，已有服务不受影响。</div></div>' : '') +
         panel('商店', shop.products.length ? `<div class="shop-grid">${shop.products.map(p => productCard(p, shop, orders)).join('')}</div>`
@@ -159,7 +161,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       root.innerHTML = panel('邀请好友', v.code && v.status === 'active' ? `<div class="shop-invite">
           <div class="highlight-code"><div><div class="field__hint">我的邀请码</div><div class="highlight-code__val">${esc(v.code)}</div></div>
             <button type="button" class="btn btn--sm" data-copy="${esc(v.code)}">复制</button></div>
-          <p class="field__hint">好友注册时填写此码。好友每笔订单中用充值余额支付的部分，返 ${v.rebateBp / 100}% 到你的返利余额，交付满 7 天后到账。${v.maxUses ? `可邀请 ${v.maxUses} 人，已用 ${v.used} 人。` : ''}</p></div>`
+          <p class="field__hint">好友注册时填写此码。好友每笔订单中用充值余额支付的部分，默认返 ${v.rebateBp / 100}% 到你的返利余额，部分商品比例不同。交付满 ${v.rebateDays} 天后到账。${v.maxUses ? `可邀请 ${v.maxUses} 人，已用 ${v.used} 人。` : ''}</p></div>`
         : `<div class="empty"><div class="empty__title">${v.code ? '你的邀请码已停用' : '还没有邀请码'}</div><div class="empty__desc">${v.code ? '请联系管理员。' : '首笔使用充值余额的订单交付后，会自动获得一个固定邀请码。'}</div></div>`) +
         panel('返利', `<div class="shop-balance"><div><span class="cell-sub">已邀请</span><strong class="num">${v.invited} 人</strong></div>
           <div><span class="cell-sub">待到账</span><span class="num">${yuan(v.pending)}</span></div><div><span class="cell-sub">累计到账</span><span class="num">${yuan(v.earned)}</span></div></div>` +
@@ -270,6 +272,28 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     };
   }
 
+  function requestHelp(o) {
+    open('申请售后', `<form class="form-stack" id="help-form" novalidate><p class="cell-sub">${esc(o.name)} · ${esc(o.cardEmail || o.id)}</p>
+      <div class="field"><label class="field__label" for="help-text">遇到的问题</label><textarea class="textarea" id="help-text" maxlength="200" placeholder="例如无法登录、提示的错误和出现时间"></textarea>
+      <span class="field__hint">管理员会判断重新授权、补发或退款。处理期间服务照常计时，请勿填写密码。</span></div><div class="form-error" role="alert" id="help-error" hidden></div></form>`,
+    '<button type="button" class="btn" data-modal-cancel>取消</button><button type="submit" form="help-form" class="btn btn--primary">提交</button>');
+    const form = document.querySelector('#help-form');
+    if (form) form.onsubmit = async (event) => {
+      event.preventDefault();
+      const text = form.querySelector('#help-text').value.trim(), error = form.querySelector('#help-error');
+      error.textContent = '请填写遇到的问题';
+      error.hidden = !!text;
+      if (!text) return;
+      const result = await modal.runPending(() => api.requestHelp(o.id, text), { verify: async () => {
+        const list = await api.orders({ status: o.status, limit: 100 });
+        const latest = list.orders.find(x => x.id === o.id);
+        return { adopted: !!latest, committed: !!latest?.help };
+      } });
+      if (result?.ok) toast('已提交，请等待管理员处理', 'success');
+      if (result?.ok || result?.error?.status === 409) views[view]();
+    };
+  }
+
   function cancelOrder(o) {
     open('取消订单', `<form id="cancel-form"><p>取消「${esc(o.name)}」，${yuan(o.cash + o.bonus)} 按原来的余额类型全额退回。</p></form>`,
       '<button type="button" class="btn" data-modal-cancel>返回</button><button type="submit" form="cancel-form" class="btn btn--danger">取消订单</button>');
@@ -359,6 +383,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     else if (d.buy) buy(shop.products.find(p => p.id === d.buy));
     else if (d.renew) buy(shop.products.find(p => p.effect === 'exclusive_renew' && p.plan === orders.find(o => o.id === d.renew)?.plan), d.renew);
     else if (d.cancelOrder) cancelOrder(orders.find(o => o.id === d.cancelOrder));
+    else if (d.help) requestHelp(orders.find(o => o.id === d.help));
     else if (d.copy) toast(await copyText(d.copy) ? '已复制' : '请手动复制', '');
     else if ('moreOrders' in d || d.moreEntries || d.checkTopup || 'endSessions' in d) {
       const at = view;
@@ -400,7 +425,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     hide() { view = ''; clearTimeout(timer); watching = null; requests.abort(); root.replaceChildren(); },
     reset() { this.hide(); shop = undefined; orders = []; wanted = null; },
     async reminders() {
-      try { return endingSoon((await api.orders({ limit: 100 })).orders, now()); } catch { return []; }
+      try { return endingSoon((await api.orders({ status: 'active', limit: 100 })).orders, now()); } catch { return []; }
     },
   };
 }

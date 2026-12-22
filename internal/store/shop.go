@@ -194,18 +194,21 @@ type Order struct {
 	ClosedAt      string `json:"closedAt,omitempty"`
 	// Ahead is how many orders are served before this one while it waits.
 	Ahead int64 `json:"ahead"`
+	// Help is what the user reported and nobody has answered yet.
+	Help      string `json:"help,omitempty"`
+	HelpReply string `json:"helpReply,omitempty"`
 
 	rebateBP, paid, started, ends, paused int64
 }
 
 const orderColumns = `o.seq,o.id,o.tenant_id,o.product_id,o.name,o.effect,o.plan,o.days,o.rebate_bp,o.cash,o.bonus,o.refunded_cash,o.refunded_bonus,
-o.status,o.parent_id,o.card_id,o.reissue,o.group_name,o.paid_at,o.started_at,o.ends_at,o.paused_at,o.closed_at`
+o.status,o.parent_id,o.card_id,o.reissue,o.group_name,o.paid_at,o.started_at,o.ends_at,o.paused_at,o.closed_at,o.help,o.help_reply`
 
 func scanOrder(row interface{ Scan(...any) error }, extra ...any) (Order, error) {
 	var o Order
 	var closed int64
 	err := row.Scan(append([]any{&o.Seq, &o.ID, &o.TenantID, &o.ProductID, &o.Name, &o.Effect, &o.Plan, &o.Days, &o.rebateBP, &o.Cash, &o.Bonus, &o.RefundedCash, &o.RefundedBonus,
-		&o.Status, &o.ParentID, &o.CardID, &o.Reissue, &o.GroupName, &o.paid, &o.started, &o.ends, &o.paused, &closed}, extra...)...)
+		&o.Status, &o.ParentID, &o.CardID, &o.Reissue, &o.GroupName, &o.paid, &o.started, &o.ends, &o.paused, &closed, &o.Help, &o.HelpReply}, extra...)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return o, fmt.Errorf("%w: 订单不存在", ErrNotFound)
 	}
@@ -721,7 +724,7 @@ func (s *Store) reissueTx(tx *sql.Tx, o Order, note, actor string, now int64) er
 	if err := detachCardTx(tx, o.CardID, now); err != nil {
 		return err
 	}
-	if err := requireOne(tx.Exec(`UPDATE shop_orders SET status='aftersale',paused_at=?,reissue=1,card_id='' WHERE id=? AND status=?`, paused, o.ID, o.Status)); err != nil {
+	if err := requireOne(tx.Exec(`UPDATE shop_orders SET status='aftersale',paused_at=?,reissue=1,card_id='',help='' WHERE id=? AND status=?`, paused, o.ID, o.Status)); err != nil {
 		return err
 	}
 	if err := orderEventTx(tx, o.ID, OrderAftersale, actor, cmp.Or(strings.TrimSpace(note), "等待补发新账号"), now); err != nil {
@@ -853,7 +856,7 @@ func (s *Store) refundTx(tx *sql.Tx, o Order, note, actor string, now int64) (Re
 		if p.OrderID != o.ID && p.Cash == 0 && p.Bonus == 0 {
 			continue
 		}
-		if err = requireOne(tx.Exec(`UPDATE shop_orders SET refunded_cash=refunded_cash+?,refunded_bonus=refunded_bonus+?,status='refunded',reissue=0,closed_at=? WHERE id=?`, p.Cash, p.Bonus, now, p.OrderID)); err != nil {
+		if err = requireOne(tx.Exec(`UPDATE shop_orders SET refunded_cash=refunded_cash+?,refunded_bonus=refunded_bonus+?,status='refunded',reissue=0,help='',closed_at=? WHERE id=?`, p.Cash, p.Bonus, now, p.OrderID)); err != nil {
 			return q, err
 		}
 		if p.Cash != 0 || p.Bonus != 0 {
@@ -984,6 +987,7 @@ type ShopOverview struct {
 	Manual       int64            `json:"manual"`
 	Aftersale    int64            `json:"aftersale"`
 	EndingSoon   int64            `json:"endingSoon"`
+	Help         int64            `json:"help"`
 	Balances     int64            `json:"balances"`
 	TopupIssues  int64            `json:"topupIssues"`
 	Mismatches   []string         `json:"mismatches"`
@@ -999,9 +1003,10 @@ func (s *Store) ShopOverview(dayStart int64) (ShopOverview, error) {
  (SELECT count(*) FROM shop_orders WHERE status='queued' AND effect='manual'),
  (SELECT count(*) FROM shop_orders WHERE status='aftersale'),
  (SELECT count(*) FROM shop_orders WHERE status='active' AND ends_at<=?2),
+ (SELECT count(*) FROM shop_orders WHERE status IN ('active','aftersale') AND help<>''),
  (SELECT COALESCE(sum(cash),0) FROM wallets),
  (SELECT count(*) FROM topups WHERE problem<>'' OR status='refunding')`, dayStart, now+7*86400).
-		Scan(&v.TodayTopups, &v.TodayOrders, &v.TodayRefunds, &v.Manual, &v.Aftersale, &v.EndingSoon, &v.Balances, &v.TopupIssues)
+		Scan(&v.TodayTopups, &v.TodayOrders, &v.TodayRefunds, &v.Manual, &v.Aftersale, &v.EndingSoon, &v.Help, &v.Balances, &v.TopupIssues)
 	if err != nil {
 		return v, err
 	}

@@ -45,6 +45,10 @@ test('orders show their place, what can be cancelled and what can be renewed', (
   assert.match(orderCard({ ...order, status: 'queued', ahead: 0 }), /data-cancel-order="o1"/);
   assert.doesNotMatch(orderCard(order, true), /data-cancel-order/);
   assert.match(orderCard(order, true), /data-renew="o1"/);
+  assert.match(orderCard(order), /data-help="o1"/);
+  assert.match(orderCard({ ...order, status: 'aftersale' }), /data-help="o1"/);
+  assert.doesNotMatch(orderCard({ ...order, help: '<b>坏了' }), /data-help|<b>/);
+  assert.doesNotMatch(orderCard({ ...order, status: 'ended' }), /data-help/);
   assert.deepEqual(renewable([order, { ...order, status: 'ended' }, { ...order, status: 'aftersale' }, { ...order, effect: 'manual' }], 'plus'), [order]);
   const late = { ...order, id: 'o2', endsAt: at(1) };
   assert.deepEqual(endingSoon([order, late, { ...order, endsAt: at(4) }, { ...order, endsAt: at(-1) }], now).map(o => o.id), ['o2', 'o1']);
@@ -78,6 +82,7 @@ test('only actions that fit the state of an order are offered', () => {
   assert.deepEqual(orderActions({ ...order, status: 'queued' }), ['cancel']);
   assert.deepEqual(orderActions({ ...order, status: 'queued', effect: 'manual' }), ['complete', 'cancel']);
   assert.deepEqual(orderActions(order), ['reissue', 'refund']);
+  assert.deepEqual(orderActions({ ...order, help: 'x' }), ['answer', 'reissue', 'refund']);
   assert.deepEqual(orderActions({ ...order, status: 'aftersale', reissue: true }), ['refund']);
   assert.deepEqual(orderActions({ ...order, effect: 'exclusive_renew' }), []);
   for (const status of ['ended', 'cancelled', 'refunded']) assert.deepEqual(orderActions({ ...order, status }), []);

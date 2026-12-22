@@ -553,7 +553,7 @@ const AUDIT_ACTIONS = {
   'exclusive.password_view': '查看独享账号密码', '创建租户': '创建用户', '更新租户': '更新用户',
   'egress.view_list': '查看设备列表的出口 IP', 'egress.view_current': '查看用户的当前出口 IP',
   'egress.view_history': '查看出口 IP 历史',
-  'shop.order': '下单', 'shop.cancel': '取消订单', 'shop.complete': '完成人工服务', 'shop.reissue': '补发独享账号', 'shop.refund': '订单退款',
+  'shop.order': '下单', 'shop.cancel': '取消订单', 'shop.complete': '完成人工服务', 'shop.reissue': '补发独享账号', 'shop.answer': '回复售后申请', 'shop.refund': '订单退款',
   'shop.product_add': '新建商品', 'shop.product_update': '修改商品', 'shop.settings': '修改商店设置',
   'wallet.adjust': '调整余额', 'wallet.topup_refund': '充值退款', 'wallet.topup_refund_result': '确认退款结果',
   'invite.create': '新建邀请码', 'invite.update': '修改邀请码',

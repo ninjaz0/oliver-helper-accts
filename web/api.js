@@ -206,6 +206,7 @@ export const api = {
   orders: (params, opts) => request('GET', `/api/shop/orders${query(params)}`, undefined, opts),
   placeOrder: (body) => request('POST', '/api/shop/orders', body),
   cancelOrder: (id) => request('POST', `/api/shop/orders/${encodeURIComponent(id)}/cancel`, {}),
+  requestHelp: (id, text) => request('POST', `/api/shop/orders/${encodeURIComponent(id)}/help`, { text }),
   wallet: (params, opts) => request('GET', `/api/wallet${query(params)}`, undefined, opts),
   createTopup: (body) => request('POST', '/api/wallet/topups', body),
   topup: (no, opts) => request('GET', `/api/wallet/topups/${encodeURIComponent(no)}`, undefined, opts),

@@ -137,7 +137,7 @@ export function deletionHistory(page, offset, tenants, attentionOnly = false) {
 export function createDeletionAdmin({ snapshot, openModal, closeModal, setModalLocked, toast, refreshState }) {
   const cancel = '<button type="button" class="btn" id="deletion-cancel">取消</button>';
   async function open(id, options = {}) {
-    openModal('删除账号', '<p id="deletion-loading" role="status">正在核对影响范围…</p>', cancel);
+    openModal('删除账号', '<p id="deletion-loading" role="status">正在核对影响范围…</p>', cancel, { accountId: id });
     const loading = $('#deletion-loading');
     $('#deletion-cancel').onclick = closeModal;
     let preview;
@@ -156,7 +156,7 @@ export function createDeletionAdmin({ snapshot, openModal, closeModal, setModalL
       return;
     }
     openModal('删除账号', deletionPreview(preview, { ...options, now: Date.parse(snapshot()?.serverTime) || Date.now() }),
-      cancel + '<button type="button" class="btn btn--danger" id="deletion-confirm">确认删除</button>');
+      cancel + '<button type="button" class="btn btn--danger" id="deletion-confirm">确认删除</button>', { accountId: id });
     const submit = $('#deletion-confirm');
     const back = $('#deletion-cancel');
     const reason = $('#deletion-reason');

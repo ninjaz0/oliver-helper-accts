@@ -814,3 +814,48 @@ func TestPriceGroupBulkAndKeepingOldPrices(t *testing.T) {
 		t.Fatal("groups changed")
 	}
 }
+
+func TestShopHelpRequest(t *testing.T) {
+	f := newShop(t)
+	u, other := f.user("asks", ""), f.user("other", "")
+	f.fund(u, 50000, 0)
+	f.readyCard("help1", "plus")
+	f.readyCard("help2", "plus")
+	p := f.plus(10000)
+	o := f.buy(u, p, "")
+	if err := f.st.RequestHelp(o.ID, other, "不是我的"); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{" ", strings.Repeat("长", 201)} {
+		if err := f.st.RequestHelp(o.ID, u, bad); !errors.Is(err, ErrInvalid) {
+			t.Fatal(err)
+		}
+	}
+	exclusiveOK(t, f.st.RequestHelp(o.ID, u, "无法登录"))
+	wantCode(t, f.st.RequestHelp(o.ID, u, "再次"), "help_open")
+	if got := f.order(o.ID); got.Status != OrderActive || got.EndsAt != o.EndsAt || got.Help != "无法登录" {
+		t.Fatal(got)
+	}
+	if v, err := f.st.ShopOverview(0); err != nil || v.Help != 1 {
+		t.Fatal(v.Help, err)
+	}
+	exclusiveOK(t, f.st.AnswerHelp(o.ID, "请重启客户端", "admin:a"))
+	wantCode(t, f.st.AnswerHelp(o.ID, "", "admin:a"), "help_closed")
+	if got := f.order(o.ID); got.Help != "" || got.HelpReply != "请重启客户端" {
+		t.Fatal(got)
+	}
+	// A replacement settles the request by itself.
+	exclusiveOK(t, f.st.RequestHelp(o.ID, u, "还是不行"))
+	exclusiveOK(t, f.st.ReissueOrder(o.ID, "", "admin:a"))
+	exclusiveOK(t, f.st.DispatchShop())
+	if got := f.order(o.ID); got.Help != "" || got.Status != OrderActive || got.CardID == o.CardID {
+		t.Fatal(got)
+	}
+	open, _, err := f.st.Orders(u, OrderActive, 0, 1)
+	if err != nil || len(open) != 1 || open[0].ID != o.ID {
+		t.Fatal(open, err)
+	}
+	_, err = f.st.RefundOrder(o.ID, "", "admin:a")
+	exclusiveOK(t, err)
+	wantCode(t, f.st.RequestHelp(o.ID, u, "太晚"), "not_delivered")
+}

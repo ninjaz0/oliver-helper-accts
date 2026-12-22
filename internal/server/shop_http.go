@@ -41,6 +41,7 @@ func (s *Server) registerShopRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/shop/orders", user(s.handleOrders))
 	mux.HandleFunc("POST /api/shop/orders", user(s.handleOrderPlace))
 	mux.HandleFunc("POST /api/shop/orders/{id}/cancel", user(s.handleOrderCancel))
+	mux.HandleFunc("POST /api/shop/orders/{id}/help", user(s.handleOrderHelp))
 	mux.HandleFunc("GET /api/wallet", user(s.handleWallet))
 	mux.HandleFunc("POST /api/wallet/topups", user(s.handleTopupCreate))
 	mux.HandleFunc("GET /api/wallet/topups/{no}", user(s.handleTopup))
@@ -56,6 +57,7 @@ func (s *Server) registerShopRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/shop/products", s.requireFresh(s.handleProductSave))
 	mux.HandleFunc("GET /api/admin/shop/orders", s.requireAuth(true, s.handleAdminOrders))
 	mux.HandleFunc("GET /api/admin/shop/orders/{id}", s.requireAuth(true, s.handleAdminOrder))
+	mux.HandleFunc("POST /api/admin/shop/orders/{id}/answer", s.requireAuth(true, s.handleOrderAction))
 	mux.HandleFunc("POST /api/admin/shop/orders/{id}/complete", s.requireAuth(true, s.handleOrderAction))
 	mux.HandleFunc("POST /api/admin/shop/orders/{id}/reissue", s.requireAuth(true, s.handleOrderAction))
 	mux.HandleFunc("POST /api/admin/shop/orders/{id}/cancel", s.requireFresh(s.handleOrderAction))
@@ -121,7 +123,7 @@ func (s *Server) handleShop(w http.ResponseWriter, r *http.Request, a authCtx) {
 
 func (s *Server) handleOrders(w http.ResponseWriter, r *http.Request, a authCtx) {
 	before, limit := pageArgs(r)
-	orders, next, err := s.store.Orders(a.tenantID, "", before, limit)
+	orders, next, err := s.store.Orders(a.tenantID, r.URL.Query().Get("status"), before, limit)
 	reply(w, map[string]any{"orders": orders, "next": next}, err)
 }
 
@@ -143,6 +145,20 @@ func (s *Server) handleOrderPlace(w http.ResponseWriter, r *http.Request, a auth
 
 func (s *Server) handleOrderCancel(w http.ResponseWriter, r *http.Request, a authCtx) {
 	err := s.store.CancelOrder(r.PathValue("id"), a.tenantID, a.actor(), "")
+	reply(w, map[string]bool{"ok": true}, err)
+}
+
+func (s *Server) handleOrderHelp(w http.ResponseWriter, r *http.Request, a authCtx) {
+	var in struct {
+		Text string `json:"text"`
+	}
+	if !decodeStrictJSON(w, r, &in, "请填写遇到的问题") {
+		return
+	}
+	if !s.admit(w, "提交过于频繁，请稍后再试", usageQuota{"help:" + a.tenantID, 10, time.Hour}) {
+		return
+	}
+	err := s.store.RequestHelp(r.PathValue("id"), a.tenantID, in.Text)
 	reply(w, map[string]bool{"ok": true}, err)
 }
 
@@ -502,6 +518,8 @@ func (s *Server) handleOrderAction(w http.ResponseWriter, r *http.Request, a aut
 	var v any = map[string]bool{"ok": true}
 	var err error
 	switch pathTail(r.URL.Path) {
+	case "answer":
+		err = s.store.AnswerHelp(id, in.Note, actor)
 	case "complete":
 		err = s.store.CompleteOrder(id, in.Note, actor)
 	case "reissue":

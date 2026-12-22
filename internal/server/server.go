@@ -564,8 +564,17 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request, a authCtx) 
 
 // Match the limit that editing applies. A re-login may resubmit the label the
 // account already has, which can predate that limit.
-func validNewLabel(label, reauthAccountID string) bool {
-	return reauthAccountID != "" || utf8.RuneCountInString(strings.TrimSpace(label)) <= 64
+func (s *Server) validNewLabel(label, reauthAccountID string) bool {
+	label = strings.TrimSpace(label)
+	if utf8.RuneCountInString(label) <= 64 {
+		return true
+	}
+	if reauthAccountID == "" {
+		return false
+	}
+	acc, err := s.store.GetAccount(reauthAccountID)
+	// An account that cannot be read is reported by the caller's own check.
+	return err != nil || strings.TrimSpace(acc.Label) == label
 }
 
 func (s *Server) handleImportReceiptGet(w http.ResponseWriter, r *http.Request, a authCtx) {
@@ -601,7 +610,7 @@ func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a a
 		writeErr(w, http.StatusBadRequest, oauth.SanitizeError(err))
 		return
 	}
-	if !validNewLabel(body.Label, body.ReauthAccountID) {
+	if !s.validNewLabel(body.Label, body.ReauthAccountID) {
 		writeErr(w, http.StatusBadRequest, "账号备注最多 64 个字符")
 		return
 	}
