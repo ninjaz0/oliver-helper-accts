@@ -6,10 +6,12 @@ package update
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path"
 	"strings"
+	"time"
 )
 
 // ManifestFile is the manifest file name inside a releases directory.
@@ -211,3 +213,115 @@ func isSafeBaseName(name string) bool {
 // IsSafeArtifactName reports whether name is a plain file name made only of
 // [A-Za-z0-9._-] that does not start with a dot.
 func IsSafeArtifactName(name string) bool { return isSafeBaseName(name) }
+
+// ArtifactPrefix encodes '+' as '_' (which is never present in SemVer).
+// The caller supplies a validated version and full SHA-256.
+func ArtifactPrefix(version string, build int, digest string) string {
+	return fmt.Sprintf("OliverACCTS-%s-b%d-%.12s", strings.ReplaceAll(version, "+", "_"), build, digest)
+}
+
+// ValidateForPublish adds producer constraints without imposing them on old
+// manifests or the empty probe used by readers. MinVersion is advisory.
+func (m *ReleaseManifest) ValidateForPublish() error {
+	if err := m.Validate(); err != nil {
+		return err
+	}
+	if !IsSemVer(m.Version) || m.Build <= 0 {
+		return invalidf("需要 SemVer 和正整数构建号")
+	}
+	if m.MinVersion != "" && (!IsSemVer(m.MinVersion) || CompareVersions(m.MinVersion, m.Version) > 0) {
+		return invalidf("最低版本无效: %q", m.MinVersion)
+	}
+	if _, err := time.Parse(time.RFC3339, m.PublishedAt); err != nil {
+		return invalidf("发布时间无效")
+	}
+	if m.Windows == nil && m.MacOS == nil && m.DMG == nil {
+		return invalidf("没有发布制品")
+	}
+	if a := m.DMG; a != nil && (a.Filename != ArtifactPrefix(m.Version, m.Build, a.SHA256)+".dmg" || a.URL != "/downloads/"+a.Filename) {
+		return invalidf("DMG 名称或地址无效")
+	}
+	if w := m.Windows; w != nil {
+		if w.AMD64 == nil && w.ARM64 == nil || m.Build > 65535 {
+			return invalidf("Windows 制品为空或构建号超过 65535")
+		}
+		for arch, a := range map[string]*WindowsArtifact{"amd64": w.AMD64, "arm64": w.ARM64} {
+			if a != nil && (a.Filename != ArtifactPrefix(m.Version, m.Build, a.SHA256)+"-windows-"+arch+path.Ext(a.Filename) || a.URL != "/downloads/"+a.Filename) {
+				return invalidf("Windows %s 名称或地址无效", arch)
+			}
+		}
+	}
+	if m.MacOS == nil {
+		return nil
+	}
+	files := map[string]FileArtifact{}
+	for _, f := range m.MacOS.Files {
+		if f.GzURL != "/downloads/files/"+f.GzSHA256+".gz" || f.Size > MaxDeltaTarget || f.GzSize > MaxDeltaTarget {
+			return invalidf("文件地址或大小无效: %s", f.Path)
+		}
+		files[f.Path] = f
+	}
+	for _, p := range []string{"Contents/Info.plist", "Contents/MacOS/OliverACCTS", "Contents/Helpers/accts-agent"} {
+		if f := files[p]; f.Size == 0 || p != "Contents/Info.plist" && f.Mode&0100 == 0 {
+			return invalidf("缺少有效的应用文件: %s", p)
+		}
+	}
+	for _, d := range m.MacOS.Deltas {
+		name := path.Base(d.PatchURL)
+		_, validSource := parseSemVer(d.FromVersion)
+		if !validSource || CompareVersions(d.FromVersion, m.Version) >= 0 ||
+			d.TargetSHA256 != files[d.Path].SHA256 || d.PatchSize > MaxDeltaTarget ||
+			!IsSafeArtifactName(name) || !strings.HasSuffix(name, "-"+d.PatchSHA256[:12]+".oad") ||
+			d.PatchURL != "/downloads/deltas/"+name {
+			return invalidf("增量与发布版本不匹配: %s", d.Path)
+		}
+	}
+	return nil
+}
+
+// MarshalForPublish checks the exact bytes that will become manifest.json.
+func (m *ReleaseManifest) MarshalForPublish() ([]byte, error) {
+	if err := m.ValidateForPublish(); err != nil {
+		return nil, err
+	}
+	raw, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	raw = append(raw, '\n')
+	if len(raw) > MaxManifestBytes {
+		return nil, invalidf("manifest.json 为 %d 字节，超过 %d 字节上限", len(raw), MaxManifestBytes)
+	}
+	return raw, nil
+}
+
+// ReleaseObject is a byte-for-byte download referenced by a validated manifest.
+type ReleaseObject struct {
+	Name, SHA256 string
+	Size         int64
+}
+
+// Objects enumerates hosted objects. Legacy installers may use latest aliases
+// in URL, but Filename always identifies their on-disk object.
+func (m *ReleaseManifest) Objects() []ReleaseObject {
+	var objects []ReleaseObject
+	if a := m.DMG; a != nil {
+		objects = append(objects, ReleaseObject{a.Filename, a.SHA256, a.Size})
+	}
+	if w := m.Windows; w != nil {
+		for _, a := range []*WindowsArtifact{w.AMD64, w.ARM64} {
+			if a != nil {
+				objects = append(objects, ReleaseObject{a.Filename, a.SHA256, a.Size})
+			}
+		}
+	}
+	if m.MacOS != nil {
+		for _, a := range m.MacOS.Files {
+			objects = append(objects, ReleaseObject{strings.TrimPrefix(a.GzURL, "/downloads/"), a.GzSHA256, a.GzSize})
+		}
+		for _, a := range m.MacOS.Deltas {
+			objects = append(objects, ReleaseObject{strings.TrimPrefix(a.PatchURL, "/downloads/"), a.PatchSHA256, a.PatchSize})
+		}
+	}
+	return objects
+}

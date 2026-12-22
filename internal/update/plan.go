@@ -1,6 +1,7 @@
 package update
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -8,94 +9,131 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 )
 
 type semVer struct {
-	major, minor, patch int
-	pre                 string
+	core [3]string
+	pre  []string
 }
 
-// parseSemVer accepts "MAJOR[.MINOR[.PATCH]][-pre][+build]" with an optional "v" prefix.
-func parseSemVer(v string) (semVer, bool) {
-	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
-	if i := strings.IndexByte(v, '+'); i >= 0 {
-		v = v[:i]
-	}
-	var sv semVer
-	if i := strings.IndexByte(v, '-'); i >= 0 {
-		sv.pre = v[i+1:]
-		v = v[:i]
-		if sv.pre == "" {
-			return semVer{}, false
+func numeric(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789") == ""
+}
+
+func identifiers(s string, pre bool) bool {
+	for id := range strings.SplitSeq(s, ".") {
+		if id == "" || (pre && len(id) > 1 && id[0] == '0' && numeric(id)) {
+			return false
 		}
+		for _, c := range id {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// IsSemVer checks a canonical SemVer 2.0 release identity. Only readers support
+// legacy v prefixes, abbreviated cores and leading zeros.
+func IsSemVer(v string) bool {
+	_, ok := parseVersion(v, true)
+	return ok
+}
+
+func parseSemVer(v string) (semVer, bool) {
+	return parseVersion(strings.TrimPrefix(strings.TrimSpace(v), "v"), false)
+}
+
+func parseVersion(v string, strict bool) (semVer, bool) {
+	var sv semVer
+	v, meta, hasMeta := strings.Cut(v, "+")
+	if hasMeta && !identifiers(meta, false) {
+		return sv, false
+	}
+	v, pre, hasPre := strings.Cut(v, "-")
+	if hasPre {
+		if !identifiers(pre, strict) {
+			return sv, false
+		}
+		sv.pre = strings.Split(pre, ".")
 	}
 	parts := strings.Split(v, ".")
-	if len(parts) == 0 || len(parts) > 3 {
-		return semVer{}, false
+	if len(parts) > 3 || strict && len(parts) != 3 {
+		return sv, false
 	}
-	nums := [3]int{}
 	for i, p := range parts {
-		n, err := strconv.Atoi(p)
-		if err != nil || n < 0 || p == "" {
-			return semVer{}, false
+		if !numeric(p) || strict && len(p) > 1 && p[0] == '0' {
+			return sv, false
 		}
-		nums[i] = n
+		sv.core[i] = strings.TrimLeft(p, "0")
 	}
-	sv.major, sv.minor, sv.patch = nums[0], nums[1], nums[2]
 	return sv, true
 }
 
-// CompareVersions returns -1, 0 or 1. Unparseable versions sort lowest; a
-// pre-release sorts below the same release ("1.3.0-beta" < "1.3.0").
+// Avoid machine integer limits for arbitrarily long SemVer numbers.
+func compareNumber(a, b string) int {
+	if d := cmp.Compare(len(a), len(b)); d != 0 {
+		return d
+	}
+	return strings.Compare(a, b)
+}
+
+// CompareVersions compares SemVer precedence, ignoring build metadata.
+// Unparseable versions sort lowest.
 func CompareVersions(a, b string) int {
 	va, oka := parseSemVer(a)
 	vb, okb := parseSemVer(b)
-	switch {
-	case !oka && !okb:
+	if !oka && !okb {
 		return 0
-	case !oka:
+	}
+	if !oka {
 		return -1
-	case !okb:
+	}
+	if !okb {
 		return 1
 	}
-	for _, d := range [3][2]int{{va.major, vb.major}, {va.minor, vb.minor}, {va.patch, vb.patch}} {
-		if d[0] != d[1] {
-			if d[0] < d[1] {
-				return -1
-			}
-			return 1
+	for i, x := range va.core {
+		if d := compareNumber(x, vb.core[i]); d != 0 {
+			return d
 		}
 	}
-	switch {
-	case va.pre == vb.pre:
-		return 0
-	case va.pre == "":
-		return 1
-	case vb.pre == "":
-		return -1
-	case va.pre < vb.pre:
-		return -1
-	default:
-		return 1
+	if va.pre == nil || vb.pre == nil {
+		return cmp.Compare(len(vb.pre), len(va.pre))
 	}
+	for i := 0; i < min(len(va.pre), len(vb.pre)); i++ {
+		x, y := va.pre[i], vb.pre[i]
+		switch nx, ny := numeric(x), numeric(y); {
+		case nx && ny:
+			if d := compareNumber(strings.TrimLeft(x, "0"), strings.TrimLeft(y, "0")); d != 0 {
+				return d
+			}
+		case nx:
+			return -1
+		case ny:
+			return 1
+		default:
+			if d := strings.Compare(x, y); d != 0 {
+				return d
+			}
+		}
+	}
+	return cmp.Compare(len(va.pre), len(vb.pre))
 }
 
-// IsNewer reports whether rel supersedes the running client: a higher SemVer,
-// or the same SemVer with a higher build number.
+// CompareReleases breaks equal SemVer precedence by the separate build number.
+func CompareReleases(a, b ReleaseManifest) int {
+	if d := CompareVersions(a.Version, b.Version); d != 0 {
+		return d
+	}
+	return cmp.Compare(a.Build, b.Build)
+}
+
+// IsNewer reports whether rel supersedes the running client.
 func IsNewer(curVersion string, curBuild int, rel ReleaseManifest) bool {
-	if _, ok := parseSemVer(rel.Version); !ok {
-		return false
-	}
-	switch CompareVersions(rel.Version, curVersion) {
-	case 1:
-		return true
-	case 0:
-		return rel.Build > curBuild
-	default:
-		return false
-	}
+	_, ok := parseSemVer(rel.Version)
+	return ok && CompareReleases(rel, ReleaseManifest{Version: curVersion, Build: curBuild}) > 0
 }
 
 // File update strategies chosen by PlanBundleUpdate.
