@@ -330,6 +330,12 @@ func TestLifecycleV2(t *testing.T) {
 					w.WriteHeader(404)
 					return
 				}
+				// Stay offline after the expiry: a reconnect would rightly
+				// reinstall the login before the test inspects the files.
+				if seconds.Load() >= 120 {
+					w.WriteHeader(503)
+					return
+				}
 				conn, err := websocket.Accept(w, r, nil)
 				if err != nil {
 					return
