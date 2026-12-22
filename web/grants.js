@@ -46,9 +46,9 @@ export function validateGrantDraft(draft) {
   const deviceOptions = devices.map(d => {
     const tenant = owners.get(d.tenantId);
     if (d.status !== 'active') return option(d, '设备未启用或已吊销');
-    if (tenantId && d.tenantId !== tenantId) return option(d, '设备不属于当前租户');
+    if (tenantId && d.tenantId !== tenantId) return option(d, '设备不属于当前用户');
     if (tenant?.userKind === 'exclusive') return option(d, '独享设备请使用独享账号管理');
-    if (tenant?.status && tenant.status !== 'active') return option(d, '租户已停用');
+    if (tenant?.status && tenant.status !== 'active') return option(d, '用户已停用');
     if (duplicates.has(d.id)) return option(d, '该设备已分配此账号');
     if (kind === 'lease' && leases.has(d.id)) return option(d, '请先归还现有租约');
     return option(d, '');

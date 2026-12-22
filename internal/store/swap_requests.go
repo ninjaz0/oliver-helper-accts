@@ -435,6 +435,7 @@ func (s *Store) listSwapRequestsTx(tx *sql.Tx, tenantID string) ([]SwapRequestVi
 	return s.swapPageTx(tx, HistoryFilter{TenantID: tenantID, Limit: 100}, true, tenantID != "")
 }
 
+// A page of pending requests starts with the one that has waited longest.
 func (s *Store) swapPageTx(tx *sql.Tx, f HistoryFilter, pendingOnlyCount, redact bool) ([]SwapRequestView, int, error) {
 	tenantID := f.TenantID
 	const filter = ` WHERE (?1='' OR r.tenant_id=?1) AND (?2='' OR r.status=?2)
@@ -455,7 +456,9 @@ func (s *Store) swapPageTx(tx *sql.Tx, f HistoryFilter, pendingOnlyCount, redact
 		LEFT JOIN devices d ON d.id=r.device_id
 		LEFT JOIN accounts ao ON ao.id=r.old_account_id
 		LEFT JOIN accounts an ON an.id=r.new_account_id
-		 `+filter+` ORDER BY CASE r.status WHEN 'pending' THEN 0 ELSE 1 END, r.created_at DESC, r.rowid DESC LIMIT ?4 OFFSET ?5`, tenantID, f.Status, f.Query, pageSize(f.Limit), max(f.Offset, 0))
+		 `+filter+` ORDER BY CASE r.status WHEN 'pending' THEN 0 ELSE 1 END,
+		 CASE WHEN ?2='pending' THEN r.created_at ELSE -r.created_at END,
+		 CASE WHEN ?2='pending' THEN r.rowid ELSE -r.rowid END LIMIT ?4 OFFSET ?5`, tenantID, f.Status, f.Query, pageSize(f.Limit), max(f.Offset, 0))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -488,4 +491,73 @@ func (s *Store) swapPageTx(tx *sql.Tx, f HistoryFilter, pendingOnlyCount, redact
 		out = append(out, v)
 	}
 	return out, total, rows.Err()
+}
+
+// SwapTarget says whether approving a request with this account would succeed.
+type SwapTarget struct {
+	AccountID string `json:"accountId"`
+	Label     string `json:"label"`
+	Eligible  bool   `json:"eligible"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// SwapTargets checks each account in the tenant's unexpired pools with the
+// rules that the approval applies, without changing anything.
+func (s *Store) SwapTargets(requestID string) ([]SwapTarget, error) {
+	now := s.now().Unix()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	r, err := scanSwap(tx.QueryRow(`SELECT `+swapCols+` FROM swap_requests WHERE id=?`, requestID))
+	if err != nil {
+		return nil, err
+	}
+	if r.Status != SwapPending {
+		return nil, fmt.Errorf("%w: 申请不存在或已处理", ErrConflict)
+	}
+	t, err := scanTenantAccess(tx.QueryRow(`SELECT `+tenantAccessCols+` FROM tenants WHERE id=?`, r.TenantID))
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(`SELECT DISTINCT a.id,a.label FROM accounts a JOIN pool_accounts pa ON pa.account_id=a.id
+		JOIN tenant_pools tp ON tp.pool_id=pa.pool_id
+		WHERE tp.tenant_id=? AND (tp.expires_at=0 OR tp.expires_at>?) AND a.exclusive_id IS NULL AND a.id NOT IN (?,?)
+		ORDER BY a.label,a.id`, r.TenantID, now, r.OldAccountID, t.CurrentAccountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []SwapTarget{}
+	for rows.Next() {
+		var v SwapTarget
+		if err := rows.Scan(&v.AccountID, &v.Label); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		v := &out[i]
+		_, _, err := validateManagedTargetTx(tx, r.TenantID, v.AccountID, now)
+		switch {
+		case err == nil:
+			v.Eligible = true
+		case errors.Is(err, ErrBudgetNoCandidate):
+			if v.Reason, err = quotaDenialQ(tx, v.AccountID, now); err != nil {
+				return nil, err
+			}
+		case errors.Is(err, ErrConflict), errors.Is(err, ErrForbidden), errors.Is(err, ErrNotFound):
+			var ok bool
+			if _, v.Reason, ok = strings.Cut(err.Error(), ": "); !ok {
+				v.Reason = err.Error()
+			}
+		default:
+			return nil, err
+		}
+	}
+	return out, nil
 }

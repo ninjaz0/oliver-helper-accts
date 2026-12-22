@@ -199,6 +199,7 @@ func shortUsageKey(key string) string {
 
 type usageSummaryResponse struct {
 	Enabled          bool                   `json:"enabled"`
+	Available        bool                   `json:"available"` // false when the usage store failed to open
 	From             string                 `json:"from"`
 	To               string                 `json:"to"`
 	Timezone         string                 `json:"timezone"`
@@ -218,6 +219,7 @@ func (s *Server) handleUsageSummary(w http.ResponseWriter, r *http.Request, a au
 	}
 	out := usageSummaryResponse{
 		Enabled:      s.usageStore != nil && s.usageEnabled(),
+		Available:    s.usageStore != nil || !s.usageEnabled(),
 		From:         formatUsageMs(f.FromMs),
 		To:           formatUsageMs(f.ToMs),
 		Timezone:     f.Timezone,

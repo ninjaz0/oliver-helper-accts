@@ -31,7 +31,7 @@ const state = api.state;
 api.state = function initialRead(opts) {
   return api.state === initialRead ? new Promise(() => {}) : api.state(opts);
 };
-const { matchesSearch, sortByExpiry, adminAlerts, describeImpact, pageQuery, reportChanges, preserveView, renderSwapRequests, historyFilters, movePage, markPendingRows, runRow, nextGrantExpiry, renderGrants, poolOccupancy } = await import('../admin/app.js');
+const { matchesSearch, sortByExpiry, adminAlerts, describeImpact, pageQuery, reportChanges, preserveView, renderSwapRequests, historyFilters, movePage, markPendingRows, runRow, nextGrantExpiry, renderGrants, poolOccupancy, swapTargetField } = await import('../admin/app.js');
 api.state = state;
 
 test('poll restores the same entity/action, horizontal scroll, viewport and selection', () => {
@@ -73,19 +73,12 @@ test('alerts deduplicate overlapping reasons by scope and identifier', () => {
   assert.deepEqual([...alerts.keys()], ['pool:1', 'pool:2', 'exclusive:1']);
 });
 
-test('manual selection cannot silently become automatic when a candidate disappears', () => {
-  const target = Object.assign(new Element(), { dataset: { swapTarget: 'req' }, value: 'removed' });
-  target.closest = () => ({ querySelector: () => ({ remove() {} }) });
-  const event = new Event('change');
-  Object.defineProperty(event, 'target', { value: target });
-  // Dispatch through the workspace with a synthetic delegated target.
-  get('#workspace').dispatchEvent(event);
-  const snap = { swapRequests: [{ id: 'req', status: 'pending' }], accounts: [], tenants: [], pools: [] };
-  for (let n = 0; n < 2; n++) {
-    const html = renderSwapRequests(snap);
-    assert.match(html, /目标失效/);
-    assert.match(html, /data-swap-approve="req" disabled/);
-  }
+test('approval lists every account and only usable ones can be chosen', () => {
+  const html = swapTargetField([{ accountId: 'acc-1', label: '同名', eligible: true }, { accountId: 'acc-2', label: '同名', eligible: false, reason: '<过期>' }]);
+  assert.match(html, /1 个可用/);
+  assert.match(html, /<option value="acc-1">同名 · acc-1/);
+  assert.match(html, /<option disabled>同名 · acc-2 · &lt;过期&gt;/);
+  assert.match(swapTargetField([{ accountId: 'a', label: 'A', reason: 'x' }]), /disabled>\s*<option value="">没有可用账号/);
 });
 
 test('A/B health and duration restrictions, committed preparation failure warns against repeat', () => {
@@ -209,7 +202,7 @@ test('pool occupancy counts accounts separately from grants and missing data', (
 });
 
 test('review shows escaped diagnostics and decision time', () => {
-  const html = renderSwapRequests({ swapRequests: [{ status: 'rejected', probeDetail: '<detail>', resolvedAt: '2026-01-02T00:00:00Z' }] });
+  const html = renderSwapRequests([{ status: 'rejected', probeDetail: '<detail>', resolvedAt: '2026-01-02T00:00:00Z' }]);
   assert.match(html, /探测记录.*&lt;detail&gt;/);
   assert.match(html, /处理于 2026/);
 });
@@ -259,6 +252,8 @@ if (process.env.ACCTS_PLAYWRIGHT) test('admin console handles page races, expiry
           status = 409;
           Object.assign(rule, saves.length === 1 ? { version: 2, used: 345 } : { version: 3, used: 678 });
         } else json = { budget: rule, affectedDevices: 0 };
+      } else if (path.endsWith('/targets')) {
+        json = { targets: [{ accountId: 'a', label: '账号甲', eligible: true }] };
       } else if (/\/(approve|reject)$/.test(path)) {
         decisions.push(req.postDataJSON().note);
         await decisionGate.promise;

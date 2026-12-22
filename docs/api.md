@@ -470,6 +470,7 @@
     - 模式 B（`force: false`）：将授权置为 `returning` 并向在线设备推送 `lease_return`，等待设备回传最新 RT 并清空本地文件后收回刷新权；若设备已离线，前端可提示等待上线或使用 `force: true`（强制转为 `lease_lost` 并提醒管理员重登）。
   - 返回 `{ok:true, status, delivered, deliveryState}`。`status` 为 `revoked | returning | lease_lost`。`delivered` 表示消息是否入队，`deliveryState` 为消息发送结果（`queued | offline | queue_full | mismatch`）。
 - **`POST /api/grants/{id}/rotate`**（仅模式 A，可选换号调度）
+  - 可选 `expectedStatus`（`active` 或 `standby`）在换号的同一事务内核对。状态已变化时不执行，返回 409 `grant_status_changed` 和 `currentStatus`。省略时不核对。
   - 请求：`{"targetAccountId": ""}`（为空则自动从同一有效号池选择可用且额度充足的健康账号；已过期号池内的账号不可作为目标）
   - 新授权继承原授权的号池约束：跟随号池到期的授权对齐目标账号的号池到期时间，自定义时长授权保留原截止时间并按目标账号的号池到期时间截断。
   - 响应 `200`：`{"ok": true, "grantId": "grt_new", "accountId": "acc_new", "status": "active"}`
@@ -479,13 +480,15 @@
 ### 换号申请和历史分页
 
 - `POST /api/swap-requests` 提交 `{reason}`，平台还须指定 `tenantId`。返回 `{ok, status, autoSwapped, duplicate, requestId, newAccountId, newAccountLabel, message}`。有探测结果时平台可见 `probe`，租户只得到 `healthStatus`。
-- 管理员用 `POST /api/swap-requests/{id}/approve` 指定可选 `targetAccountId, note`，返回同上。用 `POST /api/swap-requests/{id}/reject` 提交 `note`，返回 `{ok:true, status:"rejected"}`。
+- 管理员用 `POST /api/swap-requests/{id}/approve` 指定可选 `targetAccountId, note`，返回同上。用 `POST /api/swap-requests/{id}/reject` 提交 `note`，返回 `{ok:true, status:"rejected"}`。`note` 最多 200 字，超出返回 400，审计保存全文。
+- 管理员用 `GET /api/swap-requests/{id}/targets` 读取可选目标，返回 `{targets:[{accountId, label, eligible, reason}]}`。范围是该用户有效号池中除原账号和当前账号外的账号，按批准时的同一套规则判断，不改变任何状态。申请已处理返回 409。
 
 下列 GET 接口均返回 `{items, total}`。查询参数 `limit` 为 1–200，默认 200，`offset` 从 0 开始，越界或格式错误返回 400。均可按 `tenantId` 和 `q` 筛选。
 
 | 路径 | 访问范围与筛选 |
 | --- | --- |
-| `/api/swap-requests` | 平台或租户本人。指定其他租户返回 403。支持 `status`，待处理优先，再按创建时间倒序 |
+| `/api/swap-requests` | 平台或租户本人。指定其他租户返回 403。支持 `status`，待处理优先，再按创建时间倒序。`status=pending` 时等待最久的在前。平台可见审核人和探测详情 |
+| `/api/token-events` | 仅平台，不含独享账号。`q` 匹配账号名称、邮箱、事件名称和脱敏后的详情，按时间倒序 |
 | `/api/audit-logs` | 仅平台。支持 `targetType`，按操作时间倒序 |
 | `/api/reports` | 仅平台。支持 `status, kind, device`，也可用 `tenant` 代替 `tenantId`。按创建时间和编号倒序 |
 
@@ -507,6 +510,7 @@
 
 - `from, to` 为 RFC3339 或正整数 Unix 毫秒，区间左闭右开，默认最近 30 天。`tz` 默认平台时区。`granularity` 只接受 `day`。可按 `accountId, deviceId, model` 过滤，`includeEstimated=true` 或 `1` 纳入估算。`by` 可选 `model`（默认）、`account`、`device` 或 `tenant`，客户视图按租户分组返回 403。
 - 返回 `{enabled, from, to, timezone, by, summary, daily, breakdown}`。汇总含 `fromMs, toMs, timezone, formal, estimated, activeDevices, conflictEvents, payloadConflicts, deviceStates`。每日项含 `bucket`（当地日期）、`formal, estimated`。分组项含 `key, label, subLabel, deleted, conflict, formal, estimated`。客户视图的 `payloadConflicts` 为 0，已不可见账号显示租户专属别名。
+- `GET /api/usage/summary` 的 `available:false` 表示用量库打开失败，`enabled:false` 且 `available:true` 表示管理员停用了采集。
 - `GET /api/usage/summary`、`GET /api/usage/series`、`GET /api/usage/breakdown` 可分别取汇总、`{timezone, granularity, points}` 和 `{by, rows}`。序列支持 `hour` 或 `day`。`GET /api/usage/devices` 区分最近同步 `lastSyncAt` 与状态上报 `statusReportedAt`。
 - 平台管理员可用 `GET /api/admin/accounts/{id}/quota-history` 按 `from, to` 查询额度历史，默认最近 7 天，返回 `{accountId, points}`。`POST /api/admin/tenants/{id}/usage/erase` 冻结相关规则并异步擦除，返回 `{ok, tenantId, status, erasedBefore}`。`pending` 期间重复提交沿用原截止点。
 
@@ -646,12 +650,12 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | 方法 | 路径 | 权限及结果 |
 |---|---|---|
 | GET | `/api/budgets/eligibility` | 平台须传 `tenantId`，租户默认本人，越权返回 403。返回 `{tenantId, eligibility}`，按有效号池的账号 ID 索引，每项含 `accountId, canGrant, canSwapOut` 和可选 `code, reason`。仅预判健康和额度，实际发放仍须校验设备和授权状态 |
-| GET | `/api/budgets` | 登录后返回 `{enabled, budgets}`。用户只能读本人。客户视图隐藏停用规则和内部账号标签，清空 `targetId`，仅对当前可见的单号目标附 `visibleAccountId`。平台使用 `view=customer` 时必须指定 `tenantId`。平台管理员可传 `tenantId` 过滤，另返回四档 `planSources`。已发布本地测算时还返回 `calibration` 和 `accountIds` |
+| GET | `/api/budgets` | 登录后返回 `{enabled, budgets}`。用户只能读本人。客户视图隐藏停用规则和内部账号标签，清空 `targetId`，仅对当前可见的单号目标附 `visibleAccountId`。平台使用 `view=customer` 时必须指定 `tenantId`。平台管理员可传 `tenantId` 过滤，另返回四档 `planSources`。已发布本地测算时还返回 `calibration` 和 `accountIds` 平台传 `reviewId` 时，该条待核对规则附 `unmetered`，按模型、档位和原因列出未计量的 Token |
 | POST | `/api/admin/budgets` | 仅平台管理员。返回 `{budget, affectedDevices, standby, message}`。单次预览不保存规则。只能为号池用户启用规则，个人独享用户返回 400，已有规则仍可停用 |
-| POST | `/api/admin/budgets/calibrate` | 仅平台管理员。传入 `{accountIds}` 试算，选 1 至 128 个独立的 Plus 账号。返回 `{calibration, planSources}`。确认发布时附 `publish=true` 和试算所得 `version`。基准未就绪或已变化时返回 409 |
+| POST | `/api/admin/budgets/calibrate` | 仅平台管理员。传入 `{accountIds}` 试算，选 1 至 128 个独立的 Plus 账号。返回 `{calibration, contributions, planSources}`，`contributions` 逐账号给出合格周样本数 `samples` 和没有贡献的 `reason`。确认发布时附 `publish=true` 和试算所得 `version`。基准未就绪或已变化时返回 409 |
 | POST | `/api/admin/budgets/retry-start` | 仅平台管理员。使用 `GET /api/budgets` 的 `failedStarts` 中的 `deviceId` 和 `firstAt` 重新核准一次采集启动。仅适用于首次采集已超时且已下发的 A 授权已关闭的设备。过期或重复请求返回 409 |
 | POST | `/agent/v1/usage/batches` | 设备的 A 模式高可信事件时间超前且在 5 分钟容差内时，响应中的 `deferred` 列出暂缓入账的 EID。客户端保留原事件并在后续批次重试 |
-| POST | `/api/admin/budgets/refresh-radar` | 仅平台管理员。空对象触发同步公开周估算与匹配价表，成功返回 `{ok:true}`。30 秒内重复刷新返回 429，公开来源失败返回 502，原缓存不被覆盖 |
+| POST | `/api/admin/budgets/refresh-radar` | 仅平台管理员。空对象触发同步公开周估算与匹配价表，成功返回 `{ok:true}`。30 秒内重复刷新返回 429，公开来源失败返回 502，原缓存不被覆盖。周估算要求的价表与公开价表版本不同时，502 附 `code:"price_version_conflict"` 和 `details:{required, public}` |
 | GET | `/agent/v1/state` | 设备会收到 `budgets` 和 `budgetCleanup`。仅在服务端允许原设备继续时附带 `budgetResumeId`。个人独享用户的 `budgets` 为空 |
 | POST | `/agent/v1/budget-cleanup` | 仅相应设备。传入任务的 `id`、`grantId`、`deviceSeq` 和 `status`（`clean` 或 `conflict`）。相同结果可以重试 |
 

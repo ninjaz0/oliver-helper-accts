@@ -658,7 +658,7 @@ function drawPage() {
   const isPlatform = snap.role === 'platform';
   $('#sidebar-role').textContent = isPlatform
     ? (snap.tenantName ? `管理员 · ${snap.tenantName}` : '平台管理员')
-    : `租户 · ${snap.tenants[0]?.name || snap.tenantId}`;
+    : `用户 · ${snap.tenants[0]?.name || snap.tenantId}`;
 
   for (const btn of document.querySelectorAll('[data-platform-only="true"]')) {
     btn.hidden = !isPlatform;
@@ -738,7 +738,7 @@ function drawPage() {
       ws.innerHTML = renderGrants(snap);
       break;
     case 'swaps':
-      loadSwapRequests(snap);
+      loadSwapRequests();
       break;
     case 'usage':
       renderUsage(snap);
@@ -1085,7 +1085,7 @@ const USAGE_RANGES = [
   ['90d', 90, '90 天'],
 ];
 const USAGE_BY = [
-  ['tenant', '按租户', '租户'],
+  ['tenant', '按用户', '用户'],
   ['account', '按账号', '账号'],
   ['device', '按设备', '设备'],
   ['model', '按模型', '模型'],
@@ -1145,7 +1145,7 @@ function renderUsage(snap) {
         </div>
         <div class="usage-note usage-note--warn" id="usage-disabled" hidden>
           <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
-          <span>服务端已全局停用用量采集，客户端暂不上报新记录；以下仅为历史数据。</span>
+          <span id="usage-disabled-text"></span>
         </div>
 
         <div class="panel usage-filter-panel">
@@ -1154,14 +1154,14 @@ function renderUsage(snap) {
               <div class="segmented" id="usage-range" role="tablist" aria-label="时间范围">
                 ${USAGE_RANGES.map(([k, , label]) => `<button type="button" class="segmented__item" role="tab" data-usage-range="${k}">${label}</button>`).join('')}
               </div>
-              <select class="select" id="usage-tenant" aria-label="按租户筛选"></select>
+              <select class="select" id="usage-tenant" aria-label="按用户筛选"></select>
               <select class="select" id="usage-account" aria-label="按账号筛选"></select>
               <span class="usage-chips" id="usage-chips"></span>
               <label class="checkbox-row"><input type="checkbox" id="usage-est"><span>显示旧版 Codex 估算（单独分列，不并入正式总数）</span></label>
               <span class="usage-est-note" id="usage-est-note" hidden></span>
               <span class="usage-filters__spacer"></span>
               <span class="usage-updated" id="usage-updated"></span>
-              <button type="button" class="btn btn--ghost-danger btn--sm" id="usage-erase" data-usage-erase hidden>擦除该租户历史用量</button>
+              <button type="button" class="btn btn--ghost-danger btn--sm" id="usage-erase" data-usage-erase hidden>擦除该用户历史用量</button>
             </div>
           </div>
         </div>
@@ -1231,8 +1231,8 @@ function syncUsageFilters(snap) {
   }
 
   const tenants = snap.tenants;
-  const tenantOpts = [['', '全部租户'], ...tenants.map((t) => [t.id, t.name + (t.status === 'active' ? '' : '（已暂停）')])];
-  if (u.tenantId && !tenants.some((t) => t.id === u.tenantId)) tenantOpts.push([u.tenantId, '已删除租户']);
+  const tenantOpts = [['', '全部用户'], ...tenants.map((t) => [t.id, t.name + (t.status === 'active' ? '' : '（已暂停）')])];
+  if (u.tenantId && !tenants.some((t) => t.id === u.tenantId)) tenantOpts.push([u.tenantId, '已删除用户']);
   setSelectOptions($('#usage-tenant'), tenantOpts, u.tenantId);
 
   const accountOpts = snap.accounts.map((a) => [a.id, a.email || a.label]);
@@ -1319,6 +1319,9 @@ function renderUsageSummary(res) {
   }
   const s = res.value || {};
   $('#usage-disabled').hidden = s.enabled !== false;
+  $('#usage-disabled-text').textContent = s.available === false
+    ? '用量库打开失败，采集和统计暂不可用，与是否启用采集无关。请查看服务端日志。'
+    : '管理员已在服务端停用用量采集，客户端暂不上报新记录，以下仅为历史数据。';
   const f = usageTotals(s.formal);
   const e = usageTotals(s.estimated);
   const conflictEvents = Number(s.conflictEvents) || 0;
@@ -1473,7 +1476,7 @@ function renderUsageDevices(res) {
     return;
   }
   slot.innerHTML = `<div class="table-wrap"><table>
-    <thead><tr><th>设备</th><th>所属租户</th><th>采集状态</th><th>24h 覆盖</th><th>最近同步</th><th>异常指标</th></tr></thead>
+    <thead><tr><th>设备</th><th>所属用户</th><th>采集状态</th><th>24h 覆盖</th><th>最近同步</th><th>异常指标</th></tr></thead>
     <tbody>
       ${list.map((d) => {
         const sm = usageStateMeta(d.collectionState);
@@ -1612,7 +1615,7 @@ function handleUsageClick(e) {
     if (!tid) return true;
     openConfirmDialog({
       title: `擦除历史用量 · ${name}`,
-      message: `将永久擦除租户「${name}」(${tid}) 的全部历史 Token 记录，操作不可撤销。执行个人额度限制的 A 模式授权将暂停，请在「个人额度」重新核准剩余额度或等待下期重置。`,
+      message: `将永久擦除用户「${name}」(${tid}) 的全部历史 Token 记录，操作不可撤销。执行个人额度限制的 A 模式授权将暂停，请在「个人额度」重新核准剩余额度或等待下期重置。`,
       confirmLabel: '擦除',
       onConfirm: async (_, task) => {
         await api.eraseTenantUsage(tid);
@@ -1660,73 +1663,42 @@ function handleUsageChange(e) {
 
 // Constrain the picker as well as the server-side approval transaction.
 // Read budgets only when there is an actual decision to make.
-async function loadSwapRequests(snap) {
-  const workspace = $('#workspace');
-  if (!snap.swapRequests?.some(r => r.status === 'pending')) {
-    workspace.innerHTML = renderSwapRequests(snap);
-    return;
-  }
-  if (!$('[data-swap-target]')) workspace.innerHTML = '<div class="usage-loading">正在核对换号范围…</div>';
+async function loadSwapRequests() {
+  if (!$('#swap-list')) $('#workspace').innerHTML = '<div id="swap-list"><div class="usage-loading">正在读取待审批申请…</div></div>';
+  const slot = $('#swap-list');
+  const filters = historyFilters('pending');
+  const task = historyRequests.next('pending');
+  slot.onclick = e => movePage(e, filters, loadSwapRequests);
   try {
-    const data = await api.budgets('');
-    if (state.snap === snap && state.tab === 'swaps') preserveView(() => {
-      workspace.innerHTML = renderSwapRequests(snap, data.budgets);
+    const page = await api.listSwapRequests(pageQuery({ ...filters, status: 'pending' }), task);
+    if (!historyRequests.isCurrent(task) || !slot.isConnected) return;
+    if (filters.offset && filters.offset >= page.total) {
+      filters.offset = Math.max(0, Math.ceil(page.total / pageSize) - 1) * pageSize;
+      return loadSwapRequests();
+    }
+    preserveView(() => {
+      slot.innerHTML = renderSwapRequests(page.items) + (page.total > pageSize ? pager(page.total, filters.offset) : '');
     });
   } catch (err) {
-    if (state.snap !== snap || state.tab !== 'swaps' || err.status === 401) return;
-    preserveView(() => {
-      workspace.innerHTML = '<div class="budget-notice">无法核对个人额度，暂停审批，请刷新。</div>' + renderSwapRequests(snap, [], true);
-    });
+    if (!historyRequests.isCurrent(task) || !slot.isConnected) return;
+    slot.innerHTML = `<div class="budget-notice" role="alert">无法读取待审批申请，请刷新。${esc(err.message)}</div>`;
   }
 }
 
-export function renderSwapRequests(snap, budgets = [], unavailable = false) {
-  const reqs = snap.swapRequests || [];
-  const accounts = snap.accounts || [];
-  const tenantsById = new Map((snap.tenants || []).map((t) => [t.id, t]));
-  const poolsById = new Map((snap.pools || []).map((p) => [p.id, p]));
+export function renderSwapRequests(reqs) {
   return `
     <div class="panel">
-      <div class="panel__head"><h2 class="panel__title">换号审批</h2><button class="btn" data-goto-tab="audit" data-history="swaps">查询全部记录</button></div>
+      <div class="panel__head"><h2 class="panel__title">待审批换号</h2><button class="btn" data-goto-tab="audit" data-history="swaps">查询全部记录</button></div>
       ${reqs.length === 0
-        ? '<div class="empty"><div class="empty__title">暂无换号申请</div></div>'
+        ? '<div class="empty"><div class="empty__title">暂无待审批的换号申请</div></div>'
         : `<div class="table-wrap"><table>
-            <thead><tr><th>租户</th><th>原账号</th><th>换号原因</th><th>探测结论</th><th>状态</th><th class="actions-heading">操作</th></tr></thead>
+            <thead><tr><th>用户</th><th>原账号</th><th>换号原因</th><th>探测结论</th><th>状态</th><th class="actions-heading">操作</th></tr></thead>
             <tbody>
               ${reqs.map((r) => {
                 const sm = swapStatusMeta(r.status);
                 const hm = r.probeHealthStatus ? healthMeta(r.probeHealthStatus) : null;
                 const level = probeLevelLabel(r.probeLevel);
-                const tenant = tenantsById.get(r.tenantId);
-                const rules = (budgets || []).filter(b => b.tenantId === r.tenantId && b.state === 'enforce');
-                const managed = rules.find(b => b.managed);
-                if (r.status !== 'pending') drafts.delete('target:' + r.id);
                 const verify = drafts.has('verify:' + r.id);
-                const stopped = verify || unavailable || managed && !['ok', 'waiting'].includes(managed.status);
-                const excluded = new Set(rules.filter(b => b.scope === 'account' && b.status !== 'ok').map(b => b.targetId));
-                const allowedIds = new Set();
-                for (const b of (tenant?.pools || [])) {
-                  if (managed && b.poolId !== managed.targetId) continue;
-                  if (b.expired || fmtPoolExpiry(b.expiresAt).expired) continue;
-                  const pool = poolsById.get(b.poolId);
-                  if (pool) for (const aid of (pool.accountIds || [])) allowedIds.add(aid);
-                }
-                const candidates = accounts.filter((a) =>
-                  a.id !== r.oldAccountId &&
-                  a.id !== tenant?.currentAccountId &&
-                  allowedIds.has(a.id) &&
-                  (!managed || a.dispatchMode === 'share') &&
-                  !excluded.has(a.id) &&
-                  a.refreshOwner === 'server' &&
-                  (a.mode === 'idle' || a.mode === 'shared') &&
-                  (a.dispatchMode !== 'lease' || a.mode === 'idle') &&
-                  a.healthStatus !== 'banned' &&
-                  a.healthStatus !== 'auth_invalid' &&
-                  a.healthStatus !== 'downgraded' &&
-                  a.healthStatus !== 'rate_limited'
-                );
-                const chosen = drafts.get('target:' + r.id);
-                const invalid = chosen && !candidates.some(a => a.id === chosen);
                 return `<tr>
                   <td>
                     <div class="cell-main">${esc(r.tenantName || shortID(r.tenantId, 10))}</div>
@@ -1750,14 +1722,8 @@ export function renderSwapRequests(snap, budgets = [], unavailable = false) {
                   </td>
                   <td>
                     ${r.status === 'pending' ? `<div class="row-actions">
-                      ${verify ? '<span class="badge badge--warn">待核对，请刷新</span>' : stopped ? '<span class="badge badge--warn">个人额度受限</span>' : ''}
-                      <select class="select select--sm" data-swap-target="${esc(r.id)}" ${stopped ? 'disabled' : ''}>
-                        ${invalid ? '<option disabled selected>原选择已失效</option>' : ''}
-                        <option value="">自动选择</option>
-                        ${candidates.map((a) => `<option ${a.id === chosen ? 'selected' : ''} value="${esc(a.id)}">${esc(a.label)} · ${esc(healthMeta(a.healthStatus).label)}</option>`).join('')}
-                      </select>
-                      ${invalid ? '<span role="alert" class="form-error">目标失效，请重新选择</span>' : ''}
-                      <button type="button" class="btn btn--primary btn--sm" data-swap-approve="${esc(r.id)}" ${invalid || stopped ? 'disabled' : ''}>批准换号</button>
+                      ${verify ? '<span class="badge badge--warn">待核对，请刷新</span>' : ''}
+                      <button type="button" class="btn btn--primary btn--sm" data-swap-approve="${esc(r.id)}" ${verify ? 'disabled' : ''}>批准换号</button>
                       <button type="button" class="btn btn--ghost-danger btn--sm" data-swap-reject="${esc(r.id)}" ${verify ? 'disabled' : ''}>驳回</button>
                     </div>` : ''}
                   </td>
@@ -1837,6 +1803,11 @@ function renderTenants(snap) {
 
 // --- Pools Tab ---
 
+// Accounts that the grant dialog would offer right now.
+function grantableAccounts(snap) {
+  return new Set(validateGrantDraft(snap).accountOptions.filter(a => !a.disabled).map(a => a.id));
+}
+
 export function poolOccupancy(ids, accounts) {
   let occupied = 0, grants = 0, unknown = 0;
   for (const id of ids) {
@@ -1853,11 +1824,12 @@ export function poolOccupancy(ids, accounts) {
 
 function renderPools(snap) {
   const accsById = new Map(snap.accounts.map((a) => [a.id, a]));
+  const grantable = grantableAccounts(snap);
   return `
     <div class="panel">
       <div class="panel__head">
         <h2 class="panel__title">账号池</h2>
-        <span class="field__hint">不含独享账号。占用含主用、待命和归还中，未占用不代表可发放。</span>
+        <span class="field__hint">不含独享账号。占用含主用、待命和归还中。可发放按发放授权时的条件计算，共享账号占用后仍可发放。</span>
       </div>
       ${snap.pools.length === 0
         ? `<div class="empty"><div class="empty__title">暂无账号池</div><button type="button" class="btn" data-action="new-pool">新建账号池</button></div>`
@@ -1873,7 +1845,7 @@ function renderPools(snap) {
                     ${p.showActiveUsers ? '<div class="cell-sub">展示使用人数</div>' : ''}
                   </td>
                   <td>
-                    <div class="cell-main num">${names.length} 个</div>
+                    <div class="cell-main num">可发放 ${(p.accountIds || []).filter(id => grantable.has(id)).length} / ${names.length} 个</div>
                     <div class="cell-sub">${poolOccupancy(p.accountIds || [], accsById)}</div>
                     <div class="cell-sub">${names.length ? esc(names.slice(0, 6).join('、')) + (names.length > 6 ? '…' : '') : '—'}</div>
                   </td>
@@ -2069,7 +2041,7 @@ function pager(total, offset) {
     <button class="btn btn--sm" data-page="1" ${offset + pageSize >= total ? 'disabled' : ''}>下一页</button></div>`;
 }
 function tenantFilter(id, value) {
-  return `<select class="select" id="${id}" aria-label="筛选租户"><option value="">全部租户</option>
+  return `<select class="select" id="${id}" aria-label="筛选用户"><option value="">全部用户</option>
     ${state.snap.tenants.map(t => `<option value="${esc(t.id)}" ${t.id === value ? 'selected' : ''}>${esc(t.name)} · ${esc(t.username || t.id)}</option>`).join('')}</select>`;
 }
 export function historyFilters(tab) {
@@ -2181,7 +2153,7 @@ async function renderAuditTable(snap) {
         <td>${esc(r.reason)}<div class="cell-sub">${esc(r.resolutionNote)}</div>
         ${r.probeDetail ? `<details><summary>探测记录</summary>${esc(r.probeDetail)}</details>` : ''}</td></tr>`).join('');
       preserveView(() => {
-        slot.innerHTML = `<div class="table-wrap"><table><thead><tr><th>申请 / 租户</th><th>申请时间</th><th>状态</th>
+        slot.innerHTML = `<div class="table-wrap"><table><thead><tr><th>申请 / 用户</th><th>申请时间</th><th>状态</th>
           <th>审核人 / 时间</th><th>说明</th></tr></thead><tbody>${rows}</tbody></table></div>` + pager(page.total, filters.offset);
       });
       return;
@@ -3266,7 +3238,7 @@ function openGrantModal() {
             <label class="field__label" for="gr-dev">设备 (${eligibleDevices.length})</label>
             <select id="gr-dev" class="select" required>
               ${snap.devices.filter(d => d.status === 'active' && tenantsById.get(d.tenantId)?.status !== 'active')
-                .map(d => `<option disabled>${esc(d.name)} · 用户已暂停或不存在</option>`).join('')}
+                .map(d => `<option disabled>${esc(formatDeviceLabel(d, snap.devices))} · 用户已暂停或不存在</option>`).join('')}
               ${deviceId && eligibleDevices.length && !eligibleDevices.some((d) => d.id === deviceId)
                 ? '<option value="">请重新选择</option>' : ''}
               ${eligibleDevices.length === 0
@@ -3274,7 +3246,7 @@ function openGrantModal() {
                 : eligibleDevices.map((d) => {
                   const cnt = grantCountByDev.get(d.id) || 0;
                   const extra = cnt > 0 ? ` · 已有 ${cnt}` : '';
-                  return `<option value="${esc(d.id)}" ${d.id === deviceId ? 'selected' : ''}>${esc(d.name)} · ${esc(d.tenantName)} (${d.online ? '在线' : '离线'}${extra})</option>`;
+                  return `<option value="${esc(d.id)}" ${d.id === deviceId ? 'selected' : ''}>${esc(formatDeviceLabel(d, snap.devices))} · ${esc(d.tenantName)} (${d.online ? '在线' : '离线'}${extra})</option>`;
                 }).join('')}
             </select>
           </div>
@@ -3287,7 +3259,7 @@ function openGrantModal() {
             </div>
             ${follow
               ? `<span class="field__hint">${coverage.until ? `授权将于 ${esc(fmtDateTime(coverage.until))} 随号池到期，续费后自动顺延` : '号池为永久有效，授权长期有效直至收回'}</span>`
-              : `${coverage ? '' : '<span class="field__hint">该账号不在设备所属租户的有效号池中，仅可指定时长（跨池特批不受号池到期影响）</span>'}
+              : `${coverage ? '' : '<span class="field__hint">该账号不在设备所属用户的有效号池中，仅可指定时长（跨池特批不受号池到期影响）</span>'}
                 <div class="segmented" id="gr-presets">
                   ${[[60, '1 小时'], [360, '6 小时'], [1440, '24 小时'], [10080, '7 天'], [43200, '30 天']].map(([m, lbl]) =>
                     `<button type="button" class="segmented__item ${minutes === m ? 'is-active' : ''}" data-min="${m}">${lbl}</button>`
@@ -3386,12 +3358,49 @@ function accountSummary(a) {
   return [a.label, a.email, a.id].filter(Boolean).join(' · ');
 }
 
-function openConfirmDialog({ title, message, confirmLabel, danger = true, withReason = false, reasonLimit, onConfirm, reviewId }) {
+// The server applies the approval's own rules to each account, so the list
+// cannot offer a target that the approval would refuse.
+async function approveSwapRequest(id) {
+  openModal('批准换号申请', '<div id="swap-loading" role="status">正在核对可用账号…</div>',
+    '<button type="button" class="btn" data-modal-cancel>取消</button>');
+  const loading = $('#swap-loading');
+  let targets;
+  try {
+    ({ targets } = await api.swapTargets(id));
+  } catch (err) {
+    if (loading.isConnected) loading.textContent = `无法核对可用账号。${err.message}`;
+    return;
+  }
+  if (!loading.isConnected) return;
+  openConfirmDialog({
+    reviewId: id, title: '批准换号申请', danger: false, blocked: !targets.some(t => t.eligible),
+    message: `申请 ${id}。说明将写入审计，申请人可见。`, fields: swapTargetField(targets),
+    withReason: true, reasonLimit: 200, confirmLabel: '批准',
+    onConfirm: async reason => {
+      const res = await api.approveSwap(id, $('#swap-target').value, reason);
+      return res.message || '云端已变更，设备端结果待核对';
+    },
+  });
+}
+
+export function swapTargetField(targets) {
+  const usable = targets.filter(t => t.eligible);
+  const name = t => esc(targets.some(o => o !== t && o.label === t.label) ? `${t.label} · ${shortID(t.accountId, 10)}` : t.label);
+  return `<div class="field"><label class="field__label" for="swap-target">目标账号（${usable.length} 个可用）</label>
+    <select class="select" id="swap-target" ${usable.length ? '' : 'disabled'}>
+      <option value="">${usable.length ? '自动选择' : '没有可用账号'}</option>
+      ${usable.map(t => `<option value="${esc(t.accountId)}">${name(t)}</option>`).join('')}
+      ${targets.filter(t => !t.eligible).map(t => `<option disabled>${name(t)} · ${esc(t.reason)}</option>`).join('')}
+    </select></div>`;
+}
+
+function openConfirmDialog({ title, message, confirmLabel, danger = true, withReason = false, reasonLimit, onConfirm, reviewId, fields = '', blocked = false }) {
   openModal(
     title,
     `
       <div class="form-stack">
         <p class="review-copy">${esc(message)}</p>
+        ${fields}
         ${withReason ? `<div class="field"><label class="field__label" for="cfm-reason">原因说明（可选）</label><input id="cfm-reason" class="input" placeholder="记录到审计日志"><span class="field__hint" id="reason-size"></span></div>` : ''}
       </div>
     `,
@@ -3404,7 +3413,7 @@ function openConfirmDialog({ title, message, confirmLabel, danger = true, withRe
     reason.oninput = () => {
       const count = [...reason.value.trim()].length;
       $('#reason-size').textContent = count + ' / ' + reasonLimit;
-      $('#cfm-ok').disabled = count > reasonLimit;
+      $('#cfm-ok').disabled = blocked || count > reasonLimit;
     };
     reason.oninput();
   }
@@ -3462,13 +3471,6 @@ $('#workspace').addEventListener('change', (e) => {
   if (e.target.id === 'acc-sort') {
     state.accountSort = e.target.value;
     preserveView(() => renderAccountManagement(state.snap));
-  }
-  const id = e.target.dataset.swapTarget;
-  if (id) {
-    drafts.set('target:' + id, e.target.value);
-    const actions = e.target.closest('.row-actions');
-    actions.querySelector('.form-error')?.remove();
-    actions.querySelector('[data-swap-approve]').disabled = e.target.disabled;
   }
 });
 $('#workspace').addEventListener('keydown', (e) => {
@@ -3598,20 +3600,7 @@ $('#workspace').addEventListener('click', async (e) => {
 
   const approveBtn = e.target.closest('[data-swap-approve]');
   if (approveBtn) {
-    const id = approveBtn.dataset.swapApprove;
-    const sel = document.querySelector(`[data-swap-target="${CSS.escape(id)}"]`);
-    if (!sel || sel.disabled || approveBtn.disabled || drafts.has('verify:' + id) ||
-        (drafts.get('target:' + id) || '') !== sel.value) return;
-    const target = sel.value;
-    openConfirmDialog({
-      reviewId: id, title: '批准换号申请', danger: false,
-      message: `申请 ${id} · ${sel.selectedOptions[0].textContent}。说明将写入审计，申请人可见。`,
-      reasonLimit: 200, confirmLabel: '批准', withReason: true,
-      onConfirm: async reason => {
-        const res = await api.approveSwap(id, target, reason);
-        return res.message || '云端已变更，设备端结果待核对';
-      },
-    });
+    if (!approveBtn.disabled) approveSwapRequest(approveBtn.dataset.swapApprove);
     return;
   }
 
@@ -3805,7 +3794,7 @@ function renderErrors() {
       <button class="segmented__item">服务端错误 (<span id="server-count">…</span>)</button>
     </div>
     ${tenantFilter('report-tenant', draft('reports', { offset: 0 }).tenantId)}
-    <input type="search" class="input input--search" id="error-search" placeholder="搜索报错…">
+    <input type="search" class="input input--search" id="error-search" placeholder="搜索反馈和错误…">
     <select class="input" aria-label="状态" id="error-filter"></select>
     <select class="input" aria-label="类型" id="error-kind">${options({'':'全部类型', ...reportNames})}</select>
     </div></div><div id="error-list"></div></div>`;
@@ -3841,7 +3830,7 @@ function renderErrors() {
         return load();
       }
       const rows = client ? page.items : page;
-      const columns = client ? ['编号','类型','标题','租户 / 设备','版本 / 系统','状态','时间'] : ['级别','组件','消息','次数','首次出现','最近出现','状态'];
+      const columns = client ? ['编号','类型','标题','用户 / 设备','版本 / 系统','状态','时间'] : ['级别','组件','消息','次数','首次出现','最近出现','状态'];
       const table = rows.length ? `<div class="table-wrap"><table><thead><tr>${columns.map(c => `<th>${c}</th>`).join('')}</tr></thead><tbody>${rows.map(r => {
         const id = r.id || r.fingerprint;
         const title = r.title || r.description || r.message || '无标题';

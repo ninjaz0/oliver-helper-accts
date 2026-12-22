@@ -119,12 +119,19 @@ func TestManagedSwapEndpointsAgentPortalAndAdmin(t *testing.T) {
 	}
 	reqID := out["requestId"].(string)
 
+	// The target list is for administrators and agrees with the approval.
+	f.asTenant(t, tenantID, http.MethodGet, "/api/swap-requests/"+reqID+"/targets", nil, 403)
+	targets := rowsOf(t, f.call(t, "/api/swap-requests/"+reqID+"/targets", nil, 200), "targets")
+	if len(targets) != 1 || targets[0]["eligible"] != true {
+		t.Fatalf("targets: %v", targets)
+	}
+
 	// Admin approves without a target: picks the other pool account.
 	note := strings.Repeat("核", 199) + "验"
 	f.call(t, "/api/swap-requests/"+reqID+"/approve", map[string]any{"note": note + "长"}, 400)
 	ap := f.call(t, "/api/swap-requests/"+reqID+"/approve", map[string]any{"note": note}, 200)
 	ta, _ := f.store.GetTenantAccess(tenantID)
-	if ap["status"] != "approved" || ap["newAccountId"] != ta.CurrentAccountID {
+	if ap["status"] != "approved" || ap["newAccountId"] != ta.CurrentAccountID || ap["newAccountId"] != targets[0]["accountId"] {
 		t.Fatalf("approve: %v %+v", ap, ta)
 	}
 	if g, _, _ := f.store.CheckActiveGrantValid(f.device.ID); g == nil || g.AccountID != ta.CurrentAccountID {

@@ -81,8 +81,8 @@ export function createCliEnrollHelper({
   }
   function render() {
     if (expired()) expire();
-    const selector = admin ? `<label>租户 <select data-tenant>
-      <option value="">请选择租户</option>
+    const selector = admin ? `<label>用户 <select data-tenant>
+      <option value="">请选择用户</option>
       ${tenants.map(t => `<option value="${esc(t.id)}" ${t.id === tenantId ? 'selected' : ''}>${esc(t.name || t.id)}</option>`).join('')}
     </select></label>` : '';
     const result = receipt ? `<div class="cli-enroll__result">

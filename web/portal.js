@@ -59,7 +59,7 @@ export function batchResult({ checked = 0, failed = 0, skipped = 0, ok }) {
 }
 
 export function checkTenantUsage(tenantId, signal) {
-  if (!tenantId) throw new Error('请先选择租户');
+  if (!tenantId) throw new Error('请先选择用户');
   return api.postPortalCheckUsage({ tenantId, force: true }, { signal });
 }
 
@@ -321,7 +321,7 @@ async function manualRefresh() {
     if (state.context.tenant.userKind === 'exclusive') {
       check.textContent = '独享账号仅同步服务端已有读数';
     } else {
-      check.textContent = '正在核对此租户的账号额度…';
+      check.textContent = '正在核对此用户的账号额度…';
       const response = await checkTenantUsage(s.tenantId, s.controller.signal);
       if (s !== state.scope) return;
       const result = batchResult(response);
@@ -462,7 +462,7 @@ function render(snapshot = false) {
   if (changed) {
     const interrupted = state.scope?.change && state.scope.tenantId === scope?.tenantId;
     resetScope();
-    if (interrupted) openModal('独享配置已变化', '<p>租户模式已变化，原操作结果待核对。请刷新或联系管理员。</p>',
+    if (interrupted) openModal('独享配置已变化', '<p>用户模式已变化，原操作结果待核对。请刷新或联系管理员。</p>',
       '<button type="button" class="btn" data-modal-cancel>关闭</button>', $('#btn-portal-refresh'));
   }
   state.context = tenant ? tenantContext(source, tenant) : null;
@@ -479,17 +479,17 @@ function render(snapshot = false) {
       state.invalidTarget = true;
       state.selectedTenantId = '';
     }
-    const options = [['', '请选择租户'], ...source.tenants.map(t => [t.id, t.name + ' · ' + t.id])];
+    const options = [['', '请选择用户'], ...source.tenants.map(t => [t.id, t.name + ' · ' + t.id])];
     if (options.length !== tenantSelect.options.length || options.some(([id, label], i) =>
       tenantSelect.options[i].value !== id || tenantSelect.options[i].text !== label)) {
       tenantSelect.replaceChildren(...options.map(([id, label]) => new Option(label, id)));
     }
     tenantSelect.value = tenant?.id || '';
     $('#preview-target').textContent = tenant ? (preview ? '正在代看 · ' : '本人 · ') + tenant.name :
-      state.invalidTarget ? '原代看目标已失效，请重新选择' : '请选择要代看的租户';
+      state.invalidTarget ? '原代看目标已失效，请重新选择' : '请选择要代看的用户';
   }
   if (!scope) {
-    $('#portal-content').innerHTML = '<section class="panel empty">暂无可用租户，请重新选择或联系管理员。</section>';
+    $('#portal-content').innerHTML = '<section class="panel empty">暂无可用用户，请重新选择或联系管理员。</section>';
     return;
   }
   if (changed) {

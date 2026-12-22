@@ -186,6 +186,27 @@ func budgetAssignmentQ(q BudgetQuery, tenantID, accountID string, now int64) err
 	return nil
 }
 
+// quotaDenialQ explains which part of the candidate rule an account failed.
+func quotaDenialQ(q BudgetQuery, accountID string, now int64) (string, error) {
+	var health, data string
+	var at int64
+	if err := q.QueryRow(`SELECT health_status,quota_json,quota_updated_at FROM accounts WHERE id=?`, accountID).Scan(&health, &data, &at); err != nil {
+		return "", err
+	}
+	_, available := budgetAvailableQuota(data)
+	switch {
+	case at == 0 || data == "":
+		return "没有额度读数，请先测额", nil
+	case at < now-budgetCandidateMaxAge:
+		return "额度读数已超过 15 分钟，请重新测额", nil
+	case !available:
+		return "额度窗口已用尽或读数不完整", nil
+	case health != HealthHealthy:
+		return "健康状态未确认，请先深测", nil
+	}
+	return "登录即将到期或当前不可分配", nil
+}
+
 // pickBudgetAccountQ picks the next account from the enforced pool: Plus
 // before Pro among equally healthy accounts, then the lowest load, then the
 // most quota left, then the stable ID. Accounts whose personal account budget

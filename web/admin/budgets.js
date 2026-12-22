@@ -26,7 +26,7 @@ function amount(value, label) {
 
 // Strict allow-list, never echo response-only identity or accounting fields.
 export function budgetPayload(values, current) {
-  if (!values.tenantId || !values.targetId) throw new Error('请选择租户和适用范围');
+  if (!values.tenantId || !values.targetId) throw new Error('请选择用户和适用范围');
   const plan = values.mode === 'plan';
   let extra;
   if (current?.source === 'codexradar') {
@@ -123,9 +123,9 @@ export function calibrationSummary(c, published = false, contributions = [], acc
 
 const page = `<section class="panel" id="budget-list">
   <div class="panel__head">
-    <div><h2 class="panel__title">A 模式额度规则</h2><p class="panel__sub">同一租户的设备共用余额，换号不重置。时间均为北京时间。</p></div>
+    <div><h2 class="panel__title">A 模式额度规则</h2><p class="panel__sub">同一用户的设备共用余额，换号不重置。时间均为北京时间。</p></div>
     <div class="row-actions">
-      <select class="select select--sm" id="budget-filter" aria-label="按租户筛选"></select>
+      <select class="select select--sm" id="budget-filter" aria-label="按用户筛选"></select>
       <button type="button" class="btn btn--sm" id="budget-log">操作记录</button>
     </div>
   </div>
@@ -161,7 +161,7 @@ export function createBudgetAdmin(ui) {
     const tenants = new Map(snap.tenants.map(t => [t.id, tenantLabel(t)]));
     // Exclusive users have no pool budgets; list one only for its old rules.
     const choices = snap.tenants.filter(t => t.userKind !== 'exclusive' || (result.budgets || []).some(b => b.tenantId === t.id));
-    const opts = [option('', '全部租户'), ...choices.map(t => option(t.id, tenantLabel(t)))].join('');
+    const opts = [option('', '全部用户'), ...choices.map(t => option(t.id, tenantLabel(t)))].join('');
     if (filter.innerHTML !== opts) {
       filter.innerHTML = opts;
       filter.value = choices.some(t => t.id === selected) ? selected : '';
@@ -192,7 +192,7 @@ export function createBudgetAdmin(ui) {
             ? '<p class="budget-notice">下期预约当前缺少可用基准，结转时将重新检查。</p>' : '');
       }).join('')
       : `<div class="empty"><h3 class="empty__title">还没有个人额度规则</h3>
-        <p class="empty__desc">可为一个租户设置整个号池或单个共享账号的上限。</p>
+        <p class="empty__desc">可为一个用户设置整个号池或单个共享账号的上限。</p>
         <button type="button" class="btn btn--sm" data-budget-new>设置额度</button></div>`;
     const baseline = $('#budget-baseline');
     const expanded = $('details', baseline)?.open;
@@ -474,8 +474,8 @@ function openEditor(ui, snap, data, initial, saved) {
   const periodOptions = Object.entries(periods).map(([id, label]) => option(id, label)).join('');
   const tiers = Object.entries(plans).map(([id, p]) => option(id, p.label)).join('');
   const body = `
-    <label class="field"><span class="field__label">租户</span>
-      <select name="tenantId" class="select">${option('', '选择租户')}${tenants}</select></label>
+    <label class="field"><span class="field__label">用户</span>
+      <select name="tenantId" class="select">${option('', '选择用户')}${tenants}</select></label>
     <div class="form-grid">
       <label class="field"><span class="field__label">适用范围</span>
         <select class="select" name="scope"><option value="pool">整个号池</option><option value="account">单个共享账号</option></select></label>
@@ -543,7 +543,7 @@ function openEditor(ui, snap, data, initial, saved) {
       const html = `<strong>生效预览</strong>
         ${renderBudget(b, { tenant: tenantLabel(tenant()), name: field('targetId').selectedOptions[0].textContent, preview: true })}
         <p>影响 ${fmtExactInt(res.affectedDevices)} 台设备 · ${fmtExactInt(res.standby)} 份备用授权</p>
-        ${active && !impact ? '<p>该租户只在此号池内自动换号，当前账号用尽或被封时优先选择可用的 Plus 账号。</p>' : ''}
+        ${active && !impact ? '<p>该用户只在此号池内自动换号，当前账号用尽或被封时优先选择可用的 Plus 账号。</p>' : ''}
         ${res.message || impact ? `<p class="${impact ? 'form-error' : ''}">${esc(res.message || '保存后将停止该范围内的 A 模式授权。')}</p>` : ''}`;
       return { html, confirmed: { version: b.calibrationVersion } };
     },

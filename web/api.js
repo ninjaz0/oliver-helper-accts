@@ -156,6 +156,7 @@ export const api = {
     request('GET', `/api/tenants/${encodeURIComponent(tenantId)}/pools/${encodeURIComponent(poolId)}/unbind-preview`, undefined, opts),
   getImportReceipt: (batchId, opts) => request('GET', `/api/accounts/import-receipts/${encodeURIComponent(batchId)}`, undefined, opts),
   listSwapRequests: (params, opts) => request('GET', `/api/swap-requests${query(params)}`, undefined, opts),
+  swapTargets: (id, opts) => request('GET', `/api/swap-requests/${encodeURIComponent(id)}/targets`, undefined, opts),
   listTokenEvents: (params, opts) => request('GET', `/api/token-events${query(params)}`, undefined, opts),
   listAuditLogs: (params, opts) => request('GET', `/api/audit-logs${query(params)}`, undefined, opts),
   listReports: (params, opts) => request('GET', `/api/reports${query(params)}`, undefined, opts),
