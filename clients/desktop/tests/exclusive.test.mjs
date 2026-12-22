@@ -162,6 +162,26 @@ test('offline, expired and revoked accounts show no login details', async () => 
   assert.deepEqual(calls, []);
 });
 
+test('offline, only actions that work without a network stay enabled', async () => {
+  reply = () => { throw new Error('网络连接失败，请稍后重试'); };
+  const view = { exclusiveAccounts: [plus()] };
+  const m = mount(view);
+  await settle();
+  assert.match(m.text(), /离线 · 上次读数/);
+  assert.equal(m.find('xc:refresh').disabled, true);
+  assert.equal(m.find('xc:login').disabled, true);
+  m.view = { ...view, installedEmail: 'a@example.test' };
+  m.draw();
+  assert.ok(m.text().includes('退出本机登录') && !m.find('xc:login').disabled, 'signing out is local');
+  listeners.blur();
+  reply = secrets;
+  m.view = view;
+  listeners.focus();
+  await settle();
+  assert.ok(m.text().includes('更新于') && !m.text().includes('离线'), m.text());
+  assert.ok(!m.find('xc:refresh').disabled && !m.find('xc:login').disabled);
+});
+
 test('losing the network on a password read also drops the code', async () => {
   for (const key of ['xc:eye', 'xc:copy-password']) {
     reply = secrets;

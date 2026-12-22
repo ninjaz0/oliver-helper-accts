@@ -41,7 +41,10 @@ func (c *Core) followExclusiveLocked() {
 		return
 	}
 	c.lifeMu.Lock()
-	start := c.permitted() && c.life.TargetGrant == nil && c.desk.phase == "" && !c.life.ExclusiveHold
+	// As in canResume, "auto" on disk belongs to the background helper: a
+	// session process that only shows card details must not host for it.
+	mine := c.HostMode != "session" || c.life.Intent == "session"
+	start := mine && c.permitted() && c.life.TargetGrant == nil && c.desk.phase == "" && !c.life.ExclusiveHold
 	c.lifeMu.Unlock()
 	if start {
 		if _, err := c.selectCloud(""); err != nil {

@@ -399,18 +399,18 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
 /* ---------- 5.12 ⋯ 菜单 ---------- */
 .menu { position: fixed; z-index: 50; min-width: 168px; padding: 4px; border-radius: var(--r-md);
         background: var(--surface-float); box-shadow: var(--shadow-2);
-        display: flex; flex-direction: column;
+        display: flex; flex-direction: column; overflow-y: auto; overscroll-behavior: contain;
         opacity: 0; transform: translateY(-4px);
         transition: opacity var(--dur-1) var(--ease-standard), transform var(--dur-1) var(--ease-standard); }
 .menu.is-up { transform: translateY(4px); }
 .menu.is-open { opacity: 1; transform: translateY(0); }
-.menu__item { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 10px; border: 0;
+.menu__item { flex: none; display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 10px; border: 0;
               border-radius: var(--r-sm); background: transparent; color: var(--ink-1); text-align: left;
               font: var(--fw-regular) var(--fs-body)/var(--lh-body) var(--font-sans); white-space: nowrap; }
 .menu__item:hover, .menu__item.is-hl, .menu__item:focus-visible { background: var(--surface-2); outline: none; }
 .menu__item.is-danger { color: var(--danger-ink); }
 .menu__item.is-danger:hover, .menu__item.is-danger.is-hl, .menu__item.is-danger:focus-visible { background: var(--danger-container); }
-.menu__sep { height: 1px; background: var(--hairline); margin: 4px 6px; }
+.menu__sep { flex: none; height: 1px; background: var(--hairline); margin: 4px 6px; }
 
 /* ---------- 5.13 输入框 ---------- */
 .field { display: flex; flex-direction: column; gap: 6px; }
@@ -635,6 +635,7 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
 /* ---------- 独享账号卡（docs/exclusive/prototype.html） ---------- */
 .menu__item:has(.menu__text) { height: auto; padding: 7px 10px; }
 .menu__text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+.menu__text > .ellipsis { white-space: normal; overflow-wrap: anywhere; }
 .menu__detail { font-size: var(--fs-caption); line-height: var(--lh-caption); color: var(--ink-2); }
 .menu__item[aria-checked="true"] { background: var(--accent-container); color: var(--on-accent-container); }
 
@@ -647,14 +648,14 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
            color: var(--ink-1); font: var(--fw-semibold) 14px/20px var(--font-sans); text-align: left; }
 button.xc-pick:hover { background: var(--state-hover); }
 button.xc-pick:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: 0; }
-.xc-mail { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.xc-mail { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .xc-pick > .icon { color: var(--ink-2); }
 .xc-tag { flex: none; padding: 0 7px; border-radius: var(--r-xs); background: var(--accent-container); color: var(--on-accent-container);
           font: var(--fw-semibold) var(--fs-caption)/18px var(--font-sans); }
 .xc-act { width: 28px; height: 28px; flex: none; color: var(--ink-2); }
 .xc-line { display: flex; align-items: center; gap: 6px; min-height: 44px; border-top: 1px solid var(--hairline); }
 .xc-label { flex: none; width: 50px; font-size: var(--fs-label); color: var(--ink-2); }
-.xc-value { flex: 1 1 auto; min-width: 0; font-family: var(--font-mono); font-size: 13px; overflow-wrap: anywhere; user-select: text; }
+.xc-value { flex: 1 1 auto; min-width: 0; font-family: var(--font-mono); font-size: 13px; white-space: break-spaces; overflow-wrap: anywhere; user-select: text; }
 .xc-value.is-hidden { letter-spacing: 2px; user-select: none; }
 .xc-code { flex: 1 1 auto; font: 600 21px/1.2 var(--font-mono); letter-spacing: 1px; white-space: nowrap; color: var(--ink-1); }
 .xc-code.is-hidden { color: var(--ink-3); }

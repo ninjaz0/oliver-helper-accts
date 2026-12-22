@@ -384,6 +384,54 @@ func TestExclusiveSelectionWhileReconnecting(t *testing.T) {
 	g.wait(t, b, "second")
 }
 
+// While macOS waits for the user to allow the background helper, the window
+// may start a session process only to read card details. The "auto" intent on
+// disk belongs to the background helper, so that process must not host.
+func TestExclusiveSessionLeavesBackgroundIntent(t *testing.T) {
+	g, ids := newExclusiveGateway(t, "first")
+	g.signIn(t, ids[0])
+	g.wait(t, ids[0], "first")
+	g.waitAck(t, ids[0])
+	release := g.holdStreams(t)
+	g.call(t, "set_hosting_intent", `{"intent":"auto"}`)
+	g.core.ShutdownLocal(g.ctx)
+
+	core, err := agent.NewCore(g.dir, "", []string{filepath.Dir(g.path)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	core.DesktopRunning = func() bool { return false }
+	core.HostMode = "session"
+	agent.AttachSessionParent(core)
+	go func() { _ = core.Run(t.Context()) }()
+	t.Cleanup(func() { core.ShutdownLocal(context.Background()) })
+	if err := core.WaitReady(g.ctx); err != nil {
+		t.Fatal(err)
+	}
+	g.core = core
+	g.waiting.Store(0)
+	release()
+	active := false
+	for until := time.Now().Add(time.Second); time.Now().Before(until); time.Sleep(50 * time.Millisecond) {
+		g.call(t, "exclusive_secret", `{"id":"`+ids[0]+`","field":"code"}`)
+		core.TriggerGrantsRefresh()
+		s := core.Snapshot()
+		for _, cg := range s.CloudGrants {
+			active = active || cg.AccountID == ids[0] && cg.Status == store.GrantStatusActive
+		}
+		if s.ConnectionState != "disconnected" {
+			t.Fatal("reading card details started hosting:", s.ConnectionState)
+		}
+	}
+	if !active {
+		t.Fatal("the server no longer offers this card; the test proves nothing")
+	}
+	// The user's own choice still starts this session.
+	g.call(t, "set_hosting_intent", `{"intent":"session"}`)
+	g.call(t, "set_exclusive_current", `{"id":"`+ids[0]+`"}`)
+	g.wait(t, ids[0], "first")
+}
+
 // The window gets one field at a time; nothing private enters a snapshot,
 // the logs or the state directory.
 func TestExclusiveSecretStaysInMemory(t *testing.T) {

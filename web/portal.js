@@ -538,7 +538,7 @@ function render() {
       <div class="panel__head">
         <h2 class="panel__title">设备</h2>
       </div>
-      ${showExclusive ? '<div class="empty__desc exclusive-notice">每台电脑可以使用不同的账号。已上号的电脑会立即更换，未上号的电脑请在客户端点击「一键上号」。</div>' : ''}
+      ${showExclusive ? '<div class="empty__desc exclusive-notice">每台电脑可以使用不同的账号。已上号的电脑会自动更换，离线时等联网后更换。未上号的电脑请在客户端点击「一键上号」。</div>' : ''}
       ${showExclusive && !snap.devices.length ? '' : snap.devices.length === 0
         ? `<div class="empty">
             <div class="empty__title">暂无设备</div>
@@ -547,7 +547,7 @@ function render() {
               <svg class="icon"><use href="#i-download"></use></svg><span>下载客户端</span>
             </button>
           </div>`
-        : `<div class="table-wrap"><table>
+        : `<div class="table-wrap"><table class="device-table">
             <thead><tr><th>设备</th><th>状态</th><th>环境</th><th>${showExclusive ? '使用的账号' : '授权'}</th><th class="actions-heading">操作</th></tr></thead>
             <tbody>
               ${shown.devices.map((d) => {
@@ -560,8 +560,8 @@ function render() {
                 return `<tr>
                   <td><div class="cell-main">${esc(d.name)}</div><div class="cell-sub">${esc(d.os || '?')}/${esc(d.arch || '?')}</div></td>
                   <td><span class="dot ${dotCls}"></span> ${esc(deviceStatusText(d))}</td>
-                  <td>${envStr ? esc(envStr) : '<span class="muted">—</span>'}</td>
-                  ${showExclusive ? `<td>${d.status === 'active' ? exclusiveSelect(d, exclusive, now, state.exclusivePending.has(tenant.id)) : '<span class="muted">—</span>'}</td>` : `<td>${activeG ? `${esc(activeG.accountEmail || activeG.accountLabel)}${standbyCount > 0 ? ` · +${standbyCount}` : ''}` : standbyCount > 0 ? `<span class="muted">待命 ${standbyCount}</span>` : '<span class="muted">—</span>'}</td>`}
+                  <td data-label="环境">${envStr ? esc(envStr) : '<span class="muted">—</span>'}</td>
+                  ${showExclusive ? `<td data-label="使用的账号">${d.status === 'active' ? exclusiveSelect(d, exclusive, now, state.exclusivePending.has(tenant.id)) : '<span class="muted">—</span>'}</td>` : `<td data-label="授权">${activeG ? `${esc(activeG.accountEmail || activeG.accountLabel)}${standbyCount > 0 ? ` · +${standbyCount}` : ''}` : standbyCount > 0 ? `<span class="muted">待命 ${standbyCount}</span>` : '<span class="muted">—</span>'}</td>`}
                   <td>
                     <div class="row-actions">
                       ${d.status === 'active'
@@ -902,7 +902,10 @@ async function updateExclusivePreference(control) {
         content.querySelector(deviceId ? `[data-exclusive-device="${CSS.escape(deviceId)}"]` : '[data-exclusive-auto-switch]')?.focus();
       }
       if (saved && stale) toast('已保存，页面数据暂时没有刷新，稍后会自动更新', 'info');
-      else if (saved && deviceId) toast('已更换这台电脑使用的账号', 'success');
+      else if (saved && deviceId) {
+        const online = state.snap.devices.find((d) => d.id === deviceId)?.online;
+        toast(online ? '已保存这台电脑的账号选择' : '已保存账号选择，这台电脑联网后同步', 'success');
+      }
     }
   }
 }

@@ -12,6 +12,7 @@ const CODE_GUARD = 2; // a code this close to its end is not worth copying
 const PERIOD = 30;
 const RING = 2 * Math.PI * 14;
 const MASK = '••••••••';
+const OFFLINE = '网络已断开，暂时无法查看密码和动态码。';
 
 const pad2 = (n) => String(n).padStart(2, '0');
 function dateText(iso, withYear) {
@@ -130,7 +131,7 @@ export function createExclusiveCard({ op, onError, redraw }) {
     asking++;
     epoch++;
     retryAt = elapsed() + RETRY_MS;
-    codeError = '网络已断开，暂时无法查看密码和动态码。';
+    codeError = OFFLINE;
   }
   const isOffline = (e) => /网络/.test(e.message);
 
@@ -348,12 +349,13 @@ export function createExclusiveCard({ op, onError, redraw }) {
     });
     const note = card.quotaError || (card.status === 'quota_pending' ? '正在等待读数' : '');
     const refreshing = busy === 'exclusive-refresh';
+    const cut = codeError === OFFLINE;
     return h('div', { class: 'xc-surface xc-quota num' },
       h('div', { class: 'xc-quota__head' }, h('h3', null, '剩余额度'),
-        h('small', null, card.quotaUpdatedAt ? (note ? '上次读数 ' : '更新于 ') + dateText(card.quotaUpdatedAt) : '待更新'),
+        h('small', null, card.quotaUpdatedAt ? (cut ? '离线 · 上次读数 ' : note ? '上次读数 ' : '更新于 ') + dateText(card.quotaUpdatedAt) : '待更新'),
         h('button', {
           type: 'button', class: 'btn btn--ghost btn--sm btn--icon xc-act', title: '刷新额度', 'aria-label': '刷新额度',
-          'aria-busy': refreshing ? 'true' : null, dataset: { fkey: 'xc:refresh' }, disabled: !!busy || !isUsable(card, now),
+          'aria-busy': refreshing ? 'true' : null, dataset: { fkey: 'xc:refresh' }, disabled: !!busy || cut || !isUsable(card, now),
           on: { click: () => op('exclusive-refresh', () => call('refresh_exclusive', { id: card.id })) },
         }, refreshing ? spinner() : icon('refresh'))),
       ...rows, note ? h('div', { class: 'xc-warn' }, note) : null);
@@ -400,7 +402,9 @@ export function createExclusiveCard({ op, onError, redraw }) {
       btn({
         label, block: true, variant: active || pending ? 'secondary' : 'primary', fkey: 'xc:login',
         busy: working, busyLabel: busy === 'exclusive-logout' ? '退出中…' : installed ? '切换中…' : '上号中…',
-        disabled: !!busy || accountsLocked(view) || empty || (pending && !!installed) || (!active && !pending && !isUsable(card, now)),
+        disabled: !!busy || accountsLocked(view) || empty || (pending && !!installed) ||
+          // Signing out and cancelling stay possible without a network.
+          (!active && !pending && (!isUsable(card, now) || codeError === OFFLINE)),
         onClick: () => op(key, run),
       }),
       h('div', { class: 'xc-status', role: 'status' }, status));

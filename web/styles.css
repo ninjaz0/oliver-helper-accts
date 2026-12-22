@@ -776,6 +776,7 @@ tbody tr:hover td {
   border-radius: var(--radius-md);
 }
 .exclusive-card > .cell-sub { margin-top: auto; }
+.exclusive-card .cell-sub { color: var(--ink-secondary); }
 .exclusive-notice { padding: 16px; max-width: none; }
 .select[data-exclusive-device] { max-width: 260px; }
 .exclusive-card.is-current { border-color: var(--brand); }
@@ -821,6 +822,16 @@ tbody tr:hover td {
   .exclusive-table td:nth-child(4) { display: flex; gap: 4px 8px; flex-wrap: wrap; align-items: center; }
   .exclusive-table .row-actions .btn { flex: 1; min-height: 36px; }
   .exclusive-label { display: block; font-weight: 550; margin-bottom: 6px; }
+
+  /* One block per computer, so its name stays next to its controls. */
+  .device-table, .device-table tbody { display: block; }
+  .device-table thead { display: none; }
+  .device-table tr { display: grid; gap: 10px; padding: 16px; border-bottom: 1px solid var(--border); }
+  .device-table tr:last-child { border-bottom: 0; }
+  .device-table td { padding: 0; border: 0; min-width: 0; overflow-wrap: anywhere; }
+  .device-table td[data-label]::before { content: attr(data-label); display: block; margin-bottom: 4px; font-size: var(--text-xs); color: var(--ink-secondary); }
+  .device-table .select[data-exclusive-device] { width: 100%; max-width: none; }
+  .device-table .row-actions .btn { min-height: 36px; }
 }
 .quota-stack {
   display: flex;

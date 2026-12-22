@@ -1650,7 +1650,7 @@ function renderDevices(snap) {
       </div>
       ${snap.devices.length === 0
         ? `<div class="empty"><div class="empty__title">暂无设备</div><div class="empty__desc">在客户端使用账号密码登录。</div></div>`
-        : `<div class="table-wrap"><table>
+        : `<div class="table-wrap"><table class="device-table">
             <thead><tr><th>设备</th><th>状态</th><th>环境</th><th>当前授权</th><th class="actions-heading">操作</th></tr></thead>
             <tbody>
               ${snap.devices.map((d) => {
@@ -1674,10 +1674,10 @@ function renderDevices(snap) {
                       <span>${esc(stText)}</span>
                     </div>
                   </td>
-                  <td>
+                  <td data-label="环境">
                     <div class="cell-main">${appParts.length ? esc(appParts.join(' · ')) : '<span class="muted">—</span>'}</div>
                   </td>
-                  <td>
+                  <td data-label="当前授权">
                     ${exclusiveCell(d) || (activeG
                       ? `<div><span class="badge ${grantKindMeta(activeG.kind).cls}">${grantKindMeta(activeG.kind).label}</span></div><div class="cell-sub">${esc(activeG.accountLabel)}${standbyCount > 0 ? ` · +${standbyCount}` : ''}</div>`
                       : standbyCount > 0

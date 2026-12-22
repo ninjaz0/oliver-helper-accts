@@ -984,6 +984,7 @@ export function openMenu(trigger, items, focusFirst, width) {
   closeMenu();
   const menu = h('div', { class: 'menu', role: 'menu' });
   const entries = [];
+  let keyed = false;
   for (const it of items) {
     if (it === 'sep') { menu.append(h('div', { class: 'menu__sep', role: 'separator' })); continue; }
     const el = h('button', {
@@ -994,7 +995,11 @@ export function openMenu(trigger, items, focusFirst, width) {
     it.checked ? icon('check') : null);
     if ('checked' in it) { el.setAttribute('role', 'menuitemradio'); el.setAttribute('aria-checked', it.checked ? 'true' : 'false'); }
     el.addEventListener('click', () => { close(true); it.onSelect(); });
-    el.addEventListener('mousemove', () => highlight(entries.indexOf(el)));
+    // Scrolling to a key's choice also sends mousemove under a still pointer.
+    el.addEventListener('mousemove', (e) => {
+      if (e.movementX || e.movementY) keyed = false;
+      if (!keyed) highlight(entries.indexOf(el));
+    });
     menu.append(el);
     if (!it.disabled) entries.push(el);
   }
@@ -1002,24 +1007,29 @@ export function openMenu(trigger, items, focusFirst, width) {
   const r = (width || trigger).getBoundingClientRect();
   if (width) menu.style.width = r.width + 'px';
   const mh = menu.offsetHeight, mw = menu.offsetWidth;
-  let top = r.bottom + 4;
-  const up = top + mh > window.innerHeight - 4 && r.top - 4 - mh >= 4;
-  if (up) { top = r.top - 4 - mh; menu.classList.add('is-up'); }
-  menu.style.top = Math.max(4, top) + 'px';
+  // Below the trigger if it fits, else above, else scrolling on the larger side.
+  const below = window.innerHeight - r.bottom - 8, above = r.top - 8;
+  const up = mh > below && (mh <= above || above > below);
+  const height = Math.min(mh, Math.max(0, up ? above : below));
+  if (height < mh) menu.style.maxHeight = height + 'px';
+  if (up) menu.classList.add('is-up');
+  menu.style.top = (up ? r.top - 4 - height : r.bottom + 4) + 'px';
   menu.style.left = Math.max(4, Math.min(window.innerWidth - mw - 4, r.right - mw)) + 'px';
   trigger.setAttribute('aria-expanded', 'true');
   void menu.offsetHeight;
   menu.classList.add('is-open');
 
   let hl = -1;
-  function highlight(i) {
+  function highlight(i, reveal) {
     entries.forEach((e, j) => e.classList.toggle('is-hl', j === i));
     hl = i;
     if (entries[i]) entries[i].focus({ preventScroll: true });
+    keyed = !!reveal;
+    if (reveal && entries[i]) entries[i].scrollIntoView({ block: 'nearest' });
   }
   function onKey(e) {
-    if (e.key === 'ArrowDown') { e.preventDefault(); highlight((hl + 1) % entries.length); }
-    else if (e.key === 'ArrowUp') { e.preventDefault(); highlight((hl - 1 + entries.length) % entries.length); }
+    if (e.key === 'ArrowDown') { e.preventDefault(); highlight((hl + 1) % entries.length, true); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); highlight((hl <= 0 ? entries.length : hl) - 1, true); }
     else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(true); }
     else if (e.key === 'Tab') { e.preventDefault(); close(true); }
   }
