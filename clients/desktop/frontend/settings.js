@@ -339,9 +339,22 @@ pages.env.append(slots.env,
 
 const COMPONENT_ICONS = { codex_cli: 'terminal', desktop_app: 'app-window', embedded_cli: 'package' };
 
+let probeSeq = 0, localInventory;
+async function probeComponents() {
+  const seq = ++probeSeq;
+  try {
+    const result = await call('probe_components');
+    if (seq !== probeSeq || !Array.isArray(result?.components)) return;
+    localInventory = result;
+    if (S.tab === 'env') renderEnv(session.snap, session.view);
+  } catch { /* Keep the last completed probe. */ }
+}
+
 function renderEnv(snap, v) {
-  const comps = (v && v.components) || [];
-  inventory.textContent = snap?.inventoryAt ? '上次探测 ' + new Date(snap.inventoryAt).toLocaleString() : '尚无探测时间';
+  const local = localInventory && (!snap?.inventoryAt || Date.parse(localInventory.inventoryAt) >= Date.parse(snap.inventoryAt));
+  const comps = local ? localInventory.components : v?.components || [];
+  const at = local ? localInventory.inventoryAt : snap?.inventoryAt;
+  inventory.textContent = at ? '上次探测 ' + new Date(at).toLocaleString() : '尚无探测时间';
   fill(componentsCard, ...comps.map((c) => h('div', { class: 'row env-row' },
     h('span', { class: 'env-row__lead', 'aria-hidden': 'true' }, icon(COMPONENT_ICONS[c.id] || 'package', 'icon--15')),
     h('div', { class: 'env-row__text' }, h('div', { class: 'env-row__title' }, c.title)),
@@ -369,22 +382,29 @@ function renderEnv(snap, v) {
           onSelect: () => changeHomes(snap, [x.path, ...paths.filter(p => p !== x.path)], '设为主目录', x.path) }]),
         ...(isMac() ? [{ label: dedicated.includes(x.path) ? '取消专用托管目录' : '标记为专用托管目录（启用旧版估算）', icon: 'folder',
           disabled: locked || !snap || session.desktop?.preferencesWritable === false,
-          onSelect: async () => {
-            if (snap.homesVersion !== session.snap.homesVersion) return notices.error('目录已变化，请重新选择');
-            const remove = dedicated.includes(x.path);
-            const ok = await confirmDialog({ title: remove ? '取消专用目录？' : '授权专用目录？',
-              body: x.path + '。专用目录可独立启用旧版用量估算。', confirmLabel: remove ? '取消标记' : '授权' });
-            if (ok) op('dedicated', () => call('update_preferences', {
-              usageDedicatedHomes: remove ? dedicated.filter(p => p !== x.path) : [...dedicated, x.path],
-            }));
-          } }] : []),
+          onSelect: () => changeDedicated(snap, x.path, !dedicated.includes(x.path)) }] : []),
         { label: '移除', icon: 'trash', danger: true, disabled: locked || !x.canRemove, onSelect: () => changeHomes(snap, paths.filter(p => p !== x.path), '移除目录', x.path) },
       ], { fkey: 'home:' + x.path }))));
   const add = h('div', { class: 'row' }, btn({
     label: '添加目录…', icon: 'plus', variant: 'ghost', cls: 'add-row', fkey: 'home:add',
     disabled: locked || !snap, busy: S.busy === 'home:add', busyLabel: '添加中…', onClick: () => addHome(snap, paths),
   }));
-  preserveFocus(homesCard, () => fill(homesCard, ...homeRows, add));
+  const draft = S.homeDraft;
+  const retry = draft && settingRow({ title: '未保存 · ' + draft.action, desc: draft.path,
+    end: btn({ label: '重新核对', disabled: locked, onClick: () => {
+      if (draft !== S.homeDraft) return;
+      const { path, action, mark } = draft;
+      const latest = session.snap;
+      const current = latest.view.homeItems?.map(x => x.path) || [];
+      if (mark != null) return changeDedicated(latest, path, mark);
+      const next = current.filter(p => p !== path);
+      if (action === '添加目录' && current.includes(path)) return notices.error('此目录已在列表中');
+      if (action === '添加目录') next.push(path);
+      if (action === '设为主目录' && current.includes(path)) next.unshift(path);
+      if (action !== '添加目录' && !current.includes(path)) return notices.error('该目录已移除');
+      changeHomes(latest, next, action, path);
+    } }) });
+  preserveFocus(homesCard, () => fill(homesCard, retry, ...homeRows, add));
 
   const r = (v && v.restore) || { enabled: false, detail: '' };
   preserveFocus(restoreCard, () => fill(restoreCard, settingRow({
@@ -394,18 +414,57 @@ function renderEnv(snap, v) {
   })));
 }
 
+async function changeDedicated(snap, path, mark) {
+  const expectedVersion = snap.homesVersion;
+  const action = mark ? '授权专用目录' : '取消专用目录';
+  if (S.busy || quitLocked() || modalOpen() || !session.snap?.view.homeItems?.some(x => x.path === path)) return;
+  const epoch = session.epoch;
+  const options = { title: action + '？', confirmLabel: mark ? '授权' : '取消标记',
+    body: path + '。专用目录可独立启用旧版用量估算。' };
+  const ok = snap.version ? await confirmDialog(options) : await ask(options);
+  if (epoch !== session.epoch) return;
+  if (!ok) {
+    if (expectedVersion !== session.snap?.homesVersion) {
+      S.homeDraft = { action, path, mark };
+      render();
+    }
+    return;
+  }
+  const dedicated = snap.config?.usageDedicatedHomes || [];
+  const paths = dedicated.filter(p => p !== path);
+  if (mark) paths.push(path);
+  const result = await op('dedicated', () => {
+    if (expectedVersion !== session.snap.homesVersion) throw Error('目录已变化，请重新确认');
+    return call('update_preferences_if_match', { expectedVersion, usageDedicatedHomes: paths });
+  });
+  if (epoch !== session.epoch) return;
+  S.homeDraft = result ? null : { action, path, mark };
+  render();
+}
+
 async function changeHomes(snap, homes, action, path) {
   const expectedVersion = snap.homesVersion;
+  const epoch = session.epoch;
   if (!expectedVersion || confirmationKey(snap) !== confirmationKey(session.snap)) {
+    if (identityKey(snap) === identityKey(session.snap)) S.homeDraft = { action, path };
     notices.error('目录配置已变化或版本未知，请刷新后重新确认');
     session.refresh();
     return;
   }
   const ok = await confirmDialog({ title: action + '？', confirmLabel: action, danger: action === '移除目录',
     body: path + '。更改会暂停托管。移除时将清理托管凭据并尝试恢复原登录。请先确认磁盘已挂载并备份重要文件。' });
-  if (!ok) return;
+  if (epoch !== session.epoch) return;
+  if (!ok) {
+    if (expectedVersion !== session.snap?.homesVersion) {
+      S.homeDraft = { action, path };
+      render();
+    }
+    return;
+  }
   const result = await op('homes', () => call('set_codex_homes_if_match', { homes, expectedVersion }));
-  if (!result) notices.info('请核对目录与托管状态，检查缺失的磁盘或权限后再试。', { tone: 'info' });
+  if (epoch !== session.epoch) return;
+  S.homeDraft = result ? null : { action, path };
+  render();
 }
 
 async function addHome(snap, paths) {
@@ -756,7 +815,8 @@ function renderGeneral(snap, v) {
   crashToggle.disabled = expiryToggle.disabled = prefLocked;
   toggleBusy(expiryToggle, S.expiryBusy);
   const permission = { authorized: '已允许', denied: '已拒绝，请在系统设置中允许后回到应用',
-    not_authorized: '尚未授权', unsupported: '系统不支持' }[d.notificationStatus] || '权限待核实';
+    not_authorized: '尚未授权', unsupported: '系统不支持', disabled: '系统已关闭通知，请检查通知设置或系统策略',
+    available: '渠道可用，系统权限待核实', unavailable: '通知渠道不可用，请检查安装', delivery_failed: '通知投递失败，请检查系统设置' }[d.notificationStatus] || '权限待核实';
   expiryDesc.textContent = ['授权到期、证书、撤销登录和额度提醒', permission, d.preferencesReason].filter(Boolean).join(' · ');
 
   renderUsage(snap?.usage);
@@ -886,9 +946,11 @@ function showModalHint(text) {
 function outboxRows(data) {
   const rows = [];
   const queued = data.queued || [];
-  rows.push(settingRow({ title: '排队中 ' + queued.length + ' / 20', desc: '仅显示当前反馈身份的脱敏摘要' }));
+  rows.push(settingRow({ title: (data.used == null ? '总占用未知' : '全机排队 ' + data.used + ' / 20') + ' · 当前可清理 ' + queued.length + ' 条',
+    desc: '其他反馈需切回对应身份清理。失败的崩溃副本保留 7 天。' }));
   for (const r of [...queued, ...(data.recent || [])]) {
-    const title = { queued: '等待重试', sent: '已送达', rejected: '被拒收，请检查内容后手动反馈',
+    const title = { recoverable: '崩溃报告未送达', expired: '原身份已失效，排队已过期', configuration_error: '请检查反馈地址和证书',
+      identity_changed: '反馈身份已变化', queued: '等待重试', sent: '已送达', rejected: '被拒收，请检查内容后手动反馈',
       rate_limited: '请求限流（429），请稍后手动重试' }[r.status] || '状态待核实';
     const desc = [new Date(r.at).toLocaleString(), '本机编号 ' + r.clientReportId, r.id && '跟踪编号 ' + r.id].filter(Boolean).join(' · ');
     const remove = btn({ label: '删除', variant: 'danger-ghost', size: 'sm', fkey: 'delete:' + r.clientReportId,
@@ -905,7 +967,16 @@ function outboxRows(data) {
           await refreshOutbox();
         } catch (e) { remove.disabled = false; showModalHint(e.message); }
       } });
-    rows.push(settingRow({ title, desc, end: r.status === 'queued' ? remove : null }));
+    const retry = data.recoverable?.includes(r.clientReportId) ? btn({ label: '重发崩溃报告', variant: 'secondary', size: 'sm',
+      onClick: async () => {
+        if (data !== box || retry.disabled) return;
+        retry.disabled = true;
+        try {
+          await call('retry_crash_report', { id: r.clientReportId });
+          await refreshOutbox();
+        } catch (e) { retry.disabled = false; showModalHint(e.message); }
+      } }) : null;
+    rows.push(settingRow({ title, desc, end: r.status === 'queued' ? remove : retry }));
   }
   return rows;
 }
@@ -956,6 +1027,7 @@ function render() {
   }
   if (S.identity !== identityKey(snap)) {
     S.identity = identityKey(snap);
+    S.homeDraft = null;
     closeSwap(true);
     exclusiveCard.hide();
     clearOutbox();
@@ -969,8 +1041,8 @@ function render() {
   // the other pages keep them as notices (contract §1).
   const lc = lifecycleOf(v);
   const ro = isReadOnly(v);
-  const list = notices.items(v, session.coreError, { identity: identityKey(snap), batch: snap?.grant?.generation, exclude: S.tab === 'accounts' ? lifecycleTexts(lc) : null, readOnly: ro });
-  if (session.readError) list.unshift({ id: 'retry', text: session.readError, tone: 'warn', actionLabel: '重试', onAction: () => session.refresh() });
+  const list = notices.items(v, session.coreError, { identity: identityKey(snap), batch: snap?.grant?.generation, exclude: S.tab === 'accounts' ? lifecycleTexts(lc) : null, readOnly: ro,
+    readError: session.readError, retry: () => session.refresh() });
   for (const [id, slot] of Object.entries(slots)) {
     renderNoticeSlot(slot, id === S.tab ? list : [], notices.page, noticeHandlers);
   }
@@ -1054,6 +1126,7 @@ setInterval(() => {
 onWindow('ui:shown', () => {
   exclusiveCard.show();
   settingsVisible = true;
+  probeComponents();
   if (S.tab === 'general') refreshOutbox();
   session.refresh();
   session.refreshDesktop();
@@ -1065,7 +1138,9 @@ onWindow('ui:reset', () => {
   closeMenu();
 });
 onWindow('ui:hidden', () => {
+  S.homeDraft = null;
   settingsVisible = false;
+  probeSeq++;
   confirmation?.cancel();
   if (!quit.busy) quit.cancel();
   closeMenu();
@@ -1086,6 +1161,8 @@ onWindow('ui:hidden', () => {
 async function feedbackDialog(prefill = {}) {
   if (modalOpen() || quitLocked()) return showModalHint('请先完成当前操作。');
   const epoch = session.epoch;
+  const site = prefill.loginSite;
+  if (site === '') return notices.error('请在登录页核对服务器地址后再反馈');
   await refreshOutbox();
   const crash = prefill.kind === 'crash';
   let pending = [];
@@ -1095,7 +1172,7 @@ async function feedbackDialog(prefill = {}) {
     if (!pending.length) { notices.info('没有待发送的崩溃记录'); return; }
   }
   if (epoch !== session.epoch || modalOpen() || quitLocked()) return;
-  let busy = false, identity = reportIdentity(), reviewRequired = !box;
+  let busy = false, identity = reportIdentity(), reviewRequired = !site && !box;
   const m = openModal({ role:'dialog', labelledby:'feedback-title', onCancel:() => {
     if (!busy) {
       feedbackChanged = null;
@@ -1109,7 +1186,9 @@ async function feedbackDialog(prefill = {}) {
   category.value = crash ? 'crash' : prefill.category || 'other';
   const desc = h('textarea', { class:'input', maxlength:4000, placeholder:'发生了什么？你当时在做什么？', 'aria-label':'问题描述' });
   const contact = h('input', { class:'input', maxlength:200, placeholder:'联系方式（可选）', 'aria-label':'联系方式' });
-  const logs = h('input', { type:'checkbox', checked:true });
+  const logs = h('input', { type:'checkbox', checked:!site });
+  const confirmSite = h('input', { type:'checkbox' });
+  if (site) category.disabled = true;
   const checks = pending.map(c => h('input', { type:'checkbox', checked:!prefill.crashIds?.length || prefill.crashIds.includes(c.id), value:c.id }));
   const preview = h('textarea', { class:'input feedback-preview', readonly:true, hidden:true, 'aria-label':'将发送的内容' });
   const status = h('div', { role:'status', class:'modal__body' });
@@ -1122,6 +1201,7 @@ async function feedbackDialog(prefill = {}) {
     if (identity === reportIdentity()) return;
     identity = reportIdentity();
     reviewRequired = true;
+    confirmSite.checked = false;
     previewId = preview.value = '';
     resetPreview();
     if ($('feedback-queue')) fill($('feedback-queue'));
@@ -1133,14 +1213,17 @@ async function feedbackDialog(prefill = {}) {
     prefill.title ? h('div', { class:'modal__body' }, prefill.title) : null,
     pending.map((c,i) => h('label', null, checks[i], c.process === 'desktop' ? '桌面端 ' : '后台服务 ', new Date(c.at).toLocaleString())),
     h('label', null, crash ? '问题描述（可选）' : '问题描述（必填）', desc), contact,
-    h('div', { class:'feedback-options' }, h('label', null, logs, '附带诊断信息和最近日志'), show),
-    h('div', { id:'feedback-identity', class:'setting-row__desc' }, '当前无法验证设备。反馈将以未验证身份发送，不含后台日志和诊断。'),
+    h('div', { class:'feedback-options' }, site
+      ? h('label', null, confirmSite, '确认匿名发送至 ', h('bdi', { dir:'ltr' }, site), '（不含日志和诊断，不自动重试）')
+      : h('label', null, logs, '附带诊断信息和最近日志'), show),
+    h('div', { id:'feedback-identity', hidden:!!site, class:'setting-row__desc' }, '当前无法验证设备。反馈将以未验证身份发送，不含后台日志和诊断。'),
     preview, h('div', { class:'setting-row__desc' }, '不会包含登录凭据或令牌，本机个人账号邮箱会被隐去。'),
     status, h('div', { id: 'feedback-queue', hidden: true }), h('div', { class:'modal__btns' }, cancel, send));
   renderFeedbackIdentity();
   desc.focus();
   async function submit(view) {
     if (busy) return;
+    if (site && !confirmSite.checked) { status.textContent = '请先确认反馈接收站点'; confirmSite.focus(); return; }
     const target = reportIdentity();
     if (!view && reviewRequired && !previewId) { status.textContent = '请重新查看将发送的内容'; return; }
     if (view && !preview.hidden) { resetPreview(); return; }
@@ -1149,8 +1232,9 @@ async function feedbackDialog(prefill = {}) {
     if (!view && !crash && !desc.value.trim()) { status.textContent = '请填写问题描述'; desc.focus(); return; }
     const params = { previewId:view ? '' : previewId, kind:prefill.kind || 'manual', title:prefill.title || '', category:category.value,
       description:desc.value.trim(), contact:contact.value.trim(), includeLogs:logs.checked, crashIds };
+    if (site) Object.assign(params, { loginSite: site, confirmed: confirmSite.checked, includeLogs: false, category: 'login' });
     const trigger = view ? show : send;
-    const controls = [category, desc, contact, logs, ...checks, cancel, view ? send : show];
+    const controls = [site ? confirmSite : category, desc, contact, logs, ...checks, cancel, view ? send : show];
     busy = true;
     status.textContent = '';
     controls.forEach(el => { el.disabled = true; });

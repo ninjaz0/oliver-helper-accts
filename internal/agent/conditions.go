@@ -33,7 +33,10 @@ func (c *Core) checkExpected(method string, raw json.RawMessage) error {
 	cfg, d := c.cfg, c.daemon
 	c.mu.Unlock()
 	version, homes := snapshotVersions(cfg, toGrantSnapshot(d.CurrentState()), c.lifecycleSnapshot())
-	if method == "set_codex_homes_if_match" {
+	if method == "update_preferences_if_match" && p.ExpectedVersion == "" {
+		return errStaleConfirmation
+	}
+	if method == "set_codex_homes_if_match" || method == "update_preferences_if_match" {
 		if p.ExpectedVersion != "" && p.ExpectedVersion != homes && p.ExpectedVersion != version {
 			return errStaleConfirmation
 		}

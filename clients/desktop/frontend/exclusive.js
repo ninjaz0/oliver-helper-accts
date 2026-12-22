@@ -247,7 +247,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit 
     dom.code.classList.toggle('is-hidden', !left);
     dom.seconds.textContent = left ? String(left) : '';
     dom.arc.setAttribute('stroke-dashoffset', String(RING * (1 - left / PERIOD)));
-    dom.copyCode.disabled = left <= CODE_GUARD;
+    dom.copyCode.disabled = reading || left <= CODE_GUARD;
     const hint = left > 0 && left <= CODE_GUARD ? '即将刷新，请稍候' : '';
     if (dom.guard.textContent !== hint) dom.guard.textContent = hint;
   }
@@ -390,7 +390,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit 
       h('div', { class: 'xc-line' }, h('span', { class: 'xc-label' }, '两步码'), dom.code,
         h('span', { class: 'xc-ring', 'aria-hidden': 'true' }, ring, dom.seconds), dom.copyCode),
       dom.guard,
-      reading ? h('small', { role: 'status' }, '正在读取密码…') : null,
+      reading ? h('small', { role: 'status' }, '正在读取密码，暂不能复制两步码') : null,
       copyNotice = copied && copied !== 'email' ? h('small', { role: 'status' }, '已复制，最迟 15 秒后尝试清空，系统占用时自动重试') : null,
     ];
     paint();

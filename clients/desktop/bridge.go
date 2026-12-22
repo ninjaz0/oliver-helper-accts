@@ -91,6 +91,7 @@ var shellMethods = map[string]bool{
 	"set_background_hosting":    true,
 	"open_login_items_settings": true,
 	"get_quit_options":          true,
+	"probe_components":          true,
 	"get_desktop_state":         true,
 	"ui_ready":                  true,
 	"resize_popover":            true,
@@ -176,8 +177,9 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 	}
 	switch method {
 	case "login", "switch_account", "voluntary_return", "update_codex_homes", "login_at_server",
+		"stop_hosting_if_match", "retry_pending_return_if_match", "update_preferences_if_match",
 		"logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match",
-		"delete_queued_report", "get_report_outbox", "preview_report", "submit_report", "dismiss_crash",
+		"retry_crash_report", "delete_queued_report", "get_report_outbox", "preview_report", "submit_report", "dismiss_crash",
 		"set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "copy_secret", "refresh_exclusive",
 		"update_preferences", "set_background_hosting", "set_hosting_intent", "stop_hosting", "retry_pending_return",
 		"retry_desktop", "quit_app", "apply_update", "apply_update_now", "logout", "reset_identity":
@@ -186,10 +188,10 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		}
 	}
 	switch method {
-	case "get_report_outbox", "delete_queued_report", "record_ui_error", "get_pending_crashes",
+	case "retry_crash_report", "get_report_outbox", "delete_queued_report", "record_ui_error", "get_pending_crashes",
 		"preview_report", "submit_report", "dismiss_crash", "set_appearance", "set_launch_at_login",
 		"get_snapshot", "export_diagnostics", "export_diagnostics_file", "reveal_export",
-		"get_desktop_state", "get_background_state", "get_quit_options", "get_launch_at_login",
+		"probe_components", "get_desktop_state", "get_background_state", "get_quit_options", "get_launch_at_login",
 		"ui_ready", "resize_popover", "open_window", "close_window", "open_external", "quit_app":
 	// open_external only hands a validated https URL to the browser; read-only users
 	// need it to reach the portal and the installer the read-only text points them to.
@@ -292,6 +294,9 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 			return nil, err
 		}
 		return map[string]bool{"ok": true}, nil
+	case "probe_components":
+		rows, at := agent.ProbeDesktopComponents()
+		return map[string]any{"components": rows, "inventoryAt": at}, nil
 	case "get_desktop_state":
 		d := b.host.desktopState()
 		snap := b.snapshot()

@@ -44,6 +44,7 @@ type desktopSnapshot struct {
 	serverTarget
 	HostRevision     uint64 `json:"hostRevision"`
 	Stale            bool   `json:"stale"`
+	Cached           bool   `json:"cached,omitempty"`
 	Busy             bool   `json:"busy"`
 	ThemeSessionOnly bool   `json:"themeSessionOnly"`
 }
@@ -66,7 +67,7 @@ func (b *Bridge) presentResult(result any, seq uint64) any {
 		return b.presentSnapshot(r, seq)
 	case desktopSnapshot:
 		s := b.presentSnapshot(r.LocalSnapshot, seq)
-		s.Stale, s.Busy = r.Stale, r.Busy
+		s.Stale, s.Busy, s.Cached = r.Stale, r.Busy, r.Cached
 		s.exhaustion = r.exhaustion
 		return s
 	case agent.StopResult:

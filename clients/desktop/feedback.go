@@ -15,6 +15,7 @@ import (
 )
 
 type feedbackPrefill struct {
+	LoginSite *string  `json:"loginSite,omitempty"`
 	Kind     string   `json:"kind"`
 	Title    string   `json:"title"`
 	Category string   `json:"category"`
@@ -63,6 +64,9 @@ func (b *Bridge) feedback(ctx context.Context, m string, raw json.RawMessage) (a
 	}
 	if m == "submit_report" || m == "preview_report" {
 		p.AppVersion = AppVersion
+		if p.LoginSite != nil {
+			return b.fallback.Call(ctx, m, p)
+		}
 		p.ShellLogs = ""
 		p.UIErrors = nil
 		if p.IncludeLogs {

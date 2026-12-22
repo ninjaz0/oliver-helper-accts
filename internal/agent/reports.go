@@ -23,6 +23,8 @@ import (
 )
 
 type ReportParams struct {
+	LoginSite   *string          `json:"loginSite,omitempty"`
+	Confirmed   bool             `json:"confirmed,omitempty"`
 	PreviewID   string           `json:"previewId,omitempty"`
 	Kind        string           `json:"kind"`
 	Category    string           `json:"category"`
@@ -62,7 +64,7 @@ type Reporter struct {
 }
 
 func IsReportMethod(m string) bool {
-	return m == "get_report_outbox" || m == "delete_queued_report" || m == "get_pending_crashes" || m == "dismiss_crash" || m == "preview_report" || m == "submit_report"
+	return m == "retry_crash_report" || m == "get_report_outbox" || m == "delete_queued_report" || m == "get_pending_crashes" || m == "dismiss_crash" || m == "preview_report" || m == "submit_report"
 }
 
 var errReportTarget = errors.New("无法确认反馈接收服务器，请检查本机配置")
@@ -118,6 +120,9 @@ func (r *Reporter) config() (UIConfig, bool, error) {
 
 func targetKey(cfg UIConfig, anonymous bool) string {
 	if anonymous {
+		if cfg.BindingID != "" || cfg.DeviceID != "" || cfg.Username != "" {
+			return store.HashSHA256(strings.Join([]string{cfg.ServerURL, cfg.ReportServerURL, cfg.TenantID, cfg.DeviceID, cfg.BindingID, cfg.Username}, "\x00"))
+		}
 		if cfg.ReportServerURL != "" {
 			return store.HashSHA256(cfg.ReportServerURL)
 		}
@@ -262,6 +267,8 @@ func (r *Reporter) Pending() ([]PendingCrash, error) {
 
 func (r *Reporter) Call(ctx context.Context, m string, p ReportParams) (any, error) {
 	switch m {
+	case "retry_crash_report":
+		return r.resendCrash(ctx, p.ID)
 	case "get_report_outbox", "delete_queued_report":
 		return r.manage(m, p)
 	case "get_pending_crashes":
@@ -287,9 +294,27 @@ func (r *Reporter) Call(ctx context.Context, m string, p ReportParams) (any, err
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	cfg, enrolled, err := r.config()
-	if err != nil {
-		return nil, err
+	var cfg UIConfig
+	var enrolled bool
+	var err error
+	if p.LoginSite != nil {
+		// An edited address is not a trusted destination for attachments or automatic retries.
+		if r.Core != nil || p.Category != "login" || p.Kind != "error" || p.IncludeLogs || len(p.CrashIDs) != 0 || !p.Confirmed {
+			return nil, errReportTarget
+		}
+		if _, err := ValidateServerURL(*p.LoginSite, false); err != nil {
+			return nil, errReportTarget
+		}
+		p.ShellLogs, p.UIErrors = "", nil
+		if local, _, e := r.config(); e == nil {
+			cfg.CAPath = local.CAPath
+		}
+		cfg.ServerURL = *p.LoginSite
+	} else {
+		cfg, enrolled, err = r.config()
+		if err != nil {
+			return nil, err
+		}
 	}
 	target := targetKey(cfg, !enrolled)
 	// Changing logs between preview and submit must not silently add data.
@@ -315,7 +340,15 @@ func (r *Reporter) Call(ctx context.Context, m string, p ReportParams) (any, err
 		r.preview = q
 		return q.Request, nil
 	}
-	id, err := r.post(ctx, q)
+	var id string
+	if p.LoginSite != nil {
+		id, err = r.postTo(ctx, q, cfg, false)
+		if err != nil && reportFailure(err) == "" {
+			return nil, errors.New("反馈未送达，未排队。请核对站点后手动重试")
+		}
+	} else {
+		id, err = r.post(ctx, q)
+	}
 	result := ReportResult{Status: "sent", ID: id, Message: "已发送，编号 " + id}
 	if err != nil {
 		if status := reportFailure(err); status != "" {
@@ -374,6 +407,11 @@ func (r *Reporter) post(ctx context.Context, q queuedReport) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return r.postTo(ctx, q, cfg, enrolled)
+}
+
+func (r *Reporter) postTo(ctx context.Context, q queuedReport, cfg UIConfig, enrolled bool) (string, error) {
+	var err error
 	if q.Target != targetKey(cfg, q.Anonymous) || !q.Anonymous && !enrolled {
 		return "", errIdentity
 	}
@@ -461,9 +499,10 @@ func (r *Reporter) outbox() string { return filepath.Join(r.Dir, "reports", "out
 
 func (r *Reporter) retry(ctx context.Context) {
 	dir := r.outbox()
-	if _, err := os.Lstat(filepath.Join(r.Dir, "reports", "receipts.json")); err == nil {
+	if _, err := os.Lstat(dir); err == nil {
 		if unlock, err := reportLock(dir); err == nil {
 			_, _ = r.historyLocked("", nil)
+			r.recoverableLocked("", false)
 			unlock()
 		}
 	}
@@ -503,6 +542,10 @@ func (r *Reporter) retry(ctx context.Context) {
 			continue
 		}
 		if r.Core != nil {
+			cfg, verified, e := r.config()
+			if e != nil || verified == q.Anonymous || targetKey(cfg, !verified) != q.Target {
+				continue
+			}
 			event := "report_failed"
 			if status == "sent" {
 				event = "report_sent"

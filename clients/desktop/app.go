@@ -128,7 +128,12 @@ func run() int {
 	s.bridge = newBridge(core, s, s.updates, rt)
 	s.bridge.clip.warn = func() { s.queue.push(pushEvent{"clipboard_warning", map[string]string{"message": clipboardWarning}}) }
 	s.queue.prepareSnapshot = func(data any) any {
-		return s.bridge.presentResult(data, s.bridge.revision.Add(1))
+		result := s.bridge.presentResult(data, s.bridge.revision.Add(1))
+		if snap, ok := result.(desktopSnapshot); ok && rt.Platform == "mac" && !core.background().Connected {
+			snap.Cached = true
+			return snap
+		}
+		return result
 	}
 	s.bridge.fallback.Dir = filepath.Join(cfgDir, "oliver-accts")
 

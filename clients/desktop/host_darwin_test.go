@@ -560,13 +560,14 @@ func TestMacIdlePresenceUsesOnlyReadOnlyHelper(t *testing.T) {
 	}
 	s.CloudListHint = ""
 	s.AppInfo.CodexCLIVersion = "fixture"
+	s.CLIProbeStatus, s.InventoryAt, s.InventoryStatus = "ok", "now", "probed"
 	h.snap = s
 	for i := range 2 {
 		tick(now)
 		tick(now.Add(macIdleCheckInterval - time.Millisecond))
 		select {
 		case snapshot := <-updates:
-			if snapshot.CloudListHint != "loaded" || snapshot.AppInfo.CodexCLIVersion != "fixture" || h.inspectSeq != uint64(i+1) || h.background().Connected {
+			if snapshot.InventoryAt != "now" || snapshot.CLIProbeStatus != "ok" || snapshot.InventoryStatus != "probed" || snapshot.CloudListHint != "loaded" || snapshot.AppInfo.CodexCLIVersion != "fixture" || h.inspectSeq != uint64(i+1) || h.background().Connected {
 				t.Fatal("idle presence started hosting or polled unexpectedly")
 			}
 		case <-time.After(3 * time.Second):
@@ -628,7 +629,7 @@ func TestBusySnapshotAndCancelledWriter(t *testing.T) {
 func TestOldPeerCannotDowngrade(t *testing.T) {
 	h := testHost(t.TempDir(), &fakeService{state: "enabled"})
 	h.client = &ipcClient{hello: agent.Hello{SupportedMethods: []string{"login", "logout", "voluntary_return", "switch_account", "update_codex_homes", "stop_hosting"}}}
-	for _, m := range []string{"login_at_server", "logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match", "logout", "voluntary_return", "switch_account", "update_codex_homes"} {
+	for _, m := range []string{"stop_hosting_if_match", "retry_pending_return_if_match", "login_at_server", "logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match", "logout", "voluntary_return", "switch_account", "update_codex_homes"} {
 		if _, err := h.Call(t.Context(), m, nil); err != errUpgradeHelper || h.client.seq != 0 || h.stopID != "" {
 			t.Fatal(m, err)
 		}
@@ -678,5 +679,44 @@ func TestConditionalLogoutDoesNotStopOnConflict(t *testing.T) {
 	after := srv.Snapshot()
 	if after.Version != before.Version || after.Lifecycle.Epoch != before.Lifecycle.Epoch || f.removals != 0 || h.stopID != "" {
 		t.Fatal("stale logout stopped hosting")
+	}
+}
+
+func TestConditionalStopAndOldPreferencePeer(t *testing.T) {
+	dir := t.TempDir()
+	srv, _, _ := localServer(t, dir, "background")
+	f := &fakeService{state: "enabled"}
+	h := testHost(dir, f)
+	if err := h.attach(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	defer h.detach()
+	before := srv.Snapshot()
+	if _, err := h.Call(t.Context(), "stop_hosting_if_match", json.RawMessage(`{"expectedVersion":"old"}`)); err == nil || !strings.Contains(err.Error(), "冲突") {
+		t.Fatal(err)
+	}
+	if f.removals != 0 || h.stopID != "" || srv.Snapshot().Version != before.Version {
+		t.Fatal("stale stop changed state")
+	}
+	raw := json.RawMessage(`{"expectedVersion":"old","usageDedicatedHomes":[]}`)
+	if _, err := h.Call(t.Context(), "update_preferences_if_match", raw); err == nil {
+		t.Fatal("ignored version")
+	}
+	h.client.hello.SupportedMethods = []string{"update_preferences", "stop_hosting"}
+	h.refresh()
+	q := quitChoices(h.background(), h.Snapshot())
+	if len(q.Options) != 1 || q.Options[0].Choice != "ui_only" || !strings.Contains(q.Body, "升级") {
+		t.Fatal(q)
+	}
+	if _, err := h.Call(t.Context(), "update_preferences_if_match", raw); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDisconnectedReadMarksCache(t *testing.T) {
+	h := testHost(t.TempDir(), &fakeService{state: "unconfirmed"})
+	v, err := h.Call(t.Context(), "get_snapshot", nil)
+	if err != nil || !v.(desktopSnapshot).Cached {
+		t.Fatal(v, err)
 	}
 }

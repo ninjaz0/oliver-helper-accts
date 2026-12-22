@@ -398,6 +398,7 @@ export function renderNoticeSlot(slot, list, page, handlers) {
   }
   slot.inert = false;
   const n = list[Math.min(page, list.length - 1)];
+  const content = JSON.stringify([page, n.id, n.text, n.tone, n.action, n.stepper]);
   const end = h('div', { class: 'notice__end' });
   if (n.defer) {
     end.append(btn({ label: '稍后', variant: 'ghost', size: 'sm', fkey: 'notice:defer', onClick: () => handlers.dismiss(n) }));
@@ -425,6 +426,8 @@ export function renderNoticeSlot(slot, list, page, handlers) {
     role: tone === 'danger' || tone === 'warn' ? 'alert' : 'status',
   }, n.stepper ? null : icon(n.icon || 'info', 'notice__icon'), body, end.childNodes.length ? end : null);
   preserveFocus(inner, () => fill(inner, el));
+  if (inner.noticeContent !== content) inner.scrollTop = 0;
+  inner.noticeContent = content;
   if (!slot.classList.contains('is-open')) {
     void slot.offsetHeight; // start the expand transition from 0fr
     slot.classList.add('is-open');
@@ -837,6 +840,13 @@ export function createQuitFlow(render, session, blocked) {
         q.choose('quit');
         return;
       }
+      if (o?.options && !o.expectedVersion) {
+        const safe = o.options.filter(x => !['return_first', 'stop_and_quit'].includes(x.choice));
+        if (safe.length !== o.options.length) {
+          o.options = safe;
+          o.body = [o.body, '停止托管或归还前请先升级后台组件。'].filter(Boolean).join('');
+        }
+      }
       const destructive = o?.options?.some(x => ['return_first', 'stop_and_quit'].includes(x.choice));
       if (!o || (destructive && (!o.expectedVersion || !confirmationKey(session.snap) || session.snap?.stale)) ||
           (o.expectedVersion && o.expectedVersion !== session.snap?.version)) {
@@ -884,6 +894,12 @@ export function createQuitFlow(render, session, blocked) {
       } catch (e) {
         q.busy = '';
         if (epoch !== session.epoch) return q.cancel();
+        if (/重新确认|操作冲突/.test(e.message)) {
+          q.cancel();
+          session.onWarning?.(e.message);
+          await session.refresh();
+          return;
+        }
         q.error = e.message;
         // Go rejects a choice that no longer matches get_quit_options (「请重新确认退出方式」)
         // and the options may have changed meanwhile, so 重试 asks for them again
@@ -1156,7 +1172,7 @@ export function createSession(render) {
     clearTimeout(retry);
     if (s.visible && failures < 3) retry = setTimeout(() => s.refresh(), 1000 * 2 ** failures++);
   }
-  function receive(snap) {
+  function receive(snap, health = healthSeq) {
     if (!snap?.view || !Number.isSafeInteger(snap.hostRevision) || snap.hostRevision <= hostRevision) return false;
     hostRevision = snap.hostRevision;
     clearTimeout(retry);
@@ -1170,8 +1186,8 @@ export function createSession(render) {
     } else {
       if (s.snap && identityKey(s.snap) !== identityKey(snap)) sessionEpoch++;
       s.snap = stampSnapshot(snap);
-      healthSeq++;
-      s.coreError = s.readError = '';
+      if (!snap.cached && health === healthSeq) s.coreError = '';
+      s.readError = '';
       failures = 0;
     }
     render();
@@ -1183,12 +1199,13 @@ export function createSession(render) {
     get epoch() { return sessionEpoch; },
     get view() { return s.snap?.view; },
     async refresh() {
-      const seq = ++requestSeq, epoch = sessionEpoch, rev = hostRevision;
+      const seq = ++requestSeq, epoch = sessionEpoch, rev = hostRevision, health = healthSeq;
       try {
         const snap = await call('get_snapshot');
-        if (seq !== requestSeq || epoch !== sessionEpoch || rev !== hostRevision) return;
+        if (seq !== requestSeq || epoch !== sessionEpoch) return;
+        if (rev !== hostRevision && (!snap?.view || identityKey(snap) !== identityKey(s.snap))) return;
         if (!snap?.view || !snap.hostRevision) throw new Error('请更新后台组件并重试');
-        receive(snap);
+        receive(snap, health);
       } catch (e) {
         if (seq !== requestSeq || epoch !== sessionEpoch || rev !== hostRevision) return;
         s.readError = (s.snap ? '刷新失败，显示上次状态。' : '加载失败。') + e.message;
@@ -1205,7 +1222,7 @@ export function createSession(render) {
         s.desktop = d;
         applyEnv(d);
         if (d.update && update === updateSeq) s.update = d.update;
-        if (health === healthSeq && d.coreError && (!s.snap || s.snap.stale)) s.coreError = d.coreError;
+        if (health === healthSeq && d.coreError && (!s.snap || s.snap.stale || s.snap.cached)) s.coreError = d.coreError;
         render();
       } catch { /* retain last known shell capabilities */ }
     },
@@ -1332,12 +1349,12 @@ export function accountSummary(snap, item) {
     (item ? ' → ' + (item.source === 'cloud' ? '云端 ' : '本机 ') + mask(item.title) : '');
 }
 
-export function reportButton(title, category) {
+export function reportButton(title, category, loginSite) {
   category ||= /更新|下载|版本/.test(title) ? 'update' : /登录|绑定/.test(title) ? 'login' :
     /切换|换号/.test(title) ? 'switch' : /连接|网络|服务/.test(title) ? 'connect' : 'other';
   const b = btn({ label: '上报问题', size: 'sm', variant: 'ghost', onClick: () =>
     call('open_window', { window:'settings', tab:'general', section:'feedback',
-      prefill:{ kind:'error', category, title } }).catch(() => {
+      prefill:{ kind:'error', category, title, loginSite } }).catch(() => {
         b.textContent = '打开失败，重试';
       }) });
   return b;

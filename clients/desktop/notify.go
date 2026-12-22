@@ -45,6 +45,7 @@ func (noopNotifier) refresh()       {}
 // consent, and the slow native prompt must never block a Settings read.
 type backendNotifier struct {
 	b              notifyBackend
+	channelStatus  func() string
 	needsConsent   bool
 	mu             sync.Mutex
 	started, asked bool
@@ -78,6 +79,17 @@ func (n *backendNotifier) ready(prompt bool) bool {
 		return false
 	}
 	if !n.needsConsent {
+		if n.channelStatus != nil {
+			status := n.channelStatus()
+			if status == "disabled" || status == "unavailable" {
+				n.setStatus(status)
+				return false
+			}
+			if n.status() != "delivery_failed" {
+				n.setStatus(status)
+			}
+			return true
+		}
 		if n.status() == "unknown" {
 			n.setStatus("available")
 		}
@@ -131,7 +143,7 @@ func (n *backendNotifier) notify(msg notification) {
 		}
 		if n.b.Send == nil || n.b.Send(msg) != nil {
 			n.setStatus("delivery_failed")
-		} else if !n.needsConsent {
+		} else if !n.needsConsent && (n.channelStatus == nil || n.status() == "delivery_failed") {
 			n.setStatus("available")
 		}
 	}()

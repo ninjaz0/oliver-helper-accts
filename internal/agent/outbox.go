@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -12,7 +13,7 @@ import (
 
 const reportLimit = 20
 
-var errOutboxFull = errors.New("反馈发件箱已满（20 条），本次未保存，请保留草稿并清理队列后重试")
+var errOutboxFull = errors.New("反馈发件箱已满（20 条），本次未保存，请保留草稿，切回对应身份清理或联网重试")
 
 type ReportSummary struct {
 	ClientReportID string    `json:"clientReportId"`
@@ -21,6 +22,8 @@ type ReportSummary struct {
 	ID             string    `json:"id,omitempty"`
 }
 type ReportOutbox struct {
+	Used                 int             `json:"used"`
+	Recoverable          []string        `json:"recoverable,omitempty"`
 	Anonymous            bool            `json:"anonymous"`
 	DiagnosticsAvailable bool            `json:"diagnosticsAvailable"`
 	Queued               []ReportSummary `json:"queued"`
@@ -66,7 +69,20 @@ func (r *Reporter) queue(q queuedReport) error {
 	if err != nil {
 		return err
 	}
-	return atomicWriteFile(path, raw, 0600)
+	if q.Request.Crash == nil {
+		return atomicWriteFile(path, raw, 0600)
+	}
+	// Keep the sanitized copy outside the automatic retry set. Do not
+	// acknowledge the queue or dismiss the original crash if either write fails.
+	backup := filepath.Join(dir, q.Request.ClientReportID+".retry")
+	if err := atomicWriteFile(backup, raw, 0600); err != nil {
+		return err
+	}
+	if err := atomicWriteFile(path, raw, 0600); err != nil {
+		_ = removeFile(backup)
+		return err
+	}
+	return nil
 }
 
 // historyLocked stores only receipt fields, keyed by a digest of the destination.
@@ -126,6 +142,22 @@ func (r *Reporter) record(q queuedReport, status, id string, remove bool) error 
 	if _, err = r.historyLocked(q.Target, &entry); err != nil {
 		return err
 	}
+	recovery := filepath.Join(r.outbox(), entry.ClientReportID+".retry")
+	if status == "sent" {
+		if err := removeFile(recovery); err != nil {
+			return err
+		}
+	} else if remove && q.Request.Crash != nil {
+		// Publish the sanitized copy before removing the queued body. Only an
+		// explicit resend by the same identity can access it for the next week.
+		raw, err := json.Marshal(q)
+		if err != nil {
+			return err
+		}
+		if err := atomicWriteFile(recovery, raw, 0600); err != nil {
+			return err
+		}
+	}
 	if remove {
 		return removeFile(filepath.Join(r.outbox(), entry.ClientReportID+".json"))
 	}
@@ -151,11 +183,22 @@ func (r *Reporter) manage(m string, p ReportParams) (any, error) {
 	if box.Recent == nil {
 		box.Recent = []ReportSummary{}
 	}
+	for id := range r.recoverableLocked(target, !verified) {
+		box.Recoverable = append(box.Recoverable, id)
+		if !slices.ContainsFunc(box.Recent, func(v ReportSummary) bool { return v.ClientReportID == id }) {
+			if info, e := os.Lstat(filepath.Join(r.outbox(), id+".retry")); e == nil {
+				box.Recent = append(box.Recent, ReportSummary{id, "recoverable", info.ModTime().UTC(), ""})
+			}
+		}
+	}
 	files, err := os.ReadDir(r.outbox())
 	if err != nil {
 		return nil, err
 	}
 	for _, f := range files {
+		if strings.HasSuffix(f.Name(), ".json") {
+			box.Used++
+		}
 		if !f.Type().IsRegular() || !strings.HasSuffix(f.Name(), ".json") {
 			continue
 		}
@@ -167,6 +210,9 @@ func (r *Reporter) manage(m string, p ReportParams) (any, error) {
 		}
 		id := q.Request.ClientReportID
 		if m == "delete_queued_report" && id == p.ID {
+			if err := removeFile(filepath.Join(r.outbox(), id+".retry")); err != nil {
+				return nil, err
+			}
 			return true, removeFile(path)
 		}
 		info, e := f.Info()
@@ -179,4 +225,63 @@ func (r *Reporter) manage(m string, p ReportParams) (any, error) {
 		return nil, errors.New("找不到当前身份的待发送反馈")
 	}
 	return box, nil
+}
+
+func (r *Reporter) recoverableLocked(target string, anonymous bool) map[string]queuedReport {
+	items := make(map[string]queuedReport)
+	files, _ := os.ReadDir(r.outbox())
+	for _, f := range files {
+		if !f.Type().IsRegular() || !strings.HasSuffix(f.Name(), ".retry") {
+			continue
+		}
+		path := filepath.Join(r.outbox(), f.Name())
+		info, err := f.Info()
+		if err != nil {
+			continue
+		}
+		if time.Since(info.ModTime()) > staleIdentityAge {
+			_ = removeFile(path)
+			continue
+		}
+		if target == "" {
+			continue
+		}
+		if _, err := os.Lstat(strings.TrimSuffix(path, ".retry") + ".json"); !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		raw, err := readRegularFile(path)
+		var q queuedReport
+		if err == nil && json.Unmarshal(raw, &q) == nil && q.Target == target && q.Anonymous == anonymous &&
+			q.Request.Valid() && q.Request.Crash != nil && q.Request.ClientReportID+".retry" == f.Name() {
+			items[q.Request.ClientReportID] = q
+		}
+	}
+	return items
+}
+
+func (r *Reporter) resendCrash(ctx context.Context, clientID string) (any, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cfg, verified, err := r.config()
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := reportLock(r.outbox())
+	if err != nil {
+		return nil, err
+	}
+	q, ok := r.recoverableLocked(targetKey(cfg, !verified), !verified)[clientID]
+	unlock()
+	if !ok {
+		return nil, errors.New("当前身份没有可重发的崩溃副本")
+	}
+	q.Request.Sanitize()
+	id, err := r.post(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.record(q, "sent", id, false); err != nil {
+		return nil, errors.New("已送达，本机回执保存失败")
+	}
+	return ReportResult{Status: "sent", ID: id, ClientReportID: clientID, Anonymous: !verified}, nil
 }

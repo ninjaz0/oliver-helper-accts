@@ -88,7 +88,7 @@ func TestConditionalMutationsRejectStaleConfirmation(t *testing.T) {
 	c, _ := newTestCore(t)
 	snap := c.snapshot(nil)
 	c.cfg.BindingID = "new-login"
-	for _, m := range []string{"logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match"} {
+	for _, m := range []string{"stop_hosting_if_match", "retry_pending_return_if_match", "update_preferences_if_match", "logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match"} {
 		raw, _ := json.Marshal(map[string]string{"expectedVersion": snap.Version})
 		if _, e := c.dispatch(t.Context(), m, raw); !errors.Is(e, errStaleConfirmation) {
 			t.Fatal(m, e)
@@ -280,5 +280,50 @@ func TestRenewalDialFailureIsRetryable(t *testing.T) {
 			t.Fatal("prepared candidate blocked retry", e)
 		}
 		last = next
+	}
+}
+
+func TestDedicatedDirectoryVersionConflict(t *testing.T) {
+	c, _ := newTestCore(t)
+	snap := c.snapshot(nil)
+	raw, _ := json.Marshal(map[string]any{"usageDedicatedHomes": c.cfg.CodexHomes, "expectedVersion": snap.HomesVersion})
+	if _, err := c.dispatch(t.Context(), "update_preferences_if_match", raw); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = json.Marshal(map[string]any{"usageDedicatedHomes": []string{}, "expectedVersion": snap.HomesVersion})
+	if _, err := c.dispatch(t.Context(), "update_preferences_if_match", raw); !errors.Is(err, errStaleConfirmation) || len(c.cfg.UsageDedicatedHomes) != 1 {
+		t.Fatal(err)
+	}
+}
+
+func TestHomeSaveErrorExplainsStoppedState(t *testing.T) {
+	c, home := newTestCore(t)
+	defer c.locks.release()
+	if err := os.Mkdir(c.configPath(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	stopped := false
+	c.daemonCancel = func() { stopped = true }
+	raw, _ := json.Marshal(map[string]any{"homes": []string{home, t.TempDir()}})
+	_, err := c.dispatch(t.Context(), "update_codex_homes", raw)
+	if !stopped || err == nil || !strings.Contains(err.Error(), "托管已停止") || !strings.Contains(err.Error(), "账号页") || strings.Contains(err.Error(), home) || len(c.cfg.CodexHomes) != 1 {
+		t.Fatal(stopped, err)
+	}
+}
+
+func TestDesktopProbeReadsChangedCLI(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX fixture")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	for _, v := range []string{"first", "second"} {
+		if err := os.WriteFile(filepath.Join(dir, "codex"), []byte("#!/bin/sh\necho codex-cli "+v+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		rows, at := ProbeDesktopComponents()
+		if at == "" || rows[0].Version != v {
+			t.Fatal(rows, at)
+		}
 	}
 }

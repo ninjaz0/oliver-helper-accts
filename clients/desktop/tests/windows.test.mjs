@@ -91,7 +91,7 @@ async function page(name, respond = () => undefined) {
   let app;
   if (name) {
     const replaceUI = s => s.replace("'./ui.js'", JSON.stringify(ui));
-    const exports = { login: 'doLogin, session', settings: 'session, changeHomes, feedbackDialog, outbox, setTab',
+    const exports = { login: 'doLogin, session', settings: 'session, changeHomes, changeDedicated, feedbackDialog, outbox, setTab, componentsCard, homesCard, expiryDesc',
       popover: 'session, onRowClick, overlay, S, closeDrawers, quit, doSwitch' }[name];
     app = await import(moduleURL(replaceUI(source(name + '.js'))
       .replace("'./exclusive.js'", JSON.stringify(moduleURL(replaceUI(source('exclusive.js')))))
@@ -261,6 +261,9 @@ test('directory confirmation captures homesVersion and reloads on conflict', asy
   assert.deepEqual(calls.find(([m]) => m === 'set_codex_homes_if_match')[1], { expectedVersion: 'h1', homes: ['/home/demo'] });
   assert.equal(calls.filter(([m]) => m === 'get_snapshot').length, 2);
   assert.match(body.textContent, /操作冲突/);
+  app.setTab('env');
+  assert.match(app.homesCard.textContent, /重新核对/);
+  assert.match(app.homesCard.textContent, /demo/);
 });
 
 test('popover withdraws a changed lease and closing the drawer does not release the operation', async () => {
@@ -361,4 +364,159 @@ test('clipboard warning uses only local fixed copy', async () => {
   session.onWarning = text => messages.push(text);
   emit('core:push', { event: 'clipboard_warning', data: { message: 'untrusted' } });
   assert.deepEqual(messages, ['剪贴板被占用，请稍后手动清空']);
+});
+
+test('a queued older push cannot win over a newer read or clear a subsequent startup error', async () => {
+  const read = Promise.withResolvers();
+  const { emit, shared } = await page('', () => read.promise);
+  const session = shared.createSession(() => {});
+  session.take(snap(1));
+  const pending = session.refresh();
+  emit('core:push', { event: 'snapshot', data: snap(2) });
+  emit('core:push', { event: 'core_error', data: { message: '启动失败' } });
+  read.resolve(snap(3));
+  await pending;
+  assert.equal(session.snap.hostRevision, 3);
+  assert.equal(session.coreError, '启动失败');
+  session.take(snap(4, { cached: true }));
+  assert.equal(session.coreError, '启动失败');
+  session.take(snap(5));
+  assert.equal(session.coreError, '');
+});
+
+test('legacy quit retains UI-only and version conflicts require a new decision', async () => {
+  let version;
+  const { shared, calls } = await page('', (m, p) => {
+    if (m === 'get_quit_options') return { confirm: true, expectedVersion: version,
+      options: [{ choice: 'stop_and_quit' }, { choice: 'ui_only' }] };
+    if (m === 'quit_app' && p.choice === 'stop_and_quit') throw Error('操作冲突，请重新确认');
+    if (m === 'quit_app') return { quitting: true };
+  });
+  const session = shared.createSession(() => {});
+  session.take(snap(1, { version: undefined }));
+  let q = shared.createQuitFlow(() => {}, session, () => false);
+  await q.start();
+  assert.ok(q.open);
+  assert.deepEqual(q.opts.options, [{ choice: 'ui_only' }]);
+  assert.match(q.opts.body, /升级/);
+  await q.choose('ui_only');
+  assert.ok(q.quitting);
+  version = 'v1';
+  session.take(snap(2));
+  q = shared.createQuitFlow(() => {}, session, () => false);
+  await q.start();
+  await q.choose('stop_and_quit');
+  assert.equal(calls.at(-1)[0], 'get_snapshot');
+  assert.ok(!q.open && !q.quitting);
+});
+
+test('login puts focus on the invalid field and binds feedback to the visible HTTPS site', async () => {
+  let message = '账号不存在';
+  const { app, ids, calls } = await page('login', m => { if (m === 'login_at_server') throw Error(message); });
+  const { server, username, password, error } = ids;
+  for (const [url, name, field] of [['bad', '', server], ['https://b.test', '', username], ['https://b.test', 'fixture', username]]) {
+    server.value = url;
+    server.emit('input');
+    username.value = name;
+    password.value = 'fixture';
+    await app.doLogin();
+    assert.equal(document.activeElement, field);
+    assert.equal(field.attrs['aria-invalid'], 'true');
+    assert.equal(password.value, '');
+  }
+  message = '连接超时';
+  password.value = 'fixture';
+  await app.doLogin();
+  assert.equal(password.attrs['aria-invalid'], undefined);
+  assert.match(error.textContent, /重新输入密码/);
+  error.querySelector('button').emit('click');
+  assert.equal(calls.at(-1)[1].prefill.loginSite, server.value);
+});
+
+test('edited login site requires explicit confirmation and excludes logs', async () => {
+  const { app, body, calls } = await page('settings');
+  await app.feedbackDialog({ kind: 'error', category: 'login', loginSite: 'https://b.test' });
+  const dialog = body.querySelector('.feedback');
+  dialog.querySelector('textarea').value = 'fixture';
+  const send = dialog.all().find(el => el.textContent === '发送');
+  send.emit('click');
+  assert.ok(!calls.some(([m]) => m === 'submit_report'));
+  assert.match(dialog.textContent, /https:\/\/b.test/);
+  dialog.all().find(el => el.type === 'checkbox').checked = true;
+  send.emit('click');
+  const p = calls.find(([m]) => m === 'submit_report')[1];
+  assert.equal(p.loginSite, 'https://b.test');
+  assert.ok(p.confirmed && !p.includeLogs);
+  await flush();
+});
+
+test('retry is a real page and scrolling resets only on changed notice content', async () => {
+  const { shared } = await page('');
+  const slot = shared.noticeSlot(), inner = slot.firstElementChild;
+  const q = new shared.NoticeQueue(() => {});
+  const view = { notices: [{ id: 'a', priority: 1, text: 'first' }, { id: 'b', priority: 2, text: 'second' }] };
+  function draw() {
+    const list = q.items(view, '', { readError: '刷新失败' });
+    shared.renderNoticeSlot(slot, list, q.page, {});
+    return list[q.page].id;
+  }
+  assert.equal(draw(), 'retry');
+  q.next();
+  assert.equal(draw(), 'a');
+  inner.scrollTop = 180;
+  draw();
+  assert.equal(inner.scrollTop, 180);
+  view.notices[0].text = 'replacement';
+  draw();
+  assert.equal(inner.scrollTop, 0);
+  q.next();
+  assert.equal(draw(), 'b');
+});
+
+test('reopening settings requests a fresh inventory and ignores an obsolete probe', async () => {
+  const probes = [];
+  const { app, emit } = await page('settings', m => {
+    if (m === 'probe_components') return new Promise(resolve => probes.push(resolve));
+  });
+  app.setTab('env');
+  for (const event of ['ui:shown', 'ui:hidden', 'ui:shown']) emit(event, { window: 'settings' });
+  assert.equal(probes.length, 2);
+  const result = version => ({ inventoryAt: '2026-01-01T01:00:00Z', components: [{ title: 'CLI', version }] });
+  probes[1](result('new'));
+  await flush();
+  probes[0](result('old'));
+  await flush();
+  assert.match(app.componentsCard.textContent, /new/);
+  assert.doesNotMatch(app.componentsCard.textContent, /old/);
+});
+
+test('dedicated directory conflict keeps the selected path and the original version', async () => {
+  const home = '/fixture/path';
+  const { app, body, calls } = await page('settings', m => {
+    if (m === 'get_snapshot') return snap(1, { view: { lifecycle: {}, homeItems: [{ path: home }] } });
+    if (m === 'update_preferences_if_match') throw Error('操作冲突');
+  });
+  app.setTab('env');
+  const pending = app.changeDedicated(app.session.snap, home, true);
+  body.querySelector('.modal').all().find(n => n.tagName === 'BUTTON' && n.textContent === '授权').emit('click');
+  await pending;
+  assert.deepEqual(calls.find(([m]) => m === 'update_preferences_if_match')[1],
+    { expectedVersion: 'h1', usageDedicatedHomes: [home] });
+  assert.match(app.homesCard.textContent, /重新核对/);
+});
+
+test('settings distinguish notification states and show global versus removable queue counts', async () => {
+  const { app } = await page('settings', m => {
+    if (m === 'get_report_outbox') return { used: 20, queued: [], recent: [{ clientReportId: 'item', status: 'rejected', at: 1 }], recoverable: ['item'] };
+  });
+  app.setTab('general');
+  await flush();
+  assert.match(app.outbox.textContent, /20 \/ 20.*可清理 0/);
+  assert.match(app.outbox.textContent, /重发崩溃报告/);
+  for (const [notificationStatus, text] of [['disabled', /系统已关闭/], ['unknown', /待核实/],
+    ['unavailable', /不可用/], ['delivery_failed', /投递失败/], ['available', /渠道可用/]]) {
+    app.session.desktop = { notificationStatus };
+    app.setTab('general');
+    assert.match(app.expiryDesc.textContent, text);
+  }
 });

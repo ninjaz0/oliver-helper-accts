@@ -912,6 +912,22 @@ func (c *Core) runVoluntaryReturnLocked(ctx context.Context) error {
 	return d.VoluntaryReturn(rctx)
 }
 
+// ProbeDesktopComponents bypasses the ten-minute cache without making
+// regular snapshots wait behind a user-requested CLI probe.
+func ProbeDesktopComponents() ([]ComponentView, string) {
+	version, status := probeCodexCLI("codex")
+	info := store.AppInfo{CodexCLIVersion: version, DesktopAppRunning: IsDesktopAppRunning()}
+	switch runtime.GOOS {
+	case "darwin":
+		detectMacDesktop(&info)
+	case "windows":
+		detectWindowsDesktop(&info)
+	case "linux":
+		detectLinuxDesktop(&info)
+	}
+	return components(LocalSnapshot{AppInfo: info, CLIProbeStatus: status, InventoryStatus: "probed"}), time.Now().UTC().Format(time.RFC3339Nano)
+}
+
 // Snapshot builds a sanitized, zero-token snapshot for local UI rendering.
 func (c *Core) Snapshot() LocalSnapshot {
 	return c.snapshot(func(homes []string) store.AppInfo {
@@ -1069,7 +1085,7 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 
 func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	switch method {
-	case "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report", "get_report_outbox", "delete_queued_report":
+	case "retry_crash_report", "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report", "get_report_outbox", "delete_queued_report":
 		var p ReportParams
 		if len(raw) > 0 && json.Unmarshal(raw, &p) != nil {
 			return nil, errors.New("上报参数无效")
@@ -1195,12 +1211,17 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		}
 		method = "login"
 		selectedLogin = true
-	case "logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match":
+	case "stop_hosting_if_match", "retry_pending_return_if_match", "update_preferences_if_match", "logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match":
 		if err := c.checkExpected(method, raw); err != nil {
 			return nil, err
 		}
 		conditionalLogout = method == "logout_if_match"
-		method = map[string]string{"logout_if_match": "logout", "return_if_match": "voluntary_return", "switch_account_if_match": "switch_account", "set_codex_homes_if_match": "update_codex_homes"}[method]
+		method = map[string]string{
+			"stop_hosting_if_match": "stop_hosting", "retry_pending_return_if_match": "retry_pending_return",
+			"update_preferences_if_match": "update_preferences",
+			"logout_if_match": "logout", "return_if_match": "voluntary_return",
+			"switch_account_if_match": "switch_account", "set_codex_homes_if_match": "update_codex_homes",
+		}[method]
 	}
 	if err := c.allowChange(method); err != nil {
 		return nil, err
@@ -1778,7 +1799,10 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		c.syncUsageOptionsLocked()
 		c.mu.Unlock()
 		if err != nil {
-			return nil, err
+			if wasRunning && !c.LegacyV1 {
+				return nil, errors.New("目录未保存，托管已停止。请检查磁盘和权限，再到账号页重新开启托管")
+			}
+			return nil, errors.New("目录保存失败，请检查磁盘和权限")
 		}
 		if !c.LegacyV1 {
 			c.lifeMu.Lock()
@@ -1812,7 +1836,10 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 				rollback := c.saveConfigLocked()
 				c.mu.Unlock()
 				c.lifeMu.Unlock()
-				return nil, errors.Join(errors.New("目录变更未完成，请核对本机状态再启用托管"), err, rollback)
+				if rollback != nil {
+					return nil, errors.New("目录配置恢复失败，托管已停止。请重启核对目录后到账号页重新开启托管")
+				}
+				return nil, errors.New("目录变更未完成，托管已停止。请核对目录后到账号页重新开启托管")
 			}
 			c.lifeMu.Unlock()
 		}

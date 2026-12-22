@@ -37,7 +37,10 @@ function render() {
   const key = JSON.stringify([snap.serverUrl, snap.serverEditable, snap.serverSource, snap.enrolled,
     snap.config?.bindingId, snap.config?.username, snap.view.lifecycle?.readOnly]);
   if (key !== targetKey) {
-    if (targetKey) clearPassword();
+    if (targetKey) {
+      clearPassword();
+      setError('');
+    }
     targetKey = key;
     server.value = snap.serverUrl || '';
     $('address').hidden = !snap.serverEditable;
@@ -62,7 +65,10 @@ function setError(text, field) {
   user.removeAttribute('aria-invalid');
   pass.removeAttribute('aria-invalid');
   if (!text) return;
-  errorEl.append(icon('alert-circle'), Object.assign(document.createElement('span'), { textContent: text, title: text }), reportButton(text, 'login'));
+  const url = server.value.trim();
+  const site = session.snap?.serverEditable ? (validAddress(url) ? url : '') : undefined;
+  errorEl.append(icon('alert-circle'), Object.assign(document.createElement('span'), { textContent: text, title: text }),
+    reportButton(text, 'login', site));
   errorEl.scrollIntoView({ block: 'nearest' });
   if (field) {
     field.classList.add('is-invalid');
@@ -133,10 +139,11 @@ function validAddress(value) {
   } catch { return false; }
 }
 
-function fail(message, field = pass) {
+function fail(message, field) {
   clearPassword();
-  if (active && document.hasFocus()) pass.focus();
+  if (field === server) $('address').open = true;
   setError(message, field);
+  if (active && document.hasFocus()) (field || pass).focus();
 }
 
 async function doLogin() {
@@ -150,8 +157,8 @@ async function doLogin() {
     return fail('请输入有效的 HTTPS 地址，不含用户信息、查询参数和片段。', server);
   }
   if (!username) return fail('请输入账号', user);
-  if (!password) return fail('请输入密码');
-  const turn = round;
+  if (!password) return fail('请输入密码', pass);
+  const turn = round, target = targetKey;
   setError('');
   setBusy(true);
   clearPassword();
@@ -160,9 +167,13 @@ async function doLogin() {
     else await call('login', { username, password });
     if (turn === round) close();
   } catch (e) {
-    if (turn === round) {
+    if (turn === round && target === targetKey) {
       setBusy(false);
-      fail(e.message || '登录失败，请稍后重试。');
+      const message = e.message || '登录失败，请稍后重试。';
+      const field = /网络|连接|超时|断网/.test(message) ? null :
+        /地址|端口|站点/.test(message) && snap.serverEditable ? server :
+        /密码/.test(message) ? pass : /账号|用户名/.test(message) ? user : null;
+      fail(message + (field ? '' : ' 请重新输入密码。'), field);
     }
   } finally {
     setBusy(false);

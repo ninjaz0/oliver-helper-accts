@@ -346,3 +346,23 @@ func TestNewHelperBudgetCountersSurviveOldSnapshotType(t *testing.T) {
 		}
 	}
 }
+
+func TestNotificationChannelStates(t *testing.T) {
+	status := "disabled"
+	n := &backendNotifier{channelStatus: func() string { return status }}
+	if n.ready(false) || n.status() != "disabled" {
+		t.Fatal(n.status())
+	}
+	status = "unknown"
+	if !n.ready(false) || n.status() != "unknown" {
+		t.Fatal(n.status())
+	}
+	status = "authorized"
+	if !n.ready(false) || n.status() != "authorized" {
+		t.Fatal(n.status())
+	}
+	n = &backendNotifier{b: notifyBackend{Start: func() error { return errors.New("failed") }}}
+	if n.ready(false) || n.status() != "unavailable" {
+		t.Fatal(n.status())
+	}
+}

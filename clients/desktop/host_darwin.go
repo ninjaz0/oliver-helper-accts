@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -147,6 +148,8 @@ func (h *macHost) refresh() {
 	}
 	if h.client != nil {
 		bg.Connected = true
+		bg.LegacyStop = !slices.Contains(h.client.hello.SupportedMethods, "stop_hosting_if_match")
+		bg.LegacyRetry = !slices.Contains(h.client.hello.SupportedMethods, "retry_pending_return_if_match")
 		if h.client.hello.HostMode == "session" {
 			bg.Kind = "session"
 		} else {
@@ -265,6 +268,7 @@ func (h *macHost) inspectCloud(parent context.Context, seq uint64, local agent.L
 		remote = local
 	} else {
 		remote.AppInfo = local.AppInfo
+		remote.InventoryStatus, remote.CLIProbeStatus, remote.InventoryAt = local.InventoryStatus, local.CLIProbeStatus, local.InventoryAt
 		remote.DesktopRunning = local.DesktopRunning
 		remote.View = agent.BuildSnapshotView(remote, time.Now())
 	}
@@ -464,11 +468,11 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 		if h.client != nil {
 			result, err := h.callClient(ctx, m, raw)
 			if errors.Is(err, errIncompatible) {
-				return h.Snapshot(), nil
+				return desktopSnapshot{LocalSnapshot: h.Snapshot(), Cached: true}, nil
 			}
 			return result, err
 		}
-		return s, nil
+		return desktopSnapshot{LocalSnapshot: s, Cached: true}, nil
 	}
 	if agent.IsReportMethod(m) {
 		if h.client == nil || !slices.Contains(h.client.hello.SupportedMethods, m) ||
@@ -518,6 +522,16 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 			return nil, err
 		}
 	}
+	if m == "update_preferences_if_match" && !slices.Contains(h.client.hello.SupportedMethods, m) {
+		var p struct {
+			UsageDedicatedHomes *[]string `json:"usageDedicatedHomes"`
+		}
+		if json.Unmarshal(raw, &p) != nil || p.UsageDedicatedHomes == nil {
+			return nil, errUpgradeHelper
+		}
+		raw, _ = json.Marshal(p)
+		m = "update_preferences"
+	}
 	if needed := requiredMethod(m); needed != "" && !slices.Contains(h.client.hello.SupportedMethods, needed) {
 		return nil, errUpgradeHelper
 	}
@@ -549,15 +563,15 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 		h.publish(pushEvent{"snapshot", snap})
 		return snap, nil
 	}
-	if m == "retry_pending_return" {
+	if m == "retry_pending_return" || m == "retry_pending_return_if_match" {
 		result, err := h.callClient(ctx, m, raw)
 		if err != nil {
 			return nil, err
 		}
 		return withStopExit(result.(agent.StopResult), "unchanged"), nil
 	}
-	if m == "stop_hosting" {
-		r, err := h.stopHosting(ctx)
+	if m == "stop_hosting" || m == "stop_hosting_if_match" {
+		r, err := h.stopWithVersion(ctx, m, raw)
 		if err != nil {
 			return r, err
 		}
@@ -689,12 +703,27 @@ func (h *macHost) disable(ctx context.Context) (*agent.ExitStatus, error) {
 	return &r.Exit, nil
 }
 func (h *macHost) stopHosting(ctx context.Context) (agent.StopResult, error) {
+	return h.stopWithVersion(ctx, "stop_hosting", nil)
+}
+func (h *macHost) stopWithVersion(ctx context.Context, method string, raw json.RawMessage) (agent.StopResult, error) {
+	var p struct {
+		ExpectedVersion string `json:"expectedVersion,omitempty"`
+		OpID            string `json:"opId"`
+	}
+	if method == "stop_hosting_if_match" && (json.Unmarshal(raw, &p) != nil || p.ExpectedVersion == "") {
+		return agent.StopResult{}, errors.New("请刷新后重新确认退出方式")
+	}
 	if h.stopID == "" {
 		h.stopID = rand.Text()
 	}
-	params, _ := json.Marshal(map[string]string{"opId": h.stopID})
-	result, err := h.callClient(ctx, "stop_hosting", params)
+	p.OpID = h.stopID
+	params, _ := json.Marshal(p)
+	result, err := h.callClient(ctx, method, params)
 	if err != nil {
+		if strings.Contains(err.Error(), "操作冲突") {
+			h.stopID = ""
+			return agent.StopResult{}, err
+		}
 		s := h.Snapshot()
 		s.Lifecycle.StopProgress = "unconfirmed"
 		s.View = agent.BuildSnapshotView(s, time.Now())

@@ -110,8 +110,8 @@ function render() {
   renderHead(v);
   // Read-only rejects every write (contract §4): a confirm drawer left open would only fail.
   if ((ro || lc.conflicts?.length) && S.drawer && S.drawer !== 'quit') closeDrawers(true, true);
-  const list = notices.items(v, session.coreError, { identity: identityKey(snap), batch: snap?.grant?.generation, exclude: lifecycleTexts(lc), readOnly: ro });
-  if (session.readError) list.unshift({ id: 'retry', text: session.readError, tone: 'warn', actionLabel: '重试', onAction: () => session.refresh() });
+  const list = notices.items(v, session.coreError, { identity: identityKey(snap), batch: snap?.grant?.generation, exclude: lifecycleTexts(lc), readOnly: ro,
+    readError: session.readError, retry: () => session.refresh() });
   renderNoticeSlot(slot, list, notices.page, noticeHandlers);
   renderLifecycle(life, v, {
     busy: S.busy, hintPlaced: !!hintRowId(v), exportLabel: '导出诊断', handlers: lifeHandlers,

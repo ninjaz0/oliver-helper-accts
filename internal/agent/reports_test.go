@@ -495,7 +495,7 @@ func TestReportTargetReceiptsAndExpiry(t *testing.T) {
 	if _, e := r.post(t.Context(), q); !errors.Is(e, errIdentity) {
 		t.Fatal(e)
 	}
-	if b := read(); len(b.Queued)+len(b.Recent) != 0 {
+	if b := read(); b.Used != 1 || len(b.Queued)+len(b.Recent) != 0 {
 		t.Fatal(b)
 	}
 	if _, err := r.manage("delete_queued_report", ReportParams{ID: "fixture"}); err == nil {
@@ -550,5 +550,130 @@ func TestAnonymousReportTLSAndSplitDestination(t *testing.T) {
 	v, e := c.reports.Call(t.Context(), "submit_report", p)
 	if e != nil || !v.(ReportResult).Anonymous || v.(ReportResult).ID != "R-ABC123" {
 		t.Fatal(v, e)
+	}
+}
+
+func TestLoginReportRequiresConfirmedDestination(t *testing.T) {
+	old := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("sent to previous site")
+	}))
+	defer old.Close()
+	var calls atomic.Int32
+	selected := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		calls.Add(1)
+		body, _ := io.ReadAll(req.Body)
+		if req.Header.Get("Authorization") != "" || strings.Contains(string(body), "PRIVATE") {
+			t.Error("unexpected attachments")
+		}
+		io.WriteString(w, `{"id":"R-ABC123"}`)
+	}))
+	defer selected.Close()
+	r := Reporter{Dir: t.TempDir()}
+	ca := filepath.Join(r.Dir, "test.pem")
+	writeTestFile(t, ca, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: selected.Certificate().Raw})))
+	saveFixture(t, filepath.Join(r.Dir, "ui-config.json"), UIConfig{ServerURL: old.URL, ReportServerURL: old.URL, CAPath: ca})
+	p := ReportParams{LoginSite: &selected.URL, Category: "login", Kind: "error", Description: "test", ShellLogs: "PRIVATE"}
+	if _, err := r.Call(t.Context(), "submit_report", p); !errors.Is(err, errReportTarget) {
+		t.Fatal(err)
+	}
+	p.Confirmed = true
+	p.IncludeLogs = true
+	if _, err := r.Call(t.Context(), "submit_report", p); !errors.Is(err, errReportTarget) {
+		t.Fatal(err)
+	}
+	p.IncludeLogs = false
+	if _, err := r.Call(t.Context(), "submit_report", p); err != nil || calls.Load() != 1 {
+		t.Fatal(err, calls.Load())
+	}
+}
+
+func TestCrashRecoveryIsManualScopedAndExpires(t *testing.T) {
+	c, _ := newTestCore(t)
+	var code atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if status := code.Load(); status != 0 {
+			w.WriteHeader(int(status))
+		} else {
+			io.WriteString(w, `{"id":"R-AB1234"}`)
+		}
+	}))
+	defer server.Close()
+	c.cfg.ServerURL, c.cfg.InsecureLocal, c.cfg.BindingID = server.URL, true, "a"
+	r := &c.reports
+	for _, expire := range []bool{false, true} {
+		RecordCrash(c.stateDir, "desktop", "crash", 1, "synthetic")
+		list, _ := r.Pending()
+		code.Store(503)
+		v, err := r.Call(t.Context(), "submit_report", ReportParams{Category: "crash", Kind: "crash", CrashIDs: []string{list[0].ID}})
+		if err != nil || v.(ReportResult).Status != "queued" {
+			t.Fatal(v, err)
+		}
+		id := v.(ReportResult).ClientReportID
+		if _, err := os.Stat(filepath.Join(r.outbox(), id+".retry")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.resendCrash(t.Context(), id); err == nil {
+			t.Fatal("manual retry while still queued")
+		}
+		code.Store(400)
+		r.retry(t.Context())
+		read := func() ReportOutbox {
+			v, err := r.manage("get_report_outbox", ReportParams{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return v.(ReportOutbox)
+		}
+		if b := read(); b.Used != 0 || len(b.Recoverable) != 1 || b.Recoverable[0] != id {
+			t.Fatal(b)
+		}
+		c.cfg.BindingID = "b"
+		if b := read(); len(b.Recent)+len(b.Recoverable) != 0 {
+			t.Fatal("cross identity receipt")
+		}
+		code.Store(0)
+		if _, err := r.resendCrash(t.Context(), id); err == nil {
+			t.Fatal("cross identity resend")
+		}
+		c.cfg.BindingID = "a"
+		file := filepath.Join(r.outbox(), id+".retry")
+		if expire {
+			old := time.Now().Add(-8 * 24 * time.Hour)
+			if err := os.Chtimes(file, old, old); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := r.resendCrash(t.Context(), id); expire != (err != nil) {
+			t.Fatal(expire, err)
+		}
+		if b := read(); len(b.Recoverable) != 0 || !expire && b.Recent[0].ID != "R-AB1234" {
+			t.Fatal(b)
+		}
+		wantAbsent(t, file)
+	}
+}
+
+func TestCrashBackupRemovedOnDeliveryOrDeletion(t *testing.T) {
+	c, _ := newTestCore(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		io.WriteString(w, `{"id":"R-AB1234"}`)
+	}))
+	defer server.Close()
+	c.cfg.ServerURL, c.cfg.InsecureLocal = server.URL, true
+	r := &c.reports
+	for _, id := range []string{"delivered", "deleted"} {
+		req := report.Request{ClientReportID: id, Category: "crash", Kind: "crash", Payload: report.Payload{Crash: &report.Crash{Process: "desktop"}}}
+		if err := r.queue(queuedReport{targetKey(c.cfg, true), true, req}); err != nil {
+			t.Fatal(err)
+		}
+		if id == "deleted" {
+			if _, err := r.manage("delete_queued_report", ReportParams{ID: id}); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			r.retry(t.Context())
+		}
+		wantAbsent(t, filepath.Join(r.outbox(), id+".retry"))
+		wantAbsent(t, filepath.Join(r.outbox(), id+".json"))
 	}
 }

@@ -77,6 +77,7 @@ export class NoticeQueue {
     this.local = this.local.filter(n => !n.until?.(view) && !opts.exclude?.has(n.text) &&
       n.text !== coreError && !(pending && (pending.text === n.text || /归还.*待核实/.test(n.text))));
     const list = [];
+    if (opts.readError) list.push({ id: 'retry', priority: 0, text: opts.readError, tone: 'warn', actionLabel: '重试', onAction: opts.retry });
     if (coreError) list.push({ id: 'core_error', priority: 3, tone: 'danger', icon: 'alert-circle', text: coreError });
     // Only the Go view knows when a failure is relevant and safe to show.
     const notices = view?.notices || [];

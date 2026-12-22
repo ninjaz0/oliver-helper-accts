@@ -214,7 +214,7 @@ func refreshGrantDisplay(s *agent.LocalSnapshot) {
 // display or to use as confirmation of a completed stop.
 func decodeIPCResult(method string, data json.RawMessage) (any, error) {
 	switch method {
-	case "get_report_outbox", "delete_queued_report", "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report", "export_diagnostics", "check_update", "apply_update":
+	case "retry_crash_report", "get_report_outbox", "delete_queued_report", "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report", "export_diagnostics", "check_update", "apply_update":
 		return data, nil
 	case "exclusive_secret":
 		var secret store.ExclusiveSecret
@@ -222,7 +222,7 @@ func decodeIPCResult(method string, data json.RawMessage) (any, error) {
 			return nil, errIncompatible
 		}
 		return secret, nil
-	case "stop_hosting", "retry_pending_return":
+	case "stop_hosting_if_match", "retry_pending_return_if_match", "stop_hosting", "retry_pending_return":
 		var r agent.StopResult
 		if json.Unmarshal(data, &r) != nil || r.Snapshot.SchemaVersion != agent.SnapshotSchemaVersion {
 			return nil, errIncompatible

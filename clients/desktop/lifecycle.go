@@ -10,6 +10,8 @@ import (
 )
 
 type backgroundState struct {
+	LegacyStop          bool              `json:"legacyStop,omitempty"`
+	LegacyRetry         bool              `json:"legacyRetry,omitempty"`
 	Exit                *agent.ExitStatus `json:"exit,omitempty"`
 	RestoreFailed       bool              `json:"restoreFailed,omitempty"`
 	Kind                string            `json:"kind"`
@@ -58,7 +60,9 @@ func quitChoices(bg backgroundState, s agent.LocalSnapshot) quitOptions {
 		} else if s.Lifecycle.Intent == "stopped" {
 			q.Body = "托管已停用，仅退出界面不会更改系统后台设置。"
 		}
-		if !l.ReadOnly {
+		if bg.LegacyStop {
+			q.Body += "停止托管前请先升级后台组件。"
+		} else if !l.ReadOnly {
 			q.Options = append(q.Options, quitOption{"stop_and_quit", "停止托管并退出", "danger-ghost", false})
 		}
 		q.Options = append(q.Options, quitOption{"ui_only", "仅退出界面", "primary", true})
@@ -67,6 +71,8 @@ func quitChoices(bg backgroundState, s agent.LocalSnapshot) quitOptions {
 		q.Body = "退出将暂停托管。"
 		if l.State == "conflict" {
 			q.Body = "托管已暂停，本机冲突仍需处理。"
+		} else if l.PendingReturn != nil && bg.LegacyRetry {
+			q.Body += "归还前请先升级后台组件。"
 		} else if !l.ReadOnly && (l.PendingReturn != nil && l.PendingReturn.CanRetry || l.PendingReturn == nil && s.Grant.Mode == "lease") {
 			q.Options = append(q.Options, quitOption{"return_first", "先归还再退出", "danger-ghost", false})
 		}
@@ -103,6 +109,9 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 	if !valid {
 		return nil, errors.New("请重新确认退出方式")
 	}
+	if (p.Choice == "stop_and_quit" || p.Choice == "return_first") && (p.ExpectedVersion == "" || p.ExpectedVersion != s.Version) {
+		return nil, errors.New("账号状态已变化，请刷新后重新确认退出方式")
+	}
 	if b.updates.busyUpdating() {
 		return nil, errors.New("更新正在进行中")
 	}
@@ -128,9 +137,13 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 		}
 	case "stop_and_quit":
 		exit.SystemStatus = "unconfirmed"
-		res, err := b.core.Call(ctx, "stop_hosting", nil)
+		params, _ := json.Marshal(map[string]string{"expectedVersion": p.ExpectedVersion})
+		res, err := b.core.Call(ctx, "stop_hosting_if_match", params)
+		if err != nil {
+			return nil, errors.New(agent.UserErrorText(err.Error()))
+		}
 		r, ok := res.(agent.StopResult)
-		if err != nil || !ok {
+		if !ok {
 			return pending("尚未确认停止")
 		}
 		exit = r.Exit
@@ -145,9 +158,13 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 		}
 	case "return_first":
 		if s.View.Lifecycle.PendingReturn != nil {
-			res, err := b.core.Call(ctx, "retry_pending_return", nil)
+			params, _ := json.Marshal(map[string]string{"expectedVersion": p.ExpectedVersion})
+			res, err := b.core.Call(ctx, "retry_pending_return_if_match", params)
+			if err != nil {
+				return nil, errors.New(agent.UserErrorText(err.Error()))
+			}
 			r, ok := res.(agent.StopResult)
-			if err != nil || !ok {
+			if !ok {
 				return pending("归还结果待核实")
 			}
 			exit = r.Exit
@@ -158,9 +175,6 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 				return pending("归还结果待核实")
 			}
 		} else {
-			if p.ExpectedVersion == "" {
-				return nil, errors.New("请刷新后重新确认归还")
-			}
 			params, _ := json.Marshal(map[string]string{"expectedVersion": p.ExpectedVersion})
 			if _, err := b.core.Call(ctx, "return_if_match", params); err != nil {
 				return pending(agent.UserErrorText(err.Error()))
@@ -217,7 +231,7 @@ var errUpgradeHelper = errors.New("当前后台版本不支持此操作，请升
 
 func requiresCapability(m string) bool {
 	switch m {
-	case "login_at_server", "logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match":
+	case "stop_hosting_if_match", "retry_pending_return_if_match", "update_preferences_if_match", "login_at_server", "logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match":
 		return true
 	}
 	return false

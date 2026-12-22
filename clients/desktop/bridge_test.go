@@ -646,7 +646,7 @@ func TestReadOnlyBlocksAgentWritesAndUpdates(t *testing.T) {
 type pendingPeer struct{ *fakeCore }
 
 func (pendingPeer) Snapshot() agent.LocalSnapshot {
-	s := agent.LocalSnapshot{Lifecycle: agent.LifecycleSnapshot{PendingReturn: &agent.PendingReturn{}}}
+	s := agent.LocalSnapshot{Version: "v", Lifecycle: agent.LifecycleSnapshot{PendingReturn: &agent.PendingReturn{}}}
 	s.View = agent.BuildSnapshotView(s, time.Time{})
 	return s
 }
@@ -660,9 +660,9 @@ func TestQuitReturnFirstRequiresCleanupAndReceipt(t *testing.T) {
 	} {
 		b, core, host := newTestBridge(t)
 		b.core = pendingPeer{core}
-		core.results["retry_pending_return"] = result
-		got, err := bcall(t, b, "quit_app", `{"choice":"return_first"}`)
-		if err != nil || core.last().method != "retry_pending_return" {
+		core.results["retry_pending_return_if_match"] = result
+		got, err := bcall(t, b, "quit_app", `{"choice":"return_first","expectedVersion":"v"}`)
+		if err != nil || core.last().method != "retry_pending_return_if_match" {
 			t.Fatal(got, err)
 		}
 		if result.LocalCleaned && result.CloudReturned && result.PendingReturn == nil {
@@ -745,6 +745,7 @@ type hostingPeer struct{ *fakeCore }
 
 func (hostingPeer) Snapshot() agent.LocalSnapshot {
 	var s agent.LocalSnapshot
+	s.Version = "v"
 	s.Grant.GrantID, s.Grant.Mode = "test", "lease"
 	s.View.Lifecycle.State = "hosting"
 	return s
@@ -896,5 +897,29 @@ func TestFreshDesktopServerTarget(t *testing.T) {
 	}
 	if target.ServerURL != "" && target.ServerSource != "default" {
 		t.Fatal(target)
+	}
+}
+
+func TestStopAndQuitRequiresMatchingTarget(t *testing.T) {
+	b, core, host := newTestBridge(t)
+	b.core = hostingPeer{core}
+	host.bg = backgroundState{Kind: "service", Connected: true}
+	for _, before := range []string{"old", ""} {
+		v, err := bcall(t, b, "quit_app", `{"choice":"stop_and_quit","expectedVersion":"`+before+`"}`)
+		if err == nil || !strings.Contains(err.Error(), "重新确认") || host.quits != 0 || len(core.methods()) != 0 {
+			t.Fatal(v, err, core.methods())
+		}
+	}
+	core.results["stop_hosting_if_match"] = agent.StopResult{LocalCleaned: true}
+	if _, err := bcall(t, b, "quit_app", `{"choice":"stop_and_quit","expectedVersion":"v"}`); err != nil || host.quits != 1 || string(core.last().params) != `{"expectedVersion":"v"}` {
+		t.Fatal(err, core.last())
+	}
+}
+
+func TestUnconfirmedLoginSiteNeverFallsBackToCore(t *testing.T) {
+	b, c, _ := newTestBridge(t)
+	b.fallback.Dir = t.TempDir()
+	if _, err := bcall(t, b, "submit_report", `{"kind":"error","category":"login","loginSite":"https://example.invalid"}`); err == nil || len(c.methods()) != 0 {
+		t.Fatal(err, c.methods())
 	}
 }

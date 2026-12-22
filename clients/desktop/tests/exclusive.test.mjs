@@ -396,3 +396,18 @@ test('opening the picker invalidates a password even if the menu has already clo
   await pending;
   assert.doesNotMatch(m.text(), /never-shown/);
 });
+
+test('a slow password read visibly disables the guarded code action', async () => {
+  const task = Promise.withResolvers();
+  reply = (method, p) => p.field === 'password' ? task.promise : secrets(method, p);
+  const m = mount({ exclusiveAccounts: [plus()] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(m.find('xc:copy-code').disabled, false);
+  const pending = m.find('xc:eye').click({ stopPropagation() {} });
+  assert.equal(m.find('xc:copy-code').disabled, true);
+  assert.match(m.text(), /暂不能复制两步码/);
+  task.resolve({ value: 'fixture' });
+  await pending;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(m.find('xc:copy-code').disabled, false);
+});
