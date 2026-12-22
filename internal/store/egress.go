@@ -69,6 +69,16 @@ func (s *Store) ActiveDevices(ctx context.Context, deviceIDs []string) (map[stri
 	return out, err
 }
 
+// EgressViews lists who looked at exit addresses lately, newest first.
+func (s *Store) EgressViews(ctx context.Context, limit int) ([]AuditLogView, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, tenant_id, actor, action, target_type, target_id, detail, at
+		FROM audit_logs WHERE action LIKE 'egress.view%' ORDER BY at DESC, rowid DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	return s.auditRows(rows, []AuditLogView{})
+}
+
 // MissingTenants returns those of the given users that no longer exist.
 func (s *Store) MissingTenants(ctx context.Context, tenantIDs []string) ([]string, error) {
 	var out []string

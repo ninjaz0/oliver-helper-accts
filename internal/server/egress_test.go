@@ -899,7 +899,7 @@ func TestAddressesAndTicketsDoNotLeak(t *testing.T) {
 			}
 		}
 	}
-	for _, path := range []string{"/api/admin/egress/current?tenantId=" + e.tenant, "/api/admin/egress/history?tenantId=" + e.tenant} {
+	for _, path := range []string{"/api/admin/egress/current?tenantId=" + e.tenant, "/api/admin/egress/history?tenantId=" + e.tenant, "/api/admin/egress/views"} {
 		e.web("", path, 401)
 		e.web(tenant, path, 403)
 		_, h := e.admin(path, 200)
@@ -1057,6 +1057,21 @@ func TestEveryAccessLeavesARecord(t *testing.T) {
 	get("first-session", history+"&deviceId="+d.id)
 	get("first-session", list)
 	e.web("first-session", "/api/admin/egress/history?tenantId="+e.device.TenantID+"&deviceId="+d.id, 400)
+	e.web("", "/api/admin/egress/views", 401)
+	views, _ := e.web("first-session", "/api/admin/egress/views", 200)
+	latest := views["views"].([]any)[0].(map[string]any)
+	if len(views["views"].([]any)) != 5 || latest["action"] != "egress.view_history" || latest["detail"] != "已拒绝" || latest["targetId"] != d.id || latest["at"] == "" {
+		t.Fatalf("listed views: %v", views)
+	}
+	snap, err := e.store.BuildSnapshot("platform", "", "", func(string) bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range snap.AuditLogs {
+		if strings.HasPrefix(l.Action, "egress.") {
+			t.Fatalf("crowds the general record: %+v", l)
+		}
+	}
 	audits("platform egress.view_current USER tenant USER 成功", "platform egress.view_history USER tenant USER 成功", "platform egress.view_history USER device DEVICE 成功",
 		"platform egress.view_list    成功", "platform egress.view_history "+e.device.TenantID+" device DEVICE 已拒绝")
 
@@ -1072,7 +1087,7 @@ func TestEveryAccessLeavesARecord(t *testing.T) {
 	audits()
 	now = now.Add(egressViewIdle)
 	e.flushEgressViews(false)
-	audits("platform egress.view_current USER tenant USER 自动刷新 12 次，历时 1m0s")
+	audits("platform egress.view_current USER tenant USER 自动刷新 12 次，历时 1 分 0 秒")
 	get("first-session", current+"&poll=1")
 	audits("platform egress.view_current USER tenant USER 成功")
 
@@ -1082,9 +1097,9 @@ func TestEveryAccessLeavesARecord(t *testing.T) {
 		get("first-session", current+"&poll=1")
 		e.flushEgressViews(false)
 	}
-	audits("platform egress.view_current USER tenant USER 自动刷新 60 次，历时 1h0m0s")
+	audits("platform egress.view_current USER tenant USER 自动刷新 60 次，历时 60 分 0 秒")
 	e.flushEgressViews(true)
-	audits("platform egress.view_current USER tenant USER 自动刷新 1 次，历时 1m0s")
+	audits("platform egress.view_current USER tenant USER 自动刷新 1 次，历时 1 分 0 秒")
 
 	// No record, no address.
 	if _, err := db.Exec(`CREATE TRIGGER no_audit BEFORE INSERT ON audit_logs BEGIN SELECT RAISE(ABORT, 'full'); END`); err != nil {

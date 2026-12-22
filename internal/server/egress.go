@@ -326,6 +326,7 @@ func (s *Server) registerEgressRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+egress.CheckPath, s.handleEgressCheck)
 	mux.HandleFunc("GET /api/admin/egress/current", s.requireAuth(true, s.handleEgressCurrent))
 	mux.HandleFunc("GET /api/admin/egress/history", s.requireAuth(true, s.handleEgressHistory))
+	mux.HandleFunc("GET /api/admin/egress/views", s.requireAuth(true, s.handleEgressViews))
 }
 
 func refuseEgress(w http.ResponseWriter, status int, code, msg string) {

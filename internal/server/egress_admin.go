@@ -18,13 +18,15 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
-// These two reads are the only way full exit addresses leave the server. They
-// are limited to platform sessions, never cached, and leave an audit record.
+// Current and history are the only way full exit addresses leave the server.
+// They are limited to platform sessions, never cached, and leave an audit
+// record that views lists.
 
 const (
 	egressReadDeadline = 5 * time.Second
 	egressPageSize     = 20
 	egressMaxID        = 64
+	egressViewsListed  = 200
 )
 
 type egressPlaceView struct {
@@ -359,6 +361,20 @@ func (s *Server) egressTenant(w http.ResponseWriter, tenantID string) bool {
 	return exists
 }
 
+// handleEgressViews lists who looked at exit addresses. It also answers while
+// observation is off, and never contains an address.
+func (s *Server) handleEgressViews(w http.ResponseWriter, r *http.Request, _ authCtx) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	ctx, cancel := context.WithTimeout(r.Context(), egressReadDeadline)
+	defer cancel()
+	views, err := s.store.EgressViews(ctx, egressViewsListed)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"views": views})
+}
+
 func egressReadFailed(w http.ResponseWriter, what string, err error) {
 	log.Printf("读取出口观测失败 (%s): %s", what, oauth.SanitizeError(err))
 	writeErr(w, http.StatusServiceUnavailable, "出口观测暂不可读，请稍后重试")
@@ -466,7 +482,8 @@ func (s *Server) flushEgressViews(all bool) {
 	}
 	e.views.mu.Unlock()
 	for _, d := range write {
-		detail := fmt.Sprintf("自动刷新 %d 次，历时 %s", d.count, d.last.Sub(d.since).Round(time.Second))
+		sec := int(d.last.Sub(d.since).Seconds())
+		detail := fmt.Sprintf("自动刷新 %d 次，历时 %d 分 %d 秒", d.count, sec/60, sec%60)
 		if err := s.store.RecordAudit(d.key.tenant, d.actor, d.key.action, d.key.targetType, d.key.target, detail); err != nil {
 			log.Printf("记录出口 IP 访问汇总失败: %s", oauth.SanitizeError(err))
 		}
