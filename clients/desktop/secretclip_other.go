@@ -2,15 +2,8 @@
 
 package main
 
-import "github.com/wailsapp/wails/v3/pkg/application"
-
-// Development builds only: releases use the Windows and cgo macOS versions.
-func setSecretClipboard(text string) (uint64, error) {
-	app := application.Get()
-	if app == nil || !app.Clipboard.SetText(text) {
-		return 0, errCopy
-	}
-	return 0, nil
-}
+// The pure-Go stub build has no clipboard, and must not import Wails: that
+// needs cgo and GTK on Linux. Releases use the Windows and cgo macOS versions.
+func setSecretClipboard(string) (uint64, error) { return 0, errCopy }
 
 func clearSecretClipboard(uint64) {}
