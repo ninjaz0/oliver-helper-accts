@@ -386,12 +386,12 @@ export function createExclusiveCard({ op, onError, redraw }) {
     // With automatic switching the server would leave an empty card at once.
     const empty = !active && isUsable(card, now) && exclusiveExhausted(card, now);
     let label = installed ? '切换到此账号' : '一键上号', run = () => call('set_exclusive_current', { id: card.id });
-    let status = installed ? '本机当前使用 ' + installed :
+    let status = installed ? view.restoreRestartsDesktop ? '切换会重启 ChatGPT，运行中的任务会中断' : '本机当前使用 ' + installed :
       view.restartsDesktop ? '上号会重启 ChatGPT，运行中的任务会中断' : '本机未上号 · ChatGPT 与 Codex CLI';
     if (active) {
       label = '退出本机登录';
       run = () => call('restore_personal');
-      status = '本机正在使用 · ChatGPT 与 Codex CLI';
+      status = view.restoreRestartsDesktop ? '退出会重启 ChatGPT，运行中的任务会中断' : '本机正在使用 · ChatGPT 与 Codex CLI';
     } else if (pending) {
       label = installed ? '切换中…' : '取消上号';
       run = () => call('stop_hosting');

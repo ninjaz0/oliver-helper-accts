@@ -79,6 +79,11 @@ test('the button says when it interrupts ChatGPT', () => {
   const warning = /会重启 ChatGPT，运行中的任务会中断/;
   assert.match(mount({ exclusiveAccounts: [plus()], restartsDesktop: true }).text(), warning);
   assert.doesNotMatch(mount({ exclusiveAccounts: [plus()] }).text(), warning);
+  // Signing out and changing the account close it as well.
+  for (const installedEmail of [plus().email, 'other@example.test']) {
+    assert.match(mount({ exclusiveAccounts: [plus()], installedEmail, restoreRestartsDesktop: true }).text(), warning);
+    assert.doesNotMatch(mount({ exclusiveAccounts: [plus()], installedEmail }).text(), warning);
+  }
 });
 
 test('untrusted text stays text and Pro has only the weekly window', () => {
