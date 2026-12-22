@@ -275,6 +275,7 @@ func (c *Core) initializeLocal() error {
 	if err != nil {
 		return err
 	}
+	d.keepLogin = c.keepLogin
 	if d.state.Cleanup != nil {
 		if err = d.resumeCleanup(); err != nil {
 			return err
@@ -285,6 +286,11 @@ func (c *Core) initializeLocal() error {
 	}
 	if c.LegacyV1 {
 		return nil
+	}
+	if c.keepLogin {
+		if err = c.releaseKept(d); err != nil {
+			return err
+		}
 	}
 	// RC1 persisted a process observation as a file ownership conflict.
 	// Keep the journal, expected contents and all actual ownership failures.
@@ -321,6 +327,65 @@ func (c *Core) initializeLocal() error {
 		c.queueReturn(d.state, "user_return")
 	}
 	return c.cleanup(d)
+}
+
+// releaseKept hands directories back whose login is not provably managed. The
+// automatic paths stop there, because they cannot ask. An explicit restore is
+// the answer: keep whatever is signed in now. Managed logins are left to the
+// regular cleanup, which parks a lease and closes the desktop app first.
+func (c *Core) releaseKept(d *Daemon) error {
+	codexWriteMu.Lock()
+	defer codexWriteMu.Unlock()
+	st := d.CurrentState()
+	for _, h := range c.lifeHomes() {
+		auth, _, err := readHome(h)
+		if err != nil {
+			return err
+		}
+		m, err := ReadMarker(h)
+		if err == nil {
+			if m.ManagedBy != managedBy || m.Version < 0 || m.Version > 1 || m.GrantID == "" || m.AccountID == "" || st.GrantID != "" && (m.GrantID != st.GrantID || m.AccountID != st.AccountID) {
+				continue
+			}
+			if classifyLogin(m, auth, st) == loginManaged || m.Phase != phaseManaged && optionalSHA(auth) == m.OriginalAuthSHA {
+				continue
+			}
+			if m.Mode == "lease" && st.GrantID != "" && d.offlinePark == nil {
+				// A rotation that never reached the server is the only copy.
+				if p := d.pendingUpload; p != nil && p.GrantID == st.GrantID && p.AccountID == st.AccountID && hashToken(p.RefreshToken) == st.LastRTHash {
+					raw, e := json.Marshal(CodexAuthFile{Tokens: CodexAuthTokens{AccessToken: p.AccessToken, RefreshToken: p.RefreshToken, IDToken: p.IDToken, AccountID: p.ChatGPTAccountID}})
+					if e == nil {
+						e = parkLease(d, &st, raw)
+					}
+					if e != nil {
+						return errors.New("无法安全暂存独占登录，已保留现场")
+					}
+				}
+			}
+			if _, err = d.Writer.restoreHome(h, m); err != nil {
+				return err
+			}
+			if m.Mode == "lease" && st.GrantID != "" && d.offlinePark == nil {
+				if err = d.ClearLocalState(); err != nil {
+					return err
+				}
+				st = d.CurrentState()
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		auth, cfg, err := readHome(h)
+		if err != nil {
+			return err
+		}
+		if !leftoverLogin(auth, st) {
+			c.life.Baselines[h] = baseline(auth, cfg)
+			if op := c.life.Op; op != nil {
+				delete(op.Homes, h)
+			}
+		}
+	}
+	return c.saveLife()
 }
 
 func baseline(auth, cfg []byte) HomeBaseline {

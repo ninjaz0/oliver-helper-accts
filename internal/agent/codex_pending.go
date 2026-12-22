@@ -13,6 +13,7 @@ import (
 // short-lived private .pending file, never in the grant metadata.
 type undoFile struct {
 	Path   string
+	Home   string `json:",omitempty"`
 	Before []byte
 	After  []string
 }
@@ -50,7 +51,7 @@ func (w *CodexWriter) changeFrom(path string, before, data []byte, create bool) 
 		i := slices.IndexFunc(p.files, func(f undoFile) bool { return f.Path == path })
 		if i < 0 {
 			i = len(p.files)
-			p.files = append(p.files, undoFile{Path: path, Before: before})
+			p.files = append(p.files, undoFile{Path: path, Home: w.homeOf(path), Before: before})
 		} else if !slices.Contains(p.files[i].After, optionalSHA(before)) {
 			return errors.New(changedLogin)
 		}
@@ -77,7 +78,32 @@ func (w *CodexWriter) changeFrom(path string, before, data []byte, create bool) 
 	if create {
 		return atomicCreateFile(path, data)
 	}
-	return atomicWriteFile(path, data, 0600)
+	return w.replaceUnchanged(path, before, data)
+}
+
+// replaceUnchanged compares once more when the new file is complete. Writing
+// and syncing it takes long enough for a sign-in to finish in between.
+func (w *CodexWriter) replaceUnchanged(path string, before, data []byte) error {
+	return publishFile(path, data, 0600, func(src, dst string) error {
+		if w.beforeReplace != nil {
+			w.beforeReplace(dst)
+		}
+		if err := checkUnchanged(dst, before); err != nil {
+			return err
+		}
+		return replaceFile(src, dst)
+	})
+}
+
+// homeOf returns the login directory that a file or its backup belongs to.
+func (w *CodexWriter) homeOf(path string) string {
+	dir := filepath.Dir(path)
+	for _, home := range w.Homes {
+		if dir == filepath.Clean(home) || dir == w.homeStashDir(home) {
+			return home
+		}
+	}
+	return ""
 }
 
 func (w *CodexWriter) undoPush() error {
@@ -102,10 +128,9 @@ func (w *CodexWriter) undoPush() error {
 	if err = checkVolumes(w.Homes); err != nil {
 		return err
 	}
-	// The backups of a missing directory are listed before its own files.
 	for _, f := range files {
-		if !allowed[f.Path] && len(f.After) > 0 && slices.Contains([]string{managedMarkerFile, "auth.json", "config.toml"}, filepath.Base(f.Path)) && filepath.Dir(filepath.Dir(f.Path)) != w.StashDir {
-			return fmt.Errorf("上次写入未完成，且涉及目录 %s。请用 -codex-home 提供当时的全部目录后重试", filepath.Dir(f.Path))
+		if !allowed[f.Path] && len(f.After) > 0 && f.Home != "" && !slices.Contains(w.Homes, f.Home) {
+			return fmt.Errorf("上次写入未完成，且涉及目录 %s。请用 -codex-home 提供当时的全部目录后重试", f.Home)
 		}
 	}
 	for _, f := range files {
@@ -139,7 +164,7 @@ func (w *CodexWriter) undoPush() error {
 		if f.Before == nil {
 			e = removeFile(f.Path)
 		} else {
-			e = atomicWriteFile(f.Path, f.Before, 0600)
+			e = w.replaceUnchanged(f.Path, current, f.Before)
 		}
 		if e != nil {
 			return e

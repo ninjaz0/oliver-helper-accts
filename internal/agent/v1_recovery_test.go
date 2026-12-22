@@ -568,3 +568,221 @@ func TestWriteReadinessCoversRecovery(t *testing.T) {
 		t.Fatal(h, err)
 	}
 }
+
+// The new file is complete and synced, and only the rename is left.
+func TestLoginJustBeforeReplaceWins(t *testing.T) {
+	for _, mode := range []string{"share", "lease"} {
+		d := recoveryDaemon(t)
+		msg := recoveryPush(mode)
+		if _, err := d.applyPush(msg); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(d.Writer.Homes[0], "auth.json")
+		const late = `{"OPENAI_API_KEY":"signed in just now"}`
+		d.Writer.beforeReplace = func(p string) {
+			if p == path {
+				writeTestFile(t, path, late)
+			}
+		}
+		if ack := d.wipe(msg); ack.Wiped {
+			t.Fatal(mode, "confirmed although the login changed")
+		}
+		wantFile(t, path, late)
+		d.Writer.beforeReplace = nil
+		if ack := d.wipe(msg); !ack.Wiped {
+			t.Fatal(mode, ack.Error)
+		}
+		wantFile(t, path, late)
+	}
+}
+
+// After the plan is saved the person signs out, or puts the original back.
+func TestCleanupPlanFollowsLaterSignOut(t *testing.T) {
+	for _, mode := range []string{"share", "lease"} {
+		for _, put := range []string{"", personalLogin} {
+			d := recoveryDaemon(t)
+			msg := recoveryPush(mode)
+			if _, err := d.applyPush(msg); err != nil {
+				t.Fatal(err)
+			}
+			home := d.Writer.Homes[0]
+			path := filepath.Join(home, "auth.json")
+			writeTestFile(t, path, `{"OPENAI_API_KEY":"mine"}`)
+			d.Writer.beforeWrite = func(p string) error {
+				if p == filepath.Join(home, managedMarkerFile) {
+					return os.ErrPermission
+				}
+				return nil
+			}
+			if d.wipe(msg).Wiped || d.state.Cleanup == nil {
+				t.Fatal("cleanup was not interrupted")
+			}
+			if put == "" {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeTestFile(t, path, put)
+			}
+			fresh := NewDaemon("", nil, d.StateDir, d.Writer.Homes)
+			fresh.Desktop = nil
+			if err := fresh.resumeCleanup(); err != nil {
+				t.Fatal(mode, put == "", err)
+			}
+			wantFile(t, path, personalLogin)
+			wantAbsent(t, filepath.Join(home, managedMarkerFile))
+		}
+	}
+}
+
+func TestManualRecoveryRetiresOldBackups(t *testing.T) {
+	d := recoveryDaemon(t)
+	msg := recoveryPush("share")
+	if _, err := d.applyPush(msg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(d.stateFilePath()); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range d.Writer.Homes {
+		_ = os.Remove(filepath.Join(h, managedMarkerFile))
+		writeTestFile(t, filepath.Join(h, "auth.json"), personalLogin)
+	}
+	fresh := NewDaemon("", nil, d.StateDir, d.Writer.Homes)
+	fresh.Desktop = nil
+	if ack := fresh.wipe(msg); !ack.Wiped {
+		t.Fatal(ack.Error)
+	}
+	one := NewDaemon("", nil, d.StateDir, d.Writer.Homes[:1])
+	one.Desktop = nil
+	if ack := one.wipe(msg); !ack.Wiped {
+		t.Fatal("an old backup still counts as a takeover", ack.Error)
+	}
+	kept, _ := filepath.Glob(filepath.Join(d.Writer.StashDir, "*-previous-*", "originals", "auth.json.bak"))
+	if len(kept) == 0 {
+		t.Fatal("the originals are gone")
+	}
+}
+
+func TestEarlyInterruptionNamesTheDirectory(t *testing.T) {
+	d := recoveryDaemon(t)
+	second := d.Writer.Homes[1]
+	d.Writer.beforeWrite = func(p string) error {
+		if p == filepath.Join(second, managedMarkerFile) {
+			panic("interrupt")
+		}
+		return nil
+	}
+	func() {
+		defer func() { _ = recover() }()
+		_, _ = d.applyPush(recoveryPush("share"))
+	}()
+	if err := NewDaemon("", nil, d.StateDir, d.Writer.Homes[:1]).recoverPush(); err == nil || !strings.Contains(err.Error(), second) {
+		t.Fatal(err)
+	}
+	if err := NewDaemon("", nil, d.StateDir, d.Writer.Homes).recoverPush(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// restore is the only answer the command line has to a login it cannot place.
+func TestRestoreCLIKeepsUnclearLogin(t *testing.T) {
+	const unknown = `{"tokens":{"access_token":"x","refresh_token":"someone"}}`
+	for _, mode := range []string{"share", "lease"} {
+		for _, live := range []string{unknown, `{"OPENAI_API_KEY":"mine"}`, personalLogin, ""} {
+			for _, planned := range []bool{false, true} {
+				d := recoveryDaemon(t)
+				msg := recoveryPush(mode)
+				if _, err := d.applyPush(msg); err != nil {
+					t.Fatal(err)
+				}
+				home := d.Writer.Homes[0]
+				path := filepath.Join(home, "auth.json")
+				if planned {
+					d.Writer.beforeWrite = func(p string) error {
+						if p == filepath.Join(home, managedMarkerFile) {
+							return os.ErrPermission
+						}
+						return nil
+					}
+					if d.wipe(msg).Wiped || d.state.Cleanup == nil {
+						t.Fatal("cleanup was not interrupted")
+					}
+				}
+				if live == "" {
+					if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					writeTestFile(t, path, live)
+				}
+				cli := func(act func(*Core) error) error {
+					c, release, err := LockCLI(d.StateDir, "", d.Writer.Homes)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer release()
+					return act(c)
+				}
+				// A run records the conflict first and points to restore.
+				if err := cli((*Core).InitializeCLI); err != nil && !strings.Contains(err.Error(), "restore") {
+					t.Fatal(mode, live, planned, err)
+				}
+				for range 2 {
+					if err := cli((*Core).RestoreCLI); err != nil {
+						t.Fatal(mode, live, planned, err)
+					}
+				}
+				if err := cli((*Core).InitializeCLI); err != nil {
+					t.Fatal("run is still blocked", mode, live, planned, err)
+				}
+				want := live
+				if live == "" {
+					want = personalLogin
+				}
+				wantFile(t, path, want)
+				for _, h := range d.Writer.Homes {
+					wantAbsent(t, filepath.Join(h, managedMarkerFile))
+				}
+				if mode == "share" {
+					wantFile(t, filepath.Join(d.Writer.Homes[1], "auth.json"), personalLogin)
+				}
+				if live == unknown && mode == "lease" && NewDaemon("", nil, d.StateDir, d.Writer.Homes).state.PendingWipeAck != nil {
+					t.Fatal("confirmed an unclear login")
+				}
+			}
+		}
+	}
+}
+
+// A rotation that never reached the server exists only in the local queue.
+func TestRestoreCLIParksQueuedRotation(t *testing.T) {
+	d := recoveryDaemon(t)
+	if _, err := d.applyPush(recoveryPush("lease")); err != nil {
+		t.Fatal(err)
+	}
+	d.state.Generation, d.state.LastRTHash = 2, hashToken("rotated")
+	if err := d.saveLocalStateLocked(); err != nil {
+		t.Fatal(err)
+	}
+	saveFixture(t, d.pendingPath(), hub.AgentMessage{Type: "rt_upload", GrantID: "lease", AccountID: "a", Generation: 2, AccessToken: "new", RefreshToken: "rotated"})
+	path := filepath.Join(d.Writer.Homes[0], "auth.json")
+	const own = `{"OPENAI_API_KEY":"mine"}`
+	writeTestFile(t, path, own)
+	for range 2 {
+		c, release, err := LockCLI(d.StateDir, "", d.Writer.Homes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = c.RestoreCLI()
+		release()
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantFile(t, path, own)
+		after := NewDaemon("", nil, d.StateDir, d.Writer.Homes)
+		if after.offlinePark == nil || after.offlinePark.Tokens.RefreshToken != "rotated" || !after.state.OfflineWiped || after.state.GrantID != "lease" {
+			t.Fatal("lost the only copy of the rotated lease", after.state)
+		}
+	}
+}

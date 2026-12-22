@@ -71,6 +71,12 @@ test('summary preserves exact requests, all three input types and separately est
   assert.match(html, /估算另列 · 50/);
 });
 
+test('an unavailable usage store never reads as zero usage or as paused', () => {
+  const html = usageSummaryHTML({ summary: { formal: {}, estimated: {} }, enabled: false, available: false });
+  assert.match(html, /暂不可用/);
+  assert.doesNotMatch(html, /quota-card|暂停统计|>0</);
+});
+
 test('revocation overrides a retained active report and same-name devices are distinct', () => {
   const d = { id: 'dev-000001', name: 'Mac', hostname: 'hostA', status: 'revoked' };
   const devices = [d, { ...d, id: 'dev-000002', hostname: 'hostB' }];

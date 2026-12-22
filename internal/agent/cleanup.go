@@ -200,6 +200,15 @@ func (d *Daemon) cleanHomes(grant string, offline bool, receipt *PendingWipeAck)
 				}
 			}
 		}
+		// The person signed out or put the original back after the plan was
+		// saved. Either way the original is what belongs here now.
+		if original := optionalSHA(saved); expected != original && (live == nil || optionalSHA(live) == original) &&
+			(m.Version == 0 || m.OriginalAuthSHA == original || m.Phase == phaseRestoring) && (saved == nil || !m.ownsAuth(saved)) {
+			plan.Homes[home], expected = original, original
+			if err := d.saveLocalStateLocked(); err != nil {
+				return false, err
+			}
+		}
 		personal := live != nil && optionalSHA(live) == expected
 		if live != nil && !personal {
 			m.AuthSHA256 = optionalSHA(live)
@@ -360,6 +369,23 @@ func (d *Daemon) checkUnmarked() error {
 		}
 		if d.Writer.takenOver(stash) && !bytes.Equal(raw, saved) && !d.Writer.hasPersonalCopy(raw) {
 			return errors.New(changedLogin)
+		}
+	}
+	return nil
+}
+
+// retireBackups sets aside originals that nothing refers to any more, once every
+// login was found to be the person's own. Left in place they would look like
+// a takeover for as long as the state directory exists.
+func (w *CodexWriter) retireBackups() error {
+	codexWriteMu.Lock()
+	defer codexWriteMu.Unlock()
+	for _, home := range w.Homes {
+		stash := w.homeStashDir(home)
+		if _, err := ReadMarker(home); errors.Is(err, os.ErrNotExist) && w.takenOver(stash) {
+			if err := archiveStash(stash); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

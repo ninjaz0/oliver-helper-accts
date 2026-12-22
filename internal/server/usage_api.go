@@ -357,7 +357,7 @@ func (s *Server) handleUsageBreakdown(w http.ResponseWriter, r *http.Request, a 
 	if result.Daily == nil {
 		result.Daily = []usagestore.SeriesPoint{}
 	}
-	writeJSON(w, 200, map[string]any{"enabled": s.usageStore != nil && s.usageEnabled(), "from": formatUsageMs(f.FromMs), "to": formatUsageMs(f.ToMs), "timezone": f.Timezone, "by": f.By, "summary": result.Summary, "daily": result.Daily, "breakdown": rows})
+	writeJSON(w, 200, map[string]any{"enabled": s.usageStore != nil && s.usageEnabled(), "available": s.usageAvailable(), "from": formatUsageMs(f.FromMs), "to": formatUsageMs(f.ToMs), "timezone": f.Timezone, "by": f.By, "summary": result.Summary, "daily": result.Daily, "breakdown": rows})
 }
 
 // Resolve labels from the same customer snapshot that drives the portal.

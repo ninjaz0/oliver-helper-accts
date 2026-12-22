@@ -563,6 +563,14 @@ func TestUsageWithoutUsageStore(t *testing.T) {
 		t.Fatal("empty collections must be JSON arrays")
 	}
 	e.web(t, "admin-session", http.MethodPost, "/api/admin/tenants/t1/usage/erase", http.StatusServiceUnavailable)
+	for _, failed := range []bool{false, true} {
+		e.usageOn, e.usageFailed = false, failed
+		for _, path := range []string{"/api/usage/report", "/api/usage/summary"} {
+			if got := e.web(t, "admin-session", http.MethodGet, path, http.StatusOK); got["available"] != !failed {
+				t.Fatal(path, failed, got["available"])
+			}
+		}
+	}
 }
 
 func TestUsageWebTenantIsolation(t *testing.T) {

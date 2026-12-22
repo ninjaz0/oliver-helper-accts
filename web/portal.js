@@ -1315,6 +1315,14 @@ function loadUsage(s) {
   s.report.load(s, s.days, s.by, clock.now(), (data, buckets) => {
     s.reportAt = clock.now();
     s.loadingReport = false;
+    if (data.available === false) {
+      s.data = null;
+      $('#pu-sub').textContent = `近 ${s.days} 天 · 统计暂不可用`;
+      $('#pu-summary').innerHTML = usageSummaryHTML(data);
+      trend.replaceChildren();
+      $('#pu-breakdown').replaceChildren();
+      return;
+    }
     s.data = data;
     $('#pu-sub').textContent = `${buckets[0]} 至 ${buckets.at(-1)} · 北京时间 · 更新于 ${timeText(s.reportAt)}（本地）`;
     $('#pu-summary').innerHTML = usageSummaryHTML(data);
@@ -1332,7 +1340,9 @@ function loadUsage(s) {
   });
 }
 
-export function usageSummaryHTML({ summary, enabled }) {
+export function usageSummaryHTML({ summary, enabled, available }) {
+  // Zeros would read as a real measurement.
+  if (available === false) return retryHTML('report', new Error('用量统计暂不可用，已记录的数据不受影响，请稍后重试。'));
   const f = usageTotals(summary.formal);
   const e = usageTotals(summary.estimated);
   const cell = (label, value, hint) => `<div class="quota-card">

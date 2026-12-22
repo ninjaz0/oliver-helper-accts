@@ -67,14 +67,21 @@ func lockCLI(dir, identity string, homes []string, lockHomes bool) (*Core, func(
 }
 func (c *Core) CLIHomes() []string { return slices.Clone(c.cfg.CodexHomes) }
 func (c *Core) InitializeCLI() error {
+	unclear := errors.New(changedLogin)
+	if !c.keepLogin {
+		unclear = errors.New(changedLogin + "。执行 restore 可保留当前登录并退出托管")
+	}
 	if err := c.initializeLocal(); err != nil {
+		if err.Error() == changedLogin {
+			return unclear
+		}
 		return err
 	}
 	if c.invalidLife {
 		return errors.New(badState)
 	}
 	if len(c.life.Conflicts) > 0 {
-		return errors.New(changedLogin)
+		return unclear
 	}
 	if c.life.Op != nil {
 		return errors.New("本机恢复尚未完成，请退出相关桌面应用后重试")
@@ -82,14 +89,17 @@ func (c *Core) InitializeCLI() error {
 	return nil
 }
 func (c *Core) RestoreCLI() error {
-	c.daemon.keepLogin = true
-	if err := c.InitializeCLI(); err != nil {
-		return err
-	}
+	// Record the choice first. Recorded conflicts are judged again below, and
+	// come back if they still hold.
+	c.keepLogin = true
 	c.life.Intent = "stopped"
 	c.life.Epoch++
 	c.life.TargetGrant = nil
+	clear(c.life.Conflicts)
 	if err := c.saveLife(); err != nil {
+		return err
+	}
+	if err := c.InitializeCLI(); err != nil {
 		return err
 	}
 	if c.daemon.CurrentState().Mode == "share" && c.life.PendingReturn == nil {

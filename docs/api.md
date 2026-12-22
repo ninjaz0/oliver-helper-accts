@@ -509,8 +509,8 @@
 `GET /api/usage/report` 在同一用量库读事务内取汇总、每日序列和分组数据。租户只查本人，忽略传入的 `tenantId`。平台可按 `tenantId` 筛选，使用 `view=customer` 时必须指定租户，否则返回 400。
 
 - `from, to` 为 RFC3339 或正整数 Unix 毫秒，区间左闭右开，默认最近 30 天。`tz` 默认平台时区。`granularity` 只接受 `day`。可按 `accountId, deviceId, model` 过滤，`includeEstimated=true` 或 `1` 纳入估算。`by` 可选 `model`（默认）、`account`、`device` 或 `tenant`，客户视图按租户分组返回 403。
-- 返回 `{enabled, from, to, timezone, by, summary, daily, breakdown}`。汇总含 `fromMs, toMs, timezone, formal, estimated, activeDevices, conflictEvents, payloadConflicts, deviceStates`。每日项含 `bucket`（当地日期）、`formal, estimated`。分组项含 `key, label, subLabel, deleted, conflict, formal, estimated`。客户视图的 `payloadConflicts` 为 0，已不可见账号显示租户专属别名。
-- `GET /api/usage/summary` 的 `available:false` 表示用量库打开失败，`enabled:false` 且 `available:true` 表示管理员停用了采集。
+- 返回 `{enabled, available, from, to, timezone, by, summary, daily, breakdown}`。汇总含 `fromMs, toMs, timezone, formal, estimated, activeDevices, conflictEvents, payloadConflicts, deviceStates`。每日项含 `bucket`（当地日期）、`formal, estimated`。分组项含 `key, label, subLabel, deleted, conflict, formal, estimated`。客户视图的 `payloadConflicts` 为 0，已不可见账号显示租户专属别名。
+- `GET /api/usage/report` 与 `GET /api/usage/summary` 的 `available:false` 表示用量库打开失败，`enabled:false` 且 `available:true` 表示管理员停用了采集。
 - `GET /api/usage/summary`、`GET /api/usage/series`、`GET /api/usage/breakdown` 可分别取汇总、`{timezone, granularity, points}` 和 `{by, rows}`。序列支持 `hour` 或 `day`。`GET /api/usage/devices` 区分最近同步 `lastSyncAt` 与状态上报 `statusReportedAt`。
 - 平台管理员可用 `GET /api/admin/accounts/{id}/quota-history` 按 `from, to` 查询额度历史，默认最近 7 天，返回 `{accountId, points}`。`POST /api/admin/tenants/{id}/usage/erase` 冻结相关规则并异步擦除，返回 `{ok, tenantId, status, erasedBefore}`。`pending` 期间重复提交沿用原截止点。
 

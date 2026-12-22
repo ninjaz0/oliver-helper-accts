@@ -1433,7 +1433,9 @@ func (d *Daemon) wipe(msg hub.ServerMessage) hub.AgentMessage {
 	}
 	restored, err := d.cleanupWithReceipt(msg.GrantID, receipt)
 	if err == nil && d.state.GrantID == "" {
-		err = d.checkUnmarked()
+		if err = d.checkUnmarked(); err == nil {
+			err = d.Writer.retireBackups()
+		}
 	}
 	if err == nil && d.state.GrantID != "" && (d.state.GrantID == msg.GrantID || msg.GrantID == "") {
 		receipt.RestoredBackup = restored

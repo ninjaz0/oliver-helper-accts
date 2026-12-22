@@ -70,11 +70,12 @@ type ManagedMarker struct {
 // CodexWriter safely writes auth.json & config.toml across CODEX_HOME directories
 // while stashing and restoring any pre-existing user credentials.
 type CodexWriter struct {
-	Homes       []string
-	StashDir    string
-	expected    map[string]HomeBaseline
-	pending     *pendingWrite
-	beforeWrite func(string) error
+	Homes         []string
+	StashDir      string
+	expected      map[string]HomeBaseline
+	pending       *pendingWrite
+	beforeWrite   func(string) error
+	beforeReplace func(string) // tests only: the new file is ready, the rename is next
 }
 
 func NewCodexWriter(homes []string, stateDir string) *CodexWriter {
