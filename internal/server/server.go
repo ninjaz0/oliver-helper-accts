@@ -486,9 +486,10 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request, a authCtx) 
 	snap.TenantID, snap.TenantName = a.identity()
 	writeJSON(w, http.StatusOK, struct {
 		store.DashboardSnapshot
-		SelfTenantID string `json:"selfTenantId"`
-		Actor        string `json:"actor"`
-	}{snap, snap.TenantID, a.actor()})
+		SelfTenantID  string `json:"selfTenantId"`
+		Actor         string `json:"actor"`
+		LoginInstance string `json:"loginInstance"`
+	}{snap, snap.TenantID, a.actor(), store.HashSHA256("portal-budget-warnings:v1:" + s.exclusiveSession(r))[:32]})
 }
 
 // --- Account Onboarding ---
@@ -1524,6 +1525,7 @@ func (s *Server) handleGrantRotate(w http.ResponseWriter, r *http.Request, a aut
 	id := r.PathValue("id")
 	var body struct {
 		TargetAccountID string `json:"targetAccountId"`
+		ExpectedStatus  string `json:"expectedStatus"`
 	}
 	if !decodeJSON(w, r, &body, 4096) {
 		return
@@ -1531,7 +1533,13 @@ func (s *Server) handleGrantRotate(w http.ResponseWriter, r *http.Request, a aut
 	if !s.tenantMayAssign(w, a) {
 		return
 	}
-	newGrant, _, err := s.store.RotateShareGrant(id, body.TargetAccountID, a.tenantID, a.actor())
+	newGrant, _, err := s.store.RotateShareGrantExpected(id, body.TargetAccountID, a.tenantID, body.ExpectedStatus, a.actor())
+	if store.DenialCode(err) == "grant_status_changed" {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"code": "grant_status_changed", "currentStatus": newGrant.Status, "error": cleanErrMsg(err),
+		})
+		return
+	}
 	if err != nil {
 		writeStoreErr(w, err)
 		return

@@ -129,6 +129,7 @@ func (s *Store) ChangeBudget(in BudgetInput, actor string) (result BudgetChange,
 		b.StartMs = now.UnixMilli()
 		b.ResetAt = nextReset(now, in.Period)
 		b.Used, b.CheckedAt, b.Unknown, b.Frozen = 0, 0, false, false
+		b.UncertainReason = ""
 		b.Enforced = in.State == "enforce"
 		b.Calibration = nil
 		if in.Mode == "plan" {
@@ -241,6 +242,7 @@ func rollBudget(b *Budget, now time.Time, cal *budget.Calibration, radar budget.
 	b.StartMs = start.UnixMilli()
 	b.Generation, b.Revision = "", 0
 	b.Used, b.Extra, b.CheckedAt, b.Frozen, b.Unknown = 0, 0, 0, false, false
+	b.UncertainReason = ""
 	b.Version++
 	b.Calibration = nil
 	if b.Mode == "plan" {
@@ -346,11 +348,15 @@ func (s *Store) ApplyBudgetTotals(list []Budget, totals []budget.Total, generati
 		}
 		unknown := t.Unknown || b.Mode == "plan" && b.Calibration == nil
 		if b.Mode == "plan" && b.Calibration == nil {
-			t.Used = 0
+			t.Used, t.UnknownReason = 0, budget.ReasonMissingBaseline
 		}
-		res, e := tx.Exec(`UPDATE budget_rules SET spent=?,uncertain=?,checked_at=?,generation=?,revision=?
+		reason := ""
+		if unknown {
+			reason = reconciliationReason(t.UnknownReason)
+		}
+		res, e := tx.Exec(`UPDATE budget_rules SET spent=?,uncertain=?,uncertain_reason=?,checked_at=?,generation=?,revision=?
          WHERE id=? AND version=? AND start_ms=? AND frozen=0 AND (generation='' OR generation=?) AND
-         (revision<? OR (revision=? AND checked_at<=?))`, t.Used, unknown, at, generation, t.Revision, b.ID, b.Version, b.StartMs, generation, t.Revision, t.Revision, at)
+         (revision<? OR (revision=? AND checked_at<=?))`, t.Used, unknown, reason, at, generation, t.Revision, b.ID, b.Version, b.StartMs, generation, t.Revision, t.Revision, at)
 		if e != nil {
 			return e
 		}

@@ -23,6 +23,7 @@ export function consumeSessionChangeNotice() {
   return '';
 }
 
+let loginGeneration = 0;
 let unauthorizedHandler = null;
 let announceSessionChange = () => {};
 
@@ -32,6 +33,7 @@ export function watchSessionChanges(clearView) {
   const key = 'accts-session-change';
   const invalidate = (reason) => {
     try {
+      loginGeneration++;
       clearView();
     } finally {
       try { window.sessionStorage.setItem(noticeKey, reason); } catch { /* storage disabled */ }
@@ -66,6 +68,7 @@ export function setUnauthorizedHandler(fn) {
 }
 
 async function request(method, path, body, { signal, timeoutMs = 30000 } = {}) {
+  const generation = loginGeneration;
   const controller = new AbortController();
   const opts = {
     method,
@@ -87,7 +90,10 @@ async function request(method, path, body, { signal, timeoutMs = 30000 } = {}) {
     // A late response from a stopped session must not clear a new identity.
     controller.signal.throwIfAborted();
     if (res.status === 401 && path !== '/api/auth/login' && path !== '/api/auth/logout') {
-      unauthorizedHandler?.();
+      if (generation === loginGeneration) {
+        loginGeneration++;
+        unauthorizedHandler?.();
+      }
       // Session cleanup may abort the request before its body can be read.
       throw new APIError('会话已过期，请重新登录', 401);
     }
@@ -109,7 +115,10 @@ async function request(method, path, body, { signal, timeoutMs = 30000 } = {}) {
     if (!res.ok) {
       throw new APIError(data?.error || `请求失败 (${res.status})`, res.status, data);
     }
-    if (path === '/api/auth/login' || path === '/api/auth/logout') announceSessionChange();
+    if (path === '/api/auth/login' || path === '/api/auth/logout') {
+      loginGeneration++;
+      announceSessionChange();
+    }
     return data;
   } catch (err) {
     if (err instanceof APIError) throw err;
@@ -162,8 +171,8 @@ export const api = {
   latestRelease: (opts) => request('GET', '/api/releases/latest', undefined, opts),
 
   // Exclusive preferences. Only platform sessions specify a tenant.
-  setExclusiveCurrent: (id, deviceId, tenantId) => request('POST', '/api/exclusive/current', { id, deviceId, tenantId }),
-  setExclusiveAutoSwitch: (enabled, tenantId) => request('PUT', '/api/exclusive/auto-switch', { enabled, tenantId }),
+  setExclusiveCurrent: (id, deviceId, tenantId, opts) => request('POST', '/api/exclusive/current', { id, deviceId, tenantId }, opts),
+  setExclusiveAutoSwitch: (enabled, tenantId, opts) => request('PUT', '/api/exclusive/auto-switch', { enabled, tenantId }, opts),
 
   // Account onboarding
   addExclusive: (body) => request('POST', '/api/admin/exclusive', body),
@@ -204,7 +213,8 @@ export const api = {
       ? { ...legacyOpts, force: options } : options;
     return request('POST', `/api/grants/${encodeURIComponent(id)}/release`, { force, expectedStatus }, opts);
   },
-  rotateGrant: (id, targetAccountId = '', opts) => request('POST', `/api/grants/${encodeURIComponent(id)}/rotate`, { targetAccountId }, opts),
+  rotateGrant: (id, targetAccountId = '', { expectedStatus, ...opts } = {}) =>
+    request('POST', `/api/grants/${encodeURIComponent(id)}/rotate`, { targetAccountId, expectedStatus }, opts),
 
   // Managed-pool swap requests
   requestSwap: (reason = '', tenantId = '', opts) => request('POST', '/api/swap-requests', { reason, tenantId }, { timeoutMs: 90000, ...opts }),

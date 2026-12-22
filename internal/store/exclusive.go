@@ -118,6 +118,8 @@ type ExclusiveCard struct {
 	EndsAt           string            `json:"endsAt"`
 	Status           string            `json:"status"`
 	Quota            []ExclusiveWindow `json:"quota,omitempty"`
+	AutoCandidate    bool              `json:"autoCandidate"`
+	QuotaValidUntil  string            `json:"quotaValidUntil,omitempty"`
 	QuotaUpdatedAt   string            `json:"quotaUpdatedAt,omitempty"`
 	QuotaError       string            `json:"quotaError,omitempty"`
 	SampleID         string            `json:"sampleId,omitempty"`
@@ -241,13 +243,11 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 	default:
 		a.Status = "ready"
 		a.CanAssign = true
-		deadline := sampled + ExclusiveSampleTTL
-		if ends > 0 && ends < deadline {
-			deadline = ends
-		}
-		if a.ATExpiresAt > 0 && a.ATExpiresAt < deadline {
-			deadline = a.ATExpiresAt
-		}
+	}
+	reason, trusted := a.quotaState(now)
+	a.AutoCandidate = trusted && reason == ""
+	if a.CanAssign || trusted {
+		deadline := min(sampled+ExclusiveSampleTTL, ends, a.ATExpiresAt)
 		for _, w := range a.Quota {
 			if w.ResetAt != "" {
 				if t, e := time.Parse(time.RFC3339, w.ResetAt); e == nil && t.Unix() > 0 && t.Unix() < deadline {
@@ -255,7 +255,8 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 				}
 			}
 		}
-		a.ConfirmExpiresAt = FormatTime(deadline)
+		a.QuotaValidUntil = FormatTime(deadline)
+		a.ConfirmExpiresAt = a.QuotaValidUntil
 	}
 	if !a.CanAssign {
 		a.SampleID = ""

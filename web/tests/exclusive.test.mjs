@@ -10,7 +10,7 @@ const later = new Date(now + 3600000).toISOString();
 const earlier = new Date(now - 3600000).toISOString();
 const user = { userKind: 'exclusive', id: 'u', name: 'demo', username: 'sample', status: 'active', hasPassword: true, accessMode: 'pool_free', poolIds: [] };
 const card = {
-  id: 'e', email, planType: 'plus', createdAt: earlier, endsAt: later, status: 'ready', canAssign: true,
+  id: 'e', email, planType: 'plus', createdAt: earlier, endsAt: later, status: 'ready', canAssign: true, quotaValidUntil: later, autoCandidate: false,
   quota: [{ seconds: 18000, remaining: 0, resetAt: later }, { seconds: 604800, remaining: 0.02 }],
 };
 
@@ -224,7 +224,7 @@ test('tabs clear their current identity when another tab changes the login', asy
 
 test('each computer has its own card, and only usable cards can be selected', () => {
   const active = { ...card, tenantId: user.id, status: 'assigned' };
-  const other = { ...active, id: 'e"><img src=x>', quota: [{ seconds: 18000, remaining: 50, resetAt: later }, { seconds: 604800, remaining: 40 }] };
+  const other = { ...active, id: 'e"><img src=x>', autoCandidate: true, quota: [{ seconds: 18000, remaining: 50, resetAt: later }, { seconds: 604800, remaining: 40 }] };
   const empty = { ...active, id: 'empty' };
   const blocked = { ...active, id: 'blocked', status: 'needs_relogin' };
   const tenant = { ...user, exclusiveAutoSwitch: true };
@@ -313,8 +313,21 @@ test('enabled switch can be disabled without usable cards and uncertain readings
   const sample = { ...card, quota: [{ seconds: 604800, remaining: 99.999, resetAt: later }] };
   assert.match(exclusiveQuota(sample, now), /&gt;99.99%/);
   for (const q of [exclusiveQuota(sample, { now: () => now, inBand: () => true }),
-    exclusiveQuota({ ...sample, quotaUpdatedAt: earlier }, now)]) {
+    exclusiveQuota({ ...sample, quotaUpdatedAt: earlier, quotaValidUntil: earlier }, now)]) {
     assert.match(q, /待核验/);
     assert.doesNotMatch(q, /99.99%|100%/);
   }
+});
+
+test('a recent reading alone never certifies an assigned automatic candidate', () => {
+  const assigned = { ...card, status: 'assigned', autoCandidate: false, quotaValidUntil: '',
+    quotaUpdatedAt: new Date(now).toISOString(), quota: [{ seconds: 604800, remaining: 88 }] };
+  const untrusted = exclusivePortal([assigned], now);
+  assert.match(untrusted, /读数待核验/);
+  assert.doesNotMatch(untrusted, /88%|已耗尽/);
+  const device = { id: 'd', exclusiveCurrentId: assigned.id, exclusiveAllExhausted: true };
+  assert.doesNotMatch(exclusiveSelect(device, [assigned], now), /额度已用完|已耗尽/);
+  const trusted = { ...assigned, autoCandidate: true, quotaValidUntil: new Date(now + 3000).toISOString() };
+  assert.match(exclusivePortal([trusted], now), /88%/);
+  assert.doesNotMatch(exclusivePortal([trusted], now + 3000), /88%/);
 });

@@ -165,3 +165,81 @@ func TestExclusiveSecretOnlyForLiveOwner(t *testing.T) {
 		})
 	}
 }
+
+func TestExclusiveConfirmationAndCandidateValidity(t *testing.T) {
+	f := newPoolFixture(t)
+	s := f.st
+	u := exclusiveUser(t, s, "candidate")
+	d := f.device(u)
+	id := f.assign(u, "fresh", "plus")
+	exclusiveOK(t, s.EvaluateExclusive(u))
+	g := f.activeGrant(d)
+	exclusiveOK(t, s.RecordGrantPush(g.ID))
+	snap := func() DashboardSnapshot { return mustSnap(t, s, "tenant", u) }
+	card := func() ExclusiveCard { return snap().ExclusiveAccounts[0] }
+	if c := card(); !c.AutoCandidate || c.QuotaValidUntil != FormatTime(f.unix(time.Minute)) || c.SampleID != "" {
+		t.Fatal(c)
+	}
+	if snap().Devices[0].ExclusiveConfirmedAt != "" {
+		t.Fatal("push without ACK")
+	}
+	f.now = f.now.Add(10 * time.Minute)
+	exclusiveOK(t, s.RecordGrantAck(g.ID, d, card().Generation))
+	if got := snap().Devices[0].ExclusiveConfirmedAt; got != FormatTime(f.unix(0)) {
+		t.Fatal(got)
+	}
+	if c := card(); c.AutoCandidate || c.QuotaValidUntil != "" {
+		t.Fatal(c)
+	}
+	f.sample(id, 100, 0)
+	if c := card(); c.AutoCandidate || c.QuotaValidUntil == "" {
+		t.Fatal(c)
+	}
+	f.sample(id, 10, 0)
+	_, err := s.db.Exec("UPDATE exclusive_accounts SET at_expires_at=? WHERE id=?", f.unix(5*time.Second), id)
+	exclusiveOK(t, err)
+	if c := card(); !c.AutoCandidate || c.QuotaValidUntil != FormatTime(f.unix(5*time.Second)) {
+		t.Fatal(c)
+	}
+	f.now = f.now.Add(5 * time.Second)
+	if c := card(); c.AutoCandidate || c.QuotaValidUntil != "" || c.Status != "assigned" {
+		t.Fatal(c)
+	}
+	for _, change := range []string{"quota_updated_at=quota_updated_at+30", "sample_id=''"} {
+		_, err = s.db.Exec("UPDATE exclusive_accounts SET at_expires_at=?, "+change+" WHERE id=?", f.unix(time.Hour), id)
+		exclusiveOK(t, err)
+		if c := card(); c.AutoCandidate || c.QuotaValidUntil != "" {
+			t.Fatal(c)
+		}
+	}
+}
+
+func TestPortalLegacyColumnsUpgrade(t *testing.T) {
+	f := newPoolFixture(t)
+	s := f.st
+	u := exclusiveUser(t, s, "legacy")
+	d := f.device(u)
+	f.assign(u, "legacy", "plus")
+	exclusiveOK(t, s.EvaluateExclusive(u))
+	exclusiveOK(t, s.RecordGrantPush(f.activeGrant(d).ID))
+	for _, stmt := range []string{
+		"UPDATE grants SET last_ack_generation=1",
+		"ALTER TABLE grants DROP COLUMN last_ack_at",
+		"INSERT INTO budget_rules(id,tenant_id,scope,target_id,state,version,policy,start_ms,end_at,cap,uncertain) VALUES('old','" + u + "','account','a','observe',1,'{}',1,0,1,1)",
+		"ALTER TABLE budget_rules DROP COLUMN uncertain_reason",
+	} {
+		_, err := s.db.Exec(stmt)
+		exclusiveOK(t, err)
+	}
+	for range 2 {
+		exclusiveOK(t, s.initialize())
+		device := mustSnap(t, s, "tenant", u).Devices[0]
+		if device.ExclusiveDeliveryState != "confirmed" || device.ExclusiveConfirmedAt != "" {
+			t.Fatal(device)
+		}
+		rows, err := s.Budgets(u)
+		if err != nil || len(rows) != 1 || rows[0].ReviewReason != "unknown" {
+			t.Fatal(rows, err)
+		}
+	}
+}

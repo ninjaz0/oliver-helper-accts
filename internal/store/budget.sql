@@ -1,30 +1,3 @@
--- Rules survive removing and re-adding members: the stable key is the
--- customer and allocation, never a grant, credential or device.
-CREATE TABLE IF NOT EXISTS budget_rules (
-    id TEXT PRIMARY KEY,
-    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    scope TEXT NOT NULL CHECK(scope IN ('pool','account')),
-    target_id TEXT NOT NULL,
-    state TEXT NOT NULL CHECK(state IN ('off','observe','enforce')),
-    version INTEGER NOT NULL,
-    policy TEXT NOT NULL,
-    next_policy TEXT NOT NULL DEFAULT '',
-    start_ms INTEGER NOT NULL,
-    end_at INTEGER NOT NULL,
-    extra INTEGER NOT NULL DEFAULT 0,
-    calibration TEXT NOT NULL DEFAULT '',
-    cap INTEGER NOT NULL CHECK(cap>=0),
-    spent INTEGER NOT NULL DEFAULT 0 CHECK(spent>=0),
-    checked_at INTEGER NOT NULL DEFAULT 0,
-    generation TEXT NOT NULL DEFAULT '',
-    revision INTEGER NOT NULL DEFAULT 0,
-    uncertain INTEGER NOT NULL DEFAULT 0,
-    frozen INTEGER NOT NULL DEFAULT 0,
-    enforced INTEGER NOT NULL DEFAULT 0,
-    exhaustion_seq INTEGER NOT NULL DEFAULT 0,
-    exhaustion_latched INTEGER NOT NULL DEFAULT 0,
-    UNIQUE(tenant_id,scope,target_id)
-);
 CREATE TABLE IF NOT EXISTS budget_calibration (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
     account_ids TEXT NOT NULL, published TEXT NOT NULL

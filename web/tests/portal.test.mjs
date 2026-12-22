@@ -6,7 +6,7 @@ import { createCliEnrollHelper } from '../devices.js';
 import { validateGrantDraft } from '../grants.js';
 import {
   usageScope, createReportLoader, usageSummaryHTML, deviceChip, batchResult,
-  checkTenantUsage, downloadHTML, submitGrant, eligibleAccounts,
+  checkTenantUsage, downloadHTML, submitGrant, eligibleAccounts, eligibility, syncBudgets,
 } from '../portal.js';
 
 const exclusive = { id: 'e', userKind: 'exclusive' };
@@ -156,4 +156,46 @@ test('crossing an account budget deadline blocks only that account while recheck
   assert.equal(gated.b.canSwapOut, true);
   assert.equal(rules.a.canGrant, true);
   assert.equal(eligibleAccounts(ctx, rules, [{ ...expired, state: 'observe' }]), rules);
+});
+
+test('grant and swap permissions wait for both responses and obey known stops in either order', async t => {
+  const clock = { now: () => now };
+  const ctx = { tenant: { id: 't' }, clock, pools: [{ poolId: 'p', poolName: 'pool' }],
+    accounts: ['a', 'b'].map(id => ({ id, poolIds: ['p'], dispatchMode: 'share' })) };
+  const allow = { canGrant: true, canSwapOut: true };
+  const s = { tenantId: 't', controller: new AbortController(), eligibleUntil: now + 60000, eligibility: { a: allow, b: allow } };
+  const rule = { tenantId: 't', state: 'enforce', scope: 'account', visibleAccountId: 'a', status: 'exhausted', limit: 0 };
+  let budget, rules;
+  t.mock.method(api, 'budgets', () => budget.promise);
+  t.mock.method(api, 'getBudgetEligibility', () => rules.promise);
+  for (const pool of [false, true]) {
+    for (const rulesFirst of [false, true]) {
+      budget = Promise.withResolvers();
+      rules = Promise.withResolvers();
+      const running = syncBudgets(s, clock, () => {});
+      const stop = pool ? { ...rule, scope: 'pool', managed: true, limit: 5 } : rule;
+      const read = () => eligibility(s, ctx);
+      const answer = () => rules.resolve({ tenantId: 't', eligibility: { a: allow, b: allow } });
+      if (rulesFirst) { answer(); await rules.promise; }
+      assert.ok(!read().a?.canGrant && !read().a?.canSwapOut && !read().b?.canGrant);
+      budget.resolve({ budgets: [stop] });
+      await budget.promise;
+      if (!rulesFirst) {
+        assert.ok(!read().a.canGrant && !read().a.canSwapOut && !read().b?.canGrant);
+        assert.match(read().a.reason, pool ? /用尽/ : /暂停/);
+        answer();
+      }
+      await running;
+      assert.equal(read().a.canGrant, false);
+      assert.equal(read().a.canSwapOut, !pool);
+      assert.equal(read().b.canGrant, !pool);
+    }
+  }
+  budget = Promise.withResolvers();
+  rules = Promise.withResolvers();
+  const failed = syncBudgets(s, clock, () => {});
+  budget.reject(Error('503'));
+  rules.resolve({ tenantId: 't', eligibility: { a: allow } });
+  await failed;
+  assert.ok(!eligibility(s, ctx).a.canSwapOut);
 });

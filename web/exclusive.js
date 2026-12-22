@@ -6,22 +6,12 @@ export function exclusivePlan(card) {
   return ({ plus: 'Plus', pro: 'Pro' })[card.planType] || '待识别';
 }
 
-// Plus needs both windows; Pro has only the weekly window.
-const REQUIRED = { plus: [18000, 604800], pro: [604800] };
-
-// Mirrors ExclusiveSampleTTL. An older reading cannot prove eligibility.
 function staleSample(card, clock) {
-  return !!card.quotaError || (card.quotaUpdatedAt &&
-    windowFreshness(Date.parse(card.quotaUpdatedAt) + 60000, clock).stale);
+  return !!card.quotaError || windowFreshness(card.quotaValidUntil, clock).state !== 'current';
 }
 
-/** A required window last read at 0% before its reset: the card cannot be used now. */
 export function exclusiveExhausted(card, now = Date.now()) {
-  if (staleSample(card, now)) return false;
-  return (REQUIRED[card.planType] || []).some((seconds) => {
-    const w = (card.quota || []).find((entry) => entry.seconds === seconds);
-    return w?.remaining === 0 && !windowFreshness(w.resetAt, now).stale;
-  });
+  return card.status === 'assigned' && !staleSample(card, now) && card.autoCandidate === false;
 }
 
 export function exclusiveQuota(card, now = Date.now()) {
@@ -30,7 +20,7 @@ export function exclusiveQuota(card, now = Date.now()) {
   const rows = (windows.length ? required : []).map((seconds) => {
     const name = seconds === 18000 ? '5 小时' : '周额度';
     const w = windows.find((entry) => entry.seconds === seconds);
-    if (!w || staleSample(card, now) || windowFreshness(w.resetAt, now).stale) {
+    if (!w || staleSample(card, now)) {
       return `<div class="cell-sub">${name} · 待更新（读数待核验）</div>`;
     }
     const { remaining, resetAt } = w;
@@ -83,7 +73,7 @@ export function exclusiveSelect(device, cards, now = Date.now(), busy = false, d
       return `<option value="${esc(a.id)}" ${a === current ? 'selected' : state ? 'disabled' : ''}>${esc(exclusivePlan(a))}${state} · ${esc(a.email)}</option>`;
     }).join('')}</select>
     ${current ? `<div class="cell-sub">${esc(current.email)} · ${exclusivePlan(current)} · ${current.status !== 'assigned' ? '不可用' : exclusiveExhausted(current, now) ? '已耗尽' : '已选定'}</div>` : ''}
-    ${device.exclusiveAllExhausted ? '<div class="cell-error">额度已用完，暂无可用的替代账号</div>' : ''}`;
+    ${device.exclusiveAllExhausted && current && exclusiveExhausted(current, now) ? '<div class="cell-error">额度已用完，暂无可用的替代账号</div>' : ''}`;
 }
 
 export function deliveryBadge(device, devices) {

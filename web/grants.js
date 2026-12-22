@@ -98,7 +98,7 @@ export function buildActionConfirm(kind, target, context = {}) {
     dev.online ? '近期有联系但未托管，需恢复连接后核对本机清理。' : '设备离线，待上线后核对并清理本机登录。';
   const leaseLost = '账号将转为失联（lease_lost），需管理员重新登录。';
   const summary = [tenant, device, !revoke && accountName(target),
-    ({ active: '生效中', standby: '待命', returning: '归还中', revoked: '已吊销' })[target.status] || target.status,
+    target.pending ? '待核对' : ({ active: '生效中', standby: '待命', returning: '归还中', revoked: '已吊销' })[target.status] || target.status,
   ].filter(Boolean).join(' · ');
   let title, cloud, warning = '', cleanup = local;
   if (revoke) {
@@ -108,6 +108,10 @@ export function buildActionConfirm(kind, target, context = {}) {
     cloud = `云端立即吊销且不可恢复，结束 ${affected.length} 项已知授权。`;
     warning = leases.length ? `设备持有 B 租约（${leases.map(accountName).join('、')}），${leaseLost}建议先完成归还。`
       : `若吊销时仍持有 B 租约，${leaseLost}`;
+  } else if (kind === 'rotate') {
+    title = '更换账号';
+    cloud = target.status === 'standby' ? '仅替换待命授权，不切换当前登录。' : '切换到其他可用账号，客户端登录将随之变更。';
+    cleanup = '';
   } else if (target.kind === 'lease') {
     title = force ? '强制收回租约' : target.status === 'returning' ? '再次通知归还' : '归还租约';
     cloud = force ? '云端立即强制收回租约。' : '云端立即登记归还请求，须等待设备完成归还。';

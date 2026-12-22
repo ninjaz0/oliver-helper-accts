@@ -27,7 +27,10 @@ globalThis.document = Object.assign(new Element(), { querySelector: get, createE
 globalThis.window = Object.assign(new Element(), { matchMedia: () => new Element(), scrollY: 900,
   scrollTo(x, y) { this.scrollY = y; } });
 const state = api.state;
-api.state = () => new Promise(() => {});
+// The poller captures this function on import. Later refreshes use each test's fixture.
+api.state = function initialRead(opts) {
+  return api.state === initialRead ? new Promise(() => {}) : api.state(opts);
+};
 const { matchesSearch, sortByExpiry, adminAlerts, describeImpact, pageQuery, reportChanges, preserveView, renderSwapRequests } = await import('../admin/app.js');
 api.state = state;
 
@@ -120,4 +123,33 @@ test('one search covers owner, status and health words, and expiry order puts un
   const list = [{ id: 'none' }, { id: 'late', at: '2027-01-02T00:00:00Z' }, { id: 'soon', at: '2027-01-01T00:00:00Z' }, { id: 'bad', at: 'x' }];
   assert.deepEqual(sortByExpiry(list, 'at').map(a => a.id), ['soon', 'late', 'none', 'bad']);
   assert.equal(list[0].id, 'none');
+});
+
+test('admin rotation confirms the refreshed status after a conflict without retrying the write', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const modal = get('#modal');
+  Object.assign(modal, { showModal() { this.open = true; }, close() { this.open = false; }, querySelector: () => null });
+  const grant = { id: 'g', accountId: 'a', deviceId: 'd', status: 'standby', kind: 'share' };
+  t.mock.method(api, 'errorLogs', async () => ({}));
+  t.mock.method(api, 'state', async () => ({
+    role: 'platform', grants: [{ ...grant }], serverTime: new Date().toISOString(), summary: {},
+    devices: [], accounts: [], pools: [], tenants: [], auditLogs: [], tokenEvents: [],
+  }));
+  const gate = Promise.withResolvers(), sent = [];
+  t.mock.method(api, 'rotateGrant', (id, target, opts) => {
+    sent.push(opts.expectedStatus);
+    return gate.promise;
+  });
+  get('#btn-boot-retry').dispatchEvent(new Event('click'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(get('#boot-error').hidden, get('#boot-error-msg').textContent);
+  const target = { dataset: { grantRotate: grant.id }, closest: sel => sel === '[data-grant-rotate]' ? target : null };
+  get('#workspace').dispatchEvent(Object.defineProperty(new Event('click'), 'target', { value: target }));
+  assert.match(get('#modal-body').innerHTML, /不切换当前登录/);
+  const result = get('#rotate-ok').onclick();
+  grant.status = 'active';
+  gate.reject(Object.assign(new Error('状态变化'), { status: 409, code: 'grant_status_changed', currentStatus: 'active' }));
+  await result;
+  assert.deepEqual(sent, ['standby']);
+  assert.match(get('#modal-body').innerHTML, /生效中[^]*客户端登录将随之变更/);
 });

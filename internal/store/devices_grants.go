@@ -1083,6 +1083,10 @@ func (s *Store) ReleaseGrantExpected(grantID, scopeTenantID string, force bool, 
 // follow-pool grant tracks the target's pool expiry, otherwise the original ends_at is
 // preserved and capped by the target's pool expiry.
 func (s *Store) RotateShareGrant(grantID, targetAccountID, scopeTenantID, actor string) (newGrant Grant, newAcc Account, err error) {
+	return s.RotateShareGrantExpected(grantID, targetAccountID, scopeTenantID, "", actor)
+}
+
+func (s *Store) RotateShareGrantExpected(grantID, targetAccountID, scopeTenantID, expectedStatus, actor string) (newGrant Grant, newAcc Account, err error) {
 	now := s.now().Unix()
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -1106,6 +1110,9 @@ func (s *Store) RotateShareGrant(grantID, targetAccountID, scopeTenantID, actor 
 	}
 	if old.Kind != GrantShare || IsExclusiveID(old.AccountID) {
 		return newGrant, newAcc, fmt.Errorf("%w: 仅 A 模式共享授权支持一键换号", ErrConflict)
+	}
+	if expectedStatus != "" && old.Status != expectedStatus {
+		return Grant{Status: old.Status}, newAcc, conflict("grant_status_changed", "授权状态已变化，请刷新后重新确认")
 	}
 	live, err := grantStillLiveTx(tx, old, now)
 	if err != nil {

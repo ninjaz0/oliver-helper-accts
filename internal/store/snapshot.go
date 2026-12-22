@@ -509,11 +509,12 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		ackGen    int64
 		cardGen   int64
 		lastPush  int64
+		lastAck   int64
 		status    string
 	}
 	exclByDevice := map[string]exclDelivery{}
 	exRows, err := tx.Query(
-		`SELECT g.device_id, g.account_id, g.last_ack_generation, x.generation, g.last_push_at, g.status
+		`SELECT g.device_id, g.account_id, g.last_ack_generation, x.generation, g.last_push_at, g.last_ack_at, g.status
 		 FROM grants g
 		 JOIN exclusive_accounts x ON x.id = g.account_id
 		 WHERE (? = '' OR g.tenant_id = ?) AND g.status IN ('active','returning')`, tenantID, tenantID,
@@ -524,7 +525,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	for exRows.Next() {
 		var devID string
 		var d exclDelivery
-		if err := exRows.Scan(&devID, &d.accountID, &d.ackGen, &d.cardGen, &d.lastPush, &d.status); err != nil {
+		if err := exRows.Scan(&devID, &d.accountID, &d.ackGen, &d.cardGen, &d.lastPush, &d.lastAck, &d.status); err != nil {
 			exRows.Close()
 			return snap, err
 		}
@@ -559,7 +560,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		switch {
 		case hasDel && del.accountID == ds.ExclusiveCurrentID && del.status == GrantStatusActive && del.ackGen > 0 && del.ackGen == del.cardGen:
 			ds.ExclusiveDeliveryState = "confirmed"
-			ds.ExclusiveConfirmedAt = FormatTime(del.lastPush)
+			ds.ExclusiveConfirmedAt = FormatTime(del.lastAck)
 		case hasDel && del.accountID == ds.ExclusiveCurrentID && del.lastPush > 0:
 			ds.ExclusiveDeliveryState = "pending_sync"
 		default:

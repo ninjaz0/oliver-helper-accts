@@ -40,6 +40,8 @@ test('wave 2 routes preserve scope, encode IDs and keep transport options out of
   await api.createRegistrationCode({ tenantId: 'x' });
   await api.releaseGrant('g', { expectedStatus: 'standby', timeoutMs: 500 });
   await api.releaseGrant('b', true, { timeoutMs: 500 });
+  await api.rotateGrant('g', '', { expectedStatus: 'standby' });
+  await api.rotateGrant('b', 'target');
   assert.deepEqual(calls, [
     ['GET', '/api/usage/report?granularity=day&tenantId=a%26b&view=customer&includeEstimated=0', undefined],
     ['GET', '/api/budgets/eligibility?tenantId=x', undefined],
@@ -55,6 +57,8 @@ test('wave 2 routes preserve scope, encode IDs and keep transport options out of
     ['POST', '/api/codes', { tenantId: 'x' }],
     ['POST', '/api/grants/g/release', { expectedStatus: 'standby', force: false }],
     ['POST', '/api/grants/b/release', { force: true }],
+    ['POST', '/api/grants/g/rotate', { targetAccountId: '', expectedStatus: 'standby' }],
+    ['POST', '/api/grants/b/rotate', { targetAccountId: 'target' }],
   ]);
 });
 
@@ -184,4 +188,38 @@ test('a stale snapshot is observable while polling is suspended, and a declined 
   accept = false;
   const result = await poller.refresh();
   assert.ok(result.ok && !result.adopted && poller.status.stale);
+});
+
+test('an old 401 cannot sign out a new login even when the request has no signal', async t => {
+  const slow = Promise.withResolvers();
+  let clears = 0;
+  setUnauthorizedHandler(() => clears++);
+  t.after(() => setUnauthorizedHandler(null));
+  t.mock.method(globalThis, 'fetch', path => {
+    if (path === '/api/exclusive/auto-switch') return slow.promise;
+    return Response.json({}, { status: path === '/api/auth/login' ? 200 : 401 });
+  });
+  const old = api.setExclusiveAutoSwitch(true);
+  await assert.rejects(api.usageDevices({}), { status: 401 });
+  assert.equal(clears, 1);
+  await api.loginCredentials('second', 'password');
+  slow.resolve(Response.json({}, { status: 401 }));
+  await assert.rejects(old, { status: 401 });
+  assert.equal(clears, 1);
+  await assert.rejects(api.state(), { status: 401 });
+  assert.equal(clears, 2);
+});
+
+test('both exclusive writes follow the modal cancellation signal', async t => {
+  const gate = Promise.withResolvers(), signals = [];
+  const controller = new AbortController(), opts = { signal: controller.signal };
+  t.mock.method(globalThis, 'fetch', (_, init) => {
+    signals.push(init.signal);
+    return gate.promise;
+  });
+  const requests = [api.setExclusiveAutoSwitch(true, 't', opts), api.setExclusiveCurrent('x', 'd', 't', opts)];
+  controller.abort();
+  gate.resolve(Response.json({}));
+  await Promise.all(requests.map(p => assert.rejects(p, { status: 0 })));
+  assert.ok(signals.every(s => s.aborted));
 });

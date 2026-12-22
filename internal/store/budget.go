@@ -56,9 +56,10 @@ type BudgetInput struct {
 }
 
 type Budget struct {
-	ExhaustionSeq  int64  `json:"exhaustionSeq"`
-	ReviewReason   string `json:"reviewReason,omitempty"`
-	ExtraExpiresAt int64  `json:"extraExpiresAt,omitempty"`
+	ExhaustionSeq   int64  `json:"exhaustionSeq"`
+	UncertainReason string `json:"-"`
+	ReviewReason    string `json:"reviewReason,omitempty"`
+	ExtraExpiresAt  int64  `json:"extraExpiresAt,omitempty"`
 
 	WaitMessage         string `json:"waitMessage,omitempty"`
 	NextCheckAt         int64  `json:"nextCheckAt,omitempty"`
@@ -134,6 +135,15 @@ func (b *Budget) setLimit() error {
 	return nil
 }
 
+func reconciliationReason(reason string) string {
+	switch reason {
+	case budget.ReasonMissingBaseline, budget.ReasonMissingPrice, budget.ReasonMissingWeight,
+		budget.ReasonIncompleteWindow, budget.ReasonErased, budget.ReasonOverflow:
+		return reason
+	}
+	return "unknown"
+}
+
 func (b *Budget) summarize(now int64) {
 	b.Source, b.SourceAt = "", 0
 	if b.Mode == "plan" && b.Calibration != nil {
@@ -160,7 +170,7 @@ func (b *Budget) summarize(now int64) {
 	case b.Mode == "plan" && b.Calibration == nil:
 		b.Status, b.ReviewReason = "pending", "missing_baseline"
 	case b.Unknown:
-		b.ReviewReason = "incomplete_usage"
+		b.ReviewReason = reconciliationReason(b.UncertainReason)
 		b.Status = "pending"
 	case b.ResetAt > 0 && b.ResetAt <= now:
 		b.Status, b.ReviewReason = "stale", "period_ended"
@@ -247,7 +257,7 @@ func budgetJSON(v any) string {
 	return string(raw)
 }
 
-const budgetSelect = `SELECT b.id,b.tenant_id,b.scope,b.target_id,b.state,b.version,b.policy,b.next_policy,b.start_ms,b.end_at,b.extra,b.calibration,b.cap,b.spent,b.checked_at,b.generation,b.revision,b.uncertain,b.frozen,b.enforced,b.exhaustion_seq,
+const budgetSelect = `SELECT b.id,b.tenant_id,b.scope,b.target_id,b.state,b.version,b.policy,b.next_policy,b.start_ms,b.end_at,b.extra,b.calibration,b.cap,b.spent,b.checked_at,b.generation,b.revision,b.uncertain,b.uncertain_reason,b.frozen,b.enforced,b.exhaustion_seq,
     CASE b.scope WHEN 'pool' THEN coalesce(p.name,'已删除的号池') ELSE coalesce(a.label,'已删除的账号') END,
     b.scope='pool' AND t.access_mode='pool_managed' AND b.state='enforce'
     FROM budget_rules b JOIN tenants t ON b.tenant_id=t.id
@@ -264,7 +274,7 @@ func readBudgets(q BudgetQuery, now int64, filter string, args ...any) ([]Budget
 	for rows.Next() {
 		var b Budget
 		var policy, next, cal string
-		if err := rows.Scan(&b.ID, &b.TenantID, &b.Scope, &b.TargetID, &b.State, &b.Version, &policy, &next, &b.StartMs, &b.ResetAt, &b.Extra, &cal, &b.Limit, &b.Used, &b.CheckedAt, &b.Generation, &b.Revision, &b.Unknown, &b.Frozen, &b.Enforced, &b.ExhaustionSeq, &b.Name, &b.Managed); err != nil {
+		if err := rows.Scan(&b.ID, &b.TenantID, &b.Scope, &b.TargetID, &b.State, &b.Version, &policy, &next, &b.StartMs, &b.ResetAt, &b.Extra, &cal, &b.Limit, &b.Used, &b.CheckedAt, &b.Generation, &b.Revision, &b.Unknown, &b.UncertainReason, &b.Frozen, &b.Enforced, &b.ExhaustionSeq, &b.Name, &b.Managed); err != nil {
 			return nil, err
 		}
 		if err = json.Unmarshal([]byte(policy), &b.BudgetPolicy); err != nil {
@@ -345,11 +355,11 @@ func (s *Store) PublishBudget(c budget.Calibration, accounts []string, actor str
 }
 
 func writeBudget(tx *sql.Tx, b Budget) error {
-	_, err := tx.Exec(`INSERT INTO budget_rules(id,tenant_id,scope,target_id,state,version,policy,next_policy,start_ms,end_at,extra,calibration,cap,spent,checked_at,generation,revision,uncertain,frozen,enforced)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	_, err := tx.Exec(`INSERT INTO budget_rules(id,tenant_id,scope,target_id,state,version,policy,next_policy,start_ms,end_at,extra,calibration,cap,spent,checked_at,generation,revision,uncertain,uncertain_reason,frozen,enforced)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
      ON CONFLICT(id) DO UPDATE SET state=excluded.state,version=excluded.version,policy=excluded.policy,next_policy=excluded.next_policy,
      start_ms=excluded.start_ms,end_at=excluded.end_at,extra=excluded.extra,calibration=excluded.calibration,cap=excluded.cap,spent=excluded.spent,checked_at=excluded.checked_at,
-     generation=excluded.generation,revision=excluded.revision,uncertain=excluded.uncertain,frozen=excluded.frozen,enforced=excluded.enforced`,
-		b.ID, b.TenantID, b.Scope, b.TargetID, b.State, b.Version, budgetJSON(b.BudgetPolicy), budgetJSON(b.Next), b.StartMs, b.ResetAt, b.Extra, budgetJSON(b.Calibration), b.Limit, b.Used, b.CheckedAt, b.Generation, b.Revision, b.Unknown, b.Frozen, b.Enforced)
+     generation=excluded.generation,revision=excluded.revision,uncertain=excluded.uncertain,uncertain_reason=excluded.uncertain_reason,frozen=excluded.frozen,enforced=excluded.enforced`,
+		b.ID, b.TenantID, b.Scope, b.TargetID, b.State, b.Version, budgetJSON(b.BudgetPolicy), budgetJSON(b.Next), b.StartMs, b.ResetAt, b.Extra, budgetJSON(b.Calibration), b.Limit, b.Used, b.CheckedAt, b.Generation, b.Revision, b.Unknown, b.UncertainReason, b.Frozen, b.Enforced)
 	return err
 }

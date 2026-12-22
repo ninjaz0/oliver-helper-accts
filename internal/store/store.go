@@ -253,6 +253,7 @@ func (s *Store) initialize() error {
 		{"accounts", "exclusive_id", `ALTER TABLE accounts ADD COLUMN exclusive_id TEXT REFERENCES exclusive_accounts(id) CHECK(exclusive_id IS NULL OR exclusive_id=id)`},
 		{"accounts", "dispatch_mode", `ALTER TABLE accounts ADD COLUMN dispatch_mode TEXT NOT NULL DEFAULT 'share' CHECK(dispatch_mode IN ('share','lease'))`},
 		{"accounts", "rt_fingerprint", `ALTER TABLE accounts ADD COLUMN rt_fingerprint TEXT NOT NULL DEFAULT ''`},
+		{"budget_rules", "uncertain_reason", `ALTER TABLE budget_rules ADD COLUMN uncertain_reason TEXT NOT NULL DEFAULT ''`},
 		{"budget_rules", "exhaustion_seq", `ALTER TABLE budget_rules ADD COLUMN exhaustion_seq INTEGER NOT NULL DEFAULT 0`},
 		{"budget_rules", "exhaustion_latched", `ALTER TABLE budget_rules ADD COLUMN exhaustion_latched INTEGER NOT NULL DEFAULT 0`},
 		{"devices", "cert_issued_at", `ALTER TABLE devices ADD COLUMN cert_issued_at INTEGER NOT NULL DEFAULT 0`},
@@ -270,6 +271,7 @@ func (s *Store) initialize() error {
 		{"devices", "exclusive_switch_at", `ALTER TABLE devices ADD COLUMN exclusive_switch_at INTEGER NOT NULL DEFAULT 0`},
 		{"devices", "client_local_state", `ALTER TABLE devices ADD COLUMN client_local_state TEXT NOT NULL DEFAULT ''`},
 		{"devices", "last_client_seen_at", `ALTER TABLE devices ADD COLUMN last_client_seen_at INTEGER NOT NULL DEFAULT 0`},
+		{"grants", "last_ack_at", `ALTER TABLE grants ADD COLUMN last_ack_at INTEGER NOT NULL DEFAULT 0`},
 		{"grants", "last_push_at", `ALTER TABLE grants ADD COLUMN last_push_at INTEGER NOT NULL DEFAULT 0`},
 		{"grants", "return_outcome", `ALTER TABLE grants ADD COLUMN return_outcome TEXT NOT NULL DEFAULT ''`},
 		{"grants", "final_generation", `ALTER TABLE grants ADD COLUMN final_generation INTEGER NOT NULL DEFAULT 0`},
@@ -334,6 +336,7 @@ func (s *Store) initialize() error {
 				starts_at INTEGER NOT NULL,
 				ends_at INTEGER NOT NULL,
 				last_ack_generation INTEGER NOT NULL DEFAULT 0,
+				last_ack_at INTEGER NOT NULL DEFAULT 0,
 				return_uploaded_gen INTEGER NOT NULL DEFAULT 0,
 				last_push_at INTEGER NOT NULL DEFAULT 0,
 				return_outcome TEXT NOT NULL DEFAULT '',
@@ -343,8 +346,8 @@ func (s *Store) initialize() error {
 				follow_pool_expiry INTEGER NOT NULL DEFAULT 0,
 				created_at INTEGER NOT NULL
 			)`,
-			`INSERT INTO grants_v12(id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, via_pool, follow_pool_expiry, created_at)
-			 SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, via_pool, follow_pool_expiry, created_at FROM grants`,
+			`INSERT INTO grants_v12(id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, last_ack_at, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, via_pool, follow_pool_expiry, created_at)
+			 SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, last_ack_at, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, via_pool, follow_pool_expiry, created_at FROM grants`,
 			`DROP TABLE grants`,
 			`ALTER TABLE grants_v12 RENAME TO grants`,
 			`CREATE INDEX IF NOT EXISTS idx_grants_account_status ON grants(account_id, status)`,

@@ -8,7 +8,7 @@ import { createCliEnrollHelper, describeDeviceStatus, formatDeviceLabel, renderD
 import { buildActionConfirm, grantCounts, interpretDeliveryOutcome, renderGrantTerm, validateGrantDraft } from './grants.js';
 import { accountFreshness, countdownText, snapshotFreshness, windowFreshness } from './freshness.js';
 import { exclusiveForUser, exclusivePortal, exclusiveSelect, exclusiveWithChange } from './exclusive.js';
-import { budgetWarnings, currentBudget, managedStopReason, renderPortalBudgets } from './budgets.js';
+import { createWarningHistory, currentBudget, managedStopReason, renderPortalBudgets } from './budgets.js';
 import {
   esc, fmtDateTime, portalAccountModeMeta, grantStatusMeta, renderQuotaMini,
   createToaster, setBusy, portalHealthMeta, swapStatusMeta, fmtBytes, fmtDate,
@@ -18,8 +18,7 @@ import {
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const state = { epoch: 0, snap: null, selectedTenantId: '', context: null, scope: null };
-// No session identifier is exposed. A new document must not silence a future login.
-const seenBudgetWarnings = new Map();
+const seenBudgetWarnings = createWarningHistory();
 const timeText = ms => new Date(ms).toLocaleTimeString('zh-CN', { hour12: false });
 let clock = createServerClock();
 let modal, toast, cli, tenantSelect, poller;
@@ -192,7 +191,8 @@ async function boot() {
     clock, canPoll: () => !document.hidden && !modal.pending,
     onSnapshot(snap) {
       if (epoch !== state.epoch) return false;
-      if (state.snap && (snap.role !== state.snap.role || snap.tenantId !== state.snap.tenantId)) {
+      if (state.snap && (snap.role !== state.snap.role || snap.tenantId !== state.snap.tenantId ||
+          snap.loginInstance !== state.snap.loginInstance)) {
         returnToLogin();
         boot();
         return false;
@@ -400,8 +400,13 @@ function tenantContext(source, tenant) {
     pendingSwap: swapRequests.some((r) => r.status === 'pending'),
     accounts,
     devices: source.devices.filter((d) => d.tenantId === tenant.id),
-    grants: source.grants.filter((g) => g.tenantId === tenant.id),
+    grants: source.grants.filter((g) => g.tenantId === tenant.id).map(g => portalGrant(g, clock)),
   };
+}
+
+function portalGrant(g, clock) {
+  const pending = windowFreshness(g.endsAt, clock).stale;
+  return { ...g, pending, canRotate: !pending && g.kind === 'share' && ['active', 'standby'].includes(g.status) };
 }
 
 // A selector for the focused control inside root, or '' when focus is elsewhere.
@@ -454,7 +459,12 @@ function render(snapshot = false) {
   const tenant = source.tenants.find(t => t.id === id);
   const scope = usageScope(state.epoch, source, tenant);
   const changed = scope?.key !== state.scope?.key;
-  if (changed) resetScope();
+  if (changed) {
+    const interrupted = state.scope?.change && state.scope.tenantId === scope?.tenantId;
+    resetScope();
+    if (interrupted) openModal('独享配置已变化', '<p>租户模式已变化，原操作结果待核对。请刷新或联系管理员。</p>',
+      '<button type="button" class="btn" data-modal-cancel>关闭</button>', $('#btn-portal-refresh'));
+  }
   state.context = tenant ? tenantContext(source, tenant) : null;
   $('#btn-back-admin').hidden = !isPlatform;
   $('#portal-context').hidden = !isPlatform;
@@ -494,7 +504,16 @@ function render(snapshot = false) {
   const s = state.scope;
   if (snapshot || changed) {
     s.savedChoice = null;
-    if (tenant.userKind !== 'exclusive') syncBudgets(s);
+    s.issued = [];
+    if (tenant.userKind !== 'exclusive' && !s.loadingBudget) {
+      s.budgetBatch = syncBudgets(s, clock, (res) => {
+        if (state.scope !== s) return;
+        if (res && state.snap.role === 'tenant' && res.enabled !== false) {
+          for (const msg of seenBudgetWarnings.warnings(state.snap.loginInstance, res, state.context)) toast(msg);
+        }
+        render();
+      });
+    }
     if (state.context.mode === 'pool_managed') {
       const signature = JSON.stringify(state.context.swapRequests);
       if (signature !== s.swapSignature) {
@@ -527,7 +546,7 @@ function scheduleDeadline(s) {
     ...ctx.pools.map(p => p.expiresAt), ...ctx.grants.map(g => g.endsAt),
     ...ctx.accounts.flatMap(a => [a.rateLimitResetAt, a.quota?.primaryResetAt, a.quota?.secondaryResetAt]),
     ...(state.snap.exclusiveAccounts || []).filter(a => a.tenantId === s.tenantId)
-      .flatMap(a => [a.endsAt, Date.parse(a.quotaUpdatedAt) + 60000, ...(a.quota || []).map(w => w.resetAt)]),
+      .flatMap(a => [a.endsAt, a.quotaValidUntil]),
     ...(s.budget?.budgets || []).flatMap(b => [b.resetAt, b.nextCheckAt, b.checkedAt && b.checkedAt + 60]),
     s.eligibleUntil,
   ];
@@ -556,67 +575,67 @@ function drawBudgets(s) {
   panel.hidden = !error && !html;
 }
 
-function syncBudgets(s) {
+// Publish denials immediately. Only a complete pair of responses can grant access.
+export async function syncBudgets(s, clock, redraw) {
   const opts = { signal: s.controller.signal };
-  if (!s.loadingBudget) {
-    s.loadingBudget = true;
+  const started = clock.now();
+  s.loadingBudget = true;
+  const [budget, rules] = await Promise.allSettled([
     api.budgets(s.tenantId, opts).then(res => {
-      if (s !== state.scope) return;
+      if (!Array.isArray(res.budgets)) throw new Error('额度数据不完整');
+      if (opts.signal.aborted) return;
       s.budget = res;
       s.budgetError = false;
-      if (state.snap.role === 'tenant' && res.enabled !== false) {
-        for (const msg of budgetWarnings(res, state.context, seenBudgetWarnings)) toast(msg);
-      }
-    }).catch(() => { s.budgetError = true; }).finally(() => {
-      s.loadingBudget = false;
-      if (s === state.scope) render();
-    });
-  }
-  if (s.loadingEligibility) return;
-  s.loadingEligibility = true;
-  const started = clock.now();
-  api.getBudgetEligibility(s.tenantId, opts).then(res => {
-    if (s !== state.scope) return;
-    if (res.tenantId !== s.tenantId || !res.eligibility) throw new Error('资格不匹配');
-    s.eligibility = res.eligibility;
+      redraw(res);
+    }),
+    api.getBudgetEligibility(s.tenantId, opts).then(res => {
+      if (res.tenantId !== s.tenantId || !res.eligibility) throw new Error('资格不匹配');
+      return res.eligibility;
+    }),
+  ]);
+  if (opts.signal.aborted) return;
+  s.loadingBudget = false;
+  s.budgetError = budget.status === 'rejected';
+  s.eligibilityError = rules.status === 'rejected';
+  if (!s.budgetError && !s.eligibilityError) {
+    s.eligibility = rules.value;
     s.eligibleUntil = started + 60000;
-    s.eligibilityError = false;
-  }).catch(() => { s.eligibilityError = true; }).finally(() => {
-    s.loadingEligibility = false;
-    if (s === state.scope) render();
-  });
+  }
+  redraw();
 }
 
-// The two endpoints are sampled separately. At a known boundary suspend
-// only the affected accounts until the server can recompute their eligibility.
 export function eligibleAccounts(ctx, rules, budgets) {
-  const expired = (budgets || []).filter(b => b.tenantId === ctx.tenant.id && b.state === 'enforce' &&
-    currentBudget(b, ctx.clock) !== b);
-  if (!expired.length) return rules;
+  const blocked = (budgets || []).filter(b => b.tenantId === ctx.tenant.id && b.state === 'enforce')
+    .map(b => currentBudget(b, ctx.clock))
+    .filter(b => ['exhausted', 'pending', 'stale', 'frozen', 'waiting'].includes(b.status));
+  if (!blocked.length) return rules;
   const result = { ...rules };
   for (const account of ctx.accounts) {
     if (account.dispatchMode !== 'share') continue;
-    const affected = expired.some(b => {
-      if (b.scope === 'account') return (b.visibleAccountId || b.targetId) === account.id;
-      if (b.managed) return true;
-      return ctx.pools.some(p => account.poolIds.includes(p.poolId) &&
-        (b.targetId ? p.poolId === b.targetId : p.poolName === b.name));
-    });
-    if (affected) result[account.id] = { canGrant: false, canSwapOut: false, reason: '额度已过期，待复核' };
+    for (const b of blocked) {
+      const single = b.scope === 'account';
+      if (single ? (b.visibleAccountId || b.targetId) !== account.id :
+        !b.managed && !ctx.pools.some(p => account.poolIds.includes(p.poolId) &&
+          (b.targetId ? p.poolId === b.targetId : p.poolName === b.name))) continue;
+      const exhausted = b.status === 'exhausted';
+      result[account.id] = { canGrant: false,
+        canSwapOut: single && exhausted && result[account.id]?.canSwapOut === true,
+        reason: exhausted ? (b.limit === 0 ? '个人额度已暂停' : '个人额度已用尽') : '额度待核对' };
+    }
   }
   return result;
 }
 
-function eligibility() {
-  const s = state.scope;
-  if (s.eligibilityError || !s.eligibleUntil || windowFreshness(s.eligibleUntil, clock).stale) return {};
-  return eligibleAccounts(state.context, s.eligibility, s.budget?.budgets);
+export function eligibility(s = state.scope, ctx = state.context) {
+  const allowed = !s.loadingBudget && !s.budgetError && !s.eligibilityError &&
+    s.eligibleUntil && !windowFreshness(s.eligibleUntil, ctx.clock).stale;
+  return eligibleAccounts(ctx, allowed ? s.eligibility : {}, s.budget?.budgets);
 }
 
 function grantDraft(fields = {}) {
   const ctx = state.context;
   return validateGrantDraft({ ...ctx, tenantId: ctx.tenant.id, tenants: [ctx.tenant],
-    eligibility: eligibility(), ...fields });
+    grants: [...ctx.grants, ...state.scope.issued], eligibility: eligibility(), ...fields });
 }
 
 function swapBlock(account) {
@@ -662,6 +681,7 @@ function drawContent(s) {
   s.choices = choices;
   const grantsByDev = new Map();
   for (const g of snap.grants) {
+    if (g.pending) continue;
     if (!grantsByDev.has(g.deviceId)) grantsByDev.set(g.deviceId, []);
     grantsByDev.get(g.deviceId).push(g);
   }
@@ -748,7 +768,8 @@ function drawContent(s) {
                 </td>
                 <td><div class="cell-main">${esc(g.accountEmail || g.accountLabel)}</div></td>
                 <td>
-                  <span class="badge ${grantStatusMeta(g.status).cls}">${esc(grantStatusMeta(g.status).label)}</span>
+                  ${g.pending ? '<span class="badge badge--warn">待核对</span>' :
+                    `<span class="badge ${grantStatusMeta(g.status).cls}">${esc(grantStatusMeta(g.status).label)}</span>`}
                 </td>
                 <td class="num">
                   <div>${g.endsAt ? esc(countdownText(g.endsAt, clock)) : '永久'}</div>
@@ -756,7 +777,7 @@ function drawContent(s) {
                 </td>
                 <td>
                   <div class="row-actions">
-                    ${g.kind === 'share' ? `<button type="button" class="btn btn--sm" data-p-rotate="${esc(g.id)}" ${rules[g.accountId]?.canSwapOut ? '' : 'disabled'}>换号</button>` : ''}
+                    ${g.kind === 'share' ? `<button type="button" class="btn btn--sm" data-p-rotate="${esc(g.id)}" ${g.canRotate && rules[g.accountId]?.canSwapOut ? '' : 'disabled'}>换号</button>` : ''}
                     <button type="button" class="btn btn--ghost-danger btn--sm" data-p-release="${esc(g.id)}">${g.status === 'returning' ? '再次通知归还' : g.kind === 'lease' ? '归还' : '收回'}</button>
                   </div>
                 </td>
@@ -813,6 +834,7 @@ function drawContent(s) {
   replacePanel($('#portal-content'), quotaHTML + accountsHTML + grantsHTML + devicesHTML);
   $('#portal-content').setAttribute('aria-busy', String(!!s.change));
   $('#pg-form')?.updateOptions?.();
+  if (!modal.pending) $('#confirm-action')?.updateEligibility?.();
   const submit = $('#ps-ok');
   if (submit && !modal.pending) submit.disabled = submit.dataset.conflict === 'true' || !snap.accounts[0] || !!swapBlock(snap.accounts[0]);
 }
@@ -831,14 +853,15 @@ function renderQuotaCards({ tenant, devices, grants }, compact) {
   const active = devices.filter(d => d.status === 'active');
   const hosting = active.filter(d => d.hosting).length;
   const recent = active.filter(d => d.online && !d.hosting).length;
-  const counts = grantCounts(grants);
+  const counts = grantCounts(grants.filter(g => !g.pending));
+  const pending = grants.filter(g => g.pending).length;
   return `<section class="quota-cards">
     <div class="quota-card">${renderDeviceCapacity(active.length, tenant.maxDevices)}
       <div class="quota-card__hint">已吊销 ${devices.filter(d => d.status === 'revoked').length} 台</div></div>
     <div class="quota-card">托管已连接 ${hosting} 台
       <div class="quota-card__hint">最近 45 秒有联系，未托管 ${recent} 台</div></div>
     ${compact ? '' : `<div class="quota-card">生效授权 ${counts.active} 项
-      <div class="quota-card__hint">未结束 ${counts.total} · 待命 ${counts.standby} · 归还中 ${counts.returning}</div></div>`}
+      <div class="quota-card__hint">未结束 ${counts.total} · 待命 ${counts.standby} · 归还中 ${counts.returning}${pending ? ' · 待核对 ' + pending : ''}</div></div>`}
   </section>`;
 }
 
@@ -1057,6 +1080,8 @@ function openGrantModal(trigger, preselect = '') {
     const outcome = await submitGrant(modal, draft);
     if (!outcome || s !== state.scope) return;
     if (outcome.ok) {
+      s.issued.push({ ...draft.payload, status: outcome.result.status || 'active' });
+      drawContent(s);
       const result = interpretDeliveryOutcome(outcome.result);
       toast(`${label} · ${result.message} ${outcome.result.endsAt ? fmtDateTime(outcome.result.endsAt) + ' 到期' : '长期有效'}`,
         result.needsReview ? 'info' : 'success');
@@ -1071,11 +1096,7 @@ function actionDetails(kind, id) {
   const target = (revoke ? ctx.devices : ctx.grants).find(item => item.id === id);
   if (!target || (revoke && target.status !== 'active')) return null;
   const detail = buildActionConfirm(kind, target, ctx);
-  if (kind === 'rotate') {
-    if (target.kind !== 'share' || !eligibility()[target.accountId]?.canSwapOut) return null;
-    return { id, title: '更换账号', summary: detail.summary, cloud: target.status === 'standby'
-      ? '仅替换待命授权，不切换当前登录。' : '切换到其他可用账号，客户端登录将随之变更。' };
-  }
+  if (kind === 'rotate' && (!portalGrant(target, clock).canRotate || !eligibility()[target.accountId]?.canSwapOut)) return null;
   return detail;
 }
 
@@ -1088,18 +1109,42 @@ function confirmAction(kind, id, trigger) {
     ${local ? `<p>${esc(local)}</p>` : ''}${warning ? `<p class="form-error">${esc(warning)}</p>` : ''}`,
     `<button type="button" autofocus class="btn" data-modal-cancel>取消</button>
      <button type="button" class="btn btn--danger" id="confirm-action">确认${esc(title)}</button>`, trigger);
-  $('#confirm-action').onclick = async () => {
-    if (modal.pending || s !== state.scope) return;
+  const confirm = $('#confirm-action');
+  if (kind === 'rotate') confirm.updateEligibility = () => {
+    const latest = state.context.grants.find(g => g.id === id);
+    if (!latest || latest.pending || latest.status !== expectedStatus) {
+      confirm.disabled = true;
+      confirm.updateEligibility = null;
+      $('#pm-body').textContent = '授权状态待核对，请关闭后刷新确认。';
+      return;
+    }
+    confirm.disabled = !actionDetails(kind, id);
+  };
+  confirm.onclick = async () => {
+    if (confirm.disabled || modal.pending || s !== state.scope) return;
     if (JSON.stringify(actionDetails(kind, id)) !== JSON.stringify(detail)) {
       modal.announce('操作对象或状态已变更，请关闭并重新确认。');
       return;
     }
     const outcome = await modal.runPending((payload, { signal }) => {
       if (kind === 'revoke') return api.revokeDevice(payload.id, '门户吊销', { signal });
-      if (kind === 'rotate') return api.rotateGrant(payload.id, '', { signal });
+      if (kind === 'rotate') return api.rotateGrant(payload.id, '', { expectedStatus: payload.expectedStatus, signal });
       return api.releaseGrant(payload.id, { expectedStatus: payload.expectedStatus, signal });
     }, { payload: { id, expectedStatus } });
     if (!outcome || state.scope !== s) return;
+    if (kind === 'rotate' && outcome.error?.status === 409 && outcome.error.code === 'grant_status_changed') {
+      const token = modal.taskToken;
+      confirm.updateEligibility = null;
+      confirm.disabled = true;
+      const fresh = await poller.refresh(true);
+      if (fresh.adopted) await s.budgetBatch;
+      if (!modal.isCurrent(token) || state.scope !== s) return;
+      if (fresh.adopted && actionDetails(kind, id)) {
+        confirmAction(kind, id, trigger);
+        modal.announce('授权状态已变化，请重新确认。');
+      } else modal.announce('授权状态已变化，请关闭后刷新核对。');
+      return;
+    }
     if (outcome.ok) {
       if (kind === 'revoke') toast('云端已吊销，本机清理尚未确认。请核对客户端，设备遗失请联系管理员。');
       else if (kind === 'rotate') toast(outcome.result.status === 'standby'
@@ -1138,10 +1183,10 @@ async function saveExclusive(control) {
     });
   s.change = change;
   drawContent(s);
-  const outcome = await modal.runPending(async payload => {
+  const outcome = await modal.runPending(async (payload, { signal }) => {
     try {
-      if (deviceId) await api.setExclusiveCurrent(payload.cardId, deviceId, tenantId);
-      else await api.setExclusiveAutoSwitch(payload.enabled, tenantId);
+      if (deviceId) await api.setExclusiveCurrent(payload.cardId, deviceId, tenantId, { signal });
+      else await api.setExclusiveAutoSwitch(payload.enabled, tenantId, { signal });
       if (s !== state.scope) return;
       if (deviceId) s.switches.set(deviceId, { id: payload.cardId, at: timeText(clock.now()) });
       const result = await poller.refresh(true);

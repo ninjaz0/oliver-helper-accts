@@ -147,7 +147,7 @@ func TestBudgetExhaustionRearmedOnlyOnRecovery(t *testing.T) {
 	if err := f.st.ApplyBudgetTotals([]Budget{b}, []budget.Total{{Unknown: true, Revision: 2}}, "ledger-1", f.now.Unix(), nil); err != nil {
 		t.Fatal(err)
 	}
-	if rows, err := f.st.Budgets(f.tenant); err != nil || rows[0].ReviewReason != "incomplete_usage" || rows[0].ExhaustionSeq != 1 {
+	if rows, err := f.st.Budgets(f.tenant); err != nil || rows[0].ReviewReason != "unknown" || rows[0].ExhaustionSeq != 1 {
 		t.Fatal(rows, err)
 	}
 	b = syncBudgetFixture(t, f.st, 101, 3)

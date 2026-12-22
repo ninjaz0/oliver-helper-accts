@@ -3660,12 +3660,34 @@ $('#workspace').addEventListener('click', async (e) => {
   // Grant rotate / release
   const rotGrantBtn = e.target.closest('[data-grant-rotate]');
   if (rotGrantBtn) {
-    const grant = snap.grants.find(g => g.id === rotGrantBtn.dataset.grantRotate);
-    if (!grant) return;
-    runRow(rotGrantBtn, '换号中', `${grant.accountLabel} · ${grant.deviceName}`, async () => {
-      const res = await api.rotateGrant(grant.id);
-      return { message: res.status === 'standby' ? '已替换待命账号' : '云端已变更，设备端结果待核对' };
-    }, { refreshOnError: true });
+    const id = rotGrantBtn.dataset.grantRotate;
+    const expired = grant => grant.endsAt && Date.parse(grant.endsAt) <= clock.now() + clock.uncertaintyMs();
+    function confirmRotation() {
+      const grant = state.snap?.grants.find(g => g.id === id);
+      if (!grant || !['active', 'standby'].includes(grant.status) || expired(grant)) return false;
+      const detail = buildActionConfirm('rotate', grant, state.snap);
+      openModal(detail.title, `<p class="review-copy">${esc(detail.message)}</p>`,
+        '<button class="btn" data-modal-cancel>取消</button><button class="btn btn--primary" id="rotate-ok">确认换号</button>');
+      const submit = $('#rotate-ok');
+      submit.onclick = async () => {
+        if (expired(grant)) {
+          submit.disabled = true;
+          dialogs.announce('授权到期待核对，请关闭后刷新。');
+          return;
+        }
+        const result = await saveModal((_, { signal }) => api.rotateGrant(id, '', { expectedStatus: detail.expectedStatus, signal }),
+          res => res.status === 'standby' ? '已替换待命账号' : '云端已变更，设备端结果待核对');
+        if (result?.error?.status !== 409 || result.error.code !== 'grant_status_changed') return;
+        submit.disabled = true;
+        const token = dialogs.taskToken;
+        const fresh = await refreshState(true);
+        if (!dialogs.isCurrent(token)) return;
+        if (fresh.adopted && confirmRotation()) dialogs.announce('授权状态已变化，请重新确认。');
+        else dialogs.announce('授权状态已变化，请关闭后刷新核对。');
+      };
+      return true;
+    }
+    if (!confirmRotation()) toast('授权状态待核对，请刷新。');
     return;
   }
 

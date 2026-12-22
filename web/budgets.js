@@ -32,6 +32,12 @@ function checkTime(value) {
 const reasons = {
   ledger_mismatch: '账本不一致，请联系管理员复核',
   missing_baseline: '缺少套餐基准，请联系管理员核准',
+  missing_price: '缺少模型价格，请联系管理员核准',
+  missing_weight: '缺少模型权重，请联系管理员核准',
+  incomplete_window: '用量记录暂不完整，请稍后重试',
+  erased: '用量记录已清除，请联系管理员复核',
+  overflow: '核算数值超出范围，请联系管理员复核',
+  unknown: '核算原因未知，请联系管理员复核',
   incomplete_usage: '用量记录不完整，请稍后重试',
   period_ended: '已过重置时间，等待新周期核对',
   not_checked: '尚未完成首次核对',
@@ -44,9 +50,9 @@ export function currentBudget(b, clock) {
   const ended = windowFreshness(b.resetAt, clock).stale;
   const stale = ['ok', 'waiting'].includes(b.status) && b.checkedAt &&
     windowFreshness(b.checkedAt + 60, clock).stale;
-  if (!ended && !stale) return b;
-  return { ...b, status: b.status === 'frozen' ? b.status : 'stale', warning: 0,
-    unknownReason: b.unknownReason || (ended ? 'period_ended' : 'stale_usage') };
+  if (ended) return { ...b, status: 'stale', warning: 0, next: null, extra: 0, unknownReason: 'period_ended' };
+  if (!stale) return b;
+  return { ...b, status: 'stale', warning: 0, unknownReason: b.unknownReason || 'stale_usage' };
 }
 
 export function ruleLabel(rule, upcoming = false) {
@@ -66,6 +72,7 @@ function badge(text, tone) {
 }
 
 function budgetStatus(b) {
+  if (b.unknownReason === 'period_ended') return badge('新周期待核对', 'warn');
   if (b.state === 'off') return badge('规则停用', 'neutral');
   const observe = b.state === 'observe';
   let status = observe ? badge('仅观察', 'neutral') : badge('执行中', 'brand');
@@ -111,6 +118,8 @@ function deviceNotes(b) {
 }
 
 export function renderBudget(b, { name, tenant, edit = false, preview = false, clock } = {}) {
+  b = currentBudget(b, clock);
+  const ended = b.unknownReason === 'period_ended';
   const label = b.scope === 'pool' ? '号池' : '单号';
   const reset = b.resetAt ? `${budgetTime(b.resetAt)} 重置` : b.period === 'once' ? '不自动重置' : '重置时间待核对';
   const info = b.state !== 'enforce' ? '' :
@@ -126,8 +135,8 @@ export function renderBudget(b, { name, tenant, edit = false, preview = false, c
   return `<article class="budget-row num">
     <div>
       <h3 class="budget-name">${tenant ? `${esc(tenant)} · ` : ''}${label} · ${esc(name || b.name || label)}</h3>
-      <div class="cell-sub">${esc(ruleLabel(b))}${b.source === 'codexradar' ? ' · API 等价估算' : b.source === 'local' ? ' · 平台估算' : ''}</div>
-      ${b.next ? `<div class="cell-sub">下期生效 · ${esc(ruleLabel(b.next, true))}</div>` : ''}
+      ${ended ? '' : `<div class="cell-sub">${esc(ruleLabel(b))}${b.source === 'codexradar' ? ' · API 等价估算' : b.source === 'local' ? ' · 平台估算' : ''}</div>`}
+      ${!ended && b.next ? `<div class="cell-sub">下期生效 · ${esc(ruleLabel(b.next, true))}</div>` : ''}
       <div class="cell-badges">${budgetStatus(b)}</div>
       ${edit && b.mode === 'plan' && b.state === 'enforce' && b.status === 'pending' ? `<button type="button" class="btn btn--sm" data-review-remaining="${esc(b.id)}">核准本周剩余 Token</button>` : ''}
     </div>
@@ -135,7 +144,7 @@ export function renderBudget(b, { name, tenant, edit = false, preview = false, c
     <div class="budget-times">
       <div>核算单位 · ${unit}</div>
       <div>${start ? budgetTime(start) + ' 起算 · ' : ''}${reset}</div>
-      ${b.extra > 0 ? `<div>本期补额${b.period === 'once' ? '不自动到期' : '截止 ' + budgetTime(b.extraExpiresAt || b.resetAt)}</div>` : ''}
+      ${!ended && b.extra > 0 ? `<div>本期补额${b.period === 'once' ? '不自动到期' : '截止 ' + budgetTime(b.extraExpiresAt || b.resetAt)}</div>` : ''}
       <div class="cell-sub">${b.checkedAt ? `${checkTime(b.checkedAt)} 核对` : '尚未核对'}</div>
       ${b.sourceAt ? `<div class="cell-sub">周估算采于 ${budgetTime(b.sourceAt)}</div>` : ''}
       ${edit && b.calibrationVersion ? `<div class="cell-sub">基准 ${esc(b.calibrationVersion)}</div>` : ''}
@@ -173,6 +182,33 @@ function portalLabel(b, context) {
     return visible?.poolName || '个人号池';
   }
   return context.accounts.find(a => a.id === (b.visibleAccountId || b.targetId))?.email || `个人账号额度（当前不可见 · ${b.id.slice(-6)}）`;
+}
+
+export function createWarningHistory() {
+  let key, seen = new Map();
+  function clear() {
+    try { if (key) window.sessionStorage.removeItem(key); } catch { /* storage disabled */ }
+    seen.clear();
+    key = undefined;
+  }
+  return {
+    clear,
+    warnings(instance, res, context) {
+      const next = instance && 'accts-budget-warnings:' + instance;
+      if (key !== next) {
+        clear();
+        key = next;
+        try {
+          if (key) seen = new Map(JSON.parse(window.sessionStorage.getItem(key)));
+        } catch { /* retain the in-memory fallback */ }
+      }
+      const messages = budgetWarnings(res, context, seen);
+      try {
+        if (key && messages.length) window.sessionStorage.setItem(key, JSON.stringify([...seen]));
+      } catch { /* storage disabled */ }
+      return messages;
+    },
+  };
 }
 
 // Deduplicate threshold banners for the lifetime of the current portal
