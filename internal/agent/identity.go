@@ -189,29 +189,43 @@ func newTransport(cfg *tls.Config) *http.Transport {
 	}
 }
 
+// serverRoots loads the CA of a server with its own certificate. Without one
+// it returns nil, which stands for the system's roots.
+func serverRoots(caPath string) (*x509.CertPool, error) {
+	if caPath == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(caPath)
+	if err != nil {
+		return nil, fmt.Errorf("读取服务端 CA 证书失败: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(raw) {
+		return nil, errors.New("服务端 CA PEM 格式无效")
+	}
+	return pool, nil
+}
+
 // NewMTLSClient builds a TLS 1.3 HTTP client authenticating with the device's client certificate.
 func NewMTLSClient(cert tls.Certificate, caPath string) (*http.Client, error) {
-	cfg := &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{cert},
+	roots, err := serverRoots(caPath)
+	if err != nil {
+		return nil, err
 	}
-	if caPath != "" {
-		raw, err := os.ReadFile(caPath)
-		if err != nil {
-			return nil, fmt.Errorf("读取服务端 CA 证书失败: %w", err)
-		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(raw) {
-			return nil, errors.New("服务端 CA PEM 格式无效")
-		}
-		cfg.RootCAs = pool
-	}
+	return mtlsClient(cert, roots), nil
+}
+
+func mtlsClient(cert tls.Certificate, roots *x509.CertPool) *http.Client {
 	return &http.Client{
-		Transport: newTransport(cfg),
+		Transport: newTransport(&tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: []tls.Certificate{cert},
+			RootCAs:      roots,
+		}),
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
-	}, nil
+	}
 }
 
 type bearerRoundTripper struct {
@@ -235,21 +249,15 @@ func (b *bearerRoundTripper) CloseIdleConnections() {
 
 // NewBearerClient builds a standard HTTPS HTTP client authenticating with a revocable device Bearer token.
 func NewBearerClient(token, caPath string) (*http.Client, error) {
-	cfg := &tls.Config{
-		MinVersion: tls.VersionTLS12,
+	roots, err := serverRoots(caPath)
+	if err != nil {
+		return nil, err
 	}
-	if caPath != "" {
-		raw, err := os.ReadFile(caPath)
-		if err != nil {
-			return nil, fmt.Errorf("读取服务端 CA 证书失败: %w", err)
-		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(raw) {
-			return nil, errors.New("服务端 CA PEM 格式无效")
-		}
-		cfg.RootCAs = pool
-	}
-	tr := newTransport(cfg)
+	return bearerClient(token, roots), nil
+}
+
+func bearerClient(token string, roots *x509.CertPool) *http.Client {
+	tr := newTransport(&tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots})
 	var rt http.RoundTripper = tr
 	if strings.TrimSpace(token) != "" {
 		rt = &bearerRoundTripper{base: tr, token: strings.TrimSpace(token)}
@@ -259,5 +267,5 @@ func NewBearerClient(token, caPath string) (*http.Client, error) {
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
-	}, nil
+	}
 }
