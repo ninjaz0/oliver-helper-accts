@@ -30,7 +30,7 @@ func acquireFileLock(lockPath string) (func(), error) {
 	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		f.Close()
 		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
-			return nil, errors.New("另一个 Agent 实例正在使用当前数据目录")
+			return nil, errLockBusy
 		}
 		return nil, fmt.Errorf("加锁状态目录失败: %w", err)
 	}

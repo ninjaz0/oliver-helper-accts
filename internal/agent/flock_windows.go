@@ -32,7 +32,7 @@ func acquireFileLock(lockPath string) (func(), error) {
 	if err := windows.LockFileEx(h, windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ol); err != nil {
 		f.Close()
 		if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
-			return nil, errors.New("另一个 Agent 实例正在使用当前数据目录")
+			return nil, errLockBusy
 		}
 		return nil, fmt.Errorf("加锁状态目录失败: %w", err)
 	}

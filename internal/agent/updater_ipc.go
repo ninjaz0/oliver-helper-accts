@@ -27,6 +27,8 @@ import (
 
 // UpdateCheckResult is returned by the check_update IPC method.
 type UpdateCheckResult struct {
+	CheckedAt      string `json:"checkedAt,omitempty"`
+	CheckStatus    string `json:"checkStatus,omitempty"`
 	Available      bool   `json:"available"`
 	CurrentVersion string `json:"currentVersion"`
 	CurrentBuild   int    `json:"currentBuild"`
@@ -94,12 +96,14 @@ func selfUpdateBlockReason(appPath string) string {
 
 func (c *Core) updateClient() (*http.Client, *url.URL, error) {
 	c.mu.Lock()
+	if c.unconfirmedServer {
+		c.mu.Unlock()
+		return nil, nil, errors.New("请先确认更新服务器")
+	}
 	srvURL := strings.TrimRight(strings.TrimSpace(c.cfg.ServerURL), "/")
 	caPath, insecure := c.cfg.CAPath, c.cfg.InsecureLocal
 	c.mu.Unlock()
-	if srvURL == "" {
-		srvURL = defaultServerURLFromEnv()
-	}
+
 	base, err := ValidateServerURL(srvURL, insecure)
 	if err != nil {
 		return nil, nil, err
@@ -172,14 +176,25 @@ func (c *Core) checkUpdate(ctx context.Context, raw json.RawMessage) (UpdateChec
 	return c.checkUpdateForPlatform(ctx, p, runtime.GOOS, runtime.GOARCH)
 }
 
-func (c *Core) checkUpdateForPlatform(ctx context.Context, p updateParams, goos, goarch string) (UpdateCheckResult, error) {
-	res := UpdateCheckResult{CurrentVersion: p.CurrentVersion, CurrentBuild: p.CurrentBuild}
+func (c *Core) checkUpdateForPlatform(ctx context.Context, p updateParams, goos, goarch string) (res UpdateCheckResult, checkErr error) {
+	defer func() {
+		if checkErr != nil {
+			res.CheckStatus = "failed"
+		}
+	}()
+	res = UpdateCheckResult{CurrentVersion: p.CurrentVersion, CurrentBuild: p.CurrentBuild, CheckedAt: time.Now().UTC().Format(time.RFC3339), CheckStatus: "checked"}
+	if goos != "darwin" && goos != "windows" || goarch != "arm64" && goarch != "amd64" {
+		res.CheckStatus = "unsupported"
+		res.BlockReason = "当前平台不支持应用更新"
+		return res, nil
+	}
 	hc, base, err := c.updateClient()
 	if err != nil {
 		return res, err
 	}
 	m, err := c.fetchManifest(ctx, hc, base)
 	if errors.Is(err, errNoRelease) {
+		res.CheckStatus = "no_release"
 		return res, nil
 	}
 	if err != nil {
@@ -189,6 +204,7 @@ func (c *Core) checkUpdateForPlatform(ctx context.Context, p updateParams, goos,
 	res.PublishedAt, res.Notes = m.PublishedAt, m.Notes
 	if goos == "windows" {
 		if m.Windows == nil {
+			res.CheckStatus = "no_artifact"
 			return res, nil
 		}
 		a := m.Windows.AMD64
@@ -196,6 +212,7 @@ func (c *Core) checkUpdateForPlatform(ctx context.Context, p updateParams, goos,
 			a = m.Windows.ARM64
 		}
 		if a == nil {
+			res.CheckStatus = "no_artifact"
 			return res, nil
 		}
 		res.DownloadURL, err = resolveArtifact(base, a.URL)
@@ -210,10 +227,14 @@ func (c *Core) checkUpdateForPlatform(ctx context.Context, p updateParams, goos,
 		return res, nil
 	}
 	if m.DMG == nil && m.MacOS == nil {
+		res.CheckStatus = "no_artifact"
 		return res, nil
 	}
 	if m.DMG != nil {
-		res.DownloadURL, _ = resolveArtifact(base, "/downloads/latest.dmg")
+		res.DownloadURL, err = resolveArtifact(base, "/downloads/"+url.PathEscape(m.DMG.Filename))
+		if err != nil {
+			return res, err
+		}
 	}
 	res.Available = update.IsNewer(p.CurrentVersion, p.CurrentBuild, m)
 	if !res.Available {
@@ -248,6 +269,9 @@ func (c *Core) checkUpdateForPlatform(ctx context.Context, p updateParams, goos,
 	res.DownloadBytes, res.FullDMGBytes = plan.DownloadBytes, plan.FullDMGBytes
 	res.UnchangedFiles, res.DeltaFiles, res.FullFiles = plan.UnchangedCount, plan.DeltaCount, plan.FullFileCount
 	res.CanSelfUpdate = res.BlockReason == ""
+	if !res.CanSelfUpdate && res.DownloadURL == "" {
+		res.BlockReason = strings.Split(res.BlockReason, "，")[0] + "，此版本未提供安装包，请联系管理员"
+	}
 	return res, nil
 }
 

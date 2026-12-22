@@ -77,8 +77,10 @@ func TestUsagePartialApplyRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	second := c.cfg.CodexHomes[1]
+	// Invalid TOML now fails preflight. A valid, changed store setting
+	// still trips the recorded baseline at the per-home commit boundary.
 	cfg := filepath.Join(second, "config.toml")
-	writeTestFile(t, cfg, "cli_auth_credentials_store =\n")
+	writeTestFile(t, cfg, "cli_auth_credentials_store = 'keyring'\n")
 	s.d.Writer.expected = c.life.Baselines
 	_, err := s.d.applyPush(m)
 	s.d.Writer.expected = nil

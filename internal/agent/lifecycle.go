@@ -223,7 +223,15 @@ func (c *Core) lifeHomes() []string {
 	c.mu.Lock()
 	homes := slices.Clone(c.cfg.CodexHomes)
 	c.mu.Unlock()
-	homes = append(homes, slices.Sorted(maps.Keys(c.life.Baselines))...)
+	for _, h := range slices.Sorted(maps.Keys(c.life.Baselines)) {
+		if _, err := os.Stat(h); errors.Is(err, os.ErrNotExist) && !slices.Contains(homes, h) {
+			if _, conflict := c.life.Conflicts[h]; conflict {
+				homes = append(homes, h)
+			}
+			continue
+		}
+		homes = append(homes, h)
+	}
 	if op := c.life.Op; op != nil {
 		homes = append(homes, slices.Sorted(maps.Keys(op.Homes))...)
 	}

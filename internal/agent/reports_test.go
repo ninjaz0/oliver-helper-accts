@@ -1,7 +1,10 @@
 package agent
 
 import (
+	"crypto/tls"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -369,5 +372,183 @@ func TestAutoReportRefusalRetainsCrashesWithoutRepeatedRequests(t *testing.T) {
 	c.autoReportCrashes(t.Context(), key)
 	if calls.Load() != 2 {
 		t.Fatal("a new batch should be eligible")
+	}
+}
+
+func TestOutboxConcurrentCapacityAndIdempotence(t *testing.T) {
+	dir := t.TempDir()
+	r := &Reporter{Dir: dir}
+	cfg, _, err := r.config()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := targetKey(cfg, true)
+	sample := func(i int) queuedReport {
+		return queuedReport{Target: target, Anonymous: true, Request: report.Request{ClientReportID: fmt.Sprintf("report-%d", i), Kind: "manual", Category: "other"}}
+	}
+	if err = r.queue(sample(0)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 24)
+	for i := 1; i <= 24; i++ {
+		go func() { done <- (&Reporter{Dir: dir}).queue(sample(i)) }()
+	}
+	full := 0
+	for range 24 {
+		e := <-done
+		if errors.Is(e, errOutboxFull) {
+			full++
+		} else if e != nil {
+			t.Fatal(e)
+		}
+	}
+	if full != 5 {
+		t.Fatalf("full=%d", full)
+	}
+	if err = r.queue(sample(0)); err != nil {
+		t.Fatal(err)
+	}
+	box, err := r.Call(t.Context(), "get_report_outbox", ReportParams{})
+	if err != nil || len(box.(ReportOutbox).Queued) != 20 {
+		t.Fatal(box, err)
+	}
+	if _, err = r.Call(t.Context(), "delete_queued_report", ReportParams{ID: "report-0"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = r.queue(sample(30)); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestReportFullDoesNotDropCrashOrBlockDirect(t *testing.T) {
+	c, _ := newTestCore(t)
+	var code atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if v := code.Load(); v != 0 {
+			w.WriteHeader(int(v))
+			return
+		}
+		io.WriteString(w, `{"id":"R-AB1234"}`)
+	}))
+	defer srv.Close()
+	c.cfg.ServerURL, c.cfg.InsecureLocal = srv.URL, true
+	r := &c.reports
+	for i := range reportLimit {
+		q := queuedReport{targetKey(c.cfg, true), true, report.Request{ClientReportID: fmt.Sprintf("fixture%d", i), Category: "other", Kind: "manual"}}
+		if err := r.queue(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	RecordCrash(c.stateDir, "desktop", "crash", 1, "synthetic")
+	list, _ := r.Pending()
+	p := ReportParams{Kind: "crash", Category: "crash", CrashIDs: []string{list[0].ID}}
+	v, err := r.Call(t.Context(), "preview_report", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.PreviewID = v.(report.Request).ClientReportID
+	for status, want := range map[int32]error{503: errOutboxFull, 429: errReportRate} {
+		code.Store(status)
+		if _, err = r.Call(t.Context(), "submit_report", p); !errors.Is(err, want) {
+			t.Fatal(status, err)
+		}
+		if list, err = r.Pending(); err != nil || len(list) != 1 {
+			t.Fatal(list, err)
+		}
+	}
+	code.Store(0)
+	v, err = r.Call(t.Context(), "submit_report", p)
+	if err != nil || v.(ReportResult).ID != "R-AB1234" {
+		t.Fatal(v, err)
+	}
+}
+func TestReportTargetReceiptsAndExpiry(t *testing.T) {
+	c, _ := newTestCore(t)
+	r := &c.reports
+	c.cfg.ReportServerURL = "https://feedback.example.invalid"
+	target := targetKey(c.cfg, true)
+	q := queuedReport{target, true, report.Request{ClientReportID: "fixture", Kind: "manual", Category: "other", Description: "PRIVATE", Contact: "PRIVATE"}}
+	if err := r.queue(q); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 23 {
+		q.Request.ClientReportID = fmt.Sprintf("request-%d", i)
+		if err := r.record(q, "sent", "R-ABCDEF", false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(c.stateDir, "reports", "receipts.json")
+	raw, err := os.ReadFile(path)
+	if err != nil || strings.Contains(string(raw), "PRIVATE") {
+		t.Fatal(err)
+	}
+	read := func() ReportOutbox {
+		v, e := r.manage("get_report_outbox", ReportParams{})
+		if e != nil {
+			t.Fatal(e)
+		}
+		return v.(ReportOutbox)
+	}
+	if b := read(); len(b.Queued) != 1 || len(b.Recent) != 20 || b.Recent[0].ClientReportID != "request-22" {
+		t.Fatal(b)
+	}
+	c.cfg.ReportServerURL = "https://other.example.invalid"
+	if _, e := r.post(t.Context(), q); !errors.Is(e, errIdentity) {
+		t.Fatal(e)
+	}
+	if b := read(); len(b.Queued)+len(b.Recent) != 0 {
+		t.Fatal(b)
+	}
+	if _, err := r.manage("delete_queued_report", ReportParams{ID: "fixture"}); err == nil {
+		t.Fatal("cross-target deletion")
+	}
+	c.cfg.ReportServerURL = "https://feedback.example.invalid"
+	old := ReportSummary{"old", "sent", time.Now().Add(-8 * 24 * time.Hour), "R-ABCDEF"}
+	saveFixture(t, path, map[string][]ReportSummary{target: {old}})
+	if b := read(); len(b.Recent) != 0 {
+		t.Fatal(b)
+	}
+}
+func TestRateLimitIsNotOffline(t *testing.T) {
+	c, _ := newTestCore(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(429) }))
+	defer srv.Close()
+	c.cfg.ServerURL, c.cfg.InsecureLocal = srv.URL, true
+	if _, e := c.reports.Call(t.Context(), "submit_report", ReportParams{Kind: "manual", Category: "other"}); !errors.Is(e, errReportRate) {
+		t.Fatal(e)
+	}
+	v, e := c.reports.manage("get_report_outbox", ReportParams{})
+	if e != nil || len(v.(ReportOutbox).Queued) != 0 || v.(ReportOutbox).Recent[0].Status != "rate_limited" {
+		t.Fatal(v, e)
+	}
+}
+
+func TestAnonymousReportTLSAndSplitDestination(t *testing.T) {
+	c, _ := newTestCore(t)
+	gw := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("unexpected anonymous request to private gateway")
+	}))
+	gw.TLS = &tls.Config{ClientAuth: tls.RequireAnyClientCert}
+	gw.StartTLS()
+	defer gw.Close()
+	c.cfg.ServerURL = gw.URL
+	c.cfg.CAPath = filepath.Join(c.stateDir, "ca.pem")
+	writeTestFile(t, c.cfg.CAPath, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: gw.Certificate().Raw})))
+	p := ReportParams{Kind: "manual", Category: "other"}
+	t.Setenv("OLIVER_ACCTS_REPORT_URL", "")
+	if _, err := c.reports.Call(t.Context(), "submit_report", p); !errors.Is(err, errReportTLS) {
+		t.Fatalf("expected TLS configuration error, got %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" || r.URL.Path != "/agent/v1/reports" {
+			t.Error("unexpected report request")
+		}
+		io.WriteString(w, `{"id":"R-ABC123"}`)
+	}))
+	defer srv.Close()
+	t.Setenv("OLIVER_ACCTS_REPORT_URL", srv.URL)
+	c.cfg.InsecureLocal = true
+	v, e := c.reports.Call(t.Context(), "submit_report", p)
+	if e != nil || !v.(ReportResult).Anonymous || v.(ReportResult).ID != "R-ABC123" {
+		t.Fatal(v, e)
 	}
 }

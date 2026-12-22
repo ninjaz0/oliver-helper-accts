@@ -188,6 +188,9 @@ func (w *CodexWriter) ApplyManagedAuth(grantID, accountID, mode string, generati
 
 	codexWriteMu.Lock()
 	defer codexWriteMu.Unlock()
+	if err := preflightHomes(w.Homes); err != nil {
+		return err
+	}
 	for _, home := range homes {
 		if err := w.applyHome(home, marker, raw); err != nil {
 			return fmt.Errorf("接管 CODEX_HOME 失败 (%s): %w", home, err)
@@ -201,8 +204,16 @@ func (w *CodexWriter) ApplyManagedAuth(grantID, accountID, mode string, generati
 				continue
 			}
 			prev, err := ReadMarker(sec)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
 			if err == nil && prev.ManagedBy == managedBy && prev.GrantID != grantID {
-				_, _ = w.restoreHome(sec, prev)
+				if prev.Mode != "share" {
+					return errors.New(changedLogin)
+				}
+				if _, err := w.restoreHome(sec, prev); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -241,6 +252,9 @@ func (w *CodexWriter) applyHome(home string, next ManagedMarker, auth []byte) er
 	cfg, err := readOptionalFile(cfgPath)
 	if err != nil {
 		return err
+	}
+	if managed && prev.Phase == phaseManaged && prev.Version == 1 && !prev.acceptsConfig(cfg) {
+		return errors.New(changedLogin)
 	}
 	if w.expected != nil {
 		if !managed && !w.expected[home].matches(current, cfg) || managed && (prev.Phase != phaseManaged || prev.GrantID != next.GrantID || prev.AccountID != next.AccountID || !prev.ownsAuth(current) || !prev.acceptsConfig(cfg)) {
@@ -352,6 +366,9 @@ func (w *CodexWriter) WipeAndRestore() (restored bool, err error) {
 func (w *CodexWriter) WipeAndRestoreForGrant(expectedGrantID string) (restored bool, err error) {
 	codexWriteMu.Lock()
 	defer codexWriteMu.Unlock()
+	if err := checkVolumes(w.Homes); err != nil {
+		return false, err
+	}
 	for _, home := range w.Homes {
 		if home == "" {
 			continue
@@ -444,6 +461,27 @@ func (w *CodexWriter) restoreHomeWithConfig(home string, m *ManagedMarker, confi
 	// must still finish restoring the config. Otherwise a different login
 	// means the user has taken back control of both files.
 	replaced := live != nil && !owned && !alreadyRestored && (m.Phase != phaseRestoring || saved != nil)
+	if !replaced && config == nil && m.Version == 1 && !m.ConfigCreatedByAgent {
+		cfg, e := readOptionalFile(filepath.Join(home, "config.toml"))
+		if e != nil {
+			return false, e
+		}
+		original, e := readOptionalFile(filepath.Join(stash, "config.toml.bak"))
+		if e != nil {
+			return false, e
+		}
+
+		if original != nil && !bytes.Equal(original, cfg) && optionalSHA(cfg) != m.ConfigManagedSHA256 {
+			if optionalSHA(original) != m.OriginalConfigSHA || !m.acceptsConfig(cfg) {
+				return false, errors.New(changedLogin)
+			}
+			merged, e := restoreStoreSetting(cfg, original)
+			if e != nil {
+				return false, e
+			}
+			config = &configRestore{before: cfg, after: merged}
+		}
+	}
 	if owned && !alreadyRestored {
 		// Pin rotated lease bytes for a retry after the restoring marker.
 		m.AuthSHA256 = fileSHA256(live)

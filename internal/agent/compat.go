@@ -30,17 +30,20 @@ func compatibleVersions(protocol, schema int) bool {
 	return protocol == 2 && schema == SnapshotSchemaVersion
 }
 
-func handshake(mode string, protocol, schema int) Hello {
+func BuildVersion() string {
 	b := Build
 	if b == "" {
 		if info, ok := debug.ReadBuildInfo(); ok {
 			b = info.Main.Version
 		}
 	}
-	if b == "" {
+	if b == "" || b == "(devel)" {
 		b = "dev"
 	}
-	return Hello{2, SnapshotSchemaVersion, b, mode, slices.Clone(CoreMethods), compatibleVersions(protocol, schema), os.Getpid()}
+	return b
+}
+func handshake(mode string, protocol, schema int) Hello {
+	return Hello{2, SnapshotSchemaVersion, BuildVersion(), mode, slices.Clone(CoreMethods), compatibleVersions(protocol, schema), os.Getpid()}
 }
 
 // DefaultSocketPath follows HelperSupervisor.defaultSocketPath (UTF-8 byte lengths).

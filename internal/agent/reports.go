@@ -39,9 +39,11 @@ type ReportParams struct {
 }
 
 type ReportResult struct {
-	Status  string `json:"status"`
-	ID      string `json:"id,omitempty"`
-	Message string `json:"message"`
+	ClientReportID string `json:"clientReportId"`
+	Anonymous      bool   `json:"anonymous"`
+	Status         string `json:"status"`
+	ID             string `json:"id,omitempty"`
+	Message        string `json:"message"`
 }
 
 type queuedReport struct {
@@ -51,15 +53,16 @@ type queuedReport struct {
 }
 
 type Reporter struct {
-	Dir        string
-	Core       *Core // nil for the desktop fallback
-	mu         sync.Mutex
-	previewKey string
-	preview    queuedReport
+	ReportServerURL string
+	Dir             string
+	Core            *Core // nil for the desktop fallback
+	mu              sync.Mutex
+	previewKey      string
+	preview         queuedReport
 }
 
 func IsReportMethod(m string) bool {
-	return m == "get_pending_crashes" || m == "dismiss_crash" || m == "preview_report" || m == "submit_report"
+	return m == "get_report_outbox" || m == "delete_queued_report" || m == "get_pending_crashes" || m == "dismiss_crash" || m == "preview_report" || m == "submit_report"
 }
 
 var errReportTarget = errors.New("无法确认反馈接收服务器，请检查本机配置")
@@ -98,11 +101,26 @@ func (r *Reporter) config() (UIConfig, bool, error) {
 	if _, err := ValidateServerURL(cfg.ServerURL, cfg.InsecureLocal); err != nil {
 		return UIConfig{}, false, errReportTarget
 	}
+	if r.ReportServerURL != "" {
+		cfg.ReportServerURL = r.ReportServerURL
+	}
+	if cfg.ReportServerURL == "" {
+		cfg.ReportServerURL = os.Getenv("OLIVER_ACCTS_REPORT_URL")
+	}
+	cfg.ReportServerURL = strings.TrimRight(strings.TrimSpace(cfg.ReportServerURL), "/")
+	if !enrolled && cfg.ReportServerURL != "" {
+		if _, err := ValidateServerURL(cfg.ReportServerURL, cfg.InsecureLocal); err != nil {
+			return UIConfig{}, false, errReportTarget
+		}
+	}
 	return cfg, enrolled, nil
 }
 
 func targetKey(cfg UIConfig, anonymous bool) string {
 	if anonymous {
+		if cfg.ReportServerURL != "" {
+			return store.HashSHA256(cfg.ReportServerURL)
+		}
 		return store.HashSHA256(cfg.ServerURL)
 	}
 	return store.HashSHA256(cfg.ServerURL + "|" + cfg.TenantID + "|" + cfg.DeviceID)
@@ -244,6 +262,8 @@ func (r *Reporter) Pending() ([]PendingCrash, error) {
 
 func (r *Reporter) Call(ctx context.Context, m string, p ReportParams) (any, error) {
 	switch m {
+	case "get_report_outbox", "delete_queued_report":
+		return r.manage(m, p)
 	case "get_pending_crashes":
 		return r.Pending()
 	case "dismiss_crash":
@@ -298,14 +318,22 @@ func (r *Reporter) Call(ctx context.Context, m string, p ReportParams) (any, err
 	id, err := r.post(ctx, q)
 	result := ReportResult{Status: "sent", ID: id, Message: "已发送，编号 " + id}
 	if err != nil {
-		if errors.Is(err, errRejected) || errors.Is(err, errReportTarget) || errors.Is(err, errIdentity) {
+		if status := reportFailure(err); status != "" {
+			_ = r.record(q, status, "", false)
 			return nil, err
 		}
 		if err = r.queue(q); err != nil {
+			if errors.Is(err, errOutboxFull) {
+				return nil, err
+			}
 			return nil, errors.New("无法保存问题反馈，请稍后再试")
 		}
-		result = ReportResult{Status: "queued", Message: "已保存，联网后自动发送"}
+		result = ReportResult{Status: "queued", Message: "已保存，稍后自动重试"}
+	} else if r.record(q, "sent", id, false) != nil {
+		result.Message += "（本机回执保存失败）"
 	}
+	result.ClientReportID = q.Request.ClientReportID
+	result.Anonymous = q.Anonymous
 	r.previewKey = ""
 	r.preview = queuedReport{}
 	if len(p.CrashIDs) > 0 {
@@ -315,7 +343,9 @@ func (r *Reporter) Call(ctx context.Context, m string, p ReportParams) (any, err
 }
 
 var (
-	errRejected = errors.New("上报未被接受，请检查内容后重试")
+	errReportRate = errors.New("反馈请求已被限流（429），请稍后手动重试")
+	errReportTLS  = errors.New("匿名反馈 TLS 握手失败，请检查证书或通过 OLIVER_ACCTS_REPORT_URL 配置独立反馈地址")
+	errRejected   = errors.New("上报未被接受，请检查内容后重试")
 	// errIdentity means the queued report targets a server/device identity the
 	// client no longer has; it may come back after a re-login, so it only expires.
 	errIdentity = errors.New("上报身份已变化")
@@ -326,6 +356,19 @@ const staleIdentityAge = 7 * 24 * time.Hour
 
 var reportID = regexp.MustCompile(`^R-[A-Z0-9]{6,16}$`)
 
+func reportFailure(err error) string {
+	switch {
+	case errors.Is(err, errReportRate):
+		return "rate_limited"
+	case errors.Is(err, errRejected):
+		return "rejected"
+	case errors.Is(err, errReportTarget), errors.Is(err, errReportTLS):
+		return "configuration_error"
+	case errors.Is(err, errIdentity):
+		return "identity_changed"
+	}
+	return ""
+}
 func (r *Reporter) post(ctx context.Context, q queuedReport) (string, error) {
 	cfg, enrolled, err := r.config()
 	if err != nil {
@@ -336,7 +379,16 @@ func (r *Reporter) post(ctx context.Context, q queuedReport) (string, error) {
 	}
 	var hc *http.Client
 	if q.Anonymous {
+		if cfg.ReportServerURL != "" {
+			if _, e := ValidateServerURL(cfg.ReportServerURL, cfg.InsecureLocal); e != nil {
+				return "", errReportTarget
+			}
+			cfg.ServerURL = cfg.ReportServerURL
+		}
 		hc, err = NewBearerClient("", cfg.CAPath)
+		if err != nil {
+			return "", errReportTarget
+		}
 	} else {
 		c := r.Core
 		c.mu.Lock()
@@ -369,6 +421,12 @@ func (r *Reporter) post(ctx context.Context, q queuedReport) (string, error) {
 	resp, err := hc.Do(req)
 	if err != nil {
 		_ = ProcessLog(r.Dir, process).Line("WARN", "report", "发送请求失败")
+		if q.Anonymous && cfg.ReportServerURL == "" {
+			detail := strings.ToLower(err.Error())
+			if strings.Contains(detail, "tls:") || strings.Contains(detail, "x509:") {
+				return "", errReportTLS
+			}
+		}
 		return "", err
 	}
 	defer resp.Body.Close()
@@ -376,10 +434,13 @@ func (r *Reporter) post(ctx context.Context, q queuedReport) (string, error) {
 		_ = ProcessLog(r.Dir, process).Line("WARN", "report", fmt.Sprintf("HTTP %d", resp.StatusCode))
 		// Never resend an authenticated preview anonymously or discard a crash
 		// when the server rejects the current identity.
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return "", errReportRate
+		}
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 			return "", errIdentity
 		}
-		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 408 && resp.StatusCode != 429 {
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 408 {
 			return "", errRejected
 		}
 		return "", errors.New("上报请求失败")
@@ -398,41 +459,14 @@ func (r *Reporter) post(ctx context.Context, q queuedReport) (string, error) {
 
 func (r *Reporter) outbox() string { return filepath.Join(r.Dir, "reports", "outbox") }
 
-func (r *Reporter) queue(q queuedReport) error {
-	dir := r.outbox()
-	unlock, err := reportLock(dir)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	raw, err := json.Marshal(q)
-	if err != nil {
-		return err
-	}
-	if err = atomicWriteFile(filepath.Join(dir, q.Request.ClientReportID+".json"), raw, 0600); err != nil {
-		return err
-	}
-	files, err := os.ReadDir(dir)
-	if err != nil {
-		return err
-	}
-	var items []os.FileInfo
-	for _, f := range files {
-		if f.Type().IsRegular() && strings.HasSuffix(f.Name(), ".json") {
-			if info, err := f.Info(); err == nil {
-				items = append(items, info)
-			}
-		}
-	}
-	slices.SortFunc(items, func(a, b os.FileInfo) int { return b.ModTime().Compare(a.ModTime()) })
-	for _, f := range items[min(20, len(items)):] {
-		_ = os.Remove(filepath.Join(dir, f.Name()))
-	}
-	return nil
-}
-
 func (r *Reporter) retry(ctx context.Context) {
 	dir := r.outbox()
+	if _, err := os.Lstat(filepath.Join(r.Dir, "reports", "receipts.json")); err == nil {
+		if unlock, err := reportLock(dir); err == nil {
+			_, _ = r.historyLocked("", nil)
+			unlock()
+		}
+	}
 	files, _ := os.ReadDir(dir)
 	for _, f := range files {
 		if ctx.Err() != nil {
@@ -444,24 +478,36 @@ func (r *Reporter) retry(ctx context.Context) {
 		path := filepath.Join(dir, f.Name())
 		raw, err := readOptionalFile(path)
 		var q queuedReport
-		if err != nil || json.Unmarshal(raw, &q) != nil || !q.Request.Valid() {
+		if err != nil || json.Unmarshal(raw, &q) != nil || !q.Request.Valid() || f.Name() != q.Request.ClientReportID+".json" {
 			continue
 		}
 		q.Request.Sanitize()
 		id, err := r.post(ctx, q)
+		status := reportFailure(err)
 		switch {
 		case err == nil:
-			_ = os.Remove(path)
-			r.Core.emit("report_sent", map[string]string{"id": id})
-		case errors.Is(err, errRejected):
-			// A permanent 4xx will never succeed; resending it every wake only adds noise.
-			_ = os.Remove(path)
-			_ = ProcessLog(r.Dir, "agent").Line("WARN", "report", "丢弃被拒绝的待发送反馈 "+q.Request.ClientReportID)
+			status = "sent"
+		case errors.Is(err, errReportTarget):
+			continue // No confirmed destination. Keep the original queue intact.
 		case errors.Is(err, errIdentity):
-			if info, statErr := f.Info(); statErr == nil && time.Since(info.ModTime()) > staleIdentityAge {
-				_ = os.Remove(path)
-				_ = ProcessLog(r.Dir, "agent").Line("WARN", "report", "丢弃身份已失效的待发送反馈 "+q.Request.ClientReportID)
+			info, e := f.Info()
+			if e != nil || time.Since(info.ModTime()) <= staleIdentityAge {
+				continue
 			}
+			status = "expired"
+		case status == "":
+			continue
+		}
+		if err := r.record(q, status, id, true); err != nil {
+			_ = ProcessLog(r.Dir, "agent").Line("WARN", "report", "保存反馈回执失败")
+			continue
+		}
+		if r.Core != nil {
+			event := "report_failed"
+			if status == "sent" {
+				event = "report_sent"
+			}
+			r.Core.emit(event, map[string]string{"id": id, "clientReportId": q.Request.ClientReportID, "status": status})
 		}
 	}
 }
@@ -486,7 +532,8 @@ func (c *Core) autoReportCrashes(ctx context.Context, refused string) string {
 		return refused
 	}
 	p.ShellLogs = ProcessLog(c.stateDir, "desktop").Tail(128 << 10)
-	if _, err := c.reports.Call(ctx, "submit_report", p); errors.Is(err, errRejected) {
+	if _, err := c.reports.Call(ctx, "submit_report", p); reportFailure(err) != "" {
+		c.emit("report_failed", map[string]string{"status": reportFailure(err)})
 		return key
 	}
 	return ""

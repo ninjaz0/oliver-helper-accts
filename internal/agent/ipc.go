@@ -3,10 +3,12 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -23,10 +25,12 @@ import (
 )
 
 // DefaultServerURL is the built-in Control Plane endpoint for the macOS desktop client.
-const DefaultServerURL = "https://accts.nevas.dev"
+var DefaultServerURL = "https://accts.nevas.dev"
 
 // UIConfig stores non-sensitive desktop client preferences in <stateDir>/ui-config.json (0600).
 type UIConfig struct {
+	BindingID             string   `json:"bindingId,omitempty"`
+	ReportServerURL       string   `json:"reportServerUrl,omitempty"`
 	UsageLegacyEstimation bool     `json:"usageLegacyEstimation,omitempty"`
 	UsageDedicatedHomes   []string `json:"usageDedicatedHomes,omitempty"`
 	TenantID              string   `json:"tenantId,omitempty"`
@@ -112,6 +116,15 @@ type ActiveAccountRef struct {
 // LocalSnapshot is the complete non-sensitive state pushed to local desktop UI clients.
 // Never contains access_token, refresh_token, id_token, token hashes, device tokens, or private keys.
 type LocalSnapshot struct {
+	CLIProbeStatus  string      `json:"cliProbeStatus,omitempty"`
+	InventoryAt     string      `json:"inventoryAt,omitempty"`
+	Version         string      `json:"version"`
+	HomesVersion    string      `json:"homesVersion"`
+	Exit            *ExitStatus `json:"exit,omitempty"`
+	InventoryStatus string      `json:"inventoryStatus"`
+	BindingStatus   string      `json:"bindingStatus"`
+	ServerConfirmed bool        `json:"serverConfirmed"`
+
 	*store.ExclusiveState
 	Usage            *agentusage.StatusSnapshot `json:"usage,omitempty"`
 	Budgets          []RemoteBudget             `json:"budgets,omitempty"`
@@ -199,7 +212,10 @@ func defaultServerURLFromEnv() string {
 
 // The Customer Portal is served at the server root ("/portal/" redirects there).
 func defaultPortalURLFromEnv() string {
-	return defaultServerURLFromEnv() + "/"
+	if base := defaultServerURLFromEnv(); base != "" {
+		return base + "/"
+	}
+	return ""
 }
 
 func (c *Core) configPath() string {
@@ -212,13 +228,14 @@ func (c *Core) loadConfig() error {
 	c.cfg = c.configDefaults
 	c.cfg.CodexHomes = slices.Clone(c.configDefaults.CodexHomes)
 	raw, err := readOptionalFile(c.configPath())
-	c.unconfirmedServer = err != nil || raw != nil
+	c.unconfirmedServer = err != nil || raw != nil || strings.TrimSpace(c.cfg.ServerURL) == ""
 	if err != nil || raw == nil {
 		return err
 	}
 	// A partially decoded file must not change consent or the destination.
 	next := c.cfg
 	next.ServerURL = ""
+	next.PortalURL = ""
 	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &next) != nil {
 		return errors.New(badState)
 	}
@@ -231,7 +248,9 @@ func (c *Core) loadConfig() error {
 		c.cfg.ServerURL = c.configDefaults.ServerURL
 	}
 	if strings.TrimSpace(c.cfg.PortalURL) == "" {
-		c.cfg.PortalURL = c.configDefaults.PortalURL
+		if base := strings.TrimRight(c.cfg.ServerURL, "/"); base != "" {
+			c.cfg.PortalURL = base + "/"
+		}
 	}
 	if len(c.cfg.CodexHomes) == 0 {
 		c.cfg.CodexHomes = slices.Clone(c.configDefaults.CodexHomes)
@@ -275,7 +294,7 @@ func (c *Core) authModeLocked() string {
 		return "password"
 	}
 	info := InspectIdentity(c.identityPath)
-	if info.Exists && info.Error == "" {
+	if info.Exists && info.Error == "" && !info.HasPendingRenew {
 		return "mtls"
 	}
 	return ""
@@ -674,9 +693,15 @@ func (c *Core) handleDaemonEvent(gen uint64, ev DaemonEvent) {
 }
 
 func (c *Core) buildClientLocked() (*http.Client, string, error) {
+	if c.unconfirmedServer || c.cfg.ServerURL == "" {
+		return nil, "", errors.New("请先确认服务器")
+	}
 	if tok := c.readDeviceToken(); tok != "" {
 		hc, err := NewBearerClient(tok, c.cfg.CAPath)
 		return hc, tok, err
+	}
+	if InspectIdentity(c.identityPath).HasPendingRenew {
+		return nil, "", errRenewUnknown
 	}
 	cert, _, err := LoadOrCreateIdentity(c.identityPath, false)
 	if err != nil {
@@ -936,7 +961,8 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 	desktopHint := c.desktopHint
 	logs := append([]LocalLogEntry{}, c.logs...)
 	authMode := c.authModeLocked()
-	enrolled := authMode != ""
+	confirmed := !c.unconfirmedServer
+	enrolled := authMode != "" && (authMode != "mtls" || cfg.DeviceID != "")
 	swapState := c.swapState
 	c.mu.Unlock()
 	if !enrolled || swapState.TenantAccessMode == "" {
@@ -1009,6 +1035,22 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 		CanRequestSwap:   swapState.CanRequestSwap,
 		PendingSwap:      swapState.PendingSwap,
 	}
+	snap.Version, snap.HomesVersion = snapshotVersions(cfg, snap.Grant, lifecycle)
+	snap.ServerConfirmed = confirmed
+	snap.InventoryStatus = "not_probed"
+	if readApps != nil {
+		if p := lastInventoryProbe.Load(); p != nil {
+			snap.InventoryStatus = "probed"
+			snap.CLIProbeStatus = p.Status
+			snap.InventoryAt = p.At.Format(time.RFC3339)
+		}
+	}
+	snap.BindingStatus = "none"
+	if enrolled {
+		snap.BindingStatus = "bound"
+	} else if snap.Identity.Exists || cfg.DeviceID != "" {
+		snap.BindingStatus = "unverified"
+	}
 	if collector != nil {
 		status := collector.Snapshot()
 		snap.Usage = &status
@@ -1027,7 +1069,7 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 
 func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	switch method {
-	case "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report":
+	case "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report", "get_report_outbox", "delete_queued_report":
 		var p ReportParams
 		if len(raw) > 0 && json.Unmarshal(raw, &p) != nil {
 			return nil, errors.New("上报参数无效")
@@ -1097,15 +1139,12 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		for i := range snap.Logs {
 			snap.Logs[i].Detail = ""
 		}
-		for i := range snap.View.Lifecycle.Conflicts {
-			snap.View.Lifecycle.Conflicts[i].Home = ""
-		}
 		return map[string]any{
 			"exportedAt":        time.Now().UTC().Format(time.RFC3339),
 			"os":                runtime.GOOS,
 			"arch":              runtime.GOARCH,
 			"authMode":          snap.AuthMode,
-			"lifecycle":         snap.View.Lifecycle,
+			"lifecycle":         SanitizedLifecycleDiagnostic(snap.View.Lifecycle),
 			"connection":        snap.ConnectionState,
 			"hasError":          snap.LastError != "",
 			"budgetStopReason":  snap.budgetStopReason(),
@@ -1141,6 +1180,28 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 	if c.handoff.Load() {
 		return nil, errors.New("正在更新，请稍后再试")
 	}
+	c.lifeMu.Lock()
+	gateErr := c.usableLocked()
+	c.lifeMu.Unlock()
+	if gateErr != nil {
+		return nil, gateErr
+	}
+	selectedLogin := false
+	conditionalLogout := false
+	switch method {
+	case "login_at_server":
+		if err := c.requireUnbound(); err != nil {
+			return nil, err
+		}
+		method = "login"
+		selectedLogin = true
+	case "logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match":
+		if err := c.checkExpected(method, raw); err != nil {
+			return nil, err
+		}
+		conditionalLogout = method == "logout_if_match"
+		method = map[string]string{"logout_if_match": "logout", "return_if_match": "voluntary_return", "switch_account_if_match": "switch_account", "set_codex_homes_if_match": "update_codex_homes"}[method]
+	}
 	if err := c.allowChange(method); err != nil {
 		return nil, err
 	}
@@ -1154,9 +1215,10 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		return c.lifecycleCall(ctx, method, raw)
 	case "login":
 		var p struct {
-			Username string `json:"username"`
-			Password string `json:"password"`
-			Name     string `json:"name"`
+			ServerURL string `json:"serverUrl"`
+			Username  string `json:"username"`
+			Password  string `json:"password"`
+			Name      string `json:"name"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, errors.New("参数格式无效")
@@ -1167,8 +1229,9 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		}
 		c.mu.Lock()
 		srvURL := strings.TrimRight(strings.TrimSpace(c.cfg.ServerURL), "/")
-		if srvURL == "" {
-			srvURL = defaultServerURLFromEnv()
+		if !selectedLogin && (c.unconfirmedServer || p.ServerURL != "") {
+			c.mu.Unlock()
+			return nil, errors.New("请先确认登录服务器")
 		}
 		caPath := c.cfg.CAPath
 		insecureLocal := c.cfg.InsecureLocal
@@ -1182,6 +1245,10 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		}
 		c.mu.Unlock()
 
+		if selectedLogin {
+			srvURL = strings.TrimRight(strings.TrimSpace(p.ServerURL), "/")
+			insecureLocal = false
+		}
 		if _, err := ValidateServerURL(srvURL, insecureLocal); err != nil {
 			return nil, err
 		}
@@ -1203,13 +1270,13 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			return nil, err
 		}
 
-		// Store revocable device token strictly with 0600 permissions.
-		if err := atomicWriteFile(c.tokenPath, []byte(token+"\n"), 0600); err != nil {
-			return nil, err
-		}
-
 		c.mu.Lock()
-		c.identityGen++
+		previous := c.cfg
+		c.cfg.BindingID = rand.Text()
+		if selectedLogin {
+			c.cfg.InsecureLocal = false
+			c.cfg.PortalURL = srvURL + "/"
+		}
 		c.cfg.ServerURL = srvURL
 		c.cfg.DeviceName = name
 		c.cfg.Username = strings.ToLower(username)
@@ -1222,13 +1289,33 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		if strings.TrimSpace(c.cfg.PortalURL) == "" {
 			c.cfg.PortalURL = srvURL + "/"
 		}
+		// Persist the validated origin before publishing an identity for it.
+		if err := c.saveConfigLocked(); err != nil {
+			c.cfg = previous
+			c.syncUsageOptionsLocked()
+			c.mu.Unlock()
+			return nil, err
+		}
+		if err := atomicWriteFile(c.tokenPath, []byte(token+"\n"), 0600); err != nil {
+			if selectedLogin {
+				if cleanup := removeFile(c.tokenPath); cleanup != nil {
+					c.mu.Unlock()
+					return nil, errors.Join(err, cleanup)
+				}
+			}
+			c.cfg = previous
+			c.syncUsageOptionsLocked()
+			rollback := c.saveConfigLocked()
+			c.mu.Unlock()
+			return nil, errors.Join(err, rollback)
+		}
+		c.identityGen++
 		c.cloudGrants = []store.DeviceGrantView{}
 		c.swapState = RemoteSwapState{}
 		c.exclusive = nil
 		c.budgets, c.budgetCleanup = nil, nil
 		c.connectionState = "disconnected"
 		c.lastError = ""
-		_ = c.saveConfigLocked()
 		c.appendLogLocked("login", fmt.Sprintf("已登录 (%s)", username))
 		c.mu.Unlock()
 		c.forgetStopReceipt()
@@ -1242,6 +1329,21 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		return snap, nil
 
 	case "logout":
+		if InspectIdentity(c.identityPath).HasPendingRenew {
+			return nil, errRenewUnknown
+		}
+		if conditionalLogout && !c.LegacyV1 {
+			if c.daemon.CurrentState().Mode == store.GrantLease {
+				return nil, errors.New("请先归还独占租约")
+			}
+			result, err := c.stopHosting(ctx, "", "stop", false)
+			if err != nil {
+				return nil, err
+			}
+			if !result.LocalCleaned || result.PendingReturn != nil {
+				return result, errors.New("清理或归还尚未完成")
+			}
+		}
 		if !c.LegacyV1 {
 			if err := c.clearChoice(); err != nil {
 				return nil, err
@@ -1250,6 +1352,16 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		return c.handleLogoutOrResetLocked(ctx, true)
 
 	case "enroll":
+		if InspectIdentity(c.identityPath).HasPendingRenew {
+			return nil, errRenewUnknown
+		}
+		c.mu.Lock()
+		bound := c.cfg.DeviceID != "" || c.readDeviceToken() != ""
+		revoked := c.connectionState == "revoked"
+		c.mu.Unlock()
+		if bound && !revoked {
+			return nil, errors.New("本机已绑定，请先退出清理")
+		}
 		var p struct {
 			ServerURL     string   `json:"serverUrl"`
 			CAPath        string   `json:"caPath"`
@@ -1332,6 +1444,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		c.cfg.CodexHomes = homes
 		c.cfg.UsageDedicatedHomes = dedicatedSubset(c.cfg.UsageDedicatedHomes, homes)
 		c.syncUsageOptionsLocked()
+		c.cfg.PortalURL = p.ServerURL + "/"
 		if strings.TrimSpace(p.PortalURL) != "" {
 			c.cfg.PortalURL = strings.TrimSpace(p.PortalURL)
 		}
@@ -1341,7 +1454,11 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		c.budgets, c.budgetCleanup = nil, nil
 		c.connectionState = "disconnected"
 		c.lastError = ""
-		_ = c.saveConfigLocked()
+		c.cfg.BindingID = rand.Text()
+		if err := c.saveConfigLocked(); err != nil {
+			c.mu.Unlock()
+			return nil, err
+		}
 		c.appendLogLocked("enroll", fmt.Sprintf("设备已绑定 (%s)", tenantName))
 		c.mu.Unlock()
 		c.forgetStopReceipt()
@@ -1502,6 +1619,12 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		return snap, nil
 
 	case "renew_cert":
+		c.lifeMu.Lock()
+		busy := c.life.Op != nil || len(c.life.Conflicts) > 0
+		c.lifeMu.Unlock()
+		if busy {
+			return nil, errors.New("请先处理本机未完成的恢复或冲突")
+		}
 		// Stop old daemon FIRST so old cert cannot race a 401 revocation wipe while renewing.
 		c.stopDaemonLocked()
 		c.mu.Lock()
@@ -1519,10 +1642,12 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		defer hc.CloseIdleConnections()
 
 		rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		newFP, err := RenewIdentity(rctx, srvURL, hc, c.identityPath)
+		newFP, err := c.RenewCLI(rctx, srvURL, hc)
 		cancel()
 		if err != nil {
-			_ = c.startDaemonLocked()
+			if !InspectIdentity(c.identityPath).HasPendingRenew {
+				_ = c.startDaemonLocked()
+			}
 			return nil, err
 		}
 		c.mu.Lock()
@@ -1597,6 +1722,9 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, errors.New("参数格式无效")
 		}
+		if len(p.Homes) == 0 {
+			return nil, errors.New("至少保留一个有效目录")
+		}
 		homes := DiscoverCodexHomes(p.Homes)
 		if len(homes) == 0 {
 			return nil, errors.New("至少保留一个有效目录")
@@ -1615,6 +1743,9 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		if ((cur.Mode == store.GrantLease && cur.GrantID != "") || hasPending) &&
 			len(oldHomes) > 0 && oldHomes[0] != homes[0] {
 			return nil, errors.New("当前存在独占租约，请先归还后再修改主目录")
+		}
+		if err := preflightHomes(slices.Concat(oldHomes, homes)); err != nil {
+			return nil, err
 		}
 		if err := c.lockNewHomes(homes); err != nil {
 			return nil, err
@@ -1651,6 +1782,9 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		}
 		if !c.LegacyV1 {
 			c.lifeMu.Lock()
+			previousLife := c.life
+			previousLife.Baselines = maps.Clone(c.life.Baselines)
+			previousLife.Conflicts = maps.Clone(c.life.Conflicts)
 			c.life.Epoch++
 			for _, h := range oldHomes {
 				if !slices.Contains(homes, h) {
@@ -1661,26 +1795,32 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 				if _, exists := c.life.Baselines[h]; !exists {
 					a, b, e := readHome(h)
 					if e != nil {
-						c.conflict(h, changedLogin)
-						continue
+						err = c.conflict(h, changedLogin)
+						break
 					}
 					c.life.Baselines[h] = baseline(a, b)
 				}
 			}
-			err = c.saveLife()
-			c.lifeMu.Unlock()
-			if err != nil {
-				return nil, err
+			if err == nil {
+				err = c.saveLife()
 			}
-		}
-		if wasRunning {
-			if err := c.startDaemonLocked(); err != nil {
+			if err != nil {
+				c.life = previousLife
 				c.mu.Lock()
 				c.cfg.CodexHomes, c.cfg.UsageDedicatedHomes = prevHomes, prevDedicated
 				c.syncUsageOptionsLocked()
-				_ = c.saveConfigLocked()
+				rollback := c.saveConfigLocked()
 				c.mu.Unlock()
-				return nil, err
+				c.lifeMu.Unlock()
+				return nil, errors.Join(errors.New("目录变更未完成，请核对本机状态再启用托管"), err, rollback)
+			}
+			c.lifeMu.Unlock()
+		}
+		if wasRunning {
+			if err := c.startDaemonLocked(); err != nil {
+				// Both records have committed. Rolling back only the config
+				// here would leave the lifecycle baselines pointing at a different set.
+				return nil, fmt.Errorf("目录已保存，托管未重新启动，请检查后重试 %w", err)
 			}
 		} else {
 			c.mu.Lock()
@@ -1791,7 +1931,9 @@ func (c *Core) handleLogoutOrResetLocked(ctx context.Context, isLogout bool) (an
 	}
 
 	// Best-effort remote logout to free device quota slot on server before clearing local credentials.
+	cloudStatus := "not_applicable"
 	if enrolled && srvURL != "" && connState != "revoked" {
+		cloudStatus = "unconfirmed"
 		c.mu.Lock()
 		hc, _, hcErr := c.buildClientLocked()
 		c.mu.Unlock()
@@ -1800,6 +1942,9 @@ func (c *Core) handleLogoutOrResetLocked(ctx context.Context, isLogout bool) (an
 			loErr := Logout(rctx, srvURL, hc)
 			cancel()
 			hc.CloseIdleConnections()
+			if loErr == nil {
+				cloudStatus = "confirmed"
+			}
 			if loErr != nil && strings.Contains(loErr.Error(), "独占租约") {
 				return nil, loErr
 			}
@@ -1834,10 +1979,10 @@ func (c *Core) handleLogoutOrResetLocked(ctx context.Context, isLogout bool) (an
 			return nil, err
 		}
 	}
-	_ = removeFile(c.identityPath + ".pending")
 
 	c.mu.Lock()
 	c.identityGen++
+	c.cfg.BindingID = ""
 	c.cfg.TenantID = ""
 	c.cfg.DeviceID = ""
 	c.cfg.TenantName = ""
@@ -1860,6 +2005,7 @@ func (c *Core) handleLogoutOrResetLocked(ctx context.Context, isLogout bool) (an
 	c.mu.Unlock()
 	c.forgetStopReceipt()
 	snap := c.Snapshot()
+	snap.Exit = &ExitStatus{true, cloudStatus, "unknown"}
 	c.emit("snapshot", snap)
 	return snap, nil
 }
@@ -1916,6 +2062,9 @@ func (c *Core) switchAccount(ctx context.Context, raw json.RawMessage) (any, err
 	c.mu.Unlock()
 	if d == nil {
 		return nil, errors.New("服务未就绪")
+	}
+	if err := preflightHomes(homes); err != nil {
+		return nil, err
 	}
 	w := NewCodexWriter(homes, c.stateDir)
 	cur, hasPending, _, _ := d.LocalRuntimeInfo()

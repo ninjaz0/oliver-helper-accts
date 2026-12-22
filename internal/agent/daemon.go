@@ -27,28 +27,39 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
+// PendingWipeAck records only the result of local cleanup. It cannot
+// contain an upload payload, a token or a copy of the original login.
+type PendingWipeAck struct {
+	Type           string `json:"type"`
+	GrantID        string `json:"grantId"`
+	AccountID      string `json:"accountId"`
+	Generation     int64  `json:"generation"`
+	RestoredBackup bool   `json:"restoredBackup"`
+}
+
 // LocalState contains only grant metadata. Token material is confined to auth.json
 // and the private, short-lived pending upload file.
 type LocalState struct {
-	GrantID           string `json:"grantId"`
-	AccountID         string `json:"accountId"`
-	Mode              string `json:"mode"` // share | lease
-	Generation        int64  `json:"generation"`
-	DeviceSeq         int64  `json:"deviceSeq,omitempty"`
-	Email             string `json:"email"`
-	PlanType          string `json:"planType"`
-	ATExpiresAt       string `json:"atExpiresAt"`
-	EndsAt            string `json:"endsAt"`
-	LastRTHash        string `json:"lastRtHash"`
-	ChatGPTAccountID  string `json:"chatgptAccountId"`
-	ChatGPTUserID     string `json:"chatgptUserId"`
-	PausedCloud       bool   `json:"pausedCloud,omitempty"`
-	OfflineWiped      bool   `json:"offlineWiped,omitempty"`
-	LastContactAt     string `json:"lastContactAt,omitempty"`
-	Returning         bool   `json:"returning,omitempty"`
-	ReturnUploadedGen int64  `json:"returnUploadedGen,omitempty"`
-	ReturnWiped       bool   `json:"returnWiped,omitempty"`
-	RestoredBackup    bool   `json:"restoredBackup,omitempty"`
+	PendingWipeAck    *PendingWipeAck `json:"pendingWipeAck,omitempty"`
+	GrantID           string          `json:"grantId"`
+	AccountID         string          `json:"accountId"`
+	Mode              string          `json:"mode"` // share | lease
+	Generation        int64           `json:"generation"`
+	DeviceSeq         int64           `json:"deviceSeq,omitempty"`
+	Email             string          `json:"email"`
+	PlanType          string          `json:"planType"`
+	ATExpiresAt       string          `json:"atExpiresAt"`
+	EndsAt            string          `json:"endsAt"`
+	LastRTHash        string          `json:"lastRtHash"`
+	ChatGPTAccountID  string          `json:"chatgptAccountId"`
+	ChatGPTUserID     string          `json:"chatgptUserId"`
+	PausedCloud       bool            `json:"pausedCloud,omitempty"`
+	OfflineWiped      bool            `json:"offlineWiped,omitempty"`
+	LastContactAt     string          `json:"lastContactAt,omitempty"`
+	Returning         bool            `json:"returning,omitempty"`
+	ReturnUploadedGen int64           `json:"returnUploadedGen,omitempty"`
+	ReturnWiped       bool            `json:"returnWiped,omitempty"`
+	RestoredBackup    bool            `json:"restoredBackup,omitempty"`
 }
 
 // OfflinePark durably holds Mode B lease credentials (including any offline-rotated RT)
@@ -295,15 +306,22 @@ func (d *Daemon) emit(ev DaemonEvent) {
 	d.OnEvent(ev)
 }
 
-func (d *Daemon) clearState() error {
+func (d *Daemon) clearState() error { return d.clearWithReceipt(nil) }
+func (d *Daemon) clearWithReceipt(receipt *PendingWipeAck) error {
 	if err := d.clearPending(); err != nil {
 		return err
 	}
 	if err := d.clearOfflinePark(); err != nil {
 		return err
 	}
-	d.state, d.cachedShare, d.loadErr, d.personalSwitch, d.returnStage = LocalState{}, nil, nil, false, ""
-	return d.saveLocalStateLocked()
+	old := d.state
+	d.state = LocalState{PendingWipeAck: receipt}
+	if err := d.saveLocalStateLocked(); err != nil {
+		d.state = old
+		return err
+	}
+	d.cachedShare, d.loadErr, d.personalSwitch, d.returnStage = nil, nil, false, ""
+	return nil
 }
 
 // ClearLocalState discards grant metadata and queued credentials after a local restore.
@@ -426,7 +444,7 @@ func (d *Daemon) PrepareShutdown() (err error) {
 		}
 	})
 	if d.Desktop != nil {
-		_ = d.Desktop.Flush()
+		err = errors.Join(err, d.Desktop.Flush())
 	}
 	return err
 }
@@ -449,15 +467,23 @@ func (d *Daemon) serial(op func()) {
 	<-done
 }
 
+func (d *Daemon) stateCopy() LocalState {
+	st := d.state
+	if st.PendingWipeAck != nil {
+		p := *st.PendingWipeAck
+		st.PendingWipeAck = &p
+	}
+	return st
+}
 func (d *Daemon) CurrentState() (st LocalState) {
-	d.serial(func() { st = d.state })
+	d.serial(func() { st = d.stateCopy() })
 	return st
 }
 
 // LocalRuntimeInfo returns non-sensitive runtime flags synchronized through the actor.
 func (d *Daemon) LocalRuntimeInfo() (st LocalState, hasPending, personalSwitch bool, returnStage string) {
 	d.serial(func() {
-		st = d.state
+		st = d.stateCopy()
 		hasPending = d.pendingUpload != nil || d.offlinePark != nil
 		personalSwitch = d.personalSwitch
 		returnStage = d.returnStage
@@ -682,6 +708,9 @@ func Enroll(ctx context.Context, serverURL string, hc *http.Client, code, name s
 	return enrollDevice(ctx, serverURL, hc, code, name, codexHomes, nil)
 }
 func enrollDevice(ctx context.Context, serverURL string, hc *http.Client, code, name string, codexHomes []string, tenantID *string) (deviceID, tenantName string, err error) {
+	return registerDevice(ctx, serverURL, hc, code, name, codexHomes, tenantID, tenantID != nil)
+}
+func registerDevice(ctx context.Context, serverURL string, hc *http.Client, code, name string, codexHomes []string, tenantID *string, v2 bool) (deviceID, tenantName string, err error) {
 	hostname, _ := os.Hostname()
 	payload := map[string]any{
 		"code":     strings.TrimSpace(code),
@@ -697,7 +726,7 @@ func enrollDevice(ctx context.Context, serverURL string, hc *http.Client, code, 
 		return "", "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if tenantID != nil {
+	if v2 {
 		req.Header.Set("X-Accts-Protocol", "2")
 	}
 	res, err := hc.Do(req)
@@ -954,6 +983,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 			return ctx.Err()
 		}
 		switch code := websocket.CloseStatus(err); {
+		case code == hub.CloseCodeReplaced:
+			return errors.New("连接已被替换，自动重连已暂停")
+		case status == http.StatusNotFound:
+			return errors.New("未找到网关接口，请检查服务端地址和版本")
 		case code == hub.CloseCodeCertExpired || status == http.StatusForbidden:
 			d.emit(DaemonEvent{Kind: "cert_expired", State: "cert_expired", Detail: "证书已过期"})
 			return certExpiredError()
@@ -963,7 +996,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 			}
 		}
 		d.emit(DaemonEvent{Kind: "connection", State: "reconnecting", Detail: oauth.SanitizeError(err)})
-		log.Printf("连接服务端中断 (%v)，%v 后重试", err, backoff)
+		log.Printf("level=WARN 连接服务端中断 (%s)，%v 后重试", oauth.SanitizeError(err), backoff)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -1197,28 +1230,16 @@ func (d *Daemon) handleHeartbeatAckLocked(msg hub.ServerMessage) {
 		return
 	}
 	if msg.GrantID == "" {
-		// Server confirmed no active grant on this device.
-		if d.state.Mode == store.GrantShare && !d.state.PausedCloud {
-			if d.state.OfflineWiped {
-				_ = d.clearState()
-				d.emit(DaemonEvent{Kind: "grant", Detail: "授权已失效"})
+		if d.state.Mode == store.GrantShare && !d.state.PausedCloud || d.state.Mode == store.GrantLease && d.state.OfflineWiped {
+			_, err := d.guardedCleanup(d.state.GrantID)
+			if err == nil {
+				err = d.clearState()
+			}
+			if err != nil {
+				d.emit(DaemonEvent{Kind: "log", Detail: "本机清理未完成，请检查冲突", Retryable: true})
 				return
 			}
-			var wipeErr error
-			_ = d.desktopRun(false, func() error {
-				_, wipeErr = d.Writer.WipeAndRestoreForGrant(d.state.GrantID)
-				return wipeErr
-			})
-			if wipeErr == nil {
-				_ = d.clearState()
-				d.emit(DaemonEvent{Kind: "grant", Detail: "授权已失效，已恢复原登录"})
-			}
-			return
-		}
-		if d.state.Mode == store.GrantLease && d.state.OfflineWiped {
-			// Lease was invalidated while offline: discard parked credentials and never write back.
-			_ = d.clearState()
-			d.emit(DaemonEvent{Kind: "grant", Detail: "租约已失效"})
+			d.emit(DaemonEvent{Kind: "grant", Detail: "授权已失效，已恢复原登录"})
 		}
 		return
 	}
@@ -1233,29 +1254,49 @@ func (d *Daemon) handleHeartbeatAckLocked(msg hub.ServerMessage) {
 	}
 }
 
-func (d *Daemon) wipe(msg hub.ServerMessage) hub.AgentMessage {
-	var restored bool
-	var err error
-	if d.state.OfflineWiped && (msg.GrantID == "" || d.state.GrantID == msg.GrantID) {
-		restored = d.state.RestoredBackup
-		_, err = d.Writer.WipeAndRestoreForGrant(msg.GrantID)
-	} else {
-		needRestart := false
-		if m, mErr := d.Writer.ReadPrimaryMarker(); mErr == nil && m.ManagedBy == managedBy &&
-			(msg.GrantID == "" || m.GrantID == msg.GrantID) {
-			needRestart = true
+// All homes participate in the desktop guard, even when the primary
+// marker is absent. A failed stop means the mutation never ran.
+func (d *Daemon) guardedCleanup(grant string) (restored bool, err error) {
+	if err = checkVolumes(d.Writer.Homes); err != nil {
+		return
+	}
+	needed := false
+	for _, h := range d.Writer.Homes {
+		m, e := ReadMarker(h)
+		if errors.Is(e, os.ErrNotExist) {
+			continue
 		}
-		if needRestart {
-			_ = d.desktopRun(false, func() error {
-				restored, err = d.Writer.WipeAndRestoreForGrant(msg.GrantID)
-				return err
-			})
-		} else {
-			restored, err = d.Writer.WipeAndRestoreForGrant(msg.GrantID)
+		if e != nil {
+			return false, e
+		}
+		if grant == "" || m.GrantID == grant {
+			if m.ManagedBy != managedBy || m.Version < 0 || m.Version > 1 || d.state.GrantID == m.GrantID && m.AccountID != d.state.AccountID {
+				return false, errors.New(changedLogin)
+			}
+			needed = true
 		}
 	}
+	if !needed {
+		if d.state.GrantID != "" && (grant == "" || grant == d.state.GrantID) && !d.state.OfflineWiped && !d.state.ReturnWiped && !d.state.PausedCloud {
+			return false, errors.New(changedLogin)
+		}
+		return d.state.RestoredBackup, nil
+	}
+	err = d.desktopRun(false, func() error {
+		var e error
+		restored, e = d.Writer.WipeAndRestoreForGrant(grant)
+		return e
+	})
+	return
+}
+
+func (d *Daemon) wipe(msg hub.ServerMessage) hub.AgentMessage {
+	if msg.GrantID != "" && msg.GrantID == d.state.GrantID && msg.AccountID != "" && msg.AccountID != d.state.AccountID {
+		return wipeReply(msg, "wipe_ack", false, errors.New(changedLogin))
+	}
+	restored, err := d.guardedCleanup(msg.GrantID)
 	if err == nil && (d.state.GrantID == msg.GrantID || msg.GrantID == "" || d.state.GrantID == "") {
-		err = d.clearState()
+		err = d.clearWithReceipt(&PendingWipeAck{"wipe_ack", msg.GrantID, msg.AccountID, msg.Generation, restored})
 	}
 	return wipeReply(msg, "wipe_ack", restored, err)
 }
@@ -1267,7 +1308,7 @@ func wipeReply(msg hub.ServerMessage, kind string, restored bool, err error) hub
 	}
 	if err != nil {
 		log.Printf("%s 失败: %v", kind, err)
-		ack.Error = err.Error()
+		ack.Error = oauth.SanitizeError(err)
 	}
 	return ack
 }
@@ -1687,7 +1728,7 @@ func (d *Daemon) leaseReturn(msg hub.ServerMessage) {
 	}
 	if msg.GrantID != d.state.GrantID {
 		// A duplicate after restoration must never inspect the personal login.
-		restored, err := d.Writer.WipeAndRestoreForGrant(msg.GrantID)
+		restored, err := d.guardedCleanup(msg.GrantID)
 		d.enqueue(wipeReply(msg, "return_ack", restored, err))
 		return
 	}
@@ -1741,11 +1782,11 @@ func (d *Daemon) finishWSReturn(msg hub.ServerMessage) {
 	}
 	restored := d.state.RestoredBackup
 	if err == nil {
-		err = d.clearState()
+		err = d.clearWithReceipt(&PendingWipeAck{"return_ack", msg.GrantID, msg.AccountID, msg.Generation, restored})
 	}
 	d.enqueue(wipeReply(msg, "return_ack", restored, err))
 	if err == nil {
-		d.emit(DaemonEvent{Kind: "return_progress", Stage: "done", Detail: "已归还独占租约并恢复原登录"})
+		d.emit(DaemonEvent{Kind: "return_progress", Stage: "confirming", Detail: "本机清理完成，等待云端确认"})
 	}
 }
 
@@ -1754,6 +1795,9 @@ func (d *Daemon) finishWSReturn(msg hub.ServerMessage) {
 // an interrupted HTTP confirmation can resume without reading a restored login.
 func (d *Daemon) wipeForReturn(generation int64) (*hub.AgentMessage, error) {
 	if d.state.ReturnWiped {
+		if d.stateDirty {
+			return nil, d.saveLocalStateLocked()
+		}
 		return nil, nil
 	}
 	if d.state.OfflineWiped {
@@ -1769,10 +1813,12 @@ func (d *Daemon) wipeForReturn(generation int64) (*hub.AgentMessage, error) {
 		if err := d.saveLocalStateLocked(); err != nil {
 			return nil, err
 		}
+		if _, err := d.guardedCleanup(d.state.GrantID); err != nil {
+			return nil, err
+		}
 		if err := d.clearOfflinePark(); err != nil {
 			return nil, err
 		}
-		_, _ = d.Writer.WipeAndRestoreForGrant(d.state.GrantID)
 		d.state.ReturnWiped = true
 		d.cachedShare = nil
 		return nil, d.saveLocalStateLocked()
@@ -1782,33 +1828,32 @@ func (d *Daemon) wipeForReturn(generation int64) (*hub.AgentMessage, error) {
 	}
 	var newer *hub.AgentMessage
 	var restored bool
-	var opErr error
-	_ = d.desktopRun(false, func() error {
+	opErr := d.desktopRun(false, func() error {
+		if err := checkVolumes(d.Writer.Homes); err != nil {
+			return err
+		}
 		if d.state.Mode == store.GrantLease {
 			// Desktop apps are now stopped; re-check disk for any final rotation before wiping.
 			m, err := d.Writer.ReadPrimaryMarker()
 			if err == nil && m.ManagedBy == managedBy && m.GrantID == d.state.GrantID && m.Phase == phaseManaged {
 				n, err := d.scanLease("")
 				if n != nil || (err != nil && !errors.Is(err, os.ErrNotExist)) {
-					newer, opErr = n, err
-					return opErr
+					newer = n
+					return err
 				}
 			}
 			d.state.ReturnUploadedGen = generation
 		}
 		d.state.Returning = true
 		if err := d.saveLocalStateLocked(); err != nil {
-			opErr = err
-			return opErr
+			return err
 		}
 		r, err := d.Writer.WipeAndRestoreForGrant(d.state.GrantID)
 		if err != nil {
-			opErr = err
-			return opErr
+			return err
 		}
 		if err := d.clearOfflinePark(); err != nil {
-			opErr = err
-			return opErr
+			return err
 		}
 		restored = r
 		return nil
@@ -1940,35 +1985,6 @@ func postJSON(ctx context.Context, hc *http.Client, url string, payload any) (in
 		return res.StatusCode, fmt.Errorf("HTTP %d", res.StatusCode)
 	}
 	return res.StatusCode, nil
-}
-
-// RenewIdentity keeps both keys recoverable until the server has accepted
-// the public certificate and the replacement is durable locally.
-func RenewIdentity(ctx context.Context, serverURL string, hc *http.Client, identityPath string) (string, error) {
-	pending := identityPath + ".pending"
-	if _, err := os.Lstat(pending); err == nil {
-		return "", fmt.Errorf("存在未完成的续期，请先核对并恢复 %s", pending)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	raw, certPEM, _, fp, err := GenerateIdentityPEM()
-	if err != nil {
-		return "", err
-	}
-	if err := atomicWriteFile(pending, raw, 0600); err != nil {
-		return "", err
-	}
-	status, err := postJSON(ctx, hc, strings.TrimSuffix(serverURL, "/")+"/agent/v1/cert/renew", map[string]string{"newCertPem": certPEM})
-	if err != nil {
-		if status != 0 {
-			return "", errors.Join(fmt.Errorf("证书续期失败: %w", err), removeFile(pending))
-		}
-		return "", fmt.Errorf("续期结果未知，已保留 %s: %w", pending, err)
-	}
-	if err := ReplaceIdentityPEM(identityPath, raw); err != nil {
-		return "", fmt.Errorf("服务端已续期，请使用 %s 恢复设备证书: %w", pending, err)
-	}
-	return fp, removeFile(pending)
 }
 
 func hashToken(tok string) string {

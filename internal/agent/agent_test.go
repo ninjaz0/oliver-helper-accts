@@ -454,7 +454,14 @@ func (g *gateway) barrier() {
 
 func (g *gateway) assertRestored() {
 	g.t.Helper()
-	if string(readFile(g.t, g.auth)) != personalAuth || g.d.CurrentState() != (agent.LocalState{}) {
+	st := g.d.CurrentState()
+	if p := st.PendingWipeAck; p != nil {
+		if p.Type != "wipe_ack" && p.Type != "return_ack" {
+			g.t.Fatal("invalid cleanup receipt")
+		}
+		st.PendingWipeAck = nil
+	}
+	if string(readFile(g.t, g.auth)) != personalAuth || st != (agent.LocalState{}) {
 		g.t.Fatal("personal auth or local state not restored")
 	}
 	requireAbsent(g.t, g.pending)
@@ -999,7 +1006,11 @@ func TestDisconnectRequiresConfirmedRevocation(t *testing.T) {
 			d := agent.NewDaemon(ts.URL, ts.Client(), g.dir, []string{g.home})
 			run := startDaemon(t, d)
 			expired := tc.code == hub.CloseCodeCertExpired || tc.dial == 403 || tc.state == 403
-			if expired || tc.state == 401 {
+			if tc.code == hub.CloseCodeReplaced {
+				if e := run.wait(t); e == nil || dials.Load() != 1 {
+					t.Fatal("replaced connection must stay stopped", e)
+				}
+			} else if expired || tc.state == 401 {
 				if err := run.wait(t); err == nil || (expired && !strings.Contains(err.Error(), "accts-agent renew")) {
 					t.Fatalf("wrong terminal result: %v", err)
 				}
@@ -1084,7 +1095,17 @@ func TestRenewIdentity(t *testing.T) {
 	if _, err := agent.RenewIdentity(t.Context(), ts.URL, hc, path); err == nil || !bytes.Equal(readFile(t, path), original) {
 		t.Fatal("rejected renewal modified the old identity")
 	}
-	requireAbsent(t, path+".pending")
+	// Even a proxy-generated 409 cannot prove that the request was never committed.
+	pending := readFile(t, path+".pending")
+	if len(pending) == 0 {
+		t.Fatal("missing candidate")
+	}
+	// Simulate independent operator reconciliation before a new operation.
+	for _, suffix := range []string{".pending", ".pending.json"} {
+		if err := os.Remove(path + suffix); err != nil {
+			t.Fatal(err)
+		}
+	}
 	got, err := agent.RenewIdentity(t.Context(), ts.URL, hc, path)
 	if err != nil {
 		t.Fatal(err)

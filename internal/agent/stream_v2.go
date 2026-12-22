@@ -264,6 +264,10 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			c.lifeMu.Unlock()
 			return errVerdict
 		}
+		if websocket.CloseStatus(err) == hub.CloseCodeReplaced {
+			terminal = true
+			err = errors.New("连接已被替换，自动重连已暂停")
+		}
 		if status == 404 {
 			c.upgradeRequired = true
 			err = errors.New(oldServer)
