@@ -1,0 +1,209 @@
+package server
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/netip"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/egress"
+)
+
+// entryProxy is a TLS reverse proxy in front of the server, set up the way the
+// deployment needs it. change breaks that.
+func (e *egressEnv) entryProxy(change func(*httputil.ProxyRequest)) *httptest.Server {
+	e.t.Helper()
+	backend := httptest.NewServer(e.Handler())
+	e.t.Cleanup(backend.Close)
+	target, _ := url.Parse(backend.URL)
+	proxy := httptest.NewTLSServer(&httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) {
+		r.SetURL(target)
+		r.Out.Host = r.In.Host
+		host, _, _ := net.SplitHostPort(r.In.RemoteAddr)
+		r.Out.Header.Set(exitHeader, host)
+		if change != nil {
+			change(r)
+		}
+	}})
+	proxy.Config.ErrorLog = nil
+	e.t.Cleanup(proxy.Close)
+	return proxy
+}
+
+// Acceptance 09.
+func TestEntrySelfCheckFindsMistakes(t *testing.T) {
+	e := newEgressEnv(t)
+	check := func(fam egress.Family, origin string, trust *httptest.Server) (string, string) {
+		t.Helper()
+		e.reopen(func(c *EgressConfig) { c.Entries = map[egress.Family]string{fam: origin} })
+		if trust != nil {
+			e.Server.egress.checkTLS = &tls.Config{RootCAs: trust.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs}
+		}
+		e.checkEgressEntries(t.Context())
+		if n := len(e.Server.egress.health.checks); n != 0 {
+			t.Fatalf("%d checks left behind", n)
+		}
+		state, reason, checked := e.Server.egress.health.state(fam)
+		if !checked.Equal(e.now()) {
+			t.Fatalf("checked at %v", checked)
+		}
+		return state, reason
+	}
+	good := e.entryProxy(nil)
+	if state, reason := check(egress.V4, good.URL, good); state != "ok" {
+		t.Fatalf("a correct entry: %s %s", state, reason)
+	}
+	for want, change := range map[string]func(*httputil.ProxyRequest){
+		"没有覆盖客户端自带": func(r *httputil.ProxyRequest) { r.Out.Header.Set(exitHeader, r.In.Header.Get(exitHeader)) },
+		"无效或不唯一":    func(r *httputil.ProxyRequest) { r.Out.Header.Add(exitHeader, r.In.Header.Get(exitHeader)) },
+		"没有写入来源地址":  func(r *httputil.ProxyRequest) { r.Out.Header.Del(exitHeader) },
+		"没有保留入口域名":  func(r *httputil.ProxyRequest) { r.Out.Host = "" },
+		"另一地址族":     func(r *httputil.ProxyRequest) { r.Out.Header.Set(exitHeader, exitA6) },
+		"没有把观测请求转发": func(r *httputil.ProxyRequest) { r.Out.URL.Path = "/" },
+	} {
+		broken := e.entryProxy(change)
+		if state, reason := check(egress.V4, broken.URL, broken); state != "problem" || !strings.Contains(reason, want) {
+			t.Errorf("%s: %s %s", want, state, reason)
+		}
+	}
+	if state, reason := check(egress.V4, good.URL, nil); state != "problem" || reason != "入口证书无效" {
+		t.Errorf("untrusted certificate: %s %s", state, reason)
+	}
+	elsewhere := httptest.NewTLSServer(http.RedirectHandler(good.URL+egress.CheckPath, http.StatusFound))
+	defer elsewhere.Close()
+	if state, reason := check(egress.V4, elsewhere.URL, elsewhere); state != "problem" || !strings.Contains(reason, "没有把观测请求转发") {
+		t.Errorf("redirect: %s %s", state, reason)
+	}
+
+	// This server may be unable to reach its own public address. Reports that
+	// arrive prove the entry works.
+	closed := httptest.NewTLSServer(nil)
+	closed.Close()
+	if state, reason := check(egress.V4, closed.URL, nil); state != "problem" || reason != "服务器无法连接此入口" {
+		t.Errorf("closed port: %s %s", state, reason)
+	}
+	e.Server.egress.health.arrived(egress.V4)
+	if state, _, _ := e.Server.egress.health.state(egress.V4); state != "ok" {
+		t.Errorf("reports arrive, yet the entry is %q", state)
+	}
+	e.at(egressFresh.Seconds())
+	if state, _, _ := e.Server.egress.health.state(egress.V4); state != "problem" {
+		t.Errorf("reports stopped, yet the entry is %q", state)
+	}
+
+	// The IPv6 entry is reached over IPv6 only.
+	if l, err := net.Listen("tcp6", "[::1]:0"); err == nil {
+		six := httptest.NewUnstartedServer(good.Config.Handler)
+		six.Listener.Close()
+		six.Listener = l
+		six.StartTLS()
+		defer six.Close()
+		if state, reason := check(egress.V6, "https://"+l.Addr().String(), six); state != "ok" {
+			t.Errorf("IPv6 entry: %s %s", state, reason)
+		}
+		if state, reason := check(egress.V4, "https://"+l.Addr().String(), six); state != "problem" || reason != "服务器无法连接此入口" {
+			t.Errorf("IPv4 entry on an IPv6 address: %s %s", state, reason)
+		}
+	}
+}
+
+func TestEntrySelfCheckReadsPublishedRecords(t *testing.T) {
+	e := newEgressEnv(t)
+	records := map[string]string{}
+	missing := &net.DNSError{IsNotFound: true}
+	lookup := func(_ context.Context, network, host string) ([]netip.Addr, error) {
+		switch v := records[network+" "+host]; v {
+		case "":
+			return nil, missing
+		case "down":
+			return nil, errors.New("resolver is down")
+		default:
+			return []netip.Addr{netip.MustParseAddr(v)}, nil
+		}
+	}
+	check := func(fam egress.Family) (string, bool) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		s := e.Server.egress
+		s.lookup = lookup
+		for _, entry := range s.entries {
+			if entry.family == fam {
+				problem, unreachable, _ := s.checkEgressEntry(ctx, entry)
+				return problem, unreachable
+			}
+		}
+		t.Fatal("no entry")
+		return "", false
+	}
+	for _, tc := range []struct {
+		fam         egress.Family
+		records     map[string]string
+		want        string
+		unreachable bool
+	}{
+		{egress.V4, nil, "入口域名没有 A 记录", false},
+		{egress.V6, map[string]string{"ip4 v6.accts.test": exitA4}, "入口域名没有 AAAA 记录", false},
+		{egress.V6, map[string]string{"ip6 v6.accts.test": exitA6, "ip4 v6.accts.test": exitA4}, "入口域名同时发布了另一地址族的记录", false},
+		{egress.V4, map[string]string{"ip4 v4.accts.test": "down"}, "入口域名解析失败", true},
+		{egress.V4, map[string]string{"ip4 v4.accts.test": exitA4}, "服务器无法连接此入口", true},
+	} {
+		records = tc.records
+		if got, unreachable := check(tc.fam); got != tc.want || unreachable != tc.unreachable {
+			t.Errorf("%s with %v: %q %v", tc.fam, tc.records, got, unreachable)
+		}
+	}
+	// One name for both families is allowed.
+	e.reopen(func(c *EgressConfig) {
+		c.Entries = map[egress.Family]string{egress.V4: "https://accts.test", egress.V6: "https://accts.test"}
+	})
+	records = map[string]string{"ip4 accts.test": exitA4, "ip6 accts.test": exitA6}
+	if got, _ := check(egress.V4); got != "服务器无法连接此入口" {
+		t.Errorf("shared name: %q", got)
+	}
+}
+
+// An outsider learns nothing from the path of the self-check.
+func TestEntrySelfCheckAnswersOnlyThisServer(t *testing.T) {
+	e := newEgressEnv(t)
+	h := &e.Server.egress.health
+	nonce, err := h.begin(e.Server.egress.entries[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(nonce string) int {
+		req := httptest.NewRequest(http.MethodGet, egress.CheckPath+"?nonce="+nonce, nil)
+		req.Host = "v4.accts.test"
+		req.RemoteAddr = "127.0.0.1:1"
+		req.Header.Set(exitHeader, exitA4)
+		w := httptest.NewRecorder()
+		e.Handler().ServeHTTP(w, req)
+		return w.Code
+	}
+	for _, unknown := range []string{"", "x", strings.ToUpper(nonce)} {
+		if code := get(unknown); code != 404 {
+			t.Fatalf("nonce %q: %d", unknown, code)
+		}
+	}
+	if code := get(nonce); code != 204 {
+		t.Fatalf("own check: %d", code)
+	}
+	if code := get(nonce); code != 404 {
+		t.Fatalf("used twice: %d", code)
+	}
+	if c := h.finish(nonce); !c.reached || c.problem != "" {
+		t.Fatalf("%+v", c)
+	}
+	e.Server.egress = nil
+	if code := get(nonce); code != 404 {
+		t.Fatalf("without observation: %d", code)
+	}
+}

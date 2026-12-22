@@ -51,7 +51,7 @@ type DB struct {
 	mu      sync.RWMutex
 	file    *os.File
 	cur     *reader
-	stamp   string // identity of the last file that was tried
+	tried   os.FileInfo // the file that was tried last, nil while it is missing
 	problem string
 	checked time.Time
 }
@@ -84,21 +84,21 @@ func (d *DB) Refresh() error {
 		return nil
 	}
 	info, err := os.Stat(d.path)
-	stamp := "missing"
-	if err == nil {
-		stamp = fmt.Sprint(info.Size(), info.ModTime().UnixNano())
-	}
-	if stamp == d.stamp {
+	if err == nil && d.tried != nil && os.SameFile(info, d.tried) && info.Size() == d.tried.Size() && info.ModTime().Equal(d.tried.ModTime()) {
 		return nil
 	}
-	d.stamp = stamp
+	d.tried = info
 	if errors.Is(err, os.ErrNotExist) {
 		// The open file stays usable until the server restarts.
 		d.problem = "尚未安装地区库"
 		return nil
 	}
 	if err != nil {
-		d.problem = "无法读取地区库文件"
+		// Report it once, not on every check.
+		known := d.problem
+		if d.problem = "无法读取地区库文件"; known == d.problem {
+			return nil
+		}
 		return errors.New(d.problem)
 	}
 	f, r, err := open(d.path)
@@ -255,7 +255,8 @@ func Install(src, dst string) (Status, error) {
 			return Status{}, fmt.Errorf("新文件（%s）早于正在使用的版本（%s）", version(r), version(prev))
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+	// Public data. The server may run as another user than whoever installs it.
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return Status{}, err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(dst), ".geo-*")
@@ -268,7 +269,7 @@ func Install(src, dst string) (Status, error) {
 		_, err = check(tmp)
 	}
 	if err == nil {
-		err = tmp.Sync()
+		err = errors.Join(tmp.Chmod(0o644), tmp.Sync())
 	}
 	if err = errors.Join(err, tmp.Close()); err != nil {
 		return Status{}, err

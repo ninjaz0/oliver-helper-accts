@@ -47,6 +47,9 @@ var Families = [...]Family{V4, V6}
 func (f Family) Valid() bool    { return f == V4 || f == V6 }
 func (f Family) String() string { return "IPv" + strconv.Itoa(int(f)) }
 
+// Network names this family for package net: Network("tcp") is "tcp4" or "tcp6".
+func (f Family) Network(base string) string { return base + strconv.Itoa(int(f)) }
+
 // SessionRequest asks for write-only tickets.
 type SessionRequest struct {
 	// Session renews the tickets of a running session without restarting its
@@ -174,7 +177,7 @@ func TrustedEntry(server, origin string, fam Family) bool {
 	if _, err := netip.ParseAddr(mainHost); err == nil {
 		return false
 	}
-	return host == "v"+strconv.Itoa(int(fam))+"."+mainHost
+	return host == fam.Network("v")+"."+mainHost
 }
 
 func foldHost(h string) string { return strings.ToLower(strings.TrimSuffix(h, ".")) }

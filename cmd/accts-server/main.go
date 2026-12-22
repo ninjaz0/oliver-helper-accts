@@ -26,6 +26,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ninjaz0/oliver-helper-accts/internal/egress"
+	"github.com/ninjaz0/oliver-helper-accts/internal/egressstore"
+	"github.com/ninjaz0/oliver-helper-accts/internal/geoip"
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/scheduler"
@@ -194,6 +197,60 @@ func openUsageStore(dataDir, installationID string, keyCheck usagestore.KeyCheck
 	return us
 }
 
+// egressOptions are the flags of exit address observation, see docs/egress-ip.
+type egressOptions struct {
+	v4, v6, header, proxies, geoDB string
+	enabled                        bool
+}
+
+// parse checks the flags. A mistake here stops the start, unlike a problem
+// that shows up later, which only affects the observation.
+func (o egressOptions) parse(serverURL string) (*server.EgressConfig, error) {
+	source, err := server.ParseEgressSource(o.header, o.proxies)
+	if err != nil {
+		return nil, err
+	}
+	cfg := &server.EgressConfig{Enabled: o.enabled, Entries: map[egress.Family]string{}, Source: source}
+	for fam, raw := range map[egress.Family]string{egress.V4: o.v4, egress.V6: o.v6} {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		origin, err := server.ParseEgressEntry(raw)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", fam, err)
+		}
+		if serverURL != "" && !egress.TrustedEntry(serverURL, origin, fam) {
+			log.Printf("警告: 客户端只信任服务地址本身，或在其前面加 v%d. 的入口，将忽略 %s 观测入口 %s", fam, fam, origin)
+		}
+		cfg.Entries[fam] = origin
+	}
+	if cfg.Collects() {
+		cfg.Geo = geoip.Open(o.geoDB, nil)
+		if st := cfg.Geo.Status(); st.Problem != "" {
+			log.Printf("出口 IP 的地区暂时未知: %s", st.Problem)
+		}
+	}
+	return cfg, nil
+}
+
+// openEgressStore opens data/egress.db. A failure only disables exit address
+// observation. While it is off the file is not created, but an existing one is
+// opened so that its records age out.
+func openEgressStore(dataDir string, collect bool, cfg egressstore.Config) *egressstore.Store {
+	path := filepath.Join(dataDir, "egress.db")
+	if !collect {
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+	}
+	es, err := egressstore.Open(path, cfg)
+	if err != nil {
+		log.Printf("警告: 出口观测库初始化失败，已停用出口 IP 观测（主授权服务正常运行）: %s", oauth.SanitizeError(err))
+		return nil
+	}
+	return es
+}
+
 func quotaSampleFrom(accountID string, sampledAt int64, q store.QuotaSnapshot) usagestore.QuotaSample {
 	sample := usagestore.QuotaSample{AccountID: accountID, SampledAt: sampledAt, PlanType: q.SamplePlanType, ExtraCredits: q.HasCredits || q.Unlimited}
 	window := func(percent float64, seconds int64, resetAt string) (*float64, *int64, *int64) {
@@ -237,6 +294,14 @@ func run() error {
 	releasesDir := flag.String("releases-dir", "", "Published desktop client releases (manifest.json + artifacts); default <data>/releases")
 	usageEnabledFlag := flag.Bool("usage-enabled", true, "Collect observed Codex token usage from managed devices (env ACCTS_USAGE_ENABLED when the flag is not set)")
 	usageTZ := flag.String("usage-tz", "Asia/Shanghai", "IANA timezone for usage day archives and default usage views")
+	var egressOpts egressOptions
+	flag.StringVar(&egressOpts.v4, "egress-v4", "", "Origin that agents report their IPv4 exit address to, such as https://v4.accts.example.com (empty: not configured)")
+	flag.StringVar(&egressOpts.v6, "egress-v6", "", "Origin that agents report their IPv6 exit address to (empty: not configured)")
+	flag.BoolVar(&egressOpts.enabled, "egress-enabled", true, "Collect exit addresses at the configured entries. When false, existing records are hidden and age out")
+	flag.StringVar(&egressOpts.header, "egress-source-header", "", "Request header in which the reverse proxy writes the client address, replacing any value sent by the client (empty: agents connect to this server directly)")
+	flag.StringVar(&egressOpts.proxies, "egress-trusted-proxies", "", "Comma-separated addresses or CIDRs of the reverse proxies whose -egress-source-header is believed")
+	flag.StringVar(&egressOpts.geoDB, "egress-geo-db", "", "DB-IP City Lite MMDB file for the region of an exit address; default <data>/geo/dbip-city-lite.mmdb")
+	egressGeoInstall := flag.String("egress-geo-install", "", "Check this MMDB file, install it as -egress-geo-db and exit. A running server switches to it within a minute")
 	flag.Parse()
 
 	usageFlagSet := false
@@ -250,8 +315,24 @@ func run() error {
 		return err
 	}
 
+	if egressOpts.geoDB == "" {
+		egressOpts.geoDB = filepath.Join(*dataDir, "geo", "dbip-city-lite.mmdb")
+	}
+	if *egressGeoInstall != "" {
+		installed, err := geoip.Install(*egressGeoInstall, egressOpts.geoDB)
+		if err != nil {
+			return fmt.Errorf("地区库未更换: %w", err)
+		}
+		log.Printf("地区库已安装: %s", installed.Version)
+		return nil
+	}
+
 	pubURL := strings.TrimSpace(*agentPublicURL)
 	if err := validateAgentPublicURL(pubURL); err != nil {
+		return err
+	}
+	egressCfg, err := egressOpts.parse(pubURL)
+	if err != nil {
 		return err
 	}
 	hasTLS := *certFile != "" && *keyFile != ""
@@ -299,6 +380,18 @@ func run() error {
 		})
 		defer st.SetOnGrantActivity(nil)
 	}
+	// egress.db is optional in the same way. Its background work reads accts.db
+	// and must stop first.
+	var srv *server.Server
+	egressCfg.Store = openEgressStore(*dataDir, egressCfg.Collects(), egressstore.Config{
+		Locate:         egressCfg.Geo.Lookup,
+		Active:         st.ActiveDevices,
+		MissingTenants: st.MissingTenants,
+		Problem:        func(msg string) { srv.ReportProblem("egress", msg) },
+	})
+	if egressCfg.Store != nil {
+		defer egressCfg.Store.Close()
+	}
 	adminKey, err := loadOrCreateAdminKey(*dataDir)
 	if err != nil {
 		return err
@@ -323,7 +416,7 @@ func run() error {
 	if relDir == "" {
 		relDir = filepath.Join(*dataDir, "releases")
 	}
-	srv := server.New(st, oa, coord, h, server.Config{
+	srv = server.New(st, oa, coord, h, server.Config{
 		AdminKey:      adminKey,
 		AgentEndpoint: strings.TrimRight(pubURL, "/"),
 		TrustProxy:    *trustProxy,
@@ -331,6 +424,7 @@ func run() error {
 		UsageStore:    usageStore,
 		Vault:         v,
 		UsageEnabled:  &usageEnabled,
+		Egress:        egressCfg,
 	})
 	if !usageEnabled {
 		log.Println("Token 用量采集已由服务端停用 (-usage-enabled=false)")
@@ -340,6 +434,15 @@ func run() error {
 	defer stop()
 	if usageStore != nil {
 		usageStore.StartBackground(ctx)
+	}
+	if es := egressCfg.Store; es != nil {
+		if !egressCfg.Collects() {
+			// Nobody reports any more, so nothing is missing either.
+			if err := es.EndAll(ctx); err != nil {
+				log.Printf("结束出口观测会话失败: %s", oauth.SanitizeError(err))
+			}
+		}
+		es.StartBackground(ctx)
 	}
 
 	webServer := &http.Server{
@@ -387,6 +490,7 @@ func run() error {
 	var coordWG sync.WaitGroup
 	coordWG.Go(func() { srv.RunBudgets(ctx) })
 	coordWG.Go(func() { srv.RunBudgetRadar(ctx) })
+	coordWG.Go(func() { srv.RunEgress(ctx) })
 	coordWG.Go(func() { coord.Run(ctx) })
 	errCh := make(chan error, len(listeners))
 	for _, l := range listeners {
@@ -439,6 +543,11 @@ func run() error {
 	if usageStore != nil {
 		if err := usageStore.Close(); err != nil {
 			log.Printf("usage store close: %s", oauth.SanitizeError(err))
+		}
+	}
+	if egressCfg.Store != nil {
+		if err := egressCfg.Store.Close(); err != nil {
+			log.Printf("egress store close: %s", oauth.SanitizeError(err))
 		}
 	}
 	return listenerErr

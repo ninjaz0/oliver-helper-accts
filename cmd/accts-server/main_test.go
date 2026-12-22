@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+	"github.com/ninjaz0/oliver-helper-accts/internal/testutil"
 )
 
 func TestAdminKeyPermissions(t *testing.T) {
@@ -58,7 +59,8 @@ func TestServerStartupFailures(t *testing.T) {
 	// Exercise the actual exit code and teardown in a separate process.
 	if os.Getenv("ACCTS_TEST_SERVER_CHILD") == "1" {
 		flag.CommandLine = flag.NewFlagSet("accts-server", flag.ExitOnError)
-		os.Args = []string{"accts-server", "-data", os.Getenv("ACCTS_TEST_DIR"), "-listen", os.Getenv("ACCTS_TEST_ADDR"), "-agent-listen", "127.0.0.1:0"}
+		os.Args = append([]string{"accts-server", "-data", os.Getenv("ACCTS_TEST_DIR"), "-listen", os.Getenv("ACCTS_TEST_ADDR"), "-agent-listen", "127.0.0.1:0"},
+			strings.Fields(os.Getenv("ACCTS_TEST_ARGS"))...)
 		main()
 		return
 	}
@@ -111,6 +113,35 @@ func TestServerStartupFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	fail("listen tcp", "用量库初始化失败")
+
+	// Exit address observation: mistakes in the flags stop the start, a
+	// damaged database does not. Without entries nothing is created.
+	egressPath := filepath.Join(dir, "egress.db")
+	if _, err := os.Stat(egressPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("egress.db without any entry: %v", err)
+	}
+	t.Setenv("ACCTS_TEST_ARGS", "-egress-v4 http://v4.accts.test")
+	fail("IPv4: 观测入口必须为 https://")
+	t.Setenv("ACCTS_TEST_ARGS", "-egress-v4 https://v4.accts.test -egress-source-header X-Exit")
+	fail("必须同时指定")
+	t.Setenv("ACCTS_TEST_ARGS", "-egress-v4 https://v4.accts.test -egress-enabled=false")
+	fail("listen tcp")
+	if _, err := os.Stat(egressPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("egress.db while switched off: %v", err)
+	}
+	t.Setenv("ACCTS_TEST_ARGS", "-agent-public-url https://accts.test -egress-v4 https://v4.accts.test -egress-v6 https://exit.accts.test -egress-source-header X-Exit -egress-trusted-proxies 127.0.0.1")
+	fail("listen tcp", "尚未安装地区库", "将忽略 IPv6 观测入口 https://exit.accts.test")
+	if info, err := os.Stat(egressPath); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("egress.db was not created privately: %v %v", info, err)
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		os.Remove(egressPath + suffix)
+	}
+	if err := os.WriteFile(egressPath, []byte(strings.Repeat("not a sqlite database ", 512)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fail("listen tcp", "出口观测库初始化失败")
+	t.Setenv("ACCTS_TEST_ARGS", "")
 	keyPath := filepath.Join(dir, "master.key")
 	if err := os.Remove(keyPath); err != nil {
 		t.Fatal(err)
@@ -118,6 +149,39 @@ func TestServerStartupFailures(t *testing.T) {
 	fail("master key missing")
 	if _, err := os.Stat(keyPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("missing database key silently replaced")
+	}
+}
+
+// The region file is replaced while the server runs, so installing it is a
+// separate call that touches nothing else.
+func TestInstallRegionFile(t *testing.T) {
+	if os.Getenv("ACCTS_TEST_INSTALL_CHILD") == "1" {
+		flag.CommandLine = flag.NewFlagSet("accts-server", flag.ExitOnError)
+		os.Args = append([]string{"accts-server"}, strings.Split(os.Getenv("ACCTS_TEST_ARGS"), "\n")...)
+		main()
+		return
+	}
+	t.Setenv("ACCTS_TEST_INSTALL_CHILD", "1")
+	dir := t.TempDir()
+	src := filepath.Join(dir, "download.mmdb")
+	us := testutil.MMDBPlace{Country: testutil.NamesZH("美国", "United States")}
+	if err := os.WriteFile(src, testutil.BuildMMDB(testutil.MMDBFile{Records: map[string]testutil.MMDBPlace{"8.8.8.0/24": us, "2001:4860:4860::/48": us}}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	install := func(src string) (string, error) {
+		t.Setenv("ACCTS_TEST_ARGS", "-data\n"+filepath.Join(dir, "data")+"\n-egress-geo-install\n"+src)
+		out, err := exec.Command(os.Args[0], "-test.run=^TestInstallRegionFile$").CombinedOutput()
+		return string(out), err
+	}
+	if out, err := install(src); err != nil || !strings.Contains(out, "地区库已安装: ") {
+		t.Fatalf("%v %s", err, out)
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "data"))
+	if err != nil || len(entries) != 1 || entries[0].Name() != "geo" {
+		t.Fatalf("data directory: %v %v", entries, err)
+	}
+	if out, err := install(filepath.Join(dir, "missing")); err == nil || !strings.Contains(out, "地区库未更换") {
+		t.Fatalf("missing file: %v %s", err, out)
 	}
 }
 

@@ -36,6 +36,8 @@ const (
 
 type FamilyNow struct {
 	State State
+	// Record is the open record in the history, 0 if there is none.
+	Record int64
 	// Addr, Place, First and Last are set for StateSeen only.
 	Addr        netip.Addr
 	Place       geoip.Place
@@ -65,7 +67,7 @@ func (s *Store) Current(ctx context.Context, deviceIDs []string) (map[string]Dev
 		args[i] = id
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT d.device_id, t.tenant_id, d.last_round, h.family, h.live, h.seen_round, h.due_at,
-		COALESCE(h.miss_at, 0), COALESCE(s.kind, ''), s.ip, COALESCE(s.start_at, 0), COALESCE(s.end_at, 0),
+		COALESCE(h.miss_at, 0), h.span, COALESCE(s.kind, ''), s.ip, COALESCE(s.start_at, 0), COALESCE(s.end_at, 0),
 		COALESCE(s.country, ''), COALESCE(s.region, ''), COALESCE(s.city, ''), COALESCE(s.geo_version, '')
 		FROM device d JOIN tenant t ON t.id = d.tenant AND t.erasing = 0 JOIN head h ON h.device = d.id
 		LEFT JOIN span s ON s.id = h.span WHERE d.device_id IN (?`+strings.Repeat(", ?", len(args)-1)+")", args...)
@@ -78,10 +80,10 @@ func (s *Store) Current(ctx context.Context, deviceIDs []string) (map[string]Dev
 		var id, tenant, kind string
 		var family egress.Family
 		var live bool
-		var last, seen, due, miss, start, end int64
+		var last, seen, due, miss, record, start, end int64
 		var ip []byte
 		var p geoip.Place
-		if err := rows.Scan(&id, &tenant, &last, &family, &live, &seen, &due, &miss, &kind, &ip, &start, &end,
+		if err := rows.Scan(&id, &tenant, &last, &family, &live, &seen, &due, &miss, &record, &kind, &ip, &start, &end,
 			&p.Country, &p.Region, &p.City, &p.Version); err != nil {
 			return nil, err
 		}
@@ -104,9 +106,21 @@ func (s *Store) Current(ctx context.Context, deviceIDs []string) (map[string]Dev
 			f = FamilyNow{State: StateSeen, Place: p, First: millis(start), Last: millis(end)}
 			f.Addr, _ = netip.AddrFromSlice(ip)
 		}
+		f.Record = record
 		d.Family[family] = f
 	}
 	return out, rows.Err()
+}
+
+// Revision changes whenever a record of the user is added, closed or removed.
+// It is 0 without any record.
+func (s *Store) Revision(ctx context.Context, tenantID string) (int64, error) {
+	var n int64
+	err := s.db.QueryRowContext(ctx, "SELECT revision FROM tenant WHERE tenant_id = ? AND erasing = 0", tenantID).Scan(&n)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return n, err
 }
 
 // KnownDevice is a device that has records, running or not.
@@ -172,9 +186,8 @@ type Page struct {
 	Records []Record
 	Next    string
 	// Total counts the records of the whole window, up to a limit.
-	Total     int
-	TotalMore bool
-	// Revision changes whenever a record is added, closed or removed.
+	Total      int
+	TotalMore  bool
 	Revision   int64
 	From, AsOf time.Time
 }
