@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 )
@@ -1039,23 +1040,39 @@ func TestRestoreCLIAfterEveryInterruption(t *testing.T) {
 			writeTestFile(t, path, live)
 		}
 	}
-	cases := 0
-	for _, mode := range []string{"share", "lease", "queued"} {
+	// Every case waits for the disk many times. ACCTS_FULL_MATRIX=1 runs all of
+	// them, otherwise an even sample.
+	full := os.Getenv("ACCTS_FULL_MATRIX") == "1"
+	cases, combo, start := 0, 0, time.Now()
+	for _, mode := range []string{"share", "lease", "queued", "reparked"} {
 		for _, first := range []string{managed, unknown, similar, own, personalLogin, ""} {
-			for _, action := range []string{"wipe", "restore", "run"} {
+			for _, action := range []string{"wipe", "restore", "run", "offline"} {
 				for _, then := range []string{same, similar, own, personalLogin, ""} {
+					// Putting a copy of the parked tokens back by hand is no sign-in.
+					if combo++; !full && combo%11 != 0 || action == "offline" && first == similar && then == similar {
+						continue
+					}
 					for fail := 1; ; fail++ {
 						cases++
 						name := strings.Join([]string{mode, first, action, then}, " | ")
 						d := recoveryDaemon(t)
-						grant := strings.Replace(mode, "queued", "lease", 1)
+						grant := "lease"
+						if mode == "share" {
+							grant = mode
+						}
 						msg := recoveryPush(grant)
 						msg.IDToken, msg.ChatGPTAccountID, msg.ChatGPTUserID = lease.Tokens.IDToken, "ws", "user-ws"
 						if _, err := d.applyPush(msg); err != nil {
 							t.Fatal(err)
 						}
 						path := filepath.Join(d.Writer.Homes[0], "auth.json")
-						if mode == "queued" {
+						if mode == "reparked" {
+							// An earlier offline cleanup parked and then failed.
+							old := OfflinePark{GrantID: "lease", AccountID: "a", Generation: 1, ChatGPTAccountID: "ws", ChatGPTUserID: "user-ws", Tokens: lease.Tokens}
+							d.offlinePark = &old
+							saveFixture(t, d.offlineParkPath(), old)
+						}
+						if mode == "queued" || mode == "reparked" {
 							queued := hub.AgentMessage{Type: "rt_upload", GrantID: "lease", AccountID: "a", Generation: 2, IDToken: msg.IDToken, ChatGPTAccountID: "ws", ChatGPTUserID: "user-ws", AccessToken: "new", RefreshToken: "rotated"}
 							writeTestFile(t, path, rotated)
 							d.state.Generation, d.state.LastRTHash, d.pendingUpload = 2, hashToken("rotated"), &queued
@@ -1077,6 +1094,9 @@ func TestRestoreCLIAfterEveryInterruption(t *testing.T) {
 						case "wipe":
 							d.Writer.beforeWrite = hook
 							confirmed = d.wipe(msg).Wiped
+						case "offline":
+							d.Writer.beforeWrite = hook
+							_ = d.PrepareShutdown()
 						default:
 							_ = runCLI(t, d, func(c *Core) error {
 								c.beforeWrite = hook
@@ -1094,11 +1114,17 @@ func TestRestoreCLIAfterEveryInterruption(t *testing.T) {
 							want = then
 						}
 						for _, act := range []func(*Core) error{(*Core).RestoreCLI, (*Core).RestoreCLI, (*Core).InitializeCLI} {
+							if NewDaemon("", nil, d.StateDir, d.Writer.Homes).loadErr != nil {
+								t.Fatal(name, fail, readOptional(t, d.stateFilePath()))
+							}
 							if err := runCLI(t, d, act); err != nil {
 								t.Fatal(name, fail, err)
 							}
 						}
 						got := readOptional(t, path)
+						if want == similar && parkedToken(d) == "other-rt" && got == personalLogin {
+							want = got // taken for a rotation of the lease and parked
+						}
 						if want == unknown || want == similar || want == own || want == personalLogin {
 							if got != want {
 								t.Fatal(name, fail, "lost the login", want, got)
@@ -1116,7 +1142,7 @@ func TestRestoreCLIAfterEveryInterruption(t *testing.T) {
 						for p := after.state.PendingWipeAck; p != nil; p = p.Previous {
 							confirmed = confirmed || p.GrantID == grant
 						}
-						if mode == "queued" && !confirmed && (after.offlinePark == nil || after.offlinePark.Tokens.RefreshToken != "rotated") {
+						if (mode == "queued" || mode == "reparked") && !confirmed && parkedToken(d) != "rotated" && parkedToken(d) != "other-rt" {
 							t.Fatal(name, fail, "lost the queued rotation")
 						}
 						if mode == "lease" && first == managed && then == same && !confirmed && after.offlinePark == nil {
@@ -1130,7 +1156,14 @@ func TestRestoreCLIAfterEveryInterruption(t *testing.T) {
 			}
 		}
 	}
-	t.Log(cases, "interruptions")
+	t.Log(cases, "interruptions in", time.Since(start))
+}
+
+func parkedToken(d *Daemon) string {
+	if p := NewDaemon("", nil, d.StateDir, d.Writer.Homes).offlinePark; p != nil {
+		return p.Tokens.RefreshToken
+	}
+	return ""
 }
 
 func readOptional(t *testing.T, path string) string {
@@ -1140,4 +1173,58 @@ func readOptional(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return string(raw)
+}
+
+func TestRestoreCLIWaitsForMovedLeaseDirectory(t *testing.T) {
+	d := recoveryDaemon(t)
+	msg := recoveryPush("lease")
+	if _, err := d.applyPush(msg); err != nil {
+		t.Fatal(err)
+	}
+	home := d.Writer.Homes[0]
+	if err := os.Rename(home, home+"-moved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runCLI(t, d, (*Core).RestoreCLI); err == nil || !strings.Contains(err.Error(), home) {
+		t.Fatal("a hosted login in a moved directory was forgotten", err)
+	}
+	if NewDaemon("", nil, d.StateDir, d.Writer.Homes).state.GrantID != "lease" {
+		t.Fatal("dropped the grant")
+	}
+	// Left out of the arguments, the directory must still be missed.
+	other := NewDaemon("", nil, d.StateDir, d.Writer.Homes[1:])
+	if err := runCLI(t, other, (*Core).RestoreCLI); err == nil {
+		t.Fatal("a hosted login in an unlisted directory was forgotten")
+	}
+	const own = `{"OPENAI_API_KEY":"mine"}`
+	writeTestFile(t, filepath.Join(home, "auth.json"), own)
+	for _, act := range []func(*Core) error{(*Core).RestoreCLI, (*Core).InitializeCLI} {
+		if err := runCLI(t, d, act); err != nil {
+			t.Fatal("no way out after the directory was deleted", err)
+		}
+	}
+	wantFile(t, filepath.Join(home, "auth.json"), own)
+}
+
+// The server confirmed the return and the process ended while the private
+// copy was being retired.
+func TestConfirmedReturnFinishesAfterCrash(t *testing.T) {
+	for _, act := range []func(*Core) error{(*Core).InitializeCLI, (*Core).RestoreCLI} {
+		d := recoveryDaemon(t)
+		saveFixture(t, d.stateFilePath(), LocalState{GrantID: "lease", AccountID: "a", Mode: "lease", Generation: 1, LastRTHash: hashToken("fixture"), OfflineWiped: true})
+		saveFixture(t, filepath.Join(d.StateDir, "lifecycle.json"), Lifecycle{Version: 1, Intent: "stopped", Conflicts: map[string]HomeConflict{}, Baselines: map[string]HomeBaseline{},
+			PendingReturn: &PendingReturn{GrantID: "lease", AccountID: "a", Stage: "confirming", FinalGeneration: 1, Reason: "user_return", ReceiptStatus: "returned"}})
+		if err := runCLI(t, d, func(c *Core) error {
+			err := act(c)
+			if c.life.PendingReturn != nil || c.LeaseGone() {
+				t.Fatal("a confirmed return was reported as lost", c.life.PendingReturn, c.LeaseGone())
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if NewDaemon("", nil, d.StateDir, d.Writer.Homes).state.GrantID != "" {
+			t.Fatal("the returned grant is still recorded")
+		}
+	}
 }

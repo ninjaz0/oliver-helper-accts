@@ -92,7 +92,7 @@ func (c *Core) RestoreCLI() error {
 	// Record the choice first. Recorded conflicts are judged again below, and
 	// come back if they still hold.
 	c.keepLogin = true
-	before := c.daemon.CurrentState()
+	before, pending := c.daemon.CurrentState(), c.life.PendingReturn
 	c.life.Intent = "stopped"
 	c.life.Epoch++
 	c.life.TargetGrant = nil
@@ -103,7 +103,7 @@ func (c *Core) RestoreCLI() error {
 	if err := c.InitializeCLI(); err != nil {
 		return err
 	}
-	if st := c.daemon.CurrentState(); before.Mode == "lease" && before.GrantID != "" && st.GrantID == "" {
+	if st := c.daemon.CurrentState(); before.Mode == "lease" && before.GrantID != "" && st.GrantID == "" && !(pending != nil && pending.GrantID == before.GrantID && pending.ReceiptStatus == "returned") {
 		c.leaseGone = true
 		for p := st.PendingWipeAck; p != nil; p = p.Previous {
 			if p.GrantID == before.GrantID {

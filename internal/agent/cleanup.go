@@ -53,6 +53,16 @@ func classifyLogin(m *ManagedMarker, live []byte, st LocalState) loginKind {
 	return loginUnclear
 }
 
+// classify also knows the parked copy. Codex rotates a lease by itself, so a
+// login that was just parked as the lease must not stay in use as well.
+func (d *Daemon) classify(m *ManagedMarker, live []byte) loginKind {
+	var doc CodexAuthFile
+	if d.hasPark() && m.Mode == "lease" && json.Unmarshal(live, &doc) == nil && doc.Tokens.RefreshToken == d.offlinePark.Tokens.RefreshToken {
+		return loginManaged
+	}
+	return classifyLogin(m, live, d.state)
+}
+
 // leftoverLogin recognizes a managed login by its token alone.
 func leftoverLogin(raw []byte, st LocalState) bool {
 	var doc CodexAuthFile
@@ -131,7 +141,7 @@ func (d *Daemon) cleanHomes(grant string, offline bool, receipt *PendingWipeAck)
 			// Decide before the plan is saved. A stored plan that can never
 			// complete would block every later command.
 			if live != nil && optionalSHA(live) != optionalSHA(saved) {
-				switch kind := classifyLogin(m, live, *st); {
+				switch kind := d.classify(m, live); {
 				case kind == loginPersonal || kind == loginUnclear && d.keepLogin:
 					plan.Homes[home] = optionalSHA(live)
 					if kind == loginUnclear {
@@ -196,7 +206,7 @@ func (d *Daemon) cleanHomes(grant string, offline bool, receipt *PendingWipeAck)
 			return false, e
 		}
 		if live != nil && optionalSHA(live) != expected && optionalSHA(live) != optionalSHA(saved) {
-			kind := classifyLogin(m, live, *st)
+			kind := d.classify(m, live)
 			if kind == loginUnclear && !d.keepLogin {
 				return false, errors.New(changedLogin)
 			}
@@ -214,9 +224,9 @@ func (d *Daemon) cleanHomes(grant string, offline bool, receipt *PendingWipeAck)
 				}
 			}
 		}
-		// The person signed out or put the original back after the plan was
-		// saved. Either way the original is what belongs here now.
-		if original := optionalSHA(saved); expected != original && (live == nil || optionalSHA(live) == original) &&
+		// The person signed out, put the original back, or went back to the
+		// lease after the plan was saved. The original belongs here now.
+		if original := optionalSHA(saved); expected != original && (live == nil || optionalSHA(live) == original || optionalSHA(live) != expected && d.classify(m, live) == loginManaged) &&
 			(m.Version == 0 || m.OriginalAuthSHA == original || m.Phase == phaseRestoring) && (saved == nil || !m.ownsAuth(saved)) {
 			plan.Homes[home], expected = original, original
 			if saved != nil {
@@ -397,6 +407,9 @@ func (d *Daemon) checkUnmarked() error {
 func (w *CodexWriter) retireBackups() error {
 	codexWriteMu.Lock()
 	defer codexWriteMu.Unlock()
+	return w.retireBackupsLocked()
+}
+func (w *CodexWriter) retireBackupsLocked() error {
 	for _, home := range w.Homes {
 		stash := w.homeStashDir(home)
 		if _, err := ReadMarker(home); errors.Is(err, os.ErrNotExist) && w.takenOver(stash) {
@@ -475,6 +488,24 @@ func (d *Daemon) resumeCleanup() error {
 	return d.clearState()
 }
 
+func (d *Daemon) hasPark() bool {
+	p := d.offlinePark
+	return p != nil && p.GrantID == d.state.GrantID && p.AccountID == d.state.AccountID && strings.TrimSpace(p.Tokens.RefreshToken) != ""
+}
+
+// liveLeaseNewer reports a lease in the login directory that differs from the
+// parked copy. It is judged by the leased identity, so a personal login never
+// counts.
+func (d *Daemon) liveLeaseNewer() bool {
+	m, err := d.Writer.ReadPrimaryMarker()
+	if err != nil || m.Phase != phaseManaged || m.GrantID != d.state.GrantID {
+		return false
+	}
+	raw, err := readOptionalFile(filepath.Join(d.Writer.PrimaryHome(), "auth.json"))
+	var doc CodexAuthFile
+	return err == nil && m.matchesLease(raw) && json.Unmarshal(raw, &doc) == nil && doc.Tokens.RefreshToken != "" && doc.Tokens.RefreshToken != d.offlinePark.Tokens.RefreshToken
+}
+
 // parkQueued keeps a rotation that never reached the server. The queue is the
 // only copy once the lease has left the login directory.
 func (d *Daemon) parkQueued() (bool, error) {
@@ -482,11 +513,13 @@ func (d *Daemon) parkQueued() (bool, error) {
 	if st.Mode != "lease" || st.GrantID == "" {
 		return false, nil
 	}
-	if d.offlinePark != nil && d.offlinePark.GrantID == st.GrantID && d.offlinePark.AccountID == st.AccountID {
-		return true, nil
-	}
+	parked := d.hasPark()
 	if p == nil || p.GrantID != st.GrantID || p.AccountID != st.AccountID || p.RefreshToken == "" || hashToken(p.RefreshToken) != st.LastRTHash {
-		return false, nil
+		return parked, nil
+	}
+	// A cleanup that failed after parking lets the lease rotate once more.
+	if parked && p.Generation <= d.offlinePark.Generation {
+		return true, nil
 	}
 	park := OfflinePark{GrantID: st.GrantID, AccountID: st.AccountID, Generation: st.Generation, ChatGPTAccountID: p.ChatGPTAccountID, ChatGPTUserID: p.ChatGPTUserID, ATExpiresAt: p.ATExpiresAt, ParkedAt: d.now().UTC().Format(time.RFC3339),
 		Tokens: CodexAuthTokens{IDToken: p.IDToken, AccessToken: p.AccessToken, RefreshToken: p.RefreshToken, AccountID: p.ChatGPTAccountID}}
