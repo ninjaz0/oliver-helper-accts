@@ -65,7 +65,7 @@ type AgentMessage struct {
 	AccountID        string         `json:"accountId,omitempty"`
 	Mode             string         `json:"mode,omitempty"`
 	Generation       int64          `json:"generation,omitempty"`
-	OK               bool           `json:"ok,omitempty"`
+	OK               bool           `json:"ok"`
 	Reason           string         `json:"reason,omitempty"`
 	Error            string         `json:"error,omitempty"`
 	AccessToken      string         `json:"accessToken,omitempty"`

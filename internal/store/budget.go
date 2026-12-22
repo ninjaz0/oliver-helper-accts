@@ -56,6 +56,10 @@ type BudgetInput struct {
 }
 
 type Budget struct {
+	ExhaustionSeq  int64  `json:"exhaustionSeq"`
+	ReviewReason   string `json:"reviewReason,omitempty"`
+	ExtraExpiresAt int64  `json:"extraExpiresAt,omitempty"`
+
 	WaitMessage         string `json:"waitMessage,omitempty"`
 	NextCheckAt         int64  `json:"nextCheckAt,omitempty"`
 	PendingCleanup      int    `json:"pendingCleanup,omitempty"`
@@ -76,7 +80,7 @@ type Budget struct {
 	Source             string              `json:"source,omitempty"`
 	SourceAt           int64               `json:"sourceAt,omitempty"`
 	CalibrationVersion string              `json:"calibrationVersion,omitempty"`
-	StartMs            int64               `json:"-"`
+	StartMs            int64               `json:"startMs"`
 	Calibration        *budget.Calibration `json:"-"`
 	Generation         string              `json:"-"`
 	Revision           int64               `json:"-"`
@@ -139,6 +143,12 @@ func (b *Budget) summarize(now int64) {
 		}
 	}
 	b.Remaining = max(0, b.Limit-b.Used)
+	b.ExtraExpiresAt = 0
+	if b.Extra > 0 {
+		b.ExtraExpiresAt = b.ResetAt
+	}
+	b.ReviewReason = ""
+	b.NextCheckAt = 0
 	b.Warning = 0
 	b.Status = "ok"
 	switch {
@@ -146,19 +156,29 @@ func (b *Budget) summarize(now int64) {
 		b.Status = "off"
 	case b.Frozen:
 		b.Status = "frozen"
-	case b.Unknown || b.Mode == "plan" && b.Calibration == nil:
+		b.ReviewReason = "ledger_mismatch"
+	case b.Mode == "plan" && b.Calibration == nil:
+		b.Status, b.ReviewReason = "pending", "missing_baseline"
+	case b.Unknown:
+		b.ReviewReason = "incomplete_usage"
 		b.Status = "pending"
 	case b.ResetAt > 0 && b.ResetAt <= now:
-		b.Status = "stale"
+		b.Status, b.ReviewReason = "stale", "period_ended"
 	case b.Used >= b.Limit:
 		b.Status = "exhausted"
 		b.Warning = 100
-	case b.CheckedAt == 0 || now-b.CheckedAt >= budgetFresh:
-		b.Status = "stale"
+	case b.CheckedAt == 0:
+		b.Status, b.ReviewReason = "stale", "not_checked"
+	case b.CheckedAt > now || now-b.CheckedAt >= budgetFresh:
+		b.Status, b.ReviewReason = "stale", "stale_usage"
 	case b.Used*100 >= b.Limit*95:
 		b.Warning = 95
 	case b.Used*100 >= b.Limit*80:
 		b.Warning = 80
+	}
+	// Estimate only. The reconciliation worker runs every 15 seconds.
+	if b.Status == "pending" || b.Status == "stale" {
+		b.NextCheckAt = now + 15
 	}
 }
 
@@ -227,7 +247,7 @@ func budgetJSON(v any) string {
 	return string(raw)
 }
 
-const budgetSelect = `SELECT b.id,b.tenant_id,b.scope,b.target_id,b.state,b.version,b.policy,b.next_policy,b.start_ms,b.end_at,b.extra,b.calibration,b.cap,b.spent,b.checked_at,b.generation,b.revision,b.uncertain,b.frozen,b.enforced,
+const budgetSelect = `SELECT b.id,b.tenant_id,b.scope,b.target_id,b.state,b.version,b.policy,b.next_policy,b.start_ms,b.end_at,b.extra,b.calibration,b.cap,b.spent,b.checked_at,b.generation,b.revision,b.uncertain,b.frozen,b.enforced,b.exhaustion_seq,
     CASE b.scope WHEN 'pool' THEN coalesce(p.name,'已删除的号池') ELSE coalesce(a.label,'已删除的账号') END,
     b.scope='pool' AND t.access_mode='pool_managed' AND b.state='enforce'
     FROM budget_rules b JOIN tenants t ON b.tenant_id=t.id
@@ -244,7 +264,7 @@ func readBudgets(q BudgetQuery, now int64, filter string, args ...any) ([]Budget
 	for rows.Next() {
 		var b Budget
 		var policy, next, cal string
-		if err := rows.Scan(&b.ID, &b.TenantID, &b.Scope, &b.TargetID, &b.State, &b.Version, &policy, &next, &b.StartMs, &b.ResetAt, &b.Extra, &cal, &b.Limit, &b.Used, &b.CheckedAt, &b.Generation, &b.Revision, &b.Unknown, &b.Frozen, &b.Enforced, &b.Name, &b.Managed); err != nil {
+		if err := rows.Scan(&b.ID, &b.TenantID, &b.Scope, &b.TargetID, &b.State, &b.Version, &policy, &next, &b.StartMs, &b.ResetAt, &b.Extra, &cal, &b.Limit, &b.Used, &b.CheckedAt, &b.Generation, &b.Revision, &b.Unknown, &b.Frozen, &b.Enforced, &b.ExhaustionSeq, &b.Name, &b.Managed); err != nil {
 			return nil, err
 		}
 		if err = json.Unmarshal([]byte(policy), &b.BudgetPolicy); err != nil {

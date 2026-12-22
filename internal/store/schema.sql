@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS tenants (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_username ON tenants(username) WHERE username <> '';
 
 CREATE TABLE IF NOT EXISTS pools (
+    version INTEGER NOT NULL DEFAULT 1,
     id TEXT PRIMARY KEY,
     name TEXT UNIQUE NOT NULL,
     description TEXT NOT NULL DEFAULT '',
@@ -107,6 +108,8 @@ CREATE TABLE IF NOT EXISTS devices (
     hostname TEXT NOT NULL DEFAULT '',
     app_info_json TEXT NOT NULL DEFAULT '{}',
     cert_fingerprint TEXT UNIQUE,
+    cert_issued_at INTEGER NOT NULL DEFAULT 0,
+    cert_expires_at INTEGER NOT NULL DEFAULT 0,
     token_hash TEXT UNIQUE,
     grant_seq INTEGER NOT NULL DEFAULT 0,
     protocol_version INTEGER NOT NULL DEFAULT 1,
@@ -225,6 +228,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_swap_requests_tenant_pending ON swap_reque
 
 -- 客户端上报（用户主动反馈 / 崩溃 / 错误提示处一键上报）
 CREATE TABLE IF NOT EXISTS client_reports (
+    version INTEGER NOT NULL DEFAULT 1,
     id TEXT PRIMARY KEY,                 -- 对用户展示的短编号，如 R-7K3F9Q（大写，无易混字符）
     request_hash TEXT NOT NULL UNIQUE,
     tenant_id TEXT NOT NULL DEFAULT '',  -- 未认证上报为空
@@ -322,3 +326,12 @@ WHEN EXISTS (SELECT 1 FROM exclusive_accounts x WHERE x.email=trim(NEW.email)
     OR (x.chatgpt_account_id<>'' AND x.chatgpt_account_id=NEW.chatgpt_account_id AND (NEW.chatgpt_user_id='' OR x.chatgpt_user_id=NEW.chatgpt_user_id))
     OR (x.rt_fingerprint<>'' AND x.rt_fingerprint=NEW.rt_fingerprint))
 BEGIN SELECT RAISE(ABORT, 'exclusive_identity_conflict'); END;
+
+-- Account metadata edits also change pool membership.
+CREATE TRIGGER IF NOT EXISTS pool_edit_version AFTER UPDATE OF name,description,show_active_users ON pools
+WHEN NEW.name<>OLD.name OR NEW.description<>OLD.description OR NEW.show_active_users<>OLD.show_active_users
+BEGIN UPDATE pools SET version=version+1 WHERE id=NEW.id; END;
+CREATE TRIGGER IF NOT EXISTS pool_member_added AFTER INSERT ON pool_accounts
+BEGIN UPDATE pools SET version=version+1 WHERE id=NEW.pool_id; END;
+CREATE TRIGGER IF NOT EXISTS pool_member_removed AFTER DELETE ON pool_accounts
+BEGIN UPDATE pools SET version=version+1 WHERE id=OLD.pool_id; END;

@@ -425,6 +425,21 @@ func (s *Store) ResolveSwapRequest(id, status, newAccountID, note, reviewer stri
 
 // listSwapRequestsTx returns the newest 100 requests, pending first.
 func (s *Store) listSwapRequestsTx(tx *sql.Tx, tenantID string) ([]SwapRequestView, int, error) {
+	return s.swapPageTx(tx, HistoryFilter{TenantID: tenantID, Limit: 100}, true)
+}
+
+func (s *Store) swapPageTx(tx *sql.Tx, f HistoryFilter, pendingOnlyCount bool) ([]SwapRequestView, int, error) {
+	tenantID := f.TenantID
+	const filter = ` WHERE (?1='' OR r.tenant_id=?1) AND (?2='' OR r.status=?2)
+ AND (?3='' OR instr(lower(r.id||' '||r.reason||' '||r.resolution_note||' '||r.device_id),lower(?3))>0)`
+	var total int
+	if pendingOnlyCount {
+		if err := tx.QueryRow("SELECT count(*) FROM swap_requests WHERE status='pending' AND (?1='' OR tenant_id=?1)", tenantID).Scan(&total); err != nil {
+			return nil, 0, err
+		}
+	} else if err := tx.QueryRow("SELECT count(*) FROM swap_requests r"+filter, tenantID, f.Status, f.Query).Scan(&total); err != nil {
+		return nil, 0, err
+	}
 	rows, err := tx.Query(`SELECT r.id, r.tenant_id, COALESCE(t.name,''), r.device_id, COALESCE(d.name,''),
 		r.old_account_id, COALESCE(ao.label,''), COALESCE(ao.email,''), r.new_account_id, COALESCE(an.label,''), COALESCE(an.email,''), r.reason, r.trigger_source, r.probe_level,
 		r.probe_health_status, r.probe_health_code, r.probe_detail, r.status, r.resolution_note, r.reviewed_by, r.created_at, r.resolved_at
@@ -433,14 +448,12 @@ func (s *Store) listSwapRequestsTx(tx *sql.Tx, tenantID string) ([]SwapRequestVi
 		LEFT JOIN devices d ON d.id=r.device_id
 		LEFT JOIN accounts ao ON ao.id=r.old_account_id
 		LEFT JOIN accounts an ON an.id=r.new_account_id
-		WHERE (?='' OR r.tenant_id=?)
-		ORDER BY CASE r.status WHEN 'pending' THEN 0 ELSE 1 END, r.created_at DESC, r.rowid DESC LIMIT 100`, tenantID, tenantID)
+		 `+filter+` ORDER BY CASE r.status WHEN 'pending' THEN 0 ELSE 1 END, r.created_at DESC, r.rowid DESC LIMIT ?4 OFFSET ?5`, tenantID, f.Status, f.Query, pageSize(f.Limit), max(f.Offset, 0))
 	if err != nil {
 		return nil, 0, err
 	}
 	defer rows.Close()
 	out := []SwapRequestView{}
-	pending := 0
 	for rows.Next() {
 		var v SwapRequestView
 		var created, resolved int64
@@ -451,9 +464,6 @@ func (s *Store) listSwapRequestsTx(tx *sql.Tx, tenantID string) ([]SwapRequestVi
 			return nil, 0, err
 		}
 		v.CreatedAt, v.ResolvedAt = FormatTime(created), FormatTime(resolved)
-		if v.Status == SwapPending {
-			pending++
-		}
 		if tenantID != "" {
 			// Tenants see the outcome only, never internal probe diagnostics.
 			v.ProbeHealthStatus, _ = tenantHealthText(v.ProbeHealthStatus)
@@ -470,5 +480,5 @@ func (s *Store) listSwapRequestsTx(tx *sql.Tx, tenantID string) ([]SwapRequestVi
 		}
 		out = append(out, v)
 	}
-	return out, pending, rows.Err()
+	return out, total, rows.Err()
 }

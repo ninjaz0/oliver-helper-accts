@@ -72,7 +72,7 @@ func (s *Store) ChangeBudget(in BudgetInput, actor string) (result BudgetChange,
 		b = existing[0]
 	}
 	if b.Version != in.Version {
-		return result, fmt.Errorf("%w: 额度已被修改，请刷新后重试", ErrConflict)
+		return result, conflict("budget_version", "额度已被修改，请刷新后重试")
 	}
 	if b.Extra != in.Extra && in.Reason == "" {
 		return result, fmt.Errorf("%w: 请填写临时补额原因", ErrInvalid)
@@ -141,6 +141,11 @@ func (s *Store) ChangeBudget(in BudgetInput, actor string) (result BudgetChange,
 		if b.ResetAt == 0 {
 			return result, fmt.Errorf("%w: 一次性总包没有下个周期，可调整上限或补额", ErrConflict)
 		}
+		if in.Mode == "plan" && in.State == "enforce" && (b.Next == nil || *b.Next != in.BudgetPolicy || b.State != "enforce") {
+			if selected, _ := budget.Select(in.Plan, cal, radar, now.Unix()); selected == nil {
+				return result, conflict("missing_baseline", "预约执行的套餐没有可用基准，请先刷新基准")
+			}
+		}
 		next := in.BudgetPolicy
 		b.Next = &next
 		in.BudgetPolicy = b.BudgetPolicy
@@ -176,9 +181,12 @@ func (s *Store) ChangeBudget(in BudgetInput, actor string) (result BudgetChange,
 		return result, err
 	}
 	if in.ExpectedCalibration != "" && in.ExpectedCalibration != b.CalibrationVersion {
-		return result, fmt.Errorf("%w: 周额度基准已更新，请重新预览", ErrConflict)
+		return result, conflict("budget_calibration", "周额度基准已更新，请重新预览")
 	}
 	if err = writeBudget(tx, b); err != nil {
+		return result, err
+	}
+	if err = tx.QueryRow("SELECT exhaustion_seq FROM budget_rules WHERE id=?", b.ID).Scan(&b.ExhaustionSeq); err != nil {
 		return result, err
 	}
 	if err = validateBudgetPools(tx, now.Unix()); err != nil {

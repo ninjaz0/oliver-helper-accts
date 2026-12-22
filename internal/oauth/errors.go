@@ -31,6 +31,16 @@ func SanitizeText(s string) string {
 	return string(runes)
 }
 
+// RequestError never retains the original transport error, which may
+// contain a proxy password, private host, or unlabelled credential.
+type RequestError struct {
+	Code string
+	safe error
+}
+
+func (e *RequestError) Error() string { return e.safe.Error() }
+func (e *RequestError) Unwrap() error { return e.safe }
+
 // A transport error or an upstream message can echo an unlabelled credential.
 // Only return known causes and status codes across the client boundary.
 func requestError(operation string, err error) error {
@@ -38,15 +48,15 @@ func requestError(operation string, err error) error {
 	var netErr net.Error
 	switch {
 	case errors.Is(err, context.Canceled):
-		return fmt.Errorf("%s: %w", operation, context.Canceled)
+		return &RequestError{Code: "canceled", safe: fmt.Errorf("%s: %w", operation, context.Canceled)}
 	case errors.Is(err, context.DeadlineExceeded):
-		return fmt.Errorf("%s: %w", operation, context.DeadlineExceeded)
+		return &RequestError{Code: "timeout", safe: fmt.Errorf("%s: %w", operation, context.DeadlineExceeded)}
 	case errors.As(err, &dnsErr):
-		return fmt.Errorf("%s: DNS 解析失败", operation)
+		return &RequestError{Code: "dns", safe: fmt.Errorf("%s: DNS 解析失败", operation)}
 	case errors.As(err, &netErr) && netErr.Timeout():
-		return fmt.Errorf("%s: 连接超时", operation)
+		return &RequestError{Code: "timeout", safe: fmt.Errorf("%s: 连接超时", operation)}
 	default:
-		return errors.New(operation)
+		return &RequestError{Code: "transport", safe: errors.New(operation)}
 	}
 }
 

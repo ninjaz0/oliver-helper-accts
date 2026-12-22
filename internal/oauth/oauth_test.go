@@ -579,3 +579,20 @@ func TestParseUsageWindowPresence(t *testing.T) {
 		})
 	}
 }
+
+func TestMalformedPayloadDoesNotEchoInput(t *testing.T) {
+	for _, raw := range []string{`[private]`, `{"accounts":"private","access_token":"private"}`, `{"accounts":null,"access_token":"private"}`, `{"tokens":{"access_token":100000000000000000000000000000000000000}}`} {
+		if _, err := ParseImportedPayloads(raw, time.Now()); err == nil || strings.Contains(err.Error(), "private") || strings.Contains(err.Error(), "10000") {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestTransportClassificationDoesNotWrapRawError(t *testing.T) {
+	raw := errors.New("private upstream diagnostic")
+	err := requestError("请求失败", raw)
+	var typed *RequestError
+	if !errors.As(err, &typed) || typed.Code != "transport" || errors.Is(err, raw) || strings.Contains(err.Error(), "private") {
+		t.Fatal(err)
+	}
+}

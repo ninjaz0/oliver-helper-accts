@@ -77,6 +77,7 @@ type TenantPoolSnapshot struct {
 }
 
 type PoolSnapshot struct {
+	Version     int64    `json:"version,omitempty"`
 	ID          string   `json:"id"`
 	Name        string   `json:"name"`
 	Description string   `json:"description"`
@@ -126,6 +127,12 @@ type AccountSnapshot struct {
 }
 
 type DeviceSnapshot struct {
+	CertIssuedAt    string `json:"certIssuedAt,omitempty"`
+	CertExpiresAt   string `json:"certExpiresAt,omitempty"`
+	ActiveGrants    int    `json:"activeGrants"`
+	StandbyGrants   int    `json:"standbyGrants"`
+	ReturningGrants int    `json:"returningGrants"`
+
 	ID              string  `json:"id"`
 	TenantID        string  `json:"tenantId"`
 	TenantName      string  `json:"tenantName"`
@@ -310,9 +317,9 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	// Pools
 	var pRows *sql.Rows
 	if tenantID == "" {
-		pRows, err = tx.Query(`SELECT id, name, description, created_at FROM pools ORDER BY created_at DESC`)
+		pRows, err = tx.Query(`SELECT id, name, description, created_at, version FROM pools ORDER BY created_at DESC`)
 	} else {
-		pRows, err = tx.Query(`SELECT p.id, p.name, p.description, p.created_at FROM pools p JOIN tenant_pools tp ON tp.pool_id = p.id
+		pRows, err = tx.Query(`SELECT p.id, p.name, p.description, p.created_at, 0 FROM pools p JOIN tenant_pools tp ON tp.pool_id = p.id
 			WHERE tp.tenant_id = ? AND (tp.expires_at = 0 OR tp.expires_at > ?) ORDER BY p.created_at DESC`, tenantID, now)
 	}
 	if err != nil {
@@ -321,7 +328,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	for pRows.Next() {
 		var ps PoolSnapshot
 		var created int64
-		if err := pRows.Scan(&ps.ID, &ps.Name, &ps.Description, &created); err != nil {
+		if err := pRows.Scan(&ps.ID, &ps.Name, &ps.Description, &created, &ps.Version); err != nil {
 			pRows.Close()
 			return snap, err
 		}
@@ -431,7 +438,10 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	// Devices
 	dRows, err := tx.Query(
 		`SELECT d.id, d.tenant_id, t.name, d.name, d.os, d.arch, d.hostname, d.cert_fingerprint, d.status,
-		        max(d.last_seen_at, d.last_client_seen_at), d.app_info_json, d.created_at, d.last_client_seen_at, d.client_local_state, d.dispatch_enabled, d.exclusive_current_id
+		        max(d.last_seen_at, d.last_client_seen_at), d.app_info_json, d.created_at, d.last_client_seen_at, d.client_local_state, d.dispatch_enabled, d.exclusive_current_id,d.cert_issued_at,d.cert_expires_at,
+ (SELECT count(*) FROM grants g WHERE g.device_id=d.id AND g.status='active'),
+ (SELECT count(*) FROM grants g WHERE g.device_id=d.id AND g.status='standby'),
+ (SELECT count(*) FROM grants g WHERE g.device_id=d.id AND g.status='returning')
 		 FROM devices d JOIN tenants t ON t.id = d.tenant_id
 		 WHERE (? = '' OR d.tenant_id = ?)
 		 ORDER BY d.created_at DESC`, tenantID, tenantID,
@@ -443,14 +453,15 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	for dRows.Next() {
 		var ds DeviceSnapshot
 		var fp sql.NullString
-		var lastSeen, created, clientSeen int64
+		var lastSeen, created, clientSeen, issued, expires int64
 		var enabled bool
 		var appRaw string
-		if err := dRows.Scan(&ds.ID, &ds.TenantID, &ds.TenantName, &ds.Name, &ds.OS, &ds.Arch, &ds.Hostname, &fp, &ds.Status, &lastSeen, &appRaw, &created, &clientSeen, &ds.LocalState, &enabled, &ds.ExclusiveCurrentID); err != nil {
+		if err := dRows.Scan(&ds.ID, &ds.TenantID, &ds.TenantName, &ds.Name, &ds.OS, &ds.Arch, &ds.Hostname, &fp, &ds.Status, &lastSeen, &appRaw, &created, &clientSeen, &ds.LocalState, &enabled, &ds.ExclusiveCurrentID, &issued, &expires, &ds.ActiveGrants, &ds.StandbyGrants, &ds.ReturningGrants); err != nil {
 			dRows.Close()
 			return snap, err
 		}
 		ds.CertFingerprint = fp.String
+		ds.CertIssuedAt, ds.CertExpiresAt = FormatTime(issued), FormatTime(expires)
 		ds.LastSeenAt = FormatTime(lastSeen)
 		ds.CreatedAt = FormatTime(created)
 		ds.Hosting = ds.Status == "active" && onlineFn != nil && onlineFn(ds.ID)
@@ -578,26 +589,8 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	// Audit logs are an administrator-only record. Tenant snapshots (portal,
 	// desktop helper) always carry an empty list so no activity history leaks.
 	if role == "platform" {
-		lRows, err := tx.Query(
-			`SELECT id, tenant_id, actor, action, target_type, target_id, detail, at
-			 FROM audit_logs WHERE (? = '' OR tenant_id = ?)
-			 ORDER BY at DESC, rowid DESC LIMIT 200`, tenantID, tenantID,
-		)
+		snap.AuditLogs, _, err = s.auditLogsTx(tx, HistoryFilter{TenantID: tenantID, Limit: 200}, false)
 		if err != nil {
-			return snap, err
-		}
-		for lRows.Next() {
-			var lv AuditLogView
-			var at int64
-			if err := lRows.Scan(&lv.ID, &lv.TenantID, &lv.Actor, &lv.Action, &lv.TargetType, &lv.TargetID, &lv.Detail, &at); err != nil {
-				lRows.Close()
-				return snap, err
-			}
-			lv.Detail = s.sanitizeText(lv.Detail)
-			lv.At = FormatTime(at)
-			snap.AuditLogs = append(snap.AuditLogs, lv)
-		}
-		if err := lRows.Err(); err != nil {
 			return snap, err
 		}
 	}
