@@ -203,6 +203,7 @@ type DeviceAuthChallenge struct {
 }
 
 type DevicePollResult struct {
+	RetryAfter        time.Duration
 	Pending           bool
 	AuthorizationCode string
 	CodeVerifier      string
@@ -291,6 +292,19 @@ func (c *Client) PollDeviceAuthOnce(ctx context.Context, deviceAuthID, userCode,
 	}
 	defer res.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if res.StatusCode == http.StatusTooManyRequests || res.StatusCode == http.StatusServiceUnavailable {
+		// A device session never outlives 15 minutes. Avoid overflowing a
+		// duration when the upstream asks us to wait longer than that.
+		raw := strings.TrimSpace(res.Header.Get("Retry-After"))
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+			return &DevicePollResult{Pending: true, RetryAfter: time.Duration(min(n, 900)) * time.Second}, nil
+		}
+		if until, err := http.ParseTime(raw); err == nil {
+			if delay := until.Sub(c.now()); delay > 0 {
+				return &DevicePollResult{Pending: true, RetryAfter: delay}, nil
+			}
+		}
+	}
 	if res.StatusCode == http.StatusForbidden || res.StatusCode == http.StatusNotFound {
 		return &DevicePollResult{Pending: true}, nil
 	}

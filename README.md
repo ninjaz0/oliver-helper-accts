@@ -28,7 +28,7 @@ Go 全栈的 ChatGPT / Codex 登录态分发系统（服务端 Control Plane + �
   - **模式 A（共享下发 AT）**：`refresh_owner = server`。服务端在 AT 到期前集中续签并实时推送给所有在线设备；客户端 `~/.codex/auth.json` 中仅写入占位 RT（`accts_managed_at_only_do_not_refresh`），绝不下发真实 RT。
   - **模式 B（独占租约）**：`refresh_owner = device:<id>`。发放前服务端先强制刷新并确认拿到新一代 RT（优先落盘保护，避免移交失败丢 RT），再转交单台设备的唯一权威 `CODEX_HOME`，同时停止服务端刷新；Agent 顶层常驻 watcher 跨断线监听本地 `auth.json` 变化，校对上游账号身份后附带单调递增 `generation` 回传服务端备份，并支持重连防回滚与两阶段可靠归还。
 - **A / B 模式互斥**：单个账号同一时刻只能处于 `idle`、`shared`（A）、`leased`（B）、`needs_relogin`、`lease_lost` 之一；单台设备同一时刻最多持有 1 个活跃/归还中授权（数据库层部分唯一索引约束）。
-- **三种登录接入**：设备码登录（推荐，服务端免浏览器）、1455 PKCE 回调 URL 粘贴（强校验完整回调地址与 `state`）、导入 `auth.json` / sub2api JSON（支持导入时强制轮换 RT 与去重校验）。
+- **[添加与重新授权账号](docs/account-authorization/README.md)** 支持授权链接（默认，手动打开并回填完整 1455 地址）或设备码。独享账号沿用原资料与有效期，号池另可导入 `auth.json` / sub2api JSON，支持强制刷新和去重。管理员登出会使尚未保存的授权失效。
 - **安全与个人凭据保护**：
   - AES-256-GCM 凭据保险库（AAD 绑定 `account_id`，启动强制主密钥一致性自检，已有数据库时严禁静默生成新密钥）。
   - TLS 1.3 控制面与 mTLS 设备证书网关（永久吊销证书指纹表 `revoked_certs`、支持到期前 `renew` 证书轮换、自定义 WS 关闭码 `4001/4002/4003/4004`）。

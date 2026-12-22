@@ -69,12 +69,21 @@ func (in *ExclusiveInput) validate(now int64) error {
 }
 
 func (s *Store) CreateExclusive(in ExclusiveInput, actor string) (string, error) {
+	return s.CreateExclusiveDraft(in, actor, nil)
+}
+
+func (s *Store) CreateExclusiveDraft(in ExclusiveInput, actor string, guard *LoginGuard) (string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return "", err
 	}
 	defer tx.Rollback()
 	now := s.Now().Unix()
+	if guard != nil {
+		if err := guard.check(tx, "", now); err != nil {
+			return "", err
+		}
+	}
 	if err = in.validate(now); err != nil {
 		return "", err
 	}
@@ -308,7 +317,7 @@ func (s *Store) ExclusiveTokens(a ExclusiveCard) (vault.TokenBundle, error) {
 }
 
 // SaveExclusiveLogin commits the rotated credential before any usage request.
-// Only the provider's server-side device exchange or refresh can call this.
+// Only the provider's server-side code exchange or refresh can call this.
 func (s *Store) SaveExclusiveLogin(id string, generation int64, in AccountUpsertInput) error {
 	s.exclusiveMu.Lock()
 	defer s.exclusiveMu.Unlock()
@@ -324,6 +333,17 @@ func (s *Store) SaveExclusiveLogin(id string, generation int64, in AccountUpsert
 	}
 	if err != nil {
 		return err
+	}
+	if in.Login != nil {
+		if err := in.Login.check(tx, "", now); err != nil {
+			return err
+		}
+		if a.Status != "pending" && a.Status != "needs_relogin" {
+			return fmt.Errorf("%w: 账号已授权或已到期，请刷新列表", ErrConflict)
+		}
+		if a.AccountID == "" && ExclusivePlan(in.PlanType) == "" {
+			return fmt.Errorf("%w: 首次授权须确认 Plus 或 Pro 套餐，请核对工作区后重试", ErrInvalid)
+		}
 	}
 	if a.Generation != generation || a.Status == "expired" {
 		return fmt.Errorf("%w: 账号已到期或授权已变更", ErrConflict)

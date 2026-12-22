@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>添加账号 · 两种授权方式演示</title>
+<style>
+:root{color-scheme:light dark;--ink:var(--foreground,light-dark(#11141a,#edf1f9));--sub:var(--muted-foreground,light-dark(#4b5565,#b8c1d0));--line:var(--border,light-dark(#d8dee8,#454c58));--fill:var(--secondary,light-dark(#eceff4,#252c35));--brand:var(--primary,light-dark(#2563eb,#a7c6ff));--on-brand:var(--primary-foreground,light-dark(white,#092358));--curve:var(--radius,10px)}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);font:14px/1.55 var(--font-sans,-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif);font-variant-numeric:tabular-nums}
+main{max-width:690px;margin:auto}
+p,h2,h3,fieldset{margin:0}
+h2,h3,legend{text-wrap:balance;font-weight:600}h2{font-size:18px}h3{font-size:16px}
+p,small{color:var(--sub);text-wrap:pretty;overflow-wrap:anywhere}small,label,legend{font-size:13px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.spread{justify-content:space-between}
+.bar{padding-block:4px 12px;border-bottom:1px solid var(--line)}
+.cap{font-size:12px;color:var(--sub)}.stack{display:grid;gap:12px;min-width:0}.section{padding-block:16px}
+button,select{font:inherit;color:inherit;border:1px solid var(--line);background:transparent;border-radius:var(--curve);padding:8px 12px;max-width:100%;min-height:38px;cursor:pointer}
+select{font-size:13px;min-height:34px;padding:5px 8px}option{color:CanvasText;background-color:Canvas}
+button:hover{background:var(--fill)}
+button.primary{color:var(--on-brand);background:var(--brand);border-color:transparent;font-weight:600}
+button.primary:hover{opacity:.9}
+button.quiet{border-color:transparent;color:var(--sub);font-size:13px;padding:4px 8px;min-height:32px}
+:focus-visible{outline:2px solid var(--ring,var(--brand));outline-offset:3px}
+fieldset{min-width:0;padding:0;border:0}legend{padding:0;margin-bottom:8px}
+.choices{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(165px,100%),1fr));gap:8px}
+.choice{display:flex;align-items:flex-start;gap:8px;padding:12px;border:1px solid var(--line);border-radius:var(--curve);cursor:pointer;min-width:0}
+.choice:has(:checked){border-color:var(--brand);box-shadow:inset 0 0 0 1px var(--brand)}
+input{accent-color:var(--brand);margin:4px 0 0}.choice b,.choice small{display:block}.choice b{font-size:14px;font-weight:600}
+.info{padding:16px;border-radius:var(--curve);background:var(--fill);min-width:0;overflow-wrap:anywhere}
+.note{padding-left:12px;border-left:3px solid var(--warning,var(--brand));color:var(--ink)}
+code,.digits{font-family:var(--font-mono,ui-monospace,monospace);overflow-wrap:anywhere}.digits{font-size:20px;font-weight:600;white-space:nowrap}
+.foot{border-top:1px solid var(--line);padding-block:12px}strong{font-weight:600}.tag{font-size:12px;color:var(--sub)}
+@media(max-width:430px){.choices{grid-template-columns:1fr}.choice{padding:10px 12px}.bar{gap:6px}.row button{flex-grow:1}.bar .quiet{flex-grow:0}.info{padding:12px}.digits{font-size:17px}}
+</style>
+</head>
+<body>
+<main>
+  <div class="bar row spread">
+    <label>模拟入口　<select id="entry">
+      <option value="new">独享 · 新增账号</option>
+      <option value="resume">独享 · 继续授权</option>
+      <option value="renew">独享 · 重新授权</option>
+      <option value="pool">号池 · 新增账号</option>
+      <option value="login">号池 · 重登</option>
+    </select></label>
+    <button type="button" class="quiet" id="reset">重新演示</button>
+  </div>
+  <section class="stack section" aria-labelledby="heading">
+    <div class="row spread"><h2 id="heading">添加独享账号</h2><span class="tag" id="tag"></span></div>
+    <div id="identity"></div>
+    <div id="methods"></div>
+    <div id="stage" class="stack" aria-live="polite"></div>
+  </section>
+  <div class="foot stack">
+    <div class="row spread"><label for="example">模拟情况</label><select id="example"></select></div>
+    <small>离线交互稿 · 仅使用示例账号。不会打开登录页、写入剪贴板或保存资料。</small>
+  </div>
+</main>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+const entry = byId('entry'), example = byId('example'), stage = byId('stage');
+const titles = {new:'添加独享账号',resume:'继续授权',renew:'重新授权',pool:'添加号池账号',login:'号池账号重登'};
+const methods = {device:['设备码','输入设备码，自动接收结果'],link:['授权链接','打开或复制链接，回填完整地址'],json:['导入 JSON','沿用号池导入流程']};
+const outcomes = {success:'正常完成',unavailable:'无法获取设备码',mismatch:'误贴另一页的回调',disconnect:'提交后网络中断',logout:'授权保存前登出',after:'授权保存后登出',busy:'另一个管理员正在授权',wrong:'登录邮箱不匹配',missing:'首次登录缺少套餐',quota:'已保存，查额暂时失败'};
+const button = (id,text,primary=false) => '<button type="button" data-step="'+id+'"'+(primary?' class="primary"':'')+'>'+text+'</button>';
+const row = (...parts) => '<div class="row">'+parts.join('')+'</div>';
+const box = content => '<div class="info stack">'+content+'</div>';
+const note = text => text?'<p class="note" role="status">'+text+'</p>':'';
+let method, phase, saved, notice, pasted, scene;
+function pool(){return ['pool','login'].includes(entry.value)}
+function startOver(){
+  method='link'; phase='choose'; saved=['resume','renew'].includes(entry.value); notice=''; pasted=false; scene='success';
+  const allowed=['success','unavailable','mismatch','disconnect','logout','after'];
+  if(entry.value!=='pool') allowed.push('busy');
+  if(!pool()) allowed.push('wrong','quota');
+  if(['new','resume'].includes(entry.value)) allowed.push('missing');
+  example.innerHTML=allowed.map(k=>'<option value="'+k+'">'+outcomes[k]+'</option>').join('');
+  draw();
+}
+function chooseScene(){
+  scene=example.value;
+  phase='choose'; saved=['resume','renew'].includes(entry.value); notice=''; pasted=false;
+  method=scene==='unavailable'?'device':'link';
+  draw();
+}
+function showOptions(){
+  const choices=pool()?['link','device','json']:['link','device'];
+  byId('methods').innerHTML='<fieldset><legend>授权方式</legend><div class="choices">'+choices.map(k=>
+    '<label class="choice"><input type="radio" name="method" value="'+k+'" '+(k===method?'checked':'')+'><span><b>'+methods[k][0]+'</b><small>'+methods[k][1]+'</small></span></label>'
+  ).join('')+'</div></fieldset>';
+}
+function describe(){
+  const p=pool(), existing=entry.value==='renew';
+  byId('heading').textContent=titles[entry.value];
+  byId('tag').textContent=p?(entry.value==='login'?'需重新登录':'A 共享 · 示例'):(saved?(entry.value==='new'?'已保存 · 30 天有效期已开始':'已保存 · 原截止时间不变'):'未保存 · 有效期 30 天');
+  if(phase==='logout'){
+    byId('heading').textContent='管理员已登出';
+    byId('tag').textContent='';
+    byId('identity').textContent='';
+    return;
+  }
+  if(phase==='done'&&p)byId('tag').textContent='已保存';
+  const label = phase==='done'&&p?'pool@example.test · A 共享':p?(entry.value==='login'?'pool@example.test · 重新登录将使旧授权失效':'示例备注 · 运营组　/　未设置代理'):
+    'lin@example.test'+(existing?' · 保留原用户和原工作区':' · 请在登录页核对邮箱和工作区');
+  byId('identity').innerHTML='<p>'+label+'</p>';
+}
+function draw(){
+  describe();
+  byId('methods').hidden=phase!=='choose';
+  if(phase==='choose') showOptions();
+  drawStage();
+}
+function drawStage(){
+  const isLink = method==='link';
+  const alt=isLink?'设备码':'授权链接';
+  const ttl=pool()&&isLink?'30':'15';
+  const adding=!pool()&&!saved;
+  let view='';
+  if(phase==='choose'){
+    if(method==='json') view=box('<strong>保留原有导入方式</strong><p>可在号池中导入凭据 JSON。此演示不接收文件或任何登录资料。</p>');
+    else {
+      const action=isLink?'生成授权链接':'获取设备码';
+      view=note(notice)+(adding?'<p>示例资料已填好。保存即开始计时，取消授权不会暂停。</p>':'')+
+        (isLink?'<p>生成后手动打开或复制链接。登录完成后，复制地址栏中的完整回调地址，回到这里提交。</p>':'')+
+        row(button('start',(adding?'保存并':'')+action,true));
+    }
+  } else if(phase==='waiting'){
+    const head=row('<strong>'+methods[method][0]+'</strong>','<small>本次最多等待 '+ttl+' 分钟</small>');
+    const body=isLink?
+      '<p>请本人打开链接，核对账号和工作区后确认登录。跳到 <code>localhost:1455</code> 后，即使页面打不开，也请核对地址栏。仅在原管理窗口提交，不要转发。</p>'+
+      row(button('open','打开授权页'),button('copy','复制链接'))+
+      (pasted?'<code>http://localhost:1455/auth/callback?…</code>':'<small>等待粘贴完整回调地址</small>')+
+      row(pasted?button('approve','提交示例回调',true):button('paste','填入示例回调',true)):
+      row('<span class="digits">DEMO-ONLY</span>',button('copy','复制设备码'))+
+      '<p>在设备验证页输入上方设备码。它与验证器动态码不同。</p>'+
+      row(button('verify','打开设备验证页'),button('approve','模拟完成设备验证',true));
+    view=box(head+body+note(notice))+row(button('switch','改用'+alt),button('cancel','取消授权'))+
+      '<small>新方式准备好后，旧方式才失效。'+(pool()?'':'取消只结束这次授权，保留资料和原截止时间。')+'</small>';
+  } else if(phase==='unavailable'){
+    view=note('暂时无法获取设备码。'+(pool()?'':'资料已保存，计时继续。'))+row(button('switch','改用授权链接',true),button('again','重试设备码'));
+  } else if(phase==='busy'){
+    view=box('<strong>另一位管理员正在授权</strong><p>请联系发起人取消，或约 8 分钟后再试。</p>')+row(button('later','模拟对方已取消',true));
+  } else if(phase==='processing'||phase==='disconnect'){
+    view=box(phase==='disconnect'?'<strong>网络中断，结果待核对</strong><p>请先查询原授权，无需再次提交回调或生成新码。</p>':'<strong>正在处理授权</strong><p>本次已受理，暂时不能取消或切换方式。</p>')+row(button('check',phase==='disconnect'?'恢复网络并查询':'查看处理结果',true));
+  } else if(phase==='logout'){
+    view=box('<strong>原会话已失效</strong><p>已清除当前窗口的授权资料。请重新登录管理后台，核对账号状态。</p>')+row(button('signin','模拟重新登录',true));
+  } else if(phase==='quota'){
+    view=box('<strong>授权已保存，额度待核验</strong><p>暂时无法读取额度。无需再次登录，核验通过前不会下发本次授权。</p>')+row(button('quota','仅重新核验额度',true));
+  } else if(phase==='cancelled'){
+    view=box('<strong>本次授权已取消</strong><p>'+(pool()?'没有更新号池账号。':'录入资料已保留，有效期继续计算。')+'</p>')+row(button('later',pool()?'返回选择方式':'继续授权',true));
+  } else if(phase==='done'){
+    const detail=pool()?(entry.value==='login'?'原号池账号已重新登录':'号池账号已添加'):(entry.value==='renew'?'已核验，保留原归属':'额度已核验，可以分配');
+    view=note(notice)+box('<strong>'+detail+'</strong><p>本次使用'+methods[method][0]+'。'+(pool()?'保留号池配置。':'独享账号 · Plus · 5 小时剩余 72%，本周剩余 46%。')+'</p>')+row(button('reset','再试一次',true));
+  }
+  stage.innerHTML=view;
+}
+function launch(next,replace){
+  if(!pool())saved=true;
+  notice=''; pasted=false;
+  if(scene==='busy'){phase='busy'; return}
+  if(scene==='unavailable'&&next==='device'){
+    if(replace) notice='无法获取设备码，原授权链接仍在等待。';
+    else phase='unavailable';
+    return;
+  }
+  method=next; phase='waiting';
+}
+function takeStep(action){
+  switch(action){
+    case 'reset':startOver();return;
+    case 'start':launch(method,false);break;
+    case 'switch':launch(method==='device'?'link':'device',phase==='waiting');break;
+    case 'again':scene='success';example.value=scene;launch(method,false);break;
+    case 'verify':notice='已模拟打开验证页。请核对账号并按提示输入设备码。';break;
+    case 'open':notice='演示已模拟打开登录页。登录后，请将跳转后的地址带回这里。';break;
+    case 'copy':notice='已模拟复制。请勿分享登录材料。';break;
+    case 'paste':pasted=true;notice='已填入示例地址，尚未提交。';break;
+    case 'approve':
+      if(scene==='mismatch'&&method==='link'){
+        notice='地址属于另一次授权。请重新粘贴本页对应的地址，原链接仍有效。';pasted=false;scene='success';example.value=scene;
+      }else{phase=scene==='disconnect'?'disconnect':'processing';pasted=false;notice=''}
+      break;
+    case 'signin':
+      if(scene==='after'){
+        notice='登出前已保存，退出管理后台没有撤销这次授权。';phase='done';
+      }else{
+        notice='本次登录授权未保存。'+(pool()?'原有账号不受影响。':'已录入的资料和原截止时间不变。');
+        phase='choose';method='link';
+      }
+      scene='success';example.value=scene;break;
+    case 'check':
+      if(scene==='logout'||scene==='after'){phase='logout';notice='';pasted=false;break}
+      if(scene==='wrong'||scene==='missing'){
+        notice=scene==='wrong'?'登录邮箱不匹配，未覆盖原卡。请核对登录身份后重试。':'未确认套餐，尚未绑定工作区。请核对订阅后重新授权。';
+        phase='choose';scene='success';example.value=scene;
+      }else phase=scene==='quota'?'quota':'done';
+      break;
+    case 'quota':phase='done';break;
+    case 'cancel':phase='cancelled';pasted=false;notice='';break;
+    case 'later':phase='choose';method='link';scene='success';example.value=scene;notice='';break;
+  }
+  draw();
+}
+byId('methods').addEventListener('change',e=>{method=e.target.value;notice='';drawStage()});
+stage.addEventListener('click',e=>{const b=e.target.closest('[data-step]');if(b)takeStep(b.dataset.step)});
+byId('reset').addEventListener('click',startOver);
+entry.addEventListener('change',startOver);
+example.addEventListener('change',chooseScene);
+startOver();
+</script>
+</body>
+</html>

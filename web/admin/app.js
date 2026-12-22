@@ -4,6 +4,7 @@ import { createDeletionAdmin } from './account-deletion.js';
 import { initialUserKind, tenantFields, tenantModePayload, userModeLabel } from './tenants.js';
 import { createEgressAdmin } from './egress.js';
 import { createExclusiveAdmin } from './exclusive.js';
+import { createAccountLogin } from './account-login.js';
 import {
   esc,
   fmtDateTime,
@@ -21,7 +22,6 @@ import {
   eventKindLabel,
   fmtOwner,
   renderQuotaMini,
-  safeOAuthURL,
   copyText,
   createToaster,
   setBusy,
@@ -56,9 +56,6 @@ const state = {
   auditSearch: '',
   exitViews: null, // who looked at exit addresses, loaded on demand
   exitViewsController: null,
-  deviceFlowController: null,
-  deviceFlowTimer: null,
-  activeDeviceFlowId: null,
   quotaRefreshing: false,
   quotaController: null,
   usage: newUsageState(),
@@ -109,9 +106,10 @@ function setModalLocked(locked) {
 }
 
 function openModal(title, bodyHTML, footHTML = '', { locked = false, onClose, accountId = '' } = {}) {
-  stopDeviceFlowPoll();
+  const previous = modalOnClose;
   modal.dataset.accountId = accountId;
   modalOnClose = onClose;
+  previous?.();
   setModalLocked(locked);
   modal.classList.remove('error-detail');
   modalTitle.textContent = title;
@@ -127,30 +125,11 @@ function closeModal() {
   const onClose = modalOnClose;
   modalOnClose = null;
   delete modal.dataset.accountId;
-  stopDeviceFlowPoll();
   if (modal.open) modal.close();
   modalTitle.textContent = '';
   modalBody.replaceChildren();
   modalFoot.replaceChildren();
   return onClose?.();
-}
-
-function cancelDeviceFlow(flowId) {
-  if (!flowId) return;
-  api.cancelDeviceLogin(flowId).catch((err) => {
-    // 404: the flow already ended (expired or server restarted).
-    if (err.status !== 401 && err.status !== 404 && state.snap) toast('服务端取消设备码登录失败，请检查网络', 'error');
-  });
-}
-
-function stopDeviceFlowPoll(cancel = true) {
-  const flowId = state.activeDeviceFlowId;
-  state.activeDeviceFlowId = null;
-  clearTimeout(state.deviceFlowTimer);
-  state.deviceFlowTimer = null;
-  state.deviceFlowController?.abort();
-  state.deviceFlowController = null;
-  if (cancel && flowId) cancelDeviceFlow(flowId);
 }
 
 $('#modal-close').addEventListener('click', closeModal);
@@ -202,9 +181,48 @@ const refreshState = poller.refresh;
 const deletions = createDeletionAdmin({
   snapshot: () => state.snap, openModal, closeModal, setModalLocked, toast, refreshState,
 });
+const openLogin = createAccountLogin({
+  openModal, closeModal, snapshot: () => state.snap, refreshState, toast,
+  async onSaved({ card, accountId, imported, failed }) {
+    const previous = state.snap;
+    if (!previous) return;
+    if (card) {
+      if (state.accountScope === 'pool' || !['accounts', 'exclusive'].includes(state.tab)) state.tab = 'exclusive';
+    } else {
+      state.tab = 'accounts';
+      state.accountSearch = '';
+      state.accountFilter = 'all';
+      const search = $('#acc-search');
+      if (search) search.value = '';
+    }
+    closeModal();
+    renderAll();
+    await refreshState(false);
+    if (!state.snap || modal.open) return;
+    if (['accounts', 'exclusive'].includes(state.tab)) {
+      const id = accountId || imported?.[0]?.accountId;
+      const row = [...document.querySelectorAll('[data-account-row]')].find((el) => el.dataset.accountRow === id);
+      row?.scrollIntoView({ block: 'nearest' });
+    }
+    if (card) {
+      const latest = state.snap !== previous && state.snap.exclusiveAccounts?.find((a) => a.id === card.id);
+      if (latest?.canAssign) toast('授权已保存，额度已核验，可以分配', 'success');
+      else if (latest?.status === 'assigned') toast('授权已更新，保留原有归属', 'success');
+      else if (latest?.status === 'needs_relogin') toast('已保存，但额度核验要求重新授权，请核对工作区。', 'error');
+      else toast(latest?.quotaError ? '已保存授权，' + latest.quotaError : '授权已保存，请核对列表中的额度状态。');
+    } else {
+      const saved = state.snap.accounts?.find((a) => a.id === accountId);
+      if (imported) {
+        const partial = failed?.length ? `，${failed.length} 条失败（第 ${failed.slice(0, 5).map((v) => v.index).join('、')} 条）` : '';
+        toast(`已导入 ${imported.length} 个账号${partial}`, partial ? 'error' : 'success');
+      } else toast(`已保存 ${saved?.email || saved?.label || '号池账号'}`, 'success');
+      triggerAutoQuotaRefresh(false);
+    }
+  },
+});
 const exclusive = createExclusiveAdmin({
   workspace: $('#workspace'), snapshot: () => state.snap, openModal, closeModal, setModalLocked,
-  toast, refreshState, pollDeviceFlow, cancelDeviceFlow,
+  toast, refreshState, openLogin,
 });
 const egress = createEgressAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, rerender: renderAll, refreshState });
 const budgets = createBudgetAdmin({
@@ -835,7 +853,7 @@ function renderAccountTable(snap) {
               : (a.activeUsers === 0
                 ? '0 人使用'
                 : (a.activeGrants > a.activeUsers ? `${a.activeUsers} 人 · ${a.activeGrants} 台` : `${a.activeUsers} 人使用`));
-            return `<tr>
+            return `<tr data-account-row="${esc(a.id)}">
               <td>
                 <div class="cell-main">${esc(a.email || a.label)} ${a.planType ? `<span class="badge badge--neutral">${esc(fmtPlan(a.planType))}</span>` : ''}</div>
                 ${a.email && a.label && a.label !== a.email ? `<div class="cell-sub cell-note" title="备注">${esc(a.label)}</div>` : ''}
@@ -1933,316 +1951,19 @@ function renderAuditTable(snap) {
 
 // --- Modals ---
 
-function pollDeviceFlow(flowId, box, showErr, onComplete) {
-  state.activeDeviceFlowId = flowId;
-  state.deviceFlowController = new AbortController();
-  const { signal } = state.deviceFlowController;
-  let failures = 0;
-  async function poll() {
-    try {
-      const result = await api.pollDeviceLogin(flowId, { signal });
-      if (signal.aborted) return;
-      failures = 0;
-      if (result.status === 'completed') {
-        stopDeviceFlowPoll(false);
-        if (onComplete) {
-          await onComplete(result);
-          return;
-        }
-        toast(`已接入 ${result.email || result.accountId}`, 'success');
-        closeModal();
-        await refreshState(true);
-        triggerAutoQuotaRefresh(false);
-        return;
-      }
-      if (result.status === 'failed' || result.status === 'cancelled') {
-        stopDeviceFlowPoll(false);
-        box.replaceChildren();
-        showErr(result.error || '设备码登录已终止');
-        return;
-      }
-    } catch (err) {
-      if (signal.aborted) return;
-      // A missing flow will not come back: it expired or the server restarted.
-      if (err.status === 404) {
-        stopDeviceFlowPoll(false);
-        box.replaceChildren();
-        showErr('设备码已失效，请重新获取设备码');
-        return;
-      }
-      if (++failures >= 3) {
-        stopDeviceFlowPoll();
-        box.replaceChildren();
-        showErr(`连续 3 次检查设备码失败，请重新获取设备码。${err.message}`);
-        return;
-      }
-    }
-    state.deviceFlowTimer = setTimeout(poll, 3000);
-  }
-  state.deviceFlowTimer = setTimeout(poll, 3000);
-}
-
 function chooseAccountPurpose() {
   openModal('添加账号 · 选择用途', `<div class="form-stack">
-    <button type="button" class="btn btn--lg" id="add-exclusive">独享账号（一人独占，可多号）</button>
-    <button type="button" class="btn btn--lg" id="add-pool">号池账号（A 共享 / 单设备租用）</button>
+    <div class="field">
+      <button type="button" class="btn btn--lg" id="add-exclusive">独享账号 · 一人独占，可多号</button>
+      <div class="field__hint">授权链接 / 设备码 · 先录入账号资料</div>
+    </div>
+    <div class="field">
+      <button type="button" class="btn btn--lg" id="add-pool">号池账号 · A 共享或单设备租用</button>
+      <div class="field__hint">授权链接 / 设备码 / 导入 JSON</div>
+    </div>
   </div>`);
   $('#add-exclusive').onclick = () => { closeModal(); exclusive.add(); };
-  $('#add-pool').onclick = () => openOnboardingModal();
-}
-
-function openOnboardingModal(reauthAccount = null) {
-  let method = 'device'; // device | pkce | import
-  let dispatchMode = reauthAccount?.dispatchMode === 'lease' ? 'lease' : 'share';
-  const isReauth = Boolean(reauthAccount);
-  const defaultLabel = reauthAccount ? reauthAccount.label : '';
-  const defaultProxy = reauthAccount ? reauthAccount.proxyUrl : '';
-
-  openModal(
-    isReauth ? `重新登录 · ${reauthAccount.label}` : '添加号池账号',
-    `
-      <div class="form-stack">
-        ${isReauth ? `<div class="banner banner--info"><div class="banner__body">重登后将恢复为空闲状态并作废旧凭据。</div></div>` : ''}
-        <div class="segmented" id="onboard-tabs">
-          <button type="button" class="segmented__item is-active" data-m="device">设备码</button>
-          <button type="button" class="segmented__item" data-m="pkce">回调 URL</button>
-          <button type="button" class="segmented__item" data-m="import">导入 JSON</button>
-        </div>
-
-        <div class="field">
-          <span class="field__label">分发模式</span>
-          <div class="segmented" id="ob-dispatch">
-            <button type="button" class="segmented__item ${dispatchMode === 'share' ? 'is-active' : ''}" data-dm="share">A 共享</button>
-            <button type="button" class="segmented__item ${dispatchMode === 'lease' ? 'is-active' : ''}" data-dm="lease">单设备租用</button>
-          </div>
-        </div>
-
-        <div class="field">
-          <label class="field__label" for="ob-label">备注</label>
-          <input id="ob-label" class="input" value="${esc(defaultLabel)}" placeholder="留空使用邮箱">
-        </div>
-
-        <div class="field">
-          <label class="field__label" for="ob-proxy">出口代理（可选）</label>
-          <input id="ob-proxy" class="input mono" value="${esc(defaultProxy)}" placeholder="http://... 或 socks5://...">
-        </div>
-
-        <div id="ob-stage"></div>
-        <div id="ob-err" class="form-error" role="alert" hidden></div>
-      </div>
-    `,
-    `<button type="button" class="btn" id="ob-close">关闭</button>`,
-    { accountId: reauthAccount?.id }
-  );
-
-  $('#ob-close').addEventListener('click', closeModal);
-  $('#ob-dispatch').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-dm]');
-    if (!btn || btn.dataset.dm === dispatchMode) return;
-    dispatchMode = btn.dataset.dm;
-    for (const el of e.currentTarget.querySelectorAll('[data-dm]')) {
-      el.classList.toggle('is-active', el === btn);
-    }
-  });
-  $('#onboard-tabs').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-m]');
-    if (!btn || btn.dataset.m === method) return;
-    stopDeviceFlowPoll();
-    method = btn.dataset.m;
-    for (const tab of e.currentTarget.querySelectorAll('[data-m]')) {
-      tab.classList.toggle('is-active', tab === btn);
-    }
-    renderStage();
-  });
-
-  const stage = $('#ob-stage');
-  const errEl = $('#ob-err');
-  const showErr = (msg) => {
-    errEl.textContent = msg;
-    errEl.hidden = false;
-  };
-  const commonPayload = () => ({
-    label: $('#ob-label').value.trim(),
-    proxyUrl: $('#ob-proxy').value.trim(),
-    dispatchMode,
-    reauthAccountId: reauthAccount ? reauthAccount.id : '',
-  });
-
-  function renderStage() {
-    errEl.hidden = true;
-    if (method === 'device') {
-      stage.innerHTML = `
-        <div class="form-stack">
-          <div><button type="button" class="btn btn--primary" id="btn-start-device">获取设备码</button></div>
-          <div id="device-flow-box" hidden class="form-stack"></div>
-        </div>
-      `;
-      $('#btn-start-device').addEventListener('click', async (ev) => {
-        errEl.hidden = true;
-        const btn = ev.currentTarget;
-        stopDeviceFlowPoll();
-        const box = $('#device-flow-box');
-        box.hidden = true;
-        box.replaceChildren();
-        setBusy(btn, true, '获取中…');
-        try {
-          const res = await api.startDeviceLogin(commonPayload());
-          if (!res.flowId) throw new Error('未返回登录流程 ID');
-          const url = safeOAuthURL(res.verificationUrl);
-          if (!btn.isConnected || !url) {
-            cancelDeviceFlow(res.flowId);
-            if (btn.isConnected) showErr('验证地址不受信任');
-            return;
-          }
-          box.hidden = false;
-          box.innerHTML = `
-            <div class="highlight-code">
-              <div>
-                <div class="field__hint">设备码</div>
-                <div class="highlight-code__val">${esc(res.userCode)}</div>
-              </div>
-              <button type="button" class="btn btn--sm" id="btn-copy-uc">复制</button>
-            </div>
-            <div class="toolbar">
-              <a class="btn btn--primary" href="${esc(url)}" target="_blank" rel="noopener noreferrer">打开验证页</a>
-              <button type="button" class="btn btn--ghost-danger btn--sm" id="btn-cancel-device">取消</button>
-            </div>
-            <div class="field__hint" id="device-poll-status">等待授权…</div>
-          `;
-          $('#btn-copy-uc').addEventListener('click', async () => {
-            if (await copyText(res.userCode)) toast('已复制', 'success');
-          });
-          $('#btn-cancel-device').addEventListener('click', () => {
-            stopDeviceFlowPoll();
-            box.textContent = '已取消。';
-          });
-          pollDeviceFlow(res.flowId, box, showErr);
-        } catch (err) {
-          if (btn.isConnected) showErr(err.message);
-        } finally {
-          setBusy(btn, false);
-        }
-      });
-    } else if (method === 'pkce') {
-      stage.innerHTML = `
-        <div class="form-stack">
-          <div><button type="button" class="btn btn--primary" id="btn-start-pkce">生成授权链接</button></div>
-          <div id="pkce-box" hidden class="form-stack"></div>
-        </div>
-      `;
-      $('#btn-start-pkce').addEventListener('click', async (ev) => {
-        errEl.hidden = true;
-        const btn = ev.currentTarget;
-        const box = $('#pkce-box');
-        box.hidden = true;
-        box.replaceChildren();
-        setBusy(btn, true, '生成中…');
-        try {
-          const res = await api.startPKCE(commonPayload());
-          if (!btn.isConnected) return;
-          const url = safeOAuthURL(res.authorizeUrl);
-          if (!url) {
-            showErr('授权地址不受信任');
-            return;
-          }
-          box.hidden = false;
-          box.innerHTML = `
-            <div class="toolbar">
-              <a class="btn btn--primary btn--sm" href="${esc(url)}" target="_blank" rel="noopener noreferrer">打开授权页</a>
-              <button type="button" class="btn btn--sm" id="btn-copy-auth-url">复制链接</button>
-            </div>
-            <div class="field">
-              <label class="field__label" for="pkce-callback">回调地址</label>
-              <input id="pkce-callback" class="input mono" placeholder="http://localhost:1455/auth/callback?code=...&state=...">
-            </div>
-            <div><button type="button" class="btn btn--primary" id="btn-complete-pkce">提交</button></div>
-          `;
-          $('#btn-copy-auth-url').addEventListener('click', async () => {
-            if (await copyText(url)) toast('已复制', 'success');
-          });
-          $('#btn-complete-pkce').addEventListener('click', async (cev) => {
-            errEl.hidden = true;
-            const cb = $('#pkce-callback').value.trim();
-            if (!cb) {
-              showErr('请粘贴完整回调地址');
-              return;
-            }
-            const cbtn = cev.currentTarget;
-            setBusy(cbtn, true, '提交中…');
-            try {
-              const done = await api.completePKCE({ flowId: res.flowId, callbackUrl: cb });
-              if (!cbtn.isConnected) return;
-              toast(`已接入 ${done.email || done.accountId}`, 'success');
-              closeModal();
-              await refreshState(true);
-              triggerAutoQuotaRefresh(false);
-            } catch (err) {
-              if (cbtn.isConnected) showErr(err.message);
-            } finally {
-              setBusy(cbtn, false);
-            }
-          });
-        } catch (err) {
-          if (btn.isConnected) showErr(err.message);
-        } finally {
-          setBusy(btn, false);
-        }
-      });
-    } else {
-      stage.innerHTML = `
-        <div class="form-stack">
-          <div class="field">
-            <div class="toolbar">
-              <label class="field__label" for="imp-payload">凭据 JSON</label>
-              <label class="btn btn--sm">
-                选择文件
-                <input type="file" id="imp-file" accept=".json,application/json" hidden>
-              </label>
-            </div>
-            <textarea id="imp-payload" class="textarea" placeholder='{"auth_mode":"chatgpt","tokens":{"access_token":"...","refresh_token":"...","id_token":"..."}}'></textarea>
-          </div>
-          <label class="checkbox-row">
-            <input type="checkbox" id="imp-force" checked>
-            <span>导入后立即刷新（使旧端失效）</span>
-          </label>
-          <div><button type="button" class="btn btn--primary" id="btn-submit-import">导入</button></div>
-        </div>
-      `;
-      $('#imp-file').addEventListener('change', async (fev) => {
-        const file = fev.target.files && fev.target.files[0];
-        if (!file) return;
-        $('#imp-payload').value = await file.text();
-      });
-      $('#btn-submit-import').addEventListener('click', async (iev) => {
-        errEl.hidden = true;
-        const payload = $('#imp-payload').value.trim();
-        if (!payload) {
-          showErr('请输入有效 JSON');
-          return;
-        }
-        const btn = iev.currentTarget;
-        setBusy(btn, true, '导入中…');
-        try {
-          const res = await api.importAccounts({
-            ...commonPayload(),
-            forceRefresh: $('#imp-force').checked,
-            payload,
-          });
-          if (!btn.isConnected) return;
-          toast(`已导入 ${(res.imported && res.imported.length) || 1} 个账号`, 'success');
-          closeModal();
-          await refreshState(true);
-          triggerAutoQuotaRefresh(false);
-        } catch (err) {
-          if (btn.isConnected) showErr(err.message);
-        } finally {
-          setBusy(btn, false);
-        }
-      });
-    }
-  }
-
-  renderStage();
+  $('#add-pool').onclick = () => openLogin();
 }
 
 function openEditAccountModal(acc) {
@@ -2985,7 +2706,7 @@ $('#workspace').addEventListener('click', async (e) => {
   const reauthBtn = e.target.closest('[data-acc-reauth]');
   if (reauthBtn) {
     const acc = snap.accounts.find((a) => a.id === reauthBtn.dataset.accReauth);
-    if (acc) openOnboardingModal(acc);
+    if (acc) openLogin({ account: acc });
     return;
   }
 

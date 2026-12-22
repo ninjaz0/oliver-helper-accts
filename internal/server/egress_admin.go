@@ -430,7 +430,7 @@ type egressViews struct {
 // target. Without a record there is no access.
 func (s *Server) recordEgressView(w http.ResponseWriter, r *http.Request, a authCtx, v egressView) bool {
 	e, now := s.egress, s.store.Now()
-	key := egressViewKey{session: s.exclusiveSession(r), egressView: v}
+	key := egressViewKey{session: a.session, egressView: v}
 	if r.URL.Query().Get("poll") == "1" && !v.refused {
 		e.views.mu.Lock()
 		p := e.views.open[key]
@@ -447,7 +447,7 @@ func (s *Server) recordEgressView(w http.ResponseWriter, r *http.Request, a auth
 	if v.refused {
 		detail = "已拒绝"
 	}
-	if err := s.store.RecordAudit(v.tenant, exclusiveActor(a), v.action, v.targetType, v.target, detail); err != nil {
+	if err := s.store.RecordAudit(v.tenant, platformActor(a), v.action, v.targetType, v.target, detail); err != nil {
 		writeStoreErr(w, err)
 		return false
 	}
@@ -457,7 +457,7 @@ func (s *Server) recordEgressView(w http.ResponseWriter, r *http.Request, a auth
 			e.views.open = map[egressViewKey]*egressRefreshes{}
 		}
 		if e.views.open[key] == nil {
-			e.views.open[key] = &egressRefreshes{actor: exclusiveActor(a), since: now}
+			e.views.open[key] = &egressRefreshes{actor: platformActor(a), since: now}
 		}
 		e.views.open[key].last = now
 		e.views.mu.Unlock()

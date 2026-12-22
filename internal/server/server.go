@@ -101,7 +101,7 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		agentEndpoint:  strings.TrimSpace(cfg.AgentEndpoint),
 		trustProxy:     cfg.TrustProxy,
 		releasesDir:    strings.TrimSpace(cfg.ReleasesDir),
-		flows:          newFlowManager(),
+		flows:          newFlowManager(st.Now),
 		usageStore:     cfg.UsageStore,
 		vault:          cfg.Vault,
 		usageOn:        cfg.UsageEnabled == nil || *cfg.UsageEnabled,
@@ -155,7 +155,8 @@ func (s *Server) sessionHash(rawToken string) string {
 }
 
 type authCtx struct {
-	role string // "platform" | "tenant"
+	session string
+	role    string // "platform" | "tenant"
 	// tenantID scopes every store query: always "" for platform sessions.
 	tenantID   string
 	tenantName string
@@ -202,10 +203,13 @@ func (s *Server) Handler() http.Handler {
 
 	// Accounts onboarding & lifecycle (platform only)
 	s.registerExclusiveRoutes(mux)
-	mux.HandleFunc("POST /api/accounts/login/device/start", s.requireAuth(true, s.handleDeviceLoginStart))
-	mux.HandleFunc("GET /api/accounts/login/device/{flowId}", s.requireAuth(true, s.handleDeviceLoginPoll))
-	mux.HandleFunc("POST /api/accounts/login/device/{flowId}/cancel", s.requireAuth(true, s.handleDeviceLoginCancel))
-	mux.HandleFunc("POST /api/accounts/login/pkce/start", s.requireAuth(true, s.handlePKCEStart))
+	mux.HandleFunc("GET /api/accounts/login/flows/{flowId}", s.requireAuth(true, s.loginProgress("", false)))
+	mux.HandleFunc("POST /api/accounts/login/flows/{flowId}/cancel", s.requireAuth(true, s.loginProgress("", true)))
+	mux.HandleFunc("POST /api/accounts/login/flows/lookup", s.requireAuth(true, s.handleLoginLookup))
+	mux.HandleFunc("POST /api/accounts/login/device/start", s.requireAuth(true, s.loginStart(deviceMethod)))
+	mux.HandleFunc("GET /api/accounts/login/device/{flowId}", s.requireAuth(true, s.loginProgress(deviceMethod, false)))
+	mux.HandleFunc("POST /api/accounts/login/device/{flowId}/cancel", s.requireAuth(true, s.loginProgress(deviceMethod, true)))
+	mux.HandleFunc("POST /api/accounts/login/pkce/start", s.requireAuth(true, s.loginStart(linkMethod)))
 	mux.HandleFunc("POST /api/accounts/login/pkce/complete", s.requireAuth(true, s.handlePKCEComplete))
 	mux.HandleFunc("POST /api/accounts/import", s.requireAuth(true, s.handleAccountImport))
 	mux.HandleFunc("PATCH /api/accounts/{id}", s.requireAuth(true, s.handleAccountPatch))
@@ -292,8 +296,14 @@ func (s *Server) requireAuth(platformOnly bool, next func(http.ResponseWriter, *
 			writeErr(w, http.StatusUnauthorized, "请先登录")
 			return
 		}
-		role, tenantID, tenantName, err := s.store.LookupSession(s.sessionHash(c.Value))
+		session := s.sessionHash(c.Value)
+		role, tenantID, tenantName, err := s.store.LookupSession(session)
+		if err != nil && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, store.ErrForbidden) {
+			writeStoreErr(w, err)
+			return
+		}
 		if err != nil {
+			s.flows.invalidate("session_ended", func(f *loginFlow) bool { return f.request.session == session })
 			writeErr(w, http.StatusUnauthorized, "登录会话无效或已过期，请重新登录")
 			return
 		}
@@ -307,6 +317,7 @@ func (s *Server) requireAuth(platformOnly bool, next func(http.ResponseWriter, *
 			// only; platform data access is never tenant-scoped.
 			a = authCtx{role: role, selfTenantID: tenantID, selfTenantName: tenantName}
 		}
+		a.session = session
 		next(w, r, a)
 	}
 }
@@ -353,7 +364,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if old, err := r.Cookie(sessionCookieName); err == nil && old.Value != "" {
-		s.endBrowserSession(s.sessionHash(old.Value))
+		if err := s.endBrowserSession(s.sessionHash(old.Value)); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
 	}
 	rawTok := store.NewSecret()
 	if tenantID != "" {
@@ -390,7 +404,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
-		s.endBrowserSession(s.sessionHash(c.Value))
+		if err := s.endBrowserSession(s.sessionHash(c.Value)); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
@@ -422,186 +439,11 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request, a authCtx) 
 	}
 	// Platform snapshots stay unscoped; tenantId only names the admin's own account.
 	snap.TenantID, snap.TenantName = a.identity()
+	snap.AccountLoginFlows = a.role == "platform"
 	writeJSON(w, http.StatusOK, snap)
 }
 
 // --- Account Onboarding ---
-
-func (s *Server) handleDeviceLoginStart(w http.ResponseWriter, r *http.Request, _ authCtx) {
-	var body struct {
-		Label           string `json:"label"`
-		ProxyURL        string `json:"proxyUrl"`
-		DispatchMode    string `json:"dispatchMode"`
-		MaxShared       int    `json:"maxShared"`
-		ReauthAccountID string `json:"reauthAccountId"`
-	}
-	if !decodeJSON(w, r, &body, 8192) {
-		return
-	}
-	dm := strings.TrimSpace(body.DispatchMode)
-	if dm != "" && dm != store.GrantShare && dm != store.GrantLease {
-		writeErr(w, http.StatusBadRequest, "分发模式仅支持 share 或 lease")
-		return
-	}
-	if err := oauth.ValidateProxyURL(body.ProxyURL); err != nil {
-		writeErr(w, http.StatusBadRequest, oauth.SanitizeError(err))
-		return
-	}
-	f, err := s.startDeviceFlow(r.Context(), body.Label, body.ProxyURL, dm, body.MaxShared, body.ReauthAccountID, nil)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, oauth.SanitizeError(err))
-		return
-	}
-	writeDeviceChallenge(w, f)
-}
-
-func writeDeviceChallenge(w http.ResponseWriter, f *deviceFlow) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"flowId":          f.ID,
-		"userCode":        f.UserCode,
-		"verificationUrl": f.VerificationURL,
-		"intervalSec":     f.IntervalSec,
-		"expiresAt":       f.ExpiresAt.UTC().Format(time.RFC3339),
-	})
-}
-
-func (s *Server) handleDeviceLoginPoll(w http.ResponseWriter, r *http.Request, _ authCtx) {
-	flowID := r.PathValue("flowId")
-	s.flows.mu.Lock()
-	f, ok := s.flows.devices[flowID]
-	if !ok || (f.exclusive != nil && f.exclusive.session != s.exclusiveSession(r)) {
-		s.flows.mu.Unlock()
-		writeErr(w, http.StatusNotFound, "登录流程不存在或已过期")
-		return
-	}
-	status := f.Status
-	if status == "completing" {
-		status = "pending"
-	}
-	resp := map[string]any{
-		"flowId":          f.ID,
-		"status":          status,
-		"userCode":        f.UserCode,
-		"verificationUrl": f.VerificationURL,
-		"accountId":       f.AccountID,
-		"email":           f.Email,
-		"planType":        f.PlanType,
-		"error":           f.Error,
-	}
-	s.flows.mu.Unlock()
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func (s *Server) handleDeviceLoginCancel(w http.ResponseWriter, r *http.Request, _ authCtx) {
-	flowID := r.PathValue("flowId")
-	s.flows.mu.Lock()
-	f := s.flows.devices[flowID]
-	foreign := f != nil && f.exclusive != nil && f.exclusive.session != s.exclusiveSession(r)
-	s.flows.mu.Unlock()
-	if foreign {
-		writeErr(w, http.StatusNotFound, "登录流程不存在或已过期")
-		return
-	}
-	s.flows.cancelDeviceFlow(flowID)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (s *Server) handlePKCEStart(w http.ResponseWriter, r *http.Request, _ authCtx) {
-	var body struct {
-		Label           string `json:"label"`
-		ProxyURL        string `json:"proxyUrl"`
-		DispatchMode    string `json:"dispatchMode"`
-		MaxShared       int    `json:"maxShared"`
-		ReauthAccountID string `json:"reauthAccountId"`
-	}
-	if !decodeJSON(w, r, &body, 8192) {
-		return
-	}
-	dm := strings.TrimSpace(body.DispatchMode)
-	if dm != "" && dm != store.GrantShare && dm != store.GrantLease {
-		writeErr(w, http.StatusBadRequest, "分发模式仅支持 share 或 lease")
-		return
-	}
-	if err := oauth.ValidateProxyURL(body.ProxyURL); err != nil {
-		writeErr(w, http.StatusBadRequest, oauth.SanitizeError(err))
-		return
-	}
-	pf, ch, err := s.startPKCEFlow(body.Label, body.ProxyURL, dm, body.MaxShared, body.ReauthAccountID)
-	if err != nil {
-		writeStoreErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"flowId":       pf.ID,
-		"authorizeUrl": ch.AuthorizeURL,
-		"redirectUri":  ch.RedirectURI,
-		"expiresAt":    ch.ExpiresAt.UTC().Format(time.RFC3339),
-	})
-}
-
-func (s *Server) handlePKCEComplete(w http.ResponseWriter, r *http.Request, a authCtx) {
-	var body struct {
-		FlowID      string `json:"flowId"`
-		CallbackURL string `json:"callbackUrl"`
-	}
-	if !decodeJSON(w, r, &body, 16384) {
-		return
-	}
-	code, state, err := oauth.ParseCallbackInput(body.CallbackURL)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	pf, ok := s.flows.claimPKCEFlow(body.FlowID, s.store.Now())
-	if !ok {
-		writeErr(w, http.StatusBadRequest, "PKCE 登录会话不存在、已被使用或已过期，请重新生成授权链接")
-		return
-	}
-	if state == "" || subtle.ConstantTimeCompare([]byte(state), []byte(pf.State)) != 1 {
-		writeErr(w, http.StatusBadRequest, "回调 URL 中的 state 缺失或不匹配")
-		return
-	}
-
-	exCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
-	authRes, err := s.oauth.ExchangeAuthCode(exCtx, code, pf.CodeVerifier, pf.RedirectURI, pf.ProxyURL)
-	cancel()
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, oauth.SanitizeError(err))
-		return
-	}
-
-	accID, prevRT, wipedDevices, err := s.coord.UpsertReauthAccount(store.AccountUpsertInput{
-		ReauthAccountID:  pf.ReauthAccountID,
-		Label:            pf.Label,
-		Email:            authRes.UserInfo.Email,
-		ChatGPTAccountID: authRes.UserInfo.ChatGPTAccountID,
-		ChatGPTUserID:    authRes.UserInfo.ChatGPTUserID,
-		OrgID:            authRes.UserInfo.OrgID,
-		PlanType:         authRes.UserInfo.PlanType,
-		DispatchMode:     pf.DispatchMode,
-		SetDispatchMode:  pf.DispatchMode != "",
-		ProxyURL:         pf.ProxyURL,
-		MaxShared:        pf.MaxShared,
-		SetMaxShared:     pf.MaxShared > 0,
-		ATExpiresAt:      authRes.ATExpiresAt,
-		Bundle:           authRes.Bundle,
-		SourceKind:       "login",
-		Detail:           "通过 1455 PKCE 回调完成 OAuth 授权",
-		Actor:            a.actor(),
-	})
-	if err != nil {
-		writeStoreErr(w, err)
-		return
-	}
-	s.postReloginCleanup(accID, prevRT, pf.ProxyURL, wipedDevices)
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":        true,
-		"accountId": accID,
-		"email":     authRes.UserInfo.Email,
-		"planType":  authRes.UserInfo.PlanType,
-	})
-}
 
 func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a authCtx) {
 	var body struct {
@@ -634,6 +476,21 @@ func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a a
 		writeErr(w, http.StatusBadRequest, "重新登录指定账号时只能导入单条凭据")
 		return
 	}
+	var original store.Account
+	if body.ReauthAccountID != "" {
+		release, reply := s.reserveImport(a.session, body.ReauthAccountID)
+		if reply != nil {
+			reply.write(w)
+			return
+		}
+		defer release()
+		original, err = s.store.GetAccount(body.ReauthAccountID)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+	}
+	guard := store.NewLoginGuard(a.session, original)
 	imported := make([]map[string]any, 0, len(entries))
 	failed := make([]map[string]any, 0)
 	firstStatus, firstError := 0, ""
@@ -667,15 +524,8 @@ func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a a
 		if proxy == "" {
 			proxy = item.ProxyURL
 		}
-		if body.ReauthAccountID != "" {
-			acc, err := s.store.GetAccount(body.ReauthAccountID)
-			if err != nil {
-				writeStoreErr(w, err)
-				return
-			}
-			if proxy == "" || proxy == oauth.RedactProxyURL(acc.ProxyURL) {
-				proxy = acc.ProxyURL
-			}
+		if body.ReauthAccountID != "" && (proxy == "" || proxy == oauth.RedactProxyURL(original.ProxyURL)) {
+			proxy = original.ProxyURL
 		}
 		label := strings.TrimSpace(body.Label)
 		if label == "" {
@@ -685,7 +535,7 @@ func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a a
 		}
 		ui := item.UserInfo
 		id, prevRT, wipedDevices, err := s.coord.UpsertReauthAccount(store.AccountUpsertInput{
-			ReauthAccountID: body.ReauthAccountID, Label: label, Email: ui.Email,
+			Login: &guard, ReauthAccountID: body.ReauthAccountID, Label: label, Email: ui.Email,
 			ChatGPTAccountID: ui.ChatGPTAccountID, ChatGPTUserID: ui.ChatGPTUserID,
 			OrgID: ui.OrgID, PlanType: ui.PlanType, DispatchMode: dm, SetDispatchMode: dm != "", ProxyURL: proxy,
 			MaxShared: body.MaxShared, SetMaxShared: body.MaxShared > 0, ForceRefresh: body.ForceRefresh,

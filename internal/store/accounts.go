@@ -14,7 +14,8 @@ import (
 
 // AccountUpsertInput holds metadata + decrypted tokens to create or re-auth an account.
 type AccountUpsertInput struct {
-	ReauthAccountID  string // non-empty when re-authenticating an existing account
+	Login            *LoginGuard // interactive admin actions only, never background refresh
+	ReauthAccountID  string      // non-empty when re-authenticating an existing account
 	Label            string
 	Email            string
 	ChatGPTAccountID string
@@ -172,6 +173,11 @@ func (s *Store) UpsertAccount(in AccountUpsertInput) (accountID string, prevRT s
 	}
 	defer tx.Rollback()
 
+	if in.Login != nil {
+		if err := in.Login.check(tx, in.ReauthAccountID, s.now().Unix()); err != nil {
+			return "", "", nil, err
+		}
+	}
 	if in.ReauthAccountID != "" {
 		accountID = in.ReauthAccountID
 		var existingEnc []byte
