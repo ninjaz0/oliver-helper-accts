@@ -189,6 +189,12 @@ export const api = {
     request('GET', `/api/admin/accounts/${encodeURIComponent(accountId)}/quota-history${query(params)}`, undefined, opts),
   eraseTenantUsage: (tenantId, opts) =>
     request('POST', `/api/admin/tenants/${encodeURIComponent(tenantId)}/usage/erase`, {}, { timeoutMs: 90000, ...opts }),
+
+  // Observed exit addresses (platform only, never part of /api/state).
+  // poll marks an automatic refresh of a page that is already open.
+  egressCurrent: (params, opts) => request('GET', `/api/admin/egress/current${query(params)}`, undefined, opts),
+  egressHistory: (params, opts) => request('GET', `/api/admin/egress/history${query(params)}`, undefined, opts),
+  egressViews: (opts) => request('GET', '/api/admin/egress/views', undefined, opts),
 };
 
 // A refresh requested during a fetch (e.g. after a mutation) invalidates that

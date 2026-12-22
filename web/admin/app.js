@@ -1,6 +1,7 @@
 import { api, createStatePoller, setUnauthorizedHandler, watchSessionChanges } from '../api.js';
 import { createBudgetAdmin } from './budgets.js';
 import { initialUserKind, tenantFields, tenantModePayload, userModeLabel } from './tenants.js';
+import { createEgressAdmin } from './egress.js';
 import { createExclusiveAdmin } from './exclusive.js';
 import {
   esc,
@@ -51,6 +52,7 @@ const state = {
   accountSearch: '',
   auditSubTab: 'token',
   auditSearch: '',
+  exitViews: null, // who looked at exit addresses, loaded on demand
   deviceFlowController: null,
   deviceFlowTimer: null,
   activeDeviceFlowId: null,
@@ -190,6 +192,7 @@ const exclusive = createExclusiveAdmin({
   workspace: $('#workspace'), snapshot: () => state.snap, openModal, closeModal, setModalLocked,
   toast, refreshState, openConfirmDialog, pollDeviceFlow, cancelDeviceFlow,
 });
+const egress = createEgressAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, rerender: renderAll, refreshState });
 const budgets = createBudgetAdmin({
   workspace: $('#workspace'), openModal, closeModal, setModalLocked, toast, refreshState, openConfirmDialog,
   openAudit() {
@@ -203,6 +206,7 @@ const budgets = createBudgetAdmin({
 function resetWorkspace() {
   exclusive.reset();
   budgets.reset();
+  egress.reset();
   setModalLocked(false);
   closeModal();
   state.quotaController?.abort();
@@ -217,6 +221,7 @@ function resetWorkspace() {
   state.accountSearch = '';
   state.auditSubTab = 'token';
   state.auditSearch = '';
+  state.exitViews = null;
   $('#workspace').replaceChildren();
   $('#sidebar').classList.remove('is-open');
   $('#sidebar-role').textContent = '';
@@ -402,6 +407,8 @@ $('#btn-refresh').addEventListener('click', async () => {
     await triggerAutoQuotaRefresh(true);
   }
   if (state.tab === 'usage') loadUsage({ quota: true });
+  if (state.tab === 'audit' && state.auditSubTab === 'views') loadExitViews();
+  egress.refresh();
   await refreshState(false);
   setBusy(btn, false);
 });
@@ -413,6 +420,8 @@ const AUDIT_ACTIONS = {
   'exclusive.assign': '分配独享账号', 'exclusive.discard': '删除独享账号', 'exclusive.deliver': '下发独享账号',
   'exclusive.current_set': '设置当前账号', 'exclusive.auto_switch_set': '设置自动换号', 'exclusive.auto_switch': '自动换号',
   'exclusive.password_view': '查看独享账号密码',
+  'egress.view_list': '查看设备列表的出口 IP', 'egress.view_current': '查看用户的当前出口 IP',
+  'egress.view_history': '查看出口 IP 历史',
 };
 const auditAction = (action) => AUDIT_ACTIONS[action] || action;
 function auditActor(actor) {
@@ -490,7 +499,7 @@ function renderAll() {
   for (const btn of document.querySelectorAll('[data-platform-only="true"]')) {
     btn.hidden = !isPlatform;
   }
-  if (!isPlatform && ['exclusive', 'accounts', 'tenants', 'pools', 'swaps', 'errors', 'usage', 'budgets'].includes(state.tab)) {
+  if (!isPlatform && ['exclusive', 'accounts', 'tenants', 'pools', 'swaps', 'errors', 'usage', 'budgets', 'egress'].includes(state.tab)) {
     state.tab = 'overview';
   }
   if (!isPlatform && state.auditSubTab === 'token') {
@@ -500,7 +509,7 @@ function renderAll() {
   if (isPlatform) refreshErrorSummary();
   // Nav badges
   for (const btn of document.querySelectorAll('#sidebar-nav .nav__item')) {
-    btn.classList.toggle('is-active', btn.dataset.tab === (state.tab === 'exclusive' ? 'accounts' : state.tab));
+    btn.classList.toggle('is-active', btn.dataset.tab === ({ exclusive: 'accounts', egress: 'devices' }[state.tab] || state.tab));
   }
   const alertEl = $('#nav-alert-count');
   alertEl.textContent = String(snap.summary.alertAccounts || 0);
@@ -523,6 +532,7 @@ function renderAll() {
     tenants: ['用户管理', '新建用户'],
     pools: ['账号池', '新建账号池'],
     devices: ['设备', ''],
+    egress: ['出口 IP', ''],
     grants: ['授权', '发放授权'],
     swaps: ['换号审批', ''],
     usage: ['用量统计', ''],
@@ -540,6 +550,7 @@ function renderAll() {
   const ws = $('#workspace');
   if (state.tab !== 'usage') abortUsage();
   if (state.tab !== 'budgets') budgets.reset();
+  if (state.tab !== 'devices' && state.tab !== 'egress') egress.close();
   switch (state.tab) {
     case 'overview':
       ws.innerHTML = renderOverview(snap);
@@ -554,8 +565,20 @@ function renderAll() {
     case 'pools':
       ws.innerHTML = renderPools(snap);
       break;
-    case 'devices':
-      ws.innerHTML = renderDevices(snap);
+    case 'devices': {
+      // The poll must not deselect an address that is being copied. The time
+      // since a device was online changes every minute and is filled in.
+      if (!$('#device-list')) ws.innerHTML = '<div id="device-list"></div>';
+      const list = $('#device-list');
+      const html = renderDevices(snap);
+      if (list.shown !== html) list.innerHTML = html;
+      list.shown = html;
+      list.querySelectorAll('[data-dev-status]').forEach((el, i) => { el.textContent = deviceStatusText(snap.devices[i]); });
+      egress.list(snap);
+      break;
+    }
+    case 'egress':
+      egress.user(snap);
       break;
     case 'grants':
       ws.innerHTML = renderGrants(snap);
@@ -1643,15 +1666,19 @@ function renderDevices(snap) {
     return `<div><span class="badge badge--brand">独享</span></div><div class="cell-sub">${email ? esc(email) : '未选择账号'}</div>`;
   };
 
+  const exits = egress.enabled;
+
   return `
-    <div class="panel">
+    <div class="panel" data-exits="${exits}">
       <div class="panel__head">
         <h2 class="panel__title">设备</h2>
+        ${exits ? '<button type="button" class="btn btn--sm" data-goto-tab="egress">出口 IP 记录</button>' : ''}
       </div>
+      ${exits ? '<div id="exit-notes"></div>' : ''}
       ${snap.devices.length === 0
         ? `<div class="empty"><div class="empty__title">暂无设备</div><div class="empty__desc">在客户端使用账号密码登录。</div></div>`
         : `<div class="table-wrap"><table class="device-table">
-            <thead><tr><th>设备</th><th>状态</th><th>环境</th><th>当前授权</th><th class="actions-heading">操作</th></tr></thead>
+            <thead><tr><th>设备</th><th>状态</th>${exits ? '<th>出口 IP</th>' : ''}<th>环境</th><th>当前授权</th><th class="actions-heading">操作</th></tr></thead>
             <tbody>
               ${snap.devices.map((d) => {
                 const devGrants = grantsByDev.get(d.id) || [];
@@ -1662,18 +1689,18 @@ function renderDevices(snap) {
                 if (ai.desktopAppName) appParts.push(`${ai.desktopAppName} ${ai.desktopAppVersion || ''}`.trim());
                 if (ai.codexCliVersion) appParts.push(`CLI ${ai.codexCliVersion}`);
                 const dotCls = d.status === 'revoked' ? 'dot--revoked' : d.online ? 'dot--online' : 'dot--offline';
-                const stText = deviceStatusText(d);
                 return `<tr>
                   <td>
                     <div class="cell-main">${esc(d.name)}</div>
-                    <div class="cell-sub">${esc(d.tenantName)} · ${esc(d.os || '?')}/${esc(d.arch || '?')}</div>
+                    <div class="cell-sub">${exits ? `<button type="button" class="link" data-exit-user="${esc(d.tenantId)}">${esc(d.tenantName)}</button>` : esc(d.tenantName)} · ${esc(d.os || '?')}/${esc(d.arch || '?')}</div>
                   </td>
                   <td>
                     <div class="cell-status">
                       <span class="dot ${dotCls}"></span>
-                      <span>${esc(stText)}</span>
+                      <span data-dev-status></span>
                     </div>
                   </td>
+                  ${exits ? `<td data-label="出口 IP" class="exit-cell" ${d.status === 'active' ? `data-exit-device="${esc(d.id)}"` : ''}><span class="muted">—</span></td>` : ''}
                   <td data-label="环境">
                     <div class="cell-main">${appParts.length ? esc(appParts.join(' · ')) : '<span class="muted">—</span>'}</div>
                   </td>
@@ -1695,6 +1722,7 @@ function renderDevices(snap) {
               }).join('')}
             </tbody>
           </table></div>`}
+      ${exits ? '<p class="field__hint exit-foot" id="exit-foot"></p>' : ''}
     </div>
   `;
 }
@@ -1784,8 +1812,21 @@ function renderAudit(snap) {
   $('#audit-filters').innerHTML = `
     ${snap.role === 'platform' ? `<button type="button" class="segmented__item ${state.auditSubTab === 'token' ? 'is-active' : ''}" data-audit-sub="token">Token (${snap.tokenEvents.length})</button>` : ''}
     <button type="button" class="segmented__item ${state.auditSubTab === 'audit' ? 'is-active' : ''}" data-audit-sub="audit">审计 (${snap.auditLogs.length})</button>
+    ${snap.role === 'platform' ? `<button type="button" class="segmented__item ${state.auditSubTab === 'views' ? 'is-active' : ''}" data-audit-sub="views">出口 IP 查看记录</button>` : ''}
   `;
   renderAuditTable(snap);
+}
+
+async function loadExitViews() {
+  let loaded;
+  try {
+    loaded = await api.egressViews();
+  } catch (err) {
+    loaded = { error: err.message };
+  }
+  if (!state.snap) return;
+  state.exitViews = loaded;
+  if (state.tab === 'audit') renderAuditTable(state.snap);
 }
 
 function renderAuditTable(snap) {
@@ -1813,8 +1854,13 @@ function renderAuditTable(snap) {
             </tr>`).join('')}
           </tbody>
         </table></div>`;
+  } else if (state.auditSubTab === 'views' && isPlatform && !state.exitViews?.views) {
+    bodyHTML = state.exitViews?.error ? `<div class="usage-section-error">${esc(state.exitViews.error)}</div>` : '<div class="usage-loading">读取中…</div>';
   } else {
-    const items = snap.auditLogs.filter((l) => {
+    const views = state.auditSubTab === 'views' && isPlatform;
+    const names = new Map(views ? [...snap.tenants, ...snap.devices].map((x) => [x.id, x.name]) : []);
+    const target = (l) => (views ? names.get(l.targetId) : '') || `${l.targetType} ${shortID(l.targetId, 10)}`;
+    const items = (views ? state.exitViews.views : snap.auditLogs).filter((l) => {
       if (!q) return true;
       return `${l.actor} ${l.action} ${l.targetType} ${l.detail}`.toLowerCase().includes(q);
     });
@@ -1827,7 +1873,7 @@ function renderAuditTable(snap) {
               <td class="num muted">${esc(fmtDateTime(l.at))}</td>
               <td>${esc(auditActor(l.actor))}</td>
               <td class="cell-main">${esc(auditAction(l.action))}</td>
-              <td class="mono muted">${esc(l.targetType)} ${esc(shortID(l.targetId, 10))}</td>
+              <td class="${views ? '' : 'mono '}muted">${esc(target(l))}</td>
               <td>${esc(l.detail)}</td>
             </tr>`).join('')}
           </tbody>
@@ -2835,7 +2881,16 @@ $('#workspace').addEventListener('click', async (e) => {
   const auditSub = e.target.closest('[data-audit-sub]');
   if (auditSub) {
     state.auditSubTab = auditSub.dataset.auditSub;
+    if (state.auditSubTab === 'views') loadExitViews();
     renderAudit(snap);
+    return;
+  }
+
+  const exitUser = e.target.closest('[data-exit-user]');
+  if (exitUser) {
+    egress.choose(exitUser.dataset.exitUser);
+    state.tab = 'egress';
+    renderAll();
     return;
   }
 
