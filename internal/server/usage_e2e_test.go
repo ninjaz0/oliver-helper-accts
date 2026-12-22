@@ -94,7 +94,9 @@ func TestUsageEndToEndAgentToWebAPI(t *testing.T) {
 					OK:        true,
 				}
 			},
-			ProbeInterval:  250 * time.Millisecond,
+			// A stall of twice this interval ends the confirmed time span, and
+			// usage logged in between is left out on purpose.
+			ProbeInterval:  5 * time.Second,
 			ScanInterval:   100 * time.Millisecond,
 			UploadInterval: 50 * time.Millisecond,
 			StatusInterval: 100 * time.Millisecond,
@@ -150,7 +152,7 @@ func TestUsageEndToEndAgentToWebAPI(t *testing.T) {
 
 	// Wait until devA uploads and summary reflects 1500 tokens.
 	waitSummaryTotal := func(want float64, wantConflicts float64) map[string]any {
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(30 * time.Second)
 		var last map[string]any
 		for time.Now().Before(deadline) {
 			last = e.web(t, "admin-session", http.MethodGet, "/api/usage/summary?tz=Asia/Shanghai", http.StatusOK)
