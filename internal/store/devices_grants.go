@@ -956,6 +956,12 @@ func (s *Store) ListActiveShareGrantsForAccount(accountID string) ([]Grant, erro
 // ReleaseGrant releases a Mode A grant immediately or initiates/forces Mode B lease return.
 // Returns final status ("revoked" | "returning" | "lease_lost"), grant info, and deviceID to notify.
 func (s *Store) ReleaseGrant(grantID, scopeTenantID string, force bool, actor string) (status string, g Grant, err error) {
+	return s.ReleaseGrantExpected(grantID, scopeTenantID, force, "", actor)
+}
+
+// ReleaseGrantExpected performs ReleaseGrant while atomically verifying that the
+// grant still has expectedStatus (when non-empty) inside the write transaction.
+func (s *Store) ReleaseGrantExpected(grantID, scopeTenantID string, force bool, expectedStatus, actor string) (status string, g Grant, err error) {
 	now := s.now().Unix()
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -981,6 +987,9 @@ func (s *Store) ReleaseGrant(grantID, scopeTenantID string, force bool, actor st
 	}
 	if g.Status != GrantStatusActive && g.Status != GrantStatusStandby && g.Status != GrantStatusReturning {
 		return "", g, fmt.Errorf("%w: 授权已结束", ErrConflict)
+	}
+	if expectedStatus != "" && g.Status != expectedStatus {
+		return "", g, conflict("grant_status_changed", "授权状态已变化，请刷新后重新确认")
 	}
 	g.PreviousStatus = g.Status
 

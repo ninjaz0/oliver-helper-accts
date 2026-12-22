@@ -240,6 +240,33 @@ func (s *Server) handleBudgets(w http.ResponseWriter, r *http.Request, a authCtx
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (s *Server) handleBudgetEligibility(w http.ResponseWriter, r *http.Request, a authCtx) {
+	tenantID := strings.TrimSpace(r.URL.Query().Get("tenantId"))
+	if a.role != "platform" {
+		if tenantID != "" && tenantID != a.tenantID {
+			writeStoreErr(w, store.ErrForbidden)
+			return
+		}
+		tenantID = a.tenantID
+	}
+	if tenantID == "" {
+		writeErr(w, http.StatusBadRequest, "必须指定租户")
+		return
+	}
+	ids, err := s.store.ListTenantAccountIDs(tenantID)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	eligibility, err := s.store.EvaluateAccountEligibility(tenantID, ids)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"tenantId": tenantID, "eligibility": eligibility})
+}
+
 func (s *Server) handleRetryBudgetStartup(w http.ResponseWriter, r *http.Request, a authCtx) {
 	var in struct {
 		DeviceID string `json:"deviceId"`

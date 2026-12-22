@@ -248,6 +248,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/accounts/login/pkce/start", s.requireAuth(true, s.handlePKCEStart))
 	mux.HandleFunc("POST /api/accounts/login/pkce/complete", s.requireAuth(true, s.handlePKCEComplete))
 	mux.HandleFunc("POST /api/accounts/import", s.requireAuth(true, s.handleAccountImport))
+	mux.HandleFunc("GET /api/accounts/import-receipts/{batchId}", s.requireAuth(true, s.handleImportReceiptGet))
 	mux.HandleFunc("PATCH /api/accounts/{id}", s.requireAuth(true, s.handleAccountPatch))
 	mux.HandleFunc("POST /api/accounts/{id}/refresh", s.requireAuth(true, s.handleAccountRefresh))
 	mux.HandleFunc("POST /api/portal/check-usage", s.requireAuth(false, s.handleAccountsCheckUsageBatch))
@@ -278,6 +279,7 @@ func (s *Server) Handler() http.Handler {
 	// Observed token usage (independent of /api/state polling).
 	s.registerUsageRoutes(mux)
 	mux.HandleFunc("GET /api/budgets", s.requireAuth(false, s.handleBudgets))
+	mux.HandleFunc("GET /api/budgets/eligibility", s.requireAuth(false, s.handleBudgetEligibility))
 	mux.HandleFunc("POST /api/admin/budgets", s.requireAuth(true, s.handleBudgetChange))
 	mux.HandleFunc("POST /api/admin/budgets/refresh-radar", s.requireAuth(true, s.handleRadarRefresh))
 	mux.HandleFunc("POST /api/admin/budgets/calibrate", s.requireAuth(true, s.handleCalibration))
@@ -538,12 +540,16 @@ func (s *Server) handleDeviceLoginPoll(w http.ResponseWriter, r *http.Request, _
 		return
 	}
 	status := f.Status
+	phase := f.Status
 	if status == "completing" {
 		status = "pending"
 	}
 	resp := map[string]any{
 		"flowId":          f.ID,
 		"status":          status,
+		"phase":           phase,
+		"canCancel":       phase == "pending",
+		"expiresAt":       f.ExpiresAt.UTC().Format(time.RFC3339),
 		"userCode":        f.UserCode,
 		"verificationUrl": f.VerificationURL,
 		"accountId":       f.AccountID,
@@ -565,8 +571,14 @@ func (s *Server) handleDeviceLoginCancel(w http.ResponseWriter, r *http.Request,
 		writeErr(w, http.StatusNotFound, "登录流程不存在或已过期")
 		return
 	}
-	s.flows.cancelDeviceFlow(flowID)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	cancelled := s.flows.cancelDeviceFlow(flowID)
+	phase := "cancelled"
+	s.flows.mu.Lock()
+	if cur := s.flows.devices[flowID]; cur != nil {
+		phase = cur.Status
+	}
+	s.flows.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cancelled": cancelled, "phase": phase})
 }
 
 func (s *Server) handlePKCEStart(w http.ResponseWriter, r *http.Request, _ authCtx) {
@@ -666,8 +678,19 @@ func (s *Server) handlePKCEComplete(w http.ResponseWriter, r *http.Request, a au
 	})
 }
 
+func (s *Server) handleImportReceiptGet(w http.ResponseWriter, r *http.Request, a authCtx) {
+	batchID := strings.TrimSpace(r.PathValue("batchId"))
+	items, err := s.store.GetImportBatch(a.actor(), batchID)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"clientBatchId": batchID, "items": items})
+}
+
 func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a authCtx) {
 	var body struct {
+		ClientBatchID   string `json:"clientBatchId"`
 		Label           string `json:"label"`
 		ProxyURL        string `json:"proxyUrl"`
 		DispatchMode    string `json:"dispatchMode"`
@@ -697,6 +720,24 @@ func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a a
 		writeErr(w, http.StatusBadRequest, "重新登录指定账号时只能导入单条凭据")
 		return
 	}
+	batchID := strings.TrimSpace(body.ClientBatchID)
+	if batchID != "" {
+		existing, existed, err := s.store.ReserveImportBatch(a.actor(), batchID, len(entries))
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		if existed {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":            true,
+				"reconciled":    true,
+				"clientBatchId": batchID,
+				"items":         existing,
+			})
+			return
+		}
+		_, _ = s.store.PruneImportReceipts(7 * 86400)
+	}
 	imported := make([]map[string]any, 0, len(entries))
 	failed := make([]map[string]any, 0)
 	firstStatus, firstError := 0, ""
@@ -705,11 +746,19 @@ func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a a
 			firstStatus, firstError = status, msg
 		}
 		failed = append(failed, map[string]any{"index": index, "error": msg})
+		if batchID != "" {
+			_ = s.store.MarkImportItem(a.actor(), batchID, index-1, store.ImportReceiptFailed, "", msg)
+		}
 	}
 	seen := make(map[string]int)
 	for i, entry := range entries {
 		idx := i + 1
 		if r.Context().Err() != nil {
+			if batchID != "" {
+				for rem := i; rem < len(entries); rem++ {
+					_ = s.store.MarkImportItem(a.actor(), batchID, rem, store.ImportReceiptUnknown, "", "客户端连接中断，结果待核对")
+				}
+			}
 			return // An already started rotation has been committed before moving on.
 		}
 		items, err := oauth.ParseImportedPayloads(string(entry), s.store.Now())
@@ -769,9 +818,15 @@ func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a a
 				ui.Email, ui.PlanType = saved.Email, saved.PlanType
 			}
 		}
+		if batchID != "" {
+			_ = s.store.MarkImportItem(a.actor(), batchID, i, store.ImportReceiptCommitted, id, "")
+		}
 		imported = append(imported, map[string]any{"index": idx, "accountId": id, "email": ui.Email, "planType": ui.PlanType})
 	}
 	resp := map[string]any{"ok": len(failed) == 0, "imported": imported, "failed": failed}
+	if batchID != "" {
+		resp["clientBatchId"] = batchID
+	}
 	status := http.StatusOK
 	if len(imported) == 0 {
 		status, resp["error"] = firstStatus, firstError
@@ -1352,7 +1407,7 @@ func (s *Server) handleGrantCreate(w http.ResponseWriter, r *http.Request, a aut
 		}
 	}
 	term := store.GrantTerm{Minutes: body.Minutes, FollowPoolExpiry: body.FollowPoolExpiry}
-	g, acc, pushed, err := s.coord.IssueGrantTerm(r.Context(), body.AccountID, body.DeviceID, kind, a.tenantID, term, a.actor())
+	res, err := s.coord.IssueGrantTermWithStatus(r.Context(), body.AccountID, body.DeviceID, kind, a.tenantID, term, a.actor())
 	if err != nil {
 		if errors.Is(err, store.ErrInvalid) || errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrForbidden) || errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrGenerationConflict) {
 			writeStoreErr(w, err)
@@ -1361,20 +1416,33 @@ func (s *Server) handleGrantCreate(w http.ResponseWriter, r *http.Request, a aut
 		writeErr(w, http.StatusBadGateway, oauth.SanitizeError(err))
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"id":               g.ID,
-		"status":           g.Status,
-		"generation":       acc.Generation,
-		"pushed":           pushed,
-		"endsAt":           store.FormatTime(g.EndsAt),
-		"followPoolExpiry": g.FollowPoolExpiry,
-	})
+	if res.DeliveryState == "prep_failed" || res.DeliveryState == "queue_full" {
+		s.errors.Record(r.Context(), "error", "grants", res.DeliveryReason, map[string]string{
+			"grantId":       res.Grant.ID,
+			"deviceId":      body.DeviceID,
+			"deliveryState": res.DeliveryState,
+		})
+	}
+	resp := map[string]any{
+		"id":               res.Grant.ID,
+		"status":           res.Grant.Status,
+		"generation":       res.Account.Generation,
+		"pushed":           res.Pushed,
+		"deliveryState":    res.DeliveryState,
+		"endsAt":           store.FormatTime(res.Grant.EndsAt),
+		"followPoolExpiry": res.Grant.FollowPoolExpiry,
+	}
+	if res.DeliveryReason != "" {
+		resp["deliveryReason"] = res.DeliveryReason
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleGrantRelease(w http.ResponseWriter, r *http.Request, a authCtx) {
 	id := r.PathValue("id")
 	var body struct {
-		Force bool `json:"force"`
+		Force          bool   `json:"force"`
+		ExpectedStatus string `json:"expectedStatus"`
 	}
 	if !decodeJSON(w, r, &body, 4096) {
 		return
@@ -1388,17 +1456,18 @@ func (s *Server) handleGrantRelease(w http.ResponseWriter, r *http.Request, a au
 			return
 		}
 	}
-	status, g, err := s.store.ReleaseGrant(id, a.tenantID, body.Force, a.actor())
+	status, g, err := s.store.ReleaseGrantExpected(id, a.tenantID, body.Force, strings.TrimSpace(body.ExpectedStatus), a.actor())
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	delivery := hub.SendOffline
 	switch status {
 	case store.GrantStatusRevoked:
 		if g.PreviousStatus == store.GrantStatusStandby {
-			s.hub.Send(g.DeviceID, hub.ServerMessage{Type: "grants_updated"})
+			delivery = s.hub.SendWithStatus(g.DeviceID, hub.ServerMessage{Type: "grants_updated"})
 		} else {
-			s.hub.Send(g.DeviceID, hub.ServerMessage{
+			delivery = s.hub.SendWithStatus(g.DeviceID, hub.ServerMessage{
 				Type:      "wipe",
 				GrantID:   g.ID,
 				AccountID: g.AccountID,
@@ -1406,16 +1475,21 @@ func (s *Server) handleGrantRelease(w http.ResponseWriter, r *http.Request, a au
 			})
 		}
 	case store.GrantStatusReturning:
-		s.coord.PushCurrentStateToDevice(g.DeviceID)
+		delivery = s.coord.PushCurrentStateToDeviceWithStatus(g.DeviceID)
 	case store.ModeLeaseLost:
-		s.hub.Send(g.DeviceID, hub.ServerMessage{
+		delivery = s.hub.SendWithStatus(g.DeviceID, hub.ServerMessage{
 			Type:      "wipe",
 			GrantID:   g.ID,
 			AccountID: g.AccountID,
 			Reason:    "独占租约已被强制收回",
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": status})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"status":        status,
+		"delivered":     delivery == hub.SendQueued,
+		"deliveryState": string(delivery),
+	})
 }
 
 func (s *Server) handleGrantRotate(w http.ResponseWriter, r *http.Request, a authCtx) {

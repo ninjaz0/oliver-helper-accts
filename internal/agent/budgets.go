@@ -30,9 +30,10 @@ type RemoteBudget struct {
 	ResetAt     int64  `json:"resetAt"`
 	CheckedAt   int64  `json:"checkedAt"`
 	Status      string `json:"status"`
-	WaitMessage string `json:"waitMessage,omitempty"`
-	NextCheckAt int64  `json:"nextCheckAt,omitempty"`
-	Warning     int    `json:"warning"`
+	WaitMessage   string `json:"waitMessage,omitempty"`
+	NextCheckAt   int64  `json:"nextCheckAt,omitempty"`
+	Warning       int    `json:"warning"`
+	ExhaustionSeq int64  `json:"exhaustionSeq,omitempty"`
 }
 
 type budgetCleanup struct {
