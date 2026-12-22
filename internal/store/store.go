@@ -279,6 +279,7 @@ func (s *Store) initialize() error {
 		{"exclusive_accounts", "login_verified", `ALTER TABLE exclusive_accounts ADD COLUMN login_verified INTEGER NOT NULL DEFAULT 0`},
 		{"tenants", "invited_by", `ALTER TABLE tenants ADD COLUMN invited_by TEXT NOT NULL DEFAULT ''`},
 		{"tenants", "invite_code", `ALTER TABLE tenants ADD COLUMN invite_code TEXT NOT NULL DEFAULT ''`},
+		{"tenants", "price_group", `ALTER TABLE tenants ADD COLUMN price_group TEXT NOT NULL DEFAULT ''`},
 		{"exclusive_accounts", "service_days", `ALTER TABLE exclusive_accounts ADD COLUMN service_days INTEGER NOT NULL DEFAULT 28 CHECK(service_days>0)`},
 		{"exclusive_accounts", "service_started_at", `ALTER TABLE exclusive_accounts ADD COLUMN service_started_at INTEGER NOT NULL DEFAULT 0`},
 	}, accessHealthColumns...) {

@@ -34,8 +34,10 @@ CREATE TABLE IF NOT EXISTS tenants (
     -- Set once at registration. invited_by is empty for official codes.
     invited_by TEXT NOT NULL DEFAULT '',
     invite_code TEXT NOT NULL DEFAULT '',
+    price_group TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_tenants_price_group ON tenants(price_group) WHERE price_group<>'';
 CREATE INDEX IF NOT EXISTS idx_tenants_invited ON tenants(invited_by) WHERE invited_by<>'';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_username ON tenants(username) WHERE username <> '';
 

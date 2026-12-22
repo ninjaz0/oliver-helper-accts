@@ -27,7 +27,7 @@ func (f *shopFixture) product(p Product) Product {
 	if p.RebateBP == 0 {
 		p.RebateBP = -1
 	}
-	id, err := f.st.SaveProduct(p, "platform")
+	id, err := f.st.SaveProduct(p, false, "platform")
 	exclusiveOK(f.t, err)
 	list, err := f.st.Products(true)
 	exclusiveOK(f.t, err)
@@ -613,4 +613,204 @@ func TestWalletLedgerIsFixed(t *testing.T) {
 		exclusiveOK(t, err)
 	}
 	f.wallet(u, 150, 0)
+}
+
+func (f *shopFixture) price(user, product string) (int64, bool) {
+	f.t.Helper()
+	list, err := f.st.ProductsFor(user)
+	exclusiveOK(f.t, err)
+	p := list[slices.IndexFunc(list, func(p Product) bool { return p.ID == product })]
+	return p.Price, p.Special
+}
+
+func (f *shopFixture) group(name string, prices map[string]int64, members ...string) string {
+	f.t.Helper()
+	id, err := f.st.SavePriceGroup(PriceGroup{Name: name, Prices: prices}, "platform")
+	exclusiveOK(f.t, err)
+	if len(members) > 0 {
+		n, err := f.st.AddGroupMembers(id, GroupMembers{IDs: members}, "platform")
+		exclusiveOK(f.t, err)
+		if n != int64(len(members)) {
+			f.t.Fatal(n)
+		}
+	}
+	return id
+}
+
+func TestPriceGroupsFixWhatMembersPay(t *testing.T) {
+	f := newShop(t)
+	old, fresh := f.user("old", ""), f.user("fresh", "")
+	f.fund(old, 50000, 0)
+	f.fund(fresh, 50000, 0)
+	p := f.plus(12000)
+	renew := f.product(Product{Effect: EffectRenew, Plan: "plus", Price: 12000})
+	g := f.group("老用户", map[string]int64{p.ID: 9000}, old)
+	groups, err := f.st.PriceGroups()
+	exclusiveOK(t, err)
+	if len(groups) != 1 || groups[0].Members != 1 || !slices.Equal(groups[0].Missing, []string{renew.Name}) {
+		t.Fatalf("%+v", groups)
+	}
+	_, err = f.st.SavePriceGroup(PriceGroup{ID: g, Version: 1, Name: "老用户", Prices: map[string]int64{p.ID: 9000, renew.ID: 8000}}, "platform")
+	exclusiveOK(t, err)
+	if groups, _ = f.st.PriceGroups(); groups[0].Missing != nil {
+		t.Fatal(groups[0].Missing)
+	}
+	if v, special := f.price(old, p.ID); v != 9000 || !special {
+		t.Fatal(v, special)
+	}
+	if v, special := f.price(fresh, p.ID); v != 12000 || special {
+		t.Fatal(v, special)
+	}
+	// Naming another group's price buys nothing, in either direction.
+	for u, price := range map[string]int64{fresh: 9000, old: 12000} {
+		_, err = f.st.PlaceOrder(u, OrderRequest{ProductID: p.ID, Price: price, Idem: "wrong"})
+		wantCode(t, err, "price_changed")
+	}
+	f.readyCard("a", "plus")
+	f.readyCard("b", "plus")
+	p.Price = 9000
+	a := f.buy(old, p, "")
+	p.Price = 12000
+	b := f.buy(fresh, p, "")
+	if a.Cash != 9000 || a.GroupName != "老用户" || b.Cash != 12000 || b.GroupName != "" {
+		t.Fatal(a.Cash, a.GroupName, b.Cash, b.GroupName)
+	}
+	list, _, err := f.st.Orders(old, "", 0, 5)
+	exclusiveOK(t, err)
+	if list[0].GroupName != "" {
+		t.Fatal("group shown to the user")
+	}
+	renew.Price = 8000
+	f.buy(old, renew, a.ID)
+	f.wallet(old, 50000-17000, 0)
+
+	// The normal price rises. Members still pay theirs, however long they pause.
+	p.Price, p.Version = 20000, 1
+	_, err = f.st.SaveProduct(p, false, "platform")
+	exclusiveOK(t, err)
+	f.now = f.now.Add(400 * day)
+	if v, _ := f.price(old, p.ID); v != 9000 {
+		t.Fatal(v)
+	}
+	if v, _ := f.price(fresh, p.ID); v != 20000 {
+		t.Fatal(v)
+	}
+}
+
+func TestPriceGroupSnapshotSurvivesRemoval(t *testing.T) {
+	f := newShop(t)
+	host := f.user("host", "")
+	code, err := f.st.CreateInvite(InviteInput{TenantID: host}, "platform")
+	exclusiveOK(t, err)
+	u := f.user("alice", code)
+	f.fund(u, 20000, 0)
+	p := f.plus(12000)
+	g := f.group("老用户", map[string]int64{p.ID: 5600}, u, host)
+	f.readyCard("card", "plus")
+	p.Price = 5600
+	o := f.buy(u, p, "")
+	n, err := f.st.RemoveGroupMembers(g, []string{u}, "platform")
+	exclusiveOK(t, err)
+	if v, special := f.price(u, p.ID); n != 1 || v != 12000 || special {
+		t.Fatal(n, v, special)
+	}
+	f.now = f.now.Add(14 * day)
+	exclusiveOK(t, f.st.ShopPass())
+	f.wallet(host, 0, 560) // 10% of what was paid
+	exclusiveOK(t, f.st.DeletePriceGroup(g, "platform"))
+	q, err := f.st.RefundOrder(o.ID, "", "platform")
+	exclusiveOK(t, err)
+	if q.Cash != 2800 {
+		t.Fatal(q)
+	}
+	if got := f.order(o.ID); got.GroupName != "老用户" {
+		t.Fatal("snapshot lost")
+	}
+}
+
+func TestPriceGroupInvitations(t *testing.T) {
+	f := newShop(t)
+	p := f.plus(12000)
+	host := f.user("host", "")
+	g := f.group("老用户", map[string]int64{p.ID: 9000}, host)
+	own, err := f.st.CreateInvite(InviteInput{TenantID: host}, "platform")
+	exclusiveOK(t, err)
+	if v, _ := f.price(f.user("friend", own), p.ID); v != 12000 {
+		t.Fatal("a personal invitation passed the price on", v)
+	}
+	for _, bad := range []InviteInput{{PriceGroup: g}, {PriceGroup: g, MaxUses: 5}, {PriceGroup: g, ExpiresAt: f.unix(day)},
+		{PriceGroup: g, MaxUses: 5, ExpiresAt: f.unix(day), TenantID: host}, {PriceGroup: "nope", MaxUses: 5, ExpiresAt: f.unix(day)}} {
+		if _, err := f.st.CreateInvite(bad, "platform"); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("%+v %v", bad, err)
+		}
+	}
+	good := InviteInput{PriceGroup: g, MaxUses: 5, ExpiresAt: f.unix(day)}
+	code, err := f.st.CreateInvite(good, "platform")
+	exclusiveOK(t, err)
+	if v, _ := f.price(f.user("veteran", code), p.ID); v != 9000 {
+		t.Fatal(v)
+	}
+	if err = f.st.UpdateInvite(own, good, true, "platform"); !errors.Is(err, ErrInvalid) {
+		t.Fatal("bound a personal code", err)
+	}
+	good.MaxUses = 0
+	if err = f.st.UpdateInvite(code, good, true, "platform"); !errors.Is(err, ErrInvalid) {
+		t.Fatal("lifted the limit of a bound code", err)
+	}
+	wantCode(t, f.st.DeletePriceGroup(g, "platform"), "group_in_use")
+	good.MaxUses = 5
+	exclusiveOK(t, f.st.UpdateInvite(code, good, false, "platform"))
+	exclusiveOK(t, f.st.DeletePriceGroup(g, "platform"))
+}
+
+func TestPriceGroupBulkAndKeepingOldPrices(t *testing.T) {
+	f := newShop(t)
+	p := f.plus(10000)
+	other := f.product(Product{Name: "other", Effect: EffectManual, Price: 700})
+	early := f.user("early", "")
+	cut := f.unix(time.Hour)
+	f.now = f.now.Add(2 * time.Hour)
+	late, vip := f.user("late", ""), f.user("vip", "")
+	special := f.group("VIP", map[string]int64{other.ID: 500}, vip)
+	g := f.group("早期用户", map[string]int64{p.ID: 8000})
+	n, err := f.st.AddGroupMembers(g, GroupMembers{RegisteredTo: cut}, "platform")
+	exclusiveOK(t, err)
+	if v, _ := f.price(early, p.ID); n != 1 || v != 8000 {
+		t.Fatal(n, v)
+	}
+	if n, err = f.st.AddGroupMembers(g, GroupMembers{RegisteredFrom: 1}, "platform"); err != nil || n != 1 {
+		t.Fatal("a selection by time moved a member of another group", n, err)
+	}
+	_, err = f.st.RemoveGroupMembers(g, []string{late}, "platform")
+	exclusiveOK(t, err)
+	for _, bad := range []GroupMembers{{}, {IDs: []string{late}, RegisteredTo: cut}, {RegisteredFrom: 9, RegisteredTo: 8}} {
+		if _, err = f.st.AddGroupMembers(g, bad, "platform"); !errors.Is(err, ErrInvalid) {
+			t.Fatal(bad, err)
+		}
+	}
+
+	p.Price = 15000
+	_, err = f.st.SaveProduct(p, true, "platform")
+	exclusiveOK(t, err)
+	newcomer := f.user("newcomer", "")
+	for u, want := range map[string]int64{early: 8000, late: 10000, vip: 10000, newcomer: 15000} {
+		if v, _ := f.price(u, p.ID); v != want {
+			t.Fatal(u, v, want)
+		}
+	}
+	if v, _ := f.price(vip, other.ID); v != 500 {
+		t.Fatal("left the other group", v)
+	}
+	groups, err := f.st.PriceGroups()
+	exclusiveOK(t, err)
+	if len(groups) != 3 || groups[slices.IndexFunc(groups, func(g PriceGroup) bool { return g.ID == special })].Prices[p.ID] != 10000 {
+		t.Fatalf("%+v", groups)
+	}
+	// A stale edit changes neither the price nor the groups.
+	p.Price = 30000
+	_, err = f.st.SaveProduct(p, true, "platform")
+	wantCode(t, err, "product_changed")
+	if again, _ := f.st.PriceGroups(); len(again) != 3 {
+		t.Fatal("groups changed")
+	}
 }

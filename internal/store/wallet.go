@@ -155,15 +155,17 @@ func (s *Store) WalletMismatches() ([]string, error) {
 // --- Invitations ---
 
 type InviteCode struct {
-	Code      string `json:"code"`
-	TenantID  string `json:"tenantId,omitempty"`
-	Owner     string `json:"owner,omitempty"`
-	Note      string `json:"note,omitempty"`
-	MaxUses   int64  `json:"maxUses"`
-	Used      int64  `json:"used"`
-	ExpiresAt string `json:"expiresAt,omitempty"`
-	Status    string `json:"status"`
-	CreatedAt string `json:"createdAt"`
+	Code     string `json:"code"`
+	TenantID string `json:"tenantId,omitempty"`
+	Owner    string `json:"owner,omitempty"`
+	Note     string `json:"note,omitempty"`
+	// PriceGroup is joined by everybody who registers with this official code.
+	PriceGroup string `json:"priceGroup,omitempty"`
+	MaxUses    int64  `json:"maxUses"`
+	Used       int64  `json:"used"`
+	ExpiresAt  string `json:"expiresAt,omitempty"`
+	Status     string `json:"status"`
+	CreatedAt  string `json:"createdAt"`
 }
 
 const inviteAlphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789" // no I, L, O, 0 or 1
@@ -187,14 +189,14 @@ func normalizeInvite(code string) string {
 var errInvite = &CodedError{Code: "invite_invalid", Msg: "邀请码无效或已停用", Kind: ErrInvalid}
 
 // useInviteTx claims one use. Every refusal reads the same on purpose.
-func useInviteTx(tx *sql.Tx, raw string, now int64) (code, inviter string, err error) {
+func useInviteTx(tx *sql.Tx, raw string, now int64) (code, inviter, group string, err error) {
 	code = normalizeInvite(raw)
 	err = tx.QueryRow(`UPDATE invite_codes SET used=used+1 WHERE code=? AND status='active' AND (max_uses=0 OR used<max_uses) AND (expires_at=0 OR expires_at>?)
- AND (tenant_id IS NULL OR EXISTS(SELECT 1 FROM tenants t WHERE t.id=tenant_id AND t.status='active')) RETURNING COALESCE(tenant_id,'')`, code, now).Scan(&inviter)
+ AND (tenant_id IS NULL OR EXISTS(SELECT 1 FROM tenants t WHERE t.id=tenant_id AND t.status='active')) RETURNING COALESCE(tenant_id,''),price_group`, code, now).Scan(&inviter, &group)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = errInvite
 	}
-	return code, inviter, err
+	return code, inviter, group, err
 }
 
 // ensureInviteTx gives a user the one personal code, unless there is one
@@ -209,7 +211,7 @@ func ensureInviteTx(tx *sql.Tx, tenant string, now int64) error {
 }
 
 func (s *Store) scanInvites(where string, args ...any) ([]InviteCode, error) {
-	rows, err := s.db.Query(`SELECT c.code,COALESCE(c.tenant_id,''),COALESCE(t.name,''),c.note,c.max_uses,c.used,c.expires_at,c.status,c.created_at
+	rows, err := s.db.Query(`SELECT c.code,COALESCE(c.tenant_id,''),COALESCE(t.name,''),c.note,c.price_group,c.max_uses,c.used,c.expires_at,c.status,c.created_at
  FROM invite_codes c LEFT JOIN tenants t ON t.id=c.tenant_id `+where+` ORDER BY c.created_at DESC,c.rowid DESC`, args...)
 	if err != nil {
 		return nil, err
@@ -219,7 +221,7 @@ func (s *Store) scanInvites(where string, args ...any) ([]InviteCode, error) {
 	for rows.Next() {
 		var c InviteCode
 		var exp, at int64
-		if err := rows.Scan(&c.Code, &c.TenantID, &c.Owner, &c.Note, &c.MaxUses, &c.Used, &exp, &c.Status, &at); err != nil {
+		if err := rows.Scan(&c.Code, &c.TenantID, &c.Owner, &c.Note, &c.PriceGroup, &c.MaxUses, &c.Used, &exp, &c.Status, &at); err != nil {
 			return nil, err
 		}
 		c.ExpiresAt, c.CreatedAt = FormatTime(exp), FormatTime(at)
@@ -231,15 +233,33 @@ func (s *Store) scanInvites(where string, args ...any) ([]InviteCode, error) {
 func (s *Store) InviteCodes() ([]InviteCode, error) { return s.scanInvites("") }
 
 type InviteInput struct {
-	TenantID  string `json:"tenantId"` // empty for an official code
-	Note      string `json:"note"`
-	MaxUses   int64  `json:"maxUses"`
-	ExpiresAt int64  `json:"expiresAt"`
+	TenantID   string `json:"tenantId"` // empty for an official code
+	PriceGroup string `json:"priceGroup"`
+	Note       string `json:"note"`
+	MaxUses    int64  `json:"maxUses"`
+	ExpiresAt  int64  `json:"expiresAt"`
 }
 
 func (in InviteInput) validate(now int64) error {
 	if in.MaxUses < 0 || in.MaxUses > 1_000_000 || len([]rune(in.Note)) > 100 || in.ExpiresAt < 0 || in.ExpiresAt != 0 && in.ExpiresAt <= now {
 		return fmt.Errorf("%w: 请检查邀请码的人数上限、备注和有效期", ErrInvalid)
+	}
+	if in.PriceGroup != "" && (in.TenantID != "" || in.MaxUses == 0 || in.ExpiresAt == 0) {
+		return fmt.Errorf("%w: 只有官方邀请码可以绑定价格组，并且必须设置人数上限和有效期", ErrInvalid)
+	}
+	return nil
+}
+
+func requireGroupTx(tx *sql.Tx, id string) error {
+	if id == "" {
+		return nil
+	}
+	var known bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM price_groups WHERE id=?)`, id).Scan(&known); err != nil {
+		return err
+	}
+	if !known {
+		return fmt.Errorf("%w: 价格组不存在", ErrInvalid)
 	}
 	return nil
 }
@@ -269,11 +289,14 @@ func (s *Store) CreateInvite(in InviteInput, actor string) (string, error) {
 			return "", err
 		}
 	}
+	if err = requireGroupTx(tx, in.PriceGroup); err != nil {
+		return "", err
+	}
 	code, err := newInviteCode()
 	if err != nil {
 		return "", err
 	}
-	if _, err = tx.Exec(`INSERT INTO invite_codes(code,tenant_id,note,max_uses,expires_at,created_at) VALUES(?,?,?,?,?,?)`, code, owner, strings.TrimSpace(in.Note), in.MaxUses, in.ExpiresAt, now); err != nil {
+	if _, err = tx.Exec(`INSERT INTO invite_codes(code,tenant_id,price_group,note,max_uses,expires_at,created_at) VALUES(?,?,?,?,?,?,?)`, code, owner, in.PriceGroup, strings.TrimSpace(in.Note), in.MaxUses, in.ExpiresAt, now); err != nil {
 		return "", err
 	}
 	if err = s.recordAuditTx(tx, in.TenantID, actor, "invite.create", "invite", code, strings.TrimSpace(in.Note), now); err != nil {
@@ -293,13 +316,23 @@ func (s *Store) UpdateInvite(code string, in InviteInput, enabled bool, actor st
 		return err
 	}
 	defer tx.Rollback()
+	if err = requireGroupTx(tx, in.PriceGroup); err != nil {
+		return err
+	}
+	var owned bool
+	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM invite_codes WHERE code=? AND tenant_id IS NOT NULL)`, code).Scan(&owned); err != nil {
+		return err
+	}
+	if owned && in.PriceGroup != "" {
+		return fmt.Errorf("%w: 用户的邀请码不能绑定价格组", ErrInvalid)
+	}
 	status := "disabled"
 	if enabled {
 		status = "active"
 	}
 	var tenant string
-	err = tx.QueryRow(`UPDATE invite_codes SET note=?,max_uses=?,expires_at=?,status=? WHERE code=? AND status<>'replaced' RETURNING COALESCE(tenant_id,'')`,
-		strings.TrimSpace(in.Note), in.MaxUses, in.ExpiresAt, status, code).Scan(&tenant)
+	err = tx.QueryRow(`UPDATE invite_codes SET note=?,price_group=?,max_uses=?,expires_at=?,status=? WHERE code=? AND status<>'replaced' RETURNING COALESCE(tenant_id,'')`,
+		strings.TrimSpace(in.Note), in.PriceGroup, in.MaxUses, in.ExpiresAt, status, code).Scan(&tenant)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("%w: 邀请码不存在或已更换", ErrNotFound)
 	}

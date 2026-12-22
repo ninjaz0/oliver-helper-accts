@@ -24,7 +24,21 @@ CREATE TABLE IF NOT EXISTS shop_products (
     updated_at INTEGER NOT NULL
 );
 
--- name to rebate_bp are a snapshot. Later product edits never change an order.
+-- Fixed prices for some users. A product without a row costs the normal price.
+CREATE TABLE IF NOT EXISTS price_groups (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS group_prices (
+    group_id TEXT NOT NULL REFERENCES price_groups(id) ON DELETE CASCADE,
+    product_id TEXT NOT NULL REFERENCES shop_products(id),
+    price INTEGER NOT NULL CHECK(price>0),
+    PRIMARY KEY(group_id, product_id)
+);
+
+-- name to group_name are a snapshot. Later product edits never change an order.
 CREATE TABLE IF NOT EXISTS shop_orders (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT NOT NULL UNIQUE,
@@ -35,6 +49,9 @@ CREATE TABLE IF NOT EXISTS shop_orders (
     plan TEXT NOT NULL,
     days INTEGER NOT NULL,
     rebate_bp INTEGER NOT NULL,
+    group_id TEXT NOT NULL DEFAULT '',
+    group_name TEXT NOT NULL DEFAULT '',
+    -- cash+bonus is the price that was agreed.
     cash INTEGER NOT NULL CHECK(cash>=0),
     bonus INTEGER NOT NULL CHECK(bonus>=0),
     refunded_cash INTEGER NOT NULL DEFAULT 0 CHECK(refunded_cash BETWEEN 0 AND cash),
@@ -122,6 +139,8 @@ CREATE TABLE IF NOT EXISTS invite_codes (
     code TEXT PRIMARY KEY,
     -- NULL for codes issued by the administrator. Those earn no rebate.
     tenant_id TEXT REFERENCES tenants(id),
+    -- Only official codes put new users into a price group.
+    price_group TEXT NOT NULL DEFAULT '' CHECK(price_group='' OR tenant_id IS NULL AND max_uses>0 AND expires_at>0),
     note TEXT NOT NULL DEFAULT '',
     max_uses INTEGER NOT NULL DEFAULT 0 CHECK(max_uses>=0),
     used INTEGER NOT NULL DEFAULT 0,

@@ -39,6 +39,8 @@ type Product struct {
 	// Stock and Waiting describe exclusive cards of this plan right now.
 	Stock   int64 `json:"stock"`
 	Waiting int64 `json:"waiting"`
+	// Special marks a price that only this user's group has.
+	Special bool `json:"special,omitempty"`
 }
 
 func (p *Product) validate() error {
@@ -103,8 +105,28 @@ func (s *Store) Products(all bool) ([]Product, error) {
 	return out, rows.Err()
 }
 
+// ProductsFor lists what a user can buy at the prices that user pays. Nothing
+// about other prices or the shop's margins is included.
+func (s *Store) ProductsFor(tenant string) ([]Product, error) {
+	list, err := s.Products(false)
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		p := &list[i]
+		var group string
+		if p.Price, group, _, err = priceFor(s.db, tenant, p.ID, p.Price); err != nil {
+			return nil, err
+		}
+		p.Special = group != ""
+		p.RebateBP, p.Version, p.Sort = 0, 0, 0
+	}
+	return list, nil
+}
+
 // SaveProduct creates a product, or replaces the version the caller has read.
-func (s *Store) SaveProduct(p Product, actor string) (string, error) {
+// keepOld lets the users registered today keep the old price when it rises.
+func (s *Store) SaveProduct(p Product, keepOld bool, actor string) (string, error) {
 	if err := p.validate(); err != nil {
 		return "", err
 	}
@@ -120,6 +142,13 @@ func (s *Store) SaveProduct(p Product, actor string) (string, error) {
 		_, err = tx.Exec(`INSERT INTO shop_products(id,name,description,price,effect,plan,days,rebate_bp,max_per_user,allow_queue,listed,sort,created_at,updated_at)
  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, p.ID, p.Name, p.Description, p.Price, p.Effect, p.Plan, p.Days, p.RebateBP, p.MaxPerUser, p.AllowQueue, p.Listed, p.Sort, now, now)
 	} else {
+		var old int64
+		if err = tx.QueryRow(`SELECT price FROM shop_products WHERE id=? AND version=?`, p.ID, p.Version).Scan(&old); err == nil && keepOld && p.Price > old {
+			err = s.keepOldPriceTx(tx, p, old, actor, now)
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
 		var res sql.Result
 		res, err = tx.Exec(`UPDATE shop_products SET name=?,description=?,price=?,effect=?,plan=?,days=?,rebate_bp=?,max_per_user=?,allow_queue=?,listed=?,sort=?,version=version+1,updated_at=?
  WHERE id=? AND version=?`, p.Name, p.Description, p.Price, p.Effect, p.Plan, p.Days, p.RebateBP, p.MaxPerUser, p.AllowQueue, p.Listed, p.Sort, now, p.ID, p.Version)
@@ -157,6 +186,7 @@ type Order struct {
 	CardID        string `json:"cardId,omitempty"`
 	CardEmail     string `json:"cardEmail,omitempty"`
 	Reissue       bool   `json:"reissue,omitempty"`
+	GroupName     string `json:"groupName,omitempty"`
 	PaidAt        string `json:"paidAt"`
 	StartedAt     string `json:"startedAt,omitempty"`
 	EndsAt        string `json:"endsAt,omitempty"`
@@ -169,13 +199,13 @@ type Order struct {
 }
 
 const orderColumns = `o.seq,o.id,o.tenant_id,o.product_id,o.name,o.effect,o.plan,o.days,o.rebate_bp,o.cash,o.bonus,o.refunded_cash,o.refunded_bonus,
-o.status,o.parent_id,o.card_id,o.reissue,o.paid_at,o.started_at,o.ends_at,o.paused_at,o.closed_at`
+o.status,o.parent_id,o.card_id,o.reissue,o.group_name,o.paid_at,o.started_at,o.ends_at,o.paused_at,o.closed_at`
 
 func scanOrder(row interface{ Scan(...any) error }, extra ...any) (Order, error) {
 	var o Order
 	var closed int64
 	err := row.Scan(append([]any{&o.Seq, &o.ID, &o.TenantID, &o.ProductID, &o.Name, &o.Effect, &o.Plan, &o.Days, &o.rebateBP, &o.Cash, &o.Bonus, &o.RefundedCash, &o.RefundedBonus,
-		&o.Status, &o.ParentID, &o.CardID, &o.Reissue, &o.paid, &o.started, &o.ends, &o.paused, &closed}, extra...)...)
+		&o.Status, &o.ParentID, &o.CardID, &o.Reissue, &o.GroupName, &o.paid, &o.started, &o.ends, &o.paused, &closed}, extra...)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return o, fmt.Errorf("%w: 订单不存在", ErrNotFound)
 	}
@@ -209,7 +239,7 @@ func (s *Store) Orders(tenant, status string, before int64, limit int) ([]Order,
 		}
 		o.TenantName, o.CardEmail, o.Ahead = name, email, ahead
 		if tenant != "" {
-			o.TenantID, o.TenantName = "", ""
+			o.TenantID, o.TenantName, o.GroupName = "", "", ""
 		}
 		out, next = append(out, o), o.Seq
 	}
@@ -306,6 +336,10 @@ func (s *Store) PlaceOrder(tenant string, in OrderRequest) (Order, error) {
 	if err != nil {
 		return Order{}, err
 	}
+	var groupID, groupName string
+	if p.Price, groupID, groupName, err = priceFor(tx, tenant, p.ID, p.Price); err != nil {
+		return Order{}, err
+	}
 	if p.Price != in.Price {
 		return Order{}, shopConflict("price_changed", "商品价格已更新，请确认后重新下单")
 	}
@@ -362,8 +396,8 @@ func (s *Store) PlaceOrder(tenant string, in OrderRequest) (Order, error) {
 	if w.Cash < o.Cash {
 		return Order{}, shopConflict("insufficient_balance", fmt.Sprintf("余额不足，还差 %s 元", Yuan(o.Cash-w.Cash)))
 	}
-	if _, err = tx.Exec(`INSERT INTO shop_orders(id,tenant_id,product_id,name,effect,plan,days,rebate_bp,cash,bonus,status,parent_id,paid_at,idem)
- VALUES(?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)`, o.ID, tenant, p.ID, p.Name, p.Effect, p.Plan, p.Days, o.rebateBP, o.Cash, o.Bonus, in.ParentID, now, in.Idem); err != nil {
+	if _, err = tx.Exec(`INSERT INTO shop_orders(id,tenant_id,product_id,name,effect,plan,days,rebate_bp,group_id,group_name,cash,bonus,status,parent_id,paid_at,idem)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)`, o.ID, tenant, p.ID, p.Name, p.Effect, p.Plan, p.Days, o.rebateBP, groupID, groupName, o.Cash, o.Bonus, in.ParentID, now, in.Idem); err != nil {
 		return Order{}, err
 	}
 	if _, err = moveWalletTx(tx, walletMove{tenant: tenant, kind: "order", ref: o.ID, note: p.Name, actor: actor, cash: -o.Cash, bonus: -o.Bonus}, now); err != nil {
