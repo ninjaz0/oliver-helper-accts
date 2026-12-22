@@ -680,6 +680,7 @@ func TestBusyDatabasesRefuseReports(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			defer lock.Close()
 			if busy == "accts.db" {
 				// Readers do not wait for another process, only for the shared
 				// connection of this one.
@@ -764,7 +765,7 @@ func TestObservationSwitchedOff(t *testing.T) {
 			t.Fatalf("%s: %+v, %v", name, off, err)
 		}
 		e.refused(in, "401 ticket")
-		for _, path := range []string{"/api/admin/egress/current?deviceIds=" + d.id, "/api/admin/egress/history?tenantId=" + e.device.TenantID} {
+		for _, path := range []string{"/api/admin/egress/current?deviceIds=" + d.id, "/api/admin/egress/history?tenantId=" + e.device.TenantID, "/api/admin/egress/views"} {
 			if out, _ := e.admin(path, 200); out["enabled"] != false || out["devices"] != nil || out["records"] != nil {
 				t.Fatalf("%s: %s: %v", name, path, out)
 			}
@@ -772,6 +773,9 @@ func TestObservationSwitchedOff(t *testing.T) {
 	}
 	// Not configured at all, as on a server without this feature.
 	e.Server.egress = nil
+	if out, _ := e.admin("/api/admin/egress/views", 200); out["enabled"] != false || len(out["views"].([]any)) != 0 {
+		t.Fatalf("unconfigured: %+v", out)
+	}
 	d.post(egress.SessionPath, egress.SessionRequest{}, 200)
 	d.post(egress.EndPath, egress.EndRequest{Session: "es_1"}, 200)
 	e.admin("/api/admin/egress/current?deviceIds="+d.id, 200)
@@ -782,6 +786,29 @@ func TestObservationSwitchedOff(t *testing.T) {
 	e.Server.egress = newEgressServer(&EgressConfig{Enabled: true, Entries: map[egress.Family]string{egress.V4: "https://v4.accts.test"}})
 	if out, _ := e.admin("/api/admin/egress/current?deviceIds="+d.id, 200); out["enabled"] != true || out["problem"] == "" || out["devices"] != nil {
 		t.Fatalf("broken store: %v", out)
+	}
+}
+
+func TestEgressViewsSurviveSwitchOff(t *testing.T) {
+	e := newEgressEnv(t)
+	status := func(enabled, anyViews bool) {
+		t.Helper()
+		out, header := e.admin("/api/admin/egress/views?summary=1", 200)
+		if len(out) != 2 || out["enabled"] != enabled || out["hasViews"] != anyViews || !strings.Contains(header.Get("Cache-Control"), "no-store") {
+			t.Fatalf("expected only enabled=%t and hasViews=%t, got %v, %v", enabled, anyViews, out, header)
+		}
+	}
+	status(true, false)
+	e.reopen(func(c *EgressConfig) { c.Enabled = false })
+	status(false, false)
+	e.reopen(nil)
+	e.admin("/api/admin/egress/current?deviceIds="+e.device.ID, 200)
+	status(true, true)
+	e.reopen(func(c *EgressConfig) { c.Enabled = false })
+	status(false, true)
+	off, _ := e.admin("/api/admin/egress/views", 200)
+	if off["enabled"] != false || len(off["views"].([]any)) != 1 {
+		t.Fatalf("past views must remain available: %v", off)
 	}
 }
 
@@ -1060,7 +1087,7 @@ func TestEveryAccessLeavesARecord(t *testing.T) {
 	e.web("", "/api/admin/egress/views", 401)
 	views, _ := e.web("first-session", "/api/admin/egress/views", 200)
 	latest := views["views"].([]any)[0].(map[string]any)
-	if len(views["views"].([]any)) != 5 || latest["action"] != "egress.view_history" || latest["detail"] != "已拒绝" || latest["targetId"] != d.id || latest["at"] == "" {
+	if views["enabled"] != true || len(views["views"].([]any)) != 5 || latest["action"] != "egress.view_history" || latest["detail"] != "已拒绝" || latest["targetId"] != d.id || latest["at"] == "" {
 		t.Fatalf("listed views: %v", views)
 	}
 	snap, err := e.store.BuildSnapshot("platform", "", "", func(string) bool { return false })

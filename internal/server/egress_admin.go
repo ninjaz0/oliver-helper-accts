@@ -367,12 +367,23 @@ func (s *Server) handleEgressViews(w http.ResponseWriter, r *http.Request, _ aut
 	w.Header().Set("Cache-Control", "private, no-store")
 	ctx, cancel := context.WithTimeout(r.Context(), egressReadDeadline)
 	defer cancel()
-	views, err := s.store.EgressViews(ctx, egressViewsListed)
+	// The general audit tab needs only the visibility of the views tab.
+	// Read the actual list only when the administrator selects that tab.
+	summary := r.URL.Query().Get("summary") == "1"
+	limit := egressViewsListed
+	if summary {
+		limit = 1
+	}
+	views, err := s.store.EgressViews(ctx, limit)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"views": views})
+	if summary {
+		writeJSON(w, http.StatusOK, map[string]bool{"enabled": s.egress.enabled(), "hasViews": len(views) > 0})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": s.egress.enabled(), "views": views})
 }
 
 func egressReadFailed(w http.ResponseWriter, what string, err error) {
