@@ -1,5 +1,5 @@
 // login.js — login window (docs/desktop-ui-design.md §6.3).
-import { reportButton, icon, brand, spinner, call, on, applyEnv, installGuards, finishBoot } from './ui.js';
+import { reportButton, icon, brand, spinner, call, onWindow, createSession, isMac, installGuards, finishBoot } from './ui.js';
 
 const $ = (id) => document.getElementById(id);
 const form = $('form');
@@ -10,19 +10,60 @@ const errorEl = $('error');
 const submit = $('submit');
 const skip = $('skip');
 
-$('brand').append(brand(48));
+$('brand').append(brand(24));
 eye.append(icon('eye'));
 
-let busy = false;
+const server = $('server');
+let busy = false, touched = false, active = true, round = 0, timer, targetKey;
+const session = createSession(render);
+function clearPassword() {
+  clearTimeout(timer);
+  setReveal(false);
+  pass.value = '';
+}
+function displayTarget() {
+  $('target').textContent = '登录至 ' + (server.value.trim() || '（未设置）');
+}
+function render() {
+  if (!active) return;
+  const snap = session.snap;
+  $('reopen').textContent = '可从' + (isMac() ? '菜单栏' : '系统托盘') + '随时重新打开';
+  $('retry').hidden = !session.readError;
+  if (session.readError || !snap) {
+    submit.disabled = true;
+    $('source').textContent = session.readError || session.coreError || '正在核实…';
+    return;
+  }
+  const key = JSON.stringify([snap.serverUrl, snap.serverEditable, snap.serverSource, snap.enrolled,
+    snap.config?.bindingId, snap.config?.username, snap.view.lifecycle?.readOnly]);
+  if (key !== targetKey) {
+    if (targetKey) clearPassword();
+    targetKey = key;
+    server.value = snap.serverUrl || '';
+    $('address').hidden = !snap.serverEditable;
+    $('address').open = !!snap.serverEditable && !server.value;
+    if (!touched) user.value = snap.config?.username || '';
+    displayTarget();
+  }
+  const source = { bound: '设备已绑定', environment: '环境配置', configured: '本机配置', default: '默认站点',
+    unconfirmed: '请核对站点后登录', unset: '未配置站点' };
+  $('source').textContent = (source[snap.serverSource] || '系统配置') +
+    (snap.serverEditable ? '' : ' · 地址只读，需先解除绑定或联系管理员');
+  if (snap.view.lifecycle?.readOnly) $('source').textContent = snap.view.lifecycle.readOnlyText || '只读模式，暂时无法登录';
+  submit.disabled = busy || !!snap.view.lifecycle?.readOnly || (!snap.serverEditable && !snap.serverUrl);
+}
 
 function setError(text, field) {
   errorEl.replaceChildren();
   user.classList.remove('is-invalid');
   pass.classList.remove('is-invalid');
+  server.classList.remove('is-invalid');
+  server.removeAttribute('aria-invalid');
   user.removeAttribute('aria-invalid');
   pass.removeAttribute('aria-invalid');
   if (!text) return;
   errorEl.append(icon('alert-circle'), Object.assign(document.createElement('span'), { textContent: text, title: text }), reportButton(text, 'login'));
+  errorEl.scrollIntoView({ block: 'nearest' });
   if (field) {
     field.classList.add('is-invalid');
     field.setAttribute('aria-invalid', 'true');
@@ -34,7 +75,7 @@ function setBusy(on) {
   user.disabled = on;
   pass.disabled = on;
   eye.disabled = on;
-  skip.disabled = on;
+  server.disabled = on;
   submit.disabled = on;
   submit.classList.toggle('is-busy', on);
   submit.setAttribute('aria-busy', on ? 'true' : 'false');
@@ -47,6 +88,8 @@ function setBusy(on) {
 }
 
 function setReveal(show) {
+  clearTimeout(timer);
+  if (show) timer = setTimeout(() => setReveal(false), 15000);
   pass.type = show ? 'text' : 'password';
   const label = show ? '隐藏密码' : '显示密码';
   eye.setAttribute('aria-label', label);
@@ -54,57 +97,77 @@ function setReveal(show) {
   eye.replaceChildren(icon(show ? 'eye-off' : 'eye'));
 }
 
+function clearRound() {
+  round++;
+  active = false;
+  clearPassword();
+  setError('');
+  user.value = server.value = '';
+  targetKey = null;
+  touched = false;
+  $('target').textContent = '正在核实登录站点…';
+  $('address').hidden = true;
+  submit.disabled = true;
+}
+
 function close() {
-  call('close_window', { window: 'login' }).catch(() => {});
+  clearRound();
+  const closing = round;
+  call('close_window', { window: 'login' }).catch(() => {
+    if (round === closing && !active) reset();
+  });
 }
 
 function reset() {
-  if (busy) return;
-  setError('');
-  pass.value = '';
-  setReveal(false);
-  call('get_snapshot').then((snap) => {
-    const name = snap && snap.config && snap.config.username;
-    if (name && !user.value) user.value = name;
-  }).catch(() => {}).finally(focusFirst);
+  clearRound();
+  active = true;
+  session.snap = null;
+  session.refresh();
 }
 
-function focusFirst() {
-  if (busy) return;
-  if (user.value) pass.focus();
-  else user.focus();
+function validAddress(value) {
+  try {
+    const u = new URL(value);
+    return /^https:\/\/[^/]+/i.test(value) && !/[\s\\?#]|^https:\/\/[^/]*@|^https:\/\/[^/]*:(?:\/|$)/i.test(value) &&
+      !!u.hostname && u.port !== '0' && !u.username && !u.password;
+  } catch { return false; }
+}
+
+function fail(message, field = pass) {
+  clearPassword();
+  if (active && document.hasFocus()) pass.focus();
+  setError(message, field);
 }
 
 async function doLogin() {
-  if (busy) return;
-  const username = user.value.trim();
-  const password = pass.value;
-  if (!username) {
-    setError('请输入账号', user);
-    user.focus();
-    return;
+  setReveal(false);
+  if (busy || !active) { clearPassword(); return; }
+  const username = user.value.trim(), password = pass.value, serverUrl = server.value.trim();
+  const snap = session.snap;
+  if (submit.disabled || !snap) return fail('请先核实登录站点');
+  if (snap.serverEditable && !validAddress(serverUrl)) {
+    $('address').open = true;
+    return fail('请输入有效的 HTTPS 地址，不含用户信息、查询参数和片段。', server);
   }
-  if (!password) {
-    setError('请输入密码', pass);
-    pass.focus();
-    return;
-  }
+  if (!username) return fail('请输入账号', user);
+  if (!password) return fail('请输入密码');
+  const turn = round;
   setError('');
   setBusy(true);
+  clearPassword();
   try {
-    await call('login', { username, password });
-    pass.value = '';
-    setBusy(false);
-    close();
+    if (snap.serverEditable) await call('login_at_server', { serverUrl, username, password });
+    else await call('login', { username, password });
+    if (turn === round) close();
   } catch (e) {
-    setBusy(false);
-    const msg = e.message || '登录失败，请稍后重试。';
-    const bad = msg.includes('账号或密码');
-    setError(msg, bad ? pass : null);
-    if (bad) {
-      pass.select();
-      pass.focus();
+    if (turn === round) {
+      setBusy(false);
+      fail(e.message || '登录失败，请稍后重试。');
     }
+  } finally {
+    setBusy(false);
+    submit.disabled = true;
+    if (active) render();
   }
 }
 
@@ -125,8 +188,15 @@ pass.addEventListener('keydown', (e) => {
     doLogin();
   }
 });
-for (const field of [user, pass]) {
+form.addEventListener('focusin', e => { if (e.target !== user) touched = true; });
+user.addEventListener('compositionstart', () => { touched = true; });
+server.addEventListener('input', () => {
+  clearPassword();
+  displayTarget();
+});
+for (const field of [user, pass, server]) {
   field.addEventListener('input', () => {
+    touched = true;
     if (errorEl.childNodes.length) setError('');
   });
 }
@@ -136,20 +206,18 @@ eye.addEventListener('click', () => {
 });
 skip.addEventListener('click', close);
 
-installGuards({
-  onEscape() { if (!busy) close(); },
-  onCloseShortcut() { if (!busy) close(); },
+installGuards({ onEscape: close, onCloseShortcut: close });
+window.addEventListener('blur', () => setReveal(false));
+document.addEventListener('visibilitychange', () => { if (document.hidden) clearPassword(); });
+$('retry').addEventListener('click', () => session.refresh());
+onWindow('ui:hidden', clearRound);
+onWindow('ui:reset', reset);
+onWindow('ui:shown', () => {
+  if (!active) reset();
+  if (!busy && !touched) (user.value ? pass : user).focus();
+  if (!session.snap && session.readError) session.refresh();
 });
-
-on('ui:env', (env) => applyEnv(env));
-on('ui:reset', reset);
-on('ui:shown', focusFirst);
-
-(async () => {
-  try {
-    applyEnv(await call('get_desktop_state'));
-  } catch { /* boot.js already applied the URL parameters */ }
-  reset();
-  call('ui_ready', { window: 'login', width: window.innerWidth, height: window.innerHeight }).catch(() => {});
-  finishBoot();
-})();
+reset();
+session.refreshDesktop();
+call('ui_ready', { window: 'login', width: window.innerWidth, height: window.innerHeight }).catch(() => {});
+finishBoot();

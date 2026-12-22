@@ -1,6 +1,6 @@
 // popover.js — tray popover (docs/desktop-ui-design.md §6.1).
 import {
-  h, fill, brand, btn, call, on, reconcile, setDrawer, preserveFocus, spinner,
+  h, fill, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, reconcile, setDrawer, preserveFocus, spinner,
   statusPill, budgetRows, accountRow, groupHeader, swapChip, confirmDrawer, swapDrawer,
   NoticeQueue, noticeSlot, renderNoticeSlot, renderUpdateBar,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
@@ -18,7 +18,16 @@ const S = {
 
 const session = createSession(render);
 const notices = new NoticeQueue(render);
-const exclusive = createExclusiveCard({ op, onError: (text) => notices.error(text), redraw: render });
+session.onWarning = text => notices.error(text);
+const quitLocked = () => quit.open || quit.loading || !!quit.busy || quit.quitting;
+const op = createOperation(S, session, notices, render, key => {
+  if (quitLocked()) return true;
+  if (!S.drawer) return false;
+  if (S.drawer.type === 'switch') return key !== 'switch:' + S.drawer.item.id;
+  return key !== (S.drawer === 'stop' ? S.stop?.key : S.drawer);
+});
+
+const exclusive = createExclusiveCard({ op, confirmExit: run => openStop('exclusive-logout', run), refresh: () => session.refresh(), onError: (text) => notices.error(text), redraw: render });
 
 const pop = document.querySelector('.popover');
 const head = document.getElementById('head');
@@ -32,10 +41,10 @@ const crashBanner = h('div', { class:'notice notice--warn crash-banner', hidden:
 head.after(crashBanner);
 async function refreshCrashes() {
   crashBanner.hidden = true;
-  if (session.snap?.config?.autoSendCrashReports) return;
+  const epoch = session.epoch;
   try {
     const list = await call('get_pending_crashes');
-    if (!list?.length) return;
+    if (!list?.length || epoch !== session.epoch) return;
     fill(crashBanner, h('div', { class:'notice__body' }, 'Oliver ACCTS 上次意外退出'),
       h('div', { class:'notice__end' },
         btn({ label:'发送报告', variant:'ghost', size:'sm', onClick:() =>
@@ -55,7 +64,7 @@ const returnDrawer = confirmDrawer({
   key: 'ret', gapless: true, text: '将上传最新凭据并恢复原登录。', confirmLabel: '确认归还', busyLabel: '归还中…',
   onConfirm: doReturn, onCancel: closeDrawers,
 });
-document.getElementById('return-drawer').replaceWith(returnDrawer.el);
+document.getElementById('return-drawer').remove();
 
 const switchDrawer = confirmDrawer({
   key: 'sw', text: '将先归还当前账号，再切换到目标账号。', confirmLabel: '归还并切换', busyLabel: '切换中…',
@@ -64,11 +73,12 @@ const switchDrawer = confirmDrawer({
 const swap = swapDrawer({ onSubmit: doSwap, onCancel: closeDrawers });
 
 // Quit confirmation (contract §3/§4): a gapless drawer under the footer power button.
-const quit = createQuitFlow(onQuitChange);
+const quit = createQuitFlow(onQuitChange, session, () => !!S.busy || !!S.bgBusy);
 const quitPanel = h('div', { class: 'drawer__panel', role: 'group', 'aria-label': '退出 Oliver ACCTS' });
 const quitDrawer = h('div', { class: 'drawer drawer--gapless drawer--quit' }, h('div', { class: 'drawer__inner' }, quitPanel));
 quitDrawer.inert = true;
-document.getElementById('quit-drawer').replaceWith(quitDrawer);
+const overlay = h('div', { class: 'pop-confirm', hidden: true, role: 'dialog', 'aria-modal': 'true', 'aria-label': '确认操作' });
+document.getElementById('quit-drawer').replaceWith(overlay);
 session.onQuitRequested = (p) => {
   if (!p.window || p.window === 'popover') quit.start();
 };
@@ -84,10 +94,24 @@ function render() {
   const v = session.view;
   const lc = lifecycleOf(v);
   const ro = isReadOnly(v);
+  if (S.identity !== identityKey(snap)) {
+    S.identity = identityKey(snap);
+    swap.input.value = '';
+    exclusive.hide();
+  }
+  quit.validate();
+  if (S.drawer && S.drawer !== 'quit' && S.binding !== confirmationKey(snap, S.drawer.item)) {
+    closeDrawers(true);
+    if (!S.busy) {
+      notices.error('账号或授权状态已变化，请重新确认');
+      return;
+    }
+  }
   renderHead(v);
   // Read-only rejects every write (contract §4): a confirm drawer left open would only fail.
   if ((ro || lc.conflicts?.length) && S.drawer && S.drawer !== 'quit') closeDrawers(true, true);
-  const list = notices.items(v, session.coreError, { exclude: lifecycleTexts(lc), readOnly: ro });
+  const list = notices.items(v, session.coreError, { identity: identityKey(snap), batch: snap?.grant?.generation, exclude: lifecycleTexts(lc), readOnly: ro });
+  if (session.readError) list.unshift({ id: 'retry', text: session.readError, tone: 'warn', actionLabel: '重试', onAction: () => session.refresh() });
   renderNoticeSlot(slot, list, notices.page, noticeHandlers);
   renderLifecycle(life, v, {
     busy: S.busy, hintPlaced: !!hintRowId(v), exportLabel: '导出诊断', handlers: lifeHandlers,
@@ -95,15 +119,19 @@ function render() {
   renderCard(snap, v);
   renderActions(snap, v);
   renderUpdateBar(updateBar, session.update, {
-    disabled: ro,
-    apply: () => call('apply_update_now').catch((e) => notices.error(e.message)),
-    details: () => call('open_window', { window: 'settings', tab: 'general', section: 'update' }).catch(() => {}),
+    disabled: ro || !!S.busy || quitLocked(),
+    apply: () => op('apply-update', () => session.updateNow('apply_update_now')),
+    details: () => call('open_window', { window: 'settings', tab: 'general', section: 'update' }).catch(e => notices.error(e.message)),
   });
   renderFoot(snap, ro);
   renderQuit(lc);
-  returnDrawer.render();
-  switchDrawer.render();
+  returnDrawer.render(S.drawer === 'stop'
+    ? { text: accountSummary(snap) + '。将停止本机托管并尝试恢复原登录。', confirmLabel: '确认停止' }
+    : { text: accountSummary(snap) + '。将上传最新凭据并恢复原登录。', confirmLabel: '确认归还' });
+  switchDrawer.render({ text: accountSummary(snap, S.drawer?.item) +
+    (v?.hasActiveLease ? '。将先归还当前租约。' : '。确认切换？'), confirmLabel: v?.hasActiveLease ? '归还并切换' : '确认切换' });
   swap.render();
+  if (S.drawer) slot.inert = true;
 }
 
 /** Row under which the long-offline hint goes: the active cloud account, unless a pending-return card carries it. */
@@ -137,19 +165,18 @@ function renderHead(v) {
 }
 
 function rowsFor(items, v, listEl) {
-  const locked = !!S.busy || accountsLocked(v);
+  const locked = !!S.busy || quitLocked() || accountsLocked(v);
   listEl.classList.toggle('is-locked', locked);
   const hintId = hintRowId(v);
   const nodes = [];
   for (const item of items) {
     nodes.push(accountRow(item, {
       mode: 'popover',
-      disabled: accountsLocked(v),
+      disabled: locked || item.isActive,
       switching: S.busy === 'switch:' + item.id,
       onClick: onRowClick,
     }));
     if (item.id === hintId) nodes.push(acctHint(lifecycleOf(v).longOfflineHint));
-    if (S.drawer && S.drawer.type === 'switch' && S.drawer.item.id === item.id) nodes.push(switchDrawer.el);
   }
   preserveFocus(listEl, () => reconcile(listEl, nodes));
   return listEl;
@@ -181,7 +208,7 @@ function renderCard(snap, v) {
       onClick: () => toggleDrawer('swap'),
     });
     if (cloud.length || chip) nodes.push(groupHeader(v.chooseHostingAccount ? '云端 · 选择账号开启托管' : '云端', chip));
-    if (chip) nodes.push(swap.el);
+
     nodes.push(...budgetRows(v));
     if (cloud.length) nodes.push(rowsFor(cloud, v, cloudList));
     else nodes.push(h('div', { class: 'list-empty' }, snap.cloudListHint || '暂无可用账号'));
@@ -203,14 +230,14 @@ function renderActions(snap, v) {
     label: a.label,
     icon: actionIcon(a),
     variant: a.prominent ? 'primary' : 'secondary',
-    disabled: a.disabled || !snap || isReadOnly(v) || (!!S.busy && S.busy !== a.id),
+    disabled: quitLocked() || a.disabled || !snap || isReadOnly(v) || (!!S.busy && S.busy !== a.id),
     busy: S.busy === a.id || (a.id === 'voluntary_return' && S.busy === 'return'),
     busyLabel: actionBusyLabel(a),
     fkey: 'act:' + a.id,
     onClick: () => runAction(a),
   }));
   preserveFocus(actions, () => fill(actions, ...nodes));
-  if (S.drawer === 'return' && !acts.some((a) => a.id === 'voluntary_return' && a.confirm)) closeDrawers(true);
+  if (S.drawer === 'return' && !acts.some((a) => a.id === 'voluntary_return' && !a.disabled)) closeDrawers(true);
 }
 
 function renderFoot(snap, ro) {
@@ -221,6 +248,7 @@ function renderFoot(snap, ro) {
     portal ? btn({ label: '门户', ext: true, variant: 'ghost', size: 'sm', fkey: 'foot:portal',
       onClick: () => call('open_external', { url: portal }).catch((e) => notices.error(e.message)) }) : null,
     btn({ icon: 'power', iconOnly: true, variant: 'ghost', size: 'sm', title: '退出 Oliver ACCTS', cls: 'pop-foot__quit', fkey: 'foot:quit',
+      disabled: !!S.busy,
       busy: quit.loading || (!quit.open && (!!quit.busy || quit.quitting)),
       onClick: () => (S.drawer === 'quit' ? closeDrawers() : quit.start()) }),
   ));
@@ -236,13 +264,8 @@ function focusQuit() {
   if (el) el.focus({ preventScroll: true });
 }
 
-/** Focus goes back to the power button when the quit drawer closes under it. */
-function focusPower() {
-  const b = foot.querySelector('[data-fkey="foot:quit"]');
-  if (b && !b.disabled) b.focus({ preventScroll: true });
-}
-
 function onQuitChange(reason) {
+  if (reason === 'loading') closeDrawers(true, true);
   if (reason === 'open') {
     if (S.drawer !== 'quit') {
       openDrawer('quit');
@@ -252,11 +275,7 @@ function onQuitChange(reason) {
     focusQuit();
     return;
   }
-  if (reason === 'close') {
-    if (quitDrawer.contains(document.activeElement)) focusPower();
-    setDrawer(quitDrawer, false);
-    if (S.drawer === 'quit') S.drawer = null;
-  }
+  if (reason === 'close') closeDrawers(true);
   render();
   if (reason === 'focus' && S.drawer === 'quit') focusQuit();
 }
@@ -265,117 +284,136 @@ function onQuitChange(reason) {
 
 function drawerEl(d) {
   if (d === 'quit') return { el: quitDrawer };
-  if (d === 'return') return returnDrawer;
+  if (d === 'return' || d === 'stop') return returnDrawer;
   if (d === 'swap') return swap;
   if (d && d.type === 'switch') return switchDrawer;
   return null;
 }
 
 function openDrawer(d) {
+  if (S.busy || (d !== 'quit' && quitLocked())) return;
+  if (d === 'swap' && session.view?.swapControl?.state !== 'available') return;
+  const binding = confirmationKey(session.snap, d.item);
+  if (d !== 'quit' && (!binding || !session.snap?.version || accountsLocked(session.view))) {
+    notices.error('状态未确认，请刷新或升级后台组件');
+    session.refresh();
+    return;
+  }
+  const trigger = document.activeElement?.dataset?.fkey || (d.item ? 'row:' + d.item.id :
+    d === 'swap' ? 'swap-chip' : d === 'return' ? 'act:voluntary_return' : 'foot:quit');
   closeDrawers(true, d === 'quit');
+  S.trigger = d === 'quit' ? 'foot:quit' : trigger;
   S.drawer = d;
-  render();
+  S.binding = binding;
+  S.expectedVersion = session.snap?.version;
   const api = drawerEl(d);
-  requestAnimationFrame(() => {
-    setDrawer(api.el, true);
-    if (d === 'swap') {
-      card.scrollTo({ top: 0, behavior: 'smooth' });
-      api.input.focus({ preventScroll: true });
-    } else if (d === 'quit') {
-      focusQuit();
-    } else {
-      const ok = api.el.querySelector('.btn--primary');
-      if (ok) ok.focus({ preventScroll: true });
+  const turn = ++drawerEpoch;
+  fill(overlay, api.el);
+  overlay.setAttribute('aria-label', d === 'swap' ? '申请换号' : d === 'quit' ? '确认退出' :
+    d === 'return' ? '确认归还' : d === 'stop' ? '停止托管' : '切换账号');
+  overlay.hidden = false;
+  overlay.inert = true;
+  for (const child of pop.children) if (child !== overlay) child.inert = true;
+  setDrawer(api.el, true);
+  render();
+  // No transition on the overlay. Wait for the host resize and a full layout.
+  function reveal() {
+    if (turn !== drawerEpoch || d !== S.drawer || !session.visible) return;
+    const buttons = api.el.querySelector('.drawer__btns');
+    buttons.scrollIntoView({ block: 'nearest' });
+    const rect = buttons.getBoundingClientRect();
+    if (!rect.height || rect.bottom > window.innerHeight + 1 || rect.top < 0) {
+      requestAnimationFrame(reveal);
+      return;
     }
-    api.el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-  });
+    overlay.inert = false;
+    (api.input || buttons.querySelector('button'))?.focus();
+  }
+  requestAnimationFrame(() => requestAnimationFrame(reveal));
 }
 
+let drawerEpoch = 0;
 function toggleDrawer(d) {
   if (S.drawer === d) closeDrawers();
   else openDrawer(d);
 }
 
 function closeDrawers(silent, keepQuit) {
+  if (quit.busy || quit.quitting) return;
   const had = S.drawer;
-  for (const api of [returnDrawer, switchDrawer, swap]) {
-    setDrawer(api.el, false);
-    api.busy = false;
-  }
-  // A quit already in flight cannot be cancelled; its drawer stays until it resolves.
-  const quitLocked = !!quit.busy || quit.quitting || !!keepQuit;
-  if (!quitLocked) {
-    if (quitDrawer.contains(document.activeElement)) focusPower();
-    setDrawer(quitDrawer, false);
-    if (quit.open || quit.loading) quit.reset();
-  }
-  S.drawer = quitLocked && had === 'quit' ? 'quit' : null;
-  if (had && !silent) render();
+  ++drawerEpoch;
+  swap.input.value = '';
+  if (!keepQuit && (quit.open || quit.loading)) quit.reset();
+  if (!had) return;
+  S.drawer = null;
+  S.stop = null;
+  setDrawer(drawerEl(had).el, false);
+  overlay.hidden = overlay.inert = true;
+  for (const child of pop.children) if (child !== overlay) child.inert = false;
+  slot.inert = !slot.classList.contains('is-open');
+  if (!silent) render();
+  const key = S.trigger;
+  requestAnimationFrame(() => {
+    if (S.drawer || !session.visible) return;
+    const trigger = key && pop.querySelector('[data-fkey="' + CSS.escape(key) + '"]:enabled');
+    (trigger || foot.querySelector('button'))?.focus();
+  });
 }
 
 // ---------- operations ----------
-
-async function op(key, fn) {
-  S.busy = key;
-  render();
-  try {
-    const result = await fn();
-    session.take(result);
-    return result ?? true;
-  } catch (e) {
-    notices.error(e.message, e.until ? { until: e.until } : undefined);
-    return false;
-  } finally {
-    S.busy = null;
-    render();
-  }
-}
 
 function runAction(a) {
   if (a.id === 'login') {
     call('open_window', { window: 'login' }).catch((e) => notices.error(e.message));
     return;
   }
-  if (a.id === 'voluntary_return' && a.confirm) {
+  if (a.id === 'restore_personal') return openStop(a.id, () => call(a.id, a.params));
+  if (a.id === 'voluntary_return') {
     toggleDrawer('return');
     return;
   }
   op(a.id, () => call(a.id, a.params));
 }
 
+function openStop(key, fn) {
+  if (S.busy || quitLocked()) return;
+  if (S.drawer) return;
+  S.stop = { key, fn };
+  openDrawer('stop');
+}
+
 async function doReturn() {
+  if (!['return', 'stop'].includes(S.drawer) || overlay.inert || S.busy) return;
   returnDrawer.busy = true;
-  const ok = await op('return', () => call('voluntary_return'));
+  if (S.drawer === 'stop') await op(S.stop.key, S.stop.fn);
+  else await op('return', () => call('return_if_match', { expectedVersion: S.expectedVersion }));
   returnDrawer.busy = false;
-  if (ok) closeDrawers();
+  if (S.drawer) closeDrawers();
   else render();
 }
 
 function onRowClick(item) {
   const v = session.view;
   if (!v || S.busy || item.isActive || accountsLocked(v)) return;
-  if (v.hasActiveLease) {
-    if (S.drawer && S.drawer.type === 'switch' && S.drawer.item.id === item.id) closeDrawers();
-    else openDrawer({ type: 'switch', item });
-    return;
-  }
-  doSwitch(item);
+  openDrawer({ type: 'switch', item });
 }
 
 async function doSwitch(item) {
+  if (overlay.inert || S.busy || S.binding !== confirmationKey(session.snap, item)) return;
   switchDrawer.busy = true;
-  const ok = await op('switch:' + item.id, () => call('switch_account', { source: item.source, id: item.targetId }));
+  await op('switch:' + item.id, () => call('switch_account_if_match', { expectedVersion: S.expectedVersion, source: item.source, id: item.targetId }));
   switchDrawer.busy = false;
-  if (ok) closeDrawers();
+  if (S.drawer) closeDrawers();
   else render();
 }
 
 async function doSwap(reason) {
+  if (overlay.inert || S.drawer !== 'swap' || S.busy || session.view?.swapControl?.state !== 'available') return;
   swap.busy = true;
   swap.render();
   const result = await op('swap', () => call('request_swap', { reason: reason.trim() }));
   swap.busy = false;
-  if (result) {
+  if (result && S.drawer === 'swap') {
     swap.input.value = '';
     closeDrawers();
     notices.info(result.message || '已提交换号申请');
@@ -385,11 +423,12 @@ async function doSwap(reason) {
 }
 
 const noticeHandlers = {
+  get busy() { return S.busy || quitLocked(); },
   action(n) {
     if (n.onAction) return n.onAction();
     if (n.action === 'request_swap') return openDrawer('swap');
     if (n.action) {
-      call(n.action).then((res) => session.take(res)).catch((e) => notices.error(e.message, e.until ? { until: e.until } : undefined));
+      op(n.action, () => call(n.action));
     }
   },
   dismiss(n) { notices.dismiss(n.id); },
@@ -428,7 +467,8 @@ function sendReady() {
 // ---------- keyboard ----------
 
 function onEscape() {
-  if (S.drawer) {
+  if (S.drawer || quit.loading) {
+    if (quit.loading) return quit.cancel();
     closeDrawers();
     return;
   }
@@ -438,8 +478,8 @@ function onEscape() {
 
 card.addEventListener('keydown', (e) => {
   if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
-  const rows = [...card.querySelectorAll('button.acct-row')];
-  if (!rows.length) return;
+  const rows = [...card.querySelectorAll('button.acct-row:enabled')];
+  if (e.isComposing || !rows.includes(document.activeElement)) return;
   e.preventDefault();
   const i = rows.indexOf(document.activeElement);
   const next = e.key === 'ArrowDown' ? (i + 1) % rows.length : (i <= 0 ? rows.length - 1 : i - 1);
@@ -447,8 +487,8 @@ card.addEventListener('keydown', (e) => {
 });
 
 document.addEventListener('keydown', (e) => {
-  if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && document.activeElement === document.body) {
-    const first = card.querySelector('button.acct-row');
+  if (!e.isComposing && !S.drawer && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && document.activeElement === document.body) {
+    const first = card.querySelector('button.acct-row:enabled');
     if (first) { e.preventDefault(); first.focus(); }
   }
 });
@@ -457,12 +497,20 @@ document.addEventListener('keydown', (e) => {
 
 installGuards({ onEscape });
 
-on('ui:shown', () => {
+onWindow('ui:shown', () => {
+  const available = window.screen?.availHeight;
+  if (available) pop.style.maxHeight = Math.min(MAX_HEIGHT, Math.max(220, available - 16)) + 'px';
+  exclusive.show();
   session.refresh().then(refreshCrashes);
 });
-on('ui:hidden', () => {
+onWindow('ui:reset', () => {
+  closeDrawers();
+  exclusive.hide();
   closeMenu();
+});
+onWindow('ui:hidden', () => {
   exclusive.reset();
+  closeMenu();
   closeDrawers();
   notices.clearTransient();
   if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
@@ -470,8 +518,8 @@ on('ui:hidden', () => {
 });
 
 (async () => {
-  await session.refreshDesktop();
-  await session.refresh();
+  session.refreshDesktop();
+  session.refresh();
   render();
   sendReady();
   refreshCrashes();
