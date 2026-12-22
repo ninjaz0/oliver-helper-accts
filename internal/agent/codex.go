@@ -347,20 +347,14 @@ func (w *CodexWriter) applyHome(home string, next ManagedMarker, auth []byte) er
 		return err
 	}
 	if !bytes.Equal(cfg, out) {
-		if err := checkUnchanged(cfgPath, cfg); err != nil {
-			return err
-		}
-		if err := w.change(cfgPath, out, false); err != nil {
+		if err := w.changeFrom(cfgPath, cfg, out, false); err != nil {
 			return err
 		}
 	}
 	if err := checkUnchanged(cfgPath, out); err != nil {
 		return err
 	}
-	if err := checkUnchanged(authPath, current); err != nil {
-		return err
-	}
-	if err := w.change(authPath, auth, false); err != nil {
+	if err := w.changeFrom(authPath, current, auth, false); err != nil {
 		return err
 	}
 	return w.writeMarker(home, &next, phaseManaged)
@@ -543,7 +537,7 @@ func (w *CodexWriter) restoreHomeWithConfig(home string, m *ManagedMarker, confi
 		return false, w.change(filepath.Join(home, managedMarkerFile), nil, false)
 	case saved != nil:
 		if !alreadyRestored {
-			if err := w.change(authPath, saved, false); err != nil {
+			if err := w.changeFrom(authPath, live, saved, false); err != nil {
 				return false, err
 			}
 		}
@@ -552,7 +546,7 @@ func (w *CodexWriter) restoreHomeWithConfig(home string, m *ManagedMarker, confi
 			return restored, err
 		}
 	case owned:
-		if err := w.change(authPath, nil, false); err != nil {
+		if err := w.changeFrom(authPath, live, nil, false); err != nil {
 			return false, err
 		}
 	}
@@ -601,10 +595,7 @@ func (w *CodexWriter) restoreConfig(home, stash string, m *ManagedMarker) error 
 		if !bytes.Equal(current, saved) && optionalSHA(current) != m.ConfigManagedSHA256 {
 			return errors.New("config.toml 已被修改，保留当前配置")
 		}
-		if err := checkUnchanged(path, current); err != nil {
-			return err
-		}
-		if err := w.change(path, saved, false); err != nil {
+		if err := w.changeFrom(path, current, saved, false); err != nil {
 			return err
 		}
 		if err := w.change(backup, nil, false); err != nil {
@@ -616,10 +607,7 @@ func (w *CodexWriter) restoreConfig(home, stash string, m *ManagedMarker) error 
 			return err
 		}
 		if current != nil && fileSHA256(current) == m.ConfigManagedSHA256 {
-			if err := checkUnchanged(path, current); err != nil {
-				return err
-			}
-			if err := w.change(path, nil, false); err != nil {
+			if err := w.changeFrom(path, current, nil, false); err != nil {
 				return err
 			}
 		}

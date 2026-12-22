@@ -132,6 +132,12 @@ func CheckCompat(dir string, homes []string, protocol, schema int) (Hello, error
 			return fail()
 		}
 	}
+	if err := NewCodexWriter(homes, dir).checkPendingPush(); err != nil && h.WriteBlock == "" {
+		h.WriteBlock = err.Error()
+	}
+	if st.Cleanup != nil && h.WriteBlock == "" {
+		h.WriteBlock = "上次清理未完成，请重启恢复"
+	}
 	ready = h.WriteBlock == ""
 	return h, nil
 }

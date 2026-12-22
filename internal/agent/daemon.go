@@ -117,18 +117,21 @@ type Daemon struct {
 
 	// mu protects actor startup/shutdown and serializes standalone CLI operations.
 	// While Run is active only the actor touches the fields below opCh.
-	mu                   sync.Mutex
-	pullV2               chan struct{}
-	opCh                 chan func()
-	state                LocalState
-	cachedShare          *CodexAuthTokens
-	pendingUpload        *hub.AgentMessage
-	offlinePark          *OfflinePark
-	loadErr              error
-	stateDirty           bool
-	enqueue              func(hub.AgentMessage)
-	connected            bool
-	connectedDevice      string
+	mu              sync.Mutex
+	pullV2          chan struct{}
+	opCh            chan func()
+	state           LocalState
+	cachedShare     *CodexAuthTokens
+	pendingUpload   *hub.AgentMessage
+	offlinePark     *OfflinePark
+	loadErr         error
+	stateDirty      bool
+	enqueue         func(hub.AgentMessage)
+	connected       bool
+	connectedDevice string
+	// Set by an explicit local restore: keep a login that cannot be told apart
+	// from the lease, and confirm nothing to the server about it.
+	keepLogin            bool
 	cancelConn           func(error)
 	lastContact          time.Time
 	lastPersistedContact time.Time
@@ -1414,7 +1417,20 @@ func (d *Daemon) wipe(msg hub.ServerMessage) hub.AgentMessage {
 	if msg.GrantID != "" && msg.GrantID == d.state.GrantID && msg.AccountID != "" && msg.AccountID != d.state.AccountID {
 		return wipeReply(msg, "wipe_ack", false, errors.New(changedLogin))
 	}
+	if d.state.GrantID != "" && d.state.ManagedHomesSHA == "" {
+		if err := d.checkUnlisted(); err != nil {
+			return wipeReply(msg, "wipe_ack", false, err)
+		}
+	}
 	receipt := &PendingWipeAck{DeviceID: d.connectedDevice, Type: "wipe_ack", GrantID: d.state.GrantID, AccountID: d.state.AccountID, Generation: msg.Generation, Server: d.ServerURL}
+	// A resumed cleanup answers the server and device that ordered it.
+	if plan := d.state.Cleanup; plan != nil && plan.Receipt != nil {
+		if !plan.Receipt.boundTo(d) {
+			return wipeReply(msg, "wipe_ack", false, errors.New("清理由其他连接发起，请重启完成"))
+		}
+		cp := *plan.Receipt
+		receipt = &cp
+	}
 	restored, err := d.cleanupWithReceipt(msg.GrantID, receipt)
 	if err == nil && d.state.GrantID == "" {
 		err = d.checkUnmarked()

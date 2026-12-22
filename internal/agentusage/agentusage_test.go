@@ -551,6 +551,9 @@ func TestStaleWriterCannotDrainSuccessorQueue(t *testing.T) {
 	if err := f.acknowledge(f.batches[0].Events, usage.UsageBatchResponse{Accepted: []string{f.batches[0].Events[0].EID}}); err == nil {
 		t.Fatal("old writer deleted a queued row")
 	}
+	if _, err := f.db.Exec(saveBlockSQL, "h", "f", 0, 1, []byte("x")); err == nil {
+		t.Fatal("old writer replaced a file digest")
+	}
 	var n int
 	check(t, f.db.QueryRow("SELECT count(*) FROM usage_outbox").Scan(&n))
 	if n != 1 {

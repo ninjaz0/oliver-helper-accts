@@ -82,6 +82,7 @@ func (c *Core) InitializeCLI() error {
 	return nil
 }
 func (c *Core) RestoreCLI() error {
+	c.daemon.keepLogin = true
 	if err := c.InitializeCLI(); err != nil {
 		return err
 	}
@@ -271,7 +272,7 @@ func ReadCLIStatus(dir, identity string, homes []string) (map[string]any, error)
 		cp.Previous = nil
 		receipts = append(receipts, cp)
 	}
-	return map[string]any{"pendingWipeAcks": receipts, "cleanupPending": st.Cleanup != nil, "localState": toGrantSnapshot(st), "hasStash": d.Writer.HasStash(), "appInfo": cachedAppInfo(c.cfg.CodexHomes), "inventoryStatus": "not_probed", "handoff": phase, "binding": binding, "runProtocol": 1, "runUsageSupported": false}, nil
+	return map[string]any{"pendingWipeAcks": receipts, "cleanupPending": st.Cleanup != nil, "writePending": d.Writer.checkPendingPush() != nil, "localState": toGrantSnapshot(st), "hasStash": d.Writer.HasStash(), "appInfo": cachedAppInfo(c.cfg.CodexHomes), "inventoryStatus": "not_probed", "handoff": phase, "binding": binding, "runProtocol": 1, "runUsageSupported": false}, nil
 }
 
 var errNotRegistered = errors.New("未完成登记")

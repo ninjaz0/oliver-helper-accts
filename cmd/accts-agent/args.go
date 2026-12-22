@@ -50,7 +50,7 @@ func usage(w io.Writer) error {
 
 var errUsage = errors.New("命令或选项无效，请检查动作、选项值和重复参数")
 
-func parseArgs(args []string) (options, error) {
+func scanArgs(args []string) (options, error) {
 	var o options
 	fs := flag.NewFlagSet("accts-agent", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -148,4 +148,19 @@ func parseArgs(args []string) (options, error) {
 		return o, errors.New("请指定 -server")
 	}
 	return o, nil
+}
+
+// parseArgs honors -json even when another argument is wrong, so that a script
+// always receives an object to read.
+func parseArgs(args []string) (options, error) {
+	o, err := scanArgs(args)
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		if err != nil && (arg == "-json" || arg == "--json" || arg == "-json=true" || arg == "--json=true") {
+			o.json = true
+		}
+	}
+	return o, err
 }

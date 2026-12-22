@@ -132,11 +132,11 @@ func (r configRestore) apply(w *CodexWriter, home, stash string) error {
 		return err
 	}
 	if r.after == nil && r.before != nil {
-		if err := w.change(path, nil, false); err != nil {
+		if err := w.changeFrom(path, r.before, nil, false); err != nil {
 			return err
 		}
 	} else if r.after != nil && (r.before == nil || !bytes.Equal(r.before, r.after)) {
-		if err := w.change(path, r.after, false); err != nil {
+		if err := w.changeFrom(path, r.before, r.after, false); err != nil {
 			return err
 		}
 	}

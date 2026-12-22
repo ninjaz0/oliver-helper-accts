@@ -397,3 +397,174 @@ func TestReceiptsStayBounded(t *testing.T) {
 		t.Fatal(pending, len(*d.state.WipeHistory))
 	}
 }
+
+// Signing in personally while hosting is on is ordinary. The login must stay,
+// and withdrawing the grant must still complete.
+func TestWipeKeepsPersonalLoginMadeWhileManaged(t *testing.T) {
+	const own = `{"OPENAI_API_KEY":"mine"}`
+	for _, mode := range []string{"share", "lease"} {
+		for _, crash := range []bool{false, true} {
+			d := recoveryDaemon(t)
+			msg := recoveryPush(mode)
+			if _, err := d.applyPush(msg); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(d.Writer.Homes[0], "auth.json")
+			if crash {
+				// The plan is saved, restoring fails, then the person signs in.
+				d.Writer.beforeWrite = func(p string) error {
+					if p == path {
+						return os.ErrPermission
+					}
+					return nil
+				}
+				if d.wipe(msg).Wiped || d.state.Cleanup == nil {
+					t.Fatal("cleanup was not interrupted")
+				}
+			}
+			writeTestFile(t, path, own)
+			fresh := NewDaemon("", nil, d.StateDir, d.Writer.Homes)
+			fresh.Desktop = nil
+			if err := errors.Join(fresh.recoverPush(), fresh.resumeCleanup()); err != nil {
+				t.Fatal(mode, crash, err)
+			}
+			if ack := fresh.wipe(msg); !ack.Wiped {
+				t.Fatal(mode, crash, ack.Error)
+			}
+			wantFile(t, path, own)
+			wantAbsent(t, filepath.Join(d.Writer.Homes[0], managedMarkerFile))
+			if mode == "share" {
+				wantFile(t, filepath.Join(d.Writer.Homes[1], "auth.json"), personalLogin)
+			}
+			if err := errors.Join(NewDaemon("", nil, d.StateDir, d.Writer.Homes).loadErr, fresh.resumeCleanup()); err != nil || fresh.state.Cleanup != nil {
+				t.Fatal("left something that blocks the next start", err)
+			}
+		}
+	}
+}
+
+// A share rewritten by Codex keeps the placeholder token and is still managed.
+func TestWipeRemovesRewrittenShare(t *testing.T) {
+	d := recoveryDaemon(t)
+	msg := recoveryPush("share")
+	if _, err := d.applyPush(msg); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(d.Writer.Homes[0], "auth.json")
+	writeTestFile(t, path, strings.Replace(readTestFile(t, path), "{", `{"rewritten":true,`, 1))
+	if ack := d.wipe(msg); !ack.Wiped {
+		t.Fatal(ack.Error)
+	}
+	wantFile(t, path, personalLogin)
+}
+
+// A lease login with an unknown token may be a rotation. Nothing is confirmed,
+// nothing is stored that blocks a start, and an explicit restore keeps it.
+func TestUnclearLeaseLoginHasAWayOut(t *testing.T) {
+	d := recoveryDaemon(t)
+	msg := recoveryPush("lease")
+	if _, err := d.applyPush(msg); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(d.Writer.Homes[0], "auth.json")
+	const unknown = `{"tokens":{"access_token":"x","refresh_token":"someone"}}`
+	writeTestFile(t, path, unknown)
+	if ack := d.wipe(msg); ack.Wiped || d.state.Cleanup != nil {
+		t.Fatal(ack, d.state.Cleanup)
+	}
+	d.keepLogin = true
+	d.state.Cleanup = &cleanupPlan{Homes: map[string]string{d.Writer.Homes[0]: optionalSHA([]byte(personalLogin))}, Receipt: &PendingWipeAck{Type: "wipe_ack", GrantID: "lease", AccountID: "a", Generation: 1}}
+	if err := d.resumeCleanup(); err != nil {
+		t.Fatal(err)
+	}
+	wantFile(t, path, unknown)
+	if d.state.PendingWipeAck != nil || d.state.GrantID != "" {
+		t.Fatal("confirmed an unclear login", d.state)
+	}
+}
+
+func TestLoginDuringTakeoverIsNeverOverwritten(t *testing.T) {
+	d := recoveryDaemon(t)
+	path := filepath.Join(d.Writer.Homes[0], "auth.json")
+	const late = `{"OPENAI_API_KEY":"signed in just now"}`
+	d.Writer.beforeWrite = func(p string) error {
+		if p == path {
+			d.Writer.beforeWrite = nil
+			writeTestFile(t, path, late)
+		}
+		return nil
+	}
+	if _, err := d.applyPush(recoveryPush("share")); err == nil {
+		t.Fatal("took over a login that nobody checked")
+	}
+	wantFile(t, path, late)
+	wantFile(t, filepath.Join(d.Writer.Homes[1], "auth.json"), personalLogin)
+	wantAbsent(t, d.Writer.pendingWritePath())
+}
+
+func TestCleanupNeedsEveryOriginalDirectory(t *testing.T) {
+	d := recoveryDaemon(t)
+	msg := recoveryPush("share")
+	if _, err := d.applyPush(msg); err != nil {
+		t.Fatal(err)
+	}
+	d.state.ManagedHomesSHA = "" // as written by 0.5.1
+	if err := d.saveLocalStateLocked(); err != nil {
+		t.Fatal(err)
+	}
+	homes := d.Writer.Homes
+	open := func(homes []string) *Daemon {
+		f := NewDaemon("", nil, d.StateDir, homes)
+		f.Desktop = nil
+		return f
+	}
+	if ack := open(homes[:1]).wipe(msg); ack.Wiped || !strings.Contains(ack.Error, "codex-home") {
+		t.Fatal(ack)
+	}
+	if ack := open(homes).wipe(msg); !ack.Wiped {
+		t.Fatal(ack.Error)
+	}
+	// An interrupted write names the directory it needs.
+	i := recoveryDaemon(t)
+	interruptPush(t, i)
+	short := NewDaemon("", nil, i.StateDir, i.Writer.Homes[:1])
+	if err := short.recoverPush(); err == nil || !strings.Contains(err.Error(), i.Writer.Homes[1]) {
+		t.Fatal(err)
+	}
+	if err := NewDaemon("", nil, i.StateDir, i.Writer.Homes).recoverPush(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLeaseWithoutStateIsNotReportedClean(t *testing.T) {
+	d := recoveryDaemon(t)
+	msg := recoveryPush("lease")
+	if _, err := d.applyPush(msg); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{d.stateFilePath(), filepath.Join(d.Writer.Homes[0], managedMarkerFile)} {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fresh := NewDaemon("", nil, d.StateDir, d.Writer.Homes)
+	fresh.Desktop = nil
+	if ack := fresh.wipe(msg); ack.Wiped {
+		t.Fatal("a lease login is still in place")
+	}
+	// Signing out is a way out.
+	if err := os.Remove(filepath.Join(d.Writer.Homes[0], "auth.json")); err != nil {
+		t.Fatal(err)
+	}
+	if ack := fresh.wipe(msg); !ack.Wiped {
+		t.Fatal(ack.Error)
+	}
+}
+
+func TestWriteReadinessCoversRecovery(t *testing.T) {
+	d := recoveryDaemon(t)
+	writeTestFile(t, d.Writer.pendingWritePath(), "{")
+	if h, err := CheckCompat(d.StateDir, d.Writer.Homes, 2, SnapshotSchemaVersion); err != nil || *h.WriteReady || h.WriteBlock == "" {
+		t.Fatal(h, err)
+	}
+}

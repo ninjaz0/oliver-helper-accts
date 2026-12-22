@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -17,6 +18,40 @@ type cleanupPlan struct {
 	Offline  bool              `json:"offline,omitempty"`
 	Homes    map[string]string `json:"homes"`
 	Restored bool              `json:"restoredBackup"`
+}
+
+type loginKind int
+
+const (
+	loginManaged loginKind = iota
+	loginPersonal
+	loginUnclear
+)
+
+// classifyLogin decides whose login is in a marked home. A share is always
+// written with the placeholder token, so anything else there is the person's
+// own. A lease holds a real token that Codex rotates by itself: only another
+// identity, or none, proves that a person replaced it.
+func classifyLogin(m *ManagedMarker, live []byte, st LocalState) loginKind {
+	if m.ownsAuth(live) || isProvenOwnedByGrant(m, live, st) || leftoverLogin(live, st) {
+		return loginManaged
+	}
+	var doc CodexAuthFile
+	if m.Mode == "share" || json.Unmarshal(live, &doc) != nil || doc.Tokens.RefreshToken == "" && doc.Tokens.AccessToken == "" {
+		return loginPersonal
+	}
+	if _, ui, account, ok := personalIdentity(live); ok &&
+		(m.ChatGPTUserID != "" && ui.ChatGPTUserID != "" && m.ChatGPTUserID != ui.ChatGPTUserID || m.ChatGPTAccountID != "" && account != "" && m.ChatGPTAccountID != account) {
+		return loginPersonal
+	}
+	return loginUnclear
+}
+
+// leftoverLogin recognizes a managed login by its token alone.
+func leftoverLogin(raw []byte, st LocalState) bool {
+	var doc CodexAuthFile
+	return json.Unmarshal(raw, &doc) == nil && doc.Tokens.RefreshToken != "" &&
+		(doc.Tokens.RefreshToken == vault.PlaceholderRefreshToken || hashToken(doc.Tokens.RefreshToken) == st.LastRTHash)
 }
 
 func verifyRestored(home string, m *ManagedMarker) error {
@@ -66,8 +101,7 @@ func (d *Daemon) cleanHomes(grant string, offline bool, receipt *PendingWipeAck)
 					if e != nil {
 						return false, e
 					}
-					var doc CodexAuthFile
-					if json.Unmarshal(raw, &doc) == nil && (doc.Tokens.RefreshToken == vault.PlaceholderRefreshToken || doc.Tokens.RefreshToken != "" && hashToken(doc.Tokens.RefreshToken) == st.LastRTHash) {
+					if leftoverLogin(raw, *st) {
 						return false, errors.New(changedLogin)
 					}
 					plan.Homes[home] = optionalSHA(raw)
@@ -83,6 +117,24 @@ func (d *Daemon) cleanHomes(grant string, offline bool, receipt *PendingWipeAck)
 			saved, e := readOptionalFile(filepath.Join(d.Writer.homeStashDir(home), "auth.json.bak"))
 			if e != nil {
 				return false, e
+			}
+			live, e := readOptionalFile(filepath.Join(home, "auth.json"))
+			if e != nil {
+				return false, e
+			}
+			// Decide before the plan is saved. A stored plan that can never
+			// complete would block every later command.
+			if live != nil && optionalSHA(live) != optionalSHA(saved) {
+				switch kind := classifyLogin(m, live, *st); {
+				case kind == loginPersonal || kind == loginUnclear && d.keepLogin:
+					plan.Homes[home] = optionalSHA(live)
+					if kind == loginUnclear {
+						plan.Receipt = nil
+					}
+					continue
+				case kind == loginUnclear:
+					return false, errors.New(changedLogin)
+				}
 			}
 			if m.Version == 1 && m.OriginalAuthSHA != optionalSHA(saved) {
 				return false, errors.New(changedLogin)
@@ -132,10 +184,27 @@ func (d *Daemon) cleanHomes(grant string, offline bool, receipt *PendingWipeAck)
 		if e != nil {
 			return false, e
 		}
-		if m.Mode == "lease" && !m.ownsAuth(live) && isProvenOwnedByGrant(m, live, *st) {
+		if live != nil && optionalSHA(live) != expected && optionalSHA(live) != optionalSHA(saved) {
+			kind := classifyLogin(m, live, *st)
+			if kind == loginUnclear && !d.keepLogin {
+				return false, errors.New(changedLogin)
+			}
+			if kind != loginManaged {
+				// Signed in after the plan was saved.
+				plan.Homes[home], expected = optionalSHA(live), optionalSHA(live)
+				if kind == loginUnclear {
+					plan.Receipt = nil
+				}
+				if err := d.saveLocalStateLocked(); err != nil {
+					return false, err
+				}
+			}
+		}
+		personal := live != nil && optionalSHA(live) == expected
+		if live != nil && !personal {
 			m.AuthSHA256 = optionalSHA(live)
 		}
-		if optionalSHA(saved) != expected && !(saved == nil && optionalSHA(live) == expected) || live != nil && !m.ownsAuth(live) && optionalSHA(live) != expected {
+		if !personal && optionalSHA(saved) != expected {
 			return false, errors.New(changedLogin)
 		}
 		if _, err = d.Writer.restoreHome(home, m); err != nil {
@@ -144,7 +213,11 @@ func (d *Daemon) cleanHomes(grant string, offline bool, receipt *PendingWipeAck)
 	}
 	for home, expected := range plan.Homes {
 		if err := verifyRestored(home, &ManagedMarker{Version: 1, OriginalAuthSHA: expected}); err != nil {
-			return false, err
+			// The home was restored earlier and the person signed in since.
+			raw, e := readOptionalFile(filepath.Join(home, "auth.json"))
+			if _, m := ReadMarker(home); e != nil || !errors.Is(m, os.ErrNotExist) || leftoverLogin(raw, *st) {
+				return false, err
+			}
 		}
 	}
 	return plan.Restored, nil
@@ -258,6 +331,9 @@ func trimReceipts(p *PendingWipeAck) {
 // Without local state only the marker shows what is managed. A login that
 // still has the placeholder token but no marker was never cleaned.
 func (d *Daemon) checkUnmarked() error {
+	if err := d.checkUnlisted(); err != nil {
+		return err
+	}
 	for _, home := range d.Writer.Homes {
 		if _, err := ReadMarker(home); err == nil {
 			continue
@@ -269,8 +345,52 @@ func (d *Daemon) checkUnmarked() error {
 			return err
 		}
 		var doc CodexAuthFile
-		if json.Unmarshal(raw, &doc) == nil && doc.Tokens.RefreshToken == vault.PlaceholderRefreshToken {
+		if json.Unmarshal(raw, &doc) != nil || doc.Tokens.RefreshToken == "" && doc.Tokens.AccessToken == "" {
+			continue // Signed out, or an API key: nothing of ours is left.
+		}
+		if doc.Tokens.RefreshToken == vault.PlaceholderRefreshToken {
 			return errors.New(changedLogin)
+		}
+		// A lease looks like any other login. Accept only one known to be the
+		// person's own while the takeover was never undone.
+		stash := d.Writer.homeStashDir(home)
+		saved, err := readOptionalFile(filepath.Join(stash, "auth.json.bak"))
+		if err != nil {
+			return err
+		}
+		if d.Writer.takenOver(stash) && !bytes.Equal(raw, saved) && !d.Writer.hasPersonalCopy(raw) {
+			return errors.New(changedLogin)
+		}
+	}
+	return nil
+}
+
+// takenOver reports a saved original configuration. Every takeover stores one
+// and every restore consumes it, so it outlives a lost state file or marker.
+func (w *CodexWriter) takenOver(stash string) bool {
+	for _, name := range []string{"config.toml.bak", "config.toml.absent"} {
+		if _, err := os.Lstat(filepath.Join(stash, name)); !errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkUnlisted refuses to confirm a cleanup while a directory that is no
+// longer configured is still taken over. State written by 0.5.1 and earlier
+// does not record which directories took part.
+func (d *Daemon) checkUnlisted() error {
+	known := map[string]bool{}
+	for _, home := range d.Writer.Homes {
+		known[d.Writer.homeStashDir(home)] = true
+	}
+	entries, err := os.ReadDir(d.Writer.StashDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, e := range entries {
+		if dir := filepath.Join(d.Writer.StashDir, e.Name()); e.IsDir() && !known[dir] && d.Writer.takenOver(dir) {
+			return errors.New("还有未列出的目录仍处于托管状态，请用 -codex-home 提供原来的全部目录后重试")
 		}
 	}
 	return nil
@@ -288,7 +408,7 @@ func (d *Daemon) resumeCleanup() error {
 	if err != nil {
 		return err
 	}
-	if plan.Receipt != nil {
+	if plan = d.state.Cleanup; plan != nil && plan.Receipt != nil {
 		receipt := *plan.Receipt
 		receipt.RestoredBackup = restored
 		return d.clearWithReceipt(&receipt)

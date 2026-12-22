@@ -272,7 +272,7 @@ func (s *session) guardRun() error {
 	if _, err := s.db.Exec("CREATE TEMP TABLE usage_writer AS SELECT v AS id FROM main.meta WHERE k='run_id'"); err != nil {
 		return err
 	}
-	for _, table := range []string{"ns_stats", "usage_outbox", "scan_queue", "rollout_cursors", "auth_coverage", "home_flags", "meta"} {
+	for _, table := range []string{"ns_stats", "usage_outbox", "scan_queue", "rollout_cursors", "rollout_checks", "auth_coverage", "home_flags", "meta"} {
 		for _, op := range []string{"INSERT", "UPDATE", "DELETE"} {
 			if _, err := s.db.Exec(`CREATE TEMP TRIGGER guard_` + table + "_" + op + ` BEFORE ` + op + ` ON main.` + table + `
  WHEN NOT EXISTS (SELECT 1 FROM main.meta WHERE k='run_id' AND v=(SELECT id FROM usage_writer))

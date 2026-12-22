@@ -118,4 +118,10 @@ func TestStatusAndReturnJSON(t *testing.T) {
 	if rc == 0 || !json.Valid(out.Bytes()) || !strings.Contains(out.String(), `"ok": false`) {
 		t.Fatal(rc, out.String())
 	}
+	for _, args := range [][]string{{"return", "-json", "-unknown"}, {"return", "-unknown", "-json"}} {
+		out.Reset()
+		if rc := runCLI(t.Context(), args, isolatedIO(&out, io.Discard)); rc != 2 || !json.Valid(out.Bytes()) {
+			t.Fatal(args, rc, out.String())
+		}
+	}
 }

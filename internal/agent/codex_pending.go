@@ -3,6 +3,7 @@ package agent
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -27,16 +28,25 @@ func (w *CodexWriter) pendingWritePath() string {
 }
 
 func (w *CodexWriter) change(path string, data []byte, create bool) error {
+	before, err := readOptionalFile(path)
+	if err != nil {
+		return err
+	}
+	return w.changeFrom(path, before, data, create)
+}
+
+// changeFrom replaces the exact content that the caller examined. A person may
+// sign in between that check and this write, and their login must win.
+func (w *CodexWriter) changeFrom(path string, before, data []byte, create bool) error {
 	if w.beforeWrite != nil {
 		if err := w.beforeWrite(path); err != nil {
 			return err
 		}
 	}
+	if err := checkUnchanged(path, before); err != nil {
+		return err
+	}
 	if p := w.pending; p != nil {
-		before, err := readOptionalFile(path)
-		if err != nil {
-			return err
-		}
 		i := slices.IndexFunc(p.files, func(f undoFile) bool { return f.Path == path })
 		if i < 0 {
 			i = len(p.files)
@@ -91,6 +101,12 @@ func (w *CodexWriter) undoPush() error {
 	}
 	if err = checkVolumes(w.Homes); err != nil {
 		return err
+	}
+	// The backups of a missing directory are listed before its own files.
+	for _, f := range files {
+		if !allowed[f.Path] && len(f.After) > 0 && slices.Contains([]string{managedMarkerFile, "auth.json", "config.toml"}, filepath.Base(f.Path)) && filepath.Dir(filepath.Dir(f.Path)) != w.StashDir {
+			return fmt.Errorf("上次写入未完成，且涉及目录 %s。请用 -codex-home 提供当时的全部目录后重试", filepath.Dir(f.Path))
+		}
 	}
 	for _, f := range files {
 		if !allowed[f.Path] || len(f.After) == 0 {

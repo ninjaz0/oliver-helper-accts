@@ -136,7 +136,7 @@ func (s *session) scanRound(ctx context.Context, homes []home, tail *closingScan
 		if err = r.check(); err != nil {
 			return err
 		}
-		if r.count >= MaxRoundFiles || r.remaining < fingerprintBudget+blockSize+usage.MaxSessionMetaBytes+1 {
+		if r.count >= MaxRoundFiles || r.remaining < fingerprintBudget+2*blockSize+usage.MaxSessionMetaBytes+1 {
 			if !job.verify {
 				r.deferFile(job)
 			}

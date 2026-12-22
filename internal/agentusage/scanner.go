@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -102,6 +103,20 @@ func (r *round) file(j *candidate) error {
 			return e
 		}
 		c = cursor{}
+	}
+	// The next digest covers this partial block again. Compare it first, or an
+	// append would turn a rewrite into the trusted baseline.
+	if start := c.offset - c.offset%blockSize; !j.verify && start < c.offset && j.size > c.offset {
+		same, e := r.sameTail(f, j, start, c.offset-start)
+		if e != nil {
+			return e
+		}
+		if !same {
+			if h.closedAt != 0 {
+				return os.ErrInvalid
+			}
+			c = cursor{}
+		}
 	}
 	c.reset = c.offset == 0
 	c.size, c.mtime = j.size, j.mtime
@@ -345,6 +360,25 @@ func (r checkedReader) Read(p []byte) (int, error) {
 type blockDigest struct {
 	start, size int64
 	digest      [sha256.Size]byte
+}
+
+func (r *round) sameTail(f *os.File, j *candidate, start, size int64) (bool, error) {
+	var saved int64
+	var digest []byte
+	err := r.db.QueryRow("SELECT size,digest FROM rollout_checks WHERE home_key=? AND file_key=? AND start=?", j.h.key, j.key, start).Scan(&saved, &digest)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && saved != size {
+		return true, nil // not recorded yet, as in older databases
+	}
+	if err != nil {
+		return false, err
+	}
+	buf := make([]byte, size)
+	if _, err = f.ReadAt(buf, start); err != nil {
+		return false, err
+	}
+	r.remaining -= size
+	sum := sha256.Sum256(buf)
+	return bytes.Equal(sum[:], digest), nil
 }
 
 const saveBlockSQL = "INSERT OR REPLACE INTO rollout_checks(home_key,file_key,start,size,digest) VALUES(?,?,?,?,?)"

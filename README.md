@@ -27,8 +27,8 @@ Go 全栈的 ChatGPT / Codex 登录态分发系统（服务端 Control Plane + �
 ## 编译
 
 ```sh
-# 服务端（已内嵌 web/ 管理控制台与客户门户）
-go build -o bin/accts-server ./cmd/accts-server
+# 服务端（已内嵌 web/ 管理控制台与客户门户，写入版本和提交号）
+cmd/accts-server/build.sh
 
 # 客户端 Agent（本机平台）
 go build -o bin/accts-agent ./cmd/accts-agent
@@ -84,9 +84,9 @@ GOOS=windows GOARCH=amd64 go build -o bin/accts-agent-windows-amd64.exe ./cmd/ac
 
 | 命令 | 用途 |
 | --- | --- |
-| `status` | 输出本机 JSON 快照。指定 `-server` 时另查远端，应用信息取缓存 |
+| `status` | 输出本机 JSON 快照。`writePending`、`cleanupPending` 为 `true` 表示上次写入或清理未完成，重新执行 `run` 或 `restore` 会先续做。指定 `-server` 时另查远端，应用信息取缓存 |
 | `return` | 按原绑定发起或继续归还，确认本机清理及云端归还后才成功。结果未确认时可重试 |
-| `restore` | 离线停止托管，核对文件归属并尝试恢复原登录，保留待归还事项 |
+| `restore` | 离线停止托管，核对文件归属并尝试恢复原登录，保留待归还事项。托管期间自行登录的账号会保留。无法确认是否为独占授权的登录也会保留，但不会向云端确认清理 |
 | `renew -server <地址>` | 在证书到期前手动轮换设备证书。过期后无法续期，需保留数据目录，联系管理员核实设备后重新登记 |
 | `serve-local` | 启动桌面后台服务，默认 `-mode background`，会话模式需要父进程握手 |
 | `inspect-local`、`inspect-cloud` | 分别读取本机快照和原绑定目标的云端快照 |

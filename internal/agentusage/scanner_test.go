@@ -317,6 +317,28 @@ func TestSameSizeAndTimeReplacedInPlace(t *testing.T) {
 	}
 }
 
+// An append must not make a rewrite of the same partial block the new baseline.
+func TestRewriteFollowedByAppend(t *testing.T) {
+	f := newFixture(t)
+	f.step(0)
+	// Padding keeps the change away from the fingerprinted head and tail.
+	pad := strings.Repeat("x", 9000) + "\n"
+	p := f.write("a", meta+pad+f.event("first", 1)+pad)
+	f.step(2)
+	check(t, os.WriteFile(p, []byte(meta+pad+f.event("other", 1)+pad+f.event("later", 2)), 0600))
+	f.step(2)
+	f.step(2)
+	seen := map[string]bool{}
+	for _, b := range f.batches {
+		for _, e := range b.Events {
+			seen[e.EID] = true
+		}
+	}
+	if len(seen) != 3 {
+		t.Fatal("the rewritten event was missed", len(seen))
+	}
+}
+
 func TestFrozenContinuation(t *testing.T) {
 	for _, mode := range []string{"restart", "changed", "other-tenant", "replaced-home"} {
 		t.Run(mode, func(t *testing.T) {
