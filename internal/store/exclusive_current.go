@@ -238,7 +238,12 @@ func (s *Store) SetExclusiveCurrent(tenant, device, id, actor string) error {
 	if a.ATExpiresAt <= now {
 		return fmt.Errorf("%w: 该账号授权正在续签，请稍后再试", ErrConflict)
 	}
-	if _, err = tx.Exec(`UPDATE devices SET exclusive_current_id=? WHERE id=?`, id, device); err != nil {
+	reason := "手动选择"
+	if !strings.HasPrefix(actor, "tenant") && !strings.HasPrefix(actor, "device:") {
+		reason = "由管理员选择"
+	}
+	if _, err = tx.Exec(`UPDATE devices SET exclusive_current_id=?1,exclusive_switch_reason=?2,exclusive_switch_at=?3
+ WHERE id=?4 AND exclusive_current_id<>?1`, id, reason, now, device); err != nil {
 		return err
 	}
 	if err = s.recordAuditTx(tx, tenant, actor, "exclusive.current_set", "exclusive", id, "已设为「"+name+"」的当前账号", now); err != nil {
@@ -320,15 +325,17 @@ func (s *Store) evaluateExclusiveTx(tx *sql.Tx, tenant, device string, now int64
 	if err = requireOne(tx.Exec(`UPDATE devices SET exclusive_current_id=? WHERE id=? AND exclusive_current_id=?`, next, device, stored)); err != nil {
 		return false, err
 	}
-	if c.next == "" {
-		if stored == "" {
-			return true, nil // a first selection is not a switch
-		}
-		return true, s.recordAuditTx(tx, tenant, "scheduler", "exclusive.auto_switch", "exclusive", next, fmt.Sprintf("device=%s from=%s to=%s 原因=%s", device, stored, next, lostReason(cards, stored)), now)
-	}
-	from := c.current
-	if c.reason == "账号到期" {
+	from, reason := c.current, c.reason
+	switch {
+	case c.next == "" && stored == "":
+		return true, nil // a first selection is not a switch
+	case c.next == "":
+		from, reason = stored, lostReason(cards, stored)
+	case c.reason == "账号到期":
 		from = stored
 	}
-	return true, s.recordAuditTx(tx, tenant, "scheduler", "exclusive.auto_switch", "exclusive", next, fmt.Sprintf("device=%s from=%s to=%s 原因=%s", device, from, next, c.reason), now)
+	if _, err = tx.Exec(`UPDATE devices SET exclusive_switch_reason=?,exclusive_switch_at=? WHERE id=?`, "自动切换，"+reason, now, device); err != nil {
+		return false, err
+	}
+	return true, s.recordAuditTx(tx, tenant, "scheduler", "exclusive.auto_switch", "exclusive", next, fmt.Sprintf("device=%s from=%s to=%s 原因=%s", device, from, next, reason), now)
 }

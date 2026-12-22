@@ -118,6 +118,8 @@ CREATE TABLE IF NOT EXISTS devices (
     excluded_account_id TEXT NOT NULL DEFAULT '',
     -- The exclusive card this computer uses; '' until one is first delivered.
     exclusive_current_id TEXT NOT NULL DEFAULT '',
+    exclusive_switch_reason TEXT NOT NULL DEFAULT '',
+    exclusive_switch_at INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','revoked')),
     last_seen_at INTEGER NOT NULL DEFAULT 0,
     last_client_seen_at INTEGER NOT NULL DEFAULT 0,

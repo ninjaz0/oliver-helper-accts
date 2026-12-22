@@ -153,6 +153,9 @@ type DeviceSnapshot struct {
 	ExclusiveAllExhausted  bool   `json:"exclusiveAllExhausted,omitempty"`
 	ExclusiveDeliveryState string `json:"exclusiveDeliveryState,omitempty"` // selected | pending_sync | confirmed | revoked
 	ExclusiveConfirmedAt   string `json:"exclusiveConfirmedAt,omitempty"`
+	// Why and when this computer last changed cards. Empty if it never has.
+	ExclusiveLastSwitchReason string `json:"exclusiveLastSwitchReason,omitempty"`
+	ExclusiveLastSwitchAt     string `json:"exclusiveLastSwitchAt,omitempty"`
 }
 
 type GrantSnapshot struct {
@@ -440,7 +443,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	// Devices
 	dRows, err := tx.Query(
 		`SELECT d.id, d.tenant_id, t.name, d.name, d.os, d.arch, d.hostname, d.cert_fingerprint, d.status,
-		        max(d.last_seen_at, d.last_client_seen_at), d.app_info_json, d.created_at, d.last_client_seen_at, d.client_local_state, d.dispatch_enabled, d.exclusive_current_id,d.cert_issued_at,d.cert_expires_at,
+		        max(d.last_seen_at, d.last_client_seen_at), d.app_info_json, d.created_at, d.last_client_seen_at, d.client_local_state, d.dispatch_enabled, d.exclusive_current_id,d.exclusive_switch_reason,d.exclusive_switch_at,d.cert_issued_at,d.cert_expires_at,
  (SELECT count(*) FROM grants g WHERE g.device_id=d.id AND g.status='active'),
  (SELECT count(*) FROM grants g WHERE g.device_id=d.id AND g.status='standby'),
  (SELECT count(*) FROM grants g WHERE g.device_id=d.id AND g.status='returning')
@@ -455,14 +458,17 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	for dRows.Next() {
 		var ds DeviceSnapshot
 		var fp sql.NullString
-		var lastSeen, created, clientSeen, issued, expires int64
+		var lastSeen, created, clientSeen, switched, issued, expires int64
 		var enabled bool
 		var appRaw string
-		if err := dRows.Scan(&ds.ID, &ds.TenantID, &ds.TenantName, &ds.Name, &ds.OS, &ds.Arch, &ds.Hostname, &fp, &ds.Status, &lastSeen, &appRaw, &created, &clientSeen, &ds.LocalState, &enabled, &ds.ExclusiveCurrentID, &issued, &expires, &ds.ActiveGrants, &ds.StandbyGrants, &ds.ReturningGrants); err != nil {
+		if err := dRows.Scan(&ds.ID, &ds.TenantID, &ds.TenantName, &ds.Name, &ds.OS, &ds.Arch, &ds.Hostname, &fp, &ds.Status, &lastSeen, &appRaw, &created, &clientSeen, &ds.LocalState, &enabled, &ds.ExclusiveCurrentID, &ds.ExclusiveLastSwitchReason, &switched, &issued, &expires, &ds.ActiveGrants, &ds.StandbyGrants, &ds.ReturningGrants); err != nil {
 			dRows.Close()
 			return snap, err
 		}
 		ds.CertFingerprint = fp.String
+		if switched > 0 {
+			ds.ExclusiveLastSwitchAt = FormatTime(switched)
+		}
 		ds.CertIssuedAt, ds.CertExpiresAt = FormatTime(issued), FormatTime(expires)
 		ds.LastSeenAt = FormatTime(lastSeen)
 		ds.CreatedAt = FormatTime(created)
@@ -531,7 +537,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		ds := &snap.Devices[i]
 		auto, exclusive := autoSwitch[ds.TenantID]
 		if !exclusive {
-			ds.ExclusiveCurrentID = ""
+			ds.ExclusiveCurrentID, ds.ExclusiveLastSwitchReason, ds.ExclusiveLastSwitchAt = "", "", ""
 			continue
 		}
 		if ds.Status != "active" {

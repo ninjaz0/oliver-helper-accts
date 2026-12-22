@@ -821,7 +821,9 @@ function exclusiveDetail(d, s) {
   if (d.status === 'revoked') return '';
   const change = s.switches.get(d.id);
   if (change && change.id !== d.exclusiveCurrentId) s.switches.delete(d.id);
-  const reason = d.exclusiveLastSwitchReason || (s.switches.has(d.id) ? '本次会话手动选择 · ' + change.at : '服务端未提供');
+  const reason = d.exclusiveLastSwitchReason
+    ? d.exclusiveLastSwitchReason + (d.exclusiveLastSwitchAt ? ' · ' + fmtDateTime(d.exclusiveLastSwitchAt) : '')
+    : s.switches.has(d.id) ? '手动选择 · ' + change.at : '暂无切换记录';
   return `<div class="cell-sub">${d.exclusiveConfirmedAt ? '上次确认 ' + fmtDateTime(d.exclusiveConfirmedAt) + ' · ' : ''}最近切换原因 · ${esc(reason)}</div>`;
 }
 

@@ -266,6 +266,8 @@ func (s *Store) initialize() error {
 		{"devices", "dispatch_enabled", `ALTER TABLE devices ADD COLUMN dispatch_enabled INTEGER NOT NULL DEFAULT 1`},
 		{"devices", "excluded_account_id", `ALTER TABLE devices ADD COLUMN excluded_account_id TEXT NOT NULL DEFAULT ''`},
 		{"devices", "exclusive_current_id", `ALTER TABLE devices ADD COLUMN exclusive_current_id TEXT NOT NULL DEFAULT ''`},
+		{"devices", "exclusive_switch_reason", `ALTER TABLE devices ADD COLUMN exclusive_switch_reason TEXT NOT NULL DEFAULT ''`},
+		{"devices", "exclusive_switch_at", `ALTER TABLE devices ADD COLUMN exclusive_switch_at INTEGER NOT NULL DEFAULT 0`},
 		{"devices", "client_local_state", `ALTER TABLE devices ADD COLUMN client_local_state TEXT NOT NULL DEFAULT ''`},
 		{"devices", "last_client_seen_at", `ALTER TABLE devices ADD COLUMN last_client_seen_at INTEGER NOT NULL DEFAULT 0`},
 		{"grants", "last_push_at", `ALTER TABLE grants ADD COLUMN last_push_at INTEGER NOT NULL DEFAULT 0`},
@@ -928,6 +930,9 @@ type TenantInput struct {
 	PoolIDs             []string
 	Pools               []TenantPoolInput
 	Mode                *TenantModeConfig // nil keeps the stored access mode
+	// UnbindDigests maps each pool being unbound to the impact the
+	// administrator reviewed. The update is refused if any impact has changed.
+	UnbindDigests map[string]string
 	// IsAdmin also grants web Admin Console access with this account's
 	// credentials. nil keeps the stored value on update (false on create).
 	IsAdmin *bool
@@ -1130,6 +1135,14 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	pools, err := in.poolBindings(current)
 	if err != nil {
 		return nil, err
+	}
+	for pool, digest := range in.UnbindDigests {
+		if _, bound := current[pool]; !bound {
+			continue // already unbound, so nothing is left to lose
+		}
+		if err := confirmUnbindTx(tx, id, pool, digest, now); err != nil {
+			return nil, err
+		}
 	}
 	// A configured login account can never be cleared; an empty input keeps it.
 	if username == "" {

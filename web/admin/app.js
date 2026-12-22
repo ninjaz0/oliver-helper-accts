@@ -2981,17 +2981,8 @@ function openTenantModal(existing = null) {
         payload.pools.every(b => bound.has(b.poolId) && (bound.get(b.poolId).expiresAt || '') === b.expiresAt)) {
       delete payload.pools;
     }
-    const outcome = await saveModal(async (_, task) => {
-      if (!existing) return api.createTenant(payload);
-      if (removed.length) {
-        const latest = await read(task);
-        task.signal.throwIfAborted();
-        if (latest.some((p, i) => p.impactDigest !== reviewed[i].impactDigest)) {
-          throw Object.assign(new Error('解绑影响已变化'), { status: 409 });
-        }
-      }
-      return api.updateTenant(existing.id, payload);
-    }, existing ? '已保存用户 ' + payload.name : '已创建用户 ' + payload.name);
+    if (removed.length) payload.unbindDigests = Object.fromEntries(reviewed.map(p => [p.poolId, p.impactDigest]));
+    const outcome = await saveModal(() => existing ? api.updateTenant(existing.id, payload) : api.createTenant(payload), existing ? '已保存用户 ' + payload.name : '已创建用户 ' + payload.name);
     if (outcome?.error?.status === 409 && removed.length) await review.load(read, '请核对最新影响及保留的草稿。');
   });
 }
@@ -3889,17 +3880,9 @@ async function openError(path, client, slot) {
     async function change(remove) {
       const patch = client && !remove && reportChanges(base, values());
       if (patch && Object.keys(patch).length === 1) return dialogs.announce('没有待保存的更改');
-      const result = await dialogs.runPending(async (_, token) => {
+      const result = await dialogs.runPending(async () => {
         if (!remove) return client ? api.errorLogs(path, 'PATCH', patch) : api.errorLogs(path + '/resolve', 'POST', {});
-        // DELETE has no conditional-write parameter. Refuse known stale details.
-        if (client) {
-          const latest = await api.errorLogs(path);
-          token.signal.throwIfAborted();
-          if (latest.version !== base.version) {
-            throw Object.assign(new Error('报告已变更，未删除，请重新确认。'), { status: 409 });
-          }
-        }
-        return api.errorLogs(path, 'DELETE');
+        return api.errorLogs(client ? `${path}?expectedVersion=${base.version}` : path, 'DELETE');
       });
       if (result?.ok) {
         drafts.delete(draftKey);

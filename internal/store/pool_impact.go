@@ -258,3 +258,14 @@ func (s *Store) UnbindTenantPoolConfirmed(tenant, id, expectedDigest, actor stri
 	}
 	return devices, tx.Commit()
 }
+
+func confirmUnbindTx(tx *sql.Tx, tenant, pool, digest string, now int64) error {
+	p, err := poolImpactTx(tx, pool, "unbind", tenant, nil, now)
+	if err != nil {
+		return err
+	}
+	if p.ImpactDigest != digest {
+		return &PoolConflict{Code: "pool_impact_changed", Impact: p}
+	}
+	return nil
+}

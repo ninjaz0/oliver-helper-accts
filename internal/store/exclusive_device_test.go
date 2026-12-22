@@ -33,7 +33,19 @@ func TestExclusiveDevicesChooseSeparately(t *testing.T) {
 		}
 	}
 	want(a, a)
+	reason := func(device, want string) {
+		t.Helper()
+		for _, d := range mustSnap(t, s, "tenant", u).Devices {
+			if d.ID == device && (d.ExclusiveLastSwitchReason != want || (d.ExclusiveLastSwitchAt == "") != (want == "")) {
+				t.Fatalf("switch %q at %q, want %q", d.ExclusiveLastSwitchReason, d.ExclusiveLastSwitchAt, want)
+			}
+		}
+	}
+	reason(two, "") // the first card is not a switch
 	exclusiveOK(t, s.SetExclusiveCurrent(u, two, b, "tenant"))
+	reason(two, "手动选择")
+	exclusiveOK(t, s.SetExclusiveCurrent(u, two, b, "platform_key"))
+	reason(two, "手动选择") // choosing the same card again changes nothing
 	want(a, b)
 	// Two computers may also share a card.
 	exclusiveOK(t, s.SetExclusiveCurrent(u, one, b, DeviceOwner(one)))
@@ -48,6 +60,9 @@ func TestExclusiveDevicesChooseSeparately(t *testing.T) {
 	if !strings.HasPrefix(detail, "device="+two+" from="+b+" to="+c) {
 		t.Fatal(detail)
 	}
+	_, why, _ := strings.Cut(detail, "原因=")
+	reason(two, "自动切换，"+why)
+	reason(one, "手动选择")
 
 	stranger := f.device(exclusiveUser(t, s, "stranger"))
 	for _, device := range []string{"", "missing", stranger} {

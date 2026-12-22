@@ -282,6 +282,14 @@ func (s *Server) handleErrors(w http.ResponseWriter, r *http.Request, a authCtx)
 			*p.AdminNote = report.Limit(redact.Text(*p.AdminNote), 4000)
 		}
 	}
+	if raw := r.URL.Query().Get("expectedVersion"); client && r.Method == "DELETE" && raw != "" {
+		version, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			writeErr(w, 400, "报告版本无效")
+			return
+		}
+		p.ExpectedVersion = &version
+	}
 	var err error
 	if client && p.ExpectedVersion != nil {
 		err = s.store.ChangeReportVersioned(a.actor(), action, id, p.Status, p.AdminNote, *p.ExpectedVersion)

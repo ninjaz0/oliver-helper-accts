@@ -80,7 +80,9 @@ func TestReportEndpoints(t *testing.T) {
 	if data := call("GET", "/api/client-reports?status=resolved", "", admin, 200); strings.Contains(data, `"payload":`) {
 		t.Fatal(data)
 	}
-	call("DELETE", item, "", admin, 200)
+	call("DELETE", item+"?expectedVersion=x", "", admin, 400)
+	call("DELETE", fmt.Sprintf("%s?expectedVersion=%d", item, rows[0].Version), "", admin, 409)
+	call("DELETE", fmt.Sprintf("%s?expectedVersion=%d", item, rows[0].Version+2), "", admin, 200)
 	call("GET", item, "", admin, 404)
 	if verified != 1 {
 		t.Fatal(verified)

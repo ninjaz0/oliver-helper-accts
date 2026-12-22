@@ -1147,6 +1147,8 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		PoolIDs         []string         `json:"poolIds"`
 		Pools           []tenantPoolBody `json:"pools"`
 		IsAdmin         *bool            `json:"isAdmin"`
+		// Pool ID to the impactDigest returned by its unbind preview.
+		UnbindDigests map[string]string `json:"unbindDigests"`
 		tenantModeBody
 	}
 	if !decodeJSON(w, r, &body, 16384) {
@@ -1176,6 +1178,7 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		PoolIDs:             body.PoolIDs,
 		Pools:               pools,
 		Mode:                body.config(),
+		UnbindDigests:       body.UnbindDigests,
 	}, a.actor())
 	if err != nil {
 		writeStoreErr(w, err)

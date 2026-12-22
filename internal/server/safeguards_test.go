@@ -47,8 +47,18 @@ func TestPoolDeleteConfirmationAndVersion(t *testing.T) {
 	if out := e.call(t, path+"/membership-preview", map[string]any{"accountIds": []string{}}, 200); len(rowsOf(t, out, "active")) != 1 {
 		t.Fatal(out)
 	}
-	if out := e.call(t, "/api/tenants/"+e.tenant+"/pools/"+p+"/unbind-preview", nil, 200); len(rowsOf(t, out, "active")) != 1 {
-		t.Fatal(out)
+	unbind := e.call(t, "/api/tenants/"+e.tenant+"/pools/"+p+"/unbind-preview", nil, 200)
+	if len(rowsOf(t, unbind, "active")) != 1 {
+		t.Fatal(unbind)
+	}
+	// Unbinding is refused as a whole if the reviewed impact has changed.
+	edit := map[string]any{"name": "Renamed", "maxDevices": 5, "maxSharedGrants": 5, "pools": []any{}, "unbindDigests": map[string]any{p: "stale"}}
+	refused := controlRequest(t, e.gatewayFixture, "admin-session", "PATCH", "/api/tenants/"+e.tenant, edit, 409)
+	if refused["code"] != "pool_impact_conflict" || refused["impact"] == nil {
+		t.Fatal(refused)
+	}
+	if again := e.call(t, "/api/tenants/"+e.tenant+"/pools/"+p+"/unbind-preview", nil, 200); again["impactDigest"] != unbind["impactDigest"] {
+		t.Fatal("a refused update changed the binding")
 	}
 	tenant := e.tenantSession(t, e.tenant)
 	e.web(t, tenant, "GET", path+"/delete-preview", 403)
@@ -64,6 +74,22 @@ func TestPoolDeleteConfirmationAndVersion(t *testing.T) {
 		t.Fatal(out)
 	}
 	e.call(t, path+"/delete-preview", nil, 404)
+}
+
+func TestTenantUnbindWithReviewedImpact(t *testing.T) {
+	e := newUsageEnv(t, usageEnvOpts{})
+	p, err := e.store.CreatePool("unbind", "", []string{addShareAccount(t, e.store, "unbind")}, "platform_key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, PoolIDs: []string{p}}, "platform_key"); err != nil {
+		t.Fatal(err)
+	}
+	preview := "/api/tenants/" + e.tenant + "/pools/" + p + "/unbind-preview"
+	digest := e.call(t, preview, nil, 200)["impactDigest"]
+	edit := map[string]any{"name": "UsageT1", "maxDevices": 5, "pools": []any{}, "unbindDigests": map[string]any{p: digest}}
+	controlRequest(t, e.gatewayFixture, "admin-session", "PATCH", "/api/tenants/"+e.tenant, edit, 200)
+	e.call(t, preview, nil, 404)
 }
 
 func TestEnforcedPoolCannotBeDeleted(t *testing.T) {
