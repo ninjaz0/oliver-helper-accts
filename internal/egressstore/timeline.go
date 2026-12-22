@@ -27,7 +27,8 @@ import (
 // Replacing a session (another process took over, tickets were lost in a
 // server restart) does not interrupt the timeline. A gap appears only if a
 // round really went missing meanwhile. Ending a session (sign-out, revocation,
-// app exit) closes everything without inventing a gap.
+// app exit) closes everything without inventing a gap. If the next session
+// starts before a round went missing, the closed records continue.
 
 // Event says what started a record.
 type Event string
@@ -164,6 +165,9 @@ func (s *Store) Begin(ctx context.Context, dev Device, resume string, families [
 				h.due, h.miss = min(h.due, at), min(h.miss, at+interval)
 			case !h.live:
 				h.live, h.due, h.miss = true, at, at+interval
+				if err := s.reopen(tx, d, h, at); err != nil {
+					return err
+				}
 			}
 		}
 		d.session, d.generation = id, d.generation+1
@@ -492,6 +496,35 @@ func (s *Store) finish(tx *sql.Tx, d *device, h *head, at int64) error {
 	*h = head{family: h.family}
 	if !changed {
 		return nil
+	}
+	return touch(tx, d.tenant)
+}
+
+// reopen continues the record that the end of the previous session closed,
+// provided no round went missing since. An app that restarts at once, or hands
+// over to another process, leaves no trace in the history.
+func (s *Store) reopen(tx *sql.Tx, d *device, h *head, at int64) error {
+	var id, start, end int64
+	var ip []byte
+	err := tx.QueryRow(`SELECT id, start_at, COALESCE(end_at, 0), ip FROM span WHERE device = ? AND family = ?
+		ORDER BY start_at DESC, id DESC LIMIT 1`, d.id, h.family).Scan(&id, &start, &end, &ip)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil || at >= end+interval+budget {
+		return err
+	}
+	h.span, h.start, h.gap = id, start, ip == nil
+	if h.gap {
+		h.miss = 0
+		_, err = tx.Exec("UPDATE span SET open = 1, end_at = NULL WHERE id = ?", id)
+	} else {
+		h.ip, _ = netip.AddrFromSlice(ip)
+		h.last, h.due, h.miss = end, min(at, end+interval), min(at+interval, end+interval+budget)
+		_, err = tx.Exec("UPDATE span SET open = 1 WHERE id = ?", id)
+	}
+	if err != nil {
+		return err
 	}
 	return touch(tx, d.tenant)
 }

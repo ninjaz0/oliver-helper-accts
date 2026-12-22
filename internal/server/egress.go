@@ -41,10 +41,11 @@ const (
 	egressControlDeadline = 2 * time.Second
 	// egressOffRetry is when agents ask again while observation is off.
 	egressOffRetry = 10 * time.Minute
-	// A normal agent needs 12 reports per ticket and minute, and a new session
-	// about every eight minutes.
+	// A normal agent needs 12 reports per ticket and minute, and renews its
+	// tickets about every eight minutes. Switching the background mode on and
+	// off takes three sessions each time.
 	egressReportsPerMinute = 30
-	egressSessionQuota     = 30
+	egressSessionQuota     = 120
 	egressSessionWindow    = 10 * time.Minute
 )
 

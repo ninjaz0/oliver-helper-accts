@@ -534,6 +534,61 @@ func TestStoppingOnPurposeLeavesNoGap(t *testing.T) {
 	r.current("a1", "stopped", "stopped")
 }
 
+// Acceptance 4: every process ends its session when it stops. If the next one
+// takes over in time, the history shows neither the stop nor the start.
+func TestQuickRestartContinuesTheRecords(t *testing.T) {
+	r := newRig(t, Config{})
+	end := func() {
+		t.Helper()
+		if err := r.s.End(t.Context(), "a1", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.begin("a1")
+	r.want(r.send("a1", 1, a4), Recorded)
+	r.at(5)
+	r.want(r.send("a1", 2, a4), Recorded)
+	r.at(9).sweep()
+	end()
+	r.current("a1", "stopped", "stopped")
+	r.timeline("a1", 4, "first A 0-5")
+	r.timeline("a1", 6, "absent 0-9")
+	r.at(10.5).begin("a1")
+	r.current("a1", "A", "unknown")
+	r.at(10.6)
+	r.want(r.send("a1", 1, a4), Recorded)
+	r.timeline("a1", 4, "first A 0-10.6..")
+	r.timeline("a1", 6, "absent 0-..")
+	// Another address is still a change.
+	r.at(11)
+	end()
+	r.at(12).begin("a1")
+	r.want(r.send("a1", 1, b4), Recorded)
+	r.timeline("a1", 4, "first A 0-10.6, change B 12-12..")
+
+	// Taking over in time does not help if the first sample then is late.
+	r.at(13)
+	end()
+	r.at(19.9).begin("a1")
+	r.at(20.1)
+	r.want(r.send("a1", 1, b4), Recorded)
+	r.timeline("a1", 4, "first A 0-10.6, change B 12-12, gap 17-20.1, resume B 20.1-20.1..")
+
+	// Eight seconds after the last sample a round is missing for certain.
+	r.at(21)
+	end()
+	r.at(28.1).begin("a1")
+	r.current("a1", "waiting", "unknown")
+	r.want(r.send("a1", 1, b4), Recorded)
+	r.timeline("a1", 4, "first A 0-10.6, change B 12-12, gap 17-20.1, resume B 20.1-20.1, restart B 28.1-28.1..")
+	r.timeline("a1", 6, "absent 0-..")
+	r.at(30)
+	end()
+	r.at(40).begin("a1")
+	r.at(50).sweep()
+	r.timeline("a1", 6, "absent 0-30, absent 40-..")
+}
+
 func TestFamilyThatNeverArrivedIsMarkedAbsent(t *testing.T) {
 	r := newRig(t, Config{})
 	r.begin("a1")
