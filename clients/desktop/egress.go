@@ -26,6 +26,8 @@ func (b *Bridge) desktopState() desktopState {
 func (b *Bridge) ackEgressNotice() {
 	if dir := b.fallback.Dir; dir != "" {
 		// Without the file the notice comes back, which is all that happens.
+		// Before the first login the directory may not exist yet.
+		_ = os.MkdirAll(dir, 0o700)
 		_ = os.WriteFile(filepath.Join(dir, egressNoticeFile), nil, 0o600)
 	}
 }

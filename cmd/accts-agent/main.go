@@ -18,7 +18,7 @@ import (
 )
 
 // egressNotice is what the desktop client says when signing in.
-const egressNotice = "设备运行期间，服务器约每 5 秒记录一次本机的公网出口 IP 并估算地区，供平台管理员查看，保留 180 天。停止运行即停止记录。"
+const egressNotice = "服务器启用出口观测后，Agent 运行期间约每 5 秒记录一次 ACCTS 看到的本机公网 IP 并估算地区，供平台管理员查看，保留 180 天。停止运行即停止记录。"
 
 func main() {
 	cfgDir, err := os.UserConfigDir()

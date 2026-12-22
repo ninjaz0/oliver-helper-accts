@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -81,15 +80,20 @@ func TestEgressNotice(t *testing.T) {
 	if !pending() {
 		t.Fatal("no notice for a user of an earlier version")
 	}
-	core.errs["login"] = errors.New("账号或密码错误")
-	if _, err := bcall(t, b, "login", `{}`); err == nil || !pending() {
-		t.Fatal("a failed login counts", err)
+	// Windows that are already open look again as soon as somebody is signed
+	// in, which is before the login returns. On a new computer the directory
+	// does not exist yet.
+	b.fallback.Dir = filepath.Join(t.TempDir(), "new")
+	core.hook = func(method string) {
+		if method == "login" && pending() {
+			t.Error("told twice after signing in")
+		}
 	}
-	delete(core.errs, "login")
 	if _, err := bcall(t, b, "login", `{}`); err != nil || pending() {
-		t.Fatal("told twice after signing in", err)
+		t.Fatal(err)
 	}
 
+	core.hook = nil
 	b.fallback.Dir = t.TempDir()
 	if s, err := bcall(t, b, "ack_egress_notice", ""); err != nil || s.(desktopState).EgressNotice || pending() {
 		t.Fatal("comes back after it was read", err)

@@ -484,7 +484,7 @@ const privacySection = section('用量统计与隐私', null, h('div', { class: 
   toggleRow('旧版 Codex (< 0.179) 估算统计', 'pref-legacy', legacyDesc, legacyToggle),
   usageNote,
   settingRow({ title: '出口 IP 观测',
-    desc: '服务器开启此功能后，只要软件在运行且已登录（包括托盘、后台运行和未开启托管时），约每 5 秒由 ACCTS 服务器记录一次看到的本机公网 IP 地址，并据此估算国家和城市，不使用定位。平台管理员可查看当前地址和变化记录，记录保留 180 天。使用代理时记录的是代理的出口，其他网络活动不会被记录。退出登录或完全退出软件即停止。' })));
+    desc: '服务器开启此功能后，只要软件在运行且已登录（包括托盘、后台运行和未开启托管时），约每 5 秒记录一次 ACCTS 服务器看到的本机公网 IP，并据此估算国家和城市，不使用定位。平台管理员可查看当前地址和变化记录，记录保留 180 天。使用代理或分流时，这个地址可能与其他应用或网站看到的不同。不记录其他网络活动。退出登录或完全退出软件即停止。' })));
 
 pages.general.append(slots.general,
   section('外观', null, h('div', { class: 'card' }, settingRow({ title: '主题', id: 'pref-theme', end: themeSeg }))),

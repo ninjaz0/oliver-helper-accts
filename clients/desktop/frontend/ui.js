@@ -1151,7 +1151,14 @@ export function createSession(render) {
   on('core:push', (msg) => {
     if (!msg) return;
     switch (msg.event) {
-      case 'snapshot': s.snap = stampSnapshot(msg.data); s.coreError = ''; render(); break;
+      case 'snapshot': {
+        // The login window has just said what egressNotice is about.
+        if (s.snap && !s.snap.enrolled && msg.data?.enrolled) s.refreshDesktop();
+        s.snap = stampSnapshot(msg.data);
+        s.coreError = '';
+        render();
+        break;
+      }
       case 'update_state': s.update = msg.data; render(); break;
       case 'core_error': s.coreError = (msg.data && msg.data.message) || '本地服务启动失败'; render(); break;
       case 'background_state': s.takeBackground(msg.data); break;

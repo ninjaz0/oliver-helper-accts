@@ -187,6 +187,9 @@ func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMes
 		}
 		return res, nil
 	}
+	if method == "login" {
+		b.ackEgressNotice() // the window this comes from says it
+	}
 	res, err := b.core.Call(ctx, method, params)
 	if err != nil {
 		if method == "login" {
@@ -197,9 +200,6 @@ func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMes
 			return nil, errors.New(text)
 		}
 		return nil, err
-	}
-	if method == "login" {
-		b.ackEgressNotice() // the login window says it
 	}
 	if method == "update_preferences" {
 		if snap, ok := res.(agent.LocalSnapshot); ok && hasKey(params, "theme") {

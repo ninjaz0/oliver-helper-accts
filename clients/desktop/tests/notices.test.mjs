@@ -24,7 +24,7 @@ test('tell a signed-in user once about exit address observation, after anything 
   assert.deepEqual(q.items({ notices: [] }, ''), []);
   const [first, second] = q.items(view, '', { egress: true, readOnly: true });
   assert.equal(first.id, 'last_error');
-  assert.match(second.text, /公网出口 IP，供管理员查看/);
+  assert.match(second.text, /公网 IP，供管理员查看/);
   assert.ok(second.dismissible && second.actionLabel);
 });
 
