@@ -31,8 +31,12 @@ CREATE TABLE IF NOT EXISTS tenants (
     -- 1 = this user may also sign in to the web Admin Console (platform role).
     -- Never grants anything to desktop devices.
     is_admin INTEGER NOT NULL DEFAULT 0,
+    -- Set once at registration. invited_by is empty for official codes.
+    invited_by TEXT NOT NULL DEFAULT '',
+    invite_code TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_tenants_invited ON tenants(invited_by) WHERE invited_by<>'';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_username ON tenants(username) WHERE username <> '';
 
 CREATE TABLE IF NOT EXISTS pools (

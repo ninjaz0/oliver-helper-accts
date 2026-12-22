@@ -407,6 +407,11 @@ func (s *Store) SaveExclusiveLogin(id string, generation int64, in AccountUpsert
 	if err != nil {
 		return exclusiveWriteErr(err)
 	}
+	if in.SourceKind != "refresh" {
+		if err = resumeOrderTx(tx, id, now); err != nil {
+			return err
+		}
+	}
 	if err = s.recordAuditTx(tx, a.TenantID, in.Actor, "exclusive."+in.SourceKind, "exclusive", id, "独享授权已更新", now); err != nil {
 		return err
 	}
@@ -461,6 +466,11 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 	if err = tx.QueryRow(`SELECT coalesce(tenant_id,'') FROM exclusive_accounts WHERE id=?`, a.ID).Scan(&a.TenantID); err != nil {
 		return false, err
 	}
+	if relogin {
+		if err = pauseOrderTx(tx, a.ID, problem, now); err != nil {
+			return false, err
+		}
+	}
 	// The caller evaluates the owner after any other sample. A verdict that
 	// ends delivery must close the grants in this transaction.
 	if relogin {
@@ -490,10 +500,7 @@ func (s *Store) AssignExclusive(id, tenantID, _, actor string) error {
 		return err
 	}
 	var eligible bool
-	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tenants t WHERE t.id=? AND t.status='active' AND t.is_admin=0
-        AND t.username<>'' AND t.password_hash<>'' AND t.user_kind='exclusive'
-        AND NOT EXISTS(SELECT 1 FROM tenant_pools WHERE tenant_id=t.id AND (expires_at=0 OR expires_at>?))
-        AND NOT EXISTS(SELECT 1 FROM grants g JOIN accounts a ON a.id=g.account_id WHERE a.exclusive_id IS NULL AND g.tenant_id=t.id AND g.status IN ('active','standby','returning')))`, tenantID, now).Scan(&eligible)
+	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tenants t WHERE t.id=? AND `+exclusiveOwnerSQL+`)`, tenantID, now).Scan(&eligible)
 	if err != nil {
 		return err
 	}

@@ -1,0 +1,108 @@
+package store
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// MinPasswordLength applies to passwords set from now on. Old ones keep working.
+const MinPasswordLength = 10
+
+var commonPasswords = []string{
+	"1234567890", "0123456789", "12345678910", "123456789a", "a123456789", "1q2w3e4r5t", "qwertyuiop", "qwerty12345", "qwerty123456",
+	"password12", "password123", "password1234", "passw0rd123", "iloveyou123", "abc1234567", "abcd123456", "abc123456789", "1qaz2wsx3edc",
+	"woaini1314", "woaini520", "woaini1314520", "5201314520", "admin12345", "admin123456", "administrator", "qq123456789", "asdfghjkl1",
+	"zxcvbnm123", "letmein1234", "welcome123", "1111111111", "0000000000", "88888888888", "123123123123", "9876543210", "0987654321",
+}
+
+// CheckNewPassword refuses short and widely guessed passwords.
+func CheckNewPassword(username, password string) error {
+	if n := len([]rune(password)); n < MinPasswordLength || len(password) > 128 {
+		return fmt.Errorf("%w: 密码至少 %d 个字符", ErrInvalid, MinPasswordLength)
+	}
+	lower := strings.ToLower(password)
+	weak := strings.Trim(lower, lower[:1]) == ""
+	for _, p := range commonPasswords {
+		weak = weak || lower == p
+	}
+	if u := normalizeUsername(username); u != "" && (lower == u || strings.Trim(strings.Replace(lower, u, "", 1), "0123456789") == "" && strings.Contains(lower, u)) {
+		weak = true
+	}
+	if weak {
+		return fmt.Errorf("%w: 密码过于简单，请不要使用常见密码或用户名", ErrInvalid)
+	}
+	return nil
+}
+
+type RegisterInput struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+	Invite   string `json:"invite"`
+}
+
+func (RegisterInput) String() string   { return "[REDACTED RegisterInput]" }
+func (RegisterInput) GoString() string { return "[REDACTED RegisterInput]" }
+
+// Register creates a user from an invitation. The inviter is fixed for good.
+func (s *Store) Register(in RegisterInput) (id string, keyVersion int64, err error) {
+	username, err := validateUsername(in.Username)
+	if err != nil {
+		return "", 0, err
+	}
+	if username == "" {
+		return "", 0, fmt.Errorf("%w: 请填写登录账号", ErrInvalid)
+	}
+	if err = CheckNewPassword(username, in.Password); err != nil {
+		return "", 0, err
+	}
+	hash, err := HashPassword(in.Password)
+	if err != nil {
+		return "", 0, err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", 0, err
+	}
+	defer tx.Rollback()
+	now := s.Now().Unix()
+	// Check the invitation first. Without one nobody learns which names exist.
+	code, inviter, err := useInviteTx(tx, in.Invite, now)
+	if err != nil {
+		return "", 0, err
+	}
+	var taken bool
+	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tenants WHERE username=?)`, username).Scan(&taken); err != nil {
+		return "", 0, err
+	}
+	if taken {
+		return "", 0, &CodedError{Code: "username_taken", Msg: "登录账号已被占用", Kind: ErrConflict}
+	}
+	id = NewID("ten")
+	name := username
+	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tenants WHERE name=?)`, name).Scan(&taken); err != nil {
+		return "", 0, err
+	}
+	if taken {
+		r := []rune(name)
+		name = string(r[:min(len(r), 57)]) + "-" + id[len(id)-6:]
+	}
+	if _, err = tx.Exec(`INSERT INTO tenants(id,name,username,password_hash,key_hash,invited_by,invite_code,created_at) VALUES(?,?,?,?,?,?,?,?)`,
+		id, name, username, hash, HashSHA256("disabled:"+NewSecret()), inviter, code, now); err != nil {
+		return "", 0, err
+	}
+	if err = s.recordAuditTx(tx, id, "tenant:"+id, "注册", "tenant", id, "邀请码 "+code, now); err != nil {
+		return "", 0, err
+	}
+	return id, 1, tx.Commit()
+}
+
+// IsInviteError reports whether a registration failed on its invitation, the
+// only failure that counts as guessing.
+func IsInviteError(err error) bool { return errors.Is(err, errInvite) }
+
+// RecentSignups counts new users of the code behind a user, to spot misuse.
+func (s *Store) RecentSignups(tenant string, since int64) (code string, n int, err error) {
+	err = s.db.QueryRow(`SELECT t.invite_code,(SELECT count(*) FROM tenants u WHERE u.invite_code=t.invite_code AND u.created_at>=?) FROM tenants t WHERE t.id=?`, since, tenant).Scan(&code, &n)
+	return code, n, err
+}

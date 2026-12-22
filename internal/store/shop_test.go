@@ -1,0 +1,616 @@
+package store
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type shopFixture struct {
+	*poolFixture
+	n int
+}
+
+func newShop(t *testing.T) *shopFixture { return &shopFixture{poolFixture: newPoolFixture(t)} }
+
+func (f *shopFixture) product(p Product) Product {
+	f.t.Helper()
+	p.Listed = true
+	if p.Name == "" {
+		p.Name = p.Effect + p.Plan
+	}
+	if p.RebateBP == 0 {
+		p.RebateBP = -1
+	}
+	id, err := f.st.SaveProduct(p, "platform")
+	exclusiveOK(f.t, err)
+	list, err := f.st.Products(true)
+	exclusiveOK(f.t, err)
+	return list[slices.IndexFunc(list, func(p Product) bool { return p.ID == id })]
+}
+
+func (f *shopFixture) plus(price int64) Product {
+	return f.product(Product{Effect: EffectExclusive, Plan: "plus", Price: price, AllowQueue: true})
+}
+
+func (f *shopFixture) user(name, invite string) string {
+	f.t.Helper()
+	if invite == "" {
+		var err error
+		invite, err = f.st.CreateInvite(InviteInput{Note: name}, "platform")
+		exclusiveOK(f.t, err)
+	}
+	id, _, err := f.st.Register(RegisterInput{Username: name, Password: "correct horse " + name, Invite: invite})
+	exclusiveOK(f.t, err)
+	return id
+}
+
+func (f *shopFixture) fund(user string, cash, bonus int64) {
+	f.t.Helper()
+	f.n++
+	_, err := f.st.AdjustWallet(user, cash, bonus, "test", fmt.Sprint("fund", f.n), "platform")
+	exclusiveOK(f.t, err)
+}
+
+func (f *shopFixture) buy(user string, p Product, parent string) Order {
+	f.t.Helper()
+	f.n++
+	o, err := f.st.PlaceOrder(user, OrderRequest{ProductID: p.ID, Price: p.Price, ParentID: parent, Idem: fmt.Sprint("buy", f.n)})
+	exclusiveOK(f.t, err)
+	return o
+}
+
+func (f *shopFixture) order(id string) Order {
+	f.t.Helper()
+	o, err := orderTx(f.st.db, id)
+	exclusiveOK(f.t, err)
+	return o
+}
+
+func (f *shopFixture) wallet(user string, cash, bonus int64) {
+	f.t.Helper()
+	w, err := f.st.Wallet(user)
+	exclusiveOK(f.t, err)
+	if w.Cash != cash || w.Bonus != bonus {
+		f.t.Fatalf("wallet %d/%d, want %d/%d", w.Cash, w.Bonus, cash, bonus)
+	}
+	bad, err := f.st.WalletMismatches()
+	exclusiveOK(f.t, err)
+	if len(bad) != 0 {
+		f.t.Fatal("ledger mismatch", bad)
+	}
+}
+
+func wantCode(t *testing.T, err error, code string) {
+	t.Helper()
+	var c *CodedError
+	if !errors.As(err, &c) || c.Code != code {
+		t.Fatalf("error %v, want %s", err, code)
+	}
+}
+
+func (f *shopFixture) breakCard(id string) {
+	f.t.Helper()
+	_, err := f.st.SaveExclusiveQuota(loadExclusiveTest(f.t, f.st, id), "plus", QuotaSnapshot{}, "授权已失效，请重新授权", true)
+	exclusiveOK(f.t, err)
+}
+
+func (f *shopFixture) relogin(id string) {
+	f.t.Helper()
+	a := loadExclusiveTest(f.t, f.st, id)
+	f.n++
+	in := AccountUpsertInput{Email: a.Email, ChatGPTAccountID: a.AccountID, ChatGPTUserID: a.UserID, PlanType: "plus", ATExpiresAt: f.unix(time.Hour), SourceKind: "login", Actor: "platform"}
+	in.Bundle.ChatGPTAccountID, in.Bundle.AccessToken, in.Bundle.RefreshToken = a.AccountID, "at", fmt.Sprint("again", f.n)
+	exclusiveOK(f.t, f.st.SaveExclusiveLogin(id, a.Generation, in))
+}
+
+const day = 24 * time.Hour
+
+// renewTokens keeps test cards deliverable after the clock moved on.
+func (f *shopFixture) renewTokens() {
+	_, err := f.st.db.Exec(`UPDATE exclusive_accounts SET at_expires_at=? WHERE generation>0`, f.unix(time.Hour))
+	exclusiveOK(f.t, err)
+}
+
+func TestShopDeliversFromStockWithFullTerm(t *testing.T) {
+	f := newShop(t)
+	u := f.user("alice", "")
+	d := f.device(u)
+	old := f.readyCard("old", "plus").ID
+	f.now = f.now.Add(time.Minute)
+	f.readyCard("new", "plus")
+	f.readyCard("pro", "pro")
+	f.now = f.now.Add(40 * day) // cards in stock do not age
+	f.renewTokens()
+	p := f.plus(10000)
+	if p.Stock != 2 || p.Waiting != 0 {
+		t.Fatal(p.Stock, p.Waiting)
+	}
+	_, err := f.st.PlaceOrder(u, OrderRequest{ProductID: p.ID, Price: p.Price, Idem: "poor"})
+	wantCode(t, err, "insufficient_balance")
+	if !strings.Contains(err.Error(), "100.00") {
+		t.Fatal(err)
+	}
+	f.fund(u, 12000, 0)
+	_, err = f.st.PlaceOrder(u, OrderRequest{ProductID: p.ID, Price: 1, Idem: "cheap"})
+	wantCode(t, err, "price_changed")
+	o := f.buy(u, p, "")
+	if o.Status != OrderActive || o.CardID != old || o.ends != f.unix(28*day) {
+		t.Fatalf("%+v", o)
+	}
+	if a := loadExclusiveTest(t, f.st, old); a.TenantID != u || a.EndsAt != FormatTime(f.unix(28*day)) {
+		t.Fatal(a.TenantID, a.EndsAt)
+	}
+	if g := f.activeGrant(d); g == nil || g.AccountID != old || g.EndsAt != o.ends {
+		t.Fatal("not delivered to the computer")
+	}
+	f.wallet(u, 2000, 0)
+	f.now = f.now.Add(28 * day)
+	exclusiveOK(t, f.st.ShopPass())
+	if o = f.order(o.ID); o.Status != OrderEnded {
+		t.Fatal(o.Status)
+	}
+}
+
+func TestShopRaceAndIdempotency(t *testing.T) {
+	f := newShop(t)
+	a, b := f.user("alice", ""), f.user("bob", "")
+	f.fund(a, 10000, 0)
+	f.fund(b, 10000, 0)
+	f.readyCard("one", "plus")
+	p := f.plus(1000)
+	var wg sync.WaitGroup
+	for range 20 {
+		for _, u := range []string{a, b} {
+			wg.Go(func() {
+				if _, err := f.st.PlaceOrder(u, OrderRequest{ProductID: p.ID, Price: 1000, Idem: "same"}); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+	}
+	wg.Wait()
+	f.wallet(a, 9000, 0)
+	f.wallet(b, 9000, 0)
+	all, _, err := f.st.Orders("", "", 0, 50)
+	exclusiveOK(t, err)
+	states := map[string]int{}
+	for _, o := range all {
+		states[o.Status]++
+	}
+	if len(all) != 2 || states[OrderActive] != 1 || states[OrderQueued] != 1 {
+		t.Fatal(states)
+	}
+}
+
+func TestShopQueueOrderCancelAndSuspension(t *testing.T) {
+	f := newShop(t)
+	p := f.plus(1000)
+	var users []string
+	var orders []Order
+	for i := range 4 {
+		u := f.user(fmt.Sprint("user", i), "")
+		f.fund(u, 600, 900)
+		users, orders = append(users, u), append(orders, f.buy(u, p, ""))
+	}
+	list, _, err := f.st.Orders(users[2], "", 0, 10)
+	exclusiveOK(t, err)
+	if list[0].Status != OrderQueued || list[0].Ahead != 2 || list[0].TenantID != "" {
+		t.Fatalf("%+v", list[0])
+	}
+	f.wallet(users[0], 500, 0) // rebates are spent first
+	exclusiveOK(t, f.st.CancelOrder(orders[0].ID, users[0], "tenant", ""))
+	exclusiveOK(t, f.st.CancelOrder(orders[0].ID, users[0], "tenant", ""))
+	f.wallet(users[0], 600, 900)
+	if err := f.st.CancelOrder(orders[1].ID, users[0], "tenant", ""); !errors.Is(err, ErrNotFound) {
+		t.Fatal("cancelled another user's order", err)
+	}
+	exclusiveOK(t, f.st.UpdateTenant(users[1], TenantInput{Name: "user1", Status: "suspended", MaxDevices: 3}, "platform"))
+	card := f.readyCard("late", "plus").ID
+	exclusiveOK(t, f.st.DispatchShop())
+	if f.order(orders[1].ID).Status != OrderQueued || f.order(orders[2].ID).CardID != card || f.order(orders[3].ID).Status != OrderQueued {
+		t.Fatal("wrong order served")
+	}
+	wantCode(t, f.st.CancelOrder(orders[2].ID, users[2], "tenant", ""), "not_cancellable")
+	exclusiveOK(t, f.st.UpdateTenant(users[1], TenantInput{Name: "user1", Status: "active", MaxDevices: 3}, "platform"))
+	f.readyCard("later", "plus")
+	exclusiveOK(t, f.st.DispatchShop())
+	if f.order(orders[1].ID).Status != OrderActive || f.order(orders[3].ID).Status != OrderQueued {
+		t.Fatal("a resumed user lost their place")
+	}
+}
+
+func TestShopCancelRacesDelivery(t *testing.T) {
+	for range 20 {
+		f := newShop(t)
+		u := f.user("alice", "")
+		f.fund(u, 1000, 0)
+		o := f.buy(u, f.plus(1000), "")
+		f.readyCard("card", "plus")
+		var wg sync.WaitGroup
+		wg.Go(func() { _ = f.st.CancelOrder(o.ID, u, "tenant", "") })
+		wg.Go(func() { _ = f.st.DispatchShop() })
+		wg.Wait()
+		card := loadExclusiveTest(t, f.st, func() (id string) {
+			exclusiveOK(t, f.st.db.QueryRow(`SELECT id FROM exclusive_accounts`).Scan(&id))
+			return
+		}())
+		switch f.order(o.ID).Status {
+		case OrderCancelled:
+			f.wallet(u, 1000, 0)
+			if card.TenantID != "" {
+				t.Fatal("refunded and delivered")
+			}
+		case OrderActive:
+			f.wallet(u, 0, 0)
+			if card.TenantID != u {
+				t.Fatal("charged without a card")
+			}
+		default:
+			t.Fatal("undecided")
+		}
+	}
+}
+
+func TestShopRenewalKeepsLogin(t *testing.T) {
+	f := newShop(t)
+	u := f.user("alice", "")
+	d := f.device(u)
+	f.fund(u, 5000, 0)
+	f.readyCard("card", "plus")
+	o := f.buy(u, f.plus(1000), "")
+	before := f.activeGrant(d)
+	renew := f.product(Product{Effect: EffectRenew, Plan: "plus", Price: 900})
+	f.now = f.now.Add(20 * day)
+	var events []ExclusiveDelivery
+	f.st.OnExclusiveDelivery = func(e ExclusiveDelivery) { events = append(events, e) }
+	r := f.buy(u, renew, o.ID)
+	if r.Status != OrderEnded || f.order(o.ID).ends != o.ends+28*86400 {
+		t.Fatal(r.Status, f.order(o.ID).ends)
+	}
+	after := f.activeGrant(d)
+	if after == nil || after.ID != before.ID || after.EndsAt != o.ends+28*86400 {
+		t.Fatal("renewal replaced the login")
+	}
+	if len(events) != 1 || !events[0].Refresh || events[0].Previous.ID != "" || events[0].Current.ID != "" {
+		t.Fatalf("%+v", events)
+	}
+	for _, bad := range []struct {
+		parent string
+		want   string
+	}{{r.ID, "not_renewable"}, {o.ID, ""}} {
+		_, err := f.st.PlaceOrder(u, OrderRequest{ProductID: renew.ID, Price: 900, ParentID: bad.parent, Idem: "x" + bad.parent})
+		if bad.want == "" {
+			exclusiveOK(t, err)
+		} else {
+			wantCode(t, err, bad.want)
+		}
+	}
+	other := f.user("bob", "")
+	f.fund(other, 5000, 0)
+	if _, err := f.st.PlaceOrder(other, OrderRequest{ProductID: renew.ID, Price: 900, ParentID: o.ID, Idem: "steal"}); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	f.wallet(other, 5000, 0)
+}
+
+func TestShopAftersalePausesAndReissues(t *testing.T) {
+	f := newShop(t)
+	u, next := f.user("alice", ""), f.user("bob", "")
+	d := f.device(u)
+	f.fund(u, 1000, 0)
+	f.fund(next, 1000, 0)
+	card := f.readyCard("card", "plus").ID
+	p := f.plus(1000)
+	o := f.buy(u, p, "")
+	f.now = f.now.Add(8 * day)
+	f.breakCard(card)
+	if got := f.order(o.ID); got.Status != OrderAftersale || got.PausedAt == "" || f.activeGrant(d) != nil {
+		t.Fatal("not paused", got.Status)
+	}
+	f.now = f.now.Add(30 * day) // longer than the term that is left
+	exclusiveOK(t, f.st.ShopPass())
+	f.relogin(card)
+	if got := f.order(o.ID); got.Status != OrderActive || got.ends != f.unix(20*day) || loadExclusiveTest(t, f.st, card).EndsAt != got.EndsAt {
+		t.Fatal("paused time lost", got.Status, got.EndsAt)
+	}
+	if f.activeGrant(d) == nil {
+		t.Fatal("not delivered again")
+	}
+	f.breakCard(card)
+	waiting := f.buy(next, p, "")
+	exclusiveOK(t, f.st.ReissueOrder(o.ID, "", "platform"))
+	exclusiveOK(t, f.st.ReissueOrder(o.ID, "", "platform"))
+	f.now = f.now.Add(day)
+	fresh := f.readyCard("fresh", "plus").ID
+	exclusiveOK(t, f.st.DispatchShop())
+	if got := f.order(o.ID); got.CardID != fresh || got.Status != OrderActive || got.ends != f.unix(20*day) || got.started != o.started {
+		t.Fatalf("%+v", got)
+	}
+	if f.order(waiting.ID).Status != OrderQueued {
+		t.Fatal("a new order overtook the replacement")
+	}
+	if a := loadExclusiveTest(t, f.st, card); a.Status != "expired" {
+		t.Fatal("old card still usable", a.Status)
+	}
+	if g := f.activeGrant(d); g == nil || g.AccountID != fresh {
+		t.Fatal("replacement not delivered")
+	}
+}
+
+func TestShopRefundSplitsRenewalsAndRebates(t *testing.T) {
+	f := newShop(t)
+	host := f.user("host", "")
+	exclusiveOK(t, func() error { _, err := f.st.CreateInvite(InviteInput{TenantID: host}, "platform"); return err }())
+	v, err := f.st.Invite(host)
+	exclusiveOK(t, err)
+	u := f.user("guest", strings.ToLower(v.Code[:5]+"-"+v.Code[5:]))
+	f.fund(u, 28000, 2800)
+	f.readyCard("card", "plus")
+	o := f.buy(u, f.plus(28000), "") // 2800 bonus + 25200 cash
+	f.wallet(u, 2800, 0)
+	r := f.buy(u, f.product(Product{Effect: EffectRenew, Plan: "plus", Price: 2800}), o.ID)
+	f.now = f.now.Add(7*day - time.Second)
+	exclusiveOK(t, f.st.ShopPass())
+	f.wallet(host, 0, 0)
+	f.now = f.now.Add(time.Second)
+	exclusiveOK(t, f.st.ShopPass())
+	exclusiveOK(t, f.st.ShopPass())
+	f.wallet(host, 0, 2520+280)
+	// The host spends most of it before the guest is refunded on day 14.
+	f.fund(host, 0, -2700)
+	f.now = f.now.Add(7 * day)
+	q, err := f.st.RefundOrder(o.ID, "", "platform")
+	exclusiveOK(t, err)
+	if q.Cash != 12600+2800 || q.Bonus != 1400 {
+		t.Fatalf("%+v", q)
+	}
+	f.wallet(u, 15400, 1400)
+	w, _ := f.st.Wallet(host)
+	if w.Bonus != 0 || w.Owed != 1260+280-100 {
+		t.Fatalf("%+v", w)
+	}
+	if f.order(o.ID).Status != OrderRefunded || f.order(r.ID).Status != OrderRefunded {
+		t.Fatal("not closed")
+	}
+	if _, err = f.st.RefundOrder(o.ID, "", "platform"); err == nil {
+		t.Fatal("refunded twice")
+	}
+	// The next rebate first settles what is owed.
+	f.readyCard("two", "plus")
+	f.fund(u, 28000-15400, -1400)
+	f.buy(u, f.product(Product{Name: "again", Effect: EffectExclusive, Plan: "plus", Price: 28000, AllowQueue: true}), "")
+	f.now = f.now.Add(8 * day)
+	exclusiveOK(t, f.st.ShopPass())
+	f.wallet(host, 0, 2800-1440)
+}
+
+func TestShopInviteRules(t *testing.T) {
+	f := newShop(t)
+	code, err := f.st.CreateInvite(InviteInput{MaxUses: 1, ExpiresAt: f.unix(day)}, "platform")
+	exclusiveOK(t, err)
+	reg := func(name, pass, code string) error {
+		_, _, err := f.st.Register(RegisterInput{Username: name, Password: pass, Invite: code})
+		return err
+	}
+	for _, bad := range []string{"", "ABCDEFGHJK", "' OR 1=1"} {
+		if err := reg("alice", "long enough secret", bad); !IsInviteError(err) {
+			t.Fatal(bad, err)
+		}
+	}
+	for _, pass := range []string{"short", "1234567890", "aaaaaaaaaaaa", "aliceliddell", "aliceliddell2024"} {
+		if err := reg("aliceliddell", pass, code); !errors.Is(err, ErrInvalid) || IsInviteError(err) {
+			t.Fatal(pass, err)
+		}
+	}
+	exclusiveOK(t, reg("alice", "long enough secret", code))
+	if err := reg("bob", "long enough secret", code); !IsInviteError(err) {
+		t.Fatal("limit ignored", err)
+	}
+	exclusiveOK(t, f.st.UpdateInvite(code, InviteInput{ExpiresAt: f.unix(day)}, true, "platform"))
+	if err := reg("Alice", "long enough secret", code); !errors.Is(err, ErrConflict) {
+		t.Fatal("duplicate name", err)
+	}
+	var used int
+	exclusiveOK(t, f.st.db.QueryRow(`SELECT used FROM invite_codes WHERE code=?`, code).Scan(&used))
+	if used != 1 {
+		t.Fatal("a failed signup used the code", used)
+	}
+	f.now = f.now.Add(2 * day)
+	if err := reg("bob", "long enough secret", code); !IsInviteError(err) {
+		t.Fatal("expired code accepted", err)
+	}
+
+	// A personal code comes with the first order that was paid with money.
+	u := f.user("buyer", "")
+	manual := f.product(Product{Effect: EffectManual, Price: 100})
+	f.fund(u, 1000, 100)
+	first := f.buy(u, manual, "")
+	exclusiveOK(t, f.st.CompleteOrder(first.ID, "", "platform"))
+	if v, _ := f.st.Invite(u); v.Code != "" {
+		t.Fatal("a rebate-only order opened a code")
+	}
+	second := f.buy(u, manual, "")
+	if v, _ := f.st.Invite(u); v.Code != "" {
+		t.Fatal("code before completion")
+	}
+	exclusiveOK(t, f.st.CompleteOrder(second.ID, "", "platform"))
+	v, _ := f.st.Invite(u)
+	if len(v.Code) != 10 || v.MaxUses != 0 {
+		t.Fatalf("%+v", v)
+	}
+	third := f.buy(u, manual, "")
+	exclusiveOK(t, f.st.CompleteOrder(third.ID, "", "platform"))
+	if again, _ := f.st.Invite(u); again.Code != v.Code {
+		t.Fatal("code changed")
+	}
+}
+
+func TestShopKindsExcludeEachOther(t *testing.T) {
+	f := newShop(t)
+	pool := f.pool("p", f.account("a", GrantShare))
+	u := f.tenant("pooluser", TenantPoolInput{PoolID: pool})
+	f.fund(u, 5000, 0)
+	p := f.plus(1000)
+	_, err := f.st.PlaceOrder(u, OrderRequest{ProductID: p.ID, Price: 1000, Idem: "a"})
+	wantCode(t, err, "kind_conflict")
+	f.wallet(u, 5000, 0)
+	f.setPools(u, "pooluser")
+	o := f.buy(u, p, "")
+	if o.Status != OrderQueued {
+		t.Fatal(o.Status)
+	}
+	if err := f.st.UpdateTenant(u, TenantInput{Name: "pooluser", UserKind: UserKindPool, MaxDevices: 3}, "platform"); !errors.Is(err, ErrConflict) {
+		t.Fatal("left the queue by changing kind", err)
+	}
+	exclusiveOK(t, f.st.CancelOrder(o.ID, u, "tenant", ""))
+	exclusiveOK(t, f.st.UpdateTenant(u, TenantInput{Name: "pooluser", UserKind: UserKindPool, MaxDevices: 3}, "platform"))
+}
+
+func TestShopDeletingASoldCard(t *testing.T) {
+	for action, want := range map[string]string{"reissue": OrderAftersale, "refund": OrderRefunded, "none": OrderEnded} {
+		t.Run(action, func(t *testing.T) {
+			f := newShop(t)
+			u := f.user("alice", "")
+			f.device(u)
+			f.fund(u, 2800, 0)
+			card := f.readyCard("card", "plus").ID
+			o := f.buy(u, f.plus(2800), "")
+			f.now = f.now.Add(14 * day)
+			p, err := f.st.PreviewAccountDeletion(card)
+			exclusiveOK(t, err)
+			if p.Order == nil || p.Order.ID != o.ID || f.order(o.ID).Status != OrderActive {
+				t.Fatal("preview")
+			}
+			if _, err = f.st.ConfirmAccountDeletion(card, "platform", DeletionInput{ImpactVersion: p.ImpactVersion}); !errors.Is(err, ErrInvalid) {
+				t.Fatal("deleted a sold card without a decision", err)
+			}
+			_, err = f.st.ConfirmAccountDeletion(card, "platform", DeletionInput{ImpactVersion: p.ImpactVersion, OrderAction: action})
+			exclusiveOK(t, err)
+			if got := f.order(o.ID); got.Status != want {
+				t.Fatal(got.Status)
+			}
+			if action == "refund" {
+				f.wallet(u, 1400, 0)
+				return
+			}
+			f.wallet(u, 0, 0)
+			f.now = f.now.Add(day)
+			fresh := f.readyCard("fresh", "plus").ID
+			exclusiveOK(t, f.st.DispatchShop())
+			if got := f.order(o.ID); action == "reissue" && (got.CardID != fresh || got.ends != f.unix(14*day)) {
+				t.Fatalf("%+v", got)
+			}
+		})
+	}
+}
+
+func TestTopupsCreditOnce(t *testing.T) {
+	f := newShop(t)
+	u := f.user("alice", "")
+	top := func(idem string) Topup {
+		t.Helper()
+		v, err := f.st.CreateTopup(u, "zpay", 5000, idem)
+		exclusiveOK(t, err)
+		return v
+	}
+	a := top("a")
+	if !IsTopupNo(a.No) || IsTopupNo(a.No[:18]) || top("a").No != a.No {
+		t.Fatal(a.No)
+	}
+	pay := Payment{No: a.No, Provider: "zpay", ProviderNo: "Z1", Amount: 5000}
+	wrong := pay
+	wrong.Amount = 4999
+	_, err := f.st.CreditTopup(wrong)
+	wantCode(t, err, "payment_mismatch")
+	f.wallet(u, 0, 0)
+	var credited atomic.Int32
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() {
+			ok, err := f.st.CreditTopup(pay)
+			if err != nil {
+				t.Error(err)
+			}
+			if ok {
+				credited.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	if credited.Load() != 1 {
+		t.Fatal(credited.Load())
+	}
+	f.wallet(u, 5000, 0)
+	pay.ProviderNo = "Z2"
+	_, err = f.st.CreditTopup(pay)
+	wantCode(t, err, "payment_mismatch")
+
+	// The same payment never pays for two records.
+	b := top("b")
+	if _, err = f.st.CreditTopup(Payment{No: b.No, Provider: "zpay", ProviderNo: "Z1", Amount: 5000}); err == nil {
+		t.Fatal("payment reused")
+	}
+	f.wallet(u, 5000, 0)
+
+	// A payment after the time limit still counts.
+	for _, at := range []time.Duration{time.Minute, 3 * time.Minute, 10 * time.Minute, 30 * time.Minute} {
+		f.now = time.Unix(b.created, 0).Add(at)
+		due, err := f.st.DueTopups(10)
+		exclusiveOK(t, err)
+		if !slices.ContainsFunc(due, func(v Topup) bool { return v.No == b.No }) {
+			t.Fatal("not asked after", at)
+		}
+		exclusiveOK(t, f.st.TopupChecked(b.No, ""))
+	}
+	if v, _ := f.st.Topup(b.No, u); v.Status != TopupExpired {
+		t.Fatal(v.Status)
+	}
+	if ok, err := f.st.CreditTopup(Payment{No: b.No, Provider: "zpay", ProviderNo: "Z3", Amount: 5000}); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	f.wallet(u, 10000, 0)
+	if _, err = f.st.Topup(b.No, f.user("bob", "")); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+
+	// A refund needs the whole amount and holds it until the verdict.
+	_, err = f.st.BeginTopupRefund(b.No, "付重复了", "platform")
+	exclusiveOK(t, err)
+	f.wallet(u, 5000, 0)
+	exclusiveOK(t, f.st.FinishTopupRefund(b.No, false, "refused", "platform"))
+	f.wallet(u, 10000, 0)
+	f.fund(u, -6000, 0)
+	_, err = f.st.BeginTopupRefund(b.No, "付重复了", "platform")
+	wantCode(t, err, "already_spent")
+
+	for i := range maxOpenTopups {
+		top(fmt.Sprint("open", i))
+	}
+	_, err = f.st.CreateTopup(u, "zpay", 5000, "more")
+	wantCode(t, err, "too_many_topups")
+}
+
+func TestWalletLedgerIsFixed(t *testing.T) {
+	f := newShop(t)
+	u := f.user("alice", "")
+	f.fund(u, 100, 0)
+	for _, q := range []string{`UPDATE wallet_entries SET cash=1`, `DELETE FROM wallet_entries`, `UPDATE wallets SET cash=-1`} {
+		if _, err := f.st.db.Exec(q); err == nil {
+			t.Fatal("allowed", q)
+		}
+	}
+	if _, err := f.st.AdjustWallet(u, -101, 0, "too much", "k", "platform"); !errors.Is(err, ErrConflict) {
+		t.Fatal(err)
+	}
+	for range 2 {
+		_, err := f.st.AdjustWallet(u, 50, 0, "again", "same", "platform")
+		exclusiveOK(t, err)
+	}
+	f.wallet(u, 150, 0)
+}

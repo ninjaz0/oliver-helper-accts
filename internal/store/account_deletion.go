@@ -38,6 +38,15 @@ type DeletionImpact struct {
 	PendingRequests  []string         `json:"pendingRequests"`
 	Budgets          []DeletionBudget `json:"budgets"`
 	ImpactVersion    string           `json:"impactVersion"`
+	// Order is the paid order this card currently serves.
+	Order *DeletionOrder `json:"order,omitempty"`
+}
+
+type DeletionOrder struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Status string `json:"status"`
+	EndsAt string `json:"endsAt"`
 }
 
 type DeletionUser struct {
@@ -85,6 +94,8 @@ type DeletionInput struct {
 	ImpactVersion  string `json:"impactVersion"`
 	Reason         string `json:"reason"`
 	RevokeUpstream *bool  `json:"revokeUpstream"`
+	// OrderAction settles the order behind a sold card: reissue, refund or none.
+	OrderAction string `json:"orderAction"`
 }
 
 // Never include credential material in the impact, audit, or version digest.
@@ -308,9 +319,34 @@ func (s *Store) runAccountDeletion(id, actor string, in DeletionInput, op deleti
 	if err = deletionReferences(tx, &p, now); err != nil {
 		return result, err
 	}
+	order, err := scanOrder(tx.QueryRow(`SELECT `+orderColumns+` FROM shop_orders o WHERE o.card_id=? AND (o.status='aftersale' OR o.status='active' AND o.ends_at>?)`, id, now))
+	if err == nil {
+		p.Order = &DeletionOrder{ID: order.ID, Name: order.Name, Status: order.Status, EndsAt: order.EndsAt}
+	} else if !errors.Is(err, ErrNotFound) {
+		return result, err
+	}
 	p.ImpactVersion, err = p.version(src.authorization)
 	if err != nil {
 		return result, err
+	}
+
+	if op == confirmDeletion && p.Order != nil {
+		switch in.OrderAction {
+		case "reissue":
+			err = s.reissueTx(tx, order, "原账号已移除，等待补发", actor, now)
+		case "refund":
+			_, err = s.refundTx(tx, order, "原账号已移除，按剩余时间退款", actor, now)
+		case "none":
+			_, err = tx.Exec(`UPDATE shop_orders SET status='ended',closed_at=? WHERE id=?`, now, order.ID)
+			if err == nil {
+				err = orderEventTx(tx, order.ID, OrderEnded, actor, "原账号已移除，服务结束", now)
+			}
+		default:
+			err = fmt.Errorf("%w: 这张卡有未到期的订单，请选择补发、退款或不处理", ErrInvalid)
+		}
+		if err != nil {
+			return result, err
+		}
 	}
 
 	events, err := closeDeletionGrants(tx, p, op, now)

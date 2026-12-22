@@ -25,6 +25,9 @@ import (
 //go:embed schema.sql
 var schemaSQL string
 
+//go:embed shop.sql
+var shopSchema string
+
 //go:embed account_deletion.sql
 var accountDeletionSchema string
 
@@ -274,6 +277,8 @@ func (s *Store) initialize() error {
 		{"grants", "follow_pool_expiry", `ALTER TABLE grants ADD COLUMN follow_pool_expiry INTEGER NOT NULL DEFAULT 0`},
 		{"tenant_pools", "expires_at", `ALTER TABLE tenant_pools ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`},
 		{"exclusive_accounts", "login_verified", `ALTER TABLE exclusive_accounts ADD COLUMN login_verified INTEGER NOT NULL DEFAULT 0`},
+		{"tenants", "invited_by", `ALTER TABLE tenants ADD COLUMN invited_by TEXT NOT NULL DEFAULT ''`},
+		{"tenants", "invite_code", `ALTER TABLE tenants ADD COLUMN invite_code TEXT NOT NULL DEFAULT ''`},
 		{"exclusive_accounts", "service_days", `ALTER TABLE exclusive_accounts ADD COLUMN service_days INTEGER NOT NULL DEFAULT 28 CHECK(service_days>0)`},
 		{"exclusive_accounts", "service_started_at", `ALTER TABLE exclusive_accounts ADD COLUMN service_started_at INTEGER NOT NULL DEFAULT 0`},
 	}, accessHealthColumns...) {
@@ -369,6 +374,9 @@ func (s *Store) initialize() error {
 	}
 	if _, err := tx.Exec(accountDeletionSchema); err != nil {
 		return fmt.Errorf("account deletion schema: %w", err)
+	}
+	if _, err := tx.Exec(shopSchema); err != nil {
+		return fmt.Errorf("shop schema: %w", err)
 	}
 	if err := migrateTenantPoolExpiry(tx); err != nil {
 		return err
