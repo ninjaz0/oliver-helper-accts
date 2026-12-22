@@ -297,3 +297,35 @@ func (s *Store) keepOldPriceTx(tx *sql.Tx, p Product, old int64, actor string, n
 	}
 	return s.recordAuditTx(tx, "", actor, "price_group.keep_old", "product", p.ID, detail, now)
 }
+
+// ShopUser is one row of the administrator's member picker.
+type ShopUser struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Group      string `json:"group"`
+	CreatedAt  string `json:"createdAt"`
+	InvitedBy  string `json:"invitedBy,omitempty"`
+	InviteCode string `json:"inviteCode,omitempty"`
+	Cash       int64  `json:"cash"`
+	Bonus      int64  `json:"bonus"`
+}
+
+func (s *Store) GroupsOfUsers() ([]ShopUser, error) {
+	rows, err := s.db.Query(`SELECT t.id,t.name,t.price_group,t.created_at,COALESCE(i.name,''),t.invite_code,COALESCE(w.cash,0),COALESCE(w.bonus,0)
+ FROM tenants t LEFT JOIN tenants i ON i.id=t.invited_by LEFT JOIN wallets w ON w.tenant_id=t.id WHERE t.is_admin=0 ORDER BY t.created_at DESC,t.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ShopUser{}
+	for rows.Next() {
+		var u ShopUser
+		var at int64
+		if err = rows.Scan(&u.ID, &u.Name, &u.Group, &at, &u.InvitedBy, &u.InviteCode, &u.Cash, &u.Bonus); err != nil {
+			return nil, err
+		}
+		u.CreatedAt = FormatTime(at)
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}

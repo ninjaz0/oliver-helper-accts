@@ -160,11 +160,23 @@ func (s *Server) handleAgentLogin(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body, 32768) {
 		return
 	}
+	src := s.loginSource(r)
+	if !s.admitLogin(w, body.Username, src, false, true) {
+		return
+	}
 	dev, tenantName, token, err := s.store.LoginDevice(body.Username, body.Password, body.Name, body.OS, body.Arch, body.Hostname, body.AppInfo)
 	if err != nil {
+		if errors.Is(err, store.ErrForbidden) {
+			_ = s.store.RecordAuth(body.Username, "desktop", false, src, body.Name)
+		}
 		writeStoreErr(w, err)
 		return
 	}
+	if err := s.store.LoginSucceeded(body.Username, src); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	_ = s.store.RecordAuth(body.Username, "desktop", true, src, dev.Name)
 	// V2 pool users choose later. Exclusive devices receive only the server-selected share.
 	if r.Header.Get("X-Accts-Protocol") == "2" {
 		if err := s.store.UseProtocolV2(dev.ID); err != nil {

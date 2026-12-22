@@ -25,6 +25,9 @@ import (
 //go:embed schema.sql
 var schemaSQL string
 
+//go:embed auth.sql
+var authSchema string
+
 //go:embed shop.sql
 var shopSchema string
 
@@ -280,6 +283,16 @@ func (s *Store) initialize() error {
 		{"tenants", "invited_by", `ALTER TABLE tenants ADD COLUMN invited_by TEXT NOT NULL DEFAULT ''`},
 		{"tenants", "invite_code", `ALTER TABLE tenants ADD COLUMN invite_code TEXT NOT NULL DEFAULT ''`},
 		{"tenants", "price_group", `ALTER TABLE tenants ADD COLUMN price_group TEXT NOT NULL DEFAULT ''`},
+		{"tenants", "temp_password_until", `ALTER TABLE tenants ADD COLUMN temp_password_until INTEGER NOT NULL DEFAULT 0`},
+		{"tenants", "enc_totp", `ALTER TABLE tenants ADD COLUMN enc_totp BLOB`},
+		{"tenants", "totp_ready", `ALTER TABLE tenants ADD COLUMN totp_ready INTEGER NOT NULL DEFAULT 0`},
+		{"tenants", "totp_last", `ALTER TABLE tenants ADD COLUMN totp_last INTEGER NOT NULL DEFAULT 0`},
+		{"sessions", "created_at", `ALTER TABLE sessions ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0`},
+		{"sessions", "seen_at", `ALTER TABLE sessions ADD COLUMN seen_at INTEGER NOT NULL DEFAULT 0`},
+		{"sessions", "verified_at", `ALTER TABLE sessions ADD COLUMN verified_at INTEGER NOT NULL DEFAULT 0`},
+		{"sessions", "ip", `ALTER TABLE sessions ADD COLUMN ip TEXT NOT NULL DEFAULT ''`},
+		{"sessions", "agent", `ALTER TABLE sessions ADD COLUMN agent TEXT NOT NULL DEFAULT ''`},
+		{"sessions", "restricted", `ALTER TABLE sessions ADD COLUMN restricted TEXT NOT NULL DEFAULT ''`},
 		{"exclusive_accounts", "service_days", `ALTER TABLE exclusive_accounts ADD COLUMN service_days INTEGER NOT NULL DEFAULT 28 CHECK(service_days>0)`},
 		{"exclusive_accounts", "service_started_at", `ALTER TABLE exclusive_accounts ADD COLUMN service_started_at INTEGER NOT NULL DEFAULT 0`},
 	}, accessHealthColumns...) {
@@ -378,6 +391,9 @@ func (s *Store) initialize() error {
 	}
 	if _, err := tx.Exec(shopSchema); err != nil {
 		return fmt.Errorf("shop schema: %w", err)
+	}
+	if _, err := tx.Exec(authSchema); err != nil {
+		return fmt.Errorf("auth schema: %w", err)
 	}
 	if err := migrateTenantPoolExpiry(tx); err != nil {
 		return err
@@ -797,8 +813,8 @@ func (s *Store) CreateSession(sessionSecretHash, role, tenantID string, ttl time
 	if _, err := tx.Exec(`DELETE FROM sessions WHERE expires_at <= ?`, now); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO sessions(token_hash, role, tenant_id, expires_at) VALUES(?,?,?,?)`,
-		sessionSecretHash, role, tenantID, now+int64(ttl.Seconds())); err != nil {
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO sessions(token_hash, role, tenant_id, expires_at, created_at, seen_at, verified_at) VALUES(?1,?2,?3,?4,?5,?5,CASE WHEN ?2='platform' AND ?3='' THEN ?5 ELSE 0 END)`,
+		sessionSecretHash, role, tenantID, now+int64(ttl.Seconds()), now); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -846,8 +862,8 @@ func (s *Store) createUserSession(sessionSecretHash, role, tenantID string, expe
 	if _, err := tx.Exec(`DELETE FROM sessions WHERE expires_at <= ?`, now); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO sessions(token_hash, role, tenant_id, expires_at) VALUES(?,?,?,?)`,
-		sessionSecretHash, role, tenantID, now+int64(ttl.Seconds())); err != nil {
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO sessions(token_hash, role, tenant_id, expires_at, created_at, seen_at, verified_at) VALUES(?1,?2,?3,?4,?5,?5,CASE WHEN ?2='platform' AND ?3='' THEN ?5 ELSE 0 END)`,
+		sessionSecretHash, role, tenantID, now+int64(ttl.Seconds()), now); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -908,13 +924,15 @@ func (s *Store) LookupTenantByCredentials(username, password string) (id, name, 
 	var pwHash string
 	err = s.db.QueryRow(`SELECT id, name, status, key_version, password_hash, is_admin FROM tenants WHERE username = ?`, u).
 		Scan(&id, &name, &status, &keyVersion, &pwHash, &isAdmin)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", "", 0, false, ErrNotFound
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", "", "", 0, false, err
 	}
+	// An unknown user has no hash and takes just as long to refuse.
+	ok, err := verifyLimited(password, pwHash)
 	if err != nil {
 		return "", "", "", 0, false, err
 	}
-	if pwHash == "" || !VerifyPassword(password, pwHash) {
+	if !ok {
 		return "", "", "", 0, false, ErrNotFound
 	}
 	return id, name, status, keyVersion, isAdmin, nil
@@ -1182,6 +1200,11 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	}
 	// Any credential or privilege change ends every browser session of this
 	// user, including user-backed platform sessions.
+	if newPWHash != "" {
+		if _, err := tx.Exec(`UPDATE tenants SET temp_password_until=0 WHERE id=?`, id); err != nil {
+			return nil, err
+		}
+	}
 	if newPWHash != "" || isAdmin != curAdmin {
 		if _, err := tx.Exec(`DELETE FROM sessions WHERE tenant_id = ?`, id); err != nil {
 			return nil, err

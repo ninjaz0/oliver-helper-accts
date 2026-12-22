@@ -554,6 +554,10 @@ func (s *Store) completePurchaseTx(tx *sql.Tx, o Order, now int64) error {
 // DispatchShop delivers waiting orders while cards last. Each delivery is its
 // own transaction, so one failure never blocks an earlier one.
 func (s *Store) DispatchShop() error {
+	var waiting bool
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM shop_orders WHERE effect='exclusive' AND (status='queued' OR status='aftersale' AND reissue=1))`).Scan(&waiting); err != nil || !waiting {
+		return err
+	}
 	for _, plan := range []string{"plus", "pro"} {
 		for {
 			more, err := s.dispatchOne(plan)

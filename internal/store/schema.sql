@@ -35,6 +35,12 @@ CREATE TABLE IF NOT EXISTS tenants (
     invited_by TEXT NOT NULL DEFAULT '',
     invite_code TEXT NOT NULL DEFAULT '',
     price_group TEXT NOT NULL DEFAULT '',
+    -- 0, or until when the current password is a temporary one.
+    temp_password_until INTEGER NOT NULL DEFAULT 0,
+    -- Two-step codes of administrators.
+    enc_totp BLOB,
+    totp_ready INTEGER NOT NULL DEFAULT 0,
+    totp_last INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tenants_price_group ON tenants(price_group) WHERE price_group<>'';
@@ -205,7 +211,14 @@ CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
     role TEXT NOT NULL CHECK(role IN ('platform','tenant')),
     tenant_id TEXT NOT NULL DEFAULT '',
-    expires_at INTEGER NOT NULL
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    seen_at INTEGER NOT NULL DEFAULT 0,
+    -- When the second factor was last proved; needed for changes to money.
+    verified_at INTEGER NOT NULL DEFAULT 0,
+    ip TEXT NOT NULL DEFAULT '',
+    agent TEXT NOT NULL DEFAULT '',
+    restricted TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
 

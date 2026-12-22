@@ -207,6 +207,11 @@ func (s *Store) LoginDevice(username, password, name, osName, arch, hostname str
 	if tenantStatus != "active" {
 		return Device{}, "", "", fmt.Errorf("%w: 该账号已被暂停，请联系管理员", ErrForbidden)
 	}
+	if temp, err := s.tempPassword(tenantID); err != nil {
+		return Device{}, "", "", err
+	} else if temp {
+		return Device{}, "", "", fmt.Errorf("%w: 请先在网页登录并修改临时密码", ErrForbidden)
+	}
 
 	rawToken := "accts_d_" + NewSecret()
 	tokenHash := HashSHA256(rawToken)
