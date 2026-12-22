@@ -46,6 +46,7 @@ type options struct {
 func run(args []string, stdout io.Writer) error {
 	fsFlags := flag.NewFlagSet("accts-release", flag.ContinueOnError)
 	var o options
+	validate := fsFlags.Bool("check-version", false, "仅校验发行版本号")
 	fsFlags.BoolVar(&o.windowsOnly, "windows-only", false, "replace latest with Windows downloads only (omit macOS)")
 	fsFlags.StringVar(&o.app, "app", "", "built, signed bundle (default dist/OliverACCTS.app)")
 	fsFlags.StringVar(&o.dmg, "dmg", "", "installer disk image (optional)")
@@ -59,7 +60,19 @@ func run(args []string, stdout io.Writer) error {
 	fsFlags.StringVar(&o.publishedAt, "published-at", "", "RFC3339 publish time (default: now)")
 	fsFlags.StringVar(&o.minVersion, "min-version", "", "advisory minimum supported SemVer (does not block updates)")
 	if err := fsFlags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
+	}
+	if fsFlags.NArg() != 0 {
+		return errors.New("不接受位置参数")
+	}
+	if *validate {
+		if !update.IsSemVer(o.version) {
+			return errors.New("发行版本号无效")
+		}
+		return nil
 	}
 	if o.windowsOnly {
 		if o.app != "" || o.dmg != "" || o.prevDir != "" || o.winAMD64 == "" && o.winARM64 == "" {

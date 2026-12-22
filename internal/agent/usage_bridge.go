@@ -162,6 +162,9 @@ func (c *Core) usageHTTPProvider() agentusage.HTTPClientSnapshot {
 }
 
 func usageStaleProcess(startedAt time.Time) (bool, bool) {
+	if runtime.GOOS == "windows" && !startedAt.IsZero() {
+		return staleWindowsProcess(startedAt)
+	}
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" || startedAt.IsZero() {
 		return true, false
 	}
@@ -190,9 +193,17 @@ func staleFromPS(output string, startedAt time.Time) (bool, bool) {
 		if name == "" {
 			return true, false
 		}
-		if (strings.Contains(name, "codex") || strings.Contains(name, "chatgpt")) && !start.After(startedAt) {
+		if usageExecutable(name) && !start.After(startedAt) {
 			return true, true
 		}
 	}
 	return false, true
+}
+
+func usageExecutable(name string) bool {
+	switch strings.ToLower(filepath.Base(strings.ReplaceAll(name, `\`, "/"))) {
+	case "codex", "codex.exe", "chatgpt", "chatgpt.exe", "codex helper", "codex helper (renderer)", "codex helper (gpu)", "codex helper (plugin)", "chatgpt helper", "chatgpt helper (renderer)", "chatgpt helper (gpu)", "chatgpt helper (plugin)":
+		return true
+	}
+	return false
 }

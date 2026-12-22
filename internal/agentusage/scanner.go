@@ -14,6 +14,7 @@ import (
 )
 
 const (
+	blockSize         = 128 << 10
 	MaxRoundBytes     = 16 << 20
 	MaxRoundFiles     = 64
 	fingerprintBudget = 2*(4096+64) + 2*usage.BufSize // header read-ahead and oversized prefix
@@ -30,6 +31,8 @@ type cursor struct {
 	head, guard         []byte
 	more                bool
 	state               usage.CodexParserState
+	blocks              []blockDigest
+	reset               bool
 }
 
 func fingerprint(f *os.File, off int64) ([]byte, []byte, error) {
@@ -94,8 +97,13 @@ func (r *round) file(j *candidate) error {
 		c = cursor{}
 	}
 	if j.verify && (c.offset > 0 || j.size == 0) {
-		return nil
+		same, e := r.verifyBlock(f, j, c.offset)
+		if e != nil || same {
+			return e
+		}
+		c = cursor{}
 	}
+	c.reset = c.offset == 0
 	c.size, c.mtime = j.size, j.mtime
 	var events []usage.ParsedEvent
 	// Initializing a large home may span many probes. Only skip to EOF on
@@ -135,9 +143,21 @@ func (r *round) file(j *candidate) error {
 		// Limit the reader as well as ParseChunk: its first line may otherwise
 		// exceed the parser budget. Never read past the observed EOF.
 		unread := c.size - c.offset
-		n := min(unread, r.remaining)
-		r.remaining -= n
-		result, err := usage.ParseChunk(checkedReader{r, io.NewSectionReader(f, c.offset, n)}, &c.state, n, h.to, filepath.Base(path))
+		// Hash only committed bytes. A partial final block is replaced on
+		// append, so small appends do not grow an unbounded list of checks.
+		start := c.offset - c.offset%blockSize
+		prefix := c.offset - start
+		if unread == 0 {
+			prefix = 0
+			start = c.offset
+		}
+		n := min(unread, r.remaining-prefix)
+		r.remaining -= n + prefix
+		buf := make([]byte, n+prefix)
+		if _, err = io.ReadFull(checkedReader{r, io.NewSectionReader(f, start, int64(len(buf)))}, buf); err != nil {
+			return err
+		}
+		result, err := usage.ParseChunk(checkedReader{r, bytes.NewReader(buf[prefix:])}, &c.state, n, h.to, filepath.Base(path))
 		if err != nil {
 			return err
 		}
@@ -161,6 +181,12 @@ func (r *round) file(j *candidate) error {
 			c.state.DiscardUntilLF = true
 			c.offset += n
 			c.more = c.offset < c.size
+		}
+		for start < c.offset {
+			size := min(c.offset-start, int64(blockSize))
+			c.blocks = append(c.blocks, blockDigest{start, size, sha256.Sum256(buf[:size])})
+			start += size
+			buf = buf[size:]
 		}
 		if !c.more && c.offset == c.size {
 			if e := usage.FlushPending(&c.state, h.to, false); e != nil {
@@ -262,6 +288,16 @@ func (r *round) commit(j *candidate, c cursor, events []usage.ParsedEvent) error
  VALUES(?,?,?,?,?,?,?,?,?,?)`, h.key, key, c.offset, c.size, c.mtime, c.head, c.guard, c.state.DiscardUntilLF, c.more, raw); err != nil {
 		return err
 	}
+	if c.reset {
+		if _, err = tx.Exec("DELETE FROM rollout_checks WHERE home_key=? AND file_key=?", h.key, key); err != nil {
+			return err
+		}
+	}
+	for _, b := range c.blocks {
+		if _, err = tx.Exec(saveBlockSQL, h.key, key, b.start, b.size, b.digest[:]); err != nil {
+			return err
+		}
+	}
 	if len(events) > 0 {
 		if err = r.prune(tx, time.UnixMilli(h.to)); err != nil {
 			return err
@@ -304,4 +340,46 @@ func (r checkedReader) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	return r.reader.Read(p)
+}
+
+type blockDigest struct {
+	start, size int64
+	digest      [sha256.Size]byte
+}
+
+const saveBlockSQL = "INSERT OR REPLACE INTO rollout_checks(home_key,file_key,start,size,digest) VALUES(?,?,?,?,?)"
+
+func (r *round) verifyBlock(f *os.File, j *candidate, offset int64) (bool, error) {
+	var start, size int64
+	var digest []byte
+	// Older cursors and EOF baselines have no checks. Fill their prefix
+	// backwards, one block per visit, without replaying personal history.
+	if offset == 0 {
+		return true, nil
+	}
+	var first int64
+	err := r.db.QueryRow("SELECT coalesce(min(start),?) FROM rollout_checks WHERE home_key=? AND file_key=?", offset, j.h.key, j.key).Scan(&first)
+	if err != nil {
+		return false, err
+	}
+	if first > 0 {
+		start = (first - 1) / blockSize * blockSize
+		size = first - start
+	} else if err = r.db.QueryRow("SELECT start,size,digest FROM rollout_checks WHERE home_key=? AND file_key=? ORDER BY seq LIMIT 1", j.h.key, j.key).Scan(&start, &size, &digest); err != nil {
+		return false, err
+	}
+	if size < 1 || size > blockSize || start < 0 || start > offset-size {
+		return false, os.ErrInvalid
+	}
+	r.remaining -= size
+	buf := make([]byte, size)
+	if _, err = f.ReadAt(buf, start); err != nil {
+		return false, err
+	}
+	sum := sha256.Sum256(buf)
+	if first == 0 && !bytes.Equal(sum[:], digest) {
+		return false, nil
+	}
+	_, err = r.db.Exec(saveBlockSQL, j.h.key, j.key, start, size, sum[:])
+	return true, err
 }

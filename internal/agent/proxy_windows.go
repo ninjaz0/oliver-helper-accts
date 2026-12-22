@@ -12,14 +12,18 @@ func readSystemProxy() proxySettings {
 		return proxySettings{}
 	}
 	defer k.Close()
+	pac, _, _ := k.GetStringValue("AutoConfigURL")
+	p := proxySettings{PAC: pac != ""}
 	enable, _, err := k.GetIntegerValue("ProxyEnable")
 	if err != nil || enable == 0 {
-		return proxySettings{}
+		return p
 	}
 	server, _, err := k.GetStringValue("ProxyServer")
 	if err != nil {
-		return proxySettings{}
+		return p
 	}
 	override, _, _ := k.GetStringValue("ProxyOverride")
-	return parseWindowsProxy(server, override)
+	cfg := parseWindowsProxy(server, override)
+	cfg.PAC = p.PAC
+	return cfg
 }

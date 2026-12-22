@@ -54,7 +54,8 @@ func parseVersion(v string, strict bool) (semVer, bool) {
 	}
 	v, pre, hasPre := strings.Cut(v, "-")
 	if hasPre {
-		if !identifiers(pre, strict) {
+		// The original publisher accepted empty dot segments and underscores.
+		if !identifiers(pre, strict) && (strict || pre == "" || !IsSafeArtifactName(v+"-"+pre)) {
 			return sv, false
 		}
 		sv.pre = strings.Split(pre, ".")

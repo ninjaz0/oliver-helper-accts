@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptrace"
 	"strings"
@@ -154,8 +153,7 @@ func renewBound(ctx context.Context, server string, hc *http.Client, path, devic
 		req = req.WithContext(httptrace.WithClientTrace(ctx, trace))
 		resp, e := hc.Do(req)
 		if e != nil {
-			var dial *net.OpError
-			if _, standard := hc.Transport.(*http.Transport); standard && !connected.Load() && errors.As(e, &dial) && dial.Op == "dial" {
+			if !connected.Load() && standardTransport(hc) {
 				if err = stage("prepared"); err != nil {
 					return "", err
 				}
@@ -189,4 +187,9 @@ func renewBound(ctx context.Context, server string, hc *http.Client, path, devic
 		return "", err
 	}
 	return finish()
+}
+
+func standardTransport(hc *http.Client) bool {
+	_, ok := hc.Transport.(*http.Transport)
+	return ok || hc.Transport == nil
 }

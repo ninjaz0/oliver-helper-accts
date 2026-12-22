@@ -126,22 +126,22 @@ func restoreStoreSetting(current, saved []byte) ([]byte, error) {
 // Compare the original bytes again at commit, even for a no-op.
 type configRestore struct{ before, after []byte }
 
-func (r configRestore) apply(home, stash string) error {
+func (r configRestore) apply(w *CodexWriter, home, stash string) error {
 	path := filepath.Join(home, "config.toml")
 	if err := checkUnchanged(path, r.before); err != nil {
 		return err
 	}
 	if r.after == nil && r.before != nil {
-		if err := removeFile(path); err != nil {
+		if err := w.change(path, nil, false); err != nil {
 			return err
 		}
 	} else if r.after != nil && (r.before == nil || !bytes.Equal(r.before, r.after)) {
-		if err := atomicWriteFile(path, r.after, 0600); err != nil {
+		if err := w.change(path, r.after, false); err != nil {
 			return err
 		}
 	}
-	if err := removeFile(filepath.Join(stash, "config.toml.bak")); err != nil {
+	if err := w.change(filepath.Join(stash, "config.toml.bak"), nil, false); err != nil {
 		return err
 	}
-	return removeFile(filepath.Join(stash, "config.toml.absent"))
+	return w.change(filepath.Join(stash, "config.toml.absent"), nil, false)
 }

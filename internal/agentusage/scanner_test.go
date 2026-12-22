@@ -473,3 +473,61 @@ func TestParseWarningDoesNotPoisonLaterReports(t *testing.T) {
 		t.Fatal(f.reports, f.Snapshot())
 	}
 }
+
+func TestMiddleBlockVerificationUnderBacklog(t *testing.T) {
+	f := newFixture(t)
+	f.step(0)
+	data := meta + strings.Repeat("x", blockSize+5000) + "\n" + f.event("first", 1) + strings.Repeat(" ", blockSize) + "\n"
+	path := f.write("target", data)
+	fi, err := os.Stat(path)
+	check(t, err)
+	f.step(2)
+	if len(f.batches) != 1 {
+		t.Fatal("initial event missing")
+	}
+	check(t, os.WriteFile(path, []byte(strings.Replace(data, "first", "other", 1)), 0600))
+	check(t, os.Chtimes(path, fi.ModTime(), fi.ModTime()))
+	for round := range 3 {
+		for i := range MaxRoundFiles {
+			f.write(fmt.Sprint(i), meta)
+		}
+		f.step(2)
+		if round == 0 && len(f.batches) != 1 {
+			t.Fatal("read past first verification block")
+		}
+		if f.Snapshot().BacklogFiles == 0 {
+			t.Fatal("expected dirty backlog")
+		}
+	}
+	if len(f.batches) != 2 {
+		t.Fatal("middle change missed", len(f.batches))
+	}
+}
+
+func TestUpgradeBuildsOneVerificationBlockPerRound(t *testing.T) {
+	f := newFixture(t)
+	f.step(0)
+	data := meta + strings.Repeat("x", blockSize+5000) + "\n" + f.event("first", 1) + strings.Repeat(" ", blockSize) + "\n"
+	path := f.write("target", data)
+	fi, err := os.Stat(path)
+	check(t, err)
+	f.step(2)
+	_, err = f.db.Exec("DELETE FROM rollout_checks")
+	check(t, err)
+	for i := 1; i <= 3; i++ {
+		f.step(2)
+		var n int
+		check(t, f.db.QueryRow("SELECT count(*) FROM rollout_checks").Scan(&n))
+		if n != i {
+			t.Fatalf("round %d built %d blocks", i, n)
+		}
+	}
+	check(t, os.WriteFile(path, []byte(strings.Replace(data, "first", "other", 1)), 0600))
+	check(t, os.Chtimes(path, fi.ModTime(), fi.ModTime()))
+	for range 3 {
+		f.step(2)
+	}
+	if len(f.batches) != 2 {
+		t.Fatalf("missed replacement after upgrade, got %d batches", len(f.batches))
+	}
+}

@@ -70,9 +70,11 @@ type ManagedMarker struct {
 // CodexWriter safely writes auth.json & config.toml across CODEX_HOME directories
 // while stashing and restoring any pre-existing user credentials.
 type CodexWriter struct {
-	Homes    []string
-	StashDir string
-	expected map[string]HomeBaseline
+	Homes       []string
+	StashDir    string
+	expected    map[string]HomeBaseline
+	pending     *pendingWrite
+	beforeWrite func(string) error
 }
 
 func NewCodexWriter(homes []string, stateDir string) *CodexWriter {
@@ -143,18 +145,24 @@ func (w *CodexWriter) ReadPrimaryMarker() (*ManagedMarker, error) {
 }
 
 func (m *ManagedMarker) write(home, phase string) error {
+	return (&CodexWriter{}).writeMarker(home, m, phase)
+}
+func (w *CodexWriter) writeMarker(home string, m *ManagedMarker, phase string) error {
 	m.Phase = phase
 	m.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	raw, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return err
 	}
-	return atomicWriteFile(filepath.Join(home, managedMarkerFile), append(raw, '\n'), 0600)
+	return w.change(filepath.Join(home, managedMarkerFile), append(raw, '\n'), false)
 }
 
 // ApplyManagedAuth persists the originals and a recovery marker before changing
 // either live file. The preparing marker already describes the intended bytes.
 func (w *CodexWriter) ApplyManagedAuth(grantID, accountID, mode string, generation int64, tokens CodexAuthTokens) error {
+	return w.applyPush(LocalState{GrantID: grantID, AccountID: accountID, Mode: mode, Generation: generation}, tokens, false)
+}
+func (w *CodexWriter) applyManagedAuth(grantID, accountID, mode string, generation int64, tokens CodexAuthTokens) error {
 	if mode != "share" && mode != "lease" {
 		return errors.New("不支持的托管模式")
 	}
@@ -186,35 +194,53 @@ func (w *CodexWriter) ApplyManagedAuth(grantID, accountID, mode string, generati
 		AuthSHA256:       fileSHA256(raw),
 	}
 
-	codexWriteMu.Lock()
-	defer codexWriteMu.Unlock()
-	if err := preflightHomes(w.Homes); err != nil {
+	participants := homes
+	if err := checkVolumes(w.Homes); err != nil {
 		return err
+	}
+	if mode == "lease" {
+		for _, sec := range w.Homes[1:] {
+			prev, err := ReadMarker(sec)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if prev.ManagedBy != managedBy || prev.Mode != "share" {
+				return errors.New(changedLogin)
+			}
+			participants = append(participants, sec)
+		}
+	}
+	if err := preflightHomes(participants); err != nil {
+		return err
+	}
+	for _, sec := range participants[len(homes):] {
+		prev, err := ReadMarker(sec)
+		if err != nil {
+			return err
+		}
+		if prev.ManagedBy != managedBy || prev.Mode != "share" {
+			return errors.New(changedLogin)
+		}
+		live, err := readOptionalFile(filepath.Join(sec, "auth.json"))
+		if err != nil {
+			return err
+		}
+		if live != nil && !prev.ownsAuth(live) {
+			return errors.New(changedLogin)
+		}
+		if _, err = w.restoreHome(sec, prev); err != nil {
+			return err
+		}
+		if err = verifyRestored(sec, prev); err != nil {
+			return err
+		}
 	}
 	for _, home := range homes {
 		if err := w.applyHome(home, marker, raw); err != nil {
 			return fmt.Errorf("接管 CODEX_HOME 失败 (%s): %w", home, err)
-		}
-	}
-	// When transitioning to a Mode B lease (primary home only), cleanly restore any
-	// secondary homes that previously held a demoted Mode A share grant.
-	if mode == "lease" && len(w.Homes) > 1 {
-		for _, sec := range w.Homes[1:] {
-			if sec == "" {
-				continue
-			}
-			prev, err := ReadMarker(sec)
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-			if err == nil && prev.ManagedBy == managedBy && prev.GrantID != grantID {
-				if prev.Mode != "share" {
-					return errors.New(changedLogin)
-				}
-				if _, err := w.restoreHome(sec, prev); err != nil {
-					return err
-				}
-			}
 		}
 	}
 	return nil
@@ -274,6 +300,20 @@ func (w *CodexWriter) applyHome(home string, next ManagedMarker, auth []byte) er
 				return err
 			}
 		}
+		if w.pending != nil && w.pending.withState {
+			saved, e := readOptionalFile(filepath.Join(w.homeStashDir(home), "auth.json.bak"))
+			if e != nil {
+				return e
+			}
+			if saved != nil && !bytes.Equal(current, saved) {
+				// Legacy backups are single-use. The newer personal login
+				// must already have its own durable slot before takeover.
+				if !w.hasPersonalCopy(current) {
+					return errors.New(changedLogin)
+				}
+				next.OriginalAuthSHA = optionalSHA(saved)
+			}
+		}
 		next.ConfigCreatedByAgent, err = w.stashOriginals(home, current, cfg)
 		if err != nil {
 			return fmt.Errorf("备份原有配置失败: %w", err)
@@ -303,14 +343,14 @@ func (w *CodexWriter) applyHome(home string, next ManagedMarker, auth []byte) er
 		// agent content, even after a lost marker.
 		next.ConfigManagedSHA256 = fileSHA256([]byte(fileStoreSetting + "\n"))
 	}
-	if err := next.write(home, phasePreparing); err != nil {
+	if err := w.writeMarker(home, &next, phasePreparing); err != nil {
 		return err
 	}
 	if !bytes.Equal(cfg, out) {
 		if err := checkUnchanged(cfgPath, cfg); err != nil {
 			return err
 		}
-		if err := atomicWriteFile(cfgPath, out, 0600); err != nil {
+		if err := w.change(cfgPath, out, false); err != nil {
 			return err
 		}
 	}
@@ -320,17 +360,17 @@ func (w *CodexWriter) applyHome(home string, next ManagedMarker, auth []byte) er
 	if err := checkUnchanged(authPath, current); err != nil {
 		return err
 	}
-	if err := atomicWriteFile(authPath, auth, 0600); err != nil {
+	if err := w.change(authPath, auth, false); err != nil {
 		return err
 	}
-	return next.write(home, phaseManaged)
+	return w.writeMarker(home, &next, phaseManaged)
 }
 
 func (w *CodexWriter) stashOriginals(home string, auth, cfg []byte) (bool, error) {
 	stash := w.homeStashDir(home)
 	var doc CodexAuthFile
 	if auth != nil && (json.Unmarshal(auth, &doc) != nil || doc.Tokens.RefreshToken != vault.PlaceholderRefreshToken) {
-		if err := stashOnce(filepath.Join(stash, "auth.json.bak"), auth); err != nil {
+		if err := w.stashOnce(filepath.Join(stash, "auth.json.bak"), auth); err != nil {
 			return false, err
 		}
 	}
@@ -342,18 +382,18 @@ func (w *CodexWriter) stashOriginals(home string, auth, cfg []byte) (bool, error
 		return false, err
 	}
 	if cfg == nil {
-		return true, stashOnce(absent, []byte("1"))
+		return true, w.stashOnce(absent, []byte("1"))
 	}
-	return false, stashOnce(filepath.Join(stash, "config.toml.bak"), cfg)
+	return false, w.stashOnce(filepath.Join(stash, "config.toml.bak"), cfg)
 }
 
-func stashOnce(path string, data []byte) error {
+func (w *CodexWriter) stashOnce(path string, data []byte) error {
 	if _, err := readRegularFile(path); err == nil {
 		return nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return atomicCreateFile(path, data)
+	return w.change(path, data, true)
 }
 
 // WipeAndRestore restores all grants for an explicit local restore or revocation.
@@ -488,7 +528,7 @@ func (w *CodexWriter) restoreHomeWithConfig(home string, m *ManagedMarker, confi
 	} else {
 		m.AuthSHA256 = ""
 	}
-	if err := m.write(home, phaseRestoring); err != nil {
+	if err := w.writeMarker(home, m, phaseRestoring); err != nil {
 		return false, err
 	}
 	if err := checkUnchanged(authPath, live); err != nil {
@@ -500,31 +540,31 @@ func (w *CodexWriter) restoreHomeWithConfig(home string, m *ManagedMarker, confi
 		if err := archiveStash(stash); err != nil {
 			return false, err
 		}
-		return false, removeFile(filepath.Join(home, managedMarkerFile))
+		return false, w.change(filepath.Join(home, managedMarkerFile), nil, false)
 	case saved != nil:
 		if !alreadyRestored {
-			if err := atomicWriteFile(authPath, saved, 0600); err != nil {
+			if err := w.change(authPath, saved, false); err != nil {
 				return false, err
 			}
 		}
 		restored = true
-		if err := removeFile(backup); err != nil {
+		if err := w.change(backup, nil, false); err != nil {
 			return restored, err
 		}
 	case owned:
-		if err := removeFile(authPath); err != nil {
+		if err := w.change(authPath, nil, false); err != nil {
 			return false, err
 		}
 	}
 	if config != nil {
-		err = config.apply(home, stash)
+		err = config.apply(w, home, stash)
 	} else {
-		err = restoreConfig(home, stash, m)
+		err = w.restoreConfig(home, stash, m)
 	}
 	if err != nil {
 		return restored, err
 	}
-	return restored, removeFile(filepath.Join(home, managedMarkerFile))
+	return restored, w.change(filepath.Join(home, managedMarkerFile), nil, false)
 }
 
 // Keep old originals available for manual recovery, outside the active slots.
@@ -547,7 +587,7 @@ func archiveStash(stash string) error {
 	return errors.Join(syncDir(dir), syncDir(parent))
 }
 
-func restoreConfig(home, stash string, m *ManagedMarker) error {
+func (w *CodexWriter) restoreConfig(home, stash string, m *ManagedMarker) error {
 	path, backup := filepath.Join(home, "config.toml"), filepath.Join(stash, "config.toml.bak")
 	saved, err := readOptionalFile(backup)
 	if err != nil {
@@ -564,10 +604,10 @@ func restoreConfig(home, stash string, m *ManagedMarker) error {
 		if err := checkUnchanged(path, current); err != nil {
 			return err
 		}
-		if err := atomicWriteFile(path, saved, 0600); err != nil {
+		if err := w.change(path, saved, false); err != nil {
 			return err
 		}
-		if err := removeFile(backup); err != nil {
+		if err := w.change(backup, nil, false); err != nil {
 			return err
 		}
 	} else if m.ConfigCreatedByAgent {
@@ -579,12 +619,12 @@ func restoreConfig(home, stash string, m *ManagedMarker) error {
 			if err := checkUnchanged(path, current); err != nil {
 				return err
 			}
-			if err := removeFile(path); err != nil {
+			if err := w.change(path, nil, false); err != nil {
 				return err
 			}
 		}
 	}
-	return removeFile(filepath.Join(stash, "config.toml.absent"))
+	return w.change(filepath.Join(stash, "config.toml.absent"), nil, false)
 }
 
 // ReadPrimaryAuth reads auth.json from the primary CODEX_HOME.
@@ -779,4 +819,19 @@ func publishFile(dst string, data []byte, perm os.FileMode, publish func(string,
 		}
 	}
 	return syncDir(dir)
+}
+
+func (w *CodexWriter) hasPersonalCopy(raw []byte) bool {
+	f, err := NewPersonalStash(filepath.Dir(w.StashDir)).loadLocked()
+	var live bytes.Buffer
+	if err != nil || json.Compact(&live, raw) != nil {
+		return false
+	}
+	for _, slot := range f.Slots {
+		var saved bytes.Buffer
+		if json.Compact(&saved, slot.RawAuth) == nil && bytes.Equal(live.Bytes(), saved.Bytes()) {
+			return true
+		}
+	}
+	return false
 }

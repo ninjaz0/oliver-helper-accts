@@ -1,0 +1,279 @@
+package agent
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
+	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
+)
+
+type cleanupPlan struct {
+	Receipt  *PendingWipeAck   `json:"receipt,omitempty"`
+	Offline  bool              `json:"offline,omitempty"`
+	Homes    map[string]string `json:"homes"`
+	Restored bool              `json:"restoredBackup"`
+}
+
+func verifyRestored(home string, m *ManagedMarker) error {
+	if _, err := ReadMarker(home); !errors.Is(err, os.ErrNotExist) {
+		return errors.New(changedLogin)
+	}
+	live, err := readOptionalFile(filepath.Join(home, "auth.json"))
+	if err != nil {
+		return err
+	}
+	if m.Version == 1 && optionalSHA(live) != m.OriginalAuthSHA || m.ownsAuth(live) {
+		return errors.New(changedLogin)
+	}
+	return nil
+}
+
+// Save the expected personal file (including absence) before the first
+// marker can disappear. The last rename may fail after every home is clean.
+func (d *Daemon) cleanHomes(grant string, offline bool, receipt *PendingWipeAck) (bool, error) {
+	st := &d.state
+	if grant != "" && grant != st.GrantID || st.GrantID == "" {
+		return d.Writer.WipeAndRestoreForGrant(grant)
+	}
+	codexWriteMu.Lock()
+	defer codexWriteMu.Unlock()
+	if err := checkVolumes(d.Writer.Homes); err != nil {
+		return false, err
+	}
+	if err := d.checkManagedHomes(); err != nil {
+		return false, err
+	}
+	plan := st.Cleanup
+	if plan == nil {
+		if receipt != nil {
+			cp := *receipt
+			receipt = &cp
+		}
+		plan = &cleanupPlan{Receipt: receipt, Offline: offline, Homes: map[string]string{}, Restored: st.RestoredBackup}
+		for _, home := range d.Writer.Homes {
+			m, err := ReadMarker(home)
+			if errors.Is(err, os.ErrNotExist) {
+				if slices.Contains(d.Writer.TargetHomes(st.Mode), home) {
+					if !st.OfflineWiped && !st.ReturnWiped && !st.PausedCloud {
+						return false, errors.New(changedLogin)
+					}
+					raw, e := readOptionalFile(filepath.Join(home, "auth.json"))
+					if e != nil {
+						return false, e
+					}
+					var doc CodexAuthFile
+					if json.Unmarshal(raw, &doc) == nil && (doc.Tokens.RefreshToken == vault.PlaceholderRefreshToken || doc.Tokens.RefreshToken != "" && hashToken(doc.Tokens.RefreshToken) == st.LastRTHash) {
+						return false, errors.New(changedLogin)
+					}
+					plan.Homes[home] = optionalSHA(raw)
+				}
+				continue
+			}
+			if err != nil {
+				return false, err
+			}
+			if m.GrantID != st.GrantID || m.AccountID != st.AccountID || m.ManagedBy != managedBy || m.Version < 0 || m.Version > 1 {
+				return false, errors.New(changedLogin)
+			}
+			saved, e := readOptionalFile(filepath.Join(d.Writer.homeStashDir(home), "auth.json.bak"))
+			if e != nil {
+				return false, e
+			}
+			if m.Version == 1 && m.OriginalAuthSHA != optionalSHA(saved) {
+				return false, errors.New(changedLogin)
+			}
+			if saved != nil && m.ownsAuth(saved) {
+				return false, errors.New(changedLogin)
+			}
+			plan.Homes[home] = optionalSHA(saved)
+			plan.Restored = plan.Restored || saved != nil
+		}
+		st.Cleanup = plan
+		if err := d.saveLocalStateLocked(); err != nil {
+			st.Cleanup = nil
+			return false, err
+		}
+	}
+	for home := range plan.Homes {
+		if !slices.Contains(d.Writer.Homes, home) {
+			return false, errors.New(changedLogin)
+		}
+	}
+	for _, home := range d.Writer.TargetHomes(st.Mode) {
+		if _, ok := plan.Homes[home]; !ok {
+			return false, errors.New(changedLogin)
+		}
+	}
+	for _, home := range d.Writer.Homes {
+		expected, ok := plan.Homes[home]
+		if !ok {
+			continue
+		}
+		m, err := ReadMarker(home)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if m.ManagedBy != managedBy || m.GrantID != st.GrantID || m.AccountID != st.AccountID || m.Version < 0 || m.Version > 1 {
+			return false, errors.New(changedLogin)
+		}
+		saved, e := readOptionalFile(filepath.Join(d.Writer.homeStashDir(home), "auth.json.bak"))
+		if e != nil {
+			return false, e
+		}
+		live, e := readOptionalFile(filepath.Join(home, "auth.json"))
+		if e != nil {
+			return false, e
+		}
+		if m.Mode == "lease" && !m.ownsAuth(live) && isProvenOwnedByGrant(m, live, *st) {
+			m.AuthSHA256 = optionalSHA(live)
+		}
+		if optionalSHA(saved) != expected && !(saved == nil && optionalSHA(live) == expected) || live != nil && !m.ownsAuth(live) && optionalSHA(live) != expected {
+			return false, errors.New(changedLogin)
+		}
+		if _, err = d.Writer.restoreHome(home, m); err != nil {
+			return false, err
+		}
+	}
+	for home, expected := range plan.Homes {
+		if err := verifyRestored(home, &ManagedMarker{Version: 1, OriginalAuthSHA: expected}); err != nil {
+			return false, err
+		}
+	}
+	return plan.Restored, nil
+}
+
+func validState(st LocalState) bool {
+	if st.Generation < 0 || st.DeviceSeq < 0 || st.ReturnUploadedGen < 0 {
+		return false
+	}
+	if st.GrantID != "" && (strings.TrimSpace(st.AccountID) == "" || st.Mode != "share" && st.Mode != "lease") || st.GrantID == "" && (st.AccountID != "" || st.Mode != "" || st.Cleanup != nil) {
+		return false
+	}
+	if st.Cleanup != nil && (len(st.Cleanup.Homes) == 0 || st.GrantID == "") {
+		return false
+	}
+	if st.Cleanup != nil && st.Cleanup.Receipt != nil {
+		r := st.Cleanup.Receipt
+		if r.Type != "wipe_ack" || r.Previous != nil || r.GrantID != st.GrantID || r.AccountID != st.AccountID || r.Generation < 0 {
+			return false
+		}
+	}
+	for p := st.PendingWipeAck; p != nil; p = p.Previous {
+		if !p.valid() {
+			return false
+		}
+	}
+	if st.WipeHistory != nil {
+		for _, p := range *st.WipeHistory {
+			if !p.valid() || p.Previous != nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (p *PendingWipeAck) valid() bool {
+	return (p.Type == "wipe_ack" || p.Type == "return_ack") && strings.TrimSpace(p.GrantID) != "" && p.Generation >= 0
+}
+
+// Old receipts have no server. An offline reader may also be handed
+// an established stream without a dial URL.
+func (p *PendingWipeAck) boundTo(d *Daemon) bool {
+	return (p.DeviceID == "" || p.DeviceID == d.connectedDevice) && (d.ServerURL == "" || p.Server == "" || p.Server == d.ServerURL)
+}
+func (p *PendingWipeAck) matches(msg hub.ServerMessage, kind string) bool {
+	return p.Type == kind && p.GrantID == msg.GrantID && (msg.AccountID == "" || msg.AccountID == p.AccountID) && p.Generation == msg.Generation
+}
+func (p *PendingWipeAck) reply() hub.AgentMessage {
+	return wipeReply(hub.ServerMessage{GrantID: p.GrantID, AccountID: p.AccountID, Generation: p.Generation}, p.Type, p.RestoredBackup, nil)
+}
+func (d *Daemon) duplicate(msg hub.ServerMessage, kind string) (hub.AgentMessage, bool) {
+	if d.state.GrantID != msg.GrantID {
+		if d.state.WipeHistory != nil {
+			for _, p := range *d.state.WipeHistory {
+				if p.boundTo(d) && p.matches(msg, kind) {
+					return p.reply(), true
+				}
+			}
+		}
+		for p := d.state.PendingWipeAck; p != nil; p = p.Previous {
+			if p.boundTo(d) && p.matches(msg, kind) {
+				return p.reply(), true
+			}
+		}
+	}
+	return hub.AgentMessage{}, false
+}
+func (d *Daemon) confirmCleanup(msg hub.ServerMessage) {
+	if !msg.OK {
+		return
+	}
+	for link := &d.state.PendingWipeAck; *link != nil; link = &(*link).Previous {
+		p := *link
+		if !p.boundTo(d) {
+			continue
+		}
+		if msg.Type == "return_confirmed" && p.matches(msg, "return_ack") || msg.Type == "wipe_confirmed" && p.matches(msg, "wipe_ack") {
+			old := d.state.WipeHistory
+			cp := *p
+			cp.Previous = nil
+			var history []PendingWipeAck
+			if old != nil {
+				history = *old
+			}
+			history = append(history, cp)
+			d.state.WipeHistory = &history
+			*link = p.Previous
+			if err := d.saveLocalStateLocked(); err != nil {
+				*link = p
+				d.state.WipeHistory = old
+			}
+			return
+		}
+	}
+}
+
+func (d *Daemon) resumeCleanup() error {
+	plan := d.state.Cleanup
+	if plan == nil {
+		return nil
+	}
+	if plan.Offline {
+		return d.performOfflineWipeLocked("已完成上次暂清", true)
+	}
+	restored, err := d.guardedCleanup(d.state.GrantID)
+	if err != nil {
+		return err
+	}
+	if plan.Receipt != nil {
+		receipt := *plan.Receipt
+		receipt.RestoredBackup = restored
+		return d.clearWithReceipt(&receipt)
+	}
+	if d.state.Returning {
+		d.state.ReturnWiped = true
+		d.state.RestoredBackup = restored
+		return d.saveLocalStateLocked()
+	}
+	return d.clearState()
+}
+
+func (w *CodexWriter) homesDigest(mode string) string {
+	raw, _ := json.Marshal(w.TargetHomes(mode))
+	return fileSHA256(raw)
+}
+func (d *Daemon) checkManagedHomes() error {
+	if d.state.ManagedHomesSHA != "" && !d.state.OfflineWiped && d.state.ManagedHomesSHA != d.Writer.homesDigest(d.state.Mode) {
+		return errors.New("托管目录已变化，请按原目录重试")
+	}
+	return d.Writer.checkPendingPush()
+}

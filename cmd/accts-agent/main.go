@@ -33,6 +33,9 @@ func main() {
 func runCLI(ctx context.Context, args []string, streams cliIO) int {
 	o, err := parseArgs(args)
 	if err != nil {
+		if o.json {
+			_ = streams.encode(writeResult{Action: o.action, ErrorCode: "invalid_arguments", Message: oauth.SanitizeError(err)})
+		}
 		fmt.Fprintln(streams.stderr, err)
 		_ = usage(streams.stderr)
 		return 2
@@ -47,6 +50,9 @@ func runCLI(ctx context.Context, args []string, streams cliIO) int {
 			var dir string
 			dir, err = streams.configDir()
 			o.dir = filepath.Join(dir, "oliver-accts")
+			if err != nil && o.json {
+				_ = streams.encode(writeResult{Action: o.action, ErrorCode: "config_dir", Message: oauth.SanitizeError(err)})
+			}
 		}
 		if err == nil {
 			if o.identity == "" {
@@ -105,14 +111,38 @@ func (s cliIO) readCode(ctx context.Context) (code string, err error) {
 		return code, ctx.Err()
 	}
 }
-func (s cliIO) success(o options, message string) error {
-	if o.json {
-		return s.encode(map[string]any{"action": o.action, "ok": true, "message": message})
-	}
-	_, err := fmt.Fprintln(s.out, message)
-	return err
+
+type writeResult struct {
+	Action         string `json:"action"`
+	OK             bool   `json:"ok"`
+	Message        string `json:"message"`
+	ErrorCode      string `json:"errorCode"`
+	LocalCleaned   bool   `json:"localCleaned"`
+	CloudConfirmed bool   `json:"cloudConfirmed"`
+	Pending        bool   `json:"pending"`
 }
-func (s cliIO) execute(ctx context.Context, o options) error {
+
+func (s cliIO) execute(ctx context.Context, o options) (result error) {
+	r := writeResult{Action: o.action}
+	if o.json {
+		defer func() {
+			r.OK = result == nil
+			if result != nil {
+				r.Message = oauth.SanitizeError(result)
+				r.ErrorCode = o.action + "_failed"
+			}
+			result = errors.Join(result, s.encode(r))
+		}()
+	}
+	success := func(message string) error {
+		r.Message = message
+		r.CloudConfirmed = o.action != "restore"
+		if o.json {
+			return nil
+		}
+		_, err := fmt.Fprintln(s.out, message)
+		return err
+	}
 	switch o.action {
 	case "check-compat":
 		h, err := agent.CheckCompat(o.dir, o.homes, o.protocol, o.schema)
@@ -124,13 +154,25 @@ func (s cliIO) execute(ctx context.Context, o options) error {
 		defer cancel()
 		return s.encode(agent.InspectCloud(ctx, o.dir, o.identity, o.homes))
 	case "check-update":
-		b, err := io.ReadAll(io.LimitReader(s.in, 65537))
-		b = bytes.TrimSpace(b)
-		if err != nil || len(b) > 65536 || !json.Valid(b) || b[0] != '{' {
-			return errors.New("更新检查输入无效，需要单个 JSON 对象")
-		}
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
+		input := make(chan []byte, 1)
+		go func() {
+			b, err := io.ReadAll(io.LimitReader(s.in, 65537))
+			if err != nil || len(b) > 65536 {
+				b = nil
+			}
+			input <- bytes.TrimSpace(b)
+		}()
+		var b []byte
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case b = <-input:
+		}
+		if !json.Valid(b) || b[0] != '{' {
+			return errors.New("更新检查输入无效，需要单个 JSON 对象")
+		}
 		res, err := agent.CheckLocalUpdate(ctx, o.dir, b)
 		if err != nil {
 			return fmt.Errorf("检查更新失败 %w", err)
@@ -188,6 +230,13 @@ func (s cliIO) execute(ctx context.Context, o options) error {
 		return err
 	}
 	defer release()
+	if o.json {
+		defer func() {
+			clean, pending := c.CLIWriteState()
+			r.LocalCleaned = (o.action == "restore" || o.action == "return") && clean
+			r.Pending = pending || agent.InspectIdentity(o.identity).HasPendingRenew
+		}()
+	}
 	if o.action != "run" {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 20*time.Second)
@@ -198,15 +247,18 @@ func (s cliIO) execute(ctx context.Context, o options) error {
 		if err = c.RestoreCLI(); err != nil {
 			return err
 		}
-		return s.success(o, "已完成本机恢复，未归还的独占登录保留在私有暂存区")
+		return success("已完成本机恢复，未归还的独占登录保留在私有暂存区")
 	case "return":
 		if err = c.ReturnCLI(ctx, o.server, o.ca, o.insecure); err != nil {
 			return err
 		}
-		return s.success(o, "已核实归还并恢复本机登录")
+		return success("已核实归还并恢复本机登录")
 	}
 	if err = c.CheckCLIIdentity(o.action, o.server); err != nil {
 		return err
+	}
+	if agent.PACOnly() {
+		fmt.Fprintln(s.stderr, "系统仅配置了 PAC，本程序不解析 PAC，请按需设置 HTTPS_PROXY")
 	}
 	if o.ca != "" {
 		hc, err := agent.NewBearerClient("", o.ca)
@@ -214,6 +266,15 @@ func (s cliIO) execute(ctx context.Context, o options) error {
 			return err
 		}
 		hc.CloseIdleConnections()
+	}
+	if o.action == "run" || o.action == "renew" {
+		info := agent.InspectIdentity(o.identity)
+		if info.Expired && !info.HasPendingRenew {
+			return errors.New("设备证书已过期，无法续期。请保留原数据目录和归还待办，联系管理员核实设备后重新登记")
+		}
+		if o.action == "run" && info.NotAfter != "" && info.DaysRemaining <= 14 {
+			fmt.Fprintf(s.stderr, "证书即将过期，请在到期前执行 accts-agent renew -server %q 并沿用当前身份和 CA 参数\n", o.server)
+		}
 	}
 	cert, fp, err := agent.LoadOrCreateIdentity(o.identity, o.action == "enroll")
 	if err != nil {
@@ -229,15 +290,20 @@ func (s cliIO) execute(ctx context.Context, o options) error {
 		if err = c.EnrollCLI(ctx, o.server, o.ca, o.insecure, hc, o.code, o.name); err != nil {
 			return err
 		}
-		return s.success(o, fmt.Sprintf("设备注册成功，指纹 %.16s…\n运行参数 server=%q ca=%q insecure-local=%t state-dir=%q identity=%q codex-home-path=%q", fp, o.server, o.ca, o.insecure, o.dir, o.identity, c.CLIHomes()))
+		return success(fmt.Sprintf("设备注册成功，指纹 %.16s…\n运行参数 server=%q ca=%q insecure-local=%t state-dir=%q identity=%q codex-home-path=%q", fp, o.server, o.ca, o.insecure, o.dir, o.identity, c.CLIHomes()))
 	case "renew":
 		fp, err = c.RenewCLI(ctx, o.server, hc)
 		if err != nil {
 			return err
 		}
-		return s.success(o, "设备证书已续期，新指纹 "+fp)
+		return success("设备证书已续期，新指纹 " + fp)
 	case "run":
 		defer agent.StartProcessLog(o.dir, "agent", agent.Build)()
+		defer func() {
+			if result != nil {
+				log.Printf("level=ERROR 常驻连接终止 %s", oauth.SanitizeError(result))
+			}
+		}()
 		if err = c.InitializeCLI(); err != nil {
 			return err
 		}

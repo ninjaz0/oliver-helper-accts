@@ -272,7 +272,7 @@ func TestRenewalDialFailureIsRetryable(t *testing.T) {
 			t.Fatal("unexpected success")
 		}
 		info := InspectIdentity(path)
-		if info.Fingerprint != live || info.RenewalStage != "prepared" {
+		if info.Fingerprint != live || info.HasPendingRenew || info.RenewalStage != "prepared" {
 			t.Fatal(info)
 		}
 		_, next, e := LoadOrCreateIdentity(path+".pending", false)

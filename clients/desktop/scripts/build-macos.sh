@@ -33,10 +33,6 @@ default_var() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\\(.*\\)\"[[
 APP_VERSION="${APP_VERSION:-$(default_var AppVersion)}"
 APP_BUILD="${APP_BUILD:-$(default_var AppBuild)}"
 
-if [[ ! "$APP_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}(-[0-9A-Za-z.]+)?$ ]]; then
-  echo "error: APP_VERSION must be SemVer like 1.3.0 (got '$APP_VERSION')" >&2
-  exit 1
-fi
 if [[ ! "$APP_BUILD" =~ ^[1-9][0-9]*$ ]]; then
   echo "error: APP_BUILD must be a positive integer (got '$APP_BUILD')" >&2
   exit 1
@@ -49,6 +45,7 @@ if [[ -z "$GO_BIN" ]]; then
   echo "error: go toolchain not found in PATH (set GO_BIN or update PATH)" >&2
   exit 1
 fi
+(cd "$ROOT_DIR" && "$GO_BIN" run ./cmd/accts-release -check-version -version "$APP_VERSION")
 
 export MACOSX_DEPLOYMENT_TARGET=14.0
 export CGO_ENABLED=1

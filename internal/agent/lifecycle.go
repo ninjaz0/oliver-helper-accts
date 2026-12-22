@@ -271,6 +271,18 @@ func (c *Core) initializeLocal() error {
 	if err = c.locks.acquire(c.lifeHomes()); err != nil {
 		return err
 	}
+	d.serial(func() { err = d.recoverPush() })
+	if err != nil {
+		return err
+	}
+	if d.state.Cleanup != nil {
+		if err = d.resumeCleanup(); err != nil {
+			return err
+		}
+		if d.state.ReturnWiped {
+			return nil
+		}
+	}
 	if c.LegacyV1 {
 		return nil
 	}

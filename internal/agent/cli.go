@@ -2,10 +2,12 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -193,6 +195,9 @@ func (c *Core) CheckCLIIdentity(action, server string) error {
 			return errors.New("已有设备绑定，请先退出清理")
 		}
 		for _, p := range []string{c.identityPath, c.tokenPath} {
+			if p == c.identityPath && c.retryEnrollment(server) {
+				continue
+			}
 			if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
 				return errors.New("已有本机身份材料，请先核实设备绑定")
 			}
@@ -202,8 +207,24 @@ func (c *Core) CheckCLIIdentity(action, server string) error {
 }
 
 func (c *Core) EnrollCLI(ctx context.Context, server, ca string, insecure bool, hc *http.Client, code, name string) error {
+	fp := InspectIdentity(c.identityPath).Fingerprint
+	if fp == "" {
+		return errors.New("无法核实登记证书")
+	}
+	path := c.identityPath + ".enroll.pending"
+	// A crash or ambiguous response must revoke any previous retry permission.
+	if err := removeFile(path); err != nil {
+		return err
+	}
 	var tenant string
 	id, label, err := registerDevice(ctx, server, hc, code, name, c.CLIHomes(), &tenant, false)
+	if errors.Is(err, errNotRegistered) {
+		b, _ := json.Marshal(enrollAttempt{server, c.stateDir, fp})
+		if e := atomicWriteFile(path, b, 0600); e != nil {
+			return e
+		}
+		return errors.New("登记未成功，请检查网络和注册码后重试")
+	}
 	if err != nil || id == "" || tenant == "" {
 		return errors.New("未确认登记结果，已保留设备证书，请核实绑定")
 	}
@@ -219,7 +240,7 @@ func ReadCLIStatus(dir, identity string, homes []string) (map[string]any, error)
 	c := loadCore(dir, identity, homes)
 	d := c.daemon
 	st := d.CurrentState()
-	if c.invalidLife || d.loadErr != nil || st.GrantID != "" && (st.AccountID == "" || st.Mode != "share" && st.Mode != "lease") || st.GrantID == "" && (st.AccountID != "" || st.Mode != "") {
+	if c.invalidLife || d.loadErr != nil || !validState(st) {
 		return nil, errors.New(badState)
 	}
 	if _, err := loadLifecycle(dir); err != nil {
@@ -244,5 +265,26 @@ func ReadCLIStatus(dir, identity string, homes []string) (map[string]any, error)
 			binding = "bound"
 		}
 	}
-	return map[string]any{"localState": toGrantSnapshot(st), "hasStash": d.Writer.HasStash(), "appInfo": cachedAppInfo(c.cfg.CodexHomes), "inventoryStatus": "not_probed", "handoff": phase, "binding": binding, "runProtocol": 1, "runUsageSupported": false}, nil
+	var receipts []PendingWipeAck
+	for p := st.PendingWipeAck; p != nil; p = p.Previous {
+		cp := *p
+		cp.Previous = nil
+		receipts = append(receipts, cp)
+	}
+	return map[string]any{"pendingWipeAcks": receipts, "cleanupPending": st.Cleanup != nil, "localState": toGrantSnapshot(st), "hasStash": d.Writer.HasStash(), "appInfo": cachedAppInfo(c.cfg.CodexHomes), "inventoryStatus": "not_probed", "handoff": phase, "binding": binding, "runProtocol": 1, "runUsageSupported": false}, nil
+}
+
+var errNotRegistered = errors.New("未完成登记")
+
+type enrollAttempt struct{ Server, Dir, Fingerprint string }
+
+func (c *Core) retryEnrollment(server string) bool {
+	raw, err := readOptionalFile(c.identityPath + ".enroll.pending")
+	var a enrollAttempt
+	return err == nil && json.Unmarshal(raw, &a) == nil && a.Server == server && filepath.Clean(a.Dir) == filepath.Clean(c.stateDir) && a.Fingerprint != "" && InspectIdentity(c.identityPath).Fingerprint == a.Fingerprint
+}
+
+func (c *Core) CLIWriteState() (clean, pending bool) {
+	st := c.daemon.CurrentState()
+	return c.life.Op == nil && len(c.life.Conflicts) == 0 && (st.GrantID == "" || st.OfflineWiped || st.ReturnWiped), c.life.PendingReturn != nil || st.Returning || st.PendingWipeAck != nil || st.Cleanup != nil
 }

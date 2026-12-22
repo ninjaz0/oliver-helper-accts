@@ -147,6 +147,7 @@ type IdentityInfo struct {
 // InspectIdentity reads certificate validity and file permissions without returning private keys.
 func InspectIdentity(path string) IdentityInfo {
 	var out IdentityInfo
+	var m renewal
 	if _, err := os.Lstat(path + ".pending"); !errors.Is(err, os.ErrNotExist) {
 		out.HasPendingRenew = true
 		out.RenewalStage = "unknown"
@@ -154,7 +155,6 @@ func InspectIdentity(path string) IdentityInfo {
 	if raw, err := readOptionalFile(path + ".pending.json"); err != nil || raw != nil {
 		out.HasPendingRenew = true
 		out.RenewalStage = "unknown"
-		var m renewal
 		if json.Unmarshal(raw, &m) == nil {
 			switch m.Stage {
 			case "prepared", "maybe_submitted", "verified_submitted", "published":
@@ -178,6 +178,11 @@ func InspectIdentity(path string) IdentityInfo {
 		return out
 	}
 	out.Fingerprint = fp
+	if m.Stage == "prepared" && m.OpID != "" && m.Server != "" && m.Previous == fp && m.Fingerprint != "" && m.Fingerprint != fp {
+		if _, candidate, err := LoadOrCreateIdentity(path+".pending", false); err == nil && candidate == m.Fingerprint {
+			out.HasPendingRenew = false
+		}
+	}
 	if len(cert.Certificate) > 0 {
 		if x509Cert, err := x509.ParseCertificate(cert.Certificate[0]); err == nil {
 			out.NotBefore = x509Cert.NotBefore.UTC().Format(time.RFC3339)

@@ -126,11 +126,17 @@ func (s *session) scanRound(ctx context.Context, homes []home, tail *closingScan
 		return err
 	}
 	var verified string
-	for _, job := range append(r.dirty, r.checks...) {
+	// One rotating block check precedes the dirty queue. Its read budget
+	// cannot be consumed by a continuously growing file.
+	jobs := r.dirty
+	if len(r.checks) > 0 {
+		jobs = slices.Concat(r.checks[:1], jobs)
+	}
+	for _, job := range jobs {
 		if err = r.check(); err != nil {
 			return err
 		}
-		if r.count >= MaxRoundFiles || r.remaining < fingerprintBudget+usage.MaxSessionMetaBytes+1 {
+		if r.count >= MaxRoundFiles || r.remaining < fingerprintBudget+blockSize+usage.MaxSessionMetaBytes+1 {
 			if !job.verify {
 				r.deferFile(job)
 			}

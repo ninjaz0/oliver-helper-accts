@@ -17,6 +17,8 @@ import (
 var Build string
 
 type Hello struct {
+	WriteReady       *bool    `json:"writeReady,omitempty"`
+	WriteBlock       string   `json:"writeBlock,omitempty"`
 	ProtocolVersion  int      `json:"protocolVersion"`
 	SchemaVersion    int      `json:"schemaVersion"`
 	Build            string   `json:"build"`
@@ -43,7 +45,7 @@ func BuildVersion() string {
 	return b
 }
 func handshake(mode string, protocol, schema int) Hello {
-	return Hello{2, SnapshotSchemaVersion, BuildVersion(), mode, slices.Clone(CoreMethods), compatibleVersions(protocol, schema), os.Getpid()}
+	return Hello{nil, "", 2, SnapshotSchemaVersion, BuildVersion(), mode, slices.Clone(CoreMethods), compatibleVersions(protocol, schema), os.Getpid()}
 }
 
 // DefaultSocketPath follows HelperSupervisor.defaultSocketPath (UTF-8 byte lengths).
@@ -60,7 +62,23 @@ func DefaultSocketPath(dir string) string {
 // It accepts legacy markers but never interprets ownership as permission to write.
 func CheckCompat(dir string, homes []string, protocol, schema int) (Hello, error) {
 	h := handshake("check", protocol, schema)
-	fail := func() (Hello, error) { h.Compatible = false; return h, errors.New(badState) }
+	ready := false
+	h.WriteReady = &ready
+	fail := func() (Hello, error) {
+		h.Compatible = false
+		if h.WriteBlock == "" {
+			h.WriteBlock = badState
+		}
+		return h, errors.New(h.WriteBlock)
+	}
+	record, e := ReadUpdateRecord(dir)
+	if e != nil {
+		h.WriteBlock = e.Error()
+		return fail()
+	}
+	if record != nil {
+		h.WriteBlock = "更新交接未完成"
+	}
 	if !h.Compatible {
 		return fail()
 	}
@@ -114,6 +132,7 @@ func CheckCompat(dir string, homes []string, protocol, schema int) (Hello, error
 			return fail()
 		}
 	}
+	ready = h.WriteBlock == ""
 	return h, nil
 }
 

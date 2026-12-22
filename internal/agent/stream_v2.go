@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/coder/websocket"
@@ -167,7 +168,8 @@ func (s *v2Stream) checkHomes() error {
 	}
 	// Never ask an app to quit for an unsupported login or malformed config.
 	for _, home := range s.d.Writer.Homes {
-		if _, err := ReadMarker(home); err == nil {
+		_, markerErr := ReadMarker(home)
+		if markerErr == nil || home != s.d.Writer.PrimaryHome() && firstStr(s.verified.Mode, s.target.Mode) == "lease" && errors.Is(markerErr, os.ErrNotExist) {
 			continue
 		}
 		auth, cfg, err := readHome(home)
@@ -268,6 +270,10 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			terminal = true
 			err = errors.New("连接已被替换，自动重连已暂停")
 		}
+		if e := tlsConfigError(err); e != nil {
+			terminal = true
+			err = e
+		}
 		if status == 404 {
 			c.upgradeRequired = true
 			err = errors.New(oldServer)
@@ -276,6 +282,9 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		if cert {
 			terminal = true
 			err = certExpiredError()
+			if status == 403 || status == 401 {
+				err = errAccessDenied
+			}
 			if revoked {
 				err = errDeviceRevoked
 				c.mu.Lock()

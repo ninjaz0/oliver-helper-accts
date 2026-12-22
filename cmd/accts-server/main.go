@@ -225,19 +225,38 @@ func main() {
 	}
 }
 
-var version = "unknown"
+var version, revision, modified string
 
 func buildIdentity() string {
-	revision, modified := "unknown", "unknown"
-	if info, ok := debug.ReadBuildInfo(); ok {
+	info, _ := debug.ReadBuildInfo()
+	return formatBuild(info, version, revision, modified)
+}
+func formatBuild(info *debug.BuildInfo, version, revision, modified string) string {
+	if info != nil {
+		if version == "" {
+			version = info.Main.Version
+		}
 		for _, setting := range info.Settings {
 			switch setting.Key {
 			case "vcs.revision":
-				revision = setting.Value[:min(len(setting.Value), 12)]
+				if revision == "" {
+					revision = setting.Value[:min(len(setting.Value), 12)]
+				}
 			case "vcs.modified":
-				modified = setting.Value
+				if modified == "" {
+					modified = setting.Value
+				}
 			}
 		}
+	}
+	if version == "" || version == "(devel)" {
+		version = "dev"
+	}
+	if revision == "" {
+		revision = "unknown"
+	}
+	if modified == "" {
+		modified = "unknown"
 	}
 	return fmt.Sprintf("accts-server %s revision=%s modified=%s", version, revision, modified)
 }

@@ -39,6 +39,12 @@ CREATE TABLE IF NOT EXISTS scan_queue(
  UNIQUE(target_ns,home_key,file_key)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS scan_age ON scan_queue(since_ms);
+CREATE TABLE IF NOT EXISTS rollout_checks(
+ seq INTEGER PRIMARY KEY, home_key TEXT NOT NULL,file_key TEXT NOT NULL,
+ start INTEGER NOT NULL, size INTEGER NOT NULL, digest BLOB NOT NULL,
+ UNIQUE(home_key,file_key,start)
+) STRICT;
+CREATE INDEX IF NOT EXISTS check_order ON rollout_checks(home_key,file_key,seq);
 CREATE TABLE IF NOT EXISTS rollout_cursors(
  home_key TEXT NOT NULL,file_key TEXT NOT NULL,committed_offset INTEGER NOT NULL,
  observed_size INTEGER NOT NULL,mtime_ns INTEGER NOT NULL,head_hash BLOB NOT NULL,guard_hash BLOB NOT NULL,

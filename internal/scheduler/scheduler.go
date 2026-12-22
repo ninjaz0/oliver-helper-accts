@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
@@ -49,7 +50,8 @@ type accountLock struct {
 
 // Coordinator serializes per-account token operations and runs background maintenance loops.
 type Coordinator struct {
-	Recorder interface {
+	exclusiveQueued atomic.Int64
+	Recorder        interface {
 		Record(context.Context, string, string, string, map[string]string)
 		RecoverGo(string)
 	}
@@ -824,3 +826,5 @@ func (c *Coordinator) reportError(id, msg string) {
 		c.Recorder.Record(context.Background(), "error", "scheduler", msg, map[string]string{"accountId": id})
 	}
 }
+
+func (c *Coordinator) ExclusiveQueued() int64 { return c.exclusiveQueued.Load() }
