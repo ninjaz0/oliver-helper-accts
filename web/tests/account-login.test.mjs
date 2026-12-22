@@ -211,3 +211,64 @@ test('re-login omits unchanged metadata, handles import 404 deletion and cancel 
   assert.ok(h.stats().refreshes >= 2);
   assert.equal(h.stats().closes, 1);
 });
+
+test('a refresh keeps edits and takes over only what someone else changed', async (t) => {
+  const account = { id: 'acc-1', label: '原始备注', proxyUrl: 'http://proxy.test:8080', dispatchMode: 'share' };
+  const h = createLoginHarness(t, { accountLoginFlows: true, accounts: [account] });
+  let error;
+  const sent = [];
+  t.mock.method(api, 'importAccounts', async (body) => { sent.push(body); throw error; });
+  h.openLogin({ account });
+  h.methodButton('import').onclick();
+  h.$('#imp-payload').value = '{"refresh_token":"rt"}';
+  h.$('#ob-label').value = '我的备注';
+  h.$('#ob-proxy').value = 'http://mine.test:1';
+
+  error = new APIError('该账号正在导入，请稍后刷新列表', 409);
+  await h.$('#login-start').onclick();
+  assert.equal(h.$('#ob-label').value, '我的备注');
+  assert.equal(h.$('#ob-proxy').value, 'http://mine.test:1');
+
+  // Now the proxy really changed. The label is still the operator's own.
+  h.setSnapshot({ accountLoginFlows: true, accounts: [{ ...account, proxyUrl: 'http://colleague.test:2' }] });
+  await h.$('#login-start').onclick();
+  assert.equal(h.$('#ob-label').value, '我的备注');
+  assert.equal(h.$('#ob-proxy').value, 'http://colleague.test:2');
+  await h.$('#login-start').onclick();
+  assert.deepEqual(sent.map((b) => [b.label, b.proxyUrl]), [
+    ['我的备注', 'http://mine.test:1'], ['我的备注', 'http://mine.test:1'], ['我的备注', '']]);
+  assert.equal(h.stats().closes, 0);
+});
+
+for (const cancelled of [true, false]) {
+  test(`replacing a flow after the account changed ${cancelled ? 'returns to the form' : 'follows a flow that cannot be ended'}`, async (t) => {
+    const account = { id: 'acc-1', label: '原始备注', proxyUrl: '', dispatchMode: 'share' };
+    const h = createLoginHarness(t, { accountLoginFlows: true, accounts: [account] });
+    const cancels = [];
+    let reads = 0;
+    t.mock.method(api, 'startPKCE', async () => ({
+      flowId: 'flow-1', method: 'pkce', status: 'pending', authorizeUrl: link, expiresAt: '2027-01-01T00:00:00Z',
+    }));
+    t.mock.method(api, 'startDeviceLogin', async () => {
+      h.setSnapshot({ accountLoginFlows: true, accounts: [{ ...account, label: '新备注' }] });
+      throw new APIError('原授权已变更，请核对进度', 409, { reason: 'target_changed' });
+    });
+    t.mock.method(api, 'cancelLogin', async (id) => {
+      cancels.push(id);
+      if (!cancelled) throw new APIError('已受理', 409, { reason: 'already_processing' });
+      return { flowId: id, status: 'cancelled', reason: 'cancelled' };
+    });
+    t.mock.method(api, 'loginProgress', async () => { reads++; return { flowId: 'flow-1', method: 'pkce', status: 'completing' }; });
+    h.openLogin({ account });
+    await h.$('#login-start').onclick();
+    await h.$('#login-switch').onclick();
+    assert.deepEqual(cancels, ['flow-1']);
+    assert.equal(h.$('#login-config').hidden, cancelled ? false : true);
+    assert.equal(reads, cancelled ? 0 : 1);
+    if (cancelled) {
+      assert.equal(h.$('#ob-label').value, '新备注');
+      assert.equal(h.$('#account-login-error').textContent, '原授权已变更，请核对进度');
+    }
+    h.$('#login-close').onclick(); // stops the progress timer
+  });
+}

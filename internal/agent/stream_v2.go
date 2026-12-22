@@ -38,6 +38,9 @@ type confirmation struct {
 	last                                     sentAt
 	sent                                     sentAt
 	serverTime                               time.Time
+	// Set while a cleanup is deferred, if serverEndsAt was earlier than the
+	// grant's own term. See renewWaitLocked.
+	verifyBy time.Time
 }
 
 func confirmed(m hub.ServerMessage, send sentAt) (*confirmation, error) {
@@ -222,6 +225,15 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 	if d.loadErr != nil {
 		return d.loadErr
 	}
+	// A stream that ends by itself will not install a login any more. An app
+	// closed for that must not stay closed.
+	defer func() {
+		if ctx.Err() == nil {
+			c.lifeMu.Lock()
+			c.reopenSoonLocked()
+			c.lifeMu.Unlock()
+		}
+	}()
 	for backoff := time.Second; ctx.Err() == nil; backoff = min(backoff*2, 30*time.Second) {
 		s := &v2Stream{core: c, d: d, epoch: epoch}
 		c.lifeMu.Lock()
@@ -840,15 +852,24 @@ func (s *v2Stream) active(ctx context.Context) error {
 				confirmValid := cur && c.confirm.valid(now)
 				nextValid := err == nil && next.valid(now)
 				timely := now.wall.Sub(sent.wall) < d.heartbeatTimeout() && now.mono.Sub(sent.mono) < d.heartbeatTimeout()
-				if err == nil && confirmValid && nextValid && timely {
+				ended := cur && err == nil && next.ended(now)
+				switch {
+				case ended:
+					// The answer took longer than the time it had left. It cannot
+					// confirm anything, but its deadline replaces the older one.
+					c.confirm = next
+				case err == nil && confirmValid && nextValid && timely:
 					c.confirm = next
 					s.extendUsage()
+				case err == nil && confirmValid && !next.serverEndsAt.IsZero() &&
+					(c.confirm.serverEndsAt.IsZero() || next.serverEndsAt.Before(c.confirm.serverEndsAt)):
+					c.confirm.shorten(m.EndsAt)
 				}
 				c.lifeMu.Unlock()
 				if err != nil || !cur {
 					return errVerdict
 				}
-				if !confirmValid {
+				if ended || !confirmValid {
 					return errConfirmExpired
 				}
 				if !nextValid || !timely {

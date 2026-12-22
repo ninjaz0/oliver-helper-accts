@@ -542,6 +542,35 @@ func TestReauthSameRTNeverRevoked(t *testing.T) {
 	}
 }
 
+// The label and proxy in an imported file describe a new account. They must
+// not replace what an existing one has by now, unless the operator says so.
+func TestReauthKeepsLabelAndProxyOfTheAccount(t *testing.T) {
+	f := newGatewayFixture(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
+	const path = "/api/accounts/import"
+	file := `{"access_token":"at","refresh_token":"rt","account_id":"acct","label":"from file","proxy_url":"http://file.test:1"}`
+	id := f.call(t, path, map[string]any{"payload": file}, 200)["imported"].([]any)[0].(map[string]any)["accountId"].(string)
+	want := func(step, label, proxy string) {
+		t.Helper()
+		if a, err := f.store.GetAccount(id); err != nil || a.Label != label || a.ProxyURL != proxy {
+			t.Fatalf("%s: label=%q proxy=%q err=%v", step, a.Label, a.ProxyURL, err)
+		}
+	}
+	want("new account", "from file", "http://file.test:1")
+	if err := f.store.UpdateAccountMeta(id, "colleague", "http://colleague.test:2", 5, nil, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	f.call(t, path, map[string]any{"payload": file, "reauthAccountId": id}, 200)
+	want("nothing entered", "colleague", "http://colleague.test:2")
+	f.call(t, path, map[string]any{"payload": file, "reauthAccountId": id, "label": "operator", "proxyUrl": "http://operator.test:3"}, 200)
+	want("both entered", "operator", "http://operator.test:3")
+	if err := f.store.UpdateAccountMeta(id, "colleague", "", 5, nil, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	f.call(t, path, map[string]any{"payload": file, "reauthAccountId": id}, 200)
+	want("no proxy", "colleague", "")
+	f.revokeWG.Wait()
+}
+
 func TestImportBatchAndInvalidGrant(t *testing.T) {
 	var calls atomic.Int32
 	f := newGatewayFixture(t, func(w http.ResponseWriter, r *http.Request) {

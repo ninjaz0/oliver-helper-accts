@@ -2580,8 +2580,7 @@ $('#deletion-review').addEventListener('click', () => {
   state.tab = 'accounts';
   state.accountScope = 'deleted';
   state.deletionAttentionOnly = true;
-  const slot = $('#deleted-accounts-slot');
-  if (slot) slot.dataset.offset = '0';
+  deletions.reset($('#deleted-accounts-slot'));
   renderAll();
   $('#account-segments [data-scope="deleted"]').focus();
 });

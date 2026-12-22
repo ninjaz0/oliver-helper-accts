@@ -664,6 +664,23 @@ func (r *egressRun) send(ctx context.Context, entry egress.Entry, seq int64) egr
 		DisableCompression:     true,
 		MaxResponseHeaderBytes: 32 << 10,
 	}
+	if via != nil && strings.EqualFold(via.Scheme, "https") {
+		// The transport would use TLSClientConfig for the proxy's own handshake
+		// as well. With a proxy it calls this for that leg only, and still
+		// uses TLSClientConfig for the entry at the end of the tunnel.
+		tr.DialTLSContext = func(_ context.Context, network, addr string) (net.Conn, error) {
+			raw, err := tr.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			conn := tls.Client(raw, &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: r.who.roots, ServerName: via.Hostname()})
+			if err := conn.HandshakeContext(ctx); err != nil {
+				raw.Close()
+				return nil, err
+			}
+			return conn, nil
+		}
+	}
 	// Not through http.Client: no redirects, no cookies.
 	res, err := tr.RoundTrip(req)
 	if err != nil {

@@ -7,9 +7,15 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
 var errDesktopBusy = errors.New("ChatGPT 尚未退出，退出后将自动重试")
+
+// A resumed change normally reopens the app itself once it is installed. If
+// the server takes longer than this to answer, reopen without waiting for it.
+const desktopReopenGrace = 10 * time.Second
 
 // All fields except io and asked are protected by lifeMu. Relaunch requests are deliberately
 // process-local: a new login session must never replay an old request to open an app.
@@ -93,11 +99,8 @@ func (c *Core) enterDesktopLocked(request context.Context, phase string, interru
 			t.phase = ""
 		}
 		// One bounded interval coalesces cleanup + immediate restore, including
-		// the initial cold-start reconciliation. Never wait for the network, and
-		// never reopen while waiting for a deferred cleanup/install to finish.
-		if t.phase == "" && len(t.pending) > 0 && t.reopenAt.IsZero() {
-			t.reopenAt = time.Now().Add(c.Desktop.Debounce)
-		}
+		// the initial cold-start reconciliation. Never wait for the network.
+		c.reopenSoonLocked()
 		t.io.Unlock()
 	}
 	if epoch != c.life.Epoch || ctx.Err() != nil || request.Err() != nil || c.handoff.Load() {
@@ -106,10 +109,30 @@ func (c *Core) enterDesktopLocked(request context.Context, phase string, interru
 	}
 	if err != nil {
 		t.phase = "waiting_" + phase
+		t.reopenAt = time.Time{}
 		finish()
 		return nil, errDesktopBusy
 	}
 	return finish, nil
+}
+
+// scheduleReopenLocked arranges the one outstanding reopen, at most wait from
+// now. There is none while a change is running or waits for the app to quit:
+// whatever ends that change calls this again.
+func (c *Core) scheduleReopenLocked(wait time.Duration) {
+	t := &c.desk
+	if t.phase != "" || len(t.pending) == 0 {
+		return
+	}
+	if at := time.Now().Add(wait); t.reopenAt.IsZero() || at.Before(t.reopenAt) {
+		t.reopenAt = at
+	}
+}
+
+func (c *Core) reopenSoonLocked() {
+	if len(c.desk.pending) > 0 {
+		c.scheduleReopenLocked(c.Desktop.Debounce)
+	}
 }
 
 func (c *Core) retryDesktop() (any, error) {
@@ -138,6 +161,9 @@ func (c *Core) desktopLoop(ctx context.Context) {
 		t := &c.desk
 		wait := t.phase == "waiting_cleanup" || t.phase == "waiting_install" || t.phase == "waiting_personal"
 		retry := t.retry
+		if t.reopenAt.IsZero() {
+			c.scheduleReopenLocked(desktopReopenGrace)
+		}
 		launch := !wait && t.phase == "" && len(t.pending) > 0 && !t.reopenAt.IsZero() && !time.Now().Before(t.reopenAt)
 		c.lifeMu.Unlock()
 		if launch {
@@ -153,9 +179,7 @@ func (c *Core) desktopLoop(ctx context.Context) {
 // immediately after the IPC reply. Flush its one outstanding reopen first.
 func (c *Core) finishDesktop(ctx context.Context) error {
 	c.lifeMu.Lock()
-	if len(c.desk.pending) > 0 {
-		c.desk.reopenAt = time.Now()
-	}
+	c.scheduleReopenLocked(0)
 	c.lifeMu.Unlock()
 	c.reopenDesktop(ctx)
 	c.lifeMu.Lock()
@@ -210,6 +234,7 @@ func (c *Core) resumeDesktop(ctx context.Context) {
 	pending := c.life.PendingReturn != nil
 	c.lifeMu.Unlock()
 	var err error
+	streaming := false
 	if pending {
 		var r StopResult
 		r, err = c.stopHosting(ctx, "", "", true)
@@ -234,8 +259,10 @@ func (c *Core) resumeDesktop(ctx context.Context) {
 		c.lifeMu.Unlock()
 		if resume {
 			err = c.startStream("")
+			streaming = err == nil
 		}
 	}
+	switching := slot != "" || cloud != ""
 	if err == nil && (slot != "" || cloud != "") && c.lifecycleSnapshot().DesktopPhase != "waiting_cleanup" {
 		source := "personal"
 		if cloud != "" {
@@ -245,6 +272,12 @@ func (c *Core) resumeDesktop(ctx context.Context) {
 		_, err = c.switchAccount(ctx, raw)
 	}
 	t.asked.Store(false)
+	if err != nil || !streaming && !switching {
+		// Nothing is left that could still install a login and reopen the app.
+		c.lifeMu.Lock()
+		c.reopenSoonLocked()
+		c.lifeMu.Unlock()
+	}
 	c.opMu.Unlock()
 	if err != nil && !errors.Is(err, errDesktopBusy) {
 		c.mu.Lock()
@@ -254,86 +287,113 @@ func (c *Core) resumeDesktop(ctx context.Context) {
 	c.emit("snapshot", c.Snapshot())
 }
 
+// renewWaitLocked moves the deadline of a deferred cleanup along with the
+// grant's term, so that a renewed grant does not interrupt a running task on
+// the old one. It never restores c.confirm or any hosting permission. Called
+// with lifeMu and mu held, right before grants replaces the last list: the
+// deadline and the list it came from become visible together.
+func (c *Core) renewWaitLocked(grants []store.DeviceGrantView, server time.Time, sent sentAt) {
+	target := c.life.TargetGrant
+	if c.desk.phase != "waiting_cleanup" || target == nil {
+		return
+	}
+	term, ok := activeTerm(grants, target.GrantID)
+	if !ok {
+		return
+	}
+	w := confirmation{grantID: target.GrantID}
+	if c.desk.waitConfirm != nil {
+		w = *c.desk.waitConfirm
+	} else if term.IsZero() {
+		return
+	}
+	// The server may confirm a share for less than its term, until usage has
+	// to be verified again. The list only has the term and cannot extend that.
+	if w.verifyBy.IsZero() && target.Mode != "lease" && !w.serverEndsAt.IsZero() && !w.serverEndsAt.Equal(term) {
+		if last, ok := activeTerm(c.cloudGrants, target.GrantID); !ok || !w.serverEndsAt.Equal(last) {
+			w.verifyBy = w.serverEndsAt
+		}
+	}
+	w.serverEndsAt = term
+	if !w.verifyBy.IsZero() && (term.IsZero() || w.verifyBy.Before(term)) {
+		w.serverEndsAt = w.verifyBy
+	}
+	w.sent, w.serverTime = sent, server
+	c.desk.waitConfirm = &w
+}
+
+// activeTerm returns when an active grant in the list ends, zero for never.
+func activeTerm(grants []store.DeviceGrantView, id string) (time.Time, bool) {
+	for _, g := range grants {
+		if g.ID != id {
+			continue
+		}
+		if g.Status != store.GrantStatusActive {
+			break
+		}
+		if g.EndsAt == "" {
+			return time.Time{}, true
+		}
+		end, err := time.Parse(time.RFC3339, g.EndsAt)
+		return end, err == nil
+	}
+	return time.Time{}, false
+}
+
+// waitingVerdictLocked tells whether an accepted server answer ended the grant
+// that a deferred cleanup belongs to. Called with lifeMu held.
+func (c *Core) waitingVerdictLocked(read grantRead) (ended, returning bool) {
+	if c.desk.phase != "waiting_cleanup" || c.life.TargetGrant == nil {
+		return false, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if read.gen != c.identityGen {
+		return false, false
+	}
+	switch read.answer {
+	case grantsRefused:
+		return true, false
+	case grantsListed:
+		for _, g := range c.cloudGrants {
+			if g.ID == c.life.TargetGrant.GrantID {
+				returning = g.Status == store.GrantStatusReturning
+				return g.Status != store.GrantStatusActive, returning
+			}
+		}
+		return true, false
+	}
+	return false, false
+}
+
 // escalateWaitingCleanup upgrades an offline-deferred cleanup to an
 // interrupting cleanup once a read-only server check confirms the grant has
-// been revoked, deleted, expired, or placed into returning state.
-func (c *Core) escalateWaitingCleanup(ctx context.Context, refreshErr error) bool {
-	if refreshErr != nil && !errors.Is(refreshErr, errStateUnauthorized) {
-		return false
-	}
+// been revoked, deleted, expired, or placed into returning state. A check that
+// was not made, failed, or was overtaken confirms nothing.
+func (c *Core) escalateWaitingCleanup(ctx context.Context, read grantRead) bool {
 	c.lifeMu.Lock()
-	if c.desk.phase != "waiting_cleanup" || c.life.TargetGrant == nil {
-		c.lifeMu.Unlock()
-		return false
-	}
-	target := *c.life.TargetGrant
+	ended, _ := c.waitingVerdictLocked(read)
 	c.lifeMu.Unlock()
-
-	terminated := errors.Is(refreshErr, errStateUnauthorized)
-	returning := false
-	if !terminated {
-		c.mu.Lock()
-		foundActive := false
-		var activeEndsAt string
-		srvTime, srvAt := c.lastServerTime, c.lastServerAt
-		for _, g := range c.cloudGrants {
-			if g.ID == target.GrantID {
-				switch g.Status {
-				case "active":
-					foundActive = true
-					activeEndsAt = g.EndsAt
-				case "returning":
-					returning = true
-				}
-				break
-			}
-		}
-		c.mu.Unlock()
-		if foundActive {
-			// Refresh the deadline used by deadlineLoop so a renewed grant does
-			// not interrupt running tasks on a stale expiry timestamp. This never
-			// restores c.confirm or grants hosting permission from a list read.
-			c.lifeMu.Lock()
-			if c.desk.phase == "waiting_cleanup" && c.life.TargetGrant != nil && c.life.TargetGrant.GrantID == target.GrantID {
-				if activeEndsAt == "" {
-					if c.desk.waitConfirm != nil {
-						c.desk.waitConfirm.serverEndsAt = time.Time{}
-					}
-				} else if newEnd, err := time.Parse(time.RFC3339Nano, activeEndsAt); err == nil && !srvTime.IsZero() {
-					c.desk.waitConfirm = &confirmation{
-						grantID:      target.GrantID,
-						sent:         srvAt,
-						serverTime:   srvTime,
-						serverEndsAt: newEnd,
-					}
-				}
-			}
-			c.lifeMu.Unlock()
-			return false
-		}
-		terminated = true
-	}
-	if !terminated {
+	if !ended {
 		return false
 	}
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 	c.lifeMu.Lock()
-	if c.desk.phase != "waiting_cleanup" || c.life.TargetGrant == nil || c.life.TargetGrant.GrantID != target.GrantID {
-		c.lifeMu.Unlock()
-		return false
-	}
+	// Another command may have changed the target or read a newer list.
+	ended, returning := c.waitingVerdictLocked(read)
 	c.mu.Lock()
 	d := c.daemon
 	c.mu.Unlock()
-	if d == nil {
+	if !ended || d == nil {
 		c.lifeMu.Unlock()
 		return false
 	}
+	target := *c.life.TargetGrant
 	st := d.CurrentState()
 	// For an installed Mode B lease, a missing/deleted grant must still run the
 	// two-phase late return path so the server records device cleanup evidence.
-	leaseReturn := !errors.Is(refreshErr, errStateUnauthorized) && (returning || (target.Mode == "lease" && st.Mode == "lease" && st.GrantID == target.GrantID))
+	leaseReturn := read.answer == grantsListed && (returning || (target.Mode == "lease" && st.Mode == "lease" && st.GrantID == target.GrantID))
 	if leaseReturn {
 		c.queueReturn(st, "user_return")
 	}

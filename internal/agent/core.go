@@ -156,11 +156,9 @@ type Core struct {
 	budgetStateFresh       bool
 	swapState              RemoteSwapState
 	exclusive              *store.ExclusiveState
-	serverSkew      time.Duration // server minus local clock, from the last state read
-	serverSkewKnown bool
-	lastServerTime  time.Time
-	lastServerAt    sentAt
-	logs            []LocalLogEntry
+	serverSkew             time.Duration // server minus local clock, from the last state read
+	serverSkewKnown        bool
+	logs                   []LocalLogEntry
 
 	egressWake chan struct{}
 	egressHold bool // the login is changing, guarded by mu

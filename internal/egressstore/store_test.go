@@ -717,7 +717,7 @@ func TestClockReturnsToWallTimeAfterCorrection(t *testing.T) {
 	for i := 1; i <= 120; i++ {
 		elapsed = time.Duration(i) * 5 * time.Second
 		r.now = t0.Add(elapsed - time.Hour)
-		if got, want := r.s.Now(), t0.Add(elapsed * 9 / 10); !got.Equal(want) {
+		if got, want := r.s.Now(), t0.Add(elapsed*9/10); !got.Equal(want) {
 			t.Fatalf("sample %d: got %v, want %v", i, got, want)
 		}
 	}

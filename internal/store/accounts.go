@@ -14,26 +14,26 @@ import (
 
 // AccountUpsertInput holds metadata + decrypted tokens to create or re-auth an account.
 type AccountUpsertInput struct {
-	Login            *LoginGuard // interactive admin actions only, never background refresh
-	ReauthAccountID  string      // non-empty when re-authenticating an existing account
-	Label            string
-	Email            string
-	ChatGPTAccountID string
-	ChatGPTUserID    string
-	OrgID            string
-	PlanType         string
-	DispatchMode     string // "share" | "lease"; "" means share for new accounts, keep current on re-auth
-	SetDispatchMode  bool
-	ProxyURL         string
-	MaxShared        int
-	SetMaxShared     bool
-	ForceRefresh     bool // coordinator option for imported credentials
-	ATExpiresAt      int64
-	Bundle           vault.TokenBundle
-	SourceKind       string // "login" | "import" | "relogin"
-	Detail           string
-	Actor            string
-	SourceRTFingerprint string // original RT fingerprint before ForceRefresh, rechecked on write
+	Login               *LoginGuard // interactive admin actions only, never background refresh
+	ReauthAccountID     string      // non-empty when re-authenticating an existing account
+	Label               string
+	Email               string
+	ChatGPTAccountID    string
+	ChatGPTUserID       string
+	OrgID               string
+	PlanType            string
+	DispatchMode        string // "share" | "lease"; "" means share for new accounts, keep current on re-auth
+	SetDispatchMode     bool
+	ProxyURL            string
+	MaxShared           int
+	SetMaxShared        bool
+	ForceRefresh        bool // coordinator option for imported credentials
+	ATExpiresAt         int64
+	Bundle              vault.TokenBundle
+	SourceKind          string // "login" | "import" | "relogin"
+	Detail              string
+	Actor               string
+	SourceRTFingerprint string         // original RT fingerprint before ForceRefresh, rechecked on write
 	OnStandbyDevices    func([]string) // optional callback invoked with standby device IDs invalidated by reauth
 }
 
@@ -163,7 +163,8 @@ func (s *Store) PreflightAccountImport(in AccountUpsertInput) (ImportPreflight, 
 // PreserveManagedRotation commits only the rotated server-owned token bundle
 // when an administrator forced-reauth refreshed the account's live RT but the
 // outer form submission was rejected (e.g. concurrent metadata edit or session
-// expiry). Concurrent metadata edits and open grants stay untouched.
+// expiry). Concurrent metadata edits and open grants stay untouched, and so
+// does the stored ID token if the refresh did not return a new one.
 // Returns preserved=false without error if the account was deleted or its
 // generation/owner/fingerprint already moved.
 func (s *Store) PreserveManagedRotation(id string, generation int64, origFP, origAccount, origUser string, b vault.TokenBundle, email, chatgptAccountID, planType string, atExpiresAt int64) (bool, error) {
@@ -195,9 +196,10 @@ func (s *Store) PreserveManagedRotation(id string, generation int64, origFP, ori
 
 	var curAccount, curUser, curEmail, curPlan, curOwner, curFP string
 	var curGen int64
-	err = tx.QueryRow(`SELECT generation, chatgpt_account_id, chatgpt_user_id, email, plan_type, refresh_owner, rt_fingerprint
+	var curEnc []byte
+	err = tx.QueryRow(`SELECT generation, chatgpt_account_id, chatgpt_user_id, email, plan_type, refresh_owner, rt_fingerprint, enc_tokens
 		FROM accounts WHERE id=? AND deleted_at=0 AND exclusive_id IS NULL`, id).
-		Scan(&curGen, &curAccount, &curUser, &curEmail, &curPlan, &curOwner, &curFP)
+		Scan(&curGen, &curAccount, &curUser, &curEmail, &curPlan, &curOwner, &curFP, &curEnc)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -213,6 +215,13 @@ func (s *Store) PreserveManagedRotation(id string, generation int64, origFP, ori
 	}
 	if err := checkRevocationQ(tx, origFP); err != nil {
 		return false, nil
+	}
+	if b.IDToken == "" {
+		if stored, err := s.vault.Decrypt(id, curEnc); err != nil {
+			log.Printf("account %s: previous credentials unreadable, cannot keep the ID token", id)
+		} else {
+			b.IDToken = stored.IDToken
+		}
 	}
 	sealed, err := s.vault.Encrypt(id, b)
 	if err != nil {

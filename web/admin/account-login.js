@@ -197,22 +197,24 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
         showError('读取文件失败，请重新选择或粘贴 JSON。');
       }
     };
+    // Take over only what someone else changed. Anything the operator has
+    // typed into the other fields stays, whatever the refresh was for.
     function reloadAccountForm(latest) {
       if (!account || !latest) return;
       const fresh = latest.accounts?.find((a) => a.id === targetId);
       if (!fresh) return;
-      initialLabel = fresh.label || '';
-      initialProxy = fresh.proxyUrl || '';
-      initialDispatch = fresh.dispatchMode === 'lease' ? 'lease' : fresh.dispatchMode === 'share' ? 'share' : '';
-      const labelEl = $('#ob-label');
-      const proxyEl = $('#ob-proxy');
-      if (labelEl) labelEl.value = initialLabel;
-      if (proxyEl) proxyEl.value = initialProxy;
-      const modeVal = initialDispatch || 'share';
-      for (const el of modes) {
-        const active = el.dataset.dm === modeVal;
-        el.classList.toggle('is-active', active);
-        el.setAttribute('aria-pressed', String(active));
+      const label = fresh.label || '';
+      const proxy = fresh.proxyUrl || '';
+      const dispatch = fresh.dispatchMode === 'lease' ? 'lease' : fresh.dispatchMode === 'share' ? 'share' : '';
+      if (label !== initialLabel) $('#ob-label').value = initialLabel = label;
+      if (proxy !== initialProxy) $('#ob-proxy').value = initialProxy = proxy;
+      if (dispatch !== initialDispatch) {
+        initialDispatch = dispatch;
+        for (const el of modes) {
+          const active = el.dataset.dm === (dispatch || 'share');
+          el.classList.toggle('is-active', active);
+          el.setAttribute('aria-pressed', String(active));
+        }
       }
       params = null;
     }
@@ -446,9 +448,24 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
         }
         if ((err.status === 404 || (err.status === 409 && err.reason === 'target_changed')) && targetId) {
           if (await closeIfTargetDeleted()) return;
+          // The flow being replaced was started for the previous settings, so
+          // it can no longer finish. End it and go back to the current ones.
+          if (flow && await endFlow()) return ready(err.message);
+          if (!active()) return;
         }
         if (flow) return read(err.message);
         ready(err.message);
+      }
+    }
+    async function endFlow() {
+      busy = true;
+      try {
+        const result = await api.cancelLogin(flow.flowId);
+        return active() && ['cancelled', 'expired', 'failed'].includes(result.status);
+      } catch {
+        return false;
+      } finally {
+        busy = false;
       }
     }
     async function cancel(note = '') {

@@ -429,9 +429,9 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 			}
 			c.opMu.Unlock()
 		case <-c.grantsRefreshCh:
-			changed, err := c.refreshCloudGrants(ctx)
+			changed, read, err := c.readCloudGrants(ctx)
 			retry = err != nil
-			if c.escalateWaitingCleanup(ctx, err) {
+			if c.escalateWaitingCleanup(ctx, read) {
 				changed = true
 			}
 			if !retry {
@@ -510,7 +510,28 @@ func (c *Core) applyRemoteProfileLocked(authMode string, remote RemoteDeviceStat
 	return changed
 }
 
+// grantRead tells what one request for the grant list established. The zero
+// value is for a request that was not made, failed, or was overtaken by a newer
+// one or a change of identity. The cached list then proves nothing new.
+type grantRead struct {
+	answer grantAnswer
+	gen    uint64 // the identity that asked
+}
+type grantAnswer int
+
+const (
+	grantsListed  grantAnswer = iota + 1 // The list is the server's current one.
+	grantsRefused                        // 401 or 403 for the current credentials.
+)
+
 func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
+	changed, _, err := c.readCloudGrants(ctx)
+	return changed, err
+}
+
+// readCloudGrants must be called without lifeMu.
+func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
+	var none grantRead
 	c.mu.Lock()
 	gen := c.identityGen
 	c.stateRefreshSeq++
@@ -524,7 +545,7 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 	}
 	c.mu.Unlock()
 	if authMode == "" || err != nil {
-		return false, err
+		return false, none, err
 	}
 	defer hc.CloseIdleConnections()
 	reqSent := c.clock()
@@ -535,7 +556,7 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 		c.mu.Lock()
 		if c.identityGen != gen || c.cfg.ServerURL != srvURL || reqSeq < c.appliedStateRefreshSeq || c.authModeLocked() != authMode {
 			c.mu.Unlock()
-			return false, err
+			return false, none, err
 		}
 		c.supersedeGrantReadsLocked()
 		// A failed list request is not a return receipt or proof that the
@@ -551,18 +572,22 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 			changed = true
 		}
 		c.mu.Unlock()
-		return changed, err
+		return changed, grantRead{grantsRefused, gen}, err
 	}
 	if err != nil {
-		return false, err
+		return false, none, err
 	}
+	// Accept a renewal and move a waiting cleanup's deadline in one step, or
+	// deadlineLoop could still act on the old one in between.
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.LegacyV1 && remote.DeviceID != "" && remote.DeviceID != c.cfg.DeviceID {
-		return false, errors.New("设备身份不匹配")
+		return false, none, errors.New("设备身份不匹配")
 	}
 	if c.identityGen != gen || reqSeq < c.appliedStateRefreshSeq || c.connectionState == "revoked" || c.authModeLocked() != authMode {
-		return false, nil
+		return false, none, nil
 	}
 	c.appliedStateRefreshSeq = reqSeq
 	grantsChanged := !slices.Equal(c.cloudGrants, remote.Grants)
@@ -589,7 +614,7 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 	c.exclusive = remote.ExclusiveState
 	if at, err := time.Parse(time.RFC3339Nano, remote.ServerTime); err == nil {
 		c.serverSkew, c.serverSkewKnown = time.Until(at), true
-		c.lastServerTime, c.lastServerAt = at, reqSent
+		c.renewWaitLocked(remote.Grants, at, reqSent)
 	}
 	c.cloudGrants = remote.Grants
 	c.swapState = remote.RemoteSwapState
@@ -599,7 +624,7 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 			log.Printf("保存本地配置失败: %s", oauth.SanitizeError(err))
 		}
 	}
-	return grantsChanged || swapChanged || profileChanged || budgetsChanged, nil
+	return grantsChanged || swapChanged || profileChanged || budgetsChanged, grantRead{grantsListed, gen}, nil
 }
 
 func (c *Core) handleDaemonEvent(gen uint64, ev DaemonEvent) {

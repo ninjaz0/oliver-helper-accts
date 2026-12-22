@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -520,18 +521,20 @@ func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a a
 			}
 			seen[hash] = idx
 		}
-		proxy := strings.TrimSpace(body.ProxyURL)
-		if proxy == "" {
-			proxy = item.ProxyURL
-		}
-		if body.ReauthAccountID != "" && (proxy == "" || proxy == oauth.RedactProxyURL(original.ProxyURL)) {
-			proxy = original.ProxyURL
-		}
-		label := strings.TrimSpace(body.Label)
-		if label == "" {
-			label = item.Label
-		} else if len(entries) > 1 {
-			label = fmt.Sprintf("%s-%d", label, idx)
+		proxy, label := strings.TrimSpace(body.ProxyURL), strings.TrimSpace(body.Label)
+		if body.ReauthAccountID != "" {
+			// An empty field keeps what the account has now. The file's own
+			// label and proxy only describe accounts that are new here.
+			if proxy == "" || proxy == oauth.RedactProxyURL(original.ProxyURL) {
+				proxy = original.ProxyURL
+			}
+		} else {
+			proxy = cmp.Or(proxy, item.ProxyURL)
+			if label == "" {
+				label = item.Label
+			} else if len(entries) > 1 {
+				label = fmt.Sprintf("%s-%d", label, idx)
+			}
 		}
 		ui := item.UserInfo
 		id, prevRT, wipedDevices, err := s.coord.UpsertReauthAccount(store.AccountUpsertInput{

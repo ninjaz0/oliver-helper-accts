@@ -1278,13 +1278,12 @@ func TestEgressMTLSClientCertRestrictedToSameOrigin(t *testing.T) {
 	sameSrv, samePeers := newMTLSProbe(t)
 	subSrv, subPeers := newMTLSProbe(t)
 	_, samePort, _ := net.SplitHostPort(sameSrv.Listener.Addr().String())
-	_, subPort, _ := net.SplitHostPort(subSrv.Listener.Addr().String())
 	sameOriginURL := "https://" + simHost + ":" + samePort
-	subOriginURL := "https://v4." + simHost + ":" + subPort
+	subOriginURL := "https://v4." + simHost + ":" + samePort // only the host differs
 
 	hosts := map[string]string{
-		"tcp4 " + simHost:       sameSrv.Listener.Addr().String(),
-		"tcp4 v4." + simHost:    subSrv.Listener.Addr().String(),
+		"tcp4 " + simHost:    sameSrv.Listener.Addr().String(),
+		"tcp4 v4." + simHost: subSrv.Listener.Addr().String(),
 	}
 	r := &egressRun{
 		who:    egressLogin{server: sameOriginURL, cert: devCert, roots: roots},
@@ -1316,5 +1315,74 @@ func TestEgressMTLSClientCertRestrictedToSameOrigin(t *testing.T) {
 	}
 	if subPeers.Load() != 0 {
 		t.Fatalf("v4 subdomain received %d client certs, want 0", subPeers.Load())
+	}
+
+	// A proxy that asks for a certificate during its own handshake gets none,
+	// the server at the end of the tunnel still does.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proxied atomic.Int32
+	proxyCerts := make(chan int, 2)
+	proxy := &httptest.Server{
+		Listener: ln,
+		TLS:      &tls.Config{Certificates: []tls.Certificate{serverCert}, ClientAuth: tls.RequestClientCert},
+		Config: &http.Server{ErrorLog: log.New(io.Discard, "", 0), Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			proxyCerts <- len(r.TLS.PeerCertificates)
+			if r.Method != http.MethodConnect || r.Host != simHost+":"+samePort {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			out, err := net.Dial("tcp", sameSrv.Listener.Addr().String())
+			if err != nil {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			defer out.Close()
+			in, buf, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				return
+			}
+			defer in.Close()
+			proxied.Add(1)
+			_, _ = io.WriteString(in, "HTTP/1.1 200 OK\r\n\r\n")
+			go func() { _, _ = io.Copy(out, buf); out.Close() }()
+			_, _ = io.Copy(in, out)
+		})},
+	}
+	proxy.StartTLS()
+	defer proxy.Close()
+	hosts["tcp "+simHost] = ln.Addr().String()
+	r.proxy = func(*http.Request) (*url.URL, error) { return url.Parse("https://" + simHost + ":8443") }
+	samePeers.Store(0)
+	if got := r.send(ctx, egress.Entry{Family: 4, Origin: sameOriginURL, Ticket: "t3"}, 3); got.status != http.StatusNoContent || proxied.Load() != 1 {
+		t.Fatalf("sample through an HTTPS proxy failed: %+v", got)
+	}
+	if n := <-proxyCerts; n != 0 || samePeers.Load() != 1 {
+		t.Fatalf("the proxy received %d client certs, the server %d", n, samePeers.Load())
+	}
+}
+
+func TestSameOrigin(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{
+		{"https://accts.test", "https://accts.test:443", true},
+		{"https://accts.test", "HTTPS://ACCTS.test.", true},
+		{"http://accts.test:80", "http://accts.test", true},
+		{"https://accts.test", "https://accts.test:8443", false},
+		{"https://accts.test", "http://accts.test", false},
+		{"https://accts.test:443", "http://accts.test:443", false},
+		{"https://accts.test", "https://v4.accts.test", false},
+		{"https://accts.test", "https://v6.accts.test", false},
+		{"https://v4.accts.test", "https://accts.test", false},
+		{"https://accts.test", "", false},
+		{"", "", false},
+	} {
+		if sameOrigin(tc.a, tc.b) != tc.want {
+			t.Errorf("%s and %s", tc.a, tc.b)
+		}
 	}
 }

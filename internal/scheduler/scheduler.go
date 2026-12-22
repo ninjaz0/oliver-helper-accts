@@ -210,7 +210,10 @@ func (c *Coordinator) UpsertReauthAccount(in store.AccountUpsertInput) (string, 
 		if err != nil {
 			return "", "", nil, fmt.Errorf("%w: %s", ErrImportRefresh, oauth.SanitizeError(err))
 		}
-		refreshRes = res
+		// Keep the answer as it came. The ID token added below is only from the
+		// submitted form, which may still be rejected.
+		answer := *res
+		refreshRes = &answer
 		in.Email = cmp.Or(res.UserInfo.Email, in.Email)
 		in.ChatGPTAccountID = cmp.Or(res.UserInfo.ChatGPTAccountID, in.ChatGPTAccountID)
 		in.ChatGPTUserID = cmp.Or(res.UserInfo.ChatGPTUserID, in.ChatGPTUserID)

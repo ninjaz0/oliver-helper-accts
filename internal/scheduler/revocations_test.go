@@ -230,13 +230,24 @@ func TestForcedImportRechecksSourceRevocationAndQueuesManagedRotation(t *testing
 		started, release := make(chan struct{}), make(chan struct{})
 		c, _, _ := newTestCoordinator(t, func(w http.ResponseWriter, r *http.Request) {
 			close(started)
-			<-release
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
 			claims, _ := json.Marshal(map[string]any{"https://api.openai.com/auth": map[string]any{
 				"chatgpt_account_id": "keep-imp", "chatgpt_user_id": "keep-user",
 			}})
 			fake := "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".test"
 			json.NewEncoder(w).Encode(map[string]any{"access_token": fake, "refresh_token": "keep-rt-after", "expires_in": 3600})
 		})
+		defer func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		}()
 		if err := c.store.CreateSession("adm-1", "platform", "", time.Hour); err != nil {
 			t.Fatal(err)
 		}
@@ -261,7 +272,13 @@ func TestForcedImportRechecksSourceRevocationAndQueuesManagedRotation(t *testing
 			})
 			done <- err
 		}()
-		<-started
+		select {
+		case <-started:
+		case err := <-done:
+			t.Fatal("import ended early", err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("import did not reach fixture")
+		}
 		// Concurrent metadata edit while refresh is in flight.
 		if err := c.store.UpdateAccountMeta(id, "concurrent-label", "", 5, nil, "platform"); err != nil {
 			t.Fatal(err)
@@ -280,19 +297,33 @@ func TestForcedImportRechecksSourceRevocationAndQueuesManagedRotation(t *testing
 		if b.RefreshToken != "keep-rt-after" {
 			t.Fatalf("rotated RT lost after guard conflict: got %q", b.RefreshToken)
 		}
+		if after.Generation != origAcc.Generation+1 || after.RefreshOwner != store.RefreshOwnerServer || after.Mode != origAcc.Mode {
+			t.Fatalf("generation=%d owner=%q mode=%q", after.Generation, after.RefreshOwner, after.Mode)
+		}
 	})
 
 	t.Run("reauth_queues_rotated_token_even_when_session_expires_and_deleted", func(t *testing.T) {
 		started, release := make(chan struct{}), make(chan struct{})
 		c, _, _ := newTestCoordinator(t, func(w http.ResponseWriter, r *http.Request) {
 			close(started)
-			<-release
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
 			claims, _ := json.Marshal(map[string]any{"https://api.openai.com/auth": map[string]any{
 				"chatgpt_account_id": "gone-imp", "chatgpt_user_id": "gone-user",
 			}})
 			fake := "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".test"
 			json.NewEncoder(w).Encode(map[string]any{"access_token": fake, "refresh_token": "gone-rt-after", "expires_in": 3600})
 		})
+		defer func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		}()
 		if err := c.store.CreateSession("adm-2", "platform", "", time.Hour); err != nil {
 			t.Fatal(err)
 		}
@@ -317,7 +348,13 @@ func TestForcedImportRechecksSourceRevocationAndQueuesManagedRotation(t *testing
 			})
 			done <- err
 		}()
-		<-started
+		select {
+		case <-started:
+		case err := <-done:
+			t.Fatal("import ended early", err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("import did not reach fixture")
+		}
 		// Both delete account with revocation AND invalidate admin session -> UpsertAccount returns ErrForbidden.
 		p, err := c.store.PreviewAccountDeletion(id)
 		if err != nil {
@@ -388,6 +425,78 @@ func TestForcedImportRechecksSourceRevocationAndQueuesManagedRotation(t *testing
 			t.Fatalf("expected revoked source fingerprint conflict, got %v", err)
 		}
 	})
+}
+
+// A rejected form leaves nothing behind but the rotation it caused. In
+// particular its ID token must not replace the one the account has.
+func TestRejectedReauthKeepsTheStoredIDToken(t *testing.T) {
+	for _, tc := range []struct{ name, form, answer, want string }{
+		{"form without", "", "", "stored-id"},
+		{"form with another", "form-id", "", "stored-id"},
+		{"new one from upstream", "form-id", "new", "new"},
+	} {
+		for _, reject := range []string{"edited", "signed out"} {
+			t.Run(tc.name+"/"+reject, func(t *testing.T) {
+				var id string
+				var c *Coordinator
+				claims, _ := json.Marshal(map[string]any{"https://api.openai.com/auth": map[string]any{
+					"chatgpt_account_id": "acc", "chatgpt_user_id": "user",
+				}})
+				fake := "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".test"
+				c, _, _ = newTestCoordinator(t, func(w http.ResponseWriter, r *http.Request) {
+					var err error
+					if reject == "edited" {
+						err = c.store.UpdateAccountMeta(id, "edited", "", 5, nil, "platform")
+					} else {
+						err = c.store.DeleteSession("admin")
+					}
+					if err != nil {
+						t.Error(err)
+					}
+					out := map[string]any{"access_token": fake, "refresh_token": "after", "expires_in": 3600}
+					if tc.answer != "" {
+						out["id_token"] = fake
+					}
+					json.NewEncoder(w).Encode(out)
+				})
+				if err := c.store.CreateSession("admin", "platform", "", time.Hour); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				id, _, _, err = c.store.UpsertAccount(store.AccountUpsertInput{
+					Email: "a@example.test", ChatGPTAccountID: "acc", ChatGPTUserID: "user",
+					Bundle: vault.TokenBundle{AccessToken: "at", RefreshToken: "before", IDToken: "stored-id", ChatGPTAccountID: "acc"},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				before, err := c.store.GetAccount(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				guard := store.NewLoginGuard("admin", before)
+				_, _, _, err = c.UpsertReauthAccount(store.AccountUpsertInput{
+					Login: &guard, ReauthAccountID: id, SourceKind: "import", ForceRefresh: true, Actor: "platform",
+					ChatGPTAccountID: "acc", ChatGPTUserID: "user",
+					Bundle: vault.TokenBundle{RefreshToken: "before", IDToken: tc.form, ChatGPTAccountID: "acc"},
+				})
+				if want := map[string]error{"edited": store.ErrConflict, "signed out": store.ErrForbidden}[reject]; !errors.Is(err, want) {
+					t.Fatal(err)
+				}
+				after, b, err := c.store.GetAccountTokens(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := tc.want
+				if tc.answer != "" {
+					want = fake
+				}
+				if b.IDToken != want || b.RefreshToken != "after" || b.AccessToken != fake || after.Generation != before.Generation+1 {
+					t.Fatalf("id=%q rt=%q generation=%d", b.IDToken, b.RefreshToken, after.Generation)
+				}
+			})
+		}
+	}
 }
 
 func TestDeepHealthProbePropagatesAccountDeleted(t *testing.T) {

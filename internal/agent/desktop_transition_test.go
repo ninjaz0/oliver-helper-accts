@@ -487,7 +487,7 @@ func TestWaitingCleanupBlocksRelaunchUntilBackendExits(t *testing.T) {
 	// Start desktopLoop and simulate the slow backend finally exiting.
 	loopDone := make(chan struct{})
 	go func() { c.desktopLoop(ctx); close(loopDone) }()
-	time.Sleep(80 * time.Millisecond)
+	time.Sleep(3 * 200 * time.Millisecond) // desktopLoop looks every 200ms
 	if app.opens.Load() != 0 {
 		t.Fatalf("desktopLoop reopened ChatGPT while backend was still running: opens=%d", app.opens.Load())
 	}
@@ -559,7 +559,7 @@ func TestStreamV2PreservesConfirmExpiredAcrossChecks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		c.daemon.HeartbeatSec = 1
+		c.daemon.HeartbeatSec = time.Second // one heartbeat, answered before the next
 		c.daemon.HeartbeatTimeout = 5 * time.Second
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			conn, err := websocket.Accept(w, r, nil)
@@ -582,7 +582,11 @@ func TestStreamV2PreservesConfirmExpiredAcrossChecks(t *testing.T) {
 				ServerTime: ackTime.Format(time.RFC3339),
 				EndsAt:     base.Add(time.Hour).Format(time.RFC3339),
 			})
-			_, _, _ = conn.Read(r.Context())
+			for {
+				if _, _, err := conn.Read(r.Context()); err != nil {
+					return
+				}
+			}
 		}))
 		defer srv.Close()
 		conn, _, err := websocket.Dial(t.Context(), srv.URL, nil)
@@ -613,8 +617,8 @@ func TestLegacyCLIDaemonChecksDesktopRunError(t *testing.T) {
 		managed := readTestFile(t, auth)
 
 		ack := d.wipe(hub.ServerMessage{Type: "wipe", GrantID: "g", Reason: "revoked"})
-		if ack.OK {
-			t.Fatalf("wipe reported OK=true when desktop refused quit: %+v", ack)
+		if ack.Wiped || ack.OK || ack.Error == "" {
+			t.Fatalf("wipe reported success when desktop refused quit: %+v", ack)
 		}
 		if d.CurrentState().GrantID != "g" {
 			t.Fatalf("wipe cleared local state after desktop refusal: %+v", d.CurrentState())
@@ -664,59 +668,382 @@ func TestLegacyCLIDaemonChecksDesktopRunError(t *testing.T) {
 	})
 }
 
-// Regression for Round 2 #7: if a grant is renewed while in waiting_cleanup,
-// escalateWaitingCleanup must update waitConfirm's serverEndsAt so deadlineLoop
-// does not interrupt running tasks on the stale expiry timestamp.
-func TestEscalateWaitingCleanupRefreshesRenewedDeadline(t *testing.T) {
-	c, h := managedShare(t, "")
-	app := desktopForTest(c)
-	app.cannotAsk = true
-	auth := filepath.Join(h, "auth.json")
-	managed := readTestFile(t, auth)
-	now := time.Now().UTC()
+// stateServer answers the grant list request with whatever answer returns.
+func stateServer(t *testing.T, c *Core, answer func(w http.ResponseWriter)) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/agent/v1/state" {
+			w.WriteHeader(404)
+			return
+		}
+		answer(w)
+	}))
+	t.Cleanup(srv.Close)
+	configureLife(t, c, srv.URL)
+}
 
-	c.lifeMu.Lock()
+func listed(w http.ResponseWriter, server time.Time, grants ...store.DeviceGrantView) {
+	_ = json.NewEncoder(w).Encode(map[string]any{"deviceId": "dev", "grants": grants, "serverTime": server.UTC().Format(time.RFC3339Nano)})
+}
+
+// A renewal read while a cleanup waits moves its deadline. The list has only
+// the term of the grant: a shorter confirmation, for verifying usage, stays.
+func TestRenewalMovesTheDeadlineOfAWaitingCleanup(t *testing.T) {
+	const none = time.Duration(0)
+	for _, tc := range []struct {
+		name                       string
+		mode                       string
+		confirmed, last, term, end time.Duration // from now on, none for never
+		unlisted                   bool
+		skew                       time.Duration
+	}{
+		{name: "renewed", confirmed: time.Minute, last: time.Minute, term: time.Hour, end: time.Hour},
+		{name: "renewed for good", confirmed: time.Minute, last: time.Minute, term: none, end: none},
+		{name: "shortened", confirmed: time.Hour, last: time.Hour, term: time.Minute, end: time.Minute},
+		{name: "server clock ahead", confirmed: time.Minute, last: time.Minute, term: time.Hour, end: time.Hour, skew: 5 * time.Hour},
+		{name: "server clock behind", confirmed: time.Minute, last: time.Minute, term: time.Hour, end: time.Hour, skew: -5 * time.Hour},
+		{name: "permanent, usage due", confirmed: time.Minute, last: none, term: none, end: time.Minute},
+		{name: "limited, usage due", confirmed: time.Minute, last: time.Hour, term: time.Hour, end: time.Minute},
+		{name: "renewed, usage due", confirmed: time.Minute, last: time.Hour, term: 9 * time.Hour, end: time.Minute},
+		{name: "ends before usage is due", confirmed: time.Hour, last: 2 * time.Hour, term: time.Minute, end: time.Minute},
+		{name: "unknown before", confirmed: time.Minute, unlisted: true, term: time.Hour, end: time.Minute},
+		{name: "lease has no usage deadline", mode: "lease", confirmed: time.Minute, unlisted: true, term: time.Hour, end: time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, h := managedShare(t, "")
+			app := desktopForTest(c)
+			managed := readTestFile(t, filepath.Join(h, "auth.json"))
+			now := time.Now().Truncate(time.Second)
+			c.Now = func() time.Time { return now }
+			c.NowMono = c.Now
+			server := now.Add(tc.skew)
+			at := func(d time.Duration) string {
+				if d == none {
+					return ""
+				}
+				return server.Add(d).UTC().Format(time.RFC3339)
+			}
+			grant := func(d time.Duration) store.DeviceGrantView {
+				return store.DeviceGrantView{ID: "g", Status: "active", EndsAt: at(d)}
+			}
+			if tc.mode != "" {
+				c.life.TargetGrant.Mode = tc.mode
+			}
+			if !tc.unlisted {
+				c.cloudGrants = []store.DeviceGrantView{grant(tc.last)}
+			}
+			c.desk.phase = "waiting_cleanup"
+			before := now.Add(-2 * time.Minute)
+			c.desk.waitConfirm = &confirmation{grantID: "g", sent: sentAt{before, before},
+				serverTime: server.Add(-2 * time.Minute), serverEndsAt: server.Add(tc.confirmed)}
+			stateServer(t, c, func(w http.ResponseWriter) { listed(w, server, grant(tc.term)) })
+			// The second read must come to the same result as the first.
+			for range 2 {
+				_, read, err := c.readCloudGrants(t.Context())
+				if err != nil || c.escalateWaitingCleanup(t.Context(), read) {
+					t.Fatal("active grant ended", err)
+				}
+				w := c.desk.waitConfirm
+				if c.confirm != nil || c.desk.phase != "waiting_cleanup" || w == nil {
+					t.Fatal("a list may only move the deadline", c.confirm, c.desk.phase, w)
+				}
+				ended := func(d time.Duration) bool { return w.ended(sentAt{now.Add(d), now.Add(d)}) }
+				if tc.end == none {
+					if ended(1000 * time.Hour) {
+						t.Fatal("ends although it was renewed for good")
+					}
+				} else if ended(tc.end-time.Second) || !ended(tc.end+time.Second) {
+					t.Fatal("ends at", w.serverEndsAt, "want", at(tc.end))
+				}
+			}
+			wantFile(t, filepath.Join(h, "auth.json"), managed)
+			if app.quits.Load() != 0 {
+				t.Fatal("interrupted a task")
+			}
+		})
+	}
+}
+
+// deadlineLoop must never see an accepted renewal next to the old deadline.
+func TestRenewalAndDeadlineChangeTogether(t *testing.T) {
+	c, _ := managedShare(t, "")
+	desktopForTest(c)
+	now := time.Now().UTC().Truncate(time.Second)
 	c.desk.phase = "waiting_cleanup"
-	c.desk.waitConfirm = &confirmation{
-		grantID:      "g",
-		sent:         sentAt{now.Add(-2 * time.Minute), now.Add(-2 * time.Minute)},
-		serverTime:   now.Add(-2 * time.Minute),
-		serverEndsAt: now.Add(30 * time.Second), // stale old deadline
+	c.desk.waitConfirm = &confirmation{grantID: "g", sent: c.clock(), serverTime: now, serverEndsAt: now}
+	c.cloudGrants = []store.DeviceGrantView{{ID: "g", Status: "active", EndsAt: now.Format(time.RFC3339)}}
+	var hour atomic.Int64
+	stateServer(t, c, func(w http.ResponseWriter) {
+		listed(w, now, store.DeviceGrantView{ID: "g", Status: "active", EndsAt: now.Add(time.Duration(hour.Add(1)) * time.Hour).Format(time.RFC3339)})
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 20 {
+			if _, _, err := c.readCloudGrants(t.Context()); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	for running := true; running; {
+		select {
+		case <-done:
+			running = false
+		default:
+		}
+		c.lifeMu.Lock()
+		c.mu.Lock()
+		term, _ := activeTerm(c.cloudGrants, "g")
+		end := c.desk.waitConfirm.serverEndsAt
+		c.mu.Unlock()
+		c.lifeMu.Unlock()
+		if !end.Equal(term) {
+			t.Fatal("deadline", end, "differs from the accepted term", term)
+		}
 	}
-	c.lifeMu.Unlock()
+}
 
-	c.mu.Lock()
-	c.lastServerTime = now
-	c.lastServerAt = sentAt{now, now}
-	c.cloudGrants = []store.DeviceGrantView{{
-		ID:     "g",
-		Status: "active",
-		EndsAt: now.Add(time.Hour).Format(time.RFC3339),
-	}}
-	c.mu.Unlock()
+// Only an accepted answer about the current login can end a deferred cleanup.
+func TestWaitingCleanupNeedsAnAcceptedAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		prepare func(c *Core) // while the request is under way
+		login   bool
+		ends    bool
+	}{
+		{name: "signed out"},
+		{name: "server down", status: 503, login: true},
+		{name: "overtaken", status: 200, login: true, prepare: func(c *Core) { c.supersedeGrantReadsLocked(); c.stateRefreshSeq++; c.appliedStateRefreshSeq++ }},
+		{name: "other login", status: 200, login: true, prepare: func(c *Core) { c.identityGen++ }},
+		{name: "other login refused", status: 401, login: true, prepare: func(c *Core) { c.identityGen++ }},
+		{name: "refused", status: 401, login: true, ends: true},
+		{name: "forbidden", status: 403, login: true, ends: true},
+		{name: "gone", status: 200, login: true, ends: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, h := newTestCore(t)
+			h = resolveHome(h)
+			seedLease(t, c, h)
+			c.daemon.state = LocalState{GrantID: "g", AccountID: "a", Mode: "lease", Generation: 7,
+				LastRTHash: hashToken("tracked-rt"), ChatGPTAccountID: "ws", ChatGPTUserID: "user-ws"}
+			c.life.Intent = "session"
+			c.life.TargetGrant = &TargetGrant{GrantID: "g", Mode: "lease"}
+			c.life.Baselines[h] = baseline([]byte(personalLogin), nil)
+			app := desktopForTest(c)
+			app.refuse = true
+			auth := filepath.Join(h, "auth.json")
+			managed := readTestFile(t, auth)
+			stateServer(t, c, func(w http.ResponseWriter) {
+				if tc.prepare != nil {
+					c.mu.Lock()
+					tc.prepare(c)
+					c.mu.Unlock()
+				}
+				if tc.status != 200 {
+					w.WriteHeader(tc.status)
+					return
+				}
+				listed(w, time.Now())
+			})
+			c.runCtx, c.ready = t.Context(), true
+			c.desk.phase = "waiting_cleanup"
+			if !tc.login {
+				if err := os.Remove(c.tokenPath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, read, _ := c.readCloudGrants(t.Context())
+			if c.escalateWaitingCleanup(t.Context(), read) != tc.ends || (app.quits.Load() != 0) != tc.ends || (c.life.TargetGrant == nil) != tc.ends {
+				t.Fatalf("read=%+v quits=%d target=%v", read, app.quits.Load(), c.life.TargetGrant)
+			}
+			// Credentials that no longer work cannot return a lease either.
+			if queued := c.life.PendingReturn != nil; queued != (tc.ends && tc.status == 200) {
+				t.Fatal("return queued:", queued)
+			}
+			wantFile(t, auth, managed)
+		})
+	}
+}
 
-	if escalated := c.escalateWaitingCleanup(t.Context(), nil); escalated {
-		t.Fatal("renewed active grant should not escalate")
+// An app that was closed for a login which then never comes is opened again.
+func TestDeniedInstallReopensTheApp(t *testing.T) {
+	for _, way := range []string{"denied", "stopped"} {
+		t.Run(way, func(t *testing.T) {
+			c, _ := newTestCore(t)
+			app := desktopForTest(c)
+			app.running.Store(false)
+			c.Desktop.Debounce = 20 * time.Millisecond
+			gw := newFakeGateway(t, nil, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(403) })
+			configureLife(t, c, gw.URL)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c.runCtx, c.ready = ctx, true
+			c.life.Intent = "session"
+			c.life.TargetGrant = &TargetGrant{ServerURL: gw.URL, TenantID: "ten", DeviceID: "dev", GrantID: "g", Mode: "share"}
+			c.desk.phase = "waiting_install"
+			c.desk.pending = []DesktopApp{{Path: "/Applications/ChatGPT.app", Name: "ChatGPT"}}
+			c.lifeMu.Lock()
+			c.scheduleReopenLocked(0)
+			waits := c.desk.reopenAt.IsZero()
+			c.lifeMu.Unlock()
+			if !waits {
+				t.Fatal("scheduled a reopen while waiting")
+			}
+			if way == "denied" {
+				c.resumeDesktop(ctx)
+				lifeWait(t, func() bool { return gw.seen("GET /agent/v2/stream") == 1 })
+			} else {
+				lifeCall(t, c, "stop_hosting", `{}`)
+			}
+			loop := make(chan struct{})
+			go func() { c.desktopLoop(ctx); close(loop) }()
+			lifeWait(t, func() bool { return app.opens.Load() == 1 })
+			cancel()
+			<-loop
+			if got := c.Snapshot().Lifecycle.DesktopPhase; got != "" {
+				t.Fatal("still shown as", got)
+			}
+		})
 	}
-	c.lifeMu.Lock()
-	wc := c.desk.waitConfirm
-	phase := c.desk.phase
-	c.lifeMu.Unlock()
-	if phase != "waiting_cleanup" || wc == nil {
-		t.Fatalf("unexpected phase=%q waitConfirm=%v", phase, wc)
+}
+
+// Whatever leaves an app closed without arranging the reopen, the loop does.
+func TestDesktopLoopArrangesAForgottenReopen(t *testing.T) {
+	c, _ := newTestCore(t)
+	desktopForTest(c)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c.runCtx, c.ready = ctx, true
+	c.desk.pending = []DesktopApp{{Path: "/Applications/ChatGPT.app"}}
+	loop := make(chan struct{})
+	go func() { c.desktopLoop(ctx); close(loop) }()
+	lifeWait(t, func() bool {
+		c.lifeMu.Lock()
+		defer c.lifeMu.Unlock()
+		return !c.desk.reopenAt.IsZero()
+	})
+	cancel()
+	<-loop
+	if wait := time.Until(c.desk.reopenAt); wait <= 0 || wait > desktopReopenGrace {
+		t.Fatal("reopens in", wait)
 	}
-	// Passing the old 30s deadline must no longer consider the grant ended.
-	afterOld := sentAt{now.Add(2 * time.Minute), now.Add(2 * time.Minute)}
-	if wc.ended(afterOld) {
-		t.Fatal("waitConfirm still ended at stale deadline after renewal")
+}
+
+// streamCase runs active against a server that sends what script returns.
+func streamCase(t *testing.T, c *Core, v hub.ServerMessage, script func(ctx context.Context, conn *websocket.Conn)) error {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		script(r.Context(), conn)
+		for {
+			if _, _, err := conn.Read(r.Context()); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+	conn, _, err := websocket.Dial(t.Context(), srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	afterNew := sentAt{now.Add(61 * time.Minute), now.Add(61 * time.Minute)}
-	if !wc.ended(afterNew) {
-		t.Fatal("waitConfirm did not honor renewed deadline")
+	defer conn.CloseNow()
+	s := &v2Stream{core: c, d: c.daemon, epoch: c.life.Epoch, conn: conn, verified: v}
+	s.cfg.DeviceID, s.cfg.TenantID = "dev", "ten"
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	return s.active(ctx)
+}
+
+// An answer that comes after its own deadline ends the login right away. One
+// that is only late confirms nothing, but still brings the deadline forward.
+func TestLateHeartbeatAnswerKeepsItsDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		ends, late time.Duration
+		want       error
+		ended      bool
+	}{
+		{"over", time.Second, 2 * time.Second, errConfirmExpired, true},
+		{"over and late", time.Second, 9 * time.Second, errConfirmExpired, true},
+		{"late", 30 * time.Second, 9 * time.Second, context.DeadlineExceeded, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := managedShare(t, "")
+			base := time.Now().UTC().Truncate(time.Second)
+			var skew atomic.Int64
+			c.Now = func() time.Time { return base.Add(time.Duration(skew.Load())) }
+			c.NowMono = c.Now
+			v := hub.ServerMessage{Type: "activated", Decision: "active", ReqID: "r", ConnID: 7, DeviceID: "dev", TenantID: "ten",
+				GrantID: "g", AccountID: "account", Mode: "share", Generation: 42, DeviceSeq: 1,
+				ServerTime: base.Format(time.RFC3339), EndsAt: base.Add(time.Hour).Format(time.RFC3339)}
+			var err error
+			if c.confirm, err = confirmed(v, c.clock()); err != nil {
+				t.Fatal(err)
+			}
+			c.daemon.HeartbeatSec = time.Second // one heartbeat, answered before the next
+			c.daemon.HeartbeatTimeout = 8 * time.Second
+			err = streamCase(t, c, v, func(ctx context.Context, conn *websocket.Conn) {
+				var m hub.AgentMessage
+				if wsjson.Read(ctx, conn, &m) != nil {
+					return
+				}
+				skew.Store(int64(tc.late))
+				ack := v
+				ack.Type, ack.ReqID, ack.EndsAt = "heartbeat_ack", m.ReqID, base.Add(tc.ends).Format(time.RFC3339)
+				_ = wsjson.Write(ctx, conn, ack)
+			})
+			if !errors.Is(err, tc.want) || c.confirm.ended(c.clock()) != tc.ended {
+				t.Fatal(err, "ended:", c.confirm.ended(c.clock()))
+			}
+			if !c.confirm.serverEndsAt.Equal(base.Add(tc.ends)) || c.confirm.deadlineWall.After(base.Add(tc.ends)) {
+				t.Fatal("kept the older deadline", c.confirm.serverEndsAt, c.confirm.deadlineWall)
+			}
+		})
 	}
-	wantFile(t, auth, managed)
-	if app.quits.Load() != 0 {
-		t.Fatalf("unexpected quit during active renewal: %d", app.quits.Load())
+}
+
+// The local limit also ends a change of account and an installation under way
+// without being taken for the server's verdict.
+func TestActiveStreamKeepsConfirmExpired(t *testing.T) {
+	for _, kind := range []string{"grant_changed", "token_push"} {
+		t.Run(kind, func(t *testing.T) {
+			c, _ := managedShare(t, "")
+			sent := time.Now().Add(-121 * time.Second)
+			v := hub.ServerMessage{Type: "activated", Decision: "active", ReqID: "r", ConnID: 7, DeviceID: "dev", TenantID: "ten",
+				GrantID: "g", AccountID: "account", Mode: "share", Generation: 42, DeviceSeq: 1,
+				ServerTime: sent.UTC().Format(time.RFC3339), EndsAt: sent.Add(time.Hour).UTC().Format(time.RFC3339)}
+			var err error
+			if c.confirm, err = confirmed(v, sentAt{sent, sent}); err != nil {
+				t.Fatal(err)
+			}
+			c.daemon.HeartbeatSec, c.daemon.WatchPeriod = time.Minute, time.Minute
+			err = streamCase(t, c, v, func(ctx context.Context, conn *websocket.Conn) {
+				m := v
+				m.Type, m.AccessToken, m.ChatGPTAccountID = kind, "next", "leased"
+				if kind == "grant_changed" {
+					m.PreviousGrantID, m.GrantID, m.AccountID, m.DeviceSeq = "g", "next", "other", 2
+				}
+				_ = wsjson.Write(ctx, conn, m)
+				var q hub.AgentMessage
+				if kind != "grant_changed" || wsjson.Read(ctx, conn, &q) != nil {
+					return
+				}
+				if q.Type != "verify" {
+					t.Error("unexpected", q.Type)
+				}
+				m.Type, m.ReqID, m.PreviousGrantID = "verify_result", q.ReqID, ""
+				m.ServerTime = time.Now().UTC().Format(time.RFC3339)
+				_ = wsjson.Write(ctx, conn, m)
+			})
+			if !errors.Is(err, errConfirmExpired) {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
@@ -743,6 +1070,19 @@ func TestEscalateWaitingCleanupReturnsDeletedModeBLease(t *testing.T) {
 			c.life.Baselines[h] = baseline([]byte(personalLogin), nil)
 
 			var uploads, confirms atomic.Int32
+			checkReturn := func(r *http.Request, wiped bool) {
+				var in map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+					t.Error(r.URL.Path, err)
+				}
+				gen, _ := in["finalGeneration"].(float64)
+				if gen == 0 {
+					gen, _ = in["generation"].(float64)
+				}
+				if in["grantId"] != "g" || gen != 7 || !wiped && in["accountId"] != "a" {
+					t.Errorf("%s for another login: grant=%v account=%v generation=%v", r.URL.Path, in["grantId"], in["accountId"], gen)
+				}
+			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/agent/v1/lease/return/receipt":
@@ -757,9 +1097,11 @@ func TestEscalateWaitingCleanupReturnsDeletedModeBLease(t *testing.T) {
 					})
 				case "/agent/v1/lease/return/upload":
 					uploads.Add(1)
+					checkReturn(r, false)
 					_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "generation": 7})
 				case "/agent/v1/lease/return/confirm":
 					confirms.Add(1)
+					checkReturn(r, true)
 					_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 				case "/agent/v1/state":
 					_ = json.NewEncoder(w).Encode(map[string]any{"deviceId": "dev", "grants": []any{}, "serverTime": time.Now().UTC().Format(time.RFC3339)})
@@ -782,7 +1124,7 @@ func TestEscalateWaitingCleanupReturnsDeletedModeBLease(t *testing.T) {
 			c.cloudGrants = nil // deleted account's grant absent from open grants list
 			c.mu.Unlock()
 
-			if !c.escalateWaitingCleanup(t.Context(), nil) {
+			if !c.escalateWaitingCleanup(t.Context(), grantRead{grantsListed, c.identityGen}) {
 				t.Fatal("expected escalation for missing deleted lease")
 			}
 			auth := filepath.Join(h, "auth.json")
