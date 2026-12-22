@@ -72,12 +72,14 @@ type egressSim struct {
 	mu       sync.Mutex
 	seen     []string
 	logs     []string
+	crashes  []string
 	dials    []string
 	sessions int
 	tickets  map[string]string // ticket -> "session family"
 	token    string            // who is signed in, "" = nobody
 	skew     time.Duration     // error of the wall clock
 	freeze   time.Duration     // suspends the process once
+	broken   string            // where to panic
 
 	// Overrides. dialing may take its time, return a connection or an error.
 	// The others return true when they have answered.
@@ -228,9 +230,12 @@ func (s *egressSim) start() (stop func()) {
 		wake: s.wake,
 		login: func() (egressLogin, bool) {
 			s.mu.Lock()
-			token, freeze := s.token, s.freeze
+			token, freeze, broken := s.token, s.freeze, s.broken
 			s.freeze = 0
 			s.mu.Unlock()
+			if broken == "loop" {
+				panic("in the loop")
+			}
 			time.Sleep(freeze)
 			return egressLogin{server: "https://" + simHost, token: token, roots: roots, key: sha256.Sum256([]byte(token))}, token != ""
 		},
@@ -242,15 +247,23 @@ func (s *egressSim) start() (stop func()) {
 				return nil, errors.New("held")
 			}
 		},
-		log: func(text string) { s.set(func() { s.logs = append(s.logs, text) }) },
+		log:   func(text string) { s.set(func() { s.logs = append(s.logs, text) }) },
+		crash: func(detail string) { s.set(func() { s.crashes = append(s.crashes, detail) }) },
 		client: func(l egressLogin) *http.Client {
 			hc := l.client()
 			tr := hc.Transport.(*bearerRoundTripper).base.(*http.Transport)
 			tr.Proxy, tr.DialContext = nil, s.dial
 			return hc
 		},
-		dial:  s.dial,
-		proxy: func(*http.Request) (*url.URL, error) { return nil, nil },
+		dial: s.dial,
+		proxy: func(*http.Request) (*url.URL, error) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.broken == "request" {
+				panic("in a request")
+			}
+			return nil, nil
+		},
 		wall: func() time.Time {
 			s.mu.Lock()
 			defer s.mu.Unlock()
@@ -667,6 +680,35 @@ func TestEgressHandover(t *testing.T) {
 		second()
 		s.want(60, strconv.FormatFloat(17, 'f', -1, 64)+" end anna s2")
 	})
+}
+
+// Whatever goes wrong in here, the process that also hosts accounts goes on,
+// and the next one can observe.
+func TestEgressContainsPanics(t *testing.T) {
+	for _, where := range []string{"loop", "request"} {
+		t.Run(where, func(t *testing.T) {
+			runEgressSim(t, func(s *egressSim) {
+				s.token = "anna"
+				stop := s.start()
+				s.after(1)
+				s.set(func() { s.broken = where })
+				s.after(20)
+				s.mu.Lock()
+				crashes := len(s.crashes)
+				s.broken = ""
+				s.mu.Unlock()
+				if crashes == 0 || crashes > 2 {
+					t.Fatal(crashes, "crash records")
+				}
+				stop()
+				s.after(1)
+				s.start()
+				if got := s.after(1); len(matching(got, " v4 1")) != 1 || len(matching(got, " v6 1")) != 1 {
+					t.Fatal("no fresh start", got)
+				}
+			})
+		})
+	}
 }
 
 // The end of the program waits for its last request, but not for long.

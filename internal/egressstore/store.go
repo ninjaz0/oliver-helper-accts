@@ -16,6 +16,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -216,6 +217,19 @@ func (s *Store) problem(msg string, err error) {
 	}
 }
 
+// contained turns a panic into an error. Observation is optional, so a mistake
+// in its background work must not end the server.
+func contained(work func(context.Context) error) func(context.Context) error {
+	return func(ctx context.Context) (err error) {
+		defer func() {
+			if v := recover(); v != nil {
+				err = fmt.Errorf("panic: %v\n%s", v, debug.Stack())
+			}
+		}()
+		return work(ctx)
+	}
+}
+
 // StartBackground settles overdue rounds every second and cleans up hourly.
 // Only the first call has an effect.
 func (s *Store) StartBackground(ctx context.Context) {
@@ -223,6 +237,7 @@ func (s *Store) StartBackground(ctx context.Context) {
 		return
 	}
 	ctx, cancel := context.WithCancel(ctx)
+	sweep, maintain := contained(s.Sweep), contained(s.Maintain)
 	s.wg.Go(func() {
 		select {
 		case <-s.stop:
@@ -235,7 +250,7 @@ func (s *Store) StartBackground(ctx context.Context) {
 		defer tick.Stop()
 		failing := false
 		for {
-			err := s.Sweep(ctx)
+			err := sweep(ctx)
 			if err != nil && !failing && ctx.Err() == nil {
 				s.problem("出口 IP 断档结算失败", err)
 			}
@@ -251,7 +266,7 @@ func (s *Store) StartBackground(ctx context.Context) {
 		tick := time.NewTicker(maintainEvery)
 		defer tick.Stop()
 		for {
-			if err := s.Maintain(ctx); err != nil && ctx.Err() == nil {
+			if err := maintain(ctx); err != nil && ctx.Err() == nil {
 				s.problem("出口 IP 记录清理失败，稍后重试", err)
 			}
 			select {

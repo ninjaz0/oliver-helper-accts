@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -264,6 +265,7 @@ func (s *Server) checkEgressEntries(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, entry := range e.entries {
 		wg.Go(func() {
+			defer s.containEgress()
 			problem, unreachable, err := e.checkEgressEntry(ctx, entry)
 			if ctx.Err() != nil {
 				return
@@ -299,8 +301,18 @@ func regionProblem(st geoip.Status) string {
 	return ""
 }
 
+// containEgress records a panic of this optional background work, which must
+// not end the server. Deferred only.
+func (s *Server) containEgress() {
+	if v := recover(); v != nil {
+		log.Printf("出口观测后台任务异常: %v", v)
+		s.errors.RecordPanic("egress", v, debug.Stack(), nil)
+	}
+}
+
 // RunEgress looks after exit address observation until ctx ends.
 func (s *Server) RunEgress(ctx context.Context) {
+	defer s.containEgress()
 	e := s.egress
 	if e == nil {
 		return

@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -90,8 +92,9 @@ type egressCollector struct {
 	wake <-chan struct{}
 	// lock keeps other processes with the same data directory from observing
 	// at the same time.
-	lock func() (release func(), err error)
-	log  func(text string)
+	lock  func() (release func(), err error)
+	log   func(text string)
+	crash func(detail string)
 
 	// Replaced in tests.
 	client func(egressLogin) *http.Client
@@ -115,6 +118,7 @@ func newEgressCollector(dir string, login func() (egressLogin, bool), wake <-cha
 			return release, err
 		},
 		log:    func(text string) { _ = ProcessLog(dir, "agent").Line("INFO", "egress", text) },
+		crash:  func(detail string) { RecordCrash(dir, "agent", "recovered_panic", 0, detail) },
 		client: egressLogin.client,
 		dial:   (&net.Dialer{}).DialContext,
 		proxy:  systemProxyFunc,
@@ -122,9 +126,18 @@ func newEgressCollector(dir string, login func() (egressLogin, bool), wake <-cha
 	}
 }
 
+// contain keeps a mistake in here from ending the process, which may be
+// hosting an account. Deferred only.
+func (e *egressCollector) contain() {
+	if v := recover(); v != nil {
+		e.crash(fmt.Sprint(v) + "\n" + string(debug.Stack()))
+	}
+}
+
 // run observes until ctx ends. When it returns, nothing is sent any more.
 func (e *egressCollector) run(ctx context.Context) {
 	defer e.ends.Wait()
+	defer e.contain()
 	for ctx.Err() == nil {
 		wait := egress.Interval
 		if who, ok := e.login(); ok {
@@ -271,6 +284,7 @@ func (r *egressRun) reset() {
 
 func (r *egressRun) spawn(request func() (apply func())) {
 	r.work.Go(func() {
+		defer r.contain()
 		apply := request()
 		select {
 		case r.done <- apply:
@@ -460,6 +474,7 @@ func (r *egressRun) finish(release func()) {
 	}
 	r.say("出口观测已停止")
 	r.ends.Go(func() {
+		defer r.contain()
 		ctx, cancel := context.WithTimeout(context.Background(), egressEndTimeout)
 		defer cancel()
 		r.post(ctx, egress.EndPath, egress.EndRequest{Session: r.session}, nil)

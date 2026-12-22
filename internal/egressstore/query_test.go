@@ -446,6 +446,16 @@ func TestDevicesListsOldComputersToo(t *testing.T) {
 	}
 }
 
+func TestBackgroundWorkContainsPanics(t *testing.T) {
+	err := contained(func(context.Context) error { panic("broken") })(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "broken") || !strings.Contains(err.Error(), "query_test.go") {
+		t.Fatal(err)
+	}
+	if err := contained(func(context.Context) error { return nil })(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestBackgroundLoopsRunAndStop(t *testing.T) {
 	s, err := Open(t.TempDir()+"/egress.db", Config{})
 	if err != nil {
