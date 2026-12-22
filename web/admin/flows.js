@@ -1,24 +1,4 @@
 // Pure rules shared by the pool and exclusive onboarding dialogs.
-import { countdownText } from '../freshness.js';
-
-// Keep one element's countdown current. Returns a function that stops it.
-export function startCountdown(el, deadline, clock, onExpire) {
-  const at = Date.parse(deadline);
-  if (!Number.isFinite(at)) {
-    el.textContent = '到期时间未知';
-    return () => {};
-  }
-  let timer;
-  function tick() {
-    const left = at - clock.now();
-    el.textContent = countdownText(deadline, clock);
-    if (left <= 0) onExpire?.();
-    else timer = setTimeout(tick, Math.min(1000, left));
-  }
-  tick();
-  return () => clearTimeout(timer);
-}
-
 // A lost, truncated or failed reply does not say whether the write happened.
 export function isUncertain(err) {
   return err.status === 0 || err.status === 408 || err.status >= 500 || (err.status >= 200 && err.status < 300);

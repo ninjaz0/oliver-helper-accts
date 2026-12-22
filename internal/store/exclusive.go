@@ -263,7 +263,7 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 	}
 	reason, trusted := a.quotaState(now)
 	a.AutoCandidate = trusted && reason == ""
-	if trusted {
+	if trusted || a.CanAssign && sampled > 0 {
 		deadline := min(sampled+ExclusiveSampleTTL, ends, a.ATExpiresAt)
 		for _, w := range a.Quota {
 			if w.ResetAt != "" {

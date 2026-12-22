@@ -32,7 +32,7 @@ export function exclusiveQuota(card, now = Date.now()) {
       <progress class="meter ${remaining <= 10 ? 'meter--warn' : 'meter--brand'}" aria-label="${name}剩余" max="100" value="${remaining}"></progress>
       <div class="cell-sub">${esc(reset)}</div></div>`;
   }).join('');
-  const note = card.quotaError || (!rows && card.status === 'quota_pending' ? '正在等待读数' : '');
+  const note = card.quotaError || (!rows && card.status === 'renewing' ? '正在续签登录' : '');
   const at = card.quotaUpdatedAt && rows ? `<div class="cell-sub">${note ? '上次读数' : '更新于'} ${esc(fmtDateTime(card.quotaUpdatedAt))}</div>` : '';
   return `<div class="exclusive-quota">${rows}${at}${note ? `<div class="cell-error">${esc(note)}</div>` : ''}${!rows && !note ? '—' : ''}</div>`;
 }
@@ -87,7 +87,7 @@ function portalCard(a, devices, now) {
   const users = exclusiveDevices(a, devices);
   const empty = a.status === 'assigned' && exclusiveExhausted(a, now);
   const badges = [
-    a.status === 'assigned' ? '' : `<span class="badge badge--warn">${a.status === 'quota_pending' ? '正在核验授权' : '等待管理员重新授权'}</span>`,
+    a.status === 'assigned' ? '' : `<span class="badge badge--warn">${a.status === 'renewing' ? '正在续签登录' : '等待管理员重新授权'}</span>`,
     empty ? '<span class="badge badge--warn">已耗尽</span>' : '',
     ...users.map(d => deliveryBadge(d, devices)),
   ].join('');
@@ -116,6 +116,6 @@ export function exclusivePortal(cards, now = Date.now(), tenant = {}, busy = fal
     ${preferences}
     ${cards.length
       ? `<div class="exclusive-cards">${ordered.map((a) => portalCard(a, devices, now)).join('')}</div>`
-      : `<div class="empty"><h3 class="empty__title">暂无可用的独享账号</h3><div class="empty__desc">${tenant.hasExclusiveHistory ? '请联系管理员核对有效期或续期。' : '请联系管理员开通账号。'}</div></div>`}
+      : `<div class="empty"><h3 class="empty__title">暂无可用的独享账号</h3><div class="empty__desc">${tenant.hasExclusiveHistory ? '可在商店重新购买，或联系管理员核对有效期。' : '可在商店购买，或联系管理员开通。'}</div></div>`}
   </section>`;
 }

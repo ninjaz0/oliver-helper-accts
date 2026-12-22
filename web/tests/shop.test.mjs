@@ -1,0 +1,82 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { availability, browser, endingSoon, entriesTable, orderCard, orderStatus, parseYuan, productCard, renewable, yuan } from '../shop.js';
+import { orderActions, parseSigned, productPayload } from '../admin/shop.js';
+
+const now = Date.parse('2026-12-22T00:00:00Z');
+const at = days => new Date(now + days * 86400000).toISOString();
+const card = { id: 'p1', name: 'Plus 独享', description: '', price: 12800, effect: 'exclusive', plan: 'plus', days: 28, stock: 1, waiting: 0, allowQueue: true, maxPerUser: 0 };
+const order = { id: 'o1', name: 'Plus 独享', effect: 'exclusive', plan: 'plus', days: 28, status: 'active', cash: 10000, bonus: 2800, refundedCash: 0, refundedBonus: 0, paidAt: at(-26), startedAt: at(-26), endsAt: at(2) };
+
+test('money is whole cents and never passes through a float', () => {
+  for (const [text, cents] of [['0.01', 1], ['1', 100], ['19.9', 1990], ['1.05', 105], ['4.35', 435], [' 2000.00 ', 200000], ['1234567.89', 123456789]]) {
+    assert.equal(parseYuan(text), cents, text);
+  }
+  for (const bad of ['', '-1', '1.005', '1e3', '1,000', 'abc', '.5', '12345678']) assert.ok(Number.isNaN(parseYuan(bad)), bad);
+  assert.equal(yuan(105), '¥1.05');
+  assert.equal(yuan(-1), '-¥0.01');
+  assert.equal(yuan(0), '¥0.00');
+  assert.equal(parseSigned('-20.5'), -2050);
+  assert.equal(parseSigned(''), 0);
+  assert.ok(Number.isNaN(parseSigned('--1')));
+});
+
+test('a product says whether it can be had now, later or not at all', () => {
+  assert.deepEqual(availability(card), ['有货 · 立即交付', true]);
+  assert.deepEqual(availability({ ...card, stock: 0, waiting: 2 }), ['暂时无货 · 2 人排队', true]);
+  assert.deepEqual(availability({ ...card, stock: 0, allowQueue: false }), ['暂时无货', false]);
+  const renew = { ...card, effect: 'exclusive_renew' };
+  assert.equal(availability(renew, [])[1], false);
+  assert.equal(availability(renew, [order])[1], true);
+  assert.equal(availability({ ...renew, plan: 'pro' }, [order])[1], false);
+  assert.match(productCard(card, {}, []), /data-buy="p1" >购买/);
+  assert.match(productCard({ ...card, stock: 0 }, {}, []), /付款排队/);
+  assert.match(productCard(card, { paused: true }, []), /data-buy="p1" disabled/);
+  assert.match(productCard({ ...card, special: true }, {}, []), /老用户价/);
+  assert.doesNotMatch(productCard({ ...card, name: '<img src=x>', description: '<b>' }, {}, []), /<img|<b>/);
+});
+
+test('orders show their place, what can be cancelled and what can be renewed', () => {
+  assert.equal(orderStatus({ ...order, status: 'queued', ahead: 3 })[0], '排队中 · 前面 3 单');
+  assert.equal(orderStatus({ ...order, status: 'queued', effect: 'manual' })[0], '等待处理');
+  assert.equal(orderStatus({ ...order, status: 'aftersale', reissue: true, ahead: 0 })[0], '等待补发');
+  assert.match(orderCard({ ...order, status: 'queued', ahead: 0 }), /data-cancel-order="o1"/);
+  assert.doesNotMatch(orderCard(order, true), /data-cancel-order/);
+  assert.match(orderCard(order, true), /data-renew="o1"/);
+  assert.deepEqual(renewable([order, { ...order, status: 'ended' }, { ...order, status: 'aftersale' }, { ...order, effect: 'manual' }], 'plus'), [order]);
+  const late = { ...order, id: 'o2', endsAt: at(1) };
+  assert.deepEqual(endingSoon([order, late, { ...order, endsAt: at(4) }, { ...order, endsAt: at(-1) }], now).map(o => o.id), ['o2', 'o1']);
+});
+
+test('the ledger escapes notes and names other people only to administrators', () => {
+  const entry = { id: 1, kind: 'adjust', cash: -500, bonus: 0, cashAfter: 0, bonusAfter: 0, ref: 'adj:1', note: '<script>', at: at(0), tenantId: 'u' };
+  const html = entriesTable([entry]);
+  assert.match(html, /-¥5\.00/);
+  assert.doesNotMatch(html, /<script>|<th>用户/);
+  assert.match(entriesTable([entry], id => 'name-' + id), /name-u/);
+});
+
+test('sessions are named by browser and system', () => {
+  assert.equal(browser('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15) AppleWebKit/605 Version/18 Safari/605'), 'Safari · macOS');
+  assert.equal(browser('Mozilla/5.0 (Windows NT 10.0) AppleWebKit Chrome/140 Safari/537 Edg/140'), 'Edge · Windows');
+  assert.equal(browser(''), '其他设备');
+});
+
+test('product forms send exact amounts and refuse what the server would', () => {
+  const form = { name: ' Plus ', description: '', effect: 'exclusive', price: '19.90', plan: 'plus', days: '28', rebate: '', max: '0', sort: '1', allowQueue: true, listed: true, keepOldPrice: true };
+  assert.deepEqual(productPayload(form), { id: '', version: 0, name: 'Plus', description: '', price: 1990, effect: 'exclusive', plan: 'plus', days: 28, rebateBp: -1, maxPerUser: 0, allowQueue: true, listed: true, sort: 1, keepOldPrice: false });
+  assert.equal(productPayload(form, { id: 'p', version: 3, price: 1000 }).keepOldPrice, true);
+  assert.equal(productPayload(form, { id: 'p', version: 3, price: 5000 }).keepOldPrice, false, 'only an increase keeps old prices');
+  const manual = productPayload({ ...form, effect: 'manual', rebate: '12.5' });
+  assert.deepEqual([manual.plan, manual.days, manual.allowQueue, manual.rebateBp], ['', 0, false, 1250]);
+  for (const bad of [{ price: '0' }, { price: '1.005' }, { name: ' ' }, { days: '1.5' }, { rebate: '51' }, { max: '-1' }]) assert.throws(() => productPayload({ ...form, ...bad }), Error, JSON.stringify(bad));
+});
+
+test('only actions that fit the state of an order are offered', () => {
+  assert.deepEqual(orderActions({ ...order, status: 'queued' }), ['cancel']);
+  assert.deepEqual(orderActions({ ...order, status: 'queued', effect: 'manual' }), ['complete', 'cancel']);
+  assert.deepEqual(orderActions(order), ['reissue', 'refund']);
+  assert.deepEqual(orderActions({ ...order, status: 'aftersale', reissue: true }), ['refund']);
+  assert.deepEqual(orderActions({ ...order, effect: 'exclusive_renew' }), []);
+  for (const status of ['ended', 'cancelled', 'refunded']) assert.deepEqual(orderActions({ ...order, status }), []);
+});

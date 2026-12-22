@@ -6,7 +6,7 @@ export class APIError extends Error {
     super(message || '请求失败');
     this.name = 'APIError';
     this.status = status;
-    for (const key of ['reason', 'flow', 'code', 'impact', 'imported', 'failed', 'details', 'currentStatus']) {
+    for (const key of ['reason', 'flow', 'code', 'impact', 'imported', 'failed', 'details', 'currentStatus', 'challenge', 'bits']) {
       if (data && Object.hasOwn(data, key)) this[key] = data[key];
     }
   }
@@ -67,7 +67,28 @@ export function setUnauthorizedHandler(fn) {
   unauthorizedHandler = fn;
 }
 
-async function request(method, path, body, { signal, timeoutMs = 30000 } = {}) {
+let verifyHandler = null;
+/** Set what asks an administrator to prove who they are. It resolves to whether they did. */
+export function setVerifyHandler(fn) {
+  verifyHandler = fn;
+}
+
+// The server ends an administrator's session after two hours without a person.
+// Polling does not count, so tell it when somebody was here.
+let present = false;
+for (const event of ['pointerdown', 'keydown']) globalThis.window?.addEventListener?.(event, () => { present = true; }, true);
+
+async function request(...args) {
+  try {
+    return await send(...args);
+  } catch (err) {
+    if (err.code !== 'verify_required' || !verifyHandler) throw err;
+    if (!await verifyHandler()) throw new APIError('未完成身份验证，操作没有执行', 403, { code: 'verify_cancelled' });
+    return send(...args);
+  }
+}
+
+async function send(method, path, body, { signal, timeoutMs = 30000 } = {}) {
   const generation = loginGeneration;
   const controller = new AbortController();
   const opts = {
@@ -76,6 +97,8 @@ async function request(method, path, body, { signal, timeoutMs = 30000 } = {}) {
     headers: { Accept: 'application/json' },
     signal: controller.signal,
   };
+  if (present) opts.headers['X-User-Active'] = '1';
+  present = false;
   if (body !== undefined) {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body);
@@ -115,7 +138,7 @@ async function request(method, path, body, { signal, timeoutMs = 30000 } = {}) {
     if (!res.ok) {
       throw new APIError(data?.error || `请求失败 (${res.status})`, res.status, data);
     }
-    if (path === '/api/auth/login' || path === '/api/auth/logout') {
+    if (['/api/auth/login', '/api/auth/logout', '/api/auth/register'].includes(path)) {
       loginGeneration++;
       announceSessionChange();
     }
@@ -165,7 +188,32 @@ export const api = {
 
   // Auth
   login: (key, opts) => request('POST', '/api/auth/login', { key }, opts),
-  loginCredentials: (username, password, opts) => request('POST', '/api/auth/login', { username, password }, opts),
+  signIn: (credentials, opts) => request('POST', '/api/auth/login', credentials, opts),
+  register: (body, opts) => request('POST', '/api/auth/register', body, opts),
+  changePassword: (body) => request('POST', '/api/auth/password', body),
+  startTOTP: () => request('POST', '/api/auth/totp/start', {}),
+  confirmTOTP: (code) => request('POST', '/api/auth/totp/confirm', { code }),
+  verifySession: (body) => request('POST', '/api/auth/verify', body),
+  sessions: (opts) => request('GET', '/api/auth/sessions', undefined, opts),
+  endOtherSessions: (devices) => request('POST', '/api/auth/sessions/end-others', { devices }),
+  resetPassword: (id, logoutDevices) => request('POST', `/api/tenants/${encodeURIComponent(id)}/reset-password`, { logoutDevices }),
+  resetTOTP: (id) => request('POST', `/api/tenants/${encodeURIComponent(id)}/reset-totp`, {}),
+  alerts: (opts) => request('GET', '/api/admin/alerts', undefined, opts),
+  alertsSeen: (upTo) => request('POST', '/api/admin/alerts/seen', { upTo }),
+
+  // Shop. All amounts are whole cents.
+  shop: (opts) => request('GET', '/api/shop', undefined, opts),
+  orders: (params, opts) => request('GET', `/api/shop/orders${query(params)}`, undefined, opts),
+  placeOrder: (body) => request('POST', '/api/shop/orders', body),
+  cancelOrder: (id) => request('POST', `/api/shop/orders/${encodeURIComponent(id)}/cancel`, {}),
+  wallet: (params, opts) => request('GET', `/api/wallet${query(params)}`, undefined, opts),
+  createTopup: (body) => request('POST', '/api/wallet/topups', body),
+  topup: (no, opts) => request('GET', `/api/wallet/topups/${encodeURIComponent(no)}`, undefined, opts),
+  checkTopup: (no) => request('POST', `/api/wallet/topups/${encodeURIComponent(no)}/check`, {}),
+  invite: (opts) => request('GET', '/api/invite', undefined, opts),
+  // Shop administration, path relative to /api/admin/shop.
+  shopAdmin: (path = '', opts) => request('GET', '/api/admin/shop' + path, undefined, opts),
+  shopChange: (method, path, body = {}) => request(method, '/api/admin/shop' + path, body),
   logout: (opts) => request('POST', '/api/auth/logout', {}, opts),
   me: (opts) => request('GET', '/api/auth/me', undefined, opts),
   state: (opts) => request('GET', '/api/state', undefined, opts),
@@ -186,7 +234,7 @@ export const api = {
   lookupLogin: (requestId, opts) => request('POST', '/api/accounts/login/flows/lookup', { requestId }, opts),
   cancelLogin: (id) => request('POST', `/api/accounts/login/flows/${encodeURIComponent(id)}/cancel`, {}),
   checkExclusive: (id, { signal } = {}) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/check`, {}, { signal, timeoutMs: 75000 }),
-  assignExclusive: (id, tenantId, sampleId) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/assign`, { tenantId, sampleId }),
+  assignExclusive: (id, tenantId) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/assign`, { tenantId }),
   startDeviceLogin: (payload, opts) => request('POST', '/api/accounts/login/device/start', payload, opts),
   pollDeviceLogin: (flowId, opts) => request('GET', `/api/accounts/login/device/${encodeURIComponent(flowId)}`, undefined, opts),
   cancelDeviceLogin: (flowId, opts) => request('POST', `/api/accounts/login/device/${encodeURIComponent(flowId)}/cancel`, {}, opts),

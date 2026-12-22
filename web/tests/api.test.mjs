@@ -202,7 +202,7 @@ test('an old 401 cannot sign out a new login even when the request has no signal
   const old = api.setExclusiveAutoSwitch(true);
   await assert.rejects(api.usageDevices({}), { status: 401 });
   assert.equal(clears, 1);
-  await api.loginCredentials('second', 'password');
+  await api.signIn({ username: 'second', password: 'password' });
   slow.resolve(Response.json({}, { status: 401 }));
   await assert.rejects(old, { status: 401 });
   assert.equal(clears, 1);

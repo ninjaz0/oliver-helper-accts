@@ -2,6 +2,8 @@ import {
   api, consumeSessionChangeNotice, createLatestRequest, createServerClock,
   createStatePoller, setUnauthorizedHandler, watchSessionChanges,
 } from './api.js';
+import { needsStep, passwordProblem, showSteps, signIn } from './session.js';
+import { createShop } from './shop.js';
 import { createModalController } from './modal.js';
 import { resolveDownloadTargets } from './download.js';
 import { createCliEnrollHelper, describeDeviceStatus, formatDeviceLabel, renderDeviceCapacity } from './devices.js';
@@ -21,7 +23,7 @@ const state = { epoch: 0, snap: null, selectedTenantId: '', context: null, scope
 const seenBudgetWarnings = createWarningHistory();
 const timeText = ms => new Date(ms).toLocaleTimeString('zh-CN', { hour12: false });
 let clock = createServerClock();
-let modal, toast, cli, tenantSelect, poller;
+let modal, toast, cli, tenantSelect, poller, shop, view = 'service';
 
 export function usageScope(epoch, source, tenant) {
   if (!tenant?.id || !source || (source.role !== 'platform' && source.tenantId !== tenant.id)) return null;
@@ -86,6 +88,17 @@ function startPortal() {
     instruction.textContent = '注册码 10 分钟有效，仅在此处临时显示。收起后清空，请在目标设备单独输入。';
     generate.before(instruction);
   } });
+  shop = createShop({ root: $('#portal-shop'), open: openModal, modal, toast, now: () => clock.now(), go: setPage, refresh: () => poller?.refresh(true) });
+  $('#portal-nav').onclick = e => {
+    const page = e.target.closest('[data-view]')?.dataset.view;
+    if (page) setPage(page);
+  };
+  $('#shop-notice').onclick = e => { if (e.target.closest('button')) setPage('orders'); };
+  $('#auth-mode').onclick = e => {
+    const mode = e.target.closest('[data-auth-mode]')?.dataset.authMode;
+    if (mode) setAuthMode(mode);
+  };
+  $('#register-form').onsubmit = register;
   watchSessionChanges(returnToLogin);
   setUnauthorizedHandler(() => {
     const expired = !!state.snap || state.authenticated;
@@ -135,6 +148,74 @@ function startPortal() {
   boot();
 }
 
+// The shop and the account pages belong to customers. An administrator who
+// looks at a customer sees only their services.
+function setPage(page) {
+  view = page;
+  for (const btn of document.querySelectorAll('#portal-nav [data-view]')) {
+    const on = btn.dataset.view === page;
+    btn.classList.toggle('is-active', on);
+    if (on) btn.setAttribute('aria-current', 'page'); else btn.removeAttribute('aria-current');
+  }
+  $('#portal-service').hidden = page !== 'service';
+  $('#portal-shop').hidden = page === 'service';
+  if (page === 'service') shop.hide(); else shop.show(page);
+  window.scrollTo?.(0, 0);
+}
+function setAuthMode(mode) {
+  for (const btn of document.querySelectorAll('#auth-mode [data-auth-mode]')) {
+    const on = btn.dataset.authMode === mode;
+    btn.classList.toggle('is-active', on);
+    btn.setAttribute('aria-pressed', String(on));
+  }
+  $('#auth-mode').hidden = mode === 'step';
+  $('#auth-step').hidden = mode !== 'step';
+  $('#portal-login-form').hidden = mode !== 'login';
+  $('#register-form').hidden = mode !== 'register';
+  if (mode !== 'step') $('#auth-step').replaceChildren();
+  $(mode === 'register' ? '#reg-invite' : '#portal-user').focus();
+}
+async function register(e) {
+  e.preventDefault();
+  const epoch = state.epoch, form = e.currentTarget, error = $('#register-error'), btn = $('[type="submit"]', form);
+  if (btn.disabled) return;
+  const invite = $('#reg-invite').value.trim(), username = $('#reg-user').value.trim(), password = $('#reg-pass').value;
+  error.textContent = !invite || !username ? '请填写邀请码和登录账号' : passwordProblem(password, $('#reg-again').value).replace('新密码', '密码');
+  error.hidden = !error.textContent;
+  if (error.textContent) return;
+  setBusy(btn, true, '注册中…');
+  try {
+    await api.register({ invite, username, password });
+    if (epoch !== state.epoch) return;
+    form.reset();
+    state.authenticated = true;
+    state.firstPage = 'shop';
+    boot();
+  } catch (err) {
+    if (epoch !== state.epoch) return;
+    error.textContent = err.message;
+    error.hidden = false;
+  } finally {
+    setBusy(btn, false);
+  }
+}
+/** What a session has to do before it can be used: a new password, two-step codes. */
+function finishSteps(restricted) {
+  showView('login');
+  setAuthMode('step');
+  const epoch = state.epoch;
+  showSteps($('#auth-step'), restricted, { leave: logout, done() {
+    if (epoch !== state.epoch) return;
+    setAuthMode('login');
+    state.authenticated = true;
+    boot();
+  } }).catch(err => {
+    if (epoch !== state.epoch || err.status === 401) return;
+    setAuthMode('login');
+    $('#portal-login-error').textContent = err.message;
+    $('#portal-login-error').hidden = false;
+  });
+}
 function showView(view) {
   for (const id of ['boot', 'login', 'app']) $('#portal-' + id).hidden = id !== view;
   maskPassword();
@@ -152,6 +233,9 @@ function clearInvalid(input) {
 
 function resetLogin() {
   $('#portal-login-form').reset();
+  $('#register-form').reset();
+  $('#portal-code-field').hidden = true;
+  $('#register-error').hidden = true;
   for (const input of [$('#portal-user'), $('#portal-key')]) {
     input.value = '';
     clearInvalid(input);
@@ -175,9 +259,12 @@ function returnToLogin() {
   state.selectedTenantId = '';
   for (const id of ['toast-region', 'portal-tenant-select', 'portal-tenant-name', 'portal-tenant-meta',
     'preview-target', 'sync-at', 'sync-warning', 'portal-boot-err-msg']) $('#' + id).replaceChildren();
+  shop?.reset();
+  view = 'service';
+  delete state.firstPage;
   resetLogin();
   showView('login');
-  $('#portal-user').focus();
+  setAuthMode('login');
 }
 
 async function boot() {
@@ -197,11 +284,13 @@ async function boot() {
         boot();
         return false;
       }
-      if (!state.snap) state.selectedTenantId = snap.tenantId || '';
+      const first = !state.snap;
+      if (first) state.selectedTenantId = snap.tenantId || '';
       state.syncedAt = clock.now();
       state.snap = snap;
       showView('app');
       render(true);
+      if (first) startCustomer(snap);
     },
     onStatusChange(status) {
       const health = snapshotFreshness(status);
@@ -216,6 +305,12 @@ async function boot() {
   $('#portal-boot').setAttribute('aria-busy', 'false');
   if (result.adopted) return;
   poller.stop();
+  if (needsStep(result.error)) {
+    // Administrators finish in the console, where their work is.
+    if (result.error.code === 'totp_setup_required') window.location.href = '/admin/';
+    else finishSteps('password');
+    return;
+  }
   showView('boot');
   $('#boot-title').textContent = state.authenticated ? '已登录，数据未载入' : '连接失败';
   $('#portal-boot-err-msg').textContent = result.error?.message || '无法核对服务端时间，请重试';
@@ -246,14 +341,25 @@ async function login(e) {
   setBusy(btn, true, '登录中…');
   user.disabled = key.disabled = $('#btn-portal-toggle-key').disabled = true;
   try {
-    const result = await api.loginCredentials(username, password);
+    const code = $('#portal-code').value.trim();
+    const result = await signIn({ username, password, ...(code && { code }) });
     if (epoch === state.epoch && result.role === 'platform') {
       resetLogin();
       window.location.href = '/admin/';
       return;
     }
+    if (epoch === state.epoch && result.restricted) {
+      resetLogin();
+      finishSteps(result.restricted);
+      return;
+    }
   } catch (err) {
     if (epoch !== state.epoch) return;
+    if (err.code === 'totp_required') {
+      $('#portal-code-field').hidden = false;
+      setTimeout(() => $('#portal-code').focus());
+    }
+    $('#portal-code').value = '';
     error.textContent = err.message;
     error.hidden = false;
     return;
@@ -306,6 +412,7 @@ function resetScope() {
 }
 
 async function manualRefresh() {
+  if (view !== 'service') shop.show(view);
   const s = state.scope;
   if (!s) { await poller.refresh(); return; }
   if (s.refreshing) return;
@@ -451,6 +558,19 @@ function replacePanel(root, html) {
   }
 }
 
+async function startCustomer(snap) {
+  const customer = snap.role !== 'platform';
+  $('#portal-nav').hidden = !customer;
+  $('#shop-notice').hidden = true;
+  setPage(customer && state.firstPage || 'service');
+  delete state.firstPage;
+  if (!customer) return;
+  const epoch = state.epoch, soon = await shop.reminders();
+  if (epoch !== state.epoch || !soon.length) return;
+  $('#shop-notice').innerHTML = `<div class="banner__body">${soon.length === 1 ? `${esc(soon[0].name)} 将于 ${esc(fmtDateTime(soon[0].endsAt))} 到期` : `${soon.length} 个独享服务将在 3 天内到期`}，续期会保留剩余时间。
+    <button type="button" class="btn btn--sm">去续期</button></div>`;
+  $('#shop-notice').hidden = false;
+}
 function render(snapshot = false) {
   const source = state.snap;
   if (!source) return;

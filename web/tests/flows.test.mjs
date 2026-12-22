@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  importOutcome, isUncertain, importSummary, keepEntries, newBatchId, startCountdown,
+  importOutcome, isUncertain, importSummary, keepEntries, newBatchId,
   usageBatchOutcome, validTOTPSeed,
 } from '../admin/flows.js';
 
@@ -50,23 +50,4 @@ test('the authenticator key preview follows the server rule', () => {
   for (const ok of ['JBSWY3DPEHPK3PXP', 'jbsw y3dp ehpk 3pxp', 'A'.repeat(18), 'A'.repeat(18) + '======']) assert.ok(validTOTPSeed(ok), ok);
   // Impossible length, short key, partial padding, set trailing bits, a code.
   for (const bad of ['A'.repeat(17), 'A'.repeat(8), 'A'.repeat(18) + '=', 'A'.repeat(17) + 'B', '123456', '']) assert.equal(validTOTPSeed(bad), false, bad);
-});
-
-test('a countdown follows the server clock, expires once and can be stopped', (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  let time = Date.parse('2027-01-01T00:00:00Z');
-  const clock = { now: () => time };
-  const el = {};
-  let expired = 0;
-  startCountdown(el, '2027-01-01T00:00:02Z', clock, () => expired++);
-  assert.equal(el.textContent, '剩 2 秒');
-  for (let i = 0; i < 4; i++) { time += 1000; t.mock.timers.tick(1000); }
-  assert.equal(expired, 1);
-  const stop = startCountdown(el, '2027-01-01T00:01:00Z', clock, () => expired++);
-  stop();
-  time += 3600000;
-  t.mock.timers.tick(3600000);
-  assert.equal(expired, 1);
-  startCountdown(el, undefined, clock);
-  assert.equal(el.textContent, '到期时间未知');
 });

@@ -10,7 +10,7 @@ const later = new Date(now + 3600000).toISOString();
 const earlier = new Date(now - 3600000).toISOString();
 const user = { userKind: 'exclusive', id: 'u', name: 'demo', username: 'sample', status: 'active', hasPassword: true, accessMode: 'pool_free', poolIds: [] };
 const card = {
-  id: 'e', email, planType: 'plus', createdAt: earlier, endsAt: later, status: 'ready', canAssign: true, quotaValidUntil: later, autoCandidate: false,
+  id: 'e', email, planType: 'plus', createdAt: earlier, endsAt: later, status: 'ready', serviceDays: 28, canAssign: true, quotaValidUntil: later, autoCandidate: false,
   quota: [{ seconds: 18000, remaining: 0, resetAt: later }, { seconds: 604800, remaining: 0.02 }],
 };
 
@@ -50,15 +50,15 @@ test('assignment requires explicit personal ownership and an active non-admin lo
 test('admin only sees allowed operations and untrusted labels are escaped', () => {
   const render = (overrides = {}) => renderExclusiveAdmin({ tenants: [user], exclusiveAccounts: [{ ...card, ...overrides }] });
   assert.match(render(), /data-exclusive="assign"/);
-  assert.match(render({ status: 'recheck', canAssign: false }), /复核并分配/);
-  for (const status of ['pending', 'quota_pending', 'needs_relogin', 'assigned', 'expired']) {
-    assert.doesNotMatch(render({ status }), /data-exclusive="assign"/);
-    assert.match(render({ status }), /data-acc-del="e">删除/);
+  for (const status of ['pending', 'renewing', 'needs_relogin', 'assigned', 'expired']) {
+    assert.doesNotMatch(render({ status, canAssign: false }), /data-exclusive="assign"/);
+    assert.match(render({ status, canAssign: false }), /data-acc-del="e">删除/);
   }
   assert.match(render({ status: 'pending' }), /继续授权/);
   assert.match(render({ status: 'expired', canDiscard: true }), /data-acc-del="e">删除/);
   assert.doesNotMatch(render({ status: 'expired' }), /data-exclusive=/);
   assert.match(render({ status: 'needs_relogin' }), /重新授权/);
+  assert.match(render({ endsAt: '' }), /未开始计时.*交付后 28 天/s);
   assert.doesNotMatch(render({ email: '<img src=x>', quotaError: '<script>test</script>' }), /<(?:script|img)/);
 });
 
@@ -95,6 +95,7 @@ function assignmentDialog(t, first, refreshed) {
   const node = () => ({
     isConnected: true, dataset: {}, focus() {}, querySelector: sel => (ui.controls[sel] ??= node()),
     replaceChildren(...children) { this.children = children; },
+    get firstElementChild() { return this.first ??= node(); },
   });
   const workspace = {
     addEventListener(_, fn) { click = fn; },
@@ -131,46 +132,28 @@ function assignmentDialog(t, first, refreshed) {
   return ui;
 }
 const second = { ...user, id: 'new', username: 'other', name: '乙' };
-const ready = { ...card, sampleId: 'old', confirmExpiresAt: new Date(now + 60000).toISOString() };
+const ready = card;
 
-test('a changed sample needs a new check, then uses the new proof and fresh user list', async (t) => {
+test('a card is assigned without a quota reading, and says who is waiting for one', async (t) => {
   const calls = [];
-  let finishCheck, finishGrant;
-  const check = new Promise((resolve) => { finishCheck = resolve; });
-  const granted = new Promise((resolve) => { finishGrant = resolve; });
-  t.mock.method(api, 'checkExclusive', () => check);
-  t.mock.method(api, 'assignExclusive', async (...args) => {
-    calls.push(args);
-    if (calls.length === 1) throw new APIError('核验已变更', 409, { code: 'sample_changed' });
-    return granted;
-  });
-  const ui = assignmentDialog(t, { role: 'platform', tenants: [user], exclusiveAccounts: [ready] }, snap => ({
-    ...snap, tenants: [{ ...user, status: 'suspended' }, second], exclusiveAccounts: [{ ...ready, sampleId: 'new' }],
-  }));
+  t.mock.method(api, 'assignExclusive', async (...args) => { calls.push(args); return { ok: true }; });
+  t.mock.method(api, 'shopAdmin', async () => ({ overview: { waiting: { plus: 3 } } }));
+  const ui = assignmentDialog(t, { role: 'platform', tenants: [user], exclusiveAccounts: [{ ...ready, quota: undefined, quotaError: '额度读取失败' }] }, snap => snap);
   ui.open();
-  assert.match(ui.at('review').textContent, /不可撤回.*重新授权不会更改服务期限/);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ui.at('queue').hidden, false);
+  assert.match(ui.at('queue').firstElementChild.textContent, /3 个 Plus 订单在排队/);
+  assert.match(ui.at('review').textContent, /服务 28 天.*不可撤回.*重新授权不会更改服务期限/);
   ui.at('owner').value = user.id;
   await ui.submit();
-  assert.equal(ui.at('confirm').textContent, '重新核验');
-  await ui.submit();
-  assert.equal(calls.length, 1, 'Enter after 409 must not submit the stale proof');
-  assert.match(ui.html(), /disabled>核验中/);
-  assert.doesNotMatch(ui.html(), /data-exclusive="assign"/);
-  finishCheck(ready);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(ui.users(), ['', 'new']);
-  ui.at('owner').value = second.id;
-  const final = ui.submit();
-  assert.ok(ui.locked && ui.at('cancel').disabled);
-  assert.deepEqual(calls, [[card.id, 'u', 'old'], [card.id, 'new', 'new']]);
-  finishGrant({ ok: true });
-  await final;
+  assert.deepEqual(calls, [[card.id, 'u']]);
   assert.equal(ui.locked, false);
-  assert.match(ui.toasts.at(-1), /已分配给 乙/);
+  assert.match(ui.toasts.at(-1), /已分配给 demo/);
 });
 
-test('an ineligible user can be replaced without a new check while the sample is valid', async (t) => {
+test('an ineligible user can be replaced while nobody owns the card', async (t) => {
   const calls = [];
+  t.mock.method(api, 'shopAdmin', async () => { throw new APIError('不可用', 503); });
   t.mock.method(api, 'assignExclusive', async (...args) => {
     calls.push(args);
     if (calls.length === 1) throw new APIError('用户不符合条件', 409, { code: 'tenant_ineligible' });
@@ -182,11 +165,10 @@ test('an ineligible user can be replaced without a new check while the sample is
   await ui.submit();
   assert.deepEqual(ui.users(), ['', 'new']);
   assert.equal(ui.at('agree').checked, false, 'the new choice needs its own confirmation');
-  assert.equal(ui.at('confirm').textContent, undefined);
   assert.match(ui.at('error').textContent, /改选其他用户/);
   ui.at('owner').value = second.id;
   await ui.submit();
-  assert.deepEqual(calls, [[card.id, 'u', 'old'], [card.id, 'new', 'old']]);
+  assert.deepEqual(calls, [[card.id, 'u'], [card.id, 'new']]);
 });
 
 test('a lost reply closes the dialog only when the server shows who owns the card', async (t) => {
@@ -216,7 +198,7 @@ test('tabs clear their current identity when another tab changes the login', asy
   t.after(() => { delete globalThis.window; });
   t.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true }));
   watchSessionChanges(() => events.push('clear'));
-  await api.loginCredentials('example', 'test-value');
+  await api.signIn({ username: 'example', password: 'test-value' });
   await api.logout();
   assert.deepEqual(sent, ['changed', 'changed']);
   channel.onmessage({ data: sent[0] });
@@ -309,7 +291,7 @@ test('exclusive selection, dispatch, acknowledgment and revocation are separate 
 test('enabled switch can be disabled without usable cards and uncertain readings never round to full', () => {
   const html = exclusivePortal([], now, { ...user, exclusiveAutoSwitch: true, hasExclusiveHistory: true });
   assert.match(html, /data-exclusive-auto-switch[^>]*checked/);
-  assert.match(html, /续期/);
+  assert.match(html, /商店重新购买/);
   assert.match(html, /到期时.*回退/);
   const sample = { ...card, quota: [{ seconds: 604800, remaining: 99.999, resetAt: later }] };
   assert.match(exclusiveQuota(sample, now), /&gt;99.99%/);

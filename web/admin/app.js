@@ -1,5 +1,7 @@
-import { api, createLatestRequest, consumeSessionChangeNotice, createServerClock, createStatePoller, setUnauthorizedHandler, watchSessionChanges } from '../api.js';
+import { api, createLatestRequest, consumeSessionChangeNotice, createServerClock, createStatePoller, setUnauthorizedHandler, setVerifyHandler, watchSessionChanges } from '../api.js';
 import { createModalController } from '../modal.js';
+import { createVerifier, needsStep, showSteps, signIn } from '../session.js';
+import { createShopAdmin } from './shop.js';
 import { accountFreshness, probeFreshness, snapshotFreshness } from '../freshness.js';
 import { createCliEnrollHelper, formatDeviceLabel } from '../devices.js';
 import { buildActionConfirm, grantCounts, interpretDeliveryOutcome, validateGrantDraft } from '../grants.js';
@@ -260,7 +262,7 @@ const openLogin = createAccountLogin({
 });
 const exclusive = createExclusiveAdmin({
   workspace: $('#workspace'), snapshot: () => state.snap, openModal, closeModal, setModalLocked,
-  toast, refreshState, openLogin, clock,
+  toast, refreshState, openLogin,
   redraw() {
     if ($('#exclusive-slot')) renderExclusiveList(state.snap);
   },
@@ -273,6 +275,9 @@ const exclusive = createExclusiveAdmin({
     renderAll();
   },
 });
+const shopAdmin = createShopAdmin({ workspace: () => $('#workspace'), snapshot: () => state.snap, openModal, closeModal, dialogs, toast });
+// A session opened with the management key has no two-step codes.
+setVerifyHandler(createVerifier(() => !state.snap?.selfTenantId));
 const egress = createEgressAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, rerender: renderAll, refreshState });
 const budgets = createBudgetAdmin({
   workspace: $('#workspace'), openModal, closeModal, setModalLocked, preserveView, dialogs, toast, refreshState, openConfirmDialog, clock,
@@ -302,6 +307,7 @@ function resetWorkspace() {
   $('#deletion-alert-text').textContent = '';
   budgets.reset();
   egress.reset();
+  shopAdmin.reset();
   setModalLocked(false);
   dialogs.forceClose();
   abortUsage();
@@ -324,6 +330,8 @@ function resetWorkspace() {
 }
 
 function resetSensitiveFields() {
+  $('#login-code').value = '';
+  $('#login-code-field').hidden = true;
   for (const [field, button] of [['key', 'key'], ['pass', 'pass']]) {
     const input = $('#login-' + field);
     input.type = 'password';
@@ -400,6 +408,10 @@ async function boot() {
     enterApp();
   } catch (err) {
     if (err.status === 401) return;
+    if (needsStep(err)) {
+      finishSteps(err.code === 'totp_setup_required' ? 'totp' : 'password');
+      return;
+    }
     $('#boot-error-msg').textContent = err.message || '无法连接到控制面服务';
     $('#boot-error').hidden = false;
   }
@@ -422,7 +434,7 @@ $('#login-form').addEventListener('submit', async (e) => {
   if (submitBtn.disabled) return;
   const key = $('#login-key').value.trim();
   const username = $('#login-user').value.trim();
-  const password = $('#login-pass').value;
+  const password = $('#login-pass').value, code = $('#login-code').value.trim();
   errEl.hidden = true;
   if (loginMode === 'key' ? !key : (!username || !password)) {
     errEl.textContent = loginMode === 'key' ? '请输入管理密钥' : '请输入账号和密码';
@@ -432,12 +444,16 @@ $('#login-form').addEventListener('submit', async (e) => {
   const attempt = login.next(loginMode);
   loginBusy(true);
   try {
-    const res = loginMode === 'key' ? await api.login(key, attempt) : await api.loginCredentials(username, password, attempt);
+    const res = loginMode === 'key' ? await api.login(key, attempt) : await signIn({ username, password, ...(code && { code }) }, attempt);
     if (!login.isCurrent(attempt)) return;
     resetSensitiveFields();
     if (res?.role !== 'platform') {
       // A regular user signed in here: their session belongs to the portal.
       leaveForPortal();
+      return;
+    }
+    if (res.restricted) {
+      finishSteps(res.restricted);
       return;
     }
     const sent = performance.now();
@@ -452,6 +468,11 @@ $('#login-form').addEventListener('submit', async (e) => {
     enterApp();
   } catch (err) {
     if (!login.isCurrent(attempt)) return;
+    $('#login-code').value = '';
+    if (err.code === 'totp_required') {
+      $('#login-code-field').hidden = false;
+      setTimeout(() => $('#login-code').focus());
+    }
     errEl.textContent = err.message || '登录失败';
     errEl.hidden = false;
   } finally {
@@ -481,6 +502,35 @@ function enterApp() {
   syncStatus({ lastSyncedAt: Date.now() });
   renderAll();
   poller.start();
+  shopAdmin.watch(n => {
+    $('#nav-shop-count').textContent = n;
+    $('#nav-shop-count').hidden = !n;
+  });
+}
+
+/** Finishes what a restricted session has to do, then loads the console. */
+function finishSteps(restricted) {
+  showView('login');
+  $('#login-form').hidden = true;
+  $('#auth-step').hidden = false;
+  const end = () => {
+    $('#auth-step').hidden = true;
+    $('#auth-step').replaceChildren();
+    $('#login-form').hidden = false;
+  };
+  showSteps($('#auth-step'), restricted, {
+    async leave() {
+      try { await api.logout(); } catch { /* the session expires by itself */ }
+      end();
+      returnToLogin();
+    },
+    done() { end(); boot(); },
+  }).catch((err) => {
+    if (err.status === 401) return;
+    end();
+    $('#login-error').textContent = err.message;
+    $('#login-error').hidden = false;
+  });
 }
 
 $('#btn-refresh').addEventListener('click', async () => {
@@ -489,6 +539,7 @@ $('#btn-refresh').addEventListener('click', async () => {
   if (state.tab === 'usage') loadUsage({ quota: true });
   if (state.tab === 'audit') loadExitViews();
   egress.refresh();
+  if (state.tab === 'shop') shopAdmin.reload();
   await refreshState(false);
   setBusy(btn, false);
 });
@@ -502,6 +553,11 @@ const AUDIT_ACTIONS = {
   'exclusive.password_view': '查看独享账号密码', '创建租户': '创建用户', '更新租户': '更新用户',
   'egress.view_list': '查看设备列表的出口 IP', 'egress.view_current': '查看用户的当前出口 IP',
   'egress.view_history': '查看出口 IP 历史',
+  'shop.order': '下单', 'shop.cancel': '取消订单', 'shop.complete': '完成人工服务', 'shop.reissue': '补发独享账号', 'shop.refund': '订单退款',
+  'shop.product_add': '新建商品', 'shop.product_update': '修改商品', 'shop.settings': '修改商店设置',
+  'wallet.adjust': '调整余额', 'wallet.topup_refund': '充值退款', 'wallet.topup_refund_result': '确认退款结果',
+  'invite.create': '新建邀请码', 'invite.update': '修改邀请码',
+  'price_group.add': '新建价格组', 'price_group.update': '修改价格组', 'price_group.delete': '删除价格组', 'price_group.members': '调整价格组成员', 'price_group.keep_old': '现有用户保留原价',
 };
 const auditAction = (action) => AUDIT_ACTIONS[action] || action;
 function auditActor(actor) {
@@ -709,7 +765,7 @@ function drawPage() {
   for (const btn of document.querySelectorAll('[data-platform-only="true"]')) {
     btn.hidden = !isPlatform;
   }
-  if (!isPlatform && ['exclusive', 'accounts', 'tenants', 'pools', 'swaps', 'errors', 'usage', 'budgets', 'egress'].includes(state.tab)) {
+  if (!isPlatform && ['exclusive', 'accounts', 'tenants', 'pools', 'swaps', 'errors', 'usage', 'budgets', 'egress', 'shop'].includes(state.tab)) {
     state.tab = 'overview';
   }
   if (!isPlatform && state.auditSubTab === 'token') {
@@ -748,6 +804,7 @@ function drawPage() {
     pools: ['账号池', '新建账号池'],
     devices: ['设备', ''],
     egress: ['出口 IP', ''],
+    shop: ['商店', ''],
     grants: ['授权', '发放授权'],
     swaps: ['换号审批', ''],
     usage: ['用量统计', ''],
@@ -768,6 +825,7 @@ function drawPage() {
     if (Number.isFinite(delay)) grantTimer = setTimeout(renderAll, Math.min(Math.ceil(delay), 2147483647));
   }
   if (state.tab !== 'budgets') budgets.reset();
+  if (state.tab !== 'shop') shopAdmin.close();
   if (state.tab !== 'devices' && state.tab !== 'egress') egress.close();
   if (state.tab !== 'audit' || !isPlatform) clearExitViews();
   switch (state.tab) {
@@ -790,6 +848,9 @@ function drawPage() {
       break;
     case 'egress':
       egress.user(snap);
+      break;
+    case 'shop':
+      shopAdmin.show();
       break;
     case 'grants':
       ws.innerHTML = renderGrants(snap);
@@ -1864,6 +1925,8 @@ function renderTenants(snap) {
                   <td>
                     <div class="row-actions">
                       <button type="button" class="btn btn--sm" data-tenant-edit="${esc(t.id)}">编辑</button>
+                      ${t.username ? `<button type="button" class="btn btn--sm" data-tenant-reset="${esc(t.id)}">重置密码</button>` : ''}
+                      ${t.isAdmin && t.id !== snap.selfTenantId ? `<button type="button" class="btn btn--sm" data-tenant-totp="${esc(t.id)}">重置两步验证</button>` : ''}
                       ${personal ? '' : `<button type="button" class="btn btn--sm" data-budget-tenant="${esc(t.id)}">个人额度</button>`}
                     </div>
                   </td>
@@ -2423,6 +2486,27 @@ const SWAP_TRIGGERS = [
   ['downgraded', '会员降级'],
   ['rate_limited', '限流耗尽'],
 ];
+
+// The temporary password is shown once and never stored by this page.
+function openPasswordReset(t) {
+  openConfirmDialog({
+    title: `重置密码 · ${t.name}`, confirmLabel: '生成临时密码',
+    message: '请先核对对方最近的订单号、充值时间和金额，确认是本人。临时密码 24 小时内有效，登录后必须修改。',
+    fields: `<label class="checkbox-row"><input type="checkbox" id="reset-devices" checked><span>同时退出全部电脑</span></label>`,
+    onConfirm: async () => {
+      const res = await api.resetPassword(t.id, $('#reset-devices').checked);
+      // This dialog closes first.
+      setTimeout(() => {
+        openModal(`临时密码 · ${t.name}`, `<div class="form-stack"><div class="highlight-code"><div><div class="field__hint">只显示这一次，${esc(res.validHours)} 小时内有效</div>
+          <div class="highlight-code__val" id="temp-password">${esc(res.password)}</div></div><button type="button" class="btn btn--sm" data-copy="temp-password">复制</button></div>
+          ${res.devicesLeft ? '<p class="form-error">部分电脑未能退出，请到设备列表核对。</p>' : ''}</div>`,
+        '<button type="button" class="btn btn--primary" data-modal-cancel>已转告用户</button>');
+        const copy = $('[data-copy="temp-password"]');
+        if (copy) copy.onclick = async () => toast(await copyText(res.password) ? '已复制' : '请手动复制');
+      });
+    },
+  });
+}
 
 function openTenantModal(existing = null) {
   const pools = state.snap.pools || [];
@@ -3370,6 +3454,17 @@ $('#workspace').addEventListener('click', async (e) => {
   if (tenEditBtn) {
     const t = snap.tenants.find((x) => x.id === tenEditBtn.dataset.tenantEdit);
     if (t) openTenantModal(t);
+    return;
+  }
+  const resetBtn = e.target.closest('[data-tenant-reset], [data-tenant-totp]');
+  if (resetBtn) {
+    const t = snap.tenants.find((x) => x.id === (resetBtn.dataset.tenantReset || resetBtn.dataset.tenantTotp));
+    if (t && resetBtn.dataset.tenantReset) openPasswordReset(t);
+    else if (t) openConfirmDialog({
+      title: `重置两步验证 · ${t.name}`, confirmLabel: '重置',
+      message: '该管理员会退出所有网页，下次登录时重新绑定验证器。请先通过其他方式确认是本人。',
+      onConfirm: async () => { await api.resetTOTP(t.id); return `${t.name} 的两步验证已重置`; },
+    });
     return;
   }
   const poolEditBtn = e.target.closest('[data-pool-edit]');
