@@ -300,13 +300,16 @@ CREATE TABLE IF NOT EXISTS exclusive_accounts (
     at_expires_at INTEGER NOT NULL DEFAULT 0,
     authorized_at INTEGER NOT NULL DEFAULT 0,
     needs_relogin INTEGER NOT NULL DEFAULT 0,
-    -- 0 after an interactive login until a complete quota sample confirms it.
+    -- Retired: a saved login is enough to deliver a card.
     login_verified INTEGER NOT NULL DEFAULT 0,
     quota_json TEXT NOT NULL DEFAULT '',
     quota_updated_at INTEGER NOT NULL DEFAULT 0,
     quota_error TEXT NOT NULL DEFAULT '',
     sample_id TEXT NOT NULL DEFAULT '',
-    checked_at INTEGER NOT NULL DEFAULT 0
+    checked_at INTEGER NOT NULL DEFAULT 0,
+    -- Service starts at delivery. Until then ends_at is a far-future placeholder.
+    service_days INTEGER NOT NULL DEFAULT 28 CHECK(service_days>0),
+    service_started_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_exclusive_owner ON exclusive_accounts(tenant_id, ends_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_exclusive_identity ON exclusive_accounts(chatgpt_account_id, chatgpt_user_id)

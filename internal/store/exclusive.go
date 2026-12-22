@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"database/sql"
 	"encoding/base32"
 	"encoding/json"
@@ -20,6 +21,14 @@ var errExclusiveIdentity = fmt.Errorf("%w: 该账号已存在于独享账号中"
 
 const ExclusiveSampleTTL = 60
 
+const (
+	// DefaultServiceDays is how long a card serves its owner after delivery.
+	DefaultServiceDays = 28
+	// stockEndsAt marks a card whose service has not started. Maintenance
+	// treats it as live, and delivery replaces it with the real end.
+	stockEndsAt = 253402300799
+)
+
 // ExclusiveInput is accepted only by the administrator's add endpoint.
 type ExclusiveInput struct {
 	Line       string `json:"line"`
@@ -33,6 +42,9 @@ func (ExclusiveInput) String() string   { return "[REDACTED ExclusiveInput]" }
 func (ExclusiveInput) GoString() string { return "[REDACTED ExclusiveInput]" }
 
 func (in *ExclusiveInput) validate(now int64) error {
+	if in.ValidDays == 0 {
+		in.ValidDays = DefaultServiceDays
+	}
 	if in.ValidDays < 1 || in.ValidDays > (253402300799-now)/86400 {
 		return fmt.Errorf("%w: 有效天数必须为正整数，到期年份不能超过 9999", ErrInvalid)
 	}
@@ -99,7 +111,7 @@ func (s *Store) CreateExclusiveDraft(in ExclusiveInput, actor string, guard *Log
 	if err != nil {
 		return "", err
 	}
-	_, err = tx.Exec(`INSERT INTO exclusive_accounts(id,email,enc_profile,created_at,ends_at) VALUES(?,?,?,?,?)`, id, in.Email, sealed, now, now+in.ValidDays*86400)
+	_, err = tx.Exec(`INSERT INTO exclusive_accounts(id,email,enc_profile,created_at,ends_at,service_days) VALUES(?,?,?,?,?,?)`, id, in.Email, sealed, now, int64(stockEndsAt), in.ValidDays)
 	if err != nil {
 		return "", exclusiveWriteErr(err)
 	}
@@ -119,12 +131,14 @@ func exclusiveWriteErr(err error) error {
 // ExclusiveCard contains display-only metadata. No login material or provider
 // identity claims are serialized into the shared dashboard snapshot.
 type ExclusiveCard struct {
-	ID             string            `json:"id"`
-	Email          string            `json:"email"`
-	PlanType       string            `json:"planType"`
-	TenantID       string            `json:"tenantId,omitempty"`
-	CreatedAt      string            `json:"createdAt,omitempty"`
+	ID        string `json:"id"`
+	Email     string `json:"email"`
+	PlanType  string `json:"planType"`
+	TenantID  string `json:"tenantId,omitempty"`
+	CreatedAt string `json:"createdAt,omitempty"`
+	// EndsAt is empty until the card is delivered and its service starts.
 	EndsAt         string            `json:"endsAt"`
+	ServiceDays    int64             `json:"serviceDays"`
 	Status         string            `json:"status"`
 	Quota          []ExclusiveWindow `json:"quota,omitempty"`
 	QuotaUpdatedAt string            `json:"quotaUpdatedAt,omitempty"`
@@ -195,14 +209,14 @@ func exclusiveWindows(plan string, q QuotaSnapshot, now int64) ([]ExclusiveWindo
 }
 
 const exclusiveColumns = `id,email,plan_type,COALESCE(tenant_id,''),created_at,ends_at,chatgpt_account_id,chatgpt_user_id,
-generation,at_expires_at,authorized_at,needs_relogin,login_verified,quota_json,quota_updated_at,quota_error,sample_id`
+generation,at_expires_at,authorized_at,needs_relogin,login_verified,quota_json,quota_updated_at,quota_error,sample_id,service_days`
 
 func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCard, error) {
 	var a ExclusiveCard
 	var created, ends, sampled int64
 	var raw string
-	var relogin, verified bool
-	err := row.Scan(&a.ID, &a.Email, &a.PlanType, &a.TenantID, &created, &ends, &a.AccountID, &a.UserID, &a.Generation, &a.ATExpiresAt, &a.AuthorizedAt, &relogin, &verified, &raw, &sampled, &a.QuotaError, &a.SampleID)
+	var relogin bool
+	err := row.Scan(&a.ID, &a.Email, &a.PlanType, &a.TenantID, &created, &ends, &a.AccountID, &a.UserID, &a.Generation, &a.ATExpiresAt, &a.AuthorizedAt, &relogin, new(any), &raw, &sampled, &a.QuotaError, &a.SampleID, &a.ServiceDays)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, ErrNotFound
 	}
@@ -210,7 +224,7 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 		return a, err
 	}
 	a.sampledAt, a.endsUnix, a.hasSample = sampled, ends, a.SampleID != ""
-	a.CreatedAt, a.EndsAt, a.QuotaUpdatedAt = FormatTime(created), FormatTime(ends), FormatTime(sampled)
+	a.CreatedAt, a.EndsAt, a.QuotaUpdatedAt = FormatTime(created), serviceEnd(ends), FormatTime(sampled)
 	if raw != "" {
 		if err = json.Unmarshal([]byte(raw), &a.Quota); err != nil {
 			return a, err
@@ -236,16 +250,11 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 		a.Status = "pending"
 	case relogin:
 		a.Status = "needs_relogin"
-	case !verified:
-		// A new login is not delivered until a complete quota sample confirms
-		// its workspace and plan, including on a card that is already assigned.
-		a.Status = "quota_pending"
 	case a.TenantID != "":
 		a.Status = "assigned"
-	case a.QuotaError != "" || len(a.Quota) == 0:
-		a.Status = "quota_pending"
-	case sampled > now || sampled <= now-ExclusiveSampleTTL || a.ATExpiresAt <= now || a.SampleID == "":
-		a.Status = "recheck"
+	case a.ATExpiresAt <= now:
+		// The scheduler renews it. The card cannot be delivered meanwhile.
+		a.Status = "renewing"
 	default:
 		a.Status = "ready"
 		a.CanAssign = true
@@ -255,6 +264,14 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 	}
 	a.CanDiscard = a.Generation == 0 && a.TenantID == ""
 	return a, nil
+}
+
+// serviceEnd hides the placeholder of a card that is still in stock.
+func serviceEnd(ends int64) string {
+	if ends == stockEndsAt {
+		return ""
+	}
+	return FormatTime(ends)
 }
 
 func (s *Store) Exclusive(id string) (ExclusiveCard, error) {
@@ -341,8 +358,10 @@ func (s *Store) SaveExclusiveLogin(id string, generation int64, in AccountUpsert
 		if a.Status != "pending" && a.Status != "needs_relogin" {
 			return fmt.Errorf("%w: 账号已授权或已到期，请刷新列表", ErrConflict)
 		}
-		if a.AccountID == "" && ExclusivePlan(in.PlanType) == "" {
-			return fmt.Errorf("%w: 首次授权须确认 Plus 或 Pro 套餐，请核对工作区后重试", ErrInvalid)
+		// The login itself confirms the plan. Nothing checks it again before
+		// the card is delivered.
+		if ExclusivePlan(in.PlanType) == "" && (a.PlanType == "" || strings.TrimSpace(in.PlanType) != "") {
+			return fmt.Errorf("%w: 授权须确认 Plus 或 Pro 套餐，请核对工作区后重试", ErrInvalid)
 		}
 	}
 	if a.Generation != generation || a.Status == "expired" {
@@ -372,20 +391,19 @@ func (s *Store) SaveExclusiveLogin(id string, generation int64, in AccountUpsert
 	if err != nil {
 		return err
 	}
-	// A rotation invalidates the assignment proof, not the last known reading.
 	// A new login or a different plan must not inherit the previous windows.
-	// A login stays undeliverable until the quota check confirms it. A refresh
-	// keeps the verified workspace, which saveExclusiveAuth already compared.
-	plan := ExclusivePlan(in.PlanType)
+	// A token without a plan keeps the known one. The background usage check
+	// still withdraws a card whose subscription ended.
+	plan := cmp.Or(ExclusivePlan(in.PlanType), a.PlanType)
 	keepReading := in.SourceKind == "refresh" && plan != "" && plan == a.PlanType && a.QuotaUpdatedAt != ""
 	_, err = tx.Exec(`UPDATE exclusive_accounts SET chatgpt_account_id=?,chatgpt_user_id=?,plan_type=?,enc_tokens=?,
 		rt_fingerprint=?,generation=generation+1,at_expires_at=?,authorized_at=?,needs_relogin=0,
-		login_verified=CASE WHEN ? THEN login_verified ELSE 0 END,
+		login_verified=1,
 		quota_json=CASE WHEN ? THEN quota_json ELSE '' END,
 		quota_updated_at=CASE WHEN ? THEN quota_updated_at ELSE 0 END,
 		quota_error=CASE WHEN ? THEN '授权已更新，等待重新核验额度' ELSE '' END,
 		sample_id='',checked_at=0 WHERE id=?`,
-		in.ChatGPTAccountID, in.ChatGPTUserID, plan, sealed, fp, in.ATExpiresAt, now, in.SourceKind == "refresh", keepReading, keepReading, keepReading, id)
+		in.ChatGPTAccountID, in.ChatGPTUserID, plan, sealed, fp, in.ATExpiresAt, now, keepReading, keepReading, keepReading, id)
 	if err != nil {
 		return exclusiveWriteErr(err)
 	}
@@ -398,8 +416,8 @@ func (s *Store) SaveExclusiveLogin(id string, generation int64, in AccountUpsert
 	return s.commitExclusive(tx, a.TenantID, id, true)
 }
 
-// Store only a normalized set of relevant windows. An incomplete reading can
-// never authorize a new assignment even when an older successful sample exists.
+// Store only a normalized set of relevant windows. Readings are for display and
+// automatic switching. They never decide whether a card can be delivered.
 // The boolean reports whether the new sample was complete and committed.
 func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot, problem string, relogin bool) (bool, error) {
 	now := s.Now().Unix()
@@ -434,10 +452,9 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 	defer tx.Rollback()
 	err = requireOne(tx.Exec(`UPDATE exclusive_accounts SET plan_type=?,needs_relogin=?,quota_error=?,sample_id=?,checked_at=?,
         quota_json=CASE WHEN ?<>'' THEN ? ELSE quota_json END,
-        quota_updated_at=CASE WHEN ?<>'' THEN ? ELSE quota_updated_at END,
-        login_verified=CASE WHEN ?<>'' THEN 1 ELSE login_verified END
+        quota_updated_at=CASE WHEN ?<>'' THEN ? ELSE quota_updated_at END
         WHERE id=? AND generation=? AND ends_at>? AND needs_relogin=0 AND enc_tokens IS NOT NULL`,
-		plan, relogin, problem, sample, now, sample, raw, sample, now, sample, a.ID, a.Generation, now))
+		plan, relogin, problem, sample, now, sample, raw, sample, now, a.ID, a.Generation, now))
 	if err != nil {
 		return false, quotaWriteError(tx, a.ID, err)
 	}
@@ -454,7 +471,9 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 	return sample != "" && err == nil, err
 }
 
-func (s *Store) AssignExclusive(id, tenantID, sampleID, actor string) error {
+// AssignExclusive gives a card in stock to a user and starts its service. The
+// third argument is the quota sample that older consoles still send.
+func (s *Store) AssignExclusive(id, tenantID, _, actor string) error {
 	s.exclusiveMu.Lock()
 	defer s.exclusiveMu.Unlock()
 	tx, err := s.db.Begin()
@@ -487,20 +506,26 @@ func (s *Store) AssignExclusive(id, tenantID, sampleID, actor string) error {
 		}
 		return fmt.Errorf("%w: 账号已有归属", ErrConflict)
 	}
-	if !a.CanAssign || a.SampleID != sampleID {
-		return fmt.Errorf("%w: 额度核验已变更或过期，请重新核验后再分配", ErrConflict)
+	if !a.CanAssign {
+		return fmt.Errorf("%w: 账号未完成授权、需要重新授权或正在续签，暂时不能分配", ErrConflict)
 	}
-	if err = requireOne(tx.Exec(`UPDATE exclusive_accounts SET tenant_id=? WHERE id=? AND tenant_id IS NULL AND sample_id=? AND ends_at>?`, tenantID, id, sampleID, now)); err != nil {
-		return err
-	}
-	// New provisioning after all earlier cards expired starts a new selection.
-	if _, err = tx.Exec(`UPDATE devices SET exclusive_current_id='' WHERE tenant_id=? AND exclusive_current_id<>'' AND NOT EXISTS(SELECT 1 FROM exclusive_accounts WHERE tenant_id=? AND id<>? AND ends_at>?)`, tenantID, tenantID, id, now); err != nil {
-		return err
-	}
-	if err = s.recordAuditTx(tx, tenantID, actor, "exclusive.assign", "exclusive", id, "独享账号已分配", now); err != nil {
+	if err = s.deliverCardTx(tx, id, tenantID, now, now+a.ServiceDays*86400, actor); err != nil {
 		return err
 	}
 	return s.commitExclusive(tx, tenantID, "", true)
+}
+
+// deliverCardTx hands a card in stock to its owner until ends. The caller holds
+// exclusiveMu, has checked the owner and commits through commitExclusive.
+func (s *Store) deliverCardTx(tx *sql.Tx, id, tenantID string, now, ends int64, actor string) error {
+	if err := requireOne(tx.Exec(`UPDATE exclusive_accounts SET tenant_id=?,ends_at=?,service_started_at=? WHERE id=? AND tenant_id IS NULL AND ends_at>?`, tenantID, ends, now, id, now)); err != nil {
+		return err
+	}
+	// New provisioning after all earlier cards expired starts a new selection.
+	if _, err := tx.Exec(`UPDATE devices SET exclusive_current_id='' WHERE tenant_id=? AND exclusive_current_id<>'' AND NOT EXISTS(SELECT 1 FROM exclusive_accounts WHERE tenant_id=? AND id<>? AND ends_at>?)`, tenantID, tenantID, id, now); err != nil {
+		return err
+	}
+	return s.recordAuditTx(tx, tenantID, actor, "exclusive.assign", "exclusive", id, "独享账号已分配，服务到期 "+FormatTime(ends), now)
 }
 
 func (s *Store) DiscardExclusiveDraft(id, actor string) error {

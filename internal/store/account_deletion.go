@@ -112,7 +112,7 @@ func loadDeletionTarget(tx *sql.Tx, id string, now int64) (DeletionImpact, delet
  COALESCE((SELECT id FROM audit_logs WHERE target_id=x.id AND action='exclusive.login' ORDER BY at DESC,rowid DESC LIMIT 1),'')
  FROM exclusive_accounts x WHERE id=?`, now, id).Scan(&p.Email, &p.PlanType, &p.OwnerID, &ends, &exp, &p.Mode, &viewed,
 			&src.identity, &src.user, &src.generation, &src.sealed, &src.hasRefresh, &src.authorization)
-		p.Label, p.ServiceEndsAt, p.PasswordViewedAt = p.Email, FormatTime(ends), FormatTime(viewed)
+		p.Label, p.ServiceEndsAt, p.PasswordViewedAt = p.Email, serviceEnd(ends), FormatTime(viewed)
 	} else {
 		err = tx.QueryRow(`SELECT label,email,plan_type,dispatch_mode,mode,at_expires_at,
  chatgpt_account_id,chatgpt_user_id,generation,proxy_url,enc_tokens,has_refresh_token,

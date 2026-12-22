@@ -27,17 +27,15 @@ func (f *poolFixture) currentID(tenant string) string {
 	return id
 }
 
-// A new login is stored at once but delivered only after the quota check
-// confirms its workspace, even on a card that is already assigned.
-func TestExclusiveReloginWaitsForVerification(t *testing.T) {
+// Saving a new login for an assigned card delivers it at once. A login whose
+// plan is known to be neither Plus nor Pro is refused.
+func TestExclusiveReloginDeliversAtOnce(t *testing.T) {
 	f := newPoolFixture(t)
 	s := f.st
 	u := exclusiveUser(t, s, "owner")
 	d := f.device(u)
 	id := f.assign(u, "card", "plus")
-	if f.activeGrant(d) == nil {
-		t.Fatal("not delivered")
-	}
+	ends := loadExclusiveTest(t, s, id).EndsAt
 	_, err := s.SaveExclusiveQuota(loadExclusiveTest(t, s, id), "plus", QuotaSnapshot{}, "授权已失效", true)
 	exclusiveOK(t, err)
 	if f.activeGrant(d) != nil {
@@ -45,53 +43,59 @@ func TestExclusiveReloginWaitsForVerification(t *testing.T) {
 	}
 	a := loadExclusiveTest(t, s, id)
 	in := AccountUpsertInput{
-		Email: "card@example.test", ChatGPTAccountID: "ws-" + id, ChatGPTUserID: "user-" + id, PlanType: "plus",
+		Email: "card@example.test", ChatGPTAccountID: "ws-" + id, ChatGPTUserID: "user-" + id, PlanType: "free",
 		Bundle:      vault.TokenBundle{ChatGPTAccountID: "ws-" + id, AccessToken: "demo-access-2", RefreshToken: "demo-refresh-2"},
 		ATExpiresAt: f.unix(time.Hour), SourceKind: "login", Actor: "platform",
 	}
-	var events []ExclusiveDelivery
-	s.OnExclusiveDelivery = func(ev ExclusiveDelivery) { events = append(events, ev) }
+	exclusiveOK(t, s.CreateSession("admin", "platform", "", time.Hour))
+	guard := NewLoginGuard("admin", Account{})
+	in.Login = &guard
+	if err := s.SaveExclusiveLogin(id, a.Generation, in); !errors.Is(err, ErrInvalid) {
+		t.Fatal("accepted a login without a subscription", err)
+	}
+	in.PlanType = "" // the token does not say
 	exclusiveOK(t, s.SaveExclusiveLogin(id, a.Generation, in))
 	a = loadExclusiveTest(t, s, id)
-	if a.Status != "quota_pending" || f.activeGrant(d) != nil {
-		t.Fatal("unverified login delivered", a.Status)
+	g := f.activeGrant(d)
+	if a.Status != "assigned" || a.PlanType != "plus" || a.EndsAt != ends || g == nil || g.AccountID != id {
+		t.Fatal("login not delivered", a.Status, a.PlanType)
 	}
-	if _, _, err := s.DeliveryTokens(id, u); err == nil {
-		t.Fatal("unverified tokens readable for delivery")
-	}
-	for _, ev := range events {
-		if ev.Current.ID != "" || ev.Refresh {
-			t.Fatal("unverified login pushed", ev)
-		}
-	}
-	// A refresh before the check does not count as verification.
-	in.SourceKind, in.Bundle.RefreshToken = "refresh", "demo-refresh-3"
-	exclusiveOK(t, s.SaveExclusiveLogin(id, a.Generation, in))
-	if a = loadExclusiveTest(t, s, id); a.Status != "quota_pending" {
-		t.Fatal(a.Status)
-	}
-	// A failed check keeps the card out of delivery.
+	exclusiveOK(t, s.PreparePush(d, g.ID, g.DeviceSeq, a.Generation))
+	// A failed reading is only shown.
 	_, err = s.SaveExclusiveQuota(a, "plus", QuotaSnapshot{}, "额度暂时读取失败", false)
 	exclusiveOK(t, err)
 	exclusiveOK(t, s.EvaluateExclusive(u))
-	if a = loadExclusiveTest(t, s, id); a.Status != "quota_pending" || f.activeGrant(d) != nil {
-		t.Fatal("failed check delivered", a.Status)
+	if a = loadExclusiveTest(t, s, id); a.Status != "assigned" || f.activeGrant(d) == nil {
+		t.Fatal("failed reading withdrew the card", a.Status)
 	}
-	f.sample(id, 10, 10)
-	exclusiveOK(t, s.EvaluateExclusive(u))
-	g := f.activeGrant(d)
-	if a = loadExclusiveTest(t, s, id); a.Status != "assigned" || g == nil || g.AccountID != id {
-		t.Fatal("verified login not delivered", a.Status)
+}
+
+// Cards added before service terms existed keep their end when somebody owns
+// them. The others move into stock with a full term.
+func TestExclusiveServiceTermMigration(t *testing.T) {
+	f := newPoolFixture(t)
+	s := f.st
+	owned := f.assign(exclusiveUser(t, s, "owner"), "owned", "plus")
+	stock := f.readyCard("stock", "plus").ID
+	gone := f.readyCard("gone", "plus").ID
+	for id, ends := range map[string]int64{owned: f.unix(50 * time.Hour), stock: f.unix(70 * time.Hour), gone: f.unix(-time.Hour)} {
+		_, err := s.db.Exec(`UPDATE exclusive_accounts SET ends_at=?,created_at=? WHERE id=?`, ends, f.unix(-90*time.Hour), id)
+		exclusiveOK(t, err)
 	}
-	if _, _, err := s.DeliveryTokens(id, u); err != nil {
-		t.Fatal(err)
+	for _, c := range []string{"service_days", "service_started_at"} {
+		_, err := s.db.Exec(`ALTER TABLE exclusive_accounts DROP COLUMN ` + c)
+		exclusiveOK(t, err)
 	}
-	exclusiveOK(t, s.PreparePush(d, g.ID, g.DeviceSeq, a.Generation))
-	// Later refreshes of a verified login keep delivering.
-	in.Bundle.RefreshToken = "demo-refresh-4"
-	exclusiveOK(t, s.SaveExclusiveLogin(id, a.Generation, in))
-	if a = loadExclusiveTest(t, s, id); a.Status != "assigned" {
-		t.Fatal(a.Status)
+	exclusiveOK(t, s.initialize())
+	exclusiveOK(t, s.initialize())
+	if a := loadExclusiveTest(t, s, owned); a.EndsAt != FormatTime(f.unix(50*time.Hour)) || a.Status != "assigned" {
+		t.Fatal("owned", a.EndsAt, a.Status)
+	}
+	if a := loadExclusiveTest(t, s, stock); a.EndsAt != "" || a.ServiceDays != DefaultServiceDays || a.Status != "ready" {
+		t.Fatal("stock", a.EndsAt, a.ServiceDays, a.Status)
+	}
+	if a := loadExclusiveTest(t, s, gone); a.Status != "expired" {
+		t.Fatal("gone", a.Status)
 	}
 }
 

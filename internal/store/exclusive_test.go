@@ -67,7 +67,7 @@ func TestExclusiveIntakeValidationAndIsolation(t *testing.T) {
 	if err := pasted.validate(s.Now().Unix()); err != nil || pasted.Password != demoExclusivePassword {
 		t.Fatal("spreadsheet row with a trailing line ending rejected", err)
 	}
-	for _, days := range []int64{0, -2, 1 << 62} {
+	for _, days := range []int64{-2, 1 << 62} {
 		invalid := in
 		invalid.ValidDays = days
 		if _, err := s.CreateExclusive(invalid, "platform"); !errors.Is(err, ErrInvalid) {
@@ -228,29 +228,27 @@ func TestExclusiveAllocationFreshnessScopeAndExpiry(t *testing.T) {
 		}
 		return loadExclusiveTest(t, s, a.ID)
 	}
-	if probe(QuotaSnapshot{Allowed: true}).CanAssign {
-		t.Fatal("empty response accepted")
+	if a.Status != "ready" || a.EndsAt != "" || a.ServiceDays != 7 {
+		t.Fatal("a saved login did not put the card in stock", a.Status, a.EndsAt)
+	}
+	if !probe(QuotaSnapshot{Allowed: true}).CanAssign {
+		t.Fatal("a missing reading blocked the card")
 	}
 	complete := QuotaSnapshot{HasPrimaryWindow: true, PrimaryWindowSeconds: 18000, PrimaryUsedPercent: 100, HasSecondaryWindow: true, SecondaryWindowSeconds: 604800}
 	first := probe(complete)
 	if !first.CanAssign || first.Quota[0].Remaining != 0 {
 		t.Fatal("exhausted should be assignable")
 	}
-	next := probe(complete)
-	if err := s.AssignExclusive(a.ID, u, first.SampleID, "platform"); !errors.Is(err, ErrConflict) {
-		t.Fatal("stale sample id")
+	// An access token that lapsed has to be renewed first.
+	now = now.Add(2 * time.Hour)
+	if err := s.AssignExclusive(a.ID, u, "", "platform"); !errors.Is(err, ErrConflict) || loadExclusiveTest(t, s, a.ID).Status != "renewing" {
+		t.Fatal("assigned a lapsed login")
 	}
-	now = now.Add(time.Minute)
-	if err := s.AssignExclusive(a.ID, u, next.SampleID, "platform"); !errors.Is(err, ErrConflict) {
-		t.Fatal("stale proof")
-	}
+	now = now.Add(-2 * time.Hour)
 	complete.PrimaryResetAt = FormatTime(now.Add(time.Second).Unix())
-	next = probe(complete)
+	next := probe(complete)
 	now = now.Add(time.Second)
-	if err := s.AssignExclusive(a.ID, u, next.SampleID, "platform"); !errors.Is(err, ErrConflict) {
-		t.Fatal("crossed reset")
-	}
-	if after := loadExclusiveTest(t, s, a.ID); after.CanAssign || len(after.Quota) != 1 || after.Quota[0].Seconds != 604800 {
+	if after := loadExclusiveTest(t, s, a.ID); !after.CanAssign || len(after.Quota) != 1 || after.Quota[0].Seconds != 604800 {
 		t.Fatal("only the reset window should be hidden")
 	}
 	complete.PrimaryResetAt = ""
@@ -333,14 +331,14 @@ func TestExclusiveAllocationFreshnessScopeAndExpiry(t *testing.T) {
 	if _, err := s.SaveExclusiveQuota(second, "plus", complete, "", false); err != nil {
 		t.Fatal(err)
 	}
+	now = now.Add(time.Minute)
 	if err := s.AssignExclusive(second.ID, u, loadExclusiveTest(t, s, second.ID).SampleID, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	count(u, 2)
-	ends, _ := time.Parse(time.RFC3339, a.EndsAt)
-	created, _ := time.Parse(time.RFC3339, a.CreatedAt)
-	if ends.Sub(created) != 7*24*time.Hour {
-		t.Fatal("deadline changed")
+	ends, _ := time.Parse(time.RFC3339, loadExclusiveTest(t, s, a.ID).EndsAt)
+	if ends.Sub(now.Add(-time.Minute).Truncate(time.Second)) != 7*24*time.Hour {
+		t.Fatal("service did not start at delivery", ends)
 	}
 	now = ends
 	count(u, 1)

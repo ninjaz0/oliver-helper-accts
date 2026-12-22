@@ -243,6 +243,7 @@ func (s *Store) initialize() error {
 	addedDispatchMode := false
 	addedUserKind := false
 	addedDeviceCard := false
+	addedServiceDays := false
 	// Existing tables need their columns before schema.sql installs indexes.
 	// Keep DDL, the vault check and backfill atomic even on a wrong key.
 	for _, column := range append([]struct{ table, name, ddl string }{
@@ -273,6 +274,8 @@ func (s *Store) initialize() error {
 		{"grants", "follow_pool_expiry", `ALTER TABLE grants ADD COLUMN follow_pool_expiry INTEGER NOT NULL DEFAULT 0`},
 		{"tenant_pools", "expires_at", `ALTER TABLE tenant_pools ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`},
 		{"exclusive_accounts", "login_verified", `ALTER TABLE exclusive_accounts ADD COLUMN login_verified INTEGER NOT NULL DEFAULT 0`},
+		{"exclusive_accounts", "service_days", `ALTER TABLE exclusive_accounts ADD COLUMN service_days INTEGER NOT NULL DEFAULT 28 CHECK(service_days>0)`},
+		{"exclusive_accounts", "service_started_at", `ALTER TABLE exclusive_accounts ADD COLUMN service_started_at INTEGER NOT NULL DEFAULT 0`},
 	}, accessHealthColumns...) {
 		var missing bool
 		if err := tx.QueryRow(`SELECT count(*)>0 AND count(*) FILTER (WHERE name=?)=0
@@ -289,6 +292,9 @@ func (s *Store) initialize() error {
 			if column.table == "tenants" && column.name == "user_kind" {
 				addedUserKind = true
 			}
+			if column.name == "service_days" {
+				addedServiceDays = true
+			}
 			if column.table == "devices" && column.name == "exclusive_current_id" {
 				addedDeviceCard = true
 			}
@@ -304,6 +310,13 @@ func (s *Store) initialize() error {
 	}
 	if _, err := tx.Exec(schemaSQL); err != nil {
 		return accountWriteError(err)
+	}
+	// Service used to start when a card was added. Cards nobody owns yet now
+	// wait in stock with a full term. Delivered cards keep their end.
+	if addedServiceDays {
+		if _, err := tx.Exec(`UPDATE exclusive_accounts SET ends_at=? WHERE tenant_id IS NULL AND ends_at>?`, int64(stockEndsAt), s.now().Unix()); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.Exec(`UPDATE devices SET device_seq=grant_seq WHERE device_seq<grant_seq`); err != nil {
 		return err
