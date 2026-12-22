@@ -26,6 +26,8 @@
 
 切换账号、归还和退出登录分别调用 `switch_account_if_match`、`return_if_match` 和 `logout_if_match`，把确认时的 `version` 作为 `expectedVersion`。更改目录调用 `set_codex_homes_if_match`，传 `homes` 和基于 `homesVersion` 的 `expectedVersion`。版本过期须刷新后重新确认。
 
+托管已停止时，选择云端账号会重新开启托管。宿主在 `switch_account_if_match` 中附 `hostingIntent`（`session` 或 `auto`），Core 在同一次操作锁内先核对 `expectedVersion`，再开启托管并切换。不要先单独调用 `set_hosting_intent`，它会使已确认的版本失效。停止托管、重试归还和修改专用目录同样提供 `stop_hosting_if_match`、`retry_pending_return_if_match` 和 `update_preferences_if_match`。
+
 `view.notices` 提供按优先级排列的提示；冲突、待归还、只读三类同时也在 `notices` 中给出（tone: danger/warn），前端不必自行排序。三类提示使用固定 `id`：`lifecycle_conflict`、`lifecycle_pending_return`、`lifecycle_readonly`，前端据此与生命周期卡片去重。
 
 RC2 由两个窗口共用 `desktop_transition` 提示。等待应用退出时显示「重试」或「重试清理」，普通切换可选「稍后」，重新打开窗口后恢复提示。重开失败时显示「打开 ChatGPT」。这些操作调用 `retry_desktop`，按后台当前阶段执行，不从前端接收应用路径或凭据。等待期间保留归还数据，隐藏重复的进度卡和暂清提示。文件归属冲突优先于应用退出提示。

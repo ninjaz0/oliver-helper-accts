@@ -170,7 +170,7 @@ CREATE INDEX IF NOT EXISTS idx_server_errors_last ON server_errors(last_seen DES
 | `dismiss_crash` | `{id}` 或 `{all:true}`，删除本地崩溃记录 |
 | `preview_report` | 参数同 `submit_report`，返回**将要上传的完整内容**（已脱敏），供 UI「查看将发送的内容」 |
 | `submit_report` | 提交类型、分类、标题、描述、联系方式、`includeLogs` 及可选 `crashIds`。传 `previewId` 可锁定刚预览的内容，失效后须重新预览。返回 `clientReportId, anonymous, status, message`，发送成功另含 `id` |
-| `get_report_outbox` | 返回当前目标与身份的 `anonymous, diagnosticsAvailable, queued, recent`。摘要包含 `clientReportId, status, at` 和可选的服务端编号 `id` |
+| `get_report_outbox` | 返回当前目标与身份的 `anonymous, diagnosticsAvailable, queued, recent, recoverable, used`。摘要包含 `clientReportId, status, at` 和可选的服务端编号 `id` |
 | `delete_queued_report` | 用 `{id: clientReportId}` 删除当前身份的待发项，成功返回 `true` |
 
 - 组装内容：`export_diagnostics` 结构 + `agent.log` 尾部（最近 ≤ 384 KB，按行截断）+ 选中的崩溃栈 + UI 传入的 `uiErrors`/`shellLogs`（桌面壳日志尾部，≤ 128 KB）。

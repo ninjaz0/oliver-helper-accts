@@ -206,7 +206,18 @@ func cloudChoice(method string, raw json.RawMessage) bool {
 	if json.Unmarshal(raw, &p) != nil || p.ID == "" {
 		return false
 	}
-	return method == "set_exclusive_current" || method == "switch_account" && p.Source == "cloud"
+	return method == "set_exclusive_current" || (method == "switch_account" || method == "switch_account_if_match") && p.Source == "cloud"
+}
+
+// withHostingIntent lets the Core check the confirmed version before it starts
+// hosting. A separate call first would itself make that version stale.
+func withHostingIntent(raw json.RawMessage, intent string) (json.RawMessage, error) {
+	params := map[string]any{}
+	if err := json.Unmarshal(raw, &params); err != nil {
+		return nil, err
+	}
+	params["hostingIntent"] = intent
+	return json.Marshal(params)
 }
 
 // choiceIntent is the hosting intent the macOS shell records before an

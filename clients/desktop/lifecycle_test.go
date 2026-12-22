@@ -27,6 +27,9 @@ func TestChoiceIntent(t *testing.T) {
 	}{
 		{"session start", "connect", connect, "session", "notRegistered", stopped, "session"},
 		{"session cloud pick", "switch_account", cloud, "session", "notRegistered", stopped, "session"},
+		{"session confirmed cloud pick", "switch_account_if_match", cloud, "session", "notRegistered", stopped, "session"},
+		{"background confirmed cloud pick", "switch_account_if_match", cloud, "background", "enabled", stopped, "auto"},
+		{"confirmed personal pick", "switch_account_if_match", json.RawMessage(`{"source":"personal","id":"p"}`), "session", "notRegistered", stopped, ""},
 		{"session exclusive card", "set_exclusive_current", json.RawMessage(`{"id":"exc_1"}`), "session", "notRegistered", stopped, "session"},
 		{"background exclusive card", "set_exclusive_current", json.RawMessage(`{"id":"exc_1"}`), "background", "enabled", stopped, "auto"},
 		{"exclusive secret", "exclusive_secret", json.RawMessage(`{"id":"exc_1","field":"code"}`), "session", "notRegistered", stopped, ""},

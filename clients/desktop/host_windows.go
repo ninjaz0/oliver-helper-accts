@@ -40,7 +40,12 @@ func (h embeddedHost) Call(ctx context.Context, m string, p json.RawMessage) (an
 		}
 	}
 	if cloudChoice(m, p) && h.Snapshot().Lifecycle.Intent == "stopped" {
-		if _, err := h.Core.Call(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"session"}`)); err != nil {
+		if m == "switch_account_if_match" {
+			var err error
+			if p, err = withHostingIntent(p, "session"); err != nil {
+				return nil, err
+			}
+		} else if _, err := h.Core.Call(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"session"}`)); err != nil {
 			return nil, err
 		}
 	}

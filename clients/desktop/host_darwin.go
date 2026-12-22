@@ -536,7 +536,12 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 		return nil, errUpgradeHelper
 	}
 	if intent := choiceIntent(m, raw, h.client.hello.HostMode, h.service.status(), h.Snapshot()); intent != "" {
-		if _, err := h.callClient(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"`+intent+`"}`)); err != nil {
+		if m == "switch_account_if_match" {
+			var err error
+			if raw, err = withHostingIntent(raw, intent); err != nil {
+				return nil, err
+			}
+		} else if _, err := h.callClient(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"`+intent+`"}`)); err != nil {
 			return nil, err
 		}
 	}

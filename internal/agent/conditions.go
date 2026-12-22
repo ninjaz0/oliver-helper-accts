@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -51,6 +52,22 @@ func (c *Core) checkExpected(method string, raw json.RawMessage) error {
 	}
 	return nil
 }
+
+// Choosing a cloud account may also turn hosting back on. Starting it changes
+// the version, so do both under one opMu hold after the version was checked.
+func (c *Core) startHostingForChoice(ctx context.Context, raw json.RawMessage) error {
+	var p struct{ Source, ID, HostingIntent string }
+	if json.Unmarshal(raw, &p) != nil || p.HostingIntent == "" {
+		return nil
+	}
+	if p.Source != "cloud" || p.ID == "" || p.HostingIntent != "session" && p.HostingIntent != "auto" {
+		return errors.New("无效托管选项")
+	}
+	intent, _ := json.Marshal(map[string]string{"intent": p.HostingIntent})
+	_, err := c.lifecycleCall(ctx, "set_hosting_intent", intent)
+	return err
+}
+
 func (c *Core) requireUnbound() error {
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()

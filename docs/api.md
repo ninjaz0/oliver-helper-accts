@@ -639,7 +639,7 @@
 
 Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`preview_report` 和 `submit_report`，只读模式也可用。后两者接受类型、分类、标题、描述、联系方式、`includeLogs` 和 `crashIds`。桌面壳通过 `record_ui_error` 收集错误，发送前补充版本和可选附件。预览返回脱敏后的完整请求，提交时可传 `previewId`（预览的 `clientReportId`）锁定内容，预览失效须重新查看。返回 `clientReportId, anonymous, status, message`，`status` 为 `sent` 或 `queued`，发送成功另含 `id`。重试结案发出 `report_sent` 或 `report_failed`，含 `clientReportId, status, id`。自动发送由 `update_preferences` 的 `autoSendCrashReports` 控制，默认关闭。
 
-只读模式也支持 `get_report_outbox`，返回当前目标和身份的 `{anonymous, diagnosticsAvailable, queued, recent}`。每项含 `clientReportId, status, at` 和可选 `id`。`delete_queued_report` 传 `{id: clientReportId}` 删除待发项。发件箱共 20 条，满时拒绝保存新项。详见[问题反馈说明](error-reporting.md)。
+只读模式也支持 `get_report_outbox`，返回当前目标和身份的 `{anonymous, diagnosticsAvailable, queued, recent, recoverable, used}`，`used` 是整个发件箱的占用数，`recoverable` 列出可用 `retry_crash_report` 重新发送的崩溃副本，副本保留 7 天。每项含 `clientReportId, status, at` 和可选 `id`。`delete_queued_report` 传 `{id: clientReportId}` 删除待发项。发件箱共 20 条，满时拒绝保存新项。详见[问题反馈说明](error-reporting.md)。
 
 当 Core 不可用时，桌面壳仅以匿名身份提交用户填写的内容、壳日志、界面错误和壳采集的崩溃记录（包括壳观察到的子进程非预期退出）。桌面壳拉起的会话子进程异常退出时优先采用同一进程的运行时崩溃栈，其他后台进程的崩溃栈等 Core 恢复后处理。设备被吊销或证书过期时，新报告使用未验证身份，不附后台日志和诊断。发件箱按服务端地址和原身份范围重试，匿名报告重试时仍为匿名。
 

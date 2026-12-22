@@ -16,10 +16,10 @@ import (
 
 type feedbackPrefill struct {
 	LoginSite *string  `json:"loginSite,omitempty"`
-	Kind     string   `json:"kind"`
-	Title    string   `json:"title"`
-	Category string   `json:"category"`
-	CrashIDs []string `json:"crashIds"`
+	Kind      string   `json:"kind"`
+	Title     string   `json:"title"`
+	Category  string   `json:"category"`
+	CrashIDs  []string `json:"crashIds"`
 }
 
 func (b *Bridge) recoverCall(result *any, err *error) {

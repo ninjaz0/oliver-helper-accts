@@ -533,6 +533,33 @@ func TestMacBackgroundStoppedChoiceEnablesHosting(t *testing.T) {
 	}
 }
 
+// The confirmed form of the same choice must pass the version check first.
+// Starting hosting beforehand would make the confirmed version stale.
+func TestMacStoppedConfirmedChoiceEnablesHosting(t *testing.T) {
+	dir := t.TempDir()
+	srv, _, _ := localServer(t, dir, "background")
+	h := testHost(dir, &fakeService{state: "enabled"})
+	if err := h.attach(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	defer h.detach()
+	choose := func(version string) error {
+		raw, _ := json.Marshal(map[string]string{"expectedVersion": version, "source": "cloud", "id": "g"})
+		_, err := h.Call(t.Context(), "switch_account_if_match", raw)
+		return err
+	}
+	if err := choose("stale"); err == nil || srv.Snapshot().Lifecycle.Intent != "stopped" {
+		t.Fatal("a stale confirmation started hosting", err)
+	}
+	// The fixture is signed out, so the choice itself cannot complete.
+	if err := choose(srv.Snapshot().Version); err == nil || strings.Contains(err.Error(), "操作冲突") {
+		t.Fatal(err)
+	}
+	if srv.Snapshot().Lifecycle.Intent != "auto" {
+		t.Fatalf("intent %q", srv.Snapshot().Lifecycle.Intent)
+	}
+}
+
 func TestMacIdlePresenceUsesOnlyReadOnlyHelper(t *testing.T) {
 	dir := t.TempDir()
 	h := testHost(dir, &fakeService{state: "unconfirmed"})

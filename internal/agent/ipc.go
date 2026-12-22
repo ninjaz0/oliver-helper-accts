@@ -1215,11 +1215,16 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		if err := c.checkExpected(method, raw); err != nil {
 			return nil, err
 		}
+		if method == "switch_account_if_match" {
+			if err := c.startHostingForChoice(ctx, raw); err != nil {
+				return nil, err
+			}
+		}
 		conditionalLogout = method == "logout_if_match"
 		method = map[string]string{
 			"stop_hosting_if_match": "stop_hosting", "retry_pending_return_if_match": "retry_pending_return",
 			"update_preferences_if_match": "update_preferences",
-			"logout_if_match": "logout", "return_if_match": "voluntary_return",
+			"logout_if_match":             "logout", "return_if_match": "voluntary_return",
 			"switch_account_if_match": "switch_account", "set_codex_homes_if_match": "update_codex_homes",
 		}[method]
 	}
