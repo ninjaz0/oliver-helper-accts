@@ -451,6 +451,25 @@ async function restartNote() {
   return session.view?.restoreRestartsDesktop ? '会重启 ChatGPT，运行中的任务会中断。' : '';
 }
 
+// Asks with the note the caller just read. ChatGPT may also be started while the
+// question is open, which nothing on the page shows, so look once more and ask
+// again when the answer was given without the warning.
+async function confirmRestart(note, options) {
+  const epoch = session.epoch;
+  for (;;) {
+    if (!await confirmDialog(options(note))) return false;
+    const binding = confirmationKey(session.snap);
+    const late = await restartNote();
+    if (epoch !== session.epoch) return false;
+    if (binding !== confirmationKey(session.snap)) {
+      notices.error('账号、授权或目录已变化，请重新确认');
+      return false;
+    }
+    if (!late || late === note) return true;
+    note = late;
+  }
+}
+
 async function changeHomes(snap, homes, action, path) {
   const expectedVersion = snap.homesVersion;
   const epoch = session.epoch;
@@ -462,8 +481,9 @@ async function changeHomes(snap, homes, action, path) {
     session.refresh();
     return;
   }
-  const ok = await confirmDialog({ title: action + '？', confirmLabel: action, danger: action === '移除目录',
-    body: path + '。更改后会继续托管当前账号。' + note + '移除时将清理托管凭据并尝试恢复原登录。请先确认磁盘已挂载并备份重要文件。' });
+  const hosting = session.snap.activeAccount?.source === 'cloud';
+  const ok = await confirmRestart(note, (note) => ({ title: action + '？', confirmLabel: action, danger: action === '移除目录',
+    body: path + '。' + (hosting ? '更改后会继续托管当前账号。' : '') + note + '移除时将清理托管凭据并尝试恢复原登录。请先确认磁盘已挂载并备份重要文件。' }));
   if (epoch !== session.epoch) return;
   if (!ok) {
     if (expectedVersion !== session.snap?.homesVersion) {
@@ -490,7 +510,7 @@ async function addHome(snap, paths) {
 }
 
 async function doRestore(run) {
-  const ok = await confirmDialog({ title: '恢复原登录？', body: '将退出当前托管并恢复接管前的本机登录。' + await restartNote(), confirmLabel: '恢复' });
+  const ok = await confirmRestart(await restartNote(), (note) => ({ title: '恢复原登录？', body: '将退出当前托管并恢复接管前的本机登录。' + note, confirmLabel: '恢复' }));
   if (ok) op(run ? 'exclusive-logout' : 'restore', run || (() => call('restore_personal')));
 }
 
@@ -761,7 +781,7 @@ async function exportDiagnostics() {
 async function doLogout() {
   const note = await restartNote();
   const expectedVersion = session.snap.version;
-  const ok = await confirmDialog({ title: '退出登录？', body: '将停止本机托管并尝试恢复原登录。' + note + '云端未确认时设备名额可能仍被占用。', confirmLabel: '退出登录', danger: true });
+  const ok = await confirmRestart(note, (note) => ({ title: '退出登录？', body: '将停止本机托管并尝试恢复原登录。' + note + '云端未确认时设备名额可能仍被占用。', confirmLabel: '退出登录', danger: true }));
   if (ok) op('logout', () => call('logout_if_match', { expectedVersion }));
 }
 

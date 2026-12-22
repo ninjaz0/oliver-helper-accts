@@ -260,7 +260,7 @@ test('directory confirmation captures homesVersion and reloads on conflict', asy
   body.querySelector('.modal').all().find(n => n.tagName === 'BUTTON' && n.textContent === '添加目录').emit('click');
   await pending;
   assert.deepEqual(calls.find(([m]) => m === 'set_codex_homes_if_match')[1], { expectedVersion: 'h1', homes: ['/home/demo'] });
-  assert.equal(calls.filter(([m]) => m === 'get_snapshot').length, 3);
+  assert.equal(calls.filter(([m]) => m === 'get_snapshot').length, 4); // before asking, after the answer, after the conflict
   assert.match(body.textContent, /操作冲突/);
   app.setTab('env');
   assert.match(app.homesCard.textContent, /重新核对/);

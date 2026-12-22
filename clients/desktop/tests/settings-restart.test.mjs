@@ -8,7 +8,9 @@ const source = readFileSync(new URL('../frontend/settings.js', import.meta.url),
 function page(restoreRestartsDesktop, answer) {
   const from = source.indexOf('async function restartNote()');
   const to = source.indexOf('// ---------- general page');
-  assert.ok(from > 0 && to > from);
+  const logout = source.indexOf('async function doLogout()');
+  const logoutEnd = source.indexOf('function renderGeneral(');
+  assert.ok(from > 0 && to > from && logout > to && logoutEnd > logout);
   const asked = [];
   const calls = [];
   const call = async (method, params) => {
@@ -18,14 +20,15 @@ function page(restoreRestartsDesktop, answer) {
   // The page still shows ChatGPT as closed, but it was started since.
   const session = {
     epoch: 1,
-    snap: { homesVersion: 'h1' },
+    snap: { version: 'v1', homesVersion: 'h1', activeAccount: { source: 'cloud' } },
     view: { restoreRestartsDesktop: false },
-    async refresh() { session.view = { restoreRestartsDesktop }; },
+    started: restoreRestartsDesktop,
+    async refresh() { session.view = { restoreRestartsDesktop: session.started }; },
   };
   const key = s => s?.homesVersion;
   const fns = new Function('session', 'confirmDialog', 'op', 'call', 'notices', 'S', 'render', 'identityKey', 'confirmationKey',
-    source.slice(from, to) + '; return { changeHomes, addHome, doRestore };')(
-    session, async (d) => { asked.push(d.body); return answer; }, (_, run) => run(), call, { error() {}, info() {} }, {}, () => {}, key, key);
+    source.slice(from, to) + source.slice(logout, logoutEnd) + '; return { changeHomes, addHome, doRestore, doLogout };')(
+    session, async (d) => { asked.push(d.body); return typeof answer === 'function' ? answer(session, asked.length) : answer; }, (_, run) => run(), call, { error() {}, info() {} }, {}, () => {}, key, key);
   return { ...fns, session, asked, calls,
     changes: () => calls.filter(([m]) => m === 'set_codex_homes_if_match').map(([, homes, version]) => [homes, version]) };
 }
@@ -68,4 +71,45 @@ test('restoring the original login says it as well', async () => {
   await harmless.doRestore();
   assert.doesNotMatch(harmless.asked[0], /中断/);
   assert.deepEqual(harmless.calls.map(([m]) => m), ['restore_personal']);
+});
+
+const whileOpen = {
+  remove: [(p) => p.changeHomes(p.session.snap, ['/a'], '移除目录', '/b'), 'set_codex_homes_if_match'],
+  restore: [(p) => p.doRestore(), 'restore_personal'],
+  logout: [(p) => p.doLogout(), 'logout_if_match'],
+};
+for (const [name, [run, method]] of Object.entries(whileOpen)) {
+  test(`ChatGPT started while the question is open is asked about again · ${name}`, async () => {
+    const start = (second) => (session, n) => { session.started = true; return n === 1 || second; };
+    const refused = page(false, start(false));
+    await run(refused);
+    assert.equal(refused.asked.length, 2);
+    assert.doesNotMatch(refused.asked[0], /中断/);
+    assert.match(refused.asked[1], /会重启 ChatGPT，运行中的任务会中断/);
+    assert.deepEqual(refused.calls, []);
+
+    const agreed = page(false, start(true));
+    await run(agreed);
+    assert.equal(agreed.asked.length, 2);
+    assert.deepEqual(agreed.calls.map(([m]) => m), [method]);
+
+    // The account or the directories changed as well: nothing is carried over.
+    const changed = page(false, (session) => {
+      session.refresh = async () => { session.snap = { ...session.snap, homesVersion: 'h2' }; };
+      return true;
+    });
+    await run(changed);
+    assert.equal(changed.asked.length, 1);
+    assert.deepEqual(changed.calls, []);
+  });
+}
+
+test('a directory change promises to go on hosting only while hosting', async () => {
+  const hosting = page(false, false);
+  await hosting.changeHomes(hosting.session.snap, ['/a'], '移除目录', '/b');
+  assert.match(hosting.asked[0], /继续托管当前账号/);
+  const stopped = page(false, false);
+  stopped.session.snap.activeAccount = { source: 'none' };
+  await stopped.changeHomes(stopped.session.snap, ['/a'], '移除目录', '/b');
+  assert.doesNotMatch(stopped.asked[0], /继续托管/);
 });
