@@ -576,27 +576,32 @@ func TestIsLocalLogin(t *testing.T) {
 	c, _ := newTestCore(t)
 	st := LocalState{LastRTHash: hashToken("leased")}
 	token := func(rt string) string { return `{"tokens":{"access_token":"at","refresh_token":"` + rt + `"}}` }
-	for auth, want := range map[string]bool{
-		personalLogin: true,
-		`{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}`: true,
-		`{"tokens":null}`:                    true,
-		`{}`:                                 true,
-		token(vault.PlaceholderRefreshToken): false,
-		token(" " + vault.PlaceholderRefreshToken + `\n`): false,
-		token("leased"):   false,
-		token(" leased "): false,
-		`{"tokens":`:      false,
-		``:                false,
+	c.personalStash.stateDir = c.stateDir
+	saveFixture(t, filepath.Join(c.stateDir, "pending-upload.json"), hub.AgentMessage{Type: "rt_upload", RefreshToken: "queued"})
+	for _, tc := range []struct {
+		auth  string
+		local bool
+		added bool // also as a new directory, which has no state to compare with
+	}{
+		{personalLogin, true, true},
+		{`{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}`, true, true},
+		{`{"tokens":null}`, true, true},
+		{`{}`, true, true},
+		{token(vault.PlaceholderRefreshToken), false, false},
+		{token(" " + vault.PlaceholderRefreshToken + `\n`), false, false},
+		{token("leased"), false, true},
+		{token(" leased "), false, true},
+		{token("queued"), false, false},
+		{`{"tokens":`, false, false},
+		{``, false, false},
 	} {
-		if c.isLocalLogin([]byte(auth), st) != want {
-			t.Errorf("%q: want %v", auth, want)
+		if c.isLocalLogin([]byte(tc.auth), st) != tc.local {
+			t.Errorf("%q: want %v", tc.auth, tc.local)
 		}
-		// A directory added in the settings goes by the same rule.
 		home := t.TempDir()
-		writeTestFile(t, filepath.Join(home, "auth.json"), auth)
-		c.personalStash.stateDir = c.stateDir
-		if err := c.lockNewHomes([]string{home}); (err == nil) != (want || strings.Contains(auth, "leased")) {
-			t.Errorf("adding a directory with %q: %v", auth, err)
+		writeTestFile(t, filepath.Join(home, "auth.json"), tc.auth)
+		if err := c.lockNewHomes([]string{home}); (err == nil) != tc.added {
+			t.Errorf("adding a directory with %q: %v", tc.auth, err)
 		}
 	}
 	if !c.isLocalLogin(nil, st) {

@@ -781,6 +781,22 @@ func (c *Core) startDaemonLocked() error {
 	return c.startStream("")
 }
 
+// continueHosting goes on with the account that a change of settings stopped.
+// Unlike startDaemonLocked it knows that this process was hosting, so a session
+// goes on as well. It reports false if there is nothing to go on with. Requires
+// s.opMu to be held.
+func (c *Core) continueHosting() (bool, error) {
+	if !c.LegacyV1 {
+		c.lifeMu.Lock()
+		ok := c.permitted() && c.life.TargetGrant != nil
+		c.lifeMu.Unlock()
+		if !ok {
+			return false, nil
+		}
+	}
+	return true, c.startStream("")
+}
+
 func (c *Core) startStream(selected string) error {
 	c.lifeMu.Lock()
 	epoch := c.life.Epoch
@@ -1564,6 +1580,12 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 
 	case "renew_cert":
 		// Stop old daemon FIRST so old cert cannot race a 401 revocation wipe while renewing.
+		c.mu.Lock()
+		restart := c.startDaemonLocked
+		if c.daemonCancel != nil {
+			restart = func() error { _, err := c.continueHosting(); return err }
+		}
+		c.mu.Unlock()
 		c.stopDaemonLocked()
 		c.mu.Lock()
 		srvURL := c.cfg.ServerURL
@@ -1583,14 +1605,14 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		newFP, err := RenewIdentity(rctx, srvURL, hc, c.identityPath)
 		cancel()
 		if err != nil {
-			_ = c.startDaemonLocked()
+			_ = restart()
 			return nil, err
 		}
 		c.mu.Lock()
 		c.identityGen++
 		c.appendLogLocked("renew", "设备证书已续期")
 		c.mu.Unlock()
-		if err := c.startDaemonLocked(); err != nil {
+		if err := restart(); err != nil {
 			return nil, err
 		}
 		snap := c.Snapshot()
@@ -1734,8 +1756,10 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 				return nil, err
 			}
 		}
+		started := false
 		if wasRunning {
-			if err := c.startDaemonLocked(); err != nil {
+			started, err = c.continueHosting()
+			if err != nil {
 				c.mu.Lock()
 				c.cfg.CodexHomes, c.cfg.UsageDedicatedHomes = prevHomes, prevDedicated
 				c.syncUsageOptionsLocked()
@@ -1743,7 +1767,8 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 				c.mu.Unlock()
 				return nil, err
 			}
-		} else {
+		}
+		if !started {
 			c.mu.Lock()
 			c.daemon = c.newDaemon(c.identityGen, c.cfg.ServerURL, nil, "", homes)
 			c.mu.Unlock()

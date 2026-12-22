@@ -321,6 +321,67 @@ func TestExclusiveTakesOverOtherLogins(t *testing.T) {
 	}
 }
 
+// Adding a directory restarts hosting. That goes on by itself, also if hosting
+// was only started for this session, and covers the new directory.
+func TestAddedDirectoryKeepsHosting(t *testing.T) {
+	for _, intent := range []string{"auto", "session"} {
+		t.Run(intent, func(t *testing.T) {
+			g, ids := newExclusiveGateway(t, "first")
+			g.app.running.Store(true)
+			g.signIn(t, ids[0])
+			g.wait(t, ids[0], "first")
+			if intent == "session" {
+				// As on Windows, and on a Mac without the background service.
+				g.core.ShutdownLocal(g.ctx)
+				core, err := agent.NewCore(g.dir, "", []string{filepath.Dir(g.path)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				core.DesktopRunning, core.Desktop, core.HostMode = g.app.running.Load, agent.NewDesktopManager(g.app), "session"
+				agent.AttachSessionParent(core)
+				go func() { _ = core.Run(t.Context()) }()
+				t.Cleanup(func() { core.ShutdownLocal(context.Background()) })
+				if err := core.WaitReady(g.ctx); err != nil {
+					t.Fatal(err)
+				}
+				g.core = core
+			}
+			g.call(t, "set_hosting_intent", `{"intent":"`+intent+`"}`)
+			g.call(t, "set_exclusive_current", `{"id":"`+ids[0]+`"}`)
+			g.wait(t, ids[0], "first")
+
+			const key = `{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}`
+			added := filepath.Join(t.TempDir(), "auth.json")
+			if err := os.WriteFile(added, []byte(key), 0600); err != nil {
+				t.Fatal(err)
+			}
+			homes, _ := json.Marshal(map[string][]string{"homes": {filepath.Dir(g.path), filepath.Dir(added)}})
+			g.call(t, "update_codex_homes", string(homes))
+			g.wait(t, ids[0], "first")
+			for until := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				if data, _ := os.ReadFile(added); strings.Contains(string(data), "at-first") {
+					break
+				}
+				if time.Now().After(until) {
+					t.Fatal("the new directory is not hosted")
+				}
+			}
+			g.call(t, "restore_personal", "")
+			for path, want := range map[string]string{g.path: g.personal, added: key} {
+				if data, err := os.ReadFile(path); err != nil || string(data) != want {
+					t.Fatalf("%s not put back: %s %v", path, data, err)
+				}
+			}
+			// Without hosting it only changes the list.
+			homes, _ = json.Marshal(map[string][]string{"homes": {filepath.Dir(g.path)}})
+			g.call(t, "update_codex_homes", string(homes))
+			if s := g.core.Snapshot(); s.ConnectionState != "disconnected" {
+				t.Fatal("started hosting by itself:", s.ConnectionState)
+			}
+		})
+	}
+}
+
 // Such a login cannot be kept in the list of personal accounts. Switching to
 // one of those is refused before it costs the user the running account.
 func TestSwitchKeepsHostingOverALoginThatCannotBeSaved(t *testing.T) {
