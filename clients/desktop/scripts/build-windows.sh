@@ -10,6 +10,15 @@
 #   GO_WINRES                go-winres binary (default: go-winres in PATH, else `go run` the pinned module)
 set -euo pipefail
 
+# Unset keeps the official endpoint. Explicit ACCTS_SERVER_URL='' builds
+# an unconfigured package that requires a server choice before first login.
+ACCTS_SERVER_URL="${ACCTS_SERVER_URL-https://accts.nevas.dev}"
+if [[ -n "$ACCTS_SERVER_URL" && ! "$ACCTS_SERVER_URL" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?(/[a-zA-Z0-9._~/-]*)?$ ]]; then
+  echo "error: ACCTS_SERVER_URL must be an HTTPS base URL or empty" >&2
+  exit 1
+fi
+SERVER_FLAG="-X github.com/ninjaz0/oliver-helper-accts/internal/agent.DefaultServerURL=${ACCTS_SERVER_URL%/}"
+
 DESKTOP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ROOT_DIR="$(cd "$DESKTOP_DIR/../.." && pwd)"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
@@ -68,7 +77,7 @@ sed -E 's/("version":[[:space:]]*)"[^"]*"/\1"'"$WIN_VERSION"'"/' \
 (cd "$DESKTOP_DIR" && winres make --in "$TMP_DIR/build/windows/winres.json" --out "$RESOURCE_PREFIX" --arch "$comma_arches" \
   --product-version "$WIN_VERSION" --file-version "$WIN_VERSION")
 
-LDFLAGS="-H=windowsgui -s -w -X main.AppVersion=$APP_VERSION -X main.AppBuild=$APP_BUILD"
+LDFLAGS="-H=windowsgui -s -w -X main.AppVersion=$APP_VERSION -X main.AppBuild=$APP_BUILD $SERVER_FLAG"
 step=3
 for arch in $ARCHES; do
   echo "==> [$step/4] Building windows/$arch"

@@ -82,7 +82,7 @@ type updateController struct {
 	mu       sync.Mutex
 	st       updateState
 	applying bool
-	checkMu  sync.Mutex // one check at a time
+	checkMu  operationGate // one check at a time
 }
 
 func newUpdateController(core coreCaller, rt runtimeInfo, broadcast func(updateState), onRelaunch func()) *updateController {
@@ -138,19 +138,21 @@ func (u *updateController) checkRaw(ctx context.Context, params json.RawMessage,
 	if u.busyUpdating() {
 		return agent.UpdateCheckResult{}, errors.New("更新正在进行中")
 	}
-	u.checkMu.Lock()
+	if err := u.checkMu.lock(ctx); err != nil {
+		return agent.UpdateCheckResult{}, err
+	}
 	defer u.checkMu.Unlock()
 	raw, err := withRuntimeParams(params, u.runtime)
 	if err != nil {
 		return agent.UpdateCheckResult{}, err
 	}
-	u.mutate(func(s *updateState) { s.Checking = true })
+	u.mutate(func(s *updateState) { s.Checking = true; s.Manual = false; s.CheckError = "" })
 	res, err := u.core.Call(ctx, "check_update", raw)
 	if err != nil {
 		u.mutate(func(s *updateState) {
 			s.Checking = false
 			s.CheckError = err.Error()
-			s.Manual = manual
+			s.Manual = false
 		})
 		return agent.UpdateCheckResult{}, err
 	}
@@ -159,7 +161,7 @@ func (u *updateController) checkRaw(ctx context.Context, params json.RawMessage,
 		// Defensive: tolerate a JSON-shaped result (e.g. a future transport).
 		b, _ := json.Marshal(res)
 		if json.Unmarshal(b, &r) != nil {
-			u.mutate(func(s *updateState) { s.Checking = false })
+			u.mutate(func(s *updateState) { s.Checking = false; s.Manual = false; s.CheckError = "检查更新失败" })
 			return agent.UpdateCheckResult{}, errors.New("检查更新失败")
 		}
 	}
@@ -183,6 +185,12 @@ func applyCheckResult(s *updateState, r agent.UpdateCheckResult) {
 	s.LatestVersion = r.LatestVersion
 	s.BlockReason = r.BlockReason
 	s.DownloadURL = r.DownloadURL
+	if r.Available && !r.CanSelfUpdate && r.DownloadURL == "" {
+		if s.BlockReason == "" {
+			s.BlockReason = "无法自动安装更新"
+		}
+		s.BlockReason += "。未提供下载链接，请联系管理员获取安装包。"
+	}
 	s.Notes = r.Notes
 	s.Error = ""
 	if r.Available {
@@ -241,7 +249,7 @@ func (u *updateController) apply(ctx context.Context, params json.RawMessage) (a
 		s.StageText = "准备中…"
 		s.Error = ""
 	})
-	res, err := u.core.Call(context.WithoutCancel(ctx), "apply_update", raw)
+	res, err := u.core.Call(ctx, "apply_update", raw)
 	if err != nil {
 		u.mutate(func(s *updateState) {
 			s.Phase = updFailed

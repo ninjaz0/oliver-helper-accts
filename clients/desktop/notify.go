@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
@@ -18,12 +20,16 @@ type notification struct {
 // notifier delivers notifications; platform constructors live in notify_*.go.
 type notifier interface {
 	notify(n notification)
+	status() string
+	refresh()
 }
 
 // notifyBackend adapts the Wails notifications service without importing it here, so
 // the platform wrappers stay testable on every OS.
 type notifyBackend struct {
 	Start     func() error
+	Check     func() (bool, error)
+	Changed   func(string)
 	Authorize func() (bool, error)
 	Send      func(n notification) error
 }
@@ -32,36 +38,102 @@ type noopNotifier struct{}
 
 func (noopNotifier) notify(notification) {}
 
-// backendNotifier lazily starts the backend on first use and permanently disables
-// itself if the platform refuses (no bundle identifier, authorization denied, …).
-type backendNotifier struct {
-	b            notifyBackend
-	needsConsent bool
+func (noopNotifier) status() string { return "unsupported" }
+func (noopNotifier) refresh()       {}
 
-	once     sync.Once
-	disabled bool
-	mu       sync.Mutex
+// Authorization may change in System Settings. Only delivery may request
+// consent, and the slow native prompt must never block a Settings read.
+type backendNotifier struct {
+	b              notifyBackend
+	needsConsent   bool
+	mu             sync.Mutex
+	started, asked bool
+	state          atomic.Value
 }
 
+func (n *backendNotifier) status() string {
+	if v, ok := n.state.Load().(string); ok {
+		return v
+	}
+	return "unknown"
+}
+func (n *backendNotifier) setStatus(v string) {
+	if n.status() == v {
+		return
+	}
+	n.state.Store(v)
+	if n.b.Changed != nil {
+		n.b.Changed(v)
+	}
+}
+func (n *backendNotifier) ready(prompt bool) bool {
+	if !n.started {
+		n.started = true
+		if n.b.Start != nil && n.b.Start() != nil {
+			n.setStatus("unavailable")
+			return false
+		}
+	}
+	if n.status() == "unavailable" {
+		return false
+	}
+	if !n.needsConsent {
+		if n.status() == "unknown" {
+			n.setStatus("available")
+		}
+		return true
+	}
+	if n.b.Check != nil {
+		ok, err := n.b.Check()
+		if err != nil {
+			n.setStatus("unknown")
+			return false
+		}
+		if ok {
+			n.setStatus("authorized")
+			return true
+		}
+		if !n.asked {
+			n.setStatus("not_authorized")
+		} else {
+			n.setStatus("denied")
+		}
+	}
+	if !n.asked && prompt && n.b.Authorize != nil {
+		n.asked = true
+		ok, err := n.b.Authorize()
+		switch {
+		case err != nil:
+			n.setStatus("unknown")
+		case ok:
+			n.setStatus("authorized")
+		default:
+			n.setStatus("denied")
+		}
+	}
+	return n.status() == "authorized"
+}
+func (n *backendNotifier) refresh() {
+	go func() {
+		if !n.mu.TryLock() {
+			return
+		}
+		defer n.mu.Unlock()
+		n.ready(false)
+	}()
+}
 func (n *backendNotifier) notify(msg notification) {
 	go func() {
 		n.mu.Lock()
 		defer n.mu.Unlock()
-		n.once.Do(func() {
-			if n.b.Start != nil && n.b.Start() != nil {
-				n.disabled = true
-				return
-			}
-			if n.needsConsent && n.b.Authorize != nil {
-				if ok, err := n.b.Authorize(); err != nil || !ok {
-					n.disabled = true
-				}
-			}
-		})
-		if n.disabled || n.b.Send == nil {
+		if !n.ready(true) {
 			return
 		}
-		_ = n.b.Send(msg)
+		if n.b.Send == nil || n.b.Send(msg) != nil {
+			n.setStatus("delivery_failed")
+		} else if !n.needsConsent {
+			n.setStatus("available")
+		}
 	}()
 }
 
@@ -80,11 +152,17 @@ type notifyRules struct {
 }
 
 type budgetWarning struct {
-	resetAt   int64
-	threshold int
+	resetAt       int64
+	threshold     int
+	exhaustionSeq int64
+	rearmed       bool
+	occurrences   int
 }
 
 func (r *notifyRules) snapshot(s agent.LocalSnapshot, now time.Time) []notification {
+	return r.snapshotWithSequences(s, now, nil)
+}
+func (r *notifyRules) snapshotWithSequences(s agent.LocalSnapshot, now time.Time, seq map[string]int64) []notification {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	prev := r.lastConnection
@@ -100,20 +178,26 @@ func (r *notifyRules) snapshot(s agent.LocalSnapshot, now time.Time) []notificat
 	}
 	var out []notification
 	for _, b := range s.Budgets {
-		if b.ID == "" || b.State != "enforce" || b.Status != "ok" && b.Status != "waiting" && b.Status != "exhausted" ||
-			b.Warning != 80 && b.Warning != 95 && b.Warning != 100 || b.ResetAt > 0 && b.ResetAt <= now.Unix() {
+		if b.ID == "" || b.State != "enforce" || b.Status != "ok" && b.Status != "waiting" && b.Status != "exhausted" || b.ResetAt > 0 && b.ResetAt <= now.Unix() {
 			continue
 		}
-		if r.budgetWarnings == nil {
-			r.budgetWarnings = make(map[string]budgetWarning)
+		// Older agent modules omit the optional exhaustionSeq wire field.
+		var wire struct {
+			ExhaustionSeq int64 `json:"exhaustionSeq"`
 		}
-		if seen := r.budgetWarnings[b.ID]; seen.resetAt == b.ResetAt && seen.threshold >= b.Warning {
+		wire.ExhaustionSeq = seq[b.ID]
+		if b.Warning == 100 && wire.ExhaustionSeq == 0 {
+			raw, _ := json.Marshal(b)
+			_ = json.Unmarshal(raw, &wire)
+		}
+		seen, send := r.budgetWarning(b, wire.ExhaustionSeq)
+		if !send {
 			continue
 		}
-		r.budgetWarnings[b.ID] = budgetWarning{b.ResetAt, b.Warning}
 		// Keep account labels and exact usage out of lock-screen notifications.
 		n := notification{ID: fmt.Sprintf("budget-%s-%d-%d", b.ID, b.ResetAt, b.Warning), Title: "个人额度提醒", Body: fmt.Sprintf("本期个人额度已使用至少 %d%%。", b.Warning)}
 		if b.Warning == 100 {
+			n.ID += fmt.Sprintf("-%d-%d", seen.exhaustionSeq, seen.occurrences)
 			n.Body = "本期个人额度已用尽，请打开 Oliver ACCTS 查看详情。"
 			if b.Limit == 0 {
 				n.Body = "个人额度已暂停，请打开 Oliver ACCTS 查看详情。"
@@ -159,4 +243,39 @@ func (r *notifyRules) event(name string, now time.Time) []notification {
 	}
 	r.lastDesktopFailedAt = now
 	return []notification{{ID: "desktop-restart", Title: "需要重启 ChatGPT", Body: "账号已切换，请手动重启 ChatGPT 桌面端使其生效。"}}
+}
+
+// Called with r.mu held. Legacy peers can only prove a top-up if a
+// positive balance is observed between two exhausted snapshots.
+func (r *notifyRules) budgetWarning(b agent.RemoteBudget, seq int64) (budgetWarning, bool) {
+	if r.budgetWarnings == nil {
+		r.budgetWarnings = make(map[string]budgetWarning)
+	}
+	v := r.budgetWarnings[b.ID]
+	if v.resetAt > b.ResetAt {
+		return v, false
+	}
+	if v.resetAt != b.ResetAt {
+		v = budgetWarning{resetAt: b.ResetAt}
+	}
+	if v.threshold == 100 && b.Status == "ok" && b.Remaining > 0 && b.Warning < 100 {
+		v.rearmed = true
+	}
+	send := false
+	switch b.Warning {
+	case 80, 95:
+		send = v.threshold < b.Warning
+	case 100:
+		send = v.threshold < 100 || seq > v.exhaustionSeq || seq == 0 && v.exhaustionSeq == 0 && v.rearmed
+		if send {
+			v.exhaustionSeq = seq
+			v.rearmed = false
+			v.occurrences++
+		}
+	}
+	if send {
+		v.threshold = b.Warning
+	}
+	r.budgetWarnings[b.ID] = v
+	return v, send
 }

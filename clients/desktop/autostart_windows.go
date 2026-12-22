@@ -12,3 +12,10 @@ func newAutostart(b autostartBackend) autostarter {
 
 // migrateAutostart adds silentLaunchArg to a Run entry written by an older build.
 func migrateAutostart(a autostarter) { _ = refreshLoginEntry(a) }
+
+func systemLoginItemStatus(enabled bool) string {
+	if enabled {
+		return "registered"
+	}
+	return "disabled"
+}

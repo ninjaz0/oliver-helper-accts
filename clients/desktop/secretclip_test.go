@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"testing/synctest"
@@ -12,8 +13,11 @@ func TestSecretClipboardExpires(t *testing.T) {
 		var next uint64
 		var cleared []uint64
 		c := &secretClipboard{
-			set:   func(string) (uint64, error) { next++; return next, nil },
-			clear: func(token uint64) { cleared = append(cleared, token) },
+			set: func(context.Context, string) (clipToken, error) { next++; return clipToken{marker: next}, nil },
+			clear: func(_ context.Context, token clipToken) clearResult {
+				cleared = append(cleared, token.marker)
+				return clearCleared
+			},
 		}
 		check := func(want int) {
 			t.Helper()
@@ -52,9 +56,63 @@ func TestSecretClipboardExpires(t *testing.T) {
 		c.flush()
 		time.Sleep(time.Minute)
 		check(3)
-		c.set = func(string) (uint64, error) { return 0, errors.New("password in a cause") }
+		c.set = func(context.Context, string) (clipToken, error) {
+			return clipToken{}, errors.New("password in a cause")
+		}
 		if err := c.copy("password", time.Second); err != errCopy {
 			t.Fatal(err)
+		}
+	})
+}
+
+func TestClipboardRetryAndShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls, warnings := 0, 0
+		result := clearRetryableError
+		c := &secretClipboard{
+			set:   func(context.Context, string) (clipToken, error) { return clipToken{marker: 1}, nil },
+			clear: func(context.Context, clipToken) clearResult { calls++; return result },
+			warn:  func() { warnings++ },
+		}
+		advance := func(d time.Duration) { time.Sleep(d); synctest.Wait() }
+		_ = c.copy("a", time.Millisecond)
+		advance(time.Millisecond)
+		c.mu.Lock()
+		if !c.held || calls != 1 {
+			t.Fatal("read failure lost ownership")
+		}
+		result = clearCleared
+		c.mu.Unlock()
+		advance(50 * time.Millisecond)
+		if c.held || calls != 2 {
+			t.Fatal("no retry")
+		}
+		result = clearRetryableError
+		_ = c.copy("b", time.Millisecond)
+		advance(time.Millisecond)
+		_ = c.copy("c", time.Second)
+		advance(500 * time.Millisecond)
+		c.mu.Lock()
+		if !c.held || calls != 3 {
+			t.Fatal("old generation cleared new copy")
+		}
+		result = clearReplaced
+		c.mu.Unlock()
+		advance(time.Second)
+		if c.held || calls != 4 {
+			t.Fatal("external replacement")
+		}
+		result = clearRetryableError
+		_ = c.copy("d", time.Millisecond)
+		advance(5 * time.Second)
+		if !c.held || warnings != 1 {
+			t.Fatal("retry limit", warnings)
+		}
+		start := time.Now()
+		c.flush()
+		synctest.Wait()
+		if time.Since(start) != clipExitBudget || warnings != 2 || !c.held || c.copy("late", time.Second) == nil {
+			t.Fatal("shutdown budget or late copy")
 		}
 	})
 }

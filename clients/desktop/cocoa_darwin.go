@@ -43,9 +43,11 @@ static void acctsResizeKeepTop(void *handle, int width, int height) {
 	acctsRunOnMain(^{
 		NSRect frame = window.frame;
 		CGFloat top = NSMaxY(frame);
-		frame.size.width = width;
-		frame.size.height = height;
-		frame.origin.y = top - height;
+		NSRect work = (window.screen ?: NSScreen.mainScreen).visibleFrame;
+        frame.size.width = MIN(width, NSWidth(work));
+        frame.size.height = MIN(height, NSHeight(work));
+        frame.origin.x = MAX(NSMinX(work), MIN(frame.origin.x, NSMaxX(work)-frame.size.width));
+        frame.origin.y = MAX(NSMinY(work), MIN(top, NSMaxY(work))-frame.size.height);
 		[window setFrame:frame display:YES animate:NO];
 		[window invalidateShadow];
 	});

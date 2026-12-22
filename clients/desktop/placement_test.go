@@ -81,3 +81,18 @@ func TestClampAndScale(t *testing.T) {
 		}
 	}
 }
+
+func TestScaledPopoverInsideSecondaryWorkArea(t *testing.T) {
+	monitor := rectI{-1366, -768, 1366, 768}
+	for edge, work := range []rectI{{-1366, -768, 1366, 708}, {-1366, -708, 1366, 708}, {-1306, -768, 1306, 768}, {-1366, -768, 1306, 768}} {
+		for _, dpi := range []uint32{96, 120, 144, 192} {
+			for _, height := range []int{220, 640} {
+				w, h := scaleDIP(336, dpi), scaleDIP(height, dpi)
+				got, side := placePopover(monitor, work, -20, -20, w, h, scaleDIP(12, dpi))
+				if int(side) != edge || got.X < work.X || got.Y < work.Y || got.right() > work.right() || got.bottom() > work.bottom() || got.W != min(w, work.W) || got.H != min(h, work.H) {
+					t.Fatalf("dpi %d %v %v %v", dpi, work, side, got)
+				}
+			}
+		}
+	}
+}

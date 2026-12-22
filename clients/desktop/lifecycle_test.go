@@ -47,3 +47,15 @@ func TestChoiceIntent(t *testing.T) {
 		}
 	}
 }
+
+func TestExitDimensionsAreIndependent(t *testing.T) {
+	r := withStopExit(agent.StopResult{LocalCleaned: true, PendingReturn: &agent.PendingReturn{}}, "disabled")
+	if !r.Exit.LocalCleaned || r.Exit.CloudStatus != "unconfirmed" || r.Exit.SystemStatus != "disabled" {
+		t.Fatal(r.Exit)
+	}
+	snap := agent.LocalSnapshot{Exit: &agent.ExitStatus{LocalCleaned: true, CloudStatus: "confirmed", SystemStatus: "unknown"}}
+	result := withSystemExit(snap, "unconfirmed")
+	if !result.Exit.LocalCleaned || result.Exit.CloudStatus != "confirmed" || result.Exit.SystemStatus != "unconfirmed" || snap.Exit.SystemStatus != "unknown" {
+		t.Fatal(result.Exit)
+	}
+}

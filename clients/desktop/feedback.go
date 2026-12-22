@@ -53,6 +53,14 @@ func (b *Bridge) feedback(ctx context.Context, m string, raw json.RawMessage) (a
 	if json.Unmarshal(raw, &p) != nil {
 		return nil, errors.New("参数格式无效")
 	}
+	if m == "delete_queued_report" && p.ID == "" {
+		var request struct{ ClientReportID string }
+		if json.Unmarshal(raw, &request) != nil || request.ClientReportID == "" {
+			return nil, errors.New("缺少反馈编号")
+		}
+		p.ID = request.ClientReportID
+		raw, _ = json.Marshal(p)
+	}
 	if m == "submit_report" || m == "preview_report" {
 		p.AppVersion = AppVersion
 		p.ShellLogs = ""
@@ -65,9 +73,30 @@ func (b *Bridge) feedback(ctx context.Context, m string, raw json.RawMessage) (a
 		}
 		raw, _ = json.Marshal(p)
 	}
+	if m == "submit_report" && p.IncludeLogs && p.PreviewID == "" {
+		// Direct send must validate the same pinned attachment as explicit preview.
+		preview, err := b.feedback(ctx, "preview_report", raw)
+		if err != nil {
+			return nil, err
+		}
+		data, err := json.Marshal(preview)
+		var id struct{ ClientReportID string }
+		if err != nil || json.Unmarshal(data, &id) != nil || id.ClientReportID == "" {
+			return nil, errors.New("无法确认诊断附件，请重新预览")
+		}
+		p.PreviewID = id.ClientReportID
+		raw, _ = json.Marshal(p)
+	}
 	res, err := b.core.Call(ctx, m, raw)
 	if errors.Is(err, agent.ErrCoreNotReady) || errors.Is(err, agent.ErrCoreLocked) {
-		return b.fallback.Call(ctx, m, p)
+		res, err = b.fallback.Call(ctx, m, p)
+	}
+	if err == nil && m == "preview_report" {
+		// The Reporter pins the exact preview bytes. Never mask a path in the
+		// displayed copy while leaving it in the eventual submission.
+		if err = validateReportPreview(res); err != nil {
+			return nil, err
+		}
 	}
 	return res, err
 }

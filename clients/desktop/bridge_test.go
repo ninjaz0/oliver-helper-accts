@@ -168,22 +168,21 @@ func bcall(t *testing.T, b *Bridge, method string, params string) (any, error) {
 	return b.Call(context.Background(), method, raw)
 }
 
-func TestBridgeExportsOnlyCall(t *testing.T) {
-	// Wails binds every exported method of a service; Call must be the only one.
+func TestBridgeExportsOnlyApprovedMethods(t *testing.T) {
 	typ := reflect.TypeOf(&Bridge{})
-	if typ.NumMethod() != 1 || typ.Method(0).Name != "Call" {
-		names := []string{}
-		for i := range typ.NumMethod() {
-			names = append(names, typ.Method(i).Name)
-		}
-		t.Fatalf("Bridge exports %v, want only Call", names)
+	var names []string
+	for i := range typ.NumMethod() {
+		names = append(names, typ.Method(i).Name)
+	}
+	if !reflect.DeepEqual(names, []string{"Call", "DeleteQueuedReport", "GetReportOutbox", "LoginAtServer"}) {
+		t.Fatalf("unexpected bridge bindings %v", names)
 	}
 }
 
 func TestBridgeCopySecret(t *testing.T) {
 	b, core, host := newTestBridge(t)
 	var copied string
-	b.clip = &secretClipboard{set: func(s string) (uint64, error) { copied = s; return 1, nil }, clear: func(uint64) { copied = "" }}
+	b.clip = &secretClipboard{set: func(_ context.Context, s string) (clipToken, error) { copied = s; return clipToken{}, nil }, clear: func(context.Context, clipToken) clearResult { copied = ""; return clearCleared }}
 	for _, bad := range []string{`{}`, `{"text":"123456"}`, `{"text":"123456","ttlMs":-1}`, `{"text":"","ttlMs":9}`, `{"text":1}`} {
 		if _, err := bcall(t, b, "copy_secret", bad); err == nil || copied != "" || strings.Contains(err.Error(), "123456") {
 			t.Fatal(bad, err)
@@ -529,7 +528,7 @@ func TestBridgeMiscShellMethods(t *testing.T) {
 		t.Error("set_launch_at_login without enabled succeeded")
 	}
 	res, err = bcall(t, b, "set_launch_at_login", `{"enabled":true}`)
-	if err != nil || !host.launch || res.(map[string]bool)["enabled"] != true {
+	if err != nil || !host.launch || res.(map[string]any)["enabled"] != true {
 		t.Errorf("set_launch_at_login = %v, %v", res, err)
 	}
 	if _, err := bcall(t, b, "get_desktop_state", ""); err != nil {
@@ -667,7 +666,7 @@ func TestQuitReturnFirstRequiresCleanupAndReceipt(t *testing.T) {
 			t.Fatal(got, err)
 		}
 		if result.LocalCleaned && result.CloudReturned && result.PendingReturn == nil {
-			if host.quits != 1 || !got.(map[string]bool)["quitting"] {
+			if host.quits != 1 || got.(map[string]any)["quitting"] != true {
 				t.Fatal("confirmed return did not quit")
 			}
 		} else if host.quits != 0 || got.(map[string]any)["pending"] != true || got.(map[string]any)["text"] == "" {
@@ -680,6 +679,7 @@ func TestFeedbackBridge(t *testing.T) {
 	b, c, h := newTestBridge(t)
 	b.fallback.Dir = t.TempDir()
 	b.core = readOnlyPeer{c}
+	c.results["preview_report"] = map[string]string{"clientReportId": "r1"}
 	for _, m := range []string{"record_ui_error", "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report"} {
 		if !isBridgeMethod(m) {
 			t.Fatal(m)
@@ -760,7 +760,7 @@ func TestLocalQuitWaitsForCleanup(t *testing.T) {
 				if fail {
 					core.errs["prepare_shutdown"] = errors.New("cleanup pending")
 				}
-				got, err := bcall(t, b, "quit_app", `{"choice":"`+choice+`"}`)
+				got, err := bcall(t, b, "quit_app", `{"choice":"`+choice+`","expectedVersion":"v"}`)
 				if err != nil || core.last().method != "prepare_shutdown" {
 					t.Fatalf("%s %s: %v %v", kind, choice, err, core.methods())
 				}
@@ -768,10 +768,133 @@ func TestLocalQuitWaitsForCleanup(t *testing.T) {
 					if host.quits != 0 || got.(map[string]any)["pending"] != true {
 						t.Fatal("quit before local cleanup", got)
 					}
-				} else if host.quits != 1 || !got.(map[string]bool)["quitting"] {
+				} else if host.quits != 1 || got.(map[string]any)["quitting"] != true {
 					t.Fatal("did not quit after cleanup", got)
 				}
 			}
 		}
+	}
+}
+
+func TestDiagnosticFileReprojectsLegacyReplies(t *testing.T) {
+	b, c, h := newTestBridge(t)
+	h.savePath = "destination"
+	legacy := json.RawMessage(`{"os":"darwin","lifecycle":{"state":"conflict","conflicts":[{"home":"/Volumes/DEMO-ARCHIVE/project/.codex","text":"D:\\private\\foo"}],"statusLine":"\\\\server\\share"},"usage":{"dedicatedHomes":["/private/tmp/project"]},"background":{"kind":"/var/folders","statusText":"do not include"},"logs":[{"detail":"C:/Users/user"}]}`)
+	c.results["export_diagnostics"] = legacy
+	for _, m := range []string{"export_diagnostics", "export_diagnostics_file"} {
+		v, err := bcall(t, b, m, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _ := json.Marshal(v)
+		if m == "export_diagnostics_file" {
+			data = h.saved
+		}
+		if strings.ContainsAny(string(data), "/\\") || !strings.Contains(string(data), "conflict") || !json.Valid(data) {
+			t.Fatal(string(data))
+		}
+	}
+	c.results["preview_report"] = map[string]any{"diagnostics": legacy}
+	if _, err := bcall(t, b, "preview_report", "{}"); err == nil {
+		t.Fatal("unsafe attachment preview accepted")
+	}
+	if _, err := bcall(t, b, "submit_report", `{"includeLogs":true}`); err == nil || c.last().method != "preview_report" {
+		t.Fatal("unsafe direct submit")
+	}
+	c.results["export_diagnostics"] = json.RawMessage(`{"lifecycle":"unexpected"}`)
+	h.saved = nil
+	if _, err := bcall(t, b, "export_diagnostics_file", ""); err == nil || h.saved != nil {
+		t.Fatal("invalid reply saved")
+	}
+}
+
+func TestTargetAndConditionalBridge(t *testing.T) {
+	b, c, h := newTestBridge(t)
+	for old, method := range map[string]string{"login": "login_at_server", "logout": "logout_if_match", "voluntary_return": "return_if_match", "switch_account": "switch_account_if_match", "update_codex_homes": "set_codex_homes_if_match"} {
+		params := `{"expectedVersion":"v","serverUrl":"https://example.test"}`
+		if _, err := bcall(t, b, old, params); err != nil || c.last().method != method || string(c.last().params) != params {
+			t.Fatal(old, c.last(), err)
+		}
+		h.untrusted = true
+		if _, err := bcall(t, b, method, params); err == nil {
+			t.Fatal(method)
+		}
+		h.untrusted = false
+	}
+	if _, err := b.LoginAtServer(t.Context(), "https://example.test", "user", "test"); err != nil || c.last().method != "login_at_server" {
+		t.Fatal(err)
+	}
+	c.results["get_snapshot"] = agent.LocalSnapshot{BindingStatus: "none", ServerConfirmed: true, Config: agent.UIConfig{ServerURL: "https://example.test"}}
+	v, err := bcall(t, b, "get_snapshot", "")
+	first := v.(desktopSnapshot)
+	data, _ := json.Marshal(v)
+	if err != nil || !first.ServerEditable || first.ServerURL != "https://example.test" || !strings.Contains(string(data), `"serverUrl":"https://example.test"`) || first.HostRevision == 0 {
+		t.Fatal(err, string(data))
+	}
+	c.results["get_snapshot"] = agent.LocalSnapshot{Enrolled: true}
+	v, err = bcall(t, b, "get_snapshot", "")
+	if err != nil || v.(desktopSnapshot).ServerEditable || v.(desktopSnapshot).HostRevision <= first.HostRevision {
+		t.Fatal(err)
+	}
+}
+
+func TestBridgeReportOutboxAndErrors(t *testing.T) {
+	b, c, h := newTestBridge(t)
+	b.core = readOnlyPeer{c}
+	c.results["get_report_outbox"] = agent.ReportOutbox{Anonymous: true}
+	if v, err := b.GetReportOutbox(t.Context()); err != nil || !v.(agent.ReportOutbox).Anonymous {
+		t.Fatal(err)
+	}
+	if _, err := b.DeleteQueuedReport(t.Context(), "r1"); err != nil || string(c.last().params) != `{"id":"r1"}` {
+		t.Fatal(err)
+	}
+	h.untrusted = true
+	if _, err := b.DeleteQueuedReport(t.Context(), "r2"); err == nil {
+		t.Fatal("untrusted delete")
+	}
+	h.untrusted = false
+	for _, msg := range []string{"反馈请求已被限流（429），请稍后手动重试", "反馈发件箱已满（20 条），本次未保存，请保留草稿并清理队列后重试"} {
+		c.errs["submit_report"] = errors.New(msg)
+		if _, err := bcall(t, b, "submit_report", "{}"); err == nil || err.Error() != msg {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestSnapshotRevisionPrecedesInterleavedPush(t *testing.T) {
+	b, c, _ := newTestBridge(t)
+	c.results["get_snapshot"] = agent.LocalSnapshot{}
+	var pushed desktopSnapshot
+	c.hook = func(string) { pushed = b.presentSnapshot(agent.LocalSnapshot{}, b.revision.Add(1)) }
+	result, err := bcall(t, b, "get_snapshot", "")
+	if err != nil || result.(desktopSnapshot).HostRevision >= pushed.HostRevision {
+		t.Fatal("late response outranked push", err)
+	}
+	b.core = readOnlyPeer{c}
+	if _, err := bcall(t, b, "set_appearance", `{"mode":"dark"}`); err != nil {
+		t.Fatal(err)
+	}
+	v, err := bcall(t, b, "get_snapshot", "")
+	if err != nil || !v.(desktopSnapshot).ThemeSessionOnly || v.(desktopSnapshot).Config.Theme != "dark" || pushed.Config.Theme != "dark" {
+		t.Fatal("session override lost", err)
+	}
+}
+
+func TestFreshDesktopServerTarget(t *testing.T) {
+	t.Setenv("OLIVER_ACCTS_SERVER_URL", "")
+	dir := t.TempDir()
+	core, err := agent.NewCore(dir, "", []string{dir + "/home"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := loginTarget(core.Snapshot())
+	if target.ServerURL != agent.DefaultServerURL || !target.ServerEditable {
+		t.Fatal(target)
+	}
+	if target.ServerURL == "" && target.ServerSource != "unset" {
+		t.Fatal(target)
+	}
+	if target.ServerURL != "" && target.ServerSource != "default" {
+		t.Fatal(target)
 	}
 }

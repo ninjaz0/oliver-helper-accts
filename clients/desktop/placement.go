@@ -60,6 +60,8 @@ func taskbarEdge(monitor, work rectI, cursorX, cursorY int) screenEdge {
 // (upwards for the common bottom taskbar). The result is clamped to the work area.
 func placePopover(monitor, work rectI, cursorX, cursorY, w, h, margin int) (rectI, screenEdge) {
 	edge := taskbarEdge(monitor, work, cursorX, cursorY)
+	w = min(w, work.W)
+	h = min(h, work.H)
 	var x, y int
 	switch edge {
 	case edgeBottom:

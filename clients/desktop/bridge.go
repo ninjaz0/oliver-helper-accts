@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -47,6 +48,13 @@ type shellHost interface {
 
 // desktopState is returned by get_desktop_state.
 type desktopState struct {
+	serverTarget
+	LaunchAtLoginStatus    string            `json:"launchAtLoginStatus"`
+	NotificationStatus     string            `json:"notificationStatus"`
+	NotificationScope      []string          `json:"notificationScope"`
+	ThemeSessionOnly       bool              `json:"themeSessionOnly"`
+	PreferencesWritable    bool              `json:"preferencesWritable"`
+	PreferencesReason      string            `json:"preferencesReason,omitempty"`
 	Background             backgroundState   `json:"background"`
 	Runtime                runtimeInfo       `json:"runtime"`
 	LaunchAtLogin          bool              `json:"launchAtLogin"`
@@ -123,15 +131,30 @@ type Bridge struct {
 	runtime runtimeInfo
 	clip    *secretClipboard
 
-	mu         sync.Mutex
-	lastExport string
-	fallback   agent.Reporter
-	uiErrors   []report.UIError
-	prefill    *feedbackPrefill
+	revision     atomic.Uint64
+	sessionTheme string
+	mu           sync.Mutex
+	lastExport   string
+	fallback     agent.Reporter
+	uiErrors     []report.UIError
+	prefill      *feedbackPrefill
 }
 
 func newBridge(core coreCaller, host shellHost, updates *updateController, rt runtimeInfo) *Bridge {
 	return &Bridge{core: core, host: host, updates: updates, runtime: rt, clip: newSecretClipboard()}
+}
+
+// Typed Wails entry points share the same authorization and validation as Call.
+func (b *Bridge) LoginAtServer(ctx context.Context, serverURL, username, password string) (any, error) {
+	raw, _ := json.Marshal(map[string]string{"serverUrl": serverURL, "username": username, "password": password})
+	return b.Call(ctx, "login_at_server", raw)
+}
+func (b *Bridge) GetReportOutbox(ctx context.Context) (any, error) {
+	return b.Call(ctx, "get_report_outbox", nil)
+}
+func (b *Bridge) DeleteQueuedReport(ctx context.Context, clientReportID string) (any, error) {
+	raw, _ := json.Marshal(map[string]string{"id": clientReportID})
+	return b.Call(ctx, "delete_queued_report", raw)
 }
 
 // Call is invoked from JavaScript as Call.ByName("main.Bridge.Call", method, params).
@@ -141,14 +164,33 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		return nil, fmt.Errorf("未知操作: %q", truncateForError(method))
 	}
 	params = normalizeParams(params)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Never send a new parameter to an old method that might ignore it.
+	if method == "login" && hasKey(params, "serverUrl") {
+		method = "login_at_server"
+	}
+	if required := requiredMethod(method); required != "" && required != method && (hasKey(params, "expectedVersion") || hasKey(params, "expectedHomes")) {
+		method = required
+	}
 	switch method {
-	case "set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "copy_secret", "refresh_exclusive", "update_preferences", "preview_report", "submit_report", "dismiss_crash", "set_background_hosting", "set_hosting_intent", "stop_hosting", "retry_pending_return", "retry_desktop", "quit_app", "apply_update", "apply_update_now", "logout", "reset_identity":
+	case "login", "switch_account", "voluntary_return", "update_codex_homes", "login_at_server",
+		"logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match",
+		"delete_queued_report", "get_report_outbox", "preview_report", "submit_report", "dismiss_crash",
+		"set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "copy_secret", "refresh_exclusive",
+		"update_preferences", "set_background_hosting", "set_hosting_intent", "stop_hosting", "retry_pending_return",
+		"retry_desktop", "quit_app", "apply_update", "apply_update_now", "logout", "reset_identity":
 		if !b.host.trustedWindow(ctx) {
 			return nil, errors.New("请从应用窗口确认操作")
 		}
 	}
 	switch method {
-	case "record_ui_error", "get_pending_crashes", "preview_report", "submit_report", "dismiss_crash", "set_appearance", "set_launch_at_login", "get_snapshot", "export_diagnostics", "export_diagnostics_file", "reveal_export", "get_desktop_state", "get_background_state", "get_quit_options", "get_launch_at_login", "ui_ready", "resize_popover", "open_window", "close_window", "open_external", "quit_app":
+	case "get_report_outbox", "delete_queued_report", "record_ui_error", "get_pending_crashes",
+		"preview_report", "submit_report", "dismiss_crash", "set_appearance", "set_launch_at_login",
+		"get_snapshot", "export_diagnostics", "export_diagnostics_file", "reveal_export",
+		"get_desktop_state", "get_background_state", "get_quit_options", "get_launch_at_login",
+		"ui_ready", "resize_popover", "open_window", "close_window", "open_external", "quit_app":
 	// open_external only hands a validated https URL to the browser; read-only users
 	// need it to reach the portal and the installer the read-only text points them to.
 	default:
@@ -163,10 +205,22 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		}
 		return res, nil
 	}
+	seq := b.revision.Add(1)
 	if shellMethods[method] {
-		return b.callShell(ctx, method, params)
+		result, err = b.callShell(ctx, method, params)
+	} else {
+		result, err = b.callCore(ctx, method, params)
 	}
-	return b.callCore(ctx, method, params)
+	if err != nil {
+		return nil, err
+	}
+	switch method {
+	case "request_swap", "restore_personal", "renew_cert":
+		return b.presentEnvelope(result, seq)
+	case "export_diagnostics":
+		return projectDiagnostic(result)
+	}
+	return b.presentResult(result, seq), nil
 }
 
 func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMessage) (any, error) {
@@ -186,7 +240,7 @@ func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMes
 	}
 	res, err := b.core.Call(ctx, method, params)
 	if err != nil {
-		if method == "login" {
+		if method == "login" || method == "login_at_server" {
 			return nil, errors.New(agent.LoginErrorText(err.Error()))
 		}
 		// Never show raw transport errors or URLs; Chinese copy passes through.
@@ -197,7 +251,7 @@ func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMes
 	}
 	if method == "update_preferences" {
 		if snap, ok := res.(agent.LocalSnapshot); ok && hasKey(params, "theme") {
-			b.host.applyTheme(normalizeTheme(snap.Config.Theme))
+			b.setTheme(normalizeTheme(snap.Config.Theme), false)
 		}
 	}
 	return res, nil
@@ -239,7 +293,18 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		}
 		return map[string]bool{"ok": true}, nil
 	case "get_desktop_state":
-		return b.host.desktopState(), nil
+		d := b.host.desktopState()
+		snap := b.snapshot()
+		d.serverTarget = loginTarget(snap)
+		b.mu.Lock()
+		d.ThemeSessionOnly = b.sessionTheme != ""
+		b.mu.Unlock()
+		d.PreferencesReason = snap.View.Lifecycle.ReadOnlyText
+		if !d.Background.Connected && (d.Background.SystemStatus == "requiresApproval" || d.Background.SystemStatus == "enabled") {
+			d.PreferencesReason = "请先批准并连接系统后台"
+		}
+		d.PreferencesWritable = !snap.View.Lifecycle.ReadOnly && d.PreferencesReason == ""
+		return d, nil
 
 	case "ui_ready":
 		var p struct {
@@ -340,7 +405,11 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		if err != nil {
 			return nil, err
 		}
-		data, err := json.MarshalIndent(res, "", "  ")
+		safe, err := projectDiagnostic(res)
+		if err != nil {
+			return nil, err
+		}
+		data, err := json.MarshalIndent(safe, "", "  ")
 		if err != nil {
 			return nil, errors.New("生成诊断信息失败")
 		}
@@ -371,7 +440,7 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		if err != nil {
 			return nil, err
 		}
-		return map[string]bool{"enabled": enabled, "supported": supported}, nil
+		return map[string]any{"enabled": enabled, "supported": supported, "status": loginItemStatus(enabled, supported, err)}, nil
 
 	case "set_launch_at_login":
 		var p struct {
@@ -390,7 +459,7 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		if err != nil {
 			return nil, err
 		}
-		return map[string]bool{"enabled": enabled, "supported": supported}, nil
+		return map[string]any{"enabled": enabled, "supported": supported, "status": loginItemStatus(enabled, supported, err)}, nil
 
 	case "set_appearance":
 		var p struct {
@@ -407,7 +476,7 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		}
 		if snap := b.snapshot(); snap.View.Lifecycle.ReadOnly {
 			// A local appearance change cannot write through an incompatible peer.
-			b.host.applyTheme(mode)
+			b.setTheme(mode, true)
 			snap.Config.Theme = mode
 			return snap, nil
 		}
@@ -416,7 +485,7 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		if err != nil {
 			return nil, err
 		}
-		b.host.applyTheme(mode)
+		b.setTheme(mode, false)
 		return res, nil
 
 	case "check_update_now":
@@ -478,8 +547,12 @@ func hasKey(p json.RawMessage, key string) bool {
 	if json.Unmarshal(p, &m) != nil {
 		return false
 	}
-	_, ok := m[key]
-	return ok
+	for k := range m {
+		if strings.EqualFold(k, key) {
+			return true
+		}
+	}
+	return false
 }
 
 // withRuntimeParams fills appPath, currentVersion, currentBuild and hostPid for
@@ -557,4 +630,14 @@ func truncateForError(s string) string {
 		}
 		return c
 	}, string(r))
+}
+
+func (b *Bridge) setTheme(mode string, sessionOnly bool) {
+	b.mu.Lock()
+	b.sessionTheme = ""
+	if sessionOnly {
+		b.sessionTheme = mode
+	}
+	b.mu.Unlock()
+	b.host.applyTheme(mode)
 }

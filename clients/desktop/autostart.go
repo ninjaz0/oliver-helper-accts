@@ -78,3 +78,13 @@ func refreshLoginEntry(a autostarter) error {
 	}
 	return a.setEnabled(true)
 }
+
+func loginItemStatus(enabled, supported bool, err error) string {
+	if !supported {
+		return "unsupported"
+	}
+	if err != nil {
+		return "unknown"
+	}
+	return systemLoginItemStatus(enabled)
+}

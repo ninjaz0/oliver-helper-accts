@@ -77,7 +77,7 @@ type macHost struct {
 	rt             runtimeInfo
 	service        serviceManager
 	ready          chan struct{}
-	op             sync.Mutex // host transitions, including ownership of parent and child
+	op             operationGate // host transitions, including ownership of parent and child
 	client, parent *ipcClient
 	inspectSeq     uint64 // protected by op, rejects obsolete read-only snapshots
 	nextCloudCheck time.Time
@@ -86,6 +86,7 @@ type macHost struct {
 	childPID       int
 	stopID         string
 	closed         bool
+	restoreFailed  bool
 	mu             sync.Mutex // observers never wait on IPC
 	bg             backgroundState
 	snap           agent.LocalSnapshot
@@ -93,7 +94,8 @@ type macHost struct {
 }
 
 func newDesktopCore(dir string, rt runtimeInfo) (desktopCore, error) {
-	if err := recoverUpdate(dir, rt.AppPath, systemService{}); err != nil {
+	err := recoverUpdate(dir, rt.AppPath, systemService{})
+	if err != nil && !errors.Is(err, errRestoreRegistration) {
 		return nil, err
 	}
 	helper := filepath.Join(rt.AppPath, "Contents/Helpers/accts-agent")
@@ -101,6 +103,8 @@ func newDesktopCore(dir string, rt runtimeInfo) (desktopCore, error) {
 		helper = os.Getenv("OLIVER_ACCTS_HELPER")
 	}
 	h := &macHost{dir: dir, helper: helper, service: systemService{}, rt: rt, ready: make(chan struct{})}
+	_, noticeErr := os.Lstat(restoreNotice(dir))
+	h.restoreFailed = errors.Is(err, errRestoreRegistration) || noticeErr == nil
 	h.refresh()
 	return h, nil
 }
@@ -115,8 +119,11 @@ func (h *macHost) background() backgroundState   { h.mu.Lock(); defer h.mu.Unloc
 func (h *macHost) openLoginItems() error         { return h.service.settings() }
 func (h *macHost) publish(ev pushEvent) {
 	h.mu.Lock()
-	if s, ok := ev.Data.(agent.LocalSnapshot); ok {
+	switch s := ev.Data.(type) {
+	case agent.LocalSnapshot:
 		h.snap = s
+	case desktopSnapshot:
+		h.snap = s.LocalSnapshot
 	}
 	sink := h.sink
 	h.mu.Unlock()
@@ -152,6 +159,10 @@ func (h *macHost) refresh() {
 	if bg.Kind == "service" && h.Snapshot().Lifecycle.Intent == "stopped" {
 		bg.Enabled = false
 		bg.StatusText = "托管已停用，请检查系统设置"
+	}
+	if h.restoreFailed && status != "enabled" && status != "requiresApproval" {
+		bg.RestoreFailed = true
+		bg.StatusText = errRestoreRegistration.Error()
 	}
 	h.mu.Lock()
 	changed := bg != h.bg
@@ -294,6 +305,9 @@ func (h *macHost) attach(ctx context.Context, expectedPID int) error {
 	snap, ok := result.(agent.LocalSnapshot)
 	if err != nil || !ok {
 		c.conn.Close()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		h.markIncompatible()
 		return errIncompatible
 	}
@@ -352,6 +366,9 @@ func (h *macHost) startSession(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	if err := h.waitChild(ctx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if h.helper == "" {
@@ -416,11 +433,29 @@ func (h *macHost) callClient(ctx context.Context, method string, raw json.RawMes
 }
 
 func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any, error) {
+	timeout := 35 * time.Second
+	if m == "apply_update" {
+		timeout = 11 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	if err := h.WaitReady(ctx); err != nil {
 		return nil, err
 	}
-	h.op.Lock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if m == "get_snapshot" {
+		if !h.op.TryLock() {
+			return desktopSnapshot{LocalSnapshot: h.Snapshot(), Stale: true, Busy: true}, nil
+		}
+	} else if err := h.op.lock(ctx); err != nil {
+		return nil, err
+	}
 	defer h.op.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if h.closed {
 		return nil, agent.ErrCoreNotReady
 	}
@@ -436,13 +471,14 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 		return s, nil
 	}
 	if agent.IsReportMethod(m) {
-		if h.client == nil || !slices.Contains(h.client.hello.SupportedMethods, m) {
+		if h.client == nil || !slices.Contains(h.client.hello.SupportedMethods, m) ||
+			((m == "submit_report" || m == "preview_report") && !slices.Contains(h.client.hello.SupportedMethods, "get_report_outbox")) {
 			return nil, agent.ErrCoreNotReady
 		}
 		return h.callClient(ctx, m, raw)
 	}
 	if m == "export_diagnostics" && h.client == nil {
-		return map[string]any{"background": h.background(), "lifecycle": s.View.Lifecycle}, nil
+		return projectDiagnostic(map[string]any{"background": h.background(), "lifecycle": agent.SanitizedLifecycleDiagnostic(s.View.Lifecycle)})
 	}
 	if s.View.Lifecycle.ReadOnly && m != "export_diagnostics" {
 		return nil, errors.New(s.View.Lifecycle.ReadOnlyText)
@@ -482,6 +518,9 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 			return nil, err
 		}
 	}
+	if needed := requiredMethod(m); needed != "" && !slices.Contains(h.client.hello.SupportedMethods, needed) {
+		return nil, errUpgradeHelper
+	}
 	if intent := choiceIntent(m, raw, h.client.hello.HostMode, h.service.status(), h.Snapshot()); intent != "" {
 		if _, err := h.callClient(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"`+intent+`"}`)); err != nil {
 			return nil, err
@@ -490,34 +529,56 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 	if m == "apply_update" {
 		return h.applyUpdate(ctx)
 	}
-	if m == "logout" || m == "reset_identity" {
-		if _, err := h.stopHosting(ctx); err != nil {
-			return nil, err
-		}
-		if h.Snapshot().Lifecycle.PendingReturn != nil {
-			return nil, errors.New("请先完成归还")
+	if m == "logout" || m == "logout_if_match" || m == "reset_identity" {
+		// Conditional logout owns the stop inside the Core operation lock.
+		if m != "logout_if_match" {
+			r, err := h.stopHosting(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if r.PendingReturn != nil {
+				return nil, errors.New("请先完成归还")
+			}
 		}
 		res, err := h.callClient(ctx, m, raw)
 		if err != nil {
 			return nil, err
 		}
-		return res, h.unregister(ctx)
+		snap := res.(agent.LocalSnapshot)
+		snap = withSystemExit(snap, h.stopSystem(ctx))
+		h.publish(pushEvent{"snapshot", snap})
+		return snap, nil
+	}
+	if m == "retry_pending_return" {
+		result, err := h.callClient(ctx, m, raw)
+		if err != nil {
+			return nil, err
+		}
+		return withStopExit(result.(agent.StopResult), "unchanged"), nil
 	}
 	if m == "stop_hosting" {
 		r, err := h.stopHosting(ctx)
-		if err != nil || h.client.hello.HostMode != "background" {
+		if err != nil {
 			return r, err
 		}
-		return r, h.unregister(ctx)
+		system := "not_applicable"
+		if h.client.hello.HostMode == "background" || h.service.status() == "requiresApproval" {
+			system = h.stopSystem(ctx)
+		}
+		return withStopExit(r, system), nil
 	}
 	return h.callClient(ctx, m, raw)
 }
 
 func (h *macHost) setBackground(ctx context.Context, on bool) (backgroundState, error) {
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
 	if err := h.WaitReady(ctx); err != nil {
 		return h.background(), err
 	}
-	h.op.Lock()
+	if err := h.op.lock(ctx); err != nil {
+		return h.background(), err
+	}
 	defer h.op.Unlock()
 	if h.closed {
 		return h.background(), agent.ErrCoreNotReady
@@ -531,19 +592,24 @@ func (h *macHost) setBackground(ctx context.Context, on bool) (backgroundState, 
 	if !bg.Supported {
 		return bg, errUnsupported
 	}
-	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
-	defer cancel()
 	var err error
+	var exit *agent.ExitStatus
 	if on {
 		if !l.CanEnableHosting {
 			return bg, errors.New("请先完成归还或处理本机冲突")
 		}
 		err = h.enable(ctx)
 	} else {
-		err = h.disable(ctx)
+		exit, err = h.disable(ctx)
+	}
+	if err == nil && h.restoreFailed && (exit == nil || exit.SystemStatus != "unconfirmed") {
+		h.restoreFailed = false
+		_ = os.Remove(restoreNotice(h.dir))
 	}
 	h.refresh()
-	return h.background(), err
+	bg = h.background()
+	bg.Exit = exit
+	return bg, err
 }
 func (h *macHost) enable(ctx context.Context) error {
 	status := h.service.status()
@@ -572,6 +638,9 @@ func (h *macHost) enable(ctx context.Context) error {
 			return agent.ErrCoreLocked
 		}
 		release()
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		if err = h.service.register(); err != nil {
 			return err
 		}
@@ -603,19 +672,21 @@ func (h *macHost) enable(ctx context.Context) error {
 	}
 	return nil
 }
-func (h *macHost) disable(ctx context.Context) error {
+func (h *macHost) disable(ctx context.Context) (*agent.ExitStatus, error) {
 	if h.client == nil {
 		if h.service.status() == "enabled" {
-			return errors.New("无法连接后台，请先在系统设置中关闭后台运行")
+			return nil, errors.New("无法连接后台，请先在系统设置中关闭后台运行")
 		}
 		if err := h.startSession(ctx); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	if _, err := h.stopHosting(ctx); err != nil {
-		return err
+	r, err := h.stopHosting(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return h.unregister(ctx)
+	r = withStopExit(r, h.stopSystem(ctx))
+	return &r.Exit, nil
 }
 func (h *macHost) stopHosting(ctx context.Context) (agent.StopResult, error) {
 	if h.stopID == "" {
@@ -638,9 +709,13 @@ func (h *macHost) stopHosting(ctx context.Context) (agent.StopResult, error) {
 		return r, errors.New("尚未确认停止，请先处理本机冲突")
 	}
 	h.stopID = ""
+	h.publish(pushEvent{"snapshot", r.Snapshot})
 	return r, nil
 }
 func (h *macHost) unregister(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	status := h.service.status()
 	if status == "enabled" || status == "requiresApproval" {
 		if err := h.service.unregister(); err != nil {
@@ -652,4 +727,18 @@ func (h *macHost) unregister(ctx context.Context) error {
 	}
 	h.detach()
 	return h.waitChild(ctx)
+}
+
+func (h *macHost) stopSystem(ctx context.Context) string {
+	if err := h.unregister(ctx); err != nil {
+		h.refresh()
+		return "unconfirmed"
+	}
+	switch h.service.status() {
+	case "notRegistered":
+		return "disabled"
+	case "unsupported":
+		return "not_applicable"
+	}
+	return "unconfirmed"
 }

@@ -8,7 +8,7 @@ import (
 	"net"
 	"slices"
 	"strconv"
-	"sync"
+
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
@@ -23,7 +23,7 @@ type wireMessage struct {
 type ipcClient struct {
 	conn    *net.UnixConn
 	hello   agent.Hello
-	serial  sync.Mutex
+	serial  operationGate
 	seq     int
 	replies chan wireMessage
 	done    chan struct{}
@@ -49,6 +49,10 @@ func dialIPC(ctx context.Context, path string, parent bool, emit func(pushEvent)
 	raw, _ := json.Marshal(map[string]any{"protocolVersion": 2, "schemaVersion": agent.SnapshotSchemaVersion, "clientType": "desktop", "clientBuild": appBuildNumber(), "sessionParent": parent})
 	data, err := c.request(ctx, "hello", raw)
 	h := &c.hello
+	if ctx.Err() != nil {
+		conn.Close()
+		return nil, ctx.Err()
+	}
 	if err != nil || json.Unmarshal(data, h) != nil || !compatibleHello(*h) || (h.HostMode != "background" && h.HostMode != "session") || parent && h.HostMode != "session" {
 		conn.Close()
 		return nil, errIncompatible
@@ -101,7 +105,7 @@ func (c *ipcClient) read(negotiated <-chan struct{}, emit func(pushEvent)) {
 				return
 			}
 			refreshGrantDisplay(&s)
-			data = s
+			data = pushSnapshot(s, msg.Data)
 		case "update_progress":
 			var p agent.UpdateProgress
 			if json.Unmarshal(msg.Data, &p) != nil {
@@ -115,16 +119,30 @@ func (c *ipcClient) read(negotiated <-chan struct{}, emit func(pushEvent)) {
 	}
 }
 func (c *ipcClient) request(ctx context.Context, method string, raw json.RawMessage) (json.RawMessage, error) {
-	c.serial.Lock()
+	if err := c.serial.lock(ctx); err != nil {
+		return nil, err
+	}
 	defer c.serial.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	c.seq++
 	id := strconv.Itoa(c.seq)
-	_ = c.conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	deadline := time.Now().Add(3 * time.Second)
+	if until, ok := ctx.Deadline(); ok && until.Before(deadline) {
+		deadline = until
+	}
+	_ = c.conn.SetWriteDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { c.conn.Close() })
+	defer stop()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if json.NewEncoder(c.conn).Encode(map[string]any{"id": id, "method": method, "params": raw}) != nil {
 		c.conn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, agent.ErrCoreNotReady
 	}
 	select {
@@ -132,6 +150,9 @@ func (c *ipcClient) request(ctx context.Context, method string, raw json.RawMess
 		c.conn.Close()
 		return nil, ctx.Err()
 	case <-c.done:
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, agent.ErrCoreNotReady
 	case r := <-c.replies:
 		if r.ID != id {
@@ -146,6 +167,9 @@ func (c *ipcClient) request(ctx context.Context, method string, raw json.RawMess
 }
 func (c *ipcClient) Call(ctx context.Context, m string, raw json.RawMessage) (any, error) {
 	if !slices.Contains(c.hello.SupportedMethods, m) {
+		if requiresCapability(m) {
+			return nil, errUpgradeHelper
+		}
 		// A 0.5.0 helper can outlive the upgrade. It still hosts, so keep it.
 		if m == "exclusive_secret" || m == "refresh_exclusive" {
 			return nil, errors.New("后台仍是旧版本，请重启电脑后再查看")
@@ -174,7 +198,7 @@ func refreshGrantDisplay(s *agent.LocalSnapshot) {
 	v := agent.BuildSnapshotView(*s, time.Now())
 	s.View.SwitcherItems = v.SwitcherItems
 	isExpiry := func(n agent.DesktopNotice) bool { return n.ID == "grant_expiring" }
-	notices := slices.DeleteFunc(s.View.Notices, isExpiry)
+	notices := slices.DeleteFunc(slices.Clone(s.View.Notices), isExpiry)
 	if i := slices.IndexFunc(v.Notices, isExpiry); i >= 0 {
 		n := v.Notices[i]
 		at := slices.IndexFunc(notices, func(other agent.DesktopNotice) bool { return other.Priority > n.Priority })
@@ -190,7 +214,7 @@ func refreshGrantDisplay(s *agent.LocalSnapshot) {
 // display or to use as confirmation of a completed stop.
 func decodeIPCResult(method string, data json.RawMessage) (any, error) {
 	switch method {
-	case "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report", "export_diagnostics", "check_update", "apply_update":
+	case "get_report_outbox", "delete_queued_report", "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report", "export_diagnostics", "check_update", "apply_update":
 		return data, nil
 	case "exclusive_secret":
 		var secret store.ExclusiveSecret
