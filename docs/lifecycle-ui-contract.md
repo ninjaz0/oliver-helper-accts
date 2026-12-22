@@ -26,7 +26,7 @@
 
 RC2 由两个窗口共用 `desktop_transition` 提示。等待应用退出时显示「重试」或「重试清理」，普通切换可选「稍后」，重新打开窗口后恢复提示。重开失败时显示「打开 ChatGPT」。这些操作调用 `retry_desktop`，按后台当前阶段执行，不从前端接收应用路径或凭据。等待期间保留归还数据，隐藏重复的进度卡和暂清提示。文件归属冲突优先于应用退出提示。
 
-在 Windows 上，外部关闭请求可能跳过 ChatGPT 的运行任务确认，等待提示需说明重试会重启并中断任务，也可按 `Ctrl+Q` 退出。ChatGPT 正在运行且本机尚未托管时，`view.restartsDesktop` 为真。独享账号卡在「一键上号」下方说明会重启，其他用户看到最低优先级的 `desktop_restart` 提示。
+在 Windows 上，外部关闭请求可能跳过 ChatGPT 的运行任务确认，等待提示需说明重试会重启并中断任务，也可按 `Ctrl+Q` 退出。ChatGPT 正在运行且本机尚未托管时，`view.restartsDesktop` 为真。独享账号卡在「一键上号」下方说明会重启，其他用户看到最低优先级的 `desktop_restart` 提示。已经托管时 `view.restoreRestartsDesktop` 为真：添加、移除凭据目录或更换主目录、恢复原登录和退出登录前，须在确认框说明会重启并中断任务，取消则不做任何改动。
 
 ## 2. 桌面状态：`get_desktop_state().background`
 

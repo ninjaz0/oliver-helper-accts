@@ -349,7 +349,7 @@ function renderEnv(snap, v) {
     h('div', { class: 'env-row__end' },
       moreButton(() => [
         ...(x.isPrimary ? [] : [{ label: '设为主目录', icon: 'star', disabled: locked || !x.canSetPrimary,
-          onSelect: () => op('homes', () => call('update_codex_homes', { homes: [x.path, ...paths.filter((p) => p !== x.path)] })) }]),
+          onSelect: () => setPrimaryHome(x, paths) }]),
         ...(isMac() ? [{ label: dedicated.includes(x.path) ? '取消专用托管目录' : '标记为专用托管目录（启用旧版估算）', icon: 'folder',
           disabled: locked || !snap,
           onSelect: () => op('dedicated', () => call('update_preferences', {
@@ -371,8 +371,22 @@ function renderEnv(snap, v) {
   })));
 }
 
+// Every change of the directories puts the original login back first. Where
+// ChatGPT cannot ask about running tasks itself, that ends them unasked.
+const restarts = () => !!session.view?.restoreRestartsDesktop;
+const withRestart = (body) => body + (restarts() ? '会重启 ChatGPT，运行中的任务会中断。' : '');
+
+async function confirmRestart(title, confirmLabel) {
+  return !restarts() || confirmDialog({ title, body: withRestart('更改目录后会继续托管当前账号。'), confirmLabel });
+}
+
+async function setPrimaryHome(x, paths) {
+  if (!await confirmRestart('更换主目录？', '更换')) return;
+  op('homes', () => call('update_codex_homes', { homes: [x.path, ...paths.filter((p) => p !== x.path)] }));
+}
+
 async function removeHome(x, paths) {
-  const ok = await confirmDialog({ title: '移除这个凭据目录？', body: '不再管理该目录，目录里的文件不会被删除。', confirmLabel: '移除', danger: true });
+  const ok = await confirmDialog({ title: '移除这个凭据目录？', body: withRestart('不再管理该目录，目录里的文件不会被删除。'), confirmLabel: '移除', danger: true });
   if (ok) op('homes', () => call('update_codex_homes', { homes: paths.filter((p) => p !== x.path) }));
 }
 
@@ -385,11 +399,12 @@ async function addHome(paths) {
     return;
   }
   if (!res || res.cancelled || !res.path || paths.includes(res.path)) return;
+  if (!await confirmRestart('添加这个凭据目录？', '添加')) return;
   op('home:add', () => call('update_codex_homes', { homes: [...paths, res.path] }));
 }
 
 async function doRestore() {
-  const ok = await confirmDialog({ title: '恢复原登录？', body: '将退出当前托管并恢复接管前的本机登录。', confirmLabel: '恢复' });
+  const ok = await confirmDialog({ title: '恢复原登录？', body: withRestart('将退出当前托管并恢复接管前的本机登录。'), confirmLabel: '恢复' });
   if (ok) op('restore', () => call('restore_personal'));
 }
 
@@ -633,7 +648,7 @@ async function exportDiagnostics() {
 }
 
 async function doLogout() {
-  const ok = await confirmDialog({ title: '退出登录？', body: '退出后将恢复原登录并释放当前设备名额。', confirmLabel: '退出登录', danger: true });
+  const ok = await confirmDialog({ title: '退出登录？', body: withRestart('退出后将恢复原登录并释放当前设备名额。'), confirmLabel: '退出登录', danger: true });
   if (ok) op('logout', () => call('logout'));
 }
 

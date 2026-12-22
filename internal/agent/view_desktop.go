@@ -155,6 +155,7 @@ func (v *SnapshotView) buildDesktop(s LocalSnapshot, now time.Time) {
 		}
 	}
 	v.RestartsDesktop = desktopCannotAsk && s.Enrolled && s.DesktopRunning && v.Lifecycle.CanEnableHosting && s.ActiveAccount.Source != "cloud"
+	v.RestoreRestartsDesktop = desktopCannotAsk && s.Enrolled && s.DesktopRunning && s.ActiveAccount.Source == "cloud"
 	if v.Notices == nil {
 		v.Notices = v.desktopNotices(s, now)
 	} else if v.RestartsDesktop && v.ExclusiveState == nil {

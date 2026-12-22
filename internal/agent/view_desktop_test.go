@@ -551,6 +551,9 @@ func TestDesktopWarnsAboutTasksWhereItCannotAsk(t *testing.T) {
 			if warned := len(v.Notices) == 1 && strings.Contains(v.Notices[0].Text, "中断"); warned != want {
 				t.Errorf("%s, cannotAsk=%v: %+v", name, desktopCannotAsk, v.Notices)
 			}
+			if v.RestoreRestartsDesktop != (name == "hosting" && desktopCannotAsk) {
+				t.Errorf("%s, cannotAsk=%v: restoring restarts: %v", name, desktopCannotAsk, v.RestoreRestartsDesktop)
+			}
 			tc.s.ExclusiveState = &store.ExclusiveState{UserKind: store.UserKindExclusive}
 			if v = BuildSnapshotView(tc.s, time.Now()); v.RestartsDesktop != (want && name == "idle") || name == "idle" && len(v.Notices) != 0 {
 				t.Errorf("exclusive %s, cannotAsk=%v: %v %+v", name, desktopCannotAsk, v.RestartsDesktop, v.Notices)
