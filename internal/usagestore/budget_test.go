@@ -208,7 +208,7 @@ func TestBudgetWeightedPrecisionAndUnknown(t *testing.T) {
 			v.Model = "new-model"
 		}
 		budgetIngest(t, s, "t", "d", g, v)
-		if got := totals(t, s, w)[0]; !got.Unknown {
+		if got := totals(t, s, w)[0]; !got.Unknown || got.UnknownReason != budget.ReasonMissingWeight {
 			t.Fatalf("unpriced %d %+v", i, got)
 		}
 	}
@@ -287,5 +287,33 @@ func TestBudgetMeterFailureIsAtomic(t *testing.T) {
 	budgetIngest(t, s, "t", "d", g, req.Events...)
 	if got := totals(t, s, budget.Window{TenantID: "t", Scope: "account", TargetID: "a"})[0]; got.Used != 6 || got.Revision != 1 {
 		t.Fatal(got)
+	}
+}
+
+func TestRadarWindowRebaseAndReasons(t *testing.T) {
+	s := newStore(t)
+	start := baseNow.Add(-time.Minute).UnixMilli() + 17
+	g := GrantAuth{Kind: "share", AccountID: "a", ActiveFromMs: start - 1}
+	c := &budget.Calibration{Radar: &budget.Quote{PriceVersion: 1}, PriceVersion: 1}
+	w := budget.Window{TenantID: "t", Scope: "account", TargetID: "a", FromMs: start, ToMs: start + 2, Calibration: c, Generation: s.BudgetGeneration()}
+	if v := totals(t, s, w)[0]; !v.Unknown || v.UnknownReason != budget.ReasonMissingBaseline {
+		t.Fatal(v)
+	}
+	c.Capacity, c.Ready = 1, true
+	if v := totals(t, s, w)[0]; !v.Unknown || v.UnknownReason != budget.ReasonMissingPrice {
+		t.Fatal(v)
+	}
+	c.Prices = &budget.PriceBook{Version: 1, Models: map[string][]budget.Band{"gpt-5/standard": {{Price: [4]int64{100000, 100000, 100000, 100000}}}}}
+	for _, d := range []int64{2, 1, -1, 0} {
+		budgetIngest(t, s, "t", "d", g, mkEvent(time.UnixMilli(start+d).String(), "g", time.UnixMilli(start+d), 1, 10, 5))
+	}
+	got := totals(t, s, w)[0]
+	if got.Unknown || got.Used != 4 {
+		t.Fatal(got)
+	}
+	w.Previous = &got
+	w.FromMs++
+	if v := totals(t, s, w)[0]; v.Unknown || v.Used != 2 {
+		t.Fatal(v)
 	}
 }

@@ -3,12 +3,15 @@ package agentusage
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/usage"
 )
 
 func TestCursorAndOutboxRollbackTogether(t *testing.T) {
@@ -200,5 +203,273 @@ func TestSessionResumesAfterSwitchBack(t *testing.T) {
 	f.step(2)
 	if len(f.batches) != 2 || f.batches[1].Events[0].GrantID != a.GrantID {
 		t.Errorf("return to A: got batches=%d, health=%s", len(f.batches), f.Snapshot().State)
+	}
+}
+
+func TestFairContinuationAcrossTreesAndHomes(t *testing.T) {
+	f := newFixture(t)
+	other := t.TempDir()
+	e := f.evidence
+	e.Homes = append(e.Homes, other)
+	f.PublishEvidence(e)
+	f.step(0)
+	for i := range MaxRoundFiles + 1 {
+		f.write(fmt.Sprintf("a/%03d", i), meta+f.event(fmt.Sprint(i), 1))
+	}
+	last := f.write("z", meta+f.event("last", 1))
+	for _, dir := range []string{filepath.Join(f.root, "archived_sessions", "nested"), filepath.Join(other, "sessions")} {
+		check(t, os.MkdirAll(dir, 0700))
+		check(t, os.WriteFile(filepath.Join(dir, "test.jsonl"), []byte(meta+f.event(filepath.Base(dir), 1)), 0600))
+	}
+	z := filepath.Join(other, "sessions", "zz.jsonl.zst")
+	check(t, os.WriteFile(z, []byte("compressed"), 0600))
+	check(t, os.Chtimes(z, f.now, f.now))
+	f.step(2)
+	st := f.Snapshot()
+	if st.BacklogFiles != 4 || st.CoverageGapReason != "scan_budget" || st.OldestPendingAt != f.now.UTC().Format(time.RFC3339) || f.compressed != 1 {
+		t.Fatal(st, f.compressed)
+	}
+	b, err := json.Marshal(st)
+	check(t, err)
+	for _, k := range []string{"backlogFiles", "oldestPendingAt", "coverageGapReason"} {
+		if !bytes.Contains(b, []byte(k)) {
+			t.Fatal(string(b))
+		}
+	}
+	for i := range MaxRoundFiles {
+		f.write(fmt.Sprintf("a/%03d", i), f.event(fmt.Sprintf("again%d", i), 1))
+	}
+	f.step(2)
+	for _, p := range []string{last, filepath.Join(f.root, "archived_sessions", "nested", "test.jsonl"), filepath.Join(other, "sessions", "test.jsonl")} {
+		key, _, info, err := FileIdentity(p)
+		check(t, err)
+		var offset int64
+		check(t, f.db.QueryRow("SELECT committed_offset FROM rollout_cursors WHERE file_key=?", key).Scan(&offset))
+		if offset != info.Size() {
+			t.Fatal(p, offset)
+		}
+	}
+	f.step(2)
+	if st = f.Snapshot(); st.BacklogFiles != 0 || st.OldestPendingAt != "" || st.CoverageGapReason != "" || f.compressed != 1 {
+		t.Fatal(st)
+	}
+}
+
+func TestOversizedFileYieldsToSibling(t *testing.T) {
+	f := newFixture(t)
+	f.step(0)
+	f.write("a", meta+strings.Repeat("x", MaxRoundBytes+500)+"\n"+f.event("big", 1))
+	f.write("z", meta+f.event("small", 1))
+	f.step(2)
+	if got := f.Snapshot(); got.BacklogFiles != 2 || got.CoverageGapReason != "scan_budget" {
+		t.Fatal(got)
+	}
+	f.step(2)
+	if len(f.batches) != 1 || len(f.batches[0].Events) != 1 {
+		t.Fatal(f.batches)
+	}
+	id, err := usage.EventIDForResponse(f.key, "small")
+	check(t, err)
+	if f.batches[0].Events[0].EID != usage.EncodeEID(id) {
+		t.Fatal(f.batches)
+	}
+	f.step(2)
+	if len(f.batches) != 2 || f.Snapshot().BacklogFiles != 0 {
+		t.Fatal(f.batches, f.Snapshot())
+	}
+}
+
+func TestScanLocalErrorAndParseRecovery(t *testing.T) {
+	f := newFixture(t)
+	f.step(0)
+	bad := filepath.Join(f.root, "archived_sessions")
+	check(t, os.WriteFile(bad, []byte("not a directory"), 0600))
+	f.write("ok", meta+f.event("healthy", 1))
+	f.step(2)
+	if len(f.batches) != 1 || f.Snapshot().CoverageGapReason != "file_unreadable" {
+		t.Fatal(f.batches, f.Snapshot())
+	}
+	check(t, os.Remove(bad))
+	f.write("broken", meta+"{\"type\":\"token_usage_record\",bad}\n")
+	f.write("ok", f.event("healthy2", 1))
+	f.step(2)
+	if st := f.Snapshot(); len(f.batches) != 2 || st.CoverageGapReason != "parse_gap" || st.UnknownFormat != 1 || st.State == usage.StateActive {
+		t.Fatal(st)
+	}
+	f.step(2)
+	if st := f.Snapshot(); st.State != usage.StateActive || st.CoverageGapReason != "" {
+		t.Fatal(st)
+	}
+}
+
+func TestSameSizeAndTimeReplacedInPlace(t *testing.T) {
+	f := newFixture(t)
+	f.step(0)
+	p := f.write("a", meta+f.event("first", 1))
+	info, err := os.Stat(p)
+	check(t, err)
+	f.step(2)
+	check(t, os.WriteFile(p, []byte(meta+f.event("other", 1)), 0600))
+	check(t, os.Chtimes(p, info.ModTime(), info.ModTime()))
+	f.step(2)
+	if len(f.batches) != 2 {
+		t.Fatal(f.batches)
+	}
+}
+
+func TestFrozenContinuation(t *testing.T) {
+	for _, mode := range []string{"restart", "changed", "other-tenant", "replaced-home"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFixture(t)
+			f.cfg.ScanInterval = time.Minute
+			f.SetLocalOptions(LocalOptions{LegacyEstimation: true})
+			f.step(0)
+			for i := range MaxRoundFiles + 1 {
+				f.write(fmt.Sprintf("%03d", i), meta+f.event(fmt.Sprint(i), 1))
+			}
+			f.write("legacy", legacyMeta+f.event("unowned", 1))
+			f.step(15)
+			f.PublishEvidence(Evidence{RunID: "run", Revision: 2})
+			f.step(1)
+			if st := f.Snapshot(); st.BacklogFiles != 2 || st.CoverageGapReason != "closing_incomplete" || len(f.batches) != 1 || len(f.batches[0].Events) != 64 {
+				t.Fatal(st, len(f.batches))
+			}
+			f.write("064", f.event("backdated", -10))
+			f.write("new", meta+f.event("new", -10))
+			switch mode {
+			case "restart":
+				f.close()
+				f.session = &session{Runtime: f.Runtime, status: f.initial()}
+				f.PublishEvidence(Evidence{RunID: "restart", Revision: 1})
+				check(t, f.open())
+			case "changed":
+				f.PublishEvidence(Evidence{RunID: "run", Revision: 3})
+			case "other-tenant":
+				f.client.TenantID = "elsewhere"
+			case "replaced-home":
+				old := filepath.Join(t.TempDir(), "old")
+				check(t, os.Rename(f.root, old))
+				check(t, os.MkdirAll(f.root, 0700))
+				check(t, os.Rename(filepath.Join(old, "sessions"), filepath.Join(f.root, "sessions")))
+			}
+			f.step(2)
+			f.step(60)
+			if mode == "restart" {
+				if len(f.batches) != 2 || len(f.batches[1].Events) != 1 || f.batches[1].Events[0].GrantID != "grant" {
+					t.Fatal(f.batches)
+				}
+			} else if len(f.batches) != 1 {
+				t.Fatal(mode, len(f.batches))
+			}
+			if f.settle != nil {
+				t.Fatal("unexpected continuation")
+			}
+		})
+	}
+}
+
+func TestFilePermissionFailureRetainsOffset(t *testing.T) {
+	f := newFixture(t)
+	f.step(0)
+	p := f.write("a", meta+f.event("first", 1))
+	f.step(2)
+	info, err := os.Stat(p)
+	check(t, err)
+	f.write("a", f.event("recover", 1))
+	f.write("b", meta+f.event("sibling", 1))
+	check(t, os.Chmod(p, 0))
+	defer os.Chmod(p, 0600)
+	if probe, err := OpenReadShared(p); err == nil {
+		probe.Close()
+		t.Skip("host can read mode 000")
+	}
+	f.step(2)
+	if st := f.Snapshot(); len(f.batches) != 2 || st.CoverageGapReason != "file_unreadable" {
+		t.Fatal(st, len(f.batches))
+	}
+	check(t, os.Chmod(p, 0600))
+	key, _, _, err := FileIdentity(p)
+	check(t, err)
+	var off int64
+	check(t, f.db.QueryRow("SELECT committed_offset FROM rollout_cursors WHERE file_key=?", key).Scan(&off))
+	if off != info.Size() {
+		t.Fatal(off)
+	}
+	f.step(2)
+	f.step(2)
+	if len(f.batches) != 3 || len(f.batches[2].Events) != 1 || f.Snapshot().CoverageGapReason != "" {
+		t.Fatal(f.batches, f.Snapshot())
+	}
+}
+
+func TestShutdownFreezesLargeFileAcrossRestart(t *testing.T) {
+	f := newFixture(t)
+	f.cfg.ScanInterval = time.Minute
+	f.step(0)
+	f.write("large", meta+strings.Repeat("x", MaxRoundBytes+1000)+"\n"+f.event("inside", 2))
+	f.step(15)
+	f.PublishEvidence(Evidence{RunID: "run", Revision: 2})
+	f.finishIdle()
+	if f.settle == nil || !f.settle.Frozen || f.Snapshot().CoverageGapReason != "closing_incomplete" {
+		t.Fatal(f.Snapshot())
+	}
+	f.write("large", f.event("outside", -1))
+	f.close()
+	f.session = &session{Runtime: f.Runtime, status: f.initial()}
+	check(t, f.open())
+	f.step(2)
+	f.step(2)
+	f.step(2)
+	if f.settle != nil || len(f.batches) != 1 || len(f.batches[0].Events) != 1 || f.batches[0].Events[0].LoggedMs != f.evidence.StartedAt.Add(2*time.Second).UnixMilli() {
+		t.Fatal(f.batches, f.Snapshot())
+	}
+}
+
+func TestClosingCancelledDuringRead(t *testing.T) {
+	f := newFixture(t)
+	f.step(0)
+	f.step(2)
+	f.PublishEvidence(Evidence{RunID: "run", Revision: 2})
+	tail := f.closing(f.prev, f.ev.Load(), f.confirmedHomes, f.now)
+	r := round{session: f.session, ctx: t.Context(), tail: tail}
+	reader := checkedReader{&r, strings.NewReader("abc")}
+	var buf [1]byte
+	_, err := reader.Read(buf[:])
+	check(t, err)
+	f.PublishEvidence(f.evidence)
+	if n, err := reader.Read(buf[:]); n != 0 || err != errChanged {
+		t.Fatal(n, err)
+	}
+}
+
+func TestUnknownProcessBreaksEstimateWindow(t *testing.T) {
+	f := newFixture(t)
+	f.SetLocalOptions(LocalOptions{LegacyEstimation: true})
+	known := true
+	f.cfg.HasStaleProcess = func(time.Time) (bool, bool) { return false, known }
+	f.step(0)
+	known = false
+	f.write("old", legacyMeta+f.event("unknown", 1))
+	f.write("high", meta+f.event("verified", 1))
+	f.step(2)
+	known = true
+	f.write("late", legacyMeta+f.event("earlier", -1))
+	f.step(2)
+	f.write("new", legacyMeta+f.event("later", 1))
+	f.step(2)
+	if len(f.batches) != 2 || len(f.batches[0].Events) != 1 || f.batches[0].Events[0].Quality != usage.QualityObservedHigh || f.batches[1].Events[0].Quality != usage.QualityObservedEstimated {
+		t.Fatal(f.batches)
+	}
+}
+
+func TestParseWarningDoesNotPoisonLaterReports(t *testing.T) {
+	f := newFixture(t)
+	f.cfg.StatusInterval = time.Second
+	f.step(0)
+	f.write("broken", meta+"{\"type\":\"token_count\",bad}\n")
+	f.step(2)
+	f.step(2)
+	if len(f.reports) != 3 || f.reports[1].UnknownFormat != 1 || f.reports[2].UnknownFormat != 0 || f.reports[2].State != usage.StateActive || f.Snapshot().UnknownFormat != 1 {
+		t.Fatal(f.reports, f.Snapshot())
 	}
 }

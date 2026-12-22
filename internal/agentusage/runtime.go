@@ -3,13 +3,10 @@ package agentusage
 import (
 	"context"
 	"database/sql"
-	"io"
 	"os"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -129,6 +126,7 @@ func (r *Runtime) publish(st StatusSnapshot) {
 	old := r.published.Swap(&st)
 	// Avoid rebuilding the desktop inventory for each second of coverage.
 	if old.State != st.State || old.PartialReason != st.PartialReason || old.LastSyncAt != st.LastSyncAt || old.PendingOutbox != st.PendingOutbox ||
+		old.BacklogFiles != st.BacklogFiles || old.OldestPendingAt != st.OldestPendingAt || old.CoverageGapReason != st.CoverageGapReason ||
 		old.LastError != st.LastError || old.EnabledByServer != st.EnabledByServer || old.NeedsNewSession != st.NeedsNewSession ||
 		old.LegacyEstimation != st.LegacyEstimation || !slices.Equal(old.DedicatedHomes, st.DedicatedHomes) ||
 		!slices.Equal(old.AutoDowngradedHomes, st.AutoDowngradedHomes) {
@@ -225,6 +223,11 @@ func (r *Runtime) serve(ctx context.Context, panics *int) (panicked bool) {
 		r.fail(usage.StatePartial, "storage_unavailable")
 		return false
 	}
+	defer func() {
+		if ctx.Err() != nil {
+			s.finishIdle()
+		}
+	}()
 	// Sleep relative to completion. A fixed ticker can land a few microseconds
 	// before a deadline and accidentally skip an entire probe.
 	tick := min(r.cfg.ProbeInterval, r.cfg.ScanInterval, r.cfg.UploadInterval, r.cfg.StatusInterval, r.cfg.ConfigInterval)
@@ -243,11 +246,15 @@ func (r *Runtime) serve(ctx context.Context, panics *int) (panicked bool) {
 		} else {
 			*panics = 0
 		}
+		delay := tick
+		if s.settle != nil && s.settle.Due.After(r.cfg.Now()) {
+			delay = min(delay, s.settle.Due.Sub(r.cfg.Now()))
+		}
 		select {
 		case <-ctx.Done():
 			return false
 		case <-r.wake:
-		case <-time.After(tick):
+		case <-time.After(delay):
 		}
 	}
 	return false
@@ -265,7 +272,7 @@ func (s *session) guardRun() error {
 	if _, err := s.db.Exec("CREATE TEMP TABLE usage_writer AS SELECT v AS id FROM main.meta WHERE k='run_id'"); err != nil {
 		return err
 	}
-	for _, table := range []string{"ns_stats", "usage_outbox", "rollout_cursors", "auth_coverage", "home_flags", "meta"} {
+	for _, table := range []string{"ns_stats", "usage_outbox", "scan_queue", "rollout_cursors", "auth_coverage", "home_flags", "meta"} {
 		for _, op := range []string{"INSERT", "UPDATE", "DELETE"} {
 			if _, err := s.db.Exec(`CREATE TEMP TRIGGER guard_` + table + "_" + op + ` BEFORE ` + op + ` ON main.` + table + `
  WHEN NOT EXISTS (SELECT 1 FROM main.meta WHERE k='run_id' AND v=(SELECT id FROM usage_writer))
@@ -289,10 +296,15 @@ func (s *session) tick(ctx context.Context) error {
 	// Resolving the client locks the Core and rebuilds TLS. A queue may
 	// survive a restart, so check it even when no grant is active.
 	evNow := s.ev.Load()
-	if s.settle != nil && !sameEvidence(evNow, s.settle.stopped) {
-		s.settle = nil
+	if s.settle != nil && (!s.settle.matches(evNow) || !s.cfg.Now().Before(s.settle.Expires)) {
+		if !s.settle.matches(evNow) {
+			s.status.BacklogFiles, s.status.OldestPendingAt, s.status.CoverageGapReason = 0, "", ""
+		}
+		if err := s.saveClosing(nil); err != nil {
+			return err
+		}
 	}
-	settleDue := s.settle != nil && !s.cfg.Now().Before(s.settle.due)
+	settleDue := s.settle != nil && !s.cfg.Now().Before(s.settle.Due)
 	grant := prior != nil || evNow.valid(s.cfg.Now(), s.cfg.NowMono())
 	var pending bool
 	if !grant && s.cfg.HTTPProvider != nil {
@@ -311,7 +323,7 @@ func (s *session) tick(ctx context.Context) error {
 			enrolled = namespace(c.ServerURL, c.TenantID, c.DeviceID)
 		}
 		c.OK = enrolled != ""
-		if c.OK && !grant && !(settleDue && enrolled == s.ns) {
+		if c.OK && !grant && !(settleDue && enrolled == s.settle.Namespace) {
 			if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM usage_outbox WHERE target_ns=? AND state=0)", enrolled).Scan(&c.OK); err != nil {
 				return err
 			}
@@ -321,6 +333,12 @@ func (s *session) tick(ctx context.Context) error {
 		return err
 	}
 	now := s.cfg.Now()
+	if s.settle != nil && enrolled != "" && enrolled != s.settle.Namespace {
+		if err := s.saveClosing(nil); err != nil {
+			return err
+		}
+		settleDue = false
+	}
 	if enrolled != "" && enrolled != s.ns {
 		if err := s.bind(enrolled); err != nil {
 			return err
@@ -351,29 +369,24 @@ func (s *session) tick(ctx context.Context) error {
 		}
 		homes = nil
 	}
+	if prior != nil && s.prev == nil && sameEvidence(ev, s.ev.Load()) && !ev.valid(now, s.cfg.NowMono()) &&
+		s.status.EnabledByServer && len(s.key) > 0 &&
+		namespace(prior.ServerURL, prior.TenantID, prior.DeviceID) == s.ns {
+		if ev == nil || !ev.Active {
+			tail := s.closing(prior, ev, confirmed, now)
+			if err := s.scanClosed(ctx, tail, now); err != nil {
+				return err
+			}
+		}
+	}
 	if c.OK && !now.Before(s.retry) && !now.Before(s.nextConfig) {
 		if err := s.config(ctx, c, now); err != nil {
 			return err
 		}
 	}
-	if prior != nil && s.prev == nil && c.OK && sameEvidence(ev, s.ev.Load()) && !ev.valid(now, s.cfg.NowMono()) &&
-		s.status.EnabledByServer && len(s.key) > 0 &&
-		namespace(prior.ServerURL, prior.TenantID, prior.DeviceID) == s.ns {
-		tail := &closingScan{prior: prior, stopped: ev, homes: confirmed, due: now.Add(time.Duration(usage.LegacyPendingIdleMs) * time.Millisecond)}
-		if err := s.scanClosed(ctx, tail, now); err != nil {
+	if settleDue && s.settle != nil && c.OK && s.status.EnabledByServer && len(s.key) > 0 {
+		if err := s.scanClosed(ctx, s.settle, now); err != nil {
 			return err
-		}
-		if len(tail.pending) != 0 {
-			s.settle = tail
-		}
-	} else if settleDue {
-		tail := s.settle
-		s.settle = nil
-		if c.OK && s.status.EnabledByServer && len(s.key) != 0 && sameEvidence(ev, tail.stopped) &&
-			namespace(tail.prior.ServerURL, tail.prior.TenantID, tail.prior.DeviceID) == s.ns {
-			if err := s.scanClosed(ctx, tail, now); err != nil {
-				return err
-			}
 		}
 	}
 	if scan {
@@ -407,67 +420,6 @@ func (s *session) tick(ctx context.Context) error {
 		s.sendStatus(ctx, c, now)
 	}
 	s.publish(s.status)
-	return nil
-}
-
-type closingScan struct {
-	prior, stopped *Evidence
-	homes          []home
-	due            time.Time
-	pending        map[string]bool
-}
-
-// A stop can fall between the last successful probe and the next scan.
-// One delayed pass is restricted to files with a confirmed pending legacy
-// event, allowing a matching response record to supersede it before flush.
-// Only the frozen intervals in SQL can authorize an event. Never estimate
-// legacy events based on a process check performed after handback.
-func (s *session) scanClosed(ctx context.Context, tail *closingScan, now time.Time) error {
-	closed := *s
-	closed.prev = tail.prior // creator identity for cursor redaction only
-	r := round{session: &closed, ctx: ctx, files: map[string]bool{}, remaining: MaxRoundBytes, only: tail.pending}
-	if r.only == nil {
-		tail.pending = make(map[string]bool)
-		r.pending = tail.pending
-	}
-	for _, h := range tail.homes {
-		if !h.initialized || h.from >= h.to {
-			continue
-		}
-		if _, link, err := DirIdentity(h.path); link || err != nil {
-			continue
-		}
-		h.downgraded = true
-		h.closedAt = h.to
-		// The parser's tail holdback uses observation time. attributeEvent
-		// separately enforces the last confirmed millisecond in auth_coverage.
-		h.to = now.UnixMilli()
-		for _, name := range []string{"sessions", "archived_sessions"} {
-			root := filepath.Join(h.path, name)
-			err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
-				if err != nil {
-					return err
-				}
-				if ctx.Err() != nil || !sameEvidence(s.ev.Load(), tail.stopped) {
-					return io.EOF
-				}
-				if entry.IsDir() {
-					if _, link, e := DirIdentity(path); link || e != nil || (path != root && name != "sessions") {
-						return filepath.SkipDir
-					}
-				} else if entry.Type().IsRegular() && strings.HasSuffix(path, ".jsonl") {
-					return r.file(h, path)
-				}
-				return nil
-			})
-			if err == io.EOF {
-				return nil
-			}
-			if err != nil && !os.IsNotExist(err) {
-				return err
-			}
-		}
-	}
 	return nil
 }
 
@@ -544,6 +496,8 @@ func (s *session) refresh(now time.Time) error {
 		st.PartialReason = "unconfirmed_coverage"
 	case st.NeedsNewSession:
 		st.PartialReason = "previous_account"
+	case st.CoverageGapReason != "":
+		st.PartialReason = st.CoverageGapReason
 	case s.compressed > 0:
 		st.PartialReason = "compressed_in_window"
 	default:

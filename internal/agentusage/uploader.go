@@ -23,13 +23,14 @@ type uploader struct {
 	nextConfig, nextUpload, nextStatus, retry time.Time
 	statusRetry, lastStatus                   time.Time
 	backoff                                   time.Duration
+	reportedOversize, reportedUnknown         int64
 	lastState, lastGrant, lastReason          string
 }
 
 func (s *session) bind(ns string) error {
 	s.uploader = uploader{ns: ns, limit: usage.MaxBatchEvents, interval: s.cfg.UploadInterval}
 	s.status = s.initial()
-	s.gap = 0
+	s.gap, s.compressed = 0, 0
 	var paused bool
 	if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM meta WHERE k=? AND v='1')", "paused:"+ns).Scan(&paused); err != nil {
 		return err
@@ -327,14 +328,17 @@ func (s *session) sendStatus(ctx context.Context, c HTTPClientSnapshot, now time
 		(s.lastState == st.State && s.lastGrant == grant && s.lastReason == st.PartialReason && now.Before(s.nextStatus)) {
 		return
 	}
+	// Snapshot diagnostics are cumulative. Report only new parse warnings
+	// since the last ACK so one damaged line cannot poison future samples.
 	report := usage.UsageStatusRequest{State: st.State, CollectorVersion: st.CollectorVersion, CoveredSeconds24h: st.CoveredSeconds24h,
-		GapNotManagedMin: int64(s.gap / time.Minute), OversizeLines: st.OversizeLines, UnknownFormat: st.UnknownFormat, DroppedOutbox: st.DroppedOutbox}
+		GapNotManagedMin: int64(s.gap / time.Minute), OversizeLines: st.OversizeLines - s.reportedOversize, UnknownFormat: st.UnknownFormat - s.reportedUnknown, DroppedOutbox: st.DroppedOutbox}
 	body, _ := json.Marshal(report)
 	ev := s.ev.Load()
 	// Failed reports use the independent status retry timer. Treating an
 	// attempt as a receipt could lose the full activation grace period.
 	switch s.request(ctx, c, now, "status", body, nil) {
 	case http.StatusOK, http.StatusNoContent:
+		s.reportedOversize, s.reportedUnknown = st.OversizeLines, st.UnknownFormat
 		s.lastStatus = now
 		s.nextStatus = now.Add(s.cfg.StatusInterval)
 		s.lastState, s.lastGrant, s.lastReason = st.State, grant, st.PartialReason

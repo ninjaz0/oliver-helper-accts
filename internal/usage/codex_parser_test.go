@@ -361,3 +361,44 @@ func TestForkedSettingsDoNotInheritParentTier(t *testing.T) {
 		t.Fatal(events)
 	}
 }
+
+func TestLateResponseAfterIdleAndRestart(t *testing.T) {
+	var s CodexParserState
+	parse(t, &s, metadata("")+legacy(1, 1))
+	if e := FlushPending(&s, 1000+LegacyPendingIdleMs, false); e == nil {
+		t.Fatal("idle slot not flushed")
+	}
+	reload := func() {
+		b, err := json.Marshal(s)
+		if err != nil || strings.Contains(string(b), "private-response") {
+			t.Fatal(err)
+		}
+		s = CodexParserState{}
+		if err = json.Unmarshal(b, &s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reload()
+	if events := parse(t, &s, record("private-response", 1)); len(events) != 0 || s.LedgerMode != LedgerRequest {
+		t.Fatal(events)
+	}
+	reload()
+	if events := parse(t, &s, record("private-response", 1)+legacy(2, 1)+record("distinct", 1)); len(events) != 1 || events[0].ResponseID != "distinct" {
+		t.Fatal(events)
+	}
+}
+
+func TestEqualCountsDifferentRequestTime(t *testing.T) {
+	for _, idle := range []bool{true, false} {
+		var s CodexParserState
+		parse(t, &s, metadata("")+legacy(1, 1))
+		if idle {
+			FlushPending(&s, 1000+LegacyPendingIdleMs, false)
+		}
+		later := strings.Replace(record("later", 1), stamp, "2026-01-01T00:05:00.125Z", 1)
+		events := parse(t, &s, later)
+		if len(events) == 0 || events[len(events)-1].ResponseID != "later" || (!idle && len(events) != 2) {
+			t.Fatal(events)
+		}
+	}
+}

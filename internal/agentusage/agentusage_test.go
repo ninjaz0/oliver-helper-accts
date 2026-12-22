@@ -718,7 +718,7 @@ func TestPendingAfterStop(t *testing.T) {
 			want := usage.SourceLegacyTokenCount
 			if followup {
 				f.write("a", f.event("confirmed-request", -3))
-				want = usage.SourceResponseRecord
+				// Even a matching backdated response is outside the frozen file.
 			}
 			f.step(30)
 			f.step(30)

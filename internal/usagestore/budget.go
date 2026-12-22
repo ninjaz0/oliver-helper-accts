@@ -55,9 +55,6 @@ func (s *Store) BudgetTotals(windows []budget.Window) ([]budget.Total, error) {
 	defer tx.Rollback()
 	cutoff := s.Now().UnixMilli() - retentionMs
 	for i, w := range windows {
-		if w.Generation != s.BudgetGeneration() {
-			w.Previous = nil
-		}
 		if out[i], err = windowTotal(tx, w, cutoff); err != nil {
 			return nil, err
 		}
@@ -78,14 +75,14 @@ func windowTotal(tx *sql.Tx, w budget.Window, cutoff int64) (budget.Total, error
 		return t, err
 	}
 	if erased > 0 && w.FromMs <= erased {
-		t.Unknown = true
+		t.Unknown, t.UnknownReason = true, budget.ReasonErased
 		return t, nil
 	}
 	if w.Calibration != nil && w.Calibration.Radar != nil {
 		return radarTotal(tx, w, t, cutoff)
 	}
 	if c := w.Calibration; c != nil && (!c.Ready || c.Capacity <= 0 || len(c.Weights) == 0) {
-		t.Unknown = true
+		t.Unknown, t.UnknownReason = true, budget.ReasonMissingBaseline
 		return t, nil
 	}
 
@@ -124,13 +121,21 @@ func windowTotal(tx *sql.Tx, w budget.Window, cutoff int64) (budget.Total, error
 			return t, err
 		}
 		weights, ok := weightsFor(w.Calibration, model, tier)
-		if partial || !ok {
-			t.Unknown = true
+		if partial {
+			t.Unknown, t.UnknownReason = true, budget.ReasonIncompleteWindow
+			continue
+		}
+		if !ok {
+			if !t.Unknown {
+				t.Unknown, t.UnknownReason = true, budget.ReasonMissingWeight
+			}
 			continue
 		}
 		for i, n := range values {
 			if n > 0 && weights[i] <= 0 {
-				t.Unknown = true
+				if !t.Unknown {
+					t.Unknown, t.UnknownReason = true, budget.ReasonMissingWeight
+				}
 				continue
 			}
 			var amount big.Int
@@ -155,15 +160,20 @@ func windowTotal(tx *sql.Tx, w budget.Window, cutoff int64) (budget.Total, error
 // not the hourly roll-up: long context and rounding apply per response.
 func radarTotal(tx *sql.Tx, w budget.Window, t budget.Total, cutoff int64) (budget.Total, error) {
 	c := w.Calibration
-	if !c.Ready || c.Capacity <= 0 || c.Prices == nil || c.Prices.Version != c.PriceVersion || c.Radar.PriceVersion != c.PriceVersion ||
-		w.ToMs == 0 || w.ToMs-w.FromMs > 7*86400000 || w.FromMs < cutoff {
-		t.Unknown = true
+	if !c.Ready || c.Capacity <= 0 {
+		t.Unknown, t.UnknownReason = true, budget.ReasonMissingBaseline
 		return t, nil
 	}
-	if w.Previous != nil && w.Previous.Revision == t.Revision && !w.Previous.Unknown {
-		t.Used = w.Previous.Used
+	if c.Prices == nil || c.Prices.Version != c.PriceVersion || c.Radar.PriceVersion != c.PriceVersion {
+		t.Unknown, t.UnknownReason = true, budget.ReasonMissingPrice
 		return t, nil
 	}
+	if w.ToMs == 0 || w.ToMs-w.FromMs > 7*86400000 || w.FromMs < cutoff {
+		t.Unknown, t.UnknownReason = true, budget.ReasonIncompleteWindow
+		return t, nil
+	}
+	// A tenant revision alone cannot prove that a cached amount used this
+	// exact start, end, target and price book. Reprice the bounded week.
 	field := "account_id"
 	if w.Scope == "pool" {
 		field = "pool_id"
@@ -182,8 +192,14 @@ func radarTotal(tx *sql.Tx, w budget.Window, t budget.Total, cutoff int64) (budg
 			return t, err
 		}
 		amount, ok := c.Prices.CostMicroUSD(model, at, counts)
-		if !ok || amount > math.MaxInt64-t.Used {
-			t.Unknown = true
+		if !ok {
+			t.Unknown, t.UnknownReason = true, budget.ReasonMissingPrice
+			continue
+		}
+		if amount > math.MaxInt64-t.Used {
+			if !t.Unknown {
+				t.Unknown, t.UnknownReason = true, budget.ReasonOverflow
+			}
 			continue
 		}
 		t.Used += amount

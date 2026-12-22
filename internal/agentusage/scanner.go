@@ -2,14 +2,12 @@ package agentusage
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/usage"
@@ -18,109 +16,13 @@ import (
 const (
 	MaxRoundBytes     = 16 << 20
 	MaxRoundFiles     = 64
-	fingerprintBudget = 2*(4096+64) + usage.BufSize
+	fingerprintBudget = 2*(4096+64) + 2*usage.BufSize // header read-ahead and oversized prefix
 )
 
 func FileIdentity(path string) (string, bool, os.FileInfo, error) { return identity(path, false) }
 func DirIdentity(path string) (string, bool, error) {
 	k, l, _, err := identity(path, true)
 	return k, l, err
-}
-
-type round struct {
-	*session
-	ctx           context.Context
-	dirs, files   map[string]bool
-	remaining     int64
-	count         int
-	compressed    int64
-	cutoffHome    string
-	coldBefore    time.Time
-	pending, only map[string]bool
-}
-
-func (s *session) scan(ctx context.Context, homes []home) error {
-	r := round{session: s, ctx: ctx, dirs: map[string]bool{}, files: map[string]bool{}, remaining: MaxRoundBytes}
-	for _, h := range homes {
-		// Once coverage has begun, an unavailable config must not advance
-		// the EOF baseline past files created while waiting for a key.
-		if h.initialized && h.from == h.to || len(s.key) == 0 && (h.initialized || h.from < h.to) {
-			continue
-		}
-		for _, name := range []string{"sessions", "archived_sessions"} {
-			err := r.walk(h, filepath.Join(h.path, name), name == "sessions")
-			if err == io.EOF {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-		}
-		if !h.initialized {
-			if _, err := s.db.Exec("UPDATE home_flags SET initialized=1 WHERE home_key=?", h.key); err != nil {
-				return err
-			}
-		}
-	}
-	s.compressed = r.compressed
-	return nil
-}
-
-func (r *round) walk(h home, path string, recursive bool) error {
-	key, link, err := DirIdentity(path)
-	if os.IsNotExist(err) || link {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if r.dirs[key] {
-		return nil
-	}
-	r.dirs[key] = true
-	entries, err := os.ReadDir(path)
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if err = r.ctx.Err(); err != nil {
-			return err
-		}
-		if !r.stillActive(r.prev) {
-			return io.EOF
-		}
-		if entry.Type()&os.ModeSymlink != 0 {
-			continue
-		}
-		p := filepath.Join(path, entry.Name())
-		switch {
-		case entry.IsDir():
-			if recursive {
-				if err = r.walk(h, p, true); err != nil {
-					return err
-				}
-			}
-		case strings.HasSuffix(entry.Name(), ".jsonl.zst"):
-			// Codex retains compressed history in both trees. An archive
-			// predating this home's confirmed interval cannot describe a
-			// gap in it. Keep changes during coverage unverified.
-			info, err := entry.Info()
-			if os.IsNotExist(err) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if info.Mode().IsRegular() && info.Size() > 0 && info.ModTime().UnixMilli() >= h.from {
-				r.compressed++
-			}
-		case strings.HasSuffix(entry.Name(), ".jsonl") && entry.Type().IsRegular():
-			if err = r.file(h, p); err != nil && !os.IsNotExist(err) {
-				return err
-			}
-		}
-	}
-	return nil
 }
 
 type cursor struct {
@@ -144,56 +46,24 @@ func fingerprint(f *os.File, off int64) ([]byte, []byte, error) {
 	return head[:], tail[:], nil
 }
 
-func (r *round) file(h home, path string) error {
-	key, link, info, err := FileIdentity(path)
-	if err != nil || link || r.files[key] || r.only != nil && !r.only[key] {
-		return err
-	}
-	r.files[key] = true
+func (r *round) file(j *candidate) error {
+	h, key, path := j.h, j.key, j.path
 	var c cursor
 	var raw []byte
-	err = r.db.QueryRow(`SELECT committed_offset,observed_size,mtime_ns,head_hash,guard_hash,needs_continue,parser_state
+	err := r.db.QueryRow(`SELECT committed_offset,observed_size,mtime_ns,head_hash,guard_hash,needs_continue,parser_state
  FROM rollout_cursors WHERE home_key=? AND file_key=?`, h.key, key).Scan(&c.offset, &c.size, &c.mtime, &c.head, &c.guard, &c.more, &raw)
 	exists := err == nil
 	if err != nil && err != sql.ErrNoRows {
 		return err
 	}
-	if exists && !h.initialized {
-		return nil
-	}
-	if h.initialized && !c.more {
-		if r.cutoffHome != h.key {
-			var earliest int64
-			if err := r.db.QueryRow(`SELECT coalesce(min(from_ms),?) FROM auth_coverage WHERE target_ns=? AND home_key=?`,
-				r.horizon, r.ns, h.key).Scan(&earliest); err != nil {
-				return err
-			}
-			r.coldBefore = time.UnixMilli(max(earliest, r.horizon)).Add(-24 * time.Hour)
-			r.cutoffHome = h.key
-		}
-		if info.ModTime().Before(r.coldBefore) {
-			return nil
-		}
-	}
 	if exists {
-		same := info.Size() == c.size && info.ModTime().UnixNano() == c.mtime && !c.more
 		if err = json.Unmarshal(raw, &c.state); err != nil {
 			return err
 		}
-		// This also skips all unchanged cold files. A pending legacy slot
-		// still needs an idle flush even if Windows retained an old mtime.
-		if same && (c.state.PendingLegacy == nil || h.to-c.state.PendingLegacy.ObservedAtMs < usage.LegacyPendingIdleMs) {
-			if r.pending != nil && c.state.PendingLegacy != nil && c.state.Meta.CreatorAccountID != "" && c.state.Meta.CreatorUserID != "" {
-				r.pending[key] = true
-			}
-			return nil
-		}
 	}
-	if r.count >= MaxRoundFiles || r.remaining < fingerprintBudget+usage.MaxSessionMetaBytes+1 {
-		return io.EOF
+	if id, link, err := DirIdentity(h.path); err != nil || link || id != h.identity {
+		return os.ErrInvalid
 	}
-	r.count++
-	r.remaining -= fingerprintBudget
 	f, err := OpenReadShared(path)
 	if err != nil {
 		return err
@@ -203,21 +73,30 @@ func (r *round) file(h home, path string) error {
 	if err != nil {
 		return err
 	}
-	if !os.SameFile(fi, info) {
-		return nil
+	if !os.SameFile(fi, j.info) || fi.Size() < j.size {
+		return os.ErrInvalid
 	}
-	if c.offset > 0 && fi.Size() >= c.offset {
+	if c.offset > 0 && j.size >= c.offset {
 		head, guard, err := fingerprint(f, c.offset)
 		if err != nil {
 			return err
 		}
 		if !bytes.Equal(head, c.head) || !bytes.Equal(guard, c.guard) {
+			if h.closedAt != 0 {
+				return os.ErrInvalid
+			}
 			c = cursor{}
 		}
-	} else if fi.Size() < c.offset {
+	} else if j.size < c.offset {
+		if h.closedAt != 0 {
+			return os.ErrInvalid
+		}
 		c = cursor{}
 	}
-	c.size, c.mtime = fi.Size(), fi.ModTime().UnixNano()
+	if j.verify && (c.offset > 0 || j.size == 0) {
+		return nil
+	}
+	c.size, c.mtime = j.size, j.mtime
 	var events []usage.ParsedEvent
 	// Initializing a large home may span many probes. Only skip to EOF on
 	// the first observation or for files older than the confirmed interval.
@@ -255,15 +134,16 @@ func (r *round) file(h home, path string) error {
 		}
 		// Limit the reader as well as ParseChunk: its first line may otherwise
 		// exceed the parser budget. Never read past the observed EOF.
-		n := min(c.size-c.offset, r.remaining)
+		unread := c.size - c.offset
+		n := min(unread, r.remaining)
 		r.remaining -= n
-		result, err := usage.ParseChunk(io.NewSectionReader(f, c.offset, n), &c.state, n, h.to, filepath.Base(path))
+		result, err := usage.ParseChunk(checkedReader{r, io.NewSectionReader(f, c.offset, n)}, &c.state, n, h.to, filepath.Base(path))
 		if err != nil {
 			return err
 		}
 		events = result.Events
 		c.offset += result.BytesConsumed
-		c.more = c.offset < c.size && (result.BudgetExhausted || r.remaining == 0)
+		c.more = c.offset < c.size && (result.BudgetExhausted || n < unread)
 		if result.BytesConsumed == 0 && n > usage.MaxSessionMetaBytes {
 			// Even a valid target cannot fit this line. Drain it across ticks without
 			// treating embedded fragments as new JSON. Fail closed for oversized meta.
@@ -275,7 +155,9 @@ func (r *round) file(h home, path string) error {
 				c.state.MetaStatus = usage.MetaUnreadable
 				c.state.PendingLegacy = nil
 			}
-			c.state.OversizeLines++
+			if usage.IsUsageLinePrefix(prefix[:]) {
+				c.state.OversizeLines++
+			}
 			c.state.DiscardUntilLF = true
 			c.offset += n
 			c.more = c.offset < c.size
@@ -288,8 +170,8 @@ func (r *round) file(h home, path string) error {
 		// Keep the original checkpoint until the next probe confirms the tail.
 		// Far-future events are excluded instead of permanently pinning a file.
 		for _, e := range events {
-			if e.LoggedMs > h.to && e.LoggedMs <= h.to+5000 {
-				return nil
+			if h.closedAt == 0 && e.LoggedMs > h.to && e.LoggedMs <= h.to+5000 {
+				return r.rotate(j)
 			}
 		}
 	}
@@ -297,16 +179,23 @@ func (r *round) file(h home, path string) error {
 	if err != nil {
 		return err
 	}
-	return r.commit(h, key, c, events)
+	return r.commit(j, c, events)
 }
 
-func (r *round) commit(h home, key string, c cursor, events []usage.ParsedEvent) error {
-	tx, err := r.db.Begin()
+func (r *round) commit(j *candidate, c cursor, events []usage.ParsedEvent) error {
+	h, key := j.h, j.key
+	if err := r.check(); err != nil {
+		return err
+	}
+	tx, err := r.db.BeginTx(r.ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	for _, e := range events {
+		if err := r.check(); err != nil {
+			return err
+		}
 		w, err := r.attributeEvent(tx, h, e)
 		if err != nil {
 			return err
@@ -325,8 +214,11 @@ func (r *round) commit(h home, key string, c cursor, events []usage.ParsedEvent)
 	if c.state.PendingLegacy != nil {
 		tmp := c.state
 		if pending := usage.FlushPending(&tmp, h.to, true); pending != nil {
-			if pending.LoggedMs > h.to && pending.LoggedMs <= h.to+5000 {
-				return nil
+			if h.closedAt == 0 && pending.LoggedMs > h.to && pending.LoggedMs <= h.to+5000 {
+				if err = tx.Rollback(); err != nil {
+					return err
+				}
+				return r.rotate(j)
 			}
 			w, err := r.attributeEvent(tx, h, *pending)
 			if err != nil {
@@ -334,11 +226,14 @@ func (r *round) commit(h home, key string, c cursor, events []usage.ParsedEvent)
 			}
 			if w == nil {
 				c.state.PendingLegacy = nil
-			} else if r.pending != nil && w.Quality == usage.QualityObservedHigh {
-				r.pending[key] = true
+			} else if r.tail != nil && w.Quality == usage.QualityObservedHigh {
+				r.tail.pending = true
 			}
 		}
 	}
+	oversize, unknown := c.state.OversizeLines, c.state.UnknownFormatLines
+	anomalies := c.state.AnomalyCount
+	c.state.AnomalyCount = 0
 	// Do not persist session details for unverified creators. A different
 	// grant may own this file later, so distinguish redaction from corruption.
 	m := &c.state.Meta
@@ -357,7 +252,7 @@ func (r *round) commit(h home, key string, c cursor, events []usage.ParsedEvent)
 			m.Originator = ""
 		}
 	}
-	oversize, unknown := c.state.OversizeLines, c.state.UnknownFormatLines
+
 	c.state.OversizeLines, c.state.UnknownFormatLines = 0, 0
 	raw, err := json.Marshal(c.state)
 	if err != nil {
@@ -372,10 +267,41 @@ func (r *round) commit(h home, key string, c cursor, events []usage.ParsedEvent)
 			return err
 		}
 	}
+	if c.more {
+		_, err = tx.Exec(rotateFileSQL, r.ns, h.key, key, j.since)
+	} else {
+		_, err = tx.Exec("DELETE FROM scan_queue WHERE target_ns=? AND home_key=? AND file_key=?", r.ns, h.key, key)
+	}
+	if err != nil {
+		return err
+	}
+	if err = r.check(); err != nil {
+		return err
+	}
 	if err = tx.Commit(); err != nil {
 		return err
+	}
+	if c.more {
+		r.deferFile(j)
+	}
+	if unknown > 0 || oversize > 0 || anomalies > 0 {
+		r.parseGap = true
 	}
 	r.status.OversizeLines += oversize
 	r.status.UnknownFormat += unknown
 	return nil
+}
+
+// ParseChunk can span many buffers. Stop at the next read when a grant
+// changes, even while draining an oversized JSON line.
+type checkedReader struct {
+	round  *round
+	reader io.Reader
+}
+
+func (r checkedReader) Read(p []byte) (int, error) {
+	if err := r.round.check(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(p)
 }

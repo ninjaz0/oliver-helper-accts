@@ -9,17 +9,28 @@ type Window struct {
 	TenantID, Scope, TargetID string
 	FromMs, ToMs              int64
 	Calibration               *Calibration
-	// Unchanged, already verified radar windows can reuse their absolute total.
+	// Compatibility hints. A tenant revision alone cannot identify a window.
 	Previous   *Total
 	Generation string
 }
 
+// Stable, non-sensitive reasons for incomplete reconciliation.
+const (
+	ReasonMissingBaseline  = "missing_baseline"
+	ReasonMissingPrice     = "missing_price"
+	ReasonMissingWeight    = "missing_weight"
+	ReasonIncompleteWindow = "incomplete_window"
+	ReasonErased           = "erased"
+	ReasonOverflow         = "overflow"
+)
+
 // Total is an absolute count. Unknown means an incomplete historical window
 // or a plan that does not cover part of the observed usage.
 type Total struct {
-	Used     int64
-	Unknown  bool
-	Revision int64
+	Used          int64
+	Unknown       bool
+	UnknownReason string `json:"unknownReason,omitempty"`
+	Revision      int64
 	// Set only by the serialized reconciler after reading the live ledger.
 	LedgerMismatch bool
 }

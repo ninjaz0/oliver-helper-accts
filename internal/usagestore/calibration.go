@@ -3,6 +3,7 @@ package usagestore
 import (
 	"database/sql"
 	"errors"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -187,13 +188,22 @@ func matchTokens(tx *sql.Tx, account string, spans []plusInterval, prices *budge
 		}
 		span.owner, span.key = owner, key
 		price, known := prices.CostMicroUSD(key.model, at, x)
-		span.unpriced = span.unpriced || !known
-		span.microUSD += price
+		span.addPrice(price, known)
 		for j, n := range x {
 			span.counts[j] += float64(n)
 		}
 	}
 	return rows.Err()
+}
+
+// Keep integer microdollars through aggregation. A partial or overflowing
+// interval cannot be used as a weekly price reference.
+func (s *plusInterval) addPrice(amount int64, known bool) {
+	if !known || amount < 0 || amount > math.MaxInt64-s.microUSD {
+		s.unpriced = true
+		return
+	}
+	s.microUSD += amount
 }
 
 type coveragePoint struct {
@@ -251,8 +261,7 @@ func usableWeeks(account string, spans []plusInterval) []plusWeek {
 		}
 		if pending.endMs == s.startMs && pending.reset == s.reset && pending.key == s.key && pending.owner == s.owner {
 			s.startMs = pending.startMs
-			s.microUSD += pending.microUSD
-			s.unpriced = s.unpriced || pending.unpriced
+			s.addPrice(pending.microUSD, !pending.unpriced)
 			for i, x := range pending.counts {
 				s.counts[i] += x
 			}

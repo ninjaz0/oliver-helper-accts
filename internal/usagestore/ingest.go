@@ -394,16 +394,16 @@ func (s *Store) UpsertDeviceStatus(tenantID, deviceID string, req usage.UsageSta
 	}
 	defer tx.Rollback()
 	_, err = tx.Exec(`INSERT INTO usage_device_status(device_id, tenant_id, collection_state, collector_version, last_sync_at,
-		covered_seconds_24h, gap_not_managed_min, gap_agent_down_min, oversize_lines, unknown_format, dropped_outbox, updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+		covered_seconds_24h, gap_not_managed_min, gap_agent_down_min, oversize_lines, unknown_format, dropped_outbox, updated_at, status_reported_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(device_id) DO UPDATE SET tenant_id = excluded.tenant_id, collection_state = excluded.collection_state,
-		collector_version = excluded.collector_version,
+		collector_version = excluded.collector_version, status_reported_at = excluded.status_reported_at,
 		last_sync_at = CASE WHEN excluded.last_sync_at > 0 THEN excluded.last_sync_at ELSE usage_device_status.last_sync_at END,
 		covered_seconds_24h = excluded.covered_seconds_24h, gap_not_managed_min = excluded.gap_not_managed_min,
 		gap_agent_down_min = excluded.gap_agent_down_min, oversize_lines = excluded.oversize_lines,
 		unknown_format = excluded.unknown_format, dropped_outbox = excluded.dropped_outbox, updated_at = excluded.updated_at`,
 		deviceID, tenantID, req.State, req.CollectorVersion, syncAt,
-		req.CoveredSeconds24h, req.GapNotManagedMin, req.GapAgentDownMin, req.OversizeLines, req.UnknownFormat, req.DroppedOutbox, nowSec)
+		req.CoveredSeconds24h, req.GapNotManagedMin, req.GapAgentDownMin, req.OversizeLines, req.UnknownFormat, req.DroppedOutbox, nowSec, nowSec)
 	if err != nil {
 		return err
 	}

@@ -170,6 +170,9 @@ func (b *PriceBook) CostMicroUSD(model string, atMS int64, counts [4]int64) (int
 	}
 	var total int64
 	for j, n := range counts {
+		if n > 0 && (chosen[j] <= 0 || chosen[j] > (math.MaxInt64-Scale/2-total)/n) {
+			return 0, false
+		}
 		total += n * chosen[j]
 	}
 	return (total + Scale/2) / Scale, true
