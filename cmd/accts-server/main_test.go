@@ -208,6 +208,35 @@ func TestResolveUsageEnabled(t *testing.T) {
 	}
 }
 
+func TestEgressOptionsFromTheEnvironment(t *testing.T) {
+	read := func(env map[string]string, args ...string) (egressOptions, string, error) {
+		fs := flag.NewFlagSet("", flag.ContinueOnError)
+		var o egressOptions
+		fs.StringVar(&o.v4, "egress-v4", "", "")
+		fs.StringVar(&o.header, "egress-source-header", "", "")
+		fs.BoolVar(&o.enabled, "egress-enabled", true, "")
+		install := fs.String("egress-geo-install", "", "")
+		if err := fs.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		err := egressEnv(fs, func(name string) string { return env[name] })
+		return o, *install, err
+	}
+	env := map[string]string{"ACCTS_EGRESS_V4": " https://v4.accts.test ", "ACCTS_EGRESS_SOURCE_HEADER": "X-Exit", "ACCTS_EGRESS_ENABLED": "false", "ACCTS_EGRESS_GEO_INSTALL": "x"}
+	if o, install, err := read(env); err != nil || o != (egressOptions{v4: "https://v4.accts.test", header: "X-Exit"}) || install != "" {
+		t.Fatal(o, install, err)
+	}
+	if o, _, err := read(env, "-egress-enabled=true", "-egress-v4="); err != nil || !o.enabled || o.v4 != "" || o.header != "X-Exit" {
+		t.Fatal("a flag does not win", o, err)
+	}
+	if o, _, err := read(nil); err != nil || o != (egressOptions{enabled: true}) {
+		t.Fatal(o, err)
+	}
+	if _, _, err := read(map[string]string{"ACCTS_EGRESS_ENABLED": "maybe"}); err == nil || !strings.Contains(err.Error(), "ACCTS_EGRESS_ENABLED") {
+		t.Fatal(err)
+	}
+}
+
 func TestQuotaSampleFrom(t *testing.T) {
 	reset := time.Unix(1_900_000_000, 0).UTC()
 	s := quotaSampleFrom("acc", 123, store.QuotaSnapshot{

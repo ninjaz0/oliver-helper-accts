@@ -203,6 +203,26 @@ type egressOptions struct {
 	enabled                        bool
 }
 
+// egressEnv reads options that were not given as flags from the environment,
+// ACCTS_EGRESS_V4 for -egress-v4 and so on. A server that does not know them
+// ignores the environment, but refuses to start with an unknown flag, which
+// would get in the way of going back to an earlier version.
+func egressEnv(fs *flag.FlagSet, getenv func(string) string) error {
+	given := map[string]bool{"egress-geo-install": true}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	var err error
+	fs.VisitAll(func(f *flag.Flag) {
+		if !strings.HasPrefix(f.Name, "egress-") || given[f.Name] {
+			return
+		}
+		name := "ACCTS_" + strings.ToUpper(strings.ReplaceAll(f.Name, "-", "_"))
+		if v := strings.TrimSpace(getenv(name)); v != "" && f.Value.Set(v) != nil {
+			err = fmt.Errorf("%s 取值无效: %q", name, v)
+		}
+	})
+	return err
+}
+
 // parse checks the flags. A mistake here stops the start, unlike a problem
 // that shows up later, which only affects the observation.
 func (o egressOptions) parse(serverURL string) (*server.EgressConfig, error) {
@@ -294,6 +314,7 @@ func run() error {
 	releasesDir := flag.String("releases-dir", "", "Published desktop client releases (manifest.json + artifacts); default <data>/releases")
 	usageEnabledFlag := flag.Bool("usage-enabled", true, "Collect observed Codex token usage from managed devices (env ACCTS_USAGE_ENABLED when the flag is not set)")
 	usageTZ := flag.String("usage-tz", "Asia/Shanghai", "IANA timezone for usage day archives and default usage views")
+	// Also read from the environment, see egressEnv.
 	var egressOpts egressOptions
 	flag.StringVar(&egressOpts.v4, "egress-v4", "", "Origin that agents report their IPv4 exit address to, such as https://v4.accts.example.com (empty: not configured)")
 	flag.StringVar(&egressOpts.v6, "egress-v6", "", "Origin that agents report their IPv6 exit address to (empty: not configured)")
@@ -315,6 +336,9 @@ func run() error {
 		return err
 	}
 
+	if err := egressEnv(flag.CommandLine, os.Getenv); err != nil {
+		return err
+	}
 	if egressOpts.geoDB == "" {
 		egressOpts.geoDB = filepath.Join(*dataDir, "geo", "dbip-city-lite.mmdb")
 	}
