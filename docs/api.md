@@ -276,7 +276,7 @@
 
 ## 3. 账号接入与管理接口（仅平台管理员 `role == "platform"`）
 
-独享账号使用单独的 [录入、授权、查额和分配接口](exclusive/admin.md#接口约定)。`GET /api/state` 可额外返回 `exclusiveAccounts` 和 `tenants[].hasExclusiveHistory`。快照的 `serverTime` 保留到毫秒，客户端应按 RFC3339 解析可选的小数秒。这些账号不计入旧 `accounts`、号池或旧授权。设备码查询和取消沿用 3.1 的路径，独享流程仅允许发起登录的管理员会话操作。
+独享账号使用单独的 [录入、授权、查额和分配接口](exclusive/admin.md#接口约定)。`GET /api/state` 可额外返回 `exclusiveAccounts` 和 `tenants[].hasExclusiveHistory`。快照的 `serverTime` 保留到毫秒，客户端应按 RFC3339 解析可选的小数秒。独享设备的 `exclusiveLastSwitchReason` 和 `exclusiveLastSwitchAt` 给出最近一次换卡的原因和时间，从未更换时省略。这些账号不计入旧 `accounts`、号池或旧授权。设备码查询和取消沿用 3.1 的路径，独享流程仅允许发起登录的管理员会话操作。
 
 独享分配时，管理员按卡片的 `confirmExpiresAt` 判断确认截止，提交 `POST /api/admin/exclusive/{id}/assign`，正文为 `{tenantId, sampleId}`。409 的 `tenant_ineligible` 允许在原核验仍有效且卡片未分配时改选用户，`already_assigned` 需核对归属，`sample_changed` 需重新核验。
 
@@ -316,7 +316,7 @@
     - `status` 枚举：`pending` | `completed` | `failed` | `cancelled`
     - `phase` 给出实际阶段。仅 `pending` 可取消。进入 `completing` 后 `status` 仍为 `pending`，`canCancel=false`，继续轮询至终态。
 - **`POST /api/accounts/login/device/{flowId}/cancel`**
-  - 提交 `{}`，返回 `{ok:true, cancelled, phase}`。等待中、已取消或找不到流程时返回 `cancelled:true, phase:"cancelled"`。已经进入交换、完成或失败时返回 `cancelled:false` 和实际阶段。独享流程由其他会话查询或取消均返回 404。
+  - 提交 `{}`，返回 `{ok:true, cancelled, phase}`。等待中或已取消时返回 `cancelled:true, phase:"cancelled"`。已经进入交换、完成或失败时返回 `cancelled:false` 和实际阶段。找不到流程，或独享流程由其他会话查询、取消时返回 404，这不代表已取消。
 
 ### 3.2 方式二：1455 回调 URL 粘贴（PKCE S256）
 
@@ -355,8 +355,9 @@
   - 首次处理返回 `{ok, imported, failed}`，提供批次号时一并返回。成功项含 `index, accountId, email, planType`，失败项含 `index, error`，均从 **1** 编号。部分成功仍为 200，但 `ok:false`。全部失败使用首项错误的 HTTP 状态并返回 `error`。
   - 同一操作人重复提交同号、同数量批次时，只返回 `{ok:true, reconciled:true, clientBatchId, items}`，不比较内容或重新导入。数量不同返回 409 `import_batch_conflict`。
 - **`GET /api/accounts/import-receipts/{batchId}`**
-  - 响应丢失时按原操作人查询，管理密钥登录共用同一操作人。返回 `{clientBatchId, items}`，不存在返回 404。回执 `index` 从 **0** 开始，`status` 为 `pending | committed | failed | unknown`，另可含 `accountId, detail, createdAt, updatedAt`。仅对明确失败项用新批次号重试。
-  - 回执不存凭据原文。完成批次自最后更新起保留 7 天，创建新批次时清理，仍有 `pending` 的批次保留。
+  - 响应丢失时按原操作人查询，管理密钥登录共用同一操作人。返回 `{clientBatchId, items}`，不存在返回 404。回执 `index` 从 **0** 开始，`status` 为 `pending | committed | failed | unknown | interrupted`，另可含 `accountId, detail, createdAt, updatedAt`。
+  - `unknown` 表示连接或服务中断时尚未轮到该项，没有写入。`interrupted` 表示服务停止时该项可能正在处理，须在账号列表核对。`failed` 和 `unknown` 可用新批次号重试。响应丢失或查询返回 404 时，用原批次号重新提交同一请求。
+  - 回执不存凭据原文。完成批次自最后更新起保留 7 天，创建新批次时清理，仍有 `pending` 的批次保留。服务启动时结清上次遗留的 `pending`。
 
 ### 3.4 账号维护操作
 
@@ -395,6 +396,7 @@
 - **`PATCH /api/tenants/{id}`**
   - 请求：`{"name": "...", "username": "...", "password": "留空不修改", "status": "active"|"suspended", "planName": "...", "maxDevices": 10, "pools": [{"poolId": "pool_xxx", "expiresAt": "..."}]}`
   - 管理员停用本人或撤销本人管理员权限返回 409 `self_lockout`。
+  - 可选 `unbindDigests` 以号池 ID 为键、解绑预演的 `impactDigest` 为值。任一影响已变化时整个请求不生效，返回 409 `pool_impact_conflict` 和最新 `impact`。省略时不校验。
   - `pools` 会整体替换该租户的号池绑定（未出现的号池解除绑定）；`pools` 与 `poolIds` 都省略时保持绑定不变。
   - 响应 `200`：`{"ok": true}`（修改密码会立即吊销该租户全部浏览器会话；已配置的登录账号不可清空）
   - 保存后立即对账：跟随号池到期的授权同步新到期时间（续期顺延、改永久变为永久、缩短压低），自定义时长授权只会被压低到号池到期时间，并向在线设备推送新的截止时间；已无任何有效号池覆盖的授权立即收回（A 模式下发 `wipe`，B 模式进入两阶段归还 `returning`）。
@@ -413,7 +415,7 @@
 | --- | --- |
 | `GET /api/pools/{id}/delete-preview` | 删除整个号池（`delete`） |
 | `POST /api/pools/{id}/membership-preview` | 提交 `{accountIds}` 预演成员替换（`membership`）。省略保留原成员，空数组移除全部 |
-| `GET /api/tenants/{id}/pools/{poolId}/unbind-preview` | 解绑该租户的一个号池（`unbind`）。管理台提交前逐池复查摘要，再用租户 PATCH 更新绑定。PATCH 不校验预演摘要 |
+| `GET /api/tenants/{id}/pools/{poolId}/unbind-preview` | 解绑该租户的一个号池（`unbind`）。再用租户 PATCH 更新绑定，并在 `unbindDigests` 中提交预演摘要 |
 
 预演直接返回 `poolId, version, action, impactDigest`，解绑另含 `tenantId`。`removedAccountIds, bindings, enforceRules` 列出移除的账号、绑定和执行中规则。`active, standby, lease, shortened` 分列受影响的活动授权、待命授权、租约及期限缩短的授权。这里的 `expiresAt, endsAt, newEndsAt` 使用 Unix 秒。
 
@@ -623,7 +625,7 @@
 | GET | `/api/client-reports/{id}` | 含解压后的 `payload`、处理状态、管理员备注和设备验证信息 |
 | GET | `/api/client-reports/{id}/download` | 以附件下载完整 JSON |
 | PATCH | `/api/client-reports/{id}` 或 `/api/reports/{id}` | 可传 `expectedVersion` 对照记录的 `version`，已更新或删除返回 409 `report_version`。 提交 `status` 或 `adminNote`，可同时提交。状态为 `new, triaged, resolved, ignored` |
-| DELETE | `/api/client-reports/{id}` | 删除反馈 |
+| DELETE | `/api/client-reports/{id}` | 删除反馈。查询参数 `expectedVersion` 可选，记录已更新或删除时返回 409 `report_version` |
 | GET | `/api/server-errors` | 按最近时间倒序，支持 `state=open|resolved|all`、`component` 和 `q` |
 | GET | `/api/server-errors/{fingerprint}` | 包含栈和最近上下文 JSON 字符串，`reopened` 为真表示复发 |
 | POST | `/api/server-errors/{fingerprint}/resolve` | 标记已处理，同指纹再次出现会自动重开 |
