@@ -28,7 +28,7 @@ globalThis.window = Object.assign(new Element(), { matchMedia: () => new Element
   scrollTo(x, y) { this.scrollY = y; } });
 const state = api.state;
 api.state = () => new Promise(() => {});
-const { adminAlerts, describeImpact, pageQuery, reportChanges, preserveView, renderSwapRequests } = await import('../admin/app.js');
+const { matchesSearch, sortByExpiry, adminAlerts, describeImpact, pageQuery, reportChanges, preserveView, renderSwapRequests } = await import('../admin/app.js');
 api.state = state;
 
 test('poll restores the same entity/action, horizontal scroll, viewport and selection', () => {
@@ -107,5 +107,17 @@ test('unavailable plan sources and automatic platform-wide checks stay disabled'
   assert.equal(hasBaseline([{ plan: 'p', source: 'pending', capacity: 123 }], 'p'), false);
   assert.equal(hasBaseline([{ plan: 'p', source: 'local', capacity: 123 }], 'p'), true);
   const source = await readFile(new URL('../admin/app.js', import.meta.url), 'utf8');
-  assert.doesNotMatch(source, /triggerAutoQuotaRefresh|api\.checkAllUsage\(/);
+  assert.doesNotMatch(source, /triggerAutoQuotaRefresh/);
+  // The only platform-wide check is the button that names it.
+  assert.equal(source.split('api.checkAllUsage(').length, 2);
+  assert.match(source, /if \(usageAllBtn\) \{\s+runRow\([^;]+api\.checkAllUsage\(/);
+});
+
+test('one search covers owner, status and health words, and expiry order puts unknown dates last', () => {
+  assert.ok(matchesSearch('  封禁 Team ', ['team@example.test', '', undefined, '封禁']));
+  assert.equal(matchesSearch('封禁 other', ['team@example.test', '封禁']), false);
+  assert.ok(matchesSearch('', []));
+  const list = [{ id: 'none' }, { id: 'late', at: '2027-01-02T00:00:00Z' }, { id: 'soon', at: '2027-01-01T00:00:00Z' }, { id: 'bad', at: 'x' }];
+  assert.deepEqual(sortByExpiry(list, 'at').map(a => a.id), ['soon', 'late', 'none', 'bad']);
+  assert.equal(list[0].id, 'none');
 });

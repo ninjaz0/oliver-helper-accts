@@ -1,11 +1,15 @@
 import { api, createLatestRequest, consumeSessionChangeNotice, createServerClock, createStatePoller, setUnauthorizedHandler, watchSessionChanges } from '../api.js';
 import { createModalController } from '../modal.js';
-import { accountFreshness, snapshotFreshness } from '../freshness.js';
-import { formatDeviceLabel } from '../devices.js';
+import { accountFreshness, probeFreshness, snapshotFreshness } from '../freshness.js';
+import { createCliEnrollHelper, formatDeviceLabel } from '../devices.js';
 import { buildActionConfirm, grantCounts, interpretDeliveryOutcome, validateGrantDraft } from '../grants.js';
 import { createBudgetAdmin } from './budgets.js';
 import { migrationWarnings, preserveHiddenSettings, validateTenant, initialUserKind, tenantFields, tenantModePayload, userModeLabel } from './tenants.js';
-import { createExclusiveAdmin } from './exclusive.js';
+import { createExclusiveAdmin, exclusiveStatusLabel } from './exclusive.js';
+import {
+  cancelOutcome, deviceFlowText, importOutcome, importSummary, keepEntries, newBatchId, pkceFailure,
+  startCountdown, usageBatchOutcome,
+} from './flows.js';
 import {
   esc,
   fmtDateTime,
@@ -52,7 +56,7 @@ const login = createLatestRequest();
 const historyRequests = createLatestRequest();
 const detailRequests = createLatestRequest();
 const drafts = new Map();
-let renderedTab, lastSync;
+let renderedTab, lastSync, workspaceGeneration = 0;
 function draft(key, initial = {}) {
   if (!drafts.has(key)) drafts.set(key, initial);
   return drafts.get(key);
@@ -64,6 +68,7 @@ const state = {
   accountScope: 'all',
   accountFilter: 'all',
   accountSearch: '',
+  accountSort: '',
   auditSubTab: 'token',
   auditSearch: '',
   deviceFlowController: null,
@@ -156,12 +161,19 @@ async function saveModal(write, message) {
   return result;
 }
 
-function cancelDeviceFlow(flowId) {
+// Closing the dialog only asks. Report what the server decided, because a
+// login that has reached the saving stage still completes.
+async function cancelDeviceFlow(flowId) {
   if (!flowId) return;
-  api.cancelDeviceLogin(flowId).catch((err) => {
+  try {
+    const outcome = cancelOutcome(await api.cancelDeviceLogin(flowId));
+    if (!state.snap || outcome.ended) return;
+    toast(outcome.message, outcome.cancelled ? '' : 'error');
+    if (!outcome.cancelled) await refreshState(true);
+  } catch (err) {
     // 404: the flow already ended (expired or server restarted).
-    if (err.status !== 401 && err.status !== 404 && state.snap) toast('服务端取消设备码登录失败，请检查网络', 'error');
-  });
+    if (err.status !== 401 && err.status !== 404 && state.snap) toast('未能确认是否已取消授权，请稍后刷新列表核对', 'error');
+  }
 }
 
 function stopDeviceFlowPoll(cancel = true) {
@@ -218,7 +230,16 @@ const poller = createStatePoller({
 const refreshState = poller.refresh;
 const exclusive = createExclusiveAdmin({
   workspace: $('#workspace'), snapshot: () => state.snap, openModal, closeModal, setModalLocked,
-  toast, refreshState, openConfirmDialog, pollDeviceFlow, cancelDeviceFlow,
+  toast, refreshState, openConfirmDialog, pollDeviceFlow, cancelDeviceFlow, stopDeviceFlowPoll, clock,
+  redraw() {
+    if ($('#exclusive-slot')) renderExclusiveList(state.snap);
+  },
+  showList() {
+    state.tab = 'exclusive';
+    state.accountFilter = 'all';
+    state.accountSearch = '';
+    renderAll();
+  },
 });
 const budgets = createBudgetAdmin({
   workspace: $('#workspace'), openModal, closeModal, setModalLocked, preserveView, dialogs, toast, refreshState, openConfirmDialog,
@@ -232,6 +253,9 @@ const budgets = createBudgetAdmin({
 });
 
 function resetWorkspace() {
+  workspaceGeneration++;
+  pendingRows.clear();
+  closeEnroll();
   login.abort();
   historyRequests.abort();
   detailRequests.abort();
@@ -250,6 +274,7 @@ function resetWorkspace() {
   state.accountFilter = 'all';
   state.accountScope = 'all';
   state.accountSearch = '';
+  state.accountSort = '';
   state.auditSubTab = 'token';
   state.auditSearch = '';
   $('#workspace').replaceChildren();
@@ -523,6 +548,41 @@ function findControl(key) {
   return key && [...$('#workspace').querySelectorAll(focusTargets)].find(el => controlKey(el) === key);
 }
 
+// Redrawing replaces a row's buttons. Track the operation by its control key
+// so that the new button stays busy and cannot send a second request.
+const pendingRows = new Map();
+function markPendingRows() {
+  for (const [key, label] of pendingRows) {
+    const btn = findControl(key);
+    if (btn && !btn.disabled) setBusy(btn, true, label);
+  }
+}
+async function runRow(btn, label, name, operation, { refreshOnError = false } = {}) {
+  const key = controlKey(btn);
+  if (pendingRows.has(key)) return;
+  const generation = workspaceGeneration;
+  pendingRows.set(key, label);
+  setBusy(btn, true, label);
+  let refresh = true;
+  try {
+    const { message, tone = 'success' } = await operation();
+    if (generation !== workspaceGeneration) return;
+    toast(`${name}：${message}`, tone);
+  } catch (err) {
+    if (generation !== workspaceGeneration || err.status === 401) return;
+    toast(`${name}：${err.message}`, 'error');
+    refresh = refreshOnError;
+  } finally {
+    if (generation === workspaceGeneration) {
+      pendingRows.delete(key);
+      setBusy(btn, false);
+      const current = findControl(key);
+      if (current && current !== btn) setBusy(current, false);
+    }
+  }
+  if (refresh) await refreshState(true);
+}
+
 export function preserveView(draw) {
   const ws = $('#workspace');
   const tab = state.tab;
@@ -649,7 +709,7 @@ function drawPage() {
       ws.innerHTML = renderPools(snap);
       break;
     case 'devices':
-      ws.innerHTML = renderDevices(snap);
+      drawDevices(ws, snap);
       break;
     case 'grants':
       ws.innerHTML = renderGrants(snap);
@@ -670,6 +730,8 @@ function drawPage() {
       renderAudit(snap);
       break;
   }
+  if (state.tab !== 'devices') closeEnroll();
+  markPendingRows();
 }
 
 // --- Overview Tab ---
@@ -803,6 +865,13 @@ function renderAccountManagement(snap) {
         <button type="button" class="segmented__item" data-tab="exclusive" data-scope="exclusive">独享账号</button>
         <button type="button" class="segmented__item" data-tab="accounts" data-scope="pool">号池账号</button>
       </div>
+      <div class="toolbar__group">
+        <input type="search" class="input input--search" id="acc-search" aria-label="搜索账号" placeholder="搜索邮箱、备注、用户或状态…" value="${esc(state.accountSearch)}">
+        <select class="select" id="acc-sort" aria-label="账号排序">
+          <option value="">最近添加优先</option>
+          <option value="expiry" ${state.accountSort === 'expiry' ? 'selected' : ''}>最早到期优先</option>
+        </select>
+      </div>
       <button class="btn" id="alert-clear" data-acc-filter="all" hidden></button>
       <div id="exclusive-slot"></div>
       <div id="pool-accounts-slot"></div>`;
@@ -815,15 +884,34 @@ function renderAccountManagement(snap) {
   $('#pool-accounts-slot').hidden = scope === 'exclusive';
   const alerts = adminAlerts(snap);
   const onlyAlerts = state.accountFilter === 'alert';
-  if (scope !== 'pool') exclusive.render(onlyAlerts
-    ? { ...snap, exclusiveAccounts: (snap.exclusiveAccounts || []).filter(a => alerts.has('exclusive:' + a.id)) }
-    : snap);
+  if (scope !== 'pool') renderExclusiveList(snap, alerts);
   if (onlyAlerts && scope !== 'pool' && ![...alerts.keys()].some(key => key.startsWith('exclusive:'))) {
     $('#exclusive-slot').innerHTML = '<div class="panel"><div class="panel__head">没有独享告警</div></div>';
   }
   $('#alert-clear').hidden = !onlyAlerts;
   $('#alert-clear').textContent = '仅显示告警（共 ' + alerts.size + '）· 清除';
   if (scope !== 'exclusive') renderAccounts(snap);
+}
+
+export function matchesSearch(query, fields) {
+  const text = fields.filter(Boolean).join(' ').toLowerCase();
+  return query.trim().toLowerCase().split(/\s+/).every(word => text.includes(word));
+}
+
+// Unknown and permanent expiries have no urgency, so they sort last.
+export function sortByExpiry(list, field) {
+  const at = a => Date.parse(a[field]) || Infinity;
+  return [...list].sort((a, b) => (at(a) === at(b) ? 0 : at(a) - at(b)));
+}
+
+function renderExclusiveList(snap, alerts = adminAlerts(snap)) {
+  const owners = new Map(snap.tenants.map(t => [t.id, t]));
+  let cards = (snap.exclusiveAccounts || []).filter(a =>
+    (state.accountFilter !== 'alert' || alerts.has('exclusive:' + a.id)) &&
+    matchesSearch(state.accountSearch, [a.email, a.planType, exclusiveStatusLabel(a.status),
+      owners.get(a.tenantId)?.name, owners.get(a.tenantId)?.username]));
+  if (state.accountSort === 'expiry') cards = sortByExpiry(cards, 'endsAt');
+  exclusive.render({ ...snap, exclusiveAccounts: cards }, (snap.exclusiveAccounts || []).length);
 }
 
 function renderAccounts(snap) {
@@ -834,11 +922,10 @@ function renderAccounts(snap) {
           <h2 class="panel__title">号池账号</h2>
           <div class="toolbar">
             <div class="segmented" id="acc-filters" role="tablist" aria-label="按账号状态筛选"></div>
-            <div class="toolbar__group">
-              <input type="search" class="input input--search" id="acc-search" placeholder="搜索账号…" value="${esc(state.accountSearch)}">
-            </div>
+            <button type="button" class="btn btn--sm" data-usage-all>检测号池</button>
           </div>
         </div>
+        <p class="field__hint panel__note">测额和深测会访问上游。发现严重异常时，可能触发已启用的自动换号。</p>
         <div id="acc-table-slot"></div>
       </div>
     `;
@@ -860,21 +947,19 @@ function renderAccounts(snap) {
 function renderAccountTable(snap) {
   const devicesById = new Map(snap.devices.map((d) => [d.id, d]));
   const poolsById = new Map(snap.pools.map((p) => [p.id, p]));
-  const q = state.accountSearch.trim().toLowerCase();
-
   const alerts = adminAlerts(snap);
-  const filtered = snap.accounts.filter((a) => {
+  let filtered = snap.accounts.filter((a) => {
     if (state.accountFilter === 'alert') {
       if (!alerts.has('pool:' + a.id)) return false;
     } else if (state.accountFilter !== 'all' && a.mode !== state.accountFilter) {
       return false;
     }
-    if (q) {
-      const hay = `${a.label} ${a.email} ${a.planType} ${a.chatgptAccountId}`.toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    return true;
+    const fresh = accountFreshness(a, clock);
+    return matchesSearch(state.accountSearch, [a.label, a.email, a.planType, a.chatgptAccountId,
+      accountModeMeta(a.mode).label, dispatchModeMeta(a.dispatchMode).label,
+      a.healthStatus && healthMeta(fresh.healthStatus).label, a.healthStatus && healthMeta(a.healthStatus).label]);
   });
+  if (state.accountSort === 'expiry') filtered = sortByExpiry(filtered, 'atExpiresAt');
 
   $('#acc-table-slot').innerHTML = filtered.length === 0
     ? `<div class="empty">
@@ -951,6 +1036,7 @@ function renderAccountTable(snap) {
           }).join('')}
         </tbody>
       </table></div>`;
+  markPendingRows();
 }
 
 function renderHealthCell(a) {
@@ -1774,6 +1860,23 @@ function certificateText(d) {
     ' · 到期 ' + (d.certExpiresAt ? fmtDateTime(d.certExpiresAt) : '未知') + ' ' + status;
 }
 
+const enrollTenants = [];
+let enroll = null;
+function closeEnroll() {
+  enroll?.reset();
+  enroll = null;
+}
+function drawDevices(ws, snap) {
+  enrollTenants.splice(0, Infinity, ...snap.tenants.filter(t => t.status === 'active')
+    .map(t => ({ id: t.id, name: t.username ? `${t.name} · ${t.username}` : t.name })));
+  if (!enroll || !$('#device-slot')) {
+    closeEnroll();
+    ws.innerHTML = '<div id="device-slot"></div><div id="cli-enroll-root"></div>';
+    enroll = createCliEnrollHelper({ root: $('#cli-enroll-root'), clock, admin: true, tenants: enrollTenants });
+  }
+  $('#device-slot').innerHTML = renderDevices(snap);
+}
+
 function renderDevices(snap) {
   const grantsByDev = new Map();
   for (const g of snap.grants) {
@@ -1796,7 +1899,7 @@ function renderDevices(snap) {
         <h2 class="panel__title">设备</h2>
       </div>
       ${snap.devices.length === 0
-        ? `<div class="empty"><div class="empty__title">暂无设备</div><div class="empty__desc">在客户端使用账号密码登录。</div></div>`
+        ? `<div class="empty"><div class="empty__title">暂无设备</div><div class="empty__desc">在客户端使用账号密码登录，或用下方命令行登记。</div></div>`
         : `<div class="table-wrap"><table class="device-table">
             <thead><tr><th>设备</th><th>状态</th><th>环境</th><th>当前授权</th><th class="actions-heading">操作</th></tr></thead>
             <tbody>
@@ -2053,7 +2156,7 @@ async function renderAuditTable(snap) {
 
 // --- Modals ---
 
-function pollDeviceFlow(flowId, box, showErr, onComplete) {
+function pollDeviceFlow(flowId, box, showErr, onComplete, onProgress) {
   state.activeDeviceFlowId = flowId;
   state.deviceFlowController = new AbortController();
   const { signal } = state.deviceFlowController;
@@ -2065,15 +2168,10 @@ function pollDeviceFlow(flowId, box, showErr, onComplete) {
       failures = 0;
       if (result.status === 'completed') {
         stopDeviceFlowPoll(false);
-        if (onComplete) {
-          await onComplete(result);
-          return;
-        }
-        toast(`已接入 ${result.email || result.accountId}`, 'success');
-        closeModal();
-        await refreshState(true);
+        await onComplete(result);
         return;
       }
+      onProgress?.(result);
       if (result.status === 'failed' || result.status === 'cancelled') {
         stopDeviceFlowPoll(false);
         box.replaceChildren();
@@ -2117,249 +2215,439 @@ function chooseAccountPurpose() {
 function openOnboardingModal(reauthAccount = null) {
   let method = 'device'; // device | pkce | import
   let dispatchMode = reauthAccount?.dispatchMode === 'lease' ? 'lease' : 'share';
+  let stopCountdown = () => {};
   const isReauth = Boolean(reauthAccount);
-  const defaultLabel = reauthAccount ? reauthAccount.label : '';
-  const defaultProxy = reauthAccount ? reauthAccount.proxyUrl : '';
+  const importDraft = { payload: '', force: true };
 
   openModal(
-    isReauth ? `重新登录 · ${reauthAccount.label}` : '添加号池账号',
+    isReauth ? `重新登录 · ${accountName(reauthAccount)}` : '添加号池账号',
     `
       <div class="form-stack">
         ${isReauth ? `<div class="banner banner--info"><div class="banner__body">重登后将恢复为空闲状态并作废旧凭据。</div></div>` : ''}
         <div class="segmented" id="onboard-tabs">
-          <button type="button" class="segmented__item is-active" data-m="device">设备码</button>
-          <button type="button" class="segmented__item" data-m="pkce">回调 URL</button>
-          <button type="button" class="segmented__item" data-m="import">导入 JSON</button>
+          <button type="button" class="segmented__item is-active" aria-pressed="true" data-m="device">设备码</button>
+          <button type="button" class="segmented__item" aria-pressed="false" data-m="pkce">回调 URL</button>
+          <button type="button" class="segmented__item" aria-pressed="false" data-m="import">导入 JSON</button>
         </div>
 
-        <div class="field">
-          <span class="field__label">分发模式</span>
-          <div class="segmented" id="ob-dispatch">
-            <button type="button" class="segmented__item ${dispatchMode === 'share' ? 'is-active' : ''}" data-dm="share">A 共享</button>
-            <button type="button" class="segmented__item ${dispatchMode === 'lease' ? 'is-active' : ''}" data-dm="lease">单设备租用</button>
+        <fieldset class="form-stack fieldset-plain" id="ob-config">
+          <div class="field">
+            <span class="field__label">分发模式</span>
+            <div class="segmented" id="ob-dispatch">
+              <button type="button" class="segmented__item ${dispatchMode === 'share' ? 'is-active' : ''}" aria-pressed="${dispatchMode === 'share'}" data-dm="share">A 共享</button>
+              <button type="button" class="segmented__item ${dispatchMode === 'lease' ? 'is-active' : ''}" aria-pressed="${dispatchMode === 'lease'}" data-dm="lease">单设备租用</button>
+            </div>
           </div>
-        </div>
 
-        <div class="field">
-          <label class="field__label" for="ob-label">备注</label>
-          <input id="ob-label" class="input" value="${esc(defaultLabel)}" placeholder="留空使用邮箱">
-        </div>
+          <div class="field">
+            <label class="field__label" for="ob-label">备注</label>
+            <input id="ob-label" class="input" ${isReauth ? '' : 'maxlength="64"'} value="${esc(reauthAccount?.label || '')}" placeholder="留空使用邮箱">
+          </div>
 
-        <div class="field">
-          <label class="field__label" for="ob-proxy">出口代理（可选）</label>
-          <input id="ob-proxy" class="input mono" value="${esc(defaultProxy)}" placeholder="http://... 或 socks5://...">
-        </div>
+          <div class="field">
+            <label class="field__label" for="ob-proxy">出口代理（可选）</label>
+            <input id="ob-proxy" class="input mono" value="${esc(reauthAccount?.proxyUrl || '')}" placeholder="http://... 或 socks5://...">
+          </div>
+        </fieldset>
+        <div class="field__hint" id="ob-locked" hidden>以上设置已用于本次授权。如需修改，请先取消或弃用当前授权。</div>
 
         <div id="ob-stage"></div>
         <div id="ob-err" class="form-error" role="alert" hidden></div>
       </div>
     `,
-    `<button type="button" class="btn" id="ob-close">关闭</button>`
+    `<button type="button" class="btn" id="ob-close">关闭</button>`,
+    { onClose: () => stopCountdown() },
   );
-
-  $('#ob-close').addEventListener('click', closeModal);
-  $('#ob-dispatch').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-dm]');
-    if (!btn || btn.dataset.dm === dispatchMode) return;
-    dispatchMode = btn.dataset.dm;
-    for (const el of e.currentTarget.querySelectorAll('[data-dm]')) {
-      el.classList.toggle('is-active', el === btn);
-    }
-  });
-  $('#onboard-tabs').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-m]');
-    if (!btn || btn.dataset.m === method) return;
-    stopDeviceFlowPoll();
-    method = btn.dataset.m;
-    for (const tab of e.currentTarget.querySelectorAll('[data-m]')) {
-      tab.classList.toggle('is-active', tab === btn);
-    }
-    renderStage();
-  });
 
   const stage = $('#ob-stage');
   const errEl = $('#ob-err');
+  const config = $('#ob-config');
+  const tabs = $('#onboard-tabs');
   const showErr = (msg) => {
     errEl.textContent = msg;
     errEl.hidden = false;
   };
+  const live = () => stage.isConnected;
+  // The server keeps the settings sent when a flow started. Lock them so the
+  // form always shows what will be saved.
+  function lockConfig(locked) {
+    config.disabled = locked;
+    for (const tab of tabs.querySelectorAll('[data-m]')) tab.disabled = locked;
+    $('#ob-locked').hidden = !locked;
+  }
+  // Submissions that write cannot be abandoned midway.
+  function lockAll(locked) {
+    setModalLocked(locked);
+    lockConfig(locked);
+    $('#ob-close').disabled = locked;
+  }
+  function select(group, attr, value) {
+    for (const el of group.querySelectorAll(`[data-${attr}]`)) {
+      const on = el.dataset[attr] === value;
+      el.classList.toggle('is-active', on);
+      el.setAttribute('aria-pressed', String(on));
+    }
+  }
   const commonPayload = () => ({
     label: $('#ob-label').value.trim(),
     proxyUrl: $('#ob-proxy').value.trim(),
     dispatchMode,
     reauthAccountId: reauthAccount ? reauthAccount.id : '',
   });
+  async function finished(result) {
+    if (!live()) return;
+    setModalLocked(false);
+    closeModal();
+    toast(`已接入 ${result.email || result.accountId}`, 'success');
+    await refreshState(true);
+  }
+
+  $('#ob-close').addEventListener('click', closeModal);
+  $('#ob-dispatch').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-dm]');
+    if (!btn) return;
+    dispatchMode = btn.dataset.dm;
+    select(e.currentTarget, 'dm', dispatchMode);
+  });
+  tabs.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-m]');
+    if (!btn || btn.dataset.m === method) return;
+    method = btn.dataset.m;
+    select(tabs, 'm', method);
+    renderStage();
+  });
 
   function renderStage() {
+    stopCountdown();
     errEl.hidden = true;
-    if (method === 'device') {
-      stage.innerHTML = `
-        <div class="form-stack">
-          <div><button type="button" class="btn btn--primary" id="btn-start-device">获取设备码</button></div>
-          <div id="device-flow-box" hidden class="form-stack"></div>
+    lockConfig(false);
+    ({ device: renderDevice, pkce: renderPKCE, import: renderImport })[method]();
+  }
+
+  // --- Device code
+  function renderDevice(again = false) {
+    stage.innerHTML = `<button type="button" class="btn btn--primary" id="btn-start-device">${again ? '重新获取设备码' : '获取设备码'}</button>`;
+    $('#btn-start-device').onclick = startDevice;
+  }
+  async function startDevice(ev) {
+    const btn = ev.currentTarget;
+    errEl.hidden = true;
+    setBusy(btn, true, '获取中…');
+    lockConfig(true);
+    const failed = (message) => {
+      if (!live()) return;
+      stopCountdown();
+      lockConfig(false);
+      renderDevice(true);
+      showErr(message);
+    };
+    let res;
+    try {
+      res = await api.startDeviceLogin(commonPayload());
+    } catch (err) {
+      failed(err.message);
+      return;
+    }
+    const url = safeOAuthURL(res.verificationUrl);
+    if (!live() || !url) {
+      cancelDeviceFlow(res.flowId);
+      failed('验证地址不受信任');
+      return;
+    }
+    stage.innerHTML = `<div class="form-stack" id="device-flow-box">
+      <div class="highlight-code">
+        <div>
+          <div class="field__hint">设备码 · <span id="ob-deadline"></span></div>
+          <div class="highlight-code__val">${esc(res.userCode)}</div>
         </div>
-      `;
-      $('#btn-start-device').addEventListener('click', async (ev) => {
-        errEl.hidden = true;
-        const btn = ev.currentTarget;
-        stopDeviceFlowPoll();
-        const box = $('#device-flow-box');
-        box.hidden = true;
-        box.replaceChildren();
-        setBusy(btn, true, '获取中…');
-        try {
-          const res = await api.startDeviceLogin(commonPayload());
-          if (!res.flowId) throw new Error('未返回登录流程 ID');
-          const url = safeOAuthURL(res.verificationUrl);
-          if (!btn.isConnected || !url) {
-            cancelDeviceFlow(res.flowId);
-            if (btn.isConnected) showErr('验证地址不受信任');
-            return;
-          }
-          box.hidden = false;
-          box.innerHTML = `
-            <div class="highlight-code">
-              <div>
-                <div class="field__hint">设备码</div>
-                <div class="highlight-code__val">${esc(res.userCode)}</div>
-              </div>
-              <button type="button" class="btn btn--sm" id="btn-copy-uc">复制</button>
-            </div>
-            <div class="toolbar">
-              <a class="btn btn--primary" href="${esc(url)}" target="_blank" rel="noopener noreferrer">打开验证页</a>
-              <button type="button" class="btn btn--ghost-danger btn--sm" id="btn-cancel-device">取消</button>
-            </div>
-            <div class="field__hint" id="device-poll-status">等待授权…</div>
-          `;
-          $('#btn-copy-uc').addEventListener('click', async () => {
-            if (await copyText(res.userCode)) toast('已复制', 'success');
-          });
-          $('#btn-cancel-device').addEventListener('click', () => {
-            stopDeviceFlowPoll();
-            box.textContent = '已取消。';
-          });
-          pollDeviceFlow(res.flowId, box, showErr);
-        } catch (err) {
-          if (btn.isConnected) showErr(err.message);
-        } finally {
-          setBusy(btn, false);
-        }
-      });
-    } else if (method === 'pkce') {
-      stage.innerHTML = `
-        <div class="form-stack">
-          <div><button type="button" class="btn btn--primary" id="btn-start-pkce">生成授权链接</button></div>
-          <div id="pkce-box" hidden class="form-stack"></div>
-        </div>
-      `;
-      $('#btn-start-pkce').addEventListener('click', async (ev) => {
-        errEl.hidden = true;
-        const btn = ev.currentTarget;
-        const box = $('#pkce-box');
-        box.hidden = true;
-        box.replaceChildren();
-        setBusy(btn, true, '生成中…');
-        try {
-          const res = await api.startPKCE(commonPayload());
-          if (!btn.isConnected) return;
-          const url = safeOAuthURL(res.authorizeUrl);
-          if (!url) {
-            showErr('授权地址不受信任');
-            return;
-          }
-          box.hidden = false;
-          box.innerHTML = `
-            <div class="toolbar">
-              <a class="btn btn--primary btn--sm" href="${esc(url)}" target="_blank" rel="noopener noreferrer">打开授权页</a>
-              <button type="button" class="btn btn--sm" id="btn-copy-auth-url">复制链接</button>
-            </div>
-            <div class="field">
-              <label class="field__label" for="pkce-callback">回调地址</label>
-              <input id="pkce-callback" class="input mono" placeholder="http://localhost:1455/auth/callback?code=...&state=...">
-            </div>
-            <div><button type="button" class="btn btn--primary" id="btn-complete-pkce">提交</button></div>
-          `;
-          $('#btn-copy-auth-url').addEventListener('click', async () => {
-            if (await copyText(url)) toast('已复制', 'success');
-          });
-          $('#btn-complete-pkce').addEventListener('click', async (cev) => {
-            errEl.hidden = true;
-            const cb = $('#pkce-callback').value.trim();
-            if (!cb) {
-              showErr('请粘贴完整回调地址');
-              return;
-            }
-            const cbtn = cev.currentTarget;
-            setBusy(cbtn, true, '提交中…');
-            try {
-              const done = await api.completePKCE({ flowId: res.flowId, callbackUrl: cb });
-              if (!cbtn.isConnected) return;
-              toast(`已接入 ${done.email || done.accountId}`, 'success');
-              closeModal();
-              await refreshState(true);
-            } catch (err) {
-              if (cbtn.isConnected) showErr(err.message);
-            } finally {
-              setBusy(cbtn, false);
-            }
-          });
-        } catch (err) {
-          if (btn.isConnected) showErr(err.message);
-        } finally {
-          setBusy(btn, false);
-        }
-      });
-    } else {
-      stage.innerHTML = `
-        <div class="form-stack">
-          <div class="field">
-            <div class="toolbar">
-              <label class="field__label" for="imp-payload">凭据 JSON</label>
-              <label class="btn btn--sm">
-                选择文件
-                <input type="file" id="imp-file" accept=".json,application/json" hidden>
-              </label>
-            </div>
-            <textarea id="imp-payload" class="textarea" placeholder='{"auth_mode":"chatgpt","tokens":{"access_token":"...","refresh_token":"...","id_token":"..."}}'></textarea>
-          </div>
-          <label class="checkbox-row">
-            <input type="checkbox" id="imp-force" checked>
-            <span>导入后立即刷新（使旧端失效）</span>
-          </label>
-          <div><button type="button" class="btn btn--primary" id="btn-submit-import">导入</button></div>
-        </div>
-      `;
-      $('#imp-file').addEventListener('change', async (fev) => {
-        const file = fev.target.files && fev.target.files[0];
-        if (!file) return;
-        $('#imp-payload').value = await file.text();
-      });
-      $('#btn-submit-import').addEventListener('click', async (iev) => {
-        errEl.hidden = true;
-        const payload = $('#imp-payload').value.trim();
-        if (!payload) {
-          showErr('请输入有效 JSON');
+        <button type="button" class="btn btn--sm" id="btn-copy-uc">复制</button>
+      </div>
+      <div class="toolbar">
+        <a class="btn btn--primary" href="${esc(url)}" target="_blank" rel="noopener noreferrer">打开验证页</a>
+        <button type="button" class="btn btn--ghost-danger btn--sm" id="btn-cancel-device">取消授权</button>
+      </div>
+      <div class="field__hint" id="device-poll-status" role="status">等待授权…</div>
+    </div>`;
+    const box = $('#device-flow-box');
+    const status = $('#device-poll-status');
+    const cancelBtn = $('#btn-cancel-device');
+    stopCountdown = startCountdown($('#ob-deadline'), res.expiresAt, clock);
+    $('#btn-copy-uc').onclick = async () => {
+      if (await copyText(res.userCode)) toast('已复制', 'success');
+      else toast('复制失败，请手动选择设备码', 'error');
+    };
+    // Keep polling until the server confirms. It may already be saving.
+    cancelBtn.onclick = async () => {
+      setBusy(cancelBtn, true, '取消中…');
+      try {
+        const outcome = cancelOutcome(await api.cancelDeviceLogin(res.flowId));
+        if (!box.isConnected) return;
+        if (outcome.cancelled) {
+          stopDeviceFlowPoll(false);
+          failed('');
+          errEl.hidden = true;
+          toast(outcome.message);
           return;
         }
-        const btn = iev.currentTarget;
-        setBusy(btn, true, '导入中…');
-        try {
-          const res = await api.importAccounts({
-            ...commonPayload(),
-            forceRefresh: $('#imp-force').checked,
-            payload,
-          });
-          if (!btn.isConnected) return;
-          toast(`已导入 ${(res.imported && res.imported.length) || 1} 个账号`, 'success');
-          closeModal();
-          await refreshState(true);
-        } catch (err) {
-          if (btn.isConnected) showErr(err.message);
-        } finally {
-          setBusy(btn, false);
-        }
-      });
+        status.textContent = outcome.message;
+      } catch (err) {
+        if (box.isConnected) status.textContent = `未能确认取消：${err.message}`;
+      }
+      setBusy(cancelBtn, false);
+    };
+    pollDeviceFlow(res.flowId, box, failed, finished, (result) => {
+      if (!box.isConnected) return;
+      status.textContent = deviceFlowText(result);
+      cancelBtn.hidden = result.canCancel === false;
+    });
+  }
+
+  // --- Callback URL
+  function renderPKCE(again = false) {
+    stage.innerHTML = `<button type="button" class="btn btn--primary" id="btn-start-pkce">${again ? '重新生成授权链接' : '生成授权链接'}</button>`;
+    $('#btn-start-pkce').onclick = startPKCE;
+  }
+  async function startPKCE(ev) {
+    errEl.hidden = true;
+    setBusy(ev.currentTarget, true, '生成中…');
+    lockConfig(true);
+    const ended = (message) => {
+      if (!live()) return;
+      stopCountdown();
+      lockAll(false);
+      renderPKCE(true);
+      if (message) showErr(message);
+    };
+    let res;
+    try {
+      res = await api.startPKCE(commonPayload());
+    } catch (err) {
+      ended(err.message);
+      return;
     }
+    if (!live()) return;
+    const url = safeOAuthURL(res.authorizeUrl);
+    if (!url) {
+      ended('授权地址不受信任');
+      return;
+    }
+    stage.innerHTML = `<form class="form-stack" id="pkce-box">
+      <div class="toolbar">
+        <a class="btn btn--primary btn--sm" href="${esc(url)}" target="_blank" rel="noopener noreferrer">打开授权页</a>
+        <button type="button" class="btn btn--sm" id="btn-copy-auth-url">复制链接</button>
+        <span class="field__hint">链接 <span id="ob-deadline"></span></span>
+      </div>
+      <div class="field">
+        <label class="field__label" for="pkce-callback">回调地址</label>
+        <input id="pkce-callback" class="input mono" autocomplete="off" placeholder="http://localhost:1455/auth/callback?code=...&state=...">
+      </div>
+      <div class="toolbar">
+        <button type="submit" class="btn btn--primary" id="btn-complete-pkce">提交</button>
+        <button type="button" class="btn btn--sm" id="btn-drop-pkce">弃用此链接</button>
+      </div>
+    </form>`;
+    const input = $('#pkce-callback');
+    const submit = $('#btn-complete-pkce');
+    let submitting = false;
+    stopCountdown = startCountdown($('#ob-deadline'), res.expiresAt, clock, () => {
+      if (!submitting) ended('授权链接已过期，请重新生成。');
+    });
+    $('#btn-copy-auth-url').onclick = async () => {
+      if (await copyText(url)) toast('已复制', 'success');
+      else toast('复制失败，请右键复制“打开授权页”的链接', 'error');
+    };
+    $('#btn-drop-pkce').onclick = () => ended('');
+    $('#pkce-box').onsubmit = async (e) => {
+      e.preventDefault();
+      if (submitting) return;
+      errEl.hidden = true;
+      const callbackUrl = input.value.trim();
+      if (!callbackUrl) {
+        showErr('请粘贴完整回调地址');
+        input.focus();
+        return;
+      }
+      submitting = true;
+      setBusy(submit, true, '提交中…');
+      input.disabled = $('#btn-drop-pkce').disabled = true;
+      lockAll(true);
+      try {
+        await finished(await api.completePKCE({ flowId: res.flowId, callbackUrl }, { timeoutMs: 60000 }));
+      } catch (err) {
+        if (!live()) return;
+        const failure = pkceFailure(err);
+        if (!failure.retry) {
+          ended(failure.message);
+          if (failure.uncertain) await refreshState(true);
+          return;
+        }
+        submitting = false;
+        setModalLocked(false);
+        $('#ob-close').disabled = false;
+        input.disabled = $('#btn-drop-pkce').disabled = false;
+        setBusy(submit, false);
+        showErr(failure.message);
+        input.focus();
+      }
+    };
+  }
+
+  // --- Import. The draft outlives a switch to another method.
+  function renderImport() {
+    stage.innerHTML = `
+      <form class="form-stack" id="import-form">
+        <div class="field">
+          <div class="toolbar">
+            <label class="field__label" for="imp-payload">凭据 JSON</label>
+            <button type="button" class="btn btn--sm" id="imp-pick">选择文件</button>
+            <input type="file" id="imp-file" accept=".json,application/json" hidden>
+          </div>
+          <textarea id="imp-payload" class="textarea" spellcheck="false" placeholder='{"auth_mode":"chatgpt","tokens":{"access_token":"...","refresh_token":"...","id_token":"..."}}'></textarea>
+        </div>
+        <label class="checkbox-row">
+          <input type="checkbox" id="imp-force">
+          <span>导入后立即刷新（使旧端失效）</span>
+        </label>
+        <span class="field__hint">仅含 access token 的凭据没有可轮换的 refresh token，会跳过刷新，其他端不受影响。</span>
+        <div><button type="submit" class="btn btn--primary" id="btn-submit-import">导入</button></div>
+      </form>`;
+    const text = $('#imp-payload');
+    const force = $('#imp-force');
+    text.value = importDraft.payload;
+    force.checked = importDraft.force;
+    text.oninput = () => { importDraft.payload = text.value; };
+    force.onchange = () => { importDraft.force = force.checked; };
+    $('#imp-pick').onclick = () => $('#imp-file').click();
+    $('#imp-file').onchange = async (e) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+      try {
+        const content = await file.text();
+        if (!text.isConnected) return;
+        text.value = importDraft.payload = content;
+        errEl.hidden = true;
+      } catch {
+        if (text.isConnected) showErr('无法读取该文件，原有内容未改动。');
+      }
+    };
+    $('#import-form').onsubmit = submitImport;
+  }
+
+  async function submitImport(e) {
+    e.preventDefault();
+    const btn = $('#btn-submit-import');
+    if (btn.disabled) return;
+    errEl.hidden = true;
+    const payload = importDraft.payload.trim();
+    if (!payload) {
+      showErr('请输入有效 JSON');
+      return;
+    }
+    const clientBatchId = newBatchId();
+    const forced = importDraft.force;
+    const request = { ...commonPayload(), clientBatchId, forceRefresh: forced, payload };
+    for (const el of e.currentTarget.elements) el.disabled = true;
+    setBusy(btn, true, '导入中…');
+    lockAll(true);
+    let outcome, failure;
+    try {
+      outcome = importOutcome(await api.importAccounts(request, { timeoutMs: 120000 }));
+    } catch (err) {
+      if (err.status === 401) return;
+      outcome = importOutcome(err);
+      failure = err;
+    }
+    if (!live()) return;
+    if (!outcome && failure && failure.status >= 400 && failure.status < 500 && failure.status !== 408) {
+      // Rejected before any entry was processed.
+      lockAll(false);
+      renderImport();
+      showErr(failure.message);
+      return;
+    }
+    if (outcome) await showImport(outcome, clientBatchId, forced);
+    else renderUnknownImport(clientBatchId, forced);
+  }
+
+  // The connection was lost. Entries may already be saved, so the form stays
+  // closed until the server's receipt is known.
+  function renderUnknownImport(batchId, forced, message = '') {
+    lockAll(false);
+    lockConfig(true);
+    $('#ob-locked').hidden = true;
+    stage.innerHTML = `<div class="form-stack">
+      <div class="banner banner--danger"><div class="banner__body">导入结果待核对。部分凭据可能已经写入，请先查询结果，不要重复导入。</div></div>
+      <div class="field__hint">批次号 <span class="mono">${esc(batchId)}</span></div>
+      <div class="toolbar"><button type="button" class="btn btn--primary" id="imp-verify">查询导入结果</button></div>
+      <div class="field__hint" role="status" id="imp-verify-status">${esc(message)}</div></div>`;
+    const btn = $('#imp-verify');
+    btn.onclick = async () => {
+      setBusy(btn, true, '查询中…');
+      try {
+        const receipt = importOutcome(await api.getImportReceipt(batchId));
+        if (btn.isConnected) await showImport(receipt, batchId, forced);
+      } catch (err) {
+        if (!btn.isConnected) return;
+        setBusy(btn, false);
+        if (err.status !== 404) {
+          $('#imp-verify-status').textContent = err.message;
+          return;
+        }
+        $('#imp-verify-status').textContent = '服务端没有这个批次的记录。请稍等片刻再查一次，仍无记录说明没有写入，可返回重新导入。';
+        if (!$('#imp-back')) {
+          btn.insertAdjacentHTML('afterend', '<button type="button" class="btn" id="imp-back">返回导入</button>');
+          $('#imp-back').onclick = renderStage;
+        }
+      }
+    };
+    btn.focus();
+  }
+
+  async function showImport(outcome, batchId, forced) {
+    await refreshState(true);
+    if (!live()) return;
+    const accounts = new Map((state.snap?.accounts || []).map(a => [a.id, a]));
+    const labels = { committed: '已导入', failed: '失败', pending: '处理中' };
+    const rows = outcome.items.map((it) => {
+      const account = accounts.get(it.accountId);
+      const notes = [account ? accountName(account) : it.detail || it.accountId || ''];
+      if (it.status === 'committed' && account && !account.hasRefreshToken) {
+        notes.push(forced ? '仅 AT，未执行刷新' : '仅 AT');
+      }
+      const tone = { committed: 'success', failed: 'danger' }[it.status] || 'warn';
+      return `<tr><td class="num">${it.index}</td>
+        <td><span class="badge badge--${tone}">${labels[it.status] || '待核对'}</span></td>
+        <td>${esc(notes.filter(Boolean).join(' · ') || '—')}</td></tr>`;
+    });
+    const failed = outcome.items.filter(it => it.status === 'failed').map(it => it.index);
+    let retry = '';
+    if (outcome.settled && failed.length) {
+      try { retry = keepEntries(importDraft.payload, failed); } catch { /* the draft is no longer valid JSON */ }
+    }
+    if (outcome.settled && !failed.length) importDraft.payload = '';
+    lockAll(false);
+    lockConfig(true);
+    $('#ob-locked').hidden = true;
+    errEl.hidden = true;
+    stage.innerHTML = `<div class="form-stack">
+      <strong id="imp-summary" tabindex="-1">${esc(importSummary(outcome))}</strong>
+      <div class="table-wrap import-results"><table><thead><tr><th>序号</th><th>结果</th><th>账号 / 原因</th></tr></thead>
+        <tbody>${rows.join('')}</tbody></table></div>
+      <div class="toolbar">
+        ${outcome.settled ? '' : '<button type="button" class="btn btn--primary" id="imp-refresh">刷新结果</button>'}
+        ${retry ? '<button type="button" class="btn" id="imp-retry">仅保留失败项并返回</button>' : ''}
+      </div></div>`;
+    if ($('#imp-refresh')) $('#imp-refresh').onclick = () => {
+      renderUnknownImport(batchId, forced);
+      $('#imp-verify').click();
+    };
+    if ($('#imp-retry')) $('#imp-retry').onclick = () => {
+      importDraft.payload = retry;
+      renderStage();
+      $('#imp-payload').focus();
+    };
+    $('#imp-summary').focus();
   }
 
   renderStage();
@@ -3035,6 +3323,11 @@ function openGrantModal() {
   renderForm();
 }
 
+function accountName(a, id) {
+  if (!a) return id;
+  return a.label && a.email && a.label !== a.email ? `${a.label}（${a.email}）` : a.email || a.label || id;
+}
+
 function accountSummary(a) {
   return [a.label, a.email, a.id].filter(Boolean).join(' · ');
 }
@@ -3078,7 +3371,7 @@ function openConfirmDialog({ title, message, confirmLabel, danger = true, withRe
 function applySearch(input) {
   if (input.id === 'acc-search' && input.value !== state.accountSearch) {
     state.accountSearch = input.value;
-    renderAccountTable(state.snap);
+    renderAccountManagement(state.snap);
   } else if (input.id === 'audit-search' && input.value !== state.auditSearch) {
     draft('audit', { offset: 0 }).offset = 0;
     state.auditSearch = input.value;
@@ -3099,6 +3392,10 @@ $('#workspace').addEventListener('input', (e) => {
 
 $('#workspace').addEventListener('change', (e) => {
   if (state.snap && state.tab === 'usage') handleUsageChange(e);
+  if (e.target.id === 'acc-sort') {
+    state.accountSort = e.target.value;
+    preserveView(() => renderAccountManagement(state.snap));
+  }
   const id = e.target.dataset.swapTarget;
   if (id) {
     drafts.set('target:' + id, e.target.value);
@@ -3187,56 +3484,47 @@ $('#workspace').addEventListener('click', async (e) => {
     return;
   }
 
+  const rowAccount = id => accountName(snap.accounts.find(a => a.id === id), id);
   const refBtn = e.target.closest('[data-acc-refresh]');
   if (refBtn) {
-    setBusy(refBtn, true, '续签中');
-    try {
-      const res = await api.refreshAccount(refBtn.dataset.accRefresh);
-      toast(`续签成功，已更新至 Gen #${res.generation}`, 'success');
-      await refreshState(true);
-    } catch (err) {
-      if (err.status === 401) return;
-      toast(err.message, 'error');
-      await refreshState(true);
-    } finally {
-      setBusy(refBtn, false);
-    }
+    const id = refBtn.dataset.accRefresh;
+    runRow(refBtn, '续签中', rowAccount(id), async () => {
+      const res = await api.refreshAccount(id);
+      return { message: `续签成功，已更新至 Gen #${res.generation}` };
+    }, { refreshOnError: true });
     return;
   }
 
   const usageBtn = e.target.closest('[data-acc-usage]');
   if (usageBtn) {
-    setBusy(usageBtn, true, '探测中');
-    try {
-      await api.checkAccountUsage(usageBtn.dataset.accUsage);
-      toast('已刷新账号额度快照', 'success');
-      await refreshState(true);
-    } catch (err) {
-      if (err.status === 401) return;
-      toast(err.message, 'error');
-    } finally {
-      setBusy(usageBtn, false);
-    }
+    const id = usageBtn.dataset.accUsage;
+    runRow(usageBtn, '测额中', rowAccount(id), async () => {
+      await api.checkAccountUsage(id);
+      return { message: '已更新额度读数' };
+    });
+    return;
+  }
+
+  const usageAllBtn = e.target.closest('[data-usage-all]');
+  if (usageAllBtn) {
+    runRow(usageAllBtn, '检测中…', '检测号池', async () => usageBatchOutcome(await api.checkAllUsage(false, { timeoutMs: 120000 })),
+      { refreshOnError: true });
     return;
   }
 
   const probeBtn = e.target.closest('[data-acc-probe]');
   if (probeBtn) {
-    setBusy(probeBtn, true, '深测中');
-    try {
-      const res = await api.probeAccount(probeBtn.dataset.accProbe, true);
+    const id = probeBtn.dataset.accProbe;
+    runRow(probeBtn, '深测中', rowAccount(id), async () => {
+      const res = await api.probeAccount(id, true);
       const r = res.result || {};
-      const hm = healthMeta(r.status);
-      const level = probeLevelLabel(r.level);
-      toast(`${level ? `${level} · ` : ''}${hm.label}${r.status !== 'healthy' && r.reason ? `：${r.reason}` : ''}`, r.status === 'healthy' ? 'success' : 'error');
-      await refreshState(true);
-    } catch (err) {
-      if (err.status === 401) return;
-      toast(err.message, 'error');
-      await refreshState(true);
-    } finally {
-      setBusy(probeBtn, false);
-    }
+      const at = r.checkedAt || res.checkedAt;
+      const source = probeFreshness({ level: r.level, cached: r.cached, checkedAt: at && fmtDateTime(at) });
+      return {
+        message: `${healthMeta(r.status).label}${r.status !== 'healthy' && r.reason ? `，${r.reason}` : ''}（${source}）`,
+        tone: r.status === 'healthy' ? 'success' : 'error',
+      };
+    }, { refreshOnError: true });
     return;
   }
 
@@ -3366,17 +3654,12 @@ $('#workspace').addEventListener('click', async (e) => {
   // Grant rotate / release
   const rotGrantBtn = e.target.closest('[data-grant-rotate]');
   if (rotGrantBtn) {
-    setBusy(rotGrantBtn, true, '换号中');
-    try {
-      const res = await api.rotateGrant(rotGrantBtn.dataset.grantRotate);
-      toast(res.status === 'standby' ? '已替换待命账号' : '云端已变更，设备端结果待核对', 'success');
-      await refreshState(true);
-    } catch (err) {
-      if (err.status === 401) return;
-      toast(err.message, 'error');
-    } finally {
-      setBusy(rotGrantBtn, false);
-    }
+    const grant = snap.grants.find(g => g.id === rotGrantBtn.dataset.grantRotate);
+    if (!grant) return;
+    runRow(rotGrantBtn, '换号中', `${grant.accountLabel} · ${grant.deviceName}`, async () => {
+      const res = await api.rotateGrant(grant.id);
+      return { message: res.status === 'standby' ? '已替换待命账号' : '云端已变更，设备端结果待核对' };
+    }, { refreshOnError: true });
     return;
   }
 

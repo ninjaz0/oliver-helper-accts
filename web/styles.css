@@ -2011,6 +2011,7 @@ body .auth-note, body .auth-download__sub, .usage-chart .uc-tick {
     inset-inline-start: 0;
     z-index: 1;
     background: var(--surface);
+    min-width: min(24vw, 7rem);
     max-width: var(--web-sticky-width);
     white-space: normal;
     overflow-wrap: anywhere;
@@ -2038,3 +2039,21 @@ body .auth-note, body .auth-download__sub, .usage-chart .uc-tick {
 @media (min-width: 641px) {
   .table-cards .card-label { display: none; }
 }
+
+/* Admin onboarding */
+.fieldset-plain {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.fieldset-plain:disabled .input { opacity: 0.6; }
+.fieldset-plain > .field > .segmented { align-self: flex-start; }
+.import-results { max-height: 260px; overflow: auto; }
+.import-results td { overflow-wrap: anywhere; }
+#cli-enroll-root { margin-top: 16px; }
+.cli-enroll > div > button, .cli-enroll__result > button { justify-self: start; }
+#acc-sort { width: auto; max-width: 100%; height: 32px; padding-block: 0; }
+.panel__note { margin: 0; padding: 8px 18px; border-bottom: 1px solid var(--hairline); }
+/* Focus moves here so that a change is announced. These are not controls. */
+#page-title:focus, .modal__title:focus, #imp-summary:focus { outline: none; }
