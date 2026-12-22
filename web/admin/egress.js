@@ -274,7 +274,7 @@ const link = (href, text) => `<a href="${href}" target="_blank" rel="noopener no
 // credit is required by the license wherever regions are shown.
 export function credit(geo) {
   if (!geo) return '';
-  if (!geo.loaded) return '尚未安装地区库，地区暂时未知。';
+  if (!geo.loaded) return `${esc(geo.problem || '尚未安装地区库')}，地区暂时未知。`;
   return `地区数据：${link('https://db-ip.com', 'IP Geolocation by DB-IP')}，${link('https://creativecommons.org/licenses/by/4.0/', 'CC BY 4.0')}，${esc(geo.version)}，仅保留国家、省州和城市。${geo.stale ? '此版本已过期。' : ''}`;
 }
 

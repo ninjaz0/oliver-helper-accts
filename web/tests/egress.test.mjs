@@ -240,6 +240,7 @@ test('devices of the same name are told apart and region data is credited', () =
   assert.match(options, />PC<.*>PC · 已退出 · dev_bbb.*>PC · 已退出 · dev_ccc/s);
   assert.equal(options.match(/selected/g).length, 1);
   assert.match(credit({ loaded: true, version: 'DBIP-City-Lite 2026-12-01', stale: true }), /db-ip\.com.*creativecommons\.org\/licenses\/by\/4\.0.*2026-12-01.*已过期/s);
-  assert.match(credit({ loaded: false }), /尚未安装地区库/);
+  assert.match(credit({ loaded: false, problem: '尚未安装地区库' }), /^尚未安装地区库，地区暂时未知/);
+  assert.match(credit({ loaded: false, problem: '地区库缺少 IPv6 数据' }), /^地区库缺少 IPv6 数据，/);
   assert.match(exitNotes({ current: { entries: [{ family: 6, state: 'problem', reason: '入口证书无效' }, { family: 4, state: 'ok' }] } }), /IPv6 观测入口异常：入口证书无效/);
 });
