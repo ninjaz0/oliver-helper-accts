@@ -259,15 +259,17 @@ func (s *v2Stream) checkHomes() error {
 	if err := c.verifyFiles(s.d); err != nil {
 		return err
 	}
-	// Never ask an app to quit for an unsupported login or malformed config.
+	// Never ask an app to quit for a login or config that cannot be taken over.
+	// Judge the login like recoverHome does: if only this check refused it,
+	// 「重新检查」 would clear a conflict that every new attempt brings back.
+	st := s.d.CurrentState()
 	for _, home := range s.d.Writer.Homes {
 		if _, err := ReadMarker(home); err == nil {
 			continue
 		}
 		auth, cfg, err := readHome(home)
-		_, _, _, ok := personalIdentity(auth)
 		_, configErr := credentialStore(cfg)
-		if err != nil || configErr != nil || auth != nil && !ok {
+		if err != nil || configErr != nil || !c.isLocalLogin(auth, st) {
 			c.conflict(home, changedLogin)
 			return errors.Join(errors.New(changedLogin), c.saveLife())
 		}

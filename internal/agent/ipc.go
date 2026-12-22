@@ -834,6 +834,8 @@ func (c *Core) startStream(selected string) error {
 					c.connectionState = "disconnected"
 				}
 				c.lastError = oauth.SanitizeError(err)
+				// Without this a report shows only that connecting began.
+				_ = ProcessLog(c.stateDir, "agent").Line("WARN", "connection", c.connectionState+" "+c.lastError)
 			}
 			c.mu.Unlock()
 			if sameIdentity {

@@ -287,6 +287,74 @@ func TestExclusiveClicksRestartDesktop(t *testing.T) {
 	restarted(3)
 }
 
+// The login on this computer need not be a ChatGPT account. Codex also keeps an
+// API key in auth.json. The click has to install the card, and signing out has
+// to bring back the same bytes.
+func TestExclusiveTakesOverOtherLogins(t *testing.T) {
+	jwt := makeFullJWT("x@example.test", "inner", "user", time.Now().Add(time.Hour).Unix())
+	for name, auth := range map[string]string{
+		"api key":            `{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}`,
+		"no tokens":          `{"OPENAI_API_KEY":null,"tokens":null,"last_refresh":null}`,
+		"empty object":       `{}`,
+		"ambiguous identity": `{"tokens":{"id_token":"` + jwt + `","access_token":"` + jwt + `","refresh_token":"rt","account_id":"outer"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			g, ids := newExclusiveGateway(t, "first")
+			g.app.running.Store(true)
+			g.personal = auth
+			if err := os.WriteFile(g.path, []byte(auth), 0600); err != nil {
+				t.Fatal(err)
+			}
+			g.signIn(t, ids[0])
+			g.wait(t, ids[0], "first")
+			g.call(t, "restore_personal", "")
+			if data, err := os.ReadFile(g.path); err != nil || string(data) != auth {
+				t.Fatalf("login not put back: %s %v", data, err)
+			}
+			if s := g.core.Snapshot(); len(s.Lifecycle.Conflicts) != 0 || s.View.InstalledEmail != "" {
+				t.Fatalf("not signed out: %+v", s.Lifecycle)
+			}
+			g.call(t, "set_hosting_intent", `{"intent":"auto"}`)
+			g.call(t, "set_exclusive_current", `{"id":"`+ids[0]+`"}`)
+			g.wait(t, ids[0], "first")
+		})
+	}
+}
+
+// A login from the server without its marker, or a file nobody can read, is
+// still never replaced, nor is ChatGPT asked to quit for it. The reason has to
+// reach the log, which is all that a report has.
+func TestExclusiveRefusesUnownedLogin(t *testing.T) {
+	for name, auth := range map[string]string{
+		"managed":  `{"tokens":{"access_token":"at","refresh_token":"` + vault.PlaceholderRefreshToken + `"}}`,
+		"unusable": `{"tokens":`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			g, ids := newExclusiveGateway(t, "first")
+			g.app.running.Store(true)
+			release := g.holdStreams(t)
+			g.signIn(t, ids[0])
+			g.waitHeld(t)
+			// Written after the click, so only the check on the stream sees it.
+			if err := os.WriteFile(g.path, []byte(auth), 0600); err != nil {
+				t.Fatal(err)
+			}
+			release()
+			for until := time.Now().Add(5 * time.Second); len(g.core.Snapshot().Lifecycle.Conflicts) == 0 || g.core.Snapshot().ConnectionState != "disconnected"; time.Sleep(10 * time.Millisecond) {
+				if time.Now().After(until) {
+					t.Fatalf("not refused: %+v", g.core.Snapshot().Lifecycle)
+				}
+			}
+			if data, _ := os.ReadFile(g.path); string(data) != auth || g.app.quits.Load() != 0 {
+				t.Fatalf("quit %d times, disk=%s", g.app.quits.Load(), data)
+			}
+			if data, _ := os.ReadFile(filepath.Join(g.dir, "logs", "agent.log")); !strings.Contains(string(data), "WARN connection disconnected ") {
+				t.Fatalf("reason not logged: %s", data)
+			}
+		})
+	}
+}
+
 // A user who switches this computer to a personal login keeps it, even
 // when the card changes elsewhere, until they select the cloud account.
 func TestExclusivePersonalSwitchHoldsDevice(t *testing.T) {

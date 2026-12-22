@@ -503,6 +503,19 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt bool) error {
 	c.life.ReplacingGrant = ""
 	return c.saveLife()
 }
+
+// isLocalLogin reports whether an auth.json without a marker belongs to this
+// computer, so that a takeover may back it up and put it back later. That needs
+// no ChatGPT account: it may hold an API key, or nothing after a sign-out. Only
+// a login known to come from the server, or an unreadable file, is refused.
+func (c *Core) isLocalLogin(auth []byte, st LocalState) bool {
+	if auth == nil {
+		return true
+	}
+	var doc CodexAuthFile
+	return json.Unmarshal(auth, &doc) == nil && doc.Tokens.RefreshToken != vault.PlaceholderRefreshToken && !c.personalStash.isManagedRefreshToken(auth, st)
+}
+
 func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpState, probe bool) error {
 	unknown := errors.New(changedLogin)
 	auth, cfg, err := readHome(h)
@@ -512,11 +525,8 @@ func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpS
 	m, err := ReadMarker(h)
 	b, recorded := c.life.Baselines[h]
 	if errors.Is(err, os.ErrNotExist) {
-		if auth != nil {
-			var doc CodexAuthFile
-			if json.Unmarshal(auth, &doc) != nil || doc.Tokens.RefreshToken == vault.PlaceholderRefreshToken || c.personalStash.isManagedRefreshToken(auth, *st) {
-				return unknown
-			}
+		if !c.isLocalLogin(auth, *st) {
+			return unknown
 		}
 		if recorded && (c.life.TargetGrant != nil || c.life.BudgetWait != nil || c.life.PendingReturn != nil || progress.Phase == "clean" || progress.Phase == "restoring_files") && !c.acceptsBaseline(h, auth, cfg, *st) {
 			return unknown
