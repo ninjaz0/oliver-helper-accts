@@ -18,7 +18,6 @@ import (
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/egress"
 	"github.com/ninjaz0/oliver-helper-accts/internal/geoip"
-	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 )
 
 const (
@@ -272,12 +271,13 @@ func (s *Server) checkEgressEntries(ctx context.Context) {
 	for _, entry := range e.entries {
 		wg.Go(func() {
 			defer s.containEgress()
-			problem, unreachable, err := e.checkEgressEntry(ctx, entry)
+			problem, unreachable, _ := e.checkEgressEntry(ctx, entry)
 			if ctx.Err() != nil {
 				return
 			}
 			e.health.mu.Lock()
 			f := e.health.of(entry.family)
+			firstSuccess := f.checked.IsZero() && problem == ""
 			f.checked, f.problem, f.unreachable = e.health.clock(), problem, unreachable
 			if unreachable && f.works(f.checked) {
 				problem = "" // It is this server that cannot get through.
@@ -288,10 +288,13 @@ func (s *Server) checkEgressEntries(ctx context.Context) {
 			switch {
 			case changed && problem != "":
 				msg := entry.family.String() + " 观测入口异常: " + problem
-				log.Printf("%s (%s)", msg, oauth.SanitizeError(err))
+				// Transport errors include the request URL and the check nonce.
+				log.Print(msg)
 				s.errors.Record(ctx, "error", "egress", msg, nil)
 			case changed:
 				log.Printf("%s 观测入口恢复正常", entry.family)
+			case firstSuccess:
+				log.Printf("%s 观测入口自检通过", entry.family)
 			}
 		})
 	}

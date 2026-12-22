@@ -11,7 +11,6 @@ import (
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -106,8 +105,8 @@ func TestEntrySelfCheckFindsMistakes(t *testing.T) {
 	e.reopen(func(c *EgressConfig) { c.Entries = map[egress.Family]string{egress.V4: closed.URL} })
 	reported := func() string {
 		var out strings.Builder
+		defer log.SetOutput(log.Writer())
 		log.SetOutput(&out)
-		defer log.SetOutput(os.Stderr)
 		e.checkEgressEntries(t.Context())
 		return out.String()
 	}
@@ -116,12 +115,22 @@ func TestEntrySelfCheckFindsMistakes(t *testing.T) {
 		t.Errorf("reports arrive, yet: %s", out)
 	}
 	e.at(egressFresh.Seconds())
-	if out := reported(); !strings.Contains(out, "服务器无法连接此入口") {
+	if out := reported(); !strings.Contains(out, "服务器无法连接此入口") || strings.Contains(out, "nonce=") || strings.Contains(out, closed.URL) {
 		t.Errorf("reports stopped: %q", out)
 	}
 	e.Server.egress.health.arrived(egress.V4)
 	if out := reported(); !strings.Contains(out, "恢复正常") {
 		t.Errorf("reports arrive again: %q", out)
+	}
+
+	// Confirm the first successful check once, without the URL or nonce.
+	e.reopen(func(c *EgressConfig) { c.Entries = map[egress.Family]string{egress.V4: good.URL} })
+	e.Server.egress.checkTLS = &tls.Config{RootCAs: good.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs}
+	if out := reported(); !strings.Contains(out, "IPv4 观测入口自检通过") || strings.Contains(out, good.URL) || strings.Contains(out, "nonce=") {
+		t.Errorf("first successful check: %q", out)
+	}
+	if out := reported(); out != "" {
+		t.Errorf("repeated check: %q", out)
 	}
 
 	// The IPv6 entry is reached over IPv6 only.
