@@ -64,6 +64,21 @@ test('a desktop response from before the first login push cannot restore the not
   assert.equal(session.egressNotice, false);
 });
 
+test('a background-only update cannot be mistaken for the full desktop state', async () => {
+  const { session, reads, shown } = fixture();
+  const boot = session.refreshDesktop();
+  const stale = reads.shift();
+  session.takeBackground({ enabled: true });
+  push(true);
+  stale.resolve({ egressNotice: true });
+  await boot;
+  assert.ok(!shown.includes(true));
+  assert.equal(reads.length, 1);
+  reads.shift().resolve({ background: { enabled: true } });
+  await settle();
+  assert.equal(session.egressNotice, false);
+});
+
 test('a failed recheck retains the disclosure and a late response cannot undo dismissal', async () => {
   const { session, reads } = fixture();
   const boot = session.refreshDesktop();

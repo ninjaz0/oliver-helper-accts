@@ -1102,9 +1102,10 @@ export function createSession(render) {
   function takeSnapshot(snap) {
     const signedIn = !s.snap?.enrolled && snap?.enrolled;
     s.snap = stampSnapshot(snap);
-    if (signedIn && (!s.desktop || s.desktop.egressNotice)) {
+    if (signedIn) {
       // Even the first snapshot can arrive after the login window marked
-      // an earlier desktop response as out of date.
+      // an earlier desktop response as out of date. A background event
+      // alone may also have filled in part of s.desktop.
       checkingNotice = true;
       s.refreshDesktop();
     }
