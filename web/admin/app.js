@@ -1,6 +1,10 @@
-import { api, createStatePoller, setUnauthorizedHandler, watchSessionChanges } from '../api.js';
+import { api, createLatestRequest, consumeSessionChangeNotice, createServerClock, createStatePoller, setUnauthorizedHandler, watchSessionChanges } from '../api.js';
+import { createModalController } from '../modal.js';
+import { accountFreshness, snapshotFreshness } from '../freshness.js';
+import { formatDeviceLabel } from '../devices.js';
+import { buildActionConfirm, grantCounts, interpretDeliveryOutcome, validateGrantDraft } from '../grants.js';
 import { createBudgetAdmin } from './budgets.js';
-import { initialUserKind, tenantFields, tenantModePayload, userModeLabel } from './tenants.js';
+import { migrationWarnings, preserveHiddenSettings, validateTenant, initialUserKind, tenantFields, tenantModePayload, userModeLabel } from './tenants.js';
 import { createExclusiveAdmin } from './exclusive.js';
 import {
   esc,
@@ -35,13 +39,24 @@ import {
   fmtExactInt,
   fmtDurationCompact,
   toISOTime,
-  renderUsageTrendSVG,
+  renderUsageTrendChart,
   renderQuotaHistorySVG,
   fmtPlan,
 } from '../format.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const toast = createToaster($('#toast-region'));
+
+const clock = createServerClock();
+const login = createLatestRequest();
+const historyRequests = createLatestRequest();
+const detailRequests = createLatestRequest();
+const drafts = new Map();
+let renderedTab, lastSync;
+function draft(key, initial = {}) {
+  if (!drafts.has(key)) drafts.set(key, initial);
+  return drafts.get(key);
+}
 
 const state = {
   snap: null,
@@ -54,8 +69,6 @@ const state = {
   deviceFlowController: null,
   deviceFlowTimer: null,
   activeDeviceFlowId: null,
-  quotaRefreshing: false,
-  quotaController: null,
   usage: newUsageState(),
 };
 
@@ -95,37 +108,52 @@ const modalTitle = $('#modal-title');
 const modalBody = $('#modal-body');
 const modalFoot = $('#modal-foot');
 
-let modalLocked = false;
-let modalOnClose;
-
+let modalLocked = false, closeResult;
 function setModalLocked(locked) {
   modalLocked = locked;
   $('#modal-close').hidden = locked;
 }
 
+// Older multi-step forms keep their own lock until their next step is ready.
+for (const event of ['cancel', 'keydown', 'click']) {
+  modal.addEventListener(event, e => {
+    if (!modalLocked || (event === 'keydown' && e.key !== 'Escape') ||
+        (event === 'click' && e.target !== modal && !e.target.closest('#modal-close'))) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }, true);
+}
+const dialogs = createModalController({
+  dialog: modal, title: modalTitle, body: modalBody, foot: modalFoot, close: $('#modal-close'),
+}, { fallbackFocus: () => $('#page-title') });
+
 function openModal(title, bodyHTML, footHTML = '', { locked = false, onClose } = {}) {
-  stopDeviceFlowPoll();
-  modalOnClose = onClose;
-  setModalLocked(locked);
+  if (dialogs.pending) return;
+  const trigger = modal.open ? undefined : document.activeElement;
+  const key = controlKey(trigger);
   modal.classList.remove('error-detail');
-  modalTitle.textContent = title;
-  modalBody.innerHTML = bodyHTML;
-  modalBody.scrollTop = 0;
-  modalFoot.innerHTML = footHTML;
-  modalFoot.hidden = !footHTML;
-  if (!modal.open) modal.showModal();
+  setModalLocked(locked);
+  return dialogs.open({ title, bodyHTML, footHTML,
+    trigger: trigger && (() => trigger.isConnected ? trigger : findControl(key)),
+    onClose() {
+      modalBody.inert = false;
+      stopDeviceFlowPoll();
+      closeResult = onClose?.();
+    },
+  });
 }
 
 function closeModal() {
-  if (modalLocked) return;
-  const onClose = modalOnClose;
-  modalOnClose = null;
-  stopDeviceFlowPoll();
-  if (modal.open) modal.close();
-  modalTitle.textContent = '';
-  modalBody.replaceChildren();
-  modalFoot.replaceChildren();
-  return onClose?.();
+  if (!modalLocked && dialogs.close()) return closeResult;
+}
+
+async function saveModal(write, message) {
+  const result = await dialogs.runPending(write);
+  if (result?.ok) {
+    toast(typeof message === 'function' ? message(result.result) : message, 'success');
+    await refreshState();
+  }
+  return result;
 }
 
 function cancelDeviceFlow(flowId) {
@@ -146,15 +174,6 @@ function stopDeviceFlowPoll(cancel = true) {
   if (cancel && flowId) cancelDeviceFlow(flowId);
 }
 
-$('#modal-close').addEventListener('click', closeModal);
-modal.addEventListener('cancel', (e) => {
-  e.preventDefault();
-  closeModal();
-});
-modal.addEventListener('click', (e) => {
-  if (e.target === modal) closeModal();
-});
-
 // --- Boot & Auth ---
 
 function showView(name) {
@@ -169,19 +188,30 @@ function leaveForPortal() {
   window.location.replace('/');
 }
 
+function syncStatus(status) {
+  const { banner, badge } = snapshotFreshness({ ...status, lastSyncedAt: status.lastSyncedAt || lastSync });
+  $('#sync-banner').hidden = !banner;
+  $('#sync-banner').textContent = banner;
+  lastSync = status.lastSyncedAt || lastSync;
+  $('#page-meta').hidden = false;
+  $('#page-meta').textContent = badge + (lastSync ? ' · ' + new Date(lastSync).toLocaleTimeString() : '');
+}
+
 const poller = createStatePoller({
+  clock, onStatusChange: syncStatus,
   canPoll: () => !document.hidden && !modal.open,
   onSnapshot(snap) {
     if (snap.role !== 'platform') {
       leaveForPortal();
       return;
     }
-    if (state.snap.role !== snap.role || state.snap.tenantId !== snap.tenantId) {
+    if (state.snap?.role !== snap.role || state.snap?.tenantId !== snap.tenantId || state.snap?.selfTenantId !== snap.selfTenantId) {
       // Another tab changed the shared session. Discard stale forms and filters.
       resetWorkspace();
+      showView('app');
     }
     state.snap = snap;
-    renderAll();
+    if (!$('#workspace [data-composing]')) renderAll();
   },
   onError: (err) => toast(err.message || '刷新失败', 'error'),
 });
@@ -191,8 +221,9 @@ const exclusive = createExclusiveAdmin({
   toast, refreshState, openConfirmDialog, pollDeviceFlow, cancelDeviceFlow,
 });
 const budgets = createBudgetAdmin({
-  workspace: $('#workspace'), openModal, closeModal, setModalLocked, toast, refreshState, openConfirmDialog,
+  workspace: $('#workspace'), openModal, closeModal, setModalLocked, preserveView, dialogs, toast, refreshState, openConfirmDialog,
   openAudit() {
+    drafts.delete('audit');
     state.auditSearch = 'budget';
     state.auditSubTab = 'audit';
     state.tab = 'audit';
@@ -201,13 +232,17 @@ const budgets = createBudgetAdmin({
 });
 
 function resetWorkspace() {
+  login.abort();
+  historyRequests.abort();
+  detailRequests.abort();
+  drafts.clear();
+  renderedTab = lastSync = null;
+  $('#sync-banner').hidden = true;
+  $('#sync-banner').textContent = '';
   exclusive.reset();
   budgets.reset();
   setModalLocked(false);
-  closeModal();
-  state.quotaController?.abort();
-  state.quotaController = null;
-  state.quotaRefreshing = false;
+  dialogs.forceClose();
   abortUsage();
   state.usage = newUsageState();
   state.snap = null;
@@ -218,49 +253,30 @@ function resetWorkspace() {
   state.auditSubTab = 'token';
   state.auditSearch = '';
   $('#workspace').replaceChildren();
-  $('#sidebar').classList.remove('is-open');
+  setNav(false);
   $('#sidebar-role').textContent = '';
   $('#page-meta').textContent = '';
   $('#page-meta').hidden = true;
 }
 
-async function triggerAutoQuotaRefresh(force = false) {
-  if (!state.snap || state.snap.role !== 'platform' || !state.snap.accounts?.length) return;
-  if (state.quotaRefreshing && !force) return;
-  state.quotaController?.abort();
-  const controller = new AbortController();
-  state.quotaController = controller;
-  state.quotaRefreshing = true;
-  const statusEl = $('#acc-quota-status');
-  if (statusEl) {
-    statusEl.textContent = '额度刷新中…';
-    statusEl.hidden = false;
+function resetSensitiveFields() {
+  for (const [field, button] of [['key', 'key'], ['pass', 'pass']]) {
+    const input = $('#login-' + field);
+    input.type = 'password';
+    input.value = '';
+    $('#btn-toggle-' + button).setAttribute('aria-pressed', 'false');
   }
-  try {
-    const res = await api.checkAllUsage(force, { signal: controller.signal, timeoutMs: 30000 });
-    if (controller.signal.aborted) return;
-    if (res && (res.checked > 0 || force)) {
-      await refreshState(true);
-    }
-  } catch {
-    // Non-blocking background refresh; manual 测额 still reports specific errors.
-  } finally {
-    if (state.quotaController === controller) {
-      state.quotaController = null;
-      state.quotaRefreshing = false;
-      const el = $('#acc-quota-status');
-      if (el) {
-        el.textContent = '';
-        el.hidden = true;
-      }
-      if (state.tab === 'accounts' && state.snap) renderAccountTable(state.snap);
-    }
-  }
+}
+
+function loginBusy(busy) {
+  for (const el of document.querySelectorAll('#login-form button, #login-form input')) el.disabled = busy;
+  setBusy($('#login-submit'), busy, '正在验证…');
 }
 
 let loginMode = 'key';
 
 function setLoginMode(mode) {
+  resetSensitiveFields();
   loginMode = mode === 'account' ? 'account' : 'key';
   for (const btn of document.querySelectorAll('#login-mode [data-login-mode]')) {
     const active = btn.dataset.loginMode === loginMode;
@@ -289,11 +305,8 @@ function returnToLogin() {
   resetWorkspace();
   $('#toast-region').replaceChildren();
   $('#login-error').hidden = true;
-  for (const id of ['#login-key', '#login-pass']) {
-    const inp = $(id);
-    inp.type = 'password';
-    inp.value = '';
-  }
+  loginBusy(false);
+  resetSensitiveFields();
   showView('login');
   focusLogin();
 }
@@ -310,7 +323,11 @@ async function boot() {
   showView('boot');
   $('#boot-error').hidden = true;
   try {
-    const snap = await api.state();
+    const sent = performance.now();
+    const bootTask = login.next('boot');
+    const snap = await api.state(bootTask);
+    if (!login.isCurrent(bootTask)) return;
+    clock.record(snap.serverTime, sent, performance.now());
     if (snap.role !== 'platform') {
       leaveForPortal();
       return;
@@ -330,6 +347,7 @@ for (const [btnId, inputId] of [['#btn-toggle-key', '#login-key'], ['#btn-toggle
   $(btnId).addEventListener('click', () => {
     const inp = $(inputId);
     inp.type = inp.type === 'password' ? 'text' : 'password';
+    $(btnId).setAttribute('aria-pressed', String(inp.type === 'text'));
   });
 }
 
@@ -337,6 +355,7 @@ $('#login-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const errEl = $('#login-error');
   const submitBtn = $('#login-submit');
+  if (submitBtn.disabled) return;
   const key = $('#login-key').value.trim();
   const username = $('#login-user').value.trim();
   const password = $('#login-pass').value;
@@ -346,17 +365,21 @@ $('#login-form').addEventListener('submit', async (e) => {
     errEl.hidden = false;
     return;
   }
-  setBusy(submitBtn, true, '正在验证…');
+  const attempt = login.next(loginMode);
+  loginBusy(true);
   try {
-    const res = loginMode === 'key' ? await api.login(key) : await api.loginCredentials(username, password);
-    $('#login-key').value = '';
-    $('#login-pass').value = '';
+    const res = loginMode === 'key' ? await api.login(key, attempt) : await api.loginCredentials(username, password, attempt);
+    if (!login.isCurrent(attempt)) return;
+    resetSensitiveFields();
     if (res?.role !== 'platform') {
       // A regular user signed in here: their session belongs to the portal.
       leaveForPortal();
       return;
     }
-    const snap = await api.state();
+    const sent = performance.now();
+    const snap = await api.state(attempt);
+    if (!login.isCurrent(attempt)) return;
+    clock.record(snap.serverTime, sent, performance.now());
     if (snap.role !== 'platform') {
       leaveForPortal();
       return;
@@ -364,10 +387,11 @@ $('#login-form').addEventListener('submit', async (e) => {
     state.snap = snap;
     enterApp();
   } catch (err) {
+    if (!login.isCurrent(attempt)) return;
     errEl.textContent = err.message || '登录失败';
     errEl.hidden = false;
   } finally {
-    setBusy(submitBtn, false);
+    if (login.isCurrent(attempt)) loginBusy(false);
   }
 });
 
@@ -390,17 +414,14 @@ $('#btn-logout').addEventListener('click', async (e) => {
 function enterApp() {
   $('#toast-region').replaceChildren();
   showView('app');
+  syncStatus({ lastSyncedAt: Date.now() });
   renderAll();
   poller.start();
-  if (state.tab === 'accounts') triggerAutoQuotaRefresh(false);
 }
 
 $('#btn-refresh').addEventListener('click', async () => {
   const btn = $('#btn-refresh');
   setBusy(btn, true);
-  if (state.tab === 'accounts' && state.snap?.role === 'platform') {
-    await triggerAutoQuotaRefresh(true);
-  }
   if (state.tab === 'usage') loadUsage({ quota: true });
   await refreshState(false);
   setBusy(btn, false);
@@ -417,7 +438,9 @@ const AUDIT_ACTIONS = {
 const auditAction = (action) => AUDIT_ACTIONS[action] || action;
 function auditActor(actor) {
   const who = (id) => state.snap?.tenants?.find((t) => t.id === id)?.name || shortID(id, 10);
-  if (actor === 'platform') return '平台管理员';
+  if (actor === 'platform_key') return '平台密钥 · platform_key';
+  if (actor?.startsWith('admin:')) return '管理员 ' + who(actor.slice(6)) + ' · ' + actor;
+  if (actor === 'platform') return '平台管理员（历史记录）';
   if (actor === 'scheduler' || actor?.startsWith('system:')) return '系统任务';
   if (actor?.startsWith('platform:')) return '管理员 ' + who(actor.slice(9));
   if (actor?.startsWith('tenant:')) return '用户 ' + who(actor.slice(7));
@@ -431,6 +454,8 @@ function setNav(open) {
   const btn = $('#btn-mobile-menu');
   $('#sidebar').classList.toggle('is-open', open);
   $('#sidebar').inert = narrowNav.matches && !open;
+  $('.main').inert = open;
+  $('#nav-shade').hidden = !open;
   btn.setAttribute('aria-expanded', String(open));
   btn.setAttribute('aria-label', open ? '关闭导航' : '打开导航');
 }
@@ -441,23 +466,31 @@ $('#btn-mobile-menu').addEventListener('click', () => {
   setNav(open);
   if (open) $('#sidebar-nav [data-tab]')?.focus();
 });
-document.addEventListener('keydown', (e) => {
-  if (e.key !== 'Escape' || !$('#sidebar').classList.contains('is-open')) return;
+function dismissNav() {
   setNav(false);
   $('#btn-mobile-menu').focus();
+}
+$('#nav-shade').onclick = $('#nav-close').onclick = dismissNav;
+document.addEventListener('keydown', e => {
+  if (modal.open || e.defaultPrevented || !$('#sidebar').classList.contains('is-open')) return;
+  if (e.key === 'Escape') { e.preventDefault(); dismissNav(); }
+  if (e.key !== 'Tab') return;
+  const items = [...$('#sidebar').querySelectorAll('button, a')].filter(el => !el.disabled && el.getClientRects().length);
+  if (document.activeElement === items.at(e.shiftKey ? 0 : -1)) {
+    e.preventDefault();
+    items.at(e.shiftKey ? -1 : 0)?.focus();
+  }
 });
 
 $('#sidebar-nav').addEventListener('click', (e) => {
   const btn = e.target.closest('[data-tab]');
   if (!btn) return;
-  const prevTab = state.tab;
   state.tab = btn.dataset.tab;
-  if (state.tab === 'accounts') state.accountScope = 'all';
+  if (state.tab === 'accounts' && renderedTab !== 'accounts') state.accountScope = 'all';
+  const sameTab = state.tab === renderedTab;
   setNav(false);
   renderAll();
-  if (state.tab === 'accounts' && prevTab !== 'accounts') {
-    triggerAutoQuotaRefresh(false);
-  }
+  if (sameTab && narrowNav.matches) $('#btn-mobile-menu').focus();
 });
 
 $('#btn-primary-cta').addEventListener('click', () => {
@@ -479,7 +512,69 @@ $('#btn-primary-cta').addEventListener('click', () => {
 
 // --- Render Coordinator ---
 
+const focusTargets = 'button, input, select, textarea, a, summary, [tabindex]';
+function controlKey(el) {
+  if (!el) return '';
+  if (el.id) return '#' + el.id;
+  const data = Object.entries(el.dataset).filter(([k]) => !['origText', 'composing'].includes(k));
+  return data.length ? JSON.stringify(data) : '';
+}
+function findControl(key) {
+  return key && [...$('#workspace').querySelectorAll(focusTargets)].find(el => controlKey(el) === key);
+}
+
+export function preserveView(draw) {
+  const ws = $('#workspace');
+  const tab = state.tab;
+  const active = document.activeElement;
+  const focused = ws.contains(active);
+  const key = focused && controlKey(active);
+  const selection = focused && active.selectionStart != null &&
+    [active.selectionStart, active.selectionEnd, active.selectionDirection];
+  const tables = () => [...ws.querySelectorAll('.table-wrap, .table-scroll')];
+  const positions = tables().map(el => [el.scrollLeft, el.scrollTop]);
+  const anchor = modal.open || focused || !window.scrollY ? null : [...ws.querySelectorAll('tbody tr')].find(row => row.getBoundingClientRect().bottom > 100);
+  const anchorKey = anchor && controlKey(anchor.querySelector('[data-id], button, select') || anchor);
+  const anchorTop = anchor?.getBoundingClientRect().top;
+  const y = window.scrollY;
+  const offset = focused && active.getBoundingClientRect().top;
+  draw();
+  if (tab !== state.tab) return;
+  tables().forEach((el, i) => {
+    el.tabIndex = 0;
+    if (positions[i]) [el.scrollLeft, el.scrollTop] = positions[i];
+  });
+  if (modal.open) return;
+  if (!focused && anchorKey && !anchor.isConnected) {
+    const replacement = findControl(anchorKey)?.closest('tr');
+    if (replacement) window.scrollTo(0, y + replacement.getBoundingClientRect().top - anchorTop);
+  }
+  if (!focused || active.isConnected || document.activeElement !== document.body) return;
+  const target = findControl(key);
+  if (!target || target.disabled) {
+    $('#page-title').focus({ preventScroll: true });
+    return;
+  }
+  target.focus({ preventScroll: true });
+  if (selection) target.setSelectionRange(...selection);
+  window.scrollTo(0, y + target.getBoundingClientRect().top - offset);
+}
+
 function renderAll() {
+  if (!state.snap) return;
+  if (renderedTab === state.tab) return preserveView(drawPage);
+  renderedTab = state.tab;
+  historyRequests.abort();
+  detailRequests.abort();
+  drawPage();
+  for (const el of document.querySelectorAll('#workspace .table-wrap')) el.tabIndex = 0;
+  if (!modal.open) {
+    window.scrollTo(0, 0);
+    $('#page-title').focus({ preventScroll: true });
+  }
+}
+
+function drawPage() {
   const snap = state.snap;
   if (!snap) return;
   const isPlatform = snap.role === 'platform';
@@ -502,14 +597,15 @@ function renderAll() {
   for (const btn of document.querySelectorAll('#sidebar-nav .nav__item')) {
     btn.classList.toggle('is-active', btn.dataset.tab === (state.tab === 'exclusive' ? 'accounts' : state.tab));
   }
+  const alerts = adminAlerts(snap);
   const alertEl = $('#nav-alert-count');
-  alertEl.textContent = String(snap.summary.alertAccounts || 0);
-  alertEl.hidden = !(snap.summary.alertAccounts > 0);
+  alertEl.textContent = String(alerts.size);
+  alertEl.hidden = !alerts.size;
   $('#nav-tenants-count').textContent = String(snap.tenants.length);
   $('#nav-pools-count').textContent = String(snap.pools.length);
   $('#nav-accounts-count').textContent = String(snap.accounts.length + (snap.exclusiveAccounts?.length || 0));
   $('#nav-devices-count').textContent = String(snap.devices.filter((d) => d.status === 'active').length);
-  $('#nav-grants-count').textContent = String(snap.grants.length);
+  $('#nav-grants-count').textContent = String(grantCounts(snap.grants).active);
   const swapEl = $('#nav-swap-count');
   const pendingSwaps = snap.summary.pendingSwapRequests || 0;
   swapEl.textContent = String(pendingSwaps);
@@ -532,8 +628,6 @@ function renderAll() {
   };
   const [title, ctaLabel] = metaMap[state.tab] || metaMap.overview;
   $('#page-title').textContent = title;
-  $('#page-meta').textContent = '';
-  $('#page-meta').hidden = true;
   $('#btn-primary-cta').hidden = !ctaLabel;
   $('#btn-primary-cta-text').textContent = ctaLabel;
 
@@ -580,10 +674,25 @@ function renderAll() {
 
 // --- Overview Tab ---
 
+export function adminAlerts(snap) {
+  const alerts = new Map();
+  for (const a of snap.accounts) {
+    const reasons = [];
+    if (['needs_relogin', 'lease_lost'].includes(a.mode)) reasons.push(accountModeMeta(a.mode).label);
+    if (['banned', 'auth_invalid'].includes(a.healthStatus)) reasons.push(healthMeta(a.healthStatus).label);
+    if (reasons.length) alerts.set('pool:' + a.id, reasons.join('、'));
+  }
+  for (const a of snap.exclusiveAccounts || []) {
+    if (a.status === 'needs_relogin') alerts.set('exclusive:' + a.id, '独享需重新授权');
+  }
+  return alerts;
+}
+
 function renderOverview(snap) {
   const s = snap.summary;
   const isPlatform = snap.role === 'platform';
-  const alertAccounts = snap.accounts.filter((a) => a.mode === 'needs_relogin' || a.mode === 'lease_lost');
+  const alertAccounts = [...adminAlerts(snap).values()];
+  const counts = grantCounts(snap.grants);
 
   const alertBanner = alertAccounts.length
     ? `<div class="banner banner--danger">
@@ -592,7 +701,7 @@ function renderOverview(snap) {
            <div>
              <strong>${alertAccounts.length} 个账号异常</strong>
              <div class="cell-sub">
-               ${alertAccounts.map((a) => `${esc(a.label)} (${esc(accountModeMeta(a.mode).label)})`).join('、')}
+               ${[...new Set(alertAccounts)].slice(0, 3).map(esc).join('、')}
              </div>
            </div>
          </div>
@@ -618,13 +727,13 @@ function renderOverview(snap) {
       </div>
       <div class="kpi-card">
         <div class="kpi-card__label">生效授权</div>
-        <div class="kpi-card__value">${s.activeGrants}</div>
-        <div class="kpi-card__sub">A 共享 ${snap.grants.filter((g) => g.kind === 'share').length} · 单设备租用 ${snap.grants.filter((g) => g.kind === 'lease').length}</div>
+        <div class="kpi-card__value">${counts.active}</div>
+        <div class="kpi-card__sub">待命 ${counts.standby} · 归还中 ${counts.returning}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-card__label">告警 / 用户</div>
-        <div class="kpi-card__value">${s.alertAccounts} / ${s.totalTenants}</div>
-        <div class="kpi-card__sub">${s.alertAccounts > 0 ? '需处理' : '正常'}</div>
+        <div class="kpi-card__value">${alertAccounts.length} / ${s.totalTenants}</div>
+        <div class="kpi-card__sub">${alertAccounts.length > 0 ? '需处理' : '正常'}</div>
       </div>
     </section>
 
@@ -632,7 +741,7 @@ function renderOverview(snap) {
       <div class="panel">
         <div class="panel__head">
           <h2 class="panel__title">最近操作</h2>
-          <button type="button" class="btn btn--sm" data-goto-tab="audit">全部</button>
+          <button type="button" class="btn btn--sm" data-goto-tab="audit" data-history="audit">全部</button>
         </div>
         ${recentAudit.length === 0
           ? `<div class="empty"><div class="empty__title">暂无记录</div></div>`
@@ -651,7 +760,7 @@ function renderOverview(snap) {
       <div class="panel">
         <div class="panel__head">
           <h2 class="panel__title">${isPlatform ? 'Token 记录' : '生效授权'}</h2>
-          <button type="button" class="btn btn--sm" data-goto-tab="${isPlatform ? 'audit' : 'grants'}">全部</button>
+          <button type="button" class="btn btn--sm" data-history="token" data-goto-tab="${isPlatform ? 'audit' : 'grants'}">全部</button>
         </div>
         ${isPlatform
           ? (recentToken.length === 0
@@ -694,6 +803,7 @@ function renderAccountManagement(snap) {
         <button type="button" class="segmented__item" data-tab="exclusive" data-scope="exclusive">独享账号</button>
         <button type="button" class="segmented__item" data-tab="accounts" data-scope="pool">号池账号</button>
       </div>
+      <button class="btn" id="alert-clear" data-acc-filter="all" hidden></button>
       <div id="exclusive-slot"></div>
       <div id="pool-accounts-slot"></div>`;
   }
@@ -703,7 +813,16 @@ function renderAccountManagement(snap) {
   }
   $('#exclusive-slot').hidden = scope === 'pool';
   $('#pool-accounts-slot').hidden = scope === 'exclusive';
-  if (scope !== 'pool') exclusive.render(snap);
+  const alerts = adminAlerts(snap);
+  const onlyAlerts = state.accountFilter === 'alert';
+  if (scope !== 'pool') exclusive.render(onlyAlerts
+    ? { ...snap, exclusiveAccounts: (snap.exclusiveAccounts || []).filter(a => alerts.has('exclusive:' + a.id)) }
+    : snap);
+  if (onlyAlerts && scope !== 'pool' && ![...alerts.keys()].some(key => key.startsWith('exclusive:'))) {
+    $('#exclusive-slot').innerHTML = '<div class="panel"><div class="panel__head">没有独享告警</div></div>';
+  }
+  $('#alert-clear').hidden = !onlyAlerts;
+  $('#alert-clear').textContent = '仅显示告警（共 ' + alerts.size + '）· 清除';
   if (scope !== 'exclusive') renderAccounts(snap);
 }
 
@@ -716,7 +835,6 @@ function renderAccounts(snap) {
           <div class="toolbar">
             <div class="segmented" id="acc-filters" role="tablist" aria-label="按账号状态筛选"></div>
             <div class="toolbar__group">
-              <span class="muted" id="acc-quota-status" ${state.quotaRefreshing ? '' : 'hidden'}>${state.quotaRefreshing ? '额度刷新中…' : ''}</span>
               <input type="search" class="input input--search" id="acc-search" placeholder="搜索账号…" value="${esc(state.accountSearch)}">
             </div>
           </div>
@@ -730,7 +848,7 @@ function renderAccounts(snap) {
     ['idle', `空闲 (${snap.summary.idleAccounts})`],
     ['shared', `A 共享 (${snap.summary.sharedAccounts})`],
     ['leased', `单设备租用 (${snap.summary.leasedAccounts})`],
-    ['alert', `告警 (${snap.summary.alertAccounts})`],
+    ['alert', `号池告警 (${[...adminAlerts(snap).keys()].filter(k => k.startsWith('pool:')).length})`],
   ];
 
   $('#acc-filters').innerHTML = filters.map(([k, lbl]) => `
@@ -744,9 +862,10 @@ function renderAccountTable(snap) {
   const poolsById = new Map(snap.pools.map((p) => [p.id, p]));
   const q = state.accountSearch.trim().toLowerCase();
 
+  const alerts = adminAlerts(snap);
   const filtered = snap.accounts.filter((a) => {
     if (state.accountFilter === 'alert') {
-      if (a.mode !== 'needs_relogin' && a.mode !== 'lease_lost') return false;
+      if (!alerts.has('pool:' + a.id)) return false;
     } else if (state.accountFilter !== 'all' && a.mode !== state.accountFilter) {
       return false;
     }
@@ -780,7 +899,7 @@ function renderAccountTable(snap) {
             const poolNames = (a.poolIds || []).map((pid) => (poolsById.get(pid) ? poolsById.get(pid).name : pid));
             const canServerRefresh = a.refreshOwner === 'server' && a.hasRefreshToken && (a.mode === 'idle' || a.mode === 'shared');
             const showModeStatus = a.mode !== 'idle' || !a.dispatchMode;
-            const usageText = a.dispatchMode === 'lease'
+            const usageText = a.mode === 'lease_lost' ? '租约已撤销' : a.dispatchMode === 'lease'
               ? (a.activeGrants > 0 ? '租用中' : '空闲')
               : (a.activeUsers === 0
                 ? '0 人使用'
@@ -804,7 +923,8 @@ function renderAccountTable(snap) {
                 <div class="cell-main mono">#${a.generation} ${a.hasRefreshToken ? '' : '<span class="badge badge--warn">仅 AT</span>'}</div>
                 <div class="cell-sub num">${a.atExpiresAt ? esc(fmtRemaining(a.atExpiresAt)) : '—'}</div>
               </td>
-              <td>${renderQuotaMini(a.quota, state.quotaRefreshing && !a.quota)}</td>
+              <td>${renderQuotaMini(a.quota, false, clock, a.rateLimitResetAt)}
+                ${a.quotaUpdatedAt ? `<div class="cell-sub">采样于 ${esc(fmtDateTime(a.quotaUpdatedAt))}</div>` : ''}</td>
               <td>
                 <div class="cell-main num">${usageText}</div>
                 <div class="cell-sub">${poolNames.length ? esc(poolNames.join('、')) : '—'}</div>
@@ -834,6 +954,8 @@ function renderAccountTable(snap) {
 }
 
 function renderHealthCell(a) {
+  const fresh = accountFreshness(a, clock);
+  if (fresh.healthStatus !== a.healthStatus) return '<span class="badge badge--warn">限流已过重置点，待复核</span>';
   const hm = healthMeta(a.healthStatus);
   const level = probeLevelLabel(a.healthProbeLevel);
   const reset = a.healthStatus === 'rate_limited' && a.rateLimitResetAt ? ` · ${fmtRemaining(a.rateLimitResetAt)}` : '';
@@ -841,6 +963,7 @@ function renderHealthCell(a) {
   return `<div class="cell-badges" ${title ? `title="${esc(title)}"` : ''}>
       <span class="badge ${hm.cls}">${esc(hm.label)}</span>${level ? `<span class="cell-sub mono">${esc(level)}${esc(reset)}</span>` : ''}
     </div>
+    ${a.healthCheckedAt ? `<div class="cell-sub">检测于 ${esc(fmtDateTime(a.healthCheckedAt))}</div>` : ''}
     ${a.healthStatus && a.healthStatus !== 'healthy' && a.healthReason ? `<div class="cell-sub">${esc(a.healthReason)}</div>` : ''}`;
 }
 
@@ -866,7 +989,7 @@ function usageRangeDays(range) {
 
 function usageRangeText(range) {
   const days = usageRangeDays(range);
-  return days <= 1 ? '近 24 小时 · 按小时' : `近 ${days} 个自然日 · 按日`;
+  return days <= 1 ? '最近 24 个整点分桶，含当前小时' : `近 ${days} 个自然日 · 按日`;
 }
 
 function usageBaseParams() {
@@ -998,8 +1121,8 @@ function syncUsageFilters(snap) {
     btn.setAttribute('aria-selected', String(active));
   }
 
-  const tenants = snap.tenants.filter((t) => t.status === 'active' || t.id === u.tenantId);
-  const tenantOpts = [['', '全部租户'], ...tenants.map((t) => [t.id, t.name])];
+  const tenants = snap.tenants;
+  const tenantOpts = [['', '全部租户'], ...tenants.map((t) => [t.id, t.name + (t.status === 'active' ? '' : '（已暂停）')])];
   if (u.tenantId && !tenants.some((t) => t.id === u.tenantId)) tenantOpts.push([u.tenantId, '已删除租户']);
   setSelectOptions($('#usage-tenant'), tenantOpts, u.tenantId);
 
@@ -1029,7 +1152,13 @@ function syncUsageFilters(snap) {
   const erase = $('#usage-erase');
   if (erase) erase.hidden = !u.tenantId;
   const sub = $('#usage-trend-sub');
-  if (sub) sub.textContent = `${usageRangeText(u.range)}（北京时间）· 悬停柱形查看精确数值`;
+  if (sub) sub.textContent = usageCaption(u);
+}
+
+function usageCaption(u) {
+  const format = iso => new Date(iso).toLocaleString('zh-CN', { timeZone: USAGE_TZ, hour12: false });
+  const interval = u.window ? ' · ' + format(u.window.from) + ' 至 ' + format(u.window.to) + '（不含）' : '';
+  return usageRangeText(u.range) + '（北京时间）' + interval;
 }
 
 async function loadUsage({ quota = false } = {}) {
@@ -1040,6 +1169,7 @@ async function loadUsage({ quota = false } = {}) {
   u.controller = controller;
   u.window = usageRange(usageRangeDays(u.range));
   const win = u.window;
+  $('#usage-trend-sub').textContent = usageCaption(u);
   const base = usageBaseParams();
   const opts = { signal: controller.signal };
 
@@ -1060,7 +1190,7 @@ async function loadUsage({ quota = false } = {}) {
 
   renderUsageSummary(summary);
   $('#usage-trend').innerHTML = series.status === 'fulfilled'
-    ? renderUsageTrendSVG(series.value?.points, {
+    ? renderUsageTrendChart(series.value?.points, {
       granularity: series.value?.granularity || win.granularity,
       showEstimated: u.includeEstimated,
       buckets: win.buckets,
@@ -1109,7 +1239,7 @@ function renderUsageSummary(res) {
     <div class="kpi-card">
       <div class="kpi-card__label">输入 Token</div>
       ${value(f.input)}
-      <div class="kpi-card__sub" title="非缓存 ${esc(fmtExactInt(f.nonCachedInput))} · 缓存命中 ${esc(fmtExactInt(f.cachedInput))}${f.cacheWriteInput ? ` · 缓存写入 ${esc(fmtExactInt(f.cacheWriteInput))}` : ''}">非缓存 ${esc(fmtTokens(f.nonCachedInput))} · 缓存命中 ${esc(fmtTokens(f.cachedInput))}${f.cacheWriteInput ? ` · 缓存写入 ${esc(fmtTokens(f.cacheWriteInput))}` : ''}</div>
+      <div class="kpi-card__sub">非缓存 ${esc(fmtExactInt(f.nonCachedInput))} · 缓存读取 ${esc(fmtExactInt(f.cachedInput))} · 缓存写入 ${esc(fmtExactInt(f.cacheWriteInput))}</div>
     </div>
     <div class="kpi-card">
       <div class="kpi-card__label">输出 Token</div>
@@ -1373,11 +1503,11 @@ function handleUsageClick(e) {
     if (!tid) return true;
     openConfirmDialog({
       title: `擦除历史用量 · ${name}`,
-      message: `将永久擦除租户「${name}」的全部历史 Token 记录，操作不可撤销。执行个人额度限制的 A 模式授权将暂停，请在「个人额度」重新核准剩余额度或等待下期重置。`,
+      message: `将永久擦除租户「${name}」(${tid}) 的全部历史 Token 记录，操作不可撤销。执行个人额度限制的 A 模式授权将暂停，请在「个人额度」重新核准剩余额度或等待下期重置。`,
       confirmLabel: '擦除',
-      lockPending: true,
-      onConfirm: async () => {
+      onConfirm: async (_, task) => {
         await api.eraseTenantUsage(tid);
+        if (!dialogs.isCurrent(task)) return;
         toast('已提交擦除任务，后台完成后数据将不再显示', 'success');
         if (state.tab === 'usage') loadUsage();
       },
@@ -1430,21 +1560,25 @@ async function loadSwapRequests(snap) {
   if (!$('[data-swap-target]')) workspace.innerHTML = '<div class="usage-loading">正在核对换号范围…</div>';
   try {
     const data = await api.budgets('');
-    if (state.snap === snap && state.tab === 'swaps') workspace.innerHTML = renderSwapRequests(snap, data.budgets);
+    if (state.snap === snap && state.tab === 'swaps') preserveView(() => {
+      workspace.innerHTML = renderSwapRequests(snap, data.budgets);
+    });
   } catch (err) {
     if (state.snap !== snap || state.tab !== 'swaps' || err.status === 401) return;
-    workspace.innerHTML = '<div class="budget-notice">暂时无法核对个人额度，换号时由服务端重新校验。</div>' + renderSwapRequests(snap);
+    preserveView(() => {
+      workspace.innerHTML = '<div class="budget-notice">无法核对个人额度，暂停审批，请刷新。</div>' + renderSwapRequests(snap, [], true);
+    });
   }
 }
 
-function renderSwapRequests(snap, budgets = []) {
+export function renderSwapRequests(snap, budgets = [], unavailable = false) {
   const reqs = snap.swapRequests || [];
   const accounts = snap.accounts || [];
   const tenantsById = new Map((snap.tenants || []).map((t) => [t.id, t]));
   const poolsById = new Map((snap.pools || []).map((p) => [p.id, p]));
   return `
     <div class="panel">
-      <div class="panel__head"><h2 class="panel__title">换号审批</h2></div>
+      <div class="panel__head"><h2 class="panel__title">换号审批</h2><button class="btn" data-goto-tab="audit" data-history="swaps">查询全部记录</button></div>
       ${reqs.length === 0
         ? '<div class="empty"><div class="empty__title">暂无换号申请</div></div>'
         : `<div class="table-wrap"><table>
@@ -1457,7 +1591,8 @@ function renderSwapRequests(snap, budgets = []) {
                 const tenant = tenantsById.get(r.tenantId);
                 const rules = (budgets || []).filter(b => b.tenantId === r.tenantId && b.state === 'enforce');
                 const managed = rules.find(b => b.managed);
-                const stopped = managed && !['ok', 'waiting'].includes(managed.status);
+                if (r.status !== 'pending') drafts.delete('target:' + r.id);
+                const stopped = unavailable || drafts.has('pending:' + r.id) || managed && !['ok', 'waiting'].includes(managed.status);
                 const excluded = new Set(rules.filter(b => b.scope === 'account' && b.status !== 'ok').map(b => b.targetId));
                 const allowedIds = new Set();
                 for (const b of (tenant?.pools || [])) {
@@ -1480,6 +1615,8 @@ function renderSwapRequests(snap, budgets = []) {
                   a.healthStatus !== 'downgraded' &&
                   a.healthStatus !== 'rate_limited'
                 );
+                const chosen = drafts.get('target:' + r.id);
+                const invalid = chosen && !candidates.some(a => a.id === chosen);
                 return `<tr>
                   <td>
                     <div class="cell-main">${esc(r.tenantName || shortID(r.tenantId, 10))}</div>
@@ -1502,10 +1639,12 @@ function renderSwapRequests(snap, budgets = []) {
                     ${r.status === 'pending' ? `<div class="row-actions">
                       ${stopped ? '<span class="badge badge--warn">个人额度受限</span>' : ''}
                       <select class="select select--sm" data-swap-target="${esc(r.id)}" ${stopped ? 'disabled' : ''}>
+                        ${invalid ? '<option disabled selected>原选择已失效</option>' : ''}
                         <option value="">自动选择</option>
-                        ${candidates.map((a) => `<option value="${esc(a.id)}">${esc(a.label)} · ${esc(healthMeta(a.healthStatus).label)}</option>`).join('')}
+                        ${candidates.map((a) => `<option ${a.id === chosen ? 'selected' : ''} value="${esc(a.id)}">${esc(a.label)} · ${esc(healthMeta(a.healthStatus).label)}</option>`).join('')}
                       </select>
-                      <button type="button" class="btn btn--primary btn--sm" data-swap-approve="${esc(r.id)}" ${stopped ? 'disabled' : ''}>批准换号</button>
+                      ${invalid ? '<span role="alert" class="form-error">目标失效，请重新选择</span>' : ''}
+                      <button type="button" class="btn btn--primary btn--sm" data-swap-approve="${esc(r.id)}" ${invalid || stopped ? 'disabled' : ''}>批准换号</button>
                       <button type="button" class="btn btn--ghost-danger btn--sm" data-swap-reject="${esc(r.id)}">驳回</button>
                     </div>` : ''}
                   </td>
@@ -1627,6 +1766,14 @@ function renderPools(snap) {
 
 // --- Devices Tab ---
 
+function certificateText(d) {
+  if (!d.certFingerprint && !d.certIssuedAt && !d.certExpiresAt) return '证书不适用或无记录';
+  const left = Date.parse(d.certExpiresAt) - clock.now();
+  const status = left <= 0 ? '已过期' : left <= 7 * 86400000 ? '7 天内到期' : '';
+  return '证书签发 ' + (d.certIssuedAt ? fmtDateTime(d.certIssuedAt) : '未知') +
+    ' · 到期 ' + (d.certExpiresAt ? fmtDateTime(d.certExpiresAt) : '未知') + ' ' + status;
+}
+
 function renderDevices(snap) {
   const grantsByDev = new Map();
   for (const g of snap.grants) {
@@ -1665,7 +1812,7 @@ function renderDevices(snap) {
                 const stText = deviceStatusText(d);
                 return `<tr>
                   <td>
-                    <div class="cell-main">${esc(d.name)}</div>
+                    <div class="cell-main">${esc(formatDeviceLabel(d, snap.devices))}</div>
                     <div class="cell-sub">${esc(d.tenantName)} · ${esc(d.os || '?')}/${esc(d.arch || '?')}</div>
                   </td>
                   <td>
@@ -1675,6 +1822,7 @@ function renderDevices(snap) {
                     </div>
                   </td>
                   <td data-label="环境">
+                    <div class="cell-sub">${esc(certificateText(d))}</div>
                     <div class="cell-main">${appParts.length ? esc(appParts.join(' · ')) : '<span class="muted">—</span>'}</div>
                   </td>
                   <td data-label="当前授权">
@@ -1767,6 +1915,28 @@ function renderGrants(snap) {
 
 // --- Audit & Token Events Tab ---
 
+const pageSize = 50;
+export function pageQuery(filters) {
+  const { q = '', status, kind, tenantId, offset = 0 } = filters;
+  return { q: q.trim(), tenantId, status, kind, limit: pageSize, offset };
+}
+function pager(total, offset) {
+  return `<div class="pager"><span role="status">共 ${total} 条 · 第 ${1 + Math.floor(offset / pageSize)} 页</span>
+    <button class="btn btn--sm" data-page="-1" ${offset ? '' : 'disabled'}>上一页</button>
+    <button class="btn btn--sm" data-page="1" ${offset + pageSize >= total ? 'disabled' : ''}>下一页</button></div>`;
+}
+function tenantFilter(id, value) {
+  return `<select class="select" id="${id}" aria-label="筛选租户"><option value="">全部租户</option>
+    ${state.snap.tenants.map(t => `<option value="${esc(t.id)}" ${t.id === value ? 'selected' : ''}>${esc(t.name)} · ${esc(t.username || t.id)}</option>`).join('')}</select>`;
+}
+function movePage(event, filters, load) {
+  const button = event.target.closest('[data-page]');
+  if (!button || button.disabled) return false;
+  filters.offset = Math.max(0, filters.offset + Number(button.dataset.page) * pageSize);
+  load();
+  return true;
+}
+
 function renderAudit(snap) {
   if (!$('#audit-table-slot')) {
     $('#workspace').innerHTML = `
@@ -1774,6 +1944,8 @@ function renderAudit(snap) {
         <div class="panel__head">
           <div class="toolbar">
             <div class="segmented" id="audit-filters"></div>
+            ${tenantFilter('audit-tenant', draft('audit', { offset: 0 }).tenantId)}
+            <select class="select" id="audit-status" aria-label="换号状态">${options({'':'全部状态',pending:'待审批',approved:'已批准',auto_approved:'自动换号',rejected:'已驳回',failed:'失败'})}</select>
             <input type="search" class="input input--search" id="audit-search" placeholder="搜索日志…" value="${esc(state.auditSearch)}">
           </div>
         </div>
@@ -1781,14 +1953,34 @@ function renderAudit(snap) {
       </div>
     `;
   }
+  const filters = draft('audit', { offset: 0 });
+  const tenant = $('#audit-tenant');
+  tenant.hidden = state.auditSubTab === 'token';
+  const status = $('#audit-status');
+  status.hidden = state.auditSubTab !== 'swaps';
+  status.value = filters.status || '';
+  status.onchange = () => {
+    filters.status = status.value;
+    filters.offset = 0;
+    renderAuditTable(state.snap);
+  };
+  tenant.onchange = () => {
+    filters.tenantId = tenant.value;
+    filters.offset = 0;
+    renderAuditTable(state.snap);
+  };
+  $('#audit-table-slot').onclick = e => movePage(e, filters, () => renderAuditTable(state.snap));
   $('#audit-filters').innerHTML = `
-    ${snap.role === 'platform' ? `<button type="button" class="segmented__item ${state.auditSubTab === 'token' ? 'is-active' : ''}" data-audit-sub="token">Token (${snap.tokenEvents.length})</button>` : ''}
-    <button type="button" class="segmented__item ${state.auditSubTab === 'audit' ? 'is-active' : ''}" data-audit-sub="audit">审计 (${snap.auditLogs.length})</button>
+    ${snap.role === 'platform' ? `<button type="button" class="segmented__item ${state.auditSubTab === 'token' ? 'is-active' : ''}" data-audit-sub="token">Token（最近 ${snap.tokenEvents.length} 条）</button>` : ''}
+    <button type="button" class="segmented__item ${state.auditSubTab === 'audit' ? 'is-active' : ''}" data-audit-sub="audit">审计历史</button>
+    <button type="button" class="segmented__item ${state.auditSubTab === 'swaps' ? 'is-active' : ''}" data-audit-sub="swaps">换号记录</button>
   `;
   renderAuditTable(snap);
 }
 
-function renderAuditTable(snap) {
+async function renderAuditTable(snap) {
+  const slot = $('#audit-table-slot');
+  const task = historyRequests.next(state.auditSubTab);
   const isPlatform = snap.role === 'platform';
   const q = state.auditSearch.trim().toLowerCase();
 
@@ -1796,7 +1988,7 @@ function renderAuditTable(snap) {
   if (state.auditSubTab === 'token' && isPlatform) {
     const items = snap.tokenEvents.filter((ev) => {
       if (!q) return true;
-      return `${ev.accountLabel} ${ev.kind} ${ev.source} ${ev.detail}`.toLowerCase().includes(q);
+      return `${ev.accountLabel} ${ev.accountId} ${ev.kind} ${eventKindLabel(ev.kind)} ${ev.source} ${ev.detail}`.toLowerCase().includes(q);
     });
     bodyHTML = items.length === 0
       ? `<div class="empty"><div class="empty__title">暂无记录</div></div>`
@@ -1814,10 +2006,32 @@ function renderAuditTable(snap) {
           </tbody>
         </table></div>`;
   } else {
-    const items = snap.auditLogs.filter((l) => {
-      if (!q) return true;
-      return `${l.actor} ${l.action} ${l.targetType} ${l.detail}`.toLowerCase().includes(q);
-    });
+    const filters = draft('audit', { offset: 0 });
+    const alias = Object.entries(AUDIT_ACTIONS).find(([, name]) => name === state.auditSearch.trim());
+    const search = alias?.[0] || ({ '管理员': 'admin:', '平台密钥': 'platform_key' })[q] || state.auditSearch;
+    let page;
+    try {
+      page = state.auditSubTab === 'swaps'
+        ? await api.listSwapRequests(pageQuery({ ...filters, q: state.auditSearch }), task)
+        : await api.listAuditLogs(pageQuery({ ...filters, q: search, status: undefined }), task);
+    } catch (err) {
+      if (historyRequests.isCurrent(task)) slot.textContent = err.message;
+      return;
+    }
+    if (!historyRequests.isCurrent(task) || !slot.isConnected) return;
+    const items = page.items;
+    if (state.auditSubTab === 'swaps') {
+      const rows = items.map(r => `<tr><td>${esc(r.id)}<div class="cell-sub">${esc(r.tenantName || r.tenantId)}</div></td>
+        <td>${esc(fmtDateTime(r.createdAt))}</td><td>${esc(swapStatusMeta(r.status).label)}</td>
+        <td>${esc(auditActor(r.reviewedBy) || '—')}<div class="cell-sub">${esc(fmtDateTime(r.resolvedAt))}</div></td>
+        <td>${esc(r.reason)}<div class="cell-sub">${esc(r.resolutionNote)}</div>
+        ${r.probeDetail ? `<details><summary>探测记录</summary>${esc(r.probeDetail)}</details>` : ''}</td></tr>`).join('');
+      preserveView(() => {
+        slot.innerHTML = `<div class="table-wrap"><table><thead><tr><th>申请 / 租户</th><th>申请时间</th><th>状态</th>
+          <th>审核人 / 时间</th><th>说明</th></tr></thead><tbody>${rows}</tbody></table></div>` + pager(page.total, filters.offset);
+      });
+      return;
+    }
     bodyHTML = items.length === 0
       ? `<div class="empty"><div class="empty__title">暂无记录</div></div>`
       : `<div class="table-wrap"><table>
@@ -1827,14 +2041,14 @@ function renderAuditTable(snap) {
               <td class="num muted">${esc(fmtDateTime(l.at))}</td>
               <td>${esc(auditActor(l.actor))}</td>
               <td class="cell-main">${esc(auditAction(l.action))}</td>
-              <td class="mono muted">${esc(l.targetType)} ${esc(shortID(l.targetId, 10))}</td>
+              <td class="mono muted">${esc(l.targetType)} ${esc(l.targetId)}</td>
               <td>${esc(l.detail)}</td>
             </tr>`).join('')}
           </tbody>
         </table></div>`;
+    bodyHTML += pager(page.total, filters.offset);
   }
-
-  $('#audit-table-slot').innerHTML = bodyHTML;
+  preserveView(() => { slot.innerHTML = bodyHTML; });
 }
 
 // --- Modals ---
@@ -1858,7 +2072,6 @@ function pollDeviceFlow(flowId, box, showErr, onComplete) {
         toast(`已接入 ${result.email || result.accountId}`, 'success');
         closeModal();
         await refreshState(true);
-        triggerAutoQuotaRefresh(false);
         return;
       }
       if (result.status === 'failed' || result.status === 'cancelled') {
@@ -1893,6 +2106,10 @@ function chooseAccountPurpose() {
     <button type="button" class="btn btn--lg" id="add-exclusive">独享账号（一人独占，可多号）</button>
     <button type="button" class="btn btn--lg" id="add-pool">号池账号（A 共享 / 单设备租用）</button>
   </div>`);
+  if (!window.isSecureContext || location.protocol !== 'https:') {
+    $('#add-exclusive').disabled = true;
+    $('#add-exclusive').textContent = '独享录入须通过 HTTPS 访问';
+  }
   $('#add-exclusive').onclick = () => { closeModal(); exclusive.add(); };
   $('#add-pool').onclick = () => openOnboardingModal();
 }
@@ -2080,7 +2297,6 @@ function openOnboardingModal(reauthAccount = null) {
               toast(`已接入 ${done.email || done.accountId}`, 'success');
               closeModal();
               await refreshState(true);
-              triggerAutoQuotaRefresh(false);
             } catch (err) {
               if (cbtn.isConnected) showErr(err.message);
             } finally {
@@ -2137,7 +2353,6 @@ function openOnboardingModal(reauthAccount = null) {
           toast(`已导入 ${(res.imported && res.imported.length) || 1} 个账号`, 'success');
           closeModal();
           await refreshState(true);
-          triggerAutoQuotaRefresh(false);
         } catch (err) {
           if (btn.isConnected) showErr(err.message);
         } finally {
@@ -2178,13 +2393,8 @@ function openEditAccountModal(acc) {
         </div>
         <div class="field">
           <span class="field__label">账号池</span>
-          ${pools.length === 0
-            ? '<span class="field__hint">暂无账号池</span>'
-            : `<div class="check-list">
-                ${pools.map((p) => `<label class="checkbox-row"><input type="checkbox" name="poolIds" value="${esc(p.id)}" ${selected.has(p.id) ? 'checked' : ''}><span>${esc(p.name)}</span></label>`).join('')}
-              </div>`}
+          <span class="field__hint">${esc(pools.filter(p => selected.has(p.id)).map(p => p.name).join('、') || '无')}。请在「账号池」编辑成员并预演授权影响。</span>
         </div>
-        <div id="ea-err" class="form-error" hidden></div>
       </form>
     `,
     `<button type="button" class="btn" id="ea-cancel">取消</button>
@@ -2203,28 +2413,15 @@ function openEditAccountModal(acc) {
   }
   $('#edit-acc-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const errEl = $('#ea-err');
-    errEl.hidden = true;
-    const btn = $('#ea-save');
-    const poolIds = [...document.querySelectorAll('#edit-acc-form input[name="poolIds"]:checked')].map((el) => el.value);
-    setBusy(btn, true, '保存中…');
-    try {
-      await api.updateAccount(acc.id, {
-        label: $('#ea-label').value.trim(),
-        proxyUrl: $('#ea-proxy').value.trim(),
-        // '' keeps the stored mode server-side; never switch while grants are open.
-        dispatchMode: modeLocked ? (acc.dispatchMode || '') : dispatchMode,
-        poolIds,
-      });
-      toast('已保存', 'success');
-      if (btn.isConnected) closeModal();
-      await refreshState(true);
-    } catch (err) {
-      errEl.textContent = err.message;
-      errEl.hidden = false;
-    } finally {
-      setBusy(btn, false);
+    const label = $('#ea-label').value.trim();
+    if (label !== acc.label && (![...label].length || [...label].length > 64)) {
+      return dialogs.announce('备注应为 1 至 64 个字符。');
     }
+    const payload = {
+      label, proxyUrl: $('#ea-proxy').value.trim(),
+      dispatchMode: modeLocked ? (acc.dispatchMode || '') : dispatchMode,
+    };
+    await saveModal(() => api.updateAccount(acc.id, payload), '已保存 ' + accountSummary(acc));
   });
 }
 
@@ -2243,6 +2440,8 @@ function openTenantModal(existing = null) {
   const triggers = new Set(existing ? (existing.swapAutoTriggers || []) : ['banned', 'auth_invalid', 'downgraded']);
   const swapPolicy = existing?.swapPolicy === 'auto' ? 'auto' : 'manual';
   // Every current binding, including expired ones, keyed by pool id.
+  const self = !!existing && existing.id === (state.snap.selfTenantId || state.snap.tenantId);
+  const blockers = migrationWarnings(existing, state.snap.grants, clock.now());
   const bound = new Map(((existing && existing.pools) || []).map((b) => [b.poolId, b]));
   const poolRow = (p) => {
     const b = bound.get(p.id);
@@ -2261,6 +2460,9 @@ function openTenantModal(existing = null) {
     existing ? `编辑 · ${existing.name}` : '新建用户',
     `
       <form id="tenant-form" class="form-stack">
+        <p class="field__hint">${existing ? esc(existing.id) : '本页新建默认个人独享，API 省略用户类型时默认号池。'} 管理员不能获配独享卡。修改密码将退出原有会话。</p>
+        ${self ? '<p>正在编辑本人。停用或取消管理员须由其他管理员操作。</p>' : ''}
+        <div id="tf-migration" role="status" class="review-copy" hidden></div>
         <div class="segmented segmented--fill" id="tf-kind" role="group" aria-label="用户类型">
           <button type="button" class="segmented__item" data-kind="exclusive">个人独享</button>
           <button type="button" class="segmented__item" data-kind="pool">号池模式</button>
@@ -2281,19 +2483,19 @@ function openTenantModal(existing = null) {
             <input id="tf-user" class="input" ${!existing || existing.username ? 'required' : ''} autocomplete="off" spellcheck="false" value="${esc(existing ? (existing.username || '') : '')}" placeholder="客户端与门户共用">
           </div>
           <div class="field">
-            <label class="field__label" for="tf-pass">${existing && existing.hasPassword ? '重置密码' : '密码（≥6 位）'}</label>
-            <input id="tf-pass" class="input" type="password" ${existing ? '' : 'required minlength="6"'} autocomplete="new-password" placeholder="${existing && existing.hasPassword ? '留空不修改' : '输入密码'}">
+            <label class="field__label" for="tf-pass">${existing && existing.hasPassword ? '重置密码' : '密码（6–128 字节）'}</label>
+            <input id="tf-pass" class="input" type="password" ${existing ? '' : 'required'} autocomplete="new-password" placeholder="${existing && existing.hasPassword ? '留空不修改' : '输入密码'}">
           </div>
         </div>
         <div class="form-grid">
           <div class="field">
             <label class="field__label" for="tf-dev">设备上限</label>
-            <input id="tf-dev" class="input num" type="number" min="1" value="${esc(existing ? existing.maxDevices : 10)}">
+            <input id="tf-dev" required class="input num" type="number" min="1" value="${esc(existing ? existing.maxDevices : 10)}">
           </div>
           ${existing ? `
           <div class="field">
             <label class="field__label" for="tf-status">状态</label>
-            <select id="tf-status" class="select">
+            <select id="tf-status" ${self ? 'disabled' : ''} class="select">
               <option value="active" ${existing.status === 'active' ? 'selected' : ''}>正常</option>
               <option value="suspended" ${existing.status === 'suspended' ? 'selected' : ''}>暂停</option>
             </select>
@@ -2301,7 +2503,7 @@ function openTenantModal(existing = null) {
         </div>
         <div class="field">
           <label class="checkbox-row">
-            <input type="checkbox" id="tf-admin" ${existing?.isAdmin ? 'checked' : ''}>
+            <input type="checkbox" id="tf-admin" ${self ? 'disabled' : ''} ${existing?.isAdmin ? 'checked' : ''}>
             <span>同时具备平台管理员权限</span>
           </label>
           <span class="field__hint">网页登录后进入管理控制台；桌面客户端始终按普通用户授权。</span>
@@ -2378,6 +2580,18 @@ function openTenantModal(existing = null) {
       btn.classList.toggle('is-active', active);
       btn.setAttribute('aria-pressed', String(active));
     }
+    const converting = existing && initialUserKind(existing) === 'pool' && fields.exclusive;
+    const warning = $('#tf-migration');
+    warning.hidden = !converting;
+    $('#tf-save').disabled = converting && blockers.length > 0;
+    if (converting) {
+      warning.classList.toggle('form-error', blockers.length > 0);
+      warning.textContent = blockers.length
+        ? '请先在号池模式释放授权、解绑并保存，再切换独享。' + blockers.join('、')
+        : '将删除所有绑定（含已过期项），清除固定账号并停用全部个人额度规则。切回不会自动恢复。' +
+          [...bound.values()].map(b => (b.poolName || b.poolId) + ' ' + fmtDateTime(b.expiresAt)).join('、') +
+          (existing.singleAccountId || '');
+    }
     $('#tf-fixed').checked = mode === 'single';
     for (const el of document.querySelectorAll('#tenant-form [data-fields]')) {
       el.hidden = !fields[el.dataset.fields];
@@ -2389,15 +2603,18 @@ function openTenantModal(existing = null) {
     }
     $('#tf-err').hidden = true;
   };
+  const review = impactReview($('#tf-save'), '确认变更');
   $('#tf-kind').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-kind]');
     if (!btn) return;
+    review.invalidate();
     userKind = btn.dataset.kind;
     syncMode();
   });
   $('#tf-mode').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-mode]');
     if (!btn) return;
+    review.invalidate();
     mode = btn.dataset.mode;
     syncMode();
   });
@@ -2406,11 +2623,15 @@ function openTenantModal(existing = null) {
     syncMode();
   });
   syncMode();
+  $('#tenant-form').addEventListener('input', () => {
+    if (blockers.length && userKind === 'exclusive') $('#tf-save').disabled = true;
+  });
+  $('#tenant-form').addEventListener('change', syncMode);
   $('#tenant-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const errEl = $('#tf-err');
     errEl.hidden = true;
-    const btn = $('#tf-save');
+    if ($('#tf-save').disabled) return;
     const poolBindings = [...document.querySelectorAll('#tenant-form input[name="poolIds"]:checked')].map((el) => {
       const poolId = el.value;
       const date = document.querySelector(`#tenant-form [data-pool-exp="${CSS.escape(poolId)}"]`).value;
@@ -2425,7 +2646,7 @@ function openTenantModal(existing = null) {
       password: $('#tf-pass').value,
       // Exclusive users see each card's own plan; keep no customer plan label.
       planName: userKind === 'pool' ? $('#tf-plan').value.trim() : (existing?.planName || ''),
-      maxDevices: Number($('#tf-dev').value) || 10,
+      maxDevices: Number($('#tf-dev').value),
       ...tenantModePayload(userKind, mode, {
         exclusiveAutoSwitch: $('#tf-auto-switch').checked,
         pools: poolBindings,
@@ -2449,25 +2670,121 @@ function openTenantModal(existing = null) {
       return;
     }
 
-    setBusy(btn, true, '提交中…');
-    try {
-      if (existing) {
-        await api.updateTenant(existing.id, payload);
-      } else {
-        await api.createTenant(payload);
+    if (userKind === 'exclusive' && blockers.length) return;
+    if (existing && existing.isAdmin === payload.isAdmin && !self) delete payload.isAdmin;
+    preserveHiddenSettings(payload, existing);
+    const problem = validateTenant(payload, self);
+    if (problem) return dialogs.announce(problem);
+    const removed = [...bound.keys()].filter(id => !payload.pools.some(b => b.poolId === id));
+    const notices = [];
+    if (existing && existing.activeDevices > payload.maxDevices) notices.push('设备数已超限，保留现有设备并暂停新增。');
+    if (existing && ((payload.isAdmin !== undefined && existing.isAdmin !== payload.isAdmin) || existing.status !== payload.status || payload.password))
+      notices.push('权限、状态或密码发生变化，相关会话可能退出。');
+    if (existing && initialUserKind(existing) !== userKind) notices.push('即将更改用户类型，请核对权益变更。');
+    for (const b of payload.pools) {
+      if (b.expiresAt && bound.get(b.poolId)?.expiresAt !== b.expiresAt) {
+        notices.push(b.poolId + ' 截止 ' + new Date(b.expiresAt).toString());
       }
-      toast(existing ? '已保存' : '已创建', 'success');
-      if (btn.isConnected) closeModal();
-      await refreshState(true);
-    } catch (err) {
-      if (!btn.isConnected) return;
-      errEl.textContent = err.message;
-      errEl.hidden = false;
-      errEl.scrollIntoView({ block: 'nearest' });
-    } finally {
-      setBusy(btn, false);
     }
+    const read = task => Promise.all(removed.map(id => api.getTenantPoolUnbindPreview(existing.id, id, task)));
+    if ((removed.length || notices.length) && !review.prepared) return review.load(read, notices.join('\n'));
+    const reviewed = review.prepared;
+    if (existing && userKind === 'pool' && !removed.length && payload.pools.length === bound.size &&
+        payload.pools.every(b => bound.has(b.poolId) && (bound.get(b.poolId).expiresAt || '') === b.expiresAt)) {
+      delete payload.pools;
+    }
+    const outcome = await saveModal(async (_, task) => {
+      if (!existing) return api.createTenant(payload);
+      if (removed.length) {
+        const latest = await read(task);
+        task.signal.throwIfAborted();
+        if (latest.some((p, i) => p.impactDigest !== reviewed[i].impactDigest)) {
+          throw Object.assign(new Error('解绑影响已变化'), { status: 409 });
+        }
+      }
+      return api.updateTenant(existing.id, payload);
+    }, existing ? '已保存用户 ' + payload.name : '已创建用户 ' + payload.name);
+    if (outcome?.error?.status === 409 && removed.length) await review.load(read, '请核对最新影响及保留的草稿。');
   });
+}
+
+export function describeImpact(p) {
+  if (!p.impactDigest || !Number.isInteger(p.version)) throw new Error('预演结果不完整，请刷新核对');
+  const lines = ['号池 ' + p.poolId + ' · 版本 ' + p.version,
+    '账号保留。失去最后有效号池覆盖的共享授权将失效，租约将按归还规则收回，多池覆盖的授权期限可能缩短。'];
+  for (const [key, label] of Object.entries({ active: '主用共享', standby: '待命', lease: '租约', shortened: '缩期', enforceRules: '执行中额度规则' })) {
+    lines.push(label + ' ' + p[key].length + ' 项');
+    for (const row of p[key]) lines.push(' · ' + [row.tenantId, row.id, row.accountId, row.deviceId,
+      row.newEndsAt && fmtDateTime(new Date(row.newEndsAt * 1000).toISOString())].filter(Boolean).join(' / '));
+  }
+  if (p.remote) lines.push('号池版本已变化，当前名称 ' + p.remote.name + ' · 备注 ' + (p.remote.description || '无') +
+    ' · 展示并发人数 ' + (p.remote.showActiveUsers ? '是' : '否') + '。请对照草稿，确认后将覆盖远端设置。');
+  if (p.action === 'delete') lines.push('将解除绑定 ' + p.bindings.length + ' 项，移出账号 ' + p.removedAccountIds.length + ' 个。');
+  if (p.action === 'membership') lines.push('移出账号 ' + (p.removedAccountIds.join('、') || '无'));
+  const blocked = p.action === 'delete' && p.enforceRules.length > 0;
+  if (blocked) lines.push('禁止删除，请先在「个人额度」处理上述执行规则。');
+  return { blocked, text: lines.join('\n') };
+}
+
+// Previews are read-only. Any draft edit invalidates the whole review.
+function impactReview(button, label) {
+  const review = document.createElement('div');
+  review.className = 'impact';
+  review.tabIndex = -1;
+  review.hidden = true;
+  modalBody.append(review);
+  let prepared;
+  const initial = button.textContent;
+  function invalidate() {
+    if (dialogs.pending) return;
+    dialogs.nextTask();
+    prepared = null;
+    review.hidden = true;
+    button.disabled = false;
+    button.textContent = initial;
+  }
+  button.form?.addEventListener('input', invalidate);
+  button.form?.addEventListener('change', invalidate);
+  async function load(read, notice = '') {
+    const task = dialogs.nextTask();
+    if (!task) return;
+    prepared = null;
+    button.disabled = true;
+    review.hidden = false;
+    review.textContent = '正在核对变更影响…';
+    try {
+      const impacts = await read(task);
+      if (!dialogs.isCurrent(task)) return;
+      const rows = impacts.map(describeImpact);
+      review.textContent = [notice, impacts.length > 1 && '以下按单池独立预演，同时变更多池可能额外失去覆盖。', ...rows.map(row => row.text)].filter(Boolean).join('\n');
+      button.disabled = rows.some(row => row.blocked);
+      button.textContent = label;
+      prepared = impacts;
+    } catch (err) {
+      if (!dialogs.isCurrent(task)) return;
+      review.textContent = '预演失败，未提交。' + err.message;
+      button.disabled = false;
+      button.textContent = '重新预演';
+    }
+    review.focus();
+    review.scrollIntoView({ block: 'nearest' });
+  }
+  return { load, invalidate, get prepared() { return prepared; } };
+}
+
+function deletePool(p) {
+  openModal('删除号池 · ' + p.name, '', '<button class="btn" data-modal-cancel>取消</button><button class="btn btn--danger" id="pool-delete">预演删除</button>');
+  const btn = $('#pool-delete');
+  const review = impactReview(btn, '确认删除');
+  const read = async task => [await api.getPoolDeletePreview(p.id, task)];
+  btn.onclick = async () => {
+    if (btn.disabled) return;
+    if (!review.prepared) return review.load(read);
+    const expectedDigest = review.prepared[0].impactDigest;
+    const result = await saveModal(() => api.deletePool(p.id, { expectedDigest }), '已删除号池 ' + p.name);
+    if (result?.error?.status === 409) await review.load(read, '影响已变化，请重新确认');
+  };
+  review.load(read);
 }
 
 function openPoolModal(existing = null) {
@@ -2494,18 +2811,16 @@ function openPoolModal(existing = null) {
                 ${accounts.map((a) => `<label class="checkbox-row"><input type="checkbox" name="accountIds" value="${esc(a.id)}" ${selected.has(a.id) ? 'checked' : ''}><span>${esc(a.label)} (${esc(a.dispatchMode ? dispatchModeMeta(a.dispatchMode).label : (fmtPlan(a.planType) || a.mode))})</span></label>`).join('')}
               </div>`}
         </div>
-        <div id="pf-err" class="form-error" hidden></div>
       </form>
     `,
     `<button type="button" class="btn" id="pf-cancel">取消</button>
      <button type="submit" form="pool-form" class="btn btn--primary" id="pf-save">保存</button>`
   );
   $('#pf-cancel').addEventListener('click', closeModal);
+  const review = impactReview($('#pf-save'), '确认保存');
   $('#pool-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const errEl = $('#pf-err');
-    errEl.hidden = true;
-    const btn = $('#pf-save');
+    if ($('#pf-save').disabled) return;
     const accountIds = [...document.querySelectorAll('#pool-form input[name="accountIds"]:checked')].map((el) => el.value);
     const payload = {
       name: $('#pf-name').value.trim(),
@@ -2513,22 +2828,24 @@ function openPoolModal(existing = null) {
       accountIds,
       showActiveUsers: $('#pf-show-users').checked,
     };
-    setBusy(btn, true, '保存中…');
-    try {
-      if (existing) {
-        await api.updatePool(existing.id, payload);
-      } else {
-        await api.createPool(payload);
+    if (!existing) return saveModal(() => api.createPool(payload), '已创建号池');
+    if (accountIds.length === selected.size && accountIds.every(id => selected.has(id))) delete payload.accountIds;
+    const read = async task => {
+      const impact = await api.postPoolMembershipPreview(existing.id, payload.accountIds, task);
+      if (existing.version !== impact.version) {
+        const latest = await api.state(task);
+        const remote = latest.pools.find(p => p.id === existing.id);
+        if (!remote || remote.version !== impact.version) throw new Error('号池版本再次变化，请重新预演');
+        impact.remote = remote;
       }
-      toast('已保存', 'success');
-      if (btn.isConnected) closeModal();
-      await refreshState(true);
-    } catch (err) {
-      errEl.textContent = err.message;
-      errEl.hidden = false;
-    } finally {
-      setBusy(btn, false);
-    }
+      return [impact];
+    };
+    if (!review.prepared) return review.load(read, '请核对移出列表及影响。');
+    const [p] = review.prepared;
+    const outcome = await saveModal(() => api.updatePool(existing.id, {
+      ...payload, expectedVersion: p.version, expectedDigest: p.impactDigest,
+    }), '已保存号池 ' + payload.name);
+    if (outcome?.error?.status === 409) await review.load(read, '号池已被修改，保留本地草稿，请核对新版本及移出列表。');
   });
 }
 
@@ -2560,7 +2877,10 @@ function openGrantModal() {
   }
 
   function renderForm(accountId = '', deviceId = '') {
+    const denied = validateGrantDraft({ ...snap, kind }).accountOptions
+      .filter(a => a.dispatchMode === kind && ['banned', 'auth_invalid'].includes(a.healthStatus));
     const eligibleAccounts = snap.accounts.filter((a) => {
+      if (['banned', 'auth_invalid'].includes(a.healthStatus)) return false;
       if (a.refreshOwner !== 'server') return false;
       if (kind === 'share') {
         return a.dispatchMode === 'share' && (a.mode === 'idle' || a.mode === 'shared');
@@ -2568,7 +2888,7 @@ function openGrantModal() {
       return a.dispatchMode === 'lease' && a.mode === 'idle' && a.hasRefreshToken;
     });
     const eligibleDevices = snap.devices.filter((d) => d.status === 'active' &&
-      tenantsById.get(d.tenantId)?.userKind !== 'exclusive' && (kind === 'share' || !leasedDeviceIds.has(d.id)));
+      tenantsById.get(d.tenantId)?.status === 'active' && tenantsById.get(d.tenantId)?.userKind !== 'exclusive' && (kind === 'share' || !leasedDeviceIds.has(d.id)));
     // Mirror what the <select>s will show: a stale choice renders "请重新选择".
     const pick = (list, id) => (list.some((x) => x.id === id) ? id : id ? '' : (list[0]?.id || ''));
     const selAccount = pick(eligibleAccounts, accountId);
@@ -2592,6 +2912,7 @@ function openGrantModal() {
           <div class="field">
             <label class="field__label" for="gr-acc">账号 (${eligibleAccounts.length})</label>
             <select id="gr-acc" class="select" required>
+              ${denied.map(a => `<option disabled>${esc(a.label)} · ${esc(a.reason)}</option>`).join('')}
               ${accountId && eligibleAccounts.length && !eligibleAccounts.some((a) => a.id === accountId)
                 ? '<option value="">请重新选择</option>' : ''}
               ${eligibleAccounts.length === 0
@@ -2603,6 +2924,8 @@ function openGrantModal() {
           <div class="field">
             <label class="field__label" for="gr-dev">设备 (${eligibleDevices.length})</label>
             <select id="gr-dev" class="select" required>
+              ${snap.devices.filter(d => d.status === 'active' && tenantsById.get(d.tenantId)?.status !== 'active')
+                .map(d => `<option disabled>${esc(d.name)} · 用户已暂停或不存在</option>`).join('')}
               ${deviceId && eligibleDevices.length && !eligibleDevices.some((d) => d.id === deviceId)
                 ? '<option value="">请重新选择</option>' : ''}
               ${eligibleDevices.length === 0
@@ -2642,7 +2965,7 @@ function openGrantModal() {
 
     const readMinutes = () => {
       const el = $('#gr-minutes');
-      if (el) minutes = Number(el.value) || minutes;
+      if (el) minutes = el.value;
     };
     $('#gr-cancel').addEventListener('click', closeModal);
     $('#gr-kind').addEventListener('click', (e) => {
@@ -2665,6 +2988,10 @@ function openGrantModal() {
         renderForm($('#gr-acc').value, $('#gr-dev').value);
       });
     }
+    $('#gr-minutes')?.addEventListener('input', () => {
+      readMinutes();
+      for (const el of document.querySelectorAll('#gr-presets [data-min]')) el.classList.remove('is-active');
+    });
     $('#gr-presets')?.addEventListener('click', (e) => {
       const b = e.target.closest('[data-min]');
       if (!b) return;
@@ -2678,8 +3005,7 @@ function openGrantModal() {
       e.preventDefault();
       const errEl = $('#gr-err');
       errEl.hidden = true;
-      const btn = $('#gr-submit');
-      setBusy(btn, true, '提交中…');
+      if (dialogs.pending || $('#gr-submit').disabled) return;
       try {
         const selAcc = $('#gr-acc').value;
         const selDev = $('#gr-dev').value;
@@ -2687,17 +3013,21 @@ function openGrantModal() {
           throw new Error('请选择账号和设备');
         }
         const followPool = follow && selAcc === selAccount && selDev === selDevice;
-        const res = await api.createGrant(followPool
+        const raw = $('#gr-minutes')?.value;
+        const validation = validateGrantDraft({ ...state.snap, accountId: selAcc, deviceId: selDev,
+          kind, minutes: raw, followPoolExpiry: followPool });
+        if (!validation.ok) throw new Error(Object.values(validation.errors)[0]);
+        const outcome = await dialogs.runPending(() => api.createGrant(followPool
           ? { accountId: selAcc, deviceId: selDev, kind, followPoolExpiry: true }
-          : { accountId: selAcc, deviceId: selDev, kind, minutes: Number($('#gr-minutes')?.value) || 60, followPoolExpiry: false });
-        toast(res.status === 'standby' ? '已加入待命列表' : res.pushed ? '已发放并推送' : '已发放，上线后同步', 'success');
-        if (btn.isConnected) closeModal();
-        await refreshState(true);
+          : { accountId: selAcc, deviceId: selDev, kind, minutes: Number(raw), followPoolExpiry: false }));
+        if (!outcome?.ok) return;
+        const res = outcome.result;
+        const result = interpretDeliveryOutcome(res);
+        toast([res.id, result.message, res.deliveryReason].filter(Boolean).join(' · '), result.needsReview ? 'error' : 'success');
+        await refreshState();
       } catch (err) {
         errEl.textContent = err.message;
         errEl.hidden = false;
-      } finally {
-        setBusy(btn, false);
       }
     });
   }
@@ -2705,48 +3035,39 @@ function openGrantModal() {
   renderForm();
 }
 
-function openConfirmDialog({ title, message, confirmLabel, danger = true, withReason = false, lockPending = false, onConfirm }) {
+function accountSummary(a) {
+  return [a.label, a.email, a.id].filter(Boolean).join(' · ');
+}
+
+function openConfirmDialog({ title, message, confirmLabel, danger = true, withReason = false, reasonLimit, onConfirm }) {
   openModal(
     title,
     `
       <div class="form-stack">
-        <p>${esc(message)}</p>
-        ${withReason ? `<div class="field"><label class="field__label" for="cfm-reason">原因说明（可选）</label><input id="cfm-reason" class="input" placeholder="记录到审计日志"></div>` : ''}
-        <div id="cfm-err" class="form-error" hidden></div>
+        <p class="review-copy">${esc(message)}</p>
+        ${withReason ? `<div class="field"><label class="field__label" for="cfm-reason">原因说明（可选）</label><input id="cfm-reason" class="input" placeholder="记录到审计日志"><span class="field__hint" id="reason-size"></span></div>` : ''}
       </div>
     `,
     `<button type="button" class="btn" id="cfm-cancel">取消</button>
      <button type="button" class="btn ${danger ? 'btn--danger' : 'btn--primary'}" id="cfm-ok">${esc(confirmLabel)}</button>`
   );
   $('#cfm-cancel').addEventListener('click', closeModal);
+  if (reasonLimit) {
+    const reason = $('#cfm-reason');
+    reason.oninput = () => {
+      const count = [...reason.value.trim()].length;
+      $('#reason-size').textContent = count + ' / ' + reasonLimit;
+      $('#cfm-ok').disabled = count > reasonLimit;
+    };
+    reason.oninput();
+  }
   $('#cfm-ok').addEventListener('click', async () => {
-    const errEl = $('#cfm-err');
-    errEl.hidden = true;
-    const btn = $('#cfm-ok');
     const reason = withReason ? $('#cfm-reason').value.trim() : '';
-    if (lockPending) {
-      setModalLocked(true);
-      $('#cfm-cancel').disabled = true;
-    }
-    setBusy(btn, true, '处理中…');
-    try {
-      const keepOpen = (await onConfirm(reason)) === true;
-      if (lockPending && btn.isConnected) {
-        setModalLocked(false);
-        $('#cfm-cancel').disabled = false;
-      }
-      if (!keepOpen && btn.isConnected) closeModal();
-      await refreshState(true);
-    } catch (err) {
-      if (!btn.isConnected) return;
-      if (lockPending) {
-        setModalLocked(false);
-        $('#cfm-cancel').disabled = false;
-      }
-      errEl.textContent = err.message;
-      errEl.hidden = false;
-    } finally {
-      setBusy(btn, false);
+    if (reasonLimit && [...reason].length > reasonLimit) return;
+    const result = await dialogs.runPending((_, task) => onConfirm(reason, task));
+    if (result?.ok) {
+      if (typeof result.result === 'string') toast(result.result, 'success');
+      await refreshState();
     }
   });
 }
@@ -2759,6 +3080,7 @@ function applySearch(input) {
     state.accountSearch = input.value;
     renderAccountTable(state.snap);
   } else if (input.id === 'audit-search' && input.value !== state.auditSearch) {
+    draft('audit', { offset: 0 }).offset = 0;
     state.auditSearch = input.value;
     renderAuditTable(state.snap);
   }
@@ -2777,6 +3099,13 @@ $('#workspace').addEventListener('input', (e) => {
 
 $('#workspace').addEventListener('change', (e) => {
   if (state.snap && state.tab === 'usage') handleUsageChange(e);
+  const id = e.target.dataset.swapTarget;
+  if (id) {
+    drafts.set('target:' + id, e.target.value);
+    const actions = e.target.closest('.row-actions');
+    actions.querySelector('.form-error')?.remove();
+    actions.querySelector('[data-swap-approve]').disabled = e.target.disabled;
+  }
 });
 $('#workspace').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && e.target.matches?.('[data-usage-drill]')) e.target.click();
@@ -2788,22 +3117,19 @@ $('#workspace').addEventListener('click', async (e) => {
 
   const segment = e.target.closest('#account-segments [data-scope]');
   if (segment) {
-    const prevTab = state.tab;
     state.tab = segment.dataset.tab;
     state.accountScope = segment.dataset.scope === 'pool' ? 'pool' : 'all';
     renderAll();
-    if (state.tab === 'accounts' && prevTab !== 'accounts') triggerAutoQuotaRefresh(false);
     return;
   }
 
   const navAlert = e.target.closest('[data-nav-alert]');
   if (navAlert) {
     state.tab = 'accounts';
-    state.accountScope = 'pool';
+    state.accountScope = 'all';
     state.accountSearch = '';
     state.accountFilter = 'alert';
     renderAll();
-    triggerAutoQuotaRefresh(false);
     return;
   }
 
@@ -2818,24 +3144,29 @@ $('#workspace').addEventListener('click', async (e) => {
 
   const gotoTab = e.target.closest('[data-goto-tab]');
   if (gotoTab) {
-    const prevTab = state.tab;
     state.tab = gotoTab.dataset.gotoTab;
+    if (gotoTab.dataset.history) {
+      state.auditSubTab = gotoTab.dataset.history;
+      state.auditSearch = '';
+      drafts.delete('audit');
+    }
     renderAll();
-    if (state.tab === 'accounts' && prevTab !== 'accounts') triggerAutoQuotaRefresh(false);
     return;
   }
 
   const accFilter = e.target.closest('[data-acc-filter]');
   if (accFilter) {
     state.accountFilter = accFilter.dataset.accFilter;
-    renderAccounts(snap);
+    preserveView(() => renderAccountManagement(snap));
     return;
   }
 
   const auditSub = e.target.closest('[data-audit-sub]');
   if (auditSub) {
+    draft('searches')[state.auditSubTab] = state.auditSearch;
     state.auditSubTab = auditSub.dataset.auditSub;
-    renderAudit(snap);
+    $('#audit-search').value = state.auditSearch = draft('searches')[state.auditSubTab] || '';
+    preserveView(() => renderAudit(snap));
     return;
   }
 
@@ -2913,16 +3244,25 @@ $('#workspace').addEventListener('click', async (e) => {
   if (approveBtn) {
     const id = approveBtn.dataset.swapApprove;
     const sel = document.querySelector(`[data-swap-target="${CSS.escape(id)}"]`);
+    const key = 'pending:' + id;
+    if (!sel || sel.disabled || approveBtn.disabled || drafts.has(key) ||
+        (drafts.get('target:' + id) || '') !== sel.value) return;
+    const operation = Symbol();
+    drafts.set(key, operation);
+    sel.disabled = true;
     setBusy(approveBtn, true, '换号中');
     try {
-      const res = await api.approveSwap(id, sel ? sel.value : '');
-      toast(res.message || '已换号', 'success');
+      const res = await api.approveSwap(id, sel.value);
+      if (drafts.get(key) !== operation) return;
+      toast(res.message || '云端已变更，设备端结果待核对', 'success');
     } catch (err) {
-      if (err.status === 401) return;
+      if (drafts.get(key) !== operation || err.status === 401) return;
       toast(err.message, 'error');
     } finally {
-      setBusy(approveBtn, false);
-      await refreshState(true);
+      if (drafts.get(key) === operation) {
+        drafts.delete(key);
+        await refreshState();
+      }
     }
     return;
   }
@@ -2932,12 +3272,13 @@ $('#workspace').addEventListener('click', async (e) => {
     const id = rejectBtn.dataset.swapReject;
     openConfirmDialog({
       title: '驳回换号申请',
-      message: '驳回后用户继续使用当前账号。',
+      message: '申请 ' + id + '。驳回后用户继续使用当前账号，说明可能对申请人可见。',
+      reasonLimit: 200,
       confirmLabel: '驳回',
       withReason: true,
       onConfirm: async (reason) => {
         await api.rejectSwap(id, reason);
-        toast('已驳回', 'success');
+        return '已驳回';
       },
     });
     return;
@@ -2956,12 +3297,12 @@ $('#workspace').addEventListener('click', async (e) => {
     if (!acc) return;
     openConfirmDialog({
       title: `标记失联 · ${acc.label}`,
-      message: '将中止当前租约并锁定该账号，之后需重新登录。',
+      message: accountSummary(acc) + '。将中止当前租约并锁定该账号，之后需重新登录。',
       confirmLabel: '确认',
       withReason: true,
       onConfirm: async (reason) => {
         await api.markAccountLost(acc.id, reason);
-        toast('已标记失联', 'success');
+        return accountSummary(acc) + ' 已标记失联';
       },
     });
     return;
@@ -2973,11 +3314,11 @@ $('#workspace').addEventListener('click', async (e) => {
     if (!acc) return;
     openConfirmDialog({
       title: `删除 · ${acc.label}`,
-      message: '永久删除该账号及相关记录，不可撤销。',
+      message: accountSummary(acc) + '。永久删除该账号及相关记录，不可撤销。',
       confirmLabel: '删除',
       onConfirm: async () => {
         await api.deleteAccount(acc.id);
-        toast('已删除', 'success');
+        return accountSummary(acc) + ' 已删除';
       },
     });
     return;
@@ -3000,15 +3341,7 @@ $('#workspace').addEventListener('click', async (e) => {
   if (poolDelBtn) {
     const p = snap.pools.find((x) => x.id === poolDelBtn.dataset.poolDel);
     if (!p) return;
-    openConfirmDialog({
-      title: `删除 · ${p.name}`,
-      message: '仅删除编组，不影响池内账号与授权。',
-      confirmLabel: '删除',
-      onConfirm: async () => {
-        await api.deletePool(p.id);
-        toast('已删除', 'success');
-      },
-    });
+    deletePool(p);
     return;
   }
 
@@ -3018,13 +3351,13 @@ $('#workspace').addEventListener('click', async (e) => {
     const d = snap.devices.find((x) => x.id === revDevBtn.dataset.devRevoke);
     if (!d) return;
     openConfirmDialog({
-      title: `吊销 · ${d.name}`,
-      message: '立即断开连接并清除该设备上的托管登录，不可恢复。',
+      title: '吊销 · ' + formatDeviceLabel(d, snap.devices, { dangerous: true }),
+      message: buildActionConfirm('revokeDevice', d, snap).message,
       confirmLabel: '吊销',
       withReason: true,
       onConfirm: async (reason) => {
         await api.revokeDevice(d.id, reason);
-        toast('已吊销', 'success');
+        return '云端已吊销 ' + d.id + '，请核对本机清理结果';
       },
     });
     return;
@@ -3036,7 +3369,7 @@ $('#workspace').addEventListener('click', async (e) => {
     setBusy(rotGrantBtn, true, '换号中');
     try {
       const res = await api.rotateGrant(rotGrantBtn.dataset.grantRotate);
-      toast(res.status === 'standby' ? '已替换待命账号' : '已换号并推送', 'success');
+      toast(res.status === 'standby' ? '已替换待命账号' : '云端已变更，设备端结果待核对', 'success');
       await refreshState(true);
     } catch (err) {
       if (err.status === 401) return;
@@ -3050,55 +3383,25 @@ $('#workspace').addEventListener('click', async (e) => {
   const relGrantBtn = e.target.closest('[data-grant-release]');
   if (relGrantBtn) {
     const gid = relGrantBtn.dataset.grantRelease;
-    const gKind = relGrantBtn.dataset.grantKind;
-    const hosting = relGrantBtn.dataset.grantHosting === '1';
-
-    if (gKind === 'share') {
-      openConfirmDialog({
-        title: '收回授权',
-        message: '将停止推送并清除该设备上的托管登录。',
-        confirmLabel: '收回',
-        onConfirm: async () => {
-          await api.releaseGrant(gid, false);
-          toast('已收回', 'success');
-        },
-      });
-    } else {
-      openModal(
-        '归还租约',
-        `
-          <div class="form-stack">
-            <p>${hosting ? '托管已连接，建议优雅归还，自动回传凭据并恢复空闲。' : '托管未连接，优雅归还将在重新连接后执行。强制收回会标记账号失联。'}</p>
-            <div id="rel-err" class="form-error" hidden></div>
-          </div>
-        `,
-        `<button type="button" class="btn" id="rel-cancel">取消</button>
-         <button type="button" class="btn btn--ghost-danger" id="rel-force">强制收回</button>
-         <button type="button" class="btn btn--primary" id="rel-graceful">优雅归还</button>`
-      );
-      $('#rel-cancel').addEventListener('click', closeModal);
-      const runRelease = async (force, btn) => {
-        const errEl = $('#rel-err');
-        errEl.hidden = true;
-        setBusy(btn, true, '处理中…');
-        try {
-          const res = await api.releaseGrant(gid, force);
-          toast(res.status === 'returning' ? '已下发归还指令，等待设备回传确认' : '已强制收回并标记账号失联', 'success');
-          if (btn.isConnected) closeModal();
-          await refreshState(true);
-        } catch (err) {
-          errEl.textContent = err.message;
-          errEl.hidden = false;
-        } finally {
-          setBusy(btn, false);
-        }
-      };
-      $('#rel-graceful').addEventListener('click', (ev) => runRelease(false, ev.currentTarget));
-      $('#rel-force').addEventListener('click', (ev) => runRelease(true, ev.currentTarget));
-    }
+    const grant = snap.grants.find(g => g.id === gid);
+    if (!grant) return;
+    const confirm = buildActionConfirm('release', grant, snap);
+    const release = force => saveModal(() => api.releaseGrant(gid, { force, expectedStatus: confirm.expectedStatus }),
+      res => gid + ' · ' + (grant.status === 'standby' ? '已收回待命授权，不影响当前登录。' :
+        interpretDeliveryOutcome(res, 'release').message) + (res.deliveryState ? ' · ' + res.deliveryState : ''));
+    openModal(confirm.title, `<p class="review-copy">${esc(confirm.message)}<br>${esc(gid)}</p>`,
+      `<button class="btn" data-modal-cancel>取消</button>
+       ${grant.kind === 'lease' ? '<button id="rel-force" class="btn btn--danger">强制收回…</button>' : ''}
+       <button class="btn btn--primary" id="rel-ok">${esc(confirm.title)}</button>`);
+    $('#rel-ok').onclick = () => release(false);
+    if ($('#rel-force')) $('#rel-force').onclick = () => {
+      const force = buildActionConfirm('forceRelease', grant, snap);
+      openModal(force.title, `<p class="review-copy">${esc(force.message)}</p>`,
+        '<button class="btn" data-modal-cancel>取消</button><button id="force-ok" class="btn btn--danger">确认强制收回</button>');
+      $('#force-ok').onclick = () => release(true);
+    };
   }
 });
-
 
 // --- Platform error inbox ---
 const reportNames = { manual: '反馈', crash: '崩溃', error: '错误' };
@@ -3108,9 +3411,10 @@ function options(labels, selected) {
   return Object.entries(labels).map(([v, label]) => `<option value="${v}" ${v === selected ? 'selected' : ''}>${label}</option>`).join('');
 }
 async function refreshErrorSummary() {
+  const current = state.snap;
   try {
     const { newReports, openServerErrors } = await api.errorLogs('error-logs/summary');
-    if (state.snap?.role !== 'platform') return;
+    if (current !== state.snap || state.snap?.role !== 'platform') return;
     const badge = $('#nav-error-count');
     badge.textContent = newReports + openServerErrors;
     badge.hidden = !(newReports + openServerErrors);
@@ -3134,36 +3438,45 @@ function renderErrors() {
       <button class="segmented__item is-active">客户端上报 (<span id="report-count">…</span>)</button>
       <button class="segmented__item">服务端错误 (<span id="server-count">…</span>)</button>
     </div>
+    ${tenantFilter('report-tenant', draft('reports', { offset: 0 }).tenantId)}
     <input type="search" class="input input--search" id="error-search" placeholder="搜索报错…">
     <select class="input" aria-label="状态" id="error-filter"></select>
     <select class="input" aria-label="类型" id="error-kind">${options({'':'全部类型', ...reportNames})}</select>
     </div></div><div id="error-list"></div></div>`;
   const slot = $('#error-list'), search = $('#error-search'), filter = $('#error-filter'), kind = $('#error-kind');
   const tabs = [...$('#error-tabs').children];
-  let client = true, sequence = 0, timer, rows = [];
+  const tenant = $('#report-tenant');
+  const view = draft('inbox', { tab: 0 });
+  let client, filters, timer;
   function selectTab(i) {
+    clearTimeout(timer);
+    detailRequests.abort();
+    view.tab = i;
     tabs.forEach((b, j) => b.classList.toggle('is-active', i === j));
     client = i === 0;
-    filter.innerHTML = options(client ? { '':'全部状态', ...reportStates } : { all:'全部状态', open:'未处理', resolved:'已处理' });
-    kind.hidden = !client;
-    rows = [];
+    filters = draft(client ? 'reports' : 'server', { offset: 0 });
+    filter.innerHTML = options(client ? { '':'全部状态', ...reportStates } : { all:'全部状态', open:'未处理', resolved:'已处理' }, filters.status);
+    kind.hidden = tenant.hidden = !client;
+    kind.value = filters.kind || '';
+    search.value = filters.q || '';
+    slot.replaceChildren();
     load();
   }
-  async function load(more = false) {
-    const seq = ++sequence;
-    const query = new URLSearchParams({ q:search.value.trim(), limit:100 });
-    if (client) {
-      query.set('status', filter.value);
-      query.set('kind', kind.value);
-      if (more) query.set('before', rows.at(-1).createdAt + ',' + rows.at(-1).id);
-    } else query.set('state', filter.value);
+  async function load() {
+    if (!slot.isConnected || search.dataset.composing) return;
+    const task = historyRequests.next(client ? 'reports' : 'server');
     const path = client ? 'client-reports' : 'server-errors';
     try {
-      const page = await api.errorLogs(path + '?' + query);
-      if (seq !== sequence || !slot.isConnected) return;
-      rows = more ? rows.concat(page) : page;
+      const page = client ? await api.listReports(pageQuery(filters), task) :
+        await api.errorLogs(path + '?' + new URLSearchParams({ q: search.value.trim(), state: filter.value, limit: 100 }));
+      if (!historyRequests.isCurrent(task) || !slot.isConnected) return;
+      if (client && filters.offset && filters.offset >= page.total) {
+        filters.offset = Math.max(0, Math.ceil(page.total / pageSize) - 1) * pageSize;
+        return load();
+      }
+      const rows = client ? page.items : page;
       const columns = client ? ['编号','类型','标题','租户 / 设备','版本 / 系统','状态','时间'] : ['级别','组件','消息','次数','首次出现','最近出现','状态'];
-      slot.innerHTML = rows.length ? `<div class="table-wrap"><table><thead><tr>${columns.map(c => `<th>${c}</th>`).join('')}</tr></thead><tbody>${rows.map(r => {
+      const table = rows.length ? `<div class="table-wrap"><table><thead><tr>${columns.map(c => `<th>${c}</th>`).join('')}</tr></thead><tbody>${rows.map(r => {
         const id = r.id || r.fingerprint;
         const title = r.title || r.description || r.message || '无标题';
         const type = client ? reportNames[r.kind] : r.level === 'panic' ? '崩溃' : '错误';
@@ -3176,44 +3489,68 @@ function renderErrors() {
             <td>${esc(r.appVersion)} / ${esc(r.os)}</td><td>${reportStates[r.status]}</td><td>${errorTime(r.createdAt)}</td>` :
           `<td>${r.count}</td><td>${errorTime(r.firstSeen)}</td><td>${errorTime(r.lastSeen)}</td><td>${serverState(r)}</td>`}</tr>`;
       }).join('')}</tbody></table></div>` : '<div class="empty"><div class="empty__title">暂无记录</div></div>';
-      if (client && page.length === 100) {
-        const moreBtn = document.createElement('button');
-        moreBtn.className = 'btn';
-        moreBtn.textContent = '加载更多';
-        moreBtn.onclick = () => load(true);
-        slot.append(moreBtn);
-      }
+      preserveView(() => { slot.innerHTML = table + (client ? pager(page.total, filters.offset) : ''); });
       slot.onclick = e => {
+        if (client && movePage(e, filters, load)) return;
         const id = e.target.closest('[data-error]')?.dataset.error;
         if (id) openError(path + '/' + encodeURIComponent(id), client, slot);
       };
       slot.onkeydown = e => { if (e.key === 'Enter' && e.target.dataset.error) e.target.click(); };
-    } catch (err) { if (slot.isConnected) toast(err.message, 'error'); }
+    } catch (err) {
+      if (historyRequests.isCurrent(task) && slot.isConnected) toast(err.message, 'error');
+    }
   }
-  slot.refresh = (force = false) => { if (force || rows.length <= 100) load(); };
+  slot.refresh = load;
   tabs.forEach((b,i) => { b.onclick = () => selectTab(i); });
-  search.oninput = () => { clearTimeout(timer); timer = setTimeout(() => load(), 250); };
-  filter.onchange = kind.onchange = () => load();
-  selectTab(0);
+  function changed(e) {
+    if (e.isComposing) return;
+    clearTimeout(timer);
+    historyRequests.abort();
+    detailRequests.abort();
+    Object.assign(filters, { offset: 0, q: search.value, status: filter.value,
+      kind: client ? kind.value : '', tenantId: client ? tenant.value : '' });
+    timer = setTimeout(load, e.target === search ? 250 : 0);
+  }
+  search.oninput = search.oncompositionend = changed;
+  tenant.onchange = filter.onchange = kind.onchange = changed;
+  selectTab(view.tab);
+}
+
+export function reportChanges(base, values) {
+  const patch = { expectedVersion: base.version };
+  for (const key of ['status', 'adminNote']) {
+    if (values[key] !== (base[key] || '')) patch[key] = values[key];
+  }
+  return patch;
+}
+
+function occurredText(value) {
+  const ms = Date.parse(value);
+  if (!value || !Number.isFinite(ms)) return '未提供有效时间';
+  return fmtDateTime(new Date(ms).toISOString()) + (ms > clock.now() + 300000 ? '（客户端时间偏快）' : '');
 }
 
 async function openError(path, client, slot) {
+  const task = detailRequests.next(path);
   try {
     const r = await api.errorLogs(path);
-    if (!slot.isConnected || modal.open) return;
+    if (!detailRequests.isCurrent(task) || !slot.isConnected || modal.open) return;
+    const draftKey = 'note:' + path;
+    const local = drafts.get(draftKey);
     const p = r.payload || {}, d = p.diagnostics || {};
     const block = (title, value, id, filter = '') => value ? `<details><summary>${title}</summary>
       ${filter} <button class="btn" data-copy="${id}">复制</button><pre id="${id}" class="mono">${esc(value)}</pre></details>` : '';
     const stack = block('崩溃栈', p.crash?.stack || r.stack, 'error-stack');
     const logs = block('客户端日志', p.logs, 'error-logs', `<select id="log-level" aria-label="日志级别">${options({'':'全部级别', ERROR:'错误', WARN:'警告', INFO:'信息'})}</select>`);
     const json = value => value && JSON.stringify(value, null, 2);
-    const details = client ? `<div class="toolbar">${reportNames[r.kind]} · ${errorTime(r.createdAt)}
-      <select class="input" aria-label="处理状态" id="report-status">${options(reportStates,r.status)}</select></div>
+    const details = client ? `<div class="toolbar">${reportNames[r.kind]} · 服务端接收 ${errorTime(r.createdAt)} · 客户端报告发生时间 ${esc(occurredText(p.occurredAt))}
+      <select class="input" aria-label="处理状态" id="report-status">${options(reportStates,local?.status ?? r.status)}</select></div>
       <strong>${esc(r.title)}</strong><pre>${esc(r.description || '未填写描述')}</pre>
       <div>联系方式　${esc(r.contact || '未填写')}</div>
       <div>环境　${esc([r.appVersion,r.os,r.arch,r.tenantId || '未验证',r.deviceId,d.connection,d.lifecycle?.intent,d.authMode].filter(Boolean).join(' / '))}</div>
       ${stack}${logs}${block('界面错误',json(p.uiErrors),'error-ui')}${block('诊断信息',json(d),'error-data')}
-      <label class="field">管理员备注<textarea class="input" maxlength="4000" id="report-note">${esc(r.adminNote)}</textarea></label>` :
+      <label class="field">管理员备注<textarea class="input" maxlength="4000" id="report-note">${esc(local?.adminNote ?? r.adminNote)}</textarea></label>
+      <div class="review-copy" id="report-version" role="status"></div>` :
       `<div>${serverState(r)} · 共 ${r.count} 次 · ${errorTime(r.lastSeen)}</div><pre>${esc(r.message)}</pre>${stack}${block('最近上下文', r.context, 'error-context')}`;
     openModal(client ? r.id : '服务端错误 · ' + r.component, `<div class="form-stack">${details}</div>`,
       `<button class="btn btn--danger" id="error-delete">删除</button>
@@ -3226,24 +3563,96 @@ async function openError(path, client, slot) {
     if (logs) $('#log-level').onchange = e => {
       $('#error-logs').textContent = p.logs.split('\n').filter(l => !e.target.value || l.includes(' ' + e.target.value + ' ')).join('\n');
     };
-    $('#error-delete').onclick = () => openConfirmDialog({ title:'删除记录', message:'删除后无法恢复，确定继续吗？', confirmLabel:'删除',
-      onConfirm: async () => { await api.errorLogs(path,'DELETE'); renderErrorsAfterAction(); } });
-    const save = $('#error-save');
-    if (save) save.onclick = async () => {
-      setBusy(save, true, '保存中…');
-      try {
-        if (client) await api.errorLogs(path, 'PATCH', { status:$('#report-status').value, adminNote:$('#report-note').value });
-        else await api.errorLogs(path + '/resolve','POST',{});
-        if (save.isConnected) closeModal();
-        renderErrorsAfterAction();
-      } catch (err) { toast(err.message, 'error'); }
-      finally { setBusy(save, false); }
-    };
-    function renderErrorsAfterAction() {
-      if (!slot.isConnected) return;
-      slot.refresh(true);
-      refreshErrorSummary();
+    let base = r;
+    const values = () => ({ status: $('#report-status').value, adminNote: $('#report-note').value });
+    function showVersion(conflict) {
+      const el = $('#report-version');
+      el.classList.toggle('form-error', conflict);
+      el.textContent = '服务端版本 ' + base.version + (conflict
+        ? ' 已变化。本地草稿已保留，请对照后再保存。\n远端状态 ' + reportStates[base.status] + '\n远端备注 ' + (base.adminNote || '空') : '');
     }
-  } catch (err) { toast(err.message, 'error'); }
+    if (client) {
+      const remember = () => {
+        const patch = reportChanges(base, values());
+        if (Object.keys(patch).length === 1) drafts.delete(draftKey);
+        else drafts.set(draftKey, patch);
+      };
+      $('#report-note').oninput = $('#report-status').onchange = remember;
+      showVersion(!!local && local.expectedVersion !== base.version);
+    }
+    const del = $('#error-delete'), save = $('#error-save');
+    const back = document.createElement('button');
+    back.className = 'btn';
+    back.textContent = '返回详情';
+    modalFoot.append(back);
+    function deleting(active) {
+      back.hidden = !active;
+      if (save) save.hidden = active;
+      del.textContent = active ? '确认永久删除' : '删除';
+      modalBody.inert = active;
+      dialogs.announce(active ? '删除后无法恢复，确定继续吗？' : '');
+      (active ? back : del).focus();
+    }
+    back.hidden = true;
+    back.onclick = () => deleting(false);
+    function escape(e) {
+      if (!back.isConnected || back.hidden || dialogs.pending || (e.type === 'keydown' && e.key !== 'Escape')) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      deleting(false);
+    }
+    modal.addEventListener('keydown', escape, { capture: true, signal: task.signal });
+    modal.addEventListener('cancel', escape, { capture: true, signal: task.signal });
+    async function change(remove) {
+      const patch = client && !remove && reportChanges(base, values());
+      if (patch && Object.keys(patch).length === 1) return dialogs.announce('没有待保存的更改');
+      const result = await dialogs.runPending(async (_, token) => {
+        if (!remove) return client ? api.errorLogs(path, 'PATCH', patch) : api.errorLogs(path + '/resolve', 'POST', {});
+        // DELETE has no conditional-write parameter. Refuse known stale details.
+        if (client) {
+          const latest = await api.errorLogs(path);
+          token.signal.throwIfAborted();
+          if (latest.version !== base.version) {
+            throw Object.assign(new Error('报告已变更，未删除，请重新确认。'), { status: 409 });
+          }
+        }
+        return api.errorLogs(path, 'DELETE');
+      });
+      if (result?.ok) {
+        drafts.delete(draftKey);
+        if (slot.isConnected) slot.refresh();
+        refreshErrorSummary();
+      } else if (result?.error?.status === 409 && client) {
+        const request = dialogs.nextTask();
+        del.disabled = true;
+        save.disabled = true;
+        try {
+          const latest = await api.errorLogs(path);
+          dialogs.update(request, () => {
+            const edits = reportChanges(base, values());
+            if (!('status' in edits)) $('#report-status').value = latest.status;
+            if (!('adminNote' in edits)) $('#report-note').value = latest.adminNote || '';
+            base = latest;
+            $('#report-note').oninput();
+            showVersion(true);
+            del.disabled = save.disabled = false;
+          });
+        } catch {
+          dialogs.announce('无法读取最新版本，草稿已保留，请重新打开详情。', request);
+        }
+      }
+    }
+    del.onclick = () => {
+      if (back.hidden) return deleting(true);
+      deleting(false);
+      change(true);
+    };
+    if (save) save.onclick = () => change(false);
+  } catch (err) {
+    if (detailRequests.isCurrent(task)) toast(err.message, 'error');
+  }
 }
-boot();
+boot().finally(() => {
+  const notice = consumeSessionChangeNotice();
+  if (notice) toast(notice, 'error');
+});
