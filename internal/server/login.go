@@ -58,12 +58,15 @@ func (s *Server) prepareLogin(ctx context.Context, f *loginFlow, pool poolOption
 			return m.fail(f, "starting", loginStoreError(err))
 		}
 		work.generation = card.Generation
-		ends, err := time.Parse(time.RFC3339, card.EndsAt)
-		if err != nil {
-			return m.fail(f, "starting", loginStoreError(err))
-		}
-		if ends.Before(deadline) {
-			deadline = ends
+		// A card in stock has no end yet.
+		if card.EndsAt != "" {
+			ends, err := time.Parse(time.RFC3339, card.EndsAt)
+			if err != nil {
+				return m.fail(f, "starting", loginStoreError(err))
+			}
+			if ends.Before(deadline) {
+				deadline = ends
+			}
 		}
 	} else if f.target.reauthID != "" {
 		var err error

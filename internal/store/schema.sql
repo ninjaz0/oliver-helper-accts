@@ -31,8 +31,20 @@ CREATE TABLE IF NOT EXISTS tenants (
     -- 1 = this user may also sign in to the web Admin Console (platform role).
     -- Never grants anything to desktop devices.
     is_admin INTEGER NOT NULL DEFAULT 0,
+    -- Set once at registration. invited_by is empty for official codes.
+    invited_by TEXT NOT NULL DEFAULT '',
+    invite_code TEXT NOT NULL DEFAULT '',
+    price_group TEXT NOT NULL DEFAULT '',
+    -- 0, or until when the current password is a temporary one.
+    temp_password_until INTEGER NOT NULL DEFAULT 0,
+    -- Two-step codes of administrators.
+    enc_totp BLOB,
+    totp_ready INTEGER NOT NULL DEFAULT 0,
+    totp_last INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_tenants_price_group ON tenants(price_group) WHERE price_group<>'';
+CREATE INDEX IF NOT EXISTS idx_tenants_invited ON tenants(invited_by) WHERE invited_by<>'';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_username ON tenants(username) WHERE username <> '';
 
 CREATE TABLE IF NOT EXISTS pools (
@@ -205,7 +217,14 @@ CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
     role TEXT NOT NULL CHECK(role IN ('platform','tenant')),
     tenant_id TEXT NOT NULL DEFAULT '',
-    expires_at INTEGER NOT NULL
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    seen_at INTEGER NOT NULL DEFAULT 0,
+    -- When the second factor was last proved; needed for changes to money.
+    verified_at INTEGER NOT NULL DEFAULT 0,
+    ip TEXT NOT NULL DEFAULT '',
+    agent TEXT NOT NULL DEFAULT '',
+    restricted TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
 
@@ -307,13 +326,16 @@ CREATE TABLE IF NOT EXISTS exclusive_accounts (
     at_expires_at INTEGER NOT NULL DEFAULT 0,
     authorized_at INTEGER NOT NULL DEFAULT 0,
     needs_relogin INTEGER NOT NULL DEFAULT 0,
-    -- 0 after an interactive login until a complete quota sample confirms it.
+    -- Retired: a saved login is enough to deliver a card.
     login_verified INTEGER NOT NULL DEFAULT 0,
     quota_json TEXT NOT NULL DEFAULT '',
     quota_updated_at INTEGER NOT NULL DEFAULT 0,
     quota_error TEXT NOT NULL DEFAULT '',
     sample_id TEXT NOT NULL DEFAULT '',
-    checked_at INTEGER NOT NULL DEFAULT 0
+    checked_at INTEGER NOT NULL DEFAULT 0,
+    -- Service starts at delivery. Until then ends_at is a far-future placeholder.
+    service_days INTEGER NOT NULL DEFAULT 28 CHECK(service_days>0),
+    service_started_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_exclusive_owner ON exclusive_accounts(tenant_id, ends_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_exclusive_identity ON exclusive_accounts(chatgpt_account_id, chatgpt_user_id)

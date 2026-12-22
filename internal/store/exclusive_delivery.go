@@ -370,8 +370,8 @@ func (s *Store) commitExclusive(tx *sql.Tx, tenant, refresh string, notify bool)
 		if err != nil {
 			return err
 		}
-		ev.Refresh = refresh != "" && target.ID == refresh && d.enabled
-		if notify || switched || ev.Previous.ID != "" || ev.Current.ID != "" {
+		ev.Refresh = ev.Refresh || refresh != "" && target.ID == refresh && d.enabled
+		if notify || switched || ev.Refresh || ev.Previous.ID != "" || ev.Current.ID != "" {
 			events = append(events, ev)
 		}
 	}
@@ -413,6 +413,14 @@ func (s *Store) reconcileExclusiveTx(tx *sql.Tx, tenant, device string, enabled 
 	status := GrantStatusActive
 	if !enabled {
 		status = GrantStatusStandby
+	}
+	if old.ID != "" && old.AccountID == target.ID && old.Status == status && old.EndsAt > now && old.EndsAt != target.endsUnix {
+		// A renewal keeps the login on the computer and only moves its end.
+		if err = requireOne(tx.Exec(`UPDATE grants SET ends_at=? WHERE id=? AND status=?`, target.endsUnix, old.ID, old.Status)); err != nil {
+			return ev, err
+		}
+		ev.Refresh = true
+		return ev, bumpDevice(tx, device)
 	}
 	if old.ID != "" {
 		if old.AccountID == target.ID && old.EndsAt == target.endsUnix && old.Status == status {

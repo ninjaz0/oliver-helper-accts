@@ -236,6 +236,7 @@ func (e *egressEnv) get(session, path string, status int) (string, http.Header) 
 	e.t.Helper()
 	req := httptest.NewRequest(http.MethodGet, path, nil)
 	if session != "" {
+		req.Header.Set("X-User-Active", "1")
 		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
 	}
 	w := httptest.NewRecorder()

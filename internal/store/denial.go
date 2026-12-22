@@ -15,7 +15,12 @@ func (e *CodedError) Error() string { return e.Err.Error() }
 func (e *CodedError) Unwrap() error { return e.Err }
 
 func conflict(code, message string) error {
-	return &CodedError{Code: code, Err: fmt.Errorf("%w: %s", ErrConflict, message)}
+	return coded(ErrConflict, code, message)
+}
+
+// coded adds a stable code that a page can act on.
+func coded(kind error, code, message string) error {
+	return &CodedError{Code: code, Err: fmt.Errorf("%w: %s", kind, message)}
 }
 
 func DenialCode(err error) string {

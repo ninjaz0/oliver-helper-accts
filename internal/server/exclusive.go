@@ -96,11 +96,11 @@ func (s *Server) handleExclusiveAssign(w http.ResponseWriter, r *http.Request, a
 		TenantID string `json:"tenantId"`
 		SampleID string `json:"sampleId"`
 	}
-	if !decodeStrictJSON(w, r, &body, "请选择用户并核验对应额度") {
+	if !decodeStrictJSON(w, r, &body, "请选择要分配的用户") {
 		return
 	}
-	if body.TenantID == "" || body.SampleID == "" {
-		writeErr(w, http.StatusBadRequest, "请选择用户并核验对应额度")
+	if body.TenantID == "" {
+		writeErr(w, http.StatusBadRequest, "请选择要分配的用户")
 		return
 	}
 	if err := s.store.AssignExclusive(r.PathValue("id"), body.TenantID, body.SampleID, a.actor()); err != nil {

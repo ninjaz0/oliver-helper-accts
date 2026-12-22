@@ -53,6 +53,8 @@ type Config struct {
 	Egress *EgressConfig
 	// UsageFailed reports that the usage store exists but could not be opened.
 	UsageFailed bool
+	// Payments is the top-up channel (nil = users cannot top up themselves).
+	Payments PaymentChannel
 }
 
 // Server ties together Store, OAuth Client, Coordinator, Hub, and embedded Web UI.
@@ -85,6 +87,9 @@ type Server struct {
 	radarMu             sync.Mutex
 	radarAttempt        time.Time
 	egress              *egressServer
+	puzzles             *puzzles
+	pay                 PaymentChannel
+	shopWake            chan struct{}
 }
 
 func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub.Hub, cfg Config) *Server {
@@ -118,6 +123,9 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		usageLimits:    newUsageLimiter(),
 		budgetWake:     make(chan struct{}, 1),
 		egress:         newEgressServer(cfg.Egress),
+		puzzles:        newPuzzles(),
+		pay:            cfg.Payments,
+		shopWake:       make(chan struct{}, 1),
 		radarClient:    &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
 }
@@ -166,6 +174,7 @@ func (s *Server) sessionHash(rawToken string) string {
 
 type authCtx struct {
 	session string
+	info    store.SessionInfo
 	role    string // "platform" | "tenant"
 	// tenantID scopes every store query: always "" for platform sessions.
 	tenantID   string
@@ -248,6 +257,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
 	mux.HandleFunc("GET /api/auth/me", s.requireAuth(false, s.handleMe))
+
+	s.registerAuthRoutes(mux)
+	s.registerShopRoutes(mux)
 
 	// Snapshot
 	mux.HandleFunc("GET /api/state", s.requireAuth(false, s.handleState))
@@ -391,87 +403,112 @@ func (s *Server) requireAuth(platformOnly bool, next func(http.ResponseWriter, *
 		}
 		a := sessionIdentity(role, tenantID, tenantName)
 		a.session = session
-		next(w, r, a)
+		if s.allowSession(w, r, &a) {
+			next(w, r, a)
+		}
 	}
+}
+
+func (s *Server) isAdminKey(key string) bool {
+	return subtle.ConstantTimeCompare([]byte(store.HashSHA256(strings.TrimSpace(key))), []byte(s.adminKeyHash)) == 1
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Key      string `json:"key"`
-		Username string `json:"username"`
-		Password string `json:"password"`
+		Key       string `json:"key"`
+		Username  string `json:"username"`
+		Password  string `json:"password"`
+		Code      string `json:"code"`      // two-step code of an administrator
+		Challenge string `json:"challenge"` // a solved puzzle, when asked for
+		Answer    string `json:"answer"`
 	}
 	if !decodeJSON(w, r, &body, 8192) {
 		return
 	}
-	var role, tenantID, tenantName string
-	var tenantKeyVersion int64
-	if strings.TrimSpace(body.Username) != "" {
-		tid, tname, tstatus, tkv, tadmin, err := s.store.LookupTenantByCredentials(body.Username, body.Password)
-		if err != nil {
-			if !errors.Is(err, store.ErrNotFound) {
-				writeErr(w, 503, "暂时无法核验账号，请稍后重试")
-				return
-			}
-			writeErr(w, http.StatusUnauthorized, "账号或密码错误")
-			return
-		}
-		// Tenants never expire; only an administrator suspension blocks login.
-		if tstatus != "active" {
-			writeErr(w, http.StatusForbidden, "该账号已被暂停，请联系管理员")
-			return
-		}
-		// An is_admin user signs into a platform session that still records
-		// their own tenant identity. Desktop device login never sees this.
-		role = "tenant"
-		if tadmin {
-			role = "platform"
-		}
-		tenantID = tid
-		tenantName = tname
-		tenantKeyVersion = tkv
-	} else {
+	src := s.loginSource(r)
+	if strings.TrimSpace(body.Username) == "" {
 		// Key login is reserved for the platform admin key; tenants sign in with username + password.
-		keyHash := store.HashSHA256(strings.TrimSpace(body.Key))
-		if subtle.ConstantTimeCompare([]byte(keyHash), []byte(s.adminKeyHash)) != 1 {
+		wait, err := s.store.AdmitAdminKey(src)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		if wait > 0 {
+			tooMany(w, wait)
+			return
+		}
+		ok := s.isAdminKey(body.Key)
+		if err := s.store.AdminKeyResult(src, ok); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		if !ok {
 			writeErr(w, http.StatusUnauthorized, "管理密钥无效")
 			return
 		}
+		s.openSession(w, r, "platform", "", 0, "", true)
+		return
+	}
+	solved := body.Challenge != "" && s.puzzles.solved(body.Challenge, body.Answer)
+	if !s.admitLogin(w, body.Username, src, solved, false) {
+		return
+	}
+	tid, _, status, version, admin, err := s.store.LookupTenantByCredentials(body.Username, body.Password)
+	if errors.Is(err, store.ErrNotFound) {
+		_ = s.store.RecordAuth(body.Username, "web", false, src, r.UserAgent())
+		writeErr(w, http.StatusUnauthorized, "账号或密码错误")
+		return
+	}
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	// Tenants never expire; only an administrator suspension blocks login.
+	if status != "active" {
+		writeErr(w, http.StatusForbidden, "该账号已被暂停，请联系管理员")
+		return
+	}
+	temporary, err := s.store.MustChangePassword(tid)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	// An is_admin user signs into a platform session that still records
+	// their own tenant identity. Desktop device login never sees this.
+	role, restricted, verified := "tenant", "", false
+	if admin {
 		role = "platform"
-	}
-
-	if old, err := r.Cookie(sessionCookieName); err == nil && old.Value != "" {
-		if err := s.endBrowserSession(s.sessionHash(old.Value)); err != nil {
+		ready, err := s.store.HasTOTP(tid)
+		if err != nil {
 			writeStoreErr(w, err)
 			return
 		}
-	}
-	rawTok := store.NewSecret()
-	if tenantID != "" {
-		create := s.store.CreateTenantSession
-		if role == "platform" {
-			create = s.store.CreateAdminTenantSession
-		}
-		if err := create(s.sessionHash(rawTok), tenantID, tenantKeyVersion, 12*time.Hour); err != nil {
-			writeStoreErr(w, err)
+		switch {
+		case !ready:
+			restricted = store.RestrictTOTP
+		case strings.TrimSpace(body.Code) == "":
+			// The password was right. The attempt stays counted until the
+			// code is right too, so codes cannot be guessed freely.
+			writeCode(w, http.StatusUnauthorized, "totp_required", "请输入两步验证码")
 			return
-		}
-	} else {
-		if err := s.store.CreateSession(s.sessionHash(rawTok), role, tenantID, 12*time.Hour); err != nil {
-			writeStoreErr(w, err)
-			return
+		default:
+			if err := s.store.CheckTOTP(tid, body.Code); err != nil {
+				_ = s.store.RecordAuth(body.Username, "web", false, src, r.UserAgent())
+				writeStoreErr(w, err)
+				return
+			}
+			verified = true
 		}
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    rawTok,
-		Path:     "/",
-		MaxAge:   12 * 3600,
-		HttpOnly: true,
-		Secure:   s.secureRequest(r),
-		SameSite: http.SameSiteStrictMode,
-	})
-	s.handleMe(w, r, sessionIdentity(role, tenantID, tenantName))
+	if temporary {
+		restricted = store.RestrictPassword
+	}
+	if err := s.store.LoginSucceeded(body.Username, src); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	_ = s.store.RecordAuth(body.Username, "web", true, src, r.UserAgent())
+	s.openSession(w, r, role, tid, version, restricted, verified)
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -502,6 +539,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, a authCtx) {
 		"tenantName":   tname,
 		"selfTenantId": tid,
 		"actor":        a.actor(),
+		"restricted":   a.info.Restricted, // what has to be done first, if anything
 	})
 }
 
@@ -974,6 +1012,9 @@ func (s *Server) handleTenantCreate(w http.ResponseWriter, r *http.Request, a au
 	if !decodeJSON(w, r, &body, 16384) {
 		return
 	}
+	if body.IsAdmin != nil && *body.IsAdmin && !s.fresh(w, a) {
+		return
+	}
 	pools, err := parseTenantPools(body.Pools)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -1030,6 +1071,16 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if body.Password != "" || body.IsAdmin != nil {
+		admin, err := s.store.IsAdmin(id)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		if (body.Password != "" || *body.IsAdmin != admin) && !s.fresh(w, a) {
+			return
+		}
 	}
 	devices, err := s.store.UpdateTenantWithSync(id, store.TenantInput{
 		UserKind:            body.UserKind,
@@ -1264,17 +1315,23 @@ func (s *Server) handleDeviceRevoke(w http.ResponseWriter, r *http.Request, a au
 	if !decodeJSON(w, r, &body, 8192) {
 		return
 	}
-	_, err := s.store.RevokeDevice(id, a.tenantID, body.Reason, a.actor())
-	if err != nil {
+	if err := s.revokeDevice(id, a.tenantID, body.Reason, a.actor()); err != nil {
 		writeStoreErr(w, err)
 		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) revokeDevice(id, scope, reason, actor string) error {
+	if _, err := s.store.RevokeDevice(id, scope, reason, actor); err != nil {
+		return err
 	}
 	s.endEgressDevice(id)
 	s.hub.Disconnect(id, &hub.ServerMessage{
 		Type:   "revoked",
 		Reason: "设备已被管理员吊销，请清空本地托管凭据",
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	return nil
 }
 
 // --- Grants & Leases ---
@@ -1496,6 +1553,8 @@ func storeErrorResponse(err error) (int, string) {
 	switch {
 	case errors.Is(err, scheduler.ErrImportRefresh):
 		return http.StatusBadGateway, oauth.SanitizeError(err)
+	case errors.Is(err, store.ErrBusy):
+		return http.StatusServiceUnavailable, "登录请求过多，请稍后再试"
 	case errors.Is(err, store.ErrInvalid):
 		return http.StatusBadRequest, cleanErrMsg(err)
 	case errors.Is(err, store.ErrForbidden):

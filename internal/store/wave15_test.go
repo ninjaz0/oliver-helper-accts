@@ -102,16 +102,11 @@ func TestExclusiveConfirmExpiresAtAndConflictCodes(t *testing.T) {
 	if err != nil || !ready.CanAssign {
 		t.Fatalf("expected ready card, got %+v err=%v", ready, err)
 	}
-	wantDeadline := FormatTime(now.Add(45 * time.Second).Unix())
-	if ready.ConfirmExpiresAt != wantDeadline {
-		t.Fatalf("ConfirmExpiresAt = %q, want %q", ready.ConfirmExpiresAt, wantDeadline)
-	}
 	// Non-eligible tenant yields structured tenant_ineligible code.
 	err = s.AssignExclusive(exclID, "tnt_missing", ready.SampleID, "admin:alice")
 	if !errors.Is(err, ErrConflict) || DenialCode(err) != "tenant_ineligible" {
 		t.Fatalf("expected tenant_ineligible, got %v (code=%q)", err, DenialCode(err))
 	}
-	// Eligible exclusive tenant with wrong sampleID yields sample_changed.
 	tntID, err := s.CreateTenant(TenantInput{
 		Name:     "Excl User",
 		Username: "exclu",
@@ -121,21 +116,18 @@ func TestExclusiveConfirmExpiresAtAndConflictCodes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateTenant: %v", err)
 	}
-	err = s.AssignExclusive(exclID, tntID, "wrong-sample", "admin:alice")
-	if !errors.Is(err, ErrConflict) || DenialCode(err) != "sample_changed" {
-		t.Fatalf("expected sample_changed, got %v (code=%q)", err, DenialCode(err))
-	}
-	if err := s.AssignExclusive(exclID, tntID, ready.SampleID, "admin:alice"); err != nil {
+	// Pages from before 0.6 still send the reading they saw. It is ignored.
+	if err := s.AssignExclusive(exclID, tntID, "any", "admin:alice"); err != nil {
 		t.Fatalf("AssignExclusive: %v", err)
 	}
-	// Tenant snapshot must omit ConfirmExpiresAt and show selected (not confirmed) for never-acked device.
+	// Tenant snapshot must show selected (not confirmed) for never-acked device.
 	dev := registerTestDevice(t, s, tntID)
 	snap, err := s.BuildSnapshot("tenant", tntID, "", func(string) bool { return false })
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
-	if len(snap.ExclusiveAccounts) != 1 || snap.ExclusiveAccounts[0].ConfirmExpiresAt != "" {
-		t.Fatalf("tenant snapshot leaked confirmExpiresAt: %+v", snap.ExclusiveAccounts)
+	if len(snap.ExclusiveAccounts) != 1 {
+		t.Fatalf("tenant snapshot: %+v", snap.ExclusiveAccounts)
 	}
 	if len(snap.Devices) != 1 || snap.Devices[0].ID != dev.ID || snap.Devices[0].ExclusiveDeliveryState != "selected" {
 		t.Fatalf("expected exclusiveDeliveryState=selected for unconfirmed device, got %+v", snap.Devices)

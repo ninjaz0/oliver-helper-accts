@@ -37,6 +37,7 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 	"github.com/ninjaz0/oliver-helper-accts/internal/usagestore"
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
+	"github.com/ninjaz0/oliver-helper-accts/internal/zpay"
 )
 
 func loadOrCreateAdminKey(dir string) (string, error) {
@@ -548,7 +549,19 @@ func run() error {
 	if relDir == "" {
 		relDir = filepath.Join(*dataDir, "releases")
 	}
+	channel, err := zpay.New(zpay.Config{
+		PID: os.Getenv("ACCTS_ZPAY_PID"), Key: os.Getenv("ACCTS_ZPAY_KEY"), CID: os.Getenv("ACCTS_ZPAY_CID"),
+		Gateway: os.Getenv("ACCTS_ZPAY_GATEWAY"), PublicURL: os.Getenv("ACCTS_PUBLIC_URL"),
+	})
+	if err != nil {
+		return err
+	}
+	var payments server.PaymentChannel // a nil client must stay a nil interface
+	if channel != nil {
+		payments = channel
+	}
 	srv = server.New(st, oa, coord, h, server.Config{
+		Payments:      payments,
 		AdminKey:      adminKey,
 		AgentEndpoint: strings.TrimRight(pubURL, "/"),
 		TrustProxy:    *trustProxy,
@@ -612,6 +625,7 @@ func run() error {
 	coordWG.Go(func() { srv.RunBudgets(ctx) })
 	coordWG.Go(func() { srv.RunBudgetRadar(ctx) })
 	coordWG.Go(func() { srv.RunEgress(ctx) })
+	coordWG.Go(func() { srv.RunShop(ctx) })
 	coordWG.Go(func() { coord.Run(ctx) })
 	errCh := make(chan error, len(listeners))
 	for _, l := range listeners {

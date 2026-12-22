@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 	"github.com/ninjaz0/oliver-helper-accts/web"
@@ -139,7 +140,15 @@ func TestAdminUserDualIdentityAndDesktopBoundary(t *testing.T) {
 	if code != 200 || resp["role"] != "platform" || resp["tenantId"] != opsID || resp["tenantName"] != "Ops" || resp["ok"] != true {
 		t.Fatalf("admin user login: %d %+v", code, resp)
 	}
-	if code, me := send(ops, http.MethodGet, "/api/auth/me", nil); code != 200 || me["role"] != "platform" || me["tenantId"] != opsID || me["actor"] != "admin:"+opsID || me["selfTenantId"] != opsID {
+	// Without two-step codes the session can only set them up.
+	if code, resp := send(ops, http.MethodGet, "/api/state", nil); code != 403 || resp["code"] != "totp_setup_required" {
+		t.Fatalf("restricted session: %d %+v", code, resp)
+	}
+	_, setup := send(ops, http.MethodPost, "/api/auth/totp/start", map[string]any{})
+	if code, resp := send(ops, http.MethodPost, "/api/auth/totp/confirm", map[string]string{"code": testTOTP(t, setup["secret"].(string), time.Now())}); code != 200 {
+		t.Fatalf("totp setup: %d %+v", code, resp)
+	}
+	if code, me := send(ops, http.MethodGet, "/api/auth/me", nil); code != 200 || me["role"] != "platform" || me["tenantId"] != opsID || me["actor"] != "admin:"+opsID || me["selfTenantId"] != opsID || me["restricted"] != "" {
 		t.Fatalf("me: %d %+v", code, me)
 	}
 	var snap store.DashboardSnapshot
@@ -234,7 +243,7 @@ func TestAdminUserDualIdentityAndDesktopBoundary(t *testing.T) {
 
 	// 5. Re-promoted then suspended: the platform session dies as well.
 	patch(map[string]any{"isAdmin": true})
-	if code, resp := send(ops, http.MethodPost, "/api/auth/login", map[string]string{"username": "ops", "password": "ops-password-1"}); code != 200 || resp["role"] != "platform" {
+	if code, resp := send(ops, http.MethodPost, "/api/auth/login", map[string]string{"code": testTOTP(t, setup["secret"].(string), time.Now().Add(30*time.Second)), "username": "ops", "password": "ops-password-1"}); code != 200 || resp["role"] != "platform" {
 		t.Fatalf("re-promoted login: %d %+v", code, resp)
 	}
 	patch(map[string]any{"status": "suspended"})

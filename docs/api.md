@@ -797,3 +797,30 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
   打开普通审计页时用 `?summary=1`，只返回 `{enabled, hasViews}`。选中「出口 IP 查看记录」后再请求明细。
 
 前两个接口在返回数据前写入审计，写入失败则不返回数据。已打开的页面自动刷新时传 `poll=1`，按会话和目标合并为一条「自动刷新 N 次」，最长一小时写一次。翻页、换用户或换一批设备不算刷新，单独记录。
+
+## 商店、钱包与登录安全
+
+设计和规则见[商店设计](shop/README.md)。金额均为整数分。错误返回 `{"error","code"}`，页面按 `code` 处理。
+
+**错误码**　`insufficient_balance`、`price_changed`、`sold_out`、`limit_reached`、`kind_conflict`、`not_renewable`、`shop_paused`、`invite_invalid`、`username_taken`、`too_many_attempts`（含 `Retry-After`）、`challenge_required`、`totp_required`、`totp_setup_required`、`password_change_required`、`verify_required`。
+
+| 接口 | 说明 |
+| --- | --- |
+| `POST /api/auth/register` | `username`、`password`、`invite`，成功后直接登录 |
+| `POST /api/auth/login` | 新增可选字段 `code`（管理员两步码）、`challenge` 和 `answer`。返回 `restricted`：空、`password` 或 `totp` |
+| `POST /api/auth/password` | `old`、`new`、`logoutDevices` |
+| `GET /api/auth/sessions`、`POST /api/auth/sessions/end-others` | 会话和登录记录，退出其他网页，`devices` 为真时也退出电脑 |
+| `POST /api/auth/verify` | 管理员重新验证，`code` 或 `key`，10 分钟有效 |
+| `POST /api/auth/totp/start`、`/confirm` | 设置两步验证 |
+| `POST /api/tenants/{id}/reset-password`、`/reset-totp` | 人工重置，临时密码只返回一次 |
+| `GET /api/shop`、`GET/POST /api/shop/orders`、`POST /api/shop/orders/{id}/cancel` | 商品（本人价格）、订单、下单（`productId`、`price`、`idem`，续费另需 `parentId`）、取消 |
+| `GET /api/wallet`、`POST /api/wallet/topups`、`GET /api/wallet/topups/{no}`、`POST …/check` | 余额与流水、充值、查询、主动核对 |
+| `GET /api/invite` | 自己的邀请码和返利 |
+| `GET /pay/{no}`、`GET /pay/result` | 支付跳转页和返回页 |
+| `/api/payments/zpay/notify` | ZPAY 通知，成功入账后返回 `success` |
+| `/api/admin/shop/…` | `settings`、`products`（`keepOldPrice`）、`orders/{id}/complete｜reissue｜cancel｜refund`、`wallets/{id}/adjust`、`entries`、`topups/{no}/refund｜refund-result`、`invites`、`groups`、`groups/{id}/members` |
+| `GET /api/admin/alerts`、`POST /api/admin/alerts/seen` | 安全和资金告警 |
+
+**额外验证**　`challenge_required` 附带 `challenge` 和 `bits`。求整数字符串 `answer`，使 `SHA-256(challenge + ":" + answer)` 的前 `bits` 位为 0，再连同账号密码重新提交。每题只能用一次，5 分钟内有效。
+
+删除账号的请求新增 `orderAction`：`reissue`、`refund` 或 `none`。预览返回 `order` 时必填。
