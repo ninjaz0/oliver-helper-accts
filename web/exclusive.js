@@ -42,6 +42,14 @@ export function exclusiveForUser(snap, tenantId, now = Date.now()) {
     a.tenantId === tenantId && a.status !== 'expired' && Date.parse(a.endsAt) > now);
 }
 
+/** The snapshot with a choice that is being saved, or saved but not read back yet. */
+export function exclusiveWithChange(tenant, devices, change) {
+  if (!change) return { tenant, devices };
+  if (!change.deviceId) return { tenant: { ...tenant, exclusiveAutoSwitch: change.enabled }, devices };
+  return { tenant, devices: devices.map((d) => d.id === change.deviceId
+    ? { ...d, exclusiveCurrentId: change.cardId, exclusiveAllExhausted: false } : d) };
+}
+
 /** The active computers that use this card. */
 export function exclusiveDevices(card, devices) {
   return (devices || []).filter((d) => d.status === 'active' && d.exclusiveCurrentId === card.id);

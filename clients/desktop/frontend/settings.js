@@ -252,6 +252,7 @@ function renderAccounts(snap, v) {
   cloudCard.setAttribute('aria-label', title);
   cloudCard.classList.toggle('is-exclusive', !!exclusive);
   cloudCard.setAttribute('role', exclusive ? 'group' : 'list');
+  if (!exclusive) exclusiveCard.hide();
   const cloudNodes = [];
   if (chip) cloudNodes.push(swap.el);
   // Pool budgets never apply to exclusive cards.
@@ -795,6 +796,7 @@ function render() {
     renderNoticeSlot(slot, id === S.tab ? list : [], notices.page, noticeHandlers);
   }
   if (S.tab === 'accounts') renderAccounts(snap, v);
+  else exclusiveCard.hide();
   if (S.tab === 'env') renderEnv(snap, v);
   if (S.tab === 'general') renderGeneral(snap, v);
   swap.render();

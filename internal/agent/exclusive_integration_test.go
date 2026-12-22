@@ -4,14 +4,17 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
@@ -30,6 +33,29 @@ type exclusiveGateway struct {
 	path, personal string
 	dir            string
 	ctx            context.Context
+	hub            *hub.Hub
+	// hold, when set, keeps new streams waiting until it is closed.
+	hold    atomic.Pointer[chan struct{}]
+	waiting atomic.Int64
+}
+
+// holdStreams keeps the computer in its connection attempt until release.
+func (g *exclusiveGateway) holdStreams(t *testing.T) (release func()) {
+	gate := make(chan struct{})
+	release = sync.OnceFunc(func() { g.hold.Store(nil); close(gate) })
+	g.waiting.Store(0)
+	g.hold.Store(&gate)
+	t.Cleanup(release)
+	return release
+}
+
+func (g *exclusiveGateway) waitHeld(t *testing.T) {
+	t.Helper()
+	for until := time.Now().Add(5 * time.Second); g.waiting.Load() == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatal("no connection attempt", g.core.Snapshot().ConnectionState)
+		}
+	}
 }
 
 func (g *exclusiveGateway) call(t *testing.T, method, body string) {
@@ -154,7 +180,19 @@ func newExclusiveGateway(t *testing.T, cards ...string) (*exclusiveGateway, []st
 	h := hub.New()
 	g.sched = scheduler.New(db, oa, h, scheduler.DefaultConfig())
 	srv := server.New(db, oa, g.sched, h, server.Config{AdminKey: "admin-fixture-12345678901234567"})
-	ts := httptest.NewTLSServer(srv.Handler())
+	handler := srv.Handler()
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if gate := g.hold.Load(); gate != nil && r.URL.Path == "/agent/v2/stream" {
+			g.waiting.Add(1)
+			select {
+			case <-*gate:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	g.hub = h
 	t.Cleanup(ts.Close)
 	t.Cleanup(srv.Shutdown)
 	g.tenant, err = db.CreateTenant(store.TenantInput{Name: "demo", Username: "demo", Password: "password-managed-1", MaxDevices: 2, UserKind: "exclusive"}, "platform")
@@ -305,6 +343,44 @@ func TestExclusiveSelectionStartsIdleDevice(t *testing.T) {
 	// Signing in again after a stop needs only one selection.
 	g.call(t, "set_hosting_intent", `{"intent":"auto"}`)
 	g.call(t, "set_exclusive_current", `{"id":"`+b+`"}`)
+	g.wait(t, b, "second")
+}
+
+// A second choice made while the first is still connecting must win. The
+// server has already withdrawn the grant that the connection asks for, and a
+// computer that was stopped gets a standby grant, which nothing else starts.
+func TestExclusiveSelectionReplacesPendingConnection(t *testing.T) {
+	g, ids := newExclusiveGateway(t, "first", "second")
+	a, b := ids[0], ids[1]
+	g.signIn(t, a)
+	g.wait(t, a, "first")
+	g.waitAck(t, a)
+	g.call(t, "stop_hosting", `{}`)
+	g.wait(t, "", "personal")
+	g.call(t, "set_hosting_intent", `{"intent":"auto"}`)
+	release := g.holdStreams(t)
+	g.call(t, "set_exclusive_current", `{"id":"`+a+`"}`)
+	g.waitHeld(t)
+	if s := g.core.Snapshot(); s.ConnectionState != "connecting" {
+		t.Fatal("not connecting", s.ConnectionState)
+	}
+	g.call(t, "set_exclusive_current", `{"id":"`+b+`"}`)
+	release()
+	g.wait(t, b, "second")
+}
+
+// The same choice made while an installed card reconnects.
+func TestExclusiveSelectionWhileReconnecting(t *testing.T) {
+	g, ids := newExclusiveGateway(t, "first", "second")
+	a, b := ids[0], ids[1]
+	g.signIn(t, a)
+	g.wait(t, a, "first")
+	g.waitAck(t, a)
+	release := g.holdStreams(t)
+	g.hub.CloseAll(websocket.StatusServiceRestart, "restart")
+	g.waitHeld(t)
+	g.call(t, "set_exclusive_current", `{"id":"`+b+`"}`)
+	release()
 	g.wait(t, b, "second")
 }
 

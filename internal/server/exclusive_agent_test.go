@@ -117,6 +117,35 @@ func TestExclusiveAgentEndpoints(t *testing.T) {
 			t.Fatal("leak", private)
 		}
 	}
+	// A device cannot read, and fill the audit log with, passwords endlessly.
+	audits := func() int {
+		snap, err := f.store.BuildSnapshot("platform", f.device.TenantID, "", nil)
+		check(err)
+		n := 0
+		for _, row := range snap.AuditLogs {
+			if row.Action == "exclusive.password_view" {
+				n++
+			}
+		}
+		return n
+	}
+	now := time.Now()
+	setLimitClock := func(at time.Time) {
+		f.usageLimits.mu.Lock()
+		defer f.usageLimits.mu.Unlock()
+		f.usageLimits.now = func() time.Time { return at }
+	}
+	setLimitClock(now.Add(time.Hour))
+	before := audits()
+	for range 10 {
+		request(secret, `{"id":"`+id+`","field":"password"}`, 200)
+	}
+	request(secret, `{"id":"`+id+`","field":"password"}`, 429)
+	if n := audits() - before; n != 10 {
+		t.Fatal("audited reads", n)
+	}
+	request(secret, `{"id":"`+id+`","field":"code"}`, 200)
+	setLimitClock(now.Add(2 * time.Hour))
 	_, err = f.store.SaveExclusiveQuota(a, "pro", store.QuotaSnapshot{}, "授权失效", true)
 	check(err)
 	request(current, `{"id":"`+id+`"}`, 409)

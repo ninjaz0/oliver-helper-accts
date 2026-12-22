@@ -1019,6 +1019,7 @@ func (s *Shell) emitQuit(target string) {
 func (s *Shell) shutdownCore() {
 	s.shutdownOnce.Do(func() {
 		s.quitting.Store(true)
+		s.bridge.clip.flush()
 		s.coreCancel()
 		select {
 		case <-s.coreDone:

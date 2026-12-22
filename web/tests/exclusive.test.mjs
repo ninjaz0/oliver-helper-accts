@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createExclusiveAdmin, eligibleUsers, intakePreview, renderExclusiveAdmin } from '../admin/exclusive.js';
 import { api, APIError, watchSessionChanges } from '../api.js';
-import { exclusiveForUser, exclusivePortal, exclusiveQuota, exclusiveSelect } from '../exclusive.js';
+import { exclusiveForUser, exclusivePortal, exclusiveQuota, exclusiveSelect, exclusiveWithChange } from '../exclusive.js';
 
 const email = 'example@example.test';
 const now = Date.parse('2026-05-23T18:00:00Z');
@@ -203,6 +203,17 @@ test('each computer has its own card, and only usable cards can be selected', ()
   assert.match(exclusiveSelect(devices[1], cards, now, true), /<select[^>]*disabled/);
   assert.match(exclusiveSelect(devices[1], [], now), /暂无可用账号/);
   assert.match(renderExclusiveAdmin({ tenants: [tenant], exclusiveAccounts: cards, devices }), /1 台电脑使用/);
+});
+
+test('a choice being saved is shown over an older snapshot', () => {
+  const devices = [{ id: 'd1', status: 'active', exclusiveCurrentId: 'a', exclusiveAllExhausted: true }, { id: 'd2', status: 'active', exclusiveCurrentId: 'a' }];
+  const tenant = { ...user, exclusiveAutoSwitch: false };
+  assert.deepEqual(exclusiveWithChange(tenant, devices), { tenant, devices });
+  const card = exclusiveWithChange(tenant, devices, { deviceId: 'd1', cardId: 'b' });
+  assert.deepEqual(card.devices.map((d) => [d.exclusiveCurrentId, !!d.exclusiveAllExhausted]), [['b', false], ['a', false]]);
+  assert.equal(devices[0].exclusiveCurrentId, 'a', 'the snapshot itself is untouched');
+  const auto = exclusiveWithChange(tenant, devices, { enabled: true });
+  assert.ok(auto.tenant.exclusiveAutoSwitch && auto.devices === devices);
 });
 
 test('current card and auto-switch requests omit tenantId for ordinary users and surface conflicts', async (t) => {

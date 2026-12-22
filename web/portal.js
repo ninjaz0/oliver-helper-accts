@@ -1,5 +1,5 @@
 import { api, createStatePoller, setUnauthorizedHandler, watchSessionChanges } from './api.js';
-import { exclusiveForUser, exclusivePortal, exclusiveSelect } from './exclusive.js';
+import { exclusiveForUser, exclusivePortal, exclusiveSelect, exclusiveWithChange } from './exclusive.js';
 import { budgetWarnings, managedStopReason, renderPortalBudgets } from './budgets.js';
 import {
   esc,
@@ -34,7 +34,8 @@ const state = {
   snap: null,
   selectedTenantId: '',
   exclusivePending: new Set(),
-  // Auto-switch value being saved, per tenant; a poll must not flip it back.
+  // The choice being saved, per tenant; an older snapshot must not flip it
+  // back. `after` is the snapshot it outlives once saved.
   exclusiveExpected: new Map(),
   context: null,
   quotaRefreshing: false,
@@ -425,9 +426,10 @@ function render() {
   const showExclusive = tenant.userKind === 'exclusive';
   const exclusive = showExclusive ? exclusiveForUser(source, tenant.id, now) : [];
   const quotaHTML = renderQuotaCards(tenant, online, showExclusive || snap.mode !== 'pool_free');
-  const expected = state.exclusiveExpected.get(tenant.id);
-  const shown = expected === undefined ? tenant : { ...tenant, exclusiveAutoSwitch: expected };
-  const accountsHTML = showExclusive ? exclusivePortal(exclusive, now, shown, state.exclusivePending.has(tenant.id), snap.devices) : snap.mode === 'pool_free' ? `
+  const change = state.exclusiveExpected.get(tenant.id);
+  if (change?.after && change.after !== source) state.exclusiveExpected.delete(tenant.id);
+  const shown = exclusiveWithChange(tenant, snap.devices, state.exclusiveExpected.get(tenant.id));
+  const accountsHTML = showExclusive ? exclusivePortal(exclusive, now, shown.tenant, state.exclusivePending.has(tenant.id), shown.devices) : snap.mode === 'pool_free' ? `
     <section class="panel">
       <div class="panel__head">
         <h2 class="panel__title">我的号池</h2>
@@ -548,7 +550,7 @@ function render() {
         : `<div class="table-wrap"><table>
             <thead><tr><th>设备</th><th>状态</th><th>环境</th><th>${showExclusive ? '使用的账号' : '授权'}</th><th class="actions-heading">操作</th></tr></thead>
             <tbody>
-              ${snap.devices.map((d) => {
+              ${shown.devices.map((d) => {
                 const devGrants = grantsByDev.get(d.id) || [];
                 const activeG = devGrants.find((x) => x.status !== 'standby') || null;
                 const standbyCount = devGrants.filter((x) => x.status === 'standby').length;
@@ -868,25 +870,30 @@ async function updateExclusivePreference(control) {
   const pending = state.exclusivePending;
   const expected = state.exclusiveExpected;
   pending.add(tenant.id);
-  if (!deviceId) expected.set(tenant.id, control.checked);
+  const change = deviceId ? { deviceId, cardId: control.value } : { enabled: control.checked };
+  expected.set(tenant.id, change);
   for (const el of document.querySelectorAll('[data-exclusive-device], [data-exclusive-auto-switch]')) {
     el.disabled = true;
   }
-  let switched = false;
+  let saved = false;
   try {
-    if (deviceId) await api.setExclusiveCurrent(control.value, deviceId, tenantId);
-    else await api.setExclusiveAutoSwitch(control.checked, tenantId);
-    switched = !!deviceId;
+    if (deviceId) await api.setExclusiveCurrent(change.cardId, deviceId, tenantId);
+    else await api.setExclusiveAutoSwitch(change.enabled, tenantId);
+    saved = true;
   } catch (err) {
     expected.delete(tenant.id);
     if (pending === state.exclusivePending && state.context?.tenant.id === tenant.id) toast(err.message, 'error');
   } finally {
     // Enabling auto-switch can immediately select a different card. The
     // request already reported its own failure, so refresh quietly.
+    const before = state.snap;
     await refresh(true);
+    // Without a new snapshot keep showing the saved choice until one arrives.
+    const stale = state.snap === before;
     // Logging out meanwhile replaced these; a new session owns them now.
     pending.delete(tenant.id);
-    expected.delete(tenant.id);
+    if (saved && stale) change.after = before;
+    else expected.delete(tenant.id);
     if (pending === state.exclusivePending && state.context?.tenant.id === tenant.id) {
       render();
       // Disabling the control dropped focus; return to the same control.
@@ -894,7 +901,8 @@ async function updateExclusivePreference(control) {
       if (!content.contains(document.activeElement)) {
         content.querySelector(deviceId ? `[data-exclusive-device="${CSS.escape(deviceId)}"]` : '[data-exclusive-auto-switch]')?.focus();
       }
-      if (switched) toast('已更换这台电脑使用的账号', 'success');
+      if (saved && stale) toast('已保存，页面数据暂时没有刷新，稍后会自动更新', 'info');
+      else if (saved && deviceId) toast('已更换这台电脑使用的账号', 'success');
     }
   }
 }

@@ -15,6 +15,7 @@ class Element {
   hasAttribute(k) { return k in this.attrs; }
   removeAttribute(k) { delete this.attrs[k]; }
   addEventListener(k, fn) { this[k] = fn; }
+  replaceChildren(...nodes) { this.children = nodes; }
   append(...nodes) { this.children.push(...nodes); }
   set textContent(v) { this.children = [v]; }
   get text() { return this.children.map(n => n.text ?? n).join(''); }
@@ -26,9 +27,10 @@ globalThis.Node = Element;
 let focused = true;
 globalThis.document = { documentElement: new Element('html'), createElement: tag => new Element(tag), hidden: false, hasFocus: () => focused,
   addEventListener: listen, createElementNS: (_, tag) => new Element(tag), createTextNode: value => ({ text: value }) };
-let calls = [], reply, clip;
+let calls = [], reply, clip, ttl;
 globalThis.window = { attachErrorLog() {}, addEventListener: listen, Events: { On() {} }, Clipboard: { async SetText(t) { clip = t; } },
-  Call: { ByName: async (_, method, params) => { calls.push([method, params]); return reply(method, params); } } };
+  Call: { ByName: async (_, method, params) => { if (method === 'copy_secret') { clip = params.text; ttl = params.ttlMs; return {}; }
+    calls.push([method, params]); return reply(method, params); } } };
 const load = async (name, edit) => 'data:text/javascript;base64,' +
   Buffer.from(edit(await readFile(new URL('../frontend/' + name, import.meta.url), 'utf8'))).toString('base64');
 const ui = await load('ui.js', s => s
@@ -98,6 +100,7 @@ test('the password is read only on request and hides again', async () => {
   assert.equal(m.card.escape(), false, 'a second Escape closes the window');
   await m.click('xc:copy-password');
   assert.equal(clip, 'pw-a');
+  assert.equal(ttl, 15000);
   assert.ok(!m.text().includes('pw-a'), 'copying does not reveal it');
   await m.click('xc:copy-code');
   assert.equal(clip, '761983');
@@ -124,6 +127,16 @@ test('losing focus drops the password and the code, also for a late reply', asyn
   assert.ok(!m.text().includes('late'));
 });
 
+test('a copied secret never outlives its code or its term', async () => {
+  reply = (_, p) => p.field === 'code' ? { value: '761983', expiresInMs: 6000 } : secrets(_, p);
+  const m = mount({ exclusiveAccounts: [{ ...plus(), endsAt: at(9000) }] });
+  await settle();
+  await m.click('xc:copy-code');
+  assert.ok(ttl > 0 && ttl <= 6000, String(ttl));
+  await m.click('xc:copy-password');
+  assert.ok(ttl > 6000 && ttl <= 9000, String(ttl));
+});
+
 test('a code about to end is not copied', async () => {
   reply = () => ({ value: '761983', expiresInMs: 1500 });
   const m = mount({ exclusiveAccounts: [plus()] });
@@ -147,6 +160,68 @@ test('offline, expired and revoked accounts show no login details', async () => 
     assert.ok(!x.nodes().some(n => n.attrs.role === 'switch'), 'no automatic switch without a usable card');
   }
   assert.deepEqual(calls, []);
+});
+
+test('losing the network on a password read also drops the code', async () => {
+  for (const key of ['xc:eye', 'xc:copy-password']) {
+    reply = secrets;
+    const m = mount({ exclusiveAccounts: [plus()] });
+    await settle();
+    assert.ok(m.text().includes('761 983'));
+    reply = () => { throw new Error('网络连接失败，请稍后重试'); };
+    await m.click(key);
+    assert.ok(m.text().includes('网络已断开') && !m.text().includes('761 983'), m.text());
+    assert.equal(m.find('xc:copy-code'), undefined);
+    assert.deepEqual(m.errors, []);
+    m.card.reset();
+  }
+  reply = (_, p) => { if (p.field === 'password') throw new Error('读取失败'); return secrets(_, p); };
+  const m = mount({ exclusiveAccounts: [plus()] });
+  await settle();
+  await m.click('xc:eye');
+  assert.deepEqual(m.errors, ['读取失败']);
+  assert.ok(m.text().includes('761 983'), 'another failure keeps the code');
+});
+
+test('the code returns after the network does, also when the window lost focus', async () => {
+  reply = () => { throw new Error('网络连接失败，请稍后重试'); };
+  const m = mount({ exclusiveAccounts: [plus()] });
+  await settle();
+  assert.match(m.text(), /网络已断开/);
+  listeners.blur();
+  reply = secrets;
+  listeners.focus();
+  await settle();
+  assert.ok(m.text().includes('761 983') && !m.text().includes('网络已断开'), m.text());
+});
+
+test('masking a password in place also resets its button', async () => {
+  const m = mount({ exclusiveAccounts: [plus()] });
+  await settle();
+  await m.click('xc:eye');
+  const eye = m.find('xc:eye');
+  assert.equal(eye.attrs['aria-label'] ?? eye.ariaLabel, '隐藏密码');
+  m.card.hide();
+  assert.equal(eye.attrs['aria-label'], '显示密码');
+  assert.equal(eye.attrs.title, '显示密码');
+});
+
+test('a hidden card keeps no login details and asks for none', async () => {
+  const m = mount({ exclusiveAccounts: [plus()] });
+  await settle();
+  await m.click('xc:eye');
+  assert.ok(m.text().includes('pw-a') && m.text().includes('761 983'));
+  m.card.hide();
+  // The page stays in the document, so its old nodes must be wiped too.
+  assert.ok(!m.text().includes('pw-a') && !m.text().includes('761 983'), m.text());
+  calls = [];
+  listeners.blur();
+  listeners.focus();
+  await settle();
+  assert.deepEqual(calls, []);
+  m.draw();
+  await settle();
+  assert.ok(m.text().includes('761 983') && !m.text().includes('pw-a'), 'the card resumes when shown again');
 });
 
 test('sign in, switch and sign out act on this computer', async () => {

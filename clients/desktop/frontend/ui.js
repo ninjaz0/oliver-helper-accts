@@ -31,6 +31,9 @@ export async function copyText(text) {
   try { await Clipboard.SetText(text); } catch { throw new Error('复制失败，请重试'); }
 }
 
+/** Copies a password or a code: kept off clipboard history and cleared after ttlMs. */
+export const copySecret = (text, ttlMs) => call('copy_secret', { text, ttlMs: Math.floor(ttlMs) });
+
 window.attachErrorLog(item => call('record_ui_error', item).catch(() => {}));
 
 export function errorText(e) {

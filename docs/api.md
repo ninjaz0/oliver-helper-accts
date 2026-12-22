@@ -242,7 +242,7 @@
 
 ### 独享当前账号与自动换号
 
-`GET /api/state` 的 `tenants[]` 在管理员和本人门户视图中均包含 `userKind`（`exclusive` 或 `pool`）、`exclusiveAutoSwitch`（布尔，默认关闭）。每台电脑使用的卡在 `devices[].exclusiveCurrentId`。这张卡须属于该用户、未到期且状态为 `assigned`。首次未指定时按 `endsAt`、`id` 升序选第一张有效卡。关闭自动换号时，已选卡失效会停止下发，当前 ID 返回空字符串，用户可手动选择其他有效卡。自动换号开启且某台电脑的卡确认耗尽、暂无可信目标时返回 `devices[].exclusiveAllExhausted: true`，其他情况省略。候选卡读数未知也会导致没有可信目标。切换规则见[管理员说明](exclusive/admin.md#当前账号与自动换号)。
+`GET /api/state` 的 `tenants[]` 在管理员和本人门户视图中均包含 `userKind`（`exclusive` 或 `pool`）、`exclusiveAutoSwitch`（布尔，默认关闭）。每台电脑使用的卡在 `devices[].exclusiveCurrentId`。这张卡须属于该用户、未到期且状态为 `assigned`。首次未指定时按 `endsAt`、`id` 升序选第一张有效卡。关闭自动换号时，已选卡失效会停止下发，`devices[].exclusiveCurrentId` 省略（`GET /agent/v1/state` 则返回空字符串），用户可手动选择其他有效卡。自动换号开启且某台电脑的卡确认耗尽、暂无可信目标时返回 `devices[].exclusiveAllExhausted: true`，其他情况省略。候选卡读数未知也会导致没有可信目标。切换规则见[管理员说明](exclusive/admin.md#当前账号与自动换号)。
 
 两个接口都使用浏览器会话和 `application/json`。门户会话按登录身份限定归属，可省略 `tenantId`，指定他人返回 403。平台管理员须额外提交 `"tenantId":"ten_xxx"`，遗漏返回 400。非独享用户返回 409。
 
@@ -261,7 +261,7 @@
 | --- | --- |
 | `GET /agent/v1/state` | 独享用户增加 `userKind: "exclusive"`、`exclusiveAutoSwitch`、`exclusiveCurrentId`、`exclusiveAllExhausted` 和 `exclusiveAccounts`。用户被停用时 `exclusiveAccounts` 为 `[]`。卡片仅含 `id`、`email`、`planType`、`endsAt`、`status` 及可选的 `quota`、`quotaUpdatedAt`、`quotaError`、`isCurrent`。有活动授权时 `grant` 使用该卡的邮箱和套餐。所有设备另收到毫秒精度的 `serverTime`，客户端据此计算到期和重置时间。独享用户不返回号池额度规则，`budgets` 为空。 |
 | `POST /agent/v1/exclusive/current` | 提交 `{"id":"exc_xxx"}`，只更改本设备使用的卡，成功返回 `{"ok":true}`。 |
-| `POST /agent/v1/exclusive/secret` | 提交 `{"id":"exc_xxx","field":"password"}` 或 `"field":"code"`，返回 `{"value":"…"}`。两步码另含 `expiresInMs`，即本周期剩余毫秒数。仅在卡属于该设备的用户且状态为 `assigned` 时返回，否则 409。读取密码写入审计 `exclusive.password_view`。 |
+| `POST /agent/v1/exclusive/secret` | 提交 `{"id":"exc_xxx","field":"password"}` 或 `"field":"code"`，返回 `{"value":"…"}`。两步码另含 `expiresInMs`，即本周期剩余毫秒数。卡不存在或属于其他用户返回 404，状态不是 `assigned` 返回 409。读取密码写入审计 `exclusive.password_view`。每台设备每分钟最多读取 10 次密码、60 次两步码，超出返回 429。 |
 | `POST /agent/v1/exclusive/refresh` | 提交 `{"id":"exc_xxx"}`，立即核验这张卡的额度。15 秒内重复提交不会再次查询。 |
 | `PUT /agent/v1/exclusive/auto-switch` | 提交 `{"enabled":true}` 或 `{"enabled":false}`，成功返回 `{"ok":true}`。 |
 

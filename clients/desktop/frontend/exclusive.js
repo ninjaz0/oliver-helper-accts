@@ -1,11 +1,12 @@
 // exclusive.js — the account card of an exclusive user (docs/exclusive/prototype.html).
 // Shared by the popover and the settings window; each window owns one instance.
 import {
-  h, btn, icon, spinner, toggle, toggleBusy, openMenu, closeMenu, call, copyText, accountsLocked, viewNow,
+  h, btn, icon, spinner, toggle, toggleBusy, openMenu, closeMenu, call, copyText, copySecret, accountsLocked, viewNow,
 } from './ui.js';
 
 const PASSWORD_MS = 15000; // a revealed password hides itself
 const COPIED_MS = 1500;
+const CLIP_MS = 15000; // the shell clears a copied password or code
 const RETRY_MS = 10000;
 const CODE_GUARD = 2; // a code this close to its end is not worth copying
 const PERIOD = 30;
@@ -86,7 +87,7 @@ const watching = () => !document.hidden && document.hasFocus();
  * has focus.
  */
 export function createExclusiveCard({ op, onError, redraw }) {
-  let view = null, busy = null;
+  let view = null, busy = null, shown = false;
   let viewed = '', picked = false;    // the card on screen, and whether the user chose it
   let password = null;                // {value, until}
   let code = null;                    // {value, until}
@@ -102,7 +103,7 @@ export function createExclusiveCard({ op, onError, redraw }) {
   const current = () => cards().find((a) => a.id === viewed);
   const signing = () => busy === 'exclusive-login' || busy === 'exclusive-logout';
   /** The login details of this card may be on screen now. */
-  const open = (card) => !!card && isUsable(card, viewNow(view)) && !signing();
+  const open = (card) => shown && !!card && isUsable(card, viewNow(view)) && !signing();
 
   function forget() {
     password = code = null;
@@ -123,6 +124,16 @@ export function createExclusiveCard({ op, onError, redraw }) {
 
   // ---------- secrets ----------
 
+  // Offline, both fields go away together and a code read retries.
+  function offline() {
+    password = code = null;
+    asking++;
+    epoch++;
+    retryAt = elapsed() + RETRY_MS;
+    codeError = '网络已断开，暂时无法查看密码和动态码。';
+  }
+  const isOffline = (e) => /网络/.test(e.message);
+
   async function fetchCode(card) {
     const id = card.id, turn = ++asking;
     retryAt = Infinity;
@@ -136,16 +147,18 @@ export function createExclusiveCard({ op, onError, redraw }) {
       retryAt = 0;
       const had = codeError;
       codeError = '';
-      if (had) redraw(); else paint();
+      // An offline notice may still stand where the code belongs.
+      if (had || !dom.code) redraw(); else paint();
     } catch (e) {
       if (turn !== asking) return;
-      code = null;
-      retryAt = elapsed() + RETRY_MS;
-      const text = /网络/.test(e.message) ? '网络已断开，暂时无法查看密码和动态码。' : e.message;
-      if (text === codeError) return;
-      codeError = text;
-      password = null;
-      redraw();
+      const before = codeError;
+      if (isOffline(e)) offline();
+      else {
+        password = code = null;
+        retryAt = elapsed() + RETRY_MS;
+        codeError = e.message;
+      }
+      if (codeError !== before) redraw();
     }
   }
 
@@ -157,6 +170,11 @@ export function createExclusiveCard({ op, onError, redraw }) {
       const res = await call('exclusive_secret', { id: card.id, field: 'password' });
       if (typeof res?.value !== 'string' || !res.value) throw new Error('服务器响应无效，请稍后重试');
       return turn === epoch && watching() && open(current()) ? res.value : null;
+    } catch (e) {
+      if (turn !== epoch) return null;
+      if (!isOffline(e)) throw e;
+      offline();
+      return null;
     } finally { reading = false; }
   }
 
@@ -176,8 +194,12 @@ export function createExclusiveCard({ op, onError, redraw }) {
       let text = card.email;
       if (kind === 'password') text = await readPassword(card);
       if (kind === 'code') text = codeLeft() > CODE_GUARD ? code.value : null;
-      if (text == null) return;
-      await copyText(text);
+      if (text == null) { redraw(); return; }
+      if (kind === 'email') await copyText(text);
+      else {
+        const end = kind === 'code' ? code.until - elapsed() : Date.parse(card.endsAt) - viewNow(view);
+        await copySecret(text, Math.min(CLIP_MS, end));
+      }
       copied = kind;
       clearTimeout(copiedTimer);
       copiedTimer = setTimeout(() => { copied = ''; redraw(); }, COPIED_MS);
@@ -257,7 +279,7 @@ export function createExclusiveCard({ op, onError, redraw }) {
   const act = (label, name, key, onClick, extra) => btn({
     icon: name, iconOnly: true, variant: 'ghost', size: 'sm', title: label, cls: 'xc-act', fkey: 'xc:' + key, onClick, ...extra,
   });
-  const copyButton = (kind, label, card, extra) => act(copied === kind ? '已复制' : label,
+  const copyButton = (kind, label, card, extra) => act(copied !== kind ? label : kind === 'email' ? '已复制' : '已复制，最多保留 15 秒',
     copied === kind ? 'check' : 'copy', 'copy-' + kind, () => copy(kind, card), extra);
 
   function identity(card, list, now) {
@@ -287,6 +309,9 @@ export function createExclusiveCard({ op, onError, redraw }) {
     if (!dom.password) return;
     dom.password.textContent = MASK;
     dom.password.classList.add('is-hidden');
+    dom.eye.replaceChildren(icon('eye'));
+    dom.eye.setAttribute('title', '显示密码');
+    dom.eye.setAttribute('aria-label', '显示密码');
   }
 
   function details(card, now) {
@@ -301,7 +326,7 @@ export function createExclusiveCard({ op, onError, redraw }) {
     dom.copyCode = copyButton('code', '复制当前验证码', card);
     const rows = [
       h('div', { class: 'xc-line' }, h('span', { class: 'xc-label' }, '密码'), dom.password,
-        act(password ? '隐藏密码' : '显示密码', password ? 'eye-off' : 'eye', 'eye', () => togglePassword(card)),
+        dom.eye = act(password ? '隐藏密码' : '显示密码', password ? 'eye-off' : 'eye', 'eye', () => togglePassword(card)),
         copyButton('password', '复制密码', card)),
       h('div', { class: 'xc-line' }, h('span', { class: 'xc-label' }, '两步码'), dom.code,
         h('span', { class: 'xc-ring', 'aria-hidden': 'true' }, ring, dom.seconds), dom.copyCode),
@@ -386,6 +411,7 @@ export function createExclusiveCard({ op, onError, redraw }) {
   function render(v, busyKey) {
     view = v;
     busy = busyKey;
+    shown = true;
     const now = viewNow(v);
     const list = cards();
     schedule(list, now);
@@ -433,6 +459,17 @@ export function createExclusiveCard({ op, onError, redraw }) {
       password = null;
       redraw();
       return true;
+    },
+    /** The window shows something else: wipe the hidden card and stop asking. */
+    hide() {
+      if (!shown) return;
+      shown = false;
+      stopTick();
+      clearTimeout(redrawTimer);
+      forget();
+      showMask();
+      paint();
+      dom = {};
     },
     /** The window closed: the next opening starts on this computer's card. */
     reset() { leave(); picked = false; },

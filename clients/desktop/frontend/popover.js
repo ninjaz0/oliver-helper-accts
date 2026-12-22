@@ -166,6 +166,7 @@ function renderCard(snap, v) {
   // The exclusive card fills this window; personal logins stay in settings.
   const local = isExclusive ? [] : items.filter((i) => i.source !== 'cloud');
   card.classList.toggle('is-exclusive', isExclusive);
+  if (!isExclusive) exclusive.hide();
   const nodes = [];
   if (!snap.enrolled) {
     nodes.push(h('div', { class: 'empty-state' },

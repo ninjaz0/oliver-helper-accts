@@ -410,6 +410,14 @@ func (s *Server) handleAgentExclusiveSecret(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
+	// A window reads one code per period, plus one each time it regains focus.
+	quota := usageQuota{"exclusive-code:" + d.ID, 60, time.Minute}
+	if body.Field != store.ExclusiveFieldCode {
+		quota = usageQuota{"exclusive-password:" + d.ID, 10, time.Minute}
+	}
+	if !s.admit(w, "查看过于频繁，请稍后再试", quota) {
+		return
+	}
 	secret, err := s.store.ExclusiveSecret(d.TenantID, d.ID, body.ID, body.Field)
 	if err != nil {
 		writeStoreErr(w, err)

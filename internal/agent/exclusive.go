@@ -209,8 +209,13 @@ func (c *Core) changeExclusive(ctx context.Context, method string, raw json.RawM
 	}
 	idle := c.connectionState == "disconnected"
 	c.mu.Unlock()
+	// A connection without a confirmed grant still asks for the previous
+	// choice, which the server has withdrawn: start again on this one.
+	c.lifeMu.Lock()
+	confirmed := c.life.TargetGrant != nil
+	c.lifeMu.Unlock()
 	switch {
-	case !idle:
+	case !idle && confirmed:
 		// The live stream installs the server's new selection.
 	case grant == "":
 		return nil, errors.New("账号正在准备，请稍后重试")

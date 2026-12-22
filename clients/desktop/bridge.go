@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
@@ -88,6 +89,7 @@ var shellMethods = map[string]bool{
 	"open_window":               true,
 	"close_window":              true,
 	"open_external":             true,
+	"copy_secret":               true,
 	"pick_codex_home":           true,
 	"export_diagnostics_file":   true,
 	"reveal_export":             true,
@@ -119,6 +121,7 @@ type Bridge struct {
 	host    shellHost
 	updates *updateController
 	runtime runtimeInfo
+	clip    *secretClipboard
 
 	mu         sync.Mutex
 	lastExport string
@@ -128,7 +131,7 @@ type Bridge struct {
 }
 
 func newBridge(core coreCaller, host shellHost, updates *updateController, rt runtimeInfo) *Bridge {
-	return &Bridge{core: core, host: host, updates: updates, runtime: rt}
+	return &Bridge{core: core, host: host, updates: updates, runtime: rt, clip: newSecretClipboard()}
 }
 
 // Call is invoked from JavaScript as Call.ByName("main.Bridge.Call", method, params).
@@ -139,7 +142,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 	}
 	params = normalizeParams(params)
 	switch method {
-	case "set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "refresh_exclusive", "update_preferences", "preview_report", "submit_report", "dismiss_crash", "set_background_hosting", "set_hosting_intent", "stop_hosting", "retry_pending_return", "retry_desktop", "quit_app", "apply_update", "apply_update_now", "logout", "reset_identity":
+	case "set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "copy_secret", "refresh_exclusive", "update_preferences", "preview_report", "submit_report", "dismiss_crash", "set_background_hosting", "set_hosting_intent", "stop_hosting", "retry_pending_return", "retry_desktop", "quit_app", "apply_update", "apply_update_now", "logout", "reset_identity":
 		if !b.host.trustedWindow(ctx) {
 			return nil, errors.New("请从应用窗口确认操作")
 		}
@@ -219,6 +222,19 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		return b.host.setBackground(ctx, *p.Enabled)
 	case "open_login_items_settings":
 		if err := b.host.openLoginItems(); err != nil {
+			return nil, err
+		}
+		return map[string]bool{"ok": true}, nil
+	case "copy_secret":
+		var p struct {
+			Text  string `json:"text"`
+			TTLMs int64  `json:"ttlMs"`
+		}
+		if decodeParams(params, &p) != nil {
+			return nil, errCopy
+		}
+		ttl := time.Duration(min(p.TTLMs, secretClipMax.Milliseconds())) * time.Millisecond
+		if err := b.clip.copy(p.Text, ttl); err != nil {
 			return nil, err
 		}
 		return map[string]bool{"ok": true}, nil

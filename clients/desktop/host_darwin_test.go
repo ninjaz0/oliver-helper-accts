@@ -404,6 +404,38 @@ func TestIPCReplySchema(t *testing.T) {
 	}
 }
 
+// A login field is not a snapshot: decoding it as one closed the helper
+// connection whenever the exclusive card asked for a code.
+func TestIPCSecretReply(t *testing.T) {
+	want := store.ExclusiveSecret{Value: "123456", ExpiresInMs: 9000}
+	data, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := decodeIPCResult("exclusive_secret", data); err != nil || got != want {
+		t.Fatal("secret reply rejected", err)
+	}
+	for _, bad := range []string{`{}`, `[]`, `null`} {
+		if got, err := decodeIPCResult("exclusive_secret", json.RawMessage(bad)); err != errIncompatible || got != nil {
+			t.Fatal("malformed secret accepted", bad)
+		}
+	}
+}
+
+// Reading a login field through a helper from before 0.5.1 fails without
+// dropping the connection that is still hosting.
+func TestIPCOldHelperKeepsConnection(t *testing.T) {
+	c := &ipcClient{hello: agent.Hello{SupportedMethods: []string{"get_snapshot"}}}
+	for _, method := range []string{"exclusive_secret", "refresh_exclusive"} {
+		if _, err := c.Call(t.Context(), method, nil); err == nil || err == errIncompatible {
+			t.Fatal(method, err)
+		}
+	}
+	if _, err := c.Call(t.Context(), "unknown", nil); err != errIncompatible {
+		t.Fatal(err)
+	}
+}
+
 func TestIPCRefreshesOldHelperExpiry(t *testing.T) {
 	s := notifySnap("online")
 	s.SchemaVersion = agent.SnapshotSchemaVersion

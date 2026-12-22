@@ -180,6 +180,33 @@ func TestBridgeExportsOnlyCall(t *testing.T) {
 	}
 }
 
+func TestBridgeCopySecret(t *testing.T) {
+	b, core, host := newTestBridge(t)
+	var copied string
+	b.clip = &secretClipboard{set: func(s string) (uint64, error) { copied = s; return 1, nil }, clear: func(uint64) { copied = "" }}
+	for _, bad := range []string{`{}`, `{"text":"123456"}`, `{"text":"123456","ttlMs":-1}`, `{"text":"","ttlMs":9}`, `{"text":1}`} {
+		if _, err := bcall(t, b, "copy_secret", bad); err == nil || copied != "" || strings.Contains(err.Error(), "123456") {
+			t.Fatal(bad, err)
+		}
+	}
+	host.untrusted = true
+	if _, err := bcall(t, b, "copy_secret", `{"text":"123456","ttlMs":9}`); err == nil || copied != "" {
+		t.Fatal("untrusted window wrote the clipboard")
+	}
+	host.untrusted = false
+	// A huge lifetime is cut to the maximum instead of overflowing.
+	if _, err := bcall(t, b, "copy_secret", `{"text":"123456","ttlMs":9223372036854775807}`); err != nil || copied != "123456" {
+		t.Fatal(err)
+	}
+	if len(core.calls) != 0 {
+		t.Fatal("secret sent to the core")
+	}
+	b.clip.flush()
+	if copied != "" {
+		t.Fatal("kept after quitting")
+	}
+}
+
 func TestBridgeRejectsUnknownMethods(t *testing.T) {
 	b, core, host := newTestBridge(t)
 	for _, m := range []string{

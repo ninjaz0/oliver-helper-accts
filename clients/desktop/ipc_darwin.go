@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
 type wireMessage struct {
@@ -145,6 +146,10 @@ func (c *ipcClient) request(ctx context.Context, method string, raw json.RawMess
 }
 func (c *ipcClient) Call(ctx context.Context, m string, raw json.RawMessage) (any, error) {
 	if !slices.Contains(c.hello.SupportedMethods, m) {
+		// A 0.5.0 helper can outlive the upgrade. It still hosts, so keep it.
+		if m == "exclusive_secret" || m == "refresh_exclusive" {
+			return nil, errors.New("后台仍是旧版本，请重启电脑后再查看")
+		}
 		return nil, errIncompatible
 	}
 	timeout := 35 * time.Second
@@ -187,6 +192,12 @@ func decodeIPCResult(method string, data json.RawMessage) (any, error) {
 	switch method {
 	case "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report", "export_diagnostics", "check_update", "apply_update":
 		return data, nil
+	case "exclusive_secret":
+		var secret store.ExclusiveSecret
+		if json.Unmarshal(data, &secret) != nil || secret.Value == "" {
+			return nil, errIncompatible
+		}
+		return secret, nil
 	case "stop_hosting", "retry_pending_return":
 		var r agent.StopResult
 		if json.Unmarshal(data, &r) != nil || r.Snapshot.SchemaVersion != agent.SnapshotSchemaVersion {

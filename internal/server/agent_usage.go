@@ -102,12 +102,16 @@ func (l *usageLimiter) allow(quotas ...usageQuota) (bool, time.Duration) {
 
 // admitUsage applies the rate limit, answering 429 + Retry-After on refusal.
 func (s *Server) admitUsage(w http.ResponseWriter, quotas ...usageQuota) bool {
+	return s.admit(w, "用量上报过于频繁，请稍后重试", quotas...)
+}
+
+func (s *Server) admit(w http.ResponseWriter, refusal string, quotas ...usageQuota) bool {
 	ok, wait := s.usageLimits.allow(quotas...)
 	if ok {
 		return true
 	}
 	w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(wait.Seconds())))))
-	writeErr(w, http.StatusTooManyRequests, "用量上报过于频繁，请稍后重试")
+	writeErr(w, http.StatusTooManyRequests, refusal)
 	return false
 }
 
