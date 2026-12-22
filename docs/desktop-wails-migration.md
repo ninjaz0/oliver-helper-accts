@@ -146,7 +146,7 @@ func ServeUnix(ctx context.Context, c *Core, socketPath string) error           
 |---|---|---|
 | 状态目录锁 | `flock_windows.go`：`LockFileEx(EXCLUSIVE \| FAIL_IMMEDIATELY)`，参考 Magpie `internal/filelock` | [flock_other.go](../internal/agent/flock_other.go) 是空实现 |
 | 子进程不弹黑框 | 所有 `exec.Command` 改走一个 helper，Windows 下设置 `CREATE_NO_WINDOW` | `desktop.go` 的 `--version` 探测会弹出控制台窗口 |
-| 桌面端进程 | `desktop_proc_windows.go`：`OpenProcess` / `GetExitCodeProcess` / `TerminateProcess`；Windows v1 **只显示“请重启 ChatGPT”提示，不自动重启** | [desktop_proc_other.go](../internal/agent/desktop_proc_other.go) 全部是空操作；`desktop_restart.go` 只支持 darwin |
+| 桌面端进程 | `desktop_proc_windows.go` 只查询进程状态，不申请终止权限；Windows v1 **只显示“请重启 ChatGPT”提示，不自动重启** | [desktop_proc_other.go](../internal/agent/desktop_proc_other.go) 全部是空操作；`desktop_restart.go` 只支持 darwin |
 | `auth.json` 替换 | `codex.go` 的 `replaceFile` 已经有 Windows 重试（10→80ms）；补测试：目标被另一个句柄打开时能成功；必要时改成 `ReplaceFileW`，并先解析软链接（参考 CC Switch `commit_staged`） | 已有部分处理 |
 | 文件权限 | **Windows 上 `0600` / `0700` 基本不起作用**。状态目录放在 `%APPDATA%\oliver-accts`，默认只有本用户可访问；`device.pem` 和 `device-token` 另外显式设置只允许当前用户 SID 的 DACL | 现在依赖 Unix 权限位 |
 | Unix socket | Windows 版不监听 socket；`ServeUnix` 只在 unix 平台编译 | `ipc_peer_other.go` 直接报错，不影响 |

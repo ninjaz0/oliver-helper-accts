@@ -17,7 +17,16 @@ func TestWindowsDesktopProbe(t *testing.T) {
 	// Renaming a copy of the test runner only models the CLI. Link the same
 	// harmless program for both Windows subsystems, with the same image name.
 	src := filepath.Join(t.TempDir(), "fixture.go")
-	if err := os.WriteFile(src, []byte("package main\nimport \"time\"\nfunc main() { time.Sleep(30*time.Second) }\n"), 0600); err != nil {
+	const fixture = `package main
+
+import (
+	"io"
+	"os"
+)
+
+func main() { _, _ = io.Copy(io.Discard, os.Stdin) }
+`
+	if err := os.WriteFile(src, []byte(fixture), 0600); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -38,12 +47,18 @@ func TestWindowsDesktopProbe(t *testing.T) {
 			if a := cmd.SysProcAttr; a == nil || !a.HideWindow || a.CreationFlags&windows.CREATE_NO_WINDOW == 0 {
 				t.Fatal("desktop probe could create a console window")
 			}
+			// Only this test owns the pipe. Closing it lets the fixture exit
+			// without terminating an arbitrary process by PID.
+			stdin, err := cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
 			defer func() {
 				if cmd.ProcessState == nil {
-					_ = cmd.Process.Kill()
+					_ = stdin.Close()
 					_ = cmd.Wait()
 				}
 			}()
@@ -55,12 +70,14 @@ func TestWindowsDesktopProbe(t *testing.T) {
 			if !alreadyRunning && isPlatformDesktopAppRunning() == tc.cli {
 				t.Fatalf("desktop presence does not match %s", tc.subsystem)
 			}
-			if err := signalTerm(pid); err != nil {
+			if err := stdin.Close(); err != nil {
 				t.Fatal(err)
 			}
-			_ = cmd.Wait()
+			if err := cmd.Wait(); err != nil {
+				t.Fatal(err)
+			}
 			if processAlive(pid) {
-				t.Fatal("terminated test process still active")
+				t.Fatal("test process still active after EOF")
 			}
 		})
 	}

@@ -10,31 +10,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func signalTerm(pid int) error { return signalKill(pid) }
-
-func signalKill(pid int) error {
-	if pid <= 0 || int(uint32(pid)) != pid {
-		return windows.ERROR_INVALID_PARAMETER
-	}
-	h, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
-	if err == windows.ERROR_INVALID_PARAMETER {
-		return nil // Already exited.
-	}
-	if err != nil {
-		return err
-	}
-	defer windows.CloseHandle(h)
-	err = windows.TerminateProcess(h, 1)
-	// TerminateProcess returns ACCESS_DENIED for a process that just exited.
-	if err == windows.ERROR_ACCESS_DENIED {
-		var code uint32
-		if windows.GetExitCodeProcess(h, &code) == nil && code != stillActive {
-			return nil
-		}
-	}
-	return err
-}
-
 const stillActive = 259
 
 func processAlive(pid int) bool {
