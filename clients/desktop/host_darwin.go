@@ -84,6 +84,7 @@ type macHost struct {
 	childDone      chan struct{}
 	childTail      *helperTail
 	childPID       int
+	egress         egressHelper // protected by op
 	stopID         string
 	closed         bool
 	mu             sync.Mutex // observers never wait on IPC
@@ -175,6 +176,7 @@ func (h *macHost) Run(ctx context.Context) error {
 	if h.client == nil && !h.Snapshot().View.Lifecycle.ReadOnly {
 		h.inspect(ctx)
 	}
+	h.followEgress(time.Now())
 	close(h.ready)
 	h.op.Unlock()
 	ticker := time.NewTicker(time.Second)
@@ -184,9 +186,11 @@ func (h *macHost) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			h.op.Lock()
 			h.closed = true
+			h.followEgress(time.Now())
 			h.detach()
 			wait, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = h.waitChild(wait)
+			h.egress.wait(wait)
 			cancel()
 			h.op.Unlock()
 			return nil
@@ -194,10 +198,18 @@ func (h *macHost) Run(ctx context.Context) error {
 			if h.op.TryLock() {
 				h.reconnect(ctx)
 				h.refreshIdlePresence(ctx, time.Now())
+				h.followEgress(time.Now())
 				h.op.Unlock()
 			}
 		}
 	}
+}
+
+// followEgress has a helper observe the exit addresses of a signed-in Mac
+// while no Core does.
+func (h *macHost) followEgress(now time.Time) {
+	want := h.helper != "" && !h.closed && h.Snapshot().Enrolled && (h.client == nil || !h.client.hello.Egress)
+	h.egress.follow(want, h.helper, h.dir, now)
 }
 func (h *macHost) inspect(parent context.Context) {
 	h.inspectSeq++
@@ -357,6 +369,7 @@ func (h *macHost) startSession(ctx context.Context) error {
 	if h.helper == "" {
 		return errors.New("请检查安装")
 	}
+	h.egress.follow(false, "", "", time.Now()) // the session observes by itself
 	cmd := exec.Command(h.helper, "serve-local", "-mode", "session", "-state-dir", h.dir)
 	tail := &helperTail{}
 	cmd.Stderr = tail

@@ -907,3 +907,23 @@ func TestEgressLoginFollowsCore(t *testing.T) {
 	c.cfg.ServerURL, c.cfg.CAPath = "https://"+simHost, filepath.Join(c.stateDir, "missing.pem")
 	none("without the server's CA")
 }
+
+// accts-agent run has no Core and signs in with its certificate.
+func TestEgressLoginOfTheCommandLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "device.pem")
+	if _, ok := loadEgressLogin("https://"+simHost, "", false, "", path); ok {
+		t.Fatal("observes without an identity")
+	}
+	cert, _, err := LoadOrCreateIdentity(path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, ok := loadEgressLogin("https://"+simHost+"/", "", false, "", path)
+	if !ok || l.token != "" || l.server != "https://"+simHost {
+		t.Fatal(l.server, ok)
+	}
+	tr, ok := l.client().Transport.(*http.Transport)
+	if !ok || len(tr.TLSClientConfig.Certificates) != 1 || !slices.Equal(tr.TLSClientConfig.Certificates[0].Certificate[0], cert.Certificate[0]) {
+		t.Fatal("does not present the device certificate")
+	}
+}
