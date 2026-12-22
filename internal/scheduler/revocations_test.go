@@ -226,6 +226,132 @@ func TestForcedImportRechecksSourceRevocationAndQueuesManagedRotation(t *testing
 		}
 	})
 
+	t.Run("reauth_preserves_rotation_on_concurrent_label_edit_with_guard", func(t *testing.T) {
+		started, release := make(chan struct{}), make(chan struct{})
+		c, _, _ := newTestCoordinator(t, func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			<-release
+			claims, _ := json.Marshal(map[string]any{"https://api.openai.com/auth": map[string]any{
+				"chatgpt_account_id": "keep-imp", "chatgpt_user_id": "keep-user",
+			}})
+			fake := "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".test"
+			json.NewEncoder(w).Encode(map[string]any{"access_token": fake, "refresh_token": "keep-rt-after", "expires_in": 3600})
+		})
+		if err := c.store.CreateSession("adm-1", "platform", "", time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		id, _, _, err := c.store.UpsertAccount(store.AccountUpsertInput{
+			Label: "orig-label", Email: "keep@example.test", ChatGPTAccountID: "keep-imp", ChatGPTUserID: "keep-user",
+			Bundle: vault.TokenBundle{AccessToken: "test", RefreshToken: "keep-rt-before", ChatGPTAccountID: "keep-imp"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		origAcc, err := c.store.GetAccount(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		guard := store.NewLoginGuard("adm-1", origAcc)
+		done := make(chan error, 1)
+		go func() {
+			_, _, _, err := c.UpsertReauthAccount(store.AccountUpsertInput{
+				Login: &guard, ReauthAccountID: id, Label: "stale-label", SourceKind: "import", ForceRefresh: true, Actor: "platform",
+				Email: "keep@example.test", ChatGPTAccountID: "keep-imp", ChatGPTUserID: "keep-user",
+				Bundle: vault.TokenBundle{AccessToken: "test", RefreshToken: "keep-rt-before", ChatGPTAccountID: "keep-imp"},
+			})
+			done <- err
+		}()
+		<-started
+		// Concurrent metadata edit while refresh is in flight.
+		if err := c.store.UpdateAccountMeta(id, "concurrent-label", "", 5, nil, "platform"); err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+		if err := <-done; !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("expected LoginGuard ErrConflict, got %v", err)
+		}
+		after, b, err := c.store.GetAccountTokens(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.Label != "concurrent-label" {
+			t.Fatalf("concurrent label overwritten: %q", after.Label)
+		}
+		if b.RefreshToken != "keep-rt-after" {
+			t.Fatalf("rotated RT lost after guard conflict: got %q", b.RefreshToken)
+		}
+	})
+
+	t.Run("reauth_queues_rotated_token_even_when_session_expires_and_deleted", func(t *testing.T) {
+		started, release := make(chan struct{}), make(chan struct{})
+		c, _, _ := newTestCoordinator(t, func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			<-release
+			claims, _ := json.Marshal(map[string]any{"https://api.openai.com/auth": map[string]any{
+				"chatgpt_account_id": "gone-imp", "chatgpt_user_id": "gone-user",
+			}})
+			fake := "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".test"
+			json.NewEncoder(w).Encode(map[string]any{"access_token": fake, "refresh_token": "gone-rt-after", "expires_in": 3600})
+		})
+		if err := c.store.CreateSession("adm-2", "platform", "", time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		id, _, _, err := c.store.UpsertAccount(store.AccountUpsertInput{
+			Email: "gone@example.test", ChatGPTAccountID: "gone-imp", ChatGPTUserID: "gone-user",
+			Bundle: vault.TokenBundle{AccessToken: "test", RefreshToken: "gone-rt-before", ChatGPTAccountID: "gone-imp"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		origAcc, err := c.store.GetAccount(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		guard := store.NewLoginGuard("adm-2", origAcc)
+		done := make(chan error, 1)
+		go func() {
+			_, _, _, err := c.UpsertReauthAccount(store.AccountUpsertInput{
+				Login: &guard, ReauthAccountID: id, SourceKind: "import", ForceRefresh: true, Actor: "platform",
+				Email: "gone@example.test", ChatGPTAccountID: "gone-imp", ChatGPTUserID: "gone-user",
+				Bundle: vault.TokenBundle{AccessToken: "test", RefreshToken: "gone-rt-before", ChatGPTAccountID: "gone-imp"},
+			})
+			done <- err
+		}()
+		<-started
+		// Both delete account with revocation AND invalidate admin session -> UpsertAccount returns ErrForbidden.
+		p, err := c.store.PreviewAccountDeletion(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		revoke := true
+		if _, err := c.store.ConfirmAccountDeletion(id, "platform", store.DeletionInput{ImpactVersion: p.ImpactVersion, RevokeUpstream: &revoke}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.store.DeleteSession("adm-2"); err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+		if err := <-done; !errors.Is(err, store.ErrForbidden) {
+			t.Fatalf("expected ErrForbidden from expired session, got %v", err)
+		}
+		revoked := map[string]int{}
+		for {
+			did, err := c.store.ProcessRevocation(t.Context(), func(ctx context.Context, token, proxy string) error {
+				revoked[token]++
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !did {
+				break
+			}
+		}
+		if revoked["gone-rt-before"] != 1 || revoked["gone-rt-after"] != 1 {
+			t.Fatalf("expected both original and rotated tokens revoked despite session logout, got %+v", revoked)
+		}
+	})
+
 	t.Run("source_rt_fingerprint_blocks_upsert_after_rotation", func(t *testing.T) {
 		c, _, _ := newTestCoordinator(t, nil)
 		id, _, _, err := c.store.UpsertAccount(store.AccountUpsertInput{
@@ -267,13 +393,19 @@ func TestForcedImportRechecksSourceRevocationAndQueuesManagedRotation(t *testing
 func TestDeepHealthProbePropagatesAccountDeleted(t *testing.T) {
 	f := newHealthFixture(t)
 	id := f.account("deep-del", "fixture", store.GrantShare, "plus")
-	f.set(func(w http.ResponseWriter, r *http.Request) {
+	// Delete strictly AFTER L2 succeeds and commits, right before the second GetAccountTokens lookup.
+	f.set(usageOK("plus", 10), nil, nil)
+	deletedAfterL2 := false
+	f.coord.afterL2Probe = func() {
+		deletedAfterL2 = true
 		if err := f.st.DeleteAccount(id, "platform"); err != nil {
-			t.Errorf("delete during probe: %v", err)
+			t.Errorf("delete between L2 and L3: %v", err)
 		}
-		usageOK("plus", 10)(w, r)
-	}, nil, nil)
+	}
 	if _, err := f.coord.ProbeAccount(t.Context(), id, true, false); !errors.Is(err, store.ErrAccountDeleted) {
-		t.Fatalf("expected ErrAccountDeleted from deep probe after delete, got %v", err)
+		t.Fatalf("expected ErrAccountDeleted from second lookup in deep probe, got %v", err)
+	}
+	if !deletedAfterL2 {
+		t.Fatal("afterL2Probe hook was not reached")
 	}
 }

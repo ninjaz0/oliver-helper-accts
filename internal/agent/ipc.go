@@ -527,6 +527,7 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	defer hc.CloseIdleConnections()
+	reqSent := c.clock()
 	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	remote, err := fetchRemoteDeviceState(rctx, srvURL, hc, c.localExecutionState())
 	cancel()
@@ -588,6 +589,7 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 	c.exclusive = remote.ExclusiveState
 	if at, err := time.Parse(time.RFC3339Nano, remote.ServerTime); err == nil {
 		c.serverSkew, c.serverSkewKnown = time.Until(at), true
+		c.lastServerTime, c.lastServerAt = at, reqSent
 	}
 	c.cloudGrants = remote.Grants
 	c.swapState = remote.RemoteSwapState

@@ -168,9 +168,10 @@ func (c *windowsDesktopController) isTrusted(app string) bool {
 func (c *windowsDesktopController) StopRunning(interrupt bool) ([]DesktopApp, error) {
 	defer invalidateDesktopRunningCache()
 	mains, others, err := c.find()
-	all := slices.Concat(mains, others)
-	defer closeHandles(all)
+	defer closeHandles(mains)
+	defer closeHandles(others)
 	if err != nil {
+		retainPendingWindowsBackends(others)
 		return nil, err
 	}
 	end := time.Now().Add(c.exit)
@@ -183,11 +184,16 @@ func (c *windowsDesktopController) StopRunning(interrupt bool) ([]DesktopApp, er
 	for _, p := range mains {
 		if !c.isTrusted(p.app) {
 			log.Print("未核实桌面应用签名，跳过自动退出")
+			retainPendingWindowsBackends(others)
 			return nil, errDesktopBusy
 		}
 	}
 	// Unlike a normal quit, this does not make ChatGPT ask about running tasks.
 	if !interrupt || !closeWindows(topWindows(mains), c.answer) {
+		// Retain backend handles even when we did not close mains: if the user
+		// manually presses Ctrl+Q, the main app exits 5-7s before its embedded
+		// codex.exe finishes flushing, and we must wait for it before mutating.
+		retainPendingWindowsBackends(others)
 		return nil, errDesktopBusy
 	}
 	// A timeout is not permission to kill an app or any of its children.
@@ -290,7 +296,9 @@ func waitExitUntil(list []desktopProcess, end time.Time) bool {
 
 func closeHandles(list []desktopProcess) {
 	for _, p := range list {
-		windows.CloseHandle(p.handle)
+		if p.handle != 0 {
+			windows.CloseHandle(p.handle)
+		}
 	}
 }
 
@@ -306,6 +314,9 @@ func exitedApps(mains []desktopProcess) []DesktopApp {
 
 func (c *windowsDesktopController) Relaunch(apps []DesktopApp) error {
 	defer invalidateDesktopRunningCache()
+	if hasPendingWindowsBackends() {
+		return errDesktopBusy
+	}
 	var errs []error
 	for _, app := range apps {
 		if !c.isTrusted(app.Path) {

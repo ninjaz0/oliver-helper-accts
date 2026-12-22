@@ -130,4 +130,12 @@ test('deletion history pagination is not overwritten by a concurrent auto-refres
   pending[0].resolve({ records: [{ id: 'acc_26', kind: 'share', label: 'A', deletedAt: '2026-12-22T00:00:00Z', revokeStatus: 'accepted', users: [], pools: [], pendingRequests: [], budgets: [] }], total: 26, attention: 0 });
   await Promise.all([page2, poll]);
   assert.equal(slot.dataset.offset, 25);
+  // Leaving and re-entering the deleted view resets pagination back to offset 0.
+  ui.reset(slot);
+  const backToFirst = ui.history(slot, false);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].offset, 0);
+  pending[1].resolve({ records: [], total: 0, attention: 0 });
+  await backToFirst;
+  assert.equal(slot.dataset.offset, 0);
 });

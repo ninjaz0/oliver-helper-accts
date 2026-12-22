@@ -1208,10 +1208,9 @@ func (d *Daemon) handleHeartbeatAckLocked(msg hub.ServerMessage) {
 				d.emit(DaemonEvent{Kind: "grant", Detail: "授权已失效"})
 				return
 			}
-			var wipeErr error
-			_ = d.desktopRun(false, func() error {
-				_, wipeErr = d.Writer.WipeAndRestoreForGrant(d.state.GrantID)
-				return wipeErr
+			wipeErr := d.desktopRun(false, func() error {
+				_, err := d.Writer.WipeAndRestoreForGrant(d.state.GrantID)
+				return err
 			})
 			if wipeErr == nil {
 				_ = d.clearState()
@@ -1250,9 +1249,10 @@ func (d *Daemon) wipe(msg hub.ServerMessage) hub.AgentMessage {
 			needRestart = true
 		}
 		if needRestart {
-			_ = d.desktopRun(false, func() error {
-				restored, err = d.Writer.WipeAndRestoreForGrant(msg.GrantID)
-				return err
+			err = d.desktopRun(false, func() error {
+				var wErr error
+				restored, wErr = d.Writer.WipeAndRestoreForGrant(msg.GrantID)
+				return wErr
 			})
 		} else {
 			restored, err = d.Writer.WipeAndRestoreForGrant(msg.GrantID)
@@ -1787,7 +1787,7 @@ func (d *Daemon) wipeForReturn(generation int64) (*hub.AgentMessage, error) {
 	var newer *hub.AgentMessage
 	var restored bool
 	var opErr error
-	_ = d.desktopRun(false, func() error {
+	runErr := d.desktopRun(false, func() error {
 		if d.state.Mode == store.GrantLease {
 			// Desktop apps are now stopped; re-check disk for any final rotation before wiping.
 			m, err := d.Writer.ReadPrimaryMarker()
@@ -1819,6 +1819,9 @@ func (d *Daemon) wipeForReturn(generation int64) (*hub.AgentMessage, error) {
 	})
 	if newer != nil || opErr != nil {
 		return newer, opErr
+	}
+	if runErr != nil {
+		return nil, runErr
 	}
 	d.state.ReturnWiped, d.state.RestoredBackup = true, restored
 	d.cachedShare = nil

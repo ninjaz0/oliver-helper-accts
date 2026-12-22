@@ -423,3 +423,394 @@ func TestReplacementWaitsOnlyOneDeliveryTimeout(t *testing.T) {
 		t.Fatal("missing delivery retained displaced login", err)
 	}
 }
+
+type partialExitDesktop struct {
+	controlledDesktop
+	returnExitedOnBusy bool
+}
+
+func (a *partialExitDesktop) StopRunning(interrupt bool) ([]DesktopApp, error) {
+	a.quits.Add(1)
+	if a.onQuit != nil {
+		a.onQuit()
+	}
+	if a.refuse || a.cannotAsk && !interrupt {
+		if a.returnExitedOnBusy {
+			return []DesktopApp{{Path: "/Applications/ChatGPT.app", Name: "ChatGPT"}}, errDesktopBusy
+		}
+		return nil, errDesktopBusy
+	}
+	a.running.Store(false)
+	return []DesktopApp{{Path: "/Applications/ChatGPT.app", Name: "ChatGPT"}}, nil
+}
+
+// Regression for Round 2 #3: when main ChatGPT exited but its embedded backend
+// timed out, StopRunning returns (exitedApps, errDesktopBusy). The app must NOT
+// be relaunched while cleanup is still waiting for the backend to exit; it may
+// reopen only after the backend exits and cleanup finishes restoring auth.json.
+func TestWaitingCleanupBlocksRelaunchUntilBackendExits(t *testing.T) {
+	c, h := managedShare(t, "")
+	app := &partialExitDesktop{returnExitedOnBusy: true}
+	app.running.Store(true)
+	app.refuse = true
+	c.Desktop = NewDesktopManager(app)
+	c.Desktop.Debounce = 20 * time.Millisecond
+	c.DesktopRunning = app.running.Load
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c.runCtx, c.ready = ctx, true
+
+	auth := filepath.Join(h, "auth.json")
+	managed := readTestFile(t, auth)
+
+	c.lifeMu.Lock()
+	err := c.cleanup(c.daemon, true)
+	phase := c.desk.phase
+	pending := len(c.desk.pending)
+	reopenZero := c.desk.reopenAt.IsZero()
+	c.lifeMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if phase != "waiting_cleanup" || pending != 1 || !reopenZero {
+		t.Fatalf("unexpected state after backend timeout: phase=%q pending=%d reopenZero=%v", phase, pending, reopenZero)
+	}
+	// Even if finishDesktop/reopenDesktop is called while waiting_cleanup,
+	// ChatGPT must NOT be reopened with the old managed auth still on disk.
+	_ = c.finishDesktop(ctx)
+	c.reopenDesktop(ctx)
+	if app.opens.Load() != 0 {
+		t.Fatalf("reopened ChatGPT while waiting_cleanup: opens=%d", app.opens.Load())
+	}
+	wantFile(t, auth, managed)
+
+	// Start desktopLoop and simulate the slow backend finally exiting.
+	loopDone := make(chan struct{})
+	go func() { c.desktopLoop(ctx); close(loopDone) }()
+	time.Sleep(80 * time.Millisecond)
+	if app.opens.Load() != 0 {
+		t.Fatalf("desktopLoop reopened ChatGPT while backend was still running: opens=%d", app.opens.Load())
+	}
+
+	app.refuse = false
+	app.running.Store(false)
+	lifeWait(t, func() bool { return app.opens.Load() == 1 })
+	cancel()
+	<-loopDone
+	wantFile(t, auth, personalLogin)
+	if got := c.Snapshot().Lifecycle.DesktopPhase; got != "" {
+		t.Fatalf("expected clean desktop phase after backend exit, got %q", got)
+	}
+}
+
+// Regression for Round 2 #4: after a sleep/wake local confirmation timeout
+// (grant still has an hour left on the server), rotation(), apply(), and a late
+// heartbeat_ack must all return errConfirmExpired instead of folding into errVerdict.
+func TestStreamV2PreservesConfirmExpiredAcrossChecks(t *testing.T) {
+	setup := func(t *testing.T) (*Core, *v2Stream, hub.ServerMessage) {
+		t.Helper()
+		c, _ := managedShare(t, "")
+		sent := time.Now().Add(-121 * time.Second)
+		msg := hub.ServerMessage{
+			Type: "token_push", Decision: "active", ReqID: "r", ConnID: 7,
+			GrantID: "g", AccountID: "account", Mode: "share", Generation: 42, DeviceSeq: 1,
+			AccessToken: "next", ChatGPTAccountID: "leased",
+			ServerTime: sent.UTC().Format(time.RFC3339),
+			EndsAt:     sent.Add(time.Hour).UTC().Format(time.RFC3339),
+		}
+		var err error
+		c.confirm, err = confirmed(msg, sentAt{sent, sent})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := &v2Stream{core: c, d: c.daemon, epoch: c.life.Epoch, verified: msg}
+		return c, s, msg
+	}
+
+	t.Run("rotation", func(t *testing.T) {
+		_, s, _ := setup(t)
+		if _, err := s.rotation(t.Context()); !errors.Is(err, errConfirmExpired) {
+			t.Fatalf("rotation returned %v, want errConfirmExpired", err)
+		}
+	})
+
+	t.Run("apply", func(t *testing.T) {
+		_, s, msg := setup(t)
+		if _, err := s.apply(t.Context(), msg); !errors.Is(err, errConfirmExpired) {
+			t.Fatalf("apply returned %v, want errConfirmExpired", err)
+		}
+	})
+
+	t.Run("heartbeat_ack", func(t *testing.T) {
+		c, _ := managedShare(t, "")
+		base := time.Now().UTC().Truncate(time.Second)
+		var skewSec atomic.Int64
+		c.Now = func() time.Time { return base.Add(time.Duration(skewSec.Load()) * time.Second) }
+		c.NowMono = func() time.Time { return base.Add(time.Duration(skewSec.Load()) * time.Second) }
+		msg := hub.ServerMessage{
+			Type: "activated", Decision: "active", ReqID: "r", ConnID: 7,
+			DeviceID: "dev", TenantID: "ten",
+			GrantID: "g", AccountID: "account", Mode: "share", Generation: 42, DeviceSeq: 1,
+			ServerTime: base.Format(time.RFC3339),
+			EndsAt:     base.Add(time.Hour).Format(time.RFC3339),
+		}
+		var err error
+		c.confirm, err = confirmed(msg, c.clock())
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.daemon.HeartbeatSec = 1
+		c.daemon.HeartbeatTimeout = 5 * time.Second
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			var m hub.AgentMessage
+			if err := wsjson.Read(r.Context(), conn, &m); err != nil {
+				return
+			}
+			// Simulate sleep/wake exceeding 120s local confirmation window before
+			// the heartbeat_ack arrives, while EndsAt is still nearly an hour away.
+			skewSec.Store(121)
+			ackTime := base.Add(121 * time.Second)
+			_ = wsjson.Write(r.Context(), conn, hub.ServerMessage{
+				Type: "heartbeat_ack", Decision: "active", ReqID: m.ReqID, ConnID: msg.ConnID,
+				DeviceID: "dev", TenantID: "ten", GrantID: msg.GrantID, AccountID: msg.AccountID,
+				Mode: msg.Mode, Generation: msg.Generation, DeviceSeq: msg.DeviceSeq,
+				ServerTime: ackTime.Format(time.RFC3339),
+				EndsAt:     base.Add(time.Hour).Format(time.RFC3339),
+			})
+			_, _, _ = conn.Read(r.Context())
+		}))
+		defer srv.Close()
+		conn, _, err := websocket.Dial(t.Context(), srv.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.CloseNow()
+		s := &v2Stream{core: c, d: c.daemon, epoch: c.life.Epoch, conn: conn, verified: msg}
+		s.cfg.DeviceID, s.cfg.TenantID = "dev", "ten"
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		if err := s.active(ctx); !errors.Is(err, errConfirmExpired) {
+			t.Fatalf("active() on late heartbeat_ack returned %v, want errConfirmExpired", err)
+		}
+	})
+}
+
+// Regression for Round 2 #5: legacy CLI Daemon must never ignore desktopRun()
+// errors or report Wiped=true / ReturnWiped=true when Windows refuses to quit.
+func TestLegacyCLIDaemonChecksDesktopRunError(t *testing.T) {
+	t.Run("wipe", func(t *testing.T) {
+		c, h := managedShare(t, "")
+		app := &controlledDesktop{refuse: true}
+		app.running.Store(true)
+		d := c.daemon
+		d.Desktop = NewDesktopManager(app)
+		auth := filepath.Join(h, "auth.json")
+		managed := readTestFile(t, auth)
+
+		ack := d.wipe(hub.ServerMessage{Type: "wipe", GrantID: "g", Reason: "revoked"})
+		if ack.OK {
+			t.Fatalf("wipe reported OK=true when desktop refused quit: %+v", ack)
+		}
+		if d.CurrentState().GrantID != "g" {
+			t.Fatalf("wipe cleared local state after desktop refusal: %+v", d.CurrentState())
+		}
+		wantFile(t, auth, managed)
+	})
+
+	t.Run("heartbeat_no_grant", func(t *testing.T) {
+		c, h := managedShare(t, "")
+		app := &controlledDesktop{refuse: true}
+		app.running.Store(true)
+		d := c.daemon
+		d.Desktop = NewDesktopManager(app)
+		auth := filepath.Join(h, "auth.json")
+		managed := readTestFile(t, auth)
+
+		d.mu.Lock()
+		d.handleHeartbeatAckLocked(hub.ServerMessage{Type: "heartbeat_ack", GrantID: ""})
+		d.mu.Unlock()
+		if d.CurrentState().GrantID != "g" {
+			t.Fatalf("heartbeat no-grant cleared local state after desktop refusal: %+v", d.CurrentState())
+		}
+		wantFile(t, auth, managed)
+	})
+
+	t.Run("wipeForReturn", func(t *testing.T) {
+		c, h := newTestCore(t)
+		h = resolveHome(h)
+		writeTestFile(t, filepath.Join(h, "auth.json"), personalLogin)
+		applyTestGrant(t, c.daemon.Writer, "g-lease", "lease")
+		d := c.daemon
+		d.state = LocalState{GrantID: "g-lease", AccountID: "account", Mode: "lease", Generation: 42, LastRTHash: hashToken("real-refresh")}
+		app := &controlledDesktop{refuse: true}
+		app.running.Store(true)
+		d.Desktop = NewDesktopManager(app)
+		auth := filepath.Join(h, "auth.json")
+		managed := readTestFile(t, auth)
+
+		newer, err := d.wipeForReturn(42)
+		if !errors.Is(err, errDesktopBusy) || newer != nil {
+			t.Fatalf("wipeForReturn = (%v, %v), want (nil, errDesktopBusy)", newer, err)
+		}
+		if d.CurrentState().ReturnWiped {
+			t.Fatal("wipeForReturn marked ReturnWiped=true despite desktop refusal")
+		}
+		wantFile(t, auth, managed)
+	})
+}
+
+// Regression for Round 2 #7: if a grant is renewed while in waiting_cleanup,
+// escalateWaitingCleanup must update waitConfirm's serverEndsAt so deadlineLoop
+// does not interrupt running tasks on the stale expiry timestamp.
+func TestEscalateWaitingCleanupRefreshesRenewedDeadline(t *testing.T) {
+	c, h := managedShare(t, "")
+	app := desktopForTest(c)
+	app.cannotAsk = true
+	auth := filepath.Join(h, "auth.json")
+	managed := readTestFile(t, auth)
+	now := time.Now().UTC()
+
+	c.lifeMu.Lock()
+	c.desk.phase = "waiting_cleanup"
+	c.desk.waitConfirm = &confirmation{
+		grantID:      "g",
+		sent:         sentAt{now.Add(-2 * time.Minute), now.Add(-2 * time.Minute)},
+		serverTime:   now.Add(-2 * time.Minute),
+		serverEndsAt: now.Add(30 * time.Second), // stale old deadline
+	}
+	c.lifeMu.Unlock()
+
+	c.mu.Lock()
+	c.lastServerTime = now
+	c.lastServerAt = sentAt{now, now}
+	c.cloudGrants = []store.DeviceGrantView{{
+		ID:     "g",
+		Status: "active",
+		EndsAt: now.Add(time.Hour).Format(time.RFC3339),
+	}}
+	c.mu.Unlock()
+
+	if escalated := c.escalateWaitingCleanup(t.Context(), nil); escalated {
+		t.Fatal("renewed active grant should not escalate")
+	}
+	c.lifeMu.Lock()
+	wc := c.desk.waitConfirm
+	phase := c.desk.phase
+	c.lifeMu.Unlock()
+	if phase != "waiting_cleanup" || wc == nil {
+		t.Fatalf("unexpected phase=%q waitConfirm=%v", phase, wc)
+	}
+	// Passing the old 30s deadline must no longer consider the grant ended.
+	afterOld := sentAt{now.Add(2 * time.Minute), now.Add(2 * time.Minute)}
+	if wc.ended(afterOld) {
+		t.Fatal("waitConfirm still ended at stale deadline after renewal")
+	}
+	afterNew := sentAt{now.Add(61 * time.Minute), now.Add(61 * time.Minute)}
+	if !wc.ended(afterNew) {
+		t.Fatal("waitConfirm did not honor renewed deadline")
+	}
+	wantFile(t, auth, managed)
+	if app.quits.Load() != 0 {
+		t.Fatalf("unexpected quit during active renewal: %d", app.quits.Load())
+	}
+}
+
+// Regression for Round 2 #6: an installed Mode B lease deleted while offline in
+// waiting_cleanup disappears from the open grants list; escalateWaitingCleanup
+// must still queue and complete the two-phase late return for the exact grant.
+func TestEscalateWaitingCleanupReturnsDeletedModeBLease(t *testing.T) {
+	for _, refuseFirst := range []bool{false, true} {
+		name := "immediate"
+		if refuseFirst {
+			name = "refused_then_manual_exit"
+		}
+		t.Run(name, func(t *testing.T) {
+			c, h := newTestCore(t)
+			h = resolveHome(h)
+			seedLease(t, c, h)
+			c.daemon.state = LocalState{
+				GrantID: "g", AccountID: "a", Mode: "lease",
+				Generation: 7, LastRTHash: hashToken("tracked-rt"),
+				ChatGPTAccountID: "ws", ChatGPTUserID: "user-ws",
+			}
+			c.life.Intent = "session"
+			c.life.TargetGrant = &TargetGrant{GrantID: "g", Mode: "lease"}
+			c.life.Baselines[h] = baseline([]byte(personalLogin), nil)
+
+			var uploads, confirms atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/agent/v1/lease/return/receipt":
+					status := "returning"
+					var gen int64
+					if confirms.Load() > 0 {
+						status = "returned"
+						gen = 7
+					}
+					_ = json.NewEncoder(w).Encode(store.ReturnReceipt{
+						DeviceID: "dev", GrantID: "g", Status: status, FinalGeneration: gen,
+					})
+				case "/agent/v1/lease/return/upload":
+					uploads.Add(1)
+					_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "generation": 7})
+				case "/agent/v1/lease/return/confirm":
+					confirms.Add(1)
+					_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+				case "/agent/v1/state":
+					_ = json.NewEncoder(w).Encode(map[string]any{"deviceId": "dev", "grants": []any{}, "serverTime": time.Now().UTC().Format(time.RFC3339)})
+				default:
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"ok":true}`))
+				}
+			}))
+			defer srv.Close()
+			configureLife(t, c, srv.URL)
+			c.cfg.DeviceID = "dev"
+			c.runCtx, c.ready = t.Context(), true
+
+			app := desktopForTest(c)
+			app.refuse = refuseFirst
+			c.lifeMu.Lock()
+			c.desk.phase = "waiting_cleanup"
+			c.lifeMu.Unlock()
+			c.mu.Lock()
+			c.cloudGrants = nil // deleted account's grant absent from open grants list
+			c.mu.Unlock()
+
+			if !c.escalateWaitingCleanup(t.Context(), nil) {
+				t.Fatal("expected escalation for missing deleted lease")
+			}
+			auth := filepath.Join(h, "auth.json")
+			if refuseFirst {
+				if uploads.Load() != 0 || confirms.Load() != 0 {
+					t.Fatal("uploaded return before desktop quit")
+				}
+				c.lifeMu.Lock()
+				hasPending := c.life.PendingReturn != nil && c.life.PendingReturn.GrantID == "g"
+				phase := c.desk.phase
+				c.lifeMu.Unlock()
+				if !hasPending || phase != "waiting_cleanup" {
+					t.Fatalf("expected queued PendingReturn during waiting_cleanup, pending=%v phase=%q", hasPending, phase)
+				}
+				app.refuse = false
+				app.running.Store(false)
+				c.resumeDesktop(t.Context())
+			}
+			wantFile(t, auth, personalLogin)
+			if uploads.Load() != 1 || confirms.Load() != 1 {
+				t.Fatalf("expected 1 upload + 1 confirm for deleted lease return, got uploads=%d confirms=%d", uploads.Load(), confirms.Load())
+			}
+			c.lifeMu.Lock()
+			pr := c.life.PendingReturn
+			c.lifeMu.Unlock()
+			if pr != nil {
+				t.Fatalf("PendingReturn not cleared after late return receipt: %+v", pr)
+			}
+		})
+	}
+}

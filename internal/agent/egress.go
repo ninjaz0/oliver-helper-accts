@@ -593,6 +593,26 @@ func (r *egressRun) post(ctx context.Context, path string, in, out any) egressRe
 	return got
 }
 
+func sameOrigin(a, b string) bool {
+	u1, err1 := url.Parse(a)
+	u2, err2 := url.Parse(b)
+	if err1 != nil || err2 != nil || u1.Hostname() == "" || u2.Hostname() == "" {
+		return false
+	}
+	portOf := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if strings.EqualFold(u.Scheme, "https") {
+			return "443"
+		}
+		return "80"
+	}
+	h1 := strings.TrimSuffix(strings.ToLower(u1.Hostname()), ".")
+	h2 := strings.TrimSuffix(strings.ToLower(u2.Hostname()), ".")
+	return strings.EqualFold(u1.Scheme, u2.Scheme) && h1 == h2 && portOf(u1) == portOf(u2)
+}
+
 // send makes one observation. The connection is what is being observed, so it
 // is always a new one, and it takes the path the main site would be reached
 // by: a proxy that fails is not bypassed.
@@ -614,7 +634,9 @@ func (r *egressRun) send(ctx context.Context, entry egress.Entry, seq int64) egr
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: r.who.roots, ClientSessionCache: r.resume}
-	if r.who.token == "" && len(r.who.cert.Certificate) > 0 {
+	// Present the mTLS device certificate ONLY to the exact same origin as the
+	// enrolled agent server, never to family subdomains (v4./v6.).
+	if r.who.token == "" && len(r.who.cert.Certificate) > 0 && sameOrigin(r.who.server, entry.Origin) {
 		tlsCfg.Certificates = []tls.Certificate{r.who.cert}
 	}
 	tr := &http.Transport{

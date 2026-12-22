@@ -93,8 +93,9 @@ func (c *Core) enterDesktopLocked(request context.Context, phase string, interru
 			t.phase = ""
 		}
 		// One bounded interval coalesces cleanup + immediate restore, including
-		// the initial cold-start reconciliation. Never wait for the network.
-		if len(t.pending) > 0 && t.reopenAt.IsZero() {
+		// the initial cold-start reconciliation. Never wait for the network, and
+		// never reopen while waiting for a deferred cleanup/install to finish.
+		if t.phase == "" && len(t.pending) > 0 && t.reopenAt.IsZero() {
 			t.reopenAt = time.Now().Add(c.Desktop.Debounce)
 		}
 		t.io.Unlock()
@@ -137,7 +138,7 @@ func (c *Core) desktopLoop(ctx context.Context) {
 		t := &c.desk
 		wait := t.phase == "waiting_cleanup" || t.phase == "waiting_install" || t.phase == "waiting_personal"
 		retry := t.retry
-		launch := len(t.pending) > 0 && t.phase != "open_failed" && !t.reopenAt.IsZero() && !time.Now().Before(t.reopenAt)
+		launch := !wait && t.phase == "" && len(t.pending) > 0 && !t.reopenAt.IsZero() && !time.Now().Before(t.reopenAt)
 		c.lifeMu.Unlock()
 		if launch {
 			c.reopenDesktop(ctx)
@@ -170,7 +171,7 @@ func (c *Core) reopenDesktop(ctx context.Context) {
 	t.io.Lock()
 	defer t.io.Unlock()
 	c.lifeMu.Lock()
-	if ctx.Err() != nil || c.runCtx == nil || c.runCtx.Err() != nil || c.handoff.Load() || t.phase == "open_failed" || len(t.pending) == 0 || time.Now().Before(t.reopenAt) {
+	if ctx.Err() != nil || c.runCtx == nil || c.runCtx.Err() != nil || c.handoff.Load() || t.phase != "" || len(t.pending) == 0 || time.Now().Before(t.reopenAt) {
 		c.lifeMu.Unlock()
 		return
 	}
@@ -273,11 +274,14 @@ func (c *Core) escalateWaitingCleanup(ctx context.Context, refreshErr error) boo
 	if !terminated {
 		c.mu.Lock()
 		foundActive := false
+		var activeEndsAt string
+		srvTime, srvAt := c.lastServerTime, c.lastServerAt
 		for _, g := range c.cloudGrants {
 			if g.ID == target.GrantID {
 				switch g.Status {
 				case "active":
 					foundActive = true
+					activeEndsAt = g.EndsAt
 				case "returning":
 					returning = true
 				}
@@ -286,6 +290,25 @@ func (c *Core) escalateWaitingCleanup(ctx context.Context, refreshErr error) boo
 		}
 		c.mu.Unlock()
 		if foundActive {
+			// Refresh the deadline used by deadlineLoop so a renewed grant does
+			// not interrupt running tasks on a stale expiry timestamp. This never
+			// restores c.confirm or grants hosting permission from a list read.
+			c.lifeMu.Lock()
+			if c.desk.phase == "waiting_cleanup" && c.life.TargetGrant != nil && c.life.TargetGrant.GrantID == target.GrantID {
+				if activeEndsAt == "" {
+					if c.desk.waitConfirm != nil {
+						c.desk.waitConfirm.serverEndsAt = time.Time{}
+					}
+				} else if newEnd, err := time.Parse(time.RFC3339Nano, activeEndsAt); err == nil && !srvTime.IsZero() {
+					c.desk.waitConfirm = &confirmation{
+						grantID:      target.GrantID,
+						sent:         srvAt,
+						serverTime:   srvTime,
+						serverEndsAt: newEnd,
+					}
+				}
+			}
+			c.lifeMu.Unlock()
 			return false
 		}
 		terminated = true
@@ -307,15 +330,19 @@ func (c *Core) escalateWaitingCleanup(ctx context.Context, refreshErr error) boo
 		c.lifeMu.Unlock()
 		return false
 	}
-	if returning {
-		c.queueReturn(d.CurrentState(), "user_return")
+	st := d.CurrentState()
+	// For an installed Mode B lease, a missing/deleted grant must still run the
+	// two-phase late return path so the server records device cleanup evidence.
+	leaseReturn := !errors.Is(refreshErr, errStateUnauthorized) && (returning || (target.Mode == "lease" && st.Mode == "lease" && st.GrantID == target.GrantID))
+	if leaseReturn {
+		c.queueReturn(st, "user_return")
 	}
 	c.life.TargetGrant = nil
 	c.desk.waitConfirm = nil
 	if err := c.cleanup(d, true); err != nil && !errors.Is(err, context.Canceled) {
 		c.invalidate()
 	}
-	needReturn := returning && c.life.Op == nil && c.desk.phase != "waiting_cleanup" && c.life.PendingReturn != nil
+	needReturn := leaseReturn && c.life.Op == nil && c.desk.phase != "waiting_cleanup" && c.life.PendingReturn != nil
 	c.lifeMu.Unlock()
 	if needReturn && ctx.Err() == nil {
 		_, _ = c.stopHosting(ctx, "", "", true)

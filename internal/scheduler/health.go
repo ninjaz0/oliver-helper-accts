@@ -295,6 +295,9 @@ func (c *Coordinator) probeAccount(ctx context.Context, accountID string, deep b
 	if !deep || rawStatus != oauth.HealthHealthy {
 		return res, nil
 	}
+	if c.afterL2Probe != nil {
+		c.afterL2Probe()
+	}
 	acc, bundle, err = c.store.GetAccountTokens(accountID)
 	if err != nil {
 		if errors.Is(err, store.ErrAccountDeleted) {

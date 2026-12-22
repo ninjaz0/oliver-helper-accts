@@ -74,8 +74,9 @@ type Coordinator struct {
 	usageMu     sync.Mutex
 	usageActive map[string]struct{}
 
-	healthOnce sync.Once
-	health     *healthState
+	healthOnce   sync.Once
+	health       *healthState
+	afterL2Probe func() // test hook invoked between L2 and L3 in probeAccount
 }
 
 func New(st *store.Store, oa *oauth.Client, h *hub.Hub, cfg Config) *Coordinator {
@@ -222,8 +223,22 @@ func (c *Coordinator) UpsertReauthAccount(in store.AccountUpsertInput) (string, 
 	in.OnStandbyDevices = func(ids []string) { standbyDevices = append([]string{}, ids...) }
 	id, prev, devices, err := c.store.UpsertAccount(in)
 	if err != nil {
-		if pf.Managed && refreshRes != nil && (errors.Is(err, store.ErrAccountDeleted) || errors.Is(err, store.ErrConflict)) {
-			c.revokeDeletedRotation(in.ReauthAccountID, pf.Generation, pf.ChatGPTAccountID, pf.ChatGPTUserID, in.ProxyURL, refreshRes)
+		if pf.Managed && refreshRes != nil && refreshRes.RotatedRT && refreshRes.Bundle.HasRefreshToken() {
+			// A forced reauth already rotated this account's live server-owned RT.
+			// Never drop the new RT: either preserve it on the still-active account
+			// (keeping concurrent metadata edits intact) or queue revocation if deleted.
+			if pf.ChatGPTUserID == "" || refreshRes.UserInfo.ChatGPTUserID == "" || refreshRes.UserInfo.ChatGPTUserID == pf.ChatGPTUserID {
+				preserved, pErr := c.store.PreserveManagedRotation(
+					in.ReauthAccountID, pf.Generation, pf.SourceFingerprint, pf.ChatGPTAccountID, pf.ChatGPTUserID,
+					refreshRes.Bundle, refreshRes.UserInfo.Email, refreshRes.UserInfo.ChatGPTAccountID, refreshRes.UserInfo.PlanType, refreshRes.ATExpiresAt,
+				)
+				if pErr != nil {
+					c.reportError(in.ReauthAccountID, "未能保存强制重登期间的轮换令牌")
+				}
+				if !preserved {
+					c.revokeDeletedRotation(in.ReauthAccountID, pf.Generation, pf.ChatGPTAccountID, pf.ChatGPTUserID, in.ProxyURL, refreshRes)
+				}
+			}
 		}
 		return id, prev, devices, err
 	}

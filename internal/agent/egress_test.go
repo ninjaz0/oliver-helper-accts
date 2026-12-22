@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1233,5 +1234,87 @@ func TestEgressLoginOfTheCommandLine(t *testing.T) {
 	tr, ok := l.client().Transport.(*http.Transport)
 	if !ok || len(tr.TLSClientConfig.Certificates) != 1 || !slices.Equal(tr.TLSClientConfig.Certificates[0].Certificate[0], cert.Certificate[0]) {
 		t.Fatal("does not present the device certificate")
+	}
+}
+
+// Regression for Round 2 #8: in mTLS mode, the device client certificate may
+// only be presented to the exact same origin as the enrolled agent server,
+// never to family subdomains (v4./v6.).
+func TestEgressMTLSClientCertRestrictedToSameOrigin(t *testing.T) {
+	serverCert, roots := simCert()
+	devPath := filepath.Join(t.TempDir(), "device.pem")
+	devCert, _, err := LoadOrCreateIdentity(devPath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newMTLSProbe := func(t *testing.T) (*httptest.Server, *atomic.Int32) {
+		t.Helper()
+		var peerCount atomic.Int32
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := &httptest.Server{
+			Listener: ln,
+			TLS: &tls.Config{
+				Certificates: []tls.Certificate{serverCert},
+				ClientAuth:   tls.RequestClientCert,
+			},
+			Config: &http.Server{
+				ErrorLog: log.New(io.Discard, "", 0),
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.TLS != nil {
+						peerCount.Store(int32(len(r.TLS.PeerCertificates)))
+					}
+					w.WriteHeader(http.StatusNoContent)
+				}),
+			},
+		}
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+		return srv, &peerCount
+	}
+
+	sameSrv, samePeers := newMTLSProbe(t)
+	subSrv, subPeers := newMTLSProbe(t)
+	_, samePort, _ := net.SplitHostPort(sameSrv.Listener.Addr().String())
+	_, subPort, _ := net.SplitHostPort(subSrv.Listener.Addr().String())
+	sameOriginURL := "https://" + simHost + ":" + samePort
+	subOriginURL := "https://v4." + simHost + ":" + subPort
+
+	hosts := map[string]string{
+		"tcp4 " + simHost:       sameSrv.Listener.Addr().String(),
+		"tcp4 v4." + simHost:    subSrv.Listener.Addr().String(),
+	}
+	r := &egressRun{
+		who:    egressLogin{server: sameOriginURL, cert: devCert, roots: roots},
+		resume: tls.NewLRUClientSessionCache(4),
+		egressCollector: &egressCollector{
+			proxy: func(*http.Request) (*url.URL, error) { return nil, nil },
+			dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				host, _, _ := net.SplitHostPort(addr)
+				to, ok := hosts[network+" "+host]
+				if !ok {
+					return nil, errors.New("unexpected dial: " + network + " " + host)
+				}
+				return (&net.Dialer{}).DialContext(ctx, network, to)
+			},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), egress.Budget)
+	defer cancel()
+	if got := r.send(ctx, egress.Entry{Family: 4, Origin: sameOriginURL, Ticket: "t1"}, 1); got.status != http.StatusNoContent {
+		t.Fatalf("same-origin mTLS sample failed: %+v", got)
+	}
+	if samePeers.Load() != 1 {
+		t.Fatalf("same-origin entry received %d client certs, want 1", samePeers.Load())
+	}
+
+	if got := r.send(ctx, egress.Entry{Family: 4, Origin: subOriginURL, Ticket: "t2"}, 2); got.status != http.StatusNoContent {
+		t.Fatalf("subdomain sample failed: %+v", got)
+	}
+	if subPeers.Load() != 0 {
+		t.Fatalf("v4 subdomain received %d client certs, want 0", subPeers.Load())
 	}
 }

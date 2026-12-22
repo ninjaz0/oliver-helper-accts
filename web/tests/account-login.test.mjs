@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { api } from '../api.js';
-import { challengeHTML, methodPicker, bindMethods } from '../admin/account-login.js';
+import { api, APIError } from '../api.js';
+import { challengeHTML, methodPicker, bindMethods, createAccountLogin } from '../admin/account-login.js';
 import { safeOAuthURL } from '../format.js';
 
 const link = 'https://auth.openai.com/oauth/authorize?state=test&code_challenge=demo&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback';
@@ -67,4 +67,147 @@ test('login client separates the card endpoints, progress and scoped conflict de
     ['/api/accounts/login/flows/lookup', 'POST', { requestId: 'test' }],
     ['/api/accounts/login/flows/a%2Fb/cancel', 'POST', {}],
   ]);
+});
+
+function createLoginHarness(t, initialSnapshot) {
+  const priorDoc = globalThis.document;
+  let currentSnap = initialSnapshot;
+  let elements = new Map();
+  let dmButtons = [];
+  let methodButtons = [];
+  let closes = 0;
+  let refreshes = 0;
+  let onCloseCb = null;
+
+  const mkEl = (id, init = {}) => ({
+    id,
+    value: '',
+    textContent: '',
+    hidden: false,
+    disabled: false,
+    checked: false,
+    isConnected: true,
+    dataset: {},
+    attrs: {},
+    classList: { toggle() {} },
+    setAttribute(k, v) { this.attrs[k] = v; },
+    getAttribute(k) { return this.attrs[k]; },
+    replaceChildren() {},
+    focus() {},
+    ...init,
+  });
+
+  const parseModal = (body, footer) => {
+    elements = new Map();
+    const html = body + footer;
+    for (const [, id] of html.matchAll(/id="([^"]+)"/g)) {
+      const mVal = html.match(new RegExp(`id="${id}"[^>]*value="([^"]*)"`));
+      const checked = new RegExp(`id="${id}"[^>]*checked`).test(html);
+      elements.set('#' + id, mkEl(id, { value: mVal ? mVal[1] : '', checked }));
+    }
+    methodButtons = Array.from(html.matchAll(/data-login-method="([^"]+)"/g), ([, loginMethod]) =>
+      mkEl('', { dataset: { loginMethod } }));
+    dmButtons = Array.from(html.matchAll(/aria-pressed="(true|false)"[^>]*data-dm="([^"]+)"/g), ([, pressed, dm]) =>
+      mkEl('', { dataset: { dm }, attrs: { 'aria-pressed': pressed } }));
+    const root = elements.get('#account-login');
+    const stage = elements.get('#login-stage');
+    let stageHTML = '';
+    Object.defineProperty(stage, 'innerHTML', {
+      get: () => stageHTML,
+      set: (v) => {
+        stageHTML = v;
+        for (const [, id] of v.matchAll(/id="([^"]+)"/g)) {
+          if (!elements.has('#' + id)) elements.set('#' + id, mkEl(id));
+        }
+      },
+    });
+    const hintEl = mkEl('login-hint');
+    root.querySelector = (sel) => {
+      if (sel === '[data-login-hint]') return hintEl;
+      if (sel === '[data-dm][aria-pressed="true"]') {
+        return dmButtons.find((b) => b.attrs['aria-pressed'] === 'true') || dmButtons[0];
+      }
+      return elements.get(sel) || null;
+    };
+    root.querySelectorAll = (sel) => {
+      if (sel === '[data-login-method]') return methodButtons;
+      if (sel === '[data-dm]') return dmButtons;
+      return [];
+    };
+  };
+
+  globalThis.document = {
+    querySelector: (sel) => elements.get(sel) || null,
+    addEventListener() {},
+    removeEventListener() {},
+    visibilityState: 'visible',
+  };
+  t.after(() => { globalThis.document = priorDoc; });
+
+  const openLogin = createAccountLogin({
+    openModal(_title, body, footer, opts = {}) {
+      onCloseCb = opts.onClose || null;
+      parseModal(body, footer);
+    },
+    closeModal() {
+      closes++;
+      if (elements.get('#account-login')) elements.get('#account-login').isConnected = false;
+      onCloseCb?.();
+    },
+    snapshot: () => currentSnap,
+    refreshState: async () => { refreshes++; },
+    toast() {},
+    onSaved() {},
+  });
+
+  return {
+    openLogin,
+    $: (sel) => elements.get(sel),
+    methodButton: (m) => methodButtons.find((b) => b.dataset.loginMethod === m),
+    setSnapshot: (s) => { currentSnap = s; },
+    stats: () => ({ closes, refreshes }),
+  };
+}
+
+test('re-login omits unchanged metadata, handles import 404 deletion and cancel target_changed', async (t) => {
+  const account = { id: 'acc-1', label: '原始备注', proxyUrl: 'http://proxy.test:8080', dispatchMode: 'lease' };
+  const h = createLoginHarness(t, { accountLoginFlows: true, accounts: [account] });
+  const starts = [];
+  t.mock.method(api, 'startPKCE', async (body) => {
+    starts.push(body);
+    return {
+      flowId: 'flow-1', method: 'pkce', status: 'pending',
+      authorizeUrl: link, expiresAt: '2027-01-01T00:00:00Z',
+    };
+  });
+  t.mock.method(api, 'cancelLogin', async () => ({
+    status: 'cancelled', reason: 'target_changed', error: '原账号配置已变更',
+  }));
+
+  h.openLogin({ account });
+  await h.$('#login-start').onclick();
+  assert.equal(starts.length, 1);
+  // Unchanged label/proxy/dispatchMode must be sent empty so concurrent edits are preserved.
+  assert.equal(starts[0].label, '');
+  assert.equal(starts[0].proxyUrl, '');
+  assert.equal(starts[0].dispatchMode, '');
+  assert.equal(starts[0].reauthAccountId, 'acc-1');
+
+  // Cancel returns target_changed while account still exists with updated metadata -> reloads form, does not close.
+  h.setSnapshot({ accountLoginFlows: true, accounts: [{ ...account, label: '同事改过的新备注' }] });
+  await h.$('#login-cancel').onclick();
+  assert.equal(h.stats().refreshes, 1);
+  assert.equal(h.stats().closes, 0);
+  assert.equal(h.$('#ob-label').value, '同事改过的新备注');
+
+  // Now test JSON import receiving 404 after another admin deleted the account -> refreshes and closes modal.
+  t.mock.method(api, 'importAccounts', async () => {
+    h.setSnapshot({ accountLoginFlows: true, accounts: [] });
+    throw new APIError('账号已删除', 404);
+  });
+  h.methodButton('import').onclick();
+  h.$('#imp-payload').value = '{"tokens":{"refresh_token":"rt"}}';
+  await h.$('#login-start').onclick();
+  assert.ok(h.stats().refreshes >= 2);
+  assert.equal(h.stats().closes, 1);
 });

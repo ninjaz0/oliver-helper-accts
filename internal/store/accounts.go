@@ -160,6 +160,88 @@ func (s *Store) PreflightAccountImport(in AccountUpsertInput) (ImportPreflight, 
 	return pf, nil
 }
 
+// PreserveManagedRotation commits only the rotated server-owned token bundle
+// when an administrator forced-reauth refreshed the account's live RT but the
+// outer form submission was rejected (e.g. concurrent metadata edit or session
+// expiry). Concurrent metadata edits and open grants stay untouched.
+// Returns preserved=false without error if the account was deleted or its
+// generation/owner/fingerprint already moved.
+func (s *Store) PreserveManagedRotation(id string, generation int64, origFP, origAccount, origUser string, b vault.TokenBundle, email, chatgptAccountID, planType string, atExpiresAt int64) (bool, error) {
+	b.RefreshToken = strings.TrimSpace(b.RefreshToken)
+	if !b.HasRefreshToken() || origFP == "" {
+		return false, nil
+	}
+	if chatgptAccountID == "" {
+		chatgptAccountID = b.ChatGPTAccountID
+	}
+	if b.ChatGPTAccountID != "" && b.ChatGPTAccountID != chatgptAccountID {
+		return false, nil
+	}
+	if origAccount != "" && chatgptAccountID != "" && origAccount != chatgptAccountID {
+		return false, nil
+	}
+	b.ChatGPTAccountID = cmp.Or(chatgptAccountID, origAccount)
+	if b.AuthMode == "" {
+		b.AuthMode = "chatgpt"
+	}
+	newFP := s.rtFingerprint(b)
+	now := s.now().Unix()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var curAccount, curUser, curEmail, curPlan, curOwner, curFP string
+	var curGen int64
+	err = tx.QueryRow(`SELECT generation, chatgpt_account_id, chatgpt_user_id, email, plan_type, refresh_owner, rt_fingerprint
+		FROM accounts WHERE id=? AND deleted_at=0 AND exclusive_id IS NULL`, id).
+		Scan(&curGen, &curAccount, &curUser, &curEmail, &curPlan, &curOwner, &curFP)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if curGen != generation || curOwner != RefreshOwnerServer || curFP != origFP {
+		return false, nil
+	}
+	if (curAccount != "" && b.ChatGPTAccountID != "" && curAccount != b.ChatGPTAccountID) ||
+		(curUser != "" && origUser != "" && curUser != origUser) {
+		return false, nil
+	}
+	if err := checkRevocationQ(tx, origFP); err != nil {
+		return false, nil
+	}
+	sealed, err := s.vault.Encrypt(id, b)
+	if err != nil {
+		return false, err
+	}
+	nextGen := curGen + 1
+	res, err := tx.Exec(`UPDATE accounts
+		SET email=?, chatgpt_account_id=?, plan_type=?, generation=?, has_refresh_token=1,
+		    at_expires_at=?, last_refresh_at=?, enc_tokens=?, rt_fingerprint=?, updated_at=?
+		WHERE id=? AND deleted_at=0 AND generation=? AND refresh_owner=? AND rt_fingerprint=?`,
+		cmp.Or(email, curEmail), cmp.Or(b.ChatGPTAccountID, curAccount), cmp.Or(planType, curPlan), nextGen,
+		atExpiresAt, now, sealed, newFP, now,
+		id, curGen, RefreshOwnerServer, origFP,
+	)
+	if err != nil {
+		return false, accountWriteError(err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return false, err
+	}
+	if err := s.recordTokenEventTx(tx, id, nextGen, "server", "refresh", fmt.Sprintf("保留强制重登轮换结果 (Gen #%d)", nextGen), now); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // UpsertAccount creates a new managed account or re-authenticates an existing one.
 // On re-auth, it returns any previous refresh_token (for best-effort upstream revocation)
 // and any device IDs whose grants were invalidated (for push wipe).

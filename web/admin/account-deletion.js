@@ -226,5 +226,10 @@ export function createDeletionAdmin({ snapshot, openModal, closeModal, setModalL
       }
     }
   }
-  return { open, history };
+  function reset(slot) {
+    if (!slot) return;
+    slot.dataset.offset = '0';
+    slot.targetOffset = 0;
+  }
+  return { open, history, reset };
 }

@@ -2632,7 +2632,7 @@ $('#workspace').addEventListener('click', async (e) => {
     state.accountScope = segment.dataset.scope;
     if (state.accountScope === 'deleted') {
       state.deletionAttentionOnly = false;
-      $('#deleted-accounts-slot').dataset.offset = '0';
+      deletions.reset($('#deleted-accounts-slot'));
     }
     renderAll();
     if (state.tab === 'accounts' && prevTab !== 'accounts' && state.accountScope !== 'deleted') triggerAutoQuotaRefresh(false);

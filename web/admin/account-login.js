@@ -118,6 +118,9 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
     let flow, params, method, timer, controller, lookup, previous;
     let revision = 0, failures = 0, fileSeq = 0, fileReading = false;
     let busy = false, owned = false, disposed = false, paused = false, saved = false;
+    let initialLabel = account?.label || '';
+    let initialProxy = account?.proxyUrl || '';
+    let initialDispatch = account?.dispatchMode === 'lease' ? 'lease' : account?.dispatchMode === 'share' ? 'share' : '';
     const snap = snapshot();
     const targetId = card?.id || account?.id || '';
     const trackedAccountId = card
@@ -194,9 +197,32 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
         showError('读取文件失败，请重新选择或粘贴 JSON。');
       }
     };
+    function reloadAccountForm(latest) {
+      if (!account || !latest) return;
+      const fresh = latest.accounts?.find((a) => a.id === targetId);
+      if (!fresh) return;
+      initialLabel = fresh.label || '';
+      initialProxy = fresh.proxyUrl || '';
+      initialDispatch = fresh.dispatchMode === 'lease' ? 'lease' : fresh.dispatchMode === 'share' ? 'share' : '';
+      const labelEl = $('#ob-label');
+      const proxyEl = $('#ob-proxy');
+      if (labelEl) labelEl.value = initialLabel;
+      if (proxyEl) proxyEl.value = initialProxy;
+      const modeVal = initialDispatch || 'share';
+      for (const el of modes) {
+        const active = el.dataset.dm === modeVal;
+        el.classList.toggle('is-active', active);
+        el.setAttribute('aria-pressed', String(active));
+      }
+      params = null;
+    }
     async function closeIfTargetDeleted() {
       if (!targetId) return false;
-      await refreshState(false);
+      try {
+        await refreshState(false);
+      } catch {
+        return false;
+      }
       if (!active()) return true;
       const latest = snapshot();
       const exists = card
@@ -207,12 +233,25 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
         toast('账号已移除，已关闭相关窗口。');
         return true;
       }
+      reloadAccountForm(latest);
       return false;
     }
     function options() {
       if (card) return {};
-      return { label: $('#ob-label').value.trim(), proxyUrl: $('#ob-proxy').value.trim(),
-        dispatchMode: $('[data-dm][aria-pressed="true"]').dataset.dm, reauthAccountId: account?.id || '' };
+      const label = $('#ob-label').value.trim();
+      const proxyUrl = $('#ob-proxy').value.trim();
+      const dispatchMode = $('[data-dm][aria-pressed="true"]').dataset.dm;
+      if (account) {
+        // Send only metadata the operator explicitly changed so concurrent
+        // edits to unchanged fields are preserved by the server.
+        return {
+          label: label !== initialLabel ? label : '',
+          proxyUrl: proxyUrl !== initialProxy ? proxyUrl : '',
+          dispatchMode: !initialDispatch || dispatchMode !== initialDispatch ? dispatchMode : '',
+          reauthAccountId: account.id,
+        };
+      }
+      return { label, proxyUrl, dispatchMode, reauthAccountId: '' };
     }
     function stopReads() {
       revision++;
@@ -405,7 +444,7 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
           lookup = id;
           return read('启动响应未确认，请核对进度。');
         }
-        if (err.status === 404 && targetId) {
+        if ((err.status === 404 || (err.status === 409 && err.reason === 'target_changed')) && targetId) {
           if (await closeIfTargetDeleted()) return;
         }
         if (flow) return read(err.message);
@@ -419,6 +458,12 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
         const result = await api.cancelLogin(flow.flowId);
         if (!active()) return;
         if (result.status === 'cancelled') {
+          if (result.reason === 'target_changed' && targetId) {
+            flow = lookup = previous = null;
+            if (await closeIfTargetDeleted()) return;
+            ready(result.error || '目标账号状态已变化，请核对后重试。');
+            return;
+          }
           ready(note);
           announce('已取消本次授权，请关闭原授权页面。');
           return;
@@ -459,8 +504,14 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
         onSaved({ imported: result.imported, failed: result.failed });
       } catch (err) {
         if (!active()) return;
-        if (!err.status || err.status >= 500) pause('导入结果未确认，请返回列表核对后再试。', false);
-        else ready(err.message);
+        if (!err.status || err.status >= 500) {
+          pause('导入结果未确认，请返回列表核对后再试。', false);
+          return;
+        }
+        if ((err.status === 404 || err.status === 409) && targetId) {
+          if (await closeIfTargetDeleted()) return;
+        }
+        ready(err.message);
       }
     }
     function cancelOnClose(id) {
