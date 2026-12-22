@@ -32,7 +32,7 @@ type mockDesktopController struct {
 	launches int
 }
 
-func (m *mockDesktopController) StopRunning() ([]agent.DesktopApp, error) {
+func (m *mockDesktopController) StopRunning(bool) ([]agent.DesktopApp, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.stops++

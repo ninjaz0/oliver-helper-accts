@@ -1,13 +1,26 @@
-//go:build !darwin || !cgo
+//go:build !windows && (!darwin || !cgo)
 
 package agent
 
-import "errors"
+import (
+	"errors"
+	"runtime"
+)
 
-// Never translate a normal desktop quit into TerminateProcess on Windows.
-func (*MacDesktopController) StopRunning() ([]DesktopApp, error) {
-	return nil, errors.New("此平台不支持自动退出桌面应用")
+func newPlatformDesktopController() DesktopController {
+	if runtime.GOOS == "darwin" {
+		return unsupportedDesktopController{}
+	}
+	return noopDesktopController{}
 }
-func (*MacDesktopController) Relaunch([]DesktopApp) error {
-	return errors.New("此平台不支持自动打开桌面应用")
+
+// unsupportedDesktopController is for a Mac build without cgo. It can see a
+// running app but not ask it to quit, so the login must not change either.
+type unsupportedDesktopController struct{}
+
+func (unsupportedDesktopController) StopRunning(bool) ([]DesktopApp, error) {
+	return nil, errors.New("此版本不支持自动退出桌面应用")
+}
+func (unsupportedDesktopController) Relaunch([]DesktopApp) error {
+	return errors.New("此版本不支持自动打开桌面应用")
 }

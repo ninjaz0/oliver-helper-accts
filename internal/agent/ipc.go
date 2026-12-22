@@ -744,6 +744,9 @@ func (c *Core) startStream(selected string) error {
 	epoch := c.life.Epoch
 	c.lifeMu.Unlock()
 	c.stopDaemonLocked()
+	c.lifeMu.Lock()
+	c.desk.chosen = c.desk.asked.Load()
+	c.lifeMu.Unlock()
 
 	c.mu.Lock()
 	if c.runCtx == nil || c.runCtx.Err() != nil {
@@ -821,7 +824,7 @@ func (c *Core) prepareShutdownLocked() error {
 	}
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
-	if err := c.cleanup(d); err != nil {
+	if err := c.cleanup(d, false); err != nil {
 		return err
 	}
 	if len(c.life.Conflicts) > 0 {
@@ -1134,6 +1137,8 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 	// All state-changing methods are serialized across peers.
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
+	c.desk.asked.Store(true)
+	defer c.desk.asked.Store(false)
 
 	if ctx.Err() != nil {
 		return nil, ctx.Err()

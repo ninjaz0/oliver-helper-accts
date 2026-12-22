@@ -128,7 +128,7 @@ func (c *Core) selectCloud(id string) (any, error) {
 	if st.GrantID == "" || st.OfflineWiped {
 		// An explicit choice may follow a personal login made since startup.
 		// Capture that login before the network round trip, never afterwards.
-		err = c.cleanup(c.daemon)
+		err = c.cleanup(c.daemon, false)
 		if err == nil && !c.permitted() {
 			err = errors.New(changedLogin)
 		}
@@ -212,7 +212,7 @@ func (c *Core) lifecycleCall(ctx context.Context, method string, raw json.RawMes
 				delete(c.life.Conflicts, path)
 			}
 		}
-		err = c.cleanup(c.daemon)
+		err = c.cleanup(c.daemon, false)
 		resolved := len(c.life.Conflicts) == 0 && c.life.Op == nil
 		c.lifeMu.Unlock()
 		if err != nil {
@@ -353,7 +353,7 @@ func (c *Core) stopHosting(ctx context.Context, id, reason string, retry bool) (
 		stopped = make(chan bool, 1)
 		go func() { _, e := postJSON(ctx, hc, cfg.ServerURL+"/agent/v1/stop", struct{}{}); stopped <- e == nil }()
 	}
-	err := c.cleanup(d)
+	err := c.cleanup(d, true)
 	clean := err == nil && len(l.Conflicts) == 0 && l.Op == nil
 	c.lifeMu.Unlock()
 	if stopped != nil {

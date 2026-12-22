@@ -210,19 +210,21 @@ func TestLifecycleEvidence(t *testing.T) {
 func TestLifecycleDeadline(t *testing.T) {
 	start := time.Unix(1000, 0)
 	for _, tc := range []struct {
-		name       string
-		wall, mono int
-		ends       string
-		valid      bool
+		name         string
+		wall, mono   int
+		ends         string
+		valid, ended bool
 	}{
-		{"119", 119, 119, "", true}, {"120", 120, 120, "", false}, {"sleep", 3600, 1, "", false}, {"mono", 119, 120, "", false}, {"rollback", -1, 1, "", false}, {"short", 4, 4, start.Add(4 * time.Second).Format(time.RFC3339), false},
+		{"119", 119, 119, "", true, false}, {"120", 120, 120, "", false, false}, {"sleep", 3600, 1, "", false, false}, {"mono", 119, 120, "", false, false}, {"rollback", -1, 1, "", false, false},
+		{"short", 4, 4, start.Add(4 * time.Second).Format(time.RFC3339), false, true}, {"offline", 120, 120, start.Add(time.Hour).Format(time.RFC3339), false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, err := confirmed(hub.ServerMessage{Decision: "active", ReqID: "r", ConnID: 1, ServerTime: start.Format(time.RFC3339), EndsAt: tc.ends}, sentAt{start, start})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if a.valid(sentAt{start.Add(time.Duration(tc.wall) * time.Second), start.Add(time.Duration(tc.mono) * time.Second)}) != tc.valid {
+			now := sentAt{start.Add(time.Duration(tc.wall) * time.Second), start.Add(time.Duration(tc.mono) * time.Second)}
+			if a.valid(now) != tc.valid || a.ended(now) != tc.ended {
 				t.Fatal("deadline mismatch")
 			}
 		})

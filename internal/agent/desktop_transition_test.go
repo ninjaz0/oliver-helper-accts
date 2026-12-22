@@ -24,14 +24,15 @@ type controlledDesktop struct {
 	quits, opens atomic.Int32
 	onQuit       func()
 	refuse       bool
+	cannotAsk    bool // like ChatGPT for Windows, about running tasks
 }
 
-func (a *controlledDesktop) StopRunning() ([]DesktopApp, error) {
+func (a *controlledDesktop) StopRunning(interrupt bool) ([]DesktopApp, error) {
 	a.quits.Add(1)
 	if a.onQuit != nil {
 		a.onQuit()
 	}
-	if a.refuse {
+	if a.refuse || a.cannotAsk && !interrupt {
 		return nil, errDesktopBusy
 	}
 	a.running.Store(false)
@@ -82,7 +83,7 @@ func TestDesktopTransitionPreservesDetectedComponents(t *testing.T) {
 		}
 	})()
 	c.lifeMu.Lock()
-	finish, err := c.enterDesktopLocked(t.Context(), "install")
+	finish, err := c.enterDesktopLocked(t.Context(), "install", true)
 	if err == nil {
 		finish()
 	}
@@ -119,6 +120,75 @@ func TestDesktopTransitionPreservesDetectedComponents(t *testing.T) {
 	appInfoCache.Unlock()
 	if refreshed {
 		t.Fatal("transition ran a version probe")
+	}
+}
+
+// Going offline or an expired grant must not cost the user a running task. The
+// cleanup waits for a click, and only then restarts the app.
+func TestBackgroundCleanupKeepsDesktopTasks(t *testing.T) {
+	for _, method := range []string{"retry_desktop", "stop_hosting", "prepare_shutdown"} {
+		t.Run(method, func(t *testing.T) {
+			c, h := managedShare(t, "")
+			app := desktopForTest(c)
+			app.cannotAsk = true
+			auth := filepath.Join(h, "auth.json")
+			managed := readTestFile(t, auth)
+			startCore(t, c)
+			if s := c.Snapshot(); s.Lifecycle.DesktopPhase != "waiting_cleanup" || !app.running.Load() || app.quits.Load() != 1 {
+				t.Fatalf("interrupted the app: %+v, quits=%d", s.Lifecycle, app.quits.Load())
+			}
+			wantFile(t, auth, managed)
+			lifeCall(t, c, method, "")
+			lifeWait(t, func() bool { return app.opens.Load() == 1 })
+			if s := c.Snapshot(); s.Lifecycle.DesktopPhase != "" || app.quits.Load() != 2 {
+				t.Fatalf("did not restart the app: %+v, quits=%d", s.Lifecycle, app.quits.Load())
+			}
+			wantFile(t, auth, personalLogin)
+			if c.desk.asked.Load() {
+				t.Fatal("later cleanups would count as the user's")
+			}
+		})
+	}
+}
+
+// A login the server gave until a certain time is over then. One that could
+// only not be confirmed for two minutes may well be valid still.
+func TestLostContactKeepsDesktopTasks(t *testing.T) {
+	for term, ended := range map[time.Duration]bool{time.Minute: true, time.Hour: false} {
+		t.Run(term.String(), func(t *testing.T) {
+			c, h := managedShare(t, "")
+			app := desktopForTest(c)
+			app.cannotAsk = true
+			auth := filepath.Join(h, "auth.json")
+			managed := readTestFile(t, auth)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c.runCtx, c.ready = ctx, true
+			sent := time.Now().Add(-121 * time.Second)
+			var err error
+			c.confirm, err = confirmed(hub.ServerMessage{Decision: "active", ReqID: "r", ConnID: 1, GrantID: "g", Mode: "share",
+				ServerTime: sent.Format(time.RFC3339), EndsAt: sent.Add(term).Format(time.RFC3339)}, sentAt{sent, sent})
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			go func() { c.deadlineLoop(ctx); close(done) }()
+			lifeWait(t, func() bool {
+				c.lifeMu.Lock()
+				defer c.lifeMu.Unlock()
+				return c.confirm == nil && c.desk.phase != "cleanup"
+			})
+			cancel()
+			<-done
+			if ended {
+				wantFile(t, auth, personalLogin)
+			} else {
+				wantFile(t, auth, managed)
+			}
+			if app.running.Load() == ended || (c.desk.phase == "waiting_cleanup") == ended {
+				t.Fatalf("running=%v phase=%q", app.running.Load(), c.desk.phase)
+			}
+		})
 	}
 }
 
