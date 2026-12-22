@@ -513,9 +513,10 @@ func (s *Store) finish(tx *sql.Tx, d *device, h *head, at int64) error {
 	return touch(tx, d.tenant)
 }
 
-// reopen continues the record that the end of the previous session closed,
-// provided no round went missing since. An app that restarts at once, or hands
-// over to another process, leaves no trace in the history.
+// reopen continues the record that the end of the previous session closed not
+// long ago. An app that restarts at once, or hands over to another process,
+// leaves no trace in the history. Rounds are due from now on, as in any new
+// session: before that nobody was supposed to report.
 func (s *Store) reopen(tx *sql.Tx, d *device, h *head, at int64) error {
 	var id, start, end int64
 	var ip []byte
@@ -533,7 +534,7 @@ func (s *Store) reopen(tx *sql.Tx, d *device, h *head, at int64) error {
 		_, err = tx.Exec("UPDATE span SET open = 1, end_at = NULL WHERE id = ?", id)
 	} else {
 		h.ip, _ = netip.AddrFromSlice(ip)
-		h.last, h.due, h.miss = end, min(at, end+interval), min(at+interval, end+interval+budget)
+		h.last = end
 		_, err = tx.Exec("UPDATE span SET open = 1 WHERE id = ?", id)
 	}
 	if err != nil {

@@ -566,27 +566,27 @@ func TestQuickRestartContinuesTheRecords(t *testing.T) {
 	r.want(r.send("a1", 1, b4), Recorded)
 	r.timeline("a1", 4, "first A 0-10.6, change B 12-12..")
 
-	// Taking over in time does not help if the first sample then is late.
+	// The new session has the usual time for its first sample, however long
+	// the program was away: it stopped on purpose.
 	r.at(13)
 	end()
 	r.at(19.9).begin("a1")
-	r.at(20.1)
+	r.at(21.5).sweep()
+	r.at(22)
 	r.want(r.send("a1", 1, b4), Recorded)
-	r.timeline("a1", 4, "first A 0-10.6, change B 12-12, gap 17-20.1, resume B 20.1-20.1..")
+	r.timeline("a1", 4, "first A 0-10.6, change B 12-22..")
 
-	// Eight seconds after the last sample a round is missing for certain.
-	r.at(21)
+	// Eight seconds after the last sample the record does not go on.
 	end()
-	r.at(28.1).begin("a1")
-	r.current("a1", "waiting", "unknown")
+	r.at(30.1).begin("a1")
+	r.current("a1", "waiting", "waiting")
 	r.want(r.send("a1", 1, b4), Recorded)
-	r.timeline("a1", 4, "first A 0-10.6, change B 12-12, gap 17-20.1, resume B 20.1-20.1, restart B 28.1-28.1..")
-	r.timeline("a1", 6, "absent 0-..")
-	r.at(30)
+	r.timeline("a1", 4, "first A 0-10.6, change B 12-22, restart B 30.1-30.1..")
+	r.at(32)
 	end()
-	r.at(40).begin("a1")
-	r.at(50).sweep()
-	r.timeline("a1", 6, "absent 0-30, absent 40-..")
+	r.at(33).begin("a1")
+	r.at(40).sweep() // nothing arrives any more
+	r.timeline("a1", 4, "first A 0-10.6, change B 12-22, restart B 30.1-30.1, gap 33-..")
 }
 
 func TestFamilyThatNeverArrivedIsMarkedAbsent(t *testing.T) {
@@ -675,19 +675,36 @@ func TestOneDeviceNeverMovesBetweenUsers(t *testing.T) {
 	}
 }
 
-// The system clock is set back while the server runs: time stands still until
-// it has caught up. TestClockPutBackBeforeARestart has the other case.
+// The system clock is set back while the server runs: time goes on a little
+// slower until it has caught up. TestClockPutBackBeforeARestart has the other
+// case.
 func TestClockCorrectionKeepsRecordsInOrder(t *testing.T) {
 	r := newRig(t, Config{})
-	r.at(100).begin("a1")
-	r.want(r.send("a1", 1, a4), Recorded)
-	r.at(40)
-	if now := r.s.Now(); !now.Equal(t0.Add(100 * time.Second)) {
-		t.Fatalf("clock went back to %v", now)
+	passed := 100.0
+	r.s.mono = func() time.Duration { return time.Duration(passed * float64(time.Second)) }
+	r.at(100)
+	r.begin("a1")
+	last := r.s.Now()
+	set := -60.0 // the system clock is a minute behind from now on
+	for round := int64(1); round <= 200; round++ {
+		r.at(passed + set)
+		now := r.s.Now()
+		if round > 1 && now.Sub(last) < 4*time.Second || now.Sub(last) > 5*time.Second {
+			t.Fatalf("round %d: %v after the one before", round, now.Sub(last))
+		}
+		last = now
+		v, err := r.s.Observe(t.Context(), Sample{DeviceID: "a1", SessionID: r.sess["a1"], Round: round, Family: 4, Addr: netip.MustParseAddr(a4), At: now})
+		if v != Recorded || err != nil {
+			t.Fatalf("round %d at %v: %v %v", round, now, v, err)
+		}
+		passed += 5
 	}
-	r.at(101)
-	if now := r.s.Now(); !now.Equal(t0.Add(101 * time.Second)) {
-		t.Fatalf("clock stands still at %v", now)
+	r.at(passed + set)
+	if now := r.s.Now(); !now.Equal(r.now) {
+		t.Fatalf("still %v ahead", now.Sub(r.now))
+	}
+	if got := r.spans("a1", 4); strings.Contains(got, "gap") || strings.Contains(got, ",") {
+		t.Fatal(got)
 	}
 }
 

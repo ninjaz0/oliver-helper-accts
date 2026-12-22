@@ -91,9 +91,12 @@ type Store struct {
 	cfg   Config
 	slots chan struct{}
 
-	mu   sync.Mutex
-	now  func() time.Time
-	last int64 // latest time handed out, in milliseconds
+	mu    sync.Mutex
+	now   func() time.Time
+	mono  func() time.Duration // a clock that is never set
+	last  time.Time            // the latest time handed out
+	read  time.Duration        // mono at that moment
+	ahead time.Duration        // of the system clock, after it was put back
 
 	wake      chan struct{}
 	stop      chan struct{}
@@ -135,7 +138,8 @@ func Open(path string, cfg Config) (*Store, error) {
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(0)
 	db.SetConnMaxIdleTime(0)
-	s := &Store{db: db, cfg: cfg, now: cfg.Now, slots: make(chan struct{}, writeSlots), wake: make(chan struct{}, 1), stop: make(chan struct{})}
+	start := time.Now()
+	s := &Store{db: db, cfg: cfg, now: cfg.Now, mono: func() time.Duration { return time.Since(start) }, slots: make(chan struct{}, writeSlots), wake: make(chan struct{}, 1), stop: make(chan struct{})}
 	if err := s.init(); err != nil {
 		db.Close()
 		return nil, err
@@ -199,20 +203,30 @@ func (s *Store) Close() error {
 }
 
 // Now returns the store's clock. It never runs backwards within a process, so
-// a corrected system clock cannot put records out of order. For a correction
-// between two processes see settleClock.
+// a corrected system clock cannot put records out of order. When that is put
+// back, this one goes on from where it was, a tenth slower until both agree,
+// so that rounds still arrive when they are due. For a correction between two
+// processes see settleClock.
 func (s *Store) Now() time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.last = max(s.last, s.now().UnixMilli())
-	return time.UnixMilli(s.last).UTC()
+	wall, mono := s.now(), s.mono()
+	passed := max(0, mono-s.read)
+	s.ahead = max(0, s.ahead-passed/10)
+	now := wall.Add(s.ahead)
+	if now.Before(s.last) {
+		now = s.last.Add(passed)
+		s.ahead = now.Sub(wall)
+	}
+	s.last, s.read = now, mono
+	return now.Truncate(time.Millisecond).UTC()
 }
 
 // SetNow replaces the clock. For tests.
 func (s *Store) SetNow(fn func() time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.now, s.last = fn, 0
+	s.now, s.last, s.ahead = fn, time.Time{}, 0
 }
 
 func (s *Store) write(ctx context.Context, fn func(*sql.Tx) error) error {
