@@ -43,7 +43,7 @@ server {
     location ~ ^/api/agent/egress/(observe|check)$ {
         proxy_pass http://127.0.0.1:8787;
         proxy_http_version 1.1;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_set_header X-Accts-Exit $remote_addr;
         proxy_set_header X-Forwarded-Proto https;
         proxy_next_upstream off;
@@ -73,6 +73,8 @@ v4.accts.example.com, v6.accts.example.com {
 	respond 404
 }
 ```
+
+两份示例都用真实程序（nginx 1.26、Caddy 2.6）跑通了下面的自检，并确认这两个名称上的其他路径均返回 404。
 
 对应的服务端环境变量：
 
