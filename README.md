@@ -10,7 +10,7 @@ Go 全栈的 ChatGPT / Codex 登录态分发系统（服务端 Control Plane + �
 
 ## 个人独享账号
 
-管理员在后台录入并授权 ChatGPT Plus 或 Pro 账号，核验额度后分配给个人独享用户。服务端统一续签，真实 RT 不离开服务器。用户在桌面端查看密码、两步码、额度和有效期，一键上号，每台电脑可以使用不同的账号，并可开启额度用完自动换号。详见[管理员操作说明](docs/exclusive/admin.md)和[验证记录](docs/exclusive/verification.md)。
+管理员在后台录入并授权 ChatGPT Plus 或 Pro 账号，核验额度后勾选确认，分配给个人独享用户。服务期限从录入成功起算且不可更改，分配后归属不可撤回。服务端统一续签，真实 RT 不离开服务器。用户在桌面端查看密码、两步码、额度和有效期，一键上号，每台电脑可以使用不同的账号，并可开启额度用完自动换号。详见[管理员操作说明](docs/exclusive/admin.md)和[验证记录](docs/exclusive/verification.md)。
 
 ## 核心设计原则
 
@@ -21,7 +21,7 @@ Go 全栈的 ChatGPT / Codex 登录态分发系统（服务端 Control Plane + �
 - **三种登录接入**：设备码登录（推荐，服务端免浏览器）、1455 PKCE 回调 URL 粘贴（强校验完整回调地址与 `state`）、导入 `auth.json` / sub2api JSON（支持导入时强制轮换 RT 与去重校验）。
 - **安全与个人凭据保护**：
   - AES-256-GCM 凭据保险库（AAD 绑定 `account_id`，启动强制主密钥一致性自检，已有数据库时严禁静默生成新密钥）。
-  - TLS 1.3 控制面与 mTLS 设备证书网关（永久吊销证书指纹表 `revoked_certs`、支持到期前 `renew` 证书轮换、自定义 WS 关闭码 `4001/4002/4003/4004`）。
+  - 支持 TLS 1.3 的控制面与独立 mTLS 设备证书网关（永久吊销证书指纹表 `revoked_certs`、支持到期前 `renew` 证书轮换、自定义 WS 关闭码 `4001/4002/4003/4004`）。
   - 崩溃安全的个人凭据暂存与幂等恢复：无有效 `oliver-accts` marker 或 `grantId`/账号身份不匹配时严禁删除用户原有 `auth.json`，首次备份后绝不覆写，归还或 `wipe` 时无损恢复。
 
 ## 编译
@@ -53,12 +53,18 @@ GOOS=windows GOARCH=amd64 go build -o bin/accts-agent-windows-amd64.exe ./cmd/ac
 - 浏览器访问：
   - **用户门户**：`http://127.0.0.1:8787/`（旧地址 `/portal/` 自动跳转）
   - **管理控制台**：`http://127.0.0.1:8787/admin/`（管理密钥，或勾选「同时具备平台管理员权限」的账号密码登录；管理员在 `/` 登录后自动进入控制台）
-- 客户端安装包：将 `go run ./cmd/accts-release …` 生成的发布目录放到 `data/releases/`（或 `-releases-dir`），用户门户即提供「下载客户端」，macOS 与 Windows 桌面客户端自动检测新版。Windows 和缺少有效团队签名的 macOS 客户端需下载安装包手动更新。
+- 客户端安装包由 `accts-release` 生成。将不可变文件同步到 `data/releases/` 或 `-releases-dir` 指定的目录，最后原子替换 `manifest.json`。保留旧文件，已打开的下载链接仍可使用。Windows 和缺少有效团队签名的 macOS 客户端需手动更新。详见[客户端发布与应用内增量更新](docs/api.md#客户端发布与应用内增量更新)。
+
+#### 自部署
+
+- 主站 `-listen` 提供网页、API、下载以及桌面端的 HTTPS/WSS 连接。非回环监听必须同时指定 `-cert` 和 `-key`。由反向代理终止 HTTPS 时，可让主站只监听回环 HTTP，启用 `-trust-proxy`，限制后端仅代理可达。代理应支持 WebSocket 升级，覆盖 `X-Forwarded-Proto`，正确设置客户端 IP 转发头。
+- 命令行设备证书登记使用独立的 `-agent-listen`（默认 `127.0.0.1:8788`）。外部设备需能直接连接或经 TCP 透传到该 mTLS 网关。非回环监听同样需要证书和私钥。用 `-agent-public-url https://accts.example.com:8788` 设置网页登记命令中的地址，该选项不改变监听地址。只用主站桌面登录时可用 `-agent-listen=""` 关闭专用网关。
+- `GET /healthz` 的 HTTP 状态反映主库是否可用。监控用量采集时还应检查 `usageEnabled`、`usageHealthy` 和 `usageError`。
 
 ### 2. 在客户端电脑登记并运行 Agent
 
-1. 在管理控制台创建租户（设置登录账号与密码）并生成 10 分钟有效的设备注册码。
-2. 在目标电脑执行登记（默认强制 `https://`；推荐不通过命令行 `-code` 传参而采用交互式输入以避免留在 Shell 历史）：
+1. 创建租户后，在用户门户或管理台的「设备」页展开「命令行设备登记（高级）」。管理台先选择用户。生成的注册码一次有效，10 分钟到期。未配置外部 HTTPS 入口时仍可生成注册码，网页会说明无法复制命令的原因。
+2. 在目标电脑执行登记。命令和注册码分开复制，按提示从标准输入提供注册码，避免用 `-code` 将它留在命令历史中。登记结果未确认时会保留证书，请先核对绑定。已有身份的目录不能直接重复登记。
 
 ```sh
 # 生产环境（服务端使用受信任证书时无需 -ca，回车后粘贴注册码）
@@ -68,20 +74,26 @@ GOOS=windows GOARCH=amd64 go build -o bin/accts-agent-windows-amd64.exe ./cmd/ac
 ./accts-agent -server 'https://127.0.0.1:8788' -ca 'data/agent-server.crt' -name '本机测试' enroll
 ```
 
-3. 启动常驻守护进程（实时接收推送、自动配置 `config.toml` 顶层 `cli_auth_credentials_store = "file"`、原子写入 `auth.json`、Mode A 兜底拉取、Mode B 跨断线监听 RT 轮换回传与两阶段归还）：
+3. 使用登记时相同的服务地址和 CA 启动。以下示例沿用本机测试配置。
 
 ```sh
-./accts-agent -server 'https://127.0.0.1:8788' -ca 'data/agent-server.crt' run
+./accts-agent run -server https://127.0.0.1:8788 -ca data/agent-server.crt
 ```
 
-4. 其他常用子命令：
+4. `run` 使用 V1，不启动 V2 用量采集。正常退出时尝试暂清托管登录，独占登录保留在私有暂存区。维护前先停止正在使用同一状态目录的进程。退出或本机恢复后仍可能需要向云端归还。
 
-```sh
-./accts-agent -server 'https://127.0.0.1:8788' -ca 'data/agent-server.crt' status   # 查看本地与远端状态及检测到的桌面端/CLI 版本
-./accts-agent -server 'https://127.0.0.1:8788' -ca 'data/agent-server.crt' return   # 两阶段主动归还当前租约并恢复个人备份
-./accts-agent -server 'https://127.0.0.1:8788' -ca 'data/agent-server.crt' renew    # 设备证书到期前自动轮换新 Ed25519 证书
-./accts-agent restore                                                               # 离线安全恢复暂存的个人 auth.json（无托管 marker 时无副作用）
-```
+| 命令 | 用途 |
+| --- | --- |
+| `status` | 输出本机 JSON 快照。指定 `-server` 时另查远端，应用信息取缓存 |
+| `return` | 按原绑定发起或继续归还，确认本机清理及云端归还后才成功。结果未确认时可重试 |
+| `restore` | 离线停止托管，核对文件归属并尝试恢复原登录，保留待归还事项 |
+| `renew -server <地址>` | 在证书到期前手动轮换设备证书 |
+| `serve-local` | 启动桌面后台服务，默认 `-mode background`，会话模式需要父进程握手 |
+| `inspect-local`、`inspect-cloud` | 分别读取本机快照和原绑定目标的云端快照 |
+| `check-compat`、`check-update` | 检查替换兼容性，或从标准输入读取单个 JSON 对象检查应用更新 |
+| `version`、`help` | 查看版本或命令帮助 |
+
+选项可放在子命令前后。`enroll`、`run`、`renew` 必须指定 `-server`。自签证书用 `-ca` 指定信任文件。可用 `-state-dir` 选择状态目录，多个登录目录用逗号分隔的 `-codex-home` 或重复的 `-codex-home-path`，两种写法不能混用。`enroll`、`return`、`restore`、`renew` 支持 `-json` 输出成功结果。退出码 0 表示执行成功，1 表示执行或输出失败，2 表示命令或参数解析失败。错误写入标准错误。
 
 ## 测试与验证
 
@@ -93,6 +105,8 @@ go test -race -count=1 ./...
 ## 桌面客户端
 
 `clients/desktop/` 是基于 Wails v3 的 macOS / Windows 桌面客户端（独立 Go 模块），macOS 上可在关闭界面后由后台服务继续托管。
+
+自部署在构建前设置 `ACCTS_SERVER_URL` 为主站 HTTPS 地址。未设置时使用 `https://accts.nevas.dev`，显式设为空字符串则需要在首次登录前指定站点。macOS 脚本同时注入应用和内置 Agent。
 
 ```sh
 # macOS（universal .app，可选 DMG）
@@ -109,4 +123,4 @@ clients/desktop/scripts/build-windows.sh
 
 在桌面端「设置 → 通用 → 维护 → 反馈问题」填写描述，可取消附带诊断和最近日志，或先预览脱敏后的完整内容。未登录、后台未连接或设备认证已失效时，以未验证身份提交，不附后台日志和诊断。崩溃记录默认仅保留在本机，最多 5 条。只有手动确认，或主动开启「自动发送崩溃报告」后才会上报。请勿在描述或联系方式中填写密码、令牌等敏感信息。
 
-离线反馈保存在本机发件箱，最多 20 条。Core 启动、连接成功及每 30 分钟会重试。平台管理员在「报错」查看客户端上报与按指纹汇总的服务端错误。每小时清理一次，客户端上报保留 90 天、最多 5000 条，其中匿名报告最多 500 条。服务端错误从最近一次出现算起保留 30 天、最多 2000 条。详见[接口说明](docs/api.md#问题反馈与报错日志)。
+离线反馈保存在本机发件箱，最多 20 条。满时新反馈不会保存。可在设置中核对待发项和回执，删除待发项。Core 启动、连接成功及每 30 分钟会重试。平台管理员在「报错」查看客户端上报与按指纹汇总的服务端错误。每小时清理一次，客户端上报保留 90 天、最多 5000 条，其中匿名报告最多 500 条。服务端错误从最近一次出现算起保留 30 天、最多 2000 条。详见[接口说明](docs/api.md#问题反馈与报错日志)。

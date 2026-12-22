@@ -14,7 +14,7 @@
 1. **服务端集中刷新**：调度器（刷新、过期、额度三个独立 goroutine）定期检查 `refresh_owner = 'server'` 且 `mode IN ('idle','shared')` 的账号；AT 剩余有效期低于 `max(1h, TTL/3)`（`at_expires_at = 0` 时按最小间隔限频）时，在账号锁内通过 `context.WithoutCancel` + 独立超时执行刷新，以 SQLite 事务 CAS（校验 `generation` 与 `refresh_owner`）写回加密保险库，递增 `generation`。
 2. **实时推送与有效期校验**：推送前实时校验授权未过期（`ends_at = 0` 为永久）、租户处于 `active`，且受号池约束的授权仍被该租户未过期的号池覆盖（租户本身长期有效，有效期按「租户 × 号池」单独设置）；推送给 A 模式设备的 `refresh_token` 强制为占位值（`accts_managed_at_only_do_not_refresh`）。
 3. **客户端兜底**：Agent 每 30 秒检查本地 AT 剩余有效期，若不足 30 分钟则向服务端发起 `pull_request`（服务端按账号退避策略合并刷新）。
-4. **撤销与换号**：`RotateShareGrant` 在单事务内先校验 `kind == 'share'` 与同池/租户池目标账号，再原子切换并保留原 `ends_at`（按目标账号的号池到期时间截断，绝不延长；跟随号池到期的授权对齐目标账号的号池到期时间）。撤销时发送带 `grantId` 的 `wipe`；Agent 仅在 marker 有效且 `grantId` 与内容归属匹配时清理并恢复个人备份。
+4. **撤销与换号**：`RotateShareGrant` 在单事务内先校验 `kind == 'share'` 与同池/租户池目标账号，再原子切换并保留原 `ends_at`（按目标账号的号池到期时间截断，绝不延长；跟随号池到期的授权对齐目标账号的号池到期时间）。撤销活动授权时发送带 `grantId` 的 `wipe`，撤销待命授权只通知列表变化；Agent 仅在 marker 有效且 `grantId` 与内容归属匹配时清理并恢复个人备份。
 
 ## 3. 模式 B：独占租约 (`lease`) 与可靠交接协议
 
@@ -47,5 +47,5 @@
 
 - **Vault 启动自检**：数据库 `meta` 表存储 `vault_key_check`；已有 `accts.db` 时严禁静默生成新 `master.key`，启动校验主密钥不匹配立即失败退出。
 - **永久吊销证书**：`revoked_certs` 表永久记录已吊销设备证书指纹，禁止复用同一密钥对重新登记。
-- **租户生命周期与脱敏**：`LookupSession` 实时校验租户 `status == 'active'` 与 `expires_at`，引入 `key_version` 消除改密与登录的并发窗口（租户仅支持账号密码登录）；租户快照严格白名单过滤，隐藏跨租户池 ID、外部设备 ID 与代理认证信息；错误文本与日志统一经 `oauth.SanitizeError` 脱敏并按 UTF-8 rune 截断。
-- **传输强制安全**：生产环境 Control Plane 显式启用 TLS 1.3；Agent 默认仅允许 `https://` / `wss://`。
+- **租户生命周期与脱敏**：`LookupSession` 校验会话有效期、租户 `status == 'active'` 和平台账号管理权限，号池到期不影响租户登录，引入 `key_version` 消除改密与登录的并发窗口（租户仅支持账号密码登录）；租户快照严格白名单过滤，隐藏跨租户池 ID、外部设备 ID 与代理认证信息；错误文本与日志统一经 `oauth.SanitizeError` 脱敏并按 UTF-8 rune 截断。
+- **传输强制安全**：主站可直接启用 TLS 1.3 或在受控反向代理后监听回环 HTTP。桌面端使用主站 HTTPS/WSS，命令行证书登记使用专用 mTLS 网关。详见[自部署](../README.md#自部署)。
