@@ -348,6 +348,7 @@ func (d *Daemon) clearWithReceipt(receipt *PendingWipeAck) error {
 			receipt.DeviceID = d.connectedDevice
 		}
 		receipt.Previous = old.PendingWipeAck
+		trimReceipts(receipt)
 	} else {
 		receipt = old.PendingWipeAck
 	}
@@ -1415,6 +1416,9 @@ func (d *Daemon) wipe(msg hub.ServerMessage) hub.AgentMessage {
 	}
 	receipt := &PendingWipeAck{DeviceID: d.connectedDevice, Type: "wipe_ack", GrantID: d.state.GrantID, AccountID: d.state.AccountID, Generation: msg.Generation, Server: d.ServerURL}
 	restored, err := d.cleanupWithReceipt(msg.GrantID, receipt)
+	if err == nil && d.state.GrantID == "" {
+		err = d.checkUnmarked()
+	}
 	if err == nil && d.state.GrantID != "" && (d.state.GrantID == msg.GrantID || msg.GrantID == "") {
 		receipt.RestoredBackup = restored
 		err = d.clearWithReceipt(receipt)

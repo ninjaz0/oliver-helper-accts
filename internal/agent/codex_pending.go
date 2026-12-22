@@ -109,7 +109,16 @@ func (w *CodexWriter) undoPush() error {
 			continue
 		}
 		if !slices.Contains(f.After, optionalSHA(current)) {
-			return errors.New(changedLogin)
+			// A person who signed in or edited the configuration after the
+			// interruption keeps that file. Refusing here would leave no
+			// command that can finish the recovery.
+			if name := filepath.Base(f.Path); name != "auth.json" && name != "config.toml" {
+				return errors.New(changedLogin)
+			}
+			if e = w.keepReplacedLogin(f, files); e != nil {
+				return e
+			}
+			continue
 		}
 		if f.Before == nil {
 			e = removeFile(f.Path)
@@ -121,6 +130,26 @@ func (w *CodexWriter) undoPush() error {
 		}
 	}
 	return removeFile(path)
+}
+
+// keepReplacedLogin saves the personal login that the interrupted write had
+// replaced, unless it is already in the personal store or was a managed one.
+func (w *CodexWriter) keepReplacedLogin(f undoFile, files []undoFile) error {
+	home := filepath.Dir(f.Path)
+	managed := slices.ContainsFunc(files, func(m undoFile) bool {
+		return m.Path == filepath.Join(home, managedMarkerFile) && m.Before != nil
+	})
+	if filepath.Base(f.Path) != "auth.json" || f.Before == nil || managed || w.hasPersonalCopy(f.Before) {
+		return nil
+	}
+	if err := ensurePrivateDir(w.homeStashDir(home)); err != nil {
+		return err
+	}
+	path := filepath.Join(w.homeStashDir(home), "auth.json.kept-"+optionalSHA(f.Before)[:12])
+	if _, err := os.Lstat(path); err == nil {
+		return nil
+	}
+	return atomicCreateFile(path, f.Before)
 }
 
 func (d *Daemon) recoverPush() error {

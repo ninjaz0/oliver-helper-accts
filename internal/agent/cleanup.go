@@ -231,6 +231,7 @@ func (d *Daemon) confirmCleanup(msg hub.ServerMessage) {
 				history = *old
 			}
 			history = append(history, cp)
+			history = history[max(0, len(history)-maxReceipts):]
 			d.state.WipeHistory = &history
 			*link = p.Previous
 			if err := d.saveLocalStateLocked(); err != nil {
@@ -240,6 +241,39 @@ func (d *Daemon) confirmCleanup(msg hub.ServerMessage) {
 			return
 		}
 	}
+}
+
+// Repeats arrive soon after the original. A server that never confirms must
+// not make the state file grow for the life of the computer.
+const maxReceipts = 32
+
+func trimReceipts(p *PendingWipeAck) {
+	for n := 1; p != nil; n, p = n+1, p.Previous {
+		if n == maxReceipts {
+			p.Previous = nil
+		}
+	}
+}
+
+// Without local state only the marker shows what is managed. A login that
+// still has the placeholder token but no marker was never cleaned.
+func (d *Daemon) checkUnmarked() error {
+	for _, home := range d.Writer.Homes {
+		if _, err := ReadMarker(home); err == nil {
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		raw, err := readOptionalFile(filepath.Join(home, "auth.json"))
+		if err != nil {
+			return err
+		}
+		var doc CodexAuthFile
+		if json.Unmarshal(raw, &doc) == nil && doc.Tokens.RefreshToken == vault.PlaceholderRefreshToken {
+			return errors.New(changedLogin)
+		}
+	}
+	return nil
 }
 
 func (d *Daemon) resumeCleanup() error {
