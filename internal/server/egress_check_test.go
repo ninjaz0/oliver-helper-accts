@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -25,7 +26,7 @@ func (e *egressEnv) entryProxy(change func(*httputil.ProxyRequest)) *httptest.Se
 	backend := httptest.NewServer(e.Handler())
 	e.t.Cleanup(backend.Close)
 	target, _ := url.Parse(backend.URL)
-	proxy := httptest.NewTLSServer(&httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) {
+	proxy := httptest.NewUnstartedServer(&httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) {
 		r.SetURL(target)
 		r.Out.Host = r.In.Host
 		host, _, _ := net.SplitHostPort(r.In.RemoteAddr)
@@ -34,7 +35,10 @@ func (e *egressEnv) entryProxy(change func(*httputil.ProxyRequest)) *httptest.Se
 			change(r)
 		}
 	}})
-	proxy.Config.ErrorLog = nil
+	// Handshake failures are intentional. The peer may log asynchronously,
+	// even after the check has returned.
+	proxy.Config.ErrorLog = log.New(io.Discard, "", 0)
+	proxy.StartTLS()
 	e.t.Cleanup(proxy.Close)
 	return proxy
 }
@@ -105,21 +109,28 @@ func TestEntrySelfCheckFindsMistakes(t *testing.T) {
 	e.reopen(func(c *EgressConfig) { c.Entries = map[egress.Family]string{egress.V4: closed.URL} })
 	reported := func() string {
 		var out strings.Builder
-		defer log.SetOutput(log.Writer())
+		previous := log.Writer()
 		log.SetOutput(&out)
 		e.checkEgressEntries(t.Context())
+		log.SetOutput(previous)
 		return out.String()
 	}
 	e.Server.egress.health.arrived(egress.V4)
+	if out := reported(); !strings.Contains(out, "最近一分钟收到有效样本") || strings.Contains(out, "自检通过") || strings.Contains(out, "入口异常") || strings.Contains(out, closed.URL) || strings.Contains(out, "nonce=") {
+		t.Errorf("first check unavailable, samples arrive: %q", out)
+	}
 	if out := reported(); out != "" {
-		t.Errorf("reports arrive, yet: %s", out)
+		t.Errorf("unavailable check logged twice: %s", out)
 	}
 	e.at(egressFresh.Seconds())
-	if out := reported(); !strings.Contains(out, "服务器无法连接此入口") || strings.Contains(out, "nonce=") || strings.Contains(out, closed.URL) {
+	if out := reported(); !strings.Contains(out, "服务器无法连接此入口") || !strings.Contains(out, "TCP 连接失败") || strings.Contains(out, "nonce=") || strings.Contains(out, closed.URL) {
 		t.Errorf("reports stopped: %q", out)
 	}
+	if out := reported(); out != "" {
+		t.Errorf("same failure logged twice: %q", out)
+	}
 	e.Server.egress.health.arrived(egress.V4)
-	if out := reported(); !strings.Contains(out, "恢复正常") {
+	if out := reported(); !strings.Contains(out, "最近一分钟收到有效样本") || strings.Contains(out, "自检通过") {
 		t.Errorf("reports arrive again: %q", out)
 	}
 
@@ -131,6 +142,15 @@ func TestEntrySelfCheckFindsMistakes(t *testing.T) {
 	}
 	if out := reported(); out != "" {
 		t.Errorf("repeated check: %q", out)
+	}
+	tlsConfig := e.Server.egress.checkTLS
+	e.Server.egress.checkTLS = nil
+	if out := reported(); !strings.Contains(out, "入口证书无效") || strings.Contains(out, good.URL) || strings.Contains(out, "nonce=") {
+		t.Errorf("bad certificate: %q", out)
+	}
+	e.Server.egress.checkTLS = tlsConfig
+	if out := reported(); !strings.Contains(out, "观测入口恢复正常") {
+		t.Errorf("successful retry: %q", out)
 	}
 
 	// The IPv6 entry is reached over IPv6 only.
@@ -145,6 +165,25 @@ func TestEntrySelfCheckFindsMistakes(t *testing.T) {
 		}
 		if state, reason := check(egress.V4, "https://"+l.Addr().String(), six); state != "problem" || reason != "服务器无法连接此入口" {
 			t.Errorf("IPv4 entry on an IPv6 address: %s %s", state, reason)
+		}
+	}
+}
+
+func TestEntryCheckDiagnosticOmitsPrivateData(t *testing.T) {
+	const problem = "服务器无法连接此入口"
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{&net.DNSError{Name: "sensitive.invalid"}, "（域名解析失败）"},
+		{context.DeadlineExceeded, "（请求超时）"},
+		{tls.RecordHeaderError{Msg: "sensitive handshake"}, "（TLS 握手失败）"},
+		{&net.OpError{Op: "dial", Err: errors.New("sensitive peer")}, "（TCP 连接失败）"},
+		{errors.New("sensitive error"), ""},
+	} {
+		err := &url.Error{Op: "Get", URL: "https://sensitive.invalid/?nonce=private", Err: tc.err}
+		if got := egressCheckDiagnostic(problem, err); got != problem+tc.want {
+			t.Errorf("%T gave %q", tc.err, got)
 		}
 	}
 }

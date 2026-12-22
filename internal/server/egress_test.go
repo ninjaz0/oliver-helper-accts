@@ -869,8 +869,9 @@ func TestSessionQuota(t *testing.T) {
 // Acceptance 27 and 28: addresses and tickets stay where they belong.
 func TestAddressesAndTicketsDoNotLeak(t *testing.T) {
 	var logs bytes.Buffer
+	previous := log.Writer()
 	log.SetOutput(&logs)
-	defer log.SetOutput(io.Discard)
+	defer log.SetOutput(previous)
 	e := newEgressEnv(t)
 	d := e.login("laptop").begin(false)
 	secrets := []string{exitA4, exitB4, exitA6, exitB6, d.ticket(egress.V4), d.ticket(egress.V6)}
@@ -897,6 +898,7 @@ func TestAddressesAndTicketsDoNotLeak(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(1200 * time.Millisecond) // the error recorder writes once a second
+	log.SetOutput(previous)
 	seen := map[string]string{"log": logs.String()}
 	for name, session := range map[string]string{"platform state": "admin-session", "tenant state": tenant} {
 		seen[name], _ = e.get(session, "/api/state", 200)

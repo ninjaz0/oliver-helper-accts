@@ -264,6 +264,29 @@ func (e *egressServer) checkEgressName(ctx context.Context, entry egressEntry, h
 	return "", false, nil
 }
 
+// Transport errors may contain the request URL, nonce and peer address.
+// Only constant descriptions of the failure may go into either log.
+func egressCheckDiagnostic(problem string, err error) string {
+	if problem != "服务器无法连接此入口" {
+		return problem
+	}
+	var dns *net.DNSError
+	var network net.Error
+	var op *net.OpError
+	var record tls.RecordHeaderError
+	switch {
+	case errors.As(err, &dns):
+		return problem + "（域名解析失败）"
+	case errors.As(err, &network) && network.Timeout():
+		return problem + "（请求超时）"
+	case errors.As(err, &record):
+		return problem + "（TLS 握手失败）"
+	case errors.As(err, &op) && op.Op == "dial":
+		return problem + "（TCP 连接失败）"
+	}
+	return problem
+}
+
 // checkEgressEntries runs all self-checks and reports newly found problems.
 func (s *Server) checkEgressEntries(ctx context.Context) {
 	e := s.egress
@@ -271,15 +294,17 @@ func (s *Server) checkEgressEntries(ctx context.Context) {
 	for _, entry := range e.entries {
 		wg.Go(func() {
 			defer s.containEgress()
-			problem, unreachable, _ := e.checkEgressEntry(ctx, entry)
+			problem, unreachable, err := e.checkEgressEntry(ctx, entry)
 			if ctx.Err() != nil {
 				return
 			}
+			diagnostic := egressCheckDiagnostic(problem, err)
 			e.health.mu.Lock()
 			f := e.health.of(entry.family)
-			firstSuccess := f.checked.IsZero() && problem == ""
+			first, previouslyUnreachable := f.checked.IsZero(), f.unreachable
 			f.checked, f.problem, f.unreachable = e.health.clock(), problem, unreachable
-			if unreachable && f.works(f.checked) {
+			samplesOnly := unreachable && f.works(f.checked)
+			if samplesOnly {
 				problem = "" // It is this server that cannot get through.
 			}
 			changed := f.reported != problem
@@ -287,13 +312,14 @@ func (s *Server) checkEgressEntries(ctx context.Context) {
 			e.health.mu.Unlock()
 			switch {
 			case changed && problem != "":
-				msg := entry.family.String() + " 观测入口异常: " + problem
-				// Transport errors include the request URL and the check nonce.
+				msg := entry.family.String() + " 观测入口异常: " + diagnostic
 				log.Print(msg)
 				s.errors.Record(ctx, "error", "egress", msg, nil)
+			case samplesOnly && (!previouslyUnreachable || changed):
+				log.Printf("%s 观测入口最近一分钟收到有效样本，自检未通过，%s", entry.family, diagnostic)
 			case changed:
 				log.Printf("%s 观测入口恢复正常", entry.family)
-			case firstSuccess:
+			case diagnostic == "" && (first || previouslyUnreachable):
 				log.Printf("%s 观测入口自检通过", entry.family)
 			}
 		})
