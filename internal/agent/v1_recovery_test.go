@@ -855,9 +855,6 @@ func TestUnclearPlanParksQueuedRotation(t *testing.T) {
 }
 
 func TestRestoreCLIResumesHalfRestoredLease(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root ignores directory permissions")
-	}
 	for _, live := range []string{"", personalLogin} {
 		for _, config := range []string{"", "model = 'mine'\ncli_auth_credentials_store = \"file\"\n"} {
 			d := recoveryDaemon(t)
@@ -876,15 +873,21 @@ func TestRestoreCLIResumesHalfRestoredLease(t *testing.T) {
 			if config != "" {
 				writeTestFile(t, filepath.Join(home, "config.toml"), config)
 			}
-			stash := d.Writer.homeStashDir(home)
-			if err := os.Chmod(stash, 0500); err != nil {
-				t.Fatal(err)
+			// Windows has no read-only directories, so refuse the write itself.
+			backup := filepath.Join(d.Writer.homeStashDir(home), "auth.json.bak")
+			if err := runCLI(t, d, func(c *Core) error {
+				c.beforeWrite = func(p string) error {
+					if p == backup {
+						return os.ErrPermission
+					}
+					return nil
+				}
+				return c.RestoreCLI()
+			}); !errors.Is(err, os.ErrPermission) {
+				t.Fatal("restore was not interrupted", err)
 			}
-			if err := runCLI(t, d, (*Core).RestoreCLI); err == nil {
-				t.Fatal("restore was not interrupted")
-			}
-			if err := os.Chmod(stash, 0700); err != nil {
-				t.Fatal(err)
+			if _, err := os.Stat(filepath.Join(home, managedMarkerFile)); err != nil {
+				t.Fatal("restore was finished", err)
 			}
 			for _, act := range []func(*Core) error{(*Core).RestoreCLI, (*Core).RestoreCLI, (*Core).InitializeCLI} {
 				if err := runCLI(t, d, act); err != nil {
