@@ -90,7 +90,7 @@ func TestLoginGuardPreventsStalePoolReplacement(t *testing.T) {
 		t.Fatal("reauth degraded to create", err)
 	}
 	in.ReauthAccountID = id
-	for _, stmt := range []string{`generation=generation+1`, `mode='needs_relogin'`, `refresh_owner='device:other'`, `proxy_url='http://127.0.0.1:1234'`} {
+	for _, stmt := range []string{`generation=generation+1`, `mode='needs_relogin'`, `refresh_owner='device:other'`, `proxy_url='http://127.0.0.1:1234'`, `label='renamed'`, `max_shared=9`} {
 		guard = NewLoginGuard("owner", a)
 		if _, err := st.db.Exec("UPDATE accounts SET "+stmt+" WHERE id=?", id); err != nil {
 			t.Fatal(err)
@@ -102,5 +102,12 @@ func TestLoginGuardPreventsStalePoolReplacement(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+	}
+	guard = NewLoginGuard("owner", a)
+	if err := st.DeleteAccount(id, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err = st.UpsertAccount(in); !errors.Is(err, ErrAccountDeleted) {
+		t.Fatal("deleted account accepted by LoginGuard", err)
 	}
 }

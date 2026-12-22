@@ -190,7 +190,13 @@ export function createDeletionAdmin({ snapshot, openModal, closeModal, setModalL
     };
   }
 
-  async function history(slot, attentionOnly, offset = Number(slot.dataset.offset || 0)) {
+  async function history(slot, attentionOnly, offset) {
+    const attentionChanged = slot.lastAttention !== undefined && slot.lastAttention !== attentionOnly;
+    if (offset === undefined) {
+      offset = attentionChanged ? 0 : (slot.targetOffset ?? Number(slot.dataset.offset || 0));
+    }
+    slot.lastAttention = attentionOnly;
+    slot.targetOffset = offset;
     const key = `${attentionOnly}:${offset}`;
     if (slot.pending?.key === key) return;
     const request = { key };
@@ -202,11 +208,11 @@ export function createDeletionAdmin({ snapshot, openModal, closeModal, setModalL
       if (!slot.isConnected || slot.hidden || slot.pending !== request) return;
       if (offset && !page.records.length) return history(slot, attentionOnly, 0);
       const html = deletionHistory(page, offset, snapshot().tenants, attentionOnly);
+      slot.dataset.offset = offset;
       if (slot.lastRender === html) return;
       const expanded = new Set(Array.from(slot.querySelectorAll('details[open]'), el => el.dataset.deletionId));
       slot.innerHTML = html;
       slot.lastRender = html;
-      slot.dataset.offset = offset;
       for (const el of slot.querySelectorAll('details')) el.open = expanded.has(el.dataset.deletionId);
     } catch (error) {
       if (!slot.isConnected || slot.hidden || slot.pending !== request) return;

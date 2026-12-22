@@ -149,7 +149,7 @@ func (m *flowManager) cancelAccount(id string) {
 		if f.target.reauthID != id && f.target.exclusiveID != id {
 			continue
 		}
-		if f.waiting() || f.status == "completing" {
+		if f.waiting() {
 			m.finishLocked(f, "cancelled", "target_changed", "账号已删除，请刷新列表")
 		}
 	}

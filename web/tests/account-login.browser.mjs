@@ -155,11 +155,11 @@ async function scenario(entry, method, fault = '') {
       if (method === 'pkce') {
         const url = 'http://localhost:1455/auth/callback?code=test&state=';
         await page.fill('#login-callback', url + 'wrong');
-        await page.click('#login-submit button');
-        await page.waitForSelector('#login-error:visible');
+        await page.click('#account-login-submit button');
+        await page.waitForSelector('#account-login-error:visible');
         assert.equal(await page.inputValue('#login-callback'), '');
         await page.fill('#login-callback', url + 'example');
-        await page.click('#login-submit button');
+        await page.click('#account-login-submit button');
       }
       if (method === 'device' || exclusive) {
         if (method === 'pkce') await page.getByText(/正在处理授权/).waitFor();

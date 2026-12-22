@@ -52,7 +52,8 @@ func TestDeletionAPIPreviewConfirmCleanupAndReplay(t *testing.T) {
 	conn := f.hub.Register(f.device.ID, ch, func() {})
 	defer f.hub.Unregister(f.device.ID, conn)
 	cancelled := false
-	f.flows.byID["old"] = &loginFlow{id: "old", method: deviceMethod, status: "completing", target: loginTarget{reauthID: a.ID}, cancel: func() { cancelled = true }}
+	f.flows.byID["old"] = &loginFlow{id: "old", method: deviceMethod, status: "pending", target: loginTarget{reauthID: a.ID}, cancel: func() { cancelled = true }}
+	f.flows.byID["completing"] = &loginFlow{id: "completing", method: linkMethod, status: "completing", target: loginTarget{reauthID: a.ID}}
 	f.flows.byID["other"] = &loginFlow{id: "other", method: deviceMethod, status: "pending", target: loginTarget{reauthID: "other"}}
 	f.flows.byID["pkce-old"] = &loginFlow{id: "pkce-old", method: linkMethod, status: "pending", target: loginTarget{reauthID: a.ID}}
 	f.flows.byID["pkce-new"] = &loginFlow{id: "pkce-new", method: linkMethod, status: "pending"}
@@ -65,7 +66,9 @@ func TestDeletionAPIPreviewConfirmCleanupAndReplay(t *testing.T) {
 	if r["deletedAt"] == nil || r["reason"] != input["reason"] || r["revokeStatus"] != "skipped" || r["actor"] != "platform" {
 		t.Fatal("incomplete receipt", r)
 	}
-	if !cancelled || f.flows.byID["old"].status != "cancelled" || f.flows.byID["old"].message != "账号已删除，请刷新列表" || f.flows.byID["other"].status != "pending" || f.flows.byID["pkce-old"].status != "cancelled" || f.flows.byID["pkce-new"].status != "pending" {
+	if !cancelled || f.flows.byID["old"].status != "cancelled" || f.flows.byID["old"].message != "账号已删除，请刷新列表" ||
+		f.flows.byID["completing"].status != "completing" ||
+		f.flows.byID["other"].status != "pending" || f.flows.byID["pkce-old"].status != "cancelled" || f.flows.byID["pkce-new"].status != "pending" {
 		t.Fatal("wrong login flows cancelled")
 	}
 	select {

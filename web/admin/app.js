@@ -187,9 +187,13 @@ const openLogin = createAccountLogin({
     const previous = state.snap;
     if (!previous) return;
     if (card) {
-      if (state.accountScope === 'pool' || !['accounts', 'exclusive'].includes(state.tab)) state.tab = 'exclusive';
+      if (!['accounts', 'exclusive'].includes(state.tab) || ['pool', 'deleted'].includes(state.accountScope)) {
+        state.tab = 'exclusive';
+        state.accountScope = 'exclusive';
+      }
     } else {
       state.tab = 'accounts';
+      if (['exclusive', 'deleted'].includes(state.accountScope)) state.accountScope = 'pool';
       state.accountSearch = '';
       state.accountFilter = 'all';
       const search = $('#acc-search');

@@ -3,12 +3,14 @@
 package agent
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -39,8 +41,93 @@ var desktopPackages = []string{"OpenAI.Codex_2p2nqsd0c76g0", "OpenAI.CodexBeta_2
 
 var getPackageFamilyName = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetPackageFamilyName")
 
+// windowsBackends holds handles to ChatGPT-owned helper processes (such as an
+// embedded codex.exe backend) that outlived the main ChatGPT.exe process after
+// a graceful exit timeout. Keeping their handles prevents PID reuse and stops
+// automatic retries from mutating auth.json while an old backend is still alive.
+var windowsBackends struct {
+	mu      sync.Mutex
+	handles map[uint32]windows.Handle
+}
+
+func pruneWindowsBackendsLocked() {
+	for pid, h := range windowsBackends.handles {
+		if r, _ := windows.WaitForSingleObject(h, 0); r == windows.WAIT_OBJECT_0 {
+			_ = windows.CloseHandle(h)
+			delete(windowsBackends.handles, pid)
+		}
+	}
+}
+
+func hasPendingWindowsBackends() bool {
+	windowsBackends.mu.Lock()
+	defer windowsBackends.mu.Unlock()
+	pruneWindowsBackendsLocked()
+	return len(windowsBackends.handles) > 0
+}
+
+func retainPendingWindowsBackends(procs []desktopProcess) {
+	self := windows.CurrentProcess()
+	windowsBackends.mu.Lock()
+	defer windowsBackends.mu.Unlock()
+	pruneWindowsBackendsLocked()
+	if windowsBackends.handles == nil {
+		windowsBackends.handles = map[uint32]windows.Handle{}
+	}
+	for _, p := range procs {
+		if r, _ := windows.WaitForSingleObject(p.handle, 0); r == windows.WAIT_OBJECT_0 {
+			continue
+		}
+		if _, exists := windowsBackends.handles[p.pid]; exists {
+			continue
+		}
+		var dup windows.Handle
+		if err := windows.DuplicateHandle(self, p.handle, self, &dup, 0, false, windows.DUPLICATE_SAME_ACCESS); err == nil {
+			windowsBackends.handles[p.pid] = dup
+		}
+	}
+}
+
+func waitPendingWindowsBackendsUntil(end time.Time) bool {
+	for {
+		windowsBackends.mu.Lock()
+		pruneWindowsBackendsLocked()
+		var next windows.Handle
+		for _, h := range windowsBackends.handles {
+			next = h
+			break
+		}
+		windowsBackends.mu.Unlock()
+		if next == 0 {
+			return true
+		}
+		left := time.Until(end)
+		if left <= 0 {
+			return false
+		}
+		r, _ := windows.WaitForSingleObject(next, uint32(min(left.Milliseconds(), 100)))
+		if r == windows.WAIT_OBJECT_0 {
+			continue
+		}
+		if time.Until(end) <= 0 {
+			windowsBackends.mu.Lock()
+			pruneWindowsBackendsLocked()
+			empty := len(windowsBackends.handles) == 0
+			windowsBackends.mu.Unlock()
+			return empty
+		}
+	}
+}
+
 func isPlatformDesktopAppRunning() bool {
-	list, _ := listProcesses()
+	if hasPendingWindowsBackends() {
+		return true
+	}
+	list, err := listProcesses()
+	if err != nil {
+		// Cannot verify that ChatGPT is stopped; fail safe as running.
+		return true
+	}
 	return slices.ContainsFunc(list, func(e windows.ProcessEntry32) bool {
 		if !maybeDesktop(&e) {
 			return false
@@ -67,6 +154,9 @@ func listProcesses() ([]windows.ProcessEntry32, error) {
 	entry.Size = uint32(unsafe.Sizeof(entry))
 	for err = windows.Process32First(h, &entry); err == nil; err = windows.Process32Next(h, &entry) {
 		list = append(list, entry)
+	}
+	if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+		return nil, err
 	}
 	return list, nil
 }

@@ -33,7 +33,17 @@ type AccountUpsertInput struct {
 	SourceKind       string // "login" | "import" | "relogin"
 	Detail           string
 	Actor            string
-	OnStandbyDevices func([]string) // optional callback invoked with standby device IDs invalidated by reauth
+	SourceRTFingerprint string // original RT fingerprint before ForceRefresh, rechecked on write
+	OnStandbyDevices    func([]string) // optional callback invoked with standby device IDs invalidated by reauth
+}
+
+// ImportPreflight captures the snapshot state observed before a forced import refresh.
+type ImportPreflight struct {
+	SourceFingerprint string
+	Managed           bool
+	Generation        int64
+	ChatGPTAccountID  string
+	ChatGPTUserID     string
 }
 
 func (s *Store) rtFingerprint(bundle vault.TokenBundle) string {
@@ -75,32 +85,54 @@ func checkReauthIdentity(oldAccount, oldUser, newAccount, newUser string) error 
 // CheckAccountImport protects an already managed refresh token from being
 // consumed by a forced import. UpsertAccount rechecks at the write boundary.
 func (s *Store) CheckAccountImport(in AccountUpsertInput) error {
+	_, err := s.PreflightAccountImport(in)
+	return err
+}
+
+// PreflightAccountImport validates a forced import against one consistent
+// database snapshot and captures the source fingerprint and original managed
+// account metadata so rotation races with concurrent deletion stay fenced.
+func (s *Store) PreflightAccountImport(in AccountUpsertInput) (ImportPreflight, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return ImportPreflight{}, err
+	}
+	defer tx.Rollback()
+
 	fp := s.rtFingerprint(in.Bundle)
-	if err := s.checkRevocation(fp); err != nil {
-		return err
+	pf := ImportPreflight{SourceFingerprint: fp}
+	if err := checkRevocationQ(tx, fp); err != nil {
+		return pf, err
 	}
 	var exclusive bool
-	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM exclusive_accounts WHERE email=trim(?)
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM exclusive_accounts WHERE email=trim(?)
 		OR (rt_fingerprint<>'' AND rt_fingerprint=?)
 		OR (chatgpt_account_id<>'' AND chatgpt_account_id=? AND (?='' OR chatgpt_user_id=?)))`,
 		in.Email, fp, cmp.Or(in.ChatGPTAccountID, in.Bundle.ChatGPTAccountID), in.ChatGPTUserID, in.ChatGPTUserID).Scan(&exclusive); err != nil {
-		return err
+		return pf, err
 	}
 	if exclusive {
-		return errExclusiveIdentity
+		return pf, errExclusiveIdentity
 	}
 	if in.ReauthAccountID != "" {
 		var account, user, owner, oldFP string
-		err := s.db.QueryRow(`SELECT chatgpt_account_id, chatgpt_user_id, refresh_owner, rt_fingerprint
-			FROM accounts WHERE deleted_at=0 AND exclusive_id IS NULL AND id=?`, in.ReauthAccountID).Scan(&account, &user, &owner, &oldFP)
+		var gen int64
+		err := tx.QueryRow(`SELECT generation, chatgpt_account_id, chatgpt_user_id, refresh_owner, rt_fingerprint
+			FROM accounts WHERE deleted_at=0 AND exclusive_id IS NULL AND id=?`, in.ReauthAccountID).Scan(&gen, &account, &user, &owner, &oldFP)
 		if errors.Is(err, sql.ErrNoRows) {
-			return deletedOrMissing(s.db, in.ReauthAccountID)
+			return pf, deletedOrMissing(tx, in.ReauthAccountID)
 		}
 		if err != nil {
-			return err
+			return pf, err
 		}
 		if owner != RefreshOwnerServer && fp != "" && fp == oldFP {
-			return errNotServerToken
+			return pf, errNotServerToken
+		}
+		if owner == RefreshOwnerServer && fp != "" && fp == oldFP {
+			pf.Managed = true
+			pf.Generation = gen
+			pf.ChatGPTAccountID = account
+			pf.ChatGPTUserID = user
 		}
 		// RT-only imports may learn the identity during refresh. Require a
 		// full match at commit, and reject known contradictions up front.
@@ -111,21 +143,21 @@ func (s *Store) CheckAccountImport(in AccountUpsertInput) error {
 			user = ""
 		}
 		if err := checkReauthIdentity(account, user, in.ChatGPTAccountID, in.ChatGPTUserID); err != nil {
-			return err
+			return pf, err
 		}
 	}
 	var exists bool
-	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM accounts WHERE deleted_at=0 AND id<>? AND
+	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM accounts WHERE deleted_at=0 AND id<>? AND
 		((rt_fingerprint<>'' AND rt_fingerprint=?) OR
 		 (chatgpt_account_id<>'' AND chatgpt_user_id<>'' AND chatgpt_account_id=? AND chatgpt_user_id=?)))`,
 		in.ReauthAccountID, fp, in.ChatGPTAccountID, in.ChatGPTUserID).Scan(&exists)
 	if err != nil {
-		return err
+		return pf, err
 	}
 	if exists {
-		return errAccountManaged
+		return pf, errAccountManaged
 	}
-	return nil
+	return pf, nil
 }
 
 // UpsertAccount creates a new managed account or re-authenticates an existing one.
@@ -177,6 +209,9 @@ func (s *Store) UpsertAccount(in AccountUpsertInput) (accountID string, prevRT s
 		if err := in.Login.check(tx, in.ReauthAccountID, s.now().Unix()); err != nil {
 			return "", "", nil, err
 		}
+	}
+	if err := checkRevocationQ(tx, in.SourceRTFingerprint); err != nil {
+		return "", "", nil, err
 	}
 	if in.ReauthAccountID != "" {
 		accountID = in.ReauthAccountID

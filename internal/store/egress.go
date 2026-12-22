@@ -46,7 +46,7 @@ func (s *Store) EgressDevices(ctx context.Context, deviceIDs []string) ([]Egress
 
 // EgressTenantDevices lists the devices of a user that have not signed out.
 func (s *Store) EgressTenantDevices(ctx context.Context, tenantID string) ([]EgressDevice, error) {
-	return s.egressDevices(ctx, `WHERE d.tenant_id = ? AND d.status = 'active' ORDER BY d.created_at DESC, d.id LIMIT 200`, tenantID)
+	return s.egressDevices(ctx, `WHERE d.tenant_id = ? AND d.status = 'active' ORDER BY d.created_at DESC, d.id`, tenantID)
 }
 
 // DeviceMayReport reports whether deviceID belongs to tenantID and both are active.

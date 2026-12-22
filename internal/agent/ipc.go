@@ -409,8 +409,11 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 			c.refreshIdlePresence()
 			// A connected stream need not send a second change notification
 			// if fetching the replacement list failed the first time.
+			c.lifeMu.Lock()
+			waitingCleanup := c.desk.phase == "waiting_cleanup" && c.life.TargetGrant != nil
+			c.lifeMu.Unlock()
 			c.mu.Lock()
-			if c.connectionState == "online" && (retry || c.exclusive != nil || len(c.budgets) != 0 || len(c.budgetCleanup) != 0) {
+			if waitingCleanup || c.connectionState == "online" && (retry || c.exclusive != nil || len(c.budgets) != 0 || len(c.budgetCleanup) != 0) {
 				c.triggerGrantsRefresh()
 			}
 			c.mu.Unlock()
@@ -419,7 +422,7 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 			// path after the restricted connection has been retired.
 			c.opMu.Lock()
 			c.lifeMu.Lock()
-			current := epoch == c.life.Epoch && c.life.PendingReturn != nil
+			current := epoch == c.life.Epoch && c.life.PendingReturn != nil && c.desk.phase != "waiting_cleanup" && c.life.Op == nil
 			c.lifeMu.Unlock()
 			if current && ctx.Err() == nil {
 				_, _ = c.stopHosting(ctx, "", "", true)
@@ -428,6 +431,9 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 		case <-c.grantsRefreshCh:
 			changed, err := c.refreshCloudGrants(ctx)
 			retry = err != nil
+			if c.escalateWaitingCleanup(ctx, err) {
+				changed = true
+			}
 			if !retry {
 				c.followExclusive(ctx)
 				c.resumeBudget(ctx)
@@ -806,7 +812,7 @@ func (c *Core) startStream(selected string) error {
 // prepareShutdownLocked stops the daemon and parks any Mode B lease into
 // offline-park.json before clearing auth.json (never destroying its RT).
 // Requires s.opMu to be held.
-func (c *Core) prepareShutdownLocked() error {
+func (c *Core) prepareShutdownLocked(interrupt bool) error {
 	c.lifeMu.Lock()
 	c.freezeUsage()
 	c.lifeMu.Unlock()
@@ -824,7 +830,7 @@ func (c *Core) prepareShutdownLocked() error {
 	}
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
-	if err := c.cleanup(d, false); err != nil {
+	if err := c.cleanup(d, interrupt); err != nil {
 		return err
 	}
 	if len(c.life.Conflicts) > 0 {
@@ -1137,8 +1143,13 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 	// All state-changing methods are serialized across peers.
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
-	c.desk.asked.Store(true)
-	defer c.desk.asked.Store(false)
+	switch method {
+	case "login", "enroll", "connect", "switch_account", "set_hosting_intent",
+		"set_exclusive_current", "set_exclusive_auto_switch", "restore_personal",
+		"stop_hosting", "retry_pending_return", "resolve_conflict", "retry_desktop":
+		c.desk.asked.Store(true)
+		defer c.desk.asked.Store(false)
+	}
 
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -1401,7 +1412,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		if c.HostMode == "background" {
 			return c.Snapshot(), nil
 		}
-		if err := c.prepareShutdownLocked(); err != nil {
+		if err := c.prepareShutdownLocked(true); err != nil {
 			return nil, err
 		}
 		if err := c.finishDesktop(ctx); err != nil {
@@ -1412,7 +1423,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		return snap, nil
 
 	case "disconnect":
-		if err := c.prepareShutdownLocked(); err != nil {
+		if err := c.prepareShutdownLocked(true); err != nil {
 			return nil, err
 		}
 		c.mu.Lock()
@@ -1632,7 +1643,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			return nil, err
 		}
 		if !c.LegacyV1 {
-			if err := c.prepareShutdownLocked(); err != nil {
+			if err := c.prepareShutdownLocked(true); err != nil {
 				return nil, err
 			}
 		}

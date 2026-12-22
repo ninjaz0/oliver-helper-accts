@@ -170,8 +170,15 @@ func (c *windowsDesktopController) StopRunning(interrupt bool) ([]DesktopApp, er
 	mains, others, err := c.find()
 	all := slices.Concat(mains, others)
 	defer closeHandles(all)
-	if err != nil || len(mains) == 0 {
+	if err != nil {
 		return nil, err
+	}
+	end := time.Now().Add(c.exit)
+	if len(mains) == 0 {
+		if !waitPendingWindowsBackendsUntil(end) {
+			return nil, errDesktopBusy
+		}
+		return nil, nil
 	}
 	for _, p := range mains {
 		if !c.isTrusted(p.app) {
@@ -185,8 +192,8 @@ func (c *windowsDesktopController) StopRunning(interrupt bool) ([]DesktopApp, er
 	}
 	// A timeout is not permission to kill an app or any of its children.
 	// Mains and their embedded Codex backend share one graceful exit budget.
-	end := time.Now().Add(c.exit)
-	if !waitExitUntil(mains, end) || !waitExitUntil(others, end) {
+	if !waitExitUntil(mains, end) || !waitExitUntil(others, end) || !waitPendingWindowsBackendsUntil(end) {
+		retainPendingWindowsBackends(others)
 		return exitedApps(mains), errDesktopBusy
 	}
 	return exitedApps(mains), nil

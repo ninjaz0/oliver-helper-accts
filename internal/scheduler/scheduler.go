@@ -194,16 +194,22 @@ func (c *Coordinator) UpsertReauthAccount(in store.AccountUpsertInput) (string, 
 			return "", "", nil, err
 		}
 	}
+	var pf store.ImportPreflight
+	var refreshRes *oauth.AuthResult
 	if in.ForceRefresh && in.Bundle.HasRefreshToken() {
-		if err := c.store.CheckAccountImport(in); err != nil {
+		var err error
+		pf, err = c.store.PreflightAccountImport(in)
+		if err != nil {
 			return "", "", nil, err
 		}
+		in.SourceRTFingerprint = pf.SourceFingerprint
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		res, err := c.oauth.Refresh(ctx, in.Bundle.RefreshToken, in.ProxyURL)
 		cancel()
 		if err != nil {
 			return "", "", nil, fmt.Errorf("%w: %s", ErrImportRefresh, oauth.SanitizeError(err))
 		}
+		refreshRes = res
 		in.Email = cmp.Or(res.UserInfo.Email, in.Email)
 		in.ChatGPTAccountID = cmp.Or(res.UserInfo.ChatGPTAccountID, in.ChatGPTAccountID)
 		in.ChatGPTUserID = cmp.Or(res.UserInfo.ChatGPTUserID, in.ChatGPTUserID)
@@ -215,20 +221,24 @@ func (c *Coordinator) UpsertReauthAccount(in store.AccountUpsertInput) (string, 
 	var standbyDevices []string
 	in.OnStandbyDevices = func(ids []string) { standbyDevices = append([]string{}, ids...) }
 	id, prev, devices, err := c.store.UpsertAccount(in)
-	if err == nil {
-		if in.ReauthAccountID != "" {
-			c.clearFailure(id)
-			c.invalidateL3(id)
-			if err := c.store.ResetAccountHealth(id); err != nil {
-				c.reportError("", oauth.SanitizeError(err))
-				log.Printf("reset health for %s: %s", id, oauth.SanitizeError(err))
-			}
+	if err != nil {
+		if pf.Managed && refreshRes != nil && (errors.Is(err, store.ErrAccountDeleted) || errors.Is(err, store.ErrConflict)) {
+			c.revokeDeletedRotation(in.ReauthAccountID, pf.Generation, pf.ChatGPTAccountID, pf.ChatGPTUserID, in.ProxyURL, refreshRes)
 		}
-		for _, did := range standbyDevices {
-			c.hub.Send(did, hub.ServerMessage{Type: "grants_updated"})
+		return id, prev, devices, err
+	}
+	if in.ReauthAccountID != "" {
+		c.clearFailure(id)
+		c.invalidateL3(id)
+		if err := c.store.ResetAccountHealth(id); err != nil {
+			c.reportError("", oauth.SanitizeError(err))
+			log.Printf("reset health for %s: %s", id, oauth.SanitizeError(err))
 		}
 	}
-	return id, prev, devices, err
+	for _, did := range standbyDevices {
+		c.hub.Send(did, hub.ServerMessage{Type: "grants_updated"})
+	}
+	return id, prev, devices, nil
 }
 
 var ErrImportRefresh = errors.New("导入强刷失败")

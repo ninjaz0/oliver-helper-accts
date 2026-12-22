@@ -128,6 +128,12 @@ func FormatDesktopAppNames(apps []DesktopApp) string {
 // If immediate is false and Debounce > 0, rapid consecutive mutations keep the app stopped
 // and coalesce into a single relaunch once writes settle.
 func (m *DesktopManager) Run(immediate bool, mutate func() error) error {
+	return m.RunWithInterrupt(immediate, true, mutate)
+}
+
+// RunWithInterrupt is Run with explicit control over whether StopRunning may
+// interrupt an application that cannot ask about running tasks (e.g. Windows).
+func (m *DesktopManager) RunWithInterrupt(immediate, interrupt bool, mutate func() error) error {
 	if m == nil {
 		return mutate()
 	}
@@ -147,8 +153,7 @@ func (m *DesktopManager) Run(immediate bool, mutate func() error) error {
 	debounce := m.Debounce
 	m.mu.Unlock()
 
-	// This caller cannot come back once the user agrees.
-	stopped, stopErr := m.ctrl.StopRunning(true)
+	stopped, stopErr := m.ctrl.StopRunning(interrupt)
 	merged := mergeDesktopApps(carried, stopped)
 
 	if stopErr != nil {

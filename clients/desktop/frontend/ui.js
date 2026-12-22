@@ -1094,6 +1094,9 @@ export function installGuards({ onEscape, onCloseShortcut } = {}) {
  */
 export function createSession(render) {
   let desktopRead = 0;
+  let updateSeq = 0;
+  let bgSeq = 0;
+  let coreErrSeq = 0;
   let checkingNotice = false;
   let noticeAck;
 
@@ -1139,6 +1142,9 @@ export function createSession(render) {
     },
     async refreshDesktop() {
       const read = ++desktopRead;
+      const uSeq = updateSeq;
+      const bSeq = bgSeq;
+      const eSeq = coreErrSeq;
       try {
         if (noticeAck) {
           await noticeAck;
@@ -1146,10 +1152,10 @@ export function createSession(render) {
         }
         const desktop = await call('get_desktop_state');
         if (read !== desktopRead) return;
-        s.desktop = desktop;
+        s.desktop = bSeq === bgSeq ? desktop : { ...desktop, background: s.desktop?.background };
         applyEnv(s.desktop);
-        if (s.desktop.update) s.update = s.desktop.update;
-        s.coreError = s.desktop.coreError || '';
+        if (uSeq === updateSeq && s.desktop.update) s.update = s.desktop.update;
+        if (eSeq === coreErrSeq) s.coreError = s.desktop.coreError || '';
       } catch {
         if (read !== desktopRead || !checkingNotice) return;
         // If the shell cannot confirm, keep the earlier disclosure.
@@ -1162,6 +1168,7 @@ export function createSession(render) {
     /** Applies a get_background_state / set_background_hosting / background_state payload. */
     takeBackground(bg) {
       if (!bg || typeof bg !== 'object') return;
+      bgSeq++;
       s.desktop = { ...(s.desktop || {}), background: bg };
       render();
     },
@@ -1187,12 +1194,13 @@ export function createSession(render) {
     switch (msg.event) {
       case 'snapshot': {
         takeSnapshot(msg.data);
+        coreErrSeq++;
         s.coreError = '';
         render();
         break;
       }
-      case 'update_state': s.update = msg.data; render(); break;
-      case 'core_error': s.coreError = (msg.data && msg.data.message) || '本地服务启动失败'; render(); break;
+      case 'update_state': updateSeq++; s.update = msg.data; render(); break;
+      case 'core_error': coreErrSeq++; s.coreError = (msg.data && msg.data.message) || '本地服务启动失败'; render(); break;
       case 'background_state': s.takeBackground(msg.data); break;
       case 'quit_requested': quitRequested(msg.data); break;
       default: break;

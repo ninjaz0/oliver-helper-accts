@@ -157,6 +157,8 @@ func (v *SnapshotView) buildDesktop(s LocalSnapshot, now time.Time) {
 	v.RestartsDesktop = desktopCannotAsk && s.Enrolled && s.DesktopRunning && v.Lifecycle.CanEnableHosting && s.ActiveAccount.Source != "cloud"
 	if v.Notices == nil {
 		v.Notices = v.desktopNotices(s, now)
+	} else if v.RestartsDesktop && v.ExclusiveState == nil {
+		v.Notices = append(v.Notices, DesktopNotice{ID: "desktop_restart", Priority: NoticePriorityHint, Tone: "info", Icon: "info", Text: "ChatGPT 正在运行，切换账号时会自动重启，运行中的任务会中断。"})
 	}
 	if v.ExclusiveState != nil {
 		// The account card has its own sign-in and sign-out buttons.

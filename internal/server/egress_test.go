@@ -1190,3 +1190,41 @@ func TestCurrentIsHiddenWhenEligibilityIsUnknown(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestEgressCurrentSupportsMoreThan200ActiveDevices(t *testing.T) {
+	e := newEgressEnv(t)
+	if err := e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "Exit", MaxDevices: 210}, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 205 {
+		d := e.login(fmt.Sprintf("dev-%03d", i))
+		if i == 0 {
+			d.begin(false).send(1, exitA4, "204")
+		}
+	}
+	out, _ := e.admin("/api/admin/egress/current?tenantId="+e.tenant, 200)
+	devs := out["devices"].([]any)
+	past, _ := out["past"].([]any)
+	if len(devs) != 205 {
+		t.Fatalf("expected 205 active devices, got %d", len(devs))
+	}
+	if len(past) != 0 {
+		t.Fatalf("expected no active devices misclassified as past, got %d", len(past))
+	}
+}
+
+func TestEgressAgentHandlerAcceptsObserveRoute(t *testing.T) {
+	e := newEgressEnv(t)
+	d := e.primary().begin(false)
+	req := httptest.NewRequest(http.MethodPost, "https://v4.accts.test"+egress.ObservePath, strings.NewReader(`{"round_seq":1}`))
+	req.Host = "v4.accts.test"
+	req.RemoteAddr = "127.0.0.1:43210"
+	req.Header.Set("Authorization", "Bearer "+d.ticket(egress.V4))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(exitHeader, exitA4)
+	w := httptest.NewRecorder()
+	e.AgentHandler().ServeHTTP(w, req)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("AgentHandler observe status = %d body=%s", w.Code, w.Body.String())
+	}
+}

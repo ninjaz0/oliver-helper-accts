@@ -66,12 +66,12 @@ func (s *Store) QueueDeletedRotation(id string, generation int64, account, user,
 	return true, tx.Commit()
 }
 
-func (s *Store) checkRevocation(fp string) error {
+func checkRevocationQ(q rowQuerier, fp string) error {
 	if fp == "" {
 		return nil
 	}
 	var exists bool
-	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM token_revocations WHERE fingerprint=?)`, fp).Scan(&exists); err != nil {
+	if err := q.QueryRow(`SELECT EXISTS(SELECT 1 FROM token_revocations WHERE fingerprint=?)`, fp).Scan(&exists); err != nil {
 		return err
 	}
 	if exists {

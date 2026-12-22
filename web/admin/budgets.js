@@ -505,6 +505,10 @@ function openEditor(ui, snap, data, initial, saved) {
     field('tokens').value = policy?.mode === 'tokens' ? policy.tokens : '';
     field('period').value = policy?.period || 'week';
     const fixedPack = current?.period === 'once' && current.state === 'enforce' && current.status !== 'frozen';
+    for (const name of ['mode', 'tokens', 'period', 'plan', 'percent', 'extra', 'state', 'reason']) field(name).disabled = false;
+    for (const value of ['observe', 'enforce']) field('state').querySelector(`[value="${value}"]`).disabled = false;
+    $('#budget-preview').hidden = false;
+    $('#budget-cancel').textContent = '取消';
     field('period').disabled = field('mode').disabled = fixedPack;
     field('percent').value = policy?.mode === 'plan' ? policy.basisPoints / 100 : 100;
     field('plan').value = policy?.plan || 'plus';
@@ -514,9 +518,13 @@ function openEditor(ui, snap, data, initial, saved) {
     field('reason').value = '';
     $('#budget-extra').hidden = !current;
     field('state').querySelector('[value="off"]').disabled = !current;
-    // Personal budgets never apply to an exclusive user. The server refuses
-    // any change but turning the old rule off, so offer only that.
-    if (current && tenant()?.userKind === 'exclusive') {
+    if (current?.deleted) {
+      for (const name of ['mode', 'tokens', 'period', 'plan', 'percent', 'extra', 'state', 'reason']) field(name).disabled = true;
+      $('#budget-preview').hidden = true;
+      $('#budget-cancel').textContent = '关闭';
+      note.hidden = false;
+      note.textContent = '该账号已删除，历史额度规则仅供只读查看。';
+    } else if (current && tenant()?.userKind === 'exclusive') {
       const off = current.state === 'off';
       for (const name of ['mode', 'tokens', 'period', 'plan', 'percent', 'extra']) field(name).disabled = true;
       for (const value of ['observe', 'enforce']) field('state').querySelector(`[value="${value}"]`).disabled = true;
@@ -539,6 +547,7 @@ function openEditor(ui, snap, data, initial, saved) {
       : snap.accounts.filter(a => a.dispatchMode === 'share');
     const options = new Map(candidates.map(x => [x.id, pool ? x.name : accountLabel(x)]));
     for (const b of data.budgets || []) {
+      if (b.deleted && initial.id !== b.id) continue;
       if (b.tenantId === t?.id && b.scope === field('scope').value && !options.has(b.targetId)) {
         options.set(b.targetId, `${b.name}（已失效）`);
       }

@@ -104,3 +104,30 @@ test('changed impact reloads for a second confirmation, preserves choices, and s
   assert.equal(closes, 1);
   assert.equal(refreshed, 1);
 });
+
+test('deletion history pagination is not overwritten by a concurrent auto-refresh', async (t) => {
+  const calls = [];
+  const pending = [];
+  t.mock.method(api, 'accountDeletions', async (params) => {
+    calls.push(params);
+    return new Promise((resolve) => pending.push({ params, resolve }));
+  });
+  const ui = createDeletionAdmin({
+    snapshot: () => ({ tenants: [] }),
+    openModal() {}, closeModal() {}, setModalLocked() {}, toast() {},
+    async refreshState() {},
+  });
+  const slot = {
+    isConnected: true, hidden: false, firstElementChild: null,
+    dataset: { offset: '0' }, innerHTML: '', ariaBusy: 'false',
+    querySelectorAll: () => [],
+  };
+  const page2 = ui.history(slot, false, 25);
+  // Auto-refresh poll fires with no explicit offset while page 2 is still loading.
+  const poll = ui.history(slot, false);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].offset, 25);
+  pending[0].resolve({ records: [{ id: 'acc_26', kind: 'share', label: 'A', deletedAt: '2026-12-22T00:00:00Z', revokeStatus: 'accepted', users: [], pools: [], pendingRequests: [], budgets: [] }], total: 26, attention: 0 });
+  await Promise.all([page2, poll]);
+  assert.equal(slot.dataset.offset, 25);
+});

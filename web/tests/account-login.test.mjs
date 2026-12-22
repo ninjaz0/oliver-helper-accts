@@ -34,6 +34,8 @@ test('open and copy use a trusted URL for the selected challenge only', () => {
   const html = challengeHTML({ method: 'pkce', authorizeUrl: link });
   assert.match(html, /rel="noopener noreferrer"/);
   assert.match(html, /autocomplete="off"/);
+  assert.match(html, /id="account-login-submit"/);
+  assert.doesNotMatch(html, /id="login-submit"/);
   assert.match(html, /提交完整地址/);
   const code = challengeHTML({ method: 'device', verificationUrl: device, userCode: 'ABCD<invalid>&' });
   assert.match(code, /ABCD&lt;invalid&gt;&amp;/);

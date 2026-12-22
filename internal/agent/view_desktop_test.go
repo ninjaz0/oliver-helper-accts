@@ -596,3 +596,23 @@ func TestExclusivePausedUntilSignIn(t *testing.T) {
 		t.Fatal("personal switch not shown as paused")
 	}
 }
+
+func TestWindowsOfflineWipeNewGrantKeepsRestartWarning(t *testing.T) {
+	prev := desktopCannotAsk
+	desktopCannotAsk = true
+	defer func() { desktopCannotAsk = prev }()
+	s := LocalSnapshot{
+		Enrolled:        true,
+		DesktopRunning:  true,
+		ConnectionState: "disconnected",
+		OfflineWiped:    true,
+		Grant:           GrantSnapshot{GrantID: "old"},
+		CloudGrants:     []store.DeviceGrantView{{ID: "new", Kind: "share", Status: "active", Email: "next@example.test"}},
+		Lifecycle:       LifecycleSnapshot{ProtocolVersion: 2, Intent: "auto", HostMode: "embedded"},
+	}
+	v := BuildSnapshotView(s, time.Now())
+	ids := noticeIDs(v.Notices)
+	if !v.RestartsDesktop || !slices.Contains(ids, "new_grant") || !slices.Contains(ids, "desktop_restart") {
+		t.Fatalf("expected both new_grant and desktop_restart notices, got restarts=%v ids=%v", v.RestartsDesktop, ids)
+	}
+}

@@ -214,6 +214,7 @@ type cursor struct {
 	Family egress.Family `json:"f,omitempty"`
 	Days   int           `json:"n"`
 	AsOf   int64         `json:"a"`
+	MaxID  int64         `json:"m,omitempty"`
 	Start  int64         `json:"s"`
 	ID     int64         `json:"i"`
 }
@@ -234,7 +235,7 @@ func (s *Store) History(ctx context.Context, q Query) (Page, error) {
 	if q.Cursor != "" {
 		raw, err := base64.RawURLEncoding.DecodeString(q.Cursor)
 		if err != nil || json.Unmarshal(raw, &at) != nil || at.Tenant != q.TenantID || at.Device != q.DeviceID ||
-			at.Family != q.Family || at.Days != q.Days || at.AsOf <= 0 || at.AsOf > now {
+			at.Family != q.Family || at.Days != q.Days || at.AsOf <= 0 || at.AsOf > now || at.MaxID <= 0 {
 			return Page{}, ErrCursor
 		}
 	}
@@ -272,10 +273,17 @@ func (s *Store) History(ctx context.Context, q Query) (Page, error) {
 		return Page{}, err
 	}
 
+	if q.Cursor == "" {
+		if err := tx.QueryRow("SELECT COALESCE(MAX(id), 0) FROM span WHERE tenant = ?", tenant).Scan(&at.MaxID); err != nil {
+			return Page{}, err
+		}
+	}
+
 	inside, across := q.parts(device)
 	args := func(start, id int64, limit int) []any {
 		return []any{sql.Named("tenant", tenant), sql.Named("device", device), sql.Named("family", q.Family),
-			sql.Named("from", from), sql.Named("keep", keep), sql.Named("start", start), sql.Named("id", id), sql.Named("limit", limit)}
+			sql.Named("from", from), sql.Named("keep", keep), sql.Named("asOf", at.AsOf), sql.Named("maxID", at.MaxID),
+			sql.Named("start", start), sql.Named("id", id), sql.Named("limit", limit)}
 	}
 	if err := tx.QueryRow("SELECT count(*) FROM (SELECT * FROM ("+inside+") UNION ALL SELECT * FROM ("+across+"))",
 		args(math.MaxInt64, math.MaxInt64, maxCount+1)...).Scan(&page.Total); err != nil {
@@ -328,7 +336,7 @@ func (s *Store) History(ctx context.Context, q Query) (Page, error) {
 	if len(page.Records) > q.Limit {
 		page.Records = page.Records[:q.Limit]
 		last := page.Records[q.Limit-1]
-		page.Next = cursor{Tenant: q.TenantID, Device: q.DeviceID, Family: q.Family, Days: q.Days, AsOf: at.AsOf, Start: starts[q.Limit-1], ID: last.ID}.String()
+		page.Next = cursor{Tenant: q.TenantID, Device: q.DeviceID, Family: q.Family, Days: q.Days, AsOf: at.AsOf, MaxID: at.MaxID, Start: starts[q.Limit-1], ID: last.ID}.String()
 	}
 	for i := range page.Records {
 		r := &page.Records[i]
@@ -375,13 +383,13 @@ const byStart, byID = "s.start_at DESC, s.id DESC", "s.id DESC"
 // that ended exactly then is not, because gaps are half open.
 func (q Query) parts(device int64) (inside, across string) {
 	const visible = ` AND (s.kind = 'address' AND s.end_at >= @keep OR s.kind = 'gap' AND (s.open = 1 OR s.end_at > @keep))`
-	inside = `SELECT s.id FROM span s WHERE s.tenant = @tenant AND s.start_at >= @from AND s.clipped = 0 AND (s.start_at, s.id) < (@start, @id)` + visible
+	inside = `SELECT s.id FROM span s WHERE s.tenant = @tenant AND s.start_at >= @from AND s.start_at <= @asOf AND s.id <= @maxID AND s.clipped = 0 AND (s.start_at, s.id) < (@start, @id)` + visible
 	across = `SELECT s.id FROM device d JOIN (SELECT 4 AS family UNION ALL SELECT 6) f JOIN span s ON s.id = COALESCE(
-			(SELECT CASE WHEN x.clipped = 1 THEN x.id END FROM span x WHERE x.device = d.id AND x.family = f.family AND x.start_at >= @from
+			(SELECT CASE WHEN x.clipped = 1 THEN x.id END FROM span x WHERE x.device = d.id AND x.family = f.family AND x.start_at >= @from AND x.start_at <= @asOf AND x.id <= @maxID
 				ORDER BY x.start_at, x.id LIMIT 1),
-			(SELECT x.id FROM span x WHERE x.device = d.id AND x.family = f.family AND x.start_at < @from
+			(SELECT x.id FROM span x WHERE x.device = d.id AND x.family = f.family AND x.start_at < @from AND x.id <= @maxID
 				ORDER BY x.start_at DESC, x.id DESC LIMIT 1))
-		WHERE d.tenant = @tenant AND s.id < @id` + visible
+		WHERE d.tenant = @tenant AND s.id <= @maxID AND s.id < @id` + visible
 	if device != 0 {
 		inside += " AND s.device = @device"
 		across += " AND d.id = @device"

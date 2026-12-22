@@ -817,3 +817,22 @@ func TestHistoryMatchesASimpleFilter(t *testing.T) {
 		}
 	}
 }
+
+func TestHistoryTotalPinnedToAsOfWhenNewSpansArrive(t *testing.T) {
+	r := newRig(t, Config{})
+	r.begin("a1")
+	r.insert("a1", 4, "address", 10, 20, "198.51.100.1")
+	r.insert("a1", 4, "address", 30, 40, "198.51.100.2")
+	r.at(50)
+	p1 := r.history(Query{TenantID: "t_a", Days: 1, Limit: 1})
+	if p1.Total != 2 || len(p1.Records) != 1 || p1.Next == "" {
+		t.Fatalf("page 1 = %+v", p1)
+	}
+	// A third span arrives after page 1's AsOf before the client requests page 2.
+	r.at(60)
+	r.insert("a1", 4, "address", 55, 60, "198.51.100.3")
+	p2 := r.history(Query{TenantID: "t_a", Days: 1, Limit: 1, Cursor: p1.Next})
+	if p2.Total != 2 || len(p2.Records) != 1 || p2.Next != "" {
+		t.Fatalf("page 2 total drifted or cursor leaked new span: %+v", p2)
+	}
+}

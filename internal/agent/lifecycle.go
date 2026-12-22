@@ -387,11 +387,18 @@ func (c *Core) beginOp(kind, gid string, homes []string) error {
 
 // cleanup is resumable even if the previous process never ran a shutdown
 // handler. Pin expected originals before consuming any backup or marker.
-// ended means that the hosted login is over, not just out of contact.
+// ended means that the hosted login is over or the user explicitly asked for it.
 func (c *Core) cleanup(d *Daemon, ended bool) error {
 	c.freezeUsage()
 	c.confirm = nil
-	return c.restoreHomes(d, false, ended || c.desk.asked.Load())
+	if ended {
+		c.desk.waitConfirm = nil
+	}
+	err := c.restoreHomes(d, false, ended)
+	if c.life.Op == nil {
+		c.desk.waitConfirm = nil
+	}
+	return err
 }
 
 // restoreHomes is also used within a confirmed identity change. In that case

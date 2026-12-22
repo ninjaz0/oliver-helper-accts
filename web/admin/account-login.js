@@ -86,7 +86,7 @@ export function challengeHTML(flow) {
     </div>
     <input type="text" class="input mono" aria-label="手动复制授权内容" id="login-manual" readonly hidden>
     ${device ? '<div class="field__hint">请本人输入上方设备码并确认登录，完成后这里会自动更新。</div>' :
-      `<form class="field" id="login-submit" autocomplete="off">
+      `<form class="field" id="account-login-submit" autocomplete="off">
         <label class="field__label" for="login-callback">登录后，粘贴最后跳转的完整地址</label>
         <input class="input mono" id="login-callback" autocomplete="off" autocapitalize="off" spellcheck="false"
           placeholder="http://localhost:1455/auth/callback?…" required aria-describedby="login-callback-hint">
@@ -116,7 +116,15 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
     const title = card ? (card.status === 'needs_relogin' ? '重新授权独享账号' : '授权独享账号')
       : account ? `重新登录 · ${account.label}` : '添加号池账号';
     let flow, params, method, timer, controller, lookup, previous;
-    let revision = 0, failures = 0, busy = false, owned = false, disposed = false, paused = false, saved = false;
+    let revision = 0, failures = 0, fileSeq = 0, fileReading = false;
+    let busy = false, owned = false, disposed = false, paused = false, saved = false;
+    const snap = snapshot();
+    const targetId = card?.id || account?.id || '';
+    const trackedAccountId = card
+      ? (snap?.exclusiveAccounts?.some((a) => a.id === card.id) ? card.id : '')
+      : account
+        ? (snap?.accounts?.some((a) => a.id === account.id) ? account.id : '')
+        : '';
     openModal(title, `<div class="form-stack" id="account-login">
       ${instructions(card, account)}
       <div id="login-config" class="form-stack">
@@ -124,21 +132,23 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
       </div>
       <div id="login-status" class="field__hint" role="status" hidden></div>
       <div id="login-stage" class="form-stack" hidden></div>
-      <div id="login-error" class="form-error" role="alert" hidden></div>
-    </div>`, button('login-close', '关闭') + button('login-start', actions.pkce, true), { onClose: dispose });
+      <div id="account-login-error" class="form-error" role="alert" hidden></div>
+    </div>`, button('login-close', '关闭') + button('login-start', actions.pkce, true), { accountId: trackedAccountId, onClose: dispose });
     const root = document.querySelector('#account-login');
     const $ = (sel) => root.querySelector(sel);
-    const config = $('#login-config'), stage = $('#login-stage'), status = $('#login-status'), error = $('#login-error');
+    const config = $('#login-config'), stage = $('#login-stage'), status = $('#login-status'), error = $('#account-login-error');
     const startButton = document.querySelector('#login-start'), close = document.querySelector('#login-close');
     const active = () => !disposed && root.isConnected;
     const showError = (message = '') => { error.textContent = message; error.hidden = !message; };
     const announce = (message = '') => { status.textContent = message; status.hidden = !message; };
+    const syncStartDisabled = () => { startButton.disabled = method === 'import' && fileReading; };
     close.onclick = closeModal;
     const select = bindMethods(root, (value, action) => {
       method = value;
       startButton.textContent = action;
       showError();
       if (!card) $('#login-import').hidden = method !== 'import';
+      syncStartDisabled();
     });
     const modes = root.querySelectorAll('[data-dm]');
     for (const el of modes) el.onclick = () => {
@@ -147,15 +157,58 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
         other.setAttribute('aria-pressed', String(el === other));
       }
     };
+    const payloadInput = $('#imp-payload');
+    if (payloadInput) payloadInput.oninput = () => {
+      fileSeq++;
+      fileReading = false;
+      syncStartDisabled();
+      showError();
+    };
     const file = $('#imp-file');
     if (file) file.onchange = async () => {
+      const seq = ++fileSeq;
       const selected = file.files[0];
-      if (!selected) return;
+      payloadInput.value = '';
+      showError();
+      if (!selected) {
+        fileReading = false;
+        syncStartDisabled();
+        announce();
+        return;
+      }
+      fileReading = true;
+      syncStartDisabled();
+      announce('正在读取凭据文件…');
       try {
         const text = await selected.text();
-        if (active() && selected === file.files[0] && !busy) $('#imp-payload').value = text;
-      } catch { if (active()) showError('读取文件失败，请重新选择或粘贴 JSON。'); }
+        if (!active() || seq !== fileSeq) return;
+        fileReading = false;
+        syncStartDisabled();
+        announce();
+        if (!busy) payloadInput.value = text;
+      } catch {
+        if (!active() || seq !== fileSeq) return;
+        fileReading = false;
+        syncStartDisabled();
+        announce();
+        showError('读取文件失败，请重新选择或粘贴 JSON。');
+      }
     };
+    async function closeIfTargetDeleted() {
+      if (!targetId) return false;
+      await refreshState(false);
+      if (!active()) return true;
+      const latest = snapshot();
+      const exists = card
+        ? latest?.exclusiveAccounts?.some((a) => a.id === targetId)
+        : latest?.accounts?.some((a) => a.id === targetId);
+      if (latest && !exists) {
+        closeModal();
+        toast('账号已移除，已关闭相关窗口。');
+        return true;
+      }
+      return false;
+    }
     function options() {
       if (card) return {};
       return { label: $('#ob-label').value.trim(), proxyUrl: $('#ob-proxy').value.trim(),
@@ -249,6 +302,14 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
       }
       if (!waiting(result) && result.status !== 'completing') {
         if (result.reason === 'check_result') { pause('保存结果待确认，请返回列表核对。', false); return; }
+        if (result.reason === 'target_changed' && targetId) {
+          flow = lookup = previous = null;
+          lock('正在核对账号状态…');
+          closeIfTargetDeleted().then((closed) => {
+            if (!closed && active()) ready(result.error || '目标账号状态已变化，请核对后重试。');
+          });
+          return;
+        }
         ready(result.error || (result.reason === 'replaced' ? '本次授权已被替换，请使用新页面。' : '本次授权已结束。'));
         return;
       }
@@ -304,7 +365,7 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
         manual.select();
         showError('无法自动复制，请手动复制选中的内容。');
       };
-      const form = $('#login-submit');
+      const form = $('#account-login-submit');
       if (form) form.onsubmit = (event) => {
         event.preventDefault();
         const input = $('#login-callback');
@@ -343,6 +404,9 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
           previous = flow && { flow, owned };
           lookup = id;
           return read('启动响应未确认，请核对进度。');
+        }
+        if (err.status === 404 && targetId) {
+          if (await closeIfTargetDeleted()) return;
         }
         if (flow) return read(err.message);
         ready(err.message);
@@ -383,6 +447,7 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
       }
     }
     async function importJSON() {
+      if (fileReading) return;
       const payload = $('#imp-payload').value.trim();
       if (!payload) { showError('请填写或选择凭据 JSON。'); return; }
       const body = { ...options(), forceRefresh: $('#imp-force').checked, payload };

@@ -554,7 +554,7 @@ func (c *Core) applyUpdateForPlatform(ctx context.Context, raw json.RawMessage, 
 		}
 	}
 	c.handoff.Store(true)
-	if err := c.prepareShutdownLocked(); err != nil {
+	if err := c.prepareShutdownLocked(true); err != nil {
 		c.handoff.Store(false)
 		if managed {
 			_ = ClearUpdateRecord(c.stateDir)

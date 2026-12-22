@@ -10,13 +10,15 @@ import (
 // pool re-login, the exact account observed before contacting the provider.
 // Exclusive cards use their own generation and identity checks.
 type LoginGuard struct {
-	session, id, mode, dispatch, owner, proxyHash string
-	generation                                    int64
+	session, id, mode, dispatch, owner, proxyHash, label string
+	generation                                           int64
+	maxShared                                            int
 }
 
 func NewLoginGuard(session string, pool Account) LoginGuard {
 	return LoginGuard{session: session, id: pool.ID, mode: pool.Mode, dispatch: pool.DispatchMode,
-		owner: pool.RefreshOwner, proxyHash: HashSHA256(pool.ProxyURL), generation: pool.Generation}
+		owner: pool.RefreshOwner, proxyHash: HashSHA256(pool.ProxyURL), label: pool.Label,
+		generation: pool.Generation, maxShared: pool.MaxShared}
 }
 
 func (s *Store) CheckLogin(g LoginGuard, accountID string) error {
@@ -41,9 +43,9 @@ func (g LoginGuard) check(q rowQuerier, accountID string, now int64) error {
 	}
 	var a Account
 	a.ID = accountID
-	err = q.QueryRow(`SELECT generation, mode, dispatch_mode, refresh_owner, proxy_url
+	err = q.QueryRow(`SELECT generation, mode, dispatch_mode, refresh_owner, proxy_url, label, max_shared
 		FROM accounts WHERE deleted_at=0 AND exclusive_id IS NULL AND id=?`, accountID).
-		Scan(&a.Generation, &a.Mode, &a.DispatchMode, &a.RefreshOwner, &a.ProxyURL)
+		Scan(&a.Generation, &a.Mode, &a.DispatchMode, &a.RefreshOwner, &a.ProxyURL, &a.Label, &a.MaxShared)
 	if errors.Is(err, sql.ErrNoRows) {
 		return deletedOrMissing(q, accountID)
 	}
@@ -51,7 +53,7 @@ func (g LoginGuard) check(q rowQuerier, accountID string, now int64) error {
 		return err
 	}
 	if g != NewLoginGuard(g.session, a) {
-		return fmt.Errorf("%w: 原账号的授权、分发或代理已变更，请刷新后重试", ErrConflict)
+		return fmt.Errorf("%w: 原账号的资料、授权、分发或代理已变更，请刷新后重试", ErrConflict)
 	}
 	return nil
 }

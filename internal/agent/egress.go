@@ -295,10 +295,20 @@ func (r *egressRun) reset() {
 	}
 }
 
-func (r *egressRun) spawn(request func() (apply func())) {
+func (r *egressRun) spawn(request func() (apply func()), onPanic func()) {
 	r.work.Go(func() {
+		done := false
+		defer func() {
+			if !done && onPanic != nil {
+				select {
+				case r.done <- onPanic:
+				case <-r.parent.Done():
+				}
+			}
+		}()
 		defer r.contain()
 		apply := request()
+		done = true
 		select {
 		case r.done <- apply:
 		case <-r.parent.Done():
@@ -311,15 +321,18 @@ func (r *egressRun) spawn(request func() (apply func())) {
 func (r *egressRun) ask() {
 	r.asking = true
 	ctx, epoch, session := r.ctx, r.epoch, r.session
+	finish := func(res egress.SessionResponse, got egressReply) {
+		if epoch == r.epoch {
+			r.asking = false
+			r.answered(res, got)
+		}
+	}
 	r.spawn(func() func() {
 		var res egress.SessionResponse
 		got := r.post(ctx, egress.SessionPath, egress.SessionRequest{Session: session}, &res)
-		return func() {
-			if epoch == r.epoch {
-				r.asking = false
-				r.answered(res, got)
-			}
-		}
+		return func() { finish(res, got) }
+	}, func() {
+		finish(egress.SessionResponse{}, egressReply{err: errors.New("egress ask panic")})
 	})
 }
 
@@ -408,19 +421,26 @@ func (r *egressRun) report(i int) {
 	f.busy, f.refused = true, 0
 	f.total++
 	ctx, epoch, seq := r.ctx, r.epoch, r.seq
+	finish := func(got egressReply) {
+		f.busy = false
+		if epoch == r.epoch {
+			r.reported(i, entry, seq, got)
+		} else if r.seq > 0 {
+			// It kept the first round of the next session waiting.
+			r.report(i)
+		}
+	}
 	r.spawn(func() func() {
 		ctx, cancel := context.WithDeadline(ctx, deadline)
 		defer cancel()
 		got := r.send(ctx, entry, seq)
-		return func() {
-			f.busy = false
-			if epoch == r.epoch {
-				r.reported(i, entry, seq, got)
-			} else if r.seq > 0 {
-				// It kept the first round of the next session waiting.
-				r.report(i)
-			}
-		}
+		return func() { finish(got) }
+	}, func() {
+		f.strikes++
+		// Back off after a panic so a persistent fault does not flood crash
+		// logs every 5 seconds, while still self-healing in the same process.
+		f.pause = time.Now().Add(min(egress.Interval<<min(f.strikes+1, 6), egress.TicketTTL))
+		finish(egressReply{err: errors.New("egress sample panic")})
 	})
 }
 
@@ -593,6 +613,10 @@ func (r *egressRun) send(ctx context.Context, entry egress.Entry, seq int64) egr
 	}
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: r.who.roots, ClientSessionCache: r.resume}
+	if r.who.token == "" && len(r.who.cert.Certificate) > 0 {
+		tlsCfg.Certificates = []tls.Certificate{r.who.cert}
+	}
 	tr := &http.Transport{
 		Proxy: http.ProxyURL(via),
 		DialContext: func(_ context.Context, network, addr string) (conn net.Conn, err error) {
@@ -612,7 +636,7 @@ func (r *egressRun) send(ctx context.Context, entry egress.Entry, seq int64) egr
 			}
 			return conn, err
 		},
-		TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: r.who.roots, ClientSessionCache: r.resume},
+		TLSClientConfig:        tlsCfg,
 		Protocols:              protocols,
 		DisableKeepAlives:      true,
 		DisableCompression:     true,

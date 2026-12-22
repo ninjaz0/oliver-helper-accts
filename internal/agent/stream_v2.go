@@ -16,6 +16,7 @@ import (
 )
 
 var errVerdict = errors.New("无法核准当前授权，已暂停托管")
+var errConfirmExpired = errors.New("确认已超时，已暂停托管")
 var errDeviceRevoked = errors.New("设备授权已撤销，请重新登录")
 
 // errNoGrant ends an interactive start without a chosen account when the
@@ -92,8 +93,12 @@ func (c *Core) deadlineLoop(ctx context.Context) {
 		case <-tick.C:
 		}
 		c.lifeMu.Lock()
-		expired := c.confirm != nil && !c.confirm.valid(c.clock())
+		now := c.clock()
+		expired := c.confirm != nil && !c.confirm.valid(now)
+		escalate := !expired && c.desk.phase == "waiting_cleanup" && c.desk.waitConfirm != nil && c.desk.waitConfirm.ended(now)
 		if expired {
+			prev := c.confirm
+			ended := prev.ended(now)
 			c.freezeUsage()
 			if c.cancelStream != nil {
 				c.cancelStream()
@@ -101,12 +106,23 @@ func (c *Core) deadlineLoop(ctx context.Context) {
 			c.mu.Lock()
 			d := c.daemon
 			c.mu.Unlock()
-			if err := c.cleanup(d, c.confirm.ended(c.clock())); err != nil && !errors.Is(err, context.Canceled) {
+			if err := c.cleanup(d, ended); err != nil && !errors.Is(err, context.Canceled) {
+				c.invalidate()
+			}
+			if !ended && c.desk.phase == "waiting_cleanup" {
+				c.desk.waitConfirm = prev
+			}
+		} else if escalate {
+			c.desk.waitConfirm = nil
+			c.mu.Lock()
+			d := c.daemon
+			c.mu.Unlock()
+			if err := c.cleanup(d, true); err != nil && !errors.Is(err, context.Canceled) {
 				c.invalidate()
 			}
 		}
 		c.lifeMu.Unlock()
-		if expired {
+		if expired || escalate {
 			c.emit("snapshot", c.Snapshot())
 		}
 	}
@@ -159,8 +175,11 @@ func (s *v2Stream) allowed(ctx context.Context) error {
 	c := s.core
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
-	if !s.current(ctx) || c.confirm != nil && !c.confirm.valid(c.clock()) {
+	if !s.current(ctx) {
 		return errVerdict
+	}
+	if c.confirm != nil && !c.confirm.valid(c.clock()) {
+		return errConfirmExpired
 	}
 	return s.checkHomes()
 }
@@ -293,6 +312,28 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			c.lifeMu.Unlock()
 			return err
 		}
+		if errors.Is(err, errConfirmExpired) {
+			prev := c.confirm
+			ended := prev != nil && prev.ended(c.clock())
+			if e := c.cleanup(d, ended); e != nil && !errors.Is(e, context.Canceled) {
+				c.invalidate()
+			}
+			if c.desk.phase == "waiting_cleanup" {
+				if !ended && prev != nil {
+					c.desk.waitConfirm = prev
+				}
+				c.lifeMu.Unlock()
+				return errDesktopBusy
+			}
+			c.lifeMu.Unlock()
+			d.emit(DaemonEvent{Kind: "connection", State: "reconnecting", Detail: UserErrorText(oauth.SanitizeError(err))})
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(backoff):
+			}
+			continue
+		}
 		// A replacement confirmation authorizes only the new grant. A
 		// network failure before delivery cannot extend the displaced login.
 		if !terminal && c.life.ReplacingGrant != "" && c.life.Op == nil {
@@ -325,8 +366,11 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			// The existing revoked notification asserts that local cleanup
 			// finished. A blocked cleanup must keep its own recovery prompt.
 			restored := errors.Is(err, errDeviceRevoked) && c.life.Op == nil && len(c.life.Conflicts) == 0 && !c.invalidLife
+			// If cleanup was refused by the user, let retry/app-exit drive the
+			// return instead of immediately re-prompting via returnRequests.
+			triggerReturn := errors.Is(err, errReturning) && c.life.Op == nil && c.desk.phase != "waiting_cleanup"
 			c.lifeMu.Unlock()
-			if errors.Is(err, errReturning) {
+			if triggerReturn {
 				select {
 				case c.returnRequests <- epoch:
 				default:
@@ -680,10 +724,14 @@ func (s *v2Stream) active(ctx context.Context) error {
 			}
 		case <-beat.C:
 			c.lifeMu.Lock()
-			valid := s.current(ctx) && c.confirm.valid(c.clock())
+			cur := s.current(ctx)
+			valid := cur && c.confirm.valid(c.clock())
 			c.lifeMu.Unlock()
-			if !valid {
+			if !cur {
 				return errVerdict
+			}
+			if !valid {
+				return errConfirmExpired
 			}
 			req = rand.Text()
 			sent = c.clock()
@@ -692,8 +740,8 @@ func (s *v2Stream) active(ctx context.Context) error {
 				return err
 			}
 		case <-d.pullV2:
-			if s.allowed(ctx) != nil {
-				return errVerdict
+			if err := s.allowed(ctx); err != nil {
+				return err
 			}
 			if v.Mode == "share" {
 				if err := send(hub.AgentMessage{Type: "pull_request", GrantID: v.GrantID, AccountID: v.AccountID, Generation: d.CurrentState().Generation}); err != nil {
@@ -708,9 +756,17 @@ func (s *v2Stream) active(ctx context.Context) error {
 				st := d.CurrentState()
 				if !st.OfflineWiped && st.GrantID == v.GrantID {
 					c.lifeMu.Lock()
-					valid := s.current(ctx) && c.confirm.valid(c.clock()) && c.verifyFiles(d) == nil
+					cur := s.current(ctx)
+					valid := cur && c.confirm.valid(c.clock())
+					filesOK := valid && c.verifyFiles(d) == nil
 					c.lifeMu.Unlock()
+					if !cur {
+						return errVerdict
+					}
 					if !valid {
+						return errConfirmExpired
+					}
+					if !filesOK {
 						return errVerdict
 					}
 				}

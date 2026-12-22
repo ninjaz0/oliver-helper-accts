@@ -248,16 +248,21 @@ func (s *Store) expire(ctx context.Context) error {
 // otherwise keep copies of removed rows. Freed content is already overwritten
 // (secure_delete).
 func (s *Store) compact(ctx context.Context) error {
-	for _, q := range []string{"PRAGMA incremental_vacuum(4000)", "PRAGMA wal_checkpoint(TRUNCATE)"} {
-		rows, err := s.db.QueryContext(ctx, q)
-		if err != nil {
-			return fmt.Errorf("%s: %w", q, err)
-		}
-		for rows.Next() {
-		}
-		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-			return fmt.Errorf("%s: %w", q, err)
-		}
+	rows, err := s.db.QueryContext(ctx, "PRAGMA incremental_vacuum(4000)")
+	if err != nil {
+		return fmt.Errorf("PRAGMA incremental_vacuum(4000): %w", err)
+	}
+	for rows.Next() {
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return fmt.Errorf("PRAGMA incremental_vacuum(4000): %w", err)
+	}
+	var busy, logPages, checkpointed int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logPages, &checkpointed); err != nil {
+		return fmt.Errorf("PRAGMA wal_checkpoint(TRUNCATE): %w", err)
+	}
+	if busy != 0 {
+		return fmt.Errorf("PRAGMA wal_checkpoint(TRUNCATE): busy (%d/%d pages checkpointed)", checkpointed, logPages)
 	}
 	return nil
 }

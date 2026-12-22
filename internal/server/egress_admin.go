@@ -200,10 +200,17 @@ func (s *Server) handleEgressCurrent(w http.ResponseWriter, r *http.Request, a a
 	for _, d := range devices {
 		known = append(known, d.ID)
 	}
-	now, err := e.store.Current(ctx, known)
-	if err != nil {
-		egressReadFailed(w, "current", err)
-		return
+	now := make(map[string]egressstore.DeviceNow, len(known))
+	for start := 0; start < len(known); start += egressstore.MaxDevices {
+		end := min(start+egressstore.MaxDevices, len(known))
+		part, err := e.store.Current(ctx, known[start:end])
+		if err != nil {
+			egressReadFailed(w, "current", err)
+			return
+		}
+		for id, st := range part {
+			now[id] = st
+		}
 	}
 	out := egressCurrentView{Enabled: true, ServerTime: egressTime(e.store.Now()), Entries: e.entryViews(), Geo: e.geoView()}
 	for _, d := range devices {

@@ -79,6 +79,7 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 func (s *Server) AgentHandler() http.Handler {
 	mux := http.NewServeMux()
 	s.registerAgentRoutes(mux)
+	s.registerEgressRoutes(mux)
 	return s.trackRequests(mux.ServeHTTP)
 }
 

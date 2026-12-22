@@ -297,6 +297,9 @@ func (c *Coordinator) probeAccount(ctx context.Context, accountID string, deep b
 	}
 	acc, bundle, err = c.store.GetAccountTokens(accountID)
 	if err != nil {
+		if errors.Is(err, store.ErrAccountDeleted) {
+			return ProbeResult{}, err
+		}
 		return res, nil
 	}
 	if cached, ok := c.cachedL3(accountID, acc.Generation); ok {

@@ -73,9 +73,6 @@ func (s *Server) prepareLogin(ctx context.Context, f *loginFlow, pool poolOption
 		if pool.ProxyURL == "" || pool.ProxyURL == oauth.RedactProxyURL(original.ProxyURL) {
 			work.pool.ProxyURL = original.ProxyURL
 		}
-		if pool.Label == "" {
-			work.pool.Label = original.Label
-		}
 	}
 	work.guard = store.NewLoginGuard(f.request.session, original)
 	if err := s.store.CheckLogin(work.guard, work.target.reauthID); err != nil {
@@ -247,10 +244,8 @@ func (s *Server) exchangeLogin(f *loginFlow, work loginWork, code string) *login
 		}
 	}
 	m.mu.Lock()
-	if f.status == "completing" {
-		f.accountID, f.email, f.plan = id, ui.Email, ui.PlanType
-		m.finishLocked(f, "completed", reason, "")
-	}
+	f.accountID, f.email, f.plan = id, ui.Email, ui.PlanType
+	m.finishLocked(f, "completed", reason, "")
 	m.mu.Unlock()
 	if work.target.exclusiveID == "" {
 		s.postReloginCleanup(id, prev, work.pool.ProxyURL, devices)

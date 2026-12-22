@@ -14,16 +14,17 @@ var errDesktopBusy = errors.New("ChatGPT 尚未退出，退出后将自动重试
 // All fields except io and asked are protected by lifeMu. Relaunch requests are deliberately
 // process-local: a new login session must never replay an old request to open an app.
 type desktopTransition struct {
-	firstLease *leaseDelivery
-	asked      atomic.Bool // An operation of the user is running. Set with opMu held.
-	chosen     bool        // The user started the current stream and is waiting for its login.
-	io         sync.Mutex
-	phase      string
-	retry      bool
-	personal   string
-	cloud      string
-	pending    []DesktopApp
-	reopenAt   time.Time
+	firstLease  *leaseDelivery
+	asked       atomic.Bool   // An explicit account/hosting change by the user is running. Set with opMu held.
+	chosen      bool          // The user started the current stream and is waiting for its login.
+	waitConfirm *confirmation // Retains serverEndsAt while waiting_cleanup defers an offline timeout.
+	io          sync.Mutex
+	phase       string
+	retry       bool
+	personal    string
+	cloud       string
+	pending     []DesktopApp
+	reopenAt    time.Time
 }
 
 // A refused first installation can re-request the same undelivered
@@ -201,7 +202,8 @@ func (c *Core) resumeDesktop(ctx context.Context) {
 		c.opMu.Unlock()
 		return
 	}
-	t.asked.Store(t.retry)
+	retry := t.retry
+	t.asked.Store(retry)
 	t.phase, t.personal, t.cloud, t.retry = "", "", "", false
 	epoch := c.life.Epoch
 	pending := c.life.PendingReturn != nil
@@ -222,7 +224,7 @@ func (c *Core) resumeDesktop(ctx context.Context) {
 		c.stopDaemonLocked()
 		c.lifeMu.Lock()
 		if phase == "waiting_cleanup" {
-			err = c.cleanup(c.daemon, false)
+			err = c.cleanup(c.daemon, retry)
 			if t.phase == "waiting_cleanup" {
 				t.personal = slot
 			}
@@ -249,6 +251,76 @@ func (c *Core) resumeDesktop(ctx context.Context) {
 		c.mu.Unlock()
 	}
 	c.emit("snapshot", c.Snapshot())
+}
+
+// escalateWaitingCleanup upgrades an offline-deferred cleanup to an
+// interrupting cleanup once a read-only server check confirms the grant has
+// been revoked, deleted, expired, or placed into returning state.
+func (c *Core) escalateWaitingCleanup(ctx context.Context, refreshErr error) bool {
+	if refreshErr != nil && !errors.Is(refreshErr, errStateUnauthorized) {
+		return false
+	}
+	c.lifeMu.Lock()
+	if c.desk.phase != "waiting_cleanup" || c.life.TargetGrant == nil {
+		c.lifeMu.Unlock()
+		return false
+	}
+	target := *c.life.TargetGrant
+	c.lifeMu.Unlock()
+
+	terminated := errors.Is(refreshErr, errStateUnauthorized)
+	returning := false
+	if !terminated {
+		c.mu.Lock()
+		foundActive := false
+		for _, g := range c.cloudGrants {
+			if g.ID == target.GrantID {
+				switch g.Status {
+				case "active":
+					foundActive = true
+				case "returning":
+					returning = true
+				}
+				break
+			}
+		}
+		c.mu.Unlock()
+		if foundActive {
+			return false
+		}
+		terminated = true
+	}
+	if !terminated {
+		return false
+	}
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	c.lifeMu.Lock()
+	if c.desk.phase != "waiting_cleanup" || c.life.TargetGrant == nil || c.life.TargetGrant.GrantID != target.GrantID {
+		c.lifeMu.Unlock()
+		return false
+	}
+	c.mu.Lock()
+	d := c.daemon
+	c.mu.Unlock()
+	if d == nil {
+		c.lifeMu.Unlock()
+		return false
+	}
+	if returning {
+		c.queueReturn(d.CurrentState(), "user_return")
+	}
+	c.life.TargetGrant = nil
+	c.desk.waitConfirm = nil
+	if err := c.cleanup(d, true); err != nil && !errors.Is(err, context.Canceled) {
+		c.invalidate()
+	}
+	needReturn := returning && c.life.Op == nil && c.desk.phase != "waiting_cleanup" && c.life.PendingReturn != nil
+	c.lifeMu.Unlock()
+	if needReturn && ctx.Err() == nil {
+		_, _ = c.stopHosting(ctx, "", "", true)
+	}
+	return true
 }
 
 func (c *Core) switchPersonal(ctx context.Context, d *Daemon, w *CodexWriter, slot string, paused bool) (PersonalSlotMeta, error) {

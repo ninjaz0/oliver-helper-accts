@@ -390,7 +390,7 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 
 	c.Desktop.CancelPending()
 	c.opMu.Lock()
-	if err := c.prepareShutdownLocked(); err != nil {
+	if err := c.prepareShutdownLocked(false); err != nil {
 		log.Printf("本地收尾未完成: %s", oauth.SanitizeError(err))
 	}
 	c.opMu.Unlock()

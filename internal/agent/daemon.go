@@ -188,6 +188,10 @@ func (d *Daemon) clearOfflinePark() error {
 }
 
 func (d *Daemon) desktopRun(immediate bool, mutate func() error) error {
+	return d.desktopRunWithInterrupt(immediate, true, mutate)
+}
+
+func (d *Daemon) desktopRunWithInterrupt(immediate, interrupt bool, mutate func() error) error {
 	mgr := d.Desktop
 	if mgr == nil {
 		return mutate()
@@ -201,7 +205,7 @@ func (d *Daemon) desktopRun(immediate bool, mutate func() error) error {
 			d.emit(DaemonEvent{Kind: "desktop_restarted", Detail: "已重启 " + names})
 		}
 	})
-	return mgr.Run(immediate, mutate)
+	return mgr.RunWithInterrupt(immediate, interrupt, mutate)
 }
 
 func (d *Daemon) loadLocalState() error {
@@ -529,7 +533,7 @@ func (d *Daemon) performOfflineWipeLocked(reason string, immediateRestart bool) 
 	case store.GrantShare:
 		d.cachedShare = nil
 		var restored bool
-		err := d.desktopRun(immediateRestart, func() error {
+		err := d.desktopRunWithInterrupt(immediateRestart, immediateRestart, func() error {
 			var wErr error
 			restored, wErr = d.Writer.WipeAndRestoreForGrant(st.GrantID)
 			return wErr
@@ -552,7 +556,7 @@ func (d *Daemon) performOfflineWipeLocked(reason string, immediateRestart bool) 
 		// concurrent RT rotation between read and wipe.
 		var park OfflinePark
 		var restored bool
-		err := d.desktopRun(immediateRestart, func() error {
+		err := d.desktopRunWithInterrupt(immediateRestart, immediateRestart, func() error {
 			if d.offlinePark != nil && d.offlinePark.GrantID == st.GrantID && d.offlinePark.AccountID == st.AccountID &&
 				strings.TrimSpace(d.offlinePark.Tokens.RefreshToken) != "" {
 				park = *d.offlinePark

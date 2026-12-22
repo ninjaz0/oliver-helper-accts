@@ -114,3 +114,23 @@ test('desktop refresh waits for a pending notice acknowledgement', async () => {
   await refresh;
   assert.ok(!shown.includes(true));
 });
+
+test('a late desktop state response does not overwrite newer push events', async () => {
+  const { session, reads } = fixture();
+  const refresh = session.refreshDesktop();
+  const pending = reads.shift();
+  // Newer pushes arrive while get_desktop_state is still in flight.
+  events.get('core:push')({ data: { event: 'update_state', data: { state: 'available', version: '0.5.3' } } });
+  events.get('core:push')({ data: { event: 'background_state', data: { enabled: true, status: 'running' } } });
+  events.get('core:push')({ data: { event: 'core_error', data: { message: 'newer error' } } });
+  pending.resolve({
+    egressNotice: false,
+    update: { state: 'idle', version: '0.5.2' },
+    background: { enabled: false, status: 'stopped' },
+    coreError: '',
+  });
+  await refresh;
+  assert.deepEqual(session.update, { state: 'available', version: '0.5.3' });
+  assert.deepEqual(session.desktop.background, { enabled: true, status: 'running' });
+  assert.equal(session.coreError, 'newer error');
+});

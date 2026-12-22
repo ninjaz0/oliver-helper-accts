@@ -882,6 +882,12 @@ func TestEgressContainsPanics(t *testing.T) {
 				if crashes == 0 || crashes > 2 {
 					t.Fatal(crashes, "crash records")
 				}
+				if where == "request" {
+					// Same-process self-healing: clearing the fault must resume sampling after backoff without restarting.
+					if got := s.after(30); len(matching(got, " v4 ")) == 0 || len(matching(got, " v6 ")) == 0 {
+						t.Fatal("collector did not self-heal after request panic", got)
+					}
+				}
 				stop()
 				s.after(1)
 				s.start()
