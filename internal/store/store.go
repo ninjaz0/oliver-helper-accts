@@ -390,6 +390,9 @@ func (s *Store) initialize() error {
 	if s.installationID, err = ensureInstallationID(tx); err != nil {
 		return err
 	}
+	if err := closeInterruptedImports(tx, s.now().Unix()); err != nil {
+		return err
+	}
 	// Legacy accounts carry dispatch_mode='' (or only the column default when
 	// the column was just added). '' used to mean "both A and B", which let one
 	// account appear in both dispatch pools; classify each into exactly one.

@@ -11,6 +11,8 @@ const (
 	ImportReceiptCommitted = "committed"
 	ImportReceiptFailed    = "failed"
 	ImportReceiptUnknown   = "unknown"
+	// The server stopped while this entry may have been in progress.
+	ImportReceiptInterrupted = "interrupted"
 )
 
 // ImportReceiptItem records the sanitized reconciliation outcome for one item
@@ -73,7 +75,7 @@ func (s *Store) MarkImportItem(actorKey, batchID string, index int, status, acco
 	actorKey = strings.TrimSpace(actorKey)
 	batchID = strings.TrimSpace(batchID)
 	switch status {
-	case ImportReceiptPending, ImportReceiptCommitted, ImportReceiptFailed, ImportReceiptUnknown:
+	case ImportReceiptPending, ImportReceiptCommitted, ImportReceiptFailed, ImportReceiptUnknown, ImportReceiptInterrupted:
 	default:
 		return fmt.Errorf("%w: 无效的导入回执状态", ErrInvalid)
 	}
@@ -164,4 +166,18 @@ func loadImportBatchTx(tx *sql.Tx, actorKey, batchID string) ([]ImportReceiptIte
 		out = append(out, it)
 	}
 	return out, rows.Err()
+}
+
+// closeInterruptedImports settles batches left open by a server that stopped.
+// Entries run in order, so only those up to the first one after the last
+// recorded result can have been in progress. Later entries never started.
+func closeInterruptedImports(tx *sql.Tx, now int64) error {
+	_, err := tx.Exec(`WITH done AS (
+		SELECT actor_key a, client_batch_id b, coalesce(max(item_index) FILTER (WHERE status<>'pending'),-1)+1 AS last
+		FROM import_receipts GROUP BY 1,2)
+	UPDATE import_receipts SET updated_at=?,
+		status=CASE WHEN item_index<=last THEN 'interrupted' ELSE 'unknown' END,
+		detail=CASE WHEN item_index<=last THEN '服务中断，请在账号列表核对' ELSE '服务中断，未处理' END
+	FROM done WHERE status='pending' AND actor_key=a AND client_batch_id=b`, now)
+	return err
 }

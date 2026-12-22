@@ -576,9 +576,9 @@ func (s *Server) handleDeviceLoginCancel(w http.ResponseWriter, r *http.Request,
 	flowID := r.PathValue("flowId")
 	s.flows.mu.Lock()
 	f := s.flows.devices[flowID]
-	foreign := f != nil && f.exclusive != nil && f.exclusive.session != s.exclusiveSession(r)
+	missing := f == nil || f.exclusive != nil && f.exclusive.session != s.exclusiveSession(r)
 	s.flows.mu.Unlock()
-	if foreign {
+	if missing {
 		writeErr(w, http.StatusNotFound, "登录流程不存在或已过期")
 		return
 	}
@@ -760,13 +760,18 @@ func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a a
 	imported := make([]map[string]any, 0, len(entries))
 	failed := make([]map[string]any, 0)
 	firstStatus, firstError := 0, ""
+	mark := func(index int, status, accountID, detail string) {
+		if err := s.store.MarkImportItem(a.actor(), batchID, index, status, accountID, detail); err != nil {
+			log.Printf("import receipt for item %d not saved: %s", index+1, oauth.SanitizeError(err))
+		}
+	}
 	fail := func(index, status int, msg string) {
 		if firstStatus == 0 {
 			firstStatus, firstError = status, msg
 		}
 		failed = append(failed, map[string]any{"index": index, "error": msg})
 		if batchID != "" {
-			_ = s.store.MarkImportItem(a.actor(), batchID, index-1, store.ImportReceiptFailed, "", msg)
+			mark(index-1, store.ImportReceiptFailed, "", msg)
 		}
 	}
 	seen := make(map[string]int)
@@ -775,7 +780,7 @@ func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a a
 		if r.Context().Err() != nil {
 			if batchID != "" {
 				for rem := i; rem < len(entries); rem++ {
-					_ = s.store.MarkImportItem(a.actor(), batchID, rem, store.ImportReceiptUnknown, "", "客户端连接中断，结果待核对")
+					mark(rem, store.ImportReceiptUnknown, "", "连接中断，未处理")
 				}
 			}
 			return // An already started rotation has been committed before moving on.
@@ -801,8 +806,9 @@ func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a a
 		if body.ReauthAccountID != "" {
 			acc, err := s.store.GetAccount(body.ReauthAccountID)
 			if err != nil {
-				writeStoreErr(w, err)
-				return
+				status, msg := storeErrorResponse(err)
+				fail(idx, status, msg)
+				continue
 			}
 			if proxy == "" || proxy == oauth.RedactProxyURL(acc.ProxyURL) {
 				proxy = acc.ProxyURL
@@ -838,7 +844,7 @@ func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a a
 			}
 		}
 		if batchID != "" {
-			_ = s.store.MarkImportItem(a.actor(), batchID, i, store.ImportReceiptCommitted, id, "")
+			mark(i, store.ImportReceiptCommitted, id, "")
 		}
 		imported = append(imported, map[string]any{"index": idx, "accountId": id, "email": ui.Email, "planType": ui.PlanType})
 	}

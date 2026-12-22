@@ -343,7 +343,7 @@ CREATE TABLE IF NOT EXISTS import_receipts (
     actor_key TEXT NOT NULL,
     client_batch_id TEXT NOT NULL,
     item_index INTEGER NOT NULL,
-    status TEXT NOT NULL CHECK(status IN ('pending','committed','failed','unknown')),
+    status TEXT NOT NULL CHECK(status IN ('pending','committed','failed','unknown','interrupted')),
     account_id TEXT NOT NULL DEFAULT '',
     detail TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  cancelOutcome, importOutcome, importSummary, keepEntries, newBatchId, pkceFailure, startCountdown,
+  cancelOutcome, importOutcome, isUncertain, importSummary, keepEntries, newBatchId, pkceFailure, startCountdown,
   usageBatchOutcome, validTOTPSeed,
 } from '../admin/flows.js';
 
@@ -25,6 +25,8 @@ test('only a malformed callback may be corrected on the same link', () => {
   }
   assert.equal(pkceFailure({ status: 0, message: 'x' }).uncertain, true);
   assert.equal(pkceFailure({ status: 500, message: 'x' }).uncertain, true);
+  assert.equal(pkceFailure({ status: 200, message: '服务端返回的 JSON 无效' }).uncertain, true);
+  assert.equal(isUncertain({ status: 409 }), false);
   assert.equal(pkceFailure({ status: 409, message: '身份不一致' }).retry, false);
 });
 
@@ -36,15 +38,25 @@ test('partial, rejected and stored batches produce the same numbered result', ()
   assert.deepEqual(stored.items.map(it => [it.index, it.status]), direct.items.map(it => [it.index, it.status]));
   const partial = importOutcome({ items: [{ index: 0, status: 'pending' }, { index: 1, status: 'unknown' }] });
   assert.equal(partial.settled, false);
-  assert.equal(importSummary(partial), '成功 0 条，失败 0 条，处理中 1 条，待核对 1 条');
+  assert.equal(importSummary(partial), '成功 0 条，失败 0 条，处理中 1 条，未处理 1 条');
+  const stopped = importOutcome({ items: [{ index: 0, status: 'interrupted' }, { index: 1, status: 'unknown' }] });
+  assert.ok(stopped.settled);
+  assert.match(importSummary(stopped), /待核对 1 条，未处理 1 条/);
   assert.equal(importOutcome({ error: 'bad request' }), null);
   assert.match(newBatchId(), /^[0-9a-f]{32}$/);
 });
 
 test('a retry keeps only the failed entries and the batch wrapper', () => {
-  assert.deepEqual(JSON.parse(keepEntries('[{"a":1},{"a":2},{"a":3}]', [2])), [{ a: 2 }]);
-  assert.deepEqual(JSON.parse(keepEntries('{"version":1,"accounts":[{"a":1},{"a":2}]}', [1])), { version: 1, accounts: [{ a: 1 }] });
-  assert.equal(keepEntries('{"a":1}', [1]), '{"a":1}');
+  assert.deepEqual(JSON.parse(keepEntries('[{"a":1},{"a":2},{"a":3}]', [2], 3)), [{ a: 2 }]);
+  // The server accepts any letter case, including Unicode case folding.
+  for (const key of ['accounts', 'Accounts', 'account\u017f']) {
+    assert.deepEqual(JSON.parse(keepEntries(JSON.stringify({ version: 1, [key]: [{ a: 1 }, { a: 2 }] }), [2], 2)), { version: 1, [key]: [{ a: 2 }] });
+  }
+  assert.equal(keepEntries('{"a":1}', [1], 1), '{"a":1}');
+  assert.equal(keepEntries('{"a":1,"accounts":null}', [1], 1), '{"a":1,"accounts":null}');
+  for (const [payload, total] of [['{"accounts":[{}],"Accounts":[{},{}]}', 2], ['[{},{}]', 3], ['{"accounts":"x"}', 1]]) {
+    assert.throws(() => keepEntries(payload, [1], total), payload);
+  }
 });
 
 test('a batch check reports its scope and never presents failures as success', () => {

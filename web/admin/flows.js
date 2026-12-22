@@ -35,11 +35,16 @@ export function startCountdown(el, deadline, clock, onExpire) {
   return () => clearTimeout(timer);
 }
 
+// A lost, truncated or failed reply does not say whether the write happened.
+export function isUncertain(err) {
+  return err.status === 0 || err.status === 408 || err.status >= 500 || (err.status >= 200 && err.status < 300);
+}
+
 // Only a malformed callback leaves the link usable. Every later step has
 // already claimed it on the server, so resubmitting can never succeed.
 export function pkceFailure(err) {
   if (err.code === 'pkce_callback_invalid') return { retry: true, message: err.message };
-  if (err.status === 0 || (err.status >= 500 && !err.code)) {
+  if (isUncertain(err) && !err.code) {
     return { retry: false, uncertain: true, message: '提交结果待核对，请先刷新账号列表，确认未接入后再重新生成链接。' };
   }
   const reason = {
@@ -67,27 +72,32 @@ export function importOutcome(source) {
   if (!items.length) return null;
   items.sort((a, b) => a.index - b.index);
   const count = status => items.filter(it => it.status === status).length;
-  const totals = { committed: count('committed'), failed: count('failed'), pending: count('pending') };
-  totals.unknown = items.length - totals.committed - totals.failed - totals.pending;
-  return { items, ...totals, settled: totals.pending === 0 && totals.unknown === 0 };
+  // The server marks entries unknown when the connection ended before their turn.
+  const totals = { committed: count('committed'), failed: count('failed'), skipped: count('unknown'), interrupted: count('interrupted') };
+  totals.pending = items.length - totals.committed - totals.failed - totals.skipped - totals.interrupted;
+  return { items, ...totals, settled: totals.pending === 0 };
 }
 
 export function importSummary(outcome) {
   const parts = [`成功 ${outcome.committed} 条`, `失败 ${outcome.failed} 条`];
   if (outcome.pending) parts.push(`处理中 ${outcome.pending} 条`);
-  if (outcome.unknown) parts.push(`待核对 ${outcome.unknown} 条`);
+  if (outcome.interrupted) parts.push(`待核对 ${outcome.interrupted} 条`);
+  if (outcome.skipped) parts.push(`未处理 ${outcome.skipped} 条`);
   return parts.join('，');
 }
 
 // Drop everything except the given 1-based entries, so that a retry never
-// submits an account that was already imported.
-export function keepEntries(payload, indexes) {
+// submits an account that was already imported. The server matches the key
+// without regard to case. Throw when the entries it saw cannot be identified.
+export function keepEntries(payload, indexes, total) {
   const data = JSON.parse(payload);
-  const keep = new Set(indexes);
-  const pick = list => list.filter((_, i) => keep.has(i + 1));
-  if (Array.isArray(data)) return JSON.stringify(pick(data), null, 2);
-  if (Array.isArray(data.accounts)) return JSON.stringify({ ...data, accounts: pick(data.accounts) }, null, 2);
-  return payload;
+  const keys = Array.isArray(data) ? [] : Object.keys(data).filter(key => /^accounts$/iu.test(key));
+  if (keys.length > 1) throw new Error('ambiguous account list');
+  const list = Array.isArray(data) ? data : data[keys[0]] ?? [data];
+  if (!Array.isArray(list) || list.length !== total) throw new Error('entries do not match the result');
+  const kept = list.filter((_, i) => indexes.includes(i + 1));
+  if (Array.isArray(data)) return JSON.stringify(kept, null, 2);
+  return Array.isArray(data[keys[0]]) ? JSON.stringify({ ...data, [keys[0]]: kept }, null, 2) : payload;
 }
 
 export function usageBatchOutcome(res) {

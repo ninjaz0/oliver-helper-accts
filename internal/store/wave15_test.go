@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -138,5 +139,39 @@ func TestExclusiveConfirmExpiresAtAndConflictCodes(t *testing.T) {
 	}
 	if len(snap.Devices) != 1 || snap.Devices[0].ID != dev.ID || snap.Devices[0].ExclusiveDeliveryState != "selected" {
 		t.Fatalf("expected exclusiveDeliveryState=selected for unconfirmed device, got %+v", snap.Devices)
+	}
+}
+
+func TestImportReceiptsSettleAfterRestart(t *testing.T) {
+	s := newPoolFixture(t).st
+	for _, batch := range []string{"middle", "first"} {
+		if _, _, err := s.ReserveImportBatch("admin", batch, 4); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.MarkImportItem("admin", "middle", 1, ImportReceiptCommitted, "acc", ""); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // a second start changes nothing
+		if err := s.initialize(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for batch, want := range map[string]string{
+		// Item 0 lost its record although item 1 completed after it.
+		"middle": "interrupted committed interrupted unknown",
+		"first":  "interrupted unknown unknown unknown",
+	} {
+		items, err := s.GetImportBatch("admin", batch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, it := range items {
+			got = append(got, it.Status)
+		}
+		if strings.Join(got, " ") != want {
+			t.Fatalf("%s: %v, want %s", batch, got, want)
+		}
 	}
 }

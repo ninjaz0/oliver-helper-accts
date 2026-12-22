@@ -1,7 +1,7 @@
 import { api } from '../api.js';
 import { copyText, esc, fmtDateTime, fmtRemaining, safeOAuthURL, setBusy } from '../format.js';
 import { exclusivePlan, exclusiveQuota, exclusiveDevices } from '../exclusive.js';
-import { cancelOutcome, deviceFlowText, startCountdown, validTOTPSeed } from './flows.js';
+import { cancelOutcome, deviceFlowText, isUncertain, startCountdown, validTOTPSeed } from './flows.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const labels = {
@@ -110,7 +110,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       <div class="field"><label class="field__label" for="exclusive-days">有效天数</label>
         <input type="number" class="input" id="exclusive-days" min="1" step="1" inputmode="numeric" required value="30">
         <div class="field__hint" id="exclusive-estimate"></div></div>
-      <div class="banner banner--info"><div class="banner__body">保存后按每 24 小时一天计时。授权页需要你本人确认，取消授权不会暂停计时。</div></div>
+      <div class="banner banner--info"><div class="banner__body">保存后按每 24 小时一天计时。授权页需要你本人确认，取消授权不会暂停计时。授权完成后，有效天数和账号资料都不能再修改，请先核对。</div></div>
       ${errorBox}</form>`, `${cancel}<button type="submit" form="exclusive-form" class="btn btn--primary" id="exclusive-submit">添加并授权</button>`);
     const form = $('#exclusive-form');
     const fields = $('#exclusive-fields', form);
@@ -214,7 +214,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       } catch (error) {
         popup?.close();
         if (form.isConnected) {
-          const unsure = error.status === 0 || error.status >= 500;
+          const unsure = isUncertain(error);
           showError(err, unsure ? '保存结果待核对。请先在独享列表中查找该邮箱，确认不存在后再重新提交。' : error.message);
           enabled.forEach((el) => { el.disabled = false; });
           $('#exclusive-cancel').disabled = false;
@@ -250,8 +250,9 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       stopCountdown();
       box.textContent = text;
       if (message) showError(err, message);
-      closeBtn.textContent = '返回列表';
       setBusy(closeBtn, false);
+      closeBtn.hidden = false;
+      closeBtn.textContent = '返回列表';
       closeBtn.onclick = closeModal;
     };
     const failed = (message) => ended(`${targetEmail} 的录入记录已保留，本次授权未完成。可从列表重新发起。`, message);
@@ -287,7 +288,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
           }
           progress.textContent = outcome.message;
         } catch (error) {
-          if (box.isConnected) progress.textContent = `未能确认取消：${error.message}`;
+          if (box.isConnected) progress.textContent = `未能确认是否已取消：${error.message}`;
         }
         setBusy(closeBtn, false);
       };
@@ -463,7 +464,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
           owner.focus();
           return;
         }
-        const unsure = !adopted && (error.status === 0 || error.status >= 500);
+        const unsure = !adopted && isUncertain(error);
         requireCheck(unsure ? '分配结果待核对，请重新核验。若账号已有归属，列表会显示最新用户。' : error.message);
       }
     };

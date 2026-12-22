@@ -146,3 +146,37 @@ func TestExclusiveChallengeSeparatesNetworkFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestCancelUnknownDeviceFlowIsNotConfirmed(t *testing.T) {
+	e := newUsageEnv(t, usageEnvOpts{})
+	controlRequest(t, e.gatewayFixture, "admin-session", http.MethodPost, "/api/accounts/login/device/gone/cancel", map[string]any{}, http.StatusNotFound)
+}
+
+// The console sends a batch again after a lost reply. The second request must
+// return the first result instead of importing the entries twice.
+func TestImportRepeatedAfterLostReply(t *testing.T) {
+	e := newUsageEnv(t, usageEnvOpts{})
+	body := map[string]any{"clientBatchId": "lost", "payload": `{"Accounts":[{"access_token":"at-1","refresh_token":"rt-1"},{}]}`}
+	first := controlRequest(t, e.gatewayFixture, "admin-session", http.MethodPost, "/api/accounts/import", body, http.StatusOK)
+	if len(rowsOf(t, first, "imported")) != 1 || len(rowsOf(t, first, "failed")) != 1 {
+		t.Fatal(first)
+	}
+	again := controlRequest(t, e.gatewayFixture, "admin-session", http.MethodPost, "/api/accounts/import", body, http.StatusOK)
+	if again["reconciled"] != true || len(rowsOf(t, again, "items")) != 2 {
+		t.Fatal(again)
+	}
+	var imports int
+	snap, err := e.store.BuildSnapshot("platform", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range snap.Accounts {
+		if a.Generation > 1 {
+			t.Fatal("the repeated request changed the account", a)
+		}
+		imports++
+	}
+	if imports != 1 {
+		t.Fatal("accounts", imports)
+	}
+}

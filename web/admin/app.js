@@ -171,8 +171,9 @@ async function cancelDeviceFlow(flowId) {
     toast(outcome.message, outcome.cancelled ? '' : 'error');
     if (!outcome.cancelled) await refreshState(true);
   } catch (err) {
-    // 404: the flow already ended (expired or server restarted).
-    if (err.status !== 401 && err.status !== 404 && state.snap) toast('未能确认是否已取消授权，请稍后刷新列表核对', 'error');
+    // 404: the server no longer knows this flow, so only the list can tell.
+    if (err.status === 404) await refreshState(true);
+    else if (err.status !== 401 && state.snap) toast('未能确认是否已取消授权，请稍后刷新列表核对', 'error');
   }
 }
 
@@ -238,6 +239,7 @@ const exclusive = createExclusiveAdmin({
     state.tab = 'exclusive';
     state.accountFilter = 'all';
     state.accountSearch = '';
+    if ($('#acc-search')) $('#acc-search').value = '';
     renderAll();
   },
 });
@@ -2184,13 +2186,17 @@ function pollDeviceFlow(flowId, box, showErr, onComplete, onProgress) {
       if (err.status === 404) {
         stopDeviceFlowPoll(false);
         box.replaceChildren();
-        showErr('设备码已失效，请重新获取设备码');
+        showErr('服务端已没有这次授权的记录。请先刷新列表核对，确认账号未接入后再重新获取设备码。');
         return;
       }
       if (++failures >= 3) {
-        stopDeviceFlowPoll();
+        stopDeviceFlowPoll(false);
+        // Ask to cancel, then offer a new code only if this one is over.
+        const outcome = await api.cancelDeviceLogin(flowId).then(cancelOutcome, () => null);
         box.replaceChildren();
-        showErr(`连续 3 次检查设备码失败，请重新获取设备码。${err.message}`);
+        showErr(outcome?.cancelled || outcome?.ended
+          ? '连续 3 次检查授权状态失败，本次授权已取消，请重新获取设备码。'
+          : '无法确认授权结果。账号可能已经接入，请先刷新列表核对，确认没有后再重新获取设备码。');
         return;
       }
     }
@@ -2391,7 +2397,7 @@ function openOnboardingModal(reauthAccount = null) {
         }
         status.textContent = outcome.message;
       } catch (err) {
-        if (box.isConnected) status.textContent = `未能确认取消：${err.message}`;
+        if (box.isConnected) status.textContent = `未能确认是否已取消：${err.message}`;
       }
       setBusy(cancelBtn, false);
     };
@@ -2449,9 +2455,6 @@ function openOnboardingModal(reauthAccount = null) {
     const input = $('#pkce-callback');
     const submit = $('#btn-complete-pkce');
     let submitting = false;
-    stopCountdown = startCountdown($('#ob-deadline'), res.expiresAt, clock, () => {
-      if (!submitting) ended('授权链接已过期，请重新生成。');
-    });
     $('#btn-copy-auth-url').onclick = async () => {
       if (await copyText(url)) toast('已复制', 'success');
       else toast('复制失败，请右键复制“打开授权页”的链接', 'error');
@@ -2490,6 +2493,10 @@ function openOnboardingModal(reauthAccount = null) {
         input.focus();
       }
     };
+    // Last, because a link that has already expired replaces this form.
+    stopCountdown = startCountdown($('#ob-deadline'), res.expiresAt, clock, () => {
+      if (!submitting) ended('授权链接已过期，请重新生成。');
+    });
   }
 
   // --- Import. The draft outlives a switch to another method.
@@ -2544,11 +2551,14 @@ function openOnboardingModal(reauthAccount = null) {
       showErr('请输入有效 JSON');
       return;
     }
-    const clientBatchId = newBatchId();
-    const forced = importDraft.force;
-    const request = { ...commonPayload(), clientBatchId, forceRefresh: forced, payload };
     for (const el of e.currentTarget.elements) el.disabled = true;
     setBusy(btn, true, '导入中…');
+    await sendImport({ ...commonPayload(), clientBatchId: newBatchId(), forceRefresh: importDraft.force, payload });
+  }
+
+  // The server runs each batch ID once and answers a repeat with the stored
+  // result, so the same request can be sent again after a lost reply.
+  async function sendImport(request) {
     lockAll(true);
     let outcome, failure;
     try {
@@ -2566,27 +2576,27 @@ function openOnboardingModal(reauthAccount = null) {
       showErr(failure.message);
       return;
     }
-    if (outcome) await showImport(outcome, clientBatchId, forced);
-    else renderUnknownImport(clientBatchId, forced);
+    if (outcome) await showImport(outcome, request);
+    else renderUnknownImport(request);
   }
 
   // The connection was lost. Entries may already be saved, so the form stays
   // closed until the server's receipt is known.
-  function renderUnknownImport(batchId, forced, message = '') {
+  function renderUnknownImport(request) {
     lockAll(false);
     lockConfig(true);
     $('#ob-locked').hidden = true;
     stage.innerHTML = `<div class="form-stack">
       <div class="banner banner--danger"><div class="banner__body">导入结果待核对。部分凭据可能已经写入，请先查询结果，不要重复导入。</div></div>
-      <div class="field__hint">批次号 <span class="mono">${esc(batchId)}</span></div>
+      <div class="field__hint">批次号 <span class="mono">${esc(request.clientBatchId)}</span></div>
       <div class="toolbar"><button type="button" class="btn btn--primary" id="imp-verify">查询导入结果</button></div>
-      <div class="field__hint" role="status" id="imp-verify-status">${esc(message)}</div></div>`;
+      <div class="field__hint" role="status" id="imp-verify-status"></div></div>`;
     const btn = $('#imp-verify');
     btn.onclick = async () => {
       setBusy(btn, true, '查询中…');
       try {
-        const receipt = importOutcome(await api.getImportReceipt(batchId));
-        if (btn.isConnected) await showImport(receipt, batchId, forced);
+        const receipt = importOutcome(await api.getImportReceipt(request.clientBatchId));
+        if (btn.isConnected) await showImport(receipt, request);
       } catch (err) {
         if (!btn.isConnected) return;
         setBusy(btn, false);
@@ -2594,38 +2604,42 @@ function openOnboardingModal(reauthAccount = null) {
           $('#imp-verify-status').textContent = err.message;
           return;
         }
-        $('#imp-verify-status').textContent = '服务端没有这个批次的记录。请稍等片刻再查一次，仍无记录说明没有写入，可返回重新导入。';
-        if (!$('#imp-back')) {
-          btn.insertAdjacentHTML('afterend', '<button type="button" class="btn" id="imp-back">返回导入</button>');
-          $('#imp-back').onclick = renderStage;
+        $('#imp-verify-status').textContent = '暂未查到这个批次，原请求可能仍在途中。可以稍后再查，或用同一批次号重新提交，服务端不会重复导入。';
+        if (!$('#imp-resend')) {
+          btn.insertAdjacentHTML('afterend', '<button type="button" class="btn" id="imp-resend">重新提交同一批次</button>');
+          $('#imp-resend').onclick = (e) => {
+            btn.disabled = true;
+            setBusy(e.currentTarget, true, '提交中…');
+            sendImport(request);
+          };
         }
       }
     };
     btn.focus();
   }
 
-  async function showImport(outcome, batchId, forced) {
+  async function showImport(outcome, request) {
     await refreshState(true);
     if (!live()) return;
     const accounts = new Map((state.snap?.accounts || []).map(a => [a.id, a]));
-    const labels = { committed: '已导入', failed: '失败', pending: '处理中' };
+    const labels = { committed: '已导入', failed: '失败', unknown: '未处理', interrupted: '待核对' };
     const rows = outcome.items.map((it) => {
       const account = accounts.get(it.accountId);
       const notes = [account ? accountName(account) : it.detail || it.accountId || ''];
       if (it.status === 'committed' && account && !account.hasRefreshToken) {
-        notes.push(forced ? '仅 AT，未执行刷新' : '仅 AT');
+        notes.push(request.forceRefresh ? '仅 AT，未执行刷新' : '仅 AT');
       }
       const tone = { committed: 'success', failed: 'danger' }[it.status] || 'warn';
       return `<tr><td class="num">${it.index}</td>
-        <td><span class="badge badge--${tone}">${labels[it.status] || '待核对'}</span></td>
+        <td><span class="badge badge--${tone}">${labels[it.status] || '处理中'}</span></td>
         <td>${esc(notes.filter(Boolean).join(' · ') || '—')}</td></tr>`;
     });
-    const failed = outcome.items.filter(it => it.status === 'failed').map(it => it.index);
+    const left = outcome.items.filter(it => ['failed', 'unknown'].includes(it.status)).map(it => it.index);
     let retry = '';
-    if (outcome.settled && failed.length) {
-      try { retry = keepEntries(importDraft.payload, failed); } catch { /* the draft is no longer valid JSON */ }
+    if (outcome.settled && left.length) {
+      try { retry = keepEntries(request.payload, left, outcome.items.length); } catch { /* offer no retry unless the remaining entries are certain */ }
     }
-    if (outcome.settled && !failed.length) importDraft.payload = '';
+    if (outcome.committed === outcome.items.length) importDraft.payload = '';
     lockAll(false);
     lockConfig(true);
     $('#ob-locked').hidden = true;
@@ -2636,10 +2650,10 @@ function openOnboardingModal(reauthAccount = null) {
         <tbody>${rows.join('')}</tbody></table></div>
       <div class="toolbar">
         ${outcome.settled ? '' : '<button type="button" class="btn btn--primary" id="imp-refresh">刷新结果</button>'}
-        ${retry ? '<button type="button" class="btn" id="imp-retry">仅保留失败项并返回</button>' : ''}
+        ${retry ? '<button type="button" class="btn" id="imp-retry">仅保留未导入项并返回</button>' : ''}
       </div></div>`;
     if ($('#imp-refresh')) $('#imp-refresh').onclick = () => {
-      renderUnknownImport(batchId, forced);
+      renderUnknownImport(request);
       $('#imp-verify').click();
     };
     if ($('#imp-retry')) $('#imp-retry').onclick = () => {
@@ -3316,7 +3330,8 @@ function openGrantModal() {
 
 function accountName(a, id) {
   if (!a) return id;
-  return a.label && a.email && a.label !== a.email ? `${a.label}（${a.email}）` : a.email || a.label || id;
+  if (!a.email) return [a.label, shortID(a.id, 10)].filter(Boolean).join(' · ');
+  return a.label && a.label !== a.email ? `${a.label}（${a.email}）` : a.email;
 }
 
 function accountSummary(a) {
