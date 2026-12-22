@@ -95,6 +95,18 @@ export function browser(agent = '') {
 
 const eventNames = { web: '网页登录', desktop: '客户端登录', register: '注册' };
 
+/** Every order in one state. An old order may be the one that ends first. */
+export async function ordersWith(status, opts) {
+  const all = [];
+  let before;
+  do {
+    const list = await api.orders({ status, limit: 100, before }, opts);
+    all.push(...list.orders);
+    before = list.next;
+  } while (before);
+  return all;
+}
+
 /**
  * root holds the five views. open(modal arguments) is the page's own dialog,
  * modal its controller. refresh reloads the account snapshot.
@@ -121,8 +133,8 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     <div><span class="cell-sub">充值余额</span><span class="num">${yuan(w.cash)}</span></div><div><span class="cell-sub">返利余额</span><span class="num">${yuan(w.bonus)}</span></div></div>`;
 
   const views = {
-    shop: () => load('shop', task => Promise.all([api.shop(task), api.orders({ status: 'active', limit: 100 }, task)]), ([data, list]) => {
-      shop = data; orders = list.orders;
+    shop: () => load('shop', task => Promise.all([api.shop(task), ordersWith('active', task)]), ([data, list]) => {
+      shop = data; orders = list;
       root.innerHTML = (shop.paused ? '<div class="banner banner--info" role="status"><div class="banner__body">商店维护中，暂时不能下单和充值，已有服务不受影响。</div></div>' : '') +
         panel('商店', shop.products.length ? `<div class="shop-grid">${shop.products.map(p => productCard(p, shop, orders)).join('')}</div>`
           : '<div class="empty"><div class="empty__title">暂无上架商品</div></div>',
@@ -275,7 +287,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
   function requestHelp(o) {
     open('申请售后', `<form class="form-stack" id="help-form" novalidate><p class="cell-sub">${esc(o.name)} · ${esc(o.cardEmail || o.id)}</p>
       <div class="field"><label class="field__label" for="help-text">遇到的问题</label><textarea class="textarea" id="help-text" maxlength="200" placeholder="例如无法登录、提示的错误和出现时间"></textarea>
-      <span class="field__hint">管理员会判断重新授权、补发或退款。处理期间服务照常计时，请勿填写密码。</span></div><div class="form-error" role="alert" id="help-error" hidden></div></form>`,
+      <span class="field__hint">管理员会判断重新授权、补发或退款。${o.status === 'aftersale' ? '账号恢复前不计时' : '处理期间服务照常计时'}，请勿填写密码。</span></div><div class="form-error" role="alert" id="help-error" hidden></div></form>`,
     '<button type="button" class="btn" data-modal-cancel>取消</button><button type="submit" form="help-form" class="btn btn--primary">提交</button>');
     const form = document.querySelector('#help-form');
     if (form) form.onsubmit = async (event) => {
@@ -285,8 +297,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       error.hidden = !!text;
       if (!text) return;
       const result = await modal.runPending(() => api.requestHelp(o.id, text), { verify: async () => {
-        const list = await api.orders({ status: o.status, limit: 100 });
-        const latest = list.orders.find(x => x.id === o.id);
+        const latest = (await ordersWith(o.status)).find(x => x.id === o.id);
         return { adopted: !!latest, committed: !!latest?.help };
       } });
       if (result?.ok) toast('已提交，请等待管理员处理', 'success');
@@ -425,7 +436,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     hide() { view = ''; clearTimeout(timer); watching = null; requests.abort(); root.replaceChildren(); },
     reset() { this.hide(); shop = undefined; orders = []; wanted = null; },
     async reminders() {
-      try { return endingSoon((await api.orders({ status: 'active', limit: 100 })).orders, now()); } catch { return []; }
+      try { return endingSoon(await ordersWith('active'), now()); } catch { return []; }
     },
   };
 }

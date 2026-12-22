@@ -291,7 +291,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     for (const btn of document.querySelectorAll('[data-order-action]')) btn.onclick = () => {
       const act = btn.dataset.orderAction, [name, done, text] = actionText[act];
       edit(name + ' · ' + o.tenantName, `<p>${esc(text)}${act === 'refund' && detail.refund ? ` 预计退回 ${yuan(detail.refund.cash + detail.refund.bonus)}。` : ''}</p>${field('o-note', act === 'answer' ? '回复内容' : '处理说明', input('o-note', '', 'maxlength="200"'), act === 'answer' ? '用户会看到' : '记录在订单里')}`, {
-        confirm: name, danger: act === 'refund' || act === 'cancel', message: done, build: form => ({ note: value(form, 'o-note').trim() }),
+        confirm: name, danger: act === 'refund' || act === 'cancel', message: done, build: form => ({ note: value(form, 'o-note').trim(), ...(act === 'answer' && { helpNo: o.helpNo }) }),
         send: body => api.shopChange('POST', `/orders/${encodeURIComponent(o.id)}/${act}`, body),
       });
     };

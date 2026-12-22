@@ -839,19 +839,24 @@ func TestShopHelpRequest(t *testing.T) {
 	if v, err := f.st.ShopOverview(0); err != nil || v.Help != 1 {
 		t.Fatal(v.Help, err)
 	}
-	exclusiveOK(t, f.st.AnswerHelp(o.ID, "请重启客户端", "admin:a"))
-	wantCode(t, f.st.AnswerHelp(o.ID, "", "admin:a"), "help_closed")
+	exclusiveOK(t, f.st.AnswerHelp(o.ID, 1, "请重启客户端", "admin:a"))
+	wantCode(t, f.st.AnswerHelp(o.ID, 1, "", "admin:a"), "help_closed")
 	if got := f.order(o.ID); got.Help != "" || got.HelpReply != "请重启客户端" {
 		t.Fatal(got)
 	}
 	// The end of the term does not hide who still waits for an answer.
 	exclusiveOK(t, f.st.RequestHelp(o.ID, u, "快到期了"))
+	// Another administrator still has the first request open.
+	wantCode(t, f.st.AnswerHelp(o.ID, 1, "迟到的回复", "admin:b"), "help_closed")
+	if got := f.order(o.ID); got.Help != "快到期了" || got.HelpNo != 2 || got.HelpReply != "" {
+		t.Fatal(got)
+	}
 	_, err := f.st.db.Exec(`UPDATE shop_orders SET status='ended' WHERE id=?`, o.ID)
 	exclusiveOK(t, err)
 	if v, err := f.st.ShopOverview(0); err != nil || v.Help != 1 {
 		t.Fatal(v.Help, err)
 	}
-	exclusiveOK(t, f.st.AnswerHelp(o.ID, "", "admin:a"))
+	exclusiveOK(t, f.st.AnswerHelp(o.ID, 2, "", "admin:a"))
 	_, err = f.st.db.Exec(`UPDATE shop_orders SET status='active' WHERE id=?`, o.ID)
 	exclusiveOK(t, err)
 	// A replacement settles the request by itself.

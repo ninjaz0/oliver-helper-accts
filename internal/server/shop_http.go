@@ -505,7 +505,8 @@ func (s *Server) handleAdminOrder(w http.ResponseWriter, r *http.Request, _ auth
 
 func (s *Server) handleOrderAction(w http.ResponseWriter, r *http.Request, a authCtx) {
 	var in struct {
-		Note string `json:"note"`
+		Note   string `json:"note"`
+		HelpNo int64  `json:"helpNo"` // answer only
 	}
 	if !decodeStrictJSON(w, r, &in, "请检查处理说明") {
 		return
@@ -519,7 +520,7 @@ func (s *Server) handleOrderAction(w http.ResponseWriter, r *http.Request, a aut
 	var err error
 	switch pathTail(r.URL.Path) {
 	case "answer":
-		err = s.store.AnswerHelp(id, in.Note, actor)
+		err = s.store.AnswerHelp(id, in.HelpNo, in.Note, actor)
 	case "complete":
 		err = s.store.CompleteOrder(id, in.Note, actor)
 	case "reissue":

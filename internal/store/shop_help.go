@@ -32,7 +32,7 @@ func (s *Store) RequestHelp(id, tenant, text string) error {
 		if o.Help != "" {
 			return conflict("help_open", "售后申请已提交，请等待管理员处理")
 		}
-		if _, err := tx.Exec(`UPDATE shop_orders SET help=?,help_reply='' WHERE id=?`, text, id); err != nil {
+		if _, err := tx.Exec(`UPDATE shop_orders SET help=?,help_no=help_no+1,help_reply='' WHERE id=?`, text, id); err != nil {
 			return err
 		}
 		if err := orderEventTx(tx, id, o.Status, "tenant:"+tenant, "申请售后："+text, now); err != nil {
@@ -43,15 +43,15 @@ func (s *Store) RequestHelp(id, tenant, text string) error {
 }
 
 // AnswerHelp settles a request without a replacement or a refund. Those two
-// settle it by themselves.
-func (s *Store) AnswerHelp(id, text, actor string) error {
+// settle it by themselves. no is the request the administrator saw.
+func (s *Store) AnswerHelp(id string, no int64, text, actor string) error {
 	text, err := helpText(cmp.Or(strings.TrimSpace(text), "已处理"))
 	if err != nil {
 		return err
 	}
 	return s.withOrder(id, func(tx *sql.Tx, o Order, now int64) error {
-		if o.Help == "" {
-			return conflict("help_closed", "这个售后申请已经处理")
+		if o.Help == "" || o.HelpNo != no {
+			return conflict("help_closed", "这个售后申请已经处理，请刷新后重试")
 		}
 		if _, err := tx.Exec(`UPDATE shop_orders SET help='',help_reply=? WHERE id=?`, text, id); err != nil {
 			return err

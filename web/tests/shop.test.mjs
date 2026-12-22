@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { availability, browser, endingSoon, entriesTable, orderCard, orderStatus, parseYuan, productCard, renewable, yuan } from '../shop.js';
+import { availability, browser, endingSoon, entriesTable, orderCard, orderStatus, ordersWith, parseYuan, productCard, renewable, yuan } from '../shop.js';
 import { orderActions, parseSigned, productPayload } from '../admin/shop.js';
 
 const now = Date.parse('2026-12-22T00:00:00Z');
@@ -87,4 +87,17 @@ test('only actions that fit the state of an order are offered', () => {
   assert.deepEqual(orderActions({ ...order, status: 'aftersale', reissue: true }), ['refund']);
   assert.deepEqual(orderActions({ ...order, effect: 'exclusive_renew' }), []);
   for (const status of ['ended', 'cancelled', 'refunded']) assert.deepEqual(orderActions({ ...order, status }), []);
+});
+
+test('orders in one state are read to the last page', async (t) => {
+  const paths = [];
+  t.mock.method(globalThis, 'fetch', async (path) => {
+    paths.push(String(path));
+    return Response.json(paths.length === 1 ? { orders: Array.from({ length: 100 }, (_, i) => ({ ...order, id: 'n' + i, endsAt: at(20) })), next: 7 }
+      : { orders: [{ ...order, id: 'old', plan: 'pro' }], next: 0 });
+  });
+  const all = await ordersWith('active');
+  assert.deepEqual(paths, ['/api/shop/orders?status=active&limit=100', '/api/shop/orders?status=active&limit=100&before=7']);
+  assert.deepEqual(renewable(all, 'pro').map(o => o.id), ['old']);
+  assert.deepEqual(endingSoon(all, now).map(o => o.id), ['old']);
 });

@@ -70,6 +70,8 @@ CREATE TABLE IF NOT EXISTS shop_orders (
     closed_at INTEGER NOT NULL DEFAULT 0,
     -- An open request of the user, then the answer to the last one.
     help TEXT NOT NULL DEFAULT '',
+    -- Counts the requests, so a late answer cannot settle a newer one.
+    help_no INTEGER NOT NULL DEFAULT 0,
     help_reply TEXT NOT NULL DEFAULT '',
     idem TEXT NOT NULL,
     UNIQUE(tenant_id, idem)
