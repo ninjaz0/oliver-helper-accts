@@ -43,7 +43,7 @@ func runDesktopFixture(mode string) {
 			time.Sleep(300 * time.Millisecond)
 		case "very-slow-child":
 			_, _ = io.Copy(io.Discard, os.Stdin)
-			time.Sleep(2500 * time.Millisecond)
+			time.Sleep(8 * time.Second) // Outlasts the main process even on a busy machine.
 		default:
 			time.Sleep(time.Minute)
 		}
@@ -173,7 +173,9 @@ func (f desktopFixture) stopFixture(t *testing.T, remaining int) {
 	if err := os.WriteFile(stop, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	for end := time.Now().Add(10 * time.Second); f.count(t) > remaining; time.Sleep(20 * time.Millisecond) {
+	// A process has an exit code slightly before its handle is signalled, which
+	// is what the controller goes by.
+	for end := time.Now().Add(30 * time.Second); f.count(t) > remaining || hasPendingWindowsBackends(); time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(end) {
 			t.Fatal("fixture did not exit")
 		}
@@ -450,13 +452,13 @@ func TestWindowsManualQuitWaitsForSlowBackend(t *testing.T) {
 	if apps, err := f.StopRunning(false); len(apps) != 0 || !errors.Is(err, errDesktopBusy) {
 		t.Fatalf("StopRunning(false) = (%v, %v), want (nil, errDesktopBusy)", apps, err)
 	}
-	// Simulate manual Ctrl+Q: main process exits immediately while very-slow-child sleeps 2.5s.
+	// Simulate manual Ctrl+Q: main process exits immediately while very-slow-child goes on.
 	stopPath := filepath.Join(f.dir, "stop")
 	if err := os.WriteFile(stopPath, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
 	// Wait until main has exited (process count drops below 3) while slow backend is still running.
-	for end := time.Now().Add(3 * time.Second); f.count(t) >= 3; time.Sleep(15 * time.Millisecond) {
+	for end := time.Now().Add(6 * time.Second); f.count(t) >= 3; time.Sleep(15 * time.Millisecond) {
 		if time.Now().After(end) {
 			t.Fatal("main fixture did not exit on stop signal")
 		}
@@ -473,7 +475,7 @@ func TestWindowsManualQuitWaitsForSlowBackend(t *testing.T) {
 		t.Fatalf("Relaunch while slow backend flushing = %v, want errDesktopBusy", err)
 	}
 	// Wait for the slow backend to finish flushing and exit cleanly.
-	for end := time.Now().Add(6 * time.Second); hasPendingWindowsBackends(); time.Sleep(25 * time.Millisecond) {
+	for end := time.Now().Add(30 * time.Second); hasPendingWindowsBackends(); time.Sleep(25 * time.Millisecond) {
 		if time.Now().After(end) {
 			t.Fatal("pending backend handle never cleared after exit")
 		}
@@ -489,7 +491,7 @@ func TestWindowsManualQuitWaitsForSlowBackend(t *testing.T) {
 func TestWindowsBackendTimeoutBlocksRelaunch(t *testing.T) {
 	f := newDesktopFixture(t)
 	f.start(t, "very-slow-backend")
-	f.exit = 600 * time.Millisecond
+	f.exit = 4 * time.Second // Enough for the main process, not for its backend.
 	apps, err := f.StopRunning(true)
 	if len(apps) != 1 || !errors.Is(err, errDesktopBusy) {
 		t.Fatalf("StopRunning(true) with backend timeout = (%v, %v), want (1 app, errDesktopBusy)", apps, err)
@@ -500,7 +502,7 @@ func TestWindowsBackendTimeoutBlocksRelaunch(t *testing.T) {
 	if err := f.Relaunch(apps); !errors.Is(err, errDesktopBusy) {
 		t.Fatalf("Relaunch succeeded while timed-out backend was alive: %v", err)
 	}
-	for end := time.Now().Add(6 * time.Second); hasPendingWindowsBackends(); time.Sleep(25 * time.Millisecond) {
+	for end := time.Now().Add(30 * time.Second); hasPendingWindowsBackends(); time.Sleep(25 * time.Millisecond) {
 		if time.Now().After(end) {
 			t.Fatal("timed-out backend never exited")
 		}
