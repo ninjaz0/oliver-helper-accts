@@ -692,6 +692,59 @@ func TestClockCorrectionKeepsRecordsInOrder(t *testing.T) {
 	r.timeline("a1", 4, "first A 100-100, change B 100.001-100.001..")
 }
 
+// Acceptance 23: a sample that does not fit on the disk is not confirmed, and
+// leaves neither half a record nor a wrong state behind.
+func TestFullDiskIsNotConfirmed(t *testing.T) {
+	r := newRig(t, Config{})
+	r.begin("a1")
+	r.want(r.send("a1", 1, a4), Recorded)
+	pages := func(sql string) {
+		t.Helper()
+		if _, err := r.s.db.Exec(sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var used int
+	if err := r.s.db.QueryRow("PRAGMA page_count").Scan(&used); err != nil {
+		t.Fatal(err)
+	}
+	pages(fmt.Sprintf("PRAGMA max_page_count = %d", used))
+	confirmed := 1
+	round := int64(2)
+	for ; round < 400; round++ {
+		r.at(float64(5 * (round - 1)))
+		in := Sample{DeviceID: "a1", SessionID: r.sess["a1"], Round: round, Family: 4, Addr: netip.AddrFrom4([4]byte{8, 8, byte(round / 250), byte(1 + round%250)}), At: r.now}
+		v, err := r.s.Observe(t.Context(), in)
+		if err != nil {
+			if v != Gone {
+				t.Fatalf("round %d: %v with %v", round, v, err)
+			}
+			break
+		}
+		confirmed++
+	}
+	if round == 400 {
+		t.Fatal("the disk never filled up")
+	}
+	count := func(where string) (n int) {
+		t.Helper()
+		if err := r.s.db.QueryRow("SELECT count(*) FROM span WHERE " + where).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n, open := count("kind = 'address'"), count("open = 1 AND family = 4"); n != confirmed || open != 1 {
+		t.Fatalf("%d records for %d confirmed samples, %d open", n, confirmed, open)
+	}
+	// With space again it goes on, and the missing round is not covered up.
+	pages("PRAGMA max_page_count = 1000000")
+	r.at(float64(5 * round)).sweep()
+	r.want(r.send("a1", round+1, b4), Recorded)
+	if count("kind = 'gap' AND family = 4") != 1 || count("open = 1 AND family = 4") != 1 {
+		t.Fatal(r.spans("a1", 4))
+	}
+}
+
 func TestOverloadIsRefusedInsteadOfQueued(t *testing.T) {
 	r := newRig(t, Config{})
 	r.begin("a1")
