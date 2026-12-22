@@ -43,7 +43,7 @@ func runDesktopFixture(mode string) {
 			time.Sleep(300 * time.Millisecond)
 		case "very-slow-child":
 			_, _ = io.Copy(io.Discard, os.Stdin)
-			time.Sleep(8 * time.Second) // Outlasts the main process even on a busy machine.
+			time.Sleep(25 * time.Second) // Outlasts the main process even on a busy machine.
 		default:
 			time.Sleep(time.Minute)
 		}
@@ -149,7 +149,9 @@ func newDesktopFixture(t *testing.T) desktopFixture {
 	}
 	f := desktopFixture{dir: dir, exe: filepath.Join(dir, "ChatGPT.exe")}
 	f.windowsDesktopController = &windowsDesktopController{
-		answer: 2 * time.Second, exit: 2 * time.Second, open: 20 * time.Second,
+		// Processes built with the race detector take seconds to go away on a
+		// busy CI machine. The app itself gets 15 seconds, see TestWindowsDesktopIdentity.
+		answer: 5 * time.Second, exit: 15 * time.Second, open: 30 * time.Second,
 		app: func(h windows.Handle) (string, error) {
 			app, err := desktopApp(h)
 			if !strings.EqualFold(app, f.exe) {
@@ -175,7 +177,7 @@ func (f desktopFixture) stopFixture(t *testing.T, remaining int) {
 	}
 	// A process has an exit code slightly before its handle is signalled, which
 	// is what the controller goes by.
-	for end := time.Now().Add(30 * time.Second); f.count(t) > remaining || hasPendingWindowsBackends(); time.Sleep(20 * time.Millisecond) {
+	for end := time.Now().Add(60 * time.Second); f.count(t) > remaining || hasPendingWindowsBackends(); time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(end) {
 			t.Fatal("fixture did not exit")
 		}
@@ -279,6 +281,8 @@ func TestWindowsDesktopRestart(t *testing.T) {
 		{"frozen", "ready", true, false},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
+			// One failure must not leave its processes to the next case.
+			t.Cleanup(func() { f.stopFixture(t, 1) })
 			f.start(t, tc.mode)
 			if n := f.count(t); n != 4 {
 				t.Fatalf("%d processes, want the app, its renderer, its backend and the CLI", n)
@@ -458,7 +462,7 @@ func TestWindowsManualQuitWaitsForSlowBackend(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Wait until main has exited (process count drops below 3) while slow backend is still running.
-	for end := time.Now().Add(6 * time.Second); f.count(t) >= 3; time.Sleep(15 * time.Millisecond) {
+	for end := time.Now().Add(15 * time.Second); f.count(t) >= 3; time.Sleep(15 * time.Millisecond) {
 		if time.Now().After(end) {
 			t.Fatal("main fixture did not exit on stop signal")
 		}
@@ -475,7 +479,7 @@ func TestWindowsManualQuitWaitsForSlowBackend(t *testing.T) {
 		t.Fatalf("Relaunch while slow backend flushing = %v, want errDesktopBusy", err)
 	}
 	// Wait for the slow backend to finish flushing and exit cleanly.
-	for end := time.Now().Add(30 * time.Second); hasPendingWindowsBackends(); time.Sleep(25 * time.Millisecond) {
+	for end := time.Now().Add(60 * time.Second); hasPendingWindowsBackends(); time.Sleep(25 * time.Millisecond) {
 		if time.Now().After(end) {
 			t.Fatal("pending backend handle never cleared after exit")
 		}
@@ -491,7 +495,7 @@ func TestWindowsManualQuitWaitsForSlowBackend(t *testing.T) {
 func TestWindowsBackendTimeoutBlocksRelaunch(t *testing.T) {
 	f := newDesktopFixture(t)
 	f.start(t, "very-slow-backend")
-	f.exit = 4 * time.Second // Enough for the main process, not for its backend.
+	f.exit = 12 * time.Second // Enough for the main process, not for its backend.
 	apps, err := f.StopRunning(true)
 	if len(apps) != 1 || !errors.Is(err, errDesktopBusy) {
 		t.Fatalf("StopRunning(true) with backend timeout = (%v, %v), want (1 app, errDesktopBusy)", apps, err)
@@ -502,7 +506,7 @@ func TestWindowsBackendTimeoutBlocksRelaunch(t *testing.T) {
 	if err := f.Relaunch(apps); !errors.Is(err, errDesktopBusy) {
 		t.Fatalf("Relaunch succeeded while timed-out backend was alive: %v", err)
 	}
-	for end := time.Now().Add(30 * time.Second); hasPendingWindowsBackends(); time.Sleep(25 * time.Millisecond) {
+	for end := time.Now().Add(60 * time.Second); hasPendingWindowsBackends(); time.Sleep(25 * time.Millisecond) {
 		if time.Now().After(end) {
 			t.Fatal("timed-out backend never exited")
 		}
