@@ -17,7 +17,9 @@ var replaceFileW = windows.NewLazySystemDLL("kernel32.dll").NewProc("ReplaceFile
 
 const replaceFileIgnoreMergeErrors = 0x2
 
-func replaceFile(src, dst string) error {
+// replaceFile publishes src as dst. Another program can keep dst open and write
+// to it before the next attempt, so check, if any, runs right before each one.
+func replaceFile(src, dst string, check func() error) error {
 	info, err := os.Lstat(dst)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -51,8 +53,15 @@ func replaceFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	for delay := 10 * time.Millisecond; ; delay *= 2 {
-		if !move {
+	for delay := 10 * time.Millisecond; ; {
+		err = nil
+		if check != nil {
+			var locked *os.PathError
+			if err = check(); err != nil && !errors.As(err, &locked) {
+				return err
+			}
+		}
+		if err == nil && !move {
 			ok, _, callErr := replaceFileW.Call(uintptr(unsafe.Pointer(to)), uintptr(unsafe.Pointer(from)), 0, replaceFileIgnoreMergeErrors, 0, 0)
 			if ok != 0 {
 				return nil
@@ -60,11 +69,12 @@ func replaceFile(src, dst string) error {
 			switch callErr {
 			case windows.ERROR_NOT_SUPPORTED, windows.ERROR_INVALID_FUNCTION, windows.ERROR_UNABLE_TO_MOVE_REPLACEMENT, windows.ERROR_FILE_NOT_FOUND:
 				move = true
+				continue // check again first
 			default:
 				err = callErr
 			}
 		}
-		if move {
+		if err == nil && move {
 			err = windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
 			if err == nil {
 				return nil
@@ -74,5 +84,6 @@ func replaceFile(src, dst string) error {
 			return &os.LinkError{Op: "replace", Old: src, New: dst, Err: err}
 		}
 		time.Sleep(delay)
+		delay *= 2
 	}
 }

@@ -88,10 +88,7 @@ func (w *CodexWriter) replaceUnchanged(path string, before, data []byte) error {
 		if w.beforeReplace != nil {
 			w.beforeReplace(dst)
 		}
-		if err := checkUnchanged(dst, before); err != nil {
-			return err
-		}
-		return replaceFile(src, dst)
+		return replaceFile(src, dst, func() error { return checkUnchanged(dst, before) })
 	})
 }
 

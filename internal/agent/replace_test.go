@@ -48,7 +48,7 @@ func TestReplaceFile(t *testing.T) {
 				time.AfterFunc(35*time.Millisecond, func() { _ = f.Close(); close(done) })
 				defer func() { <-done }()
 			}
-			if err := replaceFile(src, dst); err != nil {
+			if err := replaceFile(src, dst, nil); err != nil {
 				t.Fatal(err)
 			}
 			wantFile(t, dst, "new")

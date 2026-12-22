@@ -581,7 +581,7 @@ func archiveStash(stash string) error {
 	if err != nil {
 		return err
 	}
-	if err := replaceFile(stash, filepath.Join(dir, "originals")); err != nil {
+	if err := replaceFile(stash, filepath.Join(dir, "originals"), nil); err != nil {
 		return err
 	}
 	return errors.Join(syncDir(dir), syncDir(parent))
@@ -737,7 +737,7 @@ func syncDir(dir string) error {
 }
 
 func atomicWriteFile(dst string, data []byte, perm os.FileMode) error {
-	return publishFile(dst, data, perm, replaceFile)
+	return publishFile(dst, data, perm, func(src, dst string) error { return replaceFile(src, dst, nil) })
 }
 
 // Link only a completed, synced file. O_EXCL followed by Write can leave a

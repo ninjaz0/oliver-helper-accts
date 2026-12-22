@@ -60,7 +60,7 @@ func TestPrivatePublish(t *testing.T) {
 			if err != nil || !PrivateFileForTest(src, info) {
 				t.Fatalf("staged file not private: %v", err)
 			}
-			return replaceFile(src, target)
+			return replaceFile(src, target, nil)
 		}); err != nil {
 			t.Fatal(err)
 		}
