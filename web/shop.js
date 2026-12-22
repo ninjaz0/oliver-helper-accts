@@ -391,12 +391,12 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       try {
         if ('moreOrders' in d) {
           const page = await api.orders({ before: orderNext });
-          if (view !== at) return;
+          if (!btn.isConnected) return; // the list was loaded again meanwhile
           orders = orders.concat(page.orders); orderNext = page.next;
           drawOrders();
         } else if (d.moreEntries) {
           const page = await api.wallet({ before: d.moreEntries });
-          if (view !== at) return;
+          if (!btn.isConnected) return;
           $('#wallet-entries').insertAdjacentHTML('beforeend', entriesTable(page.entries));
           if (page.entries.length === 50) d.moreEntries = page.entries.at(-1).id;
           else btn.remove();

@@ -33,10 +33,11 @@ export function productPayload(v, current) {
 
 /** What an administrator can do with an order now. */
 export function orderActions(o) {
+  // A request stays open when the order ends, somebody still waits for it.
   const answer = o.help ? ['answer'] : [];
   if (o.status === 'queued') return o.effect === 'manual' ? ['complete', 'cancel'] : ['cancel'];
   if (o.effect === 'exclusive' && (o.status === 'active' || o.status === 'aftersale')) return [...answer, ...(o.reissue ? [] : ['reissue']), 'refund'];
-  return [];
+  return answer;
 }
 
 const actionText = {

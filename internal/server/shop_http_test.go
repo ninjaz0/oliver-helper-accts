@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -321,4 +322,79 @@ func TestShopOverHTTP(t *testing.T) {
 	if v := f.user.do("GET", "/api/invite", nil, 200); len(v["code"].(string)) != 10 {
 		t.Fatal(v)
 	}
+}
+
+// Everything a user can name belongs to that user, whatever they try.
+func TestShopKeepsUsersApart(t *testing.T) {
+	f := newShopServer(t)
+	f.authFixture.user(t, "bob", false)
+	bob := f.at(t, "198.51.100.8")
+	bob.login("bob", "right-password", 200)
+	manual := f.boss.do("POST", "/api/admin/shop/products", map[string]any{"name": "协助", "price": 100, "effect": "manual", "listed": true, "rebateBp": -1}, 200)["id"].(string)
+	renew := f.boss.do("POST", "/api/admin/shop/products", map[string]any{"name": "续期", "price": 100, "effect": "exclusive_renew", "plan": "plus", "days": 28, "listed": true, "rebateBp": -1}, 200)["id"].(string)
+	for i, id := range []string{f.id, bobID(t, f)} {
+		f.boss.do("POST", "/api/admin/shop/wallets/"+id+"/adjust", map[string]any{"cash": 1000, "reason": "内部原因 alice", "idem": fmt.Sprint(i)}, 200)
+	}
+	order := f.user.do("POST", "/api/shop/orders", map[string]any{"productId": manual, "price": 100, "idem": "a"}, 200)["id"].(string)
+	no := f.topup(t, 500)
+
+	bob.do("POST", "/api/shop/orders/"+order+"/cancel", map[string]any{}, 404)
+	bob.do("POST", "/api/shop/orders/"+order+"/help", map[string]any{"text": "x"}, 404)
+	bob.do("GET", "/api/wallet/topups/"+no, nil, 404)
+	bob.do("POST", "/api/wallet/topups/"+no+"/check", map[string]any{}, 404)
+	bob.do("POST", "/api/shop/orders", map[string]any{"productId": renew, "parentId": order, "price": 100, "idem": "b"}, 404)
+	for _, path := range []string{"/api/shop", "/api/shop/orders", "/api/shop/orders?tenant=" + f.id, "/api/wallet?tenant=" + f.id, "/api/invite", "/api/auth/sessions"} {
+		if got := fmt.Sprint(bob.do("GET", path, nil, 200)); strings.Contains(got, order) || strings.Contains(got, no) || strings.Contains(got, f.id) || strings.Contains(got, "platform") {
+			t.Fatal(path, got)
+		}
+	}
+	// Alice still has the order, once.
+	if rows := f.user.do("GET", "/api/shop/orders", nil, 200)["orders"].([]any); len(rows) != 1 || rows[0].(map[string]any)["status"] != "queued" {
+		t.Fatal(rows)
+	}
+}
+
+func bobID(t *testing.T, f *shopServer) string {
+	t.Helper()
+	for _, u := range f.boss.do("GET", "/api/admin/shop/groups", nil, 200)["users"].([]any) {
+		if v := u.(map[string]any); v["name"] == "bob" {
+			return v["id"].(string)
+		}
+	}
+	t.Fatal("no bob")
+	return ""
+}
+
+// Every route that changes money, prices or passwords asks who is there, and
+// no administrator route answers a user.
+func TestShopAdminRoutesAreGuarded(t *testing.T) {
+	f := newShopServer(t)
+	protected := []string{
+		"PUT /api/admin/shop/settings", "POST /api/admin/shop/products", "POST /api/admin/shop/orders/x/cancel", "POST /api/admin/shop/orders/x/refund",
+		"POST /api/admin/shop/wallets/x/adjust", "POST /api/admin/shop/topups/x/refund", "POST /api/admin/shop/topups/x/refund-result",
+		"POST /api/admin/shop/groups", "DELETE /api/admin/shop/groups/x", "POST /api/admin/shop/groups/x/members", "POST /api/admin/shop/groups/x/members/remove",
+		"POST /api/tenants/x/reset-password", "POST /api/tenants/x/reset-totp",
+	}
+	open := []string{
+		"GET /api/admin/shop", "GET /api/admin/shop/orders", "GET /api/admin/shop/orders/x", "POST /api/admin/shop/orders/x/answer", "POST /api/admin/shop/orders/x/complete",
+		"POST /api/admin/shop/orders/x/reissue", "GET /api/admin/shop/wallets/x", "GET /api/admin/shop/entries", "GET /api/admin/shop/topups", "GET /api/admin/shop/invites",
+		"POST /api/admin/shop/invites", "PUT /api/admin/shop/invites/x", "GET /api/admin/shop/groups", "GET /api/admin/alerts", "POST /api/admin/alerts/seen",
+	}
+	for _, route := range append(slices.Clone(protected), open...) {
+		method, path, _ := strings.Cut(route, " ")
+		f.user.do(method, path, map[string]any{}, 403)
+		f.at(t, "198.51.100.10").do(method, path, map[string]any{}, 401)
+	}
+	f.now = f.now.Add(11 * time.Minute)
+	for _, route := range protected {
+		method, path, _ := strings.Cut(route, " ")
+		if out := f.boss.do(method, path, map[string]any{}, 403); out["code"] != "verify_required" {
+			t.Fatal(route, out)
+		}
+	}
+	group := map[string]any{"priceGroup": "x", "maxUses": 1, "expiresAt": f.now.Add(time.Hour).Unix()}
+	if out := f.boss.do("POST", "/api/admin/shop/invites", group, 403); out["code"] != "verify_required" {
+		t.Fatal(out)
+	}
+	f.boss.do("GET", "/api/admin/shop", nil, 200)
 }

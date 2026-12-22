@@ -1003,7 +1003,7 @@ func (s *Store) ShopOverview(dayStart int64) (ShopOverview, error) {
  (SELECT count(*) FROM shop_orders WHERE status='queued' AND effect='manual'),
  (SELECT count(*) FROM shop_orders WHERE status='aftersale'),
  (SELECT count(*) FROM shop_orders WHERE status='active' AND ends_at<=?2),
- (SELECT count(*) FROM shop_orders WHERE status IN ('active','aftersale') AND help<>''),
+ (SELECT count(*) FROM shop_orders WHERE help<>''),
  (SELECT COALESCE(sum(cash),0) FROM wallets),
  (SELECT count(*) FROM topups WHERE problem<>'' OR status='refunding')`, dayStart, now+7*86400).
 		Scan(&v.TodayTopups, &v.TodayOrders, &v.TodayRefunds, &v.Manual, &v.Aftersale, &v.EndingSoon, &v.Help, &v.Balances, &v.TopupIssues)

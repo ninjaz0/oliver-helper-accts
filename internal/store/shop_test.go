@@ -844,6 +844,16 @@ func TestShopHelpRequest(t *testing.T) {
 	if got := f.order(o.ID); got.Help != "" || got.HelpReply != "请重启客户端" {
 		t.Fatal(got)
 	}
+	// The end of the term does not hide who still waits for an answer.
+	exclusiveOK(t, f.st.RequestHelp(o.ID, u, "快到期了"))
+	_, err := f.st.db.Exec(`UPDATE shop_orders SET status='ended' WHERE id=?`, o.ID)
+	exclusiveOK(t, err)
+	if v, err := f.st.ShopOverview(0); err != nil || v.Help != 1 {
+		t.Fatal(v.Help, err)
+	}
+	exclusiveOK(t, f.st.AnswerHelp(o.ID, "", "admin:a"))
+	_, err = f.st.db.Exec(`UPDATE shop_orders SET status='active' WHERE id=?`, o.ID)
+	exclusiveOK(t, err)
 	// A replacement settles the request by itself.
 	exclusiveOK(t, f.st.RequestHelp(o.ID, u, "还是不行"))
 	exclusiveOK(t, f.st.ReissueOrder(o.ID, "", "admin:a"))

@@ -83,6 +83,7 @@ test('only actions that fit the state of an order are offered', () => {
   assert.deepEqual(orderActions({ ...order, status: 'queued', effect: 'manual' }), ['complete', 'cancel']);
   assert.deepEqual(orderActions(order), ['reissue', 'refund']);
   assert.deepEqual(orderActions({ ...order, help: 'x' }), ['answer', 'reissue', 'refund']);
+  assert.deepEqual(orderActions({ ...order, help: 'x', status: 'ended' }), ['answer'], 'an ended order keeps its open request');
   assert.deepEqual(orderActions({ ...order, status: 'aftersale', reissue: true }), ['refund']);
   assert.deepEqual(orderActions({ ...order, effect: 'exclusive_renew' }), []);
   for (const status of ['ended', 'cancelled', 'refunded']) assert.deepEqual(orderActions({ ...order, status }), []);
