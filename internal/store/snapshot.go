@@ -149,8 +149,10 @@ type DeviceSnapshot struct {
 	AppInfo         AppInfo `json:"appInfo"`
 	CreatedAt       string  `json:"createdAt"`
 	// The exclusive card this computer uses, for an exclusive owner.
-	ExclusiveCurrentID    string `json:"exclusiveCurrentId,omitempty"`
-	ExclusiveAllExhausted bool   `json:"exclusiveAllExhausted,omitempty"`
+	ExclusiveCurrentID     string `json:"exclusiveCurrentId,omitempty"`
+	ExclusiveAllExhausted  bool   `json:"exclusiveAllExhausted,omitempty"`
+	ExclusiveDeliveryState string `json:"exclusiveDeliveryState,omitempty"` // selected | pending_sync | confirmed | revoked
+	ExclusiveConfirmedAt   string `json:"exclusiveConfirmedAt,omitempty"`
 }
 
 type GrantSnapshot struct {
@@ -496,11 +498,45 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 			autoSwitch[ts.ID] = ts.ExclusiveAutoSwitch
 		}
 	}
+	type exclDelivery struct {
+		accountID string
+		ackGen    int64
+		cardGen   int64
+		lastPush  int64
+		status    string
+	}
+	exclByDevice := map[string]exclDelivery{}
+	exRows, err := tx.Query(
+		`SELECT g.device_id, g.account_id, g.last_ack_generation, x.generation, g.last_push_at, g.status
+		 FROM grants g
+		 JOIN exclusive_accounts x ON x.id = g.account_id
+		 WHERE (? = '' OR g.tenant_id = ?) AND g.status IN ('active','returning')`, tenantID, tenantID,
+	)
+	if err != nil {
+		return snap, err
+	}
+	for exRows.Next() {
+		var devID string
+		var d exclDelivery
+		if err := exRows.Scan(&devID, &d.accountID, &d.ackGen, &d.cardGen, &d.lastPush, &d.status); err != nil {
+			exRows.Close()
+			return snap, err
+		}
+		exclByDevice[devID] = d
+	}
+	if err := exRows.Err(); err != nil {
+		return snap, err
+	}
 	for i := range snap.Devices {
 		ds := &snap.Devices[i]
 		auto, exclusive := autoSwitch[ds.TenantID]
-		if !exclusive || ds.Status != "active" {
+		if !exclusive {
 			ds.ExclusiveCurrentID = ""
+			continue
+		}
+		if ds.Status != "active" {
+			ds.ExclusiveCurrentID = ""
+			ds.ExclusiveDeliveryState = "revoked"
 			continue
 		}
 		// The owner's list omits an expired selection that still decides the choice.
@@ -510,6 +546,19 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		}
 		ds.ExclusiveCurrentID = choice.current
 		ds.ExclusiveAllExhausted = auto && choice.exhausted()
+		if ds.ExclusiveCurrentID == "" {
+			continue
+		}
+		del, hasDel := exclByDevice[ds.ID]
+		switch {
+		case hasDel && del.accountID == ds.ExclusiveCurrentID && del.status == GrantStatusActive && del.ackGen > 0 && del.ackGen == del.cardGen:
+			ds.ExclusiveDeliveryState = "confirmed"
+			ds.ExclusiveConfirmedAt = FormatTime(del.lastPush)
+		case hasDel && del.accountID == ds.ExclusiveCurrentID && del.lastPush > 0:
+			ds.ExclusiveDeliveryState = "pending_sync"
+		default:
+			ds.ExclusiveDeliveryState = "selected"
+		}
 	}
 	if tenantID != "" {
 		for i := range snap.Accounts {

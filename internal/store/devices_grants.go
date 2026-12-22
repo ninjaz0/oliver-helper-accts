@@ -704,6 +704,10 @@ func (s *Store) CreateShareGrantTerm(accountID, deviceID, scopeTenantID string, 
 	if err := s.recordAuditTx(tx, tenantID, actor, "发放共享授权", "grant", g.ID, fmt.Sprintf("%s -> %s (%s)", accLabel, devName, term.label()), now); err != nil {
 		return Grant{}, Account{}, err
 	}
+	acc, err := getAccount(tx, accountID)
+	if err != nil {
+		return Grant{}, Account{}, err
+	}
 	action := GrantActivityActivated
 	if g.Status == GrantStatusStandby {
 		action = GrantActivityStandby
@@ -711,8 +715,7 @@ func (s *Store) CreateShareGrantTerm(accountID, deviceID, scopeTenantID string, 
 	if err := s.commitTx(tx, grantEvent(g, action)); err != nil {
 		return Grant{}, Account{}, err
 	}
-	acc, err := s.GetAccount(accountID)
-	return g, acc, err
+	return g, acc, nil
 }
 
 // CreateLeaseGrant creates a custom-duration Mode B lease; see CreateLeaseGrantTerm.
@@ -847,6 +850,10 @@ func (s *Store) CreateLeaseGrantTerm(accountID, deviceID, scopeTenantID string, 
 	if err := s.recordAuditTx(tx, tenantID, actor, "发放独占租约", "grant", g.ID, fmt.Sprintf("%s -> %s (%s)", accLabel, devName, term.label()), now); err != nil {
 		return Grant{}, Account{}, err
 	}
+	acc, err := getAccount(tx, accountID)
+	if err != nil {
+		return Grant{}, Account{}, err
+	}
 	var events []GrantActivityEvent
 	if demotedShareID != "" {
 		events = append(events, GrantActivityEvent{GrantID: demotedShareID, TenantID: tenantID, DeviceID: deviceID, AccountID: demotedAccountID, Action: GrantActivityStandby})
@@ -854,8 +861,7 @@ func (s *Store) CreateLeaseGrantTerm(accountID, deviceID, scopeTenantID string, 
 	if err := s.commitTx(tx, append(events, grantEvent(g, GrantActivityActivated))...); err != nil {
 		return Grant{}, Account{}, err
 	}
-	acc, err := s.GetAccount(accountID)
-	return g, acc, err
+	return g, acc, nil
 }
 
 func insertGrantTx(tx *sql.Tx, g Grant) error {

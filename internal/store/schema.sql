@@ -335,3 +335,17 @@ CREATE TRIGGER IF NOT EXISTS pool_member_added AFTER INSERT ON pool_accounts
 BEGIN UPDATE pools SET version=version+1 WHERE id=NEW.pool_id; END;
 CREATE TRIGGER IF NOT EXISTS pool_member_removed AFTER DELETE ON pool_accounts
 BEGIN UPDATE pools SET version=version+1 WHERE id=OLD.pool_id; END;
+
+-- Sanitized batch-import reconciliation receipts (never stores tokens, raw JSON or proxy secrets).
+CREATE TABLE IF NOT EXISTS import_receipts (
+    actor_key TEXT NOT NULL,
+    client_batch_id TEXT NOT NULL,
+    item_index INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending','committed','failed','unknown')),
+    account_id TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (actor_key, client_batch_id, item_index)
+);
+CREATE INDEX IF NOT EXISTS idx_import_receipts_updated ON import_receipts(updated_at);

@@ -351,27 +351,50 @@ func (h *Hub) Activate(deviceID string, id uint64, ack ServerMessage) bool {
 	}
 }
 
+type SendStatus string
+
+const (
+	SendQueued    SendStatus = "queued"
+	SendOffline   SendStatus = "offline"
+	SendQueueFull SendStatus = "queue_full"
+	SendMismatch  SendStatus = "mismatch"
+)
+
 func (h *Hub) Send(deviceID string, msg ServerMessage) bool {
-	return h.send(deviceID, 0, msg)
+	return h.SendWithStatus(deviceID, msg) == SendQueued
 }
 
 func (h *Hub) SendTo(deviceID string, id uint64, msg ServerMessage) bool {
-	return id != 0 && h.send(deviceID, id, msg)
+	return h.SendToWithStatus(deviceID, id, msg) == SendQueued
 }
 
-func (h *Hub) send(deviceID string, id uint64, msg ServerMessage) bool {
+func (h *Hub) SendWithStatus(deviceID string, msg ServerMessage) SendStatus {
+	return h.sendStatus(deviceID, 0, msg)
+}
+
+func (h *Hub) SendToWithStatus(deviceID string, id uint64, msg ServerMessage) SendStatus {
+	if id == 0 {
+		return SendMismatch
+	}
+	return h.sendStatus(deviceID, id, msg)
+}
+
+func (h *Hub) sendStatus(deviceID string, id uint64, msg ServerMessage) SendStatus {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	e := h.conns[deviceID]
-	if e == nil || e.closing || !e.Activated || id != 0 && id != e.ID {
-		return false
+	if e == nil || e.closing || !e.Activated {
+		return SendOffline
+	}
+	if id != 0 && id != e.ID {
+		return SendMismatch
 	}
 	if e.Protocol >= 2 && (msg.Type == "token_push" || msg.Type == "grant_state") && (e.GrantID != msg.GrantID || e.Seq != msg.DeviceSeq) {
-		return false
+		return SendMismatch
 	}
 	if e.Protocol >= 2 && (msg.Type == "wipe" || msg.Type == "lease_return") {
 		if msg.GrantID != e.GrantID {
-			return false
+			return SendMismatch
 		}
 		if msg.Type == "wipe" {
 			e.Activated = false
@@ -379,12 +402,12 @@ func (h *Hub) send(deviceID string, id uint64, msg ServerMessage) bool {
 	}
 	select {
 	case e.send <- msg:
-		return true
+		return SendQueued
 	default:
 		if h.OnPushFailure != nil {
 			h.OnPushFailure(deviceID)
 		}
-		return false
+		return SendQueueFull
 	}
 }
 
