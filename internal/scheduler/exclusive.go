@@ -70,6 +70,26 @@ func (c *Coordinator) CheckExclusive(ctx context.Context, id string) (store.Excl
 	return c.store.Exclusive(id)
 }
 
+// How soon a card's quota may be read again at an owner's request.
+const exclusiveRefreshInterval = 15
+
+// RefreshExclusive reads a card's quota again for a device of its owner.
+// Repeated or simultaneous requests share one upstream read, and a card that
+// keeps failing keeps its back-off.
+func (c *Coordinator) RefreshExclusive(ctx context.Context, tenant, device, id string) error {
+	// Authorize before waiting for the card's lock.
+	due, err := c.store.ExclusiveRefreshable(tenant, device, id, exclusiveRefreshInterval)
+	if err != nil || !due {
+		return err
+	}
+	defer c.lockAccount(id)()
+	due, err = c.store.ExclusiveRefreshable(tenant, device, id, exclusiveRefreshInterval)
+	if err != nil || !due || !c.canAttempt(id) {
+		return err
+	}
+	return c.checkExclusiveLocked(ctx, id, true)
+}
+
 // Exclusive checks must not call the shared-pool health scanner or its swap
 // hooks. Rotation and the immediately following usage check share one lock.
 func (c *Coordinator) checkExclusiveLocked(ctx context.Context, id string, mayRefresh bool) error {

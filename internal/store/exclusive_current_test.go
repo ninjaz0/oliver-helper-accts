@@ -43,15 +43,38 @@ func (f *poolFixture) assign(owner, label, plan string) string {
 	return a.ID
 }
 
+// only returns the owner's first computer, adding one when there is none.
+func (f *poolFixture) only(owner string) string {
+	f.t.Helper()
+	ids, err := f.st.ListTenantActiveDevices(owner)
+	exclusiveOK(f.t, err)
+	if len(ids) == 0 {
+		return f.device(owner)
+	}
+	return ids[0]
+}
+
+func (f *poolFixture) setCurrent(owner, id string) error {
+	f.t.Helper()
+	return f.st.SetExclusiveCurrent(owner, f.only(owner), id, "tenant")
+}
+
 func (f *poolFixture) wantCurrent(owner, id string, auto, exhausted bool) {
 	f.t.Helper()
+	device := f.only(owner)
 	snap := mustSnap(f.t, f.st, "tenant", owner)
 	u := snap.Tenants[0]
-	if u.UserKind != UserKindExclusive || u.ExclusiveCurrentID != id || u.ExclusiveAutoSwitch != auto || u.ExclusiveAllExhausted != exhausted {
-		f.t.Fatalf("want %s auto=%t exhausted=%t, got %+v", id, auto, exhausted, u)
+	i := slices.IndexFunc(snap.Devices, func(d DeviceSnapshot) bool { return d.ID == device })
+	if i < 0 || u.UserKind != UserKindExclusive || u.ExclusiveAutoSwitch != auto || snap.Devices[i].ExclusiveCurrentID != id || snap.Devices[i].ExclusiveAllExhausted != exhausted {
+		f.t.Fatalf("want %s auto=%t exhausted=%t, got %+v %+v", id, auto, exhausted, u, snap.Devices)
+	}
+	state, err := f.st.ExclusiveState(owner, device)
+	exclusiveOK(f.t, err)
+	if state.ExclusiveCurrentID != id || state.ExclusiveAllExhausted != exhausted {
+		f.t.Fatalf("device state disagrees with the snapshot: %+v", state)
 	}
 	marked := 0
-	for _, a := range snap.ExclusiveAccounts {
+	for _, a := range state.ExclusiveAccounts {
 		if a.IsCurrent {
 			marked++
 			if a.ID != id {
@@ -78,7 +101,8 @@ func TestExclusiveMigrationBackfillOnce(t *testing.T) {
 	exclusiveOK(t, err)
 	_, err = s.db.Exec(`ALTER TABLE tenants DROP COLUMN user_kind;
  ALTER TABLE tenants DROP COLUMN exclusive_auto_switch;
- ALTER TABLE tenants DROP COLUMN exclusive_current_id;`)
+ ALTER TABLE tenants DROP COLUMN exclusive_current_id;
+ ALTER TABLE devices DROP COLUMN exclusive_current_id;`)
 	exclusiveOK(t, err)
 	exclusiveOK(t, s.initialize())
 	f.wantCurrent(owner, "", false, false)
@@ -158,7 +182,7 @@ func TestExclusiveSwitchOrderConcurrencyAndRecovery(t *testing.T) {
 	slices.Sort(ids)
 	a, b, c := ids[0], ids[1], ids[2]
 	f.wantCurrent(u, a, false, false)
-	exclusiveOK(t, s.SetExclusiveCurrent(u, c, "tenant"))
+	exclusiveOK(t, f.setCurrent(u, c))
 	f.sample(c, 100, 0)
 	exclusiveOK(t, s.EvaluateExclusive(u))
 	f.wantCurrent(u, c, false, false)
@@ -204,7 +228,7 @@ func TestExclusiveUnknownAndStaleNeverSwitch(t *testing.T) {
 	u := exclusiveUser(t, s, "alice")
 	a, b := f.assign(u, "a", "plus"), f.assign(u, "b", "pro")
 	f.assign(exclusiveUser(t, s, "bob"), "foreign", "plus")
-	exclusiveOK(t, s.SetExclusiveCurrent(u, a, "tenant"))
+	exclusiveOK(t, f.setCurrent(u, a))
 	f.sample(a, 100, 0)
 	f.now = f.now.Add(60 * time.Second)
 	f.sample(b, 100, 0)
@@ -256,7 +280,7 @@ func TestExclusiveExpiryPrefersTrustedTarget(t *testing.T) {
 	f.now = f.now.Add(time.Second)
 	// The owner sees the trusted replacement the next scan adopts.
 	f.wantCurrent(u, c, true, false)
-	if err := s.SetExclusiveCurrent(u, a, "tenant"); !errors.Is(err, ErrConflict) {
+	if err := f.setCurrent(u, a); !errors.Is(err, ErrConflict) {
 		t.Fatal(err)
 	}
 	exclusiveOK(t, s.EvaluateExclusive(u))

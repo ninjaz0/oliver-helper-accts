@@ -10,7 +10,7 @@ Go 全栈的 ChatGPT / Codex 登录态分发系统（服务端 Control Plane + �
 
 ## 个人独享账号
 
-管理员在后台录入并授权 ChatGPT Plus 或 Pro 账号，核验额度后分配给个人独享用户。服务端统一续签，真实 RT 不离开服务器。用户在门户或桌面端查看额度、切换当前账号，可开启额度用完自动换号。已开启托管的桌面端会自动跟随当前账号。详见[管理员操作说明](docs/exclusive/admin.md)和[验证记录](docs/exclusive/verification.md)。
+管理员在后台录入并授权 ChatGPT Plus 或 Pro 账号，核验额度后分配给个人独享用户。服务端统一续签，真实 RT 不离开服务器。用户在桌面端查看密码、两步码、额度和有效期，一键上号，每台电脑可以使用不同的账号，并可开启额度用完自动换号。详见[管理员操作说明](docs/exclusive/admin.md)和[验证记录](docs/exclusive/verification.md)。
 
 ## 核心设计原则
 

@@ -1,11 +1,12 @@
 // settings.js — settings window (docs/desktop-ui-design.md §6.2).
 import { openModal, spinner, reportButton,
   h, fill, icon, brand, btn, call, on, reconcile, setDrawer, preserveFocus, isMac, setTheme,
-  statusPill, budgetRows, exclusiveRows, accountRow, swapChip, swapDrawer, NoticeQueue, noticeSlot, renderNoticeSlot,
+  statusPill, budgetRows, accountRow, swapChip, swapDrawer, NoticeQueue, noticeSlot, renderNoticeSlot,
   UPDATING, updateVisible, progressLine, toggle, toggleBusy, segmented, confirmDialog, moreButton,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
   lifecycleOf, isReadOnly, accountsLocked, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitDialog,
 } from './ui.js';
+import { createExclusiveCard } from './exclusive.js';
 
 const TABS = [
   { id: 'accounts', icon: 'user', label: '账号' },
@@ -27,6 +28,7 @@ const S = {
 
 const session = createSession(render);
 const notices = new NoticeQueue(render);
+const exclusiveCard = createExclusiveCard({ op, onError: (text) => notices.error(text), redraw: render });
 
 const $ = (id) => document.getElementById(id);
 const tabsEl = $('tabs');
@@ -248,7 +250,7 @@ function renderAccounts(snap, v) {
   const title = exclusive ? '我的账号' : '云端账号';
   cloudSection.querySelector('.section-h > span').textContent = title;
   cloudCard.setAttribute('aria-label', title);
-  // Exclusive rows hold their own card list beside notices and the switch.
+  cloudCard.classList.toggle('is-exclusive', !!exclusive);
   cloudCard.setAttribute('role', exclusive ? 'group' : 'list');
   const cloudNodes = [];
   if (chip) cloudNodes.push(swap.el);
@@ -262,7 +264,7 @@ function renderAccounts(snap, v) {
       h('div', { class: 'empty-state__title' }, '登录后即可使用云端账号'),
       btn({ label: '登录', variant: 'primary', size: 'sm', fkey: 'empty:login', onClick: openLogin })));
   } else if (exclusive) {
-    cloudNodes.push(...exclusiveRows(v, S.busy, op));
+    cloudNodes.push(...exclusiveCard.render(v, S.busy));
   } else if (!cloud.length) {
     cloudNodes.push(h('div', { class: 'list-empty' }, snap.cloudListHint || '暂无可用账号'));
   } else {
@@ -830,6 +832,7 @@ session.onQuitRequested = (p) => {
 
 installGuards({
   onEscape() {
+    if (exclusiveCard.escape()) return;
     if (S.swapOpen) return closeSwap();
     call('close_window', { window: 'settings' }).catch(() => {});
   },
@@ -864,6 +867,7 @@ on('ui:shown', () => {
 on('ui:hidden', () => {
   settingsVisible = false;
   closeMenu();
+  exclusiveCard.reset();
   closeSwap(true);
   notices.clearTransient();
 });

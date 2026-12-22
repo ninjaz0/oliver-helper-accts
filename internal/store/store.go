@@ -239,6 +239,7 @@ func (s *Store) initialize() error {
 	// then carries the column default and must be classified below.
 	addedDispatchMode := false
 	addedUserKind := false
+	addedDeviceCard := false
 	// Existing tables need their columns before schema.sql installs indexes.
 	// Keep DDL, the vault check and backfill atomic even on a wrong key.
 	for _, column := range append([]struct{ table, name, ddl string }{
@@ -255,6 +256,7 @@ func (s *Store) initialize() error {
 		{"devices", "device_seq", `ALTER TABLE devices ADD COLUMN device_seq INTEGER NOT NULL DEFAULT 0`},
 		{"devices", "dispatch_enabled", `ALTER TABLE devices ADD COLUMN dispatch_enabled INTEGER NOT NULL DEFAULT 1`},
 		{"devices", "excluded_account_id", `ALTER TABLE devices ADD COLUMN excluded_account_id TEXT NOT NULL DEFAULT ''`},
+		{"devices", "exclusive_current_id", `ALTER TABLE devices ADD COLUMN exclusive_current_id TEXT NOT NULL DEFAULT ''`},
 		{"devices", "client_local_state", `ALTER TABLE devices ADD COLUMN client_local_state TEXT NOT NULL DEFAULT ''`},
 		{"devices", "last_client_seen_at", `ALTER TABLE devices ADD COLUMN last_client_seen_at INTEGER NOT NULL DEFAULT 0`},
 		{"grants", "last_push_at", `ALTER TABLE grants ADD COLUMN last_push_at INTEGER NOT NULL DEFAULT 0`},
@@ -281,6 +283,9 @@ func (s *Store) initialize() error {
 			}
 			if column.table == "tenants" && column.name == "user_kind" {
 				addedUserKind = true
+			}
+			if column.table == "devices" && column.name == "exclusive_current_id" {
+				addedDeviceCard = true
 			}
 			if column.table == "exclusive_accounts" && column.name == "login_verified" {
 				// A new login cleared the reading, so a kept Plus or Pro reading
@@ -348,6 +353,13 @@ func (s *Store) initialize() error {
 	}
 	if addedUserKind {
 		if err := migrateExclusiveOwners(tx); err != nil {
+			return err
+		}
+	}
+	// Every computer keeps the card its owner had selected for all of them.
+	if addedDeviceCard {
+		if _, err := tx.Exec(`UPDATE devices SET exclusive_current_id=(SELECT exclusive_current_id FROM tenants t WHERE t.id=devices.tenant_id)
+			WHERE status='active' AND tenant_id IN (SELECT id FROM tenants WHERE user_kind='exclusive')`); err != nil {
 			return err
 		}
 	}

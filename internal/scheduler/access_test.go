@@ -478,6 +478,7 @@ func TestExclusiveExpiryScanPrefersAvailableCard(t *testing.T) {
 	if err := s.UpdateTenant(tenant, store.TenantInput{Name: "expiry", UserKind: store.UserKindExclusive, MaxDevices: 1}, "platform"); err != nil {
 		t.Fatal(err)
 	}
+	f.device(tenant)
 	sample := func(id string, used float64) store.ExclusiveCard {
 		t.Helper()
 		a, err := s.Exclusive(id)
@@ -526,7 +527,7 @@ func TestExclusiveExpiryScanPrefersAvailableCard(t *testing.T) {
 	sample(c, 0)
 	f.coord.runExpiryPass(t.Context())
 	state, err := s.BuildSnapshot("tenant", tenant, "", nil)
-	if err != nil || state.Tenants[0].ExclusiveCurrentID != c {
-		t.Fatal(state.Tenants, err)
+	if err != nil || state.Devices[0].ExclusiveCurrentID != c {
+		t.Fatal(state.Devices, err)
 	}
 }

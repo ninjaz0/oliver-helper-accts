@@ -42,20 +42,18 @@ type SummarySnapshot struct {
 }
 
 type TenantSnapshot struct {
-	UserKind              string `json:"userKind"`
-	ExclusiveAutoSwitch   bool   `json:"exclusiveAutoSwitch"`
-	ExclusiveCurrentID    string `json:"exclusiveCurrentId"`
-	ExclusiveAllExhausted bool   `json:"exclusiveAllExhausted,omitempty"`
-	ID                    string `json:"id"`
-	Name                  string `json:"name"`
-	Username              string `json:"username"`
-	HasPassword           bool   `json:"hasPassword"`
-	Status                string `json:"status"`
-	IsAdmin               bool   `json:"isAdmin"`
-	PlanName              string `json:"planName"`
-	MaxDevices            int    `json:"maxDevices"`
-	MaxSharedGrants       int    `json:"maxSharedGrants"`
-	MaxLeases             int    `json:"maxLeases"`
+	UserKind            string `json:"userKind"`
+	ExclusiveAutoSwitch bool   `json:"exclusiveAutoSwitch"`
+	ID                  string `json:"id"`
+	Name                string `json:"name"`
+	Username            string `json:"username"`
+	HasPassword         bool   `json:"hasPassword"`
+	Status              string `json:"status"`
+	IsAdmin             bool   `json:"isAdmin"`
+	PlanName            string `json:"planName"`
+	MaxDevices          int    `json:"maxDevices"`
+	MaxSharedGrants     int    `json:"maxSharedGrants"`
+	MaxLeases           int    `json:"maxLeases"`
 	// ExpiresAt is always "": tenants never expire, see Pools for per-pool expiry.
 	ExpiresAt string `json:"expiresAt"`
 	// PoolIDs lists only the currently unexpired pools.
@@ -143,6 +141,9 @@ type DeviceSnapshot struct {
 	LastSeenAt      string  `json:"lastSeenAt"`
 	AppInfo         AppInfo `json:"appInfo"`
 	CreatedAt       string  `json:"createdAt"`
+	// The exclusive card this computer uses, for an exclusive owner.
+	ExclusiveCurrentID    string `json:"exclusiveCurrentId,omitempty"`
+	ExclusiveAllExhausted bool   `json:"exclusiveAllExhausted,omitempty"`
 }
 
 type GrantSnapshot struct {
@@ -279,7 +280,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		        (SELECT count(*) FROM devices d WHERE d.tenant_id=t.id AND d.status='active'),
 		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND g.account_id NOT IN (SELECT id FROM accounts WHERE exclusive_id IS NOT NULL) AND g.kind='share' AND g.status IN ('active','standby','returning')),
 		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND g.kind='lease' AND g.status IN ('active','returning')),
-		        EXISTS(SELECT 1 FROM exclusive_accounts x WHERE x.tenant_id=t.id), t.user_kind, t.exclusive_auto_switch, t.exclusive_current_id
+		        EXISTS(SELECT 1 FROM exclusive_accounts x WHERE x.tenant_id=t.id), t.user_kind, t.exclusive_auto_switch
 		 FROM tenants t WHERE (? = '' OR t.id = ?) ORDER BY t.created_at DESC`, tenantID, tenantID,
 	)
 	if err != nil {
@@ -289,7 +290,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		var ts TenantSnapshot
 		var created int64
 		if err := tRows.Scan(&ts.ID, &ts.Name, &ts.Username, &ts.HasPassword, &ts.Status, &ts.IsAdmin, &ts.PlanName, &ts.MaxDevices, &ts.MaxSharedGrants, &ts.MaxLeases, &created,
-			&ts.ActiveDevices, &ts.ActiveShared, &ts.ActiveLeases, &ts.HasExclusiveHistory, &ts.UserKind, &ts.ExclusiveAutoSwitch, &ts.ExclusiveCurrentID); err != nil {
+			&ts.ActiveDevices, &ts.ActiveShared, &ts.ActiveLeases, &ts.HasExclusiveHistory, &ts.UserKind, &ts.ExclusiveAutoSwitch); err != nil {
 			tRows.Close()
 			return snap, err
 		}
@@ -303,23 +304,6 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	}
 	if err := tRows.Err(); err != nil {
 		return snap, err
-	}
-	// The owner's list omits an expired selection that still decides the choice.
-	for i := range snap.Tenants {
-		ts := &snap.Tenants[i]
-		if ts.UserKind != UserKindExclusive {
-			continue
-		}
-		cards := byOwner[ts.ID]
-		choice, err := ownerChoiceTx(tx, ts.ID, ts.ExclusiveCurrentID, ts.ExclusiveAutoSwitch, cards, now)
-		if err != nil {
-			return snap, err
-		}
-		ts.ExclusiveCurrentID = choice.current
-		ts.ExclusiveAllExhausted = ts.ExclusiveAutoSwitch && choice.exhausted()
-		for _, a := range cards {
-			a.IsCurrent = a.ID == choice.current
-		}
 	}
 	snap.Summary.TotalTenants = len(snap.Tenants)
 
@@ -447,7 +431,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	// Devices
 	dRows, err := tx.Query(
 		`SELECT d.id, d.tenant_id, t.name, d.name, d.os, d.arch, d.hostname, d.cert_fingerprint, d.status,
-		        max(d.last_seen_at, d.last_client_seen_at), d.app_info_json, d.created_at, d.last_client_seen_at, d.client_local_state, d.dispatch_enabled
+		        max(d.last_seen_at, d.last_client_seen_at), d.app_info_json, d.created_at, d.last_client_seen_at, d.client_local_state, d.dispatch_enabled, d.exclusive_current_id
 		 FROM devices d JOIN tenants t ON t.id = d.tenant_id
 		 WHERE (? = '' OR d.tenant_id = ?)
 		 ORDER BY d.created_at DESC`, tenantID, tenantID,
@@ -462,7 +446,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		var lastSeen, created, clientSeen int64
 		var enabled bool
 		var appRaw string
-		if err := dRows.Scan(&ds.ID, &ds.TenantID, &ds.TenantName, &ds.Name, &ds.OS, &ds.Arch, &ds.Hostname, &fp, &ds.Status, &lastSeen, &appRaw, &created, &clientSeen, &ds.LocalState, &enabled); err != nil {
+		if err := dRows.Scan(&ds.ID, &ds.TenantID, &ds.TenantName, &ds.Name, &ds.OS, &ds.Arch, &ds.Hostname, &fp, &ds.Status, &lastSeen, &appRaw, &created, &clientSeen, &ds.LocalState, &enabled, &ds.ExclusiveCurrentID); err != nil {
 			dRows.Close()
 			return snap, err
 		}
@@ -494,6 +478,27 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	}
 	if err := dRows.Err(); err != nil {
 		return snap, err
+	}
+	autoSwitch := map[string]bool{} // active exclusive owners
+	for _, ts := range snap.Tenants {
+		if ts.UserKind == UserKindExclusive && ts.Status == "active" {
+			autoSwitch[ts.ID] = ts.ExclusiveAutoSwitch
+		}
+	}
+	for i := range snap.Devices {
+		ds := &snap.Devices[i]
+		auto, exclusive := autoSwitch[ds.TenantID]
+		if !exclusive || ds.Status != "active" {
+			ds.ExclusiveCurrentID = ""
+			continue
+		}
+		// The owner's list omits an expired selection that still decides the choice.
+		choice, err := ownerChoiceTx(tx, ds.TenantID, ds.ExclusiveCurrentID, auto, byOwner[ds.TenantID], now)
+		if err != nil {
+			return snap, err
+		}
+		ds.ExclusiveCurrentID = choice.current
+		ds.ExclusiveAllExhausted = auto && choice.exhausted()
 	}
 	if tenantID != "" {
 		for i := range snap.Accounts {

@@ -1,6 +1,6 @@
 import { api } from '../api.js';
 import { copyText, esc, fmtDateTime, fmtRemaining, safeOAuthURL, setBusy } from '../format.js';
-import { exclusivePlan, exclusiveQuota, isCurrentCard } from '../exclusive.js';
+import { exclusivePlan, exclusiveQuota, exclusiveDevices } from '../exclusive.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const labels = {
@@ -34,7 +34,7 @@ export function eligibleUsers(snap) {
     !t.isAdmin && t.username && t.hasPassword);
 }
 
-function accountRow(a, users, checking, now) {
+function accountRow(a, users, devices, checking, now) {
   const [label, tone] = labels[a.status] || ['待核对', 'neutral'];
   const action = (name, title, cls = '') => `<button type="button" class="btn btn--sm ${cls}" data-exclusive="${name}" data-id="${esc(a.id)}">${title}</button>`;
   let actions = '';
@@ -48,10 +48,11 @@ function accountRow(a, users, checking, now) {
   }
   if (a.status === 'pending' || a.canDiscard) actions += action('discard', '删除录入', 'btn--ghost-danger');
   const user = users.get(a.tenantId);
+  const using = exclusiveDevices(a, devices).length;
   return `<tr>
     <td><div class="cell-main cell-note">${esc(a.email)}</div><div class="cell-sub">${esc(exclusivePlan(a))}</div></td>
     <td><span class="badge badge--${tone}">${label}</span>
-      ${isCurrentCard(a, user) ? '<span class="badge badge--success">当前使用</span>' : ''}
+      ${using ? `<span class="badge badge--success">${using} 台电脑使用</span>` : ''}
       <div class="cell-sub">${a.tenantId ? esc(user?.name || user?.username || '已分配') : '尚未分配'}</div></td>
     <td><div class="exclusive-label">剩余额度</div>${exclusiveQuota(a, now)}</td>
     <td class="num"><div>${esc(fmtRemaining(a.endsAt, now))}</div>
@@ -69,7 +70,7 @@ export function renderExclusiveAdmin(snap, checks = new Map()) {
     <span class="field__hint">每个账号仅分配给一人，有效期从添加时开始</span>
   </div>${cards.length ? `<div class="table-wrap"><table class="exclusive-table">
     <thead><tr><th>账号 / 套餐</th><th>状态 / 用户</th><th>剩余额度</th><th>服务有效期</th><th class="actions-heading">操作</th></tr></thead>
-    <tbody>${cards.map((a) => accountRow(a, users, checks.has(a.id), now)).join('')}</tbody></table></div>` :
+    <tbody>${cards.map((a) => accountRow(a, users, snap.devices, checks.has(a.id), now)).join('')}</tbody></table></div>` :
     `<div class="empty"><div class="empty__title">还没有独享账号</div><div class="empty__desc">录入资料后，前往授权页确认登录。核验额度后即可分配。</div></div>`}</section>`;
 }
 

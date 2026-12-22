@@ -52,6 +52,8 @@ type SnapshotView struct {
 	// This device ignores the selected card until the user starts hosting
 	// here, so a switch changes only the other devices.
 	ExclusivePaused bool `json:"exclusivePaused,omitempty"`
+	// The selected card is on its way to this computer.
+	ExclusiveSwitching bool `json:"exclusiveSwitching,omitempty"`
 }
 
 type AccountSwitcherItem struct {

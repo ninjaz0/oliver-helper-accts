@@ -279,6 +279,20 @@ func (v *Vault) VerifyExclusiveProfile(id, email string, sealed []byte) error {
 	return nil
 }
 
+// OpenExclusiveProfile returns the private fields for the card's own user.
+func (v *Vault) OpenExclusiveProfile(id, email string, sealed []byte) (password, seed string, err error) {
+	plain, err := v.open(sealed, exclusiveProfileAAD(id, email))
+	if err != nil {
+		return "", "", err
+	}
+	defer clear(plain)
+	var p struct{ Password, TOTPSecret string }
+	if json.Unmarshal(plain, &p) != nil || p.Password == "" || p.TOTPSecret == "" {
+		return "", "", errors.New("incomplete exclusive profile")
+	}
+	return p.Password, p.TOTPSecret, nil
+}
+
 func (v *Vault) seal(plain, additionalData []byte) ([]byte, error) {
 	nonce := make([]byte, v.aead.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {

@@ -1,5 +1,5 @@
 import { api, createStatePoller, setUnauthorizedHandler, watchSessionChanges } from './api.js';
-import { exclusiveForUser, exclusivePortal } from './exclusive.js';
+import { exclusiveForUser, exclusivePortal, exclusiveSelect } from './exclusive.js';
 import { budgetWarnings, managedStopReason, renderPortalBudgets } from './budgets.js';
 import {
   esc,
@@ -363,7 +363,7 @@ function tenantContext(source, tenant) {
 }
 
 // A selector for the focused control inside root, or '' when focus is elsewhere.
-const FOCUS_KEYS = ['data-exclusive-auto-switch', 'data-exclusive-current', 'data-p-action', 'data-p-assign', 'data-p-rotate', 'data-p-revoke', 'data-open-download'];
+const FOCUS_KEYS = ['data-exclusive-auto-switch', 'data-exclusive-device', 'data-p-action', 'data-p-assign', 'data-p-rotate', 'data-p-revoke', 'data-open-download'];
 function focusKey(root) {
   const el = document.activeElement;
   if (!el || !root.contains(el)) return '';
@@ -427,7 +427,7 @@ function render() {
   const quotaHTML = renderQuotaCards(tenant, online, showExclusive || snap.mode !== 'pool_free');
   const expected = state.exclusiveExpected.get(tenant.id);
   const shown = expected === undefined ? tenant : { ...tenant, exclusiveAutoSwitch: expected };
-  const accountsHTML = showExclusive ? exclusivePortal(exclusive, now, shown, state.exclusivePending.has(tenant.id)) : snap.mode === 'pool_free' ? `
+  const accountsHTML = showExclusive ? exclusivePortal(exclusive, now, shown, state.exclusivePending.has(tenant.id), snap.devices) : snap.mode === 'pool_free' ? `
     <section class="panel">
       <div class="panel__head">
         <h2 class="panel__title">我的号池</h2>
@@ -536,7 +536,7 @@ function render() {
       <div class="panel__head">
         <h2 class="panel__title">设备</h2>
       </div>
-      ${showExclusive ? '<div class="empty__desc exclusive-notice">已开启托管的电脑会自动跟随当前账号上号</div>' : ''}
+      ${showExclusive ? '<div class="empty__desc exclusive-notice">每台电脑可以使用不同的账号。已上号的电脑会立即更换，未上号的电脑请在客户端点击「一键上号」。</div>' : ''}
       ${showExclusive && !snap.devices.length ? '' : snap.devices.length === 0
         ? `<div class="empty">
             <div class="empty__title">暂无设备</div>
@@ -546,7 +546,7 @@ function render() {
             </button>
           </div>`
         : `<div class="table-wrap"><table>
-            <thead><tr><th>设备</th><th>状态</th><th>环境</th>${showExclusive ? '' : '<th>授权</th>'}<th class="actions-heading">操作</th></tr></thead>
+            <thead><tr><th>设备</th><th>状态</th><th>环境</th><th>${showExclusive ? '使用的账号' : '授权'}</th><th class="actions-heading">操作</th></tr></thead>
             <tbody>
               ${snap.devices.map((d) => {
                 const devGrants = grantsByDev.get(d.id) || [];
@@ -559,7 +559,7 @@ function render() {
                   <td><div class="cell-main">${esc(d.name)}</div><div class="cell-sub">${esc(d.os || '?')}/${esc(d.arch || '?')}</div></td>
                   <td><span class="dot ${dotCls}"></span> ${esc(deviceStatusText(d))}</td>
                   <td>${envStr ? esc(envStr) : '<span class="muted">—</span>'}</td>
-                  ${showExclusive ? '' : `<td>${activeG ? `${esc(activeG.accountEmail || activeG.accountLabel)}${standbyCount > 0 ? ` · +${standbyCount}` : ''}` : standbyCount > 0 ? `<span class="muted">待命 ${standbyCount}</span>` : '<span class="muted">—</span>'}</td>`}
+                  ${showExclusive ? `<td>${d.status === 'active' ? exclusiveSelect(d, exclusive, now, state.exclusivePending.has(tenant.id)) : '<span class="muted">—</span>'}</td>` : `<td>${activeG ? `${esc(activeG.accountEmail || activeG.accountLabel)}${standbyCount > 0 ? ` · +${standbyCount}` : ''}` : standbyCount > 0 ? `<span class="muted">待命 ${standbyCount}</span>` : '<span class="muted">—</span>'}</td>`}
                   <td>
                     <div class="row-actions">
                       ${d.status === 'active'
@@ -864,19 +864,19 @@ async function updateExclusivePreference(control) {
   const tenant = state.context?.tenant;
   if (tenant?.userKind !== 'exclusive' || state.exclusivePending.has(tenant.id)) return;
   const tenantId = state.snap.role === 'platform' ? tenant.id : undefined;
-  const id = control.dataset.exclusiveCurrent;
+  const deviceId = control.dataset.exclusiveDevice;
   const pending = state.exclusivePending;
   const expected = state.exclusiveExpected;
   pending.add(tenant.id);
-  if (!id) expected.set(tenant.id, control.checked);
-  for (const el of document.querySelectorAll('[data-exclusive-current], [data-exclusive-auto-switch]')) {
+  if (!deviceId) expected.set(tenant.id, control.checked);
+  for (const el of document.querySelectorAll('[data-exclusive-device], [data-exclusive-auto-switch]')) {
     el.disabled = true;
   }
   let switched = false;
   try {
-    if (id) await api.setExclusiveCurrent(id, tenantId);
+    if (deviceId) await api.setExclusiveCurrent(control.value, deviceId, tenantId);
     else await api.setExclusiveAutoSwitch(control.checked, tenantId);
-    switched = !!id;
+    switched = !!deviceId;
   } catch (err) {
     expected.delete(tenant.id);
     if (pending === state.exclusivePending && state.context?.tenant.id === tenant.id) toast(err.message, 'error');
@@ -889,27 +889,23 @@ async function updateExclusivePreference(control) {
     expected.delete(tenant.id);
     if (pending === state.exclusivePending && state.context?.tenant.id === tenant.id) {
       render();
-      // Disabling the control dropped focus. A switched card's button is gone,
-      // so focus the new current card; otherwise return to the same control.
+      // Disabling the control dropped focus; return to the same control.
       const content = $('#portal-content');
       if (!content.contains(document.activeElement)) {
-        (switched ? content.querySelector('.exclusive-card.is-current')
-          : content.querySelector(id ? `[data-exclusive-current="${CSS.escape(id)}"]` : '[data-exclusive-auto-switch]'))?.focus();
+        content.querySelector(deviceId ? `[data-exclusive-device="${CSS.escape(deviceId)}"]` : '[data-exclusive-auto-switch]')?.focus();
       }
-      if (switched) toast('已切换当前账号', 'success');
+      if (switched) toast('已更换这台电脑使用的账号', 'success');
     }
   }
 }
 
 $('#portal-content').addEventListener('change', (e) => {
-  if (e.target.matches('[data-exclusive-auto-switch]')) updateExclusivePreference(e.target);
+  if (e.target.matches('[data-exclusive-auto-switch], [data-exclusive-device]')) updateExclusivePreference(e.target);
 });
 
 $('#portal-content').addEventListener('click', async (e) => {
   const snap = state.context;
   if (!snap) return;
-  const current = e.target.closest('[data-exclusive-current]');
-  if (current) return updateExclusivePreference(current);
   const act = e.target.closest('[data-p-action]');
   if (act) {
     if (act.dataset.pAction === 'grant') openGrantModal();

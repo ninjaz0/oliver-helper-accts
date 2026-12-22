@@ -42,35 +42,47 @@ export function exclusiveForUser(snap, tenantId, now = Date.now()) {
     a.tenantId === tenantId && a.status !== 'expired' && Date.parse(a.endsAt) > now);
 }
 
-export function isCurrentCard(card, tenant) {
-  return card.status === 'assigned' && (tenant?.exclusiveCurrentId
-    ? card.id === tenant.exclusiveCurrentId : card.isCurrent === true);
+/** The active computers that use this card. */
+export function exclusiveDevices(card, devices) {
+  return (devices || []).filter((d) => d.status === 'active' && d.exclusiveCurrentId === card.id);
 }
 
-// The current card first, then the order automatic switching tries.
-function byExclusiveOrder(tenant) {
-  return (a, b) => Number(isCurrentCard(b, tenant)) - Number(isCurrentCard(a, tenant)) ||
-    (Date.parse(a.endsAt) || Infinity) - (Date.parse(b.endsAt) || Infinity) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+// The order automatic switching tries.
+const byExclusiveOrder = (a, b) => (Date.parse(a.endsAt) || Infinity) - (Date.parse(b.endsAt) || Infinity) ||
+  (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
+/** Chooses the card of one computer. */
+export function exclusiveSelect(device, cards, now = Date.now(), busy = false) {
+  const current = cards.find((a) => a.id === device.exclusiveCurrentId);
+  const choices = cards.filter((a) => a === current || a.status === 'assigned').sort(byExclusiveOrder);
+  if (!choices.length) return '<span class="muted">暂无可用账号</span>';
+  return `<select class="select select--sm" data-exclusive-device="${esc(device.id)}" aria-label="${esc(device.name)} 使用的账号" ${busy ? 'disabled' : ''}>
+    ${current ? '' : '<option value="" selected disabled>请选择账号</option>'}
+    ${choices.map((a) => {
+      const empty = exclusiveExhausted(a, now);
+      const state = a.status !== 'assigned' ? ' · 不可用' : empty ? ' · 已耗尽' : '';
+      return `<option value="${esc(a.id)}" ${a === current ? 'selected' : state ? 'disabled' : ''}>${esc(a.email)} · ${esc(exclusivePlan(a))}${state}</option>`;
+    }).join('')}</select>${device.exclusiveAllExhausted ? '<div class="cell-error">额度已用完，暂无可用的替代账号</div>' : ''}`;
 }
 
-function portalCard(a, tenant, now, busy) {
-  const current = isCurrentCard(a, tenant);
+function portalCard(a, devices, now) {
+  const users = exclusiveDevices(a, devices);
   const empty = a.status === 'assigned' && exclusiveExhausted(a, now);
-  const exhausted = '<span class="badge badge--warn">已耗尽</span>';
-  return `<article class="exclusive-card${current ? ' is-current' : ''}"${current ? ` tabindex="-1" aria-label="${esc(a.email)} · 正在使用"` : ''}>
+  const badges = [
+    a.status === 'assigned' ? '' : `<span class="badge badge--warn">${a.status === 'quota_pending' ? '正在核验授权' : '等待管理员重新授权'}</span>`,
+    empty ? '<span class="badge badge--warn">已耗尽</span>' : '',
+    ...users.map((d) => `<span class="badge badge--success">${esc(d.name)}</span>`),
+  ].join('');
+  return `<article class="exclusive-card${users.length ? ' is-current' : ''}">
     <div class="exclusive-window__head"><strong>${esc(a.email)}</strong><span class="badge badge--brand">${esc(exclusivePlan(a))}</span></div>
-    ${current ? `<div class="exclusive-badges"><span class="badge badge--success">当前使用</span>${empty ? exhausted : ''}</div>`
-      : empty ? `<div>${exhausted}</div>`
-      : a.status === 'assigned'
-        ? `<button type="button" class="btn btn--sm" data-exclusive-current="${esc(a.id)}" ${busy ? 'disabled' : ''}>设为当前</button>`
-        : `<div><span class="badge badge--warn">${a.status === 'quota_pending' ? '正在核验授权' : '等待管理员重新授权'}</span></div>`}
+    <div class="exclusive-badges">${badges || '<span class="badge badge--neutral">没有电脑使用</span>'}</div>
     <div><div class="cell-main">剩余额度</div>${exclusiveQuota(a, now)}</div>
     <div class="cell-sub">${esc(fmtDateTime(a.endsAt))} 到期 · <time data-exclusive-expiry datetime="${esc(a.endsAt)}">${esc(fmtRemaining(a.endsAt, Math.floor(now / 1000) * 1000))}</time></div>
   </article>`;
 }
 
-export function exclusivePortal(cards, now = Date.now(), tenant = {}, busy = false) {
-  const ordered = cards.slice().sort(byExclusiveOrder(tenant));
+export function exclusivePortal(cards, now = Date.now(), tenant = {}, busy = false, devices = []) {
+  const ordered = cards.slice().sort(byExclusiveOrder);
   const plans = new Set(cards.filter((a) => a.status === 'assigned').map((a) => a.planType));
   const limit = plans.size === 1 && plans.has('pro') ? '周额度' : plans.size === 1 && plans.has('plus') ? '5 小时或周额度' : '额度';
   // Without a usable card there is nothing to switch between.
@@ -80,14 +92,13 @@ export function exclusivePortal(cards, now = Date.now(), tenant = {}, busy = fal
           ${tenant.exclusiveAutoSwitch ? 'checked' : ''} ${busy ? 'disabled' : ''}>
         <span>额度用完自动切换下一个账号</span>
       </label>
-      <p class="field__hint" id="exclusive-auto-help">当前账号${limit}用完时，自动切到下一个仍有额度的账号；额度未知的账号不会被选中；恢复后不会自动切回。</p>
-      ${tenant.exclusiveAllExhausted ? '<p class="cell-error" role="status">当前账号额度已用完，暂无已核实可用的替代账号。有账号恢复额度后会自动使用。</p>' : ''}
+      <p class="field__hint" id="exclusive-auto-help">每台电脑使用的账号${limit}用完时，各自切到下一个仍有额度的账号；额度未知的账号不会被选中；恢复后不会自动切回。</p>
     </div>` : '';
   return `<section class="panel"><div class="panel__head">
     <h2 class="panel__title">我的独享账号</h2><span class="field__hint">${cards.length} 个账号 · 本地时间</span></div>
     ${preferences}
     ${cards.length
-      ? `<div class="exclusive-cards">${ordered.map((a) => portalCard(a, tenant, now, busy)).join('')}</div>`
+      ? `<div class="exclusive-cards">${ordered.map((a) => portalCard(a, devices, now)).join('')}</div>`
       : '<div class="empty"><h3 class="empty__title">暂无可用的独享账号</h3><div class="empty__desc">请联系管理员开通账号。</div></div>'}
   </section>`;
 }

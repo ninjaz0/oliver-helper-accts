@@ -56,6 +56,9 @@ func (s *Store) applyUserKindTx(tx *sql.Tx, id string, in TenantInput, old strin
 			if _, err := tx.Exec(`UPDATE tenants SET user_kind='pool',exclusive_auto_switch=0,exclusive_current_id='' WHERE id=?`, id); err != nil {
 				return err
 			}
+			if _, err := tx.Exec(`UPDATE devices SET exclusive_current_id='' WHERE tenant_id=?`, id); err != nil {
+				return err
+			}
 		}
 		if in.ExclusiveAutoSwitch != nil && *in.ExclusiveAutoSwitch {
 			return errNotExclusive

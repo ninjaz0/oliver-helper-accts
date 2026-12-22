@@ -51,6 +51,8 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /agent/v1/state", wrap(s.handleAgentState))
 	mux.HandleFunc("POST /agent/v1/exclusive/current", wrap(s.handleAgentExclusive))
 	mux.HandleFunc("PUT /agent/v1/exclusive/auto-switch", wrap(s.handleAgentExclusive))
+	mux.HandleFunc("POST /agent/v1/exclusive/secret", wrap(s.handleAgentExclusiveSecret))
+	mux.HandleFunc("POST /agent/v1/exclusive/refresh", wrap(s.handleAgentExclusiveRefresh))
 	mux.HandleFunc("POST /agent/v1/budget-cleanup", wrap(s.handleBudgetCleanup))
 	mux.HandleFunc("POST /agent/v1/grants/switch", wrap(s.handleAgentGrantSwitch))
 	mux.HandleFunc("POST /agent/v1/lease/return", wrap(s.handleAgentLeaseReturnHTTP))
@@ -294,7 +296,7 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 	s.addAgentSwapState(resp, dev)
 	// Clients time expiry and quota resets against the server clock.
 	resp["serverTime"] = s.store.Now().UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)
-	state, err := s.store.ExclusiveState(dev.TenantID)
+	state, err := s.store.ExclusiveState(dev.TenantID, dev.ID)
 	if err != nil {
 		writeStoreErr(w, err)
 		return

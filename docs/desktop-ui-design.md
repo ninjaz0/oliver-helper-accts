@@ -932,7 +932,7 @@ animation: flow 1.2s linear infinite;
 
 ## 6. 三个窗口的布局
 
-### 6.1 托盘弹窗（宽 336 × 高度随内容，最大 560）
+### 6.1 托盘弹窗（宽 336 × 高度随内容，最大 640）
 
 ```
 ┌────────────────────────────────────────────┐ ← 外壳：--shell-bg；macOS 圆角 12
@@ -961,7 +961,7 @@ animation: flow 1.2s linear infinite;
 **外壳 `.popover`**
 
 ```css
-width: 336px; max-height: 560px; box-sizing: border-box; padding: 12px;
+width: 336px; max-height: 640px; box-sizing: border-box; padding: 12px;
 display: flex; flex-direction: column; gap: 12px;
 background: var(--shell-bg); border-radius: var(--r-window); overflow: hidden;
 ```
@@ -979,8 +979,10 @@ background: var(--shell-bg); border-radius: var(--r-window); overflow: hidden;
 - **头部在 macOS 上可拖动吗？不可以**，弹窗是贴着图标出现的。
 
 **账号卡** `flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;`
-- 弹窗本身最高 560，所以列表大约在第 6 行开始滚动。头部、提示、更新条越多，能放的行越少，这些都由 flex 自动计算。
+- 弹窗本身最高 640，所以列表大约在第 6 行开始滚动。头部、提示、更新条越多，能放的行越少，这些都由 flex 自动计算。
 - 滚动时分组标题吸顶：`position:sticky; top:-4px; background: var(--surface-1); z-index:1`。
+
+独享用户的账号卡改用[独享样稿](exclusive/prototype.html)的布局（`exclusive.js`、`.xc-*`），不显示「云端」「本机」分组，本机账号在设置窗中管理。
 
 **操作区**：`display:grid; grid-template-columns:1fr 1fr; gap:8px`，最多 2 个按钮，高 36，各带 16px 图标。按钮组合由 `view.actions` 决定：
 
@@ -1251,7 +1253,7 @@ macOS 弹窗如果 Wails 只提供通用的半透明材质，而不是 `.popover
 1. 窗口提前创建，并且**保持隐藏**。创建后不销毁，关闭只是隐藏。
 2. Go 生成页面 URL 时带上 `platform`、`theme`（实际设置值）和 `backdrop`。`solid` 时，原生窗口背景色设为当前主题的 canvas 色。
 3. `boot.js` 在 CSS 加载之前设置根属性，所以第一帧颜色就是对的。
-4. 页面拿到第一份 snapshot 并完成渲染后，调用 `Events.Emit("ui:ready", { height })`。弹窗的 `height` 是 `document.documentElement.scrollHeight`，上限 560。
+4. 页面拿到第一份 snapshot 并完成渲染后，调用 `Events.Emit("ui:ready", { height })`。弹窗的 `height` 是 `document.documentElement.scrollHeight`，上限 640。
 5. Go 收到后设置窗口大小，再 `Show()`。如果 500ms 内没收到 `ui:ready`，也直接显示，作为兜底。
 6. 弹窗内容高度变化时（提示、抽屉、更新条出现或消失），用 `ResizeObserver` 节流到一帧一次，发送 `ui:resize`。
    - macOS：窗口顶部贴着菜单栏，向下伸长。

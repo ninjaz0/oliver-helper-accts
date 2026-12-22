@@ -1,13 +1,14 @@
 // popover.js — tray popover (docs/desktop-ui-design.md §6.1).
 import {
   h, fill, brand, btn, call, on, reconcile, setDrawer, preserveFocus, spinner,
-  statusPill, budgetRows, exclusiveRows, accountRow, groupHeader, swapChip, confirmDrawer, swapDrawer,
+  statusPill, budgetRows, accountRow, groupHeader, swapChip, confirmDrawer, swapDrawer,
   NoticeQueue, noticeSlot, renderNoticeSlot, renderUpdateBar,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
   lifecycleOf, isReadOnly, accountsLocked, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitContent,
 } from './ui.js';
+import { createExclusiveCard } from './exclusive.js';
 
-const MAX_HEIGHT = 560;
+const MAX_HEIGHT = 640;
 const WIDTH = 336;
 
 const S = {
@@ -17,6 +18,7 @@ const S = {
 
 const session = createSession(render);
 const notices = new NoticeQueue(render);
+const exclusive = createExclusiveCard({ op, onError: (text) => notices.error(text), redraw: render });
 
 const pop = document.querySelector('.popover');
 const head = document.getElementById('head');
@@ -160,15 +162,18 @@ function renderCard(snap, v) {
   }
   const items = v.switcherItems || [];
   const cloud = items.filter((i) => i.source === 'cloud');
-  const local = items.filter((i) => i.source !== 'cloud');
+  const isExclusive = snap.enrolled && v.userKind === 'exclusive';
+  // The exclusive card fills this window; personal logins stay in settings.
+  const local = isExclusive ? [] : items.filter((i) => i.source !== 'cloud');
+  card.classList.toggle('is-exclusive', isExclusive);
   const nodes = [];
   if (!snap.enrolled) {
     nodes.push(h('div', { class: 'empty-state' },
       brand(40),
       h('div', { class: 'empty-state__title' }, '登录后即可使用云端账号'),
       local.length ? h('div', { class: 'empty-state__sub' }, '本机账号仍可在下方切换') : null));
-  } else if (v.userKind === 'exclusive') {
-    nodes.push(groupHeader('我的账号'), ...exclusiveRows(v, S.busy, op));
+  } else if (isExclusive) {
+    nodes.push(...exclusive.render(v, S.busy));
   } else {
     const chip = swapChip(v.swapControl, {
       disabled: !!S.busy || accountsLocked(v),
@@ -426,6 +431,7 @@ function onEscape() {
     closeDrawers();
     return;
   }
+  if (exclusive.escape()) return;
   call('close_window', { window: 'popover' }).catch(() => {});
 }
 
@@ -455,6 +461,7 @@ on('ui:shown', () => {
 });
 on('ui:hidden', () => {
   closeMenu();
+  exclusive.reset();
   closeDrawers();
   notices.clearTransient();
   if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();

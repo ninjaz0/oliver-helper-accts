@@ -529,19 +529,35 @@ func TestDesktopShowsOneRecoveryAction(t *testing.T) {
 	}
 }
 
-// A fresh login starts with the stopped intent until its next state read
-// sets hosting; only a stop or a personal switch is a pause.
-func TestExclusivePausedAfterLogin(t *testing.T) {
+func TestExclusiveCardOwnsTheAccountActions(t *testing.T) {
+	s := LocalSnapshot{Enrolled: true, ConnectionState: "online", ExclusiveState: &store.ExclusiveState{
+		UserKind: store.UserKindExclusive, ExclusiveCurrentID: "a",
+		ExclusiveAccounts: []store.ExclusiveCard{{ID: "a", Email: "a@example.test", IsCurrent: true}, {ID: "b", Email: "b@example.test"}},
+	}}
+	s.Lifecycle.ProtocolVersion, s.Lifecycle.Intent = 2, "auto"
+	v := BuildSnapshotView(s, time.Now())
+	if len(v.PrimaryActions) != 0 || !v.ExclusiveSwitching {
+		t.Fatal(v.PrimaryActions, v.ExclusiveSwitching)
+	}
+	s.Grant = GrantSnapshot{GrantID: "g", Mode: "share", Email: "a@example.test"}
+	s.ActiveAccount = ActiveAccountRef{Source: "cloud", ID: "g"}
+	if v = BuildSnapshotView(s, time.Now()); len(v.PrimaryActions) != 0 || v.ExclusiveSwitching || v.InstalledEmail != "a@example.test" {
+		t.Fatal(v.PrimaryActions, v.ExclusiveSwitching, v.InstalledEmail)
+	}
+	s.ConnectionState = "revoked"
+	if v = BuildSnapshotView(s, time.Now()); len(v.PrimaryActions) != 1 || v.PrimaryActions[0].ID != "login" {
+		t.Fatal("login action removed", v.PrimaryActions)
+	}
+}
+
+// A login, a stop and a switch to a personal login all wait for the user.
+func TestExclusivePausedUntilSignIn(t *testing.T) {
 	s := LocalSnapshot{Enrolled: true, ExclusiveState: &store.ExclusiveState{UserKind: store.UserKindExclusive}}
 	s.Lifecycle.Intent = "stopped"
 	if !BuildSnapshotView(s, time.Now()).ExclusivePaused {
 		t.Fatal("stopped device not shown as paused")
 	}
-	s.ExclusiveLoginPending = true
-	if BuildSnapshotView(s, time.Now()).ExclusivePaused {
-		t.Fatal("fresh login shown as paused")
-	}
-	s.Lifecycle.Intent, s.ExclusiveLoginPending = "auto", false
+	s.Lifecycle.Intent = "auto"
 	if BuildSnapshotView(s, time.Now()).ExclusivePaused {
 		t.Fatal("hosting device shown as paused")
 	}

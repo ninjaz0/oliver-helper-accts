@@ -51,7 +51,7 @@ var CoreMethods = []string{
 	"pull_now",
 	"switch_account",
 	"remove_personal_slot",
-	"request_swap", "set_exclusive_current", "set_exclusive_auto_switch",
+	"request_swap", "set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "refresh_exclusive",
 	"voluntary_return",
 	"renew_cert",
 	"restore_personal",
@@ -156,7 +156,6 @@ type Core struct {
 	budgetStateFresh       bool
 	swapState              RemoteSwapState
 	exclusive              *store.ExclusiveState
-	exclusiveLogin         bool
 	serverSkew             time.Duration // server minus local clock, from the last state read
 	serverSkewKnown        bool
 	logs                   []LocalLogEntry

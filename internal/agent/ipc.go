@@ -144,8 +144,6 @@ type LocalSnapshot struct {
 	View             SnapshotView               `json:"view"`
 
 	UsageCheckPending bool `json:"usageCheckPending,omitempty"`
-	// A fresh exclusive login that has not yet chosen its hosting intent.
-	ExclusiveLoginPending bool `json:"exclusiveLoginPending,omitempty"`
 }
 
 // LocalIPCServer hosts a 0600 same-UID Unix Domain Socket controlling one resident Daemon.
@@ -539,7 +537,6 @@ func (c *Core) refreshCloudGrants(ctx context.Context) (bool, error) {
 		c.cloudGrants = []store.DeviceGrantView{}
 		c.swapState = RemoteSwapState{}
 		c.exclusive = nil
-		c.exclusiveLogin = false
 		c.budgets, c.budgetCleanup = nil, nil
 		switch c.connectionState {
 		case "disconnected", "unenrolled", "":
@@ -636,7 +633,6 @@ func (c *Core) handleDaemonEvent(gen uint64, ev DaemonEvent) {
 		c.cloudGrants = []store.DeviceGrantView{}
 		c.swapState = RemoteSwapState{}
 		c.exclusive = nil
-		c.exclusiveLogin = false
 		c.budgets, c.budgetCleanup = nil, nil
 		c.lastError = ev.Detail
 		c.appendLogLocked("revoked", ev.Detail)
@@ -706,16 +702,13 @@ func (c *Core) forgetStopReceipt() {
 	}
 }
 
-// A fresh exclusive login opts into following the server selection. Pool
-// clients only read the list and still require an explicit selection.
+// A fresh login only reads the account list. An exclusive user installs a
+// card on this computer explicitly, like a pool user who selects a grant.
 func (c *Core) refreshAfterLogin(ctx context.Context) {
-	c.mu.Lock()
-	c.exclusiveLogin = true
-	c.mu.Unlock()
-	// A new login is a new choice, even for a user converted later.
+	// Hold even a hosting intent left over from the previous login.
 	c.lifeMu.Lock()
-	if c.life.ExclusiveHold {
-		c.life.ExclusiveHold = false
+	if !c.life.ExclusiveHold {
+		c.life.ExclusiveHold = true
 		if err := c.saveLife(); err != nil {
 			c.mu.Lock()
 			c.lastError = UserErrorText(err.Error())
@@ -728,8 +721,6 @@ func (c *Core) refreshAfterLogin(ctx context.Context) {
 	cancel()
 	if err != nil {
 		c.triggerGrantsRefresh()
-	} else {
-		c.followExclusiveLocked()
 	}
 }
 
@@ -980,7 +971,7 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 	// A slow inventory probe must not republish a grant retired meanwhile.
 	c.mu.Lock()
 	cloudGrants := append([]store.DeviceGrantView{}, c.cloudGrants...)
-	exclusive, loginPending := c.exclusive, c.exclusiveLogin
+	exclusive := c.exclusive
 	skew, skewKnown := c.serverSkew, c.serverSkewKnown
 	budgets := slices.Clone(c.budgets)
 	budgetCleaned := st.GrantID != "" && c.budgetCleanedGrant == st.GrantID
@@ -1027,7 +1018,6 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 		len(cloudGrants) == 0 && slices.ContainsFunc(budgets, func(b RemoteBudget) bool { return b.State == "enforce" && b.Status == "ok" }) {
 		snap.CloudListHint = "请先在用户门户为这台设备分配授权，再开启托管。"
 	}
-	snap.ExclusiveLoginPending = loginPending
 	snap.View = BuildSnapshotView(snap, time.Now())
 	if skewKnown {
 		snap.View.ServerTime = time.Now().Add(skew).UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)
@@ -1060,6 +1050,19 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		return c.hello(raw)
 	case "get_snapshot":
 		return c.Snapshot(), nil
+	case "exclusive_secret", "refresh_exclusive":
+		// These change nothing on this computer, so they neither queue behind
+		// an account switch nor wait for a conflict to be resolved.
+		c.lifeMu.Lock()
+		err := c.usableLocked()
+		c.lifeMu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		if method == "exclusive_secret" {
+			return c.exclusiveSecret(ctx, raw)
+		}
+		return c.refreshExclusive(ctx, raw)
 
 	case "check_update", "apply_update":
 		if err := c.allowChange(method); err != nil {
@@ -1222,7 +1225,6 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		c.cloudGrants = []store.DeviceGrantView{}
 		c.swapState = RemoteSwapState{}
 		c.exclusive = nil
-		c.exclusiveLogin = false
 		c.budgets, c.budgetCleanup = nil, nil
 		c.connectionState = "disconnected"
 		c.lastError = ""
@@ -1336,7 +1338,6 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		c.cloudGrants = []store.DeviceGrantView{}
 		c.swapState = RemoteSwapState{}
 		c.exclusive = nil
-		c.exclusiveLogin = false
 		c.budgets, c.budgetCleanup = nil, nil
 		c.connectionState = "disconnected"
 		c.lastError = ""
@@ -1844,7 +1845,6 @@ func (c *Core) handleLogoutOrResetLocked(ctx context.Context, isLogout bool) (an
 	c.cloudGrants = []store.DeviceGrantView{}
 	c.swapState = RemoteSwapState{}
 	c.exclusive = nil
-	c.exclusiveLogin = false
 	c.budgets, c.budgetCleanup = nil, nil
 	c.connectionState = "unenrolled"
 	c.lastError = ""

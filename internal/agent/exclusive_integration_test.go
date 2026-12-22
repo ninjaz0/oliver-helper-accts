@@ -28,6 +28,7 @@ type exclusiveGateway struct {
 	offset         *atomic.Int64
 	tenant         string
 	path, personal string
+	dir            string
 	ctx            context.Context
 }
 
@@ -36,6 +37,23 @@ func (g *exclusiveGateway) call(t *testing.T, method, body string) {
 	if _, err := g.core.Call(g.ctx, method, json.RawMessage(body)); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// signIn logs in and installs a card the way the desktop shell does. The
+// login alone must leave this computer on its personal account.
+func (g *exclusiveGateway) signIn(t *testing.T, id string) {
+	t.Helper()
+	g.call(t, "login", `{"username":"demo","password":"password-managed-1"}`)
+	for range 3 {
+		g.core.TriggerGrantsRefresh()
+		time.Sleep(50 * time.Millisecond)
+	}
+	s := g.core.Snapshot()
+	if data, _ := os.ReadFile(g.path); string(data) != g.personal || s.ConnectionState != "disconnected" || !s.View.ExclusivePaused || len(s.View.ExclusiveAccounts) == 0 {
+		t.Fatalf("login installed a card by itself: state=%s disk=%s", s.ConnectionState, data)
+	}
+	g.call(t, "set_hosting_intent", `{"intent":"auto"}`)
+	g.call(t, "set_exclusive_current", `{"id":"`+id+`"}`)
 }
 
 // wait for a card on disk, or for the personal login when account is "".
@@ -159,6 +177,7 @@ func newExclusiveGateway(t *testing.T, cards ...string) (*exclusiveGateway, []st
 	t.Setenv("OLIVER_ACCTS_SERVER_URL", ts.URL)
 	t.Setenv("OLIVER_ACCTS_CA", writeCertPEM(t, ts))
 	home, dir := t.TempDir(), t.TempDir()
+	g.dir = dir
 	g.path = filepath.Join(home, "auth.json")
 	g.personal = `{"auth_mode":"chatgpt","tokens":{"access_token":"personal-at","refresh_token":"personal-rt","account_id":"personal"}}`
 	check(os.WriteFile(g.path, []byte(g.personal), 0600))
@@ -182,7 +201,7 @@ func newExclusiveGateway(t *testing.T, cards ...string) (*exclusiveGateway, []st
 func TestExclusiveLifecycleGateway(t *testing.T) {
 	g, ids := newExclusiveGateway(t, "first", "second")
 	a, b := ids[0], ids[1]
-	g.call(t, "login", `{"username":"demo","password":"password-managed-1"}`)
+	g.signIn(t, a)
 	g.wait(t, a, "first")
 	g.call(t, "set_exclusive_auto_switch", `{"enabled":true}`)
 	if !g.core.Snapshot().View.ExclusiveAutoSwitch {
@@ -203,7 +222,7 @@ func TestExclusiveLifecycleGateway(t *testing.T) {
 func TestExclusivePersonalSwitchHoldsDevice(t *testing.T) {
 	g, ids := newExclusiveGateway(t, "first", "second")
 	a, b := ids[0], ids[1]
-	g.call(t, "login", `{"username":"demo","password":"password-managed-1"}`)
+	g.signIn(t, a)
 	g.wait(t, a, "first")
 	slots := g.core.Snapshot().PersonalAccounts
 	if len(slots) != 1 {
@@ -214,8 +233,9 @@ func TestExclusivePersonalSwitchHoldsDevice(t *testing.T) {
 	if !g.core.Snapshot().View.ExclusivePaused {
 		t.Fatal("paused device not shown as paused")
 	}
+	device := g.core.Snapshot().Config.DeviceID
 	// The portal selects another card, and the scheduler keeps evaluating.
-	if err := g.db.SetExclusiveCurrent(g.tenant, b, "tenant"); err != nil {
+	if err := g.db.SetExclusiveCurrent(g.tenant, device, b, "tenant"); err != nil {
 		t.Fatal(err)
 	}
 	if err := g.db.SetExclusiveAutoSwitch(g.tenant, true, "tenant"); err != nil {
@@ -241,7 +261,7 @@ func TestExclusivePersonalSwitchHoldsDevice(t *testing.T) {
 	if standby == "" {
 		t.Fatal("new card not listed as paused", g.core.Snapshot().CloudGrants)
 	}
-	g.call(t, "switch_account", `{"source":"cloud","id":"`+standby+`"}`)
+	g.call(t, "set_exclusive_current", `{"id":"`+b+`"}`)
 	g.wait(t, b, "second")
 	if g.core.Snapshot().View.ExclusivePaused {
 		t.Fatal("hosting device still shown as paused")
@@ -253,7 +273,7 @@ func TestExclusivePersonalSwitchHoldsDevice(t *testing.T) {
 func TestExclusiveSelectionStartsIdleDevice(t *testing.T) {
 	g, ids := newExclusiveGateway(t, "first", "second")
 	a, b := ids[0], ids[1]
-	g.call(t, "login", `{"username":"demo","password":"password-managed-1"}`)
+	g.signIn(t, a)
 	g.wait(t, a, "first")
 	g.waitAck(t, a)
 	// Without automatic switching, an expired card leaves the device idle.
@@ -281,5 +301,49 @@ func TestExclusiveSelectionStartsIdleDevice(t *testing.T) {
 	g.wait(t, "", "personal")
 	if !g.core.Snapshot().View.ExclusivePaused {
 		t.Fatal("stopped device not shown as paused")
+	}
+	// Signing in again after a stop needs only one selection.
+	g.call(t, "set_hosting_intent", `{"intent":"auto"}`)
+	g.call(t, "set_exclusive_current", `{"id":"`+b+`"}`)
+	g.wait(t, b, "second")
+}
+
+// The window gets one field at a time; nothing private enters a snapshot,
+// the logs or the state directory.
+func TestExclusiveSecretStaysInMemory(t *testing.T) {
+	g, ids := newExclusiveGateway(t, "first")
+	g.signIn(t, ids[0])
+	g.wait(t, ids[0], "first")
+	read := func(field string) store.ExclusiveSecret {
+		t.Helper()
+		out, err := g.core.Call(g.ctx, "exclusive_secret", json.RawMessage(`{"id":"`+ids[0]+`","field":"`+field+`"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.(store.ExclusiveSecret)
+	}
+	if p := read("password"); p.Value != "fake-password" {
+		t.Fatal("wrong password")
+	}
+	if c := read("code"); len(c.Value) != 6 || c.ExpiresInMs <= 0 {
+		t.Fatal("wrong code")
+	}
+	for _, bad := range []string{`{}`, `{"id":"` + ids[0] + `"}`, `{"id":"` + ids[0] + `","field":"totpSecret"}`, `{"id":"other","field":"code"}`} {
+		if _, err := g.core.Call(g.ctx, "exclusive_secret", json.RawMessage(bad)); err == nil {
+			t.Fatal("accepted", bad)
+		}
+	}
+	g.call(t, "refresh_exclusive", `{"id":"`+ids[0]+`"}`)
+	snap, _ := json.Marshal(g.core.Snapshot())
+	files := string(snap)
+	err := filepath.WalkDir(g.dir, func(path string, d os.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			data, _ := os.ReadFile(path)
+			files += string(data)
+		}
+		return nil
+	})
+	if err != nil || strings.Contains(files, "fake-password") || strings.Contains(files, "JBSWY3DPEHPK3PXP") {
+		t.Fatal("private field kept on this computer", err)
 	}
 }

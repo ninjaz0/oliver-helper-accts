@@ -152,7 +152,10 @@ func cloudChoice(method string, raw json.RawMessage) bool {
 		return true
 	}
 	var p struct{ Source, ID string }
-	return method == "switch_account" && json.Unmarshal(raw, &p) == nil && p.Source == "cloud" && p.ID != ""
+	if json.Unmarshal(raw, &p) != nil || p.ID == "" {
+		return false
+	}
+	return method == "set_exclusive_current" || method == "switch_account" && p.Source == "cloud"
 }
 
 // choiceIntent is the hosting intent the macOS shell records before an

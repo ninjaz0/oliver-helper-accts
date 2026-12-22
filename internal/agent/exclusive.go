@@ -14,12 +14,12 @@ import (
 )
 
 // Idle devices learn about late assignments via the existing presence read.
-// Only a fresh login can set hosting intent. A stopped device stays stopped,
-// and so does a device whose user switched to a personal login.
+// Following resumes only a computer that its user signed in: a stopped device
+// stays stopped, and so does one switched to a personal login.
 func (c *Core) followExclusive(ctx context.Context) {
 	// Pool users have nothing to follow; never queue behind a long operation.
 	c.mu.Lock()
-	skip := c.exclusive == nil && !c.exclusiveLogin
+	skip := c.exclusive == nil
 	c.mu.Unlock()
 	// A login, switch or restart in progress holds opMu. The next state
 	// read retries, so this never queues behind it.
@@ -34,28 +34,14 @@ func (c *Core) followExclusive(ctx context.Context) {
 
 func (c *Core) followExclusiveLocked() {
 	c.mu.Lock()
-	fresh := c.exclusiveLogin
-	c.exclusiveLogin = false
-	exclusive := c.exclusive != nil && !c.LegacyV1 && c.isEnrolledLocked()
-	ready := exclusive && c.connectionState == "disconnected" && len(c.cloudGrants) == 1 &&
+	ready := c.exclusive != nil && !c.LegacyV1 && c.isEnrolledLocked() && c.connectionState == "disconnected" && len(c.cloudGrants) == 1 &&
 		c.cloudGrants[0].Status == "active" && c.cloudGrants[0].Kind == store.GrantShare && c.cloudGrants[0].AccountID == c.exclusive.ExclusiveCurrentID
 	c.mu.Unlock()
-	if !exclusive || c.HostMode == "none" || c.allowChange("connect") != nil {
+	if !ready || c.HostMode == "none" || c.allowChange("connect") != nil {
 		return
 	}
 	c.lifeMu.Lock()
-	if fresh && c.life.Op == nil && c.life.TargetGrant == nil {
-		c.life.Intent = "session"
-		if c.HostMode == "background" {
-			c.life.Intent = "auto"
-		}
-		c.life.Epoch++
-		if err := c.saveLife(); err != nil {
-			c.lifeMu.Unlock()
-			return
-		}
-	}
-	start := ready && c.permitted() && c.life.TargetGrant == nil && c.desk.phase == "" && !c.life.ExclusiveHold
+	start := c.permitted() && c.life.TargetGrant == nil && c.desk.phase == "" && !c.life.ExclusiveHold
 	c.lifeMu.Unlock()
 	if start {
 		if _, err := c.selectCloud(""); err != nil {
@@ -66,78 +52,174 @@ func (c *Core) followExclusiveLocked() {
 	}
 }
 
+// exclusiveRequest sends one request about the user's cards and decodes a
+// successful reply into out. Errors are ready to show.
+func (c *Core) exclusiveRequest(ctx context.Context, verb, path string, body, out any) error {
+	c.mu.Lock()
+	if !c.isEnrolledLocked() {
+		c.mu.Unlock()
+		return errors.New("请先登录")
+	}
+	srv := c.cfg.ServerURL
+	hc, _, err := c.buildClientLocked()
+	c.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	defer hc.CloseIdleConnections()
+	data, _ := json.Marshal(body)
+	req, err := http.NewRequestWithContext(ctx, verb, strings.TrimRight(srv, "/")+"/agent/v1/exclusive/"+path, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := hc.Do(req)
+	if err != nil {
+		return errors.New("网络连接失败，请稍后重试")
+	}
+	defer res.Body.Close()
+	if res.StatusCode == http.StatusOK {
+		if out != nil && json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(out) != nil {
+			return errors.New("服务器响应无效，请稍后重试")
+		}
+		return nil
+	}
+	c.triggerGrantsRefresh()
+	var reply struct {
+		Error string `json:"error"`
+	}
+	_ = json.NewDecoder(io.LimitReader(res.Body, 4<<10)).Decode(&reply)
+	switch msg := UserErrorText(reply.Error); {
+	case res.StatusCode == http.StatusUnauthorized:
+		return errStateUnauthorized
+	case msg != "":
+		return errors.New(msg)
+	case res.StatusCode == http.StatusForbidden:
+		return errors.New("账号已停用或设备已失效，请联系管理员")
+	default:
+		return errors.New("账号状态已变化，操作失败，请刷新后重试")
+	}
+}
+
+func exclusiveID(raw json.RawMessage) (string, error) {
+	var p struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(raw, &p) != nil || strings.TrimSpace(p.ID) == "" {
+		return "", errors.New("请选择独享账号")
+	}
+	return strings.TrimSpace(p.ID), nil
+}
+
+// exclusiveSecret passes one login field from the server to the window that
+// asked. It is never stored, logged, or added to a snapshot.
+func (c *Core) exclusiveSecret(ctx context.Context, raw json.RawMessage) (any, error) {
+	id, err := exclusiveID(raw)
+	if err != nil {
+		return nil, err
+	}
+	var p struct {
+		Field string `json:"field"`
+	}
+	if json.Unmarshal(raw, &p) != nil || p.Field != store.ExclusiveFieldPassword && p.Field != store.ExclusiveFieldCode {
+		return nil, errors.New("请选择要查看的资料")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	var out store.ExclusiveSecret
+	err = c.exclusiveRequest(ctx, http.MethodPost, "secret", map[string]string{"id": id, "field": p.Field}, &out)
+	if err == nil && out.Value == "" {
+		err = errors.New("服务器响应无效，请稍后重试")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *Core) refreshExclusive(ctx context.Context, raw json.RawMessage) (any, error) {
+	id, err := exclusiveID(raw)
+	if err != nil {
+		return nil, err
+	}
+	rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if err = c.exclusiveRequest(rctx, http.MethodPost, "refresh", map[string]string{"id": id}, nil); err != nil {
+		return nil, err
+	}
+	if _, err := c.refreshCloudGrants(ctx); err != nil {
+		c.triggerGrantsRefresh()
+	}
+	return c.publishSnapshot(), nil
+}
+
+func (c *Core) publishSnapshot() LocalSnapshot {
+	snap := c.Snapshot()
+	c.emit("snapshot", snap)
+	return snap
+}
+
+// changeExclusive never installs credentials or changes a current marker from
+// the reply of the change itself; it reads the state again.
 func (c *Core) changeExclusive(ctx context.Context, method string, raw json.RawMessage) (any, error) {
-	verb, path := http.MethodPost, "current"
-	var body any
+	rctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
 	if method == "set_exclusive_auto_switch" {
-		verb, path = http.MethodPut, "auto-switch"
 		var p struct {
 			Enabled *bool `json:"enabled"`
 		}
 		if json.Unmarshal(raw, &p) != nil || p.Enabled == nil {
 			return nil, errors.New("请选择是否自动切换账号")
 		}
-		body = p
-	} else {
-		var p struct {
-			ID string `json:"id"`
+		if err := c.exclusiveRequest(rctx, http.MethodPut, "auto-switch", p, nil); err != nil {
+			return nil, err
 		}
-		if json.Unmarshal(raw, &p) != nil || strings.TrimSpace(p.ID) == "" {
-			return nil, errors.New("请选择独享账号")
+		if _, err := c.refreshCloudGrants(ctx); err != nil {
+			c.triggerGrantsRefresh()
+		} else {
+			// dispatch already holds opMu, so followExclusive would skip.
+			c.followExclusiveLocked()
 		}
-		body = p
+		return c.publishSnapshot(), nil
+	}
+	id, err := exclusiveID(raw)
+	if err != nil {
+		return nil, err
+	}
+	// The shell sets the hosting intent before it calls this method.
+	c.lifeMu.Lock()
+	allowed := c.permitted()
+	c.lifeMu.Unlock()
+	if !allowed {
+		return nil, errors.New("请先明确开启托管并处理待办")
+	}
+	if err := c.exclusiveRequest(rctx, http.MethodPost, "current", map[string]string{"id": id}, nil); err != nil {
+		return nil, err
+	}
+	if _, err := c.refreshCloudGrants(ctx); err != nil {
+		c.triggerGrantsRefresh()
+		return nil, errors.New("已选择账号，但暂时无法开始上号，请稍后重试")
 	}
 	c.mu.Lock()
-	if !c.isEnrolledLocked() {
-		c.mu.Unlock()
-		return nil, errors.New("请先登录")
+	grant := ""
+	for _, g := range c.cloudGrants {
+		if g.AccountID == id && selectableGrant(g) {
+			grant = g.ID
+		}
 	}
-	srv := c.cfg.ServerURL
-	hc, _, err := c.buildClientLocked()
+	idle := c.connectionState == "disconnected"
 	c.mu.Unlock()
-	if err != nil {
-		return nil, err
-	}
-	defer hc.CloseIdleConnections()
-	data, _ := json.Marshal(body)
-	rctx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(rctx, verb, strings.TrimRight(srv, "/")+"/agent/v1/exclusive/"+path, bytes.NewReader(data))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	res, err := hc.Do(req)
-	if err != nil {
-		return nil, errors.New("网络连接失败，请稍后重试")
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		c.triggerGrantsRefresh()
-		var reply struct {
-			Error string `json:"error"`
-		}
-		_ = json.NewDecoder(io.LimitReader(res.Body, 4<<10)).Decode(&reply)
-		switch msg := UserErrorText(reply.Error); {
-		case res.StatusCode == http.StatusUnauthorized:
-			return nil, errStateUnauthorized
-		case msg != "":
-			return nil, errors.New(msg)
-		case res.StatusCode == http.StatusForbidden:
-			return nil, errors.New("账号已停用或设备已失效，请联系管理员")
-		default:
-			return nil, errors.New("账号状态已变化，操作失败，请刷新后重试")
+	switch {
+	case !idle:
+		// The live stream installs the server's new selection.
+	case grant == "":
+		return nil, errors.New("账号正在准备，请稍后重试")
+	default:
+		// A stopped or personal computer starts on this card now, not at the
+		// next poll.
+		if _, err := c.selectCloud(grant); err != nil {
+			return nil, err
 		}
 	}
-	// Never install credentials or change a current marker from the HTTP reply.
-	if _, err = c.refreshCloudGrants(ctx); err != nil {
-		c.triggerGrantsRefresh()
-	} else if ctx.Err() == nil {
-		// A disconnected device starts on the new card now, not at the next
-		// poll. dispatch already holds opMu, so followExclusive would skip.
-		c.followExclusiveLocked()
-	}
-	snap := c.Snapshot()
-	c.emit("snapshot", snap)
-	return snap, nil
+	return c.publishSnapshot(), nil
 }

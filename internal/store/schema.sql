@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS tenants (
     expires_at INTEGER NOT NULL DEFAULT 0,
     user_kind TEXT NOT NULL DEFAULT 'pool' CHECK(user_kind IN ('exclusive','pool')),
     exclusive_auto_switch INTEGER NOT NULL DEFAULT 0,
+    -- Retired: 0.5.0 shared one selection between all of a user's devices.
     exclusive_current_id TEXT NOT NULL DEFAULT '',
     access_mode TEXT NOT NULL DEFAULT 'pool_free' CHECK(access_mode IN ('single','pool_free','pool_managed')),
     single_account_id TEXT NOT NULL DEFAULT '',
@@ -112,6 +113,8 @@ CREATE TABLE IF NOT EXISTS devices (
     device_seq INTEGER NOT NULL DEFAULT 0,
     dispatch_enabled INTEGER NOT NULL DEFAULT 1,
     excluded_account_id TEXT NOT NULL DEFAULT '',
+    -- The exclusive card this computer uses; '' until one is first delivered.
+    exclusive_current_id TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','revoked')),
     last_seen_at INTEGER NOT NULL DEFAULT 0,
     last_client_seen_at INTEGER NOT NULL DEFAULT 0,

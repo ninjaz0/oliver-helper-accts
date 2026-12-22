@@ -205,7 +205,9 @@ func requireExclusiveActor(tx *sql.Tx, tenant, actor string) error {
 	return nil
 }
 
-func (s *Store) SetExclusiveCurrent(tenant, id, actor string) error {
+// SetExclusiveCurrent selects the card one computer uses. The owner's other
+// computers keep theirs.
+func (s *Store) SetExclusiveCurrent(tenant, device, id, actor string) error {
 	s.exclusiveMu.Lock()
 	defer s.exclusiveMu.Unlock()
 	tx, err := s.db.Begin()
@@ -215,6 +217,14 @@ func (s *Store) SetExclusiveCurrent(tenant, id, actor string) error {
 	defer tx.Rollback()
 	now := s.Now().Unix()
 	if err = requireExclusiveActor(tx, tenant, actor); err != nil {
+		return err
+	}
+	var name string
+	err = tx.QueryRow(`SELECT name FROM devices WHERE id=? AND tenant_id=? AND status='active'`, device, tenant).Scan(&name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: 设备不存在或已失效，请刷新后重试", ErrNotFound)
+	}
+	if err != nil {
 		return err
 	}
 	a, err := scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=? AND tenant_id=?`, id, tenant), now)
@@ -228,10 +238,10 @@ func (s *Store) SetExclusiveCurrent(tenant, id, actor string) error {
 	if a.ATExpiresAt <= now {
 		return fmt.Errorf("%w: 该账号授权正在续签，请稍后再试", ErrConflict)
 	}
-	if _, err = tx.Exec(`UPDATE tenants SET exclusive_current_id=? WHERE id=?`, id, tenant); err != nil {
+	if _, err = tx.Exec(`UPDATE devices SET exclusive_current_id=? WHERE id=?`, id, device); err != nil {
 		return err
 	}
-	if err = s.recordAuditTx(tx, tenant, actor, "exclusive.current_set", "exclusive", id, "已设为当前账号", now); err != nil {
+	if err = s.recordAuditTx(tx, tenant, actor, "exclusive.current_set", "exclusive", id, "已设为「"+name+"」的当前账号", now); err != nil {
 		return err
 	}
 	return s.commitExclusive(tx, tenant, "", true)
@@ -285,10 +295,12 @@ func (s *Store) EvaluateExclusive(tenant string) error {
 
 // BEGIN IMMEDIATE serializes evaluation with manual changes and quota writes.
 // Read the switch, owner, current ID and candidate set inside that transaction.
+// Each computer is evaluated on its own selection.
 // The result reports whether the stored selection changed.
-func (s *Store) evaluateExclusiveTx(tx *sql.Tx, tenant string, now int64) (bool, error) {
+func (s *Store) evaluateExclusiveTx(tx *sql.Tx, tenant, device string, now int64) (bool, error) {
 	var stored string
-	err := tx.QueryRow(`SELECT exclusive_current_id FROM tenants WHERE id=? AND user_kind='exclusive' AND exclusive_auto_switch=1 AND status='active'`, tenant).Scan(&stored)
+	err := tx.QueryRow(`SELECT d.exclusive_current_id FROM devices d JOIN tenants t ON t.id=d.tenant_id
+ WHERE d.id=? AND t.id=? AND d.status='active' AND t.user_kind='exclusive' AND t.exclusive_auto_switch=1 AND t.status='active'`, device, tenant).Scan(&stored)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -305,18 +317,18 @@ func (s *Store) evaluateExclusiveTx(tx *sql.Tx, tenant string, now int64) (bool,
 	if next == stored || next == "" {
 		return false, nil
 	}
-	if err = requireOne(tx.Exec(`UPDATE tenants SET exclusive_current_id=? WHERE id=? AND exclusive_current_id=? AND exclusive_auto_switch=1`, next, tenant, stored)); err != nil {
+	if err = requireOne(tx.Exec(`UPDATE devices SET exclusive_current_id=? WHERE id=? AND exclusive_current_id=?`, next, device, stored)); err != nil {
 		return false, err
 	}
 	if c.next == "" {
 		if stored == "" {
 			return true, nil // a first selection is not a switch
 		}
-		return true, s.recordAuditTx(tx, tenant, "scheduler", "exclusive.auto_switch", "exclusive", next, fmt.Sprintf("from=%s to=%s 原因=%s", stored, next, lostReason(cards, stored)), now)
+		return true, s.recordAuditTx(tx, tenant, "scheduler", "exclusive.auto_switch", "exclusive", next, fmt.Sprintf("device=%s from=%s to=%s 原因=%s", device, stored, next, lostReason(cards, stored)), now)
 	}
 	from := c.current
 	if c.reason == "账号到期" {
 		from = stored
 	}
-	return true, s.recordAuditTx(tx, tenant, "scheduler", "exclusive.auto_switch", "exclusive", next, fmt.Sprintf("from=%s to=%s 原因=%s", from, next, c.reason), now)
+	return true, s.recordAuditTx(tx, tenant, "scheduler", "exclusive.auto_switch", "exclusive", next, fmt.Sprintf("device=%s from=%s to=%s 原因=%s", device, from, next, c.reason), now)
 }

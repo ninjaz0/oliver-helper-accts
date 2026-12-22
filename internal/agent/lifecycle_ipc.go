@@ -43,9 +43,10 @@ func (c *Core) canResume(cfg UIConfig) bool {
 	t := c.life.TargetGrant
 	return c.permitted() && t != nil && t.ServerURL == cfg.ServerURL && t.TenantID != "" && (cfg.TenantID == "" || cfg.TenantID == t.TenantID) && t.DeviceID != "" && t.DeviceID == cfg.DeviceID && t.GrantID != "" && (t.Mode == "share" || t.Mode == "lease")
 }
-func (c *Core) allowChange(method string) error {
-	c.lifeMu.Lock()
-	defer c.lifeMu.Unlock()
+
+// usableLocked reports a core that is read-only or not attached yet. The
+// caller holds lifeMu.
+func (c *Core) usableLocked() error {
 	if c.invalidLife {
 		return errors.New(badState)
 	}
@@ -54,6 +55,14 @@ func (c *Core) allowChange(method string) error {
 	}
 	if c.HostMode == "session" && !c.parent.Load() {
 		return ErrCoreNotReady
+	}
+	return nil
+}
+func (c *Core) allowChange(method string) error {
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	if err := c.usableLocked(); err != nil {
+		return err
 	}
 	if c.LegacyV1 {
 		return nil
@@ -263,9 +272,6 @@ func (c *Core) returnCurrent(ctx context.Context) (any, error) {
 	return res.Snapshot, nil
 }
 func (c *Core) stopHosting(ctx context.Context, id, reason string, retry bool) (StopResult, error) {
-	c.mu.Lock()
-	c.exclusiveLogin = false
-	c.mu.Unlock()
 	c.lifeMu.Lock()
 	c.mu.Lock()
 	d := c.daemon

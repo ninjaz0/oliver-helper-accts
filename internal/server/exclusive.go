@@ -284,6 +284,7 @@ func exclusiveOwner(a authCtx, requested string) (string, error) {
 func (s *Server) handleExclusiveCurrent(w http.ResponseWriter, r *http.Request, a authCtx) {
 	var body struct {
 		ID       string `json:"id"`
+		DeviceID string `json:"deviceId"`
 		TenantID string `json:"tenantId"`
 	}
 	if !decodeExclusive(w, r, &body, "请选择独享账号") {
@@ -299,11 +300,16 @@ func (s *Server) handleExclusiveCurrent(w http.ResponseWriter, r *http.Request, 
 		writeErr(w, http.StatusBadRequest, "请选择独享账号")
 		return
 	}
-	if err = s.store.SetExclusiveCurrent(tenant, id, exclusiveActor(a)); err != nil {
+	device := strings.TrimSpace(body.DeviceID)
+	if device == "" {
+		writeErr(w, http.StatusBadRequest, "请选择要切换的电脑")
+		return
+	}
+	if err = s.store.SetExclusiveCurrent(tenant, device, id, exclusiveActor(a)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "currentId": id})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "currentId": id, "deviceId": device})
 }
 
 func (s *Server) handleExclusiveAutoSwitch(w http.ResponseWriter, r *http.Request, a authCtx) {
@@ -358,7 +364,7 @@ func (s *Server) handleAgentExclusive(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "请选择独享账号")
 			return
 		}
-		err = s.store.SetExclusiveCurrent(d.TenantID, id, actor)
+		err = s.store.SetExclusiveCurrent(d.TenantID, d.ID, id, actor)
 	} else {
 		var body struct {
 			Enabled *bool `json:"enabled"`
@@ -374,6 +380,60 @@ func (s *Server) handleAgentExclusive(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// agentExclusiveCard authenticates the device and reads the card it names.
+// The store checks ownership again in the transaction that reads the card.
+func (s *Server) agentExclusiveCard(w http.ResponseWriter, r *http.Request, dst any, id *string) (store.Device, bool) {
+	d, _, ok := s.requireDeviceWithStatus(w, r, http.StatusForbidden)
+	if !ok || !decodeExclusive(w, r, dst, "请选择独享账号") {
+		return d, false
+	}
+	if *id = strings.TrimSpace(*id); *id == "" {
+		writeErr(w, http.StatusBadRequest, "请选择独享账号")
+		return d, false
+	}
+	return d, true
+}
+
+// handleAgentExclusiveSecret returns one login field of the owner's card. The
+// route already forbids caching and requests that come from a browser.
+func (s *Server) handleAgentExclusiveSecret(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID    string `json:"id"`
+		Field string `json:"field"`
+	}
+	d, ok := s.agentExclusiveCard(w, r, &body, &body.ID)
+	if !ok {
+		return
+	}
+	secret, err := s.store.ExclusiveSecret(d.TenantID, d.ID, body.ID, body.Field)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, secret)
+}
+
+func (s *Server) handleAgentExclusiveRefresh(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID string `json:"id"`
+	}
+	d, ok := s.agentExclusiveCard(w, r, &body, &body.ID)
+	if !ok {
+		return
+	}
+	if err := s.coord.RefreshExclusive(r.Context(), d.TenantID, d.ID, body.ID); err != nil {
+		switch {
+		case errors.Is(err, context.Canceled):
+		case errors.Is(err, context.DeadlineExceeded):
+			writeErr(w, http.StatusGatewayTimeout, "刷新额度超时，请稍后重试")
+		default:
+			writeStoreErr(w, err)
+		}
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

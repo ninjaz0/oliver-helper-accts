@@ -27,6 +27,9 @@ func TestChoiceIntent(t *testing.T) {
 	}{
 		{"session start", "connect", connect, "session", "notRegistered", stopped, "session"},
 		{"session cloud pick", "switch_account", cloud, "session", "notRegistered", stopped, "session"},
+		{"session exclusive card", "set_exclusive_current", json.RawMessage(`{"id":"exc_1"}`), "session", "notRegistered", stopped, "session"},
+		{"background exclusive card", "set_exclusive_current", json.RawMessage(`{"id":"exc_1"}`), "background", "enabled", stopped, "auto"},
+		{"exclusive secret", "exclusive_secret", json.RawMessage(`{"id":"exc_1","field":"code"}`), "session", "notRegistered", stopped, ""},
 		{"session already", "connect", connect, "session", "notRegistered", snap("session", agent.LifecycleSnapshot{}), ""},
 		// keep_local after a conflict leaves an enabled service stopped.
 		{"background stopped start", "connect", connect, "background", "enabled", stopped, "auto"},

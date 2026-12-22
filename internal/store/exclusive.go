@@ -461,7 +461,7 @@ func (s *Store) AssignExclusive(id, tenantID, sampleID, actor string) error {
 		return err
 	}
 	// New provisioning after all earlier cards expired starts a new selection.
-	if _, err = tx.Exec(`UPDATE tenants SET exclusive_current_id='' WHERE id=? AND exclusive_current_id<>'' AND NOT EXISTS(SELECT 1 FROM exclusive_accounts WHERE tenant_id=? AND id<>? AND ends_at>?)`, tenantID, tenantID, id, now); err != nil {
+	if _, err = tx.Exec(`UPDATE devices SET exclusive_current_id='' WHERE tenant_id=? AND exclusive_current_id<>'' AND NOT EXISTS(SELECT 1 FROM exclusive_accounts WHERE tenant_id=? AND id<>? AND ends_at>?)`, tenantID, tenantID, id, now); err != nil {
 		return err
 	}
 	if err = s.recordAuditTx(tx, tenantID, actor, "exclusive.assign", "exclusive", id, "独享账号已分配", now); err != nil {

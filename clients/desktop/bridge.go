@@ -65,10 +65,10 @@ const (
 	windowLogin    = "login"
 )
 
-// Popover height bounds (docs §6.1: content-driven, max 560).
+// Popover height bounds (docs §6.1: content-driven, max 640).
 const (
 	minPopoverHeight = 220
-	maxPopoverHeight = 560
+	maxPopoverHeight = 640
 )
 
 const diagnosticsFileName = "oliver-accts-diagnostics.json"
@@ -110,9 +110,10 @@ func isBridgeMethod(method string) bool {
 
 // Bridge is the single Wails-bound service ("main.Bridge.Call"). It is the only
 // entry point from JavaScript into Go: a strict method whitelist in front of the
-// platform host plus a handful of desktop-shell operations. It never returns
-// credentials: Core results are the sanitized snapshot/view and Core errors are
-// already passed through oauth.SanitizeError.
+// platform host plus a handful of desktop-shell operations. Core results are the
+// sanitized snapshot/view and Core errors are already passed through
+// oauth.SanitizeError. The one exception is exclusive_secret, which returns a
+// password or a current code of the user's own card to a trusted app window.
 type Bridge struct {
 	core    coreCaller
 	host    shellHost
@@ -138,7 +139,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 	}
 	params = normalizeParams(params)
 	switch method {
-	case "set_exclusive_current", "set_exclusive_auto_switch", "update_preferences", "preview_report", "submit_report", "dismiss_crash", "set_background_hosting", "set_hosting_intent", "stop_hosting", "retry_pending_return", "retry_desktop", "quit_app", "apply_update", "apply_update_now", "logout", "reset_identity":
+	case "set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "refresh_exclusive", "update_preferences", "preview_report", "submit_report", "dismiss_crash", "set_background_hosting", "set_hosting_intent", "stop_hosting", "retry_pending_return", "retry_desktop", "quit_app", "apply_update", "apply_update_now", "logout", "reset_identity":
 		if !b.host.trustedWindow(ctx) {
 			return nil, errors.New("请从应用窗口确认操作")
 		}

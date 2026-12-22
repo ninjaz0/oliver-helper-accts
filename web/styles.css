@@ -776,7 +776,8 @@ tbody tr:hover td {
   border-radius: var(--radius-md);
 }
 .exclusive-card > .cell-sub { margin-top: auto; }
-.exclusive-notice { padding: 16px; }
+.exclusive-notice { padding: 16px; max-width: none; }
+.select[data-exclusive-device] { max-width: 260px; }
 .exclusive-card.is-current { border-color: var(--brand); }
 .exclusive-card > .btn { align-self: flex-start; }
 .exclusive-badges { display: flex; flex-wrap: wrap; gap: 6px; }

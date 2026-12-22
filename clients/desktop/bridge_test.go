@@ -370,7 +370,7 @@ func TestValidateExternalURL(t *testing.T) {
 
 func TestBridgeWindowMethods(t *testing.T) {
 	b, _, host := newTestBridge(t)
-	for _, tc := range [][2]int{{0, 220}, {100, 220}, {380, 380}, {560, 560}, {9999, 560}, {-5, 220}} {
+	for _, tc := range [][2]int{{0, 220}, {100, 220}, {380, 380}, {640, 640}, {9999, 640}, {-5, 220}} {
 		in, want := tc[0], tc[1]
 		res, err := bcall(t, b, "resize_popover", `{"height":`+jsonInt(in)+`}`)
 		if err != nil {
@@ -416,7 +416,7 @@ func TestBridgeWindowMethods(t *testing.T) {
 		!reflect.DeepEqual(host.closed, []string{"login"}) || !reflect.DeepEqual(host.ready, []string{"popover"}) {
 		t.Errorf("host saw opened=%v closed=%v ready=%v", host.opened, host.closed, host.ready)
 	}
-	if !reflect.DeepEqual(host.resized, []int{220, 220, 380, 560, 560, 220}) {
+	if !reflect.DeepEqual(host.resized, []int{220, 220, 380, 640, 640, 220}) {
 		t.Errorf("resized = %v", host.resized)
 	}
 }

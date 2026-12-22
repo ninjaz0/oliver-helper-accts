@@ -278,7 +278,6 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 				c.supersedeGrantReadsLocked()
 				c.cloudGrants = nil
 				c.exclusive = nil
-				c.exclusiveLogin = false
 				c.budgets, c.budgetCleanup = nil, nil
 				c.mu.Unlock()
 			}

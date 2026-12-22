@@ -24,6 +24,9 @@ func TestExclusiveAgentEndpoints(t *testing.T) {
 	}
 	const current = "/agent/v1/exclusive/current"
 	const auto = "/agent/v1/exclusive/auto-switch"
+	const secret = "/agent/v1/exclusive/secret"
+	const refresh = "/agent/v1/exclusive/refresh"
+	var reply []byte
 	request := func(path, body string, want int) {
 		t.Helper()
 		verb := "POST"
@@ -40,6 +43,10 @@ func TestExclusiveAgentEndpoints(t *testing.T) {
 		if resp.StatusCode != want {
 			t.Fatalf("%s want %d got %d %s", path, want, resp.StatusCode, data)
 		}
+		if resp.Header.Get("Cache-Control") != "no-store" {
+			t.Fatal("cacheable reply", path)
+		}
+		reply = data
 	}
 	state := f.call(t, "/agent/v1/state", nil, 200)
 	for _, field := range []string{"userKind", "exclusiveCurrentId", "exclusiveAccounts", "exclusiveAutoSwitch", "exclusiveAllExhausted"} {
@@ -49,6 +56,8 @@ func TestExclusiveAgentEndpoints(t *testing.T) {
 	}
 	request(current, `{"id":"other"}`, 409)
 	request(auto, `{"enabled":true}`, 409)
+	request(secret, `{"id":"other","field":"password"}`, 409)
+	request(refresh, `{"id":"other"}`, 409)
 	makeExclusiveOwner(t, f)
 	request(current, `{"tenantId":"fake","id":"x"}`, 400)
 	request(current, `{"id":"  "}`, 400)
@@ -69,6 +78,27 @@ func TestExclusiveAgentEndpoints(t *testing.T) {
 	check(f.store.AssignExclusive(id, f.device.TenantID, a.SampleID, "platform"))
 	request(current, `{"id":"`+id+`"}`, 200)
 	request(auto, `{"enabled":true}`, 200)
+	profile := strings.Split(fakeProfile, "----")
+	request(secret, `{"id":"`+id+`","field":"password"}`, 200)
+	var got struct {
+		Value       string
+		ExpiresInMs int64
+	}
+	check(json.Unmarshal(reply, &got))
+	if got.Value != profile[1] {
+		t.Fatal("wrong password")
+	}
+	request(secret, `{"id":"`+id+`","field":"code"}`, 200)
+	check(json.Unmarshal(reply, &got))
+	if len(got.Value) != 6 || got.ExpiresInMs <= 0 || got.ExpiresInMs > 30000 || strings.Contains(string(reply), profile[2]) {
+		t.Fatal("wrong code reply")
+	}
+	request(secret, `{"id":"`+id+`","field":"totpSecret"}`, 400)
+	request(secret, `{"id":"`+id+`"}`, 400)
+	request(secret, `{"id":"x","field":"code"}`, 404)
+	// The quota was read just now, so this answers without an upstream read.
+	request(refresh, `{"id":"`+id+`"}`, 200)
+	request(refresh, `{"id":"x"}`, 404)
 	state = f.call(t, "/agent/v1/state", nil, 200)
 	g := state["grant"].(map[string]any)
 	card := state["exclusiveAccounts"].([]any)[0].(map[string]any)
@@ -82,16 +112,19 @@ func TestExclusiveAgentEndpoints(t *testing.T) {
 		t.Fatal("exclusive usage rejected", batch)
 	}
 	data, _ := json.Marshal(state)
-	for _, secret := range []string{"private-", "JBSWY", "test-only-", "sampleId", "password", "totpSecret"} {
-		if strings.Contains(string(data), secret) {
-			t.Fatal("leak", secret)
+	for _, private := range []string{"private-", "JBSWY", "test-only-", "sampleId", "password", "totpSecret"} {
+		if strings.Contains(string(data), private) {
+			t.Fatal("leak", private)
 		}
 	}
 	_, err = f.store.SaveExclusiveQuota(a, "pro", store.QuotaSnapshot{}, "授权失效", true)
 	check(err)
 	request(current, `{"id":"`+id+`"}`, 409)
+	request(secret, `{"id":"`+id+`","field":"password"}`, 409)
+	request(refresh, `{"id":"`+id+`"}`, 409)
 	_, err = f.store.RevokeDevice(f.device.ID, "", "test", "platform")
 	check(err)
 	request(auto, `{"enabled":false}`, 403)
 	request(current, `{"id":"x"}`, 403)
+	request(secret, `{"id":"`+id+`","field":"code"}`, 403)
 }

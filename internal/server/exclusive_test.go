@@ -660,11 +660,24 @@ func TestExclusivePreferencesPermissionsAndImmediateSwitch(t *testing.T) {
 		return id
 	}
 	a, b := card("a", 100), card("b", 0)
+	device := func(tenant, fp string) string {
+		t.Helper()
+		code, _, err := f.store.CreateEnrollmentCode(tenant, "", "platform")
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, _, err := f.store.RegisterDevice(code, fp, "darwin", "arm64", "h", store.AppInfo{}, fp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d.ID
+	}
+	mac, foreign := device(owner, "mac"), device(other, "foreign")
 	for _, tc := range []struct {
 		method, path string
 		body         map[string]any
 	}{
-		{"POST", current, map[string]any{"id": a}}, {"PUT", auto, map[string]any{"enabled": true}},
+		{"POST", current, map[string]any{"id": a, "deviceId": mac}}, {"PUT", auto, map[string]any{"enabled": true}},
 	} {
 		exclusiveRequest(t, f, tc.method, tc.path, "", tc.body, 401)
 		exclusiveRequest(t, f, tc.method, tc.path, admin, tc.body, 400)
@@ -674,25 +687,28 @@ func TestExclusivePreferencesPermissionsAndImmediateSwitch(t *testing.T) {
 		tc.body["tenantId"] = owner
 		exclusiveRequest(t, f, tc.method, tc.path, "bob", tc.body, 403)
 	}
-	exclusiveRequest(t, f, "POST", current, "bob", map[string]any{"id": a}, 404)
+	exclusiveRequest(t, f, "POST", current, "bob", map[string]any{"id": a, "deviceId": foreign}, 404)
+	exclusiveRequest(t, f, "POST", current, "bob", map[string]any{"id": a, "deviceId": mac}, 404)
+	exclusiveRequest(t, f, "POST", current, "alice", map[string]any{"id": a, "deviceId": foreign}, 404)
+	exclusiveRequest(t, f, "POST", current, "alice", map[string]any{"id": a}, 400)
 	exclusiveRequest(t, f, "PUT", auto, "alice", map[string]any{}, 400)
-	exclusiveRequest(t, f, "POST", current, admin, map[string]any{"id": a, "tenantId": other}, 404)
+	exclusiveRequest(t, f, "POST", current, admin, map[string]any{"id": a, "deviceId": foreign, "tenantId": other}, 404)
 	check := func(id string, enabled bool) {
 		t.Helper()
 		state := exclusiveRequest(t, f, "GET", "/api/state", "alice", nil, 200)
 		user := state["tenants"].([]any)[0].(map[string]any)
-		if user["exclusiveCurrentId"] != id || user["userKind"] != "exclusive" || user["exclusiveAutoSwitch"] != enabled {
+		if user["userKind"] != "exclusive" || user["exclusiveAutoSwitch"] != enabled {
 			t.Fatal(user)
 		}
-		for _, x := range state["exclusiveAccounts"].([]any) {
-			c := x.(map[string]any)
-			if (c["isCurrent"] == true) != (id == c["id"]) {
-				t.Fatal(c)
+		for _, x := range state["devices"].([]any) {
+			d := x.(map[string]any)
+			if d["id"] == mac && d["exclusiveCurrentId"] != id {
+				t.Fatal(d)
 			}
 		}
 	}
-	out := exclusiveRequest(t, f, "POST", current, "alice", map[string]any{"id": a}, 200)
-	if out["currentId"] != a || out["ok"] != true {
+	out := exclusiveRequest(t, f, "POST", current, "alice", map[string]any{"id": a, "deviceId": mac}, 200)
+	if out["currentId"] != a || out["deviceId"] != mac || out["ok"] != true {
 		t.Fatal(out)
 	}
 	check(a, false)
@@ -702,7 +718,7 @@ func TestExclusivePreferencesPermissionsAndImmediateSwitch(t *testing.T) {
 	}
 	check(b, true)
 	exclusiveRequest(t, f, "PUT", auto, admin, map[string]any{"enabled": false, "tenantId": owner}, 200)
-	exclusiveRequest(t, f, "POST", current, admin, map[string]any{"id": a, "tenantId": owner}, 200)
+	exclusiveRequest(t, f, "POST", current, admin, map[string]any{"id": a, "deviceId": mac, "tenantId": owner}, 200)
 	check(a, false)
 	exclusiveRequest(t, f, "PATCH", "/api/tenants/"+owner, admin, map[string]any{"name": "Alice", "maxDevices": 3, "exclusiveAutoSwitch": true}, 200)
 	check(b, true)

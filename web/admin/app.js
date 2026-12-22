@@ -412,6 +412,7 @@ const AUDIT_ACTIONS = {
   'exclusive.add': '添加独享账号', 'exclusive.login': '独享账号授权', 'exclusive.refresh': '独享账号续签',
   'exclusive.assign': '分配独享账号', 'exclusive.discard': '删除独享账号', 'exclusive.deliver': '下发独享账号',
   'exclusive.current_set': '设置当前账号', 'exclusive.auto_switch_set': '设置自动换号', 'exclusive.auto_switch': '自动换号',
+  'exclusive.password_view': '查看独享账号密码',
 };
 const auditAction = (action) => AUDIT_ACTIONS[action] || action;
 function auditActor(actor) {
@@ -1632,14 +1633,14 @@ function renderDevices(snap) {
     if (!grantsByDev.has(g.deviceId)) grantsByDev.set(g.deviceId, []);
     grantsByDev.get(g.deviceId).push(g);
   }
-  // Exclusive devices follow their owner's current card; carrier grants are not listed.
+  // Each exclusive device uses its own card; carrier grants are not listed.
   const owners = new Map(snap.tenants.map((t) => [t.id, t]));
   const cardEmails = new Map((snap.exclusiveAccounts || []).map((a) => [a.id, a.email]));
   const exclusiveCell = (d) => {
     const owner = owners.get(d.tenantId);
     if (owner?.userKind !== 'exclusive') return '';
-    const email = cardEmails.get(owner.exclusiveCurrentId);
-    return `<div><span class="badge badge--brand">独享</span></div><div class="cell-sub">${email ? `跟随当前账号 · ${esc(email)}` : '暂无可用的独享账号'}</div>`;
+    const email = cardEmails.get(d.exclusiveCurrentId);
+    return `<div><span class="badge badge--brand">独享</span></div><div class="cell-sub">${email ? esc(email) : '未选择账号'}</div>`;
   };
 
   return `

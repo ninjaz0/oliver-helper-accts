@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createExclusiveAdmin, eligibleUsers, intakePreview, renderExclusiveAdmin } from '../admin/exclusive.js';
 import { api, APIError, watchSessionChanges } from '../api.js';
-import { exclusiveForUser, exclusivePortal, exclusiveQuota } from '../exclusive.js';
+import { exclusiveForUser, exclusivePortal, exclusiveQuota, exclusiveSelect } from '../exclusive.js';
 
 const email = 'example@example.test';
 const now = Date.parse('2026-05-23T18:00:00Z');
@@ -169,33 +169,40 @@ test('tabs clear their current identity when another tab changes the login', asy
   assert.deepEqual(events, ['clear', 'reload']);
 });
 
-test('portal and admin use the effective current card and only assigned alternatives can be selected', () => {
+test('each computer has its own card, and only usable cards can be selected', () => {
   const active = { ...card, tenantId: user.id, status: 'assigned' };
   const other = { ...active, id: 'e"><img src=x>', quota: [{ seconds: 18000, remaining: 50, resetAt: later }, { seconds: 604800, remaining: 40 }] };
   const empty = { ...active, id: 'empty' };
   const blocked = { ...active, id: 'blocked', status: 'needs_relogin' };
-  const tenant = { ...user, exclusiveCurrentId: active.id, exclusiveAutoSwitch: true, exclusiveAllExhausted: true };
+  const tenant = { ...user, exclusiveAutoSwitch: true };
   const cards = [other, empty, active, blocked];
-  const html = exclusivePortal(cards, now, tenant);
-  assert.equal(html.match(/当前使用/g).length, 1);
-  assert.equal(html.match(/设为当前/g).length, 1);
-  assert.match(html, /data-exclusive-current="e&quot;&gt;&lt;img src=x&gt;"/);
-  assert.doesNotMatch(html, /<img|data-exclusive-current="blocked"|data-exclusive-current="empty"/);
-  assert.ok(html.indexOf('当前使用') < html.indexOf('data-exclusive-current'), 'current card is listed first');
+  const devices = [{ id: 'd1', name: 'Mac <b>', status: 'active', exclusiveCurrentId: active.id, exclusiveAllExhausted: true },
+    { id: 'd2', name: '办公室', status: 'active', exclusiveCurrentId: other.id }, { id: 'd3', name: '旧电脑', status: 'revoked', exclusiveCurrentId: other.id }];
+  const html = exclusivePortal(cards, now, tenant, false, devices);
+  assert.match(html, /Mac &lt;b&gt;/);
+  assert.match(html, /办公室/);
+  assert.doesNotMatch(html, /<img|<b>|旧电脑/);
+  assert.match(exclusivePortal([other], now, tenant, false, []), /没有电脑使用/);
   assert.equal(html.match(/badge--warn">已耗尽/g).length, 2, 'exhausted cards carry a badge');
   assert.match(html, /data-exclusive-auto-switch[^>]*checked/);
-  assert.match(html, /当前账号额度已用完，暂无已核实可用的替代账号。有账号恢复额度后会自动使用。/);
-  assert.match(html, /class="exclusive-card is-current" tabindex="-1"/, 'a switch can move focus to the new current card');
+  assert.match(html, /各自切到下一个仍有额度的账号/);
   assert.match(html, /额度未知的账号不会被选中/);
-  assert.match(renderExclusiveAdmin({ tenants: [tenant], exclusiveAccounts: cards }), /当前使用/);
-  const fallback = exclusivePortal([{ ...active, isCurrent: true }], now, user);
-  assert.match(fallback, /当前使用/);
-  assert.doesNotMatch(fallback, /设为当前|当前账号额度已用完|\bchecked\b/);
   assert.doesNotMatch(exclusivePortal([], now, user), /额度用完自动切换下一个账号/);
-  assert.match(exclusivePortal([{ ...other, planType: 'pro' }], now, user), /当前账号周额度用完时/);
-  const busy = exclusivePortal(cards, now, tenant, true);
-  assert.match(busy, /data-exclusive-auto-switch[^>]*disabled/);
-  assert.match(busy, /data-exclusive-current[^>]*disabled/);
+  assert.match(exclusivePortal([{ ...other, planType: 'pro' }], now, user), /账号周额度用完时/);
+  assert.match(exclusivePortal(cards, now, tenant, true), /data-exclusive-auto-switch[^>]*disabled/);
+
+  const first = exclusiveSelect(devices[0], cards, now);
+  assert.match(first, /data-exclusive-device="d1" aria-label="Mac &lt;b&gt; 使用的账号"/);
+  assert.match(first, new RegExp(`value="${active.id}" selected`));
+  assert.match(first, /value="empty" disabled/);
+  assert.match(first, /value="e&quot;&gt;&lt;img src=x&gt;" >/);
+  assert.doesNotMatch(first, /<img|value="blocked"/);
+  assert.match(first, /额度已用完，暂无可用的替代账号/);
+  assert.match(exclusiveSelect({ ...devices[1], exclusiveCurrentId: '' }, cards, now), /请选择账号/);
+  assert.match(exclusiveSelect({ ...devices[1], exclusiveCurrentId: 'blocked' }, cards, now), /value="blocked" selected>[^<]*不可用/);
+  assert.match(exclusiveSelect(devices[1], cards, now, true), /<select[^>]*disabled/);
+  assert.match(exclusiveSelect(devices[1], [], now), /暂无可用账号/);
+  assert.match(renderExclusiveAdmin({ tenants: [tenant], exclusiveAccounts: cards, devices }), /1 台电脑使用/);
 });
 
 test('current card and auto-switch requests omit tenantId for ordinary users and surface conflicts', async (t) => {
@@ -205,14 +212,14 @@ test('current card and auto-switch requests omit tenantId for ordinary users and
     return path.endsWith('/current') && requests.length > 2
       ? Response.json({ error: '账号已到期' }, { status: 409 }) : Response.json({ ok: true });
   });
-  await api.setExclusiveCurrent('x');
+  await api.setExclusiveCurrent('x', 'd1');
   await api.setExclusiveAutoSwitch(false);
-  await assert.rejects(api.setExclusiveCurrent('y', 'u'), { status: 409, message: '账号已到期' });
+  await assert.rejects(api.setExclusiveCurrent('y', 'd2', 'u'), { status: 409, message: '账号已到期' });
   await api.setExclusiveAutoSwitch(true, 'u');
   assert.deepEqual(requests, [
-    ['POST', '/api/exclusive/current', { id: 'x' }],
+    ['POST', '/api/exclusive/current', { id: 'x', deviceId: 'd1' }],
     ['PUT', '/api/exclusive/auto-switch', { enabled: false }],
-    ['POST', '/api/exclusive/current', { id: 'y', tenantId: 'u' }],
+    ['POST', '/api/exclusive/current', { id: 'y', deviceId: 'd2', tenantId: 'u' }],
     ['PUT', '/api/exclusive/auto-switch', { enabled: true, tenantId: 'u' }],
   ]);
 });

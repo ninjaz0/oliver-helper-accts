@@ -125,9 +125,12 @@ func (v *SnapshotView) buildDesktop(s LocalSnapshot, now time.Time) {
 		if s.ActiveAccount.Source == "cloud" && s.ActiveAccount.ID == s.Grant.GrantID && !s.OfflineWiped && !s.Grant.ReturnWiped {
 			v.InstalledEmail = s.Grant.Email
 		}
-		// A fresh login sets the intent at its next state read; until then
-		// the default stopped intent is not a pause the user chose.
-		v.ExclusivePaused = v.InstalledEmail == "" && !s.ExclusiveLoginPending && (s.Lifecycle.ExclusiveHold || s.Lifecycle.Intent == "stopped")
+		v.ExclusivePaused = v.InstalledEmail == "" && (s.Lifecycle.ExclusiveHold || s.Lifecycle.Intent == "stopped")
+		if !v.ExclusivePaused && (s.ConnectionState == "online" || s.ConnectionState == "connecting") {
+			for _, a := range s.ExclusiveAccounts {
+				v.ExclusiveSwitching = v.ExclusiveSwitching || a.IsCurrent && a.Email != v.InstalledEmail
+			}
+		}
 	}
 	v.PillTone = pillTone(v.StatusText)
 	v.HeaderTitle, v.HeaderSubtitle = "Oliver ACCTS", ""
@@ -154,6 +157,16 @@ func (v *SnapshotView) buildDesktop(s LocalSnapshot, now time.Time) {
 	}
 	if v.Notices == nil {
 		v.Notices = v.desktopNotices(s, now)
+	}
+	if v.ExclusiveState != nil {
+		// The account card has its own sign-in and sign-out buttons.
+		v.PrimaryActions = slices.DeleteFunc(v.PrimaryActions, func(a ActionButtonView) bool {
+			return a.ID == "connect" || a.ID == "pull_now" || a.ID == "restore_personal"
+		})
+		for i := range v.Notices {
+			v.Notices[i].Text = strings.ReplaceAll(v.Notices[i].Text, "点击「开启托管」重新核验", "点击「一键上号」重新核验")
+			v.Notices[i].Text = strings.ReplaceAll(v.Notices[i].Text, "重新开启托管时会核对授权", "重新上号时会核对授权")
+		}
 	}
 	v.Components = components(s)
 	home, _ := os.UserHomeDir()

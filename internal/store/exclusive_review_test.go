@@ -23,7 +23,7 @@ func (f *poolFixture) activeGrant(device string) *Grant {
 func (f *poolFixture) currentID(tenant string) string {
 	f.t.Helper()
 	var id string
-	exclusiveOK(f.t, f.st.db.QueryRow(`SELECT exclusive_current_id FROM tenants WHERE id=?`, tenant).Scan(&id))
+	exclusiveOK(f.t, f.st.db.QueryRow(`SELECT exclusive_current_id FROM devices WHERE tenant_id=? ORDER BY rowid LIMIT 1`, tenant).Scan(&id))
 	return id
 }
 
@@ -118,7 +118,7 @@ func TestExclusivePausedDeviceStaysPaused(t *testing.T) {
 	s.OnExclusiveDelivery = func(ev ExclusiveDelivery) { events = append(events, ev) }
 	exclusiveOK(t, s.SetExclusiveAutoSwitch(u, true, "tenant"))
 	exclusiveOK(t, s.EvaluateExclusive(u))
-	exclusiveOK(t, s.SetExclusiveCurrent(u, b, "tenant"))
+	exclusiveOK(t, s.SetExclusiveCurrent(u, d, b, "tenant"))
 	exclusiveOK(t, s.EvaluateExclusive(u))
 	if f.activeGrant(d) != nil {
 		t.Fatal("paused device received a card")
@@ -128,8 +128,8 @@ func TestExclusivePausedDeviceStaysPaused(t *testing.T) {
 			t.Fatal("paused device was offered credentials", ev)
 		}
 	}
-	if g := f.activeGrant(other); g == nil || g.AccountID != b {
-		t.Fatal("other device did not follow")
+	if g := f.activeGrant(other); g == nil || g.AccountID != a {
+		t.Fatal("other device lost its own card")
 	}
 	views, err := s.ListOpenGrantsForDevice(d)
 	exclusiveOK(t, err)
@@ -146,7 +146,7 @@ func TestExclusivePausedDeviceStaysPaused(t *testing.T) {
 		t.Fatal("resume failed")
 	}
 	exclusiveOK(t, s.PreparePush(d, g.ID, g.DeviceSeq, loadExclusiveTest(t, s, b).Generation))
-	exclusiveOK(t, s.SetExclusiveCurrent(u, a, "tenant"))
+	exclusiveOK(t, s.SetExclusiveCurrent(u, d, a, "tenant"))
 	if g := f.activeGrant(d); g == nil || g.AccountID != a {
 		t.Fatal("resumed device stopped following")
 	}
@@ -214,9 +214,9 @@ func TestExclusiveManualSwitchNeedsDeliverableTarget(t *testing.T) {
 	b := f.assign(u, "older", "plus")
 	f.now = f.now.Add(30 * time.Minute)
 	a := f.assign(u, "newer", "plus")
-	exclusiveOK(t, s.SetExclusiveCurrent(u, a, "tenant"))
+	exclusiveOK(t, f.setCurrent(u, a))
 	f.now = f.now.Add(31 * time.Minute)
-	if err := s.SetExclusiveCurrent(u, b, "tenant"); !errors.Is(err, ErrConflict) {
+	if err := f.setCurrent(u, b); !errors.Is(err, ErrConflict) {
 		t.Fatal("switched to a lapsed access token", err)
 	}
 	if f.currentID(u) != a {
@@ -322,7 +322,7 @@ func TestExclusiveOwnerReadsStayCheap(t *testing.T) {
 			t.Fatal("owner query scans", plan)
 		}
 	}
-	state, err := s.ExclusiveState(f.tenant("regular"))
+	state, err := s.ExclusiveState(f.tenant("regular"), "")
 	if err != nil || state.UserKind != UserKindPool || state.ExclusiveAccounts != nil {
 		t.Fatal("pool state", state, err)
 	}
@@ -336,7 +336,7 @@ func TestExclusiveAutoSwitchAuditsLostCard(t *testing.T) {
 	u := exclusiveUser(t, s, "owner")
 	a := f.assign(u, "first", "plus")
 	b := f.assign(u, "second", "plus")
-	exclusiveOK(t, s.SetExclusiveCurrent(u, a, "tenant"))
+	exclusiveOK(t, f.setCurrent(u, a))
 	exclusiveOK(t, s.SetExclusiveAutoSwitch(u, true, "tenant"))
 	if id := f.currentID(u); id != a {
 		t.Fatal("want first card current", id)
@@ -350,7 +350,7 @@ func TestExclusiveAutoSwitchAuditsLostCard(t *testing.T) {
 	var count int
 	var detail string
 	exclusiveOK(t, s.db.QueryRow(`SELECT count(*),coalesce(group_concat(detail),'') FROM audit_logs WHERE action='exclusive.auto_switch' AND tenant_id=?`, u).Scan(&count, &detail))
-	if count != 1 || detail != "from="+a+" to="+b+" 原因=当前账号需重新授权" {
+	if count != 1 || detail != "device="+f.only(u)+" from="+a+" to="+b+" 原因=当前账号需重新授权" {
 		t.Fatal(count, detail)
 	}
 }

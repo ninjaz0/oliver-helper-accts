@@ -126,7 +126,7 @@ export const api = {
   latestRelease: (opts) => request('GET', '/api/releases/latest', undefined, opts),
 
   // Exclusive preferences. Only platform sessions specify a tenant.
-  setExclusiveCurrent: (id, tenantId) => request('POST', '/api/exclusive/current', { id, tenantId }),
+  setExclusiveCurrent: (id, deviceId, tenantId) => request('POST', '/api/exclusive/current', { id, deviceId, tenantId }),
   setExclusiveAutoSwitch: (enabled, tenantId) => request('PUT', '/api/exclusive/auto-switch', { enabled, tenantId }),
 
   // Account onboarding

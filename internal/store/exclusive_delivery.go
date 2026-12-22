@@ -228,10 +228,12 @@ type ExclusiveState struct {
 	ExclusiveAccounts     []ExclusiveCard `json:"exclusiveAccounts"`
 }
 
-func exclusiveStateTx(tx *sql.Tx, tenant string, now int64) (ExclusiveState, error) {
+// exclusiveStateTx is the owner's card list with one computer's selection.
+func exclusiveStateTx(tx *sql.Tx, tenant, device string, now int64) (ExclusiveState, error) {
 	var v ExclusiveState
 	var active bool
-	err := tx.QueryRow(`SELECT user_kind,status='active',exclusive_auto_switch,exclusive_current_id FROM tenants WHERE id=?`, tenant).Scan(&v.UserKind, &active, &v.ExclusiveAutoSwitch, &v.ExclusiveCurrentID)
+	err := tx.QueryRow(`SELECT t.user_kind,t.status='active',t.exclusive_auto_switch,d.exclusive_current_id
+ FROM tenants t JOIN devices d ON d.tenant_id=t.id WHERE t.id=? AND d.id=?`, tenant, device).Scan(&v.UserKind, &active, &v.ExclusiveAutoSwitch, &v.ExclusiveCurrentID)
 	if err != nil {
 		return v, err
 	}
@@ -268,7 +270,7 @@ func exclusiveStateTx(tx *sql.Tx, tenant string, now int64) (ExclusiveState, err
 }
 
 // Pool devices read their state often. Skip the transaction for them.
-func (s *Store) ExclusiveState(tenant string) (ExclusiveState, error) {
+func (s *Store) ExclusiveState(tenant, device string) (ExclusiveState, error) {
 	kind, err := s.TenantUserKind(tenant)
 	if err != nil {
 		return ExclusiveState{}, err
@@ -281,7 +283,7 @@ func (s *Store) ExclusiveState(tenant string) (ExclusiveState, error) {
 		return ExclusiveState{}, err
 	}
 	defer tx.Rollback()
-	return exclusiveStateTx(tx, tenant, s.Now().Unix())
+	return exclusiveStateTx(tx, tenant, device, s.Now().Unix())
 }
 
 type ExclusiveDelivery struct {
@@ -318,22 +320,6 @@ func (s *Store) commitExclusive(tx *sql.Tx, tenant, refresh string, notify bool)
 		return tx.Commit()
 	}
 	now := s.Now().Unix()
-	switched, err := s.evaluateExclusiveTx(tx, tenant, now)
-	if err != nil {
-		return err
-	}
-	notify = notify || switched
-	state, err := exclusiveStateTx(tx, tenant, now)
-	if err != nil {
-		return err
-	}
-	var target ExclusiveCard
-	for _, a := range state.ExclusiveAccounts {
-		if a.IsCurrent {
-			target = a
-			break
-		}
-	}
 	// Switching to a personal login or releasing the share pauses a device
 	// until its owner selects the cloud account again on that device.
 	rows, err := tx.Query(`SELECT id,dispatch_enabled=1 AND excluded_account_id='' FROM devices WHERE tenant_id=? AND status='active'`, tenant)
@@ -356,21 +342,36 @@ func (s *Store) commitExclusive(tx *sql.Tx, tenant, refresh string, notify bool)
 	if err = rows.Err(); err != nil {
 		return err
 	}
-	// Pin the initial choice on first delivery so expiry is distinguishable
-	// from a user who has never selected an account.
-	if target.ID != "" && len(devices) > 0 {
-		if _, err = tx.Exec(`UPDATE tenants SET exclusive_current_id=? WHERE id=? AND exclusive_current_id<>?`, target.ID, tenant, target.ID); err != nil {
-			return err
-		}
-	}
 	var events []ExclusiveDelivery
 	for _, d := range devices {
+		switched, err := s.evaluateExclusiveTx(tx, tenant, d.id, now)
+		if err != nil {
+			return err
+		}
+		state, err := exclusiveStateTx(tx, tenant, d.id, now)
+		if err != nil {
+			return err
+		}
+		var target ExclusiveCard
+		for _, a := range state.ExclusiveAccounts {
+			if a.IsCurrent {
+				target = a
+				break
+			}
+		}
+		// Pin the initial choice on first delivery so expiry is distinguishable
+		// from a user who has never selected an account.
+		if target.ID != "" {
+			if _, err = tx.Exec(`UPDATE devices SET exclusive_current_id=? WHERE id=? AND exclusive_current_id<>?`, target.ID, d.id, target.ID); err != nil {
+				return err
+			}
+		}
 		ev, err := s.reconcileExclusiveTx(tx, tenant, d.id, d.enabled, target, now)
 		if err != nil {
 			return err
 		}
 		ev.Refresh = refresh != "" && target.ID == refresh && d.enabled
-		if notify || ev.Previous.ID != "" || ev.Current.ID != "" {
+		if notify || switched || ev.Previous.ID != "" || ev.Current.ID != "" {
 			events = append(events, ev)
 		}
 	}

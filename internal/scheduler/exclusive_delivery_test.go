@@ -22,8 +22,8 @@ func TestExclusiveDeliveryFollowsTwoDevices(t *testing.T) {
 		}
 	}
 	check(f.st.UpdateTenant(u, store.TenantInput{Name: "owner", MaxDevices: 3, UserKind: "exclusive"}, "platform"))
-	_, one := f.device(u)
-	_, two := f.device(u)
+	first, one := f.device(u)
+	second, two := f.device(u)
 	idToken := map[string]string{}
 	login := func(id string, gen int64, at string) {
 		a, err := f.st.Exclusive(id)
@@ -55,9 +55,12 @@ func TestExclusiveDeliveryFollowsTwoDevices(t *testing.T) {
 		check(f.st.AssignExclusive(id, u, sample(id, 0), "platform"))
 		return id
 	}
-	assertPush := func(id, at string, gen int64) {
+	assertPush := func(id, at string, gen int64, chans ...chan hub.ServerMessage) {
 		t.Helper()
-		for _, ch := range []chan hub.ServerMessage{one, two} {
+		if chans == nil {
+			chans = []chan hub.ServerMessage{one, two}
+		}
+		for _, ch := range chans {
 			m := waitPush(t, ch, id)
 			if m.Mode != "share" || m.AccessToken != at || m.Generation != gen || m.RefreshToken != vault.PlaceholderRefreshToken {
 				t.Fatal("unexpected delivery")
@@ -78,8 +81,20 @@ func TestExclusiveDeliveryFollowsTwoDevices(t *testing.T) {
 	a := add("one", 1)
 	assertPush(a, "one", 1)
 	b := add("two", 2)
-	check(f.st.SetExclusiveCurrent(u, b, "tenant"))
-	assertPush(b, "two", 1)
+	quiet := func(ch chan hub.ServerMessage) {
+		t.Helper()
+		for len(ch) > 0 {
+			if m := <-ch; m.Type != "grants_updated" {
+				t.Fatal("another computer's switch reached this one", m.Type)
+			}
+		}
+	}
+	check(f.st.SetExclusiveCurrent(u, first, b, "tenant"))
+	assertPush(b, "two", 1, one)
+	quiet(two)
+	check(f.st.SetExclusiveCurrent(u, second, b, "tenant"))
+	assertPush(b, "two", 1, two)
+	quiet(one)
 	login(b, 1, "fresh")
 	assertPush(b, "fresh", 2)
 	sample(b, 100)
