@@ -204,27 +204,45 @@ func (m *flowManager) replacementLocked(f *loginFlow) *loginFlow {
 	return old
 }
 
-// retireReplaced ends the flow that f was to replace if the account changed so
-// that it cannot be completed any more either. Otherwise it stays available.
-func (s *Server) retireReplaced(f *loginFlow) {
+// settleReplaced looks at the flow that f failed to replace, whatever f failed
+// with. If that one went through meanwhile, its outcome counts: completing it
+// is itself a change of the account. If the account changed so that it cannot
+// be completed any more, it ends. Otherwise it stays available.
+func (s *Server) settleReplaced(f *loginFlow, reply *loginReply) *loginReply {
 	m := s.flows
 	m.mu.Lock()
-	old := m.replacementLocked(f)
-	if old == nil {
+	old := m.ownedLocked(f.replace, f.request.session, "")
+	if old == nil || old.target != f.target {
 		m.mu.Unlock()
-		return
+		return reply
+	}
+	if old.status == "completing" || old.status == "completed" {
+		defer m.mu.Unlock()
+		if reply.reason != "target_changed" {
+			return reply // The page asks for the previous flow anyway.
+		}
+		reply = loginError(409, "flow_changed", "原授权已处理，请核对结果")
+		if f.status == "failed" {
+			f.reason, f.message = reply.reason, reply.message // for a lookup by request
+		}
+		return reply
 	}
 	work := old.work
+	pending := old.status == "pending"
 	m.mu.Unlock()
+	if !pending {
+		return reply
+	}
 	err := s.validateLogin(work)
 	if !errors.Is(err, store.ErrConflict) && !errors.Is(err, store.ErrNotFound) {
-		return
+		return reply
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if old.status == "pending" {
 		m.finishLocked(old, "failed", "target_changed", loginStoreError(err).message)
 	}
+	return reply
 }
 
 // No database transaction or provider call may take this lock. Session

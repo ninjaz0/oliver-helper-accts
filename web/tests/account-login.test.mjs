@@ -77,6 +77,7 @@ function createLoginHarness(t, initialSnapshot) {
   let methodButtons = [];
   let closes = 0;
   let refreshes = 0;
+  const saves = [];
   let onCloseCb = null;
 
   const mkEl = (id, init = {}) => ({
@@ -157,10 +158,11 @@ function createLoginHarness(t, initialSnapshot) {
     snapshot: () => currentSnap,
     refreshState: async () => { refreshes++; },
     toast() {},
-    onSaved() {},
+    onSaved(result) { saves.push(result); },
   });
 
   return {
+    saved: () => saves,
     openLogin,
     $: (sel) => elements.get(sel),
     methodButton: (m) => methodButtons.find((b) => b.dataset.loginMethod === m),
@@ -286,5 +288,25 @@ for (const way of ['answered', 'answer lost', 'other settings']) {
     assert.equal(h.$('#ob-label').value, changed ? '新备注' : '原始备注');
     h.$('#login-close').onclick(); // stops the progress timer
     assert.equal(cancels, changed ? 0 : 1);
+  });
+}
+
+for (const lost of [false, true]) {
+  test(`a login that completed while it was being replaced counts${lost ? ', also if the answer was lost' : ''}`, async (t) => {
+    const account = { id: 'acc-1', label: '备注', proxyUrl: '', dispatchMode: 'share' };
+    const h = createLoginHarness(t, { accountLoginFlows: true, accounts: [account] });
+    t.mock.method(api, 'startPKCE', async () => ({
+      flowId: 'flow-1', method: 'pkce', status: 'pending', authorizeUrl: link, expiresAt: '2027-01-01T00:00:00Z' }));
+    t.mock.method(api, 'startDeviceLogin', async () => {
+      throw lost ? new APIError('网络中断') : new APIError('原授权已处理', 409, { reason: 'flow_changed' });
+    });
+    t.mock.method(api, 'lookupLogin', async () => (
+      { flowId: 'flow-2', method: 'device', status: 'failed', reason: 'flow_changed', error: '原授权已处理' }));
+    t.mock.method(api, 'loginProgress', async (id) => ({ flowId: id, method: 'pkce', status: 'completed', accountId: 'acc-1' }));
+    h.openLogin({ account });
+    await h.$('#login-start').onclick();
+    await h.$('#login-switch').onclick();
+    await new Promise((done) => setImmediate(done));
+    assert.deepEqual(h.saved(), [{ card: undefined, accountId: 'acc-1' }]);
   });
 }

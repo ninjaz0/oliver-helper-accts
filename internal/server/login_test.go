@@ -417,6 +417,90 @@ func TestRefusedReplacementKeepsAUsableLogin(t *testing.T) {
 	f.revokeWG.Wait()
 }
 
+// While a replacement waits for the provider, the previous login may complete
+// or the account may change. The page must end up with what really happened.
+func TestFailedReplacementReportsThePreviousLogin(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		complete, change bool
+		provider         int
+		status           int
+		reason, previous string
+	}{
+		{"completed meanwhile", true, false, 200, 409, "flow_changed", "completed"},
+		{"completed, provider down", true, false, 503, 409, "flow_changed", "completed"},
+		{"changed", false, true, 200, 409, "target_changed", "failed"},
+		{"changed, provider down", false, true, 503, 409, "target_changed", "failed"},
+		{"provider down", false, false, 503, 502, "start_failed", "pending"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			block, entered, release := blockedLogin(t)
+			defer release()
+			f := newGatewayFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/oauth/token":
+					json.NewEncoder(w).Encode(map[string]any{"access_token": demoToken("pool@example.test", "plus", "pool-ws"), "refresh_token": store.NewID("rt"), "expires_in": 3600})
+				case "/api/accounts/deviceauth/usercode":
+					block()
+					if tc.provider != 200 {
+						w.WriteHeader(tc.provider)
+						return
+					}
+					io.WriteString(w, `{"user_code":"DEMO","device_auth_id":"id","interval":30}`)
+				case "/oauth/revoke":
+				default:
+					t.Error("unexpected request", r.URL.Path)
+				}
+			})
+			flow := exclusiveRequest(t, f, "POST", poolLogin+"/pkce/start", adminLogin, map[string]any{}, 200)
+			id := exclusiveRequest(t, f, "POST", poolLogin+"/pkce/complete", adminLogin, loginCallback(t, flow), 200)["accountId"].(string)
+			body := map[string]any{"reauthAccountId": id}
+			first := exclusiveRequest(t, f, "POST", poolLogin+"/pkce/start", adminLogin, body, 200)
+			body["replaceFlowId"], body["requestId"] = first["flowId"], "second"
+			done := startLoginRequest(f, poolLogin+"/device/start", body)
+			entered()
+			if tc.complete {
+				exclusiveRequest(t, f, "POST", poolLogin+"/pkce/complete", adminLogin, loginCallback(t, first), 200)
+			}
+			if tc.change {
+				if err := f.store.UpdateAccountMeta(id, "colleague", "", 5, nil, "platform"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			release()
+			if status := <-done; status != tc.status {
+				t.Fatal("answered", status)
+			}
+			// The same if the answer was lost.
+			if out := exclusiveRequest(t, f, "POST", flowPath+"lookup", adminLogin, map[string]string{"requestId": "second"}, 200); out["status"] != "failed" || out["reason"] != tc.reason {
+				t.Fatal(out)
+			}
+			loginStatus(t, f, first["flowId"], tc.previous)
+			f.revokeWG.Wait()
+		})
+	}
+	// The provider fails first and the account changed before that request.
+	f := newGatewayFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/token" {
+			json.NewEncoder(w).Encode(map[string]any{"access_token": demoToken("pool@example.test", "plus", "pool-ws"), "refresh_token": store.NewID("rt"), "expires_in": 3600})
+			return
+		}
+		w.WriteHeader(503)
+	})
+	flow := exclusiveRequest(t, f, "POST", poolLogin+"/pkce/start", adminLogin, map[string]any{}, 200)
+	id := exclusiveRequest(t, f, "POST", poolLogin+"/pkce/complete", adminLogin, loginCallback(t, flow), 200)["accountId"].(string)
+	first := exclusiveRequest(t, f, "POST", poolLogin+"/pkce/start", adminLogin, map[string]any{"reauthAccountId": id}, 200)
+	if err := f.store.UpdateAccountMeta(id, "same", "http://127.0.0.1:1", 5, nil, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	if out := exclusiveRequest(t, f, "POST", poolLogin+"/device/start", adminLogin, map[string]any{"reauthAccountId": id, "replaceFlowId": first["flowId"]}, 502); out["reason"] != "start_failed" {
+		t.Fatal(out)
+	}
+	if out := loginStatus(t, f, first["flowId"], "failed"); out["reason"] != "target_changed" {
+		t.Fatal(out)
+	}
+}
+
 func TestAccountProxyRevision(t *testing.T) {
 	f := newGatewayFixture(t, nil)
 	id, _, _, err := f.store.UpsertAccount(store.AccountUpsertInput{Email: "a@example.test", Bundle: vault.TokenBundle{AccessToken: "at"}})

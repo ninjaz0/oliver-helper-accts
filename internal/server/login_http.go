@@ -129,8 +129,8 @@ func (s *Server) loginStart(method string) func(http.ResponseWriter, *http.Reque
 		ctx, reply := s.reserveLogin(r.Context(), f)
 		if reply == nil {
 			reply = s.prepareLogin(ctx, f, pool, platformActor(a))
-			if reply.reason == "target_changed" && f.replace != "" {
-				s.retireReplaced(f)
+			if reply.code != 200 && f.replace != "" {
+				reply = s.settleReplaced(f, reply)
 			}
 		}
 		reply.write(w)
