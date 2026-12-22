@@ -194,7 +194,7 @@ export const api = {
   // poll marks an automatic refresh of a page that is already open.
   egressCurrent: (params, opts) => request('GET', `/api/admin/egress/current${query(params)}`, undefined, opts),
   egressHistory: (params, opts) => request('GET', `/api/admin/egress/history${query(params)}`, undefined, opts),
-  egressViews: (opts) => request('GET', '/api/admin/egress/views', undefined, opts),
+  egressViews: ({ summary, ...opts } = {}) => request('GET', '/api/admin/egress/views' + (summary ? '?summary=1' : ''), undefined, opts),
 };
 
 // A refresh requested during a fetch (e.g. after a mutation) invalidates that

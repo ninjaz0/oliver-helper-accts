@@ -176,6 +176,96 @@ test('a session without the role loses all addresses at once', async (t) => {
   assert.equal(s.model.history.page, null);
 });
 
+test('a late history response cannot restore addresses after a refusal or switch-off', async (t) => {
+  for (const state of [403, 404, 'off']) {
+    const s = await opened(t);
+    s.model.filter({ days: 7 });
+    const history = await s.next('history');
+    s.model.read(true);
+    const current = await s.next('current');
+    if (state === 'off') current.answer({ enabled: false, serverTime: at });
+    else current.fail(state, '不可查看');
+    await s.settle();
+    history.answer(page());
+    await s.settle();
+    assert.ok(history.signal.aborted, String(state));
+    assert.equal(s.model.history.page, null);
+    assert.equal(s.model.history.busy, false);
+    assert.equal(s.model.signedIn, null);
+    assert.equal(JSON.stringify(s.model).includes('223.5.5.42'), false);
+  }
+});
+
+test('a refused history request also cancels a pending current read', async (t) => {
+  const s = server(t);
+  s.model.open({ tenantId: 'anna' });
+  const current = await s.next('current');
+  (await s.next('history')).fail(403, '无权限');
+  await s.settle();
+  current.answer(present('1.1.1.1'));
+  await s.settle();
+  assert.ok(current.signal.aborted);
+  assert.equal(s.model.current, null);
+  assert.equal(s.denied, 1);
+});
+
+test('switching off from history cancels the current read and a manual refresh can reopen both', async (t) => {
+  const s = server(t);
+  s.model.open({ tenantId: 'anna' });
+  const current = await s.next('current');
+  await s.reply('history', { enabled: false, serverTime: at });
+  assert.ok(current.signal.aborted);
+  s.model.read(true);
+  assert.equal(s.calls.length, 0);
+  s.model.read();
+  await s.reply('current', present('1.1.1.1'));
+  await s.reply('history', page());
+  assert.ok(s.model.enabled);
+  assert.equal(s.model.history.page.records.length, 1);
+});
+
+test('a duplicate-only last page retains the Back action and no old address', async (t) => {
+  const s = server(t);
+  s.model.open({ tenantId: 'anna' });
+  await s.reply('history', page({ next: 'last' }));
+  await s.reply('current', present('1.1.1.1'));
+  s.model.turn(1);
+  s.model.turn(1);
+  assert.equal(s.calls.length, 1);
+  await s.reply('history', page({ records: [record({ id: 4, startedBeforeWindow: true })] }));
+  assert.deepEqual(s.model.history.page.records, []);
+  assert.equal(s.model.history.trail.length, 2);
+  assert.equal(JSON.stringify(s.model.history).includes('223.5.5.42'), false);
+  s.model.turn(-1);
+  await s.reply('history', page());
+  assert.equal(s.model.history.page.records.length, 1);
+  assert.equal(s.model.history.seen.size, 0);
+});
+
+test('a segment clipped during paging appears once, including after going back or refiltering', async (t) => {
+  const s = server(t);
+  s.model.open({ tenantId: 'anna' });
+  const first = page({ records: [record({ id: 2 })], total: 2, next: 'second' });
+  await s.reply('history', first);
+  await s.reply('current', present('223.5.5.42'));
+  const clipped = page({ records: [record({ id: 2, startedBeforeWindow: true })], total: 2, next: 'third' });
+  const older = page({ records: [record({ id: 1, startedBeforeWindow: true })], total: 2 });
+  s.model.turn(1);
+  await s.reply('history', clipped);
+  assert.equal(s.calls[0]?.params.cursor, 'third');
+  await s.reply('history', older);
+  assert.deepEqual(s.model.history.page.records.map((r) => r.id), [1]);
+  s.model.turn(-1);
+  assert.equal(s.calls[0].params.cursor, '');
+  await s.reply('history', first);
+  s.model.turn(1);
+  await s.reply('history', page({ records: [...clipped.records, ...older.records], total: 2 }));
+  assert.deepEqual(s.model.history.page.records.map((r) => r.id), [1]);
+  s.model.filter({ deviceId: 'd1' });
+  await s.reply('history', clipped);
+  assert.deepEqual(s.model.history.page.records.map((r) => r.id), [2]);
+});
+
 test('a long device list is read in parts', async (t) => {
   const s = server(t);
   const devices = Array.from({ length: 150 }, (_, i) => `d${i}`);
@@ -242,5 +332,5 @@ test('devices of the same name are told apart and region data is credited', () =
   assert.match(credit({ loaded: true, version: 'DBIP-City-Lite 2026-12-01', stale: true }), /db-ip\.com.*creativecommons\.org\/licenses\/by\/4\.0.*2026-12-01.*已过期/s);
   assert.match(credit({ loaded: false, problem: '尚未安装地区库' }), /^尚未安装地区库，地区暂时未知/);
   assert.match(credit({ loaded: false, problem: '地区库缺少 IPv6 数据' }), /^地区库缺少 IPv6 数据，/);
-  assert.match(exitNotes({ current: { entries: [{ family: 6, state: 'problem', reason: '入口证书无效' }, { family: 4, state: 'ok' }] } }), /IPv6 观测入口异常：入口证书无效/);
+  assert.match(exitNotes({ current: { entries: [{ family: 4, state: 'problem', reason: '入口证书无效' }] } }), /IPv4 观测入口异常，部分设备可能暂时没有出口 IP。原因：入口证书无效。/);
 });

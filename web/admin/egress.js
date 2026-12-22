@@ -20,12 +20,22 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
   let reading;
   let paging;
 
-  function close() {
+  function cancelReads() {
     epoch++;
     reading?.abort();
     paging?.abort();
     reading = paging = undefined;
+  }
+
+  function close() {
+    cancelReads();
     Object.assign(m, { target: null, current: null, signedIn: null, asOf: '', failed: '', history: null });
+  }
+
+  // Remember only stable record IDs while paging. A segment trimmed by
+  // retention can move behind the cursor even if it was already displayed.
+  function firstPage() {
+    return { trail: [{ cursor: '' }], seen: new Set(), news: false };
   }
 
   // target is { devices } for the list or { tenantId, deviceId } for one user.
@@ -35,7 +45,7 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
     if (target.tenantId) {
       m.history = {
         deviceId: target.deviceId || '', family: 0, days: 180,
-        trail: [''], page: null, revision: 0, news: false, busy: false, failed: '',
+        ...firstPage(), page: null, revision: 0, busy: false, failed: '',
       };
       load();
     }
@@ -62,12 +72,13 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
       m.current = null;
       changed();
     }
-    if (reading || !m.target.tenantId && !m.target.devices.length) return;
+    if (reading || !m.target || !m.target.tenantId && !m.target.devices.length) return;
     const mine = epoch;
     reading = new AbortController();
     try {
       const got = await ask(m.target, poll, { signal: reading.signal, timeoutMs: TIMEOUT });
       if (mine !== epoch) return;
+      if (got.enabled === false) return clearResults('', got);
       m.enabled = got.enabled;
       if (got.problem) throw new Error(got.problem);
       okAt = now();
@@ -75,11 +86,11 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
       Object.assign(m, { current: got, signedIn, asOf: got.serverTime, failed: '' });
       follow(got);
     } catch (err) {
-      if (mine !== epoch || err.status === 401) return;
+      if (mine !== epoch) return;
+      if ([401, 403, 404].includes(err.status)) return clearResults(err.message);
       // Only a server that observes answers this way.
       if (err.status === 503) m.enabled = true;
       Object.assign(m, { current: null, failed: err.message || '读取失败' });
-      if (err.status === 403) forbid();
     } finally {
       if (mine === epoch) {
         reading = undefined;
@@ -88,16 +99,21 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
     }
   }
 
-  // forbid drops all addresses at once when the session loses its role.
-  function forbid() {
-    if (m.history) Object.assign(m.history, { page: null, failed: m.failed });
-    denied();
+  // A successful read must not restore the other request's results after
+  // access was revoked, the user was deleted, or observation was switched off.
+  function clearResults(failed, off) {
+    cancelReads();
+    Object.assign(m, { current: off ? { enabled: false, serverTime: off.serverTime } : null, signedIn: null, asOf: '', failed });
+    if (off) m.enabled = false;
+    if (m.history) Object.assign(m.history, { ...firstPage(), page: null, revision: 0, busy: false, failed });
+    changed();
+    if (!off) denied();
   }
 
   // follow carries what is new in the present over to the history on screen.
   function follow(got) {
     const h = m.history;
-    if (h?.failed && !h.page && !paging) load(true); // The server is back.
+    if (h && !h.page && !paging) load(true); // The server is back.
     if (!h?.page) return;
     const seen = new Map((got.devices || []).flatMap((d) => d.families || []).map((f) => [f.record, f.lastSeen]));
     for (const r of h.page.records) {
@@ -115,22 +131,31 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
     const controller = paging = new AbortController();
     h.busy = !poll;
     try {
-      const got = await client.egressHistory({
-        tenantId: m.target.tenantId, deviceId: h.deviceId, family: h.family, days: h.days,
-        limit: PAGE_SIZE, cursor: h.trail.at(-1), poll,
-      }, { signal: controller.signal, timeoutMs: TIMEOUT });
-      if (paging !== controller) return;
-      if (got.problem) throw new Error(got.problem);
-      Object.assign(h, { page: { ...got, records: got.records || [] }, failed: '' });
+      let cursor = h.trail.at(-1).cursor;
+      let got, records;
+      const skipped = new Set();
+      for (;;) {
+        got = await client.egressHistory({
+          tenantId: m.target.tenantId, deviceId: h.deviceId, family: h.family, days: h.days,
+          limit: PAGE_SIZE, cursor, poll,
+        }, { signal: controller.signal, timeoutMs: TIMEOUT });
+        if (paging !== controller) return;
+        if (got.enabled === false) return clearResults('', got);
+        if (got.problem) throw new Error(got.problem);
+        records = (got.records || []).filter((r) => !h.seen.has(r.id));
+        if (records.length || !got.next || !got.records?.length) break;
+        // Skip a duplicate-only page without adding another Back step.
+        if (skipped.has(got.next) || skipped.size >= h.seen.size) throw new Error('翻页位置无效，请重新查询');
+        skipped.add(got.next);
+        cursor = got.next;
+      }
+      Object.assign(h, { page: { ...got, records }, failed: '' });
       if (h.trail.length === 1) Object.assign(h, { revision: got.revision || 0, news: false });
     } catch (err) {
-      if (paging !== controller || err.status === 401) return;
+      if (paging !== controller) return;
+      if ([401, 403, 404].includes(err.status)) return clearResults(err.message);
       h.failed = err.message || '读取失败';
       if (!poll) h.page = null;
-      if (err.status === 403) {
-        Object.assign(m, { current: null, failed: h.failed });
-        forbid();
-      }
     } finally {
       if (paging === controller) {
         paging = undefined;
@@ -141,7 +166,7 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
   }
 
   function filter(change) {
-    Object.assign(m.history, change, { trail: [''] });
+    Object.assign(m.history, change, firstPage());
     load();
     changed();
   }
@@ -149,10 +174,17 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
   // turn goes one page on (1), back (-1), to the first page (0) or tries the
   // same one again.
   function turn(step) {
-    const { trail, page } = m.history;
-    if (step > 0 && page?.next) trail.push(page.next);
-    if (step < 0 && trail.length > 1) trail.pop();
-    if (step === 0) trail.length = 1;
+    const { trail, page, seen, busy } = m.history;
+    if (busy) return;
+    if (step > 0 && page?.next) {
+      const previous = page.records.map((r) => r.id);
+      for (const id of previous) seen.add(id);
+      trail.push({ cursor: page.next, previous });
+    }
+    if (step < 0 && trail.length > 1) {
+      for (const id of trail.pop().previous) seen.delete(id);
+    }
+    if (step === 0) Object.assign(m.history, firstPage());
     load();
     changed();
   }
@@ -264,7 +296,7 @@ export function exitNotes(m) {
     out.push(`${m.failed}。${m.asOf ? `最近一次成功读取于 ${beijing(m.asOf).slice(11)}。` : ''}`);
   }
   for (const e of m.current?.entries || []) {
-    if (e.state === 'problem') out.push(`IPv${e.family} 观测入口异常：${e.reason}。该地址族可能没有观测结果。`);
+    if (e.state === 'problem') out.push(`IPv${e.family} 观测入口异常，部分设备可能暂时没有出口 IP。原因：${e.reason}。`);
   }
   return out.map((text) => `<div class="usage-note usage-note--warn" role="status"><svg class="icon"><use href="#i-alert"></use></svg><span>${esc(text)}</span></div>`).join('');
 }
@@ -304,7 +336,7 @@ const screen = `<div class="exit-head">
       <h2 class="panel__title">地址变化</h2>
       <div class="toolbar__group">
         <select class="select select--sm" id="exit-device" aria-label="筛选设备"></select>
-        <select class="select select--sm" id="exit-family" aria-label="筛选地址族">${option(0, '全部地址族')}${option(4, 'IPv4')}${option(6, 'IPv6')}</select>
+        <select class="select select--sm" id="exit-family" aria-label="筛选地址族" hidden>${option(0, '全部地址族')}${option(4, 'IPv4')}${option(6, 'IPv6')}</select>
         <select class="select select--sm" id="exit-days" aria-label="时间范围">${option(1, '近 24 小时')}${option(7, '近 7 天')}${option(30, '近 30 天')}${option(180, '近 180 天')}</select>
       </div>
     </div>
@@ -350,10 +382,56 @@ export function createEgressAdmin({ workspace, snapshot, rerender, refreshState 
 
   // Unchanged markup is left alone, so a selected address stays selected.
   function put(el, html) {
-    if (!el || el.exitMarkup === html) return false;
+    if (!el || el.exitMarkup === html) return;
     el.innerHTML = html;
     el.exitMarkup = html;
-    return true;
+  }
+
+  // putRows shows one element per entry of rows, a Map from id to markup. What
+  // stays keeps its element, and with it whether it is open, focused or
+  // selected. Normal refreshes insert new rows ahead of the existing ones.
+  function putRows(box, rows) {
+    const made = document.createElement('template');
+    if (box.exitMarkup !== undefined) box.replaceChildren(); // It showed something else.
+    box.exitMarkup = undefined;
+    const kept = new Map();
+    for (const el of [...box.children]) {
+      if (rows.has(el.exitID)) kept.set(el.exitID, el);
+      else el.remove();
+    }
+    let at = box.firstElementChild;
+    for (const [id, html] of rows) {
+      let row = kept.get(id);
+      if (row && row !== at) box.insertBefore(row, at);
+      if (!row || row.exitMarkup !== html) {
+        made.innerHTML = html;
+        const now = made.content.firstElementChild;
+        row = row ? morph(row, now) : box.insertBefore(now, at);
+        Object.assign(row, { exitID: id, exitMarkup: html });
+      }
+      at = row.nextElementSibling;
+    }
+  }
+
+  // morph gives old the content of now, touching only what differs, and
+  // returns the element that is in the page.
+  function morph(old, now) {
+    if (old.nodeName !== now.nodeName || old.childNodes.length !== now.childNodes.length) {
+      old.replaceWith(now);
+      return now;
+    }
+    if (old.nodeType === Node.TEXT_NODE) {
+      if (old.data !== now.data) old.data = now.data;
+      return old;
+    }
+    for (const a of [...old.attributes]) {
+      if (a.name === 'open' && old.tagName === 'DETAILS') continue;
+      if (!now.hasAttribute(a.name)) old.removeAttribute(a.name);
+    }
+    for (const a of now.attributes) if (old.getAttribute(a.name) !== a.value) old.setAttribute(a.name, a.value);
+    const from = [...now.childNodes];
+    [...old.childNodes].forEach((child, i) => morph(child, from[i]));
+    return old;
   }
 
   function list(snap) {
@@ -386,10 +464,18 @@ export function createEgressAdmin({ workspace, snapshot, rerender, refreshState 
       };
     }
     const tenants = snap.tenants;
-    const tenantId = chosen.tenantId ||= snap.devices[0]?.tenantId || tenants[0]?.id || '';
+    if (!tenants.some((t) => t.id === chosen.tenantId)) {
+      const first = snap.devices[0]?.tenantId;
+      chosen = { tenantId: tenants.some((t) => t.id === first) ? first : tenants[0]?.id };
+    }
+    const tenantId = chosen.tenantId;
     put($('#exit-user'), tenants.map((t) => option(t.id, t.username ? `${t.name} · ${t.username}` : t.name)).join(''));
     $('#exit-user').value = tenantId;
-    if (!tenantId) return;
+    if (!tenantId) {
+      close();
+      workspace.innerHTML = '<div class="empty"><div class="empty__title">暂无用户</div><button type="button" class="btn btn--sm" data-goto-tab="devices">返回设备</button></div>';
+      return;
+    }
     if (model.target?.tenantId !== tenantId) open({ ...chosen, tenantId });
     else paint();
   }
@@ -423,13 +509,13 @@ export function createEgressAdmin({ workspace, snapshot, rerender, refreshState 
     $('#exit-stamp').textContent = !model.asOf ? '' : model.failed ? `刷新失败 · 最近成功 ${beijing(model.asOf).slice(11)}` : `每 5 秒刷新 · ${beijing(model.asOf).slice(11)} 更新`;
     put($('#exit-notes'), exitNotes(model));
     const empty = (title, desc = '') => `<div class="empty"><div class="empty__title">${title}</div>${desc && `<div class="empty__desc">${desc}</div>`}</div>`;
-    put($('#exit-current'), !current ? `<div class="usage-loading">${model.failed ? '服务暂不可用，当前地址未知' : '读取中…'}</div>`
-      : off ? empty('未启用', '服务器没有开启出口 IP 观测。')
-        : (current.devices || []).map(currentRow).join('') || empty('暂无设备', '该用户没有已登录的设备。'));
-    if (current) {
-      put($('#exit-device'), deviceOptions(current, h.deviceId));
-      $('#exit-family').hidden = configured(current.entries).length < 2;
+    if (current?.devices?.length) putRows($('#exit-current'), new Map(current.devices.map((d) => [d.id, currentRow(d)])));
+    else {
+      put($('#exit-current'), !current ? `<div class="usage-loading">${model.failed ? '服务暂不可用，当前地址未知' : '读取中…'}</div>`
+        : off ? empty('未启用', '服务器没有开启出口 IP 观测。') : empty('暂无设备', '该用户没有已登录的设备。'));
     }
+    if (current || !model.signedIn) put($('#exit-device'), deviceOptions(current, h.deviceId));
+    $('#exit-family').hidden = configured(current?.entries).length < 2;
     $('#exit-device').value = h.deviceId;
     $('#exit-family').value = String(h.family);
     $('#exit-days').value = String(h.days);
@@ -441,24 +527,16 @@ export function createEgressAdmin({ workspace, snapshot, rerender, refreshState 
     const box = $('#exit-rows');
     const signedOut = (r) => Boolean(model.signedIn) && !model.signedIn.has(r.deviceId);
     const again = '<button type="button" class="btn btn--sm" data-exit-turn="again">重试</button>';
-    let html;
-    if (off) html = empty('暂无记录');
-    else if (!h.page) html = h.failed ? `<div class="usage-section-error">${esc(h.failed)}<div>${again}</div></div>` : '<div class="usage-loading">读取中…</div>';
-    else if (h.page.records.length) html = h.page.records.map((r) => recordRow(r, signedOut(r))).join('');
-    else if (h.deviceId || h.family || h.days !== 180) html = `<div class="empty"><div class="empty__title">没有符合条件的记录</div><button type="button" class="btn btn--sm" data-exit-clear="1">清除筛选条件</button></div>`;
-    else html = empty('暂无记录', '该用户的设备还没有观测到出口 IP。');
+    if (off) put(box, empty('暂无记录'));
+    else if (!h.page) put(box, h.failed ? `<div class="usage-section-error">${esc(h.failed)}<div>${again}</div></div>` : '<div class="usage-loading">读取中…</div>');
+    else if (h.page.records.length) putRows(box, new Map(h.page.records.map((r) => [r.id, recordRow(r, signedOut(r))])));
+    else if (h.trail.length > 1) put(box, empty('本页没有更多记录', '记录可能已过期或已在前页显示。'));
+    else if (h.deviceId || h.family || h.days !== 180) put(box, `<div class="empty"><div class="empty__title">没有符合条件的记录</div><button type="button" class="btn btn--sm" data-exit-clear="1">清除筛选条件</button></div>`);
+    else put(box, empty('暂无记录', '该用户的设备还没有观测到出口 IP。'));
 
-    const opened = new Set([...box.querySelectorAll('details[open]')].map((d) => d.dataset.record));
-    const focused = document.activeElement?.closest('.exit-record')?.dataset.record;
-    if (put(box, html)) {
-      for (const d of box.querySelectorAll('details')) {
-        d.open = opened.has(d.dataset.record);
-        if (focused === d.dataset.record) d.querySelector('summary').focus({ preventScroll: true });
-      }
-    }
     for (const r of h.page?.records || []) {
       const end = box.querySelector(`[data-end="${r.id}"]`);
-      if (end) end.textContent = beijing(r.end);
+      if (end && end.textContent !== beijing(r.end)) end.textContent = beijing(r.end);
     }
     box.classList.toggle('is-stale', h.busy && Boolean(h.page));
 
@@ -467,7 +545,7 @@ export function createEgressAdmin({ workspace, snapshot, rerender, refreshState 
     put($('#exit-total'), h.news ? `<button type="button" class="btn btn--sm" data-exit-turn="0">有新记录，回到第一页</button>` : total + late);
     const pages = h.page ? Math.max(1, Math.ceil(h.page.total / PAGE_SIZE)) : 1;
     const at = h.trail.length;
-    $('#exit-pager').hidden = !h.page || !h.page.records.length;
+    $('#exit-pager').hidden = !h.page || (!h.page.records.length && at === 1);
     put($('#exit-pager'), `<span class="muted num">第 ${at} / ${Math.max(at, pages)}${h.page?.totalMore ? '+' : ''} 页 · 展开查看首末时间和前次地址</span>
       <div class="row-actions">
         <button type="button" class="btn btn--sm" data-exit-turn="-1" ${at > 1 ? '' : 'disabled'}>上一页</button>

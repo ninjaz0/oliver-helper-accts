@@ -832,6 +832,22 @@ tbody tr:hover td {
   .device-table td[data-label]::before { content: attr(data-label); display: block; margin-bottom: 4px; font-size: var(--text-xs); color: var(--ink-secondary); }
   .device-table .select[data-exclusive-device] { width: 100%; max-width: none; }
   .device-table .row-actions .btn { min-height: 36px; }
+
+  /* Keep action and time together when there is room. */
+  .audit-table, .audit-table tbody { display: block; }
+  .audit-table thead { display: none; }
+  .audit-table tr { display: grid; grid-template-columns: minmax(0, 1fr) max-content; gap: 3px 12px; padding: 12px 18px; border-bottom: 1px solid var(--border); }
+  .audit-table tr:last-child { border-bottom: 0; }
+  .audit-table td { grid-column: 1 / -1; padding: 0; border: 0; min-width: 0; overflow-wrap: anywhere; }
+  .audit-table td:nth-child(1) { grid-area: 1 / 2; }
+  .audit-table td:nth-child(3) { grid-area: 1 / 1; }
+  .audit-table td[data-label] { display: grid; grid-template-columns: 4em minmax(0, 1fr); font-size: var(--text-xs); }
+  .audit-table td[data-label]::before { content: attr(data-label); color: var(--ink-muted); font-family: var(--font-sans); }
+  .audit-table td:empty { display: none; }
+}
+@media (max-width: 374px) {
+  .audit-table tr { grid-template-columns: minmax(0, 1fr); }
+  .audit-table td:nth-child(1) { grid-area: 2 / 1; font-size: var(--text-xs); }
 }
 .quota-stack {
   display: flex;

@@ -53,6 +53,7 @@ const state = {
   auditSubTab: 'token',
   auditSearch: '',
   exitViews: null, // who looked at exit addresses, loaded on demand
+  exitViewsController: null,
   deviceFlowController: null,
   deviceFlowTimer: null,
   activeDeviceFlowId: null,
@@ -221,7 +222,7 @@ function resetWorkspace() {
   state.accountSearch = '';
   state.auditSubTab = 'token';
   state.auditSearch = '';
-  state.exitViews = null;
+  clearExitViews();
   $('#workspace').replaceChildren();
   $('#sidebar').classList.remove('is-open');
   $('#sidebar-role').textContent = '';
@@ -407,7 +408,7 @@ $('#btn-refresh').addEventListener('click', async () => {
     await triggerAutoQuotaRefresh(true);
   }
   if (state.tab === 'usage') loadUsage({ quota: true });
-  if (state.tab === 'audit' && state.auditSubTab === 'views') loadExitViews();
+  if (state.tab === 'audit') loadExitViews();
   egress.refresh();
   await refreshState(false);
   setBusy(btn, false);
@@ -551,6 +552,7 @@ function renderAll() {
   if (state.tab !== 'usage') abortUsage();
   if (state.tab !== 'budgets') budgets.reset();
   if (state.tab !== 'devices' && state.tab !== 'egress') egress.close();
+  if (state.tab !== 'audit' || !isPlatform) clearExitViews();
   switch (state.tab) {
     case 'overview':
       ws.innerHTML = renderOverview(snap);
@@ -1797,6 +1799,7 @@ function renderGrants(snap) {
 
 function renderAudit(snap) {
   if (!$('#audit-table-slot')) {
+    loadExitViews();
     $('#workspace').innerHTML = `
       <div class="panel">
         <div class="panel__head">
@@ -1809,24 +1812,43 @@ function renderAudit(snap) {
       </div>
     `;
   }
-  $('#audit-filters').innerHTML = `
+  const filters = `
     ${snap.role === 'platform' ? `<button type="button" class="segmented__item ${state.auditSubTab === 'token' ? 'is-active' : ''}" data-audit-sub="token">Token (${snap.tokenEvents.length})</button>` : ''}
     <button type="button" class="segmented__item ${state.auditSubTab === 'audit' ? 'is-active' : ''}" data-audit-sub="audit">审计 (${snap.auditLogs.length})</button>
-    ${snap.role === 'platform' ? `<button type="button" class="segmented__item ${state.auditSubTab === 'views' ? 'is-active' : ''}" data-audit-sub="views">出口 IP 查看记录</button>` : ''}
+    ${snap.role === 'platform' && (state.exitViews?.enabled || state.exitViews?.hasViews || state.exitViews?.error) ? `<button type="button" class="segmented__item ${state.auditSubTab === 'views' ? 'is-active' : ''}" data-audit-sub="views">出口 IP 查看记录</button>` : ''}
   `;
+  const bar = $('#audit-filters');
+  if (bar.shown !== filters) {
+    bar.innerHTML = filters;
+    bar.shown = filters;
+  }
   renderAuditTable(snap);
 }
 
+function clearExitViews() {
+  state.exitViewsController?.abort();
+  state.exitViewsController = null;
+  state.exitViews = null;
+  if (state.auditSubTab === 'views') state.auditSubTab = 'audit';
+}
+
 async function loadExitViews() {
+  if (state.snap?.role !== 'platform') return;
+  state.exitViewsController?.abort();
+  const controller = state.exitViewsController = new AbortController();
+  const summary = state.auditSubTab !== 'views';
   let loaded;
   try {
-    loaded = await api.egressViews();
+    loaded = await api.egressViews({ summary, signal: controller.signal });
+    if (!summary) loaded.hasViews = Boolean(loaded.views?.length);
   } catch (err) {
     loaded = { error: err.message };
   }
-  if (!state.snap) return;
+  if (controller.signal.aborted || state.snap?.role !== 'platform' || state.tab !== 'audit') return;
+  state.exitViewsController = null;
   state.exitViews = loaded;
-  if (state.tab === 'audit') renderAuditTable(state.snap);
+  if (!loaded.enabled && !loaded.hasViews && !loaded.error && state.auditSubTab === 'views') state.auditSubTab = 'audit';
+  renderAudit(state.snap);
 }
 
 function renderAuditTable(snap) {
@@ -1862,19 +1884,19 @@ function renderAuditTable(snap) {
     const target = (l) => (views ? names.get(l.targetId) : '') || `${l.targetType} ${shortID(l.targetId, 10)}`;
     const items = (views ? state.exitViews.views : snap.auditLogs).filter((l) => {
       if (!q) return true;
-      return `${l.actor} ${l.action} ${l.targetType} ${l.detail}`.toLowerCase().includes(q);
+      return `${l.actor} ${auditActor(l.actor)} ${l.action} ${auditAction(l.action)} ${l.targetType} ${target(l)} ${l.detail}`.toLowerCase().includes(q);
     });
     bodyHTML = items.length === 0
       ? `<div class="empty"><div class="empty__title">暂无记录</div></div>`
-      : `<div class="table-wrap"><table>
+      : `<div class="table-wrap"><table class="audit-table">
           <thead><tr><th>时间</th><th>操作者</th><th>动作</th><th>目标</th><th>详情</th></tr></thead>
           <tbody>
             ${items.map((l) => `<tr>
               <td class="num muted">${esc(fmtDateTime(l.at))}</td>
-              <td>${esc(auditActor(l.actor))}</td>
+              <td data-label="操作者">${esc(auditActor(l.actor))}</td>
               <td class="cell-main">${esc(auditAction(l.action))}</td>
-              <td class="${views ? '' : 'mono '}muted">${esc(target(l))}</td>
-              <td>${esc(l.detail)}</td>
+              <td data-label="目标" class="${views ? '' : 'mono '}muted">${esc(target(l))}</td>
+              <td data-label="详情">${esc(l.detail)}</td>
             </tr>`).join('')}
           </tbody>
         </table></div>`;
@@ -2880,8 +2902,14 @@ $('#workspace').addEventListener('click', async (e) => {
 
   const auditSub = e.target.closest('[data-audit-sub]');
   if (auditSub) {
+    const wasViews = state.auditSubTab === 'views';
     state.auditSubTab = auditSub.dataset.auditSub;
     if (state.auditSubTab === 'views') loadExitViews();
+    else if (wasViews) {
+      state.exitViewsController?.abort();
+      state.exitViewsController = null;
+      if (state.exitViews) delete state.exitViews.views;
+    }
     renderAudit(snap);
     return;
   }
