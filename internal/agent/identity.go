@@ -199,6 +199,10 @@ func serverRoots(caPath string) (*x509.CertPool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("读取服务端 CA 证书失败: %w", err)
 	}
+	return parseRoots(raw)
+}
+
+func parseRoots(raw []byte) (*x509.CertPool, error) {
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(raw) {
 		return nil, errors.New("服务端 CA PEM 格式无效")

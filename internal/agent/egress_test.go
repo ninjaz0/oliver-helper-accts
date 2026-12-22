@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -716,6 +717,122 @@ func TestEgressHandover(t *testing.T) {
 	})
 }
 
+// The helper of a Mac is not told about a login that an older background
+// service handles. It must not wait out what the server said to the one before.
+func TestEgressNoticesALoginByItself(t *testing.T) {
+	runEgressSim(t, func(s *egressSim) {
+		s.token = "anna"
+		s.asked = func(w http.ResponseWriter, _ string) bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.token == "berta" {
+				return false
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			return true
+		}
+		s.start()
+		s.want(32, "0 ask anna ")
+		s.set(func() { s.token = "berta" })
+		got := s.after(6)
+		if len(matching(got, "ask berta")) != 1 || len(matching(got, " s1 v4 1")) != 1 {
+			t.Fatal("still waiting for the login before", got)
+		}
+		s.set(func() { s.token = "" })
+		s.after(6)
+		s.want(600)
+	})
+}
+
+// One family that is always refused must not slow down the other one, whose
+// session has to start over once.
+func TestEgressFamiliesBackOffIndependently(t *testing.T) {
+	runEgressSim(t, func(s *egressSim) {
+		s.token = "anna"
+		resync := true
+		s.sampled = func(w http.ResponseWriter, _ *http.Request, fam string, round int64) bool {
+			switch {
+			case fam == "v6":
+				refuse(w, http.StatusUnauthorized, egress.CodeTicket)
+			case round == 120 && resync:
+				resync = false
+				refuse(w, http.StatusConflict, egress.CodeResync)
+			default:
+				return false
+			}
+			return true
+		}
+		s.start()
+		s.after(594)
+		if got := matching(s.after(60), " s2 v4 "); len(got) != 12 {
+			t.Fatal(len(got), "IPv4 rounds in the minute after starting over", got)
+		}
+	})
+}
+
+// An answer that breaks off says nothing about the version of the server.
+func TestEgressAnswerCutOff(t *testing.T) {
+	runEgressSim(t, func(s *egressSim) {
+		s.token = "anna"
+		cut := func(at float64) func(http.ResponseWriter, string) bool {
+			return func(w http.ResponseWriter, _ string) bool {
+				if time.Since(s.begun).Seconds() > at {
+					return false
+				}
+				w.Header().Set("Content-Length", "500")
+				_, _ = io.WriteString(w, `{"enabled":true,"session":"s`)
+				w.(http.Flusher).Flush()
+				panic(http.ErrAbortHandler)
+			}
+		}
+		s.asked = cut(0.5)
+		s.start()
+		s.want(4, append([]string{"0 ask anna ", "1 ask anna "}, rounds(1, "s1", 1, 1)...)...)
+
+		// The same while renewing: the tickets at hand are still good.
+		s.set(func() { s.asked = cut(490) })
+		got := s.after(600)
+		if v4 := matching(got, " s1 v4 "); len(v4) != 120 || len(matching(got, "ask")) < 3 {
+			t.Fatal(len(v4), "IPv4 rounds in ten minutes", matching(got, "ask"))
+		}
+	})
+}
+
+// Acceptance 17: the limit on negotiations holds, whatever else happens.
+func TestEgressNegotiationLimitHolds(t *testing.T) {
+	limited := func(w http.ResponseWriter, _ string) bool {
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+		return true
+	}
+	t.Run("refused tickets", func(t *testing.T) {
+		runEgressSim(t, func(s *egressSim) {
+			s.token = "anna"
+			s.start()
+			s.after(7)
+			s.set(func() { clear(s.tickets); s.asked = limited })
+			if asks := matching(s.after(62), "ask"); !slices.Equal(asks, []string{"10 ask anna s1"}) {
+				t.Fatal(asks)
+			}
+			s.set(func() { s.asked = nil })
+			got := s.after(5)
+			if asks := matching(got, "ask"); !slices.Equal(asks, []string{"70 ask anna s1"}) || len(matching(got, " s1 v4 ")) != 1 {
+				t.Fatal("not resumed", got)
+			}
+		})
+	})
+	t.Run("changed clock", func(t *testing.T) {
+		runEgressSim(t, func(s *egressSim) {
+			s.token, s.asked = "anna", limited
+			s.start()
+			s.want(3, "0 ask anna ")
+			s.set(func() { s.skew = -time.Hour; s.asked = nil })
+			s.want(56)
+			s.want(2, append([]string{"60 ask anna "}, rounds(60, "s1", 1, 1)...)...)
+		})
+	})
+}
+
 // Whatever goes wrong in here, the process that also hosts accounts goes on,
 // and the next one can observe.
 func TestEgressContainsPanics(t *testing.T) {
@@ -1001,6 +1118,34 @@ func TestEgressLoginFollowsCore(t *testing.T) {
 	none("over plain HTTP")
 	c.cfg.ServerURL, c.cfg.CAPath = "https://"+simHost, filepath.Join(c.stateDir, "missing.pem")
 	none("without the server's CA")
+}
+
+// A server with its own CA may replace it under the same path.
+func TestEgressLoginFollowsTheCA(t *testing.T) {
+	dir := t.TempDir()
+	token, ca := filepath.Join(dir, "device-token"), filepath.Join(dir, "ca.pem")
+	writeTestFile(t, token, "secret")
+	key := func() [sha256.Size]byte {
+		t.Helper()
+		l, ok := loadEgressLogin("https://"+simHost, ca, false, token, "")
+		if !ok || l.roots == nil {
+			t.Fatal("no login", ok)
+		}
+		return l.key
+	}
+	leaf, _ := simCert()
+	first := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Certificate[0]})
+	writeTestFile(t, ca, string(first))
+	before := key()
+	if key() != before {
+		t.Fatal("changes by itself")
+	}
+	srv := httptest.NewTLSServer(nil)
+	defer srv.Close()
+	writeTestFile(t, ca, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})))
+	if key() == before {
+		t.Fatal("keeps trusting the CA before")
+	}
 }
 
 // accts-agent run has no Core and signs in with its certificate.

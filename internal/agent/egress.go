@@ -50,7 +50,8 @@ type egressLogin struct {
 	token  string          // password login, or
 	cert   tls.Certificate // an enrolled certificate
 	roots  *x509.CertPool  // nil = the system's
-	// key tells two logins apart, also of the same user on the same computer.
+	// key changes with anything that connections depend on, also when the
+	// same user signs in again or the server's CA is replaced.
 	key [sha256.Size]byte
 }
 
@@ -68,11 +69,17 @@ func loadEgressLogin(server, caPath string, insecure bool, tokenPath, identityPa
 	} else {
 		return egressLogin{}, false
 	}
-	var err error
-	if l.roots, err = serverRoots(caPath); err != nil {
-		return egressLogin{}, false
+	var ca []byte
+	if caPath != "" {
+		var err error
+		if ca, err = os.ReadFile(caPath); err == nil {
+			l.roots, err = parseRoots(ca)
+		}
+		if err != nil {
+			return egressLogin{}, false
+		}
 	}
-	l.key = sha256.Sum256(bytes.Join([][]byte{[]byte(l.server), []byte(caPath), secret}, []byte{0}))
+	l.key = sha256.Sum256(bytes.Join([][]byte{[]byte(l.server), secret, ca}, []byte{0}))
 	return l, true
 }
 
@@ -86,7 +93,8 @@ func (l egressLogin) client() *http.Client {
 
 // egressCollector observes for whoever is signed in.
 type egressCollector struct {
-	// login returns who that is. It is asked again before anything is sent.
+	// login returns who that is. It is asked again before anything is sent,
+	// and every few seconds in any case.
 	login func() (egressLogin, bool)
 	// wake says that the answer may have changed.
 	wake <-chan struct{}
@@ -175,6 +183,7 @@ func (e *egressCollector) observe(ctx context.Context, who egressLogin, release 
 	r.askAt = r.last
 	timer := time.NewTimer(0)
 	defer timer.Stop()
+	looked := r.last
 	for woken := false; ; {
 		now := time.Now()
 		if r.slept(now) {
@@ -183,9 +192,10 @@ func (e *egressCollector) observe(ctx context.Context, who egressLogin, release 
 			r.reset()
 			r.askAt = now
 		}
-		ask := !r.asking && !now.Before(r.askAt)
+		ask := !r.asking && !now.Before(r.askAt) && !now.Before(r.limited)
 		round := r.session != "" && !now.Before(r.next)
-		if ask || round || woken {
+		if ask || round || woken || now.Sub(looked) >= egress.Interval {
+			looked = now
 			if current, ok := e.login(); !ok || current.key != who.key {
 				return
 			}
@@ -198,7 +208,7 @@ func (e *egressCollector) observe(ctx context.Context, who egressLogin, release 
 		}
 		wait := egressTick
 		if !r.asking {
-			wait = min(wait, r.askAt.Sub(now))
+			wait = min(wait, max(r.askAt.Sub(now), r.limited.Sub(now)))
 		}
 		if r.session != "" {
 			wait = min(wait, r.next.Sub(now))
@@ -243,9 +253,10 @@ type egressRun struct {
 	start, sent, next time.Time // of round 1, the latest round, the next round
 	seq               int64     // the latest round
 
-	askAt  time.Time
-	asking bool
-	misses int // negotiations without an answer in a row
+	askAt   time.Time
+	limited time.Time // no negotiation before this, by order of the server
+	asking  bool
+	misses  int // negotiations without an answer in a row
 
 	last, lastWall time.Time
 }
@@ -254,7 +265,9 @@ type egressFamily struct {
 	busy    bool
 	pause   time.Time // set by an explicit rate limit
 	refused int64     // the round whose ticket the entry did not accept
-	strikes int       // refusals since the last accepted sample
+	// How often the ticket was refused, and how often the session had to
+	// start over, since the last accepted sample.
+	strikes, resyncs int
 
 	good, total int // since the last summary
 	trouble     string
@@ -356,7 +369,7 @@ func (r *egressRun) answered(res egress.SessionResponse, got egressReply) {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		r.pause(egressDenied, "服务器拒绝为本设备观测出口")
 	case http.StatusTooManyRequests:
-		r.askAt = now.Add(got.retry)
+		r.limited = now.Add(got.retry)
 	case 0:
 		// Nobody answered. Asking costs no more than a round, and the network
 		// may be back any moment.
@@ -415,7 +428,7 @@ func (r *egressRun) reported(i int, entry egress.Entry, seq int64, got egressRep
 	f, now := &r.families[i], time.Now()
 	if got.status == http.StatusNoContent {
 		f.good++
-		f.strikes = 0
+		f.strikes, f.resyncs = 0, 0
 		return
 	}
 	f.trouble = got.trouble()
@@ -424,12 +437,11 @@ func (r *egressRun) reported(i int, entry egress.Entry, seq int64, got egressRep
 		f.pause = now.Add(got.retry)
 	case got.status == http.StatusConflict && got.code == egress.CodeResync:
 		// The session is over for both families, whichever heard of it first.
-		r.reset()
-		var wait time.Duration
 		for i := range r.families {
-			wait = max(wait, r.families[i].strike())
+			r.families[i].resyncs++
 		}
-		r.askAt = now.Add(wait)
+		r.reset()
+		r.askAt = now.Add(egressBackoff(f.resyncs))
 	case got.status == http.StatusUnauthorized && entry.Ticket != r.entries[entry.Family].Ticket:
 		// Renewed while this was under way.
 		if seq == r.seq {
@@ -438,8 +450,9 @@ func (r *egressRun) reported(i int, entry egress.Entry, seq int64, got egressRep
 	case got.status == http.StatusUnauthorized:
 		// answered repeats the round if there still is time.
 		f.refused = seq
+		f.strikes++
 		if !r.asking {
-			r.askAt = earlier(r.askAt, now.Add(f.strike()))
+			r.askAt = earlier(r.askAt, now.Add(egressBackoff(f.strikes)))
 		}
 	}
 }
@@ -451,14 +464,13 @@ func earlier(a, b time.Time) time.Time {
 	return a
 }
 
-// strike returns how long to wait before asking for new tickets early: not at
-// all the first time, then longer and longer until a sample is accepted.
-func (f *egressFamily) strike() time.Duration {
-	f.strikes++
-	if f.strikes == 1 {
+// egressBackoff returns how long to wait before asking for new tickets early:
+// not at all after the first refusal, then longer and longer.
+func egressBackoff(refusals int) time.Duration {
+	if refusals <= 1 {
 		return 0
 	}
-	return spread(min(egress.Interval<<min(f.strikes-2, 10), egress.TicketTTL))
+	return spread(min(egress.Interval<<min(refusals-2, 10), egress.TicketTTL))
 }
 
 // finish ends the session. Whoever holds the lock next may already start,
@@ -551,7 +563,12 @@ func (r *egressRun) post(ctx context.Context, path string, in, out any) egressRe
 	defer res.Body.Close()
 	got := egressReply{status: res.StatusCode, retry: retryAfter(res.Header)}
 	if out != nil && res.StatusCode == http.StatusOK {
+		var syntax *json.SyntaxError
+		var kind *json.UnmarshalTypeError
 		got.err = json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(out)
+		if got.err != nil && !errors.As(got.err, &syntax) && !errors.As(got.err, &kind) {
+			got.status = 0 // The connection broke off, which is as good as no answer.
+		}
 	}
 	return got
 }
