@@ -85,6 +85,12 @@ func (e *ErrorRecorder) Record(_ context.Context, level, component, msg string, 
 	e.enqueue(level, component, msg, "", kv)
 }
 
+// ReportProblem puts a failure outside of any request on the administrator's
+// error list.
+func (s *Server) ReportProblem(component, msg string) {
+	s.errors.Record(context.Background(), "error", component, msg, nil)
+}
+
 func (e *ErrorRecorder) RecordPanic(component string, v any, stack []byte, kv map[string]string) {
 	e.enqueue("panic", component, fmt.Sprint(v), string(stack), kv)
 }

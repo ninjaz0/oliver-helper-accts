@@ -45,6 +45,8 @@ type Config struct {
 	Vault *vault.Vault
 	// UsageEnabled is the server-wide usage collection switch (nil = enabled).
 	UsageEnabled *bool
+	// Egress is exit address observation (nil = not part of this deployment).
+	Egress *EgressConfig
 }
 
 // Server ties together Store, OAuth Client, Coordinator, Hub, and embedded Web UI.
@@ -74,6 +76,7 @@ type Server struct {
 	radarClient         *http.Client
 	radarMu             sync.Mutex
 	radarAttempt        time.Time
+	egress              *egressServer
 }
 
 func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub.Hub, cfg Config) *Server {
@@ -104,6 +107,7 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		usageOn:        cfg.UsageEnabled == nil || *cfg.UsageEnabled,
 		usageLimits:    newUsageLimiter(),
 		budgetWake:     make(chan struct{}, 1),
+		egress:         newEgressServer(cfg.Egress),
 		radarClient:    &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
 }
@@ -121,6 +125,7 @@ func (s *Server) Wait() {
 	s.requestWG.Wait()
 	s.flows.wg.Wait()
 	s.revokeWG.Wait()
+	s.flushEgressViews(true)
 	s.errors.Close()
 }
 
@@ -240,6 +245,9 @@ func (s *Server) Handler() http.Handler {
 
 	// Agent HTTPS / WSS routes on the primary Control Plane domain (Bearer device token & optional mTLS).
 	s.registerAgentRoutes(mux)
+
+	// Exit address reports arrive here on the names of their entries.
+	s.registerEgressRoutes(mux)
 
 	// Published desktop client releases (public, read-only).
 	s.registerReleaseRoutes(mux)
@@ -1012,6 +1020,9 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		writeStoreErr(w, err)
 		return
 	}
+	if body.Status == "suspended" {
+		s.endEgressTenant(id)
+	}
 	if !s.applyPoolChange(w, devices) {
 		return
 	}
@@ -1135,6 +1146,7 @@ func (s *Server) handleDeviceRevoke(w http.ResponseWriter, r *http.Request, a au
 		writeStoreErr(w, err)
 		return
 	}
+	s.endEgressDevice(id)
 	s.hub.Disconnect(id, &hub.ServerMessage{
 		Type:   "revoked",
 		Reason: "设备已被管理员吊销，请清空本地托管凭据",

@@ -1,0 +1,163 @@
+# 出口 IP 观测的部署与维护
+
+[设计](README.md) · [验收记录](verification.md) · [接口](../api.md#出口-ip-观测)
+
+默认关闭。未配置入口时，服务端不签发观测票、不新建观测库，设备页不显示地址。已发生的查看行为仍可审计。客户端约每 10 分钟询问一次是否已启用。
+
+**首版只观测 IPv4**（2026-12-22 决定）。主站只有 IPv4 地址，可以直接兼作观测入口，不需要新域名、证书或网络改动。没有配置的地址族不会请求，也不会显示。
+
+## 启用
+
+1. **反向代理。** 在主站原有配置里加一行，用连接的真实来源覆盖专用请求头。其余不变。
+
+   ```caddyfile
+   accts.example.com {
+       encode zstd gzip
+       reverse_proxy 127.0.0.1:8787 {
+           flush_interval -1
+           header_up X-Accts-Exit {remote_host}
+       }
+   }
+   ```
+
+   nginx 在对应的 `location` 里加 `proxy_set_header X-Accts-Exit $remote_addr;`，并保留 `proxy_set_header Host $http_host;`。
+
+2. **服务端环境变量。**
+
+   ```sh
+   ACCTS_EGRESS_V4=https://accts.example.com
+   ACCTS_EGRESS_SOURCE_HEADER=X-Accts-Exit
+   ACCTS_EGRESS_TRUSTED_PROXIES=127.0.0.1
+   ```
+
+3. **地区库。** 见[下文](#地区库)。可以后补，之前的记录显示「地区未知」。
+4. **检查入口状态。** 首次自检成功时记录「IPv4 观测入口自检通过」，故障后检查成功时记录「IPv4 观测入口恢复正常」。入口自检和设备样本是两个独立信号。
+
+先做第 1 步再做第 2 步。缺少第 1 步时，自检会报「反向代理没有覆盖客户端自带的来源请求头」或「没有写入来源地址」，样本不会入库。
+
+另外注意三点。主站与客户端之间不能有会改变来源地址的 CDN。主站如开启访问日志，应排除 `/api/agent/egress/observe`，不记录来源地址和 `Authorization`。主站以后若发布 AAAA 记录，要改用单独的 `v4.` 名称，见[增加 IPv6](#以后增加-ipv6)，自检会提醒。
+
+## 参数
+
+每个参数都可以改用环境变量，名称为 `ACCTS_` 加大写参数名，例如 `-egress-v4` 对应 `ACCTS_EGRESS_V4`。同时给出时以参数为准。**生产环境用环境变量**：0.5.1 及更早的版本遇到不认识的参数会拒绝启动，不认识的环境变量则直接忽略，回滚不受影响。
+
+| 参数 | 说明 |
+|---|---|
+| `-egress-v4`、`-egress-v6` | 两族各自的上报地址。只能是服务地址本身，或在它前面加 `v4.`、`v6.` 的名称，端口也要相同，否则客户端不予理会。没有配置的族不观测、不显示 |
+| `-egress-enabled` | 默认 `true`。设为 `false` 时停止发票和收样，隐藏管理页，已有记录继续按期清理 |
+| `-egress-source-header` | 反向代理写入来源地址的专用请求头。客户端直连本服务时留空。不接受 `X-Forwarded-For` 和 `Forwarded` |
+| `-egress-trusted-proxies` | 允许写该请求头的代理地址或网段。与上一项必须同时给出 |
+| `-egress-geo-db` | 地区库位置，默认 `<data>/geo/dbip-city-lite.mmdb` |
+| `-egress-geo-install <文件>` | 检查并安装一个地区库后退出。运行中的服务在一分钟内换用新库 |
+
+使用独立 mTLS 端口的命令行设备，入口须在同一端口，否则启动日志会给出提醒。
+
+## 自检
+
+启动 5 秒后及之后每 5 分钟，服务端按客户端的方式访问入口，核对解析、证书、转发、地址族，并故意带一个伪造的来源头，确认反向代理会覆盖它。发现问题时管理台显示原因，「错误」页也有记录。
+
+服务器可能无法访问自己的公网地址，或不认识客户端使用的私有 CA。如果最近一分钟收到了有效样本，日志会说明「最近一分钟收到有效样本，自检未通过」，此时不记入口异常。同一状态只记一次。故障日志只列出域名解析、请求超时、TLS 握手或 TCP 连接等错误类别，省略请求地址、随机值和底层错误原文。
+
+| 提示 | 处理 |
+|---|---|
+| 入口域名没有 A（AAAA）记录 | 补上对应记录 |
+| 入口域名同时发布了另一地址族的记录 | 删掉多余的记录，或检查 CDN 是否自动添加 |
+| 入口证书无效 | 检查证书是否覆盖该名称、是否过期 |
+| 服务器无法连接此入口 | 检查监听、防火墙和该族的外部连通性 |
+| 入口没有把观测请求转发到本服务 | 检查反向代理的路径和上游 |
+| 反向代理没有写入来源地址、写入的来源地址无效或不唯一、没有覆盖客户端自带的来源请求头 | 改为覆盖写入唯一的专用头 |
+| 反向代理没有保留入口域名 | 保留 `Host` |
+
+## 地区库
+
+服务端不访问第三方。每月从 [DB-IP City Lite](https://db-ip.com/db/download/ip-to-city-lite) 下载 MMDB，解压后安装：
+
+```sh
+accts-server -data /var/lib/oliver-accts -egress-geo-install dbip-city-lite-2026-12.mmdb
+```
+
+安装前会检查格式、双栈样本和版本，失败时保留原来的库。没有地区库、库损坏或超过 70 天未更新都不影响收样，只显示「地区未知」或过期提示。已有记录保留当时的地区和版本，换库不会改写历史。使用条件是在显示地区的页面注明 DB-IP 和 CC BY 4.0，管理台已包含。
+
+## 数据、备份与清理
+
+- 观测数据只在 `<data>/egress.db`，不进主库、用量库和 `/api/state`。
+- 记录滚动保留 180 天，每小时清理一次，查询时也按同一界限过滤。删除用户后其历史立即不可读，随后清除。
+- 不要把 `egress.db` 放进长期备份。确需恢复旧副本时，直接用新版服务端打开即可，过期和已删除用户的记录在开放查询前就不可见，随后被清除。
+- 普通备份应排除观测库及其附属文件。临时副本也须遵守原记录的 180 天期限，不能从备份时间重新计时。恢复数据时须先清除过期记录和已删除用户的历史。
+- 查看记录在「审计 → 出口 IP 查看记录」，不含地址。普通审计页只查询是否启用和是否有过查看记录。已停用且没有查看记录时隐藏入口，已有的审计记录在停用后仍可查。
+
+## 停用与回滚
+
+1. 设 `ACCTS_EGRESS_ENABLED=false` 并重启。服务端立即停止发票和收样，管理页隐藏，客户端在一轮内停止上报，之后约每 10 分钟询问一次。
+2. 需要退回旧版本时换回旧程序，环境变量和 `egress.db` 可以留着。客户端遇到旧服务端会记一行日志，约每 30 分钟再试，登录和托管不受影响。跳过第 1 步直接换回也可以，但以后再升级时，中间这段会记成每台设备的一条断档。
+3. 反向代理里加的那一行可以留着，不影响主站。
+
+## 容量
+
+2026-12-22 按两族同时观测，在 6 核 arm64 虚拟机上用真实服务端程序和模拟设备测得，未含 TLS 握手（由反向代理承担）：
+
+| 场景 | 上报耗时 p50 / p99 | 丢失 | 服务端 CPU |
+|---|---|---|---|
+| 1000 台稳定运行，每秒 400 次 | 0.5 / 4 毫秒 | 0 / 24,000 | 约 0.23 核 |
+| 1000 台每轮都换地址 | 0.6 / 6 毫秒 | 0 / 24,000 | 约 0.23 核 |
+| 1000 台在同一瞬间启动 | 6 / 327 毫秒，最慢 0.48 秒 | 0 / 12,000 | 峰值内存 86 MB |
+
+同时进行的设备状态查询和管理台快照没有变慢。地址段约 140 字节一条，1000 台每天各换 4 次地址，180 天约 0.1 GB。只观测 IPv4 时，每台全天在线的设备每天约产生 60 至 75 MB 的加密流量，按流量计费的网络需要留意。
+
+## 以后增加 IPv6
+
+代码已支持 IPv6，配好入口即可启用，不用改客户端。
+
+1. **域名。** 用两个单独的名称，`v4.` 只发布 A 记录，`v6.` 只发布 AAAA 记录，都直接指向反向代理。新增前先确认主域名有自己的解析记录。如果它只靠通配符解析，新增下级名称会让主域名失去解析。
+2. **证书。** 两个名称都要有客户端信任的有效证书。
+3. **反向代理。** 对这两个名称只放行 `POST /api/agent/egress/observe` 和 `GET /api/agent/egress/check`，其余返回 404。保留 `Host`，覆盖写入专用请求头，不重试上游，关闭访问日志。上游连接 1 秒、读写 3 秒，排队超过 1 秒的样本会被服务端丢弃。
+4. **参数。** `ACCTS_EGRESS_V4=https://v4.accts.example.com`、`ACCTS_EGRESS_V6=https://v6.accts.example.com`。
+
+nginx 示例：
+
+```nginx
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name v4.accts.example.com v6.accts.example.com;
+    ssl_certificate     /path/fullchain.pem;
+    ssl_certificate_key /path/privkey.pem;
+    access_log off;
+    error_log  /var/log/nginx/egress.log crit;
+    client_max_body_size 1k;
+
+    location ~ ^/api/agent/egress/(observe|check)$ {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Accts-Exit $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_next_upstream off;
+        proxy_connect_timeout 1s;
+        proxy_send_timeout 3s;
+        proxy_read_timeout 3s;
+    }
+    location / { return 404; }
+}
+```
+
+Caddy 示例：
+
+```caddyfile
+v4.accts.example.com, v6.accts.example.com {
+	@egress path /api/agent/egress/observe /api/agent/egress/check
+	handle @egress {
+		reverse_proxy 127.0.0.1:8787 {
+			header_up X-Accts-Exit {remote_host}
+			header_up X-Forwarded-Proto https
+			transport http {
+				dial_timeout 1s
+				response_header_timeout 3s
+			}
+		}
+	}
+	respond 404
+}
+```
+
+以上示例和「启用」一节的 Caddy 配置都用真实程序（nginx 1.26、Caddy 2.6）跑通了自检。

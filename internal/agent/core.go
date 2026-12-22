@@ -160,6 +160,9 @@ type Core struct {
 	serverSkewKnown        bool
 	logs                   []LocalLogEntry
 
+	egressWake chan struct{}
+	egressHold bool // the login is changing, guarded by mu
+
 	eventCh         chan taggedDaemonEvent
 	returnRequests  chan uint64
 	grantsRefreshCh chan struct{}
@@ -213,6 +216,7 @@ func loadCore(stateDir, identityPath string, explicitHomes []string) *Core {
 		PersonalWatchInterval: 2 * time.Second,
 		connectionState:       "unenrolled",
 		cloudGrants:           []store.DeviceGrantView{},
+		egressWake:            make(chan struct{}, 1),
 		eventCh:               make(chan taggedDaemonEvent, 128),
 		returnRequests:        make(chan uint64, 1),
 		grantsRefreshCh:       make(chan struct{}, 1),
@@ -347,6 +351,7 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	wg.Go(func() { c.eventPump(ctx) })
 	wg.Go(func() { c.grantsRefreshLoop(ctx) })
 	wg.Go(func() { c.personalWatchLoop(ctx, watchFP, watchKey) })
+	wg.Go(func() { newEgressCollector(c.stateDir, c.egressLogin, c.egressWake).run(ctx) })
 
 	c.opMu.Lock()
 	if shouldStart {

@@ -87,7 +87,7 @@ function render() {
   renderHead(v);
   // Read-only rejects every write (contract §4): a confirm drawer left open would only fail.
   if ((ro || lc.conflicts?.length) && S.drawer && S.drawer !== 'quit') closeDrawers(true, true);
-  const list = notices.items(v, session.coreError, { exclude: lifecycleTexts(lc), readOnly: ro });
+  const list = notices.items(v, session.coreError, { exclude: lifecycleTexts(lc), readOnly: ro, egress: session.egressNotice });
   renderNoticeSlot(slot, list, notices.page, noticeHandlers);
   renderLifecycle(life, v, {
     busy: S.busy, hintPlaced: !!hintRowId(v), exportLabel: '导出诊断', handlers: lifeHandlers,
@@ -387,12 +387,13 @@ async function doSwap(reason) {
 const noticeHandlers = {
   action(n) {
     if (n.onAction) return n.onAction();
+    if (n.id === 'egress') return session.egressRead(true);
     if (n.action === 'request_swap') return openDrawer('swap');
     if (n.action) {
       call(n.action).then((res) => session.take(res)).catch((e) => notices.error(e.message, e.until ? { until: e.until } : undefined));
     }
   },
-  dismiss(n) { notices.dismiss(n.id); },
+  dismiss(n) { if (n.id === 'egress') session.egressRead(); else notices.dismiss(n.id); },
   next() { notices.next(); },
 };
 
@@ -458,6 +459,7 @@ document.addEventListener('keydown', (e) => {
 installGuards({ onEscape });
 
 on('ui:shown', () => {
+  session.refreshDesktop();
   session.refresh().then(refreshCrashes);
 });
 on('ui:hidden', () => {

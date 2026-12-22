@@ -84,7 +84,7 @@ function setTab(tab, section) {
     scroll.scrollTop = 0;
   }
   render();
-  const target = section === 'update' ? updateSection : section === 'maintenance' ? maintSection : null;
+  const target = { update: updateSection, maintenance: maintSection, privacy: privacySection }[section];
   if (target) {
     requestAnimationFrame(() => target.scrollIntoView({ block: 'start', behavior: changed ? 'auto' : 'smooth' }));
   }
@@ -125,13 +125,14 @@ async function op(key, fn) {
 const noticeHandlers = {
   action(n) {
     if (n.onAction) return n.onAction();
+    if (n.id === 'egress') return session.egressRead(true);
     if (n.action === 'request_swap') {
       setTab('accounts');
       return openSwap();
     }
     if (n.action) call(n.action).then((res) => session.take(res)).catch((e) => notices.error(e.message, e.until ? { until: e.until } : undefined));
   },
-  dismiss(n) { notices.dismiss(n.id); },
+  dismiss(n) { if (n.id === 'egress') session.egressRead(); else notices.dismiss(n.id); },
   next() { notices.next(); },
 };
 
@@ -477,6 +478,14 @@ const feedbackRow = settingRow({ title:'反馈问题', desc:'把问题和诊断�
   end:btn({ label:'反馈…', variant:'tonal', size:'sm', onClick:() => feedbackDialog() }) });
 const maintSection = section('维护', null, h('div', { class: 'card' }, feedbackRow, exportRow));
 
+const privacySection = section('用量统计与隐私', null, h('div', { class: 'card usage-card' },
+  settingRow({ title: '平台托管账号用量统计', end: usageStatus,
+    desc: '使用平台托管账号期间默认自动统计本机 Codex 已观测的 Token 数量、模型与时间；仅在本机解析 Token 计数字段，绝不提取、存储或上传提示词、代码、文件路径及本机个人账号数据。推荐使用 Codex 0.179 及以上版本以获得精准统计。' }),
+  toggleRow('旧版 Codex (< 0.179) 估算统计', 'pref-legacy', legacyDesc, legacyToggle),
+  usageNote,
+  settingRow({ title: '出口 IP 观测',
+    desc: '服务器开启此功能后，只要软件在运行且已登录（包括托盘、后台运行和未开启托管时），约每 5 秒记录一次 ACCTS 服务器看到的本机公网 IP，并据此估算国家和城市，不使用定位。平台管理员可查看当前地址和变化记录，记录保留 180 天。使用代理或分流时，这个地址可能与其他应用或网站看到的不同。不记录其他网络活动。退出登录或完全退出软件即停止。' })));
+
 pages.general.append(slots.general,
   section('外观', null, h('div', { class: 'card' }, settingRow({ title: '主题', id: 'pref-theme', end: themeSeg }))),
   section('偏好', null, h('div', { class: 'card' },
@@ -484,11 +493,7 @@ pages.general.append(slots.general,
     bgRow,
     toggleRow('自动发送崩溃报告', 'pref-crash', h('div', { class:'setting-row__desc' }, '发送崩溃栈、诊断和最近日志。后台未连接或设备未验证时以未验证身份发送，不含后台日志和诊断。'), crashToggle),
     toggleRow('授权到期前提醒', 'pref-expiry', expiryDesc, expiryToggle))),
-  section('用量统计与隐私', null, h('div', { class: 'card usage-card' },
-    settingRow({ title: '平台托管账号用量统计', end: usageStatus,
-      desc: '使用平台托管账号期间默认自动统计本机 Codex 已观测的 Token 数量、模型与时间；仅在本机解析 Token 计数字段，绝不提取、存储或上传提示词、代码、文件路径及本机个人账号数据。推荐使用 Codex 0.179 及以上版本以获得精准统计。' }),
-    toggleRow('旧版 Codex (< 0.179) 估算统计', 'pref-legacy', legacyDesc, legacyToggle),
-    usageNote)),
+  privacySection,
   updateSection,
   maintSection,
   section('账户', null, h('div', { class: 'card' }, accountRowEl)));
@@ -791,7 +796,7 @@ function render() {
   // the other pages keep them as notices (contract §1).
   const lc = lifecycleOf(v);
   const ro = isReadOnly(v);
-  const list = notices.items(v, session.coreError, { exclude: S.tab === 'accounts' ? lifecycleTexts(lc) : null, readOnly: ro });
+  const list = notices.items(v, session.coreError, { exclude: S.tab === 'accounts' ? lifecycleTexts(lc) : null, readOnly: ro, egress: session.egressNotice });
   for (const [id, slot] of Object.entries(slots)) {
     renderNoticeSlot(slot, id === S.tab ? list : [], notices.page, noticeHandlers);
   }

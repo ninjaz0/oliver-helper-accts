@@ -18,6 +18,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"github.com/ninjaz0/oliver-helper-accts/internal/egress"
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
@@ -69,6 +70,9 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /agent/v1/usage/config", wrap(s.handleAgentUsageConfig))
 	mux.HandleFunc("POST /agent/v1/usage/batches", wrap(s.handleAgentUsageBatches))
 	mux.HandleFunc("POST /agent/v1/usage/status", wrap(s.handleAgentUsageStatus))
+	// Exit address observation: only tickets come from here.
+	mux.HandleFunc("POST "+egress.SessionPath, wrap(s.handleEgressSession))
+	mux.HandleFunc("POST "+egress.EndPath, wrap(s.handleEgressEnd))
 }
 
 // AgentHandler serves the dedicated mTLS Agent API & bidirectional WebSocket stream.
@@ -191,6 +195,7 @@ func (s *Server) handleAgentLogout(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
+	s.endEgressDevice(dev.ID)
 	s.hub.DisconnectWithCode(dev.ID, hub.CloseCodeDeviceRevoked, "device logged out", nil)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

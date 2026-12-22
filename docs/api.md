@@ -599,3 +599,47 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 - `mode=tokens` 支持 `once`、`day`、`week`、`month`。`mode=plan` 只支持 `week`，同时填写 `plan`（`plus`、`pro100`、`pro200` 或 `pro500`）及 `basisPoints`（2500 代表 25%）。尚无有效基准时不能执行套餐。更改周期、计量方式或档位时通过 `next` 返回下期配置。
 - 规则包含 `limit`、`used`、`remaining`、`warning`、`status`。状态有 `ok`、`waiting`、`exhausted`、`pending`、`stale`、`frozen`、`off`。提醒值为 0、80、95、100。等待时可读取 `waitMessage` 和 `nextCheckAt`，管理员另可见待清理、冲突和不兼容设备数。
 - 设备 v2 在 `verify` 时声明 `budgetCapable`。`wipe` 原因包括 `budget_wait`、`budget_exhausted` 和 `budget_unavailable`。仅匹配当前已核验授权的 `budget_wait` 可创建等待意图，`reqId` 为规则 ID。恢复时 `verify` 和 `allocate` 必须携带同一 `budgetResumeId`，服务端按规则、周期、设备和权限再次检查。手动换号结果 `status=waiting` 表示正在等同池账号。
+
+## 出口 IP 观测
+
+规则见[设计](egress-ip/README.md)，参数和入口要求见[部署与维护](egress-ip/operations.md)。未启用时，设备接口返回 `{"enabled":false,"retryAfterMs":600000}`，管理接口返回 `{"enabled":false,"serverTime":"…"}`。时间为带毫秒的 RFC 3339 UTC。完整地址只出现在下面的 `current` 和 `history` 中，不进入 `/api/state`、用户门户和设备响应。
+
+### 设备接口
+
+| 方法 | 路径 | 认证与结果 |
+|---|---|---|
+| POST | `/api/agent/egress/session` | 主站和 mTLS 网关，使用设备原有认证。请求 `{"session":"可选，续票时传当前会话"}`，返回 `{enabled, session, renewAfterMs, retryAfterMs, entries:[{family, origin, ticket}]}`。`session` 与传入的一致时只换票、轮次继续，不一致时从第 1 轮重新开始。每台设备 10 分钟内最多 120 次，超出返回 429 |
+| POST | `/api/agent/egress/session/end` | 同上。请求 `{"session":"…"}`。软件退出时调用，不影响其他会话 |
+| POST | `/api/agent/egress/observe` | 仅主站监听，`Authorization: Bearer <观测票>`。请求只有 `{"round_seq":1}`，不接受地址、时间或设备。已落库或重复时返回 204 |
+| GET | `/api/agent/egress/check` | 服务端自检专用，外部请求一律 404 |
+
+观测票只在一个入口、一个地址族和一个会话内有效，10 分钟过期，不能读取任何内容。`observe` 的失败响应带 `code`：
+
+| 状态 | `code` | 客户端处理 |
+|---|---|---|
+| 401 | `ticket` | 票无效或已过期，重新协商后补发本轮 |
+| 409 | `late` | 本轮已结算，忽略 |
+| 409 | `resync` | 轮次与服务器不符，开始新会话 |
+| 422 | `source` | 连接没有该族的公网来源，等下一轮 |
+| 429 | — | 按 `Retry-After` 等待，每票每分钟 30 次 |
+| 408、503 | `unavailable` | 暂时无法写入，等下一轮 |
+
+### 管理接口
+
+仅平台会话。无会话返回 401，普通用户返回 403。响应均为 `Cache-Control: private, no-store`。
+
+- **`GET /api/admin/egress/current`**：传 `tenantId`，或最多 200 个以逗号分隔的 `deviceIds`，二选一。
+  - 返回 `{enabled, problem, serverTime, revision, entries, geo, devices, past}`。`revision` 和 `past`（已退出但仍有记录的设备）只在按用户查询时返回。
+  - 历史记录全部清除后，`revision` 可以省略，等价于零。`past` 省略时表示没有可选的已退出设备。原选中的设备消失后，管理页清除该筛选，按一次新的查看记录审计。
+  - `entries[].state` 为 `ok`、`problem`（附 `reason`）、`unknown`（尚未自检）或 `unconfigured`，`checkedAt` 为最近一次自检时间。
+  - `devices[].active` 表示设备已登录且用户未暂停。
+  - `devices[].families[].state` 为 `seen`（附 `ip`、`place`、`firstSeen`、`lastSeen`）、`waiting`（本轮待测）、`unknown`（附 `since`）、`stopped`、`never`（从未上报）或 `unconfigured`。`record` 对应历史中未结束的记录。早于 180 天的 `firstSeen` 和 `since` 不返回。
+- **`GET /api/admin/egress/history`**：必传 `tenantId`，可选 `deviceId`、`family`（4 或 6）、`days`（1 至 180）、`limit`（默认 20，最多 100）、`cursor`。
+  - 返回 `{enabled, records, next, total, totalMore, revision, from, asOf}`，按开始时间倒序。`next` 只能用于相同的查询条件。
+  - 翻页固定原始查询时刻 `asOf`，同时按当前服务端时间执行 180 天的保留限制。清理时被裁剪的记录可能再次出现在后页，管理页按记录 ID 去重。
+  - 记录的 `kind` 为 `address` 或 `gap`，`event` 为 `first`、`change`、`resume`（断档后恢复）、`restart`（停止后重新开始）、`gap`、`absent`（开始后从未观测到）。`startedBeforeWindow` 表示真正的开始早于查询范围，此时不返回更早的地址。
+  - 混用其他用户的设备或游标返回 400，用户不存在返回 404，正在清除返回 409。从未上报的设备返回空列表。
+- **`GET /api/admin/egress/views`** 返回 `{enabled, views}`。仅平台管理员可读。即使观测已停用，仍可查看最近 200 条查看记录，字段同 `auditLogs`。这些记录不占用 `/api/state` 的 `auditLogs`。观测未启用且没有查看记录时，管理台隐藏此入口。
+  打开普通审计页时用 `?summary=1`，只返回 `{enabled, hasViews}`。选中「出口 IP 查看记录」后再请求明细。
+
+前两个接口在返回数据前写入审计，写入失败则不返回数据。已打开的页面自动刷新时传 `poll=1`，按会话和目标合并为一条「自动刷新 N 次」，最长一小时写一次。翻页、换用户或换一批设备不算刷新，单独记录。

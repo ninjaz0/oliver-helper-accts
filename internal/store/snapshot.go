@@ -578,26 +578,17 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	// Audit logs are an administrator-only record. Tenant snapshots (portal,
 	// desktop helper) always carry an empty list so no activity history leaks.
 	if role == "platform" {
+		// Every page with exit addresses that is opened leaves a record. They
+		// are listed separately, see EgressViews, or they would hide the rest.
 		lRows, err := tx.Query(
 			`SELECT id, tenant_id, actor, action, target_type, target_id, detail, at
-			 FROM audit_logs WHERE (? = '' OR tenant_id = ?)
+			 FROM audit_logs WHERE (? = '' OR tenant_id = ?) AND action NOT LIKE 'egress.view%'
 			 ORDER BY at DESC, rowid DESC LIMIT 200`, tenantID, tenantID,
 		)
 		if err != nil {
 			return snap, err
 		}
-		for lRows.Next() {
-			var lv AuditLogView
-			var at int64
-			if err := lRows.Scan(&lv.ID, &lv.TenantID, &lv.Actor, &lv.Action, &lv.TargetType, &lv.TargetID, &lv.Detail, &at); err != nil {
-				lRows.Close()
-				return snap, err
-			}
-			lv.Detail = s.sanitizeText(lv.Detail)
-			lv.At = FormatTime(at)
-			snap.AuditLogs = append(snap.AuditLogs, lv)
-		}
-		if err := lRows.Err(); err != nil {
+		if snap.AuditLogs, err = s.auditRows(lRows, snap.AuditLogs); err != nil {
 			return snap, err
 		}
 	}
@@ -605,6 +596,22 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		return snap, err
 	}
 	return snap, nil
+}
+
+// auditRows appends the rows to out and closes them.
+func (s *Store) auditRows(rows *sql.Rows, out []AuditLogView) ([]AuditLogView, error) {
+	defer rows.Close()
+	for rows.Next() {
+		var lv AuditLogView
+		var at int64
+		if err := rows.Scan(&lv.ID, &lv.TenantID, &lv.Actor, &lv.Action, &lv.TargetType, &lv.TargetID, &lv.Detail, &at); err != nil {
+			return out, err
+		}
+		lv.Detail = s.sanitizeText(lv.Detail)
+		lv.At = FormatTime(at)
+		out = append(out, lv)
+	}
+	return out, rows.Err()
 }
 
 func nonNilStrings(s []string) []string {

@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -93,6 +94,9 @@ func testMacServiceTransition(t *testing.T, status string) {
 	if err := h.attach(ctx, 0); err != nil {
 		t.Fatal(err)
 	}
+	if !h.client.hello.Egress {
+		t.Fatal("the Core does not say that it observes exit addresses")
+	}
 	var err error
 	h.parent, err = dialIPC(ctx, agent.DefaultSocketPath(dir), true, nil)
 	if err != nil {
@@ -174,6 +178,42 @@ func TestMacFailedStopKeepsService(t *testing.T) {
 	if _, err := h.setBackground(t.Context(), false); err == nil || f.removals != 0 || srv.Snapshot().Lifecycle.Intent != "stopped" {
 		t.Fatal("unsafe unregister")
 	}
+}
+
+// Exit addresses are observed by the Core if there is one that can, and by a
+// helper otherwise. Neither happens while nobody is signed in.
+func TestMacObservesExitAddresses(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	h := testHost(dir, &fakeService{state: "notRegistered"})
+	h.helper = testAgent(t)
+	step := func(enrolled bool, want string) {
+		t.Helper()
+		h.mu.Lock()
+		h.snap.Enrolled = enrolled
+		h.mu.Unlock()
+		h.followEgress(time.Now())
+		if strings.HasSuffix(want, "-") {
+			h.egress.wait(ctx)
+			h.followEgress(time.Now())
+		}
+		waitNotes(t, dir, want)
+	}
+	step(false, "")
+	step(true, "+")
+	step(false, "+-")
+	step(true, "+-+")
+	h.client = &ipcClient{hello: agent.Hello{Egress: true}}
+	step(true, "+-+-")
+	h.client.hello.Egress = false // a service that an earlier version left running
+	step(true, "+-+-+")
+	h.client.hello.Egress = true
+	step(true, "+-+-+-")
+	h.client = nil
+	step(true, "+-+-+-+")
+	h.closed = true
+	step(true, "+-+-+-+-")
 }
 func TestMacIncompatiblePeer(t *testing.T) {
 	dir := t.TempDir()

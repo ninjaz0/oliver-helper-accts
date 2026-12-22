@@ -24,6 +24,9 @@ type Hello struct {
 	SupportedMethods []string `json:"supportedMethods"`
 	Compatible       bool     `json:"compatible"`
 	PID              int      `json:"pid"`
+	// Egress says that this Core observes exit addresses, so the shell need
+	// not. A background service from before 0.6 may outlive an update of it.
+	Egress bool `json:"egress,omitempty"`
 }
 
 func compatibleVersions(protocol, schema int) bool {
@@ -40,7 +43,7 @@ func handshake(mode string, protocol, schema int) Hello {
 	if b == "" {
 		b = "dev"
 	}
-	return Hello{2, SnapshotSchemaVersion, b, mode, slices.Clone(CoreMethods), compatibleVersions(protocol, schema), os.Getpid()}
+	return Hello{2, SnapshotSchemaVersion, b, mode, slices.Clone(CoreMethods), compatibleVersions(protocol, schema), os.Getpid(), true}
 }
 
 // DefaultSocketPath follows HelperSupervisor.defaultSocketPath (UTF-8 byte lengths).

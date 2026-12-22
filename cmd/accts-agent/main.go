@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -15,6 +16,9 @@ import (
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
 )
+
+// egressNotice is what the desktop client says when signing in.
+const egressNotice = "服务器启用出口观测后，Agent 运行期间约每 5 秒记录一次 ACCTS 看到的本机公网 IP 并估算地区，供平台管理员查看，保留 180 天。停止运行即停止记录。"
 
 func main() {
 	cfgDir, err := os.UserConfigDir()
@@ -37,14 +41,17 @@ func main() {
 	schema := flag.Int("schema", agent.SnapshotSchemaVersion, "Snapshot schema version")
 	flag.Parse()
 	action := flag.Arg(0)
-	if (action == "serve-local" || action == "check-compat" || action == "inspect-local" || action == "inspect-cloud" || action == "check-update") && flag.NArg() > 1 {
-		if err := flag.CommandLine.Parse(flag.Args()[1:]); err != nil {
-			log.Fatal(err)
+	switch action {
+	case "serve-local", "check-compat", "inspect-local", "inspect-cloud", "check-update", "observe-egress":
+		if flag.NArg() > 1 {
+			if err := flag.CommandLine.Parse(flag.Args()[1:]); err != nil {
+				log.Fatal(err)
+			}
 		}
 	}
 
 	if action == "" {
-		fmt.Fprintf(os.Stderr, "用法: accts-agent [选项] <enroll|run|status|return|renew|restore|serve-local|check-compat|inspect-local|inspect-cloud|check-update>\n")
+		fmt.Fprintf(os.Stderr, "用法: accts-agent [选项] <enroll|run|status|return|renew|restore|serve-local|check-compat|inspect-local|inspect-cloud|check-update|observe-egress>\n")
 		flag.PrintDefaults()
 		os.Exit(2)
 	}
@@ -94,6 +101,18 @@ func main() {
 		if err := json.NewEncoder(os.Stdout).Encode(agent.InspectLocal(*stateDir, *identityPath, explicitHomes)); err != nil {
 			os.Exit(1)
 		}
+		return
+	}
+	if action == "observe-egress" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		go func() {
+			// The desktop shell holds the other end. It closes when the shell
+			// no longer wants this, and also when it crashes.
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			stop()
+		}()
+		agent.ObserveEgress(ctx, *stateDir, *identityPath)
 		return
 	}
 	if action != "serve-local" {
@@ -238,6 +257,7 @@ func main() {
 		}
 		fmt.Printf("设备注册成功！\n  设备 ID: %s\n  所属租户: %s\n  证书指纹: %s\n  下一步执行: accts-agent -server %q %srun\n",
 			devID, tenantName, fp[:16]+"...", *serverURL, hint)
+		fmt.Println(egressNotice)
 
 	case "renew":
 		rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -252,7 +272,17 @@ func main() {
 		d := agent.NewDaemon(*serverURL, hc, *stateDir, codexHomes)
 		d.PersonalStash = agent.NewPersonalStash(*stateDir)
 		log.Printf("Oliver ACCTS Agent 启动 (CODEX_HOME=%v, 指纹=%s...)", codexHomes, fp[:12])
-		if err := d.Run(ctx); err != nil && ctx.Err() == nil {
+		log.Print(egressNotice)
+		ectx, cancel := context.WithCancel(ctx)
+		observed := make(chan struct{})
+		go func() {
+			defer close(observed)
+			agent.ObserveEgressCLI(ectx, *stateDir, *serverURL, *caPath, *insecureLocal, idPath)
+		}()
+		err := d.Run(ctx)
+		cancel()
+		<-observed
+		if err != nil && ctx.Err() == nil {
 			log.Fatal(err)
 		}
 

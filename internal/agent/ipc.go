@@ -1153,6 +1153,11 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 	case "login", "logout", "enroll", "reset_identity", "renew_cert":
 		c.usageChangingIdentity.Store(true)
 		defer c.usageChangingIdentity.Store(false)
+		// A renewed certificate only replaces the old one at the end.
+		if method != "renew_cert" {
+			c.holdEgress(true)
+		}
+		defer c.holdEgress(false)
 	}
 	switch method {
 	case "stop_hosting", "set_hosting_intent", "resolve_conflict", "retry_pending_return":
@@ -1236,6 +1241,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		_ = c.saveConfigLocked()
 		c.appendLogLocked("login", fmt.Sprintf("已登录 (%s)", username))
 		c.mu.Unlock()
+		c.holdEgress(false)
 		c.forgetStopReceipt()
 
 		if err := c.startDaemonLocked(); err != nil {
@@ -1349,6 +1355,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		_ = c.saveConfigLocked()
 		c.appendLogLocked("enroll", fmt.Sprintf("设备已绑定 (%s)", tenantName))
 		c.mu.Unlock()
+		c.holdEgress(false)
 		c.forgetStopReceipt()
 
 		if err := c.startDaemonLocked(); err != nil {
