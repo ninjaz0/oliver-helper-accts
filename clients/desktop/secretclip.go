@@ -23,7 +23,7 @@ const (
 
 type clipToken struct {
 	marker  uint64
-	changes uint64
+	changes uint64 // macOS change count, unused on Windows
 }
 
 type secretClipboard struct {

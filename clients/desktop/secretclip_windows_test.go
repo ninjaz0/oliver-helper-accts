@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"os"
-
+	"runtime"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/wailsapp/wails/v3/pkg/w32"
+	"golang.org/x/sys/windows"
 )
 
 // Runs in CI only: it replaces the contents of the real clipboard.
@@ -74,17 +76,40 @@ func TestClipboardContentionWindows(t *testing.T) {
 	opened, release := make(chan struct{}), make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		done <- withClipboard(ctx, func() error {
-			close(opened)
-			select {
-			case <-ctx.Done():
-			case <-release:
+		// Another program holds it through a window. Opening without one does
+		// not keep out others who do the same.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		class, _ := windows.UTF16PtrFromString("STATIC")
+		const messageOnly = ^uintptr(2) // HWND_MESSAGE
+		hwnd, _, err := clipUser32.NewProc("CreateWindowExW").Call(0, uintptr(unsafe.Pointer(class)), 0, 0, 0, 0, 0, 0, messageOnly, 0, 0, 0)
+		if hwnd == 0 {
+			done <- err
+			return
+		}
+		defer clipUser32.NewProc("DestroyWindow").Call(hwnd)
+		for {
+			if ok, _, _ := clipOpen.Call(hwnd); ok != 0 {
+				break
 			}
-			return nil
-		})
+			if ctx.Err() != nil {
+				done <- ctx.Err()
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		close(opened)
+		select {
+		case <-ctx.Done():
+		case <-release:
+		}
+		clipClose.Call()
+		done <- nil
 	}()
 	select {
 	case <-opened:
+	case err := <-done:
+		t.Fatal("clipboard not opened", err)
 	case <-ctx.Done():
 		t.Fatal("clipboard not opened")
 	}

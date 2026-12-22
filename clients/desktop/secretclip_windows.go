@@ -21,7 +21,7 @@ var (
 	clipUser32   = windows.NewLazySystemDLL("user32.dll")
 	clipKernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
-	clipSequence = clipUser32.NewProc("GetClipboardSequenceNumber")
+	clipHas      = clipUser32.NewProc("IsClipboardFormatAvailable")
 	clipOpen     = clipUser32.NewProc("OpenClipboard")
 	clipClose    = clipUser32.NewProc("CloseClipboard")
 	clipEmpty    = clipUser32.NewProc("EmptyClipboard")
@@ -128,7 +128,6 @@ func setSecretClipboard(ctx context.Context, text string) (clipToken, error) {
 	}
 	marker := make([]byte, 8)
 	rand.Read(marker)
-	var seq uintptr
 	err = withClipboard(ctx, func() error {
 		if ok, _, _ := clipEmpty.Call(); ok == 0 {
 			return errCopy
@@ -149,25 +148,24 @@ func setSecretClipboard(ctx context.Context, text string) (clipToken, error) {
 				return err
 			}
 		}
-		seq, _, _ = clipSequence.Call()
 		return nil
 	})
-	return clipToken{binary.LittleEndian.Uint64(marker), uint64(seq)}, err
+	return clipToken{marker: binary.LittleEndian.Uint64(marker)}, err
 }
 
 func clearSecretClipboard(ctx context.Context, token clipToken) clearResult {
 	result := clearRetryableError
 	_ = withClipboard(ctx, func() error {
-		// A changed sequence proves replacement even for non-text content.
-		// Failure to read a marker, by itself, never does.
-		seq, _, _ := clipSequence.Call()
-		if token.changes != 0 && seq != 0 && uint64(seq) != token.changes {
-			result = clearReplaced
-			return nil
-		}
 		format := clipFormat("OliverACCTS.Secret")
 		if format == 0 {
 			return errCopy
+		}
+		// Whoever copies next empties the clipboard first, so a missing marker
+		// proves replacement. A marker that cannot be read does not. The sequence
+		// number is no proof either: closing the clipboard raises it once more.
+		if ok, _, _ := clipHas.Call(format); ok == 0 {
+			result = clearReplaced
+			return nil
 		}
 		data := clipRead(format)
 		if len(data) < 8 {
