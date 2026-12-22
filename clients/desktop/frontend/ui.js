@@ -1093,6 +1093,19 @@ export function installGuards({ onEscape, onCloseShortcut } = {}) {
  * runs after every change. Returns the session object.
  */
 export function createSession(render) {
+  let desktopRead = 0;
+
+  // The login window explains observation before sign-in. A window that
+  // was already open may learn about the change by push or by refresh.
+  function takeSnapshot(snap) {
+    const signedIn = s.snap && !s.snap.enrolled && snap?.enrolled;
+    s.snap = stampSnapshot(snap);
+    if (signedIn) {
+      s.desktop = { ...s.desktop, egressNotice: false };
+      s.refreshDesktop();
+    }
+  }
+
   const s = {
     snap: null,
     desktop: null,
@@ -1104,19 +1117,24 @@ export function createSession(render) {
     /** Hides that notice for good, after showing the details if wanted. */
     async egressRead(details) {
       if (details) call('open_window', { window: 'settings', tab: 'general', section: 'privacy' }).catch(() => {});
+      desktopRead++;
       s.desktop = { ...s.desktop, egressNotice: false };
       render();
       call('ack_egress_notice').catch(() => {});
     },
     async refresh() {
       try {
+        const previous = s.snap;
         const snap = await call('get_snapshot');
-        if (snap) { s.snap = stampSnapshot(snap); render(); }
+        if (snap && previous === s.snap) { takeSnapshot(snap); render(); }
       } catch { /* the next core:push snapshot will catch up */ }
     },
     async refreshDesktop() {
+      const read = ++desktopRead;
       try {
-        s.desktop = await call('get_desktop_state');
+        const desktop = await call('get_desktop_state');
+        if (read !== desktopRead) return;
+        s.desktop = desktop;
         applyEnv(s.desktop);
         if (s.desktop.update) s.update = s.desktop.update;
         s.coreError = s.desktop.coreError || '';
@@ -1135,7 +1153,7 @@ export function createSession(render) {
     take(res) {
       const snap = res && typeof res === 'object' && res.snapshot ? res.snapshot : res;
       if (snap && typeof snap === 'object' && snap.view && 'connectionState' in snap) {
-        s.snap = stampSnapshot(snap);
+        takeSnapshot(snap);
         render();
       }
       // Apply the pending/conflict state first, then let the caller's normal
@@ -1152,9 +1170,7 @@ export function createSession(render) {
     if (!msg) return;
     switch (msg.event) {
       case 'snapshot': {
-        // The login window has just said what egressNotice is about.
-        if (s.snap && !s.snap.enrolled && msg.data?.enrolled) s.refreshDesktop();
-        s.snap = stampSnapshot(msg.data);
+        takeSnapshot(msg.data);
         s.coreError = '';
         render();
         break;
