@@ -10,6 +10,39 @@ const STALE = 12000;
 const TIMEOUT = 8000;
 const PAGE_SIZE = 20;
 const DEVICES_PER_READ = 100;
+const DAY = 86400000;
+const RETENTION = 180 * DAY;
+
+// Match the store's window rules. The first page follows the clock. Later
+// pages keep the query's original window, subject to the hard retention limit.
+function trimHistory(h, time) {
+  const page = h?.page;
+  if (!page || !time) return false;
+  const from = Math.max(Date.parse(page.from) || 0, time - (h.trail.length === 1 ? h.days * DAY : RETENTION));
+  let changed = false;
+  const kept = page.records.filter(r => {
+    const end = Date.parse(r.end);
+    const visible = r.kind === 'gap' ? r.open || end > from : end >= from;
+    if (!visible) return false;
+    if (Date.parse(r.start) < from) {
+      r.start = new Date(from).toISOString();
+      r.startedBeforeWindow = true;
+      changed = true;
+    }
+    if (r.before && (r.startedBeforeWindow || !(Date.parse(r.before.lastSeen) >= from))) {
+      delete r.before;
+      changed = true;
+    }
+    return true;
+  });
+  if (kept.length !== page.records.length) {
+    page.total = Math.max(kept.length, page.total - (page.records.length - kept.length));
+    page.records = kept;
+    page.expired = true;
+    changed = true;
+  }
+  return changed;
+}
 
 // The state of what is on screen, without the DOM. An answer is dropped if
 // the screen has changed since it was asked for.
@@ -17,8 +50,24 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
   const m = { target: null, enabled: false, current: null, signedIn: null, asOf: '', failed: '', history: null };
   let epoch = 0;
   let okAt = 0;
+  let serverAt = 0;
+  let syncedAt = 0;
   let reading;
   let paging;
+
+  // During a failed refresh advance from the last server timestamp. Never
+  // compare a record with the administrator's local calendar or time zone.
+  function serverNow() {
+    return serverAt && serverAt + Math.max(0, now() - syncedAt);
+  }
+
+  function syncClock(iso) {
+    const at = Date.parse(iso);
+    if (at >= serverAt) {
+      serverAt = at;
+      syncedAt = now();
+    }
+  }
 
   function cancelReads() {
     epoch++;
@@ -29,6 +78,7 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
 
   function close() {
     cancelReads();
+    serverAt = 0;
     Object.assign(m, { target: null, current: null, signedIn: null, asOf: '', failed: '', history: null });
   }
 
@@ -68,10 +118,12 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
   async function read(poll = false) {
     // Observation is switched on with a restart of the server, not in between.
     if (poll && m.current?.enabled === false) return;
+    const manual = !poll && Boolean(m.history?.page);
+    const trimmed = trimHistory(m.history, serverNow());
     if (m.current && now() - okAt > STALE) {
       m.current = null;
       changed();
-    }
+    } else if (trimmed) changed();
     if (reading || !m.target || !m.target.tenantId && !m.target.devices.length) return;
     const mine = epoch;
     reading = new AbortController();
@@ -80,14 +132,16 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
       if (mine !== epoch) return;
       if (got.enabled === false) return clearResults('', got);
       m.enabled = got.enabled;
+      syncClock(got.serverTime);
       if (got.problem) throw new Error(got.problem);
       okAt = now();
       const signedIn = new Set((got.devices || []).map((d) => d.id));
       Object.assign(m, { current: got, signedIn, asOf: got.serverTime, failed: '' });
-      follow(got);
+      follow(got, manual);
     } catch (err) {
       if (mine !== epoch) return;
-      if ([401, 403, 404].includes(err.status)) return clearResults(err.message);
+      if ([401, 403, 404, 409].includes(err.status)) return clearResults(err.message);
+      trimHistory(m.history, serverNow());
       // Only a server that observes answers this way.
       if (err.status === 503) m.enabled = true;
       Object.assign(m, { current: null, failed: err.message || '读取失败' });
@@ -103,26 +157,39 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
   // access was revoked, the user was deleted, or observation was switched off.
   function clearResults(failed, off) {
     cancelReads();
+    serverAt = 0;
     Object.assign(m, { current: off ? { enabled: false, serverTime: off.serverTime } : null, signedIn: null, asOf: '', failed });
     if (off) m.enabled = false;
-    if (m.history) Object.assign(m.history, { ...firstPage(), page: null, revision: 0, busy: false, failed });
+    if (m.history) Object.assign(m.history, { ...firstPage(), deviceId: '', page: null, revision: 0, busy: false, failed });
     changed();
     if (!off) denied();
   }
 
   // follow carries what is new in the present over to the history on screen.
-  function follow(got) {
+  function follow(got, manual) {
     const h = m.history;
-    if (h && !h.page && !paging) load(true); // The server is back.
-    if (!h?.page) return;
+    if (!h) return;
+    const revision = got.revision || 0;
+    const missing = h.deviceId && !m.signedIn.has(h.deviceId) && !got.past?.some(d => d.id === h.deviceId);
+    // The store removes the tenant revision with its last observation.
+    // Cancel older reads before dropping an expired filter or page.
+    if (missing || revision < h.revision) {
+      Object.assign(h, firstPage(), { deviceId: missing ? '' : h.deviceId, page: null, revision: 0 });
+      return load(true);
+    }
+    if (!h.page) {
+      if (!paging) load(true); // The server is back.
+      return;
+    }
     const seen = new Map((got.devices || []).flatMap((d) => d.families || []).map((f) => [f.record, f.lastSeen]));
     for (const r of h.page.records) {
       if (r.open && seen.get(r.id)) r.end = seen.get(r.id);
     }
-    if (!(got.revision > h.revision)) return;
+    trimHistory(h, serverNow());
     // An older page stays as it is, or its rows would move while being read.
-    if (h.trail.length > 1) h.news = true;
-    else if (!paging) load(true);
+    if (h.trail.length > 1) {
+      if (revision > h.revision) h.news = true;
+    } else if (!paging && (manual || h.page.expired || h.failed || revision > h.revision)) load(true);
   }
 
   async function load(poll = false) {
@@ -150,10 +217,14 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
         cursor = got.next;
       }
       Object.assign(h, { page: { ...got, records }, failed: '' });
-      if (h.trail.length === 1) Object.assign(h, { revision: got.revision || 0, news: false });
+      if (h.trail.length === 1) {
+        syncClock(got.asOf);
+        Object.assign(h, { revision: got.revision || 0, news: false });
+      }
+      trimHistory(h, serverNow());
     } catch (err) {
       if (paging !== controller) return;
-      if ([401, 403, 404].includes(err.status)) return clearResults(err.message);
+      if ([401, 403, 404, 409].includes(err.status)) return clearResults(err.message);
       h.failed = err.message || '读取失败';
       if (!poll) h.page = null;
     } finally {
@@ -166,7 +237,7 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
   }
 
   function filter(change) {
-    Object.assign(m.history, change, firstPage());
+    Object.assign(m.history, change, firstPage(), { page: null, failed: '' });
     load();
     changed();
   }
@@ -532,7 +603,7 @@ export function createEgressAdmin({ workspace, snapshot, rerender, refreshState 
     else if (h.page.records.length) putRows(box, new Map(h.page.records.map((r) => [r.id, recordRow(r, signedOut(r))])));
     else if (h.trail.length > 1) put(box, empty('本页没有更多记录', '记录可能已过期或已在前页显示。'));
     else if (h.deviceId || h.family || h.days !== 180) put(box, `<div class="empty"><div class="empty__title">没有符合条件的记录</div><button type="button" class="btn btn--sm" data-exit-clear="1">清除筛选条件</button></div>`);
-    else put(box, empty('暂无记录', '该用户的设备还没有观测到出口 IP。'));
+    else put(box, empty('暂无记录', '该用户近 180 天内没有可显示的出口 IP 记录。'));
 
     for (const r of h.page?.records || []) {
       const end = box.querySelector(`[data-end="${r.id}"]`);
@@ -543,10 +614,9 @@ export function createEgressAdmin({ workspace, snapshot, rerender, refreshState 
     const total = h.page ? `${h.page.total}${h.page.totalMore ? '+' : ''} 条记录` : '';
     const late = h.page && (h.failed || model.failed) ? ' · 未更新' : '';
     put($('#exit-total'), h.news ? `<button type="button" class="btn btn--sm" data-exit-turn="0">有新记录，回到第一页</button>` : total + late);
-    const pages = h.page ? Math.max(1, Math.ceil(h.page.total / PAGE_SIZE)) : 1;
     const at = h.trail.length;
     $('#exit-pager').hidden = !h.page || (!h.page.records.length && at === 1);
-    put($('#exit-pager'), `<span class="muted num">第 ${at} / ${Math.max(at, pages)}${h.page?.totalMore ? '+' : ''} 页 · 展开查看首末时间和前次地址</span>
+    put($('#exit-pager'), `<span class="muted num">第 ${at} 页 · 展开查看首末时间和前次地址</span>
       <div class="row-actions">
         <button type="button" class="btn btn--sm" data-exit-turn="-1" ${at > 1 ? '' : 'disabled'}>上一页</button>
         <button type="button" class="btn btn--sm" data-exit-turn="1" ${h.page?.next ? '' : 'disabled'}>下一页</button>

@@ -1842,7 +1842,7 @@ async function loadExitViews() {
     loaded = await api.egressViews({ summary, signal: controller.signal });
     if (!summary) loaded.hasViews = Boolean(loaded.views?.length);
   } catch (err) {
-    loaded = { error: err.message };
+    loaded = [403, 404].includes(err.status) ? { enabled: false, hasViews: false } : { error: err.message };
   }
   if (controller.signal.aborted || state.snap?.role !== 'platform' || state.tab !== 'audit') return;
   state.exitViewsController = null;
@@ -1880,11 +1880,14 @@ function renderAuditTable(snap) {
     bodyHTML = state.exitViews?.error ? `<div class="usage-section-error">${esc(state.exitViews.error)}</div>` : '<div class="usage-loading">读取中…</div>';
   } else {
     const views = state.auditSubTab === 'views' && isPlatform;
+    const compactQuery = q.replace(/\s+/g, '');
     const names = new Map(views ? [...snap.tenants, ...snap.devices].map((x) => [x.id, x.name]) : []);
     const target = (l) => (views ? names.get(l.targetId) : '') || `${l.targetType} ${shortID(l.targetId, 10)}`;
     const items = (views ? state.exitViews.views : snap.auditLogs).filter((l) => {
       if (!q) return true;
-      return `${l.actor} ${auditActor(l.actor)} ${l.action} ${auditAction(l.action)} ${l.targetType} ${target(l)} ${l.detail}`.toLowerCase().includes(q);
+      const action = auditAction(l.action);
+      if (views && action.toLowerCase().replace(/\s+/g, '').includes(compactQuery)) return true;
+      return `${l.actor} ${auditActor(l.actor)} ${l.action} ${action} ${l.targetType} ${target(l)} ${l.detail}`.toLowerCase().includes(q);
     });
     bodyHTML = items.length === 0
       ? `<div class="empty"><div class="empty__title">暂无记录</div></div>`

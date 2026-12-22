@@ -89,6 +89,97 @@ test('an unchanged address moves the last sighting on without reading the histor
   assert.equal(s.model.history.page.records[0].end, later);
 });
 
+const offset = ms => new Date(Date.parse(at) + ms).toISOString();
+const day = 86400000;
+
+test('an expired device and the last revision disappear together, even with a history read in flight', async (t) => {
+  const s = server(t);
+  s.model.open({ tenantId: 'anna', deviceId: 'old' });
+  const last = page({ records: [record({ deviceId: 'old', start: offset(-180 * day), end: offset(3000 - 180 * day) })] });
+  await s.reply('history', last);
+  await s.reply('current', present('', { devices: [], past: [{ id: 'old' }] }));
+  assert.equal(s.model.history.deviceId, 'old');
+  s.model.read(true);
+  await s.reply('current', present('', { devices: [], past: [{ id: 'old' }], revision: 2 }));
+  const late = await s.next('history');
+  s.model.read(true);
+  await s.reply('current', { enabled: true, serverTime: offset(5000) });
+  late.answer(last);
+  await s.settle();
+  assert.ok(late.signal.aborted);
+  assert.equal(s.model.history.deviceId, '');
+  assert.equal(JSON.stringify(s.model).includes('223.5.5.42'), false);
+  assert.equal(s.calls[0].params.deviceId, '');
+  await s.reply('history', { enabled: true, total: 0, records: [] });
+  s.model.read(true);
+  await s.reply('current', { enabled: true, serverTime: offset(10000) });
+  assert.equal(s.calls.length, 0, 'an absent revision is zero');
+});
+
+test('the first page moves with the server clock, including previous addresses and half-open gaps', async (t) => {
+  const s = await opened(t);
+  s.model.filter({ days: 1 });
+  const start = offset(-day + 1000);
+  const end = offset(-day + 5000);
+  const before = { ip: '192.0.2.11', lastSeen: start };
+  await s.reply('history', page({ asOf: at, total: 5, records: [
+    record({ id: 1, before }),
+    record({ id: 2, start, end, before }),
+    record({ id: 3, start, end, kind: 'gap', ip: undefined }),
+    record({ id: 4, start, kind: 'gap', ip: undefined, open: true, end: '' }),
+    record({ id: 5, start, end: start, ip: '192.0.2.12' }),
+  ] }));
+  s.model.read(true);
+  await s.reply('current', present('', { devices: [], serverTime: offset(5000) }));
+  const h = s.model.history;
+  assert.deepEqual(h.page.records.map(r => r.id), [1, 2, 4]);
+  assert.equal(h.page.total, 3);
+  assert.ok(!h.page.records[0].startedBeforeWindow);
+  for (const r of h.page.records.slice(1)) {
+    assert.equal(r.start, end);
+    assert.equal(r.startedBeforeWindow, true);
+  }
+  assert.doesNotMatch(JSON.stringify(h), /192\.0\.2\.1[12]/);
+  assert.equal(s.calls[0]?.params.poll, true, 'refill without waiting for a revision bump');
+  await s.reply('history', page({ records: [], total: 0 }));
+  s.model.read();
+  await s.reply('current', present('', { devices: [], serverTime: offset(6000) }));
+  assert.equal(s.calls[0]?.kind, 'history', 'manual refresh checks history even without a revision bump');
+});
+
+test('an older page pins its short filter, but still loses expired data during a failed refresh', async (t) => {
+  const s = await opened(t);
+  s.model.filter({ days: 1 });
+  await s.reply('history', page({ asOf: at, next: 'old', total: 2 }));
+  s.model.turn(1);
+  const start = offset(1000 - day);
+  await s.reply('history', page({ asOf: at, from: offset(-day), total: 2, records: [record({ start, end: start })] }));
+  s.model.read(true);
+  await s.reply('current', present('', { devices: [], serverTime: offset(5000) }));
+  assert.equal(s.model.history.page.records.length, 1);
+  s.clock += 179 * day;
+  s.model.read(true);
+  (await s.next('current')).fail(503);
+  await s.settle();
+  assert.deepEqual(s.model.history.page.records, []);
+  assert.equal(s.model.history.trail.length, 2);
+  assert.doesNotMatch(JSON.stringify(s.model), /223\.5\.5\.42/);
+});
+
+test('a late history response never repaints expired addresses, and revision zero resets the page', async (t) => {
+  const s = server(t);
+  s.model.open({ tenantId: 'anna' });
+  await s.reply('current', present('', { devices: [], serverTime: offset(5000) }));
+  const start = offset(-180 * day + 1000);
+  await s.reply('history', page({ asOf: at, records: [record({ start, end: start })] }));
+  assert.deepEqual(s.model.history.page.records, []);
+  s.model.read(true);
+  await s.reply('current', { enabled: true, serverTime: offset(10000) });
+  assert.equal(s.calls[0]?.kind, 'history');
+  await s.reply('history', page({ records: [], total: 0, revision: undefined }));
+  assert.equal(s.model.history.revision, 0);
+});
+
 test('new records reload the first page and only announce themselves on an older one', async (t) => {
   const s = await opened(t);
   s.model.read(true);
@@ -177,7 +268,7 @@ test('a session without the role loses all addresses at once', async (t) => {
 });
 
 test('a late history response cannot restore addresses after a refusal or switch-off', async (t) => {
-  for (const state of [403, 404, 'off']) {
+  for (const state of [401, 403, 404, 409, 'off']) {
     const s = await opened(t);
     s.model.filter({ days: 7 });
     const history = await s.next('history');
