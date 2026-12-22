@@ -578,15 +578,18 @@ func (r *egressRun) send(ctx context.Context, entry egress.Entry, seq int64) egr
 	protocols.SetHTTP1(true)
 	tr := &http.Transport{
 		Proxy: http.ProxyURL(via),
-		DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
+		DialContext: func(_ context.Context, network, addr string) (conn net.Conn, err error) {
+			// A proxy may be reached over either family, only the last leg to
+			// the entry counts. The transport would let the dial and the
+			// handshake outlive the request, here both end with it.
 			if via == nil {
-				// The proxy itself may be reached over either family. Only
-				// the last leg to the entry counts.
-				network = entry.Family.Network("tcp")
+				conn, err = r.dial(ctx, entry.Family.Network("tcp"), addr)
 			}
-			// The transport would let the dial and the handshake outlive the
-			// request. Both end with it here.
-			conn, err := r.dial(ctx, network, addr)
+			if via != nil || err != nil && entry.Family == egress.V4 {
+				// A network without IPv4 reaches the entry through a gateway
+				// that translates, and arrives there with its IPv4 address.
+				conn, err = r.dial(ctx, network, addr)
+			}
 			if err == nil {
 				context.AfterFunc(ctx, func() { conn.Close() })
 			}

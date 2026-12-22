@@ -80,6 +80,7 @@ type egressSim struct {
 	skew     time.Duration     // error of the wall clock
 	freeze   time.Duration     // suspends the process once
 	broken   string            // where to panic
+	onlyV4   bool              // one entry, on the main site itself
 
 	// Overrides. dialing may take its time, return a connection or an error.
 	// The others return true when they have answered.
@@ -168,10 +169,13 @@ func (s *egressSim) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var body egress.EndRequest
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		s.note("end %s %s", auth, body.Session)
-	case "POST v4." + simHost + egress.ObservePath, "POST v6." + simHost + egress.ObservePath:
+	case "POST v4." + simHost + egress.ObservePath, "POST v6." + simHost + egress.ObservePath, "POST " + simHost + egress.ObservePath:
 		var body egress.ObserveRequest
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		fam, _, _ := strings.Cut(r.Host, ".")
+		if r.Host == simHost {
+			fam = "v4"
+		}
 		if r.ProtoMajor != 1 || !r.Close || len(r.Cookies()) > 0 || len(r.TLS.PeerCertificates) > 0 {
 			s.t.Errorf("unexpected request: %v %v", r.Proto, r.Header)
 		}
@@ -209,8 +213,15 @@ func (s *egressSim) answer(w http.ResponseWriter, resume string) {
 	out := egress.SessionResponse{Enabled: true, Session: resume, RenewAfterMs: (8 * time.Minute).Milliseconds()}
 	for _, fam := range egress.Families {
 		name, ticket := fam.Network("v"), rand.Text()
+		origin := "https://" + name + "." + simHost
+		if s.onlyV4 {
+			origin = "https://" + simHost
+			if fam == egress.V6 {
+				continue
+			}
+		}
 		s.tickets[ticket] = resume + " " + name
-		out.Entries = append(out.Entries, egress.Entry{Family: fam, Origin: "https://" + name + "." + simHost, Ticket: ticket})
+		out.Entries = append(out.Entries, egress.Entry{Family: fam, Origin: origin, Ticket: ticket})
 	}
 	_ = json.NewEncoder(w).Encode(out)
 }
@@ -416,6 +427,29 @@ func TestEgressKeepsItsPace(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The deployment without IPv6: one request per round, to the main site, still
+// with a ticket and on a connection of its own.
+func TestEgressWithOneFamily(t *testing.T) {
+	runEgressSim(t, func(s *egressSim) {
+		s.token, s.onlyV4 = "anna", true
+		stop := s.start()
+		s.want(11, "0 ask anna ", "0 s1 v4 1", "5 s1 v4 2", "10 s1 v4 3")
+		s.mu.Lock()
+		dials := slices.Clone(s.dials)
+		s.mu.Unlock()
+		if !slices.Equal(dials, []string{"tcp " + simHost, "tcp4 " + simHost, "tcp4 " + simHost, "tcp4 " + simHost}) {
+			t.Fatal("connections", dials)
+		}
+		s.after(470)
+		stop()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if !slices.Equal(s.logs, []string{"出口观测已开始", "出口观测：IPv4 正常", "出口观测已停止"}) {
+			t.Fatal(s.logs)
+		}
+	})
 }
 
 // Acceptance 17: one round after waking up, none for the time asleep. The
@@ -774,8 +808,12 @@ func realEgress(t *testing.T, proxy *url.URL, hosts map[string]string, entry egr
 			mu.Lock()
 			dials = append(dials, network+" "+host)
 			mu.Unlock()
-			if to, ok := hosts[network+" "+host]; ok {
+			to, ok := hosts[network+" "+host]
+			switch {
+			case ok:
 				addr = to
+			case net.ParseIP(host) == nil:
+				return nil, errors.New("no route")
 			}
 			return (&net.Dialer{}).DialContext(ctx, network, addr)
 		},
@@ -798,6 +836,21 @@ func TestEgressDirectConnectionsUseTheirFamily(t *testing.T) {
 		if len(e.peers) != 1 || !strings.HasPrefix(e.peers[0], host+" "+map[egress.Family]string{4: "127.0.0.1:", 6: "[::1]:"}[fam]) {
 			t.Fatal(fam, "seen as", e.peers)
 		}
+	}
+}
+
+// Acceptance 10: a network with IPv6 only reaches the IPv4 entry through NAT64.
+// Which address that is, is up to the server to see.
+func TestEgressBehindATranslatingGateway(t *testing.T) {
+	gateway := newEntryServer(t, "tcp6")
+	host := "v4." + simHost
+	got, dials := realEgress(t, nil, map[string]string{"tcp " + host: gateway.Listener.Addr().String()}, egress.Entry{Family: 4, Origin: "https://" + host})
+	if got.status != http.StatusNoContent || !slices.Equal(dials, []string{"tcp4 " + host, "tcp " + host}) {
+		t.Fatal(got, dials)
+	}
+	got, dials = realEgress(t, nil, nil, egress.Entry{Family: 6, Origin: "https://v6." + simHost})
+	if got.status != 0 || !slices.Equal(dials, []string{"tcp6 v6." + simHost}) {
+		t.Fatal("IPv6 has no such way", got, dials)
 	}
 }
 

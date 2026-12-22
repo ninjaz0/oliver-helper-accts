@@ -186,9 +186,16 @@ function family(f, detailed) {
   return `<div class="exit-line">${tag(f.family)}<div><span class="muted" title="${why}">${label}</span>${detailed ? `<span class="exit-place">${why}${since}</span>` : ''}</div></div>`;
 }
 
-// exitCell shows both families of a device in the list.
-export function exitCell(families) {
-  if (!families?.length) return '<span class="muted">—</span>';
+// A family without an entry is left out, unless there is nothing else.
+function configured(items = []) {
+  const found = items.filter((x) => x.state !== 'unconfigured');
+  return found.length ? found : items;
+}
+
+// exitCell shows the addresses of a device in the list.
+export function exitCell(all) {
+  const families = configured(all);
+  if (!families.length) return '<span class="muted">—</span>';
   const [first] = families;
   if (first.state !== 'seen' && families.every((f) => f.state === first.state)) {
     const [label, why] = STATES[first.state] || STATES.unknown;
@@ -200,7 +207,7 @@ export function exitCell(families) {
 export function currentRow(d) {
   return `<div class="exit-device">
     <div><div class="cell-main">${esc(d.name)}</div><div class="cell-sub">${esc(osName(d.os))}</div></div>
-    <div>${(d.families || []).map((f) => family(f, true)).join('')}</div>
+    <div>${configured(d.families).map((f) => family(f, true)).join('')}</div>
   </div>`;
 }
 
@@ -416,7 +423,10 @@ export function createEgressAdmin({ workspace, snapshot, rerender, refreshState 
     put($('#exit-current'), !current ? `<div class="usage-loading">${model.failed ? '服务暂不可用，当前地址未知' : '读取中…'}</div>`
       : off ? empty('未启用', '服务器没有开启出口 IP 观测。')
         : (current.devices || []).map(currentRow).join('') || empty('暂无设备', '该用户没有已登录的设备。'));
-    if (current) put($('#exit-device'), deviceOptions(current, h.deviceId));
+    if (current) {
+      put($('#exit-device'), deviceOptions(current, h.deviceId));
+      $('#exit-family').hidden = configured(current.entries).length < 2;
+    }
     $('#exit-device').value = h.deviceId;
     $('#exit-family').value = String(h.family);
     $('#exit-days').value = String(h.days);
