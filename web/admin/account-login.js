@@ -120,6 +120,7 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
     let busy = false, owned = false, disposed = false, paused = false, saved = false;
     let initialLabel = account?.label || '';
     let initialProxy = account?.proxyUrl || '';
+    let initialProxyRev = account?.proxyRev || '';
     let initialDispatch = account?.dispatchMode === 'lease' ? 'lease' : account?.dispatchMode === 'share' ? 'share' : '';
     const snap = snapshot();
     const targetId = card?.id || account?.id || '';
@@ -205,9 +206,14 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
       if (!fresh) return;
       const label = fresh.label || '';
       const proxy = fresh.proxyUrl || '';
+      const proxyRev = fresh.proxyRev || '';
       const dispatch = fresh.dispatchMode === 'lease' ? 'lease' : fresh.dispatchMode === 'share' ? 'share' : '';
       if (label !== initialLabel) $('#ob-label').value = initialLabel = label;
-      if (proxy !== initialProxy) $('#ob-proxy').value = initialProxy = proxy;
+      // The address shown leaves out the proxy's own login.
+      if (proxy !== initialProxy || proxyRev !== initialProxyRev) {
+        $('#ob-proxy').value = initialProxy = proxy;
+        initialProxyRev = proxyRev;
+      }
       if (dispatch !== initialDispatch) {
         initialDispatch = dispatch;
         for (const el of modes) {
@@ -315,7 +321,8 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
         const visible = result.status !== 'pending' || !stage.hidden;
         if (!paused && !lookup && !note && visible && result.status === flow.status) { schedule(); return; }
         paused = false;
-        if (previous && ['failed', 'cancelled', 'expired'].includes(result.status)) {
+        // After target_changed the previous flow is over as well.
+        if (previous && result.reason !== 'target_changed' && ['failed', 'cancelled', 'expired'].includes(result.status)) {
           ({ flow, owned } = previous);
           lookup = previous = null;
           return read('切换未完成，已重新查询原授权。');
@@ -447,25 +454,14 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
           return read('启动响应未确认，请核对进度。');
         }
         if ((err.status === 404 || (err.status === 409 && err.reason === 'target_changed')) && targetId) {
+          flow = previous = null;
           if (await closeIfTargetDeleted()) return;
-          // The flow being replaced was started for the previous settings, so
-          // it can no longer finish. End it and go back to the current ones.
-          if (flow && await endFlow()) return ready(err.message);
-          if (!active()) return;
+          // A flow being replaced was started before that change, so it cannot
+          // finish either. Go back to the current settings.
+          return ready(err.message);
         }
         if (flow) return read(err.message);
         ready(err.message);
-      }
-    }
-    async function endFlow() {
-      busy = true;
-      try {
-        const result = await api.cancelLogin(flow.flowId);
-        return active() && ['cancelled', 'expired', 'failed'].includes(result.status);
-      } catch {
-        return false;
-      } finally {
-        busy = false;
       }
     }
     async function cancel(note = '') {

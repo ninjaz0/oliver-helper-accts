@@ -240,35 +240,51 @@ test('a refresh keeps edits and takes over only what someone else changed', asyn
   assert.equal(h.stats().closes, 0);
 });
 
-for (const cancelled of [true, false]) {
-  test(`replacing a flow after the account changed ${cancelled ? 'returns to the form' : 'follows a flow that cannot be ended'}`, async (t) => {
+test('a hidden change of the proxy login replaces the draft', async (t) => {
+  const account = { id: 'acc-1', label: '备注', proxyUrl: 'http://proxy.test:8080', proxyRev: 'one', dispatchMode: 'share' };
+  const h = createLoginHarness(t, { accountLoginFlows: true, accounts: [account] });
+  const sent = [];
+  t.mock.method(api, 'importAccounts', async (body) => { sent.push(body); throw new APIError('冲突', 409); });
+  h.openLogin({ account });
+  h.methodButton('import').onclick();
+  h.$('#imp-payload').value = '{"refresh_token":"rt"}';
+  h.$('#ob-proxy').value = 'http://mine.test:1';
+  h.setSnapshot({ accountLoginFlows: true, accounts: [{ ...account, proxyRev: 'two' }] });
+  await h.$('#login-start').onclick();
+  assert.equal(h.$('#ob-proxy').value, 'http://proxy.test:8080');
+  await h.$('#login-start').onclick();
+  assert.deepEqual(sent.map((b) => b.proxyUrl), ['http://mine.test:1', '']);
+});
+
+for (const way of ['answered', 'answer lost', 'other settings']) {
+  test(`replacing a flow · ${way}`, async (t) => {
     const account = { id: 'acc-1', label: '原始备注', proxyUrl: '', dispatchMode: 'share' };
     const h = createLoginHarness(t, { accountLoginFlows: true, accounts: [account] });
-    const cancels = [];
+    const changed = way !== 'other settings';
+    const flow = { flowId: 'flow-1', method: 'pkce', status: 'pending', expiresAt: '2027-01-01T00:00:00Z' };
+    let cancels = 0;
     let reads = 0;
-    t.mock.method(api, 'startPKCE', async () => ({
-      flowId: 'flow-1', method: 'pkce', status: 'pending', authorizeUrl: link, expiresAt: '2027-01-01T00:00:00Z',
-    }));
+    t.mock.method(api, 'startPKCE', async () => ({ ...flow, authorizeUrl: link }));
     t.mock.method(api, 'startDeviceLogin', async () => {
-      h.setSnapshot({ accountLoginFlows: true, accounts: [{ ...account, label: '新备注' }] });
-      throw new APIError('原授权已变更，请核对进度', 409, { reason: 'target_changed' });
+      if (changed) h.setSnapshot({ accountLoginFlows: true, accounts: [{ ...account, label: '新备注' }] });
+      if (way === 'answer lost') throw new APIError('网络中断');
+      throw new APIError('原授权不可用', 409, { reason: changed ? 'target_changed' : 'flow_changed' });
     });
-    t.mock.method(api, 'cancelLogin', async (id) => {
-      cancels.push(id);
-      if (!cancelled) throw new APIError('已受理', 409, { reason: 'already_processing' });
-      return { flowId: id, status: 'cancelled', reason: 'cancelled' };
-    });
-    t.mock.method(api, 'loginProgress', async () => { reads++; return { flowId: 'flow-1', method: 'pkce', status: 'completing' }; });
+    t.mock.method(api, 'lookupLogin', async () => (
+      { flowId: 'flow-2', method: 'device', status: 'failed', reason: 'target_changed', error: '原授权不可用' }));
+    t.mock.method(api, 'cancelLogin', async () => { cancels++; return { status: 'cancelled' }; });
+    t.mock.method(api, 'loginProgress', async () => { reads++; return flow; });
     h.openLogin({ account });
     await h.$('#login-start').onclick();
     await h.$('#login-switch').onclick();
-    assert.deepEqual(cancels, ['flow-1']);
-    assert.equal(h.$('#login-config').hidden, cancelled ? false : true);
-    assert.equal(reads, cancelled ? 0 : 1);
-    if (cancelled) {
-      assert.equal(h.$('#ob-label').value, '新备注');
-      assert.equal(h.$('#account-login-error').textContent, '原授权已变更，请核对进度');
-    }
+    await new Promise((done) => setImmediate(done));
+    assert.equal(cancels, 0); // the other login may still be in use
+    assert.equal(h.$('#account-login-error').textContent, '原授权不可用');
+    assert.equal(h.$('#login-config').hidden, !changed);
+    assert.equal(h.$('#login-stage').hidden, changed);
+    assert.equal(reads, changed ? 0 : 1);
+    assert.equal(h.$('#ob-label').value, changed ? '新备注' : '原始备注');
     h.$('#login-close').onclick(); // stops the progress timer
+    assert.equal(cancels, changed ? 0 : 1);
   });
 }

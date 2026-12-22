@@ -673,7 +673,13 @@ func (r *egressRun) send(ctx context.Context, entry egress.Entry, seq int64) egr
 			if err != nil {
 				return nil, err
 			}
-			conn := tls.Client(raw, &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: r.who.roots, ServerName: via.Hostname()})
+			// addr has an international name in the form certificates use.
+			host, _, err := net.SplitHostPort(addr)
+			if err != nil {
+				raw.Close()
+				return nil, err
+			}
+			conn := tls.Client(raw, &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: r.who.roots, ServerName: host})
 			if err := conn.HandshakeContext(ctx); err != nil {
 				raw.Close()
 				return nil, err

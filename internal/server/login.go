@@ -123,7 +123,11 @@ func (s *Server) prepareLogin(ctx context.Context, f *loginFlow, pool poolOption
 	}
 	if f.replace != "" {
 		old := m.replacementLocked(f)
-		if old == nil || old.work.guard != work.guard || old.work.generation != work.generation {
+		if old == nil {
+			m.finishLocked(f, "failed", "flow_changed", "原授权已结束或正在处理，请核对进度")
+			return loginError(409, "flow_changed", f.message)
+		}
+		if old.work.guard != work.guard || old.work.generation != work.generation {
 			m.finishLocked(f, "failed", "target_changed", "原授权已变更，请核对进度")
 			return loginError(409, "target_changed", f.message)
 		}

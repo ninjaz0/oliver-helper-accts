@@ -46,7 +46,7 @@ var simCert = sync.OnceValues(func() (tls.Certificate, *x509.CertPool) {
 		SerialNumber: big.NewInt(1),
 		NotBefore:    time.Date(1990, 1, 1, 0, 0, 0, 0, time.UTC),
 		NotAfter:     time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC),
-		DNSNames:     []string{simHost, "v4." + simHost, "v6." + simHost},
+		DNSNames:     []string{simHost, "v4." + simHost, "v6." + simHost, "xn--fiqs8s." + simHost},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
 	if err != nil {
@@ -1361,6 +1361,13 @@ func TestEgressMTLSClientCertRestrictedToSameOrigin(t *testing.T) {
 	}
 	if n := <-proxyCerts; n != 0 || samePeers.Load() != 1 {
 		t.Fatalf("the proxy received %d client certs, the server %d", n, samePeers.Load())
+	}
+
+	// Certificates have an international name in its ASCII form.
+	hosts["tcp xn--fiqs8s."+simHost] = ln.Addr().String()
+	r.proxy = func(*http.Request) (*url.URL, error) { return url.Parse("https://中国." + simHost + ":8443") }
+	if got := r.send(ctx, egress.Entry{Family: 4, Origin: sameOriginURL, Ticket: "t4"}, 4); got.status != http.StatusNoContent || proxied.Load() != 2 {
+		t.Fatalf("sample through a proxy with an international name failed: %+v", got)
 	}
 }
 

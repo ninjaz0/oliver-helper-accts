@@ -204,6 +204,29 @@ func (m *flowManager) replacementLocked(f *loginFlow) *loginFlow {
 	return old
 }
 
+// retireReplaced ends the flow that f was to replace if the account changed so
+// that it cannot be completed any more either. Otherwise it stays available.
+func (s *Server) retireReplaced(f *loginFlow) {
+	m := s.flows
+	m.mu.Lock()
+	old := m.replacementLocked(f)
+	if old == nil {
+		m.mu.Unlock()
+		return
+	}
+	work := old.work
+	m.mu.Unlock()
+	err := s.validateLogin(work)
+	if !errors.Is(err, store.ErrConflict) && !errors.Is(err, store.ErrNotFound) {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if old.status == "pending" {
+		m.finishLocked(old, "failed", "target_changed", loginStoreError(err).message)
+	}
+}
+
 // No database transaction or provider call may take this lock. Session
 // reads here finish before invalidation, which follows the database commit.
 func (s *Server) checkAvailabilityLocked(f *loginFlow) *loginReply {
@@ -221,7 +244,9 @@ func (s *Server) checkAvailabilityLocked(f *loginFlow) *loginReply {
 	if f.replace != "" {
 		replacing = m.replacementLocked(f)
 		if replacing == nil {
-			return loginError(409, "target_changed", "原授权或参数已变更，请核对进度")
+			// The previous login may well go on, for example with the settings
+			// entered in another tab. Only target_changed says that it cannot.
+			return loginError(409, "flow_changed", "原授权已变更或使用了不同的设置，请先核对进度")
 		}
 	}
 	for _, old := range m.byID {

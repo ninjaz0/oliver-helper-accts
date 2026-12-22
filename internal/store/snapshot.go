@@ -109,6 +109,7 @@ type AccountSnapshot struct {
 	RefreshOwner     string `json:"refreshOwner"`
 	Generation       int64  `json:"generation"`
 	ProxyURL         string `json:"proxyUrl"`
+	ProxyRev         string `json:"proxyRev,omitempty"` // Differs if the proxy does, even if only in the login hidden above.
 	HasRefreshToken  bool   `json:"hasRefreshToken"`
 	MaxShared        int    `json:"maxShared"`
 	ActiveGrants     int    `json:"activeGrants"`
@@ -384,6 +385,9 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 			return snap, err
 		}
 		if tenantID == "" {
+			if as.ProxyURL != "" {
+				as.ProxyRev = s.vault.Fingerprint("proxy", as.ProxyURL)[:16]
+			}
 			as.ProxyURL = s.redactProxy(as.ProxyURL)
 			as.LastError = s.sanitizeText(as.LastError)
 		} else {

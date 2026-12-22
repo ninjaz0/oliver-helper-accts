@@ -16,6 +16,7 @@ import (
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
 const (
@@ -371,6 +372,69 @@ func TestLoginReplacementAndRequestRecovery(t *testing.T) {
 	}
 	exclusiveRequest(t, f, "POST", flowPath+device["flowId"].(string)+"/cancel", adminLogin, map[string]any{}, 200)
 	loginStatus(t, f, link["flowId"], "pending")
+}
+
+// A replacement that is refused ends the previous login only if the account
+// changed. With other settings, say from a second tab, that one goes on.
+func TestRefusedReplacementKeepsAUsableLogin(t *testing.T) {
+	f := newGatewayFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth/token":
+			json.NewEncoder(w).Encode(map[string]any{"access_token": demoToken("pool@example.test", "plus", "pool-ws"), "refresh_token": store.NewID("rt"), "expires_in": 3600})
+		case "/oauth/revoke":
+		default:
+			t.Error("unexpected request", r.URL.Path)
+		}
+	})
+	flow := exclusiveRequest(t, f, "POST", poolLogin+"/pkce/start", adminLogin, map[string]any{}, 200)
+	id := exclusiveRequest(t, f, "POST", poolLogin+"/pkce/complete", adminLogin, loginCallback(t, flow), 200)["accountId"].(string)
+	start := func(label string, replace any, status int) map[string]any {
+		t.Helper()
+		body := map[string]any{"reauthAccountId": id, "label": label}
+		if replace != nil {
+			body["replaceFlowId"] = replace
+		}
+		return exclusiveRequest(t, f, "POST", poolLogin+"/pkce/start", adminLogin, body, status)
+	}
+	first := start("tab A", nil, 200)
+	if out := start("", first["flowId"], 409); out["reason"] != "flow_changed" {
+		t.Fatal(out)
+	}
+	loginStatus(t, f, first["flowId"], "pending")
+	exclusiveRequest(t, f, "POST", poolLogin+"/pkce/complete", adminLogin, loginCallback(t, first), 200)
+
+	second := start("tab A", nil, 200)
+	if err := f.store.UpdateAccountMeta(id, "colleague", "", 5, nil, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	if out := start("tab A", second["flowId"], 409); out["reason"] != "target_changed" {
+		t.Fatal(out)
+	}
+	if out := loginStatus(t, f, second["flowId"], "failed"); out["reason"] != "target_changed" {
+		t.Fatal(out)
+	}
+	start("tab A", nil, 200) // nothing is left in the way
+	f.revokeWG.Wait()
+}
+
+func TestAccountProxyRevision(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	id, _, _, err := f.store.UpsertAccount(store.AccountUpsertInput{Email: "a@example.test", Bundle: vault.TokenBundle{AccessToken: "at"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, proxy := range []string{"", "http://user:old@proxy.test:8080", "http://user:new@proxy.test:8080", "http://other.test:8080"} {
+		if err := f.store.UpdateAccountMeta(id, "a", proxy, 5, nil, "platform"); err != nil {
+			t.Fatal(err)
+		}
+		a := exclusiveRequest(t, f, "GET", "/api/state", adminLogin, nil, 200)["accounts"].([]any)[0].(map[string]any)
+		rev, _ := a["proxyRev"].(string)
+		if seen[rev] || (rev == "") != (proxy == "") || strings.Contains(fmt.Sprint(a), "old") || strings.Contains(fmt.Sprint(a), ":new") {
+			t.Fatal(proxy, a)
+		}
+		seen[rev] = true
+	}
 }
 
 func TestLoginExpiryAtDeadline(t *testing.T) {
