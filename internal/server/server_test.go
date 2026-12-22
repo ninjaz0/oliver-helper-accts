@@ -18,6 +18,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1271,8 +1272,11 @@ func TestTenantPoolExpiryHTTPLifecycle(t *testing.T) {
 	if tp["poolName"] != "Plus" || tp["expired"] != false || tp["expiresAt"] != until.Format(time.RFC3339) || first(st, "tenants")["expiresAt"] != "" {
 		t.Fatalf("tenant pool binding: %+v", tp)
 	}
-	if a := first(do(admin, http.MethodGet, "/api/state", nil, 200), "accounts"); a["atExpiresAt"] == "" {
-		t.Fatalf("platform view keeps the AT clock: %+v", a)
+	// Accounts sort by creation second, so look this one up by id.
+	platform := do(admin, http.MethodGet, "/api/state", nil, 200)["accounts"].([]any)
+	i := slices.IndexFunc(platform, func(a any) bool { return a.(map[string]any)["id"] == pooled })
+	if i < 0 || platform[i].(map[string]any)["atExpiresAt"] == "" {
+		t.Fatalf("platform view keeps the AT clock: %+v", platform)
 	}
 
 	conn := f.dial(t, ctx)
