@@ -74,29 +74,29 @@ func TestEntrySelfCheckFindsMistakes(t *testing.T) {
 			t.Errorf("%s: %s %s", want, state, reason)
 		}
 	}
-	if state, reason := check(egress.V4, good.URL, nil); state != "problem" || reason != "入口证书无效" {
-		t.Errorf("untrusted certificate: %s %s", state, reason)
-	}
 	elsewhere := httptest.NewTLSServer(http.RedirectHandler(good.URL+egress.CheckPath, http.StatusFound))
 	defer elsewhere.Close()
 	if state, reason := check(egress.V4, elsewhere.URL, elsewhere); state != "problem" || !strings.Contains(reason, "没有把观测请求转发") {
 		t.Errorf("redirect: %s %s", state, reason)
 	}
 
-	// This server may be unable to reach its own public address. Reports that
-	// arrive prove the entry works.
+	// This server may be unable to reach its own public address, or not know
+	// the CA that agents trust. Reports that arrive prove the entry works.
 	closed := httptest.NewTLSServer(nil)
 	closed.Close()
-	if state, reason := check(egress.V4, closed.URL, nil); state != "problem" || reason != "服务器无法连接此入口" {
-		t.Errorf("closed port: %s %s", state, reason)
-	}
-	e.Server.egress.health.arrived(egress.V4)
-	if state, _, _ := e.Server.egress.health.state(egress.V4); state != "ok" {
-		t.Errorf("reports arrive, yet the entry is %q", state)
-	}
-	e.at(egressFresh.Seconds())
-	if state, _, _ := e.Server.egress.health.state(egress.V4); state != "problem" {
-		t.Errorf("reports stopped, yet the entry is %q", state)
+	for want, origin := range map[string]string{"服务器无法连接此入口": closed.URL, "入口证书无效": good.URL} {
+		e.at(0)
+		if state, reason := check(egress.V4, origin, nil); state != "problem" || reason != want {
+			t.Errorf("%s: %s %s", want, state, reason)
+		}
+		e.Server.egress.health.arrived(egress.V4)
+		if state, _, _ := e.Server.egress.health.state(egress.V4); state != "ok" {
+			t.Errorf("%s: reports arrive, yet the entry is %q", want, state)
+		}
+		e.at(egressFresh.Seconds())
+		if state, _, _ := e.Server.egress.health.state(egress.V4); state != "problem" {
+			t.Errorf("%s: reports stopped, yet the entry is %q", want, state)
+		}
 	}
 
 	// The IPv6 entry is reached over IPv6 only.

@@ -48,7 +48,8 @@ type egressEntryHealth struct {
 	checked time.Time
 	problem string // result of the latest self-check
 	// unreachable means only that this server could not get through. A host
-	// behind NAT may be unable to reach its own public address.
+	// behind NAT may be unable to reach its own public address, and agents may
+	// trust a private CA that this host does not.
 	unreachable bool
 }
 
@@ -210,7 +211,7 @@ func (e *egressServer) checkEgressEntry(ctx context.Context, entry egressEntry) 
 	case result.reached:
 		return "", false, nil
 	case errors.As(err, &certErr):
-		return "入口证书无效", false, err
+		return "入口证书无效", true, err
 	case errors.As(err, &transportErr):
 		return "服务器无法连接此入口", true, err
 	}
