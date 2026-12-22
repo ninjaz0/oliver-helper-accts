@@ -1,4 +1,6 @@
-import { esc, fmtDateTime, fmtRemaining } from './format.js';
+import { describeDeviceStatus, formatDeviceLabel } from './devices.js';
+import { countdownText, windowFreshness } from './freshness.js';
+import { esc, fmtDateTime, fmtRatio } from './format.js';
 
 export function exclusivePlan(card) {
   return ({ plus: 'Plus', pro: 'Pro' })[card.planType] || '待识别';
@@ -7,11 +9,18 @@ export function exclusivePlan(card) {
 // Plus needs both windows; Pro has only the weekly window.
 const REQUIRED = { plus: [18000, 604800], pro: [604800] };
 
+// Mirrors ExclusiveSampleTTL. An older reading cannot prove eligibility.
+function staleSample(card, clock) {
+  return !!card.quotaError || (card.quotaUpdatedAt &&
+    windowFreshness(Date.parse(card.quotaUpdatedAt) + 60000, clock).stale);
+}
+
 /** A required window last read at 0% before its reset: the card cannot be used now. */
 export function exclusiveExhausted(card, now = Date.now()) {
+  if (staleSample(card, now)) return false;
   return (REQUIRED[card.planType] || []).some((seconds) => {
     const w = (card.quota || []).find((entry) => entry.seconds === seconds);
-    return w?.remaining === 0 && !(w.resetAt && Date.parse(w.resetAt) <= now);
+    return w?.remaining === 0 && !windowFreshness(w.resetAt, now).stale;
   });
 }
 
@@ -21,9 +30,11 @@ export function exclusiveQuota(card, now = Date.now()) {
   const rows = (windows.length ? required : []).map((seconds) => {
     const name = seconds === 18000 ? '5 小时' : '周额度';
     const w = windows.find((entry) => entry.seconds === seconds);
-    if (!w || (w.resetAt && Date.parse(w.resetAt) <= now)) return `<div class="cell-sub">${name} · 待更新</div>`;
+    if (!w || staleSample(card, now) || windowFreshness(w.resetAt, now).stale) {
+      return `<div class="cell-sub">${name} · 待更新（读数待核验）</div>`;
+    }
     const { remaining, resetAt } = w;
-    const label = remaining > 0 && remaining < 1 ? '不足 1%' : `${Number(remaining.toFixed(1))}%`;
+    const label = remaining > 0 && remaining < 1 ? '不足 1%' : esc(fmtRatio(remaining, 100));
     const reset = resetAt ? `${fmtDateTime(resetAt)} 重置` : '重置时间待更新';
     return `<div class="exclusive-window">
       <div class="exclusive-window__head"><span>${name}</span>
@@ -39,7 +50,7 @@ export function exclusiveQuota(card, now = Date.now()) {
 export function exclusiveForUser(snap, tenantId, now = Date.now()) {
   if (!tenantId) return [];
   return (snap.exclusiveAccounts || []).filter((a) =>
-    a.tenantId === tenantId && a.status !== 'expired' && Date.parse(a.endsAt) > now);
+    a.tenantId === tenantId && a.status !== 'expired' && windowFreshness(a.endsAt, now).state === 'current');
 }
 
 /** The snapshot with a choice that is being saved, or saved but not read back yet. */
@@ -47,7 +58,7 @@ export function exclusiveWithChange(tenant, devices, change) {
   if (!change) return { tenant, devices };
   if (!change.deviceId) return { tenant: { ...tenant, exclusiveAutoSwitch: change.enabled }, devices };
   return { tenant, devices: devices.map((d) => d.id === change.deviceId
-    ? { ...d, exclusiveCurrentId: change.cardId, exclusiveAllExhausted: false } : d) };
+    ? { ...d, exclusiveCurrentId: change.cardId, exclusiveDeliveryState: 'selected', exclusiveConfirmedAt: '', exclusiveAllExhausted: false } : d) };
 }
 
 /** The active computers that use this card. */
@@ -60,17 +71,26 @@ const byExclusiveOrder = (a, b) => (Date.parse(a.endsAt) || Infinity) - (Date.pa
   (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
 /** Chooses the card of one computer. */
-export function exclusiveSelect(device, cards, now = Date.now(), busy = false) {
+export function exclusiveSelect(device, cards, now = Date.now(), busy = false, devices = []) {
   const current = cards.find((a) => a.id === device.exclusiveCurrentId);
   const choices = cards.filter((a) => a === current || a.status === 'assigned').sort(byExclusiveOrder);
   if (!choices.length) return '<span class="muted">暂无可用账号</span>';
-  return `<select class="select select--sm" data-exclusive-device="${esc(device.id)}" aria-label="${esc(device.name)} 使用的账号" ${busy ? 'disabled' : ''}>
+  return `<select class="select select--sm" data-exclusive-device="${esc(device.id)}" aria-label="${esc(formatDeviceLabel(device, devices))} 使用的账号" ${busy ? 'disabled' : ''}>
     ${current ? '' : '<option value="" selected disabled>请选择账号</option>'}
     ${choices.map((a) => {
       const empty = exclusiveExhausted(a, now);
       const state = a.status !== 'assigned' ? ' · 不可用' : empty ? ' · 已耗尽' : '';
-      return `<option value="${esc(a.id)}" ${a === current ? 'selected' : state ? 'disabled' : ''}>${esc(a.email)} · ${esc(exclusivePlan(a))}${state}</option>`;
-    }).join('')}</select>${device.exclusiveAllExhausted ? '<div class="cell-error">额度已用完，暂无可用的替代账号</div>' : ''}`;
+      return `<option value="${esc(a.id)}" ${a === current ? 'selected' : state ? 'disabled' : ''}>${esc(exclusivePlan(a))}${state} · ${esc(a.email)}</option>`;
+    }).join('')}</select>
+    ${current ? `<div class="cell-sub">${esc(current.email)} · ${exclusivePlan(current)} · ${current.status !== 'assigned' ? '不可用' : exclusiveExhausted(current, now) ? '已耗尽' : '已选定'}</div>` : ''}
+    ${device.exclusiveAllExhausted ? '<div class="cell-error">额度已用完，暂无可用的替代账号</div>' : ''}`;
+}
+
+export function deliveryBadge(device, devices) {
+  const status = describeDeviceStatus(device);
+  const confirmed = !status.revoked && device.exclusiveDeliveryState === 'confirmed';
+  const at = confirmed && device.exclusiveConfirmedAt ? ' · ' + fmtDateTime(device.exclusiveConfirmedAt) : '';
+  return `<span class="badge badge--${confirmed && status.hosting ? 'success' : 'neutral'}">${esc(formatDeviceLabel(device, devices))} · ${esc(status.delivery || '已选定，待同步')}${esc(at)}</span>`;
 }
 
 function portalCard(a, devices, now) {
@@ -79,13 +99,13 @@ function portalCard(a, devices, now) {
   const badges = [
     a.status === 'assigned' ? '' : `<span class="badge badge--warn">${a.status === 'quota_pending' ? '正在核验授权' : '等待管理员重新授权'}</span>`,
     empty ? '<span class="badge badge--warn">已耗尽</span>' : '',
-    ...users.map((d) => `<span class="badge badge--success">${esc(d.name)}</span>`),
+    ...users.map(d => deliveryBadge(d, devices)),
   ].join('');
   return `<article class="exclusive-card${users.length ? ' is-current' : ''}">
     <div class="exclusive-window__head"><strong>${esc(a.email)}</strong><span class="badge badge--brand">${esc(exclusivePlan(a))}</span></div>
     <div class="exclusive-badges">${badges || '<span class="badge badge--neutral">没有电脑使用</span>'}</div>
     <div><div class="cell-main">剩余额度</div>${exclusiveQuota(a, now)}</div>
-    <div class="cell-sub">${esc(fmtDateTime(a.endsAt))} 到期 · <time data-exclusive-expiry datetime="${esc(a.endsAt)}">${esc(fmtRemaining(a.endsAt, Math.floor(now / 1000) * 1000))}</time></div>
+    <div class="cell-sub">${esc(fmtDateTime(a.endsAt))} 到期 · <time data-exclusive-expiry datetime="${esc(a.endsAt)}">${esc(countdownText(a.endsAt, now))}</time></div>
   </article>`;
 }
 
@@ -93,20 +113,19 @@ export function exclusivePortal(cards, now = Date.now(), tenant = {}, busy = fal
   const ordered = cards.slice().sort(byExclusiveOrder);
   const plans = new Set(cards.filter((a) => a.status === 'assigned').map((a) => a.planType));
   const limit = plans.size === 1 && plans.has('pro') ? '周额度' : plans.size === 1 && plans.has('plus') ? '5 小时或周额度' : '额度';
-  // Without a usable card there is nothing to switch between.
-  const preferences = cards.some((a) => a.status === 'assigned') ? `<div class="exclusive-preferences field">
+  const preferences = tenant.exclusiveAutoSwitch || cards.some((a) => a.status === 'assigned') ? `<div class="exclusive-preferences field">
       <label class="checkbox-row">
         <input type="checkbox" role="switch" data-exclusive-auto-switch aria-describedby="exclusive-auto-help"
           ${tenant.exclusiveAutoSwitch ? 'checked' : ''} ${busy ? 'disabled' : ''}>
         <span>额度用完自动切换下一个账号</span>
       </label>
-      <p class="field__hint" id="exclusive-auto-help">每台电脑使用的账号${limit}用完时，各自切到下一个仍有额度的账号；额度未知的账号不会被选中；恢复后不会自动切回。</p>
+      <p class="field__hint" id="exclusive-auto-help">开启后，每台电脑使用的账号${limit}用完时，各自切到下一个仍有额度的账号。按到期时间从早到晚循环，额度未知的账号不会被选中，恢复后不自动切回。到期时优先选有可信余额的账号，否则可能回退到余量未知或耗尽的有效账号。关闭后不自动换号，到期需手动选择。刷新仅同步已有读数。</p>
     </div>` : '';
   return `<section class="panel"><div class="panel__head">
     <h2 class="panel__title">我的独享账号</h2><span class="field__hint">${cards.length} 个账号 · 本地时间</span></div>
     ${preferences}
     ${cards.length
       ? `<div class="exclusive-cards">${ordered.map((a) => portalCard(a, devices, now)).join('')}</div>`
-      : '<div class="empty"><h3 class="empty__title">暂无可用的独享账号</h3><div class="empty__desc">请联系管理员开通账号。</div></div>'}
+      : `<div class="empty"><h3 class="empty__title">暂无可用的独享账号</h3><div class="empty__desc">${tenant.hasExclusiveHistory ? '请联系管理员核对有效期或续期。' : '请联系管理员开通账号。'}</div></div>`}
   </section>`;
 }

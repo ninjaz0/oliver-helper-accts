@@ -1,6 +1,7 @@
 // Personal caps span multiple devices and upstream accounts. The server
 // supplies the balance and validity, including any current-period adjustment.
-import { esc, fmtExactInt, toEpochMs, USAGE_TZ } from './format.js';
+import { windowFreshness } from './freshness.js';
+import { esc, fmtMicroUSD, fmtRatio, fmtExactInt, toEpochMs, USAGE_TZ } from './format.js';
 
 export const plans = {
   plus:   { label: 'Plus', multiple: 1 },
@@ -20,10 +21,32 @@ export function budgetTime(value) {
   return ms === null ? '—' : date.format(ms);
 }
 
-export function apiEquivalent(micro) {
-  const usd = Number(micro) / 1e6;
-  if (!Number.isFinite(usd)) return '—';
-  return 'US$' + usd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: usd > 0 && usd < 0.01 ? 6 : 2 });
+export const apiEquivalent = fmtMicroUSD;
+
+const precise = new Intl.DateTimeFormat('zh-CN', { ...date.resolvedOptions(), second: '2-digit' });
+function checkTime(value) {
+  const ms = toEpochMs(value);
+  return ms === null ? '—' : precise.format(ms);
+}
+
+const reasons = {
+  ledger_mismatch: '账本不一致，请联系管理员复核',
+  missing_baseline: '缺少套餐基准，请联系管理员核准',
+  incomplete_usage: '用量记录不完整，请稍后重试',
+  period_ended: '已过重置时间，等待新周期核对',
+  not_checked: '尚未完成首次核对',
+  stale_usage: '核对结果已过期，请稍后刷新',
+};
+
+// Once-only packages have no reset. Only the ledger can establish a new balance.
+export function currentBudget(b, clock) {
+  if (!clock || b.state === 'off') return b;
+  const ended = windowFreshness(b.resetAt, clock).stale;
+  const stale = ['ok', 'waiting'].includes(b.status) && b.checkedAt &&
+    windowFreshness(b.checkedAt + 60, clock).stale;
+  if (!ended && !stale) return b;
+  return { ...b, status: b.status === 'frozen' ? b.status : 'stale', warning: 0,
+    unknownReason: b.unknownReason || (ended ? 'period_ended' : 'stale_usage') };
 }
 
 export function ruleLabel(rule, upcoming = false) {
@@ -72,7 +95,7 @@ function remaining(b) {
   const over = b.used > b.limit ? ` · 超出 ${count(b.used - b.limit)}` : '';
   return `<div class="budget-line">
       <span class="budget-balance">剩余 ${count(b.remaining)} ${unit}</span>
-      ${b.limit > 0 ? `<span class="field__hint">已用 ${pct}%</span>` : ''}
+      ${b.limit > 0 ? `<span class="field__hint">已用 ${esc(fmtRatio(b.used, b.limit))}</span>` : ''}
     </div>
     ${b.limit > 0 ? `<progress class="meter meter--${tone}" max="100" value="${pct}" aria-label="个人已用比例"></progress>` : ''}
     <div class="field__hint">已用 ${count(b.used)} / ${count(b.limit)}${over}${b.extra ? ` · 含补额 ${count(b.extra)}` : ''}</div>`;
@@ -87,7 +110,7 @@ function deviceNotes(b) {
   return notes.length ? `<p class="budget-issues">${notes.join(' · ')}</p>` : '';
 }
 
-export function renderBudget(b, { name, tenant, edit = false, preview = false } = {}) {
+export function renderBudget(b, { name, tenant, edit = false, preview = false, clock } = {}) {
   const label = b.scope === 'pool' ? '号池' : '单号';
   const reset = b.resetAt ? `${budgetTime(b.resetAt)} 重置` : b.period === 'once' ? '不自动重置' : '重置时间待核对';
   const info = b.state !== 'enforce' ? '' :
@@ -95,6 +118,11 @@ export function renderBudget(b, { name, tenant, edit = false, preview = false } 
     b.status === 'exhausted' && b.scope === 'pool' ? '该池已停止发放。额度恢复后，请在客户端重新启用托管。' :
     b.status === 'exhausted' ? '仅暂停你对该账号的使用。' :
     b.status === 'frozen' ? '请联系管理员复核额度。' : '';
+  const start = b.startMs || b.periodStartMs;
+  const unit = b.source === 'codexradar' ? 'API 等值估算（美元）' : b.mode === 'plan' ? '加权单位' : 'Token';
+  const reason = b.unknownReason || b.reviewReason;
+  const next = b.nextCheckAt && clock && windowFreshness(b.nextCheckAt, clock).stale
+    ? '等待更新，请刷新' : checkTime(b.nextCheckAt);
   return `<article class="budget-row num">
     <div>
       <h3 class="budget-name">${tenant ? `${esc(tenant)} · ` : ''}${label} · ${esc(name || b.name || label)}</h3>
@@ -105,13 +133,17 @@ export function renderBudget(b, { name, tenant, edit = false, preview = false } 
     </div>
     <div class="budget-amount">${remaining(b)}</div>
     <div class="budget-times">
-      <div>${reset}</div>
-      <div class="cell-sub">${b.checkedAt ? `${budgetTime(b.checkedAt)} 核对` : '尚未核对'}</div>
+      <div>核算单位 · ${unit}</div>
+      <div>${start ? budgetTime(start) + ' 起算 · ' : ''}${reset}</div>
+      ${b.extra > 0 ? `<div>本期补额${b.period === 'once' ? '不自动到期' : '截止 ' + budgetTime(b.extraExpiresAt || b.resetAt)}</div>` : ''}
+      <div class="cell-sub">${b.checkedAt ? `${checkTime(b.checkedAt)} 核对` : '尚未核对'}</div>
       ${b.sourceAt ? `<div class="cell-sub">周估算采于 ${budgetTime(b.sourceAt)}</div>` : ''}
       ${edit && b.calibrationVersion ? `<div class="cell-sub">基准 ${esc(b.calibrationVersion)}</div>` : ''}
     </div>
     ${edit ? `<button type="button" class="btn btn--sm" data-budget-edit="${esc(b.id)}">调整</button>` : ''}
-    ${b.status === 'waiting' && (b.waitMessage || b.nextCheckAt) ? `<p class="budget-help">${esc(b.waitMessage)}${b.nextCheckAt ? ` · 下次复核 ${budgetTime(b.nextCheckAt)}` : ''}</p>` : ''}
+    ${b.status === 'waiting' && (b.waitMessage || b.nextCheckAt) ? `<p class="budget-help">${esc(b.waitMessage)}${b.nextCheckAt ? ` · 下次复核（换号） ${next}` : ''}</p>` : ''}
+    ${reason ? `<p class="budget-help">${esc(reasons[reason] || '核算状态待确认，请联系管理员')}</p>` : ''}
+    ${b.nextCheckAt && b.status !== 'waiting' ? `<p class="budget-help">预计复核（用量） ${next}</p>` : ''}
     ${info && !edit && !preview ? `<p class="budget-help">${info}</p>` : ''}
     ${edit || preview ? deviceNotes(b) : ''}
   </article>`;
@@ -120,13 +152,13 @@ export function renderBudget(b, { name, tenant, edit = false, preview = false } 
 // Tenant responses remove target IDs. An admin preview retains those IDs,
 // so only look up accounts and pools already visible to the selected tenant.
 function personalBudgets(res, context) {
-  return (res.budgets || []).filter(b => b.tenantId === context.tenant.id && b.state !== 'off');
+  return (res.budgets || []).filter(b => b.tenantId === context.tenant.id && b.state !== 'off').map(b => currentBudget(b, context.clock));
 }
 
 export function managedStopReason(res, context) {
   const rule = personalBudgets(res, context).find(b => b.managed && b.state === 'enforce');
   switch (rule?.status) {
-    case 'exhausted': return '个人额度已用尽';
+    case 'exhausted': return rule.limit === 0 ? '个人额度已暂停' : '个人额度已用尽';
     case 'waiting': return '等待可用账号';
     case 'frozen': return '等待复核';
     case 'pending':
@@ -140,7 +172,7 @@ function portalLabel(b, context) {
     const visible = context.pools.find(p => b.targetId ? p.poolId === b.targetId : p.poolName === b.name);
     return visible?.poolName || '个人号池';
   }
-  return context.accounts.find(a => a.id === b.targetId)?.email || '共享账号';
+  return context.accounts.find(a => a.id === (b.visibleAccountId || b.targetId))?.email || `个人账号额度（当前不可见 · ${b.id.slice(-6)}）`;
 }
 
 // Deduplicate threshold banners for the lifetime of the current portal
@@ -149,10 +181,12 @@ export function budgetWarnings(res, context, seen) {
   const notices = [];
   for (const b of personalBudgets(res, context)) {
     if (b.state !== 'enforce' || ![80, 95, 100].includes(b.warning)) continue;
-    const key = `${b.id}/${b.resetAt}`;
+    const period = JSON.stringify([b.tenantId, b.id, b.resetAt || 0]);
+    const key = b.warning === 100 ? `${period}/${b.exhaustionSeq || 0}` : period;
     if (seen.get(key) >= b.warning) continue;
     seen.set(key, b.warning);
-    const status = b.warning === 100 ? '已用尽' : `已使用 ${b.warning}% 以上`;
+    seen.set(period, b.warning);
+    const status = b.warning === 100 ? (b.limit === 0 ? '已暂停' : '已用尽') : `已使用 ${b.warning}% 以上`;
     notices.push(`${portalLabel(b, context)}的个人额度${status}`);
   }
   return notices;
@@ -161,10 +195,10 @@ export function budgetWarnings(res, context, seen) {
 export function renderPortalBudgets(res, context) {
   const own = personalBudgets(res, context);
   if (!own.length) return '';
-  const rows = own.map(b => renderBudget(b, { name: portalLabel(b, context) }));
+  const rows = own.map(b => renderBudget(b, { name: portalLabel(b, context), clock: context.clock }));
   return `<div class="panel__head">
     <div><h2 class="panel__title">我的 A 模式额度</h2>
-    <div class="panel__sub">所有设备合计，池内换号保留余额。时间均为北京时间。</div></div>
+    <div class="panel__sub">所有设备合计。池额度与单号额度同时适用时，须分别满足各项执行规则。池内换号保留池余额。时间均为北京时间。</div></div>
   </div>
   ${res.enabled === false ? '<p class="budget-notice">用量采集已暂停，下方为最近一次核对结果。</p>' : ''}
   ${rows.join('')}`;

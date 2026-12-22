@@ -234,3 +234,34 @@ test('current card and auto-switch requests omit tenantId for ordinary users and
     ['PUT', '/api/exclusive/auto-switch', { enabled: true, tenantId: 'u' }],
   ]);
 });
+
+test('exclusive selection, dispatch, acknowledgment and revocation are separate evidence', () => {
+  const assigned = { ...card, status: 'assigned' };
+  const d = { id: 'd', status: 'active', name: 'Mac', hosting: true, exclusiveCurrentId: card.id };
+  for (const [exclusiveDeliveryState, label] of [
+    ['selected', '已选定，待同步'], ['pending_sync', '已下发，待客户端确认'],
+    ['confirmed', '托管已确认'], ['revoked', '已吊销'],
+  ]) {
+    const html = exclusivePortal([assigned], now, user, false, [{ ...d, exclusiveDeliveryState, exclusiveConfirmedAt: earlier }]);
+    assert.ok(html.includes(label));
+    assert.equal(html.includes('badge--success'), exclusiveDeliveryState === 'confirmed');
+  }
+  const change = exclusiveWithChange(user, [{ ...d, exclusiveDeliveryState: 'confirmed', exclusiveConfirmedAt: earlier }],
+    { deviceId: d.id, cardId: 'new' }).devices[0];
+  assert.equal(change.exclusiveDeliveryState, 'selected');
+  assert.equal(change.exclusiveConfirmedAt, '');
+});
+
+test('enabled switch can be disabled without usable cards and uncertain readings never round to full', () => {
+  const html = exclusivePortal([], now, { ...user, exclusiveAutoSwitch: true, hasExclusiveHistory: true });
+  assert.match(html, /data-exclusive-auto-switch[^>]*checked/);
+  assert.match(html, /续期/);
+  assert.match(html, /到期时.*回退/);
+  const sample = { ...card, quota: [{ seconds: 604800, remaining: 99.999, resetAt: later }] };
+  assert.match(exclusiveQuota(sample, now), /&gt;99.99%/);
+  for (const q of [exclusiveQuota(sample, { now: () => now, inBand: () => true }),
+    exclusiveQuota({ ...sample, quotaUpdatedAt: earlier }, now)]) {
+    assert.match(q, /待核验/);
+    assert.doesNotMatch(q, /99.99%|100%/);
+  }
+});

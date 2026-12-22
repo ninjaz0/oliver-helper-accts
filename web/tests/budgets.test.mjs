@@ -212,3 +212,40 @@ test('temporary review of a pending weekly plan is an explicit admin operation',
   }
   assert.doesNotMatch(renderBudget({ ...b, state: 'observe' }, { edit: true }), /data-review-remaining/);
 });
+
+test('visible account IDs resolve only inside the current customer projection', () => {
+  const b = { ...row, scope: 'account', visibleAccountId: 'a1', targetId: '', name: 'private' };
+  const ctx = { ...context, accounts: [...context.accounts, { id: 'a2', email: 'second@example.test' }] };
+  const html = renderPortalBudgets({ budgets: [b, { ...b, id: 'r2', visibleAccountId: 'a2' }] }, ctx);
+  assert.match(html, /current@example.test[^]*second@example.test/);
+  const hidden = renderPortalBudgets({ budgets: [{ ...b, visibleAccountId: 'unknown', targetId: 'a1' }] }, ctx);
+  assert.doesNotMatch(hidden, /@example|private|unknown/);
+});
+
+test('exhaustion events repeat after replenishment but lower thresholds stay deduplicated', () => {
+  const seen = new Map();
+  const b = { ...row, resetAt: 0, period: 'once', warning: 95, exhaustionSeq: 1 };
+  const messages = () => budgetWarnings({ budgets: [b] }, context, seen);
+  assert.match(messages()[0], /95%/);
+  Object.assign(b, { status: 'exhausted', warning: 100, limit: 0 });
+  assert.match(messages()[0], /已暂停/);
+  assert.deepEqual(messages(), []);
+  Object.assign(b, { status: 'ok', warning: 80, limit: 1000 });
+  assert.deepEqual(messages(), []);
+  Object.assign(b, { status: 'exhausted', warning: 100, exhaustionSeq: 2 });
+  assert.match(messages()[0], /已用尽/);
+  assert.deepEqual(messages(), []);
+});
+
+test('budget reset uncertainty hides previous balances and next checks show seconds', () => {
+  const b = { ...row, startMs: (row.resetAt - 86400) * 1000, extra: 1, extraExpiresAt: row.resetAt };
+  const clock = { now: () => row.resetAt * 1000 - 5, inBand: () => true };
+  const html = renderPortalBudgets({ budgets: [b] }, { ...context, clock });
+  assert.match(html, /起算/);
+  assert.match(html, /补额截止/);
+  assert.match(html, /待.*核对/);
+  assert.doesNotMatch(html, /400,000/);
+  const pending = renderBudget({ ...row, status: 'pending', unknownReason: 'incomplete_usage', nextCheckAt: row.resetAt + 15 });
+  assert.match(pending, /记录不完整/);
+  assert.match(pending, /预计复核.*:15/);
+});
