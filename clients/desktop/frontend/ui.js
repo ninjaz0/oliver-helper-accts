@@ -1094,14 +1094,18 @@ export function installGuards({ onEscape, onCloseShortcut } = {}) {
  */
 export function createSession(render) {
   let desktopRead = 0;
+  let checkingNotice = false;
+  let noticeAck;
 
   // The login window explains observation before sign-in. A window that
   // was already open may learn about the change by push or by refresh.
   function takeSnapshot(snap) {
-    const signedIn = s.snap && !s.snap.enrolled && snap?.enrolled;
+    const signedIn = !s.snap?.enrolled && snap?.enrolled;
     s.snap = stampSnapshot(snap);
-    if (signedIn) {
-      s.desktop = { ...s.desktop, egressNotice: false };
+    if (signedIn && (!s.desktop || s.desktop.egressNotice)) {
+      // Even the first snapshot can arrive after the login window marked
+      // an earlier desktop response as out of date.
+      checkingNotice = true;
       s.refreshDesktop();
     }
   }
@@ -1113,14 +1117,17 @@ export function createSession(render) {
     coreError: '',
     get view() { return s.snap ? s.snap.view : null; },
     /** Whether a signed-in user still has to be told about exit address observation. */
-    get egressNotice() { return !!(s.desktop?.egressNotice && s.snap?.enrolled); },
+    get egressNotice() { return !!(!checkingNotice && s.desktop?.egressNotice && s.snap?.enrolled); },
     /** Hides that notice for good, after showing the details if wanted. */
     async egressRead(details) {
       if (details) call('open_window', { window: 'settings', tab: 'general', section: 'privacy' }).catch(() => {});
       desktopRead++;
+      checkingNotice = false;
       s.desktop = { ...s.desktop, egressNotice: false };
+      const ack = noticeAck = call('ack_egress_notice').catch(() => {});
       render();
-      call('ack_egress_notice').catch(() => {});
+      await ack;
+      if (noticeAck === ack) noticeAck = undefined;
     },
     async refresh() {
       try {
@@ -1132,14 +1139,22 @@ export function createSession(render) {
     async refreshDesktop() {
       const read = ++desktopRead;
       try {
+        if (noticeAck) {
+          await noticeAck;
+          if (read !== desktopRead) return;
+        }
         const desktop = await call('get_desktop_state');
         if (read !== desktopRead) return;
         s.desktop = desktop;
         applyEnv(s.desktop);
         if (s.desktop.update) s.update = s.desktop.update;
         s.coreError = s.desktop.coreError || '';
-        render();
-      } catch { /* keep the previous state */ }
+      } catch {
+        if (read !== desktopRead || !checkingNotice) return;
+        // If the shell cannot confirm, keep the earlier disclosure.
+      }
+      checkingNotice = false;
+      render();
     },
     /** quit_requested handler, set by the page (popover: drawer, settings: modal). */
     onQuitRequested: null,
