@@ -259,7 +259,19 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+// check_update answers without a request on hosts that have no desktop build.
+func useUpdatePlatform(t *testing.T) {
+	t.Helper()
+	goos, goarch := updateGOOS, updateGOARCH
+	updateGOOS, updateGOARCH = "darwin", "arm64"
+	t.Cleanup(func() { updateGOOS, updateGOARCH = goos, goarch })
+}
+
+// UseUpdatePlatform serves the external test package.
+var UseUpdatePlatform = useUpdatePlatform
+
 func TestCoreCallRejectsUnknownAndSanitizesErrors(t *testing.T) {
+	useUpdatePlatform(t)
 	c, _ := newTestCore(t)
 	jwt := fakeJWT(`{"sub":"leak"}`)
 
@@ -328,6 +340,7 @@ func TestCoreMethodsMatchDispatch(t *testing.T) {
 // and a Call is in flight: Run must drain the call, stop the daemon, release the lock,
 // and allow an immediate re-run.
 func TestCoreRunCancelledMidFlight(t *testing.T) {
+	useUpdatePlatform(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

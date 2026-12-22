@@ -115,13 +115,17 @@ func loadRelease(root *os.Root) (update.ReleaseManifest, error) {
 
 // Check the open descriptor, not a second lookup by pathname. Polls may
 // reuse a recent digest while the inode, size and modification time match.
+// Timestamps are coarse on Linux, so a file changed just before it was hashed
+// could change again without a visible difference. Hash it again instead.
 func (s *releaseHost) digest(f *os.File, fi os.FileInfo) (string, error) {
 	s.mu.Lock()
 	old, ok := s.verified[f.Name()]
 	s.mu.Unlock()
-	if ok && os.SameFile(fi, old.info) && fi.Size() == old.info.Size() && fi.ModTime() == old.info.ModTime() && time.Since(old.checked) < time.Minute {
+	if ok && os.SameFile(fi, old.info) && fi.Size() == old.info.Size() && fi.ModTime() == old.info.ModTime() &&
+		old.checked.Sub(fi.ModTime()) > time.Second && time.Since(old.checked) < time.Minute {
 		return old.sum, nil
 	}
+	started := time.Now()
 	h := sha256.New()
 	n, err := io.Copy(h, f)
 	if err != nil {
@@ -138,7 +142,7 @@ func (s *releaseHost) digest(f *os.File, fi os.FileInfo) (string, error) {
 	if len(s.verified) >= 16384 {
 		clear(s.verified)
 	}
-	s.verified[f.Name()] = verifiedObject{fi, sum, time.Now()}
+	s.verified[f.Name()] = verifiedObject{fi, sum, started}
 	s.mu.Unlock()
 	return sum, nil
 }

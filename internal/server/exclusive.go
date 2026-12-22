@@ -188,7 +188,12 @@ func (s *Server) handleExclusiveAuthorize(w http.ResponseWriter, r *http.Request
 			writeStoreErr(w, err)
 			return
 		}
-		writeErr(w, http.StatusBadGateway, "暂时无法获取设备码，请确认已启用设备码登录后重试")
+		msg := "上游未返回设备码，请确认该账号已启用设备码登录后重试"
+		var network *oauth.RequestError
+		if errors.As(err, &network) {
+			msg = "服务器无法连接授权服务，请检查服务器网络后重试。资料已保存，无需重新录入"
+		}
+		writeErr(w, http.StatusBadGateway, msg)
 		return
 	}
 	writeDeviceChallenge(w, f)

@@ -14,22 +14,22 @@ import (
 // RemoteBudget deliberately omits account, pool, tenant and calibration
 // metadata. Only the device holder's allowances travel over desktop IPC.
 type RemoteBudget struct {
-	ID          string `json:"id"`
-	Scope       string `json:"scope"`
-	Name        string `json:"name"`
-	Managed     bool   `json:"managed"`
-	Mode        string `json:"mode"`
-	Plan        string `json:"plan"`
-	Source      string `json:"source,omitempty"`
-	BasisPoints int64  `json:"basisPoints"`
-	Period      string `json:"period"`
-	State       string `json:"state"`
-	Limit       int64  `json:"limit"`
-	Used        int64  `json:"used"`
-	Remaining   int64  `json:"remaining"`
-	ResetAt     int64  `json:"resetAt"`
-	CheckedAt   int64  `json:"checkedAt"`
-	Status      string `json:"status"`
+	ID            string `json:"id"`
+	Scope         string `json:"scope"`
+	Name          string `json:"name"`
+	Managed       bool   `json:"managed"`
+	Mode          string `json:"mode"`
+	Plan          string `json:"plan"`
+	Source        string `json:"source,omitempty"`
+	BasisPoints   int64  `json:"basisPoints"`
+	Period        string `json:"period"`
+	State         string `json:"state"`
+	Limit         int64  `json:"limit"`
+	Used          int64  `json:"used"`
+	Remaining     int64  `json:"remaining"`
+	ResetAt       int64  `json:"resetAt"`
+	CheckedAt     int64  `json:"checkedAt"`
+	Status        string `json:"status"`
 	WaitMessage   string `json:"waitMessage,omitempty"`
 	NextCheckAt   int64  `json:"nextCheckAt,omitempty"`
 	Warning       int    `json:"warning"`

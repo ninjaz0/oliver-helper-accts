@@ -110,26 +110,26 @@ func exclusiveWriteErr(err error) error {
 // ExclusiveCard contains display-only metadata. No login material or provider
 // identity claims are serialized into the shared dashboard snapshot.
 type ExclusiveCard struct {
-	ID             string            `json:"id"`
-	Email          string            `json:"email"`
-	PlanType       string            `json:"planType"`
-	TenantID       string            `json:"tenantId,omitempty"`
-	CreatedAt      string            `json:"createdAt,omitempty"`
-	EndsAt         string            `json:"endsAt"`
-	Status         string            `json:"status"`
-	Quota          []ExclusiveWindow `json:"quota,omitempty"`
-	QuotaUpdatedAt string            `json:"quotaUpdatedAt,omitempty"`
+	ID               string            `json:"id"`
+	Email            string            `json:"email"`
+	PlanType         string            `json:"planType"`
+	TenantID         string            `json:"tenantId,omitempty"`
+	CreatedAt        string            `json:"createdAt,omitempty"`
+	EndsAt           string            `json:"endsAt"`
+	Status           string            `json:"status"`
+	Quota            []ExclusiveWindow `json:"quota,omitempty"`
+	QuotaUpdatedAt   string            `json:"quotaUpdatedAt,omitempty"`
 	QuotaError       string            `json:"quotaError,omitempty"`
 	SampleID         string            `json:"sampleId,omitempty"`
 	ConfirmExpiresAt string            `json:"confirmExpiresAt,omitempty"`
 	CanAssign        bool              `json:"canAssign,omitempty"`
-	CanDiscard     bool              `json:"canDiscard,omitempty"`
-	IsCurrent      bool              `json:"isCurrent,omitempty"`
-	Generation     int64             `json:"-"`
-	AccountID      string            `json:"-"`
-	UserID         string            `json:"-"`
-	ATExpiresAt    int64             `json:"-"`
-	AuthorizedAt   int64             `json:"-"`
+	CanDiscard       bool              `json:"canDiscard,omitempty"`
+	IsCurrent        bool              `json:"isCurrent,omitempty"`
+	Generation       int64             `json:"-"`
+	AccountID        string            `json:"-"`
+	UserID           string            `json:"-"`
+	ATExpiresAt      int64             `json:"-"`
+	AuthorizedAt     int64             `json:"-"`
 
 	sampledAt int64
 	endsUnix  int64

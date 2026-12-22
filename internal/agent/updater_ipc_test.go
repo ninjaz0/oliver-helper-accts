@@ -126,6 +126,7 @@ func installApp(t *testing.T, app string, files map[string][]byte) {
 }
 
 func TestSelfUpdateCheckApplyAndModeBPreservation(t *testing.T) {
+	agent.UseUpdatePlatform(t)
 	now := time.Now().UTC()
 	var seq atomic.Int32
 	fakeOAuth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

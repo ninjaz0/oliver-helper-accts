@@ -166,6 +166,9 @@ func (c *Core) fetchManifest(ctx context.Context, hc *http.Client, base *url.URL
 	return m, nil
 }
 
+// Tests select a platform that publishes updates, on whichever host they run.
+var updateGOOS, updateGOARCH = runtime.GOOS, runtime.GOARCH
+
 func (c *Core) checkUpdate(ctx context.Context, raw json.RawMessage) (UpdateCheckResult, error) {
 	var p updateParams
 	if len(raw) > 0 {
@@ -173,7 +176,7 @@ func (c *Core) checkUpdate(ctx context.Context, raw json.RawMessage) (UpdateChec
 			return UpdateCheckResult{}, errors.New("参数格式无效")
 		}
 	}
-	return c.checkUpdateForPlatform(ctx, p, runtime.GOOS, runtime.GOARCH)
+	return c.checkUpdateForPlatform(ctx, p, updateGOOS, updateGOARCH)
 }
 
 func (c *Core) checkUpdateForPlatform(ctx context.Context, p updateParams, goos, goarch string) (res UpdateCheckResult, checkErr error) {

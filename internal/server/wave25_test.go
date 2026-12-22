@@ -1,7 +1,9 @@
 package server
 
 import (
+	"io"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
@@ -81,5 +83,66 @@ func TestImportReceiptsHTTPEndpointAndIdempotency(t *testing.T) {
 	item0, _ := items[0].(map[string]any)
 	if item0["status"] != store.ImportReceiptCommitted || item0["accountId"] == "" {
 		t.Fatalf("unexpected receipt item: %+v", item0)
+	}
+}
+
+// Only a malformed callback leaves the link usable. The console relies on the
+// code to decide whether the same form may be submitted again.
+func TestPKCECompleteReportsWhetherTheLinkSurvives(t *testing.T) {
+	e := newUsageEnv(t, usageEnvOpts{})
+	call := func(path string, body any, want int) map[string]any {
+		return controlRequest(t, e.gatewayFixture, "admin-session", http.MethodPost, "/api/accounts/login/pkce/"+path, body, want)
+	}
+	start := call("start", map[string]any{"dispatchMode": "share"}, http.StatusOK)
+	complete := func(callback, code string) {
+		t.Helper()
+		got := call("complete", map[string]any{"flowId": start["flowId"], "callbackUrl": callback}, http.StatusBadRequest)
+		if got["code"] != code || got["error"] == "" {
+			t.Fatalf("%s: got %v, want %s", callback, got, code)
+		}
+	}
+	complete("https://example.test/", "pkce_callback_invalid")
+	complete("http://localhost:1455/auth/callback?code=a&state=other", "pkce_state_mismatch")
+	complete("http://localhost:1455/auth/callback?code=a&state=other", "pkce_flow_ended")
+}
+
+func TestAccountLabelLimitKeepsExistingLabelsEditable(t *testing.T) {
+	e := newUsageEnv(t, usageEnvOpts{})
+	long := strings.Repeat("长", 65)
+	call := func(method, path string, body map[string]any, want int) map[string]any {
+		return controlRequest(t, e.gatewayFixture, "admin-session", method, path, body, want)
+	}
+	payload := `{"access_token":"at-label","refresh_token":"rt-label","label":"` + long + `"}`
+	call(http.MethodPost, "/api/accounts/import", map[string]any{"label": long, "payload": payload}, http.StatusBadRequest)
+	call(http.MethodPost, "/api/accounts/login/pkce/start", map[string]any{"label": long}, http.StatusBadRequest)
+
+	// Accounts saved before the limit keep their label until it is edited.
+	id := addShareAccount(t, e.store, long)
+	edit := map[string]any{"label": long, "dispatchMode": "lease"}
+	call(http.MethodPatch, "/api/accounts/"+id, edit, http.StatusOK)
+	edit["label"] = long + "x"
+	call(http.MethodPatch, "/api/accounts/"+id, edit, http.StatusBadRequest)
+}
+
+func TestExclusiveChallengeSeparatesNetworkFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		drop       bool
+	}{{"refused by upstream", "设备码登录", false}, {"connection dropped", "检查服务器网络", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGatewayFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+				if tc.drop {
+					panic(http.ErrAbortHandler)
+				}
+				w.WriteHeader(http.StatusForbidden)
+				io.WriteString(w, "{}")
+			})
+			const root = "/api/admin/exclusive"
+			id := exclusiveRequest(t, f, "POST", root, "admin-session", map[string]any{"line": fakeProfile, "validDays": 3}, 201)["id"].(string)
+			got := exclusiveRequest(t, f, "POST", root+"/"+id+"/authorize", "admin-session", nil, 502)
+			if msg, _ := got["error"].(string); !strings.Contains(msg, tc.want) {
+				t.Fatalf("got %v, want %q", got, tc.want)
+			}
+		})
 	}
 }

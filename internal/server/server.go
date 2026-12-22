@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
@@ -512,12 +513,22 @@ func (s *Server) handleDeviceLoginStart(w http.ResponseWriter, r *http.Request, 
 		writeErr(w, http.StatusBadRequest, oauth.SanitizeError(err))
 		return
 	}
+	if !validNewLabel(body.Label, body.ReauthAccountID) {
+		writeErr(w, http.StatusBadRequest, "账号备注最多 64 个字符")
+		return
+	}
 	f, err := s.startDeviceFlow(r.Context(), body.Label, body.ProxyURL, dm, body.MaxShared, body.ReauthAccountID, nil, a.actor())
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, oauth.SanitizeError(err))
 		return
 	}
 	writeDeviceChallenge(w, f)
+}
+
+// Match the limit that editing applies. A re-login may resubmit the label the
+// account already has, which can predate that limit.
+func validNewLabel(label, reauthAccountID string) bool {
+	return reauthAccountID != "" || utf8.RuneCountInString(strings.TrimSpace(label)) <= 64
 }
 
 func writeDeviceChallenge(w http.ResponseWriter, f *deviceFlow) {
@@ -601,6 +612,10 @@ func (s *Server) handlePKCEStart(w http.ResponseWriter, r *http.Request, _ authC
 		writeErr(w, http.StatusBadRequest, oauth.SanitizeError(err))
 		return
 	}
+	if !validNewLabel(body.Label, body.ReauthAccountID) {
+		writeErr(w, http.StatusBadRequest, "账号备注最多 64 个字符")
+		return
+	}
 	pf, ch, err := s.startPKCEFlow(body.Label, body.ProxyURL, dm, body.MaxShared, body.ReauthAccountID)
 	if err != nil {
 		writeStoreErr(w, err)
@@ -624,16 +639,16 @@ func (s *Server) handlePKCEComplete(w http.ResponseWriter, r *http.Request, a au
 	}
 	code, state, err := oauth.ParseCallbackInput(body.CallbackURL)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeCodedErr(w, http.StatusBadRequest, "pkce_callback_invalid", err.Error(), nil)
 		return
 	}
 	pf, ok := s.flows.claimPKCEFlow(body.FlowID, s.store.Now())
 	if !ok {
-		writeErr(w, http.StatusBadRequest, "PKCE 登录会话不存在、已被使用或已过期，请重新生成授权链接")
+		writeCodedErr(w, http.StatusBadRequest, "pkce_flow_ended", "PKCE 登录会话不存在、已被使用或已过期，请重新生成授权链接", nil)
 		return
 	}
 	if state == "" || subtle.ConstantTimeCompare([]byte(state), []byte(pf.State)) != 1 {
-		writeErr(w, http.StatusBadRequest, "回调 URL 中的 state 缺失或不匹配")
+		writeCodedErr(w, http.StatusBadRequest, "pkce_state_mismatch", "回调 URL 中的 state 缺失或不匹配", nil)
 		return
 	}
 
@@ -641,7 +656,7 @@ func (s *Server) handlePKCEComplete(w http.ResponseWriter, r *http.Request, a au
 	authRes, err := s.oauth.ExchangeAuthCode(exCtx, code, pf.CodeVerifier, pf.RedirectURI, pf.ProxyURL)
 	cancel()
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, oauth.SanitizeError(err))
+		writeCodedErr(w, http.StatusBadGateway, "pkce_exchange_failed", oauth.SanitizeError(err), nil)
 		return
 	}
 
@@ -709,6 +724,10 @@ func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request, a a
 	}
 	if err := oauth.ValidateProxyURL(body.ProxyURL); err != nil {
 		writeErr(w, http.StatusBadRequest, oauth.SanitizeError(err))
+		return
+	}
+	if !validNewLabel(body.Label, body.ReauthAccountID) {
+		writeErr(w, http.StatusBadRequest, "账号备注最多 64 个字符")
 		return
 	}
 	entries, err := importEntries(body.Payload)
