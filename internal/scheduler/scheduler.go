@@ -497,16 +497,26 @@ func (c *Coordinator) CheckAccountUsage(ctx context.Context, accountID string) (
 	return c.checkUsageHealth(ctx, accountID)
 }
 
-// RefreshUsageBatch probes /wham/usage concurrently (bounded to 4 workers) for accounts whose
-// quota snapshot is missing or older than minAge. If accountIDs is non-empty, restricts to those IDs.
-func (c *Coordinator) RefreshUsageBatch(ctx context.Context, accountIDs []string, minAge time.Duration) (checked, failed int) {
+// RefreshUsageBatch preserves the original counters for existing callers.
+func (c *Coordinator) RefreshUsageBatch(ctx context.Context, accountIDs []string, minAge time.Duration) (int, int) {
+	checked, failed, _, _ := c.RefreshUsageBatchResult(ctx, accountIDs, minAge)
+	return checked, failed
+}
+
+// RefreshUsageBatchResult treats only a nil scope as platform-wide. Skipped
+// includes ineligible, fresh or busy IDs within an explicit tenant scope.
+func (c *Coordinator) RefreshUsageBatchResult(ctx context.Context, accountIDs []string, minAge time.Duration) (checked, failed, skipped int, err error) {
+	if accountIDs != nil && len(accountIDs) == 0 {
+		return 0, 0, 0, nil
+	}
 	staleSec := int64(minAge.Seconds())
 	if staleSec < 0 {
 		staleSec = 0
 	}
 	candidates, err := c.store.ListQuotaCandidates(staleSec)
 	if err != nil {
-		return 0, 0
+		c.reportError("", "查额候选列表读取失败")
+		return 0, 0, 0, err
 	}
 	var allow map[string]struct{}
 	if accountIDs != nil {
@@ -524,8 +534,9 @@ func (c *Coordinator) RefreshUsageBatch(ctx context.Context, accountIDs []string
 		}
 		ids = append(ids, acc.ID)
 	}
-	if len(ids) == 0 {
-		return 0, 0
+	total := len(ids)
+	if allow != nil {
+		total = len(allow)
 	}
 
 	sem := make(chan struct{}, 4)
@@ -567,7 +578,7 @@ func (c *Coordinator) RefreshUsageBatch(ctx context.Context, accountIDs []string
 		})
 	}
 	wg.Wait()
-	return checked, failed
+	return checked, failed, total - checked - failed, nil
 }
 
 // RunTick executes one refresh + expiry cycle (exported for deterministic tests).
@@ -696,6 +707,7 @@ func (c *Coordinator) ReconcileManagedTenants(ctx context.Context) {
 func (c *Coordinator) runQuotaPass(ctx context.Context) {
 	candidates, err := c.store.ListQuotaCandidates(int64(c.cfg.QuotaStaleAfter.Seconds()))
 	if err != nil {
+		c.reportError("", "定时查额候选列表读取失败")
 		return
 	}
 	for _, acc := range candidates {

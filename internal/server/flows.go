@@ -142,7 +142,7 @@ func (m *flowManager) claimPKCEFlow(flowID string, now time.Time) (*pkceFlow, bo
 	return pf, true
 }
 
-func (s *Server) startDeviceFlow(ctx context.Context, label, proxyURL, dispatchMode string, maxShared int, reauthAccountID string, exclusive *exclusiveTarget) (*deviceFlow, error) {
+func (s *Server) startDeviceFlow(ctx context.Context, label, proxyURL, dispatchMode string, maxShared int, reauthAccountID string, exclusive *exclusiveTarget, actor string) (*deviceFlow, error) {
 	if exclusive != nil {
 		release, err := s.reserveExclusiveStart(exclusive)
 		if err != nil {
@@ -218,13 +218,13 @@ func (s *Server) startDeviceFlow(ctx context.Context, label, proxyURL, dispatchM
 	s.flows.wg.Go(func() {
 		defer s.errors.RecoverGo("flows")
 		defer cancel()
-		s.pollDeviceFlow(flowCtx, f.ID, ch.DeviceAuthID, ch.UserCode, proxyURL, time.Duration(ch.IntervalSec)*time.Second, exclusive)
+		s.pollDeviceFlow(flowCtx, f.ID, ch.DeviceAuthID, ch.UserCode, proxyURL, time.Duration(ch.IntervalSec)*time.Second, exclusive, actor)
 	})
 	s.flows.mu.Unlock()
 	return f, nil
 }
 
-func (s *Server) pollDeviceFlow(ctx context.Context, flowID, deviceAuthID, userCode, proxyURL string, interval time.Duration, exclusive *exclusiveTarget) {
+func (s *Server) pollDeviceFlow(ctx context.Context, flowID, deviceAuthID, userCode, proxyURL string, interval time.Duration, exclusive *exclusiveTarget, actor string) {
 	if interval < 2*time.Second {
 		interval = 2 * time.Second
 	}
@@ -308,7 +308,7 @@ func (s *Server) pollDeviceFlow(ctx context.Context, flowID, deviceAuthID, userC
 			Bundle:           authRes.Bundle,
 			SourceKind:       "login",
 			Detail:           "通过设备码完成 OAuth 授权",
-			Actor:            "platform",
+			Actor:            actor,
 		})
 		if err != nil {
 			s.finishDeviceFlowError(flowID, fmt.Sprintf("写入保险库失败: %v", err))

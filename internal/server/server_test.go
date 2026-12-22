@@ -493,6 +493,10 @@ func TestCertRenewEndpoint(t *testing.T) {
 	if resp["ok"] != true || resp["fingerprint"] != certFingerprint(cert) {
 		t.Fatalf("renew failed: %v", resp)
 	}
+	device := rowsOf(t, f.call(t, "/api/state", nil, 200), "devices")[0]
+	if device["certIssuedAt"] != store.FormatTime(cert.NotBefore.Unix()) || device["certExpiresAt"] != store.FormatTime(cert.NotAfter.Unix()) {
+		t.Fatal("missing renewed certificate validity")
+	}
 	f.call(t, state, nil, 401)
 	f.client = f.clientFor(t, next)
 	if resp := f.call(t, state, nil, 200); resp["deviceId"] != f.device.ID {

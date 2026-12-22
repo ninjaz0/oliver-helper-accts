@@ -59,6 +59,9 @@ func TestServerStartupFailures(t *testing.T) {
 	if os.Getenv("ACCTS_TEST_SERVER_CHILD") == "1" {
 		flag.CommandLine = flag.NewFlagSet("accts-server", flag.ExitOnError)
 		os.Args = []string{"accts-server", "-data", os.Getenv("ACCTS_TEST_DIR"), "-listen", os.Getenv("ACCTS_TEST_ADDR"), "-agent-listen", "127.0.0.1:0"}
+		if arg := os.Getenv("ACCTS_TEST_ARG"); arg != "" {
+			os.Args = append(os.Args, arg)
+		}
 		main()
 		return
 	}
@@ -92,6 +95,26 @@ func TestServerStartupFailures(t *testing.T) {
 			}
 		}
 	}
+	for _, name := range []string{"-refresh-lead", "-lease-offline-timeout"} {
+		for _, d := range []string{"0", "-1s", "1500ms"} {
+			t.Setenv("ACCTS_TEST_ARG", name+"="+d)
+			fail(name, "正整数秒")
+		}
+	}
+	t.Setenv("ACCTS_TEST_ARG", "-version")
+	if out, err := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestServerStartupFailures$").CombinedOutput(); err != nil || !strings.Contains(string(out), "revision=") {
+		t.Fatalf("version: %s %v", out, err)
+	}
+	for _, arg := range []string{"-listen=bad", "-agent-listen=127.0.0.1:70000", "-agent-listen=127.0.0.1:"} {
+		t.Setenv("ACCTS_TEST_ARG", arg)
+		fail(strings.Split(arg, "=")[0])
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatalf("unexpected startup writes: %v %v", files, err)
+	}
+	t.Setenv("ACCTS_TEST_ARG", "false")
+	fail("位置参数")
+	t.Setenv("ACCTS_TEST_ARG", "")
 	if runtime.GOOS == "windows" {
 		fail("0700")
 		return

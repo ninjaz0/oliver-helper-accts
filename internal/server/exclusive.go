@@ -97,13 +97,6 @@ func (s *Server) exclusiveSession(r *http.Request) string {
 	return s.sessionHash(cookie.Value)
 }
 
-func exclusiveActor(a authCtx) string {
-	if a.selfTenantID != "" {
-		return "platform:" + a.selfTenantID
-	}
-	return a.actor()
-}
-
 func (s *Server) registerExclusiveRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/exclusive/current", s.requireAuth(false, s.handleExclusiveCurrent))
 	mux.HandleFunc("PUT /api/exclusive/auto-switch", s.requireAuth(false, s.handleExclusiveAutoSwitch))
@@ -150,7 +143,7 @@ func (s *Server) handleExclusiveAdd(w http.ResponseWriter, r *http.Request, a au
 	if !decodeExclusive(w, r, &body, "请检查录入字段和有效天数，每次只能提交一条记录") {
 		return
 	}
-	id, err := s.store.CreateExclusive(body, exclusiveActor(a))
+	id, err := s.store.CreateExclusive(body, a.actor())
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -188,8 +181,8 @@ func (s *Server) handleExclusiveAuthorize(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusConflict, "账号已授权或已到期，请刷新列表")
 		return
 	}
-	target := &exclusiveTarget{id: card.ID, generation: card.Generation, actor: exclusiveActor(a), session: s.exclusiveSession(r)}
-	f, err := s.startDeviceFlow(r.Context(), "", "", "", 0, "", target)
+	target := &exclusiveTarget{id: card.ID, generation: card.Generation, actor: a.actor(), session: s.exclusiveSession(r)}
+	f, err := s.startDeviceFlow(r.Context(), "", "", "", 0, "", target, a.actor())
 	if err != nil {
 		if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrForbidden) {
 			writeStoreErr(w, err)
@@ -250,7 +243,7 @@ func (s *Server) handleExclusiveAssign(w http.ResponseWriter, r *http.Request, a
 		writeErr(w, http.StatusBadRequest, "请选择用户并核验对应额度")
 		return
 	}
-	if err := s.store.AssignExclusive(r.PathValue("id"), body.TenantID, body.SampleID, exclusiveActor(a)); err != nil {
+	if err := s.store.AssignExclusive(r.PathValue("id"), body.TenantID, body.SampleID, a.actor()); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -259,7 +252,7 @@ func (s *Server) handleExclusiveAssign(w http.ResponseWriter, r *http.Request, a
 
 func (s *Server) handleExclusiveDiscard(w http.ResponseWriter, r *http.Request, a authCtx) {
 	id := r.PathValue("id")
-	if err := s.store.DiscardExclusiveDraft(id, exclusiveActor(a)); err != nil {
+	if err := s.store.DiscardExclusiveDraft(id, a.actor()); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -305,7 +298,7 @@ func (s *Server) handleExclusiveCurrent(w http.ResponseWriter, r *http.Request, 
 		writeErr(w, http.StatusBadRequest, "请选择要切换的电脑")
 		return
 	}
-	if err = s.store.SetExclusiveCurrent(tenant, device, id, exclusiveActor(a)); err != nil {
+	if err = s.store.SetExclusiveCurrent(tenant, device, id, a.actor()); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -329,7 +322,7 @@ func (s *Server) handleExclusiveAutoSwitch(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, "请指定是否开启自动换号")
 		return
 	}
-	if err = s.store.SetExclusiveAutoSwitch(tenant, *body.Enabled, exclusiveActor(a)); err != nil {
+	if err = s.store.SetExclusiveAutoSwitch(tenant, *body.Enabled, a.actor()); err != nil {
 		writeStoreErr(w, err)
 		return
 	}

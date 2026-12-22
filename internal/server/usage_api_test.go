@@ -664,6 +664,14 @@ func TestUsageBreakdownDeletedEntitiesAndTenantLabels(t *testing.T) {
 	postBatch(t, e, b, usage.UsageBatchRequest{KeyVersion: cfg.KeyVersion, Events: []usage.WireUsageEvent{usageEvent(t, key, "gone-1", gGone.ID, now)}}, http.StatusOK)
 	agentDo(t, e, b.client, http.MethodPost, "/agent/v1/usage/status", []byte(`{"state":"active"}`), nil)
 
+	// Direct grants do not put an account on the tenant's visible list.
+	pool, err := e.store.CreatePool("visible", "", []string{keep}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 5, PoolIDs: []string{pool}}, "platform"); err != nil {
+		t.Fatal(err)
+	}
 	keepAcc, err := e.store.GetAccount(keep)
 	if err != nil {
 		t.Fatal(err)
@@ -673,6 +681,27 @@ func TestUsageBreakdownDeletedEntitiesAndTenantLabels(t *testing.T) {
 	r := rowByKey(rows, keep)
 	if r == nil || r["label"] != store.TenantAccountName(keepAcc.Email) || r["label"] == "keep-label" || r["subLabel"] != "plus" || r["deleted"] != false {
 		t.Fatalf("tenant account label must be the tenant-facing name: %v", rows)
+	}
+	hidden := rowByKey(rows, gone)
+	if hidden == nil || hidden["subLabel"] != "" || hidden["deleted"] != true || !strings.HasPrefix(hidden["label"].(string), "已移除账号 #") {
+		t.Fatalf("hidden live account leaked: %v", hidden)
+	}
+	e.web(t, "admin-session", "GET", "/api/usage/report?view=customer", 400)
+	e.web(t, "admin-session", "GET", "/api/usage/report?view=customer&tenantId="+e.tenant+"&by=tenant", 403)
+	e.web(t, t1, "GET", "/api/usage/report?by=tenant", 403)
+	for session, scope := range map[string]string{t1: "&tenantId=other", "admin-session": "&view=customer&tenantId=" + e.tenant} {
+		result := e.web(t, session, "GET", "/api/usage/report?by=account&tz=UTC"+scope, 200)
+		summary := result["summary"].(map[string]any)
+		if result["enabled"] != true || result["timezone"] != "UTC" || num(totals(t, summary, "formal")["eventCount"]) != 2 || len(rowsOf(t, result, "daily")) == 0 {
+			t.Fatalf("bad report: %v", result)
+		}
+		accountRows := rowsOf(t, result, "breakdown")
+		if got := rowByKey(accountRows, gone); got == nil || got["label"] != hidden["label"] || got["subLabel"] != "" || rowByKey(accountRows, keep)["label"] != r["label"] {
+			t.Fatalf("inconsistent customer projection: %v", accountRows)
+		}
+	}
+	if removedAccountLabel(e.tenant, keep) == hidden["label"] || removedAccountLabel("other", gone) == hidden["label"] {
+		t.Fatal("account aliases are not isolated")
 	}
 	pr := rowByKey(rowsOf(t, e.web(t, "admin-session", http.MethodGet, "/api/usage/breakdown?by=account", http.StatusOK), "rows"), keep)
 	if pr == nil || pr["label"] != "keep-label" {
@@ -698,7 +727,7 @@ func TestUsageBreakdownDeletedEntitiesAndTenantLabels(t *testing.T) {
 		}
 		accRows := rowsOf(t, e.web(t, sess, http.MethodGet, "/api/usage/breakdown?by=account", http.StatusOK), "rows")
 		dr := rowByKey(accRows, gone)
-		wantLabel := "已删除账号"
+		wantLabel := removedAccountLabel(e.tenant, gone)
 		if sess == "admin-session" {
 			wantLabel = "已删除账号 (" + gone[:8] + ")"
 		}
@@ -828,7 +857,7 @@ func TestUsageEraseBlocksReplay(t *testing.T) {
 		t.Fatalf("retry advanced cutoff: %v -> %v", out["erasedBefore"], retry["erasedBefore"])
 	}
 	var audits int
-	if err := rawDB(t, e.dbPath).QueryRow(`SELECT COUNT(*) FROM audit_logs WHERE action = '擦除租户历史用量' AND target_id = ? AND tenant_id = ? AND actor = 'platform'`,
+	if err := rawDB(t, e.dbPath).QueryRow(`SELECT COUNT(*) FROM audit_logs WHERE action = '擦除租户历史用量' AND target_id = ? AND tenant_id = ? AND actor = 'platform_key'`,
 		e.tenant, e.tenant).Scan(&audits); err != nil || audits != 2 {
 		t.Fatalf("durable audit rows=%d err=%v", audits, err)
 	}

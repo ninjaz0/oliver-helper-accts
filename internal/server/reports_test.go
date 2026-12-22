@@ -65,6 +65,13 @@ func TestReportEndpoints(t *testing.T) {
 		}
 	}
 	const admin = "admin-session"
+	page := f.call(t, "/api/reports?limit=1&offset=1", nil, 200)
+	if num(page["total"]) != 6 || len(rowsOf(t, page, "items")) != 1 {
+		t.Fatal(page)
+	}
+	edit := fmt.Sprintf(`{"expectedVersion":%d,"status":"triaged"}`, rows[0].Version)
+	call("PATCH", "/api/reports/"+rows[0].ID, edit, admin, 200)
+	call("PATCH", "/api/reports/"+rows[0].ID, edit, admin, 409)
 	item := "/api/client-reports/" + rows[0].ID
 	call("PATCH", item, `{"status":"resolved","adminNote":"password=SECRET"}`, admin, 200)
 	if data := call("GET", item+"/download", "", admin, 200); strings.Contains(data, "SECRET") || !strings.Contains(data, `"status":"resolved"`) {

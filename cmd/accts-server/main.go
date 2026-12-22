@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -224,11 +225,29 @@ func main() {
 	}
 }
 
+var version = "unknown"
+
+func buildIdentity() string {
+	revision, modified := "unknown", "unknown"
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range info.Settings {
+			switch setting.Key {
+			case "vcs.revision":
+				revision = setting.Value[:min(len(setting.Value), 12)]
+			case "vcs.modified":
+				modified = setting.Value
+			}
+		}
+	}
+	return fmt.Sprintf("accts-server %s revision=%s modified=%s", version, revision, modified)
+}
+
 func run() error {
+	showVersion := flag.Bool("version", false, "Print server build information and exit")
 	listenAddr := flag.String("listen", "127.0.0.1:8787", "Control Plane Web/API listen address")
 	agentListen := flag.String("agent-listen", "127.0.0.1:8788", "Dedicated mTLS Agent Gateway listen address (empty to disable)")
 	agentPublicURL := flag.String("agent-public-url", "", "Public https://host:port shown in enrollment commands")
-	trustProxy := flag.Bool("trust-proxy", false, "Trust X-Forwarded-Proto from a trusted reverse proxy for Secure cookies and HSTS")
+	trustProxy := flag.Bool("trust-proxy", false, "Trust proxy headers for Secure cookies, HSTS, HTTPS checks and client IP rate limits")
 	dataDir := flag.String("data", "data", "Private state directory (mode 0700)")
 	certFile := flag.String("cert", "", "Server TLS certificate PEM")
 	keyFile := flag.String("key", "", "Server TLS private key PEM")
@@ -238,6 +257,37 @@ func run() error {
 	usageEnabledFlag := flag.Bool("usage-enabled", true, "Collect observed Codex token usage from managed devices (env ACCTS_USAGE_ENABLED when the flag is not set)")
 	usageTZ := flag.String("usage-tz", "Asia/Shanghai", "IANA timezone for usage day archives and default usage views")
 	flag.Parse()
+	if flag.NArg() != 0 {
+		return errors.New("不接受位置参数，布尔参数请使用 -参数名=false 或 -参数名=true")
+	}
+	if *showVersion {
+		fmt.Println(buildIdentity())
+		return nil
+	}
+	log.Print(buildIdentity())
+	for _, opt := range []struct {
+		name string
+		d    time.Duration
+	}{{"refresh-lead", *refreshLead}, {"lease-offline-timeout", *leaseTimeout}} {
+		if opt.d <= 0 || opt.d%time.Second != 0 {
+			return fmt.Errorf("-%s 必须为正整数秒，例如 60s 或 1h", opt.name)
+		}
+	}
+	for _, opt := range []struct{ name, addr string }{{"listen", *listenAddr}, {"agent-listen", *agentListen}} {
+		if opt.name == "agent-listen" && opt.addr == "" {
+			continue
+		}
+		_, port, err := net.SplitHostPort(opt.addr)
+		if err != nil {
+			return fmt.Errorf("-%s 监听地址无效: %w", opt.name, err)
+		}
+		if port == "" {
+			return fmt.Errorf("-%s 缺少端口", opt.name)
+		}
+		if _, err := net.ResolveTCPAddr("tcp", opt.addr); err != nil {
+			return fmt.Errorf("-%s 监听地址无效: %w", opt.name, err)
+		}
+	}
 
 	usageFlagSet := false
 	flag.Visit(func(f *flag.Flag) {
@@ -262,6 +312,9 @@ func run() error {
 		return errors.New("非本机监听 -listen 必须配置 -cert 和 -key 启用 TLS")
 	}
 
+	if !hasTLS && *agentListen != "" && !isLoopbackListen(*agentListen) {
+		return errors.New("非本机监听 -agent-listen 必须提供 -cert 和 -key")
+	}
 	if err := os.MkdirAll(*dataDir, 0700); err != nil {
 		return err
 	}
@@ -275,13 +328,17 @@ func run() error {
 		return statErr
 	}
 	dbExists := statErr == nil
+	keySource := "master.key"
+	if strings.TrimSpace(os.Getenv("ACCTS_MASTER_KEY")) != "" {
+		keySource = "ACCTS_MASTER_KEY"
+	}
 	v, err := vault.LoadExistingOrCreate(*dataDir, dbExists)
 	if err != nil {
-		return err
+		return fmt.Errorf("数据库 %s，主密钥来源 %s，请核对同一实例的密钥和数据库备份: %w", dbPath, keySource, err)
 	}
 	st, err := store.Open(dbPath, v)
 	if err != nil {
-		return err
+		return fmt.Errorf("数据库 %s，主密钥来源 %s，请核对同一实例的密钥和数据库备份: %w", dbPath, keySource, err)
 	}
 	defer st.Close()
 	// usage.db is a separate database so usage ingestion never contends with
@@ -304,6 +361,35 @@ func run() error {
 		return err
 	}
 
+	// Bind both endpoints before starting background work or reporting readiness.
+	var cert tls.Certificate
+	if hasTLS || *agentListen != "" {
+		ac, ak := *certFile, *keyFile
+		if !hasTLS {
+			ac, ak, err = ensureSelfSignedAgentCert(*dataDir)
+			if err != nil {
+				return fmt.Errorf("生成本机自签证书失败: %w", err)
+			}
+		}
+		cert, err = tls.LoadX509KeyPair(ac, ak)
+		if err != nil {
+			return fmt.Errorf("加载 TLS 证书失败: %w", err)
+		}
+	}
+	webSocket, err := net.Listen("tcp", *listenAddr)
+	if err != nil {
+		return fmt.Errorf("Control Plane 监听失败: %w", err)
+	}
+	defer webSocket.Close()
+	var agentSocket net.Listener
+	if *agentListen != "" {
+		agentSocket, err = net.Listen("tcp", *agentListen)
+		if err != nil {
+			return fmt.Errorf("mTLS Agent Gateway 监听失败: %w", err)
+		}
+		defer agentSocket.Close()
+	}
+
 	oa := oauth.NewClient()
 	h := hub.New()
 	cfg := scheduler.DefaultConfig()
@@ -316,9 +402,6 @@ func run() error {
 		}
 	}
 
-	if pubURL == "" && *agentListen != "" {
-		pubURL = "https://" + *agentListen
-	}
 	relDir := strings.TrimSpace(*releasesDir)
 	if relDir == "" {
 		relDir = filepath.Join(*dataDir, "releases")
@@ -353,25 +436,13 @@ func run() error {
 	}
 
 	type listener struct {
-		name     string
-		httpSrv  *http.Server
-		certPath string
-		keyPath  string
+		name    string
+		httpSrv *http.Server
+		socket  net.Listener
+		secure  bool
 	}
-	var listeners []listener
-	listeners = append(listeners, listener{name: "Control Plane", httpSrv: webServer, certPath: *certFile, keyPath: *keyFile})
-
-	if *agentListen != "" {
-		ac, ak := *certFile, *keyFile
-		if !hasTLS {
-			if !isLoopbackListen(*agentListen) {
-				return errors.New("非本机监听 -agent-listen 必须提供 -cert 和 -key")
-			}
-			ac, ak, err = ensureSelfSignedAgentCert(*dataDir)
-			if err != nil {
-				return fmt.Errorf("生成本机自签证书失败: %v", err)
-			}
-		}
+	listeners := []listener{{"Control Plane", webServer, webSocket, hasTLS}}
+	if agentSocket != nil {
 		agentSrv := &http.Server{
 			Addr:              *agentListen,
 			Handler:           srv.AgentHandler(),
@@ -381,7 +452,7 @@ func run() error {
 			WriteTimeout:      60 * time.Second,
 			IdleTimeout:       120 * time.Second,
 		}
-		listeners = append(listeners, listener{name: "mTLS Agent Gateway", httpSrv: agentSrv, certPath: ac, keyPath: ak})
+		listeners = append(listeners, listener{"mTLS Agent Gateway", agentSrv, agentSocket, true})
 	}
 
 	var coordWG sync.WaitGroup
@@ -391,13 +462,16 @@ func run() error {
 	errCh := make(chan error, len(listeners))
 	for _, l := range listeners {
 		go func() {
-			if l.certPath != "" {
-				log.Printf("%s listening on https://%s", l.name, l.httpSrv.Addr)
-				errCh <- l.httpSrv.ListenAndServeTLS(l.certPath, l.keyPath)
+			var serveErr error
+			if l.secure {
+				l.httpSrv.TLSConfig.Certificates = []tls.Certificate{cert}
+				log.Printf("%s listening on https://%s", l.name, l.socket.Addr())
+				serveErr = l.httpSrv.ServeTLS(l.socket, "", "")
 			} else {
-				log.Printf("%s listening on http://%s", l.name, l.httpSrv.Addr)
-				errCh <- l.httpSrv.ListenAndServe()
+				log.Printf("%s listening on http://%s", l.name, l.socket.Addr())
+				serveErr = l.httpSrv.Serve(l.socket)
 			}
+			errCh <- fmt.Errorf("%s: %w", l.name, serveErr)
 		}()
 	}
 

@@ -231,7 +231,16 @@ func (s *Server) handleAgentCertRenew(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordCertValidity(dev.ID, cert)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "fingerprint": newFP})
+}
+
+// Registration/renewal has already committed. A concurrent pin change
+// must not be overwritten or turn success into a retry of a consumed code.
+func (s *Server) recordCertValidity(id string, cert *x509.Certificate) {
+	if err := s.store.RecordDeviceCertValidity(id, certFingerprint(cert), cert.NotBefore.Unix(), cert.NotAfter.Unix()); err != nil {
+		s.errors.Record(context.Background(), "error", "agent", "设备证书有效期未写入", map[string]string{"deviceId": id})
+	}
 }
 
 func (s *Server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
@@ -255,6 +264,7 @@ func (s *Server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordCertValidity(dev.ID, r.TLS.PeerCertificates[0])
 	if r.Header.Get("X-Accts-Protocol") == "2" {
 		if err := s.store.UseProtocolV2(dev.ID); err != nil {
 			writeStoreErr(w, err)
@@ -786,7 +796,12 @@ func (s *Server) handleAgentMessage(ctx context.Context, dev store.Device, msg h
 			return reply
 		}
 	case "wipe_ack":
-		log.Printf("agent %s wiped grant (restoredBackup=%t)", dev.ID, msg.RestoredBackup)
+		if msg.Wiped {
+			log.Printf("agent %s wiped grant (restoredBackup=%t)", dev.ID, msg.RestoredBackup)
+		} else {
+			log.Printf("warning: agent %s did not confirm wipe (restoredBackup=%t)", dev.ID, msg.RestoredBackup)
+			s.errors.Record(context.Background(), "warn", "agent", "设备未确认清理成功", map[string]string{"deviceId": dev.ID})
+		}
 	}
 	return nil
 }

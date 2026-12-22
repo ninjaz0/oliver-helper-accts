@@ -192,15 +192,15 @@ func TestUsageEndToEndAgentToWebAPI(t *testing.T) {
 		t.Fatalf("expected single _conflict row after cross-device sync, got %v", devRows)
 	}
 
-	// Verify tenant view sees exact 1x total and safe TenantAccountName (NEVER admin internal label!).
+	// A direct grant alone does not put the account in the visible list.
 	tSess := e.tenantSession(t, e.tenant)
 	tAcc := e.web(t, tSess, http.MethodGet, "/api/usage/breakdown?by=account", http.StatusOK)
 	rawTenantJSON, _ := json.Marshal(tAcc)
 	if bytes.Contains(rawTenantJSON, []byte("Internal-Admin-Secret-Label")) {
 		t.Fatalf("admin internal label leaked to tenant breakdown: %s", rawTenantJSON)
 	}
-	if !bytes.Contains(rawTenantJSON, []byte("team-e2e@example.com")) {
-		t.Fatalf("expected TenantAccountName in tenant breakdown: %s", rawTenantJSON)
+	if bytes.Contains(rawTenantJSON, []byte("team-e2e@example.com")) || !bytes.Contains(rawTenantJSON, []byte(removedAccountLabel(e.tenant, accID))) {
+		t.Fatalf("expected anonymous history in tenant breakdown: %s", rawTenantJSON)
 	}
 
 	// Verify usage channel NEVER touched devices.last_seen_at.
