@@ -358,7 +358,7 @@ func (c *Core) stopHosting(ctx context.Context, id, reason string, retry bool) (
 	_, urlErr := ValidateServerURL(cfg.ServerURL, cfg.InsecureLocal)
 	remoteOK := hcErr == nil && hc != nil && urlErr == nil && (p.GrantID == "" || p.DeviceID != "" && p.DeviceID == cfg.DeviceID)
 	status := "unknown"
-	if p.ReceiptStatus == "lease_lost" || p.ReceiptStatus == "returned" {
+	if p.ReceiptStatus == "lease_lost" || p.ReceiptStatus == "returned" || p.ReceiptStatus == "revoked" {
 		status = p.ReceiptStatus
 	}
 	// Stop dispatch concurrently with the graceful quit. A stop receipt for
@@ -399,18 +399,24 @@ func (c *Core) stopHosting(ctx context.Context, id, reason string, retry bool) (
 		}
 	}
 	l.Receipt = status
-	if status == "returned" && len(l.Conflicts) == 0 && l.Op == nil {
+	gone := false
+	if (status == "returned" || status == "lease_lost" && p.Kept) && len(l.Conflicts) == 0 && l.Op == nil {
 		// Record a verified receipt before retiring the only private copy.
 		// Recovery can finish the retirement after either file rename.
 		if err := c.saveLife(); err != nil {
 			c.lifeMu.Unlock()
 			return StopResult{}, err
 		}
-		if err := d.ClearLocalState(); err != nil {
-			c.lifeMu.Unlock()
-			return StopResult{}, err
+		// The user may have finished signing in while saveLife synced the
+		// receipt. Check for local copies after that write, just before clearing.
+		gone = status == "lease_lost" && c.leaseGone(d, p)
+		if status == "returned" || gone {
+			if err := d.ClearLocalState(); err != nil {
+				c.lifeMu.Unlock()
+				return StopResult{}, err
+			}
+			l.PendingReturn = nil
 		}
-		l.PendingReturn = nil
 	}
 	if err := c.saveLife(); err != nil {
 		c.lifeMu.Unlock()
@@ -419,7 +425,7 @@ func (c *Core) stopHosting(ctx context.Context, id, reason string, retry bool) (
 	c.mu.Lock()
 	if len(l.Conflicts) == 0 {
 		switch {
-		case status == "lease_lost":
+		case status == "lease_lost" && !gone:
 			c.lastError = lostHint
 		case l.PendingReturn != nil && l.PendingReturn.Stage == "confirming":
 			c.lastError = "归还结果待核实"
@@ -477,7 +483,12 @@ func returnRequest(ctx context.Context, hc *http.Client, path string, body, out 
 	if res.StatusCode != 200 {
 		return errors.New("归还结果待核实")
 	}
-	return json.NewDecoder(io.LimitReader(res.Body, 65536)).Decode(out)
+	// A complete JSON prefix is not a receipt if the transfer failed.
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 65537))
+	if err != nil || len(raw) > 65536 {
+		return errors.New("归还结果待核实")
+	}
+	return json.Unmarshal(raw, out)
 }
 func receipt(ctx context.Context, hc *http.Client, base string, p PendingReturn) string {
 	var r store.ReturnReceipt

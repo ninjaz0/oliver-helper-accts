@@ -556,3 +556,23 @@ func TestOldJournalNamesTheDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestMissingLoginCannotStartCleanupPlan(t *testing.T) {
+	d := recoveryDaemon(t)
+	msg := recoveryPush("share")
+	if _, err := d.applyPush(msg); err != nil {
+		t.Fatal(err)
+	}
+	h := d.Writer.Homes[0]
+	auth := filepath.Join(h, "auth.json")
+	if err := os.Remove(auth); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if d.wipe(msg).Wiped || d.state.Cleanup != nil {
+			t.Fatal("treated a missing login as an interrupted restore")
+		}
+		wantAbsent(t, auth)
+		wantFile(t, filepath.Join(d.Writer.homeStashDir(h), "auth.json.bak"), personalLogin)
+	}
+}

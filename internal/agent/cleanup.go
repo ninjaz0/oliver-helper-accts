@@ -128,6 +128,11 @@ func (d *Daemon) cleanHomes(grant string, offline bool) (bool, error) {
 			if e != nil {
 				return false, e
 			}
+			// Do not turn an unexplained absence into permission to restore
+			// simply by writing a new cleanup plan.
+			if live == nil && saved != nil && m.Phase != phaseRestoring {
+				return false, errors.New(changedLogin)
+			}
 			// Decide before the plan is saved. A stored plan that can never
 			// complete would block every later command.
 			if live != nil && optionalSHA(live) != optionalSHA(saved) {
@@ -226,6 +231,12 @@ func (d *Daemon) cleanHomes(grant string, offline bool) (bool, error) {
 		}
 		if !personal && optionalSHA(saved) != expected {
 			return false, errors.New(changedLogin)
+		}
+		if live == nil && saved != nil {
+			// The durable cleanup plan predates the sign-out, even if the
+			// restoring marker never reached disk. Require a verified backup
+			// and a still-absent destination in restoreHome.
+			m.Phase, m.AuthSHA256 = phaseRestoring, ""
 		}
 		if _, err = d.Writer.restoreHome(home, m); err != nil {
 			return false, err

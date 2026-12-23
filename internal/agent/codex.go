@@ -241,7 +241,7 @@ func (w *CodexWriter) applyManagedAuth(grantID, accountID, mode string, generati
 	}
 	for _, home := range homes {
 		if err := w.applyHome(home, marker, raw); err != nil {
-			return fmt.Errorf("接管 CODEX_HOME 失败 (%s): %w", home, err)
+			return fmt.Errorf("接管 CODEX_HOME 失败: %w", err)
 		}
 	}
 	return nil
@@ -421,7 +421,7 @@ func (w *CodexWriter) WipeAndRestoreForGrant(expectedGrantID string) (restored b
 			restored = restored || ok
 		}
 		if readErr != nil {
-			err = errors.Join(err, fmt.Errorf("恢复 CODEX_HOME 失败 (%s): %w", home, readErr))
+			err = errors.Join(err, fmt.Errorf("恢复 CODEX_HOME 失败: %w", readErr))
 		}
 	}
 	return restored, err
@@ -490,6 +490,14 @@ func (w *CodexWriter) restoreHomeWithConfig(home string, m *ManagedMarker, confi
 	if err != nil {
 		return false, err
 	}
+	// Direct restores and lifecycle recovery must agree. A missing file
+	// outside a recorded restore might be an intentional sign-out.
+	if live == nil && saved != nil && (m.Version != 1 || m.Phase != phaseRestoring || optionalSHA(saved) != m.OriginalAuthSHA) {
+		return false, errors.New(changedLogin)
+	}
+	if config != nil && m.Version == 1 && optionalSHA(saved) != m.OriginalAuthSHA && !(saved == nil && optionalSHA(live) == m.OriginalAuthSHA) {
+		return false, errors.New(changedLogin)
+	}
 	alreadyRestored := saved != nil && live != nil && bytes.Equal(live, saved)
 	owned := live != nil && m.ownsAuth(live)
 	// After consuming a backup we expect a non-managed login on retry and
@@ -549,7 +557,9 @@ func (w *CodexWriter) restoreHomeWithConfig(home string, m *ManagedMarker, confi
 			}
 		}
 		restored = true
-		if err := w.change(backup, nil, false); err != nil {
+		if err := w.changeChecked(backup, saved, nil, false, func() error {
+			return checkUnchanged(authPath, saved)
+		}); err != nil {
 			return restored, err
 		}
 	case owned:
@@ -683,7 +693,7 @@ func readRegularFile(path string) ([]byte, error) {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s 不是普通文件", path)
+		return nil, errors.New("目标不是普通文件")
 	}
 	return readShared(path)
 }
@@ -705,7 +715,7 @@ func checkUnchanged(path string, before []byte) error {
 		return err
 	}
 	if (before == nil) != (current == nil) || !bytes.Equal(before, current) {
-		return fmt.Errorf("%s 已被其他程序修改，停止覆盖", path)
+		return errors.New("文件已被其他程序修改，停止覆盖")
 	}
 	return nil
 }

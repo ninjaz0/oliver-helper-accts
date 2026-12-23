@@ -39,6 +39,10 @@ func (w *CodexWriter) change(path string, data []byte, create bool) error {
 // changeFrom replaces the exact content that the caller examined. A person may
 // sign in between that check and this write, and their login must win.
 func (w *CodexWriter) changeFrom(path string, before, data []byte, create bool) error {
+	return w.changeChecked(path, before, data, create, nil)
+}
+
+func (w *CodexWriter) changeChecked(path string, before, data []byte, create bool, check func() error) error {
 	if w.beforeWrite != nil {
 		if err := w.beforeWrite(path); err != nil {
 			return err
@@ -69,6 +73,11 @@ func (w *CodexWriter) changeFrom(path string, before, data []byte, create bool) 
 			return err
 		}
 		if err = checkUnchanged(path, before); err != nil {
+			return err
+		}
+	}
+	if check != nil {
+		if err := check(); err != nil {
 			return err
 		}
 	}
