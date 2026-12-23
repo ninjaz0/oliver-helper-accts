@@ -53,6 +53,11 @@ func (t tool) checkBundle(dir, previous, folder, program string, b *update.Bundl
 		if previous == "" {
 			return errors.New("这个版本带有增量，需要用 -prev-dir 指定打包时用的旧版本目录")
 		}
+		// Match the packer's version directories and the download route.
+		source := update.ReleaseManifest{Version: d.FromVersion}
+		if !update.IsSafeArtifactName(strings.ReplaceAll(d.FromVersion, "+", "_")) || source.Validate() != nil || !strings.HasSuffix(d.PatchURL, ".oad") {
+			return fmt.Errorf("%s 增量条目无效", d.Path)
+		}
 		if err := checkDelta(dir, filepath.Join(previous, d.FromVersion, folder, filepath.FromSlash(d.Path)), d); err != nil {
 			return fmt.Errorf("%s 从 %s 的增量: %w", d.Path, d.FromVersion, err)
 		}

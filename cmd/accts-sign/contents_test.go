@@ -119,6 +119,17 @@ func TestReleaseContents(t *testing.T) {
 				b.Deltas = append(b.Deltas, d)
 			}}
 		}, previous, "与发布信息不符"},
+		{"invalid source version", good, func(dir string) []change {
+			return []change{patch(dir, old, good), func(b *update.BundleRelease) { b.Deltas[0].FromVersion = "0.7.0/" }}
+		}, previous, "增量条目无效"},
+		{"unservable patch name", good, func(dir string) []change {
+			return []change{patch(dir, old, good), func(b *update.BundleRelease) {
+				if err := os.Rename(filepath.Join(dir, "deltas", "a.oad"), filepath.Join(dir, "deltas", "a.tmp")); err != nil {
+					t.Fatal(err)
+				}
+				b.Deltas[0].PatchURL = "/downloads/deltas/a.tmp"
+			}}
+		}, previous, "增量条目无效"},
 		{"a good patch", good, func(dir string) []change { return []change{patch(dir, old, good)} }, previous, ""},
 		{"a patch, but no old programs", good, func(dir string) []change { return []change{patch(dir, old, good)} }, "", "-prev-dir"},
 		{"a patch and the wrong folder", good, func(dir string) []change { return []change{patch(dir, old, good)} }, t.TempDir(), "旧文件"},
