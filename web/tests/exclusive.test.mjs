@@ -336,6 +336,7 @@ test('a card that its owner signs in to shows its computers, and what went wrong
   assert.match(broken, /badge--danger">登录异常/);
   assert.match(broken, /OpenAI 不接受密码&lt;br&gt;/);
   assert.match(broken, /btn--primary" data-exclusive="manage"[^>]*>修改资料/);
+  assert.match(row({ ...sold, endsAt: '' }), /已暂停计时/);
 
   const list = loginList({ logins: [login, { ...login, id: 'l2', atExpiresAt: earlier }, { ...login, id: 'l3', state: 'broken' },
     { ...login, id: 'l4', state: 'ended', endedAt: earlier, endReason: '服务到期', revokeStatus: 'accepted' }] }, now);
@@ -367,7 +368,10 @@ test('the portal marks computers that have to sign in first, and pauses a broken
   assert.match(exclusiveSelect({ ...device, signsIn: false }, [mine], now), /value="e" disabled>Plus · 需更新客户端[^]*需要更新/);
   assert.doesNotMatch(exclusiveSelect({ ...device, exclusiveNeedsLogin: undefined }, [mine], now), /一键上号|未登录/);
   const broken = { ...mine, id: 'broken', status: 'fault', endsAt: '' };
-  assert.deepEqual(exclusiveForUser({ exclusiveAccounts: [broken, { ...broken, status: 'assigned' }] }, 'u', now), [broken]);
+  // Correcting the card does not start its clock. The next sign-in does.
+  const corrected = { ...broken, id: 'corrected', status: 'assigned' };
+  assert.deepEqual(exclusiveForUser({ exclusiveAccounts: [broken, corrected, { ...broken, status: 'expired' }] }, 'u', now), [broken, corrected]);
+  assert.match(exclusivePortal([corrected], now, user), /已暂停计时，在电脑上登录后继续/);
   const html = exclusivePortal([broken], now, user);
   assert.match(html, /账号异常，等待管理员处理/);
   assert.match(html, /已暂停计时/);

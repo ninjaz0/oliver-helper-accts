@@ -70,7 +70,8 @@ function accountRow(a, users, devices, checking, now) {
       <div class="cell-sub">${a.tenantId ? esc(user?.name || user?.username || '已分配') : '尚未分配'}</div></td>
     <td><div class="exclusive-label">剩余额度</div>${exclusiveQuota(a, now)}</td>
     <td class="num">${a.endsAt ? `<div>${esc(fmtRemaining(a.endsAt, now))}</div>
-      <div class="cell-sub">${esc(fmtDateTime(a.endsAt))} 到期</div>` : `<div>未开始计时</div><div class="cell-sub">交付后 ${a.serviceDays} 天</div>`}<div class="cell-sub">${esc(fmtDateTime(a.createdAt))} 添加</div></td>
+      <div class="cell-sub">${esc(fmtDateTime(a.endsAt))} 到期</div>` : a.tenantId ? '<div>已暂停计时</div><div class="cell-sub">登录成功后继续</div>'
+      : `<div>未开始计时</div><div class="cell-sub">交付后 ${a.serviceDays} 天</div>`}<div class="cell-sub">${esc(fmtDateTime(a.createdAt))} 添加</div></td>
     <td><div class="row-actions">${actions || '—'}</div></td></tr>`;
 }
 

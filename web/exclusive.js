@@ -37,8 +37,8 @@ export function exclusiveQuota(card, now = Date.now()) {
   return `<div class="exclusive-quota">${rows}${at}${note ? `<div class="cell-error">${esc(note)}</div>` : ''}${!rows && !note ? '—' : ''}</div>`;
 }
 
-/** Its service stands still until the administrator has dealt with it. */
-const paused = (card) => card.status === 'fault' && !card.endsAt;
+/** Its service stands still until the account works again. */
+const paused = (card) => !card.endsAt;
 
 export function exclusiveForUser(snap, tenantId, now = Date.now()) {
   if (!tenantId) return [];
@@ -101,7 +101,7 @@ function portalCard(a, devices, now) {
     <div class="exclusive-window__head"><strong>${esc(a.email)}</strong><span class="badge badge--brand">${esc(exclusivePlan(a))}</span></div>
     <div class="exclusive-badges">${badges || '<span class="badge badge--neutral">没有电脑使用</span>'}</div>
     <div><div class="cell-main">剩余额度</div>${exclusiveQuota(a, now)}</div>
-    <div class="cell-sub">${paused(a) ? '已暂停计时，处理好后继续' : `${esc(fmtDateTime(a.endsAt))} 到期 · <time data-exclusive-expiry datetime="${esc(a.endsAt)}">${esc(countdownText(a.endsAt, now))}</time>`}</div>
+    <div class="cell-sub">${paused(a) ? `已暂停计时，${a.status === 'fault' ? '处理好后继续' : '在电脑上登录后继续'}` : `${esc(fmtDateTime(a.endsAt))} 到期 · <time data-exclusive-expiry datetime="${esc(a.endsAt)}">${esc(countdownText(a.endsAt, now))}</time>`}</div>
   </article>`;
 }
 
