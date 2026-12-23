@@ -345,19 +345,24 @@ func (u *updateController) ask(ctx context.Context, manual bool) error {
 	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
 	p, err := u.world.policy(ctx)
+	var n agent.UpdateNotes
+	if err == nil {
+		n, err = agent.LoadUpdateNotes(u.in.dir)
+	}
 	if err != nil {
 		text := agent.UserErrorText(err.Error())
 		u.mutate(func(s *updateState) { s.Checking, s.CheckError = false, text })
 		return errors.New(text)
 	}
-	n := agent.ReadUpdateNotes(u.in.dir)
 	due := p.Build > u.runtime.Build && u.runtime.Build > 0
 	refused := due && n.Refuses(p.Build)
 	wanted := p.Build
 	if !due || refused {
 		wanted = 0
 	}
-	if n.Wanted != wanted || n.Since.After(u.now()) {
+	// Only the automatic check owns the turn to write notes. A simultaneous
+	// manual check must not overwrite a refusal just saved by recordUndo.
+	if !manual && (n.Wanted != wanted || n.Since.After(u.now())) {
 		n.Wanted, n.Since, n.Fails = wanted, time.Time{}, 0
 		_ = n.Save(u.in.dir)
 	}
@@ -409,6 +414,16 @@ func (u *updateController) follows(ctx context.Context, now bool) time.Duration 
 		return u.timing.every
 	}
 	defer u.enforce(ctx)
+	// Recovery may have started the old program before it could save the refusal.
+	r, err := agent.ReadUpdateRecord(u.in.dir)
+	if err != nil {
+		return u.timing.retry[0]
+	}
+	if r != nil && r.Phase == agent.UpdateUndo && r.FromBuild == u.runtime.Build && r.App == u.runtime.AppPath {
+		if err := u.in.recordUndo(r); err != nil {
+			return u.timing.retry[0]
+		}
+	}
 	if u.ask(ctx, false) != nil {
 		return u.timing.retry[0]
 	}
@@ -431,7 +446,10 @@ func (u *updateController) follows(ctx context.Context, now bool) time.Duration 
 		// The last update still needs the old program next to it.
 		return trial
 	}
-	n := agent.ReadUpdateNotes(u.in.dir)
+	n, err := agent.LoadUpdateNotes(u.in.dir)
+	if err != nil {
+		return u.timing.retry[0]
+	}
 	if l := n.Last; n.Fails > 0 && l != nil && l.Build == p.Build {
 		// The installer gave up and has opened this program again. That must not
 		// happen every few seconds.
@@ -454,7 +472,7 @@ func (u *updateController) follows(ctx context.Context, now bool) time.Duration 
 		// Not all computers at once.
 		return spread
 	}
-	err := u.attempt(ctx, p.Build)
+	err = u.attempt(ctx, p.Build)
 	if err == nil || ctx.Err() != nil {
 		return u.timing.every
 	}
@@ -484,7 +502,7 @@ func (u *updateController) failed(ctx context.Context, build int, err error) {
 	}
 	tell := u.failures == 3 && !errors.Is(err, agent.ErrUpdateServer)
 	u.mu.Unlock()
-	n := agent.ReadUpdateNotes(u.in.dir)
+	n, readErr := agent.LoadUpdateNotes(u.in.dir)
 	old := n
 	if !here {
 		n.Since = time.Time{}
@@ -495,7 +513,7 @@ func (u *updateController) failed(ctx context.Context, build int, err error) {
 		// The administrator should hear about it, the person sees it anyway.
 		n.Last = &agent.UpdateOutcome{Result: "failed", From: u.runtime.Build, Build: build, Old: u.runtime.Version, Reason: text, At: u.now().UTC(), Told: true}
 	}
-	if n.Since != old.Since || tell {
+	if readErr == nil && (n.Since != old.Since || tell) {
 		_ = n.Save(u.in.dir)
 	}
 	byHand, download := errors.Is(err, agent.ErrUpdateByHand), u.world.downloadURL(ctx)

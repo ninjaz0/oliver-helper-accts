@@ -370,7 +370,10 @@ func (in installer) putBack(r *agent.UpdateRecord, recorded bool) error {
 // stay ends an update that can neither go on nor back. The new program goes on
 // as it is, and follows the server to the next release.
 func (in installer) stay(r *agent.UpdateRecord) error {
-	n := agent.ReadUpdateNotes(in.dir)
+	n, err := agent.LoadUpdateNotes(in.dir)
+	if err != nil {
+		return errors.Join(err, in.clear())
+	}
 	n.Last = outcome(*r, "failed", r.Reason+"，且无法换回旧版本")
 	return errors.Join(in.note(n), in.clear())
 }
@@ -408,7 +411,10 @@ func (in installer) failed(r agent.UpdateRecord, reason string) error {
 
 func (in installer) gaveUp(r agent.UpdateRecord, reason string, here bool) error {
 	in.log("update failed: %s", reason)
-	n := agent.ReadUpdateNotes(in.dir)
+	n, err := agent.LoadUpdateNotes(in.dir)
+	if err != nil {
+		return errors.Join(err, in.clear())
+	}
 	n.Last = outcome(r, "failed", reason)
 	n.Last.Here = here
 	n.Fails++
@@ -471,22 +477,7 @@ func (in installer) recoverUpdate(app string, build int) (updateStart, error) {
 	}
 	switch {
 	case !fresh && r.Phase == agent.UpdateUndo:
-		n := agent.ReadUpdateNotes(in.dir)
-		if r.Again {
-			n.Last = outcome(*r, "failed", r.Reason)
-			n.Last.Here = true
-			n.Fails++
-		} else {
-			if !n.Refuses(r.Build) {
-				n.Refused = append(n.Refused, r.Build)
-			}
-			n.Last = outcome(*r, "undone", r.Reason)
-		}
-		if err := in.note(n); err != nil {
-			in.log("cannot write down what happened: %v", err)
-		}
-		agent.RemoveOldStages(app) // nobody tries that one again
-		return none, in.clear()
+		return none, in.recordUndo(r)
 	case !fresh && r.Phase == agent.UpdateTrial:
 		in.log("the old version was installed again by hand")
 		return none, in.clear()
@@ -539,6 +530,29 @@ func (in installer) recoverUpdate(app string, build int) (updateStart, error) {
 		r.Phase, r.Starts = agent.UpdateTrial, 1
 	}
 	return updateStart{trial: r, hold: hold}, in.save(r)
+}
+
+// recordUndo keeps the journal until the refusal is durable.
+func (in installer) recordUndo(r *agent.UpdateRecord) error {
+	n, err := agent.LoadUpdateNotes(in.dir)
+	if err != nil {
+		return err
+	}
+	if r.Again {
+		n.Last = outcome(*r, "failed", r.Reason)
+		n.Last.Here = true
+		n.Fails++
+	} else {
+		if !n.Refuses(r.Build) {
+			n.Refused = append(n.Refused, r.Build)
+		}
+		n.Last = outcome(*r, "undone", r.Reason)
+	}
+	if err := in.note(n); err != nil {
+		return err
+	}
+	agent.RemoveOldStages(r.App) // nobody tries that one again
+	return in.clear()
 }
 
 // goBack has the old program replace this one once it has ended.
@@ -603,7 +617,10 @@ func (in installer) accepted(ctx context.Context, r *agent.UpdateRecord) error {
 
 // welcome notes a successful update for the person and the server.
 func (in installer) welcome(r agent.UpdateRecord) {
-	n := agent.ReadUpdateNotes(in.dir)
+	n, err := agent.LoadUpdateNotes(in.dir)
+	if err != nil {
+		return
+	}
 	if l := n.Last; l != nil && l.Result == "updated" && l.Build == r.Build {
 		return
 	}

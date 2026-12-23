@@ -289,13 +289,21 @@ type UpdateOutcome struct {
 
 func notesPath(dir string) string { return filepath.Join(dir, "update-notes.json") }
 
-// ReadUpdateNotes never fails: without the notes an update is just tried again.
+// ReadUpdateNotes is for display and other best-effort reads.
 func ReadUpdateNotes(dir string) UpdateNotes {
-	var n UpdateNotes
-	if b, err := readUpdateFile(notesPath(dir)); err == nil && b != nil && json.Unmarshal(b, &n) != nil {
-		return UpdateNotes{}
-	}
+	n, _ := LoadUpdateNotes(dir)
 	return n
+}
+
+// LoadUpdateNotes distinguishes a first start from a temporarily inaccessible
+// refusal list. Never overwrite the latter with an empty list.
+func LoadUpdateNotes(dir string) (UpdateNotes, error) {
+	var n UpdateNotes
+	b, err := readUpdateFile(notesPath(dir))
+	if err == nil && b != nil && json.Unmarshal(b, &n) != nil {
+		return UpdateNotes{}, nil // as before, discard a corrupt file
+	}
+	return n, err
 }
 
 // MaxRefused is far more than there will ever be releases that somebody can still
