@@ -34,6 +34,21 @@ func columns(t *testing.T, db *sql.DB) map[string][]string {
 	return out
 }
 
+// objects lists the tables, indexes and triggers.
+func objects(t *testing.T, db *sql.DB) (out []string) {
+	t.Helper()
+	rows, err := db.Query(`SELECT type||' '||name FROM sqlite_master ORDER BY 1`)
+	exclusiveOK(t, err)
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		exclusiveOK(t, rows.Scan(&name))
+		out = append(out, name)
+	}
+	exclusiveOK(t, rows.Err())
+	return out
+}
+
 // 0.7.0 adds columns for several features: who is an insider, sign-ins on
 // computers, faults and the quota checks of cards, releases of the client. In
 // whatever order they come, the result is what a new server has.
@@ -63,6 +78,9 @@ func TestUpgradeFrom060(t *testing.T) {
 	exclusiveOK(t, err)
 	defer fresh.Close()
 	want := columns(t, fresh.db)
+	if want["exclusive_signins"] == nil {
+		t.Fatal("the test does not see the new tables")
+	}
 	for range 2 { // the second start finds nothing to do
 		s, err := Open(path, v)
 		exclusiveOK(t, err)
@@ -72,13 +90,16 @@ func TestUpgradeFrom060(t *testing.T) {
 				t.Errorf("%s:\n got %q\nwant %q", table, got[table], want[table])
 			}
 		}
+		if got, want := objects(t, s.db), objects(t, fresh.db); !slices.Equal(got, want) {
+			t.Errorf("objects:\n got %q\nwant %q", got, want)
+		}
 		var name, email, owner string
 		var insider, signsIn bool
-		var due int64
-		exclusiveOK(t, s.db.QueryRow(`SELECT t.name,t.insider,d.client_login,x.email,x.tenant_id,x.quota_due_at FROM tenants t JOIN devices d ON d.tenant_id=t.id JOIN exclusive_accounts x ON x.tenant_id=t.id`).
-			Scan(&name, &insider, &signsIn, &email, &owner, &due))
-		if name != "小王" || email != "one@example.test" || owner != "u" || insider || signsIn || due != 0 {
-			t.Fatal("changed something", name, email, owner, insider, signsIn, due)
+		var due, turn int64
+		exclusiveOK(t, s.db.QueryRow(`SELECT t.name,t.insider,d.client_login,x.email,x.tenant_id,x.quota_due_at,x.signin_turn FROM tenants t JOIN devices d ON d.tenant_id=t.id JOIN exclusive_accounts x ON x.tenant_id=t.id`).
+			Scan(&name, &insider, &signsIn, &email, &owner, &due, &turn))
+		if name != "小王" || email != "one@example.test" || owner != "u" || insider || signsIn || due != 0 || turn != 0 {
+			t.Fatal("changed something", name, email, owner, insider, signsIn, due, turn)
 		}
 		if set, err := s.ClientLoginSettings(); err != nil || set.Mode != ClientLoginOff {
 			t.Fatal(set, err)

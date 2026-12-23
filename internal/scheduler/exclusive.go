@@ -445,6 +445,7 @@ func (c *Coordinator) checkExclusiveLocked(ctx context.Context, id string, mayRe
 }
 
 func (c *Coordinator) runExclusivePass(ctx context.Context) {
+	since := c.store.Now().Unix()
 	ids, err := c.store.ExclusiveDue(int64(c.cfg.RefreshLead/time.Second), int64(c.cfg.QuotaStaleAfter/time.Second))
 	if err != nil {
 		c.reportError("", "无法读取独享账号维护列表")
@@ -452,8 +453,8 @@ func (c *Coordinator) runExclusivePass(ctx context.Context) {
 	}
 	c.exclusiveWorkers(ctx, ids, func(id string) {
 		if c.canAttempt(id) {
-			_, err := c.CheckExclusive(ctx, id)
-			c.maintained(ctx, id, err)
+			// The list can be a while old when a card's turn comes.
+			c.maintained(ctx, id, c.readUnless(ctx, soonRead{id, since + 1}))
 		}
 	})
 }

@@ -356,7 +356,9 @@ CREATE TABLE IF NOT EXISTS exclusive_accounts (
     fault_at INTEGER NOT NULL DEFAULT 0,
     fault_count INTEGER NOT NULL DEFAULT 0,
     login_note TEXT NOT NULL DEFAULT '',
-    has_inbox INTEGER NOT NULL DEFAULT 0
+    has_inbox INTEGER NOT NULL DEFAULT 0,
+    -- Counts what makes earlier sign-ins meaningless, see exclusive_signins.
+    signin_turn INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_exclusive_owner ON exclusive_accounts(tenant_id, ends_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_exclusive_identity ON exclusive_accounts(chatgpt_account_id, chatgpt_user_id)

@@ -531,6 +531,9 @@ func (s *Store) SaveExclusiveLogin(id string, generation int64, in AccountUpsert
 		return exclusiveWriteErr(err)
 	}
 	if in.SourceKind != "refresh" {
+		if _, err = tx.Exec(`UPDATE exclusive_accounts SET signin_turn=signin_turn+1 WHERE id=?`, id); err != nil {
+			return err
+		}
 		if err = resumeOrderTx(tx, id, now); err != nil {
 			return err
 		}

@@ -66,6 +66,7 @@ type cardLogin struct {
 	// Owed is what the server does not know yet.
 	Owed            string `json:"owed,omitempty"`
 	PasswordRefused bool   `json:"passwordRefused,omitempty"`
+	Flow            string `json:"flow,omitempty"` // the server's name for the sign-in
 	// AgreedAt is when the server last accepted it. What the server said about
 	// the card before that is outdated.
 	AgreedAt time.Time `json:"agreedAt"`
@@ -192,6 +193,13 @@ func (c *Core) cardView() (cardView, bool) {
 	return v, c.isEnrolledLocked() && v.device != "" && age >= 0 && age < cardWordAge
 }
 
+// serverClock is the server's time, as far as this computer knows it.
+func (c *Core) serverClock() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return time.Now().Add(c.serverSkew)
+}
+
 // forgetCardsLocked drops what the server said about the cards. Called with mu
 // held.
 func (c *Core) forgetCardsLocked() {
@@ -304,8 +312,8 @@ func (k *cardKeeper) settle(ctx context.Context, l cardLogin) (cardAnswer, error
 	if l.Owed != owedEnd {
 		body["accessToken"], body["refreshToken"], body["idToken"] = l.Tokens.AccessToken, l.Tokens.RefreshToken, l.Tokens.IDToken
 	}
-	if l.Owed == owedSignIn && l.PasswordRefused {
-		body["passwordRefused"] = true
+	if l.Owed == owedSignIn {
+		body["flow"], body["passwordRefused"] = l.Flow, l.PasswordRefused
 	}
 	rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -499,38 +507,39 @@ func (k *cardKeeper) readQuotas(ctx context.Context, v cardView) {
 	for _, a := range v.state.ExclusiveAccounts {
 		if a.ID == v.state.ExclusiveCurrentID && v.hosting {
 			read(a.ID, cardQuotaUsual)
-		} else {
-			read(a.ID, cardQuotaIdle)
+		} else if at, err := time.Parse(time.RFC3339, a.QuotaUpdatedAt); err != nil || k.c.serverClock().Sub(at) >= cardQuotaIdle {
+			read(a.ID, cardQuotaIdle) // unless another computer has done it
 		}
 	}
 }
 
 // readQuota asks OpenAI and tells the server.
 func (k *cardKeeper) readQuota(ctx context.Context, l cardLogin) (err error) {
+	// What the server asked for before it had the answer is done with it.
 	defer func() {
-		if err != nil {
-			k.mu.Lock()
-			k.read[l.CardID] = cardReading{k.c.Now(), true}
-			k.mu.Unlock()
-		}
+		k.mu.Lock()
+		k.read[l.CardID] = cardReading{k.c.Now(), err != nil}
+		k.mu.Unlock()
 	}()
 	ask := func() (oauth.UsageResult, error) {
 		rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		return k.c.OpenAI.FetchUsageResult(rctx, l.Tokens.AccessToken, l.Tokens.AccountID, "")
 	}
+	readAt := k.c.serverClock()
 	res, err := ask()
 	var up *oauth.UpstreamError
 	if errors.As(err, &up) && up.Status == http.StatusUnauthorized {
 		// Perhaps only the access token has ended.
 		if l, err = k.renew(ctx, l); err == nil {
+			readAt = k.c.serverClock()
 			res, err = ask()
 		}
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	body := map[string]any{"id": l.CardID, "plan": res.PlanType, "quota": res.Quota}
+	body := map[string]any{"id": l.CardID, "plan": res.PlanType, "quota": res.Quota, "readAt": readAt.Unix()}
 	if err != nil {
 		body["problem"] = "额度暂时读取失败，请稍后重试"
 	}

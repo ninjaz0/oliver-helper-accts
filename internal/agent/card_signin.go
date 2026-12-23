@@ -223,7 +223,7 @@ func (k *cardKeeper) signIn(ctx context.Context, s *cardSignin) error {
 	device := k.c.cfg.DeviceID
 	k.c.mu.Unlock()
 	ui := oauth.ExtractUserInfo(b.IDToken, b.AccessToken)
-	l := cardLogin{CardID: s.CardID, DeviceID: device, Version: 1, Owed: owedSignIn, PasswordRefused: refused,
+	l := cardLogin{CardID: s.CardID, DeviceID: device, Version: 1, Owed: owedSignIn, Flow: start.Flow, PasswordRefused: refused,
 		Tokens: CodexAuthTokens{IDToken: b.IDToken, AccessToken: b.AccessToken, RefreshToken: b.RefreshToken, AccountID: cmp.Or(ui.ChatGPTAccountID, b.ChatGPTAccountID)}}
 	if !strings.EqualFold(strings.TrimSpace(ui.Email), start.Email) {
 		k.revoke(ctx, l)
@@ -287,8 +287,11 @@ func (k *cardKeeper) failSignin(ctx context.Context, flow, fault string) (any, e
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
+	k.mu.Lock()
+	remote := s.remote
+	k.mu.Unlock()
 	var answer cardAnswer
-	err := k.c.exclusiveRequest(ctx, http.MethodPost, "login/result", map[string]string{"id": s.CardID, "fault": fault}, &answer)
+	err := k.c.exclusiveRequest(ctx, http.MethodPost, "login/result", map[string]string{"id": s.CardID, "flow": remote, "fault": fault}, &answer)
 	k.mu.Lock()
 	s.Phase, s.Fault = SigninFailed, fault
 	if err != nil {
