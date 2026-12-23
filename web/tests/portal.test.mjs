@@ -234,3 +234,9 @@ test('grant and swap permissions wait for both responses and obey known stops in
   await failed;
   assert.ok(!eligibility(s, ctx).a.canSwapOut);
 });
+
+test('the sign-in page has no small print and does not point to the sign-in with the admin key', async () => {
+  const page = name => readFile(new URL('../' + name, import.meta.url), 'utf8');
+  assert.doesNotMatch(await page('index.html'), /管理密钥|自动统计本机/);
+  assert.match(await page('admin/index.html'), /管理密钥/);
+});
