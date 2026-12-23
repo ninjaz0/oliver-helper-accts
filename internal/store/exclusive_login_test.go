@@ -310,6 +310,170 @@ func TestRefusedCardWaitsForStock(t *testing.T) {
 	}
 }
 
+// The only card in stock is a bad one. Its buyer waits like everybody without
+// stock, but ahead of new orders, and keeps the full term.
+func TestOnlyCardInStockIsBad(t *testing.T) {
+	f := newShop(t)
+	s := f.st
+	f.signsIn(ClientLoginOn)
+	u, next := f.user("alice", ""), f.user("bob", "")
+	d := f.laptop(u)
+	bad := f.unseen("bad", "plus")
+	f.fund(u, 5000, 0)
+	f.fund(next, 5000, 0)
+	p := f.plus(1000)
+	o := f.buy(u, p, "")
+	f.now = f.now.Add(time.Hour)
+	later := f.buy(next, p, "")
+	if out, err := s.FailDeviceLogin(u, d, bad, "blocked"); err != nil || out.Outcome != FaultWaiting {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	f.now = f.now.Add(3 * day)
+	fresh := f.unseen("fresh", "plus")
+	exclusiveOK(t, s.DispatchShop())
+	got := f.order(o.ID)
+	if got.Status != OrderActive || got.CardID != fresh || got.ends != o.ends+3*86400 || f.card(u, d, fresh).Login != LoginRequired {
+		t.Fatalf("not delivered: %+v", got)
+	}
+	if f.order(later.ID).Status != OrderQueued {
+		t.Fatal("a new order overtook it")
+	}
+	f.signIn(u, d, fresh, "a")
+	if f.activeGrant(d) == nil {
+		t.Fatal("cannot use it")
+	}
+}
+
+// An account that worked and is gone goes to after-sales. The clock stops when
+// the login ended, not when its owner noticed.
+func TestLostAccountGoesToAftersale(t *testing.T) {
+	type world struct {
+		*shopFixture
+		user, laptop, card string
+		order              Order
+		lost               time.Time
+	}
+	begin := func(t *testing.T, fault string) *world {
+		w := &world{shopFixture: newShop(t)}
+		w.signsIn(ClientLoginOn)
+		w.user = w.shopFixture.user("alice", "")
+		w.laptop = w.shopFixture.laptop(w.user)
+		w.card = w.unseen("one", "plus")
+		w.fund(w.user, 2800, 0)
+		w.order = w.buy(w.user, w.plus(2800), "")
+		w.signIn(w.user, w.laptop, w.card, "a")
+		w.now = w.now.Add(8 * day)
+		w.lost = w.now
+		exclusiveOK(t, w.st.LoseDeviceLogin(w.user, w.laptop, w.card, 1))
+		w.now = w.now.Add(2 * day)
+		out, err := w.st.FailDeviceLogin(w.user, w.laptop, w.card, fault)
+		if err != nil || out.Outcome != FaultManual {
+			t.Fatalf("%+v, %v", out, err)
+		}
+		return w
+	}
+	for _, fault := range []string{"blocked", "missing", "plan"} {
+		w := begin(t, fault)
+		o := w.shopFixture.order(w.order.ID)
+		if a := loadExclusiveTest(t, w.st, w.card); a.Status != "fault" || a.Fault != fault || o.Status != OrderAftersale || o.Reissue || o.paused != w.lost.Unix() || w.activeGrant(w.laptop) != nil {
+			t.Fatalf("%s: %+v %+v", fault, a, o)
+		}
+		if _, err := w.st.FailDeviceLogin(w.user, w.laptop, w.card, fault); !errors.Is(err, ErrConflict) {
+			t.Fatal("reported twice", err)
+		}
+	}
+	// 20 of 28 days are left, whatever the administrator does and when.
+	t.Run("restored", func(t *testing.T) {
+		w := begin(t, "blocked")
+		w.now = w.now.Add(5 * day)
+		exclusiveOK(t, w.st.EditExclusive(w.card, ExclusiveEdit{}, "platform"))
+		if w.shopFixture.order(w.order.ID).Status != OrderAftersale {
+			t.Fatal("the clock runs before anybody can use it")
+		}
+		w.signIn(w.user, w.laptop, w.card, "b")
+		if o := w.shopFixture.order(w.order.ID); o.Status != OrderActive || o.ends != w.unix(20*day) || w.activeGrant(w.laptop) == nil {
+			t.Fatalf("%+v", o)
+		}
+	})
+	t.Run("another account", func(t *testing.T) {
+		w := begin(t, "blocked")
+		exclusiveOK(t, w.st.ReissueOrder(w.order.ID, "", "platform"))
+		w.now = w.now.Add(5 * day)
+		fresh := w.unseen("two", "plus")
+		exclusiveOK(t, w.st.DispatchShop())
+		if o := w.shopFixture.order(w.order.ID); o.Status != OrderActive || o.CardID != fresh || o.ends != w.unix(20*day) || w.shopFixture.card(w.user, w.laptop, w.card).ID != "" {
+			t.Fatalf("%+v", o)
+		}
+	})
+	t.Run("refund", func(t *testing.T) {
+		w := begin(t, "blocked")
+		w.now = w.now.Add(5 * day)
+		q, err := w.st.RefundOrder(w.order.ID, "", "platform")
+		if err != nil || q.Cash != 2000 || w.shopFixture.order(w.order.ID).Status != OrderRefunded {
+			t.Fatalf("%+v, %v", q, err)
+		}
+		w.wallet(w.user, 2000, 0)
+	})
+	t.Run("worked elsewhere", func(t *testing.T) {
+		w := &world{shopFixture: newShop(t)}
+		w.signsIn(ClientLoginOn)
+		u := w.shopFixture.user("alice", "")
+		d, other := w.shopFixture.laptop(u), w.shopFixture.laptop(u)
+		card := w.unseen("one", "plus")
+		w.fund(u, 2800, 0)
+		o := w.buy(u, w.plus(2800), "")
+		w.signIn(u, d, card, "a")
+		w.signIn(u, other, card, "b")
+		exclusiveOK(t, w.st.LoseDeviceLogin(u, d, card, 1))
+		w.now = w.now.Add(3 * day)
+		q := QuotaSnapshot{HasPrimaryWindow: true, PrimaryWindowSeconds: 18000, HasSecondaryWindow: true, SecondaryWindowSeconds: 604800}
+		_, err := w.st.SaveDeviceQuota(u, other, card, "plus", q, "")
+		exclusiveOK(t, err)
+		worked := w.now.Unix()
+		w.now = w.now.Add(day)
+		_, err = w.st.FailDeviceLogin(u, d, card, "blocked")
+		exclusiveOK(t, err)
+		if got := w.shopFixture.order(o.ID); got.paused != worked || w.activeGrant(other) != nil {
+			t.Fatalf("%+v", got)
+		}
+		// Restored while the other login still works: the same days are not
+		// given back again when the account is lost for good.
+		exclusiveOK(t, w.st.EditExclusive(card, ExclusiveEdit{}, "platform"))
+		if w.shopFixture.order(o.ID).Status != OrderActive {
+			t.Fatal("not resumed")
+		}
+		w.now = w.now.Add(day)
+		_, err = w.st.FailDeviceLogin(u, d, card, "blocked")
+		exclusiveOK(t, err)
+		if got := w.shopFixture.order(o.ID); got.paused != w.now.Unix() {
+			t.Fatalf("counted twice: %+v", got)
+		}
+	})
+	t.Run("password", func(t *testing.T) {
+		w := begin(t, "password")
+		if o := w.shopFixture.order(w.order.ID); o.Status != OrderActive || loadExclusiveTest(t, w.st, w.card).Fault != "" {
+			t.Fatalf("the owner may have changed it: %+v", o)
+		}
+		exclusiveOK(t, w.st.RequestHelp(w.order.ID, w.user, "登录不了"))
+	})
+	// Without an order there is no clock. The account is only taken out of use.
+	t.Run("assigned by hand", func(t *testing.T) {
+		f := newPoolFixture(t)
+		f.signsIn(ClientLoginOn)
+		u := exclusiveUser(t, f.st, "alice")
+		d := f.laptop(u)
+		card := f.unseen("one", "plus")
+		exclusiveOK(t, f.st.AssignExclusive(card, u, "", "platform"))
+		f.signIn(u, d, card, "a")
+		ends := loadExclusiveTest(t, f.st, card).EndsAt
+		_, err := f.st.FailDeviceLogin(u, d, card, "blocked")
+		exclusiveOK(t, err)
+		if a := loadExclusiveTest(t, f.st, card); a.Status != "fault" || a.EndsAt != ends || f.activeGrant(d) != nil {
+			t.Fatalf("%+v", a)
+		}
+	})
+}
+
 func TestWhoSignsIn(t *testing.T) {
 	f := newShop(t)
 	s := f.st

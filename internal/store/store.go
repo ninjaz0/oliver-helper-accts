@@ -203,7 +203,11 @@ type Store struct {
 	// Installed at coordinator startup. Serialize mutations through delivery
 	// so concurrent switches cannot publish their replacements out of order.
 	OnExclusiveDelivery func(ExclusiveDelivery)
-	exclusiveMu         sync.Mutex
+	// OnExclusiveWanted names a card that has to be read now, so that a computer
+	// can go on when its own one runs out. The computer does it if it has its
+	// own login.
+	OnExclusiveWanted func(device, card string, itself bool)
+	exclusiveMu       sync.Mutex
 }
 
 // Open initializes SQLite with WAL, foreign keys, and busy_timeout.
@@ -266,6 +270,7 @@ func (s *Store) initialize() error {
 	addedDispatchMode := false
 	addedUserKind := false
 	addedDeviceCard := false
+	addedAutoChosen := false
 	addedExhaustion := false
 	// Development builds created this table without the interrupted status.
 	// It holds a week of diagnostics at most and no released version has it.
@@ -281,6 +286,9 @@ func (s *Store) initialize() error {
 	addedServiceDays := false
 	// Existing tables need their columns before schema.sql installs indexes.
 	// Keep DDL, the vault check and backfill atomic even on a wrong key.
+	// Each column stands for itself, so the order does not matter. What needs data
+	// from more than one follows after schema.sql. TestUpgradeFrom060 compares the
+	// result with a new database.
 	for _, column := range append([]struct{ table, name, ddl string }{
 		{"tenants", "key_version", `ALTER TABLE tenants ADD COLUMN key_version INTEGER NOT NULL DEFAULT 1`},
 		{"tenants", "username", `ALTER TABLE tenants ADD COLUMN username TEXT NOT NULL DEFAULT ''`},
@@ -343,6 +351,7 @@ func (s *Store) initialize() error {
 		{"exclusive_accounts", "login_note", `ALTER TABLE exclusive_accounts ADD COLUMN login_note TEXT NOT NULL DEFAULT ''`},
 		{"exclusive_accounts", "has_inbox", `ALTER TABLE exclusive_accounts ADD COLUMN has_inbox INTEGER NOT NULL DEFAULT 0`},
 		{"tenants", "insider", `ALTER TABLE tenants ADD COLUMN insider INTEGER NOT NULL DEFAULT 0`},
+		{"exclusive_accounts", "quota_due_at", `ALTER TABLE exclusive_accounts ADD COLUMN quota_due_at INTEGER NOT NULL DEFAULT 0`},
 		{"devices", "client_login", `ALTER TABLE devices ADD COLUMN client_login INTEGER NOT NULL DEFAULT 0`},
 		{"shop_orders", "auto_replaced", `ALTER TABLE shop_orders ADD COLUMN auto_replaced INTEGER NOT NULL DEFAULT 0`},
 	}, accessHealthColumns...) {
@@ -363,6 +372,9 @@ func (s *Store) initialize() error {
 			}
 			if column.table == "tenants" && column.name == "user_kind" {
 				addedUserKind = true
+			}
+			if column.name == "exclusive_auto_chosen" {
+				addedAutoChosen = true
 			}
 			if column.name == "service_days" {
 				addedServiceDays = true
@@ -482,6 +494,11 @@ func (s *Store) initialize() error {
 	if addedDeviceCard {
 		if _, err := tx.Exec(`UPDATE devices SET exclusive_current_id=(SELECT exclusive_current_id FROM tenants t WHERE t.id=devices.tenant_id)
 			WHERE status='active' AND tenant_id IN (SELECT id FROM tenants WHERE user_kind='exclusive')`); err != nil {
+			return err
+		}
+	}
+	if addedAutoChosen {
+		if err := s.migrateExclusiveAuto(tx, s.now().Unix()); err != nil {
 			return err
 		}
 	}

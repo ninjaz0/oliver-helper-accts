@@ -527,11 +527,15 @@ func TestExclusiveExpiryScanPrefersAvailableCard(t *testing.T) {
 	if err := s.SetExclusiveAutoSwitch(tenant, true, "tenant"); err != nil {
 		t.Fatal(err)
 	}
-	f.advance(time.Minute)
-	if ids, err := s.ExclusiveDue(60, 600); err != nil || len(ids) != 3 {
-		t.Fatal(ids, err)
+	// Automatic switching does not make every card due sooner.
+	for after, want := range map[time.Duration]int{9 * time.Minute: 0, 10 * time.Minute: 3} {
+		s.SetClock(func() time.Time { return f.clock().Add(after) })
+		if ids, err := s.ExclusiveDue(60, 600); err != nil || len(ids) != want {
+			t.Fatal(after, ids, err)
+		}
 	}
-	f.advance(24*time.Hour - time.Minute)
+	s.SetClock(f.clock)
+	f.advance(24 * time.Hour)
 	sample(b, 100)
 	sample(c, 0)
 	f.coord.runExpiryPass(t.Context())

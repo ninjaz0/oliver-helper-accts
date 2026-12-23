@@ -714,6 +714,8 @@ func TestExclusivePreferencesPermissionsAndImmediateSwitch(t *testing.T) {
 			}
 		}
 	}
+	// The second card switched it on.
+	exclusiveRequest(t, f, "PUT", auto, "alice", map[string]any{"enabled": false}, 200)
 	out := exclusiveRequest(t, f, "POST", current, "alice", map[string]any{"id": a, "deviceId": mac}, 200)
 	if out["currentId"] != a || out["deviceId"] != mac || out["ok"] != true {
 		t.Fatal(out)

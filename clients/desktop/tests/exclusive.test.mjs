@@ -448,7 +448,7 @@ test('unverified zero is distinct from confirmed exhaustion', () => {
 test('a stale zero and a partial Plus sample are marked for verification', () => {
   const now = Date.now();
   const quota = [{ seconds: 18000, remaining: 0 }, { seconds: 604800, remaining: 40 }];
-  assert.equal(exclusiveExhausted({ ...plus(), quota, quotaUpdatedAt: at(-61000) }, now), false);
+  assert.equal(exclusiveExhausted({ ...plus(), quota, quotaUpdatedAt: at(-46 * 60000) }, now), false);
   assert.equal(exclusiveExhausted({ ...plus(), quota: quota.slice(0, 1) }, now), false);
   assert.equal(exclusiveExhausted({ ...plus(), quota }, now), true);
 });

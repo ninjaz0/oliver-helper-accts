@@ -533,6 +533,9 @@ func TestExclusivePersonalSwitchHoldsDevice(t *testing.T) {
 func TestExclusiveSelectionStartsIdleDevice(t *testing.T) {
 	g, ids := newExclusiveGateway(t, "first", "second")
 	a, b := ids[0], ids[1]
+	if err := g.db.SetExclusiveAutoSwitch(g.tenant, false, "tenant"); err != nil {
+		t.Fatal(err)
+	}
 	g.signIn(t, a)
 	g.wait(t, a, "first")
 	g.waitAck(t, a)

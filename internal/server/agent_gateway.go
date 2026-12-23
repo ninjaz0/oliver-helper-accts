@@ -356,7 +356,7 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		resp["exclusiveAllExhausted"] = state.ExclusiveAllExhausted
 		resp["exclusiveAccounts"] = state.ExclusiveAccounts
 		resp["exclusiveClientLogin"] = state.ExclusiveClientLogin
-		if wanted := s.coord.WantedQuotas(state.ExclusiveAccounts); len(wanted) > 0 {
+		if wanted := s.coord.WantedQuotas(state); len(wanted) > 0 {
 			resp["exclusiveQuotaWanted"] = wanted
 		}
 	}

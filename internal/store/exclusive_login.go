@@ -488,7 +488,7 @@ func (s *Store) LoseDeviceLogin(tenant, device, card string, version int64) erro
 		return conflict("login_outdated", "服务器有更新的登录，请先取回")
 	}
 	now := s.Now().Unix()
-	if err = requireOne(tx.Exec(`UPDATE exclusive_logins SET state='broken',enc_tokens=NULL,rt_fingerprint='',end_reason='OpenAI 不再接受这份登录' WHERE id=? AND state='active'`, id)); err != nil {
+	if err = requireOne(tx.Exec(`UPDATE exclusive_logins SET state='broken',enc_tokens=NULL,rt_fingerprint='',end_reason='OpenAI 不再接受这份登录',lost_at=? WHERE id=? AND state='active'`, now, id)); err != nil {
 		return err
 	}
 	if err = s.recordAuditTx(tx, tenant, DeviceOwner(device), "exclusive.device_lost", "exclusive", card, "电脑上的登录已失效，等待重新登录", now); err != nil {
@@ -527,17 +527,7 @@ func (s *Store) SaveDeviceQuota(tenant, device, card, plan string, q QuotaSnapsh
 	} else if r := []rune(problem); len(r) > 60 {
 		problem = string(r[:60])
 	}
-	sample, raw := "", ""
-	if problem == "" {
-		encoded, err := json.Marshal(windows)
-		if err != nil {
-			return false, err
-		}
-		sample, raw = NewID("sample"), string(encoded)
-	}
-	if err = requireOne(tx.Exec(`UPDATE exclusive_accounts SET quota_error=?1,sample_id=?2,checked_at=?3,
- quota_json=CASE WHEN ?2<>'' THEN ?4 ELSE quota_json END,quota_updated_at=CASE WHEN ?2<>'' THEN ?3 ELSE quota_updated_at END WHERE id=?5`,
-		s.sanitizeText(problem), sample, now, raw, card)); err != nil {
+	if err = a.saveReadingTx(tx, windows, s.sanitizeText(problem), now); err != nil {
 		return false, err
 	}
 	if _, err = tx.Exec(`UPDATE exclusive_logins SET used_at=? WHERE card_id=? AND device_id=? AND state='active'`, now, card, device); err != nil {
@@ -567,8 +557,13 @@ type FaultOutcome struct {
 	CardID string `json:"id,omitempty"`
 }
 
+// lostFaults say that the account itself is gone. The others can also mean that
+// its owner changed something.
+var lostFaults = map[string]bool{"blocked": true, "missing": true, "plan": true}
+
 // FailDeviceLogin records that an account cannot be signed in to. A card that
-// has never worked is replaced on the spot, once per order.
+// has never worked is replaced on the spot, once per order. One that worked and
+// is gone waits for the administrator, and its clock stops.
 func (s *Store) FailDeviceLogin(tenant, device, card, fault string) (FaultOutcome, error) {
 	note, known := faultNotes[fault]
 	if !known {
@@ -589,6 +584,25 @@ func (s *Store) FailDeviceLogin(tenant, device, card, fault string) (FaultOutcom
 	out := FaultOutcome{Outcome: FaultManual}
 	if err = s.recordAuditTx(tx, tenant, actor, "exclusive.login_failed", "exclusive", card, note, now); err != nil {
 		return out, err
+	}
+	if a.VerifiedAt != "" && lostFaults[fault] {
+		if _, err = tx.Exec(`UPDATE exclusive_accounts SET fault=?,fault_at=?,fault_count=fault_count+1,login_note=? WHERE id=?`, fault, now, note, card); err != nil {
+			return out, err
+		}
+		// Its owner lost the time since this computer's login ended, unless the
+		// account worked somewhere after that.
+		var lost, worked int64
+		if err = tx.QueryRow(`SELECT COALESCE(max(CASE WHEN device_id=? AND state='broken' THEN lost_at END),0),COALESCE(max(created_at),0) FROM exclusive_logins WHERE card_id=?`, device, card).Scan(&lost, &worked); err != nil {
+			return out, err
+		}
+		since := now
+		if lost > 0 {
+			since = min(max(lost, worked, a.sampledAt), now)
+		}
+		if err = pauseOrderTx(tx, card, note, since, now); err != nil {
+			return out, err
+		}
+		return out, s.commitExclusive(tx, tenant, "", true)
 	}
 	if a.VerifiedAt != "" {
 		// It worked before. The owner may have changed the password, and other
@@ -613,7 +627,7 @@ func (s *Store) FailDeviceLogin(tenant, device, card, fault string) (FaultOutcom
 		return out, err
 	}
 	if replaced {
-		if err = pauseOrderTx(tx, card, note, now); err != nil {
+		if err = pauseOrderTx(tx, card, note, now, now); err != nil {
 			return out, err
 		}
 		return out, s.commitExclusive(tx, tenant, "", true)
@@ -669,7 +683,7 @@ func (s *Store) ConfirmFault(card, fault string) error {
 	if _, err = tx.Exec(`UPDATE exclusive_accounts SET fault=?,fault_at=?,login_note=? WHERE id=?`, fault, now, note, card); err != nil {
 		return err
 	}
-	if err = pauseOrderTx(tx, card, note, now); err != nil {
+	if err = pauseOrderTx(tx, card, note, now, now); err != nil {
 		return err
 	}
 	if err = s.recordAuditTx(tx, a.TenantID, "scheduler", "exclusive.fault", "exclusive", card, note, now); err != nil {
@@ -1020,17 +1034,35 @@ func (s *Store) OwnLogins(card string) ([]OwnLogin, error) {
 func (s *Store) SaveOwnQuota(l OwnLogin, q QuotaSnapshot, problem string) error {
 	now := s.Now().Unix()
 	windows, reason := exclusiveWindows(l.Plan, q, now)
-	problem = cmp.Or(problem, reason)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	a, err := scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=?`, l.CardID), now)
+	if err != nil {
+		return err
+	}
+	if err = a.saveReadingTx(tx, windows, cmp.Or(problem, reason), now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// saveReadingTx stores what a computer's login has shown. a is the card before
+// that.
+func (a *ExclusiveCard) saveReadingTx(tx *sql.Tx, windows []ExclusiveWindow, problem string, now int64) error {
+	var due int64
 	sample, raw := "", ""
 	if problem == "" {
 		encoded, err := json.Marshal(windows)
 		if err != nil {
 			return err
 		}
-		sample, raw = NewID("sample"), string(encoded)
+		sample, raw, due = NewID("sample"), string(encoded), a.nextReading(windows, now)
 	}
-	return requireOne(s.db.Exec(`UPDATE exclusive_accounts SET quota_error=?1,sample_id=?2,checked_at=?3,
- quota_json=CASE WHEN ?2<>'' THEN ?4 ELSE quota_json END,quota_updated_at=CASE WHEN ?2<>'' THEN ?3 ELSE quota_updated_at END WHERE id=?5`, problem, sample, now, raw, l.CardID))
+	return requireOne(tx.Exec(`UPDATE exclusive_accounts SET quota_error=?1,sample_id=?2,checked_at=?3,quota_due_at=?4,
+ quota_json=CASE WHEN ?2<>'' THEN ?5 ELSE quota_json END,quota_updated_at=CASE WHEN ?2<>'' THEN ?3 ELSE quota_updated_at END WHERE id=?6`, problem, sample, now, due, raw, a.ID))
 }
 
 // RenewOwnLogin stores what the server got when it renewed a computer's login

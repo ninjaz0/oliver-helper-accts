@@ -585,7 +585,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 			return snap, err
 		}
 		ds.ExclusiveCurrentID = choice.current
-		ds.ExclusiveAllExhausted = auto && choice.exhausted()
+		ds.ExclusiveAllExhausted = auto && choice.exhausted
 		ds.ExclusiveNeedsLogin = choice.locked
 		if ds.ExclusiveCurrentID == "" {
 			continue
