@@ -186,9 +186,7 @@ func (s *Store) PromoteClient(build int, version string, systems []string, untes
 		if err != nil {
 			return err
 		}
-		worked := 0
 		for _, t := range trials {
-			worked += t.Updated
 			if t.Updated > 0 || !slices.Contains(systems, t.OS) {
 				continue
 			}
@@ -200,7 +198,11 @@ func (s *Store) PromoteClient(build int, version string, systems []string, untes
 				return fmt.Errorf("%w: 内测用户没有能自动更新的 %s 电脑，请确认后再转为正式版", ErrInvalid, name)
 			}
 		}
-		if worked == 0 {
+		var worked bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM client_devices WHERE result='updated' AND result_build=?)`, build).Scan(&worked); err != nil {
+			return err
+		}
+		if !worked {
 			return fmt.Errorf("%w: 还没有电脑成功更新到这个测试版", ErrInvalid)
 		}
 		c.Prev, c.All, c.AllAt = c.All, build, s.Now().Unix()
