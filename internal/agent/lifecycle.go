@@ -388,7 +388,7 @@ func (c *Core) verifyFiles(d *Daemon) error {
 	for _, h := range c.lifeHomes() {
 		a, b, err := readHome(h)
 		m, me := ReadMarker(h)
-		if err == nil && errors.Is(me, os.ErrNotExist) && c.acceptsBaseline(h, a, b, st) && (st.OfflineWiped || st.GrantID == "" || !slices.Contains(d.Writer.TargetHomes(st.Mode), h)) {
+		if err == nil && errors.Is(me, os.ErrNotExist) && (c.acceptsBaseline(h, a, b, st) || c.staysOwn(a, st)) && (st.OfflineWiped || st.GrantID == "" || !slices.Contains(d.Writer.TargetHomes(st.Mode), h)) {
 			continue
 		}
 		if err == nil && me == nil && m.Phase == phaseManaged && !st.OfflineWiped && isProvenOwnedByGrant(m, a, st) && m.acceptsConfig(b) {
@@ -563,7 +563,7 @@ func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpS
 	m, err := ReadMarker(h)
 	b, recorded := c.life.Baselines[h]
 	if errors.Is(err, os.ErrNotExist) {
-		if !c.isLocalLogin(auth, *st) {
+		if !c.isLocalLogin(auth, *st) && !c.staysOwn(auth, *st) {
 			return unknown
 		}
 		// Whatever the person does with an own login that stays is all right.
@@ -742,6 +742,13 @@ func (c *Core) keepSignIn(h string, d *Daemon, st *LocalState, auth, cfg []byte)
 	}
 	c.returnKept()
 	return nil
+}
+
+// staysOwn reports a home that is left to the person until the lease is settled.
+// They may change the login at any moment, even while this reads it, as long as
+// it is not the lease that comes back.
+func (c *Core) staysOwn(auth []byte, st LocalState) bool {
+	return c.keptLogin() && (!json.Valid(auth) || c.isLocalLogin(auth, st))
 }
 
 func (c *Core) keptLogin() bool { return c.life.PendingReturn != nil && c.life.PendingReturn.Kept }
