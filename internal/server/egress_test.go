@@ -99,8 +99,7 @@ type exitDevice struct {
 	egress.SessionResponse
 }
 
-// primary is the enrolled device of the fixture. It uses a client certificate
-// on the agent listener.
+// primary is the device of the fixture.
 func (e *egressEnv) primary() *exitDevice {
 	return &exitDevice{e: e, id: e.device.ID, do: e.client.Do}
 }
