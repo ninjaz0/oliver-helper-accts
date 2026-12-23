@@ -136,6 +136,11 @@ func (c *Coordinator) readOwnQuota(ctx context.Context, l store.OwnLogin) error 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if blocked(err) {
+			if stands, err := c.store.ConfirmFault(l, "blocked"); err != nil || !stands {
+				return err
+			}
+		}
 		return c.store.SaveOwnQuota(l, res.Quota, "额度暂时读取失败，请稍后重试")
 	}
 	if res.PlanType != "" && store.ExclusivePlan(res.PlanType) != l.Plan {
@@ -186,6 +191,12 @@ func (c *Coordinator) RenewOwnLogin(ctx context.Context, card, login, actor stri
 		exchange, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
 		defer cancel()
 		res, err := c.oauth.Refresh(exchange, l.Bundle.RefreshToken, "")
+		if blocked(err) {
+			if _, err := c.store.ConfirmFault(l, "blocked"); err != nil {
+				return err
+			}
+			return fmt.Errorf("%w: %s", store.ErrConflict, store.NoteBlocked)
+		}
 		if errors.Is(err, oauth.ErrTerminalAuth) {
 			if err := c.store.LoseDeviceLogin(l.TenantID, l.DeviceID, card, l.Version); err != nil {
 				return err
@@ -397,6 +408,9 @@ func (c *Coordinator) checkExclusiveLocked(ctx context.Context, id string, mayRe
 			res, err := c.oauth.Refresh(exchange, b.RefreshToken, "")
 			cancel()
 			if err != nil {
+				if blocked(err) {
+					return fail(store.NoteBlocked, true)
+				}
 				if errors.Is(err, oauth.ErrTerminalAuth) {
 					return fail("授权已失效，请重新授权", true)
 				}
@@ -434,6 +448,9 @@ func (c *Coordinator) checkExclusiveLocked(ctx context.Context, id string, mayRe
 		if err != nil {
 			if errors.Is(ctx.Err(), context.Canceled) {
 				return context.Canceled
+			}
+			if blocked(err) {
+				return fail(store.NoteBlocked, true)
 			}
 			var up *oauth.UpstreamError
 			if errors.As(err, &up) && up.Status == http.StatusUnauthorized {

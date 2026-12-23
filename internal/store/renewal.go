@@ -54,6 +54,18 @@ func renewalPendingSQL(o, now string) string {
  AND (rp.status='aftersale' OR rp.status='active' AND rp.ends_at>` + now + `+` + fmt.Sprint(handoverLead) + `)))`
 }
 
+// cardRenewalSQL is true for a row of exclusive_accounts whose order has a paid
+// renewal.
+const cardRenewalSQL = `EXISTS(SELECT 1 FROM shop_orders co JOIN shop_orders cr ON cr.parent_id=co.id AND cr.status='queued'
+ WHERE co.card_id=exclusive_accounts.id AND co.status IN ('active','aftersale'))`
+
+// cardStandsSQL is true for a card (alias x) that its owner has besides others.
+// One in after-sales does not count, nor one whose order was closed because its
+// successor is here already. Renewals of the old kind closed at once as well,
+// but there the order that they extended still runs.
+const cardStandsSQL = `NOT EXISTS(SELECT 1 FROM shop_orders o WHERE o.card_id=x.id AND o.status='aftersale')
+ AND (NOT EXISTS(SELECT 1 FROM shop_orders o WHERE o.card_id=x.id AND o.status='ended') OR EXISTS(SELECT 1 FROM shop_orders o WHERE o.card_id=x.id AND o.status='active'))`
+
 // orderWaitsSQL is true for an order (alias o) that would take a card now.
 func orderWaitsSQL(o, now string) string {
 	return `(` + o + `.status='aftersale' AND ` + o + `.reissue=1 OR ` + o + `.status='queued' AND ` + o + `.effect IN ('exclusive','exclusive_renew') AND NOT ` + renewalPendingSQL(o, now) + `)`
@@ -208,19 +220,17 @@ func followCardTx(tx *sql.Tx, tenant, from, to, reason string, now int64) error 
 // administrator, who is not bound by them.
 func (s *Store) loseOrderTx(tx *sql.Tx, card, note string, lost bool, now int64) (FaultOutcome, error) {
 	out := FaultOutcome{Outcome: FaultManual}
-	if err := pauseOrderTx(tx, card, note, now); err != nil || !lost {
+	// An order that waited before is in somebody's hands, whether or not the
+	// switch has been turned on since.
+	id, err := pauseOrderTx(tx, card, note, now)
+	if err != nil || id == "" || !lost {
 		return out, err
 	}
 	set, err := shopSettings(tx)
 	if err != nil || !set.AutoReissue {
 		return out, err
 	}
-	// Only an order that was stopped right now. One that waited before the
-	// switch was turned on is in somebody's hands.
-	o, err := scanOrder(tx.QueryRow(`SELECT `+orderColumns+` FROM shop_orders o WHERE o.card_id=? AND o.status='aftersale' AND o.reissue=0 AND o.paused_at=?`, card, now))
-	if errors.Is(err, ErrNotFound) {
-		return out, nil
-	}
+	o, err := orderTx(tx, id)
 	if err != nil {
 		return out, err
 	}

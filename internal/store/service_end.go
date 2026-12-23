@@ -30,11 +30,11 @@ func (s *Store) EndServerLogin(card string) (bool, error) {
 	}
 	defer tx.Rollback()
 	now := s.Now().Unix()
-	var tenant, fp, account, user, plan string
+	var tenant, fp, account, user string
 	var sealed []byte
 	var expires int64
-	err = tx.QueryRow(`SELECT tenant_id,enc_tokens,rt_fingerprint,chatgpt_account_id,chatgpt_user_id,plan_type,at_expires_at FROM exclusive_accounts WHERE id=? AND `+endedServerLoginSQL, card, now, now-revokeWindow).
-		Scan(&tenant, &sealed, &fp, &account, &user, &plan, &expires)
+	err = tx.QueryRow(`SELECT tenant_id,enc_tokens,rt_fingerprint,chatgpt_account_id,chatgpt_user_id,at_expires_at FROM exclusive_accounts WHERE id=? AND `+endedServerLoginSQL, card, now, now-revokeWindow).
+		Scan(&tenant, &sealed, &fp, &account, &user, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -50,8 +50,8 @@ func (s *Store) EndServerLogin(card string) (bool, error) {
 			return false, err
 		}
 		// No computer: the server was the one that signed in.
-		if _, err = tx.Exec(`INSERT INTO exclusive_logins(id,card_id,device_id,tenant_id,version,state,enc_tokens,rt_fingerprint,chatgpt_account_id,chatgpt_user_id,plan_type,at_expires_at,created_at,uploaded_at,ended_at,end_reason,revoke_status,next_attempt_at)
- VALUES(?1,?2,'',?3,1,'ending',?4,?5,?6,?7,?8,?9,?10,?10,?10,'服务已结束','pending',?10)`, id, card, tenant, sealed, fp, account, user, plan, expires, now); err != nil {
+		if _, err = tx.Exec(`INSERT INTO exclusive_logins(id,card_id,device_id,tenant_id,version,state,enc_tokens,rt_fingerprint,chatgpt_account_id,chatgpt_user_id,at_expires_at,created_at,uploaded_at,ended_at,end_reason,revoke_status,next_attempt_at)
+ VALUES(?1,?2,'',?3,1,'ending',?4,?5,?6,?7,?8,?9,?9,?9,'服务已结束','pending',?9)`, id, card, tenant, sealed, fp, account, user, expires, now); err != nil {
 			return false, err
 		}
 	}

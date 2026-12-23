@@ -742,6 +742,7 @@ func (c *Coordinator) runExpiryPass(ctx context.Context) {
 	} else if ended {
 		c.WakeRevocations()
 	}
+	c.endServerLogins()
 	c.ReconcileManagedTenants(ctx)
 }
 

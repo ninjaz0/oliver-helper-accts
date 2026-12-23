@@ -950,3 +950,183 @@ func TestAutoReissueLimits(t *testing.T) {
 	}
 	alerts(1)
 }
+
+// ---------- the ways in which an account gets lost ----------
+
+func TestEveryWayToLoseAnAccount(t *testing.T) {
+	plain := QuotaSnapshot{}
+	for _, tc := range []struct {
+		name string
+		mode string
+		lose func(f *shopFixture, u, d, card string) error
+		lost bool
+	}{
+		{"a computer is told that it is blocked", ClientLoginOn, func(f *shopFixture, u, d, card string) error {
+			_, err := f.refuse(u, d, card, "blocked")
+			return err
+		}, true},
+		{"a computer finds another plan", ClientLoginOn, func(f *shopFixture, u, d, card string) error {
+			_, err := f.refuse(u, d, card, "plan")
+			return err
+		}, true},
+		{"a password does not work any more", ClientLoginOn, func(f *shopFixture, u, d, card string) error {
+			_, err := f.refuse(u, d, card, "password")
+			return err
+		}, false},
+		{"the server asks with a computer's login", ClientLoginOn, func(f *shopFixture, u, d, card string) error {
+			l, err := f.st.OwnLogins(card)
+			if err == nil {
+				_, err = f.st.ConfirmFault(l[0], "plan")
+			}
+			return err
+		}, true},
+		{"the server finds another plan", ClientLoginOff, func(f *shopFixture, _, _, card string) error {
+			_, err := f.st.SaveExclusiveQuota(loadExclusiveTest(f.t, f.st, card), "free", plain, "", true)
+			return err
+		}, true},
+		{"the server is told that it is blocked", ClientLoginOff, func(f *shopFixture, _, _, card string) error {
+			_, err := f.st.SaveExclusiveQuota(loadExclusiveTest(f.t, f.st, card), "", plain, NoteBlocked, true)
+			return err
+		}, true},
+		{"the server's login stopped working", ClientLoginOff, func(f *shopFixture, _, _, card string) error {
+			_, err := f.st.SaveExclusiveQuota(loadExclusiveTest(f.t, f.st, card), "", plain, "授权已失效，请重新授权", true)
+			return err
+		}, false},
+	} {
+		for _, on := range []bool{false, true} {
+			t.Run(fmt.Sprint(tc.name, on), func(t *testing.T) {
+				f := newShop(t)
+				f.signsIn(tc.mode)
+				f.autoReissue(on, 5)
+				u := f.user("alice", "")
+				d := f.laptop(u)
+				f.fund(u, 1000, 0)
+				one := f.readyCard("one", "plus").ID
+				o := f.buy(u, f.plus(1000), "")
+				if tc.mode == ClientLoginOn {
+					f.signIn(u, d, one, "a")
+				}
+				two := f.readyCard("two", "plus").ID
+				f.now = f.now.Add(9*day + 3*time.Second)
+				exclusiveOK(t, tc.lose(f, u, d, one))
+				got := f.order(o.ID)
+				switch {
+				case tc.lost && on:
+					f.is(o.ID, OrderActive, two, o.started, o.ends)
+					if got.AutoReissues != 1 || loadExclusiveTest(t, f.st, one).Status == "assigned" {
+						t.Fatalf("%+v", got)
+					}
+				case tc.lost || tc.mode == ClientLoginOff:
+					if got.Status != OrderAftersale || got.CardID != one || got.paused != f.unix(0) || got.AutoReissues != 0 || loadExclusiveTest(t, f.st, two).TenantID != "" {
+						t.Fatalf("%+v", got)
+					}
+				default:
+					f.is(o.ID, OrderActive, one, o.started, o.ends)
+				}
+				// Hearing it again changes nothing.
+				f.now = f.now.Add(time.Minute)
+				_ = tc.lose(f, u, d, one)
+				if again := f.order(o.ID); again != got {
+					t.Fatalf("%+v\n%+v", got, again)
+				}
+			})
+		}
+	}
+}
+
+func TestHandoverIsNotASecondAccount(t *testing.T) {
+	f, u, _, o, _ := renewed(t)
+	auto := func() (on bool) {
+		exclusiveOK(t, f.st.db.QueryRow(`SELECT exclusive_auto_switch FROM tenants WHERE id=?`, u).Scan(&on))
+		return on
+	}
+	f.now = time.Unix(o.ends, 0).Add(-lead)
+	f.readyCard("two", "plus")
+	f.dispatch()
+	if auto() {
+		t.Fatal("switched on by a renewal")
+	}
+	// Really a second one, while the first two overlap.
+	f.readyCard("three", "plus")
+	f.buy(u, f.plus(1000), "")
+	if !auto() {
+		t.Fatal("two accounts, and the switch stays off")
+	}
+}
+
+// The choice of another account is not undone by a renewal.
+func TestRenewalLeavesOtherChoicesAlone(t *testing.T) {
+	f, u, d, o, r := renewed(t)
+	other := f.readyCard("other", "plus").ID
+	f.buy(u, f.plus(1000), "")
+	exclusiveOK(t, f.st.SetExclusiveAutoSwitch(u, false, "tenant"))
+	exclusiveOK(t, f.st.SetExclusiveCurrent(u, d, other, "tenant"))
+	f.now = time.Unix(o.ends, 0).Add(-lead)
+	two := f.readyCard("two", "plus").ID
+	f.dispatch()
+	f.is(r.ID, OrderActive, two, o.ends, o.ends+28*86400)
+	if f.current(d) != other {
+		t.Fatal(f.current(d))
+	}
+}
+
+// Where the owner signs in, the old account stays until that is done.
+func TestRenewalWaitsForTheSignIn(t *testing.T) {
+	f := newShop(t)
+	f.signsIn(ClientLoginOn)
+	u := f.user("alice", "")
+	d := f.laptop(u)
+	f.fund(u, 2000, 0)
+	one := f.unseen("one", "plus")
+	o := f.buy(u, f.plus(1000), "")
+	f.signIn(u, d, one, "a")
+	exclusiveOK(t, f.st.SetExclusiveCurrent(u, d, one, "device:"+d))
+	r := f.buy(u, f.renewal(900), o.ID)
+	f.now = time.Unix(o.ends, 0).Add(-lead)
+	two := f.unseen("two", "plus")
+	exclusiveOK(t, f.st.DispatchShop())
+	f.is(r.ID, OrderActive, two, o.ends, o.ends+28*86400)
+	if f.current(d) != one {
+		t.Fatal("lost the old account before the new one works")
+	}
+	f.signIn(u, d, two, "b")
+	exclusiveOK(t, f.st.SetExclusiveCurrent(u, d, two, "device:"+d))
+	if f.current(d) != two {
+		t.Fatal("not on the new account")
+	}
+}
+
+func TestCardSaysThatItIsRenewed(t *testing.T) {
+	f, _, _, o, r := renewed(t)
+	shown := func(want bool) {
+		t.Helper()
+		if a := loadExclusiveTest(t, f.st, o.CardID); a.Renewed != want {
+			t.Fatalf("%+v", a)
+		}
+	}
+	shown(true)
+	f.breakCard(o.CardID)
+	shown(true)
+	f.relogin(o.CardID)
+	f.now = time.Unix(f.order(o.ID).ends, 0).Add(-lead)
+	shown(false) // its turn has come, but there is no card
+	f.now = f.now.Add(-time.Second)
+	shown(true)
+	exclusiveOK(t, f.st.CancelOrder(r.ID, "", "platform", ""))
+	shown(false)
+}
+
+// A card whose login was revoked can be sold again like a new one.
+func TestRestockAfterTheLoginWasRevoked(t *testing.T) {
+	f, _, _, o, _ := renewed(t)
+	f.signsIn(ClientLoginOn)
+	f.now = time.Unix(o.ends, 0)
+	did, err := f.st.EndServerLogin(o.CardID)
+	if !did || err != nil {
+		t.Fatal(did, err)
+	}
+	exclusiveOK(t, f.st.EditExclusive(o.CardID, ExclusiveEdit{Password: "another password"}, "platform"))
+	if a := loadExclusiveTest(t, f.st, o.CardID); a.Status != "ready" || a.ServerLogin != "" || !a.CanAssign {
+		t.Fatalf("%+v", a)
+	}
+}

@@ -717,21 +717,21 @@ func (s *Store) CompleteOrder(id, note, actor string) error {
 }
 
 // pauseOrderTx stops the clock of the order behind a card that failed, from now
-// on. Whatever arrives about the account later does not change that.
-func pauseOrderTx(tx *sql.Tx, card, note string, now int64) error {
-	var id string
-	err := tx.QueryRow(`UPDATE shop_orders SET status='aftersale',paused_at=? WHERE card_id=? AND status='active' AND ends_at>? RETURNING id`, now, card, now).Scan(&id)
+// on. Whatever arrives about the account later does not change that. It returns
+// the order that it stopped, if any.
+func pauseOrderTx(tx *sql.Tx, card, note string, now int64) (id string, err error) {
+	err = tx.QueryRow(`UPDATE shop_orders SET status='aftersale',paused_at=? WHERE card_id=? AND status='active' AND ends_at>? RETURNING id`, now, card, now).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return "", nil
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 	// The card must stay open to a new login until the order is settled.
 	if _, err = tx.Exec(`UPDATE exclusive_accounts SET ends_at=? WHERE id=?`, int64(stockEndsAt), card); err != nil {
-		return err
+		return "", err
 	}
-	return orderEventTx(tx, id, OrderAftersale, "system", cmp.Or(note, "账号需要处理")+"，剩余时间已暂停", now)
+	return id, orderEventTx(tx, id, OrderAftersale, "system", cmp.Or(note, "账号需要处理")+"，剩余时间已暂停", now)
 }
 
 // resumeOrdersTx starts the clock again for the paused orders of a user whose

@@ -194,6 +194,8 @@ type ExclusiveCard struct {
 	// Login says how the card reaches the computer that asks, see reach.
 	Login        string `json:"login,omitempty"`
 	LoginVersion int64  `json:"loginVersion,omitempty"`
+	// Renewed: a paid renewal brings another account when this one ends.
+	Renewed bool `json:"renewed,omitempty"`
 	// VerifiedAt is empty until somebody has signed in to the card.
 	VerifiedAt string `json:"verifiedAt,omitempty"`
 	// Fault is why OpenAI refused the account itself.
@@ -285,7 +287,7 @@ generation,at_expires_at,authorized_at,needs_relogin,quota_json,quota_updated_at
 checked_at,quota_due_at,quota_read_ms,verified_at,fault,fault_at,fault_count,login_note,has_inbox,` + clientLoginModeSQL + `,
 COALESCE((SELECT t.insider FROM tenants t WHERE t.id=exclusive_accounts.tenant_id),0),
 EXISTS(SELECT 1 FROM exclusive_logins WHERE exclusive_logins.card_id=exclusive_accounts.id AND exclusive_logins.tenant_id=exclusive_accounts.tenant_id
- AND exclusive_logins.state='active' AND ` + loginHolderSQL + `),service_started_at`
+ AND exclusive_logins.state='active' AND ` + loginHolderSQL + `),service_started_at,` + cardRenewalSQL
 
 func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCard, error) {
 	var a ExclusiveCard
@@ -293,13 +295,15 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 	var raw string
 	var insider bool
 	err := row.Scan(&a.ID, &a.Email, &a.PlanType, &a.TenantID, &created, &ends, &a.AccountID, &a.UserID, &a.Generation, &a.ATExpiresAt, &a.AuthorizedAt, &a.relogin, &raw, &sampled, &a.QuotaError, &a.SampleID, &a.ServiceDays,
-		&a.checkedAt, &a.dueAt, &a.readMs, &verified, &a.Fault, &faultAt, &a.faultCount, &a.LoginNote, &a.HasInbox, &a.mode, &insider, &a.computers, &a.startedAt)
+		&a.checkedAt, &a.dueAt, &a.readMs, &verified, &a.Fault, &faultAt, &a.faultCount, &a.LoginNote, &a.HasInbox, &a.mode, &insider, &a.computers, &a.startedAt, &a.Renewed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, ErrNotFound
 	}
 	if err != nil {
 		return a, err
 	}
+	// Without stock in the last minutes, the service is about to stop.
+	a.Renewed = a.Renewed && ends > now+handoverLead
 	a.sampledAt, a.endsUnix, a.hasSample, a.failed, a.now = sampled, ends, a.SampleID != "", a.QuotaError != "", now
 	a.CreatedAt, a.EndsAt, a.QuotaUpdatedAt = FormatTime(created), serviceEnd(ends), FormatTime(sampled)
 	a.VerifiedAt, a.FaultAt = FormatTime(verified), FormatTime(faultAt)
@@ -613,12 +617,16 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 	}
 	switch {
 	case relogin && a.Status == "needs_relogin":
-		if err = pauseOrderTx(tx, a.ID, problem, now); err != nil {
+		if _, err = s.loseOrderTx(tx, a.ID, problem, other || problem == NoteBlocked, now); err != nil {
 			return false, err
 		}
 	case other && a.Status == "assigned":
 		// Computers go on without the server's login, but not with another plan.
 		if err = s.faultTx(tx, a, "plan", now); err != nil {
+			return false, err
+		}
+	case relogin && problem == NoteBlocked && a.Status == "assigned":
+		if err = s.faultTx(tx, a, "blocked", now); err != nil {
 			return false, err
 		}
 	}

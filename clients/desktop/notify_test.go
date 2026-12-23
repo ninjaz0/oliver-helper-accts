@@ -100,6 +100,22 @@ func TestNotifyGrantExpiringOncePerGrant(t *testing.T) {
 	}
 }
 
+func TestNotifyNothingForARenewedAccount(t *testing.T) {
+	var r notifyRules
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	s := notifySnap("online")
+	s.Grant.GrantID, s.Grant.AccountID, s.Grant.EndsAt = "g", "a", now.Add(20*time.Minute).Format(time.RFC3339)
+	s.ExclusiveState = &store.ExclusiveState{ExclusiveAccounts: []store.ExclusiveCard{{ID: "b"}, {ID: "a", Renewed: true}}}
+	if got := r.snapshot(s, now); len(got) != 0 {
+		t.Fatal(ids(got))
+	}
+	// Nothing is in stock when its turn comes: the service will stop.
+	s.ExclusiveAccounts[1].Renewed = false
+	if got := r.snapshot(s, now.Add(11*time.Minute)); len(got) != 1 || got[0].ID != "grant-expiring-g" {
+		t.Fatal(ids(got))
+	}
+}
+
 func TestNotifyGrantExpiryIgnoresCollectionCutoff(t *testing.T) {
 	var r notifyRules
 	now := time.Date(2026, 12, 21, 14, 4, 28, 0, time.UTC)
