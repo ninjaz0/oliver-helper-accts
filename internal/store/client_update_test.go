@@ -8,6 +8,18 @@ import (
 	"time"
 )
 
+func markInsider(t *testing.T, s *Store, tenant string, on bool) {
+	t.Helper()
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := errors.Join(s.setInsiderTx(tx, tenant, &on, "admin", s.Now().Unix()), tx.Commit()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestClientUpdateDecisions(t *testing.T) {
 	s := openTestStore(t)
 	var tenants []string
@@ -24,7 +36,11 @@ func TestClientUpdateDecisions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		build, _ := c.Target(tenant)
+		insider, err := s.IsInsider(tenant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		build, _ := c.Target(insider)
 		return build
 	}
 	refused := func(err error) {
@@ -34,23 +50,21 @@ func TestClientUpdateDecisions(t *testing.T) {
 		}
 	}
 	// A new server asks nobody for anything.
-	if c, err := s.ClientUpdates(); err != nil || c.All != 0 || c.Test != 0 || c.BlockLegacy || target(tenants[0]) != 0 || c.Testers == nil {
+	if c, err := s.ClientUpdates(); err != nil || c.All != 0 || c.Test != 0 || c.BlockLegacy || target(tenants[0]) != 0 {
 		t.Fatalf("%+v %v", c, err)
 	}
 	refused(s.HoldClientUpdate("x", "admin"))
-	refused(s.PushClientTest(710, "0.7.1", "admin")) // no testers
-	refused(s.SetClientTesters([]string{"nobody"}, "admin"))
-	if err := s.SetClientTesters([]string{tenants[0], tenants[0]}, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	refused(s.PushClientAll(710, "0.7.1", "admin")) // nobody has tried it
+	refused(s.PushClientTest(710, "0.7.1", "admin")) // no insiders
+	markInsider(t, s, tenants[0], true)
+	markInsider(t, s, tenants[0], true)
+	refused(s.PromoteClient(710, "0.7.1", []string{"darwin"}, false, "admin")) // nobody has tried it
 	if err := s.PushClientTest(710, "0.7.1", "admin"); err != nil {
 		t.Fatal(err)
 	}
 	if target(tenants[0]) != 710 || target(tenants[1]) != 0 || target("") != 0 {
 		t.Fatal("wrong computers")
 	}
-	refused(s.PushClientAll(710, "0.7.1", "admin"))
+	refused(s.PromoteClient(710, "0.7.1", []string{"darwin"}, false, "admin"))
 
 	device := func(tenant, name string) string {
 		t.Helper()
@@ -67,10 +81,10 @@ func TestClientUpdateDecisions(t *testing.T) {
 	if held, err := s.ReportClientUpdate(first, "updated", 700, 710, ""); err != nil || held {
 		t.Fatal(held, err)
 	}
-	if err := s.PushClientAll(710, "0.7.1", "admin"); err != nil {
+	if err := s.PromoteClient(710, "0.7.1", []string{"darwin"}, false, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	refused(s.PushClientAll(710, "0.7.1", "admin"))
+	refused(s.PromoteClient(710, "0.7.1", []string{"darwin"}, false, "admin"))
 	refused(s.PushClientTest(709, "0.7.0", "admin"))
 	if target(tenants[1]) != 710 {
 		t.Fatal("not for everybody")
@@ -82,7 +96,7 @@ func TestClientUpdateDecisions(t *testing.T) {
 	if _, err := s.ReportClientUpdate(first, "updated", 710, 720, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.PushClientAll(720, "0.7.2", "admin"); err != nil {
+	if err := s.PromoteClient(720, "0.7.2", []string{"darwin"}, false, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	for i := range 3 {
@@ -114,7 +128,7 @@ func TestClientUpdateDecisions(t *testing.T) {
 		}
 	}
 	var audits int
-	if err := s.db.QueryRow(`SELECT count(*) FROM audit_logs WHERE action LIKE 'client_update.%'`).Scan(&audits); err != nil || audits != 6 {
+	if err := s.db.QueryRow(`SELECT count(*) FROM audit_logs WHERE action LIKE 'client_update.%' OR action='tenant.insider'`).Scan(&audits); err != nil || audits != 6 {
 		t.Fatal(audits, err)
 	}
 }
@@ -126,9 +140,7 @@ func TestClientUpdateGoesOnDespiteFewFailures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetClientTesters([]string{id}, "x"); err != nil {
-		t.Fatal(err)
-	}
+	markInsider(t, s, id, true)
 	if err := s.PushClientTest(710, "0.7.1", "x"); err != nil {
 		t.Fatal(err)
 	}

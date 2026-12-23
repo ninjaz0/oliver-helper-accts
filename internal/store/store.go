@@ -343,6 +343,7 @@ func (s *Store) initialize() error {
 		{"exclusive_accounts", "login_note", `ALTER TABLE exclusive_accounts ADD COLUMN login_note TEXT NOT NULL DEFAULT ''`},
 		{"exclusive_accounts", "has_inbox", `ALTER TABLE exclusive_accounts ADD COLUMN has_inbox INTEGER NOT NULL DEFAULT 0`},
 		{"tenants", "client_login", `ALTER TABLE tenants ADD COLUMN client_login INTEGER NOT NULL DEFAULT 0`},
+		{"tenants", "insider", `ALTER TABLE tenants ADD COLUMN insider INTEGER NOT NULL DEFAULT 0`},
 		{"devices", "client_login", `ALTER TABLE devices ADD COLUMN client_login INTEGER NOT NULL DEFAULT 0`},
 		{"shop_orders", "auto_replaced", `ALTER TABLE shop_orders ADD COLUMN auto_replaced INTEGER NOT NULL DEFAULT 0`},
 	}, accessHealthColumns...) {
@@ -1049,6 +1050,8 @@ type TenantInput struct {
 	// IsAdmin also grants web Admin Console access with this account's
 	// credentials. nil keeps the stored value on update (false on create).
 	IsAdmin *bool
+	// Insider gets releases of the desktop client first. nil keeps it.
+	Insider *bool
 }
 
 // poolBindings resolves the requested tenant pool bindings, or nil when unchanged.
@@ -1171,6 +1174,9 @@ func (s *Store) CreateTenant(in TenantInput, actor string) (string, error) {
 		return "", err
 	}
 	if err := s.recordAuditTx(tx, id, actor, "创建租户", "tenant", id, fmt.Sprintf("%s (%s)", name, in.PlanName), now); err != nil {
+		return "", err
+	}
+	if err := s.setInsiderTx(tx, id, in.Insider, actor, now); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1369,6 +1375,9 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 		}
 	}
 	if err := s.recordAuditTx(tx, id, actor, "更新租户", "tenant", id, fmt.Sprintf("%s [%s]", name, in.Status), now); err != nil {
+		return nil, err
+	}
+	if err := s.setInsiderTx(tx, id, in.Insider, actor, now); err != nil {
 		return nil, err
 	}
 	if oldKind == UserKindExclusive || in.UserKind == UserKindExclusive {

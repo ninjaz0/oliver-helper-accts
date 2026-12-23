@@ -1034,12 +1034,13 @@ func (s *Server) handleTenantCreate(w http.ResponseWriter, r *http.Request, a au
 		PoolIDs         []string         `json:"poolIds"`
 		Pools           []tenantPoolBody `json:"pools"`
 		IsAdmin         *bool            `json:"isAdmin"`
+		Insider         *bool            `json:"insider"`
 		tenantModeBody
 	}
 	if !decodeJSON(w, r, &body, 16384) {
 		return
 	}
-	if body.IsAdmin != nil && *body.IsAdmin && !s.fresh(w, a) {
+	if (body.IsAdmin != nil && *body.IsAdmin || body.Insider != nil && *body.Insider) && !s.fresh(w, a) {
 		return
 	}
 	pools, err := parseTenantPools(body.Pools)
@@ -1051,6 +1052,7 @@ func (s *Server) handleTenantCreate(w http.ResponseWriter, r *http.Request, a au
 		UserKind:            body.UserKind,
 		ExclusiveAutoSwitch: body.ExclusiveAutoSwitch,
 		IsAdmin:             body.IsAdmin,
+		Insider:             body.Insider,
 		Name:                body.Name,
 		Username:            body.Username,
 		Password:            body.Password,
@@ -1083,6 +1085,7 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		PoolIDs         []string         `json:"poolIds"`
 		Pools           []tenantPoolBody `json:"pools"`
 		IsAdmin         *bool            `json:"isAdmin"`
+		Insider         *bool            `json:"insider"`
 		// Pool ID to the impactDigest returned by its unbind preview.
 		UnbindDigests map[string]string `json:"unbindDigests"`
 		tenantModeBody
@@ -1109,10 +1112,21 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 			return
 		}
 	}
+	if body.Insider != nil {
+		insider, err := s.store.IsInsider(id)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		if *body.Insider != insider && !s.fresh(w, a) {
+			return
+		}
+	}
 	devices, err := s.store.UpdateTenantWithSync(id, store.TenantInput{
 		UserKind:            body.UserKind,
 		ExclusiveAutoSwitch: body.ExclusiveAutoSwitch,
 		IsAdmin:             body.IsAdmin,
+		Insider:             body.Insider,
 		Name:                body.Name,
 		Username:            body.Username,
 		Password:            body.Password,

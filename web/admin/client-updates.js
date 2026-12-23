@@ -17,19 +17,33 @@ export const versionText = (data, build) => {
   return `${r?.version ? `v${r.version}` : ''}（构建 ${build}）`;
 };
 
+const SYSTEM = { darwin: 'Mac', windows: 'Windows' };
+
+/** How the test release did on the systems that it is for. */
+export function trialState(data, r) {
+  const trials = (data.trials || []).filter((t) => r.platforms.some((p) => p.startsWith(t.os)));
+  return {
+    worked: trials.filter((t) => t.updated).map((t) => `${SYSTEM[t.os]} ${t.updated} 台已更新`),
+    waiting: trials.filter((t) => !t.updated && t.computers).map((t) => SYSTEM[t.os]),
+    absent: trials.filter((t) => !t.updated && !t.computers).map((t) => SYSTEM[t.os]),
+  };
+}
+
 /** What can be done with a release now, and why not if nothing can. */
 export function releaseActions(data, r) {
   const p = data.policy;
   if (r.problem) return { note: r.problem };
-  if (r.build === p.all) return { note: '所有用户的当前版本' };
+  if (r.build === p.all) return { note: '正式版' };
   if (r.build < p.all) return { note: '旧版本' };
   if (r.build === p.test) {
-    const ok = data.devices.filter((d) => d.result === 'updated' && d.resultBuild === r.build).length;
-    return ok ? { act: 'all', label: '推送给所有用户', note: `试用中，${ok} 台已更新成功` } : { note: '试用中，还没有电脑更新成功' };
+    const t = trialState(data, r);
+    const note = ['测试版', ...t.worked, t.waiting.length ? `等待 ${t.waiting.join('、')} 更新成功` : '',
+      t.absent.length ? `内测用户没有可用的 ${t.absent.join('、')} 电脑` : ''].filter(Boolean).join('，');
+    return t.worked.length && !t.waiting.length ? { act: 'all', label: '转为正式版', note } : { note };
   }
   if (r.build < p.test) return { note: '旧版本' };
-  return p.testers.length ? { act: 'test', label: '推送给试用用户', note: r.build === p.held ? `已暂停：${p.heldWhy}` : '未推送' }
-    : { note: '未推送，请先选择试用用户' };
+  return data.insiders ? { act: 'test', label: '推送测试版', note: r.build === p.held ? `已暂停：${p.heldWhy}` : '未推送' }
+    : { note: '未推送，还没有内测用户' };
 }
 
 function releases(data) {
@@ -53,7 +67,7 @@ function devices(data) {
     const [label, tone] = STATUS[d.status];
     const result = d.result && d.result !== 'updated' && d.status !== 'current' ? d.reason : '';
     return `<tr><td><div class="cell-main">${esc(d.deviceName)}</div><div class="cell-sub">${esc(PLATFORM[d.platform] || (d.os === 'darwin' ? 'Mac' : 'Windows'))}</div></td>
-      <td>${esc(d.tenantName)}</td><td>${d.build ? esc(versionText(data, d.build)) : '0.6.0 或更早'}</td>
+      <td>${esc(d.tenantName)}${d.insider ? ' <span class="badge badge--neutral">内测</span>' : ''}</td><td>${d.build ? esc(versionText(data, d.build)) : '0.6.0 或更早'}</td>
       <td><span class="badge badge--${tone}">${label}</span>${result ? `<div class="cell-sub">${esc(result)}</div>` : ''}</td>
       <td>${esc(fmtDateTime(new Date(d.lastSeenAt * 1000).toISOString()))}</td></tr>`;
   }).join('')}</tbody></table></div>`;
@@ -66,10 +80,10 @@ export function clientUpdatesHTML(data) {
   return `<div class="exit-head"><button type="button" class="btn btn--sm" data-goto-tab="devices">返回设备</button></div>
     ${p.held ? `<div class="usage-note usage-note--warn" role="status"><svg class="icon"><use href="#i-alert"></use></svg><span>${esc(versionText(data, p.held))} 已暂停推送：${esc(p.heldWhy)}。已经更新的电脑不受影响。</span></div>` : ''}
     <section class="panel"><div class="panel__head"><h2 class="panel__title">推送</h2><div class="toolbar__group">
-        <button type="button" class="btn btn--sm" data-update-act="testers">试用用户（${p.testers.length}）</button>
+        <button type="button" class="btn btn--sm" data-goto-tab="tenants">内测用户 ${data.insiders || 0} 个</button>
         ${active && p.held !== active ? '<button type="button" class="btn btn--sm btn--ghost-danger" data-update-act="hold">暂停推送</button>' : ''}</div></div>
-      <div class="panel__body"><p>要求所有用户使用：<strong>${esc(versionText(data, p.all))}</strong>${p.test > p.all ? `，试用用户使用：<strong>${esc(versionText(data, p.test))}</strong>` : ''}</p>
-        <p class="field__hint">推送后客户端自动下载并重启更新，用户不能关闭。30 分钟没有更新成功会停止托管，直到更新完成。先推给试用用户，确认正常后再推给所有人。</p></div>
+      <div class="panel__body"><p>正式版：<strong>${esc(versionText(data, p.all))}</strong>${p.test > p.all ? `，测试版：<strong>${esc(versionText(data, p.test))}</strong>` : ''}</p>
+        <p class="field__hint">推送后客户端自动下载并重启更新，用户不能关闭。30 分钟没有更新成功会停止托管，直到更新完成。测试版只推给内测用户，在用户管理里勾选。Mac 和 Windows 都更新成功后，再把同一个版本转为正式版。</p></div>
       ${releases(data)}</section>
     <section class="kpi-grid">${ORDER.map(count).join('')}</section>
     <section class="panel"><div class="panel__head"><h2 class="panel__title">电脑</h2><span class="field__hint">最近 30 天在线</span></div>${devices(data)}</section>
@@ -80,15 +94,16 @@ export function clientUpdatesHTML(data) {
 }
 
 const CONFIRM = {
-  test: (data, r) => ({ title: '推送给试用用户', body: `${data.policy.testers.length} 个试用用户的电脑会自动更新到 v${r.version}（构建 ${r.build}）并重启客户端。`, ok: '推送' }),
-  all: (data, r) => ({ title: '推送给所有用户', body: `所有用户的电脑会自动更新到 v${r.version}（构建 ${r.build}）并重启客户端，用户不能取消。`, ok: '推送给所有用户' }),
+  test: (data, r) => ({ title: '推送测试版', body: `${data.insiders} 个内测用户的电脑会自动更新到 v${r.version}（构建 ${r.build}）并重启客户端。`, ok: '推送' }),
+  all: (data, r) => ({ title: '转为正式版', body: `所有用户的电脑会自动更新到 v${r.version}（构建 ${r.build}）并重启客户端，用户不能取消。`, ok: '转为正式版',
+    absent: trialState(data, r).absent }),
   hold: () => ({ title: '暂停推送', body: '还没有更新的电脑可以继续使用原来的版本。已经更新的电脑不会退回。', ok: '暂停' }),
   legacy: (data) => (data.policy.blockLegacy
     ? { title: '恢复旧版客户端', body: '0.6.0 及更早的版本可以重新开始托管。', ok: '恢复' }
     : { title: '停用旧版客户端', body: `现有 ${data.counts.legacy || 0} 台旧版电脑会在几分钟内停止托管，用户需要手动安装新版。`, ok: '停用旧版' }),
 };
 
-export function createClientUpdates({ workspace, snapshot, openModal, closeModal, setModalLocked, toast }) {
+export function createClientUpdates({ workspace, openModal, closeModal, setModalLocked, toast }) {
   const requests = createLatestRequest();
   const $ = (sel) => document.querySelector(sel);
   let data, timer;
@@ -161,18 +176,13 @@ export function createClientUpdates({ workspace, snapshot, openModal, closeModal
     const act = btn.dataset.updateAct;
     if (act === 'reload') { load(); return; }
     if (!data) return;
-    if (act === 'testers') {
-      const users = (snapshot()?.tenants || []).filter((t) => !t.isAdmin || t.userKind);
-      dialog({ title: '试用用户', ok: '保存', body: `<p class="field__hint">新版本先推给这些用户的电脑。建议同时包含 Mac 和 Windows。</p>
-        <fieldset class="fieldset-plain login-testers">${users.map((t) => `<label class="checkbox-row"><input type="checkbox" value="${esc(t.id)}" ${data.policy.testers.includes(t.id) ? 'checked' : ''}><span>${esc(t.name)}${t.username ? ` · ${esc(t.username)}` : ''}</span></label>`).join('')}</fieldset>` },
-      (form) => api.setClientTesters([...form.querySelectorAll('input:checked')].map((el) => el.value)));
-      return;
-    }
     const release = releaseOf(data, Number(btn.dataset.build));
     const text = CONFIRM[act](data, release);
-    const run = { test: () => api.pushClientUpdate(release.build, 'test'), all: () => api.pushClientUpdate(release.build, 'all'),
+    const run = { test: () => api.pushClientUpdate(release.build, 'test'), all: () => api.pushClientUpdate(release.build, 'all', !!text.absent.length),
       hold: () => api.holdClientUpdate(), legacy: () => api.blockLegacyClients(!data.policy.blockLegacy) }[act];
-    dialog({ ...text, body: `<p>${esc(text.body)}</p>`, danger: act === 'all' || act === 'legacy' && !data.policy.blockLegacy }, run);
+    const sure = text.absent?.length ? `<p>内测用户没有能自动更新的 ${text.absent.join('、')} 电脑，这个版本还没有在 ${text.absent.join('、')} 上更新过。</p>
+      <label class="checkbox-row"><input type="checkbox" required><span>没有在 ${text.absent.join('、')} 上试过，仍然转为正式版</span></label>` : '';
+    dialog({ ...text, body: `<p>${esc(text.body)}</p>${sure}`, danger: act === 'all' || act === 'legacy' && !data.policy.blockLegacy }, run);
   }
 
   return { show, close, reload: () => load(true) };

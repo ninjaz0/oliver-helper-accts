@@ -103,6 +103,8 @@ type UpdatePolicy struct {
 	Required bool `json:"required,omitempty"`
 	// Spread asks clients to wait a random part of these seconds first.
 	Spread int `json:"spread,omitempty"`
+	// Beta says that this program is a release for insiders only so far.
+	Beta bool `json:"beta,omitempty"`
 }
 
 // Policy asks for the update of a computer that is not signed in. The others hear

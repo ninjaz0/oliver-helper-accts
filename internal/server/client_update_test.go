@@ -56,6 +56,12 @@ func newUpdateServer(t *testing.T) *updateServer {
 	return u
 }
 
+// insider sets or clears the mark of a user, like the form of the console does.
+func (u *updateServer) insider(name string, on bool) {
+	u.Helper()
+	u.must(u.store.UpdateTenant(u.users[name], store.TenantInput{Name: name, Username: name, MaxDevices: 9, Insider: &on}, "platform"))
+}
+
 // publish puts a signed release with one file into the folder.
 func (u *updateServer) publish(build int, version string) update.Release {
 	u.Helper()
@@ -186,9 +192,9 @@ func TestClientUpdateReachesTestersFirst(t *testing.T) {
 	u := newUpdateServer(t)
 	u.publish(710, "0.7.1")
 	tester, other, old := u.computer("tester", 700), u.computer("other", 700), u.computer("other", 0)
-	u.must(u.store.SetClientTesters([]string{u.users["tester"]}, "x"))
+	u.insider("tester", true)
 	u.must(u.store.PushClientTest(710, "0.7.1", "x"))
-	if p := tester.wants(); p != (clientPolicy{710, true, 600}) {
+	if p := tester.wants(); p != (clientPolicy{710, true, 600, false}) {
 		t.Fatalf("%+v", p)
 	}
 	if p := other.wants(); p.Build != 0 {
@@ -235,7 +241,7 @@ func TestClientUpdateReachesTestersFirst(t *testing.T) {
 	if got := tester.connects("/agent/v2/stream"); got != 101 {
 		t.Fatal(got)
 	}
-	u.must(u.store.PushClientAll(710, "0.7.1", "x"))
+	u.must(u.store.PromoteClient(710, "0.7.1", []string{"windows"}, false, "x"))
 	if p := other.wants(); p.Build != 710 {
 		t.Fatalf("%+v", p)
 	}
@@ -285,7 +291,7 @@ func TestClientUpdateConsole(t *testing.T) {
 	}
 	exclusiveRequest(t, u.gatewayFixture, "GET", "/api/admin/client-updates", "", nil, 401)
 	call("POST", "/push", map[string]any{"build": 710, "to": "test"}, 400) // no testers yet
-	call("PUT", "/testers", map[string]any{"testers": []string{u.users["tester"]}}, 200)
+	u.insider("tester", true)
 	call("POST", "/push", map[string]any{"build": 730, "to": "test"}, 409)
 	call("POST", "/push", map[string]any{"build": 710, "to": "everybody"}, 400)
 	out = call("POST", "/push", map[string]any{"build": 710, "to": "test"}, 200)
@@ -310,6 +316,131 @@ func TestClientUpdateConsole(t *testing.T) {
 	call("PUT", "/legacy", map[string]any{}, 400)
 }
 
+// The mark of a user decides, for all of their computers. Without it a computer
+// keeps the release that it has and waits for the others.
+func TestInsidersGetReleasesFirst(t *testing.T) {
+	u := newUpdateServer(t)
+	u.publish(710, "0.7.1")
+	u.publish(720, "0.7.2")
+	u.insider("tester", true)
+	a, b := u.computer("tester", 700), u.computer("tester", 700)
+	u.must(u.store.PushClientTest(710, "0.7.1", "x"))
+	if a.wants().Build != 710 || b.wants().Build != 710 {
+		t.Fatal("not all computers")
+	}
+	a.build = 710
+	if p := a.wants(); !p.Beta {
+		t.Fatalf("%+v", p)
+	}
+	u.insider("tester", false)
+	u.ahead.Add(int64(24 * time.Hour))
+	if p := a.wants(); p != (clientPolicy{Beta: true}) {
+		t.Fatalf("%+v", p)
+	}
+	if p := b.wants(); p != (clientPolicy{}) {
+		t.Fatalf("%+v", p)
+	}
+	for _, c := range []*updateComputer{a, b} {
+		if got := c.connects("/agent/v2/stream"); got != 101 {
+			t.Fatal("locked out", got)
+		}
+	}
+	// An older release for everybody takes nothing back either.
+	u.insider("tester", true)
+	b.build = 710
+	b.do("POST", "/agent/v1/update-result", `{"result":"updated","from":700,"build":710}`)
+	u.must(u.store.PromoteClient(710, "0.7.1", []string{"windows"}, false, "x"))
+	if p := a.wants(); p.Beta || p.Build != 710 {
+		t.Fatalf("still a test release: %+v", p)
+	}
+	u.must(u.store.PushClientTest(720, "0.7.2", "x"))
+	a.build = 720
+	u.insider("tester", false)
+	u.ahead.Add(int64(24 * time.Hour))
+	if p := a.wants(); p != (clientPolicy{710, true, 600, true}) {
+		t.Fatalf("%+v", p)
+	}
+	if got := a.connects("/agent/v2/stream"); got != 101 {
+		t.Fatal("locked out for being ahead", got)
+	}
+	// A release that is held back was never for everybody.
+	u.must(u.store.HoldClientUpdate("x", "x"))
+	if p := a.wants(); !p.Beta {
+		t.Fatalf("%+v", p)
+	}
+}
+
+func TestReleaseIsPromotedOnceItWorkedEverywhere(t *testing.T) {
+	u := newUpdateServer(t)
+	u.publish(710, "0.7.1")
+	u.insider("tester", true)
+	win := u.computer("tester", 700)
+	win.wants()
+	both := []string{"darwin", "windows"}
+	u.must(u.store.PushClientTest(710, "0.7.1", "x"))
+	refused := func(untested bool, why string) {
+		t.Helper()
+		if err := u.store.PromoteClient(710, "0.7.1", both, untested, "x"); err == nil || !strings.Contains(err.Error(), why) {
+			t.Fatal(err)
+		}
+	}
+	refused(true, "还没有 Windows 电脑") // no way around a computer that has not said anything
+	win.do("POST", "/agent/v1/update-result", `{"result":"updated","from":700,"build":710}`)
+	refused(false, "没有能自动更新的 Mac 电脑")
+	mac := &updateComputer{u: u, build: 700}
+	res, body := mac.do("POST", "/agent/v1/login", `{"username":"tester","password":"password-123456","name":"Mac","os":"darwin","arch":"arm64"}`)
+	if res.StatusCode != 200 {
+		t.Fatal(string(body))
+	}
+	var out struct{ DeviceID, Token string }
+	u.must(json.Unmarshal(body, &out))
+	mac.id, mac.token = out.DeviceID, out.Token
+	mac.wants()
+	refused(true, "还没有 Mac 电脑")
+	u.insider("tester", false) // then no insider has a Mac
+	u.must(u.store.PromoteClient(710, "0.7.1", both, true, "x"))
+}
+
+func TestInsiderMarkNeedsAFreshLogin(t *testing.T) {
+	u := newUpdateServer(t)
+	marked := func() bool {
+		yes, err := u.store.IsInsider(u.users["other"])
+		u.must(err)
+		return yes
+	}
+	if marked() {
+		t.Fatal("marked from the start")
+	}
+	path := "/api/tenants/" + u.users["other"]
+	body := map[string]any{"name": "other", "username": "other", "maxDevices": 9, "insider": true}
+	exclusiveRequest(t, u.gatewayFixture, "PATCH", path, "admin-session", body, 200)
+	if !marked() {
+		t.Fatal("not marked")
+	}
+	u.ahead.Add(int64(20 * time.Minute))
+	body["insider"] = false
+	exclusiveRequest(t, u.gatewayFixture, "PATCH", path, "admin-session", body, 403)
+	body["insider"] = true // no change needs none
+	exclusiveRequest(t, u.gatewayFixture, "PATCH", path, "admin-session", body, 200)
+	delete(body, "insider")
+	exclusiveRequest(t, u.gatewayFixture, "PATCH", path, "admin-session", body, 200)
+	exclusiveRequest(t, u.gatewayFixture, "POST", "/api/tenants", "admin-session", map[string]any{"name": "new", "username": "new", "password": "password-123456", "maxDevices": 1, "insider": true}, 403)
+	if !marked() {
+		t.Fatal("the mark is gone")
+	}
+	audits, _, err := u.store.AuditLogsPage(store.HistoryFilter{})
+	u.must(err)
+	n := 0
+	for _, a := range audits {
+		if a.Action == "tenant.insider" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatal(n, "entries in the audit log")
+	}
+}
+
 func TestBrokenReleaseIsNeverAskedFor(t *testing.T) {
 	for name, breakIt := range map[string]func(*updateServer){
 		"no description": func(u *updateServer) { u.must(os.Remove(filepath.Join(u.dir, "signed", "710.json"))) },
@@ -326,7 +457,7 @@ func TestBrokenReleaseIsNeverAskedFor(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			u := newUpdateServer(t)
 			u.publish(710, "0.7.1")
-			u.must(u.store.SetClientTesters([]string{u.users["tester"]}, "x"))
+			u.insider("tester", true)
 			u.must(u.store.PushClientTest(710, "0.7.1", "x"))
 			breakIt(u)
 			c := u.computer("tester", 700)

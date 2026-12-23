@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS tenants (
     totp_last INTEGER NOT NULL DEFAULT 0,
     -- 1 while this user tries signing in to exclusive cards on their computer.
     client_login INTEGER NOT NULL DEFAULT 0,
+    -- 1 for an insider: gets releases of the desktop client before the others.
+    insider INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tenants_price_group ON tenants(price_group) WHERE price_group<>'';

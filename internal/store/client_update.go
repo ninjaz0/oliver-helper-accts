@@ -17,10 +17,11 @@ type ClientUpdates struct {
 	AllAt int64 `json:"allAt,omitempty"`
 	// Prev was All before, for when a release has to be held back.
 	Prev int `json:"prev,omitempty"`
-	// Test is the build for the computers of the testers only.
-	Test    int      `json:"test,omitempty"`
-	TestAt  int64    `json:"testAt,omitempty"`
-	Testers []string `json:"testers"`
+	// Test is the build for the computers of insiders only.
+	Test   int   `json:"test,omitempty"`
+	TestAt int64 `json:"testAt,omitempty"`
+	// Tested are the builds that insiders got and that are not for everybody yet.
+	Tested []int `json:"tested,omitempty"`
 	// Held is a build that was pushed and then held back, and why.
 	Held    int    `json:"held,omitempty"`
 	HeldWhy string `json:"heldWhy,omitempty"`
@@ -32,17 +33,45 @@ type ClientUpdates struct {
 const clientUpdatesKey = "client_updates"
 
 // Target returns the build for the computers of a user and since when.
-func (c ClientUpdates) Target(tenant string) (build int, since int64) {
-	if c.Test > c.All && slices.Contains(c.Testers, tenant) {
+func (c ClientUpdates) Target(insider bool) (build int, since int64) {
+	if c.Test > c.All && insider {
 		return c.Test, c.TestAt
 	}
 	return c.All, c.AllAt
 }
 
+// Beta reports whether a build has only been given to insiders so far.
+func (c ClientUpdates) Beta(build int) bool { return build > c.All && slices.Contains(c.Tested, build) }
+
+// IsInsider reports whether a user gets releases before the others. Nobody is,
+// if there is no such user.
+func (s *Store) IsInsider(tenant string) (bool, error) {
+	var yes bool
+	err := s.db.QueryRow(`SELECT insider FROM tenants WHERE id=?`, tenant).Scan(&yes)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return yes, err
+}
+
+func (s *Store) setInsiderTx(tx *sql.Tx, tenant string, want *bool, actor string, now int64) error {
+	if want == nil {
+		return nil
+	}
+	res, err := tx.Exec(`UPDATE tenants SET insider=?1 WHERE id=?2 AND insider<>?1`, *want, tenant)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	return s.recordAuditTx(tx, tenant, actor, "tenant.insider", "tenant", tenant, map[bool]string{true: "设为内测用户", false: "取消内测用户"}[*want], now)
+}
+
 func readClientUpdates(q interface {
 	QueryRow(string, ...any) *sql.Row
 }) (ClientUpdates, error) {
-	out := ClientUpdates{Testers: []string{}}
+	var out ClientUpdates
 	var raw string
 	err := q.QueryRow(`SELECT value FROM meta WHERE key=?`, clientUpdatesKey).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -50,9 +79,6 @@ func readClientUpdates(q interface {
 	}
 	if err == nil {
 		err = json.Unmarshal([]byte(raw), &out)
-	}
-	if out.Testers == nil {
-		out.Testers = []string{}
 	}
 	return out, err
 }
@@ -86,16 +112,23 @@ func (s *Store) changeClientUpdates(actor, action, detail string, change func(*s
 	return tx.Commit()
 }
 
-// PushClientTest asks the computers of the testers to update.
+// PushClientTest asks the computers of insiders to update.
 func (s *Store) PushClientTest(build int, version, actor string) error {
-	return s.changeClientUpdates(actor, "client_update.test", fmt.Sprintf("推送 v%s（构建 %d）给试用用户", version, build), func(_ *sql.Tx, c *ClientUpdates) error {
+	return s.changeClientUpdates(actor, "client_update.test", fmt.Sprintf("推送测试版 v%s（构建 %d）给内测用户", version, build), func(tx *sql.Tx, c *ClientUpdates) error {
 		if build <= c.All || build < c.Test {
 			return fmt.Errorf("%w: 只能推送更新的版本", ErrInvalid)
 		}
-		if len(c.Testers) == 0 {
-			return fmt.Errorf("%w: 请先选择试用用户", ErrInvalid)
+		n, err := countInsiders(tx)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return fmt.Errorf("%w: 还没有内测用户，请先在用户管理里勾选", ErrInvalid)
 		}
 		c.Test, c.TestAt = build, s.Now().Unix()
+		if !slices.Contains(c.Tested, build) {
+			c.Tested = append(c.Tested, build)
+		}
 		if c.Held == build {
 			c.Held, c.HeldWhy = 0, ""
 		}
@@ -103,24 +136,76 @@ func (s *Store) PushClientTest(build int, version, actor string) error {
 	})
 }
 
-// PushClientAll asks everybody to update. Somebody must have tried it first.
-func (s *Store) PushClientAll(build int, version, actor string) error {
-	return s.changeClientUpdates(actor, "client_update.all", fmt.Sprintf("推送 v%s（构建 %d）给所有用户", version, build), func(tx *sql.Tx, c *ClientUpdates) error {
+func countInsiders(q queryRower) (n int, err error) {
+	return n, q.QueryRow(`SELECT count(*) FROM tenants WHERE insider=1 AND status='active'`).Scan(&n)
+}
+
+func (s *Store) CountInsiders() (int, error) { return countInsiders(s.db) }
+
+// ClientTrial is how a release did on one system.
+type ClientTrial struct {
+	OS string `json:"os"`
+	// Computers of insiders that could take a release, lately in use.
+	Computers int `json:"computers"`
+	Updated   int `json:"updated"`
+}
+
+const clientLately = 30 * 24 * time.Hour
+
+func clientTrials(q queryRower, build int, since int64) ([]ClientTrial, error) {
+	out := []ClientTrial{{OS: "darwin"}, {OS: "windows"}}
+	for i := range out {
+		if err := q.QueryRow(`SELECT
+ (SELECT count(*) FROM client_devices c JOIN devices d ON d.id=c.device_id JOIN tenants t ON t.id=d.tenant_id
+  WHERE t.insider=1 AND t.status='active' AND d.status='active' AND c.updates_itself=1 AND c.seen_at>=? AND d.os=?),
+ (SELECT count(*) FROM client_devices c JOIN devices d ON d.id=c.device_id WHERE c.result='updated' AND c.result_build=? AND d.os=?)`,
+			since, out[i].OS, build, out[i].OS).Scan(&out[i].Computers, &out[i].Updated); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) ClientTrials(build int) ([]ClientTrial, error) {
+	return clientTrials(s.db, build, s.Now().Add(-clientLately).Unix())
+}
+
+// PromoteClient makes the release that insiders have the one for everybody. It
+// must have worked on each system that it is for. Only where no insider has such
+// a computer may the administrator go on regardless.
+func (s *Store) PromoteClient(build int, version string, systems []string, untested bool, actor string) error {
+	detail := fmt.Sprintf("把 v%s（构建 %d）转为正式版，推送给所有用户", version, build)
+	return s.changeClientUpdates(actor, "client_update.all", detail, func(tx *sql.Tx, c *ClientUpdates) error {
 		if build <= c.All {
 			return fmt.Errorf("%w: 只能推送更新的版本", ErrInvalid)
 		}
 		if c.Test != build {
-			return fmt.Errorf("%w: 请先推送给试用用户", ErrInvalid)
+			return fmt.Errorf("%w: 请先作为测试版推送给内测用户", ErrInvalid)
 		}
-		var tried int
-		if err := tx.QueryRow(`SELECT count(*) FROM client_devices WHERE result='updated' AND result_build=?`, build).Scan(&tried); err != nil {
+		trials, err := clientTrials(tx, build, s.Now().Add(-clientLately).Unix())
+		if err != nil {
 			return err
 		}
-		if tried == 0 {
-			return fmt.Errorf("%w: 还没有试用电脑成功更新到这个版本", ErrInvalid)
+		worked := 0
+		for _, t := range trials {
+			worked += t.Updated
+			if t.Updated > 0 || !slices.Contains(systems, t.OS) {
+				continue
+			}
+			name := map[string]string{"darwin": "Mac", "windows": "Windows"}[t.OS]
+			if t.Computers > 0 {
+				return fmt.Errorf("%w: 还没有 %s 电脑成功更新到这个测试版", ErrInvalid, name)
+			}
+			if !untested {
+				return fmt.Errorf("%w: 内测用户没有能自动更新的 %s 电脑，请确认后再转为正式版", ErrInvalid, name)
+			}
+		}
+		if worked == 0 {
+			return fmt.Errorf("%w: 还没有电脑成功更新到这个测试版", ErrInvalid)
 		}
 		c.Prev, c.All, c.AllAt = c.All, build, s.Now().Unix()
 		c.Test, c.TestAt, c.Held, c.HeldWhy = 0, 0, 0, ""
+		c.Tested = slices.DeleteFunc(c.Tested, func(b int) bool { return b <= build })
 		return nil
 	})
 }
@@ -142,27 +227,6 @@ func (c *ClientUpdates) hold(why string) error {
 	}
 	c.HeldWhy = why
 	return nil
-}
-
-func (s *Store) SetClientTesters(tenants []string, actor string) error {
-	return s.changeClientUpdates(actor, "client_update.testers", fmt.Sprintf("客户端更新的试用用户改为 %d 个", len(tenants)), func(tx *sql.Tx, c *ClientUpdates) error {
-		seen := map[string]bool{}
-		c.Testers = []string{}
-		for _, id := range tenants {
-			var n int
-			if err := tx.QueryRow(`SELECT count(*) FROM tenants WHERE id=?`, id).Scan(&n); err != nil {
-				return err
-			}
-			if n != 1 {
-				return fmt.Errorf("%w: 试用名单里有不存在的用户", ErrInvalid)
-			}
-			if !seen[id] {
-				seen[id] = true
-				c.Testers = append(c.Testers, id)
-			}
-		}
-		return nil
-	})
 }
 
 func (s *Store) BlockLegacyClients(block bool, actor string) error {
@@ -262,6 +326,7 @@ type ClientOverviewRow struct {
 	DeviceName string `json:"deviceName"`
 	TenantID   string `json:"tenantId"`
 	TenantName string `json:"tenantName"`
+	Insider    bool   `json:"insider,omitempty"`
 	OS         string `json:"os"`
 	LastSeenAt int64  `json:"lastSeenAt"`
 	ClientDevice
@@ -269,7 +334,7 @@ type ClientOverviewRow struct {
 
 // ClientOverview lists the computers that were in touch since a time.
 func (s *Store) ClientOverview(since time.Time) ([]ClientOverviewRow, error) {
-	rows, err := s.db.Query(`SELECT d.id,d.name,t.id,COALESCE(NULLIF(t.name,''),t.username),d.os,MAX(COALESCE(d.last_seen_at,0),COALESCE(d.last_client_seen_at,0),COALESCE(c.seen_at,0)) AS seen,
+	rows, err := s.db.Query(`SELECT d.id,d.name,t.id,COALESCE(NULLIF(t.name,''),t.username),t.insider,d.os,MAX(COALESCE(d.last_seen_at,0),COALESCE(d.last_client_seen_at,0),COALESCE(c.seen_at,0)) AS seen,
  COALESCE(c.build,0),COALESCE(c.platform,''),COALESCE(c.updates_itself,0),COALESCE(c.seen_at,0),COALESCE(c.result,''),COALESCE(c.result_build,0),COALESCE(c.result_from,0),COALESCE(c.reason,''),COALESCE(c.result_at,0)
  FROM devices d JOIN tenants t ON t.id=d.tenant_id LEFT JOIN client_devices c ON c.device_id=d.id
  WHERE d.status='active' AND d.os IN ('darwin','windows') AND seen>=? ORDER BY seen DESC LIMIT 2000`, since.Unix())
@@ -280,7 +345,7 @@ func (s *Store) ClientOverview(since time.Time) ([]ClientOverviewRow, error) {
 	out := []ClientOverviewRow{}
 	for rows.Next() {
 		var r ClientOverviewRow
-		if err := rows.Scan(&r.DeviceID, &r.DeviceName, &r.TenantID, &r.TenantName, &r.OS, &r.LastSeenAt,
+		if err := rows.Scan(&r.DeviceID, &r.DeviceName, &r.TenantID, &r.TenantName, &r.Insider, &r.OS, &r.LastSeenAt,
 			&r.Build, &r.Platform, &r.UpdatesItself, &r.SeenAt, &r.Result, &r.ResultBuild, &r.ResultFrom, &r.Reason, &r.ResultAt); err != nil {
 			return nil, err
 		}

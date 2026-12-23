@@ -67,6 +67,8 @@ type updateState struct {
 	CurrentVersion string `json:"currentVersion"`
 	CurrentBuild   int    `json:"currentBuild"`
 	CurrentLabel   string `json:"currentLabel"` // "v0.2.0（构建 200）"
+	// Beta: only insiders have this version so far, as the server says.
+	Beta bool `json:"beta,omitempty"`
 
 	Available     bool   `json:"available"`
 	CanSelfUpdate bool   `json:"canSelfUpdate"`
@@ -327,7 +329,7 @@ func (u *updateController) ask(ctx context.Context, manual bool) error {
 	u.mu.Unlock()
 	u.mutate(func(s *updateState) {
 		s.Checking, s.Manual, s.CheckedAt = false, manual, u.now().UTC().Format(time.RFC3339)
-		s.Available = due
+		s.Available, s.Beta = due, p.Beta
 		s.Required = due && !refused && p.Required
 		s.CanSelfUpdate = due && !refused
 		switch {

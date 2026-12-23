@@ -186,7 +186,6 @@ func (s *Server) registerClientUpdateRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/admin/client-updates", s.requireAuth(true, s.handleClientUpdates))
 	mux.HandleFunc("POST /api/admin/client-updates/push", s.requireFresh(s.handleClientPush))
 	mux.HandleFunc("POST /api/admin/client-updates/hold", s.requireFresh(s.handleClientHold))
-	mux.HandleFunc("PUT /api/admin/client-updates/testers", s.requireFresh(s.handleClientTesters))
 	mux.HandleFunc("PUT /api/admin/client-updates/legacy", s.requireFresh(s.handleClientLegacy))
 }
 
@@ -210,28 +209,36 @@ type clientPolicy struct {
 	Build    int  `json:"build"`
 	Required bool `json:"required,omitempty"`
 	Spread   int  `json:"spread,omitempty"`
+	// Beta says that the program that asks is a release for insiders only.
+	Beta bool `json:"beta,omitempty"`
 }
 
-// policyFor returns what the computers of a user have to run. A release that
-// this server cannot deliver is never asked for.
-func (s *Server) policyFor(tenant string) (clientPolicy, int64) {
+// policyFor returns what the computers of a user have to run, and since when.
+// runs is the build that asks. A release that this server cannot deliver is
+// never asked for.
+func (s *Server) policyFor(tenant string, runs int) (clientPolicy, int64) {
 	c, err := s.store.ClientUpdates()
 	if err != nil {
 		return clientPolicy{}, 0
 	}
-	build, since := c.Target(tenant)
+	none := clientPolicy{Beta: c.Beta(runs)}
+	insider, err := s.store.IsInsider(tenant)
+	if err != nil {
+		return none, 0
+	}
+	build, since := c.Target(insider)
 	if build == 0 {
-		return clientPolicy{}, 0
+		return none, 0
 	}
 	if _, _, err := s.signedRelease(build); err != nil {
 		s.errors.Record(context.Background(), "error", "client_update", "正在推送的客户端版本不可用", map[string]string{"build": strconv.Itoa(build)})
-		return clientPolicy{}, 0
+		return none, 0
 	}
-	return clientPolicy{build, true, int(updateSpread / time.Second)}, since
+	return clientPolicy{build, true, int(updateSpread / time.Second), none.Beta}, since
 }
 
-func (s *Server) handleReleasePolicy(w http.ResponseWriter, _ *http.Request) {
-	p, _ := s.policyFor("")
+func (s *Server) handleReleasePolicy(w http.ResponseWriter, r *http.Request) {
+	p, _ := s.policyFor("", clientBuild(r))
 	w.Header().Set("Cache-Control", "no-cache")
 	writeJSON(w, http.StatusOK, p)
 }
@@ -259,7 +266,7 @@ func (s *Server) refuseOutdated(w http.ResponseWriter, r *http.Request, tenant, 
 // outdated reports that a computer may not host with a build, once the release
 // has been required for a time. Where the release did not work, it may.
 func (s *Server) outdated(tenant, device string, build int, grace time.Duration) bool {
-	p, since := s.policyFor(tenant)
+	p, since := s.policyFor(tenant, build)
 	if !p.Required || build >= p.Build || s.store.Now().Unix() < since+int64(grace/time.Second) {
 		return false
 	}
@@ -343,6 +350,15 @@ type clientReleaseView struct {
 	Problem     string   `json:"problem,omitempty"`
 }
 
+func releasePlatforms(r *update.Release) (out [][2]string) {
+	for _, p := range [][2]string{{"darwin", "arm64"}, {"windows", "amd64"}, {"windows", "arm64"}} {
+		if r.Files(p[0], p[1]) != nil {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func (s *Server) clientReleases() []clientReleaseView {
 	out := []clientReleaseView{}
 	if s.releasesDir == "" {
@@ -368,10 +384,8 @@ func (s *Server) clientReleases() []clientReleaseView {
 			}
 		} else {
 			v.Version, v.PublishedAt, v.Notes, v.MinBuild = r.Version, r.PublishedAt, r.Notes, r.MinBuild
-			for _, p := range [][2]string{{"darwin", "arm64"}, {"windows", "amd64"}, {"windows", "arm64"}} {
-				if r.Files(p[0], p[1]) != nil {
-					v.Platforms = append(v.Platforms, p[0]+"-"+p[1])
-				}
+			for _, p := range releasePlatforms(r) {
+				v.Platforms = append(v.Platforms, p[0]+"-"+p[1])
 			}
 		}
 		out = append(out, v)
@@ -399,7 +413,7 @@ func (s *Server) handleClientUpdates(w http.ResponseWriter, r *http.Request, _ a
 	}
 	rows, counts := make([]row, 0, len(devices)), map[string]int{}
 	for _, d := range devices {
-		target, _ := c.Target(d.TenantID)
+		target, _ := c.Target(d.Insider)
 		v := row{ClientOverviewRow: d, Status: "current", Target: target}
 		switch {
 		case !d.UpdatesItself:
@@ -415,7 +429,15 @@ func (s *Server) handleClientUpdates(w http.ResponseWriter, r *http.Request, _ a
 		counts[v.Status]++
 		rows = append(rows, v)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"policy": c, "releases": s.clientReleases(), "devices": rows, "counts": counts})
+	out := map[string]any{"policy": c, "releases": s.clientReleases(), "devices": rows, "counts": counts}
+	if out["insiders"], err = s.store.CountInsiders(); err == nil {
+		out["trials"], err = s.store.ClientTrials(c.Test)
+	}
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) clientUpdateDone(w http.ResponseWriter, r *http.Request, a authCtx, err error) {
@@ -431,6 +453,8 @@ func (s *Server) handleClientPush(w http.ResponseWriter, r *http.Request, a auth
 	var body struct {
 		Build int    `json:"build"`
 		To    string `json:"to"`
+		// Untested confirms a system that no insider has a computer with.
+		Untested bool `json:"untested"`
 	}
 	if !decodeStrictJSON(w, r, &body, "请选择要推送的版本") {
 		return
@@ -444,7 +468,11 @@ func (s *Server) handleClientPush(w http.ResponseWriter, r *http.Request, a auth
 	case "test":
 		err = s.store.PushClientTest(release.Build, release.Version, a.actor())
 	case "all":
-		err = s.store.PushClientAll(release.Build, release.Version, a.actor())
+		var systems []string
+		for _, p := range releasePlatforms(release) {
+			systems = append(systems, p[0])
+		}
+		err = s.store.PromoteClient(release.Build, release.Version, systems, body.Untested, a.actor())
 	default:
 		err = store.ErrInvalid
 	}
@@ -453,16 +481,6 @@ func (s *Server) handleClientPush(w http.ResponseWriter, r *http.Request, a auth
 
 func (s *Server) handleClientHold(w http.ResponseWriter, r *http.Request, a authCtx) {
 	s.clientUpdateDone(w, r, a, s.store.HoldClientUpdate("管理员暂停", a.actor()))
-}
-
-func (s *Server) handleClientTesters(w http.ResponseWriter, r *http.Request, a authCtx) {
-	var body struct {
-		Testers []string `json:"testers"`
-	}
-	if !decodeStrictJSON(w, r, &body, "请检查试用名单") {
-		return
-	}
-	s.clientUpdateDone(w, r, a, s.store.SetClientTesters(body.Testers, a.actor()))
 }
 
 func (s *Server) handleClientLegacy(w http.ResponseWriter, r *http.Request, a authCtx) {

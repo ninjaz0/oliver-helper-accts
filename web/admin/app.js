@@ -281,7 +281,7 @@ const shopAdmin = createShopAdmin({ workspace: () => $('#workspace'), snapshot: 
 // A session opened with the management key has no two-step codes.
 setVerifyHandler(createVerifier(() => !state.snap?.selfTenantId));
 const egress = createEgressAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, rerender: renderAll, refreshState });
-const clientUpdates = createClientUpdates({ workspace: $('#workspace'), snapshot: () => state.snap, openModal, closeModal, setModalLocked, toast });
+const clientUpdates = createClientUpdates({ workspace: $('#workspace'), openModal, closeModal, setModalLocked, toast });
 const budgets = createBudgetAdmin({
   workspace: $('#workspace'), openModal, closeModal, setModalLocked, preserveView, dialogs, toast, refreshState, openConfirmDialog, clock,
   openAudit() {
@@ -560,8 +560,8 @@ const AUDIT_ACTIONS = {
   'exclusive.device_renew': '电脑上的登录续签', 'exclusive.device_fetch': '电脑取回登录', 'exclusive.device_lost': '电脑上的登录失效', 'exclusive.device_revoke': '撤销电脑上的登录',
   'exclusive.fault': '独享账号异常', 'exclusive.edit': '修改独享账号资料', 'exclusive.client_login': '修改独享登录方式', 'exclusive.signin_rules': '修改登录页识别规则',
   '创建租户': '创建用户', '更新租户': '更新用户',
-  'client_update.test': '推送客户端给试用用户', 'client_update.all': '推送客户端给所有用户', 'client_update.hold': '暂停推送客户端',
-  'client_update.testers': '修改客户端试用用户', 'client_update.legacy': '修改旧版客户端限制',
+  'client_update.test': '推送客户端测试版', 'client_update.all': '客户端转为正式版', 'client_update.hold': '暂停推送客户端',
+  'tenant.insider': '修改内测用户', 'client_update.legacy': '修改旧版客户端限制',
   'egress.view_list': '查看设备列表的出口 IP', 'egress.view_current': '查看用户的当前出口 IP',
   'egress.view_history': '查看出口 IP 历史',
   'shop.order': '下单', 'shop.cancel': '取消订单', 'shop.complete': '完成人工服务', 'shop.reissue': '补发独享账号', 'shop.answer': '回复售后申请', 'shop.refund': '订单退款',
@@ -1917,7 +1917,7 @@ function renderTenants(snap) {
                 const personal = t.userKind === 'exclusive';
                 return `<tr>
                   <td>
-                    <div class="cell-main">${esc(t.name)}${t.isAdmin ? ' <span class="badge badge--brand">管理员</span>' : ''}</div>
+                    <div class="cell-main">${esc(t.name)}${t.isAdmin ? ' <span class="badge badge--brand">管理员</span>' : ''}${t.insider ? ' <span class="badge badge--neutral">内测</span>' : ''}</div>
                     <div class="cell-sub">${t.username ? `<span class="mono">${esc(t.username)}</span>${personal ? '' : ' · '}` : ''}${personal ? '' : esc(t.planName)}</div>
                   </td>
                   <td>
@@ -2602,6 +2602,13 @@ function openTenantModal(existing = null) {
           </label>
           <span class="field__hint">网页登录后进入管理控制台；桌面客户端始终按普通用户授权。</span>
         </div>
+        <div class="field">
+          <label class="checkbox-row">
+            <input type="checkbox" id="tf-insider" ${existing?.insider ? 'checked' : ''}>
+            <span>内测用户</span>
+          </label>
+          <span class="field__hint">名下所有电脑先收到客户端测试版。取消后停在当前版本，等正式版追上。</span>
+        </div>
         <label class="checkbox-row" data-fields="exclusive">
           <input type="checkbox" role="switch" id="tf-auto-switch" ${existing?.exclusiveAutoSwitch ? 'checked' : ''}>
           <span>额度用完自动切换下一个账号</span>
@@ -2751,6 +2758,7 @@ function openTenantModal(existing = null) {
         swapDailyLimit: $('#tf-swap-limit').value.trim() === '' ? 3 : Math.max(0, Number($('#tf-swap-limit').value) || 0),
       }),
       isAdmin: $('#tf-admin').checked,
+      insider: $('#tf-insider').checked,
     };
     const unassigned = existing?.accessMode === 'single' && !existing.singleAccountId;
     if (payload.accessMode === 'single' && !payload.singleAccountId && !unassigned) {
@@ -2767,6 +2775,7 @@ function openTenantModal(existing = null) {
 
     if (userKind === 'exclusive' && blockers.length) return;
     if (existing && existing.isAdmin === payload.isAdmin && !self) delete payload.isAdmin;
+    if (existing && Boolean(existing.insider) === payload.insider) delete payload.insider;
     preserveHiddenSettings(payload, existing);
     const problem = validateTenant(payload, self);
     if (problem) return dialogs.announce(problem);

@@ -1,31 +1,41 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { clientUpdatesHTML, deviceRows, releaseActions, versionText } from '../admin/client-updates.js';
+import { clientUpdatesHTML, deviceRows, releaseActions, trialState, versionText } from '../admin/client-updates.js';
 
 const fixture = (policy = {}, extra = {}) => ({
-  policy: { all: 0, testers: [], ...policy },
+  policy: { all: 0, ...policy },
   releases: [{ build: 720, version: '0.7.2', notes: '<b>x</b>', platforms: ['darwin-arm64', 'windows-amd64'] }, { build: 710, version: '0.7.1', notes: '', platforms: ['darwin-arm64'] },
     { build: 730, version: '', notes: '', platforms: [], problem: '签名或文件不正确，不能推送' }],
   devices: [], counts: {}, ...extra,
 });
 const act = (d, build) => releaseActions(d, d.releases.find((r) => r.build === build));
 
-test('a release goes to testers first and to everybody only after it worked', () => {
+test('a release goes to insiders first and to everybody only after it worked on each system', () => {
+  const people = (policy, extra) => fixture(policy, { insiders: 2, ...extra });
   assert.equal(act(fixture(), 720).act, undefined);
-  assert.match(act(fixture(), 720).note, /先选择试用用户/);
-  assert.equal(act(fixture({ testers: ['t'] }), 720).act, 'test');
-  const trying = fixture({ testers: ['t'], test: 720 });
+  assert.match(act(fixture(), 720).note, /没有内测用户/);
+  assert.equal(act(people(), 720).act, 'test');
+  const trials = (mac, win) => [{ os: 'darwin', computers: mac[0], updated: mac[1] }, { os: 'windows', computers: win[0], updated: win[1] }];
+  const trying = people({ test: 720 }, { trials: trials([1, 1], [1, 0]) });
   assert.equal(act(trying, 720).act, undefined);
+  assert.match(act(trying, 720).note, /Mac 1 台已更新，等待 Windows 更新成功/);
   assert.equal(act(trying, 710).act, undefined);
-  trying.devices = [{ result: 'updated', resultBuild: 720 }];
+  trying.trials = trials([1, 1], [2, 1]);
   assert.equal(act(trying, 720).act, 'all');
-  assert.equal(act(fixture({ all: 720, testers: ['t'] }), 720).act, undefined);
-  assert.equal(act(fixture({ testers: ['t'] }), 730).act, undefined);
-  assert.match(act(fixture({ testers: ['t'], held: 720, heldWhy: '3 台电脑更新后无法启动' }), 720).note, /3 台/);
+  // Nobody has a computer to try it on: possible, but the page says so.
+  trying.trials = trials([1, 1], [0, 0]);
+  assert.equal(act(trying, 720).act, 'all');
+  assert.match(act(trying, 720).note, /内测用户没有可用的 Windows 电脑/);
+  assert.deepEqual(trialState(trying, trying.releases[0]).absent, ['Windows']);
+  trying.trials = trials([0, 0], [0, 0]);
+  assert.equal(act(trying, 720).act, undefined);
+  assert.equal(act(people({ all: 720 }), 720).act, undefined);
+  assert.equal(act(people(), 730).act, undefined);
+  assert.match(act(people({ held: 720, heldWhy: '3 台电脑更新后无法启动' }), 720).note, /3 台/);
 });
 
 test('the page puts trouble first and escapes what it is told', () => {
-  const d = fixture({ all: 710, testers: ['t'], blockLegacy: false }, {
+  const d = fixture({ all: 710, blockLegacy: false }, {
     counts: { undone: 1, legacy: 2, current: 1 },
     devices: [
       { deviceName: 'ok', tenantName: 'A', status: 'current', build: 710, platform: 'darwin-arm64', lastSeenAt: 9 },

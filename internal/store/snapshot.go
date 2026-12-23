@@ -54,6 +54,7 @@ type TenantSnapshot struct {
 	HasPassword         bool   `json:"hasPassword"`
 	Status              string `json:"status"`
 	IsAdmin             bool   `json:"isAdmin"`
+	Insider             bool   `json:"insider,omitempty"` // only told to administrators
 	PlanName            string `json:"planName"`
 	MaxDevices          int    `json:"maxDevices"`
 	MaxSharedGrants     int    `json:"maxSharedGrants"`
@@ -316,7 +317,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		        (SELECT count(*) FROM devices d WHERE d.tenant_id=t.id AND d.status='active'),
 		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND g.account_id NOT IN (SELECT id FROM accounts WHERE exclusive_id IS NOT NULL) AND g.kind='share' AND g.rental=0 AND g.status IN ('active','standby','returning')),
 		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND (g.kind='lease' OR g.rental=1) AND g.status IN ('active','returning')),
-		        EXISTS(SELECT 1 FROM exclusive_accounts x WHERE x.tenant_id=t.id), t.user_kind, t.exclusive_auto_switch
+		        EXISTS(SELECT 1 FROM exclusive_accounts x WHERE x.tenant_id=t.id), t.user_kind, t.exclusive_auto_switch, t.insider
 		 FROM tenants t WHERE (? = '' OR t.id = ?) ORDER BY t.created_at DESC`, tenantID, tenantID,
 	)
 	if err != nil {
@@ -326,11 +327,12 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		var ts TenantSnapshot
 		var created int64
 		if err := tRows.Scan(&ts.ID, &ts.Name, &ts.Username, &ts.HasPassword, &ts.Status, &ts.IsAdmin, &ts.PlanName, &ts.MaxDevices, &ts.MaxSharedGrants, &ts.MaxLeases, &created,
-			&ts.ActiveDevices, &ts.ActiveShared, &ts.ActiveLeases, &ts.HasExclusiveHistory, &ts.UserKind, &ts.ExclusiveAutoSwitch); err != nil {
+			&ts.ActiveDevices, &ts.ActiveShared, &ts.ActiveLeases, &ts.HasExclusiveHistory, &ts.UserKind, &ts.ExclusiveAutoSwitch, &ts.Insider); err != nil {
 			tRows.Close()
 			return snap, err
 		}
 		ts.CreatedAt = FormatTime(created)
+		ts.Insider = ts.Insider && role == "platform"
 		ts.PoolIDs = nonNilStrings(tenantPools[ts.ID])
 		ts.Pools = tenantPoolViews[ts.ID]
 		if ts.Pools == nil {

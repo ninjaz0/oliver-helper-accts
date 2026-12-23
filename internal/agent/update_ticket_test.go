@@ -16,6 +16,7 @@ import (
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
 	"github.com/ninjaz0/oliver-helper-accts/internal/server"
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 	"github.com/ninjaz0/oliver-helper-accts/internal/update"
 )
 
@@ -395,7 +396,8 @@ func TestPushReachesTheComputer(t *testing.T) {
 	if p, err := src.Policy(t.Context()); err != nil || p.Build != 0 {
 		t.Fatal(p, err)
 	}
-	u.must(u.db.SetClientTesters([]string{u.tenant}, "platform"))
+	yes := true
+	u.must(u.db.UpdateTenant(u.tenant, store.TenantInput{Name: "demo", Username: "demo", MaxDevices: 2, UserKind: "exclusive", Insider: &yes}, "platform"))
 	u.must(u.db.PushClientTest(701, "0.7.1", "platform"))
 	u.until("the computer does not hear about it", func() bool {
 		p := u.core.Snapshot().ClientUpdate
@@ -415,7 +417,7 @@ func TestPushReachesTheComputer(t *testing.T) {
 		d, err := u.db.ClientDevice(u.core.Snapshot().Config.DeviceID)
 		return err == nil && d.Result == "updated" && d.ResultBuild == 701 && d.Build == 700
 	})
-	u.must(u.db.PushClientAll(701, "0.7.1", "platform"))
+	u.must(u.db.PromoteClient(701, "0.7.1", nil, false, "platform"))
 	if p, err := src.Policy(t.Context()); err != nil || p.Build != 701 || !p.Required {
 		t.Fatal(p, err)
 	}

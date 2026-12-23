@@ -341,7 +341,7 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 	}
 	s.addAgentSwapState(resp, dev)
 	s.sawClient(r, dev.ID)
-	resp["clientUpdate"], _ = s.policyFor(dev.TenantID)
+	resp["clientUpdate"], _ = s.policyFor(dev.TenantID, clientBuild(r))
 	// Clients time expiry and quota resets against the server clock.
 	resp["serverTime"] = serverTime
 	state, err := s.store.ExclusiveState(dev.TenantID, dev.ID)

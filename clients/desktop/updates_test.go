@@ -135,6 +135,36 @@ func TestUpdateNothingToDo(t *testing.T) {
 	}
 }
 
+// Somebody who is no insider any more keeps what they have, and nothing stays
+// locked because of a release that is not meant for them.
+func TestUpdateAfterLeavingTheInsiders(t *testing.T) {
+	u, world, _, now := newTestUpdater(t)
+	world.want, world.stageErr = agent.UpdatePolicy{Build: 210, Required: true}, errors.New("offline")
+	u.follows(t.Context(), false)
+	*now = now.Add(3 * time.Hour)
+	u.enforce(t.Context())
+	if st := u.state(); !st.Locked {
+		t.Fatalf("%+v", st)
+	}
+	world.want = agent.UpdatePolicy{}
+	u.follows(t.Context(), false)
+	if st := u.state(); st.Locked || st.Required || st.Beta || u.allowHosting() != nil {
+		t.Fatalf("%+v", st)
+	}
+	// On a test release already: the older one for everybody is not installed.
+	installs := world.installs
+	world.want = agent.UpdatePolicy{Build: 190, Required: true, Beta: true}
+	u.follows(t.Context(), false)
+	if st := u.state(); !st.Beta || st.Available || world.installs != installs || u.allowHosting() != nil {
+		t.Fatalf("%+v", st)
+	}
+	world.want.Beta, world.want.Build = false, 200
+	u.follows(t.Context(), false)
+	if u.state().Beta {
+		t.Fatal("still marked after the release is for everybody")
+	}
+}
+
 func TestUpdateGoesThroughWithoutAsking(t *testing.T) {
 	u, world, log, _ := newTestUpdater(t)
 	world.want = agent.UpdatePolicy{Build: 210, Required: true}
