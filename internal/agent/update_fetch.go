@@ -156,6 +156,18 @@ func (s *UpdateSource) Policy(ctx context.Context) (UpdatePolicy, error) {
 
 var errNotSignedIn = errors.New("登录已失效")
 
+// StillWanted asks the server whether it wants a build at this moment. An error
+// means that nobody knows.
+func StillWanted(ctx context.Context, dir string, build int) (bool, error) {
+	src, err := NewUpdateSource(dir)
+	if err != nil {
+		return false, err
+	}
+	defer src.Close()
+	p, err := src.Policy(ctx)
+	return p.Build == build, err
+}
+
 func (s *UpdateSource) getWith(ctx context.Context, hc *http.Client, path string, limit int64) ([]byte, error) {
 	target, err := s.resolve(path)
 	if err != nil {
@@ -667,7 +679,7 @@ func (c *Core) postUpdateOutcome(ctx context.Context) {
 	defer hc.CloseIdleConnections()
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	raw, _ := json.Marshal(map[string]any{"result": last.Result, "from": last.From, "build": last.Build, "reason": last.Reason, "refused": notes.Refused})
+	raw, _ := json.Marshal(map[string]any{"result": last.Result, "from": last.From, "build": last.Build, "reason": last.Reason, "refused": append([]int{}, notes.Refused...)})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(server, "/")+"/agent/v1/update-result", bytes.NewReader(raw))
 	if err != nil {
 		return

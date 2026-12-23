@@ -225,7 +225,16 @@ func TestRC1BusyMigrationRetainsOwnershipAndIntent(t *testing.T) {
 			if s.Lifecycle.Intent != "stopped" || s.ConnectionState == "online" {
 				t.Fatal("automatic activation after stop")
 			}
-			if kind == "edited" || kind == "conflict" {
+			if kind == "edited" {
+				// The person has signed in meanwhile. ChatGPT is not disturbed.
+				if len(s.Lifecycle.Conflicts) > 0 || app.quits.Load() != 0 {
+					t.Fatal("did not leave it to the person", s.Lifecycle.Conflicts, app.quits.Load())
+				}
+				wantFile(t, auth, before)
+				wantAbsent(t, filepath.Join(h, managedMarkerFile))
+				return
+			}
+			if kind == "conflict" {
 				if len(s.Lifecycle.Conflicts) == 0 || app.quits.Load() != 0 {
 					t.Fatal("disturbed a real conflict")
 				}
@@ -1202,6 +1211,45 @@ func TestRetriedPromotionKeepsTheTarget(t *testing.T) {
 		app.lingers.Store(false)
 		if err := promote(); err != nil || (c.life.TargetGrant == nil) != other {
 			t.Fatal(other, err, c.life.TargetGrant)
+		}
+	}
+}
+
+// The system refuses to start the background service, and the person tries again.
+// That is another session, and what the first one handed over is only on disk.
+func TestRetriedBackgroundKeepsTheTarget(t *testing.T) {
+	for _, device := range []string{"dev", "another"} {
+		c, home := newTestCore(t)
+		configureLife(t, c, "https://example.test")
+		l := emptyLife()
+		l.Intent = "auto"
+		l.TargetGrant = &TargetGrant{"https://example.test", "ten", device, "g", "share"}
+		saveFixture(t, filepath.Join(c.stateDir, "lifecycle.json"), l)
+		for range 3 {
+			next, err := NewCore(c.stateDir, []string{home})
+			if err != nil {
+				t.Fatal(err)
+			}
+			next.HostMode = "session"
+			next.parent.Store(true)
+			stop := startCore(t, next)
+			if _, err := next.Call(t.Context(), "set_hosting_intent", json.RawMessage(`{"intent":"auto"}`)); err != nil {
+				t.Fatal(err)
+			}
+			stop()
+		}
+		kept, err := loadLifecycle(c.stateDir)
+		if err != nil || kept.Intent != "auto" || (kept.TargetGrant != nil) != (device == "dev") {
+			t.Fatalf("%s: %+v %v", device, kept.TargetGrant, err)
+		}
+		// Only then the background goes on with the account.
+		service, err := NewCore(c.stateDir, []string{home})
+		if err != nil {
+			t.Fatal(err)
+		}
+		service.HostMode, service.life = "background", kept
+		if service.canResume(service.cfg) != (device == "dev") {
+			t.Fatal(device, "resumes wrongly")
 		}
 	}
 }

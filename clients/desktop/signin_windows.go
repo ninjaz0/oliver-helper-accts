@@ -140,11 +140,7 @@ func (p *signinProcess) do(m signinMessage) {
 	case "load":
 		p.window.SetURL(m.Text)
 	case "say":
-		title := m.Step
-		if m.Note != "" {
-			title += "：" + m.Note
-		}
-		p.window.SetTitle(title)
+		p.window.SetTitle(signinTitle(m.Step, m.Note))
 	case "show":
 		p.window.Restore()
 		p.window.Focus()

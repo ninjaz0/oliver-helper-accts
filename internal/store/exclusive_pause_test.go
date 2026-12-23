@@ -2,6 +2,9 @@ package store
 
 import (
 	"errors"
+	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -31,6 +34,10 @@ func newPauseWorld(t *testing.T, mode string, signedIn bool) *pauseWorld {
 	w.now = w.now.Add(5 * day)
 	w.renewTokens()
 	return w
+}
+
+func (w *pauseWorld) status(status string) error {
+	return w.st.UpdateTenant(w.owner, TenantInput{Name: "alice", Username: "alice", MaxDevices: 5, Status: status}, "platform")
 }
 
 func (w *pauseWorld) read() ExclusiveCard { return loadExclusiveTest(w.t, w.st, w.card) }
@@ -126,10 +133,17 @@ func TestServerFindsAnotherPlan(t *testing.T) {
 			}
 		}
 	})
-	// A renewal does not change what was sold. The reading after it decides.
+	// A renewal does not change what was sold. A card in stock follows it.
 	t.Run("renewed with another plan", func(t *testing.T) {
-		for mode, want := range map[string]string{ClientLoginOn: "plus", ClientLoginOff: "pro"} {
+		for _, tc := range []struct {
+			mode, want string
+			stock      bool
+		}{{ClientLoginOn, "plus", false}, {ClientLoginOff, "plus", false}, {ClientLoginOn, "pro", true}, {ClientLoginOff, "pro", true}} {
+			mode, want := tc.mode, tc.want
 			w := newPauseWorld(t, mode, false)
+			if tc.stock {
+				w.card = w.readyCard("two", "plus").ID
+			}
 			a := w.read()
 			in := w.login(w.card, "server", 1)
 			in.Bundle.ChatGPTAccountID = a.AccountID
@@ -150,7 +164,7 @@ func TestOnlyALoginInServiceStartsTheClock(t *testing.T) {
 			exclusiveOK(t, err)
 		},
 		"suspended": func(t *testing.T, w *pauseWorld) {
-			exclusiveOK(t, w.st.UpdateTenant(w.owner, TenantInput{Name: "alice", Username: "alice", MaxDevices: 5, Status: "suspended"}, "platform"))
+			exclusiveOK(t, w.status("suspended"))
 		},
 	} {
 		for _, mode := range []string{ClientLoginOn, ClientLoginOff} {
@@ -237,5 +251,123 @@ func TestLateVerdictLeavesTheNextOrderAlone(t *testing.T) {
 			t.Fatal(name, stands, err)
 		}
 		w.untouched(w.sold)
+	}
+}
+
+// Whatever the order of events, the clock runs again exactly when the card can
+// be used, and never while a computer cannot get it.
+func TestClockFollowsTheCard(t *testing.T) {
+	steps := map[string]func(*pauseWorld) error{
+		"suspend": func(w *pauseWorld) error { return w.status("suspended") },
+		"restore": func(w *pauseWorld) error { return w.status("active") },
+		"correct": func(w *pauseWorld) error { return w.st.EditExclusive(w.card, ExclusiveEdit{}, "platform") },
+		"sweep":   func(w *pauseWorld) error { _, err := w.st.EndDeviceLogins(); return err },
+	}
+	var orders [][]string
+	var arrange func(done, left []string)
+	arrange = func(done, left []string) {
+		if len(left) == 0 {
+			if slices.Index(done, "suspend") < slices.Index(done, "restore") {
+				orders = append(orders, done)
+			}
+			return
+		}
+		for i := range left {
+			arrange(append(slices.Clone(done), left[i]), slices.Delete(slices.Clone(left), i, i+1))
+		}
+	}
+	arrange(nil, []string{"suspend", "restore", "correct", "sweep"})
+	for _, login := range []string{"computer", "server", "both"} {
+		for _, mode := range []string{ClientLoginOn, ClientLoginOff} {
+			for _, order := range orders {
+				t.Run(fmt.Sprint(login, " ", mode, " ", strings.Join(order, " ")), func(t *testing.T) {
+					w := newPauseWorld(t, mode, true)
+					_, err := w.st.ConfirmFault(w.own(w.laptop), "plan")
+					exclusiveOK(t, err)
+					switch login { // what is left to deliver it with
+					case "computer":
+						_, err = w.st.db.Exec(`UPDATE exclusive_accounts SET needs_relogin=1`)
+					case "server":
+						err = w.st.LoseDeviceLogin(w.owner, w.laptop, w.card, 1)
+					}
+					exclusiveOK(t, err)
+					stopped := w.unix(0)
+					var resumed int64
+					suspended, corrected, own := false, false, login != "server"
+					for _, step := range order {
+						w.now = w.now.Add(time.Minute)
+						exclusiveOK(t, steps[step](w))
+						switch step {
+						case "suspend":
+							suspended = true
+						case "restore":
+							suspended = false
+						case "correct":
+							corrected = true
+						case "sweep":
+							own = own && !suspended
+						}
+						if resumed == 0 && corrected && !suspended && (own || login != "computer") {
+							resumed = w.unix(0)
+						}
+						o, used := w.order(w.sold.ID), w.activeGrant(w.laptop) != nil
+						if resumed == 0 && (o.Status != OrderAftersale || o.paused != stopped || used) {
+							t.Fatalf("after %s: runs too early, in use %v, %+v", step, used, o)
+						}
+						if resumed > 0 && (o.Status != OrderActive || o.ends != resumed+int64(23*day/time.Second)) {
+							t.Fatalf("after %s: stands still, in use %v, %+v", step, used, o)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// OpenAI's answers that come after the administrator changed the card, or after
+// it was sold again, say nothing about the card of today.
+func TestAnswerAboutTheCardOfBefore(t *testing.T) {
+	good := QuotaSnapshot{HasPrimaryWindow: true, PrimaryWindowSeconds: 18000, PrimaryUsedPercent: 50, HasSecondaryWindow: true, SecondaryWindowSeconds: 604800}
+	for name, late := range map[string]func(*Store, ExclusiveCard) error{
+		"not accepted": func(s *Store, a ExclusiveCard) error {
+			_, err := s.SaveExclusiveQuota(a, "", QuotaSnapshot{}, "授权已失效，请重新授权", true)
+			return err
+		},
+		"no answer": func(s *Store, a ExclusiveCard) error {
+			_, err := s.SaveExclusiveQuota(a, "", QuotaSnapshot{}, "额度暂时读取失败，请稍后重试", false)
+			return err
+		},
+		"a reading": func(s *Store, a ExclusiveCard) error {
+			_, err := s.SaveExclusiveQuota(a, "plus", good, "", false)
+			return err
+		},
+	} {
+		for _, mode := range []string{ClientLoginOn, ClientLoginOff} {
+			w := newPauseWorld(t, mode, true)
+			card := w.read()
+			o := w.resell(w.user("bob", ""))
+			before := w.read()
+			if err := late(w.st, card); !errors.Is(err, ErrConflict) {
+				t.Fatal(name, mode, err)
+			}
+			if a, got := w.read(), w.order(o.ID); a.ServerLogin != "active" || a.QuotaError != before.QuotaError || a.QuotaUpdatedAt != before.QuotaUpdatedAt || got.Status != OrderActive || got.ends != o.ends {
+				t.Fatalf("%s: %+v, %+v", name, a, got)
+			}
+		}
+	}
+	// The plan was entered wrongly and is corrected while the server asks.
+	w := newPauseWorld(t, ClientLoginOn, true)
+	card, own := w.read(), w.own(w.laptop)
+	_, err := w.st.ConfirmFault(own, "plan")
+	exclusiveOK(t, err)
+	exclusiveOK(t, w.st.EditExclusive(w.card, ExclusiveEdit{Plan: "pro"}, "platform"))
+	if stands, err := w.st.ConfirmFault(own, "plan"); err != nil || stands {
+		t.Fatal("not plus, as everybody knows", stands, err)
+	}
+	if _, err = w.st.SaveExclusiveQuota(card, "pro", QuotaSnapshot{}, "", false); !errors.Is(err, ErrConflict) {
+		t.Fatal(err)
+	}
+	if a, o := w.read(), w.order(w.sold.ID); a.PlanType != "pro" || a.Fault != "" || a.ServerLogin != "active" || o.Status != OrderActive {
+		t.Fatalf("%+v, %+v", a, o)
 	}
 }

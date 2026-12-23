@@ -190,7 +190,7 @@ func NewLocalIPCServer(stateDir, socketPath string, explicitHomes []string) (*Lo
 func (s *LocalIPCServer) SocketPath() string { return s.socketPath }
 
 // newDaemon wires a Daemon to this core's desktop manager, personal stash, and event pump.
-func (c *Core) newDaemon(gen uint64, serverURL string, hc *http.Client, bearerToken string, homes []string) *Daemon {
+func (c *Core) newDaemon(gen, run uint64, serverURL string, hc *http.Client, bearerToken string, homes []string) *Daemon {
 	d := NewDaemon(serverURL, hc, c.stateDir, homes)
 	d.Writer.beforeWrite = c.beforeWrite
 	d.Now = c.Now
@@ -198,7 +198,7 @@ func (c *Core) newDaemon(gen uint64, serverURL string, hc *http.Client, bearerTo
 	d.BearerToken = bearerToken
 	d.PersonalStash = c.personalStash
 	d.OnEvent = func(ev DaemonEvent) {
-		c.enqueueEvent(gen, ev)
+		c.enqueueEvent(gen, run, ev)
 	}
 	return d
 }
@@ -326,8 +326,8 @@ func (c *Core) canAuthenticateUploadLocked() bool {
 		c.connectionState != "revoked" && c.connectionState != "cert_expired"
 }
 
-func (c *Core) enqueueEvent(gen uint64, ev DaemonEvent) {
-	item := taggedDaemonEvent{gen: gen, ev: ev}
+func (c *Core) enqueueEvent(gen, run uint64, ev DaemonEvent) {
+	item := taggedDaemonEvent{gen: gen, run: run, ev: ev}
 	select {
 	case c.eventCh <- item:
 	default:
@@ -371,7 +371,7 @@ func (c *Core) eventPump(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case item := <-c.eventCh:
-			c.handleDaemonEvent(item.gen, item.ev)
+			c.handleDaemonEvent(item.gen, item.run, item.ev)
 		case <-usageChanges:
 			c.emit("snapshot", c.desktopSnapshot(c.DesktopRunning()))
 		}
@@ -674,14 +674,18 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 	return grantsChanged || swapChanged || profileChanged || budgetsChanged || updateChanged, grantRead{grantsListed, gen, reqSeq}, nil
 }
 
-func (c *Core) handleDaemonEvent(gen uint64, ev DaemonEvent) {
+func (c *Core) handleDaemonEvent(gen, run uint64, ev DaemonEvent) {
 	shouldRefreshGrants := false
 	broadcastSnapshot := true
 	c.mu.Lock()
-	// Only a running stream emits connection events. One still queued when
-	// the run returned is stale, like an event from a stopped run, and must
-	// not replace the final state with a connection that no longer exists.
-	if gen != c.identityGen || ev.Kind == "connection" && c.daemonExited {
+	// Only a running stream emits connection events. One still queued when that
+	// stream returned must not replace the final state with a connection that no
+	// longer exists. What it said still belongs in the log.
+	over := run != 0 && (run == c.daemonOver || run != c.daemonRun)
+	if ev.Kind == "connection" && (over || gen != c.identityGen) {
+		_ = ProcessLog(c.stateDir, "agent").Line("INFO", "connection", "late "+ev.State+" "+ev.Detail)
+	}
+	if gen != c.identityGen || ev.Kind == "connection" && over {
 		c.mu.Unlock()
 		return
 	}
@@ -853,13 +857,14 @@ func (c *Core) startStream(selected string) error {
 	}
 	homes := DiscoverCodexHomes(c.cfg.CodexHomes)
 	gen := c.identityGen
-	d := c.newDaemon(gen, c.cfg.ServerURL, hc, bearerTok, homes)
+	c.daemonRun++
+	run := c.daemonRun
+	d := c.newDaemon(gen, run, c.cfg.ServerURL, hc, bearerTok, homes)
 	dctx, cancel := context.WithCancel(c.runCtx)
 	done := make(chan struct{})
 	c.daemon = d
 	c.daemonCancel = cancel
 	c.daemonDone = done
-	c.daemonExited = false
 	c.connectionState = "connecting"
 	c.lastError = ""
 	c.mu.Unlock()
@@ -871,7 +876,7 @@ func (c *Core) startStream(selected string) error {
 			c.mu.Lock()
 			sameIdentity := c.identityGen == gen
 			if sameIdentity {
-				c.daemonExited = true
+				c.daemonOver = run
 				if c.connectionState != "cert_expired" && c.connectionState != "revoked" {
 					c.connectionState = "disconnected"
 				}
@@ -1214,6 +1219,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 	switch method {
 	case "login", "connect", "switch_account", "set_hosting_intent",
 		"set_exclusive_current", "set_exclusive_auto_switch", "restore_personal",
+		"update_codex_homes", "set_codex_homes_if_match",
 		"stop_hosting", "retry_pending_return", "resolve_conflict", "retry_desktop":
 		c.desk.asked.Store(true)
 		defer c.desk.asked.Store(false)
@@ -1693,7 +1699,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		}
 		if !started {
 			c.mu.Lock()
-			c.daemon = c.newDaemon(c.identityGen, c.cfg.ServerURL, nil, "", homes)
+			c.daemon = c.newDaemon(c.identityGen, 0, c.cfg.ServerURL, nil, "", homes)
 			c.mu.Unlock()
 		}
 		snap := c.Snapshot()

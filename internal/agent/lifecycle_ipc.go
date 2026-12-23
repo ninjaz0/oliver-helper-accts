@@ -40,8 +40,12 @@ func (c *Core) canResume(cfg UIConfig) bool {
 	if c.HostMode == "session" || c.life.Intent == "session" {
 		return false
 	}
-	t := c.life.TargetGrant
-	return c.permitted() && t != nil && t.ServerURL == cfg.ServerURL && t.TenantID != "" && (cfg.TenantID == "" || cfg.TenantID == t.TenantID) && t.DeviceID != "" && t.DeviceID == cfg.DeviceID && t.GrantID != "" && (t.Mode == "share" || t.Mode == "lease")
+	return c.permitted() && c.life.TargetGrant.belongs(cfg)
+}
+
+// belongs reports a target that was chosen with the login of these settings.
+func (t *TargetGrant) belongs(cfg UIConfig) bool {
+	return t != nil && t.ServerURL == cfg.ServerURL && t.TenantID != "" && (cfg.TenantID == "" || cfg.TenantID == t.TenantID) && t.DeviceID != "" && t.DeviceID == cfg.DeviceID && t.GrantID != "" && (t.Mode == "share" || t.Mode == "lease")
 }
 
 // usableLocked reports a core that is read-only or not attached yet. The
@@ -165,8 +169,14 @@ func (c *Core) lifecycleCall(ctx context.Context, method string, raw json.RawMes
 		// A live session may be promoted without losing its verified target.
 		// If that got stuck on the way, a retry goes on with the same target.
 		// Any other choice since then has moved the epoch.
+		// The background may also have failed to start after this was saved, and
+		// the process that saved it is gone. Then the choice is still on disk.
+		c.mu.Lock()
+		cfg := c.cfg
+		c.mu.Unlock()
+		saved := c.promoteEpoch == 0 && c.life.Intent == "auto" && c.life.TargetGrant.belongs(cfg)
 		promote := c.HostMode == "session" && c.parent.Load() && p.Intent == "auto" &&
-			(c.life.Intent == "session" && c.confirm != nil || c.promoteEpoch != 0 && c.promoteEpoch == c.life.Epoch && c.life.TargetGrant != nil)
+			(saved || c.life.Intent == "session" && c.confirm != nil || c.promoteEpoch != 0 && c.promoteEpoch == c.life.Epoch && c.life.TargetGrant != nil)
 		c.life.Epoch++
 		c.promoteEpoch = 0
 		if promote {

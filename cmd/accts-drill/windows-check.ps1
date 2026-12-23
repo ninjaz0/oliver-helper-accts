@@ -144,6 +144,17 @@ try {
     Wait-For 'program runs' 60 { [bool](Running) }
     Start-Sleep 20
     Check '9002 is not tried again' ((Hash $app) -eq (Hash $one))
+    Write-Host '== 9. the push is held when the old version has already ended'
+    ToFirst
+    Set-Content (Join-Path $data 'drill-wait') 'ask'
+    Push-Build 9002
+    Wait-For 'the installer is about to begin' 120 { Test-Path (Join-Path $data 'drill-waiting') }
+    Push-Build 0
+    Remove-Item -Force (Join-Path $data 'drill-wait')
+    Wait-For 'not installed' 20 { Logged '0.0.2 is not wanted any more' }
+    Wait-For 'program runs' 60 { [bool](Running) }
+    Start-Sleep 20
+    Check '9001 stays' ((Hash $app) -eq (Hash $one))
   }
 } finally {
   Write-Host '== log'

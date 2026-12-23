@@ -200,6 +200,19 @@ until_true "service of 9001 runs" 90 svc 9001
 sleep 20
 check "9002 is not tried again" is_build 9001
 comes_back 9001
+echo "== 10. the push is held when the old version has already ended"
+to_9001
+echo ask > "$DATA/drill-wait"
+"$DIR/accts-drill" push -dir "$DIR" -build 9002
+until_true "the installer is about to begin" 120 test -e "$DATA/drill-waiting"
+check "the application has ended" no_ui
+"$DIR/accts-drill" push -dir "$DIR" -build 0
+rm -f "$DATA/drill-wait"
+until_true "not installed" 20 logged "0.0.2 is not wanted any more"
+until_true "application runs" 60 ui
+until_true "service of 9001 runs" 90 svc 9001
+sleep 20
+check "9001 stays" is_build 9001
 echo "== log"
 grep -h 'update\|service' "$LOG" | tail -60
 echo "== server"

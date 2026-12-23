@@ -254,7 +254,7 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 	c.mu.Lock()
 	cfgErr := c.readConfig(true)
 	c.cfg.CodexHomes = DiscoverCodexHomes(c.cfg.CodexHomes)
-	d := c.newDaemon(c.identityGen, c.cfg.ServerURL, nil, "", c.cfg.CodexHomes)
+	d := c.newDaemon(c.identityGen, 0, c.cfg.ServerURL, nil, "", c.cfg.CodexHomes)
 	if c.authModeLocked() != "" {
 		c.connectionState = "disconnected"
 	} else {
@@ -292,6 +292,7 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 	// RC1 persisted a process observation as a file ownership conflict.
 	// Keep the journal, expected contents and all actual ownership failures.
 	c.life.discardLegacyBusy()
+	c.dropSolvedConflicts(d.state)
 	if p := c.life.PendingReturn; p != nil {
 		if p.DeviceID != "" && p.DeviceID != c.cfg.DeviceID || d.state.GrantID != "" && (p.GrantID != d.state.GrantID || p.AccountID != d.state.AccountID) {
 			c.invalidate()
@@ -444,7 +445,11 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt bool) error {
 	}
 	op := c.life.Op
 	leaseHome := ""
-	changing := map[string]bool{}
+	changing, keeping, quit := map[string]bool{}, map[string]bool{}, false
+	keeps := func(h string, m *ManagedMarker) bool {
+		auth, err := readOptionalFile(filepath.Join(h, "auth.json"))
+		return err == nil && c.takenBack(m, auth, st)
+	}
 	for _, h := range homes {
 		m, err := ReadMarker(h)
 		if err != nil {
@@ -458,6 +463,8 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt bool) error {
 				c.conflict(h, err.Error())
 			} else {
 				changing[h] = true
+				keeping[h] = keeps(h, m)
+				quit = quit || !keeping[h] // ChatGPT may go on with the person's own login
 			}
 		}
 		if m.Mode == "lease" {
@@ -468,7 +475,7 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt bool) error {
 			leaseHome = h
 		}
 	}
-	if len(changing) > 0 && !desktopHeld {
+	if quit && !desktopHeld {
 		if c.desk.phase == "waiting_cleanup" && !c.desk.retry && !interrupt {
 			return c.saveLife()
 		}
@@ -495,7 +502,7 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt bool) error {
 			c.mu.Unlock()
 			continue
 		}
-		if _, e := ReadMarker(h); e == nil && !changing[h] {
+		if m, e := ReadMarker(h); e == nil && (!changing[h] || keeping[h] && !keeps(h, m)) {
 			c.conflict(h, changedLogin)
 			continue
 		}
@@ -601,6 +608,12 @@ func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpS
 			savedCfg = cfg
 		}
 	}
+	if c.takenBack(m, auth, *st) {
+		if probe {
+			return nil
+		}
+		return c.keepSignIn(h, d, m, auth, cfg)
+	}
 	// A crash can leave a merged config on disk after consuming the old
 	// backup. Only the exact result pinned in the restore journal counts.
 	configDone := recorded && progress.Phase == "restoring_files" && m.Phase == phaseRestoring && b.matchesConfig(cfg)
@@ -623,7 +636,10 @@ func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpS
 			return unknown
 		}
 	}
-	if m.Phase != phaseManaged && optionalSHA(auth) == optionalSHA(saved) {
+	// While the original goes back, a missing login is one that got lost on the
+	// way. At any other time the person may have signed out.
+	lost := m.Phase == phaseRestoring && auth == nil && saved != nil
+	if m.Phase != phaseManaged && optionalSHA(auth) == optionalSHA(saved) || lost {
 		if m.Mode == "lease" && m.Phase == phasePreparing && d.offlinePark == nil && progress.Phase == "applying" {
 			// Interrupted before publishing new credentials. No lease was installed.
 			*st = LocalState{}
@@ -689,6 +705,45 @@ func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpS
 		return unknown
 	}
 	return nil
+}
+
+// takenBack reports that the person signed in over the shared account. Before
+// and after hosting the original itself is there, which is no sign of that.
+func (c *Core) takenBack(m *ManagedMarker, auth []byte, st LocalState) bool {
+	return m.Version == 1 && m.Mode == "share" && auth != nil && (m.Phase == phaseManaged || optionalSHA(auth) != m.OriginalAuthSHA) &&
+		c.isLocalLogin(auth, st) && classifyLogin(m, auth, st) == loginPersonal
+}
+
+// keepSignIn leaves a home to the person who signed in there. The original
+// moves aside, and hosting starts again only when the person says so.
+func (c *Core) keepSignIn(h string, d *Daemon, m *ManagedMarker, auth, cfg []byte) error {
+	c.life.Intent, c.life.TargetGrant = "stopped", nil
+	c.life.Baselines[h] = baseline(auth, cfg)
+	c.life.Op.Homes[h] = HomeOpState{"restoring_files", m.GrantID}
+	if err := c.saveLife(); err != nil {
+		return err
+	}
+	if checkUnchanged(filepath.Join(h, "auth.json"), auth) != nil || archiveStash(d.Writer.homeStashDir(h)) != nil ||
+		d.Writer.change(filepath.Join(h, managedMarkerFile), nil, false) != nil {
+		return errors.New(changedLogin)
+	}
+	return nil
+}
+
+// dropSolvedConflicts has a start look again at a login that got lost while the
+// original went back, or that is the person's own by now.
+func (c *Core) dropSolvedConflicts(st LocalState) {
+	for h := range c.life.Conflicts {
+		m, err := ReadMarker(h)
+		if err != nil {
+			continue
+		}
+		auth, err := readOptionalFile(filepath.Join(h, "auth.json"))
+		if err == nil && (m.Phase == phaseRestoring && auth == nil || c.takenBack(m, auth, st) ||
+			m.Version == 1 && m.Phase != phaseManaged && auth != nil && optionalSHA(auth) == m.OriginalAuthSHA) {
+			delete(c.life.Conflicts, h)
+		}
+	}
 }
 
 func parkLease(d *Daemon, st *LocalState, raw []byte) error {

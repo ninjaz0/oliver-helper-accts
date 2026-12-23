@@ -315,6 +315,35 @@ func TestDownloadThatStandsStillEnds(t *testing.T) {
 	}
 }
 
+// The installer asks this in a process of its own, with nothing but the folder.
+func TestStillWanted(t *testing.T) {
+	answer := `{"build":710,"required":true}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if answer == "" {
+			w.WriteHeader(502)
+			return
+		}
+		fmt.Fprint(w, answer)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	raw, _ := json.Marshal(map[string]any{"serverUrl": srv.URL, "insecureLocal": true})
+	if err := os.WriteFile(filepath.Join(dir, "ui-config.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		answer string
+		build  int
+		yes    bool
+		err    bool
+	}{{answer, 710, true, false}, {answer, 709, false, false}, {`{"build":0}`, 710, false, false}, {"", 710, false, true}, {"{", 710, false, true}} {
+		answer = c.answer
+		if yes, err := StillWanted(t.Context(), dir, c.build); yes != c.yes || (err != nil) != c.err {
+			t.Errorf("%q: %v %v", c.answer, yes, err)
+		}
+	}
+}
+
 // Settings that this version cannot read are no reason not to ask for the next.
 func TestUpdateSourceWithoutSettings(t *testing.T) {
 	for name, raw := range map[string]string{"none": "", "broken": "{", "from the future": `{"serverUrl":["https://example.test"]}`, "no address": `{"deviceName":"x"}`} {
@@ -636,5 +665,40 @@ func TestInstallerURL(t *testing.T) {
 				t.Fatal(got, err)
 			}
 		})
+	}
+}
+
+// The installer writes while the new program reads, in another process. A record
+// that is gone for a moment would tell that program to leave.
+func TestUpdateRecordIsNeverGone(t *testing.T) {
+	dir := t.TempDir()
+	r := testRecord(filepath.Join(dir, "test.app"), UpdateReady)
+	if err := r.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	done := make(chan int)
+	go func() {
+		n := 0
+		for ; ctx.Err() == nil; n++ {
+			r.Starts = n
+			if err := r.Save(dir); err != nil {
+				t.Error("write", n, err)
+				break
+			}
+		}
+		done <- n
+	}()
+	reads := 0
+	for ; ctx.Err() == nil; reads++ {
+		if now, err := ReadUpdateRecord(dir); err != nil || now == nil {
+			t.Error("read", reads, now, err)
+			break
+		}
+	}
+	cancel()
+	if writes := <-done; writes < 20 || reads < 20 {
+		t.Fatal("too few to prove anything", writes, reads)
 	}
 }
