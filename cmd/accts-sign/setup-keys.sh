@@ -14,7 +14,7 @@ go build -o "$DIR/accts-sign" ./cmd/accts-sign
 for name in main backup; do
   echo
   if [[ "$name" == main ]]; then
-    echo "第 1 把：日常发布用。口令每次发布都要输入。"
+    echo "第 1 把：日常发布用。"
   else
     echo "第 2 把：备用。口令请和第 1 把不同。"
   fi

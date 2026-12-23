@@ -8,8 +8,8 @@
 //	accts-sign verify -dir <release>                 check the signature and the files
 //	accts-sign keys                                  fail unless this source has both keys
 //
-// The password is only read from the terminal. A script or an agent cannot sign
-// a release by itself.
+// The password is only read from the terminal, never from an argument or the
+// environment. See docs/auto-update/keys.md for who signs.
 package main
 
 import (
