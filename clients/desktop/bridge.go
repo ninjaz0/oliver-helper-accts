@@ -520,7 +520,7 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 
 	case "apply_update_now":
 		// It goes on by itself. This only spares the wait after a failure.
-		b.updates.nudge()
+		b.updates.hurry()
 		return b.updates.state(), nil
 
 	case "quit_app":

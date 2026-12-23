@@ -637,7 +637,7 @@ test('the settings mark a test release and offer what helps', async () => {
   assert.match(locked.text, /需要更新才能继续使用.*网络连接失败/);
   assert.ok(locked.retry && locked.download);
   const failed = show({ phase: 'failed', available: true, title: '新版本 v0.7.3', error: '网络连接失败', downloadUrl: 'https://example.test/x' });
-  assert.ok(failed.retry && !failed.download);
+  assert.ok(failed.retry && failed.download);
   const undone = show({ phase: 'undone', available: true, canSelfUpdate: false, title: 'v0.7.3 打不开，已换回 v0.7.2', downloadUrl: 'https://example.test/x' });
   assert.match(undone.text, /已换回/);
   assert.ok(!undone.retry && !undone.download);

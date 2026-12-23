@@ -28,3 +28,5 @@ func launchProgram(app string, reopen bool) (int, error) {
 func findPrograms(string) []int { return nil } // launchProgram names them
 
 func platformCall([]string) bool { return false }
+
+func releaseService(string) error { return nil }

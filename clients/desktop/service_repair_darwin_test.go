@@ -90,8 +90,13 @@ func TestServiceStartsAfterTheApplicationWasReplaced(t *testing.T) {
 	for _, mute := range []bool{false, true} {
 		h, m := repairHost(t, "notRegistered")
 		m.stale, m.mute = true, mute
-		h.resumeAfterUpdate(true)
+		if err := agent.KeepService(m.dir, true); err != nil {
+			t.Fatal(err)
+		}
 		h.afterUpdate(t.Context())
+		if agent.ServicePending(m.dir) {
+			t.Fatal("still pending")
+		}
 		if h.client == nil || h.client.hello.Build != "701" || m.forgets != 1 || m.registrations != 2 || !h.background().Connected {
 			t.Fatalf("mute %v, forgotten %d, registered %d: %+v", mute, m.forgets, m.registrations, h.background())
 		}
@@ -141,7 +146,7 @@ func TestServiceThatDoesNotStartIsReported(t *testing.T) {
 
 func TestServiceOffInSystemSettingsStaysOff(t *testing.T) {
 	h, m := repairHost(t, "requiresApproval")
-	h.resumeAfterUpdate(true)
+	_ = agent.KeepService(m.dir, true)
 	h.afterUpdate(t.Context())
 	for i := range 5 {
 		h.repairService(t.Context(), time.Now().Add(time.Duration(i)*time.Hour))
@@ -185,13 +190,13 @@ func TestServiceOfTheLastVersionIsReplaced(t *testing.T) {
 func TestMacHandOver(t *testing.T) {
 	record := func(dir string) agent.UpdateRecord {
 		app := filepath.Join(dir, "OliverACCTS.app")
-		return agent.UpdateRecord{HostPID: os.Getpid(), HelperPID: os.Getpid(), App: app, Stage: agent.StagePath(app, 710), FromBuild: 701, Build: 710,
+		return agent.UpdateRecord{HostPID: os.Getpid(), HelperPID: os.Getpid(), App: app, Stage: agent.StagePath(app, 710), Kept: agent.StagePath(app, 710), FromBuild: 701, Build: 710,
 			FromVersion: "0.7.0", Version: "0.7.1", Nonce: "n", Phase: agent.UpdatePrepared, At: time.Now()}
 	}
 	check := func(t *testing.T, dir string, service bool) {
 		t.Helper()
 		r, err := agent.ReadUpdateRecord(dir)
-		if err != nil || r == nil || r.Phase != agent.UpdateReady || r.RestoreService != service {
+		if err != nil || r == nil || r.Phase != agent.UpdateReady || agent.ServicePending(dir) != service {
 			t.Fatalf("%+v %v", r, err)
 		}
 		release, err := agent.AcquireStateLock(dir)
@@ -248,6 +253,53 @@ func TestMacHandOver(t *testing.T) {
 			t.Fatal("left a record")
 		}
 	})
+}
+
+// Whatever ends this program between the end of the service and its return, the
+// next start brings it back. A failed attempt does not forget it either.
+func TestServiceIsNotForgotten(t *testing.T) {
+	h, m := repairHost(t, "notRegistered")
+	_ = m.register()
+	if err := h.forgetService(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !agent.ServicePending(m.dir) {
+		t.Fatal("nothing remembers it")
+	}
+	m.dead = true
+	next := testHost(m.dir, m)
+	next.rt.Build = 701
+	next.afterUpdate(t.Context())
+	if !agent.ServicePending(m.dir) || !next.restoreFailed {
+		t.Fatal("given up")
+	}
+	m.dead = false
+	next = testHost(m.dir, m)
+	next.rt.Build = 701
+	t.Cleanup(func() { next.detach() })
+	next.afterUpdate(t.Context())
+	if agent.ServicePending(m.dir) || next.client == nil {
+		t.Fatal("not brought back")
+	}
+	// Whoever turns it off does not get it back.
+	_ = agent.KeepService(m.dir, true)
+	if err := next.unregister(t.Context()); err != nil || agent.ServicePending(m.dir) {
+		t.Fatal("comes back", err)
+	}
+}
+
+// The system command that opens applications does not come back.
+func TestLaunchDoesNotWaitForEver(t *testing.T) {
+	command, patience := openCommand, launchPatience
+	defer func() { openCommand, launchPatience = command, patience }()
+	openCommand, launchPatience = filepath.Join(t.TempDir(), "open"), 300*time.Millisecond
+	if err := os.WriteFile(openCommand, []byte("#!/bin/sh\nexec sleep 20\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	if _, err := launchProgram("/x.app", true); err != nil || time.Since(began) > 5*time.Second {
+		t.Fatal(err, time.Since(began))
+	}
 }
 
 func TestLockForUpdateWithoutHelper(t *testing.T) {

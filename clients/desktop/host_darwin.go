@@ -128,7 +128,6 @@ type macHost struct {
 	stopID         string
 	closed         bool
 	restoreFailed  bool
-	restore        bool      // an update has ended the background service
 	unreachable    time.Time // since when the enabled service does not answer
 	repairs        int       // attempts to start it, see service_repair_darwin.go
 	nextRepair     time.Time
@@ -769,6 +768,9 @@ func (h *macHost) unregister(ctx context.Context) error {
 		if h.service.status() != "notRegistered" {
 			return errors.New("后台停用尚未确认，请检查系统设置")
 		}
+	}
+	if err := agent.KeepService(h.dir, false); err != nil {
+		return err // It would come back with the next start.
 	}
 	h.detach()
 	return h.waitChild(ctx)

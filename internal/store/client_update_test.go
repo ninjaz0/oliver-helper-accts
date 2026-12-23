@@ -134,6 +134,49 @@ func TestClientUpdateDecisions(t *testing.T) {
 }
 
 // One bad computer among many does not stop a release.
+// A test release and one for everybody are on their way at the same time. Only
+// the one that goes wrong is held back.
+func TestClientUpdateHoldsTheRightRelease(t *testing.T) {
+	for _, bad := range []int{710, 720} {
+		s := openTestStore(t)
+		tenant, err := s.CreateTenant(TenantInput{Name: "a", Username: "user-a", Password: "password-123456", MaxDevices: 20}, "platform")
+		if err != nil {
+			t.Fatal(err)
+		}
+		markInsider(t, s, tenant, true)
+		device := func(name string) string {
+			id := NewID("dev")
+			if _, err := s.db.Exec(`INSERT INTO devices(id,tenant_id,name,os,token_hash,created_at,last_seen_at) VALUES(?,?,?,?,?,?,?)`, id, tenant, name, "darwin", id, s.Now().Unix(), s.Now().Unix()); err != nil {
+				t.Fatal(err)
+			}
+			return id
+		}
+		if err := s.PushClientTest(710, "0.7.1", "admin"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ReportClientUpdate(device("first"), "updated", 700, 710, ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(s.PromoteClient(710, "0.7.1", []string{"darwin"}, false, "admin"), s.PushClientTest(720, "0.7.2", "admin")); err != nil {
+			t.Fatal(err)
+		}
+		held := false
+		for i := range holdAfterUndone {
+			if held, err = s.ReportClientUpdate(device(fmt.Sprint(i)), "undone", 700, bad, ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c, _ := s.ClientUpdates()
+		all, test := 0, 720
+		if bad == 720 {
+			all, test = 710, 0
+		}
+		if !held || c.Held != bad || c.All != all || c.Test != test {
+			t.Fatalf("%d: %v %+v", bad, held, c)
+		}
+	}
+}
+
 func TestClientUpdateGoesOnDespiteFewFailures(t *testing.T) {
 	s := openTestStore(t)
 	id, err := s.CreateTenant(TenantInput{Name: "a", Username: "user-a", Password: "password-123456", MaxDevices: 50}, "platform")

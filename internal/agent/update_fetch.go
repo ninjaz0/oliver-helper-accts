@@ -16,7 +16,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -45,6 +44,7 @@ type UpdateSource struct {
 	base   *url.URL
 	client *http.Client
 	keys   []update.ReleaseKey
+	device *http.Client // what the server knows this computer by, nil if it is not signed in
 	GOOS   string
 	GOARCH string
 }
@@ -52,6 +52,22 @@ type UpdateSource struct {
 // ErrUpdateServer means that the server cannot deliver the update at the moment.
 // That is not the fault of this computer, so it never locks anybody out.
 var ErrUpdateServer = errors.New("更新服务器暂时无法提供文件")
+
+// UpdateHereError is a failure whose cause is certainly on this computer, such
+// as a full disk. Only these lock anybody out in the end. A wrong signature, a
+// broken file or no connection may as well be the fault of somebody else.
+type UpdateHereError struct{ Err error }
+
+func (e UpdateHereError) Error() string { return e.Err.Error() }
+func (e UpdateHereError) Unwrap() error { return e.Err }
+
+// UpdateFailsHere marks an error as one of this computer.
+func UpdateFailsHere(err error) error {
+	if err == nil {
+		return nil
+	}
+	return UpdateHereError{err}
+}
 
 const (
 	// A connection that delivers nothing for this long is dead. There is no limit
@@ -67,7 +83,11 @@ func NewUpdateSource(dir string) (*UpdateSource, error) {
 	if c.unconfirmedServer {
 		return nil, errors.New("请先确认更新服务器")
 	}
-	return newUpdateSource(dir, c.cfg.ServerURL, c.cfg.CAPath, c.cfg.InsecureLocal, update.BuiltinKeys())
+	s, err := newUpdateSource(dir, c.cfg.ServerURL, c.cfg.CAPath, c.cfg.InsecureLocal, update.BuiltinKeys())
+	if err == nil && c.isEnrolledLocked() {
+		s.device, _, _ = c.buildClientLocked()
+	}
+	return s, err
 }
 
 func newUpdateSource(dir, server, ca string, insecure bool, keys []update.ReleaseKey) (*UpdateSource, error) {
@@ -83,7 +103,12 @@ func newUpdateSource(dir, server, ca string, insecure bool, keys []update.Releas
 	return &UpdateSource{dir: dir, base: base, client: hc, keys: keys, GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, nil
 }
 
-func (s *UpdateSource) Close() { s.client.CloseIdleConnections() }
+func (s *UpdateSource) Close() {
+	s.client.CloseIdleConnections()
+	if s.device != nil {
+		s.device.CloseIdleConnections()
+	}
+}
 
 // resolve pins every address to the origin of the configured server.
 func (s *UpdateSource) resolve(ref string) (string, error) {
@@ -107,11 +132,17 @@ type UpdatePolicy struct {
 	Beta bool `json:"beta,omitempty"`
 }
 
-// Policy asks for the update of a computer that is not signed in. The others hear
-// about theirs along with the list of accounts.
+// Policy asks what this computer has to run at this moment. The answer that
+// comes along with the list of accounts may be an old one.
 func (s *UpdateSource) Policy(ctx context.Context) (UpdatePolicy, error) {
 	var p UpdatePolicy
-	raw, err := s.get(ctx, "/api/releases/policy", 64<<10)
+	raw, err := []byte(nil), errNotSignedIn
+	if s.device != nil {
+		raw, err = s.getWith(ctx, s.device, "/agent/v1/update-policy", 64<<10)
+	}
+	if errors.Is(err, errNotSignedIn) {
+		raw, err = s.getWith(ctx, s.client, "/api/releases/policy", 64<<10)
+	}
 	if err != nil {
 		return p, err
 	}
@@ -121,7 +152,9 @@ func (s *UpdateSource) Policy(ctx context.Context) (UpdatePolicy, error) {
 	return p, nil
 }
 
-func (s *UpdateSource) get(ctx context.Context, path string, limit int64) ([]byte, error) {
+var errNotSignedIn = errors.New("登录已失效")
+
+func (s *UpdateSource) getWith(ctx context.Context, hc *http.Client, path string, limit int64) ([]byte, error) {
 	target, err := s.resolve(path)
 	if err != nil {
 		return nil, err
@@ -133,11 +166,14 @@ func (s *UpdateSource) get(ctx context.Context, path string, limit int64) ([]byt
 		return nil, err
 	}
 	announceBuild(req)
-	res, err := s.client.Do(req)
+	res, err := hc.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("检查更新失败: %w", err)
 	}
 	defer res.Body.Close()
+	if hc == s.device && (res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden) {
+		return nil, errNotSignedIn
+	}
 	if res.StatusCode != http.StatusOK {
 		if res.StatusCode == http.StatusNotFound || res.StatusCode >= 500 {
 			return nil, fmt.Errorf("%w (HTTP %d)", ErrUpdateServer, res.StatusCode)
@@ -157,7 +193,7 @@ func (s *UpdateSource) get(ctx context.Context, path string, limit int64) ([]byt
 // InstallerURL resolves a manual download for the browser. Automatic installation
 // uses the signed release only.
 func (s *UpdateSource) InstallerURL(ctx context.Context) (string, error) {
-	raw, err := s.get(ctx, "/api/releases/latest", update.MaxManifestBytes)
+	raw, err := s.getWith(ctx, s.client, "/api/releases/latest", update.MaxManifestBytes)
 	if err != nil {
 		return "", err
 	}
@@ -191,7 +227,7 @@ func (s *UpdateSource) Release(ctx context.Context, build int) (*update.Release,
 	if len(s.keys) == 0 {
 		return nil, errors.New("这个版本没有内置发布公钥，不能自动更新")
 	}
-	raw, err := s.get(ctx, "/api/releases/signed/"+strconv.Itoa(build), update.MaxReleaseBytes)
+	raw, err := s.getWith(ctx, s.client, "/api/releases/signed/"+strconv.Itoa(build), update.MaxReleaseBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -246,12 +282,12 @@ func (s *UpdateSource) Stage(ctx context.Context, app string, r *update.Release,
 		return "", errors.New("这个版本没有适用于本机的文件")
 	}
 	if reason := InstallBlock(app, s.GOOS); reason != "" {
-		return "", errors.New(reason)
+		return "", UpdateFailsHere(errors.New(reason))
 	}
 	app = filepath.Clean(app)
 	stage := StagePath(app, r.Build)
 	if err := os.MkdirAll(s.cacheDir(), 0700); err != nil {
-		return "", err
+		return "", UpdateFailsHere(err)
 	}
 	report(UpdateProgress{Stage: StageChecking})
 	if verifyStaged(stage, s.GOOS, b) == nil {
@@ -270,7 +306,7 @@ func (s *UpdateSource) Stage(ctx context.Context, app string, r *update.Release,
 		planProgram(&plan, app, b)
 	}
 	if err := removeStage(stage); err != nil {
-		return "", fmt.Errorf("清理旧的暂存文件失败: %w", err)
+		return "", UpdateFailsHere(fmt.Errorf("清理旧的暂存文件失败: %w", err))
 	}
 	complete := false
 	defer func() {
@@ -297,7 +333,7 @@ func (s *UpdateSource) Stage(ctx context.Context, app string, r *update.Release,
 			dst, mode = filepath.Join(stage, filepath.FromSlash(f.Path)), fs.FileMode(update.NormalizeMode(f.Mode))
 		}
 		if err := writeNewFile(dst, data, mode); err != nil {
-			return "", fmt.Errorf("写入更新文件失败: %w", err)
+			return "", UpdateFailsHere(fmt.Errorf("写入更新文件失败: %w", err))
 		}
 	}
 	report(UpdateProgress{Stage: StageVerifying})
@@ -347,8 +383,10 @@ func RemoveOldStages(app string) {
 		if !ok {
 			continue
 		}
-		if build, err := strconv.Atoi(strings.TrimSuffix(n, ext)); err == nil && filepath.Join(dir, e.Name()) == StagePath(app, build) {
-			_ = removeStage(filepath.Join(dir, e.Name()))
+		n = strings.TrimSuffix(strings.TrimSuffix(n, ext), ".old")
+		p := filepath.Join(dir, e.Name())
+		if build, err := strconv.Atoi(n); err == nil && (p == StagePath(app, build) || p == KeptPath(app, build)) {
+			_ = removeStage(p)
 		}
 	}
 }
@@ -414,6 +452,8 @@ func (s *UpdateSource) patch(ctx context.Context, f update.FileArtifact, d updat
 }
 
 // download gets one file into the cache, continuing a part that is already there.
+// It goes on as long as each connection gets further than all before. A server or
+// proxy that starts over every time and breaks off at the same place does not.
 func (s *UpdateSource) download(ctx context.Context, ref string, size int64, want string, on func(int64)) ([]byte, error) {
 	if size <= 0 || size > update.MaxDeltaTarget {
 		return nil, errors.New("更新文件大小无效")
@@ -424,6 +464,7 @@ func (s *UpdateSource) download(ctx context.Context, ref string, size int64, wan
 	}
 	part := filepath.Join(s.cacheDir(), want+".part")
 	var last error
+	var best int64
 	for try := 0; try < updateTries; try++ {
 		if try > 0 {
 			select {
@@ -432,14 +473,17 @@ func (s *UpdateSource) download(ctx context.Context, ref string, size int64, wan
 			case <-time.After(time.Duration(try) * time.Second):
 			}
 		}
-		have, err := s.fetchPart(ctx, target, part, size, on)
+		at, err := s.fetchPart(ctx, target, part, size, on)
 		if err != nil {
 			last = err
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			if have > 0 && !errors.Is(err, ErrUpdateServer) {
-				try = 0 // It moves on, however slowly.
+			if errors.As(err, new(UpdateHereError)) {
+				return nil, err
+			}
+			if at > best {
+				best, try = at, 0 // It moves on, however slowly.
 			}
 			continue
 		}
@@ -454,11 +498,11 @@ func (s *UpdateSource) download(ctx context.Context, ref string, size int64, wan
 	return nil, last
 }
 
-// fetchPart returns how many bytes this attempt has added.
-func (s *UpdateSource) fetchPart(ctx context.Context, target, part string, size int64, on func(int64)) (added int64, err error) {
+// fetchPart returns how far the file goes now, 0 if this attempt added nothing.
+func (s *UpdateSource) fetchPart(ctx context.Context, target, part string, size int64, on func(int64)) (reached int64, err error) {
 	f, err := os.OpenFile(part, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
-		return 0, err
+		return 0, UpdateFailsHere(err)
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
 	at, err := f.Seek(0, io.SeekEnd)
@@ -517,19 +561,20 @@ func (s *UpdateSource) fetchPart(ctx context.Context, target, part string, size 
 				return 0, errors.New("下载文件超过预期大小")
 			}
 			if _, err := f.Write(buf[:n]); err != nil {
-				return added, err
+				return reached, UpdateFailsHere(err)
 			}
-			at, added = at+int64(n), added+int64(n)
+			at += int64(n)
+			reached = at
 			on(int64(n))
 		}
 		if err == io.EOF {
 			if at < size {
-				return added, io.ErrUnexpectedEOF
+				return reached, io.ErrUnexpectedEOF
 			}
-			return added, nil
+			return reached, nil
 		}
 		if err != nil {
-			return added, fmt.Errorf("下载更新中断: %w", err)
+			return reached, fmt.Errorf("下载更新中断: %w", err)
 		}
 	}
 }
@@ -565,13 +610,16 @@ func writeNewFile(p string, data []byte, mode fs.FileMode) error {
 	return errors.Join(err, f.Sync(), f.Close(), os.Chmod(p, mode))
 }
 
+// ErrUpdateByHand means that no program of this age can take the release.
+var ErrUpdateByHand = errors.New("当前版本过旧，需要手动安装新版本")
+
 // AppliesTo says whether a release can follow the build that runs now.
 func (s *UpdateSource) AppliesTo(r *update.Release, current int) error {
 	if r.Build <= current {
 		return errors.New("这不是更新的版本")
 	}
 	if current < r.MinBuild {
-		return errors.New("当前版本过旧，需要手动安装新版本")
+		return UpdateFailsHere(ErrUpdateByHand)
 	}
 	if r.Files(s.GOOS, s.GOARCH) == nil {
 		return errors.New("这个版本没有适用于本机的文件")
@@ -590,10 +638,6 @@ func announceBuild(req *http.Request) {
 	req.Header.Set("X-ACCTS-Platform", runtime.GOOS+"-"+runtime.GOARCH)
 }
 
-func canUpdateItself() bool {
-	return slices.Contains([]string{"darwin", "windows"}, runtime.GOOS) && len(update.BuiltinKeys()) > 0
-}
-
 // postUpdateOutcome tells the server once how the last update went. The shell
 // writes the notes, so what was sent is remembered in a file of its own.
 func (c *Core) postUpdateOutcome(ctx context.Context) {
@@ -601,13 +645,17 @@ func (c *Core) postUpdateOutcome(ctx context.Context) {
 	if last == nil {
 		return
 	}
-	id := fmt.Sprintf("%s %d %s", last.Result, last.Build, last.At.UTC().Format(time.RFC3339Nano))
+	c.mu.Lock()
+	server, device := c.cfg.ServerURL, c.cfg.DeviceID
+	c.mu.Unlock()
+	// Whoever signs in again is another computer to the server. It has to hear
+	// that a release did not work here, or it would refuse this one for ever.
+	id := fmt.Sprintf("%s %s %d %s", device, last.Result, last.Build, last.At.UTC().Format(time.RFC3339Nano))
 	sent := filepath.Join(c.stateDir, "update-reported")
 	if old, err := readOptionalFile(sent); err != nil || string(old) == id {
 		return
 	}
 	c.mu.Lock()
-	server := c.cfg.ServerURL
 	hc, _, err := c.buildClientLocked()
 	c.mu.Unlock()
 	if err != nil {
@@ -628,8 +676,10 @@ func (c *Core) postUpdateOutcome(ctx context.Context) {
 		return
 	}
 	_ = res.Body.Close()
-	// A server that does not know this yet will not learn it from a repetition.
-	if res.StatusCode < 500 {
+	// A server that cannot read this will not learn it from a repetition. Any
+	// other refusal, such as too many requests, is not an answer.
+	switch res.StatusCode {
+	case http.StatusOK, http.StatusBadRequest, http.StatusNotFound:
 		_ = atomicWriteFile(sent, []byte(id), 0600)
 	}
 }

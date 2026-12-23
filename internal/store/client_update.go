@@ -212,14 +212,16 @@ func (s *Store) PromoteClient(build int, version string, systems []string, untes
 // HoldClientUpdate stops the last push. Computers that have updated stay as they
 // are, the others may go on with what they have.
 func (s *Store) HoldClientUpdate(why, actor string) error {
-	return s.changeClientUpdates(actor, "client_update.hold", "暂停推送客户端更新："+why, func(_ *sql.Tx, c *ClientUpdates) error { return c.hold(why) })
+	return s.changeClientUpdates(actor, "client_update.hold", "暂停推送客户端更新："+why, func(_ *sql.Tx, c *ClientUpdates) error { return c.hold(max(c.Test, c.All), why) })
 }
 
-func (c *ClientUpdates) hold(why string) error {
+// hold takes one build back. A test release and one for everybody may be on
+// their way at the same time.
+func (c *ClientUpdates) hold(build int, why string) error {
 	switch {
-	case c.Test > c.All:
+	case build > 0 && build == c.Test:
 		c.Held, c.Test, c.TestAt = c.Test, 0, 0
-	case c.All > 0 && c.Held != c.All:
+	case build > 0 && build == c.All && c.Held != c.All:
 		c.Held, c.All, c.Prev = c.All, c.Prev, 0
 	default:
 		return fmt.Errorf("%w: 没有正在推送的版本", ErrInvalid)
@@ -302,7 +304,7 @@ func (s *Store) ReportClientUpdate(device, result string, from, build int, reaso
 		if build != c.All && build != c.Test {
 			return ErrConflict
 		}
-		return c.hold(why)
+		return c.hold(build, why)
 	})
 	if errors.Is(err, ErrConflict) || errors.Is(err, ErrInvalid) {
 		return false, nil

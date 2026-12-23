@@ -158,6 +158,8 @@ type LocalSnapshot struct {
 	// ClientUpdate is what the server wants this computer to run, nil if it has
 	// not said anything.
 	ClientUpdate *UpdatePolicy `json:"clientUpdate,omitempty"`
+	// UpdateLocked: the shell has ended hosting until the update.
+	UpdateLocked bool `json:"updateLocked,omitempty"`
 }
 
 // LocalIPCServer hosts a 0600 same-UID Unix Domain Socket controlling one resident Daemon.
@@ -438,6 +440,7 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			c.expireUpdateLock()
 			c.refreshIdlePresence()
 			// A connected stream need not send a second change notification
 			// if fetching the replacement list failed the first time.
@@ -1015,6 +1018,9 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 		swapState = RemoteSwapState{TenantAccessMode: store.AccessPoolFree}
 	}
 	lifecycle := c.lifecycleSnapshot()
+	c.lifeMu.Lock()
+	updateLocked := c.updateLocked
+	c.lifeMu.Unlock()
 	activeRef := ActiveAccountRef{Source: "none"}
 	if activePersonalID != "" {
 		activeRef = ActiveAccountRef{Source: "personal", ID: activePersonalID}
@@ -1079,6 +1085,7 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 		CanRequestSwap:   swapState.CanRequestSwap,
 		PendingSwap:      swapState.PendingSwap,
 		ClientUpdate:     clientUpdate,
+		UpdateLocked:     updateLocked,
 	}
 	snap.Version, snap.HomesVersion = snapshotVersions(cfg, snap.Grant, lifecycle)
 	snap.ServerConfirmed = confirmed

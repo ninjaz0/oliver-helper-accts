@@ -1,7 +1,9 @@
 #!/bin/bash
 # The whole drill on a Mac without a person: update, service, a release that does
-# not start, and an application that somebody replaced by hand. Uses only
-# "OliverACCTS Trial" and its data. Needs the output of drill.sh build.
+# not start, an application that somebody replaced by hand, interruptions, a
+# release held back meanwhile, a Core that fails and a window that keeps crashing
+# while the service lives. Uses only "OliverACCTS Trial" and its data. Needs the
+# output of drill.sh build.
 #
 #   cmd/accts-drill/mac-check.sh <folder>
 #   ROUNDS=5 cmd/accts-drill/mac-check.sh <folder>   until the first failure
@@ -42,7 +44,14 @@ helper() { launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null | grep -q '^[[:spac
 end_service() { launchctl kill SIGKILL "gui/$(id -u)/$LABEL"; }
 until_true() { local what="$1" limit="$2"; shift 2; for ((i = 0; i < limit * 2; i++)); do if "$@" >/dev/null 2>&1; then echo "ok   $what (${i} half seconds)"; return 0; fi; sleep .5; done; echo "FAIL $what"; failed=1; return 1; }
 is_build() { [[ "$(build)" == "$1" ]]; }
-logged() { grep -q "$1" "$LOG"; }
+MARK=1
+mark() { MARK=$(($(wc -l < "$LOG") + 1)); }
+since() { tail -n "+$MARK" "$LOG"; }
+logged() { since | grep -q "$1"; }
+no_ui() { [[ -z "$(running "$APP/Contents/MacOS/OliverACCTS")" ]]; }
+no_cut() { [[ ! -e "$DATA/drill-cut" ]]; }
+check() { local what="$1"; shift; if "$@" >/dev/null 2>&1; then echo "ok   $what"; else echo "FAIL $what"; failed=1; fi; }
+unlogged() { ! logged "$1"; }
 ui() { [[ -n "$(running "$APP/Contents/MacOS/OliverACCTS")" ]]; }
 svc() { [[ "$(helper)" == running ]] && launchctl print "gui/$(id -u)/$LABEL" | grep -q 'state = running' && launchctl print "gui/$(id -u)/$LABEL" | grep -q "parent bundle version = $1"; }
 
@@ -115,6 +124,81 @@ echo "helper after it ended once: $(helper)"; service
 open "$APP"
 until_true "the application repairs the service" 60 svc 9001
 service
+comes_back 9001
+# to_9001: the first version again, as if nothing had happened.
+to_9001() {
+  "$DIR/accts-drill" push -dir "$DIR" -build 0
+  rm -f "$DIR/slow" "$DATA"/drill-*
+  end_app; until_true "the application ended" 30 no_ui
+  rm -f "$DATA/update-notes.json"
+  rm -rf "/Applications/OliverACCTS Trial.app"; ditto "$DIR/build-1/OliverACCTS Trial.app" "$APP"
+  end_service; open "$APP"
+  until_true "service of 9001 runs" 90 svc 9001
+  mark
+}
+echo "== 5. the power goes right before the programs are exchanged"
+to_9001
+echo "before install" > "$DATA/drill-cut"
+"$DIR/accts-drill" push -dir "$DIR" -build 9002
+until_true "interrupted" 120 no_cut
+sleep 2
+check "nothing runs" no_ui
+check "9001 is installed" is_build 9001
+open "$APP"
+until_true "seen at the next start" 20 logged "was interrupted before it began"
+until_true "9002 installed after all" 120 is_build 9002
+until_true "9002 accepted" 120 logged "0.0.2 works"
+until_true "service of 9002 runs" 60 svc 9002
+echo "== 6. and right after that"
+to_9001
+echo "after install" > "$DATA/drill-cut"
+"$DIR/accts-drill" push -dir "$DIR" -build 9002
+until_true "interrupted" 120 no_cut
+sleep 2
+check "nothing runs" no_ui
+check "9002 is installed" is_build 9002
+open "$APP"
+until_true "application runs" 20 ui
+until_true "service of 9002 runs" 90 svc 9002
+until_true "the old program is deleted" 120 logged "0.0.2 has settled"
+echo "== 7. the push is held while the files are on their way"
+to_9001
+echo 2 > "$DIR/slow"
+"$DIR/accts-drill" push -dir "$DIR" -build 9002
+sleep 8
+"$DIR/accts-drill" push -dir "$DIR" -build 0
+sleep 75
+check "9001 stays" is_build 9001
+check "nothing was installed" unlogged "installing 0.0.2"
+check "application runs" ui
+rm -f "$DIR/slow"
+"$DIR/accts-drill" push -dir "$DIR" -build 9002
+until_true "9002 installed once it is pushed again" 120 is_build 9002
+until_true "9002 accepted" 120 logged "0.0.2 works"
+echo "== 8. the window opens, but the Core of the new version fails"
+to_9001
+echo 9002 > "$DATA/drill-core"
+"$DIR/accts-drill" push -dir "$DIR" -build 9002
+until_true "went back" 150 logged "going back to 0.0.1"
+until_true "9001 installed again" 90 is_build 9001
+until_true "application runs" 60 ui
+until_true "service of 9001 runs" 90 svc 9001
+echo "== 9. accepted, but the window crashes again and again while the service lives"
+to_9001
+echo 9002 > "$DATA/drill-crash"
+"$DIR/accts-drill" push -dir "$DIR" -build 9002
+until_true "9002 accepted" 150 logged "0.0.2 works"
+for n in 1 2 3; do
+  until_true "crash $n" 40 no_ui
+  echo "     helper: $(helper)"
+  open "$APP"; sleep 2
+done
+until_true "went back" 60 logged "going back to 0.0.1"
+until_true "9001 installed again" 90 is_build 9001
+until_true "application runs" 60 ui
+until_true "service of 9001 runs" 90 svc 9001
+sleep 20
+check "9002 is not tried again" is_build 9001
 comes_back 9001
 echo "== log"
 grep -h 'update\|service' "$LOG" | tail -60

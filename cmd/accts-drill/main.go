@@ -183,7 +183,15 @@ func handler(dir string) http.Handler {
 		}
 		http.ServeFile(w, r, filepath.Join(dir, "signed", r.PathValue("build")+".json"))
 	})
-	mux.Handle("GET /downloads/files/", http.StripPrefix("/downloads/files/", http.FileServer(http.Dir(filepath.Join(dir, "files")))))
+	files := http.StripPrefix("/downloads/files/", http.FileServer(http.Dir(filepath.Join(dir, "files"))))
+	mux.HandleFunc("GET /downloads/files/", func(w http.ResponseWriter, r *http.Request) {
+		// The file slow holds each one up for so many seconds.
+		text, _ := os.ReadFile(filepath.Join(dir, "slow"))
+		if s, _ := strconv.Atoi(strings.TrimSpace(string(text))); s > 0 {
+			time.Sleep(time.Duration(s) * time.Second)
+		}
+		files.ServeHTTP(w, r)
+	})
 	mux.HandleFunc("GET /signin", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte("<!doctype html><title>更新演练</title><h2 style=\"font-family:sans-serif;padding:40px\">这是演练用的登录窗口</h2>"))

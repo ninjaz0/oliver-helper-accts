@@ -70,6 +70,7 @@ type Shell struct {
 	coreCancel context.CancelFunc
 	coreDone   chan struct{}
 	coreReady  chan struct{}
+	accepted   chan struct{} // closed once this is the program to stay
 
 	feedbackPending bool
 	winMu           sync.Mutex // serializes window creation
@@ -119,8 +120,6 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "初始化失败:", err)
 		return 1
 	}
-	core.resumeAfterUpdate(start.service)
-
 	s := &Shell{
 		core:      core,
 		runtime:   rt,
@@ -128,6 +127,7 @@ func run() int {
 		windows:   map[string]*shellWindow{},
 		coreDone:  make(chan struct{}),
 		coreReady: make(chan struct{}),
+		accepted:  make(chan struct{}),
 		stopWatch: make(chan struct{}),
 		popHeight: popoverInitialHeight,
 		trayTone:  toneGray,
@@ -280,9 +280,10 @@ func (s *Shell) runCore() {
 		}
 	}()
 	defer close(s.coreDone)
-	if !s.acceptUpdate() {
+	if !s.showUpdate() {
 		return
 	}
+	go s.acceptUpdate()
 	if err := s.core.Run(s.coreCtx); err != nil && s.coreCtx.Err() == nil {
 		msg := err.Error()
 		if !errors.Is(err, agent.ErrCoreRunning) {
@@ -313,7 +314,7 @@ func (s *Shell) onStarted() {
 	s.setupTray()
 	go s.checkCrashes()
 	drillSignin(s)
-	go s.updates.run(s.coreCtx, s.coreReady)
+	go s.updates.run(s.coreCtx, s.accepted, s.coreReady)
 	go watchAccessibility(s.stopWatch, s.broadcastEnv)
 	go migrateAutostart(s.autostart)
 	// A hand-started launch shows the main panel: the tray icon may be hidden

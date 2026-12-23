@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"errors"
+	"testing"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/codexlogin"
@@ -39,4 +41,33 @@ func SourceWithKeys(dir string, keys []update.ReleaseKey) (*UpdateSource, error)
 		s.keys = keys
 	}
 	return s, err
+}
+
+// ShellDisappears lets the lock of an update run out.
+func (c *Core) ShellDisappears() {
+	c.lifeMu.Lock()
+	c.updateLockEnds = time.Now().Add(-time.Second)
+	c.lifeMu.Unlock()
+	c.expireUpdateLock()
+}
+
+// Report sends the result of the last update, like the usual loops do.
+func (c *Core) Report(ctx context.Context) { c.postUpdateOutcome(ctx) }
+
+// ReportsTo is a computer that is signed in to a server and has something to say.
+func ReportsTo(t *testing.T, server string) *Core {
+	c, _ := newTestCore(t)
+	c.cfg.ServerURL, c.cfg.DeviceID, c.cfg.InsecureLocal = server, "dev", true
+	c.unconfirmedServer = false
+	if err := errors.Join(atomicWriteFile(c.tokenPath, []byte("token"), 0600), UpdateNotes{Last: &UpdateOutcome{Result: "undone", From: 700, Build: 701, At: time.Now()}}.Save(c.stateDir)); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// RefusesWrites has nothing on this computer be written that refuse names.
+func RefusesWrites(c *Core, refuse func(path string) error) {
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	c.beforeWrite = refuse
 }

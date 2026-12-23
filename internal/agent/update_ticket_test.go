@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -70,7 +72,7 @@ func (u *updating) end() { u.t.Helper(); u.stop(); <-u.done }
 
 func (u *updating) record() agent.UpdateRecord {
 	app := filepath.Join(u.home, "Test.app")
-	return agent.UpdateRecord{HostPID: os.Getpid(), HelperPID: os.Getpid(), App: app, Stage: agent.StagePath(app, 701), FromBuild: 700, Build: 701, FromVersion: "0.7.0", Version: "0.7.1", Nonce: "nonce", Phase: agent.UpdatePrepared}
+	return agent.UpdateRecord{HostPID: os.Getpid(), HelperPID: os.Getpid(), App: app, Stage: agent.StagePath(app, 701), Kept: agent.StagePath(app, 701), FromBuild: 700, Build: 701, FromVersion: "0.7.0", Version: "0.7.1", Nonce: "nonce", Phase: agent.UpdatePrepared}
 }
 
 func (u *updating) prepare(force bool) (agent.PrepareUpdateResult, error) {
@@ -384,6 +386,93 @@ func TestUpdateLock(t *testing.T) {
 	}
 }
 
+// The disk is full while the login is taken back. This program writes nothing any
+// more then. A repeated lock must not take that for done, and the next start
+// finishes it.
+func TestUpdateLockIsNotDoneWithTheLoginThere(t *testing.T) {
+	u := newUpdating(t, "background")
+	var full atomic.Bool
+	full.Store(true)
+	agent.RefusesWrites(u.core, func(string) error {
+		if full.Load() {
+			return errors.New("no space left on device")
+		}
+		return nil
+	})
+	if _, err := u.core.Call(t.Context(), "set_update_lock", json.RawMessage(`{"locked":true}`)); err == nil {
+		t.Fatal("says that it worked")
+	}
+	if now, _ := os.ReadFile(u.path); string(now) == u.personal {
+		t.Fatal("the test proves nothing")
+	}
+	if _, err := u.core.Call(t.Context(), "set_update_lock", json.RawMessage(`{"locked":true}`)); err == nil {
+		t.Fatal("takes it for done")
+	}
+	if !u.core.Snapshot().UpdateLocked {
+		t.Fatal("the next shell cannot see the lock")
+	}
+	full.Store(false)
+	u.end()
+	u.app.running.Store(false)
+	u.boot("700")
+	u.call(t, "set_update_lock", `{"locked":true}`)
+	if now, _ := os.ReadFile(u.path); string(now) != u.personal {
+		t.Fatalf("still hosted: %.200s", now)
+	}
+}
+
+// The window that asked for the lock is gone. Nothing stays locked for ever.
+func TestUpdateLockEndsWithItsShell(t *testing.T) {
+	u := newUpdating(t, "background")
+	u.app.running.Store(false)
+	u.call(t, "set_update_lock", `{"locked":true}`)
+	if u.installed("one") {
+		t.Fatal("still hosted")
+	}
+	u.core.ShellDisappears()
+	if u.core.Snapshot().UpdateLocked {
+		t.Fatal("still locked")
+	}
+	u.until("does not go on", func() bool { return u.installed("one") })
+}
+
+// Whoever signs in again is another computer to the server, which has to hear
+// that the release did not work here. An answer like "too many requests" is none.
+func TestOutcomeReachesTheServer(t *testing.T) {
+	u := newUpdating(t, "background")
+	u.must(agent.UpdateNotes{Refused: []int{701}, Last: &agent.UpdateOutcome{Result: "undone", From: 700, Build: 701, At: time.Now()}}.Save(u.dir))
+	known := func() bool {
+		d, err := u.db.ClientDevice(u.core.Snapshot().Config.DeviceID)
+		return err == nil && d.Result == "undone" && d.ResultBuild == 701
+	}
+	u.core.Report(t.Context())
+	if !known() {
+		t.Fatal("not reported")
+	}
+	first := u.core.Snapshot().Config.DeviceID
+	u.call(t, "logout", "{}")
+	u.login()
+	if u.core.Snapshot().Config.DeviceID == first {
+		t.Fatal("the test proves nothing")
+	}
+	u.core.Report(t.Context())
+	if !known() {
+		t.Fatal("the server knows nothing about the new computer")
+	}
+
+	for status, again := range map[int]bool{429: true, 408: true, 401: true, 426: true, 502: true, 400: false, 404: false, 200: false} {
+		asked := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { asked++; w.WriteHeader(status) }))
+		c := agent.ReportsTo(t, srv.URL)
+		c.Report(t.Context())
+		c.Report(t.Context())
+		srv.Close()
+		if asked != map[bool]int{true: 2, false: 1}[again] {
+			t.Errorf("%d: asked %d times", status, asked)
+		}
+	}
+}
+
 // Versions without a build must always update.
 // That must not look like the end of their login.
 func TestLegacyClientIsToldToUpdate(t *testing.T) {
@@ -413,8 +502,16 @@ func TestPushReachesTheComputer(t *testing.T) {
 
 	blob := []byte("a compressed program")
 	sum := hexSHA(blob)
-	r := update.Release{Product: update.Product, Version: "0.7.1", Build: 701, PublishedAt: "2026-12-24T00:00:00Z", Windows: map[string]*update.BundleRelease{"amd64": {Files: []update.FileArtifact{{
-		Path: update.WindowsProgram, SHA256: hexSHA([]byte("program")), Size: 7, Mode: 0o755, GzURL: "/downloads/files/" + sum + ".gz", GzSHA256: sum, GzSize: int64(len(blob))}}}}}
+	r := update.Release{Product: update.Product, Version: "0.7.1", Build: 701, PublishedAt: "2026-12-24T00:00:00Z", Windows: map[string]*update.BundleRelease{}}
+	program := &update.BundleRelease{Files: []update.FileArtifact{{
+		Path: update.WindowsProgram, SHA256: hexSHA([]byte("program")), Size: 7, Mode: 0o755, GzURL: "/downloads/files/" + sum + ".gz", GzSHA256: sum, GzSize: int64(len(blob))}}}
+	r.Windows["amd64"] = program
+	r.MacOS = &update.BundleRelease{}
+	for _, p := range []string{"Contents/MacOS/OliverACCTS", "Contents/Helpers/accts-agent", "Contents/Info.plist", "Contents/_CodeSignature/CodeResources"} {
+		f := program.Files[0]
+		f.Path = p
+		r.MacOS.Files = append(r.MacOS.Files, f)
+	}
 	payload, _ := json.Marshal(r)
 	signed, err := update.SignRelease(payload, priv)
 	if err != nil {
@@ -442,6 +539,18 @@ func TestPushReachesTheComputer(t *testing.T) {
 		p := u.core.Snapshot().ClientUpdate
 		return p != nil && *p == agent.UpdatePolicy{Build: 701, Required: true, Spread: 600}
 	})
+	// Right before it installs something, the computer asks with its login.
+	mine, err := agent.SourceWithKeys(u.dir, keys)
+	u.must(err)
+	defer mine.Close()
+	if p, err := mine.Policy(t.Context()); err != nil || p.Build != 701 {
+		t.Fatal(p, err)
+	}
+	u.must(u.db.HoldClientUpdate("x", "platform"))
+	if p, err := mine.Policy(t.Context()); err != nil || p.Build != 0 {
+		t.Fatal("does not hear at once that it is held", p, err)
+	}
+	u.must(u.db.PushClientTest(701, "0.7.1", "platform"))
 	got, err := src.Release(t.Context(), 701)
 	if err != nil || got.Version != "0.7.1" {
 		t.Fatal(got, err)

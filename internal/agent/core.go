@@ -129,9 +129,10 @@ type Core struct {
 	keepHosted atomic.Bool
 	resumed    bool // guarded by lifeMu
 	// updateLocked ends hosting until this program has been updated.
-	updateLocked bool          // guarded by lifeMu
-	clientUpdate *UpdatePolicy // guarded by mu
-	uptime       func() time.Duration
+	updateLocked   bool          // guarded by lifeMu
+	updateLockEnds time.Time     // unless the shell renews it, guarded by lifeMu
+	clientUpdate   *UpdatePolicy // guarded by mu
+	uptime         func() time.Duration
 
 	// opMu serializes all state-changing calls across concurrent UI clients.
 	opMu sync.Mutex

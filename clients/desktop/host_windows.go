@@ -28,10 +28,14 @@ func (embeddedHost) openLoginItems() error { return errUnsupported }
 func userQuitEvent() bool                  { return false }
 
 // handOver freezes the Core in this process. It keeps the state lock until the
-// process ends, which is what the installer waits for.
+// process ends, which is what the installer waits for. A Core that never started
+// has nothing to leave behind, and must not keep its own repair away.
 func (h embeddedHost) handOver(ctx context.Context, r agent.UpdateRecord, force bool) error {
-	if err := prepareHandOver(ctx, h.Core, r, force); err != nil {
-		return err
+	r.CoreWorked = h.Ready()
+	if r.CoreWorked {
+		if err := prepareHandOver(ctx, h.Core, r, force); err != nil {
+			return err
+		}
 	}
 	r.Phase = agent.UpdateReady
 	if err := r.Save(h.StateDir()); err != nil {
@@ -50,7 +54,7 @@ func (h embeddedHost) lockForUpdate(ctx context.Context, on bool) error {
 	return lockCore(ctx, h.Core, on)
 }
 
-func (embeddedHost) resumeAfterUpdate(bool) {}
+func (embeddedHost) works() error { return nil } // It would not be ready.
 
 func (h embeddedHost) Call(ctx context.Context, m string, p json.RawMessage) (any, error) {
 	if requiresCapability(m) {
