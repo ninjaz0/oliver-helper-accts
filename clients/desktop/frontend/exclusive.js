@@ -654,7 +654,7 @@ export function createAutoSwitch({ op, redraw, refresh, identity, labelledby, si
       if (!control.hasAttribute('aria-disabled')) control.setAttribute('aria-checked', v?.exclusiveAutoSwitch ? 'true' : 'false');
       control.disabled = locked();
       desc.textContent = status || (!online ? '网络已断开，恢复后可以更改' :
-        signingIn(signin()) ? '正在登录账号，可在「账号」查看进度' : '当前账号额度用完时，换到下一个有额度的账号');
+        signingIn(signin()) ? '正在登录账号，可在「账号」查看进度' : '');
       return v?.userKind === 'exclusive' && cardsInService(v.exclusiveAccounts, viewNow(v)) > 1;
     },
   };

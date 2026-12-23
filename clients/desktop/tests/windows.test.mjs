@@ -515,12 +515,18 @@ test('settings distinguish notification states and show global versus removable 
   await flush();
   assert.match(app.outbox.textContent, /20 \/ 20.*可清理 0/);
   assert.match(app.outbox.textContent, /重发崩溃报告/);
-  for (const [notificationStatus, text] of [['disabled', /系统已关闭/], ['unknown', /待核实/],
-    ['unavailable', /不可用/], ['delivery_failed', /投递失败/], ['available', /渠道可用/]]) {
+  const show = (notifyExpiry, notificationStatus) => {
+    app.session.snap.config.notifyExpiry = notifyExpiry;
     app.session.desktop = { notificationStatus };
     app.setTab('general');
-    assert.match(app.expiryDesc.textContent, text);
+    return app.expiryDesc.textContent;
+  };
+  for (const [status, text] of [['disabled', /系统已关闭/], ['denied', /系统设置中允许/], ['not_authorized', /尚未授权/],
+    ['unavailable', /不可用/], ['delivery_failed', /投递失败/]]) {
+    assert.match(show(true, status), text);
+    assert.equal(show(false, status), '', 'nobody has asked for notifications');
   }
+  for (const status of ['authorized', 'available', 'unknown']) assert.equal(show(true, status), '');
 });
 
 test('the account in use cannot be chosen again and is not greyed out', async () => {

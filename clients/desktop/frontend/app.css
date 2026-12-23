@@ -540,6 +540,7 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
 .setting-row__text { min-width: 0; display: flex; flex-direction: column; padding: 6px 0; }
 .setting-row__title { font: var(--fw-medium) var(--fs-body)/20px var(--font-sans); color: var(--ink-1); }
 .setting-row__title.is-strong { font-weight: var(--fw-semibold); }
+.setting-row__desc:empty { display: none; }
 .setting-row__desc { font: var(--fw-regular) var(--fs-label)/var(--lh-label) var(--font-sans); color: var(--ink-3);
                      display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .setting-row__desc.is-warn { color: var(--warn-ink); }

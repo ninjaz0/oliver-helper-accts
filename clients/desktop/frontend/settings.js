@@ -630,7 +630,7 @@ pages.general.append(slots.general,
     launchRow,
     bgRow,
     autoRow,
-    toggleRow('自动发送崩溃报告', 'pref-crash', h('div', { class:'setting-row__desc' }, '发送崩溃栈、诊断和最近日志。后台未连接或设备未验证时以未验证身份发送，不含后台日志和诊断。'), crashToggle),
+    toggleRow('自动发送崩溃报告', 'pref-crash', null, crashToggle),
     toggleRow('系统通知', 'pref-expiry', expiryDesc, expiryToggle))),
   privacySection,
   updateSection,
@@ -814,9 +814,10 @@ function renderGeneral(snap, v) {
   const launch = d.launchAtLoginStatus || 'unknown';
   launchToggle.disabled = !d.launchAtLoginSupported || launch === 'unknown';
   toggleBusy(launchToggle, S.launchBusy);
+  // These rows speak up only when something is wrong or left to do. The switch
+  // itself says whether it is on.
   launchDesc.hidden = false;
-  launchDesc.textContent = { unknown: '读取失败，请重新打开设置核实', enabled: '已开启', disabled: '已关闭',
-    notRegistered: '未注册', requiresApproval: '等待系统批准，请在登录项中允许',
+  launchDesc.textContent = { unknown: '读取失败，请重新打开设置核实', enabled: '', disabled: '', notRegistered: '', requiresApproval: '等待系统批准，请在登录项中允许',
     unsupported: mac ? '移到「应用程序」文件夹后可用' : '当前安装方式不支持' }[launch] || '状态待核实';
   launchToggle.hidden = launch === 'unknown';
 
@@ -840,7 +841,8 @@ function renderGeneral(snap, v) {
           : '';
     // Approval or missing components have to be fixed first (even a resolved
     // conflict would not turn hosting on), so it is never replaced by the disabled reason.
-    const bgSub = (sysWarn && bg.statusText) || bgDisabledReason || bg.statusText || '';
+    const asSwitched = bg.enabled ? bg.connected : bg.systemStatus !== 'enabled';
+    const bgSub = (sysWarn && bg.statusText) || bgDisabledReason || (!asSwitched && bg.statusText) || '';
     bgDesc.textContent = bg.restoreFailed ? '更新后未能恢复后台注册。请重新开启以重试。' : bgSub;
     bgDesc.hidden = !bgDesc.textContent;
     bgDesc.classList.toggle('is-warn', sysWarn || ro || blockOn);
@@ -858,10 +860,10 @@ function renderGeneral(snap, v) {
   if (!crashToggle.hasAttribute('aria-disabled')) crashToggle.setAttribute('aria-checked', String(!!snap?.config?.autoSendCrashReports));
   crashToggle.disabled = expiryToggle.disabled = prefLocked;
   toggleBusy(expiryToggle, S.expiryBusy);
-  const permission = { authorized: '已允许', denied: '已拒绝，请在系统设置中允许后回到应用',
-    not_authorized: '尚未授权', unsupported: '系统不支持', disabled: '系统已关闭通知，请检查通知设置或系统策略',
-    available: '渠道可用，系统权限待核实', unavailable: '通知渠道不可用，请检查安装', delivery_failed: '通知投递失败，请检查系统设置' }[d.notificationStatus] || '权限待核实';
-  expiryDesc.textContent = ['授权到期、证书、撤销登录和额度提醒', permission, d.preferencesReason].filter(Boolean).join(' · ');
+  const blocked = { denied: '已拒绝，请在系统设置中允许后回到应用', not_authorized: '尚未授权，请在系统设置中允许',
+    unsupported: '系统不支持', disabled: '系统已关闭通知，请检查通知设置或系统策略',
+    unavailable: '通知渠道不可用，请检查安装', delivery_failed: '通知投递失败，请检查系统设置' }[d.notificationStatus];
+  expiryDesc.textContent = [snap?.config?.notifyExpiry && blocked, d.preferencesReason].filter(Boolean).join(' · ');
 
   renderUsage(snap?.usage);
   if (!legacyToggle.hasAttribute('aria-disabled')) {
