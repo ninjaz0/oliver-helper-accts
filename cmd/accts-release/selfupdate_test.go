@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"crypto/ed25519"
+	"debug/buildinfo"
 	"debug/pe"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 
@@ -46,6 +48,18 @@ func TestSelfUpdateDescription(t *testing.T) {
 	if _, err := os.Stat("release/manifest.json"); err == nil {
 		t.Fatal("published something that cannot be updated")
 	}
+
+	// A plain go build, without what the build script does to Wails.
+	writeFixture(t, "x.zip", windowsZip(t, exe(2, text)))
+	wails := &debug.Module{Path: "github.com/wailsapp/wails/v3", Version: "v3.1.0"}
+	defer func(old func(io.ReaderAt) (*buildinfo.BuildInfo, error)) { readBuildInfo = old }(readBuildInfo)
+	readBuildInfo = func(io.ReaderAt) (*buildinfo.BuildInfo, error) {
+		return &debug.BuildInfo{Deps: []*debug.Module{{Path: "x"}, wails}}, nil
+	}
+	if err := run(args, io.Discard); err == nil || !strings.Contains(err.Error(), "build-windows.sh") {
+		t.Fatal(err)
+	}
+	wails.Replace = &debug.Module{Path: "/tmp/x/mod/wails", Version: "(devel)"}
 
 	previous := "prev/0.1.9/windows-amd64"
 	if err := os.MkdirAll(previous, 0o755); err != nil {

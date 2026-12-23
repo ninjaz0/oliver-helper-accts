@@ -3,11 +3,14 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"debug/buildinfo"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/update"
@@ -17,6 +20,20 @@ var releaseKeys = func() ([]update.ReleaseKey, error) { return update.BuiltinKey
 
 // selfUpdateFile is what accts-sign signs.
 func selfUpdateFile(build int) string { return fmt.Sprintf("release-%d.json", build) }
+
+var readBuildInfo = buildinfo.Read
+
+// patchedWails reports whether a program was built with the copy of Wails that
+// clients/desktop/cmd/wailspatch makes. The plain one tells every site of a
+// window about itself, OpenAI's sign-in among them.
+func patchedWails(info *debug.BuildInfo) bool {
+	for _, m := range info.Deps {
+		if m.Path == "github.com/wailsapp/wails/v3" {
+			return m.Replace != nil && path.Base(filepath.ToSlash(m.Replace.Path)) == "wails" && m.Replace.Version == "(devel)"
+		}
+	}
+	return false
+}
 
 const maxProgram = 256 << 20
 
@@ -93,8 +110,16 @@ func verifyKeys(o options, files map[string]bundleFile) error {
 		if err != nil {
 			return err
 		}
-		if err := check("Windows "+arch, program[update.WindowsProgram].data); err != nil {
+		data := program[update.WindowsProgram].data
+		if err := check("Windows "+arch, data); err != nil {
 			return err
+		}
+		info, err := readBuildInfo(bytes.NewReader(data))
+		if err != nil {
+			return fmt.Errorf("Windows %s: %w", arch, err)
+		}
+		if !patchedWails(info) {
+			return fmt.Errorf("Windows %s 没有去掉 Wails 发给其他网站的标记，请用 clients/desktop/scripts/build-windows.sh 构建", arch)
 		}
 	}
 	return nil
