@@ -45,10 +45,13 @@ clang -fobjc-arc -dynamiclib -arch arm64 -arch x86_64 -mmacosx-version-min=14.0 
 codesign --force --sign - "$WORK/service.dylib"
 service() { ACCTS_OVERLAY_SERVICE="$1" DYLD_INSERT_LIBRARIES="$WORK/service.dylib" "$APP/Contents/MacOS/OliverACCTS" --accts-self-check; }
 
+# running lists the processes of the application, which was not here before.
+running() { ps -axo pid=,comm= | awk -v p="$APP/Contents/MacOS/OliverACCTS" '{pid=$1; sub(/^ *[0-9]+ /, ""); if ($0 == p) print pid}'; }
+end_app() { local p; for p in $(running); do kill "$p"; done; }
 finish() {
   echo "== clean up"
   if [[ -x "$APP/Contents/MacOS/OliverACCTS" ]]; then service off; fi
-  pkill -f "$APP/Contents/"; sleep 2; pkill -9 -f "$APP/Contents/"
+  end_app; sleep 2; for p in $(running); do kill -9 "$p"; done
   rm -rf /Applications/OliverACCTS.app
   if [[ -d "$DATA" ]]; then mv "$DATA" "$WORK/data"; fi
   if [[ -e "$KEEP" ]]; then mv "$KEEP" "$DATA"; fi
@@ -89,7 +92,7 @@ open "$APP"
 wait_for "service of the new version runs" 60 runs "$(number "$NEW")"
 show "repaired"
 echo "== 5. again from the start, but the new version is opened while the old service still runs"
-pkill -f "$APP/Contents/MacOS/OliverACCTS"; sleep 2; service off; sleep 1
+end_app; sleep 2; service off; sleep 1
 rm -rf /Applications/OliverACCTS.app; ditto "$OLD" "$APP"
 service on; sleep 1
 if ! runs "$(number "$OLD")"; then service off; service on; fi

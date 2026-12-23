@@ -25,8 +25,7 @@ clean() {
   local d
   for d in /Applications "${HOME:?}/Applications"; do
     if [[ -x "$d/$NAME/Contents/MacOS/trial" ]]; then "$d/$NAME/Contents/MacOS/trial" remove || true; fi
-    pkill -f "$d/$NAME/Contents/MacOS/trial" || true
-    pkill -f "$d/$NAME/Contents/Helpers/trial" || true
+    ps -axo pid=,comm= | awk -v p="$d/$NAME/Contents/MacOS/trial" '{pid=$1; sub(/^ *[0-9]+ /, ""); if ($0 == p) print pid}' | while read -r p; do kill "$p" || true; done
     rm -rf "${d:?}/${NAME:?}" "${d:?}/.${NAME:?}.staging.app"
   done
   if [[ -f "$WORK/keychains" ]]; then

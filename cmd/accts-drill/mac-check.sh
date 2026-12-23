@@ -12,9 +12,16 @@ DATA="${HOME:?}/Library/Application Support/oliver-accts-trial"
 LABEL=com.oliver.accts.trial.agent
 LOG="$DATA/logs/desktop.log"
 failed=0
+SERVER_PID=/tmp/accts-drill-server.pid
+# running <program> lists the processes of exactly that file, which only this
+# script has put there. Nothing is ended by its name.
+running() { ps -axo pid=,comm= | awk -v p="$1" '{pid=$1; sub(/^ *[0-9]+ /, ""); if ($0 == p) print pid}'; }
+end_app() { local p; for p in $(running "$APP/Contents/MacOS/OliverACCTS"); do kill "$p"; done; }
 clean() {
   if [[ -x "$APP/Contents/MacOS/OliverACCTS" ]]; then "$APP/Contents/MacOS/OliverACCTS" --drill-service off; fi
-  pkill -f "$APP/Contents/" ; pkill -f "accts-drill serve"; sleep 1
+  end_app
+  if [[ -f "$SERVER_PID" ]]; then kill "$(cat "$SERVER_PID")"; rm -f "$SERVER_PID"; fi
+  sleep 1
   rm -rf "/Applications/OliverACCTS Trial.app" "${HOME:?}/Library/Application Support/oliver-accts-trial"
   for n in 9001 9002 9009; do rm -rf "/Applications/.OliverACCTS Trial.update-$n.app"; done
 }
@@ -28,13 +35,14 @@ end_service() { launchctl kill SIGKILL "gui/$(id -u)/$LABEL"; }
 until_true() { local what="$1" limit="$2"; shift 2; for ((i = 0; i < limit * 2; i++)); do if "$@" >/dev/null 2>&1; then echo "ok   $what (${i} half seconds)"; return 0; fi; sleep .5; done; echo "FAIL $what"; failed=1; return 1; }
 is_build() { [[ "$(build)" == "$1" ]]; }
 logged() { grep -q "$1" "$LOG"; }
-ui() { pgrep -f "$APP/Contents/MacOS/OliverACCTS" ; }
+ui() { [[ -n "$(running "$APP/Contents/MacOS/OliverACCTS")" ]]; }
 svc() { [[ "$(helper)" == running ]] && launchctl print "gui/$(id -u)/$LABEL" | grep -q 'state = running' && launchctl print "gui/$(id -u)/$LABEL" | grep -q "parent bundle version = $1"; }
 
 clean >/dev/null 2>&1
 go run ./cmd/accts-drill push -dir "$DIR" -build 0
 go build -o "$DIR/accts-drill" ./cmd/accts-drill
 "$DIR/accts-drill" serve -dir "$DIR" > "$DIR/server.log" 2>&1 &
+echo $! > "$SERVER_PID"
 sleep 1
 ditto "$DIR/build-1/OliverACCTS Trial.app" "$APP"
 echo "== 1. service on, application open"
@@ -64,7 +72,7 @@ echo "attempts for 9009 after going back: $(grep -c 'installing 0.0.9' "$LOG") (
 cat "$DATA/update-notes.json"; echo
 echo "== 4. somebody replaces the application by hand while the service runs"
 "$DIR/accts-drill" push -dir "$DIR" -build 0
-pkill -f "$APP/Contents/MacOS/OliverACCTS"; sleep 2
+end_app; sleep 2
 rm -rf "/Applications/OliverACCTS Trial.app"; ditto "$DIR/build-1/OliverACCTS Trial.app" "$APP"
 echo "helper right after: $(helper)"; service
 end_service; sleep 12

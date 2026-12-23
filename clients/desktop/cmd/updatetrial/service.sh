@@ -105,7 +105,7 @@ one() {
     done
   fi
   if good "$new" 2; then
-    pkill -9 -f "$APP/Contents/Helpers/trial"; launchctl kill 9 "gui/$(id -u)/$new" 2>/dev/null; sleep 12
+    launchctl kill 9 "gui/$(id -u)/$new" 2>/dev/null; sleep 12
     echo "   ended once: $(know "$new")"
   fi
   svc "$new" off >/dev/null; svc "$label" off >/dev/null 2>&1
