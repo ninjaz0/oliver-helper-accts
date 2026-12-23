@@ -478,7 +478,12 @@ func returnRequest(ctx context.Context, hc *http.Client, path string, body, out 
 	if res.StatusCode != 200 {
 		return errors.New("归还结果待核实")
 	}
-	return json.NewDecoder(io.LimitReader(res.Body, 65536)).Decode(out)
+	// A complete JSON prefix is not a receipt if the transfer failed.
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 65537))
+	if err != nil || len(raw) > 65536 {
+		return errors.New("归还结果待核实")
+	}
+	return json.Unmarshal(raw, out)
 }
 func receipt(ctx context.Context, hc *http.Client, base string, p PendingReturn) string {
 	var r store.ReturnReceipt
