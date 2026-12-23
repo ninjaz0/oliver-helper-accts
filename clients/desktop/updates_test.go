@@ -195,6 +195,9 @@ func TestUpdateFailureRetriesAndLocks(t *testing.T) {
 	if st.Phase != updFailed || st.Error == "" || st.DownloadURL == "" || st.Updating || !st.CanSelfUpdate {
 		t.Fatalf("%+v", st)
 	}
+	if l := agent.ReadUpdateNotes(u.in.dir).Last; l == nil || l.Result != "failed" || l.Build != 210 || !l.Told {
+		t.Fatalf("the administrator does not hear about it: %+v", l)
+	}
 	u.enforce(t.Context())
 	*now = now.Add(29 * time.Minute)
 	u.enforce(t.Context())

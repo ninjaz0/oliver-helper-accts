@@ -401,6 +401,15 @@ func (u *updateController) follows(ctx context.Context, now bool) time.Duration 
 		_ = n.Save(u.in.dir)
 	}
 	text := agent.UserErrorText(err.Error())
+	u.mu.Lock()
+	tell := u.failures == 3 && !fault
+	u.mu.Unlock()
+	if tell {
+		// The administrator should hear about it, the person sees it anyway.
+		n := agent.ReadUpdateNotes(u.in.dir)
+		n.Last = &agent.UpdateOutcome{Result: "failed", From: u.runtime.Build, Build: p.Build, Old: u.runtime.Version, Reason: text, At: u.now().UTC(), Told: true}
+		_ = n.Save(u.in.dir)
+	}
 	u.mutate(func(s *updateState) {
 		s.Phase, s.Updating, s.Percent, s.Determinate, s.StageText, s.Error = updFailed, false, 0, false, "", text
 		s.DownloadURL = u.world.downloadURL()

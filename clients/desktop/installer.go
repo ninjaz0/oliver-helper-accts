@@ -24,8 +24,8 @@ const (
 	finishArg = "--finish-accts-update"
 
 	updateExitWait   = 30 * time.Second // for the old processes to end
-	updateHealthWait = 45 * time.Second // for the new program to come up
-	updateLongest    = 3 * time.Minute  // from the first record to the last word of the installer
+	updateHealthWait = 75 * time.Second // for the new program to come up, virus scanners take their time
+	updateLongest    = 4 * time.Minute  // from the first record to the last word of the installer
 	updateSettleTime = 3 * time.Minute  // of work before the old program is deleted
 	updateMaxStarts  = 3                // of a new program that ends without order
 )
@@ -296,8 +296,13 @@ func (in installer) recoverUpdate(app string, build int) (updateStart, error) {
 		}
 		return updateStart{trial: r, report: r, service: r.RestoreService}, nil
 	}
+	if r.Phase == agent.UpdateTrial && r.HostPID != os.Getpid() && in.alive(r.HostPID) {
+		// It runs already, somebody has clicked on it once more. This process is
+		// about to pass that on and leave, which is no crash.
+		return none, nil
+	}
 	// The new program, and no installer watches any more.
-	r.Phase = agent.UpdateTrial
+	r.Phase, r.HostPID = agent.UpdateTrial, os.Getpid()
 	r.Starts++
 	if r.Starts > updateMaxStarts {
 		in.log("%s has ended %d times without order", r.Version, r.Starts-1)
@@ -332,6 +337,7 @@ func (in installer) accepted(ctx context.Context, r *agent.UpdateRecord) error {
 			*r = *now
 			_ = agent.ClearUpdateHealth(in.dir)
 			r.Starts++
+			r.HostPID = os.Getpid()
 			return r.Save(in.dir)
 		}
 		select {

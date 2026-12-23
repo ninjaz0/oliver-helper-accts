@@ -86,6 +86,9 @@ func runFake(dir string) int {
 		note(dir, "%d leaves: %v", me.Build, err)
 		return 0
 	}
+	if os.Getenv("ACCTS_TEST_SECOND") != "" {
+		return 0 // the single instance check ends it here
+	}
 	note(dir, "%d starts trial=%v report=%v service=%v", me.Build, start.trial != nil, start.report != nil, start.service)
 	if start.report != nil {
 		switch me.Does {
@@ -244,6 +247,18 @@ func TestInstallerReplacesRunningProgram(t *testing.T) {
 	if n := agent.ReadUpdateNotes(f.dir); n.Last == nil || n.Last.Result != "updated" || n.Last.Old != "0.7.0" || len(n.Refused) != 0 {
 		t.Fatalf("%+v", n)
 	}
+	// Clicking on it while it runs is no crash either.
+	for range updateMaxStarts + 2 {
+		cmd := exec.Command(f.app)
+		cmd.Env = append(os.Environ(), "ACCTS_TEST_SECOND=1")
+		if err := cmd.Run(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r, err := agent.ReadUpdateRecord(f.dir); err != nil || r == nil || r.Starts != 1 {
+		t.Fatalf("%+v %v", r, err)
+	}
+	f.installed(701)
 	// Closing it in order does not count as a crash.
 	for range updateMaxStarts + 2 {
 		f.quit()

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,17 +27,17 @@ type updateServer struct {
 	http  *httptest.Server
 	dir   string
 	key   ed25519.PrivateKey
-	now   time.Time
+	ahead atomic.Int64 // of the real clock
 	users map[string]string // name to tenant
 }
 
 func newUpdateServer(t *testing.T) *updateServer {
 	t.Helper()
-	u := &updateServer{T: t, gatewayFixture: newGatewayFixture(t, nil), dir: t.TempDir(), users: map[string]string{}, now: time.Now().Truncate(time.Second)}
+	u := &updateServer{T: t, gatewayFixture: newGatewayFixture(t, nil), dir: t.TempDir(), users: map[string]string{}}
 	pub, priv, _ := ed25519.GenerateKey(nil)
 	u.key = priv
 	u.releasesDir, u.releaseKeys = u.dir, []update.ReleaseKey{{Name: "main", Public: pub}}
-	u.store.SetClock(func() time.Time { return u.now })
+	u.store.SetClock(func() time.Time { return time.Now().Add(time.Duration(u.ahead.Load())) })
 	for _, name := range []string{"tester", "other"} {
 		id, err := u.store.CreateTenant(store.TenantInput{Name: name, Username: name, Password: "password-123456", MaxDevices: 9}, "platform")
 		if err != nil {
@@ -205,7 +206,7 @@ func TestClientUpdateReachesTestersFirst(t *testing.T) {
 	if got := tester.connects("/agent/v2/stream"); got != 101 {
 		t.Fatal(got)
 	}
-	u.now = u.now.Add(updateConnect + time.Second)
+	u.ahead.Add(int64(updateConnect + time.Second))
 	if got := tester.connects("/agent/v2/stream"); got != http.StatusUpgradeRequired {
 		t.Fatal(got)
 	}
@@ -239,7 +240,7 @@ func TestClientUpdateReachesTestersFirst(t *testing.T) {
 		t.Fatalf("%+v", p)
 	}
 	// Versions that cannot update themselves are a decision of its own.
-	u.now = u.now.Add(24 * time.Hour)
+	u.ahead.Add(int64(24 * time.Hour))
 	if got := old.connects("/agent/v2/stream"); got != 101 {
 		t.Fatal(got)
 	}
@@ -332,7 +333,7 @@ func TestBrokenReleaseIsNeverAskedFor(t *testing.T) {
 			if p := c.wants(); p.Build != 0 {
 				t.Fatalf("%+v", p)
 			}
-			u.now = u.now.Add(24 * time.Hour)
+			u.ahead.Add(int64(24 * time.Hour))
 			if got := c.connects("/agent/v2/stream"); got != 101 {
 				t.Fatal("locked out by a fault of the server", got)
 			}

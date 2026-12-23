@@ -176,6 +176,8 @@ func InspectCloud(ctx context.Context, dir, identity string, homes []string) Loc
 		s.CloudListHint = "云端账号加载失败，请检查网络后重试"
 		return s
 	}
+	// There is no Core to do it on a Mac that hosts nothing.
+	c.postUpdateOutcome(ctx)
 	return c.snapshot(nil)
 }
 
