@@ -108,6 +108,8 @@ function patchElement(el, next) {
   const field = el.nodeName === 'INPUT' || el.nodeName === 'TEXTAREA';
   const level = el.nodeName === 'PROGRESS' ? el.value : null;
   const was = field ? el.defaultChecked : el.nodeName === 'SELECT' ? chosen(el) : null;
+  // patchChildren moves new options out of the template.
+  const choice = el.nodeName === 'SELECT' ? chosen(next) : null;
   for (const { name } of [...el.attributes]) {
     if (!next.hasAttribute(name) && !(name === 'open' && el.nodeName === 'DETAILS')) el.removeAttribute(name);
   }
@@ -126,7 +128,7 @@ function patchElement(el, next) {
   }
   if (field && was !== next.defaultChecked) el.checked = next.defaultChecked;
   patchChildren(el, next);
-  if (el.nodeName === 'SELECT' && was !== chosen(next)) el.value = chosen(next);
+  if (el.nodeName === 'SELECT' && was !== choice) el.value = choice;
 }
 const chosen = select => ([...select.options].find(o => o.defaultSelected) || select.options[0])?.value;
 

@@ -182,3 +182,15 @@ test('reloading releases and budgets keeps each action attached to its original 
     });
   }), [true, true]);
 });
+
+test('adding a selected option applies the new device choice without resetting other drafts', async () => {
+  const result = await page.evaluate(async () => {
+    const { morph } = await import('/motion.js');
+    const html = more => '<input><select><option value="a">A</option>' + more + '</select>';
+    morph(root, html('<option selected value="previous">Previous</option>'));
+    root.querySelector('input').value = 'draft';
+    morph(root, html('<option value="previous">Previous</option><option selected value="b">B</option>'));
+    return [root.querySelector('select').value, root.querySelector('input').value];
+  });
+  assert.deepEqual(result, ['b', 'draft']);
+});
