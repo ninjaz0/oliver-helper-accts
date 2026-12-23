@@ -155,7 +155,8 @@ test('login validates HTTPS, clears on edit and every failure, retains account a
   let message;
   const { app, ids, calls } = await page('login', m => { if (m === 'login_at_server') throw Error(message); });
   const { username, password, server, eye } = ids;
-  assert.match(ids.target.textContent, /example.test:8443/);
+  assert.equal(server.value, 'https://example.test:8443');
+  assert.equal(ids.source.textContent, '', 'an ordinary site is not mentioned');
   password.value = 'fixture';
   eye.emit('click');
   server.value = 'http://wrong.test'; server.emit('input');
@@ -558,6 +559,9 @@ test('the login window shows the address only when it is needed', async () => {
 
   const bound = await page('login', m => m === 'get_snapshot' ? snap(1, { serverUrl: '', serverEditable: false }) : {});
   assert.equal(bound.ids.address.hidden, true, 'it cannot be changed here');
+  assert.match(bound.ids.source.textContent, /未配置站点/);
+  const doubtful = await page('login', m => m === 'get_snapshot' ? snap(1, { serverSource: 'unconfirmed' }) : {});
+  assert.equal(doubtful.ids.address.hidden, false, 'an address in doubt has to be seen');
 });
 
 test('escape closes the login window, and nothing follows its button', async () => {

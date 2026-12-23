@@ -20,16 +20,13 @@ function clearPassword() {
   setReveal(false);
   pass.value = '';
 }
-function displayTarget() {
-  $('target').textContent = '登录至 ' + (server.value.trim() || '（未设置）');
-}
 function render() {
   if (!active) return;
   const snap = session.snap;
   $('retry').hidden = !session.readError;
   if (session.readError || !snap) {
     submit.disabled = true;
-    $('source').textContent = session.readError || session.coreError || '正在核实…';
+    $('source').textContent = session.readError || session.coreError || '';
     return;
   }
   const key = JSON.stringify([snap.serverUrl, snap.serverEditable, snap.serverSource, snap.enrolled,
@@ -42,17 +39,13 @@ function render() {
     targetKey = key;
     server.value = snap.serverUrl || '';
     // The address stays out of sight unless the login cannot do without it.
-    $('address').hidden = !snap.serverEditable || !!server.value;
+    $('address').hidden = !snap.serverEditable || !!server.value && snap.serverSource !== 'unconfirmed';
     if (!touched) user.value = snap.config?.username || '';
-    displayTarget();
   }
-  const source = { bound: '设备已绑定', environment: '环境配置', configured: '本机配置', default: '默认站点',
-    unconfirmed: '请核对站点后登录', unset: '未配置站点' };
-  const origin = (source[snap.serverSource] || '系统配置') +
-    (snap.serverEditable ? '' : ' · 地址只读，需先解除绑定或联系管理员');
-  // An ordinary editable site needs no remark. Without one the line above says so.
-  $('source').textContent = snap.serverEditable && ['configured', 'default', 'unset'].includes(snap.serverSource) ? '' : origin;
-  $('target').title = origin;
+  // An ordinary site is not worth a line. One that is missing or in doubt and
+  // cannot be changed here is.
+  $('source').textContent = snap.serverEditable ? '' : !snap.serverUrl ? '未配置站点，请联系管理员' :
+    snap.serverSource === 'unconfirmed' ? `请核对站点后登录 · ${snap.serverUrl}` : '';
   if (snap.view.lifecycle?.readOnly) $('source').textContent = snap.view.lifecycle.readOnlyText || '只读模式，暂时无法登录';
   submit.disabled = busy || !!snap.view.lifecycle?.readOnly || (!snap.serverEditable && !snap.serverUrl);
 }
@@ -112,7 +105,7 @@ function clearRound() {
   user.value = server.value = '';
   targetKey = null;
   touched = false;
-  $('target').textContent = '正在核实登录站点…';
+  $('source').textContent = '';
   $('address').hidden = true;
   submit.disabled = true;
 }
@@ -206,7 +199,6 @@ form.addEventListener('focusin', e => { if (e.target !== user) touched = true; }
 user.addEventListener('compositionstart', () => { touched = true; });
 server.addEventListener('input', () => {
   clearPassword();
-  displayTarget();
 });
 for (const field of [user, pass, server]) {
   field.addEventListener('input', () => {

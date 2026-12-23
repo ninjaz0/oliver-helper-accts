@@ -1010,12 +1010,6 @@ tbody tr:hover td {
 .btn--danger:active:not(:disabled) {
   background: #991b1b;
 }
-.btn--quiet {
-  background: none;
-  border-color: transparent;
-  box-shadow: none;
-  color: var(--ink-secondary);
-}
 .btn--ghost-danger {
   border-color: var(--danger-border);
   color: var(--danger);

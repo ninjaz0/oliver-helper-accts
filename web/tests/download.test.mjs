@@ -35,13 +35,3 @@ test('Windows ARM64 hints only reorder, unknown arch retains both versions', () 
   assert.equal(resolve('Darwin').length, 3);
   assert.deepEqual(resolve({ platform: 'macOS', architecture: 'arm' }), ['universal', 'amd64', 'arm64']);
 });
-
-test('incremental wording requires bundle evidence and never promises automatic installation', () => {
-  const file = { path: 'Contents/MacOS/client', sha256, size: 10, gzSha256: sha256, gzSize: 8, gzUrl: '/downloads/files/x.gz' };
-  const bundle = { ...manifest, macos: { files: [file] } };
-  assert.match(resolveDownloadTargets(bundle)[0].updateHint, /客户端检测/);
-  for (const value of [manifest, { ...manifest, macos: { files: [{}] } }, { ...bundle, notes: 'ad-hoc' },
-    { ...bundle, macos: { files: [{ ...file, path: '../test' }] } }]) {
-    assert.ok(resolveDownloadTargets(value).every(t => !t.incremental && !t.updateHint.includes('增量')));
-  }
-});

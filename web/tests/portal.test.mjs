@@ -87,19 +87,18 @@ test('revocation overrides a retained active report and same-name devices are di
   assert.match(deviceChip({ ...d, status: 'active' }, devices), /暂无记录/);
 });
 
-test('release cards bind the digest and filename and always include the login origin', () => {
+test('release cards bind the filename and leave out technical details', () => {
   const dmg = { filename: 'Mac-1.dmg', size: 1024, sha256: 'a'.repeat(64) };
   const arm64 = { filename: 'Win-1.zip', size: 2048, sha256: 'b'.repeat(64) };
   const html = downloadHTML({ version: '1', dmg, windows: { arm64 }, notes: '<script>' },
-    'Windows ARM64', 'https://self.example');
-  assert.match(html, /https:\/\/self.example.*<\/code>/);
-  assert.match(html, /复制站点地址/);
-  assert.match(html, /href="\/downloads\/Win-1.zip"[^]*b{64}[^]*href="\/downloads\/Mac-1.dmg"[^]*a{64}/);
+    'Windows ARM64');
+  assert.match(html, /href="\/downloads\/Win-1.zip"[^]*href="\/downloads\/Mac-1.dmg"/);
+  assert.doesNotMatch(html, /SHA-256|[ab]{64}|登录站点|增量/);
   assert.doesNotMatch(html, /latest.dmg|增量更新|<script>/);
   // One system is shown at a time, the visitor's own first.
   assert.match(html, /data-dl-target="0" aria-label="Windows ARM64" >[^]*data-dl-target="1" aria-label="macOS" hidden>/);
   assert.match(html, /aria-pressed="true">Windows ARM64<[^]*aria-pressed="false">macOS</);
-  assert.match(downloadHTML(null, '', 'https://self.example'), /暂无可验证的安装包[^]*https:\/\/self.example/);
+  assert.match(downloadHTML(null, ''), /暂无可验证的安装包/);
 });
 
 test('CLI enrollment stays collapsed and sends nothing until explicit generation', async t => {

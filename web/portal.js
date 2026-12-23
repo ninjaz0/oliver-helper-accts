@@ -14,7 +14,7 @@ import { createWarningHistory, currentBudget, managedStopReason, renderPortalBud
 import {
   esc, fmtDateTime, portalAccountModeMeta, grantStatusMeta, renderQuotaMini,
   createToaster, setBusy, portalHealthMeta, swapStatusMeta, fmtBytes, fmtDate,
-  copyText, USAGE_TZ, usageRange, usageTotals, fmtExactInt, fmtRatio, fmtDurationCompact,
+  USAGE_TZ, usageRange, usageTotals, fmtExactInt, fmtRatio, fmtDurationCompact,
   renderUsageTrendChart, usageStateMeta, fmtPlan, toEpochMs,
 } from './format.js';
 
@@ -1346,16 +1346,14 @@ async function saveExclusive(control) {
   else if (!outcome.uncertain) modal.announce('保存失败，已恢复原选择。' + outcome.error.message);
 }
 
-export function downloadHTML(rel, hint, origin) {
+export function downloadHTML(rel, hint) {
   const targets = resolveDownloadTargets(rel, hint);
   const mac = t => t.platform === 'macos';
   const name = t => mac(t) ? 'macOS' : t.arch === 'arm64' ? 'Windows ARM64' : 'Windows x64';
-  const site = `<div class="dl-site">登录站点 <code tabindex="0" id="dl-origin">${esc(origin)}</code>
-      <button type="button" class="btn btn--quiet btn--sm" data-copy-id="dl-origin" aria-label="复制站点地址">复制</button></div>`;
   if (!targets.length) {
     return `<div class="dl"><div class="empty dl-empty">
       <span class="dl-empty__icon" aria-hidden="true"><svg class="icon"><use href="#i-laptop"></use></svg></span>
-      <div class="empty__title">暂无可验证的安装包，请联系管理员</div></div>${site}</div>`;
+      <div class="empty__title">暂无可验证的安装包，请联系管理员</div></div></div>`;
   }
   const published = rel.publishedAt ? ` · ${esc(fmtDate(rel.publishedAt))} 发布` : '';
   const cards = targets.map((target, i) => {
@@ -1377,17 +1375,12 @@ export function downloadHTML(rel, hint, origin) {
         <li>${mac(target) ? '打开安装包，将应用拖入「应用程序」' : ext === 'zip' ? '解压下载的文件，运行 OliverACCTS.exe' : '双击下载的文件，按提示安装'}</li>
         <li>打开后使用当前账号密码登录</li>
       </ol>
-      <p class="field__hint">${esc(target.updateHint)}</p>
-      <div class="dl-sha"><span class="dl-label">SHA-256</span>
-        <code tabindex="0" id="digest-${i}" class="dl-sha__value mono" title="${target.sha256}">${target.sha256}</code>
-        <button type="button" class="btn btn--sm" data-copy-id="digest-${i}" aria-label="复制 ${name(target)} SHA-256">复制</button>
-      </div></section>`;
+    </section>`;
   });
   return `<div class="dl">
     ${targets.length > 1 ? `<div class="segmented dl-options" role="group" aria-label="选择系统与架构">${targets.map((t, i) =>
       `<button type="button" class="segmented__item${i ? '' : ' is-active'}" data-dl-index="${i}" aria-pressed="${!i}">${name(t)}</button>`).join('')}</div>` : ''}
     ${cards.join('')}
-    ${site}
   </div>`;
 }
 
@@ -1407,7 +1400,7 @@ async function openDownloadModal(trigger) {
   }
   modal.update(task, () => {
     const body = $('#pm-body');
-    body.innerHTML = downloadHTML(rel, hint, window.location.origin);
+    body.innerHTML = downloadHTML(rel, hint);
     const options = [...body.querySelectorAll('[data-dl-index]')];
     for (const option of options) {
       option.onclick = () => {
@@ -1416,21 +1409,6 @@ async function openDownloadModal(trigger) {
           el.setAttribute('aria-pressed', String(el === option));
         }
         for (const el of body.querySelectorAll('[data-dl-target]')) el.hidden = el.dataset.dlTarget !== option.dataset.dlIndex;
-      };
-    }
-    for (const button of body.querySelectorAll('[data-copy-id]')) {
-      button.onclick = async () => {
-        const copy = modal.nextTask();
-        if (!copy) return;
-        const el = $('#' + button.dataset.copyId, body);
-        const ok = await copyText(el.textContent).catch(() => false);
-        modal.update(copy, () => {
-          modal.announce(ok ? '已复制' : '复制失败，请手动复制所选内容。', copy);
-          if (!ok) {
-            el.focus();
-            window.getSelection()?.selectAllChildren(el);
-          }
-        });
       };
     }
   });
