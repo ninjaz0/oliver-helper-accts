@@ -12,6 +12,8 @@ Go 全栈的 ChatGPT / Codex 登录态分发系统（服务端 Control Plane + �
 
 管理员在后台录入并授权 ChatGPT Plus 或 Pro 账号，核验额度后勾选确认，分配给个人独享用户。服务期限从录入成功起算且不可更改，分配后归属不可撤回。服务端统一续签，真实 RT 不离开服务器。用户在桌面端查看密码、两步码、额度和有效期，一键上号，每台电脑可以使用不同的账号，并可开启额度用完自动换号。详见[管理员操作说明](docs/exclusive/admin.md)和[验证记录](docs/exclusive/verification.md)。
 
+也可以改为在用户的电脑上登录：管理员只录入资料，用户第一次一键上号时由客户端自动完成登录，之后由这台电脑续签和查额度，服务器只留加密备份。默认关闭，可以先开给试用用户。详见[设计](docs/exclusive-login/README.md)和[验证记录](docs/exclusive-login/verification.md)。
+
 ## 出口 IP 观测
 
 平台管理员可在设备列表看到每台设备当前的公网 IP 和估算地区，并按用户查看近 180 天的换址和断档。地址由 ACCTS 自己的入口观测，每 5 秒一次，不访问第三方，也不影响派发和托管。默认关闭，首版只观测 IPv4，启用时在反向代理加一行配置即可。详见[设计](docs/egress-ip/README.md)、[部署与维护](docs/egress-ip/operations.md)和[验收记录](docs/egress-ip/verification.md)。
