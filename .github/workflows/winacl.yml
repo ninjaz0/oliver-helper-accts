@@ -1,0 +1,21 @@
+# Only on a trial branch: what a copied DACL looks like on Windows.
+name: Copied access on Windows
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  look:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: clients/desktop/go.mod
+      - shell: pwsh
+        run: |
+          go test ./internal/agent -v -count=1 -run '^TestZZCopyAccess$'
+          go test ./internal/agent -v -count=1 -run '^TestAccessDuringHosting$'
+          exit 0
