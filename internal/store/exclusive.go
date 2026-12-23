@@ -609,7 +609,7 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 	}
 	// Computers with their own login go on without the server's.
 	if relogin && a.Status == "needs_relogin" {
-		if _, err = s.pauseOrderTx(tx, a.ID, problem, 0, now); err != nil {
+		if err = pauseOrderTx(tx, a.ID, problem, now); err != nil {
 			return false, err
 		}
 	}
