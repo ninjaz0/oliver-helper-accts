@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/signin"
@@ -38,6 +39,20 @@ type signinMessage struct {
 	signin.Status
 }
 
+// signinFolders counts the folders of windows that are not deleted yet.
+var signinFolders atomic.Int32
+
+// signinRemoved waits until they are gone. A folder holds the cookies of a
+// sign-in, so the app does not leave before, if that is a matter of seconds.
+func signinRemoved(limit time.Duration) bool {
+	for until := time.Now().Add(limit); signinFolders.Load() > 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(until) {
+			return false
+		}
+	}
+	return true
+}
+
 // startSigninChild starts the other process and waits until it shows the link.
 // The process gets the directory for itself, and it is gone afterwards.
 func startSigninChild(cmd *exec.Cmd, dir, link string) (signinWindow, error) {
@@ -55,6 +70,7 @@ func startSigninChild(cmd *exec.Cmd, dir, link string) (signinWindow, error) {
 		return fail(err)
 	}
 	ready := make(chan struct{})
+	signinFolders.Add(1)
 	go w.read(out, sync.OnceFunc(func() { close(ready) }))
 	w.send(signinMessage{Do: "open", Text: link})
 	select {
@@ -68,6 +84,7 @@ func startSigninChild(cmd *exec.Cmd, dir, link string) (signinWindow, error) {
 }
 
 func (w *signinChild) read(out io.Reader, ready func()) {
+	defer signinFolders.Add(-1)
 	sc := bufio.NewScanner(out)
 	sc.Buffer(make([]byte, 64<<10), 8<<20)
 	for sc.Scan() {

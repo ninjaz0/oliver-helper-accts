@@ -1074,6 +1074,7 @@ func (s *Shell) shutdownCore() {
 		case <-s.coreDone:
 		case <-time.After(coreStopTimeout):
 		}
+		signinRemoved(3 * time.Second)
 		close(s.stopWatch)
 		s.queue.close()
 	})

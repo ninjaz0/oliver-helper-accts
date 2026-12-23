@@ -67,6 +67,9 @@ func practiceTwice(scene, shots string, keep bool) error {
 		if err = practiceOnce(site, scene, shots, round, keep); err != nil {
 			return err
 		}
+		if !signinRemoved(15 * time.Second) {
+			return errors.New("窗口关闭后临时目录没有删除")
+		}
 		if site.Returning() {
 			return errors.New("窗口关闭后还留着上次的 Cookie")
 		}

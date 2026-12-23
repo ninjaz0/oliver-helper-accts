@@ -90,8 +90,14 @@ func TestSigninWindowInItsOwnProcess(t *testing.T) {
 	if e := <-w.events(); e != "ab" {
 		t.Fatal(e)
 	}
+	if signinRemoved(50 * time.Millisecond) {
+		t.Fatal("the app could leave while the folder is there")
+	}
 	w.close()
 	w.close()
+	if !signinRemoved(5 * time.Second) {
+		t.Fatal("still waiting")
+	}
 	gone(t, dir)
 	if _, _, err = w.Eval(t.Context(), "1"); err == nil {
 		t.Fatal("answers after the end")
