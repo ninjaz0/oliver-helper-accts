@@ -230,6 +230,9 @@ func transitionNotice(s LocalSnapshot) DesktopNotice {
 	if desktopCannotAsk && strings.HasPrefix(s.Lifecycle.DesktopPhase, "waiting_") {
 		// Closing its window would only hide it.
 		n.Text = strings.TrimPrefix(n.Text, "ChatGPT 未退出，") + "重试会重启 ChatGPT 并中断任务，也可自行按 Ctrl+Q 退出。"
+	} else if strings.HasPrefix(n.Text, "ChatGPT 未退出") {
+		// It asks about unsent work, for example, and does not quit before that.
+		n.Text += "它可能弹出了提示，请先处理。"
 	}
 	return n
 }
