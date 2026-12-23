@@ -663,3 +663,61 @@ func TestOldProgramOutlivesFailedClear(t *testing.T) {
 		c.fail("old program left before the installer exited")
 	}
 }
+
+// Somebody opens the new program once more while an installer that goes back has
+// started, but has not written its name yet.
+func TestTableOneInstallerGoesBack(t *testing.T) {
+	c := newComputer(t, true, "crashes later")
+	c.update()
+	r, err := agent.ReadUpdateRecord(c.in.dir)
+	if err != nil || r == nil {
+		c.fail("not on trial")
+	}
+	r.Phase, r.Undos, r.InstallerPID = agent.UpdateUndo, 1, 0
+	if err := r.Save(c.in.dir); err != nil {
+		t.Fatal(err)
+	}
+	release, err := agent.HoldInstaller(c.in.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.alive = false
+	if _, err := c.in.recoverUpdate(c.app, newBuild); !errors.Is(err, errUpdateRuns) || c.begun {
+		c.fail("does not leave it to the installer: %v", err)
+	}
+	if now, _ := agent.ReadUpdateRecord(c.in.dir); now == nil || now.Undos != 1 || now.HostPID != r.HostPID {
+		c.fail("took the record away from the installer")
+	}
+	release()
+	if final := c.after(); final != oldBuild {
+		c.fail("%d runs", final)
+	}
+	c.check(oldBuild, true)
+}
+
+// The computer sleeps in the middle of an update. When it wakes up, the record is
+// too old for the new program to wait for the installer, which has not looked yet.
+func TestTableSleepDuringAnUpdate(t *testing.T) {
+	eachComputer(t, []string{"works"}, func(t *testing.T, replace bool, does string) {
+		c := newComputer(t, replace, does)
+		launch := c.in.launch
+		c.in.launch = func(app string, reopen bool) (int, error) {
+			_, _ = launch(app, reopen)
+			r, err := agent.ReadUpdateRecord(c.in.dir)
+			if err != nil || r == nil || c.started.report == nil {
+				c.fail("no report")
+			}
+			r.At = time.Now().Add(-updateLongest)
+			if err := errors.Join(r.Save(c.in.dir), c.in.accepted(t.Context(), r)); err != nil {
+				c.fail("not accepted: %v", err)
+			}
+			c.started.report = nil
+			return 0, nil
+		}
+		c.update()
+		if c.up != newBuild {
+			c.fail("a good version was taken away")
+		}
+		c.check(newBuild, true)
+	})
+}
