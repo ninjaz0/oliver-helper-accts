@@ -79,7 +79,7 @@ type installer struct {
 func newInstaller(dir string) installer {
 	in := installer{dir: dir, installOps: systemInstall, exitWait: updateExitWait, healthWait: updateHealthWait, coreWait: updateCoreWait, noShow: updateNoShow, releaseWait: updateReleaseWait, grace: 3 * time.Second, poll: 50 * time.Millisecond}
 	in.begin, in.hold = beginInstaller, agent.HoldTrial
-	in.step = func(_ string, do func() error) error { return do() }
+	in.step = drillStep(dir, func(_ string, do func() error) error { return do() })
 	return in
 }
 

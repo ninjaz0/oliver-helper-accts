@@ -4,8 +4,10 @@ package main
 
 import (
 	"context"
+	"os"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
 	"github.com/ninjaz0/oliver-helper-accts/internal/update"
@@ -40,6 +42,8 @@ func (s *Shell) acceptUpdate() {
 			case <-s.coreReady:
 				if err := s.core.works(); err != nil {
 					h.OK, h.Failed = false, err.Error()
+				} else if drillFault(in.dir, "core") {
+					h.OK, h.Failed = false, "drill"
 				}
 			case <-s.coreDone:
 				h.OK, h.Failed = false, s.coreError()
@@ -63,6 +67,10 @@ func (s *Shell) acceptUpdate() {
 	}
 	s.updates.begin(s.start)
 	close(s.accepted)
+	if drillFault(s.updates.in.dir, "crash") {
+		time.Sleep(3 * time.Second)
+		os.Exit(3)
+	}
 }
 
 // shellWorld is the updateWorld of the real shell.

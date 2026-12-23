@@ -39,7 +39,12 @@
 | 交接单过期、电脑重启、改过时间、登录被换过，一律不用 | `TestUpdateTicketRefused`、`TestUpdateTicketRunsOut` |
 | 后台起不来时，界面进程接着托管 | `TestUpdateGoesOnInASession` |
 | 登录进行中收到更新，等它结束 | `TestUpdateDoesNotInterruptASignIn`、`TestUpdateWaitsForSignIn` |
-| 每一步断电后都能继续或换回 | `TestRecoverAfterPowerCut` |
+| 每一步断电一次或两次、失败一次、一直写不进磁盘，都能继续或换回 | `TestTablePowerCuts`、`TestTableFailures`、`TestTableEveryState` |
+| 界面反复崩溃而后台仍占着锁，也能换回 | `TestNewProgramGoesBackWhileTheServiceRuns` |
+| 安装前文件被改动过就不装 | `TestInstallerChecksAgain` |
+| 下载途中或等待期间暂停推送就不装 | `TestPushIsHeldMeanwhile` |
+| 拿不准就不锁定，原因消失就解锁 | `TestMustLock`、`TestUpdateDoesNotLock`、`TestUpdateLockEndsWithItsShell` |
+| 核心起不来也能收到下一个版本 | `TestUpdateWithoutACore` |
 | 换回旧版不动登录数据 | `TestNewProgramGoesBackAfterCrashes` |
 | 签名不对、文件缺失或损坏的版本不会推给任何人 | `TestBrokenReleaseIsNeverAskedFor` |
 | 内测用户先收到，取消后不退回也不锁定 | `TestInsidersGetReleasesFirst` |

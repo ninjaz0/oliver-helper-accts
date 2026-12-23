@@ -1,5 +1,6 @@
-﻿# The drill on Windows without a person: an update while the program runs, and a
-# release that does not start. Uses only the trial build and its data. Needs the
+﻿# The drill on Windows without a person: an update while the program runs, a
+# release that does not start, interruptions, a release held back meanwhile, a
+# Core that fails and a window that keeps crashing. Uses only the trial build and its data. Needs the
 # output of drill.sh build with WINDOWS=1 or WINDOWS=only.
 #
 #   powershell -File cmd\accts-drill\windows-check.ps1 -Dir <folder>
@@ -17,6 +18,22 @@ $failed = $false
 function Running { Get-Process OliverACCTS -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $app } }
 function Hash($p) { (Get-FileHash -Algorithm SHA256 $p).Hash }
 function Logged($text) { (Test-Path $log) -and (Select-String -Path $log -SimpleMatch $text -Quiet) }
+function Check($what, [bool]$ok) { if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:failed = $true } }
+function Push-Build($build) { & "$Dir\accts-drill.exe" push -dir $Dir -build $build }
+# ToFirst: the first version again, as if nothing had happened.
+function ToFirst($arguments) {
+  Push-Build 0
+  Remove-Item -Force -ErrorAction SilentlyContinue "$Dir\slow"
+  Running | Stop-Process -Force
+  Wait-For 'the program ended' 30 { -not (Running) }
+  if ($failed -and (Test-Path $log)) { Get-Content $log -Tail 40 }
+  foreach ($d in $data, $home1) { if (Test-Path $d) { Remove-Item -Recurse -Force $d } }
+  New-Item -ItemType Directory -Force $home1, $data | Out-Null
+  Copy-Item $one $app
+  if ($arguments) { Start-Process $app -ArgumentList $arguments } else { Start-Process $app }
+  Wait-For 'program runs' 60 { [bool](Running) -and (Test-Path $log) }
+  Start-Sleep 5
+}
 function Wait-For($what, $seconds, [scriptblock]$ok) {
   $began = Get-Date
   while (((Get-Date) - $began).TotalSeconds -lt $seconds) {
@@ -73,6 +90,61 @@ try {
   Write-Host "attempts for 9009: $tries (wanted 1)"
   if ($tries -ne 1) { $failed = $true }
   Get-Content (Join-Path $data 'update-notes.json')
+  if (-not $Person) {
+    $cut = Join-Path $data 'drill-cut'
+    Write-Host '== 4. the power goes right before the programs are exchanged'
+    ToFirst
+    Set-Content $cut 'before install'
+    Push-Build 9002
+    Wait-For 'interrupted' 120 { -not (Test-Path $cut) }
+    Start-Sleep 2
+    Check 'nothing runs, 9001 is installed' (-not (Running) -and (Hash $app) -eq (Hash $one))
+    Start-Process $app
+    Wait-For 'seen at the next start' 30 { Logged 'was interrupted before it began' }
+    Wait-For '9002 installed after all' 120 { (Hash $app) -eq (Hash $two) }
+    Wait-For '9002 accepted' 90 { Logged '0.0.2 works' }
+    Write-Host '== 5. and right after that'
+    ToFirst
+    Set-Content $cut 'after install'
+    Push-Build 9002
+    Wait-For 'interrupted' 120 { -not (Test-Path $cut) }
+    Start-Sleep 2
+    Check 'nothing runs, 9002 is installed' (-not (Running) -and (Hash $app) -eq (Hash $two))
+    Start-Process $app
+    Wait-For 'the old program is deleted' 120 { (Logged '0.0.2 has settled') -and -not (Get-ChildItem -Force $home1 -Filter '*.update-*') }
+    Check '9002 runs' ([bool](Running) -and (Hash $app) -eq (Hash $two))
+    Write-Host '== 6. the push is held while the update waits for a window'
+    ToFirst '--drill-signin'
+    Wait-For 'the window for signing in is open' 60 { [bool](Signin-Window) }
+    Push-Build 9002
+    Start-Sleep 30
+    Push-Build 0
+    Signin-Window | ForEach-Object { $null = (Get-Process -Id $_.ProcessId).CloseMainWindow() }
+    Wait-For 'the window has closed' 30 { -not (Signin-Window) }
+    Start-Sleep 45
+    Check '9001 stays and runs' ([bool](Running) -and (Hash $app) -eq (Hash $one) -and -not (Logged 'installing 0.0.2'))
+    Push-Build 9002
+    Wait-For '9002 installed once it is pushed again' 120 { (Hash $app) -eq (Hash $two) }
+    Wait-For '9002 accepted' 90 { Logged '0.0.2 works' }
+    Write-Host '== 7. the window opens, but the Core of the new version fails'
+    ToFirst
+    Set-Content (Join-Path $data 'drill-core') '9002'
+    Push-Build 9002
+    Wait-For 'went back' 150 { Logged 'going back to 0.0.1' }
+    Wait-For '9001 installed again' 60 { (Hash $app) -eq (Hash $one) }
+    Wait-For 'program runs' 60 { [bool](Running) }
+    Write-Host '== 8. accepted, but it crashes again and again'
+    ToFirst
+    Set-Content (Join-Path $data 'drill-crash') '9002'
+    Push-Build 9002
+    Wait-For '9002 accepted' 150 { Logged '0.0.2 works' }
+    1..3 | ForEach-Object { Wait-For "crash $_" 40 { -not (Running) }; Start-Process $app; Start-Sleep 2 }
+    Wait-For 'went back' 60 { Logged 'going back to 0.0.1' }
+    Wait-For '9001 installed again' 60 { (Hash $app) -eq (Hash $one) }
+    Wait-For 'program runs' 60 { [bool](Running) }
+    Start-Sleep 20
+    Check '9002 is not tried again' ((Hash $app) -eq (Hash $one))
+  }
 } finally {
   Write-Host '== log'
   if (Test-Path $log) { Select-String -Path $log -Pattern 'update|panic|ERROR' | Select-Object -Last 60 | ForEach-Object { $_.Line } }
