@@ -129,12 +129,14 @@ func (c *Coordinator) InspectExclusive(ctx context.Context, id string) (store.Ex
 
 // readOwnQuota asks OpenAI from here with a computer's access token.
 func (c *Coordinator) readOwnQuota(ctx context.Context, l store.OwnLogin) error {
+	began := c.store.Now().UnixMilli()
 	res, err := c.oauth.FetchUsageResult(ctx, l.Bundle.AccessToken, l.AccountID, "")
+	res.Quota.ReadAt = began
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return c.store.SaveOwnQuota(l, store.QuotaSnapshot{}, "额度暂时读取失败，请稍后重试")
+		return c.store.SaveOwnQuota(l, res.Quota, "额度暂时读取失败，请稍后重试")
 	}
 	if res.PlanType != "" && store.ExclusivePlan(res.PlanType) != l.Plan {
 		if err = c.store.ConfirmFault(l.CardID, "plan"); err != nil {
@@ -355,7 +357,9 @@ func (c *Coordinator) checkExclusiveLocked(ctx context.Context, id string, mayRe
 	if a.Status == "pending" || a.Status == "expired" || a.Status == "needs_relogin" {
 		return fmt.Errorf("%w: 账号未授权、已失效或已到期", store.ErrConflict)
 	}
+	var began int64 // the check, zero before that
 	save := func(plan string, quota store.QuotaSnapshot, reason string, relogin bool) error {
+		quota.ReadAt = began
 		complete, err := c.store.SaveExclusiveQuota(a, plan, quota, reason, relogin)
 		if err == nil {
 			if complete || relogin {
@@ -414,6 +418,7 @@ func (c *Coordinator) checkExclusiveLocked(ctx context.Context, id string, mayRe
 			mayRefresh = false
 			refresh = false
 		}
+		began = c.store.Now().UnixMilli()
 		usage, err := c.oauth.FetchUsageResult(ctx, b.AccessToken, a.AccountID, "")
 		if err != nil {
 			if errors.Is(ctx.Err(), context.Canceled) {

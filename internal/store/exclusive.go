@@ -212,6 +212,7 @@ type ExclusiveCard struct {
 
 	sampledAt  int64 // the last complete reading
 	checkedAt  int64
+	readMs     int64 // when the last check began
 	dueAt      int64 // see nextReading
 	endsUnix   int64
 	hasSample  bool
@@ -280,7 +281,7 @@ func exclusiveWindows(plan string, q QuotaSnapshot, now int64) ([]ExclusiveWindo
 
 const exclusiveColumns = `id,email,plan_type,COALESCE(tenant_id,''),created_at,ends_at,chatgpt_account_id,chatgpt_user_id,
 generation,at_expires_at,authorized_at,needs_relogin,quota_json,quota_updated_at,quota_error,sample_id,service_days,
-checked_at,quota_due_at,verified_at,fault,fault_at,fault_count,login_note,has_inbox,` + clientLoginModeSQL + `,
+checked_at,quota_due_at,quota_read_ms,verified_at,fault,fault_at,fault_count,login_note,has_inbox,` + clientLoginModeSQL + `,
 COALESCE((SELECT t.insider FROM tenants t WHERE t.id=exclusive_accounts.tenant_id),0),
 EXISTS(SELECT 1 FROM exclusive_logins l WHERE l.card_id=exclusive_accounts.id AND l.state='active')`
 
@@ -290,7 +291,7 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 	var raw string
 	var insider bool
 	err := row.Scan(&a.ID, &a.Email, &a.PlanType, &a.TenantID, &created, &ends, &a.AccountID, &a.UserID, &a.Generation, &a.ATExpiresAt, &a.AuthorizedAt, &a.relogin, &raw, &sampled, &a.QuotaError, &a.SampleID, &a.ServiceDays,
-		&a.checkedAt, &a.dueAt, &verified, &a.Fault, &faultAt, &a.faultCount, &a.LoginNote, &a.HasInbox, &a.mode, &insider, &a.computers)
+		&a.checkedAt, &a.dueAt, &a.readMs, &verified, &a.Fault, &faultAt, &a.faultCount, &a.LoginNote, &a.HasInbox, &a.mode, &insider, &a.computers)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, ErrNotFound
 	}
@@ -534,7 +535,10 @@ func (s *Store) SaveExclusiveLogin(id string, generation int64, in AccountUpsert
 		if _, err = tx.Exec(`UPDATE exclusive_accounts SET signin_turn=signin_turn+1 WHERE id=?`, id); err != nil {
 			return err
 		}
-		if err = resumeOrderTx(tx, id, now); err != nil {
+	}
+	// A renewal can be what a corrected account still needed.
+	if in.SourceKind != "refresh" || a.Fault == "" {
+		if err = s.resumeOrderTx(tx, id, now); err != nil {
 			return err
 		}
 	}
@@ -581,19 +585,22 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 		return false, err
 	}
 	defer tx.Rollback()
-	var due int64
+	before, err := scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=?`, a.ID), now)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return false, err
+	}
+	readAt, due := s.readTime(q), int64(0)
+	if !relogin && before.outdated(readAt) {
+		return true, nil // a computer has read it meanwhile
+	}
 	if sample != "" {
-		before, err := scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=?`, a.ID), now)
-		if err != nil && !errors.Is(err, ErrNotFound) {
-			return false, err
-		}
 		due = before.nextReading(windows, now)
 	}
-	err = requireOne(tx.Exec(`UPDATE exclusive_accounts SET plan_type=?,needs_relogin=?,quota_error=?,sample_id=?,checked_at=?,quota_due_at=?,
+	err = requireOne(tx.Exec(`UPDATE exclusive_accounts SET plan_type=?,needs_relogin=?,quota_error=?,sample_id=?,checked_at=?,quota_due_at=?,quota_read_ms=?,
         quota_json=CASE WHEN ?<>'' THEN ? ELSE quota_json END,
         quota_updated_at=CASE WHEN ?<>'' THEN ? ELSE quota_updated_at END
         WHERE id=? AND generation=? AND ends_at>? AND needs_relogin=0 AND enc_tokens IS NOT NULL`,
-		plan, relogin, problem, sample, now, due, sample, raw, sample, now, a.ID, a.Generation, now))
+		plan, relogin, problem, sample, now, due, readAt, sample, raw, sample, readAt/1000, a.ID, a.Generation, now))
 	if err != nil {
 		return false, quotaWriteError(tx, a.ID, err)
 	}
@@ -602,7 +609,7 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 	}
 	// Computers with their own login go on without the server's.
 	if relogin && a.Status == "needs_relogin" {
-		if err = pauseOrderTx(tx, a.ID, problem, now, now); err != nil {
+		if _, err = s.pauseOrderTx(tx, a.ID, problem, 0, now); err != nil {
 			return false, err
 		}
 	}

@@ -88,6 +88,8 @@ type QuotaSnapshot struct {
 	// from an explicit 0% reading.
 	HasPrimaryWindow   bool `json:"hasPrimaryWindow,omitempty"`
 	HasSecondaryWindow bool `json:"hasSecondaryWindow,omitempty"`
+	// ReadAt is when the question was sent, in milliseconds. 0 for now.
+	ReadAt int64 `json:"-"`
 }
 
 // AppInfo records detected client Codex CLI and Desktop App metadata.
@@ -352,6 +354,7 @@ func (s *Store) initialize() error {
 		{"exclusive_accounts", "has_inbox", `ALTER TABLE exclusive_accounts ADD COLUMN has_inbox INTEGER NOT NULL DEFAULT 0`},
 		{"tenants", "insider", `ALTER TABLE tenants ADD COLUMN insider INTEGER NOT NULL DEFAULT 0`},
 		{"exclusive_accounts", "quota_due_at", `ALTER TABLE exclusive_accounts ADD COLUMN quota_due_at INTEGER NOT NULL DEFAULT 0`},
+		{"exclusive_accounts", "quota_read_ms", `ALTER TABLE exclusive_accounts ADD COLUMN quota_read_ms INTEGER NOT NULL DEFAULT 0`},
 		{"exclusive_accounts", "signin_turn", `ALTER TABLE exclusive_accounts ADD COLUMN signin_turn INTEGER NOT NULL DEFAULT 0`},
 		{"devices", "client_login", `ALTER TABLE devices ADD COLUMN client_login INTEGER NOT NULL DEFAULT 0`},
 		{"shop_orders", "auto_replaced", `ALTER TABLE shop_orders ADD COLUMN auto_replaced INTEGER NOT NULL DEFAULT 0`},

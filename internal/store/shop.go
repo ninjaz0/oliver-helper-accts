@@ -702,26 +702,85 @@ func (s *Store) CompleteOrder(id, note, actor string) error {
 	return tx.Commit()
 }
 
-// pauseOrderTx stops the clock of the order behind a card that failed. since is
-// when it did.
-func pauseOrderTx(tx *sql.Tx, card, note string, since, now int64) error {
-	var id string
-	err := tx.QueryRow(`UPDATE shop_orders SET status='aftersale',paused_at=? WHERE card_id=? AND status='active' AND ends_at>? RETURNING id`, since, card, now).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
+// stoppedAtTx is the only place that says since when the clock of a card stands
+// still. It depends on what the server was told and when, not on the order of
+// the last reports:
+//   - proofs that some login worked: a sign-in, a renewal, a reading of the quota
+//   - the ends of the computers' logins
+//   - the word that the account is gone (fault_at)
+//
+// Its owner could use the card until the latest of the first two, but not after
+// the last one or the end of the service. Without an end of a login nothing was
+// missed before that word. Nothing that arrives after the service ended counts.
+func stoppedAtTx(tx *sql.Tx, card string, ends, now int64) (int64, error) {
+	var worked, lost, gone int64
+	err := tx.QueryRow(`SELECT max(x.quota_updated_at,x.authorized_at,COALESCE(max(l.uploaded_at),0)),COALESCE(max(l.lost_at),0),x.fault_at
+ FROM exclusive_accounts x LEFT JOIN exclusive_logins l ON l.card_id=x.id AND l.tenant_id=x.tenant_id WHERE x.id=?`, card).Scan(&worked, &lost, &gone)
+	if gone == 0 {
+		gone = now
+	}
+	if gone = min(gone, ends); lost == 0 {
+		return gone, err
+	}
+	return min(max(worked, lost), gone), err
+}
+
+// reclockTx takes in what a computer reports about its login while the account
+// waits in after-sales. Once the administrator has decided, nothing changes.
+func reclockTx(tx *sql.Tx, card string, now int64) error {
+	o, err := scanOrder(tx.QueryRow(`SELECT `+orderColumns+` FROM shop_orders o WHERE o.card_id=? AND o.status='aftersale'
+ AND EXISTS(SELECT 1 FROM exclusive_accounts x WHERE x.id=o.card_id AND x.fault<>'')`, card))
+	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	// The card must stay open to a new login until the order is settled.
-	if _, err = tx.Exec(`UPDATE exclusive_accounts SET ends_at=? WHERE id=?`, int64(stockEndsAt), card); err != nil {
+	at, err := stoppedAtTx(tx, card, o.ends, now)
+	if err != nil {
 		return err
 	}
-	return orderEventTx(tx, id, OrderAftersale, "system", cmp.Or(note, "账号需要处理")+"，剩余时间已暂停", now)
+	_, err = tx.Exec(`UPDATE shop_orders SET paused_at=? WHERE id=?`, at, o.ID)
+	return err
+}
+
+// pauseOrderTx stops the clock of the order behind a card that failed. After
+// the service ended that is only possible for a sign-in that began before, and
+// if the server had been told by then that a login had ended. It reports
+// whether there was such an order.
+func (s *Store) pauseOrderTx(tx *sql.Tx, card, note string, began, now int64) (bool, error) {
+	o, err := scanOrder(tx.QueryRow(`SELECT `+orderColumns+` FROM shop_orders o JOIN exclusive_accounts x ON x.id=o.card_id AND x.tenant_id=o.tenant_id
+ WHERE o.card_id=? AND o.parent_id='' ORDER BY o.seq DESC LIMIT 1`, card))
+	if errors.Is(err, ErrNotFound) || err == nil && o.Status != OrderActive && o.Status != OrderEnded {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	at, err := stoppedAtTx(tx, card, o.ends, now)
+	if err != nil {
+		return false, err
+	}
+	if o.ends > now && o.Status != OrderActive || o.ends <= now && (at >= o.ends || began == 0 || began >= o.ends) {
+		return false, nil
+	}
+	if o.ends <= now {
+		if err = s.endLoginsTx(tx, `card_id=?`, "服务已结束", true, now, card); err != nil {
+			return false, err
+		}
+	}
+	if _, err = tx.Exec(`UPDATE shop_orders SET status='aftersale',paused_at=?,closed_at=0 WHERE id=?`, at, o.ID); err != nil {
+		return false, err
+	}
+	// The card must stay open to a new login until the order is settled.
+	if _, err = tx.Exec(`UPDATE exclusive_accounts SET ends_at=? WHERE id=?`, int64(stockEndsAt), card); err != nil {
+		return false, err
+	}
+	return true, orderEventTx(tx, o.ID, OrderAftersale, "system", cmp.Or(note, "账号需要处理")+"，剩余时间已暂停", now)
 }
 
 // resumeOrderTx gives the paused time back once the same card works again.
-func resumeOrderTx(tx *sql.Tx, card string, now int64) error {
+func (s *Store) resumeOrderTx(tx *sql.Tx, card string, now int64) error {
 	o, err := scanOrder(tx.QueryRow(`SELECT `+orderColumns+` FROM shop_orders o WHERE o.card_id=? AND o.status='aftersale' AND o.reissue=0`, card))
 	if errors.Is(err, ErrNotFound) {
 		return nil
@@ -738,6 +797,9 @@ func resumeOrderTx(tx *sql.Tx, card string, now int64) error {
 		return err
 	}
 	if _, err = tx.Exec(`UPDATE shop_orders SET status='active',ends_at=?,paused_at=0 WHERE id=?`, ends, o.ID); err != nil {
+		return err
+	}
+	if err = s.defaultExclusiveAutoTx(tx, o.TenantID, now); err != nil {
 		return err
 	}
 	return orderEventTx(tx, o.ID, OrderActive, "system", "账号已恢复，暂停的时间已补回", now)
