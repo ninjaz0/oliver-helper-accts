@@ -67,13 +67,18 @@ func unpack(name string, f update.FileArtifact) ([]byte, error) {
 		return nil, err
 	}
 	defer packed.Close()
-	z, err := gzip.NewReader(packed)
+	// Check the exact bytes we unpack, including when multiple platforms
+	// refer to the same object with different metadata.
+	h := sha256.New()
+	limit := &io.LimitedReader{R: packed, N: f.GzSize + 1}
+	z, err := gzip.NewReader(io.TeeReader(limit, h))
 	if err != nil {
 		return nil, bad
 	}
 	defer z.Close()
 	data, err := io.ReadAll(io.LimitReader(z, f.Size+1))
-	if err != nil || int64(len(data)) != f.Size || digest(data) != f.SHA256 {
+	if err != nil || int64(len(data)) != f.Size || digest(data) != f.SHA256 ||
+		limit.N != 1 || hex.EncodeToString(h.Sum(nil)) != f.GzSHA256 {
 		return nil, bad
 	}
 	return data, nil
@@ -87,9 +92,17 @@ func checkDelta(dir, source string, d update.DeltaArtifact) error {
 	if digest(old) != d.SourceSHA256 {
 		return errors.New("旧文件与发布信息不符")
 	}
-	patch, err := os.ReadFile(filepath.Join(dir, "deltas", filepath.Base(strings.TrimPrefix(d.PatchURL, "/downloads/deltas/"))))
+	file, err := os.Open(filepath.Join(dir, "deltas", filepath.Base(strings.TrimPrefix(d.PatchURL, "/downloads/deltas/"))))
 	if err != nil {
 		return err
+	}
+	defer file.Close()
+	patch, err := io.ReadAll(io.LimitReader(file, d.PatchSize+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(patch)) != d.PatchSize || digest(patch) != d.PatchSHA256 {
+		return errors.New("增量文件与发布信息不符")
 	}
 	got, err := update.ApplyDelta(old, patch)
 	if err != nil || digest(got) != d.TargetSHA256 {

@@ -500,8 +500,8 @@ func (t tool) sign(private, dir, previous string, inKeychain bool, version strin
 	if _, err := os.Lstat(out); !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("%s 已经存在，不会覆盖", out)
 	}
-	if err := errors.Join(t.keysErr, checkObjects(dir, r)); err != nil {
-		return err
+	if t.keysErr != nil {
+		return t.keysErr
 	}
 	if err := t.checkContents(dir, previous, r); err != nil {
 		return err
@@ -568,9 +568,6 @@ func (t tool) verify(dir, previous string) error {
 	if string(a) != string(b) || !strings.Contains(string(raw), `"payload"`) || len(payload) == 0 {
 		return errors.New("签名的内容和这次构建不一致")
 	}
-	if err := errors.Join(t.keysErr, checkObjects(dir, r)); err != nil {
-		return err
-	}
 	if err := t.checkContents(dir, previous, r); err != nil {
 		return err
 	}
@@ -603,19 +600,6 @@ func pending(dir string) ([]byte, *update.Release, string, error) {
 		return nil, nil, "", errors.New("文件名与构建号不符")
 	}
 	return payload, &r, filepath.Join("signed", fmt.Sprintf("%d.json", r.Build)), nil
-}
-
-func checkObjects(dir string, r *update.Release) error {
-	for _, o := range r.Objects() {
-		sum, size, err := update.HashFile(filepath.Join(dir, filepath.FromSlash(o.Name)))
-		if err != nil {
-			return err
-		}
-		if sum != o.SHA256 || size != o.Size {
-			return fmt.Errorf("%s 与发布信息不符", o.Name)
-		}
-	}
-	return nil
 }
 
 func (t tool) describe(r *update.Release) {

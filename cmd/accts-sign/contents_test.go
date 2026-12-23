@@ -112,6 +112,13 @@ func TestReleaseContents(t *testing.T) {
 		{"a client without keys", program("new"), nil, "", "没有内置发布公钥"},
 		{"a client with another main key", program("new", stranger, backup), nil, "", "不一致"},
 		{"a client with one key more", append(program("new", keys...), program("", stranger)...), nil, "", "不一致"},
+		{"same patch with conflicting metadata", good, func(dir string) []change {
+			return []change{patch(dir, old, good), func(b *update.BundleRelease) {
+				d := b.Deltas[0]
+				d.PatchSHA256 = digest([]byte("different"))
+				b.Deltas = append(b.Deltas, d)
+			}}
+		}, previous, "与发布信息不符"},
 		{"a good patch", good, func(dir string) []change { return []change{patch(dir, old, good)} }, previous, ""},
 		{"a patch, but no old programs", good, func(dir string) []change { return []change{patch(dir, old, good)} }, "", "-prev-dir"},
 		{"a patch and the wrong folder", good, func(dir string) []change { return []change{patch(dir, old, good)} }, t.TempDir(), "旧文件"},
@@ -357,5 +364,26 @@ func TestMacHelperNeedsReleaseKeys(t *testing.T) {
 		if (err == nil) != bytes.Contains(data, []byte(main.String())) {
 			t.Errorf("helper key check: %v", err)
 		}
+	}
+}
+
+func TestSharedGzipSizeCheckedOnEveryPlatform(t *testing.T) {
+	main, _ := testKey("main", 1)
+	backup, _ := testKey("backup", 2)
+	keys := []update.ReleaseKey{main, backup}
+	dir := t.TempDir()
+	writeRelease(t, dir, program("new", keys...))
+	_, r, _, err := pending(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := r.Windows["amd64"].Files[0]
+	f.GzSize++
+	r.Windows["arm64"] = &update.BundleRelease{Files: []update.FileArtifact{f}}
+	if err := r.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := (tool{keys: keys}).checkContents(dir, "", r); err == nil {
+		t.Fatal("ignored a conflicting gzip size")
 	}
 }
