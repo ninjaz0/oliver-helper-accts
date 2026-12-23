@@ -1146,6 +1146,7 @@ x: 0        84                                                  640
      - 第一行 `set_launch_at_login`：macOS 标题「登录时显示菜单栏图标」，Windows「开机自启」。
      - 第二行仅 macOS 且 `get_desktop_state().background` 存在时显示：开关取 `background.enabled`，副行 `background.statusText`（`needsApprovalAction` 或系统状态为 `requiresApproval`/`notFound` 时用 `--warn-ink`）；`needsApprovalAction` 时开关左侧加 `btn--tonal btn--sm`「打开系统设置 ↗」（`open_login_items_settings`，点击不切换整行）。`supported:false`、只读或关闭状态下 `canEnableHosting:false` 时禁用，副行改为说明原因：`supported:false` 时「移动到「应用程序」文件夹后可用」，只读时 `lifecycle.readOnlyText`，`canEnableHosting:false` 时「请先完成待归还或处理本机冲突后再开启」（后两者用 `--warn-ink`）；但系统状态为 `requiresApproval`/`notFound` 时副行始终保留 `statusText`，这是要先处理的事。
      - 开启前弹「在后台保持托管？」对话框说明影响（确认「开启」）；关闭前弹危险对话框「关闭后台托管？」——「将停止托管并归还当前账号。之后登录 Mac 时不会自动恢复托管。」（确认「停止并关闭」）。取消或 `set_background_hosting` 失败时开关回弹，失败时系统通道显示错误。`background_state` 推送随时刷新这一行。
+   - 「额度用完自动切换」+ 开关，仅独享用户名下有两个以上在服务期内的账号时显示。断网、正在登录或有其他操作时禁用，副行说明原因或保存结果。
    - 「授权到期前提醒」+ 开关，说明「到期前 30 分钟提醒」。系统通知和应用内提醒均使用授权列表的期限。
    - 设置行**不加行首图标**。
 3. **「版本与更新」卡片**

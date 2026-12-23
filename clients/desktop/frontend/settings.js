@@ -6,7 +6,7 @@ import { openModal, spinner, reportButton,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
   lifecycleOf, isReadOnly, accountsLocked, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitDialog,
 } from './ui.js';
-import { createExclusiveCard } from './exclusive.js';
+import { createAutoSwitch, createExclusiveCard } from './exclusive.js';
 
 const TABS = [
   { id: 'accounts', icon: 'user', label: '账号' },
@@ -545,6 +545,11 @@ const launchTitle = launchRow.querySelector('.setting-row__title');
 const bgRow = toggleRow('登录 Mac 后在后台保持托管', 'pref-bg', bgDesc, bgToggle, bgApprove);
 bgRow.hidden = true;
 
+const autoSwitch = createAutoSwitch({ op, redraw: render, refresh: () => session.refresh(), identity: () => identityKey(session.snap),
+  labelledby: 'pref-auto-switch', signin: () => session.signin });
+const autoRow = toggleRow('额度用完自动切换', 'pref-auto-switch', autoSwitch.desc, autoSwitch.control);
+autoRow.hidden = true;
+
 const versionRow = h('div', { class: 'row setting-row' });
 const updateRowInner = h('div', { class: 'setting-row' });
 const updateDrawer = h('div', { class: 'drawer row' }, h('div', { class: 'drawer__inner' }, updateRowInner));
@@ -624,6 +629,7 @@ pages.general.append(slots.general,
   section('偏好', null, h('div', { class: 'card' },
     launchRow,
     bgRow,
+    autoRow,
     toggleRow('自动发送崩溃报告', 'pref-crash', h('div', { class:'setting-row__desc' }, '发送崩溃栈、诊断和最近日志。后台未连接或设备未验证时以未验证身份发送，不含后台日志和诊断。'), crashToggle),
     toggleRow('系统通知', 'pref-expiry', expiryDesc, expiryToggle))),
   privacySection,
@@ -794,6 +800,8 @@ function renderGeneral(snap, v) {
   themeSeg.setAttribute('aria-disabled', String(themeSeg.inert));
   if (themeSeg.inert) themeHint.textContent = d.preferencesReason || '偏好设置暂不可写';
   if (!S.themePending) themeSeg.setValue(currentTheme());
+
+  autoRow.hidden = !autoSwitch.render(v, S.busy, snap?.connectionState !== 'reconnecting') || !snap?.enrolled;
 
   // macOS: menu bar icon at login + background hosting; Windows: start at login only.
   const mac = isMac();

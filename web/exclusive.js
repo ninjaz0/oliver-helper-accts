@@ -40,11 +40,18 @@ export function exclusiveQuota(card, now = Date.now()) {
 /** Its service stands still until the account works again. */
 const paused = (card) => !card.endsAt;
 
+// A card is in service until its term ends, also while something is wrong with
+// it. now is a time or the clock of the page.
+const inService = (a, now) => a.status !== 'expired' && (paused(a) || windowFreshness(a.endsAt, now).state === 'current');
+
 export function exclusiveForUser(snap, tenantId, now = Date.now()) {
   if (!tenantId) return [];
-  return (snap.exclusiveAccounts || []).filter((a) =>
-    a.tenantId === tenantId && a.status !== 'expired' && (paused(a) || windowFreshness(a.endsAt, now).state === 'current'));
+  return (snap.exclusiveAccounts || []).filter((a) => a.tenantId === tenantId && inService(a, now));
 }
+
+/** What depends on this number does not come and go with a passing fault. The
+ * desktop client's exclusive.js counts the same way. */
+export const cardsInService = (cards, now) => cards.filter((a) => inService(a, now)).length;
 
 /** The snapshot with a choice that is being saved, or saved but not read back yet. */
 export function exclusiveWithChange(tenant, devices, change) {
@@ -109,7 +116,7 @@ export function exclusivePortal(cards, now = Date.now(), tenant = {}, busy = fal
   const ordered = cards.slice().sort(byExclusiveOrder);
   const plans = new Set(cards.filter((a) => a.status === 'assigned').map((a) => a.planType));
   const limit = plans.size === 1 && plans.has('pro') ? '周额度' : plans.size === 1 && plans.has('plus') ? '5 小时或周额度' : '额度';
-  const preferences = tenant.exclusiveAutoSwitch || cards.some((a) => a.status === 'assigned') ? `<div class="exclusive-preferences field">
+  const preferences = cardsInService(cards, now) > 1 ? `<div class="exclusive-preferences field">
       <label class="checkbox-row">
         <input type="checkbox" role="switch" data-exclusive-auto-switch aria-describedby="exclusive-auto-help"
           ${tenant.exclusiveAutoSwitch ? 'checked' : ''} ${busy ? 'disabled' : ''}>
@@ -119,7 +126,7 @@ export function exclusivePortal(cards, now = Date.now(), tenant = {}, busy = fal
       <details class="field__hint quiet-details"><summary>切换规则</summary>按到期时间从早到晚循环，额度未知的账号不会被选中，恢复后不自动切回。到期时优先选有可信余额的账号，否则可能回退到余量未知或耗尽的有效账号。关闭后不自动换号，到期需手动选择。刷新仅同步已有读数。</details>
     </div>` : '';
   return `<section class="panel"><div class="panel__head">
-    <h2 class="panel__title">我的独享账号</h2><span class="field__hint">${cards.length} 个账号 · 本地时间</span></div>
+    <h2 class="panel__title">我的独享账号</h2><span class="field__hint">${cards.length} 个账号</span></div>
     ${preferences}
     ${cards.length
       ? `<div class="exclusive-cards">${ordered.map((a) => portalCard(a, devices, now)).join('')}</div>`
