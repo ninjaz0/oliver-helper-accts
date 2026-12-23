@@ -357,7 +357,9 @@ func (k *cardKeeper) fetch(ctx context.Context, card string, have int64) error {
 // renew gets new tokens from OpenAI. It returns the login to go on with.
 func (k *cardKeeper) renew(ctx context.Context, l cardLogin) (cardLogin, error) {
 	err := k.change(l, func(l cardLogin) error {
-		if l.Owed != "" || k.paused(l.CardID) {
+		// The computer may have slept for days since somebody decided this. The
+		// administrator can have renewed the login meanwhile.
+		if _, heard := k.c.cardView(); !heard || l.Owed != "" || k.paused(l.CardID) {
 			return errCardTokens
 		}
 		return k.renewNow(ctx, l)
