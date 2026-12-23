@@ -27,6 +27,31 @@ func (h embeddedHost) setBackground(context.Context, bool) (backgroundState, err
 func (embeddedHost) openLoginItems() error { return errUnsupported }
 func userQuitEvent() bool                  { return false }
 
+// handOver freezes the Core in this process. It keeps the state lock until the
+// process ends, which is what the installer waits for.
+func (h embeddedHost) handOver(ctx context.Context, r agent.UpdateRecord, force bool) error {
+	if err := prepareHandOver(ctx, h.Core, r, force); err != nil {
+		return err
+	}
+	r.Phase = agent.UpdateReady
+	if err := r.Save(h.StateDir()); err != nil {
+		h.abandonHandOver()
+		return err
+	}
+	return nil
+}
+
+func (h embeddedHost) abandonHandOver() {
+	_ = agent.ClearUpdateRecord(h.StateDir())
+	_, _ = h.Core.Call(context.Background(), "export_diagnostics", nil) // It notices the missing record.
+}
+
+func (h embeddedHost) lockForUpdate(ctx context.Context, on bool) error {
+	return lockCore(ctx, h.Core, on)
+}
+
+func (embeddedHost) resumeAfterUpdate(bool) {}
+
 func (h embeddedHost) Call(ctx context.Context, m string, p json.RawMessage) (any, error) {
 	if requiresCapability(m) {
 		raw, _ := json.Marshal(map[string]any{"protocolVersion": 2, "schemaVersion": agent.SnapshotSchemaVersion})

@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"runtime"
+	"strconv"
 )
 
 // runtimeInfo describes the running desktop shell. It is injected into the Core's
@@ -30,3 +31,6 @@ func currentRuntimeInfo() runtimeInfo {
 		Arch:     runtime.GOARCH,
 	}
 }
+
+// buildText is how a build number appears in the hello of a helper.
+func buildText(build int) string { return strconv.Itoa(build) }

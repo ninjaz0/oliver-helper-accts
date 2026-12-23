@@ -107,10 +107,11 @@ const watching = () => !document.hidden && document.hasFocus();
 /**
  * createExclusiveCard({op, onError, redraw}) — op(key, fn) runs an account
  * change with the window's busy state, redraw() renders the window again.
+ * held() says that nothing may begin here before an update.
  * Secrets live only in this closure, for the card on screen, while the window
  * has focus.
  */
-export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit, signin = () => null }) {
+export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit, signin = () => null, held = () => false }) {
   let view = null, busy = null, shown = false;
   let viewed = '', picked = false;    // the card on screen, and whether the user chose it
   let password = null;                // {value, until}
@@ -452,7 +453,8 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     const active = installed === card.email;
     const pending = !active && !!view.exclusiveSwitching && card.isCurrent;
     // With automatic switching the server would leave an empty card at once.
-    const empty = !active && isUsable(card, now) && exclusiveExhausted(card, now);
+    // Signing in stays possible: it is the way to a new reading.
+    const empty = !active && !needsLogin(card) && isUsable(card, now) && exclusiveExhausted(card, now);
     let label = installed ? '切换到此账号' : '一键上号', run = () => call('set_exclusive_current', { id: card.id });
     let status = installed ? view.restoreRestartsDesktop ? '切换会重启 ChatGPT，运行中的任务会中断' : '本机当前使用 ' + installed :
       view.restartsDesktop ? '上号会重启 ChatGPT，运行中的任务会中断' : '';
@@ -486,7 +488,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
         busy: working, busyLabel: busy === 'exclusive-logout' ? '退出中…' : installed ? '切换中…' : '上号中…',
         disabled: !!busy || accountsLocked(view) || empty || (pending && !!installed) ||
           // Signing out and cancelling stay possible without a network.
-          (!active && !pending && (!isUsable(card, now) || codeError === OFFLINE)),
+          (!active && !pending && (held() || !isUsable(card, now) || codeError === OFFLINE)),
         onClick: () => active && confirmExit ? confirmExit(run) : op(key, run),
       }),
       status ? h('div', { class: 'xc-status', role: 'status' }, status) : null);

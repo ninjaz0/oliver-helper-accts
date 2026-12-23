@@ -24,6 +24,7 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/scheduler"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+	"github.com/ninjaz0/oliver-helper-accts/internal/update"
 	"github.com/ninjaz0/oliver-helper-accts/internal/usagestore"
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 	"github.com/ninjaz0/oliver-helper-accts/web"
@@ -56,6 +57,15 @@ type Config struct {
 	UsageFailed bool
 	// Payments is the top-up channel (nil = users cannot top up themselves).
 	Payments PaymentChannel
+	// ReleaseKeys replaces the keys built into this program (tests).
+	ReleaseKeys []update.ReleaseKey
+}
+
+func (c Config) releaseKeys() []update.ReleaseKey {
+	if c.ReleaseKeys != nil {
+		return c.ReleaseKeys
+	}
+	return update.BuiltinKeys()
 }
 
 // Server ties together Store, OAuth Client, Coordinator, Hub, and embedded Web UI.
@@ -93,6 +103,8 @@ type Server struct {
 	puzzles             *puzzles
 	pay                 PaymentChannel
 	shopWake            chan struct{}
+	releaseKeys         []update.ReleaseKey
+	signed              signedReleases
 }
 
 func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub.Hub, cfg Config) *Server {
@@ -130,6 +142,7 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		puzzles:        newPuzzles(),
 		pay:            cfg.Payments,
 		shopWake:       make(chan struct{}, 1),
+		releaseKeys:    cfg.releaseKeys(),
 		radarClient:    &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
 }
@@ -328,6 +341,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Published desktop client releases (public, read-only).
 	s.registerReleaseRoutes(mux)
+	s.registerClientUpdateRoutes(mux)
 
 	// Static embedded frontend: "/" is the Customer Portal, "/admin/" the
 	// Admin Console; shared styles/scripts/favicon live at the root.
@@ -998,12 +1012,13 @@ func (s *Server) handleTenantCreate(w http.ResponseWriter, r *http.Request, a au
 		MaxLeases       int              `json:"maxLeases"`
 		Pools           []tenantPoolBody `json:"pools"`
 		IsAdmin         *bool            `json:"isAdmin"`
+		Insider         *bool            `json:"insider"`
 		tenantModeBody
 	}
 	if !decodeStrict(w, r, &body, "请求 JSON 格式有误", 16384) {
 		return
 	}
-	if body.IsAdmin != nil && *body.IsAdmin && !s.fresh(w, a) {
+	if (body.IsAdmin != nil && *body.IsAdmin || body.Insider != nil && *body.Insider) && !s.fresh(w, a) {
 		return
 	}
 	pools, err := parseTenantPools(body.Pools)
@@ -1015,6 +1030,7 @@ func (s *Server) handleTenantCreate(w http.ResponseWriter, r *http.Request, a au
 		UserKind:            body.UserKind,
 		ExclusiveAutoSwitch: body.ExclusiveAutoSwitch,
 		IsAdmin:             body.IsAdmin,
+		Insider:             body.Insider,
 		Name:                body.Name,
 		Username:            body.Username,
 		Password:            body.Password,
@@ -1045,6 +1061,7 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		MaxLeases       int              `json:"maxLeases"`
 		Pools           []tenantPoolBody `json:"pools"`
 		IsAdmin         *bool            `json:"isAdmin"`
+		Insider         *bool            `json:"insider"`
 		// Pool ID to the impactDigest returned by its unbind preview.
 		UnbindDigests map[string]string `json:"unbindDigests"`
 		tenantModeBody
@@ -1075,10 +1092,21 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 	if pools != nil && body.UnbindDigests == nil {
 		body.UnbindDigests = map[string]string{}
 	}
+	if body.Insider != nil {
+		insider, err := s.store.IsInsider(id)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		if *body.Insider != insider && !s.fresh(w, a) {
+			return
+		}
+	}
 	devices, err := s.store.UpdateTenantWithSync(id, store.TenantInput{
 		UserKind:            body.UserKind,
 		ExclusiveAutoSwitch: body.ExclusiveAutoSwitch,
 		IsAdmin:             body.IsAdmin,
+		Insider:             body.Insider,
 		Name:                body.Name,
 		Username:            body.Username,
 		Password:            body.Password,

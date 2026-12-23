@@ -15,21 +15,23 @@ var ErrUnsupportedSchema = errors.New("数据库结构不受支持，请使用�
 
 // Differences from 55f5a52, the last deployed 0.6.0 server.
 var tablesAdded070 = map[string]bool{
-	"exclusive_logins": true,
+	"exclusive_logins":  true,
+	"exclusive_signins": true,
+	"client_devices":    true,
 }
 
 var columnsAdded070 = strings.Fields(`
-	tenants.exclusive_auto_chosen tenants.client_login
+	tenants.exclusive_auto_chosen tenants.insider
 	devices.client_login
 	grants.rental grants.login_id
 	shop_orders.auto_replaced
 	exclusive_accounts.verified_at exclusive_accounts.fault exclusive_accounts.fault_at
 	exclusive_accounts.fault_count exclusive_accounts.login_note exclusive_accounts.has_inbox
-	exclusive_accounts.quota_due_at
+	exclusive_accounts.quota_due_at exclusive_accounts.signin_turn
 `)
 
 func installSchema(tx *sql.Tx) error {
-	for _, ddl := range []string{schemaSQL, budgetSchema, budgetSwapSchema, accountDeletionSchema, exclusiveLoginSchema, shopSchema, authSchema} {
+	for _, ddl := range []string{schemaSQL, budgetSchema, budgetSwapSchema, accountDeletionSchema, exclusiveLoginSchema, clientUpdateSchema, shopSchema, authSchema} {
 		if _, err := tx.Exec(ddl); err != nil {
 			return accountWriteError(err)
 		}
@@ -167,6 +169,7 @@ func (s *Store) upgrade060(tx *sql.Tx) error {
         ALTER TABLE exclusive_accounts ADD COLUMN login_note TEXT NOT NULL DEFAULT '';
         ALTER TABLE exclusive_accounts ADD COLUMN has_inbox INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE exclusive_accounts ADD COLUMN quota_due_at INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE exclusive_accounts ADD COLUMN signin_turn INTEGER NOT NULL DEFAULT 0;
         UPDATE exclusive_accounts SET verified_at=authorized_at WHERE generation>0;
     `); err != nil {
 		return err

@@ -318,6 +318,8 @@ func servePeer(ctx context.Context, c *Core, peer *ipcPeer) {
 					return
 				}
 				parent = true // A new session needs a fresh explicit account choice.
+				// Except after an update, which must not end the last one.
+				go c.continueResumed()
 			}
 		} else if !compatible && IsAllowedCoreMethod(req.Method) && req.Method != "get_snapshot" && req.Method != "export_diagnostics" && !(req.Method == "prepare_shutdown" && c.HostMode == "background") {
 			if peer.writeJSON(ipcResponse{ID: req.ID, Error: "请先协商兼容的本地协议"}) != nil {

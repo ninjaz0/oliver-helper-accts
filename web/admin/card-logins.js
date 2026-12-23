@@ -48,6 +48,8 @@ export function editPayload(card, values) {
   return !Object.keys(body).length && card.status !== 'fault' ? { problem: '没有要保存的修改。' } : { body };
 }
 
+export const loginModeNote = (set, mode) => (mode === 'test' && !set.insiders ? '还没有内测用户，请先在用户管理里勾选。' : '改回服务器登录后，没登录过的账号要重新授权。');
+
 export function createCardLogins({ snapshot, openModal, closeModal, toast, refreshState, setModalLocked }) {
   const find = (id) => snapshot()?.exclusiveAccounts?.find((a) => a.id === id);
 
@@ -125,26 +127,21 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
   async function settings() {
     let set;
     try { set = await api.clientLogin(); } catch (error) { toast(error.message, 'error'); return; }
-    const users = snapshot().tenants.filter((t) => t.userKind === 'exclusive' && !t.isAdmin);
     const option = (id, name) => `<label class="checkbox-row"><input type="radio" name="client-login" value="${id}" ${set.mode === id ? 'checked' : ''}><span>${name}</span></label>`;
     openModal('独享账号的登录方式', `<form class="form-stack" id="client-login-form">
       ${option('off', '由服务器登录')}
-      ${option('test', '仅试用用户在自己的电脑上登录')}
-      <fieldset class="fieldset-plain login-testers" id="client-login-testers">${users.length
-        ? users.map((t) => `<label class="checkbox-row"><input type="checkbox" value="${esc(t.id)}" ${set.testers.includes(t.id) ? 'checked' : ''}><span>${esc(t.name)} · ${esc(t.username)}</span></label>`).join('')
-        : '<p class="muted">还没有个人独享用户。</p>'}</fieldset>
+      ${option('test', '仅内测用户在自己的电脑上登录')}
       ${option('on', '所有用户都在自己的电脑上登录')}
-      <p class="field__hint">改回服务器登录后，没登录过的账号要重新授权。</p>
+      <p class="field__hint" id="client-login-note" role="status"></p>
       <details class="tenant-advanced"><summary>登录页识别规则</summary>
-        <p class="field__hint">OpenAI 改了登录页、自动填写停住时，可以在这里更新，不用发布新客户端。规则只能决定点哪个按钮，不能改变填写密码的网站。</p>
         <textarea class="textarea mono" id="client-login-rules" rows="10" spellcheck="false" aria-label="登录页识别规则">${esc(set.rules || set.builtinRules)}</textarea>
         <button type="button" class="btn btn--sm" id="client-login-default">恢复默认规则</button></details>
       <div class="form-error" role="alert" id="client-login-error" hidden></div></form>`,
     '<button type="button" class="btn" id="client-login-cancel">取消</button><button type="submit" form="client-login-form" class="btn btn--primary" id="client-login-save">保存</button>');
     const form = $('#client-login-form'), save = $('#client-login-save'), err = $('#client-login-error');
-    const testers = $('#client-login-testers'), rules = $('#client-login-rules');
+    const rules = $('#client-login-rules');
     const mode = () => form.querySelector('[name=client-login]:checked')?.value;
-    const sync = () => { testers.hidden = mode() !== 'test'; err.hidden = true; };
+    const sync = () => { $('#client-login-note').textContent = loginModeNote(set, mode()); err.hidden = true; };
     sync();
     form.onchange = sync;
     $('#client-login-cancel').onclick = closeModal;
@@ -152,7 +149,7 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
     form.onsubmit = async (e) => {
       e.preventDefault();
       if (save.disabled) return;
-      const body = { mode: mode(), testers: [...testers.querySelectorAll('input:checked')].map((el) => el.value) };
+      const body = { mode: mode() };
       const text = rules.value.trim() === set.builtinRules.trim() ? '' : rules.value;
       if (text.trim() !== (set.rules || '').trim()) body.rules = text;
       setBusy(save, true, '保存中…');

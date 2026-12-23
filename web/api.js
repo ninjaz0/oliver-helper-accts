@@ -240,6 +240,10 @@ export const api = {
   revokeExclusiveLogin: (id, login) => request('DELETE', `/api/admin/exclusive/${encodeURIComponent(id)}/logins/${encodeURIComponent(login)}`),
   clientLogin: () => request('GET', '/api/admin/client-login'),
   saveClientLogin: (body) => request('PUT', '/api/admin/client-login', body),
+  clientUpdates: (opts) => request('GET', '/api/admin/client-updates', undefined, opts),
+  pushClientUpdate: (build, to, untested = false) => request('POST', '/api/admin/client-updates/push', { build, to, untested }),
+  holdClientUpdate: () => request('POST', '/api/admin/client-updates/hold', {}),
+  blockLegacyClients: (blocked) => request('PUT', '/api/admin/client-updates/legacy', { blocked }),
   assignExclusive: (id, tenantId) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/assign`, { tenantId }),
   startDeviceLogin: (payload, opts) => request('POST', '/api/accounts/login/device/start', payload, opts),
   startPKCE: (payload, opts) => request('POST', '/api/accounts/login/pkce/start', payload, opts),
@@ -304,7 +308,7 @@ export const api = {
   // poll marks an automatic refresh of a page that is already open.
   egressCurrent: (params, opts) => request('GET', `/api/admin/egress/current${query(params)}`, undefined, opts),
   egressHistory: (params, opts) => request('GET', `/api/admin/egress/history${query(params)}`, undefined, opts),
-  egressViews: ({ summary, ...opts } = {}) => request('GET', '/api/admin/egress/views' + (summary ? '?summary=1' : ''), undefined, opts),
+  egressViews: (opts) => request('GET', '/api/admin/egress/views', undefined, opts),
 };
 
 // One manager per independent request stream. Identity matters even for A → B → A.

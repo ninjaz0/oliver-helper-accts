@@ -74,12 +74,11 @@ func CheckCompat(dir string, homes []string, protocol, schema int) (Hello, error
 		}
 		return h, errors.New(h.WriteBlock)
 	}
-	record, e := ReadUpdateRecord(dir)
-	if e != nil {
+	if _, e := ReadUpdateRecord(dir); e != nil {
 		h.WriteBlock = e.Error()
 		return fail()
 	}
-	if record != nil {
+	if checkUpdateJournal(dir) != nil {
 		h.WriteBlock = "更新交接未完成"
 	}
 	if !h.Compatible {
@@ -177,6 +176,8 @@ func InspectCloud(ctx context.Context, dir, identity string, homes []string) Loc
 		s.CloudListHint = "云端账号加载失败，请检查网络后重试"
 		return s
 	}
+	// There is no Core to do it on a Mac that hosts nothing.
+	c.postUpdateOutcome(ctx)
 	return c.snapshot(nil)
 }
 

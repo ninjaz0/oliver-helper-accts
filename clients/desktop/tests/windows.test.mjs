@@ -591,7 +591,54 @@ test('the rows about starting by itself speak up only when something is wrong', 
   assert.match(texts({ background })[0], /读取失败/);
   assert.match(texts({ launchAtLoginStatus: 'new state', background })[0], /待核实/);
   for (const [change, text] of [[{ connected: false, statusText: '正在连接后台…' }, /正在连接/], [{ enabled: false, statusText: '托管已停用，请检查系统设置' }, /已停用/],
-    [{ systemStatus: 'requiresApproval', statusText: '待系统批准' }, /待系统批准/], [{ restoreFailed: true }, /重新开启/]]) {
+    [{ systemStatus: 'requiresApproval', statusText: '待系统批准' }, /待系统批准/], [{ restoreFailed: true }, /没有启动/],
+    [{ outdated: true, statusText: '退出 ChatGPT 后会完成后台更新' }, /退出 ChatGPT/]]) {
     assert.match(texts({ launchAtLoginStatus: 'enabled', background: { ...background, ...change } })[1], text);
   }
+});
+
+test('the panel speaks about an update only while there is something to see or to do', async () => {
+  const { shared } = await page('');
+  const line = (u, told) => { const l = shared.updateLine({ canSelfUpdate: true, ...u }, told); return l && [l.text, l.act]; };
+  assert.equal(line({ phase: 'latest' }), null);
+  assert.equal(line({ phase: 'available', available: true, required: true, title: '新版本 v0.7.2' }), null, 'it begins by itself');
+  assert.deepEqual(line({ phase: 'downloading', stageText: '下载中 40%', locked: true }), ['下载中 40%', undefined]);
+  assert.deepEqual(line({ phase: 'failed', available: true, error: 'x' }), ['更新失败', 'retry']);
+  assert.deepEqual(line({ phase: 'failed', available: true, locked: true, lockText: '需要更新才能继续使用' }), ['需要更新才能继续使用', 'retry']);
+  assert.deepEqual(line({ phase: 'available', available: true, canSelfUpdate: false, title: '新版本 v0.7.2' }), ['新版本 v0.7.2', 'details']);
+  const undone = { phase: 'undone', available: true, canSelfUpdate: false, outcome: 'v0.7.2 打不开，已换回 v0.7.1', outcomeTone: 'warning' };
+  assert.deepEqual(line(undone), [undone.outcome, undefined]);
+  assert.equal(line(undone, true), null, 'told once');
+  assert.equal(shared.updateLine({ outcome: '已更新到 v0.7.2', outcomeTone: 'success' }).bad, false);
+});
+
+test('an outcome is told until the panel closes', async () => {
+  const { app, ids, emit } = await page('popover');
+  emit('core:push', { event: 'update_state', data: { phase: 'latest', outcome: '已更新到 v0.7.2', outcomeTone: 'success' } });
+  await flush();
+  assert.match(ids.update.textContent, /已更新到 v0\.7\.2/);
+  emit('ui:hidden', { window: 'popover' });
+  await flush();
+  assert.equal(ids.update.hidden, true);
+  assert.equal(app.S.outcomeTold, true);
+});
+
+test('the settings mark a test release and offer what helps', async () => {
+  const { app, body } = await page('settings');
+  const show = u => {
+    app.session.update = { currentLabel: 'v0.7.2（构建 720）', canSelfUpdate: true, ...u };
+    app.setTab('general');
+    const has = key => !!body.querySelector(`[data-fkey="${key}"]`);
+    return { text: body.textContent, retry: has('upd:retry'), download: has('upd:download') };
+  };
+  assert.match(show({ phase: 'latest', beta: true }).text, /测试版/);
+  assert.doesNotMatch(show({ phase: 'latest' }).text, /测试版/);
+  const locked = show({ phase: 'failed', available: true, locked: true, lockText: '需要更新才能继续使用', error: '网络连接失败', downloadUrl: 'https://example.test/x' });
+  assert.match(locked.text, /需要更新才能继续使用.*网络连接失败/);
+  assert.ok(locked.retry && locked.download);
+  const failed = show({ phase: 'failed', available: true, title: '新版本 v0.7.3', error: '网络连接失败', downloadUrl: 'https://example.test/x' });
+  assert.ok(failed.retry && !failed.download);
+  const undone = show({ phase: 'undone', available: true, canSelfUpdate: false, title: 'v0.7.3 打不开，已换回 v0.7.2', downloadUrl: 'https://example.test/x' });
+  assert.match(undone.text, /已换回/);
+  assert.ok(!undone.retry && !undone.download);
 });

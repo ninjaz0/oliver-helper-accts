@@ -38,6 +38,9 @@ var accountDeletionSchema string
 //go:embed exclusive_login.sql
 var exclusiveLoginSchema string
 
+//go:embed client_update.sql
+var clientUpdateSchema string
+
 // Account modes matching the state machine in docs/design.md.
 const (
 	ModeIdle         = "idle"
@@ -805,6 +808,9 @@ type TenantInput struct {
 	// IsAdmin also grants web Admin Console access with this account's
 	// credentials. nil keeps the stored value on update (false on create).
 	IsAdmin *bool
+	// Insider takes part in trials: releases of the desktop client, and signing in
+	// to exclusive cards on their computer. nil keeps it.
+	Insider *bool
 }
 
 // poolBindings resolves the requested tenant pool bindings, or nil when unchanged.
@@ -925,6 +931,9 @@ func (s *Store) CreateTenant(in TenantInput, actor string) (string, error) {
 		return "", err
 	}
 	if err := s.recordAuditTx(tx, id, actor, "创建租户", "tenant", id, fmt.Sprintf("%s (%s)", name, in.PlanName), now); err != nil {
+		return "", err
+	}
+	if err := s.setInsiderTx(tx, id, in.Insider, actor, now); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1123,6 +1132,9 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 		}
 	}
 	if err := s.recordAuditTx(tx, id, actor, "更新租户", "tenant", id, fmt.Sprintf("%s [%s]", name, in.Status), now); err != nil {
+		return nil, err
+	}
+	if err := s.setInsiderTx(tx, id, in.Insider, actor, now); err != nil {
 		return nil, err
 	}
 	if oldKind == UserKindExclusive || in.UserKind == UserKindExclusive {

@@ -43,6 +43,7 @@
 
 ## 与设计稿的出入
 
+- **没有开关，也不弹提示。** 0.7.0 去掉了 `-egress-enabled` 和小窗、设置窗里的一次性提示，只在设置里保留一行说明。缺少入口时管理台显示异常。上报循环内部出错后自己恢复，不用等软件重启。见 `TestObservationWithoutEntry`、`TestEgressStartsOnceTheServerObserves`、`TestEgressNetworkChange`、`TestEgressContainsPanics`。
 - **只观测 IPv4。** 见上。设计稿中的双入口域名、防火墙和 AAAA 记录首版都不需要。
 - **首轮放宽到 5 秒。** 每个会话的第一轮要先建立到入口的连接，允许在会话就绪后 5 秒内到达，之后各轮仍为预计时间加 3 秒。
 - **新增「未观测到」。** 本次运行开始后一直没有收到某族的样本，单独标为「未观测到」，与中途出现的「观测断档」区分。

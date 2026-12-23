@@ -27,7 +27,8 @@ const op = createOperation(S, session, notices, render, key => {
   return key !== (S.drawer === 'stop' ? S.stop?.key : S.drawer);
 });
 
-const exclusive = createExclusiveCard({ op, confirmExit: run => openStop('exclusive-logout', run), refresh: () => session.refresh(), onError: (text) => notices.error(text), redraw: render, signin: () => session.signin });
+const updateHeld = () => !!session.update?.locked;
+const exclusive = createExclusiveCard({ op, confirmExit: run => openStop('exclusive-logout', run), refresh: () => session.refresh(), onError: (text) => notices.error(text), redraw: render, signin: () => session.signin, held: updateHeld });
 
 const pop = document.querySelector('.popover');
 const head = document.getElementById('head');
@@ -111,7 +112,7 @@ function render() {
   // Read-only rejects every write (contract §4): a confirm drawer left open would only fail.
   if ((ro || lc.conflicts?.length) && S.drawer && S.drawer !== 'quit') closeDrawers(true, true);
   const list = notices.items(v, session.coreError, { identity: identityKey(snap), batch: snap?.grant?.generation, exclude: lifecycleTexts(lc), readOnly: ro,
-    readError: session.readError, retry: () => session.refresh(), egress: session.egressNotice });
+    readError: session.readError, retry: () => session.refresh() });
   renderNoticeSlot(slot, list, notices.page, noticeHandlers);
   renderLifecycle(life, v, {
     busy: S.busy, hintPlaced: !!hintRowId(v), exportLabel: '导出诊断', handlers: lifeHandlers,
@@ -120,6 +121,7 @@ function render() {
   renderActions(snap, v);
   renderUpdateBar(updateBar, session.update, {
     disabled: ro || !!S.busy || quitLocked(),
+    told: S.outcomeTold,
     apply: () => op('apply-update', () => session.updateNow('apply_update_now')),
     details: () => call('open_window', { window: 'settings', tab: 'general', section: 'update' }).catch(e => notices.error(e.message)),
   });
@@ -165,7 +167,7 @@ function renderHead(v) {
 }
 
 function rowsFor(items, v, listEl) {
-  const locked = !!S.busy || quitLocked() || accountsLocked(v);
+  const locked = !!S.busy || quitLocked() || accountsLocked(v) || listEl === cloudList && updateHeld();
   listEl.classList.toggle('is-locked', locked);
   const hintId = hintRowId(v);
   const nodes = [];
@@ -426,13 +428,12 @@ const noticeHandlers = {
   get busy() { return S.busy || quitLocked(); },
   action(n) {
     if (n.onAction) return n.onAction();
-    if (n.id === 'egress') return session.egressRead(true);
     if (n.action === 'request_swap') return openDrawer('swap');
     if (n.action) {
       op(n.action, () => call(n.action));
     }
   },
-  dismiss(n) { if (n.id === 'egress') session.egressRead(); else notices.dismiss(n.id); },
+  dismiss(n) { notices.dismiss(n.id); },
   next() { notices.next(); },
 };
 
@@ -511,6 +512,7 @@ onWindow('ui:reset', () => {
   closeMenu();
 });
 onWindow('ui:hidden', () => {
+  S.outcomeTold ||= !!session.update?.outcome;
   exclusive.reset();
   closeMenu();
   closeDrawers();

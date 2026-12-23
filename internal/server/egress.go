@@ -39,7 +39,7 @@ const (
 	egressDeadline = time.Second
 	// egressControlDeadline bounds starting and ending a session.
 	egressControlDeadline = 2 * time.Second
-	// egressOffRetry is when agents ask again while observation is off.
+	// egressOffRetry is when agents ask again while observation cannot work.
 	egressOffRetry = 10 * time.Minute
 	// A normal agent needs 12 reports per ticket and minute, and renews its
 	// tickets about every eight minutes. Switching the background mode on and
@@ -53,18 +53,16 @@ const (
 type EgressConfig struct {
 	// Store is nil when its database could not be opened.
 	Store *egressstore.Store
-	// Enabled is false while the administrator has switched observation off.
-	// Existing records then only age out.
-	Enabled bool
 	// Entries holds the origin each family reports to. A missing family is
-	// shown as not configured.
+	// shown as not configured. Without any, as in local development, nothing is
+	// recorded and administrators see that as a problem. There is no switch.
 	Entries map[egress.Family]string
 	Source  EgressSource
 	Geo     *geoip.DB
 }
 
-// Collects reports whether observation is wanted.
-func (c *EgressConfig) Collects() bool { return c.Enabled && len(c.Entries) > 0 }
+// Collects reports whether there is an entry to report to.
+func (c *EgressConfig) Collects() bool { return len(c.Entries) > 0 }
 
 // EgressSource says how the entry learns the source address of a request.
 type EgressSource struct {
@@ -193,9 +191,18 @@ func newEgressServer(cfg *EgressConfig) *egressServer {
 	return e
 }
 
-// enabled reports whether observation is wanted, collecting whether it works.
-func (e *egressServer) enabled() bool    { return e != nil && e.cfg.Collects() }
-func (e *egressServer) collecting() bool { return e.enabled() && e.store != nil }
+// problem says why nothing at all can be recorded.
+func (e *egressServer) problem() string {
+	switch {
+	case e == nil || !e.cfg.Collects():
+		return "没有配置观测入口，出口 IP 没有在记录"
+	case e.store == nil:
+		return "观测库无法打开，出口 IP 没有在记录，请查看服务器日志"
+	}
+	return ""
+}
+
+func (e *egressServer) collecting() bool { return e.problem() == "" }
 
 func (e *egressServer) families() []egress.Family {
 	var out []egress.Family
@@ -428,8 +435,8 @@ func (s *Server) handleEgressObserve(w http.ResponseWriter, r *http.Request) {
 	}
 	e := s.egress
 	if !e.collecting() {
-		// Tickets issued before the switch are void. The agent then asks for a
-		// new session and learns that observation is off.
+		// Tickets from before the restart are void. The agent then asks for a new
+		// session and learns when to try again.
 		refuseEgress(w, http.StatusUnauthorized, egress.CodeTicket, "观测票无效或已过期")
 		return
 	}

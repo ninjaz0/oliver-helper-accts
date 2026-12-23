@@ -149,17 +149,7 @@ func newSigninGateway(t *testing.T) *signinGateway {
 	g.exclusiveGateway.openai.AuthBaseURL, g.exclusiveGateway.openai.ChatGPTBaseURL = g.openai.URL, g.openai.URL
 	g.core.OpenAI.AuthBaseURL, g.core.OpenAI.ChatGPTBaseURL = g.openai.URL, g.openai.URL
 	g.core.Now, g.core.NowMono = clock, clock
-	t.Cleanup(agent.SignsIn(g.core, func() (*codexlogin.Attempt, error) {
-		g.begun.Add(1)
-		return &codexlogin.Attempt{Link: "https://auth.openai.com/practice", End: func() { g.ended.Add(1) }, Wait: func(ctx context.Context) (vault.TokenBundle, error) {
-			select {
-			case <-ctx.Done():
-				return vault.TokenBundle{}, ctx.Err()
-			case b := <-g.person:
-				return b, nil
-			}
-		}}, nil
-	}))
+	t.Cleanup(agent.SignsIn(g.core, g.page))
 	inner := g.server.Config.Handler
 	g.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if g.cut.Load() {
@@ -167,8 +157,21 @@ func newSigninGateway(t *testing.T) *signinGateway {
 		}
 		inner.ServeHTTP(w, r)
 	})
-	g.must(g.db.SetClientLogin(store.ClientLoginOn, nil, "platform"))
+	g.must(g.db.SetClientLogin(store.ClientLoginOn, "platform"))
 	return g
+}
+
+// page stands in for the page of OpenAI.
+func (g *signinGateway) page() (*codexlogin.Attempt, error) {
+	g.begun.Add(1)
+	return &codexlogin.Attempt{Link: "https://auth.openai.com/practice", End: func() { g.ended.Add(1) }, Wait: func(ctx context.Context) (vault.TokenBundle, error) {
+		select {
+		case <-ctx.Done():
+			return vault.TokenBundle{}, ctx.Err()
+		case b := <-g.person:
+			return b, nil
+		}
+	}}, nil
 }
 
 func (g *signinGateway) must(err error) {
@@ -641,12 +644,19 @@ func TestSingleOwnLoginIsReadAsUsual(t *testing.T) {
 	g.until("not installed", func() bool { return g.installed("one") && g.openai.count("one@example.test") > 0 })
 	g.waitAck(t, one)
 	first := g.openai.count("one@example.test")
-	for minute, want := range []int{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2} {
+	for _, minute := range []int{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 20, 24} {
+		want := minute / 11
 		g.openai.use("one@example.test", min(100, 8*minute))
 		g.skew.Store(int64(time.Duration(minute) * time.Minute))
 		g.offset.Store(int64(time.Duration(minute) * time.Minute))
-		g.until(fmt.Sprint("too few readings in minute ", minute), func() bool { return g.openai.count("one@example.test") >= first+want })
-		time.Sleep(30 * time.Millisecond)
+		g.until(fmt.Sprint("too few readings in minute ", minute), func() bool {
+			// The clocks must not move on before the server has the reading.
+			a, err := g.db.Exclusive(one)
+			g.must(err)
+			at, _ := time.Parse(time.RFC3339, a.QuotaUpdatedAt)
+			return g.openai.count("one@example.test") >= first+want && (minute != 11 && minute != 24 || g.db.Now().Sub(at) < time.Minute)
+		})
+		time.Sleep(100 * time.Millisecond)
 		if n := g.openai.count("one@example.test"); n != first+want {
 			t.Fatalf("minute %d: read %d times, want %d", minute, n-first, want)
 		}

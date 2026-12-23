@@ -53,7 +53,7 @@ let boxes = [];
 /** A mounted card: `text` and `find` always read the latest render. */
 function mount(view, o = {}) {
   const m = { view, busy: null, errors: [], ops: [], redraws: 0 };
-  m.card = createExclusiveCard({ redraw: () => { m.redraws++; m.draw(); }, onError: e => m.errors.push(e), signin: () => o.signin,
+  m.card = createExclusiveCard({ redraw: () => { m.redraws++; m.draw(); }, onError: e => m.errors.push(e), signin: () => o.signin, held: () => !!o.held,
     op: async (key, fn) => { m.ops.push(key); return await (o.op ? o.op(key, fn) : fn()) ?? true; } });
   m.draw = () => { m.rows = m.card.render(m.view, m.busy); return m; };
   m.nodes = () => m.rows.flatMap(r => r.all());
@@ -86,6 +86,13 @@ test('the button says when it interrupts ChatGPT', () => {
     assert.match(mount({ exclusiveAccounts: [plus()], installedEmail, restoreRestartsDesktop: true }).text(), warning);
     assert.doesNotMatch(mount({ exclusiveAccounts: [plus()], installedEmail }).text(), warning);
   }
+});
+
+test('nothing begins before a required update, but signing out stays possible', () => {
+  const view = { exclusiveAccounts: [plus()] };
+  assert.ok(!mount(view).find('xc:login').disabled);
+  assert.equal(mount(view, { held: true }).find('xc:login').disabled, true);
+  assert.ok(!mount({ ...view, installedEmail: 'a@example.test' }, { held: true }).find('xc:login').disabled);
 });
 
 test('untrusted text stays text and Pro has only the weekly window', () => {
@@ -444,6 +451,14 @@ test('a stale zero and a partial Plus sample are marked for verification', () =>
   assert.equal(exclusiveExhausted({ ...plus(), quota, quotaUpdatedAt: at(-46 * 60000) }, now), false);
   assert.equal(exclusiveExhausted({ ...plus(), quota: quota.slice(0, 1) }, now), false);
   assert.equal(exclusiveExhausted({ ...plus(), quota }, now), true);
+});
+
+test('a used-up card that needs a sign-in can be signed in to', () => {
+  const quota = [{ seconds: 18000, remaining: 0 }, { seconds: 604800, remaining: 40 }];
+  for (const [login, disabled] of [['broken', false], ['required', false], ['device', true]]) {
+    const m = mount({ exclusiveAccounts: [{ ...plus(), login, quota }] });
+    assert.equal(!!m.find('xc:login').disabled, disabled, login);
+  }
 });
 
 test('opening the picker invalidates a password even if the menu has already closed', async t => {

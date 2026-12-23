@@ -23,12 +23,14 @@
   - 租户可设置 `isAdmin`（「同时具备平台管理员权限」）。该账号通过 `POST /api/auth/login`（`username + password`）登录时获得 `role: "platform"` 会话，并记录其本人 `tenantId`。
   - `POST /api/auth/login` 与 `GET /api/auth/me` 返回 `{ok, role, tenantId, tenantName, selfTenantId, actor}`。平台会话下 `tenantId` 仅标识管理员本人账号（管理密钥登录时为 `""`），不限制数据范围。`GET /api/state` 的 `tenantId` / `tenantName` 同理。
   - 撤销 `isAdmin`、修改密码或暂停该租户会立即使其全部网页会话失效。
+  - 租户可设置 `insider`（「内测用户」），创建和 `PATCH /api/tenants/{id}` 都接受，省略表示不改。改动需要最近验证过身份，并写入审计 `tenant.insider`。只有管理员的列表里能看到这一项。
   - `POST /agent/v1/login`（桌面客户端设备登录）始终按普通租户授权，`isAdmin` 永不赋予设备任何管理权限。
 - **公开健康检查** `GET /healthz` 返回 `{ok, usageEnabled, usageHealthy, usageError}`。只有主库探测失败才返回 503 和 `ok:false`。用量库不可用、探测忙或超时（250 ms）时，主库正常仍返回 200，`usageHealthy:false`。采集已启用或有用量库时，失败原因显示「用量库不可用」。采集关闭且未连接用量库时原因留空。
 - **客户端发布（公开只读）**
   - `GET /api/releases/latest` 校验当前清单及全部引用文件的大小与 SHA-256 后返回 JSON。字段含 `version, build, publishedAt, notes`，可选 `minVersion, dmg, windows.{amd64,arm64}, macos.{files,deltas}`。安装包含 `filename, url, sha256, size`。网页按文件名固定同源下载地址。
   - 清单使用 `no-cache`。安装包按清单中的固定文件名下载，0.7.0 移除三个 `latest` 安装包别名。
   - `GET /downloads/{filename}` 支持 DMG、ZIP、EXE、MSI，另有 `GET /downloads/files/{sha256}.gz` 和 `GET /downloads/deltas/{id}.oad`。文件支持 Range 和基于 SHA-256 的 ETag。带摘要且经核验的固定地址可缓存一年（`immutable`）。旧文件保留时仍能按原地址下载。
+  - `GET /api/releases/policy` 返回未登录电脑要用的构建号，`GET /api/releases/signed/{build}` 原样返回签过名的发布信息。推送、内测和停用旧版见 [auto-update](auto-update/README.md#4-服务器)。
   - 未发布、缺少所选架构或请求不存在的历史文件返回 404。清单无效、超限或被校验的清单文件缺失、损坏返回 503 和 `Retry-After: 60`。错误响应为 `no-store`。
 - **视觉与设计要求**：
   - 使用简体中文，品牌标识由深色底上的白环、蓝点（见 `assets/icon.svg` / `web/favicon.svg`）和 `Oliver ACCTS` 字标组成。
@@ -289,11 +291,11 @@
 | --- | --- |
 | `/agent/v1/exclusive/login/start` | 开始一次登录，每台设备 10 分钟最多 6 次。返回 `flow`、`email`、`plan`、`mail`（能否读取邮箱验证码）和可选的 `rules`（页面规则）。 |
 | `/agent/v1/exclusive/secret` | `"field":"mail"` 加 `flow` 读取这次登录之后收到的邮箱验证码，还没收到时 `value` 为空，同一个验证码只返回一次。`flow` 20 分钟有效。 |
-| `/agent/v1/exclusive/login/result` | 成功时提交 `version`、`accessToken`、`refreshToken`、`idToken` 和可选的 `passwordRefused`，返回 `{"ok":true}`。账号本身登录不了时提交 `fault`（`password`、`code`、`blocked`、`missing`、`mail`、`plan`），返回 `{"ok":false,"fault":"…","outcome":"…","newId":"…"}`。`outcome` 为 `replaced`（已换成 `newId`）、`waiting`（排队补发）或 `manual`（转人工）。套餐不符时，成功的登录也按 `plan` 处理。 |
+| `/agent/v1/exclusive/login/result` | 成功时提交 `version`、`accessToken`、`refreshToken`、`idToken` 和可选的 `passwordRefused`，返回 `{"ok":true}`。账号本身登录不了时提交 `fault`（`password`、`code`、`blocked`、`missing`、`mail`、`plan`）和 `login/start` 给的 `flow`，返回 `{"ok":false,"fault":"…","outcome":"…","newId":"…"}`。`outcome` 为 `replaced`（已换成 `newId`）、`waiting`（排队补发）或 `manual`（转人工）。套餐不符时，成功的登录也按 `plan` 处理。 |
 | `/agent/v1/exclusive/login/tokens` | 上传续签后的登录，`version` 加 1。重复上传同一份不会出错。 |
 | `/agent/v1/exclusive/login/fetch` | 提交 `have`（现有版本），服务器有更新的就返回 `version` 和三个令牌，只给原来那台电脑。 |
 | `/agent/v1/exclusive/login/lost` | 提交 `version`，报告 OpenAI 不再接受这份登录。 |
-| `/agent/v1/exclusive/quota` | 提交 `plan`、`quota`，读取失败时提交 `problem`。套餐不符时服务器会自己核对一次。 |
+| `/agent/v1/exclusive/quota` | 提交 `plan`、`quota`，读取失败时提交 `problem`。`readAt` 是开始读取的时间（服务器时钟，Unix 秒），比已知读数更早的会被忽略。套餐不符时服务器会自己核对一次。 |
 
 409 的 `code`：`wrong_account`（登录的不是这张卡）、`login_reused`（这份登录已在别处使用）、`login_ended`、`login_outdated`（服务器有更新的，先取回）、`card_fault`、`client_login_off`（不需要在电脑上登录）、`flow_missing`、`no_inbox`。
 
@@ -639,8 +641,7 @@
 
 3. **发布**。清单上限 4 MiB。按 SemVer 优先级比较，忽略构建元数据，优先级相同时再比正整数 `build`（含 Windows 时最多 65535）。同一输出目录加锁发布，拒绝降级和同版本同构建改内容。先以硬链接加入不可变文件，核对大小、摘要，最后原子重命名替换 `manifest.json`。跨机同步至服务端 `-releases-dir`（默认 `<data>/releases`）时同样先传文件，清单在目标目录写临时文件后原子替换，保留旧文件。
 4. **客户端 IPC**（`accts-agent serve-local`）：
-   - `check_update {appPath, currentVersion, currentBuild}` → `UpdateCheckResult`（未登录也可用）。`checkStatus` 区分 `checked`、`no_release`、`no_artifact`、`unsupported` 和 `failed`。Linux 等不支持的平台直接返回 `unsupported`，不请求清单。Windows 提供同源的 `downloadUrl` 和 `downloadBytes`，`canSelfUpdate=false`，请下载后手动更新。ARM64 客户端优先使用 ARM64 文件，缺少时使用 x64 文件。macOS 在 `/Volumes/`、App Translocation 或目录不可写时 `canSelfUpdate=false` 并给出 `blockReason`。
-   - `apply_update {appPath, currentVersion, currentBuild, hostPid}` 仅用于 macOS。Agent 逐文件选择本地复用、OAD1 增量或全量 gzip，校验 SHA-256，下载后再次核对更新条件，保存 `prepared` 交接记录并准备退出。桌面端负责后续交换，进度通过 `update_progress` 推送。详见[本地协议与升级](agent-lifecycle.md#6-本地协议与升级)。
+   - 更新由桌面壳自己进行，不经过页面，见 [auto-update](auto-update/README.md)。Core 只提供两个内部方法：`prepare_update {record, force}` 冻结本机状态并留下交接单，忙时返回「正在处理账号，稍后自动更新」；`set_update_lock {locked}` 收回或接回托管。快照增加 `clientUpdate {build, required, spread}`。
 
 ## 问题反馈与报错日志
 
@@ -757,7 +758,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 
 ## 出口 IP 观测
 
-规则见[设计](egress-ip/README.md)，参数和入口要求见[部署与维护](egress-ip/operations.md)。未启用时，设备接口返回 `{"enabled":false,"retryAfterMs":600000}`，管理接口返回 `{"enabled":false,"serverTime":"…"}`。时间为带毫秒的 RFC 3339 UTC。完整地址只出现在下面的 `current` 和 `history` 中，不进入 `/api/state`、用户门户和设备响应。
+规则见[设计](egress-ip/README.md)，参数和入口要求见[部署与维护](egress-ip/operations.md)。没有开关。没有配置入口或观测库打不开时，设备接口返回 `{"enabled":false,"retryAfterMs":600000}`，`current` 和 `history` 返回 `{"problem":"…","serverTime":"…"}`，管理台显示为异常。时间为带毫秒的 RFC 3339 UTC。完整地址只出现在下面的 `current` 和 `history` 中，不进入 `/api/state`、用户门户和设备响应。
 
 ### 设备接口
 
@@ -784,18 +785,17 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 仅平台会话。无会话返回 401，普通用户返回 403。响应均为 `Cache-Control: private, no-store`。
 
 - **`GET /api/admin/egress/current`**：传 `tenantId`，或最多 200 个以逗号分隔的 `deviceIds`，二选一。
-  - 返回 `{enabled, problem, serverTime, revision, entries, geo, devices, past}`。`revision` 和 `past`（已退出但仍有记录的设备）只在按用户查询时返回。
+  - 返回 `{problem, serverTime, revision, entries, geo, devices, past}`。`revision` 和 `past`（已退出但仍有记录的设备）只在按用户查询时返回。
   - 历史记录全部清除后，`revision` 可以省略，等价于零。`past` 省略时表示没有可选的已退出设备。原选中的设备消失后，管理页清除该筛选，按一次新的查看记录审计。
   - `entries[].state` 为 `ok`、`problem`（附 `reason`）、`unknown`（尚未自检）或 `unconfigured`，`checkedAt` 为最近一次自检时间。
   - `devices[].active` 表示设备已登录且用户未暂停。
   - `devices[].families[].state` 为 `seen`（附 `ip`、`place`、`firstSeen`、`lastSeen`）、`waiting`（本轮待测）、`unknown`（附 `since`）、`stopped`、`never`（从未上报）或 `unconfigured`。`record` 对应历史中未结束的记录。早于 180 天的 `firstSeen` 和 `since` 不返回。
 - **`GET /api/admin/egress/history`**：必传 `tenantId`，可选 `deviceId`、`family`（4 或 6）、`days`（1 至 180）、`limit`（默认 20，最多 100）、`cursor`。
-  - 返回 `{enabled, records, next, total, totalMore, revision, from, asOf}`，按开始时间倒序。`next` 只能用于相同的查询条件。
+  - 返回 `{records, next, total, totalMore, revision, from, asOf}`，按开始时间倒序。`next` 只能用于相同的查询条件。
   - 翻页固定原始查询时刻 `asOf`，同时按当前服务端时间执行 180 天的保留限制。清理时被裁剪的记录可能再次出现在后页，管理页按记录 ID 去重。
   - 记录的 `kind` 为 `address` 或 `gap`，`event` 为 `first`、`change`、`resume`（断档后恢复）、`restart`（停止后重新开始）、`gap`、`absent`（开始后从未观测到）。`startedBeforeWindow` 表示真正的开始早于查询范围，此时不返回更早的地址。
   - 混用其他用户的设备或游标返回 400，用户不存在返回 404，正在清除返回 409。从未上报的设备返回空列表。
-- **`GET /api/admin/egress/views`** 返回 `{enabled, views}`。仅平台管理员可读。即使观测已停用，仍可查看最近 200 条查看记录，字段同 `auditLogs`。这些记录不占用 `/api/state` 的 `auditLogs`。观测未启用且没有查看记录时，管理台隐藏此入口。
-  打开普通审计页时用 `?summary=1`，只返回 `{enabled, hasViews}`。选中「出口 IP 查看记录」后再请求明细。
+- **`GET /api/admin/egress/views`** 返回 `{views}`。仅平台管理员可读。最近 200 条查看记录，字段同 `auditLogs`，没有配置入口时也能查看。这些记录不占用 `/api/state` 的 `auditLogs`，选中「出口 IP 查看记录」后才请求。
 
 前两个接口在返回数据前写入审计，写入失败则不返回数据。已打开的页面自动刷新时传 `poll=1`，按会话和目标合并为一条「自动刷新 N 次」，最长一小时写一次。翻页、换用户或换一批设备不算刷新，单独记录。
 

@@ -125,3 +125,33 @@ func TestAutoDefaultForExistingOwners(t *testing.T) {
 	f.assign(single, "single-next", "plus")
 	f.wantAuto(single, true)
 }
+
+// A card that waits in after-sales is no second card.
+func TestCardInAftersaleIsNoSecondCard(t *testing.T) {
+	f := newShop(t)
+	f.signsIn(ClientLoginOn)
+	u := f.user("alice", "")
+	d := f.laptop(u)
+	f.fund(u, 5000, 0)
+	p := f.plus(1000)
+	first := f.unseen("one", "plus")
+	f.buy(u, p, "")
+	f.signIn(u, d, first, "a")
+	_, err := f.refuse(u, d, first, "blocked")
+	exclusiveOK(t, err)
+	f.unseen("two", "plus")
+	f.buy(u, p, "")
+	auto := func() bool {
+		s, err := f.st.ExclusiveState(u, d)
+		exclusiveOK(t, err)
+		return s.ExclusiveAutoSwitch
+	}
+	if auto() {
+		t.Fatal("counts a card that is out of use")
+	}
+	f.unseen("three", "plus")
+	f.buy(u, p, "")
+	if !auto() {
+		t.Fatal("two cards work")
+	}
+}

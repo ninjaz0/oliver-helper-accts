@@ -283,34 +283,6 @@ func TestViewUpdate(t *testing.T) {
 			t.Errorf("%d: %q want %q", b, got, want)
 		}
 	}
-	for raw, want := range map[string]string{
-		`{"available":true,"isIncremental":true,"downloadBytes":389120,"fullDmgBytes":12687769,"canSelfUpdate":true}`: "增量 380 KB",
-		`{"available":true,"downloadBytes":12687769,"canSelfUpdate":false,"blockReason":"请先将应用拖入「应用程序」文件夹后再更新"}`:      "全量 12.1 MB",
-		`{"available":false}`: "全量 0 KB",
-	} {
-		var res UpdateCheckResult
-		if err := json.Unmarshal([]byte(raw), &res); err != nil {
-			t.Fatal(err)
-		}
-		if got := UpdateSizeLabel(res); got != want {
-			t.Errorf("%s: got %q", raw, got)
-		}
-	}
-	for _, tc := range []struct{ stage, detail, want string }{
-		{"checking", "", "正在检查更新…"},
-		{"downloading", "", "下载更新文件…"},
-		{"downloading", "进度", "进度"},
-		{"verifying", "92", "校验完整性…"},
-		{"installing", "", "正在准备重启…"},
-		{"relaunching", "", "正在重启更新…"},
-		{"failed", "", "更新失败"},
-		{"failed", "失败", "失败"},
-		{"other", "详情", "详情"},
-	} {
-		if got := UpdateStageText(UpdateProgress{Stage: tc.stage, Detail: tc.detail}); got != tc.want {
-			t.Errorf("%+v: %q", tc, got)
-		}
-	}
 }
 
 func TestViewJSON(t *testing.T) {

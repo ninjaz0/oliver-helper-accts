@@ -130,7 +130,13 @@ func TestSigningInOnAComputer(t *testing.T) {
 	}
 	admin("PUT", settings, map[string]any{"mode": "all"}, 400)
 	admin("PUT", settings, map[string]any{"rules": `{"submit":"("}`}, 400)
-	admin("PUT", settings, map[string]any{"mode": "test", "testers": []string{f.device.TenantID}}, 200)
+	insider := true
+	if err := f.store.UpdateTenant(f.device.TenantID, store.TenantInput{Name: "Insider", MaxDevices: 3, UserKind: "exclusive", Insider: &insider}, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	if set := admin("PUT", settings, map[string]any{"mode": "test"}, 200); set["mode"] != "test" || set["insiders"] != 1.0 {
+		t.Fatal(set["mode"], set["insiders"])
+	}
 	id := f.sell("plus")
 
 	// An old client is told to update, a new one to sign in.
@@ -176,7 +182,7 @@ func TestSigningInOnAComputer(t *testing.T) {
 	login := map[string]any{"id": id, "version": 1, "accessToken": f.token("plus", 240*time.Hour), "refreshToken": "device-rt-1"}
 	broken := map[string]any{"id": id, "version": 1, "accessToken": f.token("plus", 240*time.Hour), "refreshToken": ""}
 	f.agentCall("exclusive/login/result", broken, 400)
-	f.agentCall("exclusive/login/result", map[string]any{"id": id, "fault": "network"}, 400)
+	f.agentCall("exclusive/login/result", map[string]any{"id": id, "flow": start["flow"], "fault": "network"}, 400)
 	if r := f.agentCall("exclusive/login/result", login, 200); r["ok"] != true {
 		t.Fatal("result", r)
 	}
@@ -282,12 +288,13 @@ func TestSigningInOnAComputer(t *testing.T) {
 
 func TestWrongSubscription(t *testing.T) {
 	f := newLoginFixture(t)
-	if err := f.store.SetClientLogin(store.ClientLoginOn, nil, "platform"); err != nil {
+	if err := f.store.SetClientLogin(store.ClientLoginOn, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	id := f.sell("plus")
 	f.only()
-	login := map[string]any{"id": id, "version": 1, "accessToken": f.token("free", 240*time.Hour), "refreshToken": "device-rt-1"}
+	flow := f.agentCall("exclusive/login/start", map[string]any{"id": id}, 200)["flow"]
+	login := map[string]any{"id": id, "flow": flow, "version": 1, "accessToken": f.token("free", 240*time.Hour), "refreshToken": "device-rt-1"}
 	r := f.agentCall("exclusive/login/result", login, 200)
 	if r["ok"] != false || r["fault"] != "plan" || r["outcome"] != "manual" {
 		t.Fatal("sold plus, got free", r)
@@ -324,7 +331,7 @@ func TestWrongSubscription(t *testing.T) {
 
 func TestSignInLimits(t *testing.T) {
 	f := newLoginFixture(t)
-	if err := f.store.SetClientLogin(store.ClientLoginOn, nil, "platform"); err != nil {
+	if err := f.store.SetClientLogin(store.ClientLoginOn, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	id := f.sell("plus")

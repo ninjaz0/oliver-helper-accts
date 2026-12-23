@@ -431,32 +431,3 @@ func FormatBytes(b int64) string {
 		return fmt.Sprintf("%.1f GB", mb/1024)
 	}
 }
-
-func UpdateSizeLabel(res UpdateCheckResult) string {
-	if res.IsIncremental {
-		return "增量 " + FormatBytes(res.DownloadBytes)
-	}
-	return "全量 " + FormatBytes(res.DownloadBytes)
-}
-
-func UpdateStageText(p UpdateProgress) string {
-	switch p.Stage {
-	case "checking":
-		return "正在检查更新…"
-	case "downloading":
-		if p.Detail == "" {
-			return "下载更新文件…"
-		}
-	case "verifying":
-		return "校验完整性…"
-	case "installing":
-		return "正在准备重启…"
-	case "relaunching":
-		return "正在重启更新…"
-	case "failed":
-		if p.Detail == "" {
-			return "更新失败"
-		}
-	}
-	return p.Detail
-}

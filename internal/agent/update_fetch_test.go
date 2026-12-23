@@ -1,0 +1,461 @@
+package agent
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/update"
+)
+
+// The new program of these tests is this test binary with a different end. As a
+// new program it only has to say what it is.
+func init() {
+	if len(os.Args) == 2 && os.Args[1] == SelfCheckArg {
+		exe, _ := os.Executable()
+		raw, _ := os.ReadFile(exe)
+		_, tail, _ := bytes.Cut(raw[max(0, len(raw)-200):], []byte("\nTEST-BUILD "))
+		Build = string(tail)
+		AnswerSelfCheck(os.Args)
+		os.Exit(0)
+	}
+}
+
+type releaseServer struct {
+	*httptest.Server
+	mu       sync.Mutex
+	files    map[string][]byte
+	signed   map[int][]byte
+	cutAfter int // bytes of an answer before the connection breaks, 0 for never
+	requests []string
+	status   int
+}
+
+type updateSetup struct {
+	srv      *releaseServer
+	src      *UpdateSource
+	app      string
+	old, new []byte
+	release  update.Release
+	key      ed25519.PrivateKey
+}
+
+func newUpdateSetup(t *testing.T) *updateSetup {
+	t.Helper()
+	self, err := os.ReadFile(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := &updateSetup{srv: &releaseServer{files: map[string][]byte{}, signed: map[int][]byte{}}}
+	u.old = append(bytes.Clone(self), "\nTEST-BUILD 700"...)
+	u.new = append(bytes.Clone(self), "\nTEST-BUILD 710"...)
+	u.srv.Server = httptest.NewTLSServer(http.HandlerFunc(u.srv.serve))
+	t.Cleanup(u.srv.Close)
+	u.app = filepath.Join(t.TempDir(), "带 空格", "OliverACCTS.exe")
+	if err := os.MkdirAll(filepath.Dir(u.app), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(u.app, u.old, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	u.key = priv
+	u.src, err = newUpdateSource(t.TempDir(), u.srv.URL, "", false, []update.ReleaseKey{{Name: "main", Public: pub}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.src.client = u.srv.Client()
+	u.src.GOOS, u.src.GOARCH = "windows", "amd64" // one file, on every system
+
+	patch, err := update.CreateDelta(u.old, u.new)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := u.srv.put(u.new)
+	f.Path = update.WindowsProgram
+	name := "0.7.0-0.7.1-" + sha256Hex(patch)[:12] + ".oad"
+	u.srv.files["/downloads/deltas/"+name] = patch
+	u.release = update.Release{Product: update.Product, Version: "0.7.1", Build: 710, PublishedAt: "2026-12-24T00:00:00Z", Windows: map[string]*update.BundleRelease{"amd64": {
+		Files: []update.FileArtifact{f},
+		Deltas: []update.DeltaArtifact{{FromVersion: "0.7.0", Path: update.WindowsProgram, SourceSHA256: sha256Hex(u.old), TargetSHA256: f.SHA256,
+			PatchURL: "/downloads/deltas/" + name, PatchSHA256: sha256Hex(patch), PatchSize: int64(len(patch))}},
+	}}}
+	u.publish(t)
+	return u
+}
+
+func (s *releaseServer) put(data []byte) update.FileArtifact {
+	var gz bytes.Buffer
+	zw, _ := gzip.NewWriterLevel(&gz, gzip.BestSpeed)
+	_, _ = zw.Write(data)
+	_ = zw.Close()
+	sum := sha256Hex(gz.Bytes())
+	s.files["/downloads/files/"+sum+".gz"] = gz.Bytes()
+	return update.FileArtifact{SHA256: sha256Hex(data), Size: int64(len(data)), Mode: 0o755, GzURL: "/downloads/files/" + sum + ".gz", GzSHA256: sum, GzSize: int64(gz.Len())}
+}
+
+func (u *updateSetup) publish(t *testing.T) {
+	t.Helper()
+	payload, _ := json.Marshal(u.release)
+	signed, err := update.SignRelease(payload, u.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.srv.signed[u.release.Build] = signed
+}
+
+func (s *releaseServer) serve(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.requests = append(s.requests, strings.TrimSpace(r.URL.Path+" "+r.Header.Get("Range")))
+	if s.status != 0 {
+		w.WriteHeader(s.status)
+		return
+	}
+	if r.URL.Path == "/api/releases/policy" {
+		fmt.Fprint(w, `{"build":710,"required":true,"spread":600}`)
+		return
+	}
+	if n, ok := strings.CutPrefix(r.URL.Path, "/api/releases/signed/"); ok {
+		build, _ := strconv.Atoi(n)
+		if s.signed[build] == nil {
+			w.WriteHeader(404)
+			return
+		}
+		_, _ = w.Write(s.signed[build])
+		return
+	}
+	data, ok := s.files[r.URL.Path]
+	if !ok {
+		w.WriteHeader(404)
+		return
+	}
+	var out http.ResponseWriter = w
+	if s.cutAfter > 0 {
+		out = &cutWriter{w, s.cutAfter}
+	}
+	http.ServeContent(out, r, "", time.Time{}, bytes.NewReader(data))
+}
+
+type cutWriter struct {
+	http.ResponseWriter
+	left int
+}
+
+func (c *cutWriter) Write(p []byte) (int, error) {
+	if len(p) > c.left {
+		_, _ = c.ResponseWriter.Write(p[:c.left])
+		c.ResponseWriter.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}
+	c.left -= len(p)
+	return c.ResponseWriter.Write(p)
+}
+
+func (u *updateSetup) stage(t *testing.T) (string, error) {
+	t.Helper()
+	r, err := u.src.Release(t.Context(), u.release.Build)
+	if err != nil {
+		return "", err
+	}
+	return u.src.Stage(t.Context(), u.app, r, nil)
+}
+
+func (u *updateSetup) check(t *testing.T, stage string) {
+	t.Helper()
+	got, err := os.ReadFile(stage)
+	if err != nil || !bytes.Equal(got, u.new) {
+		t.Fatal("wrong program", err)
+	}
+	if now, _ := os.ReadFile(u.app); !bytes.Equal(now, u.old) {
+		t.Fatal("the installed program has changed")
+	}
+	if entries, _ := os.ReadDir(filepath.Dir(u.app)); len(entries) != 2 {
+		t.Fatal("left something behind", entries)
+	}
+	if _, err := os.Stat(u.src.cacheDir()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the cache is still there")
+	}
+}
+
+func TestStageUpdate(t *testing.T) {
+	u := newUpdateSetup(t)
+	if p, err := u.src.Policy(t.Context()); err != nil || p != (UpdatePolicy{Build: 710, Required: true, Spread: 600}) {
+		t.Fatal(p, err)
+	}
+	r, err := u.src.Release(t.Context(), 710)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seen []UpdateProgress
+	stage, err := u.src.Stage(t.Context(), u.app, r, func(p UpdateProgress) { seen = append(seen, p) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.check(t, stage)
+	if last := seen[len(seen)-1]; last.Stage != StageVerifying || seen[len(seen)-2].Done != seen[len(seen)-2].Total {
+		t.Fatalf("%+v", seen)
+	}
+	if !slices.ContainsFunc(u.srv.requests, func(r string) bool { return strings.Contains(r, "/deltas/") }) ||
+		slices.ContainsFunc(u.srv.requests, func(r string) bool { return strings.Contains(r, "/files/") }) {
+		t.Fatal("did not use the patch", u.srv.requests)
+	}
+	// Already there: nothing is downloaded again.
+	n := len(u.srv.requests)
+	if again, err := u.src.Stage(t.Context(), u.app, r, nil); err != nil || again != stage || len(u.srv.requests) != n {
+		t.Fatal(again, err)
+	}
+	// One changed byte and it starts over.
+	raw, _ := os.ReadFile(stage)
+	raw[1000] ^= 1
+	_ = os.WriteFile(stage, raw, 0o755)
+	if _, err := u.src.Stage(t.Context(), u.app, r, nil); err != nil {
+		t.Fatal(err)
+	}
+	u.check(t, stage)
+	RemoveOldStages(u.app)
+	if entries, _ := os.ReadDir(filepath.Dir(u.app)); len(entries) != 1 {
+		t.Fatal(entries)
+	}
+}
+
+func TestStageFallsBackToWholeFiles(t *testing.T) {
+	for name, change := range map[string]func(*updateSetup){
+		"another program is installed": func(u *updateSetup) { u.old = append(u.old, 'x'); _ = os.WriteFile(u.app, u.old, 0o755) },
+		"the patch gives something else": func(u *updateSetup) {
+			other, _ := update.CreateDelta(u.old, append(bytes.Clone(u.new), 'x'))
+			d := &u.release.Windows["amd64"].Deltas[0]
+			u.srv.files[d.PatchURL] = other
+			d.PatchSHA256, d.PatchSize = sha256Hex(other), int64(len(other))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := newUpdateSetup(t)
+			change(u)
+			u.publish(t)
+			stage, err := u.stage(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+			u.check(t, stage)
+		})
+	}
+}
+
+// A bad connection does not start over each time.
+func TestDownloadContinues(t *testing.T) {
+	u := newUpdateSetup(t)
+	u.release.Windows["amd64"].Deltas = nil
+	u.publish(t)
+	size := int(u.release.Windows["amd64"].Files[0].GzSize)
+	u.srv.cutAfter = size/3 + 1
+	stage, err := u.stage(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.check(t, stage)
+	if last := u.srv.requests[len(u.srv.requests)-1]; !strings.Contains(last, "bytes=") || strings.Contains(last, "bytes=0-") {
+		t.Fatal("started over", u.srv.requests)
+	}
+
+	// Also after the program was closed in between.
+	u = newUpdateSetup(t)
+	u.release.Windows["amd64"].Deltas = nil
+	u.publish(t)
+	f := u.release.Windows["amd64"].Files[0]
+	_ = os.MkdirAll(u.src.cacheDir(), 0o700)
+	_ = os.WriteFile(filepath.Join(u.src.cacheDir(), f.GzSHA256+".part"), u.srv.files[f.GzURL][:1000], 0o600)
+	if stage, err = u.stage(t); err != nil {
+		t.Fatal(err)
+	}
+	u.check(t, stage)
+	if last := u.srv.requests[len(u.srv.requests)-1]; !strings.HasSuffix(last, "bytes=1000-") {
+		t.Fatal(last)
+	}
+}
+
+func TestUpdateRefused(t *testing.T) {
+	nothing := func(t *testing.T, u *updateSetup) {
+		t.Helper()
+		if entries, _ := os.ReadDir(filepath.Dir(u.app)); len(entries) != 1 {
+			t.Fatal("left something next to the program", entries)
+		}
+	}
+	t.Run("signed by somebody else", func(t *testing.T) {
+		u := newUpdateSetup(t)
+		_, u.key, _ = ed25519.GenerateKey(nil)
+		u.publish(t)
+		if _, err := u.stage(t); !errors.Is(err, update.ErrUntrustedRelease) {
+			t.Fatal(err)
+		}
+		nothing(t, u)
+	})
+	t.Run("no keys built in", func(t *testing.T) {
+		u := newUpdateSetup(t)
+		u.src.keys = nil
+		if _, err := u.stage(t); err == nil || len(u.srv.requests) != 0 {
+			t.Fatal(err)
+		}
+	})
+	t.Run("another release under this number", func(t *testing.T) {
+		u := newUpdateSetup(t)
+		u.srv.signed[720] = u.srv.signed[710]
+		if _, err := u.src.Release(t.Context(), 720); err == nil {
+			t.Fatal("accepted")
+		}
+	})
+	t.Run("older, or too far ahead", func(t *testing.T) {
+		u := newUpdateSetup(t)
+		u.release.MinBuild = 705
+		for build, ok := range map[int]bool{700: false, 705: true, 709: true, 710: false, 720: false} {
+			if err := u.src.AppliesTo(&u.release, build); (err == nil) != ok {
+				t.Error(build, err)
+			}
+		}
+	})
+	t.Run("files changed on the server", func(t *testing.T) {
+		u := newUpdateSetup(t)
+		for p, data := range u.srv.files {
+			data = bytes.Clone(data)
+			data[len(data)/2] ^= 1
+			u.srv.files[p] = data
+		}
+		if _, err := u.stage(t); err == nil || !strings.Contains(err.Error(), "校验") {
+			t.Fatal(err)
+		}
+		nothing(t, u)
+	})
+	t.Run("does not run here", func(t *testing.T) {
+		u := newUpdateSetup(t)
+		f := u.srv.put([]byte("not a program"))
+		f.Path = update.WindowsProgram
+		u.release.Windows["amd64"] = &update.BundleRelease{Files: []update.FileArtifact{f}}
+		u.publish(t)
+		if _, err := u.stage(t); err == nil || !strings.Contains(err.Error(), "无法在这台电脑上运行") {
+			t.Fatal(err)
+		}
+		nothing(t, u)
+	})
+	t.Run("says it is another build", func(t *testing.T) {
+		u := newUpdateSetup(t)
+		u.release.Build = 711
+		u.publish(t)
+		if _, err := u.stage(t); err == nil || !strings.Contains(err.Error(), "身份不符") {
+			t.Fatal(err)
+		}
+		nothing(t, u)
+	})
+	t.Run("server down", func(t *testing.T) {
+		u := newUpdateSetup(t)
+		r, err := u.src.Release(t.Context(), 710)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u.srv.status = 503
+		if _, err := u.src.Release(t.Context(), 710); !errors.Is(err, ErrUpdateServer) {
+			t.Fatal(err)
+		}
+		if _, err := u.src.Stage(t.Context(), u.app, r, nil); !errors.Is(err, ErrUpdateServer) {
+			t.Fatal(err)
+		}
+		nothing(t, u)
+	})
+	t.Run("cancelled", func(t *testing.T) {
+		u := newUpdateSetup(t)
+		r, err := u.src.Release(t.Context(), 710)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := u.src.Stage(ctx, u.app, r, nil); err == nil {
+			t.Fatal("went on")
+		}
+		nothing(t, u)
+	})
+	t.Run("another origin", func(t *testing.T) {
+		u := newUpdateSetup(t)
+		for _, ref := range []string{"https://example.com/x", "//example.com/x", "http://" + strings.TrimPrefix(u.srv.URL, "https://") + "/x"} {
+			if _, err := u.src.resolve(ref); err == nil {
+				t.Error(ref)
+			}
+		}
+	})
+}
+
+func TestInstallBlock(t *testing.T) {
+	dir := t.TempDir()
+	exe, app := filepath.Join(dir, "A.exe"), filepath.Join(dir, "A.app")
+	_ = os.WriteFile(exe, nil, 0o755)
+	_ = os.Mkdir(app, 0o755)
+	if r := InstallBlock(exe, "windows"); r != "" {
+		t.Fatal(r)
+	}
+	if r := InstallBlock(app, "darwin"); r != "" {
+		t.Fatal(r)
+	}
+	for _, c := range [][2]string{{"", "windows"}, {"A.exe", "windows"}, {app, "windows"}, {exe, "darwin"}, {"/Volumes/X/A.app", "darwin"}, {"/private/AppTranslocation/1/d/A.app", "darwin"}, {filepath.Join(dir, "missing.exe"), "windows"}} {
+		if InstallBlock(c[0], c[1]) == "" {
+			t.Error("accepted", c)
+		}
+	}
+	if runtime.GOOS != "windows" && os.Getuid() != 0 {
+		_ = os.Chmod(dir, 0o555)
+		defer os.Chmod(dir, 0o755)
+		if r := InstallBlock(exe, "windows"); !strings.Contains(r, "权限") {
+			t.Fatal(r)
+		}
+	}
+}
+
+func TestSelfCheckLooksAtNothing(t *testing.T) {
+	u := newUpdateSetup(t)
+	home := t.TempDir()
+	cmd := exec.Command(u.app, SelfCheckArg)
+	cmd.Env = append(os.Environ(), "HOME="+home, "APPDATA="+home, "XDG_CONFIG_HOME="+home)
+	out, err := cmd.Output()
+	if err != nil || strings.TrimSpace(string(out)) != `{"product":"oliver-accts","build":"700"}` {
+		t.Fatalf("%s %v", out, err)
+	}
+	if entries, _ := os.ReadDir(home); len(entries) != 0 {
+		t.Fatal(entries)
+	}
+}
+
+// The command line agent is updated by hand, so it ends and says so.
+func TestCommandLineEndsWhenTooOld(t *testing.T) {
+	old := Build
+	Build = "700"
+	defer func() { Build = old }()
+	builds := make(chan string, 9)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		builds <- r.Header.Get("X-ACCTS-Build")
+		w.WriteHeader(http.StatusUpgradeRequired)
+	}))
+	defer srv.Close()
+	d := NewDaemon(srv.URL, srv.Client(), t.TempDir(), []string{t.TempDir()})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := d.Run(ctx); err == nil || !strings.Contains(err.Error(), "下载新版") {
+		t.Fatal(err)
+	}
+	if got := <-builds; got != "700" || len(builds) != 0 {
+		t.Fatal(got, len(builds))
+	}
+}

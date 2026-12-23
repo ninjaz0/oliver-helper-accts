@@ -17,11 +17,14 @@ import (
 type fakeService struct {
 	state                    string
 	registrations, removals  int
+	forgets                  int
 	onRegister, onUnregister func()
+	onForget                 func()
 }
 
 func (f *fakeService) status() string  { return f.state }
 func (f *fakeService) settings() error { return nil }
+func (f *fakeService) refusals() int   { return 0 }
 func (f *fakeService) register() error {
 	f.registrations++
 	f.state = "enabled"
@@ -36,6 +39,14 @@ func (f *fakeService) unregister() error {
 		f.onUnregister()
 	}
 	f.state = "notRegistered"
+	return nil
+}
+func (f *fakeService) forget() error {
+	f.forgets++
+	f.state = "notRegistered"
+	if f.onForget != nil {
+		f.onForget()
+	}
 	return nil
 }
 func testHost(dir string, f serviceManager) *macHost {
@@ -244,92 +255,6 @@ func TestMacIncompatiblePeer(t *testing.T) {
 	}
 	if _, err := h.Call(t.Context(), "export_diagnostics", nil); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestMacUpdateHandoff(t *testing.T) {
-	for _, scenario := range []string{"denied", "locked", "cancelled", "replaced", "reregistered", "signature", "rollback", "commit", "approval"} {
-		t.Run(scenario, func(t *testing.T) {
-			dir := t.TempDir()
-			app := filepath.Join(dir, "OliverACCTS.app")
-			stage := filepath.Join(dir, ".OliverACCTS.app.staging-2147483647.app")
-			for _, p := range []string{app, stage} {
-				if err := os.Mkdir(p, 0700); err != nil {
-					t.Fatal(err)
-				}
-			}
-			old, newInode := installedInode(app), installedInode(stage)
-			r := agent.UpdateRecord{App: app, Stage: stage, HelperPID: 2147483647, HostPID: 2147483646, Phase: "ready", RestoreService: true}
-			if err := r.Save(dir); err != nil {
-				t.Fatal(err)
-			}
-			f := &fakeService{state: "notRegistered"}
-			if scenario == "denied" {
-				f.state = "enabled"
-			}
-			if scenario == "locked" {
-				release, err := agent.AcquireStateLock(dir)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer release()
-			}
-			in := installer{f, func(context.Context, string, string, string) error {
-				if scenario == "reregistered" {
-					f.state = "enabled"
-				}
-				if scenario == "signature" {
-					return errHandoff
-				}
-				return nil
-			}, func(path string) error {
-				if scenario == "rollback" && installedInode(path) == newInode {
-					return errHandoff
-				}
-				return nil
-			}}
-			if scenario == "cancelled" || scenario == "replaced" {
-				if err := agent.ClearUpdateRecord(dir); err != nil {
-					t.Fatal(err)
-				}
-				if scenario == "replaced" {
-					next := r
-					next.HostPID--
-					if err := next.Save(dir); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if in.finishReady(t.Context(), dir, r) == nil || installedInode(app) != old {
-					t.Fatal("stale installer swapped the bundle")
-				}
-				return
-			}
-			err := in.finish(dir, app)
-			if scenario != "commit" && scenario != "approval" {
-				if err == nil || installedInode(app) != old {
-					t.Fatal("old bundle was not preserved")
-				}
-				return
-			}
-			if err != nil || installedInode(app) != newInode || installedInode(stage) != old {
-				t.Fatal("commit", err)
-			}
-			if scenario == "approval" {
-				f.state = "requiresApproval"
-			}
-			if err := recoverUpdate(dir, app, f); err != nil {
-				t.Fatal(err)
-			}
-			if err := recoverUpdate(dir, app, f); err != nil {
-				t.Fatal(err)
-			}
-			if f.registrations != map[string]int{"commit": 1, "approval": 0}[scenario] {
-				t.Fatal("wrong registration count")
-			}
-			if _, err := os.Stat(stage); !os.IsNotExist(err) {
-				t.Fatal("backup retained after commit")
-			}
-		})
 	}
 }
 
@@ -698,33 +623,6 @@ func TestOldPeerCannotDowngrade(t *testing.T) {
 	for _, m := range []string{"stop_hosting_if_match", "retry_pending_return_if_match", "login_at_server", "logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match", "logout", "voluntary_return", "switch_account", "update_codex_homes"} {
 		if _, err := h.Call(t.Context(), m, nil); err != errUpgradeHelper || h.client.seq != 0 || h.stopID != "" {
 			t.Fatal(m, err)
-		}
-	}
-}
-
-type failingRegistration struct{ fakeService }
-
-func (f *failingRegistration) register() error { f.registrations++; return errUnsupported }
-
-func TestRecoveryFailureIsVisibleOnceWithoutReplaying(t *testing.T) {
-	dir := t.TempDir()
-	app := filepath.Join(dir, "OliverACCTS.app")
-	stage := filepath.Join(dir, ".OliverACCTS.app.staging-2147483647.app")
-	r := agent.UpdateRecord{App: app, Stage: stage, HelperPID: 2147483647, HostPID: 2147483646, Phase: "committed", RestoreService: true}
-	if err := r.Save(dir); err != nil {
-		t.Fatal(err)
-	}
-	f := &failingRegistration{fakeService{state: "notRegistered"}}
-	if err := recoverUpdate(dir, app, f); err != errRestoreRegistration {
-		t.Fatal(err)
-	}
-	if err := recoverUpdate(dir, app, f); err != nil || f.registrations != 1 {
-		t.Fatal(err)
-	}
-	for range 2 {
-		core, err := newDesktopCore(dir, runtimeInfo{AppPath: app})
-		if err != nil || !core.background().RestoreFailed {
-			t.Fatal("missing recovery status", err)
 		}
 	}
 }

@@ -812,8 +812,6 @@ tbody tr:hover td {
 .login-list { display: grid; gap: 10px; margin: 8px 0 0; padding: 0; list-style: none; }
 .login-row { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: space-between; padding: 10px 12px; border: 1px solid var(--hairline); border-radius: var(--radius-sm); }
 .login-row > div:first-child { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; }
-.fieldset-plain.login-testers { display: grid; gap: 6px; max-height: 180px; margin-left: 24px; overflow-y: auto; }
-.fieldset-plain.login-testers[hidden] { display: none; }
 .exclusive-table td > .badge { margin: 0 4px 4px 0; }
 .exclusive-table .cell-note { min-width: 176px; }
 .exclusive-table td:nth-child(4) { white-space: nowrap; }
@@ -2342,3 +2340,7 @@ body .auth-download__sub, .usage-chart .uc-tick {
 .shop-admin .kpi-grid { grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
 #auth-mode, #auth-step:not(:empty) { margin-bottom: 16px; }
 .panel__head .field__hint .btn { flex: none; margin-left: 6px; min-height: 28px; vertical-align: middle; }
+
+/* Releases of the desktop client: the status takes what is left. */
+.client-releases .cell-sub { white-space: nowrap; }
+.client-releases td:nth-child(3) { min-width: 10em; }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -259,19 +260,7 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// check_update answers without a request on hosts that have no desktop build.
-func useUpdatePlatform(t *testing.T) {
-	t.Helper()
-	goos, goarch := updateGOOS, updateGOARCH
-	updateGOOS, updateGOARCH = "darwin", "arm64"
-	t.Cleanup(func() { updateGOOS, updateGOARCH = goos, goarch })
-}
-
-// UseUpdatePlatform serves the external test package.
-var UseUpdatePlatform = useUpdatePlatform
-
 func TestCoreCallRejectsUnknownAndSanitizesErrors(t *testing.T) {
-	useUpdatePlatform(t)
 	c, _ := newTestCore(t)
 	jwt := fakeJWT(`{"sub":"leak"}`)
 
@@ -286,13 +275,19 @@ func TestCoreCallRejectsUnknownAndSanitizesErrors(t *testing.T) {
 
 	secretRT := "rt_LEAK_0123456789abcdef"
 	secretSK := "sk-LEAK0123456789abcdef"
-	c.UpdateHTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return nil, errors.New("upstream echoed refresh_token=" + secretRT + " Authorization: Bearer " + secretSK + " id=" + jwt)
-	})}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "upstream echoed refresh_token=" + secretRT + " Authorization: Bearer " + secretSK + " id=" + jwt})
+	}))
+	defer srv.Close()
+	c.mu.Lock()
+	c.cfg.ServerURL, c.cfg.InsecureLocal = srv.URL, true
+	c.mu.Unlock()
+	saveFixture(t, c.configPath(), c.cfg)
 	startCore(t, c)
-	_, err = c.Call(context.Background(), "check_update", json.RawMessage(`{"currentVersion":"0.1.0","currentBuild":1}`))
-	if err == nil {
-		t.Fatal("expected check_update to fail through the failing transport")
+	_, err = c.Call(context.Background(), "login", json.RawMessage(`{"username":"demo","password":"password"}`))
+	if err == nil || !strings.Contains(err.Error(), "upstream echoed") {
+		t.Fatalf("expected the answer of the server, got %v", err)
 	}
 	for _, leak := range []string{secretRT, secretSK, jwt} {
 		if strings.Contains(err.Error(), leak) {
@@ -340,7 +335,6 @@ func TestCoreMethodsMatchDispatch(t *testing.T) {
 // and a Call is in flight: Run must drain the call, stop the daemon, release the lock,
 // and allow an immediate re-run.
 func TestCoreRunCancelledMidFlight(t *testing.T) {
-	useUpdatePlatform(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -362,14 +356,6 @@ func TestCoreRunCancelledMidFlight(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	c.UpdateHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		close(entered)
-		<-release
-		return nil, errors.New("aborted")
-	})}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	runDone := make(chan error, 1)
 	go func() { runDone <- c.Run(ctx) }()
@@ -385,12 +371,10 @@ func TestCoreRunCancelledMidFlight(t *testing.T) {
 		t.Fatal("enrolled Core did not auto-start its daemon")
 	}
 
-	callDone := make(chan error, 1)
-	go func() {
-		_, err := c.Call(context.Background(), "check_update", nil)
-		callDone <- err
-	}()
-	<-entered
+	release, err := c.enter() // a call that takes its time
+	if err != nil {
+		t.Fatal(err)
+	}
 	cancel()
 
 	select {
@@ -411,10 +395,7 @@ func TestCoreRunCancelledMidFlight(t *testing.T) {
 		}
 	}
 
-	close(release)
-	if err := <-callDone; err == nil {
-		t.Fatal("expected aborted check_update to fail")
-	}
+	release()
 	select {
 	case err := <-runDone:
 		if err != nil {

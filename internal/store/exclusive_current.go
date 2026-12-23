@@ -317,11 +317,12 @@ func (s *Store) setExclusiveAutoTx(tx *sql.Tx, tenant string, enabled bool, acto
 }
 
 // defaultExclusiveAutoTx turns automatic switching on once an owner has a
-// second card, unless somebody has set the switch before. A card that is
-// replaced ends first, so it does not count.
+// second card, unless somebody has set the switch before. Cards that were
+// replaced or wait in after-sales do not count.
 func (s *Store) defaultExclusiveAutoTx(tx *sql.Tx, tenant string, now int64) error {
 	res, err := tx.Exec(`UPDATE tenants SET exclusive_auto_switch=1 WHERE id=? AND user_kind='exclusive' AND exclusive_auto_switch=0 AND exclusive_auto_chosen=0
- AND (SELECT count(*) FROM exclusive_accounts x WHERE x.tenant_id=tenants.id AND x.ends_at>?)>1`, tenant, now)
+ AND (SELECT count(*) FROM exclusive_accounts x WHERE x.tenant_id=tenants.id AND x.ends_at>? AND x.fault=''
+  AND NOT EXISTS(SELECT 1 FROM shop_orders o WHERE o.card_id=x.id AND o.status='aftersale'))>1`, tenant, now)
 	if err != nil {
 		return err
 	}

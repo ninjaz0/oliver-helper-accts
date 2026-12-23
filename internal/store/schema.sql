@@ -37,8 +37,9 @@ CREATE TABLE IF NOT EXISTS tenants (
     enc_totp BLOB,
     totp_ready INTEGER NOT NULL DEFAULT 0,
     totp_last INTEGER NOT NULL DEFAULT 0,
-    -- 1 while this user tries signing in to exclusive cards on their computer.
-    client_login INTEGER NOT NULL DEFAULT 0,
+    -- 1 for an insider: gets releases of the desktop client before the others,
+    -- and signs in to exclusive cards on their computer while that is tried.
+    insider INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tenants_price_group ON tenants(price_group) WHERE price_group<>'';
@@ -348,7 +349,9 @@ CREATE TABLE IF NOT EXISTS exclusive_accounts (
     fault_at INTEGER NOT NULL DEFAULT 0,
     fault_count INTEGER NOT NULL DEFAULT 0,
     login_note TEXT NOT NULL DEFAULT '',
-    has_inbox INTEGER NOT NULL DEFAULT 0
+    has_inbox INTEGER NOT NULL DEFAULT 0,
+    -- Counts what makes earlier sign-ins meaningless, see exclusive_signins.
+    signin_turn INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_exclusive_owner ON exclusive_accounts(tenant_id, ends_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_exclusive_identity ON exclusive_accounts(chatgpt_account_id, chatgpt_user_id)

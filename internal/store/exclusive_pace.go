@@ -122,6 +122,11 @@ func wantedReading(cards []*ExclusiveCard, id string, now int64) *ExclusiveCard 
 		}
 		return current // switching needs a reading of the last minute from both
 	}
+	// One that had quota left when it was read last, after the current one, still
+	// does as far as anybody knows. Its turn comes again with the current one's.
+	if slices.ContainsFunc(others, func(a *ExclusiveCard) bool { return a.hasSample && !a.failed && a.sampledAt >= current.sampledAt }) {
+		return current
+	}
 	failed := func(a *ExclusiveCard) bool { return a.failed }
 	if untried := slices.DeleteFunc(slices.Clone(others), failed); len(untried) > 0 {
 		// The first one, but nobody waits forever for a reading that does not come.

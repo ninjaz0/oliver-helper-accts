@@ -8,3 +8,5 @@ import (
 )
 
 func watchIntervention(context.Context, *agent.LocalIPCServer) {}
+
+func watchUpdate(context.Context, *agent.LocalIPCServer, string) {}

@@ -9,6 +9,7 @@ import { createBudgetAdmin } from './budgets.js';
 import { createDeletionAdmin } from './account-deletion.js';
 import { migrationWarnings, preserveHiddenSettings, validateTenant, initialUserKind, tenantFields, tenantModePayload, userModeLabel } from './tenants.js';
 import { createEgressAdmin } from './egress.js';
+import { createClientUpdates } from './client-updates.js';
 import { createExclusiveAdmin, exclusiveStatusLabel } from './exclusive.js';
 import { createAccountLogin } from './account-login.js';
 import { usageBatchOutcome } from './flows.js';
@@ -279,7 +280,8 @@ const exclusive = createExclusiveAdmin({
 const shopAdmin = createShopAdmin({ workspace: () => $('#workspace'), snapshot: () => state.snap, openModal, closeModal, dialogs, toast });
 // A session opened with the management key has no two-step codes.
 setVerifyHandler(createVerifier(() => !state.snap?.selfTenantId));
-const egress = createEgressAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, rerender: renderAll, refreshState });
+const egress = createEgressAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, refreshState });
+const clientUpdates = createClientUpdates({ workspace: $('#workspace'), openModal, closeModal, setModalLocked, toast });
 const budgets = createBudgetAdmin({
   workspace: $('#workspace'), openModal, closeModal, setModalLocked, preserveView, dialogs, toast, refreshState, openConfirmDialog, clock,
   openAudit() {
@@ -308,6 +310,7 @@ function resetWorkspace() {
   $('#deletion-alert-text').textContent = '';
   budgets.reset();
   egress.reset();
+  clientUpdates.close();
   shopAdmin.reset();
   setModalLocked(false);
   dialogs.forceClose();
@@ -538,9 +541,10 @@ $('#btn-refresh').addEventListener('click', async () => {
   const btn = $('#btn-refresh');
   setBusy(btn, true);
   if (state.tab === 'usage') loadUsage({ quota: true });
-  if (state.tab === 'audit') loadExitViews();
+  if (state.tab === 'audit' && state.auditSubTab === 'views') loadExitViews();
   egress.refresh();
   if (state.tab === 'shop') shopAdmin.reload();
+  if (state.tab === 'updates') clientUpdates.reload();
   await refreshState(false);
   setBusy(btn, false);
 });
@@ -556,6 +560,8 @@ const AUDIT_ACTIONS = {
   'exclusive.device_renew': '电脑上的登录续签', 'exclusive.device_fetch': '电脑取回登录', 'exclusive.device_lost': '电脑上的登录失效', 'exclusive.device_revoke': '撤销电脑上的登录',
   'exclusive.fault': '独享账号异常', 'exclusive.edit': '修改独享账号资料', 'exclusive.client_login': '修改独享登录方式', 'exclusive.signin_rules': '修改登录页识别规则',
   '创建租户': '创建用户', '更新租户': '更新用户',
+  'client_update.test': '推送客户端测试版', 'client_update.all': '客户端转为正式版', 'client_update.hold': '暂停推送客户端',
+  'tenant.insider': '修改内测用户', 'client_update.legacy': '修改旧版客户端限制',
   'egress.view_list': '查看设备列表的出口 IP', 'egress.view_current': '查看用户的当前出口 IP',
   'egress.view_history': '查看出口 IP 历史',
   'shop.order': '下单', 'shop.cancel': '取消订单', 'shop.complete': '完成人工服务', 'shop.reissue': '补发独享账号', 'shop.answer': '回复售后申请', 'shop.refund': '订单退款',
@@ -770,7 +776,7 @@ function drawPage() {
   for (const btn of document.querySelectorAll('[data-platform-only="true"]')) {
     btn.hidden = !isPlatform;
   }
-  if (!isPlatform && ['exclusive', 'accounts', 'tenants', 'pools', 'swaps', 'errors', 'usage', 'budgets', 'egress', 'shop'].includes(state.tab)) {
+  if (!isPlatform && ['exclusive', 'accounts', 'tenants', 'pools', 'swaps', 'errors', 'usage', 'budgets', 'egress', 'updates', 'shop'].includes(state.tab)) {
     state.tab = 'overview';
   }
   if (!isPlatform && state.auditSubTab === 'token') {
@@ -784,7 +790,7 @@ function drawPage() {
     ? `${attention} 个已删除账号的登录撤销尚未成功，请在 ChatGPT 设置中检查会话并退出所有设备。` : '';
   // Nav badges
   for (const btn of document.querySelectorAll('#sidebar-nav .nav__item')) {
-    btn.classList.toggle('is-active', btn.dataset.tab === ({ exclusive: 'accounts', egress: 'devices' }[state.tab] || state.tab));
+    btn.classList.toggle('is-active', btn.dataset.tab === ({ exclusive: 'accounts', egress: 'devices', updates: 'devices' }[state.tab] || state.tab));
   }
   const alerts = adminAlerts(snap);
   const alertEl = $('#nav-alert-count');
@@ -809,6 +815,7 @@ function drawPage() {
     pools: ['账号池', '新建账号池'],
     devices: ['设备', ''],
     egress: ['出口 IP', ''],
+    updates: ['客户端更新', ''],
     shop: ['商店', ''],
     grants: ['授权', '发放授权'],
     swaps: ['换号审批', ''],
@@ -832,6 +839,7 @@ function drawPage() {
   if (state.tab !== 'budgets') budgets.reset();
   if (state.tab !== 'shop') shopAdmin.close();
   if (state.tab !== 'devices' && state.tab !== 'egress') egress.close();
+  if (state.tab !== 'updates') clientUpdates.close();
   if (state.tab !== 'audit' || !isPlatform) clearExitViews();
   switch (state.tab) {
     case 'overview':
@@ -849,10 +857,13 @@ function drawPage() {
       break;
     case 'devices':
       drawDevices(ws, snap);
-      egress.list(snap);
+      if (isPlatform) egress.list(snap);
       break;
     case 'egress':
       egress.user(snap);
+      break;
+    case 'updates':
+      clientUpdates.show();
       break;
     case 'shop':
       shopAdmin.show();
@@ -1900,7 +1911,7 @@ function renderTenants(snap) {
                 const personal = t.userKind === 'exclusive';
                 return `<tr>
                   <td>
-                    <div class="cell-main">${esc(t.name)}${t.isAdmin ? ' <span class="badge badge--brand">管理员</span>' : ''}</div>
+                    <div class="cell-main">${esc(t.name)}${t.isAdmin ? ' <span class="badge badge--brand">管理员</span>' : ''}${t.insider ? ' <span class="badge badge--neutral">内测</span>' : ''}</div>
                     <div class="cell-sub">${t.username ? `<span class="mono">${esc(t.username)}</span>${personal ? '' : ' · '}` : ''}${personal ? '' : esc(t.planName)}</div>
                   </td>
                   <td>
@@ -2061,12 +2072,13 @@ function renderDevices(snap) {
     return `<div><span class="badge badge--brand">独享</span></div><div class="cell-sub">${email ? esc(email) : '未选择账号'}</div>`;
   };
 
-  const exits = egress.enabled;
+  const exits = snap.role === 'platform';
 
   return `
-    <div class="panel" data-exits="${exits}">
+    <div class="panel">
       <div class="panel__head">
         <h2 class="panel__title">设备</h2>
+        ${snap.role === 'platform' ? '<button type="button" class="btn btn--sm" data-goto-tab="updates">客户端更新</button>' : ''}
         ${exits ? '<button type="button" class="btn btn--sm" data-goto-tab="egress">出口 IP 记录</button>' : ''}
       </div>
       ${exits ? '<div id="exit-notes"></div>' : ''}
@@ -2224,7 +2236,7 @@ export function movePage(event, filters, load) {
 
 function renderAudit(snap, table = true) {
   if (!$('#audit-table-slot')) {
-    loadExitViews();
+    if (state.auditSubTab === 'views') loadExitViews();
     $('#workspace').innerHTML = `
       <div class="panel">
         <div class="panel__head">
@@ -2262,7 +2274,7 @@ function renderAudit(snap, table = true) {
     ${snap.role === 'platform' ? `<button type="button" class="segmented__item ${state.auditSubTab === 'token' ? 'is-active' : ''}" data-audit-sub="token">Token 历史</button>` : ''}
     <button type="button" class="segmented__item ${state.auditSubTab === 'audit' ? 'is-active' : ''}" data-audit-sub="audit">审计历史</button>
     <button type="button" class="segmented__item ${state.auditSubTab === 'swaps' ? 'is-active' : ''}" data-audit-sub="swaps">换号记录</button>
-    ${snap.role === 'platform' && (state.exitViews?.enabled || state.exitViews?.hasViews || state.exitViews?.error) ? `<button type="button" class="segmented__item ${views ? 'is-active' : ''}" data-audit-sub="views">出口 IP 查看记录</button>` : ''}
+    ${snap.role === 'platform' ? `<button type="button" class="segmented__item ${views ? 'is-active' : ''}" data-audit-sub="views">出口 IP 查看记录</button>` : ''}
   `;
   const bar = $('#audit-filters');
   if (bar.shown !== tabs) {
@@ -2283,21 +2295,16 @@ async function loadExitViews() {
   if (state.snap?.role !== 'platform') return;
   state.exitViewsController?.abort();
   const controller = state.exitViewsController = new AbortController();
-  const summary = state.auditSubTab !== 'views';
   let loaded;
   try {
-    loaded = await api.egressViews({ summary, signal: controller.signal });
-    if (!summary) loaded.hasViews = Boolean(loaded.views?.length);
+    loaded = await api.egressViews({ signal: controller.signal });
   } catch (err) {
-    loaded = [403, 404].includes(err.status) ? { enabled: false, hasViews: false } : { error: err.message };
+    loaded = { error: err.message };
   }
   if (controller.signal.aborted || state.snap?.role !== 'platform' || state.tab !== 'audit') return;
   state.exitViewsController = null;
   state.exitViews = loaded;
-  const gone = !loaded.enabled && !loaded.hasViews && !loaded.error && state.auditSubTab === 'views';
-  if (gone) state.auditSubTab = 'audit';
-  // Only the tab bar changes unless the views themselves are on screen.
-  renderAudit(state.snap, gone || state.auditSubTab === 'views');
+  if (state.auditSubTab === 'views') renderAuditTable(state.snap);
 }
 
 // The latest 200 views arrive at once, so they are searched here.
@@ -2582,6 +2589,12 @@ function openTenantModal(existing = null) {
             <span>同时具备平台管理员权限</span>
           </label>
         </div>
+        <div class="field">
+          <label class="checkbox-row">
+            <input type="checkbox" id="tf-insider" ${existing?.insider ? 'checked' : ''}>
+            <span>内测用户</span>
+          </label>
+        </div>
         <label class="checkbox-row" data-fields="exclusive">
           <input type="checkbox" role="switch" id="tf-auto-switch" ${existing?.exclusiveAutoSwitch ? 'checked' : ''}>
           <span>额度用完自动切换下一个账号</span>
@@ -2731,6 +2744,7 @@ function openTenantModal(existing = null) {
         swapDailyLimit: $('#tf-swap-limit').value.trim() === '' ? 3 : Math.max(0, Number($('#tf-swap-limit').value) || 0),
       }),
       isAdmin: $('#tf-admin').checked,
+      insider: $('#tf-insider').checked,
     };
     const unassigned = existing?.accessMode === 'single' && !existing.singleAccountId;
     if (payload.accessMode === 'single' && !payload.singleAccountId && !unassigned) {
@@ -2747,6 +2761,7 @@ function openTenantModal(existing = null) {
 
     if (userKind === 'exclusive' && blockers.length) return;
     if (existing && existing.isAdmin === payload.isAdmin && !self) delete payload.isAdmin;
+    if (existing && Boolean(existing.insider) === payload.insider) delete payload.insider;
     preserveHiddenSettings(payload, existing);
     const problem = validateTenant(payload, self);
     if (problem) return dialogs.announce(problem);

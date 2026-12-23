@@ -80,7 +80,7 @@ func (e *egressEnv) reopen(change func(*EgressConfig)) {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	cfg := EgressConfig{Store: e.es, Enabled: true, Source: source,
+	cfg := EgressConfig{Store: e.es, Source: source,
 		Entries: map[egress.Family]string{egress.V4: "https://v4.accts.test", egress.V6: "https://v6.accts.test"}}
 	if change != nil {
 		change(&cfg)
@@ -751,66 +751,44 @@ func TestAgentLeavesWithoutAGap(t *testing.T) {
 	d.history(egress.V4, "first 0-0 "+exitA4+", restart 100-100 "+exitA4)
 }
 
-func TestObservationSwitchedOff(t *testing.T) {
+// Without an entry the server runs, but never looks as if it recorded.
+func TestObservationWithoutEntry(t *testing.T) {
 	e := newEgressEnv(t)
 	d := e.primary().begin(false)
 	d.send(1, exitA4, "204")
-	for name, change := range map[string]func(*EgressConfig){
-		"flag":       func(c *EgressConfig) { c.Enabled = false },
-		"no entries": func(c *EgressConfig) { c.Entries = nil },
-	} {
-		e.reopen(change)
-		in := d.valid(egress.V4, 2, exitB4)
+	pages := []string{"/api/admin/egress/current?deviceIds=" + d.id, "/api/admin/egress/history?tenantId=" + e.device.TenantID}
+	broken := func(name, problem string) {
+		t.Helper()
+		for _, path := range pages {
+			if out, _ := e.admin(path, 200); !strings.Contains(fmt.Sprint(out["problem"]), problem) || out["serverTime"] == "" || out["devices"] != nil || out["records"] != nil {
+				t.Fatalf("%s: %s: %v", name, path, out)
+			}
+		}
 		var off egress.SessionResponse
 		if err := json.Unmarshal(d.post(egress.SessionPath, egress.SessionRequest{Session: d.Session}, 200), &off); err != nil || off.Enabled || off.RetryAfterMs != 600000 || off.Entries != nil {
 			t.Fatalf("%s: %+v, %v", name, off, err)
 		}
-		e.refused(in, "401 ticket")
-		for _, path := range []string{"/api/admin/egress/current?deviceIds=" + d.id, "/api/admin/egress/history?tenantId=" + e.device.TenantID, "/api/admin/egress/views"} {
-			if out, _ := e.admin(path, 200); out["enabled"] != false || out["devices"] != nil || out["records"] != nil {
-				t.Fatalf("%s: %s: %v", name, path, out)
-			}
+		// Who has looked at addresses stays on record.
+		if out, header := e.admin("/api/admin/egress/views", 200); len(out["views"].([]any)) != 1 || !strings.Contains(header.Get("Cache-Control"), "no-store") {
+			t.Fatalf("%s: %v", name, out)
 		}
 	}
-	// Not configured at all, as on a server without this feature.
+	e.admin(pages[0], 200)
+
+	e.reopen(func(c *EgressConfig) { c.Entries = nil })
+	in := d.valid(egress.V4, 2, exitB4)
+	broken("no entry", "没有配置观测入口，出口 IP 没有在记录")
+	e.refused(in, "401 ticket")
+
+	e.Server.egress = newEgressServer(&EgressConfig{Entries: map[egress.Family]string{egress.V4: "https://v4.accts.test"}})
+	broken("no database", "观测库无法打开，出口 IP 没有在记录")
+
+	// Not configured at all, as in tests of other parts.
 	e.Server.egress = nil
-	if out, _ := e.admin("/api/admin/egress/views", 200); out["enabled"] != false || len(out["views"].([]any)) != 0 {
-		t.Fatalf("unconfigured: %+v", out)
-	}
-	d.post(egress.SessionPath, egress.SessionRequest{}, 200)
+	broken("no configuration", "没有配置观测入口")
 	d.post(egress.EndPath, egress.EndRequest{Session: "es_1"}, 200)
-	e.admin("/api/admin/egress/current?deviceIds="+d.id, 200)
 	d.post("/agent/v1/logout", map[string]any{}, 200)
 	e.RunEgress(t.Context())
-
-	// Wanted, but the database could not be opened.
-	e.Server.egress = newEgressServer(&EgressConfig{Enabled: true, Entries: map[egress.Family]string{egress.V4: "https://v4.accts.test"}})
-	if out, _ := e.admin("/api/admin/egress/current?deviceIds="+d.id, 200); out["enabled"] != true || out["problem"] == "" || out["devices"] != nil {
-		t.Fatalf("broken store: %v", out)
-	}
-}
-
-func TestEgressViewsSurviveSwitchOff(t *testing.T) {
-	e := newEgressEnv(t)
-	status := func(enabled, anyViews bool) {
-		t.Helper()
-		out, header := e.admin("/api/admin/egress/views?summary=1", 200)
-		if len(out) != 2 || out["enabled"] != enabled || out["hasViews"] != anyViews || !strings.Contains(header.Get("Cache-Control"), "no-store") {
-			t.Fatalf("expected only enabled=%t and hasViews=%t, got %v, %v", enabled, anyViews, out, header)
-		}
-	}
-	status(true, false)
-	e.reopen(func(c *EgressConfig) { c.Enabled = false })
-	status(false, false)
-	e.reopen(nil)
-	e.admin("/api/admin/egress/current?deviceIds="+e.device.ID, 200)
-	status(true, true)
-	e.reopen(func(c *EgressConfig) { c.Enabled = false })
-	status(false, true)
-	off, _ := e.admin("/api/admin/egress/views", 200)
-	if off["enabled"] != false || len(off["views"].([]any)) != 1 {
-		t.Fatalf("past views must remain available: %v", off)
-	}
 }
 
 func TestOneFamilyWithoutEntry(t *testing.T) {
@@ -1090,7 +1068,7 @@ func TestEveryAccessLeavesARecord(t *testing.T) {
 	e.web("", "/api/admin/egress/views", 401)
 	views, _ := e.web("first-session", "/api/admin/egress/views", 200)
 	latest := views["views"].([]any)[0].(map[string]any)
-	if views["enabled"] != true || len(views["views"].([]any)) != 5 || latest["action"] != "egress.view_history" || latest["detail"] != "已拒绝" || latest["targetId"] != d.id || latest["at"] == "" {
+	if len(views["views"].([]any)) != 5 || latest["action"] != "egress.view_history" || latest["detail"] != "已拒绝" || latest["targetId"] != d.id || latest["at"] == "" {
 		t.Fatalf("listed views: %v", views)
 	}
 	snap, err := e.store.BuildSnapshot("platform", "", "", func(string) bool { return false })

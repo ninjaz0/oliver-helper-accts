@@ -185,6 +185,24 @@ func (c *signinController) waiting(ctx context.Context) (ids []string) {
 	return ids
 }
 
+func (c *signinController) running() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cancel != nil
+}
+
+// makeWay ends a sign-in for an update, if it has to. It reports whether none
+// runs any more. On Windows, its window is another process of this program.
+func (c *signinController) makeWay(force bool) bool {
+	if !force {
+		return !c.running() && signinRemoved(0)
+	}
+	if c.running() {
+		c.stop()
+	}
+	return signinRemoved(5 * time.Second)
+}
+
 // stop cancels a sign-in, or clears the outcome of the last one.
 func (c *signinController) stop() {
 	c.mu.Lock()

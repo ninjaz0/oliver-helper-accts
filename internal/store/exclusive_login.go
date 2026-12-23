@@ -21,7 +21,7 @@ const (
 
 	clientLoginModeSQL = `COALESCE((SELECT CAST(value AS TEXT) FROM meta WHERE key='client_login'),'off')`
 	// clientLoginSQL is true for a user (alias t) whose computers sign in.
-	clientLoginSQL = `(CASE ` + clientLoginModeSQL + ` WHEN 'on' THEN 1 WHEN 'test' THEN t.client_login ELSE 0 END)=1`
+	clientLoginSQL = `(CASE ` + clientLoginModeSQL + ` WHEN 'on' THEN 1 WHEN 'test' THEN t.insider ELSE 0 END)=1`
 )
 
 // How a card reaches one computer.
@@ -111,8 +111,8 @@ func (a *ExclusiveCard) usable() error {
 
 type ClientLoginSettings struct {
 	Mode string `json:"mode"`
-	// Testers are the users that take part while the mode is test.
-	Testers []string `json:"testers"`
+	// Insiders is how many users would take part while the mode is test.
+	Insiders int `json:"insiders"`
 	// Rules replace the ones that clients were built with, empty for none.
 	Rules string `json:"rules"`
 	// Waiting cards can only be sold while the switch is on.
@@ -122,14 +122,8 @@ type ClientLoginSettings struct {
 func (s *Store) ClientLoginSettings() (ClientLoginSettings, error) {
 	out := ClientLoginSettings{}
 	err := s.db.QueryRow(`SELECT `+clientLoginModeSQL+`,COALESCE((SELECT CAST(value AS TEXT) FROM meta WHERE key='signin_rules'),''),
- (SELECT count(*) FROM exclusive_accounts WHERE tenant_id IS NULL AND generation=0 AND plan_type<>'' AND fault='')`).Scan(&out.Mode, &out.Rules, &out.Unverified)
-	if err != nil {
-		return out, err
-	}
-	out.Testers, err = s.queryIDs(`SELECT id FROM tenants WHERE client_login=1 ORDER BY created_at`)
-	if out.Testers == nil {
-		out.Testers = []string{}
-	}
+ (SELECT count(*) FROM exclusive_accounts WHERE tenant_id IS NULL AND generation=0 AND plan_type<>'' AND fault=''),
+ (SELECT count(*) FROM tenants WHERE insider=1 AND user_kind='exclusive' AND status='active')`).Scan(&out.Mode, &out.Rules, &out.Unverified, &out.Insiders)
 	return out, err
 }
 
@@ -140,9 +134,9 @@ func setMetaTx(tx *sql.Tx, key, value string) error {
 
 // SetClientLogin changes who signs in on their own computer. Sign-ins that
 // exist go on until their service ends.
-func (s *Store) SetClientLogin(mode string, testers []string, actor string) error {
+func (s *Store) SetClientLogin(mode, actor string) error {
 	if mode != ClientLoginOff && mode != ClientLoginTest && mode != ClientLoginOn {
-		return fmt.Errorf("%w: 请选择关闭、仅试用用户或全部", ErrInvalid)
+		return fmt.Errorf("%w: 请选择关闭、仅内测用户或全部", ErrInvalid)
 	}
 	s.exclusiveMu.Lock()
 	defer s.exclusiveMu.Unlock()
@@ -154,17 +148,7 @@ func (s *Store) SetClientLogin(mode string, testers []string, actor string) erro
 	if err = setMetaTx(tx, "client_login", mode); err != nil {
 		return err
 	}
-	if testers != nil {
-		if _, err = tx.Exec(`UPDATE tenants SET client_login=0 WHERE client_login=1`); err != nil {
-			return err
-		}
-		for _, id := range testers {
-			if err = requireOne(tx.Exec(`UPDATE tenants SET client_login=1 WHERE id=? AND user_kind='exclusive'`, id)); err != nil {
-				return fmt.Errorf("%w: 试用名单里只能是独享用户", ErrInvalid)
-			}
-		}
-	}
-	name := map[string]string{ClientLoginOff: "关闭", ClientLoginTest: "仅试用用户", ClientLoginOn: "全部"}[mode]
+	name := map[string]string{ClientLoginOff: "关闭", ClientLoginTest: "仅内测用户", ClientLoginOn: "全部"}[mode]
 	if err = s.recordAuditTx(tx, "", actor, "exclusive.client_login", "settings", "client_login", "在用户电脑上登录："+name, s.Now().Unix()); err != nil {
 		return err
 	}
@@ -247,6 +231,7 @@ func (DeviceLoginInput) GoString() string { return "[REDACTED DeviceLoginInput]"
 
 // StartDeviceLogin authorizes a sign-in on a computer and says what it needs.
 type DeviceLoginStart struct {
+	Flow                      string
 	Email, Plan, Inbox, Rules string
 }
 
@@ -256,6 +241,10 @@ func (DeviceLoginStart) GoString() string { return "[REDACTED DeviceLoginStart]"
 // maxFaults is how often OpenAI may refuse an account in a row. Trying on
 // could lock it.
 const maxFaults = 2
+
+// signinLife is how long after its start the result of a sign-in counts. A
+// computer gives up after 15 minutes.
+const signinLife = 60 * 60
 
 func (s *Store) StartDeviceLogin(tenant, device, card string) (DeviceLoginStart, error) {
 	var out DeviceLoginStart
@@ -280,8 +269,15 @@ func (s *Store) StartDeviceLogin(tenant, device, card string) (DeviceLoginStart,
 	if err != nil {
 		return out, err
 	}
-	out.Email, out.Plan, out.Inbox = a.Email, a.PlanType, p.Inbox
-	if err = s.recordAuditTx(tx, tenant, DeviceOwner(device), "exclusive.login_start", "exclusive", card, "电脑开始登录账号", s.Now().Unix()); err != nil {
+	now := s.Now().Unix()
+	out.Flow, out.Email, out.Plan, out.Inbox = NewID("sgn"), a.Email, a.PlanType, p.Inbox
+	if _, err = tx.Exec(`DELETE FROM exclusive_signins WHERE began_at<=?`, now-signinLife); err != nil {
+		return out, err
+	}
+	if _, err = tx.Exec(`INSERT INTO exclusive_signins(flow,card_id,device_id,turn,began_at) SELECT ?,id,?,signin_turn,? FROM exclusive_accounts WHERE id=?`, out.Flow, device, now, card); err != nil {
+		return out, err
+	}
+	if err = s.recordAuditTx(tx, tenant, DeviceOwner(device), "exclusive.login_start", "exclusive", card, "电脑开始登录账号", now); err != nil {
 		return out, err
 	}
 	return out, tx.Commit()
@@ -377,7 +373,7 @@ func (s *Store) SaveDeviceLogin(tenant, device, card string, in DeviceLoginInput
 	if in.PasswordRefused {
 		note = "OpenAI 没有接受密码，这次用邮箱验证码登录"
 	}
-	if _, err = tx.Exec(`UPDATE exclusive_accounts SET plan_type=?,verified_at=CASE WHEN verified_at=0 THEN ? ELSE verified_at END,fault='',fault_at=0,fault_count=0,login_note=? WHERE id=?`, plan, now, note, card); err != nil {
+	if _, err = tx.Exec(`UPDATE exclusive_accounts SET plan_type=?,verified_at=CASE WHEN verified_at=0 THEN ? ELSE verified_at END,fault='',fault_at=0,fault_count=0,login_note=?,signin_turn=signin_turn+1 WHERE id=?`, plan, now, note, card); err != nil {
 		return err
 	}
 	if err = resumeOrderTx(tx, card, now); err != nil {
@@ -389,8 +385,11 @@ func (s *Store) SaveDeviceLogin(tenant, device, card string, in DeviceLoginInput
 	return s.commitExclusive(tx, tenant, "", true)
 }
 
+// ownLoginTx finds a computer's login. What becomes of it counts while its card
+// waits for the administrator as well: that decides what goes on afterwards.
 func (s *Store) ownLoginTx(tx *sql.Tx, tenant, device, card string) (id string, version int64, fp, account, user string, err error) {
-	if _, err = ownedExclusiveTx(tx, tenant, device, card, s.Now().Unix()); err != nil {
+	if a, e := ownedExclusiveTx(tx, tenant, device, card, s.Now().Unix()); e != nil && a.Status != "fault" {
+		err = e
 		return
 	}
 	err = tx.QueryRow(`SELECT id,version,rt_fingerprint,chatgpt_account_id,chatgpt_user_id FROM exclusive_logins WHERE card_id=? AND device_id=? AND state='active'`, card, device).
@@ -443,6 +442,11 @@ func (s *Store) replaceTokens(tenant, device, card string, in DeviceLoginInput, 
 	}
 	if err = requireOne(tx.Exec(`UPDATE exclusive_logins SET version=?,enc_tokens=?,rt_fingerprint=?,at_expires_at=?,uploaded_at=?,used_at=? WHERE id=? AND version=?`,
 		in.Version, sealed, fp, in.ATExpiresAt, now, now, id, version)); err != nil {
+		return err
+	}
+	// OpenAI renewed it, so the account was not gone before it was taken out of
+	// use, whatever another computer said.
+	if _, err = tx.Exec(`UPDATE shop_orders SET paused_at=max(paused_at,(SELECT fault_at FROM exclusive_accounts WHERE id=?1)) WHERE card_id=?1 AND status='aftersale' AND reissue=0`, card); err != nil {
 		return err
 	}
 	if err = s.recordAuditTx(tx, tenant, actor, "exclusive.device_renew", "exclusive", card, fmt.Sprintf("电脑上的登录已续签，第 %d 次", in.Version-1), now); err != nil {
@@ -516,7 +520,9 @@ func (s *Store) LoseDeviceLogin(tenant, device, card string, version int64) erro
 // SaveDeviceQuota takes a reading that a computer made with its own login. It
 // reports whether the subscription looks wrong. The caller then asks OpenAI
 // itself, because a computer can report anything.
-func (s *Store) SaveDeviceQuota(tenant, device, card, plan string, q QuotaSnapshot, problem string) (suspicious bool, err error) {
+// readAt is when it was made, 0 for now: readings of several computers can
+// arrive in another order.
+func (s *Store) SaveDeviceQuota(tenant, device, card, plan string, q QuotaSnapshot, problem string, readAt int64) (suspicious bool, err error) {
 	now := s.Now().Unix()
 	s.exclusiveMu.Lock()
 	defer s.exclusiveMu.Unlock()
@@ -532,6 +538,12 @@ func (s *Store) SaveDeviceQuota(tenant, device, card, plan string, q QuotaSnapsh
 	if a.Login != LoginDevice {
 		return false, conflict("login_ended", "这台电脑的登录已结束，请重新登录")
 	}
+	if readAt <= 0 || readAt > now {
+		readAt = now
+	}
+	if readAt < a.sampledAt {
+		return false, nil // a newer one is known
+	}
 	var windows []ExclusiveWindow
 	problem = strings.TrimSpace(problem)
 	if problem == "" {
@@ -543,7 +555,7 @@ func (s *Store) SaveDeviceQuota(tenant, device, card, plan string, q QuotaSnapsh
 	} else if r := []rune(problem); len(r) > 60 {
 		problem = string(r[:60])
 	}
-	if err = a.saveReadingTx(tx, windows, s.sanitizeText(problem), now); err != nil {
+	if err = a.saveReadingTx(tx, windows, s.sanitizeText(problem), readAt, now); err != nil {
 		return false, err
 	}
 	if _, err = tx.Exec(`UPDATE exclusive_logins SET used_at=? WHERE card_id=? AND device_id=? AND state='active'`, now, card, device); err != nil {
@@ -579,8 +591,9 @@ var lostFaults = map[string]bool{"blocked": true, "missing": true, "plan": true}
 
 // FailDeviceLogin records that an account cannot be signed in to. A card that
 // has never worked is replaced on the spot, once per order. One that worked and
-// is gone waits for the administrator, and its clock stops.
-func (s *Store) FailDeviceLogin(tenant, device, card, fault string) (FaultOutcome, error) {
+// is gone waits for the administrator, and its clock stops. flow names the
+// sign-in, see StartDeviceLogin.
+func (s *Store) FailDeviceLogin(tenant, device, card, flow, fault string) (FaultOutcome, error) {
 	note, known := faultNotes[fault]
 	if !known {
 		return FaultOutcome{}, fmt.Errorf("%w: 不认识的失败原因", ErrInvalid)
@@ -593,7 +606,20 @@ func (s *Store) FailDeviceLogin(tenant, device, card, fault string) (FaultOutcom
 	}
 	defer s.rollbackTx(tx)
 	now, actor := s.Now().Unix(), DeviceOwner(device)
+	var current bool
+	var began int64
+	err = tx.QueryRow(`SELECT n.turn=x.signin_turn,n.began_at FROM exclusive_signins n JOIN exclusive_accounts x ON x.id=n.card_id
+ WHERE n.flow=? AND n.card_id=? AND n.device_id=? AND n.began_at>?`, flow, card, device, now-signinLife).Scan(&current, &began)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && !current {
+		return FaultOutcome{}, conflict("flow_missing", "账号状态已变化，请重新点「一键上号」")
+	}
+	if err != nil {
+		return FaultOutcome{}, err
+	}
 	a, err := s.signinCardTx(tx, tenant, device, card)
+	if a.Status == "expired" && a.VerifiedAt != "" && lostFaults[fault] {
+		return s.failLateTx(tx, a, device, fault, began, now)
+	}
 	if err != nil {
 		return FaultOutcome{}, err
 	}
@@ -605,15 +631,9 @@ func (s *Store) FailDeviceLogin(tenant, device, card, fault string) (FaultOutcom
 		if _, err = tx.Exec(`UPDATE exclusive_accounts SET fault=?,fault_at=?,fault_count=fault_count+1,login_note=? WHERE id=?`, fault, now, note, card); err != nil {
 			return out, err
 		}
-		// Its owner lost the time since this computer's login ended, unless the
-		// account worked somewhere after that.
-		var lost, worked int64
-		if err = tx.QueryRow(`SELECT COALESCE(max(CASE WHEN device_id=? AND state='broken' THEN lost_at END),0),COALESCE(max(created_at),0) FROM exclusive_logins WHERE card_id=?`, device, card).Scan(&lost, &worked); err != nil {
+		since, err := lostSinceTx(tx, a, device, now)
+		if err != nil {
 			return out, err
-		}
-		since := now
-		if lost > 0 {
-			since = min(max(lost, worked, a.sampledAt), now)
 		}
 		if err = pauseOrderTx(tx, card, note, since, now); err != nil {
 			return out, err
@@ -662,6 +682,50 @@ func (s *Store) FailDeviceLogin(tenant, device, card, fault string) (FaultOutcom
 		out.Outcome = FaultReplaced
 	}
 	return out, s.commitExclusive(tx, tenant, "", true)
+}
+
+// lostSinceTx tells since when the owner of a card that is gone could not use it:
+// since this computer's login ended, or since the card last proved to work
+// anywhere after that. Without such an end it is now.
+func lostSinceTx(tx *sql.Tx, a ExclusiveCard, device string, now int64) (int64, error) {
+	var lost, worked int64
+	err := tx.QueryRow(`SELECT COALESCE(max(CASE WHEN device_id=? THEN lost_at END),0),COALESCE(max(uploaded_at),0) FROM exclusive_logins WHERE card_id=? AND tenant_id=?`, device, a.ID, a.TenantID).Scan(&lost, &worked)
+	if err != nil || lost == 0 {
+		return now, err
+	}
+	return min(max(lost, worked, a.sampledAt, a.AuthorizedAt), now), nil
+}
+
+// failLateTx keeps the time that was left when a card was lost before its
+// service ended, although OpenAI's word on it came after the end. The server
+// must have known the loss, and the sign-in must have begun, before the end.
+// Both are times of the server, so nobody can claim them later.
+func (s *Store) failLateTx(tx *sql.Tx, a ExclusiveCard, device, fault string, began, now int64) (FaultOutcome, error) {
+	over := conflict("card_over", "这个账号的服务已结束")
+	since, err := lostSinceTx(tx, a, device, now)
+	if err != nil {
+		return FaultOutcome{}, err
+	}
+	var id string
+	err = tx.QueryRow(`UPDATE shop_orders SET status='aftersale',paused_at=?1,closed_at=0 WHERE card_id=?2 AND tenant_id=?3 AND effect='exclusive' AND parent_id=''
+ AND status IN ('active','ended') AND ends_at>?1 AND ends_at>?4 RETURNING id`, since, a.ID, a.TenantID, began).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return FaultOutcome{}, over
+	}
+	if err != nil {
+		return FaultOutcome{}, err
+	}
+	note := faultNotes[fault]
+	if _, err = tx.Exec(`UPDATE exclusive_accounts SET fault=?,fault_at=?,fault_count=fault_count+1,login_note=?,ends_at=? WHERE id=?`, fault, now, note, int64(stockEndsAt), a.ID); err != nil {
+		return FaultOutcome{}, err
+	}
+	if err = orderEventTx(tx, id, OrderAftersale, "system", note+"，到期前已失效，剩余时间已保留", now); err != nil {
+		return FaultOutcome{}, err
+	}
+	if err = s.recordAuditTx(tx, a.TenantID, DeviceOwner(device), "exclusive.login_failed", "exclusive", a.ID, note, now); err != nil {
+		return FaultOutcome{}, err
+	}
+	return FaultOutcome{Outcome: FaultManual}, s.commitExclusive(tx, a.TenantID, "", true)
 }
 
 // deliverWaitingTx serves one order at once if it is next in line.
@@ -798,7 +862,7 @@ func (s *Store) EditExclusive(id string, in ExclusiveEdit, actor string) error {
 	if sealed, err = s.vault.SealExclusiveProfile(id, a.Email, p); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`UPDATE exclusive_accounts SET enc_profile=?,has_inbox=?,plan_type=?,fault='',fault_at=0,fault_count=0,login_note='' WHERE id=?`, sealed, p.Inbox != "", plan, id); err != nil {
+	if _, err = tx.Exec(`UPDATE exclusive_accounts SET enc_profile=?,has_inbox=?,plan_type=?,fault='',fault_at=0,fault_count=0,login_note='',signin_turn=signin_turn+1 WHERE id=?`, sealed, p.Inbox != "", plan, id); err != nil {
 		return err
 	}
 	detail := "已清除登录失败的记录"
@@ -814,8 +878,8 @@ func (s *Store) EditExclusive(id string, in ExclusiveEdit, actor string) error {
 		if _, err = tx.Exec(`UPDATE exclusive_accounts SET tenant_id=NULL,ends_at=?,service_started_at=0,verified_at=0,quota_json='',quota_updated_at=0,quota_error='',sample_id='' WHERE id=?`, int64(stockEndsAt), id); err != nil {
 			return err
 		}
-	} else if owner != "" && a.computers {
-		// The login on a computer survived the trouble.
+	} else if owner != "" && (a.computers || a.serverReady()) {
+		// A login survived the trouble, so the card is in use from now on.
 		if err = resumeOrderTx(tx, id, now); err != nil {
 			return err
 		}
@@ -1059,7 +1123,7 @@ func (s *Store) SaveOwnQuota(l OwnLogin, q QuotaSnapshot, problem string) error 
 	if err != nil {
 		return err
 	}
-	if err = a.saveReadingTx(tx, windows, cmp.Or(problem, reason), now); err != nil {
+	if err = a.saveReadingTx(tx, windows, cmp.Or(problem, reason), now, now); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1067,7 +1131,7 @@ func (s *Store) SaveOwnQuota(l OwnLogin, q QuotaSnapshot, problem string) error 
 
 // saveReadingTx stores what a computer's login has shown. a is the card before
 // that.
-func (a *ExclusiveCard) saveReadingTx(tx *sql.Tx, windows []ExclusiveWindow, problem string, now int64) error {
+func (a *ExclusiveCard) saveReadingTx(tx *sql.Tx, windows []ExclusiveWindow, problem string, readAt, now int64) error {
 	var due int64
 	sample, raw := "", ""
 	if problem == "" {
@@ -1075,10 +1139,10 @@ func (a *ExclusiveCard) saveReadingTx(tx *sql.Tx, windows []ExclusiveWindow, pro
 		if err != nil {
 			return err
 		}
-		sample, raw, due = NewID("sample"), string(encoded), a.nextReading(windows, now)
+		sample, raw, due = NewID("sample"), string(encoded), a.nextReading(windows, readAt)
 	}
 	return requireOne(tx.Exec(`UPDATE exclusive_accounts SET quota_error=?1,sample_id=?2,checked_at=?3,quota_due_at=?4,
- quota_json=CASE WHEN ?2<>'' THEN ?5 ELSE quota_json END,quota_updated_at=CASE WHEN ?2<>'' THEN ?3 ELSE quota_updated_at END WHERE id=?6`, problem, sample, now, due, raw, a.ID))
+ quota_json=CASE WHEN ?2<>'' THEN ?5 ELSE quota_json END,quota_updated_at=CASE WHEN ?2<>'' THEN ?7 ELSE quota_updated_at END WHERE id=?6`, problem, sample, now, due, raw, a.ID, readAt))
 }
 
 // RenewOwnLogin stores what the server got when it renewed a computer's login
