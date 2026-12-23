@@ -1510,6 +1510,7 @@ dialog.modal.is-leaving {
 }
 
 /* Toasts. A click goes through to what is below, see settle() in format.js. */
+.toast-live { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
 .toast-region {
   --lift: 0px;
   position: fixed;

@@ -158,6 +158,7 @@ export function createVerifier(byKey) {
         <p class="field__hint">涉及资金、价格或密码的操作需要重新验证，10 分钟内有效。</p>
         ${key ? field('verify-value', '管理密钥', 'type="password" autocomplete="off"') : field('verify-value', '两步验证码', codeAttrs)}
         ${failure}</form></div>
+      <div class="toast-live" aria-live="polite"></div>
       <div class="modal__foot"><button type="button" class="btn" data-cancel>取消</button>
         <button type="submit" form="verify-form" class="btn btn--primary">验证并继续</button></div>`;
     let finished = false;
@@ -166,6 +167,7 @@ export function createVerifier(byKey) {
       finished = true;
       open = undefined;
       input.value = '';
+      dialog.querySelector('.toast-live').replaceChildren();
       fadeAway(dialog);
       dialog.close();
       dialog.remove();

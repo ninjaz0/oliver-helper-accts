@@ -465,3 +465,34 @@ test('a repeated toast avoids the front dialog instead of the one below it', asy
     return box.height > 0 && box.bottom < foot.querySelector('button').getBoundingClientRect().top;
   }), true);
 });
+
+test('status and alert messages are accessible inside the active modal without moving focus', async () => {
+  await setupToasts();
+  await page.evaluate(() => {
+    controller.open({ title: '设置', bodyHTML: '<input autofocus id="draft">' });
+    toast('已保存', 'success');
+    toast('请重试', 'error');
+  });
+  const dialog = page.locator('dialog[open]');
+  assert.equal(await dialog.getByRole('status').filter({ hasText: '已保存' }).count(), 1);
+  assert.equal(await dialog.getByRole('alert').filter({ hasText: '请重试' }).count(), 1);
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'draft');
+  if (browser.browserType().name() === 'chromium') {
+    const session = await page.context().newCDPSession(page);
+    const { nodes } = await session.send('Accessibility.getFullAXTree');
+    const spoken = nodes.filter(n => !n.ignored && n.role.value === 'StaticText').map(n => n.name.value);
+    assert.deepEqual(spoken.filter(text => ['已保存', '请重试'].includes(text)), ['已保存', '请重试']);
+  }
+  await page.evaluate(async () => {
+    const { createVerifier } = await import('/session.js');
+    createVerifier(() => true)();
+    toast('请重试', 'error');
+  });
+  assert.equal(await dialog.last().getByRole('alert').filter({ hasText: '请重试' }).count(), 1);
+  await page.evaluate(() => {
+    document.querySelector('[data-cancel]').click();
+    controller.close();
+    controller.open({ title: '新窗口' });
+  });
+  assert.doesNotMatch(await dialog.innerText(), /已保存|请重试/);
+});

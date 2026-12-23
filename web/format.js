@@ -434,7 +434,7 @@ function settle(container, layer) {
 }
 
 export function createToaster(container) {
-  function position() {
+  function present(el) {
     const dialog = document.activeElement?.closest?.('dialog[open]') ?? [...document.querySelectorAll('dialog[open]')].at(-1);
     // A verifier can open over the first dialog while a message is still up.
     if (dialog && container.showPopover) {
@@ -443,10 +443,21 @@ export function createToaster(container) {
       container.showPopover();
     }
     if (container.getBoundingClientRect) settle(container, dialog || document);
+    // showModal makes the page inaccessible even when its popover is visible.
+    // Keep these announcements separate from the dialog's own pending state.
+    const live = dialog?.querySelector('.toast-live');
+    el.notice?.remove();
+    if (live) {
+      el.notice = document.createElement('span');
+      el.notice.setAttribute('role', el.getAttribute('role'));
+      el.notice.textContent = el.textContent;
+      live.append(el.notice);
+    }
   }
   function leave(el) {
     if (el.dataset.leaving) return;
     el.dataset.leaving = 'true';
+    el.notice?.remove();
     const gone = () => flip(container, () => el.remove(), '.toast');
     if (still()) { gone(); return; }
     el.animate([{ opacity: 0, transform: 'translateY(4px)' }], { ...timing(1, 'exit'), fill: 'forwards' }).onfinish = gone;
@@ -455,13 +466,13 @@ export function createToaster(container) {
     if (!container) return;
     // The same message again: the one on screen stays longer.
     const same = [...container.children || []].find(el => el.textContent === message && !el.dataset.leaving);
-    if (same) { same.hold?.(); position(); pop(same); return; }
+    if (same) { same.hold?.(); present(same); pop(same); return; }
     const el = document.createElement('div');
     el.className = `toast toast--${kind || 'info'}`;
     el.setAttribute('role', kind === 'error' ? 'alert' : 'status');
     el.textContent = message;
     flip(container, () => container.appendChild(el), '.toast');
-    position();
+    present(el);
     enter(el, { y: container.dataset?.place === 'top' ? -12 : 12 });
     // What went wrong takes longer to read.
     let timer;

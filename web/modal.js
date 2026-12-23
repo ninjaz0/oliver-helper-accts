@@ -15,6 +15,10 @@ export function createModalController(els, opts = {}) {
   live.setAttribute('role', 'status');
   live.setAttribute('aria-live', 'polite');
   live.tabIndex = -1;
+  const notices = doc.createElement('div');
+  notices.classList.add('toast-live');
+  notices.setAttribute('aria-live', 'polite');
+  dialog.insertBefore(notices, foot);
   const check = doc.createElement('button');
   check.type = 'button';
   check.className = 'btn modal__check';
@@ -82,6 +86,7 @@ export function createModalController(els, opts = {}) {
     phase('ready', '');
     current = null;
     previous.taskController?.abort();
+    notices.replaceChildren();
     if (dialog.open && !keepOpen) {
       if (restore) fadeAway(dialog);
       dialog.close();
