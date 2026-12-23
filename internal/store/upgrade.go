@@ -214,6 +214,13 @@ func (s *Store) upgrade060(tx *sql.Tx) error {
 	if err := s.migrateExclusiveAuto(tx, now); err != nil {
 		return err
 	}
+	// Older servers left purchases waiting even after a refund was requested.
+	// A refused refund restores the balance, never the purchase.
+	if _, err := tx.Exec(`UPDATE topup_purchases SET status='failed',reason='这笔充值已申请退款'
+ WHERE status='waiting' AND (topup_no IN (SELECT no FROM topups WHERE status IN ('refunding','refunded'))
+ OR topup_no IN (SELECT ref FROM wallet_entries WHERE kind='topup_refund'))`); err != nil {
+		return err
+	}
 	// What the open payments are for, as far as the product is still the same.
 	if _, err := tx.Exec(`UPDATE topup_purchases SET (effect,plan,days,rebate_bp)=(SELECT p.effect,p.plan,p.days,
  CASE WHEN p.rebate_bp<0 THEN COALESCE((SELECT value FROM shop_settings WHERE key='rebate_bp'),1000) ELSE p.rebate_bp END FROM shop_products p WHERE p.id=product_id)
