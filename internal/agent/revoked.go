@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
@@ -36,11 +38,12 @@ func (c *Core) deviceRevoked(ctx context.Context, grant string) bool {
 		return false
 	}
 	defer res.Body.Close()
-	// A gateway may also return a JSON 401. Match only the complete response
-	// emitted by the receipt endpoint, including its no-cache policy. A
+	// A gateway may also return a JSON 401. Match only the complete answer of
+	// the receipt endpoint, see TestAnswerToARevokedComputer of the server. A
 	// truncated body or a second JSON value cannot authorize local cleanup.
 	const answer = `{"error":"设备未登录或已被吊销"}`
-	if res.StatusCode != http.StatusUnauthorized || res.Header.Get("Content-Type") != "application/json; charset=utf-8" || res.Header.Get("Cache-Control") != "no-store" {
+	kind, _, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
+	if err != nil || kind != "application/json" || res.StatusCode != http.StatusUnauthorized || !strings.Contains(res.Header.Get("Cache-Control"), "no-store") {
 		return false
 	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, 4097))
