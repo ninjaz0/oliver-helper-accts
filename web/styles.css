@@ -804,7 +804,6 @@ tbody tr:hover td {
 }
 .exclusive-card > .cell-sub { margin-top: auto; }
 .exclusive-card .cell-sub { color: var(--ink-secondary); }
-.empty__desc.exclusive-notice { padding: 14px 16px; max-width: none; }
 .select[data-exclusive-device] { max-width: 260px; }
 .exclusive-card.is-current { border-color: var(--brand); }
 .exclusive-card > .btn { align-self: flex-start; }
@@ -1956,9 +1955,6 @@ tr[data-usage-drill] {
   color: var(--ink-muted);
   margin-top: 2px;
 }
-.usage-panel-sub--quota {
-  max-width: 560px;
-}
 .panel--quota {
   border-style: dashed;
   box-shadow: none;
@@ -2223,16 +2219,14 @@ body .auth-note, body .auth-download__sub, .usage-chart .uc-tick {
 .usage-chart .usage-chart__frame { grid-template-columns: 48px minmax(240px, 1fr); }
 .uc-tiny, .usage-legend__swatch--tiny { fill: var(--ink-secondary); background: var(--ink-secondary); }
 .usage-details { min-width: 0; margin-top: 12px; }
-.usage-details summary, .quiet-details summary {
+.usage-details summary {
   width: fit-content;
   cursor: pointer;
   font-size: var(--text-sm);
   color: var(--ink-secondary);
 }
 .usage-details summary { padding: 6px 4px; }
-.quiet-details summary { font-size: inherit; }
-.quiet-details[open] summary { margin-bottom: 4px; }
-:is(.usage-details, .quiet-details) summary:hover { color: var(--ink); }
+.usage-details summary:hover { color: var(--ink); }
 .table-scroll { overflow: auto; max-width: 100%; min-width: 0; }
 .table-scroll:focus-visible { outline-offset: -3px; }
 .table-scroll table { width: 100%; border-spacing: 0; }

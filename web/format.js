@@ -565,20 +565,6 @@ export function fmtDurationCompact(sec) {
   return `${m} 分`;
 }
 
-export function renderUsageDeviceChip(d) {
-  const sm = usageStateMeta(d.collectionState);
-  const sync = toISOTime(d.lastSyncAt);
-  return `<div class="usage-device-chip">
-    <div class="usage-device-chip__head">
-      <span class="cell-main">${esc(d.deviceName || '设备')}</span>
-      <span class="badge ${sm.cls}">${esc(sm.label)}</span>
-    </div>
-    <div class="cell-sub" ${sync ? `title="${esc(fmtDateTime(sync))}"` : ''}>
-      ${sync ? `同步于 ${esc(fmtRelative(sync))}` : '尚未同步'} · 近 24h 覆盖 ${esc(fmtDurationCompact(d.coveredSeconds24h))}
-    </div>
-  </div>`;
-}
-
 function niceScale(max, ticks = 4) {
   const raw = max / ticks;
   const mag = 10 ** Math.floor(Math.log10(raw));

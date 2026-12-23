@@ -133,7 +133,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
           <label class="checkbox-row"><input type="checkbox" id="set-paused" ${s.paused ? 'checked' : ''}><span>暂停商店。停止下单和充值，已有服务不受影响</span></label>
           <div class="form-grid">${field('set-rebate', '返利比例（%）', input('set-rebate', plain(s.rebateBp), 'inputmode="decimal"'))}${field('set-days', '返利到账天数', input('set-days', s.rebateDays, 'type="number" min="0" max="90"'))}
           ${field('set-min', '单笔充值下限（元）', input('set-min', plain(s.topupMin), 'inputmode="decimal"'))}${field('set-max', '单笔充值上限（元）', input('set-max', plain(s.topupMax), 'inputmode="decimal"'))}</div>
-          <p class="field__hint">${canTopup ? '支付宝充值已接通。' : '支付通道未配置，用户不能自助充值。可在「用户余额」中手动加款。'}</p>
+          ${canTopup ? '' : '<p class="field__hint">支付通道未配置，用户不能自助充值。可在「用户余额」中手动加款。</p>'}
           <div class="form-error" role="alert" data-error hidden></div><div><button type="submit" class="btn btn--primary">保存设置</button></div></form>`);
     },
     products: ({ products }) => panel(`商品 · ${products.length}`, table(['商品', '价格', '库存 / 排队', '限购', '状态', '操作'], products.map(p => `<tr>

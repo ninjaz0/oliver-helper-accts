@@ -72,7 +72,7 @@ export function sourceSummary(sources = []) {
     </div>`;
   });
   return `<div class="budget-sources num">${rows.join('')}</div>
-    <p class="field__hint">适用于新周期。<a href="https://codexradar.com/#overview-quota" target="_blank" rel="noopener noreferrer">CodexRadar 周额度估算 ↗</a> 按 API 等价美元展示，仅用于计量。已有周期保持原基准。</p>`;
+    <p class="field__hint"><a href="https://codexradar.com/#overview-quota" target="_blank" rel="noopener noreferrer">CodexRadar 周额度估算 ↗</a></p>`;
 }
 
 export function radarFailure(err, sources = []) {
@@ -123,7 +123,7 @@ export function calibrationSummary(c, published = false, contributions = [], acc
 
 const page = `<section class="panel" id="budget-list">
   <div class="panel__head">
-    <div><h2 class="panel__title">个人额度规则</h2><p class="panel__sub">同一用户的设备共用余额，换号不重置。时间均为北京时间。</p></div>
+    <div><h2 class="panel__title">个人额度规则</h2></div>
     <div class="row-actions">
       <select class="select select--sm" id="budget-filter" aria-label="按用户筛选"></select>
       <button type="button" class="btn btn--sm" id="budget-log">操作记录</button>
@@ -135,8 +135,7 @@ const page = `<section class="panel" id="budget-list">
 </section>
 <section class="panel">
   <div class="panel__head">
-    <div><h2 class="panel__title">套餐周额度基准</h2>
-      <p class="panel__sub">本地按 Plus 的 1、10、20、50 倍估算。样本不足或偏差超过 15% 时，采用该档 CodexRadar 周额度。</p></div>
+    <div><h2 class="panel__title">套餐周额度基准</h2></div>
     <div class="row-actions">
       <button type="button" class="btn btn--sm" id="budget-radar">刷新公开数据</button>
       <button type="button" class="btn btn--sm" id="budget-calibrate">测算本地 Plus</button>

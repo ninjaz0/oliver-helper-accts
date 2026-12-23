@@ -5,7 +5,7 @@ import { api } from '../api.js';
 import { createCliEnrollHelper } from '../devices.js';
 import { validateGrantDraft } from '../grants.js';
 import {
-  usageScope, createReportLoader, usageSummaryHTML, deviceChip, batchResult,
+  usageScope, createReportLoader, usageSummaryHTML, batchResult,
   checkTenantUsage, downloadHTML, submitGrant, eligibleAccounts, eligibility, syncBudgets,
 } from '../portal.js';
 
@@ -63,28 +63,18 @@ test('late success, failure and A → B → A cannot replace the latest atomic r
   assert.deepEqual(adopted, ['latest']);
 });
 
-test('summary preserves exact requests, all three input types and separately estimated usage', () => {
+test('summary preserves exact requests and all three input types, and has no footnotes', () => {
   const html = usageSummaryHTML({ summary: { formal: { input: 90, cachedInput: 20, cacheWrite: 12,
     eventCount: 123456789, output: 10 }, estimated: { input: 50 } } });
   assert.match(html, /非缓存 58 · 缓存读取 20 · 缓存写入 12/);
   assert.match(html, /123,456,789/);
-  assert.match(html, /估算另列 · 50/);
+  assert.doesNotMatch(html, /估算|已验证/);
 });
 
 test('an unavailable usage store never reads as zero usage or as paused', () => {
   const html = usageSummaryHTML({ summary: { formal: {}, estimated: {} }, enabled: false, available: false });
   assert.match(html, /暂不可用/);
   assert.doesNotMatch(html, /quota-card|暂停统计|>0</);
-});
-
-test('revocation overrides a retained active report and same-name devices are distinct', () => {
-  const d = { id: 'dev-000001', name: 'Mac', hostname: 'hostA', status: 'revoked' };
-  const devices = [d, { ...d, id: 'dev-000002', hostname: 'hostB' }];
-  const html = deviceChip(d, devices, { collectionState: 'active', statusReportedAt: new Date(now).toISOString() });
-  assert.match(html, /hostA.*dev-000001/);
-  assert.match(html, /已吊销/);
-  assert.doesNotMatch(html, /采集中|badge--success|时间未知/);
-  assert.match(deviceChip({ ...d, status: 'active' }, devices), /暂无记录/);
 });
 
 test('release cards bind the filename and leave out technical details', () => {

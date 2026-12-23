@@ -65,12 +65,10 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
           <input class="input" id="card-seed" type="password" autocomplete="new-password" spellcheck="false" placeholder="留空表示不改"></div>
         <div class="field"><label class="field__label" for="card-inbox">取信链接（可选）</label>
           <input class="input" id="card-inbox" type="password" autocomplete="new-password" spellcheck="false" placeholder="${card.hasInbox ? '已设置，留空表示不改' : 'https://…'}">
-          <div class="field__hint">OpenAI 要求邮箱验证码时，由服务器读取。链接不会发给用户。</div>
           ${card.hasInbox ? '<label class="checkbox-row"><input type="checkbox" id="card-clear-inbox"><span>删除取信链接</span></label>' : ''}</div>
         <div class="field"><label class="field__label" for="card-plan">套餐</label>
           <select class="select" id="card-plan" ${planFixed ? 'disabled' : ''}>${card.planType ? '' : '<option value="">未选择</option>'}
-            ${[['plus', 'Plus'], ['pro', 'Pro']].map(([id, name]) => `<option value="${id}" ${card.planType === id ? 'selected' : ''}>${name}</option>`).join('')}</select>
-          ${planFixed ? '<div class="field__hint">登录过的账号以登录结果为准</div>' : ''}</div>
+            ${[['plus', 'Plus'], ['pro', 'Pro']].map(([id, name]) => `<option value="${id}" ${card.planType === id ? 'selected' : ''}>${name}</option>`).join('')}</select></div>
         ${card.status === 'fault' ? '<div class="banner banner--info"><div class="banner__body">保存后会清除异常。已经从用户那里换下来的账号，要换新密码才能重新入库。</div></div>' : ''}
         <div class="form-error" role="alert" id="card-error" hidden></div></form></div>`,
     '<button type="button" class="btn" id="card-close">关闭</button><button type="submit" form="card-edit" class="btn btn--primary" id="card-save">保存修改</button>',
@@ -128,17 +126,15 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
     let set;
     try { set = await api.clientLogin(); } catch (error) { toast(error.message, 'error'); return; }
     const users = snapshot().tenants.filter((t) => t.userKind === 'exclusive' && !t.isAdmin);
-    const computers = snapshot().devices.filter((d) => d.status === 'active' && users.some((t) => t.id === d.tenantId));
-    const option = (id, name, text) => `<label class="checkbox-row"><input type="radio" name="client-login" value="${id}" ${set.mode === id ? 'checked' : ''}>
-      <span><strong>${name}</strong><br><span class="muted">${text}</span></span></label>`;
+    const option = (id, name) => `<label class="checkbox-row"><input type="radio" name="client-login" value="${id}" ${set.mode === id ? 'checked' : ''}><span>${name}</span></label>`;
     openModal('独享账号的登录方式', `<form class="form-stack" id="client-login-form">
-      ${option('off', '由服务器登录', '管理员逐个授权，服务器负责续签和查额度。')}
-      ${option('test', '仅试用用户在自己的电脑上登录', '下面选中的用户使用新方式，其他人不变。')}
+      ${option('off', '由服务器登录')}
+      ${option('test', '仅试用用户在自己的电脑上登录')}
       <fieldset class="fieldset-plain login-testers" id="client-login-testers">${users.length
         ? users.map((t) => `<label class="checkbox-row"><input type="checkbox" value="${esc(t.id)}" ${set.testers.includes(t.id) ? 'checked' : ''}><span>${esc(t.name)} · ${esc(t.username)}</span></label>`).join('')
         : '<p class="muted">还没有个人独享用户。</p>'}</fieldset>
-      ${option('on', '所有用户都在自己的电脑上登录', '录入时选好套餐就能出售，不用逐个授权。首次上号时自动登录，之后由用户的电脑续签和查额度。')}
-      <p class="field__hint">用户需要新版客户端，现有 ${computers.length} 台电脑里 ${computers.filter((d) => d.signsIn).length} 台已更新。改回服务器登录后，已经登录的电脑仍可用到服务结束，已交付但没有登录过的账号要由管理员授权。${set.unverified ? `现有 ${set.unverified} 个账号没有登录过，只有用新方式才能出售。` : ''}</p>
+      ${option('on', '所有用户都在自己的电脑上登录')}
+      <p class="field__hint">改回服务器登录后，没登录过的账号要重新授权。</p>
       <details class="tenant-advanced"><summary>登录页识别规则</summary>
         <p class="field__hint">OpenAI 改了登录页、自动填写停住时，可以在这里更新，不用发布新客户端。规则只能决定点哪个按钮，不能改变填写密码的网站。</p>
         <textarea class="textarea mono" id="client-login-rules" rows="10" spellcheck="false" aria-label="登录页识别规则">${esc(set.rules || set.builtinRules)}</textarea>

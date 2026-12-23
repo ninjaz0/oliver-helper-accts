@@ -14,8 +14,8 @@ import { createWarningHistory, currentBudget, managedStopReason, renderPortalBud
 import {
   esc, fmtDateTime, portalAccountModeMeta, grantStatusMeta, renderQuotaMini,
   createToaster, setBusy, portalHealthMeta, swapStatusMeta, fmtBytes, fmtDate,
-  USAGE_TZ, usageRange, usageTotals, fmtExactInt, fmtRatio, fmtDurationCompact,
-  renderUsageTrendChart, usageStateMeta, fmtPlan, toEpochMs,
+  USAGE_TZ, usageRange, usageTotals, fmtExactInt, fmtRatio,
+  renderUsageTrendChart, fmtPlan, toEpochMs,
 } from './format.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -142,7 +142,6 @@ function startPortal() {
       poller.refresh(true);
       const s = state.scope;
       if (s && clock.now() - s.reportAt >= 60000) loadUsage(s);
-      if (s) loadDevices(s);
     }
   });
   boot();
@@ -297,7 +296,7 @@ async function boot() {
     },
     onStatusChange(status) {
       const health = snapshotFreshness(status);
-      $('#sync-at').textContent = `${health.badge} · 最近更新 ${health.lastSyncedAt ? timeText(state.syncedAt) : '—'}`;
+      $('#sync-at').textContent = health.stale ? `${health.badge} · 最近更新 ${health.lastSyncedAt ? timeText(state.syncedAt) : '—'}` : '';
       $('#sync-warning').hidden = !health.banner;
       $('#sync-warning').textContent = health.banner;
     },
@@ -401,7 +400,6 @@ function resetScope() {
   panels.delete($('#portal-history'));
   s?.controller.abort();
   s?.report.abort();
-  s?.devices.abort();
   s?.history.abort();
   clearTimeout(s?.timer);
   state.scope = null;
@@ -409,7 +407,7 @@ function resetScope() {
   modal.forceClose();
   cli.reset();
   for (const id of ['portal-content', 'portal-budgets', 'portal-history', 'pu-summary', 'pu-trend',
-    'pu-breakdown', 'pu-devices', 'pu-sub', 'check-result', 'snapshot-result']) $('#' + id).replaceChildren();
+    'pu-breakdown', 'pu-sub', 'check-result', 'snapshot-result']) $('#' + id).replaceChildren();
   for (const id of ['portal-usage', 'portal-budgets', 'portal-history', 'cli-root']) $('#' + id).hidden = true;
   $('#btn-portal-refresh').disabled = false;
 }
@@ -422,7 +420,6 @@ async function manualRefresh() {
   s.refreshing = true;
   $('#btn-portal-refresh').disabled = true;
   loadUsage(s);
-  loadDevices(s);
   if (state.context.mode === 'pool_managed') loadHistory(s, s.offset);
   const check = $('#check-result');
   check.className = '';
@@ -617,12 +614,11 @@ function render(snapshot = false) {
   }
   if (changed) {
     state.scope = { ...scope, controller: new AbortController(), report: createReportLoader(),
-      devices: createLatestRequest(), history: createLatestRequest(), offset: 0, days: 30, by: 'device',
+      history: createLatestRequest(), offset: 0, days: 30, by: 'device',
       reportAt: 0, switches: new Map() };
     cli.setTenant(tenant.id);
     $('#cli-root').hidden = $('#portal-usage').hidden = false;
     loadUsage(state.scope);
-    loadDevices(state.scope);
   }
   const s = state.scope;
   if (snapshot || changed) {
@@ -647,7 +643,6 @@ function render(snapshot = false) {
     }
     if (s.by === 'account' && s.visible !== visibleAccounts()) loadUsage(s);
     if (s.data && s.by === 'device') drawBreakdown(s);
-    if (s.collection) drawDevices(s);
   }
   drawContent(s);
   drawBudgets(s);
@@ -930,7 +925,6 @@ function drawContent(s) {
       <div class="panel__head">
         <h2 class="panel__title">设备</h2>
       </div>
-      ${showExclusive ? '<div class="empty__desc exclusive-notice">每台电脑可以使用不同的账号。已上号的电脑会自动更换，离线时等联网后更换。未上号的电脑请在客户端点击「一键上号」。</div>' : ''}
       ${snap.devices.length === 0
         ? `<div class="empty">
             <div class="empty__title">暂无设备</div>
@@ -983,8 +977,8 @@ function exclusiveDetail(d, s) {
   if (change && change.id !== d.exclusiveCurrentId) s.switches.delete(d.id);
   const reason = d.exclusiveLastSwitchReason
     ? d.exclusiveLastSwitchReason + (d.exclusiveLastSwitchAt ? ' · ' + fmtDateTime(d.exclusiveLastSwitchAt) : '')
-    : s.switches.has(d.id) ? '手动选择 · ' + change.at : '暂无切换记录';
-  return `<div class="cell-sub">${d.exclusiveConfirmedAt ? '上次确认 ' + fmtDateTime(d.exclusiveConfirmedAt) + ' · ' : ''}最近切换原因 · ${esc(reason)}</div>`;
+    : s.switches.has(d.id) ? '手动选择 · ' + change.at : '';
+  return reason && `<div class="cell-sub">最近切换原因 · ${esc(reason)}</div>`;
 }
 
 function renderQuotaCards({ tenant, devices, grants }, compact) {
@@ -1419,7 +1413,6 @@ function usageClick(e) {
   const btn = e.target.closest('button');
   if (!btn || !s) return;
   const { puRange, puBy, retry } = btn.dataset;
-  if (retry === 'devices') return loadDevices(s);
   if (!puRange && !puBy && retry !== 'report') return;
   const days = Number(puRange) || s.days, by = puBy || s.by;
   if (days === s.days && by === s.by && (s.loadingReport || s.data)) return;
@@ -1445,21 +1438,21 @@ function loadUsage(s) {
   s.loadingReport = true;
   const trend = $('#pu-trend');
   const open = $('details', trend)?.open;
-  $('#pu-sub').textContent = `近 ${s.days} 个自然日 · 北京时间 · 正在读取…`;
+  $('#pu-sub').textContent = '正在读取…';
   for (const el of [$('#pu-summary'), trend, $('#pu-breakdown')]) el.replaceChildren();
   s.report.load(s, s.days, s.by, clock.now(), (data, buckets) => {
     s.reportAt = clock.now();
     s.loadingReport = false;
     if (data.available === false) {
       s.data = null;
-      $('#pu-sub').textContent = `近 ${s.days} 天 · 统计暂不可用`;
+      $('#pu-sub').textContent = '';
       $('#pu-summary').innerHTML = usageSummaryHTML(data);
       trend.replaceChildren();
       $('#pu-breakdown').replaceChildren();
       return;
     }
     s.data = data;
-    $('#pu-sub').textContent = `${buckets[0]} 至 ${buckets.at(-1)} · 北京时间 · 更新于 ${timeText(s.reportAt)}（本地）`;
+    $('#pu-sub').textContent = `${buckets[0]} 至 ${buckets.at(-1)}`;
     $('#pu-summary').innerHTML = usageSummaryHTML(data);
     const daily = data.daily.length ? data.daily : [{ bucket: buckets[0] }];
     trend.innerHTML = renderUsageTrendChart(daily, { buckets, granularity: 'day', showEstimated: true });
@@ -1468,7 +1461,7 @@ function loadUsage(s) {
   }, err => {
     s.loadingReport = false;
     s.data = null;
-    $('#pu-sub').textContent = `近 ${s.days} 天 · 报表读取失败`;
+    $('#pu-sub').textContent = '';
     $('#pu-summary').innerHTML = retryHTML('report', err);
     trend.replaceChildren();
     $('#pu-breakdown').replaceChildren();
@@ -1479,7 +1472,6 @@ export function usageSummaryHTML({ summary, enabled, available }) {
   // Zeros would read as a real measurement.
   if (available === false) return retryHTML('report', new Error('用量统计暂不可用，已记录的数据不受影响，请稍后重试。'));
   const f = usageTotals(summary.formal);
-  const e = usageTotals(summary.estimated);
   const cell = (label, value, hint) => `<div class="quota-card">
     <div class="quota-card__top"><span class="quota-card__label">${label}</span>
       <span class="quota-card__num">${fmtExactInt(value)}</span></div>
@@ -1488,8 +1480,8 @@ export function usageSummaryHTML({ summary, enabled, available }) {
       ${cell('正式总 Token', f.observedTotal, '输入 + 输出')}
       ${cell('输入', f.input, `非缓存 ${fmtExactInt(f.nonCachedInput)} · 缓存读取 ${fmtExactInt(f.cachedInput)} · 缓存写入 ${fmtExactInt(f.cacheWriteInput)}`)}
       ${cell('输出', f.output, `含推理 ${fmtExactInt(f.reasoningOutput)}`)}
-      ${cell('请求次数', f.eventCount, enabled === false ? '平台已暂停统计' : '已验证归属的请求')}
-    </section><p class="field__hint">旧版估算另列 · ${fmtExactInt(e.observedTotal)} Token · ${fmtExactInt(e.eventCount)} 次请求，不计入正式总数。</p>`;
+      ${cell('请求次数', f.eventCount, enabled === false ? '平台已暂停统计' : '')}
+    </section>`;
 }
 
 function drawBreakdown(s) {
@@ -1519,56 +1511,6 @@ function drawBreakdown(s) {
   if (table) {
     table.scrollLeft = scroll;
     if (focused) table.focus({ preventScroll: true });
-  }
-}
-
-async function loadDevices(s) {
-  const token = s.devices.next(s.key);
-  const root = $('#pu-devices');
-  root.setAttribute('aria-busy', 'true');
-  if (!s.collection) root.textContent = '正在读取采集状态…';
-  try {
-    const result = await api.usageDevices({ tenantId: s.tenantId }, { signal: token.signal });
-    if (!s.devices.isCurrent(token)) return;
-    s.collection = new Map(result.devices.filter(d => d.tenantId === s.tenantId).map(d => [d.deviceId, d]));
-    drawDevices(s);
-  } catch (err) {
-    if (!s.devices.isCurrent(token)) return;
-    s.collection = null;
-    root.innerHTML = retryHTML('devices', err);
-  } finally {
-    if (s.devices.isCurrent(token)) root.setAttribute('aria-busy', 'false');
-  }
-}
-
-export function deviceChip(device, devices, row) {
-  const revoked = device.status === 'revoked' || row?.collectionState === 'revoked';
-  const meta = usageStateMeta(revoked ? '已吊销' : row?.collectionState || (row?.lastSyncAt ? '已同步，未报状态' : '暂无记录'));
-  const reported = row?.statusReportedAt;
-  const number = value => value == null ? '—' : fmtExactInt(value);
-  return `<article class="usage-device-chip">
-    <div class="usage-device-chip__head"><span class="cell-main">${esc(formatDeviceLabel(device, devices))}</span>
-      <span class="badge ${meta.cls}">${esc(meta.label)}</span></div>
-    ${row ? `<div class="cell-sub">最后同步 ${fmtDateTime(row.lastSyncAt)} · 状态上报 ${reported ? fmtDateTime(reported) : '时间未知'}</div>
-      <details data-device="${esc(device.id)}"><summary>上次报告覆盖的 24 小时 · ${reported ? fmtDurationCompact(row.coveredSeconds24h) : '未知'}</summary>
-      <p>采集器 ${esc(row.collectorVersion || '—')} · 未托管 ${number(row.gapNotManagedMin)} 分钟 · 客户端离线 ${number(row.gapAgentDownMin)} 分钟</p>
-      <p>超长行 ${number(row.oversizeLines)} · 未知格式 ${number(row.unknownFormat)} · 队列丢弃 ${number(row.droppedOutbox)}（诊断计数，不能直接换算为请求数）</p></details>` : ''}
-    </article>`;
-}
-
-function drawDevices(s) {
-  const root = $('#pu-devices');
-  const devices = state.context.devices;
-  const html = devices.length ? `<div class="usage-device-list">${devices.map(d =>
-    deviceChip(d, devices, s.collection.get(d.id))).join('')}</div>` : '<p class="field__hint">暂无登记设备</p>';
-  if (s.devicesHTML === html && root.firstElementChild?.classList.contains('usage-device-list')) return;
-  s.devicesHTML = html;
-  const open = new Set([...root.querySelectorAll('details[open]')].map(el => el.dataset.device));
-  const focus = document.activeElement.closest?.('details[data-device]')?.dataset.device;
-  root.innerHTML = html;
-  for (const el of root.querySelectorAll('details')) {
-    el.open = open.has(el.dataset.device);
-    if (el.dataset.device === focus) $('summary', el).focus({ preventScroll: true });
   }
 }
 

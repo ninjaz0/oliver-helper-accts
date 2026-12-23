@@ -329,12 +329,11 @@ async function runAction(a) {
 
 // ---------- env page ----------
 
-const inventory = h('span', { class: 'setting-row__desc' });
 const componentsCard = h('div', { class: 'card' });
 const homesCard = h('div', { class: 'card' });
 const restoreCard = h('div', { class: 'card' });
 pages.env.append(slots.env,
-  section('已检测组件', inventory, componentsCard),
+  section('已检测组件', null, componentsCard),
   section('凭据目录', null, homesCard),
   section('本机恢复', null, restoreCard));
 
@@ -354,8 +353,6 @@ async function probeComponents() {
 function renderEnv(snap, v) {
   const local = localInventory && (!snap?.inventoryAt || Date.parse(localInventory.inventoryAt) >= Date.parse(snap.inventoryAt));
   const comps = local ? localInventory.components : v?.components || [];
-  const at = local ? localInventory.inventoryAt : snap?.inventoryAt;
-  inventory.textContent = at ? '上次探测 ' + new Date(at).toLocaleString() : '尚无探测时间';
   fill(componentsCard, ...comps.map((c) => h('div', { class: 'row env-row' },
     h('span', { class: 'env-row__lead', 'aria-hidden': 'true' }, icon(COMPONENT_ICONS[c.id] || 'package', 'icon--15')),
     h('div', { class: 'env-row__text' }, h('div', { class: 'env-row__title' }, c.title)),
@@ -409,7 +406,7 @@ function renderEnv(snap, v) {
 
   const r = (v && v.restore) || { enabled: false, detail: '' };
   preserveFocus(restoreCard, () => fill(restoreCard, settingRow({
-    title: '恢复原登录', desc: r.detail, descWarn: r.warn,
+    title: '恢复原登录', desc: r.warn && r.detail, descWarn: r.warn,
     end: btn({ label: '恢复…', variant: 'tonal', size: 'sm', fkey: 'restore', disabled: !r.enabled || !!S.busy || isReadOnly(v),
       busy: S.busy === 'restore', busyLabel: '恢复中…', onClick: () => doRestore() }),
   })));
@@ -607,22 +604,22 @@ function renderUsage(usage) {
   usageNote.hidden = !usage?.autoDowngradedHomes?.length;
 }
 
-const feedbackRow = settingRow({ title:'反馈问题', desc:'把问题和诊断日志发送给管理员',
+const feedbackRow = settingRow({ title:'反馈问题',
   end:btn({ label:'反馈…', variant:'tonal', size:'sm', onClick:() => feedbackDialog() }) });
 const outbox = h('div', { class: 'card', 'aria-label': '反馈发件箱' });
 const themeHint = h('div', { class: 'setting-row__desc' });
 const maintSection = section('维护', null, h('div', { class: 'card' }, feedbackRow,
-  settingRow({ title: '待处理的崩溃报告', desc: '自动上报未成功时可手动查看并发送',
+  settingRow({ title: '待处理的崩溃报告',
     end: btn({ label: '查看…', variant: 'secondary', size: 'sm', onClick: () => feedbackDialog({ kind: 'crash' }) }) }), exportRow),
   section('反馈发件箱 · 最近 7 天回执', btn({ label: '刷新', variant: 'ghost', size: 'sm', onClick: refreshOutbox }), outbox));
 
 const privacySection = section('用量统计与隐私', null, h('div', { class: 'card usage-card' },
   settingRow({ title: '平台托管账号用量统计', end: usageStatus,
-    desc: '使用平台托管账号期间默认自动统计本机 Codex 已观测的 Token 数量、模型与时间；仅在本机解析 Token 计数字段，绝不提取、存储或上传提示词、代码、文件路径及本机个人账号数据。推荐使用 Codex 0.179 及以上版本以获得精准统计。' }),
+    desc: '只统计用量，不读取提示词和代码' }),
   toggleRow('旧版 Codex (< 0.179) 估算统计', 'pref-legacy', legacyDesc, legacyToggle),
   usageNote,
   settingRow({ title: '出口 IP 观测',
-    desc: '服务器开启此功能后，只要软件在运行且已登录（包括托盘、后台运行和未开启托管时），约每 5 秒记录一次 ACCTS 服务器看到的本机公网 IP，并据此估算国家和城市，不使用定位。平台管理员可查看当前地址和变化记录，记录保留 180 天。使用代理或分流时，这个地址可能与其他应用或网站看到的不同。不记录其他网络活动。退出登录或完全退出软件即停止。' })));
+    desc: '登录期间可能记录公网 IP，保留 180 天' })));
 
 pages.general.append(slots.general,
   section('外观', null, h('div', { class: 'card' }, settingRow({ title: '主题', id: 'pref-theme', desc: themeHint, end: themeSeg }))),
@@ -870,10 +867,7 @@ function renderGeneral(snap, v) {
     legacyToggle.setAttribute('aria-checked', String(mac && !!snap?.config?.usageLegacyEstimation));
   }
   legacyToggle.disabled = !mac || prefLocked;
-  legacyDesc.textContent = mac
-    ? '仅估算缺少账号身份字段的旧版日志。专用目录独立授权，关闭此开关不会取消专用标记。可在「环境」取消。当前专用范围 ' +
-      ((snap?.config?.usageDedicatedHomes || []).join('、') || '无')
-    : 'Windows 暂不支持旧版估算。请升级至 Codex 0.179 或更高版本以统计托管账号用量。';
+  legacyDesc.textContent = mac ? '' : 'Windows 暂不支持';
 
   // 版本与更新
   const u = session.update || (d.update || {});
@@ -923,8 +917,7 @@ function renderGeneral(snap, v) {
 
   preserveFocus(exportRow, () => fill(exportRow,
     h('div', { class: 'setting-row__text' },
-      h('div', { class: 'setting-row__title' }, '导出诊断'),
-      h('div', { class: 'setting-row__desc' }, '导出脱敏诊断，分享前请再次核对文件内容')),
+      h('div', { class: 'setting-row__title' }, '导出诊断')),
     h('div', { class: 'setting-row__end' }, btn({ label: '预览', size: 'sm', variant: 'ghost', onClick: previewDiagnostics }), btn({
       label: '导出…', icon: 'upload', variant: 'tonal', size: 'sm', fkey: 'export',
       busy: S.exportBusy, busyLabel: '导出中…', disabled: !snap, onClick: exportDiagnostics,
@@ -969,13 +962,6 @@ function reportIdentity() {
   return JSON.stringify([identityKey(session.snap), session.snap?.connectionState, session.desktop?.background?.connected,
     box?.anonymous, box?.diagnosticsAvailable]);
 }
-function renderFeedbackIdentity() {
-  const hint = $('feedback-identity');
-  if (!hint) return;
-  hint.textContent = !box ? '反馈身份待核实，请先查看预览。' : box.anonymous || !box.diagnosticsAvailable
-    ? '将以未验证身份发送，不含后台日志和诊断。' : '将以当前已验证设备的身份发送。';
-  feedbackChanged?.();
-}
 
 function showModalHint(text) {
   const dialog = document.querySelector('.scrim.is-open .modal');
@@ -992,8 +978,7 @@ function showModalHint(text) {
 function outboxRows(data) {
   const rows = [];
   const queued = data.queued || [];
-  rows.push(settingRow({ title: (data.used == null ? '总占用未知' : '全机排队 ' + data.used + ' / 20') + ' · 当前可清理 ' + queued.length + ' 条',
-    desc: '其他反馈需切回对应身份清理。失败的崩溃副本保留 7 天。' }));
+  rows.push(settingRow({ title: (data.used == null ? '总占用未知' : '全机排队 ' + data.used + ' / 20') + ' · 当前可清理 ' + queued.length + ' 条' }));
   for (const r of [...queued, ...(data.recent || [])]) {
     const title = { recoverable: '崩溃报告未送达', expired: '原身份已失效，排队已过期', configuration_error: '请检查反馈地址和证书',
       identity_changed: '反馈身份已变化', queued: '等待重试', sent: '已送达', rejected: '被拒收，请检查内容后手动反馈',
@@ -1036,12 +1021,12 @@ async function refreshOutbox() {
     preserveFocus(outbox, () => fill(outbox, ...outboxRows(box)));
     const inline = $('feedback-queue');
     if (inline) fill(inline, ...outboxRows(box));
-    renderFeedbackIdentity();
+    feedbackChanged?.();
   } catch (e) {
     if (seq !== outboxSeq) return;
     box = null;
     fill(outbox, settingRow({ title: '发件箱读取失败', desc: e.message }));
-    renderFeedbackIdentity();
+    feedbackChanged?.();
   }
 }
 async function previewDiagnostics() {
@@ -1079,7 +1064,7 @@ function render() {
     clearOutbox();
     if (S.tab === 'general') refreshOutbox();
   }
-  renderFeedbackIdentity();
+  feedbackChanged?.();
   const v = session.view;
   renderRail(v);
   renderHeader(snap, v);
@@ -1262,10 +1247,9 @@ async function feedbackDialog(prefill = {}) {
     h('div', { class:'feedback-options' }, site
       ? h('label', null, confirmSite, '确认匿名发送至 ', h('bdi', { dir:'ltr' }, site), '（不含日志和诊断，不自动重试）')
       : h('label', null, logs, '附带诊断信息和最近日志'), show),
-    h('div', { id:'feedback-identity', hidden:!!site, class:'setting-row__desc' }, '当前无法验证设备。反馈将以未验证身份发送，不含后台日志和诊断。'),
-    preview, h('div', { class:'setting-row__desc' }, '不会包含登录凭据或令牌，本机个人账号邮箱会被隐去。'),
+    preview,
     status, h('div', { id: 'feedback-queue', hidden: true }), h('div', { class:'modal__btns' }, cancel, send));
-  renderFeedbackIdentity();
+  feedbackChanged?.();
   desc.focus();
   async function submit(view) {
     if (busy) return;

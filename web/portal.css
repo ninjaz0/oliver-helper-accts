@@ -579,36 +579,9 @@ dialog.modal.modal--compact {
   font-size: var(--text-sm);
   font-weight: 600;
 }
-.usage-portal__devices {
-  padding: 14px 18px 18px;
-}
 .usage-portal__empty {
   font-size: var(--text-sm);
   color: var(--ink-muted);
-}
-.usage-device-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-  gap: 10px;
-}
-.usage-device-chip {
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-  min-width: 0;
-}
-.usage-device-chip__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.usage-device-chip__head .cell-main {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 @media (max-width: 960px) {
@@ -666,7 +639,7 @@ dialog.modal.modal--compact {
 .portal-main, .portal-header, .modal__body { overflow-wrap: anywhere; }
 .portal-brand__tenant, .portal-context, .panel__head { flex-wrap: wrap; }
 .portal-brand__name, .portal-brand__sub, .exclusive-badges .badge,
-.usage-device-chip__head .cell-main, .acc-tile__head .cell-main,
+.acc-tile__head .cell-main,
 .account-hero__name, .acc-tile__pool {
   overflow: visible;
   white-space: normal;
@@ -685,7 +658,7 @@ dialog.modal.modal--compact {
 #sync-at { font-size: var(--text-xs); color: var(--ink-muted); }
 .portal-bar > div { flex: 1 0 100%; }
 .portal-bar > div:not(:empty) { margin-top: 10px; }
-.portal-bar > div, .usage-device-chip details {
+.portal-bar > div {
   font-size: var(--text-sm);
   color: var(--ink-secondary);
   line-height: 1.6;
@@ -716,7 +689,6 @@ dialog.modal.modal--compact {
 .dl-hero__meta, .dl-label, .quota-card__hint, .quota-card__label, .auth-note, .auth-download__sub {
   color: var(--ink-secondary);
 }
-.usage-device-chip summary { cursor: pointer; }
 .usage-portal__cards + .field__hint { margin: 8px 0 0; }
 .usage-portal__cards .quota-card__top { flex-direction: column; align-items: stretch; }
 .usage-portal__cards .quota-card__num { overflow-wrap: anywhere; line-height: 1.25; }

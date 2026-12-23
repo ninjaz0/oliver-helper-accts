@@ -224,10 +224,7 @@ test('each computer has its own card, and only usable cards can be selected', ()
   assert.match(exclusivePortal([other], now, tenant, false, []), /没有电脑使用/);
   assert.equal(html.match(/badge--warn">已耗尽/g).length, 2, 'exhausted cards carry a badge');
   assert.match(html, /data-exclusive-auto-switch[^>]*checked/);
-  assert.match(html, /各自切到下一个仍有额度的账号/);
-  assert.match(html, /额度未知的账号不会被选中/);
   assert.doesNotMatch(exclusivePortal([], now, user), /额度用完自动切换下一个账号/);
-  assert.match(exclusivePortal([{ ...other, planType: 'pro' }, { ...other, id: 'p2', planType: 'pro' }], now, user), /账号周额度用完时/);
   assert.match(exclusivePortal(cards, now, tenant, true), /data-exclusive-auto-switch[^>]*disabled/);
 
   const first = exclusiveSelect(devices[0], cards, now);
@@ -302,7 +299,7 @@ test('automatic switching shows with two accounts in service, and uncertain read
     assert.equal(cardsInService(cards, { now: () => now }), n, 'the portal passes its clock');
     for (const exclusiveAutoSwitch of [false, true]) {
       const page = exclusivePortal(cards, now, { ...user, exclusiveAutoSwitch });
-      assert.equal(/data-exclusive-auto-switch/.test(page) && /到期时.*回退/.test(page), n > 1);
+      assert.equal(/data-exclusive-auto-switch/.test(page), n > 1);
       assert.equal(/data-exclusive-auto-switch[^>]*checked/.test(page), n > 1 && exclusiveAutoSwitch);
     }
   }

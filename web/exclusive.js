@@ -83,7 +83,6 @@ export function exclusiveSelect(device, cards, now = Date.now(), busy = false, d
       const state = a.status !== 'assigned' ? ' · 不可用' : locked ? (device.signsIn ? ' · 本机未登录' : ' · 需更新客户端') : empty ? ' · 已耗尽' : '';
       return `<option value="${esc(a.id)}" ${a === current ? 'selected' : state ? 'disabled' : ''}>${esc(exclusivePlan(a))}${state} · ${esc(a.email)}</option>`;
     }).join('')}</select>
-    ${current ? `<div class="cell-sub">${esc(current.email)} · ${exclusivePlan(current)} · ${current.status !== 'assigned' ? '不可用' : exclusiveExhausted(current, now) ? '已耗尽' : '已选定'}</div>` : ''}
     ${choices.some((a) => device.exclusiveNeedsLogin?.includes(a.id))
       ? `<div class="cell-sub">${device.signsIn ? '未登录的账号，请在这台电脑的 Oliver ACCTS 里点「一键上号」' : '这台电脑的 Oliver ACCTS 需要更新，才能登录这些账号'}</div>` : ''}
     ${device.exclusiveAllExhausted && current && exclusiveExhausted(current, now) ? '<div class="cell-error">额度已用完，暂无可用的替代账号</div>' : ''}`;
@@ -114,16 +113,12 @@ function portalCard(a, devices, now) {
 
 export function exclusivePortal(cards, now = Date.now(), tenant = {}, busy = false, devices = []) {
   const ordered = cards.slice().sort(byExclusiveOrder);
-  const plans = new Set(cards.filter((a) => a.status === 'assigned').map((a) => a.planType));
-  const limit = plans.size === 1 && plans.has('pro') ? '周额度' : plans.size === 1 && plans.has('plus') ? '5 小时或周额度' : '额度';
   const preferences = cardsInService(cards, now) > 1 ? `<div class="exclusive-preferences field">
       <label class="checkbox-row">
-        <input type="checkbox" role="switch" data-exclusive-auto-switch aria-describedby="exclusive-auto-help"
+        <input type="checkbox" role="switch" data-exclusive-auto-switch
           ${tenant.exclusiveAutoSwitch ? 'checked' : ''} ${busy ? 'disabled' : ''}>
         <span>额度用完自动切换下一个账号</span>
       </label>
-      <p class="field__hint" id="exclusive-auto-help">每台电脑使用的账号${limit}用完时，各自切到下一个仍有额度的账号。</p>
-      <details class="field__hint quiet-details"><summary>切换规则</summary>按到期时间从早到晚循环，额度未知的账号不会被选中，恢复后不自动切回。到期时优先选有可信余额的账号，否则可能回退到余量未知或耗尽的有效账号。关闭后不自动换号，到期需手动选择。刷新仅同步已有读数。</details>
     </div>` : '';
   return `<section class="panel"><div class="panel__head">
     <h2 class="panel__title">我的独享账号</h2><span class="field__hint">${cards.length} 个账号</span></div>
