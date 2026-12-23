@@ -128,3 +128,39 @@ func TestWindowsReplaceWaitsForExclusiveReader(t *testing.T) {
 		}
 	}
 }
+
+// A checked write is bound to the original pathname. Resolving a link
+// would let check inspect one file and the rename replace another.
+func TestWindowsCheckedReplaceNeverFollowsLink(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "staged"), filepath.Join(dir, "auth.json")
+	target := filepath.Join(dir, "personal")
+	writeTestFile(t, src, "staged")
+	writeTestFile(t, target, "mine")
+	if err := os.Symlink(target, dst); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := replaceFile(src, dst, func() error { return nil }); err == nil {
+		t.Fatal("checked write followed a symlink")
+	}
+	wantFile(t, target, "mine")
+}
+
+func TestWindowsFallbackRechecksDestination(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "staged"), filepath.Join(dir, "auth.json")
+	writeTestFile(t, src, "staged")
+	writeTestFile(t, dst, "mine")
+	from, err := windows.UTF16PtrFromString(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	to, err := windows.UTF16PtrFromString(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := moveFallback(from, to, func() error { return checkUnchanged(dst, []byte("old")) }); err == nil {
+		t.Fatal("ignored a later login")
+	}
+	wantFile(t, dst, "mine")
+}

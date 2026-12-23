@@ -25,6 +25,9 @@ func replaceFile(src, dst string, check func() error) error {
 	}
 	if info != nil {
 		if info.Mode()&os.ModeSymlink != 0 {
+			if check != nil {
+				return errors.New(changedLogin)
+			}
 			dst, err = filepath.EvalSymlinks(dst)
 			if err != nil {
 				return err
@@ -47,7 +50,7 @@ func replaceFile(src, dst string, check func() error) error {
 			}
 		}
 		if err == nil {
-			if err = moveOver(src, dst); err == nil {
+			if err = moveOverChecked(src, dst, check); err == nil {
 				return nil
 			}
 		}
@@ -62,6 +65,10 @@ func replaceFile(src, dst string, check func() error) error {
 // ChatGPT does. ReplaceFileW is no choice: it first moves the old file away, so
 // for a moment, and after some of its errors for good, there is no dst.
 func moveOver(src, dst string) error {
+	return moveOverChecked(src, dst, nil)
+}
+
+func moveOverChecked(src, dst string, check func() error) error {
 	from, err := windows.UTF16PtrFromString(src)
 	if err != nil {
 		return err
@@ -91,9 +98,19 @@ func moveOver(src, dst string) error {
 	switch err {
 	case windows.ERROR_INVALID_PARAMETER, windows.ERROR_INVALID_FUNCTION, windows.ERROR_NOT_SUPPORTED:
 		// Only NTFS can do that.
-		return windows.MoveFileEx(from, &name[0], windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+		return moveFallback(from, &name[0], check)
 	}
 	return err
+}
+
+// The unsupported first rename may have taken long enough for a login.
+func moveFallback(from, to *uint16, check func() error) error {
+	if check != nil {
+		if err := check(); err != nil {
+			return err
+		}
+	}
+	return windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
 }
 
 // readShared lets others replace the file meanwhile, and does not mind that
