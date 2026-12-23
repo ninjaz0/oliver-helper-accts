@@ -92,7 +92,7 @@ func TestBudgetPoolPicksPlusInsideEnforcedPoolOnly(t *testing.T) {
 	if got := current(t, f.st, tenant); got != plusFree {
 		t.Fatalf("expected the emptier Plus in the enforced pool, got %s", got)
 	}
-	waitPush(t, ch, plusFree)
+	f.wantPush(ch, plusFree)
 
 	if err := f.st.SetTenantCurrentAccount(tenant, plusFree, lease, "platform"); !errors.Is(err, store.ErrForbidden) {
 		t.Fatalf("selected a lease: %v", err)
@@ -153,8 +153,8 @@ func TestBudgetSwapBanExhaustionAccountBudgetWaitAndResume(t *testing.T) {
 	if first != a {
 		t.Fatalf("expected Plus a first, got %s", first)
 	}
-	drain(ch1)
-	drain(ch2)
+	f.drain(ch1)
+	f.drain(ch2)
 
 	// Confirmed ban: same-pool Plus replacement, both devices follow.
 	f.mark(a, store.HealthBanned, "account_deactivated", 0)
@@ -162,8 +162,8 @@ func TestBudgetSwapBanExhaustionAccountBudgetWaitAndResume(t *testing.T) {
 	if got := current(t, f.st, tenant); got != b {
 		t.Fatalf("ban should swap to Plus b, got %s", got)
 	}
-	waitPush(t, ch1, b)
-	waitPush(t, ch2, b)
+	f.wantPush(ch1, b)
+	f.wantPush(ch2, b)
 	if activeAccount(t, f.st, d1) != b || activeAccount(t, f.st, d2) != b {
 		t.Fatal("devices did not converge on the new account")
 	}
@@ -185,7 +185,7 @@ func TestBudgetSwapBanExhaustionAccountBudgetWaitAndResume(t *testing.T) {
 	if got := current(t, f.st, tenant); got != pro {
 		t.Fatalf("exhaustion should swap to Pro, got %s", got)
 	}
-	waitPush(t, ch1, pro)
+	f.wantPush(ch1, pro)
 
 	// Repeated notifications for the same fault swap only once.
 	f.coord.RunBudgetSwapPass(ctx)
@@ -224,8 +224,8 @@ func TestBudgetSwapBanExhaustionAccountBudgetWaitAndResume(t *testing.T) {
 	if _, err := f.st.RecoverExpiredRateLimits(); err != nil {
 		t.Fatal(err)
 	}
-	drain(ch1)
-	drain(ch2)
+	f.drain(ch1)
+	f.drain(ch2)
 	f.syncAllowances()
 	f.eligible(d1)
 	f.eligible(d2)
@@ -238,13 +238,8 @@ func TestBudgetSwapBanExhaustionAccountBudgetWaitAndResume(t *testing.T) {
 	if got := current(t, f.st, tenant); got != b {
 		t.Fatalf("resume should pick the recovered b, got %s", got)
 	}
-	for _, d := range []string{d1, d2} {
-		if _, err := f.host(d); err != nil {
-			t.Fatal(err)
-		}
-	}
-	waitPush(t, ch1, b)
-	waitPush(t, ch2, b)
+	f.wantPush(ch1, b)
+	f.wantPush(ch2, b)
 	if w, _ := f.st.BudgetWaiting(tenant); w {
 		t.Fatal("waiting flag survived the resume")
 	}

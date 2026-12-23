@@ -24,6 +24,7 @@ type healthFixture struct {
 	st       *store.Store
 	coord    *Coordinator
 	h        *hub.Hub
+	devices  []*fakeDevice
 	mu       sync.Mutex
 	now      time.Time
 	usage    http.HandlerFunc

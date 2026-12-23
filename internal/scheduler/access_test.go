@@ -3,8 +3,8 @@ package scheduler
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -34,59 +34,62 @@ func (f *healthFixture) device(tenantID string) (string, chan hub.ServerMessage)
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	raw, ch := make(chan hub.ServerMessage, 32), make(chan hub.ServerMessage, 256)
-	conn := f.h.Register(dev.ID, raw, nil, func() {})
-	var done sync.WaitGroup
-	done.Go(func() {
-		for {
-			select {
-			case <-f.t.Context().Done():
-				return
-			case m := <-raw:
-				// A computer that is hosting follows its account by itself.
-				if m.Type == "grant_changed" || m.Type == "grants_updated" {
-					f.resume(dev.ID, conn)
-				}
-				ch <- m
-			}
-		}
-	})
-	f.t.Cleanup(done.Wait)
-	return dev.ID, ch
+	d := &fakeDevice{f: f, id: dev.ID, raw: make(chan hub.ServerMessage, 32), seen: make(chan hub.ServerMessage, 256)}
+	d.conn = f.h.Register(dev.ID, d.raw, nil, func() {})
+	f.devices = append(f.devices, d)
+	return dev.ID, d.seen
 }
 
-// resume takes the grant that the device has, as its client does after a
-// change, and reports whether its tokens were sent.
-func (f *healthFixture) resume(id string, conn uint64) bool {
-	g, valid, err := f.st.CheckActiveGrantValid(id)
-	s := f.h.Current(id)
-	if err != nil || g == nil || !valid || s.Activated && s.GrantID == g.ID && s.Seq == g.DeviceSeq {
+// fakeDevice does what the client does with its messages, but only when the
+// test lets it: every operation of the server is complete by then.
+type fakeDevice struct {
+	f         *healthFixture
+	id        string
+	conn      uint64
+	raw, seen chan hub.ServerMessage // from the server, and after the device has read them
+}
+
+// deliver lets all devices read what was sent, and answer, until all is quiet.
+func (f *healthFixture) deliver() {
+	for again := true; again; {
+		again = false
+		for _, d := range f.devices {
+			for len(d.raw) > 0 {
+				m := <-d.raw
+				// News of the list change nothing. A change is followed when offered.
+				if m.Type == "grant_changed" {
+					d.take()
+				}
+				d.seen <- m
+				again = true
+			}
+		}
+	}
+}
+
+// take hosts the grant that the device has, and reports whether its tokens
+// were sent.
+func (d *fakeDevice) take() bool {
+	f := d.f
+	g, valid, err := f.st.CheckActiveGrantValid(d.id)
+	if err != nil || g == nil || !valid {
 		return false
 	}
-	f.h.EnableChanges(id, conn)
-	return f.h.Activate(id, conn, hub.ServerMessage{Type: "activated", GrantID: g.ID, DeviceSeq: g.DeviceSeq}) && f.coord.PushCurrentStateToDevice(id)
+	f.h.EnableChanges(d.id, d.conn)
+	return f.h.Activate(d.id, d.conn, hub.ServerMessage{Type: "activated", GrantID: g.ID, DeviceSeq: g.DeviceSeq}) && f.coord.PushCurrentStateToDevice(d.id)
 }
 
-// settle waits until the device hosts the grant that it has.
-func (f *healthFixture) settle(ids ...string) {
-	f.t.Helper()
-	for _, id := range ids {
-		for end := time.Now().Add(3 * time.Second); ; time.Sleep(time.Millisecond) {
-			g, _, err := f.st.CheckActiveGrantValid(id)
-			if s := f.h.Current(id); err == nil && g != nil && s.Activated && s.GrantID == g.ID && s.Seq == g.DeviceSeq {
-				break
-			}
-			if time.Now().After(end) {
-				f.t.Fatal("the device did not follow", err)
-			}
-		}
-	}
+func (f *healthFixture) take(id string) bool {
+	f.deliver()
+	i := slices.IndexFunc(f.devices, func(d *fakeDevice) bool { return d.id == id })
+	return f.devices[i].take()
 }
 
 // host is what a click on the start button does, unless the device is hosting
 // already. Then its account is only checked again.
 func (f *healthFixture) host(id string) (bool, error) {
 	f.t.Helper()
+	f.deliver()
 	s := f.h.Current(id)
 	if s.Activated {
 		return f.coord.EnsureTenantDeviceAutoGrant(f.t.Context(), id)
@@ -98,8 +101,7 @@ func (f *healthFixture) host(id string) (bool, error) {
 	if err := f.coord.Allocate(f.t.Context(), id, s.ID, d.Seq, ""); err != nil {
 		return false, err
 	}
-	// It may have heard of the grant already.
-	return f.resume(id, s.ID) || f.h.IsOnline(id), nil
+	return f.take(id), nil
 }
 
 func (f *healthFixture) pool(ids ...string) string {
@@ -111,28 +113,23 @@ func (f *healthFixture) pool(ids ...string) string {
 	return id
 }
 
-func waitPush(t *testing.T, ch chan hub.ServerMessage, accountID string) hub.ServerMessage {
-	t.Helper()
-	deadline := time.After(3 * time.Second)
-	for {
-		select {
-		case m := <-ch:
-			if m.Type == "token_push" && m.AccountID == accountID {
-				return m
-			}
-		case <-deadline:
-			t.Fatalf("no token_push for %s", accountID)
+// wantPush returns the next tokens of an account that the device got.
+func (f *healthFixture) wantPush(ch chan hub.ServerMessage, accountID string) hub.ServerMessage {
+	f.t.Helper()
+	f.deliver()
+	for len(ch) > 0 {
+		if m := <-ch; m.Type == "token_push" && m.AccountID == accountID {
+			return m
 		}
 	}
+	f.t.Fatalf("no token_push for %s", accountID)
+	return hub.ServerMessage{}
 }
 
-func drain(ch chan hub.ServerMessage) {
-	for {
-		select {
-		case <-ch:
-		default:
-			return
-		}
+func (f *healthFixture) drain(ch chan hub.ServerMessage) {
+	f.deliver()
+	for len(ch) > 0 {
+		<-ch
 	}
 }
 
@@ -165,7 +162,7 @@ func TestSingleModeAutoDispatchAndAccountChange(t *testing.T) {
 		if err != nil || !pushed {
 			t.Fatalf("single auto grant: pushed=%v err=%v", pushed, err)
 		}
-		if m := waitPush(t, d.ch, a); m.RefreshToken != vault.PlaceholderRefreshToken {
+		if m := f.wantPush(d.ch, a); m.RefreshToken != vault.PlaceholderRefreshToken {
 			t.Fatal("Mode A auto grant leaked the RT")
 		}
 		g, _, _ := f.st.CheckActiveGrantValid(d.id)
@@ -185,18 +182,18 @@ func TestSingleModeAutoDispatchAndAccountChange(t *testing.T) {
 	}
 
 	f.coord.RunTick(ctx) // b has a current token
-	f.settle(d1, d2)
+	f.deliver()
 
 	// Changing the single account moves every device over.
 	if err := f.st.UpdateTenant(tenant, store.TenantInput{Name: "renamed", MaxDevices: 10, Status: "active",
 		Mode: &store.TenantModeConfig{AccessMode: store.AccessSingle, SingleAccountID: b}}, "platform"); err != nil {
 		t.Fatal(err)
 	}
-	drain(ch1)
-	drain(ch2)
+	f.drain(ch1)
+	f.drain(ch2)
 	f.coord.SyncTenantDevices(ctx, tenant)
-	waitPush(t, ch1, b)
-	waitPush(t, ch2, b)
+	f.wantPush(ch1, b)
+	f.wantPush(ch2, b)
 	if activeAccount(t, f.st, d1) != b || activeAccount(t, f.st, d2) != b {
 		t.Fatal("devices still on the old single account")
 	}
@@ -215,7 +212,7 @@ func TestSingleModeRentalIsNeverStolen(t *testing.T) {
 	if pushed, err := f.host(d1); err != nil || !pushed {
 		t.Fatalf("rental auto grant: %v %v", pushed, err)
 	}
-	if m := waitPush(t, ch1, acc); m.Mode != store.GrantShare || m.RefreshToken != vault.PlaceholderRefreshToken {
+	if m := f.wantPush(ch1, acc); m.Mode != store.GrantShare || m.RefreshToken != vault.PlaceholderRefreshToken {
 		t.Fatalf("expected the AT with a placeholder RT: %+v", m)
 	}
 	if pushed, err := f.host(d2); err != nil || pushed || activeAccount(t, f.st, d2) != "" {
@@ -259,7 +256,7 @@ func TestManagedModeAutoAssignAutoSwapAndDailyLimit(t *testing.T) {
 	if first == "" || activeAccount(t, f.st, dev) != first {
 		t.Fatalf("current account not dispatched: %+v", ta)
 	}
-	waitPush(t, ch, first)
+	f.wantPush(ch, first)
 
 	// Healthy account: an auto policy still files a request for the admin.
 	out, err := f.coord.RequestSwap(ctx, tenant, dev, store.SwapSourceClient, "慢")
@@ -279,7 +276,7 @@ func TestManagedModeAutoAssignAutoSwapAndDailyLimit(t *testing.T) {
 	if err != nil || out.Status != store.SwapAutoApproved || !out.AutoSwapped || out.NewAccountID == first {
 		t.Fatalf("auto swap: %+v %v", out, err)
 	}
-	waitPush(t, ch, out.NewAccountID)
+	f.wantPush(ch, out.NewAccountID)
 	if activeAccount(t, f.st, dev) != out.NewAccountID {
 		t.Fatal("device not moved to the new account")
 	}
@@ -310,7 +307,7 @@ func TestManagedModeAutoAssignAutoSwapAndDailyLimit(t *testing.T) {
 	if err != nil || ap.NewAccountID != target {
 		t.Fatalf("approve: %+v %v", ap, err)
 	}
-	waitPush(t, ch, target)
+	f.wantPush(ch, target)
 	if r, _ := f.st.GetSwapRequest(out.RequestID); r.Status != store.SwapApproved || r.NewAccountID != target || r.ReviewedBy != "platform" {
 		t.Fatalf("approved record: %+v", r)
 	}
@@ -360,7 +357,7 @@ func TestManagedSilentSwapAndLimitFallback(t *testing.T) {
 	if ta.CurrentAccountID == first || ta.CurrentAccountID == "" {
 		t.Fatalf("silent swap did not run: %+v", ta)
 	}
-	waitPush(t, ch, ta.CurrentAccountID)
+	f.wantPush(ch, ta.CurrentAccountID)
 	snap, _ := f.st.BuildSnapshot("platform", "", nil)
 	if len(snap.SwapRequests) != 1 || snap.SwapRequests[0].TriggerSource != store.SwapSourceSilent || snap.SwapRequests[0].Status != store.SwapAutoApproved {
 		t.Fatalf("silent swap record: %+v", snap.SwapRequests)
@@ -405,8 +402,8 @@ func TestReviewRegressionsModeTransitionsPoolExpiryAndVoluntaryReturn(t *testing
 	if ok, err := f.host(dev1); err != nil || !ok {
 		t.Fatalf("single auto grant: ok=%v err=%v", ok, err)
 	}
-	waitPush(t, ch1, x)
-	drain(ch1)
+	f.wantPush(ch1, x)
+	f.drain(ch1)
 
 	expShort := f.clock().Add(2 * time.Hour).Unix()
 	if _, err := f.st.UpdateTenantWithSync(t1, store.TenantInput{
@@ -423,7 +420,7 @@ func TestReviewRegressionsModeTransitionsPoolExpiryAndVoluntaryReturn(t *testing
 	if ok, err := f.host(dev1); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
-	waitPush(t, ch1, y)
+	f.wantPush(ch1, y)
 	open, _ := f.st.ListDeviceOpenGrants(dev1)
 	if len(open) != 1 || open[0].AccountID != y || !open[0].ViaPool || !open[0].FollowPoolExpiry || open[0].EndsAt != expShort {
 		t.Fatalf("managed grant after single->managed must follow pool expiry: %+v", open)
@@ -478,13 +475,13 @@ func TestReviewRegressionsModeTransitionsPoolExpiryAndVoluntaryReturn(t *testing
 	}, "platform"); err != nil {
 		t.Fatal(err)
 	}
-	drain(ch1)
+	f.drain(ch1)
 	f.advance(3 * time.Hour)
 	f.coord.RunTick(ctx)
 	if ok, err := f.host(dev1); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
-	waitPush(t, ch1, z)
+	f.wantPush(ch1, z)
 	ta1, _ := f.st.GetTenantAccess(t1)
 	if ta1.CurrentAccountID != z {
 		t.Fatalf("expired P1 must auto-rebind managed tenant to P2: %+v", ta1)
@@ -495,8 +492,8 @@ func TestReviewRegressionsModeTransitionsPoolExpiryAndVoluntaryReturn(t *testing
 	tB := f.tenant(&store.TenantModeConfig{AccessMode: store.AccessSingle, SingleAccountID: bAcc})
 	devB, chB := f.device(tB)
 	leaseTo(t, f.coord, bAcc, devB, store.GrantTerm{Minutes: 600, ForceDirect: true})
-	f.resume(devB, f.h.Current(devB).ID)
-	waitPush(t, chB, bAcc)
+	f.take(devB)
+	f.wantPush(chB, bAcc)
 	gB, _, _ := f.st.CheckActiveGrantValid(devB)
 	accB, _, err := f.st.GetAccountTokens(bAcc)
 	if err != nil {
@@ -549,6 +546,7 @@ func TestExclusiveSkipsLegacyDispatchAndSwap(t *testing.T) {
 	if _, err := f.coord.RequestSwap(t.Context(), tenant, dev, store.SwapSourcePortal, ""); err != ErrSwapUnsupported {
 		t.Fatal(err)
 	}
+	f.deliver()
 	if activeAccount(t, f.st, dev) != "" || len(ch) > 0 {
 		t.Fatal("unexpected dispatch")
 	}

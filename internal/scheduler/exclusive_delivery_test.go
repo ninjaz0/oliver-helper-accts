@@ -59,10 +59,7 @@ func TestExclusiveDeliveryFollowsTwoDevices(t *testing.T) {
 			chans = []chan hub.ServerMessage{one, two}
 		}
 		for _, ch := range chans {
-			m := waitPush(t, ch, id)
-			for m.Generation < gen {
-				m = waitPush(t, ch, id)
-			}
+			m := f.wantPush(ch, id)
 			if m.Mode != "share" || m.AccessToken != at || m.Generation != gen || m.RefreshToken != vault.PlaceholderRefreshToken {
 				t.Fatal("unexpected delivery")
 			}
@@ -76,7 +73,7 @@ func TestExclusiveDeliveryFollowsTwoDevices(t *testing.T) {
 			} else if strings.Count(stored, ".") != 2 && claims.OpenAIAuth.ChatGPTPlanType != "pro" {
 				t.Fatal("generated id_token lost the plan")
 			}
-			drain(ch)
+			f.drain(ch)
 		}
 	}
 	a := add("one", 1)
@@ -89,6 +86,7 @@ func TestExclusiveDeliveryFollowsTwoDevices(t *testing.T) {
 	b := add("two", 2)
 	quiet := func(ch chan hub.ServerMessage) {
 		t.Helper()
+		f.deliver()
 		for len(ch) > 0 {
 			if m := <-ch; m.Type != "grants_updated" {
 				t.Fatal("another computer's switch reached this one", m.Type)
@@ -115,6 +113,13 @@ func TestExclusiveDeliveryFollowsTwoDevices(t *testing.T) {
 	f.advance(24 * time.Hour)
 	f.coord.runExpiryPass(t.Context())
 	check(f.st.EvaluateExclusive(u))
+	f.deliver()
+	// A computer that was just wiped would not hear of another card.
+	for _, d := range []string{first, second} {
+		if got := activeAccount(t, f.st, d); got != "" {
+			t.Fatal("disabled auto switch gave out another card", got)
+		}
+	}
 	for _, ch := range []chan hub.ServerMessage{one, two} {
 		wiped := false
 		for len(ch) > 0 {
