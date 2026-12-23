@@ -2294,3 +2294,7 @@ body .auth-note, body .auth-download__sub, .usage-chart .uc-tick {
 .shop-admin .kpi-grid { grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
 #auth-mode, #auth-step:not(:empty) { margin-bottom: 16px; }
 .panel__head .field__hint .btn { flex: none; margin-left: 6px; min-height: 28px; vertical-align: middle; }
+
+/* Releases of the desktop client: the status takes what is left. */
+.client-releases .cell-sub { white-space: nowrap; }
+.client-releases td:nth-child(3) { min-width: 10em; }

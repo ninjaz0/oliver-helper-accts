@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { editPayload, loginList, openLogins } from '../admin/card-logins.js';
+import { editPayload, loginList, loginModeNote, openLogins } from '../admin/card-logins.js';
 import { createExclusiveAdmin, eligibleUsers, intakePreview, renderExclusiveAdmin } from '../admin/exclusive.js';
 import { api, APIError, watchSessionChanges } from '../api.js';
 import { exclusiveForUser, exclusivePortal, exclusiveQuota, exclusiveSelect, exclusiveWithChange } from '../exclusive.js';
@@ -376,4 +376,14 @@ test('the portal marks computers that have to sign in first, and pauses a broken
   assert.match(html, /账号异常，等待管理员处理/);
   assert.match(html, /已暂停计时/);
   assert.doesNotMatch(html, /<time|到期 ·/);
+});
+
+test('the sign-in switch says only what the administrator has to do', () => {
+  const set = { mode: 'off', insiders: 2, unverified: 3 };
+  assert.equal(loginModeNote(set, 'off', 5), '');
+  assert.equal(loginModeNote(set, 'on', 0), '');
+  assert.match(loginModeNote(set, 'on', 5), /5 台电脑要先更新/);
+  assert.match(loginModeNote({ ...set, insiders: 0 }, 'test', 0), /先在用户管理里勾选/);
+  assert.match(loginModeNote({ ...set, mode: 'on' }, 'off', 0), /由管理员授权，库存里 3 个/);
+  assert.doesNotMatch(loginModeNote({ ...set, mode: 'on', unverified: 0 }, 'off', 0), /库存/);
 });

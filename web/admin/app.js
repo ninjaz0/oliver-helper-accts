@@ -2607,7 +2607,6 @@ function openTenantModal(existing = null) {
             <input type="checkbox" id="tf-insider" ${existing?.insider ? 'checked' : ''}>
             <span>内测用户</span>
           </label>
-          <span class="field__hint">名下所有电脑先收到测试版和内测功能。取消后不退回旧版本。</span>
         </div>
         <label class="checkbox-row" data-fields="exclusive">
           <input type="checkbox" role="switch" id="tf-auto-switch" ${existing?.exclusiveAutoSwitch ? 'checked' : ''}>

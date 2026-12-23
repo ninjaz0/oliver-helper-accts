@@ -48,6 +48,13 @@ export function editPayload(card, values) {
   return !Object.keys(body).length && card.status !== 'fault' ? { problem: '没有要保存的修改。' } : { body };
 }
 
+/** What a change of the switch costs, or has to wait for. */
+export function loginModeNote(set, mode, waiting) {
+  if (mode === 'off') return set.mode === 'off' ? '' : `已交付但没有登录过的账号要由管理员授权${set.unverified ? `，库存里 ${set.unverified} 个没有登录过的账号不能再出售` : ''}。`;
+  if (mode === 'test' && !set.insiders) return '还没有内测用户，请先在用户管理里勾选。';
+  return waiting ? `${waiting} 台电脑要先更新客户端才能登录。` : '';
+}
+
 export function createCardLogins({ snapshot, openModal, closeModal, toast, refreshState, setModalLocked }) {
   const find = (id) => snapshot()?.exclusiveAccounts?.find((a) => a.id === id);
 
@@ -129,15 +136,15 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
     try { set = await api.clientLogin(); } catch (error) { toast(error.message, 'error'); return; }
     const users = snapshot().tenants.filter((t) => t.userKind === 'exclusive' && !t.isAdmin);
     const computers = snapshot().devices.filter((d) => d.status === 'active' && users.some((t) => t.id === d.tenantId));
-    const option = (id, name, text) => `<label class="checkbox-row"><input type="radio" name="client-login" value="${id}" ${set.mode === id ? 'checked' : ''}>
-      <span><strong>${name}</strong><br><span class="muted">${text}</span></span></label>`;
+    const insider = (d) => users.some((t) => t.id === d.tenantId && t.insider);
+    const waiting = (mode) => computers.filter((d) => !d.signsIn && (mode === 'on' || insider(d))).length;
+    const option = (id, name) => `<label class="checkbox-row"><input type="radio" name="client-login" value="${id}" ${set.mode === id ? 'checked' : ''}><span>${name}</span></label>`;
     openModal('独享账号的登录方式', `<form class="form-stack" id="client-login-form">
-      ${option('off', '由服务器登录', '管理员逐个授权，服务器负责续签和查额度。')}
-      ${option('test', '仅内测用户在自己的电脑上登录', `现有 ${set.insiders} 个独享内测用户，在用户管理里勾选。其他人不变。`)}
-      ${option('on', '所有用户都在自己的电脑上登录', '录入时选好套餐就能出售，不用逐个授权。首次上号时自动登录，之后由用户的电脑续签和查额度。')}
-      <p class="field__hint">用户需要新版客户端，现有 ${computers.length} 台电脑里 ${computers.filter((d) => d.signsIn).length} 台已更新。改回服务器登录后，已经登录的电脑仍可用到服务结束，已交付但没有登录过的账号要由管理员授权。${set.unverified ? `现有 ${set.unverified} 个账号没有登录过，只有用新方式才能出售。` : ''}</p>
+      ${option('off', '由服务器登录')}
+      ${option('test', '仅内测用户在自己的电脑上登录')}
+      ${option('on', '所有用户都在自己的电脑上登录')}
+      <p class="field__hint" id="client-login-note" role="status" hidden></p>
       <details class="tenant-advanced"><summary>登录页识别规则</summary>
-        <p class="field__hint">OpenAI 改了登录页、自动填写停住时，可以在这里更新，不用发布新客户端。规则只能决定点哪个按钮，不能改变填写密码的网站。</p>
         <textarea class="textarea mono" id="client-login-rules" rows="10" spellcheck="false" aria-label="登录页识别规则">${esc(set.rules || set.builtinRules)}</textarea>
         <button type="button" class="btn btn--sm" id="client-login-default">恢复默认规则</button></details>
       <div class="form-error" role="alert" id="client-login-error" hidden></div></form>`,
@@ -145,7 +152,15 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
     const form = $('#client-login-form'), save = $('#client-login-save'), err = $('#client-login-error');
     const rules = $('#client-login-rules');
     const mode = () => form.querySelector('[name=client-login]:checked')?.value;
-    form.onchange = () => { err.hidden = true; };
+    // Only what the choice needs from the administrator.
+    const sync = () => {
+      const text = loginModeNote(set, mode(), waiting(mode()));
+      $('#client-login-note').textContent = text;
+      $('#client-login-note').hidden = !text;
+      err.hidden = true;
+    };
+    sync();
+    form.onchange = sync;
     $('#client-login-cancel').onclick = closeModal;
     $('#client-login-default').onclick = () => { rules.value = set.builtinRules; };
     form.onsubmit = async (e) => {
