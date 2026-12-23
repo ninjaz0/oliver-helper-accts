@@ -39,7 +39,7 @@ func previous(out string) (*update.ReleaseManifest, error) {
 // A hard link publishes a complete file without replacing any existing name.
 // A failed transaction can leave unreferenced immutable objects, never a
 // partially updated prior release. The manifest rename is the sole commit.
-func promote(stage, out string, m update.ReleaseManifest, implicitTime bool) error {
+func promote(stage, out string, m update.ReleaseManifest, self *update.Release, implicitTime bool) error {
 	raw, err := m.MarshalForPublish()
 	if err != nil {
 		return err
@@ -67,6 +67,9 @@ func promote(stage, out string, m update.ReleaseManifest, implicitTime bool) err
 		case 0:
 			if implicitTime {
 				m.PublishedAt = old.PublishedAt
+				if self != nil {
+					self.PublishedAt = old.PublishedAt
+				}
 			}
 			if !reflect.DeepEqual(*old, m) {
 				return fmt.Errorf("%s build %d 已发布，不能改变内容", m.Version, m.Build)
@@ -74,7 +77,11 @@ func promote(stage, out string, m update.ReleaseManifest, implicitTime bool) err
 			retry = true
 		}
 	}
-	for _, obj := range m.Objects() {
+	objects := m.Objects()
+	if self != nil {
+		objects = append(objects, self.Objects()...)
+	}
+	for _, obj := range objects {
 		dst, exists, err := update.SafeJoin(out, obj.Name)
 		if err != nil {
 			return err
@@ -94,6 +101,15 @@ func promote(stage, out string, m update.ReleaseManifest, implicitTime bool) err
 		}
 		if hash != obj.SHA256 || size != obj.Size {
 			return fmt.Errorf("制品 %s 摘要或大小不符，拒绝覆盖", obj.Name)
+		}
+	}
+	if self != nil {
+		raw, err := json.MarshalIndent(self, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := writeAtomic(filepath.Join(out, selfUpdateFile(self.Build)), append(raw, '\n'), 0644); err != nil {
+			return err
 		}
 	}
 	if retry {

@@ -6,6 +6,7 @@
 # Environment:
 #   APP_VERSION / APP_BUILD  release identity (default: main.AppVersion / main.AppBuild)
 #   ARCHES                   default "amd64 arm64"
+#   ACCTS_LOCAL_BUILD=1      build without release keys, for trials on this machine
 #   GO_BIN                   Go toolchain (default: go in PATH; needs Go ≥ 1.26)
 #   GO_WINRES                go-winres binary (default: go-winres in PATH, else `go run` the pinned module)
 set -euo pipefail
@@ -39,6 +40,11 @@ if [[ -z "$GO_BIN" ]]; then
   exit 1
 fi
 (cd "$ROOT_DIR" && "$GO_BIN" run ./cmd/accts-release -check-version -version "$APP_VERSION")
+# A program without the release keys can never update itself. Only a build that
+# stays on this machine may go without them.
+if [[ "${ACCTS_LOCAL_BUILD:-}" != 1 ]]; then
+  (cd "$ROOT_DIR" && "$GO_BIN" run ./cmd/accts-sign keys)
+fi
 
 # Keep the Windows resource build number in sync with the updater.
 NUMERIC="${APP_VERSION%%[-+]*}"

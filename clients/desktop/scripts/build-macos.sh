@@ -8,6 +8,7 @@
 #   CODESIGN_IDENTITY        "Developer ID Application: …" (default "-" = ad-hoc)
 #   BUILD_DMG=1              also build dist/OliverACCTS.dmg
 #   NOTARY_PROFILE           notarytool keychain profile; notarizes + staples the DMG
+#   ACCTS_LOCAL_BUILD=1      build without release keys, for trials on this machine
 #   GO_BIN                   Go toolchain (default: go in PATH; needs Go ≥ 1.26)
 set -euo pipefail
 
@@ -46,6 +47,11 @@ if [[ -z "$GO_BIN" ]]; then
   exit 1
 fi
 (cd "$ROOT_DIR" && "$GO_BIN" run ./cmd/accts-release -check-version -version "$APP_VERSION")
+# A program without the release keys can never update itself. Only a build that
+# stays on this machine may go without them.
+if [[ "${ACCTS_LOCAL_BUILD:-}" != 1 ]]; then
+  (cd "$ROOT_DIR" && "$GO_BIN" run ./cmd/accts-sign keys)
+fi
 
 export MACOSX_DEPLOYMENT_TARGET=14.0
 export CGO_ENABLED=1

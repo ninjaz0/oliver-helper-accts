@@ -1,0 +1,33 @@
+#!/bin/bash
+# Makes the two release keys. Run once by the owner of the product, in Terminal
+# on their own Mac. See docs/auto-update/keys.md.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+DIR="${HOME:?}/OliverACCTS-keys"
+PINNED="$HOME/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.darwin-arm64/bin"
+if [[ -x "$PINNED/go" ]]; then export PATH="$PINNED:$PATH"; fi
+command -v go >/dev/null || { echo "找不到 Go，请让发布线程先准备好" >&2; exit 1; }
+if [[ ! -t 0 ]]; then echo "请在「终端」里由本人运行" >&2; exit 1; fi
+mkdir -p "$DIR"
+chmod 700 "$DIR"
+go build -o "$DIR/accts-sign" ./cmd/accts-sign
+for name in main backup; do
+  echo
+  if [[ "$name" == main ]]; then
+    echo "第 1 把：日常发布用。口令每次发布都要输入。"
+  else
+    echo "第 2 把：备用。口令请和第 1 把不同。"
+  fi
+  if grep -q "^$name " internal/update/release_keys.txt; then
+    echo "已经有 $name 的公钥，跳过。"
+    continue
+  fi
+  "$DIR/accts-sign" keygen -name "$name" -private "$DIR/$name.json"
+done
+echo
+echo "现在各输入一次口令，确认两把都能用。"
+go build -o "$DIR/accts-sign" ./cmd/accts-sign
+"$DIR/accts-sign" check -private "$DIR/main.json"
+"$DIR/accts-sign" check -private "$DIR/backup.json"
+echo
+echo "完成。请把 $DIR/backup.json 复制到 U 盘，确认能打开后，从这台 Mac 上删除。"
