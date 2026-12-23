@@ -31,6 +31,21 @@ import (
 
 const tempPrefix = "accts-login-"
 
+// Sweep removes what a crash during a sign-in left behind, here or in the
+// window of the desktop app, which uses the same names. No sign-in takes this
+// long.
+func Sweep() {
+	found, _ := os.ReadDir(os.TempDir())
+	for _, e := range found {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), tempPrefix) {
+			continue
+		}
+		if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > 20*time.Minute {
+			_ = os.RemoveAll(filepath.Join(os.TempDir(), e.Name()))
+		}
+	}
+}
+
 // Command builds a command that opens no console window.
 type Command func(ctx context.Context, name string, args ...string) *exec.Cmd
 

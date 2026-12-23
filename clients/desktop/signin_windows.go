@@ -25,7 +25,7 @@ func openSigninWindow(link string) (signinWindow, error) {
 	if err != nil {
 		return nil, err
 	}
-	dir, err := os.MkdirTemp("", "accts-login-")
+	dir, err := os.MkdirTemp("", "accts-login-") // see codexlogin.Sweep
 	if err != nil {
 		return nil, err
 	}

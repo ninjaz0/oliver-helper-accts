@@ -209,10 +209,15 @@ func (k *cardKeeper) nudge() {
 // of a minute. Without it nothing is renewed, because the administrator may
 // have done so meanwhile.
 func (k *cardKeeper) run(ctx context.Context) {
+	tidy := time.NewTicker(30 * time.Minute)
+	defer tidy.Stop()
+	codexlogin.Sweep()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-tidy.C:
+			codexlogin.Sweep()
 		case <-k.wake:
 			k.pass(ctx)
 		}

@@ -221,3 +221,29 @@ func TestOfficialCodex(t *testing.T) {
 	}
 	t.Log("ready in", time.Since(begin))
 }
+
+func TestSweep(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	t.Setenv("TMP", tmp)
+	long := time.Now().Add(-time.Hour)
+	for _, name := range []string{tempPrefix + "crashed", tempPrefix + "running", "something-else"} {
+		dir := filepath.Join(tmp, name)
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte("{}"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if name != tempPrefix+"running" {
+			if err := os.Chtimes(dir, long, long); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	Sweep()
+	left, err := os.ReadDir(tmp)
+	if err != nil || len(left) != 2 || left[0].Name() != tempPrefix+"running" || left[1].Name() != "something-else" {
+		t.Fatal(left, err)
+	}
+}
