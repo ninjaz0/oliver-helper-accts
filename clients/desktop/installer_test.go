@@ -724,3 +724,27 @@ func TestSlowInstallerStillOwnsAcceptance(t *testing.T) {
 		})
 	}
 }
+
+// Starting a process is not proof that it could read the handoff. The shell
+// must stay up if the installer exits before it takes responsibility.
+func TestInstallerMustClaimBeforeQuit(t *testing.T) {
+	f := newUpdateFixture(t, "works")
+	r := f.record(agent.UpdateReady, os.Getpid())
+	if err := r.Save(f.dir); err != nil {
+		t.Fatal(err)
+	}
+	f.in.step = func(what string, do func() error) error {
+		if what == "begin" {
+			if err := os.WriteFile(filepath.Join(f.dir, "update-handoff.json"), []byte("{"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return do()
+	}
+	err := f.in.start()
+	f.until("installer of 700")
+	if err == nil {
+		t.Fatal("shell would quit without a working installer")
+	}
+	f.installed(700)
+}

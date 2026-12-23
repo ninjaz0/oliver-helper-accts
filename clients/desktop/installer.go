@@ -80,7 +80,7 @@ type installer struct {
 
 func newInstaller(dir string) installer {
 	in := installer{dir: dir, installOps: systemInstall, exitWait: updateExitWait, healthWait: updateHealthWait, coreWait: updateCoreWait, noShow: updateNoShow, releaseWait: updateReleaseWait, grace: 3 * time.Second, poll: 50 * time.Millisecond}
-	in.begin, in.hold = beginInstaller, agent.HoldTrial
+	in.hold = agent.HoldTrial
 	in.wanted = func(build int) (bool, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), updateAskWait)
 		defer cancel()
@@ -159,7 +159,13 @@ func (in installer) start() error {
 		return err
 	}
 	release()
-	return in.step("begin", func() error { return in.begin(programIn(from)) })
+	return in.step("begin", func() error {
+		program := programIn(from)
+		if in.begin != nil {
+			return in.begin(program)
+		}
+		return in.beginInstaller(program, r)
+	})
 }
 
 // finish is the whole work of the installer. build is the one of this program.
@@ -689,13 +695,37 @@ func (in installer) leave(nonce string) {
 }
 
 // beginInstaller runs a program as the installer, independent of this process.
-func beginInstaller(program string) error {
+func (in installer) beginInstaller(program string, r *agent.UpdateRecord) error {
 	cmd := exec.Command(program, finishArg)
 	detachProcess(cmd)
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	return cmd.Process.Release()
+	if r.Phase == agent.UpdateUndo {
+		return cmd.Process.Release() // Going back must work even on a full disk.
+	}
+	// A successful Start says nothing about the child's first read. Keep
+	// the old shell alive until this installer has taken this handoff.
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+	claimed := false
+	if !in.wait(10*time.Second, func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+		}
+		now, err := agent.ReadUpdateRecord(in.dir)
+		claimed = err == nil && now != nil && now.Nonce == r.Nonce && now.Phase == agent.UpdateReady && now.InstallerPID == cmd.Process.Pid
+		return claimed
+	}) {
+		// Only our own child, still waiting for this process to exit.
+		_ = cmd.Process.Kill()
+	}
+	if !claimed {
+		return errHandoff
+	}
+	return nil
 }
 
 // handleInstaller answers the calls of this program that open no window.
