@@ -532,3 +532,37 @@ test('the account in use cannot be chosen again and is not greyed out', async ()
   assert.doesNotMatch(classes(row), /is-disabled|is-clickable/);
   assert.match(classes(shared.accountRow(item, { mode: 'popover', disabled: true })), /is-disabled/);
 });
+
+test('the login window shows the address only when it is needed', async () => {
+  let message = '账号或密码错误';
+  const fresh = await page('login', m => { if (m === 'login_at_server') throw Error(message); });
+  const { username, password, server, address } = fresh.ids;
+  const attempt = async () => {
+    username.value = 'demo'; password.value = 'fixture';
+    await fresh.app.doLogin();
+  };
+  assert.equal(address.hidden, true);
+  await attempt();
+  assert.equal(address.hidden, true, 'a wrong password has nothing to do with it');
+  message = '无法连接服务器';
+  await attempt();
+  assert.equal(address.hidden, false, 'a wrong address looks like this');
+  server.value = 'http://wrong.test'; server.emit('input');
+  await attempt();
+  assert.equal(document.activeElement, server);
+
+  const unset = await page('login', m => m === 'get_snapshot' ? snap(1, { serverUrl: '', serverSource: 'unset' }) : {});
+  assert.equal(unset.ids.address.hidden, false);
+  unset.emit('ui:shown', { window: 'login' });
+  assert.equal(document.activeElement, unset.ids.server);
+
+  const bound = await page('login', m => m === 'get_snapshot' ? snap(1, { serverUrl: '', serverEditable: false }) : {});
+  assert.equal(bound.ids.address.hidden, true, 'it cannot be changed here');
+});
+
+test('escape closes the login window, and nothing follows its button', async () => {
+  const { calls } = await page('login');
+  document.emit('keydown', { key: 'Escape', target: {} });
+  assert.ok(calls.some(([method, params]) => method === 'close_window' && params.window === 'login'));
+  assert.match(source('login.html'), /id="submit"[^>]*>登录<\/button>\s*<\/form>\s*<\/main>/);
+});

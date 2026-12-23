@@ -10,8 +10,7 @@ import (
 )
 
 // egressNoticeFile marks a user who has been told what exit address
-// observation does. The login window tells everyone who signs in. Those who
-// were signed in when this version arrived see a notice once.
+// observation does. Everyone who is signed in sees a notice once.
 const egressNoticeFile = "egress-notice"
 
 func (b *Bridge) desktopState() desktopState {

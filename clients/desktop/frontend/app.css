@@ -581,20 +581,21 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
 
 /* ---------- 6.3 登录窗 ---------- */
 .login {
-  position: relative; height: 100%; padding: 32px 32px 14px; overflow: hidden; display: flex; flex-direction: column;
+  position: relative; height: 100%; padding: 32px; overflow: hidden; display: flex; flex-direction: column;
   background: radial-gradient(120% 60% at 50% -10%, var(--glow) 0%, transparent 60%), var(--shell-bg);
 }
-[data-platform="windows"] .login { padding-top: 24px; }
+[data-platform="windows"] .login { padding-block: 24px; }
 .login__drag { position: absolute; inset: 0 0 auto 0; height: 52px; --wails-draggable: drag; }
 [data-platform="windows"] .login__drag { display: none; }
-.login__head { flex: none; display: flex; flex-direction: column; align-items: center; text-align: center; }
+/* 内容整体居中，上下留白相等 */
+.login__head { flex: none; margin-top: auto; display: flex; flex-direction: column; align-items: center; text-align: center; }
 .login__brand { --wails-draggable: drag; }
 [data-platform="windows"] .login__brand { --wails-draggable: none; }
 .login__title { margin: 8px 0 0; font: var(--fw-semibold) var(--fs-display)/var(--lh-display) var(--font-sans); color: var(--ink-1); }
 .login__site { max-width: 100%; max-height: 72px; margin-top: 4px; overflow-y: auto; overflow-wrap: anywhere;
   font: var(--fw-regular) var(--fs-label)/var(--lh-label) var(--font-sans); color: var(--ink-3); }
 #target { user-select: text; }
-.login__form { margin-top: 14px; display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.login__form { margin: 14px 0 auto; display: flex; flex-direction: column; flex: 0 1 auto; min-height: 0; }
 /* 空间不足时只滚动表单，登录按钮始终可见。留出 4px 给焦点环 */
 .login__body { flex: 0 1 auto; min-height: 72px; overflow-y: auto; padding: 4px; margin: 0 -4px; }
 .login__body .field + .field { margin-top: 10px; }
@@ -602,14 +603,10 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
   font: var(--fw-regular) var(--fs-label)/var(--lh-label) var(--font-sans); color: var(--danger-ink); }
 .login__error:empty { display: none; }
 .login__error > span { flex: 1 1 55%; overflow-wrap: anywhere; }
-.login__submit { flex: none; margin-top: 14px; }
-.login__foot { flex: none; max-height: 60%; margin-top: auto; padding-top: 10px; overflow-y: auto;
-  font: var(--fw-regular) var(--fs-caption)/var(--lh-caption) var(--font-sans); color: var(--ink-3); }
-.login__more summary { width: fit-content; padding: 3px 0; cursor: pointer; }
-.login__more summary:hover { color: var(--ink-1); }
-.login__more p { margin: 2px 0 6px; }
-.login__more .input { margin: 4px 0 6px; }
-.login__skip { display: flex; align-items: center; justify-content: space-between; margin: 4px 0 0 -8px; }
+.login__submit { flex: none; margin-top: 12px; }
+/* 需要填地址时，用图标的位置换出一行输入框 */
+.login:has(#address:not([hidden])) .login__brand { display: none; }
+.login:has(#address:not([hidden]), .login__error:not(:empty)) { padding-block: 12px; }
 
 /* 第二个分组标题 */
 .group-h--second { margin-top: 8px; }
