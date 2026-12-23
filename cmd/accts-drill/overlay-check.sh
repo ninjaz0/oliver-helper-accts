@@ -6,8 +6,17 @@
 # programs talk to nobody.
 #
 #   cmd/accts-drill/overlay-check.sh <OliverACCTS.app 0.6.0> <OliverACCTS.app new>
+#   ROUNDS=5 cmd/accts-drill/overlay-check.sh …   until the first failure
 set -uo pipefail
 OLD="${1:?the released 0.6.0}" NEW="${2:?the new version}"
+if [[ -n "${ROUNDS:-}" ]]; then
+  for ((r = 1; r <= ROUNDS; r++)); do
+    echo "######## round $r of $ROUNDS"
+    if ! ROUNDS= bash "$0" "$OLD" "$NEW"; then echo "FAILED in round $r"; exit 1; fi
+  done
+  echo "ALL $ROUNDS ROUNDS PASSED"; exit 0
+fi
+failed=0
 APP=/Applications/OliverACCTS.app
 DATA="${HOME:?}/Library/Application Support/oliver-accts"
 KEEP="${HOME:?}/Library/Application Support/oliver-accts.kept-by-overlay-check"
@@ -73,12 +82,22 @@ show() {
   echo "$1: helper ${pid:-not running}, $(launchctl print "gui/$(id -u)/$LABEL" 2>&1 | grep -E '^\s*(state|runs|last exit code|parent bundle version) =|needs LWCR' | tr -s '\t\n ' ' ')"
 }
 runs() { launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null | grep -q 'state = running' && launchctl print "gui/$(id -u)/$LABEL" | grep -q "parent bundle version = $1"; }
-wait_for() { local what="$1" limit="$2"; shift 2; for ((i = 0; i < limit; i++)); do if "$@"; then echo "ok   $what (${i}s)"; return; fi; sleep 1; done; echo "FAIL $what"; }
+wait_for() { local what="$1" limit="$2"; shift 2; for ((i = 0; i < limit; i++)); do if "$@"; then echo "ok   $what (${i}s)"; return; fi; sleep 1; done; echo "FAIL $what"; failed=1; }
 number() { /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$1/Contents/Info.plist"; }
+
+# The system starts it again by itself, as after a crash or a restart.
+comes_back() { end_service; sleep 2; wait_for "service of $1 comes back by itself" 30 runs "$1"; }
+# The last program of this label may have been another one. Then the system has to
+# refuse this one twice first.
+register_old() {
+  service on; sleep 3
+  if runs "$(number "$OLD")"; then return; fi
+  sleep 12; service off; service on
+}
 
 echo "== 1. 0.6.0 with its service"
 ditto "$OLD" "$APP"
-service on
+register_old
 wait_for "service of the old version runs" 20 runs "$(number "$OLD")"
 show "old version"
 echo "== 2. the new version is copied over it, the service goes on"
@@ -91,17 +110,19 @@ echo "== 4. the new version is opened"
 open "$APP"
 wait_for "service of the new version runs" 60 runs "$(number "$NEW")"
 show "repaired"
+comes_back "$(number "$NEW")"
 echo "== 5. again from the start, but the new version is opened while the old service still runs"
 end_app; sleep 2; service off; sleep 1
 rm -rf /Applications/OliverACCTS.app; ditto "$OLD" "$APP"
-service on; sleep 1
-if ! runs "$(number "$OLD")"; then service off; service on; fi
+register_old
 wait_for "service of the old version runs" 20 runs "$(number "$OLD")"
 rm -rf /Applications/OliverACCTS.app; ditto "$NEW" "$APP"
 open "$APP"
 wait_for "service of the new version runs" 90 runs "$(number "$NEW")"
 show "replaced"
-end_service; sleep 12
+comes_back "$(number "$NEW")"
 show "after it ended once more"
 echo "== log of the new version"
 grep -h 'service\|update' "$DATA/logs/desktop.log" | tail -30
+if [[ $failed == 0 ]]; then echo "OVERLAY PASSED"; else echo "OVERLAY FAILED"; fi
+exit $failed

@@ -4,6 +4,7 @@
 # "OliverACCTS Trial" and its data. Needs the output of drill.sh build.
 #
 #   cmd/accts-drill/mac-check.sh <folder>
+#   ROUNDS=5 cmd/accts-drill/mac-check.sh <folder>   until the first failure
 #   cmd/accts-drill/mac-check.sh clean
 set -uo pipefail
 cd "$(dirname "$0")/../.."
@@ -27,6 +28,13 @@ clean() {
 }
 if [[ "${1:-}" == clean ]]; then clean; echo cleaned; exit 0; fi
 DIR="$(cd "${1:?folder of the drill}" && pwd)"
+if [[ -n "${ROUNDS:-}" ]]; then
+  for ((r = 1; r <= ROUNDS; r++)); do
+    echo "######## round $r of $ROUNDS"
+    if ! ROUNDS= bash "$0" "$DIR"; then echo "FAILED in round $r"; exit 1; fi
+  done
+  echo "ALL $ROUNDS ROUNDS PASSED"; exit 0
+fi
 build() { /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Contents/Info.plist"; }
 service() { launchctl print "gui/$(id -u)/$LABEL" 2>&1 | grep -E '^\s*(state|pid|runs|last exit code|parent bundle version) =|LWCR' | tr -s '\t\n ' ' '; echo; }
 # The service runs under a relative name, so only launchd knows which process it is.
@@ -38,6 +46,16 @@ logged() { grep -q "$1" "$LOG"; }
 ui() { [[ -n "$(running "$APP/Contents/MacOS/OliverACCTS")" ]]; }
 svc() { [[ "$(helper)" == running ]] && launchctl print "gui/$(id -u)/$LABEL" | grep -q 'state = running' && launchctl print "gui/$(id -u)/$LABEL" | grep -q "parent bundle version = $1"; }
 
+# The system starts it again by itself, as after a crash or a restart.
+comes_back() { end_service; sleep 2; until_true "service of $1 comes back by itself" 30 svc "$1"; service; }
+# register_old: the program that this Mac knew under the label was another one, so
+# the system may have to refuse this one twice first.
+register_old() {
+  "$APP/Contents/MacOS/OliverACCTS" --drill-service on
+  for _ in 1 2 3 4 5 6; do sleep .5; if svc 9001; then return; fi; done
+  sleep 12; "$APP/Contents/MacOS/OliverACCTS" --drill-service off; "$APP/Contents/MacOS/OliverACCTS" --drill-service on
+}
+
 clean >/dev/null 2>&1
 go run ./cmd/accts-drill push -dir "$DIR" -build 0
 go build -o "$DIR/accts-drill" ./cmd/accts-drill
@@ -46,7 +64,7 @@ echo $! > "$SERVER_PID"
 sleep 1
 ditto "$DIR/build-1/OliverACCTS Trial.app" "$APP"
 echo "== 1. service on, application open"
-"$APP/Contents/MacOS/OliverACCTS" --drill-service on
+register_old
 open "$APP"
 until_true "application runs" 20 ui
 until_true "service of 9001 runs" 20 svc 9001
@@ -58,6 +76,7 @@ until_true "9002 installed" 90 is_build 9002
 until_true "9002 accepted" 60 logged "0.0.2 works"
 until_true "service of 9002 runs" 60 svc 9002
 service
+comes_back 9002
 until_true "the old program is deleted" 90 logged "0.0.2 has settled"
 ls -a /Applications | grep 'Trial'
 echo "== 3. push 9009, which ends right after the start"
@@ -67,6 +86,7 @@ until_true "9002 installed again" 60 is_build 9002
 until_true "application runs" 30 ui
 until_true "service of 9002 runs again" 60 svc 9002
 service
+comes_back 9002
 sleep 20
 echo "attempts for 9009 after going back: $(grep -c 'installing 0.0.9' "$LOG") (wanted 1)"
 cat "$DATA/update-notes.json"; echo
@@ -80,9 +100,11 @@ echo "helper after it ended once: $(helper)"; service
 open "$APP"
 until_true "the application repairs the service" 60 svc 9001
 service
+comes_back 9001
 echo "== log"
 grep -h 'update\|service' "$LOG" | tail -60
 echo "== server"
 grep -v policy "$DIR/server.log" | sort | uniq -c | sort -rn | head -20
 if [[ $failed == 0 ]]; then echo "DRILL PASSED"; else echo "DRILL FAILED"; fi
+clean >/dev/null 2>&1
 exit $failed
