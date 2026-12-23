@@ -835,6 +835,7 @@ func FetchRemoteState(ctx context.Context, serverURL string, hc *http.Client) (m
 	if err != nil {
 		return nil, err
 	}
+	announce(req)
 	res, err := hc.Do(req)
 	if err != nil {
 		return nil, err
@@ -938,6 +939,7 @@ func FetchRemoteGrants(ctx context.Context, serverURL string, hc *http.Client) (
 	if err != nil {
 		return nil, err
 	}
+	announce(req)
 	res, err := hc.Do(req)
 	if err != nil {
 		return nil, err
@@ -1109,6 +1111,7 @@ func (d *Daemon) confirmRevocation(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	announce(req)
 	res, err := d.HTTPClient.Do(req)
 	if err != nil {
 		log.Printf("无法复核吊销状态，保留本地凭据: %v", err)

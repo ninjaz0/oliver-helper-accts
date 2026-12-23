@@ -14,6 +14,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
@@ -45,12 +46,20 @@ type confirmation struct {
 	verifyBy time.Time
 }
 
+// A computer that lost contact must stop hosting after this time. With a login
+// of its own it may go on for as long as the server allows, but a day at most.
+const (
+	usualGrace = 120 * time.Second
+	maxGrace   = 24 * time.Hour
+)
+
 func confirmed(m hub.ServerMessage, send sentAt) (*confirmation, error) {
 	server, err := time.Parse(time.RFC3339, m.ServerTime)
 	if err != nil || m.Decision != "active" || m.ConnID == 0 || m.ReqID == "" || m.DeviceSeq < 0 {
 		return nil, errVerdict
 	}
-	a := &confirmation{connID: m.ConnID, reqID: m.ReqID, grantID: m.GrantID, mode: m.Mode, deviceSeq: m.DeviceSeq, generation: m.Generation, sent: send, last: send, serverTime: server, deadlineMono: send.mono.Add(120 * time.Second), deadlineWall: send.wall.Add(120 * time.Second)}
+	grace := max(usualGrace, time.Duration(min(m.GraceSeconds, int64(maxGrace/time.Second)))*time.Second)
+	a := &confirmation{connID: m.ConnID, reqID: m.ReqID, grantID: m.GrantID, mode: m.Mode, deviceSeq: m.DeviceSeq, generation: m.Generation, sent: send, last: send, serverTime: server, deadlineMono: send.mono.Add(grace), deadlineWall: send.wall.Add(grace)}
 	if !a.shorten(m.EndsAt) {
 		return nil, errVerdict
 	}
@@ -395,7 +404,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 				c.mu.Lock()
 				c.supersedeGrantReadsLocked()
 				c.cloudGrants = nil
-				c.exclusive = nil
+				c.forgetCardsLocked()
 				c.budgets, c.budgetCleanup = nil, nil
 				c.mu.Unlock()
 			}
@@ -779,7 +788,14 @@ func (s *v2Stream) active(ctx context.Context) error {
 		done := make(chan applied, 1)
 		applying = done
 		go func() {
-			ack, err := s.apply(child, m)
+			var ack hub.AgentMessage
+			var err error
+			if m.Login == store.LoginDevice {
+				err = c.cards.fill(child, &m)
+			}
+			if err == nil {
+				ack, err = s.apply(child, m)
+			}
 			done <- applied{ack, err}
 		}()
 	}
@@ -812,7 +828,7 @@ func (s *v2Stream) active(ctx context.Context) error {
 		case a := <-applying:
 			abort()
 			applying = nil
-			if errors.Is(a.err, errDesktopBusy) || errors.Is(a.err, errConfirmExpired) {
+			if errors.Is(a.err, errDesktopBusy) || errors.Is(a.err, errConfirmExpired) || errors.Is(a.err, errCardTokens) {
 				return a.err
 			}
 			if a.err != nil {

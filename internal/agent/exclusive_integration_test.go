@@ -36,6 +36,7 @@ type exclusiveGateway struct {
 	dir            string
 	ctx            context.Context
 	hub            *hub.Hub
+	openai         *oauth.Client // of the server
 	// hold, when set, keeps new streams waiting until it is closed.
 	hold    atomic.Pointer[chan struct{}]
 	waiting atomic.Int64
@@ -164,6 +165,14 @@ func (g *exclusiveGateway) waitAck(t *testing.T, account string) {
 }
 
 func newExclusiveGateway(t *testing.T, cards ...string) (*exclusiveGateway, []string) {
+	t.Helper()
+	g, ids := newIdleGateway(t, cards...)
+	g.run(t)
+	return g, ids
+}
+
+// newIdleGateway leaves the computer switched off, see run.
+func newIdleGateway(t *testing.T, cards ...string) (*exclusiveGateway, []string) {
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -175,9 +184,9 @@ func newExclusiveGateway(t *testing.T, cards ...string) (*exclusiveGateway, []st
 	db, err := store.Open(filepath.Join(t.TempDir(), "gateway.db"), v)
 	check(err)
 	t.Cleanup(func() { db.Close() })
-	g := &exclusiveGateway{db: db, offset: new(atomic.Int64)}
-	db.SetClock(func() time.Time { return time.Now().Add(time.Duration(g.offset.Load())) })
 	oa := oauth.NewClient()
+	g := &exclusiveGateway{db: db, offset: new(atomic.Int64), openai: oa}
+	db.SetClock(func() time.Time { return time.Now().Add(time.Duration(g.offset.Load())) })
 	t.Cleanup(oa.CloseIdleConnections)
 	h := hub.New()
 	g.sched = scheduler.New(db, oa, h, scheduler.DefaultConfig())
@@ -229,15 +238,21 @@ func newExclusiveGateway(t *testing.T, cards ...string) (*exclusiveGateway, []st
 	g.core.DesktopRunning = g.app.running.Load
 	g.core.Desktop = agent.NewDesktopManager(g.app)
 	g.core.HostMode = "background"
+	return g, ids
+}
+
+func (g *exclusiveGateway) run(t *testing.T) {
+	t.Helper()
 	go func() { _ = g.core.Run(t.Context()) }()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	t.Cleanup(cancel)
 	g.ctx = ctx
-	check(g.core.WaitReady(ctx))
+	if err := g.core.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
 	// t.Context() is canceled before cleanups run, so it would not wait for
 	// Run to stop writing into the state directory TempDir removes.
 	t.Cleanup(func() { g.core.ShutdownLocal(context.Background()) })
-	return g, ids
 }
 
 func TestExclusiveLifecycleGateway(t *testing.T) {

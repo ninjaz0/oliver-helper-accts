@@ -35,6 +35,7 @@ type RemoteDeviceProfile struct {
 // RemoteDeviceState is the subset of GET /agent/v1/state the local UI needs.
 type RemoteDeviceState struct {
 	*store.ExclusiveState
+	QuotaWanted    []string                `json:"exclusiveQuotaWanted"`
 	Grants         []store.DeviceGrantView `json:"grants"`
 	Budgets        []RemoteBudget          `json:"budgets"`
 	BudgetResumeID string                  `json:"budgetResumeId"`
@@ -56,6 +57,7 @@ func fetchRemoteDeviceState(ctx context.Context, serverURL string, hc *http.Clie
 	if err != nil {
 		return out, err
 	}
+	announce(req)
 	if local != "" {
 		req.Header.Set("X-ACCTS-Local-State", local)
 	}

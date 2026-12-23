@@ -1,0 +1,572 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/codexlogin"
+	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
+	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
+)
+
+// Exclusive cards that this computer signed in to itself, see card_signin.go.
+// It renews those logins and reads their quota. The refresh tokens stay in
+// files of their own. Codex gets the access token and a placeholder, as for
+// every hosted login, so neither Codex nor a switch of cards can use one up.
+
+// signsInHere says that this program can show OpenAI's sign-in page.
+var signsInHere = runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+
+const (
+	cardRenewLead  = 3 * 24 * time.Hour // OpenAI's access tokens live for 10 days
+	cardRenewRetry = 5 * time.Minute    // after OpenAI could not be reached
+	cardRenewAgain = time.Hour          // after a renewal that did not help
+	cardWordAge    = time.Minute        // how long the server's last word counts
+
+	cardQuotaFast  = time.Minute      // the current card, while cards switch by themselves
+	cardQuotaUsual = 10 * time.Minute // the current card
+	cardQuotaIdle  = 30 * time.Minute // the others
+	cardQuotaClick = 15 * time.Second // on request
+	cardQuotaRetry = 2 * time.Minute  // after a reading that failed
+)
+
+// announce tells the server what this program can do. Every request for the
+// state needs it: without it the server takes the program for an older one.
+func announce(r *http.Request) {
+	if signsInHere {
+		r.Header.Set("X-ACCTS-Features", "client-login")
+	}
+}
+
+// cardLogin is one login of this computer.
+type cardLogin struct {
+	CardID   string          `json:"cardId"`
+	DeviceID string          `json:"deviceId"`
+	Version  int64           `json:"version"` // counts the renewals, from 1
+	Tokens   CodexAuthTokens `json:"tokens"`
+	// Owed is what the server does not know yet.
+	Owed            string `json:"owed,omitempty"`
+	PasswordRefused bool   `json:"passwordRefused,omitempty"`
+	// AgreedAt is when the server last accepted it. What the server said about
+	// the card before that is outdated.
+	AgreedAt time.Time `json:"agreedAt"`
+}
+
+// Each is also the last part of the address that takes it.
+const (
+	owedSignIn  = "result"
+	owedRenewal = "tokens"
+	owedEnd     = "lost" // OpenAI does not accept the login any more
+)
+
+func (cardLogin) String() string   { return "[REDACTED cardLogin]" }
+func (cardLogin) GoString() string { return "[REDACTED cardLogin]" }
+
+func (l cardLogin) expires() time.Time {
+	return time.Unix(oauth.ExtractUserInfo("", l.Tokens.AccessToken).Exp, 0)
+}
+
+// cardFiles keeps each login in a file of its own.
+type cardFiles struct{ dir string }
+
+var cardName = regexp.MustCompile(`^exc_[A-Za-z0-9]{1,64}$`)
+
+func (f cardFiles) path(card string) string { return filepath.Join(f.dir, card+".json") }
+
+func (f cardFiles) get(card string) (l cardLogin, ok bool) {
+	if !cardName.MatchString(card) {
+		return l, false
+	}
+	raw, err := readOptionalFile(f.path(card))
+	if err != nil || json.Unmarshal(raw, &l) != nil || l.CardID != card || l.Version < 1 {
+		return cardLogin{}, false
+	}
+	return l, true
+}
+
+func (f cardFiles) put(l cardLogin) error {
+	if !cardName.MatchString(l.CardID) {
+		return errors.New("账号编号无效")
+	}
+	if err := os.MkdirAll(f.dir, 0700); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(l)
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(f.path(l.CardID), raw, 0600)
+}
+
+func (f cardFiles) drop(card string) {
+	if cardName.MatchString(card) {
+		_ = removeFile(f.path(card))
+	}
+}
+
+func (f cardFiles) list() (out []cardLogin) {
+	found, _ := os.ReadDir(f.dir)
+	for _, e := range found {
+		if l, ok := f.get(strings.TrimSuffix(e.Name(), ".json")); ok {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// cardKeeper looks after the logins of this computer.
+type cardKeeper struct {
+	c     *Core
+	files cardFiles
+	begin func(context.Context, *oauth.Client, codexlogin.Command) (*codexlogin.Attempt, error)
+	wake  chan struct{}
+	// work lets one change of a login happen at a time. It is held during
+	// requests, and never taken while one of Core's own locks is held.
+	work sync.Mutex
+
+	mu     sync.Mutex
+	signin *cardSignin
+	read   map[string]time.Time // the latest quota reading
+	pause  map[string]time.Time // no renewal before this
+	spent  string               // the current card whose quota is used up
+}
+
+func newCardKeeper(c *Core) *cardKeeper {
+	return &cardKeeper{c: c, files: cardFiles{filepath.Join(c.stateDir, "logins")}, begin: codexlogin.Start,
+		wake: make(chan struct{}, 1), read: map[string]time.Time{}, pause: map[string]time.Time{}}
+}
+
+// newOpenAI reaches OpenAI the way this computer reaches the web, and names the
+// system it runs on, like Codex does.
+func newOpenAI() *oauth.Client {
+	oa := oauth.NewClient()
+	oa.HTTPTransport = newTransport(nil)
+	if system := osRelease(); system != "" {
+		arch := runtime.GOARCH
+		if arch == "amd64" {
+			arch = "x86_64"
+		}
+		program, _, _ := strings.Cut(oauth.DefaultUserAgent, " ")
+		oa.UserAgent = program + " (" + system + "; " + arch + ")"
+	}
+	return oa
+}
+
+// cardView is what the server last said about the cards of this computer.
+type cardView struct {
+	device  string
+	asked   time.Time
+	state   *store.ExclusiveState // nil if its user has none
+	wanted  []string
+	hosting bool
+}
+
+func (c *Core) cardView() (cardView, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v := cardView{device: c.cfg.DeviceID, asked: c.cardsAsked, state: c.exclusive, wanted: c.quotaWanted, hosting: c.connectionState == "online"}
+	age := c.Now().Sub(v.asked)
+	return v, c.isEnrolledLocked() && v.device != "" && age >= 0 && age < cardWordAge
+}
+
+// forgetCardsLocked drops what the server said about the cards. Called with mu
+// held.
+func (c *Core) forgetCardsLocked() {
+	c.exclusive, c.quotaWanted, c.cardsAsked = nil, nil, time.Time{}
+}
+
+func (v cardView) card(id string) *store.ExclusiveCard {
+	if v.state == nil {
+		return nil
+	}
+	i := slices.IndexFunc(v.state.ExclusiveAccounts, func(a store.ExclusiveCard) bool { return a.ID == id })
+	if i < 0 {
+		return nil
+	}
+	return &v.state.ExclusiveAccounts[i]
+}
+
+func (k *cardKeeper) nudge() {
+	select {
+	case k.wake <- struct{}{}:
+	default:
+	}
+}
+
+// run works after every word from the server. That comes at least every quarter
+// of a minute. Without it nothing is renewed, because the administrator may
+// have done so meanwhile.
+func (k *cardKeeper) run(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-k.wake:
+			k.pass(ctx)
+		}
+	}
+}
+
+func (k *cardKeeper) pass(ctx context.Context) {
+	v, ok := k.c.cardView()
+	if !ok {
+		return
+	}
+	for _, l := range k.files.list() {
+		if ctx.Err() != nil {
+			return
+		}
+		card := v.card(l.CardID)
+		switch {
+		case l.DeviceID != v.device: // of an earlier sign-in to ACCTS
+			_ = k.change(l, func(l cardLogin) error { k.files.drop(l.CardID); return nil })
+		case l.Owed != "":
+			_ = k.change(l, func(l cardLogin) error { _, err := k.settle(ctx, l); return err })
+		case v.asked.Before(l.AgreedAt):
+		case card == nil || card.Login != store.LoginDevice:
+			// The server has ended it and revokes it.
+			_ = k.change(l, func(l cardLogin) error { k.files.drop(l.CardID); return nil })
+		case card.LoginVersion > l.Version:
+			_ = k.change(l, func(l cardLogin) error { return k.fetch(ctx, l.CardID, l.Version) })
+		case l.expires().Sub(k.c.Now()) < cardRenewLead:
+			_, _ = k.renew(ctx, l)
+		}
+	}
+	if v.state == nil {
+		return
+	}
+	for _, a := range v.state.ExclusiveAccounts {
+		if _, ok := k.files.get(a.ID); !ok && a.Login == store.LoginDevice && ctx.Err() == nil {
+			_ = k.change(cardLogin{CardID: a.ID}, func(l cardLogin) error { return k.fetch(ctx, a.ID, 0) })
+		}
+	}
+	k.readQuotas(ctx, v)
+}
+
+// change runs do for a login, unless it is not the same any more once the work
+// that is under way has finished.
+func (k *cardKeeper) change(seen cardLogin, do func(cardLogin) error) error {
+	k.work.Lock()
+	defer k.work.Unlock()
+	now, _ := k.files.get(seen.CardID)
+	if now.Version != seen.Version || now.Owed != seen.Owed {
+		return errCardChanged
+	}
+	return do(now)
+}
+
+var (
+	errCardChanged = errors.New("账号状态已变化，请稍后重试")
+	// errCardTokens stops an installation that can be tried again.
+	errCardTokens = errors.New("暂时取不到这个账号的登录，稍后自动重试")
+)
+
+// cardAnswer is what the server makes of a sign-in.
+type cardAnswer struct {
+	OK      bool   `json:"ok"`
+	Fault   string `json:"fault"`
+	Outcome string `json:"outcome"`
+	NewID   string `json:"newId"`
+}
+
+// settle tells the server what it does not know yet. Called with work held.
+func (k *cardKeeper) settle(ctx context.Context, l cardLogin) (cardAnswer, error) {
+	var out cardAnswer
+	body := map[string]any{"id": l.CardID, "version": l.Version}
+	if l.Owed != owedEnd {
+		body["accessToken"], body["refreshToken"], body["idToken"] = l.Tokens.AccessToken, l.Tokens.RefreshToken, l.Tokens.IDToken
+	}
+	if l.Owed == owedSignIn && l.PasswordRefused {
+		body["passwordRefused"] = true
+	}
+	rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	err := k.c.exclusiveRequest(rctx, http.MethodPost, "login/"+l.Owed, body, &out)
+	var no *refusal
+	switch {
+	case err == nil && l.Owed == owedEnd:
+		k.files.drop(l.CardID)
+	case err == nil && out.OK:
+		l.Owed, l.PasswordRefused, l.AgreedAt = "", false, k.c.Now()
+		err = k.files.put(l)
+	case err == nil: // signed in, but not to what was sold
+		k.discard(ctx, l)
+	case errors.As(err, &no) && no.code == "login_outdated":
+		err = k.fetch(ctx, l.CardID, 0)
+	case errors.As(err, &no) && no.final():
+		k.discard(ctx, l)
+	default:
+		return out, err // again with the server's next word
+	}
+	k.c.triggerGrantsRefresh()
+	return out, err
+}
+
+// discard ends a login that the server does not want. Called with work held.
+func (k *cardKeeper) discard(ctx context.Context, l cardLogin) {
+	k.files.drop(l.CardID)
+	if l.Owed != owedEnd {
+		k.revoke(ctx, l)
+	}
+}
+
+func (k *cardKeeper) revoke(ctx context.Context, l cardLogin) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_ = k.c.OpenAI.Revoke(ctx, l.Tokens.RefreshToken, "")
+}
+
+// fetch takes over a version that the server has and this computer has not:
+// the administrator renewed it, or the file is gone. Called with work held.
+func (k *cardKeeper) fetch(ctx context.Context, card string, have int64) error {
+	k.c.mu.Lock()
+	device := k.c.cfg.DeviceID
+	k.c.mu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	var got struct {
+		Version                            int64
+		AccessToken, RefreshToken, IDToken string
+	}
+	err := k.c.exclusiveRequest(ctx, http.MethodPost, "login/fetch", map[string]any{"id": card, "have": have}, &got)
+	if err != nil || got.AccessToken == "" {
+		return err
+	}
+	return k.files.put(cardLogin{CardID: card, DeviceID: device, Version: got.Version, AgreedAt: k.c.Now(),
+		Tokens: CodexAuthTokens{IDToken: got.IDToken, AccessToken: got.AccessToken, RefreshToken: got.RefreshToken,
+			AccountID: oauth.ExtractUserInfo(got.IDToken, got.AccessToken).ChatGPTAccountID}})
+}
+
+// renew gets new tokens from OpenAI. It returns the login to go on with.
+func (k *cardKeeper) renew(ctx context.Context, l cardLogin) (cardLogin, error) {
+	err := k.change(l, func(l cardLogin) error {
+		if l.Owed != "" || k.paused(l.CardID) {
+			return errCardTokens
+		}
+		return k.renewNow(ctx, l)
+	})
+	if now, ok := k.files.get(l.CardID); ok && now.Version > l.Version && now.Owed != owedEnd {
+		return now, nil
+	}
+	if err == nil {
+		err = errCardTokens
+	}
+	return l, err
+}
+
+func (k *cardKeeper) paused(card string) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.c.Now().Before(k.pause[card])
+}
+
+func (k *cardKeeper) hold(card string, d time.Duration) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.pause[card] = k.c.Now().Add(d)
+}
+
+// renewNow is called with work held.
+func (k *cardKeeper) renewNow(ctx context.Context, l cardLogin) error {
+	// OpenAI replaces the refresh token. Leaving now would lose the new one.
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
+	defer cancel()
+	res, err := k.c.OpenAI.Refresh(rctx, l.Tokens.RefreshToken, "")
+	if errors.Is(err, oauth.ErrTerminalAuth) {
+		l.Owed = owedEnd
+		if err = k.files.put(l); err == nil {
+			_, err = k.settle(ctx, l)
+		}
+		return err
+	}
+	if err != nil {
+		k.hold(l.CardID, cardRenewRetry)
+		return errCardTokens
+	}
+	k.hold(l.CardID, cardRenewAgain)
+	l.Version++
+	l.Owed = owedRenewal
+	l.Tokens.AccessToken, l.Tokens.RefreshToken = res.Bundle.AccessToken, res.Bundle.RefreshToken
+	if res.Bundle.IDToken != "" {
+		l.Tokens.IDToken = res.Bundle.IDToken
+	}
+	// Without the network it goes out later. With a full disk, the server's
+	// copy saves the login.
+	err = k.files.put(l)
+	_, _ = k.settle(rctx, l)
+	return err
+}
+
+// fill adds the tokens to a push for a card that this computer signed in to.
+// The server only says which version of the login it means.
+func (k *cardKeeper) fill(ctx context.Context, m *hub.ServerMessage) error {
+	usable := func() (cardLogin, bool) {
+		l, ok := k.files.get(m.AccountID)
+		return l, ok && l.Version >= m.Generation && l.Owed != owedEnd && l.expires().After(k.c.Now())
+	}
+	l, ok := usable()
+	for try := 0; !ok && try < 3; try++ {
+		if try > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(2 * time.Second):
+			}
+		}
+		k.work.Lock()
+		if l, ok = usable(); !ok {
+			if l.Version < m.Generation || l.Owed == owedEnd {
+				_ = k.fetch(ctx, m.AccountID, 0)
+			} else if l.Owed == "" {
+				_ = k.renewNow(ctx, l)
+			}
+			l, ok = usable()
+		}
+		k.work.Unlock()
+	}
+	if !ok {
+		return errCardTokens
+	}
+	m.AccessToken, m.IDToken, m.RefreshToken = l.Tokens.AccessToken, l.Tokens.IDToken, vault.PlaceholderRefreshToken
+	m.ATExpiresAt = l.expires().UTC().Format(time.RFC3339)
+	return nil
+}
+
+// ---------- quota ----------
+
+// due reports whether it is time to read a card's quota, and takes note of it.
+func (k *cardKeeper) due(card string, every time.Duration) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	now := k.c.Now()
+	if last, ok := k.read[card]; ok && !now.Before(last) && now.Sub(last) < every {
+		return false
+	}
+	k.read[card] = now
+	return true
+}
+
+func (k *cardKeeper) readQuotas(ctx context.Context, v cardView) {
+	current := v.state.ExclusiveCurrentID
+	auto := v.hosting && v.state.ExclusiveAutoSwitch
+	read := func(id string, every time.Duration) (used, done bool) {
+		l, ok := k.files.get(id)
+		if a := v.card(id); !ok || l.Owed != "" || a == nil || a.Login != store.LoginDevice || ctx.Err() != nil {
+			return false, false
+		}
+		if slices.Contains(v.wanted, id) {
+			every = 0
+		}
+		if !k.due(id, every) {
+			return false, false
+		}
+		used, err := k.readQuota(ctx, l)
+		if err != nil && every > cardQuotaRetry {
+			k.mu.Lock()
+			k.read[id] = k.c.Now().Add(cardQuotaRetry - every)
+			k.mu.Unlock()
+		}
+		return used, err == nil
+	}
+	every := cardQuotaIdle
+	if auto {
+		every = cardQuotaFast
+	} else if v.hosting {
+		every = cardQuotaUsual
+	}
+	// The server only switches to a card whose quota was read just now. So all
+	// of them are read as soon as the current one is used up.
+	others := cardQuotaIdle
+	if used, done := read(current, every); done {
+		k.mu.Lock()
+		if !used || !auto {
+			k.spent = ""
+		} else if k.spent != current {
+			k.spent, others = current, 0
+		}
+		k.mu.Unlock()
+	}
+	k.mu.Lock()
+	if others > 0 && auto && k.spent == current {
+		others = cardQuotaUsual
+	}
+	k.mu.Unlock()
+	for _, a := range v.state.ExclusiveAccounts {
+		if a.ID != current {
+			read(a.ID, others)
+		}
+	}
+}
+
+// readQuota asks OpenAI and tells the server. It reports whether some limit is
+// used up.
+func (k *cardKeeper) readQuota(ctx context.Context, l cardLogin) (used bool, err error) {
+	ask := func() (oauth.UsageResult, error) {
+		rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		return k.c.OpenAI.FetchUsageResult(rctx, l.Tokens.AccessToken, l.Tokens.AccountID, "")
+	}
+	res, err := ask()
+	var up *oauth.UpstreamError
+	if errors.As(err, &up) && up.Status == http.StatusUnauthorized {
+		// Perhaps only the access token has ended.
+		if l, err = k.renew(ctx, l); err != nil {
+			return false, err
+		}
+		res, err = ask()
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	q := res.Quota
+	body := map[string]any{"id": l.CardID, "plan": res.PlanType, "quota": q}
+	if err != nil {
+		body["problem"] = "额度暂时读取失败，请稍后重试"
+	}
+	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	used = q.HasPrimaryWindow && q.PrimaryUsedPercent >= 100 || q.HasSecondaryWindow && q.SecondaryUsedPercent >= 100
+	return used, errors.Join(err, k.c.exclusiveRequest(rctx, http.MethodPost, "quota", body, nil))
+}
+
+// refresh reads a card's quota for somebody who asked. It reports false for a
+// card that this computer has no login to.
+func (k *cardKeeper) refresh(ctx context.Context, id string) (bool, error) {
+	l, ok := k.files.get(id)
+	if !ok || l.Owed != "" {
+		return false, nil
+	}
+	if !k.due(id, cardQuotaClick) {
+		return true, nil
+	}
+	_, err := k.readQuota(ctx, l)
+	return true, err
+}
+
+// forget ends every login of this computer when its user signs out. If the
+// server does not know, nobody else would revoke them.
+func (k *cardKeeper) forget(ctx context.Context, told bool) {
+	k.cancelSignin()
+	k.work.Lock()
+	defer k.work.Unlock()
+	var wg sync.WaitGroup
+	for _, l := range k.files.list() {
+		k.files.drop(l.CardID)
+		if !told {
+			wg.Go(func() { k.revoke(ctx, l) })
+		}
+	}
+	wg.Wait()
+}

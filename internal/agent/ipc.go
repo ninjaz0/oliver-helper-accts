@@ -585,7 +585,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 		changed := len(c.cloudGrants) > 0 || len(c.budgets) > 0 || c.swapState != (RemoteSwapState{}) || c.exclusive != nil
 		c.cloudGrants = []store.DeviceGrantView{}
 		c.swapState = RemoteSwapState{}
-		c.exclusive = nil
+		c.forgetCardsLocked()
 		c.budgets, c.budgetCleanup = nil, nil
 		switch c.connectionState {
 		case "disconnected", "unenrolled", "":
@@ -631,7 +631,8 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 		remote.ExclusiveState = nil
 	}
 	grantsChanged = grantsChanged || !reflect.DeepEqual(c.exclusive, remote.ExclusiveState)
-	c.exclusive = remote.ExclusiveState
+	c.exclusive, c.quotaWanted, c.cardsAsked = remote.ExclusiveState, remote.QuotaWanted, reqSent.wall
+	c.cards.nudge()
 	if at, err := time.Parse(time.RFC3339Nano, remote.ServerTime); err == nil {
 		c.serverSkew, c.serverSkewKnown = time.Until(at), true
 		c.listServerTime, c.listSent = at, reqSent
@@ -694,7 +695,7 @@ func (c *Core) handleDaemonEvent(gen uint64, ev DaemonEvent) {
 		c.connectionState = "revoked"
 		c.cloudGrants = []store.DeviceGrantView{}
 		c.swapState = RemoteSwapState{}
-		c.exclusive = nil
+		c.forgetCardsLocked()
 		c.budgets, c.budgetCleanup = nil, nil
 		c.lastError = ev.Detail
 		c.appendLogLocked("revoked", ev.Detail)
@@ -1186,6 +1187,15 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		}
 		return c.refreshExclusive(ctx, raw)
 
+	case "exclusive_login_start", "exclusive_login_status", "exclusive_login_secret", "exclusive_login_fail", "exclusive_login_cancel":
+		c.lifeMu.Lock()
+		err := c.usableLocked()
+		c.lifeMu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		return c.cardSigninCall(ctx, method, raw)
+
 	case "check_update", "apply_update":
 		if err := c.allowChange(method); err != nil {
 			return nil, err
@@ -1414,7 +1424,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		c.identityGen++
 		c.cloudGrants = []store.DeviceGrantView{}
 		c.swapState = RemoteSwapState{}
-		c.exclusive = nil
+		c.forgetCardsLocked()
 		c.budgets, c.budgetCleanup = nil, nil
 		c.connectionState = "disconnected"
 		c.lastError = ""
@@ -1553,7 +1563,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		}
 		c.cloudGrants = []store.DeviceGrantView{}
 		c.swapState = RemoteSwapState{}
-		c.exclusive = nil
+		c.forgetCardsLocked()
 		c.budgets, c.budgetCleanup = nil, nil
 		c.connectionState = "disconnected"
 		c.lastError = ""
@@ -2089,6 +2099,7 @@ func (c *Core) handleLogoutOrResetLocked(ctx context.Context, isLogout bool) (an
 			return nil, err
 		}
 	}
+	c.cards.forget(ctx, cloudStatus == "confirmed" || connState == "revoked")
 	if err := removeFile(c.tokenPath); err != nil {
 		return nil, err
 	}
@@ -2108,7 +2119,7 @@ func (c *Core) handleLogoutOrResetLocked(ctx context.Context, isLogout bool) (an
 	c.cfg.Username = ""
 	c.cloudGrants = []store.DeviceGrantView{}
 	c.swapState = RemoteSwapState{}
-	c.exclusive = nil
+	c.forgetCardsLocked()
 	c.budgets, c.budgetCleanup = nil, nil
 	c.connectionState = "unenrolled"
 	c.lastError = ""

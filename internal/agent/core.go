@@ -53,6 +53,7 @@ var CoreMethods = []string{
 	"switch_account",
 	"remove_personal_slot",
 	"request_swap", "set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "refresh_exclusive",
+	"exclusive_login_start", "exclusive_login_status", "exclusive_login_secret", "exclusive_login_fail", "exclusive_login_cancel",
 	"voluntary_return",
 	"renew_cert",
 	"restore_personal",
@@ -127,6 +128,10 @@ type Core struct {
 	// for automatic personal-account detection. Set before Run.
 	PersonalWatchInterval time.Duration
 
+	// OpenAI is where this computer renews its own logins to exclusive cards.
+	OpenAI *oauth.Client
+	cards  *cardKeeper
+
 	// UpdateHTTPClient overrides the HTTPS client used for self-update
 	// downloads (tests). UpdateLauncher overrides spawning the detached
 	// bundle swapper; it receives the swapper's positional arguments.
@@ -160,6 +165,8 @@ type Core struct {
 	budgetStateFresh       bool
 	swapState              RemoteSwapState
 	exclusive              *store.ExclusiveState
+	cardsAsked             time.Time     // when the state above was requested, zero if it does not count any more
+	quotaWanted            []string      // cards whose quota the administrator is waiting for
 	serverSkew             time.Duration // server minus local clock, from the last state read
 	serverSkewKnown        bool
 	listServerTime         time.Time // when the server made cloudGrants, zero if unknown
@@ -240,6 +247,8 @@ func loadCore(stateDir, identityPath string, explicitHomes []string) *Core {
 			BackgroundMode: true,
 		},
 	}
+	c.OpenAI = newOpenAI()
+	c.cards = newCardKeeper(c)
 	c.reports.Dir = stateDir
 	c.reports.Core = c
 	c.reportWake = make(chan struct{}, 1)
@@ -358,6 +367,7 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	wg.Go(func() { c.eventPump(ctx) })
 	wg.Go(func() { c.grantsRefreshLoop(ctx) })
 	wg.Go(func() { c.personalWatchLoop(ctx, watchFP, watchKey) })
+	wg.Go(func() { c.cards.run(ctx) })
 	wg.Go(func() { newEgressCollector(c.stateDir, c.egressLogin, c.egressWake).run(ctx) })
 
 	c.opMu.Lock()
