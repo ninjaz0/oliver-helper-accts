@@ -27,7 +27,7 @@ type updateServer struct {
 	http  *httptest.Server
 	dir   string
 	key   ed25519.PrivateKey
-	ahead atomic.Int64 // of the real clock
+	ahead atomic.Int64      // of the real clock
 	users map[string]string // name to tenant
 }
 
