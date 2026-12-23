@@ -452,6 +452,35 @@ export function reveal(btn, input, show) {
   pop(icon.parentElement);
 }
 
+/** The icon of a button turns into a tick for a moment. */
+export function ticked(btn) {
+  const use = btn.querySelector?.('use');
+  if (!use || btn.dataset.done) return;
+  const icon = use.getAttribute('href');
+  const show = (href) => { use.setAttribute('href', href); pop(use.parentElement); };
+  btn.dataset.done = 'true';
+  show('#i-check');
+  setTimeout(() => { delete btn.dataset.done; show(icon); }, 1200);
+}
+
+/** The first press of a button that destroys something only asks. It forgets the
+ * question when nobody answers. Returns whether this press is the answer. */
+export function sure(btn, question) {
+  if (btn.dataset.sure) return true;
+  const text = btn.textContent;
+  const forget = () => {
+    clearTimeout(timer);
+    btn.removeEventListener('blur', forget);
+    delete btn.dataset.sure;
+    if (btn.isConnected && !btn.dataset.busy) { btn.textContent = text; refresh(btn); }
+  };
+  const timer = setTimeout(forget, 4000);
+  btn.addEventListener('blur', forget);
+  btn.dataset.sure = 'true';
+  btn.textContent = question;
+  return false;
+}
+
 const resting = new WeakMap(); // what a busy button says otherwise
 /** A button at work keeps its width, so nothing around it moves. */
 export function setBusy(btn, busy, label) {

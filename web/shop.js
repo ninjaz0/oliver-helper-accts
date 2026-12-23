@@ -484,12 +484,14 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       try {
         if ('moreOrders' in d) {
           const page = await api.orders({ before: orderNext });
-          if (view !== at || draws !== drawn) return;
+          if (view !== at) return;
+          if (draws !== drawn) { views[view](); return; }
           orders = orders.concat(page.orders); orderNext = page.next;
           drawOrders();
         } else if (d.moreEntries) {
           const page = await api.wallet({ before: d.moreEntries });
-          if (view !== at || draws !== drawn) return;
+          if (view !== at) return;
+          if (draws !== drawn) { views[view](); return; }
           const older = document.createElement('div');
           older.innerHTML = entriesTable(page.entries);
           $('#wallet-entries tbody')?.append(...older.querySelectorAll('tbody tr'));

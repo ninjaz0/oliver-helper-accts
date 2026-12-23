@@ -1,5 +1,6 @@
 import { api } from '../api.js';
 import { esc, fmtDateTime, fmtPlan, fmtRemaining, setBusy } from '../format.js';
+import { refresh } from '../motion.js';
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const kinds = { share: '共享', lease: '单设备租用', exclusive: '独享' };
@@ -215,7 +216,7 @@ export function createDeletionAdmin({ snapshot, openModal, closeModal, setModalL
     const request = { key };
     slot.pending = request;
     slot.ariaBusy = 'true';
-    if (!slot.firstElementChild) slot.innerHTML = '<p class="muted" role="status">正在读取删除记录…</p>';
+    if (!slot.firstElementChild) slot.innerHTML = '<p class="muted is-late" role="status">正在读取删除记录…</p>';
     try {
       const page = await api.accountDeletions({ offset, limit: pageSize, attention: attentionOnly });
       if (!slot.isConnected || slot.hidden || slot.pending !== request) return;
@@ -226,6 +227,7 @@ export function createDeletionAdmin({ snapshot, openModal, closeModal, setModalL
       const expanded = new Set(Array.from(slot.querySelectorAll('details[open]'), el => el.dataset.deletionId));
       slot.innerHTML = html;
       slot.lastRender = html;
+      refresh(slot);
       for (const el of slot.querySelectorAll('details')) el.open = expanded.has(el.dataset.deletionId);
     } catch (error) {
       if (!slot.isConnected || slot.hidden || slot.pending !== request) return;

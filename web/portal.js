@@ -13,11 +13,11 @@ import { exclusiveForUser, exclusivePortal, exclusiveSelect, exclusiveWithChange
 import { createWarningHistory, currentBudget, managedStopReason, renderPortalBudgets } from './budgets.js';
 import {
   esc, fmtDateTime, portalAccountModeMeta, grantStatusMeta, renderQuotaMini,
-  createToaster, reveal, setBusy, portalHealthMeta, swapStatusMeta, fmtBytes, fmtDate, fmtSystem, fmtTime,
+  createToaster, reveal, setBusy, portalHealthMeta, swapStatusMeta, fmtBytes, fmtDate, fmtSystem, fmtTime, ticked,
   USAGE_TZ, usageRange, usageTotals, fmtExactInt, fmtRatio,
   renderUsageTrendChart, fmtPlan, toEpochMs,
 } from './format.js';
-import { enter, morph, pop, refresh, startMotion } from './motion.js';
+import { enter, morph, refresh, startMotion } from './motion.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const state = { epoch: 0, snap: null, selectedTenantId: '', context: null, scope: null };
@@ -440,18 +440,7 @@ async function manualRefresh() {
   setBusy(btn, false);
   if (!result.adopted) toast('刷新失败，请稍后重试', 'error');
   else if (problem) toast(problem, 'error');
-  else done(btn);
-}
-
-/** The icon of a button turns into a tick for a moment. */
-function done(btn) {
-  const use = $('use', btn);
-  if (!use || btn.dataset.done) return;
-  const icon = use.getAttribute('href');
-  const show = href => { use.setAttribute('href', href); pop(use.parentElement); };
-  btn.dataset.done = 'true';
-  show('#i-check');
-  setTimeout(() => { delete btn.dataset.done; show(icon); }, 1200);
+  else ticked(btn);
 }
 
 // Latest-ending binding first; permanent bindings ('' expiry) win.

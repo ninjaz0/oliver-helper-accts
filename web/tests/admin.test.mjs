@@ -189,7 +189,7 @@ test('grant deadlines skip permanent and past grants, and sticky cells identify 
   const devices = ['abcdef001', 'abcdef002'].map(id => ({ name: 'Mac', id }));
   const grants = devices.map(d => ({ deviceId: d.id, deviceName: d.name, accountLabel: '测试账号', kind: 'share', status: 'active' }));
   const html = renderGrants({ grants, devices, accounts: [] });
-  for (const device of devices) assert.ok(html.split('<tr>').some(row => row.split('</td>')[0].includes(device.id)));
+  for (const device of devices) assert.ok(html.split(/<tr[ >]/).some(row => row.split('</td>')[0].includes(device.id)));
   const list = [{ endsAt: new Date(2000).toISOString() }, {}, { endsAt: new Date(5000).toISOString() }];
   assert.equal(nextGrantExpiry(list, 1999), 1);
   assert.equal(nextGrantExpiry(list, 2000), 3000);

@@ -1,4 +1,5 @@
 import { api } from '../api.js';
+import { morph } from '../motion.js';
 import { bindMethods, methodPicker } from './account-login.js';
 import { esc, fmtDateTime, fmtRemaining, setBusy } from '../format.js';
 import { exclusivePlan, exclusiveQuota, exclusiveDevices } from '../exclusive.js';
@@ -59,7 +60,7 @@ function accountRow(a, users, devices, checking, now) {
   const user = users.get(a.tenantId);
   const using = exclusiveDevices(a, devices).length;
   const own = openLogins(a), lost = own.filter((l) => l.state === 'broken').length;
-  return `<tr data-account-row="${esc(a.id)}">
+  return `<tr data-key="${esc(a.id)}" data-account-row="${esc(a.id)}">
     <td><div class="cell-main cell-note">${esc(a.email)}</div><div class="cell-sub">${esc(exclusivePlan(a))}</div></td>
     <td><span class="badge badge--${tone}">${label}</span>
       ${a.status === 'ready' && !a.verifiedAt ? '<span class="badge badge--neutral">未登录过</span>' : ''}
@@ -100,7 +101,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
   const logins = createCardLogins({ snapshot, openModal, closeModal, toast, refreshState, setModalLocked });
   function render(snap, total) {
     const slot = $('#exclusive-slot', workspace);
-    if (slot) slot.innerHTML = renderExclusiveAdmin(snap, checks, total);
+    if (slot) morph(slot, renderExclusiveAdmin(snap, checks, total));
   }
   function reset() {
     for (const check of checks.values()) check.abort();

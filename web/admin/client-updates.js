@@ -2,6 +2,7 @@
 // gets it first, and how it went (docs/auto-update).
 import { api, createLatestRequest } from '../api.js';
 import { esc, fmtDateTime, setBusy } from '../format.js';
+import { morph } from '../motion.js';
 
 const STATUS = {
   current: ['已是要求的版本', 'success'], pending: ['等待更新', 'neutral'], failed: ['更新失败', 'warn'],
@@ -101,7 +102,7 @@ export function createClientUpdates({ workspace, openModal, closeModal, setModal
   let data, timer;
 
   const root = () => workspace.querySelector('#client-updates');
-  const draw = () => { if (root() && data) root().innerHTML = clientUpdatesHTML(data); };
+  const draw = () => { if (root() && data) morph(root(), clientUpdatesHTML(data)); };
 
   async function load(quiet) {
     const task = requests.next('client-updates');
@@ -118,7 +119,7 @@ export function createClientUpdates({ workspace, openModal, closeModal, setModal
 
   function show() {
     if (root()) return;
-    workspace.innerHTML = '<div id="client-updates" class="shop-admin"><div class="panel empty" role="status">载入中…</div></div>';
+    workspace.innerHTML = '<div id="client-updates" class="shop-admin"><div class="panel empty is-late" role="status">载入中…</div></div>';
     root().onclick = click;
     load();
     clearInterval(timer);

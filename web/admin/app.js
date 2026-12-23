@@ -1,3 +1,4 @@
+import { enter, flip, morph, refresh, startMotion } from '../motion.js';
 import { api, createLatestRequest, consumeSessionChangeNotice, createServerClock, createStatePoller, setUnauthorizedHandler, setVerifyHandler, watchSessionChanges } from '../api.js';
 import { createModalController } from '../modal.js';
 import { createVerifier, needsStep, showSteps, signIn } from '../session.js';
@@ -31,9 +32,13 @@ import {
   eventKindLabel,
   fmtOwner,
   renderQuotaMini,
-  copyText,
+  copyFrom,
   createToaster,
+  fmtSystem,
+  fmtTime,
+  reveal,
   setBusy,
+  ticked,
   healthMeta,
   probeLevelLabel,
   swapStatusMeta,
@@ -52,6 +57,7 @@ import {
 } from '../format.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
+startMotion();
 const toast = createToaster($('#toast-region'));
 
 const clock = createServerClock();
@@ -169,9 +175,11 @@ async function saveModal(write, message) {
 // --- Boot & Auth ---
 
 function showView(name) {
-  $('#view-boot').hidden = name !== 'boot';
-  $('#view-login').hidden = name !== 'login';
-  $('#view-app').hidden = name !== 'app';
+  for (const id of ['boot', 'login', 'app']) {
+    const el = $('#view-' + id), shown = id === name && el.hidden;
+    el.hidden = id !== name;
+    if (shown && id !== 'boot') refresh(el);
+  }
 }
 
 // The console is for platform sessions only; ordinary users belong on the portal.
@@ -186,7 +194,7 @@ function syncStatus(status) {
   $('#sync-banner').textContent = banner;
   lastSync = status.lastSyncedAt || lastSync;
   $('#page-meta').hidden = false;
-  $('#page-meta').textContent = badge + (lastSync ? ' · ' + new Date(lastSync).toLocaleTimeString() : '');
+  $('#page-meta').textContent = badge + (lastSync ? ' · ' + fmtTime(lastSync) : '');
 }
 
 const poller = createStatePoller({
@@ -337,9 +345,8 @@ function resetSensitiveFields() {
   $('#login-code-field').hidden = true;
   for (const [field, button] of [['key', 'key'], ['pass', 'pass']]) {
     const input = $('#login-' + field);
-    input.type = 'password';
     input.value = '';
-    $('#btn-toggle-' + button).setAttribute('aria-pressed', 'false');
+    reveal($('#btn-toggle-' + button), input, false);
   }
 }
 
@@ -360,6 +367,7 @@ function setLoginMode(mode) {
   }
   for (const el of document.querySelectorAll('#login-form [data-login-show]')) {
     el.hidden = el.dataset.loginShow !== loginMode;
+    if (!el.hidden) refresh(el);
   }
   $('#login-error').hidden = true;
 }
@@ -424,9 +432,7 @@ $('#btn-boot-retry').addEventListener('click', boot);
 
 for (const [btnId, inputId] of [['#btn-toggle-key', '#login-key'], ['#btn-toggle-pass', '#login-pass']]) {
   $(btnId).addEventListener('click', () => {
-    const inp = $(inputId);
-    inp.type = inp.type === 'password' ? 'text' : 'password';
-    $(btnId).setAttribute('aria-pressed', String(inp.type === 'text'));
+    reveal($(btnId), $(inputId), $(inputId).type === 'password');
   });
 }
 
@@ -544,8 +550,9 @@ $('#btn-refresh').addEventListener('click', async () => {
   egress.refresh();
   if (state.tab === 'shop') shopAdmin.reload();
   if (state.tab === 'updates') clientUpdates.reload();
-  await refreshState(false);
+  const { adopted } = await refreshState(false);
   setBusy(btn, false);
+  if (adopted) ticked(btn);
 });
 
 // Exclusive account events are stored under stable IDs; older events are
@@ -659,7 +666,7 @@ const focusTargets = 'button, input, select, textarea, a, summary, [tabindex]';
 function controlKey(el) {
   if (!el) return '';
   if (el.id) return '#' + el.id;
-  const data = Object.entries(el.dataset).filter(([k]) => !['origText', 'composing'].includes(k));
+  const data = Object.entries(el.dataset).filter(([k]) => !['origText', 'composing', 'busy', 'done', 'copyText', 'key'].includes(k));
   return data.length ? JSON.stringify(data) : '';
 }
 function findControl(key) {
@@ -741,13 +748,22 @@ export function preserveView(draw) {
   window.scrollTo(0, y + target.getBoundingClientRect().top - offset);
 }
 
+// Two tabs that share one page. Going between them is a filter, not a new page.
+const pageOf = tab => tab === 'exclusive' ? 'accounts' : tab;
+const navOrder = tab => [...document.querySelectorAll('#sidebar-nav [data-tab]')].findIndex(btn => btn.dataset.tab === navTab(tab));
+const navTab = tab => ({ exclusive: 'accounts', egress: 'devices', updates: 'devices' }[tab] || tab);
+
 function renderAll() {
   if (!state.snap) return;
-  if (renderedTab === state.tab) return preserveView(drawPage);
-  renderedTab = state.tab;
+  if (renderedTab === pageOf(state.tab)) return preserveView(drawPage);
+  const from = renderedTab;
+  renderedTab = pageOf(state.tab);
   historyRequests.abort();
   detailRequests.abort();
+  $('#workspace').replaceChildren();
   drawPage();
+  // The page comes from the side its entry in the navigation is on.
+  if (from) enter($('#workspace'), { y: 10 * (Math.sign(navOrder(state.tab) - navOrder(from)) || 1) });
   for (const el of document.querySelectorAll('#workspace .table-wrap')) el.tabIndex = 0;
   if (!modal.open) {
     window.scrollTo(0, 0);
@@ -789,7 +805,7 @@ function drawPage() {
     ? `${attention} 个已删除账号的登录撤销尚未成功，请在 ChatGPT 设置中检查会话并退出所有设备。` : '';
   // Nav badges
   for (const btn of document.querySelectorAll('#sidebar-nav .nav__item')) {
-    btn.classList.toggle('is-active', btn.dataset.tab === ({ exclusive: 'accounts', egress: 'devices', updates: 'devices' }[state.tab] || state.tab));
+    btn.classList.toggle('is-active', btn.dataset.tab === navTab(state.tab));
   }
   const alerts = adminAlerts(snap);
   const alertEl = $('#nav-alert-count');
@@ -821,7 +837,7 @@ function drawPage() {
     usage: ['用量统计', ''],
     budgets: ['个人额度', '设置额度'],
     errors: ['错误', ''],
-    audit: ['审计', isPlatform ? '添加账号' : '发放授权'],
+    audit: ['审计', ''],
   };
   const [title, ctaLabel] = metaMap[state.tab] || metaMap.overview;
   $('#page-title').textContent = title;
@@ -842,17 +858,17 @@ function drawPage() {
   if (state.tab !== 'audit' || !isPlatform) clearExitViews();
   switch (state.tab) {
     case 'overview':
-      ws.innerHTML = renderOverview(snap);
+      morph(ws, renderOverview(snap));
       break;
     case 'accounts':
     case 'exclusive':
       renderAccountManagement(snap);
       break;
     case 'tenants':
-      ws.innerHTML = renderTenants(snap);
+      morph(ws, renderTenants(snap));
       break;
     case 'pools':
-      ws.innerHTML = renderPools(snap);
+      morph(ws, renderPools(snap));
       break;
     case 'devices':
       drawDevices(ws, snap);
@@ -868,7 +884,7 @@ function drawPage() {
       shopAdmin.show();
       break;
     case 'grants':
-      ws.innerHTML = renderGrants(snap);
+      morph(ws, renderGrants(snap));
       break;
     case 'swaps':
       loadSwapRequests();
@@ -1094,16 +1110,16 @@ function renderAccounts(snap) {
     `;
   }
   const filters = [
-    ['all', `全部 (${snap.accounts.length})`],
-    ['idle', `空闲 (${snap.summary.idleAccounts})`],
-    ['shared', `共享 (${snap.summary.sharedAccounts})`],
-    ['leased', `单设备租用 (${snap.summary.leasedAccounts})`],
-    ['alert', `号池告警 (${[...adminAlerts(snap).keys()].filter(k => k.startsWith('pool:')).length})`],
+    ['all', '全部', snap.accounts.length],
+    ['idle', '空闲', snap.summary.idleAccounts],
+    ['shared', '共享', snap.summary.sharedAccounts],
+    ['leased', '单设备租用', snap.summary.leasedAccounts],
+    ['alert', '号池告警', [...adminAlerts(snap).keys()].filter(k => k.startsWith('pool:')).length],
   ];
 
-  $('#acc-filters').innerHTML = filters.map(([k, lbl]) => `
-    <button type="button" class="segmented__item ${state.accountFilter === k ? 'is-active' : ''}" data-acc-filter="${k}">${esc(lbl)}</button>
-  `).join('');
+  // An empty kind is not worth a button, unless it is the one being looked at.
+  morph($('#acc-filters'), filters.filter(([k, , n]) => k === 'all' || n || k === state.accountFilter).map(([k, lbl, n]) => `
+    <button type="button" class="segmented__item ${state.accountFilter === k ? 'is-active' : ''}" data-key="${k}" data-acc-filter="${k}">${esc(lbl)} (${n})</button>`).join(''));
   renderAccountTable(snap);
 }
 
@@ -1124,7 +1140,7 @@ function renderAccountTable(snap) {
   });
   if (state.accountSort === 'expiry') filtered = sortByExpiry(filtered, 'atExpiresAt');
 
-  $('#acc-table-slot').innerHTML = filtered.length === 0
+  morph($('#acc-table-slot'), filtered.length === 0
     ? `<div class="empty">
          <div class="empty__title">${snap.accounts.length === 0 ? '暂无号池账号' : '无匹配账号'}</div>
        </div>`
@@ -1152,7 +1168,7 @@ function renderAccountTable(snap) {
               : (a.activeUsers === 0
                 ? '0 人使用'
                 : (a.activeGrants > a.activeUsers ? `${a.activeUsers} 人 · ${a.activeGrants} 台` : `${a.activeUsers} 人使用`));
-            return `<tr data-account-row="${esc(a.id)}">
+            return `<tr data-key="${esc(a.id)}" data-account-row="${esc(a.id)}">
               <td>
                 <div class="cell-main">${esc(a.email || a.label)} ${a.planType ? `<span class="badge badge--neutral">${esc(fmtPlan(a.planType))}</span>` : ''}</div>
                 ${a.email && a.label && a.label !== a.email ? `<div class="cell-sub cell-note" title="备注">${esc(a.label)}</div>` : ''}
@@ -1196,7 +1212,7 @@ function renderAccountTable(snap) {
             </tr>`;
           }).join('')}
         </tbody>
-      </table></div>`;
+      </table></div>`);
   markPendingRows();
 }
 
@@ -1300,7 +1316,7 @@ function renderUsage(snap) {
           </div>
         </div>
 
-        <section class="kpi-grid kpi-grid--usage" id="usage-kpis"><div class="usage-loading">加载中…</div></section>
+        <section class="kpi-grid kpi-grid--usage" id="usage-kpis"><div class="usage-loading is-late">加载中…</div></section>
 
         <div class="panel">
           <div class="panel__head">
@@ -1309,7 +1325,7 @@ function renderUsage(snap) {
               <div class="usage-panel-sub" id="usage-trend-sub"></div>
             </div>
           </div>
-          <div class="panel__body" id="usage-trend"><div class="usage-loading">加载中…</div></div>
+          <div class="panel__body" id="usage-trend"><div class="usage-loading is-late">加载中…</div></div>
         </div>
 
         <div class="panel">
@@ -1319,7 +1335,7 @@ function renderUsage(snap) {
               ${USAGE_BY.map(([k, label]) => `<button type="button" class="segmented__item" role="tab" data-usage-by="${k}">${label}</button>`).join('')}
             </div>
           </div>
-          <div id="usage-breakdown"><div class="usage-loading">加载中…</div></div>
+          <div id="usage-breakdown"><div class="usage-loading is-late">加载中…</div></div>
         </div>
 
         <div class="panel">
@@ -1328,7 +1344,7 @@ function renderUsage(snap) {
               <h2 class="panel__title">设备采集状态</h2>
             </div>
           </div>
-          <div id="usage-devices"><div class="usage-loading">加载中…</div></div>
+          <div id="usage-devices"><div class="usage-loading is-late">加载中…</div></div>
         </div>
 
         <div class="panel panel--quota">
@@ -1486,7 +1502,7 @@ function renderUsageSummary(res) {
     note.title = hiddenEst ? `${fmtExactInt(e.observedTotal)} Token · ${fmtExactInt(e.eventCount)} 次请求` : '';
   }
 
-  slot.innerHTML = `
+  morph(slot, `
     <div class="kpi-card">
       <div class="kpi-card__label">已观测总 Token（正式）</div>
       ${value(f.observedTotal)}
@@ -1518,7 +1534,7 @@ function renderUsageSummary(res) {
       ${value(e.observedTotal)}
       <div class="kpi-card__sub">${esc(fmtExactInt(e.eventCount))} 次请求 · 未计入正式总数</div>
     </div>` : ''}
-  `;
+  `);
 }
 
 async function loadUsageBreakdown() {
@@ -1808,7 +1824,7 @@ function handleUsageChange(e) {
 // Constrain the picker as well as the server-side approval transaction.
 // Read budgets only when there is an actual decision to make.
 async function loadSwapRequests() {
-  if (!$('#swap-list')) $('#workspace').innerHTML = '<div id="swap-list"><div class="usage-loading">正在读取待审批申请…</div></div>';
+  if (!$('#swap-list')) $('#workspace').innerHTML = '<div id="swap-list"><div class="usage-loading is-late">正在读取待审批申请…</div></div>';
   const slot = $('#swap-list');
   const filters = historyFilters('pending');
   const task = historyRequests.next('pending');
@@ -1821,7 +1837,7 @@ async function loadSwapRequests() {
       return loadSwapRequests();
     }
     preserveView(() => {
-      slot.innerHTML = renderSwapRequests(page.items) + (page.total > pageSize ? pager(page.total, filters.offset) : '');
+      morph(slot, renderSwapRequests(page.items) + (page.total > pageSize ? pager(page.total, filters.offset) : ''));
     });
   } catch (err) {
     if (!historyRequests.isCurrent(task) || !slot.isConnected) return;
@@ -1843,7 +1859,7 @@ export function renderSwapRequests(reqs) {
                 const hm = r.probeHealthStatus ? healthMeta(r.probeHealthStatus) : null;
                 const level = probeLevelLabel(r.probeLevel);
                 const verify = drafts.has('verify:' + r.id);
-                return `<tr>
+                return `<tr data-key="${esc(r.id)}">
                   <td>
                     <div class="cell-main">${esc(r.tenantName || shortID(r.tenantId, 10))}</div>
                     <div class="cell-sub">${esc(swapSourceLabel(r.triggerSource))}${r.deviceName ? ` · ${esc(r.deviceName)}` : ''} · ${esc(fmtRelative(r.createdAt))}</div>
@@ -1895,9 +1911,6 @@ function renderTenants(snap) {
     <div class="panel">
       <div class="panel__head">
         <h2 class="panel__title">用户列表</h2>
-        <button type="button" class="btn btn--primary btn--sm" data-action="new-tenant">
-          <svg class="icon"><use href="#i-plus"></use></svg><span>新建用户</span>
-        </button>
       </div>
       ${snap.tenants.length === 0
         ? `<div class="empty"><div class="empty__title">暂无用户</div><button type="button" class="btn btn--primary" data-action="new-tenant">新建用户</button></div>`
@@ -1907,7 +1920,7 @@ function renderTenants(snap) {
               ${snap.tenants.map((t) => {
                 const bindings = t.pools || [];
                 const personal = t.userKind === 'exclusive';
-                return `<tr>
+                return `<tr data-key="${esc(t.id)}">
                   <td>
                     <div class="cell-main">${esc(t.name)}${t.isAdmin ? ' <span class="badge badge--brand">管理员</span>' : ''}${t.insider ? ' <span class="badge badge--neutral">内测</span>' : ''}</div>
                     <div class="cell-sub">${t.username ? `<span class="mono">${esc(t.username)}</span>${personal ? '' : ' · '}` : ''}${personal ? '' : esc(t.planName)}</div>
@@ -1994,7 +2007,7 @@ function renderPools(snap) {
             <tbody>
               ${snap.pools.map((p) => {
                 const names = (p.accountIds || []).map((aid) => (accsById.get(aid) ? accsById.get(aid).label : shortID(aid, 10)));
-                return `<tr>
+                return `<tr data-key="${esc(p.id)}">
                   <td>
                     <div class="cell-main">${esc(p.name)}</div>
                     ${p.description ? `<div class="cell-sub">${esc(p.description)}</div>` : ''}
@@ -2029,7 +2042,7 @@ function drawDevices(ws, snap) {
   // since a device was online changes every minute and is filled in.
   const slot = $('#device-slot');
   const html = renderDevices(snap);
-  if (slot.shown !== html) slot.innerHTML = html;
+  if (slot.shown !== html) morph(slot, html);
   slot.shown = html;
   slot.querySelectorAll('[data-dev-status]').forEach((el, i) => { el.textContent = deviceStatusText(snap.devices[i]); });
 }
@@ -2074,10 +2087,10 @@ function renderDevices(snap) {
                 if (ai.desktopAppName) appParts.push(`${ai.desktopAppName} ${ai.desktopAppVersion || ''}`.trim());
                 if (ai.codexCliVersion) appParts.push(`CLI ${ai.codexCliVersion}`);
                 const dotCls = d.status === 'revoked' ? 'dot--revoked' : d.online ? 'dot--online' : 'dot--offline';
-                return `<tr>
+                return `<tr data-key="${esc(d.id)}">
                   <td>
                     <div class="cell-main">${esc(formatDeviceLabel(d, snap.devices))}</div>
-                    <div class="cell-sub">${exits ? `<button type="button" class="link" data-exit-user="${esc(d.tenantId)}">${esc(d.tenantName)}</button>` : esc(d.tenantName)} · ${esc(d.os || '?')}/${esc(d.arch || '?')}</div>
+                    <div class="cell-sub">${exits ? `<button type="button" class="link" data-exit-user="${esc(d.tenantId)}">${esc(d.tenantName)}</button>` : esc(d.tenantName)} · ${esc(fmtSystem(d))}${d.arch ? ' ' + esc(d.arch) : ''}</div>
                   </td>
                   <td>
                     <div class="cell-status">
@@ -2122,9 +2135,6 @@ export function renderGrants(snap) {
     <div class="panel">
       <div class="panel__head">
         <h2 class="panel__title">授权</h2>
-        <button type="button" class="btn btn--primary btn--sm" data-action="open-grant">
-          <svg class="icon"><use href="#i-plus"></use></svg><span>发放授权</span>
-        </button>
       </div>
       ${snap.grants.length === 0
         ? `<div class="empty"><div class="empty__title">暂无授权</div><button type="button" class="btn btn--primary" data-action="open-grant">发放授权</button></div>`
@@ -2137,7 +2147,7 @@ export function renderGrants(snap) {
                 const acc = accsById.get(g.accountId);
                 const targetGen = acc ? acc.generation : 0;
                 const synced = targetGen > 0 && g.lastAckGeneration >= targetGen;
-                return `<tr>
+                return `<tr data-key="${esc(g.id)}">
                   <td>
                     <div class="cell-main">${esc(g.accountLabel)}</div>
                     <div class="cell-sub">${esc(g.tenantName)}</div>
@@ -2308,11 +2318,23 @@ function renderExitViews(snap, slot) {
         </tr>`).join('')}</tbody></table></div>`;
 }
 
+/** The old list stays, dimmed and out of reach, until the next one is here. */
+function waitFor(slot) {
+  if (!slot.firstElementChild) return;
+  slot.classList.add('is-stale');
+  slot.inert = true;
+}
+function arrived(slot) {
+  slot.classList.remove('is-stale');
+  slot.inert = false;
+}
+
 async function renderAuditTable(snap) {
   const slot = $('#audit-table-slot');
   const task = historyRequests.next(state.auditSubTab);
   const tab = state.auditSubTab;
   if (tab === 'views') {
+    arrived(slot);
     renderExitViews(snap, slot);
     return;
   }
@@ -2324,10 +2346,13 @@ async function renderAuditTable(snap) {
   try {
     page = await list(pageQuery({ ...filters, q: search }), task);
   } catch (err) {
-    if (historyRequests.isCurrent(task)) slot.textContent = err.message;
+    if (!historyRequests.isCurrent(task)) return;
+    arrived(slot);
+    slot.innerHTML = `<div class="usage-section-error">${esc(err.message)}</div>`;
     return;
   }
   if (!historyRequests.isCurrent(task) || !slot.isConnected) return;
+  arrived(slot);
   if (filters.offset && filters.offset >= page.total) {
     filters.offset = Math.max(0, Math.ceil(page.total / pageSize) - 1) * pageSize;
     return renderAuditTable(snap);
@@ -2337,10 +2362,10 @@ async function renderAuditTable(snap) {
   if (tab === 'token') {
     bodyHTML = items.length === 0
       ? `<div class="empty"><div class="empty__title">暂无记录</div></div>`
-      : `<div class="table-wrap"><table>
+      : `<div class="table-wrap" data-key="token"><table>
           <thead><tr><th>账号</th><th>时间</th><th>代际</th><th>来源</th><th>事件</th><th>详情</th></tr></thead>
           <tbody>
-            ${items.map((ev) => `<tr>
+            ${items.map((ev) => `<tr data-key="${esc(ev.id)}">
               <td class="cell-main">${esc(ev.accountLabel || ev.accountId)}</td>
               <td class="num muted">${esc(fmtDateTime(ev.at))}</td>
               <td class="mono">#${ev.generation}</td>
@@ -2352,23 +2377,23 @@ async function renderAuditTable(snap) {
         </table></div>`;
   } else {
     if (state.auditSubTab === 'swaps') {
-      const rows = items.map(r => `<tr><td>${esc(r.id)}<div class="cell-sub">${esc(r.tenantName || r.tenantId)}</div></td>
+      const rows = items.map(r => `<tr data-key="${esc(r.id)}"><td>${esc(r.id)}<div class="cell-sub">${esc(r.tenantName || r.tenantId)}</div></td>
         <td>${esc(fmtDateTime(r.createdAt))}</td><td>${esc(swapStatusMeta(r.status).label)}</td>
         <td>${esc(auditActor(r.reviewedBy) || '—')}<div class="cell-sub">${esc(fmtDateTime(r.resolvedAt))}</div></td>
         <td>${esc(r.reason)}<div class="cell-sub">${esc(r.resolutionNote)}</div>
         ${r.probeDetail ? `<details><summary>探测记录</summary>${esc(r.probeDetail)}</details>` : ''}</td></tr>`).join('');
       preserveView(() => {
-        slot.innerHTML = `<div class="table-wrap"><table><thead><tr><th>申请 / 用户</th><th>申请时间</th><th>状态</th>
-          <th>审核人 / 时间</th><th>说明</th></tr></thead><tbody>${rows}</tbody></table></div>` + pager(page.total, filters.offset);
+        morph(slot, `<div class="table-wrap" data-key="swaps"><table><thead><tr><th>申请 / 用户</th><th>申请时间</th><th>状态</th>
+          <th>审核人 / 时间</th><th>说明</th></tr></thead><tbody>${rows}</tbody></table></div>` + pager(page.total, filters.offset));
       });
       return;
     }
     bodyHTML = items.length === 0
       ? `<div class="empty"><div class="empty__title">暂无记录</div></div>`
-      : `<div class="table-wrap"><table class="audit-table">
+      : `<div class="table-wrap" data-key="audit"><table class="audit-table">
           <thead><tr><th>目标</th><th>时间</th><th>操作者</th><th>动作</th><th>详情</th></tr></thead>
           <tbody>
-            ${items.map((l) => `<tr>
+            ${items.map((l) => `<tr data-key="${esc(l.id)}">
               <td class="mono muted">${esc(l.targetType)} ${esc(l.targetId)}</td>
               <td class="num muted">${esc(fmtDateTime(l.at))}</td>
               <td data-label="操作者">${esc(auditActor(l.actor))}</td>
@@ -2378,7 +2403,7 @@ async function renderAuditTable(snap) {
           </tbody>
         </table></div>`;
   }
-  preserveView(() => { slot.innerHTML = bodyHTML + pager(page.total, filters.offset); });
+  preserveView(() => morph(slot, bodyHTML + pager(page.total, filters.offset)));
 }
 
 // --- Modals ---
@@ -2485,7 +2510,7 @@ function openPasswordReset(t) {
           ${res.devicesLeft ? '<p class="form-error">部分电脑未能退出，请到设备列表核对。</p>' : ''}</div>`,
         '<button type="button" class="btn btn--primary" data-modal-cancel>已转告用户</button>');
         const copy = $('[data-copy="temp-password"]');
-        if (copy) copy.onclick = async () => toast(await copyText(res.password) ? '已复制' : '请手动复制');
+        if (copy) copy.onclick = () => copyFrom(copy, res.password);
       });
     },
   });
@@ -3035,14 +3060,14 @@ function openGrantModal() {
     $('#gr-cancel').addEventListener('click', closeModal);
     $('#gr-kind').addEventListener('click', (e) => {
       const b = e.target.closest('[data-k]');
-      if (!b || b.dataset.k === kind || $('#gr-submit').dataset.origText) return;
+      if (!b || b.dataset.k === kind || $('#gr-submit').dataset.busy) return;
       kind = b.dataset.k;
       readMinutes();
       renderForm($('#gr-acc').value || accountId, $('#gr-dev').value);
     });
     $('#gr-term').addEventListener('click', (e) => {
       const b = e.target.closest('[data-term]');
-      if (!b || b.disabled || $('#gr-submit').dataset.origText) return;
+      if (!b || b.disabled || $('#gr-submit').dataset.busy) return;
       readMinutes();
       term = b.dataset.term;
       renderForm($('#gr-acc').value, $('#gr-dev').value);
@@ -3113,7 +3138,7 @@ function accountSummary(a) {
 // The server applies the approval's own rules to each account, so the list
 // cannot offer a target that the approval would refuse.
 async function approveSwapRequest(id) {
-  openModal('批准换号申请', '<div id="swap-loading" role="status">正在核对可用账号…</div>',
+  openModal('批准换号申请', '<div id="swap-loading" role="status" class="is-late">正在核对可用账号…</div>',
     '<button type="button" class="btn" data-modal-cancel>取消</button>');
   const loading = $('#swap-loading');
   let targets;
@@ -3232,7 +3257,7 @@ $('#workspace').addEventListener('change', (e) => {
   if (state.snap && state.tab === 'usage') handleUsageChange(e);
   if (e.target.id === 'acc-sort') {
     state.accountSort = e.target.value;
-    preserveView(() => renderAccountManagement(state.snap));
+    flip($('#workspace'), () => preserveView(() => renderAccountManagement(state.snap)), 'tr[data-key]');
   }
 });
 $('#workspace').addEventListener('keydown', (e) => {
@@ -3310,7 +3335,7 @@ $('#workspace').addEventListener('click', async (e) => {
       if (state.exitViews) delete state.exitViews.views;
     }
     $('#audit-search').value = state.auditSearch = draft('searches')[state.auditSubTab] || '';
-    $('#audit-table-slot').replaceChildren();
+    waitFor($('#audit-table-slot'));
     preserveView(() => renderAudit(snap));
     if (state.auditSubTab === 'views') loadExitViews();
     return;
@@ -3602,7 +3627,7 @@ function renderErrors() {
     kind.hidden = tenant.hidden = !client;
     kind.value = filters.kind || '';
     search.value = filters.q || '';
-    slot.replaceChildren();
+    waitFor(slot);
     load();
   }
   async function load() {
@@ -3619,20 +3644,21 @@ function renderErrors() {
       }
       const rows = client ? page.items : page;
       const columns = client ? ['编号','类型','标题','用户 / 设备','版本 / 系统','状态','时间'] : ['级别','组件','消息','次数','首次出现','最近出现','状态'];
-      const table = rows.length ? `<div class="table-wrap"><table><thead><tr>${columns.map(c => `<th>${c}</th>`).join('')}</tr></thead><tbody>${rows.map(r => {
+      const table = rows.length ? `<div class="table-wrap" data-key="${path}"><table><thead><tr>${columns.map(c => `<th>${c}</th>`).join('')}</tr></thead><tbody>${rows.map(r => {
         const id = r.id || r.fingerprint;
         const title = r.title || r.description || r.message || '无标题';
         const type = client ? reportNames[r.kind] : r.level === 'panic' ? '崩溃' : '错误';
         const color = client ? {manual:'brand',error:'warn',crash:'danger'}[r.kind] : r.level === 'panic' ? 'danger' : 'warn';
         const badge = `<span class="badge badge--${color}">${type}</span>`;
-        return `<tr tabindex="0" data-error="${esc(id)}">
+        return `<tr tabindex="0" data-key="${esc(id)}" data-error="${esc(id)}">
           ${client ? `<td class="mono">${esc(id)}</td><td>${badge}</td>` : `<td>${badge}</td><td>${esc(r.component)}</td>`}
           <td><div class="cell-main error-title" title="${esc(title)}">${esc(title)}</div>${client && r.count > 1 ? ' ×' + r.count : ''}</td>
           ${client ? `<td>${r.verified ? esc(r.tenantId + ' / ' + r.deviceId) : '<span class="badge badge--neutral">未验证</span>'}</td>
             <td>${esc(r.appVersion)} / ${esc(r.os)}</td><td>${reportStates[r.status]}</td><td>${errorTime(r.createdAt)}</td>` :
           `<td>${r.count}</td><td>${errorTime(r.firstSeen)}</td><td>${errorTime(r.lastSeen)}</td><td>${serverState(r)}</td>`}</tr>`;
       }).join('')}</tbody></table></div>` : '<div class="empty"><div class="empty__title">暂无记录</div></div>';
-      preserveView(() => { slot.innerHTML = table + (client ? pager(page.total, filters.offset) : ''); });
+      arrived(slot);
+      preserveView(() => morph(slot, table + (client ? pager(page.total, filters.offset) : '')));
       slot.onclick = e => {
         if (client && movePage(e, filters, load)) return;
         const id = e.target.closest('[data-error]')?.dataset.error;
@@ -3641,6 +3667,7 @@ function renderErrors() {
       slot.onkeydown = e => { if (e.key === 'Enter' && e.target.dataset.error) e.target.click(); };
     } catch (err) {
       if (historyRequests.isCurrent(task) && slot.isConnected) {
+        arrived(slot);
         toast(err.message, 'error');
         return false;
       }
@@ -3704,7 +3731,7 @@ async function openError(path, client, slot) {
        ${client || !r.resolvedAt ? `<button class="btn btn--primary" id="error-save">${client ? '保存' : '标记已处理'}</button>` : ''}`);
     modal.classList.add('error-detail');
     for (const b of modal.querySelectorAll('[data-copy]')) {
-      b.onclick = async () => toast(await copyText($('#' + b.dataset.copy).textContent) ? '已复制' : '复制失败');
+      b.onclick = () => copyFrom(b, $('#' + b.dataset.copy).textContent);
     }
     if (logs) $('#log-level').onchange = e => {
       $('#error-logs').textContent = p.logs.split('\n').filter(l => !e.target.value || l.includes(' ' + e.target.value + ' ')).join('\n');

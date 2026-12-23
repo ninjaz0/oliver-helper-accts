@@ -1,5 +1,5 @@
 import { api } from '../api.js';
-import { copyText, esc, fmtDateTime, safeOAuthURL } from '../format.js';
+import { copyFrom, esc, fmtDateTime, safeOAuthURL } from '../format.js';
 import { importOutcome, importSummary, keepEntries, newBatchId } from './flows.js';
 
 const names = { pkce: '授权链接', device: '设备码', import: '导入 JSON' };
@@ -406,9 +406,8 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
       $('#login-copy').onclick = async (event) => {
         const btn = event.currentTarget;
         const value = method === 'device' ? flow.userCode : $('#login-open').href;
-        const ok = await copyText(value);
-        if (!active() || !btn.isConnected) return;
-        if (ok) { btn.textContent = '已复制'; return; }
+        const ok = await copyFrom(btn, value);
+        if (!active() || !btn.isConnected || ok) return;
         const manual = $('#login-manual');
         manual.hidden = false;
         manual.value = value;

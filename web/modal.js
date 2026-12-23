@@ -149,7 +149,8 @@ export function createModalController(els, opts = {}) {
     phase('ready', '');
     if (!dialog.open) dialog.showModal();
     else if (!same) for (const el of [title, body, foot]) refresh(el);
-    const focus = held && body.querySelector('#' + CSS.escape(held)) || typeof initialFocus === 'function' ? initialFocus() : initialFocus;
+    const focus = (held && body.querySelector('#' + CSS.escape(held))) ||
+      (typeof initialFocus === 'function' ? initialFocus() : initialFocus);
     (focus ?? dialog.querySelector('[autofocus]') ?? title).focus();
     return task;
   }

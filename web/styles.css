@@ -688,6 +688,7 @@ tbody tr:hover td {
   overflow-wrap: anywhere;
 }
 .recent-detail + td { white-space: nowrap; }
+.split-grid td:not(.num) { overflow-wrap: anywhere; }
 .banner .cell-sub {
   color: inherit;
   opacity: 0.85;
