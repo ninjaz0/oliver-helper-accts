@@ -78,6 +78,18 @@ func placePopover(monitor, work rectI, cursorX, cursorY, w, h, margin int) (rect
 	return rectI{X: x, Y: y, W: w, H: h}, edge
 }
 
+// signinHeight returns the height of the sign-in window and the least one it can
+// be given, both without scaling. room is the height of the work area in pixels.
+// A laptop with 1080 lines at 150 % has about 670 left. The title of a higher
+// window would be off the screen, and it is what shows how far the sign-in is.
+func signinHeight(room int, dpi uint32) (height, least int) {
+	height = 820
+	if room > 0 {
+		height = min(height, room*96/int(max(dpi, 96))-24)
+	}
+	return height, min(480, height)
+}
+
 // clampInt clamps v to [lo, hi]; when the range is empty lo wins (window larger
 // than the work area stays pinned to its top-left).
 func clampInt(v, lo, hi int) int {

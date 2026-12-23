@@ -82,6 +82,30 @@ func TestClampAndScale(t *testing.T) {
 	}
 }
 
+func TestSigninWindowFitsTheScreen(t *testing.T) {
+	for _, tc := range []struct {
+		room          int
+		dpi           uint32
+		height, least int
+	}{
+		{1032, 96, 820, 480},  // 1920x1080, 100 %
+		{1020, 120, 792, 480}, // 125 %
+		{1008, 144, 648, 480}, // 150 %
+		{720, 96, 696, 480},   // 1366x768 or 1024x768
+		{696, 144, 440, 440},
+		{2064, 192, 820, 480}, // 3840x2160, 200 %
+		{0, 0, 820, 480},      // unknown
+	} {
+		height, least := signinHeight(tc.room, tc.dpi)
+		if height != tc.height || least != tc.least {
+			t.Errorf("signinHeight(%d, %d) = %d, %d, want %d, %d", tc.room, tc.dpi, height, least, tc.height, tc.least)
+		}
+		if tc.room > 0 && scaleDIP(height, tc.dpi) > tc.room {
+			t.Errorf("%d does not fit into %d at %d", height, tc.room, tc.dpi)
+		}
+	}
+}
+
 func TestScaledPopoverInsideSecondaryWorkArea(t *testing.T) {
 	monitor := rectI{-1366, -768, 1366, 768}
 	for edge, work := range []rectI{{-1366, -768, 1366, 708}, {-1366, -708, 1366, 708}, {-1306, -768, 1306, 768}, {-1366, -768, 1306, 768}} {
