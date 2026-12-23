@@ -344,7 +344,7 @@ func (c *Core) stopHosting(ctx context.Context, id, reason string, retry bool) (
 	hc, _, hcErr := c.buildClientLocked()
 	cfg := c.cfg
 	c.mu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second+desktopStart)
 	defer cancel()
 	if hc != nil {
 		defer hc.CloseIdleConnections()

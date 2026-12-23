@@ -453,7 +453,7 @@ func (h *macHost) callClient(ctx context.Context, method string, raw json.RawMes
 const snapshotPatience = 1500 * time.Millisecond
 
 func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any, error) {
-	timeout := 35 * time.Second
+	timeout := 45 * time.Second // a change may first have to wait for ChatGPT to start, see desktopStart
 	if m == "apply_update" {
 		timeout = 11 * time.Minute
 	}
@@ -608,7 +608,7 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 }
 
 func (h *macHost) setBackground(ctx context.Context, on bool) (backgroundState, error) {
-	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
 	if err := h.WaitReady(ctx); err != nil {
 		return h.background(), err

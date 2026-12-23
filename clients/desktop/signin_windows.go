@@ -79,8 +79,15 @@ func runSigninWindow(dir string) int {
 		},
 		Windows: application.WindowsOptions{WebviewUserDataPath: dir},
 	})
+	// Wails puts it in the middle of the main screen, which begins at 0,0.
+	var room int
+	screen, dpi, ok := monitorAt(winPoint{})
+	if ok {
+		room = screen.RcWork.toRect().H
+	}
+	height, least := signinHeight(room, dpi)
 	p.window = p.app.Window.NewWithOptions(application.WebviewWindowOptions{
-		Name: "signin", Title: "登录 ChatGPT 账号", URL: first.Text, Width: 540, Height: 820, MinWidth: 420, MinHeight: 480,
+		Name: "signin", Title: "登录 ChatGPT 账号", URL: first.Text, Width: 540, Height: height, MinWidth: 420, MinHeight: least,
 		BackgroundColour: application.NewRGB(255, 255, 255),
 		Windows:          application.WindowsWindow{Menu: p.menu()},
 	})

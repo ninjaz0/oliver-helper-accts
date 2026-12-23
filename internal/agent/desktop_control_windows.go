@@ -165,6 +165,17 @@ func (c *windowsDesktopController) isTrusted(app string) bool {
 	return desktopTrusted(app)
 }
 
+func (c *windowsDesktopController) Starting() (left time.Duration) {
+	mains, others, _ := c.find()
+	defer closeHandles(mains)
+	defer closeHandles(others)
+	times := map[uint32]int64{}
+	for _, p := range mains {
+		left = max(left, stillStarting(time.Unix(0, startTime(p.pid, times))))
+	}
+	return left
+}
+
 func (c *windowsDesktopController) StopRunning(interrupt bool) ([]DesktopApp, error) {
 	defer invalidateDesktopRunningCache()
 	mains, others, err := c.find()
