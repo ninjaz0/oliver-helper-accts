@@ -967,6 +967,13 @@ func (d *Daemon) readLease() (hub.AgentMessage, error) {
 	if rt == "" || rt == vault.PlaceholderRefreshToken {
 		return hub.AgentMessage{}, errors.New("缺少有效的托管刷新令牌，拒绝上传")
 	}
+	// The file can change after verifyFiles. Recheck the tokens we actually
+	// read before the queue can make a different login look like a rotation.
+	if live.OpenAIAPIKey != nil && *live.OpenAIAPIKey != "" ||
+		hashToken(rt) != st.LastRTHash && (m.Generation != st.Generation || m.RefreshSHA256 != st.LastRTHash ||
+			t.AccessToken == "" || hashToken(t.AccessToken) != m.AccessSHA256) {
+		return hub.AgentMessage{}, errors.New(changedLogin)
+	}
 	ui := oauth.ExtractUserInfo(t.IDToken, t.AccessToken)
 	account := firstStr(strings.TrimSpace(t.AccountID), ui.ChatGPTAccountID)
 	// The auth.json field must not mask a conflicting identity inside a JWT.

@@ -1043,3 +1043,23 @@ func TestSignInOverALeaseEveryInterruption(t *testing.T) {
 		}
 	}
 }
+
+// The user can finish signing in after the lifecycle check and before
+// the daemon reads the file for its queue. The marker has not changed.
+func TestLeaseScanRejectsUnprovenLogin(t *testing.T) {
+	c, home := newTestCore(t)
+	doc := seedLease(t, c, home)
+	d := NewDaemon("", nil, c.stateDir, []string{home})
+	doc.Tokens.AccessToken, doc.Tokens.RefreshToken = "other-access", "other-refresh"
+	auth := filepath.Join(home, "auth.json")
+	saveFixture(t, auth, doc)
+	before := readTestFile(t, auth)
+	if msg, err := d.scanLease(""); err == nil || msg != nil {
+		t.Fatal("an unproven login reached the upload queue")
+	}
+	wantAbsent(t, d.pendingPath())
+	wantFile(t, auth, before)
+	if d.CurrentState().Generation != 7 {
+		t.Fatal("accepted a new fingerprint")
+	}
+}
