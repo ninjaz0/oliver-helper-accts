@@ -7,14 +7,20 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 // What somebody sees who reads a file while it is replaced, in both ways and
 // without reading again. Only counts.
 func TestGapOfReplacing(t *testing.T) {
 	for name, publish := range map[string]func(string, string) error{
-		"ReplaceFileW": func(src, dst string) error { return replaceFile(src, dst, nil) },
-		"MoveFileEx":   renameFile,
+		"moveOver (POSIX rename)": moveOver,
+		"MoveFileEx": func(src, dst string) error {
+			from, _ := windows.UTF16PtrFromString(src)
+			to, _ := windows.UTF16PtrFromString(dst)
+			return windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := filepath.Join(t.TempDir(), "update-handoff.json")
