@@ -185,6 +185,12 @@ func (s *Server) handleTopupCreate(w http.ResponseWriter, r *http.Request, a aut
 	var in struct {
 		Amount int64  `json:"amount"`
 		Idem   string `json:"idem"`
+		// Buy orders a product as soon as the payment has arrived.
+		Buy *struct {
+			ProductID string `json:"productId"`
+			ParentID  string `json:"parentId"`
+			Price     int64  `json:"price"`
+		} `json:"buy"`
 	}
 	if !decodeStrictJSON(w, r, &in, "请填写充值金额") {
 		return
@@ -196,7 +202,13 @@ func (s *Server) handleTopupCreate(w http.ResponseWriter, r *http.Request, a aut
 	if !s.admit(w, "充值过于频繁，请稍后再试", usageQuota{"topup:" + a.tenantID, 10, 10 * time.Minute}) {
 		return
 	}
-	t, err := s.store.CreateTopup(a.tenantID, zpay.Provider, in.Amount, in.Idem)
+	var t store.Topup
+	var err error
+	if b := in.Buy; b != nil {
+		t, err = s.store.CreatePurchase(a.tenantID, zpay.Provider, in.Amount, store.OrderRequest{ProductID: b.ProductID, ParentID: b.ParentID, Price: b.Price, Idem: in.Idem})
+	} else {
+		t, err = s.store.CreateTopup(a.tenantID, zpay.Provider, in.Amount, in.Idem)
+	}
 	t.TenantID = ""
 	reply(w, map[string]any{"topup": t, "payUrl": "/pay/" + t.No}, err)
 }
@@ -236,10 +248,10 @@ var payPage = template.Must(template.New("pay").Parse(`<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>前往支付宝 · Oliver ACCTS</title><link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/styles.css"><link rel="stylesheet" href="/pay.css"></head>
 <body class="pay"><main class="pay__card"><h1>{{if .Action}}正在打开支付宝{{else}}{{.Message}}{{end}}</h1>
-{{if .Action}}<p>充值金额 <strong>¥{{.Amount}}</strong></p>
+{{if .Action}}<p>{{if .Buy}}购买「{{.Buy}}」，支付{{else}}充值金额{{end}} <strong>¥{{.Amount}}</strong></p>
 <form id="pay-form" method="post" action="{{.Action}}">{{range $k, $v := .Fields}}<input type="hidden" name="{{$k}}" value="{{$v}}">{{end}}
 <button class="btn btn--primary" type="submit">继续付款</button></form>
-<p class="muted">没有自动跳转时，请点击「继续付款」。付款后可以关闭此页面，回到原页面查看余额。</p>
+<p class="muted">没有自动跳转时，请点击「继续付款」。{{if .Buy}}付款后会自动下单，可以关闭此页面，回到原页面查看订单。{{else}}付款后可以关闭此页面，回到原页面查看余额。{{end}}</p>
 <script src="/pay.js"></script>{{else}}<p><a href="/">返回首页</a></p>{{end}}</main></body></html>`))
 
 func (s *Server) renderPay(w http.ResponseWriter, status int, v map[string]any) {
@@ -273,7 +285,11 @@ func (s *Server) handlePayPage(w http.ResponseWriter, r *http.Request) {
 		// Only this page may submit a form elsewhere. The gateway forwards to
 		// the wallet's own hosts, which the browser checks as well.
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action https:")
-		s.renderPay(w, http.StatusOK, map[string]any{"Action": action, "Fields": fields, "Amount": store.Yuan(t.Amount)})
+		buy := ""
+		if t.Purchase != nil {
+			buy = t.Purchase.Name
+		}
+		s.renderPay(w, http.StatusOK, map[string]any{"Action": action, "Fields": fields, "Amount": store.Yuan(t.Amount), "Buy": buy})
 	}
 }
 
@@ -340,7 +356,18 @@ func (s *Server) credit(p zpay.Payment) (bool, error) {
 	if errors.As(err, &c) && c.Code == "payment_mismatch" {
 		_ = s.store.Alert("payment_mismatch", p.No, cleanErrMsg(err))
 	}
+	if ok {
+		// The payment stands whatever becomes of the order.
+		s.settlePurchases()
+	}
 	return ok, err
+}
+
+func (s *Server) settlePurchases() {
+	if err := s.store.SettlePurchases(); err != nil {
+		s.shopProblem("付款后自动下单失败", err)
+	}
+	s.wakeShop()
 }
 
 // --- Background work ---
@@ -361,6 +388,9 @@ func (s *Server) RunShop(ctx context.Context) {
 			return
 		case <-tick.C:
 		case <-s.shopWake:
+		}
+		if err := s.store.SettlePurchases(); err != nil {
+			s.shopProblem("付款后自动下单失败", err)
 		}
 		if err := s.store.DispatchShop(); err != nil {
 			s.shopProblem("自动交付失败", err)

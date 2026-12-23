@@ -77,6 +77,21 @@ export const entryNames = {
 };
 export const topupNames = { pending: ['待付款', 'warn'], expired: ['已超时', 'neutral'], paid: ['已到账', 'success'], refunding: ['退款处理中', 'warn'], refunded: ['已退款', 'neutral'] };
 
+/** What the payment page must charge for a product, or 0 when it is not needed or not possible. */
+export function directPay(price, shop) {
+  const short = price - shop.wallet.cash - shop.wallet.bonus, pay = Math.max(short, shop.topupMin);
+  return short > 0 && shop.canTopup && pay <= shop.topupMax ? pay : 0;
+}
+
+/** What became of the product a payment was made for. */
+export function purchaseNote(t) {
+  const p = t.purchase;
+  if (!p) return '';
+  if (p.status === 'placed') return `已购买「${p.name}」`;
+  if (p.status === 'failed') return `未能购买「${p.name}」：${p.reason}。款项在充值余额中`;
+  return t.status === 'paid' ? `正在购买「${p.name}」` : `用于购买「${p.name}」`;
+}
+
 export function entriesTable(entries, who) {
   if (!entries.length) return '<div class="empty"><div class="empty__title">暂无流水</div></div>';
   const signed = n => n ? (n > 0 ? '+' : '') + yuan(n) : '—';
@@ -159,7 +174,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
           : '<p class="shop-note">在线充值暂未开通，请联系管理员加款。</p>') + '<div id="topup-status" aria-live="polite"></div>') +
         (w.topups.length ? panel('最近充值', `<div class="table-wrap"><table><thead><tr><th>时间</th><th>金额</th><th>状态</th><th>充值单号</th></tr></thead><tbody>${w.topups.map(t => {
           const [label, tone] = topupNames[t.status] || ['待核对', 'neutral'];
-          return `<tr><td class="num muted">${esc(fmtDateTime(t.createdAt))}</td><td class="num">${yuan(t.amount)}</td><td><span class="badge badge--${tone}">${label}</span></td><td class="mono">${esc(t.no)}</td></tr>`;
+          return `<tr><td class="num muted">${esc(fmtDateTime(t.createdAt))}</td><td class="num">${yuan(t.amount)}</td><td><span class="badge badge--${tone}">${label}</span>${t.purchase ? `<div class="cell-sub">${esc(purchaseNote(t))}</div>` : ''}</td><td class="mono">${esc(t.no)}</td></tr>`;
         }).join('')}</tbody></table></div>`) : '') +
         panel('余额流水', `<div id="wallet-entries">${entriesTable(w.entries)}</div>${w.entries.length === 50 ? `<div class="shop-more"><button type="button" class="btn btn--sm" data-more-entries="${w.entries.at(-1).id}">更早的流水</button></div>` : ''}`);
       const form = $('#topup-form');
@@ -233,6 +248,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     const choices = p.effect === 'exclusive_renew' ? renewable(orders, p.plan) : [];
     if (p.effect === 'exclusive_renew' && !choices.length) { toast('没有可续期的订单', 'error'); return; }
     const have = shop.wallet.cash + shop.wallet.bonus, short = p.price - have;
+    const pay = directPay(p.price, shop);
     const waits = p.effect === 'exclusive' && !p.stock;
     const trigger = $(`[data-buy="${CSS.escape(p.id)}"]`) || undefined;
     open(p.effect === 'exclusive_renew' ? '续期' : '确认购买', `<form class="form-stack" id="buy-form">
@@ -241,25 +257,29 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
         `<option value="${esc(o.id)}" ${o.id === parent ? 'selected' : ''}>${esc(o.cardEmail || o.name)} · ${esc(fmtDateTime(o.endsAt))} 到期</option>`).join('')}</select>
         <span class="field__hint">剩余时间保留，在原到期时间上增加 ${p.days} 天，不需要重新登录。</span></div>` : ''}
       <dl class="shop-sum"><div><dt>价格</dt><dd class="num">${yuan(p.price)}</dd></div><div><dt>账户余额</dt><dd class="num">${yuan(have)}</dd></div>
-        <div><dt>${short > 0 ? '还差' : '付款后余额'}</dt><dd class="num">${yuan(Math.abs(short))}</dd></div></dl>
+        <div><dt>${pay ? '支付宝支付' : short > 0 ? '还差' : '付款后余额'}</dt><dd class="num">${yuan(pay || Math.abs(short))}</dd></div></dl>
+      ${pay ? `<p class="field__hint">付款后自动下单，不用再确认。${have ? '余额先抵扣，' : ''}${pay > short ? `单笔最低支付 ${yuan(pay)}，多出的 ${yuan(pay - short)} 留在余额。` : have ? '其余用支付宝支付。' : ''}付款期间如果价格变化或无法下单，款项会留在余额中。</p>` : ''}
       ${waits ? '<p class="field__hint">暂时无货，付款后排队，补货后按付款顺序自动交付。交付前可以取消，全额退回余额。</p>' : ''}
       ${p.effect === 'exclusive' ? `<p class="field__hint">交付后开始计算 ${p.days} 天。购买后在客户端点「一键上号」。</p>` : ''}</form>`,
     `<button type="button" class="btn" data-modal-cancel>取消</button>${short > 0
-      ? `<button type="submit" form="buy-form" class="btn btn--primary">${shop.canTopup ? '去充值' : '余额不足'}</button>`
+      ? `<button type="${pay ? 'button' : 'submit'}" ${pay ? 'id="buy-topup"' : 'form="buy-form"'} class="btn ${pay ? '' : 'btn--primary'}">${shop.canTopup ? '去充值' : '余额不足'}</button>${pay ? `<button type="submit" form="buy-form" class="btn btn--primary">支付宝支付 ${yuan(pay)}</button>` : ''}`
       : `<button type="submit" form="buy-form" class="btn btn--primary">付款 ${yuan(p.price)}</button>`}`, trigger);
     const form = document.querySelector('#buy-form');
     if (!form) return;
     const body = { productId: p.id, parentId: '', price: p.price, idem: newIdem() };
+    const chosen = () => document.querySelector('#buy-parent')?.value || '';
+    const topUpFirst = () => {
+      if (!shop.canTopup) { toast('余额不足，请联系管理员加款', 'error'); return; }
+      wanted = { id: p.id, parent: chosen(), short };
+      modal.close();
+      go('wallet');
+    };
+    if (pay) document.querySelector('#buy-topup').onclick = topUpFirst;
     form.onsubmit = async (event) => {
       event.preventDefault();
-      const parentId = document.querySelector('#buy-parent')?.value || '';
-      if (short > 0) {
-        if (!shop.canTopup) { toast('余额不足，请联系管理员加款', 'error'); return; }
-        wanted = { id: p.id, parent: parentId, short };
-        modal.close();
-        go('wallet');
-        return;
-      }
+      const parentId = chosen();
+      if (pay) { await payDirectly({ amount: pay, idem: body.idem, buy: { productId: p.id, parentId, price: p.price } }); return; }
+      if (short > 0) { topUpFirst(); return; }
       let placed;
       // Sending the same number again returns the order that exists, so a lost
       // reply can be settled without paying twice.
@@ -282,6 +302,34 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
         views[view]();
       }
     };
+  }
+
+  /** Pays for one product. The server orders it once the money has arrived. */
+  async function payDirectly(body) {
+    // Open during the click, or the browser blocks it.
+    let page = null, made;
+    try { page = window.open('about:blank', '_blank'); } catch { /* the wallet shows a link */ }
+    const send = async () => { made = await api.createTopup(body); };
+    const result = await modal.runPending(send, { message: '正在打开支付宝…', async verify() {
+      try {
+        await send();
+        return { adopted: true, committed: true };
+      } catch (err) {
+        return { adopted: err.status >= 400 && err.status < 500 && err.status !== 408, committed: false };
+      }
+    } });
+    if (made) {
+      wanted = null;
+      if (page && !page.closed) page.location.replace(made.payUrl);
+      go('wallet');
+      return;
+    }
+    page?.close();
+    if (['price_changed', 'amount_changed', 'balance_enough', 'sold_out'].includes(result?.error?.code)) {
+      toast(result.error.message, 'error');
+      modal.close();
+      views[view]();
+    }
   }
 
   function requestHelp(o) {
@@ -357,7 +405,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     watching = t.no;
     const slot = $('#topup-status');
     if (!slot) return;
-    slot.innerHTML = `<div class="banner banner--info"><div class="banner__body">等待付款 ${yuan(t.amount)}，${esc(fmtDateTime(t.expiresAt))} 前有效。到账后这里会自动更新。
+    slot.innerHTML = `<div class="banner banner--info"><div class="banner__body">等待付款 ${yuan(t.amount)}，${esc(fmtDateTime(t.expiresAt))} 前有效。${t.purchase ? `到账后自动购买「${esc(t.purchase.name)}」。` : '到账后这里会自动更新。'}
       <div class="toolbar"><a class="btn btn--sm btn--primary" href="/pay/${esc(t.no)}" target="_blank" rel="noopener">打开付款页</a>
       <button type="button" class="btn btn--sm" data-check-topup="${esc(t.no)}">我已付款</button></div></div></div>`;
     const poll = async () => {
@@ -376,9 +424,16 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
   }
 
   function settle(t) {
-    if (t.status !== 'paid') return false;
+    if (t.status !== 'paid' || t.purchase?.status === 'waiting') return false;
     watching = null;
     clearTimeout(timer);
+    if (t.purchase) {
+      const placed = t.purchase.status === 'placed';
+      toast(placed ? `付款成功，${purchaseNote(t)}` : purchaseNote(t), placed ? 'success' : 'error');
+      go(placed ? 'orders' : 'wallet');
+      if (placed) refresh();
+      return true;
+    }
     toast(`充值 ${yuan(t.amount)} 已到账`, 'success');
     // Back to what the money was for. Paying still needs a click.
     if (wanted) { delete wanted.short; go('shop'); } else if (view === 'wallet') views.wallet();
@@ -413,7 +468,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
           else btn.remove();
         } else if (d.checkTopup) {
           const t = await api.checkTopup(d.checkTopup);
-          if (watching === t.no && !settle(t)) toast('还没有查到付款，请稍候再试', '');
+          if (watching === t.no && !settle(t)) toast(t.status === 'paid' ? '付款已到账，正在下单' : '还没有查到付款，请稍候再试', '');
         } else {
           await api.endOtherSessions(false);
           toast('其他网页已退出', 'success');

@@ -185,6 +185,44 @@ func TestTopupWithoutAnyNotice(t *testing.T) {
 	}
 }
 
+func TestDirectPurchaseOverHTTP(t *testing.T) {
+	f := newShopServer(t)
+	id, err := f.store.SaveProduct(store.Product{Name: "人工 <服务>", Effect: store.EffectManual, Price: 5000, Listed: true, RebateBP: -1}, false, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := map[string]any{"amount": 5000, "idem": "d1", "buy": map[string]any{"productId": id, "parentId": "", "price": 5000}}
+	out := f.user.do("POST", "/api/wallet/topups", body, 200)
+	no := out["topup"].(map[string]any)["no"].(string)
+	if again := f.user.do("POST", "/api/wallet/topups", body, 200); again["topup"].(map[string]any)["no"] != no {
+		t.Fatal("a repeated request made a second record")
+	}
+	f.user.do("POST", "/api/wallet/topups", map[string]any{"amount": 5000, "idem": "d1"}, 409)
+	f.user.do("POST", "/api/wallet/topups", map[string]any{"amount": 1, "idem": "d2", "buy": body["buy"]}, 409)
+
+	r := httptest.NewRequest("GET", "https://accts.test/pay/"+no, nil)
+	r.AddCookie(&http.Cookie{Name: sessionCookieName, Value: f.user.cookie})
+	w := httptest.NewRecorder()
+	f.h.ServeHTTP(w, r)
+	if page := w.Body.String(); !strings.Contains(page, "购买「人工 &lt;服务&gt;」") || !strings.Contains(page, "50.00") {
+		t.Fatal(page)
+	}
+
+	f.pay.paid[no] = zpay.Payment{No: no, TradeNo: "Z1", Amount: 5000, Paid: true}
+	for range 3 {
+		if got := f.notice(no, "Z1", "50.00", "ok", 200); got != "success" {
+			t.Fatal(got)
+		}
+	}
+	top := f.user.do("GET", "/api/wallet/topups/"+no, nil, 200)
+	bought := top["purchase"].(map[string]any)
+	orders := f.user.do("GET", "/api/shop/orders", nil, 200)["orders"].([]any)
+	if top["status"] != "paid" || bought["status"] != "placed" || len(orders) != 1 || orders[0].(map[string]any)["id"] != bought["orderId"] {
+		t.Fatal(top, orders)
+	}
+	f.cash(t, 0)
+}
+
 func TestPayPage(t *testing.T) {
 	f := newShopServer(t)
 	no := f.topup(t, 1234)

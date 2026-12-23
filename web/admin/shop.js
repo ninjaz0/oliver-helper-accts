@@ -2,7 +2,7 @@
 // Nothing here is part of /api/state. Every view loads when it is opened.
 import { api, createLatestRequest } from '../api.js';
 import { copyText, endOfLocalDayISO, esc, fmtDate, fmtDateTime, setBusy } from '../format.js';
-import { effects, entriesTable, newIdem, orderStatus, parseYuan, productTerms, topupNames, yuan } from '../shop.js';
+import { effects, entriesTable, newIdem, orderStatus, parseYuan, productTerms, purchaseNote, topupNames, yuan } from '../shop.js';
 
 const plain = cents => (cents / 100).toFixed(2);
 const percent = bp => `${bp / 100}%`;
@@ -118,7 +118,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     <td>${badge(orderStatus(o))}<div class="cell-sub">${o.endsAt ? esc(fmtDateTime(o.endsAt)) + ' 到期' : ''}</div>${o.help ? `<div class="cell-error">申请售后：${esc(o.help)}</div>` : ''}</td><td>${esc(o.cardEmail || '—')}</td>
     <td><div class="row-actions">${button(`data-order="${esc(o.id)}"`, '处理')}</div></td></tr>`;
   const topupRow = t => `<tr><td class="mono">${esc(t.no)}<div class="cell-sub">${esc(fmtDateTime(t.createdAt))}</div></td><td>${esc(t.tenantName)}</td><td class="num">${yuan(t.amount)}</td>
-    <td>${badge(topupNames[t.status] || ['待核对', 'neutral'])}${t.problem ? `<div class="cell-error">${esc(t.problem)}</div>` : ''}</td><td class="mono">${esc(t.providerNo || '—')}</td>
+    <td>${badge(topupNames[t.status] || ['待核对', 'neutral'])}${t.purchase ? `<div class="cell-sub">${esc(purchaseNote(t))}</div>` : ''}${t.problem ? `<div class="cell-error">${esc(t.problem)}</div>` : ''}</td><td class="mono">${esc(t.providerNo || '—')}</td>
     <td><div class="row-actions">${t.status === 'paid' ? button(`data-refund-topup="${esc(t.no)}"`, '原路退款') : ''}${t.status === 'refunding' ? button(`data-refund-result="${esc(t.no)}"`, '确认退款结果', 'btn--primary') : ''}</div></td></tr>`;
 
   const drawers = {

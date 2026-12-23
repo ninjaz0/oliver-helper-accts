@@ -3,6 +3,7 @@ package store
 import (
 	"crypto/rand"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -21,7 +22,8 @@ const (
 	maxOpenTopups  = 3
 	topupNoPrefix  = "86"
 	topupNoDigits  = 23
-	topupUserEvery = 10 // seconds between checks a user may trigger
+	topupUserEvery = 10     // seconds between checks a user may trigger
+	topupReuse     = 5 * 60 // time that must be left to open a payment again
 )
 
 type Topup struct {
@@ -36,20 +38,27 @@ type Topup struct {
 	ExpiresAt  string `json:"expiresAt"`
 	PaidAt     string `json:"paidAt,omitempty"`
 	Problem    string `json:"problem,omitempty"`
+	// Purchase is what the payment was made for, if anything.
+	Purchase *TopupPurchase `json:"purchase,omitempty"`
 
 	created, checked int64
 }
 
-const topupColumns = `u.no,u.tenant_id,u.provider,u.amount,u.status,u.provider_no,u.created_at,u.paid_at,u.checked_at,u.problem`
+const topupColumns = `u.no,u.tenant_id,u.provider,u.amount,u.status,u.provider_no,u.created_at,u.paid_at,u.checked_at,u.problem,
+(SELECT json_object('productId',b.product_id,'parentId',b.parent_id,'name',b.name,'price',b.price,'status',b.status,'orderId',b.order_id,'reason',b.reason) FROM topup_purchases b WHERE b.topup_no=u.no)`
 
 func scanTopup(row interface{ Scan(...any) error }, extra ...any) (Topup, error) {
 	var t Topup
 	var paid int64
-	err := row.Scan(append([]any{&t.No, &t.TenantID, &t.Provider, &t.Amount, &t.Status, &t.ProviderNo, &t.created, &paid, &t.checked, &t.Problem}, extra...)...)
+	var purchase []byte
+	err := row.Scan(append([]any{&t.No, &t.TenantID, &t.Provider, &t.Amount, &t.Status, &t.ProviderNo, &t.created, &paid, &t.checked, &t.Problem, &purchase}, extra...)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return t, fmt.Errorf("%w: 充值单不存在", ErrNotFound)
 	}
 	t.CreatedAt, t.ExpiresAt, t.PaidAt = FormatTime(t.created), FormatTime(t.created+topupTTL), FormatTime(paid)
+	if err == nil && purchase != nil {
+		err = json.Unmarshal(purchase, &t.Purchase)
+	}
 	return t, err
 }
 
@@ -68,6 +77,10 @@ func IsTopupNo(no string) bool {
 }
 
 func (s *Store) CreateTopup(tenant, provider string, amount int64, idem string) (Topup, error) {
+	return s.createTopup(tenant, provider, amount, idem, nil)
+}
+
+func (s *Store) createTopup(tenant, provider string, amount int64, idem string, buy *TopupPurchase) (Topup, error) {
 	idem = strings.TrimSpace(idem)
 	if idem == "" || len(idem) > 64 {
 		return Topup{}, fmt.Errorf("%w: 缺少请求编号，请刷新页面", ErrInvalid)
@@ -79,8 +92,8 @@ func (s *Store) CreateTopup(tenant, provider string, amount int64, idem string) 
 	defer tx.Rollback()
 	prior, err := scanTopup(tx.QueryRow(`SELECT `+topupColumns+` FROM topups u WHERE u.tenant_id=? AND u.idem=?`, tenant, idem))
 	if err == nil {
-		if prior.Amount != amount {
-			return Topup{}, conflict("order_reused", "请求编号已用于其他金额，请刷新页面")
+		if prior.Amount != amount || !prior.Purchase.same(buy) {
+			return Topup{}, conflict("order_reused", "请求编号已用于其他金额或商品，请刷新页面")
 		}
 		return prior, nil
 	}
@@ -99,6 +112,16 @@ func (s *Store) CreateTopup(tenant, provider string, amount int64, idem string) 
 	}
 	at := s.Now()
 	now := at.Unix()
+	if buy != nil {
+		// A page that was closed and opened again pays the same record, so two
+		// open payment pages cannot buy the product twice.
+		open, err := scanTopup(tx.QueryRow(`SELECT `+topupColumns+` FROM topups u JOIN topup_purchases p ON p.topup_no=u.no
+ WHERE u.tenant_id=? AND u.provider=? AND u.amount=? AND u.status='pending' AND u.created_at>? AND p.product_id=? AND p.parent_id=? AND p.price=? ORDER BY u.created_at DESC LIMIT 1`,
+			tenant, provider, amount, now-topupTTL+topupReuse, buy.ProductID, buy.ParentID, buy.Price))
+		if !errors.Is(err, ErrNotFound) {
+			return open, err
+		}
+	}
 	var valid bool
 	var open int
 	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tenants WHERE id=?1 AND status='active' AND is_admin=0),
@@ -117,6 +140,11 @@ func (s *Store) CreateTopup(tenant, provider string, amount int64, idem string) 
 	}
 	if _, err = tx.Exec(`INSERT INTO topups(no,tenant_id,provider,amount,status,created_at,next_check_at,idem) VALUES(?,?,?,?,'pending',?,?,?)`, no, tenant, provider, amount, now, now+60, idem); err != nil {
 		return Topup{}, err
+	}
+	if buy != nil {
+		if _, err = tx.Exec(`INSERT INTO topup_purchases(topup_no,product_id,parent_id,name,price) VALUES(?,?,?,?,?)`, no, buy.ProductID, buy.ParentID, buy.Name, buy.Price); err != nil {
+			return Topup{}, err
+		}
 	}
 	t, err := scanTopup(tx.QueryRow(`SELECT `+topupColumns+` FROM topups u WHERE u.no=?`, no))
 	if err != nil {

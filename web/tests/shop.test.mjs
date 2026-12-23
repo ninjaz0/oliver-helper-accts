@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { availability, browser, endingSoon, entriesTable, orderCard, orderStatus, ordersWith, parseYuan, productCard, renewable, yuan } from '../shop.js';
+import { availability, browser, directPay, endingSoon, entriesTable, orderCard, orderStatus, ordersWith, parseYuan, productCard, purchaseNote, renewable, yuan } from '../shop.js';
 import { orderActions, parseSigned, productPayload } from '../admin/shop.js';
 
 const now = Date.parse('2026-12-22T00:00:00Z');
@@ -100,4 +100,22 @@ test('orders in one state are read to the last page', async (t) => {
   assert.deepEqual(paths, ['/api/shop/orders?status=active&limit=100', '/api/shop/orders?status=active&limit=100&before=7']);
   assert.deepEqual(renewable(all, 'pro').map(o => o.id), ['old']);
   assert.deepEqual(endingSoon(all, now).map(o => o.id), ['old']);
+});
+
+test('a direct payment covers what the balance does not', () => {
+  const shop = { canTopup: true, topupMin: 100, topupMax: 200000, wallet: { cash: 1000, bonus: 500 } };
+  assert.equal(directPay(12800, shop), 11300);
+  assert.equal(directPay(1550, shop), 100, 'never below the smallest payment');
+  assert.equal(directPay(1500, shop), 0, 'the balance is enough');
+  assert.equal(directPay(300000, shop), 0, 'above the largest payment');
+  assert.equal(directPay(12800, { ...shop, canTopup: false }), 0);
+});
+
+test('a payment says what became of its product', () => {
+  const made = (status, purchase) => purchaseNote({ status, purchase: { name: 'Plus', ...purchase } });
+  assert.equal(purchaseNote({ status: 'paid' }), '');
+  assert.equal(made('pending', { status: 'waiting' }), '用于购买「Plus」');
+  assert.equal(made('paid', { status: 'waiting' }), '正在购买「Plus」');
+  assert.equal(made('paid', { status: 'placed' }), '已购买「Plus」');
+  assert.equal(made('paid', { status: 'failed', reason: '暂时无货' }), '未能购买「Plus」：暂时无货。款项在充值余额中');
 });

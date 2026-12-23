@@ -295,9 +295,8 @@ type OrderRequest struct {
 // PlaceOrder charges the wallet, records the order and delivers it in one
 // transaction. Without a card in stock the paid order waits in the queue.
 func (s *Store) PlaceOrder(tenant string, in OrderRequest) (Order, error) {
-	in.Idem = strings.TrimSpace(in.Idem)
-	if in.ProductID == "" || in.Idem == "" || len(in.Idem) > 64 {
-		return Order{}, fmt.Errorf("%w: 请重新选择商品", ErrInvalid)
+	if err := in.check(); err != nil {
+		return Order{}, err
 	}
 	s.exclusiveMu.Lock()
 	defer s.exclusiveMu.Unlock()
@@ -306,90 +305,115 @@ func (s *Store) PlaceOrder(tenant string, in OrderRequest) (Order, error) {
 		return Order{}, err
 	}
 	defer s.rollbackTx(tx)
+	o, delivered, err := s.placeOrderTx(tx, tenant, in)
+	if err != nil {
+		return Order{}, err
+	}
+	return o, s.commitOrder(tx, tenant, delivered)
+}
+
+func (in *OrderRequest) check() error {
+	in.Idem = strings.TrimSpace(in.Idem)
+	if in.ProductID == "" || in.Idem == "" || len(in.Idem) > 64 {
+		return fmt.Errorf("%w: 请重新选择商品", ErrInvalid)
+	}
+	return nil
+}
+
+func (s *Store) commitOrder(tx *sql.Tx, tenant string, delivered bool) error {
+	if delivered {
+		return s.commitExclusive(tx, tenant, "", true)
+	}
+	return s.commitTx(tx)
+}
+
+// placeOrderTx does the work of PlaceOrder. The caller holds exclusiveMu and
+// commits with commitOrder.
+func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order, bool, error) {
 	now, actor := s.Now().Unix(), "tenant:"+tenant
 	prior, err := scanOrder(tx.QueryRow(`SELECT `+orderColumns+` FROM shop_orders o WHERE o.tenant_id=? AND o.idem=?`, tenant, in.Idem))
 	if err == nil {
 		if prior.ProductID != in.ProductID || prior.ParentID != in.ParentID {
-			return Order{}, conflict("order_reused", "请求编号已用于其他订单，请刷新页面")
+			return Order{}, false, conflict("order_reused", "请求编号已用于其他订单，请刷新页面")
 		}
-		return prior, nil
+		return prior, false, nil
 	}
 	if !errors.Is(err, ErrNotFound) {
-		return Order{}, err
+		return Order{}, false, err
 	}
 	set, err := shopSettings(tx)
 	if err != nil {
-		return Order{}, err
+		return Order{}, false, err
 	}
 	if set.Paused {
-		return Order{}, conflict("shop_paused", "商店维护中，请稍后再试")
+		return Order{}, false, conflict("shop_paused", "商店维护中，请稍后再试")
 	}
 	var kind string
 	var admin bool
 	err = tx.QueryRow(`SELECT user_kind,is_admin FROM tenants WHERE id=? AND status='active'`, tenant).Scan(&kind, &admin)
 	if errors.Is(err, sql.ErrNoRows) {
-		return Order{}, fmt.Errorf("%w: 账号已停用", ErrForbidden)
+		return Order{}, false, fmt.Errorf("%w: 账号已停用", ErrForbidden)
 	}
 	if err != nil {
-		return Order{}, err
+		return Order{}, false, err
 	}
 	if admin {
-		return Order{}, fmt.Errorf("%w: 管理员账号不能下单，请使用普通用户", ErrForbidden)
+		return Order{}, false, fmt.Errorf("%w: 管理员账号不能下单，请使用普通用户", ErrForbidden)
 	}
 	p, err := scanProduct(tx.QueryRow(`SELECT `+productColumns+` FROM shop_products p WHERE p.id=? AND p.listed=1`, in.ProductID))
 	if err != nil {
-		return Order{}, err
+		return Order{}, false, err
 	}
 	var groupID, groupName string
 	if p.Price, groupID, groupName, err = priceFor(tx, tenant, p.ID, p.Price); err != nil {
-		return Order{}, err
+		return Order{}, false, err
 	}
 	if p.Price != in.Price {
-		return Order{}, conflict("price_changed", "商品价格已更新，请确认后重新下单")
+		return Order{}, false, conflict("price_changed", "商品价格已更新，请确认后重新下单")
 	}
 	if p.MaxPerUser > 0 {
 		var n int64
 		if err = tx.QueryRow(`SELECT count(*) FROM shop_orders WHERE tenant_id=? AND product_id=? AND status NOT IN ('cancelled','refunded')`, tenant, p.ID).Scan(&n); err != nil {
-			return Order{}, err
+			return Order{}, false, err
 		}
 		if n >= p.MaxPerUser {
-			return Order{}, conflict("limit_reached", fmt.Sprintf("该商品每人限购 %d 件", p.MaxPerUser))
+			return Order{}, false, conflict("limit_reached", fmt.Sprintf("该商品每人限购 %d 件", p.MaxPerUser))
 		}
 	}
 	if (in.ParentID != "") != (p.Effect == EffectRenew) {
-		return Order{}, fmt.Errorf("%w: 请选择要续费的订单", ErrInvalid)
+		return Order{}, false, fmt.Errorf("%w: 请选择要续费的订单", ErrInvalid)
 	}
 	var parent Order
 	switch p.Effect {
 	case EffectExclusive:
 		if err = s.becomeExclusiveTx(tx, tenant, kind, actor, now); err != nil {
-			return Order{}, err
+			return Order{}, false, err
 		}
 		if !p.AllowQueue {
 			var free bool
 			if err = tx.QueryRow(`SELECT (SELECT count(*) FROM exclusive_accounts x WHERE x.plan_type=? AND `+stockSQL+`)>
  (SELECT count(*) FROM shop_orders WHERE effect='exclusive' AND plan=? AND (status='queued' OR status='aftersale' AND reissue=1))`, p.Plan, now, now, p.Plan).Scan(&free); err != nil {
-				return Order{}, err
+				return Order{}, false, err
 			}
 			if !free {
-				return Order{}, conflict("sold_out", "暂时无货，请稍后再来")
+				return Order{}, false, conflict("sold_out", "暂时无货，请稍后再来")
 			}
 		}
 	case EffectRenew:
 		parent, err = orderTx(tx, in.ParentID)
 		if err != nil {
-			return Order{}, err
+			return Order{}, false, err
 		}
 		if parent.TenantID != tenant {
-			return Order{}, fmt.Errorf("%w: 订单不存在", ErrNotFound)
+			return Order{}, false, fmt.Errorf("%w: 订单不存在", ErrNotFound)
 		}
 		if parent.Effect != EffectExclusive || parent.Status != OrderActive || parent.ends <= now || parent.Plan != p.Plan {
-			return Order{}, conflict("not_renewable", "该订单已到期、正在售后或套餐不同，不能续费")
+			return Order{}, false, conflict("not_renewable", "该订单已到期、正在售后或套餐不同，不能续费")
 		}
 	}
 	w, err := walletTx(tx, tenant)
 	if err != nil {
-		return Order{}, err
+		return Order{}, false, err
 	}
 	bonus := min(w.Bonus, p.Price)
 	o := Order{ID: NewID("ord"), TenantID: tenant, ProductID: p.ID, Name: p.Name, Effect: p.Effect, Plan: p.Plan, Days: p.Days, Cash: p.Price - bonus, Bonus: bonus, Status: OrderQueued, ParentID: in.ParentID}
@@ -398,50 +422,47 @@ func (s *Store) PlaceOrder(tenant string, in OrderRequest) (Order, error) {
 		o.rebateBP = set.RebateBP
 	}
 	if w.Cash < o.Cash {
-		return Order{}, conflict("insufficient_balance", fmt.Sprintf("余额不足，还差 %s 元", Yuan(o.Cash-w.Cash)))
+		return Order{}, false, conflict("insufficient_balance", fmt.Sprintf("余额不足，还差 %s 元", Yuan(o.Cash-w.Cash)))
 	}
 	if _, err = tx.Exec(`INSERT INTO shop_orders(id,tenant_id,product_id,name,effect,plan,days,rebate_bp,group_id,group_name,cash,bonus,status,parent_id,paid_at,idem)
  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)`, o.ID, tenant, p.ID, p.Name, p.Effect, p.Plan, p.Days, o.rebateBP, groupID, groupName, o.Cash, o.Bonus, in.ParentID, now, in.Idem); err != nil {
-		return Order{}, err
+		return Order{}, false, err
 	}
 	if _, err = moveWalletTx(tx, walletMove{tenant: tenant, kind: "order", ref: o.ID, note: p.Name, actor: actor, cash: -o.Cash, bonus: -o.Bonus}, now); err != nil {
-		return Order{}, err
+		return Order{}, false, err
 	}
 	if err = orderEventTx(tx, o.ID, OrderQueued, actor, "已付款", now); err != nil {
-		return Order{}, err
+		return Order{}, false, err
 	}
 	if err = s.recordAuditTx(tx, tenant, actor, "shop.order", "order", o.ID, fmt.Sprintf("%s · 充值余额 %s 元 · 返利余额 %s 元", p.Name, Yuan(o.Cash), Yuan(o.Bonus)), now); err != nil {
-		return Order{}, err
+		return Order{}, false, err
 	}
 	if o, err = orderTx(tx, o.ID); err != nil {
-		return Order{}, err
+		return Order{}, false, err
 	}
 	delivered := false
 	switch p.Effect {
 	case EffectExclusive:
 		head, card, err := nextDeliveryTx(tx, p.Plan, now)
 		if err != nil {
-			return Order{}, err
+			return Order{}, false, err
 		}
 		if head.ID == o.ID {
 			if err = s.deliverOrderTx(tx, o, card, now); err != nil {
-				return Order{}, err
+				return Order{}, false, err
 			}
 			delivered = true
 		}
 	case EffectRenew:
 		if err = s.renewOrderTx(tx, o, parent, now); err != nil {
-			return Order{}, err
+			return Order{}, false, err
 		}
 		delivered = true
 	}
 	if o, err = orderTx(tx, o.ID); err != nil {
-		return Order{}, err
+		return Order{}, false, err
 	}
-	if delivered {
-		return o, s.commitExclusive(tx, tenant, "", true)
-	}
-	return o, s.commitTx(tx)
+	return o, delivered, nil
 }
 
 // Yuan formats fen for people.
