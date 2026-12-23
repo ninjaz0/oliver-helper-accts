@@ -5,6 +5,13 @@
 #
 #   service.sh                 all cases
 #   service.sh pause:3 label   only these
+#   TIMES=5 service.sh …       each of them so many times
+#
+# pause:N    unregister N seconds after a look at the refused service
+# off:N      unregister at once and wait N seconds without a registration
+# refused    unregister once the system has refused the program twice, as the
+#            application does
+# label      a label of its own for every version
 #
 # A case prints one line for each registration: how long after the exchange, what
 # launchd says a moment later. "RUNS" is the wanted end.
@@ -64,17 +71,22 @@ svc() { "$APP/Contents/MacOS/trial" service "$@"; }
 know() { launchctl print "gui/$(id -u)/$1" 2>&1 | grep -E '^\s*(state|runs|last exit code|parent bundle version|job state) =|needs LWCR' | grep -v 'state = active' | sed 's/properties.*needs LWCR.*/NEEDS LWCR UPDATE/' | tr -s '\t\n ' ' '; }
 good() { local k; k="$(launchctl print "gui/$(id -u)/$1" 2>/dev/null)"; grep -q '^	state = running' <<<"$k" && grep -q "parent bundle version = $2\$" <<<"$k"; }
 now() { perl -MTime::HiRes=time -e 'printf "%.1f", time'; }
+# keep writes down all that launchd says.
+keep() { launchctl print "gui/$(id -u)/$1" > "$OUT/$CASE-$tries.txt" 2>&1; }
 # try <label>: registers and looks for 2.5 seconds
 try() {
-  local r; r="$(svc "$1" on)"
-  for _ in 1 2 3 4 5; do sleep 0.5; if good "$1" 2; then echo "   +$(perl -e "printf '%.1f', $(now)-$T0")s register ($r): RUNS"; return 0; fi; done
+  local r; r="$(svc "$1" on)"; tries=$((tries + 1))
+  for _ in 1 2 3 4 5; do sleep 0.5; if good "$1" 2; then echo "   +$(perl -e "printf '%.1f', $(now)-$T0")s register ($r): RUNS"; keep "$1"; return 0; fi; done
+  keep "$1"
   echo "   +$(perl -e "printf '%.1f', $(now)-$T0")s register ($r): $(know "$1")"; return 1
 }
 
 one() {
-  local kind="${1%%:*}" pause="${1##*:}" arch=arm64 new i
+  local plain="${1%%#*}"
+  local kind="${plain%%:*}" pause="${plain##*:}" arch=arm64 new i old
+  CASE="$(tr ':#' '--' <<<"$1")" tries=0
   ID="com.oliver.accts.servicetrial.r$RUN.$(tr -dc 'a-z0-9' <<<"$1")"
-  local name="ACCTS Service Trial $(tr ':' ' ' <<<"$1")" label="$ID.agent"
+  local name="ACCTS Service Trial $(tr ':#' '  ' <<<"$1")" label="$ID.agent"
   APP="$DEST/$name.app"
   if [[ -e "$APP" ]]; then echo "$APP is in the way"; return; fi
   if [[ "$kind" == both ]]; then arch=both; fi
@@ -85,10 +97,12 @@ one() {
   ditto "$OUT/v1/$name.app" "$APP"
   svc "$label" on >/dev/null; sleep 2
   if good "$label" 1; then echo "   version 1 runs"; else echo "   version 1 does not run: $(know "$label")"; fi
+  old="$(launchctl print "gui/$(id -u)/$label" 2>/dev/null | sed -n 's/^[[:space:]]*pid = //p' | head -1)"
   # As an update does it: the old version unregisters. As by hand: it does not.
   if [[ "$kind" != hand ]]; then svc "$label" off >/dev/null; fi
   mv "$APP" "$OUT/old-$name.app"; mv "$OUT/v2/$name.app" "$APP"
   T0="$(now)"
+  if [[ -n "$old" ]] && kill -0 "$old" 2>/dev/null; then echo "   the old process still runs"; else echo "   the old process is gone"; fi
   if [[ "$kind" == hand ]]; then svc "$label" off >/dev/null; fi
   if [[ "$kind" == twice ]]; then svc "$new" off >/dev/null; fi
   if [[ "$kind" == late ]]; then sleep "$pause"; fi
@@ -96,6 +110,8 @@ one() {
     for i in 1 2 3 4; do
       case "$kind" in
         pause|both|hand|twice|late) sleep "$([[ "$pause" =~ ^[0-9]+$ ]] && echo "$pause" || echo 3)" ;;
+        refused) for _ in $(seq 40); do if [[ "$(launchctl print "gui/$(id -u)/$new" 2>/dev/null | sed -n 's/^[[:space:]]*runs = //p')" -ge 2 ]]; then break; fi; sleep .5; done; sleep 1
+          echo "   +$(perl -e "printf '%.1f', $(now)-$T0")s refused: $(know "$new")" ;;
         kick) launchctl kickstart -k "gui/$(id -u)/$new" >/dev/null 2>&1; echo "   +$(perl -e "printf '%.1f', $(now)-$T0")s kickstart: $(know "$new")" ;;
         off) svc "$new" off >/dev/null; sleep "$pause" ;;
       esac
@@ -115,6 +131,6 @@ trap 'for a in "$DEST"/"ACCTS Service Trial "*.app; do [[ -e "$a" ]] && rm -rf "
 
 STARTED="$(date '+%Y-%m-%d %H:%M:%S')"
 if [[ $# == 0 ]]; then set -- pause:0 pause:3 pause:8 pause:12 pause:20 both:3 both:20 hand:3 hand:12 twice:3 late:10 kick off:10 label; fi
-for c in "$@"; do one "$c"; done
+for c in "$@"; do for ((n = 1; n <= ${TIMES:-1}; n++)); do one "$c#$n"; done; done
 /usr/bin/log show --info --debug --style compact --start "$STARTED" --predicate "(process == 'launchd' OR process == 'backgroundtaskmanagementd' OR process == 'smd' OR process == 'kernel' OR process == 'amfid' OR process == 'trial') AND eventMessage CONTAINS[c] 'servicetrial'" > "$OUT/system.log" 2>/dev/null
 echo "== system log: $(wc -l < "$OUT/system.log") lines in $OUT/system.log"
