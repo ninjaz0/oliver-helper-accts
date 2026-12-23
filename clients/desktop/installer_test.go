@@ -202,6 +202,9 @@ func runFake(dir string) int {
 		return 5
 	}
 	for until := time.Now().Add(20 * time.Second); time.Now().Before(until); time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Stat(filepath.Join(dir, "over")); err == nil {
+			return 0
+		}
 		// One that was meant for the program before does not count.
 		if fi, err := os.Stat(filepath.Join(dir, "quit")); err == nil && fi.ModTime().After(began) {
 			if start.trial != nil {
@@ -241,11 +244,14 @@ func newUpdateFixture(t *testing.T, does string) *updateFixture {
 	}
 	f.in = fakeInstaller(f.dir)
 	t.Cleanup(func() {
-		_ = os.WriteFile(filepath.Join(f.dir, "quit"), nil, 0o600)
-		if u, err := f.in.lock(5 * time.Second); err == nil {
-			u()
+		// Windows deletes no running program. The installer may just open one.
+		_ = os.WriteFile(filepath.Join(f.dir, "over"), nil, 0o600)
+		for range 3 {
+			time.Sleep(200 * time.Millisecond)
+			if u, err := f.in.lock(5 * time.Second); err == nil {
+				u()
+			}
 		}
-		time.Sleep(200 * time.Millisecond) // Windows deletes no running program
 	})
 	return f
 }
@@ -560,6 +566,7 @@ func TestInstallerChecksAgain(t *testing.T) {
 			}
 			f.leave()
 			f.until("发生了变化")
+			f.until("700 starts trial=false report=false last=failed")
 			f.installed(700)
 			if strings.Contains(f.events(), "701 ") {
 				t.Fatal("it was started", f.events())
@@ -600,6 +607,7 @@ func TestInstallerCannotBegin(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 		f.leave()
 		f.until("installer of 700")
+		f.until("700 starts trial=false report=false last=failed")
 		f.installed(700)
 	})
 }

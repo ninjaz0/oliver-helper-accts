@@ -40,7 +40,8 @@ type updateTiming struct {
 	lockAfter     time.Duration   // of an update that fails for a reason on this computer
 	busy, signin  time.Duration   // how long an update waits for the person
 	poll, guard   time.Duration
-	confirm       time.Duration // an answer of the server this old is no permission to install
+	confirm       time.Duration // how old an answer of the server may be before it hands over
+	last          time.Duration // for the answer right before it installs, the hosted login waits
 	patience      time.Duration // for the Core. A program whose Core does not start still updates
 	settle        time.Duration
 	freshlyOpened time.Duration // no random delay so soon after the start
@@ -51,7 +52,7 @@ var usualUpdateTiming = updateTiming{
 	retry:     []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute},
 	lockAfter: 30 * time.Minute,
 	busy:      2 * time.Minute, signin: 16 * time.Minute, poll: 2 * time.Second, guard: 15 * time.Second,
-	confirm: 10 * time.Second, patience: 2 * time.Minute,
+	confirm: 10 * time.Second, last: 5 * time.Second, patience: 2 * time.Minute,
 	settle: updateSettleTime, freshlyOpened: 2 * time.Minute,
 }
 
@@ -504,8 +505,8 @@ func (u *updateController) failed(ctx context.Context, build int, err error) {
 }
 
 // changed asks the server whether it still wants a build.
-func (u *updateController) changed(ctx context.Context, build int) error {
-	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+func (u *updateController) changed(ctx context.Context, build int, limit time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	p, err := u.world.policy(ctx)
 	if err != nil {
@@ -528,7 +529,7 @@ func (u *updateController) watchPolicy(ctx context.Context, build int, stop cont
 		case <-u.wake:
 		case <-tick.C:
 		}
-		if errors.Is(u.changed(ctx, build), errUpdateChanged) {
+		if errors.Is(u.changed(ctx, build, 35*time.Second), errUpdateChanged) {
 			stop(errUpdateChanged)
 			return
 		}
@@ -578,7 +579,7 @@ func (u *updateController) attempt(parent context.Context, build int) (err error
 		// The administrator may have stopped it while it was on its way or
 		// waiting. Without an answer nothing is installed.
 		if confirmed.IsZero() || time.Since(confirmed) > u.timing.confirm {
-			if err := u.changed(ctx, build); err != nil {
+			if err := u.changed(ctx, build, 35*time.Second); err != nil {
 				return err
 			}
 			confirmed = time.Now()
@@ -604,10 +605,12 @@ func (u *updateController) attempt(parent context.Context, build int) (err error
 		case <-time.After(u.timing.poll):
 		}
 	}
-	if context.Cause(ctx) == errUpdateChanged {
+	// Handing over may take a while, and so may the wait before it. This is the
+	// last moment at which nothing has happened yet.
+	if err := u.changed(ctx, build, u.timing.last); err != nil {
 		u.world.abandon()
 		u.setLeaving(false)
-		return errUpdateChanged
+		return err
 	}
 	if err := u.world.startInstaller(); err != nil {
 		u.world.abandon()

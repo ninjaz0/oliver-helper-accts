@@ -49,6 +49,7 @@ type fakeWorld struct {
 	during     func(func(agent.UpdateProgress))
 	onStage    func(context.Context) error
 	onBusy     func()
+	onHandOver func()
 	asks       int
 	isLocked   bool
 
@@ -107,6 +108,9 @@ func (w *fakeWorld) handOver(_ context.Context, r agent.UpdateRecord, force bool
 		return agent.ErrUpdateBusy
 	}
 	w.records, w.forced = append(w.records, r), force
+	if w.onHandOver != nil {
+		w.onHandOver()
+	}
 	return w.handErr
 }
 func (w *fakeWorld) abandon()              { w.abandoned++ }
@@ -422,6 +426,22 @@ func TestPushIsHeldMeanwhile(t *testing.T) {
 		u.follows(t.Context(), false)
 		if world.installs != 0 || len(world.records) != 0 || u.busyUpdating() {
 			t.Fatalf("%+v", world)
+		}
+	})
+	t.Run("at the last moment", func(t *testing.T) {
+		for _, silent := range []bool{false, true} {
+			u, world, _, _ := newTestUpdater(t)
+			u.timing.confirm = time.Hour // it has just asked
+			world.want = agent.UpdatePolicy{Build: 210, Required: true}
+			world.onHandOver = func() {
+				if world.want.Build = 200; silent {
+					world.want.Build, world.askErr = 210, errors.New("offline")
+				}
+			}
+			u.follows(t.Context(), false)
+			if world.installs != 0 || world.abandoned != 1 || world.quits != 0 || u.busyUpdating() {
+				t.Fatalf("%v %+v", silent, world)
+			}
 		}
 	})
 	t.Run("nobody answers", func(t *testing.T) {
