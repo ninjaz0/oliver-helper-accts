@@ -1,4 +1,4 @@
-//go:build practice && !(darwin && cgo)
+//go:build practice && !(darwin && cgo) && !windows
 
 package main
 

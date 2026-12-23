@@ -57,6 +57,36 @@ jobs:
           go test -count=1 ./...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go build -ldflags "-H=windowsgui" -o "$env:RUNNER_TEMP\OliverACCTS.exe" .
+      # Opens the real window for signing in to exclusive cards, with a practice
+      # site on this machine instead of OpenAI's. No account is involved.
+      - name: Practise the sign-in window (Windows)
+        if: runner.os == 'Windows'
+        working-directory: clients/desktop
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = '0'
+          go run ./cmd/wailspatch -out "$env:RUNNER_TEMP\mod"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go build -modfile "$env:RUNNER_TEMP\mod\go.mod" -tags 'practice production' -o "$env:RUNNER_TEMP\practice.exe" .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $failed = $false
+          foreach ($scene in 'password-first', 'human,self', 'notice,split', 'error-once,en', 'dead', 'mailbox,refuse-password') {
+            Write-Host "== $scene"
+            $shots = Join-Path "$env:RUNNER_TEMP\signin-window" ($scene -replace ',', '-')
+            New-Item -ItemType Directory -Force $shots | Out-Null
+            & "$env:RUNNER_TEMP\practice.exe" --practice-signin -scene $scene -shots $shots
+            if ($LASTEXITCODE -ne 0) { $failed = $true }
+          }
+          $left = Get-ChildItem $env:TEMP -Filter 'accts-login-*' -ErrorAction SilentlyContinue
+          if ($left) { Write-Host 'left behind:' $left.Name; $failed = $true }
+          if ($failed) { exit 1 }
+      - name: Keep the pictures of the sign-in window
+        if: runner.os == 'Windows' && !cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: signin-window
+          path: ${{ runner.temp }}/signin-window
+          retention-days: 5
 
   cross-vet:
     runs-on: macos-latest
