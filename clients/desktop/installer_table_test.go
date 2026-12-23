@@ -610,3 +610,34 @@ func TestInstallerLockUnavailableBeforeExit(t *testing.T) {
 		c.fail("handed over to an installer that cannot take its lock")
 	}
 }
+
+// Losing access to the journal under the lock is not proof that somebody
+// else took over. The installer is still responsible for opening the app.
+func TestInstallerReopensAfterRecordReadFails(t *testing.T) {
+	for _, phase := range []string{agent.UpdateReady, agent.UpdateUndo} {
+		t.Run(phase, func(t *testing.T) {
+			c := newComputer(t, true, "works")
+			if phase == agent.UpdateUndo {
+				c.does = "has no Core"
+			}
+			c.in.step = func(what string, do func() error) error {
+				err := c.step(what, do)
+				if err == nil && what == "save "+phase && c.installing {
+					if err := os.WriteFile(filepath.Join(c.in.dir, "update-handoff.json"), []byte("{"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return err
+			}
+			c.update()
+			if c.up == 0 || c.up != c.installed() {
+				c.fail("no application reopened")
+			}
+			unlock, err := agent.AcquireStateLock(c.in.dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unlock()
+		})
+	}
+}

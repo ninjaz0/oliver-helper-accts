@@ -222,7 +222,10 @@ func (in installer) replace(r *agent.UpdateRecord) (reason string, err error) {
 	defer unlock()
 	// Somebody may have opened the old program again and withdrawn the update.
 	now, err := agent.ReadUpdateRecord(in.dir)
-	if err != nil || now == nil || now.Nonce != r.Nonce || now.Phase != r.Phase || now.InstallerPID != r.InstallerPID {
+	if err != nil {
+		return "无法读取更新进度", err
+	}
+	if now == nil || now.Nonce != r.Nonce || now.Phase != r.Phase || now.InstallerPID != r.InstallerPID {
 		return "", errHandoff
 	}
 	// It has been some time since both were looked at.
@@ -367,7 +370,11 @@ func (in installer) putBack(r *agent.UpdateRecord, recorded bool) error {
 	// Two starts of the new program may each have called an installer. Only the
 	// last one that wrote its name goes on, and to exchange twice would bring the
 	// new program back.
-	if now, err := agent.ReadUpdateRecord(in.dir); recorded && (err != nil || now == nil || now.Nonce != r.Nonce || now.Phase != r.Phase || now.InstallerPID != r.InstallerPID) {
+	now, err := agent.ReadUpdateRecord(in.dir)
+	if err != nil {
+		return err
+	}
+	if recorded && (now == nil || now.Nonce != r.Nonce || now.Phase != r.Phase || now.InstallerPID != r.InstallerPID) {
 		return errOvertaken
 	}
 	if back() {
