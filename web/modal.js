@@ -8,7 +8,7 @@ const controls = 'button, input, select, textarea, fieldset';
 const focusable = 'button, input, select, textarea, a[href], summary, [tabindex]';
 
 /** Copies of what an element shows. No code can take them for the real thing. */
-function picture(root) {
+export function picture(root) {
   const copy = root.cloneNode(true), fields = 'input:not([type="password"]), textarea, select';
   const values = root.querySelectorAll(fields);
   copy.querySelectorAll(fields).forEach((el, i) => {
@@ -16,10 +16,19 @@ function picture(root) {
     else if (el.type !== 'file') el.value = values[i].value;
   });
   for (const el of copy.querySelectorAll('*')) {
+    if (el.type === 'password') { el.removeAttribute('value'); el.value = ''; }
     if (el.id) el.classList.add('was-' + el.id);
+    for (const name of el.getAttributeNames()) if (name.startsWith('data-')) el.removeAttribute(name);
     for (const name of ['id', 'name', 'form', 'for', 'autofocus', 'aria-live']) el.removeAttribute(name);
     if (/^(alert|status)$/.test(el.getAttribute('role'))) el.removeAttribute('role');
   }
+  for (const form of copy.querySelectorAll('form')) {
+    const box = root.ownerDocument.createElement('div');
+    box.className = form.className;
+    box.append(...form.childNodes);
+    form.replaceWith(box);
+  }
+  for (const el of copy.children) el.inert = true;
   return [...copy.childNodes];
 }
 
@@ -95,13 +104,13 @@ export function createModalController(els, opts = {}) {
   // picture of it stays while the browser fades it out.
   function fadeOut() {
     if (still() || !globalThis.CSS?.supports?.('transition-behavior', 'allow-discrete')) return null;
-    const heading = title.textContent, looks = [body, foot].map(picture);
+    const leaving = instanceId, heading = title.textContent, looks = [body, foot].map(picture);
     return () => {
       title.textContent = heading;
       body.replaceChildren(...looks[0]);
       foot.replaceChildren(...looks[1]);
       setTimeout(() => {
-        if (current) return;
+        if (current || instanceId !== leaving) return;
         title.textContent = '';
         body.replaceChildren();
         foot.replaceChildren();
@@ -114,7 +123,7 @@ export function createModalController(els, opts = {}) {
     phase('ready', '');
     current = null;
     previous.taskController?.abort();
-    const leave = dialog.open && !keepOpen ? fadeOut() : null;
+    const leave = restore && dialog.open && !keepOpen ? fadeOut() : null;
     if (dialog.open && !keepOpen) dialog.close();
     title.textContent = '';
     body.replaceChildren();
@@ -149,7 +158,7 @@ export function createModalController(els, opts = {}) {
     phase('ready', '');
     if (!dialog.open) dialog.showModal();
     else if (!same) for (const el of [title, body, foot]) refresh(el);
-    const focus = (held && body.querySelector('#' + CSS.escape(held))) ||
+    const focus = (held && dialog.querySelector('#' + CSS.escape(held))) ||
       (typeof initialFocus === 'function' ? initialFocus() : initialFocus);
     (focus ?? dialog.querySelector('[autofocus]') ?? title).focus();
     return task;

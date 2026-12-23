@@ -1,0 +1,57 @@
+// Optional: NODE_PATH pointing at playwright-core, node --test web/tests/motion.browser.mjs.
+// No server, cookies or external requests. Only the local frontend modules run.
+import { test, before, after, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { readFile } from 'node:fs/promises';
+
+let browser, page, errors;
+before(async () => {
+  const engine = createRequire(import.meta.url)('playwright-core')[process.env.ENGINE || 'chromium'];
+  browser = await engine.launch();
+});
+after(() => browser?.close());
+beforeEach(async () => {
+  errors = [];
+  page = await browser.newPage({ viewport: { width: 375, height: 650 } });
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== 'https://motion.test') return route.abort();
+    if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: `<!doctype html><meta charset="utf-8">
+      <link rel="stylesheet" href="/tokens.css"><link rel="stylesheet" href="/styles.css"><link rel="stylesheet" href="/portal.css">
+      <main></main><button class="btn" id="launch">打开</button>
+      <dialog class="modal"><h2 class="modal__title"></h2><div class="modal__body"></div><div class="modal__foot"></div></dialog>` });
+    if (!/^\/(admin\/)?[a-z-]+\.(js|css)$/.test(url.pathname)) return route.abort();
+    return readFile(new URL('..' + url.pathname, import.meta.url)).then(body =>
+      route.fulfill({ body, contentType: url.pathname.endsWith('.js') ? 'text/javascript' : 'text/css' }));
+  });
+  await page.goto('https://motion.test/');
+  await page.evaluate(async () => {
+    const { createModalController } = await import('/modal.js');
+    const { startMotion } = await import('/motion.js');
+    startMotion();
+    const dialog = document.querySelector('dialog'), [title, body, foot] = dialog.children;
+    window.controller = createModalController({ dialog, title, body, foot });
+    window.root = document.querySelector('main');
+  });
+});
+afterEach(async () => { await page?.close(); assert.deepEqual(errors, []); });
+
+test('closing drops form values and actions, reopening keeps its own focus and fields', async () => {
+  await page.evaluate(() => {
+    document.querySelector('#launch').focus();
+    controller.open({ title: '测试', bodyHTML: '<form id="demo"><input class="input" type="password"><button data-action="demo">操作</button></form>' });
+    document.querySelector('input').value = 'sample';
+  });
+  if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT });
+  assert.deepEqual(await page.evaluate(() => {
+    controller.close();
+    const result = [document.forms.length, !!document.querySelector('[data-action]'),
+      document.querySelector('input')?.value || '', document.activeElement.id];
+    controller.open({ title: '新窗口', bodyHTML: '<input id="next" autofocus>' });
+    return result;
+  }), [0, false, '', 'launch']);
+  await page.waitForTimeout(400);
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'next');
+});
