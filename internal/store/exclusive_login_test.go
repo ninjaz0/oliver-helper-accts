@@ -656,7 +656,14 @@ func TestAdministratorSeesLoginsAndOwnersDoNot(t *testing.T) {
 	d := f.laptop(u)
 	id := f.unseen("one", "pro")
 	exclusiveOK(t, s.AssignExclusive(id, u, "", "platform"))
+	other, old := f.laptop(u), f.device(u)
 	f.signIn(u, d, id, "a")
+	// The portal marks the computers that cannot use the card yet, and why.
+	for _, c := range mustSnap(t, s, "tenant", u).Devices {
+		if locked := slices.Contains(c.ExclusiveNeedsLogin, id); locked != (c.ID != d) || c.SignsIn != (c.ID != old) || c.ID == other && c.ExclusiveCurrentID != "" {
+			t.Fatalf("computer %+v", c)
+		}
+	}
 	snap := mustSnap(t, s, "platform", "")
 	a := snap.ExclusiveAccounts[0]
 	if snap.ClientLogin != ClientLoginOn || len(a.Logins) != 1 || a.Logins[0].DeviceID != d || a.Logins[0].State != "active" || a.VerifiedAt == "" || a.Status != "assigned" {

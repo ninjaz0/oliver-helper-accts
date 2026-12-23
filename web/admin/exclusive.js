@@ -2,6 +2,7 @@ import { api } from '../api.js';
 import { bindMethods, methodPicker } from './account-login.js';
 import { esc, fmtDateTime, fmtRemaining, setBusy } from '../format.js';
 import { exclusivePlan, exclusiveQuota, exclusiveDevices } from '../exclusive.js';
+import { createCardLogins, openLogins } from './card-logins.js';
 import { isUncertain, validTOTPSeed } from './flows.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -9,27 +10,29 @@ const labels = {
   pending: ['待授权', 'neutral'], needs_relogin: ['需重新授权', 'danger'],
   renewing: ['正在续签', 'warn'],
   ready: ['可分配', 'success'], assigned: ['已分配', 'brand'], expired: ['已到期', 'neutral'],
+  unverified: ['未登录过', 'neutral'], fault: ['登录异常', 'danger'],
 };
 
 export const exclusiveStatusLabel = status => labels[status]?.[0] || '待核对';
 
 function parseLine(line) {
   const parts = line.replace(/\r?\n$/, '').split('----');
-  if (parts.length !== 3 || parts.some((part) => /[\r\n]/.test(part))) return null;
-  const [email, password, totpSecret] = parts;
-  return { email: email.trim(), password, totpSecret };
+  if (parts.length !== 3 && parts.length !== 4 || parts.some((part) => /[\r\n]/.test(part))) return null;
+  const [email, password, totpSecret, inboxUrl = ''] = parts;
+  return { email: email.trim(), password, totpSecret, inboxUrl: inboxUrl.trim() };
 }
 
 function entryError(entry) {
   if (!entry) return '请填写一行，分隔符有歧义时请用分栏填写。';
   if (!/^[^@\s]+@[^@\s]+$/.test(entry.email) || !entry.password.trim()) return '请检查邮箱和密码。';
   if (!validTOTPSeed(entry.totpSecret)) return '请输入完整的 Base32 验证器密钥，不能使用当期验证码。';
+  if (entry.inboxUrl && !/^https:\/\/\S+$/.test(entry.inboxUrl)) return '取信链接应该是 https:// 开头的完整地址。';
   return '';
 }
 
 export function intakePreview(line) {
   const entry = parseLine(line);
-  return entryError(entry) || `${entry.email[0]}***@${entry.email.split('@')[1]} · 已填写密码和验证器密钥`;
+  return entryError(entry) || `${entry.email[0]}***@${entry.email.split('@')[1]} · 已填写密码和验证器密钥${entry.inboxUrl ? '，有取信链接' : ''}`;
 }
 
 export function eligibleUsers(snap) {
@@ -45,17 +48,25 @@ function accountRow(a, users, devices, checking, now) {
     actions = '<button type="button" class="btn btn--sm" disabled>核验中…</button>';
   } else if (a.status === 'pending' || a.status === 'needs_relogin') {
     actions = action('authorize', a.status === 'pending' ? '继续授权' : '重新授权', 'btn--primary');
+  } else if (a.status === 'fault') {
+    actions = action('manage', '修改资料', 'btn--primary');
   } else if (a.status !== 'expired') {
-    actions = action('check', '刷新额度');
+    if (a.serverLogin || openLogins(a).length) actions = action('check', '刷新额度');
     if (a.canAssign) actions += action('assign', '分配', 'btn--primary');
   }
+  if (a.status !== 'expired' && a.status !== 'fault' && !checking) actions += action('manage', '资料与登录');
   actions += `<button type="button" class="btn btn--sm btn--ghost-danger" data-acc-del="${esc(a.id)}">删除</button>`;
   const user = users.get(a.tenantId);
   const using = exclusiveDevices(a, devices).length;
+  const own = openLogins(a), lost = own.filter((l) => l.state === 'broken').length;
   return `<tr data-account-row="${esc(a.id)}">
     <td><div class="cell-main cell-note">${esc(a.email)}</div><div class="cell-sub">${esc(exclusivePlan(a))}</div></td>
     <td><span class="badge badge--${tone}">${label}</span>
+      ${a.status === 'ready' && !a.verifiedAt ? '<span class="badge badge--neutral">未登录过</span>' : ''}
       ${using ? `<span class="badge badge--success">${using} 台电脑使用</span>` : ''}
+      ${own.length > lost ? `<div class="cell-sub">${own.length - lost} 台电脑上有登录</div>` : ''}
+      ${lost ? `<div class="cell-error">${lost} 台电脑需重新登录</div>` : ''}
+      ${a.loginNote ? `<div class="${a.status === 'fault' ? 'cell-error' : 'cell-sub'}">${esc(a.loginNote)}</div>` : ''}
       <div class="cell-sub">${a.tenantId ? esc(user?.name || user?.username || '已分配') : '尚未分配'}</div></td>
     <td><div class="exclusive-label">剩余额度</div>${exclusiveQuota(a, now)}</td>
     <td class="num">${a.endsAt ? `<div>${esc(fmtRemaining(a.endsAt, now))}</div>
@@ -71,12 +82,13 @@ export function renderExclusiveAdmin(snap, checks = new Map(), total = (snap.exc
   const now = Date.parse(snap.serverTime) || Date.now();
   return `<section class="panel"><div class="panel__head">
     <h2 class="panel__title">独享账号 · ${cards.length === total ? total : `${cards.length} / ${total}`}</h2>
-    <span class="field__hint">每个账号仅分配给一人，有效期从交付时开始</span>
+    <div class="toolbar__group"><span class="field__hint">每个账号仅分配给一人，有效期从交付时开始</span>
+      ${snap.clientLogin ? `<button type="button" class="btn btn--sm" data-exclusive="settings">登录方式 · ${{ on: '用户电脑', test: '试用中' }[snap.clientLogin] || '服务器'}</button>` : ''}</div>
   </div>${cards.length ? `<div class="table-wrap"><table class="exclusive-table">
     <thead><tr><th>账号 / 套餐</th><th>状态 / 用户</th><th>剩余额度</th><th>服务有效期</th><th class="actions-heading">操作</th></tr></thead>
     <tbody>${cards.map((a) => accountRow(a, users, snap.devices, checks.has(a.id), now)).join('')}</tbody></table></div>` :
     total ? '<div class="empty"><div class="empty__title">没有匹配的独享账号</div></div>' :
-    `<div class="empty"><div class="empty__title">还没有独享账号</div><div class="empty__desc">录入资料后，前往授权页确认登录。授权成功即可分配或在商店出售。</div></div>`}</section>`;
+    `<div class="empty"><div class="empty__title">还没有独享账号</div><div class="empty__desc">${snap.clientLogin === 'on' ? '录入资料并选好套餐，就能分配或在商店出售。用户第一次上号时自动登录。' : '录入资料后，前往授权页确认登录。授权成功即可分配或在商店出售。'}</div></div>`}</section>`;
 }
 
 const cancel = '<button type="button" class="btn" id="exclusive-cancel">取消</button>';
@@ -85,6 +97,7 @@ const errorBox = '<div class="form-error" role="alert" id="exclusive-error" hidd
 export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModal, toast, refreshState,
   openLogin, setModalLocked, showList, redraw }) {
   const checks = new Map();
+  const logins = createCardLogins({ snapshot, openModal, closeModal, toast, refreshState, setModalLocked });
   function render(snap, total) {
     const slot = $('#exclusive-slot', workspace);
     if (slot) slot.innerHTML = renderExclusiveAdmin(snap, checks, total);
@@ -106,6 +119,8 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       toast('服务端尚未支持新版授权，请升级并刷新页面。', 'error');
       return;
     }
+    // Cards whose owner signs in need no authorization before they are sold.
+    const direct = !!snapshot().clientLogin && snapshot().clientLogin !== 'off';
     openModal('添加独享账号', `<form class="form-stack" id="exclusive-form" autocomplete="off">
       <div class="segmented" role="group" aria-label="资料录入方式">
         <button type="button" class="segmented__item is-active" aria-pressed="true" data-entry="line">单行粘贴</button>
@@ -115,37 +130,62 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       <div class="field"><label class="field__label" for="exclusive-days">服务天数</label>
         <input type="number" class="input" id="exclusive-days" min="1" step="1" inputmode="numeric" required value="28">
         <div class="field__hint" id="exclusive-estimate"></div></div>
-      ${methodPicker()}
-      <div class="banner banner--info"><div class="banner__body">入库后不计时，交付给用户时开始计算。授权页需要你本人确认。授权完成后，服务天数和账号资料都不能再修改，请先核对。商店订单按商品的天数交付。</div></div>
+      ${direct ? `<div class="field"><span class="field__label">登录方式</span>
+        <div class="segmented" role="group" aria-label="登录方式">
+          <button type="button" class="segmented__item" data-signin="user">用户上号时自动登录</button>
+          <button type="button" class="segmented__item" data-signin="server">我现在授权</button>
+        </div></div>
+      <div class="field" data-signin-part="user"><label class="field__label" for="exclusive-plan">套餐</label>
+        <select class="select" id="exclusive-plan"><option value="">请选择</option><option value="plus">Plus</option><option value="pro">Pro</option></select>
+        <div class="field__hint">${snapshot().clientLogin === 'test' ? '目前只有试用用户能领到这样的账号。' : ''}首次登录时核对。登录不了或套餐不符，会自动给用户换一个，每个订单换一次。</div></div>` : ''}
+      <div data-signin-part="server">${methodPicker()}</div>
+      <div class="banner banner--info"><div class="banner__body"><div>入库后不计时，交付给用户时开始计算。商店订单按商品的天数交付。<span data-signin-part="server">授权页需要你本人确认。授权完成后，服务天数不能再修改，请先核对。</span></div></div></div>
+      <div class="field__hint" role="status" id="exclusive-saved" hidden></div>
       ${errorBox}</form>`, `${cancel}<button type="submit" form="exclusive-form" class="btn btn--primary" id="exclusive-submit">保存并生成授权链接</button>`);
     const form = $('#exclusive-form');
     const fields = $('#exclusive-fields', form);
     const days = $('#exclusive-days', form);
     const err = $('#exclusive-error', form);
     const submit = $('#exclusive-submit');
-    let method;
+    const plan = $('#exclusive-plan', form);
+    const saved = $('#exclusive-saved', form);
+    let method, methodAction, byUser = direct;
+    const showSignin = () => {
+      submit.textContent = byUser ? '保存入库' : '保存并' + methodAction;
+      for (const el of form.querySelectorAll('[data-signin-part]')) el.hidden = (el.dataset.signinPart === 'user') !== byUser;
+      for (const el of form.querySelectorAll('[data-signin]')) {
+        const chosen = (el.dataset.signin === 'user') === byUser;
+        el.classList.toggle('is-active', chosen);
+        el.setAttribute('aria-pressed', String(chosen));
+        el.onclick = () => { byUser = el.dataset.signin === 'user'; showSignin(); };
+      }
+      if (plan) plan.required = byUser;
+    };
     bindMethods(form, (next, action) => {
       method = next;
-      submit.textContent = '保存并' + action;
+      methodAction = action;
+      showSignin();
     });
     $('#exclusive-cancel').onclick = closeModal;
-    const input = (name, label, type = 'password', placeholder = '') => `<div class="field">
+    const input = (name, label, type = 'password', placeholder = '', optional = false) => `<div class="field">
       <label class="field__label" for="exclusive-${name}">${label}</label>
       <input class="input" id="exclusive-${name}" type="${type}" placeholder="${placeholder}"
-        autocomplete="${type === 'password' ? 'new-password' : 'off'}" spellcheck="false" autocapitalize="off" required></div>`;
+        autocomplete="${type === 'password' ? 'new-password' : 'off'}" spellcheck="false" autocapitalize="off" ${optional ? '' : 'required'}></div>`;
+    const format = '账号----密码----2FA密钥，后面可以再加 ----取信链接';
     fields.innerHTML = `<div id="exclusive-single">
       ${input('line', '账号资料', 'password', '账号----密码----2FA密钥')}
       <div class="field__hint" id="exclusive-preview" aria-live="polite"></div></div>
       <div id="exclusive-split" class="form-stack" hidden>
-        ${input('email', '账号邮箱', 'email')}${input('password', '账号密码')}${input('seed', '2FA 验证器密钥')}
+        ${input('email', '账号邮箱', 'email')}${input('password', '账号密码')}${input('seed', '2FA 验证器密钥')}${input('inbox', '取信链接（可选）', 'password', 'https://…', true)}
       </div>`;
     const line = $('#exclusive-line', form);
     const split = $('#exclusive-split', form);
     const email = $('#exclusive-email', split);
     const password = $('#exclusive-password', split);
     const seed = $('#exclusive-seed', split);
+    const inbox = $('#exclusive-inbox', split);
     const preview = $('#exclusive-preview', form);
-    const updatePreview = () => { preview.textContent = line.value ? intakePreview(line.value) : '账号----密码----2FA密钥'; };
+    const updatePreview = () => { preview.textContent = line.value ? intakePreview(line.value) : format; };
     let edited, current;
     function selectMode(mode) {
       if (mode === current) return;
@@ -153,12 +193,13 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       const single = mode === 'line';
       err.hidden = true;
       if (single && edited === 'fields') {
-        line.value = [email.value, password.value, seed.value].join('----');
+        line.value = [email.value, password.value, seed.value, inbox.value.trim()].filter((part, i) => i < 3 || part).join('----');
       } else if (!single && edited === 'line') {
         const parts = parseLine(line.value);
         email.value = parts?.email || '';
         password.value = parts?.password || '';
         seed.value = parts?.totpSecret || '';
+        inbox.value = parts?.inboxUrl || '';
         if (!parts && line.value) showError(err, '原始行已保留，无法自动分栏，请逐项核对。');
       }
       edited = null;
@@ -174,7 +215,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       updatePreview();
       (single ? line : email).focus();
     }
-    form.oninput = () => { err.hidden = true; };
+    form.oninput = () => { err.hidden = saved.hidden = true; };
     line.oninput = () => { edited = 'line'; updatePreview(); };
     split.oninput = () => { edited = 'fields'; };
     line.onpaste = (e) => {
@@ -198,21 +239,42 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       if (submit.disabled) return;
       err.hidden = true;
       const entry = line.disabled
-        ? { email: email.value.trim(), password: password.value, totpSecret: seed.value }
+        ? { email: email.value.trim(), password: password.value, totpSecret: seed.value, inboxUrl: inbox.value.trim() }
         : parseLine(line.value);
       const problem = entryError(entry);
       if (problem) { showError(err, problem); return; }
       const data = line.disabled ? entry : { line: line.value };
       const targetEmail = entry.email;
       const validDays = days.valueAsNumber;
+      if (byUser) data.plan = plan.value;
       setBusy(submit, true, '正在保存…');
       setModalLocked(true);
       $('#exclusive-cancel').disabled = true;
-      const enabled = form.querySelectorAll('input:enabled,button:enabled');
+      const enabled = form.querySelectorAll('input:enabled,select:enabled,button:enabled');
       enabled.forEach((el) => { el.disabled = true; });
+      const unlock = () => {
+        enabled.forEach((el) => { el.disabled = false; });
+        $('#exclusive-cancel').disabled = false;
+        setModalLocked(false);
+        setBusy(submit, false);
+      };
       try {
         const { id } = await api.addExclusive({ ...data, validDays });
         if (!id) throw new Error('未收到独享账号编号');
+        if (byUser) {
+          if (form.isConnected) {
+            for (const el of [line, email, password, seed, inbox]) el.value = '';
+            unlock();
+            updatePreview();
+            saved.textContent = `${targetEmail} 已入库。可以继续录入下一个。`;
+            saved.hidden = false;
+            $('#exclusive-cancel').textContent = '完成';
+            $('#exclusive-cancel').onclick = () => { closeModal(); showList(); };
+            (line.disabled ? email : line).focus();
+          }
+          await refreshState(true);
+          return;
+        }
         fields.replaceChildren();
         if (!form.isConnected) return;
         // The card exists from here on. Any later step returns to its list.
@@ -223,10 +285,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
         if (form.isConnected) {
           const unsure = isUncertain(error);
           showError(err, unsure ? '保存结果待核对。请先在独享列表中查找该邮箱，确认不存在后再重新提交。' : error.message);
-          enabled.forEach((el) => { el.disabled = false; });
-          $('#exclusive-cancel').disabled = false;
-          setModalLocked(false);
-          setBusy(submit, false);
+          unlock();
           if (unsure) {
             submit.textContent = '已核对未保存，重新提交';
             refreshState(true);
@@ -364,10 +423,12 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
     const btn = e.target.closest('[data-exclusive]');
     if (!btn || snapshot()?.role !== 'platform') return;
     const { exclusive: action, id } = btn.dataset;
+    if (action === 'settings') { logins.settings(); return; }
     const a = snapshot().exclusiveAccounts?.find((card) => card.id === id);
     if (!a) return;
     if (action === 'authorize') openLogin({ card: a });
     if (action === 'check') check(id);
+    if (action === 'manage') logins.manage(a);
     if (action === 'assign' && a.canAssign) assign(a);
   });
   return { add, render, reset };

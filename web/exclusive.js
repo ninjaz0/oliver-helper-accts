@@ -37,10 +37,13 @@ export function exclusiveQuota(card, now = Date.now()) {
   return `<div class="exclusive-quota">${rows}${at}${note ? `<div class="cell-error">${esc(note)}</div>` : ''}${!rows && !note ? '—' : ''}</div>`;
 }
 
+/** Its service stands still until the administrator has dealt with it. */
+const paused = (card) => card.status === 'fault' && !card.endsAt;
+
 export function exclusiveForUser(snap, tenantId, now = Date.now()) {
   if (!tenantId) return [];
   return (snap.exclusiveAccounts || []).filter((a) =>
-    a.tenantId === tenantId && a.status !== 'expired' && windowFreshness(a.endsAt, now).state === 'current');
+    a.tenantId === tenantId && a.status !== 'expired' && (paused(a) || windowFreshness(a.endsAt, now).state === 'current'));
 }
 
 /** The snapshot with a choice that is being saved, or saved but not read back yet. */
@@ -69,10 +72,13 @@ export function exclusiveSelect(device, cards, now = Date.now(), busy = false, d
     ${current ? '' : '<option value="" selected disabled>请选择账号</option>'}
     ${choices.map((a) => {
       const empty = exclusiveExhausted(a, now);
-      const state = a.status !== 'assigned' ? ' · 不可用' : empty ? ' · 已耗尽' : '';
+      const locked = device.exclusiveNeedsLogin?.includes(a.id);
+      const state = a.status !== 'assigned' ? ' · 不可用' : locked ? (device.signsIn ? ' · 本机未登录' : ' · 需更新客户端') : empty ? ' · 已耗尽' : '';
       return `<option value="${esc(a.id)}" ${a === current ? 'selected' : state ? 'disabled' : ''}>${esc(exclusivePlan(a))}${state} · ${esc(a.email)}</option>`;
     }).join('')}</select>
     ${current ? `<div class="cell-sub">${esc(current.email)} · ${exclusivePlan(current)} · ${current.status !== 'assigned' ? '不可用' : exclusiveExhausted(current, now) ? '已耗尽' : '已选定'}</div>` : ''}
+    ${choices.some((a) => device.exclusiveNeedsLogin?.includes(a.id))
+      ? `<div class="cell-sub">${device.signsIn ? '未登录的账号，请在这台电脑的 Oliver ACCTS 里点「一键上号」' : '这台电脑的 Oliver ACCTS 需要更新，才能登录这些账号'}</div>` : ''}
     ${device.exclusiveAllExhausted && current && exclusiveExhausted(current, now) ? '<div class="cell-error">额度已用完，暂无可用的替代账号</div>' : ''}`;
 }
 
@@ -87,7 +93,7 @@ function portalCard(a, devices, now) {
   const users = exclusiveDevices(a, devices);
   const empty = a.status === 'assigned' && exclusiveExhausted(a, now);
   const badges = [
-    a.status === 'assigned' ? '' : `<span class="badge badge--warn">${a.status === 'renewing' ? '正在续签登录' : '等待管理员重新授权'}</span>`,
+    a.status === 'assigned' ? '' : `<span class="badge badge--warn">${{ renewing: '正在续签登录', fault: '账号异常，等待管理员处理' }[a.status] || '等待管理员重新授权'}</span>`,
     empty ? '<span class="badge badge--warn">已耗尽</span>' : '',
     ...users.map(d => deliveryBadge(d, devices)),
   ].join('');
@@ -95,7 +101,7 @@ function portalCard(a, devices, now) {
     <div class="exclusive-window__head"><strong>${esc(a.email)}</strong><span class="badge badge--brand">${esc(exclusivePlan(a))}</span></div>
     <div class="exclusive-badges">${badges || '<span class="badge badge--neutral">没有电脑使用</span>'}</div>
     <div><div class="cell-main">剩余额度</div>${exclusiveQuota(a, now)}</div>
-    <div class="cell-sub">${esc(fmtDateTime(a.endsAt))} 到期 · <time data-exclusive-expiry datetime="${esc(a.endsAt)}">${esc(countdownText(a.endsAt, now))}</time></div>
+    <div class="cell-sub">${paused(a) ? '已暂停计时，处理好后继续' : `${esc(fmtDateTime(a.endsAt))} 到期 · <time data-exclusive-expiry datetime="${esc(a.endsAt)}">${esc(countdownText(a.endsAt, now))}</time>`}</div>
   </article>`;
 }
 

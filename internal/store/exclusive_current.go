@@ -56,6 +56,7 @@ func (a *ExclusiveCard) quotaState(now int64) (reason string, trusted bool) {
 
 type exclusiveChoice struct {
 	current, next, reason string
+	locked                []string // cards that wait for a sign-in on this computer
 }
 
 func (c exclusiveChoice) exhausted() bool {
@@ -191,7 +192,13 @@ func ownerChoiceTx(tx *sql.Tx, tenant, device, stored string, auto bool, visible
 			return exclusiveChoice{}, err
 		}
 	}
-	return effectiveExclusive(cards, stored, auto, now), nil
+	choice := effectiveExclusive(cards, stored, auto, now)
+	for _, a := range cards {
+		if a.Status == "update_required" || a.Status == "assigned" && !a.delivers() {
+			choice.locked = append(choice.locked, a.ID)
+		}
+	}
+	return choice, nil
 }
 
 func requireExclusiveTx(tx *sql.Tx, id string) error {

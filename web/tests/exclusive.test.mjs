@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { editPayload, loginList, openLogins } from '../admin/card-logins.js';
 import { createExclusiveAdmin, eligibleUsers, intakePreview, renderExclusiveAdmin } from '../admin/exclusive.js';
 import { api, APIError, watchSessionChanges } from '../api.js';
 import { exclusiveForUser, exclusivePortal, exclusiveQuota, exclusiveSelect, exclusiveWithChange } from '../exclusive.js';
@@ -25,6 +26,8 @@ test('intake preview protects credentials and rejects ambiguous or multiple entr
     assert.doesNotMatch(preview, /已填写/);
     assert.ok(![password, seed, email].some((v) => preview.includes(v)));
   }
+  assert.match(intakePreview(line + '----https://mail.example.test/r?key=k'), /有取信链接$/);
+  assert.match(intakePreview(line + '----http://mail.example.test'), /https/);
 });
 
 test('HTTP loopback never opens the private intake form, even if the browser considers it secure', (t) => {
@@ -313,4 +316,60 @@ test('a recent reading alone never certifies an assigned automatic candidate', (
   const trusted = { ...assigned, autoCandidate: true, quotaValidUntil: new Date(now + 3000).toISOString() };
   assert.match(exclusivePortal([trusted], now), /88%/);
   assert.doesNotMatch(exclusivePortal([trusted], now + 3000), /88%/);
+});
+
+test('a card that its owner signs in to shows its computers, and what went wrong', () => {
+  const login = { id: 'l1', deviceName: 'Mac <b>', state: 'active', version: 3, createdAt: earlier, atExpiresAt: later };
+  const row = (overrides = {}, snap = {}) => renderExclusiveAdmin({ tenants: [user], clientLogin: 'on', exclusiveAccounts: [{ ...card, ...overrides }], ...snap });
+  const sold = { status: 'assigned', canAssign: false, tenantId: 'u' };
+  const html = row({ ...sold, logins: [login, { ...login, id: 'l2', state: 'broken' }, { ...login, id: 'l3', state: 'ended' }] });
+  assert.match(html, /1 台电脑上有登录/);
+  assert.match(html, /1 台电脑需重新登录/);
+  assert.match(html, /data-exclusive="check"[^>]*>刷新额度.*data-exclusive="manage"/s);
+  assert.match(html, /data-exclusive="settings">登录方式 · 用户电脑/);
+  assert.doesNotMatch(row(sold), /刷新额度/, 'nothing can be read before somebody signs in');
+  assert.match(row({ ...sold, serverLogin: 'active' }), /刷新额度/);
+  assert.match(row(), /未登录过.*data-exclusive="assign"/s);
+  assert.doesNotMatch(row({ verifiedAt: earlier }), /未登录过/);
+  assert.doesNotMatch(row({}, { clientLogin: undefined }), /data-exclusive="settings"/);
+  const broken = row({ ...sold, status: 'fault', loginNote: 'OpenAI 不接受密码<br>' });
+  assert.match(broken, /badge--danger">登录异常/);
+  assert.match(broken, /OpenAI 不接受密码&lt;br&gt;/);
+  assert.match(broken, /btn--primary" data-exclusive="manage"[^>]*>修改资料/);
+
+  const list = loginList({ logins: [login, { ...login, id: 'l2', atExpiresAt: earlier }, { ...login, id: 'l3', state: 'broken' },
+    { ...login, id: 'l4', state: 'ended', endedAt: earlier, endReason: '服务到期', revokeStatus: 'accepted' }] }, now);
+  assert.match(list, /Mac &lt;b&gt;/);
+  assert.match(list, /续签 2 次/);
+  assert.deepEqual(list.match(/data-login-act="\w+" data-login="\w+"/g), [
+    'data-login-act="revoke" data-login="l1"', 'data-login-act="renew" data-login="l2"', 'data-login-act="revoke" data-login="l2"',
+    'data-login-act="revoke" data-login="l3"']);
+  assert.match(list, /服务到期 · 已撤销/);
+  assert.match(loginList({}), /还没有电脑登录过/);
+  assert.equal(openLogins({ logins: [login, { ...login, state: 'ending' }] }).length, 1);
+});
+
+test('editing a card sends only what was typed', () => {
+  const values = { password: '', seed: '', inbox: '', clearInbox: false, plan: 'plus' };
+  assert.match(editPayload(card, values).problem, /没有要保存的修改/);
+  assert.deepEqual(editPayload({ ...card, status: 'fault' }, values), { body: {} }, 'saving alone clears a fault');
+  assert.deepEqual(editPayload(card, { ...values, password: ' a b ', plan: 'pro' }).body, { password: ' a b ', plan: 'pro' });
+  assert.deepEqual(editPayload(card, { ...values, inbox: ' https://mail.example.test/r ' }).body, { inboxUrl: 'https://mail.example.test/r' });
+  assert.deepEqual(editPayload(card, { ...values, inbox: 'https://mail.example.test/r', clearInbox: true }).body, { inboxUrl: '' });
+  assert.match(editPayload(card, { ...values, seed: '123456' }).problem, /Base32/);
+  assert.match(editPayload(card, { ...values, inbox: 'mail.example.test' }).problem, /https/);
+});
+
+test('the portal marks computers that have to sign in first, and pauses a broken card', () => {
+  const mine = { ...card, status: 'assigned', tenantId: 'u' };
+  const device = { id: 'd', status: 'active', signsIn: true, exclusiveNeedsLogin: [mine.id] };
+  assert.match(exclusiveSelect(device, [mine], now), /value="e" disabled>Plus · 本机未登录[^]*点「一键上号」/);
+  assert.match(exclusiveSelect({ ...device, signsIn: false }, [mine], now), /value="e" disabled>Plus · 需更新客户端[^]*需要更新/);
+  assert.doesNotMatch(exclusiveSelect({ ...device, exclusiveNeedsLogin: undefined }, [mine], now), /一键上号|未登录/);
+  const broken = { ...mine, id: 'broken', status: 'fault', endsAt: '' };
+  assert.deepEqual(exclusiveForUser({ exclusiveAccounts: [broken, { ...broken, status: 'assigned' }] }, 'u', now), [broken]);
+  const html = exclusivePortal([broken], now, user);
+  assert.match(html, /账号异常，等待管理员处理/);
+  assert.match(html, /已暂停计时/);
+  assert.doesNotMatch(html, /<time|到期 ·/);
 });

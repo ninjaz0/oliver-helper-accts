@@ -28,7 +28,7 @@ func (s *Server) registerExclusiveRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/exclusive/{id}/logins/{login}/renew", s.requireAuth(true, s.handleOwnLogin))
 	mux.HandleFunc("DELETE /api/admin/exclusive/{id}/logins/{login}", s.requireAuth(true, s.handleOwnLogin))
 	mux.HandleFunc("GET /api/admin/client-login", s.requireAuth(true, s.handleClientLogin))
-	mux.HandleFunc("PUT /api/admin/client-login", s.requireAuth(true, s.handleClientLogin))
+	mux.HandleFunc("PUT /api/admin/client-login", s.requireFresh(s.handleClientLogin))
 }
 
 // Reject trailing entries and unknown fields, without reflecting any input.
