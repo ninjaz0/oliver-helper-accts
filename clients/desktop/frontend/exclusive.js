@@ -60,6 +60,15 @@ export function exclusiveExhausted(card, now) {
 // Without an end the clock of the service stands still.
 const isUsable = (card, now) => card.status === 'assigned' && (!card.endsAt || Date.parse(card.endsAt) > now);
 
+// A card counts until its term ends, also while something is wrong with it, so
+// that what depends on the number does not come and go. web/exclusive.js counts
+// the same way.
+export const cardsInService = (cards, now) => (cards || []).filter((a) =>
+  a.status !== 'expired' && (!a.endsAt || Date.parse(a.endsAt) > now)).length;
+
+/** A sign-in to one of the cards is under way in a window of its own. */
+const signingIn = (s) => ['preparing', 'window', 'browser', 'saving', 'installing'].includes(s?.phase);
+
 // Nobody has signed in to this card on this computer, or that login has ended.
 const needsLogin = (card) => card.login === 'required' || card.login === 'broken';
 
@@ -109,20 +118,18 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
   let codeError = '', retryAt = 0;
   let asking = 0, reading = false;    // current code request; a password request is running
   let epoch = 0;                      // moves when the card or the focus changes
-  let copied = '', copySeq = 0, autoStatus = '', refreshStatus = '';
-  let windowVisible = true, menu = false, focused = true, menuKey, cardKey, autoExpected;
+  let copied = '', copySeq = 0, refreshStatus = '';
+  let windowVisible = true, menu = false, focused = true, menuKey, cardKey;
   let copyNotice;
   const visible = () => windowVisible && focused && shown && watching();
   const same = (turn, id) => turn === epoch && id === viewed && visible() && !menu && !accountsLocked(view);
   let redrawTimer, tickTimer, copiedTimer;
   let dom = {};
-  let autoRow, autoToggle;
 
   const cards = () => (view?.exclusiveAccounts || []).slice().sort(byTerm);
   const current = () => cards().find((a) => a.id === viewed);
   const signing = () => !!view?.exclusiveSwitching || busy === 'exclusive-login' || busy === 'exclusive-logout' || signin()?.phase === 'installing';
-  /** A sign-in to one of the cards is under way in a window of its own. */
-  const running = () => ['preparing', 'window', 'browser', 'saving', 'installing'].includes(signin()?.phase);
+  const running = () => signingIn(signin());
   /** The login details of this card may be on screen now. */
   const open = (card) => visible() && !menu && !accountsLocked(view) && !!card && isUsable(card, viewNow(view)) && !signing();
 
@@ -130,8 +137,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     clearTimeout(copiedTimer);
     copySeq++;
     reading = false;
-    copied = refreshStatus = autoStatus = '';
-    autoExpected = undefined;
+    copied = refreshStatus = '';
     if (copyNotice) copyNotice.textContent = '';
     password = code = null;
     codeError = '';
@@ -441,36 +447,6 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       ...rows, note ? h('div', { class: 'xc-warn' }, note) : null);
   }
 
-  // One switch node per window, so a click never loses focus to a rebuilt row.
-  function auto() {
-    if (!autoRow) {
-      autoToggle = toggle({ checked: false, labelledby: 'exclusive-auto', fkey: 'exclusive-auto',
-        onChange: async (enabled, revert) => {
-          const turn = epoch, id = viewed, valid = () => same(turn, id);
-          if (!valid() || codeError === OFFLINE || signing()) { revert(); return; }
-          toggleBusy(autoToggle, true);
-          autoStatus = '保存中…';
-          let ok;
-          try { ok = await op('exclusive-auto', () => call('set_exclusive_auto_switch', { enabled }), valid); }
-          finally { toggleBusy(autoToggle, false); }
-          // The others can only take over once this computer is signed in to them.
-          if (ok && enabled && view.installedEmail && !running() && cards().some((a) => isUsable(a, viewNow(view)) && needsLogin(a))) {
-            op('exclusive-signin', () => call('start_card_signin'));
-          }
-          if (valid()) {
-            autoExpected = ok ? enabled : undefined;
-            autoStatus = !ok ? '保存失败' : view.exclusiveAutoSwitch === enabled ? '已确认' : '保存结果待核实';
-            if (ok && view.exclusiveAutoSwitch !== enabled) refresh?.();
-          }
-          redraw();
-        } });
-      autoRow = h('div', { class: 'xc-auto' }, h('span', { id: 'exclusive-auto' }, '额度用完自动切换'), autoToggle);
-    }
-    if (!autoToggle.hasAttribute('aria-disabled')) autoToggle.setAttribute('aria-checked', view.exclusiveAutoSwitch ? 'true' : 'false');
-    autoToggle.disabled = codeError === OFFLINE || signing() || accountsLocked(view) || (!!busy && busy !== 'exclusive-auto');
-    return autoRow;
-  }
-
   function login(card, now) {
     const installed = view.installedEmail || '';
     const active = installed === card.email;
@@ -479,7 +455,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     const empty = !active && isUsable(card, now) && exclusiveExhausted(card, now);
     let label = installed ? '切换到此账号' : '一键上号', run = () => call('set_exclusive_current', { id: card.id });
     let status = installed ? view.restoreRestartsDesktop ? '切换会重启 ChatGPT，运行中的任务会中断' : '本机当前使用 ' + installed :
-      view.restartsDesktop ? '上号会重启 ChatGPT，运行中的任务会中断' : '本机未上号 · ChatGPT 与 Codex CLI';
+      view.restartsDesktop ? '上号会重启 ChatGPT，运行中的任务会中断' : '';
     // The server can still deliver some cards, but this computer should have
     // its own login. A sign-in goes on in a window and ends by using the card.
     const first = !active && isUsable(card, now) && (needsLogin(card) || card.login === 'server' && !!view.exclusiveClientLogin);
@@ -496,7 +472,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     if (active) {
       label = '退出本机登录';
       run = () => call('restore_personal');
-      status = view.restoreRestartsDesktop ? '退出会重启 ChatGPT，运行中的任务会中断' : '本机正在使用 · ChatGPT 与 Codex CLI';
+      status = view.restoreRestartsDesktop ? '退出会重启 ChatGPT，运行中的任务会中断' : '';
     } else if (pending) {
       label = installed ? '切换中…' : '取消上号';
       run = () => call('stop_hosting');
@@ -513,7 +489,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
           (!active && !pending && (!isUsable(card, now) || codeError === OFFLINE)),
         onClick: () => active && confirmExit ? confirmExit(run) : op(key, run),
       }),
-      h('div', { class: 'xc-status', role: 'status' }, status));
+      status ? h('div', { class: 'xc-status', role: 'status' }, status) : null);
   }
 
   /** How the sign-in in the window is getting on, or why it failed. */
@@ -580,10 +556,6 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       forget();
       cardKey = fingerprint;
     }
-    if (autoExpected !== undefined && view.exclusiveAutoSwitch === autoExpected) {
-      autoStatus = '已确认';
-      autoExpected = undefined;
-    }
     dom = {};
     if (!open(card) && (password || code || reading || signing() || accountsLocked(v) || tickTimer)) {
       stopTick();
@@ -598,10 +570,8 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       quota(card, now),
       h('div', { class: 'xc-term' }, icon('calendar'),
         h('div', { class: 'xc-term__text' }, h('strong', null, '服务有效期'),
-          h('small', { class: 'num' }, card.endsAt ? dateText(card.endsAt, true) + ' 到期 · 本地时间' : '已暂停计时，登录成功后继续')),
+          h('small', { class: 'num' }, card.endsAt ? dateText(card.endsAt, true) + ' 到期' : '已暂停计时，登录成功后继续')),
         h('span', { class: 'xc-term__left num' }, card.endsAt ? termLeft(card.endsAt, now) : '')),
-      list.some((a) => isUsable(a, now)) ? auto() : null,
-      autoStatus ? h('small', { role: 'status' }, autoStatus) : null,
       login(card, now),
     ].filter(Boolean);
     queueMicrotask(startTick);
@@ -632,6 +602,61 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     /** The window closed: the next opening starts on this computer's card. */
     reset() { windowVisible = false; clearTimeout(redrawTimer); leave(); picked = false; },
     show() { windowVisible = true; resume(); },
+  };
+}
+
+/**
+ * The switch 额度用完自动切换 of the settings window. Its state belongs to the
+ * user, not to a card. identity() names the user that is signed in, so that an
+ * answer for somebody else is dropped.
+ */
+export function createAutoSwitch({ op, redraw, refresh, identity, labelledby, signin = () => null }) {
+  let view = null, busy = null, online = true, owner, status = '', expected;
+  const locked = () => !online || !!view?.exclusiveSwitching || signingIn(signin()) || accountsLocked(view) || (!!busy && busy !== 'exclusive-auto');
+  const control = toggle({ checked: false, labelledby, fkey: 'exclusive-auto', onChange: async (enabled, revert) => {
+    const id = identity(), valid = () => id === identity() && !accountsLocked(view);
+    if (locked()) { revert(); return; }
+    toggleBusy(control, true);
+    status = '保存中…';
+    redraw();
+    let ok;
+    try { ok = await op('exclusive-auto', () => call('set_exclusive_auto_switch', { enabled }), valid); }
+    finally { toggleBusy(control, false); }
+    if (id === identity()) {
+      // The others can only take over once this computer is signed in to them.
+      if (ok && enabled && view.installedEmail && !signingIn(signin()) &&
+          (view.exclusiveAccounts || []).some((a) => isUsable(a, viewNow(view)) && needsLogin(a))) {
+        op('exclusive-signin', () => call('start_card_signin'));
+      }
+      expected = ok && view.exclusiveAutoSwitch !== enabled ? enabled : undefined;
+      status = !ok ? '保存失败，已恢复原来的设置' : expected === undefined ? '' : '保存结果待核实';
+      if (expected !== undefined) refresh?.();
+    }
+    redraw();
+  } });
+  const desc = h('div', { class: 'setting-row__desc', role: 'status' });
+  return {
+    control, desc,
+    /** Updates the switch and says whether there is anything to switch between. */
+    render(v, busyKey, connected = true) {
+      if (owner !== identity()) {
+        owner = identity();
+        status = '';
+        expected = undefined;
+      }
+      view = v;
+      busy = busyKey;
+      online = connected;
+      if (expected !== undefined && v?.exclusiveAutoSwitch === expected) {
+        status = '';
+        expected = undefined;
+      }
+      if (!control.hasAttribute('aria-disabled')) control.setAttribute('aria-checked', v?.exclusiveAutoSwitch ? 'true' : 'false');
+      control.disabled = locked();
+      desc.textContent = status || (!online ? '网络已断开，恢复后可以更改' :
+        signingIn(signin()) ? '正在登录账号，可在「账号」查看进度' : '');
+      return v?.userKind === 'exclusive' && cardsInService(v.exclusiveAccounts, viewNow(v)) > 1;
+    },
   };
 }
 

@@ -74,6 +74,7 @@ type egressSim struct {
 	mu       sync.Mutex
 	seen     []string
 	logs     []string
+	answers  []bool
 	crashes  []string
 	dials    []string
 	sessions int
@@ -261,6 +262,7 @@ func (s *egressSim) start() (stop func()) {
 			}
 		},
 		log:   func(text string) { s.set(func() { s.logs = append(s.logs, text) }) },
+		answer: func(server string, on bool) { s.set(func() { s.answers = append(s.answers, on) }) },
 		crash: func(detail string) { s.set(func() { s.crashes = append(s.crashes, detail) }) },
 		client: func(l egressLogin) *http.Client {
 			hc := l.client()
@@ -661,6 +663,10 @@ func TestEgressServerDoesNotTakePart(t *testing.T) {
 				defer s.mu.Unlock()
 				if got := strings.Join(s.logs, ","); got != c.log {
 					t.Fatal("log", got)
+				}
+				// Only a clear no counts as one, and nothing here is a yes.
+				if no := c.name == "old" || c.name == "off"; slices.Contains(s.answers, true) || no != slices.Contains(s.answers, false) {
+					t.Fatal("answers", s.answers)
 				}
 				for _, d := range s.dials {
 					if d != "tcp "+simHost {
@@ -1391,5 +1397,39 @@ func TestSameOrigin(t *testing.T) {
 		if sameOrigin(tc.a, tc.b) != tc.want {
 			t.Errorf("%s and %s", tc.a, tc.b)
 		}
+	}
+}
+
+func TestEgressAnswerIsKept(t *testing.T) {
+	runEgressSim(t, func(s *egressSim) {
+		s.token = "anna"
+		s.start()
+		s.after(12)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if len(s.answers) == 0 || slices.Contains(s.answers, false) {
+			t.Fatal("answers", s.answers)
+		}
+	})
+	dir, site := t.TempDir(), "https://accts.test"
+	if EgressObserved(dir, site) || EgressObserved(dir, "") {
+		t.Fatal("observed before the server has said so")
+	}
+	keepEgressAnswer(dir, site, false)
+	keepEgressAnswer(dir, site, true)
+	keepEgressAnswer(dir, site, true)
+	if !EgressObserved(dir, site) || !EgressObserved(dir, site+"/") {
+		t.Fatal("not kept")
+	}
+	if EgressObserved(dir, "https://other.test") || EgressObserved(dir, "") {
+		t.Fatal("the answer of one server counts for another")
+	}
+	keepEgressAnswer(dir, "https://other.test", true)
+	if EgressObserved(dir, site) || !EgressObserved(dir, "https://other.test") {
+		t.Fatal("the latest answer counts")
+	}
+	keepEgressAnswer(dir, "https://other.test", false)
+	if EgressObserved(dir, "https://other.test") {
+		t.Fatal("still observed after observation was turned off")
 	}
 }

@@ -68,7 +68,8 @@ type desktopState struct {
 	// Signin is the sign-in to an exclusive card that is under way, or how the
 	// last one ended.
 	Signin signinState `json:"signin"`
-	// EgressNotice: the user has not been told about exit address observation.
+	// EgressNotice: the server observes exit addresses and the user has not
+	// been told yet.
 	EgressNotice bool `json:"egressNotice,omitempty"`
 }
 
@@ -255,9 +256,6 @@ func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMes
 			return nil, err
 		}
 		return res, nil
-	}
-	if method == "login" || method == "login_at_server" {
-		b.ackEgressNotice() // the window this comes from says it
 	}
 	res, err := b.core.Call(ctx, method, params)
 	if err != nil {

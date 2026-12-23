@@ -509,22 +509,12 @@ dialog.modal.modal--compact {
   color: var(--ink-faint);
   font-variant-numeric: tabular-nums;
 }
-.dl-sha {
+.dl-target {
   display: flex;
-  align-items: center;
-  gap: 10px;
-  padding-top: 14px;
-  border-top: 1px solid var(--hairline);
+  flex-direction: column;
+  gap: 18px;
 }
-.dl-sha__value {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: var(--text-xs);
-  color: var(--ink-secondary);
-}
+.dl-target[hidden] { display: none; }
 .dl-empty {
   padding: 28px 12px;
 }
@@ -541,15 +531,6 @@ dialog.modal.modal--compact {
 }
 .empty > .btn {
   margin-top: 6px;
-}
-
-/* Login-card usage disclosure */
-.auth-note {
-  margin-top: 16px;
-  font-size: var(--text-xs);
-  line-height: 1.6;
-  color: var(--ink-muted);
-  text-align: center;
 }
 
 /* Usage statistics (tenant-scoped) */
@@ -589,36 +570,9 @@ dialog.modal.modal--compact {
   font-size: var(--text-sm);
   font-weight: 600;
 }
-.usage-portal__devices {
-  padding: 14px 18px 18px;
-}
 .usage-portal__empty {
   font-size: var(--text-sm);
   color: var(--ink-muted);
-}
-.usage-device-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-  gap: 10px;
-}
-.usage-device-chip {
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-  min-width: 0;
-}
-.usage-device-chip__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.usage-device-chip__head .cell-main {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 @media (max-width: 960px) {
@@ -674,10 +628,10 @@ dialog.modal.modal--compact {
   max-inline-size: 100%;
 }
 .portal-main, .portal-header, .modal__body { overflow-wrap: anywhere; }
-.portal-brand__tenant, .portal-context, .panel__head, .dl-sha { flex-wrap: wrap; }
+.portal-brand__tenant, .portal-context, .panel__head { flex-wrap: wrap; }
 .portal-brand__name, .portal-brand__sub, .exclusive-badges .badge,
-.usage-device-chip__head .cell-main, .acc-tile__head .cell-main,
-.account-hero__name, .dl-sha__value, .acc-tile__pool {
+.acc-tile__head .cell-main,
+.account-hero__name, .acc-tile__pool {
   overflow: visible;
   white-space: normal;
   overflow-wrap: anywhere;
@@ -685,7 +639,17 @@ dialog.modal.modal--compact {
   max-width: 100%;
 }
 .portal-brand__sub, .exclusive-badges .badge { padding-block: 4px; }
-.portal-sync, .usage-device-chip details {
+.portal-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  column-gap: 16px;
+}
+#sync-at { font-size: var(--text-xs); color: var(--ink-muted); }
+.portal-bar > div { flex: 1 0 100%; }
+.portal-bar > div:not(:empty) { margin-top: 10px; }
+.portal-bar > div {
   font-size: var(--text-sm);
   color: var(--ink-secondary);
   line-height: 1.6;
@@ -713,14 +677,10 @@ dialog.modal.modal--compact {
 }
 #pg-form .select, #pg-form .input { min-width: 0; width: 100%; }
 #pg-form .grant-term { min-inline-size: 0; flex-wrap: wrap; }
-.dl-sha__value, #dl-origin { user-select: all; }
-.dl-sha__value { flex: 1 0 100%; }
-.dl-section h3 { font-size: var(--text-base); }
-.dl-section + .dl-section { padding-top: 14px; border-top: 1px solid var(--border); }
-.dl-hero__meta, .dl-label, .quota-card__hint, .quota-card__label, .auth-note, .auth-download__sub {
+.dl-hero__meta, .dl-label, .quota-card__hint, .quota-card__label, .auth-download__sub {
   color: var(--ink-secondary);
 }
-.usage-device-chip summary { cursor: pointer; }
+.usage-portal__cards + .field__hint { margin: 8px 0 0; }
 .usage-portal__cards .quota-card__top { flex-direction: column; align-items: stretch; }
 .usage-portal__cards .quota-card__num { overflow-wrap: anywhere; line-height: 1.25; }
 #pu-breakdown .table-scroll table { min-width: 780px; }
@@ -748,7 +708,8 @@ dialog.modal.modal--compact {
   .portal-header { position: static; }
   .portal-brand__tenant { flex-direction: column; align-items: flex-start; }
   .portal-context .select { flex: 1 1 180px; }
-  .portal-main .panel__head .btn { height: auto; white-space: normal; overflow-wrap: anywhere; }
+  #sync-at { margin-top: 8px; }
+  .portal-main .panel__head .btn { height: auto; min-height: 30px; padding-block: 5px; white-space: normal; overflow-wrap: anywhere; }
 }
 @media (min-width: 851px) {
   .portal-rows .card-label { display: none; }

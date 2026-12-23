@@ -270,7 +270,8 @@ export function accountRow(item, o) {
   const row = h(tag, {
     class: cls.join(' '),
     type: tag === 'button' ? 'button' : null,
-    disabled: tag === 'button' && o.disabled,
+    // The account in use cannot be chosen again, but it is not greyed out.
+    disabled: tag === 'button' && (o.disabled || item.isActive),
     role: tag === 'button' ? null : 'listitem',
     'aria-current': item.isActive ? 'true' : null,
     'aria-label': [item.title, sub, meta, item.isActive ? '当前使用' : ''].filter(Boolean).join('，'),
@@ -1192,9 +1193,9 @@ export function createSession(render) {
       s.readError = '';
       failures = 0;
     }
-    // The login window explains observation before sign-in. Check again whether
-    // that happened, also when the first snapshot is already signed in or a
-    // background event alone has filled in part of s.desktop.
+    // Whether somebody has been told about observation depends on who it is. Ask
+    // again after a sign-in, also when the first snapshot is already signed in or
+    // a background event alone has filled in part of s.desktop.
     if (!wasEnrolled && s.snap.enrolled) {
       checkingNotice = true;
       s.refreshDesktop();

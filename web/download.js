@@ -10,18 +10,6 @@ function installer(artifact, mac) {
   return mac ? name.endsWith('.dmg') : /\.(zip|exe|msi)$/i.test(name);
 }
 
-function hasBundle(manifest) {
-  const files = manifest.macos?.files;
-  if (!Array.isArray(files) || !files.length || manifest.adHoc || manifest.macos.adHoc ||
-      /ad[-_ ]?hoc|临时签名|未签名/i.test(
-    [manifest.version, manifest.dmg?.filename, manifest.notes, manifest.signing, manifest.macos.signing].join(' ')
-  )) return false;
-  return files.every(f => typeof f?.path === 'string' && !/[\\\0]/.test(f.path) &&
-    f.path.split('/').every(part => part && part !== '.' && part !== '..') &&
-    digest(f.sha256) && digest(f.gzSha256) && Number.isSafeInteger(f.size) && f.size >= 0 &&
-    Number.isSafeInteger(f.gzSize) && f.gzSize > 0 && typeof f.gzUrl === 'string' && f.gzUrl.trim());
-}
-
 // Ordered for display only. Retain every valid installer including both
 // Windows architectures. A missing artifact must never fall back to latest.
 export function resolveDownloadTargets(manifest, uaOrPlatform = '') {
@@ -40,15 +28,12 @@ export function resolveDownloadTargets(manifest, uaOrPlatform = '') {
     const mac = platform === 'macos';
     if (!installer(artifact, mac)) continue;
     const { filename, size, sha256 } = artifact;
-    const incremental = mac && hasBundle(manifest);
     targets.push({
       platform, arch, version, build: manifest.build, filename, sha256, size,
-      href: '/downloads/' + encodeURIComponent(filename), incremental,
-      updateHint: incremental ? '可在应用内检查增量更新，以客户端检测结果为准，也可手动下载安装。'
-        : '请下载此安装包手动更新。',
+      href: '/downloads/' + encodeURIComponent(filename),
     });
   }
   const rank = t => t.platform === 'macos' ? (windows ? 2 : 0) :
-    (windows ? 0 : 1) + Number(t.arch !== (arm ? 'arm64' : 'amd64'));
+    (windows ? 0 : 1) + Number(t.arch !== (windows && arm ? 'arm64' : 'amd64'));
   return targets.sort((a, b) => rank(a) - rank(b));
 }
