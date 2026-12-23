@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
@@ -197,3 +198,45 @@ func TestRenewalForAComputerNamesThePlan(t *testing.T) {
 }
 
 const day = 24 * time.Hour
+
+// A card is given to somebody while the server reads it. That reading is void,
+// but nothing failed, and the next one counts.
+func TestReadingDuringDelivery(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		f := newHealthFixture(t)
+		owner := f.tenant(nil)
+		must := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		must(f.st.UpdateTenant(owner, store.TenantInput{Name: "owner", MaxDevices: 2, UserKind: store.UserKindExclusive}, "platform"))
+		card, err := f.st.CreateExclusive(store.ExclusiveInput{Email: "one@example.test", Password: "fake-password", TOTPSecret: "JBSWY3DPEHPK3PXP", ValidDays: 28}, "platform")
+		must(err)
+		must(f.st.SaveExclusiveLogin(card, 0, store.AccountUpsertInput{Email: "one@example.test", PlanType: "plus", ChatGPTAccountID: card, ChatGPTUserID: card, ATExpiresAt: f.clock().Add(5 * time.Hour).Unix(),
+			Bundle: vault.TokenBundle{AccessToken: "at", RefreshToken: "rt", ChatGPTAccountID: card}, SourceKind: "login", Actor: "platform"}))
+		reads := 0
+		f.set(func(w http.ResponseWriter, r *http.Request) {
+			if reads++; reads == 1 {
+				must(f.st.AssignExclusive(card, owner, "platform"))
+			}
+			usageOf("plus")(w, r)
+		}, nil, nil)
+		if manual {
+			if _, err := f.coord.CheckExclusive(t.Context(), card); !errors.Is(err, store.ErrConflict) {
+				t.Fatal(err)
+			}
+		} else {
+			f.coord.runExclusivePass(t.Context())
+		}
+		a, err := f.st.Exclusive(card)
+		if err != nil || a.QuotaUpdatedAt != "" || a.Status != "assigned" || a.QuotaError != "" || !f.coord.canAttempt(card) {
+			t.Fatal(manual, a.QuotaUpdatedAt, a.Status, a.QuotaError, err)
+		}
+		f.coord.runExclusivePass(t.Context())
+		if a, err = f.st.Exclusive(card); err != nil || a.QuotaUpdatedAt == "" || reads != 2 {
+			t.Fatal(manual, a.QuotaUpdatedAt, reads, err)
+		}
+	}
+}
