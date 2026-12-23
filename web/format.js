@@ -405,6 +405,27 @@ export async function copyFrom(btn, text) {
   return ok;
 }
 
+// A message must not lie on something one may want to press. Of the places it can
+// take, the first with nothing to press under it wins, else the least busy one.
+const places = ['bottom', 'right', 'left', 'top'];
+function settle(container) {
+  const layer = document.querySelector('dialog[open]') || document;
+  const targets = [...layer.querySelectorAll('button, a[href], input, select, textarea, summary, [tabindex="0"]')]
+    .filter((el) => !el.closest('.table-wrap[tabindex], .table-scroll') || el.matches('button, a, input, select, textarea'))
+    .map((el) => el.getBoundingClientRect()).filter((r) => r.width && r.bottom > 0 && r.top < innerHeight);
+  let best, least = Infinity;
+  const spots = [0, 56, 112, 168].flatMap((lift) => places.map((place) => [place, lift]));
+  const put = ([place, lift]) => { container.dataset.place = place; container.style.setProperty('--lift', lift + 'px'); };
+  for (const spot of spots) {
+    put(spot);
+    const box = container.getBoundingClientRect();
+    const n = targets.filter((r) => r.left < box.right + 8 && r.right > box.left - 8 && r.top < box.bottom + 8 && r.bottom > box.top - 8).length;
+    if (n < least) { best = spot; least = n; }
+    if (!n) break;
+  }
+  put(best);
+}
+
 export function createToaster(container) {
   function leave(el) {
     if (el.dataset.leaving) return;
@@ -423,20 +444,22 @@ export function createToaster(container) {
     el.setAttribute('role', kind === 'error' ? 'alert' : 'status');
     el.textContent = message;
     flip(container, () => container.appendChild(el), '.toast');
+    const alone = container.children.length === 1;
     // A dialog is above the page. Opening the region again puts it on top.
     if (container.showPopover) {
       container.popover = 'manual';
       if (container.matches(':popover-open')) container.hidePopover();
       container.showPopover();
     }
-    enter(el, { y: 12 });
-    // What went wrong takes longer to read, and nothing leaves while it is read.
+    if (alone && container.getBoundingClientRect) settle(container);
+    enter(el, { y: container.dataset?.place === 'top' ? -12 : 12 });
+    // What went wrong takes longer to read.
     let timer;
-    const rest = () => { timer = window.setTimeout(() => leave(el), kind === 'error' ? 6000 : 3400); };
-    el.hold = () => { clearTimeout(timer); rest(); };
-    el.onpointerenter = () => clearTimeout(timer);
-    el.onpointerleave = rest;
-    rest();
+    el.hold = () => {
+      clearTimeout(timer);
+      timer = window.setTimeout(() => leave(el), kind === 'error' ? 6000 : 3400);
+    };
+    el.hold();
   };
 }
 

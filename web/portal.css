@@ -709,5 +709,4 @@ dialog.modal.modal--compact {
   .quota-card + .quota-card { border-top: 1px solid var(--hairline); }
   .usage-portal__body { padding-inline: 12px; }
 }
-.toast-region { max-width: calc(100vw - 40px); }
 .toast { overflow-wrap: anywhere; }

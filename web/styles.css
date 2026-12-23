@@ -1516,22 +1516,31 @@ dialog.modal[open]::backdrop {
   align-items: start;
 }
 
-/* Toasts */
+/* Toasts. A click goes through to what is below, see settle() in format.js. */
 .toast-region {
   position: fixed;
-  right: max(20px, env(safe-area-inset-right));
-  bottom: max(20px, env(safe-area-inset-bottom));
+  inset: auto auto calc(max(20px, env(safe-area-inset-bottom)) + var(--lift, 0px)) 50%;
+  translate: -50%;
   z-index: 60;
   display: flex;
   flex-direction: column;
-  align-items: flex-end;
+  align-items: center;
   gap: 8px;
+  width: max-content;
+  height: fit-content;
+  max-width: calc(100vw - 32px);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  overflow: visible;
   pointer-events: none;
 }
-.toast-region[popover] { inset: auto max(20px, env(safe-area-inset-right)) max(20px, env(safe-area-inset-bottom)) auto; margin: 0; padding: 0; border: 0; background: none; overflow: visible; }
+.toast-region[data-place="right"] { inset: auto max(20px, env(safe-area-inset-right)) calc(max(20px, env(safe-area-inset-bottom)) + var(--lift, 0px)) auto; translate: none; }
+.toast-region[data-place="left"] { inset: auto auto calc(max(20px, env(safe-area-inset-bottom)) + var(--lift, 0px)) max(20px, env(safe-area-inset-left)); translate: none; }
+.toast-region[data-place="top"] { inset: calc(max(12px, env(safe-area-inset-top)) + var(--lift, 0px)) auto auto 50%; }
 .toast-region[popover]:not(:popover-open) { display: none; }
 .toast {
-  pointer-events: auto;
   background: #18181b;
   color: #ffffff;
   font-size: var(--text-sm);
