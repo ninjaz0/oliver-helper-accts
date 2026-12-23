@@ -13,6 +13,9 @@ import (
 
 const reportLimit = 20
 
+// Nobody waits for the outbox on the thread that draws the windows.
+const outboxPatience = 5 * time.Second
+
 var errOutboxFull = errors.New("反馈发件箱已满（20 条），本次未保存，请保留草稿，切回对应身份清理或联网重试")
 
 type ReportSummary struct {
@@ -35,7 +38,7 @@ func (r *Reporter) queue(q queuedReport) error {
 		return errRejected
 	}
 	dir := r.outbox()
-	unlock, err := reportLock(dir)
+	unlock, err := reportLock(dir, outboxPatience)
 	if err != nil {
 		return err
 	}
@@ -130,7 +133,7 @@ func (r *Reporter) historyLocked(target string, add *ReportSummary) ([]ReportSum
 }
 
 func (r *Reporter) record(q queuedReport, status, id string, remove bool) error {
-	unlock, err := reportLock(r.outbox())
+	unlock, err := reportLock(r.outbox(), outboxPatience)
 	if err != nil {
 		return err
 	}
@@ -170,7 +173,7 @@ func (r *Reporter) manage(m string, p ReportParams) (any, error) {
 		return nil, err
 	}
 	target := targetKey(cfg, !verified)
-	unlock, err := reportLock(r.outbox())
+	unlock, err := reportLock(r.outbox(), outboxPatience)
 	if err != nil {
 		return nil, err
 	}
@@ -266,7 +269,7 @@ func (r *Reporter) resendCrash(ctx context.Context, clientID string) (any, error
 	if err != nil {
 		return nil, err
 	}
-	unlock, err := reportLock(r.outbox())
+	unlock, err := reportLock(r.outbox(), outboxPatience)
 	if err != nil {
 		return nil, err
 	}

@@ -500,7 +500,7 @@ func (r *Reporter) outbox() string { return filepath.Join(r.Dir, "reports", "out
 func (r *Reporter) retry(ctx context.Context) {
 	dir := r.outbox()
 	if _, err := os.Lstat(dir); err == nil {
-		if unlock, err := reportLock(dir); err == nil {
+		if unlock, err := reportLock(dir, outboxPatience); err == nil {
 			_, _ = r.historyLocked("", nil)
 			r.recoverableLocked("", false)
 			unlock()
