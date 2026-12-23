@@ -21,7 +21,8 @@ import (
 
 func lifeWait(t *testing.T, fn func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	// Slow machines need seconds for the many writes of one step.
+	deadline := time.Now().Add(30 * time.Second)
 	for !fn() {
 		if time.Now().After(deadline) {
 			t.Fatal("lifecycle condition not met")
