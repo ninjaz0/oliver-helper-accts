@@ -13,15 +13,15 @@ import { exclusiveForUser, exclusivePortal, exclusiveSelect, exclusiveWithChange
 import { createWarningHistory, currentBudget, managedStopReason, renderPortalBudgets } from './budgets.js';
 import {
   esc, fmtDateTime, portalAccountModeMeta, grantStatusMeta, renderQuotaMini,
-  createToaster, setBusy, portalHealthMeta, swapStatusMeta, fmtBytes, fmtDate,
+  createToaster, reveal, setBusy, portalHealthMeta, swapStatusMeta, fmtBytes, fmtDate, fmtSystem, fmtTime,
   USAGE_TZ, usageRange, usageTotals, fmtExactInt, fmtRatio,
   renderUsageTrendChart, fmtPlan, toEpochMs,
 } from './format.js';
+import { enter, morph, pop, refresh, startMotion } from './motion.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const state = { epoch: 0, snap: null, selectedTenantId: '', context: null, scope: null };
 const seenBudgetWarnings = createWarningHistory();
-const timeText = ms => new Date(ms).toLocaleTimeString('zh-CN', { hour12: false });
 let clock = createServerClock();
 let modal, toast, tenantSelect, poller, shop, view = 'service';
 
@@ -54,10 +54,10 @@ export function createReportLoader(request = api.getUsageReport) {
   };
 }
 
-export function batchResult({ checked = 0, failed = 0, skipped = 0, ok }) {
-  const warning = failed > 0 || ok === false;
-  const label = warning ? (checked ? '部分失败' : '全部失败') : checked ? '完成' : '无新结果';
-  return { warning, message: `查额${label} · 成功 ${checked} · 失败 ${failed} · 跳过 ${skipped}` };
+/** What a refresh could not read, or nothing. The page itself shows what it did read. */
+export function batchResult({ checked = 0, failed = 0, ok }) {
+  if (!failed && ok !== false) return '';
+  return `${checked ? '部分' : ''}额度暂时没有更新，显示的是上次的读数`;
 }
 
 export function checkTenantUsage(tenantId, signal) {
@@ -72,6 +72,7 @@ export function submitGrant(controller, draft) {
 }
 
 function startPortal() {
+  startMotion();
   toast = createToaster($('#toast-region'));
   tenantSelect = $('#portal-tenant-select');
   modal = createModalController({
@@ -99,6 +100,7 @@ function startPortal() {
   if (notice) $('#session-notice').textContent = notice;
   $('#btn-portal-retry').onclick = boot;
   $('#btn-portal-toggle-key').onclick = () => maskPassword($('#portal-key').type === 'text');
+  $('#btn-reg-toggle').onclick = () => reveal($('#btn-reg-toggle'), $('#reg-pass'), $('#reg-pass').type === 'password');
   $('#portal-login-form').onsubmit = login;
   $('#portal-login-form').oninput = e => {
     if (e.target.value.trim() || (e.target.id === 'portal-key' && e.target.value)) clearInvalid(e.target);
@@ -140,6 +142,8 @@ function startPortal() {
 // The shop and the account pages belong to customers. An administrator who
 // looks at a customer sees only their services.
 function setPage(page) {
+  const steps = [...document.querySelectorAll('#portal-nav [data-view]')].map(btn => btn.dataset.view);
+  const side = Math.sign(steps.indexOf(page) - steps.indexOf(view));
   view = page;
   const nav = $('#portal-nav');
   for (const btn of document.querySelectorAll('#portal-nav [data-view]')) {
@@ -147,12 +151,15 @@ function setPage(page) {
     btn.classList.toggle('is-active', on);
     if (on) btn.setAttribute('aria-current', 'page'); else btn.removeAttribute('aria-current');
     // The row scrolls sideways on a phone.
-    if (on) nav.scrollLeft = btn.offsetLeft - nav.offsetLeft - 80;
+    if (on) nav.scrollTo?.({ left: btn.offsetLeft - 80, behavior: side ? 'smooth' : 'auto' });
   }
   $('#portal-service').hidden = page !== 'service';
   $('#portal-shop').hidden = page === 'service';
   if (page === 'service') shop.hide(); else shop.show(page);
+  if (!side) return;
   window.scrollTo?.(0, 0);
+  // The page comes from the side its tab is on.
+  enter($(page === 'service' ? '#portal-service' : '#portal-shop'), { x: side * 16 });
 }
 function setAuthMode(mode) {
   for (const btn of document.querySelectorAll('#auth-mode [data-auth-mode]')) {
@@ -165,6 +172,7 @@ function setAuthMode(mode) {
   $('#portal-login-form').hidden = mode !== 'login';
   $('#register-form').hidden = mode !== 'register';
   if (mode !== 'step') $('#auth-step').replaceChildren();
+  if (!$('#portal-login').hidden) refresh($({ login: '#portal-login-form', register: '#register-form', step: '#auth-step' }[mode]));
   $(mode === 'register' ? '#reg-invite' : '#portal-user').focus();
 }
 async function register(e) {
@@ -172,9 +180,12 @@ async function register(e) {
   const epoch = state.epoch, form = e.currentTarget, error = $('#register-error'), btn = $('[type="submit"]', form);
   if (btn.disabled) return;
   const invite = $('#reg-invite').value.trim(), username = $('#reg-user').value.trim(), password = $('#reg-pass').value;
-  error.textContent = !invite || !username ? '请填写邀请码和登录账号' : passwordProblem(password, $('#reg-again').value).replace('新密码', '密码');
-  error.hidden = !error.textContent;
-  if (error.textContent) return;
+  const wrong = passwordProblem(password, $('#reg-again').value).replace('新密码', '密码');
+  const [text, field] = !invite ? ['请填写邀请码', '#reg-invite'] : !username ? ['请填写登录账号', '#reg-user'] :
+    [wrong, /不一致/.test(wrong) ? '#reg-again' : '#reg-pass'];
+  error.textContent = text;
+  error.hidden = !text;
+  if (text) { $(field).focus(); return; }
   setBusy(btn, true, '注册中…');
   try {
     await api.register({ invite, username, password });
@@ -209,13 +220,17 @@ function finishSteps(restricted) {
   });
 }
 function showView(view) {
-  for (const id of ['boot', 'login', 'app']) $('#portal-' + id).hidden = id !== view;
+  for (const id of ['boot', 'login', 'app']) {
+    const el = $('#portal-' + id), shown = id === view && el.hidden;
+    el.hidden = id !== view;
+    if (shown && id !== 'boot') refresh(el);
+  }
   maskPassword();
 }
 
 function maskPassword(mask = true) {
-  $('#portal-key').type = mask ? 'password' : 'text';
-  $('#btn-portal-toggle-key').setAttribute('aria-pressed', String(!mask));
+  reveal($('#btn-portal-toggle-key'), $('#portal-key'), !mask);
+  if (mask) reveal($('#btn-reg-toggle'), $('#reg-pass'), false);
 }
 
 function clearInvalid(input) {
@@ -250,7 +265,7 @@ function returnToLogin() {
   state.snap = state.context = null;
   state.selectedTenantId = '';
   for (const id of ['toast-region', 'portal-tenant-select', 'portal-tenant-name', 'portal-tenant-meta',
-    'preview-target', 'sync-at', 'sync-warning', 'portal-boot-err-msg']) $('#' + id).replaceChildren();
+    'preview-target', 'sync-warning', 'portal-boot-err-msg']) $('#' + id).replaceChildren();
   shop?.reset();
   view = 'service';
   delete state.firstPage;
@@ -278,7 +293,6 @@ async function boot() {
       }
       const first = !state.snap;
       if (first) state.selectedTenantId = snap.tenantId || '';
-      state.syncedAt = clock.now();
       state.snap = snap;
       showView('app');
       render(true);
@@ -286,7 +300,6 @@ async function boot() {
     },
     onStatusChange(status) {
       const health = snapshotFreshness(status);
-      $('#sync-at').textContent = health.stale ? `${health.badge} · 最近更新 ${health.lastSyncedAt ? timeText(state.syncedAt) : '—'}` : '';
       $('#sync-warning').hidden = !health.banner;
       $('#sync-warning').textContent = health.banner;
     },
@@ -395,49 +408,50 @@ function resetScope() {
   if (s) $('#toast-region').replaceChildren();
   modal.forceClose();
   for (const id of ['portal-content', 'portal-budgets', 'portal-history', 'pu-summary', 'pu-trend',
-    'pu-breakdown', 'pu-sub', 'check-result', 'snapshot-result']) $('#' + id).replaceChildren();
+    'pu-breakdown', 'pu-sub']) $('#' + id).replaceChildren();
   for (const id of ['portal-usage', 'portal-budgets', 'portal-history']) $('#' + id).hidden = true;
-  $('#btn-portal-refresh').disabled = false;
+  setBusy($('#btn-portal-refresh'), false);
 }
 
+// The button itself says that it works and that it is done. Words are for what
+// could not be read.
 async function manualRefresh() {
   if (view !== 'service') shop.show(view);
   const s = state.scope;
   if (!s) { await poller.refresh(); return; }
   if (s.refreshing) return;
   s.refreshing = true;
-  $('#btn-portal-refresh').disabled = true;
+  const btn = $('#btn-portal-refresh');
+  setBusy(btn, true);
   loadUsage(s);
   if (state.context.mode === 'pool_managed') loadHistory(s, s.offset);
-  const check = $('#check-result');
-  check.className = '';
-  $('#snapshot-result').textContent = '';
-  try {
-    if (state.context.tenant.userKind === 'exclusive') {
-      check.textContent = '独享账号仅同步服务端已有读数';
-    } else {
-      check.textContent = '正在核对此用户的账号额度…';
-      const response = await checkTenantUsage(s.tenantId, s.controller.signal);
-      if (s !== state.scope) return;
-      const result = batchResult(response);
-      check.textContent = result.message;
-      if (result.warning) check.className = 'form-error';
+  let problem = '';
+  if (state.context.tenant.userKind !== 'exclusive') {
+    try {
+      problem = batchResult(await checkTenantUsage(s.tenantId, s.controller.signal));
+    } catch (err) {
+      problem = '额度没有更新：' + err.message;
     }
-  } catch (err) {
     if (s !== state.scope) return;
-    check.className = 'form-error';
-    check.textContent = '查额失败 · ' + err.message;
-  } finally {
-    if (s === state.scope) {
-      s.refreshing = false;
-      $('#snapshot-result').textContent = '正在读取快照…';
-      const result = await poller.refresh();
-      if (s === state.scope) {
-        $('#snapshot-result').textContent = result.adopted ? '快照已更新' : '快照未更新，请重试';
-        $('#btn-portal-refresh').disabled = false;
-      }
-    }
   }
+  s.refreshing = false;
+  const result = await poller.refresh();
+  if (s !== state.scope) return;
+  setBusy(btn, false);
+  if (!result.adopted) toast('刷新失败，请稍后重试', 'error');
+  else if (problem) toast(problem, 'error');
+  else done(btn);
+}
+
+/** The icon of a button turns into a tick for a moment. */
+function done(btn) {
+  const use = $('use', btn);
+  if (!use || btn.dataset.done) return;
+  const icon = use.getAttribute('href');
+  const show = href => { use.setAttribute('href', href); pop(use.parentElement); };
+  btn.dataset.done = 'true';
+  show('#i-check');
+  setTimeout(() => { delete btn.dataset.done; show(icon); }, 1200);
 }
 
 // Latest-ending binding first; permanent bindings ('' expiry) win.
@@ -517,9 +531,17 @@ const panels = new WeakMap();
 function replacePanel(root, html) {
   if (root.firstChild && panels.get(root) === html) return;
   panels.set(root, html);
-  const key = focusKey(root);
-  const scroll = [...root.querySelectorAll('.table-wrap')].map(el => el.scrollLeft);
-  root.innerHTML = html;
+  const key = focusKey(root), focused = document.activeElement;
+  morph(root, html, labelCells);
+  if (!key || $('#portal-modal').open || document.activeElement === focused) return;
+  const target = $(key, root);
+  if (target && !target.disabled) { target.focus({ preventScroll: true }); return; }
+  const title = $('h2', root);
+  if (!title) return;
+  title.tabIndex = -1;
+  title.focus({ preventScroll: true });
+}
+function labelCells(root) {
   for (const table of root.querySelectorAll('.portal-rows')) {
     const labels = [...table.tHead.rows[0].cells].map(cell => cell.textContent);
     for (const row of table.tBodies[0].rows) {
@@ -531,18 +553,6 @@ function replacePanel(root, html) {
         cell.prepend(label);
       }
     }
-  }
-  root.querySelectorAll('.table-wrap').forEach((el, i) => { el.scrollLeft = scroll[i] || 0; });
-  if (!key || $('#portal-modal').open) return;
-  const target = $(key, root);
-  if (target && !target.disabled) target.focus({ preventScroll: true });
-  else {
-    const title = $('h2', root);
-    if (title) {
-      title.tabIndex = -1;
-      title.focus({ preventScroll: true });
-    }
-    toast('原操作已不可用，请核对最新状态');
   }
 }
 
@@ -676,7 +686,7 @@ function drawBudgets(s) {
   const html = s.budget ? renderPortalBudgets(s.budget, state.context) : '';
   const error = s.budgetError || s.eligibilityError;
   const content = (error ? '<p class="budget-notice" role="alert">个人额度或操作资格核对失败，请刷新。下方如有数据为上次结果。</p>' : '') + html;
-  if (content !== s.budgetHTML) panel.innerHTML = s.budgetHTML = content;
+  if (content !== s.budgetHTML) morph(panel, s.budgetHTML = content);
   panel.hidden = !error && !html;
 }
 
@@ -806,10 +816,9 @@ function drawContent(s) {
     grantsByDev.get(g.deviceId).push(g);
   }
   const accountsHTML = showExclusive ? exclusivePortal(exclusive, clock, shown.tenant, !!s.change, shown.devices) : snap.mode === 'pool_free' ? `
-    <section class="panel">
+    <section class="panel" data-key="pools">
       <div class="panel__head">
         <h2 class="panel__title">我的号池</h2>
-        <span class="field__hint">${snap.activePools.length} 个有效</span>
       </div>
       ${snap.pools.length === 0
         ? `<div class="empty"><div class="empty__title">暂未开通号池</div><div class="empty__desc">请联系管理员开通账号池。</div></div>`
@@ -817,7 +826,7 @@ function drawContent(s) {
             ${snap.pools.map((b) => {
               const { label, cls } = poolExpiry(b);
               const members = snap.accounts.filter(a => a.poolIds.includes(b.poolId));
-              return `<div class="pool-card ${b.expired ? 'is-expired' : ''}">
+              return `<div class="pool-card ${b.expired ? 'is-expired' : ''}" data-key="${esc(b.poolId)}">
                 <div class="pool-card__head">
                   <span class="pool-card__name">${esc(b.poolName)}</span>
                   <span class="badge ${cls}">${esc(label)}</span>
@@ -831,9 +840,9 @@ function drawContent(s) {
           </div>`}
     </section>
 
-    <section class="panel">
+    <section class="panel" data-key="accounts">
       <div class="panel__head">
-        <h2 class="panel__title">账号 · 可见 ${choices.size} 个</h2>
+        <h2 class="panel__title">账号 · ${choices.size} 个</h2>
         <button type="button" class="btn btn--primary btn--sm" ${active ? 'data-p-action="grant"' : 'data-open-download'} ${active && ![...choices.values()].includes('') ? 'disabled' : ''}>${active ? '分配授权' : '接入设备'}</button>
       </div>
       ${snap.accounts.length === 0
@@ -845,7 +854,7 @@ function drawContent(s) {
               const mm = ['leased', 'shared'].includes(a.mode) ? { label: '已分配', cls: 'badge--brand' } : portalAccountModeMeta(a.mode);
               const hm = portalHealthMeta(accountFreshness(a, clock).healthStatus);
               const reason = choices.get(a.id);
-              return `<div class="acc-tile">
+              return `<div class="acc-tile" data-key="${esc(a.id)}">
                 <div class="acc-tile__head">
                   <div>
                     <div class="cell-main">${esc(a.email || a.label)}</div>
@@ -870,7 +879,7 @@ function drawContent(s) {
 
 ` : renderMyAccount(snap);
   const grantsHTML = !showExclusive && snap.mode === 'pool_free' ? `
-    <section class="panel">
+    <section class="panel" data-key="grants">
       <div class="panel__head">
         <h2 class="panel__title">已分配授权</h2>
       </div>
@@ -879,7 +888,7 @@ function drawContent(s) {
         : `<div class="table-wrap"><table class="portal-rows">
             <thead><tr><th>设备</th><th>账号</th><th>状态</th><th>剩余</th><th class="actions-heading">操作</th></tr></thead>
             <tbody>
-              ${snap.grants.map((g) => `<tr>
+              ${snap.grants.map((g) => `<tr data-key="${esc(g.id)}">
                 <td>
                   <div class="cell-main cell-status">
                     <span class="dot ${g.deviceOnline ? 'dot--online' : 'dot--offline'}"></span>
@@ -908,7 +917,7 @@ function drawContent(s) {
 
 ` : '';
   const devicesHTML = `
-    <section class="panel">
+    <section class="panel" data-key="devices">
       <div class="panel__head">
         <h2 class="panel__title">设备</h2>
       </div>
@@ -930,8 +939,8 @@ function drawContent(s) {
                 const ai = d.appInfo || {};
                 const envStr = [ai.desktopAppName && `${ai.desktopAppName} ${ai.desktopAppVersion || ''}`.trim(), ai.codexCliVersion && `CLI ${ai.codexCliVersion}`].filter(Boolean).join(' · ');
                 const dotCls = d.status === 'revoked' ? 'dot--revoked' : d.hosting ? 'dot--online' : 'dot--offline';
-                return `<tr>
-                  <td><div class="cell-main">${esc(formatDeviceLabel(d, snap.devices))}</div><div class="cell-sub">${esc(d.os || '?')}/${esc(d.arch || '?')}</div></td>
+                return `<tr data-key="${esc(d.id)}">
+                  <td><div class="cell-main">${esc(formatDeviceLabel(d, snap.devices))}</div><div class="cell-sub">${esc(fmtSystem(d))}</div></td>
                   <td><span class="dot ${dotCls}"></span> ${esc(describeDeviceStatus(d).label)}${showExclusive ? exclusiveDetail(d, s) : ''}</td>
                   <td data-label="环境">${envStr ? esc(envStr) : '<span class="muted">—</span>'}</td>
                   ${showExclusive ? `<td data-label="选择的账号">${d.status === 'active' ? exclusiveSelect(d, exclusive, clock, !!s.change, snap.devices) : '<span class="muted">—</span>'}</td>` : `<td data-label="授权">${activeG ? `${esc(activeG.accountEmail || activeG.accountLabel)}${standbyCount > 0 ? ` · +${standbyCount}` : ''}` : standbyCount > 0 ? `<span class="muted">待命 ${standbyCount}</span>` : '<span class="muted">—</span>'}</td>`}
@@ -978,11 +987,11 @@ function renderQuotaCards({ tenant, devices, grants }, compact) {
   const top = (label, value) => `<div class="quota-card__top"><span class="quota-card__label">${label}</span>
       <span class="quota-card__num">${value}</span></div>`;
   const rest = [counts.standby && `待命 ${counts.standby}`, counts.returning && `归还中 ${counts.returning}`, pending && `待核对 ${pending}`].filter(Boolean);
-  return `<section class="quota-cards">
+  return `<section class="quota-cards" data-key="summary">
     <div class="quota-card">${renderDeviceCapacity(active.length, tenant.maxDevices)}
       ${revoked ? `<div class="quota-card__hint">已吊销 ${revoked} 台</div>` : ''}</div>
-    <div class="quota-card">${top('托管已连接', hosting)}
-      <div class="quota-card__hint"><span class="dot ${hosting ? 'dot--online' : 'dot--offline'}"></span>${recent ? `另有 ${recent} 台最近 45 秒有联系，未托管` : hosting ? '设备在线' : '暂无在线设备'}</div></div>
+    <div class="quota-card">${top('托管中', hosting)}
+      <div class="quota-card__hint"><span class="dot ${hosting ? 'dot--online' : 'dot--offline'}"></span>${recent ? `另有 ${recent} 台在线，未托管` : hosting ? '设备在线' : '暂无在线设备'}</div></div>
     ${compact ? '' : `<div class="quota-card">${top('生效授权', counts.active)}
       <div class="quota-card__hint">${rest.join(' · ') || `未结束 ${counts.total}`}</div></div>`}
   </section>`;
@@ -992,15 +1001,14 @@ function renderMyAccount(snap) {
   const a = snap.accounts[0];
   const managed = snap.mode === 'pool_managed';
   const poolsHTML = managed && snap.pools.length > 0 ? `
-    <section class="panel">
+    <section class="panel" data-key="pools">
       <div class="panel__head">
         <h2 class="panel__title">我的号池</h2>
-        <span class="field__hint">${snap.activePools.length} 个有效</span>
       </div>
       <div class="portal-pool-grid">
         ${snap.pools.map((b) => {
           const { label, cls } = poolExpiry(b);
-          return `<div class="pool-card ${b.expired ? 'is-expired' : ''}">
+          return `<div class="pool-card ${b.expired ? 'is-expired' : ''}" data-key="${esc(b.poolId)}">
             <div class="pool-card__head">
               <span class="pool-card__name">${esc(b.poolName)}</span>
               <span class="badge ${cls}">${esc(label)}</span>
@@ -1021,7 +1029,7 @@ function renderMyAccount(snap) {
     const emptyDesc = managed && snap.activePools.length === 0
       ? '<div class="empty__desc">请联系管理员开通或续期，已登记设备不受影响。</div>'
       : '';
-    return `${poolsHTML}<section class="panel">
+    return `${poolsHTML}<section class="panel" data-key="mine">
       <div class="panel__head"><h2 class="panel__title">我的账号</h2>${swapBtn}</div>
       <div class="empty"><div class="empty__title" ${managed && snap.activePools.length ? 'id="managed-empty"' : ''}>${emptyTitle}</div>${emptyDesc}</div>
     </section>`;
@@ -1030,7 +1038,7 @@ function renderMyAccount(snap) {
   const footParts = a.quotaUpdatedAt ? ['上次查额 ' + fmtDateTime(a.quotaUpdatedAt)] : [];
   if (managed && a.poolName) footParts.push(`${a.poolName} · ${countdownText(a.availableUntil, clock)}`);
   if (a.healthStatus === 'rate_limited' && a.rateLimitResetAt) footParts.push(`限流恢复：${countdownText(a.rateLimitResetAt, clock)}`);
-  return `${poolsHTML}<section class="panel">
+  return `${poolsHTML}<section class="panel" data-key="mine">
     <div class="panel__head"><h2 class="panel__title">我的账号</h2>${swapBtn}</div>
     <div class="account-hero">
       <div class="account-hero__id">
@@ -1053,7 +1061,6 @@ function renderMyAccount(snap) {
 async function loadHistory(s, offset) {
   const section = $('#portal-history');
   const token = s.history.next(offset);
-  section.hidden = false;
   section.setAttribute('aria-busy', 'true');
   const limit = 20;
   const page = (n, label) => `<button type="button" class="btn btn--sm" data-offset="${n}">${label}</button>`;
@@ -1063,14 +1070,14 @@ async function loadHistory(s, offset) {
     const rows = (items || []).filter(r => r.tenantId === s.tenantId);
     s.offset = offset;
     if (!offset) s.pendingSwap = rows.some(r => r.status === 'pending');
-    replacePanel(section, `<div class="panel__head"><h2 class="panel__title">换号记录 · 共 ${fmtExactInt(total)} 条</h2>
-      <span>待处理优先，其余按时间倒序 · 第 ${1 + offset / limit} 页</span>
+    section.hidden = !total;
+    replacePanel(section, `<div class="panel__head"><h2 class="panel__title">换号记录 · ${fmtExactInt(total)}</h2>
       ${offset ? page(offset - limit, '上一页') : ''}${offset + limit < total ? page(offset + limit, '下一页') : ''}</div>
       <div class="table-wrap"><table class="portal-rows">
       <thead><tr><th>申请时间</th><th>原账号 → 新账号</th><th>申请原因</th><th>状态</th><th>管理员处理意见</th></tr></thead>
       <tbody>${rows.map(r => {
         const status = swapStatusMeta(r.status);
-        return `<tr class="${r.status === 'pending' ? 'pending-swap' : ''}">
+        return `<tr data-key="${esc(r.id)}" class="${r.status === 'pending' ? 'pending-swap' : ''}">
           <td>${fmtDateTime(r.createdAt)}</td>
           <td>${esc(r.oldAccountLabel || '—')} → ${esc(r.newAccountLabel || '—')}</td>
           <td>${esc(r.reason || '未填写')}</td><td><span class="badge ${status.cls}">${esc(status.label)}</span></td>
@@ -1081,6 +1088,7 @@ async function loadHistory(s, offset) {
   } catch (err) {
     if (s.history.isCurrent(token)) {
       panels.delete(section);
+      section.hidden = false;
       section.innerHTML = `<div class="panel__head">换号记录读取失败 ${page(offset, '重试')}</div>`;
     }
   } finally {
@@ -1311,7 +1319,7 @@ async function saveExclusive(control) {
       if (deviceId) await api.setExclusiveCurrent(payload.cardId, deviceId, tenantId, { signal });
       else await api.setExclusiveAutoSwitch(payload.enabled, tenantId, { signal });
       if (s !== state.scope) return;
-      if (deviceId) s.switches.set(deviceId, { id: payload.cardId, at: timeText(clock.now()) });
+      if (deviceId) s.switches.set(deviceId, { id: payload.cardId, at: fmtTime(clock.now()) });
       const result = await poller.refresh(true);
       if (!result.adopted) s.savedChoice = change;
       return result;
@@ -1366,7 +1374,7 @@ export function downloadHTML(rel, hint) {
 }
 
 async function openDownloadModal(trigger) {
-  const task = openModal('客户端下载', '<div class="dl-loading muted">正在获取版本信息…</div>', '', trigger, { compact: true });
+  const task = openModal('客户端下载', '<div class="dl-loading muted is-late">正在获取版本信息…</div>', '', trigger, { compact: true });
   if (!task) return;
   const ua = navigator.userAgentData;
   const hint = { platform: ua?.platform || navigator.platform, userAgent: navigator.userAgent };
@@ -1382,6 +1390,7 @@ async function openDownloadModal(trigger) {
   modal.update(task, () => {
     const body = $('#pm-body');
     body.innerHTML = downloadHTML(rel, hint);
+    refresh(body);
     const options = [...body.querySelectorAll('[data-dl-index]')];
     for (const option of options) {
       option.onclick = () => {
@@ -1389,7 +1398,10 @@ async function openDownloadModal(trigger) {
           el.classList.toggle('is-active', el === option);
           el.setAttribute('aria-pressed', String(el === option));
         }
-        for (const el of body.querySelectorAll('[data-dl-target]')) el.hidden = el.dataset.dlTarget !== option.dataset.dlIndex;
+        for (const el of body.querySelectorAll('[data-dl-target]')) {
+          el.hidden = el.dataset.dlTarget !== option.dataset.dlIndex;
+          if (!el.hidden) refresh(el);
+        }
       };
     }
   });
@@ -1425,11 +1437,14 @@ function loadUsage(s) {
   s.loadingReport = true;
   const trend = $('#pu-trend');
   const open = $('details', trend)?.open;
-  $('#pu-sub').textContent = '正在读取…';
-  for (const el of [$('#pu-summary'), trend, $('#pu-breakdown')]) el.replaceChildren();
+  // The old numbers stay in place, dimmed, until the new ones are here.
+  const parts = [$('#pu-summary'), trend, $('#pu-breakdown')];
+  const stale = on => { for (const el of parts) el.classList.toggle('is-stale', on); };
+  stale(!!trend.firstChild);
   s.report.load(s, s.days, s.by, clock.now(), (data, buckets) => {
     s.reportAt = clock.now();
     s.loadingReport = false;
+    stale(false);
     if (data.available === false) {
       s.data = null;
       $('#pu-sub').textContent = '';
@@ -1440,13 +1455,22 @@ function loadUsage(s) {
     }
     s.data = data;
     $('#pu-sub').textContent = `${buckets[0]} 至 ${buckets.at(-1)}`;
-    $('#pu-summary').innerHTML = usageSummaryHTML(data);
+    // Nothing was used: one line says it, not four zeros and two empty tables.
+    const none = !usageTotals(data.summary.formal).eventCount && !usageTotals(data.summary.estimated).eventCount;
+    for (const el of document.querySelectorAll('.usage-portal__bar, #pu-breakdown')) el.hidden = none;
+    if (none) {
+      $('#pu-summary').innerHTML = '<div class="empty">这段时间还没有用量</div>';
+      trend.replaceChildren();
+      return;
+    }
+    morph($('#pu-summary'), usageSummaryHTML(data));
     const daily = data.daily.length ? data.daily : [{ bucket: buckets[0] }];
     trend.innerHTML = renderUsageTrendChart(daily, { buckets, granularity: 'day', showEstimated: true });
     if (open && $('details', trend)) $('details', trend).open = true;
     drawBreakdown(s);
   }, err => {
     s.loadingReport = false;
+    stale(false);
     s.data = null;
     $('#pu-sub').textContent = '';
     $('#pu-summary').innerHTML = retryHTML('report', err);
@@ -1476,13 +1500,13 @@ function drawBreakdown(s) {
   const dim = { device: '设备', account: '账号', model: '模型' }[s.by];
   const rows = s.data.breakdown;
   const total = usageTotals(s.data.summary.formal).observedTotal;
-  const html = rows.length ? `<div class="table-scroll" tabindex="0" role="region" aria-label="按${dim}分布，可横向滚动">
+  const html = rows.length ? `<div class="table-scroll" data-key="${s.by}" tabindex="0" role="region" aria-label="按${dim}分布，可横向滚动">
     <table><thead><tr><th>${dim}</th><th>正式总量 / 占比</th><th>输入 / 非缓存 / 缓存读 / 缓存写</th>
     <th>输出 / 其中推理</th><th>请求次数</th><th>另列估算</th></tr></thead><tbody>
     ${rows.map(row => {
       const f = usageTotals(row.formal);
       const name = s.by === 'device' ? deviceName(row.key, row.label) : row.label || '—';
-      return `<tr><th scope="row">${esc(name)}${row.subLabel && !row.deleted ? '<div class="cell-sub">' + esc(row.subLabel) + '</div>' : ''}</th>
+      return `<tr data-key="${esc(row.key)}"><th scope="row">${esc(name)}${row.subLabel && !row.deleted ? '<div class="cell-sub">' + esc(row.subLabel) + '</div>' : ''}</th>
         <td>${fmtExactInt(f.observedTotal)} · ${esc(fmtRatio(f.observedTotal, total))}</td>
         <td>${[f.input, f.nonCachedInput, f.cachedInput, f.cacheWriteInput].map(fmtExactInt).join(' / ')}</td>
         <td>${fmtExactInt(f.output)} / ${fmtExactInt(f.reasoningOutput)}</td>
@@ -1490,15 +1514,7 @@ function drawBreakdown(s) {
     }).join('')}</tbody></table></div>` : '<div class="empty">所选范围内暂无记录</div>';
   if (s.breakdownHTML === html && root.firstChild) return;
   s.breakdownHTML = html;
-  const old = $('.table-scroll', root);
-  const scroll = old?.scrollLeft || 0;
-  const focused = old === document.activeElement;
-  root.innerHTML = html;
-  const table = $('.table-scroll', root);
-  if (table) {
-    table.scrollLeft = scroll;
-    if (focused) table.focus({ preventScroll: true });
-  }
+  morph(root, html);
 }
 
 if (typeof document !== 'undefined') startPortal();

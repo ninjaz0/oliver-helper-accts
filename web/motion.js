@@ -1,0 +1,261 @@
+// Motion shared by the portal, the console and the desktop client. Durations and
+// curves live in tokens.css only, see docs/motion.md. Everything here explains a
+// change that has already happened: no caller waits for an animation, and one
+// that is interrupted goes on from where it is.
+const page = globalThis.document?.documentElement;
+const reduced = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)');
+
+/** Nothing moves: no browser, reduced motion, or the first frame of a window. */
+export const still = () => !page?.animate || !!reduced?.matches || page.classList.contains('is-booting');
+
+let tokens;
+/** WAAPI timing from the tokens. step 1: colour, 2: selection and entrance, 3: size. */
+export function timing(step = 2, curve = 'decel') {
+  tokens ??= getComputedStyle(page);
+  return { duration: parseFloat(tokens.getPropertyValue('--dur-' + step)) || 0, easing: tokens.getPropertyValue('--ease-' + curve).trim() || 'ease' };
+}
+
+const animate = (el, frames, step, curve, extra) => still() || !el?.animate ? null : el.animate(frames, { ...timing(step, curve), ...extra });
+
+/** Something new, coming from x, y pixels away. */
+export const enter = (el, { x = 0, y = 0 } = {}, step = 2) =>
+  animate(el, [{ opacity: 0, transform: `translate(${x}px, ${y}px)` }, { opacity: 1, transform: 'none' }], step);
+
+/** The same place says something else now. */
+export const refresh = (el) => animate(el, [{ opacity: 0 }, { opacity: 1 }], 1, 'standard');
+
+/** An icon that turned into another one. */
+export const pop = (el) => animate(el, [{ opacity: 0, transform: 'scale(.6)' }, { opacity: 1, transform: 'none' }], 2);
+
+/** A number that went up comes from below, one that went down from above. */
+export function tick(el, was, now) {
+  const number = text => parseFloat(String(text).replace(/[^\d.-]/g, ''));
+  const up = number(now) >= number(was);
+  return animate(el, [{ opacity: 0, transform: `translateY(${up ? 6 : -6}px)` }, { opacity: 1, transform: 'none' }], 2);
+}
+
+/** Runs change, then lets everything that kept its key slide to its new place. */
+export function flip(root, change, selector = '[data-key]') {
+  const items = () => still() ? [] : [...root.querySelectorAll(selector)].slice(0, 80);
+  const seen = r => r.bottom > 0 && r.top < innerHeight;
+  const old = new Map(items().map(el => [el, el.getBoundingClientRect()]));
+  change();
+  const moved = new Map();
+  for (const el of items()) {
+    const from = old.get(el);
+    if (!from) continue;
+    for (const a of el.getAnimations()) if (a.id === 'flip') a.cancel();
+    const to = el.getBoundingClientRect(), outer = moved.get(el.parentElement?.closest(selector)) || [0, 0];
+    const d = [from.left - to.left, from.top - to.top], x = d[0] - outer[0], y = d[1] - outer[1];
+    moved.set(el, d);
+    if ((Math.abs(x) > 1 || Math.abs(y) > 1) && (seen(from) || seen(to))) {
+      animate(el, [{ transform: `translate(${x}px, ${y}px)` }, { transform: 'none' }], 3, 'standard', { id: 'flip' });
+    }
+  }
+}
+
+// ---------- drawing HTML into what is there already ----------
+
+const ticking = '.quota-card__num, .kpi-card__value, .nav__count, .nav__alert, .shop-balance .num';
+const keyOf = node => node.nodeType === 1 ? node.dataset?.key || node.id || '' : '';
+const alike = (a, b) => a.nodeType === b.nodeType && (a.nodeType !== 1 ||
+  a.nodeName === b.nodeName && keyOf(a) === keyOf(b) && a.classList[0] === b.classList[0] && a.type === b.type);
+
+// What the page shows by itself is updated. What somebody has typed, ticked,
+// chosen or unfolded stays theirs until the page changes the same thing.
+function patchElement(el, next) {
+  if (el.dataset?.busy) return;
+  const field = el.nodeName === 'INPUT' || el.nodeName === 'TEXTAREA';
+  const was = field ? el.defaultChecked : el.nodeName === 'SELECT' ? chosen(el) : null;
+  for (const { name } of [...el.attributes]) {
+    if (!next.hasAttribute(name) && !(name === 'open' && el.nodeName === 'DETAILS')) el.removeAttribute(name);
+  }
+  for (const { name, value } of [...next.attributes]) {
+    if (el.getAttribute(name) !== value && !(name === 'open' && el.nodeName === 'DETAILS')) el.setAttribute(name, value);
+  }
+  if (el.nodeName === 'TEXTAREA') {
+    if (el.defaultValue !== next.defaultValue) el.defaultValue = next.defaultValue;
+    return;
+  }
+  if (field && was !== next.defaultChecked) el.checked = next.defaultChecked;
+  patchChildren(el, next);
+  if (el.nodeName === 'SELECT' && was !== chosen(next)) el.value = chosen(next);
+}
+const chosen = select => ([...select.options].find(o => o.defaultSelected) || select.options[0])?.value;
+
+function patchChildren(parent, next) {
+  const wanted = [...next.childNodes], keys = new Set(wanted.map(keyOf).filter(Boolean));
+  const keyed = new Map([...parent.childNodes].filter(keyOf).map(node => [keyOf(node), node]));
+  const filled = !!parent.firstChild;
+  let at = parent.firstChild;
+  for (const node of wanted) {
+    while (at && keyOf(at) && !keys.has(keyOf(at))) { const gone = at; at = at.nextSibling; gone.remove(); }
+    const key = keyOf(node), found = key ? keyed.get(key) : at;
+    if (found && alike(found, node)) {
+      if (found === at) at = at.nextSibling;
+      else parent.insertBefore(found, at);
+      if (node.nodeType === 1) patchElement(found, node);
+      else if (found.nodeValue !== node.nodeValue) {
+        const old = found.nodeValue, holder = found.parentElement;
+        found.nodeValue = node.nodeValue;
+        if (old.trim() && holder?.matches(ticking)) tick(holder, old, node.nodeValue);
+      }
+    } else {
+      parent.insertBefore(node, at);
+      if (filled && node.nodeType === 1) enter(node);
+    }
+  }
+  while (at) { const gone = at; at = at.nextSibling; gone.remove(); }
+}
+
+/**
+ * Draws html into root and touches only what differs, so that focus, selection,
+ * an open list, a half filled field and a running transition survive a redraw.
+ * Repeated blocks need a data-key. prepare completes the new content first.
+ */
+export function morph(root, html, prepare) {
+  if (!globalThis.HTMLTemplateElement || !(root instanceof Element) || !root.firstChild) {
+    root.innerHTML = html;
+    prepare?.(root);
+    return;
+  }
+  const next = document.createElement('template');
+  next.innerHTML = html;
+  prepare?.(next.content);
+  patchChildren(root, next.content);
+}
+
+// ---------- selection ----------
+
+const choices = '.segmented__item, .nav__item';
+const groups = '.segmented, .nav';
+const slides = new WeakMap(); // group: { el, box, from, run }
+const boxOf = el => [el.offsetLeft, el.offsetTop, el.offsetWidth, el.offsetHeight];
+
+function current(slide) {
+  const p = slide.run?.playState === 'running' ? slide.run.effect.getComputedTiming().progress ?? 1 : 1;
+  return slide.box.map((v, i) => slide.from ? slide.from[i] + (v - slide.from[i]) * p : v);
+}
+
+function glide(group, el, before) {
+  if (!el.offsetParent) { slides.delete(group); return; }
+  const old = before || slides.get(group), box = boxOf(el);
+  const slide = { el, box };
+  slides.set(group, slide);
+  if (!old || old.el === el) return;
+  const from = current(old), [x, y, w, h] = from;
+  old.run?.cancel();
+  slide.from = from;
+  slide.run = animate(el, [{ transform: `translate(${x - box[0]}px, ${y - box[1]}px)`, width: w + 'px', height: h + 'px' },
+    { transform: 'none', width: box[2] + 'px', height: box[3] + 'px' }], 2, 'standard', { pseudoElement: '::before' });
+}
+
+// The highlight belongs to the group: it slides from one choice to the next,
+// also when the group itself was drawn again.
+function watchChoices() {
+  new MutationObserver((records) => {
+    const gone = new Map();
+    for (const r of records) {
+      for (const node of r.removedNodes) {
+        if (node.nodeType !== 1) continue;
+        for (const group of [node, ...node.querySelectorAll(groups)]) if (group.id && slides.has(group)) gone.set(group.id, slides.get(group));
+      }
+    }
+    for (const r of records) {
+      if (r.type === 'attributes') {
+        const el = r.target;
+        if (!el.isConnected || !el.matches(choices)) continue;
+        const group = el.closest(groups), had = / is-active /.test(` ${r.oldValue} `), has = el.classList.contains('is-active');
+        if (!group || had === has) continue;
+        if (had && !slides.has(group)) slides.set(group, { el, box: boxOf(el) });
+        if (has) glide(group, el);
+      }
+      for (const node of r.addedNodes) {
+        if (node.nodeType !== 1 || !node.isConnected) continue;
+        for (const group of [node, ...node.querySelectorAll(groups)]) {
+          const el = group.matches(groups) && group.querySelector('.is-active');
+          if (el) glide(group, el, gone.get(group.id));
+        }
+      }
+    }
+  }).observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['class'], attributeOldValue: true });
+}
+
+// ---------- size ----------
+
+/** A box whose height follows its content. Resizing the window stays direct. */
+export function fluid(el) {
+  if (!globalThis.ResizeObserver || !el?.animate) return;
+  let height = 0, goal = 0, run = null;
+  const closed = () => el.nodeName === 'DIALOG' && !el.open;
+  new ResizeObserver(() => { if (!run) height = closed() ? 0 : el.offsetHeight; }).observe(el);
+  new MutationObserver(() => {
+    if (closed()) { run?.cancel(); run = null; height = 0; return; }
+    const from = run ? el.offsetHeight : height, time = run?.currentTime;
+    run?.cancel();
+    const to = el.offsetHeight;
+    if (run && to === goal) { run.play(); run.currentTime = time; return; }
+    run = null;
+    height = goal = to;
+    if (!from || !to || Math.abs(to - from) < 2) return;
+    const mine = run = animate(el, [{ height: from + 'px' }, { height: to + 'px' }], 3, 'standard');
+    if (!mine) return;
+    el.dataset.fluid = '';
+    mine.onfinish = () => {
+      if (run !== mine) return;
+      run = null;
+      height = el.offsetHeight;
+      delete el.dataset.fluid;
+    };
+  }).observe(el, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['hidden', 'open'] });
+}
+
+/** Once for a page of the portal or the console. */
+export function startMotion() {
+  if (!globalThis.MutationObserver || !page?.animate) return;
+  for (const group of document.querySelectorAll(groups)) {
+    const el = group.querySelector('.is-active');
+    if (el?.offsetParent) glide(group, el);
+  }
+  watchChoices();
+  for (const el of document.querySelectorAll('dialog.modal, .auth-card')) fluid(el);
+}
+
+// ---------- elements that are built anew (desktop client) ----------
+
+const look = (el) => {
+  const s = getComputedStyle(el);
+  return { el, bg: s.backgroundColor, ink: s.color, text: el.textContent, icon: el.querySelector('use')?.getAttribute('href') };
+};
+
+/**
+ * Runs a redraw that replaces its elements. What kept its data-fkey goes on
+ * from how it looked, and what was not there before appears.
+ */
+export function carry(root, draw) {
+  if (still() || !root.isConnected) return draw();
+  const parts = () => root.querySelectorAll('[data-fkey], [data-part]');
+  const name = el => el.dataset.fkey || el.dataset.part;
+  const old = new Map([...parts()].map(el => [name(el), look(el)])), bars = new Map([...root.querySelectorAll('progress[data-bar]')].map(el => [el.dataset.bar, el.value]));
+  const filled = !!root.firstElementChild;
+  const result = draw();
+  for (const el of parts()) {
+    const was = old.get(name(el));
+    if (!was) { if (filled && 'enter' in el.dataset) enter(el); continue; }
+    if (was.el === el) continue;
+    const now = look(el);
+    if (was.bg !== now.bg || was.ink !== now.ink) {
+      animate(el, [{ backgroundColor: was.bg, color: was.ink }, { backgroundColor: now.bg, color: now.ink }], 2, 'standard');
+    }
+    if (was.icon !== now.icon) pop(el.querySelector('svg'));
+    else if (was.text !== now.text && 'part' in el.dataset) refresh(el);
+  }
+  for (const bar of root.querySelectorAll('progress[data-bar]')) {
+    const from = bars.get(bar.dataset.bar), to = bar.value;
+    if (from === undefined || from === to) continue;
+    bar.value = from;
+    void bar.offsetWidth;
+    bar.value = to;
+  }
+  return result;
+}

@@ -16,8 +16,8 @@ export function formatDeviceLabel(dev, allDevices = [], { dangerous = false } = 
 
 export function describeDeviceStatus(dev) {
   const revoked = dev.status === 'revoked' || dev.exclusiveDeliveryState === 'revoked';
-  const connection = revoked ? '已吊销' : dev.hosting ? '托管已连接' :
-    dev.online ? '最近 45 秒有联系，未托管' : '离线';
+  const connection = revoked ? '已吊销' : dev.hosting ? '在线 · 托管中' :
+    dev.online ? '在线 · 未托管' : '离线';
   const local = ({
     stopped_cleanup: '云端已停用，本机待清理', cleanup: '本机待清理',
     switching: '等待切换', conflict: '本机登录待核对', unconfirmed: '本机状态未确认',

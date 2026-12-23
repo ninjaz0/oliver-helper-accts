@@ -50,13 +50,16 @@ export function countdownText(until, clock = Date) {
   return hours < 48 ? `剩 ${hours} 小时 ${minutes % 60} 分` : `剩 ${Math.floor(hours / 24)} 天 ${hours % 24} 小时`;
 }
 
+const fmtClock = at => new Date(at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+
 export function snapshotFreshness(status, now = Date.now(), staleMs = 24000) {
   const { lastSyncedAt, consecutiveFailures = 0, offline = false } = status;
   const age = lastSyncedAt == null ? Infinity : now - lastSyncedAt;
   const stale = !!status.stale || offline || consecutiveFailures > 0 || age >= staleMs || age < 0;
   const badge = lastSyncedAt == null ? '尚未同步' : stale ? '快照已过期' : '已同步';
-  const problem = offline ? '连接已中断' : consecutiveFailures ? `连续 ${consecutiveFailures} 次同步失败` : '等待同步';
-  const banner = stale ? `${problem}。${lastSyncedAt == null ? '暂无快照' : '当前显示上次快照，额度及设备状态待复核'}，请刷新。` : '';
+  // The page tries again by itself. One failed read is not worth a word.
+  const told = offline || consecutiveFailures > 1 || age >= staleMs || age < 0;
+  const banner = !told ? '' : `${offline ? '网络已断开' : '暂时连不上服务器'}，正在自动重试。${lastSyncedAt == null ? '' : `下面是 ${fmtClock(lastSyncedAt)} 的内容。`}`;
   return { badge, banner, stale, offline, lastSyncedAt };
 }
 

@@ -117,9 +117,9 @@ test('quota check has a required tenant, never a global fallback, and all failur
   assert.throws(() => checkTenantUsage(''));
   const result = batchResult(await checkTenantUsage('a/b'));
   assert.deepEqual(calls, [['/api/portal/check-usage?tenantId=a%2Fb', 'POST', { force: true }]]);
-  assert.ok(result.warning);
-  assert.match(result.message, /全部失败.*成功 0.*失败 3.*跳过 1/);
-  assert.match(batchResult({ checked: 2, failed: 1 }).message, /部分失败/);
+  assert.match(result, /^额度暂时没有更新/);
+  assert.match(batchResult({ checked: 2, failed: 1 }), /^部分额度/);
+  assert.equal(batchResult({ checked: 2, skipped: 1 }), '', 'the page itself shows what was read');
 });
 
 test('crossing an account budget deadline blocks only that account while rechecking', () => {

@@ -103,7 +103,7 @@ function portalCard(a, devices, now) {
     empty ? '<span class="badge badge--warn">已耗尽</span>' : '',
     ...users.map(d => deliveryBadge(d, devices)),
   ].join('');
-  return `<article class="exclusive-card${users.length ? ' is-current' : ''}">
+  return `<article data-key="${esc(a.id)}" class="exclusive-card${users.length ? ' is-current' : ''}">
     <div class="exclusive-window__head"><strong>${esc(a.email)}</strong><span class="badge badge--brand">${esc(exclusivePlan(a))}</span></div>
     <div class="exclusive-badges">${badges || '<span class="badge badge--neutral">没有电脑使用</span>'}</div>
     <div><div class="cell-main">剩余额度</div>${exclusiveQuota(a, now)}</div>
@@ -120,7 +120,7 @@ export function exclusivePortal(cards, now = Date.now(), tenant = {}, busy = fal
         <span>额度用完自动切换下一个账号</span>
       </label>
     </div>` : '';
-  return `<section class="panel"><div class="panel__head">
+  return `<section class="panel" data-key="exclusive"><div class="panel__head">
     <h2 class="panel__title">我的独享账号</h2><span class="field__hint">${cards.length} 个账号</span></div>
     ${preferences}
     ${cards.length

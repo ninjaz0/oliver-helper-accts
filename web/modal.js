@@ -1,9 +1,27 @@
 // Pass a native dialog, title, body, foot, close and optionally live, confirm,
 // cancel. HTML is caller-rendered. Async reads should use task.signal and
 // commit through update(task, fn) (including catch/finally and copy feedback).
+import { refresh, still, timing } from './motion.js';
+
 let titleSequence = 0;
 const controls = 'button, input, select, textarea, fieldset';
 const focusable = 'button, input, select, textarea, a[href], summary, [tabindex]';
+
+/** Copies of what an element shows. No code can take them for the real thing. */
+function picture(root) {
+  const copy = root.cloneNode(true), fields = 'input:not([type="password"]), textarea, select';
+  const values = root.querySelectorAll(fields);
+  copy.querySelectorAll(fields).forEach((el, i) => {
+    if (el.type === 'checkbox' || el.type === 'radio') el.checked = values[i].checked;
+    else if (el.type !== 'file') el.value = values[i].value;
+  });
+  for (const el of copy.querySelectorAll('*')) {
+    if (el.id) el.classList.add('was-' + el.id);
+    for (const name of ['id', 'name', 'form', 'for', 'autofocus', 'aria-live']) el.removeAttribute(name);
+    if (/^(alert|status)$/.test(el.getAttribute('role'))) el.removeAttribute('role');
+  }
+  return [...copy.childNodes];
+}
 
 export function createModalController(els, opts = {}) {
   const { dialog, title, body, foot } = els;
@@ -73,16 +91,35 @@ export function createModalController(els, opts = {}) {
     live.textContent = message;
     if (message) (check.hidden ? live : check).focus();
   }
-  function finish(restore) {
+  // The dialog is over at once: its fields are gone and its reads stopped. A
+  // picture of it stays while the browser fades it out.
+  function fadeOut() {
+    if (still() || !globalThis.CSS?.supports?.('transition-behavior', 'allow-discrete')) return null;
+    const heading = title.textContent, looks = [body, foot].map(picture);
+    return () => {
+      title.textContent = heading;
+      body.replaceChildren(...looks[0]);
+      foot.replaceChildren(...looks[1]);
+      setTimeout(() => {
+        if (current) return;
+        title.textContent = '';
+        body.replaceChildren();
+        foot.replaceChildren();
+      }, timing(1).duration + 60);
+    };
+  }
+  function finish(restore, keepOpen = false) {
     if (!current) return;
     const previous = current;
     phase('ready', '');
     current = null;
     previous.taskController?.abort();
-    if (dialog.open) dialog.close();
+    const leave = dialog.open && !keepOpen ? fadeOut() : null;
+    if (dialog.open && !keepOpen) dialog.close();
     title.textContent = '';
     body.replaceChildren();
     foot.replaceChildren();
+    leave?.();
     previous.onClose?.();
     if (restore && !current) {
       const trigger = typeof previous.trigger === 'function' ? previous.trigger() : previous.trigger;
@@ -98,7 +135,10 @@ export function createModalController(els, opts = {}) {
   function open({ title: heading, bodyHTML = '', footHTML = '', trigger, initialFocus, onClose }) {
     if (locked()) return null;
     trigger ??= current?.trigger ?? doc.activeElement;
-    finish(false);
+    // The next step of an open dialog takes its place without closing it.
+    const again = !!current && dialog.open, same = again && title.textContent === heading;
+    const held = same && dialog.contains?.(doc.activeElement) && doc.activeElement.id;
+    finish(false, again);
     current = { instance: ++instanceId, trigger, onClose, phase: 'ready', disabled: [], inert: [] };
     const task = nextTask();
     title.textContent = heading;
@@ -107,8 +147,9 @@ export function createModalController(els, opts = {}) {
     foot.innerHTML = footHTML;
     foot.hidden = !footHTML;
     phase('ready', '');
-    dialog.showModal();
-    const focus = typeof initialFocus === 'function' ? initialFocus() : initialFocus;
+    if (!dialog.open) dialog.showModal();
+    else if (!same) for (const el of [title, body, foot]) refresh(el);
+    const focus = held && body.querySelector('#' + CSS.escape(held)) || typeof initialFocus === 'function' ? initialFocus() : initialFocus;
     (focus ?? dialog.querySelector('[autofocus]') ?? title).focus();
     return task;
   }

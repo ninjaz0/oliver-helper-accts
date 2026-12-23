@@ -1,7 +1,8 @@
 // The customer's shop: products, orders, balance, invitations and security.
 // Amounts are whole cents everywhere, prices always come from the server.
 import { api, createLatestRequest } from './api.js';
-import { copyText, esc, fmtDateTime, setBusy } from './format.js';
+import { copyFrom, esc, fmtDateTime, setBusy } from './format.js';
+import { morph } from './motion.js';
 import { passwordProblem } from './session.js';
 
 export function yuan(cents) {
@@ -51,7 +52,7 @@ export function availability(p, orders = []) {
 
 export function productCard(p, shop, orders) {
   const [stock, can] = availability(p, orders);
-  return `<article class="shop-card">
+  return `<article class="shop-card" data-key="${esc(p.id)}">
     <div class="shop-card__head"><strong>${esc(p.name)}</strong>${p.special ? '<span class="badge badge--brand">老用户价</span>' : ''}</div>
     <div class="cell-sub">${esc(productTerms(p))}</div>
     ${p.description ? `<p class="shop-card__text">${esc(p.description)}</p>` : ''}
@@ -67,7 +68,7 @@ export function orderCard(o, canRenew) {
   if (o.startedAt) times.push(`${fmtDateTime(o.startedAt)} 开始`);
   if (o.endsAt) times.push(`${fmtDateTime(o.endsAt)} 到期`);
   if (o.renewsAt) times.push(`${fmtDateTime(o.renewsAt)} 换新账号`);
-  return `<article class="shop-order"><div class="shop-order__main">
+  return `<article class="shop-order" data-key="${esc(o.id)}"><div class="shop-order__main">
       <div><strong>${esc(o.name)}</strong> <span class="badge badge--${tone}">${esc(label)}</span>${o.renewalId ? ' <span class="badge badge--brand">已续费</span>' : ''}</div>
       <div class="cell-sub">${esc(times.join(' · '))}</div>
       <div class="cell-sub">订单号 <span class="mono">${esc(o.id)}</span>${o.cardEmail ? ` · 账号 ${esc(o.cardEmail)}` : ''}</div>
@@ -104,7 +105,7 @@ export function entriesTable(entries, who) {
   if (!entries.length) return '<div class="empty"><div class="empty__title">暂无流水</div></div>';
   const signed = n => n ? (n > 0 ? '+' : '') + yuan(n) : '—';
   return `<div class="table-wrap"><table><thead><tr><th>时间</th>${who ? '<th>用户</th>' : ''}<th>类型</th><th>充值余额</th><th>返利余额</th><th>说明</th></tr></thead><tbody>
-    ${entries.map(e => `<tr><td class="num muted">${esc(fmtDateTime(e.at))}</td>${who ? `<td>${esc(who(e.tenantId))}</td>` : ''}<td>${esc(entryNames[e.kind] || e.kind)}</td>
+    ${entries.map(e => `<tr data-key="${esc(e.id)}"><td class="num muted">${esc(fmtDateTime(e.at))}</td>${who ? `<td>${esc(who(e.tenantId))}</td>` : ''}<td>${esc(entryNames[e.kind] || e.kind)}</td>
       <td class="num">${signed(e.cash)}<div class="cell-sub">余 ${yuan(e.cashAfter)}</div></td><td class="num">${signed(e.bonus)}<div class="cell-sub">余 ${yuan(e.bonusAfter)}</div></td>
       <td>${esc(e.note || '')}<div class="cell-sub mono">${esc(e.ref)}</div></td></tr>`).join('')}</tbody></table></div>`;
 }
@@ -136,18 +137,33 @@ export async function ordersWith(status, opts) {
  */
 export function createShop({ root, open, modal, toast, refresh, now, go }) {
   const requests = createLatestRequest();
-  let view = '', shop, orders = [], orderNext = 0, wanted, timer, watching;
+  let view = '', shop, orders = [], orderNext = 0, wanted, timer, watching, draws = 0;
+  const seen = new Map(); // what each view showed last, until the session ends
   const $ = sel => root.querySelector(sel);
-  const panel = (title, body, extra = '') => `<section class="panel"><div class="panel__head"><h2 class="panel__title">${title}</h2>${extra}</div>${body}</section>`;
+  const panel = (title, body, extra = '') => `<section class="panel" data-key="${title}"><div class="panel__head"><h2 class="panel__title">${title}</h2>${extra}</div>${body}</section>`;
 
+  function paint(html) {
+    draws++;
+    seen.set(view, html);
+    if (root.dataset.view === view) morph(root, html);
+    else { root.dataset.view = view; root.innerHTML = html; }
+  }
+
+  // A view that was open before shows what it showed then and is brought up to
+  // date in place. Prices and balances are checked by the server on every order.
   async function load(name, read, draw) {
     const task = requests.next(name);
-    if (!root.childElementCount) root.innerHTML = '<section class="panel empty" role="status">载入中…</section>';
+    if (root.dataset.view !== name) {
+      const html = seen.get(name);
+      if (html) root.dataset.view = name; else delete root.dataset.view;
+      root.innerHTML = html || '<section class="panel empty is-late" role="status">载入中…</section>';
+    }
     try {
       const data = await read(task);
       if (requests.isCurrent(task)) draw(data);
     } catch (err) {
       if (!requests.isCurrent(task) || err.status === 401) return;
+      if (root.dataset.view === name) { toast(err.message, 'error'); return; }
       root.innerHTML = `<section class="panel empty" role="alert"><p>${esc(err.message)}</p><button type="button" class="btn" data-reload>重试</button></section>`;
     }
   }
@@ -158,10 +174,10 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
   const views = {
     shop: () => load('shop', task => Promise.all([api.shop(task), ordersWith('active', task)]), ([data, list]) => {
       shop = data; orders = list;
-      root.innerHTML = (shop.paused ? '<div class="banner banner--info" role="status"><div class="banner__body">商店维护中，暂时不能下单和充值，已有服务不受影响。</div></div>' : '') +
+      paint((shop.paused ? '<div class="banner banner--info" role="status"><div class="banner__body">商店维护中，暂时不能下单和充值，已有服务不受影响。</div></div>' : '') +
         panel('商店', shop.products.length ? `<div class="shop-grid">${shop.products.map(p => productCard(p, shop, orders)).join('')}</div>`
           : '<div class="empty"><div class="empty__title">暂无上架商品</div></div>',
-        `<span class="field__hint">账户余额 ${yuan(shop.wallet.cash + shop.wallet.bonus)} <button type="button" class="btn btn--sm" data-go="wallet">充值</button></span>`);
+        `<span class="field__hint">账户余额 ${yuan(shop.wallet.cash + shop.wallet.bonus)} <button type="button" class="btn btn--sm" data-go="wallet">充值</button></span>`));
       if (wanted) {
         const { id, parent } = wanted;
         wanted = null;
@@ -175,25 +191,21 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     wallet: () => load('wallet', task => Promise.all([api.wallet({}, task), api.shop(task)]), ([w, data]) => {
       shop = data;
       const open = w.topups.find(t => t.status === 'pending' && Date.parse(t.expiresAt) > now());
-      root.innerHTML = panel('账户余额', balance(w.wallet) + `<p class="field__hint shop-note">余额不能提现。</p>` +
+      paint(panel('账户余额', balance(w.wallet) + `<p class="field__hint shop-note">余额不能提现。</p>` +
         (data.canTopup ? `<form class="shop-topup" id="topup-form" novalidate><div class="field"><label class="field__label" for="topup-amount">充值金额（元）</label>
           <input class="input num" id="topup-amount" inputmode="decimal" autocomplete="off" placeholder="${yuan(data.topupMin)} 至 ${yuan(data.topupMax)}" ${data.paused ? 'disabled' : ''}></div>
           <button type="submit" class="btn btn--primary" ${data.paused ? 'disabled' : ''}>支付宝充值</button><div class="form-error" id="topup-error" role="alert" hidden></div></form>`
-          : '<p class="shop-note">在线充值暂未开通，请联系管理员加款。</p>') + '<div id="topup-status" aria-live="polite"></div>') +
+          : '<p class="shop-note">在线充值暂未开通，请联系管理员加款。</p>') + `<div id="topup-status" aria-live="polite">${open ? waiting(open) : ''}</div>`) +
         (w.topups.length ? panel('最近充值', `<div class="table-wrap"><table><thead><tr><th>时间</th><th>金额</th><th>状态</th><th>充值单号</th></tr></thead><tbody>${w.topups.map(t => {
           const [label, tone] = topupNames[t.status] || ['待核对', 'neutral'];
-          return `<tr><td class="num muted">${esc(fmtDateTime(t.createdAt))}</td><td class="num">${yuan(t.amount)}</td><td><span class="badge badge--${tone}">${label}</span>${t.purchase ? `<div class="cell-sub">${esc(purchaseNote(t))}</div>` : ''}</td><td class="mono">${esc(t.no)}</td></tr>`;
+          return `<tr data-key="${esc(t.no)}"><td class="num muted">${esc(fmtDateTime(t.createdAt))}</td><td class="num">${yuan(t.amount)}</td><td><span class="badge badge--${tone}">${label}</span>${t.purchase ? `<div class="cell-sub">${esc(purchaseNote(t))}</div>` : ''}</td><td class="mono">${esc(t.no)}</td></tr>`;
         }).join('')}</tbody></table></div>`) : '') +
-        panel('余额流水', `<div id="wallet-entries">${entriesTable(w.entries)}</div>${w.entries.length === 50 ? `<div class="shop-more"><button type="button" class="btn btn--sm" data-more-entries="${w.entries.at(-1).id}">更早的流水</button></div>` : ''}`);
-      const form = $('#topup-form');
-      if (form) {
-        form.onsubmit = startTopup;
-        if (wanted?.short) $('#topup-amount').value = (Math.max(wanted.short, data.topupMin) / 100).toFixed(2);
-      }
+        panel('余额流水', `<div id="wallet-entries">${entriesTable(w.entries)}</div>${w.entries.length === 50 ? `<div class="shop-more"><button type="button" class="btn btn--sm" data-more-entries="${w.entries.at(-1).id}">更早的流水</button></div>` : ''}`));
+      if (wanted?.short && $('#topup-amount')) $('#topup-amount').value = (Math.max(wanted.short, data.topupMin) / 100).toFixed(2);
       if (open) watch(open);
     }),
     invite: () => load('invite', task => api.invite(task), (v) => {
-      root.innerHTML = panel('邀请好友', v.code && v.status === 'active' ? `<div class="shop-invite">
+      paint(panel('邀请好友', v.code && v.status === 'active' ? `<div class="shop-invite">
           <div class="highlight-code"><div><div class="field__hint">我的邀请码</div><div class="highlight-code__val">${esc(v.code)}</div></div>
             <button type="button" class="btn btn--sm" data-copy="${esc(v.code)}">复制</button></div>
           <p class="field__hint">好友下单返 ${v.rebateBp / 100}%，交付 ${v.rebateDays} 天后到账。${v.maxUses ? `可邀请 ${v.maxUses} 人，已用 ${v.used} 人。` : ''}</p></div>`
@@ -201,10 +213,10 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
         panel('返利', `<div class="shop-balance"><div><span class="cell-sub">已邀请</span><strong class="num">${v.invited} 人</strong></div>
           <div><span class="cell-sub">待到账</span><span class="num">${yuan(v.pending)}</span></div><div><span class="cell-sub">累计到账</span><span class="num">${yuan(v.earned)}</span></div></div>` +
           (v.rebates.length ? `<div class="table-wrap"><table><thead><tr><th>好友</th><th>返利</th><th>状态</th><th>到账时间</th></tr></thead><tbody>${v.rebates.map(r =>
-            `<tr><td>${esc(r.invitee)}</td><td class="num">${yuan(r.amount)}</td><td>${{ pending: '待到账', paid: '已到账', void: '已取消' }[r.status] || esc(r.status)}</td><td class="num muted">${esc(fmtDateTime(r.dueAt))}</td></tr>`).join('')}</tbody></table></div>` : ''));
+            `<tr><td>${esc(r.invitee)}</td><td class="num">${yuan(r.amount)}</td><td>${{ pending: '待到账', paid: '已到账', void: '已取消' }[r.status] || esc(r.status)}</td><td class="num muted">${esc(fmtDateTime(r.dueAt))}</td></tr>`).join('')}</tbody></table></div>` : '')));
     }),
     security: () => load('security', task => api.sessions(task), (v) => {
-      root.innerHTML = panel('修改密码', `<form class="form-stack shop-form" id="password-form" novalidate>
+      paint(panel('修改密码', `<form class="form-stack shop-form" id="password-form" novalidate>
           <div class="field"><label class="field__label" for="pw-old">原密码</label><input class="input" id="pw-old" type="password" autocomplete="current-password"></div>
           <div class="field"><label class="field__label" for="pw-new">新密码</label><input class="input" id="pw-new" type="password" autocomplete="new-password" placeholder="至少 10 位"></div>
           <div class="field"><label class="field__label" for="pw-again">再次输入新密码</label><input class="input" id="pw-again" type="password" autocomplete="new-password"></div>
@@ -213,32 +225,33 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
           <p class="field__hint">修改后其他网页会退出登录。</p></form>`) +
         panel('登录中的网页', `<div class="table-wrap"><table><thead><tr><th>浏览器</th><th>来源</th><th>登录时间</th></tr></thead><tbody>${v.sessions.map(x =>
           `<tr><td>${esc(browser(x.agent))}${x.current ? ' <span class="badge badge--brand">当前</span>' : ''}</td><td class="mono">${esc(x.ip)}</td><td class="num muted">${esc(fmtDateTime(x.createdAt))}</td></tr>`).join('')}</tbody></table></div>`,
-        '<button type="button" class="btn btn--sm" data-end-sessions>退出其他网页</button>') +
+        v.sessions.length > 1 ? '<button type="button" class="btn btn--sm" data-end-sessions>退出其他网页</button>' : '') +
         panel('最近登录', v.events.length ? `<div class="table-wrap"><table><thead><tr><th>时间</th><th>方式</th><th>结果</th><th>来源</th><th>设备</th></tr></thead><tbody>${v.events.map(x =>
           `<tr><td class="num muted">${esc(fmtDateTime(x.at))}</td><td>${eventNames[x.kind] || esc(x.kind)}</td><td>${x.ok ? '成功' : '<span class="cell-error">失败</span>'}</td><td class="mono">${esc(x.ip)}</td><td>${esc(x.kind === 'desktop' ? x.agent : browser(x.agent))}</td></tr>`).join('')}</tbody></table></div>`
-          : '<div class="empty"><div class="empty__title">暂无记录</div></div>');
-      $('#password-form').onsubmit = savePassword;
+          : '<div class="empty"><div class="empty__title">暂无记录</div></div>'));
     }),
   };
 
   function drawOrders() {
-    root.innerHTML = panel('我的订单', orders.length ? orders.map(o => orderCard(o, renewable([o]).length > 0 &&
+    paint(panel('我的订单', orders.length ? orders.map(o => orderCard(o, renewable([o]).length > 0 &&
       shop.products.some(p => p.effect === 'exclusive_renew' && p.plan === o.plan))).join('') + (orderNext ? '<div class="shop-more"><button type="button" class="btn btn--sm" data-more-orders>更早的订单</button></div>' : '')
-      : '<div class="empty"><div class="empty__title">还没有订单</div><div class="empty__desc"><button type="button" class="btn" data-go="shop">去商店</button></div></div>');
+      : '<div class="empty"><div class="empty__title">还没有订单</div><div class="empty__desc"><button type="button" class="btn" data-go="shop">去商店</button></div></div>'));
   }
 
-  async function savePassword(event) {
-    event.preventDefault();
-    const form = event.currentTarget, error = $('#pw-error'), button = form.querySelector('[type="submit"]');
+  async function savePassword(form) {
+    const error = $('#pw-error'), button = form.querySelector('[type="submit"]');
     const old = $('#pw-old').value, next = $('#pw-new').value;
     const problem = !old ? '请输入原密码' : passwordProblem(next, $('#pw-again').value);
     error.textContent = problem;
     error.hidden = !problem;
+    if (problem) $(!old ? '#pw-old' : /不一致/.test(problem) ? '#pw-again' : '#pw-new').focus();
     if (problem || button.disabled) return;
     setBusy(button, true, '保存中…');
     try {
       const res = await api.changePassword({ old, new: next, logoutDevices: $('#pw-devices').checked });
       if (!form.isConnected) return;
+      form.reset();
+      setBusy(button, false);
       toast(res.devicesLeft ? '密码已修改，部分电脑未能退出，请在设备列表核对' : '密码已修改', res.devicesLeft ? 'error' : 'success');
       views.security();
     } catch (err) {
@@ -378,15 +391,14 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
 
   // --- Topping up ---
 
-  async function startTopup(event) {
-    event.preventDefault();
-    const form = event.currentTarget, button = form.querySelector('[type="submit"]'), error = $('#topup-error');
+  async function startTopup(form) {
+    const button = form.querySelector('[type="submit"]'), error = $('#topup-error');
     if (button.disabled) return;
     const amount = parseYuan($('#topup-amount').value);
     const bad = !(amount >= shop.topupMin && amount <= shop.topupMax);
     error.textContent = bad ? `请输入 ${yuan(shop.topupMin)} 至 ${yuan(shop.topupMax)}，最多两位小数` : '';
     error.hidden = !bad;
-    if (bad) return;
+    if (bad) { $('#topup-amount').focus(); return; }
     // Open during the click, or the browser blocks it.
     let page = null;
     try { page = window.open('about:blank', '_blank'); } catch { /* the link below remains */ }
@@ -407,14 +419,16 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     }
   }
 
+  const waiting = t => `<div class="banner banner--info"><div class="banner__body">等待付款 ${yuan(t.amount)}，${esc(fmtDateTime(t.expiresAt))} 前有效。${t.purchase ? `到账后自动购买「${esc(t.purchase.name)}」。` : '到账后这里会自动更新。'}
+      <div class="toolbar"><a class="btn btn--sm btn--primary" href="/pay/${esc(t.no)}" target="_blank" rel="noopener">打开付款页</a>
+      <button type="button" class="btn btn--sm" data-check-topup="${esc(t.no)}">我已付款</button></div></div></div>`;
+
   function watch(t) {
     clearTimeout(timer);
     watching = t.no;
     const slot = $('#topup-status');
     if (!slot) return;
-    slot.innerHTML = `<div class="banner banner--info"><div class="banner__body">等待付款 ${yuan(t.amount)}，${esc(fmtDateTime(t.expiresAt))} 前有效。${t.purchase ? `到账后自动购买「${esc(t.purchase.name)}」。` : '到账后这里会自动更新。'}
-      <div class="toolbar"><a class="btn btn--sm btn--primary" href="/pay/${esc(t.no)}" target="_blank" rel="noopener">打开付款页</a>
-      <button type="button" class="btn btn--sm" data-check-topup="${esc(t.no)}">我已付款</button></div></div></div>`;
+    morph(slot, waiting(t));
     const poll = async () => {
       let latest;
       try { latest = await api.topup(t.no); } catch (err) { if (err.status === 401) return; }
@@ -447,6 +461,12 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     return true;
   }
 
+  root.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (event.target.id === 'topup-form') startTopup(event.target);
+    if (event.target.id === 'password-form') savePassword(event.target);
+  });
+
   root.addEventListener('click', async (event) => {
     const btn = event.target.closest('button');
     if (!btn) return;
@@ -457,20 +477,22 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     else if (d.renew) buy(shop.products.find(p => p.effect === 'exclusive_renew' && p.plan === orders.find(o => o.id === d.renew)?.plan), d.renew);
     else if (d.cancelOrder) cancelOrder(orders.find(o => o.id === d.cancelOrder));
     else if (d.help) requestHelp(orders.find(o => o.id === d.help));
-    else if (d.copy) toast(await copyText(d.copy) ? '已复制' : '请手动复制', '');
+    else if (d.copy) copyFrom(btn, d.copy);
     else if ('moreOrders' in d || d.moreEntries || d.checkTopup || 'endSessions' in d) {
-      const at = view;
+      const at = view, drawn = draws; // the view may be drawn again meanwhile
       setBusy(btn, true, '载入中…');
       try {
         if ('moreOrders' in d) {
           const page = await api.orders({ before: orderNext });
-          if (!btn.isConnected) return; // the list was loaded again meanwhile
+          if (view !== at || draws !== drawn) return;
           orders = orders.concat(page.orders); orderNext = page.next;
           drawOrders();
         } else if (d.moreEntries) {
           const page = await api.wallet({ before: d.moreEntries });
-          if (!btn.isConnected) return;
-          $('#wallet-entries').insertAdjacentHTML('beforeend', entriesTable(page.entries));
+          if (view !== at || draws !== drawn) return;
+          const older = document.createElement('div');
+          older.innerHTML = entriesTable(page.entries);
+          $('#wallet-entries tbody')?.append(...older.querySelectorAll('tbody tr'));
           if (page.entries.length === 50) d.moreEntries = page.entries.at(-1).id;
           else btn.remove();
         } else if (d.checkTopup) {
@@ -491,12 +513,12 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
 
   return {
     show(name) {
-      if (view !== name) { clearTimeout(timer); watching = null; root.replaceChildren(); }
+      if (view !== name) { clearTimeout(timer); watching = null; }
       view = name;
       views[name]();
     },
-    hide() { view = ''; clearTimeout(timer); watching = null; requests.abort(); root.replaceChildren(); },
-    reset() { this.hide(); shop = undefined; orders = []; wanted = null; },
+    hide() { view = ''; clearTimeout(timer); watching = null; requests.abort(); root.replaceChildren(); delete root.dataset.view; },
+    reset() { this.hide(); seen.clear(); shop = undefined; orders = []; wanted = null; },
     async reminders() {
       try { return endingSoon(await ordersWith('active'), now()); } catch { return []; }
     },

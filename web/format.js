@@ -1,4 +1,5 @@
 import { quotaFreshness } from './freshness.js';
+import { enter, flip, pop, refresh, still, timing } from './motion.js';
 
 // Shared formatting, DOM helpers, clipboard, and toast utilities.
 
@@ -87,6 +88,16 @@ export function fmtDate(iso) {
   const pad = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
+
+// Local time of day, the same everywhere (24 hours, no seconds).
+export function fmtTime(at) {
+  const d = new Date(at);
+  const pad = (n) => String(n).padStart(2, '0');
+  return Number.isNaN(d.getTime()) ? '—' : `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** A computer's system as people call it. */
+export const fmtSystem = (d) => ({ darwin: 'macOS', windows: 'Windows', linux: 'Linux' })[d.os] || d.os || '系统未知';
 
 // Human file size, e.g. 12.4 MB / 380 KB.
 export function fmtBytes(n) {
@@ -374,37 +385,103 @@ export async function copyText(text) {
   return ok;
 }
 
+// A copy button says so itself, for a moment, whatever it looked like before.
+const copyTimers = new WeakMap();
+export async function copyFrom(btn, text) {
+  const ok = await copyText(text);
+  if (!btn.isConnected) return ok;
+  const label = btn.querySelector?.('span') || btn;
+  btn.dataset.copyText ??= label.textContent;
+  label.textContent = ok ? '已复制' : '请手动复制';
+  btn.classList.toggle('is-done', ok);
+  refresh(label);
+  clearTimeout(copyTimers.get(btn));
+  copyTimers.set(btn, setTimeout(() => {
+    label.textContent = btn.dataset.copyText;
+    delete btn.dataset.copyText;
+    btn.classList.remove('is-done');
+    if (btn.isConnected) refresh(label);
+  }, 1500));
+  return ok;
+}
+
 export function createToaster(container) {
+  function leave(el) {
+    if (el.dataset.leaving) return;
+    el.dataset.leaving = 'true';
+    const gone = () => flip(container, () => el.remove(), '.toast');
+    if (still()) { gone(); return; }
+    el.animate([{ opacity: 0, transform: 'translateY(4px)' }], { ...timing(1, 'exit'), fill: 'forwards' }).onfinish = gone;
+  }
   return function showToast(message, kind = 'info') {
     if (!container) return;
+    // The same message again: the one on screen stays longer.
+    const same = [...container.children || []].find(el => el.textContent === message && !el.dataset.leaving);
+    if (same) { same.hold?.(); pop(same); return; }
     const el = document.createElement('div');
-    el.className = `toast toast--${kind}`;
+    el.className = `toast toast--${kind || 'info'}`;
     el.setAttribute('role', kind === 'error' ? 'alert' : 'status');
     el.textContent = message;
-    container.appendChild(el);
-    requestAnimationFrame(() => el.classList.add('is-visible'));
-    window.setTimeout(() => {
-      el.classList.remove('is-visible');
-      window.setTimeout(() => el.remove(), 220);
-    }, 3400);
+    flip(container, () => container.appendChild(el), '.toast');
+    // A dialog is above the page. Opening the region again puts it on top.
+    if (container.showPopover) {
+      container.popover = 'manual';
+      if (container.matches(':popover-open')) container.hidePopover();
+      container.showPopover();
+    }
+    enter(el, { y: 12 });
+    // What went wrong takes longer to read, and nothing leaves while it is read.
+    let timer;
+    const rest = () => { timer = window.setTimeout(() => leave(el), kind === 'error' ? 6000 : 3400); };
+    el.hold = () => { clearTimeout(timer); rest(); };
+    el.onpointerenter = () => clearTimeout(timer);
+    el.onpointerleave = rest;
+    rest();
   };
 }
 
+/** Shows or hides what is in a password field. */
+export function reveal(btn, input, show) {
+  if ((input.type === 'text') === show) return;
+  input.type = show ? 'text' : 'password';
+  btn.setAttribute('aria-pressed', String(show));
+  btn.setAttribute('aria-label', show ? '隐藏密码' : '显示密码');
+  const icon = btn.querySelector?.('use');
+  if (!icon) return;
+  icon.setAttribute('href', show ? '#i-eye-off' : '#i-eye');
+  pop(icon.parentElement);
+}
+
+const resting = new WeakMap(); // what a busy button says otherwise
+/** A button at work keeps its width, so nothing around it moves. */
 export function setBusy(btn, busy, label) {
   if (!btn) return;
-  if (busy) {
-    btn.disabled = true;
-    if (label) {
-      if (!btn.dataset.origText) btn.dataset.origText = btn.textContent;
-      btn.textContent = label;
-    }
-  } else {
-    btn.disabled = false;
-    if (btn.dataset.origText) {
-      btn.textContent = btn.dataset.origText;
-      delete btn.dataset.origText;
-    }
+  btn.disabled = busy;
+  if (!globalThis.HTMLElement) { // no page to draw on
+    if (busy && label) { btn.dataset.origText ||= btn.textContent; btn.textContent = label; }
+    if (!busy && btn.dataset.origText) { btn.textContent = btn.dataset.origText; delete btn.dataset.origText; }
+    return;
   }
+  if (busy) {
+    btn.dataset.busy = 'true';
+    btn.setAttribute('aria-busy', 'true');
+    if (!label) return;
+    if (!resting.has(btn)) {
+      resting.set(btn, [...btn.childNodes]);
+      if (btn.offsetWidth) btn.style.minWidth = btn.offsetWidth + 'px';
+    }
+    const spinner = document.createElement('span');
+    spinner.className = 'spinner';
+    spinner.setAttribute('aria-hidden', 'true');
+    btn.replaceChildren(spinner, label);
+    return;
+  }
+  delete btn.dataset.busy;
+  btn.removeAttribute('aria-busy');
+  if (!resting.has(btn)) return;
+  btn.replaceChildren(...resting.get(btn));
+  btn.style.minWidth = '';
+  resting.delete(btn);
 }
 
 // ===== Observed token usage =====
