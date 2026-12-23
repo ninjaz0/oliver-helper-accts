@@ -270,7 +270,8 @@ export function accountRow(item, o) {
   const row = h(tag, {
     class: cls.join(' '),
     type: tag === 'button' ? 'button' : null,
-    disabled: tag === 'button' && o.disabled,
+    // The account in use cannot be chosen again, but it is not greyed out.
+    disabled: tag === 'button' && (o.disabled || item.isActive),
     role: tag === 'button' ? null : 'listitem',
     'aria-current': item.isActive ? 'true' : null,
     'aria-label': [item.title, sub, meta, item.isActive ? '当前使用' : ''].filter(Boolean).join('，'),

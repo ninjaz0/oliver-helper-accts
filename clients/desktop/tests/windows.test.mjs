@@ -521,3 +521,14 @@ test('settings distinguish notification states and show global versus removable 
     assert.match(app.expiryDesc.textContent, text);
   }
 });
+
+test('the account in use cannot be chosen again and is not greyed out', async () => {
+  const { shared } = await page('');
+  const item = { id: 'a', source: 'cloud', title: '账号', isActive: true };
+  const classes = row => [...row.names].join(' ');
+  const row = shared.accountRow(item, { mode: 'popover' });
+  assert.ok(row.disabled);
+  assert.match(classes(row), /is-active/);
+  assert.doesNotMatch(classes(row), /is-disabled|is-clickable/);
+  assert.match(classes(shared.accountRow(item, { mode: 'popover', disabled: true })), /is-disabled/);
+});

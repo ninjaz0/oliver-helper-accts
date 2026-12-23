@@ -10,7 +10,7 @@ const errorEl = $('error');
 const submit = $('submit');
 const skip = $('skip');
 
-$('brand').append(brand(24));
+$('brand').append(brand(48));
 eye.append(icon('eye'));
 
 const server = $('server');
@@ -50,8 +50,11 @@ function render() {
   }
   const source = { bound: '设备已绑定', environment: '环境配置', configured: '本机配置', default: '默认站点',
     unconfirmed: '请核对站点后登录', unset: '未配置站点' };
-  $('source').textContent = (source[snap.serverSource] || '系统配置') +
+  const origin = (source[snap.serverSource] || '系统配置') +
     (snap.serverEditable ? '' : ' · 地址只读，需先解除绑定或联系管理员');
+  // An ordinary editable site needs no remark, the address itself is shown.
+  $('source').textContent = snap.serverEditable && ['configured', 'default'].includes(snap.serverSource) ? '' : origin;
+  $('target').title = origin;
   if (snap.view.lifecycle?.readOnly) $('source').textContent = snap.view.lifecycle.readOnlyText || '只读模式，暂时无法登录';
   submit.disabled = busy || !!snap.view.lifecycle?.readOnly || (!snap.serverEditable && !snap.serverUrl);
 }

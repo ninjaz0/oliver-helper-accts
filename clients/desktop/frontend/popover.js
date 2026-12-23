@@ -172,7 +172,7 @@ function rowsFor(items, v, listEl) {
   for (const item of items) {
     nodes.push(accountRow(item, {
       mode: 'popover',
-      disabled: locked || item.isActive,
+      disabled: locked,
       switching: S.busy === 'switch:' + item.id,
       onClick: onRowClick,
     }));
