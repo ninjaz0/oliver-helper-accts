@@ -105,6 +105,7 @@ func (k *cardKeeper) startSignin(id string) (any, error) {
 	k.cancelSignin()
 	k.mu.Lock()
 	k.signin = s
+	begun := s.CardSignin
 	k.mu.Unlock()
 	go func() {
 		defer release()
@@ -124,7 +125,7 @@ func (k *cardKeeper) startSignin(id string) (any, error) {
 		})
 		k.c.triggerGrantsRefresh()
 	}()
-	return s.CardSignin, nil
+	return begun, nil
 }
 
 func (k *cardKeeper) cancelSignin() {
