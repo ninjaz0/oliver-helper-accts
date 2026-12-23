@@ -548,34 +548,6 @@ func (d *Daemon) LocalRuntimeInfo() (st LocalState, hasPending, personalSwitch b
 	return st, hasPending, personalSwitch, returnStage
 }
 
-// TriggerPullNow requests an immediate Mode A refresh or Mode B lease rotation upload over the active stream.
-func (d *Daemon) TriggerPullNow() (sent bool) {
-	d.serial(func() {
-		if d.enqueue == nil || d.state.GrantID == "" {
-			return
-		}
-		if d.state.Mode == store.GrantShare {
-			d.enqueue(hub.AgentMessage{
-				Type:       "pull_request",
-				GrantID:    d.state.GrantID,
-				AccountID:  d.state.AccountID,
-				Generation: d.state.Generation,
-				Reason:     "手动刷新",
-			})
-			sent = true
-			return
-		}
-		if d.state.Mode == store.GrantLease && d.state.Cleanup == nil && !d.httpReturning && !d.state.ReturnWiped && !d.state.OfflineWiped {
-			upload, err := d.scanLease("rt_upload")
-			if err == nil && upload != nil {
-				d.enqueue(*upload)
-				sent = true
-			}
-		}
-	})
-	return sent
-}
-
 func (d *Daemon) markContactLocked(now time.Time) {
 	d.lastContact = now
 	d.wakeGraceUntil = time.Time{}

@@ -292,9 +292,6 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 			return nil
 		}
 	}
-	if c.LegacyV1 {
-		return nil
-	}
 	if c.keepLogin {
 		if err = c.releaseKept(d); err != nil {
 			return err

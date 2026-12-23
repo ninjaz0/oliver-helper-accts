@@ -64,9 +64,6 @@ func (c *Core) allowChange(method string) error {
 	if err := c.usableLocked(); err != nil && !(isUpdateMethod(method) && !errors.Is(err, ErrCoreNotReady)) {
 		return err
 	}
-	if c.LegacyV1 {
-		return nil
-	}
 	switch method {
 	case "dismiss_desktop_hint", "retry_desktop", "prepare_update", "set_update_lock":
 		return nil

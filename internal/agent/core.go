@@ -91,14 +91,11 @@ type Core struct {
 	usageEvidence         agentusage.Evidence
 	usageChangingIdentity atomic.Bool
 
-	reports    Reporter
-	reportWake chan struct{}
-	// Set before Run. LegacyV1 is an explicit compatibility opt-in, never
-	// inferred from enrollment, UI preferences or a failed v2 handshake.
+	reports                      Reporter
+	reportWake                   chan struct{}
 	HostMode                     string
 	SystemLaunch                 bool
 	stopping                     atomic.Bool
-	LegacyV1                     bool
 	beforeWrite                  func(string) error // tests only
 	leaseGone                    bool
 	keepLogin                    bool // an explicit CLI restore, see releaseKept
@@ -341,7 +338,7 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 
 	c.mu.Lock()
 	c.initUsageLocked()
-	shouldStart := !c.invalidLife && c.isEnrolledLocked() && (c.LegacyV1 || c.canResume(c.cfg))
+	shouldStart := !c.invalidLife && c.isEnrolledLocked() && c.canResume(c.cfg)
 	c.mu.Unlock()
 
 	// Capture any pre-existing personal login BEFORE the cloud daemon can push over auth.json.

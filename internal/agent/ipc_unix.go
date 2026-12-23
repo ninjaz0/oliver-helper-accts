@@ -277,7 +277,7 @@ func servePeer(ctx context.Context, c *Core, peer *ipcPeer) {
 			c.viewers.Add(-1)
 		}
 	}()
-	compatible := c.LegacyV1
+	compatible := false
 	parent := false
 	defer func() {
 		if parent {
