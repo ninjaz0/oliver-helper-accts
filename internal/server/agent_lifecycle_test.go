@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"sync/atomic"
@@ -96,6 +97,58 @@ func (c *lifecycleClient) request(msg hub.AgentMessage, want string) map[string]
 
 func activation(result map[string]any) hub.AgentMessage {
 	return hub.AgentMessage{Type: "activate", GrantID: result["grantId"].(string), Mode: result["mode"].(string), DeviceSeq: int64(result["deviceSeq"].(float64)), Generation: int64(result["generation"].(float64))}
+}
+
+// The list of grants and the stream use separate connections. Clients order their
+// answers by the clock of the server, also within one second.
+func TestAnswersWithinASecondCanBeOrdered(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	base := time.Now().Truncate(time.Second)
+	var ms atomic.Int64
+	f.store.SetClock(func() time.Time { return base.Add(time.Duration(ms.Load()) * time.Millisecond) })
+	g, _, err := f.store.CreateShareGrant(addShareAccount(t, f.store, "order"), f.device.ID, "", 60, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := dialV2(t, f)
+	r := c.request(hub.AgentMessage{Type: "verify", Intent: "resume", GrantID: g.ID}, "verify_result")
+	m := activation(r)
+	c.request(m, "activated")
+	c.read("token_push")
+	m.Type = "heartbeat"
+	at := func(text any) time.Time {
+		t.Helper()
+		v, err := time.Parse(time.RFC3339, text.(string))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	list := func() time.Time {
+		t.Helper()
+		res, err := f.client.Get(f.agent.URL + "/agent/v1/state")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out map[string]any
+		if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return at(out["serverTime"])
+	}
+	var got []time.Time
+	for i := range 4 {
+		ms.Store(int64(100 + 200*i))
+		if i%2 == 0 {
+			got = append(got, at(c.request(m, "heartbeat_ack")["serverTime"]))
+		} else {
+			got = append(got, list())
+		}
+		if want := base.Add(time.Duration(ms.Load()) * time.Millisecond); !got[i].Equal(want) {
+			t.Fatalf("answer %d says %v, made at %v", i, got[i], want)
+		}
+	}
 }
 
 func TestV2PermanentShareAndRevocation(t *testing.T) {

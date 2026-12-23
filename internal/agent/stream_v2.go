@@ -130,11 +130,15 @@ func (c *Core) grantEndedLocked(a *confirmation, now sentAt) bool {
 
 // listNewerLocked compares by the clock of the server. The list and the stream
 // use separate connections, so requests may arrive in another order than they
-// were sent. Only that order is left within the same second, which is all the
-// precision a stream decision has. Called with mu held.
+// were sent. That order only decides if both were made at the same moment. A
+// server that tells no more than the second of a decision leaves the whole
+// second to it. Called with mu held.
 func (c *Core) listNewerLocked(a *confirmation) bool {
-	list, decision := c.listServerTime.Unix(), a.serverTime.Unix()
-	return list > decision || list == decision && c.listSent.mono.After(a.sent.mono)
+	list, decision := c.listServerTime, a.serverTime
+	if decision.Nanosecond() == 0 {
+		list = list.Truncate(time.Second)
+	}
+	return list.After(decision) || list.Equal(decision) && c.listSent.mono.After(a.sent.mono)
 }
 
 // ended reports that the server's own deadline has passed, as opposed to a
