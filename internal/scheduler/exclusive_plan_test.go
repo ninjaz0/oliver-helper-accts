@@ -75,7 +75,8 @@ func TestServerTakesAnotherPlanAtItsWord(t *testing.T) {
 	t.Run("renewed with the other plan", func(t *testing.T) {
 		f, _, _, card := planWorld(t, store.ClientLoginOn)
 		f.advance(5*time.Hour - time.Minute)
-		f.set(usageOf("pro"), nil, func(w http.ResponseWriter, r *http.Request) {
+		// The renewal says enough. Nothing is asked after it.
+		f.set(jsonStatus(503, `{}`), nil, func(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, `{"access_token":%q,"refresh_token":"rt-2","expires_in":21600}`, planToken(card, "pro", f.clock().Add(6*time.Hour).Unix()))
 		})
 		a, err := f.coord.CheckExclusive(t.Context(), card)
@@ -156,6 +157,39 @@ func TestCorrectedPlanIsWhatCounts(t *testing.T) {
 		// Pro has no 5-hour limit, so its reading is complete with one window.
 		if want == "" && (a.Status != "assigned" || a.QuotaError != "" || len(a.Quota) != 1) {
 			t.Fatal(a.Status, a.QuotaError, a.Quota)
+		}
+	}
+}
+
+// The administrator renews the login of a computer that is away.
+func TestRenewalForAComputerNamesThePlan(t *testing.T) {
+	for plan, fault := range map[string]string{"plus": "", "": "", "pro": "plan", "free": "plan"} {
+		f, owner, computer, card := planWorld(t, store.ClientLoginOn)
+		start, err := f.st.StartDeviceLogin(owner, computer, card)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = f.st.SaveDeviceLogin(owner, computer, card, start.Flow, store.DeviceLoginInput{Version: 1, Email: "one@example.test", AccountID: card, UserID: card, PlanType: "plus",
+			ATExpiresAt: f.clock().Add(time.Hour).Unix(), Bundle: vault.TokenBundle{AccessToken: "own-at", RefreshToken: "own-rt", ChatGPTAccountID: card}}); err != nil {
+			t.Fatal(err)
+		}
+		f.advance(2 * time.Hour)
+		f.set(nil, nil, func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, `{"access_token":%q,"refresh_token":"own-rt-2","expires_in":21600}`, planToken(card, plan, f.clock().Add(6*time.Hour).Unix()))
+		})
+		own, err := f.st.OwnLogins(card)
+		if err != nil || len(own) != 1 {
+			t.Fatal(own, err)
+		}
+		if err = f.coord.RenewOwnLogin(t.Context(), card, own[0].ID, "platform"); err != nil {
+			t.Fatal(plan, err)
+		}
+		a, err := f.st.Exclusive(card)
+		if err != nil || a.Fault != fault {
+			t.Fatalf("%q: %s %q %v", plan, a.Status, a.Fault, err)
+		}
+		if own, err = f.st.OwnLogins(card); err != nil || len(own) != 1 || own[0].Version != 2 || own[0].Bundle.RefreshToken != "own-rt-2" {
+			t.Fatal("the new login is lost", err)
 		}
 	}
 }

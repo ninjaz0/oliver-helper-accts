@@ -200,7 +200,12 @@ func (c *Coordinator) RenewOwnLogin(ctx context.Context, card, login, actor stri
 		in.AccountID, in.UserID = cmp.Or(in.AccountID, l.AccountID), cmp.Or(in.UserID, l.UserID)
 		in.Bundle.IDToken = cmp.Or(in.Bundle.IDToken, l.Bundle.IDToken)
 		in.Bundle.ChatGPTAccountID = cmp.Or(in.Bundle.ChatGPTAccountID, l.AccountID)
-		return c.store.RenewOwnLogin(l, in, actor)
+		// The new login counts in any case. The old one is used up.
+		if err = c.store.RenewOwnLogin(l, in, actor); err != nil || in.PlanType == "" || store.ExclusivePlan(in.PlanType) == l.Plan {
+			return err
+		}
+		_, err = c.store.ConfirmFault(l, "plan")
+		return err
 	}
 	return fmt.Errorf("%w: 这份登录已经结束，请刷新列表", store.ErrNotFound)
 }
@@ -416,6 +421,9 @@ func (c *Coordinator) checkExclusiveLocked(ctx context.Context, id string, mayRe
 			}
 			if a.Status == "expired" {
 				return store.ErrConflict
+			}
+			if plan := res.UserInfo.PlanType; plan != "" && store.ExclusivePlan(plan) != a.PlanType {
+				return save(plan, store.QuotaSnapshot{}, "", true)
 			}
 			b = res.Bundle
 			mayRefresh = false

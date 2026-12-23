@@ -541,12 +541,6 @@ func (s *Store) SaveExclusiveLogin(id string, generation int64, in AccountUpsert
 			return err
 		}
 	}
-	// A renewal can be what a corrected account still needed.
-	if in.SourceKind != "refresh" || a.Fault == "" {
-		if err = s.resumeOrderTx(tx, id, now); err != nil {
-			return err
-		}
-	}
 	if err = s.recordAuditTx(tx, a.TenantID, in.Actor, "exclusive."+in.SourceKind, "exclusive", id, "独享授权已更新", now); err != nil {
 		return err
 	}
@@ -595,9 +589,9 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return false, err
 	}
-	// The answer is about what was sold when the server asked.
-	if other && err == nil && a.TenantID != "" && (before.TenantID != a.TenantID || before.startedAt != a.startedAt) {
-		return false, fmt.Errorf("%w: 账号已重新交付，请刷新列表", ErrConflict)
+	// The answer is about the card as it was when the server asked.
+	if err == nil && (before.PlanType != a.PlanType || a.TenantID != "" && (before.TenantID != a.TenantID || before.startedAt != a.startedAt)) {
+		return false, fmt.Errorf("%w: 账号已重新交付或修改，请刷新列表", ErrConflict)
 	}
 	readAt, due := s.readTime(q), int64(0)
 	if !relogin && before.outdated(readAt) {
