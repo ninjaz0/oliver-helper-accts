@@ -66,8 +66,9 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /agent/v1/usage/config", wrap(s.handleAgentUsageConfig))
 	mux.HandleFunc("POST /agent/v1/usage/batches", wrap(s.handleAgentUsageBatches))
 	mux.HandleFunc("POST /agent/v1/usage/status", wrap(s.handleAgentUsageStatus))
-	// Exit address observation: only tickets come from here.
-	mux.HandleFunc("POST "+egress.SessionPath, wrap(s.handleEgressSession))
+	// Exit address observation: only tickets come from here. A client that waits
+	// for a required update goes on reporting, only unversioned ones are refused.
+	mux.HandleFunc("POST "+egress.SessionPath, current(s.handleEgressSession))
 	mux.HandleFunc("POST "+egress.EndPath, wrap(s.handleEgressEnd))
 }
 

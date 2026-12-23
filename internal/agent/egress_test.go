@@ -162,6 +162,9 @@ func (s *egressSim) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "POST " + simHost + egress.SessionPath:
 		var body egress.SessionRequest
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		if r.Header.Get("X-ACCTS-Build") != Build {
+			s.t.Errorf("asked as build %q", r.Header.Get("X-ACCTS-Build"))
+		}
 		s.note("ask %s %s", auth, body.Session)
 		if asked == nil || !asked(w, body.Session) {
 			s.answer(w, body.Session)
@@ -669,6 +672,35 @@ func TestEgressServerDoesNotTakePart(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A server that wants a newer client refuses with 426. That is an ordinary
+// failure: ask again more and more slowly, and go on once it is accepted.
+func TestEgressRefusedAsOutdated(t *testing.T) {
+	runEgressSim(t, func(s *egressSim) {
+		s.token = "anna"
+		s.asked = func(w http.ResponseWriter, _ string) bool { w.WriteHeader(http.StatusUpgradeRequired); return true }
+		s.start()
+		var last, gap float64
+		got := s.after(1800)
+		for i, line := range got {
+			var sec float64
+			if n, _ := fmt.Sscanf(line, "%g ask anna", &sec); n != 1 {
+				t.Fatal("contacted an entry", line)
+			}
+			if i > 0 {
+				gap = sec - last
+			}
+			last = sec
+		}
+		if len(got) < 20 || len(got) > 32 || gap < 70 {
+			t.Fatal(len(got), "questions in half an hour, the last after", gap, "seconds")
+		}
+		s.set(func() { s.asked = nil })
+		if got := s.after(100); len(got) < 2 || !strings.HasSuffix(got[1], " s1 v4 1") {
+			t.Fatal("not resumed", got)
+		}
+	})
 }
 
 // Redirects by an entry are not followed either.
@@ -1247,4 +1279,3 @@ func TestEgressLoginFollowsTheCA(t *testing.T) {
 		t.Fatal("keeps trusting the CA before")
 	}
 }
-

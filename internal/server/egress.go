@@ -360,6 +360,8 @@ func (s *Server) handleEgressSession(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// A computer that never hosts is only seen here.
+	s.sawClient(r, dev.ID)
 	var body egress.SessionRequest
 	if !decodeJSON(w, r, &body, egressBodyLimit) {
 		return

@@ -581,6 +581,7 @@ func (r *egressRun) post(ctx context.Context, path string, in, out any) egressRe
 		return egressReply{err: err}
 	}
 	req.Header.Set("Content-Type", "application/json")
+	announceBuild(req)
 	res, err := r.site.Do(req)
 	if err != nil {
 		return egressReply{err: err}
