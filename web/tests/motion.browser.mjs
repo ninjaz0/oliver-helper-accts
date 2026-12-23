@@ -222,3 +222,34 @@ test('copy feedback expiring after a redraw leaves the button labelled', async (
   });
   assert.equal(label, '复制');
 });
+
+test('failed shop filters cannot mix the old rows with a different query', async () => {
+  const state = await page.evaluate(async () => {
+    const { createShopAdmin } = await import('/admin/shop.js'), { api } = await import('/api.js');
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    let fail;
+    api.shopAdmin = async path => {
+      if (path.includes('status=queued') || path.includes('attention=1')) return new Promise((_, reject) => { fail = reject; });
+      if (path.startsWith('/orders')) return { orders: [{ id: 'original', name: '订单', status: 'active', cash: 100, bonus: 0 }], next: 7 };
+      if (path.startsWith('/topups')) return { topups: [{ no: 'original', amount: 100, status: 'paid' }] };
+      return { products: [] };
+    };
+    const admin = createShopAdmin({ workspace: () => root, toast() {}, snapshot: () => ({}) });
+    admin.open('orders');
+    admin.show();
+    await flush();
+    const result = [];
+    for (const tab of ['orders', 'topups']) {
+      if (tab === 'topups') { admin.open(tab); await flush(); }
+      const filter = root.querySelector('#order-filter, #topup-attention');
+      if (tab === 'orders') filter.value = 'queued'; else filter.checked = true;
+      filter.dispatchEvent(new Event('change'));
+      result.push(!!root.querySelector('tbody').closest('[inert]'));
+      fail(Error('offline'));
+      await flush();
+      result.push(tab === 'orders' ? filter.value : filter.checked);
+    }
+    return result;
+  });
+  assert.deepEqual(state, [true, '', true, false]);
+});
