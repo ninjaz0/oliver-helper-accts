@@ -194,3 +194,15 @@ test('adding a selected option applies the new device choice without resetting o
   });
   assert.deepEqual(result, ['b', 'draft']);
 });
+
+test('an interrupted resize cannot disable scrolling in the next dialog', async () => {
+  await page.evaluate(() => controller.open({ title: '短', bodyHTML: '<p>短</p>' }));
+  await page.waitForFunction(() => !!document.querySelector('dialog[open]')?.offsetHeight);
+  await page.waitForTimeout(100);
+  await page.evaluate(() => controller.open({ title: '长', bodyHTML: '<p>长</p>'.repeat(60) }));
+  await page.waitForSelector('dialog[data-fluid]', { timeout: 2000 });
+  await page.evaluate(() => controller.close());
+  await page.waitForTimeout(350);
+  await page.evaluate(() => controller.open({ title: '再开', bodyHTML: '<p>长</p>'.repeat(60) }));
+  assert.equal(await page.locator('.modal__body').evaluate(el => getComputedStyle(el).overflowY), 'auto');
+});

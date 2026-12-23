@@ -234,17 +234,18 @@ function watchChoices() {
 
 /** A box whose height follows its content. Resizing the window stays direct. */
 export function fluid(el) {
-  if (!globalThis.ResizeObserver || !el?.animate) return;
+  if (!globalThis.ResizeObserver || !globalThis.MutationObserver || !el?.animate) return;
   let height = 0, goal = 0, run = null;
   const closed = () => el.nodeName === 'DIALOG' && !el.open;
   new ResizeObserver(() => { if (!run) height = closed() ? 0 : el.offsetHeight; }).observe(el);
   new MutationObserver(() => {
-    if (closed()) { run?.cancel(); run = null; height = 0; return; }
+    if (closed()) { run?.cancel(); run = null; height = 0; delete el.dataset.fluid; return; }
     const from = run ? el.offsetHeight : height, time = run?.currentTime;
     run?.cancel();
     const to = el.offsetHeight;
-    if (run && to === goal) { run.play(); run.currentTime = time; return; }
+    if (run && to === goal && !still()) { run.play(); run.currentTime = time; return; }
     run = null;
+    delete el.dataset.fluid;
     height = goal = to;
     if (!from || !to || Math.abs(to - from) < 2) return;
     const mine = run = animate(el, [{ height: from + 'px' }, { height: to + 'px' }], 3, 'standard');
