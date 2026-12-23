@@ -64,29 +64,81 @@ func waitNotes(t *testing.T, dir, want string) {
 	}
 }
 
-// Everyone who is signed in gets the notice once. Signing in does not count as
-// having read it, because the login window says nothing about observation.
+// signedIn is a Core with somebody signed in.
+type signedIn struct {
+	*fakeCore
+	config agent.UIConfig
+}
+
+func (c *signedIn) Snapshot() agent.LocalSnapshot { return agent.LocalSnapshot{Config: c.config} }
+
+// Every user reads about observation once, and only while the server observes.
 func TestEgressNotice(t *testing.T) {
-	b, _, _ := newTestBridge(t)
+	const site = "https://accts.test"
+	b, core, _ := newTestBridge(t)
+	peer := &signedIn{fakeCore: core}
+	b.core = peer
 	// On a new computer the directory does not exist yet.
-	b.fallback.Dir = filepath.Join(t.TempDir(), "new")
-	pending := func() bool {
+	dir := filepath.Join(t.TempDir(), "new")
+	b.fallback.Dir = dir
+	signIn := func(user string) { peer.config = agent.UIConfig{ServerURL: site, TenantID: user} }
+	observe := func(server string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "egress-on"), []byte(server), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expect := func(want bool, when string) {
 		t.Helper()
 		s, err := bcall(t, b, "get_desktop_state", "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		return s.(desktopState).EgressNotice
+		if s.(desktopState).EgressNotice != want {
+			t.Fatalf("notice %v, want %v: %s", !want, want, when)
+		}
 	}
-	if !pending() {
-		t.Fatal("no notice for a user of an earlier version")
+	read := func() {
+		t.Helper()
+		if s, err := bcall(t, b, "ack_egress_notice", ""); err != nil || s.(desktopState).EgressNotice {
+			t.Fatal("comes back after it was read", err)
+		}
 	}
-	if _, err := bcall(t, b, "login", `{}`); err != nil || !pending() {
-		t.Fatal("a new user is not told", err)
+
+	expect(false, "nobody is signed in")
+	signIn("anna")
+	if _, err := bcall(t, b, "login", `{}`); err != nil {
+		t.Fatal(err)
 	}
-	if s, err := bcall(t, b, "ack_egress_notice", ""); err != nil || s.(desktopState).EgressNotice || pending() {
-		t.Fatal("comes back after it was read", err)
+	expect(false, "the server does not observe")
+	observe("https://other.test")
+	expect(false, "another server observes")
+	observe(site)
+	expect(true, "the server has begun to observe")
+	read()
+	expect(false, "anna has read it")
+	signIn("ben")
+	expect(true, "ben has not")
+	read()
+	signIn("anna")
+	expect(false, "anna still has")
+
+	// Up to 0.6 an empty file said that the login window had told the user. The
+	// one who is signed in keeps that, also when observation begins later.
+	dir = t.TempDir()
+	b.fallback.Dir = dir
+	if err := os.WriteFile(filepath.Join(dir, egressNoticeFile), nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
+	expect(false, "the server does not observe")
+	signIn("ben")
+	observe(site)
+	expect(true, "ben came later")
+	signIn("anna")
+	expect(false, "anna was told by the login window")
 }
 
 func TestEgressHelper(t *testing.T) {

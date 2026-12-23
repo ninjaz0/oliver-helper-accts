@@ -533,15 +533,6 @@ dialog.modal.modal--compact {
   margin-top: 6px;
 }
 
-/* Login-card usage disclosure */
-.auth-note {
-  margin-top: 16px;
-  font-size: var(--text-xs);
-  line-height: 1.6;
-  color: var(--ink-muted);
-  text-align: center;
-}
-
 /* Usage statistics (tenant-scoped) */
 .usage-portal__body {
   padding: 16px 18px 18px;
@@ -686,7 +677,7 @@ dialog.modal.modal--compact {
 }
 #pg-form .select, #pg-form .input { min-width: 0; width: 100%; }
 #pg-form .grant-term { min-inline-size: 0; flex-wrap: wrap; }
-.dl-hero__meta, .dl-label, .quota-card__hint, .quota-card__label, .auth-note, .auth-download__sub {
+.dl-hero__meta, .dl-label, .quota-card__hint, .quota-card__label, .auth-download__sub {
   color: var(--ink-secondary);
 }
 .usage-portal__cards + .field__hint { margin: 8px 0 0; }

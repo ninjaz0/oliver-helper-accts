@@ -103,6 +103,8 @@ type egressCollector struct {
 	lock  func() (release func(), err error)
 	log   func(text string)
 	crash func(detail string)
+	// answer keeps whether the server observes, see EgressObserved.
+	answer func(server string, on bool)
 
 	// Replaced in tests.
 	client func(egressLogin) *http.Client
@@ -127,10 +129,34 @@ func newEgressCollector(dir string, login func() (egressLogin, bool), wake <-cha
 		},
 		log:    func(text string) { _ = ProcessLog(dir, "agent").Line("INFO", "egress", text) },
 		crash:  func(detail string) { RecordCrash(dir, "agent", "recovered_panic", 0, detail) },
+		answer: func(server string, on bool) { keepEgressAnswer(dir, server, on) },
 		client: egressLogin.client,
 		dial:   (&net.Dialer{}).DialContext,
 		proxy:  systemProxyFunc,
 		wall:   time.Now,
+	}
+}
+
+// egressOnFile names the server whose latest answer was that it observes.
+// The observer may be the Core, a service or a helper of the desktop shell, and
+// all of them share the data directory with the windows.
+const egressOnFile = "egress-on"
+
+// EgressObserved reports whether server observes the exit addresses of the
+// device at dir. It is false until the server has said so.
+func EgressObserved(dir, server string) bool {
+	raw, err := os.ReadFile(filepath.Join(dir, egressOnFile))
+	return err == nil && server != "" && string(raw) == strings.TrimRight(server, "/")
+}
+
+// A failure is made good by the next answer, a few minutes later.
+func keepEgressAnswer(dir, server string, on bool) {
+	path := filepath.Join(dir, egressOnFile)
+	switch {
+	case !on:
+		_ = os.Remove(path)
+	case !EgressObserved(dir, server):
+		_ = atomicWriteFile(path, []byte(strings.TrimRight(server, "/")), 0o600)
 	}
 }
 
@@ -350,6 +376,7 @@ func (r *egressRun) answered(res egress.SessionResponse, got egressReply) {
 			return
 		}
 		r.misses = 0
+		r.answer(r.who.server, true)
 		if res.Session == r.session {
 			r.summarize()
 		} else {
@@ -373,11 +400,13 @@ func (r *egressRun) answered(res egress.SessionResponse, got egressReply) {
 	case http.StatusOK:
 		if got.err == nil && !res.Enabled {
 			wait := time.Duration(res.RetryAfterMs) * time.Millisecond
+			r.answer(r.who.server, false)
 			r.pause(min(max(wait, time.Minute), time.Hour), "服务器没有启用出口观测")
 			return
 		}
 		r.pause(egressOldServer, "服务器版本不支持出口观测")
 	case http.StatusNotFound, http.StatusMethodNotAllowed:
+		r.answer(r.who.server, false)
 		r.pause(egressOldServer, "服务器版本不支持出口观测")
 	case http.StatusUnauthorized, http.StatusForbidden:
 		r.pause(egressDenied, "服务器拒绝为本设备观测出口")

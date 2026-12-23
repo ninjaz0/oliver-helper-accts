@@ -1,25 +1,33 @@
 package main
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
 )
 
-// egressNoticeFile marks a user who has been told what exit address
-// observation does. Everyone who is signed in sees a notice once.
+// egressNoticeFile lists the users of this computer who have been told what exit
+// address observation does. Each of them sees a notice once, as soon as the
+// server observes.
 const egressNoticeFile = "egress-notice"
 
 func (b *Bridge) desktopState() desktopState {
 	s := b.host.desktopState()
-	if dir := b.fallback.Dir; dir != "" {
-		_, err := os.Stat(filepath.Join(dir, egressNoticeFile))
-		s.EgressNotice = os.IsNotExist(err)
-	}
 	snap := b.snapshot()
+	if dir, user := b.fallback.Dir, egressUser(snap); dir != "" && user != "" {
+		told := toldAboutEgress(dir, user)
+		s.EgressNotice = !told && agent.EgressObserved(dir, snap.Config.ServerURL)
+	}
 	s.serverTarget = loginTarget(snap)
 	b.mu.Lock()
 	s.ThemeSessionOnly = b.sessionTheme != ""
@@ -32,12 +40,45 @@ func (b *Bridge) desktopState() desktopState {
 	return s
 }
 
+// egressUser stands for the signed-in user without naming them.
+func egressUser(s agent.LocalSnapshot) string {
+	who := cmp.Or(s.Config.TenantID, s.Config.DeviceID)
+	if who == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(s.Config.ServerURL + "\n" + who))
+	return hex.EncodeToString(sum[:8])
+}
+
+// toldAboutEgress reports whether user has read the notice. Up to 0.6 the file
+// was empty and the login window told everyone who signed in. That counts for
+// whoever is signed in now, not for those who come later.
+func toldAboutEgress(dir, user string) bool {
+	raw, err := os.ReadFile(filepath.Join(dir, egressNoticeFile))
+	if err != nil {
+		return false
+	}
+	if len(raw) == 0 {
+		rememberEgressUser(dir, user)
+		return true
+	}
+	return slices.Contains(strings.Fields(string(raw)), user)
+}
+
+// Without the file the notice comes back, which is all that happens.
+func rememberEgressUser(dir, user string) {
+	f, err := os.OpenFile(filepath.Join(dir, egressNoticeFile), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.WriteString(user + "\n")
+}
+
 func (b *Bridge) ackEgressNotice() {
-	if dir := b.fallback.Dir; dir != "" {
-		// Without the file the notice comes back, which is all that happens.
-		// Before the first login the directory may not exist yet.
-		_ = os.MkdirAll(dir, 0o700)
-		_ = os.WriteFile(filepath.Join(dir, egressNoticeFile), nil, 0o600)
+	dir, user := b.fallback.Dir, egressUser(b.snapshot())
+	if dir != "" && user != "" && !toldAboutEgress(dir, user) {
+		rememberEgressUser(dir, user)
 	}
 }
 
