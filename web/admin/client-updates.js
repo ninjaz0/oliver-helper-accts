@@ -51,7 +51,7 @@ function releases(data) {
   return `<div class="table-wrap client-releases"><table><thead><tr><th>版本</th><th>适用于</th><th>说明</th><th>状态</th><th class="actions-heading">操作</th></tr></thead><tbody>${data.releases.map((r) => {
     const a = releaseActions(data, r);
     return `<tr><td><div class="cell-main">${r.version ? `v${esc(r.version)}` : '—'}</div><div class="cell-sub">构建 ${r.build}${r.publishedAt ? ` · ${esc(fmtDateTime(r.publishedAt))}` : ''}</div></td>
-      <td>${esc([...new Set(r.platforms.map((x) => PLATFORM[x] || x))].join('、') || '—')}</td><td>${esc(r.notes || '')}</td><td>${esc(a.note)}</td>
+      <td>${esc([...new Set(r.platforms.map((x) => SYSTEM[x.split('-')[0]] || x))].join('、') || '—')}</td><td>${esc(r.notes || '')}</td><td>${esc(a.note)}</td>
       <td><div class="row-actions">${a.act ? `<button type="button" class="btn btn--sm btn--primary" data-update-act="${a.act}" data-build="${r.build}">${a.label}</button>` : ''}</div></td></tr>`;
   }).join('')}</tbody></table></div>`;
 }
@@ -97,7 +97,7 @@ const CONFIRM = {
     absent: trialState(data, r).absent }),
   hold: () => ({ title: '暂停推送', body: '已经更新的电脑不会退回。', ok: '暂停' }),
   legacy: (data) => (data.policy.blockLegacy
-    ? { title: '恢复旧版客户端', body: '', ok: '恢复' }
+    ? { title: '恢复旧版客户端', body: `${data.counts.legacy || 0} 台电脑可以重新开始托管。`, ok: '恢复' }
     : { title: '停用旧版客户端', body: `${data.counts.legacy || 0} 台电脑会停止托管，用户要手动安装新版。`, ok: '停用旧版' }),
 };
 
@@ -179,7 +179,7 @@ export function createClientUpdates({ workspace, openModal, closeModal, setModal
     const run = { test: () => api.pushClientUpdate(release.build, 'test'), all: () => api.pushClientUpdate(release.build, 'all', !!text.absent.length),
       hold: () => api.holdClientUpdate(), legacy: () => api.blockLegacyClients(!data.policy.blockLegacy) }[act];
     const sure = text.absent?.length ? `<label class="checkbox-row"><input type="checkbox" required><span>没有在 ${text.absent.join('、')} 上试过，仍然转为正式版</span></label>` : '';
-    dialog({ ...text, body: `${text.body ? `<p>${esc(text.body)}</p>` : ''}${sure}`, danger: act === 'all' || act === 'legacy' && !data.policy.blockLegacy }, run);
+    dialog({ ...text, body: `<p>${esc(text.body)}</p>${sure}`, danger: act === 'all' || act === 'legacy' && !data.policy.blockLegacy }, run);
   }
 
   return { show, close, reload: () => load(true) };
