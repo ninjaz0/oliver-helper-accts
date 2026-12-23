@@ -2,6 +2,19 @@
 
 2026-12-23，分支 `feat/auto-update`。做法见 [更新演练](drill.md)，设计见 [README](README.md)。
 
+## 审查和修改之后的复验（2026-12-23，分支 `fix/client-070`）
+
+| 检查 | 结果 |
+|---|---|
+| Mac 真机，13 个场景 | 92 项全部通过。更新时后台空档 12.3 秒，新版崩溃再换回 20.8 秒 |
+| Windows（GitHub 的机器），12 个场景 | 全部通过 |
+| 两个安装器同时启动 | 两个系统都只有一个生效，约 1 分钟后更新成功 |
+| 安装器接手前就退出 | 旧版没有关闭，约 10 秒后重试成功 |
+| 安装器放弃时交接记录删不掉 | 旧版照常打开，记录随后清掉，再推送能更新。Windows 上用真实的文件占用，Mac 上模拟 |
+| 安装器相关测试在 Windows 上各重复 20 次 | 真实进程、文件和记录两组全部通过，另有两项只在 Mac 和 Linux 上跑 |
+
+下面是第一次完整验证的记录。
+
 ## Mac 真机（macOS 27.2.1，Apple 芯片）
 
 | 检查 | 结果 |
@@ -39,6 +52,8 @@
 | 交接单过期、电脑重启、改过时间、登录被换过，一律不用 | `TestUpdateTicketRefused`、`TestUpdateTicketRunsOut` |
 | 后台起不来时，界面进程接着托管 | `TestUpdateGoesOnInASession` |
 | 登录进行中收到更新，等它结束 | `TestUpdateDoesNotInterruptASignIn`、`TestUpdateWaitsForSignIn` |
+| 电脑在更新途中睡眠过久，正常的新版不会被换掉 | `TestTableSleepDuringAnUpdate` |
+| 换回旧版时又打开了程序，只有一个安装器在做 | `TestTableOneInstallerGoesBack` |
 | 每一步断电一次或两次、失败一次、一直写不进磁盘，都能继续或换回 | `TestTablePowerCuts`、`TestTableFailures`、`TestTableEveryState` |
 | 界面反复崩溃而后台仍占着锁，也能换回 | `TestNewProgramGoesBackWhileTheServiceRuns` |
 | 安装前文件被改动过就不装 | `TestInstallerChecksAgain` |
