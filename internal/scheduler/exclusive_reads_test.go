@@ -289,3 +289,30 @@ func TestQuotaIsReadMoreOftenOnlyBeforeASwitch(t *testing.T) {
 		}
 	})
 }
+
+// A card that was read while it waited for its turn in the usual pass is not
+// read again.
+func TestUsualPassSkipsWhatWasJustRead(t *testing.T) {
+	w := newQuotaWorld(t, "one")
+	w.advance(11 * time.Minute)
+	free := w.coord.lockAccount(w.cards[0].id)
+	done := make(chan struct{})
+	go func() { defer close(done); w.coord.runExclusivePass(t.Context()) }()
+	for until := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		w.coord.locksMu.Lock()
+		waiting := w.coord.accLocks["account:"+w.cards[0].id].refs > 1
+		w.coord.locksMu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal("the pass did not come to the card")
+		}
+	}
+	w.must(w.coord.checkExclusiveLocked(t.Context(), w.cards[0].id, true))
+	free()
+	<-done
+	if n := len(w.cards[0].reads); n != 1 {
+		t.Fatal("read", n, "times")
+	}
+}

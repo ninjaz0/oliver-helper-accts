@@ -38,3 +38,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_exclusive_logins_open ON exclusive_logins(
 CREATE UNIQUE INDEX IF NOT EXISTS idx_exclusive_logins_rt ON exclusive_logins(rt_fingerprint) WHERE rt_fingerprint<>'' AND state IN ('active','ending');
 CREATE INDEX IF NOT EXISTS idx_exclusive_logins_device ON exclusive_logins(device_id,state);
 CREATE INDEX IF NOT EXISTS idx_exclusive_logins_revoke ON exclusive_logins(next_attempt_at) WHERE state='ending';
+
+-- A sign-in that a computer has begun. Its result only counts while the card is
+-- still in the same turn: a later one worked or was corrected meanwhile.
+CREATE TABLE IF NOT EXISTS exclusive_signins (
+    flow TEXT PRIMARY KEY,
+    card_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    turn INTEGER NOT NULL,
+    began_at INTEGER NOT NULL
+);

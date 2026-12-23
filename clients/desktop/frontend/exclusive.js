@@ -452,7 +452,8 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     const active = installed === card.email;
     const pending = !active && !!view.exclusiveSwitching && card.isCurrent;
     // With automatic switching the server would leave an empty card at once.
-    const empty = !active && isUsable(card, now) && exclusiveExhausted(card, now);
+    // Signing in stays possible: it is the way to a new reading.
+    const empty = !active && !needsLogin(card) && isUsable(card, now) && exclusiveExhausted(card, now);
     let label = installed ? '切换到此账号' : '一键上号', run = () => call('set_exclusive_current', { id: card.id });
     let status = installed ? view.restoreRestartsDesktop ? '切换会重启 ChatGPT，运行中的任务会中断' : '本机当前使用 ' + installed :
       view.restartsDesktop ? '上号会重启 ChatGPT，运行中的任务会中断' : '';
