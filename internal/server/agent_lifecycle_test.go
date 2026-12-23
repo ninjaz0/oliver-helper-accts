@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,7 +26,7 @@ func dialV2(t *testing.T, f *gatewayFixture) *lifecycleClient {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	t.Cleanup(cancel)
-	conn, _, err := websocket.Dial(ctx, f.agent.URL+"/agent/v2/stream", &websocket.DialOptions{HTTPClient: f.client})
+	conn, _, err := websocket.Dial(ctx, f.agent.URL+"/agent/v2/stream", &websocket.DialOptions{HTTPClient: f.client, HTTPHeader: http.Header{buildHeader: {"700"}}})
 	if err != nil {
 		t.Fatal(err)
 	}

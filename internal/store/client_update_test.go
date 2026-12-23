@@ -50,7 +50,7 @@ func TestClientUpdateDecisions(t *testing.T) {
 		}
 	}
 	// A new server asks nobody for anything.
-	if c, err := s.ClientUpdates(); err != nil || c.All != 0 || c.Test != 0 || c.BlockLegacy || target(tenants[0]) != 0 {
+	if c, err := s.ClientUpdates(); err != nil || c.All != 0 || c.Test != 0 || target(tenants[0]) != 0 {
 		t.Fatalf("%+v %v", c, err)
 	}
 	refused(s.HoldClientUpdate("x", "admin"))

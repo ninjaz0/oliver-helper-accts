@@ -121,6 +121,9 @@ func TestAdminUserDualIdentityAndDesktopBoundary(t *testing.T) {
 		b, _ := json.Marshal(body)
 		req, _ := http.NewRequest(method, ts.URL+p, bytes.NewReader(b))
 		req.Header.Set("Content-Type", "application/json")
+		if strings.HasPrefix(p, "/agent/") {
+			req.Header.Set(buildHeader, "700")
+		}
 		res, err := c.Do(req)
 		if err != nil {
 			t.Fatal(err)

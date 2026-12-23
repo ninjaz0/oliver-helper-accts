@@ -178,7 +178,7 @@ func TestSingleModeLoginAutoGrantAndPoolFreeUnchanged(t *testing.T) {
 	mainTS := httptest.NewServer(f.Handler())
 	defer mainTS.Close()
 	login := func(user string) string {
-		res, err := http.Post(mainTS.URL+"/agent/v1/login", "application/json", strings.NewReader(fmt.Sprintf(`{"username":%q,"password":"password-12345","name":"Mac"}`, user)))
+		res, err := postClientLogin(mainTS.URL, strings.NewReader(fmt.Sprintf(`{"username":%q,"password":"password-12345","name":"Mac"}`, user)))
 		if err != nil || res.StatusCode != 200 {
 			t.Fatalf("login %s: %v %v", user, err, res)
 		}

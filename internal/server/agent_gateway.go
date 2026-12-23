@@ -45,10 +45,19 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 			h(w, r)
 		}
 	}
+	// Reject unversioned clients before reading credentials or looking up a
+	// possibly revoked device. Cleanup and update discovery remain available.
+	current := func(h http.HandlerFunc) http.HandlerFunc {
+		return wrap(func(w http.ResponseWriter, r *http.Request) {
+			if !s.refuseOutdated(w, r, "", "") {
+				h(w, r)
+			}
+		})
+	}
 	mux.HandleFunc("POST /agent/v1/reports", wrap(s.handleReport))
-	mux.HandleFunc("POST /agent/v1/login", wrap(s.handleAgentLogin))
+	mux.HandleFunc("POST /agent/v1/login", current(s.handleAgentLogin))
 	mux.HandleFunc("POST /agent/v1/logout", wrap(s.handleAgentLogout))
-	mux.HandleFunc("POST /agent/v1/register", wrap(s.handleAgentRegister))
+	mux.HandleFunc("POST /agent/v1/register", current(s.handleAgentRegister))
 	mux.HandleFunc("GET /agent/v1/state", wrap(s.handleAgentState))
 	mux.HandleFunc("POST /agent/v1/update-result", wrap(s.handleUpdateResult))
 	mux.HandleFunc("POST /agent/v1/exclusive/current", wrap(s.handleAgentExclusive))
@@ -66,8 +75,8 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /agent/v1/lease/return/upload", wrap(s.handleAgentLeaseReturnHTTP))
 	mux.HandleFunc("POST /agent/v1/lease/return/confirm", wrap(s.handleAgentLeaseReturnHTTP))
 	mux.HandleFunc("POST /agent/v1/cert/renew", wrap(s.handleAgentCertRenew))
-	mux.HandleFunc("GET /agent/v1/stream", wrap(s.handleAgentStream))
-	mux.HandleFunc("GET /agent/v2/stream", wrap(s.handleAgentStream))
+	mux.HandleFunc("GET /agent/v1/stream", current(s.handleAgentStream))
+	mux.HandleFunc("GET /agent/v2/stream", current(s.handleAgentStream))
 	mux.HandleFunc("GET /agent/v1/grants", wrap(s.handleAgentState))
 	mux.HandleFunc("GET /agent/v1/lease/return/receipt", wrap(s.handleReceipt))
 	mux.HandleFunc("POST /agent/v1/stop", wrap(s.handleStop))
@@ -164,9 +173,6 @@ func (s *Server) handleAgentLogin(w http.ResponseWriter, r *http.Request) {
 		AppInfo  store.AppInfo `json:"appInfo"`
 	}
 	if !decodeJSON(w, r, &body, 32768) {
-		return
-	}
-	if r.Header.Get("X-Accts-Protocol") == "2" && s.refuseOutdated(w, r, "", "") {
 		return
 	}
 	src := s.loginSource(r)

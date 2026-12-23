@@ -794,6 +794,7 @@ func registerDevice(ctx context.Context, serverURL string, hc *http.Client, code
 		return "", "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	announceBuild(req)
 	if v2 {
 		req.Header.Set("X-Accts-Protocol", "2")
 	}
@@ -876,6 +877,8 @@ func loginDevice(ctx context.Context, serverURL string, hc *http.Client, usernam
 	if tenantID != nil {
 		req.Header.Set("X-Accts-Protocol", "2")
 		announce(req)
+	} else {
+		announceBuild(req)
 	}
 	res, err := hc.Do(req)
 	if err != nil {

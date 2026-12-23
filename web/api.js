@@ -243,7 +243,6 @@ export const api = {
   clientUpdates: (opts) => request('GET', '/api/admin/client-updates', undefined, opts),
   pushClientUpdate: (build, to, untested = false) => request('POST', '/api/admin/client-updates/push', { build, to, untested }),
   holdClientUpdate: () => request('POST', '/api/admin/client-updates/hold', {}),
-  blockLegacyClients: (blocked) => request('PUT', '/api/admin/client-updates/legacy', { blocked }),
   assignExclusive: (id, tenantId) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/assign`, { tenantId }),
   startDeviceLogin: (payload, opts) => request('POST', '/api/accounts/login/device/start', payload, opts),
   startPKCE: (payload, opts) => request('POST', '/api/accounts/login/pkce/start', payload, opts),

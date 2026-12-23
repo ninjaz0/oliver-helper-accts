@@ -27,6 +27,7 @@ import (
 // The new program of these tests is this test binary with a different end. As a
 // new program it only has to say what it is.
 func init() {
+	Build = "700" // Simulate a packaged client in tests against the real gateway.
 	if len(os.Args) == 2 && os.Args[1] == SelfCheckArg {
 		exe, _ := os.Executable()
 		raw, _ := os.ReadFile(exe)

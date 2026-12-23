@@ -133,6 +133,9 @@ func TestControlPlaneAndMTLSAgentFullLifecycle(t *testing.T) {
 		b, _ := json.Marshal(payload)
 		req, _ := http.NewRequest(method, baseURL+path, bytes.NewReader(b))
 		req.Header.Set("Content-Type", "application/json")
+		if strings.HasPrefix(path, "/agent/") {
+			req.Header.Set(buildHeader, "700")
+		}
 		res, err := client.Do(req)
 		if err != nil {
 			t.Fatalf("%s %s failed: %v", method, path, err)
@@ -210,7 +213,7 @@ func TestControlPlaneAndMTLSAgentFullLifecycle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	wsURL := "wss" + strings.TrimPrefix(agentTS.URL, "https") + "/agent/v1/stream"
-	wsConn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPClient: agentHTTP})
+	wsConn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPClient: agentHTTP, HTTPHeader: http.Header{buildHeader: {"700"}}})
 	if err != nil {
 		t.Fatalf("ws dial failed: %v", err)
 	}
@@ -478,7 +481,7 @@ func (f *gatewayFixture) lease(t *testing.T) (store.Grant, store.Account) {
 
 func (f *gatewayFixture) dial(t *testing.T, ctx context.Context) *websocket.Conn {
 	t.Helper()
-	conn, _, err := websocket.Dial(ctx, "wss"+strings.TrimPrefix(f.agent.URL, "https")+"/agent/v1/stream", &websocket.DialOptions{HTTPClient: f.client})
+	conn, _, err := websocket.Dial(ctx, "wss"+strings.TrimPrefix(f.agent.URL, "https")+"/agent/v1/stream", &websocket.DialOptions{HTTPClient: f.client, HTTPHeader: http.Header{buildHeader: {"700"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -920,7 +923,7 @@ func TestBearerPasswordLoginStreamAndLogoutOnMainHandler(t *testing.T) {
 	defer mainTS.Close()
 
 	// 1. POST /agent/v1/login on primary HTTPS handler returns a Bearer device token.
-	res, err := http.Post(mainTS.URL+"/agent/v1/login", "application/json", strings.NewReader(`{"username":"alice","password":"password-12345","name":"Alice-Mac"}`))
+	res, err := postClientLogin(mainTS.URL, strings.NewReader(`{"username":"alice","password":"password-12345","name":"Alice-Mac"}`))
 	if err != nil || res.StatusCode != 200 {
 		t.Fatalf("agent login failed: err=%v status=%v", err, res)
 	}
@@ -947,7 +950,7 @@ func TestBearerPasswordLoginStreamAndLogoutOnMainHandler(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	conn, _, err := websocket.Dial(ctx, mainTS.URL+"/agent/v1/stream", &websocket.DialOptions{
-		HTTPHeader: http.Header{"Authorization": {"Bearer " + loginOut.Token}},
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + loginOut.Token}, buildHeader: {"700"}},
 	})
 	if err != nil {
 		t.Fatalf("bearer ws dial failed: %v", err)
@@ -1059,7 +1062,7 @@ func TestHeartbeatAckReflectsActiveAndClearedGrant(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	conn, _, err := websocket.Dial(ctx, f.agent.URL+"/agent/v1/stream", &websocket.DialOptions{HTTPClient: f.client})
+	conn, _, err := websocket.Dial(ctx, f.agent.URL+"/agent/v1/stream", &websocket.DialOptions{HTTPClient: f.client, HTTPHeader: http.Header{buildHeader: {"700"}}})
 	if err != nil {
 		t.Fatalf("dial failed: %v", err)
 	}
@@ -1375,7 +1378,7 @@ func TestAgentStateProfileAndRealtimeTenantUpdate(t *testing.T) {
 	defer mainTS.Close()
 
 	// Password device login returns canonical profile fields.
-	res, err := http.Post(mainTS.URL+"/agent/v1/login", "application/json", strings.NewReader(`{"username":"Oliver","password":"password-12345","name":"Oliver-MBP"}`))
+	res, err := postClientLogin(mainTS.URL, strings.NewReader(`{"username":"Oliver","password":"password-12345","name":"Oliver-MBP"}`))
 	if err != nil || res.StatusCode != 200 {
 		t.Fatalf("agent login failed: err=%v status=%v", err, res)
 	}
@@ -1417,7 +1420,7 @@ func TestAgentStateProfileAndRealtimeTenantUpdate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	conn, _, err := websocket.Dial(ctx, mainTS.URL+"/agent/v1/stream", &websocket.DialOptions{
-		HTTPHeader: http.Header{"Authorization": {"Bearer " + loginOut.Token}},
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + loginOut.Token}, buildHeader: {"700"}},
 	})
 	if err != nil {
 		t.Fatalf("ws dial failed: %v", err)
@@ -1448,4 +1451,14 @@ func TestAgentStateProfileAndRealtimeTenantUpdate(t *testing.T) {
 	if st["tenantName"] != "Oliver" || st["username"] != "oliver2" || st["name"] != "Oliver-MBP" {
 		t.Fatalf("updated /agent/v1/state profile mismatch: %+v", st)
 	}
+}
+
+func postClientLogin(server string, body *strings.Reader) (*http.Response, error) {
+	req, err := http.NewRequest("POST", server+"/agent/v1/login", body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(buildHeader, "700")
+	return http.DefaultClient.Do(req)
 }

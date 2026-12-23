@@ -30,7 +30,8 @@
   - `GET /api/releases/latest` 校验当前清单及全部引用文件的大小与 SHA-256 后返回 JSON。字段含 `version, build, publishedAt, notes`，可选 `minVersion, dmg, windows.{amd64,arm64}, macos.{files,deltas}`。安装包含 `filename, url, sha256, size`。网页按文件名固定同源下载地址。
   - 清单使用 `no-cache`。安装包按清单中的固定文件名下载，0.7.0 移除三个 `latest` 安装包别名。
   - `GET /downloads/{filename}` 支持 DMG、ZIP、EXE、MSI，另有 `GET /downloads/files/{sha256}.gz` 和 `GET /downloads/deltas/{id}.oad`。文件支持 Range 和基于 SHA-256 的 ETag。带摘要且经核验的固定地址可缓存一年（`immutable`）。旧文件保留时仍能按原地址下载。
-  - `GET /api/releases/policy` 返回未登录电脑要用的构建号，`GET /api/releases/signed/{build}` 原样返回签过名的发布信息。推送、内测和停用旧版见 [auto-update](auto-update/README.md#4-服务器)。
+  - 登录、注册和建立连接需要有效的 `X-ACCTS-Build`，缺失或无效时返回 426，提示手动下载新版。版本查询、安装包下载和退出清理不受此限制。
+  - `GET /api/releases/policy` 返回未登录电脑要用的构建号，`GET /api/releases/signed/{build}` 原样返回签过名的发布信息。推送、内测和最低版本见 [auto-update](auto-update/README.md#4-服务器)。
   - 未发布、缺少所选架构或请求不存在的历史文件返回 404。清单无效、超限或被校验的清单文件缺失、损坏返回 503 和 `Retry-After: 60`。错误响应为 `no-store`。
 - **视觉与设计要求**：
   - 使用简体中文，品牌标识由深色底上的白环、蓝点（见 `assets/icon.svg` / `web/favicon.svg`）和 `Oliver ACCTS` 字标组成。
