@@ -83,3 +83,48 @@ func TestWindowsReplaceKeepsLateSave(t *testing.T) {
 		wantFile(t, dst, save)
 	}
 }
+
+// A reader that denies even FILE_SHARE_READ can block the first comparison,
+// before the rename retry loop starts. A save during that delay must still win.
+func TestWindowsReplaceWaitsForExclusiveReader(t *testing.T) {
+	for _, save := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "auth.json")
+		writeTestFile(t, path, "old!")
+		name, err := windows.UTF16PtrFromString(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := os.NewFile(uintptr(h), path)
+		done := make(chan error, 1)
+		time.AfterFunc(35*time.Millisecond, func() {
+			var e error
+			if save {
+				_, e = f.WriteAt([]byte("mine"), 0)
+			}
+			if closeErr := f.Close(); e == nil {
+				e = closeErr
+			}
+			done <- e
+		})
+		w := &CodexWriter{}
+		err = w.changeFrom(path, []byte("old!"), []byte("managed"), false)
+		if e := <-done; e != nil {
+			t.Fatal(e)
+		}
+		if save {
+			if err == nil {
+				t.Fatal("ignored a concurrent save")
+			}
+			wantFile(t, path, "mine")
+		} else {
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantFile(t, path, "managed")
+		}
+	}
+}

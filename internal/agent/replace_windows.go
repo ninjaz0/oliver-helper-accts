@@ -103,9 +103,18 @@ func readShared(path string) ([]byte, error) {
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
-	h, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
-	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	// An exclusive handle can block the very first read, before replaceFile
+	// gets a chance to retry. Reopen the path so a late save is observed.
+	var h windows.Handle
+	for delay := 10 * time.Millisecond; ; delay *= 2 {
+		h, err = windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		if err == nil {
+			break
+		}
+		if !fileInUse(err) || delay > 160*time.Millisecond {
+			return nil, &os.PathError{Op: "open", Path: path, Err: err}
+		}
+		time.Sleep(delay)
 	}
 	f := os.NewFile(uintptr(h), path)
 	defer f.Close()
