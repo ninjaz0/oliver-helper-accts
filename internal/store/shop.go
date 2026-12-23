@@ -459,6 +459,9 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 		if err = renewableTx(tx, in.ParentID, tenant, p.Plan, in.paid, now); err != nil {
 			return Order{}, false, err
 		}
+		if kind != UserKindExclusive {
+			return Order{}, false, conflict("kind_conflict", "用户类型已变更，不能续费")
+		}
 	}
 	w, err := walletTx(tx, tenant)
 	if err != nil {

@@ -448,9 +448,9 @@ func TestWaitingRenewalKeepsItsOwnerExclusive(t *testing.T) {
 	f, u, _, o, r := renewed(t)
 	f.now = time.Unix(o.ends, 0).Add(day)
 	exclusiveOK(t, f.st.ShopPass())
-	err := f.st.UpdateTenant(u, TenantInput{UserKind: UserKindPool}, "platform")
-	if err == nil {
-		t.Fatal("the renewal could never be delivered")
+	err := f.st.UpdateTenant(u, TenantInput{Name: "alice", MaxDevices: 2, UserKind: UserKindPool}, "platform")
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("type change with pending renewal: %v", err)
 	}
 	f.is(r.ID, OrderQueued, "", 0, 0)
 }

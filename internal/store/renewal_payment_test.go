@@ -40,3 +40,19 @@ func TestRenewalCreditKeepsArrivalAcrossOrderFault(t *testing.T) {
 	}
 	f.wallet(u, 0, 0)
 }
+
+func TestRenewalWaitingForSettlementAfterKindChange(t *testing.T) {
+	f := newShop(t)
+	u, _, o, top := f.payRenewal()
+	_, err := f.st.creditTopup(Payment{No: top.No, Provider: "zpay", ProviderNo: "Z", Amount: 900}, false)
+	exclusiveOK(t, err)
+	f.now = time.Unix(o.ends, 0)
+	exclusiveOK(t, f.st.ShopPass())
+	exclusiveOK(t, f.st.UpdateTenant(u, TenantInput{Name: "alice", MaxDevices: 2, UserKind: UserKindPool}, "platform"))
+	exclusiveOK(t, f.st.SettlePurchases())
+	if got := f.purchase(top); got.Status != PurchaseFailed || got.Reason == "" {
+		t.Fatalf("charged after kind change: %+v", got)
+	}
+	f.orders(u, 1)
+	f.wallet(u, 900, 0)
+}
