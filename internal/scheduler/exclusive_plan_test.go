@@ -127,4 +127,37 @@ func TestVerdictForALoginThatEnded(t *testing.T) {
 	}
 }
 
+// The administrator had entered the wrong plan. A computer that signed in
+// before the correction still has the old one with its login.
+func TestCorrectedPlanIsWhatCounts(t *testing.T) {
+	for plan, want := range map[string]string{"pro": "", "plus": "plan", "free": "plan"} {
+		f, owner, computer, card := planWorld(t, store.ClientLoginOn)
+		start, err := f.st.StartDeviceLogin(owner, computer, card)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = f.st.SaveDeviceLogin(owner, computer, card, start.Flow, store.DeviceLoginInput{Version: 1, Email: "one@example.test", AccountID: card, UserID: card, PlanType: "plus",
+			ATExpiresAt: f.clock().Add(day).Unix(), Bundle: vault.TokenBundle{AccessToken: "own-at", RefreshToken: "own-rt", ChatGPTAccountID: card}}); err != nil {
+			t.Fatal(err)
+		}
+		f.set(usageOf("pro"), nil, nil)
+		if a, err := f.coord.InspectExclusive(t.Context(), card); err != nil || a.Fault != "plan" {
+			t.Fatal("sold as plus, but it is pro", a.Fault, err)
+		}
+		if err = f.st.EditExclusive(card, store.ExclusiveEdit{Plan: "pro"}, "platform"); err != nil {
+			t.Fatal(err)
+		}
+		f.advance(time.Minute)
+		f.set(usageOf(plan), nil, nil)
+		a, err := f.coord.InspectExclusive(t.Context(), card)
+		if err != nil || a.PlanType != "pro" || a.Fault != want {
+			t.Fatalf("OpenAI says %s: %s %q %v", plan, a.PlanType, a.Fault, err)
+		}
+		// Pro has no 5-hour limit, so its reading is complete with one window.
+		if want == "" && (a.Status != "assigned" || a.QuotaError != "" || len(a.Quota) != 1) {
+			t.Fatal(a.Status, a.QuotaError, a.Quota)
+		}
+	}
+}
+
 const day = 24 * time.Hour

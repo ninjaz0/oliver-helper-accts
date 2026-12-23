@@ -1055,7 +1055,7 @@ func (OwnLogin) GoString() string { return "[REDACTED OwnLogin]" }
 // OwnLogins returns the working sign-ins of a card, the most recently used
 // first.
 func (s *Store) OwnLogins(card string) ([]OwnLogin, error) {
-	rows, err := s.db.Query(`SELECT l.id,l.card_id,l.device_id,l.tenant_id,x.email,l.plan_type,l.chatgpt_account_id,l.chatgpt_user_id,l.version,l.at_expires_at,l.enc_tokens,
+	rows, err := s.db.Query(`SELECT l.id,l.card_id,l.device_id,l.tenant_id,x.email,x.plan_type,l.chatgpt_account_id,l.chatgpt_user_id,l.version,l.at_expires_at,l.enc_tokens,
  max(d.last_seen_at,d.last_client_seen_at) FROM exclusive_logins l JOIN exclusive_accounts x ON x.id=l.card_id JOIN devices d ON d.id=l.device_id
  WHERE l.card_id=? AND l.state='active' ORDER BY l.used_at DESC,l.id`, card)
 	if err != nil {
