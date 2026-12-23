@@ -57,7 +57,7 @@ func TestReleaseHostingEndpoints(t *testing.T) {
 	// 2. Publish a release.
 	dmg := []byte(strings.Repeat("DMG-BYTES-", 1000))
 	blob := []byte("gzip-blob")
-	blobName := hexSum([]byte("file-content")) + ".gz"
+	blobName := hexSum(blob) + ".gz"
 	patch := []byte("OAD1-patch")
 	_ = os.WriteFile(filepath.Join(dir, "OliverACCTS-1.3.0.dmg"), dmg, 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "files", blobName), blob, 0o644)

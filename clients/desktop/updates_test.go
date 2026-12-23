@@ -75,7 +75,9 @@ func (w *fakeWorld) stage(_ context.Context, r *update.Release, report func(agen
 	return agent.StagePath(testRuntime.AppPath, r.Build), w.stageErr
 }
 func (w *fakeWorld) installBlock() string { return w.block }
-func (w *fakeWorld) downloadURL() string  { return "https://example.test/downloads/latest.dmg" }
+func (w *fakeWorld) downloadURL(context.Context) string {
+	return "https://example.test/downloads/OliverACCTS-0.7.1.dmg"
+}
 func (w *fakeWorld) handOver(_ context.Context, r agent.UpdateRecord, force bool) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()

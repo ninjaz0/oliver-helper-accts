@@ -100,9 +100,6 @@ func loadRelease(root *os.Root) (update.ReleaseManifest, error) {
 	if err := m.Validate(); err != nil {
 		return m, err
 	}
-	if a := m.DMG; a != nil && (!strings.HasSuffix(a.Filename, ".dmg") || a.Filename == "latest.dmg") {
-		return m, update.ErrInvalidManifest
-	}
 	if len(m.Objects()) == 0 {
 		return m, errors.New("empty release manifest")
 	}

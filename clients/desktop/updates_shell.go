@@ -6,6 +6,7 @@ import (
 	"context"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
 	"github.com/ninjaz0/oliver-helper-accts/internal/update"
@@ -78,16 +79,21 @@ func (w shellWorld) installBlock() string {
 	return agent.InstallBlock(w.s.runtime.AppPath, runtime.GOOS)
 }
 
-func (w shellWorld) downloadURL() string {
-	name := "latest.dmg"
-	if runtime.GOOS == "windows" {
-		name = "latest-windows-" + runtime.GOARCH
+func (w shellWorld) downloadURL(ctx context.Context) string {
+	if src, err := w.source(); err == nil {
+		defer src.Close()
+		ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		defer cancel()
+		if target, err := src.InstallerURL(ctx); err == nil {
+			return target
+		}
 	}
+	// The portal can retry the lookup when the person opens it.
 	server := strings.TrimRight(w.s.core.Snapshot().Config.ServerURL, "/")
 	if server == "" {
 		return ""
 	}
-	return server + "/downloads/" + name
+	return server + "/"
 }
 
 func (w shellWorld) handOver(ctx context.Context, r agent.UpdateRecord, force bool) error {
