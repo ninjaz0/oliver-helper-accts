@@ -141,10 +141,22 @@ func programIn(app string) string {
 
 // start runs the old program as the installer of the update on record.
 func (in installer) start() error {
+	// An installer that cannot take its lock would end at once. That has to come
+	// out before the working program leaves.
+	release, err := agent.HoldInstaller(in.dir)
+	if err != nil {
+		return err
+	}
+	defer release()
 	r, err := agent.ReadUpdateRecord(in.dir)
 	if err != nil || r == nil {
 		return errHandoff
 	}
+	return in.call(r, release)
+}
+
+// call starts the installer. The caller holds the lock that release gives to it.
+func (in installer) call(r *agent.UpdateRecord, release func()) error {
 	from := r.Kept
 	if r.Phase != agent.UpdateUndo && r.Kept == r.Stage {
 		from = r.App // the old program gets there only with the exchange
@@ -153,13 +165,8 @@ func (in installer) start() error {
 	if is, err := agent.Fingerprint(from); err != nil || is != r.Original {
 		return errors.Join(errors.New("保留的旧版本已损坏"), err)
 	}
-	// Create and test the lock before the working program leaves.
-	release, err := agent.HoldInstaller(in.dir)
-	if err != nil {
-		return err
-	}
-	release()
 	return in.step("begin", func() error {
+		release()
 		program := programIn(from)
 		if in.begin != nil {
 			return in.begin(program)
@@ -312,6 +319,12 @@ func (in installer) watch(r *agent.UpdateRecord) error {
 		}
 	}
 	if !ok {
+		// After a long sleep of the computer the new program does not wait for this
+		// one any more. It is on trial and counts its own crashes.
+		if now, err := agent.ReadUpdateRecord(in.dir); err == nil && now != nil && now.Nonce == r.Nonce && now.Phase == agent.UpdateTrial {
+			in.log("%s goes on by itself", r.Version)
+			return nil
+		}
 		return in.undo(r, pid, reason)
 	}
 	r.Phase = agent.UpdateTrial
@@ -376,12 +389,14 @@ func (in installer) putBack(r *agent.UpdateRecord, recorded bool) error {
 	// Two starts of the new program may each have called an installer. Only the
 	// last one that wrote its name goes on, and to exchange twice would bring the
 	// new program back.
-	now, err := agent.ReadUpdateRecord(in.dir)
-	if err != nil {
-		return err
-	}
-	if recorded && (now == nil || now.Nonce != r.Nonce || now.Phase != r.Phase || now.InstallerPID != r.InstallerPID) {
-		return errOvertaken
+	if recorded {
+		now, err := agent.ReadUpdateRecord(in.dir)
+		if err != nil {
+			return err
+		}
+		if now == nil || now.Nonce != r.Nonce || now.Phase != r.Phase || now.InstallerPID != r.InstallerPID {
+			return errOvertaken
+		}
 	}
 	if back() {
 		return nil
@@ -600,12 +615,20 @@ func (in installer) recordUndo(r *agent.UpdateRecord) error {
 
 // goBack has the old program replace this one once it has ended.
 func (in installer) goBack(r *agent.UpdateRecord, reason string) error {
+	release, err := agent.HoldInstaller(in.dir)
+	if errors.Is(err, agent.ErrInstallerRuns) {
+		return nil // Another start of this program has called one, which must keep its record.
+	}
+	if err != nil {
+		in.log("cannot go back: %v", err)
+		return err
+	}
+	defer release()
 	r.Phase, r.Reason, r.At = agent.UpdateUndo, reason, time.Now()
 	r.HostPID, r.HelperPID, r.InstallerPID = os.Getpid(), os.Getpid(), 0
 	r.Undos++
-	err := in.save(r)
-	if err == nil {
-		err = in.start()
+	if err = in.save(r); err == nil {
+		err = in.call(r, release)
 	}
 	if err != nil {
 		in.log("cannot go back: %v", err)

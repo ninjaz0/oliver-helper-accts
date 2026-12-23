@@ -1,8 +1,8 @@
 #!/bin/bash
 # The whole drill on a Mac without a person: update, service, a release that does
 # not start, an application that somebody replaced by hand, interruptions, a
-# release held back meanwhile, a Core that fails and a window that keeps crashing
-# while the service lives. Uses only "OliverACCTS Trial" and its data. Needs the
+# release held back meanwhile, a Core that fails, a window that keeps crashing
+# while the service lives and installers that get in the way of each other. Uses only "OliverACCTS Trial" and its data. Needs the
 # output of drill.sh build.
 #
 #   cmd/accts-drill/mac-check.sh <folder>
@@ -215,6 +215,46 @@ until_true "application runs" 60 ui
 until_true "service of 9001 runs" 90 svc 9001
 sleep 20
 check "9001 stays" is_build 9001
+echo "== 11. two installers start at the same time"
+to_9001
+: > "$DATA/drill-twice"
+"$DIR/accts-drill" push -dir "$DIR" -build 9002
+until_true "there were two" 120 test ! -e "$DATA/drill-twice"
+until_true "9002 installed" 180 is_build 9002
+until_true "9002 accepted" 120 logged "0.0.2 works"
+until_true "service of 9002 runs" 60 svc 9002
+check "application runs" ui
+check "nothing went back" unlogged "going back"
+echo "== 12. the installer ends before it takes over"
+to_9001
+before="$(running "$APP/Contents/MacOS/OliverACCTS")"
+echo "before save ready" > "$DATA/drill-cut"
+"$DIR/accts-drill" push -dir "$DIR" -build 9002
+until_true "interrupted" 120 no_cut
+until_true "the old version notices" 20 logged "attempt for build 9002"
+check "it is still the same application" test "$before" = "$(running "$APP/Contents/MacOS/OliverACCTS" | head -1)"
+until_true "9002 installed at the next attempt" 120 is_build 9002
+until_true "9002 accepted" 120 logged "0.0.2 works"
+until_true "service of 9002 runs" 60 svc 9002
+echo "== 13. the record cannot be removed when the installer gives up"
+to_9001
+echo ask > "$DATA/drill-wait"
+"$DIR/accts-drill" push -dir "$DIR" -build 9002
+until_true "the installer is about to begin" 120 test -e "$DATA/drill-waiting"
+"$DIR/accts-drill" push -dir "$DIR" -build 0
+echo clear > "$DATA/drill-fail"
+rm -f "$DATA/drill-wait"
+until_true "not installed" 20 logged "0.0.2 is not wanted any more"
+until_true "application runs" 60 ui
+until_true "service of 9001 runs" 90 svc 9001
+check "it could not be removed" test ! -e "$DATA/drill-fail"
+sleep 10
+check "application still runs" ui
+check "the record is gone" test ! -e "$DATA/update-handoff.json"
+"$DIR/accts-drill" push -dir "$DIR" -build 9002
+until_true "9002 installed after all" 120 is_build 9002
+until_true "9002 accepted" 120 logged "0.0.2 works"
+until_true "service of 9002 runs" 60 svc 9002
 echo "== log"
 grep -h 'update\|service' "$LOG" | tail -60
 echo "== server"

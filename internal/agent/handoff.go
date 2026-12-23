@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/update"
@@ -239,9 +240,20 @@ type UpdateHealth struct {
 }
 
 // HoldInstaller serializes installers even while the application owns agent.lock.
+// To release it twice does nothing.
 func HoldInstaller(dir string) (release func(), err error) {
-	return acquireFileLock(filepath.Join(dir, "update-installer.lock"))
+	release, err = acquireFileLock(filepath.Join(dir, "update-installer.lock"))
+	if errors.Is(err, errLockBusy) {
+		return nil, ErrInstallerRuns
+	}
+	if err != nil {
+		return nil, err
+	}
+	return sync.OnceFunc(release), nil
 }
+
+// ErrInstallerRuns passes by itself, unless that installer hangs.
+var ErrInstallerRuns = errors.New("上次更新没有结束，请重启电脑")
 
 // HoldTrial marks this process as the new program on trial for as long as it
 // lives. It fails while another one does. Unlike a process number, a lock cannot
