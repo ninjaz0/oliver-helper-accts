@@ -387,3 +387,36 @@ test('the exit picture has no private text, field values, links or form associat
       [...copy.querySelectorAll('textarea,input')].map(el => el.value)];
   }), [true, 'true', false, false, ['', '', '', '普通备注']]);
 });
+
+test('a cancelled exit, reopening and session resets retire both layers together', async () => {
+  const counts = await page.evaluate(() => {
+    window.layers = () => [...document.querySelectorAll('.modal-shade, .is-leaving')];
+    const result = [];
+    for (let i = 0; i < 4; i++) {
+      controller.open({ title: '测试' });
+      result.push(layers().length);
+      controller.close();
+      result.push(layers().length);
+    }
+    controller.forceClose();
+    result.push(layers().length);
+    controller.open({ title: '测试' });
+    controller.close();
+    for (const el of layers()) for (const run of el.getAnimations()) run.cancel();
+    return result;
+  });
+  await page.waitForTimeout(400);
+  assert.deepEqual([counts, await page.evaluate(() => layers().length)], [[0, 2, 0, 2, 0, 2, 0, 2, 0], 0]);
+});
+
+test('a stalled exit is discarded even without a finish event', async () => {
+  await page.evaluate(() => {
+    controller.open({ title: '测试' });
+    controller.close();
+    for (const el of document.querySelectorAll('.modal-shade, .is-leaving')) {
+      for (const run of el.getAnimations()) run.pause();
+    }
+  });
+  await page.waitForTimeout(400);
+  assert.equal(await page.locator('.modal-shade, .is-leaving').count(), 0);
+});

@@ -83,13 +83,19 @@ export function flip(root, change, selector = '[data-key]') {
   }
 }
 
+let discardExit;
+export function clearExit() {
+  discardExit?.();
+}
+
 /**
  * A dialog that is about to close leaves a picture of itself, which fades out.
  * The dialog itself is over at once: nothing waits, and no code can take the
  * picture for the real thing. (WebKit cannot transition a closing dialog.)
  */
 export function fadeAway(dialog) {
-  if (still() || !dialog.open) return;
+  clearExit();
+  if (still() || !dialog.open || document.hidden) return;
   const box = dialog.getBoundingClientRect(), look = dialog.cloneNode(true), shade = document.createElement('div');
   const fields = 'input:not([type="password"]), textarea, select', values = dialog.querySelectorAll(fields);
   look.querySelectorAll(fields).forEach((el, i) => {
@@ -124,8 +130,25 @@ export function fadeAway(dialog) {
   document.body.append(shade, look);
   look.querySelectorAll('.modal__body').forEach((el) => { el.scrollTop = dialog.querySelector('.modal__body').scrollTop; });
   const x = dialog.matches('.error-detail') ? 'translateX(32px)' : 'scale(.98)';
-  animate(shade, [{ opacity: 1 }, { opacity: 0 }], 1, 'exit').onfinish = () => shade.remove();
-  animate(look, [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: x }], 1, 'exit').onfinish = () => look.remove();
+  // The picture and backdrop belong to one exit. A hidden page may stop
+  // advancing its animation timeline, and a cancelled run never finishes.
+  const clear = () => {
+    if (discardExit !== clear) return;
+    discardExit = undefined;
+    clearTimeout(timer);
+    document.removeEventListener('visibilitychange', clear);
+    reduced?.removeEventListener('change', clear);
+    shade.remove();
+    look.remove();
+  };
+  discardExit = clear;
+  const timer = setTimeout(clear, timing(1).duration * 2);
+  document.addEventListener('visibilitychange', clear);
+  reduced?.addEventListener('change', clear);
+  const backdrop = animate(shade, [{ opacity: 1 }, { opacity: 0 }], 1, 'exit');
+  const picture = animate(look, [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: x }], 1, 'exit');
+  if (!backdrop || !picture) return clear();
+  backdrop.oncancel = picture.oncancel = picture.onfinish = clear;
 }
 
 // ---------- drawing HTML into what is there already ----------

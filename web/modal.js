@@ -1,7 +1,7 @@
 // Pass a native dialog, title, body, foot, close and optionally live, confirm,
 // cancel. HTML is caller-rendered. Async reads should use task.signal and
 // commit through update(task, fn) (including catch/finally and copy feedback).
-import { fadeAway, refresh } from './motion.js';
+import { clearExit, fadeAway, refresh } from './motion.js';
 
 let titleSequence = 0;
 const controls = 'button, input, select, textarea, fieldset';
@@ -76,6 +76,7 @@ export function createModalController(els, opts = {}) {
     if (message) (check.hidden ? live : check).focus();
   }
   function finish(restore, keepOpen = false) {
+    if (!restore) clearExit();
     if (!current) return;
     const previous = current;
     phase('ready', '');

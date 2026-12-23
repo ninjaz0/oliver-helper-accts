@@ -2,7 +2,7 @@
 // setup, replacing a temporary password, and proving the person again.
 import { api } from './api.js';
 import { copyFrom, esc, setBusy } from './format.js';
-import { fadeAway, fluid, refresh } from './motion.js';
+import { clearExit, fadeAway, fluid, refresh } from './motion.js';
 import { qrSVG } from './qr.js';
 
 const K = [];
@@ -194,6 +194,7 @@ export function createVerifier(byKey) {
     };
     dialog.querySelector('[data-cancel]').onclick = () => finish(false);
     dialog.addEventListener('cancel', (event) => { event.preventDefault(); finish(false); });
+    clearExit();
     dialog.showModal();
     input.focus();
   });
