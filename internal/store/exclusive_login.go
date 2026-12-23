@@ -302,19 +302,18 @@ func (s *Store) signinCardTx(tx *sql.Tx, tenant, device, card string) (Exclusive
 }
 
 // endSigninTx takes the result of a sign-in, once. A refusal says nothing any
-// more once the card has worked or was corrected since the beginning. The card
-// comes along with an error if its service has ended.
-func (s *Store) endSigninTx(tx *sql.Tx, tenant, device, card, flow string, refused bool) (a ExclusiveCard, began int64, err error) {
+// more once the card has worked since the beginning.
+func (s *Store) endSigninTx(tx *sql.Tx, tenant, device, card, flow string, refused bool) (a ExclusiveCard, err error) {
 	var turn, current int64
 	err = tx.QueryRow(`DELETE FROM exclusive_signins WHERE flow=? AND card_id=? AND device_id=? AND began_at>?
- RETURNING turn,began_at,COALESCE((SELECT signin_turn FROM exclusive_accounts x WHERE x.id=card_id),-1)`, flow, card, device, s.Now().Unix()-signinLife).Scan(&turn, &began, &current)
+ RETURNING turn,COALESCE((SELECT signin_turn FROM exclusive_accounts x WHERE x.id=card_id),-1)`, flow, card, device, s.Now().Unix()-signinLife).Scan(&turn, &current)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && refused && turn != current {
-		return a, 0, conflict("flow_missing", "账号状态已变化，请重新点「一键上号」")
+		return a, conflict("flow_missing", "账号状态已变化，请重新点「一键上号」")
 	}
 	if err == nil {
 		a, err = s.signinCardTx(tx, tenant, device, card)
 	}
-	return a, began, err
+	return a, err
 }
 
 // checkUpload compares an uploaded login with the card it is meant for.
@@ -362,9 +361,9 @@ func (s *Store) SaveDeviceLogin(tenant, device, card, flow string, in DeviceLogi
 	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM exclusive_logins WHERE card_id=? AND device_id=? AND state='active' AND rt_fingerprint=?)`, card, device, s.rtFingerprint(in.Bundle)).Scan(&saved); err != nil || saved {
 		return err
 	}
-	a, _, over := s.endSigninTx(tx, tenant, device, card, flow, false)
-	if over != nil && a.Status != "expired" {
-		return over
+	a, err := s.endSigninTx(tx, tenant, device, card, flow, false)
+	if err != nil {
+		return err
 	}
 	fp, err := s.checkUploadTx(tx, a, "", in)
 	if err != nil {
@@ -372,14 +371,7 @@ func (s *Store) SaveDeviceLogin(tenant, device, card, flow string, in DeviceLogi
 	}
 	plan := ExclusivePlan(in.PlanType)
 	if plan == "" || a.PlanType != "" && plan != a.PlanType {
-		return ErrPlanMismatch // counts for a service that has just ended, too
-	}
-	if over != nil {
-		return over
-	}
-	// This computer has lost nothing any more.
-	if _, err = tx.Exec(`UPDATE exclusive_logins SET lost_at=0 WHERE card_id=? AND device_id=?`, card, device); err != nil {
-		return err
+		return ErrPlanMismatch
 	}
 	if err = s.endLoginsTx(tx, `card_id=? AND device_id=?`, "重新登录", true, now, card, device); err != nil {
 		return err
@@ -410,7 +402,7 @@ func (s *Store) SaveDeviceLogin(tenant, device, card, flow string, in DeviceLogi
 }
 
 // ownLoginTx finds a computer's login. With waiting it also does while the card
-// waits for the administrator: what a computer reports counts then as well.
+// waits for the administrator, so that no renewal gets lost.
 func (s *Store) ownLoginTx(tx *sql.Tx, tenant, device, card string, waiting bool) (id string, version int64, fp, account, user string, err error) {
 	now := s.Now().Unix()
 	if a, e := ownedExclusiveTx(tx, tenant, device, card, now); e != nil && !(waiting && a.Status == "fault" && a.endsUnix > now) {
@@ -467,9 +459,6 @@ func (s *Store) replaceTokens(tenant, device, card string, in DeviceLoginInput, 
 	}
 	if err = requireOne(tx.Exec(`UPDATE exclusive_logins SET version=?,enc_tokens=?,rt_fingerprint=?,at_expires_at=?,uploaded_at=?,used_at=? WHERE id=? AND version=?`,
 		in.Version, sealed, fp, in.ATExpiresAt, now, now, id, version)); err != nil {
-		return err
-	}
-	if err = reclockTx(tx, card, now); err != nil {
 		return err
 	}
 	if err = s.recordAuditTx(tx, tenant, actor, "exclusive.device_renew", "exclusive", card, fmt.Sprintf("电脑上的登录已续签，第 %d 次", in.Version-1), now); err != nil {
@@ -531,13 +520,10 @@ func (s *Store) LoseDeviceLogin(tenant, device, card string, version int64) erro
 		return conflict("login_outdated", "服务器有更新的登录，请先取回")
 	}
 	now := s.Now().Unix()
-	if err = requireOne(tx.Exec(`UPDATE exclusive_logins SET state='broken',enc_tokens=NULL,rt_fingerprint='',end_reason='OpenAI 不再接受这份登录',lost_at=? WHERE id=? AND state='active'`, now, id)); err != nil {
+	if err = requireOne(tx.Exec(`UPDATE exclusive_logins SET state='broken',enc_tokens=NULL,rt_fingerprint='',end_reason='OpenAI 不再接受这份登录' WHERE id=? AND state='active'`, id)); err != nil {
 		return err
 	}
 	if err = s.recordAuditTx(tx, tenant, DeviceOwner(device), "exclusive.device_lost", "exclusive", card, "电脑上的登录已失效，等待重新登录", now); err != nil {
-		return err
-	}
-	if err = reclockTx(tx, card, now); err != nil {
 		return err
 	}
 	return s.commitExclusive(tx, tenant, "", true)
@@ -612,7 +598,7 @@ var lostFaults = map[string]bool{"blocked": true, "missing": true, "plan": true}
 
 // FailDeviceLogin records that an account cannot be signed in to. A card that
 // has never worked is replaced on the spot, once per order. One that worked and
-// is gone waits for the administrator, and its clock stops. flow names the
+// is gone waits for the administrator, and its clock stops now. flow names the
 // sign-in, see StartDeviceLogin.
 func (s *Store) FailDeviceLogin(tenant, device, card, flow, fault string) (FaultOutcome, error) {
 	note, known := faultNotes[fault]
@@ -627,11 +613,11 @@ func (s *Store) FailDeviceLogin(tenant, device, card, flow, fault string) (Fault
 	}
 	defer s.rollbackTx(tx)
 	now, actor := s.Now().Unix(), DeviceOwner(device)
-	a, began, over := s.endSigninTx(tx, tenant, device, card, flow, true)
-	gone := a.VerifiedAt != "" && lostFaults[fault]
-	if over != nil && !(gone && a.Status == "expired") {
-		return FaultOutcome{}, over
+	a, err := s.endSigninTx(tx, tenant, device, card, flow, true)
+	if err != nil {
+		return FaultOutcome{}, err
 	}
+	gone := a.VerifiedAt != "" && lostFaults[fault]
 	out := FaultOutcome{Outcome: FaultManual}
 	if err = s.recordAuditTx(tx, tenant, actor, "exclusive.login_failed", "exclusive", card, note, now); err != nil {
 		return out, err
@@ -648,12 +634,8 @@ func (s *Store) FailDeviceLogin(tenant, device, card, flow, fault string) (Fault
 		return out, err
 	}
 	if gone {
-		paused, err := s.pauseOrderTx(tx, card, note, began, now)
-		if err != nil {
+		if err = pauseOrderTx(tx, card, note, now); err != nil {
 			return out, err
-		}
-		if over != nil && !paused {
-			return FaultOutcome{}, over
 		}
 		return out, s.commitExclusive(tx, tenant, "", true)
 	}
@@ -669,7 +651,7 @@ func (s *Store) FailDeviceLogin(tenant, device, card, flow, fault string) (Fault
 		return out, err
 	}
 	if replaced {
-		if _, err = s.pauseOrderTx(tx, card, note, began, now); err != nil {
+		if err = pauseOrderTx(tx, card, note, now); err != nil {
 			return out, err
 		}
 		return out, s.commitExclusive(tx, tenant, "", true)
@@ -725,7 +707,7 @@ func (s *Store) ConfirmFault(card, fault string) error {
 	if _, err = tx.Exec(`UPDATE exclusive_accounts SET fault=?,fault_at=?,login_note=? WHERE id=?`, fault, now, note, card); err != nil {
 		return err
 	}
-	if _, err = s.pauseOrderTx(tx, card, note, 0, now); err != nil {
+	if err = pauseOrderTx(tx, card, note, now); err != nil {
 		return err
 	}
 	if err = s.recordAuditTx(tx, a.TenantID, "scheduler", "exclusive.fault", "exclusive", card, note, now); err != nil {
@@ -824,7 +806,11 @@ func (s *Store) EditExclusive(id string, in ExclusiveEdit, actor string) error {
 	if sealed, err = s.vault.SealExclusiveProfile(id, a.Email, p); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`UPDATE exclusive_accounts SET enc_profile=?,has_inbox=?,plan_type=?,fault='',fault_at=0,fault_count=0,login_note='',signin_turn=signin_turn+1 WHERE id=?`, sealed, p.Inbox != "", plan, id); err != nil {
+	if _, err = tx.Exec(`UPDATE exclusive_accounts SET enc_profile=?,has_inbox=?,plan_type=?,fault='',fault_at=0,fault_count=0,login_note='' WHERE id=?`, sealed, p.Inbox != "", plan, id); err != nil {
+		return err
+	}
+	// Sign-ins that are under way began with what was wrong.
+	if _, err = tx.Exec(`DELETE FROM exclusive_signins WHERE card_id=?`, id); err != nil {
 		return err
 	}
 	detail := "已清除登录失败的记录"
