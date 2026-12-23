@@ -62,16 +62,74 @@ func TestUpgradeKeepsOldRenewals(t *testing.T) {
 			}
 			f.wallet(u, 2800+12600, 1400)
 
+			// Products for other terms are off sale, as they were. The alert says
+			// which. A manual service has no term.
+			products, err := s.Products(true)
+			exclusiveOK(t, err)
+			listed := map[string]Product{}
+			for _, p := range products {
+				listed[p.Name] = p
+			}
+			if p := listed["month"]; p.Listed || p.Days != 30 || p.Price != 31000 {
+				t.Fatalf("%+v", p)
+			}
+			if p := listed["week"]; p.Listed || p.Days != 7 || p.Price != 900 {
+				t.Fatalf("%+v", p)
+			}
+			if !listed["help"].Listed || !listed["exclusiveplus"].Listed || !listed["exclusive_renewplus"].Listed {
+				t.Fatalf("%+v", listed)
+			}
+			alerts, err := s.Alerts(100)
+			exclusiveOK(t, err)
+			told := map[string]bool{}
+			for _, a := range alerts {
+				if a.Kind == "product_unlisted" && !a.Seen {
+					told[a.Subject] = true
+				}
+			}
+			if !told[listed["month"].ID] || !told[listed["week"].ID] || told[listed["help"].ID] {
+				t.Fatalf("%+v", alerts)
+			}
+
+			// Of three renewals that waited for one order the first one stays.
+			x, _, _, _, _, err := s.LookupTenantByCredentials("double", "correct horse double")
+			exclusiveOK(t, err)
+			f.wallet(x, 8000+900-2700, 0) // 27100 and 2700 were paid, 5600 came back
+			waits := f.orders(x, 4)
+			if waits[0].Status != OrderCancelled || waits[1].Status != OrderCancelled || !waits[2].Pending || waits[2].Bonus != 100 || waits[3].RenewalID != waits[2].ID {
+				t.Fatalf("%+v", waits)
+			}
+			for _, o := range waits[:2] {
+				events, err := s.OrderEvents(o.ID)
+				exclusiveOK(t, err)
+				if o.RefundedCash != 2800 || events[len(events)-1].Actor != "upgrade-0.7.0" {
+					t.Fatalf("%+v %+v", o, events)
+				}
+			}
+
 			if ref != directPurchaseRevision {
 				return
 			}
-			// Paid under the old rule, not ordered yet: the money is there and
-			// nothing has happened to the order.
+			// Paid under the old rule, not ordered yet: a renewal of the new kind.
 			w, _, _, _, _, err := s.LookupTenantByCredentials("waiting", "correct horse waiting")
 			exclusiveOK(t, err)
 			f.wallet(w, 2800, 0)
-			if got := f.order(f.orders(w, 1)[0].ID); got.ends != start.Add(33*day).Unix() {
-				t.Fatal(got.EndsAt)
+			exclusiveOK(t, s.SettlePurchases())
+			exclusiveOK(t, s.SettlePurchases())
+			f.wallet(w, 0, 0)
+			got := f.orders(w, 2)
+			if !got[0].Pending || got[0].ParentID != got[1].ID || got[0].Days != 28 || got[0].Cash != 2800 || f.order(got[1].ID).ends != start.Add(33*day).Unix() {
+				t.Fatalf("%+v", got)
+			}
+			// Nobody can tell what this one was meant to be.
+			c, _, _, _, _, err := s.LookupTenantByCredentials("changed", "correct horse changed")
+			exclusiveOK(t, err)
+			f.wallet(c, 2700, 0)
+			f.orders(c, 1)
+			var reason string
+			exclusiveOK(t, s.db.QueryRow(`SELECT reason FROM topup_purchases WHERE status='failed'`).Scan(&reason))
+			if reason == "" {
+				t.Fatal("no reason")
 			}
 		})
 	}

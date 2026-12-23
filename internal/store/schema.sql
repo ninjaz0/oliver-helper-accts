@@ -129,6 +129,9 @@ CREATE TABLE IF NOT EXISTS devices (
     protocol_version INTEGER NOT NULL DEFAULT 1, -- unused as well
     device_seq INTEGER NOT NULL DEFAULT 0,
     dispatch_enabled INTEGER NOT NULL DEFAULT 1,
+    -- The deleted card whose removal stopped this computer. It goes on with the
+    -- card that takes its place, unless its user has stopped it as well.
+    resume_card_id TEXT NOT NULL DEFAULT '',
     excluded_account_id TEXT NOT NULL DEFAULT '',
     -- The exclusive card this computer uses; '' until one is first delivered.
     exclusive_current_id TEXT NOT NULL DEFAULT '',

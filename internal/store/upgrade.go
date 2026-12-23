@@ -16,17 +16,20 @@ var errUnknownLayout = fmt.Errorf("%w，请使用完整的 0.6.0 备份（含直
 
 // Differences from 55f5a52, the last deployed 0.6.0 server.
 var tablesAdded070 = map[string]bool{
-	"exclusive_logins":  true,
-	"exclusive_signins": true,
-	"client_devices":    true,
-	"client_refused":    true,
+	"exclusive_logins":   true,
+	"exclusive_signins":  true,
+	"client_devices":     true,
+	"client_refused":     true,
+	"shop_auto_reissues": true,
 }
 
 var columnsAdded070 = strings.Fields(`
 	tenants.exclusive_auto_chosen tenants.insider
 	devices.client_login
 	grants.rental grants.login_id
-	shop_orders.auto_replaced
+	devices.resume_card_id shop_orders.auto_replaced shop_orders.last_card_id
+	topup_purchases.effect topup_purchases.plan topup_purchases.days
+	topup_purchases.rebate_bp topup_purchases.group_id topup_purchases.group_name
 	exclusive_accounts.verified_at exclusive_accounts.fault exclusive_accounts.fault_at
 	exclusive_accounts.fault_count exclusive_accounts.login_note exclusive_accounts.has_inbox
 	exclusive_accounts.quota_due_at exclusive_accounts.quota_read_ms exclusive_accounts.signin_turn
@@ -160,6 +163,23 @@ user_kind,exclusive_auto_switch,access_mode,single_account_id,current_account_id
 swap_daily_limit,is_admin,invited_by,invite_code,price_group,temp_password_until,enc_totp,totp_ready,totp_last,created_at`
 
 func (s *Store) upgrade060(tx *sql.Tx) error {
+	if err := s.dropDoubleRenewals(tx, s.now().Unix()); err != nil {
+		return err
+	}
+	var purchases bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='topup_purchases')`).Scan(&purchases); err != nil {
+		return err
+	}
+	if purchases {
+		if _, err := tx.Exec(`ALTER TABLE topup_purchases ADD COLUMN effect TEXT NOT NULL DEFAULT '';
+        ALTER TABLE topup_purchases ADD COLUMN plan TEXT NOT NULL DEFAULT '';
+        ALTER TABLE topup_purchases ADD COLUMN days INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE topup_purchases ADD COLUMN rebate_bp INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE topup_purchases ADD COLUMN group_id TEXT NOT NULL DEFAULT '';
+        ALTER TABLE topup_purchases ADD COLUMN group_name TEXT NOT NULL DEFAULT '';`); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.Exec(`
         CREATE TEMP TABLE saved_tenants AS SELECT ` + tenantColumns060 + ` FROM tenants;
         DROP TABLE tenants;
@@ -167,6 +187,8 @@ func (s *Store) upgrade060(tx *sql.Tx) error {
         ALTER TABLE grants ADD COLUMN login_id TEXT NOT NULL DEFAULT '';
         ALTER TABLE devices ADD COLUMN client_login INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE shop_orders ADD COLUMN auto_replaced INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE devices ADD COLUMN resume_card_id TEXT NOT NULL DEFAULT '';
+        ALTER TABLE shop_orders ADD COLUMN last_card_id TEXT NOT NULL DEFAULT '';
         ALTER TABLE exclusive_accounts DROP COLUMN login_verified;
         ALTER TABLE exclusive_accounts ADD COLUMN verified_at INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE exclusive_accounts ADD COLUMN fault TEXT NOT NULL DEFAULT '';
@@ -190,6 +212,15 @@ func (s *Store) upgrade060(tx *sql.Tx) error {
 	}
 	now := s.now().Unix()
 	if err := s.migrateExclusiveAuto(tx, now); err != nil {
+		return err
+	}
+	// What the open payments are for, as far as the product is still the same.
+	if _, err := tx.Exec(`UPDATE topup_purchases SET (effect,plan,days,rebate_bp)=(SELECT p.effect,p.plan,p.days,
+ CASE WHEN p.rebate_bp<0 THEN COALESCE((SELECT value FROM shop_settings WHERE key='rebate_bp'),1000) ELSE p.rebate_bp END FROM shop_products p WHERE p.id=product_id)
+ WHERE status='waiting' AND EXISTS(SELECT 1 FROM shop_products p JOIN topups u ON u.no=topup_no WHERE p.id=product_id AND p.updated_at<u.created_at)`); err != nil {
+		return err
+	}
+	if err := s.unlistOddTerms(tx, now); err != nil {
 		return err
 	}
 	// The old computer may still hold a login. Close both pending and active
@@ -235,4 +266,69 @@ func (s *Store) endCommandLineDevices(tx *sql.Tx, now int64) error {
 	}
 	_, err := tx.Exec(`UPDATE devices SET status='revoked',device_seq=device_seq+1,grant_seq=grant_seq+1 WHERE id IN ` + theirs)
 	return err
+}
+
+// An order can have one renewal that waits. Earlier servers delivered renewals
+// at once, so there should be none at all. Should there be several, the first
+// one stays and the money for the others goes back.
+func (s *Store) dropDoubleRenewals(tx *sql.Tx, now int64) error {
+	rows, err := tx.Query(`SELECT id,tenant_id,name,cash,bonus FROM shop_orders o WHERE status='queued' AND parent_id<>''
+ AND EXISTS(SELECT 1 FROM shop_orders f WHERE f.parent_id=o.parent_id AND f.status='queued' AND (f.paid_at,f.seq)<(o.paid_at,o.seq)) ORDER BY seq`)
+	if err != nil {
+		return err
+	}
+	var extra []Order
+	for rows.Next() {
+		var o Order
+		if err = rows.Scan(&o.ID, &o.TenantID, &o.Name, &o.Cash, &o.Bonus); err != nil {
+			rows.Close()
+			return err
+		}
+		extra = append(extra, o)
+	}
+	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for _, o := range extra {
+		if err = s.cancelOrderTx(tx, o, "同一订单重复续费，已取消并全额退回余额", "upgrade-0.7.0", now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Every card is sold for 28 days now. A product with another term leaves the
+// shop as it is, because its price belongs to that term. Orders keep theirs.
+func (s *Store) unlistOddTerms(tx *sql.Tx, now int64) error {
+	rows, err := tx.Query(`UPDATE shop_products SET listed=0,version=version+1,updated_at=?
+ WHERE listed=1 AND effect IN ('exclusive','exclusive_renew') AND days<>? RETURNING id,name,days`, now, DefaultServiceDays)
+	if err != nil {
+		return err
+	}
+	type product struct {
+		id, name string
+		days     int64
+	}
+	var odd []product
+	for rows.Next() {
+		var p product
+		if err = rows.Scan(&p.id, &p.name, &p.days); err != nil {
+			rows.Close()
+			return err
+		}
+		odd = append(odd, p)
+	}
+	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for _, p := range odd {
+		detail := fmt.Sprintf("「%s」原来是 %d 天，已下架。服务期现在固定为 %d 天，请核对价格后重新上架", p.name, p.days, DefaultServiceDays)
+		if err = alertTx(tx, "product_unlisted", p.id, clip(detail, 300), now); err != nil {
+			return err
+		}
+		if err = s.recordAuditTx(tx, "", "upgrade-0.7.0", "shop.product_update", "product", p.id, detail, now); err != nil {
+			return err
+		}
+	}
+	return nil
 }

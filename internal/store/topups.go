@@ -41,7 +41,7 @@ type Topup struct {
 	// Purchase is what the payment was made for, if anything.
 	Purchase *TopupPurchase `json:"purchase,omitempty"`
 
-	created, checked int64
+	created, checked, paid int64
 }
 
 const topupColumns = `u.no,u.tenant_id,u.provider,u.amount,u.status,u.provider_no,u.created_at,u.paid_at,u.checked_at,u.problem,
@@ -49,13 +49,12 @@ const topupColumns = `u.no,u.tenant_id,u.provider,u.amount,u.status,u.provider_n
 
 func scanTopup(row interface{ Scan(...any) error }, extra ...any) (Topup, error) {
 	var t Topup
-	var paid int64
 	var purchase []byte
-	err := row.Scan(append([]any{&t.No, &t.TenantID, &t.Provider, &t.Amount, &t.Status, &t.ProviderNo, &t.created, &paid, &t.checked, &t.Problem, &purchase}, extra...)...)
+	err := row.Scan(append([]any{&t.No, &t.TenantID, &t.Provider, &t.Amount, &t.Status, &t.ProviderNo, &t.created, &t.paid, &t.checked, &t.Problem, &purchase}, extra...)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return t, fmt.Errorf("%w: 充值单不存在", ErrNotFound)
 	}
-	t.CreatedAt, t.ExpiresAt, t.PaidAt = FormatTime(t.created), FormatTime(t.created+topupTTL), FormatTime(paid)
+	t.CreatedAt, t.ExpiresAt, t.PaidAt = FormatTime(t.created), FormatTime(t.created+topupTTL), FormatTime(t.paid)
 	if err == nil && purchase != nil {
 		err = json.Unmarshal(purchase, &t.Purchase)
 	}
@@ -116,8 +115,8 @@ func (s *Store) createTopup(tenant, provider string, amount int64, idem string, 
 		// A page that was closed and opened again pays the same record, so two
 		// open payment pages cannot buy the product twice.
 		open, err := scanTopup(tx.QueryRow(`SELECT `+topupColumns+` FROM topups u JOIN topup_purchases p ON p.topup_no=u.no
- WHERE u.tenant_id=? AND u.provider=? AND u.amount=? AND u.status='pending' AND u.created_at>? AND p.product_id=? AND p.parent_id=? AND p.price=? ORDER BY u.created_at DESC LIMIT 1`,
-			tenant, provider, amount, now-topupTTL+topupReuse, buy.ProductID, buy.ParentID, buy.Price))
+ WHERE u.tenant_id=? AND u.provider=? AND u.amount=? AND u.status='pending' AND u.created_at>? AND p.product_id=? AND p.parent_id=? AND p.price=? AND p.effect=? AND p.plan=? AND p.days=? ORDER BY u.created_at DESC LIMIT 1`,
+			tenant, provider, amount, now-topupTTL+topupReuse, buy.ProductID, buy.ParentID, buy.Price, buy.terms.effect, buy.terms.plan, buy.terms.days))
 		if !errors.Is(err, ErrNotFound) {
 			return open, err
 		}
@@ -142,7 +141,8 @@ func (s *Store) createTopup(tenant, provider string, amount int64, idem string, 
 		return Topup{}, err
 	}
 	if buy != nil {
-		if _, err = tx.Exec(`INSERT INTO topup_purchases(topup_no,product_id,parent_id,name,price) VALUES(?,?,?,?,?)`, no, buy.ProductID, buy.ParentID, buy.Name, buy.Price); err != nil {
+		if _, err = tx.Exec(`INSERT INTO topup_purchases(topup_no,product_id,parent_id,name,price,effect,plan,days,rebate_bp,group_id,group_name) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+			no, buy.ProductID, buy.ParentID, buy.Name, buy.Price, buy.terms.effect, buy.terms.plan, buy.terms.days, buy.terms.rebateBP, buy.terms.groupID, buy.terms.groupName); err != nil {
 			return Topup{}, err
 		}
 	}
@@ -190,12 +190,25 @@ type Payment struct {
 
 // CreditTopup books a confirmed payment exactly once. Repeated confirmations
 // succeed without a second credit. A mismatch is kept for the administrator.
+// What the payment was meant to buy is settled in the same transaction, unless
+// that fails for a reason that has nothing to do with the purchase. Then the
+// money is booked anyway, and SettlePurchases tries again.
 func (s *Store) CreditTopup(p Payment) (bool, error) {
+	ok, err := s.creditTopup(p, true)
+	if errors.Is(err, errPurchaseFault) {
+		return s.creditTopup(p, false)
+	}
+	return ok, err
+}
+
+func (s *Store) creditTopup(p Payment, settle bool) (bool, error) {
+	s.exclusiveMu.Lock()
+	defer s.exclusiveMu.Unlock()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
 	}
-	defer tx.Rollback()
+	defer s.rollbackTx(tx)
 	t, err := scanTopup(tx.QueryRow(`SELECT `+topupColumns+` FROM topups u WHERE u.no=?`, p.No))
 	if err != nil {
 		return false, err
@@ -232,7 +245,20 @@ func (s *Store) CreditTopup(p Payment) (bool, error) {
 	if err = s.recordAuditTx(tx, t.TenantID, "system", "wallet.topup", "topup", t.No, Yuan(t.Amount)+" 元", now); err != nil {
 		return false, err
 	}
-	return true, tx.Commit()
+	if !settle || t.Purchase == nil {
+		return true, tx.Commit()
+	}
+	if t, err = scanTopup(tx.QueryRow(`SELECT `+topupColumns+` FROM topups u WHERE u.no=?`, p.No)); err != nil {
+		return false, err
+	}
+	delivered, err := s.settleTx(tx, t)
+	if err == nil {
+		err = s.commitOrder(tx, t.TenantID, delivered)
+	}
+	if err != nil {
+		return false, errors.Join(errPurchaseFault, err)
+	}
+	return true, nil
 }
 
 // DueTopups lists records to ask the provider about.
@@ -344,6 +370,9 @@ func (s *Store) BeginTopupRefund(no, reason, actor string) (Topup, error) {
 		return t, err
 	}
 	if err = requireOne(tx.Exec(`UPDATE topups SET status='refunding',next_check_at=0 WHERE no=? AND status='paid'`, no)); err != nil {
+		return t, err
+	}
+	if _, err = tx.Exec(`UPDATE topup_purchases SET status='failed',reason='这笔充值已退款' WHERE topup_no=? AND status='waiting'`, no); err != nil {
 		return t, err
 	}
 	if err = s.recordAuditTx(tx, t.TenantID, actor, "wallet.topup_refund", "topup", no, Yuan(t.Amount)+" 元 · "+reason, now); err != nil {

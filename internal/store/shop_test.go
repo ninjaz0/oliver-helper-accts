@@ -257,48 +257,6 @@ func TestShopCancelRacesDelivery(t *testing.T) {
 	}
 }
 
-func TestShopRenewalKeepsLogin(t *testing.T) {
-	f := newShop(t)
-	u := f.user("alice", "")
-	d := f.device(u)
-	f.fund(u, 5000, 0)
-	f.readyCard("card", "plus")
-	o := f.buy(u, f.plus(1000), "")
-	before := f.activeGrant(d)
-	renew := f.product(Product{Effect: EffectRenew, Plan: "plus", Price: 900})
-	f.now = f.now.Add(20 * day)
-	var events []ExclusiveDelivery
-	f.st.OnExclusiveDelivery = func(e ExclusiveDelivery) { events = append(events, e) }
-	r := f.buy(u, renew, o.ID)
-	if r.Status != OrderEnded || f.order(o.ID).ends != o.ends+28*86400 {
-		t.Fatal(r.Status, f.order(o.ID).ends)
-	}
-	after := f.activeGrant(d)
-	if after == nil || after.ID != before.ID || after.EndsAt != o.ends+28*86400 {
-		t.Fatal("renewal replaced the login")
-	}
-	if len(events) != 1 || !events[0].Refresh || events[0].Previous.ID != "" || events[0].Current.ID != "" {
-		t.Fatalf("%+v", events)
-	}
-	for _, bad := range []struct {
-		parent string
-		want   string
-	}{{r.ID, "not_renewable"}, {o.ID, ""}} {
-		_, err := f.st.PlaceOrder(u, OrderRequest{ProductID: renew.ID, Price: 900, ParentID: bad.parent, Idem: "x" + bad.parent})
-		if bad.want == "" {
-			exclusiveOK(t, err)
-		} else {
-			wantCode(t, err, bad.want)
-		}
-	}
-	other := f.user("bob", "")
-	f.fund(other, 5000, 0)
-	if _, err := f.st.PlaceOrder(other, OrderRequest{ProductID: renew.ID, Price: 900, ParentID: o.ID, Idem: "steal"}); !errors.Is(err, ErrNotFound) {
-		t.Fatal(err)
-	}
-	f.wallet(other, 5000, 0)
-}
-
 func TestShopAftersalePausesAndReissues(t *testing.T) {
 	f := newShop(t)
 	u, next := f.user("alice", ""), f.user("bob", "")
@@ -324,8 +282,8 @@ func TestShopAftersalePausesAndReissues(t *testing.T) {
 	}
 	f.breakCard(card)
 	waiting := f.buy(next, p, "")
-	exclusiveOK(t, f.st.ReissueOrder(o.ID, "", "platform"))
-	exclusiveOK(t, f.st.ReissueOrder(o.ID, "", "platform"))
+	exclusiveOK(t, f.st.ReissueOrder(o.ID, o.CardID, "", "platform"))
+	exclusiveOK(t, f.st.ReissueOrder(o.ID, o.CardID, "", "platform"))
 	f.now = f.now.Add(day)
 	fresh := f.readyCard("fresh", "plus").ID
 	exclusiveOK(t, f.st.DispatchShop())
@@ -343,6 +301,26 @@ func TestShopAftersalePausesAndReissues(t *testing.T) {
 	}
 }
 
+// oldRenewal is what a renewal was up to 0.6.0. It extends the card at once.
+func (f *shopFixture) oldRenewal(o Order, price int64) Order {
+	f.t.Helper()
+	r := f.buy(o.TenantID, f.product(Product{Effect: EffectRenew, Plan: o.Plan, Price: price}), o.ID)
+	tx, err := f.st.db.Begin()
+	exclusiveOK(f.t, err)
+	defer tx.Rollback()
+	ends := o.ends + r.Days*86400
+	for _, q := range []string{
+		`UPDATE exclusive_accounts SET ends_at=?2 WHERE id=?3`, `UPDATE shop_orders SET ends_at=?2 WHERE id=?1`,
+		`UPDATE shop_orders SET status='ended',card_id=?3,started_at=?4,ends_at=?2,closed_at=?5 WHERE id=?6`,
+	} {
+		_, err = tx.Exec(q, o.ID, ends, o.CardID, o.ends, f.unix(0), r.ID)
+		exclusiveOK(f.t, err)
+	}
+	exclusiveOK(f.t, f.st.completePurchaseTx(tx, r, f.unix(0)))
+	exclusiveOK(f.t, tx.Commit())
+	return f.order(r.ID)
+}
+
 func TestShopRefundSplitsRenewalsAndRebates(t *testing.T) {
 	f := newShop(t)
 	host := f.user("host", "")
@@ -353,8 +331,7 @@ func TestShopRefundSplitsRenewalsAndRebates(t *testing.T) {
 	f.fund(u, 28000, 2800)
 	f.readyCard("card", "plus")
 	o := f.buy(u, f.plus(28000), "") // 2800 bonus + 25200 cash
-	f.wallet(u, 2800, 0)
-	r := f.buy(u, f.product(Product{Effect: EffectRenew, Plan: "plus", Price: 2800}), o.ID)
+	r := f.oldRenewal(o, 2800)
 	f.now = f.now.Add(7*day - time.Second)
 	exclusiveOK(t, f.st.ShopPass())
 	f.wallet(host, 0, 0)
@@ -861,7 +838,7 @@ func TestShopHelpRequest(t *testing.T) {
 	exclusiveOK(t, err)
 	// A replacement settles the request by itself.
 	exclusiveOK(t, f.st.RequestHelp(o.ID, u, "还是不行"))
-	exclusiveOK(t, f.st.ReissueOrder(o.ID, "", "admin:a"))
+	exclusiveOK(t, f.st.ReissueOrder(o.ID, o.CardID, "", "admin:a"))
 	exclusiveOK(t, f.st.DispatchShop())
 	if got := f.order(o.ID); got.Help != "" || got.Status != OrderActive || got.CardID == o.CardID {
 		t.Fatal(got)

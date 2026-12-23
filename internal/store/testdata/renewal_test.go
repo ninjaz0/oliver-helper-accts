@@ -43,7 +43,31 @@ func TestSeedRenewals(t *testing.T) {
 		f.readyCard("waiting", "plus")
 		seedWaitingRenewal(f, w, renew, f.buy(w, p, ""))
 	}
-	f.now = f.now.Add(9 * day)
+	// Sold for other terms than 28 days, and one product nobody can buy.
+	f.product(Product{Name: "month", Effect: EffectExclusive, Plan: "pro", Days: 30, Price: 31000, AllowQueue: true})
+	f.product(Product{Name: "week", Effect: EffectRenew, Plan: "pro", Days: 7, Price: 900})
+	f.product(Product{Name: "help", Effect: EffectManual, Price: 100})
+
+	// This server delivers a renewal at once. Two that wait are damage.
+	x := f.user("double", "")
+	f.fund(x, 28000, 900)
+	f.readyCard("double", "plus")
+	d := f.buy(x, p, "") // 900 bonus and 27100 cash
+	f.fund(x, 8000, 100)
+	for range 3 {
+		r := f.buy(x, renew, d.ID) // the first one has 100 bonus
+		for _, q := range []string{`UPDATE shop_orders SET status='queued',card_id='',started_at=0,ends_at=0,closed_at=0 WHERE id=?1`,
+			`DELETE FROM shop_order_events WHERE order_id=?1 AND status='ended'`} {
+			_, err = s.db.Exec(q, r.ID)
+			exclusiveOK(t, err)
+		}
+	}
+	for _, q := range []string{`UPDATE shop_orders SET ends_at=?2 WHERE id=?1`, `UPDATE exclusive_accounts SET ends_at=?2 WHERE id=?3`} {
+		_, err = s.db.Exec(q, d.ID, d.ends, d.CardID)
+		exclusiveOK(t, err)
+	}
+
+	f.now = time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
 	quote, err := s.RefundQuote(o.ID)
 	exclusiveOK(t, err)
 	raw, err := json.Marshal(quote)

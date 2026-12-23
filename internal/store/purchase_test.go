@@ -91,7 +91,7 @@ func TestPurchaseOrdersOnceThePaymentArrives(t *testing.T) {
 	exclusiveOK(t, err)
 	f.arrive(top)
 	exclusiveOK(t, f.st.SettlePurchases())
-	if got := f.order(o.ID); got.ends != f.unix(56*day) {
+	if got := f.orders(u, 2)[0]; !got.Pending || got.ParentID != o.ID || got.Cash != 9000 || f.order(o.ID).ends != f.unix(28*day) {
 		t.Fatalf("%+v", got)
 	}
 	b := f.user("bob", "")

@@ -49,5 +49,21 @@ func init() {
 		top, err := f.payFor(user, renew, o.ID, 2800)
 		exclusiveOK(f.t, err)
 		f.arrive(top)
+
+		// The product of this one changes after the payment was opened.
+		other := f.user("changed", "")
+		f.fund(other, 28000, 0)
+		f.readyCard("changed", "plus")
+		p := f.plus(28000)
+		o = f.buy(other, p, "")
+		changed := f.product(Product{Name: "changed", Effect: EffectRenew, Plan: "plus", Price: 2700})
+		f.now = f.now.Add(time.Minute)
+		top, err = f.payFor(other, changed, o.ID, 2700)
+		exclusiveOK(f.t, err)
+		f.now = f.now.Add(time.Minute)
+		changed.Days = 14
+		_, err = f.st.SaveProduct(changed, false, "platform")
+		exclusiveOK(f.t, err)
+		f.arrive(top)
 	}
 }
