@@ -206,5 +206,27 @@ func (s *Store) upgrade060(tx *sql.Tx) error {
 			return err
 		}
 	}
-	return nil
+	return s.endCommandLineDevices(tx, now)
+}
+
+// The command line client is gone. Its computers identified themselves with a
+// certificate instead of a login, and can never connect again.
+func (s *Store) endCommandLineDevices(tx *sql.Tx, now int64) error {
+	const theirs = `(SELECT id FROM devices WHERE status='active' AND token_hash IS NULL)`
+	for _, stmt := range []string{
+		`INSERT INTO audit_logs(id,tenant_id,actor,action,target_type,target_id,detail,at)
+          SELECT 'audit_'||lower(hex(randomblob(16))),tenant_id,'upgrade-0.7.0','停用命令行设备','device',id,name,?1
+          FROM devices WHERE id IN ` + theirs,
+		`UPDATE accounts SET mode='idle',updated_at=?1 WHERE mode='shared'
+          AND id IN (SELECT account_id FROM grants WHERE kind='share' AND status IN ('active','standby') AND device_id IN ` + theirs + `)
+          AND id NOT IN (SELECT account_id FROM grants WHERE kind='share' AND status IN ('active','standby') AND device_id NOT IN ` + theirs + `)`,
+		`UPDATE grants SET status='revoked',return_outcome='revoked',closed_at=?1
+          WHERE status IN ('active','standby') AND device_id IN ` + theirs,
+	} {
+		if _, err := tx.Exec(stmt, now); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(`UPDATE devices SET status='revoked',device_seq=device_seq+1,grant_seq=grant_seq+1 WHERE id IN ` + theirs)
+	return err
 }

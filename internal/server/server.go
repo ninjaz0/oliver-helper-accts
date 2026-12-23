@@ -11,9 +11,7 @@ import (
 	"io/fs"
 	"log"
 	"mime"
-	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -39,10 +37,9 @@ func init() {
 
 // Config configures the Control Plane HTTP server and Agent gateway.
 type Config struct {
-	AdminKey      string
-	AgentEndpoint string
-	TrustProxy    bool   // trust X-Forwarded-Proto only behind a configured reverse proxy
-	ReleasesDir   string // published desktop client releases (manifest.json + artifacts)
+	AdminKey    string
+	TrustProxy  bool   // trust X-Forwarded-Proto only behind a configured reverse proxy
+	ReleasesDir string // published desktop client releases (manifest.json + artifacts)
 
 	// UsageStore is the separate usage ledger (data/usage.db). Optional: when
 	// nil the usage endpoints degrade gracefully (disabled / empty / 503).
@@ -78,7 +75,6 @@ type Server struct {
 	coord               *scheduler.Coordinator
 	hub                 *hub.Hub
 	adminKeyHash        string
-	agentEndpoint       string
 	trustProxy          bool
 	releasesDir         string
 	streamMu            sync.Mutex
@@ -126,7 +122,6 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		coord:          coord,
 		hub:            h,
 		adminKeyHash:   store.HashSHA256(strings.TrimSpace(cfg.AdminKey)),
-		agentEndpoint:  strings.TrimSpace(cfg.AgentEndpoint),
 		trustProxy:     cfg.TrustProxy,
 		releasesDir:    strings.TrimSpace(cfg.ReleasesDir),
 		flows:          newFlowManager(st.Now),
@@ -311,8 +306,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tenants/{id}/pools/{poolId}/unbind-preview", s.requireAuth(true, s.handlePoolPreview))
 	mux.HandleFunc("DELETE /api/pools/{id}", s.requireAuth(true, s.handlePoolDelete))
 
-	// Devices & enrollment codes (platform + tenant)
-	mux.HandleFunc("POST /api/codes", s.requireAuth(false, s.handleCodeCreate))
+	// Devices (platform + tenant)
 	mux.HandleFunc("POST /api/devices/{id}/revoke", s.requireAuth(false, s.handleDeviceRevoke))
 
 	// Grants & leases (platform + tenant)
@@ -333,7 +327,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerSwapRoutes(mux)
 	s.registerErrorRoutes(mux)
 
-	// Agent HTTPS / WSS routes on the primary Control Plane domain (Bearer device token & optional mTLS).
+	// The desktop clients, with the login of their device.
 	s.registerAgentRoutes(mux)
 
 	// Exit address reports arrive here on the names of their entries.
@@ -551,7 +545,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, a authCtx) {
 }
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request, a authCtx) {
-	snap, err := s.store.BuildSnapshot(a.role, a.tenantID, s.agentEndpoint, s.hub.IsOnline)
+	snap, err := s.store.BuildSnapshot(a.role, a.tenantID, s.hub.IsOnline)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -1240,59 +1234,7 @@ func (s *Server) handlePoolDelete(w http.ResponseWriter, r *http.Request, a auth
 	writeJSON(w, 200, map[string]any{"ok": true, "impact": p, "reconciledDevices": len(devices)})
 }
 
-// --- Devices & Codes ---
-
-func externalEndpoint(ep string) bool {
-	u, err := url.Parse(ep)
-	if err != nil || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || oauth.ValidateProxyURL(ep) != nil {
-		return false
-	}
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	if host == "" || u.Port() == "0" || host == "*" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.Contains(host, "%") {
-		return false
-	}
-	ip := net.ParseIP(host)
-	return ip == nil || ip.IsGlobalUnicast()
-}
-
-func (s *Server) handleCodeCreate(w http.ResponseWriter, r *http.Request, a authCtx) {
-	var body struct {
-		TenantID string `json:"tenantId"`
-		Label    string `json:"label"`
-	}
-	if !decodeJSON(w, r, &body, 8192) {
-		return
-	}
-	tid := strings.TrimSpace(body.TenantID)
-	if a.role == "tenant" {
-		if tid != "" && tid != a.tenantID {
-			writeErr(w, http.StatusForbidden, "无权为其他租户生成注册码")
-			return
-		}
-		tid = a.tenantID
-	}
-	if tid == "" {
-		writeErr(w, http.StatusBadRequest, "请指定租户")
-		return
-	}
-	code, exp, err := s.store.CreateEnrollmentCode(tid, body.Label, a.actor())
-	if err != nil {
-		writeStoreErr(w, err)
-		return
-	}
-	cmd, reason := "", "未配置可供外部设备使用的 HTTPS 入口，请联系管理员核实地址和证书"
-	if ep := s.agentEndpoint; externalEndpoint(ep) {
-		quoted := "'" + strings.ReplaceAll(ep, "'", `'"'"'`) + "'"
-		cmd = fmt.Sprintf(`./accts-agent -server %s -name '我的工作站' enroll`, quoted)
-		reason = ""
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"code":               code,
-		"expiresAt":          store.FormatTime(exp),
-		"agentCommand":       cmd,
-		"agentCommandReason": reason,
-	})
-}
+// --- Devices ---
 
 func (s *Server) handleDeviceRevoke(w http.ResponseWriter, r *http.Request, a authCtx) {
 	id := r.PathValue("id")

@@ -145,8 +145,14 @@ func testUpgradeV060(t *testing.T, ref string) {
 		check(s.db, "SELECT count(*) FROM shop_orders o JOIN exclusive_accounts x ON x.id=o.card_id AND x.tenant_id=o.tenant_id WHERE o.cash=1700 AND o.status='active' AND x.verified_at=x.authorized_at AND x.verified_at>0", 1)
 		check(s.db, "SELECT count(*) FROM grants WHERE kind='share' AND status='active' AND rental=0", 1)
 		check(s.db, "SELECT count(*) FROM grants WHERE kind='lease' AND status='revoked' AND closed_at>0", 2)
-		check(s.db, "SELECT count(*) FROM audit_logs WHERE actor='upgrade-0.7.0'", 2)
-		snap, err := s.BuildSnapshot("platform", "", "", nil)
+		check(s.db, "SELECT count(*) FROM audit_logs WHERE actor='upgrade-0.7.0' AND target_type='grant'", 2)
+		// Only the desktop client goes on.
+		check(s.db, "SELECT count(*) FROM devices WHERE status='active'", 1)
+		check(s.db, "SELECT count(*) FROM grants g JOIN devices d ON d.id=g.device_id WHERE g.status='active' AND d.token_hash<>''", 1)
+		check(s.db, "SELECT count(*) FROM accounts WHERE mode='shared'", 1)
+		check(s.db, "SELECT count(*) FROM grants WHERE kind='share' AND status='revoked' AND closed_at>0", 2)
+		check(s.db, "SELECT count(*) FROM audit_logs WHERE action='停用命令行设备' AND target_id IN (SELECT id FROM devices WHERE status='revoked')", 4)
+		snap, err := s.BuildSnapshot("platform", "", nil)
 		exclusiveOK(t, err)
 		lost := 0
 		for _, a := range snap.Accounts {

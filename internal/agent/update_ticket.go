@@ -249,7 +249,7 @@ func (c *Core) ticketLocked(r UpdateRecord) updateTicket {
 // reports false if anything is not exactly as the ticket says. The caller then
 // recovers as after a crash. Called with lifeMu held, before anything has changed.
 func (c *Core) resumeUpdate(t *updateTicket, d *Daemon) bool {
-	if t == nil || c.invalidLife || c.keepLogin {
+	if t == nil || c.invalidLife {
 		return false
 	}
 	now, elapsed := c.clock(), c.uptime()-time.Duration(t.Uptime)

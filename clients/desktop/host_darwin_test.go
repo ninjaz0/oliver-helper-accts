@@ -57,7 +57,7 @@ func testHost(dir string, f serviceManager) *macHost {
 }
 func localServer(t *testing.T, dir, mode string) (*agent.LocalIPCServer, context.CancelFunc, chan struct{}) {
 	t.Helper()
-	srv, err := agent.NewLocalIPCServer(dir, "", "", []string{filepath.Join(dir, "home")})
+	srv, err := agent.NewLocalIPCServer(dir, "", []string{filepath.Join(dir, "home")})
 	if err != nil {
 		t.Fatal(err)
 	}

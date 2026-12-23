@@ -27,10 +27,9 @@ import (
 // make up a release is only decided by its signature, not by this server.
 
 const (
-	buildHeader       = "X-ACCTS-Build"
-	platformHeader    = "X-ACCTS-Platform"
-	featureAutoUpdate = "auto-update"
-	signedDir         = "signed"
+	buildHeader    = "X-ACCTS-Build"
+	platformHeader = "X-ACCTS-Platform"
+	signedDir      = "signed"
 
 	// Computers start to download at a random moment within this time.
 	updateSpread = 10 * time.Minute
@@ -73,7 +72,7 @@ func clientPlatform(r *http.Request) string {
 }
 
 func (s *Server) sawClient(r *http.Request, device string) {
-	if err := s.store.SawClient(device, clientBuild(r), clientPlatform(r), hasFeature(r, featureAutoUpdate)); err != nil {
+	if err := s.store.SawClient(device, clientBuild(r), clientPlatform(r)); err != nil {
 		s.errors.Record(r.Context(), "warn", "client_update", "客户端版本未写入", map[string]string{"deviceId": device})
 	}
 }
@@ -296,7 +295,7 @@ func (s *Server) EndOutdatedClients() {
 }
 
 func (s *Server) handleUpdateResult(w http.ResponseWriter, r *http.Request) {
-	dev, _, ok := s.requireDevice(w, r)
+	dev, ok := s.requireDevice(w, r)
 	if !ok {
 		return
 	}
@@ -406,7 +405,7 @@ func (s *Server) handleClientUpdates(w http.ResponseWriter, r *http.Request, _ a
 		target, _ := c.Target(d.Insider)
 		v := row{ClientOverviewRow: d, Status: "current", Target: target}
 		switch {
-		case !d.UpdatesItself:
+		case d.Build == 0: // 0.6.0 or earlier, installed by hand
 			v.Status = "legacy"
 		case d.Build >= target:
 		case d.Result == "undone" && d.ResultBuild == target:

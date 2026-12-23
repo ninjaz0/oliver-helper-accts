@@ -67,7 +67,7 @@ func (c *Core) allowChange(method string) error {
 	switch method {
 	case "retry_desktop", "prepare_update", "set_update_lock":
 		return nil
-	case "stop_hosting", "retry_pending_return", "resolve_conflict", "set_hosting_intent", "prepare_shutdown", "disconnect", "renew_cert", "update_preferences":
+	case "stop_hosting", "retry_pending_return", "resolve_conflict", "set_hosting_intent", "prepare_shutdown", "disconnect", "update_preferences":
 		return nil
 	}
 	if len(c.life.Conflicts) > 0 {
@@ -79,7 +79,7 @@ func (c *Core) allowChange(method string) error {
 	if c.desk.phase != "" && c.desk.phase != "open_failed" {
 		return errDesktopBusy
 	}
-	if method == "login" || method == "enroll" {
+	if method == "login" {
 		c.mu.Lock()
 		d := c.daemon
 		c.mu.Unlock()

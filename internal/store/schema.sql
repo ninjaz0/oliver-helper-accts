@@ -119,12 +119,14 @@ CREATE TABLE IF NOT EXISTS devices (
     arch TEXT NOT NULL DEFAULT '',
     hostname TEXT NOT NULL DEFAULT '',
     app_info_json TEXT NOT NULL DEFAULT '{}',
+    -- Unused since 0.7.0, with revoked_certs and enrollment_codes: the command
+    -- line client had certificates, and a protocol of its own.
     cert_fingerprint TEXT UNIQUE,
     cert_issued_at INTEGER NOT NULL DEFAULT 0,
     cert_expires_at INTEGER NOT NULL DEFAULT 0,
     token_hash TEXT UNIQUE,
     grant_seq INTEGER NOT NULL DEFAULT 0,
-    protocol_version INTEGER NOT NULL DEFAULT 1,
+    protocol_version INTEGER NOT NULL DEFAULT 1, -- unused as well
     device_seq INTEGER NOT NULL DEFAULT 0,
     dispatch_enabled INTEGER NOT NULL DEFAULT 1,
     excluded_account_id TEXT NOT NULL DEFAULT '',

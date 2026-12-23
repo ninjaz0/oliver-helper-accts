@@ -665,11 +665,7 @@ func TestExclusivePreferencesPermissionsAndImmediateSwitch(t *testing.T) {
 	a, b := card("a", 100), card("b", 0)
 	device := func(tenant, fp string) string {
 		t.Helper()
-		code, _, err := f.store.CreateEnrollmentCode(tenant, "", "platform")
-		if err != nil {
-			t.Fatal(err)
-		}
-		d, _, err := f.store.RegisterDevice(code, fp, "darwin", "arm64", "h", store.AppInfo{}, fp)
+		d, _, _, err := f.store.BindDevice(tenant, fp, "darwin", "arm64", "h", store.AppInfo{})
 		if err != nil {
 			t.Fatal(err)
 		}

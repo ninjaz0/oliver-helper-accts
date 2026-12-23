@@ -48,7 +48,7 @@ func (u *updating) uptime() time.Duration {
 func (u *updating) boot(build string) {
 	u.t.Helper()
 	agent.Build = build
-	c, err := agent.NewCore(u.dir, "", []string{u.home})
+	c, err := agent.NewCore(u.dir, []string{u.home})
 	u.must(err)
 	c.OpenAI.AuthBaseURL, c.OpenAI.ChatGPTBaseURL = u.openai.URL, u.openai.URL
 	agent.SignsIn(c, u.page)
@@ -167,7 +167,7 @@ func TestUpdateLeavesChatGPTAlone(t *testing.T) {
 
 			// The new program must not start before the installer is through.
 			agent.Build = "701"
-			c, _ := agent.NewCore(u.dir, "", []string{u.home})
+			c, _ := agent.NewCore(u.dir, []string{u.home})
 			if c.Run(t.Context()) == nil {
 				t.Fatal("started in the middle of an update")
 			}

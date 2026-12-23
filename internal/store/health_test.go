@@ -41,7 +41,7 @@ func TestShowActiveUsersNeverLeaksToTenants(t *testing.T) {
 			}
 		}
 	}
-	snap, err := st.BuildSnapshot("tenant", ten, "", nil)
+	snap, err := st.BuildSnapshot("tenant", ten, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func TestAuditLogsArePlatformOnly(t *testing.T) {
 
 func mustSnap(t *testing.T, st *Store, role, tenant string) DashboardSnapshot {
 	t.Helper()
-	snap, err := st.BuildSnapshot(role, tenant, "", nil)
+	snap, err := st.BuildSnapshot(role, tenant, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

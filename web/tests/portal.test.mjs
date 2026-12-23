@@ -2,7 +2,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { api } from '../api.js';
-import { createCliEnrollHelper } from '../devices.js';
 import { validateGrantDraft } from '../grants.js';
 import {
   usageScope, createReportLoader, usageSummaryHTML, batchResult,
@@ -89,28 +88,6 @@ test('release cards bind the filename and leave out technical details', () => {
   assert.match(html, /data-dl-target="0" aria-label="Windows ARM64" >[^]*data-dl-target="1" aria-label="macOS" hidden>/);
   assert.match(html, /aria-pressed="true">Windows ARM64<[^]*aria-pressed="false">macOS</);
   assert.match(downloadHTML(null, ''), /暂无可验证的安装包/);
-});
-
-test('CLI enrollment stays collapsed and sends nothing until explicit generation', async t => {
-  const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
-  assert.match(html, /id="cli-root"/);
-  const calls = [];
-  t.mock.method(api, 'createRegistrationCode', async body => {
-    calls.push(body);
-    return { code: 'sample', expiresAt: new Date(now + 600000).toISOString(), agentCommand: '' };
-  });
-  const helper = createCliEnrollHelper({ clock: { now: () => now } });
-  assert.match(helper.render(), /aria-expanded="false"/);
-  helper.setTenant('e');
-  helper.toggle();
-  assert.equal(calls.length, 0);
-  await helper.generate();
-  try {
-    assert.deepEqual(calls, [{ tenantId: 'e' }]);
-    assert.match(helper.render(), /600.*秒[^]*sample[^]*disabled>复制命令/);
-    helper.setTenant('b');
-    assert.doesNotMatch(helper.render(), /sample/);
-  } finally { helper.reset(); }
 });
 
 test('custom minutes cannot fall back, valid grant writes run inside the modal lock', async t => {

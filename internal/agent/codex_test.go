@@ -498,31 +498,6 @@ func TestValidateServerURLRejectsHTTP(t *testing.T) {
 	}
 }
 
-func TestLoadIdentityRejectsBroadPermissions(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX permissions")
-	}
-	path := filepath.Join(t.TempDir(), "device.pem")
-	_, fingerprint, err := LoadOrCreateIdentity(path, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(path, 0640); err != nil {
-		t.Fatal(err)
-	}
-	for _, create := range []bool{true, false} {
-		if _, _, err := LoadOrCreateIdentity(path, create); err == nil || !strings.Contains(err.Error(), "0600") {
-			t.Fatalf("broad permissions accepted or unclear error: %v", err)
-		}
-	}
-	if err := os.Chmod(path, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, got, err := LoadOrCreateIdentity(path, false); err != nil || got != fingerprint {
-		t.Fatalf("device identity changed: %v", err)
-	}
-}
-
 func TestDetectAppInfoCachesProbeButNotHomes(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("test CLI uses a POSIX shell")

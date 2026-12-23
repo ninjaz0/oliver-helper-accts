@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -282,18 +281,12 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 	if err != nil {
 		return err
 	}
-	d.keepLogin = c.keepLogin
 	if d.state.Cleanup != nil {
 		if err = d.resumeCleanup(); err != nil {
 			return err
 		}
 		if d.state.ReturnWiped {
 			return nil
-		}
-	}
-	if c.keepLogin {
-		if err = c.releaseKept(d); err != nil {
-			return err
 		}
 	}
 	// RC1 persisted a process observation as a file ownership conflict.
@@ -334,95 +327,6 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 		return nil
 	}
 	return c.cleanup(d, false)
-}
-
-// releaseKept hands directories back whose login is not provably managed. The
-// automatic paths stop there, because they cannot ask. An explicit restore is
-// the answer: keep whatever is signed in now. Managed logins are left to the
-// regular cleanup, which parks a lease and closes the desktop app first.
-func (c *Core) releaseKept(d *Daemon) error {
-	codexWriteMu.Lock()
-	defer codexWriteMu.Unlock()
-	st := d.CurrentState()
-	hosted, returned := false, false
-	settled := c.life.PendingReturn != nil && c.life.PendingReturn.ReceiptStatus == "returned" && c.life.PendingReturn.GrantID == st.GrantID
-	for _, h := range c.lifeHomes() {
-		auth, _, err := readHome(h)
-		if err != nil {
-			return err
-		}
-		m, err := ReadMarker(h)
-		if err == nil {
-			if m.ManagedBy != managedBy || m.Version < 0 || m.Version > 1 || m.GrantID == "" || m.AccountID == "" || st.GrantID != "" && (m.GrantID != st.GrantID || m.AccountID != st.AccountID) {
-				hosted = true
-				continue
-			}
-			kind := d.classify(m, auth)
-			original := m.Version == 1 && optionalSHA(auth) == m.OriginalAuthSHA
-			if kind == loginManaged {
-				hosted = true
-				continue
-			}
-			if _, err = d.Writer.restoreHome(h, m); err != nil {
-				return err
-			}
-			returned = kind == loginPersonal || original
-		} else if !errors.Is(err, os.ErrNotExist) {
-			hosted = true
-			continue
-		} else if auth == nil && st.GrantID != "" && !st.OfflineWiped && !st.ReturnWiped && slices.Contains(d.Writer.TargetHomes(st.Mode), h) && d.Writer.takenOver(d.Writer.homeStashDir(h)) {
-			// Never restored, and yet empty. A directory that was moved away
-			// took the hosted login along.
-			return fmt.Errorf("登录目录 %s 中的托管登录不见了，目录可能已被移走。请放回原目录后重试。如已删除，请先在 Codex 中重新登录再重试", h)
-		}
-		auth, cfg, err := readHome(h)
-		if err != nil {
-			return err
-		}
-		if leftoverLogin(auth, st) {
-			hosted = true
-			continue
-		}
-		c.life.Baselines[h] = baseline(auth, cfg)
-		if op := c.life.Op; op != nil {
-			delete(op.Homes, h)
-		}
-	}
-	if !hosted && !settled && st.Mode == "lease" && st.GrantID != "" && !st.ReturnWiped && !(st.OfflineWiped && st.ReturnUploadedGen > 0) {
-		if err := errors.Join(d.checkManagedHomes(), d.checkUnlisted()); err != nil {
-			return err
-		}
-		parked := false
-		var err error
-		d.serial(func() {
-			if parked, err = d.parkQueued(); err == nil && !parked && returned && st.ReturnUploadedGen > 0 {
-				// The server already has the final version.
-				d.state.ReturnWiped, parked = true, true
-				err = d.saveLocalStateLocked()
-			}
-		})
-		if err != nil {
-			return err
-		}
-		if !parked {
-			// Nothing is left to give back. A pending return could never
-			// finish and would block every later sign-in.
-			if p := c.life.PendingReturn; p != nil && p.GrantID == st.GrantID && p.ReceiptStatus == "unknown" {
-				c.life.PendingReturn = nil
-			}
-			if err = c.saveLife(); err != nil {
-				return err
-			}
-			if err = errors.Join(d.Writer.retireBackupsLocked(), d.ClearLocalState()); err != nil {
-				return err
-			}
-		}
-	}
-	// A cleanup ordered by the server may have retired the grant before.
-	if p := c.life.PendingReturn; p != nil && !hosted && d.CurrentState().GrantID == "" && p.FinalGeneration == 0 && p.ReceiptStatus == "unknown" {
-		c.life.PendingReturn = nil
-	}
-	return c.saveLife()
 }
 
 func baseline(auth, cfg []byte) HomeBaseline {

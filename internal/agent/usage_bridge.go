@@ -138,7 +138,7 @@ func (c *Core) usageHTTPProvider() agentusage.HTTPClientSnapshot {
 	cfg, gen := c.cfg, c.identityGen
 	// Isolate credential and CA file IO from the daemon's mutex. Only copy
 	// the inputs used by authModeLocked and buildClientLocked.
-	source := Core{identityPath: c.identityPath, tokenPath: c.tokenPath, cfg: UIConfig{ServerURL: cfg.ServerURL, CAPath: cfg.CAPath}}
+	source := Core{tokenPath: c.tokenPath, cfg: UIConfig{ServerURL: cfg.ServerURL, CAPath: cfg.CAPath}}
 	c.mu.Unlock()
 	if cfg.TenantID == "" || cfg.DeviceID == "" {
 		return empty

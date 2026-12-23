@@ -12,7 +12,7 @@ import (
 type embeddedHost struct{ *agent.Core }
 
 func newDesktopCore(dir string, rt runtimeInfo) (desktopCore, error) {
-	c, err := agent.NewCore(dir, "", nil)
+	c, err := agent.NewCore(dir, nil)
 	if err != nil {
 		return nil, err
 	}

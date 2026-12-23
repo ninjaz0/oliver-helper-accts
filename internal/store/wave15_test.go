@@ -122,7 +122,7 @@ func TestExclusiveConfirmExpiresAtAndConflictCodes(t *testing.T) {
 	}
 	// Tenant snapshot must show selected (not confirmed) for never-acked device.
 	dev := registerTestDevice(t, s, tntID)
-	snap, err := s.BuildSnapshot("tenant", tntID, "", func(string) bool { return false })
+	snap, err := s.BuildSnapshot("tenant", tntID, func(string) bool { return false })
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}

@@ -464,7 +464,7 @@ func (s *Server) addAgentBudgets(resp map[string]any, dev store.Device) error {
 }
 
 func (s *Server) handleBudgetCleanup(w http.ResponseWriter, r *http.Request) {
-	dev, _, ok := s.requireDevice(w, r)
+	dev, ok := s.requireDevice(w, r)
 	if !ok {
 		return
 	}

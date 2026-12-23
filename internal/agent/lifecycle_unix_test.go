@@ -18,7 +18,7 @@ func TestLifecycleSessionParent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.RemoveAll(dir)
-	srv, err := NewLocalIPCServer(dir, "", "", []string{filepath.Join(dir, "home")})
+	srv, err := NewLocalIPCServer(dir, "", []string{filepath.Join(dir, "home")})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -94,9 +94,6 @@ func budgetManaged(t *testing.T, limit int64, n int) (*usageEnv, string, []strin
 func liveBudgetShare(t *testing.T, e *usageEnv, d usageDevice, account string) (store.Grant, chan hub.ServerMessage) {
 	t.Helper()
 	id := d.dev.ID
-	if err := e.store.UseProtocolV2(id); err != nil {
-		t.Fatal(err)
-	}
 	if err := e.store.BudgetCapability(id, true); err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +102,7 @@ func liveBudgetShare(t *testing.T, e *usageEnv, d usageDevice, account string) (
 		t.Fatal(err)
 	}
 	q := make(chan hub.ServerMessage, 32)
-	conn := e.hub.RegisterSession(id, 2, q, nil, nil)
+	conn := e.hub.Register(id, q, nil, nil)
 	e.hub.EnableChanges(id, conn)
 	if !e.hub.Activate(id, conn, hub.ServerMessage{Type: "activated", DeviceSeq: g.DeviceSeq, GrantID: g.ID}) {
 		t.Fatal("activate")
@@ -539,9 +536,6 @@ func TestConfirmationTellsTheUsageDeadline(t *testing.T) {
 			}
 			d := e.primary()
 			if err := e.store.BudgetCapability(d.dev.ID, true); err != nil {
-				t.Fatal(err)
-			}
-			if err := e.store.UseProtocolV2(d.dev.ID); err != nil {
 				t.Fatal(err)
 			}
 			g, a, err := e.store.CreateShareGrant(account, d.dev.ID, "", 60, "platform")

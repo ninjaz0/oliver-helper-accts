@@ -117,7 +117,7 @@ func TestLifecycleCorruptionAndSnapshot(t *testing.T) {
 func TestLifecycleHomeLocks(t *testing.T) {
 	c, h := newTestCore(t)
 	stop := startCore(t, c)
-	other, err := NewCore(t.TempDir(), "", []string{h})
+	other, err := NewCore(t.TempDir(), []string{h})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,10 +125,6 @@ func TestLifecycleHomeLocks(t *testing.T) {
 	defer cancel()
 	if err = other.Run(ctx); err == nil || !strings.Contains(err.Error(), "CODEX_HOME") {
 		t.Fatalf("second writer admitted: %v", err)
-	}
-	if _, release, err := LockCLI(t.TempDir(), "", []string{h}); err == nil {
-		release()
-		t.Fatal("CLI locked same home")
 	}
 	_ = stop()
 	startCore(t, other)
@@ -319,7 +315,7 @@ func TestLifecycleV2(t *testing.T) {
 			c, h := newTestCore(t)
 			h2 := resolveHome(t.TempDir())
 			c.cfg.CodexHomes = append(c.cfg.CodexHomes, h2)
-			var legacy, activated, synced atomic.Bool
+			var activated, synced atomic.Bool
 			var seconds atomic.Int64
 			now := time.Unix(1000, 0)
 			c.Now = func() time.Time { return now.Add(time.Duration(seconds.Load()) * time.Second) }
@@ -328,7 +324,7 @@ func TestLifecycleV2(t *testing.T) {
 			defer close(gate)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/agent/v1/stream" {
-					legacy.Store(true)
+					t.Error("asked for the old protocol")
 				}
 				if kind == "old" || r.URL.Path != "/agent/v2/stream" {
 					w.WriteHeader(404)
@@ -437,7 +433,7 @@ func TestLifecycleV2(t *testing.T) {
 				}
 				return
 			}
-			if legacy.Load() || activated.Load() {
+			if activated.Load() {
 				t.Fatal("unsafe activation")
 			}
 			wantAbsent(t, filepath.Join(h, "auth.json"))

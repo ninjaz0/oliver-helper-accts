@@ -36,7 +36,7 @@ func newTestCore(t *testing.T) (*Core, string) {
 	if err := os.MkdirAll(home, 0700); err != nil {
 		t.Fatal(err)
 	}
-	c, err := NewCore(filepath.Join(base, "st"), "", []string{home})
+	c, err := NewCore(filepath.Join(base, "st"), []string{home})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -530,27 +530,6 @@ func TestSnapshotContainsNoSecrets(t *testing.T) {
 	}
 	check("password")
 
-	// 4. mTLS with a real device.pem.
-	if err := removeFile(c.tokenPath); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := LoadOrCreateIdentity(c.identityPath, true); err != nil {
-		t.Fatal(err)
-	}
-	pemRaw, err := os.ReadFile(c.identityPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, line := range strings.Split(string(pemRaw), "\n") {
-		if line = strings.TrimSpace(line); len(line) >= 16 && !strings.HasPrefix(line, "-----") {
-			addSecret(line)
-		}
-	}
-	if c.Snapshot().AuthMode != "mtls" {
-		t.Fatal("expected mtls auth mode")
-	}
-	check("mtls")
-
 	writeState := func(st LocalState) {
 		raw, _ := json.Marshal(st)
 		if err := atomicWriteFile(filepath.Join(c.stateDir, "agent-state.json"), raw, 0600); err != nil {
@@ -558,7 +537,7 @@ func TestSnapshotContainsNoSecrets(t *testing.T) {
 		}
 	}
 
-	// 5. Active Mode A share.
+	// 4. Active Mode A share.
 	shareTok := CodexAuthTokens{
 		IDToken:      fakeJWT(`{"email":"shared@example.com","https://api.openai.com/auth":{"chatgpt_account_id":"acc-share"}}`),
 		AccessToken:  "at_share_SECRET_abc",
@@ -577,7 +556,7 @@ func TestSnapshotContainsNoSecrets(t *testing.T) {
 	}
 	check("mode A share")
 
-	// 6. Active Mode B lease with a real RT in auth.json plus an offline park.
+	// 5. Active Mode B lease with a real RT in auth.json plus an offline park.
 	leaseTok := CodexAuthTokens{
 		IDToken:      fakeJWT(`{"email":"lease@example.com","https://api.openai.com/auth":{"chatgpt_account_id":"acc-lease"}}`),
 		AccessToken:  "at_lease_SECRET_xyz",
@@ -600,7 +579,7 @@ func TestSnapshotContainsNoSecrets(t *testing.T) {
 	}
 	check("mode B lease")
 
-	// 7. lastError and logs fed with synthetic credentials through every entry point.
+	// 6. lastError and logs fed with synthetic credentials through every entry point.
 	errJWT := fakeJWT(`{"sub":"err"}`)
 	leakRT := "rt_LASTERR_0123456789"
 	leakSK := "sk-LASTERR0123456789"
@@ -616,7 +595,7 @@ func TestSnapshotContainsNoSecrets(t *testing.T) {
 	c.mu.Unlock()
 	check("raw lastError")
 
-	if len(stages) < 9 {
+	if len(stages) < 8 {
 		t.Fatalf("audit covered only %d stages", len(stages))
 	}
 }
@@ -625,7 +604,7 @@ func TestRunDropsStalePreLockIdentity(t *testing.T) {
 	dir, oldHome, home := t.TempDir(), t.TempDir(), t.TempDir()
 	path := filepath.Join(dir, "ui-config.json")
 	saveFixture(t, path, UIConfig{DeviceID: "old", TenantID: "old", Username: "old", CodexHomes: []string{oldHome}})
-	c, err := NewCore(dir, "", []string{home})
+	c, err := NewCore(dir, []string{home})
 	if err != nil {
 		t.Fatal(err)
 	}

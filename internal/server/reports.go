@@ -71,7 +71,7 @@ func (s *Server) clientIP(r *http.Request) string {
 
 func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 	// Anonymous clients cannot fill all of the collectors while a device is sending.
-	anonymous := r.Header.Get("Authorization") == "" && (r.TLS == nil || len(r.TLS.PeerCertificates) == 0)
+	anonymous := r.Header.Get("Authorization") == ""
 	if anonymous {
 		select {
 		case s.anonymousSlots <- struct{}{}:
@@ -91,7 +91,7 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 	var dev store.Device
 	limit := int64(report.AnonymousLimit)
 	if !anonymous {
-		d, _, ok := s.requireDevice(w, r)
+		d, ok := s.requireDevice(w, r)
 		if !ok {
 			return
 		}

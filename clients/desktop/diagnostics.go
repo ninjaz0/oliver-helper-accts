@@ -44,7 +44,7 @@ func projectDiagnostic(result any) (desktopDiagnostic, error) {
 	}
 	keep(&d.OS, "darwin", "windows", "linux")
 	keep(&d.Arch, "arm64", "amd64")
-	keep(&d.AuthMode, "password", "mtls")
+	keep(&d.AuthMode, "password")
 	keep(&d.Connection, "unenrolled", "disconnected", "connecting", "online", "reconnecting", "cert_expired", "revoked", "login_required")
 	if d.Background != nil {
 		keep(&d.Background.Kind, "none", "service", "session", "embedded")

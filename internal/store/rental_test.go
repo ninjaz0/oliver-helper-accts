@@ -63,7 +63,7 @@ func TestRentalHasItsAccountToItself(t *testing.T) {
 	if err != nil || len(list) != 1 || list[0].Kind != GrantShare || !list[0].Rental {
 		t.Fatal(list, err)
 	}
-	snap, err := f.st.BuildSnapshot("platform", "", "", nil)
+	snap, err := f.st.BuildSnapshot("platform", "", nil)
 	if err != nil || snap.Summary.LeasedAccounts != 1 || snap.Summary.SharedAccounts != 0 || len(snap.Grants) != 1 || !snap.Grants[0].Rental {
 		t.Fatalf("%+v %+v %v", snap.Summary, snap.Grants, err)
 	}

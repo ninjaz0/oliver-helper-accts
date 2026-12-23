@@ -311,7 +311,7 @@ func TestLoginLogoutDuringExchange(t *testing.T) {
 				t.Fatal(status)
 			}
 			f.flows.wg.Wait()
-			snap, err := f.store.BuildSnapshot("platform", "", "", f.hub.IsOnline)
+			snap, err := f.store.BuildSnapshot("platform", "", f.hub.IsOnline)
 			if err != nil || len(snap.Accounts) != 0 {
 				t.Fatal("unexpected pool write", err)
 			}

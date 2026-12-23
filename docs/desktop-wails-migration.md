@@ -107,7 +107,7 @@ func ServeUnix(ctx context.Context, c *Core, socketPath string) error           
 
 - `serve-local` = `Run` + `ServeUnix`，对 Swift 来说行为完全不变。
 - `Call` 返回的错误统一经过 `oauth.SanitizeError`，这一步从 `servePeer` 移进 `Call`，保证所有 transport 都脱敏。
-- `Core` 未就绪时（`Run` 还没拿到锁）`Call` 返回明确的错误，让 UI 显示“另一个 OliverACCTS 或 `accts-agent run` 正在运行”。
+- `Core` 未就绪时（`Run` 还没拿到锁）`Call` 返回明确的错误，让 UI 显示“另一个 Oliver ACCTS 正在运行”。
 - 验收：现有 `ipc_test.go`、`swap_ipc_test.go` 等测试全部通过；新增进程内测试，不经过 socket 直接调用 `Call` 和 `Subscribe`；`go test -race ./internal/agent/...` 通过。
 
 ### P2 视图逻辑下沉到 Go

@@ -86,7 +86,7 @@ func TestBudgetPoolPicksPlusInsideEnforcedPoolOnly(t *testing.T) {
 	_ = f.st.SaveAccountQuota(pro, store.QuotaSnapshot{Allowed: true, HasPrimaryWindow: true, PrimaryWindowSeconds: 18000, PrimaryUsedPercent: 0})
 	dev, ch := f.device(tenant)
 	f.eligible(dev)
-	if _, err := f.coord.EnsureTenantDeviceAutoGrant(ctx, dev); err != nil {
+	if _, err := f.host(dev); err != nil {
 		t.Fatal(err)
 	}
 	if got := current(t, f.st, tenant); got != plusFree {
@@ -145,7 +145,7 @@ func TestBudgetSwapBanExhaustionAccountBudgetWaitAndResume(t *testing.T) {
 	f.eligible(d2)
 	_ = f.st.SaveAccountQuota(pro, store.QuotaSnapshot{Allowed: true, HasPrimaryWindow: true, PrimaryWindowSeconds: 18000})
 	for _, d := range []string{d1, d2} {
-		if _, err := f.coord.EnsureTenantDeviceAutoGrant(ctx, d); err != nil {
+		if _, err := f.host(d); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -203,7 +203,7 @@ func TestBudgetSwapBanExhaustionAccountBudgetWaitAndResume(t *testing.T) {
 		t.Fatalf("waiting state: %v %v", w, err)
 	}
 	// Device dispatch while waiting never re-issues the used-up account.
-	if _, err := f.coord.EnsureTenantDeviceAutoGrant(ctx, d1); err != nil {
+	if _, err := f.host(d1); err != nil {
 		t.Fatal(err)
 	}
 	if got := current(t, f.st, tenant); got != "" {
@@ -212,7 +212,7 @@ func TestBudgetSwapBanExhaustionAccountBudgetWaitAndResume(t *testing.T) {
 	if n, _ := f.st.CountAutoSwaps(tenant); n != 0 {
 		t.Fatalf("allowance consumed: %d", n)
 	}
-	snap, _ := f.st.BuildSnapshot("platform", "", "", nil)
+	snap, _ := f.st.BuildSnapshot("platform", "", nil)
 	for _, r := range snap.SwapRequests {
 		if r.Status == store.SwapPending {
 			t.Fatal("waiting must not create a pending request")
@@ -238,6 +238,11 @@ func TestBudgetSwapBanExhaustionAccountBudgetWaitAndResume(t *testing.T) {
 	if got := current(t, f.st, tenant); got != b {
 		t.Fatalf("resume should pick the recovered b, got %s", got)
 	}
+	for _, d := range []string{d1, d2} {
+		if _, err := f.host(d); err != nil {
+			t.Fatal(err)
+		}
+	}
 	waitPush(t, ch1, b)
 	waitPush(t, ch2, b)
 	if w, _ := f.st.BudgetWaiting(tenant); w {
@@ -258,7 +263,7 @@ func TestBudgetPoolExhaustionStopsBeforeSwapAndCancelsWait(t *testing.T) {
 	_ = f.st.SaveAccountQuota(b, store.QuotaSnapshot{Allowed: true, HasPrimaryWindow: true, PrimaryWindowSeconds: 18000, PrimaryUsedPercent: 20})
 	dev, _ := f.device(tenant)
 	f.eligible(dev)
-	f.coord.EnsureTenantDeviceAutoGrant(ctx, dev)
+	f.host(dev)
 	if current(t, f.st, tenant) != a {
 		t.Fatal("expected a")
 	}
@@ -316,7 +321,7 @@ func TestBudgetPoolExhaustionStopsBeforeSwapAndCancelsWait(t *testing.T) {
 	d := f.account("d", "cg-d", store.GrantShare, "plus")
 	_ = f.st.UpdatePool(pool, "replenished-2", "", []string{a, b, c, d}, "platform")
 	f.coord.RunBudgetSwapPass(ctx)
-	f.coord.EnsureTenantDeviceAutoGrant(ctx, dev)
+	f.host(dev)
 	if got := current(t, f.st, tenant); got != "" {
 		t.Fatalf("an exhausted pool budget must not resume: %s", got)
 	}
@@ -336,7 +341,7 @@ func TestBudgetSwapRespectsManualLockAndModeSwitch(t *testing.T) {
 	dev, _ := f.device(tenant)
 	f.eligible(dev)
 	// Before enforcement the tenant may sit on the other pool.
-	f.coord.EnsureTenantDeviceAutoGrant(ctx, dev)
+	f.host(dev)
 	if err := f.st.SetTenantCurrentAccount(tenant, current(t, f.st, tenant), outside, "platform"); err != nil {
 		t.Fatal(err)
 	}
@@ -349,7 +354,7 @@ func TestBudgetSwapRespectsManualLockAndModeSwitch(t *testing.T) {
 	if got := current(t, f.st, tenant); got != "" {
 		t.Fatalf("mode save kept an account outside the enforced pool: %s", got)
 	}
-	f.coord.EnsureTenantDeviceAutoGrant(ctx, dev)
+	f.host(dev)
 	in := current(t, f.st, tenant)
 	if in != a && in != b {
 		t.Fatalf("dispatch should pick inside the pool, got %s", in)
@@ -402,7 +407,7 @@ func TestUnbudgetedTenantKeepsLegacySilentSwap(t *testing.T) {
 	tenant := f.tenant(managedConfig(store.SwapPolicyManual, 3, true), f.pool(a, b))
 	dev, _ := f.device(tenant)
 	f.eligible(dev)
-	f.coord.EnsureTenantDeviceAutoGrant(ctx, dev)
+	f.host(dev)
 	first := current(t, f.st, tenant)
 	f.mark(first, store.HealthBanned, "account_deactivated", 0)
 	f.coord.RunSilentSwapPass(ctx)

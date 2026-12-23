@@ -37,9 +37,19 @@ func TestSeedV060(t *testing.T) {
 	g, _, _ := makeLease(t, s)
 	_, _, err = s.ReleaseGrant(g.ID, "", false, "platform")
 	exclusiveOK(t, err)
-	dev := f.device(f.tenant("shared"))
-	_, _, err = s.CreateShareGrant(f.account("shared", GrantShare), dev, "", 60, "platform")
+	// Two computers with the command line client, and a desktop client that
+	// shares an account with one of them.
+	_, err = s.CreateTenant(TenantInput{Name: "desktop", Username: "desktop", Password: "password-123456", MaxDevices: 5, MaxSharedGrants: 5}, "platform")
 	exclusiveOK(t, err)
+	desktop, _, _, err := s.LoginDevice("desktop", "password-123456", "desktop", "darwin", "arm64", "h", AppInfo{})
+	exclusiveOK(t, err)
+	shared := f.account("shared", GrantShare)
+	for dev, account := range map[string]string{
+		desktop.ID: shared, f.device(f.tenant("shared")): shared, f.device(f.tenant("alone")): f.account("alone", GrantShare),
+	} {
+		_, _, err = s.CreateShareGrant(account, dev, "", 60, "platform")
+		exclusiveOK(t, err)
+	}
 	path := filepath.Join(dir, "usage.db")
 	ledger, err := usagestore.Open(path, s.InstallationID(), v.UsageDedupKeyCheck, usagestore.Config{})
 	exclusiveOK(t, err)

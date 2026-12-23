@@ -118,7 +118,7 @@ func (s *Server) admit(w http.ResponseWriter, refusal string, quotas ...usageQuo
 func (s *Server) usageEnabled() bool { return s.usageOn }
 
 func (s *Server) handleAgentUsageConfig(w http.ResponseWriter, r *http.Request) {
-	dev, _, ok := s.requireDevice(w, r)
+	dev, ok := s.requireDevice(w, r)
 	if !ok {
 		return
 	}
@@ -150,7 +150,7 @@ func (s *Server) handleAgentUsageConfig(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleAgentUsageBatches(w http.ResponseWriter, r *http.Request) {
-	dev, _, ok := s.requireDevice(w, r)
+	dev, ok := s.requireDevice(w, r)
 	if !ok {
 		return
 	}
@@ -246,7 +246,7 @@ func (s *Server) handleAgentUsageBatches(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleAgentUsageStatus(w http.ResponseWriter, r *http.Request) {
-	dev, _, ok := s.requireDevice(w, r)
+	dev, ok := s.requireDevice(w, r)
 	if !ok {
 		return
 	}

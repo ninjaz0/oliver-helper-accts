@@ -12,7 +12,7 @@ import (
 )
 
 // AcquireStateLock acquires an exclusive non-blocking advisory lock on <stateDir>/agent.lock
-// so `accts-agent run` and `accts-agent serve-local` cannot race against the same state directory.
+// so that two processes cannot race against the same state directory.
 func AcquireStateLock(stateDir string) (func(), error) {
 	if err := os.MkdirAll(stateDir, 0700); err != nil {
 		return nil, err

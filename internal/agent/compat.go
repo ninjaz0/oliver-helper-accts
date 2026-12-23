@@ -1,10 +1,8 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -58,100 +56,17 @@ func DefaultSocketPath(dir string) string {
 	return filepath.Join(os.TempDir(), fmt.Sprintf("oliver-accts-%d-%x.sock", os.Getuid(), hash[:6]))
 }
 
-// CheckCompat deliberately avoids NewCore, locks, recovery, and all network I/O.
-// It accepts legacy markers but never interprets ownership as permission to write.
-func CheckCompat(dir string, homes []string, protocol, schema int) (Hello, error) {
-	h := handshake("check", protocol, schema)
-	ready := false
-	h.WriteReady = &ready
-	fail := func() (Hello, error) {
-		h.Compatible = false
-		if h.WriteBlock == "" {
-			h.WriteBlock = badState
-		}
-		return h, errors.New(h.WriteBlock)
-	}
-	if _, e := ReadUpdateRecord(dir); e != nil {
-		h.WriteBlock = e.Error()
-		return fail()
-	}
-	if checkUpdateJournal(dir) != nil {
-		h.WriteBlock = "更新交接未完成"
-	}
-	if !h.Compatible {
-		return fail()
-	}
-	l, err := loadLifecycle(dir)
-	if err != nil {
-		return fail()
-	}
-	var cfg UIConfig
-	raw, err := readOptionalFile(filepath.Join(dir, "ui-config.json"))
-	if err != nil || raw != nil && (bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &cfg) != nil) {
-		return fail()
-	}
-	if len(homes) == 0 {
-		homes = cfg.CodexHomes
-	}
-	homes = DiscoverCodexHomes(homes)
-	for home := range l.Baselines {
-		homes = append(homes, home)
-	}
-	if l.Op != nil {
-		for home := range l.Op.Homes {
-			homes = append(homes, home)
-		}
-	}
-	d := Daemon{StateDir: dir}
-	if len(homes) == 0 || d.loadLocalState() != nil {
-		return fail()
-	}
-	if raw, err := readOptionalFile(d.offlineParkPath()); err != nil || raw != nil && d.offlinePark == nil {
-		return fail()
-	}
-	st := d.state
-	if st.GrantID != "" && (st.AccountID == "" || st.Mode != "lease" && st.Mode != "share") {
-		return fail()
-	}
-	if p := l.PendingReturn; p != nil && (p.DeviceID != "" && p.DeviceID != cfg.DeviceID || st.GrantID != "" && (p.GrantID != st.GrantID || p.AccountID != st.AccountID)) {
-		return fail()
-	}
-	if stash, err := NewPersonalStash(dir).loadLocked(); err != nil || stash.Version != personalStashVersion {
-		return fail()
-	}
-	for _, home := range homes {
-		m, err := ReadMarker(home)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil || m.ManagedBy != managedBy || m.Version < 0 || m.Version > 1 || m.Phase != "" && m.Phase != phasePreparing && m.Phase != phaseManaged && m.Phase != phaseRestoring {
-			return fail()
-		}
-		if _, _, err := readHome(home); err != nil {
-			return fail()
-		}
-	}
-	if err := NewCodexWriter(homes, dir).checkPendingPush(); err != nil && h.WriteBlock == "" {
-		h.WriteBlock = err.Error()
-	}
-	if st.Cleanup != nil && h.WriteBlock == "" {
-		h.WriteBlock = "上次清理未完成，请重启恢复"
-	}
-	ready = h.WriteBlock == ""
-	return h, nil
-}
-
 // InspectLocal supplies the disconnected UI without starting a writer or watcher.
-func InspectLocal(dir, identity string, homes []string) LocalSnapshot {
-	return inspectionCore(dir, identity, homes).Snapshot()
+func InspectLocal(dir string, homes []string) LocalSnapshot {
+	return inspectionCore(dir, homes).Snapshot()
 }
 
 // InspectCloud refreshes the disconnected account list without starting a
 // writer, activating a session, or persisting the returned device profile.
 // The shell keeps the app inventory from InspectLocal. The short-lived cloud
 // helper has no shared probe cache and must not launch the CLI on each poll.
-func InspectCloud(ctx context.Context, dir, identity string, homes []string) LocalSnapshot {
-	c := inspectionCore(dir, identity, homes)
+func InspectCloud(ctx context.Context, dir string, homes []string) LocalSnapshot {
+	c := inspectionCore(dir, homes)
 	s := c.snapshot(nil)
 	if !s.Enrolled || s.View.Lifecycle.ReadOnly {
 		return s
@@ -178,8 +93,8 @@ func InspectCloud(ctx context.Context, dir, identity string, homes []string) Loc
 	return c.snapshot(nil)
 }
 
-func inspectionCore(dir, identity string, homes []string) *Core {
-	c := loadCore(dir, identity, homes)
+func inspectionCore(dir string, homes []string) *Core {
+	c := loadCore(dir, homes)
 	c.HostMode = "none"
 	l, err := loadLifecycle(dir)
 	// Read-only inspection must not strand an old "app open" record in the
