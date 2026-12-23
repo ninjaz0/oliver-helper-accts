@@ -520,8 +520,8 @@ func (s *Store) SaveExclusiveLogin(id string, generation int64, in AccountUpsert
 	// A token without a plan keeps the known one. The background usage check
 	// still withdraws a card whose subscription ended.
 	plan := cmp.Or(ExclusivePlan(in.PlanType), a.PlanType)
-	if in.SourceKind == "refresh" && a.TenantID != "" && (a.clients || a.computers) {
-		plan = a.PlanType // what was sold: the check that follows compares it
+	if in.SourceKind == "refresh" && a.TenantID != "" {
+		plan = cmp.Or(a.PlanType, plan) // what was delivered: the check that follows compares it
 	}
 	keepReading := in.SourceKind == "refresh" && plan != "" && plan == a.PlanType && a.QuotaUpdatedAt != ""
 	_, err = tx.Exec(`UPDATE exclusive_accounts SET chatgpt_account_id=?,chatgpt_user_id=?,plan_type=?,enc_tokens=?,
