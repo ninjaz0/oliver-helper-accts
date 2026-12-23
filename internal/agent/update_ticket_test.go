@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -150,7 +151,7 @@ func TestUpdateLeavesChatGPTAlone(t *testing.T) {
 			}
 			raw, err := os.ReadFile(ticket(u.dir))
 			u.must(err)
-			if fi, _ := os.Stat(ticket(u.dir)); fi.Mode().Perm() != 0o600 || strings.Contains(string(raw), "real-rt") || strings.Contains(string(raw), "ath.") {
+			if fi, _ := os.Stat(ticket(u.dir)); runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 || strings.Contains(string(raw), "real-rt") || strings.Contains(string(raw), "ath.") {
 				t.Fatal("the ticket is not private or holds a credential")
 			}
 			if _, err := u.core.Call(t.Context(), "stop_hosting", nil); err == nil {

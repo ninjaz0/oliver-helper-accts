@@ -36,7 +36,7 @@ for n in 1 2 9; do
     for arch in amd64 arm64; do
       zip="$DIST_DIR/OliverACCTS-Trial-$APP_VERSION-windows-$arch.zip"
       mkdir -p "$DIST_DIR/$arch"
-      unzip -oq "$zip" -d "$DIST_DIR/$arch"
+      python3 -m zipfile -e "$zip" "$DIST_DIR/$arch" # Git for Windows has no unzip
       args+=("-windows-$arch" "$DIST_DIR/$arch/OliverACCTS.exe")
       if [[ $n == 1 ]]; then cp "$zip" "$DIR/install/"; fi
     done
