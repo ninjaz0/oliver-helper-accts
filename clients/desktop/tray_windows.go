@@ -65,22 +65,30 @@ func popoverPhysicalBounds(dipW, dipH int, prev *popoverAnchor) (rectI, *popover
 		}
 		anchor = &popoverAnchor{cursor: pt}
 	}
-	// MonitorFromPoint takes a POINT by value; on every supported ABI (amd64, arm64)
-	// the 8-byte struct is passed packed in one register.
-	packed := uintptr(uint32(anchor.cursor.X)) | uintptr(uint32(anchor.cursor.Y))<<32
-	mon, _, _ := procMonitorFromPoint.Call(packed, monitorDefaultToNearest)
-	if mon == 0 {
+	mi, dpi, ok := monitorAt(anchor.cursor)
+	if !ok {
 		return rectI{}, nil, false
 	}
-	mi := monitorInfo{CbSize: uint32(unsafe.Sizeof(monitorInfo{}))}
-	if r, _, _ := procGetMonitorInfoW.Call(mon, uintptr(unsafe.Pointer(&mi))); r == 0 {
-		return rectI{}, nil, false
-	}
-	dpi := monitorDPI(mon)
 	w, h := scaleDIP(dipW, dpi), scaleDIP(dipH, dpi)
 	margin := scaleDIP(popoverMargin, dpi)
 	rect, _ := placePopover(mi.RcMonitor.toRect(), mi.RcWork.toRect(), int(anchor.cursor.X), int(anchor.cursor.Y), w, h, margin)
 	return rect, anchor, true
+}
+
+// monitorAt describes the monitor at a point, or the one nearest to it.
+func monitorAt(pt winPoint) (mi monitorInfo, dpi uint32, ok bool) {
+	// MonitorFromPoint takes a POINT by value; on every supported ABI (amd64, arm64)
+	// the 8-byte struct is passed packed in one register.
+	packed := uintptr(uint32(pt.X)) | uintptr(uint32(pt.Y))<<32
+	mon, _, _ := procMonitorFromPoint.Call(packed, monitorDefaultToNearest)
+	if mon == 0 {
+		return mi, 0, false
+	}
+	mi.CbSize = uint32(unsafe.Sizeof(mi))
+	if r, _, _ := procGetMonitorInfoW.Call(mon, uintptr(unsafe.Pointer(&mi))); r == 0 {
+		return mi, 0, false
+	}
+	return mi, monitorDPI(mon), true
 }
 
 // monitorDPI returns the effective DPI of mon (Windows 8.1+), falling back to the

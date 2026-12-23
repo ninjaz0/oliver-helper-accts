@@ -254,8 +254,8 @@ func (f desktopFixture) count(t *testing.T) int {
 
 func TestWindowsDesktopRestart(t *testing.T) {
 	f := newDesktopFixture(t)
-	if apps, err := f.StopRunning(true); len(apps) != 0 || err != nil {
-		t.Fatal("closed an app that is not running", apps, err)
+	if apps, err := f.StopRunning(true); len(apps) != 0 || err != nil || f.Starting() != 0 {
+		t.Fatal("closed an app that is not running", apps, err, f.Starting())
 	}
 	// The user's own CLI is the same program as the app's backend.
 	cli := newHiddenCommand(t.Context(), filepath.Join(f.dir, "resources", "codex.exe"), "child")
@@ -283,7 +283,11 @@ func TestWindowsDesktopRestart(t *testing.T) {
 		t.Run(tc.mode, func(t *testing.T) {
 			// One failure must not leave its processes to the next case.
 			t.Cleanup(func() { f.stopFixture(t, 1) })
+			begin := time.Now()
 			f.start(t, tc.mode)
+			if left := f.Starting(); left > desktopStart || left == 0 && time.Since(begin) < desktopStart {
+				t.Fatal("wrong time since the start", left)
+			}
 			if n := f.count(t); n != 4 {
 				t.Fatalf("%d processes, want the app, its renderer, its backend and the CLI", n)
 			}

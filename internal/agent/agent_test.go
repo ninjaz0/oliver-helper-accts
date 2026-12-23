@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -738,9 +739,7 @@ func TestWatcherRetriesStatePersistence(t *testing.T) {
 	g := newGateway(t, "", "", 15*time.Millisecond)
 	g.push(leasePush())
 	path := filepath.Join(g.dir, "agent-state.json")
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
+	removeLive(t, path)
 	if err := os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -760,14 +759,25 @@ func TestWatcherRetriesStatePersistence(t *testing.T) {
 	}
 }
 
+// removeLive deletes a file that the running agent may be reading right now,
+// which Windows does not allow.
+func removeLive(t *testing.T, path string) {
+	t.Helper()
+	err := os.Remove(path)
+	for end := time.Now().Add(5 * time.Second); err != nil && runtime.GOOS == "windows" && time.Now().Before(end); err = os.Remove(path) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestModeASelfHealRequiresMarker(t *testing.T) {
 	g := newGateway(t, "", "", time.Hour)
 	share := leasePush()
 	share.Mode, share.ATExpiresAt = store.GrantShare, time.Now().Add(time.Minute).Format(time.RFC3339)
 	g.push(share)
-	if err := os.Remove(g.auth); err != nil {
-		t.Fatal(err)
-	}
+	removeLive(t, g.auth)
 	eventually(t, func() bool {
 		live, _, err := g.d.Writer.ReadPrimaryAuth()
 		if err != nil || live.Tokens.RefreshToken != vault.PlaceholderRefreshToken {
@@ -779,9 +789,7 @@ func TestModeASelfHealRequiresMarker(t *testing.T) {
 	// Wait for the actor op that wrote auth.json and the managed marker to return.
 	_ = g.d.CurrentState()
 	for _, path := range []string{filepath.Join(g.home, ".accts-managed.json"), g.auth} {
-		if err := os.Remove(path); err != nil {
-			t.Fatal(err)
-		}
+		removeLive(t, path)
 	}
 	g.receive("pull_request")
 	g.receive("pull_request")

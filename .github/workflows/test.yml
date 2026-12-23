@@ -26,39 +26,9 @@ jobs:
             go.sum
             clients/desktop/go.sum
       - run: go vet ./...
-      - if: runner.os != 'Windows'
-        run: go test -race -count=1 -timeout 30m ./...
-      - if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          if ((Get-Command gcc -ErrorAction SilentlyContinue) -and (Test-Path (gcc --print-file-name=libsynchronization.a))) {
-            $env:CGO_ENABLED = '1'
-            $env:CC = 'gcc'
-            go test -race -count=1 -timeout 30m ./...
-          } else {
-            Write-Warning 'MinGW race support unavailable. Running Windows tests without -race.'
-            go test -count=1 -timeout 30m ./...
-          }
-      # Linux builds the pure-Go shell stub, including the shared bridge and assets.
-      - name: Test desktop client (macOS and Linux)
-        if: runner.os != 'Windows'
-        working-directory: clients/desktop
-        run: |
-          go vet ./...
-          go test -race -count=1 ./...
-      - name: Build and test desktop client (Windows)
-        if: runner.os == 'Windows'
-        working-directory: clients/desktop
-        shell: pwsh
-        run: |
-          $env:CGO_ENABLED = '0'
-          go vet ./...
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test -count=1 ./...
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go build -ldflags "-H=windowsgui" -o "$env:RUNNER_TEMP\OliverACCTS.exe" .
       # Opens the real window for signing in to exclusive cards, with a practice
-      # site on this machine instead of OpenAI's. No account is involved.
+      # site on this machine instead of OpenAI's. No account is involved. It comes
+      # first because the tests take much longer.
       - name: Practise the sign-in window (Windows)
         if: runner.os == 'Windows'
         working-directory: clients/desktop
@@ -87,6 +57,37 @@ jobs:
           name: signin-window
           path: ${{ runner.temp }}/signin-window
           retention-days: 5
+      - if: runner.os != 'Windows'
+        run: go test -race -count=1 -timeout 30m ./...
+      - if: runner.os == 'Windows' && !cancelled()
+        shell: pwsh
+        run: |
+          if ((Get-Command gcc -ErrorAction SilentlyContinue) -and (Test-Path (gcc --print-file-name=libsynchronization.a))) {
+            $env:CGO_ENABLED = '1'
+            $env:CC = 'gcc'
+            go test -race -count=1 -timeout 30m ./...
+          } else {
+            Write-Warning 'MinGW race support unavailable. Running Windows tests without -race.'
+            go test -count=1 -timeout 30m ./...
+          }
+      # Linux builds the pure-Go shell stub, including the shared bridge and assets.
+      - name: Test desktop client (macOS and Linux)
+        if: runner.os != 'Windows'
+        working-directory: clients/desktop
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+      - name: Build and test desktop client (Windows)
+        if: runner.os == 'Windows' && !cancelled()
+        working-directory: clients/desktop
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = '0'
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -count=1 ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go build -ldflags "-H=windowsgui" -o "$env:RUNNER_TEMP\OliverACCTS.exe" .
 
   cross-vet:
     runs-on: macos-latest

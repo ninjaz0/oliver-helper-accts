@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -328,9 +329,10 @@ func TestOwnLoginFromTheClickToTheEnd(t *testing.T) {
 	if _, err := g.core.Call(g.ctx, "exclusive_login_secret", json.RawMessage(`{"flow":"`+s.Flow+`","field":"password"}`)); err == nil {
 		t.Fatal("gives secrets after the end")
 	}
-	info, err := os.Stat(filepath.Join(g.dir, "logins", id+".json"))
+	file := filepath.Join(g.dir, "logins", id+".json")
+	info, err := os.Stat(file)
 	g.must(err)
-	if dir, _ := os.Stat(filepath.Join(g.dir, "logins")); info.Mode().Perm() != 0600 || dir.Mode().Perm() != 0700 {
+	if dir, _ := os.Stat(filepath.Dir(file)); !agent.PrivateFileForTest(file, info) || runtime.GOOS != "windows" && dir.Mode().Perm() != 0700 {
 		t.Fatal("readable for others", info.Mode())
 	}
 	if data, _ := os.ReadFile(g.path); string(data) != g.personal {
