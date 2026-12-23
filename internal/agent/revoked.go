@@ -1,8 +1,8 @@
 package agent
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
 	"io"
 	"net/http"
 	"net/url"
@@ -36,8 +36,15 @@ func (c *Core) deviceRevoked(ctx context.Context, grant string) bool {
 		return false
 	}
 	defer res.Body.Close()
-	var answer struct{ Error string }
-	return res.StatusCode == http.StatusUnauthorized && json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&answer) == nil && answer.Error != ""
+	// A gateway may also return a JSON 401. Match only the complete response
+	// emitted by the receipt endpoint, including its no-cache policy. A
+	// truncated body or a second JSON value cannot authorize local cleanup.
+	const answer = `{"error":"设备未登录或已被吊销"}`
+	if res.StatusCode != http.StatusUnauthorized || res.Header.Get("Content-Type") != "application/json; charset=utf-8" || res.Header.Get("Cache-Control") != "no-store" {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(res.Body, 4097))
+	return err == nil && len(body) <= 4096 && string(bytes.TrimSpace(body)) == answer
 }
 
 // settleRevoked retires what is left of hosting on a computer that the server

@@ -283,3 +283,14 @@ func TestRevocationEveryInterruption(t *testing.T) {
 		}
 	}
 }
+
+func TestDisabledTenantKeepsPendingReturn(t *testing.T) {
+	h := hosting(t, store.GrantLease)
+	h.left("return pending")
+	h.check(h.db.UpdateTenant(h.core.Snapshot().Config.TenantID, store.TenantInput{Name: "one", Username: "one", Status: "disabled", MaxDevices: 3, Mode: &store.TenantModeConfig{AccessMode: store.AccessPoolFree}}, "platform"))
+	h.status.Store(0)
+	_, _ = h.call("login", `{"username":"one","password":"password-fixture-1"}`)
+	if _, err := os.Stat(filepath.Join(h.dir, "offline-park.json")); err != nil || !h.pending() || h.auth() != h.personal {
+		t.Fatal("disabled user mistaken for a revoked device")
+	}
+}
