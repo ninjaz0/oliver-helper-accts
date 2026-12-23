@@ -18,16 +18,23 @@ export function parseYuan(text) {
 export const newIdem = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
 
 const plans = { plus: 'Plus', pro: 'Pro' };
-export const effects = { exclusive: '独享账号', exclusive_renew: '独享续期', manual: '人工服务' };
+export const effects = { exclusive: '独享账号', exclusive_renew: '独享续费', manual: '人工服务' };
 export const productTerms = p => p.effect === 'manual' ? effects.manual : `${effects[p.effect]} · ${plans[p.plan] || ''} · ${p.days} 天`;
 
+/** Orders that come with an account of their own. */
+export const forCard = o => o.effect === 'exclusive' || o.effect === 'exclusive_renew';
+
 export function orderStatus(o) {
+  if (o.pending) return ['待生效', 'brand'];
   if (o.status === 'queued') return o.effect === 'manual' ? ['等待处理', 'warn'] : [o.ahead ? `排队中 · 前面 ${o.ahead} 单` : '排队中 · 下一个', 'warn'];
   if (o.status === 'aftersale') return [o.reissue ? `等待补发${o.ahead ? ` · 前面 ${o.ahead} 单` : ''}` : '售后中 · 已暂停计时', 'danger'];
-  return { active: ['使用中', 'success'], ended: [o.effect === 'exclusive' ? '已结束' : '已完成', 'neutral'], cancelled: ['已取消', 'neutral'], refunded: ['已退款', 'neutral'] }[o.status] || ['待核对', 'neutral'];
+  return { active: ['使用中', 'success'], ended: [forCard(o) && !extended(o) ? '已结束' : '已完成', 'neutral'], cancelled: ['已取消', 'neutral'], refunded: ['已退款', 'neutral'] }[o.status] || ['待核对', 'neutral'];
 }
 
-export const renewable = (orders, plan) => orders.filter(o => o.effect === 'exclusive' && o.status === 'active' && (!plan || o.plan === plan));
+// Up to 0.6.0 a renewal was done at once, long before the time it added was over.
+const extended = o => o.effect === 'exclusive_renew' && Date.parse(o.closedAt) < Date.parse(o.endsAt);
+
+export const renewable = (orders, plan) => orders.filter(o => forCard(o) && o.status === 'active' && !o.renewalId && (!plan || o.plan === plan));
 
 /** Orders that end within three days, soonest first. */
 export function endingSoon(orders, now) {
@@ -36,7 +43,7 @@ export function endingSoon(orders, now) {
 }
 
 export function availability(p, orders = []) {
-  if (p.effect === 'exclusive_renew') return renewable(orders, p.plan).length ? ['可续期', true] : ['没有可续期的订单', false];
+  if (p.effect === 'exclusive_renew') return renewable(orders, p.plan).length ? ['可续费', true] : ['没有可续费的订单', false];
   if (p.effect === 'manual') return ['下单后由管理员处理', true];
   if (p.stock > 0) return ['有货 · 立即交付', true];
   return p.allowQueue ? [p.waiting ? `暂时无货 · ${p.waiting} 人排队` : '暂时无货 · 可排队', true] : ['暂时无货', false];
@@ -49,7 +56,7 @@ export function productCard(p, shop, orders) {
     <div class="cell-sub">${esc(productTerms(p))}</div>
     ${p.description ? `<p class="shop-card__text">${esc(p.description)}</p>` : ''}
     <div class="shop-card__foot"><span class="shop-price num">${yuan(p.price)}</span>
-      <button type="button" class="btn btn--primary" data-buy="${esc(p.id)}" ${can && !shop.paused ? '' : 'disabled'}>${p.effect === 'exclusive_renew' ? '续期' : p.effect === 'exclusive' && !p.stock && p.allowQueue ? '付款排队' : '购买'}</button></div>
+      <button type="button" class="btn btn--primary" data-buy="${esc(p.id)}" ${can && !shop.paused ? '' : 'disabled'}>${p.effect === 'exclusive_renew' ? '续费' : p.effect === 'exclusive' && !p.stock && p.allowQueue ? '付款排队' : '购买'}</button></div>
     <div class="cell-sub">${esc(stock)}${p.maxPerUser ? ` · 每人限购 ${p.maxPerUser} 件` : ''}</div></article>`;
 }
 
@@ -59,16 +66,17 @@ export function orderCard(o, canRenew) {
   const times = [`${fmtDateTime(o.paidAt)} 付款`];
   if (o.startedAt) times.push(`${fmtDateTime(o.startedAt)} 开始`);
   if (o.endsAt) times.push(`${fmtDateTime(o.endsAt)} 到期`);
+  if (o.renewsAt) times.push(`${fmtDateTime(o.renewsAt)} 换新账号`);
   return `<article class="shop-order"><div class="shop-order__main">
-      <div><strong>${esc(o.name)}</strong> <span class="badge badge--${tone}">${esc(label)}</span></div>
+      <div><strong>${esc(o.name)}</strong> <span class="badge badge--${tone}">${esc(label)}</span>${o.renewalId ? ' <span class="badge badge--brand">已续费</span>' : ''}</div>
       <div class="cell-sub">${esc(times.join(' · '))}</div>
       <div class="cell-sub">订单号 <span class="mono">${esc(o.id)}</span>${o.cardEmail ? ` · 账号 ${esc(o.cardEmail)}` : ''}</div>
       ${o.help ? `<div class="cell-sub">售后申请处理中：${esc(o.help)}</div>` : ''}${o.helpReply ? `<div class="cell-sub">管理员回复：${esc(o.helpReply)}</div>` : ''}</div>
     <div class="shop-order__side"><strong class="num">${yuan(o.cash + o.bonus)}</strong>
       ${refunded ? `<span class="cell-sub">已退 ${yuan(refunded)}</span>` : ''}
       <div class="row-actions">${o.status === 'queued' ? `<button type="button" class="btn btn--sm" data-cancel-order="${esc(o.id)}">取消并退款</button>` : ''}
-      ${o.effect === 'exclusive' && !o.help && (o.status === 'active' || o.status === 'aftersale') ? `<button type="button" class="btn btn--sm" data-help="${esc(o.id)}">申请售后</button>` : ''}
-      ${canRenew ? `<button type="button" class="btn btn--sm btn--primary" data-renew="${esc(o.id)}">续期</button>` : ''}</div></div></article>`;
+      ${forCard(o) && !o.help && (o.status === 'active' || o.status === 'aftersale') ? `<button type="button" class="btn btn--sm" data-help="${esc(o.id)}">申请售后</button>` : ''}
+      ${canRenew ? `<button type="button" class="btn btn--sm btn--primary" data-renew="${esc(o.id)}">续费</button>` : ''}</div></div></article>`;
 }
 
 export const entryNames = {
@@ -214,7 +222,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
   };
 
   function drawOrders() {
-    root.innerHTML = panel('我的订单', orders.length ? orders.map(o => orderCard(o, o.effect === 'exclusive' && o.status === 'active' &&
+    root.innerHTML = panel('我的订单', orders.length ? orders.map(o => orderCard(o, renewable([o]).length > 0 &&
       shop.products.some(p => p.effect === 'exclusive_renew' && p.plan === o.plan))).join('') + (orderNext ? '<div class="shop-more"><button type="button" class="btn btn--sm" data-more-orders>更早的订单</button></div>' : '')
       : '<div class="empty"><div class="empty__title">还没有订单</div><div class="empty__desc"><button type="button" class="btn" data-go="shop">去商店</button></div></div>');
   }
@@ -246,16 +254,16 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
   function buy(p, parent = '') {
     if (!p) { toast('商品已下架', 'error'); return; }
     const choices = p.effect === 'exclusive_renew' ? renewable(orders, p.plan) : [];
-    if (p.effect === 'exclusive_renew' && !choices.length) { toast('没有可续期的订单', 'error'); return; }
+    if (p.effect === 'exclusive_renew' && !choices.length) { toast('没有可续费的订单', 'error'); return; }
     const have = shop.wallet.cash + shop.wallet.bonus, short = p.price - have;
     const pay = directPay(p.price, shop);
     const waits = p.effect === 'exclusive' && !p.stock;
     const trigger = $(`[data-buy="${CSS.escape(p.id)}"]`) || undefined;
-    open(p.effect === 'exclusive_renew' ? '续期' : '确认购买', `<form class="form-stack" id="buy-form">
+    open(p.effect === 'exclusive_renew' ? '续费' : '确认购买', `<form class="form-stack" id="buy-form">
       <div><strong>${esc(p.name)}</strong><div class="cell-sub">${esc(productTerms(p))}</div></div>
-      ${choices.length ? `<div class="field"><label class="field__label" for="buy-parent">续期的账号</label><select class="select" id="buy-parent">${choices.map(o =>
+      ${choices.length ? `<div class="field"><label class="field__label" for="buy-parent">续费的账号</label><select class="select" id="buy-parent">${choices.map(o =>
         `<option value="${esc(o.id)}" ${o.id === parent ? 'selected' : ''}>${esc(o.cardEmail || o.name)} · ${esc(fmtDateTime(o.endsAt))} 到期</option>`).join('')}</select>
-        <span class="field__hint">剩余时间保留，在原到期时间上增加 ${p.days} 天，不需要重新登录。</span></div>` : ''}
+        <span class="field__hint">到期时换成新账号，原账号里的对话不会转过去。</span></div>` : ''}
       <dl class="shop-sum"><div><dt>价格</dt><dd class="num">${yuan(p.price)}</dd></div><div><dt>账户余额</dt><dd class="num">${yuan(have)}</dd></div>
         <div><dt>${pay ? '支付宝支付' : short > 0 ? '还差' : '付款后余额'}</dt><dd class="num">${yuan(pay || Math.abs(short))}</dd></div></dl>
       ${pay ? `<p class="field__hint">付款后自动下单。${pay > short ? `单笔最低支付 ${yuan(pay)}，多出的 ${yuan(pay - short)} 留在余额。` : ''}无法下单时，款项留在余额。</p>` : ''}
@@ -293,10 +301,10 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
         }
       } });
       if (placed) {
-        toast(placed.status === 'queued' ? '付款成功，已进入队列' : p.effect === 'exclusive_renew' ? '续期成功' : '购买成功，请在客户端点「一键上号」', 'success');
+        toast(p.effect === 'exclusive_renew' ? '续费成功' : placed.status === 'queued' ? '付款成功，已进入队列' : '购买成功，请在客户端点「一键上号」', 'success');
         go('orders');
         refresh();
-      } else if (['price_changed', 'insufficient_balance', 'sold_out'].includes(result?.error?.code)) {
+      } else if (['price_changed', 'insufficient_balance', 'sold_out', 'renewal_exists', 'not_renewable'].includes(result?.error?.code)) {
         toast(result.error.message, 'error');
         modal.close();
         views[view]();
@@ -325,7 +333,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       return;
     }
     page?.close();
-    if (['price_changed', 'amount_changed', 'balance_enough', 'sold_out'].includes(result?.error?.code)) {
+    if (['price_changed', 'amount_changed', 'balance_enough', 'sold_out', 'renewal_exists', 'not_renewable'].includes(result?.error?.code)) {
       toast(result.error.message, 'error');
       modal.close();
       views[view]();

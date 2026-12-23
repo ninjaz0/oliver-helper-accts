@@ -88,12 +88,12 @@ func TestExclusiveAuthorizationToAssignment(t *testing.T) {
 	if err := f.store.CreateSession(f.sessionHash("other"), "tenant", f.device.TenantID, time.Hour); err != nil {
 		t.Fatal(err)
 	}
-	body := map[string]any{"line": fakeProfile, "validDays": 4}
+	body := map[string]any{"line": fakeProfile, "validDays": 28}
 	exclusiveRequest(t, f, "POST", root, "", body, 401)
 	exclusiveRequest(t, f, "POST", root, "other", body, 403)
 	exclusiveRequest(t, f, "POST", root, session, map[string]any{"line": fakeProfile, "validDays": 1.5}, 400)
-	exclusiveRequest(t, f, "POST", root, session, map[string]any{"line": fakeProfile, "validDays": 4, "tenantId": "x"}, 400)
-	exclusiveRequest(t, f, "POST", root, session, map[string]any{"line": fakeProfile + "\n" + fakeProfile, "validDays": 4}, 400)
+	exclusiveRequest(t, f, "POST", root, session, map[string]any{"line": fakeProfile, "validDays": 28, "tenantId": "x"}, 400)
+	exclusiveRequest(t, f, "POST", root, session, map[string]any{"line": fakeProfile + "\n" + fakeProfile, "validDays": 28}, 400)
 	id := exclusiveRequest(t, f, "POST", root, session, body, 201)["id"].(string)
 	path := root + "/" + id
 	exclusiveRequest(t, f, "POST", root, session, body, 409)
@@ -259,7 +259,7 @@ func TestExclusiveDeviceCancellation(t *testing.T) {
 	})
 	const root = "/api/admin/exclusive"
 	const s = "admin-session"
-	body := map[string]any{"line": fakeProfile, "validDays": 3}
+	body := map[string]any{"line": fakeProfile, "validDays": 28}
 	f.call(t, root, body, 403) // no HTTPS
 	id := exclusiveRequest(t, f, "POST", root, s, body, 201)["id"].(string)
 	p := root + "/" + id
@@ -299,7 +299,7 @@ func TestExclusiveIntakeTransport(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f.trustProxy = tc.trusted
-			body, _ := json.Marshal(map[string]any{"line": tc.name + fakeProfile, "validDays": 2})
+			body, _ := json.Marshal(map[string]any{"line": tc.name + fakeProfile, "validDays": 28})
 			r := httptest.NewRequest("POST", "http://localhost/api/admin/exclusive", bytes.NewReader(body))
 			r.RemoteAddr = "127.0.0.1:42000"
 			r.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "admin-session"})
@@ -368,7 +368,7 @@ func TestExclusiveChallengeInvalidatedDuringStart(t *testing.T) {
 			f.store.SetClock(func() time.Time { return start.Add(time.Duration(elapsed.Load())) })
 			const admin = "admin-session"
 			const root = "/api/admin/exclusive"
-			id := exclusiveRequest(t, f, "POST", root, admin, map[string]any{"line": fakeProfile, "validDays": 1}, 201)["id"].(string)
+			id := exclusiveRequest(t, f, "POST", root, admin, map[string]any{"line": fakeProfile, "validDays": 28}, 201)["id"].(string)
 			path := root + "/" + id
 			req := httptest.NewRequest("POST", "https://portal.example.test"+path+"/authorize", nil)
 			req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: admin})
@@ -426,7 +426,7 @@ func TestExclusiveAuthorizationRecoversAfterSessionEnds(t *testing.T) {
 	if err := f.store.CreateSession(f.sessionHash(next), "platform", "", time.Hour); err != nil {
 		t.Fatal(err)
 	}
-	id := exclusiveRequest(t, f, "POST", root, admin, map[string]any{"line": fakeProfile, "validDays": 3}, 201)["id"].(string)
+	id := exclusiveRequest(t, f, "POST", root, admin, map[string]any{"line": fakeProfile, "validDays": 28}, 201)["id"].(string)
 	path := root + "/" + id + "/authorize"
 	start := exclusiveRequest(t, f, "POST", path, admin, nil, 200)
 	conflict := exclusiveRequest(t, f, "POST", path, next, nil, 409)
@@ -469,7 +469,7 @@ func TestExclusiveCancelledCheckPreservesSample(t *testing.T) {
 	defer close(unblock)
 	const root = "/api/admin/exclusive"
 	const admin = "admin-session"
-	id := exclusiveRequest(t, f, "POST", root, admin, map[string]any{"line": fakeProfile, "validDays": 3}, 201)["id"].(string)
+	id := exclusiveRequest(t, f, "POST", root, admin, map[string]any{"line": fakeProfile, "validDays": 28}, 201)["id"].(string)
 	res := mockExclusiveResult(demoToken("example@example.test", "pro", "ws-1"), "mock-rotation-1", time.Now().Add(time.Hour).Unix())
 	if err := f.completeExclusive(t.Context(), id, 0, res, "platform"); err != nil {
 		t.Fatal(err)
@@ -592,7 +592,7 @@ func TestExclusiveRotationKeepsLastGoodAssignedQuota(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	f.store.SetClock(func() time.Time { return now })
 	const root = "/api/admin/exclusive"
-	id := exclusiveRequest(t, f, "POST", root, "admin-session", map[string]any{"line": fakeProfile, "validDays": 1}, 201)["id"].(string)
+	id := exclusiveRequest(t, f, "POST", root, "admin-session", map[string]any{"line": fakeProfile, "validDays": 28}, 201)["id"].(string)
 	res := mockExclusiveResult(token, "mock-rotation-1", now.Add(time.Minute).Unix())
 	if err := f.completeExclusive(t.Context(), id, 0, res, "platform"); err != nil {
 		t.Fatal(err)
