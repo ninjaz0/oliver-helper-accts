@@ -34,7 +34,7 @@ func (c *Core) followExclusive(ctx context.Context) {
 
 func (c *Core) followExclusiveLocked() {
 	c.mu.Lock()
-	ready := c.exclusive != nil && !c.LegacyV1 && c.isEnrolledLocked() && c.connectionState == "disconnected" && len(c.cloudGrants) == 1 &&
+	ready := c.exclusive != nil && c.isEnrolledLocked() && c.connectionState == "disconnected" && len(c.cloudGrants) == 1 &&
 		c.cloudGrants[0].Status == "active" && c.cloudGrants[0].Kind == store.GrantShare && c.cloudGrants[0].AccountID == c.exclusive.ExclusiveCurrentID
 	c.mu.Unlock()
 	if !ready || c.HostMode == "none" || c.allowChange("connect") != nil {
@@ -53,6 +53,20 @@ func (c *Core) followExclusiveLocked() {
 			c.mu.Unlock()
 		}
 	}
+}
+
+// refusal is the server's answer to a request that it did not carry out. The
+// text is ready to show.
+type refusal struct {
+	status     int
+	code, text string
+}
+
+func (r *refusal) Error() string { return r.text }
+
+// final reports that asking again later cannot help.
+func (r *refusal) final() bool {
+	return r.status >= 400 && r.status < 500 && r.status != http.StatusTooManyRequests && r.status != http.StatusRequestTimeout
 }
 
 // exclusiveRequest sends one request about the user's cards and decodes a
@@ -90,18 +104,20 @@ func (c *Core) exclusiveRequest(ctx context.Context, verb, path string, body, ou
 	c.triggerGrantsRefresh()
 	var reply struct {
 		Error string `json:"error"`
+		Code  string `json:"code"`
 	}
 	_ = json.NewDecoder(io.LimitReader(res.Body, 4<<10)).Decode(&reply)
-	switch msg := UserErrorText(reply.Error); {
-	case res.StatusCode == http.StatusUnauthorized:
+	no := &refusal{status: res.StatusCode, code: reply.Code, text: UserErrorText(reply.Error)}
+	switch {
+	case no.status == http.StatusUnauthorized:
 		return errStateUnauthorized
-	case msg != "":
-		return errors.New(msg)
-	case res.StatusCode == http.StatusForbidden:
-		return errors.New("账号已停用或设备已失效，请联系管理员")
+	case no.text != "":
+	case no.status == http.StatusForbidden:
+		no.text = "账号已停用或设备已失效，请联系管理员"
 	default:
-		return errors.New("账号状态已变化，操作失败，请刷新后重试")
+		no.text = "账号状态已变化，操作失败，请刷新后重试"
 	}
+	return no
 }
 
 func exclusiveID(raw json.RawMessage) (string, error) {
@@ -147,7 +163,11 @@ func (c *Core) refreshExclusive(ctx context.Context, raw json.RawMessage) (any, 
 	}
 	rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	if err = c.exclusiveRequest(rctx, http.MethodPost, "refresh", map[string]string{"id": id}, nil); err != nil {
+	own, err := c.cards.refresh(rctx, id)
+	if !own {
+		err = c.exclusiveRequest(rctx, http.MethodPost, "refresh", map[string]string{"id": id}, nil)
+	}
+	if err != nil {
 		return nil, err
 	}
 	if _, err := c.refreshCloudGrants(ctx); err != nil {

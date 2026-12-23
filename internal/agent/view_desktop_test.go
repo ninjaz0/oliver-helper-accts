@@ -12,8 +12,8 @@ import (
 
 func TestDesktopPillTone(t *testing.T) {
 	cases := map[string]string{
-		"在线": "ok", "连接中": "busy", "重连中": "busy", "归还中": "busy", "未登录": "idle",
-		"已暂停": "warn", "离线": "warn", "待重试": "warn", "已暂清": "warn", "凭证过期": "danger", "已失效": "danger",
+		"托管中": "ok", "连接中": "busy", "重连中": "busy", "归还中": "busy", "未登录": "idle",
+		"已暂停": "warn", "待重试": "warn", "已暂清": "warn", "凭证过期": "danger", "已失效": "danger",
 		"未托管": "idle",
 	}
 	for status, want := range cases {
@@ -40,20 +40,16 @@ func TestDesktopNoticeQueue(t *testing.T) {
 	soon := "2026-12-20T02:45:00Z"
 	base := LocalSnapshot{Enrolled: true, ConnectionState: "online", ActiveAccount: ActiveAccountRef{"cloud", "g"},
 		Grant: GrantSnapshot{GrantID: "g", Mode: "share", EndsAt: soon}, TenantAccessMode: "pool_managed", CanRequestSwap: true,
-		DesktopHint: true, DesktopRunning: true}
+		DesktopRunning: true}
 
 	v := BuildSnapshotView(base, now)
-	if got := noticeIDs(v.Notices); !slices.Equal(got, []string{"grant_expiring", "desktop_hint"}) {
+	if got := noticeIDs(v.Notices); !slices.Equal(got, []string{"grant_expiring"}) {
 		t.Fatalf("queue = %v", got)
 	}
 	exp := v.Notices[0]
 	if exp.Tone != "warn" || exp.Icon != "hourglass" || exp.Action != "request_swap" || exp.ActionLabel != "申请换号" || exp.Text != "当前授权即将到期，剩 45 分钟。" {
 		t.Errorf("expiring = %+v", exp)
 	}
-	if h := v.Notices[1]; h.Action != "dismiss_desktop_hint" || h.ActionLabel != "知道了" || h.Tone != "info" {
-		t.Errorf("hint = %+v", h)
-	}
-
 	// No swap available → no action button; more than 1h away → no notice.
 	s := base
 	s.CanRequestSwap = false
@@ -61,30 +57,20 @@ func TestDesktopNoticeQueue(t *testing.T) {
 		t.Errorf("swap hidden but action %+v", n)
 	}
 	s.Grant.EndsAt = "2026-12-20T03:30:00Z"
-	if got := noticeIDs(BuildSnapshotView(s, now).Notices); !slices.Equal(got, []string{"desktop_hint"}) {
+	if got := noticeIDs(BuildSnapshotView(s, now).Notices); len(got) != 0 {
 		t.Errorf("far expiry queue = %v", got)
 	}
 
-	// Priorities: return(1) < auth(3) < paused(4) < expiring(5) < hint(6).
+	// Priorities: return(1) < auth(3) < paused(4) < expiring(5).
 	s = base
 	s.ConnectionState = "revoked"
 	s.PersonalSwitch = true
 	s.ReturnStage = "failed"
 	got := noticeIDs(BuildSnapshotView(s, now).Notices)
-	if !slices.Equal(got, []string{"return", "revoked", "personal_switch", "desktop_hint"}) {
+	if !slices.Equal(got, []string{"return", "revoked", "personal_switch"}) {
 		t.Errorf("priority queue = %v", got)
 	}
 
-	s = base
-	s.ConnectionState = "disconnected"
-	s.DesktopHint = false
-	s.Grant.EndsAt = ""
-	if got := BuildSnapshotView(s, now).Notices; len(got) != 1 || got[0].ID != "offline" || got[0].Icon != "alert-triangle" {
-		t.Errorf("offline queue = %+v", got)
-	}
-	if got := BuildSnapshotView(LocalSnapshot{DesktopHint: true}, now).Notices; len(got) != 0 {
-		t.Errorf("hint without running desktop = %+v", got)
-	}
 }
 
 func TestDesktopReturnStepper(t *testing.T) {
@@ -226,14 +212,16 @@ func TestDesktopRowsAndHeader(t *testing.T) {
 
 func TestDesktopViewJSONKeys(t *testing.T) {
 	now, _ := ParseISO8601("2026-12-20T02:00:00Z")
-	s := LocalSnapshot{Enrolled: true, ConnectionState: "revoked", ReturnStage: "failed", DesktopHint: true, DesktopRunning: true,
+	s := LocalSnapshot{Enrolled: true, ConnectionState: "revoked", ReturnStage: "failed", DesktopRunning: true,
 		Grant: GrantSnapshot{GrantID: "g", Mode: "lease", EndsAt: "2026-12-20T02:30:00Z"}, ActiveAccount: ActiveAccountRef{"cloud", "g"}}
 	s.Lifecycle = LifecycleSnapshot{Intent: "auto", PendingReturn: &PendingReturn{GrantID: "private grant", AccountID: "private account", ReceiptStatus: "lease_lost"}, Conflicts: map[string]string{"~/.codex": "private diagnostic"}}
 	raw, err := json.Marshal(BuildSnapshotView(s, now))
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The legacy single "notice" object is still emitted for older shells; only check the desktop fields.
+	if strings.Contains(string(raw), `"notice":`) {
+		t.Fatal("obsolete single notice")
+	}
 	var view struct {
 		Lifecycle  json.RawMessage `json:"lifecycle"`
 		Notices    json.RawMessage `json:"notices"`
@@ -450,11 +438,6 @@ func TestV2NotHostingView(t *testing.T) {
 	if v := BuildSnapshotView(s, now); v.StatusText != "已暂停" || !slices.Equal(noticeIDs(v.Notices), []string{"personal_switch"}) {
 		t.Errorf("personal switch: %q %v", v.StatusText, noticeIDs(v.Notices))
 	}
-	// Legacy snapshots (no protocol version) keep 「离线」 and the offline notice.
-	s = LocalSnapshot{Enrolled: true, ConnectionState: "disconnected"}
-	if v := BuildSnapshotView(s, now); v.StatusText != "离线" || v.PillTone != "warn" || !slices.Equal(noticeIDs(v.Notices), []string{"offline"}) {
-		t.Errorf("legacy: %q %q %v", v.StatusText, v.PillTone, noticeIDs(v.Notices))
-	}
 	// Not logged in stays 「未登录」.
 	if v := BuildSnapshotView(LocalSnapshot{ConnectionState: "unenrolled", Lifecycle: LifecycleSnapshot{ProtocolVersion: 2}}, now); v.StatusText != "未登录" {
 		t.Errorf("unenrolled: %q", v.StatusText)
@@ -505,12 +488,12 @@ func TestLastErrorNotice(t *testing.T) {
 }
 
 func TestDesktopShowsOneRecoveryAction(t *testing.T) {
-	s := LocalSnapshot{Enrolled: true, ConnectionState: "disconnected", DesktopHint: true, DesktopRunning: true, OfflineWiped: true, LastError: busyLogin,
+	s := LocalSnapshot{Enrolled: true, ConnectionState: "disconnected", DesktopRunning: true, OfflineWiped: true, LastError: busyLogin,
 		Lifecycle: LifecycleSnapshot{ProtocolVersion: 2, Intent: "stopped", PendingReturn: &PendingReturn{ReceiptStatus: "returned"}, StopProgress: "unconfirmed"}}
 	for phase, action := range map[string]string{"waiting_cleanup": "重试清理", "waiting_install": "重试", "waiting_personal": "重试", "open_failed": "打开 ChatGPT", "install": "", "cleanup": "", "reopening": ""} {
 		s.Lifecycle.DesktopPhase = phase
 		v := BuildSnapshotView(s, time.Now())
-		if len(v.Notices) != 1 || v.Notices[0].ID != "desktop_transition" || v.Notices[0].ActionLabel != action || v.Lifecycle.CanEnableHosting || v.Lifecycle.StatusLine != "" || v.Notice != nil || len(v.PrimaryActions) > 0 {
+		if len(v.Notices) != 1 || v.Notices[0].ID != "desktop_transition" || v.Notices[0].ActionLabel != action || v.Lifecycle.CanEnableHosting || v.Lifecycle.StatusLine != "" || len(v.PrimaryActions) > 0 {
 			t.Fatalf("%s: unexpected notices %+v", phase, v.Notices)
 		}
 		if phase == "waiting_cleanup" && !strings.Contains(v.Notices[0].Text, "云端已停用") {
@@ -525,7 +508,7 @@ func TestDesktopShowsOneRecoveryAction(t *testing.T) {
 	if len(v.Notices) != 1 || v.Notices[0].ID != "lifecycle_conflict" || v.Lifecycle.DesktopPhase != "" {
 		t.Fatal("ownership should take priority")
 	}
-	s = LocalSnapshot{Enrolled: true, DesktopRunning: true, DesktopHint: true, ConnectionState: "online", ActiveAccount: ActiveAccountRef{Source: "cloud", ID: "g"}, Lifecycle: LifecycleSnapshot{ProtocolVersion: 2, Phase: "active"}}
+	s = LocalSnapshot{Enrolled: true, DesktopRunning: true, ConnectionState: "online", ActiveAccount: ActiveAccountRef{Source: "cloud", ID: "g"}, Lifecycle: LifecycleSnapshot{ProtocolVersion: 2, Phase: "active"}}
 	v = BuildSnapshotView(s, time.Now())
 	if v.StatusText != "托管中" || len(v.Notices) != 0 {
 		t.Fatal("running alone produced a warning")
@@ -617,5 +600,19 @@ func TestWindowsOfflineWipeNewGrantKeepsRestartWarning(t *testing.T) {
 	ids := noticeIDs(v.Notices)
 	if !v.RestartsDesktop || !slices.Contains(ids, "new_grant") || !slices.Contains(ids, "desktop_restart") {
 		t.Fatalf("expected both new_grant and desktop_restart notices, got restarts=%v ids=%v", v.RestartsDesktop, ids)
+	}
+}
+
+func TestNoExpiryNoticeForARenewedAccount(t *testing.T) {
+	now, _ := ParseISO8601("2026-12-20T02:00:00Z")
+	s := LocalSnapshot{Enrolled: true, ConnectionState: "online", ActiveAccount: ActiveAccountRef{"cloud", "g"},
+		Grant:          GrantSnapshot{GrantID: "g", AccountID: "a", Mode: "share", EndsAt: "2026-12-20T02:45:00Z"},
+		ExclusiveState: &store.ExclusiveState{UserKind: store.UserKindExclusive, ExclusiveAccounts: []store.ExclusiveCard{{ID: "a", Renewed: true}}}}
+	has := func() bool { return slices.Contains(noticeIDs(BuildSnapshotView(s, now).Notices), "grant_expiring") }
+	if has() {
+		t.Fatal("warned about an account that has a successor")
+	}
+	if s.ExclusiveAccounts[0].Renewed = false; !has() {
+		t.Fatal("no warning")
 	}
 }

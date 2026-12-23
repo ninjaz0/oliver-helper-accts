@@ -43,7 +43,7 @@ func validateBudgetPools(tx *sql.Tx, now int64) error {
 		JOIN budget_coverage h ON h.grant_id=g.id AND h.to_ms=0 AND h.pool_id<>b.target_id
 		JOIN pools p ON p.id=b.target_id JOIN accounts a ON a.id=g.account_id
 		WHERE b.scope='pool' AND b.state<>'off' AND (tp.expires_at=0 OR tp.expires_at>?)
-		AND g.kind='share' AND g.status='active' AND (g.ends_at=0 OR g.ends_at>?) LIMIT 1`, now, now).Scan(&p, &account)
+		AND g.kind='share' AND g.rental=0 AND g.status='active' AND (g.ends_at=0 OR g.ends_at>?) LIMIT 1`, now, now).Scan(&p, &account)
 	if err == nil {
 		return fmt.Errorf("%w: 请先结束账号 %s 的原授权，再将其计入号池 %s", ErrConflict, account, p)
 	}
@@ -89,7 +89,7 @@ func (s *Store) ChangeBudget(in BudgetInput, actor string) (result BudgetChange,
 			return result, err
 		}
 		if !valid {
-			return result, fmt.Errorf("%w: 请选择号池用户的有效 A 模式账号或已分配的有效号池", ErrInvalid)
+			return result, fmt.Errorf("%w: 请选择号池用户的有效共享账号或已分配的有效号池", ErrInvalid)
 		}
 	}
 	cal, _, err := publishedBudget(tx)
@@ -197,7 +197,7 @@ func (s *Store) ChangeBudget(in BudgetInput, actor string) (result BudgetChange,
 		return result, err
 	}
 	if err = tx.QueryRow(`SELECT count(DISTINCT device_id),count(*) FILTER(WHERE status='standby')
-       FROM grants g WHERE g.tenant_id=?1 AND g.kind='share' AND g.status IN ('active','standby') AND
+       FROM grants g WHERE g.tenant_id=?1 AND g.kind='share' AND g.rental=0 AND g.status IN ('active','standby') AND
        ((?2='account' AND g.account_id=?3) OR (?2='pool' AND EXISTS(SELECT 1 FROM pool_accounts WHERE pool_id=?3 AND account_id=g.account_id)))`,
 		b.TenantID, b.Scope, b.TargetID).Scan(&result.AffectedDevices, &result.Standby); err != nil {
 		return result, err
@@ -213,12 +213,12 @@ func (s *Store) ChangeBudget(in BudgetInput, actor string) (result BudgetChange,
 	b.summarize(now.Unix())
 	result.Budget = b
 	if b.Status == "exhausted" && b.State == "enforce" {
-		result.Message += " 保存后将暂停该范围的 A 模式授权。"
+		result.Message += " 保存后将暂停该范围的共享授权。"
 	}
 	if in.Preview {
 		return result, nil
 	}
-	if err = s.recordAuditTx(tx, b.TenantID, actor, "设置 A 模式个人额度", "budget", b.ID, budgetJSON(in), now.Unix()); err != nil {
+	if err = s.recordAuditTx(tx, b.TenantID, actor, "设置个人额度", "budget", b.ID, budgetJSON(in), now.Unix()); err != nil {
 		return result, err
 	}
 	return result, tx.Commit()

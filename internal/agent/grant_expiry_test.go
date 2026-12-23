@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agentusage"
+	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
@@ -191,5 +192,31 @@ func TestDisplayTermDoesNotExtendConfirmation(t *testing.T) {
 	raw, err := json.Marshal(diag.(map[string]any)["grantExpiry"])
 	if err != nil || string(raw) != `{"source":"grant_list","permanent":true,"deliveryShortened":true}` {
 		t.Fatalf("expiry diagnostics = %s, %v", raw, err)
+	}
+}
+
+// A server cannot allow a computer more than a day without contact, nor more
+// than the service lasts.
+func TestTimeWithoutContact(t *testing.T) {
+	at := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		grace int64
+		ends  time.Duration
+		want  time.Duration
+	}{
+		{0, 0, 2 * time.Minute}, {-5, 0, 2 * time.Minute}, {10, 0, 2 * time.Minute}, {3600, 0, time.Hour}, {86400, 0, 24 * time.Hour},
+		{1 << 40, 0, 24 * time.Hour}, {86400, 5 * time.Hour, 5 * time.Hour}, {0, time.Minute, time.Minute},
+	} {
+		m := hub.ServerMessage{Decision: "active", ConnID: 1, ReqID: "r", GrantID: "g", Mode: "share", ServerTime: at.Format(time.RFC3339), GraceSeconds: c.grace}
+		if c.ends > 0 {
+			m.EndsAt = at.Add(c.ends).Format(time.RFC3339)
+		}
+		a, err := confirmed(m, sentAt{at, at})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := a.deadlineWall.Sub(at); got != c.want || a.deadlineMono.Sub(at) != c.want {
+			t.Errorf("%+v allows %s", c, got)
+		}
 	}
 }

@@ -270,7 +270,8 @@ export function accountRow(item, o) {
   const row = h(tag, {
     class: cls.join(' '),
     type: tag === 'button' ? 'button' : null,
-    disabled: tag === 'button' && o.disabled,
+    // The account in use cannot be chosen again, but it is not greyed out.
+    disabled: tag === 'button' && (o.disabled || item.isActive),
     role: tag === 'button' ? null : 'listitem',
     'aria-current': item.isActive ? 'true' : null,
     'aria-label': [item.title, sub, meta, item.isActive ? '当前使用' : ''].filter(Boolean).join('，'),
@@ -445,43 +446,40 @@ export function noticeSlot() {
 export const UPDATING = new Set(['preparing', 'downloading', 'verifying', 'installing', 'relaunching']);
 
 export function updateVisible(u) {
-  return !!u && (u.available || UPDATING.has(u.phase) || (u.phase === 'failed' && !!u.latestVersion));
+  return !!u && (u.available || u.locked || UPDATING.has(u.phase) || (u.phase === 'failed' && !!u.latestVersion));
 }
 
-/** Fills a persistent .update-bar element. handlers: {apply(), details(), disabled} */
+/**
+ * What the panel says about an update. It goes on by itself, so there is nothing
+ * to say before it begins. An outcome is told once: told is true afterwards.
+ */
+export function updateLine(u, told) {
+  if (!u) return null;
+  if (UPDATING.has(u.phase)) return { icon: 'download', text: u.stageText || '准备中…', progress: true };
+  const act = u.canSelfUpdate ? 'retry' : 'details';
+  if (u.locked) return { icon: 'alert-circle', bad: true, text: u.lockText, act };
+  if (u.phase === 'failed') return { icon: 'alert-circle', bad: true, text: '更新失败', title: u.error, act };
+  if (u.available && !u.canSelfUpdate && u.phase !== 'undone') return { icon: 'download', text: u.title || '新版本', act };
+  if (u.outcome && !told) return { icon: u.outcomeTone === 'success' ? 'check-circle' : 'alert-circle', bad: u.outcomeTone !== 'success', text: u.outcome };
+  return null;
+}
+
+/** Fills a persistent .update-bar element. handlers: {apply(), details(), disabled, told} */
 export function renderUpdateBar(bar, u, handlers) {
-  if (!updateVisible(u)) {
-    bar.hidden = true;
+  const line = updateLine(u, handlers.told);
+  bar.hidden = !line;
+  if (!line) {
     bar.replaceChildren();
     return;
   }
-  bar.hidden = false;
-  const updating = UPDATING.has(u.phase);
-  const failed = u.phase === 'failed';
-  bar.classList.toggle('is-failed', failed);
-  const kids = [icon(failed ? 'alert-circle' : 'download')];
-  const text = h('div', { class: 'update-bar__text' });
-  if (updating) {
-    text.append(h('span', { class: 'num' }, u.stageText || '准备中…'));
-  } else if (failed) {
-    text.append('更新失败');
-    if (u.error) text.title = u.error;
-  } else {
-    text.append(u.title || '新版本');
-    if (u.sizeText) text.append(h('span', { class: 'update-bar__meta' }, ' · ' + u.sizeText));
-  }
-  kids.push(text);
-  if (!updating) {
-    const end = h('div', { class: 'update-bar__end' });
-    const off = !!handlers.disabled;
-    if (failed) end.append(btn({ label: '重试', variant: 'secondary', size: 'sm', fkey: 'upd:retry', disabled: off, onClick: handlers.apply }));
-    else if (u.canSelfUpdate) end.append(btn({ label: '更新', variant: 'primary', size: 'sm', fkey: 'upd:apply', disabled: off, onClick: handlers.apply }));
-    else end.append(btn({ label: '详情', variant: 'secondary', size: 'sm', fkey: 'upd:details', onClick: handlers.details }));
-    kids.push(end);
-  } else {
-    kids.push(progressLine(u));
-  }
-  preserveFocus(bar, () => fill(bar, kids));
+  bar.classList.toggle('is-failed', !!line.bad);
+  const text = h('div', { class: 'update-bar__text num' }, line.text);
+  text.title = line.title || line.text;
+  const end = line.act === 'retry'
+    ? btn({ label: '重试', variant: u.locked ? 'primary' : 'secondary', size: 'sm', fkey: 'upd:retry', disabled: !!handlers.disabled, onClick: handlers.apply })
+    : line.act && btn({ label: '详情', variant: 'secondary', size: 'sm', fkey: 'upd:details', onClick: handlers.details });
+  preserveFocus(bar, () => fill(bar, icon(line.icon), text,
+    end ? h('div', { class: 'update-bar__end' }, end) : null, line.progress ? progressLine(u) : null));
 }
 
 export function progressLine(u) {
@@ -1167,8 +1165,7 @@ export function identityKey(snap) {
 
 export function createSession(render) {
   let requestSeq = 0, sessionEpoch = 0, hostRevision = 0, desktopSeq = 0;
-  let healthSeq = 0, updateSeq = 0, bgSeq = 0, retry, failures = 0;
-  let checkingNotice = false, noticeAck;
+  let healthSeq = 0, updateSeq = 0, bgSeq = 0, signinSeq = 0, retry, failures = 0;
   function retryLater() {
     clearTimeout(retry);
     if (s.visible && failures < 3) retry = setTimeout(() => s.refresh(), 1000 * 2 ** failures++);
@@ -1177,7 +1174,6 @@ export function createSession(render) {
     if (!snap?.view || !Number.isSafeInteger(snap.hostRevision) || snap.hostRevision <= hostRevision) return false;
     hostRevision = snap.hostRevision;
     clearTimeout(retry);
-    const wasEnrolled = s.snap?.enrolled;
     if (snap.stale || snap.busy) {
       s.readError = '后台忙，显示上次状态，等待重新核实';
       retryLater();
@@ -1192,34 +1188,16 @@ export function createSession(render) {
       s.readError = '';
       failures = 0;
     }
-    // The login window explains observation before sign-in. Check again whether
-    // that happened, also when the first snapshot is already signed in or a
-    // background event alone has filled in part of s.desktop.
-    if (!wasEnrolled && s.snap.enrolled) {
-      checkingNotice = true;
-      s.refreshDesktop();
-    }
     render();
     if (snap.exit && !snap.stale && !snap.busy && !snap.enrolled) s.onLogout?.(snap.exit);
     return true;
   }
   const s = {
     snap: null, desktop: null, update: null, coreError: '', readError: '', visible: true,
+    /** The sign-in to an exclusive card, see signin.go. */
+    signin: null,
     get epoch() { return sessionEpoch; },
     get view() { return s.snap?.view; },
-    /** Whether a signed-in user still has to be told about exit address observation. */
-    get egressNotice() { return !!(!checkingNotice && s.desktop?.egressNotice && s.snap?.enrolled); },
-    /** Hides that notice for good, after showing the details if wanted. */
-    async egressRead(details) {
-      if (details) call('open_window', { window: 'settings', tab: 'general', section: 'privacy' }).catch(() => {});
-      desktopSeq++;
-      checkingNotice = false;
-      s.desktop = { ...s.desktop, egressNotice: false };
-      const ack = noticeAck = call('ack_egress_notice').catch(() => {});
-      render();
-      await ack;
-      if (noticeAck === ack) noticeAck = undefined;
-    },
     async refresh() {
       const seq = ++requestSeq, epoch = sessionEpoch, rev = hostRevision, health = healthSeq;
       try {
@@ -1236,24 +1214,19 @@ export function createSession(render) {
       }
     },
     async refreshDesktop() {
-      const seq = ++desktopSeq, health = healthSeq, update = updateSeq, bg = bgSeq;
+      const seq = ++desktopSeq, health = healthSeq, update = updateSeq, bg = bgSeq, signin = signinSeq;
       try {
-        if (noticeAck) {
-          await noticeAck;
-          if (seq !== desktopSeq) return;
-        }
         const d = await call('get_desktop_state');
         if (seq !== desktopSeq) return;
         if (bg !== bgSeq) d.background = s.desktop?.background;
         s.desktop = d;
         applyEnv(d);
         if (d.update && update === updateSeq) s.update = d.update;
+        if (d.signin && signin === signinSeq) s.signin = d.signin;
         if (health === healthSeq && d.coreError && (!s.snap || s.snap.stale || s.snap.cached)) s.coreError = d.coreError;
       } catch {
-        // Retain the last known shell capabilities and the earlier disclosure.
-        if (seq !== desktopSeq || !checkingNotice) return;
+        return; // Retain the last known shell capabilities.
       }
-      checkingNotice = false;
       render();
     },
     async updateNow(method) {
@@ -1295,16 +1268,13 @@ export function createSession(render) {
   }
   onWindow('ui:hidden', () => { s.visible = false; invalidate(); });
   onWindow('ui:reset', invalidate);
-  onWindow('ui:shown', () => {
-    s.visible = true;
-    // Hiding the window dropped the answer to a pending check.
-    if (checkingNotice) s.refreshDesktop();
-  });
+  onWindow('ui:shown', () => { s.visible = true; });
   const clipboardWarning = () => s.onWarning?.('剪贴板被占用，请稍后手动清空');
   on('core:push', msg => {
     switch (msg?.event) {
       case 'snapshot': receive(msg.data); break;
       case 'update_state': updateSeq++; s.update = msg.data; render(); break;
+      case 'card_signin': signinSeq++; s.signin = msg.data; render(); break;
       case 'core_error': healthSeq++; s.coreError = msg.data?.message || '本地服务启动失败'; render(); break;
       case 'background_state': s.takeBackground(msg.data); break;
       case 'quit_requested': s.onQuitRequested?.(msg.data || {}); break;
@@ -1382,6 +1352,10 @@ export function accountSummary(snap, item) {
     (snap?.view?.hasActiveLease ? '（租约 ' + mask(snap.grant?.grantId) + '）' : '') +
     (item ? ' → ' + (item.source === 'cloud' ? '云端 ' : '本机 ') + mask(item.title) : '');
 }
+
+/** What leaving the account in use means for it, for a confirmation. */
+export const leaveNote = v => v?.hasActiveLease ? '将先归还当前租约。' :
+  v?.hasActiveRental ? '当前账号会空出来，之后可能被别人租用。' : '';
 
 export function reportButton(title, category, loginSite) {
   category ||= /更新|下载|版本/.test(title) ? 'update' : /登录|绑定/.test(title) ? 'login' :

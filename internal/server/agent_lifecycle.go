@@ -18,37 +18,26 @@ func (s *Server) lockDevice(id string) func() {
 	return mu.Unlock
 }
 
-func (s *Server) registerStream(dev store.Device, protocol int, send chan hub.ServerMessage, closeCh chan hub.CloseDirective, cancel context.CancelFunc) (uint64, error) {
+func (s *Server) registerStream(dev store.Device, send chan hub.ServerMessage, closeCh chan hub.CloseDirective, cancel context.CancelFunc) (uint64, error) {
 	defer s.lockDevice(dev.ID)()
 	s.streamMu.Lock()
 	defer s.streamMu.Unlock()
 	if s.closing {
 		return 0, store.ErrForbidden
 	}
-	var cur store.Device
-	var err error
-	if dev.TokenHash != "" {
-		cur, err = s.store.LookupActiveDeviceByTokenHash(dev.TokenHash)
-	} else {
-		cur, err = s.store.LookupActiveDeviceByCert(dev.CertFingerprint)
-	}
+	cur, err := s.store.LookupActiveDeviceByTokenHash(dev.TokenHash)
 	if err != nil || cur.ID != dev.ID {
 		return 0, store.ErrForbidden
 	}
-	if protocol == 2 {
-		err = s.store.UseProtocolV2(dev.ID)
-	} else {
-		err = s.store.TouchDeviceHeartbeat(dev.ID, nil)
-	}
-	if err != nil {
-		return 0, err
-	}
-	return s.hub.RegisterSession(dev.ID, protocol, send, closeCh, cancel), nil
+	return s.hub.Register(dev.ID, send, closeCh, cancel), nil
 }
+
+// streamTime is the time of a decision. Keep the full clock resolution on
+// both connections, including an explicit fraction at the start of a second.
+const streamTime = "2006-01-02T15:04:05.000000000Z07:00"
 
 type agentStream struct {
 	id             uint64
-	protocol       int
 	pending        store.Verdict
 	interactive    bool
 	allocated      bool
@@ -64,45 +53,33 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 	fail := func() (*hub.ServerMessage, bool) {
 		return &hub.ServerMessage{Type: "error", ReqID: msg.ReqID, Error: "请求与当前连接或授权不匹配"}, true
 	}
-	switch msg.Type {
-	case "stop":
-		if err := s.store.StopDispatch(dev.ID); err != nil {
-			return fail()
-		}
-		s.hub.Stop(dev.ID)
-		return &hub.ServerMessage{Type: "stopped", ReqID: msg.ReqID, OK: true}, true
-	case "return_upload", "return_ack", "sync_upload", "rt_upload":
+	if msg.Type == "sync_upload" || msg.Type == "rt_upload" {
 		if !validReason(msg.Reason) {
 			return fail()
 		}
-		if stream.protocol == 2 {
-			if msg.Type == "rt_upload" && !session.Activated {
-				return fail()
-			}
-			if session.Activated && session.GrantID != msg.GrantID {
-				return fail()
-			}
-			if msg.DeviceSeq != 0 && msg.DeviceSeq != session.Seq {
-				d, err := s.store.DispatchState(dev.ID)
-				if err != nil || msg.DeviceSeq != d.Seq {
-					return fail()
-				}
-			}
-			stream.pending = store.Verdict{}
-			stream.interactive = false
+		if msg.Type == "rt_upload" && !session.Activated {
+			return fail()
 		}
+		if session.Activated && session.GrantID != msg.GrantID {
+			return fail()
+		}
+		if msg.DeviceSeq != 0 && msg.DeviceSeq != session.Seq {
+			d, err := s.store.DispatchState(dev.ID)
+			if err != nil || msg.DeviceSeq != d.Seq {
+				return fail()
+			}
+		}
+		stream.pending = store.Verdict{}
+		stream.interactive = false
 		return s.handleAgentMessage(ctx, dev, msg), true
 	}
 	if session.Stopped {
 		return fail()
 	}
-	if stream.protocol == 1 {
-		return s.handleAgentMessage(ctx, dev, msg), true
-	}
 	if (msg.Type == "ack" || msg.Type == "pull_request" || msg.Type == "heartbeat") && s.hub.Replacing(dev.ID, stream.id, msg) {
 		return nil, true
 	}
-	if msg.Type == "ack" || msg.Type == "pull_request" || msg.Type == "wipe_ack" {
+	if msg.Type == "ack" || msg.Type == "pull_request" {
 		if !session.Activated || session.GrantID != msg.GrantID || msg.DeviceSeq != session.Seq {
 			return fail()
 		}
@@ -180,7 +157,10 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 		return fail()
 	}
 	verifyBy := store.FormatTime(v.VerifyBy)
-	reply := hub.ServerMessage{VerifyBy: &verifyBy, Type: kind, ReqID: msg.ReqID, Decision: v.Decision, DeviceID: dev.ID, TenantID: dev.TenantID, GrantID: v.GrantID, AccountID: v.AccountID, Mode: v.Mode, DeviceSeq: v.Seq, Generation: v.Generation, ServerTime: store.FormatTime(v.ServerTime), EndsAt: store.FormatTime(v.EndsAt)}
+	reply := hub.ServerMessage{VerifyBy: &verifyBy, Type: kind, ReqID: msg.ReqID, Decision: v.Decision, DeviceID: dev.ID, TenantID: dev.TenantID, GrantID: v.GrantID, AccountID: v.AccountID, Mode: v.Mode, DeviceSeq: v.Seq, Generation: v.Generation, ServerTime: v.ServerTime.UTC().Format(streamTime), EndsAt: store.FormatTime(v.EndsAt)}
+	if v.OwnLogin {
+		reply.GraceSeconds = ownLoginGrace
+	}
 	switch kind {
 	case "verify_result":
 		if msg.Intent == "replace" && (v.Decision != "active" || v.Seq != msg.DeviceSeq || v.GrantID != msg.GrantID || v.AccountID != msg.AccountID || v.Mode != msg.Mode) {
@@ -228,46 +208,8 @@ func validReason(reason string) bool {
 	return reason == "" || reason == "stop" || reason == "user_return"
 }
 
-func (s *Server) confirmReturn(dev store.Device, msg hub.AgentMessage) *hub.ServerMessage {
-	gen := msg.Generation
-	var err error
-	if hasBundle(msg) {
-		gen, err = s.stageReturn(dev, msg)
-	}
-	if err == nil {
-		err = s.store.ConfirmLeaseReturnWipe(msg.GrantID, msg.AccountID, dev.ID, gen, msg.Wiped, msg.Reason)
-	}
-	if err != nil && msg.Wiped && s.returnAlreadyConfirmed(dev.ID, msg) {
-		return &hub.ServerMessage{Type: "return_confirmed", ReqID: msg.ReqID, GrantID: msg.GrantID, AccountID: msg.AccountID, Generation: msg.Generation, OK: true}
-	}
-	reply := &hub.ServerMessage{Type: "return_confirmed", ReqID: msg.ReqID, GrantID: msg.GrantID, AccountID: msg.AccountID, Generation: gen, OK: err == nil}
-	if err != nil {
-		if msg.Reason == "stop" {
-			s.syncStop(dev.ID)
-		}
-		_, reply.Error = storeErrorResponse(err)
-	} else if msg.Reason == "stop" {
-		s.syncStop(dev.ID)
-	} else {
-		s.afterLeaseReturn(dev.ID, msg.GrantID, msg.AccountID)
-	}
-	return reply
-}
-
-func (s *Server) returnAlreadyConfirmed(id string, msg hub.AgentMessage) bool {
-	if msg.Generation <= 0 {
-		return false
-	}
-	r, err := s.store.LeaseReturnReceipt(id, msg.GrantID, msg.Generation)
-	if err != nil || r.Status != "returned" || r.FinalGeneration != msg.Generation {
-		return false
-	}
-	closed, err := s.store.IsGrantClosedForDevice(msg.GrantID, msg.AccountID, id)
-	return err == nil && closed
-}
-
 func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
-	dev, _, ok := s.requireDevice(w, r)
+	dev, ok := s.requireDevice(w, r)
 	if !ok {
 		return
 	}
@@ -287,7 +229,7 @@ func (s *Server) syncStop(id string) {
 }
 
 func (s *Server) handleReceipt(w http.ResponseWriter, r *http.Request) {
-	dev, _, ok := s.requireDevice(w, r)
+	dev, ok := s.requireDevice(w, r)
 	if !ok {
 		return
 	}

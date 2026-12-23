@@ -36,7 +36,12 @@ test('preview distinguishes stop, standby, empty pools, never delivered and unex
   assert.match(exclusive, /影响范围已变化/);
   assert.doesNotMatch(exclusive, /<iframe| checked/);
   assert.doesNotMatch(deletionPreview(card, { now: now + 86400000 }), /服务尚未到期/);
-  assert.match(deletionPreview({ ...preview, kind: 'lease' }), /租约立即关闭/);
+  const sold = { ...card, order: { id: 'o', name: 'Plus' } };
+  assert.match(deletionPreview(sold, { now }), /不处理，订单直接结束/);
+  assert.match(deletionPreview(sold, { now }), /换上新账号后自动继续/);
+  assert.match(deletionPreview({ ...sold, order: { ...sold.order, renewalId: 'r' } }, { now }), /续费一起取消并全额退回.*马上换上续费的新账号/s);
+  assert.match(deletionPreview({ ...preview, kind: 'lease', mode: 'leased' }), /租约立即关闭/);
+  assert.doesNotMatch(deletionPreview({ ...preview, kind: 'lease', mode: 'shared' }), /租约立即关闭/);
 });
 
 test('history separates an accepted request from device evidence, escapes admin data and paginates', () => {

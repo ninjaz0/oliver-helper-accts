@@ -483,14 +483,16 @@ func (s *Server) handleShopAdmin(w http.ResponseWriter, r *http.Request, _ authC
 }
 
 func (s *Server) handleShopSettings(w http.ResponseWriter, r *http.Request, a authCtx) {
-	var in store.ShopSettings
+	before, err := s.store.ShopSettings()
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	in := before // a page from before an update does not send every field
 	if !decodeStrictJSON(w, r, &in, "请检查商店设置") {
 		return
 	}
-	before, err := s.store.ShopSettings()
-	if err == nil {
-		err = s.store.SaveShopSettings(in, a.actor())
-	}
+	err = s.store.SaveShopSettings(in, a.actor())
 	if err == nil && before.Paused && !in.Paused {
 		// Notices were turned away during maintenance.
 		err = s.store.RecheckAllTopups()
@@ -537,6 +539,7 @@ func (s *Server) handleOrderAction(w http.ResponseWriter, r *http.Request, a aut
 	var in struct {
 		Note   string `json:"note"`
 		HelpNo int64  `json:"helpNo"` // answer only
+		CardID string `json:"cardId"` // reissue only
 	}
 	if !decodeStrictJSON(w, r, &in, "请检查处理说明") {
 		return
@@ -554,7 +557,7 @@ func (s *Server) handleOrderAction(w http.ResponseWriter, r *http.Request, a aut
 	case "complete":
 		err = s.store.CompleteOrder(id, in.Note, actor)
 	case "reissue":
-		err = s.store.ReissueOrder(id, in.Note, actor)
+		err = s.store.ReissueOrder(id, in.CardID, in.Note, actor)
 	case "cancel":
 		err = s.store.CancelOrder(id, "", actor, in.Note)
 	case "refund":

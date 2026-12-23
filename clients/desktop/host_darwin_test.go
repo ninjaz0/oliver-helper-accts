@@ -17,11 +17,14 @@ import (
 type fakeService struct {
 	state                    string
 	registrations, removals  int
+	forgets                  int
 	onRegister, onUnregister func()
+	onForget                 func()
 }
 
 func (f *fakeService) status() string  { return f.state }
 func (f *fakeService) settings() error { return nil }
+func (f *fakeService) refusals() int   { return 0 }
 func (f *fakeService) register() error {
 	f.registrations++
 	f.state = "enabled"
@@ -38,6 +41,14 @@ func (f *fakeService) unregister() error {
 	f.state = "notRegistered"
 	return nil
 }
+func (f *fakeService) forget() error {
+	f.forgets++
+	f.state = "notRegistered"
+	if f.onForget != nil {
+		f.onForget()
+	}
+	return nil
+}
 func testHost(dir string, f serviceManager) *macHost {
 	h := &macHost{dir: dir, service: f, ready: make(chan struct{})}
 	close(h.ready)
@@ -46,7 +57,7 @@ func testHost(dir string, f serviceManager) *macHost {
 }
 func localServer(t *testing.T, dir, mode string) (*agent.LocalIPCServer, context.CancelFunc, chan struct{}) {
 	t.Helper()
-	srv, err := agent.NewLocalIPCServer(dir, "", "", []string{filepath.Join(dir, "home")})
+	srv, err := agent.NewLocalIPCServer(dir, "", []string{filepath.Join(dir, "home")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,9 +104,6 @@ func testMacServiceTransition(t *testing.T, status string) {
 	h.childDone = done
 	if err := h.attach(ctx, 0); err != nil {
 		t.Fatal(err)
-	}
-	if !h.client.hello.Egress {
-		t.Fatal("the Core does not say that it observes exit addresses")
 	}
 	var err error
 	h.parent, err = dialIPC(ctx, agent.DefaultSocketPath(dir), true, nil)
@@ -204,16 +212,12 @@ func TestMacObservesExitAddresses(t *testing.T) {
 	step(true, "+")
 	step(false, "+-")
 	step(true, "+-+")
-	h.client = &ipcClient{hello: agent.Hello{Egress: true}}
+	h.client = &ipcClient{}
 	step(true, "+-+-")
-	h.client.hello.Egress = false // a service that an earlier version left running
-	step(true, "+-+-+")
-	h.client.hello.Egress = true
-	step(true, "+-+-+-")
 	h.client = nil
-	step(true, "+-+-+-+")
+	step(true, "+-+-+")
 	h.closed = true
-	step(true, "+-+-+-+-")
+	step(true, "+-+-+-")
 }
 func TestMacIncompatiblePeer(t *testing.T) {
 	dir := t.TempDir()
@@ -244,92 +248,6 @@ func TestMacIncompatiblePeer(t *testing.T) {
 	}
 	if _, err := h.Call(t.Context(), "export_diagnostics", nil); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestMacUpdateHandoff(t *testing.T) {
-	for _, scenario := range []string{"denied", "locked", "cancelled", "replaced", "reregistered", "signature", "rollback", "commit", "approval"} {
-		t.Run(scenario, func(t *testing.T) {
-			dir := t.TempDir()
-			app := filepath.Join(dir, "OliverACCTS.app")
-			stage := filepath.Join(dir, ".OliverACCTS.app.staging-2147483647.app")
-			for _, p := range []string{app, stage} {
-				if err := os.Mkdir(p, 0700); err != nil {
-					t.Fatal(err)
-				}
-			}
-			old, newInode := installedInode(app), installedInode(stage)
-			r := agent.UpdateRecord{App: app, Stage: stage, HelperPID: 2147483647, HostPID: 2147483646, Phase: "ready", RestoreService: true}
-			if err := r.Save(dir); err != nil {
-				t.Fatal(err)
-			}
-			f := &fakeService{state: "notRegistered"}
-			if scenario == "denied" {
-				f.state = "enabled"
-			}
-			if scenario == "locked" {
-				release, err := agent.AcquireStateLock(dir)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer release()
-			}
-			in := installer{f, func(context.Context, string, string, string) error {
-				if scenario == "reregistered" {
-					f.state = "enabled"
-				}
-				if scenario == "signature" {
-					return errHandoff
-				}
-				return nil
-			}, func(path string) error {
-				if scenario == "rollback" && installedInode(path) == newInode {
-					return errHandoff
-				}
-				return nil
-			}}
-			if scenario == "cancelled" || scenario == "replaced" {
-				if err := agent.ClearUpdateRecord(dir); err != nil {
-					t.Fatal(err)
-				}
-				if scenario == "replaced" {
-					next := r
-					next.HostPID--
-					if err := next.Save(dir); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if in.finishReady(t.Context(), dir, r) == nil || installedInode(app) != old {
-					t.Fatal("stale installer swapped the bundle")
-				}
-				return
-			}
-			err := in.finish(dir, app)
-			if scenario != "commit" && scenario != "approval" {
-				if err == nil || installedInode(app) != old {
-					t.Fatal("old bundle was not preserved")
-				}
-				return
-			}
-			if err != nil || installedInode(app) != newInode || installedInode(stage) != old {
-				t.Fatal("commit", err)
-			}
-			if scenario == "approval" {
-				f.state = "requiresApproval"
-			}
-			if err := recoverUpdate(dir, app, f); err != nil {
-				t.Fatal(err)
-			}
-			if err := recoverUpdate(dir, app, f); err != nil {
-				t.Fatal(err)
-			}
-			if f.registrations != map[string]int{"commit": 1, "approval": 0}[scenario] {
-				t.Fatal("wrong registration count")
-			}
-			if _, err := os.Stat(stage); !os.IsNotExist(err) {
-				t.Fatal("backup retained after commit")
-			}
-		})
 	}
 }
 
@@ -459,64 +377,6 @@ func TestIPCSecretReply(t *testing.T) {
 		if got, err := decodeIPCResult("exclusive_secret", json.RawMessage(bad)); err != errIncompatible || got != nil {
 			t.Fatal("malformed secret accepted", bad)
 		}
-	}
-}
-
-// Reading a login field through a helper from before 0.5.1 fails without
-// dropping the connection that is still hosting.
-func TestIPCOldHelperKeepsConnection(t *testing.T) {
-	c := &ipcClient{hello: agent.Hello{SupportedMethods: []string{"get_snapshot"}}}
-	for _, method := range []string{"exclusive_secret", "refresh_exclusive"} {
-		if _, err := c.Call(t.Context(), method, nil); err == nil || err == errIncompatible {
-			t.Fatal(method, err)
-		}
-	}
-	if _, err := c.Call(t.Context(), "unknown", nil); err != errIncompatible {
-		t.Fatal(err)
-	}
-}
-
-func TestIPCRefreshesOldHelperExpiry(t *testing.T) {
-	s := notifySnap("online")
-	s.SchemaVersion = agent.SnapshotSchemaVersion
-	s.Lifecycle.ProtocolVersion = 2
-	s.ActiveAccount = agent.ActiveAccountRef{Source: "cloud", ID: "g"}
-	s.Grant = agent.GrantSnapshot{GrantID: "g", Mode: "share", EndsAt: time.Now().Add(2 * time.Minute).Format(time.RFC3339)}
-	s.CloudGrants = []store.DeviceGrantView{{ID: "g", Kind: "share", Status: "active"}}
-	s.View.Notices = []agent.DesktopNotice{{ID: "helper_warning", Priority: 4}, {ID: "grant_expiring", Text: "当前账号即将到期，剩 2 分钟。"}}
-	s.View.PrimaryActions = []agent.ActionButtonView{{ID: "custom_action"}}
-	for method, payload := range map[string]any{
-		"get_snapshot": s,
-		"request_swap": agent.SwapIPCResult{Status: "pending", Snapshot: s},
-		"stop_hosting": agent.StopResult{Snapshot: s},
-	} {
-		raw, _ := json.Marshal(payload)
-		got, err := decodeIPCResult(method, raw)
-		if err != nil {
-			t.Fatal(method, err)
-		}
-		var actual agent.LocalSnapshot
-		if method == "get_snapshot" {
-			actual = got.(agent.LocalSnapshot)
-		} else {
-			b, err := json.Marshal(got)
-			var wrapped agent.SwapIPCResult
-			if err != nil || json.Unmarshal(b, &wrapped) != nil || method == "request_swap" && wrapped.Status != "pending" {
-				t.Fatal("lost envelope", method, err)
-			}
-			actual = wrapped.Snapshot
-		}
-		v := actual.View
-		if len(v.Notices) != 1 || v.Notices[0].ID != "helper_warning" || len(v.SwitcherItems) != 1 || v.SwitcherItems[0].Remaining != "长期有效" ||
-			len(v.PrimaryActions) != 1 || v.PrimaryActions[0].ID != "custom_action" {
-			t.Fatal(method, v.Notices, v.SwitcherItems, v.PrimaryActions)
-		}
-	}
-	s.CloudGrants[0].EndsAt = time.Now().Add(45 * time.Minute).Format(time.RFC3339)
-	refreshGrantDisplay(&s)
-	if n := s.View.Notices; len(n) != 2 || n[0].ID != "helper_warning" || n[1].ID != "grant_expiring" ||
-		n[1].Text != "当前授权即将到期，"+s.View.SwitcherItems[0].Remaining+"。" {
-		t.Fatal("lost real expiry or changed helper warning", n)
 	}
 }
 
@@ -702,33 +562,6 @@ func TestOldPeerCannotDowngrade(t *testing.T) {
 	}
 }
 
-type failingRegistration struct{ fakeService }
-
-func (f *failingRegistration) register() error { f.registrations++; return errUnsupported }
-
-func TestRecoveryFailureIsVisibleOnceWithoutReplaying(t *testing.T) {
-	dir := t.TempDir()
-	app := filepath.Join(dir, "OliverACCTS.app")
-	stage := filepath.Join(dir, ".OliverACCTS.app.staging-2147483647.app")
-	r := agent.UpdateRecord{App: app, Stage: stage, HelperPID: 2147483647, HostPID: 2147483646, Phase: "committed", RestoreService: true}
-	if err := r.Save(dir); err != nil {
-		t.Fatal(err)
-	}
-	f := &failingRegistration{fakeService{state: "notRegistered"}}
-	if err := recoverUpdate(dir, app, f); err != errRestoreRegistration {
-		t.Fatal(err)
-	}
-	if err := recoverUpdate(dir, app, f); err != nil || f.registrations != 1 {
-		t.Fatal(err)
-	}
-	for range 2 {
-		core, err := newDesktopCore(dir, runtimeInfo{AppPath: app})
-		if err != nil || !core.background().RestoreFailed {
-			t.Fatal("missing recovery status", err)
-		}
-	}
-}
-
 func TestConditionalLogoutDoesNotStopOnConflict(t *testing.T) {
 	dir := t.TempDir()
 	srv, _, _ := localServer(t, dir, "background")
@@ -748,7 +581,7 @@ func TestConditionalLogoutDoesNotStopOnConflict(t *testing.T) {
 	}
 }
 
-func TestConditionalStopAndOldPreferencePeer(t *testing.T) {
+func TestConditionalStopAndPreferenceChecks(t *testing.T) {
 	dir := t.TempDir()
 	srv, _, _ := localServer(t, dir, "background")
 	f := &fakeService{state: "enabled"}
@@ -769,13 +602,8 @@ func TestConditionalStopAndOldPreferencePeer(t *testing.T) {
 		t.Fatal("ignored version")
 	}
 	h.client.hello.SupportedMethods = []string{"update_preferences", "stop_hosting"}
-	h.refresh()
-	q := quitChoices(h.background(), h.Snapshot())
-	if len(q.Options) != 1 || q.Options[0].Choice != "ui_only" || !strings.Contains(q.Body, "升级") {
-		t.Fatal(q)
-	}
-	if _, err := h.Call(t.Context(), "update_preferences_if_match", raw); err != nil {
-		t.Fatal(err)
+	if _, err := h.Call(t.Context(), "update_preferences_if_match", raw); err != errUpgradeHelper {
+		t.Fatal("missing version check must not fall back to an unconditional save", err)
 	}
 }
 

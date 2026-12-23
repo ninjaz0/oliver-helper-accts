@@ -2,7 +2,6 @@ package store
 
 import (
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 )
@@ -30,7 +29,7 @@ func TestContactAndExpiryOrder(t *testing.T) {
 				if scanFirst {
 					scan()
 				}
-				v, err := st.CheckContact(g.DeviceID, Contact{Type: "legacy_heartbeat", GrantID: g.ID, AccountID: a.ID})
+				v, err := st.CheckContact(g.DeviceID, Contact{Type: "heartbeat", GrantID: g.ID, AccountID: a.ID, Seq: g.DeviceSeq})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -44,7 +43,7 @@ func TestContactAndExpiryOrder(t *testing.T) {
 					t.Fatal(err)
 				}
 				if seconds > 7200 {
-					if v.Decision != "lost" || d.Seq != g.DeviceSeq+1 || acc.Mode != ModeLeaseLost || acc.RefreshOwner != RefreshOwnerNone {
+					if v.Decision != "returning" || d.Seq != g.DeviceSeq+1 || acc.Mode != ModeLeaseLost || acc.RefreshOwner != RefreshOwnerNone {
 						t.Fatalf("lost %+v %+v %s", v, d, acc.Mode)
 					}
 				} else if v.Decision != "active" || d.Seq != g.DeviceSeq || acc.Mode != ModeLeased {
@@ -71,9 +70,6 @@ func TestTimedOutContactCannotResurrectLease(t *testing.T) {
 			}
 			if gr, err := st.GetActiveGrantForDevice(g.DeviceID); err != nil || gr.LastPushAt != g.StartsAt || gr.LastAckGeneration != 0 {
 				t.Fatal("first push not retained")
-			}
-			if err := st.UseProtocolV2(g.DeviceID); err != nil {
-				t.Fatal(err)
 			}
 			if operation == "confirm" {
 				if _, err := st.StageLeaseReturnUpload(g.ID, a.ID, g.DeviceID, a.Generation, b, a.ChatGPTAccountID, "user", 0); err != nil {
@@ -125,13 +121,10 @@ func TestMismatchAndStopDoNotRenew(t *testing.T) {
 	st.SetClock(func() time.Time { return now })
 	g, a, _ := makeLease(t, st)
 	now = now.Add(time.Minute)
-	for _, c := range []Contact{{Type: "legacy_heartbeat", GrantID: "wrong"}, {Type: "legacy_heartbeat", GrantID: g.ID, AccountID: "wrong"}, {Type: "legacy_heartbeat"}} {
+	for _, c := range []Contact{{Type: "heartbeat", GrantID: "wrong", Seq: g.DeviceSeq}, {Type: "heartbeat", GrantID: g.ID, AccountID: "wrong", Seq: g.DeviceSeq}, {Type: "heartbeat", GrantID: g.ID, Seq: g.DeviceSeq + 1}, {Type: "heartbeat"}} {
 		if _, err := st.CheckContact(g.DeviceID, c); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := st.UseProtocolV2(g.DeviceID); err != nil {
-		t.Fatal(err)
 	}
 	if _, err := st.CheckContact(g.DeviceID, Contact{Type: "activate", GrantID: g.ID, Mode: g.Kind, Seq: g.DeviceSeq, Generation: a.Generation + 1}); err != nil {
 		t.Fatal(err)
@@ -150,33 +143,17 @@ func TestMismatchAndStopDoNotRenew(t *testing.T) {
 	}
 }
 
-func TestLifecycleMigrationAndReopen(t *testing.T) {
+func TestLifecycleReopen(t *testing.T) {
 	st := openTestStore(t)
 	g, _, _ := makeLease(t, st)
-	for _, col := range []string{"devices.protocol_version", "devices.device_seq", "devices.dispatch_enabled", "devices.excluded_account_id", "devices.last_client_seen_at", "devices.client_local_state", "grants.last_push_at", "grants.return_outcome", "grants.final_generation", "grants.closed_at"} {
-		table, column, _ := strings.Cut(col, ".")
-		if _, err := st.db.Exec("ALTER TABLE " + table + " DROP COLUMN " + column); err != nil {
-			t.Fatal(err)
-		}
+	if err := st.StopDispatch(g.DeviceID); err != nil {
+		t.Fatal(err)
 	}
 	if err := st.initialize(); err != nil {
 		t.Fatal(err)
 	}
 	d, err := st.DispatchState(g.DeviceID)
-	if err != nil || d.Protocol != 1 || !d.Enabled || d.Seq != g.DeviceSeq {
-		t.Fatalf("migration %+v %v", d, err)
-	}
-	if err = st.UseProtocolV2(g.DeviceID); err != nil {
-		t.Fatal(err)
-	}
-	if err = st.StopDispatch(g.DeviceID); err != nil {
-		t.Fatal(err)
-	}
-	if err = st.initialize(); err != nil {
-		t.Fatal(err)
-	}
-	d, err = st.DispatchState(g.DeviceID)
-	if err != nil || d.Protocol != 2 || d.Enabled || d.Seq != g.DeviceSeq+1 {
+	if err != nil || d.Enabled || d.Seq != g.DeviceSeq+1 {
 		t.Fatalf("reinitialization %+v %v", d, err)
 	}
 }
@@ -191,5 +168,20 @@ func TestUndeliveredExpiryReceipt(t *testing.T) {
 	r, err := st.LeaseReturnReceipt(g.DeviceID, g.ID, 0)
 	if err != nil || r.Status != "expired" || r.ClosedAt != FormatTime(g.EndsAt) {
 		t.Fatalf("%+v %v", r, err)
+	}
+}
+
+func TestGrantListReadsClockWithDatabaseHeld(t *testing.T) {
+	st := openTestStore(t)
+	held := false
+	st.SetClock(func() time.Time {
+		held = st.db.Stats().InUse == 1
+		return time.Now()
+	})
+	if _, err := st.ListOpenGrantsForDevice("unknown"); err != nil {
+		t.Fatal(err)
+	}
+	if !held {
+		t.Fatal("list timestamp predates the database snapshot")
 	}
 }

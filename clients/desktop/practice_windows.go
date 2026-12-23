@@ -1,0 +1,64 @@
+//go:build practice
+
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os/exec"
+	"strings"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+func practiceLoop(do func() int) int { return do() }
+
+// practiceShot takes a picture of the whole screen: the window belongs to
+// another process.
+func practiceShot(w signinWindow, name string) error {
+	const script = `Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+$i = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+[System.Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+$i.Save('FILE')`
+	out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", strings.ReplaceAll(script, "FILE", strings.ReplaceAll(name+"-screen.png", "'", "''"))).CombinedOutput()
+	if err != nil {
+		return errors.New(strings.TrimSpace(string(out)))
+	}
+	if child, ok := w.(*signinChild); ok {
+		return onScreen(uint32(child.cmd.Process.Pid))
+	}
+	return nil
+}
+
+// onScreen checks that no part of a window is off the screen. Its title shows
+// how far the sign-in is, and the window cannot be moved without it.
+func onScreen(pid uint32) (problem error) {
+	rectOf := user32.NewProc("GetWindowRect")
+	found := false
+	look := windows.NewCallback(func(h windows.HWND, _ uintptr) uintptr {
+		var owner uint32
+		var r winRect
+		if _, err := windows.GetWindowThreadProcessId(h, &owner); err != nil || owner != pid || !windows.IsWindowVisible(h) {
+			return 1
+		}
+		if ok, _, _ := rectOf.Call(uintptr(h), uintptr(unsafe.Pointer(&r))); ok == 0 || r.Right-r.Left < 300 {
+			return 1
+		}
+		found = true
+		got := r.toRect()
+		screen, _, ok := monitorAt(winPoint{r.Left + int32(got.W/2), r.Top + int32(got.H/2)})
+		if work := screen.RcWork.toRect(); !ok || got.X < work.X || got.Y < work.Y || got.right() > work.right() || got.bottom() > work.bottom() {
+			problem = fmt.Errorf("the window %+v is not inside the free part of the screen %+v", got, work)
+		}
+		return 1
+	})
+	if err := windows.EnumWindows(look, nil); err != nil {
+		return err
+	}
+	if !found {
+		return errors.New("the window is not on the screen")
+	}
+	return problem
+}

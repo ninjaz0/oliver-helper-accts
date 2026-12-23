@@ -42,19 +42,6 @@ func TestAdminKeyPermissions(t *testing.T) {
 	}
 }
 
-func TestValidateAgentPublicURL(t *testing.T) {
-	for _, raw := range []string{"", "https://example.test:8788", "https://[::1]:8788", "https://agent.test/gateway"} {
-		if err := validateAgentPublicURL(raw); err != nil {
-			t.Errorf("%s: %v", raw, err)
-		}
-	}
-	for _, raw := range []string{"http://x.test", "x.test", "https://", "https://host:70000", "https://user:secret@host", "https://host?query=1", "https://bad host"} {
-		if err := validateAgentPublicURL(raw); err == nil {
-			t.Errorf("accepted %s", raw)
-		}
-	}
-}
-
 func TestServerStartupFailures(t *testing.T) {
 	// Exercise the actual exit code and teardown in a separate process.
 	if os.Getenv("ACCTS_TEST_SERVER_CHILD") == "1" {
@@ -107,7 +94,7 @@ func TestServerStartupFailures(t *testing.T) {
 	if out, err := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestServerStartupFailures$").CombinedOutput(); err != nil || !strings.Contains(string(out), "revision=") {
 		t.Fatalf("version: %s %v", out, err)
 	}
-	for _, arg := range []string{"-listen=bad", "-agent-listen=127.0.0.1:70000", "-agent-listen=127.0.0.1:"} {
+	for _, arg := range []string{"-listen=bad", "-listen=127.0.0.1:70000", "-listen=127.0.0.1:"} {
 		t.Setenv("ACCTS_TEST_ARG", arg)
 		fail(strings.Split(arg, "=")[0])
 	}
@@ -121,7 +108,7 @@ func TestServerStartupFailures(t *testing.T) {
 		fail("0700")
 		return
 	}
-	fail("listen tcp")
+	fail("listen tcp", "没有配置观测入口 (ACCTS_EGRESS_V4)，出口 IP 没有在记录")
 	// The usage ledger lives in its own database next to accts.db.
 	if _, err := os.Stat(filepath.Join(dir, "usage.db")); err != nil {
 		t.Fatalf("usage.db was not created: %v", err)
@@ -147,12 +134,9 @@ func TestServerStartupFailures(t *testing.T) {
 	fail("IPv4: 观测入口必须为 https://")
 	t.Setenv("ACCTS_TEST_ARGS", "-egress-v4 https://v4.accts.test -egress-source-header X-Exit")
 	fail("必须同时指定")
-	t.Setenv("ACCTS_TEST_ARGS", "-egress-v4 https://v4.accts.test -egress-enabled=false")
-	fail("listen tcp")
-	if _, err := os.Stat(egressPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("egress.db while switched off: %v", err)
-	}
-	t.Setenv("ACCTS_TEST_ARGS", "-agent-public-url https://accts.test -egress-v4 https://v4.accts.test -egress-v6 https://exit.accts.test -egress-source-header X-Exit -egress-trusted-proxies 127.0.0.1")
+	t.Setenv("ACCTS_EGRESS_ENABLED", "false") // the switch of 0.6 is gone
+	t.Setenv("ACCTS_PUBLIC_URL", "https://accts.test")
+	t.Setenv("ACCTS_TEST_ARGS", "-agent-public-url https://old.accts.test:8788 -egress-v4 https://v4.accts.test -egress-v6 https://exit.accts.test -egress-source-header X-Exit -egress-trusted-proxies 127.0.0.1")
 	fail("listen tcp", "尚未安装地区库", "将忽略 IPv6 观测入口 https://exit.accts.test")
 	if info, err := os.Stat(egressPath); err != nil || info.Mode().Perm() != 0600 {
 		t.Fatalf("egress.db was not created privately: %v %v", info, err)
@@ -241,7 +225,6 @@ func TestEgressOptionsFromTheEnvironment(t *testing.T) {
 		var o egressOptions
 		fs.StringVar(&o.v4, "egress-v4", "", "")
 		fs.StringVar(&o.header, "egress-source-header", "", "")
-		fs.BoolVar(&o.enabled, "egress-enabled", true, "")
 		install := fs.String("egress-geo-install", "", "")
 		if err := fs.Parse(args); err != nil {
 			t.Fatal(err)
@@ -253,14 +236,11 @@ func TestEgressOptionsFromTheEnvironment(t *testing.T) {
 	if o, install, err := read(env); err != nil || o != (egressOptions{v4: "https://v4.accts.test", header: "X-Exit"}) || install != "" {
 		t.Fatal(o, install, err)
 	}
-	if o, _, err := read(env, "-egress-enabled=true", "-egress-v4="); err != nil || !o.enabled || o.v4 != "" || o.header != "X-Exit" {
+	if o, _, err := read(env, "-egress-v4="); err != nil || o.v4 != "" || o.header != "X-Exit" {
 		t.Fatal("a flag does not win", o, err)
 	}
-	if o, _, err := read(nil); err != nil || o != (egressOptions{enabled: true}) {
+	if o, _, err := read(nil); err != nil || o != (egressOptions{}) {
 		t.Fatal(o, err)
-	}
-	if _, _, err := read(map[string]string{"ACCTS_EGRESS_ENABLED": "maybe"}); err == nil || !strings.Contains(err.Error(), "ACCTS_EGRESS_ENABLED") {
-		t.Fatal(err)
 	}
 }
 

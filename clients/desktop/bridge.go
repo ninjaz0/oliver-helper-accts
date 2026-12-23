@@ -65,8 +65,9 @@ type desktopState struct {
 	Platform               string            `json:"platform"`
 	Update                 updateState       `json:"update"`
 	CoreError              string            `json:"coreError,omitempty"`
-	// EgressNotice: the user has not been told about exit address observation.
-	EgressNotice bool `json:"egressNotice,omitempty"`
+	// Signin is the sign-in to an exclusive card that is under way, or how the
+	// last one ended.
+	Signin signinState `json:"signin"`
 }
 
 // Window names shared with the frontend's data-window attribute.
@@ -95,13 +96,15 @@ var shellMethods = map[string]bool{
 	"get_quit_options":          true,
 	"probe_components":          true,
 	"get_desktop_state":         true,
-	"ack_egress_notice":         true,
 	"ui_ready":                  true,
 	"resize_popover":            true,
 	"open_window":               true,
 	"close_window":              true,
 	"open_external":             true,
 	"copy_secret":               true,
+	"start_card_signin":         true,
+	"show_card_signin":          true,
+	"stop_card_signin":          true,
 	"pick_codex_home":           true,
 	"export_diagnostics_file":   true,
 	"reveal_export":             true,
@@ -116,7 +119,11 @@ var shellMethods = map[string]bool{
 // isBridgeMethod reports whether the WebView may call method.
 func isBridgeMethod(method string) bool {
 	switch method {
-	case "hello", "prepare_shutdown":
+	case "hello", "prepare_shutdown",
+		// The shell updates by itself, see updates.go.
+		"prepare_update", "set_update_lock",
+		// Only this shell drives a sign-in, see signin.go.
+		"exclusive_login_start", "exclusive_login_status", "exclusive_login_secret", "exclusive_login_fail", "exclusive_login_cancel":
 		return false
 	}
 	return shellMethods[method] || agent.IsAllowedCoreMethod(method)
@@ -134,6 +141,7 @@ type Bridge struct {
 	updates *updateController
 	runtime runtimeInfo
 	clip    *secretClipboard
+	signin  *signinController
 
 	revision     atomic.Uint64
 	sessionTheme string
@@ -145,7 +153,10 @@ type Bridge struct {
 }
 
 func newBridge(core coreCaller, host shellHost, updates *updateController, rt runtimeInfo) *Bridge {
-	return &Bridge{core: core, host: host, updates: updates, runtime: rt, clip: newSecretClipboard()}
+	b := &Bridge{core: core, host: host, updates: updates, runtime: rt, clip: newSecretClipboard()}
+	b.signin = &signinController{core: core, open: openSigninWindow, browse: host.openURL,
+		copy: func(text string, ttl time.Duration) error { return b.clip.copy(text, ttl) }}
+	return b
 }
 
 // Typed Wails entry points share the same authorization and validation as Call.
@@ -184,8 +195,9 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		"logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match",
 		"retry_crash_report", "delete_queued_report", "get_report_outbox", "preview_report", "submit_report", "dismiss_crash",
 		"set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "copy_secret", "refresh_exclusive",
+		"start_card_signin", "show_card_signin", "stop_card_signin",
 		"update_preferences", "set_background_hosting", "set_hosting_intent", "stop_hosting", "retry_pending_return",
-		"retry_desktop", "quit_app", "apply_update", "apply_update_now", "logout", "reset_identity":
+		"retry_desktop", "quit_app", "apply_update_now", "logout", "reset_identity":
 		if !b.host.trustedWindow(ctx) {
 			return nil, errors.New("请从应用窗口确认操作")
 		}
@@ -194,7 +206,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 	case "retry_crash_report", "get_report_outbox", "delete_queued_report", "record_ui_error", "get_pending_crashes",
 		"preview_report", "submit_report", "dismiss_crash", "set_appearance", "set_launch_at_login",
 		"get_snapshot", "export_diagnostics", "export_diagnostics_file", "reveal_export",
-		"probe_components", "get_desktop_state", "ack_egress_notice", "get_background_state", "get_quit_options", "get_launch_at_login",
+		"probe_components", "get_desktop_state", "get_background_state", "get_quit_options", "get_launch_at_login",
 		"ui_ready", "resize_popover", "open_window", "close_window", "open_external", "quit_app":
 	// open_external only hands a validated https URL to the browser; read-only users
 	// need it to reach the portal and the installer the read-only text points them to.
@@ -220,7 +232,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		return nil, err
 	}
 	switch method {
-	case "request_swap", "restore_personal", "renew_cert":
+	case "request_swap", "restore_personal":
 		return b.presentEnvelope(result, seq)
 	case "export_diagnostics":
 		return projectDiagnostic(result)
@@ -229,22 +241,10 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 }
 
 func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMessage) (any, error) {
-	switch method {
-	case "check_update":
-		res, err := b.updates.checkRaw(ctx, nil, true)
-		if err != nil {
+	if startsHosting(method, params) {
+		if err := b.updates.allowHosting(); err != nil {
 			return nil, err
 		}
-		return res, nil
-	case "apply_update":
-		res, err := b.updates.apply(ctx, nil)
-		if err != nil {
-			return nil, err
-		}
-		return res, nil
-	}
-	if method == "login" || method == "login_at_server" {
-		b.ackEgressNotice() // the window this comes from says it
 	}
 	res, err := b.core.Call(ctx, method, params)
 	if err != nil {
@@ -281,6 +281,9 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		if b.updates.busyUpdating() {
 			return nil, errors.New("更新正在进行中")
 		}
+		if err := b.updates.allowHosting(); err != nil && *p.Enabled {
+			return nil, err
+		}
 		return b.host.setBackground(ctx, *p.Enabled)
 	case "open_login_items_settings":
 		if err := b.host.openLoginItems(); err != nil {
@@ -300,13 +303,30 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 			return nil, err
 		}
 		return map[string]bool{"ok": true}, nil
+	case "start_card_signin":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if decodeParams(params, &p) != nil {
+			return nil, errors.New("请选择独享账号")
+		}
+		if err := b.updates.allowHosting(); err != nil {
+			return nil, err
+		}
+		if err := b.signin.start(p.ID); err != nil {
+			return nil, err
+		}
+		return b.signin.current(), nil
+	case "show_card_signin":
+		b.signin.show()
+		return b.signin.current(), nil
+	case "stop_card_signin":
+		b.signin.stop()
+		return b.signin.current(), nil
 	case "probe_components":
 		rows, at := agent.ProbeDesktopComponents()
 		return map[string]any{"components": rows, "inventoryAt": at}, nil
 	case "get_desktop_state":
-		return b.desktopState(), nil
-	case "ack_egress_notice":
-		b.ackEgressNotice()
 		return b.desktopState(), nil
 
 	case "ui_ready":
@@ -362,7 +382,7 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 			b.mu.Lock()
 			b.prefill = p.Prefill
 			b.mu.Unlock()
-		case "", "update", "maintenance", "privacy":
+		case "", "update", "maintenance":
 		default:
 			return nil, errors.New("未知分区")
 		}
@@ -492,16 +512,15 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		return res, nil
 
 	case "check_update_now":
-		st, err := b.updates.check(ctx, true)
+		st, err := b.updates.check(ctx)
 		if err != nil {
 			return nil, err
 		}
 		return st, nil
 
 	case "apply_update_now":
-		if _, err := b.updates.apply(ctx, nil); err != nil {
-			return nil, err
-		}
+		// It goes on by itself. This only spares the wait after a failure.
+		b.updates.hurry()
 		return b.updates.state(), nil
 
 	case "quit_app":

@@ -11,7 +11,7 @@ import (
 // Product effects. The console only fills in their parameters.
 const (
 	EffectExclusive = "exclusive"       // hand over a card in stock
-	EffectRenew     = "exclusive_renew" // extend the card of an earlier order
+	EffectRenew     = "exclusive_renew" // hand over a new card when an earlier order ends
 	EffectManual    = "manual"          // an administrator completes it
 
 	OrderQueued    = "queued"
@@ -56,8 +56,8 @@ func (p *Product) validate() error {
 		if p.Days == 0 {
 			p.Days = DefaultServiceDays
 		}
-		if p.Plan != "plus" && p.Plan != "pro" || p.Days < 1 || p.Days > 3650 {
-			return fmt.Errorf("%w: 请选择 Plus 或 Pro，天数须为 1-3650", ErrInvalid)
+		if p.Plan != "plus" && p.Plan != "pro" || p.Days != DefaultServiceDays {
+			return fmt.Errorf("%w: 请选择 Plus 或 Pro，服务期固定为 %d 天", ErrInvalid, DefaultServiceDays)
 		}
 	case EffectManual:
 		p.Plan, p.Days = "", 0
@@ -67,8 +67,22 @@ func (p *Product) validate() error {
 	return nil
 }
 
-// stockSQL matches cards that can be delivered now. Parameters: now, now.
-const stockSQL = `x.tenant_id IS NULL AND x.generation>0 AND x.needs_relogin=0 AND x.enc_tokens IS NOT NULL AND x.at_expires_at>? AND x.ends_at>?`
+// stockSQL matches cards (alias x) that can be delivered now. A buyer who signs
+// in on their own computer can have any of them. Others need one that the server
+// is signed in to. signsIn is the condition for that. Parameters: now, now.
+func stockSQL(signsIn string) string {
+	return `x.tenant_id IS NULL AND x.fault='' AND x.needs_relogin=0 AND x.ends_at>? AND (` + signsIn + ` OR x.generation>0 AND x.enc_tokens IS NOT NULL AND x.at_expires_at>?)`
+}
+
+// buyerSignsIn answers that for one user, or without one, for any user.
+func buyerSignsIn(q queryRower, tenant string) (yes bool, err error) {
+	if tenant == "" {
+		err = q.QueryRow(`SELECT ` + clientLoginModeSQL + `='on'`).Scan(&yes)
+	} else {
+		err = q.QueryRow(`SELECT EXISTS(SELECT 1 FROM tenants t WHERE t.id=? AND `+clientLoginSQL+`)`, tenant).Scan(&yes)
+	}
+	return yes, err
+}
 
 const productColumns = `p.id,p.name,p.description,p.price,p.effect,p.plan,p.days,p.rebate_bp,p.max_per_user,p.allow_queue,p.listed,p.sort,p.version`
 
@@ -82,12 +96,18 @@ func scanProduct(row interface{ Scan(...any) error }, extra ...any) (Product, er
 }
 
 // Products lists what users can buy, or everything for the administrator.
-func (s *Store) Products(all bool) ([]Product, error) {
+func (s *Store) Products(all bool) ([]Product, error) { return s.products(all, "") }
+
+func (s *Store) products(all bool, tenant string) ([]Product, error) {
 	now := s.Now().Unix()
+	signsIn, err := buyerSignsIn(s.db, tenant)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.db.Query(`SELECT `+productColumns+`,
- CASE WHEN p.effect='exclusive' THEN (SELECT count(*) FROM exclusive_accounts x WHERE x.plan_type=p.plan AND `+stockSQL+`) ELSE 0 END,
- CASE WHEN p.effect='exclusive' THEN (SELECT count(*) FROM shop_orders o WHERE o.plan=p.plan AND o.effect='exclusive' AND (o.status='queued' OR o.status='aftersale' AND o.reissue=1)) ELSE 0 END
- FROM shop_products p WHERE ? OR p.listed=1 ORDER BY p.sort,p.created_at,p.id`, now, now, all)
+ CASE WHEN p.effect='exclusive' THEN (SELECT count(*) FROM exclusive_accounts x WHERE x.plan_type=p.plan AND `+stockSQL("?")+`) ELSE 0 END,
+ CASE WHEN p.effect='exclusive' THEN (SELECT count(*) FROM shop_orders o WHERE o.plan=p.plan AND `+orderWaitsSQL("o", "?")+`) ELSE 0 END
+ FROM shop_products p WHERE ? OR p.listed=1 ORDER BY p.sort,p.created_at,p.id`, now, signsIn, now, now, all)
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +128,7 @@ func (s *Store) Products(all bool) ([]Product, error) {
 // ProductsFor lists what a user can buy at the prices that user pays. Nothing
 // about other prices or the shop's margins is included.
 func (s *Store) ProductsFor(tenant string) ([]Product, error) {
-	list, err := s.Products(false)
+	list, err := s.products(false, tenant)
 	if err != nil {
 		return nil, err
 	}
@@ -194,26 +214,35 @@ type Order struct {
 	ClosedAt      string `json:"closedAt,omitempty"`
 	// Ahead is how many orders are served before this one while it waits.
 	Ahead int64 `json:"ahead"`
+	// Pending marks a paid renewal whose turn comes when the earlier order
+	// ends, at RenewsAt. That is empty while the clock of that order stands.
+	Pending  bool   `json:"pending,omitempty"`
+	RenewsAt string `json:"renewsAt,omitempty"`
+	// RenewalID is the renewal that waits for this order to end.
+	RenewalID string `json:"renewalId,omitempty"`
+	// AutoReissues counts the cards that were replaced without an administrator.
+	AutoReissues int64 `json:"autoReissues,omitempty"`
 	// Help is what the user reported and nobody has answered yet.
 	Help      string `json:"help,omitempty"`
 	HelpNo    int64  `json:"helpNo,omitempty"`
 	HelpReply string `json:"helpReply,omitempty"`
 
-	rebateBP, paid, started, ends, paused int64
+	rebateBP, paid, started, ends, paused, closed int64
+	lastCard                                      string // the one before the last replacement
 }
 
 const orderColumns = `o.seq,o.id,o.tenant_id,o.product_id,o.name,o.effect,o.plan,o.days,o.rebate_bp,o.cash,o.bonus,o.refunded_cash,o.refunded_bonus,
-o.status,o.parent_id,o.card_id,o.reissue,o.group_name,o.paid_at,o.started_at,o.ends_at,o.paused_at,o.closed_at,o.help,o.help_no,o.help_reply`
+o.status,o.parent_id,o.card_id,o.reissue,o.group_name,o.paid_at,o.started_at,o.ends_at,o.paused_at,o.closed_at,o.help,o.help_no,o.help_reply,o.last_card_id,
+(SELECT count(*) FROM shop_auto_reissues ar WHERE ar.order_id=o.id)`
 
 func scanOrder(row interface{ Scan(...any) error }, extra ...any) (Order, error) {
 	var o Order
-	var closed int64
 	err := row.Scan(append([]any{&o.Seq, &o.ID, &o.TenantID, &o.ProductID, &o.Name, &o.Effect, &o.Plan, &o.Days, &o.rebateBP, &o.Cash, &o.Bonus, &o.RefundedCash, &o.RefundedBonus,
-		&o.Status, &o.ParentID, &o.CardID, &o.Reissue, &o.GroupName, &o.paid, &o.started, &o.ends, &o.paused, &closed, &o.Help, &o.HelpNo, &o.HelpReply}, extra...)...)
+		&o.Status, &o.ParentID, &o.CardID, &o.Reissue, &o.GroupName, &o.paid, &o.started, &o.ends, &o.paused, &o.closed, &o.Help, &o.HelpNo, &o.HelpReply, &o.lastCard, &o.AutoReissues}, extra...)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return o, fmt.Errorf("%w: 订单不存在", ErrNotFound)
 	}
-	o.PaidAt, o.StartedAt, o.EndsAt, o.PausedAt, o.ClosedAt = FormatTime(o.paid), FormatTime(o.started), FormatTime(o.ends), FormatTime(o.paused), FormatTime(closed)
+	o.PaidAt, o.StartedAt, o.EndsAt, o.PausedAt, o.ClosedAt = FormatTime(o.paid), FormatTime(o.started), FormatTime(o.ends), FormatTime(o.paused), FormatTime(o.closed)
 	return o, err
 }
 
@@ -224,10 +253,12 @@ func orderTx(q queryRower, id string) (Order, error) {
 // Orders pages backwards. An empty tenant lists everybody.
 func (s *Store) Orders(tenant, status string, before int64, limit int) ([]Order, int64, error) {
 	rows, err := s.db.Query(`SELECT `+orderColumns+`,t.name,COALESCE(x.email,a.email,''),
- CASE WHEN o.effect='exclusive' AND (o.status='queued' OR o.status='aftersale' AND o.reissue=1) THEN (SELECT count(*) FROM shop_orders q WHERE q.effect='exclusive' AND q.plan=o.plan
-  AND (q.status='queued' OR q.status='aftersale' AND q.reissue=1) AND (q.status='queued',q.paid_at,q.seq)<(o.status='queued',o.paid_at,o.seq)) ELSE 0 END
+ CASE WHEN `+orderWaitsSQL("o", "?5")+` THEN (SELECT count(*) FROM shop_orders q WHERE q.plan=o.plan
+  AND `+orderWaitsSQL("q", "?5")+` AND (`+orderTurnSQL("q")+`)<(`+orderTurnSQL("o")+`)) ELSE 0 END,
+ `+renewalPendingSQL("o", "?5")+`,COALESCE((SELECT p.ends_at FROM shop_orders p WHERE p.id=o.parent_id AND p.status='active'),0),
+ COALESCE((SELECT r.id FROM shop_orders r WHERE r.parent_id=o.id AND r.status='queued'),'')
  FROM shop_orders o JOIN tenants t ON t.id=o.tenant_id LEFT JOIN exclusive_accounts x ON x.id=o.card_id LEFT JOIN accounts a ON a.id=o.card_id
- WHERE (?1='' OR o.tenant_id=?1) AND (?2='' OR o.status=?2) AND (?3=0 OR o.seq<?3) ORDER BY o.seq DESC LIMIT ?4`, tenant, status, before, limit)
+ WHERE (?1='' OR o.tenant_id=?1) AND (?2='' OR o.status=?2) AND (?3=0 OR o.seq<?3) ORDER BY o.seq DESC LIMIT ?4`, tenant, status, before, limit, s.Now().Unix())
 	if err != nil {
 		return nil, 0, err
 	}
@@ -236,14 +267,19 @@ func (s *Store) Orders(tenant, status string, before int64, limit int) ([]Order,
 	var next int64
 	for rows.Next() {
 		var name, email string
-		var ahead int64
-		o, err := scanOrder(rows, &name, &email, &ahead)
+		var ahead, renews int64
+		var pending bool
+		var renewal string
+		o, err := scanOrder(rows, &name, &email, &ahead, &pending, &renews, &renewal)
 		if err != nil {
 			return nil, 0, err
 		}
-		o.TenantName, o.CardEmail, o.Ahead = name, email, ahead
+		o.TenantName, o.CardEmail, o.Ahead, o.Pending, o.RenewalID = name, email, ahead, pending, renewal
+		if pending {
+			o.RenewsAt = FormatTime(renews)
+		}
 		if tenant != "" {
-			o.TenantID, o.TenantName, o.GroupName = "", "", ""
+			o.TenantID, o.TenantName, o.GroupName, o.AutoReissues = "", "", "", 0
 		}
 		out, next = append(out, o), o.Seq
 	}
@@ -290,6 +326,11 @@ type OrderRequest struct {
 	ParentID  string `json:"parentId"`
 	Price     int64  `json:"price"`
 	Idem      string `json:"idem"`
+
+	// A renewal whose money has arrived keeps the terms that were agreed when
+	// its buyer went to pay, and counts from the moment it was paid.
+	terms *purchaseTerms
+	paid  int64
 }
 
 // PlaceOrder charges the wallet, records the order and delivers it in one
@@ -345,7 +386,7 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 	if err != nil {
 		return Order{}, false, err
 	}
-	if set.Paused {
+	if set.Paused && in.terms == nil {
 		return Order{}, false, conflict("shop_paused", "商店维护中，请稍后再试")
 	}
 	var kind string
@@ -360,13 +401,25 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 	if admin {
 		return Order{}, false, fmt.Errorf("%w: 管理员账号不能下单，请使用普通用户", ErrForbidden)
 	}
-	p, err := scanProduct(tx.QueryRow(`SELECT `+productColumns+` FROM shop_products p WHERE p.id=? AND p.listed=1`, in.ProductID))
-	if err != nil {
-		return Order{}, false, err
-	}
+	var p Product
 	var groupID, groupName string
-	if p.Price, groupID, groupName, err = priceFor(tx, tenant, p.ID, p.Price); err != nil {
-		return Order{}, false, err
+	if v := in.terms; v != nil {
+		p = Product{ID: in.ProductID, Name: v.name, Price: in.Price, Effect: v.effect, Plan: v.plan, Days: v.days, RebateBP: v.rebateBP}
+		groupID, groupName = v.groupID, v.groupName
+		// Another payment may have used up the limit since checkout.
+		if err = tx.QueryRow(`SELECT max_per_user FROM shop_products WHERE id=?`, p.ID).Scan(&p.MaxPerUser); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return Order{}, false, fmt.Errorf("%w: 商品不存在", ErrNotFound)
+			}
+			return Order{}, false, err
+		}
+	} else {
+		if p, err = scanProduct(tx.QueryRow(`SELECT `+productColumns+` FROM shop_products p WHERE p.id=? AND p.listed=1`, in.ProductID)); err != nil {
+			return Order{}, false, err
+		}
+		if p.Price, groupID, groupName, err = priceFor(tx, tenant, p.ID, p.Price); err != nil {
+			return Order{}, false, err
+		}
 	}
 	if p.Price != in.Price {
 		return Order{}, false, conflict("price_changed", "商品价格已更新，请确认后重新下单")
@@ -383,16 +436,19 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 	if (in.ParentID != "") != (p.Effect == EffectRenew) {
 		return Order{}, false, fmt.Errorf("%w: 请选择要续费的订单", ErrInvalid)
 	}
-	var parent Order
 	switch p.Effect {
 	case EffectExclusive:
 		if err = s.becomeExclusiveTx(tx, tenant, kind, actor, now); err != nil {
 			return Order{}, false, err
 		}
 		if !p.AllowQueue {
+			signsIn, err := buyerSignsIn(tx, tenant)
+			if err != nil {
+				return Order{}, false, err
+			}
 			var free bool
-			if err = tx.QueryRow(`SELECT (SELECT count(*) FROM exclusive_accounts x WHERE x.plan_type=? AND `+stockSQL+`)>
- (SELECT count(*) FROM shop_orders WHERE effect='exclusive' AND plan=? AND (status='queued' OR status='aftersale' AND reissue=1))`, p.Plan, now, now, p.Plan).Scan(&free); err != nil {
+			if err = tx.QueryRow(`SELECT (SELECT count(*) FROM exclusive_accounts x WHERE x.plan_type=? AND `+stockSQL("?")+`)>
+ (SELECT count(*) FROM shop_orders o WHERE o.plan=? AND `+orderWaitsSQL("o", "?")+`)`, p.Plan, now, signsIn, now, p.Plan, now).Scan(&free); err != nil {
 				return Order{}, false, err
 			}
 			if !free {
@@ -400,15 +456,11 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 			}
 		}
 	case EffectRenew:
-		parent, err = orderTx(tx, in.ParentID)
-		if err != nil {
+		if err = renewableTx(tx, in.ParentID, tenant, p.Plan, in.paid, now); err != nil {
 			return Order{}, false, err
 		}
-		if parent.TenantID != tenant {
-			return Order{}, false, fmt.Errorf("%w: 订单不存在", ErrNotFound)
-		}
-		if parent.Effect != EffectExclusive || parent.Status != OrderActive || parent.ends <= now || parent.Plan != p.Plan {
-			return Order{}, false, conflict("not_renewable", "该订单已到期、正在售后或套餐不同，不能续费")
+		if kind != UserKindExclusive {
+			return Order{}, false, conflict("kind_conflict", "用户类型已变更，不能续费")
 		}
 	}
 	w, err := walletTx(tx, tenant)
@@ -425,7 +477,10 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 		return Order{}, false, conflict("insufficient_balance", fmt.Sprintf("余额不足，还差 %s 元", Yuan(o.Cash-w.Cash)))
 	}
 	if _, err = tx.Exec(`INSERT INTO shop_orders(id,tenant_id,product_id,name,effect,plan,days,rebate_bp,group_id,group_name,cash,bonus,status,parent_id,paid_at,idem)
- VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)`, o.ID, tenant, p.ID, p.Name, p.Effect, p.Plan, p.Days, o.rebateBP, groupID, groupName, o.Cash, o.Bonus, in.ParentID, now, in.Idem); err != nil {
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)`, o.ID, tenant, p.ID, p.Name, p.Effect, p.Plan, p.Days, o.rebateBP, groupID, groupName, o.Cash, o.Bonus, in.ParentID, cmp.Or(in.paid, now), in.Idem); err != nil {
+		if strings.Contains(err.Error(), "UNIQUE constraint failed: shop_orders.parent_id") {
+			err = errRenewalExists
+		}
 		return Order{}, false, err
 	}
 	if _, err = moveWalletTx(tx, walletMove{tenant: tenant, kind: "order", ref: o.ID, note: p.Name, actor: actor, cash: -o.Cash, bonus: -o.Bonus}, now); err != nil {
@@ -441,8 +496,7 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 		return Order{}, false, err
 	}
 	delivered := false
-	switch p.Effect {
-	case EffectExclusive:
+	if o.takesCard() {
 		head, card, err := nextDeliveryTx(tx, p.Plan, now)
 		if err != nil {
 			return Order{}, false, err
@@ -453,11 +507,6 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 			}
 			delivered = true
 		}
-	case EffectRenew:
-		if err = s.renewOrderTx(tx, o, parent, now); err != nil {
-			return Order{}, false, err
-		}
-		delivered = true
 	}
 	if o, err = orderTx(tx, o.ID); err != nil {
 		return Order{}, false, err
@@ -493,19 +542,15 @@ const exclusiveOwnerSQL = `t.status='active' AND t.is_admin=0 AND t.username<>''
  AND NOT EXISTS(SELECT 1 FROM grants g JOIN accounts a ON a.id=g.account_id WHERE a.exclusive_id IS NULL AND g.tenant_id=t.id AND g.status IN ('active','standby','returning'))`
 
 // nextDeliveryTx pairs the first waiting order of a plan with the oldest card
-// in stock. Replacements go first. Suspended users keep their place.
+// that its buyer can use. Replacements go first, then renewals. Suspended users
+// keep their place.
 func nextDeliveryTx(tx *sql.Tx, plan string, now int64) (Order, string, error) {
 	var card string
-	err := tx.QueryRow(`SELECT x.id FROM exclusive_accounts x WHERE x.plan_type=? AND `+stockSQL+` ORDER BY x.created_at,x.rowid LIMIT 1`, plan, now, now).Scan(&card)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Order{}, "", nil
-	}
-	if err != nil {
-		return Order{}, "", err
-	}
-	o, err := scanOrder(tx.QueryRow(`SELECT `+orderColumns+` FROM shop_orders o JOIN tenants t ON t.id=o.tenant_id
- WHERE o.effect='exclusive' AND o.plan=? AND (o.status='queued' OR o.status='aftersale' AND o.reissue=1) AND `+exclusiveOwnerSQL+`
- ORDER BY o.status='queued',o.paid_at,o.seq LIMIT 1`, plan, now))
+	o, err := scanOrder(tx.QueryRow(`SELECT `+orderColumns+`,o.card FROM (
+ SELECT o.*,(SELECT x.id FROM exclusive_accounts x WHERE x.plan_type=o.plan AND `+stockSQL(clientLoginSQL)+` ORDER BY x.created_at,x.rowid LIMIT 1) AS card
+ FROM shop_orders o JOIN tenants t ON t.id=o.tenant_id
+ WHERE o.plan=? AND `+orderWaitsSQL("o", "?")+` AND `+exclusiveOwnerSQL+`) o
+ WHERE o.card IS NOT NULL ORDER BY `+orderTurnSQL("o")+` LIMIT 1`, now, now, plan, now, now), &card)
 	if errors.Is(err, ErrNotFound) {
 		return Order{}, "", nil
 	}
@@ -515,10 +560,26 @@ func nextDeliveryTx(tx *sql.Tx, plan string, now int64) (Order, string, error) {
 // deliverOrderTx starts the service of a new order, or continues the time
 // that was left when a card failed.
 func (s *Store) deliverOrderTx(tx *sql.Tx, o Order, card string, now int64) error {
+	if o.Status == OrderQueued && o.Effect == EffectRenew {
+		return s.deliverRenewalTx(tx, o, card, now)
+	}
 	ends, note := now+o.Days*86400, "账号已交付"
 	started := now
 	if o.Status == OrderAftersale {
-		ends, started, note = now+max(o.ends-o.paused, 0), o.started, "已补发新账号，剩余时间不变"
+		left := o.left(o.paused)
+		if left < shortRest {
+			next, waits, err := queuedRenewalTx(tx, o.ID)
+			if err != nil {
+				return err
+			}
+			if waits {
+				if _, err = s.refundTx(tx, o, true, "剩余不足 1 天，已退款并换上续费的新账号", "system", now); err != nil {
+					return err
+				}
+				return s.startRenewalTx(tx, next, o.lastCard, card, now, now)
+			}
+		}
+		ends, started, note = o.endAfter(left, now), o.started, "已补发新账号，剩余时间不变"
 	}
 	if err := s.deliverCardTx(tx, card, o.TenantID, now, ends, "shop:"+o.ID); err != nil {
 		return err
@@ -530,27 +591,7 @@ func (s *Store) deliverOrderTx(tx *sql.Tx, o Order, card string, now int64) erro
 		return err
 	}
 	if o.Status == OrderAftersale {
-		return nil
-	}
-	return s.completePurchaseTx(tx, o, now)
-}
-
-func (s *Store) renewOrderTx(tx *sql.Tx, o, parent Order, now int64) error {
-	ends := parent.ends + o.Days*86400
-	if err := requireOne(tx.Exec(`UPDATE exclusive_accounts SET ends_at=? WHERE id=? AND tenant_id=? AND ends_at=? AND needs_relogin=0`, ends, parent.CardID, o.TenantID, parent.ends)); err != nil {
-		return conflict("not_renewable", "该账号正在处理中，暂时不能续费")
-	}
-	if err := requireOne(tx.Exec(`UPDATE shop_orders SET ends_at=? WHERE id=? AND status='active'`, ends, parent.ID)); err != nil {
-		return err
-	}
-	if err := requireOne(tx.Exec(`UPDATE shop_orders SET status='ended',card_id=?,started_at=?,ends_at=?,closed_at=? WHERE id=? AND status='queued'`, parent.CardID, parent.ends, ends, now, o.ID)); err != nil {
-		return err
-	}
-	if err := orderEventTx(tx, parent.ID, OrderActive, "system", fmt.Sprintf("已续费 %d 天", o.Days), now); err != nil {
-		return err
-	}
-	if err := orderEventTx(tx, o.ID, OrderEnded, "system", "续费已生效", now); err != nil {
-		return err
+		return followCardTx(tx, o.TenantID, o.lastCard, card, "已补发新账号", now)
 	}
 	return s.completePurchaseTx(tx, o, now)
 }
@@ -572,7 +613,11 @@ func (s *Store) completePurchaseTx(tx *sql.Tx, o Order, now int64) error {
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(`INSERT INTO rebates(order_id,tenant_id,amount,due_at,status) SELECT ?,invited_by,?,?,'pending' FROM tenants WHERE id=? AND invited_by<>''`, o.ID, amount, now+set.RebateDays*86400, o.TenantID)
+	// Reuse a premature rebate voided during upgrade. A rebate already paid
+	// under the old rules must never be issued twice.
+	_, err = tx.Exec(`INSERT INTO rebates(order_id,tenant_id,amount,due_at,status) SELECT ?,invited_by,?,?,'pending' FROM tenants WHERE id=? AND invited_by<>''
+ ON CONFLICT(order_id) DO UPDATE SET tenant_id=excluded.tenant_id,amount=excluded.amount,due_at=excluded.due_at,status='pending'
+ WHERE rebates.status='void'`, o.ID, amount, now+set.RebateDays*86400, o.TenantID)
 	return err
 }
 
@@ -580,7 +625,7 @@ func (s *Store) completePurchaseTx(tx *sql.Tx, o Order, now int64) error {
 // own transaction, so one failure never blocks an earlier one.
 func (s *Store) DispatchShop() error {
 	var waiting bool
-	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM shop_orders WHERE effect='exclusive' AND (status='queued' OR status='aftersale' AND reissue=1))`).Scan(&waiting); err != nil || !waiting {
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM shop_orders o WHERE `+orderWaitsSQL("o", "?")+`)`, s.Now().Unix()).Scan(&waiting); err != nil || !waiting {
 		return err
 	}
 	for _, plan := range []string{"plus", "pro"} {
@@ -636,20 +681,26 @@ func (s *Store) CancelOrder(id, tenant, actor, note string) error {
 	if o.Status != OrderQueued {
 		return conflict("not_cancellable", "订单已交付或已结束，不能取消")
 	}
-	now := s.Now().Unix()
-	if err = requireOne(tx.Exec(`UPDATE shop_orders SET status='cancelled',refunded_cash=cash,refunded_bonus=bonus,closed_at=? WHERE id=? AND status='queued'`, now, id)); err != nil {
-		return err
-	}
-	if _, err = moveWalletTx(tx, walletMove{tenant: o.TenantID, kind: "order_refund", ref: id, note: "订单取消", actor: actor, cash: o.Cash, bonus: o.Bonus}, now); err != nil {
-		return err
-	}
-	if err = orderEventTx(tx, id, OrderCancelled, actor, cmp.Or(strings.TrimSpace(note), "已取消并全额退回余额"), now); err != nil {
-		return err
-	}
-	if err = s.recordAuditTx(tx, o.TenantID, actor, "shop.cancel", "order", id, o.Name, now); err != nil {
+	if err = s.cancelOrderTx(tx, o, cmp.Or(strings.TrimSpace(note), "已取消并全额退回余额"), actor, s.Now().Unix()); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func (s *Store) cancelOrderTx(tx *sql.Tx, o Order, note, actor string, now int64) error {
+	if err := requireOne(tx.Exec(`UPDATE shop_orders SET status='cancelled',refunded_cash=cash,refunded_bonus=bonus,closed_at=? WHERE id=? AND status='queued'`, now, o.ID)); err != nil {
+		return err
+	}
+	if _, err := moveWalletTx(tx, walletMove{tenant: o.TenantID, kind: "order_refund", ref: o.ID, note: "订单取消", actor: actor, cash: o.Cash, bonus: o.Bonus}, now); err != nil {
+		return err
+	}
+	if err := reviseRebateTx(tx, o.ID, actor, now); err != nil {
+		return err
+	}
+	if err := orderEventTx(tx, o.ID, OrderCancelled, actor, note, now); err != nil {
+		return err
+	}
+	return s.recordAuditTx(tx, o.TenantID, actor, "shop.cancel", "order", o.ID, o.Name, now)
 }
 
 // CompleteOrder finishes a manual service.
@@ -682,25 +733,58 @@ func (s *Store) CompleteOrder(id, note, actor string) error {
 	return tx.Commit()
 }
 
-// pauseOrderTx stops the clock of the order behind a card that failed.
-func pauseOrderTx(tx *sql.Tx, card, note string, now int64) error {
-	var id string
-	err := tx.QueryRow(`UPDATE shop_orders SET status='aftersale',paused_at=? WHERE card_id=? AND status='active' AND ends_at>? RETURNING id`, now, card, now).Scan(&id)
+// pauseOrderTx stops the clock of the order behind a card that failed, from now
+// on. Whatever arrives about the account later does not change that. It returns
+// the order that it stopped, if any.
+func pauseOrderTx(tx *sql.Tx, card, note string, now int64) (id string, err error) {
+	err = tx.QueryRow(`UPDATE shop_orders SET status='aftersale',paused_at=? WHERE card_id=? AND status='active' AND ends_at>? RETURNING id`, now, card, now).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return "", nil
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 	// The card must stay open to a new login until the order is settled.
 	if _, err = tx.Exec(`UPDATE exclusive_accounts SET ends_at=? WHERE id=?`, int64(stockEndsAt), card); err != nil {
+		return "", err
+	}
+	return id, orderEventTx(tx, id, OrderAftersale, "system", cmp.Or(note, "账号需要处理")+"，剩余时间已暂停", now)
+}
+
+// resumeOrdersTx starts the clock again for the paused orders of a user whose
+// card can be used. Whatever makes a card usable delivers it in the same
+// transaction, and all of that comes through here, see commitExclusive.
+func (s *Store) resumeOrdersTx(tx *sql.Tx, tenant string, now int64) error {
+	rows, err := tx.Query(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE tenant_id=? AND EXISTS(SELECT 1 FROM tenants t WHERE t.id=tenant_id AND t.status='active')
+ AND EXISTS(SELECT 1 FROM shop_orders o WHERE o.card_id=exclusive_accounts.id AND o.status='aftersale' AND o.reissue=0)`, tenant)
+	if err != nil {
 		return err
 	}
-	return orderEventTx(tx, id, OrderAftersale, "system", cmp.Or(note, "账号需要处理")+"，剩余时间已暂停", now)
+	defer rows.Close()
+	var usable []string
+	for rows.Next() {
+		a, err := scanExclusive(rows, now)
+		if err != nil {
+			return err
+		}
+		if a.Fault == "" && (a.computers || a.serverReady() && a.ATExpiresAt > now) {
+			usable = append(usable, a.ID)
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+	for _, id := range usable {
+		if err = s.resumeOrderTx(tx, id, now); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // resumeOrderTx gives the paused time back once the same card works again.
-func resumeOrderTx(tx *sql.Tx, card string, now int64) error {
+func (s *Store) resumeOrderTx(tx *sql.Tx, card string, now int64) error {
 	o, err := scanOrder(tx.QueryRow(`SELECT `+orderColumns+` FROM shop_orders o WHERE o.card_id=? AND o.status='aftersale' AND o.reissue=0`, card))
 	if errors.Is(err, ErrNotFound) {
 		return nil
@@ -708,11 +792,14 @@ func resumeOrderTx(tx *sql.Tx, card string, now int64) error {
 	if err != nil {
 		return err
 	}
-	ends := now + max(o.ends-o.paused, 0)
+	ends := o.endAfter(o.left(o.paused), now)
 	if _, err = tx.Exec(`UPDATE exclusive_accounts SET ends_at=? WHERE id=?`, ends, card); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(`UPDATE shop_orders SET status='active',ends_at=?,paused_at=0 WHERE id=?`, ends, o.ID); err != nil {
+		return err
+	}
+	if err = s.defaultExclusiveAutoTx(tx, o.TenantID, now); err != nil {
 		return err
 	}
 	return orderEventTx(tx, o.ID, OrderActive, "system", "账号已恢复，暂停的时间已补回", now)
@@ -725,15 +812,26 @@ func detachCardTx(tx *sql.Tx, card string, now int64) error {
 	return err
 }
 
-// ReissueOrder queues an order for another card, ahead of new orders.
-func (s *Store) ReissueOrder(id, note, actor string) error {
+// ReissueOrder queues an order for another card, ahead of new orders. card is
+// the one to be replaced. Sending a request again after a lost reply must not
+// take away the card that came of it.
+func (s *Store) ReissueOrder(id, card, note, actor string) error {
+	if card == "" {
+		return fmt.Errorf("%w: 请刷新页面后重试", ErrInvalid)
+	}
 	return s.withOrder(id, func(tx *sql.Tx, o Order, now int64) error {
+		if o.lastCard == card && (o.Status == OrderActive || o.Status == OrderAftersale) {
+			return nil
+		}
+		if o.CardID != card {
+			return conflict("card_changed", "这个订单已换成别的账号，请刷新后重试")
+		}
 		return s.reissueTx(tx, o, note, actor, now)
 	})
 }
 
 func (s *Store) reissueTx(tx *sql.Tx, o Order, note, actor string, now int64) error {
-	if o.Effect != EffectExclusive || o.Status != OrderActive && o.Status != OrderAftersale || o.Status == OrderActive && o.ends <= now {
+	if !o.takesCard() || o.Status != OrderActive && o.Status != OrderAftersale || o.Status == OrderActive && o.ends <= now {
 		return conflict("not_reissuable", "只有使用中或售后中的独享订单可以补发")
 	}
 	if o.Reissue {
@@ -746,7 +844,7 @@ func (s *Store) reissueTx(tx *sql.Tx, o Order, note, actor string, now int64) er
 	if err := detachCardTx(tx, o.CardID, now); err != nil {
 		return err
 	}
-	if err := requireOne(tx.Exec(`UPDATE shop_orders SET status='aftersale',paused_at=?,reissue=1,card_id='',help='' WHERE id=? AND status=?`, paused, o.ID, o.Status)); err != nil {
+	if err := requireOne(tx.Exec(`UPDATE shop_orders SET status='aftersale',paused_at=?,reissue=1,last_card_id=card_id,card_id='',help='' WHERE id=? AND status=?`, paused, o.ID, o.Status)); err != nil {
 		return err
 	}
 	if err := orderEventTx(tx, o.ID, OrderAftersale, actor, cmp.Or(strings.TrimSpace(note), "等待补发新账号"), now); err != nil {
@@ -772,7 +870,7 @@ func (s *Store) withOrder(id string, change func(*sql.Tx, Order, int64) error) e
 	if err = change(tx, o, s.Now().Unix()); err != nil {
 		return err
 	}
-	if o.Effect != EffectExclusive {
+	if !o.takesCard() {
 		return s.commitTx(tx)
 	}
 	return s.commitExclusive(tx, o.TenantID, "", true)
@@ -782,6 +880,8 @@ type RefundPart struct {
 	OrderID string `json:"orderId"`
 	Cash    int64  `json:"cash"`
 	Bonus   int64  `json:"bonus"`
+	// Cancelled marks a renewal that never started and is paid back in full.
+	Cancelled bool `json:"cancelled,omitempty"`
 }
 
 type RefundQuote struct {
@@ -790,18 +890,21 @@ type RefundQuote struct {
 	Parts []RefundPart `json:"parts"`
 }
 
-// refundQuoteTx splits the time that is left between the order and its
-// renewals. The latest renewal covers the last days, so it is refunded first.
+// refundQuoteTx splits the time that is left between the order and the renewals
+// that extended it, as they did up to 0.6.0. The latest one covers the last
+// days, so it is refunded first. A renewal that waits is cancelled as well.
 func refundQuoteTx(tx *sql.Tx, o Order, now int64) (RefundQuote, error) {
 	q := RefundQuote{Parts: []RefundPart{}}
-	if o.Effect != EffectExclusive || o.Status != OrderActive && o.Status != OrderAftersale {
+	if !o.takesCard() || o.Status != OrderActive && o.Status != OrderAftersale {
 		return q, conflict("not_refundable", "只有使用中或售后中的独享订单可以按剩余时间退款。排队中的订单请直接取消")
 	}
 	at := now
 	if o.Status == OrderAftersale {
 		at = o.paused
+	} else if o.ends <= now {
+		return q, conflict("not_refundable", "服务已到期，不能退款") // closed soon
 	}
-	left := max(o.ends-at, 0)
+	left := o.left(at)
 	rows, err := tx.Query(`SELECT `+orderColumns+` FROM shop_orders o WHERE o.parent_id=? AND o.status='ended' ORDER BY o.seq DESC`, o.ID)
 	if err != nil {
 		return q, err
@@ -828,7 +931,12 @@ func refundQuoteTx(tx *sql.Tx, o Order, now int64) (RefundQuote, error) {
 		q.Cash, q.Bonus = q.Cash+p.Cash, q.Bonus+p.Bonus
 		q.Parts = append(q.Parts, p)
 	}
-	return q, nil
+	next, waits, err := queuedRenewalTx(tx, o.ID)
+	if waits {
+		q.Cash, q.Bonus = q.Cash+next.Cash, q.Bonus+next.Bonus
+		q.Parts = append(q.Parts, RefundPart{OrderID: next.ID, Cash: next.Cash, Bonus: next.Bonus, Cancelled: true})
+	}
+	return q, err
 }
 
 // ceilShare is amount*part/term rounded up. Amounts stay below 10^7 fen and
@@ -857,16 +965,21 @@ func (s *Store) RefundQuote(id string) (RefundQuote, error) {
 func (s *Store) RefundOrder(id, note, actor string) (RefundQuote, error) {
 	var q RefundQuote
 	err := s.withOrder(id, func(tx *sql.Tx, o Order, now int64) (err error) {
-		q, err = s.refundTx(tx, o, note, actor, now)
+		q, err = s.refundTx(tx, o, false, note, actor, now)
 		return err
 	})
 	return q, err
 }
 
-func (s *Store) refundTx(tx *sql.Tx, o Order, note, actor string, now int64) (RefundQuote, error) {
+// refundTx pays an order back. A renewal that waits for it goes the same way,
+// unless goesOn says that it starts instead.
+func (s *Store) refundTx(tx *sql.Tx, o Order, goesOn bool, note, actor string, now int64) (RefundQuote, error) {
 	q, err := refundQuoteTx(tx, o, now)
 	if err != nil {
 		return q, err
+	}
+	if i := len(q.Parts) - 1; goesOn && q.Parts[i].Cancelled {
+		q.Cash, q.Bonus, q.Parts = q.Cash-q.Parts[i].Cash, q.Bonus-q.Parts[i].Bonus, q.Parts[:i]
 	}
 	if o.CardID != "" {
 		if err = detachCardTx(tx, o.CardID, now); err != nil {
@@ -875,6 +988,16 @@ func (s *Store) refundTx(tx *sql.Tx, o Order, note, actor string, now int64) (Re
 	}
 	note = cmp.Or(strings.TrimSpace(note), "按剩余时间退款")
 	for _, p := range q.Parts {
+		if p.Cancelled {
+			next, err := orderTx(tx, p.OrderID)
+			if err == nil {
+				err = s.cancelOrderTx(tx, next, "上一单已退款，续费已取消并全额退回", actor, now)
+			}
+			if err != nil {
+				return q, err
+			}
+			continue
+		}
 		if p.OrderID != o.ID && p.Cash == 0 && p.Bonus == 0 {
 			continue
 		}
@@ -1012,11 +1135,15 @@ type ShopOverview struct {
 	Help         int64            `json:"help"`
 	Balances     int64            `json:"balances"`
 	TopupIssues  int64            `json:"topupIssues"`
-	Mismatches   []string         `json:"mismatches"`
+	// Renewals counts the cards that renewals need within three days.
+	Renewals map[string]int64 `json:"renewals"`
+	// AutoReissued is what the switch replaced within 24 hours.
+	AutoReissued int64    `json:"autoReissued"`
+	Mismatches   []string `json:"mismatches"`
 }
 
 func (s *Store) ShopOverview(dayStart int64) (ShopOverview, error) {
-	v := ShopOverview{Waiting: map[string]int64{}, Stock: map[string]int64{}}
+	v := ShopOverview{Waiting: map[string]int64{}, Stock: map[string]int64{}, Renewals: map[string]int64{}}
 	now := s.Now().Unix()
 	err := s.db.QueryRow(`SELECT
  (SELECT COALESCE(sum(cash),0) FROM wallet_entries WHERE kind='topup' AND at>=?1),
@@ -1032,13 +1159,22 @@ func (s *Store) ShopOverview(dayStart int64) (ShopOverview, error) {
 	if err != nil {
 		return v, err
 	}
+	signsIn, err := buyerSignsIn(s.db, "")
+	if err != nil {
+		return v, err
+	}
 	for _, plan := range []string{"plus", "pro"} {
-		var stock, waiting int64
-		if err = s.db.QueryRow(`SELECT (SELECT count(*) FROM exclusive_accounts x WHERE x.plan_type=? AND `+stockSQL+`),
- (SELECT count(*) FROM shop_orders WHERE effect='exclusive' AND plan=? AND (status='queued' OR status='aftersale' AND reissue=1))`, plan, now, now, plan).Scan(&stock, &waiting); err != nil {
+		var stock, waiting, renewals int64
+		if err = s.db.QueryRow(`SELECT (SELECT count(*) FROM exclusive_accounts x WHERE x.plan_type=? AND `+stockSQL("?")+`),
+ (SELECT count(*) FROM shop_orders o WHERE o.plan=? AND `+orderWaitsSQL("o", "?")+`),
+ (SELECT count(*) FROM shop_orders o JOIN shop_orders p ON p.id=o.parent_id WHERE o.plan=? AND o.status='queued' AND o.effect='exclusive_renew' AND p.status='active' AND p.ends_at<=?)`,
+			plan, now, signsIn, now, plan, now, plan, now+renewalOutlook).Scan(&stock, &waiting, &renewals); err != nil {
 			return v, err
 		}
-		v.Stock[plan], v.Waiting[plan] = stock, waiting
+		v.Stock[plan], v.Waiting[plan], v.Renewals[plan] = stock, waiting, renewals
+	}
+	if v.AutoReissued, _, err = autoReissuedTx(s.db, now); err != nil {
+		return v, err
 	}
 	v.Mismatches, err = s.WalletMismatches()
 	if v.Mismatches == nil {

@@ -76,6 +76,13 @@ type Coordinator struct {
 	usageMu     sync.Mutex
 	usageActive map[string]struct{}
 
+	wantedMu sync.Mutex
+	wanted   map[string]quotaWait // cards whose quota the administrator asked for
+
+	soonMu   sync.Mutex
+	soon     []soonRead // exclusive cards to read now, see wantReading
+	soonWake chan struct{}
+
 	healthOnce   sync.Once
 	health       *healthState
 	afterL2Probe func() // test hook invoked between L2 and L3 in probeAccount
@@ -112,8 +119,10 @@ func New(st *store.Store, oa *oauth.Client, h *hub.Hub, cfg Config) *Coordinator
 		revokeWake:  make(chan struct{}, 1),
 		backoffs:    make(map[string]backoffState),
 		usageActive: make(map[string]struct{}),
+		soonWake:    make(chan struct{}, exclusiveConcurrency),
 	}
 	st.OnExclusiveDelivery = c.deliverExclusive
+	st.OnExclusiveWanted = c.wantReading
 	return c
 }
 
@@ -271,7 +280,7 @@ func (c *Coordinator) RefreshAccount(ctx context.Context, accountID, reason stri
 	if err != nil {
 		return 0, 0, err
 	}
-	gen, res, err := c.refreshLocked(ctx, acc, bundle, reason, false)
+	gen, res, err := c.refreshLocked(ctx, acc, bundle, reason)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -280,7 +289,7 @@ func (c *Coordinator) RefreshAccount(ctx context.Context, accountID, reason stri
 
 // refreshLocked retains server ownership until the upstream result is durable.
 // Once a rotation starts, a cancelled HTTP request must not lose its response.
-func (c *Coordinator) refreshLocked(ctx context.Context, acc store.Account, bundle vault.TokenBundle, reason string, requireRotation bool) (int64, *oauth.AuthResult, error) {
+func (c *Coordinator) refreshLocked(ctx context.Context, acc store.Account, bundle vault.TokenBundle, reason string) (int64, *oauth.AuthResult, error) {
 	if acc.RefreshOwner != store.RefreshOwnerServer || (acc.Mode != store.ModeIdle && acc.Mode != store.ModeShared) {
 		return 0, nil, fmt.Errorf("%w: 当前账号状态不允许服务端刷新", store.ErrConflict)
 	}
@@ -307,9 +316,6 @@ func (c *Coordinator) refreshLocked(ctx context.Context, acc store.Account, bund
 			log.Printf("record refresh failure for %s: %s", acc.ID, oauth.SanitizeError(saveErr))
 		}
 		return 0, nil, err
-	}
-	if requireRotation && (!res.RotatedRT || !res.Bundle.HasRefreshToken()) {
-		return 0, nil, fmt.Errorf("%w: 上游未轮换新 refresh_token，禁止发放独占租约", store.ErrConflict)
 	}
 	res.Bundle.IDToken = cmp.Or(res.Bundle.IDToken, bundle.IDToken)
 	res.Bundle.ChatGPTAccountID = cmp.Or(res.Bundle.ChatGPTAccountID, bundle.ChatGPTAccountID)
@@ -345,7 +351,7 @@ func (c *Coordinator) PullRefreshModeA(ctx context.Context, deviceID string) err
 		return err
 	}
 	defer c.lockAccount(g.AccountID)()
-	acc, bundle, err := c.store.DeliveryTokens(g.AccountID, g.TenantID)
+	acc, bundle, err := c.store.DeliveryTokens(g.AccountID, g.TenantID, deviceID)
 	if err != nil {
 		return err
 	}
@@ -354,12 +360,12 @@ func (c *Coordinator) PullRefreshModeA(ctx context.Context, deviceID string) err
 		return err
 	}
 	if !store.IsExclusiveID(acc.ID) && c.canAttempt(acc.ID) && c.refreshDue(acc) {
-		_, _, err = c.refreshLocked(ctx, acc, bundle, "响应设备兜底拉取请求", false)
+		_, _, err = c.refreshLocked(ctx, acc, bundle, "响应设备兜底拉取请求")
 		if err == nil || errors.Is(err, oauth.ErrTerminalAuth) {
 			return err // A successful refresh already broadcast the fresh AT.
 		}
 	}
-	if acc.ATExpiresAt == 0 || acc.ATExpiresAt > c.store.Now().Unix() {
+	if acc.OwnLogin || acc.ATExpiresAt == 0 || acc.ATExpiresAt > c.store.Now().Unix() {
 		c.sendTokens(*g, acc, bundle)
 	}
 	return err
@@ -400,14 +406,14 @@ func (c *Coordinator) sendTokens(g store.Grant, acc store.Account, bundle vault.
 func (c *Coordinator) sendTokensWithStatus(g store.Grant, acc store.Account, bundle vault.TokenBundle) hub.SendStatus {
 	session := c.hub.Current(g.DeviceID)
 	d, err := c.store.DispatchState(g.DeviceID)
-	if err != nil || !d.Enabled || !session.Activated || session.Protocol < d.Protocol || d.Excluded == acc.ID {
+	if err != nil || !d.Enabled || !session.Activated || d.Excluded == acc.ID {
 		return hub.SendOffline
 	}
 	cur, valid, err := c.store.CheckActiveGrantValid(g.DeviceID)
 	if err != nil || !valid || cur.ID != g.ID || cur.AccountID != acc.ID || cur.Status != store.GrantStatusActive {
 		return hub.SendMismatch
 	}
-	if session.Protocol >= 2 && (session.GrantID != cur.ID || session.Seq != cur.DeviceSeq) {
+	if session.GrantID != cur.ID || session.Seq != cur.DeviceSeq {
 		// A renewal may advance the device sequence without replacing the login.
 		if session.GrantID == cur.ID && c.hub.OfferChange(session, cur.ID, *cur) {
 			return hub.SendQueued
@@ -422,10 +428,10 @@ func (c *Coordinator) sendTokensWithStatus(g store.Grant, acc store.Account, bun
 			return hub.SendMismatch
 		}
 		if cur.LastAckGeneration > 0 {
-			if _, _, err := c.store.CheckDelivery(g.DeviceID, g.ID, cur.DeviceSeq, acc.Generation, true, false); err != nil {
+			if _, err := c.store.CheckDelivery(g.DeviceID, g.ID, cur.DeviceSeq, acc.Generation, true); err != nil {
 				return hub.SendMismatch
 			}
-			return c.hub.SendToWithStatus(g.DeviceID, session.ID, hub.BuildGrantState(*cur, acc, false))
+			return c.hub.SendToWithStatus(g.DeviceID, session.ID, hub.BuildGrantState(*cur, acc))
 		}
 	} else if acc.Mode != store.ModeShared || acc.RefreshOwner != store.RefreshOwnerServer {
 		return hub.SendMismatch
@@ -451,8 +457,7 @@ func (c *Coordinator) IssueGrant(ctx context.Context, accountID, deviceID, kind,
 	return c.IssueGrantTerm(ctx, accountID, deviceID, kind, scopeTenantID, store.GrantTerm{Minutes: minutes}, actor)
 }
 
-// IssueGrantTerm persists a pre-lease rotation independently of the grant transaction.
-// A device or quota race can fail the handoff but cannot roll back the new RT.
+// IssueGrantTerm is IssueGrantTermWithStatus without the details of delivery.
 func (c *Coordinator) IssueGrantTerm(ctx context.Context, accountID, deviceID, kind, scopeTenantID string, term store.GrantTerm, actor string) (store.Grant, store.Account, bool, error) {
 	res, err := c.IssueGrantTermWithStatus(ctx, accountID, deviceID, kind, scopeTenantID, term, actor)
 	return res.Grant, res.Account, res.Pushed, err
@@ -460,60 +465,39 @@ func (c *Coordinator) IssueGrantTerm(ctx context.Context, accountID, deviceID, k
 
 // IssueGrantTermWithStatus commits the grant and reports post-commit delivery
 // separately instead of failing the HTTP request after the database commit.
+// The kind is the account's dispatch mode: 'lease' rents it to this computer.
 func (c *Coordinator) IssueGrantTermWithStatus(ctx context.Context, accountID, deviceID, kind, scopeTenantID string, term store.GrantTerm, actor string) (GrantIssueResult, error) {
 	defer c.lockAccount(accountID)()
 	var g store.Grant
 	var acc store.Account
-	var bundle vault.TokenBundle
 	var err error
 	switch kind {
 	case store.GrantShare:
 		g, acc, err = c.store.CreateShareGrantTerm(accountID, deviceID, scopeTenantID, term, actor)
-		if err != nil {
-			return GrantIssueResult{}, err
-		}
-		if g.Status == store.GrantStatusStandby {
-			c.hub.Send(g.DeviceID, hub.ServerMessage{Type: "grants_updated"})
-			return GrantIssueResult{Grant: g, Account: acc, Pushed: false, DeliveryState: "standby"}, nil
-		}
-		var loaded store.Account
-		loaded, bundle, err = c.store.GetAccountTokens(accountID)
-		if err != nil {
-			c.reportError(accountID, "授权已提交但读取下发材料失败: "+oauth.SanitizeError(err))
-			return GrantIssueResult{
-				Grant:          g,
-				Account:        acc,
-				Pushed:         false,
-				DeliveryState:  "prep_failed",
-				DeliveryReason: "授权已提交，但设备下发准备失败，请稍后刷新核对",
-			}, nil
-		}
-		acc = loaded
 	case store.GrantLease:
-		_, pre, err := c.store.ValidateGrantPreconditionsTerm(accountID, deviceID, kind, scopeTenantID, term)
-		if err != nil {
-			return GrantIssueResult{}, err
-		}
-		current, old, err := c.store.GetAccountTokens(accountID)
-		if err != nil {
-			return GrantIssueResult{}, err
-		}
-		if current.Generation != pre.Generation || current.Mode != store.ModeIdle {
-			return GrantIssueResult{}, store.ErrGenerationConflict
-		}
-		rotatedGen, res, err := c.refreshLocked(ctx, current, old, "独占租约发放前强刷", true)
-		if err != nil {
-			return GrantIssueResult{}, err
-		}
-		bundle = res.Bundle
-		leased, updated, grantErr := c.store.CreateLeaseGrantTerm(accountID, deviceID, scopeTenantID, term, rotatedGen, bundle, res.ATExpiresAt, actor)
-		if grantErr != nil {
-			return GrantIssueResult{}, grantErr
-		}
-		g, acc = leased, updated
+		g, acc, err = c.rentLocked(ctx, accountID, deviceID, scopeTenantID, term, actor)
 	default:
-		return GrantIssueResult{}, fmt.Errorf("%w: 无效的授权模式，仅支持 share 或 lease", store.ErrInvalid)
+		err = fmt.Errorf("%w: 无效的授权模式，仅支持 share 或 lease", store.ErrInvalid)
 	}
+	if err != nil {
+		return GrantIssueResult{}, err
+	}
+	if g.Status == store.GrantStatusStandby {
+		c.hub.Send(g.DeviceID, hub.ServerMessage{Type: "grants_updated"})
+		return GrantIssueResult{Grant: g, Account: acc, Pushed: false, DeliveryState: "standby"}, nil
+	}
+	loaded, bundle, err := c.store.GetAccountTokens(accountID)
+	if err != nil {
+		c.reportError(accountID, "授权已提交但读取下发材料失败: "+oauth.SanitizeError(err))
+		return GrantIssueResult{
+			Grant:          g,
+			Account:        acc,
+			Pushed:         false,
+			DeliveryState:  "prep_failed",
+			DeliveryReason: "授权已提交，但设备下发准备失败，请稍后刷新核对",
+		}, nil
+	}
+	acc = loaded
 	status := c.sendTokensWithStatus(g, acc, bundle)
 	pushed := status == hub.SendQueued
 	if g.DemotedGrantID != "" {
@@ -543,6 +527,25 @@ func (c *Coordinator) IssueGrantTermWithStatus(ctx context.Context, accountID, d
 	}, nil
 }
 
+// rentLocked gives an idle account to one computer. The server keeps renewing
+// it, so only an expired token has to be renewed first.
+func (c *Coordinator) rentLocked(ctx context.Context, accountID, deviceID, scopeTenantID string, term store.GrantTerm, actor string) (store.Grant, store.Account, error) {
+	_, acc, err := c.store.ValidateGrantPreconditionsTerm(accountID, deviceID, store.GrantLease, scopeTenantID, term)
+	if err != nil {
+		return store.Grant{}, acc, err
+	}
+	if acc.ATExpiresAt > 0 && acc.ATExpiresAt <= c.store.Now().Unix() {
+		current, bundle, err := c.store.GetAccountTokens(accountID)
+		if err == nil {
+			_, _, err = c.refreshLocked(ctx, current, bundle, "单设备租用发放前续签")
+		}
+		if err != nil {
+			return store.Grant{}, acc, err
+		}
+	}
+	return c.store.CreateRentalGrantTerm(accountID, deviceID, scopeTenantID, term, actor)
+}
+
 // PushCurrentStateToDevice sends no credentials for invalid or returning grants.
 func (c *Coordinator) PushCurrentStateToDevice(deviceID string) bool {
 	return c.PushCurrentStateToDeviceWithStatus(deviceID) == hub.SendQueued
@@ -566,7 +569,7 @@ func (c *Coordinator) PushCurrentStateToDeviceWithStatus(deviceID string) hub.Se
 		}
 		return c.sendTokensWithStatus(*g, acc, vault.TokenBundle{})
 	}
-	acc, bundle, err := c.store.DeliveryTokens(g.AccountID, g.TenantID)
+	acc, bundle, err := c.store.DeliveryTokens(g.AccountID, g.TenantID, deviceID)
 	if err != nil {
 		return hub.SendOffline
 	}
@@ -592,7 +595,7 @@ func (c *Coordinator) sendLeaseReturnWithStatus(g store.Grant) hub.SendStatus {
 	if err != nil || acc.RefreshOwner != store.DeviceOwner(g.DeviceID) {
 		return hub.SendMismatch
 	}
-	msg := hub.BuildGrantState(g, acc, false)
+	msg := hub.BuildGrantState(g, acc)
 	msg.Type = "lease_return"
 	msg.Reason = "租约已到期或被管理员收回，请上传最新凭据并清空本地文件"
 	return c.hub.SendWithStatus(g.DeviceID, msg)
@@ -724,7 +727,7 @@ func (c *Coordinator) refreshCandidate(ctx context.Context, candidate store.Acco
 	if err != nil || acc.Generation != candidate.Generation || !c.refreshDue(acc) {
 		return err
 	}
-	_, _, err = c.refreshLocked(ctx, acc, bundle, "定时提前续签", false)
+	_, _, err = c.refreshLocked(ctx, acc, bundle, "定时提前续签")
 	return err
 }
 
@@ -734,6 +737,12 @@ func (c *Coordinator) runExpiryPass(ctx context.Context) {
 		log.Printf("scheduler expiry pass error: %s", oauth.SanitizeError(err))
 		return
 	}
+	if ended, err := c.store.EndDeviceLogins(); err != nil {
+		c.reportError("", "无法结束独享账号在电脑上的登录")
+	} else if ended {
+		c.WakeRevocations()
+	}
+	c.endServerLogins()
 	c.ReconcileManagedTenants(ctx)
 }
 
@@ -857,6 +866,21 @@ func (c *Coordinator) Run(ctx context.Context) {
 	})
 	start(c.cfg.RefreshInterval, func() { c.runRefreshPass(ctx) })
 	start(c.cfg.RefreshInterval, func() { c.runExclusivePass(ctx) })
+	for range exclusiveConcurrency {
+		wg.Go(func() {
+			if c.Recorder != nil {
+				defer c.Recorder.RecoverGo("scheduler")
+			}
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-c.soonWake:
+					c.readSoon(ctx)
+				}
+			}
+		})
+	}
 	start(c.cfg.ExpiryInterval, func() { c.runExpiryPass(ctx) })
 	start(c.cfg.QuotaInterval, func() { c.runQuotaPass(ctx) })
 	start(c.cfg.RefreshInterval, func() { c.runHealthPass(ctx) })

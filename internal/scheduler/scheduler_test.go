@@ -26,7 +26,7 @@ func makeJWT(exp int64) string {
 	return h + "." + base64.RawURLEncoding.EncodeToString(b) + ".sig"
 }
 
-func TestModeARefreshBroadcastAndModeBLeasePreRotation(t *testing.T) {
+func TestShareAndRentalReceiveOnlyTheAccessToken(t *testing.T) {
 	now := time.Date(2026, 12, 19, 15, 0, 0, 0, time.UTC)
 	var refreshCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -62,8 +62,7 @@ func TestModeARefreshBroadcastAndModeBLeasePreRotation(t *testing.T) {
 	})
 
 	tenID, _ := st.CreateTenant(store.TenantInput{Username: store.NewID("u"), Password: "password-123456", Name: "T1", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 2}, "platform")
-	code, _, _ := st.CreateEnrollmentCode(tenID, "", "platform")
-	dev, _, _ := st.RegisterDevice(code, "Dev1", "darwin", "arm64", "mbp", store.AppInfo{}, "fp-dev1")
+	dev, _, _, _ := st.BindDevice(tenID, "Dev1", "darwin", "arm64", "mbp", store.AppInfo{})
 
 	accID, _, _, _ := st.UpsertAccount(store.AccountUpsertInput{
 		Label: "A1", Email: "ops@example.com", ChatGPTAccountID: "cg-1", PlanType: "plus",
@@ -72,15 +71,14 @@ func TestModeARefreshBroadcastAndModeBLeasePreRotation(t *testing.T) {
 		Actor:       "platform",
 	})
 
-	// Connect device to hub
 	devCh := make(chan hub.ServerMessage, 8)
-	h.Register(dev.ID, devCh, func() {})
 
 	// Issue Mode A share -> device must receive placeholder RT (NEVER real RT).
 	gA, _, pushed, err := coord.IssueGrant(context.Background(), accID, dev.ID, store.GrantShare, "", 120, "platform")
-	if err != nil || !pushed {
+	if err != nil || pushed {
 		t.Fatalf("IssueGrant share failed: pushed=%v err=%v", pushed, err)
 	}
+	hostNow(t, coord, dev.ID, devCh)
 	msg1 := <-devCh
 	if msg1.Type != "token_push" || msg1.RefreshToken != vault.PlaceholderRefreshToken || msg1.AccessToken != "at-init" {
 		t.Fatalf("Mode A push leaked RT or wrong payload: %+v", msg1)
@@ -97,30 +95,92 @@ func TestModeARefreshBroadcastAndModeBLeasePreRotation(t *testing.T) {
 	if _, _, err := st.ReleaseGrant(gA.ID, "", false, "platform"); err != nil {
 		t.Fatal(err)
 	}
-	// Mode B requires the account to be switched to dispatch_mode=lease first.
+	// Renting requires the account to be switched to dispatch_mode=lease first.
 	if err := st.UpdateAccountMetaWithMode(accID, "A1", "", store.GrantLease, 1, nil, "platform"); err != nil {
 		t.Fatal(err)
 	}
 
-	// Issue Mode B lease -> server MUST pre-rotate RT once and deliver REAL RT to dev!
-	_, accLeased, pushed, err := coord.IssueGrant(context.Background(), accID, dev.ID, store.GrantLease, "", 120, "platform")
-	if err != nil || !pushed {
-		t.Fatalf("IssueGrant lease failed: pushed=%v err=%v", pushed, err)
+	// A rental delivers the current token as it is. The RT stays here.
+	beforeCalls := refreshCalls.Load()
+	rented, accRented, pushed, err := coord.IssueGrant(context.Background(), accID, dev.ID, store.GrantLease, "", 1440, "platform")
+	if err != nil || !rented.Rental {
+		t.Fatalf("rental failed: %+v pushed=%v err=%v", rented, pushed, err)
 	}
+	hostNow(t, coord, dev.ID, devCh)
 	msg3 := <-devCh
-	if msg3.Type != "token_push" || msg3.Mode != store.GrantLease || msg3.RefreshToken == vault.PlaceholderRefreshToken || msg3.RefreshToken == "" {
-		t.Fatalf("expected Mode B push with real rotated RT, got %+v", msg3)
+	if msg3.Type != "token_push" || msg3.Mode != store.GrantShare || msg3.RefreshToken != vault.PlaceholderRefreshToken || msg3.AccessToken == "" {
+		t.Fatalf("a rental must deliver the AT with a placeholder RT, got %+v", msg3)
 	}
-	if accLeased.RefreshOwner != store.DeviceOwner(dev.ID) || accLeased.Generation != 3 {
-		t.Fatalf("unexpected leased account state: %+v", accLeased)
+	if accRented.RefreshOwner != store.RefreshOwnerServer || accRented.Generation != 2 || refreshCalls.Load() != beforeCalls {
+		t.Fatalf("renting changed the login: %+v", accRented)
 	}
 
-	// Advance clock past AT expiry: scheduler tick MUST NOT refresh a leased account!
-	beforeCalls := refreshCalls.Load()
+	// The server renews a rented account like a shared one.
 	now = now.Add(10 * time.Hour)
 	coord.RunTick(context.Background())
-	if refreshCalls.Load() != beforeCalls {
-		t.Fatalf("scheduler refreshed a leased account! calls before=%d after=%d", beforeCalls, refreshCalls.Load())
+	if refreshCalls.Load() != beforeCalls+1 {
+		t.Fatalf("rented account was not renewed: before=%d after=%d", beforeCalls, refreshCalls.Load())
+	}
+	if msg4 := <-devCh; msg4.Type != "token_push" || msg4.GrantID != rented.ID || msg4.Generation != 3 || msg4.RefreshToken != vault.PlaceholderRefreshToken {
+		t.Fatalf("renewed token did not reach the computer: %+v", msg4)
+	}
+}
+
+// hostNow connects a device that takes its grant and gets the tokens.
+func hostNow(t *testing.T, c *Coordinator, device string, ch chan hub.ServerMessage) {
+	t.Helper()
+	g, valid, err := c.store.CheckActiveGrantValid(device)
+	if err != nil || g == nil || !valid {
+		t.Fatalf("nothing to host: %+v %v", g, err)
+	}
+	for len(ch) > 0 {
+		<-ch
+	}
+	if !c.hub.Activate(device, c.hub.Register(device, ch, nil, nil), hub.ServerMessage{Type: "activated", GrantID: g.ID, DeviceSeq: g.DeviceSeq}) {
+		t.Fatal("cannot activate")
+	}
+	<-ch
+	if !c.PushCurrentStateToDevice(device) {
+		t.Fatal("no tokens")
+	}
+}
+
+// leaseTo hands an account over with its refresh token, as servers before 0.7 did.
+func leaseTo(t *testing.T, c *Coordinator, account, device string, term store.GrantTerm) (store.Grant, store.Account) {
+	t.Helper()
+	if _, _, err := c.RefreshAccount(t.Context(), account, "test"); err != nil {
+		t.Fatal(err)
+	}
+	acc, bundle, err := c.store.GetAccountTokens(account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, acc, err := c.store.CreateLeaseGrantTerm(account, device, "", term, acc.Generation, bundle, acc.ATExpiresAt, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.PushCurrentStateToDevice(device)
+	return g, acc
+}
+
+func TestLegacyLeaseIsNeverRenewedByTheServer(t *testing.T) {
+	var calls atomic.Int32
+	c, id, dev := newTestLeaseCoordinator(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Write([]byte(`{"access_token":"new-at","refresh_token":"new-rt","expires_in":60}`))
+	})
+	queue := make(chan hub.ServerMessage, 4)
+	_, acc := leaseTo(t, c, id, dev.ID, store.GrantTerm{Minutes: 600})
+	hostNow(t, c, dev.ID, queue)
+	if m := <-queue; m.Mode != store.GrantLease || m.RefreshToken != "new-rt" || acc.RefreshOwner != store.DeviceOwner(dev.ID) {
+		t.Fatalf("lease delivery: %+v %+v", m, acc)
+	}
+	before := calls.Load()
+	at := time.Now().Add(time.Hour)
+	c.store.SetClock(func() time.Time { return at })
+	c.runRefreshPass(t.Context())
+	if calls.Load() != before {
+		t.Fatal("the server used a refresh token that belongs to a computer")
 	}
 }
 
@@ -153,11 +213,7 @@ func newTestCoordinatorWithMode(t *testing.T, handler http.HandlerFunc, dispatch
 	if err != nil {
 		t.Fatal(err)
 	}
-	code, _, err := st.CreateEnrollmentCode(tenant, "", "platform")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dev, _, err := st.RegisterDevice(code, "device", "", "", "", store.AppInfo{}, "fp")
+	dev, _, _, err := st.BindDevice(tenant, "device", "", "", "", store.AppInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,6 +231,9 @@ func TestPreRotationSucceededGrantCommitFailedPreservesRT(t *testing.T) {
 		<-release
 		w.Write([]byte(`{"access_token":"new-at","refresh_token":"new-rt","expires_in":3600}`))
 	})
+	// An expired token has to be renewed before the account can be rented.
+	at := time.Now().Add(2 * time.Minute)
+	c.store.SetClock(func() time.Time { return at })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
@@ -189,8 +248,8 @@ func TestPreRotationSucceededGrantCommitFailedPreservesRT(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := <-done; !errors.Is(err, store.ErrForbidden) {
-		t.Fatalf("handoff error: %v", err)
+	if err := <-done; !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("rental error: %v", err)
 	}
 	acc, b, err := c.store.GetAccountTokens(id)
 	if err != nil || acc.Generation != 2 || acc.Mode != store.ModeIdle || acc.RefreshOwner != store.RefreshOwnerServer || b.RefreshToken != "new-rt" {
@@ -198,17 +257,24 @@ func TestPreRotationSucceededGrantCommitFailedPreservesRT(t *testing.T) {
 	}
 }
 
-func TestLeaseRejectedWhenUpstreamDidNotRotateRT(t *testing.T) {
-	for _, rt := range []string{"", "initial"} {
-		c, id, dev := newTestLeaseCoordinator(t, func(w http.ResponseWriter, r *http.Request) {
-			json.NewEncoder(w).Encode(map[string]string{"access_token": "new-at", "refresh_token": rt})
-		})
-		if _, _, _, err := c.IssueGrant(t.Context(), id, dev.ID, store.GrantLease, "", 60, "platform"); !errors.Is(err, store.ErrConflict) {
-			t.Fatalf("lease without rotation: %v", err)
-		}
-		if g, err := c.store.GetActiveGrantForDevice(dev.ID); err != nil || g != nil {
-			t.Fatalf("unexpected grant: %v %v", g, err)
-		}
+func TestRentalWithFailedRenewalIsNotIssued(t *testing.T) {
+	c, id, dev := newTestLeaseCoordinator(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) })
+	if _, _, _, err := c.IssueGrant(t.Context(), id, dev.ID, store.GrantLease, "", 60, "platform"); err != nil {
+		t.Fatalf("a valid token needs no renewal: %v", err)
+	}
+	if err := c.store.StopDispatch(dev.ID); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().Add(2 * time.Minute)
+	c.store.SetClock(func() time.Time { return at })
+	if _, _, _, err := c.IssueGrant(t.Context(), id, dev.ID, store.GrantLease, "", 60, "platform"); err == nil {
+		t.Fatal("rented an account with an expired token")
+	}
+	if g, err := c.store.GetActiveGrantForDevice(dev.ID); err != nil || g != nil {
+		t.Fatalf("unexpected grant: %v %v", g, err)
+	}
+	if acc, err := c.store.GetAccount(id); err != nil || acc.Mode != store.ModeIdle {
+		t.Fatalf("account is not free: %+v %v", acc, err)
 	}
 }
 
@@ -229,15 +295,9 @@ func TestModeBReconnectSendsGrantStateNotTokenPush(t *testing.T) {
 	c, id, dev := newTestLeaseCoordinator(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`{"access_token":"new-at","refresh_token":"new-rt"}`))
 	})
-	g, acc, _, err := c.IssueGrant(t.Context(), id, dev.ID, store.GrantLease, "", 60, "platform")
-	if err != nil {
-		t.Fatal(err)
-	}
+	g, acc := leaseTo(t, c, id, dev.ID, store.GrantTerm{Minutes: 60})
 	queue := make(chan hub.ServerMessage, 4)
-	c.hub.Register(dev.ID, queue, func() {})
-	if !c.PushCurrentStateToDevice(dev.ID) {
-		t.Fatal("no initial push")
-	}
+	hostNow(t, c, dev.ID, queue)
 	if first := <-queue; first.Type != "token_push" || first.RefreshToken != "new-rt" {
 		t.Fatal("initial delivery failed")
 	}
@@ -247,7 +307,7 @@ func TestModeBReconnectSendsGrantStateNotTokenPush(t *testing.T) {
 	if !c.PushCurrentStateToDevice(dev.ID) {
 		t.Fatal("no reconnect message")
 	}
-	if state := <-queue; state.Type != "grant_state" || state.AccessToken != "" || state.RefreshToken != "" || state.Generation != acc.Generation || state.RequestUpload {
+	if state := <-queue; state.Type != "grant_state" || state.AccessToken != "" || state.RefreshToken != "" || state.Generation != acc.Generation {
 		t.Fatal("reconnect replayed credentials")
 	}
 	if _, _, err := c.store.ReleaseGrant(g.ID, "", false, "platform"); err != nil {
@@ -296,7 +356,8 @@ func TestPullMergesBackoffAndSuspensionBlocksDelivery(t *testing.T) {
 		t.Fatalf("pull storm: %d", calls.Load())
 	}
 	queue := make(chan hub.ServerMessage, 8)
-	c.hub.Register(dev.ID, queue, func() {})
+	hostNow(t, c, dev.ID, queue)
+	<-queue
 	if err := c.store.UpdateTenant(dev.TenantID, store.TenantInput{Name: "Test", Status: "suspended", MaxDevices: 1}, "platform"); err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +420,8 @@ func TestRunWaitsForRefreshWithoutBlockingExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	queue := make(chan hub.ServerMessage, 8)
-	c.hub.Register(dev.ID, queue, func() {})
+	hostNow(t, c, dev.ID, queue)
+	<-queue
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan struct{})
@@ -436,7 +498,7 @@ func TestReauthWaitsForInFlightRotation(t *testing.T) {
 	}
 }
 
-func TestFollowPoolLeaseFailsFastAndFollowsPool(t *testing.T) {
+func TestFollowPoolRentalFailsFastAndFollowsPool(t *testing.T) {
 	var calls atomic.Int32
 	c, id, dev := newTestLeaseCoordinator(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -464,8 +526,8 @@ func TestFollowPoolLeaseFailsFastAndFollowsPool(t *testing.T) {
 		t.Fatal(err)
 	}
 	g, _, _, err := c.IssueGrantTerm(t.Context(), id, dev.ID, store.GrantLease, dev.TenantID, follow, "tenant")
-	if err != nil || g.EndsAt != until || !g.FollowPoolExpiry || !g.ViaPool || calls.Load() != 1 {
-		t.Fatalf("follow lease: %+v err=%v calls=%d", g, err, calls.Load())
+	if err != nil || g.EndsAt != until || !g.FollowPoolExpiry || !g.ViaPool || !g.Rental || calls.Load() != 0 {
+		t.Fatalf("follow rental: %+v err=%v calls=%d", g, err, calls.Load())
 	}
 }
 

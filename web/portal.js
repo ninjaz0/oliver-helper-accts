@@ -6,16 +6,16 @@ import { needsStep, passwordProblem, showSteps, signIn } from './session.js';
 import { createShop } from './shop.js';
 import { createModalController } from './modal.js';
 import { resolveDownloadTargets } from './download.js';
-import { createCliEnrollHelper, describeDeviceStatus, formatDeviceLabel, renderDeviceCapacity } from './devices.js';
-import { buildActionConfirm, grantCounts, interpretDeliveryOutcome, renderGrantTerm, validateGrantDraft } from './grants.js';
+import { describeDeviceStatus, formatDeviceLabel, renderDeviceCapacity } from './devices.js';
+import { buildActionConfirm, grantCounts, interpretDeliveryOutcome, rented, renderGrantTerm, validateGrantDraft } from './grants.js';
 import { accountFreshness, countdownText, snapshotFreshness, windowFreshness } from './freshness.js';
 import { exclusiveForUser, exclusivePortal, exclusiveSelect, exclusiveWithChange } from './exclusive.js';
 import { createWarningHistory, currentBudget, managedStopReason, renderPortalBudgets } from './budgets.js';
 import {
   esc, fmtDateTime, portalAccountModeMeta, grantStatusMeta, renderQuotaMini,
   createToaster, setBusy, portalHealthMeta, swapStatusMeta, fmtBytes, fmtDate,
-  copyText, USAGE_TZ, usageRange, usageTotals, fmtExactInt, fmtRatio, fmtDurationCompact,
-  renderUsageTrendChart, usageStateMeta, fmtPlan, toEpochMs,
+  USAGE_TZ, usageRange, usageTotals, fmtExactInt, fmtRatio,
+  renderUsageTrendChart, fmtPlan, toEpochMs,
 } from './format.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -23,7 +23,7 @@ const state = { epoch: 0, snap: null, selectedTenantId: '', context: null, scope
 const seenBudgetWarnings = createWarningHistory();
 const timeText = ms => new Date(ms).toLocaleTimeString('zh-CN', { hour12: false });
 let clock = createServerClock();
-let modal, toast, cli, tenantSelect, poller, shop, view = 'service';
+let modal, toast, tenantSelect, poller, shop, view = 'service';
 
 export function usageScope(epoch, source, tenant) {
   if (!tenant?.id || !source || (source.role !== 'platform' && source.tenantId !== tenant.id)) return null;
@@ -78,16 +78,6 @@ function startPortal() {
     dialog: $('#portal-modal'), title: $('#pm-title'), body: $('#pm-body'),
     foot: $('#pm-foot'), close: $('#pm-close'),
   }, { fallbackFocus: () => $('#btn-portal-refresh') });
-  cli = createCliEnrollHelper({ root: $('#cli-root'), clock: {
-    now: () => clock.now(), inBand: t => clock.inBand(t), uncertaintyMs: () => clock.uncertaintyMs(),
-  }, onChange() {
-    const generate = $('#cli-root [data-generate]');
-    if (!generate || generate.previousElementSibling?.classList.contains('field__hint')) return;
-    const instruction = document.createElement('p');
-    instruction.className = 'field__hint';
-    instruction.textContent = '注册码 10 分钟有效，仅在此处临时显示。收起后清空，请在目标设备单独输入。';
-    generate.before(instruction);
-  } });
   shop = createShop({ root: $('#portal-shop'), open: openModal, modal, toast, now: () => clock.now(), go: setPage, refresh: () => poller?.refresh(true) });
   $('#portal-nav').onclick = e => {
     const page = e.target.closest('[data-view]')?.dataset.view;
@@ -142,7 +132,6 @@ function startPortal() {
       poller.refresh(true);
       const s = state.scope;
       if (s && clock.now() - s.reportAt >= 60000) loadUsage(s);
-      if (s) loadDevices(s);
     }
   });
   boot();
@@ -152,10 +141,13 @@ function startPortal() {
 // looks at a customer sees only their services.
 function setPage(page) {
   view = page;
+  const nav = $('#portal-nav');
   for (const btn of document.querySelectorAll('#portal-nav [data-view]')) {
     const on = btn.dataset.view === page;
     btn.classList.toggle('is-active', on);
     if (on) btn.setAttribute('aria-current', 'page'); else btn.removeAttribute('aria-current');
+    // The row scrolls sideways on a phone.
+    if (on) nav.scrollLeft = btn.offsetLeft - nav.offsetLeft - 80;
   }
   $('#portal-service').hidden = page !== 'service';
   $('#portal-shop').hidden = page === 'service';
@@ -294,7 +286,7 @@ async function boot() {
     },
     onStatusChange(status) {
       const health = snapshotFreshness(status);
-      $('#sync-at').textContent = `${health.badge} · 最近更新 ${health.lastSyncedAt ? timeText(state.syncedAt) : '—'}`;
+      $('#sync-at').textContent = health.stale ? `${health.badge} · 最近更新 ${health.lastSyncedAt ? timeText(state.syncedAt) : '—'}` : '';
       $('#sync-warning').hidden = !health.banner;
       $('#sync-warning').textContent = health.banner;
     },
@@ -379,7 +371,6 @@ async function login(e) {
 async function logout(e) {
   const btn = e.currentTarget, epoch = state.epoch;
   if (modal.pending) return;
-  cli.close();
   poller.stop();
   openModal('退出登录', '', '', btn);
   const outcome = await modal.runPending((_, task) => api.logout({ signal: task.signal }),
@@ -398,16 +389,14 @@ function resetScope() {
   panels.delete($('#portal-history'));
   s?.controller.abort();
   s?.report.abort();
-  s?.devices.abort();
   s?.history.abort();
   clearTimeout(s?.timer);
   state.scope = null;
   if (s) $('#toast-region').replaceChildren();
   modal.forceClose();
-  cli.reset();
   for (const id of ['portal-content', 'portal-budgets', 'portal-history', 'pu-summary', 'pu-trend',
-    'pu-breakdown', 'pu-devices', 'pu-sub', 'check-result', 'snapshot-result']) $('#' + id).replaceChildren();
-  for (const id of ['portal-usage', 'portal-budgets', 'portal-history', 'cli-root']) $('#' + id).hidden = true;
+    'pu-breakdown', 'pu-sub', 'check-result', 'snapshot-result']) $('#' + id).replaceChildren();
+  for (const id of ['portal-usage', 'portal-budgets', 'portal-history']) $('#' + id).hidden = true;
   $('#btn-portal-refresh').disabled = false;
 }
 
@@ -419,7 +408,6 @@ async function manualRefresh() {
   s.refreshing = true;
   $('#btn-portal-refresh').disabled = true;
   loadUsage(s);
-  loadDevices(s);
   if (state.context.mode === 'pool_managed') loadHistory(s, s.offset);
   const check = $('#check-result');
   check.className = '';
@@ -567,8 +555,8 @@ async function startCustomer(snap) {
   if (!customer) return;
   const epoch = state.epoch, soon = await shop.reminders();
   if (epoch !== state.epoch || !soon.length) return;
-  $('#shop-notice').innerHTML = `<div class="banner__body">${soon.length === 1 ? `${esc(soon[0].name)} 将于 ${esc(fmtDateTime(soon[0].endsAt))} 到期` : `${soon.length} 个独享服务将在 3 天内到期`}，续期会保留剩余时间。
-    <button type="button" class="btn btn--sm">去续期</button></div>`;
+  $('#shop-notice').innerHTML = `<div class="banner__body">${soon.length === 1 ? `${esc(soon[0].name)} 将于 ${esc(fmtDateTime(soon[0].endsAt))} 到期` : `${soon.length} 个独享服务将在 3 天内到期`}
+    <button type="button" class="btn btn--sm">去续费</button></div>`;
   $('#shop-notice').hidden = false;
 }
 function render(snapshot = false) {
@@ -614,12 +602,10 @@ function render(snapshot = false) {
   }
   if (changed) {
     state.scope = { ...scope, controller: new AbortController(), report: createReportLoader(),
-      devices: createLatestRequest(), history: createLatestRequest(), offset: 0, days: 30, by: 'device',
+      history: createLatestRequest(), offset: 0, days: 30, by: 'device',
       reportAt: 0, switches: new Map() };
-    cli.setTenant(tenant.id);
-    $('#cli-root').hidden = $('#portal-usage').hidden = false;
+    $('#portal-usage').hidden = false;
     loadUsage(state.scope);
-    loadDevices(state.scope);
   }
   const s = state.scope;
   if (snapshot || changed) {
@@ -644,7 +630,6 @@ function render(snapshot = false) {
     }
     if (s.by === 'account' && s.visible !== visibleAccounts()) loadUsage(s);
     if (s.data && s.by === 'device') drawBreakdown(s);
-    if (s.collection) drawDevices(s);
   }
   drawContent(s);
   drawBudgets(s);
@@ -873,7 +858,7 @@ function drawContent(s) {
                 </div>
                 ${renderQuotaMini(a.quota, s.refreshing, clock, a.rateLimitResetAt)}
                 ${a.quotaUpdatedAt ? `<div class="cell-sub">上次查额 ${fmtDateTime(a.quotaUpdatedAt)}</div>` : ''}
-                <div class="cell-sub">${a.dispatchMode === 'lease' ? '仅此设备使用，换机前需归还' : '可共享'}${reason ? ' · ' + esc(reason) : ''}</div>
+                <div class="cell-sub">${a.dispatchMode === 'lease' ? '仅此设备使用，停用后账号会空出来' : '可共享'}${reason ? ' · ' + esc(reason) : ''}</div>
                 <div class="acc-tile__foot">
                   <span class="acc-tile__pool" title="所属号池有效期">${esc(a.poolName)} · ${esc(countdownText(a.availableUntil, clock))}</span>
                   <button type="button" class="btn btn--sm" data-p-assign="${esc(a.id)}" ${reason ? 'disabled' : ''}>分配</button>
@@ -912,8 +897,8 @@ function drawContent(s) {
                 </td>
                 <td>
                   <div class="row-actions">
-                    ${g.kind === 'share' ? `<button type="button" class="btn btn--sm" data-p-rotate="${esc(g.id)}" ${g.canRotate && rules[g.accountId]?.canSwapOut ? '' : 'disabled'}>换号</button>` : ''}
-                    <button type="button" class="btn btn--ghost-danger btn--sm" data-p-release="${esc(g.id)}">${g.status === 'returning' ? '再次通知归还' : g.kind === 'lease' ? '归还' : '收回'}</button>
+                    ${!rented(g) ? `<button type="button" class="btn btn--sm" data-p-rotate="${esc(g.id)}" ${g.canRotate && rules[g.accountId]?.canSwapOut ? '' : 'disabled'}>换号</button>` : ''}
+                    <button type="button" class="btn btn--ghost-danger btn--sm" data-p-release="${esc(g.id)}">${g.status === 'returning' ? '再次通知归还' : rented(g) ? '归还' : '收回'}</button>
                   </div>
                 </td>
               </tr>`).join('')}
@@ -927,7 +912,6 @@ function drawContent(s) {
       <div class="panel__head">
         <h2 class="panel__title">设备</h2>
       </div>
-      ${showExclusive ? '<div class="empty__desc exclusive-notice">每台电脑可以使用不同的账号。已上号的电脑会自动更换，离线时等联网后更换。未上号的电脑请在客户端点击「一键上号」。</div>' : ''}
       ${snap.devices.length === 0
         ? `<div class="empty">
             <div class="empty__title">暂无设备</div>
@@ -980,8 +964,8 @@ function exclusiveDetail(d, s) {
   if (change && change.id !== d.exclusiveCurrentId) s.switches.delete(d.id);
   const reason = d.exclusiveLastSwitchReason
     ? d.exclusiveLastSwitchReason + (d.exclusiveLastSwitchAt ? ' · ' + fmtDateTime(d.exclusiveLastSwitchAt) : '')
-    : s.switches.has(d.id) ? '手动选择 · ' + change.at : '暂无切换记录';
-  return `<div class="cell-sub">${d.exclusiveConfirmedAt ? '上次确认 ' + fmtDateTime(d.exclusiveConfirmedAt) + ' · ' : ''}最近切换原因 · ${esc(reason)}</div>`;
+    : s.switches.has(d.id) ? '手动选择 · ' + change.at : '';
+  return reason && `<div class="cell-sub">最近切换原因 · ${esc(reason)}</div>`;
 }
 
 function renderQuotaCards({ tenant, devices, grants }, compact) {
@@ -990,13 +974,17 @@ function renderQuotaCards({ tenant, devices, grants }, compact) {
   const recent = active.filter(d => d.online && !d.hosting).length;
   const counts = grantCounts(grants.filter(g => !g.pending));
   const pending = grants.filter(g => g.pending).length;
+  const revoked = devices.filter(d => d.status === 'revoked').length;
+  const top = (label, value) => `<div class="quota-card__top"><span class="quota-card__label">${label}</span>
+      <span class="quota-card__num">${value}</span></div>`;
+  const rest = [counts.standby && `待命 ${counts.standby}`, counts.returning && `归还中 ${counts.returning}`, pending && `待核对 ${pending}`].filter(Boolean);
   return `<section class="quota-cards">
     <div class="quota-card">${renderDeviceCapacity(active.length, tenant.maxDevices)}
-      <div class="quota-card__hint">已吊销 ${devices.filter(d => d.status === 'revoked').length} 台</div></div>
-    <div class="quota-card">托管已连接 ${hosting} 台
-      <div class="quota-card__hint">最近 45 秒有联系，未托管 ${recent} 台</div></div>
-    ${compact ? '' : `<div class="quota-card">生效授权 ${counts.active} 项
-      <div class="quota-card__hint">未结束 ${counts.total} · 待命 ${counts.standby} · 归还中 ${counts.returning}${pending ? ' · 待核对 ' + pending : ''}</div></div>`}
+      ${revoked ? `<div class="quota-card__hint">已吊销 ${revoked} 台</div>` : ''}</div>
+    <div class="quota-card">${top('托管已连接', hosting)}
+      <div class="quota-card__hint"><span class="dot ${hosting ? 'dot--online' : 'dot--offline'}"></span>${recent ? `另有 ${recent} 台最近 45 秒有联系，未托管` : hosting ? '设备在线' : '暂无在线设备'}</div></div>
+    ${compact ? '' : `<div class="quota-card">${top('生效授权', counts.active)}
+      <div class="quota-card__hint">${rest.join(' · ') || `未结束 ${counts.total}`}</div></div>`}
   </section>`;
 }
 
@@ -1339,33 +1327,46 @@ async function saveExclusive(control) {
   else if (!outcome.uncertain) modal.announce('保存失败，已恢复原选择。' + outcome.error.message);
 }
 
-export function downloadHTML(rel, hint, origin) {
+export function downloadHTML(rel, hint) {
   const targets = resolveDownloadTargets(rel, hint);
+  const mac = t => t.platform === 'macos';
+  const name = t => mac(t) ? 'macOS' : t.arch === 'arm64' ? 'Windows ARM64' : 'Windows x64';
+  if (!targets.length) {
+    return `<div class="dl"><div class="empty dl-empty">
+      <span class="dl-empty__icon" aria-hidden="true"><svg class="icon"><use href="#i-laptop"></use></svg></span>
+      <div class="empty__title">暂无可验证的安装包，请联系管理员</div></div></div>`;
+  }
+  const published = rel.publishedAt ? ` · ${esc(fmtDate(rel.publishedAt))} 发布` : '';
   const cards = targets.map((target, i) => {
-    const label = target.platform === 'macos' ? 'macOS · Apple Silicon / Intel' :
-      target.arch === 'arm64' ? 'Windows ARM64' : 'Windows x64 · Intel / AMD';
-    return `<section class="dl-section">
-      <h3>${label}</h3>
-      <div class="dl-hero__meta">v${esc(target.version)} · ${esc(target.filename)} · ${fmtBytes(target.size)}</div>
-      <a class="btn btn--primary btn--block" href="${esc(target.href)}" download>下载 ${label}</a>
-      <div class="field__hint">${esc(target.updateHint)}</div>
-      <div class="dl-sha"><span class="dl-label">SHA-256</span>
-        <code tabindex="0" id="digest-${i}" class="dl-sha__value mono">${target.sha256}</code>
-        <button type="button" class="btn btn--sm" data-copy-id="digest-${i}" aria-label="复制 ${label} SHA-256">复制</button>
-      </div></section>`;
+    const ext = target.filename.split('.').pop().toLowerCase();
+    return `<section class="dl-target" data-dl-target="${i}" aria-label="${name(target)}" ${i ? 'hidden' : ''}>
+      <div class="dl-hero">
+        <span class="brand-mark brand-mark--lg" aria-hidden="true"><svg class="brand-mark__glyph"><use href="#i-brand"></use></svg></span>
+        <div class="dl-hero__text">
+          <div class="dl-hero__title">Oliver ACCTS for ${name(target)}</div>
+          <div class="dl-hero__badges"><span class="badge badge--brand num">v${esc(target.version)}</span>
+            <span class="badge badge--neutral">${mac(target) ? 'Apple Silicon / Intel 通用版' : target.arch === 'arm64' ? 'ARM64' : 'Intel / AMD'}</span></div>
+          <div class="dl-hero__meta num">${fmtBytes(target.size)}${published}</div>
+        </div>
+      </div>
+      <a class="btn btn--primary btn--lg btn--block" href="${esc(target.href)}" download>
+        <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg><span>下载 ${name(target)} (.${esc(ext)})</span></a>
+      ${rel.notes ? `<div class="dl-section"><div class="dl-label">更新说明</div><p class="dl-notes">${esc(rel.notes)}</p></div>` : ''}
+      <ol class="dl-steps">
+        <li>${mac(target) ? '打开安装包，将应用拖入「应用程序」' : ext === 'zip' ? '解压下载的文件，运行 OliverACCTS.exe' : '双击下载的文件，按提示安装'}</li>
+        <li>打开后使用当前账号密码登录</li>
+      </ol>
+    </section>`;
   });
   return `<div class="dl">
-    <div class="dl-section">桌面登录前请核对服务站点
-      <code tabindex="0" id="dl-origin">${esc(origin)}</code>
-      <button type="button" class="btn btn--sm" data-copy-id="dl-origin">复制站点地址</button></div>
-    ${cards.join('') || '<p>暂无可验证的安装包，请联系管理员。</p>'}
-    ${cards.length ? '<p class="field__hint">请按系统和芯片选择。macOS 打开安装包，将应用拖入「应用程序」。Windows 请先解压 ZIP 或运行安装程序。安装后使用当前账号密码登录。若文件已下架，请重新打开窗口核对版本与摘要。</p>' : ''}
-    ${rel?.notes ? `<section class="dl-section"><h3>更新说明 ${esc(fmtDate(rel.publishedAt))}</h3><p class="dl-notes">${esc(rel.notes)}</p></section>` : ''}
+    ${targets.length > 1 ? `<div class="segmented dl-options" role="group" aria-label="选择系统与架构">${targets.map((t, i) =>
+      `<button type="button" class="segmented__item${i ? '' : ' is-active'}" data-dl-index="${i}" aria-pressed="${!i}">${name(t)}</button>`).join('')}</div>` : ''}
+    ${cards.join('')}
   </div>`;
 }
 
 async function openDownloadModal(trigger) {
-  const task = openModal('客户端下载', '<p>正在获取版本信息…</p>', '', trigger, { compact: true });
+  const task = openModal('客户端下载', '<div class="dl-loading muted">正在获取版本信息…</div>', '', trigger, { compact: true });
   if (!task) return;
   const ua = navigator.userAgentData;
   const hint = { platform: ua?.platform || navigator.platform, userAgent: navigator.userAgent };
@@ -1380,20 +1381,15 @@ async function openDownloadModal(trigger) {
   }
   modal.update(task, () => {
     const body = $('#pm-body');
-    body.innerHTML = downloadHTML(rel, hint, window.location.origin);
-    for (const button of body.querySelectorAll('[data-copy-id]')) {
-      button.onclick = async () => {
-        const copy = modal.nextTask();
-        if (!copy) return;
-        const el = $('#' + button.dataset.copyId, body);
-        const ok = await copyText(el.textContent).catch(() => false);
-        modal.update(copy, () => {
-          modal.announce(ok ? '已复制' : '复制失败，请手动复制所选内容。', copy);
-          if (!ok) {
-            el.focus();
-            window.getSelection()?.selectAllChildren(el);
-          }
-        });
+    body.innerHTML = downloadHTML(rel, hint);
+    const options = [...body.querySelectorAll('[data-dl-index]')];
+    for (const option of options) {
+      option.onclick = () => {
+        for (const el of options) {
+          el.classList.toggle('is-active', el === option);
+          el.setAttribute('aria-pressed', String(el === option));
+        }
+        for (const el of body.querySelectorAll('[data-dl-target]')) el.hidden = el.dataset.dlTarget !== option.dataset.dlIndex;
       };
     }
   });
@@ -1404,7 +1400,6 @@ function usageClick(e) {
   const btn = e.target.closest('button');
   if (!btn || !s) return;
   const { puRange, puBy, retry } = btn.dataset;
-  if (retry === 'devices') return loadDevices(s);
   if (!puRange && !puBy && retry !== 'report') return;
   const days = Number(puRange) || s.days, by = puBy || s.by;
   if (days === s.days && by === s.by && (s.loadingReport || s.data)) return;
@@ -1430,21 +1425,21 @@ function loadUsage(s) {
   s.loadingReport = true;
   const trend = $('#pu-trend');
   const open = $('details', trend)?.open;
-  $('#pu-sub').textContent = `近 ${s.days} 个自然日 · 北京时间 · 正在读取…`;
+  $('#pu-sub').textContent = '正在读取…';
   for (const el of [$('#pu-summary'), trend, $('#pu-breakdown')]) el.replaceChildren();
   s.report.load(s, s.days, s.by, clock.now(), (data, buckets) => {
     s.reportAt = clock.now();
     s.loadingReport = false;
     if (data.available === false) {
       s.data = null;
-      $('#pu-sub').textContent = `近 ${s.days} 天 · 统计暂不可用`;
+      $('#pu-sub').textContent = '';
       $('#pu-summary').innerHTML = usageSummaryHTML(data);
       trend.replaceChildren();
       $('#pu-breakdown').replaceChildren();
       return;
     }
     s.data = data;
-    $('#pu-sub').textContent = `${buckets[0]} 至 ${buckets.at(-1)} · 北京时间 · 更新于 ${timeText(s.reportAt)}（本地）`;
+    $('#pu-sub').textContent = `${buckets[0]} 至 ${buckets.at(-1)}`;
     $('#pu-summary').innerHTML = usageSummaryHTML(data);
     const daily = data.daily.length ? data.daily : [{ bucket: buckets[0] }];
     trend.innerHTML = renderUsageTrendChart(daily, { buckets, granularity: 'day', showEstimated: true });
@@ -1453,7 +1448,7 @@ function loadUsage(s) {
   }, err => {
     s.loadingReport = false;
     s.data = null;
-    $('#pu-sub').textContent = `近 ${s.days} 天 · 报表读取失败`;
+    $('#pu-sub').textContent = '';
     $('#pu-summary').innerHTML = retryHTML('report', err);
     trend.replaceChildren();
     $('#pu-breakdown').replaceChildren();
@@ -1464,17 +1459,16 @@ export function usageSummaryHTML({ summary, enabled, available }) {
   // Zeros would read as a real measurement.
   if (available === false) return retryHTML('report', new Error('用量统计暂不可用，已记录的数据不受影响，请稍后重试。'));
   const f = usageTotals(summary.formal);
-  const e = usageTotals(summary.estimated);
   const cell = (label, value, hint) => `<div class="quota-card">
     <div class="quota-card__top"><span class="quota-card__label">${label}</span>
       <span class="quota-card__num">${fmtExactInt(value)}</span></div>
     <span class="quota-card__hint">${hint}</span></div>`;
   return `<section class="quota-cards usage-portal__cards">
-      ${cell('正式总 Token', f.observedTotal, '输入 + 输出')}
+      ${cell('正式总 Token', f.observedTotal, '')}
       ${cell('输入', f.input, `非缓存 ${fmtExactInt(f.nonCachedInput)} · 缓存读取 ${fmtExactInt(f.cachedInput)} · 缓存写入 ${fmtExactInt(f.cacheWriteInput)}`)}
       ${cell('输出', f.output, `含推理 ${fmtExactInt(f.reasoningOutput)}`)}
-      ${cell('请求次数', f.eventCount, enabled === false ? '平台已暂停统计' : '已验证归属的请求')}
-    </section><p class="field__hint">旧版估算另列 · ${fmtExactInt(e.observedTotal)} Token · ${fmtExactInt(e.eventCount)} 次请求，不计入正式总数。</p>`;
+      ${cell('请求次数', f.eventCount, enabled === false ? '平台已暂停统计' : '')}
+    </section>`;
 }
 
 function drawBreakdown(s) {
@@ -1504,56 +1498,6 @@ function drawBreakdown(s) {
   if (table) {
     table.scrollLeft = scroll;
     if (focused) table.focus({ preventScroll: true });
-  }
-}
-
-async function loadDevices(s) {
-  const token = s.devices.next(s.key);
-  const root = $('#pu-devices');
-  root.setAttribute('aria-busy', 'true');
-  if (!s.collection) root.textContent = '正在读取采集状态…';
-  try {
-    const result = await api.usageDevices({ tenantId: s.tenantId }, { signal: token.signal });
-    if (!s.devices.isCurrent(token)) return;
-    s.collection = new Map(result.devices.filter(d => d.tenantId === s.tenantId).map(d => [d.deviceId, d]));
-    drawDevices(s);
-  } catch (err) {
-    if (!s.devices.isCurrent(token)) return;
-    s.collection = null;
-    root.innerHTML = retryHTML('devices', err);
-  } finally {
-    if (s.devices.isCurrent(token)) root.setAttribute('aria-busy', 'false');
-  }
-}
-
-export function deviceChip(device, devices, row) {
-  const revoked = device.status === 'revoked' || row?.collectionState === 'revoked';
-  const meta = usageStateMeta(revoked ? '已吊销' : row?.collectionState || (row?.lastSyncAt ? '已同步，未报状态' : '暂无记录'));
-  const reported = row?.statusReportedAt;
-  const number = value => value == null ? '—' : fmtExactInt(value);
-  return `<article class="usage-device-chip">
-    <div class="usage-device-chip__head"><span class="cell-main">${esc(formatDeviceLabel(device, devices))}</span>
-      <span class="badge ${meta.cls}">${esc(meta.label)}</span></div>
-    ${row ? `<div class="cell-sub">最后同步 ${fmtDateTime(row.lastSyncAt)} · 状态上报 ${reported ? fmtDateTime(reported) : '时间未知'}</div>
-      <details data-device="${esc(device.id)}"><summary>上次报告覆盖的 24 小时 · ${reported ? fmtDurationCompact(row.coveredSeconds24h) : '未知'}</summary>
-      <p>采集器 ${esc(row.collectorVersion || '—')} · 未托管 ${number(row.gapNotManagedMin)} 分钟 · 客户端离线 ${number(row.gapAgentDownMin)} 分钟</p>
-      <p>超长行 ${number(row.oversizeLines)} · 未知格式 ${number(row.unknownFormat)} · 队列丢弃 ${number(row.droppedOutbox)}（诊断计数，不能直接换算为请求数）</p></details>` : ''}
-    </article>`;
-}
-
-function drawDevices(s) {
-  const root = $('#pu-devices');
-  const devices = state.context.devices;
-  const html = devices.length ? `<div class="usage-device-list">${devices.map(d =>
-    deviceChip(d, devices, s.collection.get(d.id))).join('')}</div>` : '暂无登记设备';
-  if (s.devicesHTML === html && root.firstElementChild?.classList.contains('usage-device-list')) return;
-  s.devicesHTML = html;
-  const open = new Set([...root.querySelectorAll('details[open]')].map(el => el.dataset.device));
-  const focus = document.activeElement.closest?.('details[data-device]')?.dataset.device;
-  root.innerHTML = html;
-  for (const el of root.querySelectorAll('details')) {
-    el.open = open.has(el.dataset.device);
-    if (el.dataset.device === focus) $('summary', el).focus({ preventScroll: true });
   }
 }
 

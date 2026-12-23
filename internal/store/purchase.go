@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -25,7 +26,20 @@ type TopupPurchase struct {
 	Status    string `json:"status"`
 	OrderID   string `json:"orderId,omitempty"`
 	Reason    string `json:"reason,omitempty"`
+
+	terms purchaseTerms // only set to create a payment
 }
+
+// purchaseTerms are the parts of a product that make up an order, besides its
+// price.
+type purchaseTerms struct {
+	name, effect, plan string
+	days, rebateBP     int64
+	groupID, groupName string
+}
+
+// errPurchaseFault says that a payment is fine, but not what it was meant to buy.
+var errPurchaseFault = errors.New("付款后下单失败")
 
 func (p *TopupPurchase) same(q *TopupPurchase) bool {
 	if p == nil || q == nil {
@@ -47,46 +61,50 @@ func (s *Store) CreatePurchase(tenant, provider string, amount int64, in OrderRe
 		return Topup{}, err
 	}
 	if !known {
-		name, err := s.tryPurchase(tenant, amount, in)
-		if err != nil {
+		var err error
+		if buy.terms, err = s.tryPurchase(tenant, amount, in); err != nil {
 			return Topup{}, err
 		}
-		buy.Name = name
+		buy.Name = buy.terms.name
 	}
 	return s.createTopup(tenant, provider, amount, in.Idem, buy)
 }
 
 // tryPurchase places the order as if the money were there and undoes it, so
 // nobody pays for something that would be refused afterwards.
-func (s *Store) tryPurchase(tenant string, amount int64, in OrderRequest) (string, error) {
+func (s *Store) tryPurchase(tenant string, amount int64, in OrderRequest) (v purchaseTerms, err error) {
 	s.exclusiveMu.Lock()
 	defer s.exclusiveMu.Unlock()
 	tx, err := s.db.Begin()
 	if err != nil {
-		return "", err
+		return v, err
 	}
 	defer s.rollbackTx(tx)
 	set, err := shopSettings(tx)
 	if err != nil {
-		return "", err
+		return v, err
 	}
 	w, err := walletTx(tx, tenant)
 	if err != nil {
-		return "", err
+		return v, err
 	}
 	short := in.Price - w.Cash - w.Bonus
 	if short <= 0 {
-		return "", conflict("balance_enough", "余额已足够，请直接用余额付款")
+		return v, conflict("balance_enough", "余额已足够，请直接用余额付款")
 	}
 	if amount != max(short, set.TopupMin) {
-		return "", conflict("amount_changed", "余额已变化，请重新确认付款金额")
+		return v, conflict("amount_changed", "余额已变化，请重新确认付款金额")
 	}
 	if _, err = moveWalletTx(tx, walletMove{tenant: tenant, kind: "topup", ref: "try", actor: "system", cash: amount}, s.Now().Unix()); err != nil {
-		return "", err
+		return v, err
 	}
 	in.Idem = "topup:try"
 	o, _, err := s.placeOrderTx(tx, tenant, in)
-	return o.Name, err
+	if err != nil {
+		return v, err
+	}
+	v = purchaseTerms{name: o.Name, effect: o.Effect, plan: o.Plan, days: o.Days, rebateBP: o.rebateBP, groupName: o.GroupName}
+	return v, tx.QueryRow(`SELECT group_id FROM shop_orders WHERE id=?`, o.ID).Scan(&v.groupID)
 }
 
 // SettlePurchases places the orders whose payment has arrived. Everything is
@@ -129,33 +147,58 @@ func (s *Store) settlePurchase(no string) error {
 	if err != nil {
 		return err
 	}
+	delivered, err := s.settleTx(tx, t)
+	if err != nil {
+		return err
+	}
+	return s.commitOrder(tx, t.TenantID, delivered)
+}
+
+// settleTx places the order that a credited payment was meant for, or notes why
+// it cannot be. The money is in the wallet either way. An error means neither.
+func (s *Store) settleTx(tx *sql.Tx, t Topup) (delivered bool, err error) {
 	p := t.Purchase
 	if t.Status != TopupPaid || p == nil || p.Status != PurchaseWaiting {
-		return nil
+		return false, nil
+	}
+	in := OrderRequest{ProductID: p.ProductID, ParentID: p.ParentID, Price: p.Price, Idem: "topup:" + t.No}
+	v := purchaseTerms{name: p.Name}
+	if err = tx.QueryRow(`SELECT effect,plan,days,rebate_bp,group_id,group_name FROM topup_purchases WHERE topup_no=?`, t.No).
+		Scan(&v.effect, &v.plan, &v.days, &v.rebateBP, &v.groupID, &v.groupName); err != nil {
+		return false, err
+	}
+	if _, err = tx.Exec(`SAVEPOINT purchase`); err != nil {
+		return false, err
 	}
 	var o Order
-	var delivered bool
-	if s.Now().Unix() > t.created+topupTTL+purchaseGrace {
+	switch {
+	case v.effect == EffectRenew:
+		// Paid in time is in time, whatever happened to the product or how
+		// long this took.
+		in.terms, in.paid = &v, t.paid
+		o, delivered, err = s.placeOrderTx(tx, t.TenantID, in)
+	case p.ParentID != "":
+		err = conflict("terms_unknown", "商品在付款后有变动，没有自动续费")
+	case s.Now().Unix() > t.created+topupTTL+purchaseGrace:
 		err = conflict("paid_late", "付款到账太晚，没有自动下单")
-	} else {
-		o, delivered, err = s.placeOrderTx(tx, t.TenantID, OrderRequest{ProductID: p.ProductID, ParentID: p.ParentID, Price: p.Price, Idem: "topup:" + no})
+	default:
+		o, delivered, err = s.placeOrderTx(tx, t.TenantID, in)
 	}
 	if err == nil {
-		if err = requireOne(tx.Exec(`UPDATE topup_purchases SET status='placed',order_id=? WHERE topup_no=? AND status='waiting'`, o.ID, no)); err != nil {
-			return err
-		}
-		return s.commitOrder(tx, t.TenantID, delivered)
-	}
-	if DenialCode(err) == "shop_paused" {
-		return nil // tried again after maintenance
+		return delivered, requireOne(tx.Exec(`UPDATE topup_purchases SET status='placed',order_id=? WHERE topup_no=? AND status='waiting'`, o.ID, t.No))
 	}
 	reason, final := refusal(err)
 	if !final {
-		return err
+		return false, err
 	}
-	s.rollbackTx(tx)
-	_, err = s.db.Exec(`UPDATE topup_purchases SET status='failed',reason=? WHERE topup_no=? AND status='waiting'`, reason, no)
-	return err
+	if _, e := tx.Exec(`ROLLBACK TO purchase`); e != nil {
+		return false, e
+	}
+	s.takeGrantActivity(tx) // of the attempt
+	if DenialCode(err) == "shop_paused" {
+		return false, nil // tried again after maintenance
+	}
+	return false, requireOne(tx.Exec(`UPDATE topup_purchases SET status='failed',reason=? WHERE topup_no=? AND status='waiting'`, reason, t.No))
 }
 
 // refusal separates a clear no, which leaves the money in the wallet, from a

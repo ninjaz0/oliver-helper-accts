@@ -36,7 +36,7 @@ func TestPoolDeleteConfirmationAndVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 5, PoolIDs: []string{p}}, "platform_key"); err != nil {
+	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 5, Pools: []store.TenantPoolInput{{PoolID: p}}}, "platform_key"); err != nil {
 		t.Fatal(err)
 	}
 	e.shareGrant(t, account, e.device.ID)
@@ -63,14 +63,17 @@ func TestPoolDeleteConfirmationAndVersion(t *testing.T) {
 	}
 	tenant := e.tenantSession(t, e.tenant)
 	e.web(t, tenant, "GET", path+"/delete-preview", 403)
-	controlRequest(t, e.gatewayFixture, "admin-session", "PATCH", path, map[string]any{"name": "preview", "expectedVersion": num(preview["version"]) + 1}, 409)
+	for _, body := range []map[string]any{{"name": "preview"}, {"name": "preview", "expectedVersion": 1}, {"name": "preview", "expectedDigest": preview["impactDigest"]}} {
+		controlRequest(t, e.gatewayFixture, "admin-session", "PATCH", path, body, 400)
+	}
+	controlRequest(t, e.gatewayFixture, "admin-session", "PATCH", path, map[string]any{"name": "preview", "expectedDigest": preview["impactDigest"], "expectedVersion": num(preview["version"]) + 1}, 409)
 	for _, query := range []string{"", "?expectedDigest=stale"} {
 		out := controlRequest(t, e.gatewayFixture, "admin-session", "DELETE", path+query, nil, 409)
 		if out["code"] != "pool_impact_confirm_required" || out["impact"] == nil {
 			t.Fatal(out)
 		}
 	}
-	out := controlRequest(t, e.gatewayFixture, "admin-session", "DELETE", path, map[string]any{"expectedDigest": preview["impactDigest"]}, 200)
+	out := controlRequest(t, e.gatewayFixture, "admin-session", "DELETE", path+"?expectedDigest="+preview["impactDigest"].(string), nil, 200)
 	if out["ok"] != true || out["impact"] == nil {
 		t.Fatal(out)
 	}
@@ -83,11 +86,12 @@ func TestTenantUnbindWithReviewedImpact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, PoolIDs: []string{p}}, "platform_key"); err != nil {
+	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, Pools: []store.TenantPoolInput{{PoolID: p}}}, "platform_key"); err != nil {
 		t.Fatal(err)
 	}
 	preview := "/api/tenants/" + e.tenant + "/pools/" + p + "/unbind-preview"
 	digest := e.call(t, preview, nil, 200)["impactDigest"]
+	controlRequest(t, e.gatewayFixture, "admin-session", "PATCH", "/api/tenants/"+e.tenant, map[string]any{"name": "UsageT1", "maxDevices": 5, "pools": []any{}}, 409)
 	edit := map[string]any{"name": "UsageT1", "maxDevices": 5, "pools": []any{}, "unbindDigests": map[string]any{p: digest}}
 	controlRequest(t, e.gatewayFixture, "admin-session", "PATCH", "/api/tenants/"+e.tenant, edit, 200)
 	e.call(t, preview, nil, 404)
@@ -140,27 +144,13 @@ func TestPortalCheckIsolationAndDBErrors(t *testing.T) {
 	e.web(t, session, "GET", "/api/auth/me", 200)
 }
 
-func TestHealthAndEnrollmentBoundaries(t *testing.T) {
+func TestHealthAndKeySession(t *testing.T) {
 	f := newGatewayFixture(t, nil)
 	if out := f.call(t, "/api/auth/me", nil, 200); out["actor"] != "platform_key" || out["selfTenantId"] != "" {
 		t.Fatal(out)
 	}
-	for _, ep := range []string{"", "https://localhost:8788", "https://0.0.0.0:8788", "https://[::1]:8788", "https://127.0.0.1:8788"} {
-		f.agentEndpoint = ep
-		out := f.call(t, "/api/codes", map[string]string{"tenantId": f.device.TenantID}, 200)
-		if out["agentCommand"] != "" || out["agentCommandReason"] == "" {
-			t.Fatal("unexpected command for", ep)
-		}
-	}
 	if out := f.call(t, "/healthz", nil, 200); out["ok"] != true || out["usageHealthy"] != false || out["usageError"] == "" {
 		t.Fatal(out)
-	}
-	res, err := f.agent.Client().Post(f.agent.URL+"/agent/v1/reports", "application/json", strings.NewReader("{}"))
-	if res != nil {
-		res.Body.Close()
-	}
-	if err == nil || !strings.Contains(err.Error(), "certificate") {
-		t.Fatalf("dedicated mTLS did not reject missing certificate: %v", err)
 	}
 }
 
@@ -207,7 +197,7 @@ func TestWebBudgetVisibilityAndBaseline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 5, PoolIDs: []string{p}}, "platform_key"); err != nil {
+	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 5, Pools: []store.TenantPoolInput{{PoolID: p}}}, "platform_key"); err != nil {
 		t.Fatal(err)
 	}
 	for token, q := range map[string]string{"admin-session": "?view=customer&tenantId=" + e.tenant, tenant: ""} {

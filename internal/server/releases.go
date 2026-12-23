@@ -1,7 +1,6 @@
 package server
 
 import (
-	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -30,9 +29,6 @@ const noReleaseMsg = "暂无可下载的客户端版本"
 func (s *Server) registerReleaseRoutes(mux *http.ServeMux) {
 	host := &releaseHost{Server: s, verified: make(map[string]verifiedObject)}
 	mux.HandleFunc("GET /api/releases/latest", host.handleReleaseLatest)
-	mux.HandleFunc("GET /downloads/latest.dmg", host.latestInstaller("dmg"))
-	mux.HandleFunc("GET /downloads/latest-windows-amd64", host.latestInstaller("amd64"))
-	mux.HandleFunc("GET /downloads/latest-windows-arm64", host.latestInstaller("arm64"))
 	mux.HandleFunc("GET /downloads/{subpath...}", host.handleDownload)
 }
 
@@ -104,9 +100,6 @@ func loadRelease(root *os.Root) (update.ReleaseManifest, error) {
 	if err := m.Validate(); err != nil {
 		return m, err
 	}
-	if a := m.DMG; a != nil && (!strings.HasSuffix(a.Filename, ".dmg") || a.Filename == "latest.dmg") {
-		return m, update.ErrInvalidManifest
-	}
 	if len(m.Objects()) == 0 {
 		return m, errors.New("empty release manifest")
 	}
@@ -176,21 +169,7 @@ func (s *releaseHost) verify(f *os.File, obj update.ReleaseObject) (os.FileInfo,
 	if strings.HasPrefix(obj.Name, "files/") {
 		immutable = obj.Name == "files/"+sum+".gz" || obj.SHA256 != ""
 		if !immutable {
-			// After a legacy release rotates out we know only the plain
-			// digest. Verify it but revalidate the compressed bytes on reuse.
-			zr, err := gzip.NewReader(f)
-			if err != nil {
-				return nil, "", false, err
-			}
-			defer zr.Close()
-			h := sha256.New()
-			n, err := io.Copy(h, io.LimitReader(zr, update.MaxDeltaTarget+1))
-			if err != nil || n > update.MaxDeltaTarget || obj.Name != "files/"+hex.EncodeToString(h.Sum(nil))+".gz" {
-				return nil, "", false, fmt.Errorf("invalid gzip object: %s", obj.Name)
-			}
-			if _, err := f.Seek(0, io.SeekStart); err != nil {
-				return nil, "", false, err
-			}
+			return nil, "", false, fmt.Errorf("invalid gzip object: %s", obj.Name)
 		}
 	}
 	return fi, sum, immutable, nil
@@ -233,35 +212,6 @@ func (s *releaseHost) handleReleaseLatest(w http.ResponseWriter, r *http.Request
 	w.Write(append(raw, '\n'))
 }
 
-func (s *releaseHost) latestInstaller(platform string) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		root := s.openRoot(w)
-		if root == nil {
-			return
-		}
-		defer root.Close()
-		m, err := loadRelease(root)
-		if err != nil {
-			releaseError(w, err)
-			return
-		}
-		var a *update.WindowsArtifact
-		if platform == "dmg" {
-			a = (*update.WindowsArtifact)(m.DMG)
-		} else if m.Windows != nil {
-			a = m.Windows.AMD64
-			if platform == "arm64" {
-				a = m.Windows.ARM64
-			}
-		}
-		if a == nil {
-			releaseError(w, fs.ErrNotExist)
-			return
-		}
-		s.serveReleaseFile(w, r, root, update.ReleaseObject{Name: a.Filename, SHA256: a.SHA256, Size: a.Size}, true)
-	}
-}
-
 func (s *releaseHost) handleDownload(w http.ResponseWriter, r *http.Request) {
 	name, ok := allowedReleasePath(r.PathValue("subpath"))
 	if !ok {
@@ -283,11 +233,11 @@ func (s *releaseHost) handleDownload(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	s.serveReleaseFile(w, r, root, obj, false)
+	s.serveReleaseFile(w, r, root, obj)
 }
 
 func allowedReleasePath(rel string) (string, bool) {
-	if rel == "" || strings.ContainsAny(rel, "\\\x00") || path.Clean(rel) != rel || strings.HasPrefix(rel, "/") {
+	if rel == "" || strings.EqualFold(rel, "latest.dmg") || strings.ContainsAny(rel, "\\\x00") || path.Clean(rel) != rel || strings.HasPrefix(rel, "/") {
 		return "", false
 	}
 	parts := strings.Split(rel, "/")
@@ -306,7 +256,7 @@ func allowedReleasePath(rel string) (string, bool) {
 	return rel, true
 }
 
-func (s *releaseHost) serveReleaseFile(w http.ResponseWriter, r *http.Request, root *os.Root, obj update.ReleaseObject, alias bool) {
+func (s *releaseHost) serveReleaseFile(w http.ResponseWriter, r *http.Request, root *os.Root, obj update.ReleaseObject) {
 	name := obj.Name
 	f, err := openRegular(root, name)
 	if err != nil {
@@ -322,7 +272,8 @@ func (s *releaseHost) serveReleaseFile(w http.ResponseWriter, r *http.Request, r
 		releaseError(w, err)
 		return
 	}
-	stream := &releaseStream{ResponseWriter: w, controller: http.NewResponseController(w), immutable: immutable && !alias}
+	stream := &releaseStream{ResponseWriter: w, controller: http.NewResponseController(w), immutable: immutable,
+		until: time.Now().Add(downloadStall + time.Duration(fi.Size()/downloadRate)*time.Second)}
 	if update.IsWindowsArtifactName(name) || strings.HasSuffix(name, ".dmg") {
 		stream.attachment = name
 	}
@@ -341,13 +292,18 @@ func (s *releaseHost) serveReleaseFile(w http.ResponseWriter, r *http.Request, r
 	default:
 		w.Header().Set("Content-Type", "application/octet-stream")
 	}
-	mod := fi.ModTime()
-	// Two releases can share the same Last-Modified second.
-	if alias {
-		mod = time.Time{}
-	}
-	http.ServeContent(stream, r, "", mod, f)
+	http.ServeContent(stream, r, "", fi.ModTime(), f)
 }
+
+const (
+	// downloadStall is how long one piece may take. The proxy in front reads
+	// some megabytes ahead and then nothing until a slow user has taken most of
+	// them, so this is far more than the limit of the other requests.
+	downloadStall = 10 * time.Minute
+	// downloadRate, in bytes per second, is the slowest download that may go on
+	// to its end. Nobody can hold a connection longer than that takes.
+	downloadRate = 8 << 10
+)
 
 // ServeContent decides the status (including 304, 412 and 416). Commit
 // download headers only once that decision has been made.
@@ -356,6 +312,7 @@ type releaseStream struct {
 	controller *http.ResponseController
 	immutable  bool
 	attachment string
+	until      time.Time // the end of the whole download
 	sent       int64
 }
 
@@ -382,7 +339,11 @@ func (w *releaseStream) WriteHeader(code int) {
 func (w *releaseStream) Write(p []byte) (int, error) {
 	// Wrapping Write also prevents a ReaderFrom fast path from bypassing
 	// deadline renewal. Unsupported writers retain their existing timeout.
-	if err := w.controller.SetWriteDeadline(time.Now().Add(time.Minute)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+	deadline := time.Now().Add(downloadStall)
+	if deadline.After(w.until) {
+		deadline = w.until
+	}
+	if err := w.controller.SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		return 0, err
 	}
 	n, err := w.ResponseWriter.Write(p)

@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -483,5 +484,55 @@ func TestBudgetRulesStayWithPoolUsers(t *testing.T) {
 	}
 	if kind, err := s.TenantUserKind(f.tenant); err != nil || kind != UserKindExclusive {
 		t.Fatal(kind, err)
+	}
+}
+
+func TestBudgetResumeWaitsAcrossPeriodEnd(t *testing.T) {
+	f := newUsageFixture(t, 1)
+	s := f.st
+	pool, err := s.CreatePool("waiting", "", f.acc, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := insertBudgetRule(t, s, f.tenant, "pool", pool, 10, 1)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := s.db.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("INSERT INTO tenant_pools(tenant_id,pool_id) VALUES(?,?)", f.tenant, pool)
+	exec("UPDATE tenants SET access_mode='pool_managed',current_account_id=? WHERE id=?", f.acc[0], f.tenant)
+	exec("UPDATE budget_rules SET end_at=? WHERE id=?", f.now.Unix()+1, id)
+	exec("INSERT INTO budget_cleanup(id,device_id,grant_id,seq,reason,created_at) VALUES('task',?,'g',1,'budget_wait',?)", f.dev1, f.now.Unix())
+	exec("INSERT INTO budget_resumes(device_id,rule_id,cleanup_id,start_ms) SELECT ?,id,'task',start_ms FROM budget_rules WHERE id=?", f.dev1, id)
+	if !s.CanResumeBudget(f.tenant, f.dev1, id) {
+		t.Fatal("no consent before reset")
+	}
+
+	// Queue the check behind another transaction until the exact reset time.
+	var elapsed atomic.Int64
+	s.SetClock(func() time.Time { return f.now.Add(time.Duration(elapsed.Load())) })
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	waits := s.db.Stats().WaitCount
+	done := make(chan bool, 1)
+	go func() { done <- s.CanResumeBudget(f.tenant, f.dev1, id) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for s.db.Stats().WaitCount == waits {
+		if time.Now().After(deadline) {
+			t.Fatal("check did not queue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	elapsed.Store(int64(time.Second))
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if <-done {
+		t.Fatal("queued check used consent from the previous period")
 	}
 }

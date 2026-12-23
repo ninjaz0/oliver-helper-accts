@@ -14,6 +14,9 @@ import (
 
 // The test binary stands in for accts-agent.
 func TestMain(m *testing.M) {
+	if dir := os.Getenv(fakeDir); dir != "" {
+		os.Exit(runFake(dir)) // see installer_test.go
+	}
 	if len(os.Args) > 1 && !strings.HasPrefix(os.Args[1], "-") {
 		os.Exit(fakeAgent(os.Args[1:]))
 	}
@@ -61,42 +64,6 @@ func waitNotes(t *testing.T, dir, want string) {
 		if time.Now().After(until) || len(got) > len(want) {
 			t.Fatalf("helper runs %q, want %q", got, want)
 		}
-	}
-}
-
-// The login window explains observation. A user who was signed in before this
-// version existed gets a notice, once.
-func TestEgressNotice(t *testing.T) {
-	b, core, _ := newTestBridge(t)
-	b.fallback.Dir = t.TempDir()
-	pending := func() bool {
-		t.Helper()
-		s, err := bcall(t, b, "get_desktop_state", "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		return s.(desktopState).EgressNotice
-	}
-	if !pending() {
-		t.Fatal("no notice for a user of an earlier version")
-	}
-	// Windows that are already open look again as soon as somebody is signed
-	// in, which is before the login returns. On a new computer the directory
-	// does not exist yet.
-	b.fallback.Dir = filepath.Join(t.TempDir(), "new")
-	core.hook = func(method string) {
-		if method == "login" && pending() {
-			t.Error("told twice after signing in")
-		}
-	}
-	if _, err := bcall(t, b, "login", `{}`); err != nil || pending() {
-		t.Fatal(err)
-	}
-
-	core.hook = nil
-	b.fallback.Dir = t.TempDir()
-	if s, err := bcall(t, b, "ack_egress_notice", ""); err != nil || s.(desktopState).EgressNotice || pending() {
-		t.Fatal("comes back after it was read", err)
 	}
 }
 

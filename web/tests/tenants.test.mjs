@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { migrationWarnings, preserveHiddenSettings, validateTenant, initialUserKind, tenantFields, tenantModePayload, userModeLabel } from '../admin/tenants.js';
-import { accessModeLabel, accountModeMeta, dispatchModeMeta, grantKindMeta } from '../format.js';
+import { accessModeLabel, accountModeMeta, accountUse, dispatchModeMeta, grantKindMeta } from '../format.js';
 
 test('new users default to personal, old users without userKind retain their pool mode', () => {
   assert.equal(initialUserKind(), 'exclusive');
@@ -15,8 +15,11 @@ test('new users default to personal, old users without userKind retain their poo
   assert.equal(userModeLabel({ userKind: 'exclusive', exclusiveAutoSwitch: true }, 2), '个人独享 · 2 个账号 · 自动换号 开');
   assert.equal(accountModeMeta('leased').label, '租用中');
   assert.equal(dispatchModeMeta('lease').label, '单设备租用');
-  assert.equal(grantKindMeta('lease').label, '单设备租用');
-  assert.equal(grantKindMeta('share').label, 'A 共享');
+  assert.equal(accountModeMeta(accountUse({ mode: 'shared', dispatchMode: 'lease' })).label, '租用中');
+  assert.equal(accountModeMeta(accountUse({ mode: 'shared', dispatchMode: 'share' })).label, '共享中');
+  assert.equal(grantKindMeta({ kind: 'lease' }).label, '单设备租用');
+  assert.equal(grantKindMeta({ kind: 'share', rental: true }).label, '单设备租用');
+  assert.equal(grantKindMeta({ kind: 'share' }).label, '共享');
 });
 
 test('personal mode hides pool fields and drops any previously selected bindings, single account and swap policy', () => {

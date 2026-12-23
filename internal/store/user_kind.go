@@ -7,25 +7,6 @@ import (
 	"strings"
 )
 
-// Before user_kind, owners could return to pool mode after their last card
-// expired. Preserve those settings for recovery before detaching old bindings.
-// Existing grants must still go through their normal release/return lifecycle.
-func migrateExclusiveOwners(tx *sql.Tx) error {
-	_, err := tx.Exec(`
-        INSERT INTO meta(key,value)
-        SELECT 'exclusive.previous_access.'||t.id,
-            json_object('accessMode',access_mode,'singleAccountId',single_account_id,'currentAccountId',current_account_id,
-                'pools',(SELECT json_group_array(json_object('poolId',pool_id,'expiresAt',expires_at))
-                         FROM tenant_pools WHERE tenant_id=t.id))
-        FROM tenants t WHERE id IN (SELECT tenant_id FROM exclusive_accounts)
-          AND (access_mode<>'pool_free' OR single_account_id<>'' OR current_account_id<>''
-               OR EXISTS(SELECT 1 FROM tenant_pools WHERE tenant_id=t.id));
-        UPDATE tenants SET user_kind='exclusive',access_mode='pool_free',single_account_id='',current_account_id=''
-        WHERE id IN (SELECT tenant_id FROM exclusive_accounts);
-        DELETE FROM tenant_pools WHERE tenant_id IN (SELECT id FROM tenants WHERE user_kind='exclusive');`)
-	return err
-}
-
 // TenantUserKind reads only the user kind, without a write transaction.
 func (s *Store) TenantUserKind(tenant string) (string, error) {
 	var kind string
@@ -46,6 +27,9 @@ func (s *Store) applyUserKindTx(tx *sql.Tx, id string, in TenantInput, old strin
 	switch kind {
 	case UserKindPool:
 		if old != kind {
+			if err := openOrderTx(tx, id); err != nil {
+				return err
+			}
 			var live bool
 			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM exclusive_accounts WHERE tenant_id=? AND ends_at>?)`, id, now).Scan(&live); err != nil {
 				return err
@@ -53,14 +37,7 @@ func (s *Store) applyUserKindTx(tx *sql.Tx, id string, in TenantInput, old strin
 			if live {
 				return fmt.Errorf("%w: 请先等待或撤销其独享账号", ErrConflict)
 			}
-			var ordered bool
-			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM shop_orders WHERE tenant_id=? AND effect='exclusive' AND status IN ('queued','active','aftersale'))`, id).Scan(&ordered); err != nil {
-				return err
-			}
-			if ordered {
-				return fmt.Errorf("%w: 该用户还有未完成的独享订单，请先处理订单", ErrConflict)
-			}
-			if _, err := tx.Exec(`UPDATE tenants SET user_kind='pool',exclusive_auto_switch=0,exclusive_current_id='' WHERE id=?`, id); err != nil {
+			if _, err := tx.Exec(`UPDATE tenants SET user_kind='pool',exclusive_auto_chosen=(exclusive_auto_chosen=1 AND exclusive_auto_switch=0),exclusive_auto_switch=0 WHERE id=?`, id); err != nil {
 				return err
 			}
 			if _, err := tx.Exec(`UPDATE devices SET exclusive_current_id='' WHERE tenant_id=?`, id); err != nil {

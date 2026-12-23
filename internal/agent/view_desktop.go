@@ -11,8 +11,7 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
-// Desktop (Wails) presentation fields. They are additive to SnapshotView so older
-// shells keep decoding the snapshot unchanged; the copy rules mirror
+// Desktop (Wails) presentation fields. The copy rules mirror
 // docs/desktop-ui-design.md §5.4, §5.5 and §6.
 
 // GrantExpiryNotifyWindow is how long before a cloud grant ends that the shell
@@ -182,11 +181,11 @@ func (v *SnapshotView) buildDesktop(s LocalSnapshot, now time.Time) {
 // pillTone maps the status word to the StatusPill tone (design §5.4).
 func pillTone(status string) string {
 	switch status {
-	case "在线", "托管中":
+	case "托管中":
 		return "ok"
 	case "连接中", "重连中", "归还中", "清理中", "重开中", "切换中":
 		return "busy"
-	case "已暂停", "离线", "待重试", "已暂清", "待清理", "待退出", "待打开", "等待账号":
+	case "已暂停", "待重试", "已暂清", "待清理", "待退出", "待打开", "等待账号":
 		return "warn"
 	case "凭证过期", "已失效":
 		return "danger"
@@ -230,6 +229,9 @@ func transitionNotice(s LocalSnapshot) DesktopNotice {
 	if desktopCannotAsk && strings.HasPrefix(s.Lifecycle.DesktopPhase, "waiting_") {
 		// Closing its window would only hide it.
 		n.Text = strings.TrimPrefix(n.Text, "ChatGPT 未退出，") + "重试会重启 ChatGPT 并中断任务，也可自行按 Ctrl+Q 退出。"
+	} else if strings.HasPrefix(n.Text, "ChatGPT 未退出") {
+		// It asks about unsent work, for example, and does not quit before that.
+		n.Text += "它可能弹出了提示，请先处理。"
 	}
 	return n
 }
@@ -281,10 +283,6 @@ func (v *SnapshotView) desktopNotices(s LocalSnapshot, now time.Time) []DesktopN
 			out = append(out, DesktopNotice{ID: "usage_identity_gap", Priority: NoticePriorityPaused, Tone: "warn", Icon: "alert-triangle", Text: "旧对话的用量无法归属。请在当前账号下新建对话。"})
 		case s.OfflineWiped:
 			out = append(out, DesktopNotice{ID: "offline_wiped", Priority: NoticePriorityPaused, Tone: "warn", Icon: "alert-triangle", Text: offlineWipedText(s)})
-		case s.ConnectionState == "disconnected" && s.Lifecycle.ProtocolVersion != 2:
-			// Only the legacy stream retries from "disconnected". A v2
-			// "disconnected" is 「未托管」 and never reconnects by itself.
-			out = append(out, DesktopNotice{ID: "offline", Priority: NoticePriorityPaused, Tone: "warn", Icon: "alert-triangle", Text: "已离线，网络恢复后会自动重连。"})
 		}
 		if n, ok := v.expiringNotice(s, now); ok {
 			out = append(out, n)
@@ -331,9 +329,6 @@ func (v *SnapshotView) desktopNotices(s LocalSnapshot, now time.Time) []DesktopN
 	if v.RestartsDesktop && v.ExclusiveState == nil { // The exclusive card says so at its button.
 		out = append(out, DesktopNotice{ID: "desktop_restart", Priority: NoticePriorityHint, Tone: "info", Icon: "info", Text: "ChatGPT 正在运行，切换账号时会自动重启，运行中的任务会中断。"})
 	}
-	if s.DesktopHint && s.DesktopRunning && s.Lifecycle.ProtocolVersion != 2 {
-		out = append(out, DesktopNotice{ID: "desktop_hint", Priority: NoticePriorityHint, Tone: "info", Icon: "info", Text: "ChatGPT 正在运行，未生效请重启。", Action: "dismiss_desktop_hint", ActionLabel: "知道了"})
-	}
 	slices.SortStableFunc(out, func(a, b DesktopNotice) int { return a.Priority - b.Priority })
 	return out
 }
@@ -348,7 +343,7 @@ func (v *SnapshotView) expiringNotice(s LocalSnapshot, now time.Time) (DesktopNo
 		return DesktopNotice{}, false
 	}
 	rem := end.Sub(now)
-	if rem <= 0 || rem > grantExpiringWindow {
+	if rem <= 0 || rem > grantExpiringWindow || s.Renewed() {
 		return DesktopNotice{}, false
 	}
 	n := DesktopNotice{ID: "grant_expiring", Priority: NoticePriorityExpiring, Tone: "warn", Icon: "hourglass",

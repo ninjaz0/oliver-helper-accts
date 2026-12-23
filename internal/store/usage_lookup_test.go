@@ -169,9 +169,7 @@ func TestLookupUsageDisplayNamesSurvivesDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.st.DeleteAccount(f.acc[1], "platform"); err != nil {
-		t.Fatal(err)
-	}
+	deleteForTest(t, f.st, f.acc[1])
 	if _, err := f.st.db.Exec(`DELETE FROM devices WHERE id=?`, f.dev2); err != nil {
 		t.Fatal(err)
 	}
@@ -379,7 +377,7 @@ func TestGrantActivityExpiry(t *testing.T) {
 	}
 
 	// A committed contact reports it.
-	if _, err := f.st.CheckContact(f.dev1, Contact{Type: "connect"}); err != nil {
+	if _, err := f.st.CheckContact(f.dev1, Contact{Type: "verify", Intent: "resume"}); err != nil {
 		t.Fatal(err)
 	}
 	rec.expect("contact expiry", act{g1.ID, GrantActivityExpired})
@@ -470,10 +468,9 @@ func TestGrantActivityLeases(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = now.Add(2 * time.Hour)
-	if err := st.TouchDeviceHeartbeat(ret.DeviceID, nil); err != nil {
+	if _, err := st.db.Exec("UPDATE devices SET last_seen_at=? WHERE id=?", now.Unix(), ret.DeviceID); err != nil {
 		t.Fatal(err)
 	}
-	rec.expect("heartbeat of a returning lease")
 	if _, _, _, err := st.ExpireGrants(3600); err != nil {
 		t.Fatal(err)
 	}

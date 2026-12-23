@@ -73,9 +73,9 @@ func TestExclusiveAgentEndpoints(t *testing.T) {
 	check(err)
 	_, err = f.store.SaveExclusiveQuota(a, "pro", store.QuotaSnapshot{HasPrimaryWindow: true, PrimaryWindowSeconds: 604800}, "", false)
 	check(err)
+	check(f.store.AssignExclusive(id, f.device.TenantID, "platform"))
 	a, err = f.store.Exclusive(id)
 	check(err)
-	check(f.store.AssignExclusive(id, f.device.TenantID, a.SampleID, "platform"))
 	request(current, `{"id":"`+id+`"}`, 200)
 	request(auto, `{"enabled":true}`, 200)
 	profile := strings.Split(fakeProfile, "----")
@@ -119,7 +119,7 @@ func TestExclusiveAgentEndpoints(t *testing.T) {
 	}
 	// A device cannot read, and fill the audit log with, passwords endlessly.
 	audits := func() int {
-		snap, err := f.store.BuildSnapshot("platform", f.device.TenantID, "", nil)
+		snap, err := f.store.BuildSnapshot("platform", f.device.TenantID, nil)
 		check(err)
 		n := 0
 		for _, row := range snap.AuditLogs {

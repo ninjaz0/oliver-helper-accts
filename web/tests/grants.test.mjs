@@ -47,6 +47,10 @@ test('open pairs, returning leases, standby and lease demotion follow store sema
   const leaseDraft = { ...draft, accounts: [{ ...account, dispatchMode: 'lease', hasRefreshToken: true }] };
   const other = { ...lease, accountId: 'other' };
   assert.match(validateGrantDraft({ ...leaseDraft, grants: [other] }).errors.deviceId, /先归还/);
+  const rental = { ...grant, accountId: 'other', rental: true };
+  assert.match(validateGrantDraft({ ...leaseDraft, grants: [rental] }).errors.deviceId, /租用其他账号/);
+  assert.equal(validateGrantDraft({ ...draft, accountId: account.id, grants: [rental] }).ok, true);
+  assert.equal(buildActionConfirm('release', rental).title, '收回租用');
   assert.match(validateGrantDraft({ ...draft, grants: [other] }).hint, /待命/);
   assert.match(validateGrantDraft({ ...leaseDraft, grants: [{ ...grant, accountId: 'other' }] }).hint, /转为待命/);
 });

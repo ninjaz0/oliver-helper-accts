@@ -68,36 +68,6 @@ func TestNotifyConnectionTransitions(t *testing.T) {
 	}
 }
 
-func TestNotifyCertExpiringOncePerDayValue(t *testing.T) {
-	var r notifyRules
-	now := time.Now()
-	snap := func(days int, expired bool) agent.LocalSnapshot {
-		s := notifySnap("online")
-		s.AuthMode = "mtls"
-		s.Identity = agent.IdentityInfo{Exists: true, NotAfter: "2027-01-01T00:00:00Z", DaysRemaining: days, Expired: expired}
-		return s
-	}
-	steps := []struct {
-		days    int
-		expired bool
-		want    int
-	}{{30, false, 0}, {15, false, 0}, {14, false, 1}, {14, false, 0}, {13, false, 1}, {0, false, 1}, {0, true, 0}}
-	for _, st := range steps {
-		got := r.snapshot(snap(st.days, st.expired), now)
-		if len(got) != st.want {
-			t.Errorf("days=%d expired=%v: %v", st.days, st.expired, ids(got))
-		}
-		if len(got) == 1 && (got[0].ID != "cert-expiring" || got[0].Body == "") {
-			t.Errorf("unexpected notification %+v", got[0])
-		}
-	}
-	pw := snap(3, false)
-	pw.AuthMode = "password"
-	if got := (&notifyRules{}).snapshot(pw, now); len(got) != 0 {
-		t.Errorf("password auth has no device certificate: %v", ids(got))
-	}
-}
-
 func TestNotifyGrantExpiringOncePerGrant(t *testing.T) {
 	var r notifyRules
 	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
@@ -127,6 +97,22 @@ func TestNotifyGrantExpiringOncePerGrant(t *testing.T) {
 	bad.Grant.EndsAt = "soon"
 	if got := r.snapshot(bad, now); len(got) != 0 {
 		t.Errorf("unparsable end: %v", ids(got))
+	}
+}
+
+func TestNotifyNothingForARenewedAccount(t *testing.T) {
+	var r notifyRules
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	s := notifySnap("online")
+	s.Grant.GrantID, s.Grant.AccountID, s.Grant.EndsAt = "g", "a", now.Add(20*time.Minute).Format(time.RFC3339)
+	s.ExclusiveState = &store.ExclusiveState{ExclusiveAccounts: []store.ExclusiveCard{{ID: "b"}, {ID: "a", Renewed: true}}}
+	if got := r.snapshot(s, now); len(got) != 0 {
+		t.Fatal(ids(got))
+	}
+	// Nothing is in stock when its turn comes: the service will stop.
+	s.ExclusiveAccounts[1].Renewed = false
+	if got := r.snapshot(s, now.Add(11*time.Minute)); len(got) != 1 || got[0].ID != "grant-expiring-g" {
+		t.Fatal(ids(got))
 	}
 }
 
@@ -290,6 +276,7 @@ func TestBudgetReplenishedAndExhaustedAgain(t *testing.T) {
 	s := notifySnap("online")
 	s.Budgets = []agent.RemoteBudget{{ID: "a", State: "enforce", Status: "exhausted", Warning: 100, Limit: 10, ResetAt: 500}}
 	now := time.Unix(1, 0)
+	s.Budgets[0].ExhaustionSeq = 1
 	first := r.snapshot(s, now)
 	s.Budgets[0].Remaining = 5
 	s.Budgets[0].Status = "ok"
@@ -300,6 +287,7 @@ func TestBudgetReplenishedAndExhaustedAgain(t *testing.T) {
 	s.Budgets[0].Remaining = 0
 	s.Budgets[0].Status = "exhausted"
 	s.Budgets[0].Warning = 100
+	s.Budgets[0].ExhaustionSeq = 2
 	second := r.snapshot(s, now)
 	if len(first) != 1 || len(second) != 1 || first[0].ID == second[0].ID || len(r.snapshot(s, now)) != 0 {
 		t.Fatal(first, second)
@@ -331,7 +319,7 @@ func TestNotificationConsentRecovery(t *testing.T) {
 	}
 }
 
-func TestNewHelperBudgetCountersSurviveOldSnapshotType(t *testing.T) {
+func TestBudgetCountersSurviveSnapshotDecode(t *testing.T) {
 	var r notifyRules
 	for i, n := range []int64{1, 1, 2, 2} {
 		raw, _ := json.Marshal(map[string]any{"budgets": []any{map[string]any{"id": "rule", "warning": 100, "state": "enforce", "status": "exhausted", "limit": 50, "exhaustionSeq": n}}})
@@ -339,8 +327,7 @@ func TestNewHelperBudgetCountersSurviveOldSnapshotType(t *testing.T) {
 		if err := json.Unmarshal(raw, &s); err != nil {
 			t.Fatal(err)
 		}
-		pushed := pushSnapshot(s, raw).(desktopSnapshot)
-		got := r.snapshotWithSequences(pushed.LocalSnapshot, time.Now(), pushed.exhaustion)
+		got := r.snapshot(s, time.Now())
 		if (len(got) == 1) != (i%2 == 0) {
 			t.Fatal(i, got)
 		}

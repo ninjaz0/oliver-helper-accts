@@ -10,10 +10,10 @@ const record = (extra = {}) => ({
   start: at, end: '2026-12-21T16:40:05.000Z', ip: '223.5.5.42', ...extra,
 });
 const present = (ip, extra = {}) => ({
-  enabled: true, serverTime: at, revision: 1, entries: [], geo: { loaded: false },
+  serverTime: at, revision: 1, entries: [], geo: { loaded: false },
   devices: [{ id: 'd1', name: 'MacBook', os: 'darwin', active: true, families: [seen(4, ip), { family: 6, state: 'unknown', since: at }] }], ...extra,
 });
-const page = (extra = {}) => ({ enabled: true, records: [record({ id: 4, open: true })], total: 1, revision: 1, ...extra });
+const page = (extra = {}) => ({ records: [record({ id: 4, open: true })], total: 1, revision: 1, ...extra });
 
 // server answers each request when the test says so.
 function server(t) {
@@ -103,7 +103,7 @@ test('an expired device and the last revision disappear together, even with a hi
   await s.reply('current', present('', { devices: [], past: [{ id: 'old' }], revision: 2 }));
   const late = await s.next('history');
   s.model.read(true);
-  await s.reply('current', { enabled: true, serverTime: offset(5000) });
+  await s.reply('current', { serverTime: offset(5000) });
   late.answer(last);
   await s.settle();
   assert.ok(late.signal.aborted);
@@ -111,9 +111,9 @@ test('an expired device and the last revision disappear together, even with a hi
   assert.equal(JSON.stringify(s.model).includes('223.5.5.42'), false);
   assert.equal(s.calls[0].params.deviceId, '');
   assert.equal(s.calls[0].params.poll, false, 'a broader device selection needs a separate audit event');
-  await s.reply('history', { enabled: true, total: 0, records: [] });
+  await s.reply('history', { total: 0, records: [] });
   s.model.read(true);
-  await s.reply('current', { enabled: true, serverTime: offset(10000) });
+  await s.reply('current', { serverTime: offset(10000) });
   assert.equal(s.calls.length, 0, 'an absent revision is zero');
 });
 
@@ -175,7 +175,7 @@ test('a late history response never repaints expired addresses, and revision zer
   await s.reply('history', page({ asOf: at, records: [record({ start, end: start })] }));
   assert.deepEqual(s.model.history.page.records, []);
   s.model.read(true);
-  await s.reply('current', { enabled: true, serverTime: offset(10000) });
+  await s.reply('current', { serverTime: offset(10000) });
   assert.equal(s.calls[0]?.kind, 'history');
   await s.reply('history', page({ records: [], total: 0, revision: undefined }));
   assert.equal(s.model.history.revision, 0);
@@ -229,7 +229,7 @@ test('a failed refresh hides the present addresses and keeps the history with a 
   assert.equal(s.model.current, null);
   assert.equal(s.calls.length, 1);
   // The file is there, but nothing can be read from it.
-  await s.reply('current', { enabled: true, problem: '观测库无法打开', serverTime: at });
+  await s.reply('current', { problem: '观测库无法打开', serverTime: at });
   assert.equal(s.model.failed, '观测库无法打开');
 });
 
@@ -247,15 +247,37 @@ test('a history that could not be read comes back by itself', async (t) => {
   assert.equal(s.model.history.page.records.length, 1);
 });
 
-test('a server that does not observe is asked once', async (t) => {
+test('a server that records nothing says so in the device list, and is asked again', async (t) => {
   const s = server(t);
   s.model.open({ devices: ['d1'] });
-  await s.reply('current', { enabled: false, serverTime: at });
-  s.clock = 60000;
+  await s.reply('current', { problem: '没有配置观测入口，出口 IP 没有在记录', serverTime: at });
+  assert.equal(s.model.current, null);
+  assert.match(exitNotes(s.model), /usage-note--warn.*没有配置观测入口，出口 IP 没有在记录。/);
+  s.clock += 5000;
   s.model.read(true);
-  assert.equal(s.calls.length, 0);
-  s.model.read();
-  assert.equal(s.calls.length, 1, 'the refresh button asks again');
+  await s.reply('current', present('1.1.1.1'));
+  assert.equal(exitNotes(s.model), '');
+});
+
+test('without any device the list still says that nothing is recorded', async (t) => {
+  const s = server(t);
+  s.model.open({ devices: [] });
+  const first = await s.next('current');
+  assert.deepEqual(first.params, { poll: false });
+  first.answer({ problem: '没有配置观测入口，出口 IP 没有在记录', serverTime: at });
+  await s.settle();
+  assert.match(exitNotes(s.model), /没有配置观测入口，出口 IP 没有在记录。/);
+  s.model.read(true);
+  await s.reply('current', { serverTime: at, entries: [{ family: 4, state: 'problem', reason: '入口证书无效' }], geo: { loaded: false } });
+  assert.match(exitNotes(s.model), /IPv4 观测入口异常.*入口证书无效/);
+  // The first computer appears: the next refresh asks for it.
+  s.model.target.devices = ['d1'];
+  s.model.read(true);
+  const next = await s.next('current');
+  assert.equal(next.params.deviceIds, 'd1');
+  next.answer(present('1.1.1.1'));
+  await s.settle();
+  assert.equal(s.model.current.devices.length, 1);
 });
 
 test('a session without the role loses all addresses at once', async (t) => {
@@ -268,15 +290,14 @@ test('a session without the role loses all addresses at once', async (t) => {
   assert.equal(s.model.history.page, null);
 });
 
-test('a late history response cannot restore addresses after a refusal or switch-off', async (t) => {
-  for (const state of [401, 403, 404, 409, 'off']) {
+test('a late history response cannot restore addresses after a refusal', async (t) => {
+  for (const state of [401, 403, 404, 409]) {
     const s = await opened(t);
     s.model.filter({ days: 7 });
     const history = await s.next('history');
     s.model.read(true);
     const current = await s.next('current');
-    if (state === 'off') current.answer({ enabled: false, serverTime: at });
-    else current.fail(state, '不可查看');
+    current.fail(state, '不可查看');
     await s.settle();
     history.answer(page());
     await s.settle();
@@ -299,21 +320,6 @@ test('a refused history request also cancels a pending current read', async (t) 
   assert.ok(current.signal.aborted);
   assert.equal(s.model.current, null);
   assert.equal(s.denied, 1);
-});
-
-test('switching off from history cancels the current read and a manual refresh can reopen both', async (t) => {
-  const s = server(t);
-  s.model.open({ tenantId: 'anna' });
-  const current = await s.next('current');
-  await s.reply('history', { enabled: false, serverTime: at });
-  assert.ok(current.signal.aborted);
-  s.model.read(true);
-  assert.equal(s.calls.length, 0);
-  s.model.read();
-  await s.reply('current', present('1.1.1.1'));
-  await s.reply('history', page());
-  assert.ok(s.model.enabled);
-  assert.equal(s.model.history.page.records.length, 1);
 });
 
 test('a duplicate-only last page retains the Back action and no old address', async (t) => {
@@ -373,10 +379,6 @@ test('a long device list is read in parts', async (t) => {
   second.answer(present('2.2.2.2'));
   await s.settle();
   assert.equal(s.model.current.devices.length, 2);
-  assert.equal(s.model.enabled, true);
-  s.model.read(true);
-  await s.reply('current', { enabled: false, serverTime: at });
-  assert.equal(s.model.enabled, false);
 });
 
 test('states are told apart and full addresses are shown', () => {
@@ -390,7 +392,7 @@ test('states are told apart and full addresses are shown', () => {
   assert.ok(only.includes('1.1.1.1') && !only.includes('IPv6'), only);
   assert.doesNotMatch(currentRow({ name: 'PC', families: [{ family: 4, state: 'stopped' }, { family: 6, state: 'unconfigured' }] }), /IPv6|未配置/);
   assert.match(exitCell([{ family: 4, state: 'unconfigured' }, { family: 6, state: 'unconfigured' }]), /入口未配置/);
-  for (const [state, label] of [['unknown', '本轮未知'], ['stopped', '已停止'], ['never', '未启用']]) {
+  for (const [state, label] of [['unknown', '本轮未知'], ['stopped', '已停止'], ['never', '未上报']]) {
     const same = exitCell([{ family: 4, state }, { family: 6, state }]);
     assert.ok(same.includes(label) && !same.includes('IPv'), same);
     assert.match(exitCell([seen(4, '1.1.1.1'), { family: 6, state }]), new RegExp(`IPv6</span>.*${label}`, 's'));

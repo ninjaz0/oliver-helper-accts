@@ -76,7 +76,7 @@ func TestManagedSwapEndpointsAgentPortalAndAdmin(t *testing.T) {
 	pool := f.call(t, "/api/pools", map[string]any{"name": "managed", "accountIds": []string{a, b}, "showActiveUsers": false}, 200)["id"].(string)
 	tenantID := f.device.TenantID
 	req := httptest.NewRequest(http.MethodPatch, "/api/tenants/"+tenantID, strings.NewReader(fmt.Sprintf(
-		`{"name":"Gateway","status":"active","maxDevices":3,"poolIds":[%q],"accessMode":"pool_managed","swapPolicy":"manual"}`, pool)))
+		`{"name":"Gateway","status":"active","maxDevices":3,"pools":[{"poolId":%q}],"accessMode":"pool_managed","swapPolicy":"manual"}`, pool)))
 	req.Header.Set("Content-Type", "application/json")
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "admin-session"})
 	w := httptest.NewRecorder()
@@ -84,9 +84,7 @@ func TestManagedSwapEndpointsAgentPortalAndAdmin(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("tenant update: %d %s", w.Code, w.Body.String())
 	}
-	if _, err := f.coord.EnsureTenantDeviceAutoGrant(t.Context(), f.device.ID); err != nil {
-		t.Fatal(err)
-	}
+	dialV2(t, f).start()
 
 	st := f.call(t, "/agent/v1/state", nil, 200)
 	if st["tenantAccessMode"] != "pool_managed" || st["canRequestSwap"] != true || st["pendingSwap"] != false {
@@ -164,7 +162,7 @@ func TestManagedSwapEndpointsAgentPortalAndAdmin(t *testing.T) {
 	}
 }
 
-func TestSingleModeLoginAutoGrantAndPoolFreeUnchanged(t *testing.T) {
+func TestLoginDoesNotTakeAnAccount(t *testing.T) {
 	f := newGatewayFixture(t, nil)
 	acc := addShareAccount(t, f.store, "single")
 	tenantID, err := f.store.CreateTenant(store.TenantInput{Name: "Single", Username: "single-user", Password: "password-12345", MaxDevices: 3,
@@ -178,7 +176,7 @@ func TestSingleModeLoginAutoGrantAndPoolFreeUnchanged(t *testing.T) {
 	mainTS := httptest.NewServer(f.Handler())
 	defer mainTS.Close()
 	login := func(user string) string {
-		res, err := http.Post(mainTS.URL+"/agent/v1/login", "application/json", strings.NewReader(fmt.Sprintf(`{"username":%q,"password":"password-12345","name":"Mac"}`, user)))
+		res, err := postClientLogin(mainTS.URL, strings.NewReader(fmt.Sprintf(`{"username":%q,"password":"password-12345","name":"Mac"}`, user)))
 		if err != nil || res.StatusCode != 200 {
 			t.Fatalf("login %s: %v %v", user, err, res)
 		}
@@ -189,13 +187,10 @@ func TestSingleModeLoginAutoGrantAndPoolFreeUnchanged(t *testing.T) {
 		_ = json.NewDecoder(res.Body).Decode(&out)
 		return out.DeviceID
 	}
-	dev := login("single-user")
-	if g, valid, _ := f.store.CheckActiveGrantValid(dev); g == nil || !valid || g.AccountID != acc || g.Kind != store.GrantShare {
-		t.Fatalf("single login should auto grant: %+v", g)
-	}
-	free := login("free-user")
-	if g, _, _ := f.store.CheckActiveGrantValid(free); g != nil {
-		t.Fatalf("pool_free must not auto grant: %+v", g)
+	for _, user := range []string{"single-user", "free-user"} {
+		if g, _, err := f.store.CheckActiveGrantValid(login(user)); g != nil || err != nil {
+			t.Fatalf("%s: %+v %v", user, g, err)
+		}
 	}
 	snap := f.asTenant(t, tenantID, http.MethodGet, "/api/state", nil, 200)
 	tenants := snap["tenants"].([]any)
@@ -225,22 +220,18 @@ func TestReviewRegressionsReleaseGuardsAndExpiredManagedSwapState(t *testing.T) 
 			t.Fatalf("patch tenant: %d %s", w.Code, w.Body.String())
 		}
 	}
-	patchTenant(fmt.Sprintf(`{"name":"Gateway","status":"active","maxDevices":3,"poolIds":[%q],"accessMode":"pool_free"}`, pool))
+	patchTenant(fmt.Sprintf(`{"name":"Gateway","status":"active","maxDevices":3,"pools":[{"poolId":%q}],"accessMode":"pool_free"}`, pool))
 	gr := f.asTenant(t, tenantID, http.MethodPost, "/api/grants", map[string]any{"accountId": a, "deviceId": f.device.ID, "minutes": 30}, 200)
 	gid := gr["id"].(string)
 	f.asTenant(t, tenantID, http.MethodPost, "/api/grants/"+gid+"/release", map[string]any{"force": true}, 403)
 
-	// 2. pool_managed tenant cannot release grants manually and cannot switch to a different account.
-	patchTenant(fmt.Sprintf(`{"name":"Gateway","status":"active","maxDevices":3,"poolIds":[%q],"accessMode":"pool_managed","swapPolicy":"manual"}`, pool))
-	if _, err := f.coord.EnsureTenantDeviceAutoGrant(t.Context(), f.device.ID); err != nil {
-		t.Fatal(err)
-	}
+	// 2. pool_managed tenant cannot release grants manually.
+	patchTenant(fmt.Sprintf(`{"name":"Gateway","status":"active","maxDevices":3,"pools":[{"poolId":%q}],"accessMode":"pool_managed","swapPolicy":"manual"}`, pool))
+	dialV2(t, f).start()
 	activeG, _, _ := f.store.CheckActiveGrantValid(f.device.ID)
 	f.asTenant(t, tenantID, http.MethodPost, "/api/grants/"+activeG.ID+"/release", map[string]any{"force": false}, 403)
 	// Pausing cloud via empty grantId stays allowed for local personal switching.
 	f.call(t, "/agent/v1/grants/switch", map[string]any{"grantId": ""}, 200)
-	// Re-activating the assigned managed grant stays allowed.
-	f.call(t, "/agent/v1/grants/switch", map[string]any{"grantId": activeG.ID}, 200)
 
 	// 3. When the covering pool expires, GET /agent/v1/state reports canRequestSwap: false.
 	past := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)

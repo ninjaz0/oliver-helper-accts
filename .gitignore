@@ -9,3 +9,6 @@
 .DS_Store
 *.pem
 *.key
+
+# One-time keys of an update drill.
+internal/update/release_keys_trial.txt

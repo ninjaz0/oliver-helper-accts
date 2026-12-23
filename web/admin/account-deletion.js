@@ -2,7 +2,7 @@ import { api } from '../api.js';
 import { esc, fmtDateTime, fmtPlan, fmtRemaining, setBusy } from '../format.js';
 
 const $ = (selector, root = document) => root.querySelector(selector);
-const kinds = { share: 'A 共享', lease: 'B 单设备租用', exclusive: '独享' };
+const kinds = { share: '共享', lease: '单设备租用', exclusive: '独享' };
 const grants = { active: '使用中', standby: '待命', returning: '归还中', revoked: '已收回', expired: '已到期' };
 const cleanup = {
   not_sent: '未记录下发', unconfirmed: '未确认清理', awaiting_return: '等待归还',
@@ -72,10 +72,11 @@ export function deletionPreview(p, { reason = '', revokeUpstream = true, orderAc
     </div>` : ''}
     ${impact(p)}
     ${p.order ? `<fieldset class="fieldset-plain field"><legend class="field__label">未到期的订单 · ${esc(p.order.name)}</legend>
-      ${[['reissue', '补发新卡，保留剩余时间'], ['refund', '按剩余时间退款到用户余额'], ['none', '不处理，订单直接结束']].map(([id, text]) =>
+      ${[['reissue', '补发新卡，保留剩余时间'], ['refund', p.order.renewalId ? '按剩余时间退款到用户余额，续费一起取消并全额退回' : '按剩余时间退款到用户余额'], ['none', p.order.renewalId ? '订单直接结束，马上换上续费的新账号' : '不处理，订单直接结束']].map(([id, text]) =>
         `<label class="checkbox-row"><input type="radio" name="deletion-order" value="${id}" ${id === orderAction ? 'checked' : ''}><span>${text}</span></label>`).join('')}</fieldset>` : ''}
-    ${stops ? '<p class="deletion-warning">正在使用此账号的设备会停止托管，不会自动换号。离线设备需重新上线才能处理清理。</p>' : ''}
-    ${p.kind === 'lease' ? '<p>租约立即关闭，无需等待电脑归还。设备上的新登录可能仍然有效。</p>' : ''}
+    ${stops ? `<p class="deletion-warning">正在使用此账号的设备会停止托管，${p.order ? '换上新账号后自动继续' : '不会自动换号'}。离线设备需重新上线才能处理清理。</p>` : ''}
+    ${p.logins ? `<p>${p.logins} 台电脑上有这个账号的登录。勾选下方的撤销选项后会一并撤销，不勾选时可能继续有效。</p>` : ''}
+    ${p.mode === 'leased' ? '<p>租约立即关闭，无需等待电脑归还。设备上的新登录可能仍然有效。</p>' : ''}
     <div class="field">
       <label class="field__label" for="deletion-reason">删除原因（可选，仅管理员可见）</label>
       <input id="deletion-reason" type="text" class="input" maxlength="200" autocomplete="off"

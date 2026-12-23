@@ -1,0 +1,9 @@
+// The sign-in window of macOS, see signin_darwin.m.
+#include <stdint.h>
+
+void *acctsSigninOpen(const char *link, const char *agent, uintptr_t handle);
+void acctsSigninEval(void *window, uint64_t call, const char *script);
+void acctsSigninLoad(void *window, const char *link);
+void acctsSigninSay(void *window, const char *step, const char *note, int ask);
+void acctsSigninShow(void *window);
+void acctsSigninClose(void *window);

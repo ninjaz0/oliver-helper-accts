@@ -401,16 +401,16 @@ func (s *Store) BindGrantToPoolExpiry(grantID string) (Grant, error) {
 	defer tx.Rollback()
 	var g Grant
 	var via, follow int
-	err = tx.QueryRow(`SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, via_pool, follow_pool_expiry
+	err = tx.QueryRow(`SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, via_pool, follow_pool_expiry, rental
 		FROM grants WHERE id=? AND status IN ('active','standby')`, grantID).
-		Scan(&g.ID, &g.TenantID, &g.AccountID, &g.DeviceID, &g.Kind, &g.Status, &g.StartsAt, &g.EndsAt, &via, &follow)
+		Scan(&g.ID, &g.TenantID, &g.AccountID, &g.DeviceID, &g.Kind, &g.Status, &g.StartsAt, &g.EndsAt, &via, &follow, &g.Rental)
 	if errors.Is(err, sql.ErrNoRows) {
 		return g, ErrNotFound
 	}
 	if err != nil {
 		return g, err
 	}
-	if err := budgetCheckQ(tx, g.TenantID, g.AccountID, g.Kind, now); err != nil {
+	if err := budgetCheckQ(tx, g.TenantID, g.AccountID, g.quotaKind(), now); err != nil {
 		return g, err
 	}
 	has, effExp, err := effectivePoolExpiryTx(tx, g.TenantID, g.AccountID, now)
@@ -618,11 +618,12 @@ type TenantDeviceGrant struct {
 	EndsAt           int64
 	ViaPool          bool
 	FollowPoolExpiry bool
+	Rental           bool
 }
 
 // ListDeviceOpenGrants returns every open grant of a device.
 func (s *Store) ListDeviceOpenGrants(deviceID string) ([]TenantDeviceGrant, error) {
-	rows, err := s.db.Query(`SELECT id, account_id, kind, status, ends_at, via_pool, follow_pool_expiry FROM grants
+	rows, err := s.db.Query(`SELECT id, account_id, kind, status, ends_at, via_pool, follow_pool_expiry, rental FROM grants
 		WHERE device_id=? AND status IN ('active','standby','returning') ORDER BY created_at`, deviceID)
 	if err != nil {
 		return nil, err
@@ -632,7 +633,7 @@ func (s *Store) ListDeviceOpenGrants(deviceID string) ([]TenantDeviceGrant, erro
 	for rows.Next() {
 		var g TenantDeviceGrant
 		var viaPool, follow int
-		if err := rows.Scan(&g.GrantID, &g.AccountID, &g.Kind, &g.Status, &g.EndsAt, &viaPool, &follow); err != nil {
+		if err := rows.Scan(&g.GrantID, &g.AccountID, &g.Kind, &g.Status, &g.EndsAt, &viaPool, &follow, &g.Rental); err != nil {
 			return nil, err
 		}
 		g.ViaPool, g.FollowPoolExpiry = viaPool != 0, follow != 0
@@ -668,15 +669,16 @@ func (s *Store) ExtendShareGrant(grantID string, endsAt int64) error {
 		return err
 	}
 	defer tx.Rollback()
-	var deviceID, tenant, account string
-	err = tx.QueryRow(`UPDATE grants SET ends_at=? WHERE id=? AND kind='share' AND status IN ('active','standby') AND follow_pool_expiry=0 AND ends_at>? AND ends_at<? RETURNING device_id,tenant_id,account_id`, endsAt, grantID, now, endsAt).Scan(&deviceID, &tenant, &account)
+	var deviceID string
+	var g Grant
+	err = tx.QueryRow(`UPDATE grants SET ends_at=? WHERE id=? AND kind='share' AND status IN ('active','standby') AND follow_pool_expiry=0 AND ends_at>? AND ends_at<? RETURNING device_id,tenant_id,account_id,kind,rental`, endsAt, grantID, now, endsAt).Scan(&deviceID, &g.TenantID, &g.AccountID, &g.Kind, &g.Rental)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if err = budgetCheckQ(tx, tenant, account, GrantShare, now); err != nil {
+	if err = budgetCheckQ(tx, g.TenantID, g.AccountID, g.quotaKind(), now); err != nil {
 		return err
 	}
 	if err = bumpDevice(tx, deviceID); err != nil {

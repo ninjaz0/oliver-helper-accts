@@ -58,7 +58,7 @@ func (s *Store) stopBudgetsTx(tx *sql.Tx, full bool) ([]BudgetCleanup, error) {
       coalesce((SELECT b.id FROM budget_rules b JOIN tenants t ON t.id=b.tenant_id WHERE b.tenant_id=g.tenant_id AND b.scope='pool' AND b.state='enforce' AND t.access_mode='pool_managed'),''),
       EXISTS(SELECT 1 FROM budget_swap_waits w JOIN budget_rules b ON b.tenant_id=w.tenant_id AND b.target_id=w.pool_id
          WHERE w.tenant_id=g.tenant_id AND b.scope='pool' AND b.state='enforce')
-      FROM grants g WHERE NOT EXISTS(SELECT 1 FROM accounts a WHERE a.id=g.account_id AND a.exclusive_id IS NOT NULL) AND g.kind='share' AND g.status IN ('active','standby')
+      FROM grants g WHERE NOT EXISTS(SELECT 1 FROM accounts a WHERE a.id=g.account_id AND a.exclusive_id IS NOT NULL) AND g.kind='share' AND g.rental=0 AND g.status IN ('active','standby')
       AND EXISTS(SELECT 1 FROM budget_rules b WHERE b.tenant_id=g.tenant_id AND b.state='enforce')`)
 	if err != nil {
 		return nil, err
@@ -176,7 +176,7 @@ func (s *Store) BudgetDiagnostics(b *Budget) error {
        count(DISTINCT c.device_id) FILTER(WHERE c.status='conflict'),
        (SELECT count(DISTINCT d.id) FROM devices d
           LEFT JOIN budget_devices bd ON bd.device_id=d.id
-          JOIN grants g ON g.device_id=d.id AND g.kind='share' AND g.status='active'
+          JOIN grants g ON g.device_id=d.id AND g.kind='share' AND g.rental=0 AND g.status='active'
           WHERE d.tenant_id=?1 AND d.status='active' AND coalesce(bd.capable,0)=0 AND max(d.last_seen_at,d.last_client_seen_at)>=?4
             AND ((?2='account' AND g.account_id=?3) OR (?2='pool' AND EXISTS(SELECT 1 FROM pool_accounts WHERE pool_id=?3 AND account_id=g.account_id))))
        FROM budget_cleanup c JOIN budget_coverage h ON h.grant_id=c.grant_id AND h.device_id=c.device_id

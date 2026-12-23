@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -75,10 +74,8 @@ func newUsageEnv(t *testing.T, opts usageEnvOpts) *usageEnv {
 	t.Cleanup(oa.CloseIdleConnections)
 	h := hub.New()
 	c := scheduler.New(st, oa, h, scheduler.DefaultConfig())
-	s := New(st, oa, c, h, Config{AdminKey: "test-admin", AgentEndpoint: "https://accts.test", UsageStore: us, Vault: v, UsageEnabled: opts.enabled})
-	ts := httptest.NewUnstartedServer(s.AgentHandler())
-	ts.TLS = AgentTLSConfig()
-	ts.StartTLS()
+	s := New(st, oa, c, h, Config{AdminKey: "test-admin", UsageStore: us, Vault: v, UsageEnabled: opts.enabled})
+	ts := httptest.NewTLSServer(s.Handler())
 	t.Cleanup(ts.Close)
 	t.Cleanup(func() {
 		s.Shutdown()
@@ -101,20 +98,11 @@ func newUsageEnv(t *testing.T, opts usageEnvOpts) *usageEnv {
 
 func (e *usageEnv) addDevice(t *testing.T, tenantID, name string) usageDevice {
 	t.Helper()
-	code, _, err := e.store.CreateEnrollmentCode(tenantID, "", "platform")
+	dev, _, token, err := e.store.BindDevice(tenantID, name, "", "", "", store.AppInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	cert := makeClientCert(t)
-	x, err := x509.ParseCertificate(cert.Certificate[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	dev, _, err := e.store.RegisterDevice(code, name, "", "", "", store.AppInfo{}, certFingerprint(x))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return usageDevice{dev: dev, client: e.clientFor(t, cert)}
+	return usageDevice{dev: dev, client: e.clientFor(token)}
 }
 
 func (e *usageEnv) primary() usageDevice { return usageDevice{dev: e.device, client: e.client} }
@@ -677,7 +665,7 @@ func TestUsageBreakdownDeletedEntitiesAndTenantLabels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 5, PoolIDs: []string{pool}}, "platform"); err != nil {
+	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 5, Pools: []store.TenantPoolInput{{PoolID: pool}}}, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	keepAcc, err := e.store.GetAccount(keep)
@@ -720,9 +708,9 @@ func TestUsageBreakdownDeletedEntitiesAndTenantLabels(t *testing.T) {
 	if _, _, err := e.store.ReleaseGrant(gGone.ID, "", true, "platform"); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.store.DeleteAccount(gone, "platform"); err != nil {
-		t.Fatal(err)
-	}
+	deletion := "/api/accounts/" + gone + "/deletion"
+	preview := e.call(t, deletion, nil, 200)
+	e.call(t, deletion, map[string]any{"impactVersion": preview["impactVersion"]}, 200)
 	db := rawDB(t, e.dbPath)
 	if _, err := db.Exec(`DELETE FROM devices WHERE id = ?`, b.dev.ID); err != nil {
 		t.Fatal(err)

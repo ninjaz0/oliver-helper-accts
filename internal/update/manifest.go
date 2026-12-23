@@ -149,14 +149,15 @@ func (m *ReleaseManifest) Validate() error {
 	if m.Build < 0 {
 		return invalidf("构建号无效")
 	}
-	if m.DMG != nil {
-		if !IsSHA256Hex(m.DMG.SHA256) || m.DMG.Size <= 0 || !isSafeBaseName(m.DMG.Filename) {
+	if a := m.DMG; a != nil {
+		if !IsSHA256Hex(a.SHA256) || a.Size <= 0 || !isSafeBaseName(a.Filename) ||
+			!strings.HasSuffix(a.Filename, ".dmg") || strings.EqualFold(a.Filename, "latest.dmg") || a.URL != "/downloads/"+a.Filename {
 			return invalidf("安装包信息无效")
 		}
 	}
 	if m.Windows != nil {
 		for _, a := range []*WindowsArtifact{m.Windows.AMD64, m.Windows.ARM64} {
-			if a != nil && (!IsWindowsArtifactName(a.Filename) || !IsSHA256Hex(a.SHA256) || a.Size <= 0 || strings.TrimSpace(a.URL) == "") {
+			if a != nil && (!IsWindowsArtifactName(a.Filename) || !IsSHA256Hex(a.SHA256) || a.Size <= 0 || a.URL != "/downloads/"+a.Filename) {
 				return invalidf("Windows 安装包信息无效: %q", a.Filename)
 			}
 		}
@@ -172,7 +173,7 @@ func (m *ReleaseManifest) Validate() error {
 		if _, dup := files[f.Path]; dup {
 			return invalidf("文件路径重复: %q", f.Path)
 		}
-		if !IsSHA256Hex(f.SHA256) || !IsSHA256Hex(f.GzSHA256) || f.Size < 0 || f.GzSize <= 0 || strings.TrimSpace(f.GzURL) == "" {
+		if !IsSHA256Hex(f.SHA256) || !IsSHA256Hex(f.GzSHA256) || f.Size < 0 || f.GzSize <= 0 || f.GzURL != "/downloads/files/"+f.GzSHA256+".gz" {
 			return invalidf("文件条目无效: %q", f.Path)
 		}
 		files[f.Path] = f
@@ -238,7 +239,7 @@ func (m *ReleaseManifest) ValidateForPublish() error {
 	if m.Windows == nil && m.MacOS == nil && m.DMG == nil {
 		return invalidf("没有发布制品")
 	}
-	if a := m.DMG; a != nil && (a.Filename != ArtifactPrefix(m.Version, m.Build, a.SHA256)+".dmg" || a.URL != "/downloads/"+a.Filename) {
+	if a := m.DMG; a != nil && a.Filename != ArtifactPrefix(m.Version, m.Build, a.SHA256)+".dmg" {
 		return invalidf("DMG 名称或地址无效")
 	}
 	if w := m.Windows; w != nil {
@@ -246,7 +247,7 @@ func (m *ReleaseManifest) ValidateForPublish() error {
 			return invalidf("Windows 制品为空或构建号超过 65535")
 		}
 		for arch, a := range map[string]*WindowsArtifact{"amd64": w.AMD64, "arm64": w.ARM64} {
-			if a != nil && (a.Filename != ArtifactPrefix(m.Version, m.Build, a.SHA256)+"-windows-"+arch+path.Ext(a.Filename) || a.URL != "/downloads/"+a.Filename) {
+			if a != nil && a.Filename != ArtifactPrefix(m.Version, m.Build, a.SHA256)+"-windows-"+arch+path.Ext(a.Filename) {
 				return invalidf("Windows %s 名称或地址无效", arch)
 			}
 		}
@@ -256,7 +257,7 @@ func (m *ReleaseManifest) ValidateForPublish() error {
 	}
 	files := map[string]FileArtifact{}
 	for _, f := range m.MacOS.Files {
-		if f.GzURL != "/downloads/files/"+f.GzSHA256+".gz" || f.Size > MaxDeltaTarget || f.GzSize > MaxDeltaTarget {
+		if f.Size > MaxDeltaTarget || f.GzSize > MaxDeltaTarget {
 			return invalidf("文件地址或大小无效: %s", f.Path)
 		}
 		files[f.Path] = f
@@ -301,8 +302,7 @@ type ReleaseObject struct {
 	Size         int64
 }
 
-// Objects enumerates hosted objects. Legacy installers may use latest aliases
-// in URL, but Filename always identifies their on-disk object.
+// Objects enumerates hosted objects.
 func (m *ReleaseManifest) Objects() []ReleaseObject {
 	var objects []ReleaseObject
 	if a := m.DMG; a != nil {

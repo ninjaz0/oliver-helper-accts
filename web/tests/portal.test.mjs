@@ -2,10 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { api } from '../api.js';
-import { createCliEnrollHelper } from '../devices.js';
 import { validateGrantDraft } from '../grants.js';
 import {
-  usageScope, createReportLoader, usageSummaryHTML, deviceChip, batchResult,
+  usageScope, createReportLoader, usageSummaryHTML, batchResult,
   checkTenantUsage, downloadHTML, submitGrant, eligibleAccounts, eligibility, syncBudgets,
 } from '../portal.js';
 
@@ -63,12 +62,12 @@ test('late success, failure and A → B → A cannot replace the latest atomic r
   assert.deepEqual(adopted, ['latest']);
 });
 
-test('summary preserves exact requests, all three input types and separately estimated usage', () => {
+test('summary preserves exact requests and all three input types, and has no footnotes', () => {
   const html = usageSummaryHTML({ summary: { formal: { input: 90, cachedInput: 20, cacheWrite: 12,
     eventCount: 123456789, output: 10 }, estimated: { input: 50 } } });
   assert.match(html, /非缓存 58 · 缓存读取 20 · 缓存写入 12/);
   assert.match(html, /123,456,789/);
-  assert.match(html, /估算另列 · 50/);
+  assert.doesNotMatch(html, /估算|已验证/);
 });
 
 test('an unavailable usage store never reads as zero usage or as paused', () => {
@@ -77,47 +76,18 @@ test('an unavailable usage store never reads as zero usage or as paused', () => 
   assert.doesNotMatch(html, /quota-card|暂停统计|>0</);
 });
 
-test('revocation overrides a retained active report and same-name devices are distinct', () => {
-  const d = { id: 'dev-000001', name: 'Mac', hostname: 'hostA', status: 'revoked' };
-  const devices = [d, { ...d, id: 'dev-000002', hostname: 'hostB' }];
-  const html = deviceChip(d, devices, { collectionState: 'active', statusReportedAt: new Date(now).toISOString() });
-  assert.match(html, /hostA.*dev-000001/);
-  assert.match(html, /已吊销/);
-  assert.doesNotMatch(html, /采集中|badge--success|时间未知/);
-  assert.match(deviceChip({ ...d, status: 'active' }, devices), /暂无记录/);
-});
-
-test('release cards bind the digest and filename and always include the login origin', () => {
+test('release cards bind the filename and leave out technical details', () => {
   const dmg = { filename: 'Mac-1.dmg', size: 1024, sha256: 'a'.repeat(64) };
   const arm64 = { filename: 'Win-1.zip', size: 2048, sha256: 'b'.repeat(64) };
   const html = downloadHTML({ version: '1', dmg, windows: { arm64 }, notes: '<script>' },
-    'Windows ARM64', 'https://self.example');
-  assert.match(html, /https:\/\/self.example.*<\/code>/);
-  assert.match(html, /复制站点地址/);
-  assert.match(html, /href="\/downloads\/Win-1.zip"[^]*b{64}[^]*href="\/downloads\/Mac-1.dmg"[^]*a{64}/);
+    'Windows ARM64');
+  assert.match(html, /href="\/downloads\/Win-1.zip"[^]*href="\/downloads\/Mac-1.dmg"/);
+  assert.doesNotMatch(html, /SHA-256|[ab]{64}|登录站点|增量/);
   assert.doesNotMatch(html, /latest.dmg|增量更新|<script>/);
-});
-
-test('CLI enrollment stays collapsed and sends nothing until explicit generation', async t => {
-  const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
-  assert.match(html, /id="cli-root"/);
-  const calls = [];
-  t.mock.method(api, 'createRegistrationCode', async body => {
-    calls.push(body);
-    return { code: 'sample', expiresAt: new Date(now + 600000).toISOString(), agentCommand: '' };
-  });
-  const helper = createCliEnrollHelper({ clock: { now: () => now } });
-  assert.match(helper.render(), /aria-expanded="false"/);
-  helper.setTenant('e');
-  helper.toggle();
-  assert.equal(calls.length, 0);
-  await helper.generate();
-  try {
-    assert.deepEqual(calls, [{ tenantId: 'e' }]);
-    assert.match(helper.render(), /600.*秒[^]*sample[^]*disabled>复制命令/);
-    helper.setTenant('b');
-    assert.doesNotMatch(helper.render(), /sample/);
-  } finally { helper.reset(); }
+  // One system is shown at a time, the visitor's own first.
+  assert.match(html, /data-dl-target="0" aria-label="Windows ARM64" >[^]*data-dl-target="1" aria-label="macOS" hidden>/);
+  assert.match(html, /aria-pressed="true">Windows ARM64<[^]*aria-pressed="false">macOS</);
+  assert.match(downloadHTML(null, ''), /暂无可验证的安装包/);
 });
 
 test('custom minutes cannot fall back, valid grant writes run inside the modal lock', async t => {
@@ -233,4 +203,10 @@ test('grant and swap permissions wait for both responses and obey known stops in
   rules.resolve({ tenantId: 't', eligibility: { a: allow } });
   await failed;
   assert.ok(!eligibility(s, ctx).a.canSwapOut);
+});
+
+test('the sign-in page has no small print and does not point to the sign-in with the admin key', async () => {
+  const page = name => readFile(new URL('../' + name, import.meta.url), 'utf8');
+  assert.doesNotMatch(await page('index.html'), /管理密钥|自动统计本机/);
+  assert.match(await page('admin/index.html'), /管理密钥/);
 });

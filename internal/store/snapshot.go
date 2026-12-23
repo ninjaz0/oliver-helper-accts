@@ -16,17 +16,18 @@ type DashboardSnapshot struct {
 	TenantID          string            `json:"tenantId"`
 	TenantName        string            `json:"tenantName"`
 	ServerTime        string            `json:"serverTime"`
-	AgentEndpoint     string            `json:"agentEndpoint"`
 	Summary           SummarySnapshot   `json:"summary"`
 	Tenants           []TenantSnapshot  `json:"tenants"`
 	Pools             []PoolSnapshot    `json:"pools"`
 	Accounts          []AccountSnapshot `json:"accounts"`
 	ExclusiveAccounts []ExclusiveCard   `json:"exclusiveAccounts,omitempty"`
-	Devices           []DeviceSnapshot  `json:"devices"`
-	Grants            []GrantSnapshot   `json:"grants"`
-	TokenEvents       []TokenEventView  `json:"tokenEvents"`
-	AuditLogs         []AuditLogView    `json:"auditLogs"`
-	SwapRequests      []SwapRequestView `json:"swapRequests"`
+	// ClientLogin tells the administrator who signs in to cards themselves.
+	ClientLogin  string            `json:"clientLogin,omitempty"`
+	Devices      []DeviceSnapshot  `json:"devices"`
+	Grants       []GrantSnapshot   `json:"grants"`
+	TokenEvents  []TokenEventView  `json:"tokenEvents"`
+	AuditLogs    []AuditLogView    `json:"auditLogs"`
+	SwapRequests []SwapRequestView `json:"swapRequests"`
 }
 
 type SummarySnapshot struct {
@@ -52,12 +53,11 @@ type TenantSnapshot struct {
 	HasPassword         bool   `json:"hasPassword"`
 	Status              string `json:"status"`
 	IsAdmin             bool   `json:"isAdmin"`
+	Insider             bool   `json:"insider,omitempty"` // only told to administrators
 	PlanName            string `json:"planName"`
 	MaxDevices          int    `json:"maxDevices"`
 	MaxSharedGrants     int    `json:"maxSharedGrants"`
 	MaxLeases           int    `json:"maxLeases"`
-	// ExpiresAt is always "": tenants never expire, see Pools for per-pool expiry.
-	ExpiresAt string `json:"expiresAt"`
 	// PoolIDs lists only the currently unexpired pools.
 	PoolIDs []string `json:"poolIds"`
 	// Pools lists every bound pool including expired ones.
@@ -130,27 +130,24 @@ type AccountSnapshot struct {
 }
 
 type DeviceSnapshot struct {
-	CertIssuedAt    string `json:"certIssuedAt,omitempty"`
-	CertExpiresAt   string `json:"certExpiresAt,omitempty"`
-	ActiveGrants    int    `json:"activeGrants"`
-	StandbyGrants   int    `json:"standbyGrants"`
-	ReturningGrants int    `json:"returningGrants"`
+	ActiveGrants    int `json:"activeGrants"`
+	StandbyGrants   int `json:"standbyGrants"`
+	ReturningGrants int `json:"returningGrants"`
 
-	ID              string  `json:"id"`
-	TenantID        string  `json:"tenantId"`
-	TenantName      string  `json:"tenantName"`
-	Name            string  `json:"name"`
-	OS              string  `json:"os"`
-	Arch            string  `json:"arch"`
-	Hostname        string  `json:"hostname"`
-	CertFingerprint string  `json:"certFingerprint"`
-	Status          string  `json:"status"`
-	Online          bool    `json:"online"`
-	Hosting         bool    `json:"hosting"`
-	LocalState      string  `json:"localState,omitempty"`
-	LastSeenAt      string  `json:"lastSeenAt"`
-	AppInfo         AppInfo `json:"appInfo"`
-	CreatedAt       string  `json:"createdAt"`
+	ID         string  `json:"id"`
+	TenantID   string  `json:"tenantId"`
+	TenantName string  `json:"tenantName"`
+	Name       string  `json:"name"`
+	OS         string  `json:"os"`
+	Arch       string  `json:"arch"`
+	Hostname   string  `json:"hostname"`
+	Status     string  `json:"status"`
+	Online     bool    `json:"online"`
+	Hosting    bool    `json:"hosting"`
+	LocalState string  `json:"localState,omitempty"`
+	LastSeenAt string  `json:"lastSeenAt"`
+	AppInfo    AppInfo `json:"appInfo"`
+	CreatedAt  string  `json:"createdAt"`
 	// The exclusive card this computer uses, for an exclusive owner.
 	ExclusiveCurrentID     string `json:"exclusiveCurrentId,omitempty"`
 	ExclusiveAllExhausted  bool   `json:"exclusiveAllExhausted,omitempty"`
@@ -159,6 +156,10 @@ type DeviceSnapshot struct {
 	// Why and when this computer last changed cards. Empty if it never has.
 	ExclusiveLastSwitchReason string `json:"exclusiveLastSwitchReason,omitempty"`
 	ExclusiveLastSwitchAt     string `json:"exclusiveLastSwitchAt,omitempty"`
+	// ExclusiveNeedsLogin are the cards nobody has signed in to on this computer.
+	ExclusiveNeedsLogin []string `json:"exclusiveNeedsLogin,omitempty"`
+	// SignsIn: its client can sign in to cards itself.
+	SignsIn bool `json:"signsIn,omitempty"`
 }
 
 type GrantSnapshot struct {
@@ -172,6 +173,7 @@ type GrantSnapshot struct {
 	DeviceName        string `json:"deviceName"`
 	DeviceOnline      bool   `json:"deviceOnline"`
 	Kind              string `json:"kind"`
+	Rental            bool   `json:"rental,omitempty"`
 	Status            string `json:"status"`
 	StartsAt          string `json:"startsAt"`
 	EndsAt            string `json:"endsAt"`
@@ -204,24 +206,23 @@ type AuditLogView struct {
 }
 
 // BuildSnapshot constructs a role-scoped state snapshot without ever exposing encrypted or plain tokens.
-func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn func(deviceID string) bool) (DashboardSnapshot, error) {
+func (s *Store) BuildSnapshot(role, tenantID string, onlineFn func(deviceID string) bool) (DashboardSnapshot, error) {
 	current := s.now()
 	now := current.Unix()
 	onlineCutoff := now - 45
 
 	snap := DashboardSnapshot{
-		Role:          role,
-		TenantID:      tenantID,
-		ServerTime:    current.UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano),
-		AgentEndpoint: agentEndpoint,
-		Tenants:       []TenantSnapshot{},
-		Pools:         []PoolSnapshot{},
-		Accounts:      []AccountSnapshot{},
-		Devices:       []DeviceSnapshot{},
-		Grants:        []GrantSnapshot{},
-		TokenEvents:   []TokenEventView{},
-		AuditLogs:     []AuditLogView{},
-		SwapRequests:  []SwapRequestView{},
+		Role:         role,
+		TenantID:     tenantID,
+		ServerTime:   current.UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano),
+		Tenants:      []TenantSnapshot{},
+		Pools:        []PoolSnapshot{},
+		Accounts:     []AccountSnapshot{},
+		Devices:      []DeviceSnapshot{},
+		Grants:       []GrantSnapshot{},
+		TokenEvents:  []TokenEventView{},
+		AuditLogs:    []AuditLogView{},
+		SwapRequests: []SwapRequestView{},
 	}
 
 	// Scope membership and account data to the same SQLite snapshot.
@@ -239,6 +240,14 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	snap.ExclusiveAccounts, err = listExclusive(tx, role == "platform", tenantID, now)
 	if err != nil {
 		return snap, err
+	}
+	if role == "platform" {
+		if err = addLoginsTx(tx, snap.ExclusiveAccounts, now); err != nil {
+			return snap, err
+		}
+		if err = tx.QueryRow(`SELECT ` + clientLoginModeSQL).Scan(&snap.ClientLogin); err != nil {
+			return snap, err
+		}
 	}
 	// Map tenant -> pools and pool -> accounts. A tenant view only sees its unexpired pools.
 	tenantPools := map[string][]string{}
@@ -299,9 +308,9 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	tRows, err := tx.Query(
 		`SELECT t.id, t.name, t.username, (t.password_hash <> ''), t.status, t.is_admin, t.plan_name, t.max_devices, t.max_shared_grants, t.max_leases, t.created_at,
 		        (SELECT count(*) FROM devices d WHERE d.tenant_id=t.id AND d.status='active'),
-		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND g.account_id NOT IN (SELECT id FROM accounts WHERE exclusive_id IS NOT NULL) AND g.kind='share' AND g.status IN ('active','standby','returning')),
-		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND g.kind='lease' AND g.status IN ('active','returning')),
-		        EXISTS(SELECT 1 FROM exclusive_accounts x WHERE x.tenant_id=t.id), t.user_kind, t.exclusive_auto_switch
+		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND g.account_id NOT IN (SELECT id FROM accounts WHERE exclusive_id IS NOT NULL) AND g.kind='share' AND g.rental=0 AND g.status IN ('active','standby','returning')),
+		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND (g.kind='lease' OR g.rental=1) AND g.status IN ('active','returning')),
+		        EXISTS(SELECT 1 FROM exclusive_accounts x WHERE x.tenant_id=t.id), t.user_kind, t.exclusive_auto_switch, t.insider
 		 FROM tenants t WHERE (? = '' OR t.id = ?) ORDER BY t.created_at DESC`, tenantID, tenantID,
 	)
 	if err != nil {
@@ -311,11 +320,12 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		var ts TenantSnapshot
 		var created int64
 		if err := tRows.Scan(&ts.ID, &ts.Name, &ts.Username, &ts.HasPassword, &ts.Status, &ts.IsAdmin, &ts.PlanName, &ts.MaxDevices, &ts.MaxSharedGrants, &ts.MaxLeases, &created,
-			&ts.ActiveDevices, &ts.ActiveShared, &ts.ActiveLeases, &ts.HasExclusiveHistory, &ts.UserKind, &ts.ExclusiveAutoSwitch); err != nil {
+			&ts.ActiveDevices, &ts.ActiveShared, &ts.ActiveLeases, &ts.HasExclusiveHistory, &ts.UserKind, &ts.ExclusiveAutoSwitch, &ts.Insider); err != nil {
 			tRows.Close()
 			return snap, err
 		}
 		ts.CreatedAt = FormatTime(created)
+		ts.Insider = ts.Insider && role == "platform"
 		ts.PoolIDs = nonNilStrings(tenantPools[ts.ID])
 		ts.Pools = tenantPoolViews[ts.ID]
 		if ts.Pools == nil {
@@ -440,7 +450,11 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		case ModeIdle:
 			snap.Summary.IdleAccounts++
 		case ModeShared:
-			snap.Summary.SharedAccounts++
+			if as.DispatchMode == GrantLease {
+				snap.Summary.LeasedAccounts++
+			} else {
+				snap.Summary.SharedAccounts++
+			}
 		case ModeLeased:
 			snap.Summary.LeasedAccounts++
 		case ModeNeedsRelogin, ModeLeaseLost:
@@ -454,8 +468,8 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 
 	// Devices
 	dRows, err := tx.Query(
-		`SELECT d.id, d.tenant_id, t.name, d.name, d.os, d.arch, d.hostname, d.cert_fingerprint, d.status,
-		        max(d.last_seen_at, d.last_client_seen_at), d.app_info_json, d.created_at, d.last_client_seen_at, d.client_local_state, d.dispatch_enabled, d.exclusive_current_id,d.exclusive_switch_reason,d.exclusive_switch_at,d.cert_issued_at,d.cert_expires_at,
+		`SELECT d.id, d.tenant_id, t.name, d.name, d.os, d.arch, d.hostname, d.status,
+		        max(d.last_seen_at, d.last_client_seen_at), d.app_info_json, d.created_at, d.last_client_seen_at, d.client_local_state, d.dispatch_enabled, d.exclusive_current_id,d.exclusive_switch_reason,d.exclusive_switch_at,d.client_login,
  (SELECT count(*) FROM grants g WHERE g.device_id=d.id AND g.status='active'),
  (SELECT count(*) FROM grants g WHERE g.device_id=d.id AND g.status='standby'),
  (SELECT count(*) FROM grants g WHERE g.device_id=d.id AND g.status='returning')
@@ -469,19 +483,16 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	deviceOnlineMap := map[string]bool{}
 	for dRows.Next() {
 		var ds DeviceSnapshot
-		var fp sql.NullString
-		var lastSeen, created, clientSeen, switched, issued, expires int64
+		var lastSeen, created, clientSeen, switched int64
 		var enabled bool
 		var appRaw string
-		if err := dRows.Scan(&ds.ID, &ds.TenantID, &ds.TenantName, &ds.Name, &ds.OS, &ds.Arch, &ds.Hostname, &fp, &ds.Status, &lastSeen, &appRaw, &created, &clientSeen, &ds.LocalState, &enabled, &ds.ExclusiveCurrentID, &ds.ExclusiveLastSwitchReason, &switched, &issued, &expires, &ds.ActiveGrants, &ds.StandbyGrants, &ds.ReturningGrants); err != nil {
+		if err := dRows.Scan(&ds.ID, &ds.TenantID, &ds.TenantName, &ds.Name, &ds.OS, &ds.Arch, &ds.Hostname, &ds.Status, &lastSeen, &appRaw, &created, &clientSeen, &ds.LocalState, &enabled, &ds.ExclusiveCurrentID, &ds.ExclusiveLastSwitchReason, &switched, &ds.SignsIn, &ds.ActiveGrants, &ds.StandbyGrants, &ds.ReturningGrants); err != nil {
 			dRows.Close()
 			return snap, err
 		}
-		ds.CertFingerprint = fp.String
 		if switched > 0 {
 			ds.ExclusiveLastSwitchAt = FormatTime(switched)
 		}
-		ds.CertIssuedAt, ds.CertExpiresAt = FormatTime(issued), FormatTime(expires)
 		ds.LastSeenAt = FormatTime(lastSeen)
 		ds.CreatedAt = FormatTime(created)
 		ds.Hosting = ds.Status == "active" && onlineFn != nil && onlineFn(ds.ID)
@@ -526,7 +537,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	}
 	exclByDevice := map[string]exclDelivery{}
 	exRows, err := tx.Query(
-		`SELECT g.device_id, g.account_id, g.last_ack_generation, x.generation, g.last_push_at, g.last_ack_at, g.status
+		`SELECT g.device_id, g.account_id, g.last_ack_generation, `+deliveredVersionSQL("g", "x")+`, g.last_push_at, g.last_ack_at, g.status
 		 FROM grants g
 		 JOIN exclusive_accounts x ON x.id = g.account_id
 		 WHERE (? = '' OR g.tenant_id = ?) AND g.status IN ('active','returning')`, tenantID, tenantID,
@@ -559,12 +570,13 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 			continue
 		}
 		// The owner's list omits an expired selection that still decides the choice.
-		choice, err := ownerChoiceTx(tx, ds.TenantID, ds.ExclusiveCurrentID, auto, byOwner[ds.TenantID], now)
+		choice, err := ownerChoiceTx(tx, ds.TenantID, ds.ID, ds.ExclusiveCurrentID, auto, byOwner[ds.TenantID], now)
 		if err != nil {
 			return snap, err
 		}
 		ds.ExclusiveCurrentID = choice.current
-		ds.ExclusiveAllExhausted = auto && choice.exhausted()
+		ds.ExclusiveAllExhausted = auto && choice.exhausted
+		ds.ExclusiveNeedsLogin = choice.locked
 		if ds.ExclusiveCurrentID == "" {
 			continue
 		}
@@ -593,7 +605,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	// Grants (active & returning first, then standby)
 	gRows, err := tx.Query(
 		`SELECT g.id, g.tenant_id, t.name, g.account_id, a.label, a.email, g.device_id, d.name,
-		        g.kind, g.status, g.starts_at, g.ends_at, g.last_ack_generation, g.last_push_at, g.via_pool, g.follow_pool_expiry
+		        g.kind, g.rental, g.status, g.starts_at, g.ends_at, g.last_ack_generation, g.last_push_at, g.via_pool, g.follow_pool_expiry
 		 FROM grants g
 		 JOIN tenants t ON t.id = g.tenant_id
 		 JOIN accounts a ON a.id = g.account_id
@@ -609,7 +621,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		var gs GrantSnapshot
 		var starts, ends, lastPush int64
 		if err := gRows.Scan(&gs.ID, &gs.TenantID, &gs.TenantName, &gs.AccountID, &gs.AccountLabel, &gs.AccountEmail,
-			&gs.DeviceID, &gs.DeviceName, &gs.Kind, &gs.Status, &starts, &ends, &gs.LastAckGeneration, &lastPush, &gs.ViaPool, &gs.FollowPoolExpiry); err != nil {
+			&gs.DeviceID, &gs.DeviceName, &gs.Kind, &gs.Rental, &gs.Status, &starts, &ends, &gs.LastAckGeneration, &lastPush, &gs.ViaPool, &gs.FollowPoolExpiry); err != nil {
 			gRows.Close()
 			return snap, err
 		}

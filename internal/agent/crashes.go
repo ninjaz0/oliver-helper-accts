@@ -25,11 +25,12 @@ type PendingCrash struct {
 	Stack    string `json:"stack,omitempty"`
 }
 
-func reportLock(folder string) (func(), error) {
+// reportLock waits for the other process for up to patience.
+func reportLock(folder string, patience time.Duration) (func(), error) {
 	if err := ensurePrivateDir(folder); err != nil {
 		return nil, err
 	}
-	for range 100 {
+	for range patience / (10 * time.Millisecond) {
 		if unlock, err := acquireFileLock(filepath.Join(folder, ".lock")); err == nil {
 			return unlock, nil
 		}
@@ -60,7 +61,8 @@ func RecordCrash(dir, process, kind string, exit int, detail string) {
 // atomically publishing the sanitized index and never follow symlinks.
 func updateCrashes(dir string, edit func([]PendingCrash) []PendingCrash) ([]PendingCrash, error) {
 	folder := filepath.Join(dir, "crashes")
-	unlock, err := reportLock(folder)
+	// The desktop program does this before it shows a window.
+	unlock, err := reportLock(folder, time.Second)
 	if err != nil {
 		return nil, err
 	}

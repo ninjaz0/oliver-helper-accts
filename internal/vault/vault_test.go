@@ -20,7 +20,7 @@ func TestExclusiveProfileBoundToRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	const id, email, password, seed = "demo", "demo@example.test", " ---- 中文 $% ! ", "EXAMPLE"
-	sealed, err := v.SealExclusiveProfile(id, email, password, seed)
+	sealed, err := v.SealExclusiveProfile(id, email, ExclusiveProfile{Password: password, TOTPSecret: seed})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,6 +35,21 @@ func TestExclusiveProfileBoundToRecord(t *testing.T) {
 	var body struct{ Password, TOTPSecret string }
 	if err != nil || json.Unmarshal(raw, &body) != nil || body.Password != password || body.TOTPSecret != seed {
 		t.Fatal("profile fields did not survive encrypted round trip")
+	}
+	// An older server reads the same bytes, so a card without an inbox must
+	// not carry a trace of one.
+	if bytes.Contains(raw, []byte("Inbox")) {
+		t.Fatal(string(raw))
+	}
+	full := ExclusiveProfile{Password: password, TOTPSecret: seed, Inbox: "https://mail.example.test/x"}
+	if sealed, err = v.SealExclusiveProfile(id, email, full); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := v.OpenExclusiveProfile(id, email, sealed); err != nil || got != full || strings.Contains(fmt.Sprintf("%v %#v", got, got), "mail.example") {
+		t.Fatal(got, err)
+	}
+	if _, err := v.SealExclusiveProfile(id, email, ExclusiveProfile{Password: password}); err == nil {
+		t.Fatal("sealed a card that cannot be signed in to")
 	}
 	if _, err := v.Decrypt(id, sealed); err == nil {
 		t.Fatal("profile could be read as an OAuth credential")

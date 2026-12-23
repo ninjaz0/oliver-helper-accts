@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -35,7 +36,7 @@ func newTestCore(t *testing.T) (*Core, string) {
 	if err := os.MkdirAll(home, 0700); err != nil {
 		t.Fatal(err)
 	}
-	c, err := NewCore(filepath.Join(base, "st"), "", []string{home})
+	c, err := NewCore(filepath.Join(base, "st"), []string{home})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,11 +130,13 @@ func TestCoreInProcessRunCallSubscribe(t *testing.T) {
 		}
 	})
 	var selfCalls atomic.Int32
+	left := make(chan struct{}, 4)
 	var selfUnsub func()
 	selfUnsub = c.Subscribe(func(string, any) {
 		selfCalls.Add(1)
 		selfUnsub() // unsubscribe from inside fn
 		selfUnsub() // idempotent
+		left <- struct{}{}
 	})
 
 	raw, err := c.Call(context.Background(), "get_snapshot", nil)
@@ -160,6 +163,15 @@ func TestCoreInProcessRunCallSubscribe(t *testing.T) {
 		if got != notify {
 			t.Fatalf("subscriber snapshot NotifyExpiry=%v want %v", got, notify)
 		}
+		if !notify {
+			// Every subscriber is served on its own. The next event comes only
+			// after this one has left, and must not reach it.
+			select {
+			case <-left:
+			case <-time.After(5 * time.Second):
+				t.Fatal("self-unsubscribing subscriber was not called")
+			}
+		}
 	}
 	if n := selfCalls.Load(); n != 1 {
 		t.Fatalf("self-unsubscribing subscriber called %d times, want 1", n)
@@ -170,7 +182,7 @@ func TestCoreInProcessRunCallSubscribe(t *testing.T) {
 	mu.Lock()
 	before := len(events)
 	mu.Unlock()
-	if _, err := c.Call(context.Background(), "dismiss_desktop_hint", nil); err != nil {
+	if _, err := c.Call(context.Background(), "update_preferences", json.RawMessage(`{"notifyExpiry":false}`)); err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()
@@ -212,7 +224,7 @@ func TestCoreCallWhenStateLockHeld(t *testing.T) {
 		t.Fatal("Run succeeded while another holder owns the state lock")
 	}
 	_, err = c.Call(context.Background(), "get_snapshot", nil)
-	if !errors.Is(err, ErrCoreLocked) || !strings.Contains(err.Error(), "另一个 OliverACCTS 或 accts-agent run 正在运行") {
+	if !errors.Is(err, ErrCoreLocked) {
 		t.Fatalf("want explicit lock error, got %v", err)
 	}
 	// A finished failed attempt is not reported to a later WaitReady (it waits for
@@ -259,19 +271,7 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// check_update answers without a request on hosts that have no desktop build.
-func useUpdatePlatform(t *testing.T) {
-	t.Helper()
-	goos, goarch := updateGOOS, updateGOARCH
-	updateGOOS, updateGOARCH = "darwin", "arm64"
-	t.Cleanup(func() { updateGOOS, updateGOARCH = goos, goarch })
-}
-
-// UseUpdatePlatform serves the external test package.
-var UseUpdatePlatform = useUpdatePlatform
-
 func TestCoreCallRejectsUnknownAndSanitizesErrors(t *testing.T) {
-	useUpdatePlatform(t)
 	c, _ := newTestCore(t)
 	jwt := fakeJWT(`{"sub":"leak"}`)
 
@@ -286,13 +286,19 @@ func TestCoreCallRejectsUnknownAndSanitizesErrors(t *testing.T) {
 
 	secretRT := "rt_LEAK_0123456789abcdef"
 	secretSK := "sk-LEAK0123456789abcdef"
-	c.UpdateHTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return nil, errors.New("upstream echoed refresh_token=" + secretRT + " Authorization: Bearer " + secretSK + " id=" + jwt)
-	})}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "upstream echoed refresh_token=" + secretRT + " Authorization: Bearer " + secretSK + " id=" + jwt})
+	}))
+	defer srv.Close()
+	c.mu.Lock()
+	c.cfg.ServerURL, c.cfg.InsecureLocal = srv.URL, true
+	c.mu.Unlock()
+	saveFixture(t, c.configPath(), c.cfg)
 	startCore(t, c)
-	_, err = c.Call(context.Background(), "check_update", json.RawMessage(`{"currentVersion":"0.1.0","currentBuild":1}`))
-	if err == nil {
-		t.Fatal("expected check_update to fail through the failing transport")
+	_, err = c.Call(context.Background(), "login", json.RawMessage(`{"username":"demo","password":"password"}`))
+	if err == nil || !strings.Contains(err.Error(), "upstream echoed") {
+		t.Fatalf("expected the answer of the server, got %v", err)
 	}
 	for _, leak := range []string{secretRT, secretSK, jwt} {
 		if strings.Contains(err.Error(), leak) {
@@ -336,40 +342,9 @@ func TestCoreMethodsMatchDispatch(t *testing.T) {
 	}
 }
 
-// TestCoreRunCancelledMidFlight cancels Run while the daemon is connected-or-retrying
-// and a Call is in flight: Run must drain the call, stop the daemon, release the lock,
-// and allow an immediate re-run.
+// Cancellation drains in-flight calls before releasing the state lock.
 func TestCoreRunCancelledMidFlight(t *testing.T) {
-	useUpdatePlatform(t)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "maintenance", http.StatusServiceUnavailable)
-	})}
-	go srv.Serve(ln)
-	t.Cleanup(func() { srv.Close() })
-
 	c, _ := newTestCore(t)
-	c.mu.Lock()
-	c.LegacyV1 = true
-	c.cfg.ServerURL = "http://" + ln.Addr().String()
-	c.cfg.InsecureLocal = true
-	c.mu.Unlock()
-	saveFixture(t, c.configPath(), c.cfg)
-	if err := atomicWriteFile(c.tokenPath, []byte("devtok_SECRET\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	c.UpdateHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		close(entered)
-		<-release
-		return nil, errors.New("aborted")
-	})}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	runDone := make(chan error, 1)
 	go func() { runDone <- c.Run(ctx) }()
@@ -378,19 +353,10 @@ func TestCoreRunCancelledMidFlight(t *testing.T) {
 	if err := c.WaitReady(wctx); err != nil {
 		t.Fatal(err)
 	}
-	c.mu.Lock()
-	daemonRunning := c.daemonCancel != nil
-	c.mu.Unlock()
-	if !daemonRunning {
-		t.Fatal("enrolled Core did not auto-start its daemon")
+	release, err := c.enter() // a call that takes its time
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	callDone := make(chan error, 1)
-	go func() {
-		_, err := c.Call(context.Background(), "check_update", nil)
-		callDone <- err
-	}()
-	<-entered
 	cancel()
 
 	select {
@@ -411,10 +377,7 @@ func TestCoreRunCancelledMidFlight(t *testing.T) {
 		}
 	}
 
-	close(release)
-	if err := <-callDone; err == nil {
-		t.Fatal("expected aborted check_update to fail")
-	}
+	release()
 	select {
 	case err := <-runDone:
 		if err != nil {
@@ -437,12 +400,6 @@ func TestCoreRunCancelledMidFlight(t *testing.T) {
 
 	// Immediate re-run on the same Core.
 	stop := startCore(t, c)
-	c.mu.Lock()
-	daemonRunning = c.daemonCancel != nil
-	c.mu.Unlock()
-	if !daemonRunning {
-		t.Fatal("re-run did not restart the daemon")
-	}
 	if err := stop(); err != nil {
 		t.Fatal(err)
 	}
@@ -546,7 +503,7 @@ func TestSnapshotContainsNoSecrets(t *testing.T) {
 	}
 	reloadDaemon := func() {
 		c.mu.Lock()
-		c.daemon = c.newDaemon(c.identityGen, c.cfg.ServerURL, nil, "", c.cfg.CodexHomes)
+		c.daemon = c.newDaemon(c.identityGen, 0, c.cfg.ServerURL, nil, "", c.cfg.CodexHomes)
 		c.mu.Unlock()
 	}
 
@@ -584,27 +541,6 @@ func TestSnapshotContainsNoSecrets(t *testing.T) {
 	}
 	check("password")
 
-	// 4. mTLS with a real device.pem.
-	if err := removeFile(c.tokenPath); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := LoadOrCreateIdentity(c.identityPath, true); err != nil {
-		t.Fatal(err)
-	}
-	pemRaw, err := os.ReadFile(c.identityPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, line := range strings.Split(string(pemRaw), "\n") {
-		if line = strings.TrimSpace(line); len(line) >= 16 && !strings.HasPrefix(line, "-----") {
-			addSecret(line)
-		}
-	}
-	if c.Snapshot().AuthMode != "mtls" {
-		t.Fatal("expected mtls auth mode")
-	}
-	check("mtls")
-
 	writeState := func(st LocalState) {
 		raw, _ := json.Marshal(st)
 		if err := atomicWriteFile(filepath.Join(c.stateDir, "agent-state.json"), raw, 0600); err != nil {
@@ -612,7 +548,7 @@ func TestSnapshotContainsNoSecrets(t *testing.T) {
 		}
 	}
 
-	// 5. Active Mode A share.
+	// 4. Active Mode A share.
 	shareTok := CodexAuthTokens{
 		IDToken:      fakeJWT(`{"email":"shared@example.com","https://api.openai.com/auth":{"chatgpt_account_id":"acc-share"}}`),
 		AccessToken:  "at_share_SECRET_abc",
@@ -631,7 +567,7 @@ func TestSnapshotContainsNoSecrets(t *testing.T) {
 	}
 	check("mode A share")
 
-	// 6. Active Mode B lease with a real RT in auth.json plus an offline park.
+	// 5. Active Mode B lease with a real RT in auth.json plus an offline park.
 	leaseTok := CodexAuthTokens{
 		IDToken:      fakeJWT(`{"email":"lease@example.com","https://api.openai.com/auth":{"chatgpt_account_id":"acc-lease"}}`),
 		AccessToken:  "at_lease_SECRET_xyz",
@@ -654,15 +590,15 @@ func TestSnapshotContainsNoSecrets(t *testing.T) {
 	}
 	check("mode B lease")
 
-	// 7. lastError and logs fed with synthetic credentials through every entry point.
+	// 6. lastError and logs fed with synthetic credentials through every entry point.
 	errJWT := fakeJWT(`{"sub":"err"}`)
 	leakRT := "rt_LASTERR_0123456789"
 	leakSK := "sk-LASTERR0123456789"
 	addSecret(errJWT, leakRT, leakSK)
 	detail := "upstream said refresh_token=" + leakRT + " Authorization: Bearer " + leakSK + " jwt " + errJWT
-	c.handleDaemonEvent(c.identityGen, DaemonEvent{Kind: "connection", State: "reconnecting", Detail: detail})
+	c.handleDaemonEvent(c.identityGen, 0, DaemonEvent{Kind: "connection", State: "reconnecting", Detail: detail})
 	check("lastError via connection event")
-	c.handleDaemonEvent(c.identityGen, DaemonEvent{Kind: "revoked", State: "revoked", Detail: detail})
+	c.handleDaemonEvent(c.identityGen, 0, DaemonEvent{Kind: "revoked", State: "revoked", Detail: detail})
 	check("lastError via revoked event")
 	c.mu.Lock()
 	c.lastError = detail
@@ -670,7 +606,7 @@ func TestSnapshotContainsNoSecrets(t *testing.T) {
 	c.mu.Unlock()
 	check("raw lastError")
 
-	if len(stages) < 9 {
+	if len(stages) < 8 {
 		t.Fatalf("audit covered only %d stages", len(stages))
 	}
 }
@@ -679,7 +615,7 @@ func TestRunDropsStalePreLockIdentity(t *testing.T) {
 	dir, oldHome, home := t.TempDir(), t.TempDir(), t.TempDir()
 	path := filepath.Join(dir, "ui-config.json")
 	saveFixture(t, path, UIConfig{DeviceID: "old", TenantID: "old", Username: "old", CodexHomes: []string{oldHome}})
-	c, err := NewCore(dir, "", []string{home})
+	c, err := NewCore(dir, []string{home})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -691,4 +627,61 @@ func TestRunDropsStalePreLockIdentity(t *testing.T) {
 		t.Fatal("retained stale identity or home")
 	}
 	wantAbsent(t, filepath.Join(oldHome, ".accts-home.lock"))
+}
+
+func TestPortalConfigMigration(t *testing.T) {
+	const server = "https://server.example.test"
+	for _, tc := range []struct{ name, old, want string }{
+		{"old default", server + "/portal/", server + "/"},
+		{"relative", "/portal/", server + "/"},
+		{"custom", "https://other.example.test/portal/", "https://other.example.test/portal/"},
+		{"custom path", server + "/other/portal/", server + "/other/portal/"},
+		{"current", server + "/", server + "/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, home := newTestCore(t)
+			raw, _ := json.Marshal(map[string]any{"serverUrl": server + "/", "portalUrl": tc.old, "futureField": "keep", "notifyExpiry": false})
+			if err := os.WriteFile(c.configPath(), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			preview := loadCore(c.stateDir, []string{home})
+			if preview.cfg.PortalURL != tc.want {
+				t.Errorf("preview got %q", preview.cfg.PortalURL)
+			}
+			if b, err := os.ReadFile(c.configPath()); err != nil || string(b) != string(raw) {
+				t.Fatal("read-only preview wrote config", err)
+			}
+			for range 2 {
+				stop := startCore(t, c)
+				if got := c.Snapshot().Config.PortalURL; got != tc.want {
+					t.Errorf("got %q, want %q", got, tc.want)
+				}
+				if err := stop(); err != nil {
+					t.Fatal(err)
+				}
+				b, err := os.ReadFile(c.configPath())
+				var cfg map[string]any
+				if err != nil || json.Unmarshal(b, &cfg) != nil || cfg["portalUrl"] != tc.want || cfg["futureField"] != "keep" || cfg["notifyExpiry"] != false {
+					t.Fatalf("unexpected config %s (%v)", b, err)
+				}
+				if tc.old == tc.want && string(raw) != string(b) {
+					t.Fatal("rewrote current configuration")
+				}
+			}
+		})
+	}
+}
+
+func TestLoginDiagnosticsHidePersonalDetails(t *testing.T) {
+	c, _ := newTestCore(t)
+	const detail = "登录失败 /Users/fixture/.codex/auth.json owner@example.test access_token=secret"
+	c.appendLogLocked("error", detail)
+	_, err := c.Call(t.Context(), detail, nil)
+	for _, msg := range []string{c.logs[0].Detail, err.Error(), ProcessLog(c.stateDir, "agent").Tail(2048)} {
+		for _, leak := range []string{"/Users/fixture", "owner@example.test", "secret"} {
+			if strings.Contains(msg, leak) {
+				t.Error("personal detail in login diagnostic")
+			}
+		}
+	}
 }

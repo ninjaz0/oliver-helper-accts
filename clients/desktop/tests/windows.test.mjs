@@ -91,7 +91,7 @@ async function page(name, respond = () => undefined) {
   let app;
   if (name) {
     const replaceUI = s => s.replace("'./ui.js'", JSON.stringify(ui));
-    const exports = { login: 'doLogin, session', settings: 'session, changeHomes, changeDedicated, feedbackDialog, outbox, setTab, componentsCard, homesCard, expiryDesc',
+    const exports = { login: 'doLogin, session', settings: 'session, changeHomes, changeDedicated, feedbackDialog, outbox, setTab, componentsCard, homesCard, expiryDesc, launchDesc, bgDesc',
       popover: 'session, onRowClick, overlay, S, closeDrawers, quit, doSwitch' }[name];
     app = await import(moduleURL(replaceUI(source(name + '.js'))
       .replace("'./exclusive.js'", JSON.stringify(moduleURL(replaceUI(source('exclusive.js')))))
@@ -155,7 +155,8 @@ test('login validates HTTPS, clears on edit and every failure, retains account a
   let message;
   const { app, ids, calls } = await page('login', m => { if (m === 'login_at_server') throw Error(message); });
   const { username, password, server, eye } = ids;
-  assert.match(ids.target.textContent, /example.test:8443/);
+  assert.equal(server.value, 'https://example.test:8443');
+  assert.equal(ids.source.textContent, '', 'an ordinary site is not mentioned');
   password.value = 'fixture';
   eye.emit('click');
   server.value = 'http://wrong.test'; server.emit('input');
@@ -514,10 +515,130 @@ test('settings distinguish notification states and show global versus removable 
   await flush();
   assert.match(app.outbox.textContent, /20 \/ 20.*可清理 0/);
   assert.match(app.outbox.textContent, /重发崩溃报告/);
-  for (const [notificationStatus, text] of [['disabled', /系统已关闭/], ['unknown', /待核实/],
-    ['unavailable', /不可用/], ['delivery_failed', /投递失败/], ['available', /渠道可用/]]) {
+  const show = (notifyExpiry, notificationStatus) => {
+    app.session.snap.config.notifyExpiry = notifyExpiry;
     app.session.desktop = { notificationStatus };
     app.setTab('general');
-    assert.match(app.expiryDesc.textContent, text);
+    return app.expiryDesc.textContent;
+  };
+  for (const [status, text] of [['disabled', /系统已关闭/], ['denied', /系统设置中允许/], ['not_authorized', /尚未授权/],
+    ['unavailable', /不可用/], ['delivery_failed', /投递失败/]]) {
+    assert.match(show(true, status), text);
+    assert.equal(show(false, status), '', 'nobody has asked for notifications');
   }
+  for (const status of ['authorized', 'available', 'unknown']) assert.equal(show(true, status), '');
+});
+
+test('the account in use cannot be chosen again and is not greyed out', async () => {
+  const { shared } = await page('');
+  const item = { id: 'a', source: 'cloud', title: '账号', isActive: true };
+  const classes = row => [...row.names].join(' ');
+  const row = shared.accountRow(item, { mode: 'popover' });
+  assert.ok(row.disabled);
+  assert.match(classes(row), /is-active/);
+  assert.doesNotMatch(classes(row), /is-disabled|is-clickable/);
+  assert.match(classes(shared.accountRow(item, { mode: 'popover', disabled: true })), /is-disabled/);
+});
+
+test('the login window shows the address only when it is needed', async () => {
+  let message = '账号或密码错误';
+  const fresh = await page('login', m => { if (m === 'login_at_server') throw Error(message); });
+  const { username, password, server, address } = fresh.ids;
+  const attempt = async () => {
+    username.value = 'demo'; password.value = 'fixture';
+    await fresh.app.doLogin();
+  };
+  assert.equal(address.hidden, true);
+  await attempt();
+  assert.equal(address.hidden, true, 'a wrong password has nothing to do with it');
+  message = '无法连接服务器';
+  await attempt();
+  assert.equal(address.hidden, false, 'a wrong address looks like this');
+  server.value = 'http://wrong.test'; server.emit('input');
+  await attempt();
+  assert.equal(document.activeElement, server);
+
+  const unset = await page('login', m => m === 'get_snapshot' ? snap(1, { serverUrl: '', serverSource: 'unset' }) : {});
+  assert.equal(unset.ids.address.hidden, false);
+  unset.emit('ui:shown', { window: 'login' });
+  assert.equal(document.activeElement, unset.ids.server);
+
+  const bound = await page('login', m => m === 'get_snapshot' ? snap(1, { serverUrl: '', serverEditable: false }) : {});
+  assert.equal(bound.ids.address.hidden, true, 'it cannot be changed here');
+  assert.match(bound.ids.source.textContent, /未配置站点/);
+  const doubtful = await page('login', m => m === 'get_snapshot' ? snap(1, { serverSource: 'unconfirmed' }) : {});
+  assert.equal(doubtful.ids.address.hidden, false, 'an address in doubt has to be seen');
+});
+
+test('escape closes the login window, and nothing follows its button', async () => {
+  const { calls } = await page('login');
+  document.emit('keydown', { key: 'Escape', target: {} });
+  assert.ok(calls.some(([method, params]) => method === 'close_window' && params.window === 'login'));
+  assert.match(source('login.html'), /id="submit"[^>]*>登录<\/button>\s*<\/form>\s*<\/main>/);
+});
+
+test('the rows about starting by itself speak up only when something is wrong', async () => {
+  const { app } = await page('settings');
+  const texts = desktop => {
+    app.session.desktop = { launchAtLoginSupported: true, ...desktop };
+    app.setTab('general');
+    return [app.launchDesc.textContent, app.bgDesc.textContent];
+  };
+  const background = { supported: true, enabled: true, connected: true, systemStatus: 'enabled', statusText: '后台已运行' };
+  for (const launchAtLoginStatus of ['enabled', 'disabled', 'notRegistered']) assert.deepEqual(texts({ launchAtLoginStatus, background }), ['', '']);
+  assert.equal(texts({ launchAtLoginStatus: 'enabled', background: { ...background, enabled: false, connected: false, systemStatus: 'notRegistered', statusText: '后台未开启' } })[1], '');
+  assert.match(texts({ launchAtLoginStatus: 'requiresApproval', background })[0], /等待系统批准/);
+  assert.match(texts({ background })[0], /读取失败/);
+  assert.match(texts({ launchAtLoginStatus: 'new state', background })[0], /待核实/);
+  for (const [change, text] of [[{ connected: false, statusText: '正在连接后台…' }, /正在连接/], [{ enabled: false, statusText: '托管已停用，请检查系统设置' }, /已停用/],
+    [{ systemStatus: 'requiresApproval', statusText: '待系统批准' }, /待系统批准/], [{ restoreFailed: true }, /没有启动/],
+    [{ outdated: true, statusText: '退出 ChatGPT 后会完成后台更新' }, /退出 ChatGPT/]]) {
+    assert.match(texts({ launchAtLoginStatus: 'enabled', background: { ...background, ...change } })[1], text);
+  }
+});
+
+test('the panel speaks about an update only while there is something to see or to do', async () => {
+  const { shared } = await page('');
+  const line = (u, told) => { const l = shared.updateLine({ canSelfUpdate: true, ...u }, told); return l && [l.text, l.act]; };
+  assert.equal(line({ phase: 'latest' }), null);
+  assert.equal(line({ phase: 'available', available: true, required: true, title: '新版本 v0.7.2' }), null, 'it begins by itself');
+  assert.deepEqual(line({ phase: 'downloading', stageText: '下载中 40%', locked: true }), ['下载中 40%', undefined]);
+  assert.deepEqual(line({ phase: 'failed', available: true, error: 'x' }), ['更新失败', 'retry']);
+  assert.deepEqual(line({ phase: 'failed', available: true, locked: true, lockText: '需要更新才能继续使用' }), ['需要更新才能继续使用', 'retry']);
+  assert.deepEqual(line({ phase: 'available', available: true, canSelfUpdate: false, title: '新版本 v0.7.2' }), ['新版本 v0.7.2', 'details']);
+  const undone = { phase: 'undone', available: true, canSelfUpdate: false, outcome: 'v0.7.2 打不开，已换回 v0.7.1', outcomeTone: 'warning' };
+  assert.deepEqual(line(undone), [undone.outcome, undefined]);
+  assert.equal(line(undone, true), null, 'told once');
+  assert.equal(shared.updateLine({ outcome: '已更新到 v0.7.2', outcomeTone: 'success' }).bad, false);
+});
+
+test('an outcome is told until the panel closes', async () => {
+  const { app, ids, emit } = await page('popover');
+  emit('core:push', { event: 'update_state', data: { phase: 'latest', outcome: '已更新到 v0.7.2', outcomeTone: 'success' } });
+  await flush();
+  assert.match(ids.update.textContent, /已更新到 v0\.7\.2/);
+  emit('ui:hidden', { window: 'popover' });
+  await flush();
+  assert.equal(ids.update.hidden, true);
+  assert.equal(app.S.outcomeTold, true);
+});
+
+test('the settings mark a test release and offer what helps', async () => {
+  const { app, body } = await page('settings');
+  const show = u => {
+    app.session.update = { currentLabel: 'v0.7.2（构建 720）', canSelfUpdate: true, ...u };
+    app.setTab('general');
+    const has = key => !!body.querySelector(`[data-fkey="${key}"]`);
+    return { text: body.textContent, retry: has('upd:retry'), download: has('upd:download') };
+  };
+  assert.match(show({ phase: 'latest', beta: true }).text, /测试版/);
+  assert.doesNotMatch(show({ phase: 'latest' }).text, /测试版/);
+  const locked = show({ phase: 'failed', available: true, locked: true, lockText: '需要更新才能继续使用', error: '网络连接失败', downloadUrl: 'https://example.test/x' });
+  assert.match(locked.text, /需要更新才能继续使用.*网络连接失败/);
+  assert.ok(locked.retry && locked.download);
+  const failed = show({ phase: 'failed', available: true, title: '新版本 v0.7.3', error: '网络连接失败', downloadUrl: 'https://example.test/x' });
+  assert.ok(failed.retry && failed.download);
+  const undone = show({ phase: 'undone', available: true, canSelfUpdate: false, title: 'v0.7.3 打不开，已换回 v0.7.2', downloadUrl: 'https://example.test/x' });
+  assert.match(undone.text, /已换回/);
+  assert.ok(!undone.retry && !undone.download);
 });

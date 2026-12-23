@@ -1,15 +1,16 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,12 @@ type serviceManager interface {
 	status() string
 	register() error
 	unregister() error
+	// forget unregisters and waits until the system has done it. Only a
+	// registration after that starts another program than the last one.
+	forget() error
+	// refusals counts how often the system has refused to start the program
+	// since the registration, 0 if it does not say so.
+	refusals() int
 	settings() error
 }
 type systemService struct{}
@@ -66,6 +73,38 @@ func (systemService) unregister() error {
 	}
 	return nil
 }
+func (systemService) forget() error {
+	if nativeService(5) != 1 {
+		return errors.New("系统没有确认注销后台服务")
+	}
+	return nil
+}
+func (systemService) refusals() int {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/bin/launchctl", "print", fmt.Sprintf("gui/%d/%s.agent", os.Getuid(), agent.BundleID)).Output()
+	if err != nil {
+		return 0
+	}
+	return countRefusals(string(out))
+}
+
+// countRefusals reads what launchctl prints about a service. The text is not
+// meant for programs, so nothing but the speed of a repair depends on it.
+func countRefusals(text string) int {
+	runs, refused := 0, false
+	for l := range strings.Lines(text) {
+		l = strings.TrimSpace(l)
+		if n, ok := strings.CutPrefix(l, "runs = "); ok {
+			runs, _ = strconv.Atoi(n)
+		}
+		refused = refused || strings.HasPrefix(l, "last exit code = 78")
+	}
+	if !refused {
+		return 0
+	}
+	return runs
+}
 func (s systemService) settings() error {
 	if s.status() == "unsupported" || nativeService(3) != 1 {
 		return errUnsupported
@@ -89,6 +128,9 @@ type macHost struct {
 	stopID         string
 	closed         bool
 	restoreFailed  bool
+	unreachable    time.Time // since when the enabled service does not answer
+	repairs        int       // attempts to start it, see service_repair_darwin.go
+	nextRepair     time.Time
 	mu             sync.Mutex // observers never wait on IPC
 	bg             backgroundState
 	snap           agent.LocalSnapshot
@@ -96,17 +138,11 @@ type macHost struct {
 }
 
 func newDesktopCore(dir string, rt runtimeInfo) (desktopCore, error) {
-	err := recoverUpdate(dir, rt.AppPath, systemService{})
-	if err != nil && !errors.Is(err, errRestoreRegistration) {
-		return nil, err
-	}
 	helper := filepath.Join(rt.AppPath, "Contents/Helpers/accts-agent")
 	if rt.AppPath == "" {
 		helper = os.Getenv("OLIVER_ACCTS_HELPER")
 	}
 	h := &macHost{dir: dir, helper: helper, service: systemService{}, rt: rt, ready: make(chan struct{})}
-	_, noticeErr := os.Lstat(restoreNotice(dir))
-	h.restoreFailed = errors.Is(err, errRestoreRegistration) || noticeErr == nil
 	h.refresh()
 	return h, nil
 }
@@ -149,8 +185,6 @@ func (h *macHost) refresh() {
 	}
 	if h.client != nil {
 		bg.Connected = true
-		bg.LegacyStop = !slices.Contains(h.client.hello.SupportedMethods, "stop_hosting_if_match")
-		bg.LegacyRetry = !slices.Contains(h.client.hello.SupportedMethods, "retry_pending_return_if_match")
 		if h.client.hello.HostMode == "session" {
 			bg.Kind = "session"
 		} else {
@@ -164,10 +198,7 @@ func (h *macHost) refresh() {
 		bg.Enabled = false
 		bg.StatusText = "托管已停用，请检查系统设置"
 	}
-	if h.restoreFailed && status != "enabled" && status != "requiresApproval" {
-		bg.RestoreFailed = true
-		bg.StatusText = errRestoreRegistration.Error()
-	}
+	h.describeRepair(&bg, status)
 	h.mu.Lock()
 	changed := bg != h.bg
 	h.bg = bg
@@ -186,6 +217,7 @@ func (h *macHost) WaitReady(ctx context.Context) error {
 }
 func (h *macHost) Run(ctx context.Context) error {
 	h.op.Lock()
+	h.afterUpdate(ctx)
 	h.reconnect(ctx)
 	if h.client == nil && !h.Snapshot().View.Lifecycle.ReadOnly {
 		h.inspect(ctx)
@@ -211,6 +243,7 @@ func (h *macHost) Run(ctx context.Context) error {
 		case <-ticker.C:
 			if h.op.TryLock() {
 				h.reconnect(ctx)
+				h.repairService(ctx, time.Now())
 				h.refreshIdlePresence(ctx, time.Now())
 				h.followEgress(time.Now())
 				h.op.Unlock()
@@ -222,7 +255,7 @@ func (h *macHost) Run(ctx context.Context) error {
 // followEgress has a helper observe the exit addresses of a signed-in Mac
 // while no Core does.
 func (h *macHost) followEgress(now time.Time) {
-	want := h.helper != "" && !h.closed && h.Snapshot().Enrolled && (h.client == nil || !h.client.hello.Egress)
+	want := h.helper != "" && !h.closed && h.Snapshot().Enrolled && h.client == nil
 	h.egress.follow(want, h.helper, h.dir, now)
 }
 func (h *macHost) inspect(parent context.Context) {
@@ -449,12 +482,12 @@ func (h *macHost) callClient(ctx context.Context, method string, raw json.RawMes
 	return result, err
 }
 
+// How long a page waits for its turn before it is told that the core is busy.
+const snapshotPatience = 1500 * time.Millisecond
+
 func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any, error) {
-	timeout := 35 * time.Second
-	if m == "apply_update" {
-		timeout = 11 * time.Minute
-	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	// A change may first have to wait for ChatGPT to start, see desktopStart.
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	if err := h.WaitReady(ctx); err != nil {
 		return nil, err
@@ -463,7 +496,9 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 		return nil, err
 	}
 	if m == "get_snapshot" {
-		if !h.op.TryLock() {
+		// The pages show an older state and stop their buttons when this fails.
+		// Most requests are over in a moment, and a sign-in makes many of them.
+		if !h.op.lockSoon(ctx, snapshotPatience) {
 			return desktopSnapshot{LocalSnapshot: h.Snapshot(), Stale: true, Busy: true}, nil
 		}
 	} else if err := h.op.lock(ctx); err != nil {
@@ -488,8 +523,7 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 		return desktopSnapshot{LocalSnapshot: s, Cached: true}, nil
 	}
 	if agent.IsReportMethod(m) {
-		if h.client == nil || !slices.Contains(h.client.hello.SupportedMethods, m) ||
-			((m == "submit_report" || m == "preview_report") && !slices.Contains(h.client.hello.SupportedMethods, "get_report_outbox")) {
+		if h.client == nil || !slices.Contains(h.client.hello.SupportedMethods, m) {
 			return nil, agent.ErrCoreNotReady
 		}
 		return h.callClient(ctx, m, raw)
@@ -513,18 +547,6 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 		}
 	}
 	if h.client == nil {
-		if m == "check_update" {
-			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, h.helper, "check-update", "-state-dir", h.dir)
-			cmd.Stdin = bytes.NewReader(raw)
-			data, err := cmd.Output()
-			var result agent.UpdateCheckResult
-			if err != nil || json.Unmarshal(data, &result) != nil {
-				return nil, errors.New("检查更新失败，请稍后重试")
-			}
-			return result, nil
-		}
 		if h.service.status() == "enabled" || m == "disconnect" {
 			return nil, agent.ErrCoreNotReady
 		}
@@ -534,16 +556,6 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 		if err := h.startSession(ctx); err != nil {
 			return nil, err
 		}
-	}
-	if m == "update_preferences_if_match" && !slices.Contains(h.client.hello.SupportedMethods, m) {
-		var p struct {
-			UsageDedicatedHomes *[]string `json:"usageDedicatedHomes"`
-		}
-		if json.Unmarshal(raw, &p) != nil || p.UsageDedicatedHomes == nil {
-			return nil, errUpgradeHelper
-		}
-		raw, _ = json.Marshal(p)
-		m = "update_preferences"
 	}
 	if needed := requiredMethod(m); needed != "" && !slices.Contains(h.client.hello.SupportedMethods, needed) {
 		return nil, errUpgradeHelper
@@ -557,9 +569,6 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 		} else if _, err := h.callClient(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"`+intent+`"}`)); err != nil {
 			return nil, err
 		}
-	}
-	if m == "apply_update" {
-		return h.applyUpdate(ctx)
 	}
 	if m == "logout" || m == "logout_if_match" || m == "reset_identity" {
 		// Conditional logout owns the stop inside the Core operation lock.
@@ -603,7 +612,7 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 }
 
 func (h *macHost) setBackground(ctx context.Context, on bool) (backgroundState, error) {
-	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
 	if err := h.WaitReady(ctx); err != nil {
 		return h.background(), err
@@ -634,9 +643,8 @@ func (h *macHost) setBackground(ctx context.Context, on bool) (backgroundState, 
 	} else {
 		exit, err = h.disable(ctx)
 	}
-	if err == nil && h.restoreFailed && (exit == nil || exit.SystemStatus != "unconfirmed") {
-		h.restoreFailed = false
-		_ = os.Remove(restoreNotice(h.dir))
+	if err == nil && (exit == nil || exit.SystemStatus != "unconfirmed") {
+		h.restoreFailed, h.repairs = false, 0
 	}
 	h.refresh()
 	bg = h.background()
@@ -673,23 +681,12 @@ func (h *macHost) enable(ctx context.Context) error {
 		if err = ctx.Err(); err != nil {
 			return err
 		}
-		if err = h.service.register(); err != nil {
-			return err
-		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	for h.client == nil && h.service.status() == "enabled" {
-		if err := h.attach(ctx, 0); err == nil {
-			break
-		} else if !errors.Is(err, agent.ErrCoreNotReady) {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return errors.New("尚未连接后台，请检查系统设置")
-		case <-time.After(100 * time.Millisecond):
-		}
+	if h.outdated() && !h.replaceable() {
+		return nil // It hosts. repairService replaces it later.
+	}
+	if err := h.startService(ctx); err != nil {
+		return err
 	}
 	status = h.service.status()
 	if status == "requiresApproval" {
@@ -771,6 +768,9 @@ func (h *macHost) unregister(ctx context.Context) error {
 		if h.service.status() != "notRegistered" {
 			return errors.New("后台停用尚未确认，请检查系统设置")
 		}
+	}
+	if err := agent.KeepService(h.dir, false); err != nil {
+		return err // It would come back with the next start.
 	}
 	h.detach()
 	return h.waitChild(ctx)

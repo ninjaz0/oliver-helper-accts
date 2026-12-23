@@ -131,17 +131,21 @@ export function shortID(s, len = 12) {
 
 export function dispatchModeMeta(dispatchMode) {
   if (dispatchMode === 'lease') return { label: '单设备租用', cls: 'badge--success' };
-  if (dispatchMode === 'share') return { label: 'A 共享', cls: 'badge--brand' };
-  // Never present an unknown value as "A / B": an account is dispatchable in exactly one mode.
+  if (dispatchMode === 'share') return { label: '共享', cls: 'badge--brand' };
+  // Never guess for an unknown value: an account is dispatchable in exactly one mode.
   return { label: '未分类', cls: 'badge--warn' };
 }
+
+// A rented account stays with the server, like a shared one. What tells them
+// apart is how the account is handed out.
+export const accountUse = (a) => (a.mode === 'shared' && a.dispatchMode === 'lease' ? 'leased' : a.mode);
 
 export function accountModeMeta(mode) {
   switch (mode) {
     case 'idle':
       return { label: '空闲', cls: 'badge--neutral' };
     case 'shared':
-      return { label: 'A 共享中', cls: 'badge--brand' };
+      return { label: '共享中', cls: 'badge--brand' };
     case 'leased':
       return { label: '租用中', cls: 'badge--success' };
     case 'needs_relogin':
@@ -153,9 +157,11 @@ export function accountModeMeta(mode) {
   }
 }
 
-export function grantKindMeta(kind) {
-  if (kind === 'lease') return { label: '单设备租用', cls: 'badge--success' };
-  return { label: 'A 共享', cls: 'badge--brand' };
+// Leases from servers before 0.7 end through a return. A rental is a share
+// that has its account to itself.
+export function grantKindMeta(g) {
+  if (g.kind === 'lease' || g.rental) return { label: '单设备租用', cls: 'badge--success' };
+  return { label: '共享', cls: 'badge--brand' };
 }
 
 // Customer-portal variant: dispatch modes are never shown to end users.
@@ -557,20 +563,6 @@ export function fmtDurationCompact(sec) {
   if (days > 0) return h > 0 ? `${days} 天 ${h} 小时` : `${days} 天`;
   if (h > 0) return m > 0 ? `${h} 小时 ${m} 分` : `${h} 小时`;
   return `${m} 分`;
-}
-
-export function renderUsageDeviceChip(d) {
-  const sm = usageStateMeta(d.collectionState);
-  const sync = toISOTime(d.lastSyncAt);
-  return `<div class="usage-device-chip">
-    <div class="usage-device-chip__head">
-      <span class="cell-main">${esc(d.deviceName || '设备')}</span>
-      <span class="badge ${sm.cls}">${esc(sm.label)}</span>
-    </div>
-    <div class="cell-sub" ${sync ? `title="${esc(fmtDateTime(sync))}"` : ''}>
-      ${sync ? `同步于 ${esc(fmtRelative(sync))}` : '尚未同步'} · 近 24h 覆盖 ${esc(fmtDurationCompact(d.coveredSeconds24h))}
-    </div>
-  </div>`;
 }
 
 function niceScale(max, ticks = 4) {

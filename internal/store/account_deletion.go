@@ -22,13 +22,15 @@ var (
 // DeletionImpact is the admin-only, non-secret description saved at deletion.
 // Dynamic device evidence and upstream results are refreshed on subsequent reads.
 type DeletionImpact struct {
-	ID               string           `json:"id"`
-	Kind             string           `json:"kind"`
-	Label            string           `json:"label"`
-	Email            string           `json:"email"`
-	PlanType         string           `json:"planType"`
-	Mode             string           `json:"mode"`
-	RevokeAvailable  bool             `json:"revokeAvailable"`
+	ID              string `json:"id"`
+	Kind            string `json:"kind"`
+	Label           string `json:"label"`
+	Email           string `json:"email"`
+	PlanType        string `json:"planType"`
+	Mode            string `json:"mode"`
+	RevokeAvailable bool   `json:"revokeAvailable"`
+	// Logins counts the computers that signed in to an exclusive card themselves.
+	Logins           int              `json:"logins,omitempty"`
 	AccessExpiresAt  string           `json:"accessExpiresAt,omitempty"`
 	ServiceEndsAt    string           `json:"serviceEndsAt,omitempty"`
 	PasswordViewedAt string           `json:"passwordViewedAt,omitempty"`
@@ -47,6 +49,8 @@ type DeletionOrder struct {
 	Name   string `json:"name"`
 	Status string `json:"status"`
 	EndsAt string `json:"endsAt"`
+	// RenewalID is the paid renewal that is settled along with the order.
+	RenewalID string `json:"renewalId,omitempty"`
 }
 
 type DeletionUser struct {
@@ -116,13 +120,14 @@ func loadDeletionTarget(tx *sql.Tx, id string, now int64) (DeletionImpact, delet
 		p.Kind = UserKindExclusive
 		var ends, viewed int64
 		err = tx.QueryRow(`SELECT email,plan_type,COALESCE(tenant_id,''),ends_at,at_expires_at,
- CASE WHEN ends_at<=? THEN 'expired' WHEN generation=0 THEN 'pending' WHEN needs_relogin THEN 'needs_relogin'
- WHEN tenant_id IS NOT NULL THEN 'assigned' ELSE 'unassigned' END,
+ CASE WHEN ends_at<=? THEN 'expired' WHEN fault<>'' THEN 'fault' WHEN tenant_id IS NOT NULL THEN 'assigned'
+ WHEN needs_relogin THEN 'needs_relogin' WHEN generation=0 AND plan_type='' THEN 'pending' ELSE 'unassigned' END,
  COALESCE((SELECT MAX(at) FROM audit_logs WHERE target_type='exclusive' AND target_id=x.id AND action='exclusive.password_view'),0),
  chatgpt_account_id,chatgpt_user_id,generation,enc_tokens,enc_tokens IS NOT NULL,
- COALESCE((SELECT id FROM audit_logs WHERE target_id=x.id AND action='exclusive.login' ORDER BY at DESC,rowid DESC LIMIT 1),'')
+ COALESCE((SELECT id FROM audit_logs WHERE target_id=x.id AND action='exclusive.login' ORDER BY at DESC,rowid DESC LIMIT 1),''),
+ (SELECT count(*) FROM exclusive_logins l WHERE l.card_id=x.id AND l.state='active')
  FROM exclusive_accounts x WHERE id=?`, now, id).Scan(&p.Email, &p.PlanType, &p.OwnerID, &ends, &exp, &p.Mode, &viewed,
-			&src.identity, &src.user, &src.generation, &src.sealed, &src.hasRefresh, &src.authorization)
+			&src.identity, &src.user, &src.generation, &src.sealed, &src.hasRefresh, &src.authorization, &p.Logins)
 		p.Label, p.ServiceEndsAt, p.PasswordViewedAt = p.Email, serviceEnd(ends), FormatTime(viewed)
 	} else {
 		err = tx.QueryRow(`SELECT label,email,plan_type,dispatch_mode,mode,at_expires_at,
@@ -135,7 +140,7 @@ func loadDeletionTarget(tx *sql.Tx, id string, now int64) (DeletionImpact, delet
 		return p, src, fmt.Errorf("%w: 找不到要删除的账号", ErrNotFound)
 	}
 	p.AccessExpiresAt = FormatTime(exp)
-	p.RevokeAvailable = src.hasRefresh
+	p.RevokeAvailable = src.hasRefresh || p.Logins > 0
 	return p, src, err
 }
 
@@ -265,8 +270,6 @@ type deletionOperation int
 const (
 	previewDeletion deletionOperation = iota
 	confirmDeletion
-	legacyPoolDeletion
-	legacyDraftDeletion
 )
 
 func (s *Store) PreviewAccountDeletion(id string) (AccountDeletion, error) {
@@ -310,9 +313,6 @@ func (s *Store) runAccountDeletion(id, actor string, in DeletionInput, op deleti
 	if err != nil {
 		return result, err
 	}
-	if op == legacyDraftDeletion && (p.Kind != UserKindExclusive || src.generation != 0 || p.OwnerID != "") {
-		return result, fmt.Errorf("%w: 仅可删除从未授权的录入记录", ErrConflict)
-	}
 	if err = deletionUsers(tx, &p); err != nil {
 		return result, err
 	}
@@ -322,6 +322,11 @@ func (s *Store) runAccountDeletion(id, actor string, in DeletionInput, op deleti
 	order, err := scanOrder(tx.QueryRow(`SELECT `+orderColumns+` FROM shop_orders o WHERE o.card_id=? AND (o.status='aftersale' OR o.status='active' AND o.ends_at>?)`, id, now))
 	if err == nil {
 		p.Order = &DeletionOrder{ID: order.ID, Name: order.Name, Status: order.Status, EndsAt: order.EndsAt}
+		next, _, err := queuedRenewalTx(tx, order.ID)
+		if err != nil {
+			return result, err
+		}
+		p.Order.RenewalID = next.ID
 	} else if !errors.Is(err, ErrNotFound) {
 		return result, err
 	}
@@ -335,7 +340,7 @@ func (s *Store) runAccountDeletion(id, actor string, in DeletionInput, op deleti
 		case "reissue":
 			err = s.reissueTx(tx, order, "原账号已移除，等待补发", actor, now)
 		case "refund":
-			_, err = s.refundTx(tx, order, "原账号已移除，按剩余时间退款", actor, now)
+			_, err = s.refundTx(tx, order, false, "原账号已移除，按剩余时间退款", actor, now)
 		case "none":
 			_, err = tx.Exec(`UPDATE shop_orders SET status='ended',closed_at=? WHERE id=?`, now, order.ID)
 			if err == nil {
@@ -349,7 +354,12 @@ func (s *Store) runAccountDeletion(id, actor string, in DeletionInput, op deleti
 		}
 	}
 
-	events, err := closeDeletionGrants(tx, p, op, now)
+	if p.Order != nil && in.OrderAction != "refund" {
+		if _, err = tx.Exec(`UPDATE devices SET resume_card_id=? WHERE tenant_id=? AND exclusive_current_id=?1 AND status='active' AND dispatch_enabled=1 AND excluded_account_id=''`, p.ID, p.OwnerID); err != nil {
+			return result, err
+		}
+	}
+	events, err := closeDeletionGrants(tx, p, now)
 	if err != nil {
 		return result, err
 	}
@@ -376,15 +386,12 @@ func (s *Store) runAccountDeletion(id, actor string, in DeletionInput, op deleti
 	return result, nil
 }
 
-func closeDeletionGrants(tx *sql.Tx, p DeletionImpact, op deletionOperation, now int64) ([]GrantActivityEvent, error) {
+func closeDeletionGrants(tx *sql.Tx, p DeletionImpact, now int64) ([]GrantActivityEvent, error) {
 	var events []GrantActivityEvent
 	for _, u := range p.Users {
 		for _, d := range u.Devices {
 			if d.Status == GrantStatusRevoked || d.Status == GrantStatusExpired {
 				continue
-			}
-			if op == legacyPoolDeletion {
-				return nil, fmt.Errorf("%w: 账号仍有使用中或待命授权，请先预览删除影响", ErrConflict)
 			}
 			if err := requireOne(tx.Exec(`UPDATE grants SET status='revoked',return_outcome='account_deleted',closed_at=?
  WHERE id=? AND status IN ('active','standby','returning')`, now, d.GrantID)); err != nil {
@@ -393,7 +400,7 @@ func closeDeletionGrants(tx *sql.Tx, p DeletionImpact, op deletionOperation, now
 			// An in-flight reconciliation must not issue another login while
 			// the old client still believes this grant is active.
 			if err := requireOne(tx.Exec(`UPDATE devices SET device_seq=device_seq+1,grant_seq=grant_seq+1,
- dispatch_enabled=CASE WHEN protocol_version>=2 AND ?<>'standby' THEN 0 ELSE dispatch_enabled END WHERE id=?`, d.Status, d.ID)); err != nil {
+ dispatch_enabled=CASE WHEN ?<>'standby' THEN 0 ELSE dispatch_enabled END WHERE id=?`, d.Status, d.ID)); err != nil {
 				return nil, err
 			}
 			events = append(events, GrantActivityEvent{GrantID: d.GrantID, AccountID: p.ID, DeviceID: d.ID, TenantID: u.TenantID, Action: GrantActivityRevoked})
@@ -454,7 +461,7 @@ func (s *Store) recordDeletion(tx *sql.Tx, r *AccountDeletion, src deletionSourc
 		return err
 	}
 	r.RevokeStatus = "skipped"
-	var refresh string
+	var refresh []string
 	if revoke {
 		r.RevokeStatus = "unavailable"
 		if src.hasRefresh {
@@ -462,9 +469,15 @@ func (s *Store) recordDeletion(tx *sql.Tx, r *AccountDeletion, src deletionSourc
 			if e != nil {
 				r.RevokeStatus = "failed" // corrupted credentials must not prevent removal
 			} else if b.HasRefreshToken() {
-				refresh = strings.TrimSpace(b.RefreshToken)
-				r.RevokeStatus = "pending"
+				refresh = append(refresh, strings.TrimSpace(b.RefreshToken))
 			}
+		}
+		own, err := s.loginsToRevokeTx(tx, r.ID)
+		if err != nil {
+			return err
+		}
+		if refresh = append(refresh, own...); len(refresh) > 0 && r.RevokeStatus != "failed" {
+			r.RevokeStatus = "pending"
 		}
 	}
 	_, err = tx.Exec(`INSERT INTO account_deletions(account_id,deleted_at,actor,reason,impact_json,identity_hash,login_generation,revoke_status)
@@ -472,10 +485,14 @@ func (s *Store) recordDeletion(tx *sql.Tx, r *AccountDeletion, src deletionSourc
 	if err != nil {
 		return err
 	}
-	if refresh != "" {
-		if err = s.queueRevocationTx(tx, r.ID, refresh, src.proxy, now); err != nil {
+	for _, token := range refresh {
+		if err = s.queueRevocationTx(tx, r.ID, token, src.proxy, now); err != nil {
 			return err
 		}
+	}
+	// If they are to be revoked, the queue above has them now.
+	if err = s.endLoginsTx(tx, `card_id=?`, "账号已删除", false, now, r.ID); err != nil {
+		return err
 	}
 	detail := cmp.Or(r.Email, r.Label)
 	if r.Reason != "" {

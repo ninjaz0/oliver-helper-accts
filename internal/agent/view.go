@@ -32,7 +32,7 @@ type SnapshotView struct {
 	NeedsReturnRetry  bool                  `json:"needsReturnRetry"`
 	HasActiveLease    bool                  `json:"hasActiveLease"`
 	HasActiveShare    bool                  `json:"hasActiveShare"`
-	Notice            *ViewNotice           `json:"notice,omitempty"`
+	HasActiveRental   bool                  `json:"hasActiveRental,omitempty"`
 	PrimaryActions    []ActionButtonView    `json:"primaryActions"`
 
 	// Desktop shell fields (view_desktop.go).
@@ -79,13 +79,6 @@ type SwapControlView struct {
 	Label string `json:"label"`
 }
 
-type ViewNotice struct {
-	Kind        string `json:"kind"`
-	Tone        string `json:"tone"`
-	Text        string `json:"text"`
-	Dismissible bool   `json:"dismissible"`
-}
-
 type ActionButtonView struct {
 	ID        string         `json:"id"`
 	Params    *ConnectParams `json:"params,omitempty"`
@@ -106,9 +99,9 @@ func BuildSnapshotView(s LocalSnapshot, now time.Time) SnapshotView {
 		SwitcherItems:     switcherItems(s, now),
 		SwapControl:       swapControl(s),
 	}
+	v.HasActiveRental = v.HasActiveShare && slices.ContainsFunc(s.CloudGrants, func(c store.DeviceGrantView) bool { return c.Rental && c.ID == g.GrantID })
 	v.StatusText = v.statusText(s)
 	v.StatusTone, v.TrayTone = v.tones(s)
-	v.Notice = v.contextualNotice(s)
 	v.PrimaryActions = v.primaryActions(s)
 	v.buildDesktop(s, now)
 	return v
@@ -158,13 +151,10 @@ func (v *SnapshotView) statusText(s LocalSnapshot) string {
 	}
 	switch s.ConnectionState {
 	case "online":
-		if s.Lifecycle.ProtocolVersion == 2 {
-			if s.ActiveAccount.Source == "cloud" && !s.OfflineWiped {
-				return "托管中"
-			}
-			return "连接中"
+		if s.ActiveAccount.Source == "cloud" && !s.OfflineWiped {
+			return "托管中"
 		}
-		return "在线"
+		return "连接中"
 	case "connecting":
 		return "连接中"
 	case "reconnecting":
@@ -174,12 +164,7 @@ func (v *SnapshotView) statusText(s LocalSnapshot) string {
 	case "revoked", "login_required":
 		return "已失效"
 	case "disconnected":
-		// v2 reconnects as "reconnecting"; "disconnected" means no stream is
-		// running at all (not started, stopped, or ended), which never retries.
-		if s.Lifecycle.ProtocolVersion == 2 {
-			return "未托管"
-		}
-		return "离线"
+		return "未托管"
 	default:
 		return "未登录"
 	}
@@ -240,40 +225,12 @@ func offlineWipedText(s LocalSnapshot) string {
 	case "budget_exhausted":
 		return "个人额度已用尽，托管已暂停。额度恢复后请重新开启托管。"
 	}
-	if s.Lifecycle.ProtocolVersion == 2 && s.ConnectionState == "disconnected" {
+	if s.ConnectionState == "disconnected" {
 		return "已暂时移除托管登录。重新开启托管时会核对授权。"
 	}
-	if s.Lifecycle.ProtocolVersion == 2 {
-		return "已暂时移除托管登录，联网后自动核验。"
-	}
-	return "已断线，暂清托管登录，重连后自动恢复。"
+	return "已暂时移除托管登录，联网后自动核验。"
 }
 
-func (v *SnapshotView) contextualNotice(s LocalSnapshot) *ViewNotice {
-	if len(s.Lifecycle.Conflicts) > 0 || s.Lifecycle.DesktopPhase != "" {
-		return nil
-	}
-	switch {
-	case v.NeedsReturnRetry:
-		return &ViewNotice{"return_retry", "warning", "归还中断，请点击重试完成归还。", false}
-	case s.ConnectionState == "login_required":
-		return &ViewNotice{"login_required", "danger", errStateUnauthorized.Error(), false}
-	case s.ConnectionState == "cert_expired":
-		return &ViewNotice{"cert_expired", "warning", "登录凭证已过期，本地登录未受影响。", false}
-	case s.ConnectionState == "revoked":
-		return &ViewNotice{"revoked", "danger", "登录已失效，已恢复原登录。", false}
-	case s.PersonalSwitch:
-		return &ViewNotice{"personal_switch", "warning", "检测到账号已切换，已暂停同步。", false}
-	case s.OfflineWiped:
-		return &ViewNotice{"offline_wiped", "warning", offlineWipedText(s), false}
-	case s.DesktopHint && s.DesktopRunning && s.Lifecycle.ProtocolVersion != 2:
-		return &ViewNotice{"desktop_hint", "accent", "ChatGPT 正在运行，未生效请重启。", true}
-	default:
-		return nil
-	}
-}
-
-// IDs match Core methods. The shell additionally gates actions on readiness and local busy state.
 func (v *SnapshotView) primaryActions(s LocalSnapshot) []ActionButtonView {
 	switch {
 	case len(s.Lifecycle.Conflicts) > 0 || s.Lifecycle.DesktopPhase != "":
@@ -341,17 +298,9 @@ func switcherItems(s LocalSnapshot, now time.Time) []AccountSwitcherItem {
 			IsLease:  g.Kind == "lease",
 		})
 	}
-	// v2 keeps the previous grant on disk for cleanup, recovery and returns.
-	// Only the device's open assignments belong in the switcher. Older
-	// snapshots can still deliver the live account before the first list.
-	g := s.Grant
-	if s.Lifecycle.ProtocolVersion != 2 && !s.OfflineWiped && !g.Returning && !g.ReturnWiped &&
-		g.GrantID != "" && s.ActiveAccount.Source == "cloud" && s.ActiveAccount.ID == g.GrantID &&
-		!slices.ContainsFunc(s.CloudGrants, func(c store.DeviceGrantView) bool { return c.ID == g.GrantID }) {
-		addCloud(store.DeviceGrantView{ID: g.GrantID, Email: g.Email, PlanType: g.PlanType, Kind: g.Mode, EndsAt: g.EndsAt})
-	}
+	// A previous grant kept on disk for cleanup is not a switch target.
 	for _, g := range s.CloudGrants {
-		if selectableGrant(g) || (s.Lifecycle.ProtocolVersion != 2 && g.Status == "" && g.ID != "") {
+		if selectableGrant(g) {
 			addCloud(g)
 		}
 	}
@@ -428,33 +377,4 @@ func FormatBytes(b int64) string {
 	default:
 		return fmt.Sprintf("%.1f GB", mb/1024)
 	}
-}
-
-func UpdateSizeLabel(res UpdateCheckResult) string {
-	if res.IsIncremental {
-		return "增量 " + FormatBytes(res.DownloadBytes)
-	}
-	return "全量 " + FormatBytes(res.DownloadBytes)
-}
-
-func UpdateStageText(p UpdateProgress) string {
-	switch p.Stage {
-	case "checking":
-		return "正在检查更新…"
-	case "downloading":
-		if p.Detail == "" {
-			return "下载更新文件…"
-		}
-	case "verifying":
-		return "校验完整性…"
-	case "installing":
-		return "正在准备重启…"
-	case "relaunching":
-		return "正在重启更新…"
-	case "failed":
-		if p.Detail == "" {
-			return "更新失败"
-		}
-	}
-	return p.Detail
 }

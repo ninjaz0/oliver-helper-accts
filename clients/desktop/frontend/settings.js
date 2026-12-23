@@ -1,12 +1,12 @@
 // settings.js — settings window (docs/desktop-ui-design.md §6.2).
 import { openModal, spinner, reportButton,
-  h, fill, icon, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, reconcile, setDrawer, preserveFocus, isMac, setTheme,
+  h, fill, icon, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, leaveNote, reconcile, setDrawer, preserveFocus, isMac, setTheme,
   statusPill, budgetRows, accountRow, swapChip, swapDrawer, NoticeQueue, noticeSlot, renderNoticeSlot,
   UPDATING, updateVisible, progressLine, toggle, toggleBusy, segmented, confirmDialog as ask, modalOpen, exitText, copyText, moreButton,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
   lifecycleOf, isReadOnly, accountsLocked, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitDialog,
 } from './ui.js';
-import { createExclusiveCard } from './exclusive.js';
+import { createAutoSwitch, createExclusiveCard } from './exclusive.js';
 
 const TABS = [
   { id: 'accounts', icon: 'user', label: '账号' },
@@ -33,7 +33,7 @@ session.onLogout = exit => notices.info(exitText(exit, true), { action: 'logout'
 const quitLocked = () => quit.open || quit.loading || !!quit.busy || quit.quitting;
 const op = createOperation(S, session, notices, render, () => quitLocked() || !!S.bgBusy);
 
-const exclusiveCard = createExclusiveCard({ op, confirmExit: run => doRestore(run), refresh: () => session.refresh(), onError: (text) => notices.error(text), redraw: render });
+const exclusiveCard = createExclusiveCard({ op, confirmExit: run => doRestore(run), refresh: () => session.refresh(), onError: (text) => notices.error(text), redraw: render, signin: () => session.signin });
 
 const $ = (id) => document.getElementById(id);
 const tabsEl = $('tabs');
@@ -90,7 +90,7 @@ function setTab(tab, section) {
     scroll.scrollTop = 0;
   }
   render();
-  const target = { update: updateSection, maintenance: maintSection, privacy: privacySection }[section];
+  const target = { update: updateSection, maintenance: maintSection }[section];
   if (target) {
     requestAnimationFrame(() => target.scrollIntoView({ block: 'start', behavior: changed ? 'auto' : 'smooth' }));
   }
@@ -132,14 +132,13 @@ const noticeHandlers = {
   get busy() { return S.busy || quitLocked(); },
   action(n) {
     if (n.onAction) return n.onAction();
-    if (n.id === 'egress') return session.egressRead(true);
     if (n.action === 'request_swap') {
       setTab('accounts');
       return openSwap();
     }
     if (n.action) op(n.action, () => call(n.action));
   },
-  dismiss(n) { if (n.id === 'egress') session.egressRead(); else notices.dismiss(n.id); },
+  dismiss(n) { notices.dismiss(n.id); },
   next() { notices.next(); },
 };
 
@@ -212,7 +211,7 @@ async function switchTo(item) {
   const v = session.view;
   if (!v || S.busy || accountsLocked(v)) return;
   const expectedVersion = session.snap.version;
-  const ok = await confirmDialog({ title: '切换账号？', body: v.hasActiveLease ? '将先归还当前租约。' : '将更改本机使用的账号。', confirmLabel: '切换' }, item);
+  const ok = await confirmDialog({ title: '切换账号？', body: leaveNote(v) || '将更改本机使用的账号。', confirmLabel: '切换' }, item);
   if (ok) op('switch:' + item.id, () => call('switch_account_if_match', { expectedVersion, source: item.source, id: item.targetId }));
 }
 
@@ -329,12 +328,11 @@ async function runAction(a) {
 
 // ---------- env page ----------
 
-const inventory = h('span', { class: 'setting-row__desc' });
 const componentsCard = h('div', { class: 'card' });
 const homesCard = h('div', { class: 'card' });
 const restoreCard = h('div', { class: 'card' });
 pages.env.append(slots.env,
-  section('已检测组件', inventory, componentsCard),
+  section('已检测组件', null, componentsCard),
   section('凭据目录', null, homesCard),
   section('本机恢复', null, restoreCard));
 
@@ -354,8 +352,6 @@ async function probeComponents() {
 function renderEnv(snap, v) {
   const local = localInventory && (!snap?.inventoryAt || Date.parse(localInventory.inventoryAt) >= Date.parse(snap.inventoryAt));
   const comps = local ? localInventory.components : v?.components || [];
-  const at = local ? localInventory.inventoryAt : snap?.inventoryAt;
-  inventory.textContent = at ? '上次探测 ' + new Date(at).toLocaleString() : '尚无探测时间';
   fill(componentsCard, ...comps.map((c) => h('div', { class: 'row env-row' },
     h('span', { class: 'env-row__lead', 'aria-hidden': 'true' }, icon(COMPONENT_ICONS[c.id] || 'package', 'icon--15')),
     h('div', { class: 'env-row__text' }, h('div', { class: 'env-row__title' }, c.title)),
@@ -409,7 +405,7 @@ function renderEnv(snap, v) {
 
   const r = (v && v.restore) || { enabled: false, detail: '' };
   preserveFocus(restoreCard, () => fill(restoreCard, settingRow({
-    title: '恢复原登录', desc: r.detail, descWarn: r.warn,
+    title: '恢复原登录', desc: r.warn && r.detail, descWarn: r.warn,
     end: btn({ label: '恢复…', variant: 'tonal', size: 'sm', fkey: 'restore', disabled: !r.enabled || !!S.busy || isReadOnly(v),
       busy: S.busy === 'restore', busyLabel: '恢复中…', onClick: () => doRestore() }),
   })));
@@ -510,7 +506,7 @@ async function addHome(snap, paths) {
 }
 
 async function doRestore(run) {
-  const ok = await confirmRestart(await restartNote(), (note) => ({ title: '恢复原登录？', body: '将退出当前托管并恢复接管前的本机登录。' + note, confirmLabel: '恢复' }));
+  const ok = await confirmRestart(await restartNote(), (note) => ({ title: '恢复原登录？', body: '将退出当前托管并恢复接管前的本机登录。' + leaveNote(session.view) + note, confirmLabel: '恢复' }));
   if (ok) op(run ? 'exclusive-logout' : 'restore', run || (() => call('restore_personal')));
 }
 
@@ -544,6 +540,11 @@ const launchRow = toggleRow('开机自启', 'pref-launch', launchDesc, launchTog
 const launchTitle = launchRow.querySelector('.setting-row__title');
 const bgRow = toggleRow('登录 Mac 后在后台保持托管', 'pref-bg', bgDesc, bgToggle, bgApprove);
 bgRow.hidden = true;
+
+const autoSwitch = createAutoSwitch({ op, redraw: render, refresh: () => session.refresh(), identity: () => identityKey(session.snap),
+  labelledby: 'pref-auto-switch', signin: () => session.signin });
+const autoRow = toggleRow('额度用完自动切换', 'pref-auto-switch', autoSwitch.desc, autoSwitch.control);
+autoRow.hidden = true;
 
 const versionRow = h('div', { class: 'row setting-row' });
 const updateRowInner = h('div', { class: 'setting-row' });
@@ -602,29 +603,30 @@ function renderUsage(usage) {
   usageNote.hidden = !usage?.autoDowngradedHomes?.length;
 }
 
-const feedbackRow = settingRow({ title:'反馈问题', desc:'把问题和诊断日志发送给管理员',
+const feedbackRow = settingRow({ title:'反馈问题',
   end:btn({ label:'反馈…', variant:'tonal', size:'sm', onClick:() => feedbackDialog() }) });
 const outbox = h('div', { class: 'card', 'aria-label': '反馈发件箱' });
 const themeHint = h('div', { class: 'setting-row__desc' });
 const maintSection = section('维护', null, h('div', { class: 'card' }, feedbackRow,
-  settingRow({ title: '待处理的崩溃报告', desc: '自动上报未成功时可手动查看并发送',
+  settingRow({ title: '待处理的崩溃报告',
     end: btn({ label: '查看…', variant: 'secondary', size: 'sm', onClick: () => feedbackDialog({ kind: 'crash' }) }) }), exportRow),
   section('反馈发件箱 · 最近 7 天回执', btn({ label: '刷新', variant: 'ghost', size: 'sm', onClick: refreshOutbox }), outbox));
 
 const privacySection = section('用量统计与隐私', null, h('div', { class: 'card usage-card' },
   settingRow({ title: '平台托管账号用量统计', end: usageStatus,
-    desc: '使用平台托管账号期间默认自动统计本机 Codex 已观测的 Token 数量、模型与时间；仅在本机解析 Token 计数字段，绝不提取、存储或上传提示词、代码、文件路径及本机个人账号数据。推荐使用 Codex 0.179 及以上版本以获得精准统计。' }),
+    desc: '只统计用量，不读取提示词和代码' }),
   toggleRow('旧版 Codex (< 0.179) 估算统计', 'pref-legacy', legacyDesc, legacyToggle),
   usageNote,
   settingRow({ title: '出口 IP 观测',
-    desc: '服务器开启此功能后，只要软件在运行且已登录（包括托盘、后台运行和未开启托管时），约每 5 秒记录一次 ACCTS 服务器看到的本机公网 IP，并据此估算国家和城市，不使用定位。平台管理员可查看当前地址和变化记录，记录保留 180 天。使用代理或分流时，这个地址可能与其他应用或网站看到的不同。不记录其他网络活动。退出登录或完全退出软件即停止。' })));
+    desc: '登录期间记录公网 IP，保留 180 天' })));
 
 pages.general.append(slots.general,
   section('外观', null, h('div', { class: 'card' }, settingRow({ title: '主题', id: 'pref-theme', desc: themeHint, end: themeSeg }))),
   section('偏好', null, h('div', { class: 'card' },
     launchRow,
     bgRow,
-    toggleRow('自动发送崩溃报告', 'pref-crash', h('div', { class:'setting-row__desc' }, '发送崩溃栈、诊断和最近日志。后台未连接或设备未验证时以未验证身份发送，不含后台日志和诊断。'), crashToggle),
+    autoRow,
+    toggleRow('自动发送崩溃报告', 'pref-crash', null, crashToggle),
     toggleRow('系统通知', 'pref-expiry', expiryDesc, expiryToggle))),
   privacySection,
   updateSection,
@@ -781,7 +783,7 @@ async function exportDiagnostics() {
 async function doLogout() {
   const note = await restartNote();
   const expectedVersion = session.snap.version;
-  const ok = await confirmRestart(note, (note) => ({ title: '退出登录？', body: '将停止本机托管并尝试恢复原登录。' + note + '云端未确认时设备名额可能仍被占用。', confirmLabel: '退出登录', danger: true }));
+  const ok = await confirmRestart(note, (note) => ({ title: '退出登录？', body: '将停止本机托管并尝试恢复原登录。' + leaveNote(session.view) + note + '云端未确认时设备名额可能仍被占用。', confirmLabel: '退出登录', danger: true }));
   if (ok) op('logout', () => call('logout_if_match', { expectedVersion }));
 }
 
@@ -795,6 +797,8 @@ function renderGeneral(snap, v) {
   if (themeSeg.inert) themeHint.textContent = d.preferencesReason || '偏好设置暂不可写';
   if (!S.themePending) themeSeg.setValue(currentTheme());
 
+  autoRow.hidden = !autoSwitch.render(v, S.busy, snap?.connectionState !== 'reconnecting') || !snap?.enrolled;
+
   // macOS: menu bar icon at login + background hosting; Windows: start at login only.
   const mac = isMac();
   launchTitle.textContent = mac ? '登录时显示菜单栏图标' : '开机自启';
@@ -806,10 +810,11 @@ function renderGeneral(snap, v) {
   const launch = d.launchAtLoginStatus || 'unknown';
   launchToggle.disabled = !d.launchAtLoginSupported || launch === 'unknown';
   toggleBusy(launchToggle, S.launchBusy);
+  // These rows speak up only when something is wrong or left to do. The switch
+  // itself says whether it is on.
   launchDesc.hidden = false;
-  launchDesc.textContent = { unknown: '读取失败，请重新打开设置核实', enabled: '已开启', disabled: '已关闭',
-    notRegistered: '未注册', requiresApproval: '等待系统批准，请在登录项中允许',
-    unsupported: mac ? '移到「应用程序」文件夹后可用' : '当前安装方式不支持' }[launch] || '状态待核实';
+  launchDesc.textContent = { unknown: '读取失败，请重新打开设置核实', enabled: '', disabled: '', notRegistered: '', requiresApproval: '等待系统批准，请在登录项中允许',
+    unsupported: mac ? '移到「应用程序」文件夹后可用' : '当前安装方式不支持' }[launch] ?? '状态待核实';
   launchToggle.hidden = launch === 'unknown';
 
   const bg = d.background;
@@ -832,14 +837,15 @@ function renderGeneral(snap, v) {
           : '';
     // Approval or missing components have to be fixed first (even a resolved
     // conflict would not turn hosting on), so it is never replaced by the disabled reason.
-    const bgSub = (sysWarn && bg.statusText) || bgDisabledReason || bg.statusText || '';
-    bgDesc.textContent = bg.restoreFailed ? '更新后未能恢复后台注册。请重新开启以重试。' : bgSub;
+    const asSwitched = bg.enabled ? bg.connected && !bg.outdated : bg.systemStatus !== 'enabled';
+    const bgSub = (sysWarn && bg.statusText) || bgDisabledReason || (!asSwitched && bg.statusText) || '';
+    bgDesc.textContent = bg.restoreFailed ? '后台没有启动' : bgSub;
     bgDesc.hidden = !bgDesc.textContent;
     bgDesc.classList.toggle('is-warn', sysWarn || ro || blockOn);
     bgApprove.hidden = !bg.needsApprovalAction && launch !== 'requiresApproval' && !bg.restoreFailed;
     if (bgApprove.dataset.retry !== String(!!bg.restoreFailed)) {
       bgApprove.dataset.retry = String(!!bg.restoreFailed);
-      bgApprove.textContent = bg.restoreFailed ? '重试注册' : '打开系统设置';
+      bgApprove.textContent = bg.restoreFailed ? '重试' : '打开系统设置';
     }
     bgApprove.disabled = ro || (bg.restoreFailed && bgToggle.disabled); // the bridge rejects open_login_items_settings while read-only
   }
@@ -850,25 +856,23 @@ function renderGeneral(snap, v) {
   if (!crashToggle.hasAttribute('aria-disabled')) crashToggle.setAttribute('aria-checked', String(!!snap?.config?.autoSendCrashReports));
   crashToggle.disabled = expiryToggle.disabled = prefLocked;
   toggleBusy(expiryToggle, S.expiryBusy);
-  const permission = { authorized: '已允许', denied: '已拒绝，请在系统设置中允许后回到应用',
-    not_authorized: '尚未授权', unsupported: '系统不支持', disabled: '系统已关闭通知，请检查通知设置或系统策略',
-    available: '渠道可用，系统权限待核实', unavailable: '通知渠道不可用，请检查安装', delivery_failed: '通知投递失败，请检查系统设置' }[d.notificationStatus] || '权限待核实';
-  expiryDesc.textContent = ['授权到期、证书、撤销登录和额度提醒', permission, d.preferencesReason].filter(Boolean).join(' · ');
+  const blocked = { denied: '已拒绝，请在系统设置中允许后回到应用', not_authorized: '尚未授权，请在系统设置中允许',
+    unsupported: '系统不支持', disabled: '系统已关闭通知，请检查通知设置或系统策略',
+    unavailable: '通知渠道不可用，请检查安装', delivery_failed: '通知投递失败，请检查系统设置' }[d.notificationStatus];
+  expiryDesc.textContent = [snap?.config?.notifyExpiry && blocked, d.preferencesReason].filter(Boolean).join(' · ');
 
   renderUsage(snap?.usage);
   if (!legacyToggle.hasAttribute('aria-disabled')) {
     legacyToggle.setAttribute('aria-checked', String(mac && !!snap?.config?.usageLegacyEstimation));
   }
   legacyToggle.disabled = !mac || prefLocked;
-  legacyDesc.textContent = mac
-    ? '仅估算缺少账号身份字段的旧版日志。专用目录独立授权，关闭此开关不会取消专用标记。可在「环境」取消。当前专用范围 ' +
-      ((snap?.config?.usageDedicatedHomes || []).join('、') || '无')
-    : 'Windows 暂不支持旧版估算。请升级至 Codex 0.179 或更高版本以统计托管账号用量。';
+  legacyDesc.textContent = mac ? '' : 'Windows 暂不支持';
 
   // 版本与更新
   const u = session.update || (d.update || {});
   const checking = S.checking || !!u.checking;
   const desc = [h('span', { class: 'mono num' }, u.currentLabel || '')];
+  if (u.beta) desc.push(h('span', { class: 'tag' }, '测试版'));
   if (u.checkError) desc.push(h('span', { class: 'is-warn' }, u.checkError));
   if (u.phase === 'latest' && u.manual && !checking && !u.checkError && !S.checkFailed) {
     desc.push(h('span', { 'aria-hidden': 'true' }, '·'),
@@ -886,35 +890,28 @@ function renderGeneral(snap, v) {
 
   const show = updateVisible(u);
   if (show) {
-    const failed = u.phase === 'failed';
-    let sub = u.canSelfUpdate ? u.sizeText : (u.blockReason || u.sizeText);
-    if (updating) sub = u.phase === 'relaunching' ? '安装完成，等待重新启动' : u.stageText || '准备中…';
-    if (failed) sub = u.error || '更新失败';
-    let end = null;
-    if (failed && u.canSelfUpdate) end = btn({ label: '重试', variant: 'primary', size: 'sm', fkey: 'upd:retry', disabled: ro || !!S.busy || checking, onClick: applyUpdate });
-    else if (!updating && u.canSelfUpdate) end = btn({ label: '立即更新', variant: 'primary', size: 'sm', fkey: 'upd:apply', disabled: ro || !!S.busy || checking, onClick: applyUpdate });
-    else if (!updating && u.downloadUrl) {
-      end = btn({ label: '下载安装包', variant: 'secondary', size: 'sm', fkey: 'upd:download',
-        onClick: () => call('open_external', { url: u.downloadUrl }).catch((e) => notices.error(e.message)) });
+    const failed = u.phase === 'failed', undone = u.phase === 'undone', blocked = !updating && !undone && !u.canSelfUpdate;
+    const sub = updating ? u.stageText || '准备中…' : failed ? u.error || '更新失败' : blocked ? u.blockReason : u.sizeText;
+    const off = ro || !!S.busy || checking, end = [];
+    // It goes on by itself, so a click only spares some waiting.
+    if (!updating && u.canSelfUpdate) end.push(btn({ label: failed ? '重试' : '立即更新', variant: 'primary', size: 'sm', fkey: failed ? 'upd:retry' : 'upd:apply', disabled: off, onClick: applyUpdate }));
+    if (!updating && u.downloadUrl && (failed || blocked || u.locked)) {
+      end.push(btn({ label: '下载安装包', variant: 'secondary', size: 'sm', fkey: 'upd:download',
+        onClick: () => call('open_external', { url: u.downloadUrl }).catch((e) => notices.error(e.message)) }));
     }
-    if (!end && !updating) {
-      sub = [sub, '请联系管理员获取完整安装包'].filter(Boolean).join('。');
-      end = reportButton(sub, 'update');
-    }
+    if (!updating && !u.locked && (failed || undone || !end.length)) end.unshift(reportButton(sub || u.title || '更新失败', 'update'));
     preserveFocus(updateRowInner, () => fill(updateRowInner,
       h('div', { class: 'setting-row__text' },
-        h('div', { class: 'setting-row__title is-strong' }, u.title || '新版本'),
-        sub ? h('div', { class: 'setting-row__desc' + (failed ? ' is-warn' : '') }, h('span', { class: 'num' }, sub)) : null),
-      failed && u.canSelfUpdate ? reportButton(sub || u.title || '更新失败', 'update') : null,
-      end ? h('div', { class: 'setting-row__end' }, end) : null,
+        h('div', { class: 'setting-row__title is-strong' }, u.locked && !updating ? u.lockText : u.title || '新版本'),
+        sub ? h('div', { class: 'setting-row__desc' + (failed || blocked ? ' is-warn' : '') }, h('span', { class: 'num' }, sub)) : null),
+      end.length ? h('div', { class: 'setting-row__end' }, ...end) : null,
       updating ? progressLine(u) : null));
   }
   if (updateDrawer.classList.contains('is-open') !== show) setDrawer(updateDrawer, show);
 
   preserveFocus(exportRow, () => fill(exportRow,
     h('div', { class: 'setting-row__text' },
-      h('div', { class: 'setting-row__title' }, '导出诊断'),
-      h('div', { class: 'setting-row__desc' }, '导出脱敏诊断，分享前请再次核对文件内容')),
+      h('div', { class: 'setting-row__title' }, '导出诊断')),
     h('div', { class: 'setting-row__end' }, btn({ label: '预览', size: 'sm', variant: 'ghost', onClick: previewDiagnostics }), btn({
       label: '导出…', icon: 'upload', variant: 'tonal', size: 'sm', fkey: 'export',
       busy: S.exportBusy, busyLabel: '导出中…', disabled: !snap, onClick: exportDiagnostics,
@@ -959,13 +956,6 @@ function reportIdentity() {
   return JSON.stringify([identityKey(session.snap), session.snap?.connectionState, session.desktop?.background?.connected,
     box?.anonymous, box?.diagnosticsAvailable]);
 }
-function renderFeedbackIdentity() {
-  const hint = $('feedback-identity');
-  if (!hint) return;
-  hint.textContent = !box ? '反馈身份待核实，请先查看预览。' : box.anonymous || !box.diagnosticsAvailable
-    ? '将以未验证身份发送，不含后台日志和诊断。' : '将以当前已验证设备的身份发送。';
-  feedbackChanged?.();
-}
 
 function showModalHint(text) {
   const dialog = document.querySelector('.scrim.is-open .modal');
@@ -982,8 +972,7 @@ function showModalHint(text) {
 function outboxRows(data) {
   const rows = [];
   const queued = data.queued || [];
-  rows.push(settingRow({ title: (data.used == null ? '总占用未知' : '全机排队 ' + data.used + ' / 20') + ' · 当前可清理 ' + queued.length + ' 条',
-    desc: '其他反馈需切回对应身份清理。失败的崩溃副本保留 7 天。' }));
+  rows.push(settingRow({ title: (data.used == null ? '总占用未知' : '全机排队 ' + data.used + ' / 20') + ' · 当前可清理 ' + queued.length + ' 条' }));
   for (const r of [...queued, ...(data.recent || [])]) {
     const title = { recoverable: '崩溃报告未送达', expired: '原身份已失效，排队已过期', configuration_error: '请检查反馈地址和证书',
       identity_changed: '反馈身份已变化', queued: '等待重试', sent: '已送达', rejected: '被拒收，请检查内容后手动反馈',
@@ -1026,12 +1015,12 @@ async function refreshOutbox() {
     preserveFocus(outbox, () => fill(outbox, ...outboxRows(box)));
     const inline = $('feedback-queue');
     if (inline) fill(inline, ...outboxRows(box));
-    renderFeedbackIdentity();
+    feedbackChanged?.();
   } catch (e) {
     if (seq !== outboxSeq) return;
     box = null;
     fill(outbox, settingRow({ title: '发件箱读取失败', desc: e.message }));
-    renderFeedbackIdentity();
+    feedbackChanged?.();
   }
 }
 async function previewDiagnostics() {
@@ -1069,7 +1058,7 @@ function render() {
     clearOutbox();
     if (S.tab === 'general') refreshOutbox();
   }
-  renderFeedbackIdentity();
+  feedbackChanged?.();
   const v = session.view;
   renderRail(v);
   renderHeader(snap, v);
@@ -1078,7 +1067,7 @@ function render() {
   const lc = lifecycleOf(v);
   const ro = isReadOnly(v);
   const list = notices.items(v, session.coreError, { identity: identityKey(snap), batch: snap?.grant?.generation, exclude: S.tab === 'accounts' ? lifecycleTexts(lc) : null, readOnly: ro,
-    readError: session.readError, retry: () => session.refresh(), egress: session.egressNotice });
+    readError: session.readError, retry: () => session.refresh() });
   for (const [id, slot] of Object.entries(slots)) {
     renderNoticeSlot(slot, id === S.tab ? list : [], notices.page, noticeHandlers);
   }
@@ -1252,10 +1241,9 @@ async function feedbackDialog(prefill = {}) {
     h('div', { class:'feedback-options' }, site
       ? h('label', null, confirmSite, '确认匿名发送至 ', h('bdi', { dir:'ltr' }, site), '（不含日志和诊断，不自动重试）')
       : h('label', null, logs, '附带诊断信息和最近日志'), show),
-    h('div', { id:'feedback-identity', hidden:!!site, class:'setting-row__desc' }, '当前无法验证设备。反馈将以未验证身份发送，不含后台日志和诊断。'),
-    preview, h('div', { class:'setting-row__desc' }, '不会包含登录凭据或令牌，本机个人账号邮箱会被隐去。'),
+    preview,
     status, h('div', { id: 'feedback-queue', hidden: true }), h('div', { class:'modal__btns' }, cancel, send));
-  renderFeedbackIdentity();
+  feedbackChanged?.();
   desc.focus();
   async function submit(view) {
     if (busy) return;

@@ -591,9 +591,4 @@ func (ps *PersonalStash) RemoveSlot(w *CodexWriter, slotID string, managedState 
 }
 
 // personalDetectedDetail is the concise, token-free log line for an automatically discovered personal login.
-func personalDetectedDetail(slot PersonalSlotMeta) string {
-	if email := strings.TrimSpace(slot.Email); email != "" {
-		return fmt.Sprintf("已自动识别本机账号 (%s)", email)
-	}
-	return "已自动识别本机账号"
-}
+const personalDetectedDetail = "已自动识别本机账号"

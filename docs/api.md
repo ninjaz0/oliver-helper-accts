@@ -9,33 +9,36 @@
 - **安全头兼容**：服务端启用严格 CSP：`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`。
   - **严禁**任何 HTML 内联 `<script>` 或 `onclick=` 等内联事件处理器。
   - 所有 API 请求使用原生 `fetch`，同源相对路径，自动携带 HttpOnly Cookie。
-  - 严禁在 `localStorage` / `sessionStorage` 中存储管理密钥、登录密码或一次性注册码。
+  - 严禁在 `localStorage` / `sessionStorage` 中存储管理密钥或登录密码。
 - **JSON 约定**：
   - 所有 `POST` / `PUT` / `PATCH` / `DELETE`（带 body 时）使用 `Content-Type: application/json`。
   - 成功返回 HTTP `200`（或 `201`）+ JSON 对象；失败返回 `4xx/5xx` + `{"error":"中文错误提示"}`。
   - 收到 `401` 时自动切回对应登录界面并提示会话已过期。
   - 时间默认使用 RFC3339 UTC 字符串。用量、额度、预演和反馈的数字时间见各接口。部分错误额外返回 `code`，应按该字段处理冲突。批量操作还需检查逐项结果。
 - **双端入口**：
-  - **用户门户**：`/`（`web/index.html` + `portal.js` / `portal.css`，租户客户自助查看配额、管理本租户设备、查看当前授权/租约、发起归还、下载客户端）。`/portal`、`/portal/` 302 跳转到 `/`。
+  - **用户门户**：`/`（`web/index.html` + `portal.js` / `portal.css`，租户客户自助查看配额、管理本租户设备、查看当前授权/租约、发起归还、下载客户端）。
   - **管理控制台**：`/admin/`（`web/admin/index.html` + `admin/app.js`；`/admin` 302 跳转到 `/admin/`）。登录方式：管理密钥，或 `is_admin` 账号的账号密码。
   - 共享静态资源位于根路径：`/styles.css`、`/api.js`、`/format.js`、`/favicon.svg`。
 - **管理员双身份**：
   - 租户可设置 `isAdmin`（「同时具备平台管理员权限」）。该账号通过 `POST /api/auth/login`（`username + password`）登录时获得 `role: "platform"` 会话，并记录其本人 `tenantId`。
   - `POST /api/auth/login` 与 `GET /api/auth/me` 返回 `{ok, role, tenantId, tenantName, selfTenantId, actor}`。平台会话下 `tenantId` 仅标识管理员本人账号（管理密钥登录时为 `""`），不限制数据范围。`GET /api/state` 的 `tenantId` / `tenantName` 同理。
   - 撤销 `isAdmin`、修改密码或暂停该租户会立即使其全部网页会话失效。
+  - 租户可设置 `insider`（「内测用户」），创建和 `PATCH /api/tenants/{id}` 都接受，省略表示不改。改动需要最近验证过身份，并写入审计 `tenant.insider`。只有管理员的列表里能看到这一项。
   - `POST /agent/v1/login`（桌面客户端设备登录）始终按普通租户授权，`isAdmin` 永不赋予设备任何管理权限。
 - **公开健康检查** `GET /healthz` 返回 `{ok, usageEnabled, usageHealthy, usageError}`。只有主库探测失败才返回 503 和 `ok:false`。用量库不可用、探测忙或超时（250 ms）时，主库正常仍返回 200，`usageHealthy:false`。采集已启用或有用量库时，失败原因显示「用量库不可用」。采集关闭且未连接用量库时原因留空。
 - **客户端发布（公开只读）**
   - `GET /api/releases/latest` 校验当前清单及全部引用文件的大小与 SHA-256 后返回 JSON。字段含 `version, build, publishedAt, notes`，可选 `minVersion, dmg, windows.{amd64,arm64}, macos.{files,deltas}`。安装包含 `filename, url, sha256, size`。网页按文件名固定同源下载地址。
-  - `GET /downloads/latest.dmg`、`GET /downloads/latest-windows-amd64`、`GET /downloads/latest-windows-arm64` 分别提供当前 DMG、Windows x64、ARM64 包。别名只校验所选文件，附件使用实际文件名。清单和别名均为 `no-cache`。
-  - `GET /downloads/{filename}` 支持 DMG、ZIP、EXE、MSI，另有 `GET /downloads/files/{sha256}.gz` 和 `GET /downloads/deltas/{id}.oad`。文件支持 Range 和基于 SHA-256 的 ETag。带摘要且经核验的固定地址可缓存一年（`immutable`）。旧文件保留时仍能按原地址下载。
+  - 清单使用 `no-cache`。安装包按清单中的固定文件名下载，0.7.0 移除三个 `latest` 安装包别名。
+  - `GET /downloads/{filename}` 支持 DMG、ZIP、EXE、MSI，另有 `GET /downloads/files/{sha256}.gz` 和 `GET /downloads/deltas/{id}.oad`。文件支持 Range 和基于 SHA-256 的 ETag。带摘要且经核验的固定地址可缓存一年（`immutable`）。旧文件保留时仍能按原地址下载。下载没有其他接口的 60 秒限制：平均每秒不低于 8 KB 就能下完，单次停顿最多 10 分钟，更慢的连接到时断开。
+  - 登录、注册、建立连接和开始上报出口 IP 需要有效的 `X-ACCTS-Build`，缺失或无效时返回 426，提示手动下载新版。版本查询、安装包下载和退出清理不受此限制。
+  - `GET /api/releases/policy` 返回未登录电脑要用的构建号，`GET /agent/v1/update-policy` 用设备身份返回同样的内容，内测用户先收到，`GET /api/releases/signed/{build}` 原样返回签过名的发布信息。推送、内测和最低版本见 [auto-update](auto-update/README.md#4-服务器)。
   - 未发布、缺少所选架构或请求不存在的历史文件返回 404。清单无效、超限或被校验的清单文件缺失、损坏返回 503 和 `Retry-After: 60`。错误响应为 `no-store`。
 - **视觉与设计要求**：
   - 使用简体中文，品牌标识由深色底上的白环、蓝点（见 `assets/icon.svg` / `web/favicon.svg`）和 `Oliver ACCTS` 字标组成。
   - 专业、精致、克制的控制台美学（亮色主调，清晰的层次与留白，表格/状态徽章/进度条/模态框/抽屉体验优雅，适配桌面与移动端）。
   - **状态徽章语义清晰**：
-    - 账号模式：`idle`（空闲 · 灰）、`shared`（A 模式共享 · 蓝/紫）、`leased`（B 模式独占 · 绿/青）、`needs_relogin`（需重登 · 琥珀/橙）、`lease_lost`（租约失联 · 红）。
-    - 刷新权持有者：`server`（服务端托管）vs `device:<id>`（设备独占）。
+    - 账号模式：`idle`（空闲 · 灰）、`shared`（共享中 · 蓝，单设备租用的账号显示为租用中 · 绿）、`leased`（旧租约，租用中 · 绿）、`needs_relogin`（需重登 · 琥珀/橙）、`lease_lost`（租约失联 · 红）。
+    - 刷新权持有者：`server`（服务端托管）。`device:<id>` 只见于旧租约。
     - 设备的 `online` 表示托管已连接或近 45 秒有客户端联系，`hosting` 表示托管连接已激活。`lastSeenAt` 取最近一次有效联系时间。已吊销设备始终显示「已吊销」。
   - 严禁伪造演示数据；所有视图真实绑定后端接口。
 
@@ -85,7 +88,6 @@
   "selfTenantId": "",
   "actor": "platform_key",
   "serverTime": "2026-12-19T15:10:00Z",
-  "agentEndpoint": "https://127.0.0.1:8788",
   "summary": {
     "totalAccounts": 8,
     "idleAccounts": 3,
@@ -107,7 +109,6 @@
       "maxDevices": 10,
       "maxSharedGrants": 10,
       "maxLeases": 2,
-      "expiresAt": "",
       "poolIds": ["pool_xxx"],
       "pools": [
         { "poolId": "pool_xxx", "poolName": "Plus 共享池", "expiresAt": "2027-01-20T15:59:59Z", "expired": false },
@@ -174,7 +175,6 @@
       "os": "darwin",
       "arch": "arm64",
       "hostname": "oliver-mbp.local",
-      "certFingerprint": "a1b2c3d4e5f6...",
       "status": "active",
       "online": true,
       "hosting": true,
@@ -241,7 +241,6 @@
 > 注意：`quota` 字段如果从未探测过，为 `null`；前端展示为“未探测”。`accounts` 在租户视角下不会暴露 `proxyUrl` 和非本租户账号池的账号。
 >
 > 号池有效期字段：
-> - `tenants[].expiresAt` 固定为 `""`（租户本身不再有有效期，保留字段仅为兼容）。
 > - `tenants[].pools` 列出该租户绑定的全部号池（含已过期，`expired: true`），`expiresAt` 为该「租户 × 号池」的到期时间，`""` 表示永久。到期后绑定不会被删除，管理员修改日期即可续期。
 > - `tenants[].poolIds` 仅包含当前**未过期**的号池 ID。
 > - 租户视角下 `accounts` 按访问模式展示，自选号池只含有效池内账号，固定单号和托管模式只展示当前目标，`poolIds` 只含有效号池，`atExpiresAt` 恒为 `""`（不向客户暴露内部 AT 轮换时间）；`availableUntil` 为覆盖该账号的有效号池中最晚的到期时间（任一覆盖号池为永久则为 `""`）。平台视角保留 `atExpiresAt`，`availableUntil` 为 `""`。顶层 `pools` 在平台视角列出全部号池，自选号池用户只看到有效号池，固定单号和托管用户得到空数组。
@@ -251,7 +250,7 @@
 
 ### 独享当前账号与自动换号
 
-`GET /api/state` 的 `tenants[]` 在管理员和本人门户视图中均包含 `userKind`（`exclusive` 或 `pool`）、`exclusiveAutoSwitch`（布尔，默认关闭）。每台电脑使用的卡在 `devices[].exclusiveCurrentId`。这张卡须属于该用户、未到期且状态为 `assigned`。首次未指定时按 `endsAt`、`id` 升序选第一张有效卡。关闭自动换号时，已选卡失效会停止下发，`devices[].exclusiveCurrentId` 省略（`GET /agent/v1/state` 则返回空字符串），用户可手动选择其他有效卡。自动换号开启且某台电脑的卡确认耗尽、暂无可信目标时返回 `devices[].exclusiveAllExhausted: true`，其他情况省略。候选卡读数未知也会导致没有可信目标。切换规则见[管理员说明](exclusive/admin.md#当前账号与自动换号)。
+`GET /api/state` 的 `tenants[]` 在管理员和本人门户视图中均包含 `userKind`（`exclusive` 或 `pool`）、`exclusiveAutoSwitch`（布尔，默认关闭，用户有第二个有效账号时自动开启，改过的保持不变）。每台电脑使用的卡在 `devices[].exclusiveCurrentId`。这张卡须属于该用户、未到期且状态为 `assigned`。首次未指定时按 `endsAt`、`id` 升序选第一张有效卡。关闭自动换号时，已选卡失效会停止下发，`devices[].exclusiveCurrentId` 省略（`GET /agent/v1/state` 则返回空字符串），用户可手动选择其他有效卡。自动换号开启且某台电脑的卡确认耗尽、暂无可信目标时返回 `devices[].exclusiveAllExhausted: true`，其他情况省略。候选卡都已用完或查询失败时才算没有，正在查的不算。`devices[].exclusiveNeedsLogin` 列出这台电脑还没有登录、因此暂时不能选用的卡，`devices[].signsIn` 表示它的客户端支持登录。切换规则见[管理员说明](exclusive/admin.md#当前账号与自动换号)。
 
 两个接口都使用浏览器会话和 `application/json`。门户会话按登录身份限定归属，可省略 `tenantId`，指定他人返回 403。平台管理员须额外提交 `"tenantId":"ten_xxx"`，遗漏返回 400。非独享用户返回 409。
 
@@ -260,27 +259,52 @@
 | `POST /api/exclusive/current` | `{"id":"exc_xxx","deviceId":"dev_xxx"}` | `{"ok":true,"currentId":"exc_xxx","deviceId":"dev_xxx"}` |
 | `PUT /api/exclusive/auto-switch` | `{"enabled":true}` | `{"ok":true,"enabled":true}` |
 
-缺少 `deviceId` 返回 400。卡或设备不存在、不属于指定用户或设备已失效返回 404。已到期、需重新授权、授权正在核验或续签时返回 409，原当前卡保持不变。`enabled` 必须是布尔值，开启时立即评估。更新后重新读取快照获取有效当前账号。审计动作分别为 `exclusive.current_set`、`exclusive.auto_switch_set` 和实际切换时的 `exclusive.auto_switch`。新建独享设备授权时记录 `exclusive.deliver`，只记录设备和卡 ID 等元数据。
+缺少 `deviceId` 返回 400。卡或设备不存在、不属于指定用户或设备已失效返回 404。已到期、需重新授权、授权正在核验或续签时返回 409，原当前卡保持不变。`enabled` 必须是布尔值，开启时立即评估。这台电脑还没有登录这张卡时返回 409 `login_required`，客户端太旧时返回 `client_update`。更新后重新读取快照获取有效当前账号。审计动作分别为 `exclusive.current_set`、`exclusive.auto_switch_set` 和实际切换时的 `exclusive.auto_switch`。新建独享设备授权时记录 `exclusive.deliver`，只记录设备和卡 ID 等元数据。
 
 #### 独享设备接口
 
-设备使用现有 Bearer 凭据或客户端证书。只允许操作设备所属用户。下列写接口对无效或已撤销的设备、已停用的用户返回 403，`error` 说明原因。号池设备不返回下列扩展字段，调用写接口返回 409。请求必须为 `application/json`，上限 32 KiB，拒绝未知字段（含 `tenantId`）及尾随 JSON。缺少字段或格式不符返回 400，其他用户的卡返回 404，失效卡返回 409。
+设备使用现有 Bearer 凭据。只允许操作设备所属用户。下列写接口对无效或已撤销的设备、已停用的用户返回 403，`error` 说明原因。号池设备不返回下列扩展字段，调用写接口返回 409。请求必须为 `application/json`，上限 32 KiB，拒绝未知字段（含 `tenantId`）及尾随 JSON。缺少字段或格式不符返回 400，其他用户的卡返回 404，失效卡返回 409。
 
 | 方法和路径 | 请求与成功响应 |
 | --- | --- |
-| `GET /agent/v1/state` | 独享用户增加 `userKind: "exclusive"`、`exclusiveAutoSwitch`、`exclusiveCurrentId`、`exclusiveAllExhausted` 和 `exclusiveAccounts`。用户被停用时 `exclusiveAccounts` 为 `[]`。卡片仅含 `id`、`email`、`planType`、`endsAt`、`status` 及可选的 `quota`、`quotaUpdatedAt`、`quotaError`、`isCurrent`。有活动授权时 `grant` 使用该卡的邮箱和套餐。所有设备另收到毫秒精度的 `serverTime`，客户端据此计算到期和重置时间。独享用户不返回号池额度规则，`budgets` 为空。 |
+| `GET /agent/v1/state` | 独享用户增加 `userKind: "exclusive"`、`exclusiveAutoSwitch`、`exclusiveCurrentId`、`exclusiveAllExhausted` 和 `exclusiveAccounts`。用户被停用时 `exclusiveAccounts` 为 `[]`。卡片仅含 `id`、`email`、`planType`、`endsAt`、`status` 及可选的 `quota`、`quotaUpdatedAt`、`quotaError`、`isCurrent`。有活动授权时 `grant` 使用该卡的邮箱和套餐。所有设备另收到毫秒精度的 `serverTime`，客户端据此计算到期和重置时间。独享用户不返回号池额度规则，`budgets` 为空。支持在本机登录的客户端每次读取都要带请求头 `X-ACCTS-Features: client-login`，相关字段见[下一节](#在电脑上登录独享账号)。 |
 | `POST /agent/v1/exclusive/current` | 提交 `{"id":"exc_xxx"}`，只更改本设备使用的卡，成功返回 `{"ok":true}`。 |
 | `POST /agent/v1/exclusive/secret` | 提交 `{"id":"exc_xxx","field":"password"}` 或 `"field":"code"`，返回 `{"value":"…"}`。两步码另含 `expiresInMs`，即本周期剩余毫秒数。卡不存在或属于其他用户返回 404，状态不是 `assigned` 返回 409。读取密码写入审计 `exclusive.password_view`。每台设备每分钟最多读取 10 次密码、60 次两步码，超出返回 429。 |
 | `POST /agent/v1/exclusive/refresh` | 提交 `{"id":"exc_xxx"}`，立即核验这张卡的额度。15 秒内重复提交不会再次查询。 |
 | `PUT /agent/v1/exclusive/auto-switch` | 提交 `{"enabled":true}` 或 `{"enabled":false}`，成功返回 `{"ok":true}`。 |
 
-门户、管理员与设备复用同一选择逻辑。多设备可同时使用当前卡。服务端统一续签，按 A 共享协议发送 AT 和占位 RT。通过 `grants_updated` 通知在线设备重读列表，替换使用已有的授权切换与重新核验流程。每台设备只有一个独享授权，截止时间等于卡的截止时间。撤销时沿用共享清理流程。凭据只通过受校验的下发通道传输。
+门户、管理员与设备复用同一选择逻辑。多设备可同时使用当前卡。服务端统一续签，按共享协议发送 AT 和占位 RT。通过 `grants_updated` 通知在线设备重读列表，替换使用已有的授权切换与重新核验流程。每台设备只有一个独享授权，截止时间等于卡的截止时间。撤销时沿用共享清理流程。凭据只通过受校验的下发通道传输。在这台电脑上登录的卡例外：下发消息不带令牌，客户端使用自己保存的 AT，由它续签。
+
+#### 在电脑上登录独享账号
+
+[设计和安全说明](exclusive-login/README.md)。`GET /agent/v1/state` 另有：
+
+- `exclusiveClientLogin`　这个用户是否在自己的电脑上登录。
+- `exclusiveQuotaWanted`　要马上查一次并上报的卡：管理员正在等待，或自动换号需要它的读数。
+- `exclusiveAccounts[].login`　`device`（这台电脑有自己的登录）、`server`（由服务器下发）、`required`（要先登录）、`broken`（登录失效，要重新登录）。`loginVersion` 是服务器保存的版本。
+- `exclusiveAccounts[].status`　还可能是 `fault`（账号异常）或 `update_required`（要先更新客户端）。
+
+下列接口都是 `POST`，沿用上面的设备身份和请求限制，正文都含 `id`（卡）。
+
+| 路径 | 请求与成功响应 |
+| --- | --- |
+| `/agent/v1/exclusive/login/start` | 开始一次登录，每台设备 10 分钟最多 6 次。返回 `flow`、`email`、`plan`、`mail`（能否读取邮箱验证码）和可选的 `rules`（页面规则）。 |
+| `/agent/v1/exclusive/secret` | `"field":"mail"` 加 `flow` 读取这次登录之后收到的邮箱验证码，还没收到时 `value` 为空，同一个验证码只返回一次。`flow` 20 分钟有效。 |
+| `/agent/v1/exclusive/login/result` | 成功时提交 `version`、`accessToken`、`refreshToken`、`idToken`、`login/start` 给的 `flow` 和可选的 `passwordRefused`，返回 `{"ok":true}`。账号本身登录不了时提交 `fault`（`password`、`code`、`blocked`、`missing`、`mail`、`plan`）和 `login/start` 给的 `flow`，返回 `{"ok":false,"fault":"…","outcome":"…","newId":"…"}`。`outcome` 为 `replaced`（已换成 `newId`）、`waiting`（排队补发）或 `manual`（转人工）。套餐不符时，成功的登录也按 `plan` 处理。 |
+| `/agent/v1/exclusive/login/tokens` | 上传续签后的登录，`version` 加 1。重复上传同一份不会出错。 |
+| `/agent/v1/exclusive/login/fetch` | 提交 `have`（现有版本），服务器有更新的就返回 `version` 和三个令牌，只给原来那台电脑。 |
+| `/agent/v1/exclusive/login/lost` | 提交 `version`，报告 OpenAI 不再接受这份登录。 |
+| `/agent/v1/exclusive/quota` | 提交 `plan`、`quota`，读取失败时提交 `problem`。`readAt` 是开始读取的时间（服务器时钟，Unix 毫秒），比已知读数更早的会被忽略。套餐不符时服务器会自己核对一次。 |
+
+409 的 `code`：`wrong_account`（登录的不是这张卡）、`login_reused`（这份登录已在别处使用）、`login_ended`、`login_outdated`（服务器有更新的，先取回）、`card_fault`、`client_login_off`（不需要在电脑上登录）、`flow_missing`、`no_inbox`。
+
+流式消息里，`token_push` 带 `login: "device"` 时没有令牌，`generation` 是登录的版本。有效授权的确认带 `graceSeconds`，是断网后还能继续使用的秒数。
 
 ## 3. 账号接入与管理接口（仅平台管理员 `role == "platform"`）
 
 独享账号使用单独的 [录入、授权、查额和分配接口](exclusive/admin.md#接口约定)。`GET /api/state` 可额外返回 `exclusiveAccounts` 和 `tenants[].hasExclusiveHistory`。快照的 `serverTime` 保留到毫秒，客户端应按 RFC3339 解析可选的小数秒。独享设备的 `exclusiveLastSwitchReason` 和 `exclusiveLastSwitchAt` 给出最近一次换卡的原因和时间，从未更换时省略。这些账号不计入旧 `accounts`、号池或旧授权。管理员快照含 `accountLoginFlows: true`，供控制台确认新接口可用。新旧授权入口均绑定发起管理员的当前浏览器会话。
 
-独享分配提交 `POST /api/admin/exclusive/{id}/assign`，正文为 `{tenantId}`，旧页面附带的 `sampleId` 会被忽略。409 的 `tenant_ineligible` 表示用户不符合条件，`already_assigned` 需核对归属，`not_assignable` 表示卡片未授权、需重新授权或正在续签。
+独享分配提交 `POST /api/admin/exclusive/{id}/assign`，正文为 `{tenantId}`。409 的 `tenant_ineligible` 表示用户不符合条件，`client_login_only` 表示这张卡还没有登录过，只能给在自己电脑上登录的用户，`already_assigned` 需核对归属，`not_assignable` 表示卡片未授权、需重新授权或正在续签。
 
 以下三种方式新增账号时，`label` 去除首尾空白后最多 64 个字符。旧备注超长但未修改时，仍可编辑其他字段。
 
@@ -317,25 +341,6 @@
       "expiresAt": "2026-12-19T15:25:00Z"
     }
     ```
-- **`GET /api/accounts/login/device/{flowId}`**（旧设备客户端兼容接口，等待时仅原会话可读取设备码）
-  - 响应 `200`：
-    ```json
-    {
-      "flowId": "flow_xxx",
-      "status": "pending",
-      "canCancel": true,
-      "expiresAt": "2026-12-19T15:25:00Z",
-      "userCode": "ABCD-EFGH",
-      "verificationUrl": "https://auth.openai.com/codex/device",
-      "accountId": "",
-      "email": "",
-      "planType": "",
-      "error": ""
-    }
-    ```
-    - `status` 枚举：`pending` | `completed` | `failed` | `cancelled`
-- **`POST /api/accounts/login/device/{flowId}/cancel`**
-  - 提交 `{}`，取消成功返回 `200` 和 `ok=true`。不能取消时按上述进度语义返回 409。
 
 ### 3.2 授权链接（默认，PKCE S256）
 
@@ -394,7 +399,6 @@
 - **`POST /api/accounts/{id}/probe`** 接受可选的 `{"deep":true}`，成功返回 `{ok:true, result}`。
 - **`POST /api/accounts/{id}/mark-lost`** 将失联租约账号标记为 `lease_lost`。已尝试下发的租约通知原设备补办归还。
   - 请求：`{"reason": "设备离线超时"}` -> 响应 `200`：`{"ok": true}`
-- **`DELETE /api/accounts/{id}`** 保留旧版号池入口。使用中、待命或归还中返回 `409`。允许删除时会保留历史并默认请求撤销登录。
   - 响应 `200`：`{"ok": true}`
 
 ### 删除托管账号
@@ -407,7 +411,7 @@
 | `POST /api/accounts/{id}/deletion` | 确认并返回删除记录。重复请求不会再次通知、撤销或更改原决定。 |
 | `GET /api/account-deletions?limit=25&offset=0&attention=0` | 返回 `records`、当前筛选的总数 `total`、全部需处理数 `attention`。按删除时间倒序，同秒按 ID 排序。每页 1 至 100 条，偏移量非负。`attention=1` 只看重试中和失败的记录。 |
 
-预览含 `id`、`kind`（`share`、`lease`、`exclusive`）、`label`、`email`、`planType`、`mode`、`revokeAvailable`、`impactVersion` 和下列列表。按需返回 `accessExpiresAt`、`ownerId`、`serviceEndsAt`、`passwordViewedAt`。时间使用 RFC 3339。
+预览含 `id`、`kind`（`share`、`lease`、`exclusive`）、`label`、`email`、`planType`、`mode`、`revokeAvailable`、`impactVersion` 和下列列表。按需返回 `accessExpiresAt`、`ownerId`、`serviceEndsAt`、`passwordViewedAt`、`logins`（有登录的电脑数）。时间使用 RFC 3339。
 
 - `users[]` 列出受影响的用户和绑定，含 `tenantId`、`name`、`accessMode`、`bound` 和 `devices[]`。每台设备可能有多条历史租约，使用 `grantId` 区分。设备记录的 `status` 是删除时的授权状态。
 - `pools[]` 含 `id`、`name` 和 `noAvailable`。该提示是删除当时的库存估算，不保证任何用户可用。
@@ -446,15 +450,14 @@
 - **`POST /api/tenants`**
   - 请求：`{"name": "Acme 研发组", "username": "acme", "password": "至少 6 位", "planName": "Team Pro", "maxDevices": 10, "pools": [{"poolId": "pool_xxx", "expiresAt": "2027-01-20T15:59:59Z"}, {"poolId": "pool_yyy", "expiresAt": ""}]}`（`username` 与 `password` 必填；不设 A/B 授权数量上限）
     - `pools[].expiresAt`：该号池对该租户的到期时间，RFC3339 或 `YYYY-MM-DD`（按 UTC 当天 23:59:59），空字符串表示永久。管理控制台按浏览器本地时区取所选日期的 23:59:59 再转成 RFC3339 提交。
-    - 兼容旧请求：只传 `poolIds` 时，新增号池为永久、保留号池沿用原到期时间。租户本身没有有效期，旧的 `expiresAt` 字段会被忽略。
   - 响应 `200`：`{"id": "ten_xxx"}`
 - **`PATCH /api/tenants/{id}`**
   - 请求：`{"name": "...", "username": "...", "password": "留空不修改", "status": "active"|"suspended", "planName": "...", "maxDevices": 10, "pools": [{"poolId": "pool_xxx", "expiresAt": "..."}]}`
   - 管理员停用本人或撤销本人管理员权限返回 409 `self_lockout`。
-  - 可选 `unbindDigests` 以号池 ID 为键、解绑预演的 `impactDigest` 为值。任一影响已变化，或实际解绑的号池未经预演（例如他人刚新增的绑定）时，整个请求不生效，返回 409 `pool_impact_conflict` 和最新 `impact`。省略时不校验，没有解绑时传空对象。
-  - `pools` 会整体替换该租户的号池绑定（未出现的号池解除绑定）；`pools` 与 `poolIds` 都省略时保持绑定不变。
+  - 解绑时提交的 `unbindDigests` 以号池 ID 为键、解绑预演的 `impactDigest` 为值。任一影响已变化，或实际解绑的号池未经预演（例如他人刚新增的绑定）时，整个请求不生效，返回 409 `pool_impact_conflict` 和最新 `impact`。没有解绑时可传空对象。
+  - `pools` 会整体替换该租户的号池绑定（未出现的号池解除绑定）；省略 `pools` 时保持绑定不变。
   - 响应 `200`：`{"ok": true}`（修改密码会立即吊销该租户全部浏览器会话；已配置的登录账号不可清空）
-  - 保存后立即对账：跟随号池到期的授权同步新到期时间（续期顺延、改永久变为永久、缩短压低），自定义时长授权只会被压低到号池到期时间，并向在线设备推送新的截止时间；已无任何有效号池覆盖的授权立即收回（A 模式下发 `wipe`，B 模式进入两阶段归还 `returning`）。
+  - 保存后立即对账：跟随号池到期的授权同步新到期时间（续期顺延、改永久变为永久、缩短压低），自定义时长授权只会被压低到号池到期时间，并向在线设备推送新的截止时间；已无任何有效号池覆盖的授权立即收回（下发 `wipe`，旧租约进入两阶段归还 `returning`）。
 - 号池到期、取消租户绑定、从号池移除账号（`PATCH /api/pools/{id}` 或 `PATCH /api/accounts/{id}` 的 `poolIds`）、删除号池（`DELETE /api/pools/{id}`）都会触发同样的对账与收回。平台管理员跨池直派的授权（`viaPool: false`）不受号池变更影响。
 - **`POST /api/pools`**
   - 请求：`{"name": "Plus 共享池", "description": "...", "accountIds": ["acc_xxx"]}`
@@ -474,20 +477,17 @@
 
 预演直接返回 `poolId, version, action, impactDigest`，解绑另含 `tenantId`。`removedAccountIds, bindings, enforceRules` 列出移除的账号、绑定和执行中规则。`active, standby, lease, shortened` 分列受影响的活动授权、待命授权、租约及期限缩短的授权。这里的 `expiresAt, endsAt, newEndsAt` 使用 Unix 秒。
 
-- 修改号池时，把预演的 `version` 和 `impactDigest` 分别作为 `expectedVersion` 和 `expectedDigest` 随相同成员列表提交。仅传一个时服务端补取另一个，两者都省略走兼容写入。版本冲突返回 409 `pool_version`。
-- 删除时用查询参数或 JSON 正文提交 `expectedDigest`，两处非空且不同返回 400。有执行中规则时返回 409 `pool_enforced`。有受影响授权且缺少匹配摘要时返回 409 `pool_impact_confirm_required`。
+- 修改号池时，把预演的 `version` 和 `impactDigest` 分别作为 `expectedVersion` 和 `expectedDigest` 随相同成员列表提交。缺少任一项返回 400。版本冲突返回 409 `pool_version`。
+- 删除时用查询参数提交 `expectedDigest`。有执行中规则时返回 409 `pool_enforced`。缺少匹配摘要时返回 409 `pool_impact_confirm_required`。
 - 写入时复核摘要不符返回 409 `pool_impact_conflict`。上述号池冲突都附最新 `impact`，须重新核对后确认。
 
 ---
 
-## 5. 设备注册码与设备管理（平台 + 租户管理员）
+## 5. 设备管理（平台 + 租户管理员）
 
-- **`POST /api/codes`**
-  - 请求：`{"tenantId": "ten_xxx", "label": "可选备注"}`（租户管理员可省略 `tenantId` 或传本租户 ID）
-  - 返回 `{code, expiresAt, agentCommand, agentCommandReason}`。注册码一次有效，10 分钟到期。门户和管理台设备页的「命令行设备登记（高级）」分别复制注册码和登记命令。未配置可用外部 HTTPS 入口时，命令为空，原因见 `agentCommandReason`。
 - **`POST /api/devices/{id}/revoke`**
   - 请求：`{"reason": "员工离职"}`
-  - 效果：永久吊销设备证书，撤销共享授权，未归还的独占租约按失联处理。在线设备收到 `revoked` 后执行本机清理。吊销成功不保证设备已清理。
+  - 效果：永久吊销设备登录，撤销共享授权，未归还的独占租约按失联处理。在线设备收到 `revoked` 后执行本机清理。吊销成功不保证设备已清理。
   - 响应 `200`：`{"ok": true}`
 
 ---
@@ -507,13 +507,13 @@
       "followPoolExpiry": false
     }
     ```
-    - `kind`：`"share"`（模式 A：共享下发 AT）或 `"lease"`（模式 B：独占租约，先强刷一代再转交 RT）
+    - `kind`：`"share"`（共享）或 `"lease"`（单设备租用），须与账号的分发模式一致，省略时按账号的分发模式。两种都只下发 AT 和占位 RT，由服务端续签。租用的授权在快照和设备列表里是 `kind: "share"`、`rental: true`
     - `followPoolExpiry`：`true` 时授权跟随号池到期，忽略 `minutes`：截止时间为覆盖该账号的有效号池中最晚的到期时间，任一覆盖号池为永久则授权永久（`endsAt: ""`）；之后号池续期/缩短/改永久会自动同步。要求账号在设备所属租户的有效号池内，否则返回 `400`。
     - `minutes`：`followPoolExpiry` 为 `false`（默认）时必填，1 到 43200（30 天）；若授权受号池约束，超过号池到期时间的部分会被截断。
   - 约束：
-    - A/B 模式在同一账号上互斥；`lease` 要求账号当前为 `idle` 且拥有真实 `refresh_token`。
+    - 单设备租用要求账号当前为 `idle` 且拥有真实 `refresh_token`，设备没有在租用其他账号。AT 已过期时先续签再发放。设备停止使用、切换账号或退出登录时租用立即结束，账号空出。
     - 每台设备同一时刻最多持有一个活动或归还中的授权。已有此类授权时新增的共享授权为待命（`standby`）。
-    - 租户状态需为 `active`（不限制 A 共享账号并发数与租户 A/B 授权上限）。
+    - 租户状态需为 `active`（不限制共享账号的并发数，也不限制租户的授权数量）。
     - 租户自助发放时账号必须位于本租户**未过期**的号池中，否则返回 `403`「该账号不在本租户的有效账号池中或所属号池已过期」。平台管理员发放给租户有效号池内的账号时同样受号池约束（`viaPool: true`）；发放给号池外账号视为跨池特批（`viaPool: false`），只能自定义时长，且不会因号池变更被收回。
   - 响应 `200`：`{"id": "grt_xxx", "status": "active", "generation": 5, "pushed": true, "deliveryState": "queued", "endsAt": "2027-01-20T15:59:59Z", "followPoolExpiry": true}`
   - `deliveryState` 为 `standby`（待命）、`queued`（已入队）、`offline`（等待设备同步）、`queue_full`（队列已满）或 `prep_failed`（准备下发失败）。有说明时附 `deliveryReason`。上述结果均已提交授权，勿重复发放。`pushed:true` 仅表示入队，本机是否装好需另行核对。
@@ -545,18 +545,17 @@
 | `/api/swap-requests` | 平台或租户本人。指定其他租户返回 403。支持 `status`，待处理优先，再按创建时间倒序。`status=pending` 时等待最久的在前。平台可见审核人和探测详情 |
 | `/api/token-events` | 仅平台，不含独享账号。`q` 匹配账号名称、邮箱、事件名称和脱敏后的详情，按时间倒序 |
 | `/api/audit-logs` | 仅平台。支持 `targetType`，按操作时间倒序 |
-| `/api/reports` | 仅平台。支持 `status, kind, device`，也可用 `tenant` 代替 `tenantId`。按创建时间和编号倒序 |
+| `/api/reports` | 仅平台。支持 `status, kind, device, tenantId`。按创建时间和编号倒序 |
 
 ## 7. 客户门户专用聚合视图（`/`）
 
-客户门户复用上述 `/api/auth/*`、`/api/state`、`/api/codes`、`/api/devices/{id}/revoke`、`/api/grants`、`/api/grants/{id}/release` 接口：
+客户门户复用上述 `/api/auth/*`、`/api/state`、`/api/devices/{id}/revoke`、`/api/grants`、`/api/grants/{id}/release` 接口：
 - 使用租户账号密码登录后，`/api/state` 自动限定为本租户数据（`role: "tenant"`），包含：
-  - 本租户套餐与配额状态（设备数上限、在线设备、A/B 模式授权数；租户本身长期有效，顶部只显示套餐名）
+  - 本租户套餐与配额状态（设备数上限、在线设备、共享与租用的授权数；租户本身长期有效，顶部只显示套餐名）
   - 「我的号池」：逐个列出号池名称、有效账号数与到期状态（`剩 X 天` / `至 YYYY-MM-DD` / `永久` / `已过期`）；没有有效号池时提示联系管理员开通或续期，设备、授权与记录照常显示
   - 有效号池中允许分配的账号列表（含模式、健康状态、5h/7d 额度进度条，并显示所属号池名与号池有效期；不显示内部 AT 轮换倒计时，隐藏底层代理与敏感字段）
   - 分配授权默认「跟随号池到期」，也可切换为自定义时长；生效授权中 `endsAt` 为空显示「永久」
   - 本租户所有设备（含在线状态、检测到的 Codex CLI / 新版 ChatGPT 桌面端版本、当前绑定的授权）
-  - 在设备页展开「命令行设备登记（高级）」生成一次性注册码
   - 按访问模式分配授权、发起归还或申请换号，查看本租户换号记录及吊销设备
 
 ### 用量报表
@@ -571,45 +570,39 @@
 
 ---
 
-## 8. Agent mTLS 网关接口协议
+## 8. 客户端接口协议
 
 `/agent/v2/stream` 从 RC2 支持在线授权变更。通过核验帧中的 `acceptChanges` 声明能力。服务端仅可向原激活连接发送不含登录内容的 `grant_changed`，包括 `connId`、`deviceId`、`tenantId`、`previousGrantId`、`grantId`、`accountId`、`mode` 与递增的 `deviceSeq`。共享授权在 15 秒内用 `verify` 和 `intent=replace` 回送匹配的新旧授权、账号、模式与序号，服务端消费一次许可并核对数据库，再按普通激活流程交付。停止和连接替换使许可作废。列表通知 `grants_updated` 仅用于刷新显示。
 
-主站和专用网关注册相同的 Agent 路由，均拒绝带非空 `Origin` 的请求。桌面端通过主站 HTTPS 登录，后续使用设备 Bearer 凭据和 WSS。证书登记与续期需要专用 TLS 1.3 网关（`RequireAnyClientCert`），应用层核对证书指纹。部署说明见 [README](../README.md#1-启动服务端-control-plane)。
+Agent 路由拒绝带非空 `Origin` 的请求。桌面端通过主站 HTTPS 登录，后续使用设备 Bearer 凭据和 WSS。部署说明见 [README](../README.md#1-启动服务端-control-plane)。
 
 ### HTTP 端点
 
 **已关闭租约的补办归还**。以下普通归还流程只适用于开放的租约。若原租约已因删除、失联、强制收回或重新登录而关闭，且有下发尝试、确认或已暂存的归还，则允许原设备继续完成清理。`GET /agent/v1/lease/return/receipt?grantId=...` 在等待时返回 `returning`，收到 `wiped=true` 和正代际后返回 `returned`。可附 `generation` 查询指定代际的回执。阶段一可只传原授权 ID、账号 ID 和代际。服务端忽略旧客户端附带的凭据，不恢复账号或刷新权。原关闭时间与原因保留，补办时间单独记录。设备身份和租户归属仍须匹配。
 
-- **`POST /agent/v1/login`** 接收 `{username, password, name, os, arch, hostname, appInfo}`，返回 `{deviceId, tenantId, tenantName, username, name, token}`。V2 客户端发送 `X-Accts-Protocol: 2`。
+- **`POST /agent/v1/login`** 接收 `{username, password, name, os, arch, hostname, appInfo}`，返回 `{deviceId, tenantId, tenantName, username, name, token}`。独享用户登录后即有服务端选定的账号，其他用户点「开启托管」时才分配。
 - **`POST /agent/v1/logout`** 注销当前设备并断开连接，返回 `{"ok":true}`。存在活动或归还中的租约时返回 409。
-- **`POST /agent/v1/register`**：使用一次性注册码绑定设备 Ed25519 证书指纹（已被吊销的证书指纹永久禁止重新注册），返回 `{deviceId, tenantId, tenantName}`。
-- **`GET /agent/v1/state`** 与 **`GET /agent/v1/grants`** 均可核对设备状态与当前活跃授权。成功查询会更新门户设备在线时间，不延长独占授权（401 表示确认吊销/未注册，403 表示证书无效或过期）。可选请求头 `X-ACCTS-Local-State` 仅允许 `installed`、`clean`、`switching`、`cleanup`、`conflict`、`unconfirmed`。门户设备的 `localState` 另可为 `stopped_cleanup`，表示派发停用且本机仍待清理。上报不改变授权，过期后不用于推断本机已清理。
-- **`POST /agent/v1/grants/switch`** 必须传 `grantId`，可为空串。`reason` 可省略、留空或取 `stop`、`user_return`。`stop` 只允许空目标，非空目标要求 V1 且派发已开启。返回 `{ok, activeGrantId, pushed, grants}`。
+- **`GET /agent/v1/state`** 核对设备状态与当前活跃授权。成功查询会更新门户设备在线时间，不延长独占授权（401 表示设备未登录或已吊销）。可选请求头 `X-ACCTS-Local-State` 仅允许 `installed`、`clean`、`switching`、`cleanup`、`conflict`、`unconfirmed`。门户设备的 `localState` 另可为 `stopped_cleanup`，表示派发停用且本机仍待清理。上报不改变授权，过期后不用于推断本机已清理。
+- **`POST /agent/v1/grants/switch`** 暂停使用云端账号。必须传 `grantId`，只接受空串，其他值返回 403。`reason` 可省略、留空或取 `stop`、`user_return`。返回 `{ok, activeGrantId, pushed, grants}`。
 - **`POST /agent/v1/swap-request`** 传 `{reason}`，按设备所属租户申请换号，返回租户视角的换号结果。
 - **`POST /agent/v1/stop`** 停止派发，返回 `{"ok":true}`。租约是否已归还须另查回执。
 - **`GET /agent/v1/lease/return/receipt`** 必须传 `grantId`，可传非负 `generation`。返回 `{grantId, deviceId, status, finalGeneration, closedAt}`。查不到租约或指定的正代次与已记录的正代次不符时为 `unknown`。仅凭授权已关闭不能确认归还。
-- **`POST /agent/v1/lease/return`** 为兼容旧客户端的一次性归还入口。两阶段归还使用下面两个接口。
 - **`POST /agent/v1/lease/return/upload`**（两阶段归还 · 阶段 1）：
   - 请求：`{"grantId":"...","accountId":"...","generation":5,"accessToken":"...","refreshToken":"...","idToken":"...","chatgptAccountId":"...","atExpiresAt":"..."}`
   - 行为：严格校验 `grantId`、`accountId`、`deviceId`、JWT `chatgpt_account_id`/`chatgpt_user_id`；将最新 RT 持久化入库并将 grant 维持在 `returning`（**不释放 `refresh_owner`**）。响应 `200`：`{"ok":true,"generation":5}`。
 - **`POST /agent/v1/lease/return/confirm`**（两阶段归还 · 阶段 2）：
   - 请求：`{"grantId":"...","accountId":"...","generation":5,"wiped":true,"restoredBackup":true}`
   - 行为：仅当 `wiped == true` 且阶段 1 凭据已安全入库时，才将 `refresh_owner` 收回 `server` 并把账号恢复为 `idle`。Mode A 共享授权传 `reason=stop` 时暂停，其他有效原因会释放授权。响应 `200`：`{"ok":true,"status":"returned"}`。
-- **`POST /agent/v1/cert/renew`**（证书到期前续期）：
-  - 请求：`{"newCertPem":"-----BEGIN CERTIFICATE-----..."}`
-  - 行为：使用当前仍有效的旧 mTLS 证书完成鉴权后，将设备指纹原子切换为新证书指纹，并将旧指纹加入已替换/吊销记录。响应 `200`：`{"ok":true,"fingerprint":"..."}`。
 
-### WebSocket 双向流 (`GET /agent/v1/stream`)
+### WebSocket 双向流 (`GET /agent/v2/stream`)
 - **自定义关闭码**：
   - `4001` (`CloseCodeDeviceRevoked`)：设备在数据库确认已吊销（仅 `ErrNotFound`）。
-  - `4002` (`CloseCodeCertExpired`)：客户端证书过期，Agent 不执行本地清除。
   - `4003` (`CloseCodeReplaced`)：同设备建立新连接取代旧连接。
   - `4004` (`CloseCodeServerClosing`)：服务端优雅停机。
 - **重连防回滚**：
   - Mode B 仅在首次送达（`last_ack_generation == 0`）推送 `token_push`；后续重连推送 `grant_state`（含 `generation`、`status`、`chatgptAccountId`），避免旧备份覆盖本地更新一代 RT。
   - 服务端成功落盘 `rt_upload` 后返回 `upload_ack`（`ok: true`）；Agent 收到确认后才清空持久化待上传队列。
-  - 服务端发起 `lease_return` 后，Agent 先发 `return_upload` 等服务端返回 `return_uploaded` (`ok: true`)，本地幂等清理成功后再发 `return_ack` (`wiped: true`) 完成刷新权交回。
+  - 服务端发起 `lease_return` 后，客户端通过上面的两阶段归还接口交回刷新权。
 
 ---
 
@@ -638,14 +631,13 @@
 
 3. **发布**。清单上限 4 MiB。按 SemVer 优先级比较，忽略构建元数据，优先级相同时再比正整数 `build`（含 Windows 时最多 65535）。同一输出目录加锁发布，拒绝降级和同版本同构建改内容。先以硬链接加入不可变文件，核对大小、摘要，最后原子重命名替换 `manifest.json`。跨机同步至服务端 `-releases-dir`（默认 `<data>/releases`）时同样先传文件，清单在目标目录写临时文件后原子替换，保留旧文件。
 4. **客户端 IPC**（`accts-agent serve-local`）：
-   - `check_update {appPath, currentVersion, currentBuild}` → `UpdateCheckResult`（未登录也可用）。`checkStatus` 区分 `checked`、`no_release`、`no_artifact`、`unsupported` 和 `failed`。Linux 等不支持的平台直接返回 `unsupported`，不请求清单。Windows 提供同源的 `downloadUrl` 和 `downloadBytes`，`canSelfUpdate=false`，请下载后手动更新。ARM64 客户端优先使用 ARM64 文件，缺少时使用 x64 文件。macOS 在 `/Volumes/`、App Translocation 或目录不可写时 `canSelfUpdate=false` 并给出 `blockReason`。
-   - `apply_update {appPath, currentVersion, currentBuild, hostPid}` 仅用于 macOS。Agent 逐文件选择本地复用、OAD1 增量或全量 gzip，校验 SHA-256，下载后再次核对更新条件，保存 `prepared` 交接记录并准备退出。桌面端负责后续交换，进度通过 `update_progress` 推送。详见[本地协议与升级](agent-lifecycle.md#6-本地协议与升级)。
+   - 更新由桌面壳自己进行，不经过页面，见 [auto-update](auto-update/README.md)。Core 只提供两个内部方法：`prepare_update {record, force}` 冻结本机状态并留下交接单，忙时返回「正在处理账号，稍后自动更新」；`set_update_lock {locked}` 收回或接回托管。快照增加 `clientUpdate {build, required, spread}`。
 
 ## 问题反馈与报错日志
 
 ### 提交反馈
 
-`POST /agent/v1/reports` 接受 UTF-8 JSON。已登录设备使用现有 Bearer 或 mTLS 认证，租户和设备由服务端确定。未登录时通过主域名无凭证提交，专用 mTLS 监听端口仍要求客户端证书。带无效凭证的请求按认证错误返回，不自动降级。Agent 路由拒绝带 Origin 的请求。
+`POST /agent/v1/reports` 接受 UTF-8 JSON。已登录设备使用现有 Bearer 认证，租户和设备由服务端确定。未登录时无凭证提交。带无效凭证的请求按认证错误返回，不自动降级。Agent 路由拒绝带 Origin 的请求。
 
 | 身份 | 原始 JSON 上限 | 滚动限额 |
 | --- | --- | --- |
@@ -686,8 +678,8 @@
 | GET | `/api/client-reports` | 用 `status, kind, tenant, device, q` 筛选。按创建时间和编号倒序，`limit` 最大 200。下一页传 `before=<createdAt>,<id>`，单独传秒数则取更早记录。含同指纹条数 `count`，省略 `payload` |
 | GET | `/api/client-reports/{id}` | 含解压后的 `payload`、处理状态、管理员备注和设备验证信息 |
 | GET | `/api/client-reports/{id}/download` | 以附件下载完整 JSON |
-| PATCH | `/api/client-reports/{id}` 或 `/api/reports/{id}` | 可传 `expectedVersion` 对照记录的 `version`，已更新或删除返回 409 `report_version`。 提交 `status` 或 `adminNote`，可同时提交。状态为 `new, triaged, resolved, ignored` |
-| DELETE | `/api/client-reports/{id}` | 删除反馈。查询参数 `expectedVersion` 可选，记录已更新或删除时返回 409 `report_version` |
+| PATCH | `/api/client-reports/{id}` | 必须传 `expectedVersion` 对照记录的 `version`，已更新或删除返回 409 `report_version`。 提交 `status` 或 `adminNote`，可同时提交。状态为 `new, triaged, resolved, ignored` |
+| DELETE | `/api/client-reports/{id}` | 删除反馈。查询参数 `expectedVersion` 必填，记录已更新或删除时返回 409 `report_version` |
 | GET | `/api/server-errors` | 按最近时间倒序，支持 `state=open|resolved|all`、`component` 和 `q` |
 | GET | `/api/server-errors/{fingerprint}` | 包含栈和最近上下文 JSON 字符串，`reopened` 为真表示复发 |
 | POST | `/api/server-errors/{fingerprint}/resolve` | 标记已处理，同指纹再次出现会自动重开 |
@@ -701,9 +693,9 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 
 当 Core 不可用时，桌面壳仅以匿名身份提交用户填写的内容、壳日志、界面错误和壳采集的崩溃记录（包括壳观察到的子进程非预期退出）。桌面壳拉起的会话子进程异常退出时优先采用同一进程的运行时崩溃栈，其他后台进程的崩溃栈等 Core 恢复后处理。设备被吊销或证书过期时，新报告使用未验证身份，不附后台日志和诊断。发件箱按服务端地址和原身份范围重试，匿名报告重试时仍为匿名。
 
-## A 模式个人额度
+## 个人额度
 
-详细规则见[配置说明](a-mode-quota.md)。时间戳 `checkedAt`、`resetAt` 和 `nextCheckAt` 使用 Unix 秒。`resetAt=0` 代表一次性总包。个人周从北京时间周一零点开始。
+只对共享授权扣量，不包括单设备租用。详细规则见[配置说明](a-mode-quota.md)。时间戳 `checkedAt`、`resetAt` 和 `nextCheckAt` 使用 Unix 秒。`resetAt=0` 代表一次性总包。个人周从北京时间周一零点开始。
 
 | 方法 | 路径 | 权限及结果 |
 |---|---|---|
@@ -712,7 +704,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | POST | `/api/admin/budgets` | 仅平台管理员。返回 `{budget, affectedDevices, standby, message}`。单次预览不保存规则。只能为号池用户启用规则，个人独享用户返回 400，已有规则仍可停用 |
 | POST | `/api/admin/budgets/calibrate` | 仅平台管理员。传入 `{accountIds}` 试算，选 1 至 128 个独立的 Plus 账号。返回 `{calibration, contributions, planSources}`，`contributions` 逐账号给出合格周样本数 `samples` 和没有贡献的 `reason`。确认发布时附 `publish=true` 和试算所得 `version`。基准未就绪或已变化时返回 409 |
 | POST | `/api/admin/budgets/retry-start` | 仅平台管理员。使用 `GET /api/budgets` 的 `failedStarts` 中的 `deviceId` 和 `firstAt` 重新核准一次采集启动。仅适用于首次采集已超时且已下发的 A 授权已关闭的设备。过期或重复请求返回 409 |
-| POST | `/agent/v1/usage/batches` | 设备的 A 模式高可信事件时间超前且在 5 分钟容差内时，响应中的 `deferred` 列出暂缓入账的 EID。客户端保留原事件并在后续批次重试 |
+| POST | `/agent/v1/usage/batches` | 设备的共享授权高可信事件时间超前且在 5 分钟容差内时，响应中的 `deferred` 列出暂缓入账的 EID。客户端保留原事件并在后续批次重试 |
 | POST | `/api/admin/budgets/refresh-radar` | 仅平台管理员。空对象触发同步公开周估算与匹配价表，成功返回 `{ok:true}`。30 秒内重复刷新返回 429，公开来源失败返回 502，原缓存不被覆盖。周估算要求的价表与公开价表版本不同时，502 附 `code:"price_version_conflict"` 和 `details:{required, public}` |
 | GET | `/agent/v1/state` | 设备会收到 `budgets` 和 `budgetCleanup`。仅在服务端允许原设备继续时附带 `budgetResumeId`。个人独享用户的 `budgets` 为空 |
 | POST | `/agent/v1/budget-cleanup` | 仅相应设备。传入任务的 `id`、`grantId`、`deviceSeq` 和 `status`（`clean` 或 `conflict`）。相同结果可以重试 |
@@ -748,7 +740,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 }
 ```
 
-- `scope` 为 `pool` 或 `account`。`targetId` 对应号池或 A 账号 ID。每个用户、范围和目标只保留一条规则。
+- `scope` 为 `pool` 或 `account`。`targetId` 对应号池或共享账号 ID。每个用户、范围和目标只保留一条规则。
 - `state` 支持 `observe`、`enforce`、`off`。仅 `enforce` 拦截交付。采集已关闭或无法核对时，开启执行返回 503。`extra` 表示本期补额总数，修改时须填写 `reason`。
 - `mode=tokens` 支持 `once`、`day`、`week`、`month`。`mode=plan` 只支持 `week`，同时填写 `plan`（`plus`、`pro100`、`pro200` 或 `pro500`）及 `basisPoints`（2500 代表 25%）。尚无有效基准时不能执行套餐。更改周期、计量方式或档位时通过 `next` 返回下期配置。
 - 规则包含 `limit`、`used`、`remaining`、`warning`、`status`。状态有 `ok`、`waiting`、`exhausted`、`pending`、`stale`、`frozen`、`off`。提醒值为 0、80、95、100。`exhaustionSeq` 区分再次确认耗尽，列表的 `unknownReason` 取规则的 `reviewReason`。等待时可读取 `waitMessage` 和 `nextCheckAt`，管理员另可见待清理、冲突和不兼容设备数。
@@ -756,13 +748,13 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 
 ## 出口 IP 观测
 
-规则见[设计](egress-ip/README.md)，参数和入口要求见[部署与维护](egress-ip/operations.md)。未启用时，设备接口返回 `{"enabled":false,"retryAfterMs":600000}`，管理接口返回 `{"enabled":false,"serverTime":"…"}`。时间为带毫秒的 RFC 3339 UTC。完整地址只出现在下面的 `current` 和 `history` 中，不进入 `/api/state`、用户门户和设备响应。
+规则见[设计](egress-ip/README.md)，参数和入口要求见[部署与维护](egress-ip/operations.md)。没有开关。没有配置入口或观测库打不开时，设备接口返回 `{"enabled":false,"retryAfterMs":600000}`，`current` 和 `history` 返回 `{"problem":"…","serverTime":"…"}`，管理台显示为异常。时间为带毫秒的 RFC 3339 UTC。完整地址只出现在下面的 `current` 和 `history` 中，不进入 `/api/state`、用户门户和设备响应。
 
 ### 设备接口
 
 | 方法 | 路径 | 认证与结果 |
 |---|---|---|
-| POST | `/api/agent/egress/session` | 主站和 mTLS 网关，使用设备原有认证。请求 `{"session":"可选，续票时传当前会话"}`，返回 `{enabled, session, renewAfterMs, retryAfterMs, entries:[{family, origin, ticket}]}`。`session` 与传入的一致时只换票、轮次继续，不一致时从第 1 轮重新开始。每台设备 10 分钟内最多 120 次，超出返回 429 |
+| POST | `/api/agent/egress/session` | 使用设备原有认证。请求 `{"session":"可选，续票时传当前会话"}`，返回 `{enabled, session, renewAfterMs, retryAfterMs, entries:[{family, origin, ticket}]}`。`session` 与传入的一致时只换票、轮次继续，不一致时从第 1 轮重新开始。每台设备 10 分钟内最多 120 次，超出返回 429。没有有效构建号的旧客户端返回 426 |
 | POST | `/api/agent/egress/session/end` | 同上。请求 `{"session":"…"}`。软件退出时调用，不影响其他会话 |
 | POST | `/api/agent/egress/observe` | 仅主站监听，`Authorization: Bearer <观测票>`。请求只有 `{"round_seq":1}`，不接受地址、时间或设备。已落库或重复时返回 204 |
 | GET | `/api/agent/egress/check` | 服务端自检专用，外部请求一律 404 |
@@ -782,19 +774,18 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 
 仅平台会话。无会话返回 401，普通用户返回 403。响应均为 `Cache-Control: private, no-store`。
 
-- **`GET /api/admin/egress/current`**：传 `tenantId`，或最多 200 个以逗号分隔的 `deviceIds`，二选一。
-  - 返回 `{enabled, problem, serverTime, revision, entries, geo, devices, past}`。`revision` 和 `past`（已退出但仍有记录的设备）只在按用户查询时返回。
+- **`GET /api/admin/egress/current`**：传 `tenantId`，或最多 200 个以逗号分隔的 `deviceIds`，二选一。都不传时只返回 `problem`、`entries` 和 `geo`，用于还没有设备时显示能否记录，不记入查看记录。
+  - 返回 `{problem, serverTime, revision, entries, geo, devices, past}`。`revision` 和 `past`（已退出但仍有记录的设备）只在按用户查询时返回。
   - 历史记录全部清除后，`revision` 可以省略，等价于零。`past` 省略时表示没有可选的已退出设备。原选中的设备消失后，管理页清除该筛选，按一次新的查看记录审计。
   - `entries[].state` 为 `ok`、`problem`（附 `reason`）、`unknown`（尚未自检）或 `unconfigured`，`checkedAt` 为最近一次自检时间。
   - `devices[].active` 表示设备已登录且用户未暂停。
   - `devices[].families[].state` 为 `seen`（附 `ip`、`place`、`firstSeen`、`lastSeen`）、`waiting`（本轮待测）、`unknown`（附 `since`）、`stopped`、`never`（从未上报）或 `unconfigured`。`record` 对应历史中未结束的记录。早于 180 天的 `firstSeen` 和 `since` 不返回。
 - **`GET /api/admin/egress/history`**：必传 `tenantId`，可选 `deviceId`、`family`（4 或 6）、`days`（1 至 180）、`limit`（默认 20，最多 100）、`cursor`。
-  - 返回 `{enabled, records, next, total, totalMore, revision, from, asOf}`，按开始时间倒序。`next` 只能用于相同的查询条件。
+  - 返回 `{records, next, total, totalMore, revision, from, asOf}`，按开始时间倒序。`next` 只能用于相同的查询条件。
   - 翻页固定原始查询时刻 `asOf`，同时按当前服务端时间执行 180 天的保留限制。清理时被裁剪的记录可能再次出现在后页，管理页按记录 ID 去重。
   - 记录的 `kind` 为 `address` 或 `gap`，`event` 为 `first`、`change`、`resume`（断档后恢复）、`restart`（停止后重新开始）、`gap`、`absent`（开始后从未观测到）。`startedBeforeWindow` 表示真正的开始早于查询范围，此时不返回更早的地址。
   - 混用其他用户的设备或游标返回 400，用户不存在返回 404，正在清除返回 409。从未上报的设备返回空列表。
-- **`GET /api/admin/egress/views`** 返回 `{enabled, views}`。仅平台管理员可读。即使观测已停用，仍可查看最近 200 条查看记录，字段同 `auditLogs`。这些记录不占用 `/api/state` 的 `auditLogs`。观测未启用且没有查看记录时，管理台隐藏此入口。
-  打开普通审计页时用 `?summary=1`，只返回 `{enabled, hasViews}`。选中「出口 IP 查看记录」后再请求明细。
+- **`GET /api/admin/egress/views`** 返回 `{views}`。仅平台管理员可读。最近 200 条查看记录，字段同 `auditLogs`，没有配置入口时也能查看。这些记录不占用 `/api/state` 的 `auditLogs`，选中「出口 IP 查看记录」后才请求。
 
 前两个接口在返回数据前写入审计，写入失败则不返回数据。已打开的页面自动刷新时传 `poll=1`，按会话和目标合并为一条「自动刷新 N 次」，最长一小时写一次。翻页、换用户或换一批设备不算刷新，单独记录。
 
@@ -802,7 +793,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 
 设计和规则见[商店设计](shop/README.md)。金额均为整数分。错误返回 `{"error","code"}`，页面按 `code` 处理。
 
-**错误码**　`insufficient_balance`、`price_changed`、`sold_out`、`limit_reached`、`kind_conflict`、`not_renewable`、`shop_paused`、`invite_invalid`、`username_taken`、`too_many_attempts`（含 `Retry-After`）、`challenge_required`、`totp_required`、`totp_setup_required`、`password_change_required`、`verify_required`。
+**错误码**　`insufficient_balance`、`price_changed`、`sold_out`、`limit_reached`、`kind_conflict`、`not_renewable`、`renewal_exists`（已经续费）、`card_changed`（补发时账号已换过）、`shop_paused`、`invite_invalid`、`username_taken`、`too_many_attempts`（含 `Retry-After`）、`challenge_required`、`totp_required`、`totp_setup_required`、`password_change_required`、`verify_required`。
 
 | 接口 | 说明 |
 | --- | --- |
@@ -813,14 +804,14 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | `POST /api/auth/verify` | 管理员重新验证，`code` 或 `key`，10 分钟有效 |
 | `POST /api/auth/totp/start`、`/confirm` | 设置两步验证 |
 | `POST /api/tenants/{id}/reset-password`、`/reset-totp` | 人工重置，临时密码只返回一次 |
-| `GET /api/shop`、`GET/POST /api/shop/orders`、`POST /api/shop/orders/{id}/cancel｜help` | 商品（本人价格）、订单（可用 `status` 筛选）、下单（`productId`、`price`、`idem`，续费另需 `parentId`）、取消、申请售后（`text`） |
+| `GET /api/shop`、`GET/POST /api/shop/orders`、`POST /api/shop/orders/{id}/cancel｜help` | 商品（本人价格）、订单（可用 `status` 筛选）、下单（`productId`、`price`、`idem`，续费另需 `parentId`）、取消、申请售后（`text`）。订单的 `pending` 表示续费待生效，`renewsAt` 是预计换号的时间，原订单暂停计时期间为空，`renewalId` 是原订单对应的续费单 |
 | `GET /api/wallet`、`POST /api/wallet/topups`、`GET /api/wallet/topups/{no}`、`POST …/check` | 余额与流水、充值、查询、主动核对。创建时带 `buy`（`productId`、`parentId`、`price`）表示到账后自动下单，结果见充值单的 `purchase` |
 | `GET /api/invite` | 自己的邀请码和返利 |
 | `GET /pay/{no}`、`GET /pay/result` | 支付跳转页和返回页 |
 | `/api/payments/zpay/notify` | ZPAY 通知，成功入账后返回 `success` |
-| `/api/admin/shop/…` | `settings`、`products`（`keepOldPrice`）、`orders/{id}/answer｜complete｜reissue｜cancel｜refund`、`wallets/{id}/adjust`、`entries`、`topups/{no}/refund｜refund-result`、`invites`、`groups`、`groups/{id}/members` |
+| `/api/admin/shop/…` | `settings`、`products`（`keepOldPrice`）、`orders/{id}/answer｜complete｜reissue｜cancel｜refund`、`wallets/{id}/adjust`、`entries`、`topups/{no}/refund｜refund-result`、`invites`、`groups`、`groups/{id}/members`。`reissue` 必须带要换掉的 `cardId`，重复提交不会再换一次。`settings` 另有 `autoReissue`、`autoReissueDaily`。订单详情的 `refund.parts` 中 `cancelled` 是一起取消的续费 |
 | `GET /api/admin/alerts`、`POST /api/admin/alerts/seen` | 安全和资金告警 |
 
 **额外验证**　`challenge_required` 附带 `challenge` 和 `bits`。求整数字符串 `answer`，使 `SHA-256(challenge + ":" + answer)` 的前 `bits` 位为 0，再连同账号密码重新提交。每题只能用一次，5 分钟内有效。
 
-删除账号的请求新增 `orderAction`：`reissue`、`refund` 或 `none`。预览返回 `order` 时必填。
+删除账号的请求新增 `orderAction`：`reissue`、`refund` 或 `none`。预览返回 `order` 时必填。`order.renewalId` 是会一起处理的续费单。

@@ -67,7 +67,7 @@ func budgetManaged(t *testing.T, limit int64, n int) (*usageEnv, string, []strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 8, PoolIDs: []string{p, q}, Mode: &store.TenantModeConfig{AccessMode: store.AccessPoolManaged, SwapDailyLimit: 1}}, "platform"); err != nil {
+	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 8, Pools: []store.TenantPoolInput{{PoolID: p}, {PoolID: q}}, Mode: &store.TenantModeConfig{AccessMode: store.AccessPoolManaged, SwapDailyLimit: 1}}, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	if err = e.store.SetTenantCurrentAccount(e.tenant, "", ids[0], "platform"); err != nil {
@@ -94,9 +94,6 @@ func budgetManaged(t *testing.T, limit int64, n int) (*usageEnv, string, []strin
 func liveBudgetShare(t *testing.T, e *usageEnv, d usageDevice, account string) (store.Grant, chan hub.ServerMessage) {
 	t.Helper()
 	id := d.dev.ID
-	if err := e.store.UseProtocolV2(id); err != nil {
-		t.Fatal(err)
-	}
 	if err := e.store.BudgetCapability(id, true); err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +102,7 @@ func liveBudgetShare(t *testing.T, e *usageEnv, d usageDevice, account string) (
 		t.Fatal(err)
 	}
 	q := make(chan hub.ServerMessage, 32)
-	conn := e.hub.RegisterSession(id, 2, q, nil, nil)
+	conn := e.hub.Register(id, q, nil, nil)
 	e.hub.EnableChanges(id, conn)
 	if !e.hub.Activate(id, conn, hub.ServerMessage{Type: "activated", DeviceSeq: g.DeviceSeq, GrantID: g.ID}) {
 		t.Fatal("activate")
@@ -317,7 +314,7 @@ func TestBudgetV2UsageWakeupAndStop(t *testing.T) {
 }
 
 func TestBudgetCancelResume(t *testing.T) {
-	for _, reason := range []string{"stop", "exhausted_then_topped_up", "conflict"} {
+	for _, reason := range []string{"stop", "exhausted_then_topped_up", "conflict", "new_period"} {
 		t.Run(reason, func(t *testing.T) {
 			e, p, ids := budgetManaged(t, 150, 1)
 			d := e.primary()
@@ -368,6 +365,29 @@ func TestBudgetCancelResume(t *testing.T) {
 				in.Tokens = 300
 				budgetPOST(t, e, "admin-session", "/api/admin/budgets", in, 200)
 			}
+			if reason == "new_period" {
+				// The week ends while the computer waits. Its user agreed to go on in
+				// the old one only.
+				ids = append(ids, budgetAccount(t, e, "in-time", "plus"))
+				if err := errors.Join(e.store.UpdatePool(p, "研发池", "", ids, "platform"), e.reconcileBudgets(t.Context())); err != nil {
+					t.Fatal(err)
+				}
+				if !e.store.CanResumeBudget(e.tenant, d.dev.ID, list[0].ID) {
+					t.Fatal("nothing to cancel")
+				}
+				next := time.Unix(list[0].ResetAt, 0).Add(time.Second)
+				e.store.SetClock(func() time.Time { return next })
+				// Even before the server has begun the new period.
+				if e.store.CanResumeBudget(e.tenant, d.dev.ID, list[0].ID) {
+					t.Fatal("resumed after the end of the period")
+				}
+				if err := e.reconcileBudgets(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if now, err := e.store.Budgets(e.tenant); err != nil || len(now) != 1 || now[0].ResetAt <= list[0].ResetAt {
+					t.Fatal("no new period", now, err)
+				}
+			}
 			x := budgetAccount(t, e, "refill", "plus")
 			if err = e.store.UpdatePool(p, "研发池", "", append(ids, x), "platform"); err != nil {
 				t.Fatal(err)
@@ -386,6 +406,11 @@ func TestBudgetCancelResume(t *testing.T) {
 			}
 			if e.store.CanResumeBudget(e.tenant, d.dev.ID, list[0].ID) {
 				t.Fatal("cancelled intent came back")
+			}
+			// Neither does the state offer it, nor the stream accept it.
+			var state map[string]any
+			if code, _, data := agentDo(t, e, d.client, "GET", "/agent/v1/state", nil, nil); code != 200 || json.Unmarshal(data, &state) != nil || state["budgetResumeId"] != nil {
+				t.Fatal("the state still offers to resume", code, state["budgetResumeId"])
 			}
 		})
 	}
@@ -541,9 +566,6 @@ func TestConfirmationTellsTheUsageDeadline(t *testing.T) {
 			if err := e.store.BudgetCapability(d.dev.ID, true); err != nil {
 				t.Fatal(err)
 			}
-			if err := e.store.UseProtocolV2(d.dev.ID); err != nil {
-				t.Fatal(err)
-			}
 			g, a, err := e.store.CreateShareGrant(account, d.dev.ID, "", 60, "platform")
 			if err != nil {
 				t.Fatal(err)
@@ -615,7 +637,7 @@ func TestReviewDetailsAreAdminOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, PoolIDs: []string{pool}}, "platform"); err != nil {
+	if err := e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, Pools: []store.TenantPoolInput{{PoolID: pool}}}, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	in := store.BudgetInput{TenantID: e.tenant, Scope: "pool", TargetID: pool, State: "enforce", BudgetPolicy: store.BudgetPolicy{Mode: "plan", Period: "week", Plan: "plus", BasisPoints: 2500}}

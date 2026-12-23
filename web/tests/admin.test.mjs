@@ -61,7 +61,7 @@ test('pool impact requires a digest and enforces the delete barrier', () => {
     shortened: [], lease: [], enforceRules: [{ id: 'b', tenantId: 'tenant' }] };
   const review = describeImpact(impact);
   assert.ok(review.blocked);
-  assert.match(review.text, /主用共享 1 项/);
+  assert.match(review.text, /使用中 1 项/);
   assert.match(review.text, /tenant \/ b/);
   assert.equal(describeImpact({ ...impact, enforceRules: [] }).blocked, false);
   assert.throws(() => describeImpact({ ...impact, impactDigest: '' }), /预演/);

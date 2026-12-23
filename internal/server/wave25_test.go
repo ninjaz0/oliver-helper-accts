@@ -18,7 +18,7 @@ func TestGrantDeliveryStatusAndExpectedStatusGuard(t *testing.T) {
 		t.Fatalf("CreatePool: %v", err)
 	}
 	if err := e.store.UpdateTenant(e.tenant, store.TenantInput{
-		Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 5, PoolIDs: []string{poolID},
+		Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 5, Pools: []store.TenantPoolInput{{PoolID: poolID}},
 	}, "platform_key"); err != nil {
 		t.Fatalf("UpdateTenant: %v", err)
 	}
@@ -121,7 +121,7 @@ func TestExclusiveChallengeSeparatesNetworkFailure(t *testing.T) {
 				io.WriteString(w, "{}")
 			})
 			const root = "/api/admin/exclusive"
-			id := exclusiveRequest(t, f, "POST", root, "admin-session", map[string]any{"line": fakeProfile, "validDays": 3}, 201)["id"].(string)
+			id := exclusiveRequest(t, f, "POST", root, "admin-session", map[string]any{"line": fakeProfile, "validDays": 28}, 201)["id"].(string)
 			got := exclusiveRequest(t, f, "POST", root+"/"+id+"/authorize", "admin-session", nil, 502)
 			if msg, _ := got["error"].(string); !strings.Contains(msg, tc.want) {
 				t.Fatalf("got %v, want %q", got, tc.want)
@@ -132,7 +132,7 @@ func TestExclusiveChallengeSeparatesNetworkFailure(t *testing.T) {
 
 func TestCancelUnknownDeviceFlowIsNotConfirmed(t *testing.T) {
 	e := newUsageEnv(t, usageEnvOpts{})
-	controlRequest(t, e.gatewayFixture, "admin-session", http.MethodPost, "/api/accounts/login/device/gone/cancel", map[string]any{}, http.StatusNotFound)
+	controlRequest(t, e.gatewayFixture, "admin-session", http.MethodPost, "/api/accounts/login/flows/gone/cancel", map[string]any{}, http.StatusNotFound)
 }
 
 // The console sends a batch again after a lost reply. The second request must
@@ -149,7 +149,7 @@ func TestImportRepeatedAfterLostReply(t *testing.T) {
 		t.Fatal(again)
 	}
 	var imports int
-	snap, err := e.store.BuildSnapshot("platform", "", "", nil)
+	snap, err := e.store.BuildSnapshot("platform", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +188,7 @@ func TestImportStopsWhenAReceiptIsLost(t *testing.T) {
 			t.Fatalf("item %d: %v, want %s", i, status, want)
 		}
 	}
-	snap, err := e.store.BuildSnapshot("platform", "", "", nil)
+	snap, err := e.store.BuildSnapshot("platform", "", nil)
 	if err != nil || len(snap.Accounts) != 2 {
 		t.Fatal("imported after the receipt was lost", len(snap.Accounts), err)
 	}

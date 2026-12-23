@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"sync"
+	"time"
 )
 
 // operationGate serializes calls without leaving a cancelled writer queued.
@@ -33,6 +34,13 @@ func (g *operationGate) lock(ctx context.Context) error {
 		}
 		return nil
 	}
+}
+
+// lockSoon waits a moment for a lock that is usually held for milliseconds.
+func (g *operationGate) lockSoon(ctx context.Context, patience time.Duration) bool {
+	ctx, cancel := context.WithTimeout(ctx, patience)
+	defer cancel()
+	return g.lock(ctx) == nil
 }
 func (g *operationGate) Lock()   { _ = g.lock(context.Background()) }
 func (g *operationGate) Unlock() { <-g.token }

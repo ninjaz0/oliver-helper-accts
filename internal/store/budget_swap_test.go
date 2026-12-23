@@ -43,12 +43,12 @@ func TestBudgetSwapAgainstRealBudgetGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	tenant, err := st.CreateTenant(TenantInput{Name: "bs", Username: "bs-user", Password: "password-123", MaxDevices: 3,
-		PoolIDs: []string{other, pool}, Mode: &TenantModeConfig{AccessMode: AccessPoolManaged}}, "platform")
+		Pools: []TenantPoolInput{{PoolID: other}, {PoolID: pool}}, Mode: &TenantModeConfig{AccessMode: AccessPoolManaged}}, "platform")
 	if err != nil {
 		t.Fatal(err)
 	}
 	unbudgeted, err := st.CreateTenant(TenantInput{Name: "free", Username: "free-user", Password: "password-123", MaxDevices: 3,
-		PoolIDs: []string{other, pool}, Mode: &TenantModeConfig{AccessMode: AccessPoolManaged}}, "platform")
+		Pools: []TenantPoolInput{{PoolID: other}, {PoolID: pool}}, Mode: &TenantModeConfig{AccessMode: AccessPoolManaged}}, "platform")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestSwapTargetsMatchApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	tenant, err := st.CreateTenant(TenantInput{Name: "tg", Username: "tg-user", Password: "password-123", MaxDevices: 3,
-		PoolIDs: []string{pool}, Mode: &TenantModeConfig{AccessMode: AccessPoolManaged}}, "platform")
+		Pools: []TenantPoolInput{{PoolID: pool}}, Mode: &TenantModeConfig{AccessMode: AccessPoolManaged}}, "platform")
 	if err != nil {
 		t.Fatal(err)
 	}

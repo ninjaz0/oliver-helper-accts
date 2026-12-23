@@ -17,7 +17,7 @@ func TestPortalRotateRechecksAfterDeviceSwitch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 5, PoolIDs: []string{p}}, "platform"); err != nil {
+	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 5, Pools: []store.TenantPoolInput{{PoolID: p}}}, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	issue := func(id string) store.Grant {

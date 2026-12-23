@@ -2,22 +2,14 @@ package main
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
-	"math/big"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -88,54 +80,6 @@ func loadOrCreateAdminKey(dir string) (string, error) {
 	return key, nil
 }
 
-// ensureSelfSignedAgentCert generates a local self-signed TLS cert for loopback mTLS testing
-// when no -cert/-key is provided and -agent-listen is bound to loopback.
-func ensureSelfSignedAgentCert(dir string) (certPath, keyPath string, err error) {
-	certPath = filepath.Join(dir, "agent-server.crt")
-	keyPath = filepath.Join(dir, "agent-server.key")
-	if _, e1 := os.Stat(certPath); e1 == nil {
-		if _, e2 := os.Stat(keyPath); e2 == nil {
-			return certPath, keyPath, nil
-		}
-	}
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return "", "", err
-	}
-	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
-	if err != nil {
-		return "", "", err
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber:          serial,
-		Subject:               pkix.Name{CommonName: "oliver-accts-local"},
-		NotBefore:             time.Now().Add(-5 * time.Minute),
-		NotAfter:              time.Now().AddDate(2, 0, 0),
-		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment | x509.KeyUsageCertSign,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
-		DNSNames:              []string{"localhost"},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
-	if err != nil {
-		return "", "", err
-	}
-	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
-	if err != nil {
-		return "", "", err
-	}
-	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0644); err != nil {
-		return "", "", err
-	}
-	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0600); err != nil {
-		return "", "", err
-	}
-	log.Printf("已为本机 mTLS Agent 网关自动生成自签证书: %s (客户端连接时传入 -ca %s)", certPath, certPath)
-	return certPath, keyPath, nil
-}
-
 func isLoopbackListen(addr string) bool {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -146,18 +90,6 @@ func isLoopbackListen(addr string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
-}
-
-func validateAgentPublicURL(raw string) error {
-	if raw == "" {
-		return nil
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.ForceQuery ||
-		u.Fragment != "" || oauth.ValidateProxyURL(raw) != nil {
-		return errors.New("-agent-public-url 必须为有效的 https:// 地址，不能包含用户信息、查询参数或片段")
-	}
-	return nil
 }
 
 // resolveUsageEnabled applies the -usage-enabled flag when given explicitly,
@@ -202,7 +134,6 @@ func openUsageStore(dataDir, installationID string, keyCheck usagestore.KeyCheck
 // egressOptions are the flags of exit address observation, see docs/egress-ip.
 type egressOptions struct {
 	v4, v6, header, proxies, geoDB string
-	enabled                        bool
 }
 
 // egressEnv reads options that were not given as flags from the environment,
@@ -232,7 +163,7 @@ func (o egressOptions) parse(serverURL string) (*server.EgressConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg := &server.EgressConfig{Enabled: o.enabled, Entries: map[egress.Family]string{}, Source: source}
+	cfg := &server.EgressConfig{Entries: map[egress.Family]string{}, Source: source}
 	for fam, raw := range map[egress.Family]string{egress.V4: o.v4, egress.V6: o.v6} {
 		if strings.TrimSpace(raw) == "" {
 			continue
@@ -251,12 +182,14 @@ func (o egressOptions) parse(serverURL string) (*server.EgressConfig, error) {
 		if st := cfg.Geo.Status(); st.Problem != "" {
 			log.Printf("出口 IP 的地区暂时未知: %s", st.Problem)
 		}
+	} else {
+		log.Print("警告: 没有配置观测入口 (ACCTS_EGRESS_V4)，出口 IP 没有在记录")
 	}
 	return cfg, nil
 }
 
 // openEgressStore opens data/egress.db. A failure only disables exit address
-// observation. While it is off the file is not created, but an existing one is
+// observation. Without an entry the file is not created, but an existing one is
 // opened so that its records age out.
 func openEgressStore(dataDir string, collect bool, cfg egressstore.Config) *egressstore.Store {
 	path := filepath.Join(dataDir, "egress.db")
@@ -267,7 +200,7 @@ func openEgressStore(dataDir string, collect bool, cfg egressstore.Config) *egre
 	}
 	es, err := egressstore.Open(path, cfg)
 	if err != nil {
-		log.Printf("警告: 出口观测库初始化失败，已停用出口 IP 观测（主授权服务正常运行）: %s", oauth.SanitizeError(err))
+		log.Printf("警告: 出口观测库初始化失败，出口 IP 没有在记录（主授权服务正常运行）: %s", oauth.SanitizeError(err))
 		return nil
 	}
 	return es
@@ -342,8 +275,11 @@ func formatBuild(info *debug.BuildInfo, version, revision, modified string) stri
 func run() error {
 	showVersion := flag.Bool("version", false, "Print server build information and exit")
 	listenAddr := flag.String("listen", "127.0.0.1:8787", "Control Plane Web/API listen address")
-	agentListen := flag.String("agent-listen", "127.0.0.1:8788", "Dedicated mTLS Agent Gateway listen address (empty to disable)")
-	agentPublicURL := flag.String("agent-public-url", "", "Public https://host:port shown in enrollment commands")
+	// The command line client had a gateway of its own. Start scripts still pass
+	// these, and an unknown flag would keep the server from starting.
+	for _, name := range []string{"agent-listen", "agent-public-url"} {
+		flag.String(name, "", "Ignored since 0.7.0")
+	}
 	trustProxy := flag.Bool("trust-proxy", false, "Trust proxy headers for Secure cookies, HSTS, HTTPS checks and client IP rate limits")
 	dataDir := flag.String("data", "data", "Private state directory (mode 0700)")
 	certFile := flag.String("cert", "", "Server TLS certificate PEM")
@@ -357,7 +293,6 @@ func run() error {
 	var egressOpts egressOptions
 	flag.StringVar(&egressOpts.v4, "egress-v4", "", "Origin that agents report their IPv4 exit address to, such as https://v4.accts.example.com (empty: not configured)")
 	flag.StringVar(&egressOpts.v6, "egress-v6", "", "Origin that agents report their IPv6 exit address to (empty: not configured)")
-	flag.BoolVar(&egressOpts.enabled, "egress-enabled", true, "Collect exit addresses at the configured entries. When false, existing records are hidden and age out")
 	flag.StringVar(&egressOpts.header, "egress-source-header", "", "Request header in which the reverse proxy writes the client address, replacing any value sent by the client (empty: agents connect to this server directly)")
 	flag.StringVar(&egressOpts.proxies, "egress-trusted-proxies", "", "Comma-separated addresses or CIDRs of the reverse proxies whose -egress-source-header is believed")
 	flag.StringVar(&egressOpts.geoDB, "egress-geo-db", "", "DB-IP City Lite MMDB file for the region of an exit address; default <data>/geo/dbip-city-lite.mmdb")
@@ -379,20 +314,13 @@ func run() error {
 			return fmt.Errorf("-%s 必须为正整数秒，例如 60s 或 1h", opt.name)
 		}
 	}
-	for _, opt := range []struct{ name, addr string }{{"listen", *listenAddr}, {"agent-listen", *agentListen}} {
-		if opt.name == "agent-listen" && opt.addr == "" {
-			continue
-		}
-		_, port, err := net.SplitHostPort(opt.addr)
-		if err != nil {
-			return fmt.Errorf("-%s 监听地址无效: %w", opt.name, err)
-		}
-		if port == "" {
-			return fmt.Errorf("-%s 缺少端口", opt.name)
-		}
-		if _, err := net.ResolveTCPAddr("tcp", opt.addr); err != nil {
-			return fmt.Errorf("-%s 监听地址无效: %w", opt.name, err)
-		}
+	if _, port, err := net.SplitHostPort(*listenAddr); err != nil {
+		return fmt.Errorf("-listen 监听地址无效: %w", err)
+	} else if port == "" {
+		return errors.New("-listen 缺少端口")
+	}
+	if _, err := net.ResolveTCPAddr("tcp", *listenAddr); err != nil {
+		return fmt.Errorf("-listen 监听地址无效: %w", err)
 	}
 
 	usageFlagSet := false
@@ -426,11 +354,7 @@ func run() error {
 		return nil
 	}
 
-	pubURL := strings.TrimSpace(*agentPublicURL)
-	if err := validateAgentPublicURL(pubURL); err != nil {
-		return err
-	}
-	egressCfg, err := egressOpts.parse(pubURL)
+	egressCfg, err := egressOpts.parse(strings.TrimSpace(os.Getenv("ACCTS_PUBLIC_URL")))
 	if err != nil {
 		return err
 	}
@@ -441,10 +365,6 @@ func run() error {
 	}
 	if !hasTLS && !isLoopbackListen(*listenAddr) {
 		return errors.New("非本机监听 -listen 必须配置 -cert 和 -key 启用 TLS")
-	}
-
-	if !hasTLS && *agentListen != "" && !isLoopbackListen(*agentListen) {
-		return errors.New("非本机监听 -agent-listen 必须提供 -cert 和 -key")
 	}
 	if err := os.MkdirAll(*dataDir, 0700); err != nil {
 		return err
@@ -468,6 +388,9 @@ func run() error {
 		return fmt.Errorf("数据库 %s，主密钥来源 %s，请核对同一实例的密钥和数据库备份: %w", dbPath, keySource, err)
 	}
 	st, err := store.Open(dbPath, v)
+	if errors.Is(err, store.ErrUnsupportedSchema) {
+		return fmt.Errorf("数据库 %s: %w", dbPath, err)
+	}
 	if err != nil {
 		return fmt.Errorf("数据库 %s，主密钥来源 %s，请核对同一实例的密钥和数据库备份: %w", dbPath, keySource, err)
 	}
@@ -504,18 +427,10 @@ func run() error {
 		return err
 	}
 
-	// Bind both endpoints before starting background work or reporting readiness.
+	// Bind before starting background work or reporting readiness.
 	var cert tls.Certificate
-	if hasTLS || *agentListen != "" {
-		ac, ak := *certFile, *keyFile
-		if !hasTLS {
-			ac, ak, err = ensureSelfSignedAgentCert(*dataDir)
-			if err != nil {
-				return fmt.Errorf("生成本机自签证书失败: %w", err)
-			}
-		}
-		cert, err = tls.LoadX509KeyPair(ac, ak)
-		if err != nil {
+	if hasTLS {
+		if cert, err = tls.LoadX509KeyPair(*certFile, *keyFile); err != nil {
 			return fmt.Errorf("加载 TLS 证书失败: %w", err)
 		}
 	}
@@ -524,14 +439,6 @@ func run() error {
 		return fmt.Errorf("Control Plane 监听失败: %w", err)
 	}
 	defer webSocket.Close()
-	var agentSocket net.Listener
-	if *agentListen != "" {
-		agentSocket, err = net.Listen("tcp", *agentListen)
-		if err != nil {
-			return fmt.Errorf("mTLS Agent Gateway 监听失败: %w", err)
-		}
-		defer agentSocket.Close()
-	}
 
 	oa := oauth.NewClient()
 	h := hub.New()
@@ -561,16 +468,15 @@ func run() error {
 		payments = channel
 	}
 	srv = server.New(st, oa, coord, h, server.Config{
-		Payments:      payments,
-		AdminKey:      adminKey,
-		AgentEndpoint: strings.TrimRight(pubURL, "/"),
-		TrustProxy:    *trustProxy,
-		ReleasesDir:   relDir,
-		UsageStore:    usageStore,
-		Vault:         v,
-		UsageEnabled:  &usageEnabled,
-		Egress:        egressCfg,
-		UsageFailed:   usageFailed,
+		Payments:     payments,
+		AdminKey:     adminKey,
+		TrustProxy:   *trustProxy,
+		ReleasesDir:  relDir,
+		UsageStore:   usageStore,
+		Vault:        v,
+		UsageEnabled: &usageEnabled,
+		Egress:       egressCfg,
+		UsageFailed:  usageFailed,
 	})
 	if !usageEnabled {
 		log.Println("Token 用量采集已由服务端停用 (-usage-enabled=false)")
@@ -594,31 +500,11 @@ func run() error {
 	webServer := &http.Server{
 		Addr:              *listenAddr,
 		Handler:           srv.Handler(),
-		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13},
+		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}},
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       90 * time.Second,
-	}
-
-	type listener struct {
-		name    string
-		httpSrv *http.Server
-		socket  net.Listener
-		secure  bool
-	}
-	listeners := []listener{{"Control Plane", webServer, webSocket, hasTLS}}
-	if agentSocket != nil {
-		agentSrv := &http.Server{
-			Addr:              *agentListen,
-			Handler:           srv.AgentHandler(),
-			TLSConfig:         server.AgentTLSConfig(),
-			ReadHeaderTimeout: 10 * time.Second,
-			ReadTimeout:       30 * time.Second,
-			WriteTimeout:      60 * time.Second,
-			IdleTimeout:       120 * time.Second,
-		}
-		listeners = append(listeners, listener{"mTLS Agent Gateway", agentSrv, agentSocket, true})
 	}
 
 	var coordWG sync.WaitGroup
@@ -626,30 +512,28 @@ func run() error {
 	coordWG.Go(func() { srv.RunBudgetRadar(ctx) })
 	coordWG.Go(func() { srv.RunEgress(ctx) })
 	coordWG.Go(func() { srv.RunShop(ctx) })
+	coordWG.Go(func() { srv.RunClientUpdates(ctx) })
 	coordWG.Go(func() { coord.Run(ctx) })
-	errCh := make(chan error, len(listeners))
-	for _, l := range listeners {
-		go func() {
-			var serveErr error
-			if l.secure {
-				l.httpSrv.TLSConfig.Certificates = []tls.Certificate{cert}
-				log.Printf("%s listening on https://%s", l.name, l.socket.Addr())
-				serveErr = l.httpSrv.ServeTLS(l.socket, "", "")
-			} else {
-				log.Printf("%s listening on http://%s", l.name, l.socket.Addr())
-				serveErr = l.httpSrv.Serve(l.socket)
-			}
-			errCh <- fmt.Errorf("%s: %w", l.name, serveErr)
-		}()
-	}
+	errCh := make(chan error, 1)
+	go func() {
+		var serveErr error
+		if hasTLS {
+			log.Printf("Control Plane listening on https://%s", webSocket.Addr())
+			serveErr = webServer.ServeTLS(webSocket, "", "")
+		} else {
+			log.Printf("Control Plane listening on http://%s", webSocket.Addr())
+			serveErr = webServer.Serve(webSocket)
+		}
+		errCh <- fmt.Errorf("Control Plane: %w", serveErr)
+	}()
 
 	var listenerErr error
-	remaining := len(listeners)
+	running := true
 	select {
 	case <-ctx.Done():
 		log.Println("收到退出信号，正在优雅关闭...")
 	case listenerErr = <-errCh:
-		remaining--
+		running = false
 	}
 	stop()
 	srv.Shutdown()
@@ -657,19 +541,13 @@ func run() error {
 
 	shutCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	var shutdownWG sync.WaitGroup
-	for _, l := range listeners {
-		shutdownWG.Go(func() {
-			if err := l.httpSrv.Shutdown(shutCtx); err != nil {
-				log.Printf("%s shutdown: %s", l.name, oauth.SanitizeError(err))
-				_ = l.httpSrv.Close()
-			}
-		})
+	if err := webServer.Shutdown(shutCtx); err != nil {
+		log.Printf("Control Plane shutdown: %s", oauth.SanitizeError(err))
+		_ = webServer.Close()
 	}
-	shutdownWG.Wait()
-	for range remaining {
-		if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
-			listenerErr = errors.Join(listenerErr, err)
+	if running {
+		if err := <-errCh; !errors.Is(err, http.ErrServerClosed) {
+			listenerErr = err
 		}
 	}
 	coordWG.Wait()

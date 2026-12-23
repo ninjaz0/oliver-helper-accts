@@ -48,13 +48,9 @@ func TestAccountDeletionPreviewConflictRollbackAndReplay(t *testing.T) {
 	pool := f.pool("one", x)
 	tenant := f.tenant("removal", TenantPoolInput{PoolID: pool})
 	d := f.device(tenant)
-	deletionOK(t, s.UseProtocolV2(d))
 	g, _, err := s.CreateShareGrant(x, d, "", 60, "platform")
 	deletionOK(t, err)
 	deletionOK(t, s.RecordGrantPush(g.ID))
-	if err = s.DeleteAccount(x, "platform"); !errors.Is(err, ErrConflict) {
-		t.Fatalf("legacy active delete: %v", err)
-	}
 	var hooks atomic.Int32
 	s.SetOnGrantActivity(func(e GrantActivityEvent) {
 		if e.Action == GrantActivityRevoked {
@@ -239,7 +235,6 @@ func TestAccountDeletionBudgetSwapAndStandby(t *testing.T) {
 	deletionOK(t, err)
 	other := f.tenant("standby")
 	d := f.device(other)
-	deletionOK(t, s.UseProtocolV2(d))
 	active, _, err := s.CreateShareGrant(y, d, "", 30, "platform")
 	deletionOK(t, err)
 	standby, _, err := s.CreateShareGrant(x, d, "", 30, "platform")

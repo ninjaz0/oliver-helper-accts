@@ -109,7 +109,7 @@ flowchart TB
     end
 
     subgraph Server["服务端 Control Plane (cmd/accts-server)"]
-        Gateway["Agent Gateway (mTLS / Bearer)"] -->|"1. 批量校验 Grant 归属 (立即释放)"| MainDB["data/accts.db (MaxOpenConns=1)"]
+        Gateway["Agent Gateway (Bearer)"] -->|"1. 批量校验 Grant 归属 (立即释放)"| MainDB["data/accts.db (MaxOpenConns=1)"]
         Gateway -->|"2. 短事务幂等入库 + 聚合"| UsageDB["data/usage.db (独立连接)"]
         Health["scheduler/health.go (/wham/usage)"] -.->|"非阻塞有界 channel (零额外请求)"| QuotaWriter["异步写 account_quota_hourly"]
         QuotaWriter -.-> UsageDB
@@ -238,9 +238,9 @@ internal/
 
 | 接口 | 认证 | 说明 |
 |---|---|---|
-| `GET /agent/v1/usage/config` | mTLS / Bearer | 返回 `{ enabled, keyVersion, dedupKey, acceptWindowSeconds: 3888000, maxBatchEvents: 100, minIntervalSeconds: 30 }` |
-| `POST /agent/v1/usage/batches` | mTLS / Bearer | 请求体上限 `128 KiB`，单批最多 `100` 条事件、最多 `8` 个不同 `grantId`（P0 不启用 gzip 避开解压炸弹）。服务端从认证上下文推导 `tenant_id`/`device_id`，从 `accts.db` 查询授权和额度覆盖记录，校验归属与 `starts_at <= ts <= coalesce(nullif(closed_at, 0), ends_at) + 120s`（已关闭以实际关闭时间为准，两者为零表示永久授权），返回 `accepted, duplicate, rejected, staleKey, keyVersion` 及可选 `deferred`。时钟超前不超过 5 分钟的 A 模式高可信事件暂缓入账，保留原 EID 重试 |
-| `POST /agent/v1/usage/status` | mTLS / Bearer | 上报设备采集状态与粗粒度健康指标（`active`、`partial`、`paused_by_server`、`degraded`、`unsupported`、`covered_seconds_24h`、`gap_not_managed_min`、`gap_agent_down_min`、`oversize_lines`、`unknown_format`、`dropped_outbox`），客户端通常每 5 分钟或状态变化时上报，服务端每台设备每 10 分钟限 12 次 |
+| `GET /agent/v1/usage/config` | Bearer | 返回 `{ enabled, keyVersion, dedupKey, acceptWindowSeconds: 3888000, maxBatchEvents: 100, minIntervalSeconds: 30 }` |
+| `POST /agent/v1/usage/batches` | Bearer | 请求体上限 `128 KiB`，单批最多 `100` 条事件、最多 `8` 个不同 `grantId`（P0 不启用 gzip 避开解压炸弹）。服务端从认证上下文推导 `tenant_id`/`device_id`，从 `accts.db` 查询授权和额度覆盖记录，校验归属与 `starts_at <= ts <= coalesce(nullif(closed_at, 0), ends_at) + 120s`（已关闭以实际关闭时间为准，两者为零表示永久授权），返回 `accepted, duplicate, rejected, staleKey, keyVersion` 及可选 `deferred`。时钟超前不超过 5 分钟的 A 模式高可信事件暂缓入账，保留原 EID 重试 |
+| `POST /agent/v1/usage/status` | Bearer | 上报设备采集状态与粗粒度健康指标（`active`、`partial`、`paused_by_server`、`degraded`、`unsupported`、`covered_seconds_24h`、`gap_not_managed_min`、`gap_agent_down_min`、`oversize_lines`、`unknown_format`、`dropped_outbox`），客户端通常每 5 分钟或状态变化时上报，服务端每台设备每 10 分钟限 12 次 |
 
 ### 7.2 Web 管理控制台与用户门户接口（严格遵守零构建 + CSP 契约）
 
@@ -256,10 +256,10 @@ internal/
 ### 7.3 三端 UI 呈现原则
 
 - **管理控制台（`/admin/`）**：新增「用量」页签——支持按租户、账号、设备、模型筛选（默认北京时间自然日），正式总数与「估算（旧版 Codex）」清晰分列；展示设备采集状态徽章与跨设备冲突提示；账号详情或用量账号视图提供独立「上游额度使用率（%，非 Token）」面板，不混算、不算覆盖率。
-- **用户门户（`/`）**：展示**本租户名下已观测用量**（汇总卡片 + 按日趋势 + 设备/模型分布），严禁显示上游账号总用量或其他租户数据；明确提示使用条款与统计口径（「使用平台托管账号期间将自动统计本机 Codex 已观测 Token 用量，不含提示词、代码及本机个人账号数据」）。
+- **用户门户（`/`）**：展示**本租户名下已观测用量**（汇总卡片 + 按日趋势 + 设备/模型分布），严禁显示上游账号总用量或其他租户数据。页面不写统计口径，也不显示设备采集状态，这两样只在管理控制台和本文里。
 - **桌面客户端（Wails v3）**：
   - **登录窗口**：在登录说明中明确告知使用平台托管账号期间自动统计可验证的 Codex Token 用量，本机个人账号完全不采集。
-  - **设置 → 通用（「统计与隐私」区）**：展示托管账号用量采集状态（面向托管账号默认强制开启，明确说明仅统计 Token/模型/时间，绝不上传提示词、代码、路径与个人账号数据）、最近同步时间与状态；显示积压文件、最早待处理时间和采集缺口。旧版估算默认关闭，macOS 可在目录菜单单独标记专用托管目录，检测到非托管登录后自动降级。
+  - **设置 → 通用（「统计与隐私」区）**：展示托管账号用量采集状态（面向托管账号默认强制开启，界面只写「只统计用量，不读取提示词和代码」，实际范围是 Token、模型和时间，绝不上传提示词、代码、路径与个人账号数据）、最近同步时间与状态；显示积压文件、最早待处理时间和采集缺口。旧版估算默认关闭，macOS 可在目录菜单单独标记专用托管目录，检测到非托管登录后自动降级。
 
 ---
 

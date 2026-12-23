@@ -8,19 +8,15 @@ CREATE TABLE IF NOT EXISTS tenants (
     name TEXT UNIQUE NOT NULL,
     username TEXT NOT NULL DEFAULT '',
     password_hash TEXT NOT NULL DEFAULT '',
-    key_hash TEXT UNIQUE NOT NULL,
     key_version INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','suspended')),
     plan_name TEXT NOT NULL DEFAULT 'Standard',
     max_devices INTEGER NOT NULL DEFAULT 10 CHECK(max_devices >= 1),
     max_shared_grants INTEGER NOT NULL DEFAULT 10 CHECK(max_shared_grants >= 0),
     max_leases INTEGER NOT NULL DEFAULT 2 CHECK(max_leases >= 0),
-    -- Legacy column kept for compatibility; always 0. Expiry lives on tenant_pools.
-    expires_at INTEGER NOT NULL DEFAULT 0,
     user_kind TEXT NOT NULL DEFAULT 'pool' CHECK(user_kind IN ('exclusive','pool')),
     exclusive_auto_switch INTEGER NOT NULL DEFAULT 0,
-    -- Retired: 0.5.0 shared one selection between all of a user's devices.
-    exclusive_current_id TEXT NOT NULL DEFAULT '',
+    exclusive_auto_chosen INTEGER NOT NULL DEFAULT 0,
     access_mode TEXT NOT NULL DEFAULT 'pool_free' CHECK(access_mode IN ('single','pool_free','pool_managed')),
     single_account_id TEXT NOT NULL DEFAULT '',
     current_account_id TEXT NOT NULL DEFAULT '',
@@ -41,6 +37,9 @@ CREATE TABLE IF NOT EXISTS tenants (
     enc_totp BLOB,
     totp_ready INTEGER NOT NULL DEFAULT 0,
     totp_last INTEGER NOT NULL DEFAULT 0,
+    -- 1 for an insider: gets releases of the desktop client before the others,
+    -- and signs in to exclusive cards on their computer while that is tried.
+    insider INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tenants_price_group ON tenants(price_group) WHERE price_group<>'';
@@ -120,14 +119,19 @@ CREATE TABLE IF NOT EXISTS devices (
     arch TEXT NOT NULL DEFAULT '',
     hostname TEXT NOT NULL DEFAULT '',
     app_info_json TEXT NOT NULL DEFAULT '{}',
+    -- Unused since 0.7.0, with revoked_certs and enrollment_codes: the command
+    -- line client had certificates, and a protocol of its own.
     cert_fingerprint TEXT UNIQUE,
     cert_issued_at INTEGER NOT NULL DEFAULT 0,
     cert_expires_at INTEGER NOT NULL DEFAULT 0,
     token_hash TEXT UNIQUE,
     grant_seq INTEGER NOT NULL DEFAULT 0,
-    protocol_version INTEGER NOT NULL DEFAULT 1,
+    protocol_version INTEGER NOT NULL DEFAULT 1, -- unused as well
     device_seq INTEGER NOT NULL DEFAULT 0,
     dispatch_enabled INTEGER NOT NULL DEFAULT 1,
+    -- The deleted card whose removal stopped this computer. It goes on with the
+    -- card that takes its place, unless its user has stopped it as well.
+    resume_card_id TEXT NOT NULL DEFAULT '',
     excluded_account_id TEXT NOT NULL DEFAULT '',
     -- The exclusive card this computer uses; '' until one is first delivered.
     exclusive_current_id TEXT NOT NULL DEFAULT '',
@@ -137,6 +141,8 @@ CREATE TABLE IF NOT EXISTS devices (
     last_seen_at INTEGER NOT NULL DEFAULT 0,
     last_client_seen_at INTEGER NOT NULL DEFAULT 0,
     client_local_state TEXT NOT NULL DEFAULT '',
+    -- 1 when its client can sign in to exclusive cards by itself.
+    client_login INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_devices_tenant ON devices(tenant_id);
@@ -179,6 +185,10 @@ CREATE TABLE IF NOT EXISTS grants (
     via_pool INTEGER NOT NULL DEFAULT 0,
     -- 1 when ends_at tracks the covering pools' expiry (0 = permanent while a permanent pool covers it).
     follow_pool_expiry INTEGER NOT NULL DEFAULT 0,
+    -- 1 for a share that has its account to itself (单设备租用).
+    rental INTEGER NOT NULL DEFAULT 0,
+    -- The computer's own sign-in to an exclusive card that this delivers.
+    login_id TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_grants_account_status ON grants(account_id, status);
@@ -187,6 +197,7 @@ CREATE INDEX IF NOT EXISTS idx_grants_ends_at ON grants(ends_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_grants_device_active ON grants(device_id) WHERE status IN ('active','returning');
 CREATE UNIQUE INDEX IF NOT EXISTS idx_grants_device_account_open ON grants(device_id, account_id) WHERE status IN ('active','standby','returning');
 CREATE UNIQUE INDEX IF NOT EXISTS idx_grants_account_lease_active ON grants(account_id) WHERE kind='lease' AND status IN ('active','returning');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_grants_rental ON grants(account_id) WHERE rental=1 AND status IN ('active','standby','returning');
 
 CREATE TABLE IF NOT EXISTS token_events (
     id TEXT PRIMARY KEY,
@@ -326,16 +337,28 @@ CREATE TABLE IF NOT EXISTS exclusive_accounts (
     at_expires_at INTEGER NOT NULL DEFAULT 0,
     authorized_at INTEGER NOT NULL DEFAULT 0,
     needs_relogin INTEGER NOT NULL DEFAULT 0,
-    -- Retired: a saved login is enough to deliver a card.
-    login_verified INTEGER NOT NULL DEFAULT 0,
     quota_json TEXT NOT NULL DEFAULT '',
     quota_updated_at INTEGER NOT NULL DEFAULT 0,
     quota_error TEXT NOT NULL DEFAULT '',
     sample_id TEXT NOT NULL DEFAULT '',
     checked_at INTEGER NOT NULL DEFAULT 0,
+    -- When a card in use has to be read again because it runs out. 0 for the usual time.
+    quota_due_at INTEGER NOT NULL DEFAULT 0,
+    -- When the last check began, in milliseconds. Checks can end in another order.
+    quota_read_ms INTEGER NOT NULL DEFAULT 0,
     -- Service starts at delivery. Until then ends_at is a far-future placeholder.
     service_days INTEGER NOT NULL DEFAULT 28 CHECK(service_days>0),
-    service_started_at INTEGER NOT NULL DEFAULT 0
+    service_started_at INTEGER NOT NULL DEFAULT 0,
+    -- When somebody first signed in to the card. 0 for a card sold unseen.
+    verified_at INTEGER NOT NULL DEFAULT 0,
+    -- Why OpenAI refused the account itself, see signin.Fault*. '' if it did not.
+    fault TEXT NOT NULL DEFAULT '',
+    fault_at INTEGER NOT NULL DEFAULT 0,
+    fault_count INTEGER NOT NULL DEFAULT 0,
+    login_note TEXT NOT NULL DEFAULT '',
+    has_inbox INTEGER NOT NULL DEFAULT 0,
+    -- Counts what makes earlier sign-ins meaningless, see exclusive_signins.
+    signin_turn INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_exclusive_owner ON exclusive_accounts(tenant_id, ends_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_exclusive_identity ON exclusive_accounts(chatgpt_account_id, chatgpt_user_id)

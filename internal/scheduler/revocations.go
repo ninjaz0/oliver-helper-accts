@@ -33,6 +33,12 @@ func (c *Coordinator) runRevocations(ctx context.Context) {
 				defer c.lockLogin(token)()
 				return c.oauth.Revoke(ctx, token, proxy)
 			})
+			if err == nil && !did {
+				did, err = c.store.ProcessLoginRevocation(ctx, func(ctx context.Context, token string) error {
+					defer c.lockLogin(token)()
+					return c.oauth.Revoke(ctx, token, "")
+				})
+			}
 			if err != nil && ctx.Err() == nil {
 				c.reportError("", "无法处理账号撤销队列")
 			}

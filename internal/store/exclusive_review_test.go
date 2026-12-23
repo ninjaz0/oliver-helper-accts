@@ -70,35 +70,6 @@ func TestExclusiveReloginDeliversAtOnce(t *testing.T) {
 	}
 }
 
-// Cards added before service terms existed keep their end when somebody owns
-// them. The others move into stock with a full term.
-func TestExclusiveServiceTermMigration(t *testing.T) {
-	f := newPoolFixture(t)
-	s := f.st
-	owned := f.assign(exclusiveUser(t, s, "owner"), "owned", "plus")
-	stock := f.readyCard("stock", "plus").ID
-	gone := f.readyCard("gone", "plus").ID
-	for id, ends := range map[string]int64{owned: f.unix(50 * time.Hour), stock: f.unix(70 * time.Hour), gone: f.unix(-time.Hour)} {
-		_, err := s.db.Exec(`UPDATE exclusive_accounts SET ends_at=?,created_at=? WHERE id=?`, ends, f.unix(-90*time.Hour), id)
-		exclusiveOK(t, err)
-	}
-	for _, c := range []string{"service_days", "service_started_at"} {
-		_, err := s.db.Exec(`ALTER TABLE exclusive_accounts DROP COLUMN ` + c)
-		exclusiveOK(t, err)
-	}
-	exclusiveOK(t, s.initialize())
-	exclusiveOK(t, s.initialize())
-	if a := loadExclusiveTest(t, s, owned); a.EndsAt != FormatTime(f.unix(50*time.Hour)) || a.Status != "assigned" {
-		t.Fatal("owned", a.EndsAt, a.Status)
-	}
-	if a := loadExclusiveTest(t, s, stock); a.EndsAt != "" || a.ServiceDays != DefaultServiceDays || a.Status != "ready" {
-		t.Fatal("stock", a.EndsAt, a.ServiceDays, a.Status)
-	}
-	if a := loadExclusiveTest(t, s, gone); a.Status != "expired" {
-		t.Fatal("gone", a.Status)
-	}
-}
-
 // Switching to a personal login pauses the device. Card changes, automatic
 // switching and repeated evaluation must not deliver to it until the device
 // selects the cloud account again.
@@ -141,7 +112,6 @@ func TestExclusivePausedDeviceStaysPaused(t *testing.T) {
 		t.Fatal("paused device list", views)
 	}
 	// An explicit selection on the device resumes delivery.
-	exclusiveOK(t, s.UseProtocolV2(d))
 	state, err := s.DispatchState(d)
 	exclusiveOK(t, err)
 	exclusiveOK(t, s.SelectGrant(d, views[0].ID, state.Seq))
@@ -193,10 +163,10 @@ func TestExclusiveCarrierStaysWithOwner(t *testing.T) {
 	if f.activeGrant(pd) != nil {
 		t.Fatal("stray grant considered valid")
 	}
-	if _, err := s.DeliveryAccount(id, other); !errors.Is(err, ErrConflict) {
+	if _, err := s.DeliveryAccount(id, other, pd); !errors.Is(err, ErrConflict) {
 		t.Fatal("card described to another user", err)
 	}
-	if _, _, err := s.DeliveryTokens(id, other); err == nil {
+	if _, _, err := s.DeliveryTokens(id, other, pd); err == nil {
 		t.Fatal("card tokens readable for another user")
 	}
 	exclusiveOK(t, s.initialize())
@@ -230,7 +200,7 @@ func TestExclusiveManualSwitchNeedsDeliverableTarget(t *testing.T) {
 	if g == nil || g.AccountID != a {
 		t.Fatal("working grant lost")
 	}
-	if _, _, err := s.DeliveryTokens(a, u); err != nil {
+	if _, _, err := s.DeliveryTokens(a, u, d); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -356,30 +326,6 @@ func TestExclusiveAutoSwitchAuditsLostCard(t *testing.T) {
 	exclusiveOK(t, s.db.QueryRow(`SELECT count(*),coalesce(group_concat(detail),'') FROM audit_logs WHERE action='exclusive.auto_switch' AND tenant_id=?`, u).Scan(&count, &detail))
 	if count != 1 || detail != "device="+f.only(u)+" from="+a+" to="+b+" 原因=当前账号需重新授权" {
 		t.Fatal(count, detail)
-	}
-}
-
-// A database from before login_verified keeps delivering logins whose
-// quota check already passed; an unchecked login still waits.
-func TestExclusiveLoginVerifiedBackfill(t *testing.T) {
-	f := newPoolFixture(t)
-	s := f.st
-	u := exclusiveUser(t, s, "owner")
-	checked := f.assign(u, "checked", "plus")
-	fresh, in := newExclusiveTest(t, s, "fresh@example.test")
-	exclusiveOK(t, s.SaveExclusiveLogin(fresh.ID, 0, in))
-	_, err := s.db.Exec(`ALTER TABLE exclusive_accounts DROP COLUMN login_verified`)
-	exclusiveOK(t, err)
-	exclusiveOK(t, s.initialize())
-	for id, want := range map[string]bool{checked: true, fresh.ID: false} {
-		var verified bool
-		exclusiveOK(t, s.db.QueryRow(`SELECT login_verified FROM exclusive_accounts WHERE id=?`, id).Scan(&verified))
-		if verified != want {
-			t.Fatal(id, verified)
-		}
-	}
-	if a := loadExclusiveTest(t, s, checked); a.Status != "assigned" {
-		t.Fatal(a.Status)
 	}
 }
 

@@ -85,7 +85,7 @@ func TestEgressReachesTheHistory(t *testing.T) {
 	h := hub.New()
 	srv := server.New(db, oa, scheduler.New(db, oa, h, scheduler.DefaultConfig()), h, server.Config{
 		AdminKey: "admin-fixture-12345678901234567",
-		Egress: &server.EgressConfig{Store: history, Enabled: true, Source: source,
+		Egress: &server.EgressConfig{Store: history, Source: source,
 			Entries: map[egress.Family]string{egress.V4: v4.URL, egress.V6: v6.URL}},
 	})
 	defer srv.Shutdown()
@@ -106,7 +106,7 @@ func TestEgressReachesTheHistory(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	start := func() *agent.Core {
-		core, err := agent.NewCore(dir, "", []string{t.TempDir()})
+		core, err := agent.NewCore(dir, []string{t.TempDir()})
 		check(err)
 		core.DesktopRunning = func() bool { return false }
 		go func() { _ = core.Run(t.Context()) }()
@@ -175,7 +175,7 @@ func TestEgressReachesTheHistory(t *testing.T) {
 	observer, stop := context.WithCancel(ctx)
 	defer stop()
 	ended := make(chan struct{})
-	go func() { defer close(ended); agent.ObserveEgress(observer, dir, "") }()
+	go func() { defer close(ended); agent.ObserveEgress(observer, dir) }()
 	time.Sleep(100 * time.Millisecond)
 	before := v4.requests.Load()
 	check(core.ShutdownLocal(ctx))

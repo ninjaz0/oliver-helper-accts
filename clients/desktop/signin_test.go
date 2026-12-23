@@ -1,0 +1,426 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
+	"github.com/ninjaz0/oliver-helper-accts/internal/signin"
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+)
+
+// signinCore plays the core. Its sign-in moves on when a test says so.
+type signinCore struct {
+	mu    sync.Mutex
+	now   agent.CardSignin
+	calls []string
+	err   error // of the next calls
+	cards store.ExclusiveState
+}
+
+func (c *signinCore) Call(_ context.Context, method string, raw json.RawMessage) (any, error) {
+	var p struct{ ID, Flow, Field, Fault string }
+	_ = json.Unmarshal(raw, &p)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if method != "exclusive_login_status" && method != "get_snapshot" {
+		c.calls = append(c.calls, strings.TrimSpace(method+" "+p.ID+p.Field+p.Fault))
+	}
+	if c.err != nil {
+		return nil, c.err
+	}
+	switch method {
+	case "exclusive_login_start":
+		c.now = agent.CardSignin{Flow: "f", CardID: p.ID, Phase: agent.SigninPreparing}
+	case "exclusive_login_secret":
+		return store.ExclusiveSecret{Value: "secret-" + p.Field, ExpiresInMs: 20000}, nil
+	case "exclusive_login_cancel":
+		c.now.Phase, c.now.Error = agent.SigninFailed, "你取消了登录"
+	case "exclusive_login_fail":
+		c.now.Phase, c.now.Fault, c.now.NewID, c.now.Error = agent.SigninFailed, p.Fault, "new", "换了一个新账号"
+	case "set_exclusive_current":
+		return agent.LocalSnapshot{}, nil
+	case "get_snapshot":
+		cards := c.cards
+		return agent.LocalSnapshot{ExclusiveState: &cards}, nil
+	}
+	return c.now, nil
+}
+
+func (c *signinCore) phase(p string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now.Phase = p
+	if p == agent.SigninOpen {
+		c.now.Link, c.now.Email = "https://auth.openai.com/x", "a@example.test"
+	}
+}
+
+func (c *signinCore) called(name string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Contains(c.calls, name)
+}
+
+type fakeSignin struct {
+	happen chan string
+	page   string // what every look at the page returns
+	mu     sync.Mutex
+	said   []signin.Status
+	shown  int
+	closed int
+}
+
+func (w *fakeSignin) Eval(context.Context, string) (string, string, error) {
+	if w.page == "" {
+		return "", "", errors.New("loading")
+	}
+	return w.page, "https://auth.openai.com", nil
+}
+func (w *fakeSignin) load(string)           {}
+func (w *fakeSignin) say(s signin.Status)   { w.mu.Lock(); w.said = append(w.said, s); w.mu.Unlock() }
+func (w *fakeSignin) show()                 { w.mu.Lock(); w.shown++; w.mu.Unlock() }
+func (w *fakeSignin) close()                { w.mu.Lock(); w.closed++; w.mu.Unlock() }
+func (w *fakeSignin) events() <-chan string { return w.happen }
+func (w *fakeSignin) count(n *int) int      { w.mu.Lock(); defer w.mu.Unlock(); return *n }
+
+type signinFixture struct {
+	*signinController
+	t       *testing.T
+	core    *signinCore
+	window  *fakeSignin
+	refuse  error // opening a window
+	mu      sync.Mutex
+	browsed string
+	copied  string
+	phases  []string
+	ends    int
+}
+
+func newSigninFixture(t *testing.T) *signinFixture {
+	f := &signinFixture{t: t, core: &signinCore{}, window: &fakeSignin{happen: make(chan string, 4)}}
+	f.signinController = &signinController{core: f.core,
+		open: func(link string) (signinWindow, error) {
+			if link != "https://auth.openai.com/x" {
+				t.Error("wrong link", link)
+			}
+			return f.window, f.refuse
+		},
+		browse: func(link string) error { f.mu.Lock(); f.browsed = link; f.mu.Unlock(); return nil },
+		copy:   func(s string, _ time.Duration) error { f.mu.Lock(); f.copied = s; f.mu.Unlock(); return nil },
+		changed: func(s signinState) {
+			f.mu.Lock()
+			if n := len(f.phases); n == 0 || f.phases[n-1] != s.Phase {
+				f.phases = append(f.phases, s.Phase)
+			}
+			f.mu.Unlock()
+		},
+		ended: func() { f.mu.Lock(); f.ends++; f.mu.Unlock() },
+	}
+	t.Cleanup(f.stop)
+	return f
+}
+
+func (f *signinFixture) wait(phase string) signinState {
+	f.t.Helper()
+	for until := time.Now().Add(8 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		s := f.current()
+		if s.Phase == phase {
+			return s
+		}
+		if time.Now().After(until) {
+			f.t.Fatalf("want %s, got %+v", phase, s)
+		}
+	}
+}
+
+func (f *signinFixture) begin() {
+	f.t.Helper()
+	if err := f.start("card"); err != nil {
+		f.t.Fatal(err)
+	}
+	f.opens("card")
+}
+
+// opens waits for the sign-in to a card, and lets its page show.
+func (f *signinFixture) opens(id string) {
+	f.t.Helper()
+	for until := time.Now().Add(8 * time.Second); !f.core.called("exclusive_login_start " + id); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(until) {
+			f.t.Fatal("not started", id)
+		}
+	}
+	f.core.phase(agent.SigninOpen)
+}
+
+// An update that is pushed while the window is open waits for it.
+func TestUpdateDoesNotInterruptASignIn(t *testing.T) {
+	f := newSigninFixture(t)
+	if !f.makeWay(false) {
+		t.Fatal("waits for nothing")
+	}
+	f.begin()
+	if f.running() == false || f.makeWay(false) {
+		t.Fatal("does not wait while it prepares")
+	}
+	f.wait("window")
+	if f.makeWay(false) || f.window.count(&f.window.closed) != 0 {
+		t.Fatal("does not wait for the window")
+	}
+	signinFolders.Add(1) // the other process on Windows has not ended yet
+	time.AfterFunc(100*time.Millisecond, func() { signinFolders.Add(-1) })
+	if !f.makeWay(true) || f.running() || f.window.count(&f.window.closed) == 0 || !f.core.called("exclusive_login_cancel") {
+		t.Fatal("the window is still there")
+	}
+	signinFolders.Add(1)
+	waits := !f.makeWay(false)
+	signinFolders.Add(-1)
+	if !waits || !f.makeWay(false) {
+		t.Fatal("does not wait for the other process")
+	}
+}
+
+func TestSigninFromClickToHosting(t *testing.T) {
+	f := newSigninFixture(t)
+	f.begin()
+	f.wait("window")
+	// A second click brings the window back, another card has to wait.
+	if err := f.start("card"); err != nil || f.window.count(&f.window.shown) != 1 {
+		t.Fatal(err, f.window.shown)
+	}
+	if err := f.start("other"); err == nil {
+		t.Fatal("two sign-ins at once")
+	}
+	f.window.happen <- "password"
+	for until := time.Now().Add(5 * time.Second); time.Now().Before(until); time.Sleep(10 * time.Millisecond) {
+		f.mu.Lock()
+		done := f.copied == "secret-password"
+		f.mu.Unlock()
+		if done {
+			break
+		}
+	}
+	f.core.phase(agent.SigninSaving)
+	f.wait("saving")
+	f.core.phase(agent.SigninDone)
+	f.wait("done")
+	for until := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		f.mu.Lock()
+		phases, copied, ends := slices.Clone(f.phases), f.copied, f.ends
+		f.mu.Unlock()
+		if ends == 0 && time.Now().Before(until) {
+			continue
+		}
+		if want := []string{"preparing", "window", "saving", "installing", "done"}; !slices.Equal(phases, want) || copied != "secret-password" || ends != 1 {
+			t.Fatal(phases, copied, ends)
+		}
+		break
+	}
+	if !f.core.called("set_exclusive_current card") || f.core.called("exclusive_login_cancel") || f.window.count(&f.window.closed) == 0 {
+		t.Fatal(f.core.calls, f.window.closed)
+	}
+	f.stop() // the page has shown it
+	if f.current() != (signinState{}) {
+		t.Fatal(f.current())
+	}
+}
+
+func TestSigninEndsWithTheWindow(t *testing.T) {
+	f := newSigninFixture(t)
+	f.begin()
+	f.wait("window")
+	f.window.happen <- signinClosed
+	if s := f.wait("failed"); !strings.Contains(s.Error, "关闭") || !f.core.called("exclusive_login_cancel") || f.core.called("set_exclusive_current card") {
+		t.Fatal(s, f.core.calls)
+	}
+	// Closed after OpenAI had agreed, it still counts.
+	f = newSigninFixture(t)
+	f.begin()
+	f.wait("window")
+	f.core.phase(agent.SigninSaving)
+	f.window.happen <- signinClosed
+	f.core.phase(agent.SigninDone)
+	f.wait("done")
+
+	f = newSigninFixture(t)
+	f.begin()
+	f.wait("window")
+	f.stop()
+	if !f.core.called("exclusive_login_cancel") || f.window.count(&f.window.closed) == 0 || f.current().Phase != "" {
+		t.Fatal(f.core.calls, f.window.closed, f.current())
+	}
+}
+
+func TestSigninInTheBrowser(t *testing.T) {
+	for name, refuse := range map[string]error{"on request": nil, "without a window": errNoSigninWindow} {
+		t.Run(name, func(t *testing.T) {
+			f := newSigninFixture(t)
+			f.refuse = refuse
+			f.begin()
+			if refuse == nil {
+				f.wait("window")
+				f.window.happen <- signinBrowser
+			}
+			s := f.wait("browser")
+			f.mu.Lock()
+			browsed := f.browsed
+			f.mu.Unlock()
+			if !s.Ask || s.Note == "" || browsed != "https://auth.openai.com/x" {
+				t.Fatal(s, browsed)
+			}
+			f.core.phase(agent.SigninDone)
+			f.wait("done")
+		})
+	}
+}
+
+func TestSigninRefusedAccount(t *testing.T) {
+	f := newSigninFixture(t)
+	f.window.page = `{"url":"https://auth.openai.com/log-in","state":"complete","heads":["Your account has been deactivated"],"buttons":[{"tag":"button","text":"OK"}]}`
+	f.begin()
+	// Nobody has to click again: the new card is next. If that one does not work
+	// either, a person has to look.
+	f.opens("new")
+	s := f.wait("failed")
+	if !f.core.called("exclusive_login_fail blocked") || s.ID != "new" || s.Error != "换了一个新账号" || f.core.called("exclusive_login_cancel") || f.core.called("set_exclusive_current card") {
+		t.Fatal(s, f.core.calls)
+	}
+	// Too many tries say nothing about the account.
+	f = newSigninFixture(t)
+	f.window.page = `{"url":"https://auth.openai.com/log-in","state":"complete","alerts":["Too many attempts, try again later"],"fields":[{"type":"email","name":"email"}]}`
+	f.begin()
+	if s = f.wait("failed"); s.NewID != "" || !strings.Contains(s.Error, "次数过多") || !f.core.called("exclusive_login_cancel") {
+		t.Fatal(s, f.core.calls)
+	}
+}
+
+func TestSigninSurvivesAShortBreak(t *testing.T) {
+	f := newSigninFixture(t)
+	f.begin()
+	f.wait("window")
+	f.core.mu.Lock()
+	f.core.err = agent.ErrCoreNotReady
+	f.core.mu.Unlock()
+	time.Sleep(1200 * time.Millisecond)
+	f.core.mu.Lock()
+	f.core.err = nil
+	f.core.mu.Unlock()
+	f.core.phase(agent.SigninDone)
+	f.wait("done")
+}
+
+// Giving up on a request would cut the connection to the core on macOS.
+func TestSigninLetsRequestsFinish(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	ended := make(chan error, 1)
+	c := &signinController{core: coreCallFunc(func(ctx context.Context, _ string, _ json.RawMessage) (any, error) {
+		close(entered)
+		<-release
+		ended <- ctx.Err()
+		return nil, nil
+	})}
+	ctx, cancel := context.WithCancel(t.Context())
+	left := make(chan error, 1)
+	go func() { _, _, err := c.secret(ctx, "f", "mail", false); left <- err }()
+	<-entered
+	cancel()
+	select {
+	case err := <-left:
+		if err == nil {
+			t.Fatal("no error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("waits for an answer that nobody needs")
+	}
+	close(release)
+	if err := <-ended; err != nil {
+		t.Fatal("the request was cut off", err)
+	}
+}
+
+type coreCallFunc func(context.Context, string, json.RawMessage) (any, error)
+
+func (f coreCallFunc) Call(ctx context.Context, m string, raw json.RawMessage) (any, error) {
+	return f(ctx, m, raw)
+}
+
+// One click is enough for all cards that shall take over by themselves.
+func TestSigninGoesOnWithTheOtherCards(t *testing.T) {
+	f := newSigninFixture(t)
+	f.core.cards = store.ExclusiveState{ExclusiveAutoSwitch: true, ExclusiveAccounts: []store.ExclusiveCard{
+		{ID: "card", Status: "assigned", Login: store.LoginDevice}, {ID: "second", Status: "assigned", Login: store.LoginRequired},
+		{ID: "bad", Status: "fault"}, {ID: "third", Status: "assigned", Login: store.LoginBroken}}}
+	f.begin()
+	f.wait("window")
+	f.core.phase(agent.SigninDone)
+	for _, id := range []string{"second", "third"} {
+		f.opens(id)
+		f.wait("window")
+		if s := f.current(); s.ID != id {
+			t.Fatal(s)
+		}
+		f.core.phase(agent.SigninDone)
+	}
+	f.wait("done")
+	if !f.core.called("set_exclusive_current card") || f.core.called("set_exclusive_current second") || f.core.called("exclusive_login_start bad") {
+		t.Fatal(f.core.calls)
+	}
+
+	// OpenAI refuses the other card. Its replacement needs no click either.
+	f = newSigninFixture(t)
+	f.core.cards = store.ExclusiveState{ExclusiveAutoSwitch: true, ExclusiveAccounts: []store.ExclusiveCard{{ID: "second", Status: "assigned", Login: store.LoginRequired}}}
+	f.begin()
+	f.wait("window")
+	f.window.page = `{"url":"https://auth.openai.com/log-in","state":"complete","heads":["Your account has been deactivated"],"buttons":[{"tag":"button","text":"OK"}]}`
+	f.core.phase(agent.SigninDone)
+	f.opens("second")
+	f.opens("new")
+	f.core.phase(agent.SigninDone)
+	f.wait("done")
+	if !f.core.called("exclusive_login_fail blocked") || f.core.called("set_exclusive_current new") {
+		t.Fatal(f.core.calls)
+	}
+
+	// Only the others, after cards were allowed to switch by themselves.
+	f = newSigninFixture(t)
+	f.core.cards = store.ExclusiveState{ExclusiveAutoSwitch: true, ExclusiveAccounts: []store.ExclusiveCard{{ID: "second", Status: "assigned", Login: store.LoginRequired}}}
+	if err := f.start(""); err != nil {
+		t.Fatal(err)
+	}
+	f.opens("second")
+	f.wait("window")
+	f.window.happen <- signinClosed
+	if s := f.wait("failed"); !strings.Contains(s.Error, "另一个账号没有登录成功") || f.core.called("set_exclusive_current second") {
+		t.Fatal(s, f.core.calls)
+	}
+}
+
+func TestSigninComesForwardWhenSomebodyIsNeeded(t *testing.T) {
+	f := newSigninFixture(t)
+	f.window.page = `{"url":"https://auth.openai.com/log-in","title":"Just a moment...","state":"complete"}`
+	f.begin()
+	// Most checks pass by themselves, so nobody is called at once.
+	for until := time.Now().Add(5 * time.Second); f.current().Step != signin.StepCheck; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatal(f.current())
+		}
+	}
+	if f.window.count(&f.window.shown) != 0 {
+		t.Fatal("came forward for a check that may pass by itself")
+	}
+	for until := time.Now().Add(25 * time.Second); !f.current().Ask; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatal(f.current())
+		}
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if n := f.window.count(&f.window.shown); n != 1 {
+		t.Fatal("came forward", n, "times")
+	}
+}

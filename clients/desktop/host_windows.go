@@ -12,7 +12,7 @@ import (
 type embeddedHost struct{ *agent.Core }
 
 func newDesktopCore(dir string, rt runtimeInfo) (desktopCore, error) {
-	c, err := agent.NewCore(dir, "", nil)
+	c, err := agent.NewCore(dir, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -26,6 +26,36 @@ func (h embeddedHost) setBackground(context.Context, bool) (backgroundState, err
 }
 func (embeddedHost) openLoginItems() error { return errUnsupported }
 func userQuitEvent() bool                  { return false }
+
+// handOver freezes the Core in this process. It keeps the state lock until the
+// process ends, which is what the installer waits for. A Core that never started
+// has nothing to leave behind, and must not keep its own repair away.
+func (h embeddedHost) handOver(ctx context.Context, r agent.UpdateRecord, force bool) error {
+	ready := h.Ready()
+	r.CoreWorked = ready && h.works() == nil
+	if ready {
+		if err := prepareHandOver(ctx, h.Core, r, force); err != nil {
+			return err
+		}
+	}
+	r.Phase = agent.UpdateReady
+	if err := r.Save(h.StateDir()); err != nil {
+		h.abandonHandOver()
+		return err
+	}
+	return nil
+}
+
+func (h embeddedHost) abandonHandOver() {
+	_ = agent.ClearUpdateRecord(h.StateDir())
+	_, _ = h.Core.Call(context.Background(), "export_diagnostics", nil) // It notices the missing record.
+}
+
+func (h embeddedHost) lockForUpdate(ctx context.Context, on bool) error {
+	return lockCore(ctx, h.Core, on)
+}
+
+func (h embeddedHost) works() error { return readable(h.Snapshot()) }
 
 func (h embeddedHost) Call(ctx context.Context, m string, p json.RawMessage) (any, error) {
 	if requiresCapability(m) {

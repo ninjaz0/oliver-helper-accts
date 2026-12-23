@@ -35,6 +35,12 @@ var shopSchema string
 //go:embed account_deletion.sql
 var accountDeletionSchema string
 
+//go:embed exclusive_login.sql
+var exclusiveLoginSchema string
+
+//go:embed client_update.sql
+var clientUpdateSchema string
+
 // Account modes matching the state machine in docs/design.md.
 const (
 	ModeIdle         = "idle"
@@ -82,6 +88,8 @@ type QuotaSnapshot struct {
 	// from an explicit 0% reading.
 	HasPrimaryWindow   bool `json:"hasPrimaryWindow,omitempty"`
 	HasSecondaryWindow bool `json:"hasSecondaryWindow,omitempty"`
+	// ReadAt is when the question was sent, in milliseconds. 0 for now.
+	ReadAt int64 `json:"-"`
 }
 
 // AppInfo records detected client Codex CLI and Desktop App metadata.
@@ -119,6 +127,9 @@ type Account struct {
 	EncTokens        []byte
 	CreatedAt        int64
 	UpdatedAt        int64
+	// OwnLogin marks an exclusive card that the computer signed in to itself.
+	// It keeps the tokens, and Generation counts its renewals.
+	OwnLogin bool
 }
 
 // Grant represents an active, standby, or historical Mode A share or Mode B lease.
@@ -141,6 +152,11 @@ type Grant struct {
 	ViaPool bool
 	// FollowPoolExpiry makes EndsAt track the covering pools' expiry (0 = permanent).
 	FollowPoolExpiry bool
+	// Rental marks a share that has its account to itself, see rental.go.
+	Rental bool
+	// LoginID names the computer's own sign-in that a share of an exclusive
+	// card delivers. Without it the server's login is delivered.
+	LoginID string
 }
 
 // Device represents an enrolled Agent machine.
@@ -152,12 +168,8 @@ type Device struct {
 	Arch            string
 	Hostname        string
 	AppInfoJSON     string
-	CertFingerprint string
-	CertIssuedAt    int64
-	CertExpiresAt   int64
 	TokenHash       string
 	GrantSeq        int64
-	ProtocolVersion int
 	DeviceSeq       int64
 	DispatchEnabled bool
 	Status          string
@@ -189,7 +201,11 @@ type Store struct {
 	// Installed at coordinator startup. Serialize mutations through delivery
 	// so concurrent switches cannot publish their replacements out of order.
 	OnExclusiveDelivery func(ExclusiveDelivery)
-	exclusiveMu         sync.Mutex
+	// OnExclusiveWanted names a card that has to be read now, so that a computer
+	// can go on when its own one runs out. The computer does it if it has its
+	// own login.
+	OnExclusiveWanted func(device, card string, itself bool)
+	exclusiveMu       sync.Mutex
 }
 
 // Open initializes SQLite with WAL, foreign keys, and busy_timeout.
@@ -202,12 +218,12 @@ func Open(path string, v *vault.Vault) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
+	s := &Store{db: db, offlineSeconds: 7200, vault: v, now: time.Now, sanitizeText: safeDiagnostic, redactProxy: proxyOrigin}
+	if err := s.initialize(); err != nil {
 		db.Close()
 		return nil, err
 	}
-	s := &Store{db: db, offlineSeconds: 7200, vault: v, now: time.Now, sanitizeText: safeDiagnostic, redactProxy: proxyOrigin}
-	if err := s.initialize(); err != nil {
+	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -241,211 +257,50 @@ func proxyOrigin(raw string) string {
 	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
 }
 
-func (s *Store) initialize() error {
+func (s *Store) initialize() (err error) {
+	// Startup has exclusive use of this single connection. SQLite requires
+	// foreign_keys off before BEGIN when replacing a referenced parent table.
+	// Check all references before committing and restore enforcement on exit.
+	var rebuilding bool
+	if err = s.db.QueryRow("SELECT user_version=0 AND EXISTS(SELECT 1 FROM sqlite_schema WHERE name='tenants') FROM pragma_user_version").Scan(&rebuilding); err != nil {
+		return err
+	}
+	if rebuilding {
+		if _, err = s.db.Exec("PRAGMA foreign_keys=OFF"); err != nil {
+			return err
+		}
+		defer func() {
+			if _, e := s.db.Exec("PRAGMA foreign_keys=ON"); err == nil {
+				err = e
+			}
+		}()
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	// Set when dispatch_mode is added to a pre-v1.2 accounts table: every row
-	// then carries the column default and must be classified below.
-	addedDispatchMode := false
-	addedUserKind := false
-	addedDeviceCard := false
-	addedExhaustion := false
-	// Development builds created this table without the interrupted status.
-	// It holds a week of diagnostics at most and no released version has it.
-	var oldReceipts bool
-	if err := tx.QueryRow(`SELECT count(*)>0 FROM sqlite_master WHERE name='import_receipts' AND sql NOT LIKE '%interrupted%'`).Scan(&oldReceipts); err != nil {
+	version, err := checkLayout(tx)
+	if err != nil {
 		return err
 	}
-	if oldReceipts {
-		if _, err := tx.Exec(`DROP TABLE import_receipts`); err != nil {
+	switch version {
+	case 600:
+		var foreignKeys bool
+		if err := tx.QueryRow("PRAGMA foreign_keys").Scan(&foreignKeys); err != nil {
+			return err
+		}
+		if foreignKeys {
+			return errors.New("无法安全迁移用户表，已取消升级")
+		}
+		if err := s.upgrade060(tx); err != nil {
+			return fmt.Errorf("升级 0.6.0 数据库失败: %w", err)
+		}
+	case 0:
+		if err := installSchema(tx); err != nil {
 			return err
 		}
 	}
-	addedServiceDays := false
-	// Existing tables need their columns before schema.sql installs indexes.
-	// Keep DDL, the vault check and backfill atomic even on a wrong key.
-	for _, column := range append([]struct{ table, name, ddl string }{
-		{"tenants", "key_version", `ALTER TABLE tenants ADD COLUMN key_version INTEGER NOT NULL DEFAULT 1`},
-		{"tenants", "username", `ALTER TABLE tenants ADD COLUMN username TEXT NOT NULL DEFAULT ''`},
-		{"tenants", "password_hash", `ALTER TABLE tenants ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`},
-		{"tenants", "is_admin", `ALTER TABLE tenants ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0`},
-		{"accounts", "deleted_at", `ALTER TABLE accounts ADD COLUMN deleted_at INTEGER NOT NULL DEFAULT 0`},
-		{"accounts", "exclusive_id", `ALTER TABLE accounts ADD COLUMN exclusive_id TEXT REFERENCES exclusive_accounts(id) CHECK(exclusive_id IS NULL OR exclusive_id=id)`},
-		{"accounts", "dispatch_mode", `ALTER TABLE accounts ADD COLUMN dispatch_mode TEXT NOT NULL DEFAULT 'share' CHECK(dispatch_mode IN ('share','lease'))`},
-		{"accounts", "rt_fingerprint", `ALTER TABLE accounts ADD COLUMN rt_fingerprint TEXT NOT NULL DEFAULT ''`},
-		{"budget_rules", "uncertain_reason", `ALTER TABLE budget_rules ADD COLUMN uncertain_reason TEXT NOT NULL DEFAULT ''`},
-		{"budget_rules", "exhaustion_seq", `ALTER TABLE budget_rules ADD COLUMN exhaustion_seq INTEGER NOT NULL DEFAULT 0`},
-		{"budget_rules", "exhaustion_latched", `ALTER TABLE budget_rules ADD COLUMN exhaustion_latched INTEGER NOT NULL DEFAULT 0`},
-		{"devices", "cert_issued_at", `ALTER TABLE devices ADD COLUMN cert_issued_at INTEGER NOT NULL DEFAULT 0`},
-		{"devices", "cert_expires_at", `ALTER TABLE devices ADD COLUMN cert_expires_at INTEGER NOT NULL DEFAULT 0`},
-		{"client_reports", "version", `ALTER TABLE client_reports ADD COLUMN version INTEGER NOT NULL DEFAULT 1`},
-		{"pools", "version", `ALTER TABLE pools ADD COLUMN version INTEGER NOT NULL DEFAULT 1`},
-		{"devices", "token_hash", `ALTER TABLE devices ADD COLUMN token_hash TEXT`},
-		{"devices", "grant_seq", `ALTER TABLE devices ADD COLUMN grant_seq INTEGER NOT NULL DEFAULT 0`},
-		{"devices", "protocol_version", `ALTER TABLE devices ADD COLUMN protocol_version INTEGER NOT NULL DEFAULT 1`},
-		{"devices", "device_seq", `ALTER TABLE devices ADD COLUMN device_seq INTEGER NOT NULL DEFAULT 0`},
-		{"devices", "dispatch_enabled", `ALTER TABLE devices ADD COLUMN dispatch_enabled INTEGER NOT NULL DEFAULT 1`},
-		{"devices", "excluded_account_id", `ALTER TABLE devices ADD COLUMN excluded_account_id TEXT NOT NULL DEFAULT ''`},
-		{"devices", "exclusive_current_id", `ALTER TABLE devices ADD COLUMN exclusive_current_id TEXT NOT NULL DEFAULT ''`},
-		{"devices", "exclusive_switch_reason", `ALTER TABLE devices ADD COLUMN exclusive_switch_reason TEXT NOT NULL DEFAULT ''`},
-		{"devices", "exclusive_switch_at", `ALTER TABLE devices ADD COLUMN exclusive_switch_at INTEGER NOT NULL DEFAULT 0`},
-		{"devices", "client_local_state", `ALTER TABLE devices ADD COLUMN client_local_state TEXT NOT NULL DEFAULT ''`},
-		{"devices", "last_client_seen_at", `ALTER TABLE devices ADD COLUMN last_client_seen_at INTEGER NOT NULL DEFAULT 0`},
-		{"grants", "last_ack_at", `ALTER TABLE grants ADD COLUMN last_ack_at INTEGER NOT NULL DEFAULT 0`},
-		{"grants", "last_push_at", `ALTER TABLE grants ADD COLUMN last_push_at INTEGER NOT NULL DEFAULT 0`},
-		{"grants", "return_outcome", `ALTER TABLE grants ADD COLUMN return_outcome TEXT NOT NULL DEFAULT ''`},
-		{"grants", "final_generation", `ALTER TABLE grants ADD COLUMN final_generation INTEGER NOT NULL DEFAULT 0`},
-		{"grants", "late_returned_at", `ALTER TABLE grants ADD COLUMN late_returned_at INTEGER NOT NULL DEFAULT 0`},
-		{"grants", "closed_at", `ALTER TABLE grants ADD COLUMN closed_at INTEGER NOT NULL DEFAULT 0`},
-		{"grants", "return_uploaded_gen", `ALTER TABLE grants ADD COLUMN return_uploaded_gen INTEGER NOT NULL DEFAULT 0`},
-		{"grants", "via_pool", `ALTER TABLE grants ADD COLUMN via_pool INTEGER NOT NULL DEFAULT 0`},
-		{"grants", "follow_pool_expiry", `ALTER TABLE grants ADD COLUMN follow_pool_expiry INTEGER NOT NULL DEFAULT 0`},
-		{"tenant_pools", "expires_at", `ALTER TABLE tenant_pools ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`},
-		{"exclusive_accounts", "login_verified", `ALTER TABLE exclusive_accounts ADD COLUMN login_verified INTEGER NOT NULL DEFAULT 0`},
-		{"tenants", "invited_by", `ALTER TABLE tenants ADD COLUMN invited_by TEXT NOT NULL DEFAULT ''`},
-		{"tenants", "invite_code", `ALTER TABLE tenants ADD COLUMN invite_code TEXT NOT NULL DEFAULT ''`},
-		{"tenants", "price_group", `ALTER TABLE tenants ADD COLUMN price_group TEXT NOT NULL DEFAULT ''`},
-		{"tenants", "temp_password_until", `ALTER TABLE tenants ADD COLUMN temp_password_until INTEGER NOT NULL DEFAULT 0`},
-		{"tenants", "enc_totp", `ALTER TABLE tenants ADD COLUMN enc_totp BLOB`},
-		{"tenants", "totp_ready", `ALTER TABLE tenants ADD COLUMN totp_ready INTEGER NOT NULL DEFAULT 0`},
-		{"tenants", "totp_last", `ALTER TABLE tenants ADD COLUMN totp_last INTEGER NOT NULL DEFAULT 0`},
-		{"sessions", "created_at", `ALTER TABLE sessions ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0`},
-		{"sessions", "seen_at", `ALTER TABLE sessions ADD COLUMN seen_at INTEGER NOT NULL DEFAULT 0`},
-		{"sessions", "verified_at", `ALTER TABLE sessions ADD COLUMN verified_at INTEGER NOT NULL DEFAULT 0`},
-		{"sessions", "ip", `ALTER TABLE sessions ADD COLUMN ip TEXT NOT NULL DEFAULT ''`},
-		{"sessions", "agent", `ALTER TABLE sessions ADD COLUMN agent TEXT NOT NULL DEFAULT ''`},
-		{"sessions", "restricted", `ALTER TABLE sessions ADD COLUMN restricted TEXT NOT NULL DEFAULT ''`},
-		{"exclusive_accounts", "service_days", `ALTER TABLE exclusive_accounts ADD COLUMN service_days INTEGER NOT NULL DEFAULT 28 CHECK(service_days>0)`},
-		{"exclusive_accounts", "service_started_at", `ALTER TABLE exclusive_accounts ADD COLUMN service_started_at INTEGER NOT NULL DEFAULT 0`},
-	}, accessHealthColumns...) {
-		var missing bool
-		if err := tx.QueryRow(`SELECT count(*)>0 AND count(*) FILTER (WHERE name=?)=0
-			FROM pragma_table_info(?)`, column.name, column.table).Scan(&missing); err != nil {
-			return err
-		}
-		if missing {
-			if _, err := tx.Exec(column.ddl); err != nil {
-				return err
-			}
-			if column.table == "budget_rules" && column.name == "exhaustion_latched" {
-				addedExhaustion = true
-			}
-			if column.table == "accounts" && column.name == "dispatch_mode" {
-				addedDispatchMode = true
-			}
-			if column.table == "tenants" && column.name == "user_kind" {
-				addedUserKind = true
-			}
-			if column.name == "service_days" {
-				addedServiceDays = true
-			}
-			if column.table == "devices" && column.name == "exclusive_current_id" {
-				addedDeviceCard = true
-			}
-			if column.table == "exclusive_accounts" && column.name == "login_verified" {
-				// A new login cleared the reading, so a kept Plus or Pro reading
-				// means a check already passed for the stored login.
-				if _, err := tx.Exec(`UPDATE exclusive_accounts SET login_verified=1
-					WHERE generation>0 AND needs_relogin=0 AND quota_json<>'' AND plan_type IN ('plus','pro')`); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	if _, err := tx.Exec(schemaSQL); err != nil {
-		return accountWriteError(err)
-	}
-	// Service used to start when a card was added. Cards nobody owns yet now
-	// wait in stock with a full term. Delivered cards keep their end.
-	if addedServiceDays {
-		if _, err := tx.Exec(`UPDATE exclusive_accounts SET ends_at=? WHERE tenant_id IS NULL AND ends_at>?`, int64(stockEndsAt), s.now().Unix()); err != nil {
-			return err
-		}
-	}
-	if _, err := tx.Exec(`UPDATE devices SET device_seq=grant_seq WHERE device_seq<grant_seq`); err != nil {
-		return err
-	}
-	// Upgrade pre-v1.2 grants tables whose CHECK constraint lacked 'standby'.
-	var grantsDDL string
-	if err := tx.QueryRow(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='grants'`).Scan(&grantsDDL); err != nil {
-		return err
-	}
-	if grantsDDL != "" && !strings.Contains(grantsDDL, "'standby'") {
-		for _, stmt := range []string{
-			`CREATE TABLE grants_v12 (
-				id TEXT PRIMARY KEY,
-				tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-				account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-				device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
-				kind TEXT NOT NULL CHECK(kind IN ('share','lease')),
-				status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','standby','returning','revoked','expired') AND (status <> 'standby' OR kind = 'share')),
-				starts_at INTEGER NOT NULL,
-				ends_at INTEGER NOT NULL,
-				last_ack_generation INTEGER NOT NULL DEFAULT 0,
-				last_ack_at INTEGER NOT NULL DEFAULT 0,
-				return_uploaded_gen INTEGER NOT NULL DEFAULT 0,
-				last_push_at INTEGER NOT NULL DEFAULT 0,
-				return_outcome TEXT NOT NULL DEFAULT '',
-				final_generation INTEGER NOT NULL DEFAULT 0,
-				closed_at INTEGER NOT NULL DEFAULT 0,
-				late_returned_at INTEGER NOT NULL DEFAULT 0,
-				via_pool INTEGER NOT NULL DEFAULT 0,
-				follow_pool_expiry INTEGER NOT NULL DEFAULT 0,
-				created_at INTEGER NOT NULL
-			)`,
-			`INSERT INTO grants_v12(id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, last_ack_at, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, late_returned_at, via_pool, follow_pool_expiry, created_at)
-			 SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, last_ack_at, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, late_returned_at, via_pool, follow_pool_expiry, created_at FROM grants`,
-			`DROP TABLE grants`,
-			`ALTER TABLE grants_v12 RENAME TO grants`,
-			`CREATE INDEX IF NOT EXISTS idx_grants_account_status ON grants(account_id, status)`,
-			`CREATE INDEX IF NOT EXISTS idx_grants_device_status ON grants(device_id, status)`,
-			`CREATE INDEX IF NOT EXISTS idx_grants_ends_at ON grants(ends_at)`,
-			`CREATE UNIQUE INDEX IF NOT EXISTS idx_grants_device_active ON grants(device_id) WHERE status IN ('active','returning')`,
-			`CREATE UNIQUE INDEX IF NOT EXISTS idx_grants_device_account_open ON grants(device_id, account_id) WHERE status IN ('active','standby','returning')`,
-			`CREATE UNIQUE INDEX IF NOT EXISTS idx_grants_account_lease_active ON grants(account_id) WHERE kind='lease' AND status IN ('active','returning')`,
-		} {
-			if _, err := tx.Exec(stmt); err != nil {
-				return err
-			}
-		}
-	}
-	if _, err := tx.Exec(budgetSchema + "\n" + budgetSwapSchema); err != nil {
-		return fmt.Errorf("budget schema: %w", err)
-	}
-	if _, err := tx.Exec(accountDeletionSchema); err != nil {
-		return fmt.Errorf("account deletion schema: %w", err)
-	}
-	if addedExhaustion {
-		if _, err := tx.Exec(`UPDATE budget_rules SET exhaustion_seq=1,exhaustion_latched=1
- WHERE state<>'off' AND cap>0 AND spent>=cap AND checked_at>0 AND uncertain=0 AND frozen=0`); err != nil {
-			return err
-		}
-	}
-	if _, err := tx.Exec(shopSchema); err != nil {
-		return fmt.Errorf("shop schema: %w", err)
-	}
-	if _, err := tx.Exec(authSchema); err != nil {
-		return fmt.Errorf("auth schema: %w", err)
-	}
-	if err := migrateTenantPoolExpiry(tx); err != nil {
-		return err
-	}
-	if addedUserKind {
-		if err := migrateExclusiveOwners(tx); err != nil {
-			return err
-		}
-	}
-	// Every computer keeps the card its owner had selected for all of them.
-	if addedDeviceCard {
-		if _, err := tx.Exec(`UPDATE devices SET exclusive_current_id=(SELECT exclusive_current_id FROM tenants t WHERE t.id=devices.tenant_id)
-			WHERE status='active' AND tenant_id IN (SELECT id FROM tenants WHERE user_kind='exclusive')`); err != nil {
-			return err
-		}
-	}
-	// After the grants rebuild above, which would drop its triggers.
 	if err := guardExclusiveCarriers(tx, s.now().Unix()); err != nil {
 		return err
 	}
@@ -453,20 +308,6 @@ func (s *Store) initialize() error {
 		return err
 	}
 	if err := closeInterruptedImports(tx, "", "", s.now().Unix()); err != nil {
-		return err
-	}
-	// Legacy accounts carry dispatch_mode='' (or only the column default when
-	// the column was just added). '' used to mean "both A and B", which let one
-	// account appear in both dispatch pools; classify each into exactly one.
-	if _, err := tx.Exec(
-		`UPDATE accounts SET dispatch_mode = CASE
-			WHEN mode IN ('leased','lease_lost') OR EXISTS(
-				SELECT 1 FROM grants g WHERE g.account_id = accounts.id AND g.kind = 'lease' AND g.status IN ('active','returning')
-			) THEN 'lease'
-			ELSE 'share'
-		END
-		WHERE dispatch_mode = '' OR ?`, boolToInt(addedDispatchMode),
-	); err != nil {
 		return err
 	}
 	var check []byte
@@ -505,64 +346,20 @@ func (s *Store) initialize() error {
 		return err
 	}
 
-	// Also backfill databases that already had the column but never wrote it.
-	rows, err := tx.Query(`SELECT id, enc_tokens FROM accounts WHERE deleted_at=0 AND rt_fingerprint='' AND has_refresh_token=1`)
-	if err != nil {
-		return err
-	}
-	fingerprints := make(map[string]string)
-	for rows.Next() {
-		var id string
-		var sealed []byte
-		if err := rows.Scan(&id, &sealed); err != nil {
-			rows.Close()
+	if version != schemaVersion {
+		var invalid bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)").Scan(&invalid); err != nil {
 			return err
 		}
-		bundle, err := s.vault.Decrypt(id, sealed)
-		if err != nil {
-			log.Printf("account %s: unable to backfill token fingerprint, re-login required", id)
-			continue
+		if invalid {
+			return errors.New("数据库关联检查失败，已取消升级")
 		}
-		fingerprints[id] = s.rtFingerprint(bundle)
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for id, fp := range fingerprints {
-		if _, err := tx.Exec(`UPDATE accounts SET rt_fingerprint=? WHERE id=?`, fp, id); err != nil {
-			return accountWriteError(err)
+		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version=%d", schemaVersion)); err != nil {
+			return err
 		}
 	}
 	return tx.Commit()
 }
-
-// migrateTenantPoolExpiry moves the legacy tenant-wide expiry onto each of the
-// tenant's pool bindings exactly once, so a time-limited customer does not
-// silently become permanent, and marks open grants inside a tenant pool as
-// pool-bound so they are reclaimed together with the entitlement.
-func migrateTenantPoolExpiry(tx *sql.Tx) error {
-	var done bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM meta WHERE key=?)`, tenantPoolExpiryMigrationKey).Scan(&done); err != nil || done {
-		return err
-	}
-	for _, stmt := range []string{
-		`UPDATE tenant_pools SET expires_at = (SELECT t.expires_at FROM tenants t WHERE t.id = tenant_pools.tenant_id)
-		 WHERE expires_at = 0 AND EXISTS(SELECT 1 FROM tenants t WHERE t.id = tenant_pools.tenant_id AND t.expires_at > 0)`,
-		`UPDATE tenants SET expires_at = 0 WHERE expires_at <> 0`,
-		`UPDATE grants SET via_pool = 1
-		 WHERE via_pool = 0 AND status IN ('active','standby','returning') AND EXISTS(
-			SELECT 1 FROM tenant_pools tp JOIN pool_accounts pa ON pa.pool_id = tp.pool_id
-			WHERE tp.tenant_id = grants.tenant_id AND pa.account_id = grants.account_id)`,
-		`INSERT INTO meta(key, value) VALUES('` + tenantPoolExpiryMigrationKey + `', X'31')`,
-	} {
-		if _, err := tx.Exec(stmt); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-const tenantPoolExpiryMigrationKey = "tenant_pool_expiry_migrated_v1"
 
 // ensureInstallationID returns this database's permanent 128-bit identity,
 // creating it on first use. It binds usage dedup keys and backups to this
@@ -985,9 +782,7 @@ type TenantPoolInput struct {
 }
 
 // TenantInput carries tenant settings. Tenants themselves never expire: each
-// pool binding carries its own expiry. Pools wins over PoolIDs when non-nil;
-// PoolIDs alone keeps the current expiry of retained pools (new ones are permanent).
-// Leaving both nil keeps the current bindings untouched on update.
+// pool binding carries its own expiry. A nil Pools leaves bindings untouched.
 type TenantInput struct {
 	UserKind            string
 	ExclusiveAutoSwitch *bool
@@ -999,7 +794,6 @@ type TenantInput struct {
 	MaxDevices          int
 	MaxSharedGrants     int
 	MaxLeases           int
-	PoolIDs             []string
 	Pools               []TenantPoolInput
 	Mode                *TenantModeConfig // nil keeps the stored access mode
 	// UnbindDigests maps each pool being unbound to the impact the
@@ -1009,28 +803,22 @@ type TenantInput struct {
 	// IsAdmin also grants web Admin Console access with this account's
 	// credentials. nil keeps the stored value on update (false on create).
 	IsAdmin *bool
+	// Insider takes part in trials: releases of the desktop client, and signing in
+	// to exclusive cards on their computer. nil keeps it.
+	Insider *bool
 }
 
 // poolBindings resolves the requested tenant pool bindings, or nil when unchanged.
-func (in TenantInput) poolBindings(current map[string]int64) ([]TenantPoolInput, error) {
-	var out []TenantPoolInput
-	switch {
-	case in.Pools != nil:
-		out = make([]TenantPoolInput, 0, len(in.Pools))
-		for _, p := range in.Pools {
-			if p.ExpiresAt < 0 {
-				return nil, fmt.Errorf("%w: 号池到期时间无效", ErrInvalid)
-			}
-			out = append(out, TenantPoolInput{PoolID: strings.TrimSpace(p.PoolID), ExpiresAt: p.ExpiresAt})
-		}
-	case in.PoolIDs != nil:
-		out = make([]TenantPoolInput, 0, len(in.PoolIDs))
-		for _, id := range in.PoolIDs {
-			id = strings.TrimSpace(id)
-			out = append(out, TenantPoolInput{PoolID: id, ExpiresAt: current[id]})
-		}
-	default:
+func (in TenantInput) poolBindings() ([]TenantPoolInput, error) {
+	if in.Pools == nil {
 		return nil, nil
+	}
+	out := make([]TenantPoolInput, 0, len(in.Pools))
+	for _, p := range in.Pools {
+		if p.ExpiresAt < 0 {
+			return nil, fmt.Errorf("%w: 号池到期时间无效", ErrInvalid)
+		}
+		out = append(out, TenantPoolInput{PoolID: strings.TrimSpace(p.PoolID), ExpiresAt: p.ExpiresAt})
 	}
 	seen := map[string]bool{}
 	for _, p := range out {
@@ -1061,8 +849,6 @@ func replaceTenantPoolsTx(tx *sql.Tx, tenantID string, pools []TenantPoolInput) 
 }
 
 // CreateTenant creates a tenant whose console login is username + password only.
-// The legacy key_hash column is filled with an unusable random placeholder so the
-// existing NOT NULL / UNIQUE schema stays compatible with deployed databases.
 func (s *Store) CreateTenant(in TenantInput, actor string) (string, error) {
 	name := strings.TrimSpace(in.Name)
 	if name == "" || len([]rune(name)) > 64 {
@@ -1094,7 +880,7 @@ func (s *Store) CreateTenant(in TenantInput, actor string) (string, error) {
 	if strings.TrimSpace(in.PlanName) == "" {
 		in.PlanName = "Standard"
 	}
-	pools, err := in.poolBindings(nil)
+	pools, err := in.poolBindings()
 	if err != nil {
 		return "", err
 	}
@@ -1108,9 +894,9 @@ func (s *Store) CreateTenant(in TenantInput, actor string) (string, error) {
 	defer tx.Rollback()
 
 	res, err := tx.Exec(
-		`INSERT INTO tenants(id, name, username, password_hash, key_hash, status, plan_name, max_devices, max_shared_grants, max_leases, expires_at, is_admin, created_at)
-		 VALUES(?,?,?,?,?,'active',?,?,?,?,0,?,?) ON CONFLICT(name) DO NOTHING`,
-		id, name, username, pwHash, HashSHA256("disabled:"+NewSecret()), strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, in.IsAdmin != nil && *in.IsAdmin, now,
+		`INSERT INTO tenants(id, name, username, password_hash, status, plan_name, max_devices, max_shared_grants, max_leases, is_admin, created_at)
+		 VALUES(?,?,?,?,'active',?,?,?,?,?,?) ON CONFLICT(name) DO NOTHING`,
+		id, name, username, pwHash, strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, in.IsAdmin != nil && *in.IsAdmin, now,
 	)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
@@ -1131,6 +917,9 @@ func (s *Store) CreateTenant(in TenantInput, actor string) (string, error) {
 		return "", err
 	}
 	if err := s.recordAuditTx(tx, id, actor, "创建租户", "tenant", id, fmt.Sprintf("%s (%s)", name, in.PlanName), now); err != nil {
+		return "", err
+	}
+	if err := s.setInsiderTx(tx, id, in.Insider, actor, now); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1205,7 +994,7 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	pools, err := in.poolBindings(current)
+	pools, err := in.poolBindings()
 	if err != nil {
 		return nil, err
 	}
@@ -1241,8 +1030,13 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	if in.IsAdmin != nil {
 		isAdmin = *in.IsAdmin
 	}
+	if isAdmin && !curAdmin {
+		if err := openOrderTx(tx, id); err != nil {
+			return nil, err
+		}
+	}
 	res, err := tx.Exec(
-		`UPDATE tenants SET name=?, username=?, password_hash=?, status=?, plan_name=?, max_devices=?, max_shared_grants=?, max_leases=?, expires_at=0, is_admin=?, key_version=CASE WHEN ?<>'' THEN key_version+1 ELSE key_version END WHERE id=?`,
+		`UPDATE tenants SET name=?, username=?, password_hash=?, status=?, plan_name=?, max_devices=?, max_shared_grants=?, max_leases=?, is_admin=?, key_version=CASE WHEN ?<>'' THEN key_version+1 ELSE key_version END WHERE id=?`,
 		name, username, pwHash, in.Status, strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, isAdmin, newPWHash, id,
 	)
 	if err != nil {
@@ -1329,6 +1123,9 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 		}
 	}
 	if err := s.recordAuditTx(tx, id, actor, "更新租户", "tenant", id, fmt.Sprintf("%s [%s]", name, in.Status), now); err != nil {
+		return nil, err
+	}
+	if err := s.setInsiderTx(tx, id, in.Insider, actor, now); err != nil {
 		return nil, err
 	}
 	if oldKind == UserKindExclusive || in.UserKind == UserKindExclusive {

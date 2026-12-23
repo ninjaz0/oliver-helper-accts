@@ -155,7 +155,7 @@ func newTestBridge(t *testing.T) (*Bridge, *fakeCore, *fakeHost) {
 	t.Helper()
 	core := newFakeCore()
 	host := &fakeHost{}
-	upd := newUpdateController(core, testRuntime, nil, nil)
+	upd := newUpdateController(&fakeWorld{}, newInstaller(t.TempDir()), testRuntime, nil)
 	return newBridge(core, host, upd, testRuntime), core, host
 }
 
@@ -228,9 +228,14 @@ func TestBridgeRejectsUnknownMethods(t *testing.T) {
 	}
 }
 
+// internalMethod: the pages never see passwords and links of a sign-in.
+func internalMethod(m string) bool {
+	return m == "hello" || m == "prepare_shutdown" || m == "prepare_update" || m == "set_update_lock" || strings.HasPrefix(m, "exclusive_login_")
+}
+
 func TestBridgeForwardsEveryCoreMethod(t *testing.T) {
 	for _, m := range agent.CoreMethods {
-		if m == "hello" || m == "prepare_shutdown" {
+		if internalMethod(m) {
 			if isBridgeMethod(m) {
 				t.Errorf("internal method %s exposed", m)
 			}
@@ -250,8 +255,8 @@ func TestBridgeForwardsEveryCoreMethod(t *testing.T) {
 	}
 	b, core, _ := newTestBridge(t)
 	for _, m := range agent.CoreMethods {
-		if m == "hello" || m == "prepare_shutdown" || m == "check_update" || m == "apply_update" {
-			continue // covered by TestBridgeUpdateParams
+		if internalMethod(m) {
+			continue
 		}
 		if _, err := bcall(t, b, m, `{"id":"x","n":1}`); err != nil {
 			t.Fatalf("%s: %v", m, err)
@@ -304,52 +309,40 @@ func TestBridgeCoreErrorsPassThrough(t *testing.T) {
 	}
 }
 
-func TestBridgeUpdateParams(t *testing.T) {
-	core := newFakeCore()
-	relaunched := 0
-	var states []updateState
-	upd := newUpdateController(core, testRuntime, func(s updateState) { states = append(states, s) }, func() { relaunched++ })
-	b := newBridge(core, &fakeHost{}, upd, testRuntime)
-
-	core.results["check_update"] = agent.UpdateCheckResult{Available: true, CanSelfUpdate: true, LatestVersion: "0.2.1", DownloadBytes: 1258291, IsIncremental: true}
-	if _, err := bcall(t, b, "check_update", ""); err != nil {
+func TestBridgeStartsNoHostingBeforeAnUpdate(t *testing.T) {
+	b, core, h := newTestBridge(t)
+	for m, params := range map[string]string{"prepare_update": "{}", "set_update_lock": `{"locked":false}`} {
+		if _, err := bcall(t, b, m, params); err == nil {
+			t.Fatal("a page can call", m)
+		}
+	}
+	world := b.updates.world.(*fakeWorld)
+	world.want = agent.UpdatePolicy{Build: 210, Required: true}
+	if err := b.updates.ask(t.Context(), false); err != nil {
 		t.Fatal(err)
 	}
-	var got map[string]any
-	if err := json.Unmarshal(core.last().params, &got); err != nil {
-		t.Fatal(err)
+	starts := map[string]string{
+		"connect": "", "set_hosting_intent": `{"intent":"session"}`, "switch_account": `{"source":"cloud","id":"g"}`,
+		"switch_account_if_match": `{"source":"cloud","id":"g"}`, "set_exclusive_current": `{"id":"c"}`,
+		"set_background_hosting": `{"enabled":true}`, "start_card_signin": `{"id":"c"}`,
 	}
-	want := map[string]any{"appPath": "/Applications/OliverACCTS.app", "currentVersion": "0.2.0", "currentBuild": 200.0, "hostPid": 4242.0}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("injected params = %v, want %v", got, want)
+	for m, params := range starts {
+		if _, err := bcall(t, b, m, params); !errors.Is(err, errUpdateFirst) {
+			t.Errorf("%s: %v", m, err)
+		}
 	}
-	st := upd.state()
-	if st.Phase != updAvailable || st.Title != "新版本 v0.2.1" || st.SizeText != "1.2 MB · 增量" || !st.CanSelfUpdate {
-		t.Errorf("state after check = %+v", st)
+	if len(core.methods()) != 0 || h.bg.Enabled {
+		t.Fatal(core.methods())
 	}
-
-	// Runtime identity cannot be changed from the webview.
-	if _, err := bcall(t, b, "check_update", `{"appPath":"/tmp/Other.app","currentBuild":7}`); err != nil {
-		t.Fatal(err)
-	}
-	_ = json.Unmarshal(core.last().params, &got)
-	if got["appPath"] != testRuntime.AppPath || got["currentBuild"] != 200.0 || got["currentVersion"] != "0.2.0" {
-		t.Errorf("runtime params overridden: %v", got)
-	}
-
-	core.results["apply_update"] = map[string]any{"ok": true, "relaunching": true, "version": "0.2.1"}
-	if _, err := bcall(t, b, "apply_update_now", ""); err != nil {
-		t.Fatal(err)
-	}
-	if core.last().method != "apply_update" || relaunched != 1 || upd.state().Phase != updRelaunching {
-		t.Errorf("apply: last=%s relaunched=%d state=%+v", core.last().method, relaunched, upd.state())
-	}
-	if len(states) == 0 {
-		t.Error("update_state was never broadcast")
-	}
-	// A second apply while relaunching is refused.
-	if _, err := bcall(t, b, "apply_update_now", ""); err == nil {
-		t.Error("apply while relaunching succeeded")
+	// Whatever gives an account back or leaves goes on working.
+	for m, params := range map[string]string{
+		"set_hosting_intent": `{"intent":"stopped"}`, "stop_hosting": "", "voluntary_return": "", "restore_personal": "", "logout": "",
+		"switch_account": `{"source":"personal","id":"p"}`, "set_background_hosting": `{"enabled":false}`, "retry_pending_return": "", "get_snapshot": "",
+		"export_diagnostics": "",
+	} {
+		if _, err := bcall(t, b, m, params); err != nil {
+			t.Errorf("%s: %v", m, err)
+		}
 	}
 }
 
@@ -607,7 +600,7 @@ func TestBridgeRejectsUntrustedLifecycleCalls(t *testing.T) {
 	if _, err := bcall(t, b, "update_preferences", `{"autoSendCrashReports":true}`); err == nil {
 		t.Fatal("untrusted window enabled automatic crash uploads")
 	}
-	for _, m := range []string{"set_background_hosting", "stop_hosting", "retry_pending_return", "set_hosting_intent", "apply_update", "apply_update_now", "quit_app"} {
+	for _, m := range []string{"set_background_hosting", "stop_hosting", "retry_pending_return", "set_hosting_intent", "apply_update_now", "quit_app"} {
 		if _, err := bcall(t, b, m, `{"enabled":true}`); err == nil {
 			t.Fatal(m)
 		}
@@ -627,7 +620,7 @@ func (readOnlyPeer) Snapshot() agent.LocalSnapshot {
 func TestReadOnlyBlocksAgentWritesAndUpdates(t *testing.T) {
 	b, c, h := newTestBridge(t)
 	b.core = readOnlyPeer{c}
-	for _, method := range []string{"stop_hosting", "retry_pending_return", "set_background_hosting", "set_hosting_intent", "check_update", "apply_update", "check_update_now", "apply_update_now", "resolve_conflict", "switch_account", "update_preferences"} {
+	for _, method := range []string{"stop_hosting", "retry_pending_return", "set_background_hosting", "set_hosting_intent", "check_update_now", "apply_update_now", "resolve_conflict", "switch_account", "update_preferences"} {
 		if _, err := bcall(t, b, method, `{"enabled":true}`); err == nil {
 			t.Fatalf("accepted %s", method)
 		}
@@ -884,7 +877,7 @@ func TestSnapshotRevisionPrecedesInterleavedPush(t *testing.T) {
 func TestFreshDesktopServerTarget(t *testing.T) {
 	t.Setenv("OLIVER_ACCTS_SERVER_URL", "")
 	dir := t.TempDir()
-	core, err := agent.NewCore(dir, "", []string{dir + "/home"})
+	core, err := agent.NewCore(dir, []string{dir + "/home"})
 	if err != nil {
 		t.Fatal(err)
 	}

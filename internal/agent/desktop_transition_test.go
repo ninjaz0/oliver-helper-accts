@@ -225,7 +225,16 @@ func TestRC1BusyMigrationRetainsOwnershipAndIntent(t *testing.T) {
 			if s.Lifecycle.Intent != "stopped" || s.ConnectionState == "online" {
 				t.Fatal("automatic activation after stop")
 			}
-			if kind == "edited" || kind == "conflict" {
+			if kind == "edited" {
+				// The person has signed in meanwhile. ChatGPT is not disturbed.
+				if len(s.Lifecycle.Conflicts) > 0 || app.quits.Load() != 0 {
+					t.Fatal("did not leave it to the person", s.Lifecycle.Conflicts, app.quits.Load())
+				}
+				wantFile(t, auth, before)
+				wantAbsent(t, filepath.Join(h, managedMarkerFile))
+				return
+			}
+			if kind == "conflict" {
 				if len(s.Lifecycle.Conflicts) == 0 || app.quits.Load() != 0 {
 					t.Fatal("disturbed a real conflict")
 				}
@@ -320,7 +329,7 @@ func TestIdleInspectionDoesNotPersistOrDisplayLegacyBusy(t *testing.T) {
 	file := filepath.Join(c.stateDir, "lifecycle.json")
 	saveFixture(t, file, l)
 	before := readTestFile(t, file)
-	s := inspectionCore(c.stateDir, "", []string{h}).snapshot(nil)
+	s := inspectionCore(c.stateDir, []string{h}).snapshot(nil)
 	if len(s.Lifecycle.Conflicts) != 0 || s.Lifecycle.DesktopPhase != "" {
 		t.Fatal("idle client blocked by old process flag")
 	}
@@ -427,6 +436,87 @@ func TestReplacementWaitsOnlyOneDeliveryTimeout(t *testing.T) {
 	s := v2Stream{core: c, d: c.daemon, conn: conn, verified: hub.ServerMessage{GrantID: "next", Mode: "share"}}
 	if err = s.active(ctx); !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 		t.Fatal("missing delivery retained displaced login", err)
+	}
+}
+
+type startingDesktop struct {
+	controlledDesktop
+	since time.Time
+	looks atomic.Int32
+}
+
+func (a *startingDesktop) Starting() time.Duration {
+	a.looks.Add(1)
+	if !a.running.Load() {
+		return 0
+	}
+	return stillStarting(a.since)
+}
+
+// ChatGPT stays open behind an error message if it has to quit while it is
+// still starting. A change waits for that, and leaves it alone if the user
+// decides otherwise in the meantime.
+func TestStartingDesktopIsNotAskedToQuit(t *testing.T) {
+	for _, kind := range []string{"starts", "stopped", "closed", "legacy"} {
+		t.Run(kind, func(t *testing.T) {
+			c, _ := newTestCore(t)
+			c.life = emptyLife()
+			c.runCtx, c.ready = t.Context(), true
+			app := &startingDesktop{since: time.Now().Add(300*time.Millisecond - desktopStart)}
+			app.running.Store(true)
+			c.Desktop = NewDesktopManager(app)
+			c.DesktopRunning = app.running.Load
+			var asked time.Time
+			app.onQuit = func() { asked = time.Now() }
+			if kind == "legacy" {
+				if err := c.Desktop.Run(true, func() error { return nil }); err != nil || app.quits.Load() != 1 || time.Since(app.since) < desktopStart {
+					t.Fatal("did not wait:", err, app.quits.Load())
+				}
+				return
+			}
+			if kind != "starts" {
+				app.since = time.Now()
+				go func() {
+					for app.looks.Load() < 2 {
+						time.Sleep(time.Millisecond)
+					}
+					if kind == "closed" {
+						app.running.Store(false)
+						return
+					}
+					c.lifeMu.Lock()
+					c.life.Epoch++
+					c.lifeMu.Unlock()
+				}()
+			}
+			begin := time.Now()
+			c.lifeMu.Lock()
+			finish, err := c.enterDesktopLocked(t.Context(), "personal", true)
+			if err == nil {
+				finish()
+			}
+			c.lifeMu.Unlock()
+			switch kind {
+			case "starts":
+				if err != nil || app.quits.Load() != 1 || asked.Sub(app.since) < desktopStart {
+					t.Fatal("asked too early:", err, app.quits.Load(), asked.Sub(app.since))
+				}
+			case "closed":
+				if err != nil || app.opens.Load() != 0 {
+					t.Fatal("the user closed it in the meantime:", err, app.opens.Load())
+				}
+			case "stopped":
+				if !errors.Is(err, context.Canceled) || app.quits.Load() != 0 || len(c.desk.pending) != 0 || c.desk.phase != "" {
+					t.Fatal("restarted an app for nothing:", err, app.quits.Load(), c.desk.phase)
+				}
+			}
+			if kind != "starts" && time.Since(begin) > desktopStart/2 {
+				t.Fatal("waited on after the change was over")
+			}
+		})
+	}
+	if stillStarting(time.Now().Add(time.Hour)) != 0 || stillStarting(time.Now().Add(-desktopStart)) != 0 {
+		t.Fatal("waits for an app that has long been open")
 	}
 }
 
@@ -610,70 +700,6 @@ func TestStreamV2PreservesConfirmExpiredAcrossChecks(t *testing.T) {
 	})
 }
 
-// Regression for Round 2 #5: legacy CLI Daemon must never ignore desktopRun()
-// errors or report Wiped=true / ReturnWiped=true when Windows refuses to quit.
-func TestLegacyCLIDaemonChecksDesktopRunError(t *testing.T) {
-	t.Run("wipe", func(t *testing.T) {
-		c, h := managedShare(t, "")
-		app := &controlledDesktop{refuse: true}
-		app.running.Store(true)
-		d := c.daemon
-		d.Desktop = NewDesktopManager(app)
-		auth := filepath.Join(h, "auth.json")
-		managed := readTestFile(t, auth)
-
-		ack := d.wipe(hub.ServerMessage{Type: "wipe", GrantID: "g", Reason: "revoked"})
-		if ack.Wiped || ack.OK || ack.Error == "" {
-			t.Fatalf("wipe reported success when desktop refused quit: %+v", ack)
-		}
-		if d.CurrentState().GrantID != "g" {
-			t.Fatalf("wipe cleared local state after desktop refusal: %+v", d.CurrentState())
-		}
-		wantFile(t, auth, managed)
-	})
-
-	t.Run("heartbeat_no_grant", func(t *testing.T) {
-		c, h := managedShare(t, "")
-		app := &controlledDesktop{refuse: true}
-		app.running.Store(true)
-		d := c.daemon
-		d.Desktop = NewDesktopManager(app)
-		auth := filepath.Join(h, "auth.json")
-		managed := readTestFile(t, auth)
-
-		d.mu.Lock()
-		d.handleHeartbeatAckLocked(hub.ServerMessage{Type: "heartbeat_ack", GrantID: ""})
-		d.mu.Unlock()
-		if d.CurrentState().GrantID != "g" {
-			t.Fatalf("heartbeat no-grant cleared local state after desktop refusal: %+v", d.CurrentState())
-		}
-		wantFile(t, auth, managed)
-	})
-
-	t.Run("wipeForReturn", func(t *testing.T) {
-		c, h := newTestCore(t)
-		h = resolveHome(h)
-		writeTestFile(t, filepath.Join(h, "auth.json"), personalLogin)
-		applyTestGrant(t, c.daemon.Writer, "g-lease", "lease")
-		d := c.daemon
-		d.state = LocalState{GrantID: "g-lease", AccountID: "account", Mode: "lease", Generation: 42, LastRTHash: hashToken("real-refresh")}
-		app := &controlledDesktop{refuse: true}
-		app.running.Store(true)
-		d.Desktop = NewDesktopManager(app)
-		auth := filepath.Join(h, "auth.json")
-		managed := readTestFile(t, auth)
-
-		newer, err := d.wipeForReturn(42)
-		if !errors.Is(err, errDesktopBusy) || newer != nil {
-			t.Fatalf("wipeForReturn = (%v, %v), want (nil, errDesktopBusy)", newer, err)
-		}
-		if d.CurrentState().ReturnWiped {
-			t.Fatal("wipeForReturn marked ReturnWiped=true despite desktop refusal")
-		}
-		wantFile(t, auth, managed)
-	})
-}
-
 // stateServer answers the grant list request with whatever answer returns.
 func stateServer(t *testing.T, c *Core, answer func(w http.ResponseWriter)) {
 	t.Helper()
@@ -805,23 +831,56 @@ func TestNewerTermByServerTime(t *testing.T) {
 	at := func(sec float64) time.Time { return base.Add(time.Duration(sec * float64(time.Second))) }
 	for _, tc := range []struct {
 		name           string
-		sent, answered float64 // the list, the decision is sent at 15 and made in second 15
+		sent, answered float64 // the list, the decision is sent at 15
+		made           float64 // the decision, by the clock of the server
 		end            float64
 	}{
-		{"asked before, made after", 14, 17, 3600},
-		{"asked after, made after", 16, 17, 3600},
-		{"asked after, made before", 16, 13, 20}, // the server set its clock
-		{"same second, asked after", 15.2, 15.4, 3600},
-		{"same second, asked before", 14.9, 15.4, 20},
+		{"asked before, made after", 14, 17, 15, 3600},
+		{"asked after, made after", 16, 17, 15, 3600},
+		{"asked after, made before", 16, 13, 15, 20}, // the server set its clock
+		// The two crossed on their way, both made within the same second.
+		{"same second, asked after, made before", 15.2, 15.4, 15.6, 20},
+		{"same second, asked before, made after", 14.9, 15.8, 15.6, 3600},
+		{"same moment, asked after", 15.2, 15.6, 15.6, 3600},
+		{"same moment, asked before", 14.9, 15.6, 15.6, 20},
+		// A server that only tells the second.
+		{"same second, asked after", 15.2, 15.4, 15, 3600},
+		{"same second, asked before", 14.9, 15.4, 15, 20},
 	} {
 		c, _ := managedShare(t, "")
 		c.cloudGrants = []store.DeviceGrantView{{ID: "g", Status: "active", EndsAt: at(3600).UTC().Format(time.RFC3339)}}
 		c.listServerTime, c.listSent = at(tc.answered), sentAt{at(tc.sent), at(tc.sent)}
-		a := &confirmation{grantID: "g", sent: sentAt{at(15), at(15)}, serverTime: at(15), serverEndsAt: at(20)}
+		a, err := confirmed(hub.ServerMessage{ConnID: 1, ReqID: "r", GrantID: "g", Decision: "active", Mode: "lease",
+			ServerTime: at(tc.made).UTC().Format(time.RFC3339Nano), EndsAt: at(20).UTC().Format(time.RFC3339)}, sentAt{at(15), at(15)})
+		if err != nil {
+			t.Fatal(err)
+		}
 		ended := func(sec float64) bool { return c.grantEndedLocked(a, sentAt{at(sec), at(sec)}) }
 		if ended(tc.end-4) || !ended(tc.end+4) {
 			t.Error(tc.name, "does not end at", tc.end)
 		}
+	}
+}
+
+func TestDecisionAtFirstMillisecond(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Second)
+	c, _ := managedShare(t, "")
+	c.listServerTime = base.Add(time.Millisecond)
+	c.listSent = sentAt{base, base}
+	m := hub.ServerMessage{ConnID: 1, ReqID: "r", Decision: "active", ServerTime: base.Format(time.RFC3339)}
+	send := sentAt{base.Add(time.Millisecond), base.Add(time.Millisecond)}
+	old, err := confirmed(m, send)
+	if err != nil || c.listNewerLocked(old) {
+		t.Fatal("legacy second", err)
+	}
+	m.ServerTime = base.Format("2006-01-02T15:04:05.000Z07:00")
+	next, err := confirmed(m, send)
+	if err != nil || !c.listNewerLocked(next) {
+		t.Fatal("lost .000 precision", err)
+	}
+	old.supersede(next)
+	if !c.listNewerLocked(old) {
+		t.Fatal("lost precision after supersede")
 	}
 }
 
@@ -1185,6 +1244,45 @@ func TestRetriedPromotionKeepsTheTarget(t *testing.T) {
 		app.lingers.Store(false)
 		if err := promote(); err != nil || (c.life.TargetGrant == nil) != other {
 			t.Fatal(other, err, c.life.TargetGrant)
+		}
+	}
+}
+
+// The system refuses to start the background service, and the person tries again.
+// That is another session, and what the first one handed over is only on disk.
+func TestRetriedBackgroundKeepsTheTarget(t *testing.T) {
+	for _, device := range []string{"dev", "another"} {
+		c, home := newTestCore(t)
+		configureLife(t, c, "https://example.test")
+		l := emptyLife()
+		l.Intent = "auto"
+		l.TargetGrant = &TargetGrant{"https://example.test", "ten", device, "g", "share"}
+		saveFixture(t, filepath.Join(c.stateDir, "lifecycle.json"), l)
+		for range 3 {
+			next, err := NewCore(c.stateDir, []string{home})
+			if err != nil {
+				t.Fatal(err)
+			}
+			next.HostMode = "session"
+			next.parent.Store(true)
+			stop := startCore(t, next)
+			if _, err := next.Call(t.Context(), "set_hosting_intent", json.RawMessage(`{"intent":"auto"}`)); err != nil {
+				t.Fatal(err)
+			}
+			stop()
+		}
+		kept, err := loadLifecycle(c.stateDir)
+		if err != nil || kept.Intent != "auto" || (kept.TargetGrant != nil) != (device == "dev") {
+			t.Fatalf("%s: %+v %v", device, kept.TargetGrant, err)
+		}
+		// Only then the background goes on with the account.
+		service, err := NewCore(c.stateDir, []string{home})
+		if err != nil {
+			t.Fatal(err)
+		}
+		service.HostMode, service.life = "background", kept
+		if service.canResume(service.cfg) != (device == "dev") {
+			t.Fatal(device, "resumes wrongly")
 		}
 	}
 }

@@ -143,7 +143,7 @@ func (s *Store) BudgetDeviceReport(device, state string) error {
 	// or hide a failed one from the administrator.
 	_, err := s.db.Exec(`INSERT INTO budget_devices(device_id,reported_at,health,healthy_at)
        VALUES(?1,?2,?3,CASE WHEN ?3='active' AND EXISTS (
-         SELECT 1 FROM grants WHERE device_id=?1 AND kind='share' AND status='active'
+         SELECT 1 FROM grants WHERE device_id=?1 AND kind='share' AND rental=0 AND status='active'
            AND last_push_at>0 AND (ends_at=0 OR ends_at>?2)) THEN ?2 ELSE 0 END)
        ON CONFLICT(device_id) DO UPDATE SET
          reported_at=CASE WHEN ?3 IN ('partial','degraded') AND health IN ('partial','degraded')
@@ -164,7 +164,7 @@ type BudgetStartupFailure struct {
 // grant is gone. Reconnecting never grants a fresh three-minute interval.
 const failedBudgetStartup = ` FROM budget_devices b JOIN devices d ON d.id=b.device_id
 	WHERE d.status='active' AND b.first_at>0 AND b.first_at+180<=?1 AND (b.healthy_at<b.first_at OR b.healthy_at+420<=?1)
-	AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.device_id=d.id AND g.kind='share'
+	AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.device_id=d.id AND g.kind='share' AND g.rental=0
 		AND g.status='active' AND g.last_push_at>0)`
 
 func (s *Store) FailedBudgetStarts(tenant string) ([]BudgetStartupFailure, error) {
@@ -244,9 +244,10 @@ func grantBudgetGate(q BudgetQuery, gid, device string, now int64, heartbeat boo
 	var tenant, account, kind string
 	var pinned sql.NullString
 	var pushed int64
-	err := q.QueryRow(`SELECT g.tenant_id,g.account_id,g.kind,g.last_push_at,(SELECT pool_id FROM budget_coverage WHERE grant_id=g.id ORDER BY id DESC LIMIT 1)
-		FROM grants g WHERE g.id=? AND g.device_id=?`, gid, device).Scan(&tenant, &account, &kind, &pushed, &pinned)
-	if err != nil || kind != GrantShare || IsExclusiveID(account) {
+	var rental bool
+	err := q.QueryRow(`SELECT g.tenant_id,g.account_id,g.kind,g.rental,g.last_push_at,(SELECT pool_id FROM budget_coverage WHERE grant_id=g.id ORDER BY id DESC LIMIT 1)
+		FROM grants g WHERE g.id=? AND g.device_id=?`, gid, device).Scan(&tenant, &account, &kind, &rental, &pushed, &pinned)
+	if err != nil || kind != GrantShare || rental || IsExclusiveID(account) {
 		return false, 0, err
 	}
 	applies, deadline, err := budgetGate(q, tenant, account, now, heartbeat)
@@ -296,9 +297,15 @@ func (s *Store) BudgetConfirmation(device, gid string, seq int64, heartbeat bool
 }
 
 func (s *Store) CanResumeBudget(tenant, device, id string) bool {
+	// The period may end while this check waits for the database.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false
+	}
+	defer tx.Rollback()
 	var ok bool
 	now := s.Now().Unix()
-	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM budget_rules b JOIN tenants t ON t.id=b.tenant_id
+	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM budget_rules b JOIN tenants t ON t.id=b.tenant_id
       JOIN tenant_pools tp ON tp.tenant_id=t.id AND tp.pool_id=b.target_id
       JOIN budget_resumes r ON r.rule_id=b.id AND r.start_ms=b.start_ms
       JOIN devices d ON d.id=r.device_id AND d.tenant_id=t.id AND d.status='active' AND d.dispatch_enabled=1

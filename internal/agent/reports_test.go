@@ -1,12 +1,12 @@
 package agent
 
 import (
-	"crypto/tls"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -522,22 +522,42 @@ func TestRateLimitIsNotOffline(t *testing.T) {
 	}
 }
 
-func TestAnonymousReportTLSAndSplitDestination(t *testing.T) {
-	c, _ := newTestCore(t)
-	gw := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Error("unexpected anonymous request to private gateway")
-	}))
-	gw.TLS = &tls.Config{ClientAuth: tls.RequireAnyClientCert}
-	gw.StartTLS()
-	defer gw.Close()
-	c.cfg.ServerURL = gw.URL
-	c.cfg.CAPath = filepath.Join(c.stateDir, "ca.pem")
-	writeTestFile(t, c.cfg.CAPath, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: gw.Certificate().Raw})))
-	p := ReportParams{Kind: "manual", Category: "other"}
-	t.Setenv("OLIVER_ACCTS_REPORT_URL", "")
-	if _, err := c.reports.Call(t.Context(), "submit_report", p); !errors.Is(err, errReportTLS) {
-		t.Fatalf("expected TLS configuration error, got %v", err)
+// The client itself refuses the certificate, so nothing about the report leaves
+// the computer and waiting would not help.
+func TestAnonymousReportNeedsATrustedServer(t *testing.T) {
+	other, _ := simCert()
+	for _, ca := range []string{"", string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: other.Certificate[0]}))} {
+		c, _ := newTestCore(t)
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			t.Error("sent to a server that is not trusted")
+		}))
+		srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+		srv.StartTLS()
+		defer srv.Close()
+		t.Setenv("OLIVER_ACCTS_REPORT_URL", "")
+		c.cfg.ServerURL = srv.URL
+		if ca != "" {
+			c.cfg.CAPath = filepath.Join(c.stateDir, "ca.pem")
+			writeTestFile(t, c.cfg.CAPath, ca)
+		}
+		if _, err := c.reports.Call(t.Context(), "submit_report", ReportParams{Kind: "manual", Category: "other"}); !errors.Is(err, errReportTLS) {
+			t.Fatalf("expected TLS configuration error, got %v", err)
+		}
+		v, err := c.reports.manage("get_report_outbox", ReportParams{})
+		if err != nil || v.(ReportOutbox).Used != 0 || len(v.(ReportOutbox).Queued) != 0 {
+			t.Fatal(v, err)
+		}
 	}
+}
+
+func TestAnonymousReportGoesToItsOwnServer(t *testing.T) {
+	c, _ := newTestCore(t)
+	main := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("sent to the main server")
+	}))
+	defer main.Close()
+	c.cfg.ServerURL = main.URL
+	p := ReportParams{Kind: "manual", Category: "other"}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "" || r.URL.Path != "/agent/v1/reports" {
 			t.Error("unexpected report request")

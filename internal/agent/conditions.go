@@ -78,7 +78,7 @@ func (c *Core) requireUnbound() error {
 	if c.life.PendingReturn != nil || c.life.TargetGrant != nil || c.life.Op != nil || len(c.life.Conflicts) > 0 || pending || st.GrantID != "" || cfg.DeviceID != "" || cfg.TenantID != "" || cfg.Username != "" {
 		return errors.New("本机已绑定或有待清理事务，请先退出并完成清理")
 	}
-	for _, path := range []string{c.tokenPath, c.identityPath, c.identityPath + ".pending", c.identityPath + ".pending.json", d.offlineParkPath()} {
+	for _, path := range []string{c.tokenPath, d.offlineParkPath()} {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 			return errors.New("本机仍有身份材料，请先核实并退出清理")
 		}

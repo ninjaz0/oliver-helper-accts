@@ -234,7 +234,7 @@ export function renderPortalBudgets(res, context) {
   if (!own.length) return '';
   const rows = own.map(b => renderBudget(b, { name: portalLabel(b, context), clock: context.clock }));
   return `<div class="panel__head">
-    <div><h2 class="panel__title">我的 A 模式额度</h2>
+    <div><h2 class="panel__title">我的个人额度</h2>
     <div class="panel__sub">所有设备合计。池额度与单号额度同时适用时，须分别满足各项执行规则。池内换号保留池余额。时间均为北京时间。</div></div>
   </div>
   ${res.enabled === false ? '<p class="budget-notice">用量采集已暂停，下方为最近一次核对结果。</p>' : ''}

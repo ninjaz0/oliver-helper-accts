@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 const source = readFileSync(new URL('../frontend/settings.js', import.meta.url), 'utf8');
+const shared = readFileSync(new URL('../frontend/ui.js', import.meta.url), 'utf8');
+const leaveNote = new Function(shared.match(/const leaveNote = [\s\S]*?;\n/)[0] + 'return leaveNote;')();
 
 // The page builds itself on import, so take only these functions out of it.
 function page(restoreRestartsDesktop, answer) {
@@ -26,9 +28,9 @@ function page(restoreRestartsDesktop, answer) {
     async refresh() { session.view = { restoreRestartsDesktop: session.started }; },
   };
   const key = s => s?.homesVersion;
-  const fns = new Function('session', 'confirmDialog', 'op', 'call', 'notices', 'S', 'render', 'identityKey', 'confirmationKey',
+  const fns = new Function('session', 'confirmDialog', 'op', 'call', 'notices', 'S', 'render', 'identityKey', 'confirmationKey', 'leaveNote',
     source.slice(from, to) + source.slice(logout, logoutEnd) + '; return { changeHomes, addHome, doRestore, doLogout };')(
-    session, async (d) => { asked.push(d.body); return typeof answer === 'function' ? answer(session, asked.length) : answer; }, (_, run) => run(), call, { error() {}, info() {} }, {}, () => {}, key, key);
+    session, async (d) => { asked.push(d.body); return typeof answer === 'function' ? answer(session, asked.length) : answer; }, (_, run) => run(), call, { error() {}, info() {} }, {}, () => {}, key, key, leaveNote);
   return { ...fns, session, asked, calls,
     changes: () => calls.filter(([m]) => m === 'set_codex_homes_if_match').map(([, homes, version]) => [homes, version]) };
 }
@@ -71,6 +73,18 @@ test('restoring the original login says it as well', async () => {
   await harmless.doRestore();
   assert.doesNotMatch(harmless.asked[0], /中断/);
   assert.deepEqual(harmless.calls.map(([m]) => m), ['restore_personal']);
+});
+
+test('leaving a rented account says that it becomes free', async () => {
+  for (const run of [(p) => p.doRestore(), (p) => p.doLogout()]) {
+    const rented = page(false, false);
+    rented.session.refresh = async () => {};
+    rented.session.view = { hasActiveRental: true };
+    await run(rented);
+    assert.match(rented.asked[0], /会空出来/);
+  }
+  assert.equal(leaveNote({ hasActiveShare: true }), '');
+  assert.match(leaveNote({ hasActiveLease: true, hasActiveRental: true }), /先归还/);
 });
 
 const whileOpen = {

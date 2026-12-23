@@ -6,172 +6,24 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
-// --- Enrollment Codes & Devices ---
-
-// CreateEnrollmentCode creates a 10-minute one-time code for enrolling a device under tenantID.
-func (s *Store) CreateEnrollmentCode(tenantID, label, actor string) (rawCode string, expiresAt int64, err error) {
-	now := s.now().Unix()
-	expiresAt = now + 600
-	raw := strings.ToUpper(NewSecret()[:16])
-	rawCode = fmt.Sprintf("%s-%s-%s-%s", raw[0:4], raw[4:8], raw[8:12], raw[12:16])
-
-	tx, err := s.db.Begin()
-	if err != nil {
-		return "", 0, err
-	}
-	defer tx.Rollback()
-
-	var status string
-	if err := tx.QueryRow(`SELECT status FROM tenants WHERE id=?`, tenantID).Scan(&status); errors.Is(err, sql.ErrNoRows) {
-		return "", 0, ErrNotFound
-	} else if err != nil {
-		return "", 0, err
-	}
-	if status != "active" {
-		return "", 0, fmt.Errorf("%w: 租户已暂停，无法发放注册码", ErrForbidden)
-	}
-	if _, err := tx.Exec(`DELETE FROM enrollment_codes WHERE expires_at <= ?`, now); err != nil {
-		return "", 0, err
-	}
-	if _, err := tx.Exec(
-		`INSERT INTO enrollment_codes(code_hash, tenant_id, label, expires_at, created_at) VALUES(?,?,?,?,?)`,
-		HashSHA256(normalizeCode(rawCode)), tenantID, strings.TrimSpace(label), expiresAt, now,
-	); err != nil {
-		return "", 0, err
-	}
-	if err := s.recordAuditTx(tx, tenantID, actor, "生成设备注册码", "tenant", tenantID, "有效期 10 分钟", now); err != nil {
-		return "", 0, err
-	}
-	return rawCode, expiresAt, tx.Commit()
-}
-
-func normalizeCode(code string) string {
-	return strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(code), "-", ""))
-}
-
-// RegisterDevice consumes a one-time enrollment code and binds a device certificate fingerprint.
-func (s *Store) RegisterDevice(code, name, osName, arch, hostname string, appInfo AppInfo, certFingerprint string) (Device, string, error) {
-	name = strings.TrimSpace(name)
-	if name == "" || len([]rune(name)) > 64 {
-		return Device{}, "", fmt.Errorf("%w: 设备名称需为 1-64 个字符", ErrInvalid)
-	}
-	if certFingerprint == "" {
-		return Device{}, "", fmt.Errorf("%w: 缺少设备证书指纹", ErrInvalid)
-	}
-	now := s.now().Unix()
-	appRaw, _ := json.Marshal(appInfo)
-
-	tx, err := s.db.Begin()
-	if err != nil {
-		return Device{}, "", err
-	}
-	defer tx.Rollback()
-
-	if _, err := tx.Exec(`DELETE FROM enrollment_codes WHERE expires_at <= ?`, now); err != nil {
-		return Device{}, "", err
-	}
-	var revokedCert bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM revoked_certs WHERE fingerprint = ?)`, certFingerprint).Scan(&revokedCert); err != nil {
-		return Device{}, "", err
-	}
-	if revokedCert {
-		return Device{}, "", fmt.Errorf("%w: 该设备证书已被永久吊销，请重新生成设备密钥", ErrForbidden)
-	}
-	var exists bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM devices WHERE cert_fingerprint = ?)`, certFingerprint).Scan(&exists); err != nil {
-		return Device{}, "", err
-	}
-	if exists {
-		return Device{}, "", fmt.Errorf("%w: 该设备证书已注册", ErrConflict)
-	}
-
-	var tenantID string
-	err = tx.QueryRow(`DELETE FROM enrollment_codes WHERE code_hash = ? AND expires_at > ? RETURNING tenant_id`,
-		HashSHA256(normalizeCode(code)), now).Scan(&tenantID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Device{}, "", fmt.Errorf("%w: 注册码无效、已使用或已过期", ErrInvalid)
-	}
-	if err != nil {
-		return Device{}, "", err
-	}
-
-	var tenantName, tenantStatus string
-	var maxDevices int
-	if err := tx.QueryRow(`SELECT name, status, max_devices FROM tenants WHERE id=?`, tenantID).
-		Scan(&tenantName, &tenantStatus, &maxDevices); err != nil {
-		return Device{}, "", err
-	}
-	if tenantStatus != "active" {
-		return Device{}, "", fmt.Errorf("%w: 租户已暂停", ErrForbidden)
-	}
-	var activeDevices int
-	if err := tx.QueryRow(`SELECT count(*) FROM devices WHERE tenant_id=? AND status='active'`, tenantID).Scan(&activeDevices); err != nil {
-		return Device{}, "", err
-	}
-	if activeDevices >= maxDevices {
-		return Device{}, "", fmt.Errorf("%w: 已达到租户最大设备数上限 (%d)", ErrConflict, maxDevices)
-	}
-
-	dev := Device{
-		ID:              NewID("dev"),
-		TenantID:        tenantID,
-		Name:            name,
-		OS:              strings.TrimSpace(osName),
-		Arch:            strings.TrimSpace(arch),
-		Hostname:        strings.TrimSpace(hostname),
-		AppInfoJSON:     string(appRaw),
-		CertFingerprint: certFingerprint,
-		Status:          "active",
-		ProtocolVersion: 1,
-		DispatchEnabled: true,
-		LastSeenAt:      now,
-		CreatedAt:       now,
-	}
-	if _, err := tx.Exec(
-		`INSERT INTO devices(id, tenant_id, name, os, arch, hostname, app_info_json, cert_fingerprint, status, last_seen_at, created_at)
-		 VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-		dev.ID, dev.TenantID, dev.Name, dev.OS, dev.Arch, dev.Hostname, dev.AppInfoJSON, dev.CertFingerprint, dev.Status, dev.LastSeenAt, dev.CreatedAt,
-	); err != nil {
-		return Device{}, "", err
-	}
-	if err := s.recordAuditTx(tx, tenantID, DeviceOwner(dev.ID), "登记设备", "device", dev.ID, fmt.Sprintf("%s (%s/%s)", dev.Name, dev.OS, dev.Arch), now); err != nil {
-		return Device{}, "", err
-	}
-	return dev, tenantName, tx.Commit()
-}
-
-// LookupActiveDeviceByCert finds an active (non-revoked) device by its pinned cert fingerprint.
-func (s *Store) LookupActiveDeviceByCert(certFingerprint string) (Device, error) {
-	var d Device
-	var fp, th sql.NullString
-	err := s.db.QueryRow(
-		`SELECT id, tenant_id, name, os, arch, hostname, app_info_json, cert_fingerprint, token_hash, grant_seq, status, last_seen_at, created_at, protocol_version, device_seq, dispatch_enabled,cert_issued_at,cert_expires_at
-		 FROM devices WHERE cert_fingerprint = ? AND status = 'active'`, certFingerprint,
-	).Scan(&d.ID, &d.TenantID, &d.Name, &d.OS, &d.Arch, &d.Hostname, &d.AppInfoJSON, &fp, &th, &d.GrantSeq, &d.Status, &d.LastSeenAt, &d.CreatedAt, &d.ProtocolVersion, &d.DeviceSeq, &d.DispatchEnabled, &d.CertIssuedAt, &d.CertExpiresAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return d, ErrNotFound
-	}
-	d.CertFingerprint = fp.String
-	d.TokenHash = th.String
-	return d, err
-}
+// --- Devices ---
 
 // LookupActiveDeviceByTokenHash finds an active (non-revoked) device by its Bearer token hash.
 func (s *Store) LookupActiveDeviceByTokenHash(tokenHash string) (Device, error) {
 	var d Device
-	var fp, th sql.NullString
+	var th sql.NullString
 	err := s.db.QueryRow(
-		`SELECT id, tenant_id, name, os, arch, hostname, app_info_json, cert_fingerprint, token_hash, grant_seq, status, last_seen_at, created_at, protocol_version, device_seq, dispatch_enabled,cert_issued_at,cert_expires_at
+		`SELECT id, tenant_id, name, os, arch, hostname, app_info_json, token_hash, grant_seq, status, last_seen_at, created_at, device_seq, dispatch_enabled
 		 FROM devices WHERE token_hash = ? AND status = 'active'`, tokenHash,
-	).Scan(&d.ID, &d.TenantID, &d.Name, &d.OS, &d.Arch, &d.Hostname, &d.AppInfoJSON, &fp, &th, &d.GrantSeq, &d.Status, &d.LastSeenAt, &d.CreatedAt, &d.ProtocolVersion, &d.DeviceSeq, &d.DispatchEnabled, &d.CertIssuedAt, &d.CertExpiresAt)
+	).Scan(&d.ID, &d.TenantID, &d.Name, &d.OS, &d.Arch, &d.Hostname, &d.AppInfoJSON, &th, &d.GrantSeq, &d.Status, &d.LastSeenAt, &d.CreatedAt, &d.DeviceSeq, &d.DispatchEnabled)
 	if errors.Is(err, sql.ErrNoRows) {
 		return d, ErrNotFound
 	}
-	d.CertFingerprint = fp.String
 	d.TokenHash = th.String
 	return d, err
 }
@@ -182,22 +34,9 @@ func (s *Store) LoginDevice(username, password, name, osName, arch, hostname str
 	if u == "" || password == "" {
 		return Device{}, "", "", fmt.Errorf("%w: 请输入账号和密码", ErrInvalid)
 	}
-	name = strings.TrimSpace(name)
-	if name == "" {
-		name = strings.TrimSpace(hostname)
-	}
-	if name == "" {
-		name = "Mac"
-	}
-	if len([]rune(name)) > 64 {
-		name = string([]rune(name)[:64])
-	}
-	now := s.now().Unix()
-	appRaw, _ := json.Marshal(appInfo)
-
 	// Verify password outside write transaction so PBKDF2 does not hold the SQLite write lock.
 	// is_admin is deliberately ignored: desktop devices are always tenant-scoped.
-	tenantID, tenantName, tenantStatus, _, _, err := s.LookupTenantByCredentials(u, password)
+	tenantID, _, tenantStatus, _, _, err := s.LookupTenantByCredentials(u, password)
 	if errors.Is(err, ErrNotFound) {
 		return Device{}, "", "", fmt.Errorf("%w: 账号或密码错误", ErrForbidden)
 	}
@@ -213,6 +52,25 @@ func (s *Store) LoginDevice(username, password, name, osName, arch, hostname str
 		return Device{}, "", "", fmt.Errorf("%w: 请先在网页登录并修改临时密码", ErrForbidden)
 	}
 
+	return s.BindDevice(tenantID, name, osName, arch, hostname, appInfo)
+}
+
+// BindDevice adds a computer to a tenant. It returns the name of the tenant and
+// the login of the computer.
+func (s *Store) BindDevice(tenantID, name, osName, arch, hostname string, appInfo AppInfo) (Device, string, string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = strings.TrimSpace(hostname)
+	}
+	if name == "" {
+		name = "Mac"
+	}
+	if len([]rune(name)) > 64 {
+		name = string([]rune(name)[:64])
+	}
+	now := s.now().Unix()
+	appRaw, _ := json.Marshal(appInfo)
+
 	rawToken := "accts_d_" + NewSecret()
 	tokenHash := HashSHA256(rawToken)
 
@@ -222,6 +80,7 @@ func (s *Store) LoginDevice(username, password, name, osName, arch, hostname str
 	}
 	defer tx.Rollback()
 
+	var tenantName, tenantStatus string
 	var maxDevices int
 	if err := tx.QueryRow(`SELECT name, status, max_devices FROM tenants WHERE id=?`, tenantID).
 		Scan(&tenantName, &tenantStatus, &maxDevices); err != nil {
@@ -248,14 +107,13 @@ func (s *Store) LoginDevice(username, password, name, osName, arch, hostname str
 		AppInfoJSON:     string(appRaw),
 		TokenHash:       tokenHash,
 		Status:          "active",
-		ProtocolVersion: 1,
 		DispatchEnabled: true,
 		LastSeenAt:      now,
 		CreatedAt:       now,
 	}
 	if _, err := tx.Exec(
-		`INSERT INTO devices(id, tenant_id, name, os, arch, hostname, app_info_json, cert_fingerprint, token_hash, grant_seq, status, last_seen_at, created_at)
-		 VALUES(?,?,?,?,?,?,?,NULL,?,0,?,?,?)`,
+		`INSERT INTO devices(id, tenant_id, name, os, arch, hostname, app_info_json, token_hash, grant_seq, status, last_seen_at, created_at)
+		 VALUES(?,?,?,?,?,?,?,?,0,?,?,?)`,
 		dev.ID, dev.TenantID, dev.Name, dev.OS, dev.Arch, dev.Hostname, dev.AppInfoJSON, dev.TokenHash, dev.Status, dev.LastSeenAt, dev.CreatedAt,
 	); err != nil {
 		return Device{}, "", "", err
@@ -277,8 +135,7 @@ func (s *Store) LogoutDevice(deviceID string) error {
 	defer tx.Rollback()
 
 	var tenantID, name, status string
-	var certFP sql.NullString
-	err = tx.QueryRow(`SELECT tenant_id, name, status, cert_fingerprint FROM devices WHERE id=?`, deviceID).Scan(&tenantID, &name, &status, &certFP)
+	err = tx.QueryRow(`SELECT tenant_id, name, status FROM devices WHERE id=?`, deviceID).Scan(&tenantID, &name, &status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -295,15 +152,7 @@ func (s *Store) LogoutDevice(deviceID string) error {
 	if openLease > 0 {
 		return fmt.Errorf("%w: 当前存在未归还的独占租约，请先归还后再退出登录", ErrConflict)
 	}
-	if certFP.Valid && certFP.String != "" {
-		if _, err := tx.Exec(
-			`INSERT OR REPLACE INTO revoked_certs(fingerprint, device_id, tenant_id, reason, revoked_at) VALUES(?,?,?,?,?)`,
-			certFP.String, deviceID, tenantID, "设备主动退出登录", now,
-		); err != nil {
-			return err
-		}
-	}
-	if _, err := tx.Exec(`UPDATE devices SET status='revoked', cert_fingerprint=NULL,cert_issued_at=0,cert_expires_at=0, token_hash=NULL, grant_seq=grant_seq+1, device_seq=device_seq+1 WHERE id=?`, deviceID); err != nil {
+	if _, err := tx.Exec(`UPDATE devices SET status='revoked', token_hash=NULL, grant_seq=grant_seq+1, device_seq=device_seq+1 WHERE id=?`, deviceID); err != nil {
 		return err
 	}
 	rows, err := tx.Query(`SELECT id, account_id FROM grants WHERE device_id=? AND status IN ('active','standby','returning')`, deviceID)
@@ -353,7 +202,7 @@ func (s *Store) IsGrantClosedForDevice(grantID, accountID, deviceID string) (boo
 	return closed, err
 }
 
-// RevokeDevice permanently revokes a device, clears its cert fingerprint, and handles active grants.
+// RevokeDevice permanently revokes a device, ends its login, and handles active grants.
 // If the device held a Mode B lease, that account transitions to lease_lost (requiring admin relogin/revoke).
 // If the device held a Mode A share and it was the last share, that account returns to idle.
 func (s *Store) RevokeDevice(deviceID, scopeTenantID, reason, actor string) (revokedAccountIDs []string, err error) {
@@ -368,8 +217,7 @@ func (s *Store) RevokeDevice(deviceID, scopeTenantID, reason, actor string) (rev
 	defer tx.Rollback()
 
 	var tenantID, name, status string
-	var certFP sql.NullString
-	err = tx.QueryRow(`SELECT tenant_id, name, status, cert_fingerprint FROM devices WHERE id=?`, deviceID).Scan(&tenantID, &name, &status, &certFP)
+	err = tx.QueryRow(`SELECT tenant_id, name, status FROM devices WHERE id=?`, deviceID).Scan(&tenantID, &name, &status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -383,15 +231,7 @@ func (s *Store) RevokeDevice(deviceID, scopeTenantID, reason, actor string) (rev
 		return nil, fmt.Errorf("%w: 设备已被吊销", ErrConflict)
 	}
 
-	if certFP.Valid && certFP.String != "" {
-		if _, err := tx.Exec(
-			`INSERT OR REPLACE INTO revoked_certs(fingerprint, device_id, tenant_id, reason, revoked_at) VALUES(?,?,?,?,?)`,
-			certFP.String, deviceID, tenantID, truncateErr(reason), now,
-		); err != nil {
-			return nil, err
-		}
-	}
-	if _, err := tx.Exec(`UPDATE devices SET status='revoked', cert_fingerprint=NULL,cert_issued_at=0,cert_expires_at=0, token_hash=NULL, grant_seq=grant_seq+1, device_seq=device_seq+1 WHERE id=?`, deviceID); err != nil {
+	if _, err := tx.Exec(`UPDATE devices SET status='revoked', token_hash=NULL, grant_seq=grant_seq+1, device_seq=device_seq+1 WHERE id=?`, deviceID); err != nil {
 		return nil, err
 	}
 
@@ -459,7 +299,7 @@ func (s *Store) ValidateGrantPreconditions(accountID, deviceID, kind, scopeTenan
 }
 
 // ValidateGrantPreconditionsTerm validates tenant, device, pool, and account constraints before creating a grant.
-// For Mode B leases, callers run this BEFORE performing the mandatory pre-lease token refresh so we fail fast.
+// For a rental the server asks this before it renews an expired token, so that a refusal costs nothing upstream.
 func (s *Store) ValidateGrantPreconditionsTerm(accountID, deviceID, kind, scopeTenantID string, term GrantTerm) (tenantID string, acc Account, err error) {
 	if kind != GrantShare && kind != GrantLease {
 		return "", acc, fmt.Errorf("%w: 无效的授权模式 (仅支持 share 或 lease)", ErrInvalid)
@@ -505,19 +345,15 @@ func (s *Store) ValidateGrantPreconditionsTerm(accountID, deviceID, kind, scopeT
 		return "", acc, conflict("occupied", "该设备已分配此账号")
 	}
 
-	if kind == GrantLease {
-		var devLeaseBusy int
-		if err := tx.QueryRow(`SELECT count(*) FROM grants WHERE device_id=? AND kind='lease' AND status IN ('active','returning')`, deviceID).Scan(&devLeaseBusy); err != nil {
-			return "", acc, err
-		}
-		if devLeaseBusy > 0 {
-			return "", acc, conflict("occupied", "该设备已有独占租约，请先归还后再分配")
-		}
-	}
-
 	acc, err = getAccount(tx, accountID)
 	if err != nil {
 		return "", acc, err
+	}
+	if kind == GrantLease {
+		if err := rentable(tx, acc, deviceID); err != nil {
+			return "", acc, err
+		}
+		return tenantID, acc, nil
 	}
 	if acc.RefreshOwner != RefreshOwnerServer {
 		return "", acc, conflict("occupied", "账号当前刷新权不在服务端")
@@ -530,74 +366,13 @@ func (s *Store) ValidateGrantPreconditionsTerm(accountID, deviceID, kind, scopeT
 		return "", acc, err
 	}
 
-	if kind == GrantShare {
-		if acc.DispatchMode != GrantShare {
-			return "", acc, conflict("mode_mismatch", "该账号未配置为 A 模式（共享），不可发放共享授权")
-		}
-		if acc.Mode != ModeIdle && acc.Mode != ModeShared {
-			return "", acc, conflict("occupied", fmt.Sprintf("账号当前状态 (%s) 不可发放 A 模式共享授权", acc.Mode))
-		}
-	} else {
-		if acc.DispatchMode != GrantLease {
-			return "", acc, conflict("mode_mismatch", "该账号未配置为 B 模式（独占），不可发放独占租约")
-		}
-		if acc.Mode != ModeIdle {
-			return "", acc, conflict("occupied", fmt.Sprintf("B 模式独占租约要求账号处于空闲状态 (当前: %s)", acc.Mode))
-		}
-		if !acc.HasRefreshToken {
-			return "", acc, fmt.Errorf("%w: 该账号不含 refresh_token，无法发放独占租约", ErrConflict)
-		}
-		var curAccGrants int
-		if err := tx.QueryRow(`SELECT count(*) FROM grants WHERE account_id=? AND status IN ('active','standby','returning')`, accountID).Scan(&curAccGrants); err != nil {
-			return "", acc, err
-		}
-		if curAccGrants > 0 {
-			return "", acc, conflict("occupied", "账号存在其他活跃或待命授权，与独占租约互斥")
-		}
+	if acc.DispatchMode != GrantShare {
+		return "", acc, conflict("mode_mismatch", "该账号没有设为共享，不能发放共享授权")
+	}
+	if acc.Mode != ModeIdle && acc.Mode != ModeShared {
+		return "", acc, conflict("occupied", fmt.Sprintf("账号当前状态 (%s) 不能发放共享授权", acc.Mode))
 	}
 	return tenantID, acc, nil
-}
-
-// RenewDeviceCert atomically rotates an active device's pinned certificate fingerprint
-// and retires the previous fingerprint into revoked_certs.
-func (s *Store) RenewDeviceCert(deviceID, oldFP, newFP string) error {
-	newFP = strings.TrimSpace(newFP)
-	if newFP == "" || newFP == oldFP {
-		return fmt.Errorf("%w: 新设备证书指纹无效或与当前证书相同", ErrInvalid)
-	}
-	now := s.now().Unix()
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	var tenantID, name string
-	err = tx.QueryRow(`SELECT tenant_id, name FROM devices WHERE id=? AND cert_fingerprint=? AND status='active'`, deviceID, oldFP).Scan(&tenantID, &name)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrNotFound
-	}
-	if err != nil {
-		return err
-	}
-	var usedOrRevoked bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM revoked_certs WHERE fingerprint=?) OR EXISTS(SELECT 1 FROM devices WHERE cert_fingerprint=?)`, newFP, newFP).Scan(&usedOrRevoked); err != nil {
-		return err
-	}
-	if usedOrRevoked {
-		return fmt.Errorf("%w: 新证书指纹已被使用或已吊销", ErrConflict)
-	}
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO revoked_certs(fingerprint, device_id, tenant_id, reason, revoked_at) VALUES(?,?,?,?,?)`,
-		oldFP, deviceID, tenantID, "证书续期轮换", now); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`UPDATE devices SET cert_fingerprint=?,cert_issued_at=0,cert_expires_at=0 WHERE id=?`, newFP, deviceID); err != nil {
-		return err
-	}
-	if err := s.recordAuditTx(tx, tenantID, DeviceOwner(deviceID), "轮换设备证书", "device", deviceID, name, now); err != nil {
-		return err
-	}
-	return tx.Commit()
 }
 
 // CreateShareGrant creates a custom-duration Mode A grant; see CreateShareGrantTerm.
@@ -675,7 +450,7 @@ func (s *Store) CreateShareGrantTerm(accountID, deviceID, scopeTenantID string, 
 		return Grant{}, Account{}, err
 	}
 	if dispatchMode != GrantShare {
-		return Grant{}, Account{}, conflict("mode_mismatch", "该账号未配置为 A 模式（共享），不可发放共享授权")
+		return Grant{}, Account{}, conflict("mode_mismatch", "该账号没有设为共享，不能发放共享授权")
 	}
 	if owner != RefreshOwnerServer || (mode != ModeIdle && mode != ModeShared) {
 		return Grant{}, Account{}, conflict("occupied", "账号状态已变更，无法发放共享授权")
@@ -703,7 +478,7 @@ func (s *Store) CreateShareGrantTerm(accountID, deviceID, scopeTenantID string, 
 	if err := tx.QueryRow(`UPDATE devices SET grant_seq = grant_seq + 1, device_seq=device_seq+1, excluded_account_id=CASE WHEN excluded_account_id=? THEN '' ELSE excluded_account_id END WHERE id=? RETURNING device_seq`, g.AccountID, deviceID).Scan(&g.DeviceSeq); err != nil {
 		return Grant{}, Account{}, err
 	}
-	if err := s.recordTokenEventTx(tx, accountID, gen, actor, "push", fmt.Sprintf("发放 A 模式共享给 %s (%s)", devName, term.label()), now); err != nil {
+	if err := s.recordTokenEventTx(tx, accountID, gen, actor, "push", fmt.Sprintf("共享给 %s (%s)", devName, term.label()), now); err != nil {
 		return Grant{}, Account{}, err
 	}
 	if err := s.recordAuditTx(tx, tenantID, actor, "发放共享授权", "grant", g.ID, fmt.Sprintf("%s -> %s (%s)", accLabel, devName, term.label()), now); err != nil {
@@ -723,13 +498,15 @@ func (s *Store) CreateShareGrantTerm(accountID, deviceID, scopeTenantID string, 
 	return g, acc, nil
 }
 
-// CreateLeaseGrant creates a custom-duration Mode B lease; see CreateLeaseGrantTerm.
+// CreateLeaseGrant creates a custom-duration lease; see CreateLeaseGrantTerm.
 func (s *Store) CreateLeaseGrant(accountID, deviceID, scopeTenantID string, minutes int, expectedGen int64, freshBundle vault.TokenBundle, atExpiresAt int64, actor string) (Grant, Account, error) {
 	return s.CreateLeaseGrantTerm(accountID, deviceID, scopeTenantID, GrantTerm{Minutes: minutes}, expectedGen, freshBundle, atExpiresAt, actor)
 }
 
 // CreateLeaseGrantTerm atomically commits the pre-rotated token bundle, transfers refresh_owner
 // from server to device:<id>, transitions mode IDLE -> LEASED, and creates the lease grant.
+// Since 0.7 accounts are rented without handing over the refresh token, see rental.go. Tests
+// still create leases here to cover the return of those that older servers have issued.
 func (s *Store) CreateLeaseGrantTerm(accountID, deviceID, scopeTenantID string, term GrantTerm, expectedGen int64, freshBundle vault.TokenBundle, atExpiresAt int64, actor string) (Grant, Account, error) {
 	if err := term.validate(); err != nil {
 		return Grant{}, Account{}, err
@@ -790,7 +567,7 @@ func (s *Store) CreateLeaseGrantTerm(accountID, deviceID, scopeTenantID string, 
 		return Grant{}, Account{}, err
 	}
 	if dispatchMode != GrantLease {
-		return Grant{}, Account{}, conflict("mode_mismatch", "该账号未配置为 B 模式（独占），不可发放独占租约")
+		return Grant{}, Account{}, conflict("mode_mismatch", "该账号没有设为单设备租用")
 	}
 	var accBusy int
 	if err := tx.QueryRow(`SELECT count(*) FROM grants WHERE account_id=? AND status IN ('active','standby','returning')`, accountID).Scan(&accBusy); err != nil {
@@ -871,9 +648,9 @@ func (s *Store) CreateLeaseGrantTerm(accountID, deviceID, scopeTenantID string, 
 
 func insertGrantTx(tx *sql.Tx, g Grant) error {
 	_, err := tx.Exec(
-		`INSERT INTO grants(id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, return_uploaded_gen, last_push_at, via_pool, follow_pool_expiry, created_at)
-		 VALUES(?,?,?,?,?,?,?,?,0,0,0,?,?,?)`,
-		g.ID, g.TenantID, g.AccountID, g.DeviceID, g.Kind, g.Status, g.StartsAt, g.EndsAt, boolToInt(g.ViaPool), boolToInt(g.FollowPoolExpiry), g.CreatedAt,
+		`INSERT INTO grants(id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, return_uploaded_gen, last_push_at, via_pool, follow_pool_expiry, rental, login_id, created_at)
+		 VALUES(?,?,?,?,?,?,?,?,0,0,0,?,?,?,?,?)`,
+		g.ID, g.TenantID, g.AccountID, g.DeviceID, g.Kind, g.Status, g.StartsAt, g.EndsAt, boolToInt(g.ViaPool), boolToInt(g.FollowPoolExpiry), boolToInt(g.Rental), g.LoginID, g.CreatedAt,
 	)
 	return err
 }
@@ -922,11 +699,11 @@ func (s *Store) CheckActiveGrantValid(deviceID string) (*Grant, bool, error) {
 	now := s.now().Unix()
 	err := s.db.QueryRow(
 		`SELECT g.id, g.tenant_id, g.account_id, g.device_id, g.kind, g.status, d.device_seq, g.starts_at, g.ends_at,
-		        g.last_ack_generation, g.last_push_at, g.created_at, g.via_pool, g.follow_pool_expiry,
+		        g.last_ack_generation, g.last_push_at, g.created_at, g.via_pool, g.follow_pool_expiry, g.rental,
 		        (`+grantLiveSQL+` AND t.status='active' AND d.status='active' AND `+exclusiveOwnedSQL+`)
 		 FROM grants g JOIN tenants t ON t.id=g.tenant_id JOIN devices d ON d.id=g.device_id AND d.tenant_id=t.id
 		 WHERE g.device_id=? AND g.status IN ('active','returning')`, now, now, deviceID,
-	).Scan(&g.ID, &g.TenantID, &g.AccountID, &g.DeviceID, &g.Kind, &g.Status, &g.DeviceSeq, &g.StartsAt, &g.EndsAt, &g.LastAckGeneration, &g.LastPushAt, &g.CreatedAt, &g.ViaPool, &g.FollowPoolExpiry, &valid)
+	).Scan(&g.ID, &g.TenantID, &g.AccountID, &g.DeviceID, &g.Kind, &g.Status, &g.DeviceSeq, &g.StartsAt, &g.EndsAt, &g.LastAckGeneration, &g.LastPushAt, &g.CreatedAt, &g.ViaPool, &g.FollowPoolExpiry, &g.Rental, &valid)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
@@ -988,9 +765,9 @@ func (s *Store) releaseGrant(grantID, scopeTenantID string, force bool, actor, t
 	defer tx.Rollback()
 
 	err = tx.QueryRow(
-		`SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, last_push_at, created_at
+		`SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, last_push_at, created_at, rental
 		 FROM grants WHERE id=?`, grantID,
-	).Scan(&g.ID, &g.TenantID, &g.AccountID, &g.DeviceID, &g.Kind, &g.Status, &g.StartsAt, &g.EndsAt, &g.LastAckGeneration, &g.LastPushAt, &g.CreatedAt)
+	).Scan(&g.ID, &g.TenantID, &g.AccountID, &g.DeviceID, &g.Kind, &g.Status, &g.StartsAt, &g.EndsAt, &g.LastAckGeneration, &g.LastPushAt, &g.CreatedAt, &g.Rental)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", g, ErrNotFound
 	}
@@ -1048,7 +825,10 @@ func (s *Store) releaseGrant(grantID, scopeTenantID string, force bool, actor, t
 		}
 		// An exclusive carrier has no credential history. The audit record suffices.
 		if !IsExclusiveID(g.AccountID) {
-			kind, detail := "wipe", "撤销 A 模式共享并请求清除"
+			kind, detail := "wipe", "收回共享并请求清除"
+			if g.Rental {
+				detail = "收回租用并请求清除"
+			}
 			if g.Status == GrantStatusStandby {
 				kind, detail = "revoke_standby", "撤销待命共享授权"
 			}
@@ -1056,7 +836,11 @@ func (s *Store) releaseGrant(grantID, scopeTenantID string, force bool, actor, t
 				return "", g, err
 			}
 		}
-		if err := s.recordAuditTx(tx, g.TenantID, actor, "收回共享授权", "grant", g.ID, fmt.Sprintf("%s · %s", accLabel, devName), now); err != nil {
+		action := "收回共享授权"
+		if g.Rental {
+			action = "收回单设备租用"
+		}
+		if err := s.recordAuditTx(tx, g.TenantID, actor, action, "grant", g.ID, fmt.Sprintf("%s · %s", accLabel, devName), now); err != nil {
 			return "", g, err
 		}
 		g.Status = GrantStatusRevoked
@@ -1123,9 +907,9 @@ func (s *Store) RotateShareGrantExpected(grantID, targetAccountID, scopeTenantID
 
 	var old Grant
 	err = tx.QueryRow(
-		`SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, last_push_at, created_at, via_pool, follow_pool_expiry
+		`SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, last_push_at, created_at, via_pool, follow_pool_expiry, rental
 		 FROM grants WHERE id=?`, grantID,
-	).Scan(&old.ID, &old.TenantID, &old.AccountID, &old.DeviceID, &old.Kind, &old.Status, &old.StartsAt, &old.EndsAt, &old.LastAckGeneration, &old.LastPushAt, &old.CreatedAt, &old.ViaPool, &old.FollowPoolExpiry)
+	).Scan(&old.ID, &old.TenantID, &old.AccountID, &old.DeviceID, &old.Kind, &old.Status, &old.StartsAt, &old.EndsAt, &old.LastAckGeneration, &old.LastPushAt, &old.CreatedAt, &old.ViaPool, &old.FollowPoolExpiry, &old.Rental)
 	if errors.Is(err, sql.ErrNoRows) {
 		return newGrant, newAcc, ErrNotFound
 	}
@@ -1135,8 +919,8 @@ func (s *Store) RotateShareGrantExpected(grantID, targetAccountID, scopeTenantID
 	if scopeTenantID != "" && scopeTenantID != old.TenantID {
 		return newGrant, newAcc, ErrForbidden
 	}
-	if old.Kind != GrantShare || IsExclusiveID(old.AccountID) {
-		return newGrant, newAcc, fmt.Errorf("%w: 仅 A 模式共享授权支持一键换号", ErrConflict)
+	if old.Kind != GrantShare || old.Rental || IsExclusiveID(old.AccountID) {
+		return newGrant, newAcc, fmt.Errorf("%w: 仅共享授权支持一键换号", ErrConflict)
 	}
 	if expectedStatus != "" && old.Status != expectedStatus {
 		return Grant{Status: old.Status}, newAcc, conflict("grant_status_changed", "授权状态已变化，请刷新后重新确认")
@@ -1208,7 +992,7 @@ func (s *Store) RotateShareGrantExpected(grantID, targetAccountID, scopeTenantID
 		return newGrant, newAcc, fmt.Errorf("%w: 目标账号当前处于异常状态", ErrConflict)
 	}
 	if tDispatch != GrantShare || tOwner != RefreshOwnerServer || (tMode != ModeIdle && tMode != ModeShared) {
-		return newGrant, newAcc, fmt.Errorf("%w: 目标账号当前不可用于 A 模式共享", ErrConflict)
+		return newGrant, newAcc, fmt.Errorf("%w: 目标账号当前不能共享", ErrConflict)
 	}
 	if tATExp > 0 && tATExp <= now {
 		return newGrant, newAcc, fmt.Errorf("%w: 目标账号 AT 已过期", ErrConflict)
@@ -1258,10 +1042,10 @@ func (s *Store) RotateShareGrantExpected(grantID, targetAccountID, scopeTenantID
 	if err := tx.QueryRow(`UPDATE devices SET grant_seq = grant_seq + 1, device_seq=device_seq+1 WHERE id=? RETURNING device_seq`, old.DeviceID).Scan(&newGrant.DeviceSeq); err != nil {
 		return newGrant, newAcc, err
 	}
-	if err := s.recordTokenEventTx(tx, target, tGen, actor, "push", fmt.Sprintf("A 模式换号切换至 %s", devName), now); err != nil {
+	if err := s.recordTokenEventTx(tx, target, tGen, actor, "push", fmt.Sprintf("共享换号切换至 %s", devName), now); err != nil {
 		return newGrant, newAcc, err
 	}
-	if err := s.recordAuditTx(tx, old.TenantID, actor, "A 模式换号", "grant", newGrant.ID, fmt.Sprintf("%s -> %s", tLabel, devName), now); err != nil {
+	if err := s.recordAuditTx(tx, old.TenantID, actor, "共享换号", "grant", newGrant.ID, fmt.Sprintf("%s -> %s", tLabel, devName), now); err != nil {
 		return newGrant, newAcc, err
 	}
 	action := GrantActivityActivated
@@ -1356,7 +1140,8 @@ type DeviceGrantView struct {
 	ChatGPTAccountID string `json:"chatgptAccountId"`
 	ChatGPTUserID    string `json:"chatgptUserId"`
 	PlanType         string `json:"planType"`
-	Kind             string `json:"kind"`   // share | lease
+	Kind             string `json:"kind"` // share | lease
+	Rental           bool   `json:"rental,omitempty"`
 	Status           string `json:"status"` // active | standby | returning
 	Generation       int64  `json:"generation"`
 	ATExpiresAt      string `json:"atExpiresAt"`
@@ -1367,10 +1152,23 @@ type DeviceGrantView struct {
 // ListOpenGrantsForDevice lists all open grants (active, returning, and valid standby shares)
 // assigned to deviceID, ordered with active/returning first.
 func (s *Store) ListOpenGrantsForDevice(deviceID string) ([]DeviceGrantView, error) {
-	now := s.now().Unix()
-	rows, err := s.db.Query(
+	grants, _, err := s.OpenGrantsSnapshot(deviceID)
+	return grants, err
+}
+
+// OpenGrantsSnapshot timestamps the list inside the same database serialization
+// boundary as CheckContact, even if the request waited for a connection.
+func (s *Store) OpenGrantsSnapshot(deviceID string) ([]DeviceGrantView, time.Time, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	defer tx.Rollback()
+	at := s.now()
+	now := at.Unix()
+	rows, err := tx.Query(
 		`SELECT g.id, g.account_id, a.label, coalesce(x.email,a.email), coalesce(x.chatgpt_account_id,a.chatgpt_account_id), coalesce(x.chatgpt_user_id,a.chatgpt_user_id), coalesce(x.plan_type,a.plan_type),
-		        g.kind, g.status, a.generation, a.at_expires_at, g.starts_at, g.ends_at,
+		        g.kind, g.rental, g.status, `+deliveredVersionSQL("g", "a")+`, a.at_expires_at, g.starts_at, g.ends_at,
 		        (`+grantLiveSQL+` AND t.status='active' AND d.status='active') AS valid
 		 FROM grants g
 		 JOIN accounts a ON a.id = g.account_id LEFT JOIN exclusive_accounts x ON x.id=a.exclusive_id AND x.tenant_id=g.tenant_id
@@ -1381,7 +1179,7 @@ func (s *Store) ListOpenGrantsForDevice(deviceID string) ([]DeviceGrantView, err
 		now, now, deviceID,
 	)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	defer rows.Close()
 	out := []DeviceGrantView{}
@@ -1391,9 +1189,9 @@ func (s *Store) ListOpenGrantsForDevice(deviceID string) ([]DeviceGrantView, err
 		var valid bool
 		if err := rows.Scan(
 			&v.ID, &v.AccountID, &v.Label, &v.Email, &v.ChatGPTAccountID, &v.ChatGPTUserID, &v.PlanType,
-			&v.Kind, &v.Status, &v.Generation, &atExp, &startsAt, &endsAt, &valid,
+			&v.Kind, &v.Rental, &v.Status, &v.Generation, &atExp, &startsAt, &endsAt, &valid,
 		); err != nil {
-			return nil, err
+			return nil, time.Time{}, err
 		}
 		if !valid {
 			if v.Kind == GrantLease {
@@ -1408,7 +1206,7 @@ func (s *Store) ListOpenGrantsForDevice(deviceID string) ([]DeviceGrantView, err
 		v.EndsAt = FormatTime(endsAt)
 		out = append(out, v)
 	}
-	return out, rows.Err()
+	return out, at, rows.Err()
 }
 
 // SwitchActiveGrant atomically switches a device's active Mode A grant to targetGrantID,
@@ -1470,9 +1268,9 @@ func (s *Store) switchGrant(deviceID, targetGrantID string, seq *int64, reasons 
 	var cur Grant
 	hasCur := false
 	err = tx.QueryRow(
-		`SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, last_push_at, created_at, via_pool, follow_pool_expiry
+		`SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, last_push_at, created_at, via_pool, follow_pool_expiry, rental
 		 FROM grants WHERE device_id=? AND status IN ('active','returning')`, deviceID,
-	).Scan(&cur.ID, &cur.TenantID, &cur.AccountID, &cur.DeviceID, &cur.Kind, &cur.Status, &cur.StartsAt, &cur.EndsAt, &cur.LastAckGeneration, &cur.LastPushAt, &cur.CreatedAt, &cur.ViaPool, &cur.FollowPoolExpiry)
+	).Scan(&cur.ID, &cur.TenantID, &cur.AccountID, &cur.DeviceID, &cur.Kind, &cur.Status, &cur.StartsAt, &cur.EndsAt, &cur.LastAckGeneration, &cur.LastPushAt, &cur.CreatedAt, &cur.ViaPool, &cur.FollowPoolExpiry, &cur.Rental)
 	if err == nil {
 		hasCur = true
 	} else if !errors.Is(err, sql.ErrNoRows) {
@@ -1505,7 +1303,7 @@ func (s *Store) switchGrant(deviceID, targetGrantID string, seq *int64, reasons 
 			return nil, "", fmt.Errorf("%w: 当前为独占租约，请先完成归还后再切换账号", ErrConflict)
 		}
 		if targetGrantID == cur.ID {
-			if err := budgetCheckQ(tx, tenantID, cur.AccountID, cur.Kind, now); err != nil {
+			if err := budgetCheckQ(tx, tenantID, cur.AccountID, cur.quotaKind(), now); err != nil {
 				return nil, "", err
 			}
 			if !curLive {
@@ -1514,11 +1312,18 @@ func (s *Store) switchGrant(deviceID, targetGrantID string, seq *int64, reasons 
 			return &cur, "", s.commitTx(tx)
 		}
 		// Demote active share grant to standby so the unique active index opens cleanly.
-		if _, err := tx.Exec(`UPDATE grants SET status='standby' WHERE id=?`, cur.ID); err != nil {
-			return nil, "", err
+		// A rental ends here, someone else may be waiting for its account.
+		if cur.Rental {
+			if err := s.endRentalTx(tx, cur, now); err != nil {
+				return nil, "", err
+			}
+		} else {
+			if _, err := tx.Exec(`UPDATE grants SET status='standby' WHERE id=?`, cur.ID); err != nil {
+				return nil, "", err
+			}
+			s.queueGrantActivity(tx, grantEvent(cur, GrantActivityStandby))
 		}
 		previousGrantID = cur.ID
-		s.queueGrantActivity(tx, grantEvent(cur, GrantActivityStandby))
 	}
 
 	if targetGrantID == "" {
@@ -1596,14 +1401,4 @@ func (s *Store) switchGrant(deviceID, targetGrantID string, seq *int64, reasons 
 		return nil, "", err
 	}
 	return &target, previousGrantID, nil
-}
-
-// RecordDeviceCertValidity stores metadata from a verified certificate only
-// while the exact fingerprint is still pinned. Never guess dates for old pins.
-func (s *Store) RecordDeviceCertValidity(id, fingerprint string, issued, expires int64) error {
-	if fingerprint == "" || issued <= 0 || expires <= issued {
-		return ErrInvalid
-	}
-	return requireOneRow(s.db.Exec(`UPDATE devices SET cert_issued_at=?,cert_expires_at=?
-  WHERE id=? AND status='active' AND cert_fingerprint=?`, issued, expires, id, fingerprint))
 }

@@ -39,6 +39,10 @@ func (w *CodexWriter) change(path string, data []byte, create bool) error {
 // changeFrom replaces the exact content that the caller examined. A person may
 // sign in between that check and this write, and their login must win.
 func (w *CodexWriter) changeFrom(path string, before, data []byte, create bool) error {
+	return w.changeChecked(path, before, data, create, nil)
+}
+
+func (w *CodexWriter) changeChecked(path string, before, data []byte, create bool, check func() error) error {
 	if w.beforeWrite != nil {
 		if err := w.beforeWrite(path); err != nil {
 			return err
@@ -72,6 +76,11 @@ func (w *CodexWriter) changeFrom(path string, before, data []byte, create bool) 
 			return err
 		}
 	}
+	if check != nil {
+		if err := check(); err != nil {
+			return err
+		}
+	}
 	if data == nil {
 		return removeFile(path)
 	}
@@ -93,6 +102,12 @@ func (w *CodexWriter) replaceUnchanged(path string, before, data []byte) error {
 		// a link placed here meanwhile would pass them on to its target.
 		if err := check(); err != nil {
 			return err
+		}
+		if before != nil && filepath.Base(dst) == "config.toml" {
+			// This one is not secret, and who may read it is not up to us.
+			if err := copyAccess(dst, src); err != nil {
+				return err
+			}
 		}
 		return replaceFile(src, dst, check)
 	})
@@ -137,7 +152,7 @@ func (w *CodexWriter) undoPush() error {
 			home = filepath.Dir(f.Path) // a journal without directories
 		}
 		if !allowed[f.Path] && len(f.After) > 0 && home != "" && !slices.Contains(w.Homes, home) {
-			return fmt.Errorf("上次写入未完成，且涉及目录 %s。请用 -codex-home 提供当时的全部目录后重试", home)
+			return fmt.Errorf("上次写入未完成，且涉及目录 %s，请加回这个目录后重试", home)
 		}
 	}
 	for _, f := range files {

@@ -15,11 +15,17 @@ func startDesktop() (code int) {
 	if handleInstaller() {
 		return 0
 	}
+	if code, ran := signinProcessMain(os.Args); ran {
+		return code
+	}
+	if code, ran := practiceMain(os.Args); ran {
+		return code
+	}
 	cfg, err := os.UserConfigDir()
 	if err != nil {
 		return 1
 	}
-	dir := filepath.Join(cfg, "oliver-accts")
+	dir := filepath.Join(cfg, agent.DataFolder)
 	agent.AppVersion = AppVersion
 	defer agent.StartProcessLog(dir, "desktop", AppVersion)()
 	defer func() {
@@ -29,6 +35,9 @@ func startDesktop() (code int) {
 			code = 1
 		}
 	}()
+	if drillCrash(AppBuild) {
+		return 3
+	}
 	if !checkWebView2Runtime() {
 		return 1
 	}

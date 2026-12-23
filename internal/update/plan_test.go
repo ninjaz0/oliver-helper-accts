@@ -90,11 +90,11 @@ func TestPlanBundleUpdate(t *testing.T) {
 	}
 	art := func(rel string, b []byte) FileArtifact {
 		z := gz(t, b)
-		return FileArtifact{Path: rel, SHA256: sum(b), Size: int64(len(b)), Mode: 0o644, GzURL: "/downloads/files/" + sum(b) + ".gz", GzSHA256: sum(z), GzSize: int64(len(z))}
+		return FileArtifact{Path: rel, SHA256: sum(b), Size: int64(len(b)), Mode: 0o644, GzURL: "/downloads/files/" + sum(z) + ".gz", GzSHA256: sum(z), GzSize: int64(len(z))}
 	}
 	m := ReleaseManifest{
 		Version: "1.3.0", Build: 130,
-		DMG: &DMGArtifact{Filename: "OliverACCTS-1.3.0.dmg", SHA256: sum([]byte("dmg")), Size: 5 << 20},
+		DMG: &DMGArtifact{Filename: "OliverACCTS-1.3.0.dmg", URL: "/downloads/OliverACCTS-1.3.0.dmg", SHA256: sum([]byte("dmg")), Size: 5 << 20},
 		MacOS: &BundleRelease{
 			Files: []FileArtifact{art("Contents/MacOS/OliverACCTS", newBin), art("Contents/Info.plist", plist), art("Contents/Resources/AppIcon.icns", icon), art("Contents/Helpers/accts-agent", []byte("helper"))},
 			Deltas: []DeltaArtifact{{

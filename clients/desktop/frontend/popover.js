@@ -1,6 +1,6 @@
 // popover.js — tray popover (docs/desktop-ui-design.md §6.1).
 import {
-  h, fill, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, reconcile, setDrawer, preserveFocus, spinner,
+  h, fill, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, leaveNote, reconcile, setDrawer, preserveFocus, spinner,
   statusPill, budgetRows, accountRow, groupHeader, swapChip, confirmDrawer, swapDrawer,
   NoticeQueue, noticeSlot, renderNoticeSlot, renderUpdateBar,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
@@ -27,7 +27,8 @@ const op = createOperation(S, session, notices, render, key => {
   return key !== (S.drawer === 'stop' ? S.stop?.key : S.drawer);
 });
 
-const exclusive = createExclusiveCard({ op, confirmExit: run => openStop('exclusive-logout', run), refresh: () => session.refresh(), onError: (text) => notices.error(text), redraw: render });
+const updateHeld = () => !!session.update?.locked;
+const exclusive = createExclusiveCard({ op, confirmExit: run => openStop('exclusive-logout', run), refresh: () => session.refresh(), onError: (text) => notices.error(text), redraw: render, signin: () => session.signin, held: updateHeld });
 
 const pop = document.querySelector('.popover');
 const head = document.getElementById('head');
@@ -111,7 +112,7 @@ function render() {
   // Read-only rejects every write (contract §4): a confirm drawer left open would only fail.
   if ((ro || lc.conflicts?.length) && S.drawer && S.drawer !== 'quit') closeDrawers(true, true);
   const list = notices.items(v, session.coreError, { identity: identityKey(snap), batch: snap?.grant?.generation, exclude: lifecycleTexts(lc), readOnly: ro,
-    readError: session.readError, retry: () => session.refresh(), egress: session.egressNotice });
+    readError: session.readError, retry: () => session.refresh() });
   renderNoticeSlot(slot, list, notices.page, noticeHandlers);
   renderLifecycle(life, v, {
     busy: S.busy, hintPlaced: !!hintRowId(v), exportLabel: '导出诊断', handlers: lifeHandlers,
@@ -120,16 +121,17 @@ function render() {
   renderActions(snap, v);
   renderUpdateBar(updateBar, session.update, {
     disabled: ro || !!S.busy || quitLocked(),
+    told: S.outcomeTold,
     apply: () => op('apply-update', () => session.updateNow('apply_update_now')),
     details: () => call('open_window', { window: 'settings', tab: 'general', section: 'update' }).catch(e => notices.error(e.message)),
   });
   renderFoot(snap, ro);
   renderQuit(lc);
   returnDrawer.render(S.drawer === 'stop'
-    ? { text: accountSummary(snap) + '。将停止本机托管并尝试恢复原登录。', confirmLabel: '确认停止' }
+    ? { text: accountSummary(snap) + '。将停止本机托管并尝试恢复原登录。' + leaveNote(v), confirmLabel: '确认停止' }
     : { text: accountSummary(snap) + '。将上传最新凭据并恢复原登录。', confirmLabel: '确认归还' });
   switchDrawer.render({ text: accountSummary(snap, S.drawer?.item) +
-    (v?.hasActiveLease ? '。将先归还当前租约。' : '。确认切换？'), confirmLabel: v?.hasActiveLease ? '归还并切换' : '确认切换' });
+    '。' + (leaveNote(v) || '确认切换？'), confirmLabel: v?.hasActiveLease ? '归还并切换' : '确认切换' });
   swap.render();
   if (S.drawer) slot.inert = true;
 }
@@ -165,14 +167,14 @@ function renderHead(v) {
 }
 
 function rowsFor(items, v, listEl) {
-  const locked = !!S.busy || quitLocked() || accountsLocked(v);
+  const locked = !!S.busy || quitLocked() || accountsLocked(v) || listEl === cloudList && updateHeld();
   listEl.classList.toggle('is-locked', locked);
   const hintId = hintRowId(v);
   const nodes = [];
   for (const item of items) {
     nodes.push(accountRow(item, {
       mode: 'popover',
-      disabled: locked || item.isActive,
+      disabled: locked,
       switching: S.busy === 'switch:' + item.id,
       onClick: onRowClick,
     }));
@@ -426,13 +428,12 @@ const noticeHandlers = {
   get busy() { return S.busy || quitLocked(); },
   action(n) {
     if (n.onAction) return n.onAction();
-    if (n.id === 'egress') return session.egressRead(true);
     if (n.action === 'request_swap') return openDrawer('swap');
     if (n.action) {
       op(n.action, () => call(n.action));
     }
   },
-  dismiss(n) { if (n.id === 'egress') session.egressRead(); else notices.dismiss(n.id); },
+  dismiss(n) { notices.dismiss(n.id); },
   next() { notices.next(); },
 };
 
@@ -511,6 +512,7 @@ onWindow('ui:reset', () => {
   closeMenu();
 });
 onWindow('ui:hidden', () => {
+  S.outcomeTold ||= !!session.update?.outcome;
   exclusive.reset();
   closeMenu();
   closeDrawers();

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -156,8 +155,6 @@ func (n *backendNotifier) notify(msg notification) {
 type notifyRules struct {
 	mu                  sync.Mutex
 	lastConnection      string
-	lastCertDays        int
-	certDaysSet         bool
 	lastGrantExpiryID   string
 	budgetWarnings      map[string]budgetWarning
 	lastDesktopFailedAt time.Time
@@ -167,14 +164,10 @@ type budgetWarning struct {
 	resetAt       int64
 	threshold     int
 	exhaustionSeq int64
-	rearmed       bool
 	occurrences   int
 }
 
 func (r *notifyRules) snapshot(s agent.LocalSnapshot, now time.Time) []notification {
-	return r.snapshotWithSequences(s, now, nil)
-}
-func (r *notifyRules) snapshotWithSequences(s agent.LocalSnapshot, now time.Time, seq map[string]int64) []notification {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	prev := r.lastConnection
@@ -193,16 +186,7 @@ func (r *notifyRules) snapshotWithSequences(s agent.LocalSnapshot, now time.Time
 		if b.ID == "" || b.State != "enforce" || b.Status != "ok" && b.Status != "waiting" && b.Status != "exhausted" || b.ResetAt > 0 && b.ResetAt <= now.Unix() {
 			continue
 		}
-		// Older agent modules omit the optional exhaustionSeq wire field.
-		var wire struct {
-			ExhaustionSeq int64 `json:"exhaustionSeq"`
-		}
-		wire.ExhaustionSeq = seq[b.ID]
-		if b.Warning == 100 && wire.ExhaustionSeq == 0 {
-			raw, _ := json.Marshal(b)
-			_ = json.Unmarshal(raw, &wire)
-		}
-		seen, send := r.budgetWarning(b, wire.ExhaustionSeq)
+		seen, send := r.budgetWarning(b, b.ExhaustionSeq)
 		if !send {
 			continue
 		}
@@ -217,21 +201,9 @@ func (r *notifyRules) snapshotWithSequences(s agent.LocalSnapshot, now time.Time
 		}
 		out = append(out, n)
 	}
-	id := s.Identity
-	if s.AuthMode == "mtls" && id.Exists && !id.Expired && id.NotAfter != "" &&
-		id.DaysRemaining >= 0 && id.DaysRemaining <= 14 &&
-		(!r.certDaysSet || r.lastCertDays != id.DaysRemaining) {
-		r.certDaysSet = true
-		r.lastCertDays = id.DaysRemaining
-		out = append(out, notification{
-			ID:    "cert-expiring",
-			Title: "设备证书即将过期",
-			Body:  fmt.Sprintf("剩余 %d 天，建议尽快续期。", id.DaysRemaining),
-		})
-	}
 	if ends, ok := agent.ParseISO8601(s.CurrentGrantExpiry().EndsAt); ok {
 		rem := ends.Sub(now)
-		if rem > 0 && rem <= agent.GrantExpiryNotifyWindow && r.lastGrantExpiryID != s.Grant.GrantID {
+		if rem > 0 && rem <= agent.GrantExpiryNotifyWindow && !s.Renewed() && r.lastGrantExpiryID != s.Grant.GrantID {
 			r.lastGrantExpiryID = s.Grant.GrantID
 			out = append(out, notification{
 				ID:    "grant-expiring-" + s.Grant.GrantID,
@@ -257,8 +229,7 @@ func (r *notifyRules) event(name string, now time.Time) []notification {
 	return []notification{{ID: "desktop-restart", Title: "需要重启 ChatGPT", Body: "账号已切换，请手动重启 ChatGPT 桌面端使其生效。"}}
 }
 
-// Called with r.mu held. Legacy peers can only prove a top-up if a
-// positive balance is observed between two exhausted snapshots.
+// Called with r.mu held.
 func (r *notifyRules) budgetWarning(b agent.RemoteBudget, seq int64) (budgetWarning, bool) {
 	if r.budgetWarnings == nil {
 		r.budgetWarnings = make(map[string]budgetWarning)
@@ -270,18 +241,14 @@ func (r *notifyRules) budgetWarning(b agent.RemoteBudget, seq int64) (budgetWarn
 	if v.resetAt != b.ResetAt {
 		v = budgetWarning{resetAt: b.ResetAt}
 	}
-	if v.threshold == 100 && b.Status == "ok" && b.Remaining > 0 && b.Warning < 100 {
-		v.rearmed = true
-	}
 	send := false
 	switch b.Warning {
 	case 80, 95:
 		send = v.threshold < b.Warning
 	case 100:
-		send = v.threshold < 100 || seq > v.exhaustionSeq || seq == 0 && v.exhaustionSeq == 0 && v.rearmed
+		send = v.threshold < 100 || seq > v.exhaustionSeq
 		if send {
 			v.exhaustionSeq = seq
-			v.rearmed = false
 			v.occurrences++
 		}
 	}

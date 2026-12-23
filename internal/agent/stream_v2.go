@@ -8,12 +8,14 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
@@ -40,17 +42,27 @@ type confirmation struct {
 	last                                     sentAt
 	sent                                     sentAt
 	serverTime                               time.Time
+	secondsOnly                              bool // Older servers omit the fraction. A written .000 is precise.
 	// The part of serverEndsAt that is not the grant's term: usage has to be
 	// verified again by then. A renewal does not move it.
 	verifyBy time.Time
 }
+
+// A computer that lost contact must stop hosting after this time. With a login
+// of its own it may go on for as long as the server allows, but a day at most.
+const (
+	usualGrace = 120 * time.Second
+	maxGrace   = 24 * time.Hour
+)
 
 func confirmed(m hub.ServerMessage, send sentAt) (*confirmation, error) {
 	server, err := time.Parse(time.RFC3339, m.ServerTime)
 	if err != nil || m.Decision != "active" || m.ConnID == 0 || m.ReqID == "" || m.DeviceSeq < 0 {
 		return nil, errVerdict
 	}
-	a := &confirmation{connID: m.ConnID, reqID: m.ReqID, grantID: m.GrantID, mode: m.Mode, deviceSeq: m.DeviceSeq, generation: m.Generation, sent: send, last: send, serverTime: server, deadlineMono: send.mono.Add(120 * time.Second), deadlineWall: send.wall.Add(120 * time.Second)}
+	grace := max(usualGrace, time.Duration(min(m.GraceSeconds, int64(maxGrace/time.Second)))*time.Second)
+	a := &confirmation{connID: m.ConnID, reqID: m.ReqID, grantID: m.GrantID, mode: m.Mode, deviceSeq: m.DeviceSeq, generation: m.Generation, sent: send, last: send, serverTime: server, deadlineMono: send.mono.Add(grace), deadlineWall: send.wall.Add(grace)}
+	a.secondsOnly = !strings.ContainsAny(m.ServerTime, ".,")
 	if !a.shorten(m.EndsAt) {
 		return nil, errVerdict
 	}
@@ -93,6 +105,7 @@ func (a *confirmation) shorten(ends string) bool {
 // confirm anything. The time this confirmation is valid can only get shorter.
 func (a *confirmation) supersede(n *confirmation) {
 	a.sent, a.serverTime, a.serverEndsAt, a.verifyBy = n.sent, n.serverTime, n.serverEndsAt, n.verifyBy
+	a.secondsOnly = n.secondsOnly
 	if n.deadlineWall.Before(a.deadlineWall) {
 		a.deadlineWall, a.deadlineMono = n.deadlineWall, n.deadlineMono
 	}
@@ -121,11 +134,15 @@ func (c *Core) grantEndedLocked(a *confirmation, now sentAt) bool {
 
 // listNewerLocked compares by the clock of the server. The list and the stream
 // use separate connections, so requests may arrive in another order than they
-// were sent. Only that order is left within the same second, which is all the
-// precision a stream decision has. Called with mu held.
+// were sent. That order only decides if both were made at the same moment. A
+// server that tells no more than the second of a decision leaves the whole
+// second to it. Called with mu held.
 func (c *Core) listNewerLocked(a *confirmation) bool {
-	list, decision := c.listServerTime.Unix(), a.serverTime.Unix()
-	return list > decision || list == decision && c.listSent.mono.After(a.sent.mono)
+	list, decision := c.listServerTime, a.serverTime
+	if a.secondsOnly {
+		list = list.Truncate(time.Second)
+	}
+	return list.After(decision) || list.Equal(decision) && c.listSent.mono.After(a.sent.mono)
 }
 
 // ended reports that the server's own deadline has passed, as opposed to a
@@ -142,9 +159,6 @@ func (a *confirmation) valid(now sentAt) bool {
 }
 
 func (c *Core) deadlineLoop(ctx context.Context) {
-	if c.LegacyV1 {
-		return
-	}
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	for {
@@ -332,9 +346,11 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		c.lifeMu.Unlock()
 		d.emit(DaemonEvent{Kind: "connection", State: "connecting"})
 		dial, stop := context.WithTimeout(streamCtx, 15*time.Second)
-		opts := &websocket.DialOptions{HTTPClient: d.HTTPClient}
+		hello := &http.Request{Header: http.Header{}}
+		announce(hello)
+		opts := &websocket.DialOptions{HTTPClient: d.HTTPClient, HTTPHeader: hello.Header}
 		if d.BearerToken != "" {
-			opts.HTTPHeader = http.Header{"Authorization": {"Bearer " + d.BearerToken}}
+			opts.HTTPHeader.Set("Authorization", "Bearer "+d.BearerToken)
 		}
 		conn, res, err := websocket.Dial(dial, d.ServerURL+"/agent/v2/stream", opts)
 		stop()
@@ -364,7 +380,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			status = res.StatusCode
 		}
 		revoked := errors.Is(err, errDeviceRevoked) || websocket.CloseStatus(err) == hub.CloseCodeDeviceRevoked
-		cert := status == 401 || status == 403 || websocket.CloseStatus(err) == hub.CloseCodeCertExpired || revoked
+		denied := status == 401 || status == 403 || revoked
 		c.lifeMu.Lock()
 		c.cancelStream = nil
 		if c.life.Epoch != epoch {
@@ -379,23 +395,24 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			terminal = true
 			err = e
 		}
+		if status == http.StatusUpgradeRequired {
+			// Not the end of anything: it goes on once this program is updated.
+			err = errors.New("需要更新 Oliver ACCTS 才能继续托管")
+		}
 		if status == 404 {
 			c.upgradeRequired = true
 			err = errors.New(oldServer)
 			terminal = true
 		}
-		if cert {
+		if denied {
 			terminal = true
-			err = certExpiredError()
-			if status == 403 || status == 401 {
-				err = errAccessDenied
-			}
+			err = errAccessDenied
 			if revoked {
 				err = errDeviceRevoked
 				c.mu.Lock()
 				c.supersedeGrantReadsLocked()
 				c.cloudGrants = nil
-				c.exclusive = nil
+				c.forgetCardsLocked()
 				c.budgets, c.budgetCleanup = nil, nil
 				c.mu.Unlock()
 			}
@@ -446,7 +463,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 				c.queueReturn(d.CurrentState(), "user_return")
 				c.life.TargetGrant = nil
 			}
-			if errors.Is(err, errVerdict) && len(c.life.Conflicts) == 0 || cert || budgetStop {
+			if errors.Is(err, errVerdict) && len(c.life.Conflicts) == 0 || denied || budgetStop {
 				c.life.TargetGrant = nil
 			}
 			// An outdated server says nothing about the grant.
@@ -468,7 +485,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			}
 			if restored {
 				d.emit(DaemonEvent{Kind: "revoked", Detail: errDeviceRevoked.Error()})
-			} else if cert && !revoked {
+			} else if denied {
 				d.emit(DaemonEvent{Kind: "cert_expired"})
 			}
 			return err
@@ -779,7 +796,14 @@ func (s *v2Stream) active(ctx context.Context) error {
 		done := make(chan applied, 1)
 		applying = done
 		go func() {
-			ack, err := s.apply(child, m)
+			var ack hub.AgentMessage
+			var err error
+			if m.Login == store.LoginDevice {
+				err = c.cards.fill(child, &m)
+			}
+			if err == nil {
+				ack, err = s.apply(child, m)
+			}
 			done <- applied{ack, err}
 		}()
 	}
@@ -812,7 +836,7 @@ func (s *v2Stream) active(ctx context.Context) error {
 		case a := <-applying:
 			abort()
 			applying = nil
-			if errors.Is(a.err, errDesktopBusy) || errors.Is(a.err, errConfirmExpired) {
+			if errors.Is(a.err, errDesktopBusy) || errors.Is(a.err, errConfirmExpired) || errors.Is(a.err, errCardTokens) {
 				return a.err
 			}
 			if a.err != nil {

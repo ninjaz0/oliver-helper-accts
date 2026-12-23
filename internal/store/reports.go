@@ -230,8 +230,11 @@ func (s *Store) ErrorSummary() (int, int, error) {
 	return a, b, err
 }
 
-func (s *Store) ChangeError(actor, action, id string, status, note *string) error {
-	return s.changeError(actor, action, id, status, note, nil)
+func (s *Store) ChangeError(actor, action, id string) error {
+	if action != "server_error.resolve" && action != "server_error.delete" {
+		return ErrInvalid
+	}
+	return s.changeError(actor, action, id, nil, nil, nil)
 }
 
 // ChangeReportVersioned rejects stale edits and deletes, including two
@@ -253,9 +256,9 @@ func (s *Store) changeError(actor, action, id string, status, note *string, vers
 	var res sql.Result
 	switch action {
 	case "client_report.update":
-		res, err = tx.Exec("UPDATE client_reports SET status=coalesce(?,status),admin_note=coalesce(?,admin_note),updated_at=?,version=version+1 WHERE id=? AND (? IS NULL OR version=?)", status, note, now, id, version, version)
+		res, err = tx.Exec("UPDATE client_reports SET status=coalesce(?,status),admin_note=coalesce(?,admin_note),updated_at=?,version=version+1 WHERE id=? AND version=?", status, note, now, id, version)
 	case "client_report.delete":
-		res, err = tx.Exec("DELETE FROM client_reports WHERE id=? AND (? IS NULL OR version=?)", id, version, version)
+		res, err = tx.Exec("DELETE FROM client_reports WHERE id=? AND version=?", id, version)
 	case "server_error.resolve":
 		res, err = tx.Exec("UPDATE server_errors SET resolved_at=?,reopened=0 WHERE fingerprint=?", now, id)
 	case "server_error.delete":

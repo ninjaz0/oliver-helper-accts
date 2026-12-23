@@ -12,10 +12,10 @@ import (
 )
 
 type leaseState struct {
-	status                                          string
-	tenantID, label, deviceName                     string
-	accountID, userID, fingerprint                  string
-	generation, lastAck, lastPush, uploaded, endsAt int64
+	status                                string
+	tenantID, label, deviceName           string
+	accountID, userID, fingerprint        string
+	generation, lastAck, uploaded, endsAt int64
 }
 
 // These grants are terminal. Older clients still need the return handshake
@@ -76,13 +76,13 @@ func (s *Store) lateCleanup(tx *sql.Tx, grantID, accountID, deviceID string, gen
 func loadLease(tx *sql.Tx, grantID, accountID, deviceID string) (leaseState, error) {
 	var l leaseState
 	err := tx.QueryRow(`SELECT g.status,g.tenant_id, a.label, d.name, a.chatgpt_account_id, a.chatgpt_user_id,
-		a.rt_fingerprint, a.generation, g.last_ack_generation, g.last_push_at, g.return_uploaded_gen, g.ends_at
+		a.rt_fingerprint, a.generation, g.last_ack_generation, g.return_uploaded_gen, g.ends_at
 		FROM grants g JOIN accounts a ON a.id=g.account_id JOIN devices d ON d.id=g.device_id
 		WHERE g.id=? AND g.account_id=? AND g.device_id=? AND g.kind='lease'
 		AND g.status IN ('active','returning') AND a.mode='leased' AND a.refresh_owner=?
 		AND d.status='active' AND d.tenant_id=g.tenant_id`,
 		grantID, accountID, deviceID, DeviceOwner(deviceID)).Scan(
-		&l.status, &l.tenantID, &l.label, &l.deviceName, &l.accountID, &l.userID, &l.fingerprint, &l.generation, &l.lastAck, &l.lastPush, &l.uploaded, &l.endsAt)
+		&l.status, &l.tenantID, &l.label, &l.deviceName, &l.accountID, &l.userID, &l.fingerprint, &l.generation, &l.lastAck, &l.uploaded, &l.endsAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return l, fmt.Errorf("%w: 租约与账号、设备或当前刷新权不匹配", ErrForbidden)
 	}
@@ -91,7 +91,6 @@ func loadLease(tx *sql.Tx, grantID, accountID, deviceID string) (leaseState, err
 
 // Compare both JWTs independently: an old ID token must not mask a foreign
 // access token. This is an identity consistency check, not signature verification.
-// The legacy CompleteLeaseReturn path has no separate decoded identity inputs.
 func (l leaseState) checkIdentity(bundle vault.TokenBundle, incomingAccount, incomingUser string) error {
 	mismatch := fmt.Errorf("%w: 上传凭据的上游身份与租约不一致", ErrForbidden)
 	var account, user string
@@ -286,10 +285,6 @@ func (s *Store) ConfirmLeaseReturnWipe(grantID, accountID, deviceID string, gene
 	if !wiped {
 		return fmt.Errorf("%w: 设备尚未确认清理本地凭据", ErrConflict)
 	}
-	return s.finishLeaseReturn(grantID, accountID, deviceID, generation, false, reason)
-}
-
-func (s *Store) finishLeaseReturn(grantID, accountID, deviceID string, generation int64, undeliveredOnly bool, reason string) error {
 	tx, now, err := s.beginContact(deviceID)
 	if err != nil {
 		return err
@@ -297,13 +292,13 @@ func (s *Store) finishLeaseReturn(grantID, accountID, deviceID string, generatio
 	defer s.rollbackTx(tx)
 	l, err := loadLease(tx, grantID, accountID, deviceID)
 	if err != nil {
-		if !undeliveredOnly && generation > 0 && errors.Is(err, ErrForbidden) {
+		if generation > 0 && errors.Is(err, ErrForbidden) {
 			_, err := s.lateCleanup(tx, grantID, accountID, deviceID, generation, now, true, reason)
 			return err
 		}
 		return s.rejectLeaseContact(tx, grantID, accountID, deviceID, reason, err)
 	}
-	if undeliveredOnly && (l.lastAck != 0 || l.lastPush != 0) || !undeliveredOnly && (l.uploaded <= 0 || generation != l.uploaded || l.generation != l.uploaded) {
+	if l.uploaded <= 0 || generation != l.uploaded || l.generation != l.uploaded {
 		return fmt.Errorf("%w: 请先上传并确认最新一代租约凭据", ErrConflict)
 	}
 
@@ -326,11 +321,7 @@ func (s *Store) finishLeaseReturn(grantID, accountID, deviceID string, generatio
 	if err = touchTx(tx, deviceID, now, nil); err != nil {
 		return err
 	}
-	outcome, final := "returned", l.uploaded
-	if final == 0 {
-		outcome = status
-	}
-	if err := requireOne(tx.Exec(`UPDATE grants SET status=?,return_outcome=?,final_generation=?,closed_at=? WHERE id=? AND status IN ('active','returning')`, status, outcome, final, now, grantID)); err != nil {
+	if err := requireOne(tx.Exec(`UPDATE grants SET status=?,return_outcome=?,final_generation=?,closed_at=? WHERE id=? AND status IN ('active','returning')`, status, "returned", l.uploaded, now, grantID)); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE devices SET grant_seq = grant_seq + 1, device_seq=device_seq+1,excluded_account_id=? WHERE id=?`, accountID, deviceID); err != nil {
@@ -347,28 +338,7 @@ func (s *Store) finishLeaseReturn(grantID, accountID, deviceID string, generatio
 	if err := s.recordAuditTx(tx, l.tenantID, owner, "完成租约归还", "grant", grantID, fmt.Sprintf("%s · %s", l.label, l.deviceName), now); err != nil {
 		return err
 	}
-	action := status
-	if outcome == "returned" {
-		action = GrantActivityReturned
-	}
-	return s.commitTx(tx, GrantActivityEvent{GrantID: grantID, TenantID: l.tenantID, DeviceID: deviceID, AccountID: accountID, Action: action})
-}
-
-// CompleteLeaseReturn is the legacy single-request protocol. A nil bundle
-// is accepted only for a grant the device never acknowledged.
-func (s *Store) CompleteLeaseReturn(grantID, accountID, deviceID string, generation int64, bundle *vault.TokenBundle, atExpiresAt int64, reasons ...string) error {
-	reason, err := returnReason(reasons)
-	if err != nil {
-		return err
-	}
-	if bundle == nil {
-		return s.finishLeaseReturn(grantID, accountID, deviceID, generation, true, reason)
-	}
-	final, err := s.StageLeaseReturnUpload(grantID, accountID, deviceID, generation, *bundle, "", "", atExpiresAt, reason)
-	if err != nil {
-		return err
-	}
-	return s.ConfirmLeaseReturnWipe(grantID, accountID, deviceID, final, true, reason)
+	return s.commitTx(tx, GrantActivityEvent{GrantID: grantID, TenantID: l.tenantID, DeviceID: deviceID, AccountID: accountID, Action: GrantActivityReturned})
 }
 
 func returnReason(reasons []string) (string, error) {

@@ -10,8 +10,8 @@ import (
 )
 
 type backgroundState struct {
-	LegacyStop          bool              `json:"legacyStop,omitempty"`
-	LegacyRetry         bool              `json:"legacyRetry,omitempty"`
+	// Outdated: the background service is still the program of an earlier version.
+	Outdated            bool              `json:"outdated,omitempty"`
 	Exit                *agent.ExitStatus `json:"exit,omitempty"`
 	RestoreFailed       bool              `json:"restoreFailed,omitempty"`
 	Kind                string            `json:"kind"`
@@ -32,6 +32,23 @@ type desktopCore interface {
 	background() backgroundState
 	setBackground(context.Context, bool) (backgroundState, error)
 	openLoginItems() error
+	// The next ones are the part of updateWorld that depends on where the Core
+	// runs, see updates.go.
+	handOver(ctx context.Context, r agent.UpdateRecord, force bool) error
+	abandonHandOver()
+	lockForUpdate(ctx context.Context, on bool) error
+	// works says what is wrong with a Core that is ready: one that cannot read
+	// the state on disk goes on without ever writing.
+	works() error
+}
+
+// readable reports a Core that has understood the state on disk. That a server
+// is too old is no fault of this program.
+func readable(s agent.LocalSnapshot) error {
+	if l := s.View.Lifecycle; l.State == "incompatible" {
+		return errors.New(l.ReadOnlyText)
+	}
+	return nil
 }
 
 type quitOption struct {
@@ -60,9 +77,7 @@ func quitChoices(bg backgroundState, s agent.LocalSnapshot) quitOptions {
 		} else if s.Lifecycle.Intent == "stopped" {
 			q.Body = "托管已停用，仅退出界面不会更改系统后台设置。"
 		}
-		if bg.LegacyStop {
-			q.Body += "停止托管前请先升级后台组件。"
-		} else if !l.ReadOnly {
+		if !l.ReadOnly {
 			q.Options = append(q.Options, quitOption{"stop_and_quit", "停止托管并退出", "danger-ghost", false})
 		}
 		q.Options = append(q.Options, quitOption{"ui_only", "仅退出界面", "primary", true})
@@ -71,8 +86,6 @@ func quitChoices(bg backgroundState, s agent.LocalSnapshot) quitOptions {
 		q.Body = "退出将暂停托管。"
 		if l.State == "conflict" {
 			q.Body = "托管已暂停，本机冲突仍需处理。"
-		} else if l.PendingReturn != nil && bg.LegacyRetry {
-			q.Body += "归还前请先升级后台组件。"
 		} else if !l.ReadOnly && (l.PendingReturn != nil && l.PendingReturn.CanRetry || l.PendingReturn == nil && s.Grant.Mode == "lease") {
 			q.Options = append(q.Options, quitOption{"return_first", "先归还再退出", "danger-ghost", false})
 		}
@@ -125,7 +138,7 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 	pending := func(text string) (any, error) {
 		return map[string]any{"quitting": false, "pending": true, "text": text, "exit": exit}, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 35*time.Second) // see desktopStart
 	defer cancel()
 	localCore := bg.Kind == "session" || bg.Kind == "embedded"
 	switch p.Choice {
@@ -207,6 +220,16 @@ func cloudChoice(method string, raw json.RawMessage) bool {
 		return false
 	}
 	return method == "set_exclusive_current" || (method == "switch_account" || method == "switch_account_if_match") && p.Source == "cloud"
+}
+
+// startsHosting covers every way to begin hosting. A program that has to be
+// updated first refuses them.
+func startsHosting(method string, raw json.RawMessage) bool {
+	if method == "set_hosting_intent" {
+		var p struct{ Intent string }
+		return json.Unmarshal(raw, &p) == nil && p.Intent != "stopped"
+	}
+	return cloudChoice(method, raw)
 }
 
 // withHostingIntent lets the Core check the confirmed version before it starts

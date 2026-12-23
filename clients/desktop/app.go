@@ -26,13 +26,12 @@ import (
 
 const (
 	appName     = "Oliver ACCTS"
-	appBundleID = "com.oliver.accts"
+	appBundleID = agent.BundleID
 
 	popoverWidth         = 336
 	popoverInitialHeight = 380
 	popoverCornerRadius  = 12 // --r-window (macOS)
 
-	coreStopTimeout = 5 * time.Second
 	// firstFrameFallback shows a window even if the page never reports ui_ready (§7.2).
 	firstFrameFallback = 500 * time.Millisecond
 	// trayClickAfterBlur: a tray click that arrives right after the popover hid itself
@@ -71,6 +70,7 @@ type Shell struct {
 	coreCancel context.CancelFunc
 	coreDone   chan struct{}
 	coreReady  chan struct{}
+	accepted   chan struct{} // closed once this is the program to stay
 
 	feedbackPending bool
 	winMu           sync.Mutex // serializes window creation
@@ -93,6 +93,9 @@ type Shell struct {
 	quitting     atomic.Bool
 	pendingQuit  string // protected by mu
 	shutdownOnce sync.Once
+	start        updateStart   // what an update left for this program
+	shown        chan struct{} // closed once a page works
+	shownOnce    sync.Once
 	stopWatch    chan struct{}
 }
 
@@ -103,12 +106,20 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "无法定位配置目录:", err)
 		return 1
 	}
-	core, err := newDesktopCore(filepath.Join(cfgDir, "oliver-accts"), rt)
+	dir := filepath.Join(cfgDir, agent.DataFolder)
+	in := newInstaller(dir)
+	start, err := in.recoverUpdate(rt.AppPath, rt.Build)
+	if errors.Is(err, errUpdateRuns) {
+		return 0
+	}
+	if err != nil {
+		in.log("recovery: %v", err)
+	}
+	core, err := newDesktopCore(dir, rt)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "初始化失败:", err)
 		return 1
 	}
-
 	s := &Shell{
 		core:      core,
 		runtime:   rt,
@@ -116,17 +127,30 @@ func run() int {
 		windows:   map[string]*shellWindow{},
 		coreDone:  make(chan struct{}),
 		coreReady: make(chan struct{}),
+		accepted:  make(chan struct{}),
 		stopWatch: make(chan struct{}),
 		popHeight: popoverInitialHeight,
 		trayTone:  toneGray,
+		shown:     make(chan struct{}),
+		start:     start,
 		theme:     normalizeTheme(core.Snapshot().Config.Theme),
 	}
 	s.coreCtx, s.coreCancel = context.WithCancel(context.Background())
-	s.updates = newUpdateController(core, rt, func(st updateState) {
+	s.updates = newUpdateController(shellWorld{s, dir}, in, rt, func(st updateState) {
 		s.queue.push(pushEvent{Event: "update_state", Data: st})
-	}, s.quit)
+	})
 	s.bridge = newBridge(core, s, s.updates, rt)
 	s.bridge.clip.warn = func() { s.queue.push(pushEvent{"clipboard_warning", map[string]string{"message": clipboardWarning}}) }
+	s.bridge.signin.changed = func(st signinState) { s.queue.push(pushEvent{"card_signin", st}) }
+	s.bridge.signin.log = func(text string) {
+		_ = agent.ProcessLog(s.bridge.fallback.Dir, "desktop").Line("INFO", "signin", text)
+	}
+	s.bridge.signin.ended = func() {
+		// The window has covered or replaced the page that started it.
+		if sw := s.window(windowSettings); !s.quitting.Load() && (sw == nil || !sw.w.IsVisible()) {
+			s.openMainUI()
+		}
+	}
 	s.queue.prepareSnapshot = func(data any) any {
 		result := s.bridge.presentResult(data, s.bridge.revision.Add(1))
 		if snap, ok := result.(desktopSnapshot); ok && rt.Platform == "mac" && !core.background().Connected {
@@ -135,7 +159,7 @@ func run() int {
 		}
 		return result
 	}
-	s.bridge.fallback.Dir = filepath.Join(cfgDir, "oliver-accts")
+	s.bridge.fallback.Dir = filepath.Join(cfgDir, agent.DataFolder)
 
 	bindings := map[string]func(application.Window){}
 	if platformName == "mac" {
@@ -256,6 +280,10 @@ func (s *Shell) runCore() {
 		}
 	}()
 	defer close(s.coreDone)
+	if !s.showUpdate() {
+		return
+	}
+	go s.acceptUpdate()
 	if err := s.core.Run(s.coreCtx); err != nil && s.coreCtx.Err() == nil {
 		msg := err.Error()
 		if !errors.Is(err, agent.ErrCoreRunning) {
@@ -285,7 +313,8 @@ func (s *Shell) onStarted() {
 	s.ensureWindow(windowPopover, nil) // warm the popover so the first click is instant
 	s.setupTray()
 	go s.checkCrashes()
-	go s.updates.run(s.coreCtx, s.coreReady, updateFirstCheckDelay, updateCheckInterval)
+	drillSignin(s)
+	go s.updates.run(s.coreCtx, s.accepted, s.coreReady)
 	go watchAccessibility(s.stopWatch, s.broadcastEnv)
 	go migrateAutostart(s.autostart)
 	// A hand-started launch shows the main panel: the tray icon may be hidden
@@ -302,10 +331,6 @@ func (s *Shell) deliver(ev pushEvent) {
 		if snap, ok := ev.Data.(desktopSnapshot); ok {
 			s.onSnapshot(snap)
 		}
-	case "update_progress":
-		if p, ok := ev.Data.(agent.UpdateProgress); ok {
-			s.updates.handleProgress(p)
-		}
 	case "update_state", "core_error":
 	default:
 		for _, n := range s.rules.event(ev.Event, time.Now()) {
@@ -316,8 +341,9 @@ func (s *Shell) deliver(ev pushEvent) {
 }
 
 func (s *Shell) onSnapshot(snap desktopSnapshot) {
+	s.updates.follow(snap.ClientUpdate)
 	s.setTrayTone(snap.View.TrayTone, snap.View.StatusText)
-	for _, n := range s.rules.snapshotWithSequences(snap.LocalSnapshot, time.Now(), snap.exhaustion) {
+	for _, n := range s.rules.snapshot(snap.LocalSnapshot, time.Now()) {
 		s.notifier.notify(n)
 	}
 	s.bridge.mu.Lock()
@@ -518,7 +544,7 @@ func (s *Shell) windowOptions(name string, extra url.Values) application.Webview
 		o.Mac.TabbingMode = application.MacWindowTabbingModeDisallowed
 	case windowLogin:
 		o.Title = "登录 Oliver ACCTS"
-		o.Width, o.Height = 360, 508
+		o.Width, o.Height = 360, 424
 		o.MaximiseButtonState = application.ButtonDisabled
 		o.Mac.TitleBar = application.MacTitleBarHidden
 		o.Mac.TabbingMode = application.MacWindowTabbingModeDisallowed
@@ -780,11 +806,13 @@ func (s *Shell) desktopState() desktopState {
 		Backdrops:              bds,
 		Platform:               platformName,
 		Update:                 s.updates.state(),
+		Signin:                 s.bridge.signin.current(),
 		CoreError:              s.coreError(),
 	}
 }
 
 func (s *Shell) uiReady(window string, width, height int) {
+	s.shownOnce.Do(func() { close(s.shown) })
 	sw := s.window(window)
 	if sw == nil {
 		return
@@ -1056,12 +1084,15 @@ func (s *Shell) emitQuit(target string) {
 func (s *Shell) shutdownCore() {
 	s.shutdownOnce.Do(func() {
 		s.quitting.Store(true)
+		s.updates.left()
 		s.bridge.clip.flush()
+		s.bridge.signin.stop() // the core still has to hear about it
 		s.coreCancel()
 		select {
 		case <-s.coreDone:
 		case <-time.After(coreStopTimeout):
 		}
+		signinRemoved(3 * time.Second)
 		close(s.stopWatch)
 		s.queue.close()
 	})

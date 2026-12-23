@@ -3,12 +3,13 @@ import { createModalController } from '../modal.js';
 import { createVerifier, needsStep, showSteps, signIn } from '../session.js';
 import { createShopAdmin } from './shop.js';
 import { accountFreshness, probeFreshness, snapshotFreshness } from '../freshness.js';
-import { createCliEnrollHelper, formatDeviceLabel } from '../devices.js';
-import { buildActionConfirm, grantCounts, interpretDeliveryOutcome, validateGrantDraft } from '../grants.js';
+import { formatDeviceLabel } from '../devices.js';
+import { buildActionConfirm, grantCounts, interpretDeliveryOutcome, rented, validateGrantDraft } from '../grants.js';
 import { createBudgetAdmin } from './budgets.js';
 import { createDeletionAdmin } from './account-deletion.js';
 import { migrationWarnings, preserveHiddenSettings, validateTenant, initialUserKind, tenantFields, tenantModePayload, userModeLabel } from './tenants.js';
 import { createEgressAdmin } from './egress.js';
+import { createClientUpdates } from './client-updates.js';
 import { createExclusiveAdmin, exclusiveStatusLabel } from './exclusive.js';
 import { createAccountLogin } from './account-login.js';
 import { usageBatchOutcome } from './flows.js';
@@ -24,6 +25,7 @@ import {
   shortID,
   dispatchModeMeta,
   accountModeMeta,
+  accountUse,
   grantKindMeta,
   grantStatusMeta,
   eventKindLabel,
@@ -278,7 +280,8 @@ const exclusive = createExclusiveAdmin({
 const shopAdmin = createShopAdmin({ workspace: () => $('#workspace'), snapshot: () => state.snap, openModal, closeModal, dialogs, toast });
 // A session opened with the management key has no two-step codes.
 setVerifyHandler(createVerifier(() => !state.snap?.selfTenantId));
-const egress = createEgressAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, rerender: renderAll, refreshState });
+const egress = createEgressAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, refreshState });
+const clientUpdates = createClientUpdates({ workspace: $('#workspace'), openModal, closeModal, setModalLocked, toast });
 const budgets = createBudgetAdmin({
   workspace: $('#workspace'), openModal, closeModal, setModalLocked, preserveView, dialogs, toast, refreshState, openConfirmDialog, clock,
   openAudit() {
@@ -294,7 +297,6 @@ function resetWorkspace() {
   workspaceGeneration++;
   pendingRows.clear();
   clearTimeout(grantTimer);
-  closeEnroll();
   login.abort();
   historyRequests.abort();
   detailRequests.abort();
@@ -307,6 +309,7 @@ function resetWorkspace() {
   $('#deletion-alert-text').textContent = '';
   budgets.reset();
   egress.reset();
+  clientUpdates.close();
   shopAdmin.reset();
   setModalLocked(false);
   dialogs.forceClose();
@@ -537,9 +540,10 @@ $('#btn-refresh').addEventListener('click', async () => {
   const btn = $('#btn-refresh');
   setBusy(btn, true);
   if (state.tab === 'usage') loadUsage({ quota: true });
-  if (state.tab === 'audit') loadExitViews();
+  if (state.tab === 'audit' && state.auditSubTab === 'views') loadExitViews();
   egress.refresh();
   if (state.tab === 'shop') shopAdmin.reload();
+  if (state.tab === 'updates') clientUpdates.reload();
   await refreshState(false);
   setBusy(btn, false);
 });
@@ -550,11 +554,17 @@ const AUDIT_ACTIONS = {
   'exclusive.add': '添加独享账号', 'exclusive.login': '独享账号授权', 'exclusive.refresh': '独享账号续签',
   'exclusive.assign': '分配独享账号', 'exclusive.discard': '删除独享账号', 'exclusive.deliver': '下发独享账号',
   'exclusive.current_set': '设置当前账号', 'exclusive.auto_switch_set': '设置自动换号', 'exclusive.auto_switch': '自动换号',
-  'exclusive.password_view': '查看独享账号密码', '创建租户': '创建用户', '更新租户': '更新用户',
+  'exclusive.password_view': '查看独享账号密码', 'exclusive.mail_code': '读取独享账号的邮箱验证码',
+  'exclusive.login_start': '开始在电脑上登录', 'exclusive.device_login': '电脑登录成功', 'exclusive.login_failed': '电脑登录失败',
+  'exclusive.device_renew': '电脑上的登录续签', 'exclusive.device_fetch': '电脑取回登录', 'exclusive.device_lost': '电脑上的登录失效', 'exclusive.device_revoke': '撤销电脑上的登录',
+  'exclusive.fault': '独享账号异常', 'exclusive.edit': '修改独享账号资料', 'exclusive.client_login': '修改独享登录方式', 'exclusive.signin_rules': '修改登录页识别规则',
+  '创建租户': '创建用户', '更新租户': '更新用户',
+  'client_update.test': '推送客户端测试版', 'client_update.all': '客户端转为正式版', 'client_update.hold': '暂停推送客户端',
+  'tenant.insider': '修改内测用户',
   'egress.view_list': '查看设备列表的出口 IP', 'egress.view_current': '查看用户的当前出口 IP',
   'egress.view_history': '查看出口 IP 历史',
   'shop.order': '下单', 'shop.cancel': '取消订单', 'shop.complete': '完成人工服务', 'shop.reissue': '补发独享账号', 'shop.answer': '回复售后申请', 'shop.refund': '订单退款',
-  'shop.product_add': '新建商品', 'shop.product_update': '修改商品', 'shop.settings': '修改商店设置',
+  'shop.product_add': '新建商品', 'shop.product_update': '修改商品', 'shop.settings': '修改商店设置', 'shop.auto_reissue': '自动补发开关',
   'wallet.adjust': '调整余额', 'wallet.topup_refund': '充值退款', 'wallet.topup_refund_result': '确认退款结果',
   'invite.create': '新建邀请码', 'invite.update': '修改邀请码',
   'price_group.add': '新建价格组', 'price_group.update': '修改价格组', 'price_group.delete': '删除价格组', 'price_group.members': '调整价格组成员', 'price_group.keep_old': '现有用户保留原价',
@@ -765,7 +775,7 @@ function drawPage() {
   for (const btn of document.querySelectorAll('[data-platform-only="true"]')) {
     btn.hidden = !isPlatform;
   }
-  if (!isPlatform && ['exclusive', 'accounts', 'tenants', 'pools', 'swaps', 'errors', 'usage', 'budgets', 'egress', 'shop'].includes(state.tab)) {
+  if (!isPlatform && ['exclusive', 'accounts', 'tenants', 'pools', 'swaps', 'errors', 'usage', 'budgets', 'egress', 'updates', 'shop'].includes(state.tab)) {
     state.tab = 'overview';
   }
   if (!isPlatform && state.auditSubTab === 'token') {
@@ -779,7 +789,7 @@ function drawPage() {
     ? `${attention} 个已删除账号的登录撤销尚未成功，请在 ChatGPT 设置中检查会话并退出所有设备。` : '';
   // Nav badges
   for (const btn of document.querySelectorAll('#sidebar-nav .nav__item')) {
-    btn.classList.toggle('is-active', btn.dataset.tab === ({ exclusive: 'accounts', egress: 'devices' }[state.tab] || state.tab));
+    btn.classList.toggle('is-active', btn.dataset.tab === ({ exclusive: 'accounts', egress: 'devices', updates: 'devices' }[state.tab] || state.tab));
   }
   const alerts = adminAlerts(snap);
   const alertEl = $('#nav-alert-count');
@@ -804,6 +814,7 @@ function drawPage() {
     pools: ['账号池', '新建账号池'],
     devices: ['设备', ''],
     egress: ['出口 IP', ''],
+    updates: ['客户端更新', ''],
     shop: ['商店', ''],
     grants: ['授权', '发放授权'],
     swaps: ['换号审批', ''],
@@ -827,6 +838,7 @@ function drawPage() {
   if (state.tab !== 'budgets') budgets.reset();
   if (state.tab !== 'shop') shopAdmin.close();
   if (state.tab !== 'devices' && state.tab !== 'egress') egress.close();
+  if (state.tab !== 'updates') clientUpdates.close();
   if (state.tab !== 'audit' || !isPlatform) clearExitViews();
   switch (state.tab) {
     case 'overview':
@@ -844,10 +856,13 @@ function drawPage() {
       break;
     case 'devices':
       drawDevices(ws, snap);
-      egress.list(snap);
+      if (isPlatform) egress.list(snap);
       break;
     case 'egress':
       egress.user(snap);
+      break;
+    case 'updates':
+      clientUpdates.show();
       break;
     case 'shop':
       shopAdmin.show();
@@ -871,7 +886,6 @@ function drawPage() {
       renderAudit(snap);
       break;
   }
-  if (state.tab !== 'devices') closeEnroll();
   markPendingRows();
 }
 
@@ -887,6 +901,7 @@ export function adminAlerts(snap) {
   }
   for (const a of snap.exclusiveAccounts || []) {
     if (a.status === 'needs_relogin') alerts.set('exclusive:' + a.id, '独享需重新授权');
+    if (a.status === 'fault') alerts.set('exclusive:' + a.id, '独享登录异常');
   }
   return alerts;
 }
@@ -921,7 +936,7 @@ function renderOverview(snap) {
       <div class="kpi-card">
         <div class="kpi-card__label">号池账号</div>
         <div class="kpi-card__value">${s.totalAccounts}</div>
-        <div class="kpi-card__sub">空闲 ${s.idleAccounts} · A 共享 ${s.sharedAccounts} · 单设备租用 ${s.leasedAccounts}</div>
+        <div class="kpi-card__sub">空闲 ${s.idleAccounts} · 共享 ${s.sharedAccounts} · 单设备租用 ${s.leasedAccounts}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-card__label">在线设备</div>
@@ -952,8 +967,8 @@ function renderOverview(snap) {
               <thead><tr><th>操作</th><th>详情</th><th>时间</th></tr></thead>
               <tbody>
                 ${recentAudit.map((l) => `<tr>
-                  <td><div class="cell-main">${esc(auditAction(l.action))}</div><div class="cell-sub">${esc(auditActor(l.actor))}</div><div class="cell-sub">${esc(l.targetType)} ${esc(l.targetId)}</div></td>
-                  <td>${esc(l.detail || '—')}</td>
+                  <td><div class="cell-main">${esc(auditAction(l.action))}</div><div class="cell-sub">${esc(auditActor(l.actor))}</div></td>
+                  <td class="recent-detail" title="${esc(`${l.targetType} ${l.targetId}`)}">${esc(l.detail || `${l.targetType} ${shortID(l.targetId, 10)}`)}</td>
                   <td class="num muted">${esc(fmtRelative(l.at))}</td>
                 </tr>`).join('')}
               </tbody>
@@ -985,7 +1000,7 @@ function renderOverview(snap) {
                 <tbody>
                   ${snap.grants.slice(0, 6).map((g) => `<tr>
                     <td><div class="cell-main">${esc(g.accountLabel)}</div><div class="cell-sub">${esc(g.deviceName)}</div></td>
-                    <td><span class="badge ${grantKindMeta(g.kind).cls}">${grantKindMeta(g.kind).label}</span></td>
+                    <td><span class="badge ${grantKindMeta(g).cls}">${grantKindMeta(g).label}</span></td>
                     <td class="num">${esc(fmtRemaining(g.endsAt, clock.now()))}</td>
                   </tr>`).join('')}
                 </tbody>
@@ -1073,7 +1088,7 @@ function renderAccounts(snap) {
             <button type="button" class="btn btn--sm" data-usage-all>检测号池</button>
           </div>
         </div>
-        <p class="field__hint panel__note">测额和深测会访问上游。发现严重异常时，可能触发已启用的自动换号。</p>
+        <p class="field__hint panel__note">测额和深测可能触发自动换号。</p>
         <div id="acc-table-slot"></div>
       </div>
     `;
@@ -1081,7 +1096,7 @@ function renderAccounts(snap) {
   const filters = [
     ['all', `全部 (${snap.accounts.length})`],
     ['idle', `空闲 (${snap.summary.idleAccounts})`],
-    ['shared', `A 共享 (${snap.summary.sharedAccounts})`],
+    ['shared', `共享 (${snap.summary.sharedAccounts})`],
     ['leased', `单设备租用 (${snap.summary.leasedAccounts})`],
     ['alert', `号池告警 (${[...adminAlerts(snap).keys()].filter(k => k.startsWith('pool:')).length})`],
   ];
@@ -1099,12 +1114,12 @@ function renderAccountTable(snap) {
   let filtered = snap.accounts.filter((a) => {
     if (state.accountFilter === 'alert') {
       if (!alerts.has('pool:' + a.id)) return false;
-    } else if (state.accountFilter !== 'all' && a.mode !== state.accountFilter) {
+    } else if (state.accountFilter !== 'all' && accountUse(a) !== state.accountFilter) {
       return false;
     }
     const fresh = accountFreshness(a, clock);
     return matchesSearch(state.accountSearch, [a.label, a.email, a.planType, a.chatgptAccountId,
-      accountModeMeta(a.mode).label, dispatchModeMeta(a.dispatchMode).label,
+      accountModeMeta(accountUse(a)).label, dispatchModeMeta(a.dispatchMode).label,
       a.healthStatus && healthMeta(fresh.healthStatus).label, a.healthStatus && healthMeta(a.healthStatus).label]);
   });
   if (state.accountSort === 'expiry') filtered = sortByExpiry(filtered, 'atExpiresAt');
@@ -1127,7 +1142,7 @@ function renderAccountTable(snap) {
         <tbody>
           ${filtered.map((a) => {
             const dm = dispatchModeMeta(a.dispatchMode);
-            const mm = accountModeMeta(a.mode);
+            const mm = accountModeMeta(accountUse(a));
             const owner = fmtOwner(a.refreshOwner, devicesById);
             const poolNames = (a.poolIds || []).map((pid) => (poolsById.get(pid) ? poolsById.get(pid).name : pid));
             const canServerRefresh = a.refreshOwner === 'server' && a.hasRefreshToken && (a.mode === 'idle' || a.mode === 'shared');
@@ -1262,10 +1277,6 @@ function renderUsage(snap) {
   if (!$('#usage-root')) {
     $('#workspace').innerHTML = `
       <div id="usage-root" class="usage-root">
-        <div class="usage-note">
-          <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
-          <span>口径：客户端上报的本机 Codex 已观测 Token 用量（不含云端任务与普通 ChatGPT 聊天），默认按北京时间（UTC+8）自然日统计；正式总数仅含高置信归属记录，严禁作为自动扣费凭证。</span>
-        </div>
         <div class="usage-note usage-note--warn" id="usage-disabled" hidden>
           <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
           <span id="usage-disabled-text"></span>
@@ -1280,7 +1291,7 @@ function renderUsage(snap) {
               <select class="select" id="usage-tenant" aria-label="按用户筛选"></select>
               <select class="select" id="usage-account" aria-label="按账号筛选"></select>
               <span class="usage-chips" id="usage-chips"></span>
-              <label class="checkbox-row"><input type="checkbox" id="usage-est"><span>显示旧版 Codex 估算（单独分列，不并入正式总数）</span></label>
+              <label class="checkbox-row"><input type="checkbox" id="usage-est"><span>显示旧版 Codex 估算</span></label>
               <span class="usage-est-note" id="usage-est-note" hidden></span>
               <span class="usage-filters__spacer"></span>
               <span class="usage-updated" id="usage-updated"></span>
@@ -1315,7 +1326,6 @@ function renderUsage(snap) {
           <div class="panel__head">
             <div>
               <h2 class="panel__title">设备采集状态</h2>
-              <div class="usage-panel-sub">客户端每 5 分钟或状态切换时上报；仅统计使用平台托管账号期间的本机记录。</div>
             </div>
           </div>
           <div id="usage-devices"><div class="usage-loading">加载中…</div></div>
@@ -1324,8 +1334,7 @@ function renderUsage(snap) {
         <div class="panel panel--quota">
           <div class="panel__head">
             <div>
-              <h2 class="panel__title">上游额度使用率历史（% · 非 Token，仅供对照）</h2>
-              <div class="usage-panel-sub usage-panel-sub--quota">此处显示整个账号的使用率。个人余额和 Plus 基准请查看「个人额度」。</div>
+              <h2 class="panel__title">上游额度使用率历史</h2>
             </div>
             <select class="select select--sm" id="usage-quota-account" aria-label="选择账号查看额度历史"></select>
           </div>
@@ -1750,7 +1759,7 @@ function handleUsageClick(e) {
     if (!tid) return true;
     openConfirmDialog({
       title: `擦除历史用量 · ${name}`,
-      message: `将永久擦除用户「${name}」(${tid}) 的全部历史 Token 记录，操作不可撤销。执行个人额度限制的 A 模式授权将暂停，请在「个人额度」重新核准剩余额度或等待下期重置。`,
+      message: `将永久擦除用户「${name}」(${tid}) 的全部历史 Token 记录，操作不可撤销。执行个人额度限制的共享授权将暂停，请在「个人额度」重新核准剩余额度或等待下期重置。`,
       confirmLabel: '擦除',
       onConfirm: async (_, task) => {
         await api.eraseTenantUsage(tid);
@@ -1900,7 +1909,7 @@ function renderTenants(snap) {
                 const personal = t.userKind === 'exclusive';
                 return `<tr>
                   <td>
-                    <div class="cell-main">${esc(t.name)}${t.isAdmin ? ' <span class="badge badge--brand">管理员</span>' : ''}</div>
+                    <div class="cell-main">${esc(t.name)}${t.isAdmin ? ' <span class="badge badge--brand">管理员</span>' : ''}${t.insider ? ' <span class="badge badge--neutral">内测</span>' : ''}</div>
                     <div class="cell-sub">${t.username ? `<span class="mono">${esc(t.username)}</span>${personal ? '' : ' · '}` : ''}${personal ? '' : esc(t.planName)}</div>
                   </td>
                   <td>
@@ -1908,7 +1917,7 @@ function renderTenants(snap) {
                   </td>
                   <td class="num">
                     <div>设备 ${esc(t.activeDevices)}/${esc(t.maxDevices)}</div>
-                    ${personal ? '' : `<div class="cell-sub">A 共享 ${esc(t.activeShared)} · 单设备租用 ${esc(t.activeLeases)}</div>`}
+                    ${personal ? '' : `<div class="cell-sub">共享 ${esc(t.activeShared)} · 单设备租用 ${esc(t.activeLeases)}</div>`}
                   </td>
                   <td>
                     <div class="cell-main">${esc(userModeLabel(t, counts.get(t.id)))}${!personal && t.accessMode === 'pool_managed' && t.currentAccountLabel ? ` <span class="cell-sub">· 当前 ${esc(t.currentAccountLabel)}</span>` : ''}</div>
@@ -1977,7 +1986,6 @@ function renderPools(snap) {
     <div class="panel">
       <div class="panel__head">
         <h2 class="panel__title">账号池</h2>
-        <span class="field__hint">不含独享账号。占用含主用、待命和归还中。可发放只看账号自身条件，共享账号占用后仍可发放，具体用户和设备的限制在发放时核对。</span>
       </div>
       ${snap.pools.length === 0
         ? `<div class="empty"><div class="empty__title">暂无账号池</div><button type="button" class="btn" data-action="new-pool">新建账号池</button></div>`
@@ -2015,28 +2023,8 @@ function renderPools(snap) {
 
 // --- Devices Tab ---
 
-function certificateText(d) {
-  if (!d.certFingerprint && !d.certIssuedAt && !d.certExpiresAt) return '证书不适用或无记录';
-  const left = Date.parse(d.certExpiresAt) - clock.now();
-  const status = left <= 0 ? '已过期' : left <= 7 * 86400000 ? '7 天内到期' : '';
-  return '证书签发 ' + (d.certIssuedAt ? fmtDateTime(d.certIssuedAt) : '未知') +
-    ' · 到期 ' + (d.certExpiresAt ? fmtDateTime(d.certExpiresAt) : '未知') + ' ' + status;
-}
-
-const enrollTenants = [];
-let enroll = null;
-function closeEnroll() {
-  enroll?.reset();
-  enroll = null;
-}
 function drawDevices(ws, snap) {
-  enrollTenants.splice(0, Infinity, ...snap.tenants.filter(t => t.status === 'active')
-    .map(t => ({ id: t.id, name: t.username ? `${t.name} · ${t.username}` : t.name })));
-  if (!enroll || !$('#device-slot')) {
-    closeEnroll();
-    ws.innerHTML = '<div id="device-slot"></div><div id="cli-enroll-root"></div>';
-    enroll = createCliEnrollHelper({ root: $('#cli-enroll-root'), clock, admin: true, tenants: enrollTenants });
-  }
+  if (!$('#device-slot')) ws.innerHTML = '<div id="device-slot"></div>';
   // The poll must not deselect an address that is being copied. The time
   // since a device was online changes every minute and is filled in.
   const slot = $('#device-slot');
@@ -2062,17 +2050,18 @@ function renderDevices(snap) {
     return `<div><span class="badge badge--brand">独享</span></div><div class="cell-sub">${email ? esc(email) : '未选择账号'}</div>`;
   };
 
-  const exits = egress.enabled;
+  const exits = snap.role === 'platform';
 
   return `
-    <div class="panel" data-exits="${exits}">
+    <div class="panel">
       <div class="panel__head">
         <h2 class="panel__title">设备</h2>
+        ${snap.role === 'platform' ? '<button type="button" class="btn btn--sm" data-goto-tab="updates">客户端更新</button>' : ''}
         ${exits ? '<button type="button" class="btn btn--sm" data-goto-tab="egress">出口 IP 记录</button>' : ''}
       </div>
       ${exits ? '<div id="exit-notes"></div>' : ''}
       ${snap.devices.length === 0
-        ? `<div class="empty"><div class="empty__title">暂无设备</div><div class="empty__desc">在客户端使用账号密码登录，或用下方命令行登记。</div></div>`
+        ? `<div class="empty"><div class="empty__title">暂无设备</div><div class="empty__desc">在客户端使用账号密码登录后显示在这里。</div></div>`
         : `<div class="table-wrap"><table class="device-table">
             <thead><tr><th>设备</th><th>状态</th>${exits ? '<th>出口 IP</th>' : ''}<th>环境</th><th>当前授权</th><th class="actions-heading">操作</th></tr></thead>
             <tbody>
@@ -2098,12 +2087,11 @@ function renderDevices(snap) {
                   </td>
                   ${exits ? `<td data-label="出口 IP" class="exit-cell" ${d.status === 'active' ? `data-exit-device="${esc(d.id)}"` : ''}><span class="muted">—</span></td>` : ''}
                   <td data-label="环境">
-                    <div class="cell-sub">${esc(certificateText(d))}</div>
                     <div class="cell-main">${appParts.length ? esc(appParts.join(' · ')) : '<span class="muted">—</span>'}</div>
                   </td>
                   <td data-label="当前授权">
                     ${exclusiveCell(d) || (activeG
-                      ? `<div><span class="badge ${grantKindMeta(activeG.kind).cls}">${grantKindMeta(activeG.kind).label}</span></div><div class="cell-sub">${esc(activeG.accountLabel)}${standbyCount > 0 ? ` · +${standbyCount}` : ''}</div>`
+                      ? `<div><span class="badge ${grantKindMeta(activeG).cls}">${grantKindMeta(activeG).label}</span></div><div class="cell-sub">${esc(activeG.accountLabel)}${standbyCount > 0 ? ` · +${standbyCount}` : ''}</div>`
                       : standbyCount > 0
                         ? `<span class="muted">待命 ${standbyCount} 个</span>`
                         : '<span class="muted">—</span>')}
@@ -2144,7 +2132,7 @@ export function renderGrants(snap) {
             <thead><tr><th>账号 / 设备</th><th>模式 / 状态</th><th>同步</th><th>剩余</th><th class="actions-heading">操作</th></tr></thead>
             <tbody>
               ${snap.grants.map((g) => {
-                const km = grantKindMeta(g.kind);
+                const km = grantKindMeta(g);
                 const sm = grantStatusMeta(g.status);
                 const acc = accsById.get(g.accountId);
                 const targetGen = acc ? acc.generation : 0;
@@ -2175,7 +2163,7 @@ export function renderGrants(snap) {
                   <td>
                     <div class="row-actions">
                       ${g.kind === 'share'
-                        ? `<button type="button" class="btn btn--sm" data-grant-rotate="${esc(g.id)}">换号</button>
+                        ? `${g.rental ? '' : `<button type="button" class="btn btn--sm" data-grant-rotate="${esc(g.id)}">换号</button>`}
                            <button type="button" class="btn btn--ghost-danger btn--sm" data-grant-release="${esc(g.id)}" data-grant-kind="share">收回</button>`
                         : `<button type="button" class="btn btn--sm" data-grant-release="${esc(g.id)}" data-grant-kind="lease" data-grant-hosting="${(devicesById.get(g.deviceId)?.hosting ?? g.deviceOnline) ? '1' : '0'}">${g.status === 'returning' ? '催还 / 强收' : '归还'}</button>`}
                     </div>
@@ -2225,7 +2213,7 @@ export function movePage(event, filters, load) {
 
 function renderAudit(snap, table = true) {
   if (!$('#audit-table-slot')) {
-    loadExitViews();
+    if (state.auditSubTab === 'views') loadExitViews();
     $('#workspace').innerHTML = `
       <div class="panel">
         <div class="panel__head">
@@ -2263,7 +2251,7 @@ function renderAudit(snap, table = true) {
     ${snap.role === 'platform' ? `<button type="button" class="segmented__item ${state.auditSubTab === 'token' ? 'is-active' : ''}" data-audit-sub="token">Token 历史</button>` : ''}
     <button type="button" class="segmented__item ${state.auditSubTab === 'audit' ? 'is-active' : ''}" data-audit-sub="audit">审计历史</button>
     <button type="button" class="segmented__item ${state.auditSubTab === 'swaps' ? 'is-active' : ''}" data-audit-sub="swaps">换号记录</button>
-    ${snap.role === 'platform' && (state.exitViews?.enabled || state.exitViews?.hasViews || state.exitViews?.error) ? `<button type="button" class="segmented__item ${views ? 'is-active' : ''}" data-audit-sub="views">出口 IP 查看记录</button>` : ''}
+    ${snap.role === 'platform' ? `<button type="button" class="segmented__item ${views ? 'is-active' : ''}" data-audit-sub="views">出口 IP 查看记录</button>` : ''}
   `;
   const bar = $('#audit-filters');
   if (bar.shown !== tabs) {
@@ -2284,21 +2272,16 @@ async function loadExitViews() {
   if (state.snap?.role !== 'platform') return;
   state.exitViewsController?.abort();
   const controller = state.exitViewsController = new AbortController();
-  const summary = state.auditSubTab !== 'views';
   let loaded;
   try {
-    loaded = await api.egressViews({ summary, signal: controller.signal });
-    if (!summary) loaded.hasViews = Boolean(loaded.views?.length);
+    loaded = await api.egressViews({ signal: controller.signal });
   } catch (err) {
-    loaded = [403, 404].includes(err.status) ? { enabled: false, hasViews: false } : { error: err.message };
+    loaded = { error: err.message };
   }
   if (controller.signal.aborted || state.snap?.role !== 'platform' || state.tab !== 'audit') return;
   state.exitViewsController = null;
   state.exitViews = loaded;
-  const gone = !loaded.enabled && !loaded.hasViews && !loaded.error && state.auditSubTab === 'views';
-  if (gone) state.auditSubTab = 'audit';
-  // Only the tab bar changes unless the views themselves are on screen.
-  renderAudit(state.snap, gone || state.auditSubTab === 'views');
+  if (state.auditSubTab === 'views') renderAuditTable(state.snap);
 }
 
 // The latest 200 views arrive at once, so they are searched here.
@@ -2407,7 +2390,7 @@ function chooseAccountPurpose() {
       <div class="field__hint">授权链接 / 设备码 · 先录入账号资料</div>
     </div>
     <div class="field">
-      <button type="button" class="btn btn--lg" id="add-pool">号池账号 · A 共享或单设备租用</button>
+      <button type="button" class="btn btn--lg" id="add-pool">号池账号 · 共享或单设备租用</button>
       <div class="field__hint">授权链接 / 设备码 / 导入 JSON</div>
     </div>
   </div>`);
@@ -2432,7 +2415,7 @@ function openEditAccountModal(acc) {
         <div class="field">
           <span class="field__label">分发模式</span>
           <div class="segmented" id="ea-dispatch">
-            <button type="button" class="segmented__item ${dispatchMode === 'share' ? 'is-active' : ''}" data-dm="share" ${modeLocked ? 'disabled' : ''}>A 共享</button>
+            <button type="button" class="segmented__item ${dispatchMode === 'share' ? 'is-active' : ''}" data-dm="share" ${modeLocked ? 'disabled' : ''}>共享</button>
             <button type="button" class="segmented__item ${dispatchMode === 'lease' ? 'is-active' : ''}" data-dm="lease" ${modeLocked ? 'disabled' : ''}>单设备租用</button>
           </div>
           ${modeLocked ? '<span class="field__hint">收回当前授权后可切换模式</span>' : ''}
@@ -2536,7 +2519,6 @@ function openTenantModal(existing = null) {
     existing ? `编辑 · ${existing.name}` : '新建用户',
     `
       <form id="tenant-form" class="form-stack">
-        <p class="field__hint">${existing ? esc(existing.id) : '本页新建默认个人独享，API 省略用户类型时默认号池。'} 管理员不能获配独享卡。修改密码将退出原有会话。</p>
         ${self ? '<p>正在编辑本人。停用或取消管理员须由其他管理员操作。</p>' : ''}
         <div id="tf-migration" role="status" class="review-copy" hidden></div>
         <div class="segmented segmented--fill" id="tf-kind" role="group" aria-label="用户类型">
@@ -2561,6 +2543,7 @@ function openTenantModal(existing = null) {
           <div class="field">
             <label class="field__label" for="tf-pass">${existing && existing.hasPassword ? '重置密码' : '密码（6–128 字节）'}</label>
             <input id="tf-pass" class="input" type="password" ${existing ? '' : 'required'} autocomplete="new-password" placeholder="${existing && existing.hasPassword ? '留空不修改' : '输入密码'}">
+            ${existing ? '<span class="field__hint">改密码会退出原有登录</span>' : ''}
           </div>
         </div>
         <div class="form-grid">
@@ -2582,7 +2565,12 @@ function openTenantModal(existing = null) {
             <input type="checkbox" id="tf-admin" ${self ? 'disabled' : ''} ${existing?.isAdmin ? 'checked' : ''}>
             <span>同时具备平台管理员权限</span>
           </label>
-          <span class="field__hint">网页登录后进入管理控制台；桌面客户端始终按普通用户授权。</span>
+        </div>
+        <div class="field">
+          <label class="checkbox-row">
+            <input type="checkbox" id="tf-insider" ${existing?.insider ? 'checked' : ''}>
+            <span>内测用户</span>
+          </label>
         </div>
         <label class="checkbox-row" data-fields="exclusive">
           <input type="checkbox" role="switch" id="tf-auto-switch" ${existing?.exclusiveAutoSwitch ? 'checked' : ''}>
@@ -2612,7 +2600,7 @@ function openTenantModal(existing = null) {
           ${pools.length === 0
             ? '<span class="field__hint">暂无账号池</span>'
             : `<div class="pool-expiry-list">${pools.map(poolRow).join('')}</div>
-               <span class="field__hint">用户账号长期有效；每个号池单独设置到期日，留空为永久。修改已过期号池的日期即可续期。</span>`}
+               <span class="field__hint">留空为永久。</span>`}
         </div>
         <div class="form-stack" data-fields="managed">
           <div class="field">
@@ -2733,6 +2721,7 @@ function openTenantModal(existing = null) {
         swapDailyLimit: $('#tf-swap-limit').value.trim() === '' ? 3 : Math.max(0, Number($('#tf-swap-limit').value) || 0),
       }),
       isAdmin: $('#tf-admin').checked,
+      insider: $('#tf-insider').checked,
     };
     const unassigned = existing?.accessMode === 'single' && !existing.singleAccountId;
     if (payload.accessMode === 'single' && !payload.singleAccountId && !unassigned) {
@@ -2749,6 +2738,7 @@ function openTenantModal(existing = null) {
 
     if (userKind === 'exclusive' && blockers.length) return;
     if (existing && existing.isAdmin === payload.isAdmin && !self) delete payload.isAdmin;
+    if (existing && Boolean(existing.insider) === payload.insider) delete payload.insider;
     preserveHiddenSettings(payload, existing);
     const problem = validateTenant(payload, self);
     if (problem) return dialogs.announce(problem);
@@ -2786,8 +2776,8 @@ function openTenantModal(existing = null) {
 export function describeImpact(p) {
   if (!p.impactDigest || !Number.isInteger(p.version)) throw new Error('预演结果不完整，请刷新核对');
   const lines = ['号池 ' + p.poolId + ' · 版本 ' + p.version,
-    '账号保留。失去最后有效号池覆盖的共享授权将失效，租约将按归还规则收回，多池覆盖的授权期限可能缩短。'];
-  for (const [key, label] of Object.entries({ active: '主用共享', standby: '待命', lease: '租约', shortened: '缩期', enforceRules: '执行中额度规则' })) {
+    '账号保留。失去最后有效号池覆盖的授权将失效，旧版租约将按归还规则收回，多池覆盖的授权期限可能缩短。'];
+  for (const [key, label] of Object.entries({ active: '使用中', standby: '待命', lease: '旧版租约', shortened: '缩期', enforceRules: '执行中额度规则' })) {
     lines.push(label + ' ' + p[key].length + ' 项');
     for (const row of p[key]) lines.push(' · ' + [row.tenantId, row.id, row.accountId, row.deviceId,
       row.newEndsAt && fmtDateTime(new Date(row.newEndsAt * 1000).toISOString())].filter(Boolean).join(' / '));
@@ -2926,7 +2916,7 @@ function openPoolModal(existing = null) {
 
 function openGrantModal() {
   const snap = state.snap;
-  const leasedDeviceIds = new Set(snap.grants.filter((g) => g.kind === 'lease').map((g) => g.deviceId));
+  const leasedDeviceIds = new Set(snap.grants.filter(rented).map((g) => g.deviceId));
   const grantCountByDev = new Map();
   for (const g of snap.grants) grantCountByDev.set(g.deviceId, (grantCountByDev.get(g.deviceId) || 0) + 1);
   let kind = 'share';
@@ -2979,7 +2969,7 @@ function openGrantModal() {
           <div class="field">
             <span class="field__label">模式</span>
             <div class="segmented" id="gr-kind">
-              <button type="button" class="segmented__item ${kind === 'share' ? 'is-active' : ''}" data-k="share">A 共享</button>
+              <button type="button" class="segmented__item ${kind === 'share' ? 'is-active' : ''}" data-k="share">共享</button>
               <button type="button" class="segmented__item ${kind === 'lease' ? 'is-active' : ''}" data-k="lease">单设备租用</button>
             </div>
           </div>
@@ -3586,7 +3576,7 @@ function errorTime(t) {
 }
 function renderErrors() {
   if ($('#error-list')) { $('#error-list').refresh(); return; }
-  $('#workspace').innerHTML = `<div class="panel"><div class="panel__head"><div class="toolbar">
+  $('#workspace').innerHTML = `<div class="panel"><div class="panel__head"><div class="toolbar toolbar--filters">
     <div class="segmented" id="error-tabs">
       <button class="segmented__item is-active">客户端上报 (<span id="report-count">…</span>)</button>
       <button class="segmented__item">服务端错误 (<span id="server-count">…</span>)</button>

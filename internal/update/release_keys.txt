@@ -1,0 +1,5 @@
+# Public keys that may sign releases of Oliver ACCTS, one per line: a name and
+# the key. accts-sign writes them here. A build for users needs both "main" and
+# "backup". The private halves never belong into this repository.
+main nv19t/4EDVQgHmR4Eypqji14GGklwUm6Qltf6Se4LgM=
+backup kwlKuEAOpEHtg2tlcFiTXQSJ1VPeWr5RTqk6JqtxgXs=

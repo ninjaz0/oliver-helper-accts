@@ -72,7 +72,7 @@ export function sourceSummary(sources = []) {
     </div>`;
   });
   return `<div class="budget-sources num">${rows.join('')}</div>
-    <p class="field__hint">适用于新周期。<a href="https://codexradar.com/#overview-quota" target="_blank" rel="noopener noreferrer">CodexRadar 周额度估算 ↗</a> 按 API 等价美元展示，仅用于计量。已有周期保持原基准。</p>`;
+    <p class="field__hint"><a href="https://codexradar.com/#overview-quota" target="_blank" rel="noopener noreferrer">CodexRadar 周额度估算 ↗</a></p>`;
 }
 
 export function radarFailure(err, sources = []) {
@@ -94,7 +94,7 @@ export function reviewBasis(rule) {
 }
 
 export function calibrationSummary(c, published = false, contributions = [], accounts = []) {
-  if (!c) return '<span class="muted">尚未发布本地测算。已有有效公开读数的档位可直接使用。</span>';
+  if (!c) return '';
   const valid = c.ready && c.capacity > 0;
   const title = c.capacity > 0 ? `1 份 Plus ≈ ${fmtExactInt(c.capacity)} 加权单位 / 周` : '基准待测';
   const weight = n => n > 0 ? (n / 1e6).toLocaleString('zh-CN', { maximumFractionDigits: 6 }) : '待测';
@@ -123,7 +123,7 @@ export function calibrationSummary(c, published = false, contributions = [], acc
 
 const page = `<section class="panel" id="budget-list">
   <div class="panel__head">
-    <div><h2 class="panel__title">A 模式额度规则</h2><p class="panel__sub">同一用户的设备共用余额，换号不重置。时间均为北京时间。</p></div>
+    <div><h2 class="panel__title">个人额度规则</h2></div>
     <div class="row-actions">
       <select class="select select--sm" id="budget-filter" aria-label="按用户筛选"></select>
       <button type="button" class="btn btn--sm" id="budget-log">操作记录</button>
@@ -135,8 +135,7 @@ const page = `<section class="panel" id="budget-list">
 </section>
 <section class="panel">
   <div class="panel__head">
-    <div><h2 class="panel__title">套餐周额度基准</h2>
-      <p class="panel__sub">本地按 Plus 的 1、10、20、50 倍估算。样本不足或偏差超过 15% 时，采用该档 CodexRadar 周额度。</p></div>
+    <div><h2 class="panel__title">套餐周额度基准</h2></div>
     <div class="row-actions">
       <button type="button" class="btn btn--sm" id="budget-radar">刷新公开数据</button>
       <button type="button" class="btn btn--sm" id="budget-calibrate">测算本地 Plus</button>
@@ -278,7 +277,7 @@ export function createBudgetAdmin(ui) {
   async function edit(snapshot, initial = {}) {
     if (snapshot.role !== 'platform') return;
     const tenantId = initial.tenantId || $('#budget-filter')?.value || '';
-    openModal('A 模式个人额度', '<div class="usage-loading" id="budget-loading">读取当前规则…</div>');
+    openModal('个人额度', '<div class="usage-loading" id="budget-loading">读取当前规则…</div>');
     const slot = $('#budget-loading');
     try {
       // Also used from a tenant, pool or account row, without opening the tab.
@@ -513,7 +512,7 @@ function openEditor(ui, snap, data, initial, saved) {
 
   let current;
   const form = modalSteps(ui, {
-    title: 'A 模式个人额度', body, previewLabel: '预览影响', saveLabel: '确认保存',
+    title: '个人额度', body, previewLabel: '预览影响', saveLabel: '确认保存',
     read() {
       const values = Object.fromEntries(Array.from(form.elements).filter(e => e.name).map(e => [e.name, e.value]));
       const input = budgetPayload(values, current);
@@ -546,7 +545,7 @@ function openEditor(ui, snap, data, initial, saved) {
         ${renderBudget(b, { tenant: tenantLabel(tenant()), name: field('targetId').selectedOptions[0].textContent, preview: true })}
         <p>影响 ${fmtExactInt(res.affectedDevices)} 台设备 · ${fmtExactInt(res.standby)} 份备用授权</p>
         ${active && !impact ? '<p>该用户只在此号池内自动换号，当前账号用尽或被封时优先选择可用的 Plus 账号。</p>' : ''}
-        ${res.message || impact ? `<p class="${impact ? 'form-error' : ''}">${esc(res.message || '保存后将停止该范围内的 A 模式授权。')}</p>` : ''}`;
+        ${res.message || impact ? `<p class="${impact ? 'form-error' : ''}">${esc(res.message || '保存后将停止该范围内的共享授权。')}</p>` : ''}`;
       return { html, confirmed: { version: b.calibrationVersion } };
     },
     async commit(input, confirmed, token) {

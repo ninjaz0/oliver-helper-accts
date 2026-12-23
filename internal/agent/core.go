@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net/http"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -18,6 +17,7 @@ import (
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agentusage"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
+	"github.com/ninjaz0/oliver-helper-accts/internal/report"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
@@ -27,8 +27,8 @@ var (
 	ErrCoreNotReady = errors.New("后台服务尚未就绪")
 	// ErrCoreLocked is returned by Call (and WaitReady) when the most recent Run could
 	// not acquire the stateDir lock, typically because another OliverACCTS instance or
-	// `accts-agent run` is using the same data directory.
-	ErrCoreLocked = errors.New("另一个 OliverACCTS 或 accts-agent run 正在运行")
+	// another process is using the same data directory.
+	ErrCoreLocked = errors.New("另一个 Oliver ACCTS 正在运行")
 	// ErrCoreRunning is returned by Run when another Run on the same Core is active.
 	ErrCoreRunning = errors.New("后台服务已在运行")
 )
@@ -39,13 +39,11 @@ var CoreMethods = []string{
 	"hello", "stop_hosting", "retry_pending_return", "resolve_conflict", "set_hosting_intent",
 	"stop_hosting_if_match", "retry_pending_return_if_match", "update_preferences_if_match",
 	"get_snapshot",
-	"check_update",
-	"apply_update",
-	"dismiss_desktop_hint", "retry_desktop",
+	"prepare_update", "set_update_lock",
+	"retry_desktop",
 	"export_diagnostics", "retry_crash_report", "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report", "get_report_outbox", "delete_queued_report",
 	"login", "login_at_server", "logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match",
 	"logout",
-	"enroll",
 	"connect",
 	"prepare_shutdown",
 	"disconnect",
@@ -53,8 +51,8 @@ var CoreMethods = []string{
 	"switch_account",
 	"remove_personal_slot",
 	"request_swap", "set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "refresh_exclusive",
+	"exclusive_login_start", "exclusive_login_status", "exclusive_login_secret", "exclusive_login_fail", "exclusive_login_cancel",
 	"voluntary_return",
-	"renew_cert",
 	"restore_personal",
 	"update_codex_homes",
 	"update_preferences",
@@ -68,6 +66,7 @@ func IsAllowedCoreMethod(method string) bool {
 
 type taggedDaemonEvent struct {
 	gen uint64
+	run uint64 // the stream that it comes from, 0 for a daemon that only holds state
 	ev  DaemonEvent
 }
 
@@ -92,17 +91,12 @@ type Core struct {
 	usageEvidence         agentusage.Evidence
 	usageChangingIdentity atomic.Bool
 
-	reports    Reporter
-	reportWake chan struct{}
-	// Set before Run. LegacyV1 is an explicit compatibility opt-in, never
-	// inferred from enrollment, UI preferences or a failed v2 handshake.
+	reports                      Reporter
+	reportWake                   chan struct{}
 	HostMode                     string
 	SystemLaunch                 bool
 	stopping                     atomic.Bool
-	LegacyV1                     bool
 	beforeWrite                  func(string) error // tests only
-	leaseGone                    bool
-	keepLogin                    bool // an explicit CLI restore, see releaseKept
 	Now, NowMono                 func() time.Time
 	DesktopRunning               func() bool
 	lifeMu                       sync.Mutex
@@ -117,7 +111,6 @@ type Core struct {
 	runDone                      chan struct{}
 
 	stateDir      string
-	identityPath  string
 	tokenPath     string
 	personalStash *PersonalStash
 	Desktop       *DesktopManager
@@ -126,14 +119,25 @@ type Core struct {
 	// PersonalWatchInterval is how often the primary CODEX_HOME login files are stat-polled
 	// for automatic personal-account detection. Set before Run.
 	PersonalWatchInterval time.Duration
+	// KeptReturnInterval is how often a return goes on by itself after the
+	// person signed in over a lease.
+	KeptReturnInterval time.Duration
 
-	// UpdateHTTPClient overrides the HTTPS client used for self-update
-	// downloads (tests). UpdateLauncher overrides spawning the detached
-	// bundle swapper; it receives the swapper's positional arguments.
-	UpdateHTTPClient *http.Client
-	UpdateLauncher   func(args []string) error
-	updating         atomic.Bool
-	handoff          atomic.Bool
+	// OpenAI is where this computer renews its own logins to exclusive cards.
+	OpenAI *oauth.Client
+	cards  *cardKeeper
+
+	// handoff stops all changes while an update replaces this program.
+	// keepHosted leaves the hosted login in place at the end of Run, and resumed
+	// tells that this Core still has to go on with one. See update_ticket.go.
+	handoff    atomic.Bool
+	keepHosted atomic.Bool
+	resumed    bool // guarded by lifeMu
+	// updateLocked ends hosting until this program has been updated.
+	updateLocked   bool          // guarded by lifeMu
+	updateLockEnds time.Time     // unless the shell renews it, guarded by lifeMu
+	clientUpdate   *UpdatePolicy // guarded by mu
+	uptime         func() time.Duration
 
 	// opMu serializes all state-changing calls across concurrent UI clients.
 	opMu sync.Mutex
@@ -145,13 +149,13 @@ type Core struct {
 	daemon                 *Daemon
 	daemonCancel           context.CancelFunc
 	daemonDone             chan struct{}
-	daemonExited           bool // the current run returned by itself; its queued connection events are stale
+	daemonRun              uint64 // counts the streams, the last one is the current one
+	daemonOver             uint64 // the last stream that returned by itself
 	identityGen            uint64
 	stateRefreshSeq        uint64
 	appliedStateRefreshSeq uint64
 	connectionState        string
 	lastError              string
-	desktopHint            bool
 	cloudGrants            []store.DeviceGrantView
 	budgets                []RemoteBudget
 	budgetCleanup          []budgetCleanup
@@ -160,6 +164,8 @@ type Core struct {
 	budgetStateFresh       bool
 	swapState              RemoteSwapState
 	exclusive              *store.ExclusiveState
+	cardsAsked             time.Time     // when the state above was requested, zero if it does not count any more
+	quotaWanted            []string      // cards whose quota the administrator is waiting for
 	serverSkew             time.Duration // server minus local clock, from the last state read
 	serverSkewKnown        bool
 	listServerTime         time.Time // when the server made cloudGrants, zero if unknown
@@ -196,18 +202,15 @@ type Core struct {
 
 // NewCore loads ui-config.json from stateDir and prepares an idle Core. It does not
 // take the stateDir lock; call Run for that.
-func NewCore(stateDir, identityPath string, explicitHomes []string) (*Core, error) {
+func NewCore(stateDir string, explicitHomes []string) (*Core, error) {
 	if err := os.MkdirAll(stateDir, 0700); err != nil {
 		return nil, err
 	}
 	_ = os.Chmod(stateDir, 0700)
-	return loadCore(stateDir, identityPath, explicitHomes), nil
+	return loadCore(stateDir, explicitHomes), nil
 }
 
-func loadCore(stateDir, identityPath string, explicitHomes []string) *Core {
-	if identityPath == "" {
-		identityPath = filepath.Join(stateDir, "device.pem")
-	}
+func loadCore(stateDir string, explicitHomes []string) *Core {
 	c := &Core{
 		HostMode:              "embedded",
 		life:                  emptyLife(),
@@ -215,12 +218,13 @@ func loadCore(stateDir, identityPath string, explicitHomes []string) *Core {
 		DesktopRunning:        isPlatformDesktopAppRunning,
 		Now:                   time.Now,
 		NowMono:               time.Now,
+		uptime:                computerUptime,
 		stateDir:              stateDir,
-		identityPath:          identityPath,
 		tokenPath:             filepath.Join(stateDir, "device-token"),
 		personalStash:         NewPersonalStash(stateDir),
 		Desktop:               NewDesktopManager(nil),
 		PersonalWatchInterval: 2 * time.Second,
+		KeptReturnInterval:    5 * time.Minute,
 		connectionState:       "unenrolled",
 		cloudGrants:           []store.DeviceGrantView{},
 		egressWake:            make(chan struct{}, 1),
@@ -240,13 +244,15 @@ func loadCore(stateDir, identityPath string, explicitHomes []string) *Core {
 			BackgroundMode: true,
 		},
 	}
+	c.OpenAI = newOpenAI()
+	c.cards = newCardKeeper(c)
 	c.reports.Dir = stateDir
 	c.reports.Core = c
 	c.reportWake = make(chan struct{}, 1)
 	c.configDefaults.CodexHomes = DiscoverCodexHomes(explicitHomes)
 	c.configDefaults.DeviceName, _ = os.Hostname()
 	c.invalidLife = c.loadConfig() != nil
-	c.daemon = c.newDaemon(c.identityGen, c.cfg.ServerURL, nil, "", c.cfg.CodexHomes)
+	c.daemon = c.newDaemon(c.identityGen, 0, c.cfg.ServerURL, nil, "", c.cfg.CodexHomes)
 	if c.authModeLocked() != "" {
 		c.connectionState = "disconnected"
 	}
@@ -312,7 +318,9 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	c.desk.pending, c.desk.reopenAt = nil, time.Time{}
 	c.desk.firstLease = nil
 	c.lifeMu.Unlock()
-	if err := c.initializeLocal(); err != nil {
+	c.keepHosted.Store(false)
+	c.handoff.Store(false)
+	if err := c.initializeLocal(takeTicket(c.stateDir)); err != nil {
 		c.mu.Lock()
 		c.lockErr = err
 		c.lockErrAt = attempt
@@ -328,7 +336,7 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 
 	c.mu.Lock()
 	c.initUsageLocked()
-	shouldStart := !c.invalidLife && c.isEnrolledLocked() && (c.LegacyV1 || c.canResume(c.cfg))
+	shouldStart := !c.invalidLife && c.isEnrolledLocked() && c.canResume(c.cfg)
 	c.mu.Unlock()
 
 	// Capture any pre-existing personal login BEFORE the cloud daemon can push over auth.json.
@@ -336,7 +344,7 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	initial, err := c.syncPersonal()
 	if err != nil {
 		c.mu.Lock()
-		c.appendLogLocked("error", oauth.SanitizeError(err))
+		c.appendLogLocked("error", localError(err))
 		c.mu.Unlock()
 	}
 	watchKey := personalSyncKey(initial)
@@ -358,13 +366,14 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	wg.Go(func() { c.eventPump(ctx) })
 	wg.Go(func() { c.grantsRefreshLoop(ctx) })
 	wg.Go(func() { c.personalWatchLoop(ctx, watchFP, watchKey) })
+	wg.Go(func() { c.cards.run(ctx) })
 	wg.Go(func() { newEgressCollector(c.stateDir, c.egressLogin, c.egressWake).run(ctx) })
 
 	c.opMu.Lock()
 	if shouldStart {
 		if err := c.startDaemonLocked(); err != nil {
 			c.mu.Lock()
-			c.lastError = oauth.SanitizeError(err)
+			c.lastError = localError(err)
 			c.appendLogLocked("error", c.lastError)
 			c.mu.Unlock()
 		}
@@ -386,6 +395,7 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	c.signalStateLocked()
 	c.mu.Unlock()
 	c.opMu.Unlock()
+	c.continueResumed()
 
 	<-ctx.Done()
 	c.usage.Stop()
@@ -397,8 +407,11 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 
 	c.Desktop.CancelPending()
 	c.opMu.Lock()
-	if err := c.prepareShutdownLocked(false); err != nil {
-		log.Printf("本地收尾未完成: %s", oauth.SanitizeError(err))
+	if c.keepHosted.Load() {
+		// The program after the update goes on with the hosted login.
+		c.stopDaemonLocked()
+	} else if err := c.prepareShutdownLocked(false); err != nil {
+		log.Printf("本地收尾未完成: %s", localError(err))
 	}
 	c.opMu.Unlock()
 	wg.Wait()
@@ -493,13 +506,27 @@ func (c *Core) runStopHooks() {
 	}
 }
 
+// Apply the same privacy rules to snapshots and IPC as to disk logs.
+func localDiagnostic(text string) string {
+	return oauth.SanitizeText(report.Diagnostic(text))
+}
+
+func localError(err error) string {
+	var path *os.PathError
+	var link *os.LinkError
+	if errors.As(err, &path) || errors.As(err, &link) {
+		return "无法读写本机文件，请检查文件是否被占用、权限和可用空间。"
+	}
+	return localDiagnostic(err.Error())
+}
+
 // Call executes one whitelisted operation. It fails with ErrCoreNotReady or
 // ErrCoreLocked unless Run holds the state lock. Every other error is passed through
-// oauth.SanitizeError so no transport can leak credentials. Some methods (check_update)
+// localError so no transport can leak credentials. Some methods (check_update)
 // return partial data alongside an error.
 func (c *Core) Call(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	if !IsAllowedCoreMethod(method) {
-		return nil, errors.New(oauth.SanitizeText(fmt.Sprintf("未知操作: %s", method)))
+		return nil, errors.New("未知操作")
 	}
 	release, err := c.enter()
 	if err != nil {
@@ -514,8 +541,9 @@ func (c *Core) Call(ctx context.Context, method string, params json.RawMessage) 
 	defer context.AfterFunc(run, cancel)()
 	data, err := c.dispatch(ctx, method, params)
 	if err != nil {
-		_ = ProcessLog(c.stateDir, "agent").Line("ERROR", "ipc", method+" "+oauth.SanitizeError(err))
-		return data, errors.New(oauth.SanitizeError(err))
+		text := localError(err)
+		_ = ProcessLog(c.stateDir, "agent").Line("ERROR", "ipc", method+" "+text)
+		return data, errors.New(text)
 	}
 	return data, nil
 }

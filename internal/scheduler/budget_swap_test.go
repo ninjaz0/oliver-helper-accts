@@ -86,13 +86,13 @@ func TestBudgetPoolPicksPlusInsideEnforcedPoolOnly(t *testing.T) {
 	_ = f.st.SaveAccountQuota(pro, store.QuotaSnapshot{Allowed: true, HasPrimaryWindow: true, PrimaryWindowSeconds: 18000, PrimaryUsedPercent: 0})
 	dev, ch := f.device(tenant)
 	f.eligible(dev)
-	if _, err := f.coord.EnsureTenantDeviceAutoGrant(ctx, dev); err != nil {
+	if _, err := f.host(dev); err != nil {
 		t.Fatal(err)
 	}
 	if got := current(t, f.st, tenant); got != plusFree {
 		t.Fatalf("expected the emptier Plus in the enforced pool, got %s", got)
 	}
-	waitPush(t, ch, plusFree)
+	f.wantPush(ch, plusFree)
 
 	if err := f.st.SetTenantCurrentAccount(tenant, plusFree, lease, "platform"); !errors.Is(err, store.ErrForbidden) {
 		t.Fatalf("selected a lease: %v", err)
@@ -145,7 +145,7 @@ func TestBudgetSwapBanExhaustionAccountBudgetWaitAndResume(t *testing.T) {
 	f.eligible(d2)
 	_ = f.st.SaveAccountQuota(pro, store.QuotaSnapshot{Allowed: true, HasPrimaryWindow: true, PrimaryWindowSeconds: 18000})
 	for _, d := range []string{d1, d2} {
-		if _, err := f.coord.EnsureTenantDeviceAutoGrant(ctx, d); err != nil {
+		if _, err := f.host(d); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -153,8 +153,8 @@ func TestBudgetSwapBanExhaustionAccountBudgetWaitAndResume(t *testing.T) {
 	if first != a {
 		t.Fatalf("expected Plus a first, got %s", first)
 	}
-	drain(ch1)
-	drain(ch2)
+	f.drain(ch1)
+	f.drain(ch2)
 
 	// Confirmed ban: same-pool Plus replacement, both devices follow.
 	f.mark(a, store.HealthBanned, "account_deactivated", 0)
@@ -162,8 +162,8 @@ func TestBudgetSwapBanExhaustionAccountBudgetWaitAndResume(t *testing.T) {
 	if got := current(t, f.st, tenant); got != b {
 		t.Fatalf("ban should swap to Plus b, got %s", got)
 	}
-	waitPush(t, ch1, b)
-	waitPush(t, ch2, b)
+	f.wantPush(ch1, b)
+	f.wantPush(ch2, b)
 	if activeAccount(t, f.st, d1) != b || activeAccount(t, f.st, d2) != b {
 		t.Fatal("devices did not converge on the new account")
 	}
@@ -185,7 +185,7 @@ func TestBudgetSwapBanExhaustionAccountBudgetWaitAndResume(t *testing.T) {
 	if got := current(t, f.st, tenant); got != pro {
 		t.Fatalf("exhaustion should swap to Pro, got %s", got)
 	}
-	waitPush(t, ch1, pro)
+	f.wantPush(ch1, pro)
 
 	// Repeated notifications for the same fault swap only once.
 	f.coord.RunBudgetSwapPass(ctx)
@@ -203,7 +203,7 @@ func TestBudgetSwapBanExhaustionAccountBudgetWaitAndResume(t *testing.T) {
 		t.Fatalf("waiting state: %v %v", w, err)
 	}
 	// Device dispatch while waiting never re-issues the used-up account.
-	if _, err := f.coord.EnsureTenantDeviceAutoGrant(ctx, d1); err != nil {
+	if _, err := f.host(d1); err != nil {
 		t.Fatal(err)
 	}
 	if got := current(t, f.st, tenant); got != "" {
@@ -212,7 +212,7 @@ func TestBudgetSwapBanExhaustionAccountBudgetWaitAndResume(t *testing.T) {
 	if n, _ := f.st.CountAutoSwaps(tenant); n != 0 {
 		t.Fatalf("allowance consumed: %d", n)
 	}
-	snap, _ := f.st.BuildSnapshot("platform", "", "", nil)
+	snap, _ := f.st.BuildSnapshot("platform", "", nil)
 	for _, r := range snap.SwapRequests {
 		if r.Status == store.SwapPending {
 			t.Fatal("waiting must not create a pending request")
@@ -224,8 +224,8 @@ func TestBudgetSwapBanExhaustionAccountBudgetWaitAndResume(t *testing.T) {
 	if _, err := f.st.RecoverExpiredRateLimits(); err != nil {
 		t.Fatal(err)
 	}
-	drain(ch1)
-	drain(ch2)
+	f.drain(ch1)
+	f.drain(ch2)
 	f.syncAllowances()
 	f.eligible(d1)
 	f.eligible(d2)
@@ -238,8 +238,8 @@ func TestBudgetSwapBanExhaustionAccountBudgetWaitAndResume(t *testing.T) {
 	if got := current(t, f.st, tenant); got != b {
 		t.Fatalf("resume should pick the recovered b, got %s", got)
 	}
-	waitPush(t, ch1, b)
-	waitPush(t, ch2, b)
+	f.wantPush(ch1, b)
+	f.wantPush(ch2, b)
 	if w, _ := f.st.BudgetWaiting(tenant); w {
 		t.Fatal("waiting flag survived the resume")
 	}
@@ -258,7 +258,7 @@ func TestBudgetPoolExhaustionStopsBeforeSwapAndCancelsWait(t *testing.T) {
 	_ = f.st.SaveAccountQuota(b, store.QuotaSnapshot{Allowed: true, HasPrimaryWindow: true, PrimaryWindowSeconds: 18000, PrimaryUsedPercent: 20})
 	dev, _ := f.device(tenant)
 	f.eligible(dev)
-	f.coord.EnsureTenantDeviceAutoGrant(ctx, dev)
+	f.host(dev)
 	if current(t, f.st, tenant) != a {
 		t.Fatal("expected a")
 	}
@@ -316,7 +316,7 @@ func TestBudgetPoolExhaustionStopsBeforeSwapAndCancelsWait(t *testing.T) {
 	d := f.account("d", "cg-d", store.GrantShare, "plus")
 	_ = f.st.UpdatePool(pool, "replenished-2", "", []string{a, b, c, d}, "platform")
 	f.coord.RunBudgetSwapPass(ctx)
-	f.coord.EnsureTenantDeviceAutoGrant(ctx, dev)
+	f.host(dev)
 	if got := current(t, f.st, tenant); got != "" {
 		t.Fatalf("an exhausted pool budget must not resume: %s", got)
 	}
@@ -336,20 +336,20 @@ func TestBudgetSwapRespectsManualLockAndModeSwitch(t *testing.T) {
 	dev, _ := f.device(tenant)
 	f.eligible(dev)
 	// Before enforcement the tenant may sit on the other pool.
-	f.coord.EnsureTenantDeviceAutoGrant(ctx, dev)
+	f.host(dev)
 	if err := f.st.SetTenantCurrentAccount(tenant, current(t, f.st, tenant), outside, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	f.allocation(tenant, "pool", pool, 100)
 	// Saving the same managed mode drops a binding outside the enforced pool.
-	if err := f.st.UpdateTenant(tenant, store.TenantInput{Name: "renamed", MaxDevices: 10, Status: "active", PoolIDs: []string{p1, pool},
+	if err := f.st.UpdateTenant(tenant, store.TenantInput{Name: "renamed", MaxDevices: 10, Status: "active", Pools: []store.TenantPoolInput{{PoolID: p1}, {PoolID: pool}},
 		Mode: managedConfig(store.SwapPolicyManual, 3, false)}, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	if got := current(t, f.st, tenant); got != "" {
 		t.Fatalf("mode save kept an account outside the enforced pool: %s", got)
 	}
-	f.coord.EnsureTenantDeviceAutoGrant(ctx, dev)
+	f.host(dev)
 	in := current(t, f.st, tenant)
 	if in != a && in != b {
 		t.Fatalf("dispatch should pick inside the pool, got %s", in)
@@ -385,7 +385,7 @@ func TestBudgetSwapRespectsManualLockAndModeSwitch(t *testing.T) {
 	if w, _ := f.st.BudgetWaiting(tenant); !w {
 		t.Fatal("expected waiting once the rejection expired")
 	}
-	if err := f.st.UpdateTenant(tenant, store.TenantInput{Name: "renamed", MaxDevices: 10, Status: "active", PoolIDs: []string{p1, pool},
+	if err := f.st.UpdateTenant(tenant, store.TenantInput{Name: "renamed", MaxDevices: 10, Status: "active", Pools: []store.TenantPoolInput{{PoolID: p1}, {PoolID: pool}},
 		Mode: &store.TenantModeConfig{AccessMode: store.AccessPoolFree}}, "platform"); err != nil {
 		t.Fatal(err)
 	}
@@ -402,7 +402,7 @@ func TestUnbudgetedTenantKeepsLegacySilentSwap(t *testing.T) {
 	tenant := f.tenant(managedConfig(store.SwapPolicyManual, 3, true), f.pool(a, b))
 	dev, _ := f.device(tenant)
 	f.eligible(dev)
-	f.coord.EnsureTenantDeviceAutoGrant(ctx, dev)
+	f.host(dev)
 	first := current(t, f.st, tenant)
 	f.mark(first, store.HealthBanned, "account_deactivated", 0)
 	f.coord.RunSilentSwapPass(ctx)

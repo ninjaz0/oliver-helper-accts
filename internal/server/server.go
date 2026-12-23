@@ -11,18 +11,18 @@ import (
 	"io/fs"
 	"log"
 	"mime"
-	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
+	"github.com/ninjaz0/oliver-helper-accts/internal/inbox"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/scheduler"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+	"github.com/ninjaz0/oliver-helper-accts/internal/update"
 	"github.com/ninjaz0/oliver-helper-accts/internal/usagestore"
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 	"github.com/ninjaz0/oliver-helper-accts/web"
@@ -37,10 +37,9 @@ func init() {
 
 // Config configures the Control Plane HTTP server and Agent gateway.
 type Config struct {
-	AdminKey      string
-	AgentEndpoint string
-	TrustProxy    bool   // trust X-Forwarded-Proto only behind a configured reverse proxy
-	ReleasesDir   string // published desktop client releases (manifest.json + artifacts)
+	AdminKey    string
+	TrustProxy  bool   // trust X-Forwarded-Proto only behind a configured reverse proxy
+	ReleasesDir string // published desktop client releases (manifest.json + artifacts)
 
 	// UsageStore is the separate usage ledger (data/usage.db). Optional: when
 	// nil the usage endpoints degrade gracefully (disabled / empty / 503).
@@ -55,6 +54,15 @@ type Config struct {
 	UsageFailed bool
 	// Payments is the top-up channel (nil = users cannot top up themselves).
 	Payments PaymentChannel
+	// ReleaseKeys replaces the keys built into this program (tests).
+	ReleaseKeys []update.ReleaseKey
+}
+
+func (c Config) releaseKeys() []update.ReleaseKey {
+	if c.ReleaseKeys != nil {
+		return c.ReleaseKeys
+	}
+	return update.BuiltinKeys()
 }
 
 // Server ties together Store, OAuth Client, Coordinator, Hub, and embedded Web UI.
@@ -67,7 +75,6 @@ type Server struct {
 	coord               *scheduler.Coordinator
 	hub                 *hub.Hub
 	adminKeyHash        string
-	agentEndpoint       string
 	trustProxy          bool
 	releasesDir         string
 	streamMu            sync.Mutex
@@ -75,6 +82,8 @@ type Server struct {
 	closing             bool
 	requestWG, revokeWG sync.WaitGroup
 	flows               *flowManager
+	signins             signinFlows
+	inbox               *http.Client // reads the mailboxes of exclusive cards
 	usageStore          *usagestore.Store
 	vault               *vault.Vault
 	usageOn             bool
@@ -90,6 +99,8 @@ type Server struct {
 	puzzles             *puzzles
 	pay                 PaymentChannel
 	shopWake            chan struct{}
+	releaseKeys         []update.ReleaseKey
+	signed              signedReleases
 }
 
 func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub.Hub, cfg Config) *Server {
@@ -111,10 +122,10 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		coord:          coord,
 		hub:            h,
 		adminKeyHash:   store.HashSHA256(strings.TrimSpace(cfg.AdminKey)),
-		agentEndpoint:  strings.TrimSpace(cfg.AgentEndpoint),
 		trustProxy:     cfg.TrustProxy,
 		releasesDir:    strings.TrimSpace(cfg.ReleasesDir),
 		flows:          newFlowManager(st.Now),
+		inbox:          inbox.Client(),
 		usageStore:     cfg.UsageStore,
 		vault:          cfg.Vault,
 		usageOn:        cfg.UsageEnabled == nil || *cfg.UsageEnabled,
@@ -126,6 +137,7 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		puzzles:        newPuzzles(),
 		pay:            cfg.Payments,
 		shopWake:       make(chan struct{}, 1),
+		releaseKeys:    cfg.releaseKeys(),
 		radarClient:    &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
 }
@@ -266,12 +278,10 @@ func (s *Server) Handler() http.Handler {
 
 	// Accounts onboarding & lifecycle (platform only)
 	s.registerExclusiveRoutes(mux)
-	mux.HandleFunc("GET /api/accounts/login/flows/{flowId}", s.requireAuth(true, s.loginProgress("", false)))
-	mux.HandleFunc("POST /api/accounts/login/flows/{flowId}/cancel", s.requireAuth(true, s.loginProgress("", true)))
+	mux.HandleFunc("GET /api/accounts/login/flows/{flowId}", s.requireAuth(true, s.loginProgress(false)))
+	mux.HandleFunc("POST /api/accounts/login/flows/{flowId}/cancel", s.requireAuth(true, s.loginProgress(true)))
 	mux.HandleFunc("POST /api/accounts/login/flows/lookup", s.requireAuth(true, s.handleLoginLookup))
 	mux.HandleFunc("POST /api/accounts/login/device/start", s.requireAuth(true, s.loginStart(deviceMethod)))
-	mux.HandleFunc("GET /api/accounts/login/device/{flowId}", s.requireAuth(true, s.loginProgress(deviceMethod, false)))
-	mux.HandleFunc("POST /api/accounts/login/device/{flowId}/cancel", s.requireAuth(true, s.loginProgress(deviceMethod, true)))
 	mux.HandleFunc("POST /api/accounts/login/pkce/start", s.requireAuth(true, s.loginStart(linkMethod)))
 	mux.HandleFunc("POST /api/accounts/login/pkce/complete", s.requireAuth(true, s.handlePKCEComplete))
 	mux.HandleFunc("POST /api/accounts/import", s.requireAuth(true, s.handleAccountImport))
@@ -285,7 +295,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/account-deletions", s.requireAuth(true, s.handleDeletedAccounts))
 	mux.HandleFunc("GET /api/accounts/{id}/deletion", s.requireAuth(true, s.handleAccountDeletionPreview))
 	mux.HandleFunc("POST /api/accounts/{id}/deletion", s.requireAuth(true, s.handleAccountDeletion))
-	mux.HandleFunc("DELETE /api/accounts/{id}", s.requireAuth(true, s.handleAccountDelete))
 
 	// Tenants & Pools (platform only)
 	mux.HandleFunc("POST /api/tenants", s.requireAuth(true, s.handleTenantCreate))
@@ -297,8 +306,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tenants/{id}/pools/{poolId}/unbind-preview", s.requireAuth(true, s.handlePoolPreview))
 	mux.HandleFunc("DELETE /api/pools/{id}", s.requireAuth(true, s.handlePoolDelete))
 
-	// Devices & enrollment codes (platform + tenant)
-	mux.HandleFunc("POST /api/codes", s.requireAuth(false, s.handleCodeCreate))
+	// Devices (platform + tenant)
 	mux.HandleFunc("POST /api/devices/{id}/revoke", s.requireAuth(false, s.handleDeviceRevoke))
 
 	// Grants & leases (platform + tenant)
@@ -319,7 +327,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerSwapRoutes(mux)
 	s.registerErrorRoutes(mux)
 
-	// Agent HTTPS / WSS routes on the primary Control Plane domain (Bearer device token & optional mTLS).
+	// The desktop clients, with the login of their device.
 	s.registerAgentRoutes(mux)
 
 	// Exit address reports arrive here on the names of their entries.
@@ -327,6 +335,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Published desktop client releases (public, read-only).
 	s.registerReleaseRoutes(mux)
+	s.registerClientUpdateRoutes(mux)
 
 	// Static embedded frontend: "/" is the Customer Portal, "/admin/" the
 	// Admin Console; shared styles/scripts/favicon live at the root.
@@ -334,15 +343,7 @@ func (s *Server) Handler() http.Handler {
 	if err != nil {
 		log.Fatalf("embed web assets failed: %v", err)
 	}
-	redirect := func(to string) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, to, http.StatusFound)
-		}
-	}
-	mux.HandleFunc("GET /admin", redirect("/admin/"))
-	// Legacy portal location (bookmarks, older desktop clients).
-	mux.HandleFunc("GET /portal", redirect("/"))
-	mux.HandleFunc("GET /portal/{$}", redirect("/"))
+	mux.HandleFunc("GET /admin", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/admin/", http.StatusFound) })
 	files := http.FileServerFS(staticFS)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api" && !strings.HasPrefix(r.URL.Path, "/api/") {
@@ -544,7 +545,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, a authCtx) {
 }
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request, a authCtx) {
-	snap, err := s.store.BuildSnapshot(a.role, a.tenantID, s.agentEndpoint, s.hub.IsOnline)
+	snap, err := s.store.BuildSnapshot(a.role, a.tenantID, s.hub.IsOnline)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -942,16 +943,6 @@ func (s *Server) handleAccountMarkLost(w http.ResponseWriter, r *http.Request, a
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request, a authCtx) {
-	id := r.PathValue("id")
-	if err := s.store.DeleteAccount(id, a.actor()); err != nil {
-		writeStoreErr(w, err)
-		return
-	}
-	s.afterDeletion(id)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
 // --- Tenants & Pools ---
 
 func parseOptionalRFC3339(raw string) (int64, error) {
@@ -1013,15 +1004,15 @@ func (s *Server) handleTenantCreate(w http.ResponseWriter, r *http.Request, a au
 		MaxDevices      int              `json:"maxDevices"`
 		MaxSharedGrants int              `json:"maxSharedGrants"`
 		MaxLeases       int              `json:"maxLeases"`
-		PoolIDs         []string         `json:"poolIds"`
 		Pools           []tenantPoolBody `json:"pools"`
 		IsAdmin         *bool            `json:"isAdmin"`
+		Insider         *bool            `json:"insider"`
 		tenantModeBody
 	}
-	if !decodeJSON(w, r, &body, 16384) {
+	if !decodeStrict(w, r, &body, "请求 JSON 格式有误", 16384) {
 		return
 	}
-	if body.IsAdmin != nil && *body.IsAdmin && !s.fresh(w, a) {
+	if (body.IsAdmin != nil && *body.IsAdmin || body.Insider != nil && *body.Insider) && !s.fresh(w, a) {
 		return
 	}
 	pools, err := parseTenantPools(body.Pools)
@@ -1033,6 +1024,7 @@ func (s *Server) handleTenantCreate(w http.ResponseWriter, r *http.Request, a au
 		UserKind:            body.UserKind,
 		ExclusiveAutoSwitch: body.ExclusiveAutoSwitch,
 		IsAdmin:             body.IsAdmin,
+		Insider:             body.Insider,
 		Name:                body.Name,
 		Username:            body.Username,
 		Password:            body.Password,
@@ -1040,7 +1032,6 @@ func (s *Server) handleTenantCreate(w http.ResponseWriter, r *http.Request, a au
 		MaxDevices:          body.MaxDevices,
 		MaxSharedGrants:     body.MaxSharedGrants,
 		MaxLeases:           body.MaxLeases,
-		PoolIDs:             body.PoolIDs,
 		Pools:               pools,
 		Mode:                body.config(),
 	}, a.actor())
@@ -1062,14 +1053,14 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		MaxDevices      int              `json:"maxDevices"`
 		MaxSharedGrants int              `json:"maxSharedGrants"`
 		MaxLeases       int              `json:"maxLeases"`
-		PoolIDs         []string         `json:"poolIds"`
 		Pools           []tenantPoolBody `json:"pools"`
 		IsAdmin         *bool            `json:"isAdmin"`
+		Insider         *bool            `json:"insider"`
 		// Pool ID to the impactDigest returned by its unbind preview.
 		UnbindDigests map[string]string `json:"unbindDigests"`
 		tenantModeBody
 	}
-	if !decodeJSON(w, r, &body, 16384) {
+	if !decodeStrict(w, r, &body, "请求 JSON 格式有误", 16384) {
 		return
 	}
 	if id == a.selfTenantID && (strings.TrimSpace(body.Status) == "suspended" || (body.IsAdmin != nil && !*body.IsAdmin)) {
@@ -1091,10 +1082,25 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 			return
 		}
 	}
+	// Missing review data never authorizes removing an existing binding.
+	if pools != nil && body.UnbindDigests == nil {
+		body.UnbindDigests = map[string]string{}
+	}
+	if body.Insider != nil {
+		insider, err := s.store.IsInsider(id)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		if *body.Insider != insider && !s.fresh(w, a) {
+			return
+		}
+	}
 	devices, err := s.store.UpdateTenantWithSync(id, store.TenantInput{
 		UserKind:            body.UserKind,
 		ExclusiveAutoSwitch: body.ExclusiveAutoSwitch,
 		IsAdmin:             body.IsAdmin,
+		Insider:             body.Insider,
 		Name:                body.Name,
 		Username:            body.Username,
 		Password:            body.Password,
@@ -1103,7 +1109,6 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		MaxDevices:          body.MaxDevices,
 		MaxSharedGrants:     body.MaxSharedGrants,
 		MaxLeases:           body.MaxLeases,
-		PoolIDs:             body.PoolIDs,
 		Pools:               pools,
 		Mode:                body.config(),
 		UnbindDigests:       body.UnbindDigests,
@@ -1157,25 +1162,11 @@ func (s *Server) handlePoolUpdate(w http.ResponseWriter, r *http.Request, a auth
 	if !decodeJSON(w, r, &body, 16384) {
 		return
 	}
-	var devices []string
-	var err error
-	if body.ExpectedVersion == nil && body.ExpectedDigest == nil {
-		devices, err = s.store.UpdatePoolWithSync(id, body.Name, body.Description, body.AccountIDs, a.actor())
-	} else {
-		preview, e := s.store.PreviewPoolMembershipChange(id, body.AccountIDs)
-		if e != nil {
-			writeStoreErr(w, e)
-			return
-		}
-		version, digest := preview.Version, preview.ImpactDigest
-		if body.ExpectedVersion != nil {
-			version = *body.ExpectedVersion
-		}
-		if body.ExpectedDigest != nil {
-			digest = *body.ExpectedDigest
-		}
-		devices, err = s.store.UpdatePoolConfirmed(id, body.Name, body.Description, body.AccountIDs, version, digest, a.actor())
+	if body.ExpectedVersion == nil || body.ExpectedDigest == nil || *body.ExpectedDigest == "" {
+		writeErr(w, 400, "请重新预览号池变更")
+		return
 	}
+	devices, err := s.store.UpdatePoolConfirmed(id, body.Name, body.Description, body.AccountIDs, *body.ExpectedVersion, *body.ExpectedDigest, a.actor())
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -1228,28 +1219,9 @@ func (s *Server) handlePoolDelete(w http.ResponseWriter, r *http.Request, a auth
 		return
 	}
 	digest := r.URL.Query().Get("expectedDigest")
-	if r.ContentLength != 0 {
-		var body struct {
-			ExpectedDigest string `json:"expectedDigest"`
-		}
-		if !decodeJSON(w, r, &body, 2048) {
-			return
-		}
-		if body.ExpectedDigest != "" {
-			if digest != "" && body.ExpectedDigest != digest {
-				writeErr(w, 400, "两处确认摘要不一致")
-				return
-			}
-			digest = body.ExpectedDigest
-		}
-	}
-	if len(p.Active)+len(p.Standby)+len(p.Lease)+len(p.Shortened) > 0 && digest != p.ImpactDigest {
+	if digest != p.ImpactDigest {
 		writeCodedErr(w, 409, "pool_impact_confirm_required", "请重新核对受影响的授权并确认删除", &p)
 		return
-	}
-	// Pin even an empty preview so a concurrent grant cannot be silently lost.
-	if digest == "" {
-		digest = p.ImpactDigest
 	}
 	devices, err := s.store.DeletePoolConfirmed(id, digest, a.actor())
 	if err != nil {
@@ -1262,59 +1234,7 @@ func (s *Server) handlePoolDelete(w http.ResponseWriter, r *http.Request, a auth
 	writeJSON(w, 200, map[string]any{"ok": true, "impact": p, "reconciledDevices": len(devices)})
 }
 
-// --- Devices & Codes ---
-
-func externalEndpoint(ep string) bool {
-	u, err := url.Parse(ep)
-	if err != nil || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || oauth.ValidateProxyURL(ep) != nil {
-		return false
-	}
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	if host == "" || u.Port() == "0" || host == "*" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.Contains(host, "%") {
-		return false
-	}
-	ip := net.ParseIP(host)
-	return ip == nil || ip.IsGlobalUnicast()
-}
-
-func (s *Server) handleCodeCreate(w http.ResponseWriter, r *http.Request, a authCtx) {
-	var body struct {
-		TenantID string `json:"tenantId"`
-		Label    string `json:"label"`
-	}
-	if !decodeJSON(w, r, &body, 8192) {
-		return
-	}
-	tid := strings.TrimSpace(body.TenantID)
-	if a.role == "tenant" {
-		if tid != "" && tid != a.tenantID {
-			writeErr(w, http.StatusForbidden, "无权为其他租户生成注册码")
-			return
-		}
-		tid = a.tenantID
-	}
-	if tid == "" {
-		writeErr(w, http.StatusBadRequest, "请指定租户")
-		return
-	}
-	code, exp, err := s.store.CreateEnrollmentCode(tid, body.Label, a.actor())
-	if err != nil {
-		writeStoreErr(w, err)
-		return
-	}
-	cmd, reason := "", "未配置可供外部设备使用的 HTTPS 入口，请联系管理员核实地址和证书"
-	if ep := s.agentEndpoint; externalEndpoint(ep) {
-		quoted := "'" + strings.ReplaceAll(ep, "'", `'"'"'`) + "'"
-		cmd = fmt.Sprintf(`./accts-agent -server %s -name '我的工作站' enroll`, quoted)
-		reason = ""
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"code":               code,
-		"expiresAt":          store.FormatTime(exp),
-		"agentCommand":       cmd,
-		"agentCommandReason": reason,
-	})
-}
+// --- Devices ---
 
 func (s *Server) handleDeviceRevoke(w http.ResponseWriter, r *http.Request, a authCtx) {
 	id := r.PathValue("id")

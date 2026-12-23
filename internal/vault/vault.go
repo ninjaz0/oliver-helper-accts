@@ -254,13 +254,23 @@ func exclusiveProfileAAD(id, email string) []byte {
 	return []byte("oliver-accts:exclusive:profile:v1:" + id + "\x00" + email)
 }
 
+// ExclusiveProfile is what an administrator enters to sign in to a card. The
+// inbox link is optional and shows the latest mail of the account's address.
+type ExclusiveProfile struct {
+	Password, TOTPSecret string
+	Inbox                string `json:",omitempty"`
+}
+
+func (ExclusiveProfile) String() string   { return "[REDACTED ExclusiveProfile]" }
+func (ExclusiveProfile) GoString() string { return "[REDACTED ExclusiveProfile]" }
+
 // SealExclusiveProfile keeps the administrator's private fields out of token
 // bundles. Bind the ciphertext to the immutable record and login identity.
-func (v *Vault) SealExclusiveProfile(id, email, password, seed string) ([]byte, error) {
-	if id == "" || email == "" || password == "" || seed == "" {
+func (v *Vault) SealExclusiveProfile(id, email string, p ExclusiveProfile) ([]byte, error) {
+	if id == "" || email == "" || p.Password == "" || p.TOTPSecret == "" {
 		return nil, errors.New("incomplete exclusive profile")
 	}
-	plain, err := json.Marshal(struct{ Password, TOTPSecret string }{password, seed})
+	plain, err := json.Marshal(p)
 	if err != nil {
 		return nil, err
 	}
@@ -280,17 +290,17 @@ func (v *Vault) VerifyExclusiveProfile(id, email string, sealed []byte) error {
 }
 
 // OpenExclusiveProfile returns the private fields for the card's own user.
-func (v *Vault) OpenExclusiveProfile(id, email string, sealed []byte) (password, seed string, err error) {
+func (v *Vault) OpenExclusiveProfile(id, email string, sealed []byte) (ExclusiveProfile, error) {
+	var p ExclusiveProfile
 	plain, err := v.open(sealed, exclusiveProfileAAD(id, email))
 	if err != nil {
-		return "", "", err
+		return p, err
 	}
 	defer clear(plain)
-	var p struct{ Password, TOTPSecret string }
 	if json.Unmarshal(plain, &p) != nil || p.Password == "" || p.TOTPSecret == "" {
-		return "", "", errors.New("incomplete exclusive profile")
+		return ExclusiveProfile{}, errors.New("incomplete exclusive profile")
 	}
-	return p.Password, p.TOTPSecret, nil
+	return p, nil
 }
 
 func (v *Vault) seal(plain, additionalData []byte) ([]byte, error) {

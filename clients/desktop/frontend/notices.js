@@ -1,7 +1,7 @@
 let noticeSeq = 0;
 
 // Notice actions still usable in readOnly. Every Go notice action is a Core write
-// (dismiss_desktop_hint included), which the bridge rejects while readOnly (contract §4).
+// which the bridge rejects while readOnly (contract §4).
 const READONLY_SAFE_ACTIONS = new Set();
 
 export class NoticeQueue {
@@ -112,10 +112,6 @@ export class NoticeQueue {
     }
     for (const key of this.doneSince.keys()) if (!done.has(key)) this.doneSince.delete(key);
     this.local = this.local.filter(local => !list.some(n => n.text === local.text));
-    if (opts.egress) {
-      list.push({ id: 'egress', priority: 6, tone: 'info', icon: 'info', dismissible: true, actionLabel: '查看说明',
-        text: '从此版本起，服务器可在登录期间记录本机的公网 IP，供管理员查看。' });
-    }
     list.push(...this.local);
     if (failure?.text && failure.text !== this.lastErrorDismissed
       && !opts.exclude?.has('id:last_error') && !opts.exclude?.has(failure.text)

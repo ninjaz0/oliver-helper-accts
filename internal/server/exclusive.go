@@ -23,7 +23,11 @@ func (s *Server) registerExclusiveRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/exclusive/{id}/pkce/complete", s.requireAuth(true, s.handlePKCEComplete))
 	mux.HandleFunc("POST /api/admin/exclusive/{id}/check", s.requireAuth(true, s.handleExclusiveCheck))
 	mux.HandleFunc("POST /api/admin/exclusive/{id}/assign", s.requireAuth(true, s.handleExclusiveAssign))
-	mux.HandleFunc("DELETE /api/admin/exclusive/{id}/draft", s.requireAuth(true, s.handleExclusiveDiscard))
+	mux.HandleFunc("PATCH /api/admin/exclusive/{id}/profile", s.requireAuth(true, s.handleExclusiveEdit))
+	mux.HandleFunc("POST /api/admin/exclusive/{id}/logins/{login}/renew", s.requireAuth(true, s.handleOwnLogin))
+	mux.HandleFunc("DELETE /api/admin/exclusive/{id}/logins/{login}", s.requireAuth(true, s.handleOwnLogin))
+	mux.HandleFunc("GET /api/admin/client-login", s.requireAuth(true, s.handleClientLogin))
+	mux.HandleFunc("PUT /api/admin/client-login", s.requireFresh(s.handleClientLogin))
 }
 
 // Reject trailing entries and unknown fields, without reflecting any input.
@@ -66,6 +70,10 @@ func (s *Server) handleExclusiveAdd(w http.ResponseWriter, r *http.Request, a au
 	if !decodeStrictJSON(w, r, &body, "请检查录入字段和有效天数，每次只能提交一条记录") {
 		return
 	}
+	if body.ValidDays != 0 && body.ValidDays != store.DefaultServiceDays {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("服务期固定为 %d 天", store.DefaultServiceDays))
+		return
+	}
 	guard := store.NewLoginGuard(a.session, store.Account{})
 	id, err := s.store.CreateExclusiveDraft(body, a.actor(), &guard)
 	if err != nil {
@@ -76,7 +84,7 @@ func (s *Server) handleExclusiveAdd(w http.ResponseWriter, r *http.Request, a au
 }
 
 func (s *Server) handleExclusiveCheck(w http.ResponseWriter, r *http.Request, _ authCtx) {
-	card, err := s.coord.CheckExclusive(r.Context(), r.PathValue("id"))
+	card, err := s.coord.InspectExclusive(r.Context(), r.PathValue("id"))
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return
@@ -94,7 +102,6 @@ func (s *Server) handleExclusiveCheck(w http.ResponseWriter, r *http.Request, _ 
 func (s *Server) handleExclusiveAssign(w http.ResponseWriter, r *http.Request, a authCtx) {
 	var body struct {
 		TenantID string `json:"tenantId"`
-		SampleID string `json:"sampleId"`
 	}
 	if !decodeStrictJSON(w, r, &body, "请选择要分配的用户") {
 		return
@@ -103,20 +110,10 @@ func (s *Server) handleExclusiveAssign(w http.ResponseWriter, r *http.Request, a
 		writeErr(w, http.StatusBadRequest, "请选择要分配的用户")
 		return
 	}
-	if err := s.store.AssignExclusive(r.PathValue("id"), body.TenantID, body.SampleID, a.actor()); err != nil {
+	if err := s.store.AssignExclusive(r.PathValue("id"), body.TenantID, a.actor()); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-func (s *Server) handleExclusiveDiscard(w http.ResponseWriter, r *http.Request, a authCtx) {
-	id := r.PathValue("id")
-	if err := s.store.DiscardExclusiveDraft(id, a.actor()); err != nil {
-		writeStoreErr(w, err)
-		return
-	}
-	s.flows.cancelTarget(loginTarget{exclusiveID: id})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -195,7 +192,7 @@ func (s *Server) isExclusiveDevice(d store.Device) bool {
 }
 
 func (s *Server) handleAgentExclusive(w http.ResponseWriter, r *http.Request) {
-	d, _, ok := s.requireDeviceWithStatus(w, r, http.StatusForbidden)
+	d, ok := s.requireDeviceWithStatus(w, r, http.StatusForbidden)
 	if !ok {
 		return
 	}
@@ -241,7 +238,7 @@ func (s *Server) handleAgentExclusive(w http.ResponseWriter, r *http.Request) {
 // agentExclusiveCard authenticates the device and reads the card it names.
 // The store checks ownership again in the transaction that reads the card.
 func (s *Server) agentExclusiveCard(w http.ResponseWriter, r *http.Request, dst any, id *string) (store.Device, bool) {
-	d, _, ok := s.requireDeviceWithStatus(w, r, http.StatusForbidden)
+	d, ok := s.requireDeviceWithStatus(w, r, http.StatusForbidden)
 	if !ok || !decodeStrictJSON(w, r, dst, "请选择独享账号") {
 		return d, false
 	}
@@ -258,9 +255,14 @@ func (s *Server) handleAgentExclusiveSecret(w http.ResponseWriter, r *http.Reque
 	var body struct {
 		ID    string `json:"id"`
 		Field string `json:"field"`
+		Flow  string `json:"flow"` // the sign-in that a code from the mailbox is for
 	}
 	d, ok := s.agentExclusiveCard(w, r, &body, &body.ID)
 	if !ok {
+		return
+	}
+	if body.Field == "mail" {
+		s.mailCode(w, r, d, body.ID, body.Flow)
 		return
 	}
 	// A window reads one code per period, plus one each time it regains focus.

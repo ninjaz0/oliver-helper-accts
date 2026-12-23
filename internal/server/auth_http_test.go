@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -48,6 +49,9 @@ func (b *browser) do(method, path string, body any, status int) map[string]any {
 	raw, _ := json.Marshal(body)
 	r := httptest.NewRequest(method, "https://accts.test"+path, bytes.NewReader(raw))
 	r.Header.Set("Content-Type", "application/json")
+	if strings.HasPrefix(path, "/agent/") {
+		r.Header.Set(buildHeader, "700")
+	}
 	r.RemoteAddr = b.ip + ":5000"
 	if b.cookie != "" {
 		r.AddCookie(&http.Cookie{Name: sessionCookieName, Value: b.cookie})

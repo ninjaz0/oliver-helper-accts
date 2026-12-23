@@ -74,8 +74,7 @@ type egressGeoView struct {
 }
 
 type egressCurrentView struct {
-	Enabled bool `json:"enabled"`
-	// Problem is set while observation is wanted but cannot work at all.
+	// Problem is set while nothing at all can be recorded.
 	Problem    string             `json:"problem,omitempty"`
 	ServerTime string             `json:"serverTime"`
 	Revision   int64              `json:"revision,omitempty"`
@@ -111,7 +110,6 @@ type egressBeforeView struct {
 }
 
 type egressHistoryView struct {
-	Enabled   bool               `json:"enabled"`
 	Records   []egressRecordView `json:"records"`
 	Next      string             `json:"next,omitempty"`
 	Total     int                `json:"total"`
@@ -138,16 +136,11 @@ func egressPlaceOf(p geoip.Place) *egressPlaceView {
 // egressReadable answers for a server that has nothing to show.
 func (s *Server) egressReadable(w http.ResponseWriter) bool {
 	w.Header().Set("Cache-Control", "private, no-store")
-	e := s.egress
-	switch {
-	case !e.enabled():
-		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "serverTime": egressTime(s.store.Now())})
-	case e.store == nil:
-		writeJSON(w, http.StatusOK, egressCurrentView{Enabled: true, Problem: "观测库无法打开，请查看服务器日志", ServerTime: egressTime(s.store.Now())})
-	default:
-		return true
+	problem := s.egress.problem()
+	if problem != "" {
+		writeJSON(w, http.StatusOK, egressCurrentView{Problem: problem, ServerTime: egressTime(s.store.Now())})
 	}
-	return false
+	return problem == ""
 }
 
 // handleEgressCurrent returns the present addresses of one user's devices, or
@@ -159,7 +152,13 @@ func (s *Server) handleEgressCurrent(w http.ResponseWriter, r *http.Request, a a
 	q := r.URL.Query()
 	tenantID := q.Get("tenantId")
 	ids := strings.FieldsFunc(q.Get("deviceIds"), func(c rune) bool { return c == ',' })
-	if (tenantID == "") == (len(ids) == 0) || len(ids) > egressstore.MaxDevices || len(tenantID) > egressMaxID {
+	if tenantID == "" && len(ids) == 0 {
+		// There may be no devices yet. Whether anything can be recorded matters
+		// even then, and tells nothing about anybody.
+		writeJSON(w, http.StatusOK, egressCurrentView{ServerTime: egressTime(s.egress.store.Now()), Entries: s.egress.entryViews(), Geo: s.egress.geoView()})
+		return
+	}
+	if tenantID != "" && len(ids) != 0 || len(ids) > egressstore.MaxDevices || len(tenantID) > egressMaxID {
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("请指定一个用户，或 1 到 %d 台设备", egressstore.MaxDevices))
 		return
 	}
@@ -212,7 +211,7 @@ func (s *Server) handleEgressCurrent(w http.ResponseWriter, r *http.Request, a a
 			now[id] = st
 		}
 	}
-	out := egressCurrentView{Enabled: true, ServerTime: egressTime(e.store.Now()), Entries: e.entryViews(), Geo: e.geoView()}
+	out := egressCurrentView{ServerTime: egressTime(e.store.Now()), Entries: e.entryViews(), Geo: e.geoView()}
 	for _, d := range devices {
 		v := egressDeviceView{ID: d.ID, TenantID: d.TenantID, Name: d.Name, OS: d.OS, Active: d.Active}
 		state, reported := now[d.ID]
@@ -336,7 +335,7 @@ func (s *Server) handleEgressHistory(w http.ResponseWriter, r *http.Request, a a
 	if !s.recordEgressView(w, r, a, view) {
 		return
 	}
-	out := egressHistoryView{Enabled: true, Records: make([]egressRecordView, 0, len(page.Records)), Next: page.Next, Total: page.Total,
+	out := egressHistoryView{Records: make([]egressRecordView, 0, len(page.Records)), Next: page.Next, Total: page.Total,
 		TotalMore: page.TotalMore, Revision: page.Revision, From: egressTime(page.From), AsOf: egressTime(page.AsOf)}
 	for _, rec := range page.Records {
 		v := egressRecordView{ID: rec.ID, DeviceID: rec.DeviceID, DeviceName: rec.DeviceName, Family: rec.Family, Kind: "address", Event: string(rec.Event),
@@ -369,28 +368,17 @@ func (s *Server) egressTenant(w http.ResponseWriter, tenantID string) bool {
 }
 
 // handleEgressViews lists who looked at exit addresses. It also answers while
-// observation is off, and never contains an address.
+// nothing can be recorded, and never contains an address.
 func (s *Server) handleEgressViews(w http.ResponseWriter, r *http.Request, _ authCtx) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	ctx, cancel := context.WithTimeout(r.Context(), egressReadDeadline)
 	defer cancel()
-	// The general audit tab needs only the visibility of the views tab.
-	// Read the actual list only when the administrator selects that tab.
-	summary := r.URL.Query().Get("summary") == "1"
-	limit := egressViewsListed
-	if summary {
-		limit = 1
-	}
-	views, err := s.store.EgressViews(ctx, limit)
+	views, err := s.store.EgressViews(ctx, egressViewsListed)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	if summary {
-		writeJSON(w, http.StatusOK, map[string]bool{"enabled": s.egress.enabled(), "hasViews": len(views) > 0})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"enabled": s.egress.enabled(), "views": views})
+	writeJSON(w, http.StatusOK, map[string]any{"views": views})
 }
 
 func egressReadFailed(w http.ResponseWriter, what string, err error) {

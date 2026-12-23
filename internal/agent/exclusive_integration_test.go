@@ -24,6 +24,9 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
+// gatewayConfig changes the server of the next gateway.
+var gatewayConfig func(*server.Config)
+
 type exclusiveGateway struct {
 	server         *httptest.Server
 	db             *store.Store
@@ -36,6 +39,7 @@ type exclusiveGateway struct {
 	dir            string
 	ctx            context.Context
 	hub            *hub.Hub
+	openai         *oauth.Client // of the server
 	// hold, when set, keeps new streams waiting until it is closed.
 	hold    atomic.Pointer[chan struct{}]
 	waiting atomic.Int64
@@ -164,6 +168,14 @@ func (g *exclusiveGateway) waitAck(t *testing.T, account string) {
 }
 
 func newExclusiveGateway(t *testing.T, cards ...string) (*exclusiveGateway, []string) {
+	t.Helper()
+	g, ids := newIdleGateway(t, cards...)
+	g.run(t)
+	return g, ids
+}
+
+// newIdleGateway leaves the computer switched off, see run.
+func newIdleGateway(t *testing.T, cards ...string) (*exclusiveGateway, []string) {
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -175,13 +187,17 @@ func newExclusiveGateway(t *testing.T, cards ...string) (*exclusiveGateway, []st
 	db, err := store.Open(filepath.Join(t.TempDir(), "gateway.db"), v)
 	check(err)
 	t.Cleanup(func() { db.Close() })
-	g := &exclusiveGateway{db: db, offset: new(atomic.Int64)}
-	db.SetClock(func() time.Time { return time.Now().Add(time.Duration(g.offset.Load())) })
 	oa := oauth.NewClient()
+	g := &exclusiveGateway{db: db, offset: new(atomic.Int64), openai: oa}
+	db.SetClock(func() time.Time { return time.Now().Add(time.Duration(g.offset.Load())) })
 	t.Cleanup(oa.CloseIdleConnections)
 	h := hub.New()
 	g.sched = scheduler.New(db, oa, h, scheduler.DefaultConfig())
-	srv := server.New(db, oa, g.sched, h, server.Config{AdminKey: "admin-fixture-12345678901234567"})
+	cfg := server.Config{AdminKey: "admin-fixture-12345678901234567"}
+	if gatewayConfig != nil {
+		gatewayConfig(&cfg)
+	}
+	srv := server.New(db, oa, g.sched, h, cfg)
 	handler := srv.Handler()
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if gate := g.hold.Load(); gate != nil && r.URL.Path == "/agent/v2/stream" {
@@ -211,9 +227,7 @@ func newExclusiveGateway(t *testing.T, cards ...string) (*exclusiveGateway, []st
 		check(err)
 		_, err = db.SaveExclusiveQuota(a, "pro", store.QuotaSnapshot{HasPrimaryWindow: true, PrimaryWindowSeconds: 604800}, "", false)
 		check(err)
-		a, err = db.Exclusive(id)
-		check(err)
-		check(db.AssignExclusive(id, g.tenant, a.SampleID, "platform"))
+		check(db.AssignExclusive(id, g.tenant, "platform"))
 		ids = append(ids, id)
 	}
 	t.Setenv("OLIVER_ACCTS_SERVER_URL", ts.URL)
@@ -223,21 +237,27 @@ func newExclusiveGateway(t *testing.T, cards ...string) (*exclusiveGateway, []st
 	g.path = filepath.Join(home, "auth.json")
 	g.personal = `{"auth_mode":"chatgpt","tokens":{"access_token":"personal-at","refresh_token":"personal-rt","account_id":"personal"}}`
 	check(os.WriteFile(g.path, []byte(g.personal), 0600))
-	g.core, err = agent.NewCore(dir, "", []string{home})
+	g.core, err = agent.NewCore(dir, []string{home})
 	check(err)
 	g.app = &simulatedApp{}
 	g.core.DesktopRunning = g.app.running.Load
 	g.core.Desktop = agent.NewDesktopManager(g.app)
 	g.core.HostMode = "background"
+	return g, ids
+}
+
+func (g *exclusiveGateway) run(t *testing.T) {
+	t.Helper()
 	go func() { _ = g.core.Run(t.Context()) }()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	t.Cleanup(cancel)
 	g.ctx = ctx
-	check(g.core.WaitReady(ctx))
+	if err := g.core.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
 	// t.Context() is canceled before cleanups run, so it would not wait for
 	// Run to stop writing into the state directory TempDir removes.
 	t.Cleanup(func() { g.core.ShutdownLocal(context.Background()) })
-	return g, ids
 }
 
 func TestExclusiveLifecycleGateway(t *testing.T) {
@@ -333,7 +353,7 @@ func TestAddedDirectoryKeepsHosting(t *testing.T) {
 			if intent == "session" {
 				// As on Windows, and on a Mac without the background service.
 				g.core.ShutdownLocal(g.ctx)
-				core, err := agent.NewCore(g.dir, "", []string{filepath.Dir(g.path)})
+				core, err := agent.NewCore(g.dir, []string{filepath.Dir(g.path)})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -380,6 +400,33 @@ func TestAddedDirectoryKeepsHosting(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The connection comes back so late that ChatGPT is already open again. The person
+// has confirmed that it restarts, so nobody has to close it by hand.
+func TestSlowConnectionAfterADirectoryChange(t *testing.T) {
+	g, ids := newExclusiveGateway(t, "first")
+	g.app.running.Store(true)
+	g.app.cannotAsk.Store(true) // Windows
+	g.signIn(t, ids[0])
+	g.wait(t, ids[0], "first")
+	for until := time.Now().Add(5 * time.Second); !g.app.running.Load(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatal("ChatGPT is not opened again")
+		}
+	}
+	opens := g.app.opens.Load()
+	release := g.holdStreams(t)
+	homes, _ := json.Marshal(map[string][]string{"homes": {filepath.Dir(g.path), t.TempDir()}})
+	g.call(t, "update_codex_homes", string(homes))
+	g.waitHeld(t)
+	for until := time.Now().Add(15 * time.Second); g.app.opens.Load() == opens; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatal("ChatGPT stays closed while it connects")
+		}
+	}
+	release()
+	g.wait(t, ids[0], "first")
 }
 
 // Such a login cannot be kept in the list of personal accounts. Switching to
@@ -511,6 +558,9 @@ func TestExclusivePersonalSwitchHoldsDevice(t *testing.T) {
 func TestExclusiveSelectionStartsIdleDevice(t *testing.T) {
 	g, ids := newExclusiveGateway(t, "first", "second")
 	a, b := ids[0], ids[1]
+	if err := g.db.SetExclusiveAutoSwitch(g.tenant, false, "tenant"); err != nil {
+		t.Fatal(err)
+	}
 	g.signIn(t, a)
 	g.wait(t, a, "first")
 	g.waitAck(t, a)
@@ -596,7 +646,7 @@ func TestExclusiveSessionLeavesBackgroundIntent(t *testing.T) {
 	g.call(t, "set_hosting_intent", `{"intent":"auto"}`)
 	g.core.ShutdownLocal(g.ctx)
 
-	core, err := agent.NewCore(g.dir, "", []string{filepath.Dir(g.path)})
+	core, err := agent.NewCore(g.dir, []string{filepath.Dir(g.path)})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -100,6 +100,15 @@ func newPlatformDesktopController() DesktopController {
 	return &macDesktopController{GracefulTimeout: 15 * time.Second}
 }
 
+func (*macDesktopController) Starting() (left time.Duration) {
+	var entries [16]C.ACCTSDesktop
+	n := max(0, int(C.desktopList(&entries[0], C.int(len(entries)))))
+	for _, app := range entries[:n] {
+		left = max(left, stillStarting(time.UnixMicro(int64(app.started))))
+	}
+	return left
+}
+
 func (c *macDesktopController) StopRunning(bool) ([]DesktopApp, error) {
 	var entries [16]C.ACCTSDesktop
 	n := int(C.desktopList(&entries[0], C.int(len(entries))))

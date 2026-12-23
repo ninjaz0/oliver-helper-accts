@@ -169,7 +169,6 @@ team-a@example.com · Plus · 主力号 · 尾号 3f2a
 | --- | --- |
 | `GET /api/accounts/{id}/deletion` | 影响预览，含 `impactVersion` |
 | `POST /api/accounts/{id}/deletion` | 执行。必须带 `impactVersion` 和预览里的替代账号，可带 `reason`、`revokeUpstream`。重复提交返回原记录 |
-| `DELETE /api/accounts/{id}` | 旧入口，规则不变：在用返回 409，空闲账号可删。改为写墓碑并撤销上游 |
 
 号池账号和独享账号使用同一路径，仅平台管理员可用。
 

@@ -1,0 +1,27 @@
+{
+  "说明": "识别 OpenAI 登录页。名字以 Path 或 Value 结尾的按网址路径和按钮的内部名称识别，和页面语言无关，优先使用；其余按文字识别。每一条都是正则表达式，不区分大小写。press 是额外的页面：网址路径或页面文字符合 page 时，点文字符合 press 的那个按钮。",
+  "submit": "^(继续|繼續|下一步|登录|登入|验证|驗證|确认|確認|提交|continue|next|log ?in|sign ?in|verify|submit|authorize|allow|授权|允许)$",
+  "usePassword": "(用|使用|输入|輸入|改用)密[码碼]|密[码碼](登录|登入|继续|繼續)|(use|with|enter|try|via).{0,20}password|password instead",
+  "notUsePassword": "忘记|忘記|重置|重設|找回|forgot|reset|create|创建|建立",
+  "useCode": "(log ?in|sign ?in|continue|use|try).{0,12}(one-time|email|verification) (code|passcode)|(用|使用|改用).{0,10}(一次性|邮箱|电子邮件|電子郵件|信箱).{0,6}(代码|代碼|验证码|驗證碼|密码)|验证码登录|驗證碼登入",
+  "useCodeValue": "otp|passwordless|one[-_]?time|email[-_]?code",
+  "passwordPath": "^/log-in/password",
+  "neverValue": "^(google|apple|microsoft|phone|passkey|resend)",
+  "authenticatorChoice": "身份验证器|身分驗證器|验证器应用|验证器|驗證器|authenticator",
+  "authenticatorPage": "authenticator|authentication app|one-time password app|two-factor|multi-?factor|身份验证器|身分驗證器|验证器|驗證器|两步验证|雙重驗證|双重验证|多重身份|多因素",
+  "authenticatorPath": "mfa|totp",
+  "emailCodePath": "email-verification|email-otp",
+  "emailCodePage": "check your (inbox|email)|sent .{0,40}(email|@)|emailed|(查看|检查|檢查).{0,8}(邮箱|收件箱|信箱|邮件|郵件|電子郵件)|(发送|发送到|傳送|寄).{0,30}(邮箱|邮件|郵件|@)",
+  "consentPath": "consent",
+  "consentPage": "sign in to codex|codex.{0,40}(chatgpt|access)|登录.{0,6}codex|登入.{0,6}codex|codex.{0,20}(访问|存取|授权|授權)",
+  "skip": "^(not now|maybe later|skip|skip for now|remind me later|no thanks|稍后|以后再说|稍后再说|跳过|暂不|不用了|略過|稍後)",
+  "never": "google|apple|microsoft|微软|微軟|电话|手机|電話|手機|phone|通行密钥|passkey|注册|註冊|sign ?up|取消|cancel|返回|back",
+  "wrongPassword": "(incorrect|wrong|invalid).{0,30}password|密[码碼].{0,12}(错误|不正确|有误|錯誤|不正確)|(邮箱|电子邮件|电子邮件地址).{0,8}密码.{0,8}(错误|不正确)",
+  "blocked": "deactivated|account.{0,20}(disabled|suspended|deleted)|已停用|已被停用|已封禁|已被封|已被删除",
+  "tooMany": "too many|rate limit|try again (later|in)|尝试次数过多|过于频繁|稍后重试|請稍後再試",
+  "humanTitle": "just a moment|请稍候|請稍候|attention required",
+  "press": [
+    { "page": "something went wrong|an error occurred|oops|出错了|出了点问题|出现错误|發生錯誤|发生错误", "press": "^(try again|retry|重试|再试一次|重試|再試一次)$" },
+    { "page": "(choose|select|pick) (a|your|an) (workspace|account|organization)|选择(一个|您的|你的)?(工作空间|工作区|帐户|账户)|選擇.{0,4}(工作區|帳戶)", "press": "personal|个人|個人" }
+  ]
+}

@@ -2,6 +2,7 @@ import { formatDeviceLabel } from './devices.js';
 import { esc } from './format.js';
 
 const openGrant = g => ['active', 'standby', 'returning'].includes(g.status);
+export const rented = g => g.kind === 'lease' || g.rental === true;
 const accountName = g => g.accountEmail || g.accountLabel || g.accountId;
 const option = (item, reason) => ({ ...item, disabled: !!reason, reason });
 
@@ -37,7 +38,7 @@ export function validateGrantDraft(draft) {
   const { accountId, deviceId, accounts = [], devices = [], tenants = [], grants = [], tenantId } = draft;
   const open = grants.filter(openGrant);
   const occupied = new Set(open.map(g => g.accountId));
-  const leases = new Set(open.filter(g => g.kind === 'lease').map(g => g.deviceId));
+  const renting = new Set(open.filter(rented).map(g => g.deviceId));
   const duplicates = new Set(open.filter(g => g.accountId === accountId).map(g => g.deviceId));
   const owners = new Map(tenants.map(t => [t.id, t]));
   const accountOptions = accounts.map(a => option(a, accountReason(a, draft, occupied)));
@@ -50,7 +51,9 @@ export function validateGrantDraft(draft) {
     if (tenant?.userKind === 'exclusive') return option(d, '独享设备请使用独享账号管理');
     if (tenant?.status && tenant.status !== 'active') return option(d, '用户已停用');
     if (duplicates.has(d.id)) return option(d, '该设备已分配此账号');
-    if (kind === 'lease' && leases.has(d.id)) return option(d, '请先归还现有租约');
+    if (kind === 'lease' && renting.has(d.id)) {
+      return option(d, open.some(g => g.deviceId === d.id && g.kind === 'lease') ? '请先归还现有租约' : '该设备已在租用其他账号');
+    }
     return option(d, '');
   });
   const device = deviceOptions.find(d => d.id === deviceId);
@@ -69,8 +72,8 @@ export function validateGrantDraft(draft) {
   const payload = ok ? { accountId, deviceId, kind, followPoolExpiry,
     ...(followPoolExpiry ? {} : { minutes: Number(raw) }) } : null;
   const busy = open.some(g => g.deviceId === deviceId && g.status !== 'standby');
-  const hint = kind === 'lease' ? '仅此设备使用，换机前需归还。' +
-    (busy && !leases.has(deviceId) ? '当前共享授权将转为待命。' : '') :
+  const hint = kind === 'lease' ? '仅此设备使用，停用后账号会空出来。' +
+    (busy && !renting.has(deviceId) ? '当前共享授权将转为待命。' : '') :
     kind === 'share' ? '可共享。' + (busy ? '新授权将待命，需切换后才能使用。' : '') : '';
   return { ok, errors, payload, accountOptions, deviceOptions, hint };
 }
@@ -106,8 +109,7 @@ export function buildActionConfirm(kind, target, context = {}) {
     const affected = grants.filter(g => g.deviceId === dev.id && openGrant(g));
     const leases = affected.filter(g => g.kind === 'lease');
     cloud = `云端立即吊销且不可恢复，结束 ${affected.length} 项已知授权。`;
-    warning = leases.length ? `设备持有 B 租约（${leases.map(accountName).join('、')}），${leaseLost}建议先完成归还。`
-      : `若吊销时仍持有 B 租约，${leaseLost}`;
+    if (leases.length) warning = `设备持有旧版租约（${leases.map(accountName).join('、')}），${leaseLost}建议先完成归还。`;
   } else if (kind === 'rotate') {
     title = '更换账号';
     cloud = target.status === 'standby' ? '仅替换待命授权，不切换当前登录。' : '切换到其他可用账号，客户端登录将随之变更。';
@@ -120,6 +122,9 @@ export function buildActionConfirm(kind, target, context = {}) {
     title = '收回待命授权';
     cloud = '仅移除备用授权，不影响当前登录。';
     cleanup = '';
+  } else if (target.rental) {
+    title = '收回租用';
+    cloud = '云端立即收回，账号随即空出来。';
   } else {
     title = '收回共享授权';
     cloud = '云端立即收回授权并停止后续推送。';

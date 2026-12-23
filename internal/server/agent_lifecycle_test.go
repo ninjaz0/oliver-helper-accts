@@ -2,9 +2,11 @@ package server
 
 import (
 	"context"
-	"crypto/x509"
-	"encoding/pem"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,19 +25,49 @@ type lifecycleClient struct {
 
 func dialV2(t *testing.T, f *gatewayFixture) *lifecycleClient {
 	t.Helper()
+	c := openStream(t, f.agent.URL, f.client)
+	if f.hub.IsOnline(f.device.ID) {
+		t.Fatal("registered online before verify")
+	}
+	return c
+}
+
+func openStream(t *testing.T, url string, client *http.Client) *lifecycleClient {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	t.Cleanup(cancel)
-	conn, _, err := websocket.Dial(ctx, f.agent.URL+"/agent/v2/stream", &websocket.DialOptions{HTTPClient: f.client})
+	conn, _, err := websocket.Dial(ctx, url+"/agent/v2/stream", &websocket.DialOptions{HTTPClient: client, HTTPHeader: http.Header{buildHeader: {"700"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.CloseNow() })
 	c := &lifecycleClient{t, ctx, conn}
 	c.read("welcome")
-	if f.hub.IsOnline(f.device.ID) {
-		t.Fatal("v2 registered online before verify")
-	}
 	return c
+}
+
+// host verifies and activates a grant, and returns what is then delivered.
+func (c *lifecycleClient) host(grant string, generation int64) map[string]any {
+	c.Helper()
+	r := c.request(hub.AgentMessage{Type: "verify", Intent: "resume", GrantID: grant, Generation: generation}, "verify_result")
+	c.request(activation(r), "activated")
+	return c.read("token_push")
+}
+
+// start asks for an account, as the start button does, and hosts it.
+func (c *lifecycleClient) start() map[string]any {
+	c.Helper()
+	c.request(hub.AgentMessage{Type: "verify", Intent: "interactive"}, "verify_result")
+	r := c.request(hub.AgentMessage{Type: "allocate"}, "verify_result")
+	c.request(activation(r), "activated")
+	return c.read("token_push")
+}
+
+func (c *lifecycleClient) send(msg hub.AgentMessage) {
+	c.Helper()
+	if err := wsjson.Write(c.ctx, c.conn, msg); err != nil {
+		c.Fatal(err)
+	}
 }
 
 func (c *lifecycleClient) read(kind string) map[string]any {
@@ -50,9 +82,7 @@ func (c *lifecycleClient) read(kind string) map[string]any {
 func (c *lifecycleClient) request(msg hub.AgentMessage, want string) map[string]any {
 	c.Helper()
 	msg.ReqID = store.NewID("r")
-	if err := wsjson.Write(c.ctx, c.conn, msg); err != nil {
-		c.Fatal(err)
-	}
+	c.send(msg)
 	r := c.read(want)
 	if r["reqId"] != msg.ReqID {
 		c.Fatal("wrong request id")
@@ -71,6 +101,58 @@ func activation(result map[string]any) hub.AgentMessage {
 	return hub.AgentMessage{Type: "activate", GrantID: result["grantId"].(string), Mode: result["mode"].(string), DeviceSeq: int64(result["deviceSeq"].(float64)), Generation: int64(result["generation"].(float64))}
 }
 
+// The list of grants and the stream use separate connections. Clients order their
+// answers by the clock of the server, also within one second.
+func TestAnswersWithinASecondCanBeOrdered(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	base := time.Now().Truncate(time.Second)
+	var us atomic.Int64
+	f.store.SetClock(func() time.Time { return base.Add(time.Duration(us.Load()) * time.Microsecond) })
+	g, _, err := f.store.CreateShareGrant(addShareAccount(t, f.store, "order"), f.device.ID, "", 60, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := dialV2(t, f)
+	r := c.request(hub.AgentMessage{Type: "verify", Intent: "resume", GrantID: g.ID}, "verify_result")
+	m := activation(r)
+	c.request(m, "activated")
+	c.read("token_push")
+	m.Type = "heartbeat"
+	at := func(text any) time.Time {
+		t.Helper()
+		v, err := time.Parse(time.RFC3339, text.(string))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	list := func() time.Time {
+		t.Helper()
+		res, err := f.client.Get(f.agent.URL + "/agent/v1/state")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out map[string]any
+		if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return at(out["serverTime"])
+	}
+	var got []time.Time
+	for i := range 4 {
+		us.Store(int64(100000 + 200*i))
+		if i%2 == 0 {
+			got = append(got, at(c.request(m, "heartbeat_ack")["serverTime"]))
+		} else {
+			got = append(got, list())
+		}
+		if want := base.Add(time.Duration(us.Load()) * time.Microsecond); !got[i].Equal(want) {
+			t.Fatalf("answer %d says %v, made at %v", i, got[i], want)
+		}
+	}
+}
+
 func TestV2PermanentShareAndRevocation(t *testing.T) {
 	f := newGatewayFixture(t, nil)
 	a := addShareAccount(t, f.store, "permanent")
@@ -78,7 +160,7 @@ func TestV2PermanentShareAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = f.store.UpdateTenant(f.device.TenantID, store.TenantInput{Name: "Gateway", Status: "active", MaxDevices: 3, PoolIDs: []string{pool}}, "platform"); err != nil {
+	if err = f.store.UpdateTenant(f.device.TenantID, store.TenantInput{Name: "Gateway", Status: "active", MaxDevices: 3, Pools: []store.TenantPoolInput{{PoolID: pool}}}, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	g, _, err := f.store.CreateShareGrantTerm(a, f.device.ID, f.device.TenantID, store.GrantTerm{FollowPoolExpiry: true}, "tenant")
@@ -104,7 +186,7 @@ func TestV2PermanentShareAndRevocation(t *testing.T) {
 	}
 	checkHosting := func(want bool) {
 		t.Helper()
-		snap, err := f.store.BuildSnapshot("tenant", f.device.TenantID, "", f.hub.IsOnline)
+		snap, err := f.store.BuildSnapshot("tenant", f.device.TenantID, f.hub.IsOnline)
 		if err != nil || len(snap.Devices) != 1 || !snap.Devices[0].Online || snap.Devices[0].Hosting != want {
 			t.Fatalf("expected a recently active device with hosting=%v, err=%v", want, err)
 		}
@@ -172,9 +254,6 @@ func TestV2InteractiveAllocateStopAndReconnect(t *testing.T) {
 	if g, err := f.store.GetActiveGrantForDevice(f.device.ID); err != nil || g != nil {
 		t.Fatal("reconnect auto-dispatched")
 	}
-	if d, err := f.store.LookupActiveDeviceByCert(f.device.CertFingerprint); err != nil || d.ProtocolVersion != 2 {
-		t.Fatal("capability not persisted")
-	}
 }
 
 func TestV2LeaseSyncAndReturnReceipt(t *testing.T) {
@@ -196,20 +275,14 @@ func TestV2LeaseSyncAndReturnReceipt(t *testing.T) {
 	if state := c.read("grant_state"); state["refreshToken"] != nil {
 		t.Fatal("replayed acknowledged credentials")
 	}
-	c = dialV2(t, f)
-	upload.Type = "return_upload"
-	upload.Reason = "stop"
-	if ack := c.request(upload, "return_uploaded"); ack["ok"] != true {
-		t.Fatal("upload failed")
-	}
+	upload.Type, upload.Reason = "", "stop"
+	f.call(t, "/agent/v1/lease/return/upload", upload, 200)
 	path := "/agent/v1/lease/return/receipt?grantId=" + g.ID
 	if rec := f.call(t, path, nil, 200); rec["status"] != "returning" || rec["closedAt"] != "" {
 		t.Fatal(rec)
 	}
-	confirm := hub.AgentMessage{Type: "return_ack", GrantID: g.ID, AccountID: a.ID, Generation: upload.Generation, Wiped: true, Reason: "stop"}
-	if ack := c.request(confirm, "return_confirmed"); ack["ok"] != true {
-		t.Fatal("confirmation failed")
-	}
+	confirm := hub.AgentMessage{GrantID: g.ID, AccountID: a.ID, Generation: upload.Generation, Wiped: true, Reason: "stop"}
+	f.call(t, "/agent/v1/lease/return/confirm", confirm, 200)
 	f.call(t, "/agent/v1/lease/return/confirm", confirm, 200)
 	if rec := f.call(t, path, nil, 200); rec["status"] != "returned" || rec["closedAt"] == "" || rec["finalGeneration"] != float64(upload.Generation) {
 		t.Fatal(rec)
@@ -222,7 +295,7 @@ func TestV2LeaseSyncAndReturnReceipt(t *testing.T) {
 	}
 }
 
-func TestReadOnlyAndRenewDoNotExtendLease(t *testing.T) {
+func TestReadingDoesNotExtendLease(t *testing.T) {
 	f := newGatewayFixture(t, nil)
 	var offset atomic.Int64
 	base := time.Now()
@@ -234,13 +307,13 @@ func TestReadOnlyAndRenewDoNotExtendLease(t *testing.T) {
 	offset.Store(100)
 	checkPresence := func(online bool) {
 		t.Helper()
-		snap, err := f.store.BuildSnapshot("tenant", f.device.TenantID, "", f.hub.IsOnline)
+		snap, err := f.store.BuildSnapshot("tenant", f.device.TenantID, f.hub.IsOnline)
 		if err != nil || len(snap.Devices) != 1 || len(snap.Grants) != 1 {
 			t.Fatalf("invalid portal state: %v", err)
 		}
 		d := snap.Devices[0]
 		if d.Online != online || snap.Grants[0].DeviceOnline != online || (snap.Summary.OnlineDevices == 1) != online ||
-			d.Hosting || f.hub.IsDispatchEligible(d.ID) {
+			d.Hosting || f.hub.IsOnline(d.ID) {
 			t.Fatalf("client presence %v, want %v, hosting %v", d.Online, online, d.Hosting)
 		}
 		if online && d.LastSeenAt != store.FormatTime(f.store.Now().Unix()) {
@@ -252,23 +325,13 @@ func TestReadOnlyAndRenewDoNotExtendLease(t *testing.T) {
 	checkPresence(true)
 	offset.Store(146)
 	checkPresence(false)
-	f.call(t, "/agent/v1/grants", nil, 200)
+	f.call(t, "/agent/v1/state", nil, 200)
 	checkPresence(true)
-	next := makeClientCert(t)
-	f.call(t, "/agent/v1/cert/renew", map[string]string{"newCertPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: next.Certificate[0]}))}, 200)
-	cert, err := x509.ParseCertificate(next.Certificate[0])
-	if err != nil {
-		t.Fatal(err)
+	if d, err := f.store.LookupActiveDeviceByTokenHash(f.device.TokenHash); err != nil || d.LastSeenAt != f.device.LastSeenAt {
+		t.Fatal("reading touched the heartbeat")
 	}
-	d, err := f.store.LookupActiveDeviceByCert(certFingerprint(cert))
-	if err != nil || d.LastSeenAt != f.device.LastSeenAt {
-		t.Fatal("read/renew touched heartbeat")
-	}
-	f.client = f.clientFor(t, next)
 	offset.Store(7201)
-	// The fixture's certificate has a short life, so run expiry at the
-	// advanced time and read the committed receipt with a valid certificate.
-	if err = f.coord.ExpireGrants(); err != nil {
+	if err := f.coord.ExpireGrants(); err != nil {
 		t.Fatal(err)
 	}
 	offset.Store(101)
@@ -389,5 +452,25 @@ func TestPresenceWriteFailureStillReturnsGrants(t *testing.T) {
 	state := f.call(t, "/agent/v1/state", nil, 200)
 	if grant, ok := state["grant"].(map[string]any); !ok || grant["id"] != g.ID {
 		t.Fatal("presence write hid the active grant")
+	}
+}
+
+// Clients since 0.7.0 let the person sign in again only after exactly this
+// answer, see deviceRevoked in internal/agent. Other words here would leave
+// revoked computers blocked that nobody can update.
+func TestAnswerToARevokedComputer(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	if _, err := f.store.RevokeDevice(f.device.ID, "", "", "platform"); err != nil {
+		t.Fatal(err)
+	}
+	r, err := f.client.Get(f.agent.URL + "/agent/v1/lease/return/receipt?grantId=g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Body.Close()
+	body, err := io.ReadAll(r.Body)
+	if err != nil || r.StatusCode != 401 || strings.TrimSpace(string(body)) != `{"error":"设备未登录或已被吊销"}` ||
+		r.Header.Get("Content-Type") != "application/json; charset=utf-8" || r.Header.Get("Cache-Control") != "no-store" {
+		t.Fatal(r.StatusCode, r.Header, string(body), err)
 	}
 }

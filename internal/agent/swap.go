@@ -35,27 +35,24 @@ type RemoteDeviceProfile struct {
 // RemoteDeviceState is the subset of GET /agent/v1/state the local UI needs.
 type RemoteDeviceState struct {
 	*store.ExclusiveState
+	QuotaWanted    []string                `json:"exclusiveQuotaWanted"`
 	Grants         []store.DeviceGrantView `json:"grants"`
 	Budgets        []RemoteBudget          `json:"budgets"`
 	BudgetResumeID string                  `json:"budgetResumeId"`
 	BudgetCleanup  []budgetCleanup         `json:"budgetCleanup"`
 	ServerTime     string                  `json:"serverTime"`
+	ClientUpdate   *UpdatePolicy           `json:"clientUpdate"`
 	RemoteDeviceProfile
 	RemoteSwapState
 }
 
-// FetchRemoteDeviceState calls GET /agent/v1/state and decodes grants, profile, and swap state.
-// Older servers omit profile or swap fields; missing profile fields stay empty so local config is preserved,
-// and missing swap fields decode as pool_free without swap.
-func FetchRemoteDeviceState(ctx context.Context, serverURL string, hc *http.Client) (RemoteDeviceState, error) {
-	return fetchRemoteDeviceState(ctx, serverURL, hc, "")
-}
 func fetchRemoteDeviceState(ctx context.Context, serverURL string, hc *http.Client, local string) (RemoteDeviceState, error) {
 	var out RemoteDeviceState
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(serverURL, "/")+"/agent/v1/state", nil)
 	if err != nil {
 		return out, err
 	}
+	announce(req)
 	if local != "" {
 		req.Header.Set("X-ACCTS-Local-State", local)
 	}

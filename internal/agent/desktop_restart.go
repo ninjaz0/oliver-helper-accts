@@ -29,6 +29,26 @@ type DesktopController interface {
 	Relaunch(apps []DesktopApp) error
 }
 
+// desktopStart is how long an app is left alone after it was opened. ChatGPT
+// cannot be asked to quit while it is still starting: it stops its own backend
+// first, takes the missing answer for a failure, and then stays open behind an
+// error message until somebody answers that. No later request changes this.
+const desktopStart = 10 * time.Second
+
+// desktopStarter is a controller that knows since when an app has been open.
+type desktopStarter interface {
+	// Starting returns how much longer the running apps have to be left alone.
+	Starting() time.Duration
+}
+
+func stillStarting(opened time.Time) time.Duration {
+	age := time.Since(opened)
+	if age < 0 || age >= desktopStart { // Less than 0: the clock was set back.
+		return 0
+	}
+	return desktopStart - age
+}
+
 type noopDesktopController struct{}
 
 func (noopDesktopController) StopRunning(bool) ([]DesktopApp, error) { return nil, nil }
@@ -124,6 +144,20 @@ func FormatDesktopAppNames(apps []DesktopApp) string {
 	return strings.Join(names, "、")
 }
 
+// stop asks the running apps to quit, but not before they have started. It
+// leaves them alone if the change is given up until then.
+func (m *DesktopManager) stop(interrupt bool, wanted func() bool) ([]DesktopApp, error) {
+	if s, ok := m.ctrl.(desktopStarter); ok && (interrupt || !desktopCannotAsk) {
+		for left := s.Starting(); left > 0 && wanted(); left = s.Starting() {
+			time.Sleep(min(left, 100*time.Millisecond))
+		}
+	}
+	if !wanted() {
+		return nil, nil
+	}
+	return m.ctrl.StopRunning(interrupt)
+}
+
 // Run executes: stop running ChatGPT/Codex apps -> mutate() -> relaunch stopped apps.
 // If immediate is false and Debounce > 0, rapid consecutive mutations keep the app stopped
 // and coalesce into a single relaunch once writes settle.
@@ -153,7 +187,7 @@ func (m *DesktopManager) RunWithInterrupt(immediate, interrupt bool, mutate func
 	debounce := m.Debounce
 	m.mu.Unlock()
 
-	stopped, stopErr := m.ctrl.StopRunning(interrupt)
+	stopped, stopErr := m.stop(interrupt, func() bool { return true })
 	merged := mergeDesktopApps(carried, stopped)
 
 	if stopErr != nil {

@@ -59,11 +59,19 @@ func TestHubManagedCloseReplacementQueueFullAndCloseAll(t *testing.T) {
 	// 1. Replacement closes old connection with CloseCodeReplaced.
 	send1 := make(chan ServerMessage, 1)
 	close1 := make(chan CloseDirective, 1)
-	id1 := h.RegisterManaged("dev_1", send1, close1, func() {})
+	id1 := h.Register("dev_1", send1, close1, func() {})
 
 	send2 := make(chan ServerMessage, 1)
 	close2 := make(chan CloseDirective, 1)
-	id2 := h.RegisterManaged("dev_1", send2, close2, func() {})
+	id2 := h.Register("dev_1", send2, close2, func() {})
+	host := func(device string, id uint64, ch chan ServerMessage) {
+		t.Helper()
+		if !h.Activate(device, id, ServerMessage{Type: "activated", GrantID: "g", DeviceSeq: 1}) {
+			t.Fatal("cannot activate")
+		}
+		<-ch
+	}
+	host("dev_1", id2, send2)
 
 	select {
 	case dir := <-close1:
@@ -109,7 +117,7 @@ func TestHubManagedCloseReplacementQueueFullAndCloseAll(t *testing.T) {
 		devID := "dev_bulk_" + string(rune('a'+i))
 		ch := make(chan ServerMessage, 4)
 		cch := make(chan CloseDirective, 1)
-		h.RegisterManaged(devID, ch, cch, func() {})
+		host(devID, h.Register(devID, ch, cch, func() {}), ch)
 		go func(c chan CloseDirective) {
 			if d := <-c; d.Code == CloseCodeServerClosing {
 				closedCount.Add(1)
@@ -151,20 +159,21 @@ func TestBuildGrantStateAndDisconnectFallback(t *testing.T) {
 		Status:   store.GrantStatusActive,
 		EndsAt:   1766200000,
 	}
-	gs := BuildGrantState(g, acc, true)
-	if gs.Type != "grant_state" || gs.GrantID != "grt_9" || gs.Generation != 7 || !gs.RequestUpload ||
+	gs := BuildGrantState(g, acc)
+	if gs.Type != "grant_state" || gs.GrantID != "grt_9" || gs.Generation != 7 ||
 		gs.ChatGPTAccountID != "cg-9" || gs.ChatGPTUserID != "usr-9" || gs.RefreshToken != "" || gs.AccessToken != "" {
 		t.Fatalf("unexpected BuildGrantState payload: %+v", gs)
 	}
 
-	// Legacy Register (nil closeCh) still delivers finalMsg and invokes closeFn on Disconnect.
+	// Without closeCh, Disconnect still delivers finalMsg and invokes closeFn.
 	h := New()
 	send := make(chan ServerMessage, 2)
 	var closed atomic.Bool
-	h.Register("dev_legacy", send, func() { closed.Store(true) })
-	h.Disconnect("dev_legacy", &ServerMessage{Type: "revoked", Reason: "bye"})
+	h.Activate("dev_9", h.Register("dev_9", send, nil, func() { closed.Store(true) }), ServerMessage{Type: "activated", GrantID: "g"})
+	<-send
+	h.Disconnect("dev_9", &ServerMessage{Type: "revoked", Reason: "bye"})
 	if !closed.Load() {
-		t.Fatal("expected legacy closeFn to be called")
+		t.Fatal("expected closeFn to be called")
 	}
 	msg := <-send
 	if msg.Type != "revoked" || msg.Reason != "bye" {
@@ -173,12 +182,12 @@ func TestBuildGrantStateAndDisconnectFallback(t *testing.T) {
 }
 
 func TestLiveGrantChangeIsBoundAndSingleUse(t *testing.T) {
-	for _, tc := range []string{"accept", "legacy", "new-socket", "stop", "wrong-tenant", "wrong-grant", "new-seq", "not-active", "expired"} {
+	for _, tc := range []string{"accept", "not-capable", "new-socket", "stop", "wrong-tenant", "wrong-grant", "new-seq", "not-active", "expired"} {
 		t.Run(tc, func(t *testing.T) {
 			h := New()
 			ch := make(chan ServerMessage, 4)
-			conn := h.RegisterSession("device", 2, ch, nil, func() {})
-			if tc != "legacy" {
+			conn := h.Register("device", ch, nil, func() {})
+			if tc != "not-capable" {
 				h.EnableChanges("device", conn)
 			}
 			if !h.Activate("device", conn, ServerMessage{Type: "activated", GrantID: "old", DeviceSeq: 4}) {
@@ -194,7 +203,7 @@ func TestLiveGrantChangeIsBoundAndSingleUse(t *testing.T) {
 				t.Fatal("wrong source accepted")
 			}
 			ok := h.OfferChange(session, "old", g)
-			if tc == "legacy" || tc == "not-active" {
+			if tc == "not-capable" || tc == "not-active" {
 				if ok || len(ch) != 0 || !h.IsOnline("device") {
 					t.Fatal("unsolicited handoff")
 				}
@@ -214,7 +223,7 @@ func TestLiveGrantChangeIsBoundAndSingleUse(t *testing.T) {
 			q := AgentMessage{Type: "verify", Intent: "replace", PreviousGrantID: m.PreviousGrantID, GrantID: m.GrantID, AccountID: m.AccountID, Mode: m.Mode, DeviceSeq: m.DeviceSeq}
 			switch tc {
 			case "new-socket":
-				conn = h.RegisterSession("device", 2, ch, nil, func() {})
+				conn = h.Register("device", ch, nil, func() {})
 			case "stop":
 				h.Stop("device")
 			case "wrong-tenant":

@@ -25,7 +25,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -163,6 +162,9 @@ func (s *egressSim) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "POST " + simHost + egress.SessionPath:
 		var body egress.SessionRequest
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		if r.Header.Get("X-ACCTS-Build") != Build {
+			s.t.Errorf("asked as build %q", r.Header.Get("X-ACCTS-Build"))
+		}
 		s.note("ask %s %s", auth, body.Session)
 		if asked == nil || !asked(w, body.Session) {
 			s.answer(w, body.Session)
@@ -178,7 +180,7 @@ func (s *egressSim) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.Host == simHost {
 			fam = "v4"
 		}
-		if r.ProtoMajor != 1 || !r.Close || len(r.Cookies()) > 0 || len(r.TLS.PeerCertificates) > 0 {
+		if r.ProtoMajor != 1 || !r.Close || len(r.Cookies()) > 0 {
 			s.t.Errorf("unexpected request: %v %v", r.Proto, r.Header)
 		}
 		s.mu.Lock()
@@ -629,7 +631,7 @@ func TestEgressServerDoesNotTakePart(t *testing.T) {
 	}{
 		{"old", func(w http.ResponseWriter) { w.WriteHeader(404) }, 27, 33, "服务器版本不支持出口观测"},
 		{"web page", func(w http.ResponseWriter) { io.WriteString(w, "<html>") }, 27, 33, "服务器版本不支持出口观测"},
-		{"off", func(w http.ResponseWriter) { io.WriteString(w, `{"enabled":false,"retryAfterMs":600000}`) }, 9, 11, "服务器没有启用出口观测"},
+		{"off", func(w http.ResponseWriter) { io.WriteString(w, `{"enabled":false,"retryAfterMs":600000}`) }, 9, 11, "服务器没有在记录出口 IP"},
 		{"revoked", func(w http.ResponseWriter) { w.WriteHeader(401) }, 4.5, 5.5, "服务器拒绝为本设备观测出口"},
 		{"suspended", func(w http.ResponseWriter) { w.WriteHeader(403) }, 4.5, 5.5, "服务器拒绝为本设备观测出口"},
 		{"limited", func(w http.ResponseWriter) { w.Header().Set("Retry-After", "90"); w.WriteHeader(429) }, 1.5, 1.5, ""},
@@ -670,6 +672,35 @@ func TestEgressServerDoesNotTakePart(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A server that wants a newer client refuses with 426. That is an ordinary
+// failure: ask again more and more slowly, and go on once it is accepted.
+func TestEgressRefusedAsOutdated(t *testing.T) {
+	runEgressSim(t, func(s *egressSim) {
+		s.token = "anna"
+		s.asked = func(w http.ResponseWriter, _ string) bool { w.WriteHeader(http.StatusUpgradeRequired); return true }
+		s.start()
+		var last, gap float64
+		got := s.after(1800)
+		for i, line := range got {
+			var sec float64
+			if n, _ := fmt.Sscanf(line, "%g ask anna", &sec); n != 1 {
+				t.Fatal("contacted an entry", line)
+			}
+			if i > 0 {
+				gap = sec - last
+			}
+			last = sec
+		}
+		if len(got) < 20 || len(got) > 32 || gap < 70 {
+			t.Fatal(len(got), "questions in half an hour, the last after", gap, "seconds")
+		}
+		s.set(func() { s.asked = nil })
+		if got := s.after(100); len(got) < 2 || !strings.HasSuffix(got[1], " s1 v4 1") {
+			t.Fatal("not resumed", got)
+		}
+	})
 }
 
 // Redirects by an entry are not followed either.
@@ -719,6 +750,40 @@ func TestEgressOutage(t *testing.T) {
 		defer s.mu.Unlock()
 		if slices.ContainsFunc(s.logs, func(l string) bool { return strings.Contains(l, "network") }) {
 			t.Fatal("logged an error text", s.logs)
+		}
+	})
+}
+
+// Another Wi-Fi or a VPN: what is under way goes nowhere, and the next round
+// takes the new way with the session it already has.
+func TestEgressNetworkChange(t *testing.T) {
+	runEgressSim(t, func(s *egressSim) {
+		s.token = "anna"
+		s.start()
+		s.want(6, append([]string{"0 ask anna "}, rounds(0, "s1", 1, 2)...)...)
+		s.set(func() {
+			s.dialing = func(ctx context.Context, _ string) (net.Conn, error) { <-ctx.Done(); return nil, ctx.Err() }
+		})
+		s.want(6) // round 3 at second 10 gets no answer
+		s.set(func() { s.dialing = nil })
+		s.want(9, rounds(15, "s1", 4, 2)...)
+	})
+}
+
+// A server that could not observe is asked again, so nobody has to sign in or
+// restart anything once it can.
+func TestEgressStartsOnceTheServerObserves(t *testing.T) {
+	runEgressSim(t, func(s *egressSim) {
+		s.token = "anna"
+		s.asked = func(w http.ResponseWriter, _ string) bool {
+			io.WriteString(w, `{"enabled":false,"retryAfterMs":600000}`)
+			return true
+		}
+		s.start()
+		s.want(300, "0 ask anna ")
+		s.set(func() { s.asked = nil })
+		if got := s.after(400); len(got) < 3 || len(matching(got, "ask")) != 1 || !strings.HasSuffix(got[1], " s1 v4 1") {
+			t.Fatal("not started", got)
 		}
 	})
 }
@@ -883,11 +948,9 @@ func TestEgressContainsPanics(t *testing.T) {
 				if crashes == 0 || crashes > 2 {
 					t.Fatal(crashes, "crash records")
 				}
-				if where == "request" {
-					// Same-process self-healing: clearing the fault must resume sampling after backoff without restarting.
-					if got := s.after(30); len(matching(got, " v4 ")) == 0 || len(matching(got, " v6 ")) == 0 {
-						t.Fatal("collector did not self-heal after request panic", got)
-					}
+				// It goes on by itself, without a restart of the program.
+				if got := s.after(70); len(matching(got, " v4 ")) == 0 || len(matching(got, " v6 ")) == 0 {
+					t.Fatal("did not recover", got)
 				}
 				stop()
 				s.after(1)
@@ -1196,7 +1259,7 @@ func TestEgressLoginFollowsTheCA(t *testing.T) {
 	writeTestFile(t, token, "secret")
 	key := func() [sha256.Size]byte {
 		t.Helper()
-		l, ok := loadEgressLogin("https://"+simHost, ca, false, token, "")
+		l, ok := loadEgressLogin("https://"+simHost, ca, false, token)
 		if !ok || l.roots == nil {
 			t.Fatal("no login", ok)
 		}
@@ -1214,182 +1277,5 @@ func TestEgressLoginFollowsTheCA(t *testing.T) {
 	writeTestFile(t, ca, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})))
 	if key() == before {
 		t.Fatal("keeps trusting the CA before")
-	}
-}
-
-// accts-agent run has no Core and signs in with its certificate.
-func TestEgressLoginOfTheCommandLine(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "device.pem")
-	if _, ok := loadEgressLogin("https://"+simHost, "", false, "", path); ok {
-		t.Fatal("observes without an identity")
-	}
-	cert, _, err := LoadOrCreateIdentity(path, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	l, ok := loadEgressLogin("https://"+simHost+"/", "", false, "", path)
-	if !ok || l.token != "" || l.server != "https://"+simHost {
-		t.Fatal(l.server, ok)
-	}
-	tr, ok := l.client().Transport.(*http.Transport)
-	if !ok || len(tr.TLSClientConfig.Certificates) != 1 || !slices.Equal(tr.TLSClientConfig.Certificates[0].Certificate[0], cert.Certificate[0]) {
-		t.Fatal("does not present the device certificate")
-	}
-}
-
-// Regression for Round 2 #8: in mTLS mode, the device client certificate may
-// only be presented to the exact same origin as the enrolled agent server,
-// never to family subdomains (v4./v6.).
-func TestEgressMTLSClientCertRestrictedToSameOrigin(t *testing.T) {
-	serverCert, roots := simCert()
-	devPath := filepath.Join(t.TempDir(), "device.pem")
-	devCert, _, err := LoadOrCreateIdentity(devPath, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	newMTLSProbe := func(t *testing.T) (*httptest.Server, *atomic.Int32) {
-		t.Helper()
-		var peerCount atomic.Int32
-		ln, err := net.Listen("tcp4", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		srv := &httptest.Server{
-			Listener: ln,
-			TLS: &tls.Config{
-				Certificates: []tls.Certificate{serverCert},
-				ClientAuth:   tls.RequestClientCert,
-			},
-			Config: &http.Server{
-				ErrorLog: log.New(io.Discard, "", 0),
-				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.TLS != nil {
-						peerCount.Store(int32(len(r.TLS.PeerCertificates)))
-					}
-					w.WriteHeader(http.StatusNoContent)
-				}),
-			},
-		}
-		srv.StartTLS()
-		t.Cleanup(srv.Close)
-		return srv, &peerCount
-	}
-
-	sameSrv, samePeers := newMTLSProbe(t)
-	subSrv, subPeers := newMTLSProbe(t)
-	_, samePort, _ := net.SplitHostPort(sameSrv.Listener.Addr().String())
-	sameOriginURL := "https://" + simHost + ":" + samePort
-	subOriginURL := "https://v4." + simHost + ":" + samePort // only the host differs
-
-	hosts := map[string]string{
-		"tcp4 " + simHost:    sameSrv.Listener.Addr().String(),
-		"tcp4 v4." + simHost: subSrv.Listener.Addr().String(),
-	}
-	r := &egressRun{
-		who:    egressLogin{server: sameOriginURL, cert: devCert, roots: roots},
-		resume: tls.NewLRUClientSessionCache(4),
-		egressCollector: &egressCollector{
-			proxy: func(*http.Request) (*url.URL, error) { return nil, nil },
-			dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				host, _, _ := net.SplitHostPort(addr)
-				to, ok := hosts[network+" "+host]
-				if !ok {
-					return nil, errors.New("unexpected dial: " + network + " " + host)
-				}
-				return (&net.Dialer{}).DialContext(ctx, network, to)
-			},
-		},
-	}
-
-	ctx, cancel := context.WithTimeout(t.Context(), egress.Budget)
-	defer cancel()
-	if got := r.send(ctx, egress.Entry{Family: 4, Origin: sameOriginURL, Ticket: "t1"}, 1); got.status != http.StatusNoContent {
-		t.Fatalf("same-origin mTLS sample failed: %+v", got)
-	}
-	if samePeers.Load() != 1 {
-		t.Fatalf("same-origin entry received %d client certs, want 1", samePeers.Load())
-	}
-
-	if got := r.send(ctx, egress.Entry{Family: 4, Origin: subOriginURL, Ticket: "t2"}, 2); got.status != http.StatusNoContent {
-		t.Fatalf("subdomain sample failed: %+v", got)
-	}
-	if subPeers.Load() != 0 {
-		t.Fatalf("v4 subdomain received %d client certs, want 0", subPeers.Load())
-	}
-
-	// A proxy that asks for a certificate during its own handshake gets none,
-	// the server at the end of the tunnel still does.
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var proxied atomic.Int32
-	proxyCerts := make(chan int, 2)
-	proxy := &httptest.Server{
-		Listener: ln,
-		TLS:      &tls.Config{Certificates: []tls.Certificate{serverCert}, ClientAuth: tls.RequestClientCert},
-		Config: &http.Server{ErrorLog: log.New(io.Discard, "", 0), Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			proxyCerts <- len(r.TLS.PeerCertificates)
-			if r.Method != http.MethodConnect || r.Host != simHost+":"+samePort {
-				w.WriteHeader(http.StatusBadGateway)
-				return
-			}
-			out, err := net.Dial("tcp", sameSrv.Listener.Addr().String())
-			if err != nil {
-				w.WriteHeader(http.StatusBadGateway)
-				return
-			}
-			defer out.Close()
-			in, buf, err := http.NewResponseController(w).Hijack()
-			if err != nil {
-				return
-			}
-			defer in.Close()
-			proxied.Add(1)
-			_, _ = io.WriteString(in, "HTTP/1.1 200 OK\r\n\r\n")
-			go func() { _, _ = io.Copy(out, buf); out.Close() }()
-			_, _ = io.Copy(in, out)
-		})},
-	}
-	proxy.StartTLS()
-	defer proxy.Close()
-	hosts["tcp "+simHost] = ln.Addr().String()
-	r.proxy = func(*http.Request) (*url.URL, error) { return url.Parse("https://" + simHost + ":8443") }
-	samePeers.Store(0)
-	if got := r.send(ctx, egress.Entry{Family: 4, Origin: sameOriginURL, Ticket: "t3"}, 3); got.status != http.StatusNoContent || proxied.Load() != 1 {
-		t.Fatalf("sample through an HTTPS proxy failed: %+v", got)
-	}
-	if n := <-proxyCerts; n != 0 || samePeers.Load() != 1 {
-		t.Fatalf("the proxy received %d client certs, the server %d", n, samePeers.Load())
-	}
-
-	// Certificates have an international name in its ASCII form.
-	hosts["tcp xn--fiqs8s."+simHost] = ln.Addr().String()
-	r.proxy = func(*http.Request) (*url.URL, error) { return url.Parse("https://中国." + simHost + ":8443") }
-	if got := r.send(ctx, egress.Entry{Family: 4, Origin: sameOriginURL, Ticket: "t4"}, 4); got.status != http.StatusNoContent || proxied.Load() != 2 {
-		t.Fatalf("sample through a proxy with an international name failed: %+v", got)
-	}
-}
-
-func TestSameOrigin(t *testing.T) {
-	for _, tc := range []struct {
-		a, b string
-		want bool
-	}{
-		{"https://accts.test", "https://accts.test:443", true},
-		{"https://accts.test", "HTTPS://ACCTS.test.", true},
-		{"http://accts.test:80", "http://accts.test", true},
-		{"https://accts.test", "https://accts.test:8443", false},
-		{"https://accts.test", "http://accts.test", false},
-		{"https://accts.test:443", "http://accts.test:443", false},
-		{"https://accts.test", "https://v4.accts.test", false},
-		{"https://accts.test", "https://v6.accts.test", false},
-		{"https://v4.accts.test", "https://accts.test", false},
-		{"https://accts.test", "", false},
-		{"", "", false},
-	} {
-		if sameOrigin(tc.a, tc.b) != tc.want {
-			t.Errorf("%s and %s", tc.a, tc.b)
-		}
 	}
 }
