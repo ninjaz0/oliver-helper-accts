@@ -48,7 +48,7 @@ type Site struct {
 	given    string
 	n        int
 
-	returning bool
+	opened, returning bool
 }
 
 func Start(scene, address string) (*Site, error) {
@@ -61,9 +61,11 @@ func Start(scene, address string) (*Site, error) {
 	mux.HandleFunc("GET /oauth/authorize", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.redirect, s.state = r.URL.Query().Get("redirect_uri"), r.URL.Query().Get("state")
-		if _, err := r.Cookie("practice"); err == nil {
+		// A window that opens the page again still has its own cookie.
+		if _, err := r.Cookie("practice"); err == nil && !s.opened {
 			s.returning = true
 		}
+		s.opened = true
 		s.mu.Unlock()
 		http.SetCookie(w, &http.Cookie{Name: "practice", Value: "1", Path: "/", MaxAge: 86400})
 		http.Redirect(w, r, "/log-in", http.StatusFound)
