@@ -57,14 +57,14 @@ func renewalPendingSQL(o, now string) string {
 // cardRenewalSQL is true for a row of exclusive_accounts whose order has a paid
 // renewal.
 const cardRenewalSQL = `EXISTS(SELECT 1 FROM shop_orders co JOIN shop_orders cr ON cr.parent_id=co.id AND cr.status='queued'
- WHERE co.card_id=exclusive_accounts.id AND co.status IN ('active','aftersale'))`
+ WHERE co.card_id=exclusive_accounts.id AND co.card_id<>'' AND co.status IN ('active','aftersale'))`
 
 // cardStandsSQL is true for a card (alias x) that its owner has besides others.
 // One in after-sales does not count, nor one whose order was closed because its
 // successor is here already. Renewals of the old kind closed at once as well,
 // but there the order that they extended still runs.
-const cardStandsSQL = `NOT EXISTS(SELECT 1 FROM shop_orders o WHERE o.card_id=x.id AND o.status='aftersale')
- AND (NOT EXISTS(SELECT 1 FROM shop_orders o WHERE o.card_id=x.id AND o.status='ended') OR EXISTS(SELECT 1 FROM shop_orders o WHERE o.card_id=x.id AND o.status='active'))`
+const cardStandsSQL = `NOT EXISTS(SELECT 1 FROM shop_orders o WHERE o.card_id=x.id AND o.card_id<>'' AND o.status='aftersale')
+ AND (NOT EXISTS(SELECT 1 FROM shop_orders o WHERE o.card_id=x.id AND o.card_id<>'' AND o.status='ended') OR EXISTS(SELECT 1 FROM shop_orders o WHERE o.card_id=x.id AND o.card_id<>'' AND o.status='active'))`
 
 // orderWaitsSQL is true for an order (alias o) that would take a card now.
 func orderWaitsSQL(o, now string) string {

@@ -84,6 +84,7 @@ CREATE INDEX IF NOT EXISTS idx_orders_tenant ON shop_orders(tenant_id, seq DESC)
 CREATE INDEX IF NOT EXISTS idx_orders_open ON shop_orders(status, plan) WHERE status IN ('queued','active','aftersale');
 CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_card ON shop_orders(card_id) WHERE card_id<>'' AND status IN ('active','aftersale');
 CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_renewal ON shop_orders(parent_id) WHERE parent_id<>'' AND status='queued';
+CREATE INDEX IF NOT EXISTS idx_orders_sold ON shop_orders(card_id, seq) WHERE card_id<>'';
 CREATE INDEX IF NOT EXISTS idx_orders_parent ON shop_orders(parent_id) WHERE parent_id<>'';
 
 CREATE TABLE IF NOT EXISTS shop_order_events (

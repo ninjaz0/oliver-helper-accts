@@ -371,3 +371,105 @@ func TestAnswerAboutTheCardOfBefore(t *testing.T) {
 		t.Fatalf("%+v, %+v", a, o)
 	}
 }
+
+func TestOwnQuotaBelongsToCurrentHolder(t *testing.T) {
+	q := QuotaSnapshot{HasPrimaryWindow: true, PrimaryWindowSeconds: 18000, PrimaryUsedPercent: 50, HasSecondaryWindow: true, SecondaryWindowSeconds: 604800}
+	for name, change := range map[string]func(*pauseWorld) error{
+		"resold":     func(w *pauseWorld) error { w.resell(w.user("bob", "")); return nil },
+		"same buyer": func(w *pauseWorld) error { w.resell(w.owner); return nil },
+		"suspended":  func(w *pauseWorld) error { return w.status("suspended") },
+		"signed out": func(w *pauseWorld) error { return w.st.LogoutDevice(w.laptop) },
+		"lost":       func(w *pauseWorld) error { return w.st.LoseDeviceLogin(w.owner, w.laptop, w.card, 1) },
+		"corrected": func(w *pauseWorld) error {
+			_, err := w.st.ConfirmFault(w.own(w.laptop), "plan")
+			exclusiveOK(w.t, err)
+			return w.st.EditExclusive(w.card, ExclusiveEdit{Plan: "pro"}, "platform")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newPauseWorld(t, ClientLoginOn, true)
+			l := w.own(w.laptop)
+			exclusiveOK(t, w.st.SaveOwnQuota(l, q, ""))
+			if a := w.read(); !a.hasSample || a.readMs != w.now.UnixMilli() {
+				t.Fatal("missing current sample")
+			}
+			exclusiveOK(t, change(w))
+			before := w.read()
+			w.now = w.now.Add(time.Second)
+			for _, problem := range []string{"", "failed"} {
+				exclusiveOK(t, w.st.SaveOwnQuota(l, q, problem))
+				if a := w.read(); a.hasSample != before.hasSample || a.AutoCandidate != before.AutoCandidate || a.QuotaError != before.QuotaError || a.readMs != before.readMs || a.dueAt != before.dueAt || a.checkedAt != before.checkedAt {
+					t.Fatal("stale reading changed quota state")
+				}
+			}
+		})
+	}
+}
+
+func TestQuotaCannotCrossDelivery(t *testing.T) {
+	for _, delivery := range []string{"assigned", "sold", "same buyer same second"} {
+		t.Run(delivery, func(t *testing.T) {
+			f := newShop(t)
+			u := f.user("alice", "")
+			card := f.readyCard("stock", "plus")
+			f.now = f.now.Add(time.Minute)
+			if delivery == "assigned" {
+				exclusiveOK(t, f.st.AssignExclusive(card.ID, exclusiveUser(t, f.st, "manual"), "platform"))
+			} else {
+				f.fund(u, 2800, 0)
+				p := f.plus(2800)
+				o := f.buy(u, p, "")
+				if delivery == "same buyer same second" {
+					card = loadExclusiveTest(t, f.st, card.ID)
+					f.signsIn(ClientLoginOn)
+					d := f.laptop(u)
+					f.signIn(u, d, card.ID, "one")
+					_, err := f.refuse(u, d, card.ID, "blocked")
+					exclusiveOK(t, err)
+					_, err = f.st.RefundOrder(o.ID, "", "platform")
+					exclusiveOK(t, err)
+					exclusiveOK(t, f.st.EditExclusive(card.ID, ExclusiveEdit{Password: "changed"}, "platform"))
+					o = f.buy(u, p, "")
+				}
+				if o.CardID != card.ID || o.Status != OrderActive {
+					t.Fatal("missing sale")
+				}
+			}
+			_, err := f.st.SaveExclusiveQuota(card, "", QuotaSnapshot{}, "old error", false)
+			if !errors.Is(err, ErrConflict) || loadExclusiveTest(t, f.st, card.ID).QuotaError != "" {
+				t.Fatal("reading crossed delivery", err)
+			}
+		})
+	}
+}
+
+func TestSuspensionDoesNotResolveAftersale(t *testing.T) {
+	for _, mode := range []string{ClientLoginOff, ClientLoginOn} {
+		t.Run(mode, func(t *testing.T) {
+			w := newPauseWorld(t, mode, true)
+			exclusiveOK(t, w.status("suspended"))
+			w.now = w.now.Add(time.Minute)
+			if o := w.order(w.sold.ID); o.Status != OrderActive || o.ends != w.sold.ends || o.paused != 0 {
+				t.Fatal("suspension changed the running clock")
+			}
+			stopped := w.unix(0)
+			_, err := w.st.SaveExclusiveQuota(w.read(), "free", QuotaSnapshot{}, "", false)
+			exclusiveOK(t, err)
+			w.now = w.now.Add(time.Minute)
+			exclusiveOK(t, w.status("active"))
+			if o := w.order(w.sold.ID); o.Status != OrderAftersale || o.paused != stopped || w.read().Fault != "plan" {
+				t.Fatal("reactivation alone resolved a confirmed plan mismatch", o.Status, w.read().Fault)
+			}
+			exclusiveOK(t, w.status("suspended"))
+			exclusiveOK(t, w.st.EditExclusive(w.card, ExclusiveEdit{}, "platform"))
+			if o := w.order(w.sold.ID); o.Status != OrderAftersale || o.paused != stopped {
+				t.Fatal("resumed while suspended")
+			}
+			w.now = w.now.Add(time.Minute)
+			exclusiveOK(t, w.status("active"))
+			if o := w.order(w.sold.ID); o.Status != OrderActive || o.ends != w.sold.ends+w.unix(0)-stopped {
+				t.Fatal("wrong remaining time", o)
+			}
+		})
+	}
+}

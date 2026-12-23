@@ -74,6 +74,8 @@ func TestExclusiveAgentEndpoints(t *testing.T) {
 	_, err = f.store.SaveExclusiveQuota(a, "pro", store.QuotaSnapshot{HasPrimaryWindow: true, PrimaryWindowSeconds: 604800}, "", false)
 	check(err)
 	check(f.store.AssignExclusive(id, f.device.TenantID, "platform"))
+	a, err = f.store.Exclusive(id)
+	check(err)
 	request(current, `{"id":"`+id+`"}`, 200)
 	request(auto, `{"enabled":true}`, 200)
 	profile := strings.Split(fakeProfile, "----")

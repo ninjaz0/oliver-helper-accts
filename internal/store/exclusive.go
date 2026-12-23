@@ -217,7 +217,8 @@ type ExclusiveCard struct {
 	readMs     int64 // when the last check began
 	dueAt      int64 // see nextReading
 	endsUnix   int64
-	startedAt  int64 // of the service, which tells one sale from the next
+	startedAt  int64 // start of service, including manual assignments
+	orderSeq   int64 // the last order it was sold with: two sales to one buyer can start in the same second
 	hasSample  bool
 	failed     bool // the last check
 	loginID    string
@@ -287,7 +288,8 @@ generation,at_expires_at,authorized_at,needs_relogin,quota_json,quota_updated_at
 checked_at,quota_due_at,quota_read_ms,verified_at,fault,fault_at,fault_count,login_note,has_inbox,` + clientLoginModeSQL + `,
 COALESCE((SELECT t.insider FROM tenants t WHERE t.id=exclusive_accounts.tenant_id),0),
 EXISTS(SELECT 1 FROM exclusive_logins WHERE exclusive_logins.card_id=exclusive_accounts.id AND exclusive_logins.tenant_id=exclusive_accounts.tenant_id
- AND exclusive_logins.state='active' AND ` + loginHolderSQL + `),service_started_at,` + cardRenewalSQL
+ AND exclusive_logins.state='active' AND ` + loginHolderSQL + `),service_started_at,` + cardRenewalSQL + `,
+COALESCE((SELECT max(o.seq) FROM shop_orders o WHERE o.card_id=exclusive_accounts.id AND o.card_id<>''),0)`
 
 func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCard, error) {
 	var a ExclusiveCard
@@ -295,7 +297,7 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 	var raw string
 	var insider bool
 	err := row.Scan(&a.ID, &a.Email, &a.PlanType, &a.TenantID, &created, &ends, &a.AccountID, &a.UserID, &a.Generation, &a.ATExpiresAt, &a.AuthorizedAt, &a.relogin, &raw, &sampled, &a.QuotaError, &a.SampleID, &a.ServiceDays,
-		&a.checkedAt, &a.dueAt, &a.readMs, &verified, &a.Fault, &faultAt, &a.faultCount, &a.LoginNote, &a.HasInbox, &a.mode, &insider, &a.computers, &a.startedAt, &a.Renewed)
+		&a.checkedAt, &a.dueAt, &a.readMs, &verified, &a.Fault, &faultAt, &a.faultCount, &a.LoginNote, &a.HasInbox, &a.mode, &insider, &a.computers, &a.startedAt, &a.Renewed, &a.orderSeq)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, ErrNotFound
 	}
@@ -594,7 +596,7 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 		return false, err
 	}
 	// The answer is about the card as it was when the server asked.
-	if err == nil && (before.PlanType != a.PlanType || a.TenantID != "" && (before.TenantID != a.TenantID || before.startedAt != a.startedAt)) {
+	if err == nil && (before.PlanType != a.PlanType || before.TenantID != a.TenantID || before.startedAt != a.startedAt || before.orderSeq != a.orderSeq) {
 		return false, fmt.Errorf("%w: 账号已重新交付或修改，请刷新列表", ErrConflict)
 	}
 	readAt, due := s.readTime(q), int64(0)
@@ -615,18 +617,27 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 	if a, err = scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=?`, a.ID), now); err != nil {
 		return false, err
 	}
+	// Suspension hides a computer until the user is enabled again. A confirmed
+	// verdict on the account must still hold the order after that.
+	lost, openLogin := other || relogin && problem == NoteBlocked, false
+	if lost && a.Status == "needs_relogin" {
+		if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM exclusive_logins WHERE card_id=? AND tenant_id=? AND state IN ('active','broken'))`, a.ID, a.TenantID).Scan(&openLogin); err != nil {
+			return false, err
+		}
+	}
 	switch {
-	case relogin && a.Status == "needs_relogin":
-		if _, err = s.loseOrderTx(tx, a.ID, problem, other || problem == NoteBlocked, now); err != nil {
+	case relogin && a.Status == "needs_relogin" && !openLogin:
+		if _, err = s.loseOrderTx(tx, a.ID, problem, lost, now); err != nil {
 			return false, err
 		}
-	case other && a.Status == "assigned":
-		// Computers go on without the server's login, but not with another plan.
-		if err = s.faultTx(tx, a, "plan", now); err != nil {
-			return false, err
+	case lost && (a.Status == "assigned" || openLogin):
+		// Computers go on without the server's login, but not with another plan
+		// or an account that is gone.
+		fault := "plan"
+		if !other {
+			fault = "blocked"
 		}
-	case relogin && problem == NoteBlocked && a.Status == "assigned":
-		if err = s.faultTx(tx, a, "blocked", now); err != nil {
+		if err = s.faultTx(tx, a, fault, now); err != nil {
 			return false, err
 		}
 	}

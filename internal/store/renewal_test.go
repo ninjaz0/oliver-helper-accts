@@ -1132,3 +1132,100 @@ func TestRestockAfterTheLoginWasRevoked(t *testing.T) {
 		t.Fatalf("%+v", a)
 	}
 }
+
+// OpenAI can take its time. What it says then is about the account that was
+// asked about, and about the sale it belonged to.
+func TestLateAnswersAroundAHandover(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		t.Run(fmt.Sprint(on), func(t *testing.T) {
+			f, u, d, o, r := renewed(t)
+			f.autoReissue(on, 5)
+			f.now = time.Unix(o.ends, 0).Add(-lead)
+			f.renewTokens()
+			two := f.readyCard("two", "plus").ID
+			spare := f.readyCard("spare", "plus").ID
+			oldAsked := loadExclusiveTest(t, f.st, o.CardID)
+			f.dispatch()
+			newAsked := loadExclusiveTest(t, f.st, two)
+			f.now = f.now.Add(time.Second)
+			quota := QuotaSnapshot{HasPrimaryWindow: true, PrimaryWindowSeconds: 18000, PrimaryUsedPercent: 40, HasSecondaryWindow: true, SecondaryWindowSeconds: 604800}
+			// The old account works for ten more minutes, and so do its readings:
+			// one that was under way, and any later one.
+			for _, a := range []ExclusiveCard{oldAsked, loadExclusiveTest(t, f.st, o.CardID)} {
+				f.now = f.now.Add(time.Second)
+				if done, err := f.st.SaveExclusiveQuota(a, "plus", quota, "", false); !done || err != nil {
+					t.Fatal(done, err)
+				}
+			}
+			if got := loadExclusiveTest(t, f.st, two); got.QuotaUpdatedAt != newAsked.QuotaUpdatedAt {
+				t.Fatal("reading of the old account on the new one")
+			}
+			// It loses its subscription in the last minutes. Nobody is owed anything.
+			_, err := f.st.SaveExclusiveQuota(oldAsked, "free", QuotaSnapshot{}, "", true)
+			exclusiveOK(t, err)
+			f.is(o.ID, OrderEnded, o.CardID, o.started, o.ends)
+			f.is(r.ID, OrderActive, two, o.ends, o.ends+28*86400)
+			if got := f.order(o.ID); got.AutoReissues != 0 || loadExclusiveTest(t, f.st, spare).TenantID != "" || f.current(d) != two {
+				t.Fatalf("%+v", got)
+			}
+			// The same about the new account concerns the new order.
+			_, err = f.st.SaveExclusiveQuota(newAsked, "free", QuotaSnapshot{}, "", true)
+			exclusiveOK(t, err)
+			if on {
+				f.is(r.ID, OrderActive, spare, o.ends, o.ends+28*86400)
+			} else if got := f.order(r.ID); got.Status != OrderAftersale || got.CardID != two {
+				t.Fatalf("%+v", got)
+			}
+			if got := f.order(r.ID).AutoReissues; got != int64(boolToInt(on)) {
+				t.Fatal(got)
+			}
+			f.wallet(u, 3400, 0)
+		})
+	}
+}
+
+// A verdict that arrives while the user is suspended holds the order as well,
+// and counts once. The next account comes when the user is back.
+func TestLostWhileSuspended(t *testing.T) {
+	for _, problem := range []string{"", NoteBlocked} {
+		t.Run(problem, func(t *testing.T) {
+			f := newShop(t)
+			f.signsIn(ClientLoginOn)
+			f.autoReissue(true, 5)
+			u := f.user("alice", "")
+			d := f.laptop(u)
+			f.fund(u, 1000, 0)
+			one := f.readyCard("one", "plus").ID
+			o := f.buy(u, f.plus(1000), "")
+			f.signIn(u, d, one, "a")
+			f.now = f.now.Add(5 * day)
+			f.renewTokens()
+			set := func(status string) {
+				_, err := f.st.db.Exec(`UPDATE tenants SET status=? WHERE id=?`, status, u)
+				exclusiveOK(t, err)
+			}
+			set("suspended")
+			plan := map[bool]string{true: "free"}[problem == ""]
+			asked := loadExclusiveTest(t, f.st, one)
+			_, err := f.st.SaveExclusiveQuota(asked, plan, QuotaSnapshot{}, problem, true)
+			exclusiveOK(t, err)
+			paused := f.unix(0)
+			f.now = f.now.Add(time.Hour)
+			_, _ = f.st.SaveExclusiveQuota(asked, plan, QuotaSnapshot{}, problem, true)
+			two := f.readyCard("two", "plus").ID
+			f.dispatch()
+			if got := f.order(o.ID); got.Status != OrderAftersale || !got.Reissue || got.AutoReissues != 1 || got.paused != paused {
+				t.Fatalf("%+v", got)
+			}
+			if a := loadExclusiveTest(t, f.st, one); a.Fault == "" {
+				t.Fatalf("%+v", a)
+			}
+			set("active")
+			f.dispatch()
+			f.is(o.ID, OrderActive, two, o.started, f.unix(0)+o.ends-paused)
+			if got := f.order(o.ID).AutoReissues; got != 1 {
+				t.Fatal(got)
+			}
+		})
+	}
+}
