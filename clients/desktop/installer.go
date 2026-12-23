@@ -585,7 +585,7 @@ func (in installer) accepted(ctx context.Context, r *agent.UpdateRecord) error {
 		if err != nil {
 			// Not to be able to read it says nothing. An installer that goes back
 			// ends this program itself.
-			if time.Now().After(patience) {
+			if time.Now().After(patience) && !in.busy(r, r.InstallerPID) {
 				in.log("cannot read what the installer says: %v", err)
 				return nil
 			}
@@ -594,7 +594,8 @@ func (in installer) accepted(ctx context.Context, r *agent.UpdateRecord) error {
 		if now == nil || now.Nonce != r.Nonce || now.Phase == agent.UpdateUndo {
 			return errUpdateRuns // The installer goes back.
 		}
-		if now.Phase == agent.UpdateReady && (!in.alive(now.InstallerPID) || time.Now().After(patience)) {
+		// A slow installer still needs the health report to decide.
+		if now.Phase == agent.UpdateReady && !in.busy(now, now.InstallerPID) {
 			now.Phase = agent.UpdateTrial
 		}
 		if now.Phase == agent.UpdateTrial {

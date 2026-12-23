@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
@@ -684,5 +685,42 @@ func TestRecoverOddRecords(t *testing.T) {
 	}
 	if r, _ := agent.ReadUpdateRecord(dir); r != nil {
 		t.Fatal("still there")
+	}
+}
+
+func TestSlowInstallerStillOwnsAcceptance(t *testing.T) {
+	for _, unreadable := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			dir, app := t.TempDir(), filepath.Join(t.TempDir(), "Program.exe")
+			in := fakeInstaller(dir)
+			in.alive = func(int) bool { return true }
+			stage := agent.StagePath(app, 701)
+			r := agent.UpdateRecord{HostPID: 1, HelperPID: 1, InstallerPID: 3, App: app, Stage: stage, Kept: stage, FromBuild: 700, Build: 701, Nonce: "n", Phase: agent.UpdateReady, At: time.Now()}
+			if err := r.Save(dir); err != nil {
+				t.Fatal(err)
+			}
+			if unreadable {
+				if err := os.WriteFile(filepath.Join(dir, "update-handoff.json"), []byte("{"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := in.tell(&r, agent.UpdateHealth{OK: true}); err != nil {
+				t.Fatal(err)
+			}
+			undo := r
+			undo.Phase = agent.UpdateUndo
+			done := make(chan error, 1)
+			go func() { done <- in.accepted(t.Context(), &r) }()
+			time.Sleep(16 * time.Second)
+			if h, ok := agent.ReadUpdateHealth(dir, undo.Nonce); !ok || !h.OK {
+				t.Error("removed the health report before the installer saw it")
+			}
+			if err := undo.Save(dir); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; !errors.Is(err, errUpdateRuns) {
+				t.Errorf("missed the rollback: %v", err)
+			}
+		})
 	}
 }
