@@ -1008,6 +1008,7 @@ func TestEveryWayToLoseAnAccount(t *testing.T) {
 				}
 				two := f.readyCard("two", "plus").ID
 				f.now = f.now.Add(9*day + 3*time.Second)
+				f.renewTokens()
 				exclusiveOK(t, tc.lose(f, u, d, one))
 				got := f.order(o.ID)
 				switch {
@@ -1120,7 +1121,8 @@ func TestCardSaysThatItIsRenewed(t *testing.T) {
 func TestRestockAfterTheLoginWasRevoked(t *testing.T) {
 	f, _, _, o, _ := renewed(t)
 	f.signsIn(ClientLoginOn)
-	f.now = time.Unix(o.ends, 0)
+	f.lose(o.CardID, true)
+	exclusiveOK(t, f.st.ReissueOrder(o.ID, o.CardID, "", "platform"))
 	did, err := f.st.EndServerLogin(o.CardID)
 	if !did || err != nil {
 		t.Fatal(did, err)

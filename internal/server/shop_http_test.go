@@ -436,3 +436,28 @@ func TestShopAdminRoutesAreGuarded(t *testing.T) {
 	}
 	f.boss.do("GET", "/api/admin/shop", nil, 200)
 }
+
+// The switch is off until somebody turns it on. A page from before the update
+// does not know it and must not change it.
+func TestAutoReissueSettingOverHTTP(t *testing.T) {
+	f := newShopServer(t)
+	read := func() (any, any) {
+		v := f.boss.do("GET", "/api/admin/shop", nil, 200)["settings"].(map[string]any)
+		return v["autoReissue"], v["autoReissueDaily"]
+	}
+	if on, daily := read(); on != false || daily != 5.0 {
+		t.Fatal(on, daily)
+	}
+	set := map[string]any{"paused": false, "rebateBp": 1000, "rebateDays": 7, "topupMin": 100, "topupMax": 200000, "autoReissue": true, "autoReissueDaily": 0}
+	f.boss.do("PUT", "/api/admin/shop/settings", set, 400)
+	set["autoReissueDaily"] = 8
+	f.boss.do("PUT", "/api/admin/shop/settings", set, 200)
+	delete(set, "autoReissue")
+	delete(set, "autoReissueDaily")
+	f.boss.do("PUT", "/api/admin/shop/settings", set, 200)
+	if on, daily := read(); on != true || daily != 8.0 {
+		t.Fatal(on, daily)
+	}
+	f.user.do("PUT", "/api/admin/shop/settings", set, 403)
+	f.boss.do("POST", "/api/admin/shop/orders/none/reissue", map[string]any{"note": ""}, 400)
+}

@@ -48,7 +48,7 @@ const actionText = {
   refund: ['退款', '已退款', '按剩余时间比例退回余额，并收回当前的卡。'],
 };
 const alertNames = {
-  order_help: '用户申请售后', product_unlisted: '商品已下架',
+  order_help: '用户申请售后', auto_reissue_limit: '自动补发已达上限', product_unlisted: '商品已下架',
   account_guessing: '账号被反复尝试登录', admin_key_used: '使用了管理密钥', admin_key_failed: '管理密钥登录失败', signup_burst: '邀请码短时间大量注册', large_adjust: '大额手动加款',
   payment_foreign: '收到其他站点的支付通知', payment_mismatch: '付款与充值单不一致', payment_unknown: '付款找不到充值单', refund_unclear: '退款结果不明确', wallet_mismatch: '钱包与流水不一致',
 };
@@ -115,7 +115,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
   const panel = (title, body, extra = '') => `<section class="panel"><div class="panel__head"><h2 class="panel__title">${title}</h2><div class="toolbar">${extra}</div></div>${body}</section>`;
   const orderRow = o => `<tr><td class="mono">${esc(o.id)}<div class="cell-sub">${esc(fmtDateTime(o.paidAt))}</div></td><td>${esc(o.tenantName)}${o.groupName ? `<div class="cell-sub">${esc(o.groupName)}</div>` : ''}</td>
     <td>${esc(o.name)}<div class="cell-sub">${esc(productTerms(o))}</div></td><td class="num">${yuan(o.cash + o.bonus)}${o.refundedCash + o.refundedBonus ? `<div class="cell-sub">已退 ${yuan(o.refundedCash + o.refundedBonus)}</div>` : ''}</td>
-    <td>${badge(orderStatus(o))}<div class="cell-sub">${o.endsAt ? esc(fmtDateTime(o.endsAt)) + ' 到期' : o.renewsAt ? esc(fmtDateTime(o.renewsAt)) + ' 换新账号' : ''}</div>${o.help ? `<div class="cell-error">申请售后：${esc(o.help)}</div>` : ''}</td><td>${esc(o.cardEmail || '—')}</td>
+    <td>${badge(orderStatus(o))}<div class="cell-sub">${o.endsAt ? esc(fmtDateTime(o.endsAt)) + ' 到期' : o.renewsAt ? esc(fmtDateTime(o.renewsAt)) + ' 换新账号' : ''}</div>${o.autoReissues ? `<div class="cell-sub">自动补发 ${o.autoReissues} 次</div>` : ''}${o.help ? `<div class="cell-error">申请售后：${esc(o.help)}</div>` : ''}</td><td>${esc(o.cardEmail || '—')}</td>
     <td><div class="row-actions">${button(`data-order="${esc(o.id)}"`, '处理')}</div></td></tr>`;
   const topupRow = t => `<tr><td class="mono">${esc(t.no)}<div class="cell-sub">${esc(fmtDateTime(t.createdAt))}</div></td><td>${esc(t.tenantName)}</td><td class="num">${yuan(t.amount)}</td>
     <td>${badge(topupNames[t.status] || ['待核对', 'neutral'])}${t.purchase ? `<div class="cell-sub">${esc(purchaseNote(t))}</div>` : ''}${t.problem ? `<div class="cell-error">${esc(t.problem)}</div>` : ''}</td><td class="mono">${esc(t.providerNo || '—')}</td>
@@ -128,9 +128,11 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       return (o.mismatches?.length ? `<div class="banner banner--danger" role="alert"><div class="banner__body">${o.mismatches.length} 个用户的余额与流水不一致，请先暂停商店再核对：${esc(o.mismatches.map(nameOf).join('、'))}</div></div>` : '') +
         `<div class="kpi-grid">${kpi('今日充值', yuan(o.todayTopups), '北京时间')}${kpi('今日订单', yuan(o.todayOrders), `退款 ${yuan(o.todayRefunds)}`)}
           ${kpi('可售库存', plan(o.stock), `3 天内换新 ${plan(o.renewals)}`)}${kpi('排队待交付', plan(o.waiting), `人工服务 ${o.manual}`)}
-          ${kpi('售后中', o.aftersale, `用户申请 ${o.help} · 7 天内到期 ${o.endingSoon}`)}${kpi('用户余额合计', yuan(o.balances), `待核对充值 ${o.topupIssues}`)}</div>` +
+          ${kpi('售后中', o.aftersale, `用户申请 ${o.help} · 7 天内到期 ${o.endingSoon}${o.autoReissued ? ` · 24 小时内自动补发 ${o.autoReissued}` : ''}`)}${kpi('用户余额合计', yuan(o.balances), `待核对充值 ${o.topupIssues}`)}</div>` +
         panel('商店设置', `<form id="shop-settings" class="form-stack shop-form" novalidate>
           <label class="checkbox-row"><input type="checkbox" id="set-paused" ${s.paused ? 'checked' : ''}><span>暂停商店。停止下单和充值，已有服务不受影响</span></label>
+          <label class="checkbox-row"><input type="checkbox" id="set-reissue" ${s.autoReissue ? 'checked' : ''}><span>账号被封或掉订阅时自动补发</span></label>
+          <div class="form-grid" data-reissue><div class="field"><label class="field__label" for="set-reissue-daily">24 小时最多自动补发</label>${input('set-reissue-daily', s.autoReissueDaily, 'type="number" min="1" max="1000"')}</div></div>
           <div class="form-grid">${field('set-rebate', '返利比例（%）', input('set-rebate', plain(s.rebateBp), 'inputmode="decimal"'))}${field('set-days', '返利到账天数', input('set-days', s.rebateDays, 'type="number" min="0" max="90"'))}
           ${field('set-min', '单笔充值下限（元）', input('set-min', plain(s.topupMin), 'inputmode="decimal"'))}${field('set-max', '单笔充值上限（元）', input('set-max', plain(s.topupMax), 'inputmode="decimal"'))}</div>
           ${canTopup ? '' : '<p class="field__hint">支付通道未配置，用户不能自助充值。可在「用户余额」中手动加款。</p>'}
@@ -172,10 +174,13 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
   const after = {
     overview() {
       const form = $('#shop-settings'), error = $('[data-error]', form), btn = $('[type="submit"]', form);
+      const daily = $('[data-reissue]', form), reissue = $('#set-reissue');
+      (reissue.onchange = () => { daily.hidden = !reissue.checked; })();
       form.onsubmit = async (event) => {
         event.preventDefault();
         if (btn.disabled) return;
-        const body = { paused: $('#set-paused').checked, rebateBp: parsePercent($('#set-rebate').value), rebateDays: Number($('#set-days').value), topupMin: parseYuan($('#set-min').value), topupMax: parseYuan($('#set-max').value) };
+        const body = { paused: $('#set-paused').checked, rebateBp: parsePercent($('#set-rebate').value), rebateDays: Number($('#set-days').value), topupMin: parseYuan($('#set-min').value), topupMax: parseYuan($('#set-max').value),
+          autoReissue: reissue.checked, autoReissueDaily: Number($('#set-reissue-daily').value) };
         error.textContent = Object.values(body).some(Number.isNaN) ? '请检查数字，金额和比例最多两位小数' : '';
         error.hidden = !error.textContent;
         if (error.textContent) return;

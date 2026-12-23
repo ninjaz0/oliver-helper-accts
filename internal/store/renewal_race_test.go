@@ -10,7 +10,6 @@ import (
 )
 
 func TestAutoReissueFromDeviceReport(t *testing.T) {
-	t.Skip("FailDeviceLogin still pauses a lost account without checking the switch")
 	f := newShop(t)
 	f.signsIn(ClientLoginOn)
 	f.autoReissue(true, 5)
@@ -34,7 +33,6 @@ func TestAutoReissueFromDeviceReport(t *testing.T) {
 }
 
 func TestAutoReissueDoesNotAdoptEarlierFaultInSameSecond(t *testing.T) {
-	t.Skip("loseOrderTx mistakes a pause earlier in the same second for a new one")
 	f, u, _, o, _ := renewed(t)
 	f.lose(o.CardID, true)
 	f.autoReissue(true, 5)
