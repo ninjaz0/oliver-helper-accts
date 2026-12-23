@@ -9,7 +9,7 @@
 | 构建前 | 用户已按 [keys.md](keys.md) 生成两把密钥，`internal/update/release_keys.txt` 已提交。`go run ./cmd/accts-sign keys` 应列出 `main` 和 `backup` |
 | 构建 | `build-macos.sh`、`build-windows.sh` 没有公钥会直接失败。不要设置 `ACCTS_LOCAL_BUILD` |
 | 打包 | `accts-release` 加 `-self-update`。它会检查每个程序里确实有这两把公钥，Windows 程序用的是去掉标记的 Wails（只有 `build-windows.sh` 会这样构建），并写出 `release/release-700.json` |
-| 签名 | 构建、校验和 CI 全部通过后，由执行发布的代理运行签名脚本，见 [keys.md](keys.md#每次发布时签名)。取不到口令时由用户本人签。得到 `release/signed/700.json`。签名不等于可以发布 |
+| 签名 | 构建、校验和 CI 全部通过后，由执行发布的代理运行 `accts-sign sign -keychain -version 0.7.0 -build 700`，见 [keys.md](keys.md#每次发布时签名)。日常密钥用不了时由用户本人用备用密钥签。得到 `release/signed/700.json`。签名不等于可以发布 |
 | 核对 | `go run ./cmd/accts-sign verify -dir "$OUT/release"`，末行「签名和文件都正确」 |
 | 上传 | `signed/` 和 `release-700.json` 随发布目录一起上传。`signed/` 不能通过 `/downloads/` 访问 |
 | 切换后检查 | 见下 |

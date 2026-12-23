@@ -8,8 +8,14 @@
 //	accts-sign verify -dir <release>                 check the signature and the files
 //	accts-sign keys                                  fail unless this source has both keys
 //
-// The password is only read from the terminal, never from an argument or the
-// environment. See docs/auto-update/keys.md for who signs.
+// A password is read from the terminal, never from an argument or the
+// environment. With -keychain, on macOS, the everyday key gets a random password
+// that only the login keychain knows. Signing then asks nothing, but -version and
+// -build have to name the release:
+//
+//	accts-sign sign -private <file> -dir <release> -keychain -version 0.7.0 -build 700
+//
+// See docs/auto-update/keys.md for who signs, and what that gives up.
 package main
 
 import (
@@ -29,6 +35,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/update"
@@ -39,19 +46,23 @@ const (
 	keyRounds   = 1_000_000
 	minPassword = 12
 	keysFile    = "internal/update/release_keys.txt"
+	// signedLog lies next to the private key and gets a line per signature: when,
+	// version, build, digest of what was signed, and the key.
+	signedLog = "signed.log"
 )
 
 type tool struct {
 	out      io.Writer
 	password func(prompt string) (string, error)
 	confirm  func(prompt string) (string, error)
+	keychain keychain // nil = not on this system
 	keys     []update.ReleaseKey
 	keysErr  error
 }
 
 func main() {
 	t := tool{out: os.Stdout, password: func(p string) (string, error) { return ask(p, true) }, confirm: func(p string) (string, error) { return ask(p, false) },
-		keys: update.BuiltinKeys(), keysErr: update.CheckBuiltinKeys()}
+		keychain: systemKeychain(), keys: update.BuiltinKeys(), keysErr: update.CheckBuiltinKeys()}
 	if err := t.run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "accts-sign:", err)
 		os.Exit(1)
@@ -67,6 +78,10 @@ func (t tool) run(args []string) error {
 	private := fs.String("private", "", "加密的私钥文件")
 	keys := fs.String("keys", keysFile, "写入公钥的文件")
 	dir := fs.String("dir", "", "accts-release 的输出目录")
+	useKeychain := fs.Bool("keychain", false, "口令由 macOS 登录钥匙串保管，不需要输入")
+	replace := fs.Bool("replace", false, "keygen：替换已有的同名公钥，仅限从没发布过的公钥")
+	version := fs.String("version", "", "sign：要签名的版本号，与发布信息不同时拒绝")
+	build := fs.Int("build", 0, "sign：要签名的构建号，与发布信息不同时拒绝")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -78,6 +93,12 @@ func (t tool) run(args []string) error {
 			return fmt.Errorf("需要 -%s", flag)
 		}
 		return nil
+	}
+	if *useKeychain && t.keychain == nil {
+		return errors.New("钥匙串只能在 macOS 上使用")
+	}
+	if *replace && args[0] != "keygen" || (*version != "" || *build != 0) && args[0] != "sign" {
+		return errors.New("-replace 只用于 keygen，-version 和 -build 只用于 sign")
 	}
 	switch args[0] {
 	case "keys":
@@ -92,21 +113,17 @@ func (t tool) run(args []string) error {
 		if err := need(*private, "private"); err != nil {
 			return err
 		}
-		return t.keygen(*name, *private, *keys)
+		return t.keygen(*name, *private, *keys, *useKeychain, *replace)
 	case "adopt":
 		// keygen was interrupted after it had written the private key.
 		if err := need(*private, "private"); err != nil {
 			return err
 		}
-		password, err := t.password(fmt.Sprintf("%s 的口令：", filepath.Base(*private)))
+		k, _, err := t.open(*private, *useKeychain)
 		if err != nil {
 			return err
 		}
-		k, _, err := open(*private, password)
-		if err != nil {
-			return err
-		}
-		if err := publish(k, *keys); err != nil {
+		if err := publish(k, *keys, false); err != nil {
 			return err
 		}
 		fmt.Fprintf(t.out, "公钥 %s %s 已写入：%s\n", k.Name, k.ID(), *keys)
@@ -115,7 +132,7 @@ func (t tool) run(args []string) error {
 		if err := need(*private, "private"); err != nil {
 			return err
 		}
-		k, _, err := t.unlock(*private)
+		k, _, err := t.unlock(*private, *useKeychain)
 		if err != nil {
 			return err
 		}
@@ -125,7 +142,10 @@ func (t tool) run(args []string) error {
 		if err := errors.Join(need(*private, "private"), need(*dir, "dir")); err != nil {
 			return err
 		}
-		return t.sign(*private, *dir)
+		if *useKeychain && (*version == "" || *build == 0) {
+			return errors.New("用钥匙串签名时必须指定 -version 和 -build")
+		}
+		return t.sign(*private, *dir, *useKeychain, *version, *build)
 	case "verify":
 		if err := need(*dir, "dir"); err != nil {
 			return err
@@ -143,6 +163,8 @@ type keyFile struct {
 	Salt   []byte `json:"salt"`
 	Nonce  []byte `json:"nonce"`
 	Sealed []byte `json:"sealed"`
+	// Keychain names the item with the password, if the login keychain keeps it.
+	Keychain string `json:"keychain,omitempty"`
 }
 
 func sealer(password string, salt []byte, rounds int) (cipher.AEAD, error) {
@@ -157,11 +179,15 @@ func sealer(password string, salt []byte, rounds int) (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 
-func (t tool) keygen(name, private, keysPath string) error {
+func (t tool) keygen(name, private, keysPath string, inKeychain, replace bool) (err error) {
 	if name != "main" && name != "backup" {
 		return errors.New("-name 只能是 main（日常）或 backup（备用）")
 	}
-	if _, err := unpublished(name, keysPath); err != nil {
+	if name != "main" && (inKeychain || replace) {
+		return errors.New("备用密钥的口令由本人保管，不能存进钥匙串，也不能直接替换")
+	}
+	old, err := published(name, keysPath, replace)
+	if err != nil {
 		return err
 	}
 	if _, err := os.Lstat(private); !errors.Is(err, os.ErrNotExist) {
@@ -170,26 +196,19 @@ func (t tool) keygen(name, private, keysPath string) error {
 	if repo := repository(private); repo != "" {
 		return fmt.Errorf("私钥不能放在代码仓库 %s 里", repo)
 	}
-	password, err := t.password(fmt.Sprintf("为 %s 设置口令（至少 %d 个字符）：", name, minPassword))
-	if err != nil {
+	f := keyFile{Format: keyFormat, Name: name, Rounds: keyRounds, Salt: make([]byte, 16), Nonce: make([]byte, 12)}
+	var password string
+	if inKeychain {
+		f.Keychain, password = newKeychainItem()
+	} else if password, err = t.choosePassword(name); err != nil {
 		return err
-	}
-	if utf8.RuneCountInString(password) < minPassword {
-		return fmt.Errorf("口令至少 %d 个字符", minPassword)
-	}
-	again, err := t.password("再输入一次：")
-	if err != nil {
-		return err
-	}
-	if again != password {
-		return errors.New("两次输入的口令不一致")
 	}
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return err
 	}
 	k := update.ReleaseKey{Name: name, Public: pub}
-	f := keyFile{Format: keyFormat, Name: name, Public: k.String(), Rounds: keyRounds, Salt: make([]byte, 16), Nonce: make([]byte, 12)}
+	f.Public = k.String()
 	_, _ = rand.Read(f.Salt)
 	_, _ = rand.Read(f.Nonce)
 	aead, err := sealer(password, f.Salt, f.Rounds)
@@ -201,51 +220,121 @@ func (t tool) keygen(name, private, keysPath string) error {
 	if err := os.MkdirAll(filepath.Dir(private), 0o700); err != nil {
 		return err
 	}
-	if err := writeNew(private, append(raw, '\n'), 0o600); err != nil {
+	if inKeychain {
+		// Nobody knows this password. Without the keychain the file is useless,
+		// so a failure leaves neither of them behind.
+		written := false
+		defer func() {
+			if err != nil {
+				_ = t.keychain.remove(f.Keychain)
+				if written {
+					_ = os.Remove(private)
+				}
+			}
+		}()
+		if err := t.keychain.store(f.Keychain, password); err != nil {
+			return err
+		}
+		if err := writeNew(private, append(raw, '\n'), 0o600); err != nil {
+			return err
+		}
+		written = true
+	} else if err := writeNew(private, append(raw, '\n'), 0o600); err != nil {
 		return err
 	}
 	// Prove that the file can be opened again before anything relies on it.
-	if _, _, err := open(private, password); err != nil {
+	if inKeychain {
+		_, _, err = t.open(private, true)
+	} else {
+		_, _, err = open(private, password)
+	}
+	if err != nil {
 		return fmt.Errorf("写入后无法读回私钥: %w", err)
 	}
-	if err := publish(k, keysPath); err != nil {
+	if err := publish(k, keysPath, replace); err != nil {
 		return err
 	}
 	fmt.Fprintf(t.out, "已生成 %s %s\n私钥（已加密）：%s\n公钥已写入：%s\n", name, k.ID(), private, keysPath)
+	if inKeychain {
+		fmt.Fprintln(t.out, "口令随机生成，只存在这台 Mac 的登录钥匙串里")
+	}
+	if replace {
+		fmt.Fprintf(t.out, "原来的公钥 %s 已被替换。已经发布过的客户端不会信任新的公钥\n", old.ID())
+	}
 	return nil
 }
 
-// unpublished returns the text of the list of keys, which has none of that name.
-func unpublished(name, keysPath string) (string, error) {
-	text, err := os.ReadFile(keysPath)
-	if err != nil {
-		return "", fmt.Errorf("请在仓库目录里运行: %w", err)
-	}
-	known, err := update.ParseReleaseKeys(string(text))
+func (t tool) choosePassword(name string) (string, error) {
+	password, err := t.password(fmt.Sprintf("为 %s 设置口令（至少 %d 个字符）：", name, minPassword))
 	if err != nil {
 		return "", err
 	}
-	for _, k := range known {
-		if k.Name == name {
-			return "", fmt.Errorf("%s 里已经有 %s 的公钥，不会覆盖", keysPath, name)
-		}
+	if utf8.RuneCountInString(password) < minPassword {
+		return "", fmt.Errorf("口令至少 %d 个字符", minPassword)
 	}
-	return string(text), nil
+	again, err := t.password("再输入一次：")
+	if err != nil {
+		return "", err
+	}
+	if again != password {
+		return "", errors.New("两次输入的口令不一致")
+	}
+	return password, nil
 }
 
-// publish adds a public key. The main key comes first, whichever was made first.
-func publish(k update.ReleaseKey, keysPath string) error {
-	text, err := unpublished(k.Name, keysPath)
+// published returns the public key that the list has under a name. It must be
+// there to be replaced, and must not be there otherwise.
+func published(name, keysPath string, replace bool) (update.ReleaseKey, error) {
+	known, _, err := readKeys(keysPath)
+	if err != nil {
+		return update.ReleaseKey{}, err
+	}
+	for _, k := range known {
+		if k.Name == name {
+			if !replace {
+				return k, fmt.Errorf("%s 里已经有 %s 的公钥，不会覆盖", keysPath, name)
+			}
+			return k, nil
+		}
+	}
+	if replace {
+		return update.ReleaseKey{}, fmt.Errorf("%s 里没有 %s 的公钥可以替换", keysPath, name)
+	}
+	return update.ReleaseKey{}, nil
+}
+
+func readKeys(keysPath string) ([]update.ReleaseKey, string, error) {
+	text, err := os.ReadFile(keysPath)
+	if err != nil {
+		return nil, "", fmt.Errorf("请在仓库目录里运行: %w", err)
+	}
+	known, err := update.ParseReleaseKeys(string(text))
+	return known, string(text), err
+}
+
+// publish adds a public key, or puts it in the line of the one it replaces. The
+// main key comes first, whichever was made first.
+func publish(k update.ReleaseKey, keysPath string, replace bool) error {
+	old, err := published(k.Name, keysPath, replace)
+	if err != nil {
+		return err
+	}
+	known, text, err := readKeys(keysPath)
 	if err != nil {
 		return err
 	}
 	if text != "" && !strings.HasSuffix(text, "\n") {
 		text += "\n"
 	}
-	known, _ := update.ParseReleaseKeys(text)
-	if k.Name == "main" && len(known) > 0 {
+	switch {
+	case replace:
+		if strings.Count(text, old.String()+"\n") != 1 {
+			return fmt.Errorf("%s 里 %s 那一行的写法不同，没有替换", keysPath, k.Name)
+		}
+		text = strings.Replace(text, old.String()+"\n", k.String()+"\n", 1)
+	case k.Name == "main" && len(known) > 0:
 		text = strings.Replace(text, known[0].String(), k.String()+"\n"+known[0].String(), 1)
-	} else {
+	default:
 		text += k.String() + "\n"
 	}
 	if _, err := update.ParseReleaseKeys(text); err != nil {
@@ -282,15 +371,47 @@ func writeNew(p string, data []byte, mode os.FileMode) error {
 	return errors.Join(err, f.Sync(), f.Close())
 }
 
-func open(private, password string) (update.ReleaseKey, ed25519.PrivateKey, error) {
-	var none update.ReleaseKey
+func readPrivate(private string) (keyFile, error) {
+	var f keyFile
 	raw, err := os.ReadFile(private)
 	if err != nil {
-		return none, nil, err
+		return f, err
 	}
-	var f keyFile
 	if json.Unmarshal(raw, &f) != nil || f.Format != keyFormat || f.Rounds < 100_000 || f.Rounds > 100_000_000 || len(f.Nonce) != 12 {
-		return none, nil, errors.New("不是 accts-sign 生成的私钥文件")
+		return f, errors.New("不是 accts-sign 生成的私钥文件")
+	}
+	return f, nil
+}
+
+// open asks for the password, or takes it from the keychain. It never does the
+// one because the other has failed.
+func (t tool) open(private string, inKeychain bool) (update.ReleaseKey, ed25519.PrivateKey, error) {
+	f, err := readPrivate(private)
+	if err != nil {
+		return update.ReleaseKey{}, nil, err
+	}
+	var password string
+	switch {
+	case inKeychain && f.Keychain == "":
+		err = errors.New("这把私钥的口令不在钥匙串里，不能使用 -keychain")
+	case inKeychain:
+		password, err = t.keychain.load(f.Keychain)
+	case f.Keychain != "":
+		err = errors.New("这把私钥的口令只在钥匙串里，请使用 -keychain")
+	default:
+		password, err = t.password(fmt.Sprintf("%s 的口令：", filepath.Base(private)))
+	}
+	if err != nil {
+		return update.ReleaseKey{}, nil, err
+	}
+	return open(private, password)
+}
+
+func open(private, password string) (update.ReleaseKey, ed25519.PrivateKey, error) {
+	var none update.ReleaseKey
+	f, err := readPrivate(private)
+	if err != nil {
+		return none, nil, err
 	}
 	pub, err := update.ParseReleaseKeys(f.Public)
 	if err != nil || len(pub) != 1 {
@@ -312,15 +433,11 @@ func open(private, password string) (update.ReleaseKey, ed25519.PrivateKey, erro
 }
 
 // unlock opens a key and makes sure that clients built from this source trust it.
-func (t tool) unlock(private string) (update.ReleaseKey, ed25519.PrivateKey, error) {
+func (t tool) unlock(private string, inKeychain bool) (update.ReleaseKey, ed25519.PrivateKey, error) {
 	if t.keysErr != nil {
 		return update.ReleaseKey{}, nil, t.keysErr
 	}
-	password, err := t.password(fmt.Sprintf("%s 的口令：", filepath.Base(private)))
-	if err != nil {
-		return update.ReleaseKey{}, nil, err
-	}
-	k, priv, err := open(private, password)
+	k, priv, err := t.open(private, inKeychain)
 	if err != nil {
 		return k, nil, err
 	}
@@ -332,23 +449,32 @@ func (t tool) unlock(private string) (update.ReleaseKey, ed25519.PrivateKey, err
 	return k, nil, errors.New("这把私钥不在本源码内置的公钥里，用它签名的版本不会被安装")
 }
 
-func (t tool) sign(private, dir string) error {
+func (t tool) sign(private, dir string, inKeychain bool, version string, build int) error {
 	payload, r, name, err := pending(dir)
 	if err != nil {
 		return err
+	}
+	if version != "" && version != r.Version || build != 0 && build != r.Build {
+		return fmt.Errorf("要签名的是 %s（构建 %d），目录里是 %s（构建 %d），没有签名", version, build, r.Version, r.Build)
+	}
+	out := filepath.Join(dir, name)
+	if _, err := os.Lstat(out); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%s 已经存在，不会覆盖", out)
 	}
 	if err := checkObjects(dir, r); err != nil {
 		return err
 	}
 	t.describe(r)
-	answer, err := t.confirm(fmt.Sprintf("要签名请输入版本号 %s：", r.Version))
-	if err != nil {
-		return err
+	if !inKeychain {
+		answer, err := t.confirm(fmt.Sprintf("要签名请输入版本号 %s：", r.Version))
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(answer) != r.Version {
+			return errors.New("版本号不一致，没有签名")
+		}
 	}
-	if strings.TrimSpace(answer) != r.Version {
-		return errors.New("版本号不一致，没有签名")
-	}
-	k, priv, err := t.unlock(private)
+	k, priv, err := t.unlock(private, inKeychain)
 	if err != nil {
 		return err
 	}
@@ -359,12 +485,21 @@ func (t tool) sign(private, dir string) error {
 	if _, err := update.OpenRelease(signed, t.keys); err != nil {
 		return err
 	}
-	out := filepath.Join(dir, name)
 	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
 		return err
 	}
+	// No signature without a trace of it.
+	record, err := os.OpenFile(filepath.Join(filepath.Dir(private), signedLog), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("无法写入签名记录，没有签名: %w", err)
+	}
+	defer record.Close()
 	if err := writeNew(out, signed, 0o644); err != nil {
 		return err
+	}
+	_, err = fmt.Fprintf(record, "%s %s %d sha256:%x %s\n", time.Now().UTC().Format(time.RFC3339), r.Version, r.Build, sha256.Sum256(payload), k.ID())
+	if err = errors.Join(err, record.Sync()); err != nil {
+		return errors.Join(fmt.Errorf("无法写入签名记录，签名已撤回: %w", err), os.Remove(out))
 	}
 	fmt.Fprintf(t.out, "已用 %s %s 签名：%s\n", k.Name, k.ID(), out)
 	return nil

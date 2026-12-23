@@ -45,7 +45,7 @@ description: Oliver ACCTS 的版本合并、构建、部署、发布和上线核
 ## 顺序
 
 1. 合并 PR，等 `main` 的 CI 通过。
-2. 构建，校验安装包，用签名脚本签名。签名不等于可以发布，也不自己读取口令。取舍见 [keys.md](../../../docs/auto-update/keys.md)。
+2. 构建，校验安装包，用 `accts-sign sign -keychain` 签名。签名不等于可以发布，也不自己从钥匙串读取口令。取舍见 [keys.md](../../../docs/auto-update/keys.md)。
 3. 打标签，检查线上现状。
 4. 上传，在断网环境里用生产数据的私有副本演练迁移，演练后删除副本。
 5. 建 GitHub 草稿。
