@@ -399,7 +399,8 @@ func (c *Core) stopHosting(ctx context.Context, id, reason string, retry bool) (
 		}
 	}
 	l.Receipt = status
-	if status == "returned" && len(l.Conflicts) == 0 && l.Op == nil {
+	gone := status == "lease_lost" && p.Kept && c.leaseGone(d, p)
+	if (status == "returned" || gone) && len(l.Conflicts) == 0 && l.Op == nil {
 		// Record a verified receipt before retiring the only private copy.
 		// Recovery can finish the retirement after either file rename.
 		if err := c.saveLife(); err != nil {
@@ -419,7 +420,7 @@ func (c *Core) stopHosting(ctx context.Context, id, reason string, retry bool) (
 	c.mu.Lock()
 	if len(l.Conflicts) == 0 {
 		switch {
-		case status == "lease_lost":
+		case status == "lease_lost" && !gone:
 			c.lastError = lostHint
 		case l.PendingReturn != nil && l.PendingReturn.Stage == "confirming":
 			c.lastError = "归还结果待核实"
