@@ -14,11 +14,17 @@ package main
 #import <UserNotifications/UserNotifications.h>
 static int service(int op, char *why, int size) {
  @autoreleasepool {
-  SMAppService *s=[SMAppService agentServiceWithPlistName:@"com.oliver.accts.updatetrial.agent.plist"];
-  NSError *e=nil;
-  BOOL ok=YES;
+  SMAppService *s=[SMAppService agentServiceWithPlistName:[NSString stringWithFormat:@"%s.plist",why]];
+  __block NSError *e=nil;
+  __block BOOL ok=YES;
+  why[0]=0;
   if (op==1) ok=[s registerAndReturnError:&e];
   if (op==2) ok=[s unregisterAndReturnError:&e];
+  if (op==3) {
+   dispatch_semaphore_t done=dispatch_semaphore_create(0);
+   [s unregisterWithCompletionHandler:^(NSError *x){e=x;ok=x==nil;dispatch_semaphore_signal(done);}];
+   if (dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC))) {ok=NO;}
+  }
   if (!ok) snprintf(why,size,"%s",e.description.UTF8String);
   return op==0 ? (int)s.status : ok;
  }
@@ -61,10 +67,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const label = "com.oliver.accts.updatetrial.agent"
-
-// Set by trial.sh.
-var version, root = "0", ""
+// Set by trial.sh. Each run has a label of its own: macOS remembers the last one.
+var version, root, label = "0", "", ""
 
 type line struct {
 	Time, Version, Step, Result string
@@ -89,6 +93,7 @@ func outcome(err error) string {
 
 func service(op int) (int, string) {
 	why := make([]byte, 600)
+	copy(why, label)
 	n := int(C.service(C.int(op), (*C.char)(unsafe.Pointer(&why[0])), C.int(len(why))))
 	text, _, _ := strings.Cut(string(why), "\x00")
 	return n, text
@@ -145,17 +150,7 @@ func run() {
 	if _, err := os.Stat(filepath.Join(root, "ask")); n == 1 && err == nil {
 		report("asked for notifications", strconv.Itoa(int(C.askNotifications())))
 	}
-	if status == 1 {
-		// The service stayed registered while the bundle was exchanged.
-		out, err := exec.Command("/bin/launchctl", "kickstart", "-k", fmt.Sprintf("gui/%d/%s", os.Getuid(), label)).CombinedOutput()
-		report("kickstart", outcome(err)+" "+strings.TrimSpace(string(out)))
-	} else {
-		ok, why := service(1)
-		report("register", strconv.Itoa(ok)+" "+why)
-	}
-	status, _ = service(0)
-	report("background service now", strconv.Itoa(status))
-	report("version of the running service", agentVersion())
+	startService(status == 1)
 
 	next := filepath.Join(root, "v"+strconv.Itoa(n+1), filepath.Base(app))
 	if _, err := os.Stat(next); err != nil {
@@ -178,6 +173,90 @@ func run() {
 	cmd := exec.Command(exe, "finish", strconv.Itoa(os.Getpid()), stage)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	report("start the old program as the installer", outcome(cmd.Start()))
+}
+
+// inspect is what launchd knows about the service.
+func inspect() string {
+	out, err := exec.Command("/bin/launchctl", "print", target()).CombinedOutput()
+	if err != nil {
+		return outcome(err) + " " + strings.TrimSpace(string(out))
+	}
+	var keep []string
+	for l := range strings.Lines(string(out)) {
+		l = strings.TrimSpace(l)
+		for _, k := range []string{"state =", "program =", "last exit", "runs =", "properties =", "spawn", "LWCR", "job state", "parent bundle", "pid ="} {
+			if strings.HasPrefix(l, k) || strings.Contains(l, "LWCR") {
+				keep = append(keep, l)
+				break
+			}
+		}
+	}
+	return strings.Join(keep, " | ")
+}
+
+func target() string { return fmt.Sprintf("gui/%d/%s", os.Getuid(), label) }
+
+func launchctl(args ...string) string {
+	out, err := exec.Command("/bin/launchctl", args...).CombinedOutput()
+	return strings.TrimSpace(outcome(err) + " " + string(out))
+}
+
+// startService tries one way after the other until the service of this version
+// really runs.
+func startService(enabled bool) {
+	works := func(way string) bool {
+		got := agentVersion()
+		report("SERVICE after: "+way, "runs version "+got+" (wanted "+version+")")
+		report("launchd", inspect())
+		return got == version
+	}
+	if !enabled {
+		ok, why := service(1)
+		report("register", strconv.Itoa(ok)+" "+why)
+	}
+	if works("register") {
+		return
+	}
+	report("kickstart", launchctl("kickstart", "-k", target()))
+	if works("kickstart") {
+		return
+	}
+	for _, pause := range []time.Duration{0, 3 * time.Second, 10 * time.Second} {
+		ok, why := service(3)
+		report("unregister and wait for the answer", strconv.Itoa(ok)+" "+why)
+		time.Sleep(pause)
+		ok, why = service(1)
+		report("register", strconv.Itoa(ok)+" "+why)
+		if works(fmt.Sprintf("unregister, %s, register", pause)) {
+			return
+		}
+	}
+	_, why := service(3)
+	report("unregister", why)
+	report("bootout", launchctl("bootout", target()))
+	time.Sleep(3 * time.Second)
+	ok, why := service(1)
+	report("register", strconv.Itoa(ok)+" "+why)
+	if works("bootout, register") {
+		return
+	}
+	// The old way, a file of the user that names the program by its path.
+	_, why = service(3)
+	report("unregister", why)
+	home, _ := os.UserHomeDir()
+	plain := filepath.Join(home, "Library", "LaunchAgents", label+".plist")
+	exe, _ := os.Executable()
+	_ = os.MkdirAll(filepath.Dir(plain), 0o755)
+	err := os.WriteFile(plain, []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>Label</key><string>`+label+`</string>
+<key>ProgramArguments</key><array><string>`+exe+`</string><string>agent</string></array>
+<key>RunAtLoad</key><true/></dict></plist>`), 0o644)
+	report("write "+plain, outcome(err))
+	report("bootstrap", launchctl("bootstrap", fmt.Sprintf("gui/%d", os.Getuid()), plain))
+	works("plain LaunchAgent")
+	report("bootout", launchctl("bootout", target()))
+	report("remove the file", outcome(os.Remove(plain)))
 }
 
 func finish(host, stage string) {

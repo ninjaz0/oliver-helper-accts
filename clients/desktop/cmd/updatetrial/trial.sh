@@ -16,7 +16,7 @@ WHERE="${2:-system}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WORK="${HOME:?}/Library/Caches/accts-update-trial"
 NAME="ACCTS Update Trial.app"
-ID=com.oliver.accts.updatetrial
+ID="com.oliver.accts.updatetrial.r$(date +%s)"
 GO_BIN="${GO_BIN:-go}"
 DEST=/Applications
 if [[ "$WHERE" == user ]]; then DEST="${HOME:?}/Applications"; fi
@@ -69,7 +69,7 @@ for v in 1 2 3 4; do
   app="$WORK/v$v/$NAME"
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Library/LaunchAgents"
   (cd "$HERE/../.." && CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=14.0 "$GO_BIN" build -trimpath \
-    -ldflags "-X main.version=$v -X 'main.root=$WORK'" -o "$app/Contents/MacOS/trial" ./cmd/updatetrial)
+    -ldflags "-X main.version=$v -X main.label=$ID.agent -X 'main.root=$WORK'" -o "$app/Contents/MacOS/trial" ./cmd/updatetrial)
   cp "$app/Contents/MacOS/trial" "$app/Contents/Helpers/trial"
   cat > "$app/Contents/Info.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?>
@@ -112,10 +112,10 @@ if [[ "$WHERE" == downloaded ]]; then
   WAIT=600
 else
   open -n "$DEST/$NAME"
-  WAIT=150
+  WAIT=600
 fi
 for ((i = 0; i < WAIT; i++)); do
-  if grep -q '"Step":"finished"\|FAILED' "$WORK/report.jsonl" 2>/dev/null; then break; fi
+  if grep -q '"Step":"finished"\|EXCHANGE","Result":"FAILED' "$WORK/report.jsonl" 2>/dev/null; then break; fi
   sleep 1
 done
 sleep 5
@@ -123,5 +123,5 @@ echo "== report"
 cat "$WORK/report.jsonl"
 echo "== installed now: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$DEST/$NAME/Contents/Info.plist") of 4"
 echo "== what the system logged"
-/usr/bin/log show --style compact --start "$STARTED" --predicate "eventMessage CONTAINS[c] 'updatetrial' AND (eventMessage CONTAINS[c] 'AppBundles' OR eventMessage CONTAINS[c] 'prevented' OR eventMessage CONTAINS[c] 'denied' OR eventMessage CONTAINS[c] 'Launch Constraint')" 2>/dev/null | tail -30
+/usr/bin/log show --style compact --start "$STARTED" --predicate "(process == 'launchd' OR process == 'backgroundtaskmanagementd' OR process == 'smd' OR process == 'kernel' OR process == 'amfid' OR process == 'syspolicyd') AND eventMessage CONTAINS[c] '$ID'" 2>/dev/null | grep -i 'fail\|error\|denied\|violat\|constraint\|LWCR\|prevent\|exit' | tail -60
 echo "Afterwards: $0 clean"
