@@ -340,25 +340,6 @@
       "expiresAt": "2026-12-19T15:25:00Z"
     }
     ```
-- **`GET /api/accounts/login/device/{flowId}`**（旧设备客户端兼容接口，等待时仅原会话可读取设备码）
-  - 响应 `200`：
-    ```json
-    {
-      "flowId": "flow_xxx",
-      "status": "pending",
-      "canCancel": true,
-      "expiresAt": "2026-12-19T15:25:00Z",
-      "userCode": "ABCD-EFGH",
-      "verificationUrl": "https://auth.openai.com/codex/device",
-      "accountId": "",
-      "email": "",
-      "planType": "",
-      "error": ""
-    }
-    ```
-    - `status` 枚举：`pending` | `completed` | `failed` | `cancelled`
-- **`POST /api/accounts/login/device/{flowId}/cancel`**
-  - 提交 `{}`，取消成功返回 `200` 和 `ok=true`。不能取消时按上述进度语义返回 409。
 
 ### 3.2 授权链接（默认，PKCE S256）
 

@@ -132,8 +132,8 @@ OpenAI 改了登录页、自动填写停住时，在「登录方式 → 登录�
 | `POST /api/admin/exclusive/{id}/pkce/complete` | 提交 `flowId` 和完整 `callbackUrl`，最大 16 KiB。202 表示受理，请查询终态。 |
 | `GET /api/accounts/login/flows/{flowId}` | 两种方式共用。`completed` 表示已保存，额度和归属以原卡最新状态为准。详见[查询、替换与取消](../api.md#账号授权进度)。 |
 | `POST /api/admin/exclusive/{id}/authorize` | 返回 `flowId`、`userCode`、`verificationUrl`、`intervalSec`、`expiresAt`。仅允许待授权或需重新授权的记录。 |
-| `GET /api/accounts/login/device/{flowId}` | 仅发起会话可查询。`completed` 表示授权已保存，是否能分配以最新卡片为准。 |
-| `POST /api/accounts/login/device/{flowId}/cancel` | 取消仍在等待确认的授权，不删除已保存的账号。已进入交换阶段的授权可能完成，请刷新列表核对。 |
+| `GET /api/accounts/login/flows/{flowId}` | 仅发起会话可查询。`completed` 表示授权已保存，是否能分配以最新卡片为准。 |
+| `POST /api/accounts/login/flows/{flowId}/cancel` | 取消仍在等待确认的授权，不删除已保存的账号。已进入交换阶段的授权可能完成，请刷新列表核对。 |
 | `POST /api/admin/exclusive/{id}/check` | 发起额度核验，返回更新后的卡片。请求成功后仍需检查 `canAssign`、`status` 和 `quotaError`。 |
 | `POST /api/admin/exclusive/{id}/assign` | 提交 `tenantId`。重复提交给同一仍合格的有效归属返回 `{ok:true}`。409 的 `code` 为 `tenant_ineligible`（改选用户）、`already_assigned`（核对归属）或 `not_assignable`（未授权、需重新授权或正在续签）。旧页面附带的 `sampleId` 会被忽略。 |
 | `GET /api/accounts/{id}/deletion`、`POST /api/accounts/{id}/deletion` | [预览和确认删除](../api.md#删除托管账号)，也可处理正在使用的卡。 |

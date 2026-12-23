@@ -104,15 +104,15 @@ func TestExclusiveAuthorizationToAssignment(t *testing.T) {
 	if start["userCode"] != "DEMO" {
 		t.Fatal("no code")
 	}
-	poll := "/api/accounts/login/device/" + start["flowId"].(string)
+	poll := "/api/accounts/login/flows/" + start["flowId"].(string)
 	exclusiveRequest(t, f, "GET", poll, "second-admin", nil, 404)
-	exclusiveRequest(t, f, "POST", poll+"/cancel", "second-admin", nil, 404)
+	exclusiveRequest(t, f, "POST", poll+"/cancel", "second-admin", map[string]any{}, 404)
 	for until := time.Now().Add(8 * time.Second); ; {
 		result := exclusiveRequest(t, f, "GET", poll, session, nil, 200)
 		if result["status"] == "completed" {
 			break
 		}
-		if result["status"] != "pending" || time.Now().After(until) {
+		if (result["status"] != "pending" && result["status"] != "completing") || time.Now().After(until) {
 			t.Fatalf("device flow %v %v", result["status"], result["error"])
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -263,8 +263,8 @@ func TestExclusiveDeviceCancellation(t *testing.T) {
 	id := exclusiveRequest(t, f, "POST", root, s, body, 201)["id"].(string)
 	p := root + "/" + id
 	start := exclusiveRequest(t, f, "POST", p+"/authorize", s, nil, 200)
-	poll := "/api/accounts/login/device/" + start["flowId"].(string)
-	exclusiveRequest(t, f, "POST", poll+"/cancel", s, nil, 200)
+	poll := "/api/accounts/login/flows/" + start["flowId"].(string)
+	exclusiveRequest(t, f, "POST", poll+"/cancel", s, map[string]any{}, 200)
 	if exclusiveRequest(t, f, "GET", poll, s, nil, 200)["status"] != "cancelled" {
 		t.Fatal("cancel failed")
 	}
@@ -274,7 +274,7 @@ func TestExclusiveDeviceCancellation(t *testing.T) {
 	}
 	active := exclusiveRequest(t, f, "POST", p+"/authorize", s, nil, 200)
 	confirmFixtureDeletion(t, f, id, s)
-	if result := exclusiveRequest(t, f, "GET", "/api/accounts/login/device/"+active["flowId"].(string), s, nil, 200); result["status"] != "cancelled" {
+	if result := exclusiveRequest(t, f, "GET", "/api/accounts/login/flows/"+active["flowId"].(string), s, nil, 200); result["status"] != "cancelled" {
 		t.Fatal("discarded profile still waiting for authorization")
 	}
 	exclusiveRequest(t, f, "POST", p+"/authorize", s, nil, 404)
@@ -439,7 +439,7 @@ func TestExclusiveAuthorizationRecoversAfterSessionEnds(t *testing.T) {
 		t.Fatal(err)
 	}
 	newStart := exclusiveRequest(t, f, "POST", path, next, nil, 200)
-	exclusiveRequest(t, f, "GET", "/api/accounts/login/device/"+start["flowId"].(string), next, nil, 404)
+	exclusiveRequest(t, f, "GET", "/api/accounts/login/flows/"+start["flowId"].(string), next, nil, 404)
 	exclusiveRequest(t, f, "POST", "/api/auth/logout", next, nil, 200)
 	f.flows.mu.Lock()
 	defer f.flows.mu.Unlock()
