@@ -202,7 +202,6 @@ func openUsageStore(dataDir, installationID string, keyCheck usagestore.KeyCheck
 // egressOptions are the flags of exit address observation, see docs/egress-ip.
 type egressOptions struct {
 	v4, v6, header, proxies, geoDB string
-	enabled                        bool
 }
 
 // egressEnv reads options that were not given as flags from the environment,
@@ -232,7 +231,7 @@ func (o egressOptions) parse(serverURL string) (*server.EgressConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg := &server.EgressConfig{Enabled: o.enabled, Entries: map[egress.Family]string{}, Source: source}
+	cfg := &server.EgressConfig{Entries: map[egress.Family]string{}, Source: source}
 	for fam, raw := range map[egress.Family]string{egress.V4: o.v4, egress.V6: o.v6} {
 		if strings.TrimSpace(raw) == "" {
 			continue
@@ -251,12 +250,14 @@ func (o egressOptions) parse(serverURL string) (*server.EgressConfig, error) {
 		if st := cfg.Geo.Status(); st.Problem != "" {
 			log.Printf("出口 IP 的地区暂时未知: %s", st.Problem)
 		}
+	} else {
+		log.Print("警告: 没有配置观测入口 (ACCTS_EGRESS_V4)，出口 IP 没有在记录")
 	}
 	return cfg, nil
 }
 
 // openEgressStore opens data/egress.db. A failure only disables exit address
-// observation. While it is off the file is not created, but an existing one is
+// observation. Without an entry the file is not created, but an existing one is
 // opened so that its records age out.
 func openEgressStore(dataDir string, collect bool, cfg egressstore.Config) *egressstore.Store {
 	path := filepath.Join(dataDir, "egress.db")
@@ -267,7 +268,7 @@ func openEgressStore(dataDir string, collect bool, cfg egressstore.Config) *egre
 	}
 	es, err := egressstore.Open(path, cfg)
 	if err != nil {
-		log.Printf("警告: 出口观测库初始化失败，已停用出口 IP 观测（主授权服务正常运行）: %s", oauth.SanitizeError(err))
+		log.Printf("警告: 出口观测库初始化失败，出口 IP 没有在记录（主授权服务正常运行）: %s", oauth.SanitizeError(err))
 		return nil
 	}
 	return es
@@ -357,7 +358,6 @@ func run() error {
 	var egressOpts egressOptions
 	flag.StringVar(&egressOpts.v4, "egress-v4", "", "Origin that agents report their IPv4 exit address to, such as https://v4.accts.example.com (empty: not configured)")
 	flag.StringVar(&egressOpts.v6, "egress-v6", "", "Origin that agents report their IPv6 exit address to (empty: not configured)")
-	flag.BoolVar(&egressOpts.enabled, "egress-enabled", true, "Collect exit addresses at the configured entries. When false, existing records are hidden and age out")
 	flag.StringVar(&egressOpts.header, "egress-source-header", "", "Request header in which the reverse proxy writes the client address, replacing any value sent by the client (empty: agents connect to this server directly)")
 	flag.StringVar(&egressOpts.proxies, "egress-trusted-proxies", "", "Comma-separated addresses or CIDRs of the reverse proxies whose -egress-source-header is believed")
 	flag.StringVar(&egressOpts.geoDB, "egress-geo-db", "", "DB-IP City Lite MMDB file for the region of an exit address; default <data>/geo/dbip-city-lite.mmdb")

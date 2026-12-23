@@ -90,7 +90,7 @@ function setTab(tab, section) {
     scroll.scrollTop = 0;
   }
   render();
-  const target = { update: updateSection, maintenance: maintSection, privacy: privacySection }[section];
+  const target = { update: updateSection, maintenance: maintSection }[section];
   if (target) {
     requestAnimationFrame(() => target.scrollIntoView({ block: 'start', behavior: changed ? 'auto' : 'smooth' }));
   }
@@ -132,14 +132,13 @@ const noticeHandlers = {
   get busy() { return S.busy || quitLocked(); },
   action(n) {
     if (n.onAction) return n.onAction();
-    if (n.id === 'egress') return session.egressRead(true);
     if (n.action === 'request_swap') {
       setTab('accounts');
       return openSwap();
     }
     if (n.action) op(n.action, () => call(n.action));
   },
-  dismiss(n) { if (n.id === 'egress') session.egressRead(); else notices.dismiss(n.id); },
+  dismiss(n) { notices.dismiss(n.id); },
   next() { notices.next(); },
 };
 
@@ -619,7 +618,7 @@ const privacySection = section('用量统计与隐私', null, h('div', { class: 
   toggleRow('旧版 Codex (< 0.179) 估算统计', 'pref-legacy', legacyDesc, legacyToggle),
   usageNote,
   settingRow({ title: '出口 IP 观测',
-    desc: '登录期间可能记录公网 IP，保留 180 天' })));
+    desc: '登录期间记录公网 IP，保留 180 天' })));
 
 pages.general.append(slots.general,
   section('外观', null, h('div', { class: 'card' }, settingRow({ title: '主题', id: 'pref-theme', desc: themeHint, end: themeSeg }))),
@@ -1068,7 +1067,7 @@ function render() {
   const lc = lifecycleOf(v);
   const ro = isReadOnly(v);
   const list = notices.items(v, session.coreError, { identity: identityKey(snap), batch: snap?.grant?.generation, exclude: S.tab === 'accounts' ? lifecycleTexts(lc) : null, readOnly: ro,
-    readError: session.readError, retry: () => session.refresh(), egress: session.egressNotice });
+    readError: session.readError, retry: () => session.refresh() });
   for (const [id, slot] of Object.entries(slots)) {
     renderNoticeSlot(slot, id === S.tab ? list : [], notices.page, noticeHandlers);
   }

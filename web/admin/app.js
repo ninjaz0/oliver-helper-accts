@@ -280,7 +280,7 @@ const exclusive = createExclusiveAdmin({
 const shopAdmin = createShopAdmin({ workspace: () => $('#workspace'), snapshot: () => state.snap, openModal, closeModal, dialogs, toast });
 // A session opened with the management key has no two-step codes.
 setVerifyHandler(createVerifier(() => !state.snap?.selfTenantId));
-const egress = createEgressAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, rerender: renderAll, refreshState });
+const egress = createEgressAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, refreshState });
 const clientUpdates = createClientUpdates({ workspace: $('#workspace'), openModal, closeModal, setModalLocked, toast });
 const budgets = createBudgetAdmin({
   workspace: $('#workspace'), openModal, closeModal, setModalLocked, preserveView, dialogs, toast, refreshState, openConfirmDialog, clock,
@@ -541,7 +541,7 @@ $('#btn-refresh').addEventListener('click', async () => {
   const btn = $('#btn-refresh');
   setBusy(btn, true);
   if (state.tab === 'usage') loadUsage({ quota: true });
-  if (state.tab === 'audit') loadExitViews();
+  if (state.tab === 'audit' && state.auditSubTab === 'views') loadExitViews();
   egress.refresh();
   if (state.tab === 'shop') shopAdmin.reload();
   if (state.tab === 'updates') clientUpdates.reload();
@@ -857,7 +857,7 @@ function drawPage() {
       break;
     case 'devices':
       drawDevices(ws, snap);
-      egress.list(snap);
+      if (isPlatform) egress.list(snap);
       break;
     case 'egress':
       egress.user(snap);
@@ -2072,10 +2072,10 @@ function renderDevices(snap) {
     return `<div><span class="badge badge--brand">独享</span></div><div class="cell-sub">${email ? esc(email) : '未选择账号'}</div>`;
   };
 
-  const exits = egress.enabled;
+  const exits = snap.role === 'platform';
 
   return `
-    <div class="panel" data-exits="${exits}">
+    <div class="panel">
       <div class="panel__head">
         <h2 class="panel__title">设备</h2>
         ${snap.role === 'platform' ? '<button type="button" class="btn btn--sm" data-goto-tab="updates">客户端更新</button>' : ''}
@@ -2236,7 +2236,7 @@ export function movePage(event, filters, load) {
 
 function renderAudit(snap, table = true) {
   if (!$('#audit-table-slot')) {
-    loadExitViews();
+    if (state.auditSubTab === 'views') loadExitViews();
     $('#workspace').innerHTML = `
       <div class="panel">
         <div class="panel__head">
@@ -2274,7 +2274,7 @@ function renderAudit(snap, table = true) {
     ${snap.role === 'platform' ? `<button type="button" class="segmented__item ${state.auditSubTab === 'token' ? 'is-active' : ''}" data-audit-sub="token">Token 历史</button>` : ''}
     <button type="button" class="segmented__item ${state.auditSubTab === 'audit' ? 'is-active' : ''}" data-audit-sub="audit">审计历史</button>
     <button type="button" class="segmented__item ${state.auditSubTab === 'swaps' ? 'is-active' : ''}" data-audit-sub="swaps">换号记录</button>
-    ${snap.role === 'platform' && (state.exitViews?.enabled || state.exitViews?.hasViews || state.exitViews?.error) ? `<button type="button" class="segmented__item ${views ? 'is-active' : ''}" data-audit-sub="views">出口 IP 查看记录</button>` : ''}
+    ${snap.role === 'platform' ? `<button type="button" class="segmented__item ${views ? 'is-active' : ''}" data-audit-sub="views">出口 IP 查看记录</button>` : ''}
   `;
   const bar = $('#audit-filters');
   if (bar.shown !== tabs) {
@@ -2295,21 +2295,16 @@ async function loadExitViews() {
   if (state.snap?.role !== 'platform') return;
   state.exitViewsController?.abort();
   const controller = state.exitViewsController = new AbortController();
-  const summary = state.auditSubTab !== 'views';
   let loaded;
   try {
-    loaded = await api.egressViews({ summary, signal: controller.signal });
-    if (!summary) loaded.hasViews = Boolean(loaded.views?.length);
+    loaded = await api.egressViews({ signal: controller.signal });
   } catch (err) {
-    loaded = [403, 404].includes(err.status) ? { enabled: false, hasViews: false } : { error: err.message };
+    loaded = { error: err.message };
   }
   if (controller.signal.aborted || state.snap?.role !== 'platform' || state.tab !== 'audit') return;
   state.exitViewsController = null;
   state.exitViews = loaded;
-  const gone = !loaded.enabled && !loaded.hasViews && !loaded.error && state.auditSubTab === 'views';
-  if (gone) state.auditSubTab = 'audit';
-  // Only the tab bar changes unless the views themselves are on screen.
-  renderAudit(state.snap, gone || state.auditSubTab === 'views');
+  if (state.auditSubTab === 'views') renderAuditTable(state.snap);
 }
 
 // The latest 200 views arrive at once, so they are searched here.

@@ -112,7 +112,7 @@ function render() {
   // Read-only rejects every write (contract §4): a confirm drawer left open would only fail.
   if ((ro || lc.conflicts?.length) && S.drawer && S.drawer !== 'quit') closeDrawers(true, true);
   const list = notices.items(v, session.coreError, { identity: identityKey(snap), batch: snap?.grant?.generation, exclude: lifecycleTexts(lc), readOnly: ro,
-    readError: session.readError, retry: () => session.refresh(), egress: session.egressNotice });
+    readError: session.readError, retry: () => session.refresh() });
   renderNoticeSlot(slot, list, notices.page, noticeHandlers);
   renderLifecycle(life, v, {
     busy: S.busy, hintPlaced: !!hintRowId(v), exportLabel: '导出诊断', handlers: lifeHandlers,
@@ -428,13 +428,12 @@ const noticeHandlers = {
   get busy() { return S.busy || quitLocked(); },
   action(n) {
     if (n.onAction) return n.onAction();
-    if (n.id === 'egress') return session.egressRead(true);
     if (n.action === 'request_swap') return openDrawer('swap');
     if (n.action) {
       op(n.action, () => call(n.action));
     }
   },
-  dismiss(n) { if (n.id === 'egress') session.egressRead(); else notices.dismiss(n.id); },
+  dismiss(n) { notices.dismiss(n.id); },
   next() { notices.next(); },
 };
 
