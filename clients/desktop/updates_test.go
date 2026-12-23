@@ -113,8 +113,8 @@ func (w *fakeWorld) handOver(_ context.Context, r agent.UpdateRecord, force bool
 	}
 	return w.handErr
 }
-func (w *fakeWorld) abandon()              { w.abandoned++ }
-func (w *fakeWorld) startInstaller() error { w.installs++; return w.installErr }
+func (w *fakeWorld) abandon()                       { w.abandoned++ }
+func (w *fakeWorld) startInstaller(time.Time) error { w.installs++; return w.installErr }
 func (w *fakeWorld) lock(_ context.Context, on bool) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()

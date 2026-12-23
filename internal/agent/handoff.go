@@ -53,6 +53,8 @@ type UpdateRecord struct {
 	Next     string `json:"next,omitempty"`
 	Starts   int    `json:"starts,omitempty"` // of the new program that did not end in order
 	Undos    int    `json:"undos,omitempty"`  // attempts to go back
+	// Confirmed is when the server last said that it wants this build installed.
+	Confirmed time.Time `json:"confirmed,omitzero"`
 	// At is when the update began, or when it began to go back. Process numbers
 	// mean nothing long after that, other programs get them.
 	At time.Time `json:"at"`

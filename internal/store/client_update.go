@@ -264,6 +264,11 @@ func (s *Store) ClientDevice(device string) (ClientDevice, error) {
 	return d, err
 }
 
+// ClientRefuses reports whether a release did not work on a computer.
+func (s *Store) ClientRefuses(device string, build int) (yes bool, err error) {
+	return yes, s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM client_refused WHERE device_id=? AND build=?)`, device, build).Scan(&yes)
+}
+
 const (
 	// A release is held back by itself once so many computers went back to the
 	// old version, if they are also that share of all that tried.
@@ -271,18 +276,45 @@ const (
 	holdShare       = 10 // percent
 )
 
-// ReportClientUpdate stores the result of an update. It reports true if the
-// release was held back because of it.
-func (s *Store) ReportClientUpdate(device, result string, from, build int, reason string) (held bool, err error) {
+// maxRefused is how many releases a computer remembers itself, see UpdateNotes.
+const maxRefused = 20
+
+// ReportClientUpdate stores the result of an update, and all releases that the
+// computer does not install any more. It reports true if the release was held
+// back because of it.
+func (s *Store) ReportClientUpdate(device, result string, from, build int, reason string, refused []int) (held bool, err error) {
 	if result != "updated" && result != "undone" && result != "failed" || build <= 0 || build > 65535 || from < 0 || from > 65535 {
 		return false, ErrInvalid
+	}
+	if len(refused) > maxRefused || slices.ContainsFunc(refused, func(b int) bool { return b <= 0 || b > 65535 }) {
+		return false, ErrInvalid
+	}
+	if result == "undone" {
+		refused = append(slices.Clone(refused), build)
 	}
 	if r := []rune(reason); len(r) > 200 {
 		reason = string(r[:200])
 	}
 	now := s.Now().Unix()
-	if _, err := s.db.Exec(`INSERT INTO client_devices(device_id,seen_at,result,result_build,result_from,reason,result_at) VALUES(?1,?2,?3,?4,?5,?6,?2)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	for _, b := range refused {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO client_refused(device_id,build) VALUES(?,?)`, device, b); err != nil {
+			return false, err
+		}
+	}
+	// Nobody can fill the table with numbers.
+	if _, err := tx.Exec(`DELETE FROM client_refused WHERE device_id=?1 AND build NOT IN (SELECT build FROM client_refused WHERE device_id=?1 ORDER BY build DESC LIMIT ?2)`, device, maxRefused); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`INSERT INTO client_devices(device_id,seen_at,result,result_build,result_from,reason,result_at) VALUES(?1,?2,?3,?4,?5,?6,?2)
  ON CONFLICT(device_id) DO UPDATE SET seen_at=?2,result=?3,result_build=?4,result_from=?5,reason=?6,result_at=?2`, device, now, result, build, from, reason); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
 		return false, err
 	}
 	if result != "undone" {

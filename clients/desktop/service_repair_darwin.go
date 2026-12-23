@@ -202,16 +202,10 @@ func (h *macHost) describeRepair(bg *backgroundState, status string) {
 	}
 }
 
-// works: some helper has read the state on disk. Whether the system starts the
-// service is another question, an older program would have the same trouble.
-func (h *macHost) works() error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.snap.Lifecycle.Phase == "incompatible" {
-		return errors.New(missingAgent)
-	}
-	return nil
-}
+// works: some helper has read the state on disk and understood it. Whether the
+// system starts the service is another question, an older program would have the
+// same trouble.
+func (h *macHost) works() error { return readable(h.Snapshot()) }
 
 // afterUpdate brings back what the last program was doing. The ticket that it
 // left lets hosting go on without a word to ChatGPT, but not for long.

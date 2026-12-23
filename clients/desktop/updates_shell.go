@@ -148,11 +148,11 @@ func (w shellWorld) handOver(ctx context.Context, r agent.UpdateRecord, force bo
 	return w.s.core.handOver(ctx, r, force)
 }
 
-func (w shellWorld) abandon()                                { w.s.core.abandonHandOver() }
-func (w shellWorld) startInstaller() error                   { return w.s.updates.in.start() }
-func (w shellWorld) locked() bool                            { return w.s.core.Snapshot().UpdateLocked }
-func (w shellWorld) lock(ctx context.Context, on bool) error { return w.s.core.lockForUpdate(ctx, on) }
-func (w shellWorld) quit()                                   { w.s.quit() }
+func (w shellWorld) abandon()                                 { w.s.core.abandonHandOver() }
+func (w shellWorld) startInstaller(confirmed time.Time) error { return w.s.updates.in.start(confirmed) }
+func (w shellWorld) locked() bool                             { return w.s.core.Snapshot().UpdateLocked }
+func (w shellWorld) lock(ctx context.Context, on bool) error  { return w.s.core.lockForUpdate(ctx, on) }
+func (w shellWorld) quit()                                    { w.s.quit() }
 
 func (w shellWorld) windowOpen() bool {
 	w.s.mu.Lock()

@@ -311,3 +311,18 @@ func TestLockForUpdateWithoutHelper(t *testing.T) {
 		t.Fatal("started something")
 	}
 }
+
+// The helper answers, but cannot read what is on disk.
+func TestMacHostKnowsAnUnreadableState(t *testing.T) {
+	h, m := repairHost(t, "notRegistered")
+	if err := h.works(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(m.dir, "lifecycle.json"), []byte(`{"version":99}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.publish(pushEvent{"snapshot", agent.InspectLocal(m.dir, []string{t.TempDir()})})
+	if h.works() == nil {
+		t.Fatal("ready with a state that it cannot read")
+	}
+}

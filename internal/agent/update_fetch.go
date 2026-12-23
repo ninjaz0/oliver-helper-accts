@@ -77,11 +77,13 @@ const (
 )
 
 // NewUpdateSource reads the address of the server from the settings on disk. It
-// needs no login and does not touch anything else.
+// needs no login and does not touch anything else. Without readable settings it
+// asks the usual server: the next release may be what can read them, and only a
+// signature decides what is installed.
 func NewUpdateSource(dir string) (*UpdateSource, error) {
 	c := loadCore(dir, nil)
 	if c.unconfirmedServer {
-		return nil, errors.New("请先确认更新服务器")
+		return newUpdateSource(dir, c.configDefaults.ServerURL, c.configDefaults.CAPath, c.configDefaults.InsecureLocal, update.BuiltinKeys())
 	}
 	s, err := newUpdateSource(dir, c.cfg.ServerURL, c.cfg.CAPath, c.cfg.InsecureLocal, update.BuiltinKeys())
 	if err == nil && c.isEnrolledLocked() {
@@ -641,7 +643,8 @@ func announceBuild(req *http.Request) {
 // postUpdateOutcome tells the server once how the last update went. The shell
 // writes the notes, so what was sent is remembered in a file of its own.
 func (c *Core) postUpdateOutcome(ctx context.Context) {
-	last := ReadUpdateNotes(c.stateDir).Last
+	notes := ReadUpdateNotes(c.stateDir)
+	last := notes.Last
 	if last == nil {
 		return
 	}
@@ -664,7 +667,7 @@ func (c *Core) postUpdateOutcome(ctx context.Context) {
 	defer hc.CloseIdleConnections()
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	raw, _ := json.Marshal(map[string]any{"result": last.Result, "from": last.From, "build": last.Build, "reason": last.Reason})
+	raw, _ := json.Marshal(map[string]any{"result": last.Result, "from": last.From, "build": last.Build, "reason": last.Reason, "refused": notes.Refused})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(server, "/")+"/agent/v1/update-result", bytes.NewReader(raw))
 	if err != nil {
 		return

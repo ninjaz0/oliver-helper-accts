@@ -193,7 +193,7 @@ func (c *computer) update() {
 			return
 		}
 		r.Phase = agent.UpdateReady
-		if c.in.save(&r) != nil || c.in.start() != nil {
+		if c.in.save(&r) != nil || c.in.start(time.Now()) != nil {
 			_ = c.in.clear()
 			return
 		}
@@ -453,6 +453,103 @@ func TestTableNoWayBack(t *testing.T) {
 	})
 }
 
+// The program that is about to be the installer has changed on disk. It is not
+// even started.
+func TestTableChecksBeforeItRuns(t *testing.T) {
+	eachComputer(t, []string{"crashes later"}, func(t *testing.T, replace bool, does string) {
+		c := newComputer(t, replace, does)
+		ran := false
+		begin := c.in.begin
+		c.in.begin = func(p string) error { ran = true; return begin(p) }
+		c.update()
+		r, _ := agent.ReadUpdateRecord(c.in.dir)
+		if r == nil || r.Phase != agent.UpdateTrial || !ran {
+			c.fail("not on trial")
+		}
+		ran = false
+		if err := os.WriteFile(r.Kept, []byte("somebody else"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for range updateMaxStarts + 2 {
+			c.open()
+		}
+		if ran || c.installed() != newBuild || c.up != newBuild {
+			c.fail("started a program that nobody has checked")
+		}
+		// The same on the way to a new version.
+		for _, kept := range []string{r.Stage, agent.KeptPath(c.app, newBuild)} {
+			r.Phase, r.Kept, r.Original = agent.UpdateReady, kept, "what it was before"
+			if err := r.Save(c.in.dir); err != nil {
+				t.Fatal(err)
+			}
+			_ = os.WriteFile(kept, []byte("somebody else"), 0o755)
+			if err := c.in.start(time.Now()); err == nil || ran {
+				c.fail("started a program that nobody has checked")
+			}
+		}
+	})
+}
+
+// The computer has slept between the last question and the exchange, or its
+// clock is wrong.
+func TestTableConfirmationIsOld(t *testing.T) {
+	eachComputer(t, []string{"works"}, func(t *testing.T, replace bool, does string) {
+		for _, age := range []time.Duration{updateConfirmed + time.Second, 3 * time.Hour, -time.Hour} {
+			c := newComputer(t, replace, does)
+			begin := c.in.begin
+			c.in.begin = func(p string) error {
+				r, err := agent.ReadUpdateRecord(c.in.dir)
+				if err != nil {
+					return err
+				}
+				if since := time.Since(r.Confirmed); since < 0 || since > time.Minute {
+					t.Errorf("not written down: %v", since)
+				}
+				r.Confirmed = time.Now().Add(-age)
+				return errors.Join(r.Save(c.in.dir), begin(p))
+			}
+			c.update()
+			if n := agent.ReadUpdateNotes(c.in.dir); c.installed() != oldBuild || c.up != oldBuild || n.Refuses(newBuild) || n.Fails != 1 {
+				c.fail("%v: %d runs", age, c.up)
+			}
+		}
+	})
+}
+
+// Two starts of the new program have both called an installer. The other one is
+// through while this one still waits for the service.
+func TestTableTwoInstallers(t *testing.T) {
+	eachComputer(t, []string{"crashes later"}, func(t *testing.T, replace bool, does string) {
+		for _, cleared := range []bool{false, true} { // whether the old program has started already
+			c := newComputer(t, replace, does)
+			restores := 0
+			restore := c.in.restore
+			c.in.restore = func(app, kept string) error { restores++; return restore(app, kept) }
+			c.in.release = func(app string) error {
+				r, err := agent.ReadUpdateRecord(c.in.dir)
+				if err != nil || r == nil {
+					return err
+				}
+				restores++
+				r.InstallerPID++
+				err = errors.Join(restore(app, r.Kept), r.Save(c.in.dir))
+				if cleared {
+					err = errors.Join(err, agent.ClearUpdateRecord(c.in.dir))
+				}
+				return err
+			}
+			c.update()
+			for range updateMaxStarts {
+				c.open()
+			}
+			c.open()
+			if n := agent.ReadUpdateNotes(c.in.dir); restores != 1 || c.installed() != oldBuild || n.Last != nil && n.Last.Result == "failed" || !cleared && !n.Refuses(newBuild) {
+				c.fail("exchanged %d times", restores)
+			}
+		}
+	})
+}
+
 func TestStepsOfAnUpdateAreFew(t *testing.T) {
 	c := newComputer(t, true, "works")
 	c.update()
@@ -463,7 +560,7 @@ func TestStepsOfAnUpdateAreFew(t *testing.T) {
 		}
 	}
 	// Whoever adds one adds it to docs/auto-update/states.md as well.
-	if want := []string{"save prepared", "save ready", "begin", "save ready", "install", "launch", "save trial", "save trial"}; !slices.Equal(got, want) {
+	if want := []string{"save prepared", "save ready", "save ready", "begin", "save ready", "install", "launch", "save trial", "save trial"}; !slices.Equal(got, want) {
 		t.Fatal(got)
 	}
 }

@@ -440,10 +440,18 @@ func TestUpdateLockEndsWithItsShell(t *testing.T) {
 // that the release did not work here. An answer like "too many requests" is none.
 func TestOutcomeReachesTheServer(t *testing.T) {
 	u := newUpdating(t, "background")
-	u.must(agent.UpdateNotes{Refused: []int{701}, Last: &agent.UpdateOutcome{Result: "undone", From: 700, Build: 701, At: time.Now()}}.Save(u.dir))
+	u.must(agent.UpdateNotes{Refused: []int{699, 701}, Last: &agent.UpdateOutcome{Result: "undone", From: 700, Build: 701, At: time.Now()}}.Save(u.dir))
 	known := func() bool {
 		d, err := u.db.ClientDevice(u.core.Snapshot().Config.DeviceID)
-		return err == nil && d.Result == "undone" && d.ResultBuild == 701
+		if err != nil || d.Result != "undone" || d.ResultBuild != 701 {
+			return false
+		}
+		for _, build := range []int{699, 701} { // not only the last one
+			if yes, err := u.db.ClientRefuses(u.core.Snapshot().Config.DeviceID, build); err != nil || !yes {
+				return false
+			}
+		}
+		return true
 	}
 	u.core.Report(t.Context())
 	if !known() {

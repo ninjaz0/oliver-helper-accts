@@ -13,3 +13,11 @@ CREATE TABLE IF NOT EXISTS client_devices (
     result_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_client_devices_result ON client_devices(result_build,result);
+
+-- Releases that did not work on a computer, which it never installs again. It
+-- may stay with an older one wherever one of these is asked for.
+CREATE TABLE IF NOT EXISTS client_refused (
+    device_id TEXT NOT NULL,
+    build INTEGER NOT NULL,
+    PRIMARY KEY(device_id,build)
+) WITHOUT ROWID;

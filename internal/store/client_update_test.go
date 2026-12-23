@@ -78,7 +78,7 @@ func TestClientUpdateDecisions(t *testing.T) {
 	if err := s.SawClient(first, 700, "darwin-arm64"); err != nil {
 		t.Fatal(err)
 	}
-	if held, err := s.ReportClientUpdate(first, "updated", 700, 710, ""); err != nil || held {
+	if held, err := s.ReportClientUpdate(first, "updated", 700, 710, "", nil); err != nil || held {
 		t.Fatal(held, err)
 	}
 	if err := s.PromoteClient(710, "0.7.1", []string{"darwin"}, false, "admin"); err != nil {
@@ -93,7 +93,7 @@ func TestClientUpdateDecisions(t *testing.T) {
 	if err := s.PushClientTest(720, "0.7.2", "admin"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ReportClientUpdate(first, "updated", 710, 720, ""); err != nil {
+	if _, err := s.ReportClientUpdate(first, "updated", 710, 720, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.PromoteClient(720, "0.7.2", []string{"darwin"}, false, "admin"); err != nil {
@@ -101,10 +101,10 @@ func TestClientUpdateDecisions(t *testing.T) {
 	}
 	for i := range 3 {
 		d := device(tenants[1], fmt.Sprint(i))
-		if held, err := s.ReportClientUpdate(d, "failed", 710, 720, "offline"); err != nil || held {
+		if held, err := s.ReportClientUpdate(d, "failed", 710, 720, "offline", nil); err != nil || held {
 			t.Fatal("a failed download is no reason", err)
 		}
-		held, err := s.ReportClientUpdate(d, "undone", 710, 720, strings.Repeat("长", 500))
+		held, err := s.ReportClientUpdate(d, "undone", 710, 720, strings.Repeat("长", 500), nil)
 		if err != nil || held != (i == 2) {
 			t.Fatal(i, held, err)
 		}
@@ -113,10 +113,10 @@ func TestClientUpdateDecisions(t *testing.T) {
 		t.Fatalf("%+v", c)
 	}
 	// Later results of the same release change nothing any more.
-	if held, err := s.ReportClientUpdate(device(tenants[1], "late"), "undone", 710, 720, ""); err != nil || held {
+	if held, err := s.ReportClientUpdate(device(tenants[1], "late"), "undone", 710, 720, "", nil); err != nil || held {
 		t.Fatal(held, err)
 	}
-	refused(func() error { _, err := s.ReportClientUpdate(first, "great", 1, 2, ""); return err }())
+	refused(func() error { _, err := s.ReportClientUpdate(first, "great", 1, 2, "", nil); return err }())
 
 	rows, err := s.ClientOverview(s.Now().Add(-time.Hour))
 	if err != nil || len(rows) != 5 {
@@ -154,7 +154,7 @@ func TestClientUpdateHoldsTheRightRelease(t *testing.T) {
 		if err := s.PushClientTest(710, "0.7.1", "admin"); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.ReportClientUpdate(device("first"), "updated", 700, 710, ""); err != nil {
+		if _, err := s.ReportClientUpdate(device("first"), "updated", 700, 710, "", nil); err != nil {
 			t.Fatal(err)
 		}
 		if err := errors.Join(s.PromoteClient(710, "0.7.1", []string{"darwin"}, false, "admin"), s.PushClientTest(720, "0.7.2", "admin")); err != nil {
@@ -162,7 +162,7 @@ func TestClientUpdateHoldsTheRightRelease(t *testing.T) {
 		}
 		held := false
 		for i := range holdAfterUndone {
-			if held, err = s.ReportClientUpdate(device(fmt.Sprint(i)), "undone", 700, bad, ""); err != nil {
+			if held, err = s.ReportClientUpdate(device(fmt.Sprint(i)), "undone", 700, bad, "", nil); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -188,16 +188,16 @@ func TestClientUpdateGoesOnDespiteFewFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range 40 {
-		if _, err := s.ReportClientUpdate(fmt.Sprint("good", i), "updated", 700, 710, ""); err != nil {
+		if _, err := s.ReportClientUpdate(fmt.Sprint("good", i), "updated", 700, 710, "", nil); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for i := range 4 {
-		if held, err := s.ReportClientUpdate(fmt.Sprint("bad", i), "undone", 700, 710, ""); err != nil || held {
+		if held, err := s.ReportClientUpdate(fmt.Sprint("bad", i), "undone", 700, 710, "", nil); err != nil || held {
 			t.Fatal(i, held, err)
 		}
 	}
-	if held, err := s.ReportClientUpdate("bad4", "undone", 700, 710, ""); err != nil || !held {
+	if held, err := s.ReportClientUpdate("bad4", "undone", 700, 710, "", nil); err != nil || !held {
 		t.Fatal("5 of 45", held, err)
 	}
 }

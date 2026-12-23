@@ -321,8 +321,8 @@ func (s *Server) outdated(tenant, device string, build int, platform string, gra
 	if !p.Required || build >= p.Build || s.store.Now().Unix() < since+int64(grace/time.Second) {
 		return false
 	}
-	d, err := s.store.ClientDevice(device)
-	return err == nil && !(d.Result == "undone" && d.ResultBuild == p.Build)
+	refuses, err := s.store.ClientRefuses(device, p.Build)
+	return err == nil && !refuses
 }
 
 // RunClientUpdates ends the hosting of computers that have not updated in time.
@@ -361,11 +361,13 @@ func (s *Server) handleUpdateResult(w http.ResponseWriter, r *http.Request) {
 		From   int    `json:"from"`
 		Build  int    `json:"build"`
 		Reason string `json:"reason"`
+		// Refused are all releases that this computer does not install any more.
+		Refused []int `json:"refused"`
 	}
 	if !decodeJSON(w, r, &body, 4096) {
 		return
 	}
-	held, err := s.store.ReportClientUpdate(dev.ID, body.Result, body.From, body.Build, body.Reason)
+	held, err := s.store.ReportClientUpdate(dev.ID, body.Result, body.From, body.Build, body.Reason, body.Refused)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -469,12 +471,19 @@ func (s *Server) handleClientUpdates(w http.ResponseWriter, r *http.Request, _ a
 		if r := releases[target]; r != nil && !offers(r, d.Platform) {
 			target = 0
 		}
+		refuses := false
+		if d.Build < target {
+			if refuses, err = s.store.ClientRefuses(d.DeviceID, target); err != nil {
+				writeStoreErr(w, err)
+				return
+			}
+		}
 		v := row{ClientOverviewRow: d, Status: "current", Target: target}
 		switch {
 		case d.Build == 0: // 0.6.0 or earlier, installed by hand
 			v.Status = "legacy"
 		case d.Build >= target:
-		case d.Result == "undone" && d.ResultBuild == target:
+		case refuses:
 			v.Status = "undone"
 		case d.Result == "failed" && d.ResultBuild == target:
 			v.Status = "failed"
