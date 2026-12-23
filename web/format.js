@@ -444,7 +444,7 @@ export function createToaster(container) {
     el.setAttribute('role', kind === 'error' ? 'alert' : 'status');
     el.textContent = message;
     flip(container, () => container.appendChild(el), '.toast');
-    const alone = container.children.length === 1;
+    const alone = container.children?.length === 1;
     // A dialog is above the page. Opening the region again puts it on top.
     if (container.showPopover) {
       container.popover = 'manual';

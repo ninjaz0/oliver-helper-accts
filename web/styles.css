@@ -1389,32 +1389,25 @@ dialog.modal {
   box-shadow: var(--shadow-lg);
   overflow: hidden;
 }
-/* Closing plays the way back in browsers that can keep a closed dialog on
-   screen for it, and is immediate in the others. */
-dialog.modal {
-  opacity: 0;
-  transform: scale(.98);
-  transition: opacity var(--dur-1) var(--ease-exit), transform var(--dur-1) var(--ease-exit),
-    display var(--dur-1) allow-discrete, overlay var(--dur-1) allow-discrete;
-}
 dialog.modal[open] {
   display: flex;
   flex-direction: column;
-  opacity: 1;
-  transform: none;
   animation: modal-in var(--dur-2) var(--ease-decel);
 }
-dialog.modal:not([open]) { pointer-events: none; }
-dialog.modal[data-fluid] { overflow: hidden; }
-dialog.modal[data-fluid] > .modal__body { overflow: hidden; }
-dialog.modal::backdrop {
-  background: rgba(15, 18, 26, 0.32);
-  opacity: 0;
-  transition: opacity var(--dur-1) var(--ease-exit), display var(--dur-1) allow-discrete, overlay var(--dur-1) allow-discrete;
-}
-dialog.modal[open]::backdrop {
-  opacity: 1;
-  animation: fade-in var(--dur-2) var(--ease-standard);
+dialog.modal[data-fluid], dialog.modal[data-fluid] > .modal__body { overflow: hidden; }
+dialog.modal::backdrop, .modal-shade { background: rgba(15, 18, 26, 0.32); }
+dialog.modal[open]::backdrop { animation: fade-in var(--dur-2) var(--ease-standard); }
+/* The picture a closed dialog leaves behind, see fadeAway() in motion.js. */
+.modal-shade { position: fixed; inset: 0; z-index: 70; pointer-events: none; }
+dialog.modal.is-leaving {
+  position: fixed;
+  z-index: 71;
+  display: flex;
+  flex-direction: column;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  pointer-events: none;
 }
 @keyframes fade-in { from { opacity: 0; } }
 @keyframes modal-in { from { opacity: 0; transform: translateY(8px) scale(.98); } }
@@ -1737,9 +1730,8 @@ dialog.modal.error-detail {
   height: 100dvh;
   max-height: 100dvh;
   border-radius: var(--radius-lg) 0 0 var(--radius-lg);
-  transform: translateX(32px);
 }
-dialog.modal.error-detail[open] { transform: none; animation-name: sheet-in; animation-duration: var(--dur-3); }
+dialog.modal.error-detail[open] { animation-name: sheet-in; animation-duration: var(--dur-3); }
 @keyframes sheet-in { from { opacity: 0; transform: translateX(32px); } }
 .error-detail pre {
   white-space: pre-wrap;

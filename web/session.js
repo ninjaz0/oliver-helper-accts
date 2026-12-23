@@ -2,7 +2,7 @@
 // setup, replacing a temporary password, and proving the person again.
 import { api } from './api.js';
 import { copyFrom, esc, setBusy } from './format.js';
-import { fluid, refresh, timing } from './motion.js';
+import { fadeAway, fluid, refresh } from './motion.js';
 import { qrSVG } from './qr.js';
 
 const K = [];
@@ -162,9 +162,9 @@ export function createVerifier(byKey) {
         <button type="submit" form="verify-form" class="btn btn--primary">验证并继续</button></div>`;
     const finish = (ok) => {
       open = undefined;
+      fadeAway(dialog);
       dialog.close();
-      dialog.inert = true;
-      setTimeout(() => dialog.remove(), timing(1).duration + 60);
+      dialog.remove();
       resolve(ok);
     };
     document.body.append(dialog);

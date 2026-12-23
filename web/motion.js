@@ -76,6 +76,36 @@ export function flip(root, change, selector = '[data-key]') {
   }
 }
 
+/**
+ * A dialog that is about to close leaves a picture of itself, which fades out.
+ * The dialog itself is over at once: nothing waits, and no code can take the
+ * picture for the real thing. (WebKit cannot transition a closing dialog.)
+ */
+export function fadeAway(dialog) {
+  if (still() || !dialog.open) return;
+  const box = dialog.getBoundingClientRect(), look = dialog.cloneNode(true), shade = document.createElement('div');
+  const fields = 'input:not([type="password"]), textarea, select', values = dialog.querySelectorAll(fields);
+  look.querySelectorAll(fields).forEach((el, i) => {
+    if (el.type === 'checkbox' || el.type === 'radio') el.checked = values[i].checked;
+    else if (el.type !== 'file') el.value = values[i].value;
+  });
+  for (const el of [look, ...look.querySelectorAll('*')]) {
+    if (el.id) el.classList.add('was-' + el.id);
+    for (const name of ['id', 'name', 'form', 'for', 'open', 'autofocus', 'role', 'aria-live', 'aria-labelledby', 'aria-modal']) {
+      if (name !== 'open' && name !== 'role' || el === look || name === 'role' && /^(alert|status)$/.test(el.getAttribute('role'))) el.removeAttribute(name);
+    }
+  }
+  look.classList.add('is-leaving');
+  shade.className = 'modal-shade';
+  for (const el of [look, shade]) { el.inert = true; el.setAttribute('aria-hidden', 'true'); }
+  Object.assign(look.style, { left: box.left + 'px', top: box.top + 'px', width: box.width + 'px', height: box.height + 'px' });
+  document.body.append(shade, look);
+  look.querySelectorAll('.modal__body').forEach((el) => { el.scrollTop = dialog.querySelector('.modal__body').scrollTop; });
+  const x = dialog.matches('.error-detail') ? 'translateX(32px)' : 'scale(.98)';
+  animate(shade, [{ opacity: 1 }, { opacity: 0 }], 1, 'exit').onfinish = () => shade.remove();
+  animate(look, [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: x }], 1, 'exit').onfinish = () => look.remove();
+}
+
 // ---------- drawing HTML into what is there already ----------
 
 const ticking = '.quota-card__num, .kpi-card__value, .nav__count, .nav__alert, .shop-balance .num';
