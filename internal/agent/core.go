@@ -65,6 +65,7 @@ func IsAllowedCoreMethod(method string) bool {
 
 type taggedDaemonEvent struct {
 	gen uint64
+	run uint64 // the stream that it comes from, 0 for a daemon that only holds state
 	ev  DaemonEvent
 }
 
@@ -144,7 +145,8 @@ type Core struct {
 	daemon                 *Daemon
 	daemonCancel           context.CancelFunc
 	daemonDone             chan struct{}
-	daemonExited           bool // the current run returned by itself; its queued connection events are stale
+	daemonRun              uint64 // counts the streams, the last one is the current one
+	daemonOver             uint64 // the last stream that returned by itself
 	identityGen            uint64
 	stateRefreshSeq        uint64
 	appliedStateRefreshSeq uint64
@@ -245,7 +247,7 @@ func loadCore(stateDir string, explicitHomes []string) *Core {
 	c.configDefaults.CodexHomes = DiscoverCodexHomes(explicitHomes)
 	c.configDefaults.DeviceName, _ = os.Hostname()
 	c.invalidLife = c.loadConfig() != nil
-	c.daemon = c.newDaemon(c.identityGen, c.cfg.ServerURL, nil, "", c.cfg.CodexHomes)
+	c.daemon = c.newDaemon(c.identityGen, 0, c.cfg.ServerURL, nil, "", c.cfg.CodexHomes)
 	if c.authModeLocked() != "" {
 		c.connectionState = "disconnected"
 	}

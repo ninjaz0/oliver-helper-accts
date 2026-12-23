@@ -492,7 +492,7 @@ func TestSnapshotContainsNoSecrets(t *testing.T) {
 	}
 	reloadDaemon := func() {
 		c.mu.Lock()
-		c.daemon = c.newDaemon(c.identityGen, c.cfg.ServerURL, nil, "", c.cfg.CodexHomes)
+		c.daemon = c.newDaemon(c.identityGen, 0, c.cfg.ServerURL, nil, "", c.cfg.CodexHomes)
 		c.mu.Unlock()
 	}
 
@@ -585,9 +585,9 @@ func TestSnapshotContainsNoSecrets(t *testing.T) {
 	leakSK := "sk-LASTERR0123456789"
 	addSecret(errJWT, leakRT, leakSK)
 	detail := "upstream said refresh_token=" + leakRT + " Authorization: Bearer " + leakSK + " jwt " + errJWT
-	c.handleDaemonEvent(c.identityGen, DaemonEvent{Kind: "connection", State: "reconnecting", Detail: detail})
+	c.handleDaemonEvent(c.identityGen, 0, DaemonEvent{Kind: "connection", State: "reconnecting", Detail: detail})
 	check("lastError via connection event")
-	c.handleDaemonEvent(c.identityGen, DaemonEvent{Kind: "revoked", State: "revoked", Detail: detail})
+	c.handleDaemonEvent(c.identityGen, 0, DaemonEvent{Kind: "revoked", State: "revoked", Detail: detail})
 	check("lastError via revoked event")
 	c.mu.Lock()
 	c.lastError = detail
