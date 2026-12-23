@@ -629,7 +629,7 @@ func TestEgressServerDoesNotTakePart(t *testing.T) {
 	}{
 		{"old", func(w http.ResponseWriter) { w.WriteHeader(404) }, 27, 33, "服务器版本不支持出口观测"},
 		{"web page", func(w http.ResponseWriter) { io.WriteString(w, "<html>") }, 27, 33, "服务器版本不支持出口观测"},
-		{"off", func(w http.ResponseWriter) { io.WriteString(w, `{"enabled":false,"retryAfterMs":600000}`) }, 9, 11, "服务器没有启用出口观测"},
+		{"off", func(w http.ResponseWriter) { io.WriteString(w, `{"enabled":false,"retryAfterMs":600000}`) }, 9, 11, "服务器没有在记录出口 IP"},
 		{"revoked", func(w http.ResponseWriter) { w.WriteHeader(401) }, 4.5, 5.5, "服务器拒绝为本设备观测出口"},
 		{"suspended", func(w http.ResponseWriter) { w.WriteHeader(403) }, 4.5, 5.5, "服务器拒绝为本设备观测出口"},
 		{"limited", func(w http.ResponseWriter) { w.Header().Set("Retry-After", "90"); w.WriteHeader(429) }, 1.5, 1.5, ""},

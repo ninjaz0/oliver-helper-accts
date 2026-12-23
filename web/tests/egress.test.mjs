@@ -371,7 +371,7 @@ test('states are told apart and full addresses are shown', () => {
   assert.ok(only.includes('1.1.1.1') && !only.includes('IPv6'), only);
   assert.doesNotMatch(currentRow({ name: 'PC', families: [{ family: 4, state: 'stopped' }, { family: 6, state: 'unconfigured' }] }), /IPv6|未配置/);
   assert.match(exitCell([{ family: 4, state: 'unconfigured' }, { family: 6, state: 'unconfigured' }]), /入口未配置/);
-  for (const [state, label] of [['unknown', '本轮未知'], ['stopped', '已停止'], ['never', '未启用']]) {
+  for (const [state, label] of [['unknown', '本轮未知'], ['stopped', '已停止'], ['never', '未上报']]) {
     const same = exitCell([{ family: 4, state }, { family: 6, state }]);
     assert.ok(same.includes(label) && !same.includes('IPv'), same);
     assert.match(exitCell([seen(4, '1.1.1.1'), { family: 6, state }]), new RegExp(`IPv6</span>.*${label}`, 's'));

@@ -386,7 +386,7 @@ func (r *egressRun) answered(res egress.SessionResponse, got egressReply) {
 	case http.StatusOK:
 		if got.err == nil && !res.Enabled {
 			wait := time.Duration(res.RetryAfterMs) * time.Millisecond
-			r.pause(min(max(wait, time.Minute), time.Hour), "服务器没有启用出口观测")
+			r.pause(min(max(wait, time.Minute), time.Hour), "服务器没有在记录出口 IP")
 			return
 		}
 		r.pause(egressOldServer, "服务器版本不支持出口观测")
