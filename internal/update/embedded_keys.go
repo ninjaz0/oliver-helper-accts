@@ -11,7 +11,7 @@ import (
 
 // A client carries the text of release_keys.txt, see BuiltinKeys. The lines can
 // be found in its program without running it.
-var embeddedKey = regexp.MustCompile(`(?:^|\n)([a-z]+ [A-Za-z0-9+/]{43}=)(?:\n|$)`)
+var embeddedKey = regexp.MustCompile(`(?:^|\n)[ \t]*([A-Za-z0-9_-]+)[ \t]+([A-Za-z0-9+/]{43}=)[ \t]*\r?(?:\n|$)`)
 
 func embeddedKeys(program []byte) []string {
 	found := map[string]bool{}
@@ -20,8 +20,8 @@ func embeddedKeys(program []byte) []string {
 		if m == nil {
 			break
 		}
-		found[string(program[m[2]:m[3]])] = true
-		program = program[m[3]:] // The end of this line may begin the next one.
+		found[string(program[m[2]:m[3]])+" "+string(program[m[4]:m[5]])] = true
+		program = program[m[5]:] // The end of this line may begin the next one.
 	}
 	return slices.Sorted(maps.Keys(found))
 }
