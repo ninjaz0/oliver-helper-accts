@@ -130,7 +130,13 @@ func TestSigningInOnAComputer(t *testing.T) {
 	}
 	admin("PUT", settings, map[string]any{"mode": "all"}, 400)
 	admin("PUT", settings, map[string]any{"rules": `{"submit":"("}`}, 400)
-	admin("PUT", settings, map[string]any{"mode": "test", "testers": []string{f.device.TenantID}}, 200)
+	insider := true
+	if err := f.store.UpdateTenant(f.device.TenantID, store.TenantInput{Name: "Insider", MaxDevices: 3, UserKind: "exclusive", Insider: &insider}, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	if set := admin("PUT", settings, map[string]any{"mode": "test"}, 200); set["mode"] != "test" || set["insiders"] != 1.0 {
+		t.Fatal(set["mode"], set["insiders"])
+	}
 	id := f.sell("plus")
 
 	// An old client is told to update, a new one to sign in.
