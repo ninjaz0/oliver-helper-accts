@@ -577,3 +577,36 @@ func TestStepsOfAnUpdateAreFew(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// A second installer starts in the gap between replacement and the health check.
+func TestSecondInstallerLeavesReadyAlone(t *testing.T) {
+	eachComputer(t, []string{"works"}, func(t *testing.T, replace bool, does string) {
+		c := newComputer(t, replace, does)
+		c.trouble = func(_ int, what string) string {
+			if what == "launch" {
+				other := c.in
+				other.step = func(_ string, do func() error) error { return do() }
+				other.launch = func(string, bool) (int, error) { t.Error("second installer launched the program"); return 0, nil }
+				_ = other.finish(oldBuild)
+				r, err := agent.ReadUpdateRecord(c.in.dir)
+				if err != nil || r == nil || r.Phase != agent.UpdateReady {
+					c.fail("second installer lost the handoff: %v", err)
+				}
+			}
+			return ""
+		}
+		c.update()
+		c.check(c.up, true)
+	})
+}
+
+func TestInstallerLockUnavailableBeforeExit(t *testing.T) {
+	c := newComputer(t, true, "works")
+	if err := os.Mkdir(filepath.Join(c.in.dir, "update-installer.lock"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	c.update()
+	if r, err := agent.ReadUpdateRecord(c.in.dir); err != nil || r != nil {
+		c.fail("handed over to an installer that cannot take its lock")
+	}
+}

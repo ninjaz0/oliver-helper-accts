@@ -153,11 +153,24 @@ func (in installer) start() error {
 	if is, err := agent.Fingerprint(from); err != nil || is != r.Original {
 		return errors.Join(errors.New("保留的旧版本已损坏"), err)
 	}
+	// Create and test the lock before the working program leaves.
+	release, err := agent.HoldInstaller(in.dir)
+	if err != nil {
+		return err
+	}
+	release()
 	return in.step("begin", func() error { return in.begin(programIn(from)) })
 }
 
 // finish is the whole work of the installer. build is the one of this program.
 func (in installer) finish(build int) error {
+	// A second installer must not claim or clear a ready record while the
+	// first waits for the new program, which needs the state lock itself.
+	release, err := agent.HoldInstaller(in.dir)
+	if err != nil {
+		return err
+	}
+	defer release()
 	r, err := agent.ReadUpdateRecord(in.dir)
 	if err != nil || r == nil || r.FromBuild != build || r.Phase != agent.UpdateReady && r.Phase != agent.UpdateUndo {
 		return errHandoff

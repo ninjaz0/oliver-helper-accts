@@ -233,6 +233,11 @@ type UpdateHealth struct {
 	Failed string `json:"failed,omitempty"` // that does not
 }
 
+// HoldInstaller serializes installers even while the application owns agent.lock.
+func HoldInstaller(dir string) (release func(), err error) {
+	return acquireFileLock(filepath.Join(dir, "update-installer.lock"))
+}
+
 // HoldTrial marks this process as the new program on trial for as long as it
 // lives. It fails while another one does. Unlike a process number, a lock cannot
 // be mistaken after a restart of the computer.
