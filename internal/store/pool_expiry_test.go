@@ -1,10 +1,8 @@
 package store
 
 import (
-	"database/sql"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -129,131 +127,6 @@ func findAccount(snap DashboardSnapshot, id string) *AccountSnapshot {
 	return nil
 }
 
-func TestLegacyTenantExpiryMigratesToTenantPools(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "legacy-pools.db")
-	rawDB, err := sql.Open("sqlite", dbPath+"?_pragma=foreign_keys(1)")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Pre-v1.2 layout: tenant-level expiry, tenant_pools without expiry, grants without standby.
-	legacyDDL := `
-CREATE TABLE tenants (
-    id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, key_hash TEXT UNIQUE NOT NULL,
-    status TEXT NOT NULL DEFAULT 'active', plan_name TEXT NOT NULL DEFAULT 'Standard',
-    max_devices INTEGER NOT NULL DEFAULT 10, max_shared_grants INTEGER NOT NULL DEFAULT 10, max_leases INTEGER NOT NULL DEFAULT 2,
-    expires_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
-);
-CREATE TABLE pools (id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, description TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
-CREATE TABLE tenant_pools (
-    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    pool_id TEXT NOT NULL REFERENCES pools(id) ON DELETE CASCADE,
-    PRIMARY KEY (tenant_id, pool_id)
-);
-CREATE TABLE accounts (
-    id TEXT PRIMARY KEY, label TEXT NOT NULL, email TEXT NOT NULL DEFAULT '', chatgpt_account_id TEXT NOT NULL DEFAULT '',
-    chatgpt_user_id TEXT NOT NULL DEFAULT '', org_id TEXT NOT NULL DEFAULT '', plan_type TEXT NOT NULL DEFAULT '',
-    mode TEXT NOT NULL DEFAULT 'idle', refresh_owner TEXT NOT NULL DEFAULT 'server', generation INTEGER NOT NULL DEFAULT 1,
-    proxy_url TEXT NOT NULL DEFAULT '', has_refresh_token INTEGER NOT NULL DEFAULT 0, max_shared INTEGER NOT NULL DEFAULT 5,
-    at_expires_at INTEGER NOT NULL DEFAULT 0, last_refresh_at INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '',
-    quota_json TEXT NOT NULL DEFAULT '', quota_updated_at INTEGER NOT NULL DEFAULT 0, enc_tokens BLOB NOT NULL,
-    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-);
-CREATE TABLE pool_accounts (
-    pool_id TEXT NOT NULL REFERENCES pools(id) ON DELETE CASCADE,
-    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-    PRIMARY KEY (pool_id, account_id)
-);
-CREATE TABLE devices (
-    id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE, name TEXT NOT NULL,
-    os TEXT NOT NULL DEFAULT '', arch TEXT NOT NULL DEFAULT '', hostname TEXT NOT NULL DEFAULT '',
-    app_info_json TEXT NOT NULL DEFAULT '{}', cert_fingerprint TEXT UNIQUE, status TEXT NOT NULL DEFAULT 'active',
-    last_seen_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
-);
-CREATE TABLE grants (
-    id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK(kind IN ('share','lease')),
-    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','returning','revoked','expired')),
-    starts_at INTEGER NOT NULL, ends_at INTEGER NOT NULL, last_ack_generation INTEGER NOT NULL DEFAULT 0,
-    last_push_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
-);
-`
-	if _, err := rawDB.Exec(legacyDDL); err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().Unix()
-	limit := now + 7*86400
-	v, _ := vault.New(make([]byte, 32))
-	encA, _ := v.Encrypt("acc_in", vault.TokenBundle{AccessToken: "at-in", RefreshToken: "rt-in"})
-	encB, _ := v.Encrypt("acc_out", vault.TokenBundle{AccessToken: "at-out", RefreshToken: "rt-out"})
-	for _, stmt := range []struct {
-		sql  string
-		args []any
-	}{
-		{`INSERT INTO tenants(id,name,key_hash,expires_at,created_at) VALUES('ten_limited','Limited','kh_1',?,?)`, []any{limit, now}},
-		{`INSERT INTO tenants(id,name,key_hash,expires_at,created_at) VALUES('ten_forever','Forever','kh_2',0,?)`, []any{now}},
-		{`INSERT INTO pools(id,name,created_at) VALUES('pool_a','A',?),('pool_b','B',?)`, []any{now, now}},
-		{`INSERT INTO tenant_pools(tenant_id,pool_id) VALUES('ten_limited','pool_a'),('ten_limited','pool_b'),('ten_forever','pool_a')`, nil},
-		{`INSERT INTO accounts(id,label,mode,has_refresh_token,enc_tokens,created_at,updated_at) VALUES('acc_in','In','shared',1,?,?,?)`, []any{encA, now, now}},
-		{`INSERT INTO accounts(id,label,mode,has_refresh_token,enc_tokens,created_at,updated_at) VALUES('acc_out','Out','shared',1,?,?,?)`, []any{encB, now, now}},
-		{`INSERT INTO pool_accounts(pool_id,account_id) VALUES('pool_a','acc_in')`, nil},
-		{`INSERT INTO devices(id,tenant_id,name,cert_fingerprint,created_at) VALUES('dev_l','ten_limited','Mac','fp_l',?)`, []any{now}},
-		{`INSERT INTO grants(id,tenant_id,account_id,device_id,kind,status,starts_at,ends_at,created_at) VALUES
-			('grt_in','ten_limited','acc_in','dev_l','share','active',?,?,?),
-			('grt_closed','ten_limited','acc_in','dev_l','share','expired',?,?,?)`, []any{now, now + 3600, now, now - 7200, now - 3600, now - 7200}},
-	} {
-		if _, err := rawDB.Exec(stmt.sql, stmt.args...); err != nil {
-			t.Fatal(err)
-		}
-	}
-	rawDB.Close()
-
-	st, err := Open(dbPath, v)
-	if err != nil {
-		t.Fatalf("legacy migration failed: %v", err)
-	}
-	poolExp := func(tenant, pool string) int64 {
-		var exp int64
-		if err := st.db.QueryRow(`SELECT expires_at FROM tenant_pools WHERE tenant_id=? AND pool_id=?`, tenant, pool).Scan(&exp); err != nil {
-			t.Fatal(err)
-		}
-		return exp
-	}
-	if poolExp("ten_limited", "pool_a") != limit || poolExp("ten_limited", "pool_b") != limit || poolExp("ten_forever", "pool_a") != 0 {
-		t.Fatalf("tenant expiry not moved onto pools: a=%d b=%d forever=%d", poolExp("ten_limited", "pool_a"), poolExp("ten_limited", "pool_b"), poolExp("ten_forever", "pool_a"))
-	}
-	var nonZero int
-	if err := st.db.QueryRow(`SELECT count(*) FROM tenants WHERE expires_at <> 0`).Scan(&nonZero); err != nil || nonZero != 0 {
-		t.Fatalf("tenants.expires_at must be cleared, got %d err=%v", nonZero, err)
-	}
-	var viaOpen, viaClosed bool
-	if err := st.db.QueryRow(`SELECT via_pool FROM grants WHERE id='grt_in'`).Scan(&viaOpen); err != nil || !viaOpen {
-		t.Fatalf("open pool grant must be marked via_pool, got %v err=%v", viaOpen, err)
-	}
-	if err := st.db.QueryRow(`SELECT via_pool FROM grants WHERE id='grt_closed'`).Scan(&viaClosed); err != nil || viaClosed {
-		t.Fatalf("closed grant must stay untouched, got %v err=%v", viaClosed, err)
-	}
-	// The migrated DB supports standby grants and the new columns.
-	g, _, err := st.CreateShareGrant("acc_out", "dev_l", "", 60, "platform")
-	if err != nil || g.Status != GrantStatusStandby || g.ViaPool {
-		t.Fatalf("cross-pool standby grant on migrated DB: %+v err=%v", g, err)
-	}
-	// Runs once: re-introducing a legacy tenant expiry is not migrated again.
-	if _, err := st.db.Exec(`UPDATE tenants SET expires_at=? WHERE id='ten_forever'`, limit); err != nil {
-		t.Fatal(err)
-	}
-	st.Close()
-	st, err = Open(dbPath, v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	if exp := poolExp("ten_forever", "pool_a"); exp != 0 {
-		t.Fatalf("migration must be idempotent, pool expiry became %d", exp)
-	}
-}
-
 func TestTenantWithoutValidPoolsStillSignsInAndBindsDevices(t *testing.T) {
 	f := newPoolFixture(t)
 	acc := f.account("Lonely", GrantShare)
@@ -291,8 +164,8 @@ func TestTenantWithoutValidPoolsStillSignsInAndBindsDevices(t *testing.T) {
 		if len(snap.Accounts) != 0 || len(snap.Pools) != 0 || len(snap.Tenants) != 1 || len(snap.Tenants[0].PoolIDs) != 0 {
 			t.Fatalf("%s: expired pools must hide accounts: accounts=%d pools=%d tenant=%+v", tc.name, len(snap.Accounts), len(snap.Pools), snap.Tenants)
 		}
-		if len(snap.Devices) != 2 || snap.Tenants[0].ExpiresAt != "" {
-			t.Fatalf("%s: devices must stay visible and tenant has no expiry: devices=%d expiresAt=%q (%s)", tc.name, len(snap.Devices), snap.Tenants[0].ExpiresAt, devCode)
+		if len(snap.Devices) != 2 {
+			t.Fatalf("%s: devices must stay visible: devices=%d (%s)", tc.name, len(snap.Devices), devCode)
 		}
 	}
 	snap, err := f.st.BuildSnapshot("tenant", lapsed, "", nil)

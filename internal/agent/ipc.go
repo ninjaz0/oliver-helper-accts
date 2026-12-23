@@ -149,7 +149,6 @@ type LocalSnapshot struct {
 	Homes            []HomeStatus               `json:"homes"`
 	AppInfo          store.AppInfo              `json:"appInfo"`
 	DesktopRunning   bool                       `json:"desktopRunning"`
-	DesktopHint      bool                       `json:"desktopHint"`
 	Logs             []LocalLogEntry            `json:"logs"`
 	TenantAccessMode string                     `json:"tenantAccessMode"` // single | pool_free | pool_managed
 	CanRequestSwap   bool                       `json:"canRequestSwap"`
@@ -193,12 +192,8 @@ func (s *LocalIPCServer) SocketPath() string { return s.socketPath }
 func (c *Core) newDaemon(gen uint64, serverURL string, hc *http.Client, bearerToken string, homes []string) *Daemon {
 	d := NewDaemon(serverURL, hc, c.stateDir, homes)
 	d.Writer.beforeWrite = c.beforeWrite
-	d.Desktop = c.Desktop
 	d.Now = c.Now
-	if !c.LegacyV1 {
-		d.Desktop = nil
-		d.pullV2 = make(chan struct{}, 1)
-	}
+	d.pullV2 = make(chan struct{}, 1)
 	d.BearerToken = bearerToken
 	d.PersonalStash = c.personalStash
 	d.OnEvent = func(ev DaemonEvent) {
@@ -214,7 +209,7 @@ func defaultServerURLFromEnv() string {
 	return DefaultServerURL
 }
 
-// The Customer Portal is served at the server root ("/portal/" redirects there).
+// The Customer Portal is served at the server root.
 func defaultPortalURLFromEnv() string {
 	if base := defaultServerURLFromEnv(); base != "" {
 		return base + "/"
@@ -263,10 +258,6 @@ func (c *Core) loadConfig() error {
 	c.cfg.UsageDedicatedHomes = dedicatedSubset(c.cfg.UsageDedicatedHomes, c.cfg.CodexHomes)
 	if c.cfg.DeviceName == "" {
 		c.cfg.DeviceName = c.configDefaults.DeviceName
-	}
-	// Migrate the legacy portal location to the root portal.
-	if base := strings.TrimRight(strings.TrimSpace(c.cfg.ServerURL), "/"); base != "" && c.cfg.PortalURL == base+"/portal/" {
-		c.cfg.PortalURL = base + "/"
 	}
 	return nil
 }
@@ -382,7 +373,7 @@ const ClientPresenceInterval = 15 * time.Second
 func (c *Core) localExecutionState() string {
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
-	if c.LegacyV1 || c.invalidLife {
+	if c.invalidLife {
 		return ""
 	}
 	if len(c.life.Conflicts) > 0 {
@@ -414,7 +405,7 @@ func (c *Core) refreshIdlePresence() {
 	defer c.lifeMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.LegacyV1 && !c.invalidLife && !c.upgradeRequired &&
+	if !c.invalidLife && !c.upgradeRequired &&
 		(c.connectionState == "disconnected" || c.connectionState == "reconnecting" || c.connectionState == "login_required") && c.isEnrolledLocked() {
 		c.triggerGrantsRefresh()
 	}
@@ -509,8 +500,7 @@ func effectiveSwapState(st RemoteSwapState) RemoteSwapState {
 }
 
 // applyRemoteProfileLocked merges non-empty profile fields returned by GET /agent/v1/state
-// into UIConfig. Missing fields from older servers never clear existing local values, and
-// mTLS devices keep their username unset so deviceName remains their primary label.
+// into UIConfig. Devices using mTLS keep their username unset so deviceName remains their primary label.
 func (c *Core) applyRemoteProfileLocked(authMode string, remote RemoteDeviceState) bool {
 	changed := false
 	if id := strings.TrimSpace(remote.DeviceID); id != "" && c.cfg.DeviceID != id {
@@ -607,7 +597,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 	defer c.lifeMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.LegacyV1 && remote.DeviceID != "" && remote.DeviceID != c.cfg.DeviceID {
+	if remote.DeviceID != "" && remote.DeviceID != c.cfg.DeviceID {
 		return false, none, errors.New("设备身份不匹配")
 	}
 	if c.identityGen != gen || reqSeq < c.appliedStateRefreshSeq || c.connectionState == "revoked" || c.authModeLocked() != authMode {
@@ -712,12 +702,10 @@ func (c *Core) handleDaemonEvent(gen uint64, ev DaemonEvent) {
 	case "offline_wiped":
 		c.appendLogLocked("offline_wiped", ev.Detail)
 	case "desktop_restarted":
-		c.desktopHint = false
 		if ev.Detail != "" {
 			c.appendLogLocked("desktop", ev.Detail)
 		}
 	case "desktop_restart_failed":
-		c.desktopHint = true
 		c.appendLogLocked("desktop", "自动重启桌面端失败，请手动重启")
 	case "grant":
 		c.appendLogLocked("grant", ev.Detail)
@@ -801,15 +789,13 @@ func (c *Core) refreshAfterLogin(ctx context.Context) {
 
 // startDaemonLocked requires s.opMu to be held.
 func (c *Core) startDaemonLocked() error {
-	if !c.LegacyV1 {
-		c.lifeMu.Lock()
-		c.mu.Lock()
-		resume := c.canResume(c.cfg)
-		c.mu.Unlock()
-		c.lifeMu.Unlock()
-		if !resume {
-			return nil
-		}
+	c.lifeMu.Lock()
+	c.mu.Lock()
+	resume := c.canResume(c.cfg)
+	c.mu.Unlock()
+	c.lifeMu.Unlock()
+	if !resume {
+		return nil
 	}
 	return c.startStream("")
 }
@@ -819,13 +805,11 @@ func (c *Core) startDaemonLocked() error {
 // goes on as well. It reports false if there is nothing to go on with. Requires
 // s.opMu to be held.
 func (c *Core) continueHosting() (bool, error) {
-	if !c.LegacyV1 {
-		c.lifeMu.Lock()
-		ok := c.permitted() && c.life.TargetGrant != nil
-		c.lifeMu.Unlock()
-		if !ok {
-			return false, nil
-		}
+	c.lifeMu.Lock()
+	ok := c.permitted() && c.life.TargetGrant != nil
+	c.lifeMu.Unlock()
+	if !ok {
+		return false, nil
 	}
 	return true, c.startStream("")
 }
@@ -868,12 +852,7 @@ func (c *Core) startStream(selected string) error {
 
 	go func() {
 		defer close(done)
-		var err error
-		if c.LegacyV1 {
-			err = d.Run(dctx)
-		} else {
-			err = c.runV2(dctx, d, selected, epoch)
-		}
+		err := c.runV2(dctx, d, selected, epoch)
 		if err != nil && dctx.Err() == nil {
 			c.mu.Lock()
 			sameIdentity := c.identityGen == gen
@@ -952,37 +931,6 @@ func (c *Core) stopDaemonLocked() {
 	}
 }
 
-// runVoluntaryReturnLocked requires s.opMu to be held.
-func (c *Core) runVoluntaryReturnLocked(ctx context.Context) error {
-	c.mu.Lock()
-	gen := c.identityGen
-	d := c.daemon
-	srvURL := c.cfg.ServerURL
-	running := c.daemonCancel != nil
-	var hc *http.Client
-	var bearerTok string
-	var hcErr error
-	if !running && c.isEnrolledLocked() {
-		hc, bearerTok, hcErr = c.buildClientLocked()
-	}
-	homes := DiscoverCodexHomes(c.cfg.CodexHomes)
-	c.mu.Unlock()
-
-	if d == nil || strings.TrimSpace(srvURL) == "" {
-		return errors.New("设备尚未登录")
-	}
-	if !running {
-		if hcErr != nil || hc == nil {
-			return errors.New("无法建立服务端连接，无法归还租约")
-		}
-		defer hc.CloseIdleConnections()
-		d = c.newDaemon(gen, srvURL, hc, bearerTok, homes)
-	}
-	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	return d.VoluntaryReturn(rctx)
-}
-
 // ProbeDesktopComponents bypasses the ten-minute cache without making
 // regular snapshots wait behind a user-requested CLI probe.
 func ProbeDesktopComponents() ([]ComponentView, string) {
@@ -1045,7 +993,6 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 	c.mu.Lock()
 	connState := c.connectionState
 	lastErr := c.lastError
-	desktopHint := c.desktopHint
 	logs := append([]LocalLogEntry{}, c.logs...)
 	authMode := c.authModeLocked()
 	confirmed := !c.unconfirmedServer
@@ -1117,7 +1064,6 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 		Homes:            homeStatuses,
 		AppInfo:          appInfo,
 		DesktopRunning:   appInfo.DesktopAppRunning,
-		DesktopHint:      desktopHint,
 		Logs:             logs,
 		TenantAccessMode: swapState.TenantAccessMode,
 		CanRequestSwap:   swapState.CanRequestSwap,
@@ -1203,17 +1149,6 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			return nil, err
 		}
 		return c.cardSigninCall(ctx, method, raw)
-
-	case "dismiss_desktop_hint":
-		if err := c.allowChange(method); err != nil {
-			return nil, err
-		}
-		c.mu.Lock()
-		c.desktopHint = false
-		c.mu.Unlock()
-		snap := c.Snapshot()
-		c.emit("snapshot", snap)
-		return snap, nil
 
 	case "export_diagnostics":
 		snap := c.Snapshot()
@@ -1377,10 +1312,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 
 		rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		var tenantID string
-		var tenant *string
-		if !c.LegacyV1 {
-			tenant = &tenantID
-		}
+		tenant := &tenantID
 		devID, tenantName, token, err := loginDevice(rctx, srvURL, hc, username, p.Password, name, homes, tenant)
 		cancel()
 		if err != nil {
@@ -1450,7 +1382,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		if InspectIdentity(c.identityPath).HasPendingRenew {
 			return nil, errRenewUnknown
 		}
-		if conditionalLogout && !c.LegacyV1 {
+		if conditionalLogout {
 			if c.daemon.CurrentState().Mode == store.GrantLease {
 				return nil, errors.New("请先归还独占租约")
 			}
@@ -1462,10 +1394,8 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 				return result, errors.New("清理或归还尚未完成")
 			}
 		}
-		if !c.LegacyV1 {
-			if err := c.clearChoice(); err != nil {
-				return nil, err
-			}
+		if err := c.clearChoice(); err != nil {
+			return nil, err
 		}
 		return c.handleLogoutOrResetLocked(ctx, true)
 
@@ -1538,10 +1468,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			return nil, err
 		}
 		var tenantID string
-		var tenant *string
-		if !c.LegacyV1 {
-			tenant = &tenantID
-		}
+		tenant := &tenantID
 		devID, tenantName, err := enrollDevice(rctx, p.ServerURL, hc, code, name, homes, tenant)
 		cancel()
 		if err != nil {
@@ -1591,35 +1518,27 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		return snap, nil
 
 	case "connect":
-		if !c.LegacyV1 {
-			var p ConnectParams
-			if len(raw) != 0 && json.Unmarshal(raw, &p) != nil {
-				return nil, errors.New("参数格式无效")
-			}
-			if p.GrantID != "" {
-				// A start is never consent to return or replace an existing lease.
-				c.mu.Lock()
-				d := c.daemon
-				disconnected := c.connectionState == "disconnected"
-				c.mu.Unlock()
-				if !disconnected {
-					return c.Snapshot(), nil
-				}
-				if cur := d.CurrentState(); cur.Mode == store.GrantLease && cur.GrantID != "" && cur.GrantID != p.GrantID {
-					return nil, errors.New("请先归还当前账号")
-				}
-				if err := c.checkCloudGrant(ctx, p.GrantID); err != nil {
-					return nil, err
-				}
-			}
-			return c.selectCloud(p.GrantID)
+		var p ConnectParams
+		if len(raw) != 0 && json.Unmarshal(raw, &p) != nil {
+			return nil, errors.New("参数格式无效")
 		}
-		if err := c.startDaemonLocked(); err != nil {
-			return nil, err
+		if p.GrantID != "" {
+			// A start is never consent to return or replace an existing lease.
+			c.mu.Lock()
+			d := c.daemon
+			disconnected := c.connectionState == "disconnected"
+			c.mu.Unlock()
+			if !disconnected {
+				return c.Snapshot(), nil
+			}
+			if cur := d.CurrentState(); cur.Mode == store.GrantLease && cur.GrantID != "" && cur.GrantID != p.GrantID {
+				return nil, errors.New("请先归还当前账号")
+			}
+			if err := c.checkCloudGrant(ctx, p.GrantID); err != nil {
+				return nil, err
+			}
 		}
-		snap := c.Snapshot()
-		c.emit("snapshot", snap)
-		return snap, nil
+		return c.selectCloud(p.GrantID)
 
 	case "prepare_shutdown":
 		if c.HostMode == "background" {
@@ -1656,23 +1575,14 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		if d == nil || !enrolled {
 			return nil, errors.New("请先登录")
 		}
-		if !c.LegacyV1 {
-			c.lifeMu.Lock()
-			if c.confirm != nil && c.confirm.valid(c.clock()) && c.permitted() {
-				select {
-				case d.pullV2 <- struct{}{}:
-				default:
-				}
+		c.lifeMu.Lock()
+		if c.confirm != nil && c.confirm.valid(c.clock()) && c.permitted() {
+			select {
+			case d.pullV2 <- struct{}{}:
+			default:
 			}
-			c.lifeMu.Unlock()
-		} else if d.TriggerPullNow() {
-			changed, _ := c.refreshCloudGrants(ctx)
-			snap := c.Snapshot()
-			if changed {
-				c.emit("snapshot", snap)
-			}
-			return snap, nil
 		}
+		c.lifeMu.Unlock()
 		if changed, err := c.refreshCloudGrants(ctx); err != nil {
 			if changed {
 				c.emit("snapshot", c.Snapshot())
@@ -1723,19 +1633,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		return c.handleRequestSwap(ctx, raw)
 
 	case "voluntary_return":
-		if !c.LegacyV1 {
-			return c.returnCurrent(ctx)
-		}
-		err := c.runVoluntaryReturnLocked(ctx)
-		if err == nil {
-			_, _ = c.refreshCloudGrants(ctx)
-		}
-		snap := c.Snapshot()
-		c.emit("snapshot", snap)
-		if err != nil {
-			return nil, err
-		}
-		return snap, nil
+		return c.returnCurrent(ctx)
 
 	case "renew_cert":
 		c.lifeMu.Lock()
@@ -1799,10 +1697,8 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		if (cur.Mode == store.GrantLease && cur.GrantID != "") || hasPending {
 			return nil, errors.New("当前为独占租约，请先归还以确保凭据不丢失")
 		}
-		if !c.LegacyV1 {
-			if err := c.clearChoice(); err != nil {
-				return nil, err
-			}
+		if err := c.clearChoice(); err != nil {
+			return nil, err
 		}
 		pausedRemote := true
 		if enrolled && srvURL != "" && cur.GrantID != "" && cur.Mode == store.GrantShare {
@@ -1875,10 +1771,8 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		if err := c.lockNewHomes(homes); err != nil {
 			return nil, err
 		}
-		if !c.LegacyV1 {
-			if err := c.prepareShutdownLocked(true); err != nil {
-				return nil, err
-			}
+		if err := c.prepareShutdownLocked(true); err != nil {
+			return nil, err
 		}
 		// Restore any removed secondary homes that still hold managed Mode A credentials.
 		for _, oldH := range oldHomes {
@@ -1903,50 +1797,48 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		c.syncUsageOptionsLocked()
 		c.mu.Unlock()
 		if err != nil {
-			if wasRunning && !c.LegacyV1 {
+			if wasRunning {
 				return nil, errors.New("目录未保存，托管已停止。请检查磁盘和权限，再到账号页重新开启托管")
 			}
 			return nil, errors.New("目录保存失败，请检查磁盘和权限")
 		}
-		if !c.LegacyV1 {
-			c.lifeMu.Lock()
-			previousLife := c.life
-			previousLife.Baselines = maps.Clone(c.life.Baselines)
-			previousLife.Conflicts = maps.Clone(c.life.Conflicts)
-			c.life.Epoch++
-			for _, h := range oldHomes {
-				if !slices.Contains(homes, h) {
-					delete(c.life.Baselines, h)
-				}
+		c.lifeMu.Lock()
+		previousLife := c.life
+		previousLife.Baselines = maps.Clone(c.life.Baselines)
+		previousLife.Conflicts = maps.Clone(c.life.Conflicts)
+		c.life.Epoch++
+		for _, h := range oldHomes {
+			if !slices.Contains(homes, h) {
+				delete(c.life.Baselines, h)
 			}
-			for _, h := range homes {
-				if _, exists := c.life.Baselines[h]; !exists {
-					a, b, e := readHome(h)
-					if e != nil {
-						err = c.conflict(h, changedLogin)
-						break
-					}
-					c.life.Baselines[h] = baseline(a, b)
-				}
-			}
-			if err == nil {
-				err = c.saveLife()
-			}
-			if err != nil {
-				c.life = previousLife
-				c.mu.Lock()
-				c.cfg.CodexHomes, c.cfg.UsageDedicatedHomes = prevHomes, prevDedicated
-				c.syncUsageOptionsLocked()
-				rollback := c.saveConfigLocked()
-				c.mu.Unlock()
-				c.lifeMu.Unlock()
-				if rollback != nil {
-					return nil, errors.New("目录配置恢复失败，托管已停止。请重启核对目录后到账号页重新开启托管")
-				}
-				return nil, errors.New("目录变更未完成，托管已停止。请核对目录后到账号页重新开启托管")
-			}
-			c.lifeMu.Unlock()
 		}
+		for _, h := range homes {
+			if _, exists := c.life.Baselines[h]; !exists {
+				a, b, e := readHome(h)
+				if e != nil {
+					err = c.conflict(h, changedLogin)
+					break
+				}
+				c.life.Baselines[h] = baseline(a, b)
+			}
+		}
+		if err == nil {
+			err = c.saveLife()
+		}
+		if err != nil {
+			c.life = previousLife
+			c.mu.Lock()
+			c.cfg.CodexHomes, c.cfg.UsageDedicatedHomes = prevHomes, prevDedicated
+			c.syncUsageOptionsLocked()
+			rollback := c.saveConfigLocked()
+			c.mu.Unlock()
+			c.lifeMu.Unlock()
+			if rollback != nil {
+				return nil, errors.New("目录配置恢复失败，托管已停止。请重启核对目录后到账号页重新开启托管")
+			}
+			return nil, errors.New("目录变更未完成，托管已停止。请核对目录后到账号页重新开启托管")
+		}
+		c.lifeMu.Unlock()
 		started := false
 		if wasRunning {
 			started, err = c.continueHosting()
@@ -2035,10 +1927,8 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		return snap, nil
 
 	case "reset_identity":
-		if !c.LegacyV1 {
-			if err := c.clearChoice(); err != nil {
-				return nil, err
-			}
+		if err := c.clearChoice(); err != nil {
+			return nil, err
 		}
 		return c.handleLogoutOrResetLocked(ctx, false)
 
@@ -2202,7 +2092,7 @@ func (c *Core) switchAccount(ctx context.Context, raw json.RawMessage) (any, err
 		return nil, err
 	}
 	w := NewCodexWriter(homes, c.stateDir)
-	cur, hasPending, _, _ := d.LocalRuntimeInfo()
+	cur := d.CurrentState()
 
 	// Step 0: Pre-validate target BEFORE returning any active Mode B lease!
 	switch p.Source {
@@ -2225,163 +2115,83 @@ func (c *Core) switchAccount(ctx context.Context, raw json.RawMessage) (any, err
 		}
 	}
 
-	if !c.LegacyV1 {
-		if p.Source == "personal" && c.personalStash.list(w).ActiveID == p.ID && cur.GrantID == "" {
+	if p.Source == "personal" && c.personalStash.list(w).ActiveID == p.ID && cur.GrantID == "" {
+		return c.Snapshot(), nil
+	}
+	if p.Source == "cloud" && cur.GrantID == p.ID && !cur.OfflineWiped && !cur.Returning {
+		c.lifeMu.Lock()
+		live := c.confirm != nil && c.confirm.valid(c.clock()) && c.permitted()
+		c.lifeMu.Unlock()
+		if live {
 			return c.Snapshot(), nil
 		}
-		if p.Source == "cloud" && cur.GrantID == p.ID && !cur.OfflineWiped && !cur.Returning {
-			c.lifeMu.Lock()
-			live := c.confirm != nil && c.confirm.valid(c.clock()) && c.permitted()
-			c.lifeMu.Unlock()
-			if live {
-				return c.Snapshot(), nil
-			}
-		}
-		if cur.Mode == "lease" && cur.GrantID != p.ID {
-			if _, err := c.returnCurrent(ctx); err != nil {
-				if errors.Is(err, errDesktopBusy) {
-					c.lifeMu.Lock()
-					if p.Source == "personal" {
-						c.desk.personal = p.ID
-					} else {
-						c.desk.cloud = p.ID
-					}
-					c.lifeMu.Unlock()
-				}
-				return nil, err
-			}
-		}
-		if p.Source == "cloud" {
-			return c.selectCloud(p.ID)
-		}
-		// Pause further pushes first. Complete the remote request before
-		// touching the desktop, so a slow request cannot cause two restarts.
-		c.stopDaemonLocked()
-		cur, hasPending, _, _ = d.LocalRuntimeInfo()
 	}
-	// Step 1: Never leave an active/returning Mode B lease without completing two-phase return first.
-	if c.LegacyV1 && ((cur.Mode == store.GrantLease && cur.GrantID != "") || hasPending) {
-		if p.Source == "cloud" && p.ID == cur.GrantID && !cur.Returning && !hasPending {
-			return c.Snapshot(), nil
-		}
-		if err := c.runVoluntaryReturnLocked(ctx); err != nil {
-			snap := c.Snapshot()
-			c.emit("snapshot", snap)
-			return nil, fmt.Errorf("归还当前独占租约失败，已中止切换: %w", err)
-		}
-		cur, hasPending, _, _ = d.LocalRuntimeInfo()
-	}
-
-	// Step 2: Execute target switch cleanly.
-	switch p.Source {
-	case "cloud":
-		// Preserve any live unmanaged personal login before cloud takeover.
-		_, _ = c.syncPersonalWith(w, cur, hasPending)
-		if err := d.SetPausedCloud(false); err != nil {
-			return nil, err
-		}
-
-		c.mu.Lock()
-		hc, _, err := c.buildClientLocked()
-		c.mu.Unlock()
-		if err != nil {
-			return nil, err
-		}
-		defer hc.CloseIdleConnections()
-
-		rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		activeID, pushed, grants, err := SwitchRemoteGrant(rctx, srvURL, hc, p.ID)
-		cancel()
-		if err != nil {
-			return nil, err
-		}
-		c.mu.Lock()
-		c.cloudGrants = grants
-		c.mu.Unlock()
-
-		if activeID != p.ID {
-			return nil, errors.New("服务端未激活目标账号，请重试")
-		}
-		applied := false
-		dl := time.Now().Add(4 * time.Second)
-		for time.Now().Before(dl) {
-			if d.CurrentState().GrantID == p.ID {
-				applied = true
-				break
-			}
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(30 * time.Millisecond):
-			}
-		}
-		if !applied {
-			snap := c.Snapshot()
-			c.emit("snapshot", snap)
-			if !pushed {
-				return nil, errors.New("服务端已切换，设备当前离线，上线后将自动同步")
-			}
-			return nil, errors.New("服务端已切换，但本地尚未收到推送，请稍后刷新")
-		}
-
-		c.mu.Lock()
-		c.appendLogLocked("switch", "已切换至云端账号")
-		c.mu.Unlock()
-
-	case "personal":
-		pausedRemote := true
-		if enrolled && srvURL != "" && cur.GrantID != "" && cur.Mode == store.GrantShare {
-			pausedRemote = false
-			c.mu.Lock()
-			hc, _, hcErr := c.buildClientLocked()
-			c.mu.Unlock()
-			if hcErr == nil {
-				rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-				_, _, grants, swErr := SwitchRemoteGrant(rctx, srvURL, hc, "")
-				cancel()
-				hc.CloseIdleConnections()
-				if swErr == nil {
-					pausedRemote = true
-					c.mu.Lock()
-					c.cloudGrants = grants
-					c.mu.Unlock()
-				} else if strings.Contains(swErr.Error(), "独占租约") {
-					// A concurrent Mode B lease arrived while pausing: abort immediately!
-					return nil, swErr
-				}
-			}
-		}
-		// Atomically verify on actor that no Mode B lease arrived concurrently, stop running
-		// desktop apps, clear Mode A share state, write personal slot, and relaunch desktop apps.
-		var meta PersonalSlotMeta
-		var err error
-		if c.LegacyV1 {
-			meta, err = d.SwitchToPersonal(c.personalStash, w, p.ID, !pausedRemote)
-		} else {
-			if e := c.clearChoice(); e != nil {
-				if errors.Is(e, errDesktopBusy) {
-					c.lifeMu.Lock()
+	if cur.Mode == "lease" && cur.GrantID != p.ID {
+		if _, err := c.returnCurrent(ctx); err != nil {
+			if errors.Is(err, errDesktopBusy) {
+				c.lifeMu.Lock()
+				if p.Source == "personal" {
 					c.desk.personal = p.ID
-					c.lifeMu.Unlock()
+				} else {
+					c.desk.cloud = p.ID
 				}
-				return nil, e
+				c.lifeMu.Unlock()
 			}
-			meta, err = c.switchPersonal(ctx, d, w, p.ID, !pausedRemote)
-		}
-		if err != nil {
 			return nil, err
 		}
-		label := meta.Email
-		if label == "" {
-			label = "本机账号"
-		}
-		c.mu.Lock()
-		c.appendLogLocked("switch", fmt.Sprintf("已切换至本机账号 (%s)", label))
-		c.mu.Unlock()
 	}
+	if p.Source == "cloud" {
+		return c.selectCloud(p.ID)
+	}
+	// Pause further pushes first. Complete the remote request before
+	// touching the desktop, so a slow request cannot cause two restarts.
+	c.stopDaemonLocked()
+	cur = d.CurrentState()
+	pausedRemote := true
+	if enrolled && srvURL != "" && cur.GrantID != "" && cur.Mode == store.GrantShare {
+		pausedRemote = false
+		c.mu.Lock()
+		hc, _, hcErr := c.buildClientLocked()
+		c.mu.Unlock()
+		if hcErr == nil {
+			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			_, _, grants, swErr := SwitchRemoteGrant(rctx, srvURL, hc, "")
+			cancel()
+			hc.CloseIdleConnections()
+			if swErr == nil {
+				pausedRemote = true
+				c.mu.Lock()
+				c.cloudGrants = grants
+				c.mu.Unlock()
+			} else if strings.Contains(swErr.Error(), "独占租约") {
+				// A concurrent Mode B lease arrived while pausing: abort immediately!
+				return nil, swErr
+			}
+		}
+	}
+	// Atomically verify on actor that no Mode B lease arrived concurrently, stop running
+	// desktop apps, clear Mode A share state, write personal slot, and relaunch desktop apps.
+	if e := c.clearChoice(); e != nil {
+		if errors.Is(e, errDesktopBusy) {
+			c.lifeMu.Lock()
+			c.desk.personal = p.ID
+			c.lifeMu.Unlock()
+		}
+		return nil, e
+	}
+	meta, err := c.switchPersonal(ctx, d, w, p.ID, !pausedRemote)
+	if err != nil {
+		return nil, err
+	}
+	label := meta.Email
+	if label == "" {
+		label = "本机账号"
+	}
+	c.mu.Lock()
+	c.appendLogLocked("switch", fmt.Sprintf("已切换至本机账号 (%s)", label))
+	c.mu.Unlock()
 
 	snap := c.Snapshot()
 	c.emit("snapshot", snap)
 	return snap, nil
-
 }

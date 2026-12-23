@@ -26,7 +26,7 @@ func TestRadarRefreshAndPersonalAllowance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, PoolIDs: []string{pool}}, "platform"); err != nil {
+	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, Pools: []store.TenantPoolInput{{PoolID: pool}}}, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC().Format(time.RFC3339)

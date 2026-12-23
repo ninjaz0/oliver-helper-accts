@@ -39,7 +39,7 @@ var CoreMethods = []string{
 	"stop_hosting_if_match", "retry_pending_return_if_match", "update_preferences_if_match",
 	"get_snapshot",
 	"prepare_update", "set_update_lock",
-	"dismiss_desktop_hint", "retry_desktop",
+	"retry_desktop",
 	"export_diagnostics", "retry_crash_report", "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report", "get_report_outbox", "delete_queued_report",
 	"login", "login_at_server", "logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match",
 	"logout",
@@ -91,14 +91,11 @@ type Core struct {
 	usageEvidence         agentusage.Evidence
 	usageChangingIdentity atomic.Bool
 
-	reports    Reporter
-	reportWake chan struct{}
-	// Set before Run. LegacyV1 is an explicit compatibility opt-in, never
-	// inferred from enrollment, UI preferences or a failed v2 handshake.
+	reports                      Reporter
+	reportWake                   chan struct{}
 	HostMode                     string
 	SystemLaunch                 bool
 	stopping                     atomic.Bool
-	LegacyV1                     bool
 	beforeWrite                  func(string) error // tests only
 	leaseGone                    bool
 	keepLogin                    bool // an explicit CLI restore, see releaseKept
@@ -157,7 +154,6 @@ type Core struct {
 	appliedStateRefreshSeq uint64
 	connectionState        string
 	lastError              string
-	desktopHint            bool
 	cloudGrants            []store.DeviceGrantView
 	budgets                []RemoteBudget
 	budgetCleanup          []budgetCleanup
@@ -341,7 +337,7 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 
 	c.mu.Lock()
 	c.initUsageLocked()
-	shouldStart := !c.invalidLife && c.isEnrolledLocked() && (c.LegacyV1 || c.canResume(c.cfg))
+	shouldStart := !c.invalidLife && c.isEnrolledLocked() && c.canResume(c.cfg)
 	c.mu.Unlock()
 
 	// Capture any pre-existing personal login BEFORE the cloud daemon can push over auth.json.

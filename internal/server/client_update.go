@@ -186,7 +186,6 @@ func (s *Server) registerClientUpdateRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/admin/client-updates", s.requireAuth(true, s.handleClientUpdates))
 	mux.HandleFunc("POST /api/admin/client-updates/push", s.requireFresh(s.handleClientPush))
 	mux.HandleFunc("POST /api/admin/client-updates/hold", s.requireFresh(s.handleClientHold))
-	mux.HandleFunc("PUT /api/admin/client-updates/legacy", s.requireFresh(s.handleClientLegacy))
 }
 
 func (s *Server) handleSignedRelease(w http.ResponseWriter, r *http.Request) {
@@ -249,10 +248,6 @@ func (s *Server) handleReleasePolicy(w http.ResponseWriter, r *http.Request) {
 func (s *Server) refuseOutdated(w http.ResponseWriter, r *http.Request, tenant, device string) bool {
 	build := clientBuild(r)
 	if build == 0 {
-		c, err := s.store.ClientUpdates()
-		if err != nil || !c.BlockLegacy {
-			return false
-		}
 		writeErr(w, http.StatusUpgradeRequired, legacyRefused)
 		return true
 	}
@@ -289,17 +284,12 @@ func (s *Server) RunClientUpdates(ctx context.Context) {
 }
 
 func (s *Server) EndOutdatedClients() {
-	c, err := s.store.ClientUpdates()
-	if err != nil || c.All == 0 && c.Test == 0 && !c.BlockLegacy {
-		return
-	}
 	for _, id := range s.hub.Hosting() {
 		d, err := s.store.ClientDevice(id)
 		if err != nil {
 			continue
 		}
-		legacy := d.Build == 0 && c.BlockLegacy
-		if legacy || d.Build > 0 && s.outdated(d.TenantID, id, d.Build, updateDeadline) {
+		if d.Build == 0 || s.outdated(d.TenantID, id, d.Build, updateDeadline) {
 			s.hub.DisconnectWithCode(id, websocket.StatusTryAgainLater, "client update required", nil)
 		}
 	}
@@ -481,18 +471,4 @@ func (s *Server) handleClientPush(w http.ResponseWriter, r *http.Request, a auth
 
 func (s *Server) handleClientHold(w http.ResponseWriter, r *http.Request, a authCtx) {
 	s.clientUpdateDone(w, r, a, s.store.HoldClientUpdate("管理员暂停", a.actor()))
-}
-
-func (s *Server) handleClientLegacy(w http.ResponseWriter, r *http.Request, a authCtx) {
-	var body struct {
-		Blocked *bool `json:"blocked"`
-	}
-	if !decodeStrictJSON(w, r, &body, "请检查设置") {
-		return
-	}
-	if body.Blocked == nil {
-		writeStoreErr(w, store.ErrInvalid)
-		return
-	}
-	s.clientUpdateDone(w, r, a, s.store.BlockLegacyClients(*body.Blocked, a.actor()))
 }

@@ -164,9 +164,9 @@ func (s *Server) handleLoginLookup(w http.ResponseWriter, r *http.Request, a aut
 	reply.write(w)
 }
 
-func (s *Server) loginProgress(method string, cancel bool) func(http.ResponseWriter, *http.Request, authCtx) {
+func (s *Server) loginProgress(cancel bool) func(http.ResponseWriter, *http.Request, authCtx) {
 	return func(w http.ResponseWriter, r *http.Request, a authCtx) {
-		if cancel && method == "" && r.ContentLength != 0 {
+		if cancel && r.ContentLength != 0 {
 			var empty *struct{}
 			if !decodeStrict(w, r, &empty, "取消授权只需提交空对象", 1024) {
 				return
@@ -178,7 +178,7 @@ func (s *Server) loginProgress(method string, cancel bool) func(http.ResponseWri
 		}
 		m := s.flows
 		m.mu.Lock()
-		f := m.ownedLocked(r.PathValue("flowId"), a.session, method)
+		f := m.ownedLocked(r.PathValue("flowId"), a.session, "")
 		if f == nil {
 			m.mu.Unlock()
 			missingFlow().write(w)
@@ -197,18 +197,6 @@ func (s *Server) loginProgress(method string, cancel bool) func(http.ResponseWri
 					out["reason"] = "already_processing"
 				}
 			}
-		} else if method == deviceMethod {
-			// Preserve the original device client’s status vocabulary.
-			switch f.status {
-			case "completing", "starting":
-				out["status"] = "pending"
-			case "expired":
-				out["status"] = "failed"
-			case "pending":
-				out["userCode"], out["verificationUrl"] = f.userCode, f.verificationURL
-			}
-			out["email"], out["planType"] = f.email, f.plan
-			out["accountId"], out["error"] = f.accountID, f.message
 		}
 		m.mu.Unlock()
 		writeJSON(w, code, out)

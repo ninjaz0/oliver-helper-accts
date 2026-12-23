@@ -106,9 +106,7 @@ func TestExclusiveIntakeValidationAndIsolation(t *testing.T) {
 	if _, _, _, err = s.UpsertAccount(AccountUpsertInput{Email: "DEMO@example.test"}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("legacy flow bypass %v", err)
 	}
-	if err = s.DiscardExclusiveDraft(id, "platform"); err != nil {
-		t.Fatal(err)
-	}
+	deleteForTest(t, s, id)
 	if _, _, _, err = s.UpsertAccount(AccountUpsertInput{Email: "DEMO@example.test"}); err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +183,7 @@ func TestExclusiveAllocationFreshnessScopeAndExpiry(t *testing.T) {
 	s.SetClock(func() time.Time { return now })
 	u, v := exclusiveUser(t, s, "alice"), exclusiveUser(t, s, "bob")
 	a, in := newExclusiveTest(t, s, "alice@example.test")
-	if err := s.AssignExclusive(a.ID, u, "x", "platform"); !errors.Is(err, ErrConflict) {
+	if err := s.AssignExclusive(a.ID, u, "platform"); !errors.Is(err, ErrConflict) {
 		t.Fatal("assigned draft")
 	}
 	bad := in
@@ -203,9 +201,6 @@ func TestExclusiveAllocationFreshnessScopeAndExpiry(t *testing.T) {
 	}
 	if err := s.SaveExclusiveLogin(a.ID, 0, in); !errors.Is(err, ErrConflict) {
 		t.Fatal("replayed completion", err)
-	}
-	if err := s.DiscardExclusiveDraft(a.ID, "platform"); !errors.Is(err, ErrConflict) {
-		t.Fatal("deleted authorized record", err)
 	}
 	if err := s.CheckAccountImport(AccountUpsertInput{Bundle: vault.TokenBundle{RefreshToken: in.Bundle.RefreshToken}}); !errors.Is(err, ErrConflict) {
 		t.Fatal("forced import could rotate another account", err)
@@ -241,7 +236,7 @@ func TestExclusiveAllocationFreshnessScopeAndExpiry(t *testing.T) {
 	}
 	// An access token that lapsed has to be renewed first.
 	now = now.Add(2 * time.Hour)
-	if err := s.AssignExclusive(a.ID, u, "", "platform"); !errors.Is(err, ErrConflict) || loadExclusiveTest(t, s, a.ID).Status != "renewing" {
+	if err := s.AssignExclusive(a.ID, u, "platform"); !errors.Is(err, ErrConflict) || loadExclusiveTest(t, s, a.ID).Status != "renewing" {
 		t.Fatal("assigned a lapsed login")
 	}
 	now = now.Add(-2 * time.Hour)
@@ -257,7 +252,7 @@ func TestExclusiveAllocationFreshnessScopeAndExpiry(t *testing.T) {
 	var wg sync.WaitGroup
 	for _, tenant := range []string{u, v} {
 		wg.Go(func() {
-			err := s.AssignExclusive(a.ID, tenant, next.SampleID, "platform")
+			err := s.AssignExclusive(a.ID, tenant, "platform")
 			if err == nil {
 				success.Add(1)
 			} else if !errors.Is(err, ErrConflict) {
@@ -273,7 +268,7 @@ func TestExclusiveAllocationFreshnessScopeAndExpiry(t *testing.T) {
 	if owner == v {
 		u, v = v, u
 	}
-	if err := s.AssignExclusive(a.ID, u, next.SampleID, "platform"); err != nil {
+	if err := s.AssignExclusive(a.ID, u, "platform"); err != nil {
 		t.Fatal("idempotent retry", err)
 	}
 	count := func(user string, expected int) {
@@ -301,11 +296,11 @@ func TestExclusiveAllocationFreshnessScopeAndExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	update := TenantInput{Name: "renamed", MaxDevices: 3, MaxSharedGrants: 1, PoolIDs: []string{pool}}
+	update := TenantInput{Name: "renamed", MaxDevices: 3, MaxSharedGrants: 1, Pools: []TenantPoolInput{{PoolID: pool}}}
 	if err := s.UpdateTenant(u, update, "platform"); !errors.Is(err, ErrConflict) {
 		t.Fatal("pool added to exclusive user", err)
 	}
-	update.PoolIDs = nil
+	update.Pools = nil
 	admin := true
 	update.IsAdmin = &admin
 	if err := s.UpdateTenant(u, update, "platform"); !errors.Is(err, ErrConflict) {
@@ -332,7 +327,7 @@ func TestExclusiveAllocationFreshnessScopeAndExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = now.Add(time.Minute)
-	if err := s.AssignExclusive(second.ID, u, loadExclusiveTest(t, s, second.ID).SampleID, "platform"); err != nil {
+	if err := s.AssignExclusive(second.ID, u, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	count(u, 2)
@@ -377,7 +372,7 @@ func TestExclusiveAssignedResetAndNextProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	a = loadExclusiveTest(t, s, a.ID)
-	if err := s.AssignExclusive(a.ID, u, a.SampleID, "platform"); err != nil {
+	if err := s.AssignExclusive(a.ID, u, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	due := func(want int) {

@@ -173,10 +173,6 @@ func (s *Server) endBrowserSession(hash string) error {
 	return nil
 }
 
-func (m *flowManager) cancelTarget(target loginTarget) {
-	m.invalidate("target_changed", func(f *loginFlow) bool { return f.target == target })
-}
-
 func (m *flowManager) ownedLocked(id, session, method string) *loginFlow {
 	f := m.byID[id]
 	if f == nil || f.request.session != session || (method != "" && f.method != method) {

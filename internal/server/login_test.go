@@ -584,8 +584,8 @@ func TestLoginPoolDeviceAndConcurrentImport(t *testing.T) {
 	}
 	device := exclusiveRequest(t, f, "POST", poolLogin+"/device/start", adminLogin, map[string]any{"requestId": "device"}, 200)
 	id := device["flowId"].(string)
-	exclusiveRequest(t, f, "GET", poolLogin+"/device/"+id, "other-admin", nil, 404)
-	exclusiveRequest(t, f, "POST", poolLogin+"/device/"+id+"/cancel", "other-admin", nil, 404)
+	exclusiveRequest(t, f, "GET", flowPath+id, "other-admin", nil, 404)
+	exclusiveRequest(t, f, "POST", flowPath+id+"/cancel", "other-admin", map[string]any{}, 404)
 	for range 3 {
 		loginStatus(t, f, id, "pending")
 	}
@@ -605,7 +605,7 @@ func TestLoginPoolDeviceAndConcurrentImport(t *testing.T) {
 		t.Fatal("multiple or failed rotations", status)
 	}
 	flow := exclusiveRequest(t, f, "POST", poolLogin+"/pkce/start", adminLogin, map[string]any{"reauthAccountId": account}, 200)
-	exclusiveRequest(t, f, "DELETE", "/api/accounts/"+account, adminLogin, nil, 200)
+	confirmFixtureDeletion(t, f, account, adminLogin)
 	loginStatus(t, f, flow["flowId"], "cancelled")
 	exclusiveRequest(t, f, "POST", poolLogin+"/pkce/complete", adminLogin, loginCallback(t, flow), 409)
 }

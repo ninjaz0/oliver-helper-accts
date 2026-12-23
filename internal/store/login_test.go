@@ -104,9 +104,7 @@ func TestLoginGuardPreventsStalePoolReplacement(t *testing.T) {
 		}
 	}
 	guard = NewLoginGuard("owner", a)
-	if err := st.DeleteAccount(id, "platform"); err != nil {
-		t.Fatal(err)
-	}
+	deleteForTest(t, st, id)
 	if _, _, _, err = st.UpsertAccount(in); !errors.Is(err, ErrAccountDeleted) {
 		t.Fatal("deleted account accepted by LoginGuard", err)
 	}

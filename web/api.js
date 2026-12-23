@@ -243,11 +243,8 @@ export const api = {
   clientUpdates: (opts) => request('GET', '/api/admin/client-updates', undefined, opts),
   pushClientUpdate: (build, to, untested = false) => request('POST', '/api/admin/client-updates/push', { build, to, untested }),
   holdClientUpdate: () => request('POST', '/api/admin/client-updates/hold', {}),
-  blockLegacyClients: (blocked) => request('PUT', '/api/admin/client-updates/legacy', { blocked }),
   assignExclusive: (id, tenantId) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/assign`, { tenantId }),
   startDeviceLogin: (payload, opts) => request('POST', '/api/accounts/login/device/start', payload, opts),
-  pollDeviceLogin: (flowId, opts) => request('GET', `/api/accounts/login/device/${encodeURIComponent(flowId)}`, undefined, opts),
-  cancelDeviceLogin: (flowId, opts) => request('POST', `/api/accounts/login/device/${encodeURIComponent(flowId)}/cancel`, {}, opts),
   startPKCE: (payload, opts) => request('POST', '/api/accounts/login/pkce/start', payload, opts),
   completePKCE: (payload, opts) => request('POST', '/api/accounts/login/pkce/complete', payload, opts),
   importAccounts: (payload, opts) => request('POST', '/api/accounts/import', payload, opts),
@@ -275,9 +272,7 @@ export const api = {
 
   // Grants & Leases
   createGrant: (payload, opts) => request('POST', '/api/grants', payload, opts),
-  releaseGrant(id, options = false, legacyOpts) {
-    const { force = false, expectedStatus, ...opts } = typeof options === 'boolean'
-      ? { ...legacyOpts, force: options } : options;
+  releaseGrant(id, { force = false, expectedStatus, ...opts } = {}) {
     return request('POST', `/api/grants/${encodeURIComponent(id)}/release`, { force, expectedStatus }, opts);
   },
   rotateGrant: (id, targetAccountId = '', { expectedStatus, ...opts } = {}) =>

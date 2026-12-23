@@ -54,7 +54,6 @@ func TestExclusiveDeliveryIsolation(t *testing.T) {
 	_, err = s.CreatePool("pool", "", []string{id}, "platform")
 	reject(err)
 	reject(s.UpdateAccountMetaWithMode(id, "renamed", "", "lease", 1, nil, "platform"))
-	reject(s.DeleteAccount(id, "platform"))
 	_, err = s.CreateTenant(TenantInput{Name: "old", Mode: &TenantModeConfig{AccessMode: AccessSingle, SingleAccountID: id}}, "platform")
 	reject(err)
 	poolDevice := f.device(f.tenant("regular"))

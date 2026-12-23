@@ -27,6 +27,7 @@ import (
 // The new program of these tests is this test binary with a different end. As a
 // new program it only has to say what it is.
 func init() {
+	Build = "700" // Simulate a packaged client in tests against the real gateway.
 	if len(os.Args) == 2 && os.Args[1] == SelfCheckArg {
 		exe, _ := os.Executable()
 		raw, _ := os.ReadFile(exe)
@@ -457,5 +458,50 @@ func TestCommandLineEndsWhenTooOld(t *testing.T) {
 	}
 	if got := <-builds; got != "700" || len(builds) != 0 {
 		t.Fatal(got, len(builds))
+	}
+}
+
+func TestInstallerURL(t *testing.T) {
+	artifact := func(name string) *update.WindowsArtifact {
+		return &update.WindowsArtifact{Filename: name, URL: "/downloads/" + name, SHA256: sha256Hex([]byte(name)), Size: 1}
+	}
+	for _, tc := range []struct {
+		os, arch, want string
+		alias          bool
+	}{
+		{"darwin", "arm64", "client.dmg", false},
+		{"windows", "arm64", "arm64.exe", false},
+		{"windows", "amd64", "amd64.exe", false},
+		{"windows", "386", "", false},
+		{"darwin", "amd64", "", true},
+	} {
+		t.Run(tc.os+"-"+tc.arch, func(t *testing.T) {
+			dmg := update.DMGArtifact(*artifact("client.dmg"))
+			if tc.alias {
+				dmg.URL = "/downloads/latest.dmg"
+			}
+			m := update.ReleaseManifest{Version: "0.7.0", Build: 700, DMG: &dmg, Windows: &update.WindowsRelease{AMD64: artifact("amd64.exe"), ARM64: artifact("arm64.exe")}}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/releases/latest" {
+					t.Error(r.URL.Path)
+				}
+				_ = json.NewEncoder(w).Encode(m)
+			}))
+			defer srv.Close()
+			src, err := newUpdateSource(t.TempDir(), srv.URL, "", true, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer src.Close()
+			src.GOOS, src.GOARCH = tc.os, tc.arch
+			got, err := src.InstallerURL(t.Context())
+			if tc.want == "" {
+				if !errors.Is(err, update.ErrInvalidManifest) || got != "" {
+					t.Fatal(got, err)
+				}
+			} else if err != nil || got != srv.URL+"/downloads/"+tc.want {
+				t.Fatal(got, err)
+			}
+		})
 	}
 }

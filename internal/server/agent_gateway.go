@@ -45,10 +45,19 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 			h(w, r)
 		}
 	}
+	// Reject unversioned clients before reading credentials or looking up a
+	// possibly revoked device. Cleanup and update discovery remain available.
+	current := func(h http.HandlerFunc) http.HandlerFunc {
+		return wrap(func(w http.ResponseWriter, r *http.Request) {
+			if !s.refuseOutdated(w, r, "", "") {
+				h(w, r)
+			}
+		})
+	}
 	mux.HandleFunc("POST /agent/v1/reports", wrap(s.handleReport))
-	mux.HandleFunc("POST /agent/v1/login", wrap(s.handleAgentLogin))
+	mux.HandleFunc("POST /agent/v1/login", current(s.handleAgentLogin))
 	mux.HandleFunc("POST /agent/v1/logout", wrap(s.handleAgentLogout))
-	mux.HandleFunc("POST /agent/v1/register", wrap(s.handleAgentRegister))
+	mux.HandleFunc("POST /agent/v1/register", current(s.handleAgentRegister))
 	mux.HandleFunc("GET /agent/v1/state", wrap(s.handleAgentState))
 	mux.HandleFunc("POST /agent/v1/update-result", wrap(s.handleUpdateResult))
 	mux.HandleFunc("POST /agent/v1/exclusive/current", wrap(s.handleAgentExclusive))
@@ -63,12 +72,11 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /agent/v1/exclusive/quota", wrap(s.handleExclusiveQuota))
 	mux.HandleFunc("POST /agent/v1/budget-cleanup", wrap(s.handleBudgetCleanup))
 	mux.HandleFunc("POST /agent/v1/grants/switch", wrap(s.handleAgentGrantSwitch))
-	mux.HandleFunc("POST /agent/v1/lease/return", wrap(s.handleAgentLeaseReturnHTTP))
 	mux.HandleFunc("POST /agent/v1/lease/return/upload", wrap(s.handleAgentLeaseReturnHTTP))
 	mux.HandleFunc("POST /agent/v1/lease/return/confirm", wrap(s.handleAgentLeaseReturnHTTP))
 	mux.HandleFunc("POST /agent/v1/cert/renew", wrap(s.handleAgentCertRenew))
-	mux.HandleFunc("GET /agent/v1/stream", wrap(s.handleAgentStream))
-	mux.HandleFunc("GET /agent/v2/stream", wrap(s.handleAgentStream))
+	mux.HandleFunc("GET /agent/v1/stream", current(s.handleAgentStream))
+	mux.HandleFunc("GET /agent/v2/stream", current(s.handleAgentStream))
 	mux.HandleFunc("GET /agent/v1/grants", wrap(s.handleAgentState))
 	mux.HandleFunc("GET /agent/v1/lease/return/receipt", wrap(s.handleReceipt))
 	mux.HandleFunc("POST /agent/v1/stop", wrap(s.handleStop))
@@ -165,9 +173,6 @@ func (s *Server) handleAgentLogin(w http.ResponseWriter, r *http.Request) {
 		AppInfo  store.AppInfo `json:"appInfo"`
 	}
 	if !decodeJSON(w, r, &body, 32768) {
-		return
-	}
-	if r.Header.Get("X-Accts-Protocol") == "2" && s.refuseOutdated(w, r, "", "") {
 		return
 	}
 	src := s.loginSource(r)
@@ -488,14 +493,10 @@ func (s *Server) handleAgentLeaseReturnHTTP(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
-	var body struct {
-		hub.AgentMessage
-		Wiped *bool `json:"wiped"` // distinguish an explicit failure from a legacy request
-	}
-	if !decodeJSON(w, r, &body, 256*1024) {
+	var msg hub.AgentMessage
+	if !decodeJSON(w, r, &msg, 256*1024) {
 		return
 	}
-	msg := body.AgentMessage
 	if !validReason(msg.Reason) {
 		writeStoreErr(w, store.ErrInvalid)
 		return
@@ -527,17 +528,16 @@ func (s *Server) handleAgentLeaseReturnHTTP(w http.ResponseWriter, r *http.Reque
 			writeStoreErr(w, err)
 			return
 		}
-		if closed && r.URL.Path == "/agent/v1/lease/return/confirm" && body.Wiped != nil && *body.Wiped &&
+		if closed && r.URL.Path == "/agent/v1/lease/return/confirm" && msg.Wiped &&
 			receipt.Status == "returned" && msg.Generation == receipt.FinalGeneration {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "returned"})
 			return
 		}
-		if !closed || !receipt.Late || r.URL.Path == "/agent/v1/lease/return" {
+		if !closed || !receipt.Late {
 			writeErr(w, http.StatusConflict, "请求与设备当前授权不匹配")
 			return
 		}
 	}
-	status := "returned"
 	switch {
 	case r.URL.Path == "/agent/v1/lease/return/upload":
 		gen, err := s.stageReturn(dev, msg)
@@ -553,27 +553,14 @@ func (s *Server) handleAgentLeaseReturnHTTP(w http.ResponseWriter, r *http.Reque
 		} else {
 			_, _, err = s.store.ReleaseGrant(g.ID, dev.TenantID, false, store.DeviceOwner(dev.ID))
 		}
-		if r.URL.Path == "/agent/v1/lease/return" {
-			status = store.GrantStatusRevoked
-		}
 	case r.URL.Path == "/agent/v1/lease/return/confirm":
-		err = s.store.ConfirmLeaseReturnWipe(msg.GrantID, msg.AccountID, dev.ID, msg.Generation, body.Wiped != nil && *body.Wiped, msg.Reason)
-	case body.Wiped != nil && !*body.Wiped:
-		err = store.ErrConflict
-	default:
-		var bundle *vault.TokenBundle
-		var exp int64
-		if hasBundle(msg) {
-			b, _, atExp := agentBundle(msg)
-			bundle, exp = &b, atExp
-		}
-		err = s.store.CompleteLeaseReturn(g.ID, g.AccountID, dev.ID, msg.Generation, bundle, exp, msg.Reason)
+		err = s.store.ConfirmLeaseReturnWipe(msg.GrantID, msg.AccountID, dev.ID, msg.Generation, msg.Wiped, msg.Reason)
 	}
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": status})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "returned"})
 	if current && msg.Reason != "stop" {
 		if g.Kind == store.GrantLease {
 			s.afterLeaseReturn(dev.ID, g.ID, g.AccountID)

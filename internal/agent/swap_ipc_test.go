@@ -6,13 +6,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,23 +23,8 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
-func TestLocalIPCRequestSwapManagedPool(t *testing.T) {
-	var banned atomic.Bool
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/backend-api/wham/usage":
-			if banned.Load() {
-				w.WriteHeader(402)
-				fmt.Fprint(w, `{"detail":{"code":"deactivated_workspace"}}`)
-				return
-			}
-			fmt.Fprint(w, `{"plan_type":"plus","rate_limit":{"allowed":true}}`)
-		case "/backend-api/codex/responses":
-			fmt.Fprint(w, "data: {\"type\":\"response.created\"}\n\n")
-		default:
-			w.WriteHeader(404)
-		}
-	}))
+func TestLocalIPCManagedPoolWaitsForSelection(t *testing.T) {
+	upstream := httptest.NewServer(http.NotFoundHandler())
 	defer upstream.Close()
 
 	key := make([]byte, 32)
@@ -76,7 +59,7 @@ func TestLocalIPCRequestSwapManagedPool(t *testing.T) {
 	}
 	pool, _ := st.CreatePool("managed", "", accounts, "platform")
 	tenantID, err := st.CreateTenant(store.TenantInput{
-		Name: "Managed", Username: "managed", Password: "password-managed-1", MaxDevices: 2, PoolIDs: []string{pool},
+		Name: "Managed", Username: "managed", Password: "password-managed-1", MaxDevices: 2, Pools: []store.TenantPoolInput{{PoolID: pool}},
 		Mode: &store.TenantModeConfig{AccessMode: store.AccessPoolManaged, SwapPolicy: store.SwapPolicyAuto, SwapDailyLimit: 3,
 			SwapAutoTriggers: []string{store.HealthBanned, store.HealthAuthInvalid}},
 	}, "platform")
@@ -99,7 +82,6 @@ func TestLocalIPCRequestSwapManagedPool(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ipcSrv.LegacyV1 = true // This fixture exercises the legacy auto-dispatch protocol.
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- ipcSrv.Serve(ctx) }()
@@ -115,51 +97,23 @@ func TestLocalIPCRequestSwapManagedPool(t *testing.T) {
 	}
 	var snap agent.LocalSnapshot
 	_ = json.Unmarshal(raw, &snap)
-	devID := snap.Config.DeviceID
-	waitUntil(t, 5*time.Second, "managed snapshot", func() bool {
-		ok, raw, _ := cl.call(t, "pull_now", nil)
-		_ = json.Unmarshal(raw, &snap)
-		return ok && snap.TenantAccessMode == store.AccessPoolManaged && snap.CanRequestSwap && !snap.PendingSwap
-	})
-
-	// Healthy account under an auto policy -> pending review.
-	ok, raw, errMsg = cl.call(t, "request_swap", map[string]any{"reason": "响应慢"})
+	if !snap.Enrolled || snap.Config.DeviceID == "" {
+		t.Fatal("missing device after login")
+	}
+	ok, raw, errMsg = cl.call(t, "pull_now", nil)
 	if !ok {
-		t.Fatalf("request_swap: %s", errMsg)
+		t.Fatal(errMsg)
 	}
-	var res agent.SwapIPCResult
-	_ = json.Unmarshal(raw, &res)
-	if res.Status != store.SwapPending || res.AutoSwapped || !res.Snapshot.PendingSwap || res.Message != "已提交换号申请，等待管理员审批" {
-		t.Fatalf("pending swap result: %+v", res)
-	}
-	if countLogs(res.Snapshot, "等待管理员审批") == 0 {
-		t.Fatal("missing pending log entry")
-	}
-	if strings.Contains(string(raw), "rt-") || strings.Contains(string(raw), "at-a") {
-		t.Fatalf("token leaked through IPC: %s", raw)
-	}
-	pending, _ := st.FindPendingSwapRequest(tenantID)
-	if pending == nil || pending.TriggerSource != store.SwapSourceClient || pending.DeviceID != devID {
-		t.Fatalf("pending record: %+v", pending)
-	}
-	if err := coord.RejectSwap(pending.ID, "", "platform"); err != nil {
+	if err := json.Unmarshal(raw, &snap); err != nil {
 		t.Fatal(err)
 	}
-
-	// Banned account -> automatic swap.
-	ta, _ := st.GetTenantAccess(tenantID)
-	before := ta.CurrentAccountID
-	banned.Store(true)
-	ok, raw, errMsg = cl.call(t, "request_swap", map[string]any{})
-	if !ok {
-		t.Fatalf("request_swap auto: %s", errMsg)
+	if snap.TenantAccessMode != store.AccessPoolManaged || snap.CanRequestSwap || snap.PendingSwap || snap.Grant.GrantID != "" {
+		t.Fatal("managed login should wait for selection before offering a swap")
 	}
-	_ = json.Unmarshal(raw, &res)
-	ta, _ = st.GetTenantAccess(tenantID)
-	if !res.AutoSwapped || res.Status != store.SwapAutoApproved || ta.CurrentAccountID == before || !strings.HasPrefix(res.Message, "已自动换号") {
-		t.Fatalf("auto swap result: %+v current=%s", res, ta.CurrentAccountID)
+	if strings.Contains(string(raw), "rt-") || strings.Contains(string(raw), "at-a") {
+		t.Fatal("token leaked through IPC")
 	}
-	if res.Snapshot.PendingSwap {
-		t.Fatal("no request should be pending after an automatic swap")
+	if pending, err := st.FindPendingSwapRequest(tenantID); err != nil || pending != nil {
+		t.Fatal("unexpected swap request", err)
 	}
 }

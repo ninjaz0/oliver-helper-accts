@@ -19,14 +19,14 @@ func TestReports(t *testing.T) {
 		t.Fatal(x, d, e)
 	}
 	st, note := "resolved", "已处理"
-	if err = s.ChangeError("platform", "client_report.update", id, &st, &note); err != nil {
+	if err = s.ChangeReportVersioned("platform", "client_report.update", id, &st, &note, 1); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := s.Reports(ReportFilter{ID: id})
 	if err != nil || len(rows) != 1 || rows[0].AdminNote != note || string(rows[0].Payload) != string(r.Payload) {
 		t.Fatal(rows, err)
 	}
-	if err = s.ChangeError("platform", "client_report.delete", id, nil, nil); err != nil {
+	if err = s.ChangeReportVersioned("platform", "client_report.delete", id, nil, nil, rows[0].Version); err != nil {
 		t.Fatal(err)
 	}
 	for range 4 {
@@ -41,7 +41,7 @@ func TestReports(t *testing.T) {
 	if err = s.UpsertServerErrors([]ServerError{e}); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.ChangeError("platform", "server_error.resolve", "fp", nil, nil); err != nil {
+	if err = s.ChangeError("platform", "server_error.resolve", "fp"); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.UpsertServerErrors([]ServerError{e}); err != nil {

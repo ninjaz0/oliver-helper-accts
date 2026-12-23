@@ -108,7 +108,7 @@ func (f *loginFixture) agentCall(path string, body any, want int) map[string]any
 func (f *loginFixture) sell(plan string) string {
 	f.t.Helper()
 	id := exclusiveRequest(f.t, f.gatewayFixture, "POST", "/api/admin/exclusive", "admin-session", map[string]any{"line": "one@example.test----test-only-pass----JBSWY3DPEHPK3PXP----" + f.inbox, "plan": plan}, 201)["id"].(string)
-	exclusiveRequest(f.t, f.gatewayFixture, "POST", "/api/admin/exclusive/"+id+"/assign", "admin-session", map[string]any{"tenantId": f.device.TenantID, "sampleId": ""}, 200)
+	exclusiveRequest(f.t, f.gatewayFixture, "POST", "/api/admin/exclusive/"+id+"/assign", "admin-session", map[string]any{"tenantId": f.device.TenantID}, 200)
 	return id
 }
 

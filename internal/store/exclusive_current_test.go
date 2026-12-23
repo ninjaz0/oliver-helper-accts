@@ -39,7 +39,7 @@ func (f *poolFixture) sample(id string, five, week float64) {
 func (f *poolFixture) assign(owner, label, plan string) string {
 	f.t.Helper()
 	a := f.readyCard(label, plan)
-	exclusiveOK(f.t, f.st.AssignExclusive(a.ID, owner, a.SampleID, "platform"))
+	exclusiveOK(f.t, f.st.AssignExclusive(a.ID, owner, "platform"))
 	return a.ID
 }
 
@@ -87,43 +87,6 @@ func (f *poolFixture) wantCurrent(owner, id string, auto, exhausted bool) {
 	}
 }
 
-func TestExclusiveMigrationBackfillOnce(t *testing.T) {
-	f := newPoolFixture(t)
-	s := f.st
-	owner := exclusiveUser(t, s, "former")
-	f.assign(owner, "old", "plus")
-	active := exclusiveUser(t, s, "active")
-	f.now = f.now.Add(7 * 24 * time.Hour)
-	card := f.assign(active, "new", "pro")
-	pool := f.pool("historical")
-	plain := f.tenant("regular", TenantPoolInput{PoolID: pool})
-	_, err := s.db.Exec(`INSERT INTO tenant_pools(tenant_id,pool_id) VALUES(?,?)`, owner, pool)
-	exclusiveOK(t, err)
-	_, err = s.db.Exec(`ALTER TABLE tenants DROP COLUMN user_kind;
- ALTER TABLE tenants DROP COLUMN exclusive_auto_switch;
- ALTER TABLE tenants DROP COLUMN exclusive_current_id;
- ALTER TABLE devices DROP COLUMN exclusive_current_id;`)
-	exclusiveOK(t, err)
-	exclusiveOK(t, s.initialize())
-	f.wantCurrent(owner, "", false, false)
-	f.wantCurrent(active, card, false, false)
-	var archived string
-	exclusiveOK(t, s.db.QueryRow("SELECT value FROM meta WHERE key=?", "exclusive.previous_access."+owner).Scan(&archived))
-	if !strings.Contains(archived, pool) {
-		t.Fatal(archived)
-	}
-	if u := mustSnap(t, s, "tenant", plain).Tenants[0]; u.UserKind != UserKindPool || len(u.Pools) != 1 {
-		t.Fatal(u)
-	}
-	exclusiveOK(t, s.UpdateTenant(owner, TenantInput{Name: "former", MaxDevices: 1, UserKind: UserKindPool}, "platform"))
-	exclusiveOK(t, s.SetExclusiveAutoSwitch(active, true, "platform"))
-	exclusiveOK(t, s.initialize())
-	f.wantCurrent(active, card, true, false)
-	if u := mustSnap(t, s, "tenant", owner).Tenants[0]; u.UserKind != UserKindPool || !u.HasExclusiveHistory || len(u.Pools) != 0 {
-		t.Fatal(u)
-	}
-}
-
 func TestExclusiveKindTransitionsAndLegacyGrants(t *testing.T) {
 	f := newPoolFixture(t)
 	s := f.st
@@ -144,7 +107,7 @@ func TestExclusiveKindTransitionsAndLegacyGrants(t *testing.T) {
 	}
 	f.setPools(u, "pooluser")
 	card := f.readyCard("fresh", "plus")
-	conflict(s.AssignExclusive(card.ID, u, card.SampleID, "platform"))
+	conflict(s.AssignExclusive(card.ID, u, "platform"))
 	g, _, err := s.CreateShareGrant(a, d, "", 30, "platform")
 	exclusiveOK(t, err)
 	conflict(s.UpdateTenant(u, change, "platform"))
@@ -154,7 +117,7 @@ func TestExclusiveKindTransitionsAndLegacyGrants(t *testing.T) {
 	exclusiveOK(t, s.UpdateTenant(u, single, "platform"))
 	exclusiveOK(t, s.UpdateTenant(u, change, "platform"))
 	conflict(s.UpdateTenant(u, single, "platform"))
-	conflict(s.UpdateTenant(u, TenantInput{Name: "pooluser", MaxDevices: 3, PoolIDs: []string{p}}, "platform"))
+	conflict(s.UpdateTenant(u, TenantInput{Name: "pooluser", MaxDevices: 3, Pools: []TenantPoolInput{{PoolID: p}}}, "platform"))
 	exclusiveOK(t, s.UpdateTenant(u, TenantInput{Name: "pooluser", MaxDevices: 2}, "platform"))
 	f.wantCurrent(u, "", false, false)
 	if ta, err := s.GetTenantAccess(u); err != nil || ta.SingleAccountID != "" || ta.AccessMode != AccessPoolFree {
@@ -164,7 +127,7 @@ func TestExclusiveKindTransitionsAndLegacyGrants(t *testing.T) {
 	conflict(err)
 	_, _, err = s.CreateLeaseGrant(b, d, "", 30, 1, vault.TokenBundle{RefreshToken: "new-rt", AccessToken: "new-at", ChatGPTAccountID: "cg-leased"}, f.unix(time.Hour), "platform")
 	conflict(err)
-	exclusiveOK(t, s.AssignExclusive(card.ID, u, card.SampleID, "platform"))
+	exclusiveOK(t, s.AssignExclusive(card.ID, u, "platform"))
 	change.UserKind = UserKindPool
 	conflict(s.UpdateTenant(u, change, "platform"))
 	f.now = f.now.Add(7 * 24 * time.Hour)

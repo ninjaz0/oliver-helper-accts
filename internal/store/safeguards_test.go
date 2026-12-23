@@ -233,42 +233,6 @@ func TestDeviceCertValidityFollowsPin(t *testing.T) {
 	}
 }
 
-func TestSafeguardMigrationIsIdempotent(t *testing.T) {
-	f := newUsageFixture(t, 1)
-	if _, err := f.st.ChangeBudget(allocation(f, 10), "platform"); err != nil {
-		t.Fatal(err)
-	}
-	syncBudgetFixture(t, f.st, 10, 1)
-	if _, err := f.st.db.Exec(`
- DROP TRIGGER budget_exhaustion;
- DROP TRIGGER pool_edit_version;
- DROP TRIGGER pool_member_added;
- DROP TRIGGER pool_member_removed;
- ALTER TABLE budget_rules DROP COLUMN exhaustion_seq;
- ALTER TABLE budget_rules DROP COLUMN exhaustion_latched;
- ALTER TABLE pools DROP COLUMN version;
- ALTER TABLE client_reports DROP COLUMN version;
- ALTER TABLE devices DROP COLUMN cert_issued_at;
- ALTER TABLE devices DROP COLUMN cert_expires_at;`); err != nil {
-		t.Fatal(err)
-	}
-	for i := range 2 {
-		if err := f.st.initialize(); err != nil {
-			t.Fatal(err)
-		}
-		b := syncBudgetFixture(t, f.st, 10, int64(i+2))
-		if b.ExhaustionSeq != 1 {
-			t.Fatalf("startup %d: got %d", i, b.ExhaustionSeq)
-		}
-		if _, err := f.st.BuildSnapshot("platform", "", "", nil); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := f.st.Reports(ReportFilter{}); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
 func TestAdminSensitiveChangesHaveSeparateAuditEntries(t *testing.T) {
 	f := newPoolFixture(t)
 	id := f.tenant("operator")

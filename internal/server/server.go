@@ -283,12 +283,10 @@ func (s *Server) Handler() http.Handler {
 
 	// Accounts onboarding & lifecycle (platform only)
 	s.registerExclusiveRoutes(mux)
-	mux.HandleFunc("GET /api/accounts/login/flows/{flowId}", s.requireAuth(true, s.loginProgress("", false)))
-	mux.HandleFunc("POST /api/accounts/login/flows/{flowId}/cancel", s.requireAuth(true, s.loginProgress("", true)))
+	mux.HandleFunc("GET /api/accounts/login/flows/{flowId}", s.requireAuth(true, s.loginProgress(false)))
+	mux.HandleFunc("POST /api/accounts/login/flows/{flowId}/cancel", s.requireAuth(true, s.loginProgress(true)))
 	mux.HandleFunc("POST /api/accounts/login/flows/lookup", s.requireAuth(true, s.handleLoginLookup))
 	mux.HandleFunc("POST /api/accounts/login/device/start", s.requireAuth(true, s.loginStart(deviceMethod)))
-	mux.HandleFunc("GET /api/accounts/login/device/{flowId}", s.requireAuth(true, s.loginProgress(deviceMethod, false)))
-	mux.HandleFunc("POST /api/accounts/login/device/{flowId}/cancel", s.requireAuth(true, s.loginProgress(deviceMethod, true)))
 	mux.HandleFunc("POST /api/accounts/login/pkce/start", s.requireAuth(true, s.loginStart(linkMethod)))
 	mux.HandleFunc("POST /api/accounts/login/pkce/complete", s.requireAuth(true, s.handlePKCEComplete))
 	mux.HandleFunc("POST /api/accounts/import", s.requireAuth(true, s.handleAccountImport))
@@ -302,7 +300,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/account-deletions", s.requireAuth(true, s.handleDeletedAccounts))
 	mux.HandleFunc("GET /api/accounts/{id}/deletion", s.requireAuth(true, s.handleAccountDeletionPreview))
 	mux.HandleFunc("POST /api/accounts/{id}/deletion", s.requireAuth(true, s.handleAccountDeletion))
-	mux.HandleFunc("DELETE /api/accounts/{id}", s.requireAuth(true, s.handleAccountDelete))
 
 	// Tenants & Pools (platform only)
 	mux.HandleFunc("POST /api/tenants", s.requireAuth(true, s.handleTenantCreate))
@@ -352,15 +349,7 @@ func (s *Server) Handler() http.Handler {
 	if err != nil {
 		log.Fatalf("embed web assets failed: %v", err)
 	}
-	redirect := func(to string) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, to, http.StatusFound)
-		}
-	}
-	mux.HandleFunc("GET /admin", redirect("/admin/"))
-	// Legacy portal location (bookmarks, older desktop clients).
-	mux.HandleFunc("GET /portal", redirect("/"))
-	mux.HandleFunc("GET /portal/{$}", redirect("/"))
+	mux.HandleFunc("GET /admin", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/admin/", http.StatusFound) })
 	files := http.FileServerFS(staticFS)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api" && !strings.HasPrefix(r.URL.Path, "/api/") {
@@ -960,16 +949,6 @@ func (s *Server) handleAccountMarkLost(w http.ResponseWriter, r *http.Request, a
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request, a authCtx) {
-	id := r.PathValue("id")
-	if err := s.store.DeleteAccount(id, a.actor()); err != nil {
-		writeStoreErr(w, err)
-		return
-	}
-	s.afterDeletion(id)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
 // --- Tenants & Pools ---
 
 func parseOptionalRFC3339(raw string) (int64, error) {
@@ -1031,13 +1010,12 @@ func (s *Server) handleTenantCreate(w http.ResponseWriter, r *http.Request, a au
 		MaxDevices      int              `json:"maxDevices"`
 		MaxSharedGrants int              `json:"maxSharedGrants"`
 		MaxLeases       int              `json:"maxLeases"`
-		PoolIDs         []string         `json:"poolIds"`
 		Pools           []tenantPoolBody `json:"pools"`
 		IsAdmin         *bool            `json:"isAdmin"`
 		Insider         *bool            `json:"insider"`
 		tenantModeBody
 	}
-	if !decodeJSON(w, r, &body, 16384) {
+	if !decodeStrict(w, r, &body, "请求 JSON 格式有误", 16384) {
 		return
 	}
 	if (body.IsAdmin != nil && *body.IsAdmin || body.Insider != nil && *body.Insider) && !s.fresh(w, a) {
@@ -1060,7 +1038,6 @@ func (s *Server) handleTenantCreate(w http.ResponseWriter, r *http.Request, a au
 		MaxDevices:          body.MaxDevices,
 		MaxSharedGrants:     body.MaxSharedGrants,
 		MaxLeases:           body.MaxLeases,
-		PoolIDs:             body.PoolIDs,
 		Pools:               pools,
 		Mode:                body.config(),
 	}, a.actor())
@@ -1082,7 +1059,6 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		MaxDevices      int              `json:"maxDevices"`
 		MaxSharedGrants int              `json:"maxSharedGrants"`
 		MaxLeases       int              `json:"maxLeases"`
-		PoolIDs         []string         `json:"poolIds"`
 		Pools           []tenantPoolBody `json:"pools"`
 		IsAdmin         *bool            `json:"isAdmin"`
 		Insider         *bool            `json:"insider"`
@@ -1090,7 +1066,7 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		UnbindDigests map[string]string `json:"unbindDigests"`
 		tenantModeBody
 	}
-	if !decodeJSON(w, r, &body, 16384) {
+	if !decodeStrict(w, r, &body, "请求 JSON 格式有误", 16384) {
 		return
 	}
 	if id == a.selfTenantID && (strings.TrimSpace(body.Status) == "suspended" || (body.IsAdmin != nil && !*body.IsAdmin)) {
@@ -1111,6 +1087,10 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		if (body.Password != "" || *body.IsAdmin != admin) && !s.fresh(w, a) {
 			return
 		}
+	}
+	// Missing review data never authorizes removing an existing binding.
+	if pools != nil && body.UnbindDigests == nil {
+		body.UnbindDigests = map[string]string{}
 	}
 	if body.Insider != nil {
 		insider, err := s.store.IsInsider(id)
@@ -1135,7 +1115,6 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		MaxDevices:          body.MaxDevices,
 		MaxSharedGrants:     body.MaxSharedGrants,
 		MaxLeases:           body.MaxLeases,
-		PoolIDs:             body.PoolIDs,
 		Pools:               pools,
 		Mode:                body.config(),
 		UnbindDigests:       body.UnbindDigests,
@@ -1189,25 +1168,11 @@ func (s *Server) handlePoolUpdate(w http.ResponseWriter, r *http.Request, a auth
 	if !decodeJSON(w, r, &body, 16384) {
 		return
 	}
-	var devices []string
-	var err error
-	if body.ExpectedVersion == nil && body.ExpectedDigest == nil {
-		devices, err = s.store.UpdatePoolWithSync(id, body.Name, body.Description, body.AccountIDs, a.actor())
-	} else {
-		preview, e := s.store.PreviewPoolMembershipChange(id, body.AccountIDs)
-		if e != nil {
-			writeStoreErr(w, e)
-			return
-		}
-		version, digest := preview.Version, preview.ImpactDigest
-		if body.ExpectedVersion != nil {
-			version = *body.ExpectedVersion
-		}
-		if body.ExpectedDigest != nil {
-			digest = *body.ExpectedDigest
-		}
-		devices, err = s.store.UpdatePoolConfirmed(id, body.Name, body.Description, body.AccountIDs, version, digest, a.actor())
+	if body.ExpectedVersion == nil || body.ExpectedDigest == nil || *body.ExpectedDigest == "" {
+		writeErr(w, 400, "请重新预览号池变更")
+		return
 	}
+	devices, err := s.store.UpdatePoolConfirmed(id, body.Name, body.Description, body.AccountIDs, *body.ExpectedVersion, *body.ExpectedDigest, a.actor())
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -1260,28 +1225,9 @@ func (s *Server) handlePoolDelete(w http.ResponseWriter, r *http.Request, a auth
 		return
 	}
 	digest := r.URL.Query().Get("expectedDigest")
-	if r.ContentLength != 0 {
-		var body struct {
-			ExpectedDigest string `json:"expectedDigest"`
-		}
-		if !decodeJSON(w, r, &body, 2048) {
-			return
-		}
-		if body.ExpectedDigest != "" {
-			if digest != "" && body.ExpectedDigest != digest {
-				writeErr(w, 400, "两处确认摘要不一致")
-				return
-			}
-			digest = body.ExpectedDigest
-		}
-	}
-	if len(p.Active)+len(p.Standby)+len(p.Lease)+len(p.Shortened) > 0 && digest != p.ImpactDigest {
+	if digest != p.ImpactDigest {
 		writeCodedErr(w, 409, "pool_impact_confirm_required", "请重新核对受影响的授权并确认删除", &p)
 		return
-	}
-	// Pin even an empty preview so a concurrent grant cannot be silently lost.
-	if digest == "" {
-		digest = p.ImpactDigest
 	}
 	devices, err := s.store.DeletePoolConfirmed(id, digest, a.actor())
 	if err != nil {

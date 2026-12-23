@@ -169,9 +169,7 @@ func TestLookupUsageDisplayNamesSurvivesDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.st.DeleteAccount(f.acc[1], "platform"); err != nil {
-		t.Fatal(err)
-	}
+	deleteForTest(t, f.st, f.acc[1])
 	if _, err := f.st.db.Exec(`DELETE FROM devices WHERE id=?`, f.dev2); err != nil {
 		t.Fatal(err)
 	}

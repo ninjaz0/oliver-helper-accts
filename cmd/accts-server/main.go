@@ -468,6 +468,9 @@ func run() error {
 		return fmt.Errorf("数据库 %s，主密钥来源 %s，请核对同一实例的密钥和数据库备份: %w", dbPath, keySource, err)
 	}
 	st, err := store.Open(dbPath, v)
+	if errors.Is(err, store.ErrUnsupportedSchema) {
+		return fmt.Errorf("数据库 %s: %w", dbPath, err)
+	}
 	if err != nil {
 		return fmt.Errorf("数据库 %s，主密钥来源 %s，请核对同一实例的密钥和数据库备份: %w", dbPath, keySource, err)
 	}

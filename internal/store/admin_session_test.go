@@ -1,13 +1,9 @@
 package store
 
 import (
-	"database/sql"
 	"errors"
-	"path/filepath"
 	"testing"
 	"time"
-
-	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
 func TestAdminTenantSessionLifecycle(t *testing.T) {
@@ -63,38 +59,5 @@ func TestAdminTenantSessionLifecycle(t *testing.T) {
 	}
 	if _, _, _, err := st.LookupSession("s-admin"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("demotion must delete admin sessions, got %v", err)
-	}
-}
-
-func TestIsAdminColumnMigratesLegacyTenants(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "legacy.db")
-	v, _ := vault.New(make([]byte, 32))
-	st, err := Open(path, v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	id, err := st.CreateTenant(TenantInput{Name: "Legacy", Username: "legacy", Password: "legacy-pass-1"}, "platform")
-	if err != nil {
-		t.Fatal(err)
-	}
-	st.Close()
-
-	// Simulate a pre-is_admin database.
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`ALTER TABLE tenants DROP COLUMN is_admin`); err != nil {
-		t.Fatal(err)
-	}
-	db.Close()
-
-	st, err = Open(path, v)
-	if err != nil {
-		t.Fatalf("reopen legacy db: %v", err)
-	}
-	defer st.Close()
-	if _, _, _, _, isAdmin, err := st.LookupTenantByCredentials("legacy", "legacy-pass-1"); err != nil || isAdmin {
-		t.Fatalf("migrated tenant: admin=%v err=%v (id=%s)", isAdmin, err, id)
 	}
 }

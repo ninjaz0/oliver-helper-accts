@@ -23,7 +23,6 @@ func (s *Server) registerExclusiveRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/exclusive/{id}/pkce/complete", s.requireAuth(true, s.handlePKCEComplete))
 	mux.HandleFunc("POST /api/admin/exclusive/{id}/check", s.requireAuth(true, s.handleExclusiveCheck))
 	mux.HandleFunc("POST /api/admin/exclusive/{id}/assign", s.requireAuth(true, s.handleExclusiveAssign))
-	mux.HandleFunc("DELETE /api/admin/exclusive/{id}/draft", s.requireAuth(true, s.handleExclusiveDiscard))
 	mux.HandleFunc("PATCH /api/admin/exclusive/{id}/profile", s.requireAuth(true, s.handleExclusiveEdit))
 	mux.HandleFunc("POST /api/admin/exclusive/{id}/logins/{login}/renew", s.requireAuth(true, s.handleOwnLogin))
 	mux.HandleFunc("DELETE /api/admin/exclusive/{id}/logins/{login}", s.requireAuth(true, s.handleOwnLogin))
@@ -99,7 +98,6 @@ func (s *Server) handleExclusiveCheck(w http.ResponseWriter, r *http.Request, _ 
 func (s *Server) handleExclusiveAssign(w http.ResponseWriter, r *http.Request, a authCtx) {
 	var body struct {
 		TenantID string `json:"tenantId"`
-		SampleID string `json:"sampleId"`
 	}
 	if !decodeStrictJSON(w, r, &body, "请选择要分配的用户") {
 		return
@@ -108,20 +106,10 @@ func (s *Server) handleExclusiveAssign(w http.ResponseWriter, r *http.Request, a
 		writeErr(w, http.StatusBadRequest, "请选择要分配的用户")
 		return
 	}
-	if err := s.store.AssignExclusive(r.PathValue("id"), body.TenantID, body.SampleID, a.actor()); err != nil {
+	if err := s.store.AssignExclusive(r.PathValue("id"), body.TenantID, a.actor()); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-func (s *Server) handleExclusiveDiscard(w http.ResponseWriter, r *http.Request, a authCtx) {
-	id := r.PathValue("id")
-	if err := s.store.DiscardExclusiveDraft(id, a.actor()); err != nil {
-		writeStoreErr(w, err)
-		return
-	}
-	s.flows.cancelTarget(loginTarget{exclusiveID: id})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

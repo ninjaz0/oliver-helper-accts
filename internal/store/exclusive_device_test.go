@@ -77,27 +77,6 @@ func TestExclusiveDevicesChooseSeparately(t *testing.T) {
 	}
 }
 
-// 0.5.0 stored one selection for all of a user's computers.
-func TestExclusiveSelectionMovesToDevices(t *testing.T) {
-	f := newPoolFixture(t)
-	s := f.st
-	u := exclusiveUser(t, s, "owner")
-	d := f.device(u)
-	f.assign(u, "first", "plus")
-	b := f.assign(u, "second", "plus")
-	exclusiveOK(t, s.SetExclusiveCurrent(u, d, b, "tenant"))
-	before := f.activeGrant(d)
-	_, err := s.db.Exec(`UPDATE tenants SET exclusive_current_id=? WHERE id=?`, b, u)
-	exclusiveOK(t, err)
-	_, err = s.db.Exec(`ALTER TABLE devices DROP COLUMN exclusive_current_id`)
-	exclusiveOK(t, err)
-	exclusiveOK(t, s.initialize())
-	exclusiveOK(t, s.EvaluateExclusive(u))
-	if g := f.activeGrant(d); f.currentID(u) != b || g == nil || g.ID != before.ID {
-		t.Fatal("the upgrade interrupted a working computer", f.currentID(u), g)
-	}
-}
-
 // RFC 6238 appendix B, truncated to six digits.
 func TestTOTPCode(t *testing.T) {
 	seed := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString([]byte("12345678901234567890"))
@@ -214,36 +193,6 @@ func TestExclusiveConfirmationAndCandidateValidity(t *testing.T) {
 		exclusiveOK(t, err)
 		if c := card(); c.AutoCandidate || c.QuotaValidUntil != "" {
 			t.Fatal(c)
-		}
-	}
-}
-
-func TestPortalLegacyColumnsUpgrade(t *testing.T) {
-	f := newPoolFixture(t)
-	s := f.st
-	u := exclusiveUser(t, s, "legacy")
-	d := f.device(u)
-	f.assign(u, "legacy", "plus")
-	exclusiveOK(t, s.EvaluateExclusive(u))
-	exclusiveOK(t, s.RecordGrantPush(f.activeGrant(d).ID))
-	for _, stmt := range []string{
-		"UPDATE grants SET last_ack_generation=1",
-		"ALTER TABLE grants DROP COLUMN last_ack_at",
-		"INSERT INTO budget_rules(id,tenant_id,scope,target_id,state,version,policy,start_ms,end_at,cap,uncertain) VALUES('old','" + u + "','account','a','observe',1,'{}',1,0,1,1)",
-		"ALTER TABLE budget_rules DROP COLUMN uncertain_reason",
-	} {
-		_, err := s.db.Exec(stmt)
-		exclusiveOK(t, err)
-	}
-	for range 2 {
-		exclusiveOK(t, s.initialize())
-		device := mustSnap(t, s, "tenant", u).Devices[0]
-		if device.ExclusiveDeliveryState != "confirmed" || device.ExclusiveConfirmedAt != "" {
-			t.Fatal(device)
-		}
-		rows, err := s.Budgets(u)
-		if err != nil || len(rows) != 1 || rows[0].ReviewReason != "unknown" {
-			t.Fatal(rows, err)
 		}
 	}
 }

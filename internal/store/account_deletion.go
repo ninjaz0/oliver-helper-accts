@@ -268,8 +268,6 @@ type deletionOperation int
 const (
 	previewDeletion deletionOperation = iota
 	confirmDeletion
-	legacyPoolDeletion
-	legacyDraftDeletion
 )
 
 func (s *Store) PreviewAccountDeletion(id string) (AccountDeletion, error) {
@@ -313,9 +311,6 @@ func (s *Store) runAccountDeletion(id, actor string, in DeletionInput, op deleti
 	if err != nil {
 		return result, err
 	}
-	if op == legacyDraftDeletion && (p.Kind != UserKindExclusive || src.generation != 0 || p.OwnerID != "") {
-		return result, fmt.Errorf("%w: 仅可删除从未授权的录入记录", ErrConflict)
-	}
 	if err = deletionUsers(tx, &p); err != nil {
 		return result, err
 	}
@@ -352,7 +347,7 @@ func (s *Store) runAccountDeletion(id, actor string, in DeletionInput, op deleti
 		}
 	}
 
-	events, err := closeDeletionGrants(tx, p, op, now)
+	events, err := closeDeletionGrants(tx, p, now)
 	if err != nil {
 		return result, err
 	}
@@ -379,15 +374,12 @@ func (s *Store) runAccountDeletion(id, actor string, in DeletionInput, op deleti
 	return result, nil
 }
 
-func closeDeletionGrants(tx *sql.Tx, p DeletionImpact, op deletionOperation, now int64) ([]GrantActivityEvent, error) {
+func closeDeletionGrants(tx *sql.Tx, p DeletionImpact, now int64) ([]GrantActivityEvent, error) {
 	var events []GrantActivityEvent
 	for _, u := range p.Users {
 		for _, d := range u.Devices {
 			if d.Status == GrantStatusRevoked || d.Status == GrantStatusExpired {
 				continue
-			}
-			if op == legacyPoolDeletion {
-				return nil, fmt.Errorf("%w: 账号仍有使用中或待命授权，请先预览删除影响", ErrConflict)
 			}
 			if err := requireOne(tx.Exec(`UPDATE grants SET status='revoked',return_outcome='account_deleted',closed_at=?
  WHERE id=? AND status IN ('active','standby','returning')`, now, d.GrantID)); err != nil {

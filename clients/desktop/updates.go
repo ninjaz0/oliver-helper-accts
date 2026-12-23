@@ -105,7 +105,7 @@ type updateWorld interface {
 	// stage returns why the program cannot be replaced where it is, if so.
 	stage(context.Context, *update.Release, func(agent.UpdateProgress)) (string, error)
 	installBlock() string
-	downloadURL() string
+	downloadURL(context.Context) string
 	// handOver stops everything that uses the state on disk. It returns
 	// agent.ErrUpdateBusy while the person is in the middle of something.
 	handOver(ctx context.Context, r agent.UpdateRecord, force bool) error
@@ -415,9 +415,10 @@ func (u *updateController) follows(ctx context.Context, now bool) time.Duration 
 		n.Last = &agent.UpdateOutcome{Result: "failed", From: u.runtime.Build, Build: p.Build, Old: u.runtime.Version, Reason: text, At: u.now().UTC(), Told: true}
 		_ = n.Save(u.in.dir)
 	}
+	download := u.world.downloadURL(ctx)
 	u.mutate(func(s *updateState) {
 		s.Phase, s.Updating, s.Percent, s.Determinate, s.StageText, s.Error = updFailed, false, 0, false, "", text
-		s.DownloadURL = u.world.downloadURL()
+		s.DownloadURL = download
 	})
 	return wait
 }
@@ -439,7 +440,6 @@ func (u *updateController) attempt(ctx context.Context, build int) error {
 	}
 	u.mutate(func(s *updateState) {
 		s.LatestVersion, s.Title, s.Notes = r.Version, "新版本 v"+r.Version, r.Notes
-		s.DownloadURL = u.world.downloadURL()
 	})
 	staged, err := u.world.stage(ctx, r, u.progress)
 	if err != nil {
@@ -548,10 +548,14 @@ func (u *updateController) enforce(ctx context.Context) {
 		return
 	}
 	u.in.log("locked, the update has not succeeded since %s", n.Since.Format(time.RFC3339))
+	download := st.DownloadURL
+	if download == "" {
+		download = u.world.downloadURL(ctx)
+	}
 	u.mutate(func(s *updateState) {
 		s.Locked, s.LockText = true, "需要更新才能继续使用"
 		if s.DownloadURL == "" {
-			s.DownloadURL = u.world.downloadURL()
+			s.DownloadURL = download
 		}
 	})
 }

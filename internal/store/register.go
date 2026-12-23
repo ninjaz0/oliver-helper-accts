@@ -87,8 +87,8 @@ func (s *Store) Register(in RegisterInput) (id string, keyVersion int64, err err
 		r := []rune(name)
 		name = string(r[:min(len(r), 57)]) + "-" + id[len(id)-6:]
 	}
-	if _, err = tx.Exec(`INSERT INTO tenants(id,name,username,password_hash,key_hash,invited_by,invite_code,price_group,created_at) VALUES(?,?,?,?,?,?,?,?,?)`,
-		id, name, username, hash, HashSHA256("disabled:"+NewSecret()), inviter, code, group, now); err != nil {
+	if _, err = tx.Exec(`INSERT INTO tenants(id,name,username,password_hash,invited_by,invite_code,price_group,created_at) VALUES(?,?,?,?,?,?,?,?)`,
+		id, name, username, hash, inviter, code, group, now); err != nil {
 		return "", 0, err
 	}
 	if err = s.recordAuditTx(tx, id, "tenant:"+id, "注册", "tenant", id, "邀请码 "+code, now); err != nil {

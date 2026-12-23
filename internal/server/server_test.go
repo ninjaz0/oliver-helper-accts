@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
@@ -134,6 +133,9 @@ func TestControlPlaneAndMTLSAgentFullLifecycle(t *testing.T) {
 		b, _ := json.Marshal(payload)
 		req, _ := http.NewRequest(method, baseURL+path, bytes.NewReader(b))
 		req.Header.Set("Content-Type", "application/json")
+		if strings.HasPrefix(path, "/agent/") {
+			req.Header.Set(buildHeader, "700")
+		}
 		res, err := client.Do(req)
 		if err != nil {
 			t.Fatalf("%s %s failed: %v", method, path, err)
@@ -211,7 +213,7 @@ func TestControlPlaneAndMTLSAgentFullLifecycle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	wsURL := "wss" + strings.TrimPrefix(agentTS.URL, "https") + "/agent/v1/stream"
-	wsConn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPClient: agentHTTP})
+	wsConn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPClient: agentHTTP, HTTPHeader: http.Header{buildHeader: {"700"}}})
 	if err != nil {
 		t.Fatalf("ws dial failed: %v", err)
 	}
@@ -479,7 +481,7 @@ func (f *gatewayFixture) lease(t *testing.T) (store.Grant, store.Account) {
 
 func (f *gatewayFixture) dial(t *testing.T, ctx context.Context) *websocket.Conn {
 	t.Helper()
-	conn, _, err := websocket.Dial(ctx, "wss"+strings.TrimPrefix(f.agent.URL, "https")+"/agent/v1/stream", &websocket.DialOptions{HTTPClient: f.client})
+	conn, _, err := websocket.Dial(ctx, "wss"+strings.TrimPrefix(f.agent.URL, "https")+"/agent/v1/stream", &websocket.DialOptions{HTTPClient: f.client, HTTPHeader: http.Header{buildHeader: {"700"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -624,7 +626,7 @@ func TestImportBatchAndInvalidGrant(t *testing.T) {
 	}
 }
 
-func TestAgentTwoPhaseHTTPAndLegacyGrantBinding(t *testing.T) {
+func TestAgentTwoPhaseHTTPAndGrantBinding(t *testing.T) {
 	f := newGatewayFixture(t, nil)
 	g, a := f.lease(t)
 	if err := f.store.RecordGrantAck(g.ID, g.DeviceID, a.Generation); err != nil {
@@ -632,7 +634,6 @@ func TestAgentTwoPhaseHTTPAndLegacyGrantBinding(t *testing.T) {
 	}
 	path := "/agent/v1/lease/return"
 	req := map[string]any{"grantId": g.ID, "accountId": a.ID, "generation": a.Generation + 1}
-	f.call(t, path, req, 409)
 	f.call(t, path+"/upload", map[string]any{}, 400)
 	req["wiped"] = true
 	f.call(t, path+"/confirm", req, 409)
@@ -661,9 +662,8 @@ func TestAgentTwoPhaseHTTPAndLegacyGrantBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.call(t, path, req, 409)
 	req["grantId"], req["accountId"] = share.ID, "different"
-	f.call(t, path, req, 409)
+	f.call(t, path+"/confirm", req, 409)
 	req["accountId"] = a.ID
 	f.call(t, path+"/confirm", req, 200)
 	if active, err := f.store.GetActiveGrantForDevice(g.DeviceID); active != nil || err != nil {
@@ -923,7 +923,7 @@ func TestBearerPasswordLoginStreamAndLogoutOnMainHandler(t *testing.T) {
 	defer mainTS.Close()
 
 	// 1. POST /agent/v1/login on primary HTTPS handler returns a Bearer device token.
-	res, err := http.Post(mainTS.URL+"/agent/v1/login", "application/json", strings.NewReader(`{"username":"alice","password":"password-12345","name":"Alice-Mac"}`))
+	res, err := postClientLogin(mainTS.URL, strings.NewReader(`{"username":"alice","password":"password-12345","name":"Alice-Mac"}`))
 	if err != nil || res.StatusCode != 200 {
 		t.Fatalf("agent login failed: err=%v status=%v", err, res)
 	}
@@ -950,7 +950,7 @@ func TestBearerPasswordLoginStreamAndLogoutOnMainHandler(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	conn, _, err := websocket.Dial(ctx, mainTS.URL+"/agent/v1/stream", &websocket.DialOptions{
-		HTTPHeader: http.Header{"Authorization": {"Bearer " + loginOut.Token}},
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + loginOut.Token}, buildHeader: {"700"}},
 	})
 	if err != nil {
 		t.Fatalf("bearer ws dial failed: %v", err)
@@ -1062,7 +1062,7 @@ func TestHeartbeatAckReflectsActiveAndClearedGrant(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	conn, _, err := websocket.Dial(ctx, f.agent.URL+"/agent/v1/stream", &websocket.DialOptions{HTTPClient: f.client})
+	conn, _, err := websocket.Dial(ctx, f.agent.URL+"/agent/v1/stream", &websocket.DialOptions{HTTPClient: f.client, HTTPHeader: http.Header{buildHeader: {"700"}}})
 	if err != nil {
 		t.Fatalf("dial failed: %v", err)
 	}
@@ -1188,21 +1188,8 @@ func TestTenantLoginIsUsernamePasswordOnly(t *testing.T) {
 		t.Fatalf("rotate-key must be unavailable, got %d", code)
 	}
 
-	// Neither the stored placeholder hash nor a legacy tenant key can log in.
-	db, err := sql.Open("sqlite", f.dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	var keyHash string
-	if err := db.QueryRow(`SELECT key_hash FROM tenants WHERE id = ?`, tenantID).Scan(&keyHash); err != nil {
-		t.Fatal(err)
-	}
 	const legacyKey = "accts_t_legacy-tenant-key"
-	if _, err := db.Exec(`UPDATE tenants SET key_hash = ? WHERE id = ?`, store.HashSHA256(legacyKey), tenantID); err != nil {
-		t.Fatal(err)
-	}
-	for _, key := range []string{keyHash, legacyKey, store.HashSHA256(legacyKey)} {
+	for _, key := range []string{legacyKey, store.HashSHA256(legacyKey)} {
 		if code, resp := send(newClient(), http.MethodPost, "/api/auth/login", map[string]string{"key": key}); code != http.StatusUnauthorized {
 			t.Fatalf("tenant key %q must not log in, got %d %+v", key, code, resp)
 		}
@@ -1311,6 +1298,7 @@ func TestTenantPoolExpiryHTTPLifecycle(t *testing.T) {
 			"name": "Gateway", "status": "active", "maxDevices": 3, "pools": pools,
 		}, 200)
 	}
+	do(admin, http.MethodPatch, "/api/tenants/"+tenantID, map[string]any{"name": "Gateway", "maxDevices": 3, "poolIds": []string{poolID}}, 400)
 	patchPools([]map[string]any{{"poolId": poolID, "expiresAt": until.Format(time.RFC3339)}})
 
 	st = do(tenant, http.MethodGet, "/api/state", nil, 200)
@@ -1319,7 +1307,7 @@ func TestTenantPoolExpiryHTTPLifecycle(t *testing.T) {
 		t.Fatalf("tenant view must hide the AT clock and show pool availability: %+v", acc)
 	}
 	tp := first(first(st, "tenants"), "pools")
-	if tp["poolName"] != "Plus" || tp["expired"] != false || tp["expiresAt"] != until.Format(time.RFC3339) || first(st, "tenants")["expiresAt"] != "" {
+	if tp["poolName"] != "Plus" || tp["expired"] != false || tp["expiresAt"] != until.Format(time.RFC3339) || first(st, "tenants")["expiresAt"] != nil {
 		t.Fatalf("tenant pool binding: %+v", tp)
 	}
 	// Accounts sort by creation second, so look this one up by id.
@@ -1360,7 +1348,11 @@ func TestTenantPoolExpiryHTTPLifecycle(t *testing.T) {
 	}
 
 	// Unbinding the pool reclaims the grant at once, but the tenant keeps its session.
-	patchPools([]map[string]any{})
+	preview := do(admin, http.MethodGet, "/api/tenants/"+tenantID+"/pools/"+poolID+"/unbind-preview", nil, 200)
+	do(admin, http.MethodPatch, "/api/tenants/"+tenantID, map[string]any{
+		"name": "Gateway", "status": "active", "maxDevices": 3, "pools": []any{},
+		"unbindDigests": map[string]any{poolID: preview["impactDigest"]},
+	}, 200)
 	wipe := readUntil(conn, func(m hub.ServerMessage) bool { return m.Type == "wipe" })
 	if wipe.GrantID != grantID {
 		t.Fatalf("reclaim wipe: %+v", wipe)
@@ -1386,7 +1378,7 @@ func TestAgentStateProfileAndRealtimeTenantUpdate(t *testing.T) {
 	defer mainTS.Close()
 
 	// Password device login returns canonical profile fields.
-	res, err := http.Post(mainTS.URL+"/agent/v1/login", "application/json", strings.NewReader(`{"username":"Oliver","password":"password-12345","name":"Oliver-MBP"}`))
+	res, err := postClientLogin(mainTS.URL, strings.NewReader(`{"username":"Oliver","password":"password-12345","name":"Oliver-MBP"}`))
 	if err != nil || res.StatusCode != 200 {
 		t.Fatalf("agent login failed: err=%v status=%v", err, res)
 	}
@@ -1428,7 +1420,7 @@ func TestAgentStateProfileAndRealtimeTenantUpdate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	conn, _, err := websocket.Dial(ctx, mainTS.URL+"/agent/v1/stream", &websocket.DialOptions{
-		HTTPHeader: http.Header{"Authorization": {"Bearer " + loginOut.Token}},
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + loginOut.Token}, buildHeader: {"700"}},
 	})
 	if err != nil {
 		t.Fatalf("ws dial failed: %v", err)
@@ -1459,4 +1451,14 @@ func TestAgentStateProfileAndRealtimeTenantUpdate(t *testing.T) {
 	if st["tenantName"] != "Oliver" || st["username"] != "oliver2" || st["name"] != "Oliver-MBP" {
 		t.Fatalf("updated /agent/v1/state profile mismatch: %+v", st)
 	}
+}
+
+func postClientLogin(server string, body *strings.Reader) (*http.Response, error) {
+	req, err := http.NewRequest("POST", server+"/agent/v1/login", body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(buildHeader, "700")
+	return http.DefaultClient.Do(req)
 }

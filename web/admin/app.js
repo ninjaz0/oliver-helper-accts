@@ -561,7 +561,7 @@ const AUDIT_ACTIONS = {
   'exclusive.fault': '独享账号异常', 'exclusive.edit': '修改独享账号资料', 'exclusive.client_login': '修改独享登录方式', 'exclusive.signin_rules': '修改登录页识别规则',
   '创建租户': '创建用户', '更新租户': '更新用户',
   'client_update.test': '推送客户端测试版', 'client_update.all': '客户端转为正式版', 'client_update.hold': '暂停推送客户端',
-  'tenant.insider': '修改内测用户', 'client_update.legacy': '修改旧版客户端限制',
+  'tenant.insider': '修改内测用户',
   'egress.view_list': '查看设备列表的出口 IP', 'egress.view_current': '查看用户的当前出口 IP',
   'egress.view_history': '查看出口 IP 历史',
   'shop.order': '下单', 'shop.cancel': '取消订单', 'shop.complete': '完成人工服务', 'shop.reissue': '补发独享账号', 'shop.answer': '回复售后申请', 'shop.refund': '订单退款',

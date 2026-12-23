@@ -521,7 +521,7 @@ func (s *Store) SaveExclusiveLogin(id string, generation int64, in AccountUpsert
 	keepReading := in.SourceKind == "refresh" && plan != "" && plan == a.PlanType && a.QuotaUpdatedAt != ""
 	_, err = tx.Exec(`UPDATE exclusive_accounts SET chatgpt_account_id=?,chatgpt_user_id=?,plan_type=?,enc_tokens=?,
 		rt_fingerprint=?,generation=generation+1,at_expires_at=?,authorized_at=?,needs_relogin=0,
-		login_verified=1,verified_at=CASE WHEN verified_at=0 THEN ? ELSE verified_at END,
+		verified_at=CASE WHEN verified_at=0 THEN ? ELSE verified_at END,
 		fault=CASE WHEN ? THEN fault ELSE '' END,fault_count=CASE WHEN ? THEN fault_count ELSE 0 END,
 		quota_json=CASE WHEN ? THEN quota_json ELSE '' END,
 		quota_updated_at=CASE WHEN ? THEN quota_updated_at ELSE 0 END,
@@ -623,9 +623,8 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 	return sample != "" && err == nil, err
 }
 
-// AssignExclusive gives a card in stock to a user and starts its service. The
-// third argument is the quota sample that older consoles still send.
-func (s *Store) AssignExclusive(id, tenantID, _, actor string) error {
+// AssignExclusive gives a card in stock to a user and starts its service.
+func (s *Store) AssignExclusive(id, tenantID, actor string) error {
 	s.exclusiveMu.Lock()
 	defer s.exclusiveMu.Unlock()
 	tx, err := s.db.Begin()
@@ -687,14 +686,6 @@ func (s *Store) deliverCardTx(tx *sql.Tx, id, tenantID string, now, ends int64, 
 		return err
 	}
 	return s.recordAuditTx(tx, tenantID, actor, "exclusive.assign", "exclusive", id, "独享账号已分配，服务到期 "+FormatTime(ends), now)
-}
-
-func (s *Store) DiscardExclusiveDraft(id, actor string) error {
-	if !IsExclusiveID(id) {
-		return ErrConflict
-	}
-	_, err := s.runAccountDeletion(id, actor, DeletionInput{}, legacyDraftDeletion)
-	return err
 }
 
 // serverServesSQL is true for a card (alias exclusive_accounts) that still needs

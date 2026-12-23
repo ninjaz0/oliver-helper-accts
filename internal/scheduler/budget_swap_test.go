@@ -342,7 +342,7 @@ func TestBudgetSwapRespectsManualLockAndModeSwitch(t *testing.T) {
 	}
 	f.allocation(tenant, "pool", pool, 100)
 	// Saving the same managed mode drops a binding outside the enforced pool.
-	if err := f.st.UpdateTenant(tenant, store.TenantInput{Name: "renamed", MaxDevices: 10, Status: "active", PoolIDs: []string{p1, pool},
+	if err := f.st.UpdateTenant(tenant, store.TenantInput{Name: "renamed", MaxDevices: 10, Status: "active", Pools: []store.TenantPoolInput{{PoolID: p1}, {PoolID: pool}},
 		Mode: managedConfig(store.SwapPolicyManual, 3, false)}, "platform"); err != nil {
 		t.Fatal(err)
 	}
@@ -385,7 +385,7 @@ func TestBudgetSwapRespectsManualLockAndModeSwitch(t *testing.T) {
 	if w, _ := f.st.BudgetWaiting(tenant); !w {
 		t.Fatal("expected waiting once the rejection expired")
 	}
-	if err := f.st.UpdateTenant(tenant, store.TenantInput{Name: "renamed", MaxDevices: 10, Status: "active", PoolIDs: []string{p1, pool},
+	if err := f.st.UpdateTenant(tenant, store.TenantInput{Name: "renamed", MaxDevices: 10, Status: "active", Pools: []store.TenantPoolInput{{PoolID: p1}, {PoolID: pool}},
 		Mode: &store.TenantModeConfig{AccessMode: store.AccessPoolFree}}, "platform"); err != nil {
 		t.Fatal(err)
 	}

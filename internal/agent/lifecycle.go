@@ -222,7 +222,6 @@ func (c *Core) conflict(h, reason string) error {
 	c.life.Conflicts[h] = HomeConflict{h, reason, time.Now(), b.AuthSHA, b.AuthAbsent}
 	c.mu.Lock()
 	c.lastError = reason
-	c.desktopHint = false
 	c.mu.Unlock()
 	return errors.New(reason)
 }
@@ -291,9 +290,6 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 		if d.state.ReturnWiped {
 			return nil
 		}
-	}
-	if c.LegacyV1 {
-		return nil
 	}
 	if c.keepLogin {
 		if err = c.releaseKept(d); err != nil {
@@ -592,7 +588,6 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt bool) error {
 		if conflict, blocked := c.life.Conflicts[h]; blocked {
 			c.mu.Lock()
 			c.lastError = conflict.Reason
-			c.desktopHint = false
 			c.mu.Unlock()
 			continue
 		}

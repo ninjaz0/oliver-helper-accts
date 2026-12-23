@@ -12,7 +12,7 @@ func TestOnlySignedInDevicesOfActiveUsersMayReport(t *testing.T) {
 	f := newUsageFixture(t, 0)
 	ctx := t.Context()
 	var other string
-	if err := f.st.db.QueryRow(`INSERT INTO tenants(id, name, key_hash, created_at) VALUES('t_other', '另一用户', 'k', 1) RETURNING id`).Scan(&other); err != nil {
+	if err := f.st.db.QueryRow(`INSERT INTO tenants(id, name, created_at) VALUES('t_other', '另一用户', 1) RETURNING id`).Scan(&other); err != nil {
 		t.Fatal(err)
 	}
 	may := func(dev, tenant string, want bool) {

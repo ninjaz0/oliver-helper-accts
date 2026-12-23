@@ -103,7 +103,7 @@ func TestExclusiveConfirmExpiresAtAndConflictCodes(t *testing.T) {
 		t.Fatalf("expected ready card, got %+v err=%v", ready, err)
 	}
 	// Non-eligible tenant yields structured tenant_ineligible code.
-	err = s.AssignExclusive(exclID, "tnt_missing", ready.SampleID, "admin:alice")
+	err = s.AssignExclusive(exclID, "tnt_missing", "admin:alice")
 	if !errors.Is(err, ErrConflict) || DenialCode(err) != "tenant_ineligible" {
 		t.Fatalf("expected tenant_ineligible, got %v (code=%q)", err, DenialCode(err))
 	}
@@ -117,7 +117,7 @@ func TestExclusiveConfirmExpiresAtAndConflictCodes(t *testing.T) {
 		t.Fatalf("CreateTenant: %v", err)
 	}
 	// Pages from before 0.6 still send the reading they saw. It is ignored.
-	if err := s.AssignExclusive(exclID, tntID, "any", "admin:alice"); err != nil {
+	if err := s.AssignExclusive(exclID, tntID, "admin:alice"); err != nil {
 		t.Fatalf("AssignExclusive: %v", err)
 	}
 	// Tenant snapshot must show selected (not confirmed) for never-acked device.
@@ -165,31 +165,5 @@ func TestImportReceiptsSettleAfterRestart(t *testing.T) {
 		if strings.Join(got, " ") != want {
 			t.Fatalf("%s: %v, want %s", batch, got, want)
 		}
-	}
-}
-
-// Development databases have the table without the interrupted status.
-func TestImportReceiptsReplaceDevelopmentTable(t *testing.T) {
-	s := newPoolFixture(t).st
-	var ddl string
-	if err := s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE name='import_receipts'`).Scan(&ddl); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.db.Exec(`DROP TABLE import_receipts;` + strings.Replace(ddl, ",'interrupted'", "", 1)); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := s.ReserveImportBatch("admin", "old", 2); err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
-		if err := s.initialize(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, _, err := s.ReserveImportBatch("admin", "new", 1); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.MarkImportItem("admin", "new", 0, ImportReceiptInterrupted, "", ""); err != nil {
-		t.Fatal(err)
 	}
 }

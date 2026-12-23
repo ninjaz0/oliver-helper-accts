@@ -39,11 +39,8 @@ func TestWebRoutesPortalAtRootAdminUnderAdmin(t *testing.T) {
 		return res, string(b)
 	}
 
-	for p, want := range map[string]string{"/admin": "/admin/", "/portal": "/", "/portal/": "/"} {
-		res, _ := get(p)
-		if res.StatusCode != http.StatusFound || res.Header.Get("Location") != want {
-			t.Fatalf("GET %s: want 302 -> %s, got %d -> %q", p, want, res.StatusCode, res.Header.Get("Location"))
-		}
+	if res, _ := get("/admin"); res.StatusCode != http.StatusFound || res.Header.Get("Location") != "/admin/" {
+		t.Fatal("missing admin redirect", res.StatusCode, res.Header.Get("Location"))
 	}
 
 	_, styles := get("/styles.css")
@@ -124,6 +121,9 @@ func TestAdminUserDualIdentityAndDesktopBoundary(t *testing.T) {
 		b, _ := json.Marshal(body)
 		req, _ := http.NewRequest(method, ts.URL+p, bytes.NewReader(b))
 		req.Header.Set("Content-Type", "application/json")
+		if strings.HasPrefix(p, "/agent/") {
+			req.Header.Set(buildHeader, "700")
+		}
 		res, err := c.Do(req)
 		if err != nil {
 			t.Fatal(err)

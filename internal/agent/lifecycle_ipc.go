@@ -64,11 +64,8 @@ func (c *Core) allowChange(method string) error {
 	if err := c.usableLocked(); err != nil && !(isUpdateMethod(method) && !errors.Is(err, ErrCoreNotReady)) {
 		return err
 	}
-	if c.LegacyV1 {
-		return nil
-	}
 	switch method {
-	case "dismiss_desktop_hint", "retry_desktop", "prepare_update", "set_update_lock":
+	case "retry_desktop", "prepare_update", "set_update_lock":
 		return nil
 	case "stop_hosting", "retry_pending_return", "resolve_conflict", "set_hosting_intent", "prepare_shutdown", "disconnect", "renew_cert", "update_preferences":
 		return nil
@@ -223,7 +220,6 @@ func (c *Core) lifecycleCall(ctx context.Context, method string, raw json.RawMes
 		if resolved {
 			c.mu.Lock()
 			c.lastError = ""
-			c.desktopHint = false
 			c.mu.Unlock()
 			if err = c.startDaemonLocked(); err != nil {
 				return nil, err

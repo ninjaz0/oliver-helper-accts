@@ -64,7 +64,7 @@ func compatibleHello(h agent.Hello) bool {
 	if !h.Compatible || h.ProtocolVersion != 2 || h.SchemaVersion != agent.SnapshotSchemaVersion || h.Build == "" {
 		return false
 	}
-	for _, m := range []string{"get_snapshot", "export_diagnostics", "stop_hosting", "set_hosting_intent", "resolve_conflict", "retry_pending_return"} {
+	for _, m := range []string{"get_snapshot", "export_diagnostics", "stop_hosting", "set_hosting_intent", "resolve_conflict", "retry_pending_return", "stop_hosting_if_match", "retry_pending_return_if_match"} {
 		if !slices.Contains(h.SupportedMethods, m) {
 			return false
 		}
@@ -104,8 +104,7 @@ func (c *ipcClient) read(negotiated <-chan struct{}, emit func(pushEvent)) {
 			if json.Unmarshal(msg.Data, &s) != nil || s.SchemaVersion != agent.SnapshotSchemaVersion {
 				return
 			}
-			refreshGrantDisplay(&s)
-			data = pushSnapshot(s, msg.Data)
+			data = s
 		case "background_state", "quit_requested", "update_state":
 			continue
 		}
@@ -164,13 +163,6 @@ func (c *ipcClient) Call(ctx context.Context, m string, raw json.RawMessage) (an
 		if requiresCapability(m) {
 			return nil, errUpgradeHelper
 		}
-		// A 0.5.0 helper can outlive the upgrade. It still hosts, so keep it.
-		if m == "exclusive_login_start" {
-			return nil, errors.New("后台仍是旧版本，请重启电脑后再上号")
-		}
-		if m == "exclusive_secret" || m == "refresh_exclusive" {
-			return nil, errors.New("后台仍是旧版本，请重启电脑后再查看")
-		}
 		return nil, errIncompatible
 	}
 	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
@@ -180,27 +172,6 @@ func (c *ipcClient) Call(ctx context.Context, m string, raw json.RawMessage) (an
 		return nil, err
 	}
 	return decodeIPCResult(m, data)
-}
-
-// A compatible background helper can outlive an app upgrade. Replace only
-// the expiry notice and row formatting. Preserve unrelated helper notices.
-func refreshGrantDisplay(s *agent.LocalSnapshot) {
-	if s.Lifecycle.ProtocolVersion != 2 || len(s.CloudGrants) == 0 && s.Grant.GrantID == "" {
-		return
-	}
-	v := agent.BuildSnapshotView(*s, time.Now())
-	s.View.SwitcherItems = v.SwitcherItems
-	isExpiry := func(n agent.DesktopNotice) bool { return n.ID == "grant_expiring" }
-	notices := slices.DeleteFunc(slices.Clone(s.View.Notices), isExpiry)
-	if i := slices.IndexFunc(v.Notices, isExpiry); i >= 0 {
-		n := v.Notices[i]
-		at := slices.IndexFunc(notices, func(other agent.DesktopNotice) bool { return other.Priority > n.Priority })
-		if at < 0 {
-			at = len(notices)
-		}
-		notices = slices.Insert(notices, at, n)
-	}
-	s.View.Notices = notices
 }
 
 // A successful hello does not make a later incompatible snapshot safe to
@@ -232,7 +203,6 @@ func decodeIPCResult(method string, data json.RawMessage) (any, error) {
 		if json.Unmarshal(data, &r) != nil || r.Snapshot.SchemaVersion != agent.SnapshotSchemaVersion {
 			return nil, errIncompatible
 		}
-		refreshGrantDisplay(&r.Snapshot)
 		return r, nil
 	case "request_swap", "restore_personal", "renew_cert":
 		var fields map[string]json.RawMessage
@@ -240,7 +210,6 @@ func decodeIPCResult(method string, data json.RawMessage) (any, error) {
 		if json.Unmarshal(data, &fields) != nil || json.Unmarshal(fields["snapshot"], &s) != nil || s.SchemaVersion != agent.SnapshotSchemaVersion {
 			return nil, errIncompatible
 		}
-		refreshGrantDisplay(&s)
 		snapshot, err := json.Marshal(s)
 		if err != nil {
 			return nil, err
@@ -252,7 +221,6 @@ func decodeIPCResult(method string, data json.RawMessage) (any, error) {
 		if json.Unmarshal(data, &s) != nil || s.SchemaVersion != agent.SnapshotSchemaVersion {
 			return nil, errIncompatible
 		}
-		refreshGrantDisplay(&s)
 		return s, nil
 	}
 }

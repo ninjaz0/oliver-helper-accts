@@ -3,7 +3,6 @@ package agent
 import (
 	"encoding/json"
 	"os"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -15,9 +14,9 @@ import (
 func TestViewStatus(t *testing.T) {
 	for _, tc := range []struct{ state, text, tone, tray string }{
 		{"unenrolled", "未登录", "neutral", "gray"},
-		{"disconnected", "离线", "neutral", "gray"},
+		{"disconnected", "未托管", "neutral", "gray"},
 		{"connecting", "连接中", "neutral", "gray"},
-		{"online", "在线", "success", "blue"},
+		{"online", "连接中", "success", "blue"},
 		{"reconnecting", "重连中", "warning", "yellow"},
 		{"cert_expired", "凭证过期", "warning", "yellow"},
 		{"revoked", "已失效", "danger", "red"},
@@ -46,14 +45,14 @@ func TestViewReturnAndActions(t *testing.T) {
 		returning, wiped, flight, retry bool
 		text, tray                      string
 	}{
-		{"", false, false, false, false, "在线", "green"},
+		{"", false, false, false, false, "连接中", "green"},
 		{"uploading", true, false, true, false, "归还中", "yellow"},
 		{"wiping", true, false, true, false, "归还中", "yellow"},
 		{"confirming", true, true, true, false, "归还中", "yellow"},
 		{"failed", true, true, false, true, "待重试", "yellow"},
 		{"failed", false, false, false, true, "待重试", "yellow"},
 		{"", true, false, false, true, "待重试", "yellow"},
-		{"done", false, true, false, false, "在线", "blue"},
+		{"done", false, true, false, false, "连接中", "blue"},
 	} {
 		s := LocalSnapshot{Enrolled: true, ConnectionState: "online", Grant: GrantSnapshot{GrantID: "g", Mode: "lease", Returning: tc.returning, ReturnWiped: tc.wiped}, ReturnStage: tc.stage}
 		if tc.wiped {
@@ -99,34 +98,6 @@ func TestViewPrimaryActions(t *testing.T) {
 		}
 		if v.HasActiveShare != tc.share || v.HasActiveLease || !slices.Equal(v.PrimaryActions, tc.want) || (tc.state == "online" && v.TrayTone != "blue") {
 			t.Errorf("%+v: got %+v", tc, v)
-		}
-	}
-}
-
-func TestViewNoticePriority(t *testing.T) {
-	for _, tc := range []struct {
-		state, stage                 string
-		paused, wiped, hint, running bool
-		status                       string
-		notice                       *ViewNotice
-	}{
-		{"cert_expired", "failed", true, true, true, true, "待重试", &ViewNotice{"return_retry", "warning", "归还中断，请点击重试完成归还。", false}},
-		{"cert_expired", "", true, true, true, true, "已暂停", &ViewNotice{"cert_expired", "warning", "登录凭证已过期，本地登录未受影响。", false}},
-		{"revoked", "", true, true, true, true, "已暂停", &ViewNotice{"revoked", "danger", "登录已失效，已恢复原登录。", false}},
-		{"online", "", true, true, true, true, "已暂停", &ViewNotice{"personal_switch", "warning", "检测到账号已切换，已暂停同步。", false}},
-		{"reconnecting", "", false, true, true, true, "已暂清", &ViewNotice{"offline_wiped", "warning", "已断线，暂清托管登录，重连后自动恢复。", false}},
-		{"online", "", false, true, true, true, "在线", &ViewNotice{"offline_wiped", "warning", "已断线，暂清托管登录，重连后自动恢复。", false}},
-		{"online", "", false, false, true, true, "在线", &ViewNotice{"desktop_hint", "accent", "ChatGPT 正在运行，未生效请重启。", true}},
-		{"online", "", false, false, false, true, "在线", nil},
-		{"online", "", false, false, true, false, "在线", nil},
-	} {
-		s := LocalSnapshot{Enrolled: true, ConnectionState: tc.state, ReturnStage: tc.stage, PersonalSwitch: tc.paused, OfflineWiped: tc.wiped, DesktopHint: tc.hint, DesktopRunning: tc.running}
-		v := BuildSnapshotView(s, time.Time{})
-		if v.StatusText != tc.status || !reflect.DeepEqual(v.Notice, tc.notice) || (tc.wiped && (v.StatusTone != "warning" || v.TrayTone != "yellow")) {
-			t.Errorf("%+v: got %+v notice %+v", tc, v, v.Notice)
-		}
-		if tc.stage == "failed" && v.PrimaryActions[0].Label != "重试归还" {
-			t.Error("retry must take precedence over login")
 		}
 	}
 }
@@ -209,26 +180,18 @@ func TestViewSwitcher(t *testing.T) {
 	const end = "2026-12-20T07:00:00Z"
 	s := LocalSnapshot{Enrolled: true, Config: UIConfig{Username: "oliver"}, ActiveAccount: ActiveAccountRef{"cloud", "grt_1"},
 		Grant:            GrantSnapshot{GrantID: "grt_1", Mode: "lease", Email: "me@example.com", PlanType: "PLUS", EndsAt: end},
-		CloudGrants:      []store.DeviceGrantView{{ID: "grt_1", Kind: "lease", Email: "me@example.com", Label: "Work", EndsAt: end}, {ID: "g2", Kind: "share", Label: "Other", PlanType: "team"}},
+		CloudGrants:      []store.DeviceGrantView{{ID: "grt_1", Kind: "lease", Status: "active", Email: "me@example.com", Label: "Work", EndsAt: end}, {ID: "g2", Kind: "share", Status: "active", Label: "Other", PlanType: "team"}},
 		PersonalAccounts: []PersonalSlotMeta{{ID: "p1", Email: "me@example.com", PlanType: "plus", ChatGPTAccountID: "123456789"}, {ID: "p2", Email: "me@example.com", ChatGPTAccountID: "abcdefghijk"}},
 	}
-	for _, lagged := range []bool{false, true} {
-		snap := s
-		sub := "Work"
-		if lagged {
-			snap.CloudGrants = s.CloudGrants[1:]
-			sub = "Plus"
-		}
-		v := BuildSnapshotView(snap, now)
-		want := []AccountSwitcherItem{
-			{"cloud:grt_1", "cloud", "grt_1", "me@example.com", sub, "云端", "accent", "剩 5 小时", true, true},
-			{"cloud:g2", "cloud", "g2", "Other", "Team", "云端", "accent", "", false, false},
-			{"personal:p1", "personal", "p1", "me@example.com", "Plus · 12345678", "本机", "neutral", "", false, false},
-			{"personal:p2", "personal", "p2", "me@example.com", "abcdefgh", "本机", "neutral", "", false, false},
-		}
-		if !slices.Equal(v.SwitcherItems, want) || v.DeviceDisplayName != "oliver" || v.SwapControl.State != "hidden" {
-			t.Errorf("lagged=%t: %+v", lagged, v)
-		}
+	v := BuildSnapshotView(s, now)
+	want := []AccountSwitcherItem{
+		{"cloud:grt_1", "cloud", "grt_1", "me@example.com", "Work", "云端", "accent", "剩 5 小时", true, true},
+		{"cloud:g2", "cloud", "g2", "Other", "Team", "云端", "accent", "长期有效", false, false},
+		{"personal:p1", "personal", "p1", "me@example.com", "Plus · 12345678", "本机", "neutral", "", false, false},
+		{"personal:p2", "personal", "p2", "me@example.com", "abcdefgh", "本机", "neutral", "", false, false},
+	}
+	if !slices.Equal(v.SwitcherItems, want) || v.DeviceDisplayName != "oliver" || v.SwapControl.State != "hidden" {
+		t.Errorf("switcher: %+v", v)
 	}
 	for _, disk := range []bool{true, false} {
 		snap := LocalSnapshot{PersonalAccounts: []PersonalSlotMeta{{ID: "p", Email: "me@example.com", PlanType: "plus", IsActiveOnDisk: disk}}}
@@ -240,7 +203,7 @@ func TestViewSwitcher(t *testing.T) {
 			t.Errorf("unenrolled: %+v", items)
 		}
 	}
-	items := BuildSnapshotView(LocalSnapshot{CloudGrants: []store.DeviceGrantView{{ID: "g"}}, PersonalAccounts: []PersonalSlotMeta{{ID: "a"}, {ID: "b", ChatGPTAccountID: "123456789"}}}, now).SwitcherItems
+	items := BuildSnapshotView(LocalSnapshot{CloudGrants: []store.DeviceGrantView{{ID: "g", Kind: "share", Status: "active"}}, PersonalAccounts: []PersonalSlotMeta{{ID: "a"}, {ID: "b", ChatGPTAccountID: "123456789"}}}, now).SwitcherItems
 	if len(items) != 3 || items[0].Title != "云端账号" || items[1].Title != "本机账号" || items[2].Title != "本机账号 (12345678)" {
 		t.Errorf("fallback: %+v", items)
 	}

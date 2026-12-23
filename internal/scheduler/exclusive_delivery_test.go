@@ -39,20 +39,18 @@ func TestExclusiveDeliveryFollowsTwoDevices(t *testing.T) {
 		}
 		check(f.st.SaveExclusiveLogin(id, gen, store.AccountUpsertInput{Email: a.Email, PlanType: "pro", ChatGPTAccountID: id, ChatGPTUserID: id, ATExpiresAt: f.clock().Add(72 * time.Hour).Unix(), Bundle: vault.TokenBundle{AccessToken: at, RefreshToken: "rt-" + at, IDToken: idToken[id], ChatGPTAccountID: id}, SourceKind: source, Actor: "test"}))
 	}
-	sample := func(id string, used float64) string {
+	sample := func(id string, used float64) {
 		a, err := f.st.Exclusive(id)
 		check(err)
 		_, err = f.st.SaveExclusiveQuota(a, "pro", store.QuotaSnapshot{HasPrimaryWindow: true, PrimaryWindowSeconds: 604800, PrimaryUsedPercent: used}, "", false)
 		check(err)
-		a, err = f.st.Exclusive(id)
-		check(err)
-		return a.SampleID
 	}
 	add := func(name string, days int64) string {
 		id, err := f.st.CreateExclusive(store.ExclusiveInput{Email: name + "@example.test", Password: "fake-password", TOTPSecret: "JBSWY3DPEHPK3PXP", ValidDays: days}, "test")
 		check(err)
 		login(id, 0, name)
-		check(f.st.AssignExclusive(id, u, sample(id, 0), "platform"))
+		sample(id, 0)
+		check(f.st.AssignExclusive(id, u, "platform"))
 		return id
 	}
 	assertPush := func(id, at string, gen int64, chans ...chan hub.ServerMessage) {

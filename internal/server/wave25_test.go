@@ -18,7 +18,7 @@ func TestGrantDeliveryStatusAndExpectedStatusGuard(t *testing.T) {
 		t.Fatalf("CreatePool: %v", err)
 	}
 	if err := e.store.UpdateTenant(e.tenant, store.TenantInput{
-		Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 5, PoolIDs: []string{poolID},
+		Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 5, Pools: []store.TenantPoolInput{{PoolID: poolID}},
 	}, "platform_key"); err != nil {
 		t.Fatalf("UpdateTenant: %v", err)
 	}
@@ -132,7 +132,7 @@ func TestExclusiveChallengeSeparatesNetworkFailure(t *testing.T) {
 
 func TestCancelUnknownDeviceFlowIsNotConfirmed(t *testing.T) {
 	e := newUsageEnv(t, usageEnvOpts{})
-	controlRequest(t, e.gatewayFixture, "admin-session", http.MethodPost, "/api/accounts/login/device/gone/cancel", map[string]any{}, http.StatusNotFound)
+	controlRequest(t, e.gatewayFixture, "admin-session", http.MethodPost, "/api/accounts/login/flows/gone/cancel", map[string]any{}, http.StatusNotFound)
 }
 
 // The console sends a batch again after a lost reply. The second request must

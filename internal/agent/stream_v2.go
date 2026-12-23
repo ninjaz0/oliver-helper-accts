@@ -151,9 +151,6 @@ func (a *confirmation) valid(now sentAt) bool {
 }
 
 func (c *Core) deadlineLoop(ctx context.Context) {
-	if c.LegacyV1 {
-		return
-	}
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	for {
