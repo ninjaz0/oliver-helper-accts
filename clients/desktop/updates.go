@@ -152,6 +152,8 @@ type updateController struct {
 	settles  time.Time // when that is over
 	leaving  bool
 	hurried  bool
+
+	lockError string // so that it is not written down every few seconds
 }
 
 func newUpdateController(world updateWorld, in installer, rt runtimeInfo, broadcast func(updateState)) *updateController {
@@ -691,8 +693,16 @@ func (u *updateController) enforce(ctx context.Context) {
 	on := mustLock(f, u.timing)
 	if on || was || u.world.locked() {
 		// A lock lasts for a minute, so this also renews it.
+		text := ""
 		if err := u.world.lock(ctx, on); err != nil {
-			u.in.log("cannot change the lock to %v: %v", on, err)
+			text = fmt.Sprintf("cannot change the lock to %v: %v", on, err)
+		}
+		u.mu.Lock()
+		news := text != u.lockError
+		u.lockError = text
+		u.mu.Unlock()
+		if news && text != "" {
+			u.in.log("%s", text)
 		}
 	}
 	if on != was {

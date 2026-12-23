@@ -45,6 +45,7 @@ type releaseServer struct {
 	cutAfter int // bytes of an answer before the connection breaks, 0 for never
 	requests []string
 	status   int
+	noRange  bool
 }
 
 type updateSetup struct {
@@ -140,6 +141,9 @@ func (s *releaseServer) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		_, _ = w.Write(s.signed[build])
 		return
+	}
+	if s.noRange {
+		r.Header.Del("Range")
 	}
 	data, ok := s.files[r.URL.Path]
 	if !ok {
@@ -287,6 +291,65 @@ func TestDownloadContinues(t *testing.T) {
 	u.check(t, stage)
 	if last := u.srv.requests[len(u.srv.requests)-1]; !strings.HasSuffix(last, "bytes=1000-") {
 		t.Fatal(last)
+	}
+}
+
+// A proxy that forgets the range and breaks off at the same place every time.
+func TestDownloadThatStandsStillEnds(t *testing.T) {
+	u := newUpdateSetup(t)
+	u.release.Windows["amd64"].Deltas = nil
+	u.publish(t)
+	u.srv.noRange, u.srv.cutAfter = true, int(u.release.Windows["amd64"].Files[0].GzSize)/2
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	_, err := u.src.Stage(ctx, u.app, &u.release, nil)
+	if err == nil || ctx.Err() != nil {
+		t.Fatal("never ends", err)
+	}
+	if n := len(u.srv.requests); n > 2*updateTries {
+		t.Fatal(n, "requests")
+	}
+	if errors.As(err, new(UpdateHereError)) {
+		t.Fatal("blames this computer", err)
+	}
+}
+
+// Only what certainly lies on this computer may lock it out in the end.
+func TestWhoIsToBlame(t *testing.T) {
+	here := func(change func(*updateSetup)) bool {
+		u := newUpdateSetup(t)
+		change(u)
+		r, err := u.src.Release(t.Context(), 710)
+		if err == nil {
+			_, err = u.src.Stage(t.Context(), u.app, r, nil)
+		}
+		if err == nil {
+			t.Fatal("no error")
+		}
+		return errors.As(err, new(UpdateHereError))
+	}
+	for name, change := range map[string]func(*updateSetup){
+		"signature": func(u *updateSetup) { _, u.key, _ = ed25519.GenerateKey(nil); u.publish(t) },
+		"number": func(u *updateSetup) {
+			u.srv.signed[710] = u.srv.signed[711]
+			u.release.Build = 711
+			u.publish(t)
+			u.srv.signed[710] = u.srv.signed[711]
+		},
+		"file": func(u *updateSetup) {
+			u.release.Windows["amd64"].Deltas = nil
+			u.publish(t)
+			p := u.release.Windows["amd64"].Files[0].GzURL
+			u.srv.files[p] = bytes.Repeat([]byte("x"), len(u.srv.files[p]))
+		},
+		"server": func(u *updateSetup) { u.srv.status = 503 },
+	} {
+		if here(change) {
+			t.Error("blames this computer:", name)
+		}
+	}
+	if !here(func(u *updateSetup) { _ = os.Remove(u.app) }) || !here(func(u *updateSetup) { _ = os.WriteFile(u.src.cacheDir(), nil, 0o600) }) {
+		t.Error("does not blame this computer")
 	}
 }
 
@@ -457,5 +520,74 @@ func TestCommandLineEndsWhenTooOld(t *testing.T) {
 	}
 	if got := <-builds; got != "700" || len(builds) != 0 {
 		t.Fatal(got, len(builds))
+	}
+}
+
+// While an update runs, only the program that will stay may write.
+func TestWhoMayWriteDuringAnUpdate(t *testing.T) {
+	old := Build
+	defer func() { Build = old }()
+	for phase, may := range map[string][2]bool{UpdatePrepared: {false, false}, UpdateReady: {false, true}, UpdateTrial: {true, true}, UpdateUndo: {true, false}} {
+		dir := t.TempDir()
+		if err := testRecord(filepath.Join(dir, "test.app"), phase).Save(dir); err != nil {
+			t.Fatal(err)
+		}
+		for i, build := range []string{"700", "701"} {
+			Build = build
+			if err := checkUpdateJournal(dir); (err == nil) != may[i] {
+				t.Error(phase, build, err)
+			}
+		}
+	}
+}
+
+func TestFingerprint(t *testing.T) {
+	root := t.TempDir()
+	app := filepath.Join(root, "A.app")
+	files := map[string]string{"Contents/MacOS/a": "a", "Contents/b": "b"}
+	b := &update.BundleRelease{}
+	for p, text := range map[string]string{"Contents/b": "b", "Contents/MacOS/a": "a"} {
+		b.Files = append(b.Files, update.FileArtifact{Path: p, SHA256: sha256Hex([]byte(text)), Size: 1, Mode: 0o644})
+	}
+	put := func(p, text string) {
+		p = filepath.Join(app, filepath.FromSlash(p))
+		if err := errors.Join(os.MkdirAll(filepath.Dir(p), 0o755), os.WriteFile(p, []byte(text), 0o644)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for p, text := range files {
+		put(p, text)
+	}
+	is := func() string {
+		t.Helper()
+		f, err := Fingerprint(app)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	signed := ReleaseFingerprint("darwin", b)
+	if runtime.GOOS != "windows" && is() != signed {
+		t.Fatal("not what was signed")
+	}
+	before := is()
+	put("Contents/b", "c")
+	if is() == before {
+		t.Fatal("a changed file")
+	}
+	put("Contents/b", "b")
+	put("Contents/c", "")
+	if is() == before {
+		t.Fatal("one more file")
+	}
+	_ = os.Remove(filepath.Join(app, "Contents", "c"))
+	if is() != before {
+		t.Fatal("not stable")
+	}
+	if one, err := Fingerprint(filepath.Join(app, "Contents", "b")); err != nil || one != ReleaseFingerprint("windows", &update.BundleRelease{Files: []update.FileArtifact{{SHA256: sha256Hex([]byte("b"))}}}) {
+		t.Fatal(one, err)
+	}
+	if _, err := Fingerprint(filepath.Join(root, "nothing")); err == nil {
+		t.Fatal("no error")
 	}
 }

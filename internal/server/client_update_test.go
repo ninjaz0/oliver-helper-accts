@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -91,6 +92,7 @@ type updateComputer struct {
 	u         *updateServer
 	id, token string
 	build     int
+	platform  string // "windows-amd64" unless it says so
 }
 
 func (u *updateServer) computer(user string, build int) *updateComputer {
@@ -113,7 +115,7 @@ func (c *updateComputer) header() http.Header {
 	}
 	if c.build > 0 {
 		h.Set(buildHeader, fmt.Sprint(c.build))
-		h.Set(platformHeader, "windows-amd64")
+		h.Set(platformHeader, cmp.Or(c.platform, "windows-amd64"))
 		h.Set(featuresHeader, "client-login,auto-update")
 	}
 	return h
@@ -459,8 +461,11 @@ func TestBrokenReleaseIsNeverAskedFor(t *testing.T) {
 			u.publish(710, "0.7.1")
 			u.insider("tester", true)
 			u.must(u.store.PushClientTest(710, "0.7.1", "x"))
-			breakIt(u)
 			c := u.computer("tester", 700)
+			if p := c.wants(); p.Build != 710 { // it was fine, and is remembered
+				t.Fatalf("%+v", p)
+			}
+			breakIt(u)
 			if p := c.wants(); p.Build != 0 {
 				t.Fatalf("%+v", p)
 			}
@@ -469,5 +474,41 @@ func TestBrokenReleaseIsNeverAskedFor(t *testing.T) {
 				t.Fatal("locked out by a fault of the server", got)
 			}
 		})
+	}
+}
+
+// A release for one system says nothing to the computers with another one.
+func TestReleaseForOneSystem(t *testing.T) {
+	u := newUpdateServer(t)
+	u.publish(710, "0.7.1") // Windows only
+	u.insider("tester", true)
+	win, mac := u.computer("tester", 700), u.computer("tester", 700)
+	mac.platform = "darwin-arm64"
+	u.must(u.store.PushClientTest(710, "0.7.1", "x"))
+	win.do("POST", "/agent/v1/update-result", `{"result":"updated","from":700,"build":710}`)
+	u.must(u.store.PromoteClient(710, "0.7.1", []string{"windows"}, false, "x"))
+	policy := func(c *updateComputer) (p clientPolicy) {
+		res, body := c.do("GET", "/agent/v1/update-policy", "")
+		if res.StatusCode != 200 || json.Unmarshal(body, &p) != nil {
+			t.Fatal(res.StatusCode, string(body))
+		}
+		return p
+	}
+	if p := win.wants(); p.Build != 710 || policy(win) != p {
+		t.Fatalf("%+v", p)
+	}
+	if p := mac.wants(); p.Build != 0 || p.Required || policy(mac) != p {
+		t.Fatalf("%+v", p)
+	}
+	u.ahead.Add(int64(24 * time.Hour))
+	if got := win.connects("/agent/v2/stream"); got != http.StatusUpgradeRequired {
+		t.Fatal(got)
+	}
+	if got := mac.connects("/agent/v2/stream"); got != 101 {
+		t.Fatal("locked out without a way to update", got)
+	}
+	nobody := &updateComputer{u: u, build: 700}
+	if res, _ := nobody.do("GET", "/agent/v1/update-policy", ""); res.StatusCode != http.StatusForbidden {
+		t.Fatal(res.StatusCode)
 	}
 }
