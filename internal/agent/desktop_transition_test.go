@@ -225,7 +225,16 @@ func TestRC1BusyMigrationRetainsOwnershipAndIntent(t *testing.T) {
 			if s.Lifecycle.Intent != "stopped" || s.ConnectionState == "online" {
 				t.Fatal("automatic activation after stop")
 			}
-			if kind == "edited" || kind == "conflict" {
+			if kind == "edited" {
+				// The person has signed in meanwhile. ChatGPT is not disturbed.
+				if len(s.Lifecycle.Conflicts) > 0 || app.quits.Load() != 0 {
+					t.Fatal("did not leave it to the person", s.Lifecycle.Conflicts, app.quits.Load())
+				}
+				wantFile(t, auth, before)
+				wantAbsent(t, filepath.Join(h, managedMarkerFile))
+				return
+			}
+			if kind == "conflict" {
 				if len(s.Lifecycle.Conflicts) == 0 || app.quits.Load() != 0 {
 					t.Fatal("disturbed a real conflict")
 				}

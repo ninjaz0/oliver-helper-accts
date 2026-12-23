@@ -16,7 +16,8 @@ import (
 // replaceFile publishes src as dst with one rename, so whoever reads finds the
 // old file or the new one, also after a power failure. The new file brings its
 // own permissions along. Another program can keep dst open and write to it
-// before the next attempt, so check, if any, runs right before each one.
+// before the next attempt, so check, if any, runs right before each one, and the
+// attempts end soon.
 func replaceFile(src, dst string, check func() error) error {
 	info, err := os.Lstat(dst)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -133,6 +134,8 @@ func copyAccess(from, to string) error {
 }
 
 // renameFile puts src in the place of dst. The file system does that at once.
+// Only we write the records of an update, so there is nothing to compare and it
+// can wait longer than replaceFile.
 // Somebody who has dst open, or a virus scanner, may be in the way for a moment.
 func renameFile(src, dst string) error {
 	for until := time.Now().Add(updateFilePatience); ; time.Sleep(10 * time.Millisecond) {
