@@ -8,6 +8,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -40,12 +41,15 @@ func run(out string) error {
 	if err != nil {
 		return err
 	}
-	found, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", module).Output()
-	if err != nil {
-		return fmt.Errorf("find Wails: %w", err)
+	// Unlike `go list`, this also gets it on a computer that has not built the
+	// client before.
+	found, err := exec.Command("go", "mod", "download", "-json", module).Output()
+	var wails struct{ Dir, Error string }
+	if e := json.Unmarshal(found, &wails); e != nil || wails.Dir == "" {
+		return fmt.Errorf("find Wails: %w", errors.Join(err, e, errors.New(wails.Error)))
 	}
 	copied := filepath.Join(out, "wails")
-	if err = os.CopyFS(copied, os.DirFS(strings.TrimSpace(string(found)))); err != nil {
+	if err = os.CopyFS(copied, os.DirFS(wails.Dir)); err != nil {
 		return err
 	}
 	file := filepath.Join(copied, filepath.FromSlash(source))
