@@ -254,7 +254,7 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 	c.mu.Lock()
 	cfgErr := c.readConfig(true)
 	c.cfg.CodexHomes = DiscoverCodexHomes(c.cfg.CodexHomes)
-	d := c.newDaemon(c.identityGen, c.cfg.ServerURL, nil, "", c.cfg.CodexHomes)
+	d := c.newDaemon(c.identityGen, 0, c.cfg.ServerURL, nil, "", c.cfg.CodexHomes)
 	if c.authModeLocked() != "" {
 		c.connectionState = "disconnected"
 	} else {

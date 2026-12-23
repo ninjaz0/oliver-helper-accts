@@ -38,7 +38,7 @@ const (
 	updateCoreWait    = 2 * time.Minute  // for its Core after that, macOS may need three attempts for the service
 	updateLongest     = 8 * time.Minute  // from the first record to the last word of the installer
 	updateNoShow      = 20 * time.Second // for a new program to appear, where the system does not name its process
-	updateConfirmed   = time.Minute      // for which the last word of the server is good, a computer may sleep in between
+	updateAskWait     = 5 * time.Second  // for the last word of the server, the hosted login waits
 	updateSettleTime  = 3 * time.Minute  // of work before the old program is deleted
 	updateMaxStarts   = 3                // of a new program that ends without order
 	updateMaxUndos    = 3                // attempts to go back
@@ -62,8 +62,9 @@ type installOps struct {
 	find    func(app string) []int // processes of the application, nil if launch names them
 	alive   func(pid int) bool
 	end     func(pid int, app string)
-	release func(app string) error     // ends the background service
-	begin   func(program string) error // runs a program as the installer
+	release func(app string) error        // ends the background service
+	wanted  func(build int) (bool, error) // asks the server
+	begin   func(program string) error    // runs a program as the installer
 	hold    func(dir string) (release func(), err error)
 	step    func(what string, do func() error) error // everything that lasts, tests interrupt it
 }
@@ -80,6 +81,11 @@ type installer struct {
 func newInstaller(dir string) installer {
 	in := installer{dir: dir, installOps: systemInstall, exitWait: updateExitWait, healthWait: updateHealthWait, coreWait: updateCoreWait, noShow: updateNoShow, releaseWait: updateReleaseWait, grace: 3 * time.Second, poll: 50 * time.Millisecond}
 	in.begin, in.hold = beginInstaller, agent.HoldTrial
+	in.wanted = func(build int) (bool, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), updateAskWait)
+		defer cancel()
+		return agent.StillWanted(ctx, dir, build)
+	}
 	in.step = drillStep(dir, func(_ string, do func() error) error { return do() })
 	return in
 }
@@ -133,9 +139,8 @@ func programIn(app string) string {
 	return app
 }
 
-// start runs the old program as the installer of the update on record. confirmed
-// is when the server was asked last, unless the update is undone.
-func (in installer) start(confirmed time.Time) error {
+// start runs the old program as the installer of the update on record.
+func (in installer) start() error {
 	r, err := agent.ReadUpdateRecord(in.dir)
 	if err != nil || r == nil {
 		return errHandoff
@@ -147,12 +152,6 @@ func (in installer) start(confirmed time.Time) error {
 	// It has waited there for some time. Nothing runs that nobody has checked.
 	if is, err := agent.Fingerprint(from); err != nil || is != r.Original {
 		return errors.Join(errors.New("保留的旧版本已损坏"), err)
-	}
-	if r.Phase == agent.UpdateReady {
-		r.Confirmed = confirmed
-		if err := in.save(r); err != nil {
-			return err
-		}
 	}
 	return in.step("begin", func() error { return in.begin(programIn(from)) })
 }
@@ -177,15 +176,28 @@ func (in installer) finish(build int) error {
 	if err != nil {
 		return errors.Join(in.failed(*r, "无法保存更新进度"), in.open(r.App, r.Reopen))
 	}
-	if reason, err := in.replace(r); err != nil {
-		if reason == "" {
-			return err
-		}
+	reason, err := in.replace(r)
+	switch {
+	case errors.Is(err, errHeldBack):
+		// That is no failure. The old program asks what it has to run now.
+		in.log("%s is not wanted any more", r.Version)
+		return errors.Join(in.clear(), in.open(r.App, r.Reopen))
+	case errors.Is(err, errNoAnswer):
+		in.log("cannot ask the server: %v", err)
+		return errors.Join(in.gaveUp(*r, reason, false), in.open(r.App, r.Reopen))
+	case err != nil && reason == "":
+		return err
+	case err != nil:
 		in.log("cannot replace: %v", err)
 		return errors.Join(in.failed(*r, reason), in.open(r.App, r.Reopen))
 	}
 	return in.watch(r)
 }
+
+var (
+	errHeldBack = errors.New("推送已暂停或更换")
+	errNoAnswer = errors.New("问不到更新服务器")
+)
 
 // replace exchanges the two programs. Nothing has changed if it fails. Without a
 // reason, somebody else has taken over.
@@ -213,9 +225,15 @@ func (in installer) replace(r *agent.UpdateRecord) (reason string, err error) {
 			return "已安装的程序没有备份好", errors.Join(errHandoff, err)
 		}
 	}
-	// The push may have been held since. The old program asks again.
-	if age := time.Since(r.Confirmed); age < 0 || age > updateConfirmed {
-		return "等待太久，需要重新确认", errHandoff
+	// The push may have been held since the old program asked, or the computer has
+	// slept. After this answer there is only the exchange. Who does not know
+	// whether it is still wanted does not install it.
+	yes := false
+	if err := in.step("ask", func() (err error) { yes, err = in.wanted(r.Build); return err }); err != nil {
+		return "安装前无法确认更新", errors.Join(errNoAnswer, err)
+	}
+	if !yes {
+		return "", errHeldBack
 	}
 	_ = agent.ClearUpdateHealth(in.dir)
 	return "系统不允许替换程序", in.step("install", func() error { return in.install(r.App, r.Stage) })
@@ -382,11 +400,17 @@ func (in installer) open(app string, reopen bool) error {
 	})
 }
 
-// failed gives an update up that has changed nothing.
+// failed gives an update up that has changed nothing, for a reason that lies on
+// this computer.
 func (in installer) failed(r agent.UpdateRecord, reason string) error {
+	return in.gaveUp(r, reason, true)
+}
+
+func (in installer) gaveUp(r agent.UpdateRecord, reason string, here bool) error {
 	in.log("update failed: %s", reason)
 	n := agent.ReadUpdateNotes(in.dir)
 	n.Last = outcome(r, "failed", reason)
+	n.Last.Here = here
 	n.Fails++
 	return errors.Join(errors.New(reason), in.note(n), in.clear())
 }
@@ -450,6 +474,7 @@ func (in installer) recoverUpdate(app string, build int) (updateStart, error) {
 		n := agent.ReadUpdateNotes(in.dir)
 		if r.Again {
 			n.Last = outcome(*r, "failed", r.Reason)
+			n.Last.Here = true
 			n.Fails++
 		} else {
 			if !n.Refuses(r.Build) {
@@ -523,7 +548,7 @@ func (in installer) goBack(r *agent.UpdateRecord, reason string) error {
 	r.Undos++
 	err := in.save(r)
 	if err == nil {
-		err = in.start(time.Time{})
+		err = in.start()
 	}
 	if err != nil {
 		in.log("cannot go back: %v", err)
@@ -543,7 +568,16 @@ func (in installer) accepted(ctx context.Context, r *agent.UpdateRecord) error {
 	patience := time.Now().Add(15 * time.Second)
 	for {
 		now, err := agent.ReadUpdateRecord(in.dir)
-		if err != nil || now == nil || now.Nonce != r.Nonce || now.Phase == agent.UpdateUndo {
+		if err != nil {
+			// Not to be able to read it says nothing. An installer that goes back
+			// ends this program itself.
+			if time.Now().After(patience) {
+				in.log("cannot read what the installer says: %v", err)
+				return nil
+			}
+			now = &agent.UpdateRecord{Nonce: r.Nonce}
+		}
+		if now == nil || now.Nonce != r.Nonce || now.Phase == agent.UpdateUndo {
 			return errUpdateRuns // The installer goes back.
 		}
 		if now.Phase == agent.UpdateReady && (!in.alive(now.InstallerPID) || time.Now().After(patience)) {

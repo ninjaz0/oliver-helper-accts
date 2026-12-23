@@ -63,6 +63,59 @@ func TestSecretClipboardWindows(t *testing.T) {
 	}
 }
 
+// Programs that manage the clipboard change what lies on it.
+func TestSecretClipboardBesideOthersWindows(t *testing.T) {
+	if os.Getenv("CI") == "" {
+		t.Skip("replaces the system clipboard")
+	}
+	const secret = "假密码-p@ss 2"
+	put := func(empty bool, text string) {
+		t.Helper()
+		units, _ := windows.UTF16FromString(text)
+		if err := withClipboard(t.Context(), func() error {
+			if empty {
+				clipEmpty.Call()
+			}
+			return clipPut(clipUnicodeText, unsafe.Slice((*byte)(unsafe.Pointer(&units[0])), 2*len(units)))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	token, err := setSecretClipboard(t.Context(), secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(true, secret) // the same text without our marker
+	if got := clearSecretClipboard(t.Context(), token); got != clearCleared {
+		t.Fatal("the secret stays", got)
+	}
+	if token, err = setSecretClipboard(t.Context(), secret); err != nil {
+		t.Fatal(err)
+	}
+	put(false, "later") // other text beside our marker
+	if got := clearSecretClipboard(t.Context(), token); got != clearReplaced {
+		t.Fatal(got)
+	}
+	if got, _ := w32.GetClipboardText(); got != "later" {
+		t.Fatal("removed what somebody copied later")
+	}
+}
+
+// While it writes, nobody else gets in. Without a window others could.
+func TestClipboardIsHeldWindows(t *testing.T) {
+	if os.Getenv("CI") == "" {
+		t.Skip("opens the system clipboard")
+	}
+	if err := withClipboard(t.Context(), func() error {
+		if owner, _, _ := clipUser32.NewProc("GetOpenClipboardWindow").Call(); owner == 0 {
+			t.Error("opened without a window")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestClipboardContentionWindows(t *testing.T) {
 	if os.Getenv("CI") == "" {
 		t.Skip("replaces the system clipboard")

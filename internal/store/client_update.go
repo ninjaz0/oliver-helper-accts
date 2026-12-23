@@ -276,11 +276,13 @@ const (
 	holdShare       = 10 // percent
 )
 
-// maxRefused is how many releases a computer remembers itself, see UpdateNotes.
-const maxRefused = 20
+// maxRefused is how many releases a computer remembers itself, see
+// agent.MaxRefused.
+const maxRefused = 500
 
 // ReportClientUpdate stores the result of an update, and all releases that the
-// computer does not install any more. It reports true if the release was held
+// computer does not install any more. That list replaces the last one, so both
+// sides know the same. Without a list, nil, the last one stays. It reports true if the release was held
 // back because of it.
 func (s *Store) ReportClientUpdate(device, result string, from, build int, reason string, refused []int) (held bool, err error) {
 	if result != "updated" && result != "undone" && result != "failed" || build <= 0 || build > 65535 || from < 0 || from > 65535 {
@@ -289,7 +291,8 @@ func (s *Store) ReportClientUpdate(device, result string, from, build int, reaso
 	if len(refused) > maxRefused || slices.ContainsFunc(refused, func(b int) bool { return b <= 0 || b > 65535 }) {
 		return false, ErrInvalid
 	}
-	if result == "undone" {
+	replace := refused != nil
+	if result == "undone" && !slices.Contains(refused, build) {
 		refused = append(slices.Clone(refused), build)
 	}
 	if r := []rune(reason); len(r) > 200 {
@@ -301,6 +304,11 @@ func (s *Store) ReportClientUpdate(device, result string, from, build int, reaso
 		return false, err
 	}
 	defer tx.Rollback()
+	if replace {
+		if _, err := tx.Exec(`DELETE FROM client_refused WHERE device_id=?`, device); err != nil {
+			return false, err
+		}
+	}
 	for _, b := range refused {
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO client_refused(device_id,build) VALUES(?,?)`, device, b); err != nil {
 			return false, err

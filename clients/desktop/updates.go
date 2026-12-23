@@ -113,7 +113,7 @@ type updateWorld interface {
 	handOver(ctx context.Context, r agent.UpdateRecord, force bool) error
 	// abandon goes back to normal after a handOver without an installer.
 	abandon()
-	startInstaller(confirmed time.Time) error
+	startInstaller() error
 	// lock ends hosting for a minute, or lets it go on. locked is what the Core
 	// says, whoever has locked it.
 	lock(ctx context.Context, on bool) error
@@ -438,7 +438,11 @@ func (u *updateController) follows(ctx context.Context, now bool) time.Duration 
 		wait := u.timing.retry[min(n.Fails-1, len(u.timing.retry)-1)] - u.now().Sub(l.At)
 		if wait > 0 && wait <= u.timing.every+u.timing.retry[len(u.timing.retry)-1] && !now {
 			if u.state().Phase != updFailed {
-				u.failed(ctx, p.Build, agent.UpdateFailsHere(errors.New(l.Reason)))
+				err := errors.New(l.Reason)
+				if l.Here {
+					err = agent.UpdateFailsHere(err)
+				}
+				u.failed(ctx, p.Build, err)
 			}
 			return wait
 		}
@@ -605,15 +609,14 @@ func (u *updateController) attempt(parent context.Context, build int) (err error
 		case <-time.After(u.timing.poll):
 		}
 	}
-	// Handing over may take a while, and so may the wait before it. This is the
-	// last moment at which nothing has happened yet.
-	confirmed = time.Now()
+	// Handing over may take a while, and so may the wait before it. To give up
+	// here spares a restart. The installer asks once more.
 	if err := u.changed(ctx, build, u.timing.last); err != nil {
 		u.world.abandon()
 		u.setLeaving(false)
 		return err
 	}
-	if err := u.world.startInstaller(confirmed); err != nil {
+	if err := u.world.startInstaller(); err != nil {
 		u.world.abandon()
 		u.setLeaving(false)
 		return agent.UpdateFailsHere(fmt.Errorf("无法启动更新程序: %w", err))

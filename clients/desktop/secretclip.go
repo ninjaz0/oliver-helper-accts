@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"sync/atomic"
 	"time"
@@ -23,7 +24,19 @@ const (
 
 type clipToken struct {
 	marker  uint64
-	changes uint64 // macOS change count, unused on Windows
+	changes uint64            // macOS change count, unused on Windows
+	digest  [sha256.Size]byte // of the text, Windows only
+}
+
+// secretOnClipboard decides whether what lies on the clipboard of Windows is this
+// copy. Our marker alone does not say so: a program may put other text beside it,
+// and one that manages the clipboard may put back our text without it. marker is
+// nil without one, and text is nil if there is no text.
+func (t clipToken) secretOnClipboard(marker *uint64, text []byte) clearResult {
+	if marker != nil && *marker != t.marker || text == nil || sha256.Sum256(text) != t.digest {
+		return clearReplaced
+	}
+	return clearCleared
 }
 
 type secretClipboard struct {

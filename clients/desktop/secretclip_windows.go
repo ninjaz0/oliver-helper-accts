@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"runtime"
 	"time"
@@ -28,6 +29,8 @@ var (
 	clipSetData  = clipUser32.NewProc("SetClipboardData")
 	clipGetData  = clipUser32.NewProc("GetClipboardData")
 	clipRegister = clipUser32.NewProc("RegisterClipboardFormatW")
+	clipWindow   = clipUser32.NewProc("CreateWindowExW")
+	clipDestroy  = clipUser32.NewProc("DestroyWindow")
 
 	clipAlloc  = clipKernel32.NewProc("GlobalAlloc")
 	clipFree   = clipKernel32.NewProc("GlobalFree")
@@ -47,7 +50,10 @@ func clipFormat(name string) uintptr {
 }
 
 // withClipboard runs fn with the clipboard open. Open and close must happen on
-// one thread, and another program may hold the clipboard for a moment.
+// one thread, and another program may hold the clipboard for a moment. Without a
+// window, others can open it at the same time, and Windows does not promise that
+// writing works. The window is never shown and only lives as long as this: nobody
+// answers its messages, and what was copied stays when it goes.
 func withClipboard(ctx context.Context, fn func() error) error {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
@@ -56,11 +62,21 @@ func withClipboard(ctx context.Context, fn func() error) error {
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+	class, err := windows.UTF16PtrFromString("STATIC")
+	if err != nil {
+		return errCopy
+	}
+	const messageOnly = ^uintptr(2) // HWND_MESSAGE
+	hwnd, _, _ := clipWindow.Call(0, uintptr(unsafe.Pointer(class)), 0, 0, 0, 0, 0, 0, messageOnly, 0, 0, 0)
+	if hwnd == 0 {
+		return errCopy
+	}
+	defer clipDestroy.Call(hwnd)
 	for {
 		if ctx.Err() != nil {
 			return errCopy
 		}
-		if ok, _, _ := clipOpen.Call(0); ok != 0 {
+		if ok, _, _ := clipOpen.Call(hwnd); ok != 0 {
 			break
 		}
 		select {
@@ -115,6 +131,16 @@ func clipRead(format uintptr) []byte {
 	return data
 }
 
+// upToZero cuts UTF-16 text after its end. The memory may be larger than asked for.
+func upToZero(b []byte) []byte {
+	for i := 0; i+1 < len(b); i += 2 {
+		if b[i] == 0 && b[i+1] == 0 {
+			return b[:i+2]
+		}
+	}
+	return b
+}
+
 // setSecretClipboard keeps the text out of clipboard history (Win+V) and cloud
 // sync. A random marker beside it identifies this copy when clearing.
 func setSecretClipboard(ctx context.Context, text string) (clipToken, error) {
@@ -150,7 +176,7 @@ func setSecretClipboard(ctx context.Context, text string) (clipToken, error) {
 		}
 		return nil
 	})
-	return clipToken{marker: binary.LittleEndian.Uint64(marker)}, err
+	return clipToken{marker: binary.LittleEndian.Uint64(marker), digest: sha256.Sum256(value)}, err
 }
 
 func clearSecretClipboard(ctx context.Context, token clipToken) clearResult {
@@ -160,18 +186,25 @@ func clearSecretClipboard(ctx context.Context, token clipToken) clearResult {
 		if format == 0 {
 			return errCopy
 		}
-		// Whoever copies next empties the clipboard first, so a missing marker
-		// proves replacement. A marker that cannot be read does not. The sequence
-		// number is no proof either: closing the clipboard raises it once more.
-		if ok, _, _ := clipHas.Call(format); ok == 0 {
-			result = clearReplaced
-			return nil
+		// What is there but cannot be read proves nothing. The sequence number
+		// is no proof either: closing the clipboard raises it once more.
+		var marker *uint64
+		if ok, _, _ := clipHas.Call(format); ok != 0 {
+			data := clipRead(format)
+			if len(data) < 8 {
+				return errCopy
+			}
+			n := binary.LittleEndian.Uint64(data)
+			marker = &n
 		}
-		data := clipRead(format)
-		if len(data) < 8 {
-			return errCopy
+		var text []byte
+		if ok, _, _ := clipHas.Call(clipUnicodeText); ok != 0 {
+			if text = clipRead(clipUnicodeText); text == nil {
+				return errCopy
+			}
+			text = upToZero(text)
 		}
-		if binary.LittleEndian.Uint64(data) != token.marker {
+		if token.secretOnClipboard(marker, text) == clearReplaced {
 			result = clearReplaced
 			return nil
 		}

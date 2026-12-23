@@ -87,3 +87,31 @@ func replaceFile(src, dst string, check func() error) error {
 		delay *= 2
 	}
 }
+
+// renameFile puts src in the place of dst. The file system does that at once.
+// Somebody who has dst open, or a virus scanner, may be in the way for a moment.
+func renameFile(src, dst string) error {
+	from, err := windows.UTF16PtrFromString(src)
+	if err != nil {
+		return err
+	}
+	to, err := windows.UTF16PtrFromString(dst)
+	if err != nil {
+		return err
+	}
+	for until := time.Now().Add(updateFilePatience); ; time.Sleep(10 * time.Millisecond) {
+		err := windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+		if err == nil {
+			return nil
+		}
+		if !fileInUse(err) || time.Now().After(until) {
+			return &os.LinkError{Op: "rename", Old: src, New: dst, Err: err}
+		}
+	}
+}
+
+// fileInUse reports that somebody else has the file open without sharing it, or
+// that it is just being replaced.
+func fileInUse(err error) bool {
+	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_LOCK_VIOLATION) || errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_DELETE_PENDING)
+}

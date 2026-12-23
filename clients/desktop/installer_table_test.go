@@ -72,6 +72,7 @@ func newComputer(t *testing.T, replace bool, does string) *computer {
 		return func() { c.held = false }, nil
 	}
 	in.launch = c.launch
+	in.wanted = func(int) (bool, error) { return true, nil }
 	in.step = c.step
 	c.in = in
 	for p, text := range map[string]string{c.app: oldText, agent.StagePath(c.app, newBuild): newText} {
@@ -193,7 +194,7 @@ func (c *computer) update() {
 			return
 		}
 		r.Phase = agent.UpdateReady
-		if c.in.save(&r) != nil || c.in.start(time.Now()) != nil {
+		if c.in.save(&r) != nil || c.in.start() != nil {
 			_ = c.in.clear()
 			return
 		}
@@ -314,7 +315,7 @@ func TestTablePowerCuts(t *testing.T) {
 				}
 			}
 		}
-		for _, what := range []string{"save ready", "install", "launch"} {
+		for _, what := range []string{"save ready", "ask", "install", "launch"} {
 			if !seen[what] {
 				t.Fatal("never interrupted:", what, count.log)
 			}
@@ -483,34 +484,46 @@ func TestTableChecksBeforeItRuns(t *testing.T) {
 				t.Fatal(err)
 			}
 			_ = os.WriteFile(kept, []byte("somebody else"), 0o755)
-			if err := c.in.start(time.Now()); err == nil || ran {
+			if err := c.in.start(); err == nil || ran {
 				c.fail("started a program that nobody has checked")
 			}
 		}
 	})
 }
 
-// The computer has slept between the last question and the exchange, or its
-// clock is wrong.
-func TestTableConfirmationIsOld(t *testing.T) {
+// The push is held, or nobody answers, after the old program has left. The
+// installer asks last, and nothing changes any more.
+func TestTableAsksRightBeforeItInstalls(t *testing.T) {
 	eachComputer(t, []string{"works"}, func(t *testing.T, replace bool, does string) {
-		for _, age := range []time.Duration{updateConfirmed + time.Second, 3 * time.Hour, -time.Hour} {
+		for name, answer := range map[string]struct {
+			yes bool
+			err error
+		}{"held": {}, "nobody answers": {err: errors.New("offline")}} {
 			c := newComputer(t, replace, does)
-			begin := c.in.begin
-			c.in.begin = func(p string) error {
-				r, err := agent.ReadUpdateRecord(c.in.dir)
-				if err != nil {
-					return err
+			asked := 0
+			c.in.wanted = func(build int) (bool, error) {
+				asked++
+				if release, err := agent.AcquireStateLock(c.in.dir); err == nil {
+					release()
+					t.Error("asks before it has the lock")
 				}
-				if since := time.Since(r.Confirmed); since < 0 || since > time.Minute {
-					t.Errorf("not written down: %v", since)
+				if build != newBuild {
+					t.Error("asks for", build)
 				}
-				r.Confirmed = time.Now().Add(-age)
-				return errors.Join(r.Save(c.in.dir), begin(p))
+				return answer.yes, answer.err
 			}
 			c.update()
-			if n := agent.ReadUpdateNotes(c.in.dir); c.installed() != oldBuild || c.up != oldBuild || n.Refuses(newBuild) || n.Fails != 1 {
-				c.fail("%v: %d runs", age, c.up)
+			n := agent.ReadUpdateNotes(c.in.dir)
+			if asked != 1 || c.installed() != oldBuild || c.up != oldBuild || n.Refuses(newBuild) {
+				c.fail("%s: %d runs, asked %d times", name, c.up, asked)
+			}
+			if r, _ := agent.ReadUpdateRecord(c.in.dir); r != nil {
+				c.fail("%s: a record is left", name)
+			}
+			// To be held is no failure, and no answer is not the fault of this
+			// computer. Only the second one waits before it tries again.
+			if answer.err == nil && (n.Fails != 0 || n.Last != nil) || answer.err != nil && (n.Fails != 1 || n.Last == nil || n.Last.Here) {
+				c.fail("%s: wrong notes", name)
 			}
 		}
 	})
@@ -560,7 +573,7 @@ func TestStepsOfAnUpdateAreFew(t *testing.T) {
 		}
 	}
 	// Whoever adds one adds it to docs/auto-update/states.md as well.
-	if want := []string{"save prepared", "save ready", "save ready", "begin", "save ready", "install", "launch", "save trial", "save trial"}; !slices.Equal(got, want) {
+	if want := []string{"save prepared", "save ready", "begin", "save ready", "ask", "install", "launch", "save trial", "save trial"}; !slices.Equal(got, want) {
 		t.Fatal(got)
 	}
 }

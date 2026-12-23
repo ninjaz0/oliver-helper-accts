@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -516,11 +517,42 @@ func TestEveryRefusedReleaseIsRemembered(t *testing.T) {
 	if got := u.computer("tester", 700).connects("/agent/v2/stream"); got != http.StatusUpgradeRequired {
 		t.Fatal(got)
 	}
-	for _, bad := range []string{`[0]`, `[70000]`, `[` + strings.Repeat("1,", 20) + `1]`} {
+	for _, bad := range []string{`[0]`, `[70000]`, `[` + strings.Repeat("1,", 500) + `1]`} {
 		if res, _ := c.do("POST", "/agent/v1/update-result", `{"result":"undone","from":700,"build":720,"refused":`+bad+`}`); res.StatusCode != http.StatusBadRequest {
 			t.Fatal(bad, res.StatusCode)
 		}
 	}
+}
+
+// The list of the computer is the list of the server, however long it gets.
+func TestRefusedReleasesAreTheSameOnBothSides(t *testing.T) {
+	u := newUpdateServer(t)
+	c := u.computer("tester", 700)
+	report := func(builds []int) {
+		t.Helper()
+		dir := t.TempDir()
+		u.must(agent.UpdateNotes{Refused: builds}.Save(dir))
+		list, _ := json.Marshal(append([]int{}, agent.ReadUpdateNotes(dir).Refused...))
+		if res, raw := c.do("POST", "/agent/v1/update-result", `{"result":"updated","from":1,"build":2,"refused":`+string(list)+`}`); res.StatusCode != 200 {
+			t.Fatal(string(raw))
+		}
+		for _, b := range append([]int{701, 702, 5000, 65535}, builds...) {
+			yes, err := u.store.ClientRefuses(c.id, b)
+			u.must(err)
+			if yes != agent.ReadUpdateNotes(dir).Refuses(b) {
+				t.Fatal(len(builds), b, yes)
+			}
+		}
+	}
+	var many []int
+	for b := 65535; len(many) < 700; b-- { // the latest are the lowest
+		many = append(many, b)
+	}
+	report([]int{702, 701})
+	report(many[:60])
+	report(many)
+	report([]int{702})
+	report(nil)
 }
 
 // A release for one system says nothing to the computers with another one.

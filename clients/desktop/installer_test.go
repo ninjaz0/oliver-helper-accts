@@ -38,6 +38,7 @@ func fakeInstaller(dir string) installer {
 	in.coreWait = 4 * time.Second
 	in.noShow = 2 * time.Second
 	in.releaseWait = 8 * time.Second
+	in.wanted = func(int) (bool, error) { return true, nil }
 	in.release = func(app string) error { return exec.Command(app, releaseArg).Run() }
 	if os.Getenv("ACCTS_TEST_REPLACE") != "" { // like Windows
 		in.keep, in.install, in.restore = copyProgram, renameProgram, renameProgram
@@ -323,7 +324,7 @@ func (f *updateFixture) record(phase string, host int) agent.UpdateRecord {
 // install starts the installer like the old program does.
 func (f *updateFixture) install() {
 	f.t.Helper()
-	if err := f.in.start(time.Now()); err != nil {
+	if err := f.in.start(); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -357,7 +358,7 @@ func TestUpdateTimesFitTogether(t *testing.T) {
 		"the helper does not give up before the shell":         agent.HandoffPatience > updateHandOver,
 		"the shell has time to end":                            updateExitWait > 35*time.Second && updateExitWait > coreStopTimeout+3*time.Second,
 		"a record is good until the installer is through":      updateLongest > updateHandOver+updateExitWait+15*time.Second+10*time.Second+updateHealthWait+updateCoreWait+15*time.Second,
-		"the last word of the server is good for the wait":     updateConfirmed > updateExitWait+10*time.Second,
+		"the question before it installs is short":             updateAskWait < agent.HandoffPatience/10,
 		"a crash is seen long before a slow start is given up": updateNoShow*3 < updateHealthWait,
 		"the old program stays longer than a slow start":       updateSettleTime > updateHealthWait,
 		"a sign-in may take its fifteen minutes":               usualUpdateTiming.signin > 15*time.Minute && usualUpdateTiming.lockAfter > usualUpdateTiming.signin,
@@ -579,6 +580,41 @@ func TestInstallerChecksAgain(t *testing.T) {
 				t.Fatalf("%+v", n)
 			}
 		})
+	}
+}
+
+// The record cannot be read for a moment, just when the installer says that the
+// new program may stay. That is no reason to leave.
+func TestNewProgramWaitsForARecordInUse(t *testing.T) {
+	dir, app := t.TempDir(), filepath.Join(t.TempDir(), "Program.exe")
+	in := fakeInstaller(dir)
+	in.alive = func(int) bool { return true }
+	r := agent.UpdateRecord{HostPID: 1, HelperPID: 1, InstallerPID: 3, App: app, Stage: agent.StagePath(app, 701), Kept: agent.StagePath(app, 701),
+		FromBuild: 700, Build: 701, Nonce: "n", Phase: agent.UpdateReady, At: time.Now()}
+	p := filepath.Join(dir, "update-handoff.json")
+	if err := os.WriteFile(p, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- in.accepted(t.Context(), &r) }()
+	select {
+	case err := <-done:
+		t.Fatal("does not wait", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	works := r
+	works.Phase = agent.UpdateTrial
+	if err := works.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil || r.Starts != 1 {
+		t.Fatal(err, r.Starts)
+	}
+	// An installer that goes back is still heard.
+	r.Phase = agent.UpdateUndo
+	_ = r.Save(dir)
+	if err := in.accepted(t.Context(), &r); !errors.Is(err, errUpdateRuns) {
+		t.Fatal(err)
 	}
 }
 
