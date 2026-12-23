@@ -27,7 +27,7 @@
 - **公开健康检查** `GET /healthz` 返回 `{ok, usageEnabled, usageHealthy, usageError}`。只有主库探测失败才返回 503 和 `ok:false`。用量库不可用、探测忙或超时（250 ms）时，主库正常仍返回 200，`usageHealthy:false`。采集已启用或有用量库时，失败原因显示「用量库不可用」。采集关闭且未连接用量库时原因留空。
 - **客户端发布（公开只读）**
   - `GET /api/releases/latest` 校验当前清单及全部引用文件的大小与 SHA-256 后返回 JSON。字段含 `version, build, publishedAt, notes`，可选 `minVersion, dmg, windows.{amd64,arm64}, macos.{files,deltas}`。安装包含 `filename, url, sha256, size`。网页按文件名固定同源下载地址。
-  - `GET /downloads/latest.dmg`、`GET /downloads/latest-windows-amd64`、`GET /downloads/latest-windows-arm64` 分别提供当前 DMG、Windows x64、ARM64 包。别名只校验所选文件，附件使用实际文件名。清单和别名均为 `no-cache`。
+  - 清单使用 `no-cache`。安装包按清单中的固定文件名下载，0.7.0 移除三个 `latest` 安装包别名。
   - `GET /downloads/{filename}` 支持 DMG、ZIP、EXE、MSI，另有 `GET /downloads/files/{sha256}.gz` 和 `GET /downloads/deltas/{id}.oad`。文件支持 Range 和基于 SHA-256 的 ETag。带摘要且经核验的固定地址可缓存一年（`immutable`）。旧文件保留时仍能按原地址下载。
   - 未发布、缺少所选架构或请求不存在的历史文件返回 404。清单无效、超限或被校验的清单文件缺失、损坏返回 503 和 `Retry-After: 60`。错误响应为 `no-store`。
 - **视觉与设计要求**：

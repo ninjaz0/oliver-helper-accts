@@ -67,7 +67,7 @@ func TestReleaseHostingEndpoints(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(base, "outside.dmg"), secret, 0o644)
 	m := update.ReleaseManifest{
 		Version: "1.3.0", Build: 130, PublishedAt: "2026-12-20T00:00:00Z", Notes: "界面重设计",
-		DMG: &update.DMGArtifact{Filename: "OliverACCTS-1.3.0.dmg", URL: "/downloads/latest.dmg", SHA256: hexSum(dmg), Size: int64(len(dmg))},
+		DMG: &update.DMGArtifact{Filename: "OliverACCTS-1.3.0.dmg", URL: "/downloads/OliverACCTS-1.3.0.dmg", SHA256: hexSum(dmg), Size: int64(len(dmg))},
 		MacOS: &update.BundleRelease{Files: []update.FileArtifact{{
 			Path: "Contents/Info.plist", SHA256: hexSum([]byte("file-content")), Size: 12, Mode: 0o644,
 			GzURL: "/downloads/files/" + blobName, GzSHA256: hexSum(blob), GzSize: int64(len(blob)),
@@ -87,10 +87,10 @@ func TestReleaseHostingEndpoints(t *testing.T) {
 		t.Fatalf("manifest Cache-Control = %q", w.Header().Get("Cache-Control"))
 	}
 
-	// 3. latest.dmg: attachment with versioned filename, Range support.
-	w = do("GET", "/downloads/latest.dmg", nil)
+	// 3. Follow the manifest, including for range requests.
+	w = do("GET", got.DMG.URL, nil)
 	if w.Code != 200 || !bytesEqual(w.Body.Bytes(), dmg) {
-		t.Fatalf("latest.dmg: %d len=%d", w.Code, w.Body.Len())
+		t.Fatalf("installer: %d len=%d", w.Code, w.Body.Len())
 	}
 	if cd := w.Header().Get("Content-Disposition"); cd != `attachment; filename="OliverACCTS-1.3.0.dmg"` {
 		t.Fatalf("Content-Disposition = %q", cd)
@@ -98,7 +98,7 @@ func TestReleaseHostingEndpoints(t *testing.T) {
 	if ct := w.Header().Get("Content-Type"); ct != "application/x-apple-diskimage" {
 		t.Fatalf("dmg Content-Type = %q", ct)
 	}
-	if w = do("GET", "/downloads/latest.dmg", map[string]string{"Range": "bytes=0-9"}); w.Code != http.StatusPartialContent || w.Body.String() != "DMG-BYTES-" {
+	if w = do("GET", got.DMG.URL, map[string]string{"Range": "bytes=0-9"}); w.Code != http.StatusPartialContent || w.Body.String() != "DMG-BYTES-" {
 		t.Fatalf("range request: %d %q", w.Code, w.Body.String())
 	}
 
@@ -192,18 +192,13 @@ func TestWindowsReleaseDownloads(t *testing.T) {
 			win.ARM64 = a
 		}
 		publish()
-		if win.ARM64 == nil && get("latest-windows-arm64", "").Code != 404 {
-			t.Fatal("missing arm64 must not serve amd64")
+		w := get(name, "")
+		if w.Code != 200 || w.Body.String() != string(data) || w.Header().Get("Content-Type") != tc.mime || w.Header().Get("Cache-Control") != "no-cache" || w.Header().Get("Content-Disposition") != `attachment; filename="`+name+`"` {
+			t.Fatalf("%s: %d %v %q", name, w.Code, w.Header(), w.Body.String())
 		}
-		for _, target := range []string{"latest-windows-" + tc.arch, name} {
-			w := get(target, "")
-			if w.Code != 200 || w.Body.String() != string(data) || w.Header().Get("Content-Type") != tc.mime || w.Header().Get("Cache-Control") != "no-cache" || w.Header().Get("Content-Disposition") != `attachment; filename="`+name+`"` {
-				t.Fatalf("%s: %d %v %q", target, w.Code, w.Header(), w.Body.String())
-			}
-			w = get(target, "bytes=1-3")
-			if w.Code != 206 || w.Body.String() != string(data[1:4]) || w.Header().Get("Content-Range") != "bytes 1-3/9" {
-				t.Fatalf("range %s: %d %v %q", target, w.Code, w.Header(), w.Body.String())
-			}
+		w = get(name, "bytes=1-3")
+		if w.Code != 206 || w.Body.String() != string(data[1:4]) || w.Header().Get("Content-Range") != "bytes 1-3/9" {
+			t.Fatalf("range %s: %d %v %q", name, w.Code, w.Header(), w.Body.String())
 		}
 	}
 	for _, name := range []string{".hidden.zip", "a..b.exe", "../secret.msi", "files/private.exe", "a\\bad.zip", "test.zip/foo.msi"} {
@@ -220,7 +215,9 @@ func TestWindowsReleaseDownloads(t *testing.T) {
 	}
 	win.AMD64.Filename = "manifest.json"
 	publish()
-	if w := get("latest-windows-amd64", ""); w.Code != 503 {
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/releases/latest", nil))
+	if w.Code != 503 {
 		t.Fatalf("unsafe manifest filename: %d", w.Code)
 	}
 }
@@ -251,16 +248,14 @@ func TestReleaseDownloadSnapshotsAndErrors(t *testing.T) {
 		}
 	}
 	const latest = "/api/releases/latest"
-	const alias = "/downloads/latest.dmg"
+
 	const immutable = "public, max-age=31536000, immutable"
-	check(alias, 404, "no-store")
+
 	check("/downloads/files/"+hexSum(nil)+".gz", 404, "no-store")
 	check("/downloads/deltas/absent.oad", 404, "no-store")
 	for _, raw := range []string{"{", strings.Repeat(" ", update.MaxManifestBytes+1)} {
 		write(update.ManifestFile, []byte(raw))
-		for _, url := range []string{latest, alias, "/downloads/latest-windows-arm64"} {
-			check(url, 503, "no-store")
-		}
+		check(latest, 503, "no-store")
 	}
 	publish := func(build int, body string) string {
 		sum := hexSum([]byte(body))
@@ -271,7 +266,7 @@ func TestReleaseDownloadSnapshotsAndErrors(t *testing.T) {
 		return name
 	}
 	first := publish(1, "original")
-	for _, url := range []string{latest, alias, "/downloads/" + first} {
+	for _, url := range []string{latest, "/downloads/" + first} {
 		check(url, 503, "no-store")
 	}
 	write(first, []byte("original"))
@@ -281,12 +276,10 @@ func TestReleaseDownloadSnapshotsAndErrors(t *testing.T) {
 	check(pinned, 206, immutable, "Range", "bytes=1-2")
 	check(pinned, 304, immutable, "If-None-Match", etag)
 	check(pinned, 412, "no-store", "If-Match", `"wrong"`)
-	for _, url := range []string{alias, pinned} {
-		check(url, 416, "no-store", "Range", "bytes=999-")
-	}
+	check(pinned, 416, "no-store", "Range", "bytes=999-")
 	for _, bad := range []string{"short", "modified"} {
 		write(first, []byte(bad))
-		for _, url := range []string{latest, alias, pinned} {
+		for _, url := range []string{latest, pinned} {
 			check(url, 503, "no-store")
 		}
 		write(first, []byte("original"))
@@ -294,10 +287,13 @@ func TestReleaseDownloadSnapshotsAndErrors(t *testing.T) {
 	}
 	second := publish(2, "next")
 	write(second, []byte("next"))
-	if check(pinned, 200, immutable).Body.String() != "original" || check(alias, 200, "no-cache", "If-None-Match", etag).Body.String() != "next" {
+	if check(pinned, 200, immutable).Body.String() != "original" || check("/downloads/"+second, 200, immutable, "If-None-Match", etag).Body.String() != "next" {
 		t.Fatal("pinned and latest downloads crossed generations")
 	}
-	check("/downloads/latest-windows-arm64", 404, "no-store")
+	write("latest.dmg", []byte("stale"))
+	for _, path := range []string{"/downloads/latest.dmg", "/downloads/latest-windows-arm64", "/downloads/latest-windows-amd64"} {
+		check(path, 404, "no-store")
+	}
 }
 
 // Scale down one minute to exercise many deadline renewals over real TCP.
