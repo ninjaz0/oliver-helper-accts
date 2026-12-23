@@ -338,3 +338,24 @@ func TestAdoptDoesNotOverwriteConcurrentReplacement(t *testing.T) {
 		t.Fatal("lost the winning key", err)
 	}
 }
+
+func TestMacHelperNeedsReleaseKeys(t *testing.T) {
+	main, _ := testKey("main", 1)
+	backup, _ := testKey("backup", 2)
+	keys := []update.ReleaseKey{main, backup}
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "files"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, data := range [][]byte{program("helper"), program("helper", keys...)} {
+		blob := packed(t, data)
+		f := update.FileArtifact{Path: "Contents/Helpers/accts-agent", SHA256: digest(data), Size: int64(len(data)), GzSHA256: digest(blob), GzSize: int64(len(blob))}
+		if err := os.WriteFile(filepath.Join(dir, "files", f.GzSHA256+".gz"), blob, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		err := (tool{keys: keys}).checkContents(dir, "", &update.Release{MacOS: &update.BundleRelease{Files: []update.FileArtifact{f}}})
+		if (err == nil) != bytes.Contains(data, []byte(main.String())) {
+			t.Errorf("helper key check: %v", err)
+		}
+	}
+}

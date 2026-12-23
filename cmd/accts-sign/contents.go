@@ -43,7 +43,7 @@ func (t tool) checkBundle(dir, previous, folder, program string, b *update.Bundl
 		}
 		// Packed with other keys than those of this tool, the clients would never
 		// take another update. The helper of the Mac carries them as well.
-		if f.Path == program || update.HasEmbeddedKeys(data) {
+		if f.Path == program || f.Path == "Contents/Helpers/accts-agent" || update.HasEmbeddedKeys(data) {
 			if err := update.CheckEmbeddedKeys(data, t.keys); err != nil {
 				return fmt.Errorf("%s %w，请用同一份源码重新构建和打包", f.Path, err)
 			}

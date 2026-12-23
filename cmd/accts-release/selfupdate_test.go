@@ -100,3 +100,17 @@ func TestSelfUpdateDescription(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifyMacHelperKeys(t *testing.T) {
+	old := releaseKeys
+	defer func() { releaseKeys = old }()
+	k := update.ReleaseKey{Name: "main", Public: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, 32)).Public().(ed25519.PublicKey)}
+	releaseKeys = func() ([]update.ReleaseKey, error) { return []update.ReleaseKey{k}, nil }
+	files := map[string]bundleFile{
+		"Contents/MacOS/OliverACCTS":   {data: []byte(k.String() + "\n")},
+		"Contents/Helpers/accts-agent": {data: []byte("helper")},
+	}
+	if err := verifyKeys(options{}, files); err == nil {
+		t.Fatal("accepted a helper without keys")
+	}
+}

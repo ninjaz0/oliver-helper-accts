@@ -98,9 +98,10 @@ func verifyKeys(o options, files map[string]bundleFile) error {
 		return nil
 	}
 	if !o.windowsOnly {
-		const program = "Contents/MacOS/OliverACCTS"
-		if err := check(program, files[program].data); err != nil {
-			return err
+		for _, program := range []string{"Contents/MacOS/OliverACCTS", "Contents/Helpers/accts-agent"} {
+			if err := check(program, files[program].data); err != nil {
+				return err
+			}
 		}
 	}
 	for arch, name := range windowsPrograms(o) {
