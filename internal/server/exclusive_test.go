@@ -122,7 +122,6 @@ func TestExclusiveAuthorizationToAssignment(t *testing.T) {
 		t.Fatal("an incomplete reading must not block a saved login", card.Status, err)
 	}
 	exclusiveRequest(t, f, "POST", path+"/authorize", session, nil, 409)
-	exclusiveRequest(t, f, "DELETE", path+"/draft", session, nil, 409)
 	checked := exclusiveRequest(t, f, "POST", path+"/check", session, nil, 200)
 	if checked["canAssign"] != true || auth.Load() != 1 || probes.Load() != 2 {
 		t.Fatal("quota-only retry triggered reauth or failed")
@@ -274,7 +273,7 @@ func TestExclusiveDeviceCancellation(t *testing.T) {
 		t.Fatal("cancel dropped profile")
 	}
 	active := exclusiveRequest(t, f, "POST", p+"/authorize", s, nil, 200)
-	exclusiveRequest(t, f, "DELETE", p+"/draft", s, nil, 200)
+	confirmFixtureDeletion(t, f, id, s)
 	if result := exclusiveRequest(t, f, "GET", "/api/accounts/login/device/"+active["flowId"].(string), s, nil, 200); result["status"] != "cancelled" {
 		t.Fatal("discarded profile still waiting for authorization")
 	}
@@ -387,7 +386,7 @@ func TestExclusiveChallengeInvalidatedDuringStart(t *testing.T) {
 			}
 			switch tc.name {
 			case "discard":
-				exclusiveRequest(t, f, "DELETE", path+"/draft", admin, nil, 200)
+				confirmFixtureDeletion(t, f, id, admin)
 			case "logout":
 				exclusiveRequest(t, f, "POST", "/api/auth/logout", admin, nil, 200)
 			case "expire":

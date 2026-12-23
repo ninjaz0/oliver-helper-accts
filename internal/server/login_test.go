@@ -605,7 +605,7 @@ func TestLoginPoolDeviceAndConcurrentImport(t *testing.T) {
 		t.Fatal("multiple or failed rotations", status)
 	}
 	flow := exclusiveRequest(t, f, "POST", poolLogin+"/pkce/start", adminLogin, map[string]any{"reauthAccountId": account}, 200)
-	exclusiveRequest(t, f, "DELETE", "/api/accounts/"+account, adminLogin, nil, 200)
+	confirmFixtureDeletion(t, f, account, adminLogin)
 	loginStatus(t, f, flow["flowId"], "cancelled")
 	exclusiveRequest(t, f, "POST", poolLogin+"/pkce/complete", adminLogin, loginCallback(t, flow), 409)
 }

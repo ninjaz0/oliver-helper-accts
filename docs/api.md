@@ -419,7 +419,6 @@
 - **`POST /api/accounts/{id}/probe`** 接受可选的 `{"deep":true}`，成功返回 `{ok:true, result}`。
 - **`POST /api/accounts/{id}/mark-lost`** 将失联租约账号标记为 `lease_lost`。已尝试下发的租约通知原设备补办归还。
   - 请求：`{"reason": "设备离线超时"}` -> 响应 `200`：`{"ok": true}`
-- **`DELETE /api/accounts/{id}`** 保留旧版号池入口。使用中、待命或归还中返回 `409`。允许删除时会保留历史并默认请求撤销登录。
   - 响应 `200`：`{"ok": true}`
 
 ### 删除托管账号

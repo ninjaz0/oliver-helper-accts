@@ -679,14 +679,6 @@ func (s *Store) deliverCardTx(tx *sql.Tx, id, tenantID string, now, ends int64, 
 	return s.recordAuditTx(tx, tenantID, actor, "exclusive.assign", "exclusive", id, "独享账号已分配，服务到期 "+FormatTime(ends), now)
 }
 
-func (s *Store) DiscardExclusiveDraft(id, actor string) error {
-	if !IsExclusiveID(id) {
-		return ErrConflict
-	}
-	_, err := s.runAccountDeletion(id, actor, DeletionInput{}, legacyDraftDeletion)
-	return err
-}
-
 // serverServesSQL is true for a card (alias exclusive_accounts) that still needs
 // the server's own login: some computer of its owner cannot sign in by itself,
 // or has not done so yet. Parameter: now.

@@ -108,6 +108,15 @@ func TestDeleteDuringServerRefresh(t *testing.T) {
 	}
 }
 
+func deleteWithPreview(s *store.Store, id string) error {
+	preview, err := s.PreviewAccountDeletion(id)
+	if err != nil {
+		return err
+	}
+	_, err = s.ConfirmAccountDeletion(id, "platform", store.DeletionInput{ImpactVersion: preview.ImpactVersion})
+	return err
+}
+
 func TestLateQuotaResponseDoesNotReportSuccess(t *testing.T) {
 	f := newHealthFixture(t)
 	id := f.account("retire", "fixture", store.GrantShare, "plus")
@@ -136,7 +145,7 @@ func TestLateQuotaResponseDoesNotReportSuccess(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("quota query did not reach fixture")
 	}
-	if err := f.st.DeleteAccount(id, "platform"); err != nil {
+	if err := deleteWithPreview(f.st, id); err != nil {
 		t.Fatal(err)
 	}
 	close(release)
@@ -507,7 +516,7 @@ func TestDeepHealthProbePropagatesAccountDeleted(t *testing.T) {
 	deletedAfterL2 := false
 	f.coord.afterL2Probe = func() {
 		deletedAfterL2 = true
-		if err := f.st.DeleteAccount(id, "platform"); err != nil {
+		if err := deleteWithPreview(f.st, id); err != nil {
 			t.Errorf("delete between L2 and L3: %v", err)
 		}
 	}

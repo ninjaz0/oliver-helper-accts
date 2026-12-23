@@ -106,9 +106,7 @@ func TestExclusiveIntakeValidationAndIsolation(t *testing.T) {
 	if _, _, _, err = s.UpsertAccount(AccountUpsertInput{Email: "DEMO@example.test"}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("legacy flow bypass %v", err)
 	}
-	if err = s.DiscardExclusiveDraft(id, "platform"); err != nil {
-		t.Fatal(err)
-	}
+	deleteForTest(t, s, id)
 	if _, _, _, err = s.UpsertAccount(AccountUpsertInput{Email: "DEMO@example.test"}); err != nil {
 		t.Fatal(err)
 	}
@@ -203,9 +201,6 @@ func TestExclusiveAllocationFreshnessScopeAndExpiry(t *testing.T) {
 	}
 	if err := s.SaveExclusiveLogin(a.ID, 0, in); !errors.Is(err, ErrConflict) {
 		t.Fatal("replayed completion", err)
-	}
-	if err := s.DiscardExclusiveDraft(a.ID, "platform"); !errors.Is(err, ErrConflict) {
-		t.Fatal("deleted authorized record", err)
 	}
 	if err := s.CheckAccountImport(AccountUpsertInput{Bundle: vault.TokenBundle{RefreshToken: in.Bundle.RefreshToken}}); !errors.Is(err, ErrConflict) {
 		t.Fatal("forced import could rotate another account", err)

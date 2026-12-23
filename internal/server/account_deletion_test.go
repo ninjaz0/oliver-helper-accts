@@ -13,6 +13,13 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 )
 
+func confirmFixtureDeletion(t *testing.T, f *gatewayFixture, id, session string) {
+	t.Helper()
+	path := "/api/accounts/" + id + "/deletion"
+	preview := exclusiveRequest(t, f, "GET", path, session, nil, 200)
+	exclusiveRequest(t, f, "POST", path, session, map[string]any{"impactVersion": preview["impactVersion"]}, 200)
+}
+
 func TestDeletionAPIPreviewConfirmCleanupAndReplay(t *testing.T) {
 	f := newGatewayFixture(t, nil)
 	g, a := f.lease(t)

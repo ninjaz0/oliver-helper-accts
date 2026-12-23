@@ -289,7 +289,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/account-deletions", s.requireAuth(true, s.handleDeletedAccounts))
 	mux.HandleFunc("GET /api/accounts/{id}/deletion", s.requireAuth(true, s.handleAccountDeletionPreview))
 	mux.HandleFunc("POST /api/accounts/{id}/deletion", s.requireAuth(true, s.handleAccountDeletion))
-	mux.HandleFunc("DELETE /api/accounts/{id}", s.requireAuth(true, s.handleAccountDelete))
 
 	// Tenants & Pools (platform only)
 	mux.HandleFunc("POST /api/tenants", s.requireAuth(true, s.handleTenantCreate))
@@ -943,16 +942,6 @@ func (s *Server) handleAccountMarkLost(w http.ResponseWriter, r *http.Request, a
 	if devID != "" {
 		s.wipeRevokedGrant(id, devID, "租约已被标记为失联，请清除本地凭据")
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request, a authCtx) {
-	id := r.PathValue("id")
-	if err := s.store.DeleteAccount(id, a.actor()); err != nil {
-		writeStoreErr(w, err)
-		return
-	}
-	s.afterDeletion(id)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
