@@ -467,7 +467,7 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 		return Order{}, false, conflict("insufficient_balance", fmt.Sprintf("余额不足，还差 %s 元", Yuan(o.Cash-w.Cash)))
 	}
 	if _, err = tx.Exec(`INSERT INTO shop_orders(id,tenant_id,product_id,name,effect,plan,days,rebate_bp,group_id,group_name,cash,bonus,status,parent_id,paid_at,idem)
- VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)`, o.ID, tenant, p.ID, p.Name, p.Effect, p.Plan, p.Days, o.rebateBP, groupID, groupName, o.Cash, o.Bonus, in.ParentID, now, in.Idem); err != nil {
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)`, o.ID, tenant, p.ID, p.Name, p.Effect, p.Plan, p.Days, o.rebateBP, groupID, groupName, o.Cash, o.Bonus, in.ParentID, cmp.Or(in.paid, now), in.Idem); err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint failed: shop_orders.parent_id") {
 			err = errRenewalExists
 		}

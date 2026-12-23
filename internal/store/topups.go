@@ -194,16 +194,22 @@ type Payment struct {
 // that fails for a reason that has nothing to do with the purchase. Then the
 // money is booked anyway, and SettlePurchases tries again.
 func (s *Store) CreditTopup(p Payment) (bool, error) {
-	ok, err := s.creditTopup(p, true)
-	if errors.Is(err, errPurchaseFault) {
-		return s.creditTopup(p, false)
-	}
-	return ok, err
+	return s.creditTopup(p, true)
 }
 
 func (s *Store) creditTopup(p Payment, settle bool) (bool, error) {
 	s.exclusiveMu.Lock()
 	defer s.exclusiveMu.Unlock()
+	// Retrying just the credit must not move an on-time payment past expiry.
+	now := s.Now().Unix()
+	ok, err := s.creditTopupAt(p, settle, now)
+	if errors.Is(err, errPurchaseFault) {
+		return s.creditTopupAt(p, false, now)
+	}
+	return ok, err
+}
+
+func (s *Store) creditTopupAt(p Payment, settle bool, now int64) (bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
@@ -213,7 +219,6 @@ func (s *Store) creditTopup(p Payment, settle bool) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	now := s.Now().Unix()
 	problem := ""
 	switch {
 	case p.Provider != t.Provider || p.ProviderNo == "":
