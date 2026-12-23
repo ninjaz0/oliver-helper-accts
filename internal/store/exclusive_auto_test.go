@@ -149,8 +149,8 @@ func TestCardInAftersaleIsNoSecondCard(t *testing.T) {
 	if auto() {
 		t.Fatal("counts a card that is out of use")
 	}
-	f.unseen("three", "plus")
-	f.buy(u, p, "")
+	exclusiveOK(t, f.st.EditExclusive(first, ExclusiveEdit{}, "platform"))
+	f.signIn(u, d, first, "b")
 	if !auto() {
 		t.Fatal("two cards work")
 	}

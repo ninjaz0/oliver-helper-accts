@@ -179,8 +179,8 @@ func TestSigningInOnAComputer(t *testing.T) {
 	}
 	secret("mail", "sgn_other", 409)
 
-	login := map[string]any{"id": id, "version": 1, "accessToken": f.token("plus", 240*time.Hour), "refreshToken": "device-rt-1"}
-	broken := map[string]any{"id": id, "version": 1, "accessToken": f.token("plus", 240*time.Hour), "refreshToken": ""}
+	login := map[string]any{"id": id, "flow": start["flow"], "version": 1, "accessToken": f.token("plus", 240*time.Hour), "refreshToken": "device-rt-1"}
+	broken := map[string]any{"id": id, "flow": start["flow"], "version": 1, "accessToken": f.token("plus", 240*time.Hour), "refreshToken": ""}
 	f.agentCall("exclusive/login/result", broken, 400)
 	f.agentCall("exclusive/login/result", map[string]any{"id": id, "flow": start["flow"], "fault": "network"}, 400)
 	if r := f.agentCall("exclusive/login/result", login, 200); r["ok"] != true {
@@ -207,6 +207,7 @@ func TestSigningInOnAComputer(t *testing.T) {
 	if push["login"] != "device" || push["generation"] != float64(1) || push["accessToken"] != nil || push["refreshToken"] != nil || push["idToken"] != nil {
 		t.Fatal("push", push)
 	}
+	delete(login, "flow")
 	login["version"], login["refreshToken"], login["accessToken"] = 2, "device-rt-2", f.token("plus", 20*time.Minute)
 	f.agentCall("exclusive/login/tokens", login, 200)
 	c.read("grants_updated")
@@ -306,6 +307,7 @@ func TestWrongSubscription(t *testing.T) {
 	// Corrected, the card takes the login that fits.
 	exclusiveRequest(t, f.gatewayFixture, "PATCH", "/api/admin/exclusive/"+id+"/profile", "admin-session", map[string]any{"password": "test-only-new"}, 200)
 	login["accessToken"] = f.token("plus", 240*time.Hour)
+	login["flow"] = f.agentCall("exclusive/login/start", map[string]any{"id": id}, 200)["flow"]
 	if r = f.agentCall("exclusive/login/result", login, 200); r["ok"] != true {
 		t.Fatal(r)
 	}

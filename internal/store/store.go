@@ -88,6 +88,8 @@ type QuotaSnapshot struct {
 	// from an explicit 0% reading.
 	HasPrimaryWindow   bool `json:"hasPrimaryWindow,omitempty"`
 	HasSecondaryWindow bool `json:"hasSecondaryWindow,omitempty"`
+	// ReadAt is when the question was sent, in milliseconds. 0 for now.
+	ReadAt int64 `json:"-"`
 }
 
 // AppInfo records detected client Codex CLI and Desktop App metadata.

@@ -27,7 +27,7 @@ var columnsAdded070 = strings.Fields(`
 	shop_orders.auto_replaced
 	exclusive_accounts.verified_at exclusive_accounts.fault exclusive_accounts.fault_at
 	exclusive_accounts.fault_count exclusive_accounts.login_note exclusive_accounts.has_inbox
-	exclusive_accounts.quota_due_at exclusive_accounts.signin_turn
+	exclusive_accounts.quota_due_at exclusive_accounts.quota_read_ms exclusive_accounts.signin_turn
 `)
 
 func installSchema(tx *sql.Tx) error {
@@ -169,6 +169,7 @@ func (s *Store) upgrade060(tx *sql.Tx) error {
         ALTER TABLE exclusive_accounts ADD COLUMN login_note TEXT NOT NULL DEFAULT '';
         ALTER TABLE exclusive_accounts ADD COLUMN has_inbox INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE exclusive_accounts ADD COLUMN quota_due_at INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE exclusive_accounts ADD COLUMN quota_read_ms INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE exclusive_accounts ADD COLUMN signin_turn INTEGER NOT NULL DEFAULT 0;
         UPDATE exclusive_accounts SET verified_at=authorized_at WHERE generation>0;
     `); err != nil {
