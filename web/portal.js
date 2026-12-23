@@ -1477,7 +1477,7 @@ export function usageSummaryHTML({ summary, enabled, available }) {
       <span class="quota-card__num">${fmtExactInt(value)}</span></div>
     <span class="quota-card__hint">${hint}</span></div>`;
   return `<section class="quota-cards usage-portal__cards">
-      ${cell('正式总 Token', f.observedTotal, '输入 + 输出')}
+      ${cell('正式总 Token', f.observedTotal, '')}
       ${cell('输入', f.input, `非缓存 ${fmtExactInt(f.nonCachedInput)} · 缓存读取 ${fmtExactInt(f.cachedInput)} · 缓存写入 ${fmtExactInt(f.cacheWriteInput)}`)}
       ${cell('输出', f.output, `含推理 ${fmtExactInt(f.reasoningOutput)}`)}
       ${cell('请求次数', f.eventCount, enabled === false ? '平台已暂停统计' : '')}

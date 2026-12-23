@@ -94,7 +94,7 @@ export function reviewBasis(rule) {
 }
 
 export function calibrationSummary(c, published = false, contributions = [], accounts = []) {
-  if (!c) return '<span class="muted">尚未发布本地测算。已有有效公开读数的档位可直接使用。</span>';
+  if (!c) return '';
   const valid = c.ready && c.capacity > 0;
   const title = c.capacity > 0 ? `1 份 Plus ≈ ${fmtExactInt(c.capacity)} 加权单位 / 周` : '基准待测';
   const weight = n => n > 0 ? (n / 1e6).toLocaleString('zh-CN', { maximumFractionDigits: 6 }) : '待测';

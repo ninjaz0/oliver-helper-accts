@@ -137,7 +137,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
         </div></div>
       <div class="field" data-signin-part="user"><label class="field__label" for="exclusive-plan">套餐</label>
         <select class="select" id="exclusive-plan"><option value="">请选择</option><option value="plus">Plus</option><option value="pro">Pro</option></select>
-        <div class="field__hint">${snapshot().clientLogin === 'test' ? '目前只有试用用户能领到这样的账号。' : ''}首次登录时核对。登录不了或套餐不符，会自动给用户换一个，每个订单换一次。</div></div>` : ''}
+        ${snapshot().clientLogin === 'test' ? '<div class="field__hint">目前只有试用用户能领到这样的账号。</div>' : ''}</div>` : ''}
       <div data-signin-part="server">${methodPicker()}</div>
       <div class="banner banner--info" data-signin-part="server"><div class="banner__body">授权完成后，服务天数不能再修改。</div></div>
       <div class="field__hint" role="status" id="exclusive-saved" hidden></div>

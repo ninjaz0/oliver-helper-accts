@@ -1282,7 +1282,7 @@ function renderUsage(snap) {
               <select class="select" id="usage-tenant" aria-label="按用户筛选"></select>
               <select class="select" id="usage-account" aria-label="按账号筛选"></select>
               <span class="usage-chips" id="usage-chips"></span>
-              <label class="checkbox-row"><input type="checkbox" id="usage-est"><span>显示旧版 Codex 估算（单独分列，不并入正式总数）</span></label>
+              <label class="checkbox-row"><input type="checkbox" id="usage-est"><span>显示旧版 Codex 估算</span></label>
               <span class="usage-est-note" id="usage-est-note" hidden></span>
               <span class="usage-filters__spacer"></span>
               <span class="usage-updated" id="usage-updated"></span>
@@ -1325,7 +1325,7 @@ function renderUsage(snap) {
         <div class="panel panel--quota">
           <div class="panel__head">
             <div>
-              <h2 class="panel__title">上游额度使用率历史（% · 非 Token，仅供对照）</h2>
+              <h2 class="panel__title">上游额度使用率历史</h2>
             </div>
             <select class="select select--sm" id="usage-quota-account" aria-label="选择账号查看额度历史"></select>
           </div>
