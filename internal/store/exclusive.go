@@ -520,7 +520,7 @@ func (s *Store) SaveExclusiveLogin(id string, generation int64, in AccountUpsert
 	keepReading := in.SourceKind == "refresh" && plan != "" && plan == a.PlanType && a.QuotaUpdatedAt != ""
 	_, err = tx.Exec(`UPDATE exclusive_accounts SET chatgpt_account_id=?,chatgpt_user_id=?,plan_type=?,enc_tokens=?,
 		rt_fingerprint=?,generation=generation+1,at_expires_at=?,authorized_at=?,needs_relogin=0,
-		login_verified=1,verified_at=CASE WHEN verified_at=0 THEN ? ELSE verified_at END,
+		verified_at=CASE WHEN verified_at=0 THEN ? ELSE verified_at END,
 		fault=CASE WHEN ? THEN fault ELSE '' END,fault_count=CASE WHEN ? THEN fault_count ELSE 0 END,
 		quota_json=CASE WHEN ? THEN quota_json ELSE '' END,
 		quota_updated_at=CASE WHEN ? THEN quota_updated_at ELSE 0 END,

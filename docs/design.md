@@ -4,7 +4,6 @@
 
 **最高不变量（Single Refresh Owner）**：每个托管账号（按真实 RT HMAC 指纹与上游账号身份去重）在任意时刻只能有一个「刷新权持有者」（`refresh_owner`）：
 - `server`：账号处于 `idle` 或 `shared` 时，仅服务端持有并使用真实 `refresh_token`，定时提前续签。共享和单设备租用都是这种情况。
-- `device:<device_id>`：只见于 0.7 之前发出的旧租约，账号处于 `leased`。服务端先在账号锁内强制刷新出**确认已轮换的新一代 RT** 并先落盘入库（确保后续移交失败绝不丢 RT），再将完整 token 下发给唯一租约设备的**单个权威 `CODEX_HOME`**，随后服务端停止刷新该账号；设备原生运行 Codex 自主轮换，Agent 监听落盘变化并附带单调递增的 `generation` 实时回传服务端备份。
 - `none` 表示不再持有刷新权。失联账号需要管理员重新登录。已删除的历史行禁止重新启用。
 
 **模式互斥**：账号的分发模式是共享（`dispatch_mode=share`）或单设备租用（`dispatch_mode=lease`），要先收回授权才能切换。单个账号同一时刻只能处于 `idle`、`shared`、`leased`（旧租约）、`needs_relogin`、`lease_lost` 之一；同一台设备同一时刻最多持有 1 个活跃/归还中授权（数据库层部分唯一索引保证）。
@@ -18,28 +17,15 @@
 
 5. **单设备租用**：授权是 `kind='share'`、`rental=1`，下发、续签、到期和收回与共享相同。一个账号只能有一个未结束的租用授权，由唯一索引 `idx_grants_rental` 和发放事务保证。停止托管、切换账号、退出登录时在同一事务里结束授权并空出账号，不转为待命。设备离线不影响授权，到期才结束。个人额度和一键换号只用于共享。
 
-## 3. 旧租约 (`lease`) 与可靠归还协议
+## 3. 0.7.0 升级和回退
 
-0.7 起不再发放这种租约。已经发出的继续按本节归还或到期，客户端 0.2.0 到 0.6.0 都会用到。
+0.7.0 从空库或完整的 0.6.0 主库开始。0.6.0 没有设置 SQLite 的 `user_version`，首次打开时按表和列识别，忽略列顺序。旧结构、缺少安装标识、未知版本和不完整的新版库会拒绝启动。初始化或升级成功后写入 `user_version=700`。原安装标识继续关联独立的用量库。
 
-1. **先刷后落库再移交**：
-   - 账号锁内先在事务中校验租户/池/设备/配额，调用上游刷新并强制要求 `RotatedRT == true`（上游未返回新 RT 拒绝移交）。
-   - 刷新成功后**立即以 `CommitServerRefresh` CAS 持久化新 RT**，再用第二个事务以新 `generation` CAS 将 `refresh_owner` 转移为 `device:<id>` 并创建租约。即使第二步因设备被并发占用或吊销失败，新 RT 仍安全留在服务端保险库中。
-2. **重连防回滚协议**：
-   - 服务端仅在首次送达（`last_ack_generation == 0`）时发送 `token_push`。
-   - 后续重连发送非破坏性 `grant_state`（含服务端 `generation`）。Agent 收到 `token_push` 时若 `msg.Generation <= localState.Generation` 或本地 RT 哈希已变化则拒绝覆盖，转而主动触发 `rt_upload`。
-   - 服务端在事务落盘 `rt_upload`（严格校验 `grantId`、`accountId`、`deviceId`、JWT `chatgpt_account_id`/`chatgpt_user_id` 与代际单调性）后返回 `upload_ack`，Agent 收到确认后才清除本地加密持久化的待上传状态。
-   - Agent 顶层常驻 watcher 跨断线持续运行，且 Mode B 仅写入单个权威 `CODEX_HOME`。
-3. **两阶段可靠归还协议**：
-   - **阶段 1（上传最终凭据）**：设备冻结托管态，核对本地 `auth.json` 仍属于目标托管账号，将最新 RT 上传至服务端（WS `return_upload` 或 HTTP `POST /agent/v1/lease/return/upload`）。服务端核验身份与代际后加密持久化最终凭据并把 grant 保持在 `returning`（**此时不恢复 `refresh_owner = 'server'`**），返回 `return_uploaded` / HTTP `200`。
-   - **阶段 2（清理并移交刷新权）**：设备仅在收到阶段 1 确认后执行幂等 `WipeAndRestoreForGrant`；**确认本地清理成功后**发送 `return_ack`（`wiped: true`）或 HTTP `POST /agent/v1/lease/return/confirm`。服务端核验 `wiped == true` 且已有有效最新凭据后，才将 `refresh_owner` 收回 `server` 并恢复 `idle`。
-   - 设备离线超时后，只有从未推送且未确认的租约（`last_push_at == 0` 且 `last_ack_generation == 0`）可按未送达收回。已尝试推送但确认丢失的租约也要按可能送达处理，进入 `lease_lost` 隔离。判定见[到期扫描](../internal/store/expiry.go)。
+升级时，停止旧服务，备份同一时点的完整数据目录和对应的主密钥。保留 SQLite 日志文件。先用副本验证。用户表移除废弃的密钥占位、整户到期日和整户选中账号，按号池的到期日和按设备的选择保留。升级与主密钥核验、外键检查在同一事务内，失败时回滚。
 
-### 关闭后的清理
+旧单设备租约中仍在使用或正在归还的记录统一关闭，保留原始关联和历史，按笔增加审计记录。对应的号池账号在管理后台账号列表显示「失联」，可用「重登」按钮处理。旧设备可能离线，关闭记录不能保证旧设备已清理本地登录。已关闭的历史记录、共享授权和独享账号资料保留。
 
-删除与补办归还采用不同的完成条件。删除在数据库事务提交时生效，原授权立即退出开放集合。若租约曾尝试下发，设备上线后仍能用原授权报告本机清理。服务端单独记录补办时间，保留关闭原因和时间，不恢复刷新权。强制收回、失联以及管理员重新登录也允许这种清理。
-
-历史行以 `deleted_at` 标记，保留旧用量与审计所需的关联。后台撤销和原设备的回执独立跟踪。见[删除验证和恢复注意事项](account-deletion/verification.md)。
+如需回退，先停新版服务，保留当前数据副本，再用升级前整套备份和旧版服务端恢复。不要用旧版直接打开升级后的数据库。回退会丢失备份之后的变动，重新开放写入前须核对付款、订单和流水。可在有 `v0.6.0` 标签的 macOS 或 Linux 检出目录运行 `go test -count=1 -run '^TestUpgradeV060$' ./internal/store` 验证升级、再次启动和备份恢复。
 
 ## 4. 客户端 Agent 个人凭据保护与崩溃安全
 

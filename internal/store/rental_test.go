@@ -2,7 +2,6 @@ package store
 
 import (
 	"errors"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -221,34 +220,4 @@ func TestRentalRequiresAnIdleRentableAccount(t *testing.T) {
 	if _, _, err := f.st.CreateRentalGrantTerm(old, f.device(f.tenant("next")), "", GrantTerm{Minutes: 60}, "platform"); DenialCode(err) != "occupied" {
 		t.Fatal(err)
 	}
-}
-
-func TestGrantsFromOlderServersAreNotRentals(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "old.db")
-	v, _ := vault.New(make([]byte, 32))
-	st, err := Open(path, v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f := &poolFixture{t: t, st: st, now: time.Now()}
-	shared, solo := f.account("shared", GrantShare), f.account("solo", GrantLease)
-	dev := f.device(f.tenant("user"))
-	share, _, err := st.CreateShareGrant(shared, dev, "", 600, "platform")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.db.Exec(`DROP INDEX idx_grants_rental; ALTER TABLE grants DROP COLUMN rental`); err != nil {
-		t.Fatal(err)
-	}
-	st.Close()
-	if st, err = Open(path, v); err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	f.st = st
-	g, _, err := st.CheckActiveGrantValid(dev)
-	if err != nil || g == nil || g.ID != share.ID || g.Rental {
-		t.Fatal(g, err)
-	}
-	f.rent(solo, dev)
 }

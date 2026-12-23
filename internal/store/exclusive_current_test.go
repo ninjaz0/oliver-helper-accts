@@ -87,43 +87,6 @@ func (f *poolFixture) wantCurrent(owner, id string, auto, exhausted bool) {
 	}
 }
 
-func TestExclusiveMigrationBackfillOnce(t *testing.T) {
-	f := newPoolFixture(t)
-	s := f.st
-	owner := exclusiveUser(t, s, "former")
-	f.assign(owner, "old", "plus")
-	active := exclusiveUser(t, s, "active")
-	f.now = f.now.Add(7 * 24 * time.Hour)
-	card := f.assign(active, "new", "pro")
-	pool := f.pool("historical")
-	plain := f.tenant("regular", TenantPoolInput{PoolID: pool})
-	_, err := s.db.Exec(`INSERT INTO tenant_pools(tenant_id,pool_id) VALUES(?,?)`, owner, pool)
-	exclusiveOK(t, err)
-	_, err = s.db.Exec(`ALTER TABLE tenants DROP COLUMN user_kind;
- ALTER TABLE tenants DROP COLUMN exclusive_auto_switch;
- ALTER TABLE tenants DROP COLUMN exclusive_current_id;
- ALTER TABLE devices DROP COLUMN exclusive_current_id;`)
-	exclusiveOK(t, err)
-	exclusiveOK(t, s.initialize())
-	f.wantCurrent(owner, "", false, false)
-	f.wantCurrent(active, card, false, false)
-	var archived string
-	exclusiveOK(t, s.db.QueryRow("SELECT value FROM meta WHERE key=?", "exclusive.previous_access."+owner).Scan(&archived))
-	if !strings.Contains(archived, pool) {
-		t.Fatal(archived)
-	}
-	if u := mustSnap(t, s, "tenant", plain).Tenants[0]; u.UserKind != UserKindPool || len(u.Pools) != 1 {
-		t.Fatal(u)
-	}
-	exclusiveOK(t, s.UpdateTenant(owner, TenantInput{Name: "former", MaxDevices: 1, UserKind: UserKindPool}, "platform"))
-	exclusiveOK(t, s.SetExclusiveAutoSwitch(active, true, "platform"))
-	exclusiveOK(t, s.initialize())
-	f.wantCurrent(active, card, true, false)
-	if u := mustSnap(t, s, "tenant", owner).Tenants[0]; u.UserKind != UserKindPool || !u.HasExclusiveHistory || len(u.Pools) != 0 {
-		t.Fatal(u)
-	}
-}
-
 func TestExclusiveKindTransitionsAndLegacyGrants(t *testing.T) {
 	f := newPoolFixture(t)
 	s := f.st

@@ -1,10 +1,8 @@
 package store
 
 import (
-	"database/sql"
 	"encoding/json"
 	"errors"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -22,46 +20,6 @@ func addHealthAccount(t *testing.T, st *Store, label, cg string) string {
 		t.Fatal(err)
 	}
 	return id
-}
-
-func TestAccessHealthMigrationDefaultsForLegacyRows(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "pre-modes.db")
-	raw, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := raw.Exec(`
-CREATE TABLE tenants (id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, key_hash TEXT UNIQUE NOT NULL,
-  status TEXT NOT NULL DEFAULT 'active', plan_name TEXT NOT NULL DEFAULT 'Standard', max_devices INTEGER NOT NULL DEFAULT 10,
-  max_shared_grants INTEGER NOT NULL DEFAULT 10, max_leases INTEGER NOT NULL DEFAULT 2, expires_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
-CREATE TABLE pools (id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, description TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
-INSERT INTO tenants(id,name,key_hash,created_at) VALUES('ten_old','Old','kh',1);
-INSERT INTO pools(id,name,created_at) VALUES('pool_old','OldPool',1);`); err != nil {
-		t.Fatal(err)
-	}
-	raw.Close()
-	v, _ := vault.New(make([]byte, 32))
-	st, err := Open(dbPath, v)
-	if err != nil {
-		t.Fatalf("migration: %v", err)
-	}
-	defer st.Close()
-	ta, err := st.GetTenantAccess("ten_old")
-	if err != nil || ta.AccessMode != AccessPoolFree || ta.SwapPolicy != SwapPolicyManual || ta.SwapDailyLimit != 3 ||
-		len(ta.SwapAutoTriggers) != 3 || ta.SwapSilentAuto {
-		t.Fatalf("legacy tenant defaults: %+v %v", ta, err)
-	}
-	snap, err := st.BuildSnapshot("platform", "", "", nil)
-	if err != nil || len(snap.Pools) != 1 || !snap.Pools[0].ShowActiveUsers || snap.Tenants[0].AccessMode != AccessPoolFree {
-		t.Fatalf("legacy snapshot: %+v %v", snap.Pools, err)
-	}
-	// Reopening is idempotent.
-	st.Close()
-	st2, err := Open(dbPath, v)
-	if err != nil {
-		t.Fatalf("reopen: %v", err)
-	}
-	defer st2.Close()
 }
 
 func TestShowActiveUsersNeverLeaksToTenants(t *testing.T) {

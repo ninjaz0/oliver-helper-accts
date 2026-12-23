@@ -2,7 +2,6 @@ package store
 
 import (
 	"crypto/rand"
-	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -284,10 +283,7 @@ func TestTenantSuspensionAndKeyVersionRaceWithoutTenantExpiry(t *testing.T) {
 	if err := st.CreateTenantSession("sess-after-pool-expiry", tenID, 2, time.Hour); err != nil {
 		t.Fatalf("login must still work after every pool expired: %v", err)
 	}
-	var tenantExp int64
-	if err := st.db.QueryRow(`SELECT expires_at FROM tenants WHERE id=?`, tenID).Scan(&tenantExp); err != nil || tenantExp != 0 {
-		t.Fatalf("tenants.expires_at must stay 0, got %d err=%v", tenantExp, err)
-	}
+
 }
 
 func TestRotateShareGrantAtomicPreservesExpiryAndProtectsLease(t *testing.T) {
@@ -390,27 +386,10 @@ func TestExistingDBWithWrongMasterKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Recreate a pre-fingerprint database, including removal of the newer
-	// exclusive-account guards that reference the column being dropped.
-	if _, err := st.db.Exec(`DELETE FROM meta;
-		DROP TRIGGER accounts_exclusive_insert; DROP TRIGGER accounts_exclusive_update;
-		DROP TRIGGER account_revoking_insert; DROP TRIGGER account_revoking_update;
-		DROP TRIGGER grants_exclusive_owner; DROP TRIGGER grants_exclusive_owner_update;
-		DROP TABLE exclusive_accounts;
-		DROP INDEX idx_accounts_rt_fingerprint; ALTER TABLE accounts DROP COLUMN rt_fingerprint`); err != nil {
-		t.Fatal(err)
-	}
 	st.Close()
 	rejectWrong()
 	st = open()
 	defer st.Close()
-	if _, _, _, err := st.UpsertAccount(in); !errors.Is(err, ErrConflict) {
-		t.Fatalf("legacy fingerprint was not migrated: %v", err)
-	}
-	var guards int
-	if err := st.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN ('accounts_exclusive_insert','accounts_exclusive_update')`).Scan(&guards); err != nil || guards != 2 {
-		t.Fatalf("exclusive guards not installed during upgrade: %d, %v", guards, err)
-	}
 	if _, err := st.db.Exec(`DELETE FROM accounts`); err != nil {
 		t.Fatal(err)
 	}
@@ -989,149 +968,6 @@ func TestMultiGrantStandbySwitchingAndLeaseProtection(t *testing.T) {
 	}
 }
 
-func TestLegacySchemaMigrationAndPasswordLogin(t *testing.T) {
-	// 1. Create a pre-v1.2 SQLite database with the old grants CHECK constraint (no 'standby')
-	// and without tenants.username/password_hash or devices.token_hash/grant_seq.
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "legacy.db")
-	rawDB, err := sql.Open("sqlite", dbPath+"?_pragma=foreign_keys(1)")
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacyDDL := `
-CREATE TABLE tenants (
-    id TEXT PRIMARY KEY,
-    name TEXT UNIQUE NOT NULL,
-    key_hash TEXT UNIQUE NOT NULL,
-    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','suspended')),
-    plan_name TEXT NOT NULL DEFAULT 'Standard',
-    max_devices INTEGER NOT NULL DEFAULT 10,
-    max_shared_grants INTEGER NOT NULL DEFAULT 10,
-    max_leases INTEGER NOT NULL DEFAULT 2,
-    expires_at INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL
-);
-CREATE TABLE accounts (
-    id TEXT PRIMARY KEY,
-    label TEXT NOT NULL,
-    email TEXT NOT NULL DEFAULT '',
-    chatgpt_account_id TEXT NOT NULL DEFAULT '',
-    chatgpt_user_id TEXT NOT NULL DEFAULT '',
-    org_id TEXT NOT NULL DEFAULT '',
-    plan_type TEXT NOT NULL DEFAULT '',
-    mode TEXT NOT NULL DEFAULT 'idle',
-    refresh_owner TEXT NOT NULL DEFAULT 'server',
-    generation INTEGER NOT NULL DEFAULT 1,
-    proxy_url TEXT NOT NULL DEFAULT '',
-    has_refresh_token INTEGER NOT NULL DEFAULT 0,
-    max_shared INTEGER NOT NULL DEFAULT 5,
-    at_expires_at INTEGER NOT NULL DEFAULT 0,
-    last_refresh_at INTEGER NOT NULL DEFAULT 0,
-    last_error TEXT NOT NULL DEFAULT '',
-    quota_json TEXT NOT NULL DEFAULT '',
-    quota_updated_at INTEGER NOT NULL DEFAULT 0,
-    enc_tokens BLOB NOT NULL,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-);
-CREATE TABLE devices (
-    id TEXT PRIMARY KEY,
-    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    name TEXT NOT NULL,
-    os TEXT NOT NULL DEFAULT '',
-    arch TEXT NOT NULL DEFAULT '',
-    hostname TEXT NOT NULL DEFAULT '',
-    app_info_json TEXT NOT NULL DEFAULT '{}',
-    cert_fingerprint TEXT UNIQUE,
-    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','revoked')),
-    last_seen_at INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL
-);
-CREATE TABLE grants (
-    id TEXT PRIMARY KEY,
-    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-    device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK(kind IN ('share','lease')),
-    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','returning','revoked','expired')),
-    starts_at INTEGER NOT NULL,
-    ends_at INTEGER NOT NULL,
-    last_ack_generation INTEGER NOT NULL DEFAULT 0,
-    last_push_at INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL
-);
-`
-	if _, err := rawDB.Exec(legacyDDL); err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().Unix()
-	key := make([]byte, 32)
-	v, _ := vault.New(key)
-	enc, _ := v.Encrypt("acc_old", vault.TokenBundle{AccessToken: "at-old", RefreshToken: "rt-old"})
-	if _, err := rawDB.Exec(`INSERT INTO tenants(id,name,key_hash,created_at) VALUES('ten_old','OldCo','kh_old',?)`, now); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := rawDB.Exec(`INSERT INTO accounts(id,label,mode,has_refresh_token,enc_tokens,created_at,updated_at) VALUES('acc_old','OldAcc','shared',1,?,?,?)`, enc, now, now); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := rawDB.Exec(`INSERT INTO devices(id,tenant_id,name,cert_fingerprint,created_at) VALUES('dev_old','ten_old','OldMac','fp_old',?)`, now); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := rawDB.Exec(`INSERT INTO grants(id,tenant_id,account_id,device_id,kind,status,starts_at,ends_at,created_at) VALUES('grt_old','ten_old','acc_old','dev_old','share','active',?,?,?)`, now, now+3600, now); err != nil {
-		t.Fatal(err)
-	}
-	rawDB.Close()
-
-	// 2. Open with Store.Open -> migrates atomically preserving legacy rows & enabling standby + password login.
-	st, err := Open(dbPath, v)
-	if err != nil {
-		t.Fatalf("legacy migration failed: %v", err)
-	}
-	defer st.Close()
-
-	acc2, _, _, err := st.UpsertAccount(AccountUpsertInput{
-		Label: "NewAcc", Email: "new@example.com", ChatGPTAccountID: "cg-new", ChatGPTUserID: "u-new",
-		Bundle: vault.TokenBundle{AccessToken: "at-new", RefreshToken: "rt-new", ChatGPTAccountID: "cg-new"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	gStandby, _, err := st.CreateShareGrant(acc2, "dev_old", "", 60, "platform")
-	if err != nil || gStandby.Status != GrantStatusStandby {
-		t.Fatalf("standby on migrated DB failed: %+v %v", gStandby, err)
-	}
-
-	// 3. Username + password login & logout device quota release.
-	tID, err := st.CreateTenant(TenantInput{
-		Name: "NevasUser", Username: "oliver@nevas.dev", Password: "super-password-123",
-		MaxDevices: 1, MaxSharedGrants: 2, MaxLeases: 1,
-	}, "platform")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dev, tName, rawTok, err := st.LoginDevice("OLIVER@nevas.dev", "super-password-123", "Oliver Mac", "darwin", "arm64", "macmini", AppInfo{})
-	if err != nil || tName != "NevasUser" || rawTok == "" || dev.TenantID != tID {
-		t.Fatalf("LoginDevice failed: dev=%+v tName=%q err=%v", dev, tName, err)
-	}
-	if _, err := st.LookupActiveDeviceByTokenHash(HashSHA256(rawTok)); err != nil {
-		t.Fatalf("LookupActiveDeviceByTokenHash failed: %v", err)
-	}
-	// MaxDevices == 1 blocks second login until logout.
-	if _, _, _, err := st.LoginDevice("oliver@nevas.dev", "super-password-123", "Mac 2", "darwin", "arm64", "mac2", AppInfo{}); !errors.Is(err, ErrConflict) {
-		t.Fatalf("expected max_devices conflict, got %v", err)
-	}
-	if err := st.LogoutDevice(dev.ID); err != nil {
-		t.Fatalf("LogoutDevice failed: %v", err)
-	}
-	if _, err := st.LookupActiveDeviceByTokenHash(HashSHA256(rawTok)); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("expected revoked token rejected after logout, got %v", err)
-	}
-	// After logout, device slot is freed and login succeeds again.
-	if _, _, _, err := st.LoginDevice("oliver@nevas.dev", "super-password-123", "Mac 2", "darwin", "arm64", "mac2", AppInfo{}); err != nil {
-		t.Fatalf("login after logout failed: %v", err)
-	}
-}
-
 func TestDispatchedLeaseWithoutAckIsNotReclaimedAsUndelivered(t *testing.T) {
 	st := openTestStore(t)
 	now := time.Now()
@@ -1236,178 +1072,6 @@ func TestAccountDispatchModeEnforcementAndSwitching(t *testing.T) {
 	}
 }
 
-// legacyDispatchDB builds a pre-strict SQLite file holding one idle, one shared,
-// one leased and one lease_lost account. withColumn=true keeps an empty
-// dispatch_mode (the old "both A and B" value); false omits the column like
-// pre-v1.2 builds.
-func legacyDispatchDB(t *testing.T, v *vault.Vault, withColumn bool) string {
-	t.Helper()
-	dbPath := filepath.Join(t.TempDir(), "legacy-dispatch.db")
-	rawDB, err := sql.Open("sqlite", dbPath+"?_pragma=foreign_keys(1)")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rawDB.Close()
-	dispatchCol := ""
-	if withColumn {
-		dispatchCol = `dispatch_mode TEXT NOT NULL DEFAULT '' CHECK(dispatch_mode IN ('','share','lease')),`
-	}
-	ddl := `
-CREATE TABLE tenants (
-    id TEXT PRIMARY KEY,
-    name TEXT UNIQUE NOT NULL,
-    key_hash TEXT UNIQUE NOT NULL,
-    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','suspended')),
-    plan_name TEXT NOT NULL DEFAULT 'Standard',
-    max_devices INTEGER NOT NULL DEFAULT 10,
-    max_shared_grants INTEGER NOT NULL DEFAULT 10,
-    max_leases INTEGER NOT NULL DEFAULT 2,
-    expires_at INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL
-);
-CREATE TABLE accounts (
-    id TEXT PRIMARY KEY,
-    label TEXT NOT NULL,
-    email TEXT NOT NULL DEFAULT '',
-    chatgpt_account_id TEXT NOT NULL DEFAULT '',
-    chatgpt_user_id TEXT NOT NULL DEFAULT '',
-    org_id TEXT NOT NULL DEFAULT '',
-    plan_type TEXT NOT NULL DEFAULT '',
-    ` + dispatchCol + `
-    mode TEXT NOT NULL DEFAULT 'idle',
-    refresh_owner TEXT NOT NULL DEFAULT 'server',
-    generation INTEGER NOT NULL DEFAULT 1,
-    proxy_url TEXT NOT NULL DEFAULT '',
-    has_refresh_token INTEGER NOT NULL DEFAULT 0,
-    max_shared INTEGER NOT NULL DEFAULT 5,
-    at_expires_at INTEGER NOT NULL DEFAULT 0,
-    last_refresh_at INTEGER NOT NULL DEFAULT 0,
-    last_error TEXT NOT NULL DEFAULT '',
-    quota_json TEXT NOT NULL DEFAULT '',
-    quota_updated_at INTEGER NOT NULL DEFAULT 0,
-    enc_tokens BLOB NOT NULL,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-);
-CREATE TABLE devices (
-    id TEXT PRIMARY KEY,
-    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    name TEXT NOT NULL,
-    os TEXT NOT NULL DEFAULT '',
-    arch TEXT NOT NULL DEFAULT '',
-    hostname TEXT NOT NULL DEFAULT '',
-    app_info_json TEXT NOT NULL DEFAULT '{}',
-    cert_fingerprint TEXT UNIQUE,
-    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','revoked')),
-    last_seen_at INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL
-);
-CREATE TABLE grants (
-    id TEXT PRIMARY KEY,
-    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-    device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK(kind IN ('share','lease')),
-    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','returning','revoked','expired')),
-    starts_at INTEGER NOT NULL,
-    ends_at INTEGER NOT NULL,
-    last_ack_generation INTEGER NOT NULL DEFAULT 0,
-    last_push_at INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL
-);
-`
-	if _, err := rawDB.Exec(ddl); err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().Unix()
-	if _, err := rawDB.Exec(`INSERT INTO tenants(id,name,key_hash,created_at) VALUES('ten_l','LegacyCo','kh_l',?)`, now); err != nil {
-		t.Fatal(err)
-	}
-	for _, dev := range []string{"dev_share", "dev_lease"} {
-		if _, err := rawDB.Exec(`INSERT INTO devices(id,tenant_id,name,cert_fingerprint,created_at) VALUES(?,'ten_l',?,?,?)`, dev, dev, "fp_"+dev, now); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, row := range []struct{ id, mode, owner string }{
-		{"acc_idle", ModeIdle, RefreshOwnerServer},
-		{"acc_shared", ModeShared, RefreshOwnerServer},
-		{"acc_leased", ModeLeased, DeviceOwner("dev_lease")},
-		{"acc_lost", ModeLeaseLost, RefreshOwnerNone},
-	} {
-		enc, err := v.Encrypt(row.id, vault.TokenBundle{AccessToken: "at-" + row.id, RefreshToken: "rt-" + row.id})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := rawDB.Exec(`INSERT INTO accounts(id,label,mode,refresh_owner,has_refresh_token,enc_tokens,created_at,updated_at) VALUES(?,?,?,?,1,?,?,?)`,
-			row.id, row.id, row.mode, row.owner, enc, now, now); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, g := range []struct{ id, acc, dev, kind string }{
-		{"grt_share", "acc_shared", "dev_share", GrantShare},
-		{"grt_lease", "acc_leased", "dev_lease", GrantLease},
-	} {
-		if _, err := rawDB.Exec(`INSERT INTO grants(id,tenant_id,account_id,device_id,kind,status,starts_at,ends_at,created_at) VALUES(?,'ten_l',?,?,?,'active',?,?,?)`,
-			g.id, g.acc, g.dev, g.kind, now, now+3600, now); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return dbPath
-}
-
-func TestLegacyDispatchModeBackfill(t *testing.T) {
-	want := map[string]string{
-		"acc_idle":   GrantShare,
-		"acc_shared": GrantShare,
-		"acc_leased": GrantLease,
-		"acc_lost":   GrantLease,
-	}
-	for _, withColumn := range []bool{true, false} {
-		t.Run(fmt.Sprintf("withColumn=%v", withColumn), func(t *testing.T) {
-			v, _ := vault.New(make([]byte, 32))
-			dbPath := legacyDispatchDB(t, v, withColumn)
-			check := func(st *Store) {
-				t.Helper()
-				for id, mode := range want {
-					acc, err := st.GetAccount(id)
-					if err != nil || acc.DispatchMode != mode {
-						t.Fatalf("%s: want dispatch_mode=%q, got %q err=%v", id, mode, acc.DispatchMode, err)
-					}
-				}
-			}
-			st, err := Open(dbPath, v)
-			if err != nil {
-				t.Fatalf("open legacy db: %v", err)
-			}
-			check(st)
-			// Backfill is idempotent across restarts.
-			st.Close()
-			st, err = Open(dbPath, v)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer st.Close()
-			check(st)
-
-			if !withColumn {
-				return
-			}
-			// Old tables still allow '' in their CHECK; the write path must never
-			// keep it, and must classify a stray '' by its open grants.
-			if _, err := st.db.Exec(`UPDATE accounts SET dispatch_mode='' WHERE id IN ('acc_shared','acc_leased')`); err != nil {
-				t.Fatal(err)
-			}
-			if err := st.UpdateAccountMetaWithMode("acc_shared", "acc_shared", "", "", 5, nil, "platform"); err != nil {
-				t.Fatal(err)
-			}
-			if err := st.UpdateAccountMetaWithMode("acc_leased", "acc_leased", "", GrantLease, 1, nil, "platform"); err != nil {
-				t.Fatalf("explicit lease matching the open lease must be allowed: %v", err)
-			}
-			check(st)
-		})
-	}
-}
-
 func TestStrictDispatchModeEnforcement(t *testing.T) {
 	st := openTestStore(t)
 	now := time.Now()
@@ -1504,7 +1168,7 @@ func TestStrictDispatchModeEnforcement(t *testing.T) {
 	}
 }
 
-func TestCreateTenantRequiresCredentialsAndDisablesLegacyKey(t *testing.T) {
+func TestCreateTenantRequiresCredentials(t *testing.T) {
 	st := openTestStore(t)
 	for _, in := range []TenantInput{
 		{Name: "NoUser", Password: "password-123456"},
@@ -1520,21 +1184,6 @@ func TestCreateTenantRequiresCredentialsAndDisablesLegacyKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id2, err := st.CreateTenant(TenantInput{Name: "KeyB", Username: "key-b", Password: "password-b1"}, "platform")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var h1, h2 string
-	if err := st.db.QueryRow(`SELECT key_hash FROM tenants WHERE id = ?`, id1).Scan(&h1); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.db.QueryRow(`SELECT key_hash FROM tenants WHERE id = ?`, id2).Scan(&h2); err != nil {
-		t.Fatal(err)
-	}
-	if h1 == "" || h2 == "" || h1 == h2 {
-		t.Fatalf("expected unique non-empty placeholder key hashes, got %q / %q", h1, h2)
-	}
-
 	// A configured login account can never be cleared.
 	if err := st.UpdateTenant(id1, TenantInput{Name: "KeyA", Username: "", Status: "active", MaxDevices: 10}, "platform"); err != nil {
 		t.Fatal(err)
@@ -1545,8 +1194,8 @@ func TestCreateTenantRequiresCredentialsAndDisablesLegacyKey(t *testing.T) {
 
 	// Legacy rows created before username/password were mandatory must name an
 	// account before a password can be set.
-	if _, err := st.db.Exec(`INSERT INTO tenants(id, name, username, password_hash, key_hash, status, plan_name, max_devices, max_shared_grants, max_leases, expires_at, created_at)
-		VALUES('ten_legacy', 'Legacy', '', '', ?, 'active', 'Standard', 10, 0, 0, 0, 0)`, HashSHA256("legacy-key")); err != nil {
+	if _, err := st.db.Exec(`INSERT INTO tenants(id, name, username, password_hash, status, plan_name, max_devices, max_shared_grants, max_leases, created_at)
+		VALUES('ten_legacy', 'Legacy', '', '', 'active', 'Standard', 10, 0, 0, 0)`); err != nil {
 		t.Fatal(err)
 	}
 	err = st.UpdateTenant("ten_legacy", TenantInput{Name: "Legacy", Password: "password-l1", Status: "active", MaxDevices: 10}, "platform")

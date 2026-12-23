@@ -20,33 +20,6 @@ const (
 	strikeBanThreshold  = 3
 )
 
-// accessHealthColumns are appended to the idempotent column migration list
-// in initialize(); every default keeps existing rows behaving as before.
-var accessHealthColumns = []struct{ table, name, ddl string }{
-	{"pools", "show_active_users", `ALTER TABLE pools ADD COLUMN show_active_users INTEGER NOT NULL DEFAULT 1`},
-	{"tenants", "user_kind", `ALTER TABLE tenants ADD COLUMN user_kind TEXT NOT NULL DEFAULT 'pool' CHECK(user_kind IN ('exclusive','pool'))`},
-	{"tenants", "exclusive_auto_switch", `ALTER TABLE tenants ADD COLUMN exclusive_auto_switch INTEGER NOT NULL DEFAULT 0`},
-	{"tenants", "exclusive_auto_chosen", `ALTER TABLE tenants ADD COLUMN exclusive_auto_chosen INTEGER NOT NULL DEFAULT 0`},
-	{"tenants", "exclusive_current_id", `ALTER TABLE tenants ADD COLUMN exclusive_current_id TEXT NOT NULL DEFAULT ''`},
-	{"tenants", "access_mode", `ALTER TABLE tenants ADD COLUMN access_mode TEXT NOT NULL DEFAULT 'pool_free' CHECK(access_mode IN ('single','pool_free','pool_managed'))`},
-	{"tenants", "single_account_id", `ALTER TABLE tenants ADD COLUMN single_account_id TEXT NOT NULL DEFAULT ''`},
-	{"tenants", "current_account_id", `ALTER TABLE tenants ADD COLUMN current_account_id TEXT NOT NULL DEFAULT ''`},
-	{"tenants", "swap_policy", `ALTER TABLE tenants ADD COLUMN swap_policy TEXT NOT NULL DEFAULT 'manual' CHECK(swap_policy IN ('manual','auto'))`},
-	{"tenants", "swap_auto_triggers", `ALTER TABLE tenants ADD COLUMN swap_auto_triggers TEXT NOT NULL DEFAULT 'banned,auth_invalid,downgraded'`},
-	{"tenants", "swap_silent_auto", `ALTER TABLE tenants ADD COLUMN swap_silent_auto INTEGER NOT NULL DEFAULT 0`},
-	{"tenants", "swap_daily_limit", `ALTER TABLE tenants ADD COLUMN swap_daily_limit INTEGER NOT NULL DEFAULT 3`},
-	{"accounts", "health_status", `ALTER TABLE accounts ADD COLUMN health_status TEXT NOT NULL DEFAULT 'healthy' CHECK(health_status IN ('healthy','rate_limited','downgraded','banned','auth_invalid','probe_error'))`},
-	{"accounts", "health_code", `ALTER TABLE accounts ADD COLUMN health_code TEXT NOT NULL DEFAULT ''`},
-	{"accounts", "health_reason", `ALTER TABLE accounts ADD COLUMN health_reason TEXT NOT NULL DEFAULT ''`},
-	{"accounts", "health_probe_level", `ALTER TABLE accounts ADD COLUMN health_probe_level TEXT NOT NULL DEFAULT ''`},
-	{"accounts", "health_checked_at", `ALTER TABLE accounts ADD COLUMN health_checked_at INTEGER NOT NULL DEFAULT 0`},
-	{"accounts", "rate_limit_reset_at", `ALTER TABLE accounts ADD COLUMN rate_limit_reset_at INTEGER NOT NULL DEFAULT 0`},
-	{"accounts", "consec_403_count", `ALTER TABLE accounts ADD COLUMN consec_403_count INTEGER NOT NULL DEFAULT 0`},
-	{"accounts", "consec_403_window_at", `ALTER TABLE accounts ADD COLUMN consec_403_window_at INTEGER NOT NULL DEFAULT 0`},
-	{"accounts", "consec_401_count", `ALTER TABLE accounts ADD COLUMN consec_401_count INTEGER NOT NULL DEFAULT 0`},
-	{"accounts", "expected_plan_type", `ALTER TABLE accounts ADD COLUMN expected_plan_type TEXT NOT NULL DEFAULT ''`},
-}
-
 // unhealthySQL is a SQL predicate (on alias a) excluding accounts that must
 // never be selected for dispatch. Expired rate limits count as recovered.
 const unhealthySQL = `(a.health_status IN ('banned','auth_invalid','downgraded') OR

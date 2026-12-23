@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
@@ -1188,21 +1187,8 @@ func TestTenantLoginIsUsernamePasswordOnly(t *testing.T) {
 		t.Fatalf("rotate-key must be unavailable, got %d", code)
 	}
 
-	// Neither the stored placeholder hash nor a legacy tenant key can log in.
-	db, err := sql.Open("sqlite", f.dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	var keyHash string
-	if err := db.QueryRow(`SELECT key_hash FROM tenants WHERE id = ?`, tenantID).Scan(&keyHash); err != nil {
-		t.Fatal(err)
-	}
 	const legacyKey = "accts_t_legacy-tenant-key"
-	if _, err := db.Exec(`UPDATE tenants SET key_hash = ? WHERE id = ?`, store.HashSHA256(legacyKey), tenantID); err != nil {
-		t.Fatal(err)
-	}
-	for _, key := range []string{keyHash, legacyKey, store.HashSHA256(legacyKey)} {
+	for _, key := range []string{legacyKey, store.HashSHA256(legacyKey)} {
 		if code, resp := send(newClient(), http.MethodPost, "/api/auth/login", map[string]string{"key": key}); code != http.StatusUnauthorized {
 			t.Fatalf("tenant key %q must not log in, got %d %+v", key, code, resp)
 		}
