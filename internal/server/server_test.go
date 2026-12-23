@@ -183,6 +183,15 @@ func TestControlPlaneAndAgentFullLifecycle(t *testing.T) {
 		t.Fatal("Mode A push invalid")
 	}
 	c.send(hub.AgentMessage{Type: "ack", GrantID: shareGrantID, AccountID: accID, DeviceSeq: int64(pushA["deviceSeq"].(float64)), Generation: int64(pushA["generation"].(float64)), OK: true})
+	// The release comes in on another connection. An answer that is late then
+	// is refused, and the next request would read that.
+	for until := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if g, err := st.GetActiveGrantForDevice(devID); err != nil || g == nil || time.Now().After(until) {
+			t.Fatalf("the computer's answer did not count: %+v %v", g, err)
+		} else if g.LastAckGeneration > 0 {
+			break
+		}
+	}
 
 	// Release Mode A -> verify real-time wipe!
 	code, _ = postJSON(adminHTTP, webTS.URL, "/api/grants/"+shareGrantID+"/release", map[string]any{})
