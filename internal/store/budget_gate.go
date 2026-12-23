@@ -297,9 +297,15 @@ func (s *Store) BudgetConfirmation(device, gid string, seq int64, heartbeat bool
 }
 
 func (s *Store) CanResumeBudget(tenant, device, id string) bool {
+	// The period may end while this check waits for the database.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false
+	}
+	defer tx.Rollback()
 	var ok bool
 	now := s.Now().Unix()
-	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM budget_rules b JOIN tenants t ON t.id=b.tenant_id
+	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM budget_rules b JOIN tenants t ON t.id=b.tenant_id
       JOIN tenant_pools tp ON tp.tenant_id=t.id AND tp.pool_id=b.target_id
       JOIN budget_resumes r ON r.rule_id=b.id AND r.start_ms=b.start_ms
       JOIN devices d ON d.id=r.device_id AND d.tenant_id=t.id AND d.status='active' AND d.dispatch_enabled=1
