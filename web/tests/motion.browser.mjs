@@ -96,3 +96,25 @@ test('an earlier session cannot append orders after reset while the new first pa
   });
   assert.doesNotMatch(result, /旧订单/);
 });
+
+test('returning to cached orders keeps the matching data while a different view or failed refresh is pending', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    api.shop = async () => ({ products: [], wallet: { cash: 0, bonus: 0 } });
+    api.orders = async ({ status }) => ({ orders: status ? [] : [{ id: 'queued', name: '测试单', status: 'queued' }] });
+    let opened = '';
+    const shop = createShop({ root, toast() {}, open: (_, body) => { opened = body; } });
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    shop.show('orders');
+    await flush();
+    shop.show('shop');
+    await flush();
+    api.orders = async () => { throw Error('offline'); };
+    shop.show('orders');
+    await flush();
+    root.querySelector('[data-cancel-order]').click();
+    await flush();
+    return opened;
+  });
+  assert.match(result, /测试单/);
+});

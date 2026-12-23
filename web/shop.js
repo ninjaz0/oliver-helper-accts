@@ -144,7 +144,9 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
 
   function paint(html) {
     draws++;
-    seen.set(view, html);
+    // A cached button must look up its own order and cursor, even if a
+    // different tab has loaded another subset of orders in the meantime.
+    seen.set(view, { html, shop, orders, orderNext });
     if (root.dataset.view === view) morph(root, html);
     else { root.dataset.view = view; root.innerHTML = html; }
   }
@@ -154,9 +156,13 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
   async function load(name, read, draw) {
     const task = requests.next(name);
     if (root.dataset.view !== name) {
-      const html = seen.get(name);
-      if (html) root.dataset.view = name; else delete root.dataset.view;
-      root.innerHTML = html || '<section class="panel empty is-late" role="status">载入中…</section>';
+      const cached = seen.get(name);
+      if (cached) {
+        ({ shop, orders, orderNext } = cached);
+        root.dataset.view = name;
+      } else delete root.dataset.view;
+      root.innerHTML = cached?.html || '<section class="panel empty is-late" role="status">载入中…</section>';
+      if (name === 'wallet') watching = $('[data-check-topup]')?.dataset.checkTopup;
     }
     try {
       const data = await read(task);
@@ -203,6 +209,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
         panel('余额流水', `<div id="wallet-entries">${entriesTable(w.entries)}</div>${w.entries.length === 50 ? `<div class="shop-more"><button type="button" class="btn btn--sm" data-more-entries="${w.entries.at(-1).id}">更早的流水</button></div>` : ''}`));
       if (wanted?.short && $('#topup-amount')) $('#topup-amount').value = (Math.max(wanted.short, data.topupMin) / 100).toFixed(2);
       if (open) watch(open);
+      else { clearTimeout(timer); watching = null; }
     }),
     invite: () => load('invite', task => api.invite(task), (v) => {
       paint(panel('邀请好友', v.code && v.status === 'active' ? `<div class="shop-invite">
