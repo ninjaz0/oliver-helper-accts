@@ -18,7 +18,7 @@ func TestGrantDeliveryStatusAndExpectedStatusGuard(t *testing.T) {
 		t.Fatalf("CreatePool: %v", err)
 	}
 	if err := e.store.UpdateTenant(e.tenant, store.TenantInput{
-		Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 5, PoolIDs: []string{poolID},
+		Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 5, Pools: []store.TenantPoolInput{{PoolID: poolID}},
 	}, "platform_key"); err != nil {
 		t.Fatalf("UpdateTenant: %v", err)
 	}

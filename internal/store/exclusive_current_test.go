@@ -117,7 +117,7 @@ func TestExclusiveKindTransitionsAndLegacyGrants(t *testing.T) {
 	exclusiveOK(t, s.UpdateTenant(u, single, "platform"))
 	exclusiveOK(t, s.UpdateTenant(u, change, "platform"))
 	conflict(s.UpdateTenant(u, single, "platform"))
-	conflict(s.UpdateTenant(u, TenantInput{Name: "pooluser", MaxDevices: 3, PoolIDs: []string{p}}, "platform"))
+	conflict(s.UpdateTenant(u, TenantInput{Name: "pooluser", MaxDevices: 3, Pools: []TenantPoolInput{{PoolID: p}}}, "platform"))
 	exclusiveOK(t, s.UpdateTenant(u, TenantInput{Name: "pooluser", MaxDevices: 2}, "platform"))
 	f.wantCurrent(u, "", false, false)
 	if ta, err := s.GetTenantAccess(u); err != nil || ta.SingleAccountID != "" || ta.AccessMode != AccessPoolFree {

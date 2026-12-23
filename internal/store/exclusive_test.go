@@ -296,11 +296,11 @@ func TestExclusiveAllocationFreshnessScopeAndExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	update := TenantInput{Name: "renamed", MaxDevices: 3, MaxSharedGrants: 1, PoolIDs: []string{pool}}
+	update := TenantInput{Name: "renamed", MaxDevices: 3, MaxSharedGrants: 1, Pools: []TenantPoolInput{{PoolID: pool}}}
 	if err := s.UpdateTenant(u, update, "platform"); !errors.Is(err, ErrConflict) {
 		t.Fatal("pool added to exclusive user", err)
 	}
-	update.PoolIDs = nil
+	update.Pools = nil
 	admin := true
 	update.IsAdmin = &admin
 	if err := s.UpdateTenant(u, update, "platform"); !errors.Is(err, ErrConflict) {

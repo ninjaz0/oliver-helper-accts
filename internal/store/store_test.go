@@ -41,7 +41,7 @@ func TestSingleRefreshOwnerAndModeExclusivity(t *testing.T) {
 		t.Fatal(err)
 	}
 	tenantID, err := st.CreateTenant(TenantInput{Username: NewID("u"), Password: "password-123456",
-		Name: "测试客户", PlanName: "Pro", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 1, PoolIDs: []string{poolID},
+		Name: "测试客户", PlanName: "Pro", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 1, Pools: []TenantPoolInput{{PoolID: poolID}},
 	}, "platform")
 	if err != nil {
 		t.Fatal(err)
@@ -280,7 +280,7 @@ func TestRotateShareGrantAtomicPreservesExpiryAndProtectsLease(t *testing.T) {
 
 	poolID, _ := st.CreatePool("P1", "", nil, "platform")
 	tenID, _ := st.CreateTenant(TenantInput{Username: NewID("u"), Password: "password-123456",
-		Name: "RotTenant", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 1, PoolIDs: []string{poolID},
+		Name: "RotTenant", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 1, Pools: []TenantPoolInput{{PoolID: poolID}},
 	}, "platform")
 	acc1, _, _, _ := st.UpsertAccount(AccountUpsertInput{
 		Label: "Acc1", Email: "a1@example.com", ChatGPTAccountID: "cg1", PlanType: "plus",
@@ -599,7 +599,7 @@ func TestTenantSnapshotWhitelistsPoolsAndRedactsForeignOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tenant, err := st.CreateTenant(TenantInput{Username: NewID("u"), Password: "password-123456", Name: "other", PoolIDs: []string{p1}}, "platform")
+	tenant, err := st.CreateTenant(TenantInput{Username: NewID("u"), Password: "password-123456", Name: "other", Pools: []TenantPoolInput{{PoolID: p1}}}, "platform")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -710,15 +710,15 @@ func TestSharedAccountUnlimitedAndActiveUsersCount(t *testing.T) {
 	}
 
 	// 3 distinct tenants, 7 devices total (> legacy default max_shared=5), with MaxSharedGrants=0.
-	t1, err := st.CreateTenant(TenantInput{Username: "u1", Password: "password-123456", Name: "用户一", MaxDevices: 5, PoolIDs: []string{poolID}}, "platform")
+	t1, err := st.CreateTenant(TenantInput{Username: "u1", Password: "password-123456", Name: "用户一", MaxDevices: 5, Pools: []TenantPoolInput{{PoolID: poolID}}}, "platform")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t2, err := st.CreateTenant(TenantInput{Username: "u2", Password: "password-123456", Name: "用户二", MaxDevices: 5, PoolIDs: []string{poolID}}, "platform")
+	t2, err := st.CreateTenant(TenantInput{Username: "u2", Password: "password-123456", Name: "用户二", MaxDevices: 5, Pools: []TenantPoolInput{{PoolID: poolID}}}, "platform")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t3, err := st.CreateTenant(TenantInput{Username: "u3", Password: "password-123456", Name: "用户三", MaxDevices: 5, PoolIDs: []string{poolID}}, "platform")
+	t3, err := st.CreateTenant(TenantInput{Username: "u3", Password: "password-123456", Name: "用户三", MaxDevices: 5, Pools: []TenantPoolInput{{PoolID: poolID}}}, "platform")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1009,7 +1009,7 @@ func TestAccountDispatchModeEnforcementAndSwitching(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UpdateTenant(tID, TenantInput{Name: "DispatchCo", Status: "active", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 5, PoolIDs: []string{poolID}}, "platform"); err != nil {
+	if err := st.UpdateTenant(tID, TenantInput{Name: "DispatchCo", Status: "active", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 5, Pools: []TenantPoolInput{{PoolID: poolID}}}, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := st.RotateShareGrant(gA.ID, "", "", "platform"); !errors.Is(err, ErrConflict) {
@@ -1038,7 +1038,7 @@ func TestStrictDispatchModeEnforcement(t *testing.T) {
 		t.Fatal(err)
 	}
 	tID, err := st.CreateTenant(TenantInput{Username: NewID("u"), Password: "password-123456",
-		Name: "StrictCo", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 5, PoolIDs: []string{poolID},
+		Name: "StrictCo", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 5, Pools: []TenantPoolInput{{PoolID: poolID}},
 	}, "platform")
 	if err != nil {
 		t.Fatal(err)

@@ -14,8 +14,12 @@ import (
 
 func (f *healthFixture) tenant(mode *store.TenantModeConfig, pools ...string) string {
 	f.t.Helper()
+	var bindings []store.TenantPoolInput
+	for _, id := range pools {
+		bindings = append(bindings, store.TenantPoolInput{PoolID: id})
+	}
 	id, err := f.st.CreateTenant(store.TenantInput{
-		Name: store.NewID("t"), Username: store.NewID("u"), Password: "password-123", MaxDevices: 10, PoolIDs: pools, Mode: mode,
+		Name: store.NewID("t"), Username: store.NewID("u"), Password: "password-123", MaxDevices: 10, Pools: bindings, Mode: mode,
 	}, "platform")
 	if err != nil {
 		f.t.Fatal(err)

@@ -36,7 +36,7 @@ func TestPoolDeleteConfirmationAndVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 5, PoolIDs: []string{p}}, "platform_key"); err != nil {
+	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 5, Pools: []store.TenantPoolInput{{PoolID: p}}}, "platform_key"); err != nil {
 		t.Fatal(err)
 	}
 	e.shareGrant(t, account, e.device.ID)
@@ -86,7 +86,7 @@ func TestTenantUnbindWithReviewedImpact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, PoolIDs: []string{p}}, "platform_key"); err != nil {
+	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, Pools: []store.TenantPoolInput{{PoolID: p}}}, "platform_key"); err != nil {
 		t.Fatal(err)
 	}
 	preview := "/api/tenants/" + e.tenant + "/pools/" + p + "/unbind-preview"
@@ -211,7 +211,7 @@ func TestWebBudgetVisibilityAndBaseline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 5, PoolIDs: []string{p}}, "platform_key"); err != nil {
+	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 5, Pools: []store.TenantPoolInput{{PoolID: p}}}, "platform_key"); err != nil {
 		t.Fatal(err)
 	}
 	for token, q := range map[string]string{"admin-session": "?view=customer&tenantId=" + e.tenant, tenant: ""} {

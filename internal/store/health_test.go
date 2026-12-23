@@ -31,8 +31,8 @@ func TestShowActiveUsersNeverLeaksToTenants(t *testing.T) {
 	if err := st.SetPoolShowActiveUsers(pHidden, false); err != nil {
 		t.Fatal(err)
 	}
-	ten, _ := st.CreateTenant(TenantInput{Name: "T", Username: "tu", Password: "password-123", MaxDevices: 5, PoolIDs: []string{pShown, pHidden}}, "platform")
-	other, _ := st.CreateTenant(TenantInput{Name: "O", Username: "ou", Password: "password-123", MaxDevices: 5, PoolIDs: []string{pShown, pHidden}}, "platform")
+	ten, _ := st.CreateTenant(TenantInput{Name: "T", Username: "tu", Password: "password-123", MaxDevices: 5, Pools: []TenantPoolInput{{PoolID: pShown}, {PoolID: pHidden}}}, "platform")
+	other, _ := st.CreateTenant(TenantInput{Name: "O", Username: "ou", Password: "password-123", MaxDevices: 5, Pools: []TenantPoolInput{{PoolID: pShown}, {PoolID: pHidden}}}, "platform")
 	for _, tid := range []string{ten, other} {
 		d := registerTestDevice(t, st, tid)
 		for _, acc := range []string{shown, hidden} {
@@ -69,7 +69,7 @@ func TestAuditLogsArePlatformOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ten, err := st.CreateTenant(TenantInput{Name: "AuditT", Username: "audit-u", Password: "password-123", MaxDevices: 5, PoolIDs: []string{pool}}, "platform")
+	ten, err := st.CreateTenant(TenantInput{Name: "AuditT", Username: "audit-u", Password: "password-123", MaxDevices: 5, Pools: []TenantPoolInput{{PoolID: pool}}}, "platform")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestTenantModesSnapshotScopeAndValidation(t *testing.T) {
 		Mode: &TenantModeConfig{AccessMode: AccessSingle}}, "platform"); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("single without an account must fail: %v", err)
 	}
-	ten, err := st.CreateTenant(TenantInput{Name: "S", Username: "su", Password: "password-123", PoolIDs: []string{pool},
+	ten, err := st.CreateTenant(TenantInput{Name: "S", Username: "su", Password: "password-123", Pools: []TenantPoolInput{{PoolID: pool}},
 		Mode: &TenantModeConfig{AccessMode: AccessSingle, SingleAccountID: single, SwapAutoTriggers: []string{"banned", "bogus", "banned"}}}, "platform")
 	if err != nil {
 		t.Fatal(err)
@@ -181,7 +181,7 @@ func TestPickManagedAccountSkipsUnhealthy(t *testing.T) {
 		all = append(all, id)
 	}
 	pool, _ := st.CreatePool("p", "", all, "platform")
-	ten, _ := st.CreateTenant(TenantInput{Name: "M", Username: "mu", Password: "password-123", MaxDevices: 5, PoolIDs: []string{pool},
+	ten, _ := st.CreateTenant(TenantInput{Name: "M", Username: "mu", Password: "password-123", MaxDevices: 5, Pools: []TenantPoolInput{{PoolID: pool}},
 		Mode: &TenantModeConfig{AccessMode: AccessPoolManaged}}, "platform")
 	for l, status := range map[string]string{"banned": HealthBanned, "invalid": HealthAuthInvalid, "down": HealthDowngraded} {
 		st.ApplyAccountHealth(HealthUpdate{AccountID: ids[l], Status: status})

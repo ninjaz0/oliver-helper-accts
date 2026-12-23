@@ -79,7 +79,7 @@ func TestV2PermanentShareAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = f.store.UpdateTenant(f.device.TenantID, store.TenantInput{Name: "Gateway", Status: "active", MaxDevices: 3, PoolIDs: []string{pool}}, "platform"); err != nil {
+	if err = f.store.UpdateTenant(f.device.TenantID, store.TenantInput{Name: "Gateway", Status: "active", MaxDevices: 3, Pools: []store.TenantPoolInput{{PoolID: pool}}}, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	g, _, err := f.store.CreateShareGrantTerm(a, f.device.ID, f.device.TenantID, store.GrantTerm{FollowPoolExpiry: true}, "tenant")

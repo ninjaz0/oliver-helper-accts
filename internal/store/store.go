@@ -784,9 +784,7 @@ type TenantPoolInput struct {
 }
 
 // TenantInput carries tenant settings. Tenants themselves never expire: each
-// pool binding carries its own expiry. Pools wins over PoolIDs when non-nil;
-// PoolIDs alone keeps the current expiry of retained pools (new ones are permanent).
-// Leaving both nil keeps the current bindings untouched on update.
+// pool binding carries its own expiry. A nil Pools leaves bindings untouched.
 type TenantInput struct {
 	UserKind            string
 	ExclusiveAutoSwitch *bool
@@ -798,7 +796,6 @@ type TenantInput struct {
 	MaxDevices          int
 	MaxSharedGrants     int
 	MaxLeases           int
-	PoolIDs             []string
 	Pools               []TenantPoolInput
 	Mode                *TenantModeConfig // nil keeps the stored access mode
 	// UnbindDigests maps each pool being unbound to the impact the
@@ -814,25 +811,16 @@ type TenantInput struct {
 }
 
 // poolBindings resolves the requested tenant pool bindings, or nil when unchanged.
-func (in TenantInput) poolBindings(current map[string]int64) ([]TenantPoolInput, error) {
-	var out []TenantPoolInput
-	switch {
-	case in.Pools != nil:
-		out = make([]TenantPoolInput, 0, len(in.Pools))
-		for _, p := range in.Pools {
-			if p.ExpiresAt < 0 {
-				return nil, fmt.Errorf("%w: 号池到期时间无效", ErrInvalid)
-			}
-			out = append(out, TenantPoolInput{PoolID: strings.TrimSpace(p.PoolID), ExpiresAt: p.ExpiresAt})
-		}
-	case in.PoolIDs != nil:
-		out = make([]TenantPoolInput, 0, len(in.PoolIDs))
-		for _, id := range in.PoolIDs {
-			id = strings.TrimSpace(id)
-			out = append(out, TenantPoolInput{PoolID: id, ExpiresAt: current[id]})
-		}
-	default:
+func (in TenantInput) poolBindings() ([]TenantPoolInput, error) {
+	if in.Pools == nil {
 		return nil, nil
+	}
+	out := make([]TenantPoolInput, 0, len(in.Pools))
+	for _, p := range in.Pools {
+		if p.ExpiresAt < 0 {
+			return nil, fmt.Errorf("%w: 号池到期时间无效", ErrInvalid)
+		}
+		out = append(out, TenantPoolInput{PoolID: strings.TrimSpace(p.PoolID), ExpiresAt: p.ExpiresAt})
 	}
 	seen := map[string]bool{}
 	for _, p := range out {
@@ -894,7 +882,7 @@ func (s *Store) CreateTenant(in TenantInput, actor string) (string, error) {
 	if strings.TrimSpace(in.PlanName) == "" {
 		in.PlanName = "Standard"
 	}
-	pools, err := in.poolBindings(nil)
+	pools, err := in.poolBindings()
 	if err != nil {
 		return "", err
 	}
@@ -1008,7 +996,7 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	pools, err := in.poolBindings(current)
+	pools, err := in.poolBindings()
 	if err != nil {
 		return nil, err
 	}

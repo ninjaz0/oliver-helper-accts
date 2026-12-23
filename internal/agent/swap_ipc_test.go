@@ -59,7 +59,7 @@ func TestLocalIPCManagedPoolWaitsForSelection(t *testing.T) {
 	}
 	pool, _ := st.CreatePool("managed", "", accounts, "platform")
 	tenantID, err := st.CreateTenant(store.TenantInput{
-		Name: "Managed", Username: "managed", Password: "password-managed-1", MaxDevices: 2, PoolIDs: []string{pool},
+		Name: "Managed", Username: "managed", Password: "password-managed-1", MaxDevices: 2, Pools: []store.TenantPoolInput{{PoolID: pool}},
 		Mode: &store.TenantModeConfig{AccessMode: store.AccessPoolManaged, SwapPolicy: store.SwapPolicyAuto, SwapDailyLimit: 3,
 			SwapAutoTriggers: []string{store.HealthBanned, store.HealthAuthInvalid}},
 	}, "platform")

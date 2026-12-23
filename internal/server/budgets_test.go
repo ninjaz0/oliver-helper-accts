@@ -67,7 +67,7 @@ func budgetManaged(t *testing.T, limit int64, n int) (*usageEnv, string, []strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 8, PoolIDs: []string{p, q}, Mode: &store.TenantModeConfig{AccessMode: store.AccessPoolManaged, SwapDailyLimit: 1}}, "platform"); err != nil {
+	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 8, Pools: []store.TenantPoolInput{{PoolID: p}, {PoolID: q}}, Mode: &store.TenantModeConfig{AccessMode: store.AccessPoolManaged, SwapDailyLimit: 1}}, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	if err = e.store.SetTenantCurrentAccount(e.tenant, "", ids[0], "platform"); err != nil {
@@ -615,7 +615,7 @@ func TestReviewDetailsAreAdminOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, PoolIDs: []string{pool}}, "platform"); err != nil {
+	if err := e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, Pools: []store.TenantPoolInput{{PoolID: pool}}}, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	in := store.BudgetInput{TenantID: e.tenant, Scope: "pool", TargetID: pool, State: "enforce", BudgetPolicy: store.BudgetPolicy{Mode: "plan", Period: "week", Plan: "plus", BasisPoints: 2500}}
