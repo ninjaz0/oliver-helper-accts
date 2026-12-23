@@ -79,7 +79,16 @@ export function flip(root, change, selector = '[data-key]') {
 // ---------- drawing HTML into what is there already ----------
 
 const ticking = '.quota-card__num, .kpi-card__value, .nav__count, .nav__alert, .shop-balance .num';
-const keyOf = node => node.nodeType === 1 ? node.dataset?.key || node.id || '' : '';
+// In a row, permissions and status can insert actions ahead of a focused
+// or busy button. Its identity is the action, never its column position.
+const transient = new Set(['busy', 'done', 'copyText', 'sure']);
+function keyOf(node) {
+  if (node.nodeType !== 1) return '';
+  const key = node.dataset?.key || node.id;
+  if (key || node.nodeName !== 'BUTTON') return key || '';
+  const action = Object.entries(node.dataset).filter(([name]) => !transient.has(name));
+  return action.length ? 'button:' + JSON.stringify(action) : '';
+}
 const alike = (a, b) => a.nodeType === b.nodeType && (a.nodeType !== 1 ||
   a.nodeName === b.nodeName && keyOf(a) === keyOf(b) && a.classList[0] === b.classList[0] && a.type === b.type);
 

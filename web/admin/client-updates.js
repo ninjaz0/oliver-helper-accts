@@ -51,7 +51,7 @@ function releases(data) {
   if (!data.releases.length) return '<div class="empty"><div class="empty__title">还没有可推送的版本</div><div class="empty__desc">发布时签名并上传后会显示在这里。</div></div>';
   return `<div class="table-wrap client-releases"><table><thead><tr><th>版本</th><th>适用于</th><th>说明</th><th>状态</th><th class="actions-heading">操作</th></tr></thead><tbody>${data.releases.map((r) => {
     const a = releaseActions(data, r);
-    return `<tr><td><div class="cell-main">${r.version ? `v${esc(r.version)}` : '—'}</div><div class="cell-sub">构建 ${r.build}${r.publishedAt ? ` · ${esc(fmtDateTime(r.publishedAt))}` : ''}</div></td>
+    return `<tr data-key="${esc(r.build)}"><td><div class="cell-main">${r.version ? `v${esc(r.version)}` : '—'}</div><div class="cell-sub">构建 ${r.build}${r.publishedAt ? ` · ${esc(fmtDateTime(r.publishedAt))}` : ''}</div></td>
       <td>${esc([...new Set(r.platforms.map((x) => SYSTEM[x.split('-')[0]] || x))].join('、') || '—')}</td><td>${esc(r.notes || '')}</td><td>${esc(a.note)}</td>
       <td><div class="row-actions">${a.act ? `<button type="button" class="btn btn--sm btn--primary" data-update-act="${a.act}" data-build="${r.build}">${a.label}</button>` : ''}</div></td></tr>`;
   }).join('')}</tbody></table></div>`;
@@ -67,7 +67,7 @@ function devices(data) {
   return `<div class="table-wrap"><table><thead><tr><th>电脑</th><th>用户</th><th>当前版本</th><th>状态</th><th>最近在线</th></tr></thead><tbody>${rows.map((d) => {
     const [label, tone] = STATUS[d.status];
     const result = d.result && d.result !== 'updated' && d.status !== 'current' ? d.reason : '';
-    return `<tr><td><div class="cell-main">${esc(d.deviceName)}</div><div class="cell-sub">${esc(PLATFORM[d.platform] || (d.os === 'darwin' ? 'Mac' : 'Windows'))}</div></td>
+    return `<tr data-key="${esc(d.deviceId)}"><td><div class="cell-main">${esc(d.deviceName)}</div><div class="cell-sub">${esc(PLATFORM[d.platform] || (d.os === 'darwin' ? 'Mac' : 'Windows'))}</div></td>
       <td>${esc(d.tenantName)}${d.insider ? ' <span class="badge badge--neutral">内测</span>' : ''}</td><td>${d.build ? esc(versionText(data, d.build)) : '0.6.0 或更早'}</td>
       <td><span class="badge badge--${tone}">${label}</span>${result ? `<div class="cell-sub">${esc(result)}</div>` : ''}</td>
       <td>${esc(fmtDateTime(new Date(d.lastSeenAt * 1000).toISOString()))}</td></tr>`;

@@ -150,3 +150,35 @@ test('wallet refresh preserves a retry key and a pause takes effect even while c
   });
   assert.deepEqual(result, [2, true, true]);
 });
+
+test('a refresh cannot retarget a focused action or drop the action next to a busy button', async () => {
+  assert.deepEqual(await page.evaluate(async () => {
+    const { morph } = await import('/motion.js'), { setBusy } = await import('/format.js');
+    const button = action => '<button data-' + action + '="id">' + action + '</button>';
+    morph(root, ['refresh', 'usage', 'probe'].map(button).join(''));
+    const busy = root.querySelector('[data-usage]');
+    root.querySelector('[data-probe]').focus();
+    setBusy(busy, true, '处理中');
+    morph(root, ['reauth', 'refresh', 'usage', 'probe'].map(button).join(''));
+    return [!!root.querySelector('[data-refresh]'), root.querySelectorAll('[data-usage]').length,
+      document.activeElement.dataset.probe];
+  }), [true, 1, 'id']);
+});
+
+test('reloading releases and budgets keeps each action attached to its original row', async () => {
+  assert.deepEqual(await page.evaluate(async () => {
+    const { morph } = await import('/motion.js');
+    const { clientUpdatesHTML } = await import('/admin/client-updates.js');
+    const { renderBudget } = await import('/budgets.js');
+    const releases = builds => clientUpdatesHTML({ insiders: 1, policy: { all: 0, test: 0 }, devices: [], counts: {},
+      releases: builds.map(build => ({ build, platforms: ['darwin-arm64'] })) });
+    const budgets = ids => ids.map(id => renderBudget({ id, mode: 'tokens', remaining: 1 }, { edit: true })).join('');
+    return [ [releases, '[data-build]'], [budgets, '[data-budget-edit]'] ].map(([draw, selector]) => {
+      morph(root, draw([1]));
+      const first = root.querySelector(selector);
+      first.focus();
+      morph(root, draw([2, 1]));
+      return document.activeElement === root.querySelectorAll(selector)[1] && first === document.activeElement;
+    });
+  }), [true, true]);
+});
