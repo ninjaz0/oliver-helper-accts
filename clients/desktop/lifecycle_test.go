@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -60,5 +63,44 @@ func TestExitDimensionsAreIndependent(t *testing.T) {
 	result := withSystemExit(snap, "unconfirmed")
 	if !result.Exit.LocalCleaned || result.Exit.CloudStatus != "confirmed" || result.Exit.SystemStatus != "unconfirmed" || snap.Exit.SystemStatus != "unknown" {
 		t.Fatal(result.Exit)
+	}
+}
+
+// A Core that cannot read the state on disk becomes ready all the same, and never
+// writes. A new version with that is not a version that works.
+func TestCoreThatCannotReadIsNotReady(t *testing.T) {
+	for name, file := range map[string][2]string{
+		"works":         {"", ""},
+		"settings":      {"ui-config.json", `{"serverUrl":["x"]}`},
+		"hosting":       {"lifecycle.json", `{"version":99}`},
+		"hosted login":  {"agent-state.json", "{"},
+		"personal ones": {"personal-stash.json", "{"},
+	} {
+		dir, home := t.TempDir(), t.TempDir()
+		if file[0] != "" {
+			if err := os.WriteFile(filepath.Join(dir, file[0]), []byte(file[1]), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c, err := agent.NewCore(dir, []string{home})
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { defer close(done); _ = c.Run(ctx) }()
+		if err := c.WaitReady(ctx); err != nil {
+			t.Fatal(name, err)
+		}
+		if err := readable(c.Snapshot()); (err == nil) != (file[0] == "") {
+			t.Errorf("%s: %v", name, err)
+		}
+		cancel()
+		<-done
+	}
+	old := agent.LocalSnapshot{Lifecycle: agent.LifecycleSnapshot{ProtocolVersion: 2, ServerUpgradeRequired: true}}
+	old.View = agent.BuildSnapshotView(old, time.Now())
+	if !old.View.Lifecycle.ReadOnly || readable(old) != nil {
+		t.Fatal("blames this program for an old server")
 	}
 }

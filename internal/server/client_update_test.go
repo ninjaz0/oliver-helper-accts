@@ -479,6 +479,50 @@ func TestBrokenReleaseIsNeverAskedFor(t *testing.T) {
 	}
 }
 
+// Two releases did not work on a computer. It installs neither of them again, so
+// it may stay wherever one of them is asked for.
+func TestEveryRefusedReleaseIsRemembered(t *testing.T) {
+	u := newUpdateServer(t)
+	u.publish(710, "0.7.1")
+	u.publish(720, "0.7.2")
+	u.insider("tester", true)
+	c, good := u.computer("tester", 700), u.computer("tester", 700)
+	report := func(c *updateComputer, body string) {
+		t.Helper()
+		if res, raw := c.do("POST", "/agent/v1/update-result", body); res.StatusCode != 200 {
+			t.Fatal(string(raw))
+		}
+	}
+	u.must(u.store.PushClientTest(710, "0.7.1", "x"))
+	report(good, `{"result":"updated","from":700,"build":710}`)
+	report(c, `{"result":"undone","from":700,"build":710}`)
+	u.must(u.store.PromoteClient(710, "0.7.1", []string{"windows"}, false, "x"))
+	u.must(u.store.PushClientTest(720, "0.7.2", "x"))
+	report(c, `{"result":"undone","from":700,"build":720}`)
+	u.must(u.store.HoldClientUpdate("x", "x"))
+	if p := c.wants(); p.Build != 710 {
+		t.Fatalf("%+v", p)
+	}
+	u.ahead.Add(int64(24 * time.Hour))
+	if got := c.connects("/agent/v2/stream"); got != 101 {
+		t.Fatal("locked out for ever", got)
+	}
+	// Whoever signs in again brings the list along.
+	again := u.computer("tester", 700)
+	report(again, `{"result":"undone","from":700,"build":720,"refused":[710,720]}`)
+	if got := again.connects("/agent/v2/stream"); got != 101 {
+		t.Fatal(got)
+	}
+	if got := u.computer("tester", 700).connects("/agent/v2/stream"); got != http.StatusUpgradeRequired {
+		t.Fatal(got)
+	}
+	for _, bad := range []string{`[0]`, `[70000]`, `[` + strings.Repeat("1,", 20) + `1]`} {
+		if res, _ := c.do("POST", "/agent/v1/update-result", `{"result":"undone","from":700,"build":720,"refused":`+bad+`}`); res.StatusCode != http.StatusBadRequest {
+			t.Fatal(bad, res.StatusCode)
+		}
+	}
+}
+
 // A release for one system says nothing to the computers with another one.
 func TestReleaseForOneSystem(t *testing.T) {
 	u := newUpdateServer(t)

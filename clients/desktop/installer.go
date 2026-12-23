@@ -38,6 +38,7 @@ const (
 	updateCoreWait    = 2 * time.Minute  // for its Core after that, macOS may need three attempts for the service
 	updateLongest     = 8 * time.Minute  // from the first record to the last word of the installer
 	updateNoShow      = 20 * time.Second // for a new program to appear, where the system does not name its process
+	updateConfirmed   = time.Minute      // for which the last word of the server is good, a computer may sleep in between
 	updateSettleTime  = 3 * time.Minute  // of work before the old program is deleted
 	updateMaxStarts   = 3                // of a new program that ends without order
 	updateMaxUndos    = 3                // attempts to go back
@@ -132,8 +133,9 @@ func programIn(app string) string {
 	return app
 }
 
-// start runs the old program as the installer of the update on record.
-func (in installer) start() error {
+// start runs the old program as the installer of the update on record. confirmed
+// is when the server was asked last, unless the update is undone.
+func (in installer) start(confirmed time.Time) error {
 	r, err := agent.ReadUpdateRecord(in.dir)
 	if err != nil || r == nil {
 		return errHandoff
@@ -141,6 +143,16 @@ func (in installer) start() error {
 	from := r.Kept
 	if r.Phase != agent.UpdateUndo && r.Kept == r.Stage {
 		from = r.App // the old program gets there only with the exchange
+	}
+	// It has waited there for some time. Nothing runs that nobody has checked.
+	if is, err := agent.Fingerprint(from); err != nil || is != r.Original {
+		return errors.Join(errors.New("保留的旧版本已损坏"), err)
+	}
+	if r.Phase == agent.UpdateReady {
+		r.Confirmed = confirmed
+		if err := in.save(r); err != nil {
+			return err
+		}
 	}
 	return in.step("begin", func() error { return in.begin(programIn(from)) })
 }
@@ -200,6 +212,10 @@ func (in installer) replace(r *agent.UpdateRecord) (reason string, err error) {
 		if is, err := agent.Fingerprint(r.Kept); err != nil || is != r.Original {
 			return "已安装的程序没有备份好", errors.Join(errHandoff, err)
 		}
+	}
+	// The push may have been held since. The old program asks again.
+	if age := time.Since(r.Confirmed); age < 0 || age > updateConfirmed {
+		return "等待太久，需要重新确认", errHandoff
 	}
 	_ = agent.ClearUpdateHealth(in.dir)
 	return "系统不允许替换程序", in.step("install", func() error { return in.install(r.App, r.Stage) })
@@ -284,7 +300,9 @@ func (in installer) undo(r *agent.UpdateRecord, pid int, reason string) error {
 	if pid > 0 && in.alive(pid) {
 		in.end(pid, r.App)
 	}
-	if err := in.putBack(r); err != nil {
+	if err := in.putBack(r, saved == nil); errors.Is(err, errOvertaken) {
+		return err
+	} else if err != nil {
 		// The new program is asked to try again, see recoverUpdate.
 		in.log("cannot go back: %v", err)
 		return errors.Join(err, in.open(r.App, r.Reopen))
@@ -295,13 +313,15 @@ func (in installer) undo(r *agent.UpdateRecord, pid int, reason string) error {
 	return in.open(r.App, r.Reopen)
 }
 
-func (in installer) putBack(r *agent.UpdateRecord) error {
-	if is, err := agent.Fingerprint(r.App); err == nil && is == r.Original {
+// errOvertaken: another installer does the same, or has done it already.
+var errOvertaken = errors.New("另一个更新程序正在处理")
+
+// putBack exchanges the programs once more. recorded says that the record on
+// disk is the one of this installer.
+func (in installer) putBack(r *agent.UpdateRecord, recorded bool) error {
+	back := func() bool { is, err := agent.Fingerprint(r.App); return err == nil && is == r.Original }
+	if back() {
 		return nil
-	}
-	if is, err := agent.Fingerprint(r.Kept); err != nil || is != r.Original {
-		// Whatever that is, nobody has checked it.
-		return errors.Join(errors.New("保留的旧版本已损坏"), err, in.stay(r))
 	}
 	if in.release != nil {
 		if err := in.step("release", func() error { return in.release(r.App) }); err != nil {
@@ -313,6 +333,19 @@ func (in installer) putBack(r *agent.UpdateRecord) error {
 		return err
 	}
 	defer unlock()
+	// Two starts of the new program may each have called an installer. Only the
+	// last one that wrote its name goes on, and to exchange twice would bring the
+	// new program back.
+	if now, err := agent.ReadUpdateRecord(in.dir); recorded && (err != nil || now == nil || now.Nonce != r.Nonce || now.Phase != r.Phase || now.InstallerPID != r.InstallerPID) {
+		return errOvertaken
+	}
+	if back() {
+		return nil
+	}
+	if is, err := agent.Fingerprint(r.Kept); err != nil || is != r.Original {
+		// Whatever that is, nobody has checked it.
+		return errors.Join(errors.New("保留的旧版本已损坏"), err, in.stay(r))
+	}
 	return in.step("restore", func() error { return in.restore(r.App, r.Kept) })
 }
 
@@ -490,7 +523,7 @@ func (in installer) goBack(r *agent.UpdateRecord, reason string) error {
 	r.Undos++
 	err := in.save(r)
 	if err == nil {
-		err = in.start()
+		err = in.start(time.Time{})
 	}
 	if err != nil {
 		in.log("cannot go back: %v", err)

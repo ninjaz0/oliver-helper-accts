@@ -29,7 +29,7 @@ curl -fsS https://accts.nevas.dev/api/releases/signed/700 | python3 -c 'import j
 curl -s -o /dev/null -w '%{http_code}\n' https://accts.nevas.dev/api/admin/client-updates   # 401
 ```
 
-生产数据库：应有表 `client_devices`，`meta` 里没有 `client_updates`。管理后台「设备 → 客户端更新」应显示要求版本为「无」，0.7.0 没有「签名或文件不正确」的提示。
+生产数据库：应有表 `client_devices` 和 `client_refused`，`meta` 里没有 `client_updates`。管理后台「设备 → 客户端更新」应显示要求版本为「无」，0.7.0 没有「签名或文件不正确」的提示。
 
 ### 切换前的检查
 

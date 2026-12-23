@@ -315,6 +315,29 @@ func TestDownloadThatStandsStillEnds(t *testing.T) {
 	}
 }
 
+// Settings that this version cannot read are no reason not to ask for the next.
+func TestUpdateSourceWithoutSettings(t *testing.T) {
+	for name, raw := range map[string]string{"none": "", "broken": "{", "from the future": `{"serverUrl":["https://example.test"]}`, "no address": `{"deviceName":"x"}`} {
+		dir := t.TempDir()
+		if raw != "" {
+			if err := os.WriteFile(filepath.Join(dir, "ui-config.json"), []byte(raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, "device-token"), []byte("token"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		src, err := NewUpdateSource(dir)
+		if err != nil || src.base.String() != defaultServerURLFromEnv() {
+			t.Fatal(name, err)
+		}
+		if raw != "" && src.device != nil {
+			t.Fatal(name, "sends the login to a server that nobody has confirmed")
+		}
+		src.Close()
+	}
+}
+
 // Only what certainly lies on this computer may lock it out in the end.
 func TestWhoIsToBlame(t *testing.T) {
 	here := func(change func(*updateSetup)) bool {

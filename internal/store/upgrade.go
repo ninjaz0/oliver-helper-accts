@@ -19,6 +19,7 @@ var tablesAdded070 = map[string]bool{
 	"exclusive_logins":  true,
 	"exclusive_signins": true,
 	"client_devices":    true,
+	"client_refused":    true,
 }
 
 var columnsAdded070 = strings.Fields(`

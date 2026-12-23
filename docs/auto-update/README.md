@@ -118,7 +118,7 @@ macOS 27.2.1 上的试验（`clients/desktop/cmd/updatetrial/service.sh`）说�
 | `GET /api/releases/signed/{build}` | 签过名的发布信息，原样返回 |
 | `GET /agent/v1/update-policy` | 已登录的电脑要用的构建号。客户端每次检查和安装前都直接问，不用缓存 |
 | `GET /agent/v1/state` | 增加 `clientUpdate`，内测用户在这里先收到。`beta` 表示这台电脑运行的版本还只发给了内测用户 |
-| `POST /agent/v1/update-result` | 更新结果 |
+| `POST /agent/v1/update-result` | 更新结果，`refused` 是这台电脑不再安装的所有构建号 |
 | `GET /api/admin/client-updates` | 版本、策略、每台电脑的情况 |
 | `POST …/push` `POST …/hold` | 推送测试版或转为正式版、暂停。需要最近验证过身份 |
 
@@ -135,7 +135,7 @@ macOS 27.2.1 上的试验（`clients/desktop/cmd/updatetrial/service.sh`）说�
 - 签名不对、文件缺失或损坏的版本不会要求任何人安装，也不会因此停止任何人的托管。
 - 自己编译时要写入构建号（`-ldflags "-X …/internal/agent.Build=<构建号>"`），没有构建号会当成旧版。
 
-数据：设置存在 `meta` 的 `client_updates`，每台电脑的版本和结果在新表 `client_devices`。
+数据：设置存在 `meta` 的 `client_updates`，每台电脑的版本和结果在新表 `client_devices`，换回过的所有构建号在新表 `client_refused`，要求其中任何一个时都不断开它。
 
 ## 5. 没有做的
 

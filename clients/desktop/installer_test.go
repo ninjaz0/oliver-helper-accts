@@ -323,7 +323,7 @@ func (f *updateFixture) record(phase string, host int) agent.UpdateRecord {
 // install starts the installer like the old program does.
 func (f *updateFixture) install() {
 	f.t.Helper()
-	if err := f.in.start(); err != nil {
+	if err := f.in.start(time.Now()); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -357,6 +357,7 @@ func TestUpdateTimesFitTogether(t *testing.T) {
 		"the helper does not give up before the shell":         agent.HandoffPatience > updateHandOver,
 		"the shell has time to end":                            updateExitWait > 35*time.Second && updateExitWait > coreStopTimeout+3*time.Second,
 		"a record is good until the installer is through":      updateLongest > updateHandOver+updateExitWait+15*time.Second+10*time.Second+updateHealthWait+updateCoreWait+15*time.Second,
+		"the last word of the server is good for the wait":    updateConfirmed > updateExitWait+10*time.Second,
 		"a crash is seen long before a slow start is given up": updateNoShow*3 < updateHealthWait,
 		"the old program stays longer than a slow start":       updateSettleTime > updateHealthWait,
 		"a sign-in may take its fifteen minutes":               usualUpdateTiming.signin > 15*time.Minute && usualUpdateTiming.lockAfter > usualUpdateTiming.signin,
@@ -548,15 +549,18 @@ func TestInstallerChecksAgain(t *testing.T) {
 			host := f.run()
 			f.until("700 works")
 			r := f.record(agent.UpdateReady, host)
-			if what == "app" {
-				r.Original = "something else"
-			}
 			if err := r.Save(f.dir); err != nil {
 				t.Fatal(err)
 			}
 			f.install()
+			time.Sleep(100 * time.Millisecond) // it waits for the old program
+			if what == "app" {
+				b, err := os.ReadFile(f.app)
+				if err := errors.Join(err, os.Rename(f.app, f.app+".before"), os.WriteFile(f.app, append(b, ' '), 0o755)); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if what == "stage" {
-				time.Sleep(100 * time.Millisecond) // it waits for the old program
 				w, err := os.OpenFile(r.Stage, os.O_APPEND|os.O_WRONLY, 0)
 				if err != nil {
 					t.Fatal(err)

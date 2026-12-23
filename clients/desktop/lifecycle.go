@@ -37,8 +37,18 @@ type desktopCore interface {
 	handOver(ctx context.Context, r agent.UpdateRecord, force bool) error
 	abandonHandOver()
 	lockForUpdate(ctx context.Context, on bool) error
-	// works says what is wrong with a Core that is ready.
+	// works says what is wrong with a Core that is ready: one that cannot read
+	// the state on disk goes on without ever writing.
 	works() error
+}
+
+// readable reports a Core that has understood the state on disk. That a server
+// is too old is no fault of this program.
+func readable(s agent.LocalSnapshot) error {
+	if l := s.View.Lifecycle; l.State == "incompatible" {
+		return errors.New(l.ReadOnlyText)
+	}
+	return nil
 }
 
 type quitOption struct {

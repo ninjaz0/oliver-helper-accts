@@ -334,7 +334,7 @@ func upgradeFrom(t *testing.T, schema string) {
 	exclusiveOK(t, err)
 	defer fresh.Close()
 	want := schemaColumns(t, fresh.db)
-	if want["exclusive_signins"] == nil || want["client_devices"] == nil {
+	if want["exclusive_signins"] == nil || want["client_devices"] == nil || want["client_refused"] == nil {
 		t.Fatal("the test does not see the new tables")
 	}
 	for range 2 { // the second start finds nothing to do
