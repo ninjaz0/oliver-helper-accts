@@ -132,6 +132,11 @@ func main() {
 		}
 	case "finish":
 		finish(os.Args[2], os.Args[3])
+	case "service":
+		// One step for service.sh: service <label> status|on|off
+		label = os.Args[2]
+		n, why := service(map[string]int{"status": 0, "on": 1, "off": 3}[os.Args[3]])
+		fmt.Println(n, why)
 	case "remove":
 		_, why := service(2)
 		report("unregister at the end", why)

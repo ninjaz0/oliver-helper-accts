@@ -63,8 +63,10 @@ printf '{"serverUrl":"http://127.0.0.1:9","insecureLocal":true,"codexHomes":["%s
 printf '{"version":1,"intent":"auto","epoch":1}' > "$DATA/lifecycle.json"
 chmod 600 "$DATA"/*.json
 
+# The service runs under a relative name, so only launchd knows which process it is.
+end_service() { launchctl kill SIGKILL "gui/$(id -u)/$LABEL"; }
 show() {
-  local pid; pid="$(pgrep -f "$APP/Contents/Helpers/accts-agent" | head -1)"
+  local pid; pid="$(launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null | sed -n 's/^[[:space:]]*pid = //p' | head -1)"
   echo "$1: helper ${pid:-not running}, $(launchctl print "gui/$(id -u)/$LABEL" 2>&1 | grep -E '^\s*(state|runs|last exit code|parent bundle version) =|needs LWCR' | tr -s '\t\n ' ' ')"
 }
 runs() { launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null | grep -q 'state = running' && launchctl print "gui/$(id -u)/$LABEL" | grep -q "parent bundle version = $1"; }
@@ -80,7 +82,7 @@ echo "== 2. the new version is copied over it, the service goes on"
 rm -rf /Applications/OliverACCTS.app; ditto "$NEW" "$APP"
 sleep 3; show "right after"
 echo "== 3. the service ends once, as after a restart of the Mac"
-pkill -9 -f "$APP/Contents/Helpers/accts-agent"; sleep 15
+end_service; sleep 15
 show "after its end"
 echo "== 4. the new version is opened"
 open "$APP"
@@ -96,7 +98,7 @@ rm -rf /Applications/OliverACCTS.app; ditto "$NEW" "$APP"
 open "$APP"
 wait_for "service of the new version runs" 90 runs "$(number "$NEW")"
 show "replaced"
-pkill -9 -f "$APP/Contents/Helpers/accts-agent"; sleep 12
+end_service; sleep 12
 show "after it ended once more"
 echo "== log of the new version"
 grep -h 'service\|update' "$DATA/logs/desktop.log" | tail -30

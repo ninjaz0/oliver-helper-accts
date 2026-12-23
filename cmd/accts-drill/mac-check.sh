@@ -22,9 +22,9 @@ if [[ "${1:-}" == clean ]]; then clean; echo cleaned; exit 0; fi
 DIR="$(cd "${1:?folder of the drill}" && pwd)"
 build() { /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Contents/Info.plist"; }
 service() { launchctl print "gui/$(id -u)/$LABEL" 2>&1 | grep -E '^\s*(state|pid|runs|last exit code|parent bundle version) =|LWCR' | tr -s '\t\n ' ' '; echo; }
-helper() { # the build that the running service says it is, from its own log
-  pgrep -f "$APP/Contents/Helpers/accts-agent" >/dev/null && echo running || echo none
-}
+# The service runs under a relative name, so only launchd knows which process it is.
+helper() { launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null | grep -q '^[[:space:]]*pid = ' && echo running || echo none; }
+end_service() { launchctl kill SIGKILL "gui/$(id -u)/$LABEL"; }
 until_true() { local what="$1" limit="$2"; shift 2; for ((i = 0; i < limit * 2; i++)); do if "$@" >/dev/null 2>&1; then echo "ok   $what (${i} half seconds)"; return 0; fi; sleep .5; done; echo "FAIL $what"; failed=1; return 1; }
 is_build() { [[ "$(build)" == "$1" ]]; }
 logged() { grep -q "$1" "$LOG"; }
@@ -67,7 +67,7 @@ echo "== 4. somebody replaces the application by hand while the service runs"
 pkill -f "$APP/Contents/MacOS/OliverACCTS"; sleep 2
 rm -rf "/Applications/OliverACCTS Trial.app"; ditto "$DIR/build-1/OliverACCTS Trial.app" "$APP"
 echo "helper right after: $(helper)"; service
-pkill -9 -f "$APP/Contents/Helpers/accts-agent"; sleep 12
+end_service; sleep 12
 echo "helper after it ended once: $(helper)"; service
 open "$APP"
 until_true "the application repairs the service" 60 svc 9001
