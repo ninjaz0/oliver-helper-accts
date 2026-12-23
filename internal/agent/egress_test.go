@@ -74,7 +74,6 @@ type egressSim struct {
 	mu       sync.Mutex
 	seen     []string
 	logs     []string
-	answers  []bool
 	crashes  []string
 	dials    []string
 	sessions int
@@ -262,7 +261,6 @@ func (s *egressSim) start() (stop func()) {
 			}
 		},
 		log:   func(text string) { s.set(func() { s.logs = append(s.logs, text) }) },
-		answer: func(server string, on bool) { s.set(func() { s.answers = append(s.answers, on) }) },
 		crash: func(detail string) { s.set(func() { s.crashes = append(s.crashes, detail) }) },
 		client: func(l egressLogin) *http.Client {
 			hc := l.client()
@@ -631,7 +629,7 @@ func TestEgressServerDoesNotTakePart(t *testing.T) {
 	}{
 		{"old", func(w http.ResponseWriter) { w.WriteHeader(404) }, 27, 33, "服务器版本不支持出口观测"},
 		{"web page", func(w http.ResponseWriter) { io.WriteString(w, "<html>") }, 27, 33, "服务器版本不支持出口观测"},
-		{"off", func(w http.ResponseWriter) { io.WriteString(w, `{"enabled":false,"retryAfterMs":600000}`) }, 9, 11, "服务器没有启用出口观测"},
+		{"off", func(w http.ResponseWriter) { io.WriteString(w, `{"enabled":false,"retryAfterMs":600000}`) }, 9, 11, "服务器没有在记录出口 IP"},
 		{"revoked", func(w http.ResponseWriter) { w.WriteHeader(401) }, 4.5, 5.5, "服务器拒绝为本设备观测出口"},
 		{"suspended", func(w http.ResponseWriter) { w.WriteHeader(403) }, 4.5, 5.5, "服务器拒绝为本设备观测出口"},
 		{"limited", func(w http.ResponseWriter) { w.Header().Set("Retry-After", "90"); w.WriteHeader(429) }, 1.5, 1.5, ""},
@@ -663,10 +661,6 @@ func TestEgressServerDoesNotTakePart(t *testing.T) {
 				defer s.mu.Unlock()
 				if got := strings.Join(s.logs, ","); got != c.log {
 					t.Fatal("log", got)
-				}
-				// Only a clear no counts as one, and nothing here is a yes.
-				if no := c.name == "old" || c.name == "off"; slices.Contains(s.answers, true) || no != slices.Contains(s.answers, false) {
-					t.Fatal("answers", s.answers)
 				}
 				for _, d := range s.dials {
 					if d != "tcp "+simHost {
@@ -725,6 +719,40 @@ func TestEgressOutage(t *testing.T) {
 		defer s.mu.Unlock()
 		if slices.ContainsFunc(s.logs, func(l string) bool { return strings.Contains(l, "network") }) {
 			t.Fatal("logged an error text", s.logs)
+		}
+	})
+}
+
+// Another Wi-Fi or a VPN: what is under way goes nowhere, and the next round
+// takes the new way with the session it already has.
+func TestEgressNetworkChange(t *testing.T) {
+	runEgressSim(t, func(s *egressSim) {
+		s.token = "anna"
+		s.start()
+		s.want(6, append([]string{"0 ask anna "}, rounds(0, "s1", 1, 2)...)...)
+		s.set(func() {
+			s.dialing = func(ctx context.Context, _ string) (net.Conn, error) { <-ctx.Done(); return nil, ctx.Err() }
+		})
+		s.want(6) // round 3 at second 10 gets no answer
+		s.set(func() { s.dialing = nil })
+		s.want(9, rounds(15, "s1", 4, 2)...)
+	})
+}
+
+// A server that could not observe is asked again, so nobody has to sign in or
+// restart anything once it can.
+func TestEgressStartsOnceTheServerObserves(t *testing.T) {
+	runEgressSim(t, func(s *egressSim) {
+		s.token = "anna"
+		s.asked = func(w http.ResponseWriter, _ string) bool {
+			io.WriteString(w, `{"enabled":false,"retryAfterMs":600000}`)
+			return true
+		}
+		s.start()
+		s.want(300, "0 ask anna ")
+		s.set(func() { s.asked = nil })
+		if got := s.after(400); len(got) < 3 || len(matching(got, "ask")) != 1 || !strings.HasSuffix(got[1], " s1 v4 1") {
+			t.Fatal("not started", got)
 		}
 	})
 }
@@ -889,11 +917,9 @@ func TestEgressContainsPanics(t *testing.T) {
 				if crashes == 0 || crashes > 2 {
 					t.Fatal(crashes, "crash records")
 				}
-				if where == "request" {
-					// Same-process self-healing: clearing the fault must resume sampling after backoff without restarting.
-					if got := s.after(30); len(matching(got, " v4 ")) == 0 || len(matching(got, " v6 ")) == 0 {
-						t.Fatal("collector did not self-heal after request panic", got)
-					}
+				// It goes on by itself, without a restart of the program.
+				if got := s.after(70); len(matching(got, " v4 ")) == 0 || len(matching(got, " v6 ")) == 0 {
+					t.Fatal("did not recover", got)
 				}
 				stop()
 				s.after(1)
@@ -1397,39 +1423,5 @@ func TestSameOrigin(t *testing.T) {
 		if sameOrigin(tc.a, tc.b) != tc.want {
 			t.Errorf("%s and %s", tc.a, tc.b)
 		}
-	}
-}
-
-func TestEgressAnswerIsKept(t *testing.T) {
-	runEgressSim(t, func(s *egressSim) {
-		s.token = "anna"
-		s.start()
-		s.after(12)
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if len(s.answers) == 0 || slices.Contains(s.answers, false) {
-			t.Fatal("answers", s.answers)
-		}
-	})
-	dir, site := t.TempDir(), "https://accts.test"
-	if EgressObserved(dir, site) || EgressObserved(dir, "") {
-		t.Fatal("observed before the server has said so")
-	}
-	keepEgressAnswer(dir, site, false)
-	keepEgressAnswer(dir, site, true)
-	keepEgressAnswer(dir, site, true)
-	if !EgressObserved(dir, site) || !EgressObserved(dir, site+"/") {
-		t.Fatal("not kept")
-	}
-	if EgressObserved(dir, "https://other.test") || EgressObserved(dir, "") {
-		t.Fatal("the answer of one server counts for another")
-	}
-	keepEgressAnswer(dir, "https://other.test", true)
-	if EgressObserved(dir, site) || !EgressObserved(dir, "https://other.test") {
-		t.Fatal("the latest answer counts")
-	}
-	keepEgressAnswer(dir, "https://other.test", false)
-	if EgressObserved(dir, "https://other.test") {
-		t.Fatal("still observed after observation was turned off")
 	}
 }
