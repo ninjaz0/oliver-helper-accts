@@ -46,8 +46,11 @@ type updateTicket struct {
 
 const (
 	ticketFormat = 1
-	// An update that starts with less than this could run out of time.
-	ticketMinimum = 80 * time.Second
+	// An update that starts with less than this could run out of time: a new
+	// program that hangs is watched for 75 seconds, and the service of the old one
+	// may need twelve to come back. Of the usual two minutes there is more left
+	// right after a heartbeat, which comes every 15 seconds.
+	ticketMinimum = 110 * time.Second
 	// Wall clock and uptime may disagree by this much before somebody must have
 	// changed the clock.
 	ticketClockSlack = 5 * time.Second

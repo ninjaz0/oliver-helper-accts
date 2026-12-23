@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -13,7 +14,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var systemInstall = installOps{exchange: exchangePrograms, launch: launchProgram, alive: processRuns, end: endProgram, identify: identifyProgram}
+var systemInstall = installOps{exchange: exchangePrograms, launch: launchProgram, find: findPrograms, alive: processRuns, end: endProgram, identify: identifyProgram}
 
 func processRuns(pid int) bool { return pid > 0 && !errors.Is(unix.Kill(pid, 0), unix.ESRCH) }
 
@@ -23,6 +24,20 @@ func identifyProgram(app string) string {
 		return ""
 	}
 	return fmt.Sprintf("%d:%d", st.Dev, st.Ino)
+}
+
+func listPrograms(exe string) (pids []int) {
+	out, err := exec.Command("/bin/ps", "-axo", "pid=,comm=").Output()
+	if err != nil {
+		return nil
+	}
+	for l := range strings.Lines(string(out)) {
+		pid, name, _ := strings.Cut(strings.TrimSpace(l), " ")
+		if n, err := strconv.Atoi(pid); err == nil && strings.TrimSpace(name) == exe {
+			pids = append(pids, n)
+		}
+	}
+	return pids
 }
 
 // endProgram ends only a process that runs from the application.

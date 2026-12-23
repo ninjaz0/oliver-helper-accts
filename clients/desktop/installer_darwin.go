@@ -18,6 +18,9 @@ func launchProgram(app string, reopen bool) (int, error) {
 	return 0, exec.Command("/usr/bin/open", args...).Run()
 }
 
+// findPrograms lists the processes that were started from the application.
+func findPrograms(app string) []int { return listPrograms(app + "/Contents/MacOS/OliverACCTS") }
+
 func platformCall(args []string) bool {
 	if len(args) == 2 && args[1] == "--notify-accts-intervention" {
 		notifyIntervention()

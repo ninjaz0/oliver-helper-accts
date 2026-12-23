@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -34,6 +35,7 @@ func fakeInstaller(dir string) installer {
 	in := newInstaller(dir)
 	in.healthWait = 4 * time.Second
 	in.exitWait = 4 * time.Second
+	in.noShow = 2 * time.Second
 	if runtime.GOOS == "darwin" { // a plain file, not an application
 		in.launch = func(app string, _ bool) (int, error) {
 			cmd := exec.Command(app)
@@ -46,7 +48,39 @@ func fakeInstaller(dir string) installer {
 			return cmd.Process.Pid, nil
 		}
 	}
+	if os.Getenv("ACCTS_TEST_UNNAMED") != "" { // like the real macOS
+		launch := in.launch
+		in.launch = func(app string, reopen bool) (int, error) {
+			_, err := launch(app, reopen)
+			return 0, err
+		}
+		in.find = func(app string) (pids []int) {
+			if runtime.GOOS == "darwin" {
+				return listed(app)
+			}
+			dirs, _ := filepath.Glob("/proc/[0-9]*/cmdline")
+			for _, d := range dirs {
+				line, _ := os.ReadFile(d)
+				if name, _, _ := strings.Cut(string(line), "\x00"); name == app {
+					pid, _ := strconv.Atoi(filepath.Base(filepath.Dir(d)))
+					pids = append(pids, pid)
+				}
+			}
+			return pids
+		}
+	}
 	return in
+}
+
+func listed(app string) (pids []int) {
+	out, _ := exec.Command("ps", "-axo", "pid=,comm=").Output()
+	for l := range strings.Lines(string(out)) {
+		pid, name, _ := strings.Cut(strings.TrimSpace(l), " ")
+		if n, err := strconv.Atoi(pid); err == nil && strings.TrimSpace(name) == app {
+			pids = append(pids, n)
+		}
+	}
+	return pids
 }
 
 func note(dir, format string, args ...any) {
@@ -239,12 +273,13 @@ func (f *updateFixture) installed(build int) {
 func TestUpdateTimesFitTogether(t *testing.T) {
 	const takeBack = 30 * time.Second // for a login, by a helper that ends
 	for name, ok := range map[string]bool{
-		"the helper has time to take a login back":        updateHandOver > takeBack,
-		"the helper does not give up before the shell":    agent.HandoffPatience > updateHandOver,
-		"the shell has time to end":                       updateExitWait > 35*time.Second && updateExitWait > coreStopTimeout+3*time.Second,
-		"a record is good until the installer is through": updateLongest > updateHandOver+updateExitWait+10*time.Second+updateHealthWait+15*time.Second,
-		"the old program stays longer than a slow start":  updateSettleTime > updateHealthWait,
-		"a sign-in may take its fifteen minutes":          usualUpdateTiming.signin > 15*time.Minute && usualUpdateTiming.lockAfter > usualUpdateTiming.signin,
+		"the helper has time to take a login back":             updateHandOver > takeBack,
+		"the helper does not give up before the shell":         agent.HandoffPatience > updateHandOver,
+		"the shell has time to end":                            updateExitWait > 35*time.Second && updateExitWait > coreStopTimeout+3*time.Second,
+		"a record is good until the installer is through":      updateLongest > updateHandOver+updateExitWait+10*time.Second+updateHealthWait+15*time.Second,
+		"a crash is seen long before a slow start is given up": updateNoShow*3 < updateHealthWait,
+		"the old program stays longer than a slow start":       updateSettleTime > updateHealthWait,
+		"a sign-in may take its fifteen minutes":               usualUpdateTiming.signin > 15*time.Minute && usualUpdateTiming.lockAfter > usualUpdateTiming.signin,
 	} {
 		if !ok {
 			t.Error("not true:", name)
@@ -321,6 +356,32 @@ func TestInstallerGoesBack(t *testing.T) {
 			}
 		})
 	}
+}
+
+// macOS does not say which process it has started. A crash still has to be seen
+// at once: the hosted login does not wait for ever.
+func TestInstallerFindsTheProcessItself(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows names it")
+	}
+	t.Setenv("ACCTS_TEST_UNNAMED", "1")
+	for does, why := range map[string]string{"crashes": "意外退出", "crashes before health": "意外退出", "hangs": "没有按时"} {
+		t.Run(does, func(t *testing.T) {
+			f := newUpdateFixture(t, does)
+			f.update()
+			f.until("700 starts trial=false report=false service=true")
+			f.installed(700)
+			if n := agent.ReadUpdateNotes(f.dir); n.Last == nil || !strings.Contains(n.Last.Reason, why) {
+				t.Fatalf("%+v", n.Last)
+			}
+		})
+	}
+	t.Run("works", func(t *testing.T) {
+		f := newUpdateFixture(t, "works")
+		f.update()
+		f.until("701 works")
+		f.installed(701)
+	})
 }
 
 // The new program came up, but then it crashes at every start.

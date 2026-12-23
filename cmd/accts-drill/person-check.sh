@@ -4,7 +4,8 @@
 # the rest and writes 结果.txt. drill.sh puts it with all that it needs into one
 # folder (PERSON=1), and somebody opens 开始检查.command there, twice.
 #
-# Uses only "OliverACCTS Trial" and its data.
+# Uses only "OliverACCTS Trial" and its data. With NOBODY=1 it installs and opens
+# the program itself, to try this script.
 set -uo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 APP="/Applications/OliverACCTS Trial.app"
@@ -61,7 +62,14 @@ if [[ ! -e "$STAGE" ]]; then
   中途出现别的提示就截图，不用处理。
 
 T
-  open -a Safari "http://127.0.0.1:18787/install/"
+  if [[ -n "${NOBODY:-}" ]]; then
+    mount="$(mktemp -d /tmp/accts-person.XXXXXX)"
+    hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$DIR/install/OliverACCTS-Trial.dmg" >/dev/null
+    ditto "$mount/OliverACCTS Trial.app" "$APP"; hdiutil detach "$mount" >/dev/null
+    open "$APP"
+  else
+    open -a Safari "http://127.0.0.1:18787/install/"
+  fi
   wait_for "装好并打开了下载的程序" 1800 opened || { result; exit 1; }
   echo "下载标记：$(xattr -p com.apple.quarantine "$APP" 2>&1)"
   sleep 5

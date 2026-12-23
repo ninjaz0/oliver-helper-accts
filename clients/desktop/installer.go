@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
@@ -28,6 +29,7 @@ const (
 	updateExitWait   = 45 * time.Second // for the old processes to end, longer than coreStopTimeout
 	updateHealthWait = 75 * time.Second // for the new program to come up, virus scanners take their time
 	updateLongest    = 5 * time.Minute  // from the first record to the last word of the installer
+	updateNoShow     = 20 * time.Second // for a new program to appear, where the system does not name its process
 	updateSettleTime = 3 * time.Minute  // of work before the old program is deleted
 	updateMaxStarts  = 3                // of a new program that ends without order
 )
@@ -43,6 +45,7 @@ var (
 type installOps struct {
 	exchange func(app, stage string) error // leaves the installed program in stage
 	launch   func(app string, reopen bool) (pid int, err error)
+	find     func(app string) []int // processes of the application, nil if launch names them
 	alive    func(pid int) bool
 	end      func(pid int, app string)
 	identify func(app string) string
@@ -51,11 +54,11 @@ type installOps struct {
 type installer struct {
 	dir string
 	installOps
-	exitWait, healthWait time.Duration
+	exitWait, healthWait, noShow time.Duration
 }
 
 func newInstaller(dir string) installer {
-	return installer{dir: dir, installOps: systemInstall, exitWait: updateExitWait, healthWait: updateHealthWait}
+	return installer{dir: dir, installOps: systemInstall, exitWait: updateExitWait, healthWait: updateHealthWait, noShow: updateNoShow}
 }
 
 func (in installer) wait(limit time.Duration, ok func() bool) bool {
@@ -135,6 +138,11 @@ func (in installer) finish(app string) error {
 	unlock()
 	unlock = func() {}
 
+	var before []int
+	if in.find != nil {
+		before = in.find(app)
+	}
+	launched, looked := time.Now(), time.Time{}
 	pid, err := in.launch(app, r.Reopen)
 	if err != nil {
 		in.log("launch failed: %v", err)
@@ -150,6 +158,20 @@ func (in installer) finish(app string) error {
 		if found && h.OK {
 			ok = true
 			return true
+		}
+		// This process was started from the same place. Unless it is found there,
+		// not to find another one means nothing.
+		if pid == 0 && slices.Contains(before, os.Getpid()) && time.Since(looked) > 300*time.Millisecond {
+			looked = time.Now()
+			for _, p := range in.find(app) {
+				if !slices.Contains(before, p) {
+					pid = p
+				}
+			}
+			if pid == 0 && time.Since(launched) > in.noShow {
+				reason = "新版本启动后意外退出"
+				return true
+			}
 		}
 		if pid > 0 && !in.alive(pid) {
 			reason = "新版本启动后意外退出"

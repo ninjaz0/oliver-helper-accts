@@ -46,6 +46,19 @@ logged() { grep -q "$1" "$LOG"; }
 ui() { [[ -n "$(running "$APP/Contents/MacOS/OliverACCTS")" ]]; }
 svc() { [[ "$(helper)" == running ]] && launchctl print "gui/$(id -u)/$LABEL" | grep -q 'state = running' && launchctl print "gui/$(id -u)/$LABEL" | grep -q "parent bundle version = $1"; }
 
+# How long nobody looked after the hosted login: from the end of the last service
+# to the start of this one. The ticket of an update is good for 110 seconds.
+gap() {
+  python3 - "$DATA/logs/agent.log" "$1" <<'P'
+import sys, datetime
+at = lambda l: datetime.datetime.fromisoformat(l.split()[0].replace("Z", "+00:00"))
+end = start = None
+for l in open(sys.argv[1]):
+    if " shutdown" in l: end = at(l)
+    if " startup " in l and "version=" + sys.argv[2] in l and end: start, last = at(l), end
+print("gap  %.1f seconds without a service of %s" % ((start - last).total_seconds(), sys.argv[2]) if start else "gap  unknown")
+P
+}
 # The system starts it again by itself, as after a crash or a restart.
 comes_back() { end_service; sleep 2; until_true "service of $1 comes back by itself" 30 svc "$1"; service; }
 # register_old: the program that this Mac knew under the label was another one, so
@@ -76,6 +89,7 @@ until_true "9002 installed" 90 is_build 9002
 until_true "9002 accepted" 60 logged "0.0.2 works"
 until_true "service of 9002 runs" 60 svc 9002
 service
+gap 9002
 comes_back 9002
 until_true "the old program is deleted" 90 logged "0.0.2 has settled"
 ls -a /Applications | grep 'Trial'
@@ -86,6 +100,7 @@ until_true "9002 installed again" 60 is_build 9002
 until_true "application runs" 30 ui
 until_true "service of 9002 runs again" 60 svc 9002
 service
+gap 9002
 comes_back 9002
 sleep 20
 echo "attempts for 9009 after going back: $(grep -c 'installing 0.0.9' "$LOG") (wanted 1)"
