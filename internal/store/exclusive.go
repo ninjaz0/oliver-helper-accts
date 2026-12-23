@@ -613,12 +613,20 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 	if a, err = scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=?`, a.ID), now); err != nil {
 		return false, err
 	}
+	// Suspension hides a computer until the user is enabled again. A confirmed
+	// mismatch must still hold the order for the administrator after that.
+	var openLogin bool
+	if other && a.Status == "needs_relogin" {
+		if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM exclusive_logins WHERE card_id=? AND tenant_id=? AND state IN ('active','broken'))`, a.ID, a.TenantID).Scan(&openLogin); err != nil {
+			return false, err
+		}
+	}
 	switch {
-	case relogin && a.Status == "needs_relogin":
+	case relogin && a.Status == "needs_relogin" && !openLogin:
 		if err = pauseOrderTx(tx, a.ID, problem, now); err != nil {
 			return false, err
 		}
-	case other && a.Status == "assigned":
+	case other && (a.Status == "assigned" || openLogin):
 		// Computers go on without the server's login, but not with another plan.
 		if err = s.faultTx(tx, a, "plan", now); err != nil {
 			return false, err

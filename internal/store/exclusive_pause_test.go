@@ -442,3 +442,34 @@ func TestQuotaCannotCrossDelivery(t *testing.T) {
 		})
 	}
 }
+
+func TestSuspensionDoesNotResolveAftersale(t *testing.T) {
+	for _, mode := range []string{ClientLoginOff, ClientLoginOn} {
+		t.Run(mode, func(t *testing.T) {
+			w := newPauseWorld(t, mode, true)
+			exclusiveOK(t, w.status("suspended"))
+			w.now = w.now.Add(time.Minute)
+			if o := w.order(w.sold.ID); o.Status != OrderActive || o.ends != w.sold.ends || o.paused != 0 {
+				t.Fatal("suspension changed the running clock")
+			}
+			stopped := w.unix(0)
+			_, err := w.st.SaveExclusiveQuota(w.read(), "free", QuotaSnapshot{}, "", false)
+			exclusiveOK(t, err)
+			w.now = w.now.Add(time.Minute)
+			exclusiveOK(t, w.status("active"))
+			if o := w.order(w.sold.ID); o.Status != OrderAftersale || o.paused != stopped || w.read().Fault != "plan" {
+				t.Fatal("reactivation alone resolved a confirmed plan mismatch", o.Status, w.read().Fault)
+			}
+			exclusiveOK(t, w.status("suspended"))
+			exclusiveOK(t, w.st.EditExclusive(w.card, ExclusiveEdit{}, "platform"))
+			if o := w.order(w.sold.ID); o.Status != OrderAftersale || o.paused != stopped {
+				t.Fatal("resumed while suspended")
+			}
+			w.now = w.now.Add(time.Minute)
+			exclusiveOK(t, w.status("active"))
+			if o := w.order(w.sold.ID); o.Status != OrderActive || o.ends != w.sold.ends+w.unix(0)-stopped {
+				t.Fatal("wrong remaining time", o)
+			}
+		})
+	}
+}
