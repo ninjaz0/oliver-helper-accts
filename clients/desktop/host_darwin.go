@@ -449,6 +449,9 @@ func (h *macHost) callClient(ctx context.Context, method string, raw json.RawMes
 	return result, err
 }
 
+// How long a page waits for its turn before it is told that the core is busy.
+const snapshotPatience = 1500 * time.Millisecond
+
 func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any, error) {
 	timeout := 35 * time.Second
 	if m == "apply_update" {
@@ -463,7 +466,9 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 		return nil, err
 	}
 	if m == "get_snapshot" {
-		if !h.op.TryLock() {
+		// The pages show an older state and stop their buttons when this fails.
+		// Most requests are over in a moment, and a sign-in makes many of them.
+		if !h.op.lockSoon(ctx, snapshotPatience) {
 			return desktopSnapshot{LocalSnapshot: h.Snapshot(), Stale: true, Busy: true}, nil
 		}
 	} else if err := h.op.lock(ctx); err != nil {
