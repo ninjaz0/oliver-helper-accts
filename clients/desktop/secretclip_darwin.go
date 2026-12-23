@@ -83,7 +83,7 @@ func setSecretPasteboard(name, text string) (clipToken, error) {
 	if count < 0 {
 		return clipToken{}, errCopy
 	}
-	return clipToken{marker, uint64(count)}, nil
+	return clipToken{marker: marker, changes: uint64(count)}, nil
 }
 
 func clearSecretPasteboard(name string, token clipToken) clearResult {
