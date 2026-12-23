@@ -472,6 +472,17 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 		case <-c.grantsRefreshCh:
 			changed, read, err := c.readCloudGrants(ctx)
 			retry = err != nil
+			if errors.Is(err, errStateUnauthorized) {
+				c.lifeMu.Lock()
+				pending := c.life.PendingReturn != nil
+				c.lifeMu.Unlock()
+				if pending {
+					c.opMu.Lock()
+					c.settleRevoked(ctx)
+					c.opMu.Unlock()
+					changed = true
+				}
+			}
 			if c.escalateWaitingCleanup(ctx, read) {
 				changed = true
 			}
@@ -1271,6 +1282,10 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			"logout_if_match":             "logout", "return_if_match": "voluntary_return",
 			"switch_account_if_match": "switch_account", "set_codex_homes_if_match": "update_codex_homes",
 		}[method]
+	}
+	switch method {
+	case "login", "logout", "reset_identity", "retry_pending_return":
+		c.settleRevoked(ctx)
 	}
 	if err := c.allowChange(method); err != nil {
 		return nil, err

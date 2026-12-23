@@ -1,0 +1,105 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+)
+
+// deviceRevoked asks the server whether it still knows this computer. Its 401
+// says that it does not: with the computer it ended every grant and isolated
+// the account of a lease, and nothing can be returned any more. Only that very
+// answer counts, not one of something in between or no answer at all.
+func (c *Core) deviceRevoked(ctx context.Context, grant string) bool {
+	c.mu.Lock()
+	server := c.cfg.ServerURL
+	hc, _, err := c.buildClientLocked()
+	c.mu.Unlock()
+	if err != nil || hc == nil {
+		return false
+	}
+	defer hc.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server+"/agent/v1/lease/return/receipt?grantId="+url.QueryEscape(grant), nil)
+	if err != nil {
+		return false
+	}
+	res, err := hc.Do(req)
+	if err != nil {
+		return false
+	}
+	defer res.Body.Close()
+	var answer struct{ Error string }
+	return res.StatusCode == http.StatusUnauthorized && json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&answer) == nil && answer.Error != ""
+}
+
+// settleRevoked retires what is left of hosting on a computer that the server
+// has revoked, so that the person can sign in again. The own login goes back
+// first, as always. The caller holds opMu.
+func (c *Core) settleRevoked(ctx context.Context) {
+	c.mu.Lock()
+	d, device := c.daemon, c.cfg.DeviceID
+	c.mu.Unlock()
+	if d == nil || device == "" {
+		return
+	}
+	c.lifeMu.Lock()
+	grant := d.CurrentState().GrantID
+	if p := c.life.PendingReturn; p != nil {
+		if p.DeviceID != device {
+			c.lifeMu.Unlock()
+			return
+		}
+		grant = p.GrantID
+	}
+	blocked := c.invalidLife || len(c.life.Conflicts) != 0
+	c.lifeMu.Unlock()
+	if grant == "" || blocked || !c.deviceRevoked(ctx, grant) {
+		return
+	}
+	c.stopDaemonLocked()
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	c.life.Epoch++
+	c.life.Intent, c.life.TargetGrant = "stopped", nil
+	if c.saveLife() != nil || c.cleanup(d, true) != nil || len(c.life.Conflicts) != 0 || c.life.Op != nil || d.keepPark() != nil || d.ClearLocalState() != nil {
+		return // whatever is in the way shows itself, and the next time goes on
+	}
+	c.life.PendingReturn = nil
+	if c.saveLife() != nil {
+		return
+	}
+	c.mu.Lock()
+	c.supersedeGrantReadsLocked()
+	c.connectionState = "revoked"
+	c.cloudGrants = []store.DeviceGrantView{}
+	c.swapState = RemoteSwapState{}
+	c.forgetCardsLocked()
+	c.budgets, c.budgetCleanup = nil, nil
+	c.lastError = errDeviceRevoked.Error()
+	c.appendLogLocked("revoked", errDeviceRevoked.Error())
+	c.mu.Unlock()
+}
+
+// keepPark moves the last token of a lease aside, where nothing looks for it. A
+// server that was set back to an old backup does not know the computer either,
+// and then this is the only copy.
+func (d *Daemon) keepPark() error {
+	raw, err := readOptionalFile(d.offlineParkPath())
+	if err == nil && raw == nil {
+		raw, err = readOptionalFile(d.pendingPath())
+	}
+	if err != nil || raw == nil {
+		return err
+	}
+	return atomicWriteFile(d.keptParkPath(), raw, 0600)
+}
+
+func (d *Daemon) keptParkPath() string { return filepath.Join(d.StateDir, "offline-park.revoked.json") }
