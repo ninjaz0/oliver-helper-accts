@@ -5,6 +5,8 @@ package agent
 import (
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -51,13 +53,19 @@ func TestWindowsPrivateDACL(t *testing.T) {
 	}
 }
 
-// accessOf names who may do what with a file.
+// accessOf names who may do what with a file. Logs are public, so it does not
+// say who the user is.
 func accessOf(path string) string {
 	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
-		return err.Error()
+		return "unreadable"
 	}
-	return sd.String()
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return "unknown user"
+	}
+	text := strings.ReplaceAll(sd.String(), user.User.Sid.String(), "me")
+	return regexp.MustCompile(`S-1-[0-9-]+`).ReplaceAllString(text, "other")
 }
 
 // widen lets others read a file.

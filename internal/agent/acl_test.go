@@ -108,7 +108,7 @@ func TestAccessDuringHosting(t *testing.T) {
 			}
 			for _, p := range private {
 				if info, err := os.Stat(p); err != nil || !PrivateFileForTest(p, info) {
-					t.Fatalf("wide=%v, %s: %s is not private: %s %v", wide, when, p, accessOf(p), err)
+					t.Fatalf("wide=%v, %s: %s is not private: %s", wide, when, filepath.Base(p), accessOf(p))
 				}
 			}
 		}

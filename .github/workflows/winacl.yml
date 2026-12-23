@@ -16,6 +16,5 @@ jobs:
           go-version-file: clients/desktop/go.mod
       - shell: pwsh
         run: |
-          go test ./internal/agent -v -count=1 -run '^TestZZCopyAccess$'
-          go test ./internal/agent -v -count=1 -run '^TestAccessDuringHosting$'
+          go test ./internal/agent -v -count=1 -run '^(TestAccessDuringHosting|TestZZCopyAccess)$'
           exit 0

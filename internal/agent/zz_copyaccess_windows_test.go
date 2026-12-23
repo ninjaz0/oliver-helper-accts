@@ -14,7 +14,7 @@ func TestZZCopyAccess(t *testing.T) {
 	const info = windows.DACL_SECURITY_INFORMATION
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("unknown user")
 	}
 	set := func(path, sddl string, flags windows.SECURITY_INFORMATION) error {
 		sd, err := windows.SecurityDescriptorFromString(sddl)
@@ -67,7 +67,7 @@ func TestZZCopyAccess(t *testing.T) {
 		dir := t.TempDir()
 		from := filepath.Join(dir, "config.toml")
 		if err := errors.Join(os.WriteFile(from, nil, 0600), prepare(from)); err != nil {
-			t.Error(kind, err)
+			t.Error(kind, "not prepared")
 			continue
 		}
 		t.Logf("%s: original  %s   parent %s", kind, accessOf(from), accessOf(dir))
@@ -81,7 +81,9 @@ func TestZZCopyAccess(t *testing.T) {
 			got := accessOf(to)
 			moved := filepath.Join(dir, "moved")
 			err = errors.Join(err, os.Rename(to, moved))
-			t.Logf("%s: %-16s same=%v after rename same=%v err=%v\n    %s", kind, way, got == accessOf(from), accessOf(moved) == accessOf(from), err, got)
+			var code windows.Errno
+			errors.As(err, &code)
+			t.Logf("%s: %-16s same=%v after rename same=%v failed=%v (%d)\n    %s", kind, way, got == accessOf(from), accessOf(moved) == accessOf(from), err != nil, uint32(code), got)
 			_ = os.Remove(moved)
 		}
 	}
