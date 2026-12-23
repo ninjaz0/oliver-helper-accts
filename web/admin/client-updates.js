@@ -147,15 +147,16 @@ export function createClientUpdates({ workspace, openModal, closeModal, setModal
       err.hidden = true;
       try {
         const got = await run(form);
+        if (!form.isConnected) return;
         setModalLocked(false);
-        if (form.isConnected) closeModal();
+        closeModal();
         requests.abort();
         data = got;
         draw();
         toast('已保存', 'success');
       } catch (error) {
-        setModalLocked(false);
         if (!form.isConnected) return;
+        setModalLocked(false);
         setBusy(save, false);
         err.textContent = error.message;
         err.hidden = false;

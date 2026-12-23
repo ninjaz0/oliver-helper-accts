@@ -329,3 +329,32 @@ test('the portal respects reduced motion when navigating to a narrow wallet', as
   assert.equal(await page.evaluate(() => window.behavior), 'auto');
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
 });
+
+test('a client release response after a session reset cannot unlock or repaint the next session', async () => {
+  const state = await page.evaluate(async () => {
+    const { createClientUpdates } = await import('/admin/client-updates.js'), { api } = await import('/api.js');
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const data = build => ({ insiders: 1, policy: { all: 0, test: 0 }, devices: [], counts: {}, releases: [{ build, platforms: ['darwin-arm64'] }] });
+    let finish, locked;
+    api.clientUpdates = async () => data(2);
+    api.pushClientUpdate = () => new Promise(resolve => { finish = resolve; });
+    const updates = createClientUpdates({ workspace: root, setModalLocked: value => { locked = value; }, toast() {},
+      openModal: (title, bodyHTML, footHTML) => controller.open({ title, bodyHTML, footHTML }), closeModal: controller.close });
+    updates.show();
+    await flush();
+    root.querySelector('[data-build]').click();
+    document.querySelector('#client-update-ok').click();
+    updates.close();
+    controller.forceClose();
+    root.replaceChildren();
+    api.clientUpdates = async () => data(3);
+    updates.show();
+    await flush();
+    controller.open({ title: '新的操作' });
+    locked = true;
+    finish(data(2));
+    await flush();
+    return [locked, root.querySelector('[data-build]').dataset.build];
+  });
+  assert.deepEqual(state, [true, '3']);
+});
