@@ -764,6 +764,7 @@ type leaseServer struct {
 	away, lost, confirmed bool
 	uploads               map[string]int64 // generation of every token it got
 	receipts              int
+	asked                 func() // while the computer waits for the answer
 }
 
 func newLeaseServer(t *testing.T) *leaseServer {
@@ -782,6 +783,9 @@ func newLeaseServer(t *testing.T) *leaseServer {
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		case "/agent/v1/lease/return/receipt":
 			s.receipts++
+			if s.asked != nil {
+				s.asked()
+			}
 			status := "unknown"
 			if s.lost {
 				status = "lease_lost"
@@ -844,7 +848,22 @@ func nextStart(t *testing.T, c *Core, home string) (*Core, func() error) {
 func pendingReturn(c *Core) *PendingReturn {
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
-	return c.life.PendingReturn
+	if c.life.PendingReturn == nil {
+		return nil
+	}
+	p := *c.life.PendingReturn
+	return &p
+}
+
+// localState is what the computer notes about its grant.
+func localState(c *Core) LocalState {
+	c.mu.Lock()
+	d := c.daemon
+	c.mu.Unlock()
+	if d == nil {
+		return LocalState{GrantID: "not started"}
+	}
+	return d.CurrentState()
 }
 
 func TestSignInOverALease(t *testing.T) {
@@ -889,6 +908,14 @@ func TestSignInOverALease(t *testing.T) {
 			for _, next := range []string{personalLogin, login} {
 				writeTestFile(t, auth, next)
 				asked(3)
+				wantFile(t, auth, next)
+			}
+			// Also just while the server is asked, and before the file is complete.
+			for _, next := range []string{personalLogin, `{"tokens"`, login} {
+				s.set(func() { s.asked = func() { writeTestFile(t, auth, next) } })
+				asked(3)
+				s.set(func() { s.asked = nil })
+				asked(2)
 				wantFile(t, auth, next)
 			}
 			if l := c.Snapshot().Lifecycle; pendingReturn(c) == nil || len(l.Conflicts) != 0 {
@@ -984,7 +1011,7 @@ func TestSignInOverALeaseEveryInterruption(t *testing.T) {
 					return true
 				default:
 				}
-				return int(writes.Load()) > n || pendingReturn(c) == nil && c.daemon != nil && c.daemon.CurrentState().GrantID == "" && writes.Load() > 0
+				return int(writes.Load()) > n || pendingReturn(c) == nil && localState(c).GrantID == "" && writes.Load() > 0
 			}
 			lifeWait(t, settled)
 			time.Sleep(20 * time.Millisecond)
@@ -993,7 +1020,7 @@ func TestSignInOverALeaseEveryInterruption(t *testing.T) {
 			last = int(writes.Load()) <= n
 
 			c, _ = nextStart(t, c, home)
-			lifeWait(t, func() bool { return pendingReturn(c) == nil && c.daemon.CurrentState().GrantID == "" })
+			lifeWait(t, func() bool { return pendingReturn(c) == nil && localState(c).GrantID == "" })
 			if l := c.Snapshot().Lifecycle; len(l.Conflicts) != 0 || l.Phase == "restoring" {
 				t.Fatal(queued, n, l)
 			}
