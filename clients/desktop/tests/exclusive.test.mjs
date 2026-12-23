@@ -36,6 +36,7 @@ const load = async (name, edit) => 'data:text/javascript;base64,' +
   Buffer.from(edit(await readFile(new URL('../frontend/' + name, import.meta.url), 'utf8'))).toString('base64');
 const ui = await load('ui.js', s => s
   .replace("import { Call, Clipboard, Events } from '/wails/runtime.js';", 'const {Call, Clipboard, Events} = window;')
+  .replace("'./motion.js'", JSON.stringify(new URL('../../../web/motion.js', import.meta.url).href))
   .replace("export { NoticeQueue } from './notices.js';", ''));
 const { stampSnapshot } = await import(ui);
 const { cardsInService, createAutoSwitch, createExclusiveCard, exclusiveExhausted, termLeft } = await import(await load('exclusive.js', s => s.replace("'./ui.js'", JSON.stringify(ui))));

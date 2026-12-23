@@ -1,5 +1,5 @@
 // settings.js — settings window (docs/desktop-ui-design.md §6.2).
-import { openModal, spinner, reportButton,
+import { carry, enter, pressing, sure, openModal, spinner, reportButton,
   h, fill, icon, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, leaveNote, reconcile, setDrawer, preserveFocus, isMac, setTheme,
   statusPill, budgetRows, accountRow, swapChip, swapDrawer, NoticeQueue, noticeSlot, renderNoticeSlot,
   UPDATING, updateVisible, progressLine, toggle, toggleBusy, segmented, confirmDialog as ask, modalOpen, exitText, copyText, moreButton,
@@ -74,7 +74,8 @@ document.querySelector('.rail').append(verBtn);
 
 function setTab(tab, section) {
   if (!pages[tab]) tab = 'accounts';
-  const changed = tab !== S.tab;
+  const changed = tab !== S.tab, order = (id) => TABS.findIndex((t) => t.id === id);
+  const side = Math.sign(order(tab) - order(S.tab));
   S.tab = tab;
   const i = TABS.findIndex((t) => t.id === tab);
   railPill.style.setProperty('--i', String(i));
@@ -90,6 +91,8 @@ function setTab(tab, section) {
     scroll.scrollTop = 0;
   }
   render();
+  // The page comes from the side its entry in the rail is on.
+  if (changed) enter(pages[tab], { y: 10 * side });
   const target = { update: updateSection, maintenance: maintSection }[section];
   if (target) {
     requestAnimationFrame(() => target.scrollIntoView({ block: 'start', behavior: changed ? 'auto' : 'smooth' }));
@@ -302,7 +305,7 @@ function renderHeader(snap, v) {
     fill(actionsEl);
     return;
   }
-  fill(pillSlot, statusPill(v || { statusText: '连接中', pillTone: 'busy' }));
+  carry(pillSlot, () => fill(pillSlot, statusPill(v || { statusText: '连接中', pillTone: 'busy' })));
   const acts = (v && v.primaryActions) || [];
   const nodes = acts.map((a) => btn({
     label: a.label, icon: actionIcon(a), size: 'sm',
@@ -562,7 +565,6 @@ const crashToggle = toggle({ checked:false, labelledby:'pref-crash', fkey:'pref:
 const usageStatus = h('div', { class: 'usage-status' });
 const usageNote = h('div', { class: 'usage-note setting-row__desc is-warn', hidden: true },
   '检测到曾登录非托管账号，相关专用目录已自动降级为混用。');
-const legacyDesc = h('div', { class: 'setting-row__desc' });
 const legacyToggle = toggle({ checked: false, labelledby: 'pref-legacy', fkey: 'pref:legacy', onChange: async (enabled, revert) => {
   toggleBusy(legacyToggle, true);
   try { await session.preference('update_preferences', { usageLegacyEstimation: enabled }); }
@@ -606,16 +608,19 @@ function renderUsage(usage) {
 const feedbackRow = settingRow({ title:'反馈问题',
   end:btn({ label:'反馈…', variant:'tonal', size:'sm', onClick:() => feedbackDialog() }) });
 const outbox = h('div', { class: 'card', 'aria-label': '反馈发件箱' });
+const outboxSection = section('反馈发件箱', btn({ label: '刷新', variant: 'ghost', size: 'sm', onClick: refreshOutbox }), outbox);
+const crashRow = settingRow({ title: '待处理的崩溃报告',
+  end: btn({ label: '查看…', variant: 'secondary', size: 'sm', onClick: () => feedbackDialog({ kind: 'crash' }) }) });
+// Neither is worth a line while it is empty.
+outboxSection.hidden = crashRow.hidden = true;
 const themeHint = h('div', { class: 'setting-row__desc' });
-const maintSection = section('维护', null, h('div', { class: 'card' }, feedbackRow,
-  settingRow({ title: '待处理的崩溃报告',
-    end: btn({ label: '查看…', variant: 'secondary', size: 'sm', onClick: () => feedbackDialog({ kind: 'crash' }) }) }), exportRow),
-  section('反馈发件箱 · 最近 7 天回执', btn({ label: '刷新', variant: 'ghost', size: 'sm', onClick: refreshOutbox }), outbox));
+const maintSection = section('维护', null, h('div', { class: 'card' }, feedbackRow, crashRow, exportRow), outboxSection);
 
+const legacyRow = toggleRow('旧版 Codex (< 0.179) 估算统计', 'pref-legacy', null, legacyToggle);
 const privacySection = section('用量统计与隐私', null, h('div', { class: 'card usage-card' },
   settingRow({ title: '平台托管账号用量统计', end: usageStatus,
     desc: '只统计用量，不读取提示词和代码' }),
-  toggleRow('旧版 Codex (< 0.179) 估算统计', 'pref-legacy', legacyDesc, legacyToggle),
+  legacyRow,
   usageNote,
   settingRow({ title: '出口 IP 观测',
     desc: '登录期间记录公网 IP，保留 180 天' })));
@@ -866,7 +871,7 @@ function renderGeneral(snap, v) {
     legacyToggle.setAttribute('aria-checked', String(mac && !!snap?.config?.usageLegacyEstimation));
   }
   legacyToggle.disabled = !mac || prefLocked;
-  legacyDesc.textContent = mac ? '' : 'Windows 暂不支持';
+  legacyRow.hidden = !mac;
 
   // 版本与更新
   const u = session.update || (d.update || {});
@@ -972,6 +977,7 @@ function showModalHint(text) {
 function outboxRows(data) {
   const rows = [];
   const queued = data.queued || [];
+  if (!data.used && !queued.length && !data.recent?.length) return rows;
   rows.push(settingRow({ title: (data.used == null ? '总占用未知' : '全机排队 ' + data.used + ' / 20') + ' · 当前可清理 ' + queued.length + ' 条' }));
   for (const r of [...queued, ...(data.recent || [])]) {
     const title = { recoverable: '崩溃报告未送达', expired: '原身份已失效，排队已过期', configuration_error: '请检查反馈地址和证书',
@@ -981,11 +987,7 @@ function outboxRows(data) {
     const remove = btn({ label: '删除', variant: 'danger-ghost', size: 'sm', fkey: 'delete:' + r.clientReportId,
       onClick: async () => {
         if (data !== box) return;
-        if (!remove.dataset.armed) {
-          remove.dataset.armed = 'yes';
-          remove.textContent = '确认删除';
-          return;
-        }
+        if (!sure(remove, '确认删除')) return;
         remove.disabled = true;
         try {
           await call('delete_queued_report', { id: r.clientReportId });
@@ -1012,13 +1014,19 @@ async function refreshOutbox() {
     const result = await call('get_report_outbox');
     if (seq !== outboxSeq) return;
     box = result;
-    preserveFocus(outbox, () => fill(outbox, ...outboxRows(box)));
+    const rows = outboxRows(box);
+    outboxSection.hidden = !rows.length;
+    preserveFocus(outbox, () => fill(outbox, ...rows));
+    const crashes = await call('get_pending_crashes').catch(() => null);
+    if (seq !== outboxSeq) return;
+    crashRow.hidden = !crashes?.length;
     const inline = $('feedback-queue');
     if (inline) fill(inline, ...outboxRows(box));
     feedbackChanged?.();
   } catch (e) {
     if (seq !== outboxSeq) return;
     box = null;
+    outboxSection.hidden = false;
     fill(outbox, settingRow({ title: '发件箱读取失败', desc: e.message }));
     feedbackChanged?.();
   }
@@ -1038,6 +1046,7 @@ async function previewDiagnostics() {
 }
 
 function render() {
+  if (pressing(render)) return;
   const snap = session.snap;
   quit.validate();
   if (confirmation && confirmation.binding !== confirmationKey(snap, confirmation.item)) {

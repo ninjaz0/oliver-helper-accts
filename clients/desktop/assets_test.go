@@ -78,6 +78,10 @@ func TestAssetServing(t *testing.T) {
 	if !bytes.Equal(rec.Body.Bytes(), web.TokensCSS) || rec.Header().Get("Content-Type") != "text/css; charset=utf-8" {
 		t.Fatalf("/tokens.css: %q, %d bytes", rec.Header().Get("Content-Type"), rec.Body.Len())
 	}
+	rec = serve(h, "GET", "/motion.js")
+	if len(web.MotionJS) == 0 || !bytes.Equal(rec.Body.Bytes(), web.MotionJS) || rec.Header().Get("Content-Type") != "text/javascript; charset=utf-8" {
+		t.Fatalf("/motion.js: %q, %d bytes", rec.Header().Get("Content-Type"), rec.Body.Len())
+	}
 	sub, _ := fs.Sub(frontendAssets, "frontend")
 	for name, ctype := range servedFiles {
 		want, err := fs.ReadFile(sub, name)

@@ -1,7 +1,7 @@
 // exclusive.js — the account card of an exclusive user (docs/exclusive/prototype.html).
 // Shared by the popover and the settings window; each window owns one instance.
 import {
-  h, btn, icon, spinner, toggle, toggleBusy, openMenu, closeMenu, call, copyText, copySecret, accountsLocked, viewNow,
+  refresh as renew, h, btn, icon, spinner, toggle, toggleBusy, openMenu, closeMenu, call, copyText, copySecret, accountsLocked, viewNow,
 } from './ui.js';
 
 const PASSWORD_MS = 15000; // a revealed password hides itself
@@ -258,11 +258,15 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
   /** Updates the code and its ring in place. */
   function paint() {
     if (!dom.code) return;
-    const left = codeLeft();
-    dom.code.textContent = left ? code.value.slice(0, 3) + ' ' + code.value.slice(3) : '••• •••';
+    const left = codeLeft(), text = left ? code.value.slice(0, 3) + ' ' + code.value.slice(3) : '••• •••';
+    if (dom.code.textContent !== text) {
+      const had = !!dom.code.textContent;
+      dom.code.textContent = text;
+      if (had) renew(dom.code);
+    }
     dom.code.classList.toggle('is-hidden', !left);
     dom.seconds.textContent = left ? String(left) : '';
-    dom.arc.setAttribute('stroke-dashoffset', String(RING * (1 - left / PERIOD)));
+    dom.arc.setAttribute('stroke-dashoffset', String(RING * (1 - (left ? (code.until - elapsed()) / 1000 : 0) / PERIOD)));
     dom.copyCode.disabled = reading || left <= CODE_GUARD;
     const hint = left > 0 && left <= CODE_GUARD ? '即将刷新，请稍候' : '';
     if (dom.guard.textContent !== hint) dom.guard.textContent = hint;
@@ -337,7 +341,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     copied === kind ? 'check' : 'copy', 'copy-' + kind, () => copy(kind, card), extra);
 
   function identity(card, list, now) {
-    const who = [h('span', { class: 'xc-mail', title: card.email }, card.email), h('span', { class: 'xc-tag' }, planName(card))];
+    const who = [h('span', { class: 'xc-mail', title: card.email, dataset: { part: 'mail' } }, card.email), h('span', { class: 'xc-tag' }, planName(card))];
     const row = h('div', { class: 'xc-id' });
     if (list.length > 1) {
       const b = h('button', {
@@ -392,7 +396,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
   function details(card, now) {
     const blocked = accountsLocked(view) ? '当前只读或操作受限，已收起登录资料。' : signing() ? '切换期间已收起登录资料。' : !isUsable(card, now) ? blockedText(card, now) : codeError;
     if (blocked) return [h('div', { class: 'xc-callout', role: 'status' }, blocked)];
-    dom.password = h('span', { class: 'xc-value mono' + (password ? '' : ' is-hidden') }, password ? password.value : MASK);
+    dom.password = h('span', { class: 'xc-value mono' + (password ? '' : ' is-hidden'), dataset: { part: 'password' } }, password ? password.value : MASK);
     dom.code = h('span', { class: 'xc-code' });
     dom.seconds = h('b', null);
     const ring = svg('svg', { viewBox: '0 0 32 32' }, svg('circle', { class: 'xc-ring__track', cx: 16, cy: 16, r: 14 }),
@@ -423,7 +427,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       const reset = !w ? '待更新 · 待核验' : w.resetAt ? dateText(w.resetAt) + ' 重置' : r === 0 ? '重置时间待更新' : '';
       return h('div', { class: 'xc-window' + (w && r <= 10 ? ' is-low' : '') },
         h('div', { class: 'xc-window__head' }, h('span', null, name), h('small', null, reset), h('strong', null, value)),
-        w ? h('progress', { class: seconds === 604800 ? 'is-week' : null, max: 100, value: r, 'aria-label': name + '剩余额度' }) : null);
+        w ? h('progress', { class: seconds === 604800 ? 'is-week' : null, max: 100, value: r, dataset: { bar: seconds }, 'aria-label': name + '剩余额度' }) : null);
     });
     const uncertain = stateText(card, now) === '额度待核验' || card.status === 'quota_pending';
     const note = [card.quotaError, uncertain ? '额度待核验，请刷新重查' : '', refreshStatus].filter(Boolean).join(' · ');
@@ -519,12 +523,12 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       onClick: () => op('exclusive-signin', () => call(method, params)) });
     if (s.phase === 'failed') {
       const old = list.find((a) => a.id === s.id && a.login === 'server');
-      return h('div', { class: 'xc-callout xc-callout--warn', role: 'alert' }, h('div', null, s.error || '没有登录成功，请重试。'),
+      return h('div', { class: 'xc-callout xc-callout--warn', role: 'alert', dataset: { part: 'signin', enter: '' } }, h('div', null, s.error || '没有登录成功，请重试。'),
         h('div', { class: 'xc-callout__end' }, act('知道了', 'stop_card_signin', 'signin-ok'),
           old ? act('先用原来的方式上号', 'set_exclusive_current', 'signin-old', { id: old.id }) : null));
     }
     const email = list.length > 1 && s.id !== viewed && list.find((a) => a.id === s.id)?.email;
-    return h('div', { class: 'xc-callout' + (s.ask ? ' xc-callout--warn' : ''), role: 'status' },
+    return h('div', { class: 'xc-callout' + (s.ask ? ' xc-callout--warn' : ''), role: 'status', dataset: { part: 'signin', enter: '' } },
       h('div', { class: 'xc-callout__head' }, s.ask ? null : spinner(), h('strong', null, s.step || '正在登录'), email ? h('small', null, email) : null),
       s.note ? h('div', null, s.note) : null,
       s.phase === 'window' ? h('div', { class: 'xc-callout__end' }, act('显示登录窗口', 'show_card_signin', 'signin-show')) : null);

@@ -86,7 +86,8 @@ async function page(name, respond = () => undefined) {
   });
   const emit = (event, data) => (events[event] || []).forEach(fn => fn({ data }));
   const ui = moduleURL(source('ui.js').replace("import { Call, Clipboard, Events } from '/wails/runtime.js';",
-    'const {Call, Clipboard, Events} = window;').replace("'./notices.js'", JSON.stringify(moduleURL(source('notices.js')))) + '\n//' + ++instance);
+    'const {Call, Clipboard, Events} = window;')
+    .replace("'./motion.js'", JSON.stringify(new URL('../../../web/motion.js', import.meta.url).href)).replace("'./notices.js'", JSON.stringify(moduleURL(source('notices.js')))) + '\n//' + ++instance);
   const shared = await import(ui);
   let app;
   if (name) {

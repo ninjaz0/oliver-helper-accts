@@ -943,14 +943,14 @@ tbody tr:hover td {
   border-radius: 99px;
   overflow: hidden;
   color: var(--brand);
+  transition: color var(--dur-3) var(--ease-standard);
 }
 .quota-row .meter {
   flex: 1;
 }
 .meter::-webkit-progress-bar { background: #eceef2; border-radius: 99px; }
-.meter::-webkit-progress-value { background: currentColor; border-radius: 99px;
-  transition: width var(--dur-3) var(--ease-standard), background-color var(--dur-3) var(--ease-standard); }
-.meter::-moz-progress-bar { background: currentColor; border-radius: 99px; transition: width var(--dur-3) var(--ease-standard); }
+.meter::-webkit-progress-value { background: currentColor; border-radius: 99px; }
+.meter::-moz-progress-bar { background: currentColor; border-radius: 99px; }
 .meter--brand { color: var(--brand); }
 .meter--success { color: var(--success); }
 .meter--warn { color: #d97706; }

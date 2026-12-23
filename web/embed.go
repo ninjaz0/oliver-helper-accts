@@ -11,3 +11,8 @@ var Assets embed.FS
 //
 //go:embed tokens.css
 var TokensCSS []byte
+
+// MotionJS is the one implementation of motion, shared in the same way.
+//
+//go:embed motion.js
+var MotionJS []byte

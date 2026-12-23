@@ -34,6 +34,27 @@ export function tick(el, was, now) {
   return animate(el, [{ opacity: 0, transform: `translateY(${up ? 6 : -6}px)` }, { opacity: 1, transform: 'none' }], 2);
 }
 
+/**
+ * A meter moves to its new value. The value itself is moved, since engines
+ * disagree about transitions inside a progress element, and so a meter that is
+ * drawn anew on the way can go on from there.
+ */
+export function slide(bar, from, to) {
+  const { duration } = still() ? { duration: 0 } : timing(3);
+  if (!duration || from === to) { bar.value = to; return; }
+  const start = performance.now(), run = slidesOf.get(bar)?.run + 1 || 1;
+  slidesOf.set(bar, { run, to });
+  bar.value = from;
+  requestAnimationFrame(function step(now) {
+    if (slidesOf.get(bar)?.run !== run) return;
+    const t = Math.min(1, Math.max(0, now - start) / duration);
+    bar.value = from + (to - from) * (1 - (1 - t) ** 3); // close to --ease-standard
+    if (t < 1 && bar.isConnected) requestAnimationFrame(step);
+    else { bar.value = to; slidesOf.delete(bar); }
+  });
+}
+const slidesOf = new WeakMap();
+
 /** Runs change, then lets everything that kept its key slide to its new place. */
 export function flip(root, change, selector = '[data-key]') {
   const items = () => still() ? [] : [...root.querySelectorAll(selector)].slice(0, 80);
@@ -66,12 +87,19 @@ const alike = (a, b) => a.nodeType === b.nodeType && (a.nodeType !== 1 ||
 function patchElement(el, next) {
   if (el.dataset?.busy) return;
   const field = el.nodeName === 'INPUT' || el.nodeName === 'TEXTAREA';
+  const level = el.nodeName === 'PROGRESS' ? el.value : null;
   const was = field ? el.defaultChecked : el.nodeName === 'SELECT' ? chosen(el) : null;
   for (const { name } of [...el.attributes]) {
     if (!next.hasAttribute(name) && !(name === 'open' && el.nodeName === 'DETAILS')) el.removeAttribute(name);
   }
   for (const { name, value } of [...next.attributes]) {
     if (el.getAttribute(name) !== value && !(name === 'open' && el.nodeName === 'DETAILS')) el.setAttribute(name, value);
+  }
+  if (level !== null) {
+    // Setting the attribute has set the value. The same goal keeps moving.
+    if (slidesOf.get(el)?.to === next.value) el.value = level;
+    else slide(el, level, next.value);
+    return;
   }
   if (el.nodeName === 'TEXTAREA') {
     if (el.defaultValue !== next.defaultValue) el.defaultValue = next.defaultValue;
@@ -224,8 +252,9 @@ export function startMotion() {
 // ---------- elements that are built anew (desktop client) ----------
 
 const look = (el) => {
-  const s = getComputedStyle(el);
-  return { el, bg: s.backgroundColor, ink: s.color, text: el.textContent, icon: el.querySelector('use')?.getAttribute('href') };
+  const s = getComputedStyle(el), bar = 'bar' in el.dataset; // a progress line made of a box
+  return { el, bg: s.backgroundColor, ink: s.color, text: el.textContent, state: el.className + !!el.disabled,
+    width: bar && s.width, icon: el.querySelector('use')?.getAttribute('href') };
 };
 
 /**
@@ -244,18 +273,18 @@ export function carry(root, draw) {
     if (!was) { if (filled && 'enter' in el.dataset) enter(el); continue; }
     if (was.el === el) continue;
     const now = look(el);
-    if (was.bg !== now.bg || was.ink !== now.ink) {
+    // The same state in another colour is only the pointer, which comes back.
+    if (was.state !== now.state && (was.bg !== now.bg || was.ink !== now.ink)) {
       animate(el, [{ backgroundColor: was.bg, color: was.ink }, { backgroundColor: now.bg, color: now.ink }], 2, 'standard');
     }
-    if (was.icon !== now.icon) pop(el.querySelector('svg'));
+    if (now.width && was.width !== now.width) animate(el, [{ width: was.width }, { width: now.width }], 3, 'standard');
+    const icon = was.icon !== now.icon && el.querySelector('svg');
+    if (icon) (icon.classList.contains('spinner') ? refresh : pop)(icon);
     else if (was.text !== now.text && 'part' in el.dataset) refresh(el);
   }
   for (const bar of root.querySelectorAll('progress[data-bar]')) {
-    const from = bars.get(bar.dataset.bar), to = bar.value;
-    if (from === undefined || from === to) continue;
-    bar.value = from;
-    void bar.offsetWidth;
-    bar.value = to;
+    const from = bars.get(bar.dataset.bar);
+    if (from !== undefined) slide(bar, from, bar.value);
   }
   return result;
 }

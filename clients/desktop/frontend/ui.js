@@ -2,6 +2,9 @@
 // Every user-visible business string comes from Go (view.go / update_state); this
 // module only maps fields to components (docs/desktop-ui-design.md §0.1).
 import { Call, Clipboard, Events } from '/wails/runtime.js';
+import { carry, enter, pop, refresh } from './motion.js';
+
+export { carry, enter, pop, refresh };
 
 const BRIDGE = 'main.Bridge.Call';
 const SVGNS = 'http://www.w3.org/2000/svg';
@@ -144,11 +147,51 @@ export function reconcile(parent, nodes) {
   });
 }
 
-/** Rebuilds a region and restores focus to the element with the same data-fkey. */
+// A press takes a moment. A redraw in the middle of it would take the button
+// away and the click with it, so it waits until the finger is up.
+let pressed = false;
+const afterPress = new Set();
+function released() {
+  if (!pressed) return;
+  pressed = false;
+  setTimeout(() => {
+    const list = [...afterPress];
+    afterPress.clear();
+    for (const fn of list) fn();
+  });
+}
+document.addEventListener('pointerdown', (e) => { pressed = !!e.target.closest?.('button'); }, true);
+for (const name of ['pointerup', 'pointercancel']) document.addEventListener(name, released, true);
+globalThis.window?.addEventListener?.('blur', released);
+
+/** Whether draw has to wait for the end of a press. It is then called by itself. */
+export function pressing(draw) {
+  if (pressed) afterPress.add(draw);
+  return pressed;
+}
+
+/** The first press of a button that destroys something only asks, and forgets the question soon. */
+export function sure(b, question) {
+  if (b.dataset.sure) return true;
+  const text = b.textContent;
+  const forget = () => {
+    clearTimeout(timer);
+    delete b.dataset.sure;
+    if (b.isConnected && !b.disabled) b.textContent = text;
+  };
+  const timer = setTimeout(forget, 4000);
+  b.addEventListener('blur', forget, { once: true });
+  b.dataset.sure = 'yes';
+  b.textContent = question;
+  return false;
+}
+
+/** Rebuilds a region, restores focus to the element with the same data-fkey and
+ * lets what is still there go on from how it looked. */
 export function preserveFocus(container, fn) {
   const a = document.activeElement;
   const key = a && container.contains(a) ? a.dataset.fkey : undefined;
-  fn();
+  carry(container, fn);
   if (key && !container.contains(document.activeElement)) {
     const next = container.querySelector(`[data-fkey="${CSS.escape(key)}"]`);
     if (next && !next.disabled) next.focus({ preventScroll: true });
@@ -222,7 +265,7 @@ export function actionBusyLabel(a) {
 
 export function statusPill(view) {
   const tone = (view && view.pillTone) || 'idle';
-  return h('span', { class: `pill pill--${tone}`, role: 'status' },
+  return h('span', { class: `pill pill--${tone}`, role: 'status', dataset: { part: 'pill' } },
     h('span', { class: 'pill__dot', 'aria-hidden': 'true' }),
     (view && view.statusText) || '未登录');
 }
@@ -232,7 +275,7 @@ export function budgetRows(view) {
     h('div', { class: 'personal-budget__head' },
       h('span', { class: 'ellipsis', title: b.name }, b.name),
       h('span', { class: 'personal-budget__balance' }, b.balance)),
-    b.percent >= 0 ? h('progress', { max: 100, value: b.percent, 'aria-label': b.detail }) : null,
+    b.percent >= 0 ? h('progress', { max: 100, value: b.percent, 'aria-label': b.detail, dataset: { bar: b.name } }) : null,
     h('div', {}, b.detail),
     b.footnote ? h('div', { class: 'personal-budget__time' }, b.footnote) : null,
   ));
@@ -427,7 +470,10 @@ export function renderNoticeSlot(slot, list, page, handlers) {
     role: tone === 'danger' || tone === 'warn' ? 'alert' : 'status',
   }, n.stepper ? null : icon(n.icon || 'info', 'notice__icon'), body, end.childNodes.length ? end : null);
   preserveFocus(inner, () => fill(inner, el));
-  if (inner.noticeContent !== content) inner.scrollTop = 0;
+  if (inner.noticeContent !== content) {
+    inner.scrollTop = 0;
+    if (slot.classList.contains('is-open')) refresh(el);
+  }
   inner.noticeContent = content;
   if (!slot.classList.contains('is-open')) {
     void slot.offsetHeight; // start the expand transition from 0fr
@@ -483,7 +529,7 @@ export function renderUpdateBar(bar, u, handlers) {
 }
 
 export function progressLine(u) {
-  const p = h('div', { class: 'update-bar__progress', role: 'progressbar', 'aria-label': u.stageText || '更新进度' });
+  const p = h('div', { class: 'update-bar__progress', role: 'progressbar', 'aria-label': u.stageText || '更新进度', dataset: { part: 'progress', bar: 'update' } });
   if (u.determinate) {
     const pct = Math.max(0, Math.min(100, Number(u.percent) || 0));
     p.style.setProperty('--p', pct + '%');
@@ -1345,16 +1391,15 @@ export function confirmationKey(snap, item) {
     v?.primaryActions?.map(a => [a.id, a.disabled, a.confirm]), target?.source, target?.targetId]);
 }
 
+/** Which account a question is about, by the names the list shows. */
 export function accountSummary(snap, item) {
-  const mask = text => text ? Array.from(text)[0] + '•••' + (text.length > 4 ? text.slice(-2) : '') : '未选择';
-  const source = snap?.view?.switcherItems?.find(i => i.isActive);
-  return '当前账号 ' + mask(source?.title || snap?.view?.installedEmail || snap?.config?.username) +
-    (snap?.view?.hasActiveLease ? '（租约 ' + mask(snap.grant?.grantId) + '）' : '') +
-    (item ? ' → ' + (item.source === 'cloud' ? '云端 ' : '本机 ') + mask(item.title) : '');
+  const current = snap?.view?.switcherItems?.find(i => i.isActive)?.title || snap?.view?.installedEmail || snap?.config?.username;
+  if (item) return (current ? '从 ' + current + ' ' : '') + '切换到 ' + item.title;
+  return current ? '当前账号 ' + current : '当前没有使用账号';
 }
 
 /** What leaving the account in use means for it, for a confirmation. */
-export const leaveNote = v => v?.hasActiveLease ? '将先归还当前租约。' :
+export const leaveNote = v => v?.hasActiveLease ? '将先归还当前账号。' :
   v?.hasActiveRental ? '当前账号会空出来，之后可能被别人租用。' : '';
 
 export function reportButton(title, category, loginSite) {

@@ -1,5 +1,6 @@
 // popover.js — tray popover (docs/desktop-ui-design.md §6.1).
 import {
+  carry, pressing,
   h, fill, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, leaveNote, reconcile, setDrawer, preserveFocus, spinner,
   statusPill, budgetRows, accountRow, groupHeader, swapChip, confirmDrawer, swapDrawer,
   NoticeQueue, noticeSlot, renderNoticeSlot, renderUpdateBar,
@@ -91,6 +92,7 @@ const loading = h('div', { class: 'pop-loading', 'aria-label': '正在加载' },
 // ---------- rendering ----------
 
 function render() {
+  if (pressing(render)) return;
   const snap = session.snap;
   const v = session.view;
   const lc = lifecycleOf(v);
@@ -131,7 +133,7 @@ function render() {
     ? { text: accountSummary(snap) + '。将停止本机托管并尝试恢复原登录。' + leaveNote(v), confirmLabel: '确认停止' }
     : { text: accountSummary(snap) + '。将上传最新凭据并恢复原登录。', confirmLabel: '确认归还' });
   switchDrawer.render({ text: accountSummary(snap, S.drawer?.item) +
-    '。' + (leaveNote(v) || '确认切换？'), confirmLabel: v?.hasActiveLease ? '归还并切换' : '确认切换' });
+    '。' + leaveNote(v), confirmLabel: v?.hasActiveLease ? '归还并切换' : '确认切换' });
   swap.render();
   if (S.drawer) slot.inert = true;
 }
@@ -157,13 +159,13 @@ function renderHead(v) {
   const title = v ? v.headerTitle : 'Oliver ACCTS';
   const sub = v ? v.headerSubtitle : '';
   const pillView = v || { statusText: '连接中', pillTone: 'busy' };
-  fill(head,
+  carry(head, () => fill(head,
     brand(24),
     h('div', { class: 'pop-head__text' },
       h('div', { class: 'pop-head__title', title }, title),
       sub ? h('div', { class: 'pop-head__sub', title: sub }, sub) : null),
     statusPill(pillView),
-  );
+  ));
 }
 
 function rowsFor(items, v, listEl) {

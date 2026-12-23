@@ -1,5 +1,5 @@
 // login.js — login window (docs/desktop-ui-design.md §6.3).
-import { reportButton, icon, brand, spinner, call, onWindow, createSession, installGuards, finishBoot } from './ui.js';
+import { pop, reportButton, icon, brand, spinner, call, onWindow, createSession, installGuards, finishBoot } from './ui.js';
 
 const $ = (id) => document.getElementById(id);
 const form = $('form');
@@ -90,11 +90,13 @@ function setBusy(on) {
 function setReveal(show) {
   clearTimeout(timer);
   if (show) timer = setTimeout(() => setReveal(false), 15000);
+  const changed = (pass.type === 'text') !== show;
   pass.type = show ? 'text' : 'password';
   const label = show ? '隐藏密码' : '显示密码';
   eye.setAttribute('aria-label', label);
   eye.title = label;
   eye.replaceChildren(icon(show ? 'eye-off' : 'eye'));
+  if (changed) pop(eye.firstElementChild);
 }
 
 function clearRound() {

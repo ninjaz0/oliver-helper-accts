@@ -48,12 +48,13 @@ func securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
-// assetHandler serves the embedded frontend plus /tokens.css straight from
-// web.TokensCSS, so the web console and the desktop app share one token file. It is
+// assetHandler serves the embedded frontend plus /tokens.css and /motion.js straight
+// from the web package, so the web pages and the desktop app share one file each. It is
 // served through Wails' in-process asset server: no TCP listener is ever opened.
 type assetHandler struct {
 	files  fs.FS
 	tokens []byte
+	motion []byte
 }
 
 func newAssetHandler() http.Handler {
@@ -61,7 +62,7 @@ func newAssetHandler() http.Handler {
 	if err != nil {
 		panic(err) // the embed pattern guarantees the directory exists
 	}
-	return securityHeaders(&assetHandler{files: sub, tokens: web.TokensCSS})
+	return securityHeaders(&assetHandler{files: sub, tokens: web.TokensCSS, motion: web.MotionJS})
 }
 
 func (a *assetHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -75,6 +76,8 @@ func (a *assetHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var ctype string
 	if name == "tokens.css" {
 		body, ctype = a.tokens, "text/css; charset=utf-8"
+	} else if name == "motion.js" {
+		body, ctype = a.motion, "text/javascript; charset=utf-8"
 	} else if t, ok := servedFiles[name]; ok {
 		b, err := fs.ReadFile(a.files, name)
 		if err != nil {

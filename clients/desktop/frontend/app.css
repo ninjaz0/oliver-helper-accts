@@ -55,6 +55,8 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes pulse { 0%, 100% { opacity: 1 } 50% { opacity: .35 } }
 @keyframes flow { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+@keyframes appear { from { opacity: 0; transform: translateY(-4px); } }
+@keyframes fade-in { from { opacity: 0; } }
 @keyframes sweep { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
 
 /* ---------- 3.1 品牌 ---------- */
@@ -173,6 +175,9 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
   font: var(--fw-medium) var(--fs-label)/var(--lh-label) var(--font-sans); white-space: nowrap;
 }
 .pill__dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ink-3); }
+/* 整块出现时说明从哪来。容器一直在，重画里面的内容不会重播 */
+.life-panel, .crash-banner, .update-bar { animation: appear var(--dur-2) var(--ease-decel); }
+.is-booting .life-panel, .is-booting .crash-banner, .is-booting .update-bar { animation: none; }
 .pill--ok .pill__dot { background: var(--success); }
 .pill--busy .pill__dot { background: var(--accent-ink); animation: pulse 1.2s ease-in-out infinite; }
 .pill--idle .pill__dot { background: var(--ink-3); }
@@ -348,11 +353,13 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
 .btn--secondary:active { background: var(--surface-3); }
 .btn--tonal { background: var(--surface-2); color: var(--ink-1); }
 .btn--tonal:hover { background: var(--surface-3); }
+.btn--tonal:active { background: var(--state-press); }
 .btn--ghost { background: transparent; color: var(--ink-2); }
 .btn--ghost:hover { background: var(--state-hover); color: var(--ink-1); }
 .btn--ghost:active { background: var(--state-press); }
 .btn--danger { background: var(--danger-fill); color: #FFFFFF; }
 .btn--danger:hover { background: var(--danger-fill-hover); }
+.btn--danger:active { background: #991B1B; }
 .btn--danger-ghost { background: transparent; color: var(--danger-ink); }
 .btn--danger-ghost:hover { background: var(--danger-container); }
 .btn--link { color: var(--accent-ink); }
@@ -408,6 +415,7 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
               border-radius: var(--r-sm); background: transparent; color: var(--ink-1); text-align: left;
               font: var(--fw-regular) var(--fs-body)/var(--lh-body) var(--font-sans); white-space: nowrap; }
 .menu__item:hover, .menu__item.is-hl, .menu__item:focus-visible { background: var(--surface-2); outline: none; }
+.menu__item:active { background: var(--surface-3); }
 .menu__item.is-danger { color: var(--danger-ink); }
 .menu__item.is-danger:hover, .menu__item.is-danger.is-hl, .menu__item.is-danger:focus-visible { background: var(--danger-container); }
 .menu__sep { flex: none; height: 1px; background: var(--hairline); margin: 4px 6px; }
@@ -418,7 +426,7 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
 .input { height: var(--h-lg); padding: 0 12px; border: 0; border-radius: var(--r-sm); width: 100%;
          background: var(--surface-2); color: var(--ink-1);
          font: var(--fw-regular) var(--fs-body)/var(--lh-body) var(--font-sans);
-         transition: background-color var(--dur-1), box-shadow var(--dur-1); }
+         transition: background-color var(--dur-1) var(--ease-standard), box-shadow var(--dur-1) var(--ease-standard); }
 .input::placeholder { color: var(--ink-3); }
 .input:hover { background: var(--surface-3); }
 .input:focus { background: var(--surface-1); box-shadow: 0 0 0 2px var(--accent-ink); outline: none; }
@@ -603,6 +611,7 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
 .login__error { margin-top: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
   font: var(--fw-regular) var(--fs-label)/var(--lh-label) var(--font-sans); color: var(--danger-ink); }
 .login__error:empty { display: none; }
+.login__error > * { animation: appear var(--dur-2) var(--ease-decel); }
 .login__error > span { flex: 1 1 55%; overflow-wrap: anywhere; }
 .login__submit { flex: none; margin-top: 12px; }
 /* 需要填地址时，用图标的位置换出一行输入框 */
@@ -650,8 +659,10 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
 .xc-id { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
 .xc-pick { flex: 1 1 auto; min-width: 0; min-height: 32px; display: flex; align-items: center; gap: 7px;
            padding: 0 4px; margin-left: -4px; border: 0; border-radius: var(--r-sm); background: transparent;
-           color: var(--ink-1); font: var(--fw-semibold) 14px/20px var(--font-sans); text-align: left; }
+           color: var(--ink-1); font: var(--fw-semibold) 14px/20px var(--font-sans); text-align: left;
+           transition: background-color var(--dur-1) var(--ease-standard); }
 button.xc-pick:hover { background: var(--state-hover); }
+button.xc-pick:active { background: var(--state-press); }
 button.xc-pick:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: 0; }
 .xc-mail { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .xc-pick > .icon { color: var(--ink-2); }
@@ -669,6 +680,7 @@ button.xc-pick:focus-visible { outline: 2px solid var(--accent-ink); outline-off
 .xc-ring b { font-weight: inherit; }
 .xc-ring svg { position: absolute; inset: 0; transform: rotate(-90deg); fill: none; stroke: currentColor; stroke-width: 2.6; stroke-linecap: round; }
 .xc-ring__track { opacity: .14; }
+.xc-ring__arc { transition: stroke-dashoffset 250ms linear; }  /* 和 250ms 一次的计时同步，走得连续 */
 .xc-callout { padding: 10px 12px; border-radius: var(--r-sm); background: var(--surface-2); color: var(--ink-1);
               font: var(--fw-regular) var(--fs-label)/18px var(--font-sans); overflow-wrap: anywhere; }
 .xc-callout--warn { background: var(--warn-container); color: var(--warn-ink); }
@@ -702,7 +714,11 @@ button.xc-pick:focus-visible { outline: 2px solid var(--accent-ink); outline-off
 .popover { position: relative; width: min(336px, 100vw); overflow-y: auto; }
 .popover:has(.pop-confirm:not([hidden])) { min-height: 320px; }
 .pop-confirm { position: absolute; inset: 0; z-index: 5; background: var(--surface-1);
-  display: flex; flex-direction: column; justify-content: center; padding: 12px; }
+  display: flex; flex-direction: column; justify-content: center; padding: 12px;
+  /* 只变透明度，不影响量高度 */
+  animation: fade-in var(--dur-2) var(--ease-standard);
+  transition: opacity var(--dur-1) var(--ease-exit), display var(--dur-1) allow-discrete; }
+.pop-confirm[hidden] { opacity: 0; }
 .pop-confirm .drawer { transition: none; margin: 0; min-height: 0; }
 .pop-confirm .drawer__inner { overflow: auto; }
 .pop-confirm .drawer__panel { overflow-wrap: anywhere; }

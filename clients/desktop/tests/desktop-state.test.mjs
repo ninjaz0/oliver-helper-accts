@@ -4,7 +4,7 @@ import { test } from 'node:test';
 
 // Use the real session and a controllable Wails bridge. Neither a native
 // window nor a network connection is needed.
-globalThis.document = { documentElement: { dataset: {}, classList: { add() {} } } };
+globalThis.document = { addEventListener() {}, documentElement: { dataset: {}, classList: { add() {} } } };
 let respond;
 const events = new Map();
 globalThis.window = {
@@ -14,6 +14,7 @@ globalThis.window = {
 };
 const source = (await readFile(new URL('../frontend/ui.js', import.meta.url), 'utf8'))
   .replace("import { Call, Clipboard, Events } from '/wails/runtime.js';", 'const {Call, Clipboard, Events} = window;')
+  .replace("'./motion.js'", JSON.stringify(new URL('../../../web/motion.js', import.meta.url).href))
   .replace("export { NoticeQueue } from './notices.js';", '');
 const { createSession } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
 
