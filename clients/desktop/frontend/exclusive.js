@@ -455,10 +455,12 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
   // card did not say what a click interrupts, say it first.
   async function press(card, first, run) {
     if (asked) return;
-    const told = restarts(first), turn = epoch;
+    const told = restarts(first), installed = view?.installedEmail, wanted = view?.exclusiveCurrentId;
     asked = true;
     try { await refresh?.(); } catch (e) { onError(e.message); return; } finally { asked = false; }
-    if (busy || turn !== epoch || card.id !== viewed || accountsLocked(view) || signing() || running()) return;
+    // Each of these has redrawn the button. A window that lost the focus has not:
+    // the click still counts.
+    if (busy || installed !== view?.installedEmail || wanted !== view?.exclusiveCurrentId || card.id !== viewed || accountsLocked(view) || signing() || running()) return;
     if (!told && restarts(first)) redraw();
     else run();
   }

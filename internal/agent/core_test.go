@@ -130,11 +130,13 @@ func TestCoreInProcessRunCallSubscribe(t *testing.T) {
 		}
 	})
 	var selfCalls atomic.Int32
+	left := make(chan struct{}, 4)
 	var selfUnsub func()
 	selfUnsub = c.Subscribe(func(string, any) {
 		selfCalls.Add(1)
 		selfUnsub() // unsubscribe from inside fn
 		selfUnsub() // idempotent
+		left <- struct{}{}
 	})
 
 	raw, err := c.Call(context.Background(), "get_snapshot", nil)
@@ -160,6 +162,15 @@ func TestCoreInProcessRunCallSubscribe(t *testing.T) {
 		mu.Unlock()
 		if got != notify {
 			t.Fatalf("subscriber snapshot NotifyExpiry=%v want %v", got, notify)
+		}
+		if !notify {
+			// Every subscriber is served on its own. The next event comes only
+			// after this one has left, and must not reach it.
+			select {
+			case <-left:
+			case <-time.After(5 * time.Second):
+				t.Fatal("self-unsubscribing subscriber was not called")
+			}
 		}
 	}
 	if n := selfCalls.Load(); n != 1 {

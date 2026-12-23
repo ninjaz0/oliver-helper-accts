@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -450,5 +452,25 @@ func TestPresenceWriteFailureStillReturnsGrants(t *testing.T) {
 	state := f.call(t, "/agent/v1/state", nil, 200)
 	if grant, ok := state["grant"].(map[string]any); !ok || grant["id"] != g.ID {
 		t.Fatal("presence write hid the active grant")
+	}
+}
+
+// Clients since 0.7.0 let the person sign in again only after exactly this
+// answer, see deviceRevoked in internal/agent. Other words here would leave
+// revoked computers blocked that nobody can update.
+func TestAnswerToARevokedComputer(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	if _, err := f.store.RevokeDevice(f.device.ID, "", "", "platform"); err != nil {
+		t.Fatal(err)
+	}
+	r, err := f.client.Get(f.agent.URL + "/agent/v1/lease/return/receipt?grantId=g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Body.Close()
+	body, err := io.ReadAll(r.Body)
+	if err != nil || r.StatusCode != 401 || strings.TrimSpace(string(body)) != `{"error":"设备未登录或已被吊销"}` ||
+		r.Header.Get("Content-Type") != "application/json; charset=utf-8" || r.Header.Get("Cache-Control") != "no-store" {
+		t.Fatal(r.StatusCode, r.Header, string(body), err)
 	}
 }

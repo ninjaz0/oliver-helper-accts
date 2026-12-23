@@ -78,7 +78,8 @@ func (s *Server) requireDevice(w http.ResponseWriter, r *http.Request) (store.De
 }
 
 // Agents interpret 401 as positive proof of revocation, so nothing else may
-// answer with it.
+// answer with it. Since 0.7.0 they compare the whole answer, so its words and
+// headers stay as they are.
 func (s *Server) requireDeviceWithStatus(w http.ResponseWriter, r *http.Request, denied int) (store.Device, bool) {
 	token, ok := strings.CutPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ")
 	if token = strings.TrimSpace(token); !ok || token == "" {

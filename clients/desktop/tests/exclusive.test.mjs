@@ -610,6 +610,13 @@ test('cards that wait for something say so', async () => {
   assert.equal(ttl, 15000);
 });
 
+test('a click counts although the window loses the focus right after it', async () => {
+  const m = mount({ exclusiveAccounts: [plus()] }, { refresh: async () => { listeners.blur(); } });
+  await m.click('xc:login');
+  assert.deepEqual(m.ops, ['exclusive-login']);
+  listeners.focus();
+});
+
 test('a refresh can block the click or change which restart warning applies', async () => {
   for (const [before, after] of [
     [{}, { isReturnInFlight: true }],

@@ -1,8 +1,10 @@
 package agent
 
 import (
+	"compress/gzip"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -43,5 +45,27 @@ func TestRevocationNeedsSpecificAnswer(t *testing.T) {
 				t.Fatal("accepted an inconclusive reply")
 			}
 		})
+	}
+}
+
+// Something in between may write the headers its own way, or compress.
+func TestRevocationThroughAProxy(t *testing.T) {
+	for _, h := range [][2]string{{"application/json; charset=utf-8", "no-store"}, {"application/json;charset=UTF-8", "private, no-store"}, {"application/json", "no-store"}} {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", h[0])
+			w.Header().Set("Cache-Control", h[1])
+			if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+				t.Error("does not ask for compression any more")
+			}
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(401)
+			z := gzip.NewWriter(w)
+			_, _ = z.Write([]byte(`{"error":"设备未登录或已被吊销"}` + "\n"))
+			_ = z.Close()
+		}))
+		if !ReportsTo(t, ts.URL).deviceRevoked(t.Context(), "g") {
+			t.Error("missed", h)
+		}
+		ts.Close()
 	}
 }
