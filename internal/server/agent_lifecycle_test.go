@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,7 +26,7 @@ func dialV2(t *testing.T, f *gatewayFixture) *lifecycleClient {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	t.Cleanup(cancel)
-	conn, _, err := websocket.Dial(ctx, f.agent.URL+"/agent/v2/stream", &websocket.DialOptions{HTTPClient: f.client})
+	conn, _, err := websocket.Dial(ctx, f.agent.URL+"/agent/v2/stream", &websocket.DialOptions{HTTPClient: f.client, HTTPHeader: http.Header{buildHeader: {"700"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +79,7 @@ func TestV2PermanentShareAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = f.store.UpdateTenant(f.device.TenantID, store.TenantInput{Name: "Gateway", Status: "active", MaxDevices: 3, PoolIDs: []string{pool}}, "platform"); err != nil {
+	if err = f.store.UpdateTenant(f.device.TenantID, store.TenantInput{Name: "Gateway", Status: "active", MaxDevices: 3, Pools: []store.TenantPoolInput{{PoolID: pool}}}, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	g, _, err := f.store.CreateShareGrantTerm(a, f.device.ID, f.device.TenantID, store.GrantTerm{FollowPoolExpiry: true}, "tenant")

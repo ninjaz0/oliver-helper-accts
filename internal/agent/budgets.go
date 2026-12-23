@@ -121,7 +121,7 @@ func (c *Core) beginBudgetWait(s *v2Stream) {
 // Restore the exact prior user's hosting intent. Do not turn a manual login,
 // a fresh budget period or a different pool into permission to start.
 func (c *Core) resumeBudget(ctx context.Context) {
-	if c.LegacyV1 || !c.opMu.TryLock() {
+	if !c.opMu.TryLock() {
 		return
 	}
 	defer c.opMu.Unlock()
@@ -212,7 +212,7 @@ func (c *Core) budgetCleanupStatus(task budgetCleanup, d *Daemon) string {
 }
 
 func (c *Core) acknowledgeBudgetCleanup(ctx context.Context) {
-	if c.LegacyV1 || ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return
 	}
 	c.mu.Lock()

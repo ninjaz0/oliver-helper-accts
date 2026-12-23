@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { resolveDownloadTargets } from '../download.js';
 
 const sha256 = 'f'.repeat(64);
-const artifact = filename => ({ filename, size: 20, sha256, url: '/downloads/latest.dmg' });
+const artifact = filename => ({ filename, size: 20, sha256, url: '/downloads/' + filename });
 const manifest = { version: '1.2.0', dmg: artifact('Mac-v1.dmg'),
   windows: { amd64: artifact('v1-x64.msi'), arm64: artifact('v1-arm.zip') } };
 

@@ -191,6 +191,38 @@ func (s *UpdateSource) getWith(ctx context.Context, hc *http.Client, path string
 	return raw, nil
 }
 
+// InstallerURL resolves a manual download for the browser. Automatic installation
+// uses the signed release only.
+func (s *UpdateSource) InstallerURL(ctx context.Context) (string, error) {
+	raw, err := s.getWith(ctx, s.client, "/api/releases/latest", update.MaxManifestBytes)
+	if err != nil {
+		return "", err
+	}
+	var m update.ReleaseManifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return "", err
+	}
+	if err := m.Validate(); err != nil {
+		return "", err
+	}
+	switch s.GOOS {
+	case "darwin":
+		if m.DMG != nil {
+			return s.resolve(m.DMG.URL)
+		}
+	case "windows":
+		if w := m.Windows; w != nil {
+			if s.GOARCH == "amd64" && w.AMD64 != nil {
+				return s.resolve(w.AMD64.URL)
+			}
+			if s.GOARCH == "arm64" && w.ARM64 != nil {
+				return s.resolve(w.ARM64.URL)
+			}
+		}
+	}
+	return "", update.ErrInvalidManifest
+}
+
 // Release fetches the signed description of one build.
 func (s *UpdateSource) Release(ctx context.Context, build int) (*update.Release, error) {
 	if len(s.keys) == 0 {

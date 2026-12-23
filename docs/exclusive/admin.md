@@ -24,7 +24,7 @@
 | 列表显示 | 含义和处理 |
 | --- | --- |
 | 未登录过 | 还没有电脑登录过。能否登录要到用户第一次上号才知道 |
-| 登录异常 | OpenAI 没有接受这个账号，下面写着原因。第一次登录就不能用的，商店订单会自动换一张。用过之后被停用、邮箱不存在或掉订阅的，订单转「售后中」，在订单里补发或退款；要恢复原账号就点「修改资料」保存。手动分配的账号没有订单，服务期不会暂停 |
+| 登录异常 | OpenAI 没有接受这个账号，下面写着原因。第一次登录就不能用的，商店订单会自动换一张。用过之后被停用、邮箱不存在或掉订阅的，订单转「售后中」，从确认停用的那一刻起暂停计时，在订单里补发或退款，之前用不了的时间可视情况给用户补余额；要恢复原账号就点「修改资料」保存。手动分配的账号没有订单，服务期不会暂停 |
 | N 台电脑需重新登录 | 这些电脑上的登录失效了，用户再点一次「一键上号」即可 |
 | 已暂停计时 | 同一张订单第二次遇到坏账号，或用过的账号失效了，剩余时间已冻结。改正资料后，用户登录成功时继续计时 |
 | 需重新授权 | 已交付，但这个用户不在新方式里，服务器也没有登录。请授权，或把用户勾选为内测用户 |
@@ -132,12 +132,11 @@ OpenAI 改了登录页、自动填写停住时，在「登录方式 → 登录�
 | `POST /api/admin/exclusive/{id}/pkce/complete` | 提交 `flowId` 和完整 `callbackUrl`，最大 16 KiB。202 表示受理，请查询终态。 |
 | `GET /api/accounts/login/flows/{flowId}` | 两种方式共用。`completed` 表示已保存，额度和归属以原卡最新状态为准。详见[查询、替换与取消](../api.md#账号授权进度)。 |
 | `POST /api/admin/exclusive/{id}/authorize` | 返回 `flowId`、`userCode`、`verificationUrl`、`intervalSec`、`expiresAt`。仅允许待授权或需重新授权的记录。 |
-| `GET /api/accounts/login/device/{flowId}` | 仅发起会话可查询。`completed` 表示授权已保存，是否能分配以最新卡片为准。 |
-| `POST /api/accounts/login/device/{flowId}/cancel` | 取消仍在等待确认的授权，不删除已保存的账号。已进入交换阶段的授权可能完成，请刷新列表核对。 |
+| `GET /api/accounts/login/flows/{flowId}` | 仅发起会话可查询。`completed` 表示授权已保存，是否能分配以最新卡片为准。 |
+| `POST /api/accounts/login/flows/{flowId}/cancel` | 取消仍在等待确认的授权，不删除已保存的账号。已进入交换阶段的授权可能完成，请刷新列表核对。 |
 | `POST /api/admin/exclusive/{id}/check` | 发起额度核验，返回更新后的卡片。请求成功后仍需检查 `canAssign`、`status` 和 `quotaError`。 |
-| `POST /api/admin/exclusive/{id}/assign` | 提交 `tenantId`。重复提交给同一仍合格的有效归属返回 `{ok:true}`。409 的 `code` 为 `tenant_ineligible`（改选用户）、`already_assigned`（核对归属）或 `not_assignable`（未授权、需重新授权或正在续签）。旧页面附带的 `sampleId` 会被忽略。 |
+| `POST /api/admin/exclusive/{id}/assign` | 提交 `tenantId`。重复提交给同一仍合格的有效归属返回 `{ok:true}`。409 的 `code` 为 `tenant_ineligible`（改选用户）、`already_assigned`（核对归属）或 `not_assignable`（未授权、需重新授权或正在续签）。 |
 | `GET /api/accounts/{id}/deletion`、`POST /api/accounts/{id}/deletion` | [预览和确认删除](../api.md#删除托管账号)，也可处理正在使用的卡。 |
-| `DELETE /api/admin/exclusive/{id}/draft` | 旧版入口，只允许移除从未完成授权的记录。 |
 
 `GET /api/state` 的可选数组 `exclusiveAccounts` 包含 `id`、`email`、`planType`、`tenantId`、`endsAt`、`status` 等字段。可选 `quota` 按窗口提供 `seconds`、`remaining` 和可选 `resetAt`。缺失时不能推断剩余额度。`quotaUpdatedAt` 是最后一次成功取数的时间。`quotaError` 表示当前读数的问题。`createdAt`、`canDiscard`、`canAssign`、`sampleId` 仅提供给管理员。`endsAt` 为空表示库存中的卡尚未计时，或已交付的卡暂停计时。`serviceDays` 是交付后的天数。管理员另收到 `verifiedAt`（首次登录成功时间）、`fault`、`faultAt`、`loginNote`（异常原因）、`hasInbox`、`serverLogin`（`active`、`expired`、`broken` 或省略）和 `logins`（各台电脑的登录，不含任何令牌），快照顶层有 `clientLogin`。用户只能看到 `status` 为 `fault`，看不到原因。门户按 `tenants[].userKind` 区分用户类型。`hasExclusiveHistory` 仅保留历史标记。两种会话均可使用[当前账号与自动换号接口](../api.md#独享当前账号与自动换号)。
 

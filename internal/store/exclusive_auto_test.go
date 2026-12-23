@@ -99,9 +99,13 @@ func TestAutoDefaultForExistingOwners(t *testing.T) {
 	f.now = f.now.Add(time.Minute)
 	_, err = s.db.Exec(`UPDATE exclusive_accounts SET ends_at=? WHERE tenant_id=?`, s.Now().Unix(), lapsed)
 	exclusiveOK(t, err)
-	_, err = s.db.Exec(`ALTER TABLE tenants DROP COLUMN exclusive_auto_chosen`)
+	_, err = s.db.Exec(`UPDATE tenants SET exclusive_auto_chosen=0`)
 	exclusiveOK(t, err)
-	exclusiveOK(t, s.initialize())
+	tx, err := s.db.Begin()
+	exclusiveOK(t, err)
+	defer tx.Rollback()
+	exclusiveOK(t, s.migrateExclusiveAuto(tx, s.Now().Unix()))
+	exclusiveOK(t, tx.Commit())
 	check := func() {
 		t.Helper()
 		f.wantAuto(untouched, true)
@@ -145,8 +149,8 @@ func TestCardInAftersaleIsNoSecondCard(t *testing.T) {
 	if auto() {
 		t.Fatal("counts a card that is out of use")
 	}
-	f.unseen("three", "plus")
-	f.buy(u, p, "")
+	exclusiveOK(t, f.st.EditExclusive(first, ExclusiveEdit{}, "platform"))
+	f.signIn(u, d, first, "b")
 	if !auto() {
 		t.Fatal("two cards work")
 	}

@@ -8,20 +8,15 @@ CREATE TABLE IF NOT EXISTS tenants (
     name TEXT UNIQUE NOT NULL,
     username TEXT NOT NULL DEFAULT '',
     password_hash TEXT NOT NULL DEFAULT '',
-    key_hash TEXT UNIQUE NOT NULL,
     key_version INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','suspended')),
     plan_name TEXT NOT NULL DEFAULT 'Standard',
     max_devices INTEGER NOT NULL DEFAULT 10 CHECK(max_devices >= 1),
     max_shared_grants INTEGER NOT NULL DEFAULT 10 CHECK(max_shared_grants >= 0),
     max_leases INTEGER NOT NULL DEFAULT 2 CHECK(max_leases >= 0),
-    -- Legacy column kept for compatibility; always 0. Expiry lives on tenant_pools.
-    expires_at INTEGER NOT NULL DEFAULT 0,
     user_kind TEXT NOT NULL DEFAULT 'pool' CHECK(user_kind IN ('exclusive','pool')),
     exclusive_auto_switch INTEGER NOT NULL DEFAULT 0,
     exclusive_auto_chosen INTEGER NOT NULL DEFAULT 0,
-    -- Retired: 0.5.0 shared one selection between all of a user's devices.
-    exclusive_current_id TEXT NOT NULL DEFAULT '',
     access_mode TEXT NOT NULL DEFAULT 'pool_free' CHECK(access_mode IN ('single','pool_free','pool_managed')),
     single_account_id TEXT NOT NULL DEFAULT '',
     current_account_id TEXT NOT NULL DEFAULT '',
@@ -337,8 +332,6 @@ CREATE TABLE IF NOT EXISTS exclusive_accounts (
     at_expires_at INTEGER NOT NULL DEFAULT 0,
     authorized_at INTEGER NOT NULL DEFAULT 0,
     needs_relogin INTEGER NOT NULL DEFAULT 0,
-    -- Retired: a saved login is enough to deliver a card.
-    login_verified INTEGER NOT NULL DEFAULT 0,
     quota_json TEXT NOT NULL DEFAULT '',
     quota_updated_at INTEGER NOT NULL DEFAULT 0,
     quota_error TEXT NOT NULL DEFAULT '',
@@ -346,6 +339,8 @@ CREATE TABLE IF NOT EXISTS exclusive_accounts (
     checked_at INTEGER NOT NULL DEFAULT 0,
     -- When a card in use has to be read again because it runs out. 0 for the usual time.
     quota_due_at INTEGER NOT NULL DEFAULT 0,
+    -- When the last check began, in milliseconds. Checks can end in another order.
+    quota_read_ms INTEGER NOT NULL DEFAULT 0,
     -- Service starts at delivery. Until then ends_at is a far-future placeholder.
     service_days INTEGER NOT NULL DEFAULT 28 CHECK(service_days>0),
     service_started_at INTEGER NOT NULL DEFAULT 0,

@@ -620,16 +620,6 @@ func (s *Store) updateAccountMetaTx(tx *sql.Tx, id, label, proxyURL, dispatchMod
 	return reconcilePoolGrantsTx(tx, "", id, now)
 }
 
-// DeleteAccount preserves the legacy idle-only contract. Active removal
-// requires the explicit, versioned preview and confirmation endpoints.
-func (s *Store) DeleteAccount(id, actor string) error {
-	if IsExclusiveID(id) {
-		return ErrNotFound
-	}
-	_, err := s.runAccountDeletion(id, actor, DeletionInput{}, legacyPoolDeletion)
-	return err
-}
-
 // CommitServerRefresh atomically saves a server-side token refresh using CAS on generation and refresh_owner='server'.
 func (s *Store) CommitServerRefresh(accountID string, expectedGen int64, bundle vault.TokenBundle, email, chatgptAccID, planType string, atExpiresAt int64, detail string) (int64, error) {
 	now := s.now().Unix()

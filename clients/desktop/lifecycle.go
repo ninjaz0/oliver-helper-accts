@@ -10,10 +10,8 @@ import (
 )
 
 type backgroundState struct {
-	LegacyStop bool `json:"legacyStop,omitempty"`
 	// Outdated: the background service is still the program of an earlier version.
 	Outdated            bool              `json:"outdated,omitempty"`
-	LegacyRetry         bool              `json:"legacyRetry,omitempty"`
 	Exit                *agent.ExitStatus `json:"exit,omitempty"`
 	RestoreFailed       bool              `json:"restoreFailed,omitempty"`
 	Kind                string            `json:"kind"`
@@ -69,9 +67,7 @@ func quitChoices(bg backgroundState, s agent.LocalSnapshot) quitOptions {
 		} else if s.Lifecycle.Intent == "stopped" {
 			q.Body = "托管已停用，仅退出界面不会更改系统后台设置。"
 		}
-		if bg.LegacyStop {
-			q.Body += "停止托管前请先升级后台组件。"
-		} else if !l.ReadOnly {
+		if !l.ReadOnly {
 			q.Options = append(q.Options, quitOption{"stop_and_quit", "停止托管并退出", "danger-ghost", false})
 		}
 		q.Options = append(q.Options, quitOption{"ui_only", "仅退出界面", "primary", true})
@@ -80,8 +76,6 @@ func quitChoices(bg backgroundState, s agent.LocalSnapshot) quitOptions {
 		q.Body = "退出将暂停托管。"
 		if l.State == "conflict" {
 			q.Body = "托管已暂停，本机冲突仍需处理。"
-		} else if l.PendingReturn != nil && bg.LegacyRetry {
-			q.Body += "归还前请先升级后台组件。"
 		} else if !l.ReadOnly && (l.PendingReturn != nil && l.PendingReturn.CanRetry || l.PendingReturn == nil && s.Grant.Mode == "lease") {
 			q.Options = append(q.Options, quitOption{"return_first", "先归还再退出", "danger-ghost", false})
 		}

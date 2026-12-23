@@ -99,20 +99,21 @@ func TestExclusiveAuthorizationToAssignment(t *testing.T) {
 	exclusiveRequest(t, f, "POST", root, session, body, 409)
 	exclusiveRequest(t, f, "POST", path+"/check", session, nil, 409)
 	exclusiveRequest(t, f, "POST", path+"/authorize", "other", nil, 403)
-	exclusiveRequest(t, f, "POST", path+"/assign", session, map[string]string{"sampleId": "x", "tenantId": f.device.TenantID}, 409)
+	exclusiveRequest(t, f, "POST", path+"/assign", session, map[string]string{"sampleId": "x", "tenantId": f.device.TenantID}, 400)
+	exclusiveRequest(t, f, "POST", path+"/assign", session, map[string]string{"tenantId": f.device.TenantID}, 409)
 	start := exclusiveRequest(t, f, "POST", path+"/authorize", session, nil, 200)
 	if start["userCode"] != "DEMO" {
 		t.Fatal("no code")
 	}
-	poll := "/api/accounts/login/device/" + start["flowId"].(string)
+	poll := "/api/accounts/login/flows/" + start["flowId"].(string)
 	exclusiveRequest(t, f, "GET", poll, "second-admin", nil, 404)
-	exclusiveRequest(t, f, "POST", poll+"/cancel", "second-admin", nil, 404)
+	exclusiveRequest(t, f, "POST", poll+"/cancel", "second-admin", map[string]any{}, 404)
 	for until := time.Now().Add(8 * time.Second); ; {
 		result := exclusiveRequest(t, f, "GET", poll, session, nil, 200)
 		if result["status"] == "completed" {
 			break
 		}
-		if result["status"] != "pending" || time.Now().After(until) {
+		if (result["status"] != "pending" && result["status"] != "completing") || time.Now().After(until) {
 			t.Fatalf("device flow %v %v", result["status"], result["error"])
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -122,7 +123,6 @@ func TestExclusiveAuthorizationToAssignment(t *testing.T) {
 		t.Fatal("an incomplete reading must not block a saved login", card.Status, err)
 	}
 	exclusiveRequest(t, f, "POST", path+"/authorize", session, nil, 409)
-	exclusiveRequest(t, f, "DELETE", path+"/draft", session, nil, 409)
 	checked := exclusiveRequest(t, f, "POST", path+"/check", session, nil, 200)
 	if checked["canAssign"] != true || auth.Load() != 1 || probes.Load() != 2 {
 		t.Fatal("quota-only retry triggered reauth or failed")
@@ -132,7 +132,7 @@ func TestExclusiveAuthorizationToAssignment(t *testing.T) {
 		t.Fatal(windows)
 	}
 	makeExclusiveOwner(t, f)
-	payload := map[string]any{"sampleId": checked["sampleId"], "tenantId": f.device.TenantID}
+	payload := map[string]any{"tenantId": f.device.TenantID}
 	exclusiveRequest(t, f, "POST", path+"/assign", "other", payload, 403)
 	exclusiveRequest(t, f, "POST", path+"/assign", session, payload, 200)
 	user := exclusiveRequest(t, f, "GET", "/api/state", "other", nil, 200)
@@ -264,8 +264,8 @@ func TestExclusiveDeviceCancellation(t *testing.T) {
 	id := exclusiveRequest(t, f, "POST", root, s, body, 201)["id"].(string)
 	p := root + "/" + id
 	start := exclusiveRequest(t, f, "POST", p+"/authorize", s, nil, 200)
-	poll := "/api/accounts/login/device/" + start["flowId"].(string)
-	exclusiveRequest(t, f, "POST", poll+"/cancel", s, nil, 200)
+	poll := "/api/accounts/login/flows/" + start["flowId"].(string)
+	exclusiveRequest(t, f, "POST", poll+"/cancel", s, map[string]any{}, 200)
 	if exclusiveRequest(t, f, "GET", poll, s, nil, 200)["status"] != "cancelled" {
 		t.Fatal("cancel failed")
 	}
@@ -274,8 +274,8 @@ func TestExclusiveDeviceCancellation(t *testing.T) {
 		t.Fatal("cancel dropped profile")
 	}
 	active := exclusiveRequest(t, f, "POST", p+"/authorize", s, nil, 200)
-	exclusiveRequest(t, f, "DELETE", p+"/draft", s, nil, 200)
-	if result := exclusiveRequest(t, f, "GET", "/api/accounts/login/device/"+active["flowId"].(string), s, nil, 200); result["status"] != "cancelled" {
+	confirmFixtureDeletion(t, f, id, s)
+	if result := exclusiveRequest(t, f, "GET", "/api/accounts/login/flows/"+active["flowId"].(string), s, nil, 200); result["status"] != "cancelled" {
 		t.Fatal("discarded profile still waiting for authorization")
 	}
 	exclusiveRequest(t, f, "POST", p+"/authorize", s, nil, 404)
@@ -387,7 +387,7 @@ func TestExclusiveChallengeInvalidatedDuringStart(t *testing.T) {
 			}
 			switch tc.name {
 			case "discard":
-				exclusiveRequest(t, f, "DELETE", path+"/draft", admin, nil, 200)
+				confirmFixtureDeletion(t, f, id, admin)
 			case "logout":
 				exclusiveRequest(t, f, "POST", "/api/auth/logout", admin, nil, 200)
 			case "expire":
@@ -440,7 +440,7 @@ func TestExclusiveAuthorizationRecoversAfterSessionEnds(t *testing.T) {
 		t.Fatal(err)
 	}
 	newStart := exclusiveRequest(t, f, "POST", path, next, nil, 200)
-	exclusiveRequest(t, f, "GET", "/api/accounts/login/device/"+start["flowId"].(string), next, nil, 404)
+	exclusiveRequest(t, f, "GET", "/api/accounts/login/flows/"+start["flowId"].(string), next, nil, 404)
 	exclusiveRequest(t, f, "POST", "/api/auth/logout", next, nil, 200)
 	f.flows.mu.Lock()
 	defer f.flows.mu.Unlock()
@@ -602,7 +602,7 @@ func TestExclusiveRotationKeepsLastGoodAssignedQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 	makeExclusiveOwner(t, f)
-	if err = f.store.AssignExclusive(id, f.device.TenantID, before.SampleID, "platform"); err != nil {
+	if err = f.store.AssignExclusive(id, f.device.TenantID, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(50 * time.Second)
@@ -657,11 +657,7 @@ func TestExclusivePreferencesPermissionsAndImmediateSwitch(t *testing.T) {
 		if ok, err := f.store.SaveExclusiveQuota(a, "pro", store.QuotaSnapshot{HasPrimaryWindow: true, PrimaryWindowSeconds: 604800, PrimaryUsedPercent: used}, "", false); err != nil || !ok {
 			t.Fatal(err)
 		}
-		a, err = f.store.Exclusive(id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = f.store.AssignExclusive(id, owner, a.SampleID, "platform"); err != nil {
+		if err = f.store.AssignExclusive(id, owner, "platform"); err != nil {
 			t.Fatal(err)
 		}
 		return id

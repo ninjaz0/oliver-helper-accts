@@ -184,7 +184,7 @@ func (g *signinGateway) must(err error) {
 func (g *signinGateway) sell(name string, days int64) string {
 	g.t.Helper()
 	id := g.stock(name, days)
-	g.must(g.db.AssignExclusive(id, g.tenant, "", "platform"))
+	g.must(g.db.AssignExclusive(id, g.tenant, "platform"))
 	return id
 }
 

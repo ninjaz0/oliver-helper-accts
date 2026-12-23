@@ -1,4 +1,3 @@
--- Installed after the legacy grants-table rebuild and budget migration.
 -- A draft exclusive card need not have a carrier in accounts.
 CREATE TABLE IF NOT EXISTS account_deletions (
     account_id TEXT PRIMARY KEY,

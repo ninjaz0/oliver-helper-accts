@@ -34,7 +34,7 @@ func (c *Core) followExclusive(ctx context.Context) {
 
 func (c *Core) followExclusiveLocked() {
 	c.mu.Lock()
-	ready := c.exclusive != nil && !c.LegacyV1 && c.isEnrolledLocked() && c.connectionState == "disconnected" && len(c.cloudGrants) == 1 &&
+	ready := c.exclusive != nil && c.isEnrolledLocked() && c.connectionState == "disconnected" && len(c.cloudGrants) == 1 &&
 		c.cloudGrants[0].Status == "active" && c.cloudGrants[0].Kind == store.GrantShare && c.cloudGrants[0].AccountID == c.exclusive.ExclusiveCurrentID
 	c.mu.Unlock()
 	if !ready || c.HostMode == "none" || c.allowChange("connect") != nil {

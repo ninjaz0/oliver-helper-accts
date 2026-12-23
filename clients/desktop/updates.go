@@ -106,7 +106,7 @@ type updateWorld interface {
 	stage(context.Context, *update.Release, func(agent.UpdateProgress)) (stagedUpdate, error)
 	// installBlock returns why the program cannot be replaced where it is, if so.
 	installBlock() string
-	downloadURL() string
+	downloadURL(context.Context) string
 	// handOver stops everything that uses the state on disk. It returns
 	// agent.ErrUpdateBusy while the person is in the middle of something.
 	handOver(ctx context.Context, r agent.UpdateRecord, force bool) error
@@ -378,9 +378,6 @@ func (u *updateController) ask(ctx context.Context, manual bool) error {
 		s.Available, s.Beta = due, p.Beta
 		s.Required = due && !refused && p.Required
 		s.CanSelfUpdate, s.BlockReason = wanted != 0 && block == "", block
-		if due {
-			s.DownloadURL = u.world.downloadURL()
-		}
 		switch {
 		case refused:
 			s.Phase, s.Updating, s.Error, s.StageText = updUndone, false, "", ""
@@ -440,7 +437,7 @@ func (u *updateController) follows(ctx context.Context, now bool) time.Duration 
 		wait := u.timing.retry[min(n.Fails-1, len(u.timing.retry)-1)] - u.now().Sub(l.At)
 		if wait > 0 && wait <= u.timing.every+u.timing.retry[len(u.timing.retry)-1] && !now {
 			if u.state().Phase != updFailed {
-				u.failed(p.Build, agent.UpdateFailsHere(errors.New(l.Reason)))
+				u.failed(ctx, p.Build, agent.UpdateFailsHere(errors.New(l.Reason)))
 			}
 			return wait
 		}
@@ -466,12 +463,12 @@ func (u *updateController) follows(ctx context.Context, now bool) time.Duration 
 	u.mu.Lock()
 	wait := u.timing.retry[min(u.failures, len(u.timing.retry)-1)]
 	u.mu.Unlock()
-	u.failed(p.Build, err)
+	u.failed(ctx, p.Build, err)
 	return wait
 }
 
 // failed remembers and shows why an attempt did not succeed.
-func (u *updateController) failed(build int, err error) {
+func (u *updateController) failed(ctx context.Context, build int, err error) {
 	here := errors.As(err, new(agent.UpdateHereError))
 	text := agent.UserErrorText(err.Error())
 	u.mu.Lock()
@@ -496,9 +493,10 @@ func (u *updateController) failed(build int, err error) {
 	if n.Since != old.Since || tell {
 		_ = n.Save(u.in.dir)
 	}
-	byHand := errors.Is(err, agent.ErrUpdateByHand)
+	byHand, download := errors.Is(err, agent.ErrUpdateByHand), u.world.downloadURL(ctx)
 	u.mutate(func(s *updateState) {
 		s.Phase, s.Updating, s.Percent, s.Determinate, s.StageText, s.Error = updFailed, false, 0, false, "", text
+		s.DownloadURL = download
 		if byHand {
 			s.CanSelfUpdate, s.BlockReason = false, text
 		}

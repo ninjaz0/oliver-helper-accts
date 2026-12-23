@@ -677,7 +677,7 @@ func TestUsageBreakdownDeletedEntitiesAndTenantLabels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 5, PoolIDs: []string{pool}}, "platform"); err != nil {
+	if err = e.store.UpdateTenant(e.tenant, store.TenantInput{Name: "UsageT1", MaxDevices: 5, MaxSharedGrants: 5, Pools: []store.TenantPoolInput{{PoolID: pool}}}, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	keepAcc, err := e.store.GetAccount(keep)
@@ -720,9 +720,9 @@ func TestUsageBreakdownDeletedEntitiesAndTenantLabels(t *testing.T) {
 	if _, _, err := e.store.ReleaseGrant(gGone.ID, "", true, "platform"); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.store.DeleteAccount(gone, "platform"); err != nil {
-		t.Fatal(err)
-	}
+	deletion := "/api/accounts/" + gone + "/deletion"
+	preview := e.call(t, deletion, nil, 200)
+	e.call(t, deletion, map[string]any{"impactVersion": preview["impactVersion"]}, 200)
 	db := rawDB(t, e.dbPath)
 	if _, err := db.Exec(`DELETE FROM devices WHERE id = ?`, b.dev.ID); err != nil {
 		t.Fatal(err)

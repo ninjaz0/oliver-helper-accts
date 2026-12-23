@@ -171,7 +171,7 @@ func (u *updateServer) must(err error) {
 func TestClientUpdatesAreOffByDefault(t *testing.T) {
 	u := newUpdateServer(t)
 	u.publish(710, "0.7.1")
-	for _, build := range []int{0, 700} {
+	for _, build := range []int{700, 710} {
 		c := u.computer("other", build)
 		if p := c.wants(); p != (clientPolicy{}) {
 			t.Fatalf("%+v", p)
@@ -193,7 +193,7 @@ func TestClientUpdatesAreOffByDefault(t *testing.T) {
 func TestClientUpdateReachesTestersFirst(t *testing.T) {
 	u := newUpdateServer(t)
 	u.publish(710, "0.7.1")
-	tester, other, old := u.computer("tester", 700), u.computer("other", 700), u.computer("other", 0)
+	tester, other := u.computer("tester", 700), u.computer("other", 700)
 	u.insider("tester", true)
 	u.must(u.store.PushClientTest(710, "0.7.1", "x"))
 	if p := tester.wants(); p != (clientPolicy{710, true, 600, false}) {
@@ -247,20 +247,34 @@ func TestClientUpdateReachesTestersFirst(t *testing.T) {
 	if p := other.wants(); p.Build != 710 {
 		t.Fatalf("%+v", p)
 	}
-	// Versions that cannot update themselves are a decision of its own.
-	u.ahead.Add(int64(24 * time.Hour))
-	if got := old.connects("/agent/v2/stream"); got != 101 {
-		t.Fatal(got)
-	}
-	u.must(u.store.BlockLegacyClients(true, "x"))
+}
+
+func TestMissingBuildRequiresUpgrade(t *testing.T) {
+	u := newUpdateServer(t)
+	old := &updateComputer{u: u}
 	if got := old.connects("/agent/v2/stream"); got != http.StatusUpgradeRequired {
 		t.Fatal(got)
 	}
 	if got := old.connects("/agent/v1/stream"); got != http.StatusUpgradeRequired {
-		t.Fatal("the command line agent goes on", got)
+		t.Fatal("unexpected status for v1", got)
 	}
-	if res, body := (&updateComputer{u: u}).do("POST", "/agent/v1/login", `{"username":"other","password":"password-123456","name":"PC"}`); res.StatusCode != http.StatusUpgradeRequired || !strings.Contains(string(body), "下载新版") {
-		t.Fatal(res.StatusCode, string(body))
+	for _, path := range []string{"/agent/v1/login", "/agent/v1/register"} {
+		for _, build := range []string{"", "0", "-1", "65536", "unknown"} {
+			r := httptest.NewRequest("POST", path, strings.NewReader("{}"))
+			r.Header.Set(buildHeader, build)
+			w := httptest.NewRecorder()
+			u.AgentHandler().ServeHTTP(w, r)
+			if w.Code != http.StatusUpgradeRequired || !strings.Contains(w.Body.String(), "下载新版") {
+				t.Fatal(path, build, w.Code, w.Body.String())
+			}
+		}
+	}
+	for _, path := range []string{"/agent/v1/stop", "/agent/v1/logout"} {
+		c := u.computer("other", 700)
+		c.build = 0
+		if res, _ := c.do("POST", path, "{}"); res.StatusCode != 200 {
+			t.Fatal(path, res.StatusCode)
+		}
 	}
 }
 
@@ -281,7 +295,8 @@ func TestClientUpdateConsole(t *testing.T) {
 		return v
 	}
 	c := u.computer("tester", 700)
-	u.computer("other", 0)
+	cli := u.computer("other", 700)
+	u.must(u.store.SawClient(cli.id, 700, "windows-amd64", false))
 	c.wants()
 	out := call("GET", "", nil, 200)
 	releases := out["releases"].([]any)
@@ -311,11 +326,7 @@ func TestClientUpdateConsole(t *testing.T) {
 	if get(out, "policy", "all") != 0.0 || get(out, "policy", "held") != 710.0 {
 		t.Fatalf("%v", out["policy"])
 	}
-	out = call("PUT", "/legacy", map[string]any{"blocked": true}, 200)
-	if get(out, "policy", "blockLegacy") != true {
-		t.Fatalf("%v", out["policy"])
-	}
-	call("PUT", "/legacy", map[string]any{}, 400)
+
 }
 
 // The mark of a user decides, for all of their computers. Without it a computer

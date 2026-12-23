@@ -35,21 +35,21 @@ test('a release goes to insiders first and to everybody only after it worked on 
 });
 
 test('the page puts trouble first and escapes what it is told', () => {
-  const d = fixture({ all: 710, blockLegacy: false }, {
+  const d = fixture({ all: 710 }, {
     counts: { undone: 1, legacy: 2, current: 1 },
     devices: [
       { deviceName: 'ok', tenantName: 'A', status: 'current', build: 710, platform: 'darwin-arm64', lastSeenAt: 9 },
       { deviceName: '<img>', tenantName: 'B', status: 'undone', result: 'undone', reason: '新版本启动后意外退出', build: 700, platform: 'windows-amd64', lastSeenAt: 1 },
-      { deviceName: 'old', tenantName: 'C', status: 'legacy', build: 0, os: 'darwin', lastSeenAt: 5 },
+      { deviceName: 'CLI', tenantName: 'C', status: 'legacy', build: 710, os: 'darwin', lastSeenAt: 5 },
     ],
   });
   assert.deepEqual(deviceRows(d).map((x) => x.status), ['undone', 'legacy', 'current']);
   const html = clientUpdatesHTML(d);
   assert.ok(!html.includes('<img>') && !html.includes('<b>x</b>'));
   assert.match(html, /新版本启动后意外退出/);
-  assert.match(html, /0\.6\.0 或更早/);
+  assert.match(html, /不能自动更新/);
   assert.match(html, /data-update-act="hold"/);
-  assert.match(html, /停用旧版/);
+  assert.doesNotMatch(html, /停用旧版|恢复允许使用|data-update-act="legacy"/);
   assert.equal(versionText(d, 0), '无');
   assert.ok(!clientUpdatesHTML(fixture()).includes('data-update-act="hold"'));
 });

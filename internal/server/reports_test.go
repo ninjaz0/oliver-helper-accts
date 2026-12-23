@@ -70,10 +70,12 @@ func TestReportEndpoints(t *testing.T) {
 		t.Fatal(page)
 	}
 	edit := fmt.Sprintf(`{"expectedVersion":%d,"status":"triaged"}`, rows[0].Version)
-	call("PATCH", "/api/reports/"+rows[0].ID, edit, admin, 200)
-	call("PATCH", "/api/reports/"+rows[0].ID, edit, admin, 409)
 	item := "/api/client-reports/" + rows[0].ID
-	call("PATCH", item, `{"status":"resolved","adminNote":"password=SECRET"}`, admin, 200)
+	call("PATCH", item, `{"status":"resolved"}`, admin, 400)
+	call("PATCH", item, edit, admin, 200)
+	call("PATCH", item, edit, admin, 409)
+	call("PATCH", item, fmt.Sprintf(`{"expectedVersion":%d,"status":"resolved","adminNote":"password=SECRET"}`, rows[0].Version+1), admin, 200)
+	call("DELETE", item, "", admin, 400)
 	if data := call("GET", item+"/download", "", admin, 200); strings.Contains(data, "SECRET") || !strings.Contains(data, `"status":"resolved"`) {
 		t.Fatal(data)
 	}

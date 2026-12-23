@@ -78,6 +78,19 @@ func (a *ExclusiveCard) spent() bool {
 	})
 }
 
+// readTime is when a check began, in milliseconds. A computer's clock that is
+// ahead gets no credit.
+func (s *Store) readTime(q QuotaSnapshot) int64 {
+	now := s.Now().UnixMilli()
+	if q.ReadAt <= 0 {
+		return now
+	}
+	return min(q.ReadAt, now)
+}
+
+// outdated reports that a later check is known already.
+func (a *ExclusiveCard) outdated(readAt int64) bool { return readAt < a.readMs }
+
 // CheckedSince reports whether somebody has read the card's quota, or tried to,
 // at that time or later.
 func (a *ExclusiveCard) CheckedSince(t int64) bool { return a.checkedAt >= t }

@@ -39,7 +39,7 @@ test('wave 2 routes preserve scope, encode IDs and keep transport options out of
   await api.listReports({ limit: 3 });
   await api.createRegistrationCode({ tenantId: 'x' });
   await api.releaseGrant('g', { expectedStatus: 'standby', timeoutMs: 500 });
-  await api.releaseGrant('b', true, { timeoutMs: 500 });
+  await api.releaseGrant('b', { force: true, timeoutMs: 500 });
   await api.rotateGrant('g', '', { expectedStatus: 'standby' });
   await api.rotateGrant('b', 'target');
   assert.deepEqual(calls, [

@@ -702,11 +702,11 @@ func (s *Store) CompleteOrder(id, note, actor string) error {
 	return tx.Commit()
 }
 
-// pauseOrderTx stops the clock of the order behind a card that failed. since is
-// when it did.
-func pauseOrderTx(tx *sql.Tx, card, note string, since, now int64) error {
+// pauseOrderTx stops the clock of the order behind a card that failed, from now
+// on. Whatever arrives about the account later does not change that.
+func pauseOrderTx(tx *sql.Tx, card, note string, now int64) error {
 	var id string
-	err := tx.QueryRow(`UPDATE shop_orders SET status='aftersale',paused_at=? WHERE card_id=? AND status='active' AND ends_at>? RETURNING id`, since, card, now).Scan(&id)
+	err := tx.QueryRow(`UPDATE shop_orders SET status='aftersale',paused_at=? WHERE card_id=? AND status='active' AND ends_at>? RETURNING id`, now, card, now).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -721,7 +721,7 @@ func pauseOrderTx(tx *sql.Tx, card, note string, since, now int64) error {
 }
 
 // resumeOrderTx gives the paused time back once the same card works again.
-func resumeOrderTx(tx *sql.Tx, card string, now int64) error {
+func (s *Store) resumeOrderTx(tx *sql.Tx, card string, now int64) error {
 	o, err := scanOrder(tx.QueryRow(`SELECT `+orderColumns+` FROM shop_orders o WHERE o.card_id=? AND o.status='aftersale' AND o.reissue=0`, card))
 	if errors.Is(err, ErrNotFound) {
 		return nil
@@ -733,11 +733,10 @@ func resumeOrderTx(tx *sql.Tx, card string, now int64) error {
 	if _, err = tx.Exec(`UPDATE exclusive_accounts SET ends_at=? WHERE id=?`, ends, card); err != nil {
 		return err
 	}
-	// The time since then is given back now, and must not be another time.
-	if _, err = tx.Exec(`UPDATE exclusive_logins SET lost_at=0 WHERE card_id=?`, card); err != nil {
+	if _, err = tx.Exec(`UPDATE shop_orders SET status='active',ends_at=?,paused_at=0 WHERE id=?`, ends, o.ID); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`UPDATE shop_orders SET status='active',ends_at=?,paused_at=0 WHERE id=?`, ends, o.ID); err != nil {
+	if err = s.defaultExclusiveAutoTx(tx, o.TenantID, now); err != nil {
 		return err
 	}
 	return orderEventTx(tx, o.ID, OrderActive, "system", "账号已恢复，暂停的时间已补回", now)

@@ -25,9 +25,6 @@ type ClientUpdates struct {
 	// Held is a build that was pushed and then held back, and why.
 	Held    int    `json:"held,omitempty"`
 	HeldWhy string `json:"heldWhy,omitempty"`
-	// BlockLegacy refuses hosting to versions before the first one that updates
-	// itself. They do not say which version they are.
-	BlockLegacy bool `json:"blockLegacy,omitempty"`
 }
 
 const clientUpdatesKey = "client_updates"
@@ -231,14 +228,6 @@ func (c *ClientUpdates) hold(build int, why string) error {
 	}
 	c.HeldWhy = why
 	return nil
-}
-
-func (s *Store) BlockLegacyClients(block bool, actor string) error {
-	detail := "恢复允许不能自动更新的旧版客户端"
-	if block {
-		detail = "停用不能自动更新的旧版客户端"
-	}
-	return s.changeClientUpdates(actor, "client_update.legacy", detail, func(_ *sql.Tx, c *ClientUpdates) error { c.BlockLegacy = block; return nil })
 }
 
 // ClientDevice is what a computer says about its program.

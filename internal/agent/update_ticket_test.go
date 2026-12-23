@@ -473,16 +473,13 @@ func TestOutcomeReachesTheServer(t *testing.T) {
 	}
 }
 
-// Versions that do not say what they are can be shut out by the administrator.
+// Versions without a build must always update.
 // That must not look like the end of their login.
 func TestLegacyClientIsToldToUpdate(t *testing.T) {
 	u := newUpdating(t, "background")
 	u.app.running.Store(false)
 	u.end()
 	u.boot("") // like 0.6.0
-	u.online()
-	u.must(u.db.BlockLegacyClients(true, "platform"))
-	u.hub.DisconnectWithCode(u.core.Snapshot().Config.DeviceID, 1013, "client update required", nil)
 	u.until("not told", func() bool {
 		s := u.core.Snapshot()
 		return s.ConnectionState == "reconnecting" && strings.Contains(s.LastError, "需要更新")
@@ -490,7 +487,8 @@ func TestLegacyClientIsToldToUpdate(t *testing.T) {
 	if s := u.core.Snapshot(); !s.Enrolled || s.Lifecycle.Intent != "auto" {
 		t.Fatalf("%+v", s.Lifecycle)
 	}
-	u.must(u.db.BlockLegacyClients(false, "platform"))
+	u.end()
+	u.boot("700")
 	u.online()
 }
 

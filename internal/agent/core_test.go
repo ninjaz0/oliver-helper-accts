@@ -171,7 +171,7 @@ func TestCoreInProcessRunCallSubscribe(t *testing.T) {
 	mu.Lock()
 	before := len(events)
 	mu.Unlock()
-	if _, err := c.Call(context.Background(), "dismiss_desktop_hint", nil); err != nil {
+	if _, err := c.Call(context.Background(), "update_preferences", json.RawMessage(`{"notifyExpiry":false}`)); err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()
@@ -331,31 +331,9 @@ func TestCoreMethodsMatchDispatch(t *testing.T) {
 	}
 }
 
-// TestCoreRunCancelledMidFlight cancels Run while the daemon is connected-or-retrying
-// and a Call is in flight: Run must drain the call, stop the daemon, release the lock,
-// and allow an immediate re-run.
+// Cancellation drains in-flight calls before releasing the state lock.
 func TestCoreRunCancelledMidFlight(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "maintenance", http.StatusServiceUnavailable)
-	})}
-	go srv.Serve(ln)
-	t.Cleanup(func() { srv.Close() })
-
 	c, _ := newTestCore(t)
-	c.mu.Lock()
-	c.LegacyV1 = true
-	c.cfg.ServerURL = "http://" + ln.Addr().String()
-	c.cfg.InsecureLocal = true
-	c.mu.Unlock()
-	saveFixture(t, c.configPath(), c.cfg)
-	if err := atomicWriteFile(c.tokenPath, []byte("devtok_SECRET\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	runDone := make(chan error, 1)
 	go func() { runDone <- c.Run(ctx) }()
@@ -364,13 +342,6 @@ func TestCoreRunCancelledMidFlight(t *testing.T) {
 	if err := c.WaitReady(wctx); err != nil {
 		t.Fatal(err)
 	}
-	c.mu.Lock()
-	daemonRunning := c.daemonCancel != nil
-	c.mu.Unlock()
-	if !daemonRunning {
-		t.Fatal("enrolled Core did not auto-start its daemon")
-	}
-
 	release, err := c.enter() // a call that takes its time
 	if err != nil {
 		t.Fatal(err)
@@ -418,12 +389,6 @@ func TestCoreRunCancelledMidFlight(t *testing.T) {
 
 	// Immediate re-run on the same Core.
 	stop := startCore(t, c)
-	c.mu.Lock()
-	daemonRunning = c.daemonCancel != nil
-	c.mu.Unlock()
-	if !daemonRunning {
-		t.Fatal("re-run did not restart the daemon")
-	}
 	if err := stop(); err != nil {
 		t.Fatal(err)
 	}
@@ -672,4 +637,47 @@ func TestRunDropsStalePreLockIdentity(t *testing.T) {
 		t.Fatal("retained stale identity or home")
 	}
 	wantAbsent(t, filepath.Join(oldHome, ".accts-home.lock"))
+}
+
+func TestPortalConfigMigration(t *testing.T) {
+	const server = "https://server.example.test"
+	for _, tc := range []struct{ name, old, want string }{
+		{"old default", server + "/portal/", server + "/"},
+		{"relative", "/portal/", server + "/"},
+		{"custom", "https://other.example.test/portal/", "https://other.example.test/portal/"},
+		{"custom path", server + "/other/portal/", server + "/other/portal/"},
+		{"current", server + "/", server + "/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, home := newTestCore(t)
+			raw, _ := json.Marshal(map[string]any{"serverUrl": server + "/", "portalUrl": tc.old, "futureField": "keep", "notifyExpiry": false})
+			if err := os.WriteFile(c.configPath(), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			preview := loadCore(c.stateDir, "", []string{home})
+			if preview.cfg.PortalURL != tc.want {
+				t.Errorf("preview got %q", preview.cfg.PortalURL)
+			}
+			if b, err := os.ReadFile(c.configPath()); err != nil || string(b) != string(raw) {
+				t.Fatal("read-only preview wrote config", err)
+			}
+			for range 2 {
+				stop := startCore(t, c)
+				if got := c.Snapshot().Config.PortalURL; got != tc.want {
+					t.Errorf("got %q, want %q", got, tc.want)
+				}
+				if err := stop(); err != nil {
+					t.Fatal(err)
+				}
+				b, err := os.ReadFile(c.configPath())
+				var cfg map[string]any
+				if err != nil || json.Unmarshal(b, &cfg) != nil || cfg["portalUrl"] != tc.want || cfg["futureField"] != "keep" || cfg["notifyExpiry"] != false {
+					t.Fatalf("unexpected config %s (%v)", b, err)
+				}
+				if tc.old == tc.want && string(raw) != string(b) {
+					t.Fatal("rewrote current configuration")
+				}
+			}
+		})
+	}
 }

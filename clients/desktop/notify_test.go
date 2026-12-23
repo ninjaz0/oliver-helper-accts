@@ -290,6 +290,7 @@ func TestBudgetReplenishedAndExhaustedAgain(t *testing.T) {
 	s := notifySnap("online")
 	s.Budgets = []agent.RemoteBudget{{ID: "a", State: "enforce", Status: "exhausted", Warning: 100, Limit: 10, ResetAt: 500}}
 	now := time.Unix(1, 0)
+	s.Budgets[0].ExhaustionSeq = 1
 	first := r.snapshot(s, now)
 	s.Budgets[0].Remaining = 5
 	s.Budgets[0].Status = "ok"
@@ -300,6 +301,7 @@ func TestBudgetReplenishedAndExhaustedAgain(t *testing.T) {
 	s.Budgets[0].Remaining = 0
 	s.Budgets[0].Status = "exhausted"
 	s.Budgets[0].Warning = 100
+	s.Budgets[0].ExhaustionSeq = 2
 	second := r.snapshot(s, now)
 	if len(first) != 1 || len(second) != 1 || first[0].ID == second[0].ID || len(r.snapshot(s, now)) != 0 {
 		t.Fatal(first, second)
@@ -331,7 +333,7 @@ func TestNotificationConsentRecovery(t *testing.T) {
 	}
 }
 
-func TestNewHelperBudgetCountersSurviveOldSnapshotType(t *testing.T) {
+func TestBudgetCountersSurviveSnapshotDecode(t *testing.T) {
 	var r notifyRules
 	for i, n := range []int64{1, 1, 2, 2} {
 		raw, _ := json.Marshal(map[string]any{"budgets": []any{map[string]any{"id": "rule", "warning": 100, "state": "enforce", "status": "exhausted", "limit": 50, "exhaustionSeq": n}}})
@@ -339,8 +341,7 @@ func TestNewHelperBudgetCountersSurviveOldSnapshotType(t *testing.T) {
 		if err := json.Unmarshal(raw, &s); err != nil {
 			t.Fatal(err)
 		}
-		pushed := pushSnapshot(s, raw).(desktopSnapshot)
-		got := r.snapshotWithSequences(pushed.LocalSnapshot, time.Now(), pushed.exhaustion)
+		got := r.snapshot(s, time.Now())
 		if (len(got) == 1) != (i%2 == 0) {
 			t.Fatal(i, got)
 		}

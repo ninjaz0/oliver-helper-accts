@@ -9,7 +9,7 @@ import (
 )
 
 func TestWindowsManifest(t *testing.T) {
-	good := WindowsArtifact{Filename: "OliverACCTS-0.2.0-windows-amd64.zip", URL: "/downloads/latest-windows-amd64", SHA256: sum([]byte("zip")), Size: 3}
+	good := WindowsArtifact{Filename: "OliverACCTS-0.2.0-windows-amd64.zip", URL: "/downloads/OliverACCTS-0.2.0-windows-amd64.zip", SHA256: sum([]byte("zip")), Size: 3}
 	for _, win := range []*WindowsRelease{nil, {AMD64: &good}, {ARM64: &good}, {AMD64: &good, ARM64: &good}} {
 		m := ReleaseManifest{Version: "0.2.0", Windows: win}
 		if err := m.Validate(); err != nil {
@@ -28,6 +28,7 @@ func TestWindowsManifest(t *testing.T) {
 		func(a *WindowsArtifact) { a.SHA256 = "not-a-digest" },
 		func(a *WindowsArtifact) { a.Size = 0 },
 		func(a *WindowsArtifact) { a.URL = "  " },
+		func(a *WindowsArtifact) { a.URL = "/downloads/latest-windows-amd64" },
 	} {
 		bad := good
 		change(&bad)

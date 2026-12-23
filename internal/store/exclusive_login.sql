@@ -23,8 +23,6 @@ CREATE TABLE IF NOT EXISTS exclusive_logins (
     created_at INTEGER NOT NULL,
     uploaded_at INTEGER NOT NULL,
     used_at INTEGER NOT NULL DEFAULT 0,
-    -- When OpenAI stopped accepting it, see LoseDeviceLogin.
-    lost_at INTEGER NOT NULL DEFAULT 0,
     ended_at INTEGER NOT NULL DEFAULT 0,
     end_reason TEXT NOT NULL DEFAULT '',
     -- Revocation: '' none needed, then pending, accepted or failed.
@@ -40,7 +38,8 @@ CREATE INDEX IF NOT EXISTS idx_exclusive_logins_device ON exclusive_logins(devic
 CREATE INDEX IF NOT EXISTS idx_exclusive_logins_revoke ON exclusive_logins(next_attempt_at) WHERE state='ending';
 
 -- A sign-in that a computer has begun. Its result only counts while the card is
--- still in the same turn: a later one worked or was corrected meanwhile.
+-- still in the same turn: a later one worked meanwhile. A correction by the
+-- administrator drops the ones that have begun.
 CREATE TABLE IF NOT EXISTS exclusive_signins (
     flow TEXT PRIMARY KEY,
     card_id TEXT NOT NULL,

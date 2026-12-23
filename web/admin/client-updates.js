@@ -85,10 +85,7 @@ export function clientUpdatesHTML(data) {
       <div class="panel__body"><p>正式版：<strong>${esc(versionText(data, p.all))}</strong>${p.test > p.all ? `，测试版：<strong>${esc(versionText(data, p.test))}</strong>` : ''}</p></div>
       ${releases(data)}</section>
     <section class="kpi-grid">${ORDER.map(count).join('')}</section>
-    <section class="panel"><div class="panel__head"><h2 class="panel__title">电脑</h2></div>${devices(data)}</section>
-    <section class="panel"><div class="panel__head"><h2 class="panel__title">旧版客户端</h2>
-        <button type="button" class="btn btn--sm ${p.blockLegacy ? '' : 'btn--ghost-danger'}" data-update-act="legacy">${p.blockLegacy ? '恢复允许使用' : '停用旧版'}</button></div>
-      <div class="panel__body"><p>${p.blockLegacy ? '0.6.0 及更早的版本已停用' : `${c.legacy || 0} 台电脑还在用 0.6.0 或更早的版本`}</p></div></section>`;
+    <section class="panel"><div class="panel__head"><h2 class="panel__title">电脑</h2></div>${devices(data)}</section>`;
 }
 
 const CONFIRM = {
@@ -96,9 +93,6 @@ const CONFIRM = {
   all: (data, r) => ({ title: '转为正式版', body: `所有用户的客户端会更新到 v${r.version} 并重启，更新后不能退回。`, ok: '转为正式版',
     absent: trialState(data, r).absent }),
   hold: () => ({ title: '暂停推送', body: '已经更新的电脑不会退回。', ok: '暂停' }),
-  legacy: (data) => (data.policy.blockLegacy
-    ? { title: '恢复旧版客户端', body: `${data.counts.legacy || 0} 台电脑可以重新开始托管。`, ok: '恢复' }
-    : { title: '停用旧版客户端', body: `${data.counts.legacy || 0} 台电脑会停止托管，用户要手动安装新版。`, ok: '停用旧版' }),
 };
 
 export function createClientUpdates({ workspace, openModal, closeModal, setModalLocked, toast }) {
@@ -177,9 +171,9 @@ export function createClientUpdates({ workspace, openModal, closeModal, setModal
     const release = releaseOf(data, Number(btn.dataset.build));
     const text = CONFIRM[act](data, release);
     const run = { test: () => api.pushClientUpdate(release.build, 'test'), all: () => api.pushClientUpdate(release.build, 'all', !!text.absent.length),
-      hold: () => api.holdClientUpdate(), legacy: () => api.blockLegacyClients(!data.policy.blockLegacy) }[act];
+      hold: () => api.holdClientUpdate() }[act];
     const sure = text.absent?.length ? `<label class="checkbox-row"><input type="checkbox" required><span>没有在 ${text.absent.join('、')} 上试过，仍然转为正式版</span></label>` : '';
-    dialog({ ...text, body: `<p>${esc(text.body)}</p>${sure}`, danger: act === 'all' || act === 'legacy' && !data.policy.blockLegacy }, run);
+    dialog({ ...text, body: `<p>${esc(text.body)}</p>${sure}`, danger: act === 'all' }, run);
   }
 
   return { show, close, reload: () => load(true) };

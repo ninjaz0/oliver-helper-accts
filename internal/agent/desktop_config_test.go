@@ -167,7 +167,7 @@ func TestDesktopRecheckPreviousConflictWhileOnline(t *testing.T) {
 	if len(s.Lifecycle.Conflicts) != 0 {
 		t.Fatal("recheck did not resolve the old preference conflict")
 	}
-	if len(s.View.PrimaryActions) != 1 || s.View.PrimaryActions[0].Label != "开启托管" || s.View.Notice == nil || strings.Contains(s.View.Notice.Text, "断线") {
+	if len(s.View.PrimaryActions) != 1 || s.View.PrimaryActions[0].Label != "开启托管" || len(s.View.Notices) == 0 || strings.Contains(s.View.Notices[0].Text, "断线") {
 		t.Fatal("recheck left a false disconnection notice or no way to resume")
 	}
 	wantFile(t, config, edits)

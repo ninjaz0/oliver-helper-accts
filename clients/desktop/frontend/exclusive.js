@@ -452,15 +452,15 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     const installed = view.installedEmail || '';
     const active = installed === card.email;
     const pending = !active && !!view.exclusiveSwitching && card.isCurrent;
-    // With automatic switching the server would leave an empty card at once.
-    // Signing in stays possible: it is the way to a new reading.
-    const empty = !active && !needsLogin(card) && isUsable(card, now) && exclusiveExhausted(card, now);
     let label = installed ? '切换到此账号' : '一键上号', run = () => call('set_exclusive_current', { id: card.id });
     let status = installed ? view.restoreRestartsDesktop ? '切换会重启 ChatGPT，运行中的任务会中断' : '本机当前使用 ' + installed :
       view.restartsDesktop ? '上号会重启 ChatGPT，运行中的任务会中断' : '';
     // The server can still deliver some cards, but this computer should have
     // its own login. A sign-in goes on in a window and ends by using the card.
     const first = !active && isUsable(card, now) && (needsLogin(card) || card.login === 'server' && !!view.exclusiveClientLogin);
+    // With automatic switching the server would leave an empty card at once. A
+    // sign-in stays possible: it is the way to a new reading.
+    const empty = !active && !first && isUsable(card, now) && exclusiveExhausted(card, now);
     if (first) {
       run = () => call('start_card_signin', { id: card.id });
       status = (card.login === 'broken' ? '这台电脑的登录已失效，需要重新登录一次。' : '第一次上号会打开登录窗口，自动完成登录。') +

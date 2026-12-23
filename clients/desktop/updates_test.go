@@ -93,7 +93,9 @@ func (w *fakeWorld) locked() bool {
 	return w.isLocked
 }
 func (w *fakeWorld) installBlock() string { return w.block }
-func (w *fakeWorld) downloadURL() string  { return "https://example.test/downloads/latest.dmg" }
+func (w *fakeWorld) downloadURL(context.Context) string {
+	return "https://example.test/downloads/OliverACCTS-0.7.1.dmg"
+}
 func (w *fakeWorld) handOver(_ context.Context, r agent.UpdateRecord, force bool) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
