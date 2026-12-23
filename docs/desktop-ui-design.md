@@ -729,6 +729,8 @@ animation: flow 1.2s linear infinite;
 
 ### 5.7 更新条 UpdateBar（独立通道，永远不会被其他提示挤掉）
 
+高 40，背景 `--surface-1`，圆角 10，阴影 `--ring-card`，内边距 `0 6px 0 12px`。图标 16：更新中 `download`，成功 `check-circle`，其余 `alert-circle`（`--danger-ink`）。
+
 更新自动进行，所以开始之前不提示。
 
 | 状态 | 弹窗 | 设置「版本与更新」 |
@@ -738,6 +740,8 @@ animation: flow 1.2s linear infinite;
 | 失败，会自动重试 | 「更新失败」，「重试」 | 原因，「上报问题」「重试」 |
 | 锁定 | 「需要更新才能继续使用」，「重试」。上号按钮置灰，退出本机登录仍可用 | 原因，「重试」「下载安装包」 |
 | 已更新、已换回旧版 | 说一次，关掉弹窗后不再出现 | 换回旧版时保留一行，「上报问题」 |
+
+进度线只在更新中显示：
 
 ```css
 .update-bar__progress { position:absolute; left:0; bottom:0; height:2px;
