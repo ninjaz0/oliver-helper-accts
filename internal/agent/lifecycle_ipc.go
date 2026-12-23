@@ -358,7 +358,7 @@ func (c *Core) stopHosting(ctx context.Context, id, reason string, retry bool) (
 	_, urlErr := ValidateServerURL(cfg.ServerURL, cfg.InsecureLocal)
 	remoteOK := hcErr == nil && hc != nil && urlErr == nil && (p.GrantID == "" || p.DeviceID != "" && p.DeviceID == cfg.DeviceID)
 	status := "unknown"
-	if p.ReceiptStatus == "lease_lost" || p.ReceiptStatus == "returned" {
+	if p.ReceiptStatus == "lease_lost" || p.ReceiptStatus == "returned" || p.ReceiptStatus == "revoked" {
 		status = p.ReceiptStatus
 	}
 	// Stop dispatch concurrently with the graceful quit. A stop receipt for

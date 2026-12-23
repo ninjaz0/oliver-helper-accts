@@ -300,12 +300,17 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 			c.invalidate()
 			return nil
 		}
-		if p.ReceiptStatus == "returned" {
+		if p.ReceiptStatus == "returned" || p.ReceiptStatus == "revoked" {
 			if err := c.cleanup(d, true); err != nil {
 				return err
 			}
 			if len(c.life.Conflicts) > 0 || c.life.Op != nil {
 				return nil
+			}
+			if p.ReceiptStatus == "revoked" {
+				if err := d.keepPark(); err != nil {
+					return err
+				}
 			}
 			if err := d.ClearLocalState(); err != nil {
 				return err
@@ -526,7 +531,7 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt bool) error {
 		st.OfflineWiped = true
 		// The server confirmed the return, so the copy may already be retired.
 		p := c.life.PendingReturn
-		settled := p != nil && p.ReceiptStatus == "returned" && p.GrantID == st.GrantID
+		settled := p != nil && (p.ReceiptStatus == "returned" || p.ReceiptStatus == "revoked") && p.GrantID == st.GrantID
 		if st.Mode == "lease" && !settled && !c.keptLogin() && d.offlinePark == nil && !st.ReturnWiped && st.ReturnUploadedGen == 0 {
 			c.conflict(homes[0], changedLogin)
 			return c.saveLife()
@@ -714,8 +719,15 @@ func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpS
 // takenBack reports that the person signed in over the account. Before
 // and after hosting the original itself is there, which is no sign of that.
 func (c *Core) takenBack(m *ManagedMarker, auth []byte, st LocalState) bool {
-	return m.Version == 1 && auth != nil && (m.Phase == phaseManaged || optionalSHA(auth) != m.OriginalAuthSHA) &&
-		c.isLocalLogin(auth, st) && classifyLogin(m, auth, st) == loginPersonal
+	if m.Version != 1 || auth == nil || m.Phase != phaseManaged && optionalSHA(auth) == m.OriginalAuthSHA || !c.isLocalLogin(auth, st) {
+		return false
+	}
+	kind := classifyLogin(m, auth, st)
+	// Once revoked, leave an ambiguous same-identity login exactly where
+	// it is. Only the original backup moves. Never park the live bytes.
+	p := c.life.PendingReturn
+	return kind == loginPersonal || kind == loginUnclear && m.matchesLease(auth) &&
+		p != nil && p.ReceiptStatus == "revoked" && p.GrantID == m.GrantID && p.AccountID == m.AccountID
 }
 
 // keepSignIn leaves a home to the person who signed in there. The original
@@ -755,7 +767,7 @@ func (c *Core) keptLogin() bool { return c.life.PendingReturn != nil && c.life.P
 
 // returnKept has the return go on without a click.
 func (c *Core) returnKept() {
-	if c.keptLogin() {
+	if c.keptLogin() && c.life.PendingReturn.ReceiptStatus != "revoked" {
 		select {
 		case c.returnRequests <- c.life.Epoch:
 		default:
