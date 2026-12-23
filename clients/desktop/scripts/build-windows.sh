@@ -7,6 +7,7 @@
 #   APP_VERSION / APP_BUILD  release identity (default: main.AppVersion / main.AppBuild)
 #   ARCHES                   default "amd64 arm64"
 #   ACCTS_LOCAL_BUILD=1      build without release keys, for trials on this machine
+#   TRIAL=1                  a trial build for cmd/accts-drill: another program with its own data
 #   GO_BIN                   Go toolchain (default: go in PATH; needs Go ≥ 1.26)
 #   GO_WINRES                go-winres binary (default: go-winres in PATH, else `go run` the pinned module)
 set -euo pipefail
@@ -18,6 +19,7 @@ if [[ -n "$ACCTS_SERVER_URL" && ! "$ACCTS_SERVER_URL" =~ ^https://[a-zA-Z0-9.-]+
   echo "error: ACCTS_SERVER_URL must be an HTTPS base URL or empty" >&2
   exit 1
 fi
+if [[ "${TRIAL:-}" == 1 ]]; then ACCTS_SERVER_URL=http://127.0.0.1:18787; fi
 SERVER_FLAG="-X github.com/ninjaz0/oliver-helper-accts/internal/agent.DefaultServerURL=${ACCTS_SERVER_URL%/}"
 
 DESKTOP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -42,7 +44,7 @@ fi
 (cd "$ROOT_DIR" && "$GO_BIN" run ./cmd/accts-release -check-version -version "$APP_VERSION")
 # A program without the release keys can never update itself. Only a build that
 # stays on this machine may go without them.
-if [[ "${ACCTS_LOCAL_BUILD:-}" != 1 ]]; then
+if [[ "${ACCTS_LOCAL_BUILD:-}" != 1 && "${TRIAL:-}" != 1 ]]; then
   (cd "$ROOT_DIR" && "$GO_BIN" run ./cmd/accts-sign keys)
 fi
 
@@ -90,8 +92,8 @@ for arch in $ARCHES; do
   out="$TMP_DIR/$arch"
   mkdir -p "$out"
   (cd "$DESKTOP_DIR" && CGO_ENABLED=0 GOOS=windows GOARCH="$arch" "$GO_BIN" build -trimpath -buildvcs=false \
-    -modfile "$TMP_DIR/mod/go.mod" -tags production -ldflags "$LDFLAGS" -o "$out/OliverACCTS.exe" .)
-  zip_out="$DIST_DIR/OliverACCTS-$APP_VERSION-windows-$arch.zip"
+    -modfile "$TMP_DIR/mod/go.mod" -tags "production${TRIAL:+ trial}" -ldflags "$LDFLAGS" -o "$out/OliverACCTS.exe" .)
+  zip_out="$DIST_DIR/OliverACCTS${TRIAL:+-Trial}-$APP_VERSION-windows-$arch.zip"
   rm -f "$zip_out"
   if command -v zip >/dev/null 2>&1; then
     (cd "$out" && zip -9 -q "$zip_out" OliverACCTS.exe)

@@ -1,0 +1,80 @@
+#!/bin/bash
+# The whole drill on a Mac without a person: update, service, a release that does
+# not start, and an application that somebody replaced by hand. Uses only
+# "OliverACCTS Trial" and its data. Needs the output of drill.sh build.
+#
+#   cmd/accts-drill/mac-check.sh <folder>
+#   cmd/accts-drill/mac-check.sh clean
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+APP="/Applications/OliverACCTS Trial.app"
+DATA="${HOME:?}/Library/Application Support/oliver-accts-trial"
+LABEL=com.oliver.accts.trial.agent
+LOG="$DATA/logs/desktop.log"
+failed=0
+clean() {
+  if [[ -x "$APP/Contents/MacOS/OliverACCTS" ]]; then "$APP/Contents/MacOS/OliverACCTS" --drill-service off; fi
+  pkill -f "$APP/Contents/" ; pkill -f "accts-drill serve"; sleep 1
+  rm -rf "/Applications/OliverACCTS Trial.app" "${HOME:?}/Library/Application Support/oliver-accts-trial"
+  for n in 9001 9002 9009; do rm -rf "/Applications/.OliverACCTS Trial.update-$n.app"; done
+}
+if [[ "${1:-}" == clean ]]; then clean; echo cleaned; exit 0; fi
+DIR="$(cd "${1:?folder of the drill}" && pwd)"
+build() { /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Contents/Info.plist"; }
+service() { launchctl print "gui/$(id -u)/$LABEL" 2>&1 | grep -E '^\s*(state|pid|runs|last exit code|parent bundle version) =|LWCR' | tr -s '\t\n ' ' '; echo; }
+helper() { # the build that the running service says it is, from its own log
+  pgrep -f "$APP/Contents/Helpers/accts-agent" >/dev/null && echo running || echo none
+}
+until_true() { local what="$1" limit="$2"; shift 2; for ((i = 0; i < limit * 2; i++)); do if "$@" >/dev/null 2>&1; then echo "ok   $what (${i} half seconds)"; return 0; fi; sleep .5; done; echo "FAIL $what"; failed=1; return 1; }
+is_build() { [[ "$(build)" == "$1" ]]; }
+logged() { grep -q "$1" "$LOG"; }
+ui() { pgrep -f "$APP/Contents/MacOS/OliverACCTS" ; }
+svc() { [[ "$(helper)" == running ]] && launchctl print "gui/$(id -u)/$LABEL" | grep -q 'state = running' && launchctl print "gui/$(id -u)/$LABEL" | grep -q "parent bundle version = $1"; }
+
+clean >/dev/null 2>&1
+go run ./cmd/accts-drill push -dir "$DIR" -build 0
+go build -o "$DIR/accts-drill" ./cmd/accts-drill
+"$DIR/accts-drill" serve -dir "$DIR" > "$DIR/server.log" 2>&1 &
+sleep 1
+ditto "$DIR/build-1/OliverACCTS Trial.app" "$APP"
+echo "== 1. service on, application open"
+"$APP/Contents/MacOS/OliverACCTS" --drill-service on
+open "$APP"
+until_true "application runs" 20 ui
+until_true "service of 9001 runs" 20 svc 9001
+service
+sleep 5
+echo "== 2. push 9002"
+"$DIR/accts-drill" push -dir "$DIR" -build 9002
+until_true "9002 installed" 90 is_build 9002
+until_true "9002 accepted" 60 logged "0.0.2 works"
+until_true "service of 9002 runs" 60 svc 9002
+service
+until_true "the old program is deleted" 90 logged "0.0.2 has settled"
+ls -a /Applications | grep 'Trial'
+echo "== 3. push 9009, which ends right after the start"
+"$DIR/accts-drill" push -dir "$DIR" -build 9009
+until_true "went back" 120 logged "going back to 0.0.2"
+until_true "9002 installed again" 60 is_build 9002
+until_true "application runs" 30 ui
+until_true "service of 9002 runs again" 60 svc 9002
+service
+sleep 20
+echo "attempts for 9009 after going back: $(grep -c 'installing 0.0.9' "$LOG") (wanted 1)"
+cat "$DATA/update-notes.json"; echo
+echo "== 4. somebody replaces the application by hand while the service runs"
+"$DIR/accts-drill" push -dir "$DIR" -build 0
+pkill -f "$APP/Contents/MacOS/OliverACCTS"; sleep 2
+rm -rf "/Applications/OliverACCTS Trial.app"; ditto "$DIR/build-1/OliverACCTS Trial.app" "$APP"
+echo "helper right after: $(helper)"; service
+pkill -9 -f "$APP/Contents/Helpers/accts-agent"; sleep 12
+echo "helper after it ended once: $(helper)"; service
+open "$APP"
+until_true "the application repairs the service" 60 svc 9001
+service
+echo "== log"
+grep -h 'update\|service' "$LOG" | tail -60
+echo "== server"
+grep -v policy "$DIR/server.log" | sort | uniq -c | sort -rn | head -20
+if [[ $failed == 0 ]]; then echo "DRILL PASSED"; else echo "DRILL FAILED"; fi
+exit $failed

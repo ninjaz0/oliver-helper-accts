@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
-	_ "embed"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -170,12 +169,6 @@ func (k ReleaseKey) ID() string {
 func (k ReleaseKey) String() string {
 	return k.Name + " " + base64.StdEncoding.EncodeToString(k.Public)
 }
-
-// The keys that this program trusts. There are none in the source until the
-// owner of the product has made them, see docs/auto-update/keys.md.
-//
-//go:embed release_keys.txt
-var releaseKeys string
 
 var builtinKeys, builtinErr = ParseReleaseKeys(releaseKeys)
 

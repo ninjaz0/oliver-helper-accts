@@ -391,7 +391,7 @@ func startInstaller() error {
 // handleInstaller answers the calls of this program that open no window.
 func handleInstaller() bool {
 	agent.Build = AppBuild
-	if agent.AnswerSelfCheck(os.Args) || platformCall(os.Args) {
+	if agent.AnswerSelfCheck(os.Args) || platformCall(os.Args) || drillCall(os.Args) {
 		return true
 	}
 	if len(os.Args) != 2 || os.Args[1] != finishArg {
@@ -401,7 +401,7 @@ func handleInstaller() bool {
 	if err != nil {
 		os.Exit(1)
 	}
-	in := newInstaller(filepath.Join(cfg, "oliver-accts"))
+	in := newInstaller(filepath.Join(cfg, agent.DataFolder))
 	if err := in.finish(detectAppPath()); err != nil {
 		in.log("installer: %v", err)
 		os.Exit(1)

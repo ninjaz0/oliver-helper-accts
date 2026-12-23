@@ -231,7 +231,7 @@ func VerifyReplacement(ctx context.Context, app, stage, goos string, r *update.R
 	// Once there is an Apple signature, an application without it or with another
 	// one can never follow.
 	if team := signingTeam(ctx, app); team != "" {
-		for path, id := range map[string]string{stage: "com.oliver.accts", filepath.Join(stage, "Contents/Helpers/accts-agent"): "com.oliver.accts.agent"} {
+		for path, id := range map[string]string{stage: BundleID, filepath.Join(stage, "Contents/Helpers/accts-agent"): BundleID + ".agent"} {
 			rule := fmt.Sprintf(`=anchor apple generic and certificate leaf[subject.OU] = "%s" and identifier "%s"`, team, id)
 			if newHiddenCommand(ctx, "/usr/bin/codesign", "--verify", "--deep", "--strict", "-R", rule, path).Run() != nil {
 				return errors.New("应用或后台服务签名不匹配")
@@ -239,7 +239,7 @@ func VerifyReplacement(ctx context.Context, app, stage, goos string, r *update.R
 		}
 	}
 	id, err := newHiddenCommand(ctx, "/usr/bin/plutil", "-extract", "CFBundleIdentifier", "raw", filepath.Join(stage, "Contents/Info.plist")).Output()
-	if err != nil || strings.TrimSpace(string(id)) != "com.oliver.accts" {
+	if err != nil || strings.TrimSpace(string(id)) != BundleID {
 		return errors.New("应用标识不匹配")
 	}
 	return errors.Join(runsHere(ctx, filepath.Join(stage, "Contents/MacOS/OliverACCTS"), r.Build), runsHere(ctx, filepath.Join(stage, "Contents/Helpers/accts-agent"), r.Build))

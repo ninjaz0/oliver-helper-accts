@@ -54,7 +54,7 @@ func runCLI(ctx context.Context, args []string, streams cliIO) int {
 		if o.dir == "" {
 			var dir string
 			dir, err = streams.configDir()
-			o.dir = filepath.Join(dir, "oliver-accts")
+			o.dir = filepath.Join(dir, agent.DataFolder)
 			if err != nil && o.json {
 				_ = streams.encode(writeResult{Action: o.action, ErrorCode: "config_dir", Message: oauth.SanitizeError(err)})
 			}

@@ -29,6 +29,7 @@
   - `GET /api/releases/latest` 校验当前清单及全部引用文件的大小与 SHA-256 后返回 JSON。字段含 `version, build, publishedAt, notes`，可选 `minVersion, dmg, windows.{amd64,arm64}, macos.{files,deltas}`。安装包含 `filename, url, sha256, size`。网页按文件名固定同源下载地址。
   - `GET /downloads/latest.dmg`、`GET /downloads/latest-windows-amd64`、`GET /downloads/latest-windows-arm64` 分别提供当前 DMG、Windows x64、ARM64 包。别名只校验所选文件，附件使用实际文件名。清单和别名均为 `no-cache`。
   - `GET /downloads/{filename}` 支持 DMG、ZIP、EXE、MSI，另有 `GET /downloads/files/{sha256}.gz` 和 `GET /downloads/deltas/{id}.oad`。文件支持 Range 和基于 SHA-256 的 ETag。带摘要且经核验的固定地址可缓存一年（`immutable`）。旧文件保留时仍能按原地址下载。
+  - `GET /api/releases/policy` 返回未登录电脑要用的构建号，`GET /api/releases/signed/{build}` 原样返回签过名的发布信息。推送、试用和停用旧版见 [auto-update](auto-update/README.md#4-服务器)。
   - 未发布、缺少所选架构或请求不存在的历史文件返回 404。清单无效、超限或被校验的清单文件缺失、损坏返回 503 和 `Retry-After: 60`。错误响应为 `no-store`。
 - **视觉与设计要求**：
   - 使用简体中文，品牌标识由深色底上的白环、蓝点（见 `assets/icon.svg` / `web/favicon.svg`）和 `Oliver ACCTS` 字标组成。
@@ -663,8 +664,7 @@
 
 3. **发布**。清单上限 4 MiB。按 SemVer 优先级比较，忽略构建元数据，优先级相同时再比正整数 `build`（含 Windows 时最多 65535）。同一输出目录加锁发布，拒绝降级和同版本同构建改内容。先以硬链接加入不可变文件，核对大小、摘要，最后原子重命名替换 `manifest.json`。跨机同步至服务端 `-releases-dir`（默认 `<data>/releases`）时同样先传文件，清单在目标目录写临时文件后原子替换，保留旧文件。
 4. **客户端 IPC**（`accts-agent serve-local`）：
-   - `check_update {appPath, currentVersion, currentBuild}` → `UpdateCheckResult`（未登录也可用）。`checkStatus` 区分 `checked`、`no_release`、`no_artifact`、`unsupported` 和 `failed`。Linux 等不支持的平台直接返回 `unsupported`，不请求清单。Windows 提供同源的 `downloadUrl` 和 `downloadBytes`，`canSelfUpdate=false`，请下载后手动更新。ARM64 客户端优先使用 ARM64 文件，缺少时使用 x64 文件。macOS 在 `/Volumes/`、App Translocation 或目录不可写时 `canSelfUpdate=false` 并给出 `blockReason`。
-   - `apply_update {appPath, currentVersion, currentBuild, hostPid}` 仅用于 macOS。Agent 逐文件选择本地复用、OAD1 增量或全量 gzip，校验 SHA-256，下载后再次核对更新条件，保存 `prepared` 交接记录并准备退出。桌面端负责后续交换，进度通过 `update_progress` 推送。详见[本地协议与升级](agent-lifecycle.md#6-本地协议与升级)。
+   - 更新由桌面壳自己进行，不经过页面，见 [auto-update](auto-update/README.md)。Core 只提供两个内部方法：`prepare_update {record, force}` 冻结本机状态并留下交接单，忙时返回「正在处理账号，稍后自动更新」；`set_update_lock {locked}` 收回或接回托管。快照增加 `clientUpdate {build, required, spread}`。
 
 ## 问题反馈与报错日志
 

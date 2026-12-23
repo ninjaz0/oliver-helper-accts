@@ -26,7 +26,7 @@ import (
 
 const (
 	appName     = "Oliver ACCTS"
-	appBundleID = "com.oliver.accts"
+	appBundleID = agent.BundleID
 
 	popoverWidth         = 336
 	popoverInitialHeight = 380
@@ -106,7 +106,7 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "无法定位配置目录:", err)
 		return 1
 	}
-	dir := filepath.Join(cfgDir, "oliver-accts")
+	dir := filepath.Join(cfgDir, agent.DataFolder)
 	in := newInstaller(dir)
 	start, err := in.recoverUpdate(rt.AppPath, rt.Build)
 	if errors.Is(err, errUpdateRuns) {
@@ -160,7 +160,7 @@ func run() int {
 		}
 		return result
 	}
-	s.bridge.fallback.Dir = filepath.Join(cfgDir, "oliver-accts")
+	s.bridge.fallback.Dir = filepath.Join(cfgDir, agent.DataFolder)
 
 	bindings := map[string]func(application.Window){}
 	if platformName == "mac" {

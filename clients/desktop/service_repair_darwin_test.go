@@ -66,7 +66,7 @@ func TestServiceStartsAfterTheApplicationWasReplaced(t *testing.T) {
 	h.resumeAfterUpdate(true)
 	began := time.Now()
 	h.afterUpdate(t.Context())
-	if h.client == nil || h.client.hello.Build != "701" || m.forgets != 1 || m.registrations != 2 || h.background().StatusText != "后台已运行" {
+	if h.client == nil || h.client.hello.Build != "701" || m.forgets != 1 || m.registrations != 2 || !h.background().Connected {
 		t.Fatalf("forgotten %d, registered %d: %+v", m.forgets, m.registrations, h.background())
 	}
 	// It has to be quicker than the ticket of the update.
@@ -95,6 +95,9 @@ func TestServiceThatDoesNotStartIsReported(t *testing.T) {
 	}
 	// Switching it on again is a new chance.
 	m.dead = false
+	h.mu.Lock()
+	h.snap.View.Lifecycle.CanEnableHosting = true
+	h.mu.Unlock()
 	if bg, err := h.setBackground(t.Context(), true); err != nil || !bg.Connected || bg.RestoreFailed {
 		t.Fatalf("%+v %v", bg, err)
 	}
@@ -119,11 +122,11 @@ func TestServiceOfTheLastVersionIsReplaced(t *testing.T) {
 	if err := m.register(); err != nil {
 		t.Fatal(err)
 	}
-	m.stale = true
-	agent.Build = "701"
 	if err := h.attach(t.Context(), 0); err != nil || h.client.hello.Build != "600" {
 		t.Fatal(err)
 	}
+	m.stale = true
+	agent.Build = "701"
 	// It hosts an account for ChatGPT, which runs.
 	hosting := h.Snapshot()
 	hosting.DesktopRunning, hosting.Grant = true, agent.GrantSnapshot{GrantID: "g"}

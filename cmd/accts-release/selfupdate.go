@@ -72,6 +72,9 @@ func verifyKeys(o options, files map[string]bundleFile) error {
 		return err
 	}
 	check := func(name string, data []byte) error {
+		if bytes.Contains(data, []byte("oliver-accts-trial")) {
+			return fmt.Errorf("%s 是演练用的试验版，不能发布", name)
+		}
 		for _, k := range keys {
 			if !bytes.Contains(data, []byte(k.String())) {
 				return fmt.Errorf("%s 没有内置发布公钥 %s，请用当前源码重新构建", name, k.Name)
