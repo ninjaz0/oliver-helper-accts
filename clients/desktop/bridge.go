@@ -68,9 +68,6 @@ type desktopState struct {
 	// Signin is the sign-in to an exclusive card that is under way, or how the
 	// last one ended.
 	Signin signinState `json:"signin"`
-	// EgressNotice: the server observes exit addresses and the user has not
-	// been told yet.
-	EgressNotice bool `json:"egressNotice,omitempty"`
 }
 
 // Window names shared with the frontend's data-window attribute.
@@ -99,7 +96,6 @@ var shellMethods = map[string]bool{
 	"get_quit_options":          true,
 	"probe_components":          true,
 	"get_desktop_state":         true,
-	"ack_egress_notice":         true,
 	"ui_ready":                  true,
 	"resize_popover":            true,
 	"open_window":               true,
@@ -208,7 +204,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 	case "retry_crash_report", "get_report_outbox", "delete_queued_report", "record_ui_error", "get_pending_crashes",
 		"preview_report", "submit_report", "dismiss_crash", "set_appearance", "set_launch_at_login",
 		"get_snapshot", "export_diagnostics", "export_diagnostics_file", "reveal_export",
-		"probe_components", "get_desktop_state", "ack_egress_notice", "get_background_state", "get_quit_options", "get_launch_at_login",
+		"probe_components", "get_desktop_state", "get_background_state", "get_quit_options", "get_launch_at_login",
 		"ui_ready", "resize_popover", "open_window", "close_window", "open_external", "quit_app":
 	// open_external only hands a validated https URL to the browser; read-only users
 	// need it to reach the portal and the installer the read-only text points them to.
@@ -336,9 +332,6 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		return map[string]any{"components": rows, "inventoryAt": at}, nil
 	case "get_desktop_state":
 		return b.desktopState(), nil
-	case "ack_egress_notice":
-		b.ackEgressNotice()
-		return b.desktopState(), nil
 
 	case "ui_ready":
 		var p struct {
@@ -393,7 +386,7 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 			b.mu.Lock()
 			b.prefill = p.Prefill
 			b.mu.Unlock()
-		case "", "update", "maintenance", "privacy":
+		case "", "update", "maintenance":
 		default:
 			return nil, errors.New("未知分区")
 		}

@@ -1169,7 +1169,6 @@ export function identityKey(snap) {
 export function createSession(render) {
   let requestSeq = 0, sessionEpoch = 0, hostRevision = 0, desktopSeq = 0;
   let healthSeq = 0, updateSeq = 0, bgSeq = 0, signinSeq = 0, retry, failures = 0;
-  let checkingNotice = false, noticeAck;
   function retryLater() {
     clearTimeout(retry);
     if (s.visible && failures < 3) retry = setTimeout(() => s.refresh(), 1000 * 2 ** failures++);
@@ -1178,7 +1177,6 @@ export function createSession(render) {
     if (!snap?.view || !Number.isSafeInteger(snap.hostRevision) || snap.hostRevision <= hostRevision) return false;
     hostRevision = snap.hostRevision;
     clearTimeout(retry);
-    const wasEnrolled = s.snap?.enrolled;
     if (snap.stale || snap.busy) {
       s.readError = '后台忙，显示上次状态，等待重新核实';
       retryLater();
@@ -1193,13 +1191,6 @@ export function createSession(render) {
       s.readError = '';
       failures = 0;
     }
-    // Whether somebody has been told about observation depends on who it is. Ask
-    // again after a sign-in, also when the first snapshot is already signed in or
-    // a background event alone has filled in part of s.desktop.
-    if (!wasEnrolled && s.snap.enrolled) {
-      checkingNotice = true;
-      s.refreshDesktop();
-    }
     render();
     if (snap.exit && !snap.stale && !snap.busy && !snap.enrolled) s.onLogout?.(snap.exit);
     return true;
@@ -1210,19 +1201,6 @@ export function createSession(render) {
     signin: null,
     get epoch() { return sessionEpoch; },
     get view() { return s.snap?.view; },
-    /** Whether a signed-in user still has to be told about exit address observation. */
-    get egressNotice() { return !!(!checkingNotice && s.desktop?.egressNotice && s.snap?.enrolled); },
-    /** Hides that notice for good, after showing the details if wanted. */
-    async egressRead(details) {
-      if (details) call('open_window', { window: 'settings', tab: 'general', section: 'privacy' }).catch(() => {});
-      desktopSeq++;
-      checkingNotice = false;
-      s.desktop = { ...s.desktop, egressNotice: false };
-      const ack = noticeAck = call('ack_egress_notice').catch(() => {});
-      render();
-      await ack;
-      if (noticeAck === ack) noticeAck = undefined;
-    },
     async refresh() {
       const seq = ++requestSeq, epoch = sessionEpoch, rev = hostRevision, health = healthSeq;
       try {
@@ -1241,10 +1219,6 @@ export function createSession(render) {
     async refreshDesktop() {
       const seq = ++desktopSeq, health = healthSeq, update = updateSeq, bg = bgSeq, signin = signinSeq;
       try {
-        if (noticeAck) {
-          await noticeAck;
-          if (seq !== desktopSeq) return;
-        }
         const d = await call('get_desktop_state');
         if (seq !== desktopSeq) return;
         if (bg !== bgSeq) d.background = s.desktop?.background;
@@ -1254,10 +1228,8 @@ export function createSession(render) {
         if (d.signin && signin === signinSeq) s.signin = d.signin;
         if (health === healthSeq && d.coreError && (!s.snap || s.snap.stale || s.snap.cached)) s.coreError = d.coreError;
       } catch {
-        // Retain the last known shell capabilities and the earlier disclosure.
-        if (seq !== desktopSeq || !checkingNotice) return;
+        return; // Retain the last known shell capabilities.
       }
-      checkingNotice = false;
       render();
     },
     async updateNow(method) {
@@ -1299,11 +1271,7 @@ export function createSession(render) {
   }
   onWindow('ui:hidden', () => { s.visible = false; invalidate(); });
   onWindow('ui:reset', invalidate);
-  onWindow('ui:shown', () => {
-    s.visible = true;
-    // Hiding the window dropped the answer to a pending check.
-    if (checkingNotice) s.refreshDesktop();
-  });
+  onWindow('ui:shown', () => { s.visible = true; });
   const clipboardWarning = () => s.onWarning?.('剪贴板被占用，请稍后手动清空');
   on('core:push', msg => {
     switch (msg?.event) {
