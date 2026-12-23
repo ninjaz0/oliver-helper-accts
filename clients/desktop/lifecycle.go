@@ -125,7 +125,7 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 	pending := func(text string) (any, error) {
 		return map[string]any{"quitting": false, "pending": true, "text": text, "exit": exit}, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 35*time.Second) // see desktopStart
 	defer cancel()
 	localCore := bg.Kind == "session" || bg.Kind == "embedded"
 	switch p.Choice {

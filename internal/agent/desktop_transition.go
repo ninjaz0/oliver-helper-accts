@@ -85,10 +85,15 @@ func (c *Core) enterDesktopLocked(request context.Context, phase string, interru
 	if ready && running {
 		c.emit("snapshot", c.desktopSnapshot(running))
 	}
+	wanted := func() bool {
+		c.lifeMu.Lock()
+		defer c.lifeMu.Unlock()
+		return epoch == c.life.Epoch && ctx.Err() == nil && request.Err() == nil && !c.handoff.Load()
+	}
 	var stopped []DesktopApp
 	var err error
-	if ctx.Err() == nil && request.Err() == nil && (running || c.DesktopRunning()) {
-		stopped, err = c.Desktop.ctrl.StopRunning(interrupt)
+	if wanted() && (running || c.DesktopRunning()) {
+		stopped, err = c.Desktop.stop(interrupt, wanted)
 		if err == nil && c.DesktopRunning() {
 			err = errDesktopBusy
 		}

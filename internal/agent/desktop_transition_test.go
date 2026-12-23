@@ -430,6 +430,87 @@ func TestReplacementWaitsOnlyOneDeliveryTimeout(t *testing.T) {
 	}
 }
 
+type startingDesktop struct {
+	controlledDesktop
+	since time.Time
+	looks atomic.Int32
+}
+
+func (a *startingDesktop) Starting() time.Duration {
+	a.looks.Add(1)
+	if !a.running.Load() {
+		return 0
+	}
+	return stillStarting(a.since)
+}
+
+// ChatGPT stays open behind an error message if it has to quit while it is
+// still starting. A change waits for that, and leaves it alone if the user
+// decides otherwise in the meantime.
+func TestStartingDesktopIsNotAskedToQuit(t *testing.T) {
+	for _, kind := range []string{"starts", "stopped", "closed", "legacy"} {
+		t.Run(kind, func(t *testing.T) {
+			c, _ := newTestCore(t)
+			c.life = emptyLife()
+			c.runCtx, c.ready = t.Context(), true
+			app := &startingDesktop{since: time.Now().Add(300*time.Millisecond - desktopStart)}
+			app.running.Store(true)
+			c.Desktop = NewDesktopManager(app)
+			c.DesktopRunning = app.running.Load
+			var asked time.Time
+			app.onQuit = func() { asked = time.Now() }
+			if kind == "legacy" {
+				if err := c.Desktop.Run(true, func() error { return nil }); err != nil || app.quits.Load() != 1 || time.Since(app.since) < desktopStart {
+					t.Fatal("did not wait:", err, app.quits.Load())
+				}
+				return
+			}
+			if kind != "starts" {
+				app.since = time.Now()
+				go func() {
+					for app.looks.Load() < 2 {
+						time.Sleep(time.Millisecond)
+					}
+					if kind == "closed" {
+						app.running.Store(false)
+						return
+					}
+					c.lifeMu.Lock()
+					c.life.Epoch++
+					c.lifeMu.Unlock()
+				}()
+			}
+			begin := time.Now()
+			c.lifeMu.Lock()
+			finish, err := c.enterDesktopLocked(t.Context(), "personal", true)
+			if err == nil {
+				finish()
+			}
+			c.lifeMu.Unlock()
+			switch kind {
+			case "starts":
+				if err != nil || app.quits.Load() != 1 || asked.Sub(app.since) < desktopStart {
+					t.Fatal("asked too early:", err, app.quits.Load(), asked.Sub(app.since))
+				}
+			case "closed":
+				if err != nil || app.opens.Load() != 0 {
+					t.Fatal("the user closed it in the meantime:", err, app.opens.Load())
+				}
+			case "stopped":
+				if !errors.Is(err, context.Canceled) || app.quits.Load() != 0 || len(c.desk.pending) != 0 || c.desk.phase != "" {
+					t.Fatal("restarted an app for nothing:", err, app.quits.Load(), c.desk.phase)
+				}
+			}
+			if kind != "starts" && time.Since(begin) > desktopStart/2 {
+				t.Fatal("waited on after the change was over")
+			}
+		})
+	}
+	if stillStarting(time.Now().Add(time.Hour)) != 0 || stillStarting(time.Now().Add(-desktopStart)) != 0 {
+		t.Fatal("waits for an app that has long been open")
+	}
+}
+
 type partialExitDesktop struct {
 	controlledDesktop
 	returnExitedOnBusy bool
