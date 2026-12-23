@@ -27,7 +27,7 @@ opened() { [[ -n "$(running)" ]]; }
 logged() { grep -q "$1" "$LOG" 2>/dev/null; }
 wait_for() { # <what> <seconds> <command…>
   local what="$1" limit="$2" i; shift 2
-  for ((i = 0; i < limit; i++)); do if "$@"; then echo "ok   $what（${i} 秒）"; return 0; fi; sleep 1; done
+  for ((i = 0; i < limit; i++)); do if "$@"; then echo "ok   ${what}（${i} 秒）"; return 0; fi; sleep 1; done
   echo "FAIL $what"; echo failed > "$DIR/.failed"; return 1
 }
 clean() {
