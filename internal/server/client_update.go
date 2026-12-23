@@ -364,7 +364,7 @@ func (s *Server) handleUpdateResult(w http.ResponseWriter, r *http.Request) {
 		// Refused are all releases that this computer does not install any more.
 		Refused []int `json:"refused"`
 	}
-	if !decodeJSON(w, r, &body, 4096) {
+	if !decodeJSON(w, r, &body, 8192) {
 		return
 	}
 	held, err := s.store.ReportClientUpdate(dev.ID, body.Result, body.From, body.Build, body.Reason, body.Refused)

@@ -315,6 +315,35 @@ func TestDownloadThatStandsStillEnds(t *testing.T) {
 	}
 }
 
+// The installer asks this in a process of its own, with nothing but the folder.
+func TestStillWanted(t *testing.T) {
+	answer := `{"build":710,"required":true}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if answer == "" {
+			w.WriteHeader(502)
+			return
+		}
+		fmt.Fprint(w, answer)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	raw, _ := json.Marshal(map[string]any{"serverUrl": srv.URL, "insecureLocal": true})
+	if err := os.WriteFile(filepath.Join(dir, "ui-config.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		answer string
+		build  int
+		yes    bool
+		err    bool
+	}{{answer, 710, true, false}, {answer, 709, false, false}, {`{"build":0}`, 710, false, false}, {"", 710, false, true}, {"{", 710, false, true}} {
+		answer = c.answer
+		if yes, err := StillWanted(t.Context(), dir, c.build); yes != c.yes || (err != nil) != c.err {
+			t.Errorf("%q: %v %v", c.answer, yes, err)
+		}
+	}
+}
+
 // Settings that this version cannot read are no reason not to ask for the next.
 func TestUpdateSourceWithoutSettings(t *testing.T) {
 	for name, raw := range map[string]string{"none": "", "broken": "{", "from the future": `{"serverUrl":["https://example.test"]}`, "no address": `{"deviceName":"x"}`} {

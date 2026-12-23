@@ -53,8 +53,6 @@ type UpdateRecord struct {
 	Next     string `json:"next,omitempty"`
 	Starts   int    `json:"starts,omitempty"` // of the new program that did not end in order
 	Undos    int    `json:"undos,omitempty"`  // attempts to go back
-	// Confirmed is when the server last said that it wants this build installed.
-	Confirmed time.Time `json:"confirmed,omitzero"`
 	// At is when the update began, or when it began to go back. Process numbers
 	// mean nothing long after that, other programs get them.
 	At time.Time `json:"at"`
@@ -261,6 +259,7 @@ type UpdateOutcome struct {
 	Version string    `json:"version"`
 	Old     string    `json:"old"` // version before
 	Reason  string    `json:"reason,omitempty"`
+	Here    bool      `json:"here,omitempty"` // it failed for a reason on this computer
 	At      time.Time `json:"at"`
 	Told    bool      `json:"told,omitempty"`   // the person has seen it
 	Posted  bool      `json:"posted,omitempty"` // the server knows it
@@ -277,8 +276,13 @@ func ReadUpdateNotes(dir string) UpdateNotes {
 	return n
 }
 
+// MaxRefused is far more than there will ever be releases that somebody can still
+// push. The lowest builds go first. The server keeps the same list.
+const MaxRefused = 500
+
 func (n UpdateNotes) Save(dir string) error {
-	n.Refused = n.Refused[max(0, len(n.Refused)-20):]
+	n.Refused = slices.Compact(slices.Sorted(slices.Values(n.Refused)))
+	n.Refused = n.Refused[max(0, len(n.Refused)-MaxRefused):]
 	b, err := json.Marshal(n)
 	if err != nil {
 		return err

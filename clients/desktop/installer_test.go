@@ -38,6 +38,7 @@ func fakeInstaller(dir string) installer {
 	in.coreWait = 4 * time.Second
 	in.noShow = 2 * time.Second
 	in.releaseWait = 8 * time.Second
+	in.wanted = func(int) (bool, error) { return true, nil }
 	in.release = func(app string) error { return exec.Command(app, releaseArg).Run() }
 	if os.Getenv("ACCTS_TEST_REPLACE") != "" { // like Windows
 		in.keep, in.install, in.restore = copyProgram, renameProgram, renameProgram
@@ -323,7 +324,7 @@ func (f *updateFixture) record(phase string, host int) agent.UpdateRecord {
 // install starts the installer like the old program does.
 func (f *updateFixture) install() {
 	f.t.Helper()
-	if err := f.in.start(time.Now()); err != nil {
+	if err := f.in.start(); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -357,7 +358,7 @@ func TestUpdateTimesFitTogether(t *testing.T) {
 		"the helper does not give up before the shell":         agent.HandoffPatience > updateHandOver,
 		"the shell has time to end":                            updateExitWait > 35*time.Second && updateExitWait > coreStopTimeout+3*time.Second,
 		"a record is good until the installer is through":      updateLongest > updateHandOver+updateExitWait+15*time.Second+10*time.Second+updateHealthWait+updateCoreWait+15*time.Second,
-		"the last word of the server is good for the wait":     updateConfirmed > updateExitWait+10*time.Second,
+		"the question before it installs is short":             updateAskWait < agent.HandoffPatience/10,
 		"a crash is seen long before a slow start is given up": updateNoShow*3 < updateHealthWait,
 		"the old program stays longer than a slow start":       updateSettleTime > updateHealthWait,
 		"a sign-in may take its fifteen minutes":               usualUpdateTiming.signin > 15*time.Minute && usualUpdateTiming.lockAfter > usualUpdateTiming.signin,
