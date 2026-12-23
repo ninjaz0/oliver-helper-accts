@@ -32,9 +32,9 @@ func (s *Server) registerStream(dev store.Device, send chan hub.ServerMessage, c
 	return s.hub.Register(dev.ID, send, closeCh, cancel), nil
 }
 
-// streamTime is the time of a decision. The list of grants tells its time in
-// milliseconds too, so a client can tell which of the two is newer.
-const streamTime = "2006-01-02T15:04:05.000Z07:00"
+// streamTime is the time of a decision. Keep the full clock resolution on
+// both connections, including an explicit fraction at the start of a second.
+const streamTime = "2006-01-02T15:04:05.000000000Z07:00"
 
 type agentStream struct {
 	id             uint64

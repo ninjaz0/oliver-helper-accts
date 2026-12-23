@@ -104,8 +104,8 @@ func activation(result map[string]any) hub.AgentMessage {
 func TestAnswersWithinASecondCanBeOrdered(t *testing.T) {
 	f := newGatewayFixture(t, nil)
 	base := time.Now().Truncate(time.Second)
-	var ms atomic.Int64
-	f.store.SetClock(func() time.Time { return base.Add(time.Duration(ms.Load()) * time.Millisecond) })
+	var us atomic.Int64
+	f.store.SetClock(func() time.Time { return base.Add(time.Duration(us.Load()) * time.Microsecond) })
 	g, _, err := f.store.CreateShareGrant(addShareAccount(t, f.store, "order"), f.device.ID, "", 60, "platform")
 	if err != nil {
 		t.Fatal(err)
@@ -139,13 +139,13 @@ func TestAnswersWithinASecondCanBeOrdered(t *testing.T) {
 	}
 	var got []time.Time
 	for i := range 4 {
-		ms.Store(int64(100 + 200*i))
+		us.Store(int64(100000 + 200*i))
 		if i%2 == 0 {
 			got = append(got, at(c.request(m, "heartbeat_ack")["serverTime"]))
 		} else {
 			got = append(got, list())
 		}
-		if want := base.Add(time.Duration(ms.Load()) * time.Millisecond); !got[i].Equal(want) {
+		if want := base.Add(time.Duration(us.Load()) * time.Microsecond); !got[i].Equal(want) {
 			t.Fatalf("answer %d says %v, made at %v", i, got[i], want)
 		}
 	}
