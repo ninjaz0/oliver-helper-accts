@@ -1,6 +1,6 @@
 // settings.js — settings window (docs/desktop-ui-design.md §6.2).
 import { openModal, spinner, reportButton,
-  h, fill, icon, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, reconcile, setDrawer, preserveFocus, isMac, setTheme,
+  h, fill, icon, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, leaveNote, reconcile, setDrawer, preserveFocus, isMac, setTheme,
   statusPill, budgetRows, accountRow, swapChip, swapDrawer, NoticeQueue, noticeSlot, renderNoticeSlot,
   UPDATING, updateVisible, progressLine, toggle, toggleBusy, segmented, confirmDialog as ask, modalOpen, exitText, copyText, moreButton,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
@@ -212,7 +212,7 @@ async function switchTo(item) {
   const v = session.view;
   if (!v || S.busy || accountsLocked(v)) return;
   const expectedVersion = session.snap.version;
-  const ok = await confirmDialog({ title: '切换账号？', body: v.hasActiveLease ? '将先归还当前租约。' : '将更改本机使用的账号。', confirmLabel: '切换' }, item);
+  const ok = await confirmDialog({ title: '切换账号？', body: leaveNote(v) || '将更改本机使用的账号。', confirmLabel: '切换' }, item);
   if (ok) op('switch:' + item.id, () => call('switch_account_if_match', { expectedVersion, source: item.source, id: item.targetId }));
 }
 
@@ -510,7 +510,7 @@ async function addHome(snap, paths) {
 }
 
 async function doRestore(run) {
-  const ok = await confirmRestart(await restartNote(), (note) => ({ title: '恢复原登录？', body: '将退出当前托管并恢复接管前的本机登录。' + note, confirmLabel: '恢复' }));
+  const ok = await confirmRestart(await restartNote(), (note) => ({ title: '恢复原登录？', body: '将退出当前托管并恢复接管前的本机登录。' + leaveNote(session.view) + note, confirmLabel: '恢复' }));
   if (ok) op(run ? 'exclusive-logout' : 'restore', run || (() => call('restore_personal')));
 }
 
@@ -781,7 +781,7 @@ async function exportDiagnostics() {
 async function doLogout() {
   const note = await restartNote();
   const expectedVersion = session.snap.version;
-  const ok = await confirmRestart(note, (note) => ({ title: '退出登录？', body: '将停止本机托管并尝试恢复原登录。' + note + '云端未确认时设备名额可能仍被占用。', confirmLabel: '退出登录', danger: true }));
+  const ok = await confirmRestart(note, (note) => ({ title: '退出登录？', body: '将停止本机托管并尝试恢复原登录。' + leaveNote(session.view) + note + '云端未确认时设备名额可能仍被占用。', confirmLabel: '退出登录', danger: true }));
   if (ok) op('logout', () => call('logout_if_match', { expectedVersion }));
 }
 

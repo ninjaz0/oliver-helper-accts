@@ -172,6 +172,7 @@ type GrantSnapshot struct {
 	DeviceName        string `json:"deviceName"`
 	DeviceOnline      bool   `json:"deviceOnline"`
 	Kind              string `json:"kind"`
+	Rental            bool   `json:"rental,omitempty"`
 	Status            string `json:"status"`
 	StartsAt          string `json:"startsAt"`
 	EndsAt            string `json:"endsAt"`
@@ -299,8 +300,8 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	tRows, err := tx.Query(
 		`SELECT t.id, t.name, t.username, (t.password_hash <> ''), t.status, t.is_admin, t.plan_name, t.max_devices, t.max_shared_grants, t.max_leases, t.created_at,
 		        (SELECT count(*) FROM devices d WHERE d.tenant_id=t.id AND d.status='active'),
-		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND g.account_id NOT IN (SELECT id FROM accounts WHERE exclusive_id IS NOT NULL) AND g.kind='share' AND g.status IN ('active','standby','returning')),
-		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND g.kind='lease' AND g.status IN ('active','returning')),
+		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND g.account_id NOT IN (SELECT id FROM accounts WHERE exclusive_id IS NOT NULL) AND g.kind='share' AND g.rental=0 AND g.status IN ('active','standby','returning')),
+		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND (g.kind='lease' OR g.rental=1) AND g.status IN ('active','returning')),
 		        EXISTS(SELECT 1 FROM exclusive_accounts x WHERE x.tenant_id=t.id), t.user_kind, t.exclusive_auto_switch
 		 FROM tenants t WHERE (? = '' OR t.id = ?) ORDER BY t.created_at DESC`, tenantID, tenantID,
 	)
@@ -440,7 +441,11 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		case ModeIdle:
 			snap.Summary.IdleAccounts++
 		case ModeShared:
-			snap.Summary.SharedAccounts++
+			if as.DispatchMode == GrantLease {
+				snap.Summary.LeasedAccounts++
+			} else {
+				snap.Summary.SharedAccounts++
+			}
 		case ModeLeased:
 			snap.Summary.LeasedAccounts++
 		case ModeNeedsRelogin, ModeLeaseLost:
@@ -593,7 +598,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	// Grants (active & returning first, then standby)
 	gRows, err := tx.Query(
 		`SELECT g.id, g.tenant_id, t.name, g.account_id, a.label, a.email, g.device_id, d.name,
-		        g.kind, g.status, g.starts_at, g.ends_at, g.last_ack_generation, g.last_push_at, g.via_pool, g.follow_pool_expiry
+		        g.kind, g.rental, g.status, g.starts_at, g.ends_at, g.last_ack_generation, g.last_push_at, g.via_pool, g.follow_pool_expiry
 		 FROM grants g
 		 JOIN tenants t ON t.id = g.tenant_id
 		 JOIN accounts a ON a.id = g.account_id
@@ -609,7 +614,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 		var gs GrantSnapshot
 		var starts, ends, lastPush int64
 		if err := gRows.Scan(&gs.ID, &gs.TenantID, &gs.TenantName, &gs.AccountID, &gs.AccountLabel, &gs.AccountEmail,
-			&gs.DeviceID, &gs.DeviceName, &gs.Kind, &gs.Status, &starts, &ends, &gs.LastAckGeneration, &lastPush, &gs.ViaPool, &gs.FollowPoolExpiry); err != nil {
+			&gs.DeviceID, &gs.DeviceName, &gs.Kind, &gs.Rental, &gs.Status, &starts, &ends, &gs.LastAckGeneration, &lastPush, &gs.ViaPool, &gs.FollowPoolExpiry); err != nil {
 			gRows.Close()
 			return snap, err
 		}

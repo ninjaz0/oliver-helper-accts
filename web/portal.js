@@ -7,7 +7,7 @@ import { createShop } from './shop.js';
 import { createModalController } from './modal.js';
 import { resolveDownloadTargets } from './download.js';
 import { createCliEnrollHelper, describeDeviceStatus, formatDeviceLabel, renderDeviceCapacity } from './devices.js';
-import { buildActionConfirm, grantCounts, interpretDeliveryOutcome, renderGrantTerm, validateGrantDraft } from './grants.js';
+import { buildActionConfirm, grantCounts, interpretDeliveryOutcome, rented, renderGrantTerm, validateGrantDraft } from './grants.js';
 import { accountFreshness, countdownText, snapshotFreshness, windowFreshness } from './freshness.js';
 import { exclusiveForUser, exclusivePortal, exclusiveSelect, exclusiveWithChange } from './exclusive.js';
 import { createWarningHistory, currentBudget, managedStopReason, renderPortalBudgets } from './budgets.js';
@@ -873,7 +873,7 @@ function drawContent(s) {
                 </div>
                 ${renderQuotaMini(a.quota, s.refreshing, clock, a.rateLimitResetAt)}
                 ${a.quotaUpdatedAt ? `<div class="cell-sub">上次查额 ${fmtDateTime(a.quotaUpdatedAt)}</div>` : ''}
-                <div class="cell-sub">${a.dispatchMode === 'lease' ? '仅此设备使用，换机前需归还' : '可共享'}${reason ? ' · ' + esc(reason) : ''}</div>
+                <div class="cell-sub">${a.dispatchMode === 'lease' ? '仅此设备使用，停用后账号会空出来' : '可共享'}${reason ? ' · ' + esc(reason) : ''}</div>
                 <div class="acc-tile__foot">
                   <span class="acc-tile__pool" title="所属号池有效期">${esc(a.poolName)} · ${esc(countdownText(a.availableUntil, clock))}</span>
                   <button type="button" class="btn btn--sm" data-p-assign="${esc(a.id)}" ${reason ? 'disabled' : ''}>分配</button>
@@ -912,8 +912,8 @@ function drawContent(s) {
                 </td>
                 <td>
                   <div class="row-actions">
-                    ${g.kind === 'share' ? `<button type="button" class="btn btn--sm" data-p-rotate="${esc(g.id)}" ${g.canRotate && rules[g.accountId]?.canSwapOut ? '' : 'disabled'}>换号</button>` : ''}
-                    <button type="button" class="btn btn--ghost-danger btn--sm" data-p-release="${esc(g.id)}">${g.status === 'returning' ? '再次通知归还' : g.kind === 'lease' ? '归还' : '收回'}</button>
+                    ${!rented(g) ? `<button type="button" class="btn btn--sm" data-p-rotate="${esc(g.id)}" ${g.canRotate && rules[g.accountId]?.canSwapOut ? '' : 'disabled'}>换号</button>` : ''}
+                    <button type="button" class="btn btn--ghost-danger btn--sm" data-p-release="${esc(g.id)}">${g.status === 'returning' ? '再次通知归还' : rented(g) ? '归还' : '收回'}</button>
                   </div>
                 </td>
               </tr>`).join('')}

@@ -30,6 +30,7 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/scheduler"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+	"github.com/ninjaz0/oliver-helper-accts/internal/testutil/lease"
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
@@ -275,14 +276,30 @@ func TestControlPlaneAndMTLSAgentFullLifecycle(t *testing.T) {
 		t.Fatalf("switch account to Mode B failed: code=%d resp=%+v", code, resp)
 	}
 
-	// 7. Grant Mode B lease -> verify server pre-rotates RT & sends REAL RT, then device uploads RT rotation & returns lease!
+	// 7. Renting delivers the AT with a placeholder RT, and releasing frees the account at once.
 	code, resp = postJSON(adminHTTP, webTS.URL, "/api/grants", map[string]any{
 		"accountId": accID, "deviceId": devID, "kind": "lease", "minutes": 60,
 	})
-	if code != 200 {
-		t.Fatalf("grant lease failed: code=%d resp=%+v", code, resp)
+	if code != 200 || resp["pushed"] != true {
+		t.Fatalf("rental failed: code=%d resp=%+v", code, resp)
 	}
-	leaseGrantID := resp["id"].(string)
+	var pushR hub.ServerMessage
+	if err := wsjson.Read(ctx, wsConn, &pushR); err != nil || pushR.Type != "token_push" || pushR.Mode != "share" || pushR.RefreshToken != vault.PlaceholderRefreshToken {
+		t.Fatalf("rental push invalid: %+v %v", pushR, err)
+	}
+	code, resp = postJSON(adminHTTP, webTS.URL, "/api/grants/"+resp["id"].(string)+"/release", map[string]any{})
+	if code != 200 || resp["status"] != "revoked" {
+		t.Fatalf("release rental failed: code=%d resp=%+v", code, resp)
+	}
+	if err := wsjson.Read(ctx, wsConn, &wipeMsg); err != nil || wipeMsg.Type != "wipe" || wipeMsg.GrantID != pushR.GrantID {
+		t.Fatalf("expected wipe after release, got %+v err=%v", wipeMsg, err)
+	}
+	if acc, err := st.GetAccount(accID); err != nil || acc.Mode != store.ModeIdle {
+		t.Fatalf("account not free: %+v %v", acc, err)
+	}
+
+	// 8. A lease of an older server still rotates on its device and returns in two phases.
+	leaseGrantID := lease.Issue(t, st, coord, accID, devID, 60).ID
 
 	var pushB hub.ServerMessage
 	if err := wsjson.Read(ctx, wsConn, &pushB); err != nil {

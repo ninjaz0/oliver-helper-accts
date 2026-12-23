@@ -18,7 +18,7 @@ func accountingPool(q BudgetQuery, tenant, account string, now int64) (string, e
 
 func openCoverage(tx *sql.Tx, gid string, ms int64) error {
 	var tenant, account string
-	err := tx.QueryRow(`SELECT tenant_id,account_id FROM grants WHERE id=? AND status='active' AND kind='share'`, gid).Scan(&tenant, &account)
+	err := tx.QueryRow(`SELECT tenant_id,account_id FROM grants WHERE id=? AND status='active' AND kind='share' AND rental=0`, gid).Scan(&tenant, &account)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -55,7 +55,7 @@ func openCoverage(tx *sql.Tx, gid string, ms int64) error {
 }
 
 func coverExistingBudgetGrants(tx *sql.Tx, b Budget, ms int64) error {
-	rows, err := tx.Query(`SELECT id FROM grants g WHERE tenant_id=?1 AND kind='share' AND status='active' AND last_push_at>0
+	rows, err := tx.Query(`SELECT id FROM grants g WHERE tenant_id=?1 AND kind='share' AND rental=0 AND status='active' AND last_push_at>0
       AND ((?2='account' AND account_id=?3) OR (?2='pool' AND EXISTS(SELECT 1 FROM pool_accounts WHERE account_id=g.account_id AND pool_id=?3)))`, b.TenantID, b.Scope, b.TargetID)
 	if err != nil {
 		return err

@@ -93,6 +93,10 @@ func TestViewPrimaryActions(t *testing.T) {
 	} {
 		s := LocalSnapshot{Enrolled: tc.state != "unenrolled", ConnectionState: tc.state, Grant: GrantSnapshot{GrantID: tc.id, Mode: "share"}, ActiveAccount: ActiveAccountRef{Source: tc.source}}
 		v := BuildSnapshotView(s, time.Time{})
+		s.CloudGrants = []store.DeviceGrantView{{ID: "g", Rental: true}, {ID: "other"}}
+		if rental := BuildSnapshotView(s, time.Time{}).HasActiveRental; rental != tc.share || v.HasActiveRental {
+			t.Errorf("%+v: rental %v", tc, rental)
+		}
 		if v.HasActiveShare != tc.share || v.HasActiveLease || !slices.Equal(v.PrimaryActions, tc.want) || (tc.state == "online" && v.TrayTone != "blue") {
 			t.Errorf("%+v: got %+v", tc, v)
 		}

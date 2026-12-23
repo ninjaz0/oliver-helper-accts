@@ -179,6 +179,8 @@ CREATE TABLE IF NOT EXISTS grants (
     via_pool INTEGER NOT NULL DEFAULT 0,
     -- 1 when ends_at tracks the covering pools' expiry (0 = permanent while a permanent pool covers it).
     follow_pool_expiry INTEGER NOT NULL DEFAULT 0,
+    -- 1 for a share that has its account to itself (单设备租用).
+    rental INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_grants_account_status ON grants(account_id, status);
@@ -187,6 +189,7 @@ CREATE INDEX IF NOT EXISTS idx_grants_ends_at ON grants(ends_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_grants_device_active ON grants(device_id) WHERE status IN ('active','returning');
 CREATE UNIQUE INDEX IF NOT EXISTS idx_grants_device_account_open ON grants(device_id, account_id) WHERE status IN ('active','standby','returning');
 CREATE UNIQUE INDEX IF NOT EXISTS idx_grants_account_lease_active ON grants(account_id) WHERE kind='lease' AND status IN ('active','returning');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_grants_rental ON grants(account_id) WHERE rental=1 AND status IN ('active','standby','returning');
 
 CREATE TABLE IF NOT EXISTS token_events (
     id TEXT PRIMARY KEY,

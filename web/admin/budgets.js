@@ -123,7 +123,7 @@ export function calibrationSummary(c, published = false, contributions = [], acc
 
 const page = `<section class="panel" id="budget-list">
   <div class="panel__head">
-    <div><h2 class="panel__title">A 模式额度规则</h2><p class="panel__sub">同一用户的设备共用余额，换号不重置。时间均为北京时间。</p></div>
+    <div><h2 class="panel__title">个人额度规则</h2><p class="panel__sub">同一用户的设备共用余额，换号不重置。时间均为北京时间。</p></div>
     <div class="row-actions">
       <select class="select select--sm" id="budget-filter" aria-label="按用户筛选"></select>
       <button type="button" class="btn btn--sm" id="budget-log">操作记录</button>
@@ -278,7 +278,7 @@ export function createBudgetAdmin(ui) {
   async function edit(snapshot, initial = {}) {
     if (snapshot.role !== 'platform') return;
     const tenantId = initial.tenantId || $('#budget-filter')?.value || '';
-    openModal('A 模式个人额度', '<div class="usage-loading" id="budget-loading">读取当前规则…</div>');
+    openModal('个人额度', '<div class="usage-loading" id="budget-loading">读取当前规则…</div>');
     const slot = $('#budget-loading');
     try {
       // Also used from a tenant, pool or account row, without opening the tab.
@@ -513,7 +513,7 @@ function openEditor(ui, snap, data, initial, saved) {
 
   let current;
   const form = modalSteps(ui, {
-    title: 'A 模式个人额度', body, previewLabel: '预览影响', saveLabel: '确认保存',
+    title: '个人额度', body, previewLabel: '预览影响', saveLabel: '确认保存',
     read() {
       const values = Object.fromEntries(Array.from(form.elements).filter(e => e.name).map(e => [e.name, e.value]));
       const input = budgetPayload(values, current);
@@ -546,7 +546,7 @@ function openEditor(ui, snap, data, initial, saved) {
         ${renderBudget(b, { tenant: tenantLabel(tenant()), name: field('targetId').selectedOptions[0].textContent, preview: true })}
         <p>影响 ${fmtExactInt(res.affectedDevices)} 台设备 · ${fmtExactInt(res.standby)} 份备用授权</p>
         ${active && !impact ? '<p>该用户只在此号池内自动换号，当前账号用尽或被封时优先选择可用的 Plus 账号。</p>' : ''}
-        ${res.message || impact ? `<p class="${impact ? 'form-error' : ''}">${esc(res.message || '保存后将停止该范围内的 A 模式授权。')}</p>` : ''}`;
+        ${res.message || impact ? `<p class="${impact ? 'form-error' : ''}">${esc(res.message || '保存后将停止该范围内的共享授权。')}</p>` : ''}`;
       return { html, confirmed: { version: b.calibrationVersion } };
     },
     async commit(input, confirmed, token) {

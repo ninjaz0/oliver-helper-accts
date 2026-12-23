@@ -371,6 +371,7 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 				"chatgptUserId":    acc.ChatGPTUserID,
 				"planType":         acc.PlanType,
 				"kind":             g.Kind,
+				"rental":           g.Rental,
 				"status":           g.Status,
 				"generation":       acc.Generation,
 				"startsAt":         store.FormatTime(g.StartsAt),

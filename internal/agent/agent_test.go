@@ -27,6 +27,7 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/scheduler"
 	"github.com/ninjaz0/oliver-helper-accts/internal/server"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+	"github.com/ninjaz0/oliver-helper-accts/internal/testutil/lease"
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
@@ -217,10 +218,7 @@ func TestEndToEndDaemonModeAAndModeBWatcher(t *testing.T) {
 	}
 
 	// 2. Mode B Lease -> daemon receives real RT -> simulate Codex self-rotating RT on disk -> server receives backup!
-	gB, _, _, err := coord.IssueGrant(context.Background(), accID, devID, store.GrantLease, "", 60, "platform")
-	if err != nil {
-		t.Fatal(err)
-	}
+	gB := lease.Issue(t, st, coord, accID, devID, 60)
 	waitFor("Mode B real RT written to disk", func() bool {
 		live, _, err := d.Writer.ReadPrimaryAuth()
 		return err == nil && live.Tokens.RefreshToken == "rt-server-1"

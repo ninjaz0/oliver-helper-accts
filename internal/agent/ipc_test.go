@@ -26,6 +26,7 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/scheduler"
 	"github.com/ninjaz0/oliver-helper-accts/internal/server"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+	"github.com/ninjaz0/oliver-helper-accts/internal/testutil/lease"
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
@@ -222,10 +223,7 @@ func TestLocalIPCServerEndToEndAndZeroTokenLeakage(t *testing.T) {
 	}
 
 	// 4. Issue Mode B lease, verify snapshot & diagnostics NEVER leak any raw token or RT hash!
-	_, _, _, err = coord.IssueGrant(context.Background(), accID, devID, store.GrantLease, "", 60, "platform")
-	if err != nil {
-		t.Fatal(err)
-	}
+	lease.Issue(t, st, coord, accID, devID, 60)
 	waitUntil(t, 5*time.Second, "Mode B lease active in snapshot", func() bool {
 		ok, raw, _ := cl.call(t, "get_snapshot", nil)
 		if !ok {
@@ -514,10 +512,7 @@ func TestLocalIPCUnifiedMultiAccountSwitching(t *testing.T) {
 	}
 
 	// 3. Issue Mode B Lease (accL), let Codex rotate its RT, then switch_account to Cloud A -> MUST execute two-phase return first!
-	gL, _, _, err := coord.IssueGrant(context.Background(), accL, devID, store.GrantLease, "", 60, "platform")
-	if err != nil {
-		t.Fatalf("issue lease failed: %v", err)
-	}
+	gL := lease.Issue(t, st, coord, accL, devID, 60)
 	waitUntil(t, 5*time.Second, "Mode B lease active on disk", func() bool {
 		ok, raw, _ := cl.call(t, "get_snapshot", nil)
 		if !ok {

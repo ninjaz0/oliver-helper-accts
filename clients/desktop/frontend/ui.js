@@ -1383,6 +1383,10 @@ export function accountSummary(snap, item) {
     (item ? ' → ' + (item.source === 'cloud' ? '云端 ' : '本机 ') + mask(item.title) : '');
 }
 
+/** What leaving the account in use means for it, for a confirmation. */
+export const leaveNote = v => v?.hasActiveLease ? '将先归还当前租约。' :
+  v?.hasActiveRental ? '当前账号会空出来，之后可能被别人租用。' : '';
+
 export function reportButton(title, category, loginSite) {
   category ||= /更新|下载|版本/.test(title) ? 'update' : /登录|绑定/.test(title) ? 'login' :
     /切换|换号/.test(title) ? 'switch' : /连接|网络|服务/.test(title) ? 'connect' : 'other';

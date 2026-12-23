@@ -1,6 +1,6 @@
 // popover.js — tray popover (docs/desktop-ui-design.md §6.1).
 import {
-  h, fill, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, reconcile, setDrawer, preserveFocus, spinner,
+  h, fill, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, leaveNote, reconcile, setDrawer, preserveFocus, spinner,
   statusPill, budgetRows, accountRow, groupHeader, swapChip, confirmDrawer, swapDrawer,
   NoticeQueue, noticeSlot, renderNoticeSlot, renderUpdateBar,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
@@ -126,10 +126,10 @@ function render() {
   renderFoot(snap, ro);
   renderQuit(lc);
   returnDrawer.render(S.drawer === 'stop'
-    ? { text: accountSummary(snap) + '。将停止本机托管并尝试恢复原登录。', confirmLabel: '确认停止' }
+    ? { text: accountSummary(snap) + '。将停止本机托管并尝试恢复原登录。' + leaveNote(v), confirmLabel: '确认停止' }
     : { text: accountSummary(snap) + '。将上传最新凭据并恢复原登录。', confirmLabel: '确认归还' });
   switchDrawer.render({ text: accountSummary(snap, S.drawer?.item) +
-    (v?.hasActiveLease ? '。将先归还当前租约。' : '。确认切换？'), confirmLabel: v?.hasActiveLease ? '归还并切换' : '确认切换' });
+    '。' + (leaveNote(v) || '确认切换？'), confirmLabel: v?.hasActiveLease ? '归还并切换' : '确认切换' });
   swap.render();
   if (S.drawer) slot.inert = true;
 }

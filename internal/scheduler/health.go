@@ -148,7 +148,7 @@ func (c *Coordinator) probeLocked(ctx context.Context, acc store.Account, bundle
 				// Mode B: the device owns the RT. Never refresh; record only.
 				cl = oauth.Classification{Status: oauth.HealthProbeError, Code: "http_401_leased", Reason: "独占租约期间仅记录，待归还后复核", HTTPStatus: 401}
 			case acc.HasRefreshToken && (acc.Mode == store.ModeIdle || acc.Mode == store.ModeShared):
-				_, refreshed, rerr := c.refreshLocked(ctx, acc, bundle, "健康探测 401 刷新复核", false)
+				_, refreshed, rerr := c.refreshLocked(ctx, acc, bundle, "健康探测 401 刷新复核")
 				if rerr != nil {
 					rcl := oauth.ClassifyError(rerr, now)
 					if rcl.Status == oauth.HealthAuthInvalid || rcl.Status == oauth.HealthBanned {

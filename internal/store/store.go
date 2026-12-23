@@ -141,6 +141,8 @@ type Grant struct {
 	ViaPool bool
 	// FollowPoolExpiry makes EndsAt track the covering pools' expiry (0 = permanent).
 	FollowPoolExpiry bool
+	// Rental marks a share that has its account to itself, see rental.go.
+	Rental bool
 }
 
 // Device represents an enrolled Agent machine.
@@ -303,6 +305,7 @@ func (s *Store) initialize() error {
 		{"grants", "return_uploaded_gen", `ALTER TABLE grants ADD COLUMN return_uploaded_gen INTEGER NOT NULL DEFAULT 0`},
 		{"grants", "via_pool", `ALTER TABLE grants ADD COLUMN via_pool INTEGER NOT NULL DEFAULT 0`},
 		{"grants", "follow_pool_expiry", `ALTER TABLE grants ADD COLUMN follow_pool_expiry INTEGER NOT NULL DEFAULT 0`},
+		{"grants", "rental", `ALTER TABLE grants ADD COLUMN rental INTEGER NOT NULL DEFAULT 0`},
 		{"tenant_pools", "expires_at", `ALTER TABLE tenant_pools ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`},
 		{"exclusive_accounts", "login_verified", `ALTER TABLE exclusive_accounts ADD COLUMN login_verified INTEGER NOT NULL DEFAULT 0`},
 		{"tenants", "invited_by", `ALTER TABLE tenants ADD COLUMN invited_by TEXT NOT NULL DEFAULT ''`},
@@ -394,10 +397,11 @@ func (s *Store) initialize() error {
 				late_returned_at INTEGER NOT NULL DEFAULT 0,
 				via_pool INTEGER NOT NULL DEFAULT 0,
 				follow_pool_expiry INTEGER NOT NULL DEFAULT 0,
+				rental INTEGER NOT NULL DEFAULT 0,
 				created_at INTEGER NOT NULL
 			)`,
-			`INSERT INTO grants_v12(id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, last_ack_at, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, late_returned_at, via_pool, follow_pool_expiry, created_at)
-			 SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, last_ack_at, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, late_returned_at, via_pool, follow_pool_expiry, created_at FROM grants`,
+			`INSERT INTO grants_v12(id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, last_ack_at, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, late_returned_at, via_pool, follow_pool_expiry, rental, created_at)
+			 SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, last_ack_at, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, late_returned_at, via_pool, follow_pool_expiry, rental, created_at FROM grants`,
 			`DROP TABLE grants`,
 			`ALTER TABLE grants_v12 RENAME TO grants`,
 			`CREATE INDEX IF NOT EXISTS idx_grants_account_status ON grants(account_id, status)`,
@@ -406,6 +410,7 @@ func (s *Store) initialize() error {
 			`CREATE UNIQUE INDEX IF NOT EXISTS idx_grants_device_active ON grants(device_id) WHERE status IN ('active','returning')`,
 			`CREATE UNIQUE INDEX IF NOT EXISTS idx_grants_device_account_open ON grants(device_id, account_id) WHERE status IN ('active','standby','returning')`,
 			`CREATE UNIQUE INDEX IF NOT EXISTS idx_grants_account_lease_active ON grants(account_id) WHERE kind='lease' AND status IN ('active','returning')`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_grants_rental ON grants(account_id) WHERE rental=1 AND status IN ('active','standby','returning')`,
 		} {
 			if _, err := tx.Exec(stmt); err != nil {
 				return err

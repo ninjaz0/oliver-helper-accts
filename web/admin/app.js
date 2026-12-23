@@ -4,7 +4,7 @@ import { createVerifier, needsStep, showSteps, signIn } from '../session.js';
 import { createShopAdmin } from './shop.js';
 import { accountFreshness, probeFreshness, snapshotFreshness } from '../freshness.js';
 import { createCliEnrollHelper, formatDeviceLabel } from '../devices.js';
-import { buildActionConfirm, grantCounts, interpretDeliveryOutcome, validateGrantDraft } from '../grants.js';
+import { buildActionConfirm, grantCounts, interpretDeliveryOutcome, rented, validateGrantDraft } from '../grants.js';
 import { createBudgetAdmin } from './budgets.js';
 import { createDeletionAdmin } from './account-deletion.js';
 import { migrationWarnings, preserveHiddenSettings, validateTenant, initialUserKind, tenantFields, tenantModePayload, userModeLabel } from './tenants.js';
@@ -24,6 +24,7 @@ import {
   shortID,
   dispatchModeMeta,
   accountModeMeta,
+  accountUse,
   grantKindMeta,
   grantStatusMeta,
   eventKindLabel,
@@ -921,7 +922,7 @@ function renderOverview(snap) {
       <div class="kpi-card">
         <div class="kpi-card__label">号池账号</div>
         <div class="kpi-card__value">${s.totalAccounts}</div>
-        <div class="kpi-card__sub">空闲 ${s.idleAccounts} · A 共享 ${s.sharedAccounts} · 单设备租用 ${s.leasedAccounts}</div>
+        <div class="kpi-card__sub">空闲 ${s.idleAccounts} · 共享 ${s.sharedAccounts} · 单设备租用 ${s.leasedAccounts}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-card__label">在线设备</div>
@@ -985,7 +986,7 @@ function renderOverview(snap) {
                 <tbody>
                   ${snap.grants.slice(0, 6).map((g) => `<tr>
                     <td><div class="cell-main">${esc(g.accountLabel)}</div><div class="cell-sub">${esc(g.deviceName)}</div></td>
-                    <td><span class="badge ${grantKindMeta(g.kind).cls}">${grantKindMeta(g.kind).label}</span></td>
+                    <td><span class="badge ${grantKindMeta(g).cls}">${grantKindMeta(g).label}</span></td>
                     <td class="num">${esc(fmtRemaining(g.endsAt, clock.now()))}</td>
                   </tr>`).join('')}
                 </tbody>
@@ -1081,7 +1082,7 @@ function renderAccounts(snap) {
   const filters = [
     ['all', `全部 (${snap.accounts.length})`],
     ['idle', `空闲 (${snap.summary.idleAccounts})`],
-    ['shared', `A 共享 (${snap.summary.sharedAccounts})`],
+    ['shared', `共享 (${snap.summary.sharedAccounts})`],
     ['leased', `单设备租用 (${snap.summary.leasedAccounts})`],
     ['alert', `号池告警 (${[...adminAlerts(snap).keys()].filter(k => k.startsWith('pool:')).length})`],
   ];
@@ -1099,12 +1100,12 @@ function renderAccountTable(snap) {
   let filtered = snap.accounts.filter((a) => {
     if (state.accountFilter === 'alert') {
       if (!alerts.has('pool:' + a.id)) return false;
-    } else if (state.accountFilter !== 'all' && a.mode !== state.accountFilter) {
+    } else if (state.accountFilter !== 'all' && accountUse(a) !== state.accountFilter) {
       return false;
     }
     const fresh = accountFreshness(a, clock);
     return matchesSearch(state.accountSearch, [a.label, a.email, a.planType, a.chatgptAccountId,
-      accountModeMeta(a.mode).label, dispatchModeMeta(a.dispatchMode).label,
+      accountModeMeta(accountUse(a)).label, dispatchModeMeta(a.dispatchMode).label,
       a.healthStatus && healthMeta(fresh.healthStatus).label, a.healthStatus && healthMeta(a.healthStatus).label]);
   });
   if (state.accountSort === 'expiry') filtered = sortByExpiry(filtered, 'atExpiresAt');
@@ -1127,7 +1128,7 @@ function renderAccountTable(snap) {
         <tbody>
           ${filtered.map((a) => {
             const dm = dispatchModeMeta(a.dispatchMode);
-            const mm = accountModeMeta(a.mode);
+            const mm = accountModeMeta(accountUse(a));
             const owner = fmtOwner(a.refreshOwner, devicesById);
             const poolNames = (a.poolIds || []).map((pid) => (poolsById.get(pid) ? poolsById.get(pid).name : pid));
             const canServerRefresh = a.refreshOwner === 'server' && a.hasRefreshToken && (a.mode === 'idle' || a.mode === 'shared');
@@ -1750,7 +1751,7 @@ function handleUsageClick(e) {
     if (!tid) return true;
     openConfirmDialog({
       title: `擦除历史用量 · ${name}`,
-      message: `将永久擦除用户「${name}」(${tid}) 的全部历史 Token 记录，操作不可撤销。执行个人额度限制的 A 模式授权将暂停，请在「个人额度」重新核准剩余额度或等待下期重置。`,
+      message: `将永久擦除用户「${name}」(${tid}) 的全部历史 Token 记录，操作不可撤销。执行个人额度限制的共享授权将暂停，请在「个人额度」重新核准剩余额度或等待下期重置。`,
       confirmLabel: '擦除',
       onConfirm: async (_, task) => {
         await api.eraseTenantUsage(tid);
@@ -1908,7 +1909,7 @@ function renderTenants(snap) {
                   </td>
                   <td class="num">
                     <div>设备 ${esc(t.activeDevices)}/${esc(t.maxDevices)}</div>
-                    ${personal ? '' : `<div class="cell-sub">A 共享 ${esc(t.activeShared)} · 单设备租用 ${esc(t.activeLeases)}</div>`}
+                    ${personal ? '' : `<div class="cell-sub">共享 ${esc(t.activeShared)} · 单设备租用 ${esc(t.activeLeases)}</div>`}
                   </td>
                   <td>
                     <div class="cell-main">${esc(userModeLabel(t, counts.get(t.id)))}${!personal && t.accessMode === 'pool_managed' && t.currentAccountLabel ? ` <span class="cell-sub">· 当前 ${esc(t.currentAccountLabel)}</span>` : ''}</div>
@@ -2103,7 +2104,7 @@ function renderDevices(snap) {
                   </td>
                   <td data-label="当前授权">
                     ${exclusiveCell(d) || (activeG
-                      ? `<div><span class="badge ${grantKindMeta(activeG.kind).cls}">${grantKindMeta(activeG.kind).label}</span></div><div class="cell-sub">${esc(activeG.accountLabel)}${standbyCount > 0 ? ` · +${standbyCount}` : ''}</div>`
+                      ? `<div><span class="badge ${grantKindMeta(activeG).cls}">${grantKindMeta(activeG).label}</span></div><div class="cell-sub">${esc(activeG.accountLabel)}${standbyCount > 0 ? ` · +${standbyCount}` : ''}</div>`
                       : standbyCount > 0
                         ? `<span class="muted">待命 ${standbyCount} 个</span>`
                         : '<span class="muted">—</span>')}
@@ -2144,7 +2145,7 @@ export function renderGrants(snap) {
             <thead><tr><th>账号 / 设备</th><th>模式 / 状态</th><th>同步</th><th>剩余</th><th class="actions-heading">操作</th></tr></thead>
             <tbody>
               ${snap.grants.map((g) => {
-                const km = grantKindMeta(g.kind);
+                const km = grantKindMeta(g);
                 const sm = grantStatusMeta(g.status);
                 const acc = accsById.get(g.accountId);
                 const targetGen = acc ? acc.generation : 0;
@@ -2175,7 +2176,7 @@ export function renderGrants(snap) {
                   <td>
                     <div class="row-actions">
                       ${g.kind === 'share'
-                        ? `<button type="button" class="btn btn--sm" data-grant-rotate="${esc(g.id)}">换号</button>
+                        ? `${g.rental ? '' : `<button type="button" class="btn btn--sm" data-grant-rotate="${esc(g.id)}">换号</button>`}
                            <button type="button" class="btn btn--ghost-danger btn--sm" data-grant-release="${esc(g.id)}" data-grant-kind="share">收回</button>`
                         : `<button type="button" class="btn btn--sm" data-grant-release="${esc(g.id)}" data-grant-kind="lease" data-grant-hosting="${(devicesById.get(g.deviceId)?.hosting ?? g.deviceOnline) ? '1' : '0'}">${g.status === 'returning' ? '催还 / 强收' : '归还'}</button>`}
                     </div>
@@ -2407,7 +2408,7 @@ function chooseAccountPurpose() {
       <div class="field__hint">授权链接 / 设备码 · 先录入账号资料</div>
     </div>
     <div class="field">
-      <button type="button" class="btn btn--lg" id="add-pool">号池账号 · A 共享或单设备租用</button>
+      <button type="button" class="btn btn--lg" id="add-pool">号池账号 · 共享或单设备租用</button>
       <div class="field__hint">授权链接 / 设备码 / 导入 JSON</div>
     </div>
   </div>`);
@@ -2432,7 +2433,7 @@ function openEditAccountModal(acc) {
         <div class="field">
           <span class="field__label">分发模式</span>
           <div class="segmented" id="ea-dispatch">
-            <button type="button" class="segmented__item ${dispatchMode === 'share' ? 'is-active' : ''}" data-dm="share" ${modeLocked ? 'disabled' : ''}>A 共享</button>
+            <button type="button" class="segmented__item ${dispatchMode === 'share' ? 'is-active' : ''}" data-dm="share" ${modeLocked ? 'disabled' : ''}>共享</button>
             <button type="button" class="segmented__item ${dispatchMode === 'lease' ? 'is-active' : ''}" data-dm="lease" ${modeLocked ? 'disabled' : ''}>单设备租用</button>
           </div>
           ${modeLocked ? '<span class="field__hint">收回当前授权后可切换模式</span>' : ''}
@@ -2786,8 +2787,8 @@ function openTenantModal(existing = null) {
 export function describeImpact(p) {
   if (!p.impactDigest || !Number.isInteger(p.version)) throw new Error('预演结果不完整，请刷新核对');
   const lines = ['号池 ' + p.poolId + ' · 版本 ' + p.version,
-    '账号保留。失去最后有效号池覆盖的共享授权将失效，租约将按归还规则收回，多池覆盖的授权期限可能缩短。'];
-  for (const [key, label] of Object.entries({ active: '主用共享', standby: '待命', lease: '租约', shortened: '缩期', enforceRules: '执行中额度规则' })) {
+    '账号保留。失去最后有效号池覆盖的授权将失效，旧版租约将按归还规则收回，多池覆盖的授权期限可能缩短。'];
+  for (const [key, label] of Object.entries({ active: '使用中', standby: '待命', lease: '旧版租约', shortened: '缩期', enforceRules: '执行中额度规则' })) {
     lines.push(label + ' ' + p[key].length + ' 项');
     for (const row of p[key]) lines.push(' · ' + [row.tenantId, row.id, row.accountId, row.deviceId,
       row.newEndsAt && fmtDateTime(new Date(row.newEndsAt * 1000).toISOString())].filter(Boolean).join(' / '));
@@ -2926,7 +2927,7 @@ function openPoolModal(existing = null) {
 
 function openGrantModal() {
   const snap = state.snap;
-  const leasedDeviceIds = new Set(snap.grants.filter((g) => g.kind === 'lease').map((g) => g.deviceId));
+  const leasedDeviceIds = new Set(snap.grants.filter(rented).map((g) => g.deviceId));
   const grantCountByDev = new Map();
   for (const g of snap.grants) grantCountByDev.set(g.deviceId, (grantCountByDev.get(g.deviceId) || 0) + 1);
   let kind = 'share';
@@ -2979,7 +2980,7 @@ function openGrantModal() {
           <div class="field">
             <span class="field__label">模式</span>
             <div class="segmented" id="gr-kind">
-              <button type="button" class="segmented__item ${kind === 'share' ? 'is-active' : ''}" data-k="share">A 共享</button>
+              <button type="button" class="segmented__item ${kind === 'share' ? 'is-active' : ''}" data-k="share">共享</button>
               <button type="button" class="segmented__item ${kind === 'lease' ? 'is-active' : ''}" data-k="lease">单设备租用</button>
             </div>
           </div>

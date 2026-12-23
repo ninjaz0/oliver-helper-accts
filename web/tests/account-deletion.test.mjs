@@ -36,7 +36,8 @@ test('preview distinguishes stop, standby, empty pools, never delivered and unex
   assert.match(exclusive, /影响范围已变化/);
   assert.doesNotMatch(exclusive, /<iframe| checked/);
   assert.doesNotMatch(deletionPreview(card, { now: now + 86400000 }), /服务尚未到期/);
-  assert.match(deletionPreview({ ...preview, kind: 'lease' }), /租约立即关闭/);
+  assert.match(deletionPreview({ ...preview, kind: 'lease', mode: 'leased' }), /租约立即关闭/);
+  assert.doesNotMatch(deletionPreview({ ...preview, kind: 'lease', mode: 'shared' }), /租约立即关闭/);
 });
 
 test('history separates an accepted request from device evidence, escapes admin data and paginates', () => {

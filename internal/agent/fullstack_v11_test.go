@@ -24,6 +24,7 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/scheduler"
 	"github.com/ninjaz0/oliver-helper-accts/internal/server"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+	"github.com/ninjaz0/oliver-helper-accts/internal/testutil/lease"
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
@@ -171,10 +172,7 @@ func TestFullStackV11AgentServerIntegration(t *testing.T) {
 	d1, stop1, done1 := startDaemon(hc)
 	waitFor("device online (run 1)", func() bool { return h.IsOnline(devID) })
 
-	g1, _, _, err := coord.IssueGrant(context.Background(), accID, devID, store.GrantLease, "", 60, "platform")
-	if err != nil {
-		t.Fatalf("IssueGrant lease failed: %v", err)
-	}
+	g1 := lease.Issue(t, st, coord, accID, devID, 60)
 	waitFor("lease acked on server", func() bool {
 		g, err := st.GetActiveGrantForDevice(devID)
 		return err == nil && g != nil && g.ID == g1.ID && g.LastAckGeneration >= 2
@@ -228,10 +226,7 @@ func TestFullStackV11AgentServerIntegration(t *testing.T) {
 	})
 
 	// 4. Issue second Mode B lease, stop daemon, test two-phase HTTP VoluntaryReturn!
-	g2, _, _, err := coord.IssueGrant(context.Background(), accID, devID, store.GrantLease, "", 60, "platform")
-	if err != nil {
-		t.Fatalf("second IssueGrant lease failed: %v", err)
-	}
+	g2 := lease.Issue(t, st, coord, accID, devID, 60)
 	waitFor("second lease delivered", func() bool {
 		g, err := st.GetActiveGrantForDevice(devID)
 		return err == nil && g != nil && g.ID == g2.ID && g.LastAckGeneration > 0
@@ -277,10 +272,7 @@ func TestFullStackV11AgentServerIntegration(t *testing.T) {
 	defer stop3()
 	waitFor("device online with renewed cert", func() bool { return h.IsOnline(devID) })
 
-	g3, _, _, err := coord.IssueGrant(context.Background(), accID, devID, store.GrantLease, "", 60, "platform")
-	if err != nil {
-		t.Fatalf("third IssueGrant lease failed: %v", err)
-	}
+	g3 := lease.Issue(t, st, coord, accID, devID, 60)
 	waitFor("third lease delivered", func() bool {
 		g, err := st.GetActiveGrantForDevice(devID)
 		return err == nil && g != nil && g.ID == g3.ID && g.LastAckGeneration > 0

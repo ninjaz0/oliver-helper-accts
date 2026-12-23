@@ -81,12 +81,21 @@ func stopTx(tx *sql.Tx, id string) error {
 }
 
 func (s *Store) StopDispatch(id string) error {
-	tx, _, err := s.beginContact(id)
+	tx, now, err := s.beginContact(id)
 	if err != nil {
 		return err
 	}
 	defer s.rollbackTx(tx)
-	// Pause a share in place. A lease must stay open until wipe confirmation.
+	// A rental ends with its use. Pause a share in place. A lease must stay
+	// open until wipe confirmation.
+	var rented Grant
+	err = tx.QueryRow(`SELECT id,tenant_id,account_id,device_id FROM grants WHERE device_id=? AND rental=1 AND status='active'`, id).Scan(&rented.ID, &rented.TenantID, &rented.AccountID, &rented.DeviceID)
+	if err == nil {
+		err = s.endRentalTx(tx, rented, now)
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
 	const pause = `UPDATE grants SET status='standby' WHERE device_id=? AND status='active' AND kind='share'
  AND EXISTS(SELECT 1 FROM devices WHERE id=? AND dispatch_enabled=1)`
 	var paused []GrantActivityEvent

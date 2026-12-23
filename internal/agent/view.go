@@ -32,6 +32,7 @@ type SnapshotView struct {
 	NeedsReturnRetry  bool                  `json:"needsReturnRetry"`
 	HasActiveLease    bool                  `json:"hasActiveLease"`
 	HasActiveShare    bool                  `json:"hasActiveShare"`
+	HasActiveRental   bool                  `json:"hasActiveRental,omitempty"`
 	Notice            *ViewNotice           `json:"notice,omitempty"`
 	PrimaryActions    []ActionButtonView    `json:"primaryActions"`
 
@@ -106,6 +107,7 @@ func BuildSnapshotView(s LocalSnapshot, now time.Time) SnapshotView {
 		SwitcherItems:     switcherItems(s, now),
 		SwapControl:       swapControl(s),
 	}
+	v.HasActiveRental = v.HasActiveShare && slices.ContainsFunc(s.CloudGrants, func(c store.DeviceGrantView) bool { return c.Rental && c.ID == g.GrantID })
 	v.StatusText = v.statusText(s)
 	v.StatusTone, v.TrayTone = v.tones(s)
 	v.Notice = v.contextualNotice(s)

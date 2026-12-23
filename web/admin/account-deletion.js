@@ -2,7 +2,7 @@ import { api } from '../api.js';
 import { esc, fmtDateTime, fmtPlan, fmtRemaining, setBusy } from '../format.js';
 
 const $ = (selector, root = document) => root.querySelector(selector);
-const kinds = { share: 'A 共享', lease: 'B 单设备租用', exclusive: '独享' };
+const kinds = { share: '共享', lease: '单设备租用', exclusive: '独享' };
 const grants = { active: '使用中', standby: '待命', returning: '归还中', revoked: '已收回', expired: '已到期' };
 const cleanup = {
   not_sent: '未记录下发', unconfirmed: '未确认清理', awaiting_return: '等待归还',
@@ -75,7 +75,7 @@ export function deletionPreview(p, { reason = '', revokeUpstream = true, orderAc
       ${[['reissue', '补发新卡，保留剩余时间'], ['refund', '按剩余时间退款到用户余额'], ['none', '不处理，订单直接结束']].map(([id, text]) =>
         `<label class="checkbox-row"><input type="radio" name="deletion-order" value="${id}" ${id === orderAction ? 'checked' : ''}><span>${text}</span></label>`).join('')}</fieldset>` : ''}
     ${stops ? '<p class="deletion-warning">正在使用此账号的设备会停止托管，不会自动换号。离线设备需重新上线才能处理清理。</p>' : ''}
-    ${p.kind === 'lease' ? '<p>租约立即关闭，无需等待电脑归还。设备上的新登录可能仍然有效。</p>' : ''}
+    ${p.mode === 'leased' ? '<p>租约立即关闭，无需等待电脑归还。设备上的新登录可能仍然有效。</p>' : ''}
     <div class="field">
       <label class="field__label" for="deletion-reason">删除原因（可选，仅管理员可见）</label>
       <input id="deletion-reason" type="text" class="input" maxlength="200" autocomplete="off"

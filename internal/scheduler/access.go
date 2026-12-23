@@ -255,8 +255,8 @@ func (c *Coordinator) dispatchLocked(ctx context.Context, tenantID, deviceID str
 			}
 			continue
 		}
-		canRotate := (t.AccessMode == store.AccessSingle && !g.ViaPool) ||
-			(t.AccessMode == store.AccessPoolManaged && g.ViaPool && g.FollowPoolExpiry)
+		canRotate := !g.Rental && (t.AccessMode == store.AccessSingle && !g.ViaPool ||
+			t.AccessMode == store.AccessPoolManaged && g.ViaPool && g.FollowPoolExpiry)
 		if onTarget == nil && canRotate && acc.DispatchMode == store.GrantShare &&
 			(acc.ATExpiresAt == 0 || acc.ATExpiresAt > now) &&
 			(g.Status == store.GrantStatusActive || !hasActive) {
@@ -264,7 +264,7 @@ func (c *Coordinator) dispatchLocked(ctx context.Context, tenantID, deviceID str
 			if err == nil {
 				onTarget = &store.TenantDeviceGrant{
 					GrantID: ng.ID, AccountID: target, Kind: ng.Kind, Status: ng.Status,
-					EndsAt: ng.EndsAt, ViaPool: ng.ViaPool, FollowPoolExpiry: ng.FollowPoolExpiry,
+					EndsAt: ng.EndsAt, ViaPool: ng.ViaPool, FollowPoolExpiry: ng.FollowPoolExpiry, Rental: ng.Rental,
 				}
 				pushed = c.PushReplacement(g.GrantID, ng) || pushed
 				continue
@@ -322,8 +322,8 @@ func (c *Coordinator) dispatchLocked(ctx context.Context, tenantID, deviceID str
 		_, _, ok, err := c.IssueGrantTerm(ctx, target, deviceID, store.GrantShare, "", term, autoActor)
 		return pushed || ok, err
 	case store.GrantLease:
-		// Never take a B account from another device, and only hand the real
-		// RT to a device that is connected right now.
+		// Never take a rented account from another device, and only give one to
+		// a device that is there to use it.
 		if acc.Mode != store.ModeIdle || acc.RefreshOwner != store.RefreshOwnerServer || !interactive && !c.hub.IsOnline(deviceID) {
 			return pushed, nil
 		}

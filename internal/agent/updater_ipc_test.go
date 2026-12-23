@@ -28,6 +28,7 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/scheduler"
 	"github.com/ninjaz0/oliver-helper-accts/internal/server"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+	"github.com/ninjaz0/oliver-helper-accts/internal/testutil/lease"
 	"github.com/ninjaz0/oliver-helper-accts/internal/update"
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
@@ -257,9 +258,7 @@ func TestSelfUpdateCheckApplyAndModeBPreservation(t *testing.T) {
 		devID = s.Config.DeviceID
 		return devID != "" && h.IsOnline(devID)
 	})
-	if _, _, _, err := coord.IssueGrant(context.Background(), accID, devID, store.GrantLease, "", 60, "platform"); err != nil {
-		t.Fatal(err)
-	}
+	lease.Issue(t, st, coord, accID, devID, 60)
 	waitUntil(t, 5*time.Second, "Mode B lease on disk", func() bool {
 		b, _ := os.ReadFile(filepath.Join(codexHome, "auth.json"))
 		return strings.Contains(string(b), "rt_update_lease")

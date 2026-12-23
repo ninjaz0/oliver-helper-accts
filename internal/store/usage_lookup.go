@@ -13,7 +13,7 @@ type UsageGrantInfo struct {
 	TenantID  string
 	DeviceID  string
 	AccountID string
-	Kind      string
+	Kind      string // rentals count as leases: personal budgets leave them out
 	Status    string
 	StartsAt  int64
 	EndsAt    int64
@@ -34,7 +34,7 @@ func (s *Store) LookupGrantsForUsage(deviceID string, grantIDs []string) (map[st
 	for _, id := range ids {
 		args = append(args, id)
 	}
-	rows, err := s.db.Query(`SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, closed_at
+	rows, err := s.db.Query(`SELECT id, tenant_id, account_id, device_id, CASE WHEN rental=1 THEN 'lease' ELSE kind END, status, starts_at, ends_at, closed_at
 		FROM grants WHERE device_id = ? AND id IN (`+placeholders(len(ids))+`)`, args...)
 	if err != nil {
 		return nil, err

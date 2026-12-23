@@ -34,8 +34,8 @@
   - 使用简体中文，品牌标识由深色底上的白环、蓝点（见 `assets/icon.svg` / `web/favicon.svg`）和 `Oliver ACCTS` 字标组成。
   - 专业、精致、克制的控制台美学（亮色主调，清晰的层次与留白，表格/状态徽章/进度条/模态框/抽屉体验优雅，适配桌面与移动端）。
   - **状态徽章语义清晰**：
-    - 账号模式：`idle`（空闲 · 灰）、`shared`（A 模式共享 · 蓝/紫）、`leased`（B 模式独占 · 绿/青）、`needs_relogin`（需重登 · 琥珀/橙）、`lease_lost`（租约失联 · 红）。
-    - 刷新权持有者：`server`（服务端托管）vs `device:<id>`（设备独占）。
+    - 账号模式：`idle`（空闲 · 灰）、`shared`（共享中 · 蓝，单设备租用的账号显示为租用中 · 绿）、`leased`（旧租约，租用中 · 绿）、`needs_relogin`（需重登 · 琥珀/橙）、`lease_lost`（租约失联 · 红）。
+    - 刷新权持有者：`server`（服务端托管）。`device:<id>` 只见于旧租约。
     - 设备的 `online` 表示托管已连接或近 45 秒有客户端联系，`hosting` 表示托管连接已激活。`lastSeenAt` 取最近一次有效联系时间。已吊销设备始终显示「已吊销」。
   - 严禁伪造演示数据；所有视图真实绑定后端接口。
 
@@ -274,7 +274,7 @@
 | `POST /agent/v1/exclusive/refresh` | 提交 `{"id":"exc_xxx"}`，立即核验这张卡的额度。15 秒内重复提交不会再次查询。 |
 | `PUT /agent/v1/exclusive/auto-switch` | 提交 `{"enabled":true}` 或 `{"enabled":false}`，成功返回 `{"ok":true}`。 |
 
-门户、管理员与设备复用同一选择逻辑。多设备可同时使用当前卡。服务端统一续签，按 A 共享协议发送 AT 和占位 RT。通过 `grants_updated` 通知在线设备重读列表，替换使用已有的授权切换与重新核验流程。每台设备只有一个独享授权，截止时间等于卡的截止时间。撤销时沿用共享清理流程。凭据只通过受校验的下发通道传输。
+门户、管理员与设备复用同一选择逻辑。多设备可同时使用当前卡。服务端统一续签，按共享协议发送 AT 和占位 RT。通过 `grants_updated` 通知在线设备重读列表，替换使用已有的授权切换与重新核验流程。每台设备只有一个独享授权，截止时间等于卡的截止时间。撤销时沿用共享清理流程。凭据只通过受校验的下发通道传输。
 
 ## 3. 账号接入与管理接口（仅平台管理员 `role == "platform"`）
 
@@ -454,7 +454,7 @@
   - 可选 `unbindDigests` 以号池 ID 为键、解绑预演的 `impactDigest` 为值。任一影响已变化，或实际解绑的号池未经预演（例如他人刚新增的绑定）时，整个请求不生效，返回 409 `pool_impact_conflict` 和最新 `impact`。省略时不校验，没有解绑时传空对象。
   - `pools` 会整体替换该租户的号池绑定（未出现的号池解除绑定）；`pools` 与 `poolIds` 都省略时保持绑定不变。
   - 响应 `200`：`{"ok": true}`（修改密码会立即吊销该租户全部浏览器会话；已配置的登录账号不可清空）
-  - 保存后立即对账：跟随号池到期的授权同步新到期时间（续期顺延、改永久变为永久、缩短压低），自定义时长授权只会被压低到号池到期时间，并向在线设备推送新的截止时间；已无任何有效号池覆盖的授权立即收回（A 模式下发 `wipe`，B 模式进入两阶段归还 `returning`）。
+  - 保存后立即对账：跟随号池到期的授权同步新到期时间（续期顺延、改永久变为永久、缩短压低），自定义时长授权只会被压低到号池到期时间，并向在线设备推送新的截止时间；已无任何有效号池覆盖的授权立即收回（下发 `wipe`，旧租约进入两阶段归还 `returning`）。
 - 号池到期、取消租户绑定、从号池移除账号（`PATCH /api/pools/{id}` 或 `PATCH /api/accounts/{id}` 的 `poolIds`）、删除号池（`DELETE /api/pools/{id}`）都会触发同样的对账与收回。平台管理员跨池直派的授权（`viaPool: false`）不受号池变更影响。
 - **`POST /api/pools`**
   - 请求：`{"name": "Plus 共享池", "description": "...", "accountIds": ["acc_xxx"]}`
@@ -507,13 +507,13 @@
       "followPoolExpiry": false
     }
     ```
-    - `kind`：`"share"`（模式 A：共享下发 AT）或 `"lease"`（模式 B：独占租约，先强刷一代再转交 RT）
+    - `kind`：`"share"`（共享）或 `"lease"`（单设备租用），须与账号的分发模式一致，省略时按账号的分发模式。两种都只下发 AT 和占位 RT，由服务端续签。租用的授权在快照和设备列表里是 `kind: "share"`、`rental: true`
     - `followPoolExpiry`：`true` 时授权跟随号池到期，忽略 `minutes`：截止时间为覆盖该账号的有效号池中最晚的到期时间，任一覆盖号池为永久则授权永久（`endsAt: ""`）；之后号池续期/缩短/改永久会自动同步。要求账号在设备所属租户的有效号池内，否则返回 `400`。
     - `minutes`：`followPoolExpiry` 为 `false`（默认）时必填，1 到 43200（30 天）；若授权受号池约束，超过号池到期时间的部分会被截断。
   - 约束：
-    - A/B 模式在同一账号上互斥；`lease` 要求账号当前为 `idle` 且拥有真实 `refresh_token`。
+    - 单设备租用要求账号当前为 `idle` 且拥有真实 `refresh_token`，设备没有在租用其他账号。AT 已过期时先续签再发放。设备停止使用、切换账号或退出登录时租用立即结束，账号空出。
     - 每台设备同一时刻最多持有一个活动或归还中的授权。已有此类授权时新增的共享授权为待命（`standby`）。
-    - 租户状态需为 `active`（不限制 A 共享账号并发数与租户 A/B 授权上限）。
+    - 租户状态需为 `active`（不限制共享账号的并发数，也不限制租户的授权数量）。
     - 租户自助发放时账号必须位于本租户**未过期**的号池中，否则返回 `403`「该账号不在本租户的有效账号池中或所属号池已过期」。平台管理员发放给租户有效号池内的账号时同样受号池约束（`viaPool: true`）；发放给号池外账号视为跨池特批（`viaPool: false`），只能自定义时长，且不会因号池变更被收回。
   - 响应 `200`：`{"id": "grt_xxx", "status": "active", "generation": 5, "pushed": true, "deliveryState": "queued", "endsAt": "2027-01-20T15:59:59Z", "followPoolExpiry": true}`
   - `deliveryState` 为 `standby`（待命）、`queued`（已入队）、`offline`（等待设备同步）、`queue_full`（队列已满）或 `prep_failed`（准备下发失败）。有说明时附 `deliveryReason`。上述结果均已提交授权，勿重复发放。`pushed:true` 仅表示入队，本机是否装好需另行核对。
@@ -551,7 +551,7 @@
 
 客户门户复用上述 `/api/auth/*`、`/api/state`、`/api/codes`、`/api/devices/{id}/revoke`、`/api/grants`、`/api/grants/{id}/release` 接口：
 - 使用租户账号密码登录后，`/api/state` 自动限定为本租户数据（`role: "tenant"`），包含：
-  - 本租户套餐与配额状态（设备数上限、在线设备、A/B 模式授权数；租户本身长期有效，顶部只显示套餐名）
+  - 本租户套餐与配额状态（设备数上限、在线设备、共享与租用的授权数；租户本身长期有效，顶部只显示套餐名）
   - 「我的号池」：逐个列出号池名称、有效账号数与到期状态（`剩 X 天` / `至 YYYY-MM-DD` / `永久` / `已过期`）；没有有效号池时提示联系管理员开通或续期，设备、授权与记录照常显示
   - 有效号池中允许分配的账号列表（含模式、健康状态、5h/7d 额度进度条，并显示所属号池名与号池有效期；不显示内部 AT 轮换倒计时，隐藏底层代理与敏感字段）
   - 分配授权默认「跟随号池到期」，也可切换为自定义时长；生效授权中 `endsAt` 为空显示「永久」
@@ -701,9 +701,9 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 
 当 Core 不可用时，桌面壳仅以匿名身份提交用户填写的内容、壳日志、界面错误和壳采集的崩溃记录（包括壳观察到的子进程非预期退出）。桌面壳拉起的会话子进程异常退出时优先采用同一进程的运行时崩溃栈，其他后台进程的崩溃栈等 Core 恢复后处理。设备被吊销或证书过期时，新报告使用未验证身份，不附后台日志和诊断。发件箱按服务端地址和原身份范围重试，匿名报告重试时仍为匿名。
 
-## A 模式个人额度
+## 个人额度
 
-详细规则见[配置说明](a-mode-quota.md)。时间戳 `checkedAt`、`resetAt` 和 `nextCheckAt` 使用 Unix 秒。`resetAt=0` 代表一次性总包。个人周从北京时间周一零点开始。
+只对共享授权扣量，不包括单设备租用。详细规则见[配置说明](a-mode-quota.md)。时间戳 `checkedAt`、`resetAt` 和 `nextCheckAt` 使用 Unix 秒。`resetAt=0` 代表一次性总包。个人周从北京时间周一零点开始。
 
 | 方法 | 路径 | 权限及结果 |
 |---|---|---|
@@ -712,7 +712,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | POST | `/api/admin/budgets` | 仅平台管理员。返回 `{budget, affectedDevices, standby, message}`。单次预览不保存规则。只能为号池用户启用规则，个人独享用户返回 400，已有规则仍可停用 |
 | POST | `/api/admin/budgets/calibrate` | 仅平台管理员。传入 `{accountIds}` 试算，选 1 至 128 个独立的 Plus 账号。返回 `{calibration, contributions, planSources}`，`contributions` 逐账号给出合格周样本数 `samples` 和没有贡献的 `reason`。确认发布时附 `publish=true` 和试算所得 `version`。基准未就绪或已变化时返回 409 |
 | POST | `/api/admin/budgets/retry-start` | 仅平台管理员。使用 `GET /api/budgets` 的 `failedStarts` 中的 `deviceId` 和 `firstAt` 重新核准一次采集启动。仅适用于首次采集已超时且已下发的 A 授权已关闭的设备。过期或重复请求返回 409 |
-| POST | `/agent/v1/usage/batches` | 设备的 A 模式高可信事件时间超前且在 5 分钟容差内时，响应中的 `deferred` 列出暂缓入账的 EID。客户端保留原事件并在后续批次重试 |
+| POST | `/agent/v1/usage/batches` | 设备的共享授权高可信事件时间超前且在 5 分钟容差内时，响应中的 `deferred` 列出暂缓入账的 EID。客户端保留原事件并在后续批次重试 |
 | POST | `/api/admin/budgets/refresh-radar` | 仅平台管理员。空对象触发同步公开周估算与匹配价表，成功返回 `{ok:true}`。30 秒内重复刷新返回 429，公开来源失败返回 502，原缓存不被覆盖。周估算要求的价表与公开价表版本不同时，502 附 `code:"price_version_conflict"` 和 `details:{required, public}` |
 | GET | `/agent/v1/state` | 设备会收到 `budgets` 和 `budgetCleanup`。仅在服务端允许原设备继续时附带 `budgetResumeId`。个人独享用户的 `budgets` 为空 |
 | POST | `/agent/v1/budget-cleanup` | 仅相应设备。传入任务的 `id`、`grantId`、`deviceSeq` 和 `status`（`clean` 或 `conflict`）。相同结果可以重试 |
@@ -748,7 +748,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 }
 ```
 
-- `scope` 为 `pool` 或 `account`。`targetId` 对应号池或 A 账号 ID。每个用户、范围和目标只保留一条规则。
+- `scope` 为 `pool` 或 `account`。`targetId` 对应号池或共享账号 ID。每个用户、范围和目标只保留一条规则。
 - `state` 支持 `observe`、`enforce`、`off`。仅 `enforce` 拦截交付。采集已关闭或无法核对时，开启执行返回 503。`extra` 表示本期补额总数，修改时须填写 `reason`。
 - `mode=tokens` 支持 `once`、`day`、`week`、`month`。`mode=plan` 只支持 `week`，同时填写 `plan`（`plus`、`pro100`、`pro200` 或 `pro500`）及 `basisPoints`（2500 代表 25%）。尚无有效基准时不能执行套餐。更改周期、计量方式或档位时通过 `next` 返回下期配置。
 - 规则包含 `limit`、`used`、`remaining`、`warning`、`status`。状态有 `ok`、`waiting`、`exhausted`、`pending`、`stale`、`frozen`、`off`。提醒值为 0、80、95、100。`exhaustionSeq` 区分再次确认耗尽，列表的 `unknownReason` 取规则的 `reviewReason`。等待时可读取 `waitMessage` 和 `nextCheckAt`，管理员另可见待清理、冲突和不兼容设备数。

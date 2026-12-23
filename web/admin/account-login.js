@@ -45,7 +45,7 @@ function poolFields(account) {
   const lease = account?.dispatchMode === 'lease';
   return `<div class="field"><span class="field__label">分发模式</span>
     <div class="segmented" role="group" aria-label="分发模式">
-      ${[['share', 'A 共享'], ['lease', '单设备租用']].map(([mode, label]) => {
+      ${[['share', '共享'], ['lease', '单设备租用']].map(([mode, label]) => {
         const active = (mode === 'lease') === lease;
         return `<button type="button" class="segmented__item${active ? ' is-active' : ''}" aria-pressed="${active}" data-dm="${mode}">${label}</button>`;
       }).join('')}

@@ -138,7 +138,7 @@ func TestSingleModeAutoDispatchAndAccountChange(t *testing.T) {
 	}
 }
 
-func TestSingleModeLeaseIsNeverStolen(t *testing.T) {
+func TestSingleModeRentalIsNeverStolen(t *testing.T) {
 	f := newHealthFixture(t)
 	ctx := context.Background()
 	acc := f.account("single-b", "cg-b", store.GrantLease, "pro")
@@ -146,13 +146,24 @@ func TestSingleModeLeaseIsNeverStolen(t *testing.T) {
 	d1, ch1 := f.device(tenant)
 	d2, _ := f.device(tenant)
 	if pushed, err := f.coord.EnsureTenantDeviceAutoGrant(ctx, d1); err != nil || !pushed {
-		t.Fatalf("lease auto grant: %v %v", pushed, err)
+		t.Fatalf("rental auto grant: %v %v", pushed, err)
 	}
-	if m := waitPush(t, ch1, acc); m.Mode != store.GrantLease || m.RefreshToken == vault.PlaceholderRefreshToken {
-		t.Fatalf("expected a real lease push: %+v", m)
+	if m := waitPush(t, ch1, acc); m.Mode != store.GrantShare || m.RefreshToken != vault.PlaceholderRefreshToken {
+		t.Fatalf("expected the AT with a placeholder RT: %+v", m)
 	}
 	if pushed, err := f.coord.EnsureTenantDeviceAutoGrant(ctx, d2); err != nil || pushed || activeAccount(t, f.st, d2) != "" {
-		t.Fatalf("second device must not take the lease: %v %v", pushed, err)
+		t.Fatalf("second device must not take the account: %v %v", pushed, err)
+	}
+	// It moves on once the first computer stops, and the first one does not
+	// take it back by itself.
+	if err := f.st.StopDispatch(d1); err != nil {
+		t.Fatal(err)
+	}
+	if pushed, err := f.coord.EnsureTenantDeviceAutoGrant(ctx, d2); err != nil || !pushed || activeAccount(t, f.st, d2) != acc {
+		t.Fatalf("freed account was not given to the next device: %v %v", pushed, err)
+	}
+	if pushed, err := f.coord.EnsureTenantDeviceAutoGrant(ctx, d1); err != nil || pushed || activeAccount(t, f.st, d1) != "" {
+		t.Fatalf("stopped device took the account back: %v %v", pushed, err)
 	}
 }
 
@@ -410,9 +421,7 @@ func TestReviewRegressionsModeTransitionsPoolExpiryAndVoluntaryReturn(t *testing
 	bAcc := f.account("lease-b", "cg-b", store.GrantLease, "plus")
 	tB := f.tenant(&store.TenantModeConfig{AccessMode: store.AccessSingle, SingleAccountID: bAcc})
 	devB, chB := f.device(tB)
-	if ok, err := f.coord.EnsureTenantDeviceAutoGrant(ctx, devB); err != nil || !ok {
-		t.Fatalf("single lease auto grant: ok=%v err=%v", ok, err)
-	}
+	leaseTo(t, f.coord, bAcc, devB, store.GrantTerm{Minutes: 600, ForceDirect: true})
 	waitPush(t, chB, bAcc)
 	gB, _, _ := f.st.CheckActiveGrantValid(devB)
 	accB, _, err := f.st.GetAccountTokens(bAcc)
