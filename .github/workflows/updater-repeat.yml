@@ -22,7 +22,7 @@ jobs:
           go-version-file: clients/desktop/go.mod
       - shell: pwsh
         run: |
-          git checkout -q 8b37f1e; git log --oneline -1
+          git checkout -q f08ffcc; git log --oneline -1
           if ('${{ matrix.what }}' -eq 'logins') {
             $out = go test ./internal/agent -v -count=100 -timeout 60m -run '^(TestOwnLoginWithoutContact|TestOwnLoginRenewedByTheServer)$' 2>&1
           } elseif ((Get-Command gcc -ErrorAction SilentlyContinue) -and (Test-Path (gcc --print-file-name=libsynchronization.a))) {
