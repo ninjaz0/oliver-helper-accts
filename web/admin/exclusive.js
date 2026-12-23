@@ -83,8 +83,7 @@ export function renderExclusiveAdmin(snap, checks = new Map(), total = (snap.exc
   const now = Date.parse(snap.serverTime) || Date.now();
   return `<section class="panel"><div class="panel__head">
     <h2 class="panel__title">独享账号 · ${cards.length === total ? total : `${cards.length} / ${total}`}</h2>
-    <div class="toolbar__group"><span class="field__hint">每个账号仅分配给一人，有效期从交付时开始</span>
-      ${snap.clientLogin ? `<button type="button" class="btn btn--sm" data-exclusive="settings">登录方式 · ${{ on: '用户电脑', test: '仅内测' }[snap.clientLogin] || '服务器'}</button>` : ''}</div>
+    <div class="toolbar__group">${snap.clientLogin ? `<button type="button" class="btn btn--sm" data-exclusive="settings">登录方式 · ${{ on: '用户电脑', test: '仅内测' }[snap.clientLogin] || '服务器'}</button>` : ''}</div>
   </div>${cards.length ? `<div class="table-wrap"><table class="exclusive-table">
     <thead><tr><th>账号 / 套餐</th><th>状态 / 用户</th><th>剩余额度</th><th>服务有效期</th><th class="actions-heading">操作</th></tr></thead>
     <tbody>${cards.map((a) => accountRow(a, users, snap.devices, checks.has(a.id), now)).join('')}</tbody></table></div>` :
@@ -138,9 +137,9 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
         </div></div>
       <div class="field" data-signin-part="user"><label class="field__label" for="exclusive-plan">套餐</label>
         <select class="select" id="exclusive-plan"><option value="">请选择</option><option value="plus">Plus</option><option value="pro">Pro</option></select>
-        <div class="field__hint">${snapshot().clientLogin === 'test' ? '目前只有内测用户能领到这样的账号。' : ''}首次登录时核对。登录不了或套餐不符，会自动给用户换一个，每个订单换一次。</div></div>` : ''}
+        ${snapshot().clientLogin === 'test' ? '<div class="field__hint">目前只有内测用户能领到这样的账号。</div>' : ''}</div>` : ''}
       <div data-signin-part="server">${methodPicker()}</div>
-      <div class="banner banner--info"><div class="banner__body"><div>入库后不计时，交付给用户时开始计算。商店订单按商品的天数交付。<span data-signin-part="server">授权页需要你本人确认。授权完成后，服务天数不能再修改，请先核对。</span></div></div></div>
+      <div class="banner banner--info" data-signin-part="server"><div class="banner__body">授权完成后，服务天数不能再修改。</div></div>
       <div class="field__hint" role="status" id="exclusive-saved" hidden></div>
       ${errorBox}</form>`, `${cancel}<button type="submit" form="exclusive-form" class="btn btn--primary" id="exclusive-submit">保存并生成授权链接</button>`);
     const form = $('#exclusive-form');

@@ -969,8 +969,8 @@ function renderOverview(snap) {
               <thead><tr><th>操作</th><th>详情</th><th>时间</th></tr></thead>
               <tbody>
                 ${recentAudit.map((l) => `<tr>
-                  <td><div class="cell-main">${esc(auditAction(l.action))}</div><div class="cell-sub">${esc(auditActor(l.actor))}</div><div class="cell-sub">${esc(l.targetType)} ${esc(l.targetId)}</div></td>
-                  <td>${esc(l.detail || '—')}</td>
+                  <td><div class="cell-main">${esc(auditAction(l.action))}</div><div class="cell-sub">${esc(auditActor(l.actor))}</div></td>
+                  <td class="recent-detail" title="${esc(`${l.targetType} ${l.targetId}`)}">${esc(l.detail || `${l.targetType} ${shortID(l.targetId, 10)}`)}</td>
                   <td class="num muted">${esc(fmtRelative(l.at))}</td>
                 </tr>`).join('')}
               </tbody>
@@ -1090,7 +1090,7 @@ function renderAccounts(snap) {
             <button type="button" class="btn btn--sm" data-usage-all>检测号池</button>
           </div>
         </div>
-        <p class="field__hint panel__note">测额和深测会访问上游。发现严重异常时，可能触发已启用的自动换号。</p>
+        <p class="field__hint panel__note">测额和深测可能触发自动换号。</p>
         <div id="acc-table-slot"></div>
       </div>
     `;
@@ -1279,10 +1279,6 @@ function renderUsage(snap) {
   if (!$('#usage-root')) {
     $('#workspace').innerHTML = `
       <div id="usage-root" class="usage-root">
-        <div class="usage-note">
-          <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
-          <span>口径：客户端上报的本机 Codex 已观测 Token 用量（不含云端任务与普通 ChatGPT 聊天），默认按北京时间（UTC+8）自然日统计；正式总数仅含高置信归属记录，严禁作为自动扣费凭证。</span>
-        </div>
         <div class="usage-note usage-note--warn" id="usage-disabled" hidden>
           <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
           <span id="usage-disabled-text"></span>
@@ -1297,7 +1293,7 @@ function renderUsage(snap) {
               <select class="select" id="usage-tenant" aria-label="按用户筛选"></select>
               <select class="select" id="usage-account" aria-label="按账号筛选"></select>
               <span class="usage-chips" id="usage-chips"></span>
-              <label class="checkbox-row"><input type="checkbox" id="usage-est"><span>显示旧版 Codex 估算（单独分列，不并入正式总数）</span></label>
+              <label class="checkbox-row"><input type="checkbox" id="usage-est"><span>显示旧版 Codex 估算</span></label>
               <span class="usage-est-note" id="usage-est-note" hidden></span>
               <span class="usage-filters__spacer"></span>
               <span class="usage-updated" id="usage-updated"></span>
@@ -1332,7 +1328,6 @@ function renderUsage(snap) {
           <div class="panel__head">
             <div>
               <h2 class="panel__title">设备采集状态</h2>
-              <div class="usage-panel-sub">客户端每 5 分钟或状态切换时上报；仅统计使用平台托管账号期间的本机记录。</div>
             </div>
           </div>
           <div id="usage-devices"><div class="usage-loading">加载中…</div></div>
@@ -1341,8 +1336,7 @@ function renderUsage(snap) {
         <div class="panel panel--quota">
           <div class="panel__head">
             <div>
-              <h2 class="panel__title">上游额度使用率历史（% · 非 Token，仅供对照）</h2>
-              <div class="usage-panel-sub usage-panel-sub--quota">此处显示整个账号的使用率。个人余额和 Plus 基准请查看「个人额度」。</div>
+              <h2 class="panel__title">上游额度使用率历史</h2>
             </div>
             <select class="select select--sm" id="usage-quota-account" aria-label="选择账号查看额度历史"></select>
           </div>
@@ -1994,7 +1988,6 @@ function renderPools(snap) {
     <div class="panel">
       <div class="panel__head">
         <h2 class="panel__title">账号池</h2>
-        <span class="field__hint">不含独享账号。占用含主用、待命和归还中。可发放只看账号自身条件，共享账号占用后仍可发放，具体用户和设备的限制在发放时核对。</span>
       </div>
       ${snap.pools.length === 0
         ? `<div class="empty"><div class="empty__title">暂无账号池</div><button type="button" class="btn" data-action="new-pool">新建账号池</button></div>`
@@ -2033,7 +2026,7 @@ function renderPools(snap) {
 // --- Devices Tab ---
 
 function certificateText(d) {
-  if (!d.certFingerprint && !d.certIssuedAt && !d.certExpiresAt) return '证书不适用或无记录';
+  if (!d.certFingerprint && !d.certIssuedAt && !d.certExpiresAt) return '';
   const left = Date.parse(d.certExpiresAt) - clock.now();
   const status = left <= 0 ? '已过期' : left <= 7 * 86400000 ? '7 天内到期' : '';
   return '证书签发 ' + (d.certIssuedAt ? fmtDateTime(d.certIssuedAt) : '未知') +
@@ -2116,7 +2109,7 @@ function renderDevices(snap) {
                   </td>
                   ${exits ? `<td data-label="出口 IP" class="exit-cell" ${d.status === 'active' ? `data-exit-device="${esc(d.id)}"` : ''}><span class="muted">—</span></td>` : ''}
                   <td data-label="环境">
-                    <div class="cell-sub">${esc(certificateText(d))}</div>
+                    ${certificateText(d) ? `<div class="cell-sub">${esc(certificateText(d))}</div>` : ''}
                     <div class="cell-main">${appParts.length ? esc(appParts.join(' · ')) : '<span class="muted">—</span>'}</div>
                   </td>
                   <td data-label="当前授权">
@@ -2554,7 +2547,6 @@ function openTenantModal(existing = null) {
     existing ? `编辑 · ${existing.name}` : '新建用户',
     `
       <form id="tenant-form" class="form-stack">
-        <p class="field__hint">${existing ? esc(existing.id) : '本页新建默认个人独享，API 省略用户类型时默认号池。'} 管理员不能获配独享卡。修改密码将退出原有会话。</p>
         ${self ? '<p>正在编辑本人。停用或取消管理员须由其他管理员操作。</p>' : ''}
         <div id="tf-migration" role="status" class="review-copy" hidden></div>
         <div class="segmented segmented--fill" id="tf-kind" role="group" aria-label="用户类型">
@@ -2579,6 +2571,7 @@ function openTenantModal(existing = null) {
           <div class="field">
             <label class="field__label" for="tf-pass">${existing && existing.hasPassword ? '重置密码' : '密码（6–128 字节）'}</label>
             <input id="tf-pass" class="input" type="password" ${existing ? '' : 'required'} autocomplete="new-password" placeholder="${existing && existing.hasPassword ? '留空不修改' : '输入密码'}">
+            ${existing ? '<span class="field__hint">改密码会退出原有登录</span>' : ''}
           </div>
         </div>
         <div class="form-grid">
@@ -2600,7 +2593,6 @@ function openTenantModal(existing = null) {
             <input type="checkbox" id="tf-admin" ${self ? 'disabled' : ''} ${existing?.isAdmin ? 'checked' : ''}>
             <span>同时具备平台管理员权限</span>
           </label>
-          <span class="field__hint">网页登录后进入管理控制台；桌面客户端始终按普通用户授权。</span>
         </div>
         <div class="field">
           <label class="checkbox-row">
@@ -2636,7 +2628,7 @@ function openTenantModal(existing = null) {
           ${pools.length === 0
             ? '<span class="field__hint">暂无账号池</span>'
             : `<div class="pool-expiry-list">${pools.map(poolRow).join('')}</div>
-               <span class="field__hint">用户账号长期有效；每个号池单独设置到期日，留空为永久。修改已过期号池的日期即可续期。</span>`}
+               <span class="field__hint">留空为永久。</span>`}
         </div>
         <div class="form-stack" data-fields="managed">
           <div class="field">
@@ -3612,7 +3604,7 @@ function errorTime(t) {
 }
 function renderErrors() {
   if ($('#error-list')) { $('#error-list').refresh(); return; }
-  $('#workspace').innerHTML = `<div class="panel"><div class="panel__head"><div class="toolbar">
+  $('#workspace').innerHTML = `<div class="panel"><div class="panel__head"><div class="toolbar toolbar--filters">
     <div class="segmented" id="error-tabs">
       <button class="segmented__item is-active">客户端上报 (<span id="report-count">…</span>)</button>
       <button class="segmented__item">服务端错误 (<span id="server-count">…</span>)</button>

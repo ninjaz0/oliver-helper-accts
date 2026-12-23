@@ -167,7 +167,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     wallet: () => load('wallet', task => Promise.all([api.wallet({}, task), api.shop(task)]), ([w, data]) => {
       shop = data;
       const open = w.topups.find(t => t.status === 'pending' && Date.parse(t.expiresAt) > now());
-      root.innerHTML = panel('账户余额', balance(w.wallet) + `<p class="field__hint shop-note">付款时先用返利余额。余额不能提现，付错或重复充值请联系管理员。</p>` +
+      root.innerHTML = panel('账户余额', balance(w.wallet) + `<p class="field__hint shop-note">余额不能提现。</p>` +
         (data.canTopup ? `<form class="shop-topup" id="topup-form" novalidate><div class="field"><label class="field__label" for="topup-amount">充值金额（元）</label>
           <input class="input num" id="topup-amount" inputmode="decimal" autocomplete="off" placeholder="${yuan(data.topupMin)} 至 ${yuan(data.topupMax)}" ${data.paused ? 'disabled' : ''}></div>
           <button type="submit" class="btn btn--primary" ${data.paused ? 'disabled' : ''}>支付宝充值</button><div class="form-error" id="topup-error" role="alert" hidden></div></form>`
@@ -188,7 +188,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       root.innerHTML = panel('邀请好友', v.code && v.status === 'active' ? `<div class="shop-invite">
           <div class="highlight-code"><div><div class="field__hint">我的邀请码</div><div class="highlight-code__val">${esc(v.code)}</div></div>
             <button type="button" class="btn btn--sm" data-copy="${esc(v.code)}">复制</button></div>
-          <p class="field__hint">好友注册时填写此码。好友每笔订单中用充值余额支付的部分，默认返 ${v.rebateBp / 100}% 到你的返利余额，部分商品比例不同。交付满 ${v.rebateDays} 天后到账。${v.maxUses ? `可邀请 ${v.maxUses} 人，已用 ${v.used} 人。` : ''}</p></div>`
+          <p class="field__hint">好友下单返 ${v.rebateBp / 100}%，交付 ${v.rebateDays} 天后到账。${v.maxUses ? `可邀请 ${v.maxUses} 人，已用 ${v.used} 人。` : ''}</p></div>`
         : `<div class="empty"><div class="empty__title">${v.code ? '你的邀请码已停用' : '还没有邀请码'}</div><div class="empty__desc">${v.code ? '请联系管理员。' : '首笔使用充值余额的订单交付后，会自动获得一个固定邀请码。'}</div></div>`) +
         panel('返利', `<div class="shop-balance"><div><span class="cell-sub">已邀请</span><strong class="num">${v.invited} 人</strong></div>
           <div><span class="cell-sub">待到账</span><span class="num">${yuan(v.pending)}</span></div><div><span class="cell-sub">累计到账</span><span class="num">${yuan(v.earned)}</span></div></div>` +
@@ -202,7 +202,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
           <div class="field"><label class="field__label" for="pw-again">再次输入新密码</label><input class="input" id="pw-again" type="password" autocomplete="new-password"></div>
           <label class="checkbox-row"><input type="checkbox" id="pw-devices"><span>同时退出全部电脑（需要重新登录客户端）</span></label>
           <div class="form-error" id="pw-error" role="alert" hidden></div><div><button type="submit" class="btn btn--primary">保存新密码</button></div>
-          <p class="field__hint">修改后其他网页会退出登录。忘记密码只能联系管理员重置，请准备好最近的订单号或充值记录。</p></form>`) +
+          <p class="field__hint">修改后其他网页会退出登录。</p></form>`) +
         panel('登录中的网页', `<div class="table-wrap"><table><thead><tr><th>浏览器</th><th>来源</th><th>登录时间</th></tr></thead><tbody>${v.sessions.map(x =>
           `<tr><td>${esc(browser(x.agent))}${x.current ? ' <span class="badge badge--brand">当前</span>' : ''}</td><td class="mono">${esc(x.ip)}</td><td class="num muted">${esc(fmtDateTime(x.createdAt))}</td></tr>`).join('')}</tbody></table></div>`,
         '<button type="button" class="btn btn--sm" data-end-sessions>退出其他网页</button>') +
@@ -258,7 +258,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
         <span class="field__hint">剩余时间保留，在原到期时间上增加 ${p.days} 天，不需要重新登录。</span></div>` : ''}
       <dl class="shop-sum"><div><dt>价格</dt><dd class="num">${yuan(p.price)}</dd></div><div><dt>账户余额</dt><dd class="num">${yuan(have)}</dd></div>
         <div><dt>${pay ? '支付宝支付' : short > 0 ? '还差' : '付款后余额'}</dt><dd class="num">${yuan(pay || Math.abs(short))}</dd></div></dl>
-      ${pay ? `<p class="field__hint">付款后自动下单，不用再确认。${have ? '余额先抵扣，' : ''}${pay > short ? `单笔最低支付 ${yuan(pay)}，多出的 ${yuan(pay - short)} 留在余额。` : have ? '其余用支付宝支付。' : ''}付款期间如果价格变化或无法下单，款项会留在余额中。</p>` : ''}
+      ${pay ? `<p class="field__hint">付款后自动下单。${pay > short ? `单笔最低支付 ${yuan(pay)}，多出的 ${yuan(pay - short)} 留在余额。` : ''}无法下单时，款项留在余额。</p>` : ''}
       ${waits ? '<p class="field__hint">暂时无货，付款后排队，补货后按付款顺序自动交付。交付前可以取消，全额退回余额。</p>' : ''}
       ${p.effect === 'exclusive' ? `<p class="field__hint">交付后开始计算 ${p.days} 天。购买后在客户端点「一键上号」。</p>` : ''}</form>`,
     `<button type="button" class="btn" data-modal-cancel>取消</button>${short > 0
@@ -335,7 +335,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
   function requestHelp(o) {
     open('申请售后', `<form class="form-stack" id="help-form" novalidate><p class="cell-sub">${esc(o.name)} · ${esc(o.cardEmail || o.id)}</p>
       <div class="field"><label class="field__label" for="help-text">遇到的问题</label><textarea class="textarea" id="help-text" maxlength="200" placeholder="例如无法登录、提示的错误和出现时间"></textarea>
-      <span class="field__hint">管理员会判断重新授权、补发或退款。${o.status === 'aftersale' ? '账号恢复前不计时' : '处理期间服务照常计时'}，请勿填写密码。</span></div><div class="form-error" role="alert" id="help-error" hidden></div></form>`,
+      <span class="field__hint">${o.status === 'aftersale' ? '账号恢复前不计时。' : '处理期间照常计时。'}</span></div><div class="form-error" role="alert" id="help-error" hidden></div></form>`,
     '<button type="button" class="btn" data-modal-cancel>取消</button><button type="submit" form="help-form" class="btn btn--primary">提交</button>');
     const form = document.querySelector('#help-form');
     if (form) form.onsubmit = async (event) => {

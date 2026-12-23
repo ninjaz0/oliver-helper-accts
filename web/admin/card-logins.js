@@ -48,12 +48,7 @@ export function editPayload(card, values) {
   return !Object.keys(body).length && card.status !== 'fault' ? { problem: '没有要保存的修改。' } : { body };
 }
 
-/** What a change of the switch costs, or has to wait for. */
-export function loginModeNote(set, mode, waiting) {
-  if (mode === 'off') return set.mode === 'off' ? '' : `已交付但没有登录过的账号要由管理员授权${set.unverified ? `，库存里 ${set.unverified} 个没有登录过的账号不能再出售` : ''}。`;
-  if (mode === 'test' && !set.insiders) return '还没有内测用户，请先在用户管理里勾选。';
-  return waiting ? `${waiting} 台电脑要先更新客户端才能登录。` : '';
-}
+export const loginModeNote = (set, mode) => (mode === 'test' && !set.insiders ? '还没有内测用户，请先在用户管理里勾选。' : '改回服务器登录后，没登录过的账号要重新授权。');
 
 export function createCardLogins({ snapshot, openModal, closeModal, toast, refreshState, setModalLocked }) {
   const find = (id) => snapshot()?.exclusiveAccounts?.find((a) => a.id === id);
@@ -72,12 +67,10 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
           <input class="input" id="card-seed" type="password" autocomplete="new-password" spellcheck="false" placeholder="留空表示不改"></div>
         <div class="field"><label class="field__label" for="card-inbox">取信链接（可选）</label>
           <input class="input" id="card-inbox" type="password" autocomplete="new-password" spellcheck="false" placeholder="${card.hasInbox ? '已设置，留空表示不改' : 'https://…'}">
-          <div class="field__hint">OpenAI 要求邮箱验证码时，由服务器读取。链接不会发给用户。</div>
           ${card.hasInbox ? '<label class="checkbox-row"><input type="checkbox" id="card-clear-inbox"><span>删除取信链接</span></label>' : ''}</div>
         <div class="field"><label class="field__label" for="card-plan">套餐</label>
           <select class="select" id="card-plan" ${planFixed ? 'disabled' : ''}>${card.planType ? '' : '<option value="">未选择</option>'}
-            ${[['plus', 'Plus'], ['pro', 'Pro']].map(([id, name]) => `<option value="${id}" ${card.planType === id ? 'selected' : ''}>${name}</option>`).join('')}</select>
-          ${planFixed ? '<div class="field__hint">登录过的账号以登录结果为准</div>' : ''}</div>
+            ${[['plus', 'Plus'], ['pro', 'Pro']].map(([id, name]) => `<option value="${id}" ${card.planType === id ? 'selected' : ''}>${name}</option>`).join('')}</select></div>
         ${card.status === 'fault' ? '<div class="banner banner--info"><div class="banner__body">保存后会清除异常。已经从用户那里换下来的账号，要换新密码才能重新入库。</div></div>' : ''}
         <div class="form-error" role="alert" id="card-error" hidden></div></form></div>`,
     '<button type="button" class="btn" id="card-close">关闭</button><button type="submit" form="card-edit" class="btn btn--primary" id="card-save">保存修改</button>',
@@ -134,16 +127,12 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
   async function settings() {
     let set;
     try { set = await api.clientLogin(); } catch (error) { toast(error.message, 'error'); return; }
-    const users = snapshot().tenants.filter((t) => t.userKind === 'exclusive' && !t.isAdmin);
-    const computers = snapshot().devices.filter((d) => d.status === 'active' && users.some((t) => t.id === d.tenantId));
-    const insider = (d) => users.some((t) => t.id === d.tenantId && t.insider);
-    const waiting = (mode) => computers.filter((d) => !d.signsIn && (mode === 'on' || insider(d))).length;
     const option = (id, name) => `<label class="checkbox-row"><input type="radio" name="client-login" value="${id}" ${set.mode === id ? 'checked' : ''}><span>${name}</span></label>`;
     openModal('独享账号的登录方式', `<form class="form-stack" id="client-login-form">
       ${option('off', '由服务器登录')}
       ${option('test', '仅内测用户在自己的电脑上登录')}
       ${option('on', '所有用户都在自己的电脑上登录')}
-      <p class="field__hint" id="client-login-note" role="status" hidden></p>
+      <p class="field__hint" id="client-login-note" role="status"></p>
       <details class="tenant-advanced"><summary>登录页识别规则</summary>
         <textarea class="textarea mono" id="client-login-rules" rows="10" spellcheck="false" aria-label="登录页识别规则">${esc(set.rules || set.builtinRules)}</textarea>
         <button type="button" class="btn btn--sm" id="client-login-default">恢复默认规则</button></details>
@@ -152,13 +141,7 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
     const form = $('#client-login-form'), save = $('#client-login-save'), err = $('#client-login-error');
     const rules = $('#client-login-rules');
     const mode = () => form.querySelector('[name=client-login]:checked')?.value;
-    // Only what the choice needs from the administrator.
-    const sync = () => {
-      const text = loginModeNote(set, mode(), waiting(mode()));
-      $('#client-login-note').textContent = text;
-      $('#client-login-note').hidden = !text;
-      err.hidden = true;
-    };
+    const sync = () => { $('#client-login-note').textContent = loginModeNote(set, mode()); err.hidden = true; };
     sync();
     form.onchange = sync;
     $('#client-login-cancel').onclick = closeModal;

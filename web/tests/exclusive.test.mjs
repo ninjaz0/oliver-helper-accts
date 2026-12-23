@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { editPayload, loginList, loginModeNote, openLogins } from '../admin/card-logins.js';
 import { createExclusiveAdmin, eligibleUsers, intakePreview, renderExclusiveAdmin } from '../admin/exclusive.js';
 import { api, APIError, watchSessionChanges } from '../api.js';
-import { exclusiveForUser, exclusivePortal, exclusiveQuota, exclusiveSelect, exclusiveWithChange } from '../exclusive.js';
+import { cardsInService, exclusiveForUser, exclusivePortal, exclusiveQuota, exclusiveSelect, exclusiveWithChange } from '../exclusive.js';
 
 const email = 'example@example.test';
 const now = Date.parse('2026-05-23T18:00:00Z');
@@ -224,10 +224,7 @@ test('each computer has its own card, and only usable cards can be selected', ()
   assert.match(exclusivePortal([other], now, tenant, false, []), /没有电脑使用/);
   assert.equal(html.match(/badge--warn">已耗尽/g).length, 2, 'exhausted cards carry a badge');
   assert.match(html, /data-exclusive-auto-switch[^>]*checked/);
-  assert.match(html, /各自切到下一个仍有额度的账号/);
-  assert.match(html, /额度未知的账号不会被选中/);
   assert.doesNotMatch(exclusivePortal([], now, user), /额度用完自动切换下一个账号/);
-  assert.match(exclusivePortal([{ ...other, planType: 'pro' }], now, user), /账号周额度用完时/);
   assert.match(exclusivePortal(cards, now, tenant, true), /data-exclusive-auto-switch[^>]*disabled/);
 
   const first = exclusiveSelect(devices[0], cards, now);
@@ -291,11 +288,21 @@ test('exclusive selection, dispatch, acknowledgment and revocation are separate 
   assert.equal(change.exclusiveConfirmedAt, '');
 });
 
-test('enabled switch can be disabled without usable cards and uncertain readings never round to full', () => {
+test('automatic switching shows with two accounts in service, and uncertain readings never round to full', () => {
   const html = exclusivePortal([], now, { ...user, exclusiveAutoSwitch: true, hasExclusiveHistory: true });
-  assert.match(html, /data-exclusive-auto-switch[^>]*checked/);
+  assert.doesNotMatch(html, /auto-switch|切换规则/);
   assert.match(html, /商店重新购买/);
-  assert.match(html, /到期时.*回退/);
+  const one = { ...card, id: 'one', status: 'assigned', endsAt: later };
+  for (const [cards, n] of [[[one], 1], [[one, { ...one, id: 'old', endsAt: earlier }], 1], [[one, { ...one, id: 'old', status: 'expired' }], 1],
+    [[one, { ...one, id: 'two' }], 2], [[one, { ...one, id: 'two', status: 'needs_relogin' }], 2], [[one, { ...one, id: 'two', status: 'fault', endsAt: '' }], 2]]) {
+    assert.equal(cardsInService(cards, now), n);
+    assert.equal(cardsInService(cards, { now: () => now }), n, 'the portal passes its clock');
+    for (const exclusiveAutoSwitch of [false, true]) {
+      const page = exclusivePortal(cards, now, { ...user, exclusiveAutoSwitch });
+      assert.equal(/data-exclusive-auto-switch/.test(page), n > 1);
+      assert.equal(/data-exclusive-auto-switch[^>]*checked/.test(page), n > 1 && exclusiveAutoSwitch);
+    }
+  }
   const sample = { ...card, quota: [{ seconds: 604800, remaining: 99.999, resetAt: later }] };
   assert.match(exclusiveQuota(sample, now), /&gt;99.99%/);
   for (const q of [exclusiveQuota(sample, { now: () => now, inBand: () => true }),
@@ -378,12 +385,8 @@ test('the portal marks computers that have to sign in first, and pauses a broken
   assert.doesNotMatch(html, /<time|到期 ·/);
 });
 
-test('the sign-in switch says only what the administrator has to do', () => {
-  const set = { mode: 'off', insiders: 2, unverified: 3 };
-  assert.equal(loginModeNote(set, 'off', 5), '');
-  assert.equal(loginModeNote(set, 'on', 0), '');
-  assert.match(loginModeNote(set, 'on', 5), /5 台电脑要先更新/);
-  assert.match(loginModeNote({ ...set, insiders: 0 }, 'test', 0), /先在用户管理里勾选/);
-  assert.match(loginModeNote({ ...set, mode: 'on' }, 'off', 0), /由管理员授权，库存里 3 个/);
-  assert.doesNotMatch(loginModeNote({ ...set, mode: 'on', unverified: 0 }, 'off', 0), /库存/);
+test('the sign-in switch says when nobody could take part', () => {
+  assert.match(loginModeNote({ insiders: 0 }, 'test'), /先在用户管理里勾选/);
+  assert.match(loginModeNote({ insiders: 2 }, 'test'), /重新授权/);
+  assert.match(loginModeNote({ insiders: 0 }, 'on'), /重新授权/);
 });

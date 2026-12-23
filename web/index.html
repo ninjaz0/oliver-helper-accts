@@ -150,20 +150,20 @@
         <select class="select" id="portal-tenant-select"></select>
         <strong id="preview-target" role="status"></strong>
       </div>
-      <div class="portal-sync">
+      <div class="portal-bar">
+        <nav class="segmented portal-nav" id="portal-nav" aria-label="门户导航" hidden>
+          <button type="button" class="segmented__item is-active" aria-current="page" data-view="service">我的服务</button>
+          <button type="button" class="segmented__item" data-view="shop">商店</button>
+          <button type="button" class="segmented__item" data-view="orders">订单</button>
+          <button type="button" class="segmented__item" data-view="wallet">钱包</button>
+          <button type="button" class="segmented__item" data-view="invite">邀请好友</button>
+          <button type="button" class="segmented__item" data-view="security">账号安全</button>
+        </nav>
         <span id="sync-at"></span>
         <div id="sync-warning" role="alert" hidden></div>
         <div id="check-result" role="status"></div>
         <div id="snapshot-result" role="status"></div>
       </div>
-      <nav class="segmented portal-nav" id="portal-nav" aria-label="门户导航" hidden>
-        <button type="button" class="segmented__item is-active" aria-current="page" data-view="service">我的服务</button>
-        <button type="button" class="segmented__item" data-view="shop">商店</button>
-        <button type="button" class="segmented__item" data-view="orders">订单</button>
-        <button type="button" class="segmented__item" data-view="wallet">钱包</button>
-        <button type="button" class="segmented__item" data-view="invite">邀请好友</button>
-        <button type="button" class="segmented__item" data-view="security">账号安全</button>
-      </nav>
       <div id="shop-notice" class="banner banner--warn" role="status" hidden></div>
       <div id="portal-shop" class="portal-content" hidden></div>
       <div id="portal-service">
@@ -178,7 +178,7 @@
         <div class="panel__head">
           <div>
             <h2 class="panel__title">用量统计</h2>
-            <div class="usage-panel-sub" id="pu-sub" role="status">北京时间 · 按日</div>
+            <div class="usage-panel-sub" id="pu-sub" role="status"></div>
           </div>
           <div class="segmented" id="pu-range" role="group" aria-label="时间范围">
             <button type="button" class="segmented__item" aria-pressed="false" data-pu-range="7">7 天</button>
@@ -187,10 +187,6 @@
           </div>
         </div>
         <div class="usage-portal__body">
-          <div class="usage-note">
-            <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
-            <span>日期范围仅控制历史观测用量，个人额度按当前周期核算。基于本机 Codex 日志统计，仅包含使用平台托管账号期间可验证的记录，不含提示词、代码、云端任务及本机个人账号消费。</span>
-          </div>
           <div id="pu-summary" aria-live="polite"></div>
           <div id="pu-trend"></div>
         </div>
@@ -203,10 +199,6 @@
           </div>
         </div>
         <div id="pu-breakdown"></div>
-        <div class="usage-portal__bar">
-          <h3 class="usage-portal__title">设备采集状态</h3>
-        </div>
-        <div class="usage-portal__devices" id="pu-devices"></div>
       </section>
       </div>
     </main>

@@ -249,9 +249,6 @@ func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMes
 			return nil, err
 		}
 	}
-	if method == "login" || method == "login_at_server" {
-		b.ackEgressNotice() // the window this comes from says it
-	}
 	res, err := b.core.Call(ctx, method, params)
 	if err != nil {
 		if method == "login" || method == "login_at_server" {
