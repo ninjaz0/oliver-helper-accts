@@ -222,6 +222,7 @@ const (
 	StepConsent     = "确认授权"
 	StepSkip        = "跳过提示页"
 	StepNext        = "继续下一步"
+	StepCheck       = "OpenAI 正在检查浏览器"
 	StepHuman       = "等你完成安全验证"
 	StepEmailCode   = "要求邮箱验证码"
 	StepManual      = "没认出的页面"
@@ -274,6 +275,7 @@ type Flow struct {
 	lastKey      string    // the latest click, to notice a page that does not move
 	lastAt       time.Time
 	unknown      time.Time
+	check        time.Time // since when a security check shows
 	path         string
 }
 
@@ -287,6 +289,7 @@ const (
 	stuckAfter  = 25 * time.Second       // a page that is not busy and still did not move
 	busyLimit   = 90 * time.Second       // over a slow connection OpenAI takes 20 seconds per step
 	unknownWait = 12 * time.Second
+	checkWait   = 15 * time.Second // most security checks pass by themselves
 	maxTries    = 2
 )
 
@@ -372,8 +375,15 @@ func (f *Flow) Next(p Page, now time.Time) Action {
 	password, code, email := p.field("password"), p.field("code"), p.field("email")
 	if r.is("humanTitle", p.Title) || p.Check && password == nil && code == nil && email == nil {
 		f.unknown = time.Time{}
+		if f.check.IsZero() {
+			f.check = now
+		}
+		if now.Sub(f.check) < checkWait {
+			return Action{Step: StepCheck, Note: "通常会自动通过。如果出现方框，请点一下"}
+		}
 		return Action{Step: StepHuman, Note: "请在登录窗口里完成安全验证，完成后会自动继续"}
 	}
+	f.check = time.Time{}
 	if !slices.Contains(r.click, p.origin()) && !slices.Contains(r.fill, p.origin()) {
 		a := f.lost(now, "页面不在 OpenAI 的登录域名下")
 		a.Stuck = a.Step == StepManual

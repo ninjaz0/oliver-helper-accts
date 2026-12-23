@@ -147,6 +147,8 @@ func (g *Guide) turn(ctx context.Context) error {
 			return &Refused{FaultMail, a.Note}
 		}
 		g.say(a.Step, a.Note, false)
+	case StepCheck:
+		g.say(a.Step, a.Note, false)
 	case StepHuman, StepManual:
 		if a.Stuck && g.restart(a.Note, p.path()) {
 			return nil

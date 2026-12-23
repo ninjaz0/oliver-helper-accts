@@ -51,7 +51,7 @@ function draw() { live = false; if (has('mailbox') && location.pathname === '/em
 if (has('human') && !sessionStorage.human) {
   document.title = 'Just a moment...';
   app.replaceChildren(el('h1', {}, '安全验证'), el('input', { type: 'hidden', name: 'cf-turnstile-response' }), el('button', { id: 'human', type: 'button', onclick: () => { sessionStorage.human = '1'; document.title = '登录 - 练习页面'; draw(); } }, '我是真人（练习）'));
-  if (has('self')) setTimeout(() => document.getElementById('human').click(), 5000);
+  if (has('self')) setTimeout(() => document.getElementById('human').click(), has('long') ? 19000 : 5000);
 } else if (has('dead') && !sessionStorage.dead) {
   sessionStorage.dead = '1'; // the first time, nothing ever shows up
 } else draw();

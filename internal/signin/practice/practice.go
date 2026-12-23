@@ -11,9 +11,11 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -22,7 +24,8 @@ import (
 //go:embed site.html
 var html []byte
 
-// The practice account.
+// The practice account. Every other address at example.test has one as well,
+// with the same password.
 const (
 	Email    = "practice@example.test"
 	Password = "practice-Password-1"
@@ -42,8 +45,9 @@ type Site struct {
 	state    string
 	tries    map[string]int
 	codes    map[string]bool
-	refresh  string
-	access   map[string]bool
+	email    string            // who is signing in
+	refresh  map[string]string // the address behind each refresh token
+	access   map[string]string // and behind each access token
 	mail     string
 	given    string
 	n        int
@@ -56,7 +60,7 @@ func Start(scene, address string) (*Site, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Site{URL: "http://" + l.Addr().String(), scene: scene, tries: map[string]int{}, codes: map[string]bool{}, access: map[string]bool{}}
+	s := &Site{URL: "http://" + l.Addr().String(), scene: scene, tries: map[string]int{}, codes: map[string]bool{}, refresh: map[string]string{}, access: map[string]string{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /oauth/authorize", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
@@ -80,15 +84,16 @@ func Start(scene, address string) (*Site, error) {
 	mux.HandleFunc("POST /oauth/revoke", func(_ http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if r.FormValue("token") == s.refresh {
-			s.refresh = ""
-			clear(s.access)
+		if email, ok := s.refresh[r.FormValue("token")]; ok {
+			ended := func(_, of string) bool { return of == email }
+			maps.DeleteFunc(s.refresh, ended)
+			maps.DeleteFunc(s.access, ended)
 		}
 	})
 	mux.HandleFunc("GET /backend-api/wham/usage", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if !s.access[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")] {
+		if s.access[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")] == "" {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -152,7 +157,9 @@ func (s *Site) step(w http.ResponseWriter, r *http.Request) {
 	ok := false
 	switch in.Kind {
 	case "email":
-		ok = in.Value == Email
+		if ok = strings.HasSuffix(in.Value, "@example.test"); ok {
+			s.email = in.Value
+		}
 	case "password":
 		ok = in.Value == Password && !strings.Contains(s.scene, "refuse-password")
 	case "code":
@@ -181,16 +188,30 @@ func (s *Site) step(w http.ResponseWriter, r *http.Request) {
 func (s *Site) token(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if r.FormValue("code") != "practice-code" && (s.refresh == "" || r.FormValue("refresh_token") != s.refresh) {
+	old := r.FormValue("refresh_token")
+	email, ok := s.refresh[old]
+	if r.FormValue("code") == "practice-code" {
+		email, ok = s.email, s.email != ""
+	}
+	if !ok {
 		w.WriteHeader(http.StatusBadRequest)
 		fmt.Fprint(w, `{"error":"invalid_grant"}`)
 		return
 	}
+	delete(s.refresh, old)
+	name, _, _ := strings.Cut(email, "@")
 	s.n++
 	part := func(v any) string { b, _ := json.Marshal(v); return base64.RawURLEncoding.EncodeToString(b) }
-	jwt := part(map[string]string{"alg": "none"}) + "." + part(map[string]any{"exp": time.Now().Add(240 * time.Hour).Unix(), "email": Email, "n": s.n,
-		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": "practice-workspace", "chatgpt_user_id": "practice-user", "chatgpt_plan_type": "plus"}}) + ".practice"
-	s.refresh = fmt.Sprintf("practice-refresh-%d", s.n)
-	s.access[jwt] = true
-	_ = json.NewEncoder(w).Encode(map[string]any{"access_token": jwt, "id_token": jwt, "refresh_token": s.refresh, "expires_in": 864000})
+	jwt := part(map[string]string{"alg": "none"}) + "." + part(map[string]any{"exp": time.Now().Add(240 * time.Hour).Unix(), "email": email, "n": s.n,
+		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": "workspace-" + name, "chatgpt_user_id": "user-" + name, "chatgpt_plan_type": "plus"}}) + ".practice"
+	refresh := fmt.Sprintf("practice-refresh-%d", s.n)
+	s.refresh[refresh], s.access[jwt] = email, email
+	_ = json.NewEncoder(w).Encode(map[string]any{"access_token": jwt, "id_token": jwt, "refresh_token": refresh, "expires_in": 864000})
+}
+
+// Open lists the addresses with a login that still works.
+func (s *Site) Open() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Sorted(maps.Values(s.refresh))
 }

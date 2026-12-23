@@ -93,8 +93,14 @@ func (w *walk) form(p Page, step, secret string) {
 
 func TestWholeSignIn(t *testing.T) {
 	w := newWalk(t)
-	w.want(Page{URL: auth + "/log-in", Title: "Just a moment...", Check: true}, StepHuman, "", "")
+	check := Page{URL: auth + "/log-in", Title: "Just a moment...", Check: true}
+	// Nobody is asked to help with a check that passes by itself.
+	w.want(check, StepCheck, "", "")
+	w.now = w.now.Add(checkWait)
+	w.want(check, StepHuman, "", "")
 	w.form(emailPage(), StepEmail, "email")
+	// The next check gets its own time.
+	w.want(check, StepCheck, "", "")
 	w.want(emailCodePage("使用密码登录"), StepUsePassword, "click", "使用密码登录")
 	w.form(passwordPage(), StepPassword, "password")
 	w.form(codePage(), StepCode, "code")

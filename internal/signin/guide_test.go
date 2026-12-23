@@ -246,7 +246,8 @@ func TestGuideInARealBrowser(t *testing.T) {
 		"disabled,split,choose":   {false, []string{StepEmail, StepUsePassword, StepPassword, StepChoose, StepCode, StepConsent}, "mail"},
 		"skip,en":                 {false, []string{StepCode, StepSkip, StepConsent}, "mail"},
 		"code-once-wrong":         {false, []string{StepCode, "等下一个两步码", StepCode, StepConsent}, "mail"},
-		"human,self":              {false, []string{StepHuman, StepEmail, StepConsent}, "mail"},
+		"human,self":              {false, []string{StepCheck, StepEmail, StepConsent}, "mail"},
+		"human,self,long":         {false, []string{StepCheck, StepHuman, StepEmail, StepConsent}, "mail"},
 		"strange,self":            {false, []string{StepCode, "需要你帮一下", StepConsent}, "mail"},
 		"notice":                  {false, []string{StepCode, StepNext, StepConsent}, "mail"},
 		"error-once,en":           {false, []string{StepCode, StepNext, StepConsent}, "mail"},
@@ -268,6 +269,9 @@ func TestGuideInARealBrowser(t *testing.T) {
 					t.Fatalf("no %q after %d in %q", s, at, steps)
 				}
 				at += i + 1
+			}
+			if scene == "human,self" && slices.Contains(steps, StepHuman) {
+				t.Fatal("asked for help with a check that passed by itself")
 			}
 			if want.never != "" && site.Tries(want.never) != 0 {
 				t.Fatal("sent", want.never)

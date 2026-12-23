@@ -310,6 +310,21 @@ func TestSigninGoesOnWithTheOtherCards(t *testing.T) {
 		t.Fatal(f.core.calls)
 	}
 
+	// OpenAI refuses the other card. Its replacement needs no click either.
+	f = newSigninFixture(t)
+	f.core.cards = store.ExclusiveState{ExclusiveAutoSwitch: true, ExclusiveAccounts: []store.ExclusiveCard{{ID: "second", Status: "assigned", Login: store.LoginRequired}}}
+	f.begin()
+	f.wait("window")
+	f.window.page = `{"url":"https://auth.openai.com/log-in","state":"complete","heads":["Your account has been deactivated"],"buttons":[{"tag":"button","text":"OK"}]}`
+	f.core.phase(agent.SigninDone)
+	f.opens("second")
+	f.opens("new")
+	f.core.phase(agent.SigninDone)
+	f.wait("done")
+	if !f.core.called("exclusive_login_fail blocked") || f.core.called("set_exclusive_current new") {
+		t.Fatal(f.core.calls)
+	}
+
 	// Only the others, after cards were allowed to switch by themselves.
 	f = newSigninFixture(t)
 	f.core.cards = store.ExclusiveState{ExclusiveAutoSwitch: true, ExclusiveAccounts: []store.ExclusiveCard{{ID: "second", Status: "assigned", Login: store.LoginRequired}}}
@@ -328,7 +343,16 @@ func TestSigninComesForwardWhenSomebodyIsNeeded(t *testing.T) {
 	f := newSigninFixture(t)
 	f.window.page = `{"url":"https://auth.openai.com/log-in","title":"Just a moment...","state":"complete"}`
 	f.begin()
-	for until := time.Now().Add(5 * time.Second); !f.current().Ask; time.Sleep(10 * time.Millisecond) {
+	// Most checks pass by themselves, so nobody is called at once.
+	for until := time.Now().Add(5 * time.Second); f.current().Step != signin.StepCheck; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatal(f.current())
+		}
+	}
+	if f.window.count(&f.window.shown) != 0 {
+		t.Fatal("came forward for a check that may pass by itself")
+	}
+	for until := time.Now().Add(25 * time.Second); !f.current().Ask; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(until) {
 			t.Fatal(f.current())
 		}

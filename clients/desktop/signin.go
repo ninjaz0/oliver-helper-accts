@@ -125,17 +125,11 @@ func (c *signinController) start(id string) error {
 }
 
 // use signs in to a card and lets this computer use it. All that follows from
-// the one click happens here: if OpenAI refuses the account, the card that the
-// server delivers instead is next, and if cards switch by themselves, the others
-// are signed in to as well. An empty id only does that last part.
+// the one click happens here: if cards switch by themselves, the others are
+// signed in to as well. An empty id only does that last part.
 func (c *signinController) use(ctx context.Context, id string) (newID string, err error) {
 	if id != "" {
-		if newID, err = c.run(ctx, id); err != nil && newID != "" {
-			id, newID = newID, ""
-			c.next(id, "已自动换了一个新账号，正在登录")
-			newID, err = c.run(ctx, id)
-		}
-		if err != nil {
+		if id, newID, err = c.login(ctx, id); err != nil {
 			return newID, err
 		}
 		c.set(func(s *signinState) {
@@ -148,13 +142,24 @@ func (c *signinController) use(ctx context.Context, id string) (newID string, er
 	}
 	for _, id = range c.waiting(ctx) {
 		c.next(id, "正在登录其他账号，额度用完时可以自动切换")
-		if _, err = c.run(ctx, id); ctx.Err() != nil {
+		if _, _, err = c.login(ctx, id); ctx.Err() != nil {
 			return "", nil // the first card is in use, and somebody has seen enough
 		} else if err != nil {
 			return "", errors.New("另一个账号没有登录成功。" + err.Error())
 		}
 	}
 	return "", nil
+}
+
+// login signs in to a card. If OpenAI refuses the account, the card that the
+// server delivers instead is next, and used says which one it was in the end.
+func (c *signinController) login(ctx context.Context, id string) (used, newID string, err error) {
+	if newID, err = c.run(ctx, id); err != nil && newID != "" {
+		id = newID
+		c.next(id, "已自动换了一个新账号，正在登录")
+		newID, err = c.run(ctx, id)
+	}
+	return id, newID, err
 }
 
 func (c *signinController) next(id, step string) {
