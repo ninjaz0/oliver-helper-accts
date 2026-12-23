@@ -1,0 +1,419 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
+	"github.com/ninjaz0/oliver-helper-accts/internal/signin"
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+)
+
+// signinWindow shows OpenAI's sign-in page. It keeps nothing once it is closed.
+type signinWindow interface {
+	signin.Window
+	load(link string)
+	say(signin.Status)
+	show()
+	close()
+	events() <-chan string
+}
+
+// What somebody does with the window. "email", "password" and "code" copy one of
+// them.
+const (
+	signinClosed  = "closed"
+	signinBrowser = "browser" // go on in the web browser of this computer
+)
+
+var errNoSigninWindow = errors.New("这台电脑不能打开登录窗口")
+
+// signinState is what the pages of this app show about a sign-in.
+type signinState struct {
+	ID    string `json:"id,omitempty"`
+	Phase string `json:"phase,omitempty"` // preparing | window | browser | saving | installing | done | failed
+	signin.Status
+	Error string `json:"error,omitempty"`
+	NewID string `json:"newId,omitempty"` // the card that took the place of a refused one
+}
+
+const (
+	signinTick  = 500 * time.Millisecond
+	browserNote = "用下面的按钮复制邮箱、密码和两步码。浏览器里如果已经登录了别的账号，请先选择「使用其他账号」。"
+)
+
+// signinController runs the sign-in to one exclusive card at a time. The core
+// prepares it and stores what comes of it, the window shows OpenAI's page, and a
+// guide fills it in.
+type signinController struct {
+	core    coreCaller
+	open    func(link string) (signinWindow, error)
+	browse  func(link string) error
+	copy    func(text string, ttl time.Duration) error
+	changed func(signinState)
+	log     func(string)
+	// ended is called after each sign-in, to show how it went.
+	ended func()
+
+	mu     sync.Mutex
+	state  signinState
+	cancel context.CancelFunc // nil if none is running
+	done   chan struct{}
+	window signinWindow
+}
+
+func (c *signinController) current() signinState {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.state
+}
+
+func (c *signinController) set(change func(*signinState)) {
+	c.mu.Lock()
+	before := c.state
+	change(&c.state)
+	now := c.state
+	c.mu.Unlock()
+	if now != before && c.changed != nil {
+		c.changed(now)
+	}
+}
+
+// start returns at once. The pages follow the state. Without an id it only signs
+// in to the cards that shall take over by themselves.
+func (c *signinController) start(id string) error {
+	id = strings.TrimSpace(id)
+	c.mu.Lock()
+	if c.cancel != nil {
+		same := c.state.ID == id
+		c.mu.Unlock()
+		if !same {
+			return errors.New("正在登录另一个账号，请先完成或取消")
+		}
+		c.show()
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	c.cancel, c.done = cancel, done
+	c.mu.Unlock()
+	c.set(func(s *signinState) {
+		*s = signinState{ID: id, Phase: "preparing", Status: signin.Status{Step: "正在准备登录"}}
+	})
+	go func() {
+		defer close(done)
+		newID, err := c.use(ctx, id)
+		c.mu.Lock()
+		c.cancel = nil
+		c.mu.Unlock()
+		cancel()
+		c.set(func(s *signinState) {
+			s.Phase, s.Status, s.NewID = "done", signin.Status{}, newID
+			if err != nil {
+				s.Phase, s.Error = "failed", agent.UserErrorText(err.Error())
+			}
+		})
+		if c.ended != nil {
+			c.ended()
+		}
+	}()
+	return nil
+}
+
+// use signs in to a card and lets this computer use it. All that follows from
+// the one click happens here: if OpenAI refuses the account, the card that the
+// server delivers instead is next, and if cards switch by themselves, the others
+// are signed in to as well. An empty id only does that last part.
+func (c *signinController) use(ctx context.Context, id string) (newID string, err error) {
+	if id != "" {
+		if newID, err = c.run(ctx, id); err != nil && newID != "" {
+			id, newID = newID, ""
+			c.next(id, "已自动换了一个新账号，正在登录")
+			newID, err = c.run(ctx, id)
+		}
+		if err != nil {
+			return newID, err
+		}
+		c.set(func(s *signinState) {
+			s.Phase, s.Status = "installing", signin.Status{Step: "登录成功，正在上号"}
+		})
+		raw, _ := json.Marshal(map[string]string{"id": id})
+		if _, err = c.core.Call(ctx, "set_exclusive_current", raw); err != nil {
+			return "", err
+		}
+	}
+	for _, id = range c.waiting(ctx) {
+		c.next(id, "正在登录其他账号，额度用完时可以自动切换")
+		if _, err = c.run(ctx, id); ctx.Err() != nil {
+			return "", nil // the first card is in use, and somebody has seen enough
+		} else if err != nil {
+			return "", errors.New("另一个账号没有登录成功。" + err.Error())
+		}
+	}
+	return "", nil
+}
+
+func (c *signinController) next(id, step string) {
+	c.set(func(s *signinState) { *s = signinState{ID: id, Phase: "preparing", Status: signin.Status{Step: step}} })
+}
+
+// waiting lists the cards that could not take over by themselves, because this
+// computer is not signed in to them. It is empty unless cards switch by
+// themselves.
+func (c *signinController) waiting(ctx context.Context) (ids []string) {
+	res, err := c.core.Call(ctx, "get_snapshot", json.RawMessage(`{}`))
+	snap, ok := res.(agent.LocalSnapshot)
+	if d, also := res.(desktopSnapshot); also {
+		snap, ok = d.LocalSnapshot, true
+	}
+	if err != nil || !ok || snap.ExclusiveState == nil || !snap.ExclusiveAutoSwitch {
+		return nil
+	}
+	for _, a := range snap.ExclusiveAccounts {
+		if a.Status == "assigned" && (a.Login == store.LoginRequired || a.Login == store.LoginBroken) {
+			ids = append(ids, a.ID)
+		}
+	}
+	return ids
+}
+
+// stop cancels a sign-in, or clears the outcome of the last one.
+func (c *signinController) stop() {
+	c.mu.Lock()
+	cancel, done := c.cancel, c.done
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	c.set(func(s *signinState) { *s = signinState{} })
+}
+
+func (c *signinController) show() {
+	c.mu.Lock()
+	w := c.window
+	c.mu.Unlock()
+	if w != nil {
+		w.show()
+	}
+}
+
+func (c *signinController) ask(ctx context.Context, method string, params map[string]any) (agent.CardSignin, error) {
+	raw, _ := json.Marshal(params)
+	res, err := c.core.Call(ctx, method, raw)
+	if err != nil {
+		return agent.CardSignin{}, err
+	}
+	s, ok := res.(agent.CardSignin)
+	if !ok {
+		return s, errors.New("操作未完成，请稍后重试。")
+	}
+	return s, nil
+}
+
+func (c *signinController) secret(ctx context.Context, flow, field string, refused bool) (string, time.Duration, error) {
+	raw, _ := json.Marshal(map[string]any{"flow": flow, "field": field, "passwordRefused": refused})
+	res, err := c.core.Call(ctx, "exclusive_login_secret", raw)
+	if err != nil {
+		return "", 0, errors.New(agent.UserErrorText(err.Error()))
+	}
+	v, ok := res.(store.ExclusiveSecret)
+	if !ok {
+		return "", 0, errors.New("操作未完成，请稍后重试。")
+	}
+	return v.Value, time.Duration(v.ExpiresInMs) * time.Millisecond, nil
+}
+
+func (c *signinController) run(ctx context.Context, id string) (newID string, err error) {
+	s, err := c.ask(ctx, "exclusive_login_start", map[string]any{"id": id})
+	if err != nil {
+		return "", err
+	}
+	flow := map[string]any{"flow": s.Flow}
+	over := false // the core knows how it ended
+	defer func() {
+		if !over {
+			end, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer cancel()
+			_, _ = c.ask(end, "exclusive_login_cancel", flow)
+		}
+	}()
+	tick := time.NewTicker(signinTick)
+	defer tick.Stop()
+	for s.Phase == agent.SigninPreparing {
+		select {
+		case <-ctx.Done():
+			return "", errSigninStopped
+		case <-tick.C:
+		}
+		if s, err = c.ask(ctx, "exclusive_login_status", flow); err != nil {
+			return "", err
+		}
+	}
+	if s.Phase == agent.SigninFailed {
+		over = true
+		return s.NewID, errors.New(s.Error)
+	}
+
+	link, email := s.Link, s.Email
+	guide, leave := context.WithCancel(ctx)
+	defer leave()
+	var guided chan error
+	var events <-chan string
+	browse := func() error {
+		leave()
+		guided = nil
+		c.drop()
+		if err := c.browse(link); err != nil {
+			return errors.New("打不开浏览器，请重试")
+		}
+		c.set(func(s *signinState) {
+			s.Phase, s.Status = "browser", signin.Status{Step: "请在浏览器里登录", Note: browserNote, Ask: true}
+		})
+		return nil
+	}
+	defer c.drop()
+	if w, err := c.open(link); err != nil {
+		c.note("打不开登录窗口：" + err.Error())
+		if err = browse(); err != nil {
+			return "", err
+		}
+	} else {
+		c.mu.Lock()
+		c.window = w
+		c.mu.Unlock()
+		c.set(func(s *signinState) { s.Phase, s.Status = "window", signin.Status{Step: "正在打开登录页"} })
+		events, guided = w.events(), make(chan error, 1)
+		asked := false
+		g := &signin.Guide{Window: w, Rules: signinRules(s.Rules), Email: email, Mail: s.Mail, Log: c.note, Again: func() { w.load(link) },
+			Secret: func(ctx context.Context, field string, refused bool) (string, time.Duration, error) {
+				return c.secret(ctx, flow["flow"].(string), field, refused)
+			},
+			Say: func(status signin.Status) {
+				w.say(status)
+				if status.Ask && !asked {
+					w.show() // it may be behind other windows
+				}
+				asked = status.Ask
+				c.set(func(s *signinState) {
+					if s.Phase == "window" {
+						s.Status = status
+					}
+				})
+			}}
+		result := guided
+		go func() { result <- g.Run(guide) }()
+	}
+
+	for misses := 0; ; {
+		select {
+		case <-ctx.Done():
+			return "", errSigninStopped
+		case event := <-events:
+			switch event {
+			case signinClosed:
+				leave()
+				events = nil
+				// The page may have done its work before.
+				if s, err := c.ask(ctx, "exclusive_login_status", flow); err == nil && s.Phase == agent.SigninOpen {
+					return "", errors.New("登录窗口关闭了，还没有登录成功")
+				}
+			case signinBrowser:
+				events = nil
+				if err := browse(); err != nil {
+					return "", err
+				}
+			default:
+				c.copyField(ctx, flow["flow"].(string), event, email)
+			}
+		case err := <-guided:
+			guided = nil
+			var no *signin.Refused
+			if !errors.As(err, &no) {
+				continue
+			}
+			if no.Fault == "" {
+				return "", no
+			}
+			c.set(func(s *signinState) { s.Phase, s.Status = "saving", signin.Status{Step: "正在处理"} })
+			c.drop()
+			s, err := c.ask(ctx, "exclusive_login_fail", map[string]any{"flow": flow["flow"], "fault": no.Fault})
+			if err != nil {
+				return "", err
+			}
+			over = true
+			return s.NewID, errors.New(s.Error)
+		case <-tick.C:
+			s, err := c.ask(ctx, "exclusive_login_status", flow)
+			if err != nil {
+				if misses++; misses < 6 && ctx.Err() == nil {
+					continue
+				}
+				return "", err
+			}
+			misses = 0
+			switch s.Phase {
+			case agent.SigninSaving:
+				leave()
+				events = nil
+				c.set(func(s *signinState) { s.Phase, s.Status = "saving", signin.Status{Step: "登录成功，正在保存"} })
+				c.drop()
+			case agent.SigninDone:
+				over = true
+				return "", nil
+			case agent.SigninFailed:
+				over = true
+				return s.NewID, errors.New(s.Error)
+			}
+		}
+	}
+}
+
+var errSigninStopped = errors.New("已取消登录")
+
+func (c *signinController) note(text string) {
+	if c.log != nil {
+		c.log(text)
+	}
+}
+
+// drop closes the window, if there is one.
+func (c *signinController) drop() {
+	c.mu.Lock()
+	w := c.window
+	c.window = nil
+	c.mu.Unlock()
+	if w != nil {
+		w.close()
+	}
+}
+
+// copyField serves the copy buttons of the window.
+func (c *signinController) copyField(ctx context.Context, flow, field, email string) {
+	text, err := email, error(nil)
+	if field != "email" {
+		text, _, err = c.secret(ctx, flow, field, false)
+	}
+	if err == nil {
+		err = c.copy(text, secretClipMax)
+	}
+	c.mu.Lock()
+	w, status := c.window, c.state.Status
+	c.mu.Unlock()
+	if w == nil {
+		return
+	}
+	if err != nil {
+		status.Note = err.Error()
+	} else {
+		status.Note = map[string]string{"email": "邮箱已复制", "password": "密码已复制，稍后自动清空", "code": "两步码已复制，30 秒内有效"}[field]
+	}
+	w.say(status)
+}

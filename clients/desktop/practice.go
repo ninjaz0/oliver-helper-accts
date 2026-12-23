@@ -1,0 +1,151 @@
+//go:build practice
+
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/signin"
+	"github.com/ninjaz0/oliver-helper-accts/internal/signin/practice"
+)
+
+// A practice build tries the sign-in window on a computer without an account:
+//
+//	go build -tags practice . && ./desktop --practice-signin -scene human,self
+//
+// It signs in to a practice site on this computer twice. It never contacts
+// OpenAI, and leaves the logins of this computer alone.
+
+var practiceSite string
+
+func signinRules(raw string) *signin.Rules {
+	r := signin.RulesOr([]byte(raw))
+	if practiceSite != "" {
+		r = r.On(practiceSite)
+	}
+	return r
+}
+
+func practiceMain(args []string) (code int, ran bool) {
+	if len(args) < 2 || args[1] != "--practice-signin" {
+		return 0, false
+	}
+	f := flag.NewFlagSet("practice", flag.ExitOnError)
+	scene := f.String("scene", "", "deviations, see internal/signin/practice/site.html")
+	shots := f.String("shots", "", "directory for pictures of the window (macOS)")
+	keep := f.Bool("keep", false, "leave the window open until somebody closes it")
+	_ = f.Parse(args[2:])
+	return practiceLoop(func() int {
+		if err := practiceTwice(*scene, *shots, *keep); err != nil {
+			fmt.Println("失败:", err)
+			return 1
+		}
+		fmt.Println("通过")
+		return 0
+	}), true
+}
+
+func practiceTwice(scene, shots string, keep bool) error {
+	site, err := practice.Start(scene, "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	defer site.Close()
+	practiceSite = site.URL
+	for round := 1; round <= 2; round++ {
+		fmt.Printf("第 %d 次\n", round)
+		if err = practiceOnce(site, scene, shots, round, keep); err != nil {
+			return err
+		}
+		if site.Returning() {
+			return errors.New("窗口关闭后还留着上次的 Cookie")
+		}
+	}
+	return nil
+}
+
+func practiceOnce(site *practice.Site, scene, shots string, round int, keep bool) error {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	arrived := make(chan struct{}, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/auth/callback", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "<!doctype html><title>ok</title>")
+		arrived <- struct{}{}
+	})
+	srv := &http.Server{Handler: mux}
+	go srv.Serve(l)
+	defer srv.Close()
+
+	begin := time.Now()
+	link := site.URL + "/oauth/authorize?state=s&redirect_uri=" + url.QueryEscape("http://"+l.Addr().String()+"/auth/callback")
+	w, err := openSigninWindow(link)
+	if err != nil {
+		return err
+	}
+	defer w.close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	n := 0
+	g := &signin.Guide{Window: w, Rules: signinRules(""), Email: practice.Email, Mail: strings.Contains(scene, "mailbox"), Again: func() { w.load(link) },
+		Secret: func(_ context.Context, field string, _ bool) (string, time.Duration, error) {
+			switch field {
+			case "password":
+				return practice.Password, 0, nil
+			case "code":
+				code, left := practice.Code(time.Now())
+				return code, left, nil
+			}
+			return site.Mail(), 0, nil
+		},
+		Say: func(s signin.Status) {
+			fmt.Printf("  %5.1f 秒 %s %s\n", time.Since(begin).Seconds(), s.Step, s.Note)
+			w.say(s)
+			if shots != "" && round == 1 {
+				n++
+				time.Sleep(200 * time.Millisecond)
+				if err := practiceShot(w, filepath.Join(shots, fmt.Sprintf("%02d", n))); err != nil {
+					fmt.Println("  没有截图:", err)
+				}
+			}
+		},
+		Log: func(s string) { fmt.Println("    日志:", s) }}
+	ended := make(chan error, 1)
+	go func() { ended <- g.Run(ctx) }()
+	for {
+		select {
+		case <-arrived:
+			fmt.Printf("  %5.1f 秒 登录完成\n", time.Since(begin).Seconds())
+			if keep {
+				for event := range w.events() {
+					fmt.Println("  窗口:", event)
+					if event == signinClosed {
+						break
+					}
+				}
+			}
+			return nil
+		case err := <-ended:
+			return err
+		case event := <-w.events():
+			fmt.Println("  窗口:", event)
+			if event == signinClosed {
+				return errors.New("窗口关闭了")
+			}
+		}
+	}
+}
+
+func init() { _ = os.Setenv("NO_PROXY", "127.0.0.1,localhost") }

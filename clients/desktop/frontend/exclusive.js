@@ -57,13 +57,18 @@ export function exclusiveExhausted(card, now) {
   return trustedQuota(card, now) && requiredWindows(card).some(seconds => liveWindow(card, seconds, now).remaining === 0);
 }
 
-const isUsable = (card, now) => card.status === 'assigned' && Date.parse(card.endsAt) > now;
+// Without an end the clock of the service stands still.
+const isUsable = (card, now) => card.status === 'assigned' && (!card.endsAt || Date.parse(card.endsAt) > now);
+
+// Nobody has signed in to this card on this computer, or that login has ended.
+const needsLogin = (card) => card.login === 'required' || card.login === 'broken';
 
 function stateText(card, now) {
   if (!isUsable(card, now)) {
-    return card.status === 'needs_relogin' ? '需重新授权' : card.status === 'quota_pending' ? '核验中' :
-      Date.parse(card.endsAt) <= now ? '已到期' : '不可用';
+    return { needs_relogin: '需重新授权', quota_pending: '核验中', update_required: '需更新客户端', fault: '等待处理' }[card.status] ||
+      (Date.parse(card.endsAt) <= now ? '已到期' : '不可用');
   }
+  if (needsLogin(card)) return card.login === 'broken' ? '需重新登录' : '本机未登录';
   if (exclusiveExhausted(card, now)) return '额度已用完';
   return trustedQuota(card, now) ? '可用' : '额度待核验';
 }
@@ -73,6 +78,8 @@ function blockedText(card, now) {
     case '需重新授权': return '账号需要管理员重新授权，暂时无法查看密码和动态码。';
     case '核验中': return '账号正在核验，完成后即可查看密码和动态码。';
     case '已到期': return '账号已到期，密码和动态码已停止提供。';
+    case '需更新客户端': return '这个账号要在电脑上登录，请先把 Oliver ACCTS 更新到最新版本。';
+    case '等待处理': return 'OpenAI 没有接受这个账号的登录，请联系管理员处理。处理期间不扣服务时间。';
     default: return '账号暂不可用，请联系管理员。';
   }
 }
@@ -94,7 +101,7 @@ const watching = () => !document.hidden && document.hasFocus();
  * Secrets live only in this closure, for the card on screen, while the window
  * has focus.
  */
-export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit }) {
+export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit, signin = () => null }) {
   let view = null, busy = null, shown = false;
   let viewed = '', picked = false;    // the card on screen, and whether the user chose it
   let password = null;                // {value, until}
@@ -113,7 +120,9 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit 
 
   const cards = () => (view?.exclusiveAccounts || []).slice().sort(byTerm);
   const current = () => cards().find((a) => a.id === viewed);
-  const signing = () => !!view?.exclusiveSwitching || busy === 'exclusive-login' || busy === 'exclusive-logout';
+  const signing = () => !!view?.exclusiveSwitching || busy === 'exclusive-login' || busy === 'exclusive-logout' || signin()?.phase === 'installing';
+  /** A sign-in to one of the cards is under way in a window of its own. */
+  const running = () => ['preparing', 'window', 'browser', 'saving', 'installing'].includes(signin()?.phase);
   /** The login details of this card may be on screen now. */
   const open = (card) => visible() && !menu && !accountsLocked(view) && !!card && isUsable(card, viewNow(view)) && !signing();
 
@@ -223,7 +232,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit 
       if (text == null) { redraw(); return; }
       if (kind === 'email') await copyText(text);
       else {
-        const end = kind === 'code' ? code.until - elapsed() : Date.parse(card.endsAt) - viewNow(view);
+        const end = kind === 'code' ? code.until - elapsed() : card.endsAt ? Date.parse(card.endsAt) - viewNow(view) : CLIP_MS;
         await copySecret(text, Math.min(CLIP_MS, end));
       }
       if (!valid()) return;
@@ -398,7 +407,8 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit 
   }
 
   function quota(card, now) {
-    const list = requiredWindows(card);
+    const unknown = needsLogin(card) && !card.quota?.length;
+    const list = unknown ? [] : requiredWindows(card);
     const rows = list.map((seconds) => {
       const w = liveWindow(card, seconds, now), name = WINDOW_NAMES[seconds];
       const r = w?.remaining;
@@ -414,10 +424,10 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit 
     const cut = codeError === OFFLINE;
     return h('div', { class: 'xc-surface xc-quota num' },
       h('div', { class: 'xc-quota__head' }, h('h3', null, '剩余额度'),
-        h('small', null, card.quotaUpdatedAt ? (cut ? '离线 · 上次读数 ' : uncertain ? '上次读数 ' : '更新于 ') + dateText(card.quotaUpdatedAt) : '待更新'),
+        h('small', null, unknown ? '上号后显示' : card.quotaUpdatedAt ? (cut ? '离线 · 上次读数 ' : uncertain ? '上次读数 ' : '更新于 ') + dateText(card.quotaUpdatedAt) : '待更新'),
         h('button', {
           type: 'button', class: 'btn btn--ghost btn--sm btn--icon xc-act', title: '刷新额度', 'aria-label': '刷新额度',
-          'aria-busy': refreshing ? 'true' : null, dataset: { fkey: 'xc:refresh' }, disabled: !!busy || cut || accountsLocked(view) || signing() || !isUsable(card, now) && card.status !== 'quota_pending',
+          'aria-busy': refreshing ? 'true' : null, dataset: { fkey: 'xc:refresh' }, disabled: !!busy || cut || accountsLocked(view) || signing() || needsLogin(card) || !isUsable(card, now) && card.status !== 'quota_pending',
           on: { click: async () => {
             const turn = epoch, valid = () => same(turn, card.id);
             if (!valid() || busy || signing() || cut) return;
@@ -443,6 +453,10 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit 
           let ok;
           try { ok = await op('exclusive-auto', () => call('set_exclusive_auto_switch', { enabled }), valid); }
           finally { toggleBusy(autoToggle, false); }
+          // The others can only take over once this computer is signed in to them.
+          if (ok && enabled && view.installedEmail && !running() && cards().some((a) => isUsable(a, viewNow(view)) && needsLogin(a))) {
+            op('exclusive-signin', () => call('start_card_signin'));
+          }
           if (valid()) {
             autoExpected = ok ? enabled : undefined;
             autoStatus = !ok ? '保存失败' : view.exclusiveAutoSwitch === enabled ? '已确认' : '保存结果待核实';
@@ -466,6 +480,19 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit 
     let label = installed ? '切换到此账号' : '一键上号', run = () => call('set_exclusive_current', { id: card.id });
     let status = installed ? view.restoreRestartsDesktop ? '切换会重启 ChatGPT，运行中的任务会中断' : '本机当前使用 ' + installed :
       view.restartsDesktop ? '上号会重启 ChatGPT，运行中的任务会中断' : '本机未上号 · ChatGPT 与 Codex CLI';
+    // The server can still deliver some cards, but this computer should have
+    // its own login. A sign-in goes on in a window and ends by using the card.
+    const first = !active && isUsable(card, now) && (needsLogin(card) || card.login === 'server' && !!view.exclusiveClientLogin);
+    if (first) {
+      run = () => call('start_card_signin', { id: card.id });
+      status = (card.login === 'broken' ? '这台电脑的登录已失效，需要重新登录一次。' : '第一次上号会打开登录窗口，自动完成登录。') +
+        (view.restartsDesktop || view.restoreRestartsDesktop ? '完成后会重启 ChatGPT' : '');
+    }
+    if (running()) {
+      return h('div', { class: 'xc-login' },
+        btn({ label: '取消登录', block: true, variant: 'secondary', fkey: 'xc:login', disabled: !!busy || signin().phase === 'installing',
+          onClick: () => op('exclusive-signin', () => call('stop_card_signin')) }));
+    }
     if (active) {
       label = '退出本机登录';
       run = () => call('restore_personal');
@@ -475,7 +502,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit 
       run = () => call('stop_hosting');
       status = '正在将此账号用于本机';
     } else if (empty) status = '额度已用完，重置后可用于本机';
-    const key = active || pending ? 'exclusive-logout' : 'exclusive-login';
+    const key = active || pending ? 'exclusive-logout' : first ? 'exclusive-signin' : 'exclusive-login';
     const working = busy === 'exclusive-login' || busy === 'exclusive-logout';
     return h('div', { class: 'xc-login' },
       btn({
@@ -487,6 +514,25 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit 
         onClick: () => active && confirmExit ? confirmExit(run) : op(key, run),
       }),
       h('div', { class: 'xc-status', role: 'status' }, status));
+  }
+
+  /** How the sign-in in the window is getting on, or why it failed. */
+  function progress(list) {
+    const s = signin();
+    if (!s?.phase || s.phase === 'done') return null;
+    const act = (label, method, key, params) => btn({ label, variant: 'ghost', size: 'sm', fkey: 'xc:' + key, disabled: !!busy,
+      onClick: () => op('exclusive-signin', () => call(method, params)) });
+    if (s.phase === 'failed') {
+      const old = list.find((a) => a.id === s.id && a.login === 'server');
+      return h('div', { class: 'xc-callout xc-callout--warn', role: 'alert' }, h('div', null, s.error || '没有登录成功，请重试。'),
+        h('div', { class: 'xc-callout__end' }, act('知道了', 'stop_card_signin', 'signin-ok'),
+          old ? act('先用原来的方式上号', 'set_exclusive_current', 'signin-old', { id: old.id }) : null));
+    }
+    const email = list.length > 1 && s.id !== viewed && list.find((a) => a.id === s.id)?.email;
+    return h('div', { class: 'xc-callout' + (s.ask ? ' xc-callout--warn' : ''), role: 'status' },
+      h('div', { class: 'xc-callout__head' }, s.ask ? null : spinner(), h('strong', null, s.step || '正在登录'), email ? h('small', null, email) : null),
+      s.note ? h('div', null, s.note) : null,
+      s.phase === 'window' ? h('div', { class: 'xc-callout__end' }, act('显示登录窗口', 'show_card_signin', 'signin-show')) : null);
   }
 
   // ---------- render ----------
@@ -515,11 +561,11 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit 
       dom = {};
       viewed = '';
       picked = false;
-      return [h('div', { class: 'xc-surface empty-state' }, icon('user', 'xc-empty'),
+      return [progress(list), h('div', { class: 'xc-surface empty-state' }, icon('user', 'xc-empty'),
         h('div', { class: 'empty-state__title' }, '等待管理员开通'),
         h('div', { class: 'empty-state__sub' }, '分配后，你的账号会出现在这里。'),
         btn({ label: '刷新账号列表', variant: 'secondary', size: 'sm', fkey: 'xc:reload', disabled: !!busy || accountsLocked(v),
-          busy: busy === 'exclusive-reload', busyLabel: '刷新中…', onClick: () => op('exclusive-reload', () => call('pull_now')) }))];
+          busy: busy === 'exclusive-reload', busyLabel: '刷新中…', onClick: () => op('exclusive-reload', () => call('pull_now')) }))].filter(Boolean);
     }
     // Follow this computer's card until the user looks at another one.
     if (!picked || !list.some((a) => a.id === viewed)) {
@@ -529,7 +575,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit 
       if (next !== viewed) { forget(); viewed = next; }
     }
     const card = current();
-    const fingerprint = JSON.stringify([card.id, card.email, card.status, card.endsAt, card.isCurrent]);
+    const fingerprint = JSON.stringify([card.id, card.email, card.status, card.endsAt, card.isCurrent, card.login]);
     if (fingerprint !== cardKey) {
       forget();
       cardKey = fingerprint;
@@ -544,14 +590,16 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit 
       forget();
     }
     const nodes = [
+      progress(list),
       v.exclusiveAllExhausted ? h('div', { class: 'xc-callout xc-callout--warn', role: 'status' },
         list.every(a => exclusiveExhausted(a, now)) ? '所有账号的额度都已用完，恢复后会自动使用。' :
           '当前账号额度已用完，暂无已确认可用的替代账号。') : null,
       h('div', { class: 'xc-surface' }, identity(card, list, now), ...details(card, now)),
       quota(card, now),
       h('div', { class: 'xc-term' }, icon('calendar'),
-        h('div', { class: 'xc-term__text' }, h('strong', null, '服务有效期'), h('small', { class: 'num' }, dateText(card.endsAt, true) + ' 到期 · 本地时间')),
-        h('span', { class: 'xc-term__left num' }, termLeft(card.endsAt, now))),
+        h('div', { class: 'xc-term__text' }, h('strong', null, '服务有效期'),
+          h('small', { class: 'num' }, card.endsAt ? dateText(card.endsAt, true) + ' 到期 · 本地时间' : '已暂停计时，登录成功后继续')),
+        h('span', { class: 'xc-term__left num' }, card.endsAt ? termLeft(card.endsAt, now) : '')),
       list.some((a) => isUsable(a, now)) ? auto() : null,
       autoStatus ? h('small', { role: 'status' }, autoStatus) : null,
       login(card, now),

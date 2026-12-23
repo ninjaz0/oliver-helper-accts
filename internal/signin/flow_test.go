@@ -346,11 +346,11 @@ func TestWordingsForTheMailCode(t *testing.T) {
 }
 
 func TestRulesAreCheckedAsAWhole(t *testing.T) {
-	var all map[string]string
+	var all map[string]any
 	if err := json.Unmarshal(BuiltinRules(), &all); err != nil {
 		t.Fatal(err)
 	}
-	with := func(name, value string) []byte {
+	with := func(name string, value any) []byte {
 		m := maps.Clone(all)
 		m[name] = value
 		raw, _ := json.Marshal(m)
@@ -361,7 +361,8 @@ func TestRulesAreCheckedAsAWhole(t *testing.T) {
 	}
 	for name, raw := range map[string][]byte{
 		"no json": []byte("<html>"), "missing": with("submit", " "), "broken": with("submit", "("), "matches anything": with("never", "a*"),
-		"too long": with("submit", strings.Repeat("a", maxRules)), "a list": []byte(`{"submit":["a"]}`),
+		"too long": with("submit", strings.Repeat("a", maxRules)), "a list": with("submit", []string{"a"}),
+		"press without a page": with("press", []map[string]string{{"press": "ok"}}), "press anywhere": with("press", []map[string]string{{"page": "a*", "press": "ok"}}), "press as text": with("press", "ok"),
 	} {
 		if _, err := ParseRules(raw); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -373,4 +374,57 @@ func TestRulesAreCheckedAsAWhole(t *testing.T) {
 	if r := RulesOr(with("submit", "^weiter$")); !r.is("submit", "Weiter") || r.is("submit", "Continue") {
 		t.Error("new rules are not used")
 	}
+	delete(all, "press")
+	if r := RulesOr(with("submit", "^weiter$")); !r.is("submit", "Weiter") || len(r.more) != 0 {
+		t.Error("press is not optional")
+	}
+}
+
+// Pages between the steps must not need anybody.
+func TestNoticesAreClickedAway(t *testing.T) {
+	button := func(texts ...string) (out []Button) {
+		for i, s := range texts {
+			out = append(out, Button{I: i, Tag: "button", Type: "button", Text: s, Form: -1})
+		}
+		return out
+	}
+	w := newWalk(t)
+	w.f.passwordSent = true
+	w.want(Page{URL: auth + "/news", Text: "What is new", Buttons: button("Continue")}, StepNext, "click", "Continue")
+	w.want(Page{URL: auth + "/more-news", Text: "More of it", Buttons: button("继续", "取消")}, StepNext, "click", "继续")
+	w.want(Page{URL: auth + "/error", Text: "Oops, an error occurred!", Buttons: button("Try again", "Help")}, StepNext, "click", "Try again")
+	w.want(Page{URL: auth + "/workspace", Text: "Choose a workspace", Buttons: button("Acme Inc.", "Personal account")}, StepNext, "click", "Personal account")
+
+	// Not where somebody has to decide, or where nothing says what it does.
+	for name, p := range map[string]Page{
+		"two ways":     {URL: auth + "/a", Buttons: button("Continue", "Next")},
+		"another way":  {URL: auth + "/b", Buttons: button("Continue with Google")},
+		"terms of use": {URL: auth + "/c", Text: "We changed our terms", Buttons: button("I agree")},
+		"a question":   {URL: auth + "/d", Fields: []Field{{Type: "text", Name: "birthday"}}, Buttons: button("Continue")},
+		"disabled":     {URL: auth + "/e", Buttons: []Button{{Tag: "button", Text: "Continue", Disabled: true}}},
+	} {
+		w := newWalk(t)
+		for range 20 {
+			if a := w.next(p); a.Do != "" {
+				t.Errorf("%s: pressed %q", name, a.Button.Text)
+			}
+		}
+	}
+
+	// A notice that does not go away is worth a fresh start.
+	w = newWalk(t)
+	p := Page{URL: auth + "/news", Buttons: button("Continue")}
+	for range 200 {
+		a := w.next(p)
+		if a.Do != "" {
+			w.f.Did(a, w.now)
+		}
+		if a.Step == StepManual {
+			if !a.Stuck {
+				t.Fatalf("%+v", a)
+			}
+			return
+		}
+	}
+	t.Fatal("presses for ever")
 }

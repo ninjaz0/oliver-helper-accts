@@ -127,6 +127,16 @@ func run() int {
 	}, s.quit)
 	s.bridge = newBridge(core, s, s.updates, rt)
 	s.bridge.clip.warn = func() { s.queue.push(pushEvent{"clipboard_warning", map[string]string{"message": clipboardWarning}}) }
+	s.bridge.signin.changed = func(st signinState) { s.queue.push(pushEvent{"card_signin", st}) }
+	s.bridge.signin.log = func(text string) {
+		_ = agent.ProcessLog(s.bridge.fallback.Dir, "desktop").Line("INFO", "signin", text)
+	}
+	s.bridge.signin.ended = func() {
+		// The window has covered or replaced the page that started it.
+		if sw := s.window(windowSettings); !s.quitting.Load() && (sw == nil || !sw.w.IsVisible()) {
+			s.openMainUI()
+		}
+	}
 	s.queue.prepareSnapshot = func(data any) any {
 		result := s.bridge.presentResult(data, s.bridge.revision.Add(1))
 		if snap, ok := result.(desktopSnapshot); ok && rt.Platform == "mac" && !core.background().Connected {
@@ -780,6 +790,7 @@ func (s *Shell) desktopState() desktopState {
 		Backdrops:              bds,
 		Platform:               platformName,
 		Update:                 s.updates.state(),
+		Signin:                 s.bridge.signin.current(),
 		CoreError:              s.coreError(),
 	}
 }
@@ -1057,6 +1068,7 @@ func (s *Shell) shutdownCore() {
 	s.shutdownOnce.Do(func() {
 		s.quitting.Store(true)
 		s.bridge.clip.flush()
+		s.bridge.signin.stop() // the core still has to hear about it
 		s.coreCancel()
 		select {
 		case <-s.coreDone:

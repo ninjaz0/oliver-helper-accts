@@ -65,6 +65,9 @@ type desktopState struct {
 	Platform               string            `json:"platform"`
 	Update                 updateState       `json:"update"`
 	CoreError              string            `json:"coreError,omitempty"`
+	// Signin is the sign-in to an exclusive card that is under way, or how the
+	// last one ended.
+	Signin signinState `json:"signin"`
 	// EgressNotice: the user has not been told about exit address observation.
 	EgressNotice bool `json:"egressNotice,omitempty"`
 }
@@ -102,6 +105,9 @@ var shellMethods = map[string]bool{
 	"close_window":              true,
 	"open_external":             true,
 	"copy_secret":               true,
+	"start_card_signin":         true,
+	"show_card_signin":          true,
+	"stop_card_signin":          true,
 	"pick_codex_home":           true,
 	"export_diagnostics_file":   true,
 	"reveal_export":             true,
@@ -116,7 +122,9 @@ var shellMethods = map[string]bool{
 // isBridgeMethod reports whether the WebView may call method.
 func isBridgeMethod(method string) bool {
 	switch method {
-	case "hello", "prepare_shutdown":
+	case "hello", "prepare_shutdown",
+		// Only this shell drives a sign-in, see signin.go.
+		"exclusive_login_start", "exclusive_login_status", "exclusive_login_secret", "exclusive_login_fail", "exclusive_login_cancel":
 		return false
 	}
 	return shellMethods[method] || agent.IsAllowedCoreMethod(method)
@@ -134,6 +142,7 @@ type Bridge struct {
 	updates *updateController
 	runtime runtimeInfo
 	clip    *secretClipboard
+	signin  *signinController
 
 	revision     atomic.Uint64
 	sessionTheme string
@@ -145,7 +154,10 @@ type Bridge struct {
 }
 
 func newBridge(core coreCaller, host shellHost, updates *updateController, rt runtimeInfo) *Bridge {
-	return &Bridge{core: core, host: host, updates: updates, runtime: rt, clip: newSecretClipboard()}
+	b := &Bridge{core: core, host: host, updates: updates, runtime: rt, clip: newSecretClipboard()}
+	b.signin = &signinController{core: core, open: openSigninWindow, browse: host.openURL,
+		copy: func(text string, ttl time.Duration) error { return b.clip.copy(text, ttl) }}
+	return b
 }
 
 // Typed Wails entry points share the same authorization and validation as Call.
@@ -184,6 +196,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		"logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match",
 		"retry_crash_report", "delete_queued_report", "get_report_outbox", "preview_report", "submit_report", "dismiss_crash",
 		"set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "copy_secret", "refresh_exclusive",
+		"start_card_signin", "show_card_signin", "stop_card_signin",
 		"update_preferences", "set_background_hosting", "set_hosting_intent", "stop_hosting", "retry_pending_return",
 		"retry_desktop", "quit_app", "apply_update", "apply_update_now", "logout", "reset_identity":
 		if !b.host.trustedWindow(ctx) {
@@ -300,6 +313,26 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 			return nil, err
 		}
 		return map[string]bool{"ok": true}, nil
+	case "start_card_signin":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if decodeParams(params, &p) != nil {
+			return nil, errors.New("请选择独享账号")
+		}
+		if b.updates.busyUpdating() {
+			return nil, errors.New("更新正在进行中")
+		}
+		if err := b.signin.start(p.ID); err != nil {
+			return nil, err
+		}
+		return b.signin.current(), nil
+	case "show_card_signin":
+		b.signin.show()
+		return b.signin.current(), nil
+	case "stop_card_signin":
+		b.signin.stop()
+		return b.signin.current(), nil
 	case "probe_components":
 		rows, at := agent.ProbeDesktopComponents()
 		return map[string]any{"components": rows, "inventoryAt": at}, nil

@@ -65,6 +65,9 @@ DIST_DIR="$(cd "$DIST_DIR" && pwd)"
 echo "==> [1/4] Rendering icons"
 (cd "$DESKTOP_DIR" && "$GO_BIN" run ./cmd/genicons -out "$TMP_DIR/build")
 
+# See cmd/wailspatch.
+(cd "$DESKTOP_DIR" && PATH="$(dirname "$GO_BIN"):$PATH" "$GO_BIN" run ./cmd/wailspatch -out "$TMP_DIR/mod")
+
 echo "==> [2/4] Embedding resources (icon, manifest, version $WIN_VERSION)"
 comma_arches="$(echo $ARCHES | tr ' ' ',')"
 # --file-version and --product-version update VERSIONINFO only. Keep the
@@ -81,7 +84,7 @@ for arch in $ARCHES; do
   out="$TMP_DIR/$arch"
   mkdir -p "$out"
   (cd "$DESKTOP_DIR" && CGO_ENABLED=0 GOOS=windows GOARCH="$arch" "$GO_BIN" build -trimpath -buildvcs=false \
-    -tags production -ldflags "$LDFLAGS" -o "$out/OliverACCTS.exe" .)
+    -modfile "$TMP_DIR/mod/go.mod" -tags production -ldflags "$LDFLAGS" -o "$out/OliverACCTS.exe" .)
   zip_out="$DIST_DIR/OliverACCTS-$APP_VERSION-windows-$arch.zip"
   rm -f "$zip_out"
   if command -v zip >/dev/null 2>&1; then

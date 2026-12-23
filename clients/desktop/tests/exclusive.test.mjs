@@ -53,7 +53,7 @@ let boxes = [];
 /** A mounted card: `text` and `find` always read the latest render. */
 function mount(view, o = {}) {
   const m = { view, busy: null, errors: [], ops: [], redraws: 0 };
-  m.card = createExclusiveCard({ redraw: () => { m.redraws++; m.draw(); }, onError: e => m.errors.push(e),
+  m.card = createExclusiveCard({ redraw: () => { m.redraws++; m.draw(); }, onError: e => m.errors.push(e), signin: () => o.signin,
     op: async (key, fn) => { m.ops.push(key); return await (o.op ? o.op(key, fn) : fn()) ?? true; } });
   m.draw = () => { m.rows = m.card.render(m.view, m.busy); return m; };
   m.nodes = () => m.rows.flatMap(r => r.all());
@@ -421,4 +421,87 @@ test('a slow password read visibly disables the guarded code action', async () =
   await pending;
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(m.find('xc:copy-code').disabled, false);
+});
+
+const unseen = () => ({ id: 'a', email: 'a@example.test', status: 'assigned', planType: 'plus', login: 'required', endsAt: at(20 * DAY) });
+
+test('a card without a login on this computer starts the sign-in', async () => {
+  const m = mount({ exclusiveAccounts: [unseen()], exclusiveClientLogin: true });
+  await settle();
+  assert.ok(m.text().includes('第一次上号会打开登录窗口') && m.text().includes('上号后显示') && !m.text().includes('待核验') && !m.text().includes('5 小时'), m.text());
+  assert.ok(m.find('xc:refresh').disabled && !m.find('xc:login').disabled);
+  assert.ok(m.text().includes('761 983'), 'the login details stay at hand');
+  await m.click('xc:login');
+  assert.deepEqual(calls.filter(c => c[0] !== 'exclusive_secret'), [['start_card_signin', { id: 'a' }]]);
+  // One that the server can deliver as well moves over to its own login.
+  calls = [];
+  const old = mount({ exclusiveAccounts: [{ ...plus(), login: 'server' }], exclusiveClientLogin: true });
+  await old.click('xc:login');
+  assert.ok(calls.some(c => c[0] === 'start_card_signin'));
+  calls = [];
+  for (const view of [{ exclusiveAccounts: [{ ...plus(), login: 'server' }] }, { exclusiveAccounts: [{ ...plus(), login: 'device' }], exclusiveClientLogin: true }]) {
+    await mount(view).click('xc:login');
+  }
+  assert.deepEqual(calls.filter(c => c[0] !== 'exclusive_secret').map(c => c[0]), ['set_exclusive_current', 'set_exclusive_current']);
+  assert.ok(mount({ exclusiveAccounts: [{ ...unseen(), login: 'broken' }] }).text().includes('需要重新登录一次'));
+});
+
+test('the card follows the sign-in in its window', async () => {
+  const signin = { id: 'a', phase: 'window', step: '填写邮箱' };
+  const m = mount({ exclusiveAccounts: [unseen(), pro()], exclusiveClientLogin: true }, { signin });
+  await settle();
+  assert.ok(m.text().includes('填写邮箱') && m.text().includes('取消登录') && !m.text().includes('一键上号'), m.text());
+  assert.ok(m.text().includes('761 983'), 'for a step that has to be done by hand');
+  await m.click('xc:signin-show');
+  await m.click('xc:login');
+  assert.deepEqual(calls.filter(c => c[0] !== 'exclusive_secret').map(c => c[0]), ['show_card_signin', 'stop_card_signin']);
+  Object.assign(signin, { phase: 'browser', step: '请在浏览器里登录', note: '用下面的按钮复制', ask: true });
+  m.draw();
+  assert.ok(m.text().includes('用下面的按钮复制') && !m.find('xc:signin-show'));
+  Object.assign(signin, { phase: 'installing', step: '登录成功，正在上号', note: '', ask: false });
+  m.draw();
+  assert.ok(m.find('xc:login').disabled && !m.text().includes('761 983'));
+  Object.assign(signin, { phase: 'done', step: '' });
+  m.draw();
+  assert.ok(m.text().includes('一键上号') && !m.text().includes('正在登录'));
+});
+
+test('switching by itself signs in to the other cards as well', async () => {
+  const other = { ...unseen(), id: 'c', email: 'c@example.test' };
+  const m = mount({ exclusiveAccounts: [{ ...plus(), login: 'device' }, other], installedEmail: 'a@example.test' });
+  await m.click('exclusive-auto');
+  await settle();
+  assert.deepEqual(calls.filter(c => c[0] !== 'exclusive_secret'), [['set_exclusive_auto_switch', { enabled: true }], ['start_card_signin', {}]]);
+  calls = [];
+  await mount({ exclusiveAccounts: [{ ...plus(), login: 'device' }], installedEmail: 'a@example.test' }).click('exclusive-auto');
+  await mount({ exclusiveAccounts: [other] }).click('exclusive-auto');
+  await settle();
+  assert.ok(!calls.some(c => c[0] === 'start_card_signin'), 'nothing to sign in to, or no card in use yet');
+});
+
+test('a failed sign-in says what happens next', async () => {
+  const signin = { id: 'gone', newId: 'a', phase: 'failed', error: 'OpenAI 没有接受密码。已经自动换了一个新账号' };
+  const m = mount({ exclusiveAccounts: [unseen()] }, { signin });
+  assert.ok(m.text().includes('已经自动换了一个新账号') && m.text().includes('一键上号') && !m.find('xc:signin-old'));
+  await m.click('xc:signin-ok');
+  assert.ok(calls.some(c => c[0] === 'stop_card_signin'));
+  // While the server can still deliver the card, that way stays open.
+  const old = mount({ exclusiveAccounts: [{ ...plus(), login: 'server' }], exclusiveClientLogin: true }, { signin: { id: 'a', phase: 'failed', error: '没有登录成功' } });
+  await old.click('xc:signin-old');
+  assert.ok(calls.some(c => c[0] === 'set_exclusive_current' && c[1].id === 'a'));
+  // Nothing left to use while a new account is on its way.
+  assert.match(mount({ exclusiveAccounts: [] }, { signin: { id: 'gone', phase: 'failed', error: '正在为你准备新账号' } }).text(), /正在为你准备新账号.*等待管理员开通/);
+});
+
+test('cards that wait for something say so', async () => {
+  for (const [change, text] of [[{ status: 'update_required' }, '更新到最新版本'], [{ status: 'fault' }, '请联系管理员处理']]) {
+    const m = mount({ exclusiveAccounts: [{ ...unseen(), login: '', ...change }] });
+    await settle();
+    assert.ok(m.text().includes(text) && m.find('xc:login').disabled, m.text());
+  }
+  const paused = mount({ exclusiveAccounts: [{ ...unseen(), endsAt: '' }] });
+  await settle();
+  assert.ok(paused.text().includes('已暂停计时') && !paused.find('xc:login').disabled && !paused.text().includes('NaN'), paused.text());
+  await paused.click('xc:copy-password');
+  assert.equal(ttl, 15000);
 });

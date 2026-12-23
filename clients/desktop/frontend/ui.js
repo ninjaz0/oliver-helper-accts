@@ -1167,7 +1167,7 @@ export function identityKey(snap) {
 
 export function createSession(render) {
   let requestSeq = 0, sessionEpoch = 0, hostRevision = 0, desktopSeq = 0;
-  let healthSeq = 0, updateSeq = 0, bgSeq = 0, retry, failures = 0;
+  let healthSeq = 0, updateSeq = 0, bgSeq = 0, signinSeq = 0, retry, failures = 0;
   let checkingNotice = false, noticeAck;
   function retryLater() {
     clearTimeout(retry);
@@ -1205,6 +1205,8 @@ export function createSession(render) {
   }
   const s = {
     snap: null, desktop: null, update: null, coreError: '', readError: '', visible: true,
+    /** The sign-in to an exclusive card, see signin.go. */
+    signin: null,
     get epoch() { return sessionEpoch; },
     get view() { return s.snap?.view; },
     /** Whether a signed-in user still has to be told about exit address observation. */
@@ -1236,7 +1238,7 @@ export function createSession(render) {
       }
     },
     async refreshDesktop() {
-      const seq = ++desktopSeq, health = healthSeq, update = updateSeq, bg = bgSeq;
+      const seq = ++desktopSeq, health = healthSeq, update = updateSeq, bg = bgSeq, signin = signinSeq;
       try {
         if (noticeAck) {
           await noticeAck;
@@ -1248,6 +1250,7 @@ export function createSession(render) {
         s.desktop = d;
         applyEnv(d);
         if (d.update && update === updateSeq) s.update = d.update;
+        if (d.signin && signin === signinSeq) s.signin = d.signin;
         if (health === healthSeq && d.coreError && (!s.snap || s.snap.stale || s.snap.cached)) s.coreError = d.coreError;
       } catch {
         // Retain the last known shell capabilities and the earlier disclosure.
@@ -1305,6 +1308,7 @@ export function createSession(render) {
     switch (msg?.event) {
       case 'snapshot': receive(msg.data); break;
       case 'update_state': updateSeq++; s.update = msg.data; render(); break;
+      case 'card_signin': signinSeq++; s.signin = msg.data; render(); break;
       case 'core_error': healthSeq++; s.coreError = msg.data?.message || '本地服务启动失败'; render(); break;
       case 'background_state': s.takeBackground(msg.data); break;
       case 'quit_requested': s.onQuitRequested?.(msg.data || {}); break;

@@ -228,9 +228,14 @@ func TestBridgeRejectsUnknownMethods(t *testing.T) {
 	}
 }
 
+// internalMethod: the pages never see passwords and links of a sign-in.
+func internalMethod(m string) bool {
+	return m == "hello" || m == "prepare_shutdown" || strings.HasPrefix(m, "exclusive_login_")
+}
+
 func TestBridgeForwardsEveryCoreMethod(t *testing.T) {
 	for _, m := range agent.CoreMethods {
-		if m == "hello" || m == "prepare_shutdown" {
+		if internalMethod(m) {
 			if isBridgeMethod(m) {
 				t.Errorf("internal method %s exposed", m)
 			}
@@ -250,7 +255,7 @@ func TestBridgeForwardsEveryCoreMethod(t *testing.T) {
 	}
 	b, core, _ := newTestBridge(t)
 	for _, m := range agent.CoreMethods {
-		if m == "hello" || m == "prepare_shutdown" || m == "check_update" || m == "apply_update" {
+		if internalMethod(m) || m == "check_update" || m == "apply_update" {
 			continue // covered by TestBridgeUpdateParams
 		}
 		if _, err := bcall(t, b, m, `{"id":"x","n":1}`); err != nil {

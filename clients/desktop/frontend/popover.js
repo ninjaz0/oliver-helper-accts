@@ -27,7 +27,7 @@ const op = createOperation(S, session, notices, render, key => {
   return key !== (S.drawer === 'stop' ? S.stop?.key : S.drawer);
 });
 
-const exclusive = createExclusiveCard({ op, confirmExit: run => openStop('exclusive-logout', run), refresh: () => session.refresh(), onError: (text) => notices.error(text), redraw: render });
+const exclusive = createExclusiveCard({ op, confirmExit: run => openStop('exclusive-logout', run), refresh: () => session.refresh(), onError: (text) => notices.error(text), redraw: render, signin: () => session.signin });
 
 const pop = document.querySelector('.popover');
 const head = document.getElementById('head');

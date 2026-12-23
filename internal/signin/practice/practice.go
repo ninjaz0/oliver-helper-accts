@@ -47,6 +47,8 @@ type Site struct {
 	mail     string
 	given    string
 	n        int
+
+	returning bool
 }
 
 func Start(scene, address string) (*Site, error) {
@@ -59,7 +61,11 @@ func Start(scene, address string) (*Site, error) {
 	mux.HandleFunc("GET /oauth/authorize", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.redirect, s.state = r.URL.Query().Get("redirect_uri"), r.URL.Query().Get("state")
+		if _, err := r.Cookie("practice"); err == nil {
+			s.returning = true
+		}
 		s.mu.Unlock()
+		http.SetCookie(w, &http.Cookie{Name: "practice", Value: "1", Path: "/", MaxAge: 86400})
 		http.Redirect(w, r, "/log-in", http.StatusFound)
 	})
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, _ *http.Request) {
@@ -103,6 +109,14 @@ func (s *Site) Mail() string {
 	}
 	s.given = s.mail
 	return s.mail
+}
+
+// Returning reports whether a browser came back with the cookie of an earlier
+// sign-in.
+func (s *Site) Returning() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.returning
 }
 
 // Tries counts how often a value of this kind was sent.

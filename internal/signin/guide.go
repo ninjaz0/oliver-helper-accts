@@ -47,6 +47,8 @@ type Guide struct {
 	// refused says that OpenAI did not accept the password.
 	Secret func(ctx context.Context, field string, refused bool) (value string, valid time.Duration, err error)
 	Say    func(Status)
+	// Again opens the sign-in from the start when a page does not move.
+	Again func()
 	// Log takes the course of the sign-in and the structure of pages that were
 	// not recognised, without anything about the account.
 	Log func(string)
@@ -61,6 +63,7 @@ type Guide struct {
 	mailNext  time.Time
 	onlyMail  time.Time
 	wait      time.Time
+	restarts  int
 }
 
 const (
@@ -70,6 +73,7 @@ const (
 	mailEvery   = 3 * time.Second
 	mailLimit   = 2 * time.Minute
 	onlyMailFor = 8 * time.Second // the way back to the password may show late
+	maxRestarts = 2
 	codeMargin  = 4 * time.Second
 )
 
@@ -120,7 +124,9 @@ func (g *Guide) turn(ctx context.Context) error {
 	if a.Step != StepWait || len(p.Fields)+len(p.Buttons) > 0 {
 		g.known = now
 	} else if now.Sub(g.known) > silentLimit {
-		g.log("页面没有响应", p.path(), "")
+		if g.restart("页面没有响应", p.path()) {
+			return nil
+		}
 		g.say("页面没有响应", "可能打不开 OpenAI。请检查网络或代理，也可以改用浏览器登录", true)
 	}
 	if a.Step == StepWait {
@@ -142,6 +148,9 @@ func (g *Guide) turn(ctx context.Context) error {
 		}
 		g.say(a.Step, a.Note, false)
 	case StepHuman, StepManual:
+		if a.Stuck && g.restart(a.Note, p.path()) {
+			return nil
+		}
 		g.log(a.Step, p.path(), a.Note+" "+describe(p))
 		g.say(map[string]string{StepManual: "需要你帮一下", StepHuman: a.Step}[a.Step], a.Note, true)
 	}
@@ -171,6 +180,25 @@ func (g *Guide) turn(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// restart opens the sign-in once more, before anybody has to help. What was tried
+// already still counts, so that no password is sent over and over.
+func (g *Guide) restart(why, path string) bool {
+	if g.Again == nil || g.restarts >= maxRestarts {
+		return false
+	}
+	g.restarts++
+	g.logged = map[string]bool{}
+	g.log("重新打开登录页", path, why)
+	g.say("正在重新打开登录页", "", false)
+	old := g.flow
+	g.flow = NewFlow(g.Rules)
+	g.flow.Mail, g.flow.PasswordRefused = old.Mail, old.PasswordRefused
+	g.flow.fills["password"], g.flow.clicks[StepCode] = old.fills["password"], old.clicks[StepCode]
+	g.known, g.mailSince, g.onlyMail = time.Now(), time.Time{}, time.Time{}
+	g.Again()
+	return true
 }
 
 // value gets what a field needs. It is empty while there is nothing to fill in.

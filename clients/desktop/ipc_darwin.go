@@ -171,6 +171,9 @@ func (c *ipcClient) Call(ctx context.Context, m string, raw json.RawMessage) (an
 			return nil, errUpgradeHelper
 		}
 		// A 0.5.0 helper can outlive the upgrade. It still hosts, so keep it.
+		if m == "exclusive_login_start" {
+			return nil, errors.New("后台仍是旧版本，请重启电脑后再上号")
+		}
 		if m == "exclusive_secret" || m == "refresh_exclusive" {
 			return nil, errors.New("后台仍是旧版本，请重启电脑后再查看")
 		}
@@ -222,6 +225,18 @@ func decodeIPCResult(method string, data json.RawMessage) (any, error) {
 			return nil, errIncompatible
 		}
 		return secret, nil
+	case "exclusive_login_secret":
+		var secret store.ExclusiveSecret
+		if json.Unmarshal(data, &secret) != nil {
+			return nil, errIncompatible
+		}
+		return secret, nil
+	case "exclusive_login_start", "exclusive_login_status", "exclusive_login_fail", "exclusive_login_cancel":
+		var s agent.CardSignin
+		if json.Unmarshal(data, &s) != nil || s.Flow == "" || s.Phase == "" {
+			return nil, errIncompatible
+		}
+		return s, nil
 	case "stop_hosting_if_match", "retry_pending_return_if_match", "stop_hosting", "retry_pending_return":
 		var r agent.StopResult
 		if json.Unmarshal(data, &r) != nil || r.Snapshot.SchemaVersion != agent.SnapshotSchemaVersion {

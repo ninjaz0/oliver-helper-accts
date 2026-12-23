@@ -671,6 +671,9 @@ button.xc-pick:focus-visible { outline: 2px solid var(--accent-ink); outline-off
 .xc-callout { padding: 10px 12px; border-radius: var(--r-sm); background: var(--surface-2); color: var(--ink-1);
               font: var(--fw-regular) var(--fs-label)/18px var(--font-sans); overflow-wrap: anywhere; }
 .xc-callout--warn { background: var(--warn-container); color: var(--warn-ink); }
+.xc-callout__head { display: flex; align-items: center; gap: 8px; }
+.xc-callout__head small { margin-left: auto; overflow-wrap: anywhere; }
+.xc-callout__end { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 -4px -8px; }
 .xc-quota { display: flex; flex-direction: column; gap: 10px; }
 .xc-quota__head { display: flex; align-items: center; gap: 8px; height: 22px; }
 .xc-quota h3 { margin: 0; font: var(--fw-semibold) var(--fs-body)/20px var(--font-sans); color: var(--ink-1); }

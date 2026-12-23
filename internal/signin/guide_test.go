@@ -200,7 +200,9 @@ func practise(t *testing.T, c *chromium, scene string, mail bool) (*practice.Sit
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Second)
 	defer cancel()
 	var steps, notes, asked []string
-	g := &Guide{Window: c.open(t, site.URL+"/oauth/authorize?state=s&redirect_uri="+url.QueryEscape(redirect)), Rules: RulesOr(nil).On(site.URL), Email: practice.Email, Mail: mail,
+	link := site.URL + "/oauth/authorize?state=s&redirect_uri=" + url.QueryEscape(redirect)
+	window := c.open(t, link)
+	g := &Guide{Window: window, Again: func() { _ = c.call(ctx, window.session, "Page.navigate", map[string]any{"url": link}, nil) }, Rules: RulesOr(nil).On(site.URL), Email: practice.Email, Mail: mail,
 		Secret: func(_ context.Context, field string, refused bool) (string, time.Duration, error) {
 			asked = append(asked, field)
 			switch field {
@@ -246,6 +248,9 @@ func TestGuideInARealBrowser(t *testing.T) {
 		"code-once-wrong":         {false, []string{StepCode, "等下一个两步码", StepCode, StepConsent}, "mail"},
 		"human,self":              {false, []string{StepHuman, StepEmail, StepConsent}, "mail"},
 		"strange,self":            {false, []string{StepCode, "需要你帮一下", StepConsent}, "mail"},
+		"notice":                  {false, []string{StepCode, StepNext, StepConsent}, "mail"},
+		"error-once,en":           {false, []string{StepCode, StepNext, StepConsent}, "mail"},
+		"dead":                    {false, []string{"正在重新打开登录页", StepEmail, StepConsent}, "mail"},
 		"slow":                    {false, []string{StepEmail, StepUsePassword, StepPassword, StepCode, StepConsent}, "mail"},
 		"mailbox,refuse-password": {true, []string{StepPassword, StepUseMail, StepMail, StepCode, StepConsent}, ""},
 		"mailbox,no-password":     {true, []string{StepEmail, StepMail, StepCode, StepConsent}, "password"},

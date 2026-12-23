@@ -15,6 +15,12 @@ func startDesktop() (code int) {
 	if handleInstaller() {
 		return 0
 	}
+	if code, ran := signinProcessMain(os.Args); ran {
+		return code
+	}
+	if code, ran := practiceMain(os.Args); ran {
+		return code
+	}
 	cfg, err := os.UserConfigDir()
 	if err != nil {
 		return 1

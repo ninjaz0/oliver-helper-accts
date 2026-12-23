@@ -5,8 +5,10 @@
 package signin
 
 import (
+	"cmp"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -22,8 +24,14 @@ var builtinRules []byte
 // needs no new program. Where they apply is not part of them.
 type Rules struct {
 	re          map[string]*regexp.Regexp
+	more        []pressRule
 	fill, click []string // sites
 }
+
+// pressRule names a button to press on a page that is recognised by its path or
+// its text. With such rules a new page needs neither a new program nor somebody
+// who presses the button.
+type pressRule struct{ page, press *regexp.Regexp }
 
 const maxRules = 32 << 10
 
@@ -43,26 +51,52 @@ func ParseRules(raw []byte) (*Rules, error) {
 	if len(raw) > maxRules {
 		return nil, fmt.Errorf("页面规则不能超过 %d KB", maxRules>>10)
 	}
-	var all map[string]string
+	var all map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &all); err != nil {
-		return nil, fmt.Errorf("页面规则不是有效的 JSON，每一项都应该是文字：%w", err)
+		return nil, fmt.Errorf("页面规则不是有效的 JSON：%w", err)
 	}
 	r := &Rules{re: map[string]*regexp.Regexp{}, fill: fillSites, click: clickSites}
 	for _, name := range ruleNames {
-		text := strings.TrimSpace(all[name])
-		if text == "" {
-			return nil, fmt.Errorf("页面规则缺少 %s", name)
+		var text string
+		if all[name] == nil || json.Unmarshal(all[name], &text) != nil {
+			return nil, fmt.Errorf("页面规则缺少 %s，或者它不是文字", name)
 		}
-		re, err := regexp.Compile("(?i)" + text)
+		re, err := compileRule(name, text)
 		if err != nil {
-			return nil, fmt.Errorf("页面规则的 %s 无效：%w", name, err)
-		}
-		if re.MatchString("") {
-			return nil, fmt.Errorf("页面规则的 %s 会匹配所有页面", name)
+			return nil, err
 		}
 		r.re[name] = re
 	}
+	var more []struct{ Page, Press string }
+	if all["press"] != nil && json.Unmarshal(all["press"], &more) != nil {
+		return nil, errors.New("页面规则的 press 应该是一组 {\"page\": …, \"press\": …}")
+	}
+	for i, m := range more {
+		page, err := compileRule(fmt.Sprintf("press 第 %d 条的 page", i+1), m.Page)
+		if err != nil {
+			return nil, err
+		}
+		press, err := compileRule(fmt.Sprintf("press 第 %d 条的 press", i+1), m.Press)
+		if err != nil {
+			return nil, err
+		}
+		r.more = append(r.more, pressRule{page, press})
+	}
 	return r, nil
+}
+
+func compileRule(name, text string) (*regexp.Regexp, error) {
+	if text = strings.TrimSpace(text); text == "" {
+		return nil, fmt.Errorf("页面规则的 %s 是空的", name)
+	}
+	re, err := regexp.Compile("(?i)" + text)
+	if err != nil {
+		return nil, fmt.Errorf("页面规则的 %s 无效：%w", name, err)
+	}
+	if re.MatchString("") {
+		return nil, fmt.Errorf("页面规则的 %s 会匹配所有页面", name)
+	}
+	return re, nil
 }
 
 // BuiltinRules are the ones this version was tested with.
@@ -84,7 +118,7 @@ func RulesOr(raw []byte) *Rules {
 
 // On returns the same rules for another site. Only for practice pages in tests.
 func (r *Rules) On(site string) *Rules {
-	return &Rules{re: r.re, fill: []string{site}, click: []string{site}}
+	return &Rules{re: r.re, more: r.more, fill: []string{site}, click: []string{site}}
 }
 
 func (r *Rules) is(name, text string) bool { return r.re[name].MatchString(text) }
@@ -187,6 +221,7 @@ const (
 	StepChoose      = "选择验证器"
 	StepConsent     = "确认授权"
 	StepSkip        = "跳过提示页"
+	StepNext        = "继续下一步"
 	StepHuman       = "等你完成安全验证"
 	StepEmailCode   = "要求邮箱验证码"
 	StepManual      = "没认出的页面"
@@ -214,6 +249,10 @@ type Action struct {
 	Secret string // which value to fill: email, password, code or mail
 	Button Button
 	Note   string
+	// Stuck: the page does not move. Opening the sign-in once more may help.
+	Stuck bool
+
+	key string // what Did counts, Step if empty
 }
 
 // Flow walks one sign-in. It only looks at descriptions of pages, so it can be
@@ -328,7 +367,7 @@ func (f *Flow) Next(p Page, now time.Time) Action {
 			f.unknown = time.Time{}
 			return Action{Step: StepWait}
 		}
-		return Action{Step: StepManual, Note: "OpenAI 一直没有响应，请检查网络，或在窗口里手动重试"}
+		return Action{Step: StepManual, Note: "OpenAI 一直没有响应，请检查网络，或在窗口里手动重试", Stuck: true}
 	}
 	password, code, email := p.field("password"), p.field("code"), p.field("email")
 	if r.is("humanTitle", p.Title) || p.Check && password == nil && code == nil && email == nil {
@@ -336,7 +375,9 @@ func (f *Flow) Next(p Page, now time.Time) Action {
 		return Action{Step: StepHuman, Note: "请在登录窗口里完成安全验证，完成后会自动继续"}
 	}
 	if !slices.Contains(r.click, p.origin()) && !slices.Contains(r.fill, p.origin()) {
-		return f.lost(now, "页面不在 OpenAI 的登录域名下")
+		a := f.lost(now, "页面不在 OpenAI 的登录域名下")
+		a.Stuck = a.Step == StepManual
+		return a
 	}
 	problems := strings.Join(p.Alerts, " ")
 	switch {
@@ -346,6 +387,14 @@ func (f *Flow) Next(p Page, now time.Time) Action {
 		return failed("", "OpenAI 提示尝试次数过多，请过一会儿再试")
 	case code != nil && f.clicks[StepCode] >= maxTries && strings.TrimSpace(problems) != "":
 		return failed(FaultCode, "OpenAI 没有接受两步码")
+	}
+
+	for i, m := range r.more {
+		if m.page.MatchString(p.path() + " " + p.Text) {
+			if b := pressable(&p, func(b *Button) bool { return m.press.MatchString(b.Text) }); b != nil {
+				return f.press(StepNext, fmt.Sprintf("%s %d %s", StepNext, i, p.path()), b, now)
+			}
+		}
 	}
 
 	switch {
@@ -400,7 +449,31 @@ func (f *Flow) Next(p Page, now time.Time) Action {
 	if b := f.find(&p, "skip", ""); b != nil {
 		return f.click(StepSkip, b, now)
 	}
-	return f.lost(now, "没认出这个页面，请在登录窗口里手动完成这一步")
+	// Nothing to fill in, and one way on: a notice that only wants to be read.
+	if len(p.Fields) == 0 {
+		if b := pressable(&p, func(b *Button) bool { return b.Tag != "a" && !f.never(b) && r.is("submit", b.Text) }); b != nil {
+			return f.press(StepNext, StepNext+" "+p.path(), b, now)
+		}
+	}
+	a := f.lost(now, "没认出这个页面，请在登录窗口里手动完成这一步")
+	a.Stuck = a.Step == StepManual && len(p.Fields)+len(p.Buttons) == 0
+	return a
+}
+
+// pressable returns the only button of a kind, unless it is disabled.
+func pressable(p *Page, kind func(*Button) bool) (only *Button) {
+	for i := range p.Buttons {
+		if b := &p.Buttons[i]; kind(b) {
+			if only != nil {
+				return nil
+			}
+			only = b
+		}
+	}
+	if only == nil || only.Disabled {
+		return nil
+	}
+	return only
 }
 
 // lost gives a page some time before asking the user to help.
@@ -440,14 +513,19 @@ func (f *Flow) form(p *Page, step, secret string, at *Field, now time.Time) Acti
 }
 
 func (f *Flow) click(step string, b *Button, now time.Time) Action {
+	return f.press(step, step, b, now)
+}
+
+// press counts under key, for steps that several pages have.
+func (f *Flow) press(step, key string, b *Button, now time.Time) Action {
 	f.unknown = time.Time{}
-	if f.lastKey == step && now.Sub(f.lastAt) < stuckAfter {
+	if f.lastKey == key && now.Sub(f.lastAt) < stuckAfter {
 		return Action{Step: StepWait}
 	}
-	if f.clicks[step] >= maxTries+1 {
-		return Action{Step: StepManual, Note: "点了「" + b.Text + "」没有反应，请手动完成这一步"}
+	if f.clicks[key] >= maxTries+1 {
+		return Action{Step: StepManual, Note: "点了「" + b.Text + "」没有反应，请手动完成这一步", Stuck: true}
 	}
-	return Action{Step: step, Do: "click", Button: *b}
+	return Action{Step: step, Do: "click", Button: *b, key: key}
 }
 
 // Did records an action that the page confirmed.
@@ -458,8 +536,9 @@ func (f *Flow) Did(a Action, now time.Time) {
 		f.lastKey = "" // the submit follows
 		return
 	}
-	f.clicks[a.Step]++
-	f.lastKey, f.lastAt = a.Step, now
+	key := cmp.Or(a.key, a.Step)
+	f.clicks[key]++
+	f.lastKey, f.lastAt = key, now
 	f.passwordSent = f.passwordSent || a.Step == StepPassword
 	f.mailSent = f.mailSent || a.Step == StepMail
 }

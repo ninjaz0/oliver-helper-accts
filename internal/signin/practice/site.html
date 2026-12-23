@@ -38,10 +38,13 @@ const pages = {
     ...(has('mailbox') ? [el('button', { type: 'submit', onclick: async () => live && await slow() && go('/email-verification') }, T('使用一次性验证码登录', 'Log in with a one-time code'))] : []),
     el('a', { href: '#' }, T('忘记了密码？', 'Forgot password?'))],
   '/mfa-challenge': () => [el('h1', {}, T('选择验证方式', 'Choose how to verify')), el('button', { type: 'button', onclick: () => live && go('/mfa-challenge/totp') }, T('身份验证器应用', 'Authenticator app')), el('button', { type: 'button' }, T('推送通知', 'Push notification'))],
-  '/mfa-challenge/totp': () => [el('h1', {}, T('验证您的身份', 'Verify your identity')), el('p', {}, T('打开身份验证器应用，查看一次性代码', 'Check your authenticator app for a one-time code')), form('code', code('code'), () => go(has('skip') ? '/add-passkey' : has('strange') ? '/strange' : '/sign-in-with-chatgpt/codex/consent'), T('代码不正确', 'Incorrect code')), el('button', { type: 'button' }, T('尝试其他方法', 'Try another method'))],
+  '/mfa-challenge/totp': () => [el('h1', {}, T('验证您的身份', 'Verify your identity')), el('p', {}, T('打开身份验证器应用，查看一次性代码', 'Check your authenticator app for a one-time code')), form('code', code('code'), () => go(has('notice') ? '/news' : has('error-once') ? '/error' : has('skip') ? '/add-passkey' : has('strange') ? '/strange' : '/sign-in-with-chatgpt/codex/consent'), T('代码不正确', 'Incorrect code')), el('button', { type: 'button' }, T('尝试其他方法', 'Try another method'))],
   '/add-passkey': () => [el('h1', {}, T('下次登录更快', 'Sign in faster next time')), el('button', { type: 'button' }, T('创建通行密钥', 'Create a passkey')), el('button', { type: 'button', onclick: () => live && go('/sign-in-with-chatgpt/codex/consent') }, T('以后再说', 'Not now'))],
   '/strange': () => [el('h1', {}, T('一个没见过的页面', 'Something new')), el('button', { type: 'button', onclick: () => go('/sign-in-with-chatgpt/codex/consent') }, T('我手动点这里', 'I click here'))],
   '/never': () => [],
+  '/news': () => [el('h1', {}, T('有新功能', 'What is new')), el('button', { type: 'button', onclick: () => live && go('/workspace') }, T('继续', 'Continue'))],
+  '/workspace': () => [el('h1', {}, T('选择工作空间', 'Choose a workspace')), el('button', { type: 'button' }, 'Acme'), el('button', { type: 'button', onclick: () => live && go('/sign-in-with-chatgpt/codex/consent') }, T('个人帐户', 'Personal account'))],
+  '/error': () => [el('h1', {}, T('出错了', 'Something went wrong')), el('button', { type: 'button', onclick: () => live && go('/sign-in-with-chatgpt/codex/consent') }, T('重试', 'Try again'))],
   '/sign-in-with-chatgpt/codex/consent': () => [el('h1', {}, T('使用 ChatGPT 登录 Codex', 'Sign in to Codex with ChatGPT')), el('button', { type: 'button' }, T('取消', 'Cancel')), el('button', { type: 'submit', onclick: async () => { if (live) location.href = (await send('consent', '')).to; } }, T('继续', 'Continue'))],
 };
 function draw() { live = false; if (has('mailbox') && location.pathname === '/email-verification') send('mail-send', ''); if (has('self') && location.pathname === '/strange') setTimeout(() => app.querySelector('button').click(), 17000); app.replaceChildren(...(pages[location.pathname] || pages['/log-in'])()); setTimeout(() => { live = true; }, 450); }
@@ -49,5 +52,7 @@ if (has('human') && !sessionStorage.human) {
   document.title = 'Just a moment...';
   app.replaceChildren(el('h1', {}, '安全验证'), el('input', { type: 'hidden', name: 'cf-turnstile-response' }), el('button', { id: 'human', type: 'button', onclick: () => { sessionStorage.human = '1'; document.title = '登录 - 练习页面'; draw(); } }, '我是真人（练习）'));
   if (has('self')) setTimeout(() => document.getElementById('human').click(), 5000);
+} else if (has('dead') && !sessionStorage.dead) {
+  sessionStorage.dead = '1'; // the first time, nothing ever shows up
 } else draw();
 </script></html>
