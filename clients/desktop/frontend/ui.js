@@ -1190,9 +1190,9 @@ export function createSession(render) {
       s.readError = '';
       failures = 0;
     }
-    // The login window explains observation before sign-in. Check again whether
-    // that happened, also when the first snapshot is already signed in or a
-    // background event alone has filled in part of s.desktop.
+    // Whether somebody has been told about observation depends on who it is. Ask
+    // again after a sign-in, also when the first snapshot is already signed in or
+    // a background event alone has filled in part of s.desktop.
     if (!wasEnrolled && s.snap.enrolled) {
       checkingNotice = true;
       s.refreshDesktop();

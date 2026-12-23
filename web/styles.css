@@ -2145,7 +2145,7 @@ tr[data-usage-drill] {
 .modal .dl-notes { white-space: pre-wrap; }
 .portal-header .portal-brand__tenant { flex-wrap: wrap; }
 .portal-header .portal-brand__name { overflow: visible; }
-body .auth-note, body .auth-download__sub, .usage-chart .uc-tick {
+body .auth-download__sub, .usage-chart .uc-tick {
   color: var(--ink-secondary);
   fill: var(--ink-secondary);
 }

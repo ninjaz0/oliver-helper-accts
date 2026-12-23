@@ -68,7 +68,8 @@ type desktopState struct {
 	// Signin is the sign-in to an exclusive card that is under way, or how the
 	// last one ended.
 	Signin signinState `json:"signin"`
-	// EgressNotice: the user has not been told about exit address observation.
+	// EgressNotice: the server observes exit addresses and the user has not
+	// been told yet.
 	EgressNotice bool `json:"egressNotice,omitempty"`
 }
 
