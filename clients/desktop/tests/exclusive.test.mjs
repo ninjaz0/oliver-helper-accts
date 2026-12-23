@@ -53,7 +53,7 @@ let boxes = [];
 /** A mounted card: `text` and `find` always read the latest render. */
 function mount(view, o = {}) {
   const m = { view, busy: null, errors: [], ops: [], redraws: 0 };
-  m.card = createExclusiveCard({ redraw: () => { m.redraws++; m.draw(); }, onError: e => m.errors.push(e), signin: () => o.signin,
+  m.card = createExclusiveCard({ redraw: () => { m.redraws++; m.draw(); }, onError: e => m.errors.push(e), signin: () => o.signin, held: () => !!o.held,
     op: async (key, fn) => { m.ops.push(key); return await (o.op ? o.op(key, fn) : fn()) ?? true; } });
   m.draw = () => { m.rows = m.card.render(m.view, m.busy); return m; };
   m.nodes = () => m.rows.flatMap(r => r.all());
@@ -86,6 +86,13 @@ test('the button says when it interrupts ChatGPT', () => {
     assert.match(mount({ exclusiveAccounts: [plus()], installedEmail, restoreRestartsDesktop: true }).text(), warning);
     assert.doesNotMatch(mount({ exclusiveAccounts: [plus()], installedEmail }).text(), warning);
   }
+});
+
+test('nothing begins before a required update, but signing out stays possible', () => {
+  const view = { exclusiveAccounts: [plus()] };
+  assert.ok(!mount(view).find('xc:login').disabled);
+  assert.equal(mount(view, { held: true }).find('xc:login').disabled, true);
+  assert.ok(!mount({ ...view, installedEmail: 'a@example.test' }, { held: true }).find('xc:login').disabled);
 });
 
 test('untrusted text stays text and Pro has only the weekly window', () => {

@@ -234,7 +234,7 @@ func (u *updateController) begin(start updateStart) {
 		case "updated":
 			s.Outcome, s.OutcomeTone = "已更新到 v"+l.Version, "success"
 		case "undone":
-			s.Outcome, s.OutcomeTone = fmt.Sprintf("v%s 未能启动，已恢复 v%s，可以继续使用", l.Version, l.Old), "warning"
+			s.Outcome, s.OutcomeTone = fmt.Sprintf("v%s 打不开，已换回 v%s", l.Version, l.Old), "warning"
 		}
 	})
 	l.Told = true
@@ -335,7 +335,10 @@ func (u *updateController) ask(ctx context.Context, manual bool) error {
 		switch {
 		case refused:
 			s.Phase, s.Updating, s.Error, s.StageText = updUndone, false, "", ""
-			s.BlockReason = "这个版本未能在本机启动，已恢复原版本。等待下一个版本。"
+			s.Title, s.BlockReason = "新版本打不开，已换回原来的版本", ""
+			if l := n.Last; l != nil && l.Build == p.Build && l.Version != "" {
+				s.Title = fmt.Sprintf("v%s 打不开，已换回 v%s", l.Version, l.Old)
+			}
 		case !due:
 			s.Phase, s.Updating, s.Error, s.StageText = updLatest, false, "", ""
 			s.Title, s.SizeText, s.Notes, s.BlockReason, s.DownloadURL, s.LatestVersion = "", "", "", "", "", ""

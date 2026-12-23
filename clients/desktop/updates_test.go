@@ -314,7 +314,7 @@ func TestUpdateDoesNotLock(t *testing.T) {
 			t.Fatal(err)
 		}
 		u.begin(updateStart{})
-		if st := u.state(); !strings.Contains(st.Outcome, "已恢复 v0.2.0") || st.OutcomeTone != "warning" {
+		if st := u.state(); !strings.Contains(st.Outcome, "已换回 v0.2.0") || st.OutcomeTone != "warning" {
 			t.Fatalf("%+v", st)
 		}
 		world.want = agent.UpdatePolicy{Build: 210, Required: true}

@@ -446,43 +446,40 @@ export function noticeSlot() {
 export const UPDATING = new Set(['preparing', 'downloading', 'verifying', 'installing', 'relaunching']);
 
 export function updateVisible(u) {
-  return !!u && (u.available || UPDATING.has(u.phase) || (u.phase === 'failed' && !!u.latestVersion));
+  return !!u && (u.available || u.locked || UPDATING.has(u.phase) || (u.phase === 'failed' && !!u.latestVersion));
 }
 
-/** Fills a persistent .update-bar element. handlers: {apply(), details(), disabled} */
+/**
+ * What the panel says about an update. It goes on by itself, so there is nothing
+ * to say before it begins. An outcome is told once: told is true afterwards.
+ */
+export function updateLine(u, told) {
+  if (!u) return null;
+  if (UPDATING.has(u.phase)) return { icon: 'download', text: u.stageText || '准备中…', progress: true };
+  const act = u.canSelfUpdate ? 'retry' : 'details';
+  if (u.locked) return { icon: 'alert-circle', bad: true, text: u.lockText, act };
+  if (u.phase === 'failed') return { icon: 'alert-circle', bad: true, text: '更新失败', title: u.error, act };
+  if (u.available && !u.canSelfUpdate && u.phase !== 'undone') return { icon: 'download', text: u.title || '新版本', act };
+  if (u.outcome && !told) return { icon: u.outcomeTone === 'success' ? 'check-circle' : 'alert-circle', bad: u.outcomeTone !== 'success', text: u.outcome };
+  return null;
+}
+
+/** Fills a persistent .update-bar element. handlers: {apply(), details(), disabled, told} */
 export function renderUpdateBar(bar, u, handlers) {
-  if (!updateVisible(u)) {
-    bar.hidden = true;
+  const line = updateLine(u, handlers.told);
+  bar.hidden = !line;
+  if (!line) {
     bar.replaceChildren();
     return;
   }
-  bar.hidden = false;
-  const updating = UPDATING.has(u.phase);
-  const failed = u.phase === 'failed';
-  bar.classList.toggle('is-failed', failed);
-  const kids = [icon(failed ? 'alert-circle' : 'download')];
-  const text = h('div', { class: 'update-bar__text' });
-  if (updating) {
-    text.append(h('span', { class: 'num' }, u.stageText || '准备中…'));
-  } else if (failed) {
-    text.append('更新失败');
-    if (u.error) text.title = u.error;
-  } else {
-    text.append(u.title || '新版本');
-    if (u.sizeText) text.append(h('span', { class: 'update-bar__meta' }, ' · ' + u.sizeText));
-  }
-  kids.push(text);
-  if (!updating) {
-    const end = h('div', { class: 'update-bar__end' });
-    const off = !!handlers.disabled;
-    if (failed) end.append(btn({ label: '重试', variant: 'secondary', size: 'sm', fkey: 'upd:retry', disabled: off, onClick: handlers.apply }));
-    else if (u.canSelfUpdate) end.append(btn({ label: '更新', variant: 'primary', size: 'sm', fkey: 'upd:apply', disabled: off, onClick: handlers.apply }));
-    else end.append(btn({ label: '详情', variant: 'secondary', size: 'sm', fkey: 'upd:details', onClick: handlers.details }));
-    kids.push(end);
-  } else {
-    kids.push(progressLine(u));
-  }
-  preserveFocus(bar, () => fill(bar, kids));
+  bar.classList.toggle('is-failed', !!line.bad);
+  const text = h('div', { class: 'update-bar__text num' }, line.text);
+  text.title = line.title || line.text;
+  const end = line.act === 'retry'
+    ? btn({ label: '重试', variant: u.locked ? 'primary' : 'secondary', size: 'sm', fkey: 'upd:retry', disabled: !!handlers.disabled, onClick: handlers.apply })
+    : line.act && btn({ label: '详情', variant: 'secondary', size: 'sm', fkey: 'upd:details', onClick: handlers.details });
+  preserveFocus(bar, () => fill(bar, icon(line.icon), text,
+    end ? h('div', { class: 'update-bar__end' }, end) : null, line.progress ? progressLine(u) : null));
 }
 
 export function progressLine(u) {
