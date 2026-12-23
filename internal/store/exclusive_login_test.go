@@ -482,6 +482,18 @@ func TestLostAccountGoesToAftersale(t *testing.T) {
 		exclusiveOK(t, w.st.LoseDeviceLogin(w.user, w.other, w.card, 2))
 		same("the end of a login")
 	})
+	t.Run("corrected in vain", func(t *testing.T) {
+		w := begin(t, "blocked")
+		stopped := w.unix(0)
+		exclusiveOK(t, w.st.LoseDeviceLogin(w.user, w.other, w.card, 1))
+		w.now = w.now.Add(5 * day)
+		exclusiveOK(t, w.st.EditExclusive(w.card, ExclusiveEdit{}, "platform"))
+		_, err := w.refuse(w.user, w.laptop, w.card, "blocked")
+		exclusiveOK(t, err)
+		if o := w.shopFixture.order(w.order.ID); o.Status != OrderAftersale || o.paused != stopped {
+			t.Fatalf("stopped twice: %+v", o)
+		}
+	})
 	t.Run("gone again", func(t *testing.T) {
 		w := begin(t, "blocked")
 		w.now = w.now.Add(5 * day)
