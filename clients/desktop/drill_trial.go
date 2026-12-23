@@ -3,7 +3,9 @@
 package main
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -21,7 +23,8 @@ func drillCrash(build string) bool { return strings.HasSuffix(build, "9") }
 
 // drillStep ends this process like a power cut, once: the file drill-cut names
 // the step, as in "before install" or "after install". Where drill-wait names it,
-// this process waits until that file is gone.
+// this process waits until that file is gone. The step that drill-fail names does
+// not succeed, once. With drill-twice the first installer gets company.
 func drillStep(dir string, step func(string, func() error) error) func(string, func() error) error {
 	cut := func(at string) {
 		p := filepath.Join(dir, "drill-cut")
@@ -39,6 +42,17 @@ func drillStep(dir string, step func(string, func() error) error) func(string, f
 			time.Sleep(100 * time.Millisecond)
 		}
 		cut("before " + what)
+		p = filepath.Join(dir, "drill-fail")
+		if b, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(b)) == what && os.Remove(p) == nil {
+			return errors.New("drill")
+		}
+		if what == "begin" && os.Remove(filepath.Join(dir, "drill-twice")) == nil {
+			if exe, err := os.Executable(); err == nil {
+				other := exec.Command(exe, finishArg)
+				detachProcess(other)
+				_ = other.Start()
+			}
+		}
 		err := do()
 		cut("after " + what)
 		return err

@@ -5,9 +5,9 @@
 | 脚本 | 用途 |
 |---|---|
 | `cmd/accts-drill/drill.sh build <目录>` | 构建 9001、9002 和故意打不开的 9009。`WINDOWS=1` 同时构建 Windows 版 |
-| `cmd/accts-drill/mac-check.sh <目录>` | 在 Mac 上自动跑完：正常更新、恢复后台、换回旧版、手动覆盖后修复，替换前后各断一次、下载途中暂停推送、核心起不来、界面反复崩溃而后台仍在。约 20 分钟 |
+| `cmd/accts-drill/mac-check.sh <目录>` | 在 Mac 上自动跑完：正常更新、恢复后台、换回旧版、手动覆盖后修复，替换前后各断一次、下载途中暂停推送、核心起不来、界面反复崩溃而后台仍在、两个安装器同时启动、安装器接手前就退出、交接记录删不掉。约 30 分钟 |
 | `cmd/accts-drill/overlay-check.sh <0.6.0> <新版>` | 用正式的 0.6.0 复现手动覆盖。装有 Oliver ACCTS 的 Mac 上会拒绝运行 |
-| `cmd/accts-drill/windows-check.ps1 -Dir <目录>` | 在 Windows 上自动跑完，CI 每次都跑。登录窗口开着时推送、正常更新、重复点击、换回旧版，替换前后各断一次、等待期间暂停推送、核心起不来、反复崩溃。给真人用的检查包见 [windows-check](windows-check.md) |
+| `cmd/accts-drill/windows-check.ps1 -Dir <目录>` | 在 Windows 上自动跑完，CI 每次都跑。登录窗口开着时推送、正常更新、重复点击、换回旧版，替换前后各断一次、等待期间暂停推送、核心起不来、反复崩溃、两个安装器同时启动、安装器接手前就退出、交接记录被占用。给真人用的检查包见 [windows-check](windows-check.md) |
 
 前两个 Mac 脚本加 `ROUNDS=5` 会连跑多轮，遇到第一次失败就停。
 

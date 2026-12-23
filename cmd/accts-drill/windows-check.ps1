@@ -1,6 +1,7 @@
 ﻿# The drill on Windows without a person: an update while the program runs, a
 # release that does not start, interruptions, a release held back meanwhile, a
-# Core that fails and a window that keeps crashing. Uses only the trial build and its data. Needs the
+# Core that fails, a window that keeps crashing and installers that get in the
+# way of each other. Uses only the trial build and its data. Needs the
 # output of drill.sh build with WINDOWS=1 or WINDOWS=only.
 #
 #   powershell -File cmd\accts-drill\windows-check.ps1 -Dir <folder>
@@ -155,6 +156,42 @@ try {
     Wait-For 'program runs' 60 { [bool](Running) }
     Start-Sleep 20
     Check '9001 stays' ((Hash $app) -eq (Hash $one))
+    Write-Host '== 10. two installers start at the same time'
+    ToFirst
+    Set-Content (Join-Path $data 'drill-twice') ''
+    Push-Build 9002
+    Wait-For 'there were two' 120 { -not (Test-Path (Join-Path $data 'drill-twice')) }
+    Wait-For '9002 installed' 180 { (Test-Path $app) -and (Hash $app) -eq (Hash $two) }
+    Wait-For '9002 accepted' 90 { Logged '0.0.2 works' }
+    Check 'it runs, nothing went back' ([bool](Running) -and -not (Logged 'going back'))
+    Write-Host '== 11. the installer ends before it takes over'
+    ToFirst
+    $before = @(Running)[0].Id
+    Set-Content $cut 'before save ready'
+    Push-Build 9002
+    Wait-For 'interrupted' 120 { -not (Test-Path $cut) }
+    Wait-For 'the old version notices' 20 { Logged 'attempt for build 9002' }
+    Check 'it is still the same program' (@(Running).Id -contains $before)
+    Wait-For '9002 installed at the next attempt' 120 { (Test-Path $app) -and (Hash $app) -eq (Hash $two) }
+    Wait-For '9002 accepted' 90 { Logged '0.0.2 works' }
+    Write-Host '== 12. somebody keeps the record open when the installer gives up'
+    ToFirst
+    Set-Content (Join-Path $data 'drill-wait') 'ask'
+    Push-Build 9002
+    Wait-For 'the installer is about to begin' 120 { Test-Path (Join-Path $data 'drill-waiting') }
+    Push-Build 0
+    $held = [IO.File]::Open((Join-Path $data 'update-handoff.json'), 'Open', 'Read', 'None')
+    try {
+      Remove-Item -Force (Join-Path $data 'drill-wait')
+      Wait-For 'not installed' 20 { Logged '0.0.2 is not wanted any more' }
+      Start-Sleep -Milliseconds 1800
+    } finally { $held.Close() }
+    Wait-For 'program runs' 60 { [bool](Running) }
+    Start-Sleep 10
+    Check '9001 still runs, the record is gone' ([bool](Running) -and (Hash $app) -eq (Hash $one) -and -not (Test-Path (Join-Path $data 'update-handoff.json')))
+    Push-Build 9002
+    Wait-For '9002 installed after all' 120 { (Test-Path $app) -and (Hash $app) -eq (Hash $two) }
+    Wait-For '9002 accepted' 90 { Logged '0.0.2 works' }
   }
 } finally {
   Write-Host '== log'
