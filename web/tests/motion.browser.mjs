@@ -420,3 +420,48 @@ test('a stalled exit is discarded even without a finish event', async () => {
   await page.waitForTimeout(400);
   assert.equal(await page.locator('.modal-shade, .is-leaving').count(), 0);
 });
+
+async function setupToasts() {
+  await page.evaluate(async () => {
+    const { createToaster } = await import('/format.js');
+    window.region = document.createElement('div');
+    region.className = 'toast-region';
+    region.setAttribute('aria-live', 'polite');
+    document.body.append(region);
+    window.toast = createToaster(region);
+  });
+}
+
+test('a new toast measures the full stack, resets the lift and lets clicks through', async () => {
+  await setupToasts();
+  const result = await page.evaluate(() => {
+    root.innerHTML = '<button style="position:fixed;inset:auto 0 0;height:80px">继续</button>' +
+      '<button style="position:fixed;inset:0 0 auto;height:80px">返回</button>';
+    toast('已保存');
+    const raised = region.getBoundingClientRect().bottom <= innerHeight - 80;
+    root.replaceChildren();
+    toast('已刷新');
+    const box = region.getBoundingClientRect();
+    return [raised, region.style.getPropertyValue('--lift'), region.dataset.place,
+      document.elementFromPoint(box.x + 10, box.y + 10).closest('.toast-region') === null];
+  });
+  assert.deepEqual(result, [true, '0px', 'bottom', true]);
+});
+
+test('a repeated toast avoids the front dialog instead of the one below it', async () => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await setupToasts();
+  assert.equal(await page.evaluate(async () => {
+    const { createVerifier } = await import('/session.js');
+    controller.open({ title: '设置' });
+    toast('请重试');
+    createVerifier(() => true)();
+    const front = document.activeElement.closest('dialog');
+    front.style.cssText = 'margin:auto auto 0;max-height:none';
+    const foot = front.querySelector('.modal__foot');
+    foot.innerHTML = '<button class="btn" style="width:100%">继续</button>';
+    toast('请重试');
+    const box = region.getBoundingClientRect();
+    return box.height > 0 && box.bottom < foot.querySelector('button').getBoundingClientRect().top;
+  }), true);
+});

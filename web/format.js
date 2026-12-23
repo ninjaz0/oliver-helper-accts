@@ -409,18 +409,24 @@ export async function copyFrom(btn, text) {
 // A message must not lie on something one may want to press. Of the places it can
 // take, the first with nothing to press under it wins, else the least busy one.
 const places = ['bottom', 'right', 'left', 'top'];
-function settle(container) {
-  const layer = document.querySelector('dialog[open]') || document;
+function settle(container, layer) {
   const targets = [...layer.querySelectorAll('button, a[href], input, select, textarea, summary, [tabindex="0"]')]
-    .filter((el) => !el.closest('.table-wrap[tabindex], .table-scroll') || el.matches('button, a, input, select, textarea'))
+    .filter((el) => !el.matches('.table-wrap, .table-scroll') && !el.closest('[inert]'))
     .map((el) => el.getBoundingClientRect()).filter((r) => r.width && r.bottom > 0 && r.top < innerHeight);
   let best, least = Infinity;
   const spots = [0, 56, 112, 168].flatMap((lift) => places.map((place) => [place, lift]));
   const put = ([place, lift]) => { container.dataset.place = place; container.style.setProperty('--lift', lift + 'px'); };
+  // Only the four base positions need layout. A lift just moves that box.
+  const boxes = new Map();
   for (const spot of spots) {
-    put(spot);
-    const box = container.getBoundingClientRect();
-    const n = targets.filter((r) => r.left < box.right + 8 && r.right > box.left - 8 && r.top < box.bottom + 8 && r.bottom > box.top - 8).length;
+    const [place, lift] = spot;
+    if (!lift) {
+      put(spot);
+      boxes.set(place, container.getBoundingClientRect());
+    }
+    const box = boxes.get(place), dy = place === 'top' ? lift : -lift;
+    if (lift && (box.top + dy < 0 || box.bottom + dy > innerHeight)) continue;
+    const n = targets.filter((r) => r.left < box.right + 8 && r.right > box.left - 8 && r.top < box.bottom + dy + 8 && r.bottom > box.top + dy - 8).length;
     if (n < least) { best = spot; least = n; }
     if (!n) break;
   }
@@ -428,6 +434,16 @@ function settle(container) {
 }
 
 export function createToaster(container) {
+  function position() {
+    const dialog = document.activeElement?.closest?.('dialog[open]') ?? [...document.querySelectorAll('dialog[open]')].at(-1);
+    // A verifier can open over the first dialog while a message is still up.
+    if (dialog && container.showPopover) {
+      container.popover = 'manual';
+      if (container.matches(':popover-open')) container.hidePopover();
+      container.showPopover();
+    }
+    if (container.getBoundingClientRect) settle(container, dialog || document);
+  }
   function leave(el) {
     if (el.dataset.leaving) return;
     el.dataset.leaving = 'true';
@@ -439,20 +455,13 @@ export function createToaster(container) {
     if (!container) return;
     // The same message again: the one on screen stays longer.
     const same = [...container.children || []].find(el => el.textContent === message && !el.dataset.leaving);
-    if (same) { same.hold?.(); pop(same); return; }
+    if (same) { same.hold?.(); position(); pop(same); return; }
     const el = document.createElement('div');
     el.className = `toast toast--${kind || 'info'}`;
     el.setAttribute('role', kind === 'error' ? 'alert' : 'status');
     el.textContent = message;
     flip(container, () => container.appendChild(el), '.toast');
-    const alone = container.children?.length === 1;
-    // A dialog is above the page. Opening the region again puts it on top.
-    if (container.showPopover) {
-      container.popover = 'manual';
-      if (container.matches(':popover-open')) container.hidePopover();
-      container.showPopover();
-    }
-    if (alone && container.getBoundingClientRect) settle(container);
+    position();
     enter(el, { y: container.dataset?.place === 'top' ? -12 : 12 });
     // What went wrong takes longer to read.
     let timer;
