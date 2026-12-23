@@ -588,12 +588,10 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if r.URL.Path == "/agent/v2/stream" {
-		// The command line agent uses the first protocol and updates by hand.
-		s.sawClient(r, dev.ID)
-		if s.refuseOutdated(w, r, dev.TenantID, dev.ID) {
-			return
-		}
+	// The command line agent is meant as well. It ends, and is updated by hand.
+	s.sawClient(r, dev.ID)
+	if s.refuseOutdated(w, r, dev.TenantID, dev.ID) {
+		return
 	}
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {

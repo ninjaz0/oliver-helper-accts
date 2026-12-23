@@ -254,8 +254,8 @@ func TestClientUpdateReachesTestersFirst(t *testing.T) {
 	if got := old.connects("/agent/v2/stream"); got != http.StatusUpgradeRequired {
 		t.Fatal(got)
 	}
-	if got := old.connects("/agent/v1/stream"); got != 101 {
-		t.Fatal("the command line agent is out as well", got)
+	if got := old.connects("/agent/v1/stream"); got != http.StatusUpgradeRequired {
+		t.Fatal("the command line agent goes on", got)
 	}
 	if res, body := (&updateComputer{u: u}).do("POST", "/agent/v1/login", `{"username":"other","password":"password-123456","name":"PC"}`); res.StatusCode != http.StatusUpgradeRequired || !strings.Contains(string(body), "下载新版") {
 		t.Fatal(res.StatusCode, string(body))

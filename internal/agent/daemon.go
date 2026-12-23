@@ -1048,10 +1048,12 @@ func (d *Daemon) Run(ctx context.Context) error {
 	for ctx.Err() == nil {
 		d.emit(DaemonEvent{Kind: "connection", State: "connecting"})
 		dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		dialOpts := &websocket.DialOptions{HTTPClient: d.HTTPClient}
+		req := &http.Request{Header: http.Header{}}
+		announceBuild(req)
 		if d.BearerToken != "" {
-			dialOpts.HTTPHeader = http.Header{"Authorization": {"Bearer " + d.BearerToken}}
+			req.Header.Set("Authorization", "Bearer "+d.BearerToken)
 		}
+		dialOpts := &websocket.DialOptions{HTTPClient: d.HTTPClient, HTTPHeader: req.Header}
 		conn, res, err := websocket.Dial(dialCtx, d.ServerURL+"/agent/v1/stream", dialOpts)
 		cancel()
 		var status int
@@ -1080,6 +1082,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 			return errors.New("未找到网关接口，请检查服务端地址和版本")
 		case status == http.StatusForbidden:
 			return errAccessDenied
+		case status == http.StatusUpgradeRequired:
+			// This program is updated by hand. Its end takes the login back.
+			return errors.New("当前版本过旧，请下载新版后再运行")
 		case code == hub.CloseCodeCertExpired:
 			d.emit(DaemonEvent{Kind: "cert_expired", State: "cert_expired", Detail: "证书已过期"})
 			return certExpiredError()
