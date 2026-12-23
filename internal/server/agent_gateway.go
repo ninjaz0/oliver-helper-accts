@@ -164,15 +164,12 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
-	// Taken before the grants are read. A device compares it with the time of
-	// a stream decision to tell which of the two knows the newer term.
-	serverTime := s.store.Now().UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)
 	g, valid, err := s.store.CheckActiveGrantValid(dev.ID)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	grants, err := s.store.ListOpenGrantsForDevice(dev.ID)
+	grants, at, err := s.store.OpenGrantsSnapshot(dev.ID)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -188,7 +185,7 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 	s.sawClient(r, dev.ID)
 	resp["clientUpdate"], _ = s.policyFor(dev.TenantID, clientBuild(r), clientPlatform(r))
 	// Clients time expiry and quota resets against the server clock.
-	resp["serverTime"] = serverTime
+	resp["serverTime"] = at.UTC().Format(streamTime)
 	state, err := s.store.ExclusiveState(dev.TenantID, dev.ID)
 	if err != nil {
 		writeStoreErr(w, err)
@@ -217,12 +214,13 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		// A deletion can commit between reading the grants and looking up
 		// the account. Do not turn that race into a device-wide 404.
 		if errors.Is(err, store.ErrNotFound) {
-			current, listErr := s.store.ListOpenGrantsForDevice(dev.ID)
+			current, at, listErr := s.store.OpenGrantsSnapshot(dev.ID)
 			if listErr != nil {
 				writeStoreErr(w, listErr)
 				return
 			}
 			resp["grants"] = current
+			resp["serverTime"] = at.UTC().Format(streamTime)
 		} else if err != nil && !(store.IsExclusiveID(g.AccountID) && errors.Is(err, store.ErrConflict)) {
 			writeStoreErr(w, err)
 			return

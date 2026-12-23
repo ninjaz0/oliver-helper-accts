@@ -37,6 +37,7 @@ type updateTicket struct {
 	ConfirmedFor  int64       `json:"confirmedFor"` // remaining, nanoseconds
 	ConfirmedAge  int64       `json:"confirmedAge"`
 	ServerTime    time.Time   `json:"serverTime"`
+	SecondsOnly   bool        `json:"secondsOnly,omitempty"`
 	ServerEndsAt  time.Time   `json:"serverEndsAt"`
 	VerifyBy      time.Time   `json:"verifyBy"`
 	ConfirmSeq    int64       `json:"confirmSeq"`
@@ -241,7 +242,7 @@ func (c *Core) ticketLocked(r UpdateRecord) updateTicket {
 		Epoch: c.life.Epoch, Intent: c.life.Intent, Target: *c.life.TargetGrant,
 		AccountID: st.AccountID, DeviceSeq: st.DeviceSeq, Generation: st.Generation,
 		ConfirmedFor: int64(min(a.deadlineWall.Sub(now.wall), a.deadlineMono.Sub(now.mono))), ConfirmedAge: int64(now.wall.Sub(a.sent.wall)),
-		ServerTime: a.serverTime, ServerEndsAt: a.serverEndsAt, VerifyBy: a.verifyBy, ConfirmSeq: a.deviceSeq, ConfirmGen: a.generation, ConfirmedMode: a.mode,
+		ServerTime: a.serverTime, SecondsOnly: a.secondsOnly, ServerEndsAt: a.serverEndsAt, VerifyBy: a.verifyBy, ConfirmSeq: a.deviceSeq, ConfirmGen: a.generation, ConfirmedMode: a.mode,
 	}
 }
 
@@ -281,7 +282,7 @@ func (c *Core) resumeUpdate(t *updateTicket, d *Daemon) bool {
 	age := time.Duration(t.ConfirmedAge) + max(elapsed, wall)
 	c.confirm = &confirmation{
 		reqID: "update", grantID: st.GrantID, mode: st.Mode, deviceSeq: t.ConfirmSeq, generation: t.ConfirmGen,
-		sent: sentAt{now.wall.Add(-age), now.mono.Add(-age)}, last: now, serverTime: t.ServerTime, serverEndsAt: t.ServerEndsAt, verifyBy: t.VerifyBy,
+		sent: sentAt{now.wall.Add(-age), now.mono.Add(-age)}, last: now, serverTime: t.ServerTime, secondsOnly: t.SecondsOnly, serverEndsAt: t.ServerEndsAt, verifyBy: t.VerifyBy,
 		deadlineWall: now.wall.Add(remaining), deadlineMono: now.mono.Add(remaining),
 	}
 	c.resumed = true

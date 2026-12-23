@@ -32,6 +32,10 @@ func (s *Server) registerStream(dev store.Device, send chan hub.ServerMessage, c
 	return s.hub.Register(dev.ID, send, closeCh, cancel), nil
 }
 
+// streamTime is the time of a decision. Keep the full clock resolution on
+// both connections, including an explicit fraction at the start of a second.
+const streamTime = "2006-01-02T15:04:05.000000000Z07:00"
+
 type agentStream struct {
 	id             uint64
 	pending        store.Verdict
@@ -153,7 +157,7 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 		return fail()
 	}
 	verifyBy := store.FormatTime(v.VerifyBy)
-	reply := hub.ServerMessage{VerifyBy: &verifyBy, Type: kind, ReqID: msg.ReqID, Decision: v.Decision, DeviceID: dev.ID, TenantID: dev.TenantID, GrantID: v.GrantID, AccountID: v.AccountID, Mode: v.Mode, DeviceSeq: v.Seq, Generation: v.Generation, ServerTime: store.FormatTime(v.ServerTime), EndsAt: store.FormatTime(v.EndsAt)}
+	reply := hub.ServerMessage{VerifyBy: &verifyBy, Type: kind, ReqID: msg.ReqID, Decision: v.Decision, DeviceID: dev.ID, TenantID: dev.TenantID, GrantID: v.GrantID, AccountID: v.AccountID, Mode: v.Mode, DeviceSeq: v.Seq, Generation: v.Generation, ServerTime: v.ServerTime.UTC().Format(streamTime), EndsAt: store.FormatTime(v.EndsAt)}
 	if v.OwnLogin {
 		reply.GraceSeconds = ownLoginGrace
 	}

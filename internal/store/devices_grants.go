@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
@@ -1151,8 +1152,21 @@ type DeviceGrantView struct {
 // ListOpenGrantsForDevice lists all open grants (active, returning, and valid standby shares)
 // assigned to deviceID, ordered with active/returning first.
 func (s *Store) ListOpenGrantsForDevice(deviceID string) ([]DeviceGrantView, error) {
-	now := s.now().Unix()
-	rows, err := s.db.Query(
+	grants, _, err := s.OpenGrantsSnapshot(deviceID)
+	return grants, err
+}
+
+// OpenGrantsSnapshot timestamps the list inside the same database serialization
+// boundary as CheckContact, even if the request waited for a connection.
+func (s *Store) OpenGrantsSnapshot(deviceID string) ([]DeviceGrantView, time.Time, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	defer tx.Rollback()
+	at := s.now()
+	now := at.Unix()
+	rows, err := tx.Query(
 		`SELECT g.id, g.account_id, a.label, coalesce(x.email,a.email), coalesce(x.chatgpt_account_id,a.chatgpt_account_id), coalesce(x.chatgpt_user_id,a.chatgpt_user_id), coalesce(x.plan_type,a.plan_type),
 		        g.kind, g.rental, g.status, `+deliveredVersionSQL("g", "a")+`, a.at_expires_at, g.starts_at, g.ends_at,
 		        (`+grantLiveSQL+` AND t.status='active' AND d.status='active') AS valid
@@ -1165,7 +1179,7 @@ func (s *Store) ListOpenGrantsForDevice(deviceID string) ([]DeviceGrantView, err
 		now, now, deviceID,
 	)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	defer rows.Close()
 	out := []DeviceGrantView{}
@@ -1177,7 +1191,7 @@ func (s *Store) ListOpenGrantsForDevice(deviceID string) ([]DeviceGrantView, err
 			&v.ID, &v.AccountID, &v.Label, &v.Email, &v.ChatGPTAccountID, &v.ChatGPTUserID, &v.PlanType,
 			&v.Kind, &v.Rental, &v.Status, &v.Generation, &atExp, &startsAt, &endsAt, &valid,
 		); err != nil {
-			return nil, err
+			return nil, time.Time{}, err
 		}
 		if !valid {
 			if v.Kind == GrantLease {
@@ -1192,7 +1206,7 @@ func (s *Store) ListOpenGrantsForDevice(deviceID string) ([]DeviceGrantView, err
 		v.EndsAt = FormatTime(endsAt)
 		out = append(out, v)
 	}
-	return out, rows.Err()
+	return out, at, rows.Err()
 }
 
 // SwitchActiveGrant atomically switches a device's active Mode A grant to targetGrantID,

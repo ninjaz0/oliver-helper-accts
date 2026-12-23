@@ -170,3 +170,18 @@ func TestUndeliveredExpiryReceipt(t *testing.T) {
 		t.Fatalf("%+v %v", r, err)
 	}
 }
+
+func TestGrantListReadsClockWithDatabaseHeld(t *testing.T) {
+	st := openTestStore(t)
+	held := false
+	st.SetClock(func() time.Time {
+		held = st.db.Stats().InUse == 1
+		return time.Now()
+	})
+	if _, err := st.ListOpenGrantsForDevice("unknown"); err != nil {
+		t.Fatal(err)
+	}
+	if !held {
+		t.Fatal("list timestamp predates the database snapshot")
+	}
+}

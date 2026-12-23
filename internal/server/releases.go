@@ -272,7 +272,8 @@ func (s *releaseHost) serveReleaseFile(w http.ResponseWriter, r *http.Request, r
 		releaseError(w, err)
 		return
 	}
-	stream := &releaseStream{ResponseWriter: w, controller: http.NewResponseController(w), immutable: immutable}
+	stream := &releaseStream{ResponseWriter: w, controller: http.NewResponseController(w), immutable: immutable,
+		until: time.Now().Add(downloadStall + time.Duration(fi.Size()/downloadRate)*time.Second)}
 	if update.IsWindowsArtifactName(name) || strings.HasSuffix(name, ".dmg") {
 		stream.attachment = name
 	}
@@ -294,6 +295,16 @@ func (s *releaseHost) serveReleaseFile(w http.ResponseWriter, r *http.Request, r
 	http.ServeContent(stream, r, "", fi.ModTime(), f)
 }
 
+const (
+	// downloadStall is how long one piece may take. The proxy in front reads
+	// some megabytes ahead and then nothing until a slow user has taken most of
+	// them, so this is far more than the limit of the other requests.
+	downloadStall = 10 * time.Minute
+	// downloadRate, in bytes per second, is the slowest download that may go on
+	// to its end. Nobody can hold a connection longer than that takes.
+	downloadRate = 8 << 10
+)
+
 // ServeContent decides the status (including 304, 412 and 416). Commit
 // download headers only once that decision has been made.
 type releaseStream struct {
@@ -301,6 +312,7 @@ type releaseStream struct {
 	controller *http.ResponseController
 	immutable  bool
 	attachment string
+	until      time.Time // the end of the whole download
 	sent       int64
 }
 
@@ -327,7 +339,11 @@ func (w *releaseStream) WriteHeader(code int) {
 func (w *releaseStream) Write(p []byte) (int, error) {
 	// Wrapping Write also prevents a ReaderFrom fast path from bypassing
 	// deadline renewal. Unsupported writers retain their existing timeout.
-	if err := w.controller.SetWriteDeadline(time.Now().Add(time.Minute)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+	deadline := time.Now().Add(downloadStall)
+	if deadline.After(w.until) {
+		deadline = w.until
+	}
+	if err := w.controller.SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		return 0, err
 	}
 	n, err := w.ResponseWriter.Write(p)

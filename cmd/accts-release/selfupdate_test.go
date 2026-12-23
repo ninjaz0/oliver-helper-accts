@@ -33,7 +33,7 @@ func TestSelfUpdateDescription(t *testing.T) {
 		t.Fatal(err)
 	}
 	var keys []update.ReleaseKey
-	text := ""
+	text := "# The list begins with a comment.\n"
 	for i, name := range []string{"main", "backup"} {
 		seed := make([]byte, 32)
 		seed[0] = byte(i + 1)
@@ -98,5 +98,19 @@ func TestSelfUpdateDescription(t *testing.T) {
 		if sum, size, err := update.HashFile(filepath.Join("release", o.Name)); err != nil || sum != o.SHA256 || size != o.Size {
 			t.Fatal(o, err)
 		}
+	}
+}
+
+func TestVerifyMacHelperKeys(t *testing.T) {
+	old := releaseKeys
+	defer func() { releaseKeys = old }()
+	k := update.ReleaseKey{Name: "main", Public: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, 32)).Public().(ed25519.PublicKey)}
+	releaseKeys = func() ([]update.ReleaseKey, error) { return []update.ReleaseKey{k}, nil }
+	files := map[string]bundleFile{
+		"Contents/MacOS/OliverACCTS":   {data: []byte(k.String() + "\n")},
+		"Contents/Helpers/accts-agent": {data: []byte("helper")},
+	}
+	if err := verifyKeys(options{}, files); err == nil {
+		t.Fatal("accepted a helper without keys")
 	}
 }

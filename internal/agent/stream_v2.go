@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/coder/websocket"
@@ -41,6 +42,7 @@ type confirmation struct {
 	last                                     sentAt
 	sent                                     sentAt
 	serverTime                               time.Time
+	secondsOnly                              bool // Older servers omit the fraction. A written .000 is precise.
 	// The part of serverEndsAt that is not the grant's term: usage has to be
 	// verified again by then. A renewal does not move it.
 	verifyBy time.Time
@@ -60,6 +62,7 @@ func confirmed(m hub.ServerMessage, send sentAt) (*confirmation, error) {
 	}
 	grace := max(usualGrace, time.Duration(min(m.GraceSeconds, int64(maxGrace/time.Second)))*time.Second)
 	a := &confirmation{connID: m.ConnID, reqID: m.ReqID, grantID: m.GrantID, mode: m.Mode, deviceSeq: m.DeviceSeq, generation: m.Generation, sent: send, last: send, serverTime: server, deadlineMono: send.mono.Add(grace), deadlineWall: send.wall.Add(grace)}
+	a.secondsOnly = !strings.ContainsAny(m.ServerTime, ".,")
 	if !a.shorten(m.EndsAt) {
 		return nil, errVerdict
 	}
@@ -102,6 +105,7 @@ func (a *confirmation) shorten(ends string) bool {
 // confirm anything. The time this confirmation is valid can only get shorter.
 func (a *confirmation) supersede(n *confirmation) {
 	a.sent, a.serverTime, a.serverEndsAt, a.verifyBy = n.sent, n.serverTime, n.serverEndsAt, n.verifyBy
+	a.secondsOnly = n.secondsOnly
 	if n.deadlineWall.Before(a.deadlineWall) {
 		a.deadlineWall, a.deadlineMono = n.deadlineWall, n.deadlineMono
 	}
@@ -130,11 +134,15 @@ func (c *Core) grantEndedLocked(a *confirmation, now sentAt) bool {
 
 // listNewerLocked compares by the clock of the server. The list and the stream
 // use separate connections, so requests may arrive in another order than they
-// were sent. Only that order is left within the same second, which is all the
-// precision a stream decision has. Called with mu held.
+// were sent. That order only decides if both were made at the same moment. A
+// server that tells no more than the second of a decision leaves the whole
+// second to it. Called with mu held.
 func (c *Core) listNewerLocked(a *confirmation) bool {
-	list, decision := c.listServerTime.Unix(), a.serverTime.Unix()
-	return list > decision || list == decision && c.listSent.mono.After(a.sent.mono)
+	list, decision := c.listServerTime, a.serverTime
+	if a.secondsOnly {
+		list = list.Truncate(time.Second)
+	}
+	return list.After(decision) || list.Equal(decision) && c.listSent.mono.After(a.sent.mono)
 }
 
 // ended reports that the server's own deadline has passed, as opposed to a
