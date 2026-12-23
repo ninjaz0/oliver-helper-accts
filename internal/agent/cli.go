@@ -71,7 +71,7 @@ func (c *Core) InitializeCLI() error {
 	if !c.keepLogin {
 		unclear = errors.New(changedLogin + "。执行 restore 可保留当前登录并退出托管")
 	}
-	if err := c.initializeLocal(); err != nil {
+	if err := c.initializeLocal(nil); err != nil {
 		if err.Error() == changedLogin {
 			return unclear
 		}

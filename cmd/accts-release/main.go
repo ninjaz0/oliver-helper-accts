@@ -37,10 +37,10 @@ func main() {
 }
 
 type options struct {
-	windowsOnly                                                     bool
+	windowsOnly, selfUpdate                                         bool
 	winAMD64, winARM64                                              string
 	app, dmg, version, notes, out, prevDir, publishedAt, minVersion string
-	build                                                           int
+	build, minBuild                                                 int
 }
 
 func run(args []string, stdout io.Writer) error {
@@ -56,9 +56,11 @@ func run(args []string, stdout io.Writer) error {
 	fsFlags.IntVar(&o.build, "build", 0, "monotonic build number, e.g. 130 (required)")
 	fsFlags.StringVar(&o.notes, "notes", "", "short plain-text release notes")
 	fsFlags.StringVar(&o.out, "out", "dist/release", "output release directory")
-	fsFlags.StringVar(&o.prevDir, "prev-dir", "", "optional dir with <oldVersion>/OliverACCTS.app bundles to diff against")
+	fsFlags.StringVar(&o.prevDir, "prev-dir", "", "optional dir with <oldVersion>/OliverACCTS.app and <oldVersion>/windows-<arch>/OliverACCTS.exe to diff against")
 	fsFlags.StringVar(&o.publishedAt, "published-at", "", "RFC3339 publish time (default: now)")
 	fsFlags.StringVar(&o.minVersion, "min-version", "", "advisory minimum supported SemVer (does not block updates)")
+	fsFlags.BoolVar(&o.selfUpdate, "self-update", false, "also write release-<build>.json for accts-sign, from which clients update themselves")
+	fsFlags.IntVar(&o.minBuild, "min-build", 0, "oldest build that may update itself directly to this one (with -self-update)")
 	if err := fsFlags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -75,7 +77,7 @@ func run(args []string, stdout io.Writer) error {
 		return nil
 	}
 	if o.windowsOnly {
-		if o.app != "" || o.dmg != "" || o.prevDir != "" || o.winAMD64 == "" && o.winARM64 == "" {
+		if o.app != "" || o.dmg != "" || o.prevDir != "" && !o.selfUpdate || o.winAMD64 == "" && o.winARM64 == "" {
 			return errors.New("-windows-only 需要 Windows 制品，不能指定 -app、-dmg 或 -prev-dir")
 		}
 	} else if o.app == "" {
@@ -278,6 +280,27 @@ func storeGz(out string, f bundleFile) (string, int64, error) {
 	return sha256Hex(gz), int64(len(gz)), nil
 }
 
+func storeFiles(out string, files map[string]bundleFile) ([]update.FileArtifact, error) {
+	paths := make([]string, 0, len(files))
+	for p := range files {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	var list []update.FileArtifact
+	for _, p := range paths {
+		f := files[p]
+		gzSum, gzSize, err := storeGz(out, f)
+		if err != nil {
+			return nil, fmt.Errorf("压缩 %s 失败: %w", p, err)
+		}
+		list = append(list, update.FileArtifact{
+			Path: p, SHA256: f.sum, Size: int64(len(f.data)), Mode: f.mode,
+			GzURL: "/downloads/files/" + gzSum + ".gz", GzSHA256: gzSum, GzSize: gzSize,
+		})
+	}
+	return list, nil
+}
+
 func build(o options, stdout io.Writer) error {
 	if !update.IsSemVer(o.version) {
 		return fmt.Errorf("-version 必须为 SemVer，例如 1.3.0（当前 %q）", o.version)
@@ -319,6 +342,11 @@ func build(o options, stdout io.Writer) error {
 		return err
 	}
 	defer os.RemoveAll(stage)
+	if o.selfUpdate {
+		if err := verifyKeys(o, files); err != nil {
+			return err
+		}
+	}
 	if !o.windowsOnly {
 		if err := verifySignature(stage, files); err != nil {
 			return err
@@ -337,25 +365,14 @@ func build(o options, stdout io.Writer) error {
 		m.MacOS = &update.BundleRelease{}
 	}
 
-	paths := make([]string, 0, len(files))
-	for p := range files {
-		paths = append(paths, p)
-	}
-	sort.Strings(paths)
-	gzSizes := map[string]int64{}
 	var gzTotal int64
-	for _, p := range paths {
-		f := files[p]
-		gzSum, gzSize, err := storeGz(o.out, f)
-		if err != nil {
-			return fmt.Errorf("压缩 %s 失败: %w", p, err)
+	if m.MacOS != nil {
+		if m.MacOS.Files, err = storeFiles(o.out, files); err != nil {
+			return err
 		}
-		gzSizes[p] = gzSize
-		gzTotal += gzSize
-		m.MacOS.Files = append(m.MacOS.Files, update.FileArtifact{
-			Path: p, SHA256: f.sum, Size: int64(len(f.data)), Mode: f.mode,
-			GzURL: "/downloads/files/" + gzSum + ".gz", GzSHA256: gzSum, GzSize: gzSize,
-		})
+		for _, f := range m.MacOS.Files {
+			gzTotal += f.GzSize
+		}
 	}
 
 	if o.dmg != "" {
@@ -379,15 +396,21 @@ func build(o options, stdout io.Writer) error {
 	}
 
 	deltaBytes := int64(0)
-	if o.prevDir != "" {
-		deltas, total, err := buildDeltas(o, m.Version, files, gzSizes, stdout)
+	if o.prevDir != "" && m.MacOS != nil {
+		deltas, total, err := buildDeltas(o, m.Version, "OliverACCTS.app", files, m.MacOS.Files, stdout)
 		if err != nil {
 			return err
 		}
 		m.MacOS.Deltas, deltaBytes = deltas, total
 	}
 
-	if err := promote(stage, out, m, o.publishedAt == ""); err != nil {
+	var self *update.Release
+	if o.selfUpdate {
+		if self, err = describeSelfUpdate(o, m, stdout); err != nil {
+			return err
+		}
+	}
+	if err := promote(stage, out, m, self, o.publishedAt == ""); err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "Oliver ACCTS %s (build %d)\n", m.Version, m.Build)
@@ -406,12 +429,20 @@ func build(o options, stdout io.Writer) error {
 		fmt.Fprintf(stdout, "  deltas:       %d (%.1f KB)\n", len(m.MacOS.Deltas), float64(deltaBytes)/1024)
 	}
 	fmt.Fprintf(stdout, "  manifest:     %s\n", filepath.Join(out, update.ManifestFile))
+	if self != nil {
+		fmt.Fprintf(stdout, "  to be signed: %s\n", filepath.Join(out, selfUpdateFile(self.Build)))
+	}
 	return nil
 }
 
-// buildDeltas diffs every changed file against each <prev-dir>/<ver>/OliverACCTS.app
-// and keeps a patch only when it is < 85% of the full gzipped file.
-func buildDeltas(o options, toVersion string, files map[string]bundleFile, gzSizes map[string]int64, stdout io.Writer) ([]update.DeltaArtifact, int64, error) {
+// buildDeltas diffs every changed file against each <prev-dir>/<ver>/<name>, an
+// application for macOS or the program for Windows, and keeps a patch only when
+// it is < 85% of the full gzipped file.
+func buildDeltas(o options, toVersion, name string, files map[string]bundleFile, stored []update.FileArtifact, stdout io.Writer) ([]update.DeltaArtifact, int64, error) {
+	gzSizes := map[string]int64{}
+	for _, f := range stored {
+		gzSizes[f.Path] = f.GzSize
+	}
 	entries, err := os.ReadDir(o.prevDir)
 	if err != nil {
 		return nil, 0, fmt.Errorf("读取 -prev-dir 失败: %w", err)
@@ -427,11 +458,15 @@ func buildDeltas(o options, toVersion string, files map[string]bundleFile, gzSiz
 		if _, ok := parseVersion(from); !ok || update.CompareVersions(from, toVersion) >= 0 {
 			continue
 		}
-		oldApp := filepath.Join(o.prevDir, from, "OliverACCTS.app")
+		oldApp := filepath.Join(o.prevDir, from, name)
 		if _, err := os.Stat(oldApp); err != nil {
 			continue
 		}
-		old, err := readBundle(oldApp)
+		read := readBundle
+		if strings.HasSuffix(name, ".exe") {
+			read = readProgram
+		}
+		old, err := read(oldApp)
 		if err != nil {
 			return nil, 0, fmt.Errorf("读取旧版本 %s 失败: %w", from, err)
 		}

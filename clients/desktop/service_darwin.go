@@ -26,30 +26,38 @@ static void notifyIntervention(void) {
 #import <CoreServices/CoreServices.h>
 #include <stdlib.h>
 
-static int bundledAgentReady(const char *appPath) {
+static int bundledAgentReady(const char *appPath,const char *name) {
+ NSString *label=[NSString stringWithUTF8String:name];
  @autoreleasepool {
    NSURL *app=[NSURL fileURLWithPath:[NSString stringWithUTF8String:appPath] isDirectory:YES];
-   NSURL *plist=[app URLByAppendingPathComponent:@"Contents/Library/LaunchAgents/com.oliver.accts.agent.plist"];
+   NSURL *plist=[app URLByAppendingPathComponent:[NSString stringWithFormat:@"Contents/Library/LaunchAgents/%@.plist",label]];
    NSDictionary *job=[NSDictionary dictionaryWithContentsOfURL:plist error:nil];
    NSString *program=@"Contents/Helpers/accts-agent";
    NSURL *helper=[app URLByAppendingPathComponent:program];
    NSNumber *regular=nil;
-   return [job[@"Label"] isEqual:@"com.oliver.accts.agent"] &&
+   return [job[@"Label"] isEqual:label] &&
           [job[@"BundleProgram"] isEqual:program] &&
           [helper getResourceValue:&regular forKey:NSURLIsRegularFileKey error:nil] && regular.boolValue &&
           [NSFileManager.defaultManager isExecutableFileAtPath:helper.path];
  }
 }
 
-static int agentService(int op) {
+static int agentService(int op,const char *name) {
  @autoreleasepool {
  if (@available(macOS 13.0,*)) {
- SMAppService *s=[SMAppService agentServiceWithPlistName:@"com.oliver.accts.agent.plist"];
+ SMAppService *s=[SMAppService agentServiceWithPlistName:[NSString stringWithFormat:@"%s.plist",name]];
  if (!s) return 3;
  switch(op) {
  case 4:return (int)SMAppService.mainAppService.status;
  case 1:return [s registerAndReturnError:nil];
  case 2:return [s unregisterAndReturnError:nil];
+ case 5:{
+  __block int ok=0;
+  dispatch_semaphore_t done=dispatch_semaphore_create(0);
+  [s unregisterWithCompletionHandler:^(NSError *e){ok=(e==nil);dispatch_semaphore_signal(done);}];
+  dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC));
+  return ok || s.status!=SMAppServiceStatusEnabled;
+ }
  case 3:dispatch_async(dispatch_get_main_queue(),^{[SMAppService openSystemSettingsLoginItems];});return 1;
  default:return (int)s.status;
  }
@@ -67,15 +75,25 @@ static int userTermination(void){
 */
 import "C"
 
-import "unsafe"
+import (
+	"unsafe"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
+)
 
 func bundledAgentReady(app string) bool {
 	path := C.CString(app)
 	defer C.free(unsafe.Pointer(path))
-	return C.bundledAgentReady(path) != 0
+	name := C.CString(agent.BundleID + ".agent")
+	defer C.free(unsafe.Pointer(name))
+	return C.bundledAgentReady(path, name) != 0
 }
 
-func userQuitEvent() bool      { return C.userTermination() != 0 }
-func nativeService(op int) int { return int(C.agentService(C.int(op))) }
+func userQuitEvent() bool { return C.userTermination() != 0 }
+func nativeService(op int) int {
+	name := C.CString(agent.BundleID + ".agent")
+	defer C.free(unsafe.Pointer(name))
+	return int(C.agentService(C.int(op), name))
+}
 
 func notifyIntervention() { C.notifyIntervention() }

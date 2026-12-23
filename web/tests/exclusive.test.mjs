@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { editPayload, loginList, openLogins } from '../admin/card-logins.js';
+import { editPayload, loginList, loginModeNote, openLogins } from '../admin/card-logins.js';
 import { createExclusiveAdmin, eligibleUsers, intakePreview, renderExclusiveAdmin } from '../admin/exclusive.js';
 import { api, APIError, watchSessionChanges } from '../api.js';
 import { cardsInService, exclusiveForUser, exclusivePortal, exclusiveQuota, exclusiveSelect, exclusiveWithChange } from '../exclusive.js';
@@ -383,4 +383,10 @@ test('the portal marks computers that have to sign in first, and pauses a broken
   assert.match(html, /账号异常，等待管理员处理/);
   assert.match(html, /已暂停计时/);
   assert.doesNotMatch(html, /<time|到期 ·/);
+});
+
+test('the sign-in switch says when nobody could take part', () => {
+  assert.match(loginModeNote({ insiders: 0 }, 'test'), /先在用户管理里勾选/);
+  assert.match(loginModeNote({ insiders: 2 }, 'test'), /重新授权/);
+  assert.match(loginModeNote({ insiders: 0 }, 'on'), /重新授权/);
 });

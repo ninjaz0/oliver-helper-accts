@@ -88,11 +88,10 @@ func TestSocketFallback(t *testing.T) {
 }
 
 func TestCLIRefusesUnfinishedUpdate(t *testing.T) {
-	for _, phase := range []string{"prepared", "ready", "swapping", "committed", "invalid"} {
+	for _, phase := range []string{UpdatePrepared, UpdateReady, UpdateSwapping, UpdateStarted, "invalid"} {
 		t.Run(phase, func(t *testing.T) {
 			c, home := newTestCore(t)
-			app := filepath.Join(c.stateDir, "test.app")
-			record := UpdateRecord{App: app, Stage: stagePath(app, 1), HostPID: 2, HelperPID: 1, Phase: phase}
+			record := testRecord(filepath.Join(c.stateDir, "test.app"), phase)
 			if err := record.Save(c.stateDir); err != nil {
 				t.Fatal(err)
 			}
@@ -136,6 +135,15 @@ func TestReadOnlyCoreRejectsMutations(t *testing.T) {
 					}
 				case "hello":
 					continue
+				case "prepare_update":
+					// An update may be what repairs this state.
+					if err == nil || err.Error() != "更新交接参数无效" {
+						t.Fatal(m, err)
+					}
+				case "set_update_lock":
+					if err == nil || err.Error() != "参数格式无效" {
+						t.Fatal(m, err)
+					}
 				case "export_diagnostics", "get_snapshot":
 					if err != nil {
 						t.Fatal(m, err)
@@ -156,9 +164,6 @@ func TestDisconnectedInvalidStateIsReadOnly(t *testing.T) {
 		writeTestFile(t, filepath.Join(dir, file), "{")
 		if !InspectLocal(dir, "", []string{t.TempDir()}).View.Lifecycle.ReadOnly {
 			t.Errorf("invalid %s not read-only", file)
-		}
-		if _, err := CheckLocalUpdate(t.Context(), dir, []byte("{")); err == nil || err.Error() != badState {
-			t.Errorf("check-update passed invalid %s: %v", file, err)
 		}
 	}
 }
@@ -195,15 +200,5 @@ func TestPausedPersonalWatcherDoesNotAdoptLogin(t *testing.T) {
 			t.Fatal(err)
 		}
 		wantAbsent(t, c.personalStash.path)
-	}
-}
-
-func TestUpdateProgressRedactsCredentials(t *testing.T) {
-	c, _ := newTestCore(t)
-	var detail string
-	c.sinks[1] = func(_ string, data any) { detail = data.(UpdateProgress).Detail }
-	(&progressReporter{c: c}).report("failed", 0, "fetch https://example.test/file?access_token=fixture-secret", true)
-	if detail == "" || strings.Contains(detail, "fixture-secret") {
-		t.Fatal("unsafe update error sent to subscribers")
 	}
 }

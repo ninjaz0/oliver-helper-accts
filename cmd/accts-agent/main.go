@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,6 +30,9 @@ type cliIO struct {
 }
 
 func main() {
+	if agent.AnswerSelfCheck(os.Args) {
+		return
+	}
 	os.Exit(runCLI(context.Background(), os.Args[1:], cliIO{os.Stdin, os.Stdout, os.Stderr, os.UserConfigDir}))
 }
 func runCLI(ctx context.Context, args []string, streams cliIO) int {
@@ -52,7 +54,7 @@ func runCLI(ctx context.Context, args []string, streams cliIO) int {
 		if o.dir == "" {
 			var dir string
 			dir, err = streams.configDir()
-			o.dir = filepath.Join(dir, "oliver-accts")
+			o.dir = filepath.Join(dir, agent.DataFolder)
 			if err != nil && o.json {
 				_ = streams.encode(writeResult{Action: o.action, ErrorCode: "config_dir", Message: oauth.SanitizeError(err)})
 			}
@@ -156,31 +158,6 @@ func (s cliIO) execute(ctx context.Context, o options) (result error) {
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		return s.encode(agent.InspectCloud(ctx, o.dir, o.identity, o.homes))
-	case "check-update":
-		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		input := make(chan []byte, 1)
-		go func() {
-			b, err := io.ReadAll(io.LimitReader(s.in, 65537))
-			if err != nil || len(b) > 65536 {
-				b = nil
-			}
-			input <- bytes.TrimSpace(b)
-		}()
-		var b []byte
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case b = <-input:
-		}
-		if !json.Valid(b) || b[0] != '{' {
-			return errors.New("更新检查输入无效，需要单个 JSON 对象")
-		}
-		res, err := agent.CheckLocalUpdate(ctx, o.dir, b)
-		if err != nil {
-			return fmt.Errorf("检查更新失败 %w", err)
-		}
-		return s.encode(res)
 	case "serve-local":
 		return serveLocal(ctx, o)
 	case "observe-egress":
@@ -390,6 +367,7 @@ func serveLocal(parent context.Context, o options) error {
 		srv.SystemLaunch = o.mode == "background"
 		if srv.SystemLaunch {
 			watchIntervention(ctx, srv)
+			watchUpdate(ctx, srv, o.dir)
 		} else {
 			timer := time.AfterFunc(8*time.Second, func() {
 				if !srv.HasSessionParent() {

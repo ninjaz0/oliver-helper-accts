@@ -626,6 +626,7 @@ func run() error {
 	coordWG.Go(func() { srv.RunBudgetRadar(ctx) })
 	coordWG.Go(func() { srv.RunEgress(ctx) })
 	coordWG.Go(func() { srv.RunShop(ctx) })
+	coordWG.Go(func() { srv.RunClientUpdates(ctx) })
 	coordWG.Go(func() { coord.Run(ctx) })
 	errCh := make(chan error, len(listeners))
 	for _, l := range listeners {

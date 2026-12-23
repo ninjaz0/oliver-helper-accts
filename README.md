@@ -12,7 +12,7 @@ Go 全栈的 ChatGPT / Codex 登录态分发系统（服务端 Control Plane + �
 
 管理员在后台录入并授权 ChatGPT Plus 或 Pro 账号，核验额度后勾选确认，分配给个人独享用户。服务期限从录入成功起算且不可更改，分配后归属不可撤回。服务端统一续签，真实 RT 不离开服务器。用户在桌面端查看密码、两步码、额度和有效期，一键上号，每台电脑可以使用不同的账号，并可开启额度用完自动换号。详见[管理员操作说明](docs/exclusive/admin.md)和[验证记录](docs/exclusive/verification.md)。
 
-也可以改为在用户的电脑上登录：管理员只录入资料，用户第一次一键上号时由客户端自动完成登录，之后由这台电脑续签和查额度，服务器只留加密备份。默认关闭，可以先开给试用用户。详见[设计](docs/exclusive-login/README.md)和[验证记录](docs/exclusive-login/verification.md)。
+也可以改为在用户的电脑上登录：管理员只录入资料，用户第一次一键上号时由客户端自动完成登录，之后由这台电脑续签和查额度，服务器只留加密备份。默认关闭，可以先开给内测用户。详见[设计](docs/exclusive-login/README.md)和[验证记录](docs/exclusive-login/verification.md)。
 
 ## 出口 IP 观测
 
@@ -103,7 +103,7 @@ GOOS=windows GOARCH=amd64 go build -o bin/accts-agent-windows-amd64.exe ./cmd/ac
 | `renew -server <地址>` | 在证书到期前手动轮换设备证书。过期后无法续期，需保留数据目录，联系管理员核实设备后重新登记 |
 | `serve-local` | 启动桌面后台服务，默认 `-mode background`，会话模式需要父进程握手 |
 | `inspect-local`、`inspect-cloud` | 分别读取本机快照和原绑定目标的云端快照 |
-| `check-compat`、`check-update` | 检查替换兼容性，或从标准输入读取单个 JSON 对象检查应用更新 |
+| `check-compat` | 检查本机状态能否由这个版本接管 |
 | `version`、`help` | 查看版本或命令帮助 |
 
 选项可放在子命令前后。`enroll`、`run`、`renew` 必须指定 `-server`。自签证书用 `-ca` 指定信任文件。可用 `-state-dir` 选择状态目录，多个登录目录用逗号分隔的 `-codex-home` 或重复的 `-codex-home-path`，两种写法不能混用。`enroll`、`return`、`restore`、`renew` 支持 `-json`，成功和失败使用同一结构。退出码 0 表示执行成功，1 表示执行或输出失败，2 表示命令或参数解析失败。错误写入标准错误。

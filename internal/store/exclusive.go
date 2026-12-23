@@ -281,16 +281,16 @@ func exclusiveWindows(plan string, q QuotaSnapshot, now int64) ([]ExclusiveWindo
 const exclusiveColumns = `id,email,plan_type,COALESCE(tenant_id,''),created_at,ends_at,chatgpt_account_id,chatgpt_user_id,
 generation,at_expires_at,authorized_at,needs_relogin,quota_json,quota_updated_at,quota_error,sample_id,service_days,
 checked_at,quota_due_at,verified_at,fault,fault_at,fault_count,login_note,has_inbox,` + clientLoginModeSQL + `,
-COALESCE((SELECT t.client_login FROM tenants t WHERE t.id=exclusive_accounts.tenant_id),0),
+COALESCE((SELECT t.insider FROM tenants t WHERE t.id=exclusive_accounts.tenant_id),0),
 EXISTS(SELECT 1 FROM exclusive_logins l WHERE l.card_id=exclusive_accounts.id AND l.state='active')`
 
 func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCard, error) {
 	var a ExclusiveCard
 	var created, ends, sampled, verified, faultAt int64
 	var raw string
-	var tester bool
+	var insider bool
 	err := row.Scan(&a.ID, &a.Email, &a.PlanType, &a.TenantID, &created, &ends, &a.AccountID, &a.UserID, &a.Generation, &a.ATExpiresAt, &a.AuthorizedAt, &a.relogin, &raw, &sampled, &a.QuotaError, &a.SampleID, &a.ServiceDays,
-		&a.checkedAt, &a.dueAt, &verified, &a.Fault, &faultAt, &a.faultCount, &a.LoginNote, &a.HasInbox, &a.mode, &tester, &a.computers)
+		&a.checkedAt, &a.dueAt, &verified, &a.Fault, &faultAt, &a.faultCount, &a.LoginNote, &a.HasInbox, &a.mode, &insider, &a.computers)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, ErrNotFound
 	}
@@ -300,7 +300,7 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 	a.sampledAt, a.endsUnix, a.hasSample, a.failed, a.now = sampled, ends, a.SampleID != "", a.QuotaError != "", now
 	a.CreatedAt, a.EndsAt, a.QuotaUpdatedAt = FormatTime(created), serviceEnd(ends), FormatTime(sampled)
 	a.VerifiedAt, a.FaultAt = FormatTime(verified), FormatTime(faultAt)
-	a.clients = a.mode == ClientLoginOn || a.mode == ClientLoginTest && tester
+	a.clients = a.mode == ClientLoginOn || a.mode == ClientLoginTest && insider
 	switch {
 	case a.Generation == 0:
 	case a.relogin:

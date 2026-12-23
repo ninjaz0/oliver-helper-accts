@@ -71,30 +71,6 @@ func TestRunReportsUntrustedGateway(t *testing.T) {
 	}
 }
 
-type interruptInput struct{ start, stop chan struct{} }
-
-func (r interruptInput) Read([]byte) (int, error) { close(r.start); <-r.stop; return 0, io.EOF }
-func TestUpdateReadCancelled(t *testing.T) {
-	r := interruptInput{make(chan struct{}), make(chan struct{})}
-	defer close(r.stop)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	s := isolatedIO(io.Discard, io.Discard)
-	s.in = r
-	done := make(chan int, 1)
-	dir := t.TempDir()
-	go func() { done <- runCLI(ctx, []string{"check-update", "-state-dir", dir}, s) }()
-	<-r.start
-	cancel()
-	select {
-	case rc := <-done:
-		if rc != 1 {
-			t.Fatal(rc)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("stdin blocked cancellation")
-	}
-}
 func TestStatusAndReturnJSON(t *testing.T) {
 	dir, home := t.TempDir(), t.TempDir()
 	status := func(raw string, want int) string {

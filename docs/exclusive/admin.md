@@ -7,13 +7,13 @@
 | 由服务器登录（默认） | 管理员本人在授权页确认 | 服务器 |
 | 在用户的电脑上登录 | 用户第一次点「一键上号」时，客户端在这台电脑上自动填写并登录 | 用户的电脑，服务器只留加密备份 |
 
-服务器自己从不代填登录页。第二种方式可以先开给「仅试用用户」，名单外的用户不变。设计和安全说明见[在用户电脑上登录](../exclusive-login/README.md)。
+服务器自己从不代填登录页。第二种方式可以先开给「仅内测用户」，其他用户不变。设计和安全说明见[在用户电脑上登录](../exclusive-login/README.md)。
 
 ## 在用户的电脑上登录
 
 ### 录入
 
-1. 在「登录方式」里选「仅试用用户」并勾选用户，或选「所有用户」。对话框会显示现有电脑中有几台已经是新版客户端。
+1. 在「登录方式」里选「仅内测用户」，或选「所有用户」。内测用户在用户管理里勾选，他们也会先收到客户端测试版。对话框会显示现有电脑中有几台已经是新版客户端。
 2. 点「添加账号 → 独享账号」，粘贴 `账号----密码----2FA密钥`，需要时在后面加 `----取信链接`。
 3. 选 Plus 或 Pro，点「保存入库」。账号立即可以分配或在商店出售，窗口留着继续录入下一个。仍想先验号时，选「我现在授权」，按下一节操作。
 
@@ -27,7 +27,7 @@
 | 登录异常 | OpenAI 没有接受这个账号，下面写着原因。第一次登录就不能用的，商店订单会自动换一张。用过之后被停用、邮箱不存在或掉订阅的，订单转「售后中」，在订单里补发或退款；要恢复原账号就点「修改资料」保存。手动分配的账号没有订单，服务期不会暂停 |
 | N 台电脑需重新登录 | 这些电脑上的登录失效了，用户再点一次「一键上号」即可 |
 | 已暂停计时 | 同一张订单第二次遇到坏账号，或用过的账号失效了，剩余时间已冻结。改正资料后，用户登录成功时继续计时 |
-| 需重新授权 | 已交付，但这个用户不在新方式里，服务器也没有登录。请授权，或把用户加入试用名单 |
+| 需重新授权 | 已交付，但这个用户不在新方式里，服务器也没有登录。请授权，或把用户勾选为内测用户 |
 
 已经从用户那里换下来的账号，用户可能看过密码，要换新密码才能重新入库。登录成功过的账号不会自动更换。
 
@@ -126,8 +126,8 @@ OpenAI 改了登录页、自动填写停住时，在「登录方式 → 登录�
 | `PATCH /api/admin/exclusive/{id}/profile` | HTTPS。提交要改的 `password`、`totpSecret`、`inboxUrl`（空字符串表示删除）、`plan`，同时清除登录异常。`{}` 只清除异常。409 的 `code` 为 `plan_fixed`（登录过，套餐不能改）、`password_seen`（交付过，要换新密码）或 `card_over`（服务已结束）。 |
 | `POST /api/admin/exclusive/{id}/logins/{login}/renew` | 代为续签一台电脑的登录。电脑在线或登录还没过期时返回 409。 |
 | `DELETE /api/admin/exclusive/{id}/logins/{login}` | 撤销一台电脑的登录。 |
-| `GET /api/admin/client-login` | 返回 `mode`（`off`、`test`、`on`）、`testers`、`rules`、`builtinRules` 和 `unverified`（库存中没人登录过的数量）。 |
-| `PUT /api/admin/client-login` | 提交 `mode`、`testers`、`rules` 中要改的部分。`rules` 为空字符串时恢复默认。需要最近验证过身份，否则返回 403 `verify_required`。 |
+| `GET /api/admin/client-login` | 返回 `mode`（`off`、`test`、`on`）、`insiders`（独享内测用户数）、`rules`、`builtinRules` 和 `unverified`（库存中没人登录过的数量）。 |
+| `PUT /api/admin/client-login` | 提交 `mode`、`rules` 中要改的部分。内测用户在用户管理里勾选。`rules` 为空字符串时恢复默认。需要最近验证过身份，否则返回 403 `verify_required`。 |
 | `POST /api/admin/exclusive/{id}/pkce/start` | 提交 `{}` 或启动参数，返回 `flowId`、`authorizeUrl`、`redirectUri` 和 `expiresAt`。仅待授权或需重新授权可用。 |
 | `POST /api/admin/exclusive/{id}/pkce/complete` | 提交 `flowId` 和完整 `callbackUrl`，最大 16 KiB。202 表示受理，请查询终态。 |
 | `GET /api/accounts/login/flows/{flowId}` | 两种方式共用。`completed` 表示已保存，额度和归属以原卡最新状态为准。详见[查询、替换与取消](../api.md#账号授权进度)。 |

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net/http"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -39,8 +38,7 @@ var CoreMethods = []string{
 	"hello", "stop_hosting", "retry_pending_return", "resolve_conflict", "set_hosting_intent",
 	"stop_hosting_if_match", "retry_pending_return_if_match", "update_preferences_if_match",
 	"get_snapshot",
-	"check_update",
-	"apply_update",
+	"prepare_update", "set_update_lock",
 	"dismiss_desktop_hint", "retry_desktop",
 	"export_diagnostics", "retry_crash_report", "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report", "get_report_outbox", "delete_queued_report",
 	"login", "login_at_server", "logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match",
@@ -132,13 +130,16 @@ type Core struct {
 	OpenAI *oauth.Client
 	cards  *cardKeeper
 
-	// UpdateHTTPClient overrides the HTTPS client used for self-update
-	// downloads (tests). UpdateLauncher overrides spawning the detached
-	// bundle swapper; it receives the swapper's positional arguments.
-	UpdateHTTPClient *http.Client
-	UpdateLauncher   func(args []string) error
-	updating         atomic.Bool
-	handoff          atomic.Bool
+	// handoff stops all changes while an update replaces this program.
+	// keepHosted leaves the hosted login in place at the end of Run, and resumed
+	// tells that this Core still has to go on with one. See update_ticket.go.
+	handoff    atomic.Bool
+	keepHosted atomic.Bool
+	resumed    bool // guarded by lifeMu
+	// updateLocked ends hosting until this program has been updated.
+	updateLocked bool          // guarded by lifeMu
+	clientUpdate *UpdatePolicy // guarded by mu
+	uptime       func() time.Duration
 
 	// opMu serializes all state-changing calls across concurrent UI clients.
 	opMu sync.Mutex
@@ -222,6 +223,7 @@ func loadCore(stateDir, identityPath string, explicitHomes []string) *Core {
 		DesktopRunning:        isPlatformDesktopAppRunning,
 		Now:                   time.Now,
 		NowMono:               time.Now,
+		uptime:                computerUptime,
 		stateDir:              stateDir,
 		identityPath:          identityPath,
 		tokenPath:             filepath.Join(stateDir, "device-token"),
@@ -321,7 +323,9 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	c.desk.pending, c.desk.reopenAt = nil, time.Time{}
 	c.desk.firstLease = nil
 	c.lifeMu.Unlock()
-	if err := c.initializeLocal(); err != nil {
+	c.keepHosted.Store(false)
+	c.handoff.Store(false)
+	if err := c.initializeLocal(takeTicket(c.stateDir)); err != nil {
 		c.mu.Lock()
 		c.lockErr = err
 		c.lockErrAt = attempt
@@ -396,6 +400,7 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	c.signalStateLocked()
 	c.mu.Unlock()
 	c.opMu.Unlock()
+	c.continueResumed()
 
 	<-ctx.Done()
 	c.usage.Stop()
@@ -407,7 +412,10 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 
 	c.Desktop.CancelPending()
 	c.opMu.Lock()
-	if err := c.prepareShutdownLocked(false); err != nil {
+	if c.keepHosted.Load() {
+		// The program after the update goes on with the hosted login.
+		c.stopDaemonLocked()
+	} else if err := c.prepareShutdownLocked(false); err != nil {
 		log.Printf("本地收尾未完成: %s", oauth.SanitizeError(err))
 	}
 	c.opMu.Unlock()

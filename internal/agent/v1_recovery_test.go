@@ -222,8 +222,7 @@ func TestHandoffWriteReadiness(t *testing.T) {
 	if r, e := CheckCompat(dir, []string{h}, 2, SnapshotSchemaVersion); e == nil || r.Compatible || r.WriteReady == nil || *r.WriteReady || r.WriteBlock == "" {
 		t.Fatal(r, e)
 	}
-	app := filepath.Join(dir, "test.app")
-	rec := UpdateRecord{HostPID: 1, HelperPID: 2, App: app, Stage: stagePath(app, 2), Phase: "ready"}
+	rec := testRecord(filepath.Join(dir, "test.app"), UpdateReady)
 	if e := rec.Save(dir); e != nil {
 		t.Fatal(e)
 	}

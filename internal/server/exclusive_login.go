@@ -32,14 +32,7 @@ const (
 	signinTTL = 20 * time.Minute
 )
 
-func clientLoginSupported(r *http.Request) bool {
-	for f := range strings.SplitSeq(r.Header.Get(featuresHeader), ",") {
-		if strings.TrimSpace(f) == featureClientLogin {
-			return true
-		}
-	}
-	return false
-}
+func clientLoginSupported(r *http.Request) bool { return hasFeature(r, featureClientLogin) }
 
 // signinFlow is a sign-in that is under way on a computer. OpenAI may send a
 // code by email, and only a later mail than seen has it.
@@ -295,9 +288,8 @@ func (s *Server) handleExclusiveQuota(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request, a authCtx) {
 	if r.Method == http.MethodPut {
 		var body struct {
-			Mode    *string   `json:"mode"`
-			Testers *[]string `json:"testers"`
-			Rules   *string   `json:"rules"`
+			Mode  *string `json:"mode"`
+			Rules *string `json:"rules"`
 		}
 		if !decodeStrict(w, r, &body, "请检查登录设置", 128<<10) {
 			return
@@ -316,11 +308,7 @@ func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request, a aut
 			}
 		}
 		if body.Mode != nil {
-			var testers []string
-			if body.Testers != nil {
-				testers = append([]string{}, *body.Testers...)
-			}
-			if err := s.store.SetClientLogin(*body.Mode, testers, a.actor()); err != nil {
+			if err := s.store.SetClientLogin(*body.Mode, a.actor()); err != nil {
 				writeStoreErr(w, err)
 				return
 			}

@@ -837,15 +837,15 @@ function renderGeneral(snap, v) {
           : '';
     // Approval or missing components have to be fixed first (even a resolved
     // conflict would not turn hosting on), so it is never replaced by the disabled reason.
-    const asSwitched = bg.enabled ? bg.connected : bg.systemStatus !== 'enabled';
+    const asSwitched = bg.enabled ? bg.connected && !bg.outdated : bg.systemStatus !== 'enabled';
     const bgSub = (sysWarn && bg.statusText) || bgDisabledReason || (!asSwitched && bg.statusText) || '';
-    bgDesc.textContent = bg.restoreFailed ? '更新后未能恢复后台注册。请重新开启以重试。' : bgSub;
+    bgDesc.textContent = bg.restoreFailed ? '后台没有启动' : bgSub;
     bgDesc.hidden = !bgDesc.textContent;
     bgDesc.classList.toggle('is-warn', sysWarn || ro || blockOn);
     bgApprove.hidden = !bg.needsApprovalAction && launch !== 'requiresApproval' && !bg.restoreFailed;
     if (bgApprove.dataset.retry !== String(!!bg.restoreFailed)) {
       bgApprove.dataset.retry = String(!!bg.restoreFailed);
-      bgApprove.textContent = bg.restoreFailed ? '重试注册' : '打开系统设置';
+      bgApprove.textContent = bg.restoreFailed ? '重试' : '打开系统设置';
     }
     bgApprove.disabled = ro || (bg.restoreFailed && bgToggle.disabled); // the bridge rejects open_login_items_settings while read-only
   }
@@ -872,6 +872,7 @@ function renderGeneral(snap, v) {
   const u = session.update || (d.update || {});
   const checking = S.checking || !!u.checking;
   const desc = [h('span', { class: 'mono num' }, u.currentLabel || '')];
+  if (u.beta) desc.push(h('span', { class: 'tag' }, '测试版'));
   if (u.checkError) desc.push(h('span', { class: 'is-warn' }, u.checkError));
   if (u.phase === 'latest' && u.manual && !checking && !u.checkError && !S.checkFailed) {
     desc.push(h('span', { 'aria-hidden': 'true' }, '·'),
@@ -889,27 +890,21 @@ function renderGeneral(snap, v) {
 
   const show = updateVisible(u);
   if (show) {
-    const failed = u.phase === 'failed';
-    let sub = u.canSelfUpdate ? u.sizeText : (u.blockReason || u.sizeText);
-    if (updating) sub = u.phase === 'relaunching' ? '安装完成，等待重新启动' : u.stageText || '准备中…';
-    if (failed) sub = u.error || '更新失败';
-    let end = null;
-    if (failed && u.canSelfUpdate) end = btn({ label: '重试', variant: 'primary', size: 'sm', fkey: 'upd:retry', disabled: ro || !!S.busy || checking, onClick: applyUpdate });
-    else if (!updating && u.canSelfUpdate) end = btn({ label: '立即更新', variant: 'primary', size: 'sm', fkey: 'upd:apply', disabled: ro || !!S.busy || checking, onClick: applyUpdate });
-    else if (!updating && u.downloadUrl) {
-      end = btn({ label: '下载安装包', variant: 'secondary', size: 'sm', fkey: 'upd:download',
-        onClick: () => call('open_external', { url: u.downloadUrl }).catch((e) => notices.error(e.message)) });
+    const failed = u.phase === 'failed', undone = u.phase === 'undone', blocked = !updating && !undone && !u.canSelfUpdate;
+    const sub = updating ? u.stageText || '准备中…' : failed ? u.error || '更新失败' : blocked ? u.blockReason : u.sizeText;
+    const off = ro || !!S.busy || checking, end = [];
+    // It goes on by itself, so a click only spares some waiting.
+    if (!updating && u.canSelfUpdate) end.push(btn({ label: failed ? '重试' : '立即更新', variant: 'primary', size: 'sm', fkey: failed ? 'upd:retry' : 'upd:apply', disabled: off, onClick: applyUpdate }));
+    if (!updating && u.downloadUrl && (blocked || u.locked)) {
+      end.push(btn({ label: '下载安装包', variant: 'secondary', size: 'sm', fkey: 'upd:download',
+        onClick: () => call('open_external', { url: u.downloadUrl }).catch((e) => notices.error(e.message)) }));
     }
-    if (!end && !updating) {
-      sub = [sub, '请联系管理员获取完整安装包'].filter(Boolean).join('。');
-      end = reportButton(sub, 'update');
-    }
+    if (!updating && !u.locked && (failed || undone || !end.length)) end.unshift(reportButton(sub || u.title || '更新失败', 'update'));
     preserveFocus(updateRowInner, () => fill(updateRowInner,
       h('div', { class: 'setting-row__text' },
-        h('div', { class: 'setting-row__title is-strong' }, u.title || '新版本'),
-        sub ? h('div', { class: 'setting-row__desc' + (failed ? ' is-warn' : '') }, h('span', { class: 'num' }, sub)) : null),
-      failed && u.canSelfUpdate ? reportButton(sub || u.title || '更新失败', 'update') : null,
-      end ? h('div', { class: 'setting-row__end' }, end) : null,
+        h('div', { class: 'setting-row__title is-strong' }, u.locked && !updating ? u.lockText : u.title || '新版本'),
+        sub ? h('div', { class: 'setting-row__desc' + (failed || blocked ? ' is-warn' : '') }, h('span', { class: 'num' }, sub)) : null),
+      end.length ? h('div', { class: 'setting-row__end' }, ...end) : null,
       updating ? progressLine(u) : null));
   }
   if (updateDrawer.classList.contains('is-open') !== show) setDrawer(updateDrawer, show);

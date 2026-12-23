@@ -159,6 +159,33 @@ func (f *signinFixture) opens(id string) {
 	f.core.phase(agent.SigninOpen)
 }
 
+// An update that is pushed while the window is open waits for it.
+func TestUpdateDoesNotInterruptASignIn(t *testing.T) {
+	f := newSigninFixture(t)
+	if !f.makeWay(false) {
+		t.Fatal("waits for nothing")
+	}
+	f.begin()
+	if f.running() == false || f.makeWay(false) {
+		t.Fatal("does not wait while it prepares")
+	}
+	f.wait("window")
+	if f.makeWay(false) || f.window.count(&f.window.closed) != 0 {
+		t.Fatal("does not wait for the window")
+	}
+	signinFolders.Add(1) // the other process on Windows has not ended yet
+	time.AfterFunc(100*time.Millisecond, func() { signinFolders.Add(-1) })
+	if !f.makeWay(true) || f.running() || f.window.count(&f.window.closed) == 0 || !f.core.called("exclusive_login_cancel") {
+		t.Fatal("the window is still there")
+	}
+	signinFolders.Add(1)
+	waits := !f.makeWay(false)
+	signinFolders.Add(-1)
+	if !waits || !f.makeWay(false) {
+		t.Fatal("does not wait for the other process")
+	}
+}
+
 func TestSigninFromClickToHosting(t *testing.T) {
 	f := newSigninFixture(t)
 	f.begin()

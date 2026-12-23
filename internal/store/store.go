@@ -38,6 +38,9 @@ var accountDeletionSchema string
 //go:embed exclusive_login.sql
 var exclusiveLoginSchema string
 
+//go:embed client_update.sql
+var clientUpdateSchema string
+
 // Account modes matching the state machine in docs/design.md.
 const (
 	ModeIdle         = "idle"
@@ -283,6 +286,9 @@ func (s *Store) initialize() error {
 	addedServiceDays := false
 	// Existing tables need their columns before schema.sql installs indexes.
 	// Keep DDL, the vault check and backfill atomic even on a wrong key.
+	// Each column stands for itself, so the order does not matter. What needs data
+	// from more than one follows after schema.sql. TestUpgradeFrom060 compares the
+	// result with a new database.
 	for _, column := range append([]struct{ table, name, ddl string }{
 		{"tenants", "key_version", `ALTER TABLE tenants ADD COLUMN key_version INTEGER NOT NULL DEFAULT 1`},
 		{"tenants", "username", `ALTER TABLE tenants ADD COLUMN username TEXT NOT NULL DEFAULT ''`},
@@ -344,9 +350,9 @@ func (s *Store) initialize() error {
 		{"exclusive_accounts", "fault_count", `ALTER TABLE exclusive_accounts ADD COLUMN fault_count INTEGER NOT NULL DEFAULT 0`},
 		{"exclusive_accounts", "login_note", `ALTER TABLE exclusive_accounts ADD COLUMN login_note TEXT NOT NULL DEFAULT ''`},
 		{"exclusive_accounts", "has_inbox", `ALTER TABLE exclusive_accounts ADD COLUMN has_inbox INTEGER NOT NULL DEFAULT 0`},
+		{"tenants", "insider", `ALTER TABLE tenants ADD COLUMN insider INTEGER NOT NULL DEFAULT 0`},
 		{"exclusive_accounts", "quota_due_at", `ALTER TABLE exclusive_accounts ADD COLUMN quota_due_at INTEGER NOT NULL DEFAULT 0`},
 		{"exclusive_accounts", "signin_turn", `ALTER TABLE exclusive_accounts ADD COLUMN signin_turn INTEGER NOT NULL DEFAULT 0`},
-		{"tenants", "client_login", `ALTER TABLE tenants ADD COLUMN client_login INTEGER NOT NULL DEFAULT 0`},
 		{"devices", "client_login", `ALTER TABLE devices ADD COLUMN client_login INTEGER NOT NULL DEFAULT 0`},
 		{"shop_orders", "auto_replaced", `ALTER TABLE shop_orders ADD COLUMN auto_replaced INTEGER NOT NULL DEFAULT 0`},
 	}, accessHealthColumns...) {
@@ -467,6 +473,9 @@ func (s *Store) initialize() error {
 	}
 	if _, err := tx.Exec(exclusiveLoginSchema); err != nil {
 		return fmt.Errorf("exclusive login schema: %w", err)
+	}
+	if _, err := tx.Exec(clientUpdateSchema); err != nil {
+		return fmt.Errorf("client update schema: %w", err)
 	}
 	if _, err := tx.Exec(shopSchema); err != nil {
 		return fmt.Errorf("shop schema: %w", err)
@@ -1058,6 +1067,9 @@ type TenantInput struct {
 	// IsAdmin also grants web Admin Console access with this account's
 	// credentials. nil keeps the stored value on update (false on create).
 	IsAdmin *bool
+	// Insider takes part in trials: releases of the desktop client, and signing in
+	// to exclusive cards on their computer. nil keeps it.
+	Insider *bool
 }
 
 // poolBindings resolves the requested tenant pool bindings, or nil when unchanged.
@@ -1180,6 +1192,9 @@ func (s *Store) CreateTenant(in TenantInput, actor string) (string, error) {
 		return "", err
 	}
 	if err := s.recordAuditTx(tx, id, actor, "创建租户", "tenant", id, fmt.Sprintf("%s (%s)", name, in.PlanName), now); err != nil {
+		return "", err
+	}
+	if err := s.setInsiderTx(tx, id, in.Insider, actor, now); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1378,6 +1393,9 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 		}
 	}
 	if err := s.recordAuditTx(tx, id, actor, "更新租户", "tenant", id, fmt.Sprintf("%s [%s]", name, in.Status), now); err != nil {
+		return nil, err
+	}
+	if err := s.setInsiderTx(tx, id, in.Insider, actor, now); err != nil {
 		return nil, err
 	}
 	if oldKind == UserKindExclusive || in.UserKind == UserKindExclusive {
