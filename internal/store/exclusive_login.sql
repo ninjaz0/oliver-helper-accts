@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS exclusive_logins (
     created_at INTEGER NOT NULL,
     uploaded_at INTEGER NOT NULL,
     used_at INTEGER NOT NULL DEFAULT 0,
+    -- When OpenAI stopped accepting it, see LoseDeviceLogin.
+    lost_at INTEGER NOT NULL DEFAULT 0,
     ended_at INTEGER NOT NULL DEFAULT 0,
     end_reason TEXT NOT NULL DEFAULT '',
     -- Revocation: '' none needed, then pending, accepted or failed.
