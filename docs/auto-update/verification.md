@@ -1,0 +1,53 @@
+# 自动更新验证记录
+
+2026-12-23，分支 `feat/auto-update`。做法见 [更新演练](drill.md)，设计见 [README](README.md)。
+
+## Mac 真机（macOS 27.2.1，Apple 芯片）
+
+| 检查 | 结果 |
+|---|---|
+| 没有苹果签名的应用在「应用程序」里替换自己 | 临时签名和自签名各连续 3 次成功，没有拦截或密码提示 |
+| 正式的 0.6.0 被手动覆盖成新版 | 连续 5 轮成功，后台恢复，强制结束后能自己起来 |
+| 自动更新：下载、替换、后台恢复、删除旧版 | 连续 5 轮成功。加快换回的改动之后又跑 2 轮，成功 |
+| 新版一启动就崩溃，自动换回旧版 | 每轮都成功，同一个版本不再重试 |
+| 更新期间后台空档 | 最长 12.4 秒 |
+| 新版崩溃再换回的后台空档 | 最长 20.7 秒。改动前 80 多秒，见下 |
+
+交接单有效期至少 110 秒，以上都在有效期内。新版卡住不动时要看护满 75 秒，这种情况只在自动测试里走过。
+
+系统提示：第一次启用后台和更新后，会出现「App Background Activity」通知，内容是「可以在后台运行」。没有别的弹窗。
+
+## Windows
+
+- 桌面端测试在 GitHub 的 Windows 机器上通过，用真实进程走过运行中替换、启动失败换回、断电恢复。
+- 完整更新演练每次 CI 都跑，包括登录窗口开着时推送。结果看最近一次 `Rehearse an update (Windows)`。
+- 真实的 Windows 电脑还没有试过，步骤见 [Windows 真机检查](windows-check.md)。
+
+## 自动测试覆盖的主要情况
+
+| 情况 | 测试 |
+|---|---|
+| 更新前后 ChatGPT 不被关闭，登录不变，开着和没开着都一样 | `TestUpdateLeavesChatGPTAlone` |
+| 交接单过期、电脑重启、改过时间、登录被换过，一律不用 | `TestUpdateTicketRefused`、`TestUpdateTicketRunsOut` |
+| 后台起不来时，界面进程接着托管 | `TestUpdateGoesOnInASession` |
+| 登录进行中收到更新，等它结束 | `TestUpdateDoesNotInterruptASignIn`、`TestUpdateWaitsForSignIn` |
+| 每一步断电后都能继续或换回 | `TestRecoverAfterPowerCut` |
+| 换回旧版不动登录数据 | `TestNewProgramGoesBackAfterCrashes` |
+| 签名不对、文件缺失或损坏的版本不会推给任何人 | `TestBrokenReleaseIsNeverAskedFor` |
+| 内测用户先收到，取消后不退回也不锁定 | `TestInsidersGetReleasesFirst` |
+| 转为正式版要两个系统都成功 | `TestReleaseIsPromotedOnceItWorkedEverywhere` |
+| 0.6.0 的数据库升级后和新建的一致 | `TestUpgradeFrom060` |
+
+## 过程中发现并修好的问题
+
+- **更新后后台起不来。** 系统要在同一次注册里拒绝新程序两次，才会记住它。见 [README 3.4](README.md#34-macos-后台服务)。
+- **新版崩溃后换回太慢。** macOS 不说明启动的是哪个进程，安装器要等满 75 秒，快到交接单的期限。现在自己找到新进程，崩溃后立即换回。
+- **试运行期间重启电脑，新版不再被确认。** 别的程序可能用了同一个进程号。改用文件锁判断。
+- **试运行期间重复点图标，被当成崩溃。** 已不计数。
+
+## 没有验证的
+
+- 更新时开着真实的 ChatGPT、使用真实账号。自动测试用的是模拟的 ChatGPT。
+- 从浏览器下载、带下载标记的安装包，以及重启电脑后后台自己启动。需要人操作，见 [更新演练](drill.md)。
+- 真实的 Windows 电脑，包括各种安全软件的反应。
+- macOS 14 到 26，以及 Intel 芯片的 Mac。
