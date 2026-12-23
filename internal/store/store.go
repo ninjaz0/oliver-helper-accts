@@ -1030,6 +1030,15 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	if in.IsAdmin != nil {
 		isAdmin = *in.IsAdmin
 	}
+	if isAdmin && !curAdmin {
+		var ordered bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM shop_orders WHERE tenant_id=? AND effect IN ('exclusive','exclusive_renew') AND status IN ('queued','aftersale'))`, id).Scan(&ordered); err != nil {
+			return nil, err
+		}
+		if ordered {
+			return nil, fmt.Errorf("%w: 该用户还有未完成的独享订单，不能设为管理员", ErrConflict)
+		}
+	}
 	res, err := tx.Exec(
 		`UPDATE tenants SET name=?, username=?, password_hash=?, status=?, plan_name=?, max_devices=?, max_shared_grants=?, max_leases=?, is_admin=?, key_version=CASE WHEN ?<>'' THEN key_version+1 ELSE key_version END WHERE id=?`,
 		name, username, pwHash, in.Status, strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, isAdmin, newPWHash, id,

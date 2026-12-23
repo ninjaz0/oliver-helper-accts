@@ -1,7 +1,9 @@
 package store
 
 import (
+	"errors"
 	"testing"
+	"time"
 )
 
 func TestRenewalPaymentChecksLimitAtSettlement(t *testing.T) {
@@ -24,4 +26,15 @@ func TestRenewalPaymentChecksLimitAtSettlement(t *testing.T) {
 	}
 	f.orders(u, 3)
 	f.wallet(u, 900, 0)
+}
+
+func TestWaitingRenewalBlocksAdminPromotion(t *testing.T) {
+	f, u, _, o, _ := renewed(t)
+	f.now = time.Unix(o.ends, 0)
+	exclusiveOK(t, f.st.ShopPass())
+	admin := true
+	err := f.st.UpdateTenant(u, TenantInput{Name: "alice", MaxDevices: 2, IsAdmin: &admin}, "platform")
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("promotion with pending order: %v", err)
+	}
 }
