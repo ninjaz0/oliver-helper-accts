@@ -94,6 +94,12 @@ func (w *CodexWriter) replaceUnchanged(path string, before, data []byte) error {
 		if err := check(); err != nil {
 			return err
 		}
+		if before != nil && filepath.Base(dst) == "config.toml" {
+			// This one is not secret, and who may read it is not up to us.
+			if err := copyAccess(dst, src); err != nil {
+				return err
+			}
+		}
 		return replaceFile(src, dst, check)
 	})
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -605,4 +606,116 @@ func TestIsLocalLogin(t *testing.T) {
 		t.Error("no file at all")
 	}
 	c.locks.release()
+}
+
+// halfDone is a computer where hosting stopped at some step, after which there
+// is no auth.json. The original is in the backup.
+func halfDone(t *testing.T, phase string, known bool) (c *Core, w *CodexWriter, home, auth string) {
+	t.Helper()
+	c, home = newTestCore(t)
+	home = resolveHome(home)
+	w = NewCodexWriter([]string{home}, c.stateDir)
+	auth = filepath.Join(home, "auth.json")
+	writeTestFile(t, auth, personalLogin)
+	applyTestGrant(t, w, "g", "share")
+	m, err := ReadMarker(home)
+	if err == nil {
+		err = errors.Join(m.write(home, phase), os.Remove(auth))
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if known {
+		l := emptyLife()
+		l.Conflicts[home] = HomeConflict{Path: home, Reason: changedLogin}
+		saveFixture(t, filepath.Join(c.stateDir, "lifecycle.json"), l)
+	}
+	return c, w, home, auth
+}
+
+func TestLostLoginGoesBack(t *testing.T) {
+	const mine = `{"tokens":{"account_id":"other","refresh_token":"signed in just now"}}`
+	for _, known := range []bool{false, true} {
+		c, w, home, auth := halfDone(t, phaseRestoring, known)
+		startCore(t, c)
+		wantFile(t, auth, personalLogin)
+		wantAbsent(t, filepath.Join(home, managedMarkerFile))
+		if n := len(c.Snapshot().Lifecycle.Conflicts); n != 0 {
+			t.Fatal(known, n)
+		}
+
+		// The person is faster.
+		c, w, home, auth = halfDone(t, phaseRestoring, known)
+		c.beforeWrite = func(p string) error {
+			if p == auth {
+				writeTestFile(t, auth, mine)
+			}
+			return nil
+		}
+		startCore(t, c)
+		wantFile(t, auth, mine)
+		wantFile(t, filepath.Join(w.homeStashDir(home), "auth.json.bak"), personalLogin)
+		c.lifeMu.Lock()
+		c.beforeWrite, c.daemon.Writer.beforeWrite = nil, nil
+		c.lifeMu.Unlock()
+		lifeCall(t, c, "resolve_conflict", `{"action":"recheck"}`)
+		wantFile(t, auth, mine)
+		if n := len(c.Snapshot().Lifecycle.Conflicts); n != 0 {
+			t.Fatal(known, n)
+		}
+	}
+	// The last check and the write are two steps.
+	path := filepath.Join(t.TempDir(), "auth.json")
+	writeTestFile(t, path, mine)
+	if err := atomicCreateFile(path, []byte(personalLogin)); err == nil {
+		t.Fatal("wrote over a login")
+	}
+	wantFile(t, path, mine)
+}
+
+// Without auth.json nobody can tell a sign-out from a lost file. It stays like
+// that until the person signs in, and then every way out works.
+func TestPersonSignsInAfterAConflict(t *testing.T) {
+	const mine = `{"tokens":{"account_id":"other","refresh_token":"new"}}`
+	for _, phase := range []string{phasePreparing, phaseManaged} {
+		for _, login := range []string{mine, personalLogin, `{"OPENAI_API_KEY":"mine"}`} {
+			for _, way := range []string{"restart", "recheck", "keep_local"} {
+				c, w, home, auth := halfDone(t, phase, false)
+				backup := filepath.Join(w.homeStashDir(home), "auth.json.bak")
+				stop := startCore(t, c)
+				again := func() {
+					t.Helper()
+					if way != "restart" {
+						lifeCall(t, c, "resolve_conflict", `{"action":"`+way+`"}`)
+						return
+					}
+					_ = stop()
+					next, err := NewCore(c.stateDir, []string{home})
+					if err != nil {
+						t.Fatal(err)
+					}
+					c, stop = next, startCore(t, next)
+				}
+				again()
+				if n := len(c.Snapshot().Lifecycle.Conflicts); n != 1 {
+					t.Fatal(phase, way, "took a side", n)
+				}
+				wantAbsent(t, auth)
+				wantFile(t, backup, personalLogin)
+
+				writeTestFile(t, auth, login)
+				again()
+				s := c.Snapshot().Lifecycle
+				if len(s.Conflicts) != 0 || s.Intent != "stopped" {
+					t.Fatal(phase, way, s)
+				}
+				wantFile(t, auth, login)
+				wantAbsent(t, filepath.Join(home, managedMarkerFile))
+				kept, _ := filepath.Glob(w.homeStashDir(home) + "-previous-*/originals/auth.json.bak")
+				if login != personalLogin && (len(kept) != 1 || readTestFile(t, kept[0]) != personalLogin) {
+					t.Fatal(phase, way, "lost the backup", kept)
+				}
+			}
+		}
+	}
 }
