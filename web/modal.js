@@ -146,7 +146,7 @@ export function createModalController(els, opts = {}) {
     trigger ??= current?.trigger ?? doc.activeElement;
     // The next step of an open dialog takes its place without closing it.
     const again = !!current && dialog.open, same = again && title.textContent === heading;
-    const held = same && dialog.contains?.(doc.activeElement) && doc.activeElement.id;
+    const held = same && (body.contains?.(doc.activeElement) || foot.contains?.(doc.activeElement)) && doc.activeElement.id;
     finish(false, again);
     current = { instance: ++instanceId, trigger, onClose, phase: 'ready', disabled: [], inert: [] };
     const task = nextTask();

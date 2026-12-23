@@ -358,3 +358,15 @@ test('a client release response after a session reset cannot unlock or repaint t
   });
   assert.deepEqual(state, [true, '3']);
 });
+
+test('a same-title step keeps footer focus but lets a new field take over from the heading', async () => {
+  assert.deepEqual(await page.evaluate(() => {
+    const step = { title: '同一流程', bodyHTML: '<input id="field" autofocus>', footHTML: '<button id="next">继续</button>' };
+    controller.open({ title: step.title });
+    controller.open(step);
+    const field = document.activeElement.id;
+    document.querySelector('#next').focus();
+    controller.open(step);
+    return [field, document.activeElement.id];
+  }), ['field', 'next']);
+});
