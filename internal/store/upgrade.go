@@ -11,7 +11,22 @@ import (
 // 0.6.0 did not set user_version. A zero alone is never proof of its layout.
 const schemaVersion = 700
 
-var ErrUnsupportedSchema = errors.New("数据库结构不受支持，请使用完整的 0.6.0 备份或匹配此数据库的服务端")
+var ErrUnsupportedSchema = errors.New("数据库结构不受支持，请使用完整的 0.6.0 备份（含直接购买版）或匹配此数据库的服务端")
+
+// Differences from 55f5a52, the last deployed 0.6.0 server.
+var tablesAdded070 = map[string]bool{
+	"exclusive_logins": true,
+}
+
+var columnsAdded070 = strings.Fields(`
+	tenants.exclusive_auto_chosen tenants.client_login
+	devices.client_login
+	grants.rental grants.login_id
+	shop_orders.auto_replaced
+	exclusive_accounts.verified_at exclusive_accounts.fault exclusive_accounts.fault_at
+	exclusive_accounts.fault_count exclusive_accounts.login_note exclusive_accounts.has_inbox
+	exclusive_accounts.quota_due_at
+`)
 
 func installSchema(tx *sql.Tx) error {
 	for _, ddl := range []string{schemaSQL, budgetSchema, budgetSwapSchema, accountDeletionSchema, exclusiveLoginSchema, shopSchema, authSchema} {
@@ -81,17 +96,26 @@ func checkLayout(tx *sql.Tx) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	var missingPurchases bool
 	if version == 0 {
+		// The v0.6.0 tag predates direct purchase. Only a wholly absent table
+		// is optional. A deployed table must have all its columns.
+		if err := tx.QueryRow("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='topup_purchases' COLLATE NOCASE)").Scan(&missingPurchases); err != nil {
+			return 0, err
+		}
+		for col := range actual {
+			table, _, _ := strings.Cut(col, ".")
+			if tablesAdded070[strings.ToLower(table)] {
+				return 0, fmt.Errorf("%w (意外的 %s)", ErrUnsupportedSchema, col)
+			}
+		}
 		for _, old := range []string{"tenants.key_hash", "tenants.expires_at", "tenants.exclusive_current_id", "exclusive_accounts.login_verified"} {
 			if !actual[old] {
 				return 0, fmt.Errorf("%w (缺少 %s)", ErrUnsupportedSchema, old)
 			}
 			delete(actual, old)
 		}
-		for _, added := range strings.Fields(`tenants.exclusive_auto_chosen tenants.client_login devices.client_login
-            grants.rental grants.login_id shop_orders.auto_replaced exclusive_accounts.verified_at
-            exclusive_accounts.fault exclusive_accounts.fault_at exclusive_accounts.fault_count
-            exclusive_accounts.login_note exclusive_accounts.has_inbox exclusive_accounts.quota_due_at`) {
+		for _, added := range columnsAdded070 {
 			if actual[added] {
 				return 0, fmt.Errorf("%w (意外的 %s)", ErrUnsupportedSchema, added)
 			}
@@ -100,10 +124,8 @@ func checkLayout(tx *sql.Tx) (int, error) {
 		version = 600
 	}
 	for col := range want {
-		if version == 600 && (strings.HasPrefix(col, "topup_purchases.") || strings.HasPrefix(col, "exclusive_logins.")) {
-			if actual[col] {
-				return 0, fmt.Errorf("%w (意外的 %s)", ErrUnsupportedSchema, col)
-			}
+		table, _, _ := strings.Cut(col, ".")
+		if version == 600 && (tablesAdded070[table] || missingPurchases && table == "topup_purchases") {
 			continue
 		}
 		if !actual[col] {
@@ -118,7 +140,7 @@ func checkLayout(tx *sql.Tx) (int, error) {
 	}
 	var id string
 	if err := tx.QueryRow("SELECT value FROM meta WHERE key='installation_id'").Scan(&id); err != nil || strings.TrimSpace(id) == "" {
-		return 0, fmt.Errorf("%w (缺少安装标识)", ErrUnsupportedSchema)
+		return 0, fmt.Errorf("%w (缺少安装标识 meta.installation_id)", ErrUnsupportedSchema)
 	}
 	return version, nil
 }

@@ -1,4 +1,4 @@
-// Compiled only against the v0.6.0 tag by TestUpgradeV060.
+// Compiled against both 0.6.0 server revisions by TestUpgradeV060.
 package store
 
 import (
