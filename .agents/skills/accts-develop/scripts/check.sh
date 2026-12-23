@@ -1,0 +1,48 @@
+#!/bin/bash
+# 本地检查，步骤和 CI 对应。用法：check.sh quick|full
+# 通过时最后一行是 ALL-PASSED，其他情况都算没通过。日志目录在开头打印。
+set -u
+mode=${1:-quick}
+case "$mode" in quick|full) ;; *) echo "用法：$0 quick|full" >&2; exit 2 ;; esac
+cd "$(git rev-parse --show-toplevel)" || exit 1
+
+# go.mod 要求 1.26。系统里的 go 不够新时，用模块缓存里已有的工具链。
+want=$(awk '$1=="go"{split($2,v,"."); print v[1]"."v[2]; exit}' clients/desktop/go.mod)
+if ! { command -v go >/dev/null && GOTOOLCHAIN=local go version 2>/dev/null | grep -q "go$want"; }; then
+  tc=$(ls -d "$HOME"/go/pkg/mod/golang.org/toolchain@*go"$want".*/bin 2>/dev/null | sort -V | tail -1)
+  [ -n "$tc" ] || { echo "没有找到 Go $want" >&2; exit 1; }
+  PATH="$tc:$PATH"; export PATH
+fi
+export GOTOOLCHAIN=local
+command -v node >/dev/null || { echo "没有找到 node" >&2; exit 1; }
+[ "$(uname)" = Darwin ] && export MACOSX_DEPLOYMENT_TARGET=14.0
+
+logs=$(mktemp -d "${TMPDIR:-/tmp}/accts-check.XXXXXX") || exit 1
+echo "$(go version) · 日志：$logs"
+failed=
+step() { # 名称 目录 命令…
+  name=$1; dir=$2; shift 2
+  start=$(date +%s)
+  if (cd "$dir" && "$@") > "$logs/$name.log" 2>&1; then
+    echo "通过  $name（$(($(date +%s) - start)) 秒）"
+  else
+    echo "失败  $name，日志末尾："; tail -30 "$logs/$name.log"; failed="$failed $name"
+  fi
+}
+
+step web-tests . node --test clients/desktop/tests/*.test.mjs web/tests/*.test.mjs
+step vet . go vet ./...
+step desktop-vet clients/desktop go vet ./...
+for os in linux windows darwin; do
+  [ "$os" = "$(go env GOOS)" ] || step "vet-$os" . env GOOS=$os CGO_ENABLED=0 go vet ./...
+done
+for arch in amd64 arm64; do
+  step "desktop-vet-windows-$arch" clients/desktop env GOOS=windows GOARCH=$arch CGO_ENABLED=0 go vet ./...
+done
+if [ "$mode" = full ]; then
+  step race . go test -race -count=1 -timeout 30m ./...
+  step desktop-race clients/desktop go test -race -count=1 -timeout 15m ./...
+fi
+
+[ -z "$failed" ] || { echo "没通过：$failed"; exit 1; }
+echo "ALL-PASSED"
