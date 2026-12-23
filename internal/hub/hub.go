@@ -247,6 +247,19 @@ func (h *Hub) IsCurrentConn(deviceID string, id uint64) bool {
 func (h *Hub) IsOnline(deviceID string) bool           { return h.IsDispatchEligible(deviceID) }
 func (h *Hub) IsDispatchEligible(deviceID string) bool { return h.Current(deviceID).Activated }
 
+// Hosting lists the devices that a grant is active on.
+func (h *Hub) Hosting() []string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	var out []string
+	for id, e := range h.conns {
+		if !e.closing && e.Activated {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 func (h *Hub) SetActivated(deviceID string, id uint64, value bool) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()

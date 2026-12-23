@@ -50,6 +50,7 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /agent/v1/logout", wrap(s.handleAgentLogout))
 	mux.HandleFunc("POST /agent/v1/register", wrap(s.handleAgentRegister))
 	mux.HandleFunc("GET /agent/v1/state", wrap(s.handleAgentState))
+	mux.HandleFunc("POST /agent/v1/update-result", wrap(s.handleUpdateResult))
 	mux.HandleFunc("POST /agent/v1/exclusive/current", wrap(s.handleAgentExclusive))
 	mux.HandleFunc("PUT /agent/v1/exclusive/auto-switch", wrap(s.handleAgentExclusive))
 	mux.HandleFunc("POST /agent/v1/exclusive/secret", wrap(s.handleAgentExclusiveSecret))
@@ -164,6 +165,9 @@ func (s *Server) handleAgentLogin(w http.ResponseWriter, r *http.Request) {
 		AppInfo  store.AppInfo `json:"appInfo"`
 	}
 	if !decodeJSON(w, r, &body, 32768) {
+		return
+	}
+	if r.Header.Get("X-Accts-Protocol") == "2" && s.refuseOutdated(w, r, "", "") {
 		return
 	}
 	src := s.loginSource(r)
@@ -336,6 +340,8 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		"grants":   grants,
 	}
 	s.addAgentSwapState(resp, dev)
+	s.sawClient(r, dev.ID)
+	resp["clientUpdate"], _ = s.policyFor(dev.TenantID)
 	// Clients time expiry and quota resets against the server clock.
 	resp["serverTime"] = serverTime
 	state, err := s.store.ExclusiveState(dev.TenantID, dev.ID)
@@ -581,6 +587,13 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 	dev, certNotAfter, ok := s.requireDevice(w, r)
 	if !ok {
 		return
+	}
+	if r.URL.Path == "/agent/v2/stream" {
+		// The command line agent uses the first protocol and updates by hand.
+		s.sawClient(r, dev.ID)
+		if s.refuseOutdated(w, r, dev.TenantID, dev.ID) {
+			return
+		}
 	}
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {

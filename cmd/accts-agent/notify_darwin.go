@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
@@ -54,6 +55,40 @@ func watchIntervention(ctx context.Context, s *agent.LocalIPCServer) {
 				return
 			case <-events:
 			}
+		}
+	}()
+}
+
+// watchUpdate opens the application when this service is all that runs and the
+// server wants another version. Only the application can replace itself.
+func watchUpdate(ctx context.Context, s *agent.LocalIPCServer, dir string) {
+	exe, err := os.Executable()
+	if err != nil || filepath.Base(filepath.Dir(exe)) != "Helpers" {
+		return
+	}
+	app := filepath.Dir(filepath.Dir(filepath.Dir(exe)))
+	build, err := strconv.Atoi(agent.Build)
+	if err != nil {
+		return
+	}
+	go func() {
+		tick := time.NewTicker(time.Minute)
+		defer tick.Stop()
+		var last time.Time
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+			p := s.Snapshot().ClientUpdate
+			if p == nil || p.Build <= build || s.HasViewers() || time.Since(last) < 30*time.Minute || agent.ReadUpdateNotes(dir).Refuses(p.Build) {
+				continue
+			}
+			last = time.Now()
+			open, cancel := context.WithTimeout(ctx, 20*time.Second)
+			_ = exec.CommandContext(open, "/usr/bin/open", "-g", app, "--args", "--silent-launch").Run()
+			cancel()
 		}
 	}()
 }

@@ -341,9 +341,11 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		c.lifeMu.Unlock()
 		d.emit(DaemonEvent{Kind: "connection", State: "connecting"})
 		dial, stop := context.WithTimeout(streamCtx, 15*time.Second)
-		opts := &websocket.DialOptions{HTTPClient: d.HTTPClient}
+		hello := &http.Request{Header: http.Header{}}
+		announce(hello)
+		opts := &websocket.DialOptions{HTTPClient: d.HTTPClient, HTTPHeader: hello.Header}
 		if d.BearerToken != "" {
-			opts.HTTPHeader = http.Header{"Authorization": {"Bearer " + d.BearerToken}}
+			opts.HTTPHeader.Set("Authorization", "Bearer "+d.BearerToken)
 		}
 		conn, res, err := websocket.Dial(dial, d.ServerURL+"/agent/v2/stream", opts)
 		stop()
@@ -387,6 +389,10 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		if e := tlsConfigError(err); e != nil {
 			terminal = true
 			err = e
+		}
+		if status == http.StatusUpgradeRequired {
+			// Not the end of anything: it goes on once this program is updated.
+			err = errors.New("需要更新 Oliver ACCTS 才能继续托管")
 		}
 		if status == 404 {
 			c.upgradeRequired = true

@@ -32,14 +32,7 @@ const (
 	signinTTL = 20 * time.Minute
 )
 
-func clientLoginSupported(r *http.Request) bool {
-	for f := range strings.SplitSeq(r.Header.Get(featuresHeader), ",") {
-		if strings.TrimSpace(f) == featureClientLogin {
-			return true
-		}
-	}
-	return false
-}
+func clientLoginSupported(r *http.Request) bool { return hasFeature(r, featureClientLogin) }
 
 // signinFlow is a sign-in that is under way on a computer. OpenAI may send a
 // code by email, and only a later mail than seen has it.

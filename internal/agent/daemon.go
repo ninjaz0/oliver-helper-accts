@@ -875,6 +875,7 @@ func loginDevice(ctx context.Context, serverURL string, hc *http.Client, usernam
 	req.Header.Set("Content-Type", "application/json")
 	if tenantID != nil {
 		req.Header.Set("X-Accts-Protocol", "2")
+		announce(req)
 	}
 	res, err := hc.Do(req)
 	if err != nil {

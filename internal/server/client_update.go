@@ -1,0 +1,480 @@
+package server
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+	"github.com/ninjaz0/oliver-helper-accts/internal/update"
+)
+
+// The administrator pushes a signed release, and the desktop clients install it
+// without asking. A client that stays behind may not host any more. Which files
+// make up a release is only decided by its signature, not by this server.
+
+const (
+	buildHeader       = "X-ACCTS-Build"
+	platformHeader    = "X-ACCTS-Platform"
+	featureAutoUpdate = "auto-update"
+	signedDir         = "signed"
+
+	// Computers start to download at a random moment within this time.
+	updateSpread = 10 * time.Minute
+	// How long a computer that is hosting may go on with the version before. It
+	// covers the time after which the client itself stops, see usualUpdateTiming.
+	updateDeadline = 2*time.Hour + 10*time.Minute
+
+	// Before that a lost connection may come back, but nobody begins with an old
+	// version: the client itself updates first.
+	updateConnect = 30 * time.Minute
+
+	updateRequired = "需要更新 Oliver ACCTS 才能继续使用"
+	legacyRefused  = "当前版本过旧，请到用户门户下载新版 Oliver ACCTS 安装后再使用"
+)
+
+func hasFeature(r *http.Request, want string) bool {
+	for f := range strings.SplitSeq(r.Header.Get(featuresHeader), ",") {
+		if strings.TrimSpace(f) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// clientBuild returns the build that a client claims, 0 if it says nothing.
+func clientBuild(r *http.Request) int {
+	n, err := strconv.Atoi(r.Header.Get(buildHeader))
+	if err != nil || n <= 0 || n > 65535 {
+		return 0
+	}
+	return n
+}
+
+func clientPlatform(r *http.Request) string {
+	p := r.Header.Get(platformHeader)
+	if slices.Contains([]string{"darwin-arm64", "darwin-amd64", "windows-amd64", "windows-arm64"}, p) {
+		return p
+	}
+	return ""
+}
+
+func (s *Server) sawClient(r *http.Request, device string) {
+	if err := s.store.SawClient(device, clientBuild(r), clientPlatform(r), hasFeature(r, featureAutoUpdate)); err != nil {
+		s.errors.Record(r.Context(), "warn", "client_update", "客户端版本未写入", map[string]string{"deviceId": device})
+	}
+}
+
+// signedReleases reads and checks what accts-sign has made. A checked release is
+// remembered until its file changes.
+type signedReleases struct {
+	mu    sync.Mutex
+	known map[int]checkedRelease
+}
+
+type checkedRelease struct {
+	info    os.FileInfo
+	raw     []byte
+	release *update.Release
+	files   time.Time // when all of its files were last found complete
+	err     error
+}
+
+var errNoSigned = errors.New("没有这个版本的签名文件")
+
+// signedRelease returns a release that can be offered: signed with a known key,
+// and all of its files are here and complete.
+func (s *Server) signedRelease(build int) ([]byte, *update.Release, error) {
+	if s.releasesDir == "" || build <= 0 {
+		return nil, nil, errNoSigned
+	}
+	root, err := os.OpenRoot(s.releasesDir)
+	if err != nil {
+		return nil, nil, errNoSigned
+	}
+	defer root.Close()
+	name := signedDir + "/" + strconv.Itoa(build) + ".json"
+	f, err := openRegular(root, name)
+	if err != nil {
+		return nil, nil, errNoSigned
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	s.signed.mu.Lock()
+	defer s.signed.mu.Unlock()
+	if s.signed.known == nil {
+		s.signed.known = map[int]checkedRelease{}
+	}
+	c, ok := s.signed.known[build]
+	if !ok || !os.SameFile(c.info, info) || c.info.Size() != info.Size() || !c.info.ModTime().Equal(info.ModTime()) {
+		c = checkedRelease{info: info}
+		c.raw, c.err = io.ReadAll(io.LimitReader(f, update.MaxReleaseBytes+1))
+		if c.err == nil {
+			c.release, c.err = update.OpenRelease(c.raw, s.releaseKeys)
+		}
+		if c.err == nil && c.release.Build != build {
+			c.err = fmt.Errorf("文件名与构建号 %d 不符", c.release.Build)
+		}
+	}
+	if c.err == nil && time.Since(c.files) > 10*time.Minute {
+		c.files = time.Now()
+		for _, o := range c.release.Objects() {
+			if err := checkObject(root, o); err != nil {
+				c.files = time.Time{}
+				s.signed.known[build] = c
+				return nil, nil, fmt.Errorf("发布文件 %s: %w", o.Name, err)
+			}
+		}
+	}
+	s.signed.known[build] = c
+	return c.raw, c.release, c.err
+}
+
+func checkObject(root *os.Root, o update.ReleaseObject) error {
+	if _, ok := allowedReleasePath(o.Name); !ok {
+		return update.ErrInvalidManifest
+	}
+	f, err := openRegular(root, o.Name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if fi.Size() != o.Size {
+		return errors.New("大小不符")
+	}
+	sum, err := hashReader(f)
+	if err != nil {
+		return err
+	}
+	if sum != o.SHA256 {
+		return errors.New("内容不符")
+	}
+	return nil
+}
+
+func hashReader(r io.Reader) (string, error) {
+	h := sha256.New()
+	if _, err := io.Copy(h, r); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func (s *Server) registerClientUpdateRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/releases/policy", s.handleReleasePolicy)
+	mux.HandleFunc("GET /api/releases/signed/{build}", s.handleSignedRelease)
+	mux.HandleFunc("GET /api/admin/client-updates", s.requireAuth(true, s.handleClientUpdates))
+	mux.HandleFunc("POST /api/admin/client-updates/push", s.requireFresh(s.handleClientPush))
+	mux.HandleFunc("POST /api/admin/client-updates/hold", s.requireFresh(s.handleClientHold))
+	mux.HandleFunc("PUT /api/admin/client-updates/testers", s.requireFresh(s.handleClientTesters))
+	mux.HandleFunc("PUT /api/admin/client-updates/legacy", s.requireFresh(s.handleClientLegacy))
+}
+
+func (s *Server) handleSignedRelease(w http.ResponseWriter, r *http.Request) {
+	build, err := strconv.Atoi(r.PathValue("build"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, noReleaseMsg)
+		return
+	}
+	raw, _, err := s.signedRelease(build)
+	if err != nil {
+		releaseError(w, fs.ErrNotExist)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_, _ = w.Write(raw)
+}
+
+type clientPolicy struct {
+	Build    int  `json:"build"`
+	Required bool `json:"required,omitempty"`
+	Spread   int  `json:"spread,omitempty"`
+}
+
+// policyFor returns what the computers of a user have to run. A release that
+// this server cannot deliver is never asked for.
+func (s *Server) policyFor(tenant string) (clientPolicy, int64) {
+	c, err := s.store.ClientUpdates()
+	if err != nil {
+		return clientPolicy{}, 0
+	}
+	build, since := c.Target(tenant)
+	if build == 0 {
+		return clientPolicy{}, 0
+	}
+	if _, _, err := s.signedRelease(build); err != nil {
+		s.errors.Record(context.Background(), "error", "client_update", "正在推送的客户端版本不可用", map[string]string{"build": strconv.Itoa(build)})
+		return clientPolicy{}, 0
+	}
+	return clientPolicy{build, true, int(updateSpread / time.Second)}, since
+}
+
+func (s *Server) handleReleasePolicy(w http.ResponseWriter, _ *http.Request) {
+	p, _ := s.policyFor("")
+	w.Header().Set("Cache-Control", "no-cache")
+	writeJSON(w, http.StatusOK, p)
+}
+
+// refuseOutdated answers a client that wants to begin hosting with a program
+// that is too old. The status must not be 401 or 403: older clients take those
+// for the end of their login.
+func (s *Server) refuseOutdated(w http.ResponseWriter, r *http.Request, tenant, device string) bool {
+	build := clientBuild(r)
+	if build == 0 {
+		c, err := s.store.ClientUpdates()
+		if err != nil || !c.BlockLegacy {
+			return false
+		}
+		writeErr(w, http.StatusUpgradeRequired, legacyRefused)
+		return true
+	}
+	if device == "" || !s.outdated(tenant, device, build, updateConnect) {
+		return false
+	}
+	writeErr(w, http.StatusUpgradeRequired, updateRequired)
+	return true
+}
+
+// outdated reports that a computer may not host with a build, once the release
+// has been required for a time. Where the release did not work, it may.
+func (s *Server) outdated(tenant, device string, build int, grace time.Duration) bool {
+	p, since := s.policyFor(tenant)
+	if !p.Required || build >= p.Build || s.store.Now().Unix() < since+int64(grace/time.Second) {
+		return false
+	}
+	d, err := s.store.ClientDevice(device)
+	return err == nil && !(d.Result == "undone" && d.ResultBuild == p.Build)
+}
+
+// RunClientUpdates ends the hosting of computers that have not updated in time.
+func (s *Server) RunClientUpdates(ctx context.Context) {
+	tick := time.NewTicker(time.Minute)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			s.EndOutdatedClients()
+		}
+	}
+}
+
+func (s *Server) EndOutdatedClients() {
+	c, err := s.store.ClientUpdates()
+	if err != nil || c.All == 0 && c.Test == 0 && !c.BlockLegacy {
+		return
+	}
+	for _, id := range s.hub.Hosting() {
+		d, err := s.store.ClientDevice(id)
+		if err != nil {
+			continue
+		}
+		legacy := d.Build == 0 && c.BlockLegacy
+		if legacy || d.Build > 0 && s.outdated(d.TenantID, id, d.Build, updateDeadline) {
+			s.hub.DisconnectWithCode(id, websocket.StatusTryAgainLater, "client update required", nil)
+		}
+	}
+}
+
+func (s *Server) handleUpdateResult(w http.ResponseWriter, r *http.Request) {
+	dev, _, ok := s.requireDevice(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Result string `json:"result"`
+		From   int    `json:"from"`
+		Build  int    `json:"build"`
+		Reason string `json:"reason"`
+	}
+	if !decodeJSON(w, r, &body, 4096) {
+		return
+	}
+	held, err := s.store.ReportClientUpdate(dev.ID, body.Result, body.From, body.Build, body.Reason)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if held {
+		s.errors.Record(r.Context(), "error", "client_update", "客户端更新多次启动失败，已自动暂停推送", map[string]string{"build": strconv.Itoa(body.Build)})
+		s.announceUpdate()
+	}
+	s.sawClient(r, dev.ID)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// announceUpdate makes connected clients read their state again, which says what
+// they have to run. The others ask every few seconds anyway.
+func (s *Server) announceUpdate() {
+	for _, id := range s.hub.Hosting() {
+		s.hub.Send(id, hub.ServerMessage{Type: "grants_updated", DeviceID: id})
+	}
+}
+
+type clientReleaseView struct {
+	Build       int      `json:"build"`
+	Version     string   `json:"version"`
+	PublishedAt string   `json:"publishedAt"`
+	Notes       string   `json:"notes"`
+	MinBuild    int      `json:"minBuild,omitempty"`
+	Platforms   []string `json:"platforms"`
+	Problem     string   `json:"problem,omitempty"`
+}
+
+func (s *Server) clientReleases() []clientReleaseView {
+	out := []clientReleaseView{}
+	if s.releasesDir == "" {
+		return out
+	}
+	root, err := os.OpenRoot(s.releasesDir)
+	if err != nil {
+		return out
+	}
+	defer root.Close()
+	entries, _ := fs.ReadDir(root.FS(), signedDir)
+	for _, e := range entries {
+		build, err := strconv.Atoi(strings.TrimSuffix(e.Name(), ".json"))
+		if err != nil || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		v := clientReleaseView{Build: build, Platforms: []string{}}
+		_, r, err := s.signedRelease(build)
+		if err != nil {
+			v.Problem = "签名或文件不正确，不能推送"
+			if len(s.releaseKeys) == 0 {
+				v.Problem = "服务器程序没有内置发布公钥"
+			}
+		} else {
+			v.Version, v.PublishedAt, v.Notes, v.MinBuild = r.Version, r.PublishedAt, r.Notes, r.MinBuild
+			for _, p := range [][2]string{{"darwin", "arm64"}, {"windows", "amd64"}, {"windows", "arm64"}} {
+				if r.Files(p[0], p[1]) != nil {
+					v.Platforms = append(v.Platforms, p[0]+"-"+p[1])
+				}
+			}
+		}
+		out = append(out, v)
+	}
+	slices.SortFunc(out, func(a, b clientReleaseView) int { return b.Build - a.Build })
+	return out[:min(len(out), 20)]
+}
+
+func (s *Server) handleClientUpdates(w http.ResponseWriter, r *http.Request, _ authCtx) {
+	c, err := s.store.ClientUpdates()
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	devices, err := s.store.ClientOverview(s.store.Now().Add(-30 * 24 * time.Hour))
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	type row struct {
+		store.ClientOverviewRow
+		// Status: current, pending, failed, undone or legacy.
+		Status string `json:"status"`
+		Target int    `json:"target,omitempty"`
+	}
+	rows, counts := make([]row, 0, len(devices)), map[string]int{}
+	for _, d := range devices {
+		target, _ := c.Target(d.TenantID)
+		v := row{ClientOverviewRow: d, Status: "current", Target: target}
+		switch {
+		case !d.UpdatesItself:
+			v.Status = "legacy"
+		case d.Build >= target:
+		case d.Result == "undone" && d.ResultBuild == target:
+			v.Status = "undone"
+		case d.Result == "failed" && d.ResultBuild == target:
+			v.Status = "failed"
+		default:
+			v.Status = "pending"
+		}
+		counts[v.Status]++
+		rows = append(rows, v)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"policy": c, "releases": s.clientReleases(), "devices": rows, "counts": counts})
+}
+
+func (s *Server) clientUpdateDone(w http.ResponseWriter, r *http.Request, a authCtx, err error) {
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	s.announceUpdate()
+	s.handleClientUpdates(w, r, a)
+}
+
+func (s *Server) handleClientPush(w http.ResponseWriter, r *http.Request, a authCtx) {
+	var body struct {
+		Build int    `json:"build"`
+		To    string `json:"to"`
+	}
+	if !decodeStrictJSON(w, r, &body, "请选择要推送的版本") {
+		return
+	}
+	_, release, err := s.signedRelease(body.Build)
+	if err != nil {
+		writeErr(w, http.StatusConflict, "这个版本的签名或文件不正确，不能推送")
+		return
+	}
+	switch body.To {
+	case "test":
+		err = s.store.PushClientTest(release.Build, release.Version, a.actor())
+	case "all":
+		err = s.store.PushClientAll(release.Build, release.Version, a.actor())
+	default:
+		err = store.ErrInvalid
+	}
+	s.clientUpdateDone(w, r, a, err)
+}
+
+func (s *Server) handleClientHold(w http.ResponseWriter, r *http.Request, a authCtx) {
+	s.clientUpdateDone(w, r, a, s.store.HoldClientUpdate("管理员暂停", a.actor()))
+}
+
+func (s *Server) handleClientTesters(w http.ResponseWriter, r *http.Request, a authCtx) {
+	var body struct {
+		Testers []string `json:"testers"`
+	}
+	if !decodeStrictJSON(w, r, &body, "请检查试用名单") {
+		return
+	}
+	s.clientUpdateDone(w, r, a, s.store.SetClientTesters(body.Testers, a.actor()))
+}
+
+func (s *Server) handleClientLegacy(w http.ResponseWriter, r *http.Request, a authCtx) {
+	var body struct {
+		Blocked *bool `json:"blocked"`
+	}
+	if !decodeStrictJSON(w, r, &body, "请检查设置") {
+		return
+	}
+	if body.Blocked == nil {
+		writeStoreErr(w, store.ErrInvalid)
+		return
+	}
+	s.clientUpdateDone(w, r, a, s.store.BlockLegacyClients(*body.Blocked, a.actor()))
+}

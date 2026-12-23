@@ -24,6 +24,7 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/scheduler"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+	"github.com/ninjaz0/oliver-helper-accts/internal/update"
 	"github.com/ninjaz0/oliver-helper-accts/internal/usagestore"
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 	"github.com/ninjaz0/oliver-helper-accts/web"
@@ -56,6 +57,15 @@ type Config struct {
 	UsageFailed bool
 	// Payments is the top-up channel (nil = users cannot top up themselves).
 	Payments PaymentChannel
+	// ReleaseKeys replaces the keys built into this program (tests).
+	ReleaseKeys []update.ReleaseKey
+}
+
+func (c Config) releaseKeys() []update.ReleaseKey {
+	if c.ReleaseKeys != nil {
+		return c.ReleaseKeys
+	}
+	return update.BuiltinKeys()
 }
 
 // Server ties together Store, OAuth Client, Coordinator, Hub, and embedded Web UI.
@@ -93,6 +103,8 @@ type Server struct {
 	puzzles             *puzzles
 	pay                 PaymentChannel
 	shopWake            chan struct{}
+	releaseKeys         []update.ReleaseKey
+	signed              signedReleases
 }
 
 func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub.Hub, cfg Config) *Server {
@@ -130,6 +142,7 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		puzzles:        newPuzzles(),
 		pay:            cfg.Payments,
 		shopWake:       make(chan struct{}, 1),
+		releaseKeys:    cfg.releaseKeys(),
 		radarClient:    &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
 }
@@ -331,6 +344,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Published desktop client releases (public, read-only).
 	s.registerReleaseRoutes(mux)
+	s.registerClientUpdateRoutes(mux)
 
 	// Static embedded frontend: "/" is the Customer Portal, "/admin/" the
 	// Admin Console; shared styles/scripts/favicon live at the root.

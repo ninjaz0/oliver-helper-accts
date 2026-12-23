@@ -38,6 +38,9 @@ var accountDeletionSchema string
 //go:embed exclusive_login.sql
 var exclusiveLoginSchema string
 
+//go:embed client_update.sql
+var clientUpdateSchema string
+
 // Account modes matching the state machine in docs/design.md.
 const (
 	ModeIdle         = "idle"
@@ -457,6 +460,9 @@ func (s *Store) initialize() error {
 	}
 	if _, err := tx.Exec(exclusiveLoginSchema); err != nil {
 		return fmt.Errorf("exclusive login schema: %w", err)
+	}
+	if _, err := tx.Exec(clientUpdateSchema); err != nil {
+		return fmt.Errorf("client update schema: %w", err)
 	}
 	if _, err := tx.Exec(shopSchema); err != nil {
 		return fmt.Errorf("shop schema: %w", err)

@@ -367,6 +367,7 @@ func serveLocal(parent context.Context, o options) error {
 		srv.SystemLaunch = o.mode == "background"
 		if srv.SystemLaunch {
 			watchIntervention(ctx, srv)
+			watchUpdate(ctx, srv, o.dir)
 		} else {
 			timer := time.AfterFunc(8*time.Second, func() {
 				if !srv.HasSessionParent() {

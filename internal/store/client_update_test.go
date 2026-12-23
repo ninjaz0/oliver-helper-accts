@@ -1,0 +1,148 @@
+package store
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestClientUpdateDecisions(t *testing.T) {
+	s := openTestStore(t)
+	var tenants []string
+	for _, n := range []string{"a", "b"} {
+		id, err := s.CreateTenant(TenantInput{Name: n, Username: "user-" + n, Password: "password-123456", MaxDevices: 20}, "platform")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tenants = append(tenants, id)
+	}
+	target := func(tenant string) int {
+		t.Helper()
+		c, err := s.ClientUpdates()
+		if err != nil {
+			t.Fatal(err)
+		}
+		build, _ := c.Target(tenant)
+		return build
+	}
+	refused := func(err error) {
+		t.Helper()
+		if !errors.Is(err, ErrInvalid) {
+			t.Fatal(err)
+		}
+	}
+	// A new server asks nobody for anything.
+	if c, err := s.ClientUpdates(); err != nil || c.All != 0 || c.Test != 0 || c.BlockLegacy || target(tenants[0]) != 0 || c.Testers == nil {
+		t.Fatalf("%+v %v", c, err)
+	}
+	refused(s.HoldClientUpdate("x", "admin"))
+	refused(s.PushClientTest(710, "0.7.1", "admin")) // no testers
+	refused(s.SetClientTesters([]string{"nobody"}, "admin"))
+	if err := s.SetClientTesters([]string{tenants[0], tenants[0]}, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	refused(s.PushClientAll(710, "0.7.1", "admin")) // nobody has tried it
+	if err := s.PushClientTest(710, "0.7.1", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if target(tenants[0]) != 710 || target(tenants[1]) != 0 || target("") != 0 {
+		t.Fatal("wrong computers")
+	}
+	refused(s.PushClientAll(710, "0.7.1", "admin"))
+
+	device := func(tenant, name string) string {
+		t.Helper()
+		id := NewID("dev")
+		if _, err := s.db.Exec(`INSERT INTO devices(id,tenant_id,name,os,token_hash,created_at,last_seen_at) VALUES(?,?,?,?,?,?,?)`, id, tenant, name, "darwin", id, s.Now().Unix(), s.Now().Unix()); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	first := device(tenants[0], "first")
+	if err := s.SawClient(first, 700, "darwin-arm64", true); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := s.ReportClientUpdate(first, "updated", 700, 710, ""); err != nil || held {
+		t.Fatal(held, err)
+	}
+	if err := s.PushClientAll(710, "0.7.1", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	refused(s.PushClientAll(710, "0.7.1", "admin"))
+	refused(s.PushClientTest(709, "0.7.0", "admin"))
+	if target(tenants[1]) != 710 {
+		t.Fatal("not for everybody")
+	}
+	// The next one goes wrong on many computers and is held back by itself.
+	if err := s.PushClientTest(720, "0.7.2", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReportClientUpdate(first, "updated", 710, 720, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PushClientAll(720, "0.7.2", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		d := device(tenants[1], fmt.Sprint(i))
+		if held, err := s.ReportClientUpdate(d, "failed", 710, 720, "offline"); err != nil || held {
+			t.Fatal("a failed download is no reason", err)
+		}
+		held, err := s.ReportClientUpdate(d, "undone", 710, 720, strings.Repeat("长", 500))
+		if err != nil || held != (i == 2) {
+			t.Fatal(i, held, err)
+		}
+	}
+	if c, _ := s.ClientUpdates(); c.All != 710 || c.Held != 720 || !strings.Contains(c.HeldWhy, "自动暂停") || target(tenants[0]) != 710 {
+		t.Fatalf("%+v", c)
+	}
+	// Later results of the same release change nothing any more.
+	if held, err := s.ReportClientUpdate(device(tenants[1], "late"), "undone", 710, 720, ""); err != nil || held {
+		t.Fatal(held, err)
+	}
+	refused(func() error { _, err := s.ReportClientUpdate(first, "great", 1, 2, ""); return err }())
+
+	rows, err := s.ClientOverview(s.Now().Add(-time.Hour))
+	if err != nil || len(rows) != 5 {
+		t.Fatal(len(rows), err)
+	}
+	for _, r := range rows {
+		if r.DeviceID == first && (r.Build != 700 || r.TenantName != "a" || r.Result != "updated" || r.ResultBuild != 720 || !r.UpdatesItself) {
+			t.Fatalf("%+v", r)
+		}
+	}
+	var audits int
+	if err := s.db.QueryRow(`SELECT count(*) FROM audit_logs WHERE action LIKE 'client_update.%'`).Scan(&audits); err != nil || audits != 6 {
+		t.Fatal(audits, err)
+	}
+}
+
+// One bad computer among many does not stop a release.
+func TestClientUpdateGoesOnDespiteFewFailures(t *testing.T) {
+	s := openTestStore(t)
+	id, err := s.CreateTenant(TenantInput{Name: "a", Username: "user-a", Password: "password-123456", MaxDevices: 50}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetClientTesters([]string{id}, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PushClientTest(710, "0.7.1", "x"); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 40 {
+		if _, err := s.ReportClientUpdate(fmt.Sprint("good", i), "updated", 700, 710, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 4 {
+		if held, err := s.ReportClientUpdate(fmt.Sprint("bad", i), "undone", 700, 710, ""); err != nil || held {
+			t.Fatal(i, held, err)
+		}
+	}
+	if held, err := s.ReportClientUpdate("bad4", "undone", 700, 710, ""); err != nil || !held {
+		t.Fatal("5 of 45", held, err)
+	}
+}

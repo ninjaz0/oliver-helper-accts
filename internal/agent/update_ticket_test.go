@@ -313,3 +313,47 @@ func TestUpdateWaitsForSignIn(t *testing.T) {
 		t.Fatal("the sign-in goes on", s.Flow)
 	}
 }
+
+// Too old for too long: the login goes back, nothing can begin, and everything is
+// as before once the lock is gone.
+func TestUpdateLock(t *testing.T) {
+	for _, mode := range []string{"background", "embedded"} {
+		t.Run(mode, func(t *testing.T) {
+			u := newUpdating(t, mode)
+			u.call(t, "set_update_lock", `{"locked":true}`)
+			if now, _ := os.ReadFile(u.path); string(now) != u.personal {
+				t.Fatalf("still hosted: %.200s", now)
+			}
+			if _, err := u.core.Call(t.Context(), "set_exclusive_current", json.RawMessage(`{"id":"`+u.card+`"}`)); err == nil {
+				time.Sleep(300 * time.Millisecond)
+				if u.installed("one") {
+					t.Fatal("hosts although it is locked")
+				}
+			}
+			u.call(t, "set_update_lock", `{"locked":true}`) // again changes nothing
+			u.call(t, "set_update_lock", `{"locked":false}`)
+			u.until("does not go on", func() bool { return u.installed("one") })
+		})
+	}
+}
+
+// Versions that do not say what they are can be shut out by the administrator.
+// That must not look like the end of their login.
+func TestLegacyClientIsToldToUpdate(t *testing.T) {
+	u := newUpdating(t, "background")
+	u.app.running.Store(false)
+	u.end()
+	u.boot("") // like 0.6.0
+	u.online()
+	u.must(u.db.BlockLegacyClients(true, "platform"))
+	u.hub.DisconnectWithCode(u.core.Snapshot().Config.DeviceID, 1013, "client update required", nil)
+	u.until("not told", func() bool {
+		s := u.core.Snapshot()
+		return s.ConnectionState == "reconnecting" && strings.Contains(s.LastError, "需要更新")
+	})
+	if s := u.core.Snapshot(); !s.Enrolled || s.Lifecycle.Intent != "auto" {
+		t.Fatalf("%+v", s.Lifecycle)
+	}
+	u.must(u.db.BlockLegacyClients(false, "platform"))
+	u.online()
+}
