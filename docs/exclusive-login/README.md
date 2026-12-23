@@ -1,6 +1,6 @@
 # 独享账号在用户电脑上登录，号池统一下发 AT
 
-2026-12-22 定稿并开发完成 · 基于 `main` 55f5a52 · 随 0.7.0 发布 · 默认关闭
+2026-12-22 定稿并开发完成，2026-12-23 用真实账号实测 · 基于 `main` 55f5a52 · 随 0.7.0 发布 · 默认关闭
 
 相关文档：[验证记录](verification.md) · [独享账号管理员说明](../exclusive/admin.md) · [接口约定](../api.md)
 
@@ -273,6 +273,10 @@ go build -tags "practice production" -o /tmp/practice .
 
 `-scene` 可以写多个，用逗号分开：`human` 安全验证、`self` 替用户点击、`long` 验证很久、`notice` 提示页、`error-once` 出错页、`dead` 空白页、`strange` 认不出的页面、`mailbox` 有取信链接、`refuse-password` 拒绝密码、`slow` 慢网络、`en` 英文。Windows 要像构建脚本那样加上 `-modfile`。
 
+### 6.6 换登录时的 ChatGPT
+
+换登录之前要请 ChatGPT 退出，换好再打开。ChatGPT 刚启动的几秒里不能退出：它会先停掉自己的后台，再把没等到的回答当成故障，停在一个报错框后面，之后的退出请求都不起作用。所以 ACCTS 等它启动满 10 秒（`desktopStart`）才请它退出。等待期间用户取消，就不会去动 ChatGPT。ACCTS 从不强行结束 ChatGPT。
+
 ## 7. 上线开关
 
 管理后台「账号管理 → 独享账号 → 登录方式」：
@@ -321,6 +325,6 @@ go build -tags "practice production" -o /tmp/practice .
 ## 11. 风险
 
 - **OpenAI 改登录页**　规则可以在后台更新。认不出时用户可以手动完成。
-- **Windows 没有真机测试**　登录窗口只做了编译、静态检查和两个进程之间的测试，开放前必须在真机上用练习模式和真实账号各试一次。
+- **Windows 没有用真实账号测过**　登录窗口在 GitHub 的 Windows 机器上用练习网站测过。换登录和重启 ChatGPT 要在真机上再试，开放前必须用真实账号走一次。
 - **独立窗口被拦**　改用系统浏览器登录，由用户自己填写。
 - **OpenAI 的使用规定**　账号只应由创建者本人使用，换哪种做法都存在这个风险。
