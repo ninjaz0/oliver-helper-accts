@@ -218,6 +218,7 @@ a:hover {
 .nav {
   position: relative;
   isolation: isolate;
+  padding: 1px; /* the ring of the highlight */
   display: flex;
   flex-direction: column;
   gap: 2px;

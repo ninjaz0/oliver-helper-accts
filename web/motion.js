@@ -19,7 +19,8 @@ const animate = (el, frames, step, curve, extra) => still() || !el?.animate ? nu
 
 /** Something new, coming from x, y pixels away. */
 export const enter = (el, { x = 0, y = 0 } = {}, step = 2) =>
-  animate(el, [{ opacity: 0, transform: `translate(${x}px, ${y}px)` }, { opacity: 1, transform: 'none' }], step);
+  // A page of hundreds of rows is too large a picture to move without a stutter.
+  still() || el.offsetHeight > 6000 ? null : animate(el, [{ opacity: 0, transform: `translate(${x}px, ${y}px)` }, { opacity: 1, transform: 'none' }], step);
 
 /** The same place says something else now. */
 export const refresh = (el) => animate(el, [{ opacity: 0 }, { opacity: 1 }], 1, 'standard');
