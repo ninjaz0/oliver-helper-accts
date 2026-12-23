@@ -38,7 +38,7 @@ const ui = await load('ui.js', s => s
   .replace("import { Call, Clipboard, Events } from '/wails/runtime.js';", 'const {Call, Clipboard, Events} = window;')
   .replace("export { NoticeQueue } from './notices.js';", ''));
 const { stampSnapshot } = await import(ui);
-const { createExclusiveCard, exclusiveExhausted, termLeft } = await import(await load('exclusive.js', s => s.replace("'./ui.js'", JSON.stringify(ui))));
+const { cardsInService, createAutoSwitch, createExclusiveCard, exclusiveExhausted, termLeft } = await import(await load('exclusive.js', s => s.replace("'./ui.js'", JSON.stringify(ui))));
 
 const HOUR = 3600000, DAY = 24 * HOUR;
 const at = ms => new Date(Date.now() + ms).toISOString();
@@ -71,8 +71,9 @@ test('the card shows the account, its quota, its term and one sign-in button', a
   await settle();
   const text = m.text();
   for (const v of ['a@example.test', 'Plus', '密码', '••••••••', '两步码', '761 983', '剩余额度', '更新于', '5 小时', '72%', '本周', '46%', '重置',
-    '服务有效期', '剩 18 天', '额度用完自动切换', '一键上号', '本机未上号 · ChatGPT 与 Codex CLI']) assert.ok(text.includes(v), v + ' in ' + text);
+    '服务有效期', '剩 18 天', '一键上号']) assert.ok(text.includes(v), v + ' in ' + text);
   assert.ok(!text.includes('b@example.test'), 'one account at a time');
+  assert.ok(!m.nodes().some(n => n.names.has('xc-status')) && !/xc-status/.test(m.nodes().map(n => n.className).join(' ')), 'nothing to say under the button');
   assert.deepEqual(m.nodes().filter(n => n.tag === 'progress').map(n => n.attrs.max ?? n.max), ['100', '100']);
 });
 
@@ -297,18 +298,80 @@ test('a quota error keeps the windows that are still valid', () => {
   for (const v of ['5 小时', '待更新', '80.5%', '额度读取失败', '上次读数']) assert.ok(text.includes(v), v);
 });
 
-test('refresh and automatic switching send only an ID or a boolean', async () => {
+test('refreshing sends only an ID, and the card has no switch however many accounts there are', async () => {
   const m = mount({ exclusiveAccounts: [plus()] });
   await settle();
   calls = [];
   await m.click('xc:refresh');
-  const toggle = m.find('exclusive-auto');
-  await m.click('exclusive-auto');
-  assert.deepEqual(calls, [['refresh_exclusive', { id: 'a' }], ['set_exclusive_auto_switch', { enabled: true }]]);
-  m.busy = 'exclusive-auto';
+  assert.deepEqual(calls, [['refresh_exclusive', { id: 'a' }]]);
+  for (const exclusiveAccounts of [[plus()], [plus(), pro()]]) {
+    const card = mount({ exclusiveAccounts, exclusiveAutoSwitch: true, installedEmail: 'x@example.test' });
+    assert.ok(!card.find('exclusive-auto') && !card.text().includes('自动切换'));
+    assert.ok(card.text().includes('切换到此账号'), 'switching by hand stays');
+  }
+});
+
+/** The switch of the settings window. */
+function autoSwitch(view, o = {}) {
+  const m = { view: { userKind: 'exclusive', ...view }, busy: null, online: true, user: 'u', ops: [], signin: null, refreshed: 0 };
+  m.auto = createAutoSwitch({ labelledby: 'x', redraw: () => m.draw(), refresh: () => { m.refreshed++; }, identity: () => m.user, signin: () => m.signin,
+    op: async (key, fn) => { m.ops.push(key); return o.op ? o.op(key, fn, m) : await fn() ?? true; } });
+  m.draw = () => { m.shown = m.auto.render(m.view, m.busy, m.online); return m; };
+  m.click = async () => { m.auto.control.click({ stopPropagation() {} }); await settle(); return m; };
+  m.on = () => m.auto.control.getAttribute('aria-checked') === 'true';
+  return m.draw();
+}
+
+test('only somebody with two accounts in service has automatic switching to set', () => {
+  const ended = { ...pro(), endsAt: at(-1000) }, stopped = { ...pro(), endsAt: '', status: 'fault' }, relogin = { ...pro(), status: 'needs_relogin' };
+  for (const [cards, n] of [[undefined, 0], [[], 0], [[plus()], 1], [[plus(), ended], 1], [[plus(), { ...pro(), status: 'expired' }], 1],
+    [[plus(), pro()], 2], [[plus(), stopped], 2], [[plus(), relogin], 2]]) {
+    assert.equal(cardsInService(cards, Date.now()), n);
+    for (const exclusiveAutoSwitch of [false, true]) assert.equal(autoSwitch({ exclusiveAccounts: cards, exclusiveAutoSwitch }).shown, n > 1);
+  }
+  assert.equal(autoSwitch({ userKind: 'pool', exclusiveAccounts: [plus(), pro()] }).shown, false);
+  const m = autoSwitch({ exclusiveAccounts: [plus()], exclusiveAutoSwitch: true });
+  m.view.exclusiveAccounts.push(pro());
+  assert.ok(m.draw().shown && m.on(), 'the saved value comes back with the second account');
+});
+
+test('automatic switching saves a boolean, reverts a failure and checks what was saved', async () => {
+  const exclusiveAccounts = [plus(), pro()];
+  const m = await autoSwitch({ exclusiveAccounts }).click();
+  assert.deepEqual(calls, [['set_exclusive_auto_switch', { enabled: true }]]);
+  assert.match(m.auto.desc.text, /待核实/);
+  assert.equal(m.refreshed, 1);
+  m.view.exclusiveAutoSwitch = true;
   m.draw();
-  assert.equal(m.find('exclusive-auto'), toggle, 'one switch node across renders');
-  assert.equal(toggle.disabled, false, 'the switch keeps focus during its own write');
+  assert.ok(m.on() && !/待核实/.test(m.auto.desc.text));
+
+  const failed = await autoSwitch({ exclusiveAccounts }, { op: async () => false }).click();
+  assert.ok(!failed.on() && /保存失败/.test(failed.auto.desc.text));
+  failed.user = 'somebody else';
+  assert.doesNotMatch(failed.draw().auto.desc.text, /保存失败/);
+
+  const slow = Promise.withResolvers();
+  const waiting = autoSwitch({ exclusiveAccounts }, { op: () => slow.promise });
+  await waiting.click();
+  waiting.busy = 'exclusive-auto';
+  waiting.draw();
+  assert.ok(waiting.on() && !waiting.auto.control.disabled && /保存中/.test(waiting.auto.desc.text), 'keeps focus and value during its own write');
+  waiting.user = 'somebody else';
+  slow.resolve(true);
+  await settle();
+  assert.equal(waiting.refreshed, 0, 'an answer for the previous user is dropped');
+});
+
+test('automatic switching waits for the network, a sign-in and other operations', () => {
+  const m = autoSwitch({ exclusiveAccounts: [plus(), pro()] });
+  assert.equal(m.auto.control.disabled, false);
+  for (const [on, off] of [[() => { m.online = false; }, () => { m.online = true; }], [() => { m.signin = { phase: 'window' }; }, () => { m.signin = null; }],
+    [() => { m.view.exclusiveSwitching = true; }, () => { m.view.exclusiveSwitching = false; }], [() => { m.busy = 'exclusive-login'; }, () => { m.busy = null; }]]) {
+    on();
+    assert.ok(m.draw().auto.control.disabled && m.shown);
+    off();
+    assert.equal(m.draw().auto.control.disabled, false);
+  }
 });
 
 test('the term follows the server clock', () => {
@@ -468,14 +531,11 @@ test('the card follows the sign-in in its window', async () => {
 
 test('switching by itself signs in to the other cards as well', async () => {
   const other = { ...unseen(), id: 'c', email: 'c@example.test' };
-  const m = mount({ exclusiveAccounts: [{ ...plus(), login: 'device' }, other], installedEmail: 'a@example.test' });
-  await m.click('exclusive-auto');
-  await settle();
-  assert.deepEqual(calls.filter(c => c[0] !== 'exclusive_secret'), [['set_exclusive_auto_switch', { enabled: true }], ['start_card_signin', {}]]);
+  await autoSwitch({ exclusiveAccounts: [{ ...plus(), login: 'device' }, other], installedEmail: 'a@example.test' }).click();
+  assert.deepEqual(calls, [['set_exclusive_auto_switch', { enabled: true }], ['start_card_signin', {}]]);
   calls = [];
-  await mount({ exclusiveAccounts: [{ ...plus(), login: 'device' }], installedEmail: 'a@example.test' }).click('exclusive-auto');
-  await mount({ exclusiveAccounts: [other] }).click('exclusive-auto');
-  await settle();
+  await autoSwitch({ exclusiveAccounts: [{ ...plus(), login: 'device' }, { ...pro(), login: 'device' }], installedEmail: 'a@example.test' }).click();
+  await autoSwitch({ exclusiveAccounts: [{ ...plus(), login: 'device' }, other] }).click();
   assert.ok(!calls.some(c => c[0] === 'start_card_signin'), 'nothing to sign in to, or no card in use yet');
 });
 

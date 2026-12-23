@@ -1,5 +1,5 @@
 // login.js — login window (docs/desktop-ui-design.md §6.3).
-import { reportButton, icon, brand, spinner, call, onWindow, createSession, isMac, installGuards, finishBoot } from './ui.js';
+import { reportButton, icon, brand, spinner, call, onWindow, createSession, installGuards, finishBoot } from './ui.js';
 
 const $ = (id) => document.getElementById(id);
 const form = $('form');
@@ -8,9 +8,8 @@ const pass = $('password');
 const eye = $('eye');
 const errorEl = $('error');
 const submit = $('submit');
-const skip = $('skip');
 
-$('brand').append(brand(24));
+$('brand').append(brand(48));
 eye.append(icon('eye'));
 
 const server = $('server');
@@ -21,17 +20,13 @@ function clearPassword() {
   setReveal(false);
   pass.value = '';
 }
-function displayTarget() {
-  $('target').textContent = '登录至 ' + (server.value.trim() || '（未设置）');
-}
 function render() {
   if (!active) return;
   const snap = session.snap;
-  $('reopen').textContent = '可从' + (isMac() ? '菜单栏' : '系统托盘') + '随时重新打开';
   $('retry').hidden = !session.readError;
   if (session.readError || !snap) {
     submit.disabled = true;
-    $('source').textContent = session.readError || session.coreError || '正在核实…';
+    $('source').textContent = session.readError || session.coreError || '';
     return;
   }
   const key = JSON.stringify([snap.serverUrl, snap.serverEditable, snap.serverSource, snap.enrolled,
@@ -43,15 +38,14 @@ function render() {
     }
     targetKey = key;
     server.value = snap.serverUrl || '';
-    $('address').hidden = !snap.serverEditable;
-    $('address').open = !!snap.serverEditable && !server.value;
+    // The address stays out of sight unless the login cannot do without it.
+    $('address').hidden = !snap.serverEditable || !!server.value && snap.serverSource !== 'unconfirmed';
     if (!touched) user.value = snap.config?.username || '';
-    displayTarget();
   }
-  const source = { bound: '设备已绑定', environment: '环境配置', configured: '本机配置', default: '默认站点',
-    unconfirmed: '请核对站点后登录', unset: '未配置站点' };
-  $('source').textContent = (source[snap.serverSource] || '系统配置') +
-    (snap.serverEditable ? '' : ' · 地址只读，需先解除绑定或联系管理员');
+  // An ordinary site is not worth a line. One that is missing or in doubt and
+  // cannot be changed here is.
+  $('source').textContent = snap.serverEditable ? '' : !snap.serverUrl ? '未配置站点，请联系管理员' :
+    snap.serverSource === 'unconfirmed' ? `请核对站点后登录 · ${snap.serverUrl}` : '';
   if (snap.view.lifecycle?.readOnly) $('source').textContent = snap.view.lifecycle.readOnlyText || '只读模式，暂时无法登录';
   submit.disabled = busy || !!snap.view.lifecycle?.readOnly || (!snap.serverEditable && !snap.serverUrl);
 }
@@ -111,7 +105,7 @@ function clearRound() {
   user.value = server.value = '';
   targetKey = null;
   touched = false;
-  $('target').textContent = '正在核实登录站点…';
+  $('source').textContent = '';
   $('address').hidden = true;
   submit.disabled = true;
 }
@@ -141,7 +135,7 @@ function validAddress(value) {
 
 function fail(message, field) {
   clearPassword();
-  if (field === server) $('address').open = true;
+  if (field === server) $('address').hidden = false;
   setError(message, field);
   if (active && document.hasFocus()) (field || pass).focus();
 }
@@ -153,7 +147,6 @@ async function doLogin() {
   const snap = session.snap;
   if (submit.disabled || !snap) return fail('请先核实登录站点');
   if (snap.serverEditable && !validAddress(serverUrl)) {
-    $('address').open = true;
     return fail('请输入有效的 HTTPS 地址，不含用户信息、查询参数和片段。', server);
   }
   if (!username) return fail('请输入账号', user);
@@ -170,7 +163,10 @@ async function doLogin() {
     if (turn === round && target === targetKey) {
       setBusy(false);
       const message = e.message || '登录失败，请稍后重试。';
-      const field = /网络|连接|超时|断网/.test(message) ? null :
+      const offline = /网络|连接|超时|断网/.test(message);
+      // A wrong address looks like a server that does not answer.
+      if (offline && snap.serverEditable) $('address').hidden = false;
+      const field = offline ? null :
         /地址|端口|站点/.test(message) && snap.serverEditable ? server :
         /密码/.test(message) ? pass : /账号|用户名/.test(message) ? user : null;
       fail(message + (field ? '' : ' 请重新输入密码。'), field);
@@ -203,7 +199,6 @@ form.addEventListener('focusin', e => { if (e.target !== user) touched = true; }
 user.addEventListener('compositionstart', () => { touched = true; });
 server.addEventListener('input', () => {
   clearPassword();
-  displayTarget();
 });
 for (const field of [user, pass, server]) {
   field.addEventListener('input', () => {
@@ -215,7 +210,6 @@ eye.addEventListener('click', () => {
   setReveal(pass.type === 'password');
   pass.focus();
 });
-skip.addEventListener('click', close);
 
 installGuards({ onEscape: close, onCloseShortcut: close });
 window.addEventListener('blur', () => setReveal(false));
@@ -225,7 +219,7 @@ onWindow('ui:hidden', clearRound);
 onWindow('ui:reset', reset);
 onWindow('ui:shown', () => {
   if (!active) reset();
-  if (!busy && !touched) (user.value ? pass : user).focus();
+  if (!busy && !touched) (!$('address').hidden && !server.value ? server : user.value ? pass : user).focus();
   if (!session.snap && session.readError) session.refresh();
 });
 reset();

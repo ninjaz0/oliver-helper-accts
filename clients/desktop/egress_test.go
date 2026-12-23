@@ -64,11 +64,12 @@ func waitNotes(t *testing.T, dir, want string) {
 	}
 }
 
-// The login window explains observation. A user who was signed in before this
-// version existed gets a notice, once.
+// Everyone who is signed in gets the notice once. Signing in does not count as
+// having read it, because the login window says nothing about observation.
 func TestEgressNotice(t *testing.T) {
-	b, core, _ := newTestBridge(t)
-	b.fallback.Dir = t.TempDir()
+	b, _, _ := newTestBridge(t)
+	// On a new computer the directory does not exist yet.
+	b.fallback.Dir = filepath.Join(t.TempDir(), "new")
 	pending := func() bool {
 		t.Helper()
 		s, err := bcall(t, b, "get_desktop_state", "")
@@ -80,21 +81,9 @@ func TestEgressNotice(t *testing.T) {
 	if !pending() {
 		t.Fatal("no notice for a user of an earlier version")
 	}
-	// Windows that are already open look again as soon as somebody is signed
-	// in, which is before the login returns. On a new computer the directory
-	// does not exist yet.
-	b.fallback.Dir = filepath.Join(t.TempDir(), "new")
-	core.hook = func(method string) {
-		if method == "login" && pending() {
-			t.Error("told twice after signing in")
-		}
+	if _, err := bcall(t, b, "login", `{}`); err != nil || !pending() {
+		t.Fatal("a new user is not told", err)
 	}
-	if _, err := bcall(t, b, "login", `{}`); err != nil || pending() {
-		t.Fatal(err)
-	}
-
-	core.hook = nil
-	b.fallback.Dir = t.TempDir()
 	if s, err := bcall(t, b, "ack_egress_notice", ""); err != nil || s.(desktopState).EgressNotice || pending() {
 		t.Fatal("comes back after it was read", err)
 	}

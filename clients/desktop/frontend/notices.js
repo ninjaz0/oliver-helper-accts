@@ -114,7 +114,7 @@ export class NoticeQueue {
     this.local = this.local.filter(local => !list.some(n => n.text === local.text));
     if (opts.egress) {
       list.push({ id: 'egress', priority: 6, tone: 'info', icon: 'info', dismissible: true, actionLabel: '查看说明',
-        text: '从此版本起，服务器可在登录期间记录本机的公网 IP，供管理员查看。' });
+        text: '登录期间，服务器可能记录本机的公网 IP，供管理员查看。' });
     }
     list.push(...this.local);
     if (failure?.text && failure.text !== this.lastErrorDismissed
