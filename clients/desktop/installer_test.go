@@ -64,6 +64,9 @@ func fakeInstaller(dir string) installer {
 			return 0, err
 		}
 		in.find = func(app string) (pids []int) {
+			if os.Getenv("ACCTS_TEST_UNNAMED") == "blind" {
+				return nil
+			}
 			if runtime.GOOS == "darwin" {
 				return listed(app)
 			}
@@ -451,6 +454,23 @@ func TestInstallerGoesBack(t *testing.T) {
 func TestInstallerFindsTheProcessItself(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows names it")
+	}
+	// Where nobody may look at processes, as in some sandboxes, the time runs out
+	// instead. The old program comes back all the same.
+	t.Run("cannot look", func(t *testing.T) {
+		t.Setenv("ACCTS_TEST_UNNAMED", "blind")
+		f := newUpdateFixture(t, "crashes")
+		f.update()
+		f.until("700 starts trial=false report=false last=undone")
+		f.installed(700)
+		if n := agent.ReadUpdateNotes(f.dir); n.Last == nil || !strings.Contains(n.Last.Reason, "没有按时") {
+			t.Fatalf("%+v", n.Last)
+		}
+	})
+	if runtime.GOOS == "darwin" {
+		if out, err := exec.Command("ps", "-axo", "pid=,comm=").CombinedOutput(); err != nil {
+			t.Skipf("ps does not work here, so there is nothing to find: %v %s", err, out)
+		}
 	}
 	t.Setenv("ACCTS_TEST_UNNAMED", "1")
 	for does, why := range map[string]string{"crashes": "意外退出", "crashes before health": "意外退出", "hangs": "没有按时"} {
