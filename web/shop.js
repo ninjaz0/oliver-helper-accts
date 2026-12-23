@@ -262,8 +262,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     open(p.effect === 'exclusive_renew' ? '续费' : '确认购买', `<form class="form-stack" id="buy-form">
       <div><strong>${esc(p.name)}</strong><div class="cell-sub">${esc(productTerms(p))}</div></div>
       ${choices.length ? `<div class="field"><label class="field__label" for="buy-parent">续费的账号</label><select class="select" id="buy-parent">${choices.map(o =>
-        `<option value="${esc(o.id)}" ${o.id === parent ? 'selected' : ''}>${esc(o.cardEmail || o.name)} · ${esc(fmtDateTime(o.endsAt))} 到期</option>`).join('')}</select>
-        <span class="field__hint">到期时换成新账号，原账号里的对话不会转过去。</span></div>` : ''}
+        `<option value="${esc(o.id)}" ${o.id === parent ? 'selected' : ''}>${esc(o.cardEmail || o.name)} · ${esc(fmtDateTime(o.endsAt))} 到期</option>`).join('')}</select></div>` : ''}
       <dl class="shop-sum"><div><dt>价格</dt><dd class="num">${yuan(p.price)}</dd></div><div><dt>账户余额</dt><dd class="num">${yuan(have)}</dd></div>
         <div><dt>${pay ? '支付宝支付' : short > 0 ? '还差' : '付款后余额'}</dt><dd class="num">${yuan(pay || Math.abs(short))}</dd></div></dl>
       ${pay ? `<p class="field__hint">付款后自动下单。${pay > short ? `单笔最低支付 ${yuan(pay)}，多出的 ${yuan(pay - short)} 留在余额。` : ''}无法下单时，款项留在余额。</p>` : ''}
