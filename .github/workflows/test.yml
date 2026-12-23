@@ -89,6 +89,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go build -ldflags "-H=windowsgui" -o "$env:RUNNER_TEMP\OliverACCTS.exe" .
 
+      # Trial versions of the real client replace each other while they run. The
+      # last one does not start and has to be undone.
+      - name: Rehearse an update (Windows)
+        if: runner.os == 'Windows' && !cancelled()
+        shell: pwsh
+        run: |
+          $drill = Join-Path $env:RUNNER_TEMP 'drill'
+          $env:WINDOWS = 'only'
+          & 'C:\Program Files\Git\bin\bash.exe' cmd/accts-drill/drill.sh build ($drill -replace '\\', '/')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./cmd/accts-drill/windows-check.ps1 -Dir $drill
+          exit $LASTEXITCODE
+
   cross-vet:
     runs-on: macos-latest
     steps:

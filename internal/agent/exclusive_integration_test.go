@@ -24,6 +24,9 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
+// gatewayConfig changes the server of the next gateway.
+var gatewayConfig func(*server.Config)
+
 type exclusiveGateway struct {
 	server         *httptest.Server
 	db             *store.Store
@@ -190,7 +193,11 @@ func newIdleGateway(t *testing.T, cards ...string) (*exclusiveGateway, []string)
 	t.Cleanup(oa.CloseIdleConnections)
 	h := hub.New()
 	g.sched = scheduler.New(db, oa, h, scheduler.DefaultConfig())
-	srv := server.New(db, oa, g.sched, h, server.Config{AdminKey: "admin-fixture-12345678901234567"})
+	cfg := server.Config{AdminKey: "admin-fixture-12345678901234567"}
+	if gatewayConfig != nil {
+		gatewayConfig(&cfg)
+	}
+	srv := server.New(db, oa, g.sched, h, cfg)
 	handler := srv.Handler()
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if gate := g.hold.Load(); gate != nil && r.URL.Path == "/agent/v2/stream" {

@@ -2,6 +2,9 @@ package agent_test
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -12,6 +15,8 @@ import (
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
+	"github.com/ninjaz0/oliver-helper-accts/internal/server"
+	"github.com/ninjaz0/oliver-helper-accts/internal/update"
 )
 
 // updating is a computer whose program is replaced while ChatGPT runs.
@@ -356,4 +361,67 @@ func TestLegacyClientIsToldToUpdate(t *testing.T) {
 	}
 	u.must(u.db.BlockLegacyClients(false, "platform"))
 	u.online()
+}
+
+// The real server and the real client agree on every step of a push.
+func TestPushReachesTheComputer(t *testing.T) {
+	releases := t.TempDir()
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	keys := []update.ReleaseKey{{Name: "main", Public: pub}}
+	gatewayConfig = func(c *server.Config) { c.ReleasesDir, c.ReleaseKeys = releases, keys }
+	defer func() { gatewayConfig = nil }()
+
+	blob := []byte("a compressed program")
+	sum := hexSHA(blob)
+	r := update.Release{Product: update.Product, Version: "0.7.1", Build: 701, PublishedAt: "2026-12-24T00:00:00Z", Windows: map[string]*update.BundleRelease{"amd64": {Files: []update.FileArtifact{{
+		Path: update.WindowsProgram, SHA256: hexSHA([]byte("program")), Size: 7, Mode: 0o755, GzURL: "/downloads/files/" + sum + ".gz", GzSHA256: sum, GzSize: int64(len(blob))}}}}}
+	payload, _ := json.Marshal(r)
+	signed, err := update.SignRelease(payload, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for p, data := range map[string][]byte{"files/" + sum + ".gz": blob, "signed/701.json": signed} {
+		p = filepath.Join(releases, p)
+		_ = os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := os.WriteFile(p, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	u := newUpdating(t, "background")
+	src, err := agent.SourceWithKeys(u.dir, keys)
+	u.must(err)
+	defer src.Close()
+	if p, err := src.Policy(t.Context()); err != nil || p.Build != 0 {
+		t.Fatal(p, err)
+	}
+	u.must(u.db.SetClientTesters([]string{u.tenant}, "platform"))
+	u.must(u.db.PushClientTest(701, "0.7.1", "platform"))
+	u.until("the computer does not hear about it", func() bool {
+		p := u.core.Snapshot().ClientUpdate
+		return p != nil && *p == agent.UpdatePolicy{Build: 701, Required: true, Spread: 600}
+	})
+	got, err := src.Release(t.Context(), 701)
+	if err != nil || got.Version != "0.7.1" {
+		t.Fatal(got, err)
+	}
+	if _, err := src.Release(t.Context(), 702); !errors.Is(err, agent.ErrUpdateServer) {
+		t.Fatal(err)
+	}
+
+	// The next program tells how it went, once.
+	u.must(agent.UpdateNotes{Last: &agent.UpdateOutcome{Result: "updated", From: 700, Build: 701, At: time.Now()}}.Save(u.dir))
+	u.until("the server does not hear about it", func() bool {
+		d, err := u.db.ClientDevice(u.core.Snapshot().Config.DeviceID)
+		return err == nil && d.Result == "updated" && d.ResultBuild == 701 && d.Build == 700
+	})
+	u.must(u.db.PushClientAll(701, "0.7.1", "platform"))
+	if p, err := src.Policy(t.Context()); err != nil || p.Build != 701 || !p.Required {
+		t.Fatal(p, err)
+	}
+}
+
+func hexSHA(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
 }
