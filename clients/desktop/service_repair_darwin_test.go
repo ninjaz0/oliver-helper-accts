@@ -12,12 +12,16 @@ import (
 )
 
 // macService behaves like SMAppService on macOS 27.2.1: after the application was
-// replaced, a registration starts nothing until the last one has been forgotten.
+// replaced, the system refuses to start the program every ten seconds, here a
+// fraction of that. The registration after the second refusal works. To
+// unregister before it makes the system count again.
 type macService struct {
 	fakeService
 	t     *testing.T
 	dir   string
 	stale bool // the system remembers another program
+	since time.Time
+	mute  bool // launchctl says nothing that anybody understands
 	dead  bool // nothing helps
 	stop  func()
 }
@@ -27,7 +31,7 @@ func (m *macService) register() error {
 	if m.state == "requiresApproval" {
 		return nil
 	}
-	m.state = "enabled"
+	m.state, m.since = "enabled", time.Now()
 	if !m.stale && !m.dead && m.stop == nil {
 		_, cancel, done := localServer(m.t, m.dir, "background")
 		m.stop = func() { cancel(); <-done; m.stop = nil }
@@ -35,9 +39,28 @@ func (m *macService) register() error {
 	return nil
 }
 
+const refuseEvery = 700 * time.Millisecond
+
+func (m *macService) refused() int {
+	if m.state != "enabled" || !m.stale && !m.dead {
+		return 0
+	}
+	return 1 + int(time.Since(m.since)/refuseEvery)
+}
+
+func (m *macService) refusals() int {
+	if m.mute {
+		return 0
+	}
+	return m.refused()
+}
+
 func (m *macService) forget() error {
 	m.forgets++
-	m.state, m.stale = "notRegistered", false
+	if m.refused() >= 2 {
+		m.stale = false
+	}
+	m.state = "notRegistered"
 	if m.stop != nil {
 		m.stop()
 	}
@@ -52,6 +75,9 @@ func withBuild(t *testing.T, build string) {
 
 func repairHost(t *testing.T, state string) (*macHost, *macService) {
 	withBuild(t, "701")
+	old := serviceTries
+	serviceTries = []time.Duration{2 * time.Second, 2500 * time.Millisecond, 3 * time.Second}
+	t.Cleanup(func() { serviceTries = old })
 	m := &macService{t: t, dir: t.TempDir()}
 	m.state = state
 	h := testHost(m.dir, m)
@@ -61,17 +87,27 @@ func repairHost(t *testing.T, state string) (*macHost, *macService) {
 }
 
 func TestServiceStartsAfterTheApplicationWasReplaced(t *testing.T) {
-	h, m := repairHost(t, "notRegistered")
-	m.stale = true
-	h.resumeAfterUpdate(true)
-	began := time.Now()
-	h.afterUpdate(t.Context())
-	if h.client == nil || h.client.hello.Build != "701" || m.forgets != 1 || m.registrations != 2 || !h.background().Connected {
-		t.Fatalf("forgotten %d, registered %d: %+v", m.forgets, m.registrations, h.background())
+	for _, mute := range []bool{false, true} {
+		h, m := repairHost(t, "notRegistered")
+		m.stale, m.mute = true, mute
+		h.resumeAfterUpdate(true)
+		h.afterUpdate(t.Context())
+		if h.client == nil || h.client.hello.Build != "701" || m.forgets != 1 || m.registrations != 2 || !h.background().Connected {
+			t.Fatalf("mute %v, forgotten %d, registered %d: %+v", mute, m.forgets, m.registrations, h.background())
+		}
 	}
-	// It has to be quicker than the ticket of the update.
-	if took := time.Since(began); took > 10*time.Second {
-		t.Fatal(took)
+}
+
+func TestCountRefusals(t *testing.T) {
+	refused := "gui/501/x = {\n\tstate = spawn scheduled\n\truns = 2\n\tlast exit code = 78: EX_CONFIG\n\tproperties = needs LWCR update\n}"
+	for text, want := range map[string]int{refused: 2, strings.Replace(refused, "78: EX_CONFIG", "1", 1): 0, "": 0, "runs = 7": 0,
+		"\truns = 1\n\tlast exit code = (never exited)": 0} {
+		if got := countRefusals(text); got != want {
+			t.Fatalf("%q: %d", text, got)
+		}
+	}
+	if serviceTries[0] < 10*time.Second+serviceSettle {
+		t.Fatal("gives up before the second refusal")
 	}
 }
 
@@ -87,7 +123,7 @@ func TestServiceThatDoesNotStartIsReported(t *testing.T) {
 		h.reconnect(t.Context())
 		h.repairService(t.Context(), now.Add(time.Duration(i+1)*(serviceRepairWait+time.Minute)))
 	}
-	if m.forgets != 2*serviceRepairs {
+	if m.forgets != len(serviceTries)*serviceRepairs {
 		t.Fatalf("%d attempts", m.forgets)
 	}
 	if bg := h.background(); !bg.RestoreFailed || bg.StatusText != errServiceStart.Error() || bg.Connected {
@@ -141,7 +177,7 @@ func TestServiceOfTheLastVersionIsReplaced(t *testing.T) {
 	hosting.DesktopRunning = false
 	h.publish(pushEvent{"snapshot", hosting})
 	h.repairService(t.Context(), time.Now())
-	if bg := h.background(); m.forgets != 1 || bg.Outdated || !bg.Connected || h.client.hello.Build != "701" {
+	if bg := h.background(); m.forgets != 2 || bg.Outdated || !bg.Connected || h.client.hello.Build != "701" {
 		t.Fatalf("%d %+v", m.forgets, bg)
 	}
 }
@@ -203,7 +239,7 @@ func TestMacHandOver(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer release()
-		ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 		defer cancel()
 		if err := h.handOver(ctx, record(m.dir), false); err == nil {
 			t.Fatal("handed over a state in use")

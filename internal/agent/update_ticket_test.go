@@ -192,6 +192,33 @@ func TestUpdateLeavesChatGPTAlone(t *testing.T) {
 	}
 }
 
+// The background service does not come up after the update. The shell goes on with
+// the login by itself instead.
+func TestUpdateGoesOnInASession(t *testing.T) {
+	u := newUpdating(t, "background")
+	quits, opened := u.app.quits.Load(), u.app.opens.Load()
+	u.handOver()
+	u.end()
+	if !agent.PendingHosting(u.dir) || agent.PendingSession(u.dir) {
+		t.Fatal("the shell does not learn that something is hosted")
+	}
+	u.must(agent.ClearUpdateRecord(u.dir))
+	u.mode = "session"
+	u.boot("701")
+	if !u.installed("one") {
+		t.Fatal("the login is gone")
+	}
+	agent.AttachSessionParent(u.core)
+	agent.ContinueResumed(u.core)
+	u.online()
+	if !u.installed("one") || u.app.quits.Load() != quits || u.app.opens.Load() != opened {
+		t.Fatal("ChatGPT was interrupted")
+	}
+	if l := u.core.Snapshot().Lifecycle; l.Intent != "auto" {
+		t.Fatal("the choice of the person has changed", l.Intent)
+	}
+}
+
 // Whatever does not match the ticket leads to the recovery after a crash: the
 // login goes back, and hosting continues only after the server has agreed.
 func TestUpdateTicketRefused(t *testing.T) {

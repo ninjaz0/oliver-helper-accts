@@ -79,10 +79,15 @@ func takeTicket(dir string) *updateTicket {
 
 // PendingSession tells the shell for macOS whether the update interrupted a
 // session that only the shell can start again. It does not use the ticket up.
-func PendingSession(dir string) bool {
+func PendingSession(dir string) bool { return pendingTicket(dir, "session") }
+
+// PendingHosting reports the same for hosting of any kind.
+func PendingHosting(dir string) bool { return pendingTicket(dir, "") }
+
+func pendingTicket(dir, mode string) bool {
 	raw, err := readOptionalFile(ticketPath(dir))
 	var t updateTicket
-	return err == nil && raw != nil && json.Unmarshal(raw, &t) == nil && t.Format == ticketFormat && t.HostMode == "session"
+	return err == nil && raw != nil && json.Unmarshal(raw, &t) == nil && t.Format == ticketFormat && (mode == "" || t.HostMode == mode)
 }
 
 type prepareUpdateParams struct {
@@ -251,7 +256,10 @@ func (c *Core) resumeUpdate(t *updateTicket, d *Daemon) bool {
 	}
 	remaining := time.Duration(t.ConfirmedFor) - max(elapsed, wall)
 	build, _ := strconv.Atoi(Build)
-	if remaining <= 0 || build <= 0 || !slices.Contains(t.Builds[:], build) || t.HostMode != c.HostMode {
+	// A session may go on with what a background service hosted that does not
+	// come up any more, but not the other way round.
+	mode := t.HostMode == c.HostMode || t.HostMode == "background" && c.HostMode == "session"
+	if remaining <= 0 || build <= 0 || !slices.Contains(t.Builds[:], build) || !mode {
 		return false
 	}
 	c.mu.Lock()

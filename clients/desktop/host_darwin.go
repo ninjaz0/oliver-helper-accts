@@ -5,10 +5,12 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +25,9 @@ type serviceManager interface {
 	// forget unregisters and waits until the system has done it. Only a
 	// registration after that starts another program than the last one.
 	forget() error
+	// refusals counts how often the system has refused to start the program
+	// since the registration, 0 if it does not say so.
+	refusals() int
 	settings() error
 }
 type systemService struct{}
@@ -73,6 +78,32 @@ func (systemService) forget() error {
 		return errors.New("系统没有确认注销后台服务")
 	}
 	return nil
+}
+func (systemService) refusals() int {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/bin/launchctl", "print", fmt.Sprintf("gui/%d/%s.agent", os.Getuid(), agent.BundleID)).Output()
+	if err != nil {
+		return 0
+	}
+	return countRefusals(string(out))
+}
+
+// countRefusals reads what launchctl prints about a service. The text is not
+// meant for programs, so nothing but the speed of a repair depends on it.
+func countRefusals(text string) int {
+	runs, refused := 0, false
+	for l := range strings.Lines(text) {
+		l = strings.TrimSpace(l)
+		if n, ok := strings.CutPrefix(l, "runs = "); ok {
+			runs, _ = strconv.Atoi(n)
+		}
+		refused = refused || strings.HasPrefix(l, "last exit code = 78")
+	}
+	if !refused {
+		return 0
+	}
+	return runs
 }
 func (s systemService) settings() error {
 	if s.status() == "unsupported" || nativeService(3) != 1 {

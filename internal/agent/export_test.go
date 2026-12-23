@@ -23,6 +23,9 @@ func SignsIn(c *Core, begin func() (*codexlogin.Attempt, error)) (undo func()) {
 	return func() { signsInHere = false }
 }
 
+// ContinueResumed is what follows when the shell of a session has connected.
+func ContinueResumed(c *Core) { c.continueResumed() }
+
 // Uptime replaces the clock that starts over with the computer.
 func Uptime(c *Core, f func() time.Duration) { c.uptime = f }
 

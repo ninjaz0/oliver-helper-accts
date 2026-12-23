@@ -13,22 +13,29 @@ import (
 // macOS ties a registered background service to the exact program that was
 // installed at that time. Once the application is replaced, by an update or by
 // hand, the service still counts as enabled, but the system refuses to start it
-// ("needs LWCR update", exit code 78). Registering again does not help, nor does
-// a certificate of our own. Only a registration after the last one has been
-// forgotten does, and the new program has to do it. Tried on macOS 27.2.1, see
+// ("needs LWCR update", exit code 78). It learns about the new program only when
+// it has refused it twice, ten seconds apart, and uses that for the registration
+// after this one. To unregister before the second refusal starts all over again,
+// however long one waits then. Tried on macOS 27.2.1, see
 // docs/auto-update/README.md.
 
 const (
-	serviceStartWait  = 3 * time.Second // from the registration to the first answer
+	serviceRefusals   = 2               // after which the system knows the new program
+	serviceSettle     = time.Second     // to write that down
 	serviceSilence    = 8 * time.Second // of an enabled service before it counts as broken
 	serviceRepairs    = 3
 	serviceRepairWait = 5 * time.Minute
 )
 
+// How long a registration may take to bring the service up, one after the other.
+// The first is longer than two refusals, also if nobody can count them.
+var serviceTries = []time.Duration{15 * time.Second, 20 * time.Second, 25 * time.Second}
+
 var errServiceStart = errors.New("后台没有启动，请在设置中重新开启后台托管")
 
 // startService registers the service if necessary and does not believe it before
-// the program of this very build answers.
+// the program of this very build answers. After a replacement that takes about
+// twelve seconds. The login that an update left is good for longer.
 func (h *macHost) startService(ctx context.Context) error {
 	for try := 0; ; try++ {
 		if h.service.status() != "enabled" {
@@ -39,26 +46,52 @@ func (h *macHost) startService(ctx context.Context) error {
 		if h.service.status() == "requiresApproval" {
 			return nil // The person has turned it off. Only they may turn it on.
 		}
-		if err := h.awaitService(ctx); err == nil {
+		if err := h.awaitService(ctx, serviceTries[try]); err == nil {
 			return nil
 		} else if !errors.Is(err, agent.ErrCoreNotReady) {
 			return err
 		}
-		if try == 1 {
+		if try == len(serviceTries)-1 {
 			return errServiceStart
 		}
-		h.detach()
-		if err := h.service.forget(); err != nil {
+		if err := h.forgetService(ctx); err != nil {
 			return err
 		}
 	}
 }
 
-// awaitService connects to the service of this build.
-func (h *macHost) awaitService(ctx context.Context) error {
-	wait, cancel := context.WithTimeout(ctx, serviceStartWait)
+// forgetService unregisters the service and waits for the end of its process,
+// which may take a login back first. The next one could not begin before.
+func (h *macHost) forgetService(ctx context.Context) error {
+	h.detach()
+	if err := h.service.forget(); err != nil {
+		return err
+	}
+	limit := 35 * time.Second
+	if end, ok := ctx.Deadline(); ok {
+		limit = min(limit, time.Until(end))
+	}
+	unlock, err := newInstaller(h.dir).lock(limit)
+	if err != nil {
+		return err
+	}
+	unlock()
+	return nil
+}
+
+// awaitService connects to the service of this build. It gives up early once the
+// system has refused to start it often enough.
+func (h *macHost) awaitService(ctx context.Context, limit time.Duration) error {
+	wait, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	for {
+	for looked := time.Now(); ; {
+		if time.Since(looked) > 500*time.Millisecond {
+			looked = time.Now()
+			if h.client == nil && h.service.refusals() >= serviceRefusals {
+				time.Sleep(serviceSettle)
+				return agent.ErrCoreNotReady
+			}
+		}
 		if h.client == nil {
 			if err := h.attach(wait, 0); err != nil && !errors.Is(err, agent.ErrCoreNotReady) && wait.Err() == nil {
 				return err
@@ -121,10 +154,9 @@ func (h *macHost) repairService(ctx context.Context, now time.Time) {
 	}
 	h.nextRepair = now.Add(serviceRepairWait)
 	h.repairs++
-	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 100*time.Second)
 	defer cancel()
-	h.detach()
-	err := h.service.forget()
+	err := h.forgetService(ctx)
 	if err == nil {
 		err = h.startService(ctx)
 	}
@@ -158,7 +190,7 @@ func (h *macHost) resumeAfterUpdate(service bool) { h.restore = service }
 // afterUpdate brings back what the last program was doing. The ticket that it
 // left lets hosting go on without a word to ChatGPT, but not for long.
 func (h *macHost) afterUpdate(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 100*time.Second)
 	defer cancel()
 	if h.restore {
 		h.restore = false
@@ -168,6 +200,14 @@ func (h *macHost) afterUpdate(ctx context.Context) {
 		if err := h.startService(ctx); err != nil {
 			_ = agent.ProcessLog(h.dir, "desktop").Line("WARN", "service", "after the update "+err.Error())
 			h.restoreFailed = true
+			// The login must not stay without anybody who looks after it. This
+			// program does until it ends. The service is registered and gets its
+			// next chance then.
+			if agent.PendingHosting(h.dir) {
+				if err := h.startSession(ctx); err != nil {
+					_ = agent.ProcessLog(h.dir, "desktop").Line("WARN", "session", "instead of the service "+err.Error())
+				}
+			}
 		}
 		h.refresh()
 		return
@@ -235,7 +275,7 @@ func (h *macHost) handOver(ctx context.Context, r agent.UpdateRecord, force bool
 		return fail(errHandoff)
 	}
 	in := newInstaller(h.dir)
-	unlock, err := in.lock(8 * time.Second)
+	unlock, err := in.lock(35 * time.Second)
 	if err != nil {
 		return fail(err)
 	}

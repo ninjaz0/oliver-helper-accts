@@ -24,6 +24,7 @@ type fakeService struct {
 
 func (f *fakeService) status() string  { return f.state }
 func (f *fakeService) settings() error { return nil }
+func (f *fakeService) refusals() int   { return 0 }
 func (f *fakeService) register() error {
 	f.registrations++
 	f.state = "enabled"
