@@ -47,11 +47,12 @@ func (a *simulatedApp) Relaunch(apps []agent.DesktopApp) error {
 	if len(apps) != 1 || apps[0].Path != "/Applications/ChatGPT.app" {
 		return errors.New("wrong app")
 	}
-	a.opens.Add(1)
 	if a.failOpen.Load() {
+		a.opens.Add(1)
 		return errors.New("launch failed")
 	}
 	a.running.Store(true)
+	a.opens.Add(1) // last, a test that sees it may already close the app again
 	return nil
 }
 
