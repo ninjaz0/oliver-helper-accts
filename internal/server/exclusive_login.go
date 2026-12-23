@@ -186,7 +186,7 @@ func (s *Server) handleLoginResult(w http.ResponseWriter, r *http.Request) {
 	if body.Fault == "" {
 		in := body.input()
 		in.PasswordRefused = body.PasswordRefused
-		err := s.store.SaveDeviceLogin(d.TenantID, d.ID, body.ID, in)
+		err := s.store.SaveDeviceLogin(d.TenantID, d.ID, body.ID, body.Flow, in)
 		if err == nil {
 			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 			return
@@ -265,13 +265,14 @@ func (s *Server) handleExclusiveQuota(w http.ResponseWriter, r *http.Request) {
 		Plan    string              `json:"plan"`
 		Quota   store.QuotaSnapshot `json:"quota"`
 		Problem string              `json:"problem"`
-		ReadAt  int64               `json:"readAt"` // by the server's clock
+		ReadAt  int64               `json:"readAt"` // by the server's clock, in milliseconds
 	}
 	d, ok := s.agentExclusiveCard(w, r, &body, &body.ID)
 	if !ok || !s.admit(w, "上报过于频繁，请稍后再试", usageQuota{"exclusive-quota:" + d.ID, 60, time.Minute}) {
 		return
 	}
-	suspicious, err := s.store.SaveDeviceQuota(d.TenantID, d.ID, body.ID, body.Plan, body.Quota, body.Problem, body.ReadAt)
+	body.Quota.ReadAt = body.ReadAt
+	suspicious, err := s.store.SaveDeviceQuota(d.TenantID, d.ID, body.ID, body.Plan, body.Quota, body.Problem)
 	if err != nil {
 		writeStoreErr(w, err)
 		return

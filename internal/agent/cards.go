@@ -531,7 +531,7 @@ func (k *cardKeeper) readQuota(ctx context.Context, l cardLogin) (err error) {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	body := map[string]any{"id": l.CardID, "plan": res.PlanType, "quota": res.Quota, "readAt": readAt.Unix()}
+	body := map[string]any{"id": l.CardID, "plan": res.PlanType, "quota": res.Quota, "readAt": readAt.UnixMilli()}
 	if err != nil {
 		body["problem"] = "额度暂时读取失败，请稍后重试"
 	}

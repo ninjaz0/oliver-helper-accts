@@ -345,6 +345,8 @@ CREATE TABLE IF NOT EXISTS exclusive_accounts (
     checked_at INTEGER NOT NULL DEFAULT 0,
     -- When a card in use has to be read again because it runs out. 0 for the usual time.
     quota_due_at INTEGER NOT NULL DEFAULT 0,
+    -- When the last check began, in milliseconds. Checks can end in another order.
+    quota_read_ms INTEGER NOT NULL DEFAULT 0,
     -- Service starts at delivery. Until then ends_at is a far-future placeholder.
     service_days INTEGER NOT NULL DEFAULT 28 CHECK(service_days>0),
     service_started_at INTEGER NOT NULL DEFAULT 0,

@@ -448,8 +448,8 @@ test('a stale zero and a partial Plus sample are marked for verification', () =>
 
 test('a used-up card that needs a sign-in can be signed in to', () => {
   const quota = [{ seconds: 18000, remaining: 0 }, { seconds: 604800, remaining: 40 }];
-  for (const [login, disabled] of [['broken', false], ['required', false], ['device', true]]) {
-    const m = mount({ exclusiveAccounts: [{ ...plus(), login, quota }] });
+  for (const [login, disabled] of [['broken', false], ['required', false], ['server', false], ['device', true]]) {
+    const m = mount({ exclusiveClientLogin: true, exclusiveAccounts: [{ ...plus(), login, quota }] });
     assert.equal(!!m.find('xc:login').disabled, disabled, login);
   }
 });
