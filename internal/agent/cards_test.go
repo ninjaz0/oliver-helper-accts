@@ -137,6 +137,7 @@ type signinGateway struct {
 	person chan vault.TokenBundle // what somebody did on OpenAI's page
 	skew   atomic.Int64           // of the computer's clock
 	cut    atomic.Bool            // no way to the server
+	busy   atomic.Int32           // requests that the server works on
 	begun  atomic.Int32
 	ended  atomic.Int32
 }
@@ -152,6 +153,8 @@ func newSigninGateway(t *testing.T) *signinGateway {
 	t.Cleanup(agent.SignsIn(g.core, g.page))
 	inner := g.server.Config.Handler
 	g.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.busy.Add(1)
+		defer g.busy.Add(-1)
 		if g.cut.Load() {
 			panic(http.ErrAbortHandler)
 		}
@@ -419,7 +422,9 @@ func TestOwnLoginRenewedByTheServer(t *testing.T) {
 	g.server.CloseClientConnections()
 	away := int64(11 * 24 * time.Hour)
 	g.skew.Store(away)
-	g.until("still installed", func() bool { return !g.installed("one") && !g.hub.IsOnline(g.device()) })
+	// A request that came in before the cut still counts as contact, at the time
+	// when the server is done with it.
+	g.until("still installed", func() bool { return !g.installed("one") && g.busy.Load() == 0 })
 	g.offset.Store(away) // the server heard from it 11 days ago
 	own, err := g.db.OwnLogins(id)
 	g.must(err)
