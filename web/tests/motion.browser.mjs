@@ -303,3 +303,29 @@ test('inserting a long list does not force layout for every row', async () => {
   });
   assert.ok(reads < 10, String(reads));
 });
+
+test('the portal respects reduced motion when navigating to a narrow wallet', async () => {
+  await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'dark' });
+  await page.setViewportSize({ width: 320, height: 650 });
+  await page.route('https://motion.test/portal', async route => route.fulfill({
+    contentType: 'text/html', body: await readFile(new URL('../index.html', import.meta.url)),
+  }));
+  const wallet = { cash: 10000, bonus: 0 };
+  await page.route('https://motion.test/api/**', route => {
+    const path = new URL(route.request().url()).pathname;
+    const json = path === '/api/state' ? { role: 'tenant', tenantId: 'example', serverTime: new Date().toISOString(),
+      tenants: [{ id: 'example', name: '用户', userKind: 'exclusive' }], devices: [], grants: [], accounts: [], exclusiveAccounts: [] }
+      : { orders: [], topups: [], entries: [], wallet, products: [], summary: {}, daily: [], breakdown: [], canTopup: true, topupMin: 100, topupMax: 200000 };
+    return route.fulfill({ json });
+  });
+  await page.goto('https://motion.test/portal');
+  await page.waitForSelector('#portal-nav', { timeout: 2500 });
+  await page.evaluate(() => {
+    const nav = document.querySelector('#portal-nav');
+    nav.scrollTo = ({ behavior }) => { window.behavior = behavior; };
+  });
+  await page.locator('button[data-view="wallet"]').click({ timeout: 2500 });
+  await page.waitForSelector('#topup-form', { timeout: 2500 });
+  assert.equal(await page.evaluate(() => window.behavior), 'auto');
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+});

@@ -2,9 +2,9 @@
 // Every user-visible business string comes from Go (view.go / update_state); this
 // module only maps fields to components (docs/desktop-ui-design.md §0.1).
 import { Call, Clipboard, Events } from '/wails/runtime.js';
-import { carry, enter, pop, refresh } from './motion.js';
+import { carry, enter, pop, refresh, still } from './motion.js';
 
-export { carry, enter, pop, refresh };
+export { carry, enter, pop, refresh, still };
 
 const BRIDGE = 'main.Bridge.Call';
 const SVGNS = 'http://www.w3.org/2000/svg';
