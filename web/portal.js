@@ -17,7 +17,7 @@ import {
   USAGE_TZ, usageRange, usageTotals, fmtExactInt, fmtRatio,
   renderUsageTrendChart, fmtPlan, toEpochMs,
 } from './format.js';
-import { enter, morph, refresh, startMotion } from './motion.js';
+import { enter, morph, refresh, startMotion, still } from './motion.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const state = { epoch: 0, snap: null, selectedTenantId: '', context: null, scope: null };
@@ -151,7 +151,7 @@ function setPage(page) {
     btn.classList.toggle('is-active', on);
     if (on) btn.setAttribute('aria-current', 'page'); else btn.removeAttribute('aria-current');
     // The row scrolls sideways on a phone.
-    if (on) nav.scrollTo?.({ left: btn.offsetLeft - 80, behavior: side ? 'smooth' : 'auto' });
+    if (on) nav.scrollTo?.({ left: btn.offsetLeft - 80, behavior: side && !still() ? 'smooth' : 'auto' });
   }
   $('#portal-service').hidden = page !== 'service';
   $('#portal-shop').hidden = page === 'service';

@@ -92,8 +92,11 @@ const loading = h('div', { class: 'pop-loading', 'aria-label': '正在加载' },
 // ---------- rendering ----------
 
 function render() {
-  if (pressing(render)) return;
   const snap = session.snap;
+  if (pressing(render)) {
+    exclusive.checkAccess(snap?.enrolled && S.identity === identityKey(snap) ? session.view : null, S.busy);
+    return;
+  }
   const v = session.view;
   const lc = lifecycleOf(v);
   const ro = isReadOnly(v);

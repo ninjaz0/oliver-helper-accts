@@ -137,14 +137,16 @@ export async function ordersWith(status, opts) {
  */
 export function createShop({ root, open, modal, toast, refresh, now, go }) {
   const requests = createLatestRequest();
-  let view = '', shop, orders = [], orderNext = 0, wanted, timer, watching, draws = 0;
+  let view = '', shop, orders = [], orderNext = 0, wanted, timer, watching, draws = 0, session = 0;
   const seen = new Map(); // what each view showed last, until the session ends
   const $ = sel => root.querySelector(sel);
   const panel = (title, body, extra = '') => `<section class="panel" data-key="${title}"><div class="panel__head"><h2 class="panel__title">${title}</h2>${extra}</div>${body}</section>`;
 
   function paint(html) {
     draws++;
-    seen.set(view, html);
+    // A cached button must look up its own order and cursor, even if a
+    // different tab has loaded another subset of orders in the meantime.
+    seen.set(view, { html, shop, orders, orderNext });
     if (root.dataset.view === view) morph(root, html);
     else { root.dataset.view = view; root.innerHTML = html; }
   }
@@ -154,9 +156,13 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
   async function load(name, read, draw) {
     const task = requests.next(name);
     if (root.dataset.view !== name) {
-      const html = seen.get(name);
-      if (html) root.dataset.view = name; else delete root.dataset.view;
-      root.innerHTML = html || '<section class="panel empty is-late" role="status">载入中…</section>';
+      const cached = seen.get(name);
+      if (cached) {
+        ({ shop, orders, orderNext } = cached);
+        root.dataset.view = name;
+      } else delete root.dataset.view;
+      root.innerHTML = cached?.html || '<section class="panel empty is-late" role="status">载入中…</section>';
+      if (name === 'wallet') watching = $('[data-check-topup]')?.dataset.checkTopup;
     }
     try {
       const data = await read(task);
@@ -201,8 +207,9 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
           return `<tr data-key="${esc(t.no)}"><td class="num muted">${esc(fmtDateTime(t.createdAt))}</td><td class="num">${yuan(t.amount)}</td><td><span class="badge badge--${tone}">${label}</span>${t.purchase ? `<div class="cell-sub">${esc(purchaseNote(t))}</div>` : ''}</td><td class="mono">${esc(t.no)}</td></tr>`;
         }).join('')}</tbody></table></div>`) : '') +
         panel('余额流水', `<div id="wallet-entries">${entriesTable(w.entries)}</div>${w.entries.length === 50 ? `<div class="shop-more"><button type="button" class="btn btn--sm" data-more-entries="${w.entries.at(-1).id}">更早的流水</button></div>` : ''}`));
-      if (wanted?.short && $('#topup-amount')) $('#topup-amount').value = (Math.max(wanted.short, data.topupMin) / 100).toFixed(2);
+      if (wanted?.short && $('#topup-amount') && !$('#topup-amount').value) $('#topup-amount').value = (Math.max(wanted.short, data.topupMin) / 100).toFixed(2);
       if (open) watch(open);
+      else { clearTimeout(timer); watching = null; }
     }),
     invite: () => load('invite', task => api.invite(task), (v) => {
       paint(panel('邀请好友', v.code && v.status === 'active' ? `<div class="shop-invite">
@@ -312,7 +319,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
           return { adopted: err.status >= 400 && err.status < 500 && err.status !== 408, committed: false };
         }
       } });
-      if (placed) {
+      if (result?.ok && placed) {
         toast(p.effect === 'exclusive_renew' ? '续费成功' : placed.status === 'queued' ? '付款成功，已进入队列' : '购买成功，请在客户端点「一键上号」', 'success');
         go('orders');
         refresh();
@@ -338,7 +345,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
         return { adopted: err.status >= 400 && err.status < 500 && err.status !== 408, committed: false };
       }
     } });
-    if (made) {
+    if (result?.ok && made) {
       wanted = null;
       if (page && !page.closed) page.location.replace(made.payUrl);
       go('wallet');
@@ -391,9 +398,12 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
 
   // --- Topping up ---
 
+  // morph reconciles markup, so the retry key lives with the form object.
+  const retries = new WeakMap();
   async function startTopup(form) {
     const button = form.querySelector('[type="submit"]'), error = $('#topup-error');
     if (button.disabled) return;
+    const owner = session;
     const amount = parseYuan($('#topup-amount').value);
     const bad = !(amount >= shop.topupMin && amount <= shop.topupMax);
     error.textContent = bad ? `请输入 ${yuan(shop.topupMin)} 至 ${yuan(shop.topupMax)}，最多两位小数` : '';
@@ -403,10 +413,11 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     let page = null;
     try { page = window.open('about:blank', '_blank'); } catch { /* the link below remains */ }
     setBusy(button, true, '正在创建…');
-    if (form.dataset.amount !== String(amount)) { form.dataset.amount = amount; form.dataset.idem = newIdem(); }
+    if (retries.get(form)?.amount !== amount) retries.set(form, { amount, idem: newIdem() });
     try {
-      const { topup, payUrl } = await api.createTopup({ amount, idem: form.dataset.idem });
-      delete form.dataset.amount;
+      const { topup, payUrl } = await api.createTopup(retries.get(form));
+      if (owner !== session) { page?.close(); return; }
+      retries.delete(form);
       if (page && !page.closed) page.location.replace(payUrl);
       if (form.isConnected) watch(topup);
     } catch (err) {
@@ -479,18 +490,18 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     else if (d.help) requestHelp(orders.find(o => o.id === d.help));
     else if (d.copy) copyFrom(btn, d.copy);
     else if ('moreOrders' in d || d.moreEntries || d.checkTopup || 'endSessions' in d) {
-      const at = view, drawn = draws; // the view may be drawn again meanwhile
+      const at = view, drawn = draws, owner = session; // the view may be drawn again meanwhile
       setBusy(btn, true, '载入中…');
       try {
         if ('moreOrders' in d) {
           const page = await api.orders({ before: orderNext });
-          if (view !== at) return;
+          if (owner !== session || view !== at || !btn.isConnected) return;
           if (draws !== drawn) { views[view](); return; }
           orders = orders.concat(page.orders); orderNext = page.next;
           drawOrders();
         } else if (d.moreEntries) {
           const page = await api.wallet({ before: d.moreEntries });
-          if (view !== at) return;
+          if (owner !== session || view !== at || !btn.isConnected) return;
           if (draws !== drawn) { views[view](); return; }
           const older = document.createElement('div');
           older.innerHTML = entriesTable(page.entries);
@@ -499,14 +510,15 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
           else btn.remove();
         } else if (d.checkTopup) {
           const t = await api.checkTopup(d.checkTopup);
-          if (watching === t.no && !settle(t)) toast(t.status === 'paid' ? '付款已到账，正在下单' : '还没有查到付款，请稍候再试', '');
+          if (owner === session && watching === t.no && !settle(t)) toast(t.status === 'paid' ? '付款已到账，正在下单' : '还没有查到付款，请稍候再试', '');
         } else {
           await api.endOtherSessions(false);
+          if (owner !== session) return;
           toast('其他网页已退出', 'success');
           if (view === at) views.security();
         }
       } catch (err) {
-        if (err.status !== 401) toast(err.message, 'error');
+        if (owner === session && err.status !== 401) toast(err.message, 'error');
       } finally {
         if (btn.isConnected) setBusy(btn, false);
       }
@@ -520,7 +532,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       views[name]();
     },
     hide() { view = ''; clearTimeout(timer); watching = null; requests.abort(); root.replaceChildren(); delete root.dataset.view; },
-    reset() { this.hide(); seen.clear(); shop = undefined; orders = []; wanted = null; },
+    reset() { session++; this.hide(); orderNext = 0; seen.clear(); shop = undefined; orders = []; wanted = null; },
     async reminders() {
       try { return endingSoon(await ordersWith('active'), now()); } catch { return []; }
     },

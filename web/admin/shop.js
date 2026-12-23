@@ -66,7 +66,7 @@ const button = (attrs, text, cls = '') => `<button type="button" class="btn btn-
 
 export function createShopAdmin({ workspace, snapshot, openModal, closeModal, dialogs, toast }) {
   const requests = createLatestRequest();
-  let view = 'overview', data, orderFilter = '', pages = {}, userSearch = '', attention = false, unseen = 0;
+  let view = 'overview', data, orderFilter = '', userSearch = '', attention = false, unseen = 0;
   const $ = (sel, root = workspace()) => root?.querySelector(sel);
   const d = sel => document.querySelector(sel);
   const nameOf = id => snapshot()?.tenants?.find(t => t.id === id)?.name || id || '—';
@@ -94,6 +94,17 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     const other = from !== to;
     body.inert = other && from >= 0;
     body.classList.toggle('is-stale', body.inert);
+    // The rows and their pagination cursor belong to the last applied filter.
+    const select = $('#order-filter', body), check = $('#topup-attention', body);
+    const applied = select && [...select.options].find(o => o.defaultSelected)?.value;
+    const filtering = !other && ((select && applied !== orderFilter) || (check && check.defaultChecked !== attention));
+    const pauseRows = paused => {
+      for (const el of body.querySelectorAll('.table-wrap, .shop-more')) {
+        el.inert = paused;
+        el.classList.toggle('is-stale', paused);
+      }
+    };
+    pauseRows(!!filtering);
     const show = (html) => {
       body.inert = false;
       body.classList.remove('is-stale');
@@ -110,7 +121,13 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       after[view]?.(result);
     } catch (err) {
       if (!requests.isCurrent(task) || !body.isConnected || err.status === 401) return;
-      if (!other) { toast(err.message, 'error'); return; }
+      if (!other) {
+        if (select) select.value = orderFilter = applied;
+        if (check) check.checked = attention = check.defaultChecked;
+        pauseRows(false);
+        toast(err.message, 'error');
+        return;
+      }
       show(`<div class="panel empty" role="alert"><p>${esc(err.message)}</p>${button('data-shop-reload', '重试')}</div>`);
     }
   }

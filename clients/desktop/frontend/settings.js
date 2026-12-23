@@ -1,5 +1,5 @@
 // settings.js — settings window (docs/desktop-ui-design.md §6.2).
-import { carry, enter, pressing, sure, openModal, spinner, reportButton,
+import { carry, enter, still, pressing, sure, openModal, spinner, reportButton,
   h, fill, icon, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, leaveNote, reconcile, setDrawer, preserveFocus, isMac, setTheme,
   statusPill, budgetRows, accountRow, swapChip, swapDrawer, NoticeQueue, noticeSlot, renderNoticeSlot,
   UPDATING, updateVisible, progressLine, toggle, toggleBusy, segmented, confirmDialog as ask, modalOpen, exitText, copyText, moreButton,
@@ -95,7 +95,7 @@ function setTab(tab, section) {
   if (changed) enter(pages[tab], { y: 10 * side });
   const target = { update: updateSection, maintenance: maintSection }[section];
   if (target) {
-    requestAnimationFrame(() => target.scrollIntoView({ block: 'start', behavior: changed ? 'auto' : 'smooth' }));
+    requestAnimationFrame(() => target.scrollIntoView({ block: 'start', behavior: changed || still() ? 'auto' : 'smooth' }));
   }
 }
 
@@ -1046,8 +1046,11 @@ async function previewDiagnostics() {
 }
 
 function render() {
-  if (pressing(render)) return;
   const snap = session.snap;
+  if (pressing(render)) {
+    exclusiveCard.checkAccess(S.tab === 'accounts' && snap?.enrolled && S.identity === identityKey(snap) ? session.view : null, S.busy);
+    return;
+  }
   quit.validate();
   if (confirmation && confirmation.binding !== confirmationKey(snap, confirmation.item)) {
     confirmation.cancel();

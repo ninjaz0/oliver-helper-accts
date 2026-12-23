@@ -82,7 +82,7 @@ export function createModalController(els, opts = {}) {
     current = null;
     previous.taskController?.abort();
     if (dialog.open && !keepOpen) {
-      fadeAway(dialog);
+      if (restore) fadeAway(dialog);
       dialog.close();
     }
     title.textContent = '';
@@ -105,7 +105,7 @@ export function createModalController(els, opts = {}) {
     trigger ??= current?.trigger ?? doc.activeElement;
     // The next step of an open dialog takes its place without closing it.
     const again = !!current && dialog.open, same = again && title.textContent === heading;
-    const held = same && dialog.contains?.(doc.activeElement) && doc.activeElement.id;
+    const held = same && (body.contains?.(doc.activeElement) || foot.contains?.(doc.activeElement)) && doc.activeElement.id;
     finish(false, again);
     current = { instance: ++instanceId, trigger, onClose, phase: 'ready', disabled: [], inert: [] };
     const task = nextTask();
@@ -117,7 +117,7 @@ export function createModalController(els, opts = {}) {
     phase('ready', '');
     if (!dialog.open) dialog.showModal();
     else if (!same) for (const el of [title, body, foot]) refresh(el);
-    const focus = (held && body.querySelector('#' + CSS.escape(held))) ||
+    const focus = (held && dialog.querySelector('#' + CSS.escape(held))) ||
       (typeof initialFocus === 'function' ? initialFocus() : initialFocus);
     (focus ?? dialog.querySelector('[autofocus]') ?? title).focus();
     return task;

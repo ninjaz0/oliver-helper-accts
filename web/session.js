@@ -160,8 +160,12 @@ export function createVerifier(byKey) {
         ${failure}</form></div>
       <div class="modal__foot"><button type="button" class="btn" data-cancel>取消</button>
         <button type="submit" form="verify-form" class="btn btn--primary">验证并继续</button></div>`;
+    let finished = false;
     const finish = (ok) => {
+      if (finished) return;
+      finished = true;
       open = undefined;
+      input.value = '';
       fadeAway(dialog);
       dialog.close();
       dialog.remove();
@@ -180,6 +184,7 @@ export function createVerifier(byKey) {
         await api.verifySession(key ? { key: input.value.trim() } : { code: input.value.trim() });
         finish(true);
       } catch (err) {
+        if (finished) return;
         if (err.status === 401) { finish(false); return; }
         setBusy(button, false);
         error.textContent = err.message;

@@ -134,13 +134,21 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
   /** The login details of this card may be on screen now. */
   const open = (card) => visible() && !menu && !accountsLocked(view) && !!card && isUsable(card, viewNow(view)) && !signing();
 
+  // Losing permission or reaching the deadline must not wait for a window redraw.
+  function conceal() {
+    password = null;
+    showMask();
+  }
+
   function forget() {
     clearTimeout(copiedTimer);
     copySeq++;
     reading = false;
     copied = refreshStatus = '';
     if (copyNotice) copyNotice.textContent = '';
-    password = code = null;
+    conceal();
+    code = null;
+    paint();
     codeError = '';
     retryAt = 0;
     asking++;
@@ -186,7 +194,9 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       const before = codeError;
       if (isOffline(e)) offline();
       else {
-        password = code = null;
+        conceal();
+        code = null;
+        paint();
         retryAt = elapsed() + RETRY_MS;
         codeError = e.message;
       }
@@ -216,7 +226,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     if (watching()) focused = true;
     if (reading || !open(card) || viewed !== card.id) return;
     const turn = epoch;
-    if (password) { password = null; redraw(); return; }
+    if (password) { conceal(); redraw(); return; }
     try {
       const value = await readPassword(card);
       if (value != null && same(turn, card.id) && open(current())) password = { value, until: elapsed() + PASSWORD_MS };
@@ -284,7 +294,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     const now = elapsed();
     if (code && now >= code.until) code = null;
     if (!code && now >= retryAt) fetchCode(card);
-    if (password && now >= password.until) { password = null; redraw(); }
+    if (password && now >= password.until) { conceal(); redraw(); }
     paint();
   }
 
@@ -300,8 +310,6 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     focused = false;
     stopTick();
     forget();
-    showMask();
-    paint();
     if (menu) closeMenu();
     if (shown) redraw();
   }
@@ -354,8 +362,6 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
         menu = true;
         stopTick();
         forget();
-        showMask();
-        paint();
         for (const [button, label] of [[dom.copyEmail, '复制邮箱'], [dom.copyPassword, '复制密码'], [dom.copyCode, '复制当前验证码']]) {
           if (!button) continue;
           button.replaceChildren(icon('copy'));
@@ -536,6 +542,8 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
 
   // ---------- render ----------
 
+  const fingerprint = card => card && JSON.stringify([card.id, card.email, card.status, card.endsAt, card.renewed, card.isCurrent, card.login]);
+
   function render(v, busyKey) {
     if (view && (v.installedEmail !== view.installedEmail || v.exclusiveCurrentId !== view.exclusiveCurrentId ||
         v.exclusiveSwitching !== view.exclusiveSwitching)) {
@@ -574,10 +582,10 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       if (next !== viewed) { forget(); viewed = next; }
     }
     const card = current();
-    const fingerprint = JSON.stringify([card.id, card.email, card.status, card.endsAt, card.renewed, card.isCurrent, card.login]);
-    if (fingerprint !== cardKey) {
+    const key = fingerprint(card);
+    if (key !== cardKey) {
       forget();
-      cardKey = fingerprint;
+      cardKey = key;
     }
     dom = {};
     if (!open(card) && (password || code || reading || signing() || accountsLocked(v) || tickTimer)) {
@@ -603,10 +611,18 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
 
   return {
     render,
+    // A push can revoke this card while a pointer is still down.
+    checkAccess(v, busyKey) {
+      if (!shown) return;
+      const card = v?.exclusiveAccounts?.find(a => a.id === viewed);
+      if (!card || fingerprint(card) !== cardKey || accountsLocked(v) || !isUsable(card, viewNow(v)) ||
+          v.installedEmail !== view.installedEmail || v.exclusiveCurrentId !== view.exclusiveCurrentId ||
+          v.exclusiveSwitching || busyKey === 'exclusive-login' || busyKey === 'exclusive-logout' || signin()?.phase === 'installing') this.hide();
+    },
     /** Escape hides a revealed password first. */
     escape() {
       if (!password) return false;
-      password = null;
+      conceal();
       redraw();
       return true;
     },
@@ -618,8 +634,6 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       stopTick();
       clearTimeout(redrawTimer);
       forget();
-      showMask();
-      paint();
       dom = {};
     },
     /** The window closed: the next opening starts on this computer's card. */

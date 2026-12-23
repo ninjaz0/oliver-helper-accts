@@ -2,9 +2,9 @@
 // Every user-visible business string comes from Go (view.go / update_state); this
 // module only maps fields to components (docs/desktop-ui-design.md §0.1).
 import { Call, Clipboard, Events } from '/wails/runtime.js';
-import { carry, enter, pop, refresh } from './motion.js';
+import { carry, enter, pop, refresh, still } from './motion.js';
 
-export { carry, enter, pop, refresh };
+export { carry, enter, pop, refresh, still };
 
 const BRIDGE = 'main.Bridge.Call';
 const SVGNS = 'http://www.w3.org/2000/svg';
@@ -160,8 +160,19 @@ function released() {
     for (const fn of list) fn();
   });
 }
-document.addEventListener('pointerdown', (e) => { pressed = !!e.target.closest?.('button'); }, true);
-for (const name of ['pointerup', 'pointercancel']) document.addEventListener(name, released, true);
+document.addEventListener('pointerdown', e => {
+  if (e.isPrimary === false) return;
+  released();
+  const button = e.target.closest?.('button');
+  pressed = e.button === 0 && !!button && !button.disabled;
+}, true);
+// Releasing outside a webview can lose pointerup. Resume as soon as the
+// pointer leaves, comes back with no button down, or the window is hidden.
+document.addEventListener('pointermove', e => { if (!e.buttons) released(); }, true);
+document.addEventListener('pointerleave', released);
+for (const name of ['pointerup', 'pointercancel', 'lostpointercapture', 'visibilitychange']) {
+  document.addEventListener(name, released, true);
+}
 globalThis.window?.addEventListener?.('blur', released);
 
 /** Whether draw has to wait for the end of a press. It is then called by itself. */

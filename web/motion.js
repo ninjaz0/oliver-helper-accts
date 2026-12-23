@@ -41,17 +41,24 @@ export function tick(el, was, now) {
  * drawn anew on the way can go on from there.
  */
 export function slide(bar, from, to) {
-  const { duration } = still() ? { duration: 0 } : timing(3);
-  if (!duration || from === to) { bar.value = to; return; }
-  const start = performance.now(), run = slidesOf.get(bar)?.run + 1 || 1;
+  slidesOf.get(bar)?.run.cancel();
+  slidesOf.delete(bar);
+  // Let the browser evaluate the same easing as every other size change.
+  const run = from === to ? null : animate(bar, [], 3, 'standard');
+  if (!run?.effect?.getComputedTiming) { bar.value = to; return; }
   slidesOf.set(bar, { run, to });
   bar.value = from;
-  requestAnimationFrame(function step(now) {
+  requestAnimationFrame(function step() {
     if (slidesOf.get(bar)?.run !== run) return;
-    const t = Math.min(1, Math.max(0, now - start) / duration);
-    bar.value = from + (to - from) * (1 - (1 - t) ** 3); // close to --ease-standard
-    if (t < 1 && bar.isConnected) requestAnimationFrame(step);
-    else { bar.value = to; slidesOf.delete(bar); }
+    if (still() || !bar.isConnected || run.playState === 'finished' || run.playState === 'idle') {
+      bar.value = to;
+      slidesOf.delete(bar);
+      run.cancel();
+      return;
+    }
+    const progress = run.effect.getComputedTiming().progress ?? 0;
+    bar.value = from + (to - from) * progress;
+    requestAnimationFrame(step);
   });
 }
 const slidesOf = new WeakMap();
@@ -90,10 +97,20 @@ export function fadeAway(dialog) {
     else if (el.type !== 'file') el.value = values[i].value;
   });
   for (const el of [look, ...look.querySelectorAll('*')]) {
+    if (el.type === 'password') { el.removeAttribute('value'); el.value = ''; }
     if (el.id) el.classList.add('was-' + el.id);
-    for (const name of ['id', 'name', 'form', 'for', 'open', 'autofocus', 'role', 'aria-live', 'aria-labelledby', 'aria-modal']) {
-      if (name !== 'open' && name !== 'role' || el === look || name === 'role' && /^(alert|status)$/.test(el.getAttribute('role'))) el.removeAttribute(name);
+    for (const name of el.getAttributeNames()) {
+      if (/^(data-.*|id|name|form|for|autofocus|aria-live)$/.test(name)) el.removeAttribute(name);
     }
+    if (/^(alert|status)$/.test(el.getAttribute('role'))) el.removeAttribute('role');
+  }
+  for (const name of ['open', 'aria-modal', 'aria-labelledby']) look.removeAttribute(name);
+  // Without its form nothing in the picture can be sent.
+  for (const form of look.querySelectorAll('form')) {
+    const box = document.createElement('div');
+    box.className = form.className;
+    box.append(...form.childNodes);
+    form.replaceWith(box);
   }
   look.classList.add('is-leaving');
   shade.className = 'modal-shade';
@@ -109,17 +126,37 @@ export function fadeAway(dialog) {
 // ---------- drawing HTML into what is there already ----------
 
 const ticking = '.quota-card__num, .kpi-card__value, .nav__count, .nav__alert, .shop-balance .num';
-const keyOf = node => node.nodeType === 1 ? node.dataset?.key || node.id || '' : '';
+// In a row, permissions and status can insert actions ahead of a focused
+// or busy button. Its identity is the action, never its column position.
+const transient = new Set(['busy', 'done', 'copyText', 'sure']);
+function keyOf(node) {
+  if (node.nodeType !== 1) return '';
+  const key = node.dataset?.key || node.id;
+  if (key || node.nodeName !== 'BUTTON') return key || '';
+  const action = Object.entries(node.dataset).filter(([name]) => !transient.has(name));
+  return action.length ? 'button:' + JSON.stringify(action) : '';
+}
 const alike = (a, b) => a.nodeType === b.nodeType && (a.nodeType !== 1 ||
   a.nodeName === b.nodeName && keyOf(a) === keyOf(b) && a.classList[0] === b.classList[0] && a.type === b.type);
 
+// Keep the spinner until the request ends, then use the newest server state.
+const deferredButtons = new WeakMap();
+export function restoreButton(button) {
+  const next = deferredButtons.get(button);
+  if (!next) return;
+  deferredButtons.delete(button);
+  patchElement(button, next);
+}
+
 // What the page shows by itself is updated. What somebody has typed, ticked,
 // chosen or unfolded stays theirs until the page changes the same thing.
-function patchElement(el, next) {
-  if (el.dataset?.busy) return;
+function patchElement(el, next, added) {
+  if (el.dataset?.busy) { deferredButtons.set(el, next); return; }
   const field = el.nodeName === 'INPUT' || el.nodeName === 'TEXTAREA';
   const level = el.nodeName === 'PROGRESS' ? el.value : null;
   const was = field ? el.defaultChecked : el.nodeName === 'SELECT' ? chosen(el) : null;
+  // patchChildren moves new options out of the template.
+  const choice = el.nodeName === 'SELECT' ? chosen(next) : null;
   for (const { name } of [...el.attributes]) {
     if (!next.hasAttribute(name) && !(name === 'open' && el.nodeName === 'DETAILS')) el.removeAttribute(name);
   }
@@ -128,7 +165,7 @@ function patchElement(el, next) {
   }
   if (level !== null) {
     // Setting the attribute has set the value. The same goal keeps moving.
-    if (slidesOf.get(el)?.to === next.value) el.value = level;
+    if (!still() && slidesOf.get(el)?.to === next.value) el.value = level;
     else slide(el, level, next.value);
     return;
   }
@@ -137,12 +174,12 @@ function patchElement(el, next) {
     return;
   }
   if (field && was !== next.defaultChecked) el.checked = next.defaultChecked;
-  patchChildren(el, next);
-  if (el.nodeName === 'SELECT' && was !== chosen(next)) el.value = chosen(next);
+  patchChildren(el, next, added);
+  if (el.nodeName === 'SELECT' && was !== choice) el.value = choice;
 }
 const chosen = select => ([...select.options].find(o => o.defaultSelected) || select.options[0])?.value;
 
-function patchChildren(parent, next) {
+function patchChildren(parent, next, added) {
   const wanted = [...next.childNodes], keys = new Set(wanted.map(keyOf).filter(Boolean));
   const keyed = new Map([...parent.childNodes].filter(keyOf).map(node => [keyOf(node), node]));
   const filled = !!parent.firstChild;
@@ -153,7 +190,7 @@ function patchChildren(parent, next) {
     if (found && alike(found, node)) {
       if (found === at) at = at.nextSibling;
       else parent.insertBefore(found, at);
-      if (node.nodeType === 1) patchElement(found, node);
+      if (node.nodeType === 1) patchElement(found, node, added);
       else if (found.nodeValue !== node.nodeValue) {
         const old = found.nodeValue, holder = found.parentElement;
         found.nodeValue = node.nodeValue;
@@ -161,7 +198,7 @@ function patchChildren(parent, next) {
       }
     } else {
       parent.insertBefore(node, at);
-      if (filled && node.nodeType === 1) enter(node);
+      if (filled && node.nodeType === 1) added?.push(node);
     }
   }
   while (at) { const gone = at; at = at.nextSibling; gone.remove(); }
@@ -181,7 +218,15 @@ export function morph(root, html, prepare) {
   const next = document.createElement('template');
   next.innerHTML = html;
   prepare?.(next.content);
-  patchChildren(root, next.content);
+  const added = still() ? null : [];
+  patchChildren(root, next.content, added);
+  // Complete all DOM writes before measuring. A large batch appears at once.
+  if (!added || added.length > 80) return;
+  const visible = added.filter(el => {
+    const r = el.getBoundingClientRect();
+    return r.bottom > 0 && r.top < innerHeight && r.height <= 6000;
+  });
+  for (const el of visible) animate(el, [{ opacity: 0 }, { opacity: 1 }], 2);
 }
 
 // ---------- selection ----------
@@ -197,6 +242,8 @@ function current(slide) {
 }
 
 function glide(group, el, before) {
+  // Engines that ignore pseudoElement would move the whole button.
+  if (!globalThis.KeyframeEffect || !('pseudoElement' in KeyframeEffect.prototype) || still()) return;
   if (!el.offsetParent) { slides.delete(group); return; }
   const old = before || slides.get(group), box = boxOf(el);
   const slide = { el, box };
@@ -244,17 +291,18 @@ function watchChoices() {
 
 /** A box whose height follows its content. Resizing the window stays direct. */
 export function fluid(el) {
-  if (!globalThis.ResizeObserver || !el?.animate) return;
+  if (!globalThis.ResizeObserver || !globalThis.MutationObserver || !el?.animate) return;
   let height = 0, goal = 0, run = null;
   const closed = () => el.nodeName === 'DIALOG' && !el.open;
   new ResizeObserver(() => { if (!run) height = closed() ? 0 : el.offsetHeight; }).observe(el);
   new MutationObserver(() => {
-    if (closed()) { run?.cancel(); run = null; height = 0; return; }
+    if (closed()) { run?.cancel(); run = null; height = 0; delete el.dataset.fluid; return; }
     const from = run ? el.offsetHeight : height, time = run?.currentTime;
     run?.cancel();
     const to = el.offsetHeight;
-    if (run && to === goal) { run.play(); run.currentTime = time; return; }
+    if (run && to === goal && !still()) { run.play(); run.currentTime = time; return; }
     run = null;
+    delete el.dataset.fluid;
     height = goal = to;
     if (!from || !to || Math.abs(to - from) < 2) return;
     const mine = run = animate(el, [{ height: from + 'px' }, { height: to + 'px' }], 3, 'standard');

@@ -633,3 +633,21 @@ test('a refresh can block the click or change which restart warning applies', as
     assert.deepEqual(m.ops, []);
   }
 });
+
+test('Escape masks the existing password even while a button holds the next redraw', async () => {
+  const m = mount({ exclusiveAccounts: [plus()] });
+  await m.click('xc:eye');
+  const visible = m.rows;
+  assert.match(visible.map(row => row.text).join(''), /pw-a/);
+  m.draw = () => {};
+  assert.equal(m.card.escape(), true);
+  assert.doesNotMatch(visible.map(row => row.text).join(''), /pw-a/);
+});
+
+test('a push revoking a card masks both fields before releasing a pressed button', async () => {
+  const m = mount({ exclusiveAccounts: [plus()] });
+  await m.click('xc:eye');
+  assert.match(m.text(), /pw-a/);
+  m.card.checkAccess({ exclusiveAccounts: [] });
+  assert.doesNotMatch(m.text(), /pw-a|761 983/);
+});
