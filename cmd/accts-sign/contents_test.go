@@ -312,3 +312,29 @@ func TestDiskFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestAdoptDoesNotOverwriteConcurrentReplacement(t *testing.T) {
+	dir := t.TempDir()
+	list := filepath.Join(dir, "keys.txt")
+	first, _ := testKey("main", 1)
+	next, priv := testKey("main", 2)
+	winner, _ := testKey("main", 3)
+	private := filepath.Join(dir, "new.json")
+	const pw = "correct horse battery"
+	seal(t, private, next, priv, pw)
+	if err := os.WriteFile(list, []byte(first.String()+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Someone else finishes replacing the key during the password prompt.
+	tool := tool{out: io.Discard, password: func(string) (string, error) {
+		return pw, publish(winner, list, true)
+	}}
+	err := tool.run([]string{"adopt", "-replace", "-private", private, "-keys", list})
+	if err == nil {
+		t.Fatal("accepted a stale replacement")
+	}
+	got, err := published("main", list, true)
+	if err != nil || got.ID() != winner.ID() {
+		t.Fatal("lost the winning key", err)
+	}
+}

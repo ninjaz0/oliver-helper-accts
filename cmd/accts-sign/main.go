@@ -20,6 +20,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ed25519"
@@ -120,6 +121,18 @@ func (t tool) run(args []string) error {
 		if err := need(*private, "private"); err != nil {
 			return err
 		}
+		var old update.ReleaseKey
+		if *replace {
+			var err error
+			old, err = published("main", *keys, true)
+			if err != nil {
+				return err
+			}
+		}
+		before, err := os.ReadFile(*private)
+		if err != nil {
+			return err
+		}
 		k, _, err := t.open(*private, *useKeychain)
 		if err != nil {
 			return err
@@ -132,6 +145,24 @@ func (t tool) run(args []string) error {
 			return fmt.Errorf("请在仓库目录里运行: %w", err)
 		}
 		defer unlock()
+		// A failed keygen can withdraw its private file while adopt waits
+		// for the public list. Never publish that file after its rollback.
+		after, err := os.ReadFile(*private)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(before, after) {
+			return errors.New("私钥刚被另一个进程换过，没有改动")
+		}
+		if *replace {
+			now, err := published(k.Name, *keys, true)
+			if err != nil {
+				return err
+			}
+			if now.ID() != old.ID() {
+				return fmt.Errorf("%s 的公钥刚被另一个进程换过，没有改动", k.Name)
+			}
+		}
 		if err := publish(k, *keys, *replace); err != nil {
 			return err
 		}
