@@ -155,8 +155,6 @@ func (n *backendNotifier) notify(msg notification) {
 type notifyRules struct {
 	mu                  sync.Mutex
 	lastConnection      string
-	lastCertDays        int
-	certDaysSet         bool
 	lastGrantExpiryID   string
 	budgetWarnings      map[string]budgetWarning
 	lastDesktopFailedAt time.Time
@@ -202,18 +200,6 @@ func (r *notifyRules) snapshot(s agent.LocalSnapshot, now time.Time) []notificat
 			}
 		}
 		out = append(out, n)
-	}
-	id := s.Identity
-	if s.AuthMode == "mtls" && id.Exists && !id.Expired && id.NotAfter != "" &&
-		id.DaysRemaining >= 0 && id.DaysRemaining <= 14 &&
-		(!r.certDaysSet || r.lastCertDays != id.DaysRemaining) {
-		r.certDaysSet = true
-		r.lastCertDays = id.DaysRemaining
-		out = append(out, notification{
-			ID:    "cert-expiring",
-			Title: "设备证书即将过期",
-			Body:  fmt.Sprintf("剩余 %d 天，建议尽快续期。", id.DaysRemaining),
-		})
 	}
 	if ends, ok := agent.ParseISO8601(s.CurrentGrantExpiry().EndsAt); ok {
 		rem := ends.Sub(now)

@@ -11,11 +11,10 @@ import (
 )
 
 // Application-level WebSocket close codes so the Agent distinguishes confirmed
-// permanent revocation from certificate expiry, connection replacement, or
+// permanent revocation from connection replacement or
 // transient network/database errors.
 const (
 	CloseCodeDeviceRevoked websocket.StatusCode = 4001
-	CloseCodeCertExpired   websocket.StatusCode = 4002
 	CloseCodeReplaced      websocket.StatusCode = 4003
 	CloseCodeServerClosing websocket.StatusCode = 4004
 )
@@ -26,7 +25,7 @@ type ServerMessage struct {
 	ReqID            string `json:"reqId,omitempty"`
 	ConnID           uint64 `json:"connId,omitempty"`
 	Decision         string `json:"decision,omitempty"`
-	Type             string `json:"type"` // welcome | heartbeat_ack | token_push | grant_state | grants_updated | upload_ack | return_uploaded | wipe | lease_return | revoked | ping
+	Type             string `json:"type"` // welcome | heartbeat_ack | token_push | grant_state | grants_updated | upload_ack | wipe | lease_return | revoked | ping
 	ServerTime       string `json:"serverTime,omitempty"`
 	DeviceID         string `json:"deviceId,omitempty"`
 	TenantID         string `json:"tenantId,omitempty"`
@@ -52,11 +51,10 @@ type ServerMessage struct {
 	// itself. It has the tokens, and Generation is the version of its login.
 	Login string `json:"login,omitempty"`
 	// GraceSeconds is how long such a computer may go on without contact.
-	GraceSeconds  int64  `json:"graceSeconds,omitempty"`
-	Reason        string `json:"reason,omitempty"`
-	OK            bool   `json:"ok,omitempty"`
-	Error         string `json:"error,omitempty"`
-	RequestUpload bool   `json:"requestUpload,omitempty"`
+	GraceSeconds int64  `json:"graceSeconds,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	OK           bool   `json:"ok,omitempty"`
+	Error        string `json:"error,omitempty"`
 }
 
 // AgentMessage is sent from a connected Agent to the Control Plane over WebSocket.
@@ -68,7 +66,7 @@ type AgentMessage struct {
 	ReqID            string         `json:"reqId,omitempty"`
 	Intent           string         `json:"intent,omitempty"`
 	DeviceSeq        int64          `json:"deviceSeq,omitempty"`
-	Type             string         `json:"type"` // heartbeat | ack | pull_request | rt_upload | return_upload | return_ack | wipe_ack
+	Type             string         `json:"type"` // verify | allocate | activate | heartbeat | ack | pull_request | rt_upload | sync_upload
 	GrantID          string         `json:"grantId,omitempty"`
 	AccountID        string         `json:"accountId,omitempty"`
 	Mode             string         `json:"mode,omitempty"`
@@ -82,7 +80,6 @@ type AgentMessage struct {
 	ChatGPTAccountID string         `json:"chatgptAccountId,omitempty"`
 	ChatGPTUserID    string         `json:"chatgptUserId,omitempty"`
 	ATExpiresAt      string         `json:"atExpiresAt,omitempty"`
-	LocalRTHash      string         `json:"localRtHash,omitempty"`
 	Wiped            bool           `json:"wiped,omitempty"`
 	RestoredBackup   bool           `json:"restoredBackup,omitempty"`
 	AppInfo          *store.AppInfo `json:"appInfo,omitempty"`
@@ -135,7 +132,7 @@ func BuildTokenPush(g store.Grant, acc store.Account, bundle vault.TokenBundle) 
 
 // BuildGrantState builds a non-destructive Mode B reconnect status message so the
 // server never overwrites a newer locally rotated RT on a leased device.
-func BuildGrantState(g store.Grant, acc store.Account, requestUpload bool) ServerMessage {
+func BuildGrantState(g store.Grant, acc store.Account) ServerMessage {
 	return ServerMessage{
 		Type:             "grant_state",
 		GrantID:          g.ID,
@@ -150,14 +147,12 @@ func BuildGrantState(g store.Grant, acc store.Account, requestUpload bool) Serve
 		ChatGPTUserID:    acc.ChatGPTUserID,
 		ATExpiresAt:      store.FormatTime(acc.ATExpiresAt),
 		EndsAt:           store.FormatTime(g.EndsAt),
-		RequestUpload:    requestUpload,
 	}
 }
 
 type Session struct {
 	Stopped   bool
 	ID        uint64
-	Protocol  int
 	Activated bool
 	GrantID   string
 	Seq       int64
@@ -187,18 +182,9 @@ func New() *Hub {
 	return &Hub{conns: make(map[string]*connEntry)}
 }
 
-// Register binds a device connection (legacy helper; prefers RegisterManaged for close-code delivery).
-func (h *Hub) Register(deviceID string, send chan ServerMessage, closeFn func()) uint64 {
-	return h.RegisterManaged(deviceID, send, nil, closeFn)
-}
-
-// RegisterManaged binds a device connection with a dedicated CloseDirective channel
-// so DisconnectWithCode / CloseAll / connection replacement can deliver final frames cleanly.
-func (h *Hub) RegisterManaged(deviceID string, send chan ServerMessage, closeCh chan CloseDirective, closeFn func()) uint64 {
-	return h.RegisterSession(deviceID, 1, send, closeCh, closeFn)
-}
-
-func (h *Hub) RegisterSession(deviceID string, protocol int, send chan ServerMessage, closeCh chan CloseDirective, closeFn func()) uint64 {
+// Register binds a device's connection. closeCh takes what to say before it is
+// closed, for DisconnectWithCode, CloseAll and a connection that takes over.
+func (h *Hub) Register(deviceID string, send chan ServerMessage, closeCh chan CloseDirective, closeFn func()) uint64 {
 	id := h.seq.Add(1)
 	h.mu.Lock()
 	prev := h.conns[deviceID]
@@ -206,7 +192,7 @@ func (h *Hub) RegisterSession(deviceID string, protocol int, send chan ServerMes
 		prev.closing = true
 	}
 	h.conns[deviceID] = &connEntry{
-		Session: Session{ID: id, Protocol: protocol, Activated: protocol == 1},
+		Session: Session{ID: id},
 		send:    send,
 		closeCh: closeCh,
 		closeFn: closeFn,
@@ -240,12 +226,7 @@ func (h *Hub) Current(deviceID string) Session {
 	return Session{}
 }
 
-func (h *Hub) IsCurrentConn(deviceID string, id uint64) bool {
-	return id != 0 && h.Current(deviceID).ID == id
-}
-
-func (h *Hub) IsOnline(deviceID string) bool           { return h.IsDispatchEligible(deviceID) }
-func (h *Hub) IsDispatchEligible(deviceID string) bool { return h.Current(deviceID).Activated }
+func (h *Hub) IsOnline(deviceID string) bool { return h.Current(deviceID).Activated }
 
 // Hosting lists the devices that a grant is active on.
 func (h *Hub) Hosting() []string {
@@ -260,7 +241,7 @@ func (h *Hub) Hosting() []string {
 	return out
 }
 
-func (h *Hub) SetActivated(deviceID string, id uint64, value bool) bool {
+func (h *Hub) Deactivate(deviceID string, id uint64) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	e := h.conns[deviceID]
@@ -268,22 +249,18 @@ func (h *Hub) SetActivated(deviceID string, id uint64, value bool) bool {
 		return false
 	}
 	e.offer = nil
-	e.Activated = value
-	if !value {
-		e.GrantID = ""
-		e.Seq = 0
-	}
+	e.Activated = false
+	e.GrantID = ""
+	e.Seq = 0
 	return true
 }
-
-func (h *Hub) Deactivate(deviceID string, id uint64) bool { return h.SetActivated(deviceID, id, false) }
 
 // Retire only the authorization that finished returning. The device may
 // have already verified another grant on this socket.
 func (h *Hub) Retire(deviceID string, session Session) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if e := h.conns[deviceID]; e != nil && e.Protocol == 2 && e.Session == session {
+	if e := h.conns[deviceID]; e != nil && e.Session == session {
 		e.offer = nil
 		e.Activated = false
 		e.GrantID = ""
@@ -301,11 +278,11 @@ func (h *Hub) Stop(deviceID string) {
 	}
 }
 
-// Opt in on the verified socket. Older agents continue to receive list updates.
+// Opt in on the verified socket.
 func (h *Hub) EnableChanges(device string, conn uint64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if e := h.conns[device]; e != nil && e.ID == conn && e.Protocol == 2 && !e.Stopped && !e.closing {
+	if e := h.conns[device]; e != nil && e.ID == conn && !e.Stopped && !e.closing {
 		e.acceptsChanges = true
 	}
 }
@@ -361,7 +338,7 @@ func (h *Hub) Activate(deviceID string, id uint64, ack ServerMessage) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	e := h.conns[deviceID]
-	if e == nil || e.closing || e.ID != id || e.Stopped || e.Protocol != 2 || ack.GrantID == "" {
+	if e == nil || e.closing || e.ID != id || e.Stopped || ack.GrantID == "" {
 		return false
 	}
 	select {
@@ -415,10 +392,10 @@ func (h *Hub) sendStatus(deviceID string, id uint64, msg ServerMessage) SendStat
 	if id != 0 && id != e.ID {
 		return SendMismatch
 	}
-	if e.Protocol >= 2 && (msg.Type == "token_push" || msg.Type == "grant_state") && (e.GrantID != msg.GrantID || e.Seq != msg.DeviceSeq) {
+	if (msg.Type == "token_push" || msg.Type == "grant_state") && (e.GrantID != msg.GrantID || e.Seq != msg.DeviceSeq) {
 		return SendMismatch
 	}
-	if e.Protocol >= 2 && (msg.Type == "wipe" || msg.Type == "lease_return") {
+	if msg.Type == "wipe" || msg.Type == "lease_return" {
 		if msg.GrantID != e.GrantID {
 			return SendMismatch
 		}

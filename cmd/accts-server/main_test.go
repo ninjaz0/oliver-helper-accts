@@ -42,19 +42,6 @@ func TestAdminKeyPermissions(t *testing.T) {
 	}
 }
 
-func TestValidateAgentPublicURL(t *testing.T) {
-	for _, raw := range []string{"", "https://example.test:8788", "https://[::1]:8788", "https://agent.test/gateway"} {
-		if err := validateAgentPublicURL(raw); err != nil {
-			t.Errorf("%s: %v", raw, err)
-		}
-	}
-	for _, raw := range []string{"http://x.test", "x.test", "https://", "https://host:70000", "https://user:secret@host", "https://host?query=1", "https://bad host"} {
-		if err := validateAgentPublicURL(raw); err == nil {
-			t.Errorf("accepted %s", raw)
-		}
-	}
-}
-
 func TestServerStartupFailures(t *testing.T) {
 	// Exercise the actual exit code and teardown in a separate process.
 	if os.Getenv("ACCTS_TEST_SERVER_CHILD") == "1" {
@@ -107,7 +94,7 @@ func TestServerStartupFailures(t *testing.T) {
 	if out, err := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestServerStartupFailures$").CombinedOutput(); err != nil || !strings.Contains(string(out), "revision=") {
 		t.Fatalf("version: %s %v", out, err)
 	}
-	for _, arg := range []string{"-listen=bad", "-agent-listen=127.0.0.1:70000", "-agent-listen=127.0.0.1:"} {
+	for _, arg := range []string{"-listen=bad", "-listen=127.0.0.1:70000", "-listen=127.0.0.1:"} {
 		t.Setenv("ACCTS_TEST_ARG", arg)
 		fail(strings.Split(arg, "=")[0])
 	}
@@ -148,7 +135,8 @@ func TestServerStartupFailures(t *testing.T) {
 	t.Setenv("ACCTS_TEST_ARGS", "-egress-v4 https://v4.accts.test -egress-source-header X-Exit")
 	fail("必须同时指定")
 	t.Setenv("ACCTS_EGRESS_ENABLED", "false") // the switch of 0.6 is gone
-	t.Setenv("ACCTS_TEST_ARGS", "-agent-public-url https://accts.test -egress-v4 https://v4.accts.test -egress-v6 https://exit.accts.test -egress-source-header X-Exit -egress-trusted-proxies 127.0.0.1")
+	t.Setenv("ACCTS_PUBLIC_URL", "https://accts.test")
+	t.Setenv("ACCTS_TEST_ARGS", "-agent-public-url https://old.accts.test:8788 -egress-v4 https://v4.accts.test -egress-v6 https://exit.accts.test -egress-source-header X-Exit -egress-trusted-proxies 127.0.0.1")
 	fail("listen tcp", "尚未安装地区库", "将忽略 IPv6 观测入口 https://exit.accts.test")
 	if info, err := os.Stat(egressPath); err != nil || info.Mode().Perm() != 0600 {
 		t.Fatalf("egress.db was not created privately: %v %v", info, err)

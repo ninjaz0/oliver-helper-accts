@@ -144,27 +144,13 @@ func TestPortalCheckIsolationAndDBErrors(t *testing.T) {
 	e.web(t, session, "GET", "/api/auth/me", 200)
 }
 
-func TestHealthAndEnrollmentBoundaries(t *testing.T) {
+func TestHealthAndKeySession(t *testing.T) {
 	f := newGatewayFixture(t, nil)
 	if out := f.call(t, "/api/auth/me", nil, 200); out["actor"] != "platform_key" || out["selfTenantId"] != "" {
 		t.Fatal(out)
 	}
-	for _, ep := range []string{"", "https://localhost:8788", "https://0.0.0.0:8788", "https://[::1]:8788", "https://127.0.0.1:8788"} {
-		f.agentEndpoint = ep
-		out := f.call(t, "/api/codes", map[string]string{"tenantId": f.device.TenantID}, 200)
-		if out["agentCommand"] != "" || out["agentCommandReason"] == "" {
-			t.Fatal("unexpected command for", ep)
-		}
-	}
 	if out := f.call(t, "/healthz", nil, 200); out["ok"] != true || out["usageHealthy"] != false || out["usageError"] == "" {
 		t.Fatal(out)
-	}
-	res, err := f.agent.Client().Post(f.agent.URL+"/agent/v1/reports", "application/json", strings.NewReader("{}"))
-	if res != nil {
-		res.Body.Close()
-	}
-	if err == nil || !strings.Contains(err.Error(), "certificate") {
-		t.Fatalf("dedicated mTLS did not reject missing certificate: %v", err)
 	}
 }
 

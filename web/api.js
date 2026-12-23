@@ -184,7 +184,6 @@ export const api = {
   listTokenEvents: (params, opts) => request('GET', `/api/token-events${query(params)}`, undefined, opts),
   listAuditLogs: (params, opts) => request('GET', `/api/audit-logs${query(params)}`, undefined, opts),
   listReports: (params, opts) => request('GET', `/api/reports${query(params)}`, undefined, opts),
-  createRegistrationCode: (payload = {}, opts) => request('POST', '/api/codes', payload, opts),
 
   // Auth
   login: (key, opts) => request('POST', '/api/auth/login', { key }, opts),

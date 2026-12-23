@@ -5,7 +5,15 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 )
+
+// ApplyPushForTest lets external tests take a login over.
+func (d *Daemon) ApplyPushForTest(msg hub.ServerMessage) error {
+	_, err := d.applyPush(msg)
+	return err
+}
 
 // PrivateFileForTest lets external integration tests check native permissions.
 func PrivateFileForTest(path string, info os.FileInfo) bool {
@@ -71,13 +79,5 @@ func TestPrivatePublish(t *testing.T) {
 			}
 		}
 		wantFile(t, dst, data)
-	}
-	pem := filepath.Join(dir, "device.pem")
-	_, fp, err := LoadOrCreateIdentity(pem, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info := InspectIdentity(pem); !info.PermOK || info.Fingerprint != fp || info.Error != "" {
-		t.Fatalf("identity: %+v", info)
 	}
 }

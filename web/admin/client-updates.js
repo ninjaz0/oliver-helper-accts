@@ -5,7 +5,7 @@ import { esc, fmtDateTime, setBusy } from '../format.js';
 
 const STATUS = {
   current: ['已是要求的版本', 'success'], pending: ['等待更新', 'neutral'], failed: ['更新失败', 'warn'],
-  undone: ['已恢复旧版', 'danger'], legacy: ['不能自动更新', 'warn'],
+  undone: ['已恢复旧版', 'danger'], legacy: ['需要重新安装', 'warn'],
 };
 const ORDER = ['undone', 'failed', 'pending', 'legacy', 'current'];
 const PLATFORM = { 'darwin-arm64': 'Mac', 'darwin-amd64': 'Mac', 'windows-amd64': 'Windows x64', 'windows-arm64': 'Windows ARM64' };

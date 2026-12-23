@@ -81,11 +81,7 @@ func (f *poolFixture) setPools(tenantID, name string, pools ...TenantPoolInput) 
 func (f *poolFixture) device(tenantID string) string {
 	f.t.Helper()
 	f.seq++
-	code, _, err := f.st.CreateEnrollmentCode(tenantID, "", "platform")
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	dev, _, err := f.st.RegisterDevice(code, fmt.Sprintf("Dev-%d", f.seq), "darwin", "arm64", "h", AppInfo{}, fmt.Sprintf("fp-pool-%d", f.seq))
+	dev, _, _, err := f.st.BindDevice(tenantID, fmt.Sprintf("Dev-%d", f.seq), "darwin", "arm64", "h", AppInfo{})
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -157,7 +153,7 @@ func TestTenantWithoutValidPoolsStillSignsInAndBindsDevices(t *testing.T) {
 		if _, _, err := f.st.CreateShareGrantTerm(acc, dev.ID, tc.id, GrantTerm{FollowPoolExpiry: true}, "tenant"); !errors.Is(err, ErrForbidden) {
 			t.Fatalf("%s: tenant must not assign accounts outside valid pools, got %v", tc.name, err)
 		}
-		snap, err := f.st.BuildSnapshot("tenant", tc.id, "", nil)
+		snap, err := f.st.BuildSnapshot("tenant", tc.id, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -168,7 +164,7 @@ func TestTenantWithoutValidPoolsStillSignsInAndBindsDevices(t *testing.T) {
 			t.Fatalf("%s: devices must stay visible: devices=%d (%s)", tc.name, len(snap.Devices), devCode)
 		}
 	}
-	snap, err := f.st.BuildSnapshot("tenant", lapsed, "", nil)
+	snap, err := f.st.BuildSnapshot("tenant", lapsed, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +217,7 @@ func TestPerPoolExpiryVisibilityAndWidestCoverage(t *testing.T) {
 	}
 	tx.Rollback()
 
-	snap, err := f.st.BuildSnapshot("tenant", ten, "", nil)
+	snap, err := f.st.BuildSnapshot("tenant", ten, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +239,7 @@ func TestPerPoolExpiryVisibilityAndWidestCoverage(t *testing.T) {
 	if ts := snap.Tenants[0]; len(ts.PoolIDs) != 3 || slices.Contains(ts.PoolIDs, p3) || len(ts.Pools) != 4 {
 		t.Fatalf("tenant poolIds must list only valid pools, pools all bindings: %+v", ts)
 	}
-	platform, err := f.st.BuildSnapshot("platform", "", "", nil)
+	platform, err := f.st.BuildSnapshot("platform", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +277,7 @@ func TestPerPoolExpiryVisibilityAndWidestCoverage(t *testing.T) {
 		t.Fatalf("custom duration still requires minutes, got %v", err)
 	}
 	// Permanent grants sort after limited ones within the same status, and survive time.
-	snap, _ = f.st.BuildSnapshot("tenant", ten, "", nil)
+	snap, _ = f.st.BuildSnapshot("tenant", ten, nil)
 	if last := snap.Grants[len(snap.Grants)-1]; last.ID != permanent.ID || last.EndsAt != "" || !last.FollowPoolExpiry {
 		t.Fatalf("permanent grant must sort last with empty endsAt: %+v", last)
 	}

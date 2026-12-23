@@ -10,168 +10,19 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
-// --- Enrollment Codes & Devices ---
-
-// CreateEnrollmentCode creates a 10-minute one-time code for enrolling a device under tenantID.
-func (s *Store) CreateEnrollmentCode(tenantID, label, actor string) (rawCode string, expiresAt int64, err error) {
-	now := s.now().Unix()
-	expiresAt = now + 600
-	raw := strings.ToUpper(NewSecret()[:16])
-	rawCode = fmt.Sprintf("%s-%s-%s-%s", raw[0:4], raw[4:8], raw[8:12], raw[12:16])
-
-	tx, err := s.db.Begin()
-	if err != nil {
-		return "", 0, err
-	}
-	defer tx.Rollback()
-
-	var status string
-	if err := tx.QueryRow(`SELECT status FROM tenants WHERE id=?`, tenantID).Scan(&status); errors.Is(err, sql.ErrNoRows) {
-		return "", 0, ErrNotFound
-	} else if err != nil {
-		return "", 0, err
-	}
-	if status != "active" {
-		return "", 0, fmt.Errorf("%w: 租户已暂停，无法发放注册码", ErrForbidden)
-	}
-	if _, err := tx.Exec(`DELETE FROM enrollment_codes WHERE expires_at <= ?`, now); err != nil {
-		return "", 0, err
-	}
-	if _, err := tx.Exec(
-		`INSERT INTO enrollment_codes(code_hash, tenant_id, label, expires_at, created_at) VALUES(?,?,?,?,?)`,
-		HashSHA256(normalizeCode(rawCode)), tenantID, strings.TrimSpace(label), expiresAt, now,
-	); err != nil {
-		return "", 0, err
-	}
-	if err := s.recordAuditTx(tx, tenantID, actor, "生成设备注册码", "tenant", tenantID, "有效期 10 分钟", now); err != nil {
-		return "", 0, err
-	}
-	return rawCode, expiresAt, tx.Commit()
-}
-
-func normalizeCode(code string) string {
-	return strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(code), "-", ""))
-}
-
-// RegisterDevice consumes a one-time enrollment code and binds a device certificate fingerprint.
-func (s *Store) RegisterDevice(code, name, osName, arch, hostname string, appInfo AppInfo, certFingerprint string) (Device, string, error) {
-	name = strings.TrimSpace(name)
-	if name == "" || len([]rune(name)) > 64 {
-		return Device{}, "", fmt.Errorf("%w: 设备名称需为 1-64 个字符", ErrInvalid)
-	}
-	if certFingerprint == "" {
-		return Device{}, "", fmt.Errorf("%w: 缺少设备证书指纹", ErrInvalid)
-	}
-	now := s.now().Unix()
-	appRaw, _ := json.Marshal(appInfo)
-
-	tx, err := s.db.Begin()
-	if err != nil {
-		return Device{}, "", err
-	}
-	defer tx.Rollback()
-
-	if _, err := tx.Exec(`DELETE FROM enrollment_codes WHERE expires_at <= ?`, now); err != nil {
-		return Device{}, "", err
-	}
-	var revokedCert bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM revoked_certs WHERE fingerprint = ?)`, certFingerprint).Scan(&revokedCert); err != nil {
-		return Device{}, "", err
-	}
-	if revokedCert {
-		return Device{}, "", fmt.Errorf("%w: 该设备证书已被永久吊销，请重新生成设备密钥", ErrForbidden)
-	}
-	var exists bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM devices WHERE cert_fingerprint = ?)`, certFingerprint).Scan(&exists); err != nil {
-		return Device{}, "", err
-	}
-	if exists {
-		return Device{}, "", fmt.Errorf("%w: 该设备证书已注册", ErrConflict)
-	}
-
-	var tenantID string
-	err = tx.QueryRow(`DELETE FROM enrollment_codes WHERE code_hash = ? AND expires_at > ? RETURNING tenant_id`,
-		HashSHA256(normalizeCode(code)), now).Scan(&tenantID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Device{}, "", fmt.Errorf("%w: 注册码无效、已使用或已过期", ErrInvalid)
-	}
-	if err != nil {
-		return Device{}, "", err
-	}
-
-	var tenantName, tenantStatus string
-	var maxDevices int
-	if err := tx.QueryRow(`SELECT name, status, max_devices FROM tenants WHERE id=?`, tenantID).
-		Scan(&tenantName, &tenantStatus, &maxDevices); err != nil {
-		return Device{}, "", err
-	}
-	if tenantStatus != "active" {
-		return Device{}, "", fmt.Errorf("%w: 租户已暂停", ErrForbidden)
-	}
-	var activeDevices int
-	if err := tx.QueryRow(`SELECT count(*) FROM devices WHERE tenant_id=? AND status='active'`, tenantID).Scan(&activeDevices); err != nil {
-		return Device{}, "", err
-	}
-	if activeDevices >= maxDevices {
-		return Device{}, "", fmt.Errorf("%w: 已达到租户最大设备数上限 (%d)", ErrConflict, maxDevices)
-	}
-
-	dev := Device{
-		ID:              NewID("dev"),
-		TenantID:        tenantID,
-		Name:            name,
-		OS:              strings.TrimSpace(osName),
-		Arch:            strings.TrimSpace(arch),
-		Hostname:        strings.TrimSpace(hostname),
-		AppInfoJSON:     string(appRaw),
-		CertFingerprint: certFingerprint,
-		Status:          "active",
-		ProtocolVersion: 1,
-		DispatchEnabled: true,
-		LastSeenAt:      now,
-		CreatedAt:       now,
-	}
-	if _, err := tx.Exec(
-		`INSERT INTO devices(id, tenant_id, name, os, arch, hostname, app_info_json, cert_fingerprint, status, last_seen_at, created_at)
-		 VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-		dev.ID, dev.TenantID, dev.Name, dev.OS, dev.Arch, dev.Hostname, dev.AppInfoJSON, dev.CertFingerprint, dev.Status, dev.LastSeenAt, dev.CreatedAt,
-	); err != nil {
-		return Device{}, "", err
-	}
-	if err := s.recordAuditTx(tx, tenantID, DeviceOwner(dev.ID), "登记设备", "device", dev.ID, fmt.Sprintf("%s (%s/%s)", dev.Name, dev.OS, dev.Arch), now); err != nil {
-		return Device{}, "", err
-	}
-	return dev, tenantName, tx.Commit()
-}
-
-// LookupActiveDeviceByCert finds an active (non-revoked) device by its pinned cert fingerprint.
-func (s *Store) LookupActiveDeviceByCert(certFingerprint string) (Device, error) {
-	var d Device
-	var fp, th sql.NullString
-	err := s.db.QueryRow(
-		`SELECT id, tenant_id, name, os, arch, hostname, app_info_json, cert_fingerprint, token_hash, grant_seq, status, last_seen_at, created_at, protocol_version, device_seq, dispatch_enabled,cert_issued_at,cert_expires_at
-		 FROM devices WHERE cert_fingerprint = ? AND status = 'active'`, certFingerprint,
-	).Scan(&d.ID, &d.TenantID, &d.Name, &d.OS, &d.Arch, &d.Hostname, &d.AppInfoJSON, &fp, &th, &d.GrantSeq, &d.Status, &d.LastSeenAt, &d.CreatedAt, &d.ProtocolVersion, &d.DeviceSeq, &d.DispatchEnabled, &d.CertIssuedAt, &d.CertExpiresAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return d, ErrNotFound
-	}
-	d.CertFingerprint = fp.String
-	d.TokenHash = th.String
-	return d, err
-}
+// --- Devices ---
 
 // LookupActiveDeviceByTokenHash finds an active (non-revoked) device by its Bearer token hash.
 func (s *Store) LookupActiveDeviceByTokenHash(tokenHash string) (Device, error) {
 	var d Device
-	var fp, th sql.NullString
+	var th sql.NullString
 	err := s.db.QueryRow(
-		`SELECT id, tenant_id, name, os, arch, hostname, app_info_json, cert_fingerprint, token_hash, grant_seq, status, last_seen_at, created_at, protocol_version, device_seq, dispatch_enabled,cert_issued_at,cert_expires_at
+		`SELECT id, tenant_id, name, os, arch, hostname, app_info_json, token_hash, grant_seq, status, last_seen_at, created_at, device_seq, dispatch_enabled
 		 FROM devices WHERE token_hash = ? AND status = 'active'`, tokenHash,
-	).Scan(&d.ID, &d.TenantID, &d.Name, &d.OS, &d.Arch, &d.Hostname, &d.AppInfoJSON, &fp, &th, &d.GrantSeq, &d.Status, &d.LastSeenAt, &d.CreatedAt, &d.ProtocolVersion, &d.DeviceSeq, &d.DispatchEnabled, &d.CertIssuedAt, &d.CertExpiresAt)
+	).Scan(&d.ID, &d.TenantID, &d.Name, &d.OS, &d.Arch, &d.Hostname, &d.AppInfoJSON, &th, &d.GrantSeq, &d.Status, &d.LastSeenAt, &d.CreatedAt, &d.DeviceSeq, &d.DispatchEnabled)
 	if errors.Is(err, sql.ErrNoRows) {
 		return d, ErrNotFound
 	}
-	d.CertFingerprint = fp.String
 	d.TokenHash = th.String
 	return d, err
 }
@@ -182,22 +33,9 @@ func (s *Store) LoginDevice(username, password, name, osName, arch, hostname str
 	if u == "" || password == "" {
 		return Device{}, "", "", fmt.Errorf("%w: 请输入账号和密码", ErrInvalid)
 	}
-	name = strings.TrimSpace(name)
-	if name == "" {
-		name = strings.TrimSpace(hostname)
-	}
-	if name == "" {
-		name = "Mac"
-	}
-	if len([]rune(name)) > 64 {
-		name = string([]rune(name)[:64])
-	}
-	now := s.now().Unix()
-	appRaw, _ := json.Marshal(appInfo)
-
 	// Verify password outside write transaction so PBKDF2 does not hold the SQLite write lock.
 	// is_admin is deliberately ignored: desktop devices are always tenant-scoped.
-	tenantID, tenantName, tenantStatus, _, _, err := s.LookupTenantByCredentials(u, password)
+	tenantID, _, tenantStatus, _, _, err := s.LookupTenantByCredentials(u, password)
 	if errors.Is(err, ErrNotFound) {
 		return Device{}, "", "", fmt.Errorf("%w: 账号或密码错误", ErrForbidden)
 	}
@@ -213,6 +51,25 @@ func (s *Store) LoginDevice(username, password, name, osName, arch, hostname str
 		return Device{}, "", "", fmt.Errorf("%w: 请先在网页登录并修改临时密码", ErrForbidden)
 	}
 
+	return s.BindDevice(tenantID, name, osName, arch, hostname, appInfo)
+}
+
+// BindDevice adds a computer to a tenant. It returns the name of the tenant and
+// the login of the computer.
+func (s *Store) BindDevice(tenantID, name, osName, arch, hostname string, appInfo AppInfo) (Device, string, string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = strings.TrimSpace(hostname)
+	}
+	if name == "" {
+		name = "Mac"
+	}
+	if len([]rune(name)) > 64 {
+		name = string([]rune(name)[:64])
+	}
+	now := s.now().Unix()
+	appRaw, _ := json.Marshal(appInfo)
+
 	rawToken := "accts_d_" + NewSecret()
 	tokenHash := HashSHA256(rawToken)
 
@@ -222,6 +79,7 @@ func (s *Store) LoginDevice(username, password, name, osName, arch, hostname str
 	}
 	defer tx.Rollback()
 
+	var tenantName, tenantStatus string
 	var maxDevices int
 	if err := tx.QueryRow(`SELECT name, status, max_devices FROM tenants WHERE id=?`, tenantID).
 		Scan(&tenantName, &tenantStatus, &maxDevices); err != nil {
@@ -248,14 +106,13 @@ func (s *Store) LoginDevice(username, password, name, osName, arch, hostname str
 		AppInfoJSON:     string(appRaw),
 		TokenHash:       tokenHash,
 		Status:          "active",
-		ProtocolVersion: 1,
 		DispatchEnabled: true,
 		LastSeenAt:      now,
 		CreatedAt:       now,
 	}
 	if _, err := tx.Exec(
-		`INSERT INTO devices(id, tenant_id, name, os, arch, hostname, app_info_json, cert_fingerprint, token_hash, grant_seq, status, last_seen_at, created_at)
-		 VALUES(?,?,?,?,?,?,?,NULL,?,0,?,?,?)`,
+		`INSERT INTO devices(id, tenant_id, name, os, arch, hostname, app_info_json, token_hash, grant_seq, status, last_seen_at, created_at)
+		 VALUES(?,?,?,?,?,?,?,?,0,?,?,?)`,
 		dev.ID, dev.TenantID, dev.Name, dev.OS, dev.Arch, dev.Hostname, dev.AppInfoJSON, dev.TokenHash, dev.Status, dev.LastSeenAt, dev.CreatedAt,
 	); err != nil {
 		return Device{}, "", "", err
@@ -277,8 +134,7 @@ func (s *Store) LogoutDevice(deviceID string) error {
 	defer tx.Rollback()
 
 	var tenantID, name, status string
-	var certFP sql.NullString
-	err = tx.QueryRow(`SELECT tenant_id, name, status, cert_fingerprint FROM devices WHERE id=?`, deviceID).Scan(&tenantID, &name, &status, &certFP)
+	err = tx.QueryRow(`SELECT tenant_id, name, status FROM devices WHERE id=?`, deviceID).Scan(&tenantID, &name, &status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -295,15 +151,7 @@ func (s *Store) LogoutDevice(deviceID string) error {
 	if openLease > 0 {
 		return fmt.Errorf("%w: 当前存在未归还的独占租约，请先归还后再退出登录", ErrConflict)
 	}
-	if certFP.Valid && certFP.String != "" {
-		if _, err := tx.Exec(
-			`INSERT OR REPLACE INTO revoked_certs(fingerprint, device_id, tenant_id, reason, revoked_at) VALUES(?,?,?,?,?)`,
-			certFP.String, deviceID, tenantID, "设备主动退出登录", now,
-		); err != nil {
-			return err
-		}
-	}
-	if _, err := tx.Exec(`UPDATE devices SET status='revoked', cert_fingerprint=NULL,cert_issued_at=0,cert_expires_at=0, token_hash=NULL, grant_seq=grant_seq+1, device_seq=device_seq+1 WHERE id=?`, deviceID); err != nil {
+	if _, err := tx.Exec(`UPDATE devices SET status='revoked', token_hash=NULL, grant_seq=grant_seq+1, device_seq=device_seq+1 WHERE id=?`, deviceID); err != nil {
 		return err
 	}
 	rows, err := tx.Query(`SELECT id, account_id FROM grants WHERE device_id=? AND status IN ('active','standby','returning')`, deviceID)
@@ -353,7 +201,7 @@ func (s *Store) IsGrantClosedForDevice(grantID, accountID, deviceID string) (boo
 	return closed, err
 }
 
-// RevokeDevice permanently revokes a device, clears its cert fingerprint, and handles active grants.
+// RevokeDevice permanently revokes a device, ends its login, and handles active grants.
 // If the device held a Mode B lease, that account transitions to lease_lost (requiring admin relogin/revoke).
 // If the device held a Mode A share and it was the last share, that account returns to idle.
 func (s *Store) RevokeDevice(deviceID, scopeTenantID, reason, actor string) (revokedAccountIDs []string, err error) {
@@ -368,8 +216,7 @@ func (s *Store) RevokeDevice(deviceID, scopeTenantID, reason, actor string) (rev
 	defer tx.Rollback()
 
 	var tenantID, name, status string
-	var certFP sql.NullString
-	err = tx.QueryRow(`SELECT tenant_id, name, status, cert_fingerprint FROM devices WHERE id=?`, deviceID).Scan(&tenantID, &name, &status, &certFP)
+	err = tx.QueryRow(`SELECT tenant_id, name, status FROM devices WHERE id=?`, deviceID).Scan(&tenantID, &name, &status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -383,15 +230,7 @@ func (s *Store) RevokeDevice(deviceID, scopeTenantID, reason, actor string) (rev
 		return nil, fmt.Errorf("%w: 设备已被吊销", ErrConflict)
 	}
 
-	if certFP.Valid && certFP.String != "" {
-		if _, err := tx.Exec(
-			`INSERT OR REPLACE INTO revoked_certs(fingerprint, device_id, tenant_id, reason, revoked_at) VALUES(?,?,?,?,?)`,
-			certFP.String, deviceID, tenantID, truncateErr(reason), now,
-		); err != nil {
-			return nil, err
-		}
-	}
-	if _, err := tx.Exec(`UPDATE devices SET status='revoked', cert_fingerprint=NULL,cert_issued_at=0,cert_expires_at=0, token_hash=NULL, grant_seq=grant_seq+1, device_seq=device_seq+1 WHERE id=?`, deviceID); err != nil {
+	if _, err := tx.Exec(`UPDATE devices SET status='revoked', token_hash=NULL, grant_seq=grant_seq+1, device_seq=device_seq+1 WHERE id=?`, deviceID); err != nil {
 		return nil, err
 	}
 
@@ -533,48 +372,6 @@ func (s *Store) ValidateGrantPreconditionsTerm(accountID, deviceID, kind, scopeT
 		return "", acc, conflict("occupied", fmt.Sprintf("账号当前状态 (%s) 不能发放共享授权", acc.Mode))
 	}
 	return tenantID, acc, nil
-}
-
-// RenewDeviceCert atomically rotates an active device's pinned certificate fingerprint
-// and retires the previous fingerprint into revoked_certs.
-func (s *Store) RenewDeviceCert(deviceID, oldFP, newFP string) error {
-	newFP = strings.TrimSpace(newFP)
-	if newFP == "" || newFP == oldFP {
-		return fmt.Errorf("%w: 新设备证书指纹无效或与当前证书相同", ErrInvalid)
-	}
-	now := s.now().Unix()
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	var tenantID, name string
-	err = tx.QueryRow(`SELECT tenant_id, name FROM devices WHERE id=? AND cert_fingerprint=? AND status='active'`, deviceID, oldFP).Scan(&tenantID, &name)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrNotFound
-	}
-	if err != nil {
-		return err
-	}
-	var usedOrRevoked bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM revoked_certs WHERE fingerprint=?) OR EXISTS(SELECT 1 FROM devices WHERE cert_fingerprint=?)`, newFP, newFP).Scan(&usedOrRevoked); err != nil {
-		return err
-	}
-	if usedOrRevoked {
-		return fmt.Errorf("%w: 新证书指纹已被使用或已吊销", ErrConflict)
-	}
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO revoked_certs(fingerprint, device_id, tenant_id, reason, revoked_at) VALUES(?,?,?,?,?)`,
-		oldFP, deviceID, tenantID, "证书续期轮换", now); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`UPDATE devices SET cert_fingerprint=?,cert_issued_at=0,cert_expires_at=0 WHERE id=?`, newFP, deviceID); err != nil {
-		return err
-	}
-	if err := s.recordAuditTx(tx, tenantID, DeviceOwner(deviceID), "轮换设备证书", "device", deviceID, name, now); err != nil {
-		return err
-	}
-	return tx.Commit()
 }
 
 // CreateShareGrant creates a custom-duration Mode A grant; see CreateShareGrantTerm.
@@ -1590,14 +1387,4 @@ func (s *Store) switchGrant(deviceID, targetGrantID string, seq *int64, reasons 
 		return nil, "", err
 	}
 	return &target, previousGrantID, nil
-}
-
-// RecordDeviceCertValidity stores metadata from a verified certificate only
-// while the exact fingerprint is still pinned. Never guess dates for old pins.
-func (s *Store) RecordDeviceCertValidity(id, fingerprint string, issued, expires int64) error {
-	if fingerprint == "" || issued <= 0 || expires <= issued {
-		return ErrInvalid
-	}
-	return requireOneRow(s.db.Exec(`UPDATE devices SET cert_issued_at=?,cert_expires_at=?
-  WHERE id=? AND status='active' AND cert_fingerprint=?`, issued, expires, id, fingerprint))
 }

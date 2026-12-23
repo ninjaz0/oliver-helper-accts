@@ -168,12 +168,8 @@ type Device struct {
 	Arch            string
 	Hostname        string
 	AppInfoJSON     string
-	CertFingerprint string
-	CertIssuedAt    int64
-	CertExpiresAt   int64
 	TokenHash       string
 	GrantSeq        int64
-	ProtocolVersion int
 	DeviceSeq       int64
 	DispatchEnabled bool
 	Status          string

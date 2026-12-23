@@ -14,7 +14,6 @@ func TestClosedLeaseCanOnlyAcknowledgeCleanup(t *testing.T) {
 			f := newPoolFixture(t)
 			s := f.st
 			g, a, b := makeLease(t, s)
-			deletionOK(t, s.UseProtocolV2(g.DeviceID))
 			deletionOK(t, s.RecordGrantPush(g.ID))
 			other := registerTestDevice(t, s, g.TenantID)
 			outcome := "lease_lost"

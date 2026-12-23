@@ -112,7 +112,6 @@ func TestExclusivePausedDeviceStaysPaused(t *testing.T) {
 		t.Fatal("paused device list", views)
 	}
 	// An explicit selection on the device resumes delivery.
-	exclusiveOK(t, s.UseProtocolV2(d))
 	state, err := s.DispatchState(d)
 	exclusiveOK(t, err)
 	exclusiveOK(t, s.SelectGrant(d, views[0].ID, state.Seq))

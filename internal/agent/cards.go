@@ -44,15 +44,8 @@ const (
 // announce tells the server what this program can do. Every request for the
 // state needs it: without it the server takes the program for an older one.
 func announce(r *http.Request) {
-	var features []string
 	if signsInHere {
-		features = append(features, "client-login")
-	}
-	if canUpdateItself() {
-		features = append(features, "auto-update")
-	}
-	if len(features) > 0 {
-		r.Header.Set("X-ACCTS-Features", strings.Join(features, ","))
+		r.Header.Set("X-ACCTS-Features", "client-login")
 	}
 	announceBuild(r)
 }

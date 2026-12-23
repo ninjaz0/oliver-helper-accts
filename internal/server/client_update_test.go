@@ -45,13 +45,7 @@ func newUpdateServer(t *testing.T) *updateServer {
 		}
 		u.users[name] = id
 	}
-	u.http = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/agent/") {
-			u.AgentHandler().ServeHTTP(w, r)
-			return
-		}
-		u.Handler().ServeHTTP(w, r)
-	}))
+	u.http = httptest.NewServer(u.Handler())
 	t.Cleanup(u.http.Close)
 	return u
 }
@@ -107,14 +101,14 @@ func (u *updateServer) computer(user string, build int) *updateComputer {
 }
 
 func (c *updateComputer) header() http.Header {
-	h := http.Header{"X-Accts-Protocol": {"2"}, "Content-Type": {"application/json"}}
+	h := http.Header{"Content-Type": {"application/json"}}
 	if c.token != "" {
 		h.Set("Authorization", "Bearer "+c.token)
 	}
 	if c.build > 0 {
 		h.Set(buildHeader, fmt.Sprint(c.build))
 		h.Set(platformHeader, "windows-amd64")
-		h.Set(featuresHeader, "client-login,auto-update")
+		h.Set(featuresHeader, "client-login")
 	}
 	return h
 }
@@ -253,15 +247,12 @@ func TestMissingBuildRequiresUpgrade(t *testing.T) {
 	if got := old.connects("/agent/v2/stream"); got != http.StatusUpgradeRequired {
 		t.Fatal(got)
 	}
-	if got := old.connects("/agent/v1/stream"); got != http.StatusUpgradeRequired {
-		t.Fatal("unexpected status for v1", got)
-	}
-	for _, path := range []string{"/agent/v1/login", "/agent/v1/register"} {
+	for _, path := range []string{"/agent/v1/login"} {
 		for _, build := range []string{"", "0", "-1", "65536", "unknown"} {
 			r := httptest.NewRequest("POST", path, strings.NewReader("{}"))
 			r.Header.Set(buildHeader, build)
 			w := httptest.NewRecorder()
-			u.AgentHandler().ServeHTTP(w, r)
+			u.Handler().ServeHTTP(w, r)
 			if w.Code != http.StatusUpgradeRequired || !strings.Contains(w.Body.String(), "下载新版") {
 				t.Fatal(path, build, w.Code, w.Body.String())
 			}
@@ -293,8 +284,8 @@ func TestClientUpdateConsole(t *testing.T) {
 		return v
 	}
 	c := u.computer("tester", 700)
-	cli := u.computer("other", 700)
-	u.must(u.store.SawClient(cli.id, 700, "windows-amd64", false))
+	old := u.computer("other", 700)
+	u.must(u.store.SawClient(old.id, 0, ""))
 	c.wants()
 	out := call("GET", "", nil, 200)
 	releases := out["releases"].([]any)

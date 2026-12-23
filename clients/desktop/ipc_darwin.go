@@ -204,7 +204,7 @@ func decodeIPCResult(method string, data json.RawMessage) (any, error) {
 			return nil, errIncompatible
 		}
 		return r, nil
-	case "request_swap", "restore_personal", "renew_cert":
+	case "request_swap", "restore_personal":
 		var fields map[string]json.RawMessage
 		var s agent.LocalSnapshot
 		if json.Unmarshal(data, &fields) != nil || json.Unmarshal(fields["snapshot"], &s) != nil || s.SchemaVersion != agent.SnapshotSchemaVersion {

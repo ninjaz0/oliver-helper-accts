@@ -62,19 +62,11 @@ func TestSingleRefreshOwnerAndModeExclusivity(t *testing.T) {
 	}
 
 	// Register two devices
-	code1, _, err := st.CreateEnrollmentCode(tenantID, "d1", "platform")
+	dev1, _, _, err := st.BindDevice(tenantID, "Mac-1", "darwin", "arm64", "mbp1", AppInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	dev1, _, err := st.RegisterDevice(code1, "Mac-1", "darwin", "arm64", "mbp1", AppInfo{}, "fp-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	code2, _, err := st.CreateEnrollmentCode(tenantID, "d2", "platform")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dev2, _, err := st.RegisterDevice(code2, "Win-2", "windows", "amd64", "pc2", AppInfo{}, "fp-2")
+	dev2, _, _, err := st.BindDevice(tenantID, "Win-2", "windows", "amd64", "pc2", AppInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,50 +132,6 @@ func TestSingleRefreshOwnerAndModeExclusivity(t *testing.T) {
 	wrongAccepted, err := st.AcceptLeaseTokenUpload(lease.ID, accID, dev2.ID, 99, rotated, "cg-1", "", now.Add(8*time.Hour).Unix())
 	if !errors.Is(err, ErrForbidden) || wrongAccepted {
 		t.Fatalf("expected wrong device upload rejected, got accepted=%v err=%v", wrongAccepted, err)
-	}
-}
-
-func TestRevokedCertCannotReEnrollAndCertRenew(t *testing.T) {
-	st := openTestStore(t)
-	now := time.Date(2026, 12, 19, 15, 0, 0, 0, time.UTC)
-	st.SetClock(func() time.Time { return now })
-
-	tenID, err := st.CreateTenant(TenantInput{Username: NewID("u"), Password: "password-123456", Name: "CertTenant", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 1}, "platform")
-	if err != nil {
-		t.Fatal(err)
-	}
-	c1, _, err := st.CreateEnrollmentCode(tenID, "", "platform")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dev, _, err := st.RegisterDevice(c1, "DevA", "darwin", "arm64", "h1", AppInfo{}, "fp-original")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Renew cert -> old fingerprint retired into revoked_certs, new fingerprint active.
-	if err := st.RenewDeviceCert(dev.ID, "fp-original", "fp-renewed"); err != nil {
-		t.Fatalf("RenewDeviceCert failed: %v", err)
-	}
-	if _, err := st.LookupActiveDeviceByCert("fp-original"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("old cert should no longer be active, got %v", err)
-	}
-	if got, err := st.LookupActiveDeviceByCert("fp-renewed"); err != nil || got.ID != dev.ID {
-		t.Fatalf("new cert should resolve device, got %+v err=%v", got, err)
-	}
-
-	// Revoke device permanently -> neither old nor renewed cert can re-enroll.
-	if _, err := st.RevokeDevice(dev.ID, "", "lost laptop", "platform"); err != nil {
-		t.Fatal(err)
-	}
-	for _, fp := range []string{"fp-original", "fp-renewed"} {
-		c2, _, err := st.CreateEnrollmentCode(tenID, "", "platform")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, _, err := st.RegisterDevice(c2, "ReEnroll", "darwin", "arm64", "h2", AppInfo{}, fp); !errors.Is(err, ErrForbidden) {
-			t.Fatalf("revoked fingerprint %s must be blocked from re-enroll, got %v", fp, err)
-		}
 	}
 }
 
@@ -297,8 +245,7 @@ func TestRotateShareGrantAtomicPreservesExpiryAndProtectsLease(t *testing.T) {
 	// Initially put ONLY acc1 in pool -> rotate must fail WITHOUT revoking original share!
 	_ = st.UpdatePool(poolID, "P1", "", []string{acc1}, "platform")
 
-	c1, _, _ := st.CreateEnrollmentCode(tenID, "", "platform")
-	dev1, _, _ := st.RegisterDevice(c1, "Dev1", "darwin", "arm64", "h1", AppInfo{}, "fp-rot-1")
+	dev1, _, _, _ := st.BindDevice(tenID, "Dev1", "darwin", "arm64", "h1", AppInfo{})
 
 	g1, _, err := st.CreateShareGrant(acc1, dev1.ID, tenID, 30, "tenant:"+tenID)
 	if err != nil {
@@ -459,11 +406,7 @@ func TestStaleRefreshErrorCannotOverwriteRelogin(t *testing.T) {
 
 func registerTestDevice(t *testing.T, st *Store, tenant string) Device {
 	t.Helper()
-	code, _, err := st.CreateEnrollmentCode(tenant, "", "platform")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dev, _, err := st.RegisterDevice(code, "test", "", "", "", AppInfo{}, NewID("fp"))
+	dev, _, _, err := st.BindDevice(tenant, "test", "", "", "", AppInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -606,7 +549,7 @@ func TestTenantSnapshotWhitelistsPoolsAndRedactsForeignOwner(t *testing.T) {
 	if _, err := st.db.Exec(`UPDATE accounts SET last_error='private diagnostic'`); err != nil {
 		t.Fatal(err)
 	}
-	snap, err := st.BuildSnapshot("tenant", tenant, "", nil)
+	snap, err := st.BuildSnapshot("tenant", tenant, nil)
 	if err != nil || len(snap.Accounts) != 1 {
 		t.Fatalf("snapshot: %v", err)
 	}
@@ -620,7 +563,7 @@ func TestTenantSnapshotWhitelistsPoolsAndRedactsForeignOwner(t *testing.T) {
 			t.Fatalf("cross-tenant leak: %s", value)
 		}
 	}
-	snap, err = st.BuildSnapshot("platform", "", "", nil)
+	snap, err = st.BuildSnapshot("platform", "", nil)
 	if err != nil || snap.Accounts[0].ProxyURL != "https://proxy.test:8080" {
 		t.Fatalf("platform proxy: %v", err)
 	}
@@ -748,7 +691,7 @@ func TestSharedAccountUnlimitedAndActiveUsersCount(t *testing.T) {
 	}
 
 	// Verify platform snapshot reports 7 grants and 3 distinct concurrent users.
-	pSnap, err := st.BuildSnapshot("platform", "", "", nil)
+	pSnap, err := st.BuildSnapshot("platform", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -764,7 +707,7 @@ func TestSharedAccountUnlimitedAndActiveUsersCount(t *testing.T) {
 	}
 
 	// Verify tenant snapshot reports own grants (2) and global concurrent users (3).
-	tSnap, err := st.BuildSnapshot("tenant", t1, "", nil)
+	tSnap, err := st.BuildSnapshot("tenant", t1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -799,7 +742,7 @@ func TestSharedAccountUnlimitedAndActiveUsersCount(t *testing.T) {
 	if _, _, err := st.ReleaseGrant(t3Grants[1], t3, false, "platform"); err != nil {
 		t.Fatal(err)
 	}
-	pSnap, err = st.BuildSnapshot("platform", "", "", nil)
+	pSnap, err = st.BuildSnapshot("platform", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -826,7 +769,7 @@ func TestExpirySeparatesLostReturningAndUndelivered(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = now.Add(2 * time.Hour)
-	if err := st.TouchDeviceHeartbeat(ret.DeviceID, nil); err != nil {
+	if _, err := st.db.Exec("UPDATE devices SET last_seen_at=? WHERE id=?", now.Unix(), ret.DeviceID); err != nil {
 		t.Fatal(err)
 	}
 	shares, returns, losses, err := st.ExpireGrants(3600)
@@ -954,11 +897,7 @@ func TestAccountDispatchModeEnforcementAndSwitching(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	code, _, err := st.CreateEnrollmentCode(tID, "dev", "platform")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dev, _, err := st.RegisterDevice(code, "Mac", "darwin", "arm64", "mac", AppInfo{}, "fp_disp_1")
+	dev, _, _, err := st.BindDevice(tID, "Mac", "darwin", "arm64", "mac", AppInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}

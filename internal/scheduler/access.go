@@ -70,11 +70,7 @@ func (c *Coordinator) syncTenantDevicesLocked(ctx context.Context, tenantID, ext
 	}
 }
 
-// AfterLeaseReturned continues a managed swap only on the same live session.
-func (c *Coordinator) AfterLeaseReturned(ctx context.Context, deviceID, returnedAccountID string) {
-	c.AfterSessionReturn(ctx, deviceID, returnedAccountID, c.hub.Current(deviceID).ID)
-}
-
+// AfterSessionReturn continues a managed swap only on the same live session.
 func (c *Coordinator) AfterSessionReturn(ctx context.Context, id, returned string, conn uint64) {
 	t, err := c.store.GetTenantAccessForDevice(id)
 	if err != nil || t.AccessMode != store.AccessPoolManaged || conn == 0 {
@@ -99,7 +95,7 @@ func (c *Coordinator) Allocate(ctx context.Context, id string, conn uint64, seq 
 	}
 	defer c.lockTenant(t.TenantID)()
 	session := c.hub.Current(id)
-	if session.ID != conn || session.Protocol != 2 || session.Activated || session.Stopped {
+	if session.ID != conn || session.Activated || session.Stopped {
 		return store.ErrForbidden
 	}
 	if gid != "" {
@@ -133,7 +129,7 @@ func (c *Coordinator) notifyReleased(status string, g store.Grant, reason string
 func (c *Coordinator) PushReplacement(previous string, g store.Grant) bool {
 	if g.Status == store.GrantStatusActive {
 		session := c.hub.Current(g.DeviceID)
-		if session.Protocol == 2 && session.Activated && session.GrantID == previous {
+		if session.Activated && session.GrantID == previous {
 			cur, valid, err := c.store.CheckActiveGrantValid(g.DeviceID)
 			state, e := c.store.DispatchState(g.DeviceID)
 			if err == nil && valid && e == nil && state.Enabled && state.Excluded != g.AccountID && cur.ID == g.ID && cur.AccountID == g.AccountID && c.hub.OfferChange(session, previous, *cur) {
@@ -158,16 +154,9 @@ func (c *Coordinator) ensureDeviceLocked(ctx context.Context, tenantID, deviceID
 }
 
 func (c *Coordinator) dispatchLocked(ctx context.Context, tenantID, deviceID string, session hub.Session, interactive bool) (bool, error) {
-	// Legacy v1 login can preassign a share before a socket exists. A v2
-	// capability is sticky, including when there is no session in the Hub.
+	// Only a computer that is hosting, or that asks for an account right now.
 	allowed := func(d store.DispatchState) bool {
-		if !d.Enabled || c.hub.Current(deviceID) != session {
-			return false
-		}
-		if session.ID == 0 {
-			return d.Protocol == 1 && d.Excluded == ""
-		}
-		return session.Protocol >= d.Protocol && (session.Activated || interactive)
+		return d.Enabled && session.ID != 0 && c.hub.Current(deviceID) == session && (session.Activated || interactive)
 	}
 	d, err := c.store.DispatchState(deviceID)
 	if err != nil || !allowed(d) {

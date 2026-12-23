@@ -46,12 +46,6 @@ type RemoteDeviceState struct {
 	RemoteSwapState
 }
 
-// FetchRemoteDeviceState calls GET /agent/v1/state and decodes grants, profile, and swap state.
-// Older servers omit profile or swap fields; missing profile fields stay empty so local config is preserved,
-// and missing swap fields decode as pool_free without swap.
-func FetchRemoteDeviceState(ctx context.Context, serverURL string, hc *http.Client) (RemoteDeviceState, error) {
-	return fetchRemoteDeviceState(ctx, serverURL, hc, "")
-}
 func fetchRemoteDeviceState(ctx context.Context, serverURL string, hc *http.Client, local string) (RemoteDeviceState, error) {
 	var out RemoteDeviceState
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(serverURL, "/")+"/agent/v1/state", nil)

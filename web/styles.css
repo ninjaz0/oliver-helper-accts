@@ -2151,7 +2151,7 @@ body .auth-download__sub, .usage-chart .uc-tick {
 }
 
 /* Native radios retain arrow-key navigation. */
-.grant-term, .cli-enroll > div {
+.grant-term {
   min-width: 0;
   padding: 12px;
   border: 1px solid var(--border-strong);
@@ -2167,50 +2167,6 @@ body .auth-download__sub, .usage-chart .uc-tick {
 }
 .grant-term label:has(:checked) { background: var(--brand-soft); color: var(--brand-hover); }
 .grant-term label:has(:focus-visible) { outline: 2px solid var(--web-focus-color); }
-.cli-enroll > div, .cli-enroll__result {
-  display: grid;
-  gap: 10px;
-  margin-top: 10px;
-  grid-template-columns: minmax(0, 1fr);
-}
-.cli-enroll :is(button, select) {
-  max-width: 100%;
-  min-height: 40px;
-  padding: 6px 10px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-xs);
-  color: var(--ink);
-  background: var(--surface);
-}
-.cli-enroll button:enabled { cursor: pointer; color: var(--brand-hover); }
-.cli-enroll [data-toggle]:enabled {
-  min-height: 28px;
-  padding: 4px 6px;
-  border: 0;
-  background: none;
-  font-size: var(--text-xs);
-  color: var(--ink-muted);
-}
-.cli-enroll [data-toggle]:enabled:hover { color: var(--ink); }
-.cli-enroll [data-toggle]::before {
-  content: "";
-  display: inline-block;
-  width: 5px;
-  height: 5px;
-  margin-right: 8px;
-  vertical-align: 2px;
-  border: solid currentColor;
-  border-width: 0 1.5px 1.5px 0;
-  transform: rotate(-45deg);
-}
-.cli-enroll [data-toggle][aria-expanded="true"]::before { transform: rotate(45deg); }
-.cli-enroll button:disabled { color: var(--ink-secondary); background: var(--surface-subtle); }
-.cli-enroll code {
-  white-space: pre-wrap;
-  user-select: all;
-  background: var(--surface-sunken);
-  padding: 8px;
-}
 
 /* The shared chart caps its labels at four per 240px plot. */
 .usage-chart { min-width: 0; overflow-x: auto; }
@@ -2283,8 +2239,6 @@ body .auth-download__sub, .usage-chart .uc-tick {
 .fieldset-plain > .field > .segmented { align-self: flex-start; }
 .import-results { max-height: 260px; overflow: auto; }
 .import-results td { overflow-wrap: anywhere; }
-#cli-enroll-root { margin-top: 16px; }
-.cli-enroll > div > button, .cli-enroll__result > button { justify-self: start; }
 #acc-sort { width: auto; max-width: 100%; height: 32px; padding-block: 0; }
 .panel__note { margin: 0; padding: 8px 18px; border-bottom: 1px solid var(--hairline); }
 /* Focus moves here so that a change is announced. These are not controls. */

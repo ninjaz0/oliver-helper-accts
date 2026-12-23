@@ -117,7 +117,7 @@ func TestExclusiveAgentEndpoints(t *testing.T) {
 	}
 	// A device cannot read, and fill the audit log with, passwords endlessly.
 	audits := func() int {
-		snap, err := f.store.BuildSnapshot("platform", f.device.TenantID, "", nil)
+		snap, err := f.store.BuildSnapshot("platform", f.device.TenantID, nil)
 		check(err)
 		n := 0
 		for _, row := range snap.AuditLogs {

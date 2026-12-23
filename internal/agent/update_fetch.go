@@ -63,7 +63,7 @@ const (
 // NewUpdateSource reads the address of the server from the settings on disk. It
 // needs no login and does not touch anything else.
 func NewUpdateSource(dir string) (*UpdateSource, error) {
-	c := loadCore(dir, "", nil)
+	c := loadCore(dir, nil)
 	if c.unconfirmedServer {
 		return nil, errors.New("请先确认更新服务器")
 	}

@@ -388,7 +388,7 @@ func closeDeletionGrants(tx *sql.Tx, p DeletionImpact, now int64) ([]GrantActivi
 			// An in-flight reconciliation must not issue another login while
 			// the old client still believes this grant is active.
 			if err := requireOne(tx.Exec(`UPDATE devices SET device_seq=device_seq+1,grant_seq=grant_seq+1,
- dispatch_enabled=CASE WHEN protocol_version>=2 AND ?<>'standby' THEN 0 ELSE dispatch_enabled END WHERE id=?`, d.Status, d.ID)); err != nil {
+ dispatch_enabled=CASE WHEN ?<>'standby' THEN 0 ELSE dispatch_enabled END WHERE id=?`, d.Status, d.ID)); err != nil {
 				return nil, err
 			}
 			events = append(events, GrantActivityEvent{GrantID: d.GrantID, AccountID: p.ID, DeviceID: d.ID, TenantID: u.TenantID, Action: GrantActivityRevoked})

@@ -16,7 +16,7 @@ type serverTarget struct {
 
 func loginTarget(s agent.LocalSnapshot) serverTarget {
 	cfg := s.Config
-	editable := s.BindingStatus == "none" && !s.Enrolled && !s.Identity.Exists && !s.Identity.HasPendingRenew &&
+	editable := s.BindingStatus == "none" && !s.Enrolled &&
 		cfg.DeviceID == "" && cfg.Username == "" && cfg.TenantID == "" && s.Grant.GrantID == "" &&
 		!s.HasPendingUpload && s.Lifecycle.PendingReturn == nil && len(s.Lifecycle.Conflicts) == 0 &&
 		s.Lifecycle.DesktopPhase == "" && !s.View.Lifecycle.ReadOnly

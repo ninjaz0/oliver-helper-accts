@@ -226,8 +226,7 @@ func TestHealthLeasedAccountNeverRefreshedOn401(t *testing.T) {
 	f := newHealthFixture(t)
 	acc := f.account("lease", "cg-l", store.GrantLease, "plus")
 	tenant, _ := f.st.CreateTenant(store.TenantInput{Name: "T", Username: store.NewID("u"), Password: "password-123"}, "platform")
-	code, _, _ := f.st.CreateEnrollmentCode(tenant, "", "platform")
-	dev, _, _ := f.st.RegisterDevice(code, "d", "", "", "", store.AppInfo{}, "fp-lease")
+	dev, _, _, _ := f.st.BindDevice(tenant, "d", "", "", "", store.AppInfo{})
 	if _, _, err := f.st.CreateLeaseGrant(acc, dev.ID, "", 60, 1, vault.TokenBundle{AccessToken: "at-lease", RefreshToken: "rt-device"}, 0, "platform"); err != nil {
 		t.Fatal(err)
 	}

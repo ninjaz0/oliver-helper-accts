@@ -7,14 +7,11 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
-func TestPersistedCapabilityGuardsDispatch(t *testing.T) {
+func TestOnlyAHostingDeviceGetsAnAccount(t *testing.T) {
 	f := newHealthFixture(t)
 	acc := f.account("target", "cg-target", store.GrantShare, "plus")
 	tid := f.tenant(&store.TenantModeConfig{AccessMode: store.AccessSingle, SingleAccountID: acc})
 	id, q := f.device(tid)
-	if err := f.st.UseProtocolV2(id); err != nil {
-		t.Fatal(err)
-	}
 	blocked := func() {
 		t.Helper()
 		f.coord.SyncTenantDevices(t.Context(), tid)
@@ -23,11 +20,11 @@ func TestPersistedCapabilityGuardsDispatch(t *testing.T) {
 		}
 	}
 	blocked()
-	conn := f.h.RegisterSession(id, 2, q, nil, nil)
+	conn := f.h.Register(id, q, nil, nil)
 	blocked()
 	f.h.Unregister(id, conn)
 	blocked()
-	conn = f.h.RegisterSession(id, 2, q, nil, nil)
+	conn = f.h.Register(id, q, nil, nil)
 	if err := f.coord.Allocate(t.Context(), id, conn, 0, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -45,6 +42,7 @@ func TestManagedSwapNeedsSameLiveSession(t *testing.T) {
 			tid := f.tenant(&store.TenantModeConfig{AccessMode: store.AccessPoolManaged}, f.pool(a, b))
 			id, q := f.device(tid)
 			conn := f.h.Current(id).ID
+			f.h.Activate(id, conn, hub.ServerMessage{Type: "activated", GrantID: "returned"})
 			if err := f.st.SetTenantCurrentAccount(tid, "", b, "platform"); err != nil {
 				t.Fatal(err)
 			}
@@ -56,9 +54,9 @@ func TestManagedSwapNeedsSameLiveSession(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "restricted":
-				conn = f.h.RegisterSession(id, 2, q, nil, nil)
+				conn = f.h.Register(id, q, nil, nil)
 			case "replaced":
-				f.h.Register(id, make(chan hub.ServerMessage, 4), nil)
+				f.h.Register(id, make(chan hub.ServerMessage, 4), nil, nil)
 			}
 			f.coord.AfterSessionReturn(t.Context(), id, a, conn)
 			got := activeAccount(t, f.st, id)

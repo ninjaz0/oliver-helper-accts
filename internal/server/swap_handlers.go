@@ -107,14 +107,13 @@ func (s *Server) afterLeaseReturn(deviceID, grantID, returnedAccountID string) {
 	})
 }
 
-// autoGrantDevice runs auto dispatch for single/managed tenants; failures
-// never block the login or stream.
-func (s *Server) autoGrantDevice(ctx context.Context, deviceID string) bool {
-	pushed, err := s.coord.EnsureTenantDeviceAutoGrant(ctx, deviceID)
+// autoGrantDevice gives a new device its account. A failure never blocks the
+// login.
+func (s *Server) autoGrantDevice(ctx context.Context, deviceID string) {
+	_, err := s.coord.EnsureTenantDeviceAutoGrant(ctx, deviceID)
 	if err != nil {
 		log.Printf("auto dispatch %s: %s", deviceID, oauth.SanitizeError(err))
 	}
-	return pushed
 }
 
 // tenantMayAssign blocks manual grant changes for tenants whose account is
@@ -266,7 +265,7 @@ func (s *Server) addAgentSwapState(resp map[string]any, dev store.Device) {
 }
 
 func (s *Server) handleAgentSwapRequest(w http.ResponseWriter, r *http.Request) {
-	dev, _, ok := s.requireDevice(w, r)
+	dev, ok := s.requireDevice(w, r)
 	if !ok {
 		return
 	}

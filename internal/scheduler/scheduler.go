@@ -406,14 +406,14 @@ func (c *Coordinator) sendTokens(g store.Grant, acc store.Account, bundle vault.
 func (c *Coordinator) sendTokensWithStatus(g store.Grant, acc store.Account, bundle vault.TokenBundle) hub.SendStatus {
 	session := c.hub.Current(g.DeviceID)
 	d, err := c.store.DispatchState(g.DeviceID)
-	if err != nil || !d.Enabled || !session.Activated || session.Protocol < d.Protocol || d.Excluded == acc.ID {
+	if err != nil || !d.Enabled || !session.Activated || d.Excluded == acc.ID {
 		return hub.SendOffline
 	}
 	cur, valid, err := c.store.CheckActiveGrantValid(g.DeviceID)
 	if err != nil || !valid || cur.ID != g.ID || cur.AccountID != acc.ID || cur.Status != store.GrantStatusActive {
 		return hub.SendMismatch
 	}
-	if session.Protocol >= 2 && (session.GrantID != cur.ID || session.Seq != cur.DeviceSeq) {
+	if session.GrantID != cur.ID || session.Seq != cur.DeviceSeq {
 		// A renewal may advance the device sequence without replacing the login.
 		if session.GrantID == cur.ID && c.hub.OfferChange(session, cur.ID, *cur) {
 			return hub.SendQueued
@@ -428,10 +428,10 @@ func (c *Coordinator) sendTokensWithStatus(g store.Grant, acc store.Account, bun
 			return hub.SendMismatch
 		}
 		if cur.LastAckGeneration > 0 {
-			if _, _, err := c.store.CheckDelivery(g.DeviceID, g.ID, cur.DeviceSeq, acc.Generation, true, false); err != nil {
+			if _, err := c.store.CheckDelivery(g.DeviceID, g.ID, cur.DeviceSeq, acc.Generation, true); err != nil {
 				return hub.SendMismatch
 			}
-			return c.hub.SendToWithStatus(g.DeviceID, session.ID, hub.BuildGrantState(*cur, acc, false))
+			return c.hub.SendToWithStatus(g.DeviceID, session.ID, hub.BuildGrantState(*cur, acc))
 		}
 	} else if acc.Mode != store.ModeShared || acc.RefreshOwner != store.RefreshOwnerServer {
 		return hub.SendMismatch
@@ -595,7 +595,7 @@ func (c *Coordinator) sendLeaseReturnWithStatus(g store.Grant) hub.SendStatus {
 	if err != nil || acc.RefreshOwner != store.DeviceOwner(g.DeviceID) {
 		return hub.SendMismatch
 	}
-	msg := hub.BuildGrantState(g, acc, false)
+	msg := hub.BuildGrantState(g, acc)
 	msg.Type = "lease_return"
 	msg.Reason = "租约已到期或被管理员收回，请上传最新凭据并清空本地文件"
 	return c.hub.SendWithStatus(g.DeviceID, msg)

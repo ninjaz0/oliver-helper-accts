@@ -47,28 +47,23 @@ const (
 // egressLogin is the signed-in device that observations belong to.
 type egressLogin struct {
 	server string
-	token  string          // password login, or
-	cert   tls.Certificate // an enrolled certificate
-	roots  *x509.CertPool  // nil = the system's
+	token  string         // password login, or
+	roots  *x509.CertPool // nil = the system's
 	// key changes with anything that connections depend on, also when the
 	// same user signs in again or the server's CA is replaced.
 	key [sha256.Size]byte
 }
 
-func loadEgressLogin(server, caPath string, insecure bool, tokenPath, identityPath string) (egressLogin, bool) {
+func loadEgressLogin(server, caPath string, insecure bool, tokenPath string) (egressLogin, bool) {
 	if _, err := ValidateServerURL(server, insecure); err != nil {
 		return egressLogin{}, false
 	}
 	l := egressLogin{server: strings.TrimSuffix(server, "/")}
-	var secret []byte
-	if raw, err := readRegularFile(tokenPath); err == nil && len(bytes.TrimSpace(raw)) > 0 {
-		secret = bytes.TrimSpace(raw)
-		l.token = string(secret)
-	} else if l.cert, _, err = LoadOrCreateIdentity(identityPath, false); err == nil {
-		secret = l.cert.Certificate[0]
-	} else {
+	secret, err := readRegularFile(tokenPath)
+	if secret = bytes.TrimSpace(secret); err != nil || len(secret) == 0 {
 		return egressLogin{}, false
 	}
+	l.token = string(secret)
 	var ca []byte
 	if caPath != "" {
 		var err error
@@ -85,10 +80,7 @@ func loadEgressLogin(server, caPath string, insecure bool, tokenPath, identityPa
 
 // client talks to the main site with the device credentials.
 func (l egressLogin) client() *http.Client {
-	if l.token != "" {
-		return bearerClient(l.token, l.roots)
-	}
-	return mtlsClient(l.cert, l.roots)
+	return bearerClient(l.token, l.roots)
 }
 
 // egressCollector observes for whoever is signed in.
@@ -606,26 +598,6 @@ func (r *egressRun) post(ctx context.Context, path string, in, out any) egressRe
 	return got
 }
 
-func sameOrigin(a, b string) bool {
-	u1, err1 := url.Parse(a)
-	u2, err2 := url.Parse(b)
-	if err1 != nil || err2 != nil || u1.Hostname() == "" || u2.Hostname() == "" {
-		return false
-	}
-	portOf := func(u *url.URL) string {
-		if p := u.Port(); p != "" {
-			return p
-		}
-		if strings.EqualFold(u.Scheme, "https") {
-			return "443"
-		}
-		return "80"
-	}
-	h1 := strings.TrimSuffix(strings.ToLower(u1.Hostname()), ".")
-	h2 := strings.TrimSuffix(strings.ToLower(u2.Hostname()), ".")
-	return strings.EqualFold(u1.Scheme, u2.Scheme) && h1 == h2 && portOf(u1) == portOf(u2)
-}
-
 // send makes one observation. The connection is what is being observed, so it
 // is always a new one, and it takes the path the main site would be reached
 // by: a proxy that fails is not bypassed.
@@ -647,11 +619,6 @@ func (r *egressRun) send(ctx context.Context, entry egress.Entry, seq int64) egr
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: r.who.roots, ClientSessionCache: r.resume}
-	// Present the mTLS device certificate ONLY to the exact same origin as the
-	// enrolled agent server, never to family subdomains (v4./v6.).
-	if r.who.token == "" && len(r.who.cert.Certificate) > 0 && sameOrigin(r.who.server, entry.Origin) {
-		tlsCfg.Certificates = []tls.Certificate{r.who.cert}
-	}
 	tr := &http.Transport{
 		Proxy: http.ProxyURL(via),
 		DialContext: func(_ context.Context, network, addr string) (conn net.Conn, err error) {
@@ -740,7 +707,7 @@ func (c *Core) egressLogin() (egressLogin, bool) {
 	if !ok {
 		return egressLogin{}, false
 	}
-	return loadEgressLogin(cfg.ServerURL, cfg.CAPath, cfg.InsecureLocal, c.tokenPath, c.identityPath)
+	return loadEgressLogin(cfg.ServerURL, cfg.CAPath, cfg.InsecureLocal, c.tokenPath)
 }
 
 // holdEgress pauses observation while the login changes. Afterwards it goes on
@@ -762,11 +729,8 @@ func (c *Core) wakeEgress() {
 // ObserveEgress observes for the device that is signed in at dir until ctx
 // ends. The desktop shell runs it as a separate process while no Core does. It
 // reads the login again before every round and changes nothing.
-func ObserveEgress(ctx context.Context, dir, identityPath string) {
-	if identityPath == "" {
-		identityPath = filepath.Join(dir, "device.pem")
-	}
-	c := &Core{stateDir: dir, identityPath: identityPath, tokenPath: filepath.Join(dir, "device-token")}
+func ObserveEgress(ctx context.Context, dir string) {
+	c := &Core{stateDir: dir, tokenPath: filepath.Join(dir, "device-token")}
 	newEgressCollector(dir, func() (egressLogin, bool) {
 		c.mu.Lock()
 		err := c.loadConfig()
@@ -775,13 +739,5 @@ func ObserveEgress(ctx context.Context, dir, identityPath string) {
 			return egressLogin{}, false
 		}
 		return c.egressLogin()
-	}, nil).run(ctx)
-}
-
-// ObserveEgressCLI observes for the enrolled certificate that accts-agent run
-// uses, until ctx ends.
-func ObserveEgressCLI(ctx context.Context, dir, server, caPath string, insecure bool, identityPath string) {
-	newEgressCollector(dir, func() (egressLogin, bool) {
-		return loadEgressLogin(server, caPath, insecure, "", identityPath)
 	}, nil).run(ctx)
 }

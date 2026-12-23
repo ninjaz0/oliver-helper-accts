@@ -73,7 +73,6 @@ func TestExclusiveDeliveryIsolation(t *testing.T) {
 	exclusiveOK(t, s.StopDispatch(d))
 	state, err := s.DispatchState(d)
 	exclusiveOK(t, err)
-	exclusiveOK(t, s.UseProtocolV2(d))
 	exclusiveOK(t, s.SelectGrant(d, grants[0].ID, state.Seq))
 	g, valid, err := s.CheckActiveGrantValid(d)
 	if err != nil || !valid || g == nil || g.ID != grants[0].ID {

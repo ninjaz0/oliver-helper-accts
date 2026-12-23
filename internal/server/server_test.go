@@ -3,16 +3,12 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
-	"math/big"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -46,28 +42,7 @@ func makeTestJWT(email string, exp int64) string {
 	return h + "." + base64.RawURLEncoding.EncodeToString(b) + ".sig"
 }
 
-func makeClientCert(t *testing.T) tls.Certificate {
-	t.Helper()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 64))
-	tmpl := &x509.Certificate{
-		SerialNumber: serial,
-		NotBefore:    time.Now().Add(-time.Minute),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
-}
-
-func TestControlPlaneAndMTLSAgentFullLifecycle(t *testing.T) {
+func TestControlPlaneAndAgentFullLifecycle(t *testing.T) {
 	now := time.Now().UTC()
 	var rtSeq atomic.Int32
 	fakeOAuth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -120,12 +95,6 @@ func TestControlPlaneAndMTLSAgentFullLifecycle(t *testing.T) {
 	webTS := httptest.NewServer(srv.Handler())
 	defer webTS.Close()
 
-	// Start mTLS Agent Gateway TLS 1.3 server
-	agentTS := httptest.NewUnstartedServer(srv.AgentHandler())
-	agentTS.TLS = AgentTLSConfig()
-	agentTS.StartTLS()
-	defer agentTS.Close()
-
 	// Admin client with CookieJar
 	jar, _ := cookiejar.New(nil)
 	adminHTTP := &http.Client{Jar: jar}
@@ -174,7 +143,7 @@ func TestControlPlaneAndMTLSAgentFullLifecycle(t *testing.T) {
 		t.Fatalf("check-usage failed: code=%d resp=%+v", code, resp)
 	}
 
-	// 3. Create tenant + enrollment code
+	// 3. Create tenant
 	code, resp = postJSON(adminHTTP, webTS.URL, "/api/tenants", map[string]any{
 		"name": "客户A", "username": "customer-a", "password": "customer-a-pass",
 		"planName": "Team", "maxDevices": 5, "maxSharedGrants": 5, "maxLeases": 2,
@@ -187,82 +156,40 @@ func TestControlPlaneAndMTLSAgentFullLifecycle(t *testing.T) {
 	}
 	tenantID := resp["id"].(string)
 
-	code, resp = postJSON(adminHTTP, webTS.URL, "/api/codes", map[string]any{"tenantId": tenantID})
-	if code != 200 {
-		t.Fatalf("create code failed: code=%d resp=%+v", code, resp)
-	}
-	enrollCode := resp["code"].(string)
-
-	// 4. Enroll device over mTLS with Ed25519 client certificate
-	clientCert := makeClientCert(t)
-	tlsCfg := agentTS.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
-	tlsCfg.Certificates = []tls.Certificate{clientCert}
-	tlsCfg.MinVersion = tls.VersionTLS13
-	agentHTTP := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg}}
-
-	code, resp = postJSON(agentHTTP, agentTS.URL, "/agent/v1/register", map[string]any{
-		"code": enrollCode, "name": "Mac-Dev", "os": "darwin", "arch": "arm64", "hostname": "mbp.local",
+	// 4. Sign a computer in
+	code, resp = postJSON(http.DefaultClient, webTS.URL, "/agent/v1/login", map[string]any{
+		"username": "customer-a", "password": "customer-a-pass", "name": "Mac-Dev", "os": "darwin", "arch": "arm64", "hostname": "mbp.local",
 		"appInfo": map[string]any{"codexCliVersion": "0.166.0", "desktopAppName": "ChatGPT", "desktopAppVersion": "26.1212.42035"},
 	})
-	if code != 200 {
-		t.Fatalf("agent register failed: code=%d resp=%+v", code, resp)
+	if code != 200 || resp["tenantId"] != tenantID {
+		t.Fatalf("agent login failed: code=%d resp=%+v", code, resp)
 	}
 	devID := resp["deviceId"].(string)
+	agentHTTP := &http.Client{Transport: bearer{resp["token"].(string), http.DefaultTransport}}
 
-	// 5. Connect mTLS WebSocket stream
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	wsURL := "wss" + strings.TrimPrefix(agentTS.URL, "https") + "/agent/v1/stream"
-	wsConn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPClient: agentHTTP, HTTPHeader: http.Header{buildHeader: {"700"}}})
-	if err != nil {
-		t.Fatalf("ws dial failed: %v", err)
-	}
-	defer wsConn.CloseNow()
+	// 5. Connect its stream
+	c := openStream(t, webTS.URL, agentHTTP)
 
-	var welcome hub.ServerMessage
-	if err := wsjson.Read(ctx, wsConn, &welcome); err != nil || welcome.Type != "welcome" {
-		t.Fatalf("expected welcome, got %+v err=%v", welcome, err)
-	}
-	// The writer sends welcome concurrently with the initial grant sync.
-	// Finish that sync before creating the first grant so the test observes
-	// only the push caused by the admin request.
-	if err := wsjson.Write(ctx, wsConn, hub.AgentMessage{Type: "heartbeat"}); err != nil {
-		t.Fatal(err)
-	}
-	var ready hub.ServerMessage
-	if err := wsjson.Read(ctx, wsConn, &ready); err != nil || ready.Type != "heartbeat_ack" || ready.GrantID != "" {
-		t.Fatalf("initial sync: got %q (has grant: %t), err=%v", ready.Type, ready.GrantID != "", err)
-	}
-
-	// 6. Grant Mode A share -> verify real-time token_push carries placeholder RT!
+	// 6. Grant Mode A share -> the computer that takes it gets a placeholder RT
 	code, resp = postJSON(adminHTTP, webTS.URL, "/api/grants", map[string]any{
 		"accountId": accID, "deviceId": devID, "kind": "share", "minutes": 60,
 	})
-	if code != 200 || resp["pushed"] != true {
+	if code != 200 || resp["pushed"] == true {
 		t.Fatalf("grant share failed: code=%d resp=%+v", code, resp)
 	}
 	shareGrantID := resp["id"].(string)
-
-	var pushA hub.ServerMessage
-	if err := wsjson.Read(ctx, wsConn, &pushA); err != nil {
-		t.Fatal(err)
+	pushA := c.host(shareGrantID, 0)
+	if pushA["mode"] != "share" || pushA["refreshToken"] != vault.PlaceholderRefreshToken {
+		t.Fatal("Mode A push invalid")
 	}
-	if pushA.Type != "token_push" || pushA.Mode != "share" || pushA.RefreshToken != vault.PlaceholderRefreshToken {
-		t.Fatalf("Mode A push invalid: %+v", pushA)
-	}
-
-	// Send ack
-	_ = wsjson.Write(ctx, wsConn, hub.AgentMessage{Type: "ack", GrantID: shareGrantID, AccountID: accID, Generation: pushA.Generation, OK: true})
+	c.send(hub.AgentMessage{Type: "ack", GrantID: shareGrantID, AccountID: accID, DeviceSeq: int64(pushA["deviceSeq"].(float64)), Generation: int64(pushA["generation"].(float64)), OK: true})
 
 	// Release Mode A -> verify real-time wipe!
 	code, _ = postJSON(adminHTTP, webTS.URL, "/api/grants/"+shareGrantID+"/release", map[string]any{})
 	if code != 200 {
 		t.Fatalf("release share failed: code=%d", code)
 	}
-	var wipeMsg hub.ServerMessage
-	if err := wsjson.Read(ctx, wsConn, &wipeMsg); err != nil || wipeMsg.Type != "wipe" {
-		t.Fatalf("expected wipe after release, got %+v err=%v", wipeMsg, err)
-	}
+	c.read("wipe")
 
 	// Mode A accounts never accept leases; switch the now-idle account to Mode B first.
 	code, resp = postJSON(adminHTTP, webTS.URL, "/api/grants", map[string]any{
@@ -282,72 +209,72 @@ func TestControlPlaneAndMTLSAgentFullLifecycle(t *testing.T) {
 	code, resp = postJSON(adminHTTP, webTS.URL, "/api/grants", map[string]any{
 		"accountId": accID, "deviceId": devID, "kind": "lease", "minutes": 60,
 	})
-	if code != 200 || resp["pushed"] != true {
+	if code != 200 {
 		t.Fatalf("rental failed: code=%d resp=%+v", code, resp)
 	}
-	var pushR hub.ServerMessage
-	if err := wsjson.Read(ctx, wsConn, &pushR); err != nil || pushR.Type != "token_push" || pushR.Mode != "share" || pushR.RefreshToken != vault.PlaceholderRefreshToken {
-		t.Fatalf("rental push invalid: %+v %v", pushR, err)
+	rental := resp["id"].(string)
+	if push := c.host(rental, 0); push["mode"] != "share" || push["refreshToken"] != vault.PlaceholderRefreshToken {
+		t.Fatal("rental push invalid")
 	}
-	code, resp = postJSON(adminHTTP, webTS.URL, "/api/grants/"+resp["id"].(string)+"/release", map[string]any{})
+	code, resp = postJSON(adminHTTP, webTS.URL, "/api/grants/"+rental+"/release", map[string]any{})
 	if code != 200 || resp["status"] != "revoked" {
 		t.Fatalf("release rental failed: code=%d resp=%+v", code, resp)
 	}
-	if err := wsjson.Read(ctx, wsConn, &wipeMsg); err != nil || wipeMsg.Type != "wipe" || wipeMsg.GrantID != pushR.GrantID {
-		t.Fatalf("expected wipe after release, got %+v err=%v", wipeMsg, err)
+	if wipe := c.read("wipe"); wipe["grantId"] != rental {
+		t.Fatal("wrong wipe")
 	}
 	if acc, err := st.GetAccount(accID); err != nil || acc.Mode != store.ModeIdle {
 		t.Fatalf("account not free: %+v %v", acc, err)
 	}
 
 	// 8. A lease of an older server still rotates on its device and returns in two phases.
-	leaseGrantID := lease.Issue(t, st, coord, accID, devID, 60).ID
-
-	var pushB hub.ServerMessage
-	if err := wsjson.Read(ctx, wsConn, &pushB); err != nil {
-		t.Fatal(err)
-	}
-	if pushB.Type != "token_push" || pushB.Mode != "lease" || pushB.RefreshToken == vault.PlaceholderRefreshToken || pushB.RefreshToken == "" {
-		t.Fatalf("Mode B push invalid: %+v", pushB)
+	g := lease.Issue(t, st, coord, accID, devID, 60)
+	acc, _, _ := st.GetAccountTokens(accID)
+	pushB := c.host(g.ID, acc.Generation)
+	if pushB["mode"] != "lease" || pushB["refreshToken"] == vault.PlaceholderRefreshToken || pushB["refreshToken"] == nil {
+		t.Fatal("Mode B push invalid")
 	}
 
 	// Simulate Codex rotating RT on leased machine -> Agent uploads gen+1
-	nextGen := pushB.Generation + 1
-	_ = wsjson.Write(ctx, wsConn, hub.AgentMessage{
-		Type: "rt_upload", GrantID: leaseGrantID, AccountID: accID, Generation: nextGen,
-		AccessToken: makeTestJWT("alice@example.com", now.Add(8*time.Hour).Unix()), RefreshToken: "rt-device-rotated-1", IDToken: pushB.IDToken, ChatGPTAccountID: "cg-acct-1",
-	})
-
-	var ack hub.ServerMessage
-	if err := wsjson.Read(ctx, wsConn, &ack); err != nil || ack.Type != "upload_ack" || !ack.OK || ack.Generation != nextGen || ack.GrantID != leaseGrantID {
-		t.Fatalf("expected upload_ack: %+v %v", ack, err)
+	upload := hub.AgentMessage{
+		Type: "rt_upload", GrantID: g.ID, AccountID: accID, Generation: acc.Generation + 1,
+		AccessToken: makeTestJWT("alice@example.com", now.Add(8*time.Hour).Unix()), RefreshToken: "rt-device-rotated-1", ChatGPTAccountID: "cg-acct-1",
+	}
+	if ack := c.request(upload, "upload_ack"); ack["ok"] != true || ack["generation"] != float64(upload.Generation) || ack["grantId"] != g.ID {
+		t.Fatalf("expected upload_ack: %v", ack)
 	}
 
-	// Admin initiates graceful lease return -> device receives lease_return -> sends return_ack with latest RT!
-	code, resp = postJSON(adminHTTP, webTS.URL, "/api/grants/"+leaseGrantID+"/release", map[string]any{"force": false})
+	// Admin initiates graceful lease return -> device receives lease_return -> hands in the latest RT
+	code, resp = postJSON(adminHTTP, webTS.URL, "/api/grants/"+g.ID+"/release", map[string]any{"force": false})
 	if code != 200 || resp["status"] != "returning" {
 		t.Fatalf("graceful release lease failed: code=%d resp=%+v", code, resp)
 	}
-	var retMsg hub.ServerMessage
-	if err := wsjson.Read(ctx, wsConn, &retMsg); err != nil || retMsg.Type != "lease_return" {
-		t.Fatalf("expected lease_return, got %+v err=%v", retMsg, err)
+	c.read("lease_return")
+	upload.Generation, upload.RefreshToken = upload.Generation+1, "rt-final-return"
+	if code, resp = postJSON(agentHTTP, webTS.URL, "/agent/v1/lease/return/upload", upload); code != 200 {
+		t.Fatal(code, resp)
 	}
-	_ = wsjson.Write(ctx, wsConn, hub.AgentMessage{
-		Type: "return_ack", GrantID: leaseGrantID, AccountID: accID, Generation: nextGen + 1,
-		AccessToken: makeTestJWT("alice@example.com", now.Add(10*time.Hour).Unix()), RefreshToken: "rt-final-return", IDToken: pushB.IDToken, ChatGPTAccountID: "cg-acct-1", Wiped: true,
-	})
+	if code, resp = postJSON(agentHTTP, webTS.URL, "/agent/v1/lease/return/confirm", hub.AgentMessage{GrantID: g.ID, AccountID: accID, Generation: upload.Generation, Wiped: true}); code != 200 {
+		t.Fatal(code, resp)
+	}
+	acc, tok, err := st.GetAccountTokens(accID)
+	if err != nil || acc.Mode != store.ModeIdle || acc.RefreshOwner != store.RefreshOwnerServer || tok.RefreshToken != "rt-final-return" {
+		t.Fatalf("lease return did not restore server ownership: mode=%s owner=%s %v", acc.Mode, acc.RefreshOwner, err)
+	}
+}
 
-	// Wait briefly for return_ack processing and verify refresh_owner returned to server & RT saved.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		acc, tok, err := st.GetAccountTokens(accID)
-		if err == nil && acc.Mode == store.ModeIdle && acc.RefreshOwner == store.RefreshOwnerServer && tok.RefreshToken == "rt-final-return" {
-			return // SUCCESS!
-		}
-		time.Sleep(25 * time.Millisecond)
+// bearer signs the requests of a computer.
+type bearer struct {
+	token string
+	http.RoundTripper
+}
+
+func (b bearer) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	if r.Header.Get("Authorization") == "" {
+		r.Header.Set("Authorization", "Bearer "+b.token)
 	}
-	acc, tok, _ := st.GetAccountTokens(accID)
-	t.Fatalf("lease return did not restore server ownership: mode=%s owner=%s rt=%s", acc.Mode, acc.RefreshOwner, tok.RefreshToken)
+	return b.RoundTripper.RoundTrip(r)
 }
 
 type gatewayFixture struct {
@@ -355,7 +282,6 @@ type gatewayFixture struct {
 	agent  *httptest.Server
 	client *http.Client
 	device store.Device
-	cert   tls.Certificate
 	dbPath string
 }
 
@@ -381,10 +307,8 @@ func newGatewayFixture(t *testing.T, upstream http.HandlerFunc) *gatewayFixture 
 	t.Cleanup(oa.CloseIdleConnections)
 	h := hub.New()
 	c := scheduler.New(st, oa, h, scheduler.DefaultConfig())
-	s := New(st, oa, c, h, Config{AdminKey: "test-admin", AgentEndpoint: "https://accts.test"})
-	ts := httptest.NewUnstartedServer(s.AgentHandler())
-	ts.TLS = AgentTLSConfig()
-	ts.StartTLS()
+	s := New(st, oa, c, h, Config{AdminKey: "test-admin"})
+	ts := httptest.NewTLSServer(s.Handler())
 	t.Cleanup(ts.Close)
 	t.Cleanup(func() {
 		s.Shutdown()
@@ -395,33 +319,20 @@ func newGatewayFixture(t *testing.T, upstream http.HandlerFunc) *gatewayFixture 
 	if err != nil {
 		t.Fatal(err)
 	}
-	code, _, err := st.CreateEnrollmentCode(tenant, "", "platform")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert := makeClientCert(t)
-	x, err := x509.ParseCertificate(cert.Certificate[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	dev, _, err := st.RegisterDevice(code, "test", "", "", "", store.AppInfo{}, certFingerprint(x))
+	dev, _, token, err := st.BindDevice(tenant, "test", "", "", "", store.AppInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := st.CreateSession(s.sessionHash("admin-session"), "platform", "", time.Hour); err != nil {
 		t.Fatal(err)
 	}
-	f := &gatewayFixture{Server: s, agent: ts, device: dev, cert: cert, dbPath: dbPath}
-	f.client = f.clientFor(t, cert)
+	f := &gatewayFixture{Server: s, agent: ts, device: dev, dbPath: dbPath}
+	f.client = f.clientFor(token)
 	return f
 }
 
-func (f *gatewayFixture) clientFor(t *testing.T, cert tls.Certificate) *http.Client {
-	cfg := f.agent.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
-	cfg.Certificates = []tls.Certificate{cert}
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: cfg}}
-	t.Cleanup(client.CloseIdleConnections)
-	return client
+func (f *gatewayFixture) clientFor(token string) *http.Client {
+	return &http.Client{Transport: bearer{token, f.agent.Client().Transport}}
 }
 
 func (f *gatewayFixture) call(t *testing.T, path string, in any, status int) map[string]any {
@@ -477,63 +388,6 @@ func (f *gatewayFixture) lease(t *testing.T) (store.Grant, store.Account) {
 		t.Fatal(err)
 	}
 	return g, a
-}
-
-func (f *gatewayFixture) dial(t *testing.T, ctx context.Context) *websocket.Conn {
-	t.Helper()
-	conn, _, err := websocket.Dial(ctx, "wss"+strings.TrimPrefix(f.agent.URL, "https")+"/agent/v1/stream", &websocket.DialOptions{HTTPClient: f.client, HTTPHeader: http.Header{buildHeader: {"700"}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { conn.CloseNow() })
-	var msg hub.ServerMessage
-	if err := wsjson.Read(ctx, conn, &msg); err != nil || msg.Type != "welcome" {
-		t.Fatalf("welcome: %v %q", err, msg.Type)
-	}
-	return conn
-}
-
-func TestCertRenewEndpoint(t *testing.T) {
-	f := newGatewayFixture(t, nil)
-	renew := "/agent/v1/cert/renew"
-	state := "/agent/v1/state"
-	f.call(t, renew, map[string]string{"newCertPem": "invalid"}, 400)
-	asPEM := func(der []byte) map[string]string {
-		return map[string]string{"newCertPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))}
-	}
-	f.call(t, renew, asPEM(f.agent.Certificate().Raw), 400)
-	f.call(t, renew, asPEM(f.cert.Certificate[0]), 400)
-	next := makeClientCert(t)
-	cert, err := x509.ParseCertificate(next.Certificate[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp := f.call(t, renew, asPEM(next.Certificate[0]), 200)
-	if resp["ok"] != true || resp["fingerprint"] != certFingerprint(cert) {
-		t.Fatalf("renew failed: %v", resp)
-	}
-	device := rowsOf(t, f.call(t, "/api/state", nil, 200), "devices")[0]
-	if device["certIssuedAt"] != store.FormatTime(cert.NotBefore.Unix()) || device["certExpiresAt"] != store.FormatTime(cert.NotAfter.Unix()) {
-		t.Fatal("missing renewed certificate validity")
-	}
-	f.call(t, state, nil, 401)
-	f.client = f.clientFor(t, next)
-	if resp := f.call(t, state, nil, 200); resp["deviceId"] != f.device.ID {
-		t.Fatal("renewal changed device")
-	}
-	f.call(t, renew, asPEM(f.cert.Certificate[0]), 409)
-	f.store.SetClock(func() time.Time { return cert.NotAfter })
-	if resp := f.call(t, state, nil, 403); resp["error"] != "设备证书已过期" {
-		t.Fatal("expiry interpreted as revocation")
-	}
-	req := httptest.NewRequest(http.MethodGet, state, nil)
-	req.RemoteAddr = "127.0.0.1:12345"
-	req.Header.Set("X-ACCTS-Device-Fingerprint", certFingerprint(cert))
-	w := httptest.NewRecorder()
-	f.AgentHandler().ServeHTTP(w, req)
-	if w.Code != 403 {
-		t.Fatal("forged fingerprint accepted")
-	}
 }
 
 func TestReauthSameRTNeverRevoked(t *testing.T) {
@@ -674,75 +528,34 @@ func TestAgentTwoPhaseHTTPAndGrantBinding(t *testing.T) {
 func TestWSUploadRepliesAndReliableRevocation(t *testing.T) {
 	f := newGatewayFixture(t, nil)
 	g, a := f.lease(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
-	defer cancel()
-	conn := f.dial(t, ctx)
-	read := func(kind string) map[string]any {
-		t.Helper()
-		var msg map[string]any
-		if err := wsjson.Read(ctx, conn, &msg); err != nil || msg["type"] != kind {
-			t.Fatalf("want %s, got %v err=%v", kind, msg["type"], err)
-		}
-		return msg
-	}
-	read("token_push")
+	c := dialV2(t, f)
+	c.host(g.ID, a.Generation)
 	msg := hub.AgentMessage{Type: "rt_upload", GrantID: "stale", AccountID: a.ID, Generation: a.Generation + 1, AccessToken: makeTestJWT("test@example.test", time.Now().Add(time.Hour).Unix()), RefreshToken: "final"}
-	send := func(msg hub.AgentMessage) {
-		t.Helper()
-		if err := wsjson.Write(ctx, conn, msg); err != nil {
-			t.Fatal(err)
-		}
+	c.request(msg, "error")
+	msg.GrantID, msg.AccountID = g.ID, "stale"
+	if ack := c.request(msg, "upload_ack"); ack["ok"] != false || ack["error"] == "" || ack["generation"] != float64(msg.Generation) {
+		t.Fatalf("missing negative ACK: %v", ack)
 	}
-	for _, kind := range []string{"upload_ack", "return_uploaded"} {
-		send(msg)
-		ack := read(kind)
-		if ack["ok"] != false || ack["grantId"] != "stale" || ack["error"] == "" || ack["generation"] != float64(msg.Generation) {
-			t.Fatalf("missing negative ACK: %v", ack)
-		}
-		msg.Type = "return_upload"
-	}
-	msg.GrantID = g.ID
-	send(msg)
-	if ack := read("return_uploaded"); ack["ok"] != true || ack["accountId"] != a.ID {
-		t.Fatalf("return_uploaded: %v", ack)
-	}
-	confirm := hub.AgentMessage{Type: "return_ack", GrantID: g.ID, AccountID: a.ID, Generation: msg.Generation, Wiped: false}
-	send(confirm)
-	send(hub.AgentMessage{Type: "heartbeat", GrantID: g.ID})
-	if ret := read("lease_return"); ret["chatgptAccountId"] != "cg-acct-1" || ret["generation"] != float64(msg.Generation) {
-		t.Fatalf("wrong return: %v", ret)
-	}
-	if ack := read("heartbeat_ack"); ack["grantId"] != g.ID || ack["status"] != store.GrantStatusReturning {
-		t.Fatalf("wrong heartbeat_ack: %v", ack)
-	}
-	confirm.Wiped = true
-	send(confirm)
-	send(msg)
-	if ack := read("return_uploaded"); ack["ok"] != false {
-		t.Fatal("replayed staged return accepted")
-	}
-	if cur, _ := f.store.GetAccount(a.ID); cur.RefreshOwner != store.RefreshOwnerServer {
-		t.Fatal("not confirmed")
+	msg.AccountID = a.ID
+	if ack := c.request(msg, "upload_ack"); ack["ok"] != true || ack["accountId"] != a.ID {
+		t.Fatalf("upload_ack: %v", ack)
 	}
 	f.call(t, "/api/devices/"+g.DeviceID+"/revoke", map[string]any{}, 200)
-	read("revoked")
-	if _, _, err := conn.Read(ctx); websocket.CloseStatus(err) != hub.CloseCodeDeviceRevoked {
+	c.read("revoked")
+	if _, _, err := c.conn.Read(c.ctx); websocket.CloseStatus(err) != hub.CloseCodeDeviceRevoked {
 		t.Fatalf("revoked close: %v", err)
 	}
 }
 
 func TestStreamReplacementAndShutdown(t *testing.T) {
 	f := newGatewayFixture(t, nil)
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
-	defer cancel()
-	first := f.dial(t, ctx)
-	next := f.dial(t, ctx)
-	if _, _, err := first.Read(ctx); websocket.CloseStatus(err) != hub.CloseCodeReplaced {
+	first, next := dialV2(t, f), dialV2(t, f)
+	if _, _, err := first.conn.Read(first.ctx); websocket.CloseStatus(err) != hub.CloseCodeReplaced {
 		t.Fatalf("replaced close: %v", err)
 	}
 	f.Shutdown()
 	f.hub.CloseAll(hub.CloseCodeServerClosing, "shutdown")
-	if _, _, err := next.Read(ctx); websocket.CloseStatus(err) != hub.CloseCodeServerClosing {
+	if _, _, err := next.conn.Read(next.ctx); websocket.CloseStatus(err) != hub.CloseCodeServerClosing {
 		t.Fatalf("shutdown close: %v", err)
 	}
 	f.Wait()
@@ -771,7 +584,7 @@ func TestTransientAgentLookupIsNotRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.call(t, "/agent/v1/state", nil, 500)
-	if _, err := f.store.LookupActiveDeviceByCert(f.device.CertFingerprint); err == nil || errors.Is(err, store.ErrNotFound) {
+	if _, err := f.store.LookupActiveDeviceByTokenHash(f.device.TokenHash); err == nil || errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("unexpected lookup error %v", err)
 	}
 }
@@ -794,7 +607,8 @@ func TestForcedImportCannotConsumeLeasedRT(t *testing.T) {
 		t.Fatal("active lease was revoked")
 	}
 	queue := make(chan hub.ServerMessage, 1)
-	f.hub.Register(g.DeviceID, queue, func() {})
+	f.hub.Activate(g.DeviceID, f.hub.Register(g.DeviceID, queue, nil, func() {}), hub.ServerMessage{Type: "activated", GrantID: g.ID, DeviceSeq: g.DeviceSeq})
+	<-queue
 	f.call(t, "/api/accounts/import", map[string]any{
 		"reauthAccountId": a.ID, "payload": `{"access_token":"at","account_id":"cg-acct-1","refresh_token":"new-login"}`,
 	}, 200)
@@ -808,105 +622,27 @@ func TestForcedImportCannotConsumeLeasedRT(t *testing.T) {
 	}
 }
 
-func TestStreamExpiryDoesNotSignalRevocation(t *testing.T) {
+// A computer asks here only to let go of its account.
+func TestAgentPauseEndpoint(t *testing.T) {
+	const path = "/agent/v1/grants/switch"
 	f := newGatewayFixture(t, nil)
-	now := time.Now()
-	var expired atomic.Bool
-	f.store.SetClock(func() time.Time {
-		if expired.Load() {
-			return now.Add(2 * time.Hour)
-		}
-		return now
-	})
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	conn := f.dial(t, ctx)
-	expired.Store(true)
-	if !f.hub.Send(f.device.ID, hub.ServerMessage{Type: "token_push"}) {
-		t.Fatal("missing stream")
-	}
-	if _, _, err := conn.Read(ctx); websocket.CloseStatus(err) != hub.CloseCodeCertExpired {
-		t.Fatalf("certificate expiration close: %v", err)
-	}
-	if _, err := f.store.LookupActiveDeviceByCert(f.device.CertFingerprint); err != nil {
-		t.Fatalf("expired device was revoked: %v", err)
-	}
-}
-
-func TestAgentMultiGrantSwitchEndpoint(t *testing.T) {
-	f := newGatewayFixture(t, nil)
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
-	defer cancel()
-	conn := f.dial(t, ctx)
-
-	acc1, _, _, err := f.store.UpsertAccount(store.AccountUpsertInput{
-		Label: "Cloud-A", Email: "a@example.com", ChatGPTAccountID: "cg-a", ChatGPTUserID: "u-a", PlanType: "plus",
-		Bundle: vault.TokenBundle{AccessToken: "at-a", RefreshToken: "rt-a", ChatGPTAccountID: "cg-a"},
-	})
+	g, _, err := f.store.CreateShareGrant(addShareAccount(t, f.store, "a"), f.device.ID, "", 60, "platform")
 	if err != nil {
 		t.Fatal(err)
 	}
-	acc2, _, _, err := f.store.UpsertAccount(store.AccountUpsertInput{
-		Label: "Cloud-B", Email: "b@example.com", ChatGPTAccountID: "cg-b", ChatGPTUserID: "u-b", PlanType: "team",
-		Bundle: vault.TokenBundle{AccessToken: "at-b", RefreshToken: "rt-b", ChatGPTAccountID: "cg-b"},
-	})
-	if err != nil {
-		t.Fatal(err)
+	dialV2(t, f).host(g.ID, 0)
+	f.call(t, path, map[string]any{"grantId": g.ID}, 403)
+	f.call(t, path, map[string]any{}, 400)
+	f.call(t, path, map[string]any{"grantIDWrong": g.ID}, 400)
+	if !f.hub.IsOnline(f.device.ID) {
+		t.Fatal("paused by a mistake")
 	}
-	g1, _, _, err := f.coord.IssueGrant(ctx, acc1, f.device.ID, store.GrantShare, "", 60, "platform")
-	if err != nil || g1.Status != store.GrantStatusActive {
-		t.Fatalf("issue g1: %+v %v", g1, err)
+	if out := f.call(t, path, map[string]any{"grantId": ""}, 200); out["activeGrantId"] != "" || f.hub.IsOnline(f.device.ID) {
+		t.Fatal(out)
 	}
-	g2, _, _, err := f.coord.IssueGrant(ctx, acc2, f.device.ID, store.GrantShare, "", 60, "platform")
-	if err != nil || g2.Status != store.GrantStatusStandby {
-		t.Fatalf("issue g2: %+v %v", g2, err)
+	if grants, _ := f.call(t, "/agent/v1/state", nil, 200)["grants"].([]any); len(grants) != 1 {
+		t.Fatalf("expected the grant to stay open, got %v", grants)
 	}
-
-	// Drain initial welcome + g1 token_push + g2 grants_updated frames.
-	readMsg := func(wantType string) hub.ServerMessage {
-		t.Helper()
-		for {
-			var m hub.ServerMessage
-			if err := wsjson.Read(ctx, conn, &m); err != nil {
-				t.Fatalf("waiting for %s: %v", wantType, err)
-			}
-			if m.Type == wantType {
-				return m
-			}
-		}
-	}
-	m1 := readMsg("token_push")
-	if m1.GrantID != g1.ID || m1.AccessToken != "at-a" {
-		t.Fatalf("unexpected initial push: %+v", m1)
-	}
-	_ = readMsg("grants_updated")
-
-	// GET /agent/v1/state lists both grants.
-	stRes := f.call(t, "/agent/v1/state", nil, 200)
-	grants, _ := stRes["grants"].([]any)
-	if len(grants) != 2 {
-		t.Fatalf("expected 2 open grants in state, got %+v", stRes["grants"])
-	}
-
-	// POST /agent/v1/grants/switch activates g2 and pushes its token immediately!
-	swRes := f.call(t, "/agent/v1/grants/switch", map[string]any{"grantId": g2.ID}, 200)
-	if swRes["activeGrantId"] != g2.ID {
-		t.Fatalf("unexpected switch response: %+v", swRes)
-	}
-	m2 := readMsg("token_push")
-	if m2.GrantID != g2.ID || m2.AccessToken != "at-b" || m2.RefreshToken != vault.PlaceholderRefreshToken {
-		t.Fatalf("unexpected switched push: %+v", m2)
-	}
-
-	// POST /agent/v1/grants/switch with empty grantId pauses cloud grants cleanly.
-	pRes := f.call(t, "/agent/v1/grants/switch", map[string]any{"grantId": ""}, 200)
-	if pRes["activeGrantId"] != "" {
-		t.Fatalf("expected empty activeGrantId on pause, got %+v", pRes)
-	}
-
-	// Missing grantId or unknown field must return 400 (never silently pause!).
-	f.call(t, "/agent/v1/grants/switch", map[string]any{}, 400)
-	f.call(t, "/agent/v1/grants/switch", map[string]any{"grantIDWrong": g1.ID}, 400)
 }
 
 func TestBearerPasswordLoginStreamAndLogoutOnMainHandler(t *testing.T) {
@@ -938,7 +674,7 @@ func TestBearerPasswordLoginStreamAndLogoutOnMainHandler(t *testing.T) {
 		t.Fatalf("unexpected login response: %+v", loginOut)
 	}
 
-	// 2. Bearer auth works on GET /agent/v1/state and WebSocket GET /agent/v1/stream.
+	// 2. Bearer auth works on GET /agent/v1/state and WebSocket GET /agent/v2/stream.
 	req, _ := http.NewRequest(http.MethodGet, mainTS.URL+"/agent/v1/state", nil)
 	req.Header.Set("Authorization", "Bearer "+loginOut.Token)
 	stRes, err := http.DefaultClient.Do(req)
@@ -949,7 +685,7 @@ func TestBearerPasswordLoginStreamAndLogoutOnMainHandler(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	conn, _, err := websocket.Dial(ctx, mainTS.URL+"/agent/v1/stream", &websocket.DialOptions{
+	conn, _, err := websocket.Dial(ctx, mainTS.URL+"/agent/v2/stream", &websocket.DialOptions{
 		HTTPHeader: http.Header{"Authorization": {"Bearer " + loginOut.Token}, buildHeader: {"700"}},
 	})
 	if err != nil {
@@ -1057,79 +793,6 @@ func TestDispatchModeImportAndBatchUsageRefresh(t *testing.T) {
 	}
 }
 
-func TestHeartbeatAckReflectsActiveAndClearedGrant(t *testing.T) {
-	f := newGatewayFixture(t, nil)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-
-	conn, _, err := websocket.Dial(ctx, f.agent.URL+"/agent/v1/stream", &websocket.DialOptions{HTTPClient: f.client, HTTPHeader: http.Header{buildHeader: {"700"}}})
-	if err != nil {
-		t.Fatalf("dial failed: %v", err)
-	}
-	defer conn.CloseNow()
-
-	var welcome hub.ServerMessage
-	if err := wsjson.Read(ctx, conn, &welcome); err != nil || welcome.Type != "welcome" {
-		t.Fatalf("expected welcome, got %+v err=%v", welcome, err)
-	}
-
-	readType := func(want string) hub.ServerMessage {
-		t.Helper()
-		for {
-			var m hub.ServerMessage
-			if err := wsjson.Read(ctx, conn, &m); err != nil {
-				t.Fatalf("read %s failed: %v", want, err)
-			}
-			if m.Type == want {
-				return m
-			}
-		}
-	}
-
-	// 1. No active grant -> heartbeat_ack has empty grantId.
-	if err := wsjson.Write(ctx, conn, hub.AgentMessage{Type: "heartbeat"}); err != nil {
-		t.Fatal(err)
-	}
-	ack := readType("heartbeat_ack")
-	if ack.GrantID != "" || ack.ServerTime == "" {
-		t.Fatalf("expected empty grantId + serverTime in heartbeat_ack, got %+v", ack)
-	}
-
-	// 2. Issue Mode A share -> heartbeat_ack echoes active grant metadata.
-	accID, _, _, err := f.store.UpsertAccount(store.AccountUpsertInput{
-		Label: "HBAcc", Email: "hb@example.com", ChatGPTAccountID: "cg-hb", ChatGPTUserID: "u-hb",
-		Bundle: vault.TokenBundle{AccessToken: "at-hb", RefreshToken: "rt-hb", ChatGPTAccountID: "cg-hb"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	g, _, _, err := f.coord.IssueGrant(ctx, accID, f.device.ID, store.GrantShare, "", 60, "platform")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = readType("token_push")
-
-	if err := wsjson.Write(ctx, conn, hub.AgentMessage{Type: "heartbeat", GrantID: g.ID, AccountID: accID, Generation: 1}); err != nil {
-		t.Fatal(err)
-	}
-	ack = readType("heartbeat_ack")
-	if ack.GrantID != g.ID || ack.Mode != store.GrantShare || ack.Status != store.GrantStatusActive {
-		t.Fatalf("expected active grant in heartbeat_ack, got %+v", ack)
-	}
-
-	// 3. Release grant -> heartbeat_ack returns empty grantId.
-	if _, _, err := f.store.ReleaseGrant(g.ID, "", false, "platform"); err != nil {
-		t.Fatal(err)
-	}
-	if err := wsjson.Write(ctx, conn, hub.AgentMessage{Type: "heartbeat", GrantID: g.ID, AccountID: accID, Generation: 1}); err != nil {
-		t.Fatal(err)
-	}
-	ack = readType("heartbeat_ack")
-	if ack.GrantID != "" {
-		t.Fatalf("expected empty grantId after release, got %+v", ack)
-	}
-}
-
 func TestTenantLoginIsUsernamePasswordOnly(t *testing.T) {
 	f := newGatewayFixture(t, nil)
 	mainTS := httptest.NewServer(f.Handler())
@@ -1224,8 +887,6 @@ func TestTenantLoginIsUsernamePasswordOnly(t *testing.T) {
 
 func TestTenantPoolExpiryHTTPLifecycle(t *testing.T) {
 	f := newGatewayFixture(t, nil)
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
-	defer cancel()
 	tenantID := f.device.TenantID
 	if err := f.store.CreateSession(f.sessionHash("tenant-session"), "tenant", tenantID, time.Hour); err != nil {
 		t.Fatal(err)
@@ -1256,18 +917,6 @@ func TestTenantPoolExpiryHTTPLifecycle(t *testing.T) {
 			t.Fatalf("%s is empty: %+v", key, m[key])
 		}
 		return list[0].(map[string]any)
-	}
-	readUntil := func(conn *websocket.Conn, match func(hub.ServerMessage) bool) hub.ServerMessage {
-		t.Helper()
-		for {
-			var m hub.ServerMessage
-			if err := wsjson.Read(ctx, conn, &m); err != nil {
-				t.Fatalf("waiting for message: %v", err)
-			}
-			if match(m) {
-				return m
-			}
-		}
 	}
 
 	pooled, _, _, err := f.store.UpsertAccount(store.AccountUpsertInput{
@@ -1317,7 +966,7 @@ func TestTenantPoolExpiryHTTPLifecycle(t *testing.T) {
 		t.Fatalf("platform view keeps the AT clock: %+v", platform)
 	}
 
-	conn := f.dial(t, ctx)
+	c := dialV2(t, f)
 	g := do(tenant, http.MethodPost, "/api/grants", map[string]any{
 		"accountId": pooled, "deviceId": f.device.ID, "kind": "share", "followPoolExpiry": true,
 	}, 200)
@@ -1325,22 +974,19 @@ func TestTenantPoolExpiryHTTPLifecycle(t *testing.T) {
 		t.Fatalf("follow grant response: %+v", g)
 	}
 	grantID := g["id"].(string)
-	push := readUntil(conn, func(m hub.ServerMessage) bool { return m.Type == "token_push" })
-	if push.GrantID != grantID || push.EndsAt != until.Format(time.RFC3339) {
-		t.Fatalf("initial push: %+v", push)
+	if push := c.host(grantID, 0); push["endsAt"] != until.Format(time.RFC3339) {
+		t.Fatalf("initial push ends %v", push["endsAt"])
 	}
 	// A platform cross-pool grant cannot follow a pool; a custom duration works.
 	do(admin, http.MethodPost, "/api/grants", map[string]any{"accountId": outside, "deviceId": f.device.ID, "kind": "share", "followPoolExpiry": true}, 400)
 	do(tenant, http.MethodPost, "/api/grants", map[string]any{"accountId": outside, "deviceId": f.device.ID, "kind": "share", "minutes": 30}, 403)
 
-	// Renewal is pushed to the device immediately with the new end time.
+	// The device hears of the renewal at once, and gets the new end time.
 	renewed := until.Add(30 * 24 * time.Hour)
 	patchPools([]map[string]any{{"poolId": poolID, "expiresAt": renewed.Format(time.RFC3339)}})
-	push = readUntil(conn, func(m hub.ServerMessage) bool {
-		return m.Type == "token_push" && m.GrantID == grantID && m.EndsAt == renewed.Format(time.RFC3339)
-	})
-	if push.GrantID != grantID || push.EndsAt != renewed.Format(time.RFC3339) {
-		t.Fatalf("renewal push: %+v", push)
+	c.read("grants_updated")
+	if push := c.host(grantID, 0); push["endsAt"] != renewed.Format(time.RFC3339) {
+		t.Fatalf("renewal push ends %v", push["endsAt"])
 	}
 	grant := first(do(tenant, http.MethodGet, "/api/state", nil, 200), "grants")
 	if grant["endsAt"] != renewed.Format(time.RFC3339) || grant["followPoolExpiry"] != true || grant["viaPool"] != true {
@@ -1353,9 +999,8 @@ func TestTenantPoolExpiryHTTPLifecycle(t *testing.T) {
 		"name": "Gateway", "status": "active", "maxDevices": 3, "pools": []any{},
 		"unbindDigests": map[string]any{poolID: preview["impactDigest"]},
 	}, 200)
-	wipe := readUntil(conn, func(m hub.ServerMessage) bool { return m.Type == "wipe" })
-	if wipe.GrantID != grantID {
-		t.Fatalf("reclaim wipe: %+v", wipe)
+	if wipe := c.read("wipe"); wipe["grantId"] != grantID {
+		t.Fatalf("reclaim wipe: %v", wipe)
 	}
 	st = do(tenant, http.MethodGet, "/api/state", nil, 200)
 	if len(st["grants"].([]any)) != 0 || len(st["accounts"].([]any)) != 0 || len(st["devices"].([]any)) != 1 {
@@ -1416,22 +1061,14 @@ func TestAgentStateProfileAndRealtimeTenantUpdate(t *testing.T) {
 		t.Fatalf("initial /agent/v1/state profile mismatch: %+v", st)
 	}
 
-	// Open WebSocket stream and drain welcome frame.
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	conn, _, err := websocket.Dial(ctx, mainTS.URL+"/agent/v1/stream", &websocket.DialOptions{
-		HTTPHeader: http.Header{"Authorization": {"Bearer " + loginOut.Token}, buildHeader: {"700"}},
-	})
+	g, _, err := f.store.CreateShareGrant(addShareAccount(t, f.store, "a"), loginOut.DeviceID, "", 60, "platform")
 	if err != nil {
-		t.Fatalf("ws dial failed: %v", err)
+		t.Fatal(err)
 	}
-	defer conn.CloseNow()
-	var welcome hub.ServerMessage
-	if err := wsjson.Read(ctx, conn, &welcome); err != nil || welcome.Type != "welcome" {
-		t.Fatalf("expected welcome, got %+v err=%v", welcome, err)
-	}
+	c := openStream(t, mainTS.URL, &http.Client{Transport: bearer{loginOut.Token, http.DefaultTransport}})
+	c.host(g.ID, 0)
 
-	// Admin updates tenant name & username on a pool_free tenant -> online device gets grants_updated immediately.
+	// Admin updates tenant name & username on a pool_free tenant -> hosting device gets grants_updated immediately.
 	patchBody := `{"name":"Oliver","username":"oliver2","status":"active","maxDevices":3}`
 	req := httptest.NewRequest(http.MethodPatch, "/api/tenants/"+tenantID, strings.NewReader(patchBody))
 	req.Header.Set("Content-Type", "application/json")
@@ -1442,10 +1079,7 @@ func TestAgentStateProfileAndRealtimeTenantUpdate(t *testing.T) {
 		t.Fatalf("PATCH /api/tenants/%s failed: %d %s", tenantID, w.Code, w.Body.String())
 	}
 
-	var notice hub.ServerMessage
-	if err := wsjson.Read(ctx, conn, &notice); err != nil || notice.Type != "grants_updated" {
-		t.Fatalf("expected realtime grants_updated after tenant profile edit, got %+v err=%v", notice, err)
-	}
+	c.read("grants_updated")
 
 	st = getState()
 	if st["tenantName"] != "Oliver" || st["username"] != "oliver2" || st["name"] != "Oliver-MBP" {

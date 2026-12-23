@@ -62,8 +62,7 @@ func TestShareAndRentalReceiveOnlyTheAccessToken(t *testing.T) {
 	})
 
 	tenID, _ := st.CreateTenant(store.TenantInput{Username: store.NewID("u"), Password: "password-123456", Name: "T1", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 2}, "platform")
-	code, _, _ := st.CreateEnrollmentCode(tenID, "", "platform")
-	dev, _, _ := st.RegisterDevice(code, "Dev1", "darwin", "arm64", "mbp", store.AppInfo{}, "fp-dev1")
+	dev, _, _, _ := st.BindDevice(tenID, "Dev1", "darwin", "arm64", "mbp", store.AppInfo{})
 
 	accID, _, _, _ := st.UpsertAccount(store.AccountUpsertInput{
 		Label: "A1", Email: "ops@example.com", ChatGPTAccountID: "cg-1", PlanType: "plus",
@@ -72,15 +71,14 @@ func TestShareAndRentalReceiveOnlyTheAccessToken(t *testing.T) {
 		Actor:       "platform",
 	})
 
-	// Connect device to hub
 	devCh := make(chan hub.ServerMessage, 8)
-	h.Register(dev.ID, devCh, func() {})
 
 	// Issue Mode A share -> device must receive placeholder RT (NEVER real RT).
 	gA, _, pushed, err := coord.IssueGrant(context.Background(), accID, dev.ID, store.GrantShare, "", 120, "platform")
-	if err != nil || !pushed {
+	if err != nil || pushed {
 		t.Fatalf("IssueGrant share failed: pushed=%v err=%v", pushed, err)
 	}
+	hostNow(t, coord, dev.ID, devCh)
 	msg1 := <-devCh
 	if msg1.Type != "token_push" || msg1.RefreshToken != vault.PlaceholderRefreshToken || msg1.AccessToken != "at-init" {
 		t.Fatalf("Mode A push leaked RT or wrong payload: %+v", msg1)
@@ -105,9 +103,10 @@ func TestShareAndRentalReceiveOnlyTheAccessToken(t *testing.T) {
 	// A rental delivers the current token as it is. The RT stays here.
 	beforeCalls := refreshCalls.Load()
 	rented, accRented, pushed, err := coord.IssueGrant(context.Background(), accID, dev.ID, store.GrantLease, "", 1440, "platform")
-	if err != nil || !pushed || !rented.Rental {
+	if err != nil || !rented.Rental {
 		t.Fatalf("rental failed: %+v pushed=%v err=%v", rented, pushed, err)
 	}
+	hostNow(t, coord, dev.ID, devCh)
 	msg3 := <-devCh
 	if msg3.Type != "token_push" || msg3.Mode != store.GrantShare || msg3.RefreshToken != vault.PlaceholderRefreshToken || msg3.AccessToken == "" {
 		t.Fatalf("a rental must deliver the AT with a placeholder RT, got %+v", msg3)
@@ -124,6 +123,25 @@ func TestShareAndRentalReceiveOnlyTheAccessToken(t *testing.T) {
 	}
 	if msg4 := <-devCh; msg4.Type != "token_push" || msg4.GrantID != rented.ID || msg4.Generation != 3 || msg4.RefreshToken != vault.PlaceholderRefreshToken {
 		t.Fatalf("renewed token did not reach the computer: %+v", msg4)
+	}
+}
+
+// hostNow connects a device that takes its grant and gets the tokens.
+func hostNow(t *testing.T, c *Coordinator, device string, ch chan hub.ServerMessage) {
+	t.Helper()
+	g, valid, err := c.store.CheckActiveGrantValid(device)
+	if err != nil || g == nil || !valid {
+		t.Fatalf("nothing to host: %+v %v", g, err)
+	}
+	for len(ch) > 0 {
+		<-ch
+	}
+	if !c.hub.Activate(device, c.hub.Register(device, ch, nil, nil), hub.ServerMessage{Type: "activated", GrantID: g.ID, DeviceSeq: g.DeviceSeq}) {
+		t.Fatal("cannot activate")
+	}
+	<-ch
+	if !c.PushCurrentStateToDevice(device) {
+		t.Fatal("no tokens")
 	}
 }
 
@@ -152,8 +170,8 @@ func TestLegacyLeaseIsNeverRenewedByTheServer(t *testing.T) {
 		w.Write([]byte(`{"access_token":"new-at","refresh_token":"new-rt","expires_in":60}`))
 	})
 	queue := make(chan hub.ServerMessage, 4)
-	c.hub.Register(dev.ID, queue, func() {})
 	_, acc := leaseTo(t, c, id, dev.ID, store.GrantTerm{Minutes: 600})
+	hostNow(t, c, dev.ID, queue)
 	if m := <-queue; m.Mode != store.GrantLease || m.RefreshToken != "new-rt" || acc.RefreshOwner != store.DeviceOwner(dev.ID) {
 		t.Fatalf("lease delivery: %+v %+v", m, acc)
 	}
@@ -195,11 +213,7 @@ func newTestCoordinatorWithMode(t *testing.T, handler http.HandlerFunc, dispatch
 	if err != nil {
 		t.Fatal(err)
 	}
-	code, _, err := st.CreateEnrollmentCode(tenant, "", "platform")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dev, _, err := st.RegisterDevice(code, "device", "", "", "", store.AppInfo{}, "fp")
+	dev, _, _, err := st.BindDevice(tenant, "device", "", "", "", store.AppInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,10 +297,7 @@ func TestModeBReconnectSendsGrantStateNotTokenPush(t *testing.T) {
 	})
 	g, acc := leaseTo(t, c, id, dev.ID, store.GrantTerm{Minutes: 60})
 	queue := make(chan hub.ServerMessage, 4)
-	c.hub.Register(dev.ID, queue, func() {})
-	if !c.PushCurrentStateToDevice(dev.ID) {
-		t.Fatal("no initial push")
-	}
+	hostNow(t, c, dev.ID, queue)
 	if first := <-queue; first.Type != "token_push" || first.RefreshToken != "new-rt" {
 		t.Fatal("initial delivery failed")
 	}
@@ -296,7 +307,7 @@ func TestModeBReconnectSendsGrantStateNotTokenPush(t *testing.T) {
 	if !c.PushCurrentStateToDevice(dev.ID) {
 		t.Fatal("no reconnect message")
 	}
-	if state := <-queue; state.Type != "grant_state" || state.AccessToken != "" || state.RefreshToken != "" || state.Generation != acc.Generation || state.RequestUpload {
+	if state := <-queue; state.Type != "grant_state" || state.AccessToken != "" || state.RefreshToken != "" || state.Generation != acc.Generation {
 		t.Fatal("reconnect replayed credentials")
 	}
 	if _, _, err := c.store.ReleaseGrant(g.ID, "", false, "platform"); err != nil {
@@ -345,7 +356,8 @@ func TestPullMergesBackoffAndSuspensionBlocksDelivery(t *testing.T) {
 		t.Fatalf("pull storm: %d", calls.Load())
 	}
 	queue := make(chan hub.ServerMessage, 8)
-	c.hub.Register(dev.ID, queue, func() {})
+	hostNow(t, c, dev.ID, queue)
+	<-queue
 	if err := c.store.UpdateTenant(dev.TenantID, store.TenantInput{Name: "Test", Status: "suspended", MaxDevices: 1}, "platform"); err != nil {
 		t.Fatal(err)
 	}
@@ -408,7 +420,8 @@ func TestRunWaitsForRefreshWithoutBlockingExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	queue := make(chan hub.ServerMessage, 8)
-	c.hub.Register(dev.ID, queue, func() {})
+	hostNow(t, c, dev.ID, queue)
+	<-queue
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan struct{})

@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -75,10 +74,8 @@ func newUsageEnv(t *testing.T, opts usageEnvOpts) *usageEnv {
 	t.Cleanup(oa.CloseIdleConnections)
 	h := hub.New()
 	c := scheduler.New(st, oa, h, scheduler.DefaultConfig())
-	s := New(st, oa, c, h, Config{AdminKey: "test-admin", AgentEndpoint: "https://accts.test", UsageStore: us, Vault: v, UsageEnabled: opts.enabled})
-	ts := httptest.NewUnstartedServer(s.AgentHandler())
-	ts.TLS = AgentTLSConfig()
-	ts.StartTLS()
+	s := New(st, oa, c, h, Config{AdminKey: "test-admin", UsageStore: us, Vault: v, UsageEnabled: opts.enabled})
+	ts := httptest.NewTLSServer(s.Handler())
 	t.Cleanup(ts.Close)
 	t.Cleanup(func() {
 		s.Shutdown()
@@ -101,20 +98,11 @@ func newUsageEnv(t *testing.T, opts usageEnvOpts) *usageEnv {
 
 func (e *usageEnv) addDevice(t *testing.T, tenantID, name string) usageDevice {
 	t.Helper()
-	code, _, err := e.store.CreateEnrollmentCode(tenantID, "", "platform")
+	dev, _, token, err := e.store.BindDevice(tenantID, name, "", "", "", store.AppInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	cert := makeClientCert(t)
-	x, err := x509.ParseCertificate(cert.Certificate[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	dev, _, err := e.store.RegisterDevice(code, name, "", "", "", store.AppInfo{}, certFingerprint(x))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return usageDevice{dev: dev, client: e.clientFor(t, cert)}
+	return usageDevice{dev: dev, client: e.clientFor(token)}
 }
 
 func (e *usageEnv) primary() usageDevice { return usageDevice{dev: e.device, client: e.client} }

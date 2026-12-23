@@ -26,8 +26,8 @@ var (
 	ErrCoreNotReady = errors.New("后台服务尚未就绪")
 	// ErrCoreLocked is returned by Call (and WaitReady) when the most recent Run could
 	// not acquire the stateDir lock, typically because another OliverACCTS instance or
-	// `accts-agent run` is using the same data directory.
-	ErrCoreLocked = errors.New("另一个 OliverACCTS 或 accts-agent run 正在运行")
+	// another process is using the same data directory.
+	ErrCoreLocked = errors.New("另一个 Oliver ACCTS 正在运行")
 	// ErrCoreRunning is returned by Run when another Run on the same Core is active.
 	ErrCoreRunning = errors.New("后台服务已在运行")
 )
@@ -43,7 +43,6 @@ var CoreMethods = []string{
 	"export_diagnostics", "retry_crash_report", "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report", "get_report_outbox", "delete_queued_report",
 	"login", "login_at_server", "logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match",
 	"logout",
-	"enroll",
 	"connect",
 	"prepare_shutdown",
 	"disconnect",
@@ -53,7 +52,6 @@ var CoreMethods = []string{
 	"request_swap", "set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "refresh_exclusive",
 	"exclusive_login_start", "exclusive_login_status", "exclusive_login_secret", "exclusive_login_fail", "exclusive_login_cancel",
 	"voluntary_return",
-	"renew_cert",
 	"restore_personal",
 	"update_codex_homes",
 	"update_preferences",
@@ -97,8 +95,6 @@ type Core struct {
 	SystemLaunch                 bool
 	stopping                     atomic.Bool
 	beforeWrite                  func(string) error // tests only
-	leaseGone                    bool
-	keepLogin                    bool // an explicit CLI restore, see releaseKept
 	Now, NowMono                 func() time.Time
 	DesktopRunning               func() bool
 	lifeMu                       sync.Mutex
@@ -113,7 +109,6 @@ type Core struct {
 	runDone                      chan struct{}
 
 	stateDir      string
-	identityPath  string
 	tokenPath     string
 	personalStash *PersonalStash
 	Desktop       *DesktopManager
@@ -200,18 +195,15 @@ type Core struct {
 
 // NewCore loads ui-config.json from stateDir and prepares an idle Core. It does not
 // take the stateDir lock; call Run for that.
-func NewCore(stateDir, identityPath string, explicitHomes []string) (*Core, error) {
+func NewCore(stateDir string, explicitHomes []string) (*Core, error) {
 	if err := os.MkdirAll(stateDir, 0700); err != nil {
 		return nil, err
 	}
 	_ = os.Chmod(stateDir, 0700)
-	return loadCore(stateDir, identityPath, explicitHomes), nil
+	return loadCore(stateDir, explicitHomes), nil
 }
 
-func loadCore(stateDir, identityPath string, explicitHomes []string) *Core {
-	if identityPath == "" {
-		identityPath = filepath.Join(stateDir, "device.pem")
-	}
+func loadCore(stateDir string, explicitHomes []string) *Core {
 	c := &Core{
 		HostMode:              "embedded",
 		life:                  emptyLife(),
@@ -221,7 +213,6 @@ func loadCore(stateDir, identityPath string, explicitHomes []string) *Core {
 		NowMono:               time.Now,
 		uptime:                computerUptime,
 		stateDir:              stateDir,
-		identityPath:          identityPath,
 		tokenPath:             filepath.Join(stateDir, "device-token"),
 		personalStash:         NewPersonalStash(stateDir),
 		Desktop:               NewDesktopManager(nil),

@@ -16,7 +16,6 @@ type DashboardSnapshot struct {
 	TenantID          string            `json:"tenantId"`
 	TenantName        string            `json:"tenantName"`
 	ServerTime        string            `json:"serverTime"`
-	AgentEndpoint     string            `json:"agentEndpoint"`
 	Summary           SummarySnapshot   `json:"summary"`
 	Tenants           []TenantSnapshot  `json:"tenants"`
 	Pools             []PoolSnapshot    `json:"pools"`
@@ -131,27 +130,24 @@ type AccountSnapshot struct {
 }
 
 type DeviceSnapshot struct {
-	CertIssuedAt    string `json:"certIssuedAt,omitempty"`
-	CertExpiresAt   string `json:"certExpiresAt,omitempty"`
-	ActiveGrants    int    `json:"activeGrants"`
-	StandbyGrants   int    `json:"standbyGrants"`
-	ReturningGrants int    `json:"returningGrants"`
+	ActiveGrants    int `json:"activeGrants"`
+	StandbyGrants   int `json:"standbyGrants"`
+	ReturningGrants int `json:"returningGrants"`
 
-	ID              string  `json:"id"`
-	TenantID        string  `json:"tenantId"`
-	TenantName      string  `json:"tenantName"`
-	Name            string  `json:"name"`
-	OS              string  `json:"os"`
-	Arch            string  `json:"arch"`
-	Hostname        string  `json:"hostname"`
-	CertFingerprint string  `json:"certFingerprint"`
-	Status          string  `json:"status"`
-	Online          bool    `json:"online"`
-	Hosting         bool    `json:"hosting"`
-	LocalState      string  `json:"localState,omitempty"`
-	LastSeenAt      string  `json:"lastSeenAt"`
-	AppInfo         AppInfo `json:"appInfo"`
-	CreatedAt       string  `json:"createdAt"`
+	ID         string  `json:"id"`
+	TenantID   string  `json:"tenantId"`
+	TenantName string  `json:"tenantName"`
+	Name       string  `json:"name"`
+	OS         string  `json:"os"`
+	Arch       string  `json:"arch"`
+	Hostname   string  `json:"hostname"`
+	Status     string  `json:"status"`
+	Online     bool    `json:"online"`
+	Hosting    bool    `json:"hosting"`
+	LocalState string  `json:"localState,omitempty"`
+	LastSeenAt string  `json:"lastSeenAt"`
+	AppInfo    AppInfo `json:"appInfo"`
+	CreatedAt  string  `json:"createdAt"`
 	// The exclusive card this computer uses, for an exclusive owner.
 	ExclusiveCurrentID     string `json:"exclusiveCurrentId,omitempty"`
 	ExclusiveAllExhausted  bool   `json:"exclusiveAllExhausted,omitempty"`
@@ -210,24 +206,23 @@ type AuditLogView struct {
 }
 
 // BuildSnapshot constructs a role-scoped state snapshot without ever exposing encrypted or plain tokens.
-func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn func(deviceID string) bool) (DashboardSnapshot, error) {
+func (s *Store) BuildSnapshot(role, tenantID string, onlineFn func(deviceID string) bool) (DashboardSnapshot, error) {
 	current := s.now()
 	now := current.Unix()
 	onlineCutoff := now - 45
 
 	snap := DashboardSnapshot{
-		Role:          role,
-		TenantID:      tenantID,
-		ServerTime:    current.UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano),
-		AgentEndpoint: agentEndpoint,
-		Tenants:       []TenantSnapshot{},
-		Pools:         []PoolSnapshot{},
-		Accounts:      []AccountSnapshot{},
-		Devices:       []DeviceSnapshot{},
-		Grants:        []GrantSnapshot{},
-		TokenEvents:   []TokenEventView{},
-		AuditLogs:     []AuditLogView{},
-		SwapRequests:  []SwapRequestView{},
+		Role:         role,
+		TenantID:     tenantID,
+		ServerTime:   current.UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano),
+		Tenants:      []TenantSnapshot{},
+		Pools:        []PoolSnapshot{},
+		Accounts:     []AccountSnapshot{},
+		Devices:      []DeviceSnapshot{},
+		Grants:       []GrantSnapshot{},
+		TokenEvents:  []TokenEventView{},
+		AuditLogs:    []AuditLogView{},
+		SwapRequests: []SwapRequestView{},
 	}
 
 	// Scope membership and account data to the same SQLite snapshot.
@@ -473,8 +468,8 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 
 	// Devices
 	dRows, err := tx.Query(
-		`SELECT d.id, d.tenant_id, t.name, d.name, d.os, d.arch, d.hostname, d.cert_fingerprint, d.status,
-		        max(d.last_seen_at, d.last_client_seen_at), d.app_info_json, d.created_at, d.last_client_seen_at, d.client_local_state, d.dispatch_enabled, d.exclusive_current_id,d.exclusive_switch_reason,d.exclusive_switch_at,d.cert_issued_at,d.cert_expires_at,d.client_login,
+		`SELECT d.id, d.tenant_id, t.name, d.name, d.os, d.arch, d.hostname, d.status,
+		        max(d.last_seen_at, d.last_client_seen_at), d.app_info_json, d.created_at, d.last_client_seen_at, d.client_local_state, d.dispatch_enabled, d.exclusive_current_id,d.exclusive_switch_reason,d.exclusive_switch_at,d.client_login,
  (SELECT count(*) FROM grants g WHERE g.device_id=d.id AND g.status='active'),
  (SELECT count(*) FROM grants g WHERE g.device_id=d.id AND g.status='standby'),
  (SELECT count(*) FROM grants g WHERE g.device_id=d.id AND g.status='returning')
@@ -488,19 +483,16 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	deviceOnlineMap := map[string]bool{}
 	for dRows.Next() {
 		var ds DeviceSnapshot
-		var fp sql.NullString
-		var lastSeen, created, clientSeen, switched, issued, expires int64
+		var lastSeen, created, clientSeen, switched int64
 		var enabled bool
 		var appRaw string
-		if err := dRows.Scan(&ds.ID, &ds.TenantID, &ds.TenantName, &ds.Name, &ds.OS, &ds.Arch, &ds.Hostname, &fp, &ds.Status, &lastSeen, &appRaw, &created, &clientSeen, &ds.LocalState, &enabled, &ds.ExclusiveCurrentID, &ds.ExclusiveLastSwitchReason, &switched, &issued, &expires, &ds.SignsIn, &ds.ActiveGrants, &ds.StandbyGrants, &ds.ReturningGrants); err != nil {
+		if err := dRows.Scan(&ds.ID, &ds.TenantID, &ds.TenantName, &ds.Name, &ds.OS, &ds.Arch, &ds.Hostname, &ds.Status, &lastSeen, &appRaw, &created, &clientSeen, &ds.LocalState, &enabled, &ds.ExclusiveCurrentID, &ds.ExclusiveLastSwitchReason, &switched, &ds.SignsIn, &ds.ActiveGrants, &ds.StandbyGrants, &ds.ReturningGrants); err != nil {
 			dRows.Close()
 			return snap, err
 		}
-		ds.CertFingerprint = fp.String
 		if switched > 0 {
 			ds.ExclusiveLastSwitchAt = FormatTime(switched)
 		}
-		ds.CertIssuedAt, ds.CertExpiresAt = FormatTime(issued), FormatTime(expires)
 		ds.LastSeenAt = FormatTime(lastSeen)
 		ds.CreatedAt = FormatTime(created)
 		ds.Hosting = ds.Status == "active" && onlineFn != nil && onlineFn(ds.ID)

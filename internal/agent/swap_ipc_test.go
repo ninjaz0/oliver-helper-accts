@@ -78,7 +78,7 @@ func TestLocalIPCManagedPoolWaitsForSelection(t *testing.T) {
 	codexHome := filepath.Join(baseDir, "cx")
 	_ = os.MkdirAll(codexHome, 0700)
 	sockPath := filepath.Join(stateDir, "agent.sock")
-	ipcSrv, err := agent.NewLocalIPCServer(stateDir, "", sockPath, []string{codexHome})
+	ipcSrv, err := agent.NewLocalIPCServer(stateDir, sockPath, []string{codexHome})
 	if err != nil {
 		t.Fatal(err)
 	}

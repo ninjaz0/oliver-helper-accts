@@ -1,13 +1,10 @@
 package agent
 
 import (
-	"context"
-	"crypto/tls"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,7 +13,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
@@ -40,7 +36,7 @@ func TestEmptyBuildTargetRejectsNetwork(t *testing.T) {
 	old := DefaultServerURL
 	DefaultServerURL = ""
 	defer func() { DefaultServerURL = old }()
-	c := loadCore(t.TempDir(), "", []string{t.TempDir()})
+	c := loadCore(t.TempDir(), []string{t.TempDir()})
 	if !c.unconfirmedServer || c.cfg.PortalURL != "" {
 		t.Fatal(c.cfg)
 	}
@@ -76,7 +72,7 @@ func TestSelectedServerPersistence(t *testing.T) {
 	if _, err := c.dispatch(t.Context(), "login_at_server", params); err != nil {
 		t.Fatal(err)
 	}
-	next := loadCore(c.stateDir, "", nil)
+	next := loadCore(c.stateDir, nil)
 	if next.cfg.BindingID == "" || next.cfg.DeviceID != "device" || next.cfg.ServerURL != srv.URL || next.cfg.PortalURL != srv.URL+"/" {
 		t.Fatal(next.cfg)
 	}
@@ -112,45 +108,6 @@ func TestMissingVolumeStopsAllHomeLocks(t *testing.T) {
 	}
 	wantAbsent(t, first)
 }
-func TestV1RefusalDoesNotConfirm(t *testing.T) {
-	c, h := managedShare(t, "")
-	d := c.daemon
-	d.Desktop = NewDesktopManager(&controlledDesktop{refuse: true})
-	before := readTestFile(t, filepath.Join(h, "auth.json"))
-	if ack := d.wipe(hub.ServerMessage{GrantID: "g", AccountID: "account"}); ack.Wiped || ack.Error == "" {
-		t.Fatal(ack)
-	}
-	d.handleHeartbeatAckLocked(hub.ServerMessage{})
-	if _, e := d.wipeForReturn(42); e == nil {
-		t.Fatal("ignored desktop refusal")
-	}
-	if d.state.ReturnWiped || d.state.GrantID != "g" || d.state.PendingWipeAck != nil {
-		t.Fatal("cleared state after refusal")
-	}
-	wantFile(t, filepath.Join(h, "auth.json"), before)
-}
-func TestV1CleanupPersistsReceipt(t *testing.T) {
-	c, h := managedShare(t, "")
-	d := c.daemon
-	if ack := d.wipe(hub.ServerMessage{GrantID: "g", AccountID: "account", Generation: 42}); !ack.Wiped {
-		t.Fatal(ack)
-	}
-	fresh := NewDaemon("", nil, c.stateDir, []string{h})
-	p := fresh.CurrentState().PendingWipeAck
-	if p == nil || p.GrantID != "g" || p.Generation != 42 || p.Type != "wipe_ack" {
-		t.Fatal(p)
-	}
-}
-func TestV1CleanupDiskFailureKeepsGrant(t *testing.T) {
-	c, _ := managedShare(t, "")
-	d := c.daemon
-	if err := os.Mkdir(d.stateFilePath(), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if ack := d.wipe(hub.ServerMessage{GrantID: "g"}); ack.Wiped || ack.Error == "" || d.state.GrantID != "g" {
-		t.Fatal(ack)
-	}
-}
 func TestV1StoreChangeBlocksOverwrite(t *testing.T) {
 	c, h := managedShare(t, "")
 	cfg := filepath.Join(h, "config.toml")
@@ -160,44 +117,6 @@ func TestV1StoreChangeBlocksOverwrite(t *testing.T) {
 		t.Fatal("accepted changed store")
 	}
 	wantFile(t, cfg, keyring)
-}
-func TestUnknownRenewalRequiresVerifiedBinding(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "device.pem")
-	_, live, e := LoadOrCreateIdentity(path, true)
-	if e != nil {
-		t.Fatal(e)
-	}
-	_, fp, e := LoadOrCreateIdentity(path+".pending", true)
-	if e != nil {
-		t.Fatal(e)
-	}
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/agent/v1/state" || len(r.TLS.PeerCertificates) != 1 || certFingerprint(tls.Certificate{Certificate: [][]byte{r.TLS.PeerCertificates[0].Raw}}) != fp {
-			t.Error("not using candidate")
-			w.WriteHeader(403)
-			return
-		}
-		fmt.Fprint(w, `{"deviceId":"dev","tenantId":"tenant","grants":[]}`)
-	}))
-	srv.TLS = &tls.Config{ClientAuth: tls.RequireAnyClientCert}
-	srv.StartTLS()
-	defer srv.Close()
-	for _, tenant := range []string{"different", "tenant"} {
-		saveFixture(t, path+".pending.json", renewal{"op", "maybe_submitted", srv.URL, fp, live, "dev", tenant})
-		got, e := renewBound(t.Context(), srv.URL, srv.Client(), path, "dev", tenant)
-		if tenant == "different" {
-			if !errors.Is(e, errRenewUnknown) {
-				t.Fatal(e)
-			}
-			if _, v, _ := LoadOrCreateIdentity(path, false); v != live {
-				t.Fatal("wrong tenant published")
-			}
-		} else if e != nil || got != fp {
-			t.Fatal(got, e)
-		}
-	}
-	wantAbsent(t, path+".pending")
-	wantAbsent(t, path+".pending.json")
 }
 func TestCloudInventoryUnknownAndDesktopName(t *testing.T) {
 	rows := components(LocalSnapshot{InventoryStatus: "not_probed"})
@@ -209,77 +128,6 @@ func TestCloudInventoryUnknownAndDesktopName(t *testing.T) {
 	rows = components(LocalSnapshot{AppInfo: store.AppInfo{DesktopAppName: "Codex"}})
 	if rows[1].Title != "Codex 桌面端" {
 		t.Fatal(rows)
-	}
-}
-
-func TestFirstOfflineReturnIntentSurvivesRestart(t *testing.T) {
-	c, h := newTestCore(t)
-	c.cfg.ServerURL = "https://gateway.invalid"
-	saveFixture(t, c.configPath(), c.cfg)
-	c.daemon.state = LocalState{Mode: "share", GrantID: "fixture", AccountID: "account", OfflineWiped: true}
-	saveFixture(t, c.daemon.stateFilePath(), c.daemon.state)
-	locked, release, e := LockCLI(c.stateDir, "", []string{h})
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer release()
-	if err := locked.ReturnCLI(t.Context(), "", "", false); err == nil {
-		t.Fatal("expected missing identity")
-	}
-	l, e := loadLifecycle(c.stateDir)
-	if e != nil || l.PendingReturn == nil || l.PendingReturn.Stage != "awaiting_identity" || l.PendingReturn.GrantID != "fixture" {
-		t.Fatal(l, e)
-	}
-}
-func TestPreparedRenewalNeverPublishesWithoutVerification(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "device.pem")
-	_, live, e := LoadOrCreateIdentity(path, true)
-	if e != nil {
-		t.Fatal(e)
-	}
-	_, candidate, e := LoadOrCreateIdentity(path+".pending", true)
-	if e != nil {
-		t.Fatal(e)
-	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"ok":true,"fingerprint":"wrong"}`)
-	}))
-	defer srv.Close()
-	saveFixture(t, path+".pending.json", renewal{"op", "prepared", srv.URL, candidate, live, "", ""})
-	if _, e := RenewIdentity(t.Context(), srv.URL, srv.Client(), path); !errors.Is(e, errRenewUnknown) {
-		t.Fatal(e)
-	}
-	if info := InspectIdentity(path); info.Fingerprint != live || info.RenewalStage != "maybe_submitted" {
-		t.Fatal(info)
-	}
-	if _, next, e := LoadOrCreateIdentity(path+".pending", false); e != nil || next == candidate {
-		t.Fatal(e)
-	}
-}
-
-func TestRenewalDialFailureIsRetryable(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "device.pem")
-	_, live, e := LoadOrCreateIdentity(path, true)
-	if e != nil {
-		t.Fatal(e)
-	}
-	hc := &http.Client{Transport: &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
-		return nil, &net.OpError{Op: "dial", Err: errors.New("refused")}
-	}}}
-	var last string
-	for range 2 {
-		if _, e := RenewIdentity(t.Context(), "https://gateway.invalid", hc, path); e == nil {
-			t.Fatal("unexpected success")
-		}
-		info := InspectIdentity(path)
-		if info.Fingerprint != live || info.HasPendingRenew || info.RenewalStage != "prepared" {
-			t.Fatal(info)
-		}
-		_, next, e := LoadOrCreateIdentity(path+".pending", false)
-		if e != nil || next == last {
-			t.Fatal("prepared candidate blocked retry", e)
-		}
-		last = next
 	}
 }
 
