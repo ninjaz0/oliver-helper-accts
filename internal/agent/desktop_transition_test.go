@@ -1206,6 +1206,45 @@ func TestRetriedPromotionKeepsTheTarget(t *testing.T) {
 	}
 }
 
+// The system refuses to start the background service, and the person tries again.
+// That is another session, and what the first one handed over is only on disk.
+func TestRetriedBackgroundKeepsTheTarget(t *testing.T) {
+	for _, device := range []string{"dev", "another"} {
+		c, home := newTestCore(t)
+		configureLife(t, c, "https://example.test")
+		l := emptyLife()
+		l.Intent = "auto"
+		l.TargetGrant = &TargetGrant{"https://example.test", "ten", device, "g", "share"}
+		saveFixture(t, filepath.Join(c.stateDir, "lifecycle.json"), l)
+		for range 3 {
+			next, err := NewCore(c.stateDir, []string{home})
+			if err != nil {
+				t.Fatal(err)
+			}
+			next.HostMode = "session"
+			next.parent.Store(true)
+			stop := startCore(t, next)
+			if _, err := next.Call(t.Context(), "set_hosting_intent", json.RawMessage(`{"intent":"auto"}`)); err != nil {
+				t.Fatal(err)
+			}
+			stop()
+		}
+		kept, err := loadLifecycle(c.stateDir)
+		if err != nil || kept.Intent != "auto" || (kept.TargetGrant != nil) != (device == "dev") {
+			t.Fatalf("%s: %+v %v", device, kept.TargetGrant, err)
+		}
+		// Only then the background goes on with the account.
+		service, err := NewCore(c.stateDir, []string{home})
+		if err != nil {
+			t.Fatal(err)
+		}
+		service.HostMode, service.life = "background", kept
+		if service.canResume(service.cfg) != (device == "dev") {
+			t.Fatal(device, "resumes wrongly")
+		}
+	}
+}
+
 type lingeringDesktop struct {
 	controlledDesktop
 	lingers atomic.Bool

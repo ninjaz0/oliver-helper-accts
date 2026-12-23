@@ -429,45 +429,6 @@ func TestSlowConnectionAfterADirectoryChange(t *testing.T) {
 	g.wait(t, ids[0], "first")
 }
 
-// The system refuses to start the background service, and the person tries again.
-// Each attempt is a session of its own that hands its account over.
-func TestRetriedBackgroundKeepsTheAccount(t *testing.T) {
-	for _, attempts := range []int{1, 2, 3} {
-		g, ids := newExclusiveGateway(t, "first", "second")
-		boot := func(mode string) {
-			t.Helper()
-			g.core.ShutdownLocal(g.ctx)
-			core, err := agent.NewCore(g.dir, []string{filepath.Dir(g.path)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			core.DesktopRunning, core.Desktop, core.HostMode = g.app.running.Load, agent.NewDesktopManager(g.app), mode
-			if mode == "session" {
-				agent.AttachSessionParent(core)
-			}
-			go func() { _ = core.Run(t.Context()) }()
-			t.Cleanup(func() { core.ShutdownLocal(context.Background()) })
-			if err := core.WaitReady(g.ctx); err != nil {
-				t.Fatal(err)
-			}
-			g.core = core
-		}
-		g.call(t, "login", `{"username":"demo","password":"password-managed-1"}`)
-		boot("session")
-		g.call(t, "set_hosting_intent", `{"intent":"session"}`)
-		g.call(t, "set_exclusive_current", `{"id":"`+ids[1]+`"}`)
-		g.wait(t, ids[1], "second")
-		for i := range attempts {
-			if i > 0 {
-				boot("session")
-			}
-			g.call(t, "set_hosting_intent", `{"intent":"auto"}`)
-		}
-		boot("background")
-		g.wait(t, ids[1], "second")
-	}
-}
-
 // Such a login cannot be kept in the list of personal accounts. Switching to
 // one of those is refused before it costs the user the running account.
 func TestSwitchKeepsHostingOverALoginThatCannotBeSaved(t *testing.T) {
