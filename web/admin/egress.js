@@ -105,6 +105,8 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
 
   async function ask({ tenantId, devices }, poll, opts) {
     if (tenantId) return client.egressCurrent({ tenantId, poll }, opts);
+    // Without any device only whether something can be recorded at all.
+    if (!devices.length) return client.egressCurrent({ poll }, opts);
     let all;
     for (let i = 0; i < devices.length; i += DEVICES_PER_READ) {
       const deviceIds = devices.slice(i, i + DEVICES_PER_READ).join(',');
@@ -122,7 +124,7 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
       m.current = null;
       changed();
     } else if (trimmed) changed();
-    if (reading || !m.target || !m.target.tenantId && !m.target.devices.length) return;
+    if (reading || !m.target) return;
     const mine = epoch;
     reading = new AbortController();
     try {
@@ -556,7 +558,7 @@ export function createEgressAdmin({ workspace, snapshot, refreshState }) {
         : `<span class="muted">${model.failed ? '服务暂不可用' : '读取中…'}</span>`);
     }
     put($('#exit-notes'), exitNotes(model));
-    put($('#exit-foot'), model.current ? `出口 IP 是 ACCTS 入口看到的公网地址，软件登录后即观测，与托管是否在线无关。地区为估算值。${credit(model.current.geo)}` : '');
+    put($('#exit-foot'), model.current && model.target.devices.length ? `出口 IP 是 ACCTS 入口看到的公网地址，软件登录后即观测，与托管是否在线无关。地区为估算值。${credit(model.current.geo)}` : '');
   }
 
   function paintUser() {

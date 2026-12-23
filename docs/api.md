@@ -774,7 +774,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 
 仅平台会话。无会话返回 401，普通用户返回 403。响应均为 `Cache-Control: private, no-store`。
 
-- **`GET /api/admin/egress/current`**：传 `tenantId`，或最多 200 个以逗号分隔的 `deviceIds`，二选一。
+- **`GET /api/admin/egress/current`**：传 `tenantId`，或最多 200 个以逗号分隔的 `deviceIds`，二选一。都不传时只返回 `problem`、`entries` 和 `geo`，用于还没有设备时显示能否记录，不记入查看记录。
   - 返回 `{problem, serverTime, revision, entries, geo, devices, past}`。`revision` 和 `past`（已退出但仍有记录的设备）只在按用户查询时返回。
   - 历史记录全部清除后，`revision` 可以省略，等价于零。`past` 省略时表示没有可选的已退出设备。原选中的设备消失后，管理页清除该筛选，按一次新的查看记录审计。
   - `entries[].state` 为 `ok`、`problem`（附 `reason`）、`unknown`（尚未自检）或 `unconfigured`，`checkedAt` 为最近一次自检时间。

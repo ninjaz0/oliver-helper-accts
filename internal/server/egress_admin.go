@@ -152,7 +152,13 @@ func (s *Server) handleEgressCurrent(w http.ResponseWriter, r *http.Request, a a
 	q := r.URL.Query()
 	tenantID := q.Get("tenantId")
 	ids := strings.FieldsFunc(q.Get("deviceIds"), func(c rune) bool { return c == ',' })
-	if (tenantID == "") == (len(ids) == 0) || len(ids) > egressstore.MaxDevices || len(tenantID) > egressMaxID {
+	if tenantID == "" && len(ids) == 0 {
+		// There may be no devices yet. Whether anything can be recorded matters
+		// even then, and tells nothing about anybody.
+		writeJSON(w, http.StatusOK, egressCurrentView{ServerTime: egressTime(s.egress.store.Now()), Entries: s.egress.entryViews(), Geo: s.egress.geoView()})
+		return
+	}
+	if tenantID != "" && len(ids) != 0 || len(ids) > egressstore.MaxDevices || len(tenantID) > egressMaxID {
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("请指定一个用户，或 1 到 %d 台设备", egressstore.MaxDevices))
 		return
 	}
