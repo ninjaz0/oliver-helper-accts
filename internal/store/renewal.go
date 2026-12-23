@@ -85,6 +85,25 @@ func queuedRenewalTx(q queryRower, order string) (Order, bool, error) {
 	return o, err == nil, err
 }
 
+// openOrderTx fails while a user has an order for a card that is not settled,
+// and names the one to deal with first. Refunding an order cancels the renewal
+// that waits for it, so that one comes last. The end of the number is what the
+// list of orders shows.
+func openOrderTx(tx *sql.Tx, tenant string) error {
+	o, err := scanOrder(tx.QueryRow(`SELECT `+orderColumns+` FROM shop_orders o WHERE o.tenant_id=? AND o.effect IN ('exclusive','exclusive_renew')
+ AND o.status IN ('queued','active','aftersale') ORDER BY o.status='queued',o.seq LIMIT 1`, tenant))
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	what := map[string]string{
+		OrderActive: "还在服务期内，请等它到期或先退款", OrderAftersale: "还在售后中，请先退款", OrderQueued: "已付款，还没有交付，请先取消",
+	}[o.Status]
+	return fmt.Errorf("%w: 该用户的订单 …%s（%s）%s", ErrConflict, o.ID[max(len(o.ID)-8, 0):], o.Name, what)
+}
+
 var errRenewalExists = conflict("renewal_exists", "该订单已经续费")
 
 // renewableTx checks that a renewal can follow an order. paid is the moment the
