@@ -342,7 +342,7 @@ func (s *Shell) deliver(ev pushEvent) {
 func (s *Shell) onSnapshot(snap desktopSnapshot) {
 	s.updates.follow(snap.ClientUpdate)
 	s.setTrayTone(snap.View.TrayTone, snap.View.StatusText)
-	for _, n := range s.rules.snapshotWithSequences(snap.LocalSnapshot, time.Now(), snap.exhaustion) {
+	for _, n := range s.rules.snapshot(snap.LocalSnapshot, time.Now()) {
 		s.notifier.notify(n)
 	}
 	s.bridge.mu.Lock()

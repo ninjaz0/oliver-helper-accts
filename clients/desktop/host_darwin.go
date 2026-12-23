@@ -186,8 +186,6 @@ func (h *macHost) refresh() {
 	}
 	if h.client != nil {
 		bg.Connected = true
-		bg.LegacyStop = !slices.Contains(h.client.hello.SupportedMethods, "stop_hosting_if_match")
-		bg.LegacyRetry = !slices.Contains(h.client.hello.SupportedMethods, "retry_pending_return_if_match")
 		if h.client.hello.HostMode == "session" {
 			bg.Kind = "session"
 		} else {
@@ -258,7 +256,7 @@ func (h *macHost) Run(ctx context.Context) error {
 // followEgress has a helper observe the exit addresses of a signed-in Mac
 // while no Core does.
 func (h *macHost) followEgress(now time.Time) {
-	want := h.helper != "" && !h.closed && h.Snapshot().Enrolled && (h.client == nil || !h.client.hello.Egress)
+	want := h.helper != "" && !h.closed && h.Snapshot().Enrolled && h.client == nil
 	h.egress.follow(want, h.helper, h.dir, now)
 }
 func (h *macHost) inspect(parent context.Context) {
@@ -526,8 +524,7 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 		return desktopSnapshot{LocalSnapshot: s, Cached: true}, nil
 	}
 	if agent.IsReportMethod(m) {
-		if h.client == nil || !slices.Contains(h.client.hello.SupportedMethods, m) ||
-			((m == "submit_report" || m == "preview_report") && !slices.Contains(h.client.hello.SupportedMethods, "get_report_outbox")) {
+		if h.client == nil || !slices.Contains(h.client.hello.SupportedMethods, m) {
 			return nil, agent.ErrCoreNotReady
 		}
 		return h.callClient(ctx, m, raw)
@@ -560,16 +557,6 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 		if err := h.startSession(ctx); err != nil {
 			return nil, err
 		}
-	}
-	if m == "update_preferences_if_match" && !slices.Contains(h.client.hello.SupportedMethods, m) {
-		var p struct {
-			UsageDedicatedHomes *[]string `json:"usageDedicatedHomes"`
-		}
-		if json.Unmarshal(raw, &p) != nil || p.UsageDedicatedHomes == nil {
-			return nil, errUpgradeHelper
-		}
-		raw, _ = json.Marshal(p)
-		m = "update_preferences"
 	}
 	if needed := requiredMethod(m); needed != "" && !slices.Contains(h.client.hello.SupportedMethods, needed) {
 		return nil, errUpgradeHelper
