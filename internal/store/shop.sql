@@ -140,6 +140,20 @@ CREATE INDEX IF NOT EXISTS idx_topups_due ON topups(next_check_at) WHERE next_ch
 CREATE INDEX IF NOT EXISTS idx_topups_tenant ON topups(tenant_id, created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_topups_provider ON topups(provider, provider_no) WHERE provider_no<>'';
 
+-- What a payment is meant to buy. The money always reaches the wallet first,
+-- so a purchase that is no longer possible leaves it there.
+CREATE TABLE IF NOT EXISTS topup_purchases (
+    topup_no TEXT PRIMARY KEY REFERENCES topups(no),
+    product_id TEXT NOT NULL,
+    parent_id TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL,
+    price INTEGER NOT NULL CHECK(price>0),
+    status TEXT NOT NULL DEFAULT 'waiting' CHECK(status IN ('waiting','placed','failed')),
+    order_id TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_topup_purchases_waiting ON topup_purchases(topup_no) WHERE status='waiting';
+
 CREATE TABLE IF NOT EXISTS invite_codes (
     code TEXT PRIMARY KEY,
     -- NULL for codes issued by the administrator. Those earn no rebate.
