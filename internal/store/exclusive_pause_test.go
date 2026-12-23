@@ -405,3 +405,40 @@ func TestOwnQuotaBelongsToCurrentHolder(t *testing.T) {
 		})
 	}
 }
+
+func TestQuotaCannotCrossDelivery(t *testing.T) {
+	for _, delivery := range []string{"assigned", "sold", "same buyer same second"} {
+		t.Run(delivery, func(t *testing.T) {
+			f := newShop(t)
+			u := f.user("alice", "")
+			card := f.readyCard("stock", "plus")
+			f.now = f.now.Add(time.Minute)
+			if delivery == "assigned" {
+				exclusiveOK(t, f.st.AssignExclusive(card.ID, exclusiveUser(t, f.st, "manual"), "platform"))
+			} else {
+				f.fund(u, 2800, 0)
+				p := f.plus(2800)
+				o := f.buy(u, p, "")
+				if delivery == "same buyer same second" {
+					card = loadExclusiveTest(t, f.st, card.ID)
+					f.signsIn(ClientLoginOn)
+					d := f.laptop(u)
+					f.signIn(u, d, card.ID, "one")
+					_, err := f.refuse(u, d, card.ID, "blocked")
+					exclusiveOK(t, err)
+					_, err = f.st.RefundOrder(o.ID, "", "platform")
+					exclusiveOK(t, err)
+					exclusiveOK(t, f.st.EditExclusive(card.ID, ExclusiveEdit{Password: "changed"}, "platform"))
+					o = f.buy(u, p, "")
+				}
+				if o.CardID != card.ID || o.Status != OrderActive {
+					t.Fatal("missing sale")
+				}
+			}
+			_, err := f.st.SaveExclusiveQuota(card, "", QuotaSnapshot{}, "old error", false)
+			if !errors.Is(err, ErrConflict) || loadExclusiveTest(t, f.st, card.ID).QuotaError != "" {
+				t.Fatal("reading crossed delivery", err)
+			}
+		})
+	}
+}

@@ -215,7 +215,8 @@ type ExclusiveCard struct {
 	readMs     int64 // when the last check began
 	dueAt      int64 // see nextReading
 	endsUnix   int64
-	startedAt  int64 // of the service, which tells one sale from the next
+	startedAt  int64 // start of service, including manual assignments
+	orderSeq   int64 // two sales to the same buyer can start in the same second
 	hasSample  bool
 	failed     bool // the last check
 	loginID    string
@@ -285,7 +286,8 @@ generation,at_expires_at,authorized_at,needs_relogin,quota_json,quota_updated_at
 checked_at,quota_due_at,quota_read_ms,verified_at,fault,fault_at,fault_count,login_note,has_inbox,` + clientLoginModeSQL + `,
 COALESCE((SELECT t.insider FROM tenants t WHERE t.id=exclusive_accounts.tenant_id),0),
 EXISTS(SELECT 1 FROM exclusive_logins WHERE exclusive_logins.card_id=exclusive_accounts.id AND exclusive_logins.tenant_id=exclusive_accounts.tenant_id
- AND exclusive_logins.state='active' AND ` + loginHolderSQL + `),service_started_at`
+ AND exclusive_logins.state='active' AND ` + loginHolderSQL + `),service_started_at,
+COALESCE((SELECT o.seq FROM shop_orders o WHERE o.card_id=exclusive_accounts.id AND o.card_id<>'' AND o.status IN ('active','aftersale')),0)`
 
 func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCard, error) {
 	var a ExclusiveCard
@@ -293,7 +295,7 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 	var raw string
 	var insider bool
 	err := row.Scan(&a.ID, &a.Email, &a.PlanType, &a.TenantID, &created, &ends, &a.AccountID, &a.UserID, &a.Generation, &a.ATExpiresAt, &a.AuthorizedAt, &a.relogin, &raw, &sampled, &a.QuotaError, &a.SampleID, &a.ServiceDays,
-		&a.checkedAt, &a.dueAt, &a.readMs, &verified, &a.Fault, &faultAt, &a.faultCount, &a.LoginNote, &a.HasInbox, &a.mode, &insider, &a.computers, &a.startedAt)
+		&a.checkedAt, &a.dueAt, &a.readMs, &verified, &a.Fault, &faultAt, &a.faultCount, &a.LoginNote, &a.HasInbox, &a.mode, &insider, &a.computers, &a.startedAt, &a.orderSeq)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, ErrNotFound
 	}
@@ -590,7 +592,7 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 		return false, err
 	}
 	// The answer is about the card as it was when the server asked.
-	if err == nil && (before.PlanType != a.PlanType || a.TenantID != "" && (before.TenantID != a.TenantID || before.startedAt != a.startedAt)) {
+	if err == nil && (before.PlanType != a.PlanType || before.TenantID != a.TenantID || before.startedAt != a.startedAt || before.orderSeq != a.orderSeq) {
 		return false, fmt.Errorf("%w: 账号已重新交付或修改，请刷新列表", ErrConflict)
 	}
 	readAt, due := s.readTime(q), int64(0)
