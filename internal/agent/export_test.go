@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/codexlogin"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
@@ -20,3 +21,9 @@ func SignsIn(c *Core, begin func() (*codexlogin.Attempt, error)) (undo func()) {
 	signsInHere = true
 	return func() { signsInHere = false }
 }
+
+// Uptime replaces the clock that starts over with the computer.
+func Uptime(c *Core, f func() time.Duration) { c.uptime = f }
+
+// ExpireHandoff gives up a handoff that nobody finished.
+func (c *Core) ExpireHandoff() { c.expireHandoff(c.runCtx) }

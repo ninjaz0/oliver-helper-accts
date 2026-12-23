@@ -10,7 +10,9 @@ import (
 )
 
 type backgroundState struct {
-	LegacyStop          bool              `json:"legacyStop,omitempty"`
+	LegacyStop bool `json:"legacyStop,omitempty"`
+	// Outdated: the background service is still the program of an earlier version.
+	Outdated            bool              `json:"outdated,omitempty"`
 	LegacyRetry         bool              `json:"legacyRetry,omitempty"`
 	Exit                *agent.ExitStatus `json:"exit,omitempty"`
 	RestoreFailed       bool              `json:"restoreFailed,omitempty"`
@@ -32,6 +34,12 @@ type desktopCore interface {
 	background() backgroundState
 	setBackground(context.Context, bool) (backgroundState, error)
 	openLoginItems() error
+	// The next ones are the part of updateWorld that depends on where the Core
+	// runs, see updates.go.
+	handOver(ctx context.Context, r agent.UpdateRecord, force bool) error
+	abandonHandOver()
+	lockForUpdate(ctx context.Context, on bool) error
+	resumeAfterUpdate(service bool)
 }
 
 type quitOption struct {
@@ -207,6 +215,16 @@ func cloudChoice(method string, raw json.RawMessage) bool {
 		return false
 	}
 	return method == "set_exclusive_current" || (method == "switch_account" || method == "switch_account_if_match") && p.Source == "cloud"
+}
+
+// startsHosting covers every way to begin hosting. A program that has to be
+// updated first refuses them.
+func startsHosting(method string, raw json.RawMessage) bool {
+	if method == "set_hosting_intent" {
+		var p struct{ Intent string }
+		return json.Unmarshal(raw, &p) == nil && p.Intent != "stopped"
+	}
+	return cloudChoice(method, raw)
 }
 
 // withHostingIntent lets the Core check the confirmed version before it starts

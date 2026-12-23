@@ -31,7 +31,7 @@ func (c *Core) hello(raw json.RawMessage) (any, error) {
 	return handshake(c.HostMode, p.ProtocolVersion, p.SchemaVersion), nil
 }
 func (c *Core) permitted() bool {
-	return (c.HostMode != "session" || c.parent.Load()) && !c.invalidLife && len(c.life.Conflicts) == 0 && c.life.PendingReturn == nil && c.life.Op == nil &&
+	return (c.HostMode != "session" || c.parent.Load()) && !c.invalidLife && !c.updateLocked && len(c.life.Conflicts) == 0 && c.life.PendingReturn == nil && c.life.Op == nil &&
 		(c.life.Intent == "auto" || c.life.Intent == "session" && (c.HostMode == "embedded" || c.HostMode == "session" && c.parent.Load()))
 }
 func (c *Core) canResume(cfg UIConfig) bool {
@@ -61,19 +61,14 @@ func (c *Core) usableLocked() error {
 func (c *Core) allowChange(method string) error {
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
-	if err := c.usableLocked(); err != nil {
+	if err := c.usableLocked(); err != nil && !(isUpdateMethod(method) && !errors.Is(err, ErrCoreNotReady)) {
 		return err
 	}
 	if c.LegacyV1 {
 		return nil
 	}
 	switch method {
-	case "check_update", "dismiss_desktop_hint", "retry_desktop":
-		return nil
-	case "apply_update":
-		if len(c.life.Conflicts) > 0 {
-			return errors.New(changedLogin)
-		}
+	case "dismiss_desktop_hint", "retry_desktop", "prepare_update", "set_update_lock":
 		return nil
 	case "stop_hosting", "retry_pending_return", "resolve_conflict", "set_hosting_intent", "prepare_shutdown", "disconnect", "renew_cert", "update_preferences":
 		return nil

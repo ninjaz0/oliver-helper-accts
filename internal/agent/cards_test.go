@@ -148,17 +148,7 @@ func newSigninGateway(t *testing.T) *signinGateway {
 	g.exclusiveGateway.openai.AuthBaseURL, g.exclusiveGateway.openai.ChatGPTBaseURL = g.openai.URL, g.openai.URL
 	g.core.OpenAI.AuthBaseURL, g.core.OpenAI.ChatGPTBaseURL = g.openai.URL, g.openai.URL
 	g.core.Now, g.core.NowMono = clock, clock
-	t.Cleanup(agent.SignsIn(g.core, func() (*codexlogin.Attempt, error) {
-		g.begun.Add(1)
-		return &codexlogin.Attempt{Link: "https://auth.openai.com/practice", End: func() { g.ended.Add(1) }, Wait: func(ctx context.Context) (vault.TokenBundle, error) {
-			select {
-			case <-ctx.Done():
-				return vault.TokenBundle{}, ctx.Err()
-			case b := <-g.person:
-				return b, nil
-			}
-		}}, nil
-	}))
+	t.Cleanup(agent.SignsIn(g.core, g.page))
 	inner := g.server.Config.Handler
 	g.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if g.cut.Load() {
@@ -168,6 +158,19 @@ func newSigninGateway(t *testing.T) *signinGateway {
 	})
 	g.must(g.db.SetClientLogin(store.ClientLoginOn, nil, "platform"))
 	return g
+}
+
+// page stands in for the page of OpenAI.
+func (g *signinGateway) page() (*codexlogin.Attempt, error) {
+	g.begun.Add(1)
+	return &codexlogin.Attempt{Link: "https://auth.openai.com/practice", End: func() { g.ended.Add(1) }, Wait: func(ctx context.Context) (vault.TokenBundle, error) {
+		select {
+		case <-ctx.Done():
+			return vault.TokenBundle{}, ctx.Err()
+		case b := <-g.person:
+			return b, nil
+		}
+	}}, nil
 }
 
 func (g *signinGateway) must(err error) {

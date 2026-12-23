@@ -28,7 +28,7 @@ func usageStream(t *testing.T, mode string, broken bool) (*v2Stream, hub.ServerM
 	}
 	c.cfg.CodexHomes = append(c.cfg.CodexHomes, second)
 	saveFixture(t, c.configPath(), c.cfg)
-	if err := c.initializeLocal(); err != nil {
+	if err := c.initializeLocal(nil); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(c.locks.release)

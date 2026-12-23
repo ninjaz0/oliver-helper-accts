@@ -14,6 +14,9 @@ import (
 
 // The test binary stands in for accts-agent.
 func TestMain(m *testing.M) {
+	if dir := os.Getenv(fakeDir); dir != "" {
+		os.Exit(runFake(dir)) // see installer_test.go
+	}
 	if len(os.Args) > 1 && !strings.HasPrefix(os.Args[1], "-") {
 		os.Exit(fakeAgent(os.Args[1:]))
 	}

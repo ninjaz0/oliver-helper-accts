@@ -50,6 +50,13 @@ static int agentService(int op) {
  case 4:return (int)SMAppService.mainAppService.status;
  case 1:return [s registerAndReturnError:nil];
  case 2:return [s unregisterAndReturnError:nil];
+ case 5:{
+  __block int ok=0;
+  dispatch_semaphore_t done=dispatch_semaphore_create(0);
+  [s unregisterWithCompletionHandler:^(NSError *e){ok=(e==nil);dispatch_semaphore_signal(done);}];
+  dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC));
+  return ok || s.status!=SMAppServiceStatusEnabled;
+ }
  case 3:dispatch_async(dispatch_get_main_queue(),^{[SMAppService openSystemSettingsLoginItems];});return 1;
  default:return (int)s.status;
  }

@@ -157,11 +157,14 @@ type LocalSnapshot struct {
 	View             SnapshotView               `json:"view"`
 
 	UsageCheckPending bool `json:"usageCheckPending,omitempty"`
+	// ClientUpdate is what the server wants this computer to run, nil if it has
+	// not said anything.
+	ClientUpdate *UpdatePolicy `json:"clientUpdate,omitempty"`
 }
 
 // LocalIPCServer hosts a 0600 same-UID Unix Domain Socket controlling one resident Daemon.
 // It is a thin transport wrapper around Core: every exported Core field and method
-// (Desktop, PersonalWatchInterval, UpdateHTTPClient, UpdateLauncher, Snapshot, Call,
+// (Desktop, PersonalWatchInterval, Snapshot, Call,
 // Subscribe, Ready) is promoted through the embedded *Core.
 type LocalIPCServer struct {
 	*Core
@@ -458,6 +461,7 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 				c.followExclusive(ctx)
 				c.resumeBudget(ctx)
 				c.acknowledgeBudgetCleanup(ctx)
+				c.postUpdateOutcome(ctx)
 			}
 			if changed {
 				c.emit("snapshot", c.Snapshot())
@@ -647,6 +651,8 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 		c.listServerTime = time.Time{}
 	}
 	c.cloudGrants = remote.Grants
+	updateChanged := !reflect.DeepEqual(c.clientUpdate, remote.ClientUpdate)
+	c.clientUpdate = remote.ClientUpdate
 	c.swapState = remote.RemoteSwapState
 	profileChanged := c.applyRemoteProfileLocked(authMode, remote)
 	if profileChanged && c.HostMode != "none" {
@@ -654,7 +660,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 			log.Printf("保存本地配置失败: %s", oauth.SanitizeError(err))
 		}
 	}
-	return grantsChanged || swapChanged || profileChanged || budgetsChanged, grantRead{grantsListed, gen, reqSeq}, nil
+	return grantsChanged || swapChanged || profileChanged || budgetsChanged || updateChanged, grantRead{grantsListed, gen, reqSeq}, nil
 }
 
 func (c *Core) handleDaemonEvent(gen uint64, ev DaemonEvent) {
@@ -1045,6 +1051,7 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 	confirmed := !c.unconfirmedServer
 	enrolled := authMode != "" && (authMode != "mtls" || cfg.DeviceID != "")
 	swapState := c.swapState
+	clientUpdate := c.clientUpdate
 	c.mu.Unlock()
 	if !enrolled || swapState.TenantAccessMode == "" {
 		swapState = RemoteSwapState{TenantAccessMode: store.AccessPoolFree}
@@ -1115,6 +1122,7 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 		TenantAccessMode: swapState.TenantAccessMode,
 		CanRequestSwap:   swapState.CanRequestSwap,
 		PendingSwap:      swapState.PendingSwap,
+		ClientUpdate:     clientUpdate,
 	}
 	snap.Version, snap.HomesVersion = snapshotVersions(cfg, snap.Grant, lifecycle)
 	snap.ServerConfirmed = confirmed
@@ -1160,8 +1168,8 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 	// A failed handoff is cancelled by the UI retiring its journal.
 	if c.handoff.Load() {
 		c.opMu.Lock()
-		if r, err := ReadUpdateRecord(c.stateDir); err == nil && r == nil && c.handoff.Swap(false) {
-			c.resumeAfterAbortLocked()
+		if r, err := ReadUpdateRecord(c.stateDir); err == nil && r == nil {
+			c.withdrawUpdate()
 		}
 		c.opMu.Unlock()
 	}
@@ -1195,16 +1203,6 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			return nil, err
 		}
 		return c.cardSigninCall(ctx, method, raw)
-
-	case "check_update", "apply_update":
-		if err := c.allowChange(method); err != nil {
-			return nil, err
-		}
-		if method == "check_update" {
-			return c.checkUpdate(ctx, raw)
-		}
-		// Downloads run without opMu; only the shutdown hand-off serializes.
-		return c.applyUpdate(ctx, raw)
 
 	case "dismiss_desktop_hint":
 		if err := c.allowChange(method); err != nil {
@@ -1279,6 +1277,9 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 	}
 	c.lifeMu.Lock()
 	gateErr := c.usableLocked()
+	if isUpdateMethod(method) && !errors.Is(gateErr, ErrCoreNotReady) {
+		gateErr = nil // A state that this program cannot use may need the next one.
+	}
 	c.lifeMu.Unlock()
 	if gateErr != nil {
 		return nil, gateErr
@@ -1323,6 +1324,10 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		defer c.holdEgress(false)
 	}
 	switch method {
+	case "prepare_update":
+		return c.prepareUpdate(raw)
+	case "set_update_lock":
+		return c.setUpdateLock(raw)
 	case "stop_hosting", "set_hosting_intent", "resolve_conflict", "retry_pending_return":
 		return c.lifecycleCall(ctx, method, raw)
 	case "login":

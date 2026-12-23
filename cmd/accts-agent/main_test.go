@@ -27,7 +27,7 @@ func TestEarlyExit(t *testing.T) {
 			}
 		}
 	}
-	for _, line := range []string{"", "bogus", "status -misspelled", "restore extra", "enroll -code SECRET", "renew -server bad://", "serve-local -mode bad", "check-update -- garbage"} {
+	for _, line := range []string{"", "bogus", "status -misspelled", "restore extra", "enroll -code SECRET", "renew -server bad://", "serve-local -mode bad"} {
 		var diag bytes.Buffer
 		if rc := runCLI(t.Context(), strings.Fields(line), isolatedIO(io.Discard, &diag)); rc != 2 || diag.Len() == 0 || strings.Contains(diag.String(), "SECRET") {
 			t.Fatal(line, rc, diag.String())
@@ -67,16 +67,6 @@ func TestOutputFailure(t *testing.T) {
 	var diag bytes.Buffer
 	if rc := runCLI(t.Context(), []string{"status", "-state-dir", t.TempDir()}, isolatedIO(shortOutput{}, &diag)); rc != 1 || diag.Len() == 0 {
 		t.Fatal(rc, diag.String())
-	}
-}
-func TestUpdateInputErrors(t *testing.T) {
-	for _, raw := range []string{"", "null", "[]", "{", "{}{}"} {
-		var out, diag bytes.Buffer
-		s := isolatedIO(&out, &diag)
-		s.in = strings.NewReader(raw)
-		if rc := runCLI(t.Context(), []string{"check-update", "-state-dir", t.TempDir()}, s); rc != 1 || out.Len() > 0 || diag.Len() == 0 {
-			t.Fatal(rc, out.String(), diag.String())
-		}
 	}
 }
 func TestCancelEnrollmentBeforeLock(t *testing.T) {

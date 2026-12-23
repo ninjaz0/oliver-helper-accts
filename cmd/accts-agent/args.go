@@ -33,7 +33,6 @@ var commands = []command{
 	{"check-compat", "state-dir codex-home codex-home-path protocol schema", "检查替换兼容性"},
 	{"inspect-local", localFlags, "读取本机快照"},
 	{"inspect-cloud", localFlags, "通过已绑定目标读取云端快照"},
-	{"check-update", "state-dir", "通过标准输入读取更新检查参数"},
 	{"observe-egress", "state-dir identity", "供桌面端调用，观测出口地址，标准输入关闭时结束"},
 	{"version", "", "显示构建版本"},
 }

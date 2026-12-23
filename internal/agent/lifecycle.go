@@ -244,10 +244,11 @@ func (c *Core) lifeHomes() []string {
 	}
 	return DiscoverCodexHomes(homes)
 }
-func (c *Core) initializeLocal() error {
+func (c *Core) initializeLocal(ticket *updateTicket) error {
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
 	c.confirm = nil
+	c.resumed = false
 	c.invalidLife = false
 	c.upgradeRequired = false
 	l, err := loadLifecycle(c.stateDir)
@@ -332,6 +333,9 @@ func (c *Core) initializeLocal() error {
 	}
 	if d.state.Returning && c.life.PendingReturn == nil {
 		c.queueReturn(d.state, "user_return")
+	}
+	if c.resumeUpdate(ticket, d) {
+		return nil
 	}
 	return c.cleanup(d, false)
 }

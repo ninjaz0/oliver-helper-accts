@@ -74,12 +74,11 @@ func CheckCompat(dir string, homes []string, protocol, schema int) (Hello, error
 		}
 		return h, errors.New(h.WriteBlock)
 	}
-	record, e := ReadUpdateRecord(dir)
-	if e != nil {
+	if _, e := ReadUpdateRecord(dir); e != nil {
 		h.WriteBlock = e.Error()
 		return fail()
 	}
-	if record != nil {
+	if checkUpdateJournal(dir) != nil {
 		h.WriteBlock = "更新交接未完成"
 	}
 	if !h.Compatible {

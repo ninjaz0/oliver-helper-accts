@@ -103,7 +103,7 @@ GOOS=windows GOARCH=amd64 go build -o bin/accts-agent-windows-amd64.exe ./cmd/ac
 | `renew -server <地址>` | 在证书到期前手动轮换设备证书。过期后无法续期，需保留数据目录，联系管理员核实设备后重新登记 |
 | `serve-local` | 启动桌面后台服务，默认 `-mode background`，会话模式需要父进程握手 |
 | `inspect-local`、`inspect-cloud` | 分别读取本机快照和原绑定目标的云端快照 |
-| `check-compat`、`check-update` | 检查替换兼容性，或从标准输入读取单个 JSON 对象检查应用更新 |
+| `check-compat` | 检查本机状态能否由这个版本接管 |
 | `version`、`help` | 查看版本或命令帮助 |
 
 选项可放在子命令前后。`enroll`、`run`、`renew` 必须指定 `-server`。自签证书用 `-ca` 指定信任文件。可用 `-state-dir` 选择状态目录，多个登录目录用逗号分隔的 `-codex-home` 或重复的 `-codex-home-path`，两种写法不能混用。`enroll`、`return`、`restore`、`renew` 支持 `-json`，成功和失败使用同一结构。退出码 0 表示执行成功，1 表示执行或输出失败，2 表示命令或参数解析失败。错误写入标准错误。

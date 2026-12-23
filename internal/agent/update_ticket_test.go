@@ -1,0 +1,315 @@
+package agent_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
+)
+
+// updating is a computer whose program is replaced while ChatGPT runs.
+type updating struct {
+	*signinGateway
+	home    string
+	mode    string
+	skipped atomic.Int64 // uptime and clock moved forward
+	reset   atomic.Bool  // the computer was restarted
+	stop    context.CancelFunc
+	done    chan struct{}
+	card    string
+}
+
+var testsBegan = time.Now()
+
+func (u *updating) clock() time.Time { return time.Now().Add(time.Duration(u.skipped.Load())) }
+
+func (u *updating) uptime() time.Duration {
+	if u.reset.Load() {
+		return time.Minute
+	}
+	return time.Hour + time.Since(testsBegan) + time.Duration(u.skipped.Load())
+}
+
+// boot starts the program of a build on the same folders.
+func (u *updating) boot(build string) {
+	u.t.Helper()
+	agent.Build = build
+	c, err := agent.NewCore(u.dir, "", []string{u.home})
+	u.must(err)
+	c.OpenAI.AuthBaseURL, c.OpenAI.ChatGPTBaseURL = u.openai.URL, u.openai.URL
+	agent.SignsIn(c, u.page)
+	c.DesktopRunning = u.app.running.Load
+	c.Desktop = agent.NewDesktopManager(u.app)
+	c.HostMode = u.mode
+	c.Now, c.NowMono = u.clock, u.clock
+	agent.Uptime(c, u.uptime)
+	ctx, stop := context.WithCancel(context.Background())
+	u.core, u.stop, u.done = c, stop, make(chan struct{})
+	go func(done chan struct{}) { defer close(done); _ = c.Run(ctx) }(u.done)
+	wait, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	u.must(c.WaitReady(wait))
+	u.t.Cleanup(func() { stop(); <-u.done })
+}
+
+func (u *updating) end() { u.t.Helper(); u.stop(); <-u.done }
+
+func (u *updating) record() agent.UpdateRecord {
+	app := filepath.Join(u.home, "Test.app")
+	return agent.UpdateRecord{HostPID: os.Getpid(), HelperPID: os.Getpid(), App: app, Stage: agent.StagePath(app, 701), FromBuild: 700, Build: 701, FromVersion: "0.7.0", Version: "0.7.1", Nonce: "nonce", Phase: agent.UpdatePrepared}
+}
+
+func (u *updating) prepare(force bool) (agent.PrepareUpdateResult, error) {
+	raw, _ := json.Marshal(map[string]any{"record": u.record(), "force": force})
+	out, err := u.core.Call(context.Background(), "prepare_update", raw)
+	r, _ := out.(agent.PrepareUpdateResult)
+	return r, err
+}
+
+// handOver prepares the update as soon as the program allows it.
+func (u *updating) handOver() agent.PrepareUpdateResult {
+	u.t.Helper()
+	for until := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		r, err := u.prepare(false)
+		if err == nil {
+			return r
+		}
+		if !strings.Contains(err.Error(), agent.ErrUpdateBusy.Error()) || time.Now().After(until) {
+			u.t.Fatal(err, u.core.Snapshot().Lifecycle)
+		}
+	}
+}
+
+func (u *updating) online() {
+	u.t.Helper()
+	for until := time.Now().Add(10 * time.Second); u.core.Snapshot().ConnectionState != "online"; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(until) {
+			s := u.core.Snapshot()
+			u.t.Fatal(s.ConnectionState, s.LastError, s.Lifecycle)
+		}
+	}
+}
+
+func newUpdating(t *testing.T, mode string) *updating {
+	old := agent.Build
+	t.Cleanup(func() { agent.Build = old })
+	u := &updating{signinGateway: newSigninGateway(t), mode: mode}
+	u.home = filepath.Dir(u.path)
+	u.ctx = t.Context()
+	u.boot("700")
+	u.card = u.sell("one", 5)
+	u.login()
+	u.signIn(u.card, "one")
+	u.app.running.Store(true)
+	u.app.cannotAsk.Store(true)
+	intent := "auto"
+	if mode == "embedded" {
+		intent = "session" // like Windows, and a Mac without the background service
+	}
+	u.call(t, "set_hosting_intent", `{"intent":"`+intent+`"}`)
+	u.call(t, "set_exclusive_current", `{"id":"`+u.card+`"}`)
+	u.until("not installed", func() bool { return u.installed("one") })
+	u.online()
+	for until := time.Now().Add(5 * time.Second); u.app.opens.Load() != 1; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatal("ChatGPT was not opened again")
+		}
+	}
+	return u
+}
+
+func ticket(dir string) string { return filepath.Join(dir, "update-ticket.json") }
+
+func TestUpdateLeavesChatGPTAlone(t *testing.T) {
+	for _, mode := range []string{"background", "embedded"} {
+		t.Run(mode, func(t *testing.T) {
+			u := newUpdating(t, mode)
+			before, err := os.ReadFile(u.path)
+			u.must(err)
+			info, _ := os.Stat(u.path)
+			quits := u.app.quits.Load()
+
+			if r := u.handOver(); !r.Hosting {
+				t.Fatal("hosting would end")
+			}
+			raw, err := os.ReadFile(ticket(u.dir))
+			u.must(err)
+			if fi, _ := os.Stat(ticket(u.dir)); fi.Mode().Perm() != 0o600 || strings.Contains(string(raw), "real-rt") || strings.Contains(string(raw), "ath.") {
+				t.Fatal("the ticket is not private or holds a credential")
+			}
+			if _, err := u.core.Call(t.Context(), "stop_hosting", nil); err == nil {
+				t.Fatal("changes something during the handoff")
+			}
+			u.end()
+			if now, _ := os.ReadFile(u.path); string(now) != string(before) {
+				t.Fatal("the login was taken away")
+			}
+			if fi, _ := os.Stat(u.path); !fi.ModTime().Equal(info.ModTime()) {
+				t.Fatal("the login was written again")
+			}
+
+			// The new program must not start before the installer is through.
+			agent.Build = "701"
+			c, _ := agent.NewCore(u.dir, "", []string{u.home})
+			if c.Run(t.Context()) == nil {
+				t.Fatal("started in the middle of an update")
+			}
+			u.must(agent.ClearUpdateRecord(u.dir))
+			opened := u.app.opens.Load()
+			u.boot("701")
+			if _, err := os.Stat(ticket(u.dir)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("the ticket can be used again")
+			}
+			u.online()
+			u.until("not hosted any more", func() bool {
+				return u.installed("one") && u.core.Snapshot().View.InstalledEmail == "one@example.test"
+			})
+			if u.app.quits.Load() != quits || u.app.opens.Load() != opened || !u.app.running.Load() {
+				t.Fatalf("ChatGPT was closed: %d %d", u.app.quits.Load()-quits, u.app.opens.Load()-opened)
+			}
+			// Everything still works as before, also taking the login back.
+			u.call(t, "stop_hosting", "")
+			if now, _ := os.ReadFile(u.path); string(now) != u.personal {
+				t.Fatalf("the own login did not come back: %s", now)
+			}
+		})
+	}
+}
+
+// Whatever does not match the ticket leads to the recovery after a crash: the
+// login goes back, and hosting continues only after the server has agreed.
+func TestUpdateTicketRefused(t *testing.T) {
+	for name, change := range map[string]func(*updating){
+		"too late":           func(u *updating) { u.skipped.Add(int64(25 * time.Hour)) },
+		"computer restarted": func(u *updating) { u.reset.Store(true) },
+		"clock changed": func(u *updating) {
+			raw, _ := os.ReadFile(ticket(u.dir))
+			var t map[string]any
+			_ = json.Unmarshal(raw, &t)
+			t["writtenAt"] = time.Now().Add(-time.Hour)
+			raw, _ = json.Marshal(t)
+			u.must(os.WriteFile(ticket(u.dir), raw, 0o600))
+		},
+		"another build": func(u *updating) {
+			raw, _ := os.ReadFile(ticket(u.dir))
+			u.must(os.WriteFile(ticket(u.dir), []byte(strings.Replace(string(raw), "[700,701]", "[699,702]", 1)), 0o600))
+		},
+		"broken ticket": func(u *updating) { u.must(os.WriteFile(ticket(u.dir), []byte("{"), 0o600)) },
+		"no ticket":     func(u *updating) { u.must(os.Remove(ticket(u.dir))) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := newUpdating(t, "embedded")
+			u.app.running.Store(false)
+			u.handOver()
+			u.end()
+			change(u)
+			u.must(agent.ClearUpdateRecord(u.dir))
+			u.boot("701")
+			if now, _ := os.ReadFile(u.path); string(now) != u.personal {
+				t.Fatalf("the hosted login stayed: %.200s", now)
+			}
+			if _, err := os.Stat(ticket(u.dir)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("the ticket is still there")
+			}
+		})
+	}
+	t.Run("signed in elsewhere", func(t *testing.T) {
+		u := newUpdating(t, "embedded")
+		u.app.running.Store(false)
+		u.handOver()
+		u.end()
+		own := `{"auth_mode":"apikey","OPENAI_API_KEY":"sk-mine"}`
+		u.must(os.WriteFile(u.path, []byte(own), 0o600))
+		u.must(agent.ClearUpdateRecord(u.dir))
+		u.boot("701")
+		time.Sleep(100 * time.Millisecond)
+		if now, _ := os.ReadFile(u.path); string(now) != own {
+			t.Fatalf("overwrote a login of the person: %.200s", now)
+		}
+	})
+}
+
+// The login may stay no longer than the last confirmation allowed, also if the
+// server cannot be reached after the update.
+func TestUpdateTicketRunsOut(t *testing.T) {
+	u := newUpdating(t, "embedded")
+	u.app.running.Store(false)
+	u.handOver()
+	u.end()
+	u.cut.Store(true)
+	u.must(agent.ClearUpdateRecord(u.dir))
+	u.boot("701")
+	time.Sleep(300 * time.Millisecond)
+	if !u.installed("one") {
+		t.Fatal("lost the login although the time is not over")
+	}
+	u.skipped.Add(int64(25 * time.Hour))
+	for until := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if now, _ := os.ReadFile(u.path); string(now) == u.personal {
+			return
+		}
+		if time.Now().After(until) {
+			t.Fatal("the login stayed after its time")
+		}
+	}
+}
+
+// If the installer never starts, the old program goes on as if nothing was.
+func TestUpdateHandoffWithdrawn(t *testing.T) {
+	for _, how := range []string{"record removed", "patience"} {
+		t.Run(how, func(t *testing.T) {
+			u := newUpdating(t, "background")
+			quits := u.app.quits.Load()
+			u.handOver()
+			if how == "patience" {
+				u.core.ExpireHandoff()
+			} else {
+				u.must(agent.ClearUpdateRecord(u.dir))
+				u.call(t, "get_snapshot", "")
+			}
+			u.online()
+			if _, err := os.Stat(ticket(u.dir)); !errors.Is(err, os.ErrNotExist) || !u.installed("one") || u.app.quits.Load() != quits {
+				t.Fatal("not as before")
+			}
+			// An end now is a real one and gives the login back.
+			u.app.running.Store(false)
+			u.end()
+			if now, _ := os.ReadFile(u.path); string(now) != u.personal {
+				t.Fatal("the hosted login stayed")
+			}
+		})
+	}
+	t.Run("installer has taken over", func(t *testing.T) {
+		u := newUpdating(t, "background")
+		u.handOver()
+		r := u.record()
+		r.Phase = agent.UpdateReady
+		u.must(r.Save(u.dir))
+		u.core.ExpireHandoff()
+		if _, err := os.Stat(ticket(u.dir)); err != nil {
+			t.Fatal("withdrew an update that is being installed")
+		}
+	})
+}
+
+func TestUpdateWaitsForSignIn(t *testing.T) {
+	u := newUpdating(t, "embedded")
+	second := u.sell("two", 5)
+	s := u.start(second)
+	if _, err := u.prepare(false); err == nil || !strings.Contains(err.Error(), agent.ErrUpdateBusy.Error()) {
+		t.Fatal(err)
+	}
+	if _, err := u.prepare(true); err != nil {
+		t.Fatal(err)
+	}
+	if u.ended.Load() == 0 {
+		t.Fatal("the sign-in goes on", s.Flow)
+	}
+}

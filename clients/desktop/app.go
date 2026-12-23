@@ -93,6 +93,9 @@ type Shell struct {
 	quitting     atomic.Bool
 	pendingQuit  string // protected by mu
 	shutdownOnce sync.Once
+	start        updateStart   // what an update left for this program
+	shown        chan struct{} // closed once a page works
+	shownOnce    sync.Once
 	stopWatch    chan struct{}
 }
 
@@ -103,11 +106,21 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "无法定位配置目录:", err)
 		return 1
 	}
-	core, err := newDesktopCore(filepath.Join(cfgDir, "oliver-accts"), rt)
+	dir := filepath.Join(cfgDir, "oliver-accts")
+	in := newInstaller(dir)
+	start, err := in.recoverUpdate(rt.AppPath, rt.Build)
+	if errors.Is(err, errUpdateRuns) {
+		return 0
+	}
+	if err != nil {
+		in.log("recovery: %v", err)
+	}
+	core, err := newDesktopCore(dir, rt)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "初始化失败:", err)
 		return 1
 	}
+	core.resumeAfterUpdate(start.service)
 
 	s := &Shell{
 		core:      core,
@@ -119,12 +132,14 @@ func run() int {
 		stopWatch: make(chan struct{}),
 		popHeight: popoverInitialHeight,
 		trayTone:  toneGray,
+		shown:     make(chan struct{}),
+		start:     start,
 		theme:     normalizeTheme(core.Snapshot().Config.Theme),
 	}
 	s.coreCtx, s.coreCancel = context.WithCancel(context.Background())
-	s.updates = newUpdateController(core, rt, func(st updateState) {
+	s.updates = newUpdateController(shellWorld{s, dir}, in, rt, func(st updateState) {
 		s.queue.push(pushEvent{Event: "update_state", Data: st})
-	}, s.quit)
+	})
 	s.bridge = newBridge(core, s, s.updates, rt)
 	s.bridge.clip.warn = func() { s.queue.push(pushEvent{"clipboard_warning", map[string]string{"message": clipboardWarning}}) }
 	s.bridge.signin.changed = func(st signinState) { s.queue.push(pushEvent{"card_signin", st}) }
@@ -266,6 +281,9 @@ func (s *Shell) runCore() {
 		}
 	}()
 	defer close(s.coreDone)
+	if !s.acceptUpdate() {
+		return
+	}
 	if err := s.core.Run(s.coreCtx); err != nil && s.coreCtx.Err() == nil {
 		msg := err.Error()
 		if !errors.Is(err, agent.ErrCoreRunning) {
@@ -295,7 +313,7 @@ func (s *Shell) onStarted() {
 	s.ensureWindow(windowPopover, nil) // warm the popover so the first click is instant
 	s.setupTray()
 	go s.checkCrashes()
-	go s.updates.run(s.coreCtx, s.coreReady, updateFirstCheckDelay, updateCheckInterval)
+	go s.updates.run(s.coreCtx, s.coreReady)
 	go watchAccessibility(s.stopWatch, s.broadcastEnv)
 	go migrateAutostart(s.autostart)
 	// A hand-started launch shows the main panel: the tray icon may be hidden
@@ -312,10 +330,6 @@ func (s *Shell) deliver(ev pushEvent) {
 		if snap, ok := ev.Data.(desktopSnapshot); ok {
 			s.onSnapshot(snap)
 		}
-	case "update_progress":
-		if p, ok := ev.Data.(agent.UpdateProgress); ok {
-			s.updates.handleProgress(p)
-		}
 	case "update_state", "core_error":
 	default:
 		for _, n := range s.rules.event(ev.Event, time.Now()) {
@@ -326,6 +340,7 @@ func (s *Shell) deliver(ev pushEvent) {
 }
 
 func (s *Shell) onSnapshot(snap desktopSnapshot) {
+	s.updates.follow(snap.ClientUpdate)
 	s.setTrayTone(snap.View.TrayTone, snap.View.StatusText)
 	for _, n := range s.rules.snapshotWithSequences(snap.LocalSnapshot, time.Now(), snap.exhaustion) {
 		s.notifier.notify(n)
@@ -796,6 +811,7 @@ func (s *Shell) desktopState() desktopState {
 }
 
 func (s *Shell) uiReady(window string, width, height int) {
+	s.shownOnce.Do(func() { close(s.shown) })
 	sw := s.window(window)
 	if sw == nil {
 		return
@@ -1067,6 +1083,7 @@ func (s *Shell) emitQuit(target string) {
 func (s *Shell) shutdownCore() {
 	s.shutdownOnce.Do(func() {
 		s.quitting.Store(true)
+		s.updates.left()
 		s.bridge.clip.flush()
 		s.bridge.signin.stop() // the core still has to hear about it
 		s.coreCancel()

@@ -44,7 +44,7 @@ func TestEmptyBuildTargetRejectsNetwork(t *testing.T) {
 	if !c.unconfirmedServer || c.cfg.PortalURL != "" {
 		t.Fatal(c.cfg)
 	}
-	if _, _, e := c.updateClient(); e == nil {
+	if _, e := NewUpdateSource(c.stateDir); e == nil {
 		t.Fatal("unconfirmed update")
 	}
 	if _, _, e := c.reports.config(); e == nil {

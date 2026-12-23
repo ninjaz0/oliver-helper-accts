@@ -123,6 +123,8 @@ var shellMethods = map[string]bool{
 func isBridgeMethod(method string) bool {
 	switch method {
 	case "hello", "prepare_shutdown",
+		// The shell updates by itself, see updates.go.
+		"prepare_update", "set_update_lock",
 		// Only this shell drives a sign-in, see signin.go.
 		"exclusive_login_start", "exclusive_login_status", "exclusive_login_secret", "exclusive_login_fail", "exclusive_login_cancel":
 		return false
@@ -198,7 +200,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		"set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "copy_secret", "refresh_exclusive",
 		"start_card_signin", "show_card_signin", "stop_card_signin",
 		"update_preferences", "set_background_hosting", "set_hosting_intent", "stop_hosting", "retry_pending_return",
-		"retry_desktop", "quit_app", "apply_update", "apply_update_now", "logout", "reset_identity":
+		"retry_desktop", "quit_app", "apply_update_now", "logout", "reset_identity":
 		if !b.host.trustedWindow(ctx) {
 			return nil, errors.New("请从应用窗口确认操作")
 		}
@@ -242,19 +244,10 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 }
 
 func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMessage) (any, error) {
-	switch method {
-	case "check_update":
-		res, err := b.updates.checkRaw(ctx, nil, true)
-		if err != nil {
+	if startsHosting(method, params) {
+		if err := b.updates.allowHosting(); err != nil {
 			return nil, err
 		}
-		return res, nil
-	case "apply_update":
-		res, err := b.updates.apply(ctx, nil)
-		if err != nil {
-			return nil, err
-		}
-		return res, nil
 	}
 	if method == "login" || method == "login_at_server" {
 		b.ackEgressNotice() // the window this comes from says it
@@ -294,6 +287,9 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		if b.updates.busyUpdating() {
 			return nil, errors.New("更新正在进行中")
 		}
+		if err := b.updates.allowHosting(); err != nil && *p.Enabled {
+			return nil, err
+		}
 		return b.host.setBackground(ctx, *p.Enabled)
 	case "open_login_items_settings":
 		if err := b.host.openLoginItems(); err != nil {
@@ -320,8 +316,8 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		if decodeParams(params, &p) != nil {
 			return nil, errors.New("请选择独享账号")
 		}
-		if b.updates.busyUpdating() {
-			return nil, errors.New("更新正在进行中")
+		if err := b.updates.allowHosting(); err != nil {
+			return nil, err
 		}
 		if err := b.signin.start(p.ID); err != nil {
 			return nil, err
@@ -525,16 +521,15 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		return res, nil
 
 	case "check_update_now":
-		st, err := b.updates.check(ctx, true)
+		st, err := b.updates.check(ctx)
 		if err != nil {
 			return nil, err
 		}
 		return st, nil
 
 	case "apply_update_now":
-		if _, err := b.updates.apply(ctx, nil); err != nil {
-			return nil, err
-		}
+		// It goes on by itself. This only spares the wait after a failure.
+		b.updates.nudge()
 		return b.updates.state(), nil
 
 	case "quit_app":

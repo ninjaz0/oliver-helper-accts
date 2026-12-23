@@ -146,6 +146,12 @@ func (k *cardKeeper) cancelSignin() {
 	}
 }
 
+func (k *cardKeeper) signingIn() bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.signin != nil && !k.signin.ended
+}
+
 // finish sets the end of a sign-in, unless it has one.
 func (k *cardKeeper) finish(s *cardSignin, set func()) bool {
 	k.mu.Lock()

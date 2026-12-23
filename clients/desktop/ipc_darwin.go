@@ -106,12 +106,6 @@ func (c *ipcClient) read(negotiated <-chan struct{}, emit func(pushEvent)) {
 			}
 			refreshGrantDisplay(&s)
 			data = pushSnapshot(s, msg.Data)
-		case "update_progress":
-			var p agent.UpdateProgress
-			if json.Unmarshal(msg.Data, &p) != nil {
-				return
-			}
-			data = p
 		case "background_state", "quit_requested", "update_state":
 			continue
 		}
@@ -179,11 +173,7 @@ func (c *ipcClient) Call(ctx context.Context, m string, raw json.RawMessage) (an
 		}
 		return nil, errIncompatible
 	}
-	timeout := 35 * time.Second
-	if m == "apply_update" {
-		timeout = 11 * time.Minute
-	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
 	data, err := c.request(ctx, m, raw)
 	if err != nil {
@@ -217,7 +207,7 @@ func refreshGrantDisplay(s *agent.LocalSnapshot) {
 // display or to use as confirmation of a completed stop.
 func decodeIPCResult(method string, data json.RawMessage) (any, error) {
 	switch method {
-	case "retry_crash_report", "get_report_outbox", "delete_queued_report", "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report", "export_diagnostics", "check_update", "apply_update":
+	case "retry_crash_report", "get_report_outbox", "delete_queued_report", "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report", "export_diagnostics", "prepare_update":
 		return data, nil
 	case "exclusive_secret":
 		var secret store.ExclusiveSecret
