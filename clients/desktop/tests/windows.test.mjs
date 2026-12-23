@@ -643,3 +643,18 @@ test('the settings mark a test release and offer what helps', async () => {
   assert.match(undone.text, /已换回/);
   assert.ok(!undone.retry && !undone.download);
 });
+
+test('a lost pointer release cannot strand a queued redraw', async () => {
+  const { shared } = await page();
+  let draws = 0;
+  const draw = () => draws++;
+  const press = { target: { closest: () => ({}) }, button: 0, pointerId: 1 };
+  for (const [name, event] of [['pointermove', { buttons: 0 }], ['pointerdown', {}], ['visibilitychange', {}]]) {
+    document.emit('pointerdown', press);
+    assert.ok(shared.pressing(draw));
+    document.emit(name, event);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(shared.pressing(draw), false, name);
+  }
+  assert.equal(draws, 3);
+});
