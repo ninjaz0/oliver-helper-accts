@@ -594,7 +594,7 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 		return true, nil // a computer has read it meanwhile
 	}
 	if sample != "" {
-		due = before.nextReading(windows, readAt/1000)
+		due = before.nextReading(windows, now)
 	}
 	err = requireOne(tx.Exec(`UPDATE exclusive_accounts SET plan_type=?,needs_relogin=?,quota_error=?,sample_id=?,checked_at=?,quota_due_at=?,quota_read_ms=?,
         quota_json=CASE WHEN ?<>'' THEN ? ELSE quota_json END,

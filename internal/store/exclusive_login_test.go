@@ -539,8 +539,9 @@ func TestReportsOutOfOrder(t *testing.T) {
 			t.Fatal("taken out of use again")
 		}
 		// An old sign-in must not replace the new one either, and none counts twice.
-		old := w.attempt(w.a, w.card)
-		w.signIn(w.u, w.b, w.card, "d")
+		old, next := w.begin(w.u, w.a, w.card), w.begin(w.u, w.a, w.card)
+		w.signIn(w.u, w.b, w.card, "d") // another computer is no reason to refuse this one
+		exclusiveOK(t, w.st.SaveDeviceLogin(w.u, w.a, w.card, next, w.login(w.card, "e", 1)))
 		wantCode(t, w.st.SaveDeviceLogin(w.u, w.a, w.card, old, w.login(w.card, "old", 1)), "flow_missing")
 		again := w.attempt(w.a, w.card)
 		_, err = w.st.FailDeviceLogin(w.u, w.a, w.card, again, "password")

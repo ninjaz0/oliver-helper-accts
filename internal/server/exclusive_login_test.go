@@ -201,6 +201,7 @@ func TestSigningInOnAComputer(t *testing.T) {
 	if push["login"] != "device" || push["generation"] != float64(1) || push["accessToken"] != nil || push["refreshToken"] != nil || push["idToken"] != nil {
 		t.Fatal("push", push)
 	}
+	delete(login, "flow")
 	login["version"], login["refreshToken"], login["accessToken"] = 2, "device-rt-2", f.token("plus", 20*time.Minute)
 	f.agentCall("exclusive/login/tokens", login, 200)
 	c.read("grants_updated")

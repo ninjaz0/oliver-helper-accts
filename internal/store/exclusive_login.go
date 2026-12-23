@@ -287,7 +287,8 @@ func (s *Store) StartDeviceLogin(tenant, device, card string) (DeviceLoginStart,
 	}
 	now := s.Now().Unix()
 	out.Flow, out.Email, out.Plan, out.Inbox = NewID("sgn"), a.Email, a.PlanType, p.Inbox
-	if _, err = tx.Exec(`DELETE FROM exclusive_signins WHERE began_at<=?`, now-signinLife); err != nil {
+	// A computer has one sign-in to a card at a time.
+	if _, err = tx.Exec(`DELETE FROM exclusive_signins WHERE began_at<=? OR card_id=? AND device_id=?`, now-signinLife, card, device); err != nil {
 		return out, err
 	}
 	if _, err = tx.Exec(`INSERT INTO exclusive_signins(flow,card_id,device_id,turn,began_at) SELECT ?,id,?,signin_turn,? FROM exclusive_accounts WHERE id=?`, out.Flow, device, now, card); err != nil {
@@ -316,13 +317,14 @@ func (s *Store) signinCardTx(tx *sql.Tx, tenant, device, card string) (Exclusive
 	return a, nil
 }
 
-// endSigninTx takes the result of a sign-in, once. The card comes along with an
-// error if its service has ended.
-func (s *Store) endSigninTx(tx *sql.Tx, tenant, device, card, flow string) (a ExclusiveCard, began int64, err error) {
+// endSigninTx takes the result of a sign-in, once. A refusal says nothing any
+// more once the card has worked or was corrected since the beginning. The card
+// comes along with an error if its service has ended.
+func (s *Store) endSigninTx(tx *sql.Tx, tenant, device, card, flow string, refused bool) (a ExclusiveCard, began int64, err error) {
 	var turn, current int64
 	err = tx.QueryRow(`DELETE FROM exclusive_signins WHERE flow=? AND card_id=? AND device_id=? AND began_at>?
  RETURNING turn,began_at,COALESCE((SELECT signin_turn FROM exclusive_accounts x WHERE x.id=card_id),-1)`, flow, card, device, s.Now().Unix()-signinLife).Scan(&turn, &began, &current)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && turn != current {
+	if errors.Is(err, sql.ErrNoRows) || err == nil && refused && turn != current {
 		return a, 0, conflict("flow_missing", "账号状态已变化，请重新点「一键上号」")
 	}
 	if err == nil {
@@ -376,7 +378,7 @@ func (s *Store) SaveDeviceLogin(tenant, device, card, flow string, in DeviceLogi
 	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM exclusive_logins WHERE card_id=? AND device_id=? AND state='active' AND rt_fingerprint=?)`, card, device, s.rtFingerprint(in.Bundle)).Scan(&saved); err != nil || saved {
 		return err
 	}
-	a, _, over := s.endSigninTx(tx, tenant, device, card, flow)
+	a, _, over := s.endSigninTx(tx, tenant, device, card, flow, false)
 	if over != nil && a.Status != "expired" {
 		return over
 	}
@@ -641,7 +643,7 @@ func (s *Store) FailDeviceLogin(tenant, device, card, flow, fault string) (Fault
 	}
 	defer s.rollbackTx(tx)
 	now, actor := s.Now().Unix(), DeviceOwner(device)
-	a, began, over := s.endSigninTx(tx, tenant, device, card, flow)
+	a, began, over := s.endSigninTx(tx, tenant, device, card, flow, true)
 	gone := a.VerifiedAt != "" && lostFaults[fault]
 	if over != nil && !(gone && a.Status == "expired") {
 		return FaultOutcome{}, over
@@ -1118,7 +1120,7 @@ func (a *ExclusiveCard) saveReadingTx(tx *sql.Tx, windows []ExclusiveWindow, pro
 		if err != nil {
 			return err
 		}
-		sample, raw, due = NewID("sample"), string(encoded), a.nextReading(windows, readAt/1000)
+		sample, raw, due = NewID("sample"), string(encoded), a.nextReading(windows, now)
 	}
 	return requireOne(tx.Exec(`UPDATE exclusive_accounts SET quota_error=?1,sample_id=?2,checked_at=?3,quota_due_at=?4,quota_read_ms=?8,
  quota_json=CASE WHEN ?2<>'' THEN ?5 ELSE quota_json END,quota_updated_at=CASE WHEN ?2<>'' THEN ?7 ELSE quota_updated_at END WHERE id=?6`, problem, sample, now, due, raw, a.ID, readAt/1000, readAt))
