@@ -81,3 +81,47 @@ func TestPrivatePublish(t *testing.T) {
 		wantFile(t, dst, data)
 	}
 }
+
+// config.toml belongs to the person, so its access stays as it was. The login
+// and our own record are for nobody else, whatever the access was before.
+func TestAccessDuringHosting(t *testing.T) {
+	for _, wide := range []bool{false, true} {
+		w := testWriter(t)
+		home := w.PrimaryHome()
+		auth, cfg := filepath.Join(home, "auth.json"), filepath.Join(home, "config.toml")
+		for _, p := range []string{auth, cfg} {
+			if err := os.WriteFile(p, []byte("model = 'mine'\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if wide {
+				if err := widen(p); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		writeTestFile(t, auth, personalLogin)
+		access := accessOf(cfg)
+		check := func(when string, private ...string) {
+			t.Helper()
+			if got := accessOf(cfg); got != access {
+				t.Fatalf("wide=%v, %s: config.toml has %s, had %s", wide, when, got, access)
+			}
+			for _, p := range private {
+				if info, err := os.Stat(p); err != nil || !PrivateFileForTest(p, info) {
+					t.Fatalf("wide=%v, %s: %s is not private: %s %v", wide, when, p, accessOf(p), err)
+				}
+			}
+		}
+		applyTestGrant(t, w, "g", "share")
+		if readTestFile(t, cfg) == "model = 'mine'\n" {
+			t.Fatal("the config was not changed")
+		}
+		check("hosted", auth, filepath.Join(home, managedMarkerFile))
+		applyTestGrant(t, w, "g", "share")
+		check("renewed", auth, filepath.Join(home, managedMarkerFile))
+		wantWipe(t, w, true)
+		wantFile(t, auth, personalLogin)
+		wantFile(t, cfg, "model = 'mine'\n")
+		check("restored", auth)
+	}
+}

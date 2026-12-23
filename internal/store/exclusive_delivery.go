@@ -348,6 +348,9 @@ func (s *Store) commitExclusive(tx *sql.Tx, tenant, refresh string, notify bool)
 		return tx.Commit()
 	}
 	now := s.Now().Unix()
+	if err := s.resumeOrdersTx(tx, tenant, now); err != nil {
+		return err
+	}
 	// Switching to a personal login or releasing the share pauses a device
 	// until its owner selects the cloud account again on that device.
 	rows, err := tx.Query(`SELECT id,dispatch_enabled=1 AND excluded_account_id='' FROM devices WHERE tenant_id=? AND status='active'`, tenant)

@@ -2,9 +2,11 @@ package agent
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 )
@@ -66,4 +68,54 @@ func TestReplaceFile(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Whoever reads a login while it is replaced, like Codex does, finds the old one
+// or the new one, never none and never half of one.
+func TestReplacedFileIsNeverGone(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.json")
+	content := func(i int) string { return fmt.Sprintf("%04d%1000s%04d", i, "", i) }
+	writeTestFile(t, path, content(0))
+	var wg sync.WaitGroup
+	stop, reads := make(chan struct{}), 0
+	wg.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			b, err := readShared(path)
+			if err != nil || len(b) != 1008 || string(b[:4]) != string(b[1004:]) {
+				t.Errorf("read %d: %.10q (%d bytes) %v", reads, b, len(b), err)
+				return
+			}
+			reads++
+		}
+	})
+	w := &CodexWriter{}
+	for i := range 300 {
+		if err := w.replaceUnchanged(path, []byte(content(i)), []byte(content(i+1))); err != nil {
+			t.Error(err)
+			break
+		}
+	}
+	close(stop)
+	wg.Wait()
+	t.Log(reads, "reads")
+}
+
+// A replacement that fails changes nothing.
+func TestFailedReplaceLeavesTheOldFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "auth.json")
+	writeTestFile(t, path, "old")
+	lost := errors.New("somebody else")
+	if err := replaceFile(filepath.Join(dir, "missing"), path, nil); err == nil {
+		t.Fatal("replaced a file with none")
+	}
+	if err := replaceFile(path, path, func() error { return lost }); !errors.Is(err, lost) {
+		t.Fatal(err)
+	}
+	wantFile(t, path, "old")
 }

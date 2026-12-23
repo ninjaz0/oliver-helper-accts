@@ -53,7 +53,7 @@ let boxes = [];
 /** A mounted card: `text` and `find` always read the latest render. */
 function mount(view, o = {}) {
   const m = { view, busy: null, errors: [], ops: [], redraws: 0 };
-  m.card = createExclusiveCard({ redraw: () => { m.redraws++; m.draw(); }, onError: e => m.errors.push(e), signin: () => o.signin, held: () => !!o.held,
+  m.card = createExclusiveCard({ redraw: () => { m.redraws++; m.draw(); }, onError: e => m.errors.push(e), signin: () => o.signin, held: () => !!o.held, refresh: o.refresh,
     op: async (key, fn) => { m.ops.push(key); return await (o.op ? o.op(key, fn) : fn()) ?? true; } });
   m.draw = () => { m.rows = m.card.render(m.view, m.busy); return m; };
   m.nodes = () => m.rows.flatMap(r => r.all());
@@ -86,6 +86,35 @@ test('the button says when it interrupts ChatGPT', () => {
     assert.match(mount({ exclusiveAccounts: [plus()], installedEmail, restoreRestartsDesktop: true }).text(), warning);
     assert.doesNotMatch(mount({ exclusiveAccounts: [plus()], installedEmail }).text(), warning);
   }
+});
+
+test('ChatGPT started since the card was drawn', async () => {
+  const warning = /会重启 ChatGPT，运行中的任务会中断/;
+  for (const [view, now, method] of [
+    [{}, { restartsDesktop: true }, 'set_exclusive_current'],
+    [{ installedEmail: 'other@example.test' }, { restoreRestartsDesktop: true }, 'set_exclusive_current'],
+    [{ installedEmail: plus().email }, { restoreRestartsDesktop: true }, 'restore_personal'],
+  ]) {
+    let started = true;
+    const m = mount({ exclusiveAccounts: [plus()], ...view }, { refresh: async () => { m.view = { ...m.view, ...(started ? now : {}) }; m.draw(); } });
+    assert.doesNotMatch(m.text(), warning);
+    await m.click('xc:login');
+    assert.deepEqual(m.ops, [], 'not before it says so');
+    assert.match(m.text(), warning);
+    await m.click('xc:login');
+    assert.equal(calls.filter(([name]) => name === method).length, 1);
+    calls = [];
+    // Nothing to say: one click is enough.
+    started = false;
+    const quiet = mount({ exclusiveAccounts: [plus()], ...view }, { refresh: async () => {} });
+    await quiet.click('xc:login');
+    assert.equal(calls.filter(([name]) => name === method).length, 1);
+    calls = [];
+  }
+  // The account changed meanwhile, so the button means something else now.
+  const m = mount({ exclusiveAccounts: [plus()] }, { refresh: async () => { m.view = { ...m.view, installedEmail: plus().email }; m.draw(); } });
+  await m.click('xc:login');
+  assert.deepEqual(m.ops, []);
 });
 
 test('nothing begins before a required update, but signing out stays possible', () => {

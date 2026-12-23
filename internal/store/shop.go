@@ -720,6 +720,38 @@ func pauseOrderTx(tx *sql.Tx, card, note string, now int64) error {
 	return orderEventTx(tx, id, OrderAftersale, "system", cmp.Or(note, "账号需要处理")+"，剩余时间已暂停", now)
 }
 
+// resumeOrdersTx starts the clock again for the paused orders of a user whose
+// card can be used. Whatever makes a card usable delivers it in the same
+// transaction, and all of that comes through here, see commitExclusive.
+func (s *Store) resumeOrdersTx(tx *sql.Tx, tenant string, now int64) error {
+	rows, err := tx.Query(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE tenant_id=? AND EXISTS(SELECT 1 FROM tenants t WHERE t.id=tenant_id AND t.status='active')
+ AND EXISTS(SELECT 1 FROM shop_orders o WHERE o.card_id=exclusive_accounts.id AND o.status='aftersale' AND o.reissue=0)`, tenant)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var usable []string
+	for rows.Next() {
+		a, err := scanExclusive(rows, now)
+		if err != nil {
+			return err
+		}
+		if a.Fault == "" && (a.computers || a.serverReady() && a.ATExpiresAt > now) {
+			usable = append(usable, a.ID)
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+	for _, id := range usable {
+		if err = s.resumeOrderTx(tx, id, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // resumeOrderTx gives the paused time back once the same card works again.
 func (s *Store) resumeOrderTx(tx *sql.Tx, card string, now int64) error {
 	o, err := scanOrder(tx.QueryRow(`SELECT `+orderColumns+` FROM shop_orders o WHERE o.card_id=? AND o.status='aftersale' AND o.reissue=0`, card))
