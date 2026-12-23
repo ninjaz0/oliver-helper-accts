@@ -448,17 +448,18 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       ...rows, note ? h('div', { class: 'xc-warn' }, note) : null);
   }
 
-  const restarts = () => !!(view?.restartsDesktop || view?.restoreRestartsDesktop);
+  const restarts = (first) => first ? !!(view?.restartsDesktop || view?.restoreRestartsDesktop) :
+    !!(view?.installedEmail ? view.restoreRestartsDesktop : view?.restartsDesktop);
 
   // ChatGPT may have been started since the last push. Look again, and if the
   // card did not say what a click interrupts, say it first.
-  async function press(card, run) {
+  async function press(card, first, run) {
     if (asked) return;
-    const told = restarts(), installed = view?.installedEmail;
+    const told = restarts(first), turn = epoch;
     asked = true;
-    try { await refresh?.(); } finally { asked = false; }
-    if (busy) return;
-    if (card.id !== viewed || installed !== view?.installedEmail || !told && restarts()) redraw();
+    try { await refresh?.(); } catch (e) { onError(e.message); return; } finally { asked = false; }
+    if (busy || turn !== epoch || card.id !== viewed || accountsLocked(view) || signing() || running()) return;
+    if (!told && restarts(first)) redraw();
     else run();
   }
 
@@ -503,7 +504,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
         disabled: !!busy || accountsLocked(view) || empty || (pending && !!installed) ||
           // Signing out and cancelling stay possible without a network.
           (!active && !pending && (held() || !isUsable(card, now) || codeError === OFFLINE)),
-        onClick: () => pending ? op(key, run) : press(card, () => active && confirmExit ? confirmExit(run) : op(key, run)),
+        onClick: () => pending ? op(key, run) : press(card, first, () => active && confirmExit ? confirmExit(run) : op(key, run)),
       }),
       status ? h('div', { class: 'xc-status', role: 'status' }, status) : null);
   }
