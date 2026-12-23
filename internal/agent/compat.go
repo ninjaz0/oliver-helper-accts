@@ -13,8 +13,8 @@ import (
 	"slices"
 )
 
-// Build is injected into release helpers by the bundle builder.
-var Build string
+// Build matches the desktop source build. Release scripts may override it with -X.
+var Build = "700"
 
 type Hello struct {
 	WriteReady       *bool    `json:"writeReady,omitempty"`
