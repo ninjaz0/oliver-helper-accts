@@ -406,6 +406,13 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 	if v := in.terms; v != nil {
 		p = Product{ID: in.ProductID, Name: v.name, Price: in.Price, Effect: v.effect, Plan: v.plan, Days: v.days, RebateBP: v.rebateBP}
 		groupID, groupName = v.groupID, v.groupName
+		// Another payment may have used up the limit since checkout.
+		if err = tx.QueryRow(`SELECT max_per_user FROM shop_products WHERE id=?`, p.ID).Scan(&p.MaxPerUser); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return Order{}, false, fmt.Errorf("%w: 商品不存在", ErrNotFound)
+			}
+			return Order{}, false, err
+		}
 	} else {
 		if p, err = scanProduct(tx.QueryRow(`SELECT `+productColumns+` FROM shop_products p WHERE p.id=? AND p.listed=1`, in.ProductID)); err != nil {
 			return Order{}, false, err
