@@ -1046,8 +1046,11 @@ async function previewDiagnostics() {
 }
 
 function render() {
-  if (pressing(render)) return;
   const snap = session.snap;
+  if (pressing(render)) {
+    exclusiveCard.checkAccess(S.tab === 'accounts' && snap?.enrolled && S.identity === identityKey(snap) ? session.view : null, S.busy);
+    return;
+  }
   quit.validate();
   if (confirmation && confirmation.binding !== confirmationKey(snap, confirmation.item)) {
     confirmation.cancel();
