@@ -118,6 +118,9 @@ type Core struct {
 	// PersonalWatchInterval is how often the primary CODEX_HOME login files are stat-polled
 	// for automatic personal-account detection. Set before Run.
 	PersonalWatchInterval time.Duration
+	// KeptReturnInterval is how often a return goes on by itself after the
+	// person signed in over a lease.
+	KeptReturnInterval time.Duration
 
 	// OpenAI is where this computer renews its own logins to exclusive cards.
 	OpenAI *oauth.Client
@@ -220,6 +223,7 @@ func loadCore(stateDir string, explicitHomes []string) *Core {
 		personalStash:         NewPersonalStash(stateDir),
 		Desktop:               NewDesktopManager(nil),
 		PersonalWatchInterval: 2 * time.Second,
+		KeptReturnInterval:    5 * time.Minute,
 		connectionState:       "unenrolled",
 		cloudGrants:           []store.DeviceGrantView{},
 		egressWake:            make(chan struct{}, 1),

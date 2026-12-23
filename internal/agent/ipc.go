@@ -434,6 +434,8 @@ func (c *Core) refreshIdlePresence() {
 func (c *Core) grantsRefreshLoop(ctx context.Context) {
 	ticker := time.NewTicker(ClientPresenceInterval)
 	defer ticker.Stop()
+	kept := time.NewTicker(c.KeptReturnInterval)
+	defer kept.Stop()
 	retry := false
 	for {
 		select {
@@ -452,6 +454,10 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 				c.triggerGrantsRefresh()
 			}
 			c.mu.Unlock()
+		case <-kept.C:
+			c.lifeMu.Lock()
+			c.returnKept()
+			c.lifeMu.Unlock()
 		case epoch := <-c.returnRequests:
 			// The stream cannot join itself. Retry on the serialized command
 			// path after the restricted connection has been retired.
