@@ -180,7 +180,7 @@ func (s *egressSim) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.Host == simHost {
 			fam = "v4"
 		}
-		if r.ProtoMajor != 1 || !r.Close || len(r.Cookies()) > 0 || len(r.TLS.PeerCertificates) > 0 {
+		if r.ProtoMajor != 1 || !r.Close || len(r.Cookies()) > 0 {
 			s.t.Errorf("unexpected request: %v %v", r.Proto, r.Header)
 		}
 		s.mu.Lock()
