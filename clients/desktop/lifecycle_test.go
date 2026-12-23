@@ -76,7 +76,13 @@ func TestCoreThatCannotReadIsNotReady(t *testing.T) {
 		"hosted login":  {"agent-state.json", "{"},
 		"personal ones": {"personal-stash.json", "{"},
 	} {
-		dir, home := t.TempDir(), t.TempDir()
+		// The statistics write their last file after the Core has ended.
+		dir, err := os.MkdirTemp("", "accts-core-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		home := t.TempDir()
 		if file[0] != "" {
 			if err := os.WriteFile(filepath.Join(dir, file[0]), []byte(file[1]), 0o600); err != nil {
 				t.Fatal(err)
