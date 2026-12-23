@@ -356,6 +356,7 @@ func TestUpdateLock(t *testing.T) {
 	for _, mode := range []string{"background", "embedded"} {
 		t.Run(mode, func(t *testing.T) {
 			u := newUpdating(t, mode)
+			opened := u.app.opens.Load()
 			u.call(t, "set_update_lock", `{"locked":true}`)
 			if now, _ := os.ReadFile(u.path); string(now) != u.personal {
 				t.Fatalf("still hosted: %.200s", now)
@@ -367,7 +368,16 @@ func TestUpdateLock(t *testing.T) {
 				}
 			}
 			u.call(t, "set_update_lock", `{"locked":true}`) // again changes nothing
+			// ChatGPT was closed to take the login back, and is open again. Nobody
+			// has asked for anything now, so it is not closed once more.
+			u.until("ChatGPT was not opened again", func() bool { return u.app.running.Load() && u.app.opens.Load() > opened })
+			quits := u.app.quits.Load()
 			u.call(t, "set_update_lock", `{"locked":false}`)
+			u.until("does not wait for ChatGPT", func() bool { return u.core.Snapshot().Lifecycle.DesktopPhase == "waiting_install" })
+			if u.installed("one") || !u.app.running.Load() || u.app.quits.Load() != quits {
+				t.Fatal("ChatGPT was interrupted")
+			}
+			u.app.running.Store(false) // the person closes it
 			u.until("does not go on", func() bool { return u.installed("one") })
 		})
 	}
