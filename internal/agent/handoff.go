@@ -105,6 +105,13 @@ type UpdateHealth struct {
 	OK    bool   `json:"ok"`
 }
 
+// HoldTrial marks this process as the new program on trial for as long as it
+// lives. It fails while another one does. Unlike a process number, a lock cannot
+// be mistaken after a restart of the computer.
+func HoldTrial(dir string) (release func(), err error) {
+	return acquireFileLock(filepath.Join(dir, "update-trial.lock"))
+}
+
 func healthPath(dir string) string { return filepath.Join(dir, "update-health.json") }
 
 func (h UpdateHealth) Save(dir string) error {

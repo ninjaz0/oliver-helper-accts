@@ -220,6 +220,7 @@ type updateStart struct {
 	trial   *agent.UpdateRecord // this is a new program on trial
 	report  *agent.UpdateRecord // the installer waits for a sign of life
 	service bool                // the background service ran before the update
+	hold    func()              // releases agent.HoldTrial, for tests. To keep it is what matters.
 }
 
 // recoverUpdate runs at the start of every program, before it opens anything. It
@@ -290,16 +291,18 @@ func (in installer) recoverUpdate(app string, build int) (updateStart, error) {
 		// Somebody has installed yet another version by hand.
 		return updateStart{service: r.RestoreService}, agent.ClearUpdateRecord(in.dir)
 	}
-	if r.Phase == agent.UpdateStarted && in.alive(r.InstallerPID) {
-		if err := (agent.UpdateHealth{Nonce: r.Nonce, PID: os.Getpid()}).Save(in.dir); err != nil {
-			return none, err
-		}
-		return updateStart{trial: r, report: r, service: r.RestoreService}, nil
-	}
-	if r.Phase == agent.UpdateTrial && r.HostPID != os.Getpid() && in.alive(r.HostPID) {
+	hold, err := agent.HoldTrial(in.dir)
+	if err != nil {
 		// It runs already, somebody has clicked on it once more. This process is
 		// about to pass that on and leave, which is no crash.
 		return none, nil
+	}
+	if r.Phase == agent.UpdateStarted && in.alive(r.InstallerPID) {
+		if err := (agent.UpdateHealth{Nonce: r.Nonce, PID: os.Getpid()}).Save(in.dir); err != nil {
+			hold()
+			return none, err
+		}
+		return updateStart{trial: r, report: r, service: r.RestoreService, hold: hold}, nil
 	}
 	// The new program, and no installer watches any more.
 	r.Phase, r.HostPID = agent.UpdateTrial, os.Getpid()
@@ -307,12 +310,13 @@ func (in installer) recoverUpdate(app string, build int) (updateStart, error) {
 	if r.Starts > updateMaxStarts {
 		in.log("%s has ended %d times without order", r.Version, r.Starts-1)
 		if err := in.undo(r, 0, "新版本多次意外退出"); err == nil {
+			hold()
 			return none, errUpdateRuns
 		}
 		// It cannot go back. Try to be of use as it is.
 		r.Phase, r.Starts = agent.UpdateTrial, 1
 	}
-	return updateStart{trial: r, service: r.RestoreService}, r.Save(in.dir)
+	return updateStart{trial: r, service: r.RestoreService, hold: hold}, r.Save(in.dir)
 }
 
 // accepted waits for the word of the installer after the program has shown that

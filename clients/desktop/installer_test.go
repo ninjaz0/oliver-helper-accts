@@ -86,6 +86,9 @@ func runFake(dir string) int {
 		note(dir, "%d leaves: %v", me.Build, err)
 		return 0
 	}
+	if start.hold != nil {
+		defer start.hold()
+	}
 	if os.Getenv("ACCTS_TEST_SECOND") != "" {
 		return 0 // the single instance check ends it here
 	}
@@ -388,6 +391,9 @@ func TestRecoverAfterPowerCut(t *testing.T) {
 					t.Fatal(err)
 				}
 				start, err := in.recoverUpdate(app, c.build)
+				if start.hold != nil {
+					start.hold() // Windows deletes no open file
+				}
 				if err != nil || (start.trial != nil) != c.trial {
 					t.Fatalf("%+v %v", start, err)
 				}
