@@ -177,7 +177,7 @@ func TestExclusiveConfirmationAndCandidateValidity(t *testing.T) {
 	exclusiveOK(t, s.RecordGrantPush(g.ID))
 	snap := func() DashboardSnapshot { return mustSnap(t, s, "tenant", u) }
 	card := func() ExclusiveCard { return snap().ExclusiveAccounts[0] }
-	if c := card(); !c.AutoCandidate || c.QuotaValidUntil != FormatTime(f.unix(time.Minute)) || c.SampleID != "" {
+	if c := card(); !c.AutoCandidate || c.QuotaValidUntil != FormatTime(f.unix(45*time.Minute)) || c.SampleID != "" {
 		t.Fatal(c)
 	}
 	if snap().Devices[0].ExclusiveConfirmedAt != "" {
@@ -188,6 +188,10 @@ func TestExclusiveConfirmationAndCandidateValidity(t *testing.T) {
 	if got := snap().Devices[0].ExclusiveConfirmedAt; got != FormatTime(f.unix(0)) {
 		t.Fatal(got)
 	}
+	if c := card(); !c.AutoCandidate || c.QuotaValidUntil != FormatTime(f.unix(35*time.Minute)) {
+		t.Fatal(c)
+	}
+	f.now = f.now.Add(35 * time.Minute)
 	if c := card(); c.AutoCandidate || c.QuotaValidUntil != "" {
 		t.Fatal(c)
 	}

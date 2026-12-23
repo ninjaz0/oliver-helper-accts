@@ -543,17 +543,7 @@ func (s *Store) SaveDeviceQuota(tenant, device, card, plan string, q QuotaSnapsh
 	} else if r := []rune(problem); len(r) > 60 {
 		problem = string(r[:60])
 	}
-	sample, raw := "", ""
-	if problem == "" {
-		encoded, err := json.Marshal(windows)
-		if err != nil {
-			return false, err
-		}
-		sample, raw = NewID("sample"), string(encoded)
-	}
-	if err = requireOne(tx.Exec(`UPDATE exclusive_accounts SET quota_error=?1,sample_id=?2,checked_at=?3,
- quota_json=CASE WHEN ?2<>'' THEN ?4 ELSE quota_json END,quota_updated_at=CASE WHEN ?2<>'' THEN ?3 ELSE quota_updated_at END WHERE id=?5`,
-		s.sanitizeText(problem), sample, now, raw, card)); err != nil {
+	if err = a.saveReadingTx(tx, windows, s.sanitizeText(problem), now); err != nil {
 		return false, err
 	}
 	if _, err = tx.Exec(`UPDATE exclusive_logins SET used_at=? WHERE card_id=? AND device_id=? AND state='active'`, now, card, device); err != nil {
@@ -1036,17 +1026,35 @@ func (s *Store) OwnLogins(card string) ([]OwnLogin, error) {
 func (s *Store) SaveOwnQuota(l OwnLogin, q QuotaSnapshot, problem string) error {
 	now := s.Now().Unix()
 	windows, reason := exclusiveWindows(l.Plan, q, now)
-	problem = cmp.Or(problem, reason)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	a, err := scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=?`, l.CardID), now)
+	if err != nil {
+		return err
+	}
+	if err = a.saveReadingTx(tx, windows, cmp.Or(problem, reason), now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// saveReadingTx stores what a computer's login has shown. a is the card before
+// that.
+func (a *ExclusiveCard) saveReadingTx(tx *sql.Tx, windows []ExclusiveWindow, problem string, now int64) error {
+	var due int64
 	sample, raw := "", ""
 	if problem == "" {
 		encoded, err := json.Marshal(windows)
 		if err != nil {
 			return err
 		}
-		sample, raw = NewID("sample"), string(encoded)
+		sample, raw, due = NewID("sample"), string(encoded), a.nextReading(windows, now)
 	}
-	return requireOne(s.db.Exec(`UPDATE exclusive_accounts SET quota_error=?1,sample_id=?2,checked_at=?3,
- quota_json=CASE WHEN ?2<>'' THEN ?4 ELSE quota_json END,quota_updated_at=CASE WHEN ?2<>'' THEN ?3 ELSE quota_updated_at END WHERE id=?5`, problem, sample, now, raw, l.CardID))
+	return requireOne(tx.Exec(`UPDATE exclusive_accounts SET quota_error=?1,sample_id=?2,checked_at=?3,quota_due_at=?4,
+ quota_json=CASE WHEN ?2<>'' THEN ?5 ELSE quota_json END,quota_updated_at=CASE WHEN ?2<>'' THEN ?3 ELSE quota_updated_at END WHERE id=?6`, problem, sample, now, due, raw, a.ID))
 }
 
 // RenewOwnLogin stores what the server got when it renewed a computer's login

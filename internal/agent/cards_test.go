@@ -586,8 +586,9 @@ func TestSigningOutEndsOwnLogins(t *testing.T) {
 	}
 }
 
-// When the current card is used up, the others are read at once, and the next
-// one that this computer is signed in to takes over.
+// The server sees that the current card runs out and has it read sooner. Once it
+// is used up, the next one that this computer is signed in to is read at once
+// and takes over.
 func TestOwnLoginsSwitchByThemselves(t *testing.T) {
 	g := newSigninGateway(t)
 	one, two, three := g.sell("one", 5), g.sell("two", 7), g.sell("three", 6)
@@ -598,15 +599,57 @@ func TestOwnLoginsSwitchByThemselves(t *testing.T) {
 	g.host(one)
 	g.call(t, "set_exclusive_auto_switch", `{"enabled":true}`)
 	g.until("not installed", func() bool { return g.installed("one") && g.openai.count("two@example.test") == 1 })
-	g.openai.use("one@example.test", 100)
-	g.skew.Store(int64(61 * time.Second))
-	g.offset.Store(int64(61 * time.Second))
-	g.until("did not switch", func() bool { return g.installed("two") })
-	if n := g.openai.count("two@example.test"); n != 2 {
-		t.Fatal("read the other card", n, "times")
+	g.waitAck(t, one)
+	// reads lets the clocks go on and counts the readings of both cards.
+	first := g.openai.count("one@example.test")
+	reads := func(at time.Duration, ones, twos int) {
+		t.Helper()
+		g.skew.Store(int64(at))
+		g.offset.Store(int64(at))
+		g.until(fmt.Sprintf("no reading at %v", at), func() bool {
+			return g.openai.count("one@example.test") >= first+ones && g.openai.count("two@example.test") >= twos
+		})
+		for range 5 {
+			g.core.TriggerGrantsRefresh()
+			time.Sleep(30 * time.Millisecond)
+		}
+		if n, m := g.openai.count("one@example.test"), g.openai.count("two@example.test"); n != first+ones || m != twos {
+			t.Fatalf("at %v: read %d and %d times, want %d and %d", at, n, m, first+ones, twos)
+		}
 	}
+	reads(5*time.Minute, 0, 1) // was once a minute
+	g.openai.use("one@example.test", 60)
+	reads(10*time.Minute+5*time.Second, 1, 1) // gone in 7 minutes
+	reads(12*time.Minute, 1, 1)
+	g.openai.use("one@example.test", 100)
+	reads(14*time.Minute, 2, 2)
+	g.until("did not switch", func() bool { return g.installed("two") })
 	if a := g.card(three); a.Login != store.LoginRequired {
 		t.Fatalf("%+v", a)
+	}
+}
+
+// A single card is not read more often, however fast it is used up.
+func TestSingleOwnLoginIsReadAsUsual(t *testing.T) {
+	g := newSigninGateway(t)
+	one := g.sell("one", 5)
+	g.run(t)
+	g.login()
+	g.signIn(one, "one")
+	g.host(one)
+	g.call(t, "set_exclusive_auto_switch", `{"enabled":true}`)
+	g.until("not installed", func() bool { return g.installed("one") && g.openai.count("one@example.test") > 0 })
+	g.waitAck(t, one)
+	first := g.openai.count("one@example.test")
+	for minute, want := range []int{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2} {
+		g.openai.use("one@example.test", min(100, 8*minute))
+		g.skew.Store(int64(time.Duration(minute) * time.Minute))
+		g.offset.Store(int64(time.Duration(minute) * time.Minute))
+		g.until(fmt.Sprint("too few readings in minute ", minute), func() bool { return g.openai.count("one@example.test") >= first+want })
+		time.Sleep(30 * time.Millisecond)
+		if n := g.openai.count("one@example.test"); n != first+want {
+			t.Fatalf("minute %d: read %d times, want %d", minute, n-first, want)
+		}
 	}
 }
 

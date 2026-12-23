@@ -79,6 +79,10 @@ type Coordinator struct {
 	wantedMu sync.Mutex
 	wanted   map[string]quotaWait // cards whose quota the administrator asked for
 
+	soonMu   sync.Mutex
+	soon     []soonRead // exclusive cards to read now, see wantReading
+	soonWake chan struct{}
+
 	healthOnce   sync.Once
 	health       *healthState
 	afterL2Probe func() // test hook invoked between L2 and L3 in probeAccount
@@ -115,8 +119,10 @@ func New(st *store.Store, oa *oauth.Client, h *hub.Hub, cfg Config) *Coordinator
 		revokeWake:  make(chan struct{}, 1),
 		backoffs:    make(map[string]backoffState),
 		usageActive: make(map[string]struct{}),
+		soonWake:    make(chan struct{}, exclusiveConcurrency),
 	}
 	st.OnExclusiveDelivery = c.deliverExclusive
+	st.OnExclusiveWanted = c.wantReading
 	return c
 }
 
@@ -859,6 +865,21 @@ func (c *Coordinator) Run(ctx context.Context) {
 	})
 	start(c.cfg.RefreshInterval, func() { c.runRefreshPass(ctx) })
 	start(c.cfg.RefreshInterval, func() { c.runExclusivePass(ctx) })
+	for range exclusiveConcurrency {
+		wg.Go(func() {
+			if c.Recorder != nil {
+				defer c.Recorder.RecoverGo("scheduler")
+			}
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-c.soonWake:
+					c.readSoon(ctx)
+				}
+			}
+		})
+	}
 	start(c.cfg.ExpiryInterval, func() { c.runExpiryPass(ctx) })
 	start(c.cfg.QuotaInterval, func() { c.runQuotaPass(ctx) })
 	start(c.cfg.RefreshInterval, func() { c.runHealthPass(ctx) })

@@ -238,7 +238,7 @@ func TestExclusiveUnknownAndStaleNeverSwitch(t *testing.T) {
 	f.now = f.now.Add(60 * time.Second)
 	f.sample(a, 100, 0)
 	exclusiveOK(t, s.EvaluateExclusive(u))
-	f.wantCurrent(u, a, true, true)
+	f.wantCurrent(u, a, true, false) // the other one is about to be read
 	f.sample(b, 100, 0)
 	_, err := s.SaveExclusiveQuota(loadExclusiveTest(t, s, b), "pro", QuotaSnapshot{}, "读取失败", false)
 	exclusiveOK(t, err)

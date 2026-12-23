@@ -343,6 +343,8 @@ CREATE TABLE IF NOT EXISTS exclusive_accounts (
     quota_error TEXT NOT NULL DEFAULT '',
     sample_id TEXT NOT NULL DEFAULT '',
     checked_at INTEGER NOT NULL DEFAULT 0,
+    -- When a card in use has to be read again because it runs out. 0 for the usual time.
+    quota_due_at INTEGER NOT NULL DEFAULT 0,
     -- Service starts at delivery. Until then ends_at is a far-future placeholder.
     service_days INTEGER NOT NULL DEFAULT 28 CHECK(service_days>0),
     service_started_at INTEGER NOT NULL DEFAULT 0,

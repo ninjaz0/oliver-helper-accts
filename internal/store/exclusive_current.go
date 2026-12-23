@@ -11,11 +11,13 @@ import (
 
 var errNotExclusive = fmt.Errorf("%w: 仅个人独享用户可使用此功能", ErrConflict)
 
+// quotaState tells which limit the last reading found used up. It is trusted
+// for the given number of seconds.
 // scanExclusive already invalidates windows across a known reset boundary.
 // Retained display values after a failed check are never switching evidence.
-func (a *ExclusiveCard) quotaState(now int64) (reason string, trusted bool) {
+func (a *ExclusiveCard) quotaState(now, age int64) (reason string, trusted bool) {
 	// The reading of a computer with its own login says that this login works.
-	if a.Status != "assigned" || a.QuotaError != "" || !a.hasSample || !a.computers && a.ATExpiresAt <= now || a.sampledAt <= now-ExclusiveSampleTTL || a.sampledAt > now {
+	if a.Status != "assigned" || a.QuotaError != "" || !a.hasSample || !a.computers && a.ATExpiresAt <= now || a.sampledAt <= now-age || a.sampledAt > now {
 		return "", false
 	}
 	var five, week *ExclusiveWindow
@@ -56,11 +58,8 @@ func (a *ExclusiveCard) quotaState(now int64) (reason string, trusted bool) {
 
 type exclusiveChoice struct {
 	current, next, reason string
+	exhausted             bool     // the current card is used up, and so are the others as far as anybody can tell
 	locked                []string // cards that wait for a sign-in on this computer
-}
-
-func (c exclusiveChoice) exhausted() bool {
-	return c.reason != "" && c.next == ""
 }
 
 // delivers reports whether the card reaches the computer it was read for
@@ -71,7 +70,7 @@ func (a *ExclusiveCard) delivers() bool {
 
 // The pointers belong to a single tenant. Sort a separate slice so the UI's
 // original card order stays intact.
-func chooseExclusive(cards []*ExclusiveCard, stored string, now int64) exclusiveChoice {
+func chooseExclusive(cards []*ExclusiveCard, stored string, auto bool, now int64) exclusiveChoice {
 	slices.SortFunc(cards, func(a, b *ExclusiveCard) int {
 		return cmp.Or(cmp.Compare(a.endsUnix, b.endsUnix), cmp.Compare(a.ID, b.ID))
 	})
@@ -81,7 +80,8 @@ func chooseExclusive(cards []*ExclusiveCard, stored string, now int64) exclusive
 		if a.ID == stored && a.Status == "expired" {
 			expired = true
 		}
-		if a.delivers() && (current < 0 || a.ID == stored) {
+		// A card that takes the place of one that is gone should have quota left.
+		if a.delivers() && (current < 0 || a.ID == stored || auto && cards[current].ID != stored && cards[current].spent() && !a.spent()) {
 			current = i
 		}
 	}
@@ -94,15 +94,16 @@ func chooseExclusive(cards []*ExclusiveCard, stored string, now int64) exclusive
 		c.reason = "账号到期"
 		start = 0
 	} else {
-		c.reason, _ = cards[current].quotaState(now)
+		c.exhausted = cards[current].spent() && !slices.ContainsFunc(substitutes(cards, current), func(a *ExclusiveCard) bool { return !a.failed })
+		c.reason, _ = cards[current].quotaState(now, ExclusiveSampleTTL)
 		if c.reason == "" {
 			return c
 		}
 	}
 	for offset := range len(cards) {
 		target := cards[(start+offset)%len(cards)]
-		if reason, ok := target.quotaState(now); ok && reason == "" && target.delivers() {
-			c.next = target.ID
+		if reason, ok := target.quotaState(now, ExclusiveSampleTTL); ok && reason == "" && target.delivers() {
+			c.next, c.exhausted = target.ID, false
 			break
 		}
 	}
@@ -134,7 +135,7 @@ func lostReason(cards []*ExclusiveCard, stored string) string {
 // until it is authorized again or the owner selects a new one. With it,
 // report the card that the next evaluation adopts.
 func effectiveExclusive(cards []*ExclusiveCard, stored string, auto bool, now int64) exclusiveChoice {
-	choice := chooseExclusive(cards, stored, now)
+	choice := chooseExclusive(cards, stored, auto, now)
 	if !auto {
 		if stored != "" && choice.current != stored {
 			return exclusiveChoice{}
@@ -397,7 +398,7 @@ func (s *Store) evaluateExclusiveTx(tx *sql.Tx, tenant, device string, now int64
 	if err != nil {
 		return false, err
 	}
-	c := chooseExclusive(cards, stored, now)
+	c := chooseExclusive(cards, stored, true, now)
 	// Remember the initial fallback so the next scan can detect its expiry.
 	next := cmp.Or(c.next, c.current)
 	if next == stored || next == "" {

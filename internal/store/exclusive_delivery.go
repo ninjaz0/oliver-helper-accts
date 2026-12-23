@@ -249,14 +249,18 @@ type ExclusiveState struct {
 	ExclusiveAccounts     []ExclusiveCard `json:"exclusiveAccounts"`
 	// ExclusiveClientLogin asks this computer to sign in to its cards itself.
 	ExclusiveClientLogin bool `json:"exclusiveClientLogin,omitempty"`
+	// Wanted is the card to read now, so that this computer can go on when its
+	// own one runs out. Usually there is none.
+	Wanted *ExclusiveCard `json:"-"`
 }
 
 // exclusiveStateTx is the owner's card list with one computer's selection.
 func exclusiveStateTx(tx *sql.Tx, tenant, device string, now int64) (ExclusiveState, error) {
 	var v ExclusiveState
-	var active bool
-	err := tx.QueryRow(`SELECT t.user_kind,t.status='active',t.exclusive_auto_switch,d.exclusive_current_id,d.client_login=1 AND `+clientLoginSQL+`
- FROM tenants t JOIN devices d ON d.tenant_id=t.id WHERE t.id=? AND d.id=?`, tenant, device).Scan(&v.UserKind, &active, &v.ExclusiveAutoSwitch, &v.ExclusiveCurrentID, &v.ExclusiveClientLogin)
+	var active, hosts bool
+	err := tx.QueryRow(`SELECT t.user_kind,t.status='active',t.exclusive_auto_switch,d.exclusive_current_id,d.client_login=1 AND `+clientLoginSQL+`,
+ d.dispatch_enabled=1 AND d.excluded_account_id=''
+ FROM tenants t JOIN devices d ON d.tenant_id=t.id WHERE t.id=? AND d.id=?`, tenant, device).Scan(&v.UserKind, &active, &v.ExclusiveAutoSwitch, &v.ExclusiveCurrentID, &v.ExclusiveClientLogin, &hosts)
 	if err != nil {
 		return v, err
 	}
@@ -271,9 +275,13 @@ func exclusiveStateTx(tx *sql.Tx, tenant, device string, now int64) (ExclusiveSt
 	if err != nil {
 		return v, err
 	}
-	choice := effectiveExclusive(slices.Clone(cards), v.ExclusiveCurrentID, v.ExclusiveAutoSwitch, now)
+	ordered := slices.Clone(cards)
+	choice := effectiveExclusive(ordered, v.ExclusiveCurrentID, v.ExclusiveAutoSwitch, now)
 	v.ExclusiveCurrentID = choice.current
-	v.ExclusiveAllExhausted = v.ExclusiveAutoSwitch && choice.exhausted()
+	v.ExclusiveAllExhausted = v.ExclusiveAutoSwitch && choice.exhausted
+	if v.ExclusiveAutoSwitch && hosts {
+		v.Wanted = wantedReading(ordered, choice.current, now)
+	}
 	v.ExclusiveAccounts = []ExclusiveCard{}
 	for _, a := range cards {
 		// The owner never sees an expired card or administrator-only fields.
@@ -363,6 +371,7 @@ func (s *Store) commitExclusive(tx *sql.Tx, tenant, refresh string, notify bool)
 		return err
 	}
 	var events []ExclusiveDelivery
+	wanted := map[string]ExclusiveCard{} // by device
 	for _, d := range devices {
 		switched, err := s.evaluateExclusiveTx(tx, tenant, d.id, now)
 		if err != nil {
@@ -371,6 +380,9 @@ func (s *Store) commitExclusive(tx *sql.Tx, tenant, refresh string, notify bool)
 		state, err := exclusiveStateTx(tx, tenant, d.id, now)
 		if err != nil {
 			return err
+		}
+		if state.Wanted != nil {
+			wanted[d.id] = *state.Wanted
 		}
 		var target ExclusiveCard
 		for _, a := range state.ExclusiveAccounts {
@@ -416,6 +428,11 @@ func (s *Store) commitExclusive(tx *sql.Tx, tenant, refresh string, notify bool)
 	if s.OnExclusiveDelivery != nil {
 		for _, ev := range events {
 			s.OnExclusiveDelivery(ev)
+		}
+	}
+	if s.OnExclusiveWanted != nil {
+		for device, a := range wanted {
+			s.OnExclusiveWanted(device, a.ID, a.Login == LoginDevice)
 		}
 	}
 	return nil

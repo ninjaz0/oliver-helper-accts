@@ -200,7 +200,11 @@ type Store struct {
 	// Installed at coordinator startup. Serialize mutations through delivery
 	// so concurrent switches cannot publish their replacements out of order.
 	OnExclusiveDelivery func(ExclusiveDelivery)
-	exclusiveMu         sync.Mutex
+	// OnExclusiveWanted names a card that has to be read now, so that a computer
+	// can go on when its own one runs out. The computer does it if it has its
+	// own login.
+	OnExclusiveWanted func(device, card string, itself bool)
+	exclusiveMu       sync.Mutex
 }
 
 // Open initializes SQLite with WAL, foreign keys, and busy_timeout.
@@ -340,6 +344,7 @@ func (s *Store) initialize() error {
 		{"exclusive_accounts", "fault_count", `ALTER TABLE exclusive_accounts ADD COLUMN fault_count INTEGER NOT NULL DEFAULT 0`},
 		{"exclusive_accounts", "login_note", `ALTER TABLE exclusive_accounts ADD COLUMN login_note TEXT NOT NULL DEFAULT ''`},
 		{"exclusive_accounts", "has_inbox", `ALTER TABLE exclusive_accounts ADD COLUMN has_inbox INTEGER NOT NULL DEFAULT 0`},
+		{"exclusive_accounts", "quota_due_at", `ALTER TABLE exclusive_accounts ADD COLUMN quota_due_at INTEGER NOT NULL DEFAULT 0`},
 		{"tenants", "client_login", `ALTER TABLE tenants ADD COLUMN client_login INTEGER NOT NULL DEFAULT 0`},
 		{"devices", "client_login", `ALTER TABLE devices ADD COLUMN client_login INTEGER NOT NULL DEFAULT 0`},
 		{"shop_orders", "auto_replaced", `ALTER TABLE shop_orders ADD COLUMN auto_replaced INTEGER NOT NULL DEFAULT 0`},
