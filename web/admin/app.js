@@ -9,6 +9,7 @@ import { createBudgetAdmin } from './budgets.js';
 import { createDeletionAdmin } from './account-deletion.js';
 import { migrationWarnings, preserveHiddenSettings, validateTenant, initialUserKind, tenantFields, tenantModePayload, userModeLabel } from './tenants.js';
 import { createEgressAdmin } from './egress.js';
+import { createClientUpdates } from './client-updates.js';
 import { createExclusiveAdmin, exclusiveStatusLabel } from './exclusive.js';
 import { createAccountLogin } from './account-login.js';
 import { usageBatchOutcome } from './flows.js';
@@ -280,6 +281,7 @@ const shopAdmin = createShopAdmin({ workspace: () => $('#workspace'), snapshot: 
 // A session opened with the management key has no two-step codes.
 setVerifyHandler(createVerifier(() => !state.snap?.selfTenantId));
 const egress = createEgressAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, rerender: renderAll, refreshState });
+const clientUpdates = createClientUpdates({ workspace: $('#workspace'), snapshot: () => state.snap, openModal, closeModal, setModalLocked, toast });
 const budgets = createBudgetAdmin({
   workspace: $('#workspace'), openModal, closeModal, setModalLocked, preserveView, dialogs, toast, refreshState, openConfirmDialog, clock,
   openAudit() {
@@ -308,6 +310,7 @@ function resetWorkspace() {
   $('#deletion-alert-text').textContent = '';
   budgets.reset();
   egress.reset();
+  clientUpdates.close();
   shopAdmin.reset();
   setModalLocked(false);
   dialogs.forceClose();
@@ -541,6 +544,7 @@ $('#btn-refresh').addEventListener('click', async () => {
   if (state.tab === 'audit') loadExitViews();
   egress.refresh();
   if (state.tab === 'shop') shopAdmin.reload();
+  if (state.tab === 'updates') clientUpdates.reload();
   await refreshState(false);
   setBusy(btn, false);
 });
@@ -556,6 +560,8 @@ const AUDIT_ACTIONS = {
   'exclusive.device_renew': '电脑上的登录续签', 'exclusive.device_fetch': '电脑取回登录', 'exclusive.device_lost': '电脑上的登录失效', 'exclusive.device_revoke': '撤销电脑上的登录',
   'exclusive.fault': '独享账号异常', 'exclusive.edit': '修改独享账号资料', 'exclusive.client_login': '修改独享登录方式', 'exclusive.signin_rules': '修改登录页识别规则',
   '创建租户': '创建用户', '更新租户': '更新用户',
+  'client_update.test': '推送客户端给试用用户', 'client_update.all': '推送客户端给所有用户', 'client_update.hold': '暂停推送客户端',
+  'client_update.testers': '修改客户端试用用户', 'client_update.legacy': '修改旧版客户端限制',
   'egress.view_list': '查看设备列表的出口 IP', 'egress.view_current': '查看用户的当前出口 IP',
   'egress.view_history': '查看出口 IP 历史',
   'shop.order': '下单', 'shop.cancel': '取消订单', 'shop.complete': '完成人工服务', 'shop.reissue': '补发独享账号', 'shop.answer': '回复售后申请', 'shop.refund': '订单退款',
@@ -770,7 +776,7 @@ function drawPage() {
   for (const btn of document.querySelectorAll('[data-platform-only="true"]')) {
     btn.hidden = !isPlatform;
   }
-  if (!isPlatform && ['exclusive', 'accounts', 'tenants', 'pools', 'swaps', 'errors', 'usage', 'budgets', 'egress', 'shop'].includes(state.tab)) {
+  if (!isPlatform && ['exclusive', 'accounts', 'tenants', 'pools', 'swaps', 'errors', 'usage', 'budgets', 'egress', 'updates', 'shop'].includes(state.tab)) {
     state.tab = 'overview';
   }
   if (!isPlatform && state.auditSubTab === 'token') {
@@ -784,7 +790,7 @@ function drawPage() {
     ? `${attention} 个已删除账号的登录撤销尚未成功，请在 ChatGPT 设置中检查会话并退出所有设备。` : '';
   // Nav badges
   for (const btn of document.querySelectorAll('#sidebar-nav .nav__item')) {
-    btn.classList.toggle('is-active', btn.dataset.tab === ({ exclusive: 'accounts', egress: 'devices' }[state.tab] || state.tab));
+    btn.classList.toggle('is-active', btn.dataset.tab === ({ exclusive: 'accounts', egress: 'devices', updates: 'devices' }[state.tab] || state.tab));
   }
   const alerts = adminAlerts(snap);
   const alertEl = $('#nav-alert-count');
@@ -809,6 +815,7 @@ function drawPage() {
     pools: ['账号池', '新建账号池'],
     devices: ['设备', ''],
     egress: ['出口 IP', ''],
+    updates: ['客户端更新', ''],
     shop: ['商店', ''],
     grants: ['授权', '发放授权'],
     swaps: ['换号审批', ''],
@@ -832,6 +839,7 @@ function drawPage() {
   if (state.tab !== 'budgets') budgets.reset();
   if (state.tab !== 'shop') shopAdmin.close();
   if (state.tab !== 'devices' && state.tab !== 'egress') egress.close();
+  if (state.tab !== 'updates') clientUpdates.close();
   if (state.tab !== 'audit' || !isPlatform) clearExitViews();
   switch (state.tab) {
     case 'overview':
@@ -853,6 +861,9 @@ function drawPage() {
       break;
     case 'egress':
       egress.user(snap);
+      break;
+    case 'updates':
+      clientUpdates.show();
       break;
     case 'shop':
       shopAdmin.show();
@@ -2074,6 +2085,7 @@ function renderDevices(snap) {
     <div class="panel" data-exits="${exits}">
       <div class="panel__head">
         <h2 class="panel__title">设备</h2>
+        ${snap.role === 'platform' ? '<button type="button" class="btn btn--sm" data-goto-tab="updates">客户端更新</button>' : ''}
         ${exits ? '<button type="button" class="btn btn--sm" data-goto-tab="egress">出口 IP 记录</button>' : ''}
       </div>
       ${exits ? '<div id="exit-notes"></div>' : ''}
