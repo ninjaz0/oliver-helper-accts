@@ -623,7 +623,7 @@ func TestImportBatchAndInvalidGrant(t *testing.T) {
 	}
 }
 
-func TestAgentTwoPhaseHTTPAndLegacyGrantBinding(t *testing.T) {
+func TestAgentTwoPhaseHTTPAndGrantBinding(t *testing.T) {
 	f := newGatewayFixture(t, nil)
 	g, a := f.lease(t)
 	if err := f.store.RecordGrantAck(g.ID, g.DeviceID, a.Generation); err != nil {
@@ -631,7 +631,6 @@ func TestAgentTwoPhaseHTTPAndLegacyGrantBinding(t *testing.T) {
 	}
 	path := "/agent/v1/lease/return"
 	req := map[string]any{"grantId": g.ID, "accountId": a.ID, "generation": a.Generation + 1}
-	f.call(t, path, req, 409)
 	f.call(t, path+"/upload", map[string]any{}, 400)
 	req["wiped"] = true
 	f.call(t, path+"/confirm", req, 409)
@@ -660,9 +659,8 @@ func TestAgentTwoPhaseHTTPAndLegacyGrantBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.call(t, path, req, 409)
 	req["grantId"], req["accountId"] = share.ID, "different"
-	f.call(t, path, req, 409)
+	f.call(t, path+"/confirm", req, 409)
 	req["accountId"] = a.ID
 	f.call(t, path+"/confirm", req, 200)
 	if active, err := f.store.GetActiveGrantForDevice(g.DeviceID); active != nil || err != nil {

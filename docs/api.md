@@ -591,7 +591,6 @@
 - **`POST /agent/v1/swap-request`** 传 `{reason}`，按设备所属租户申请换号，返回租户视角的换号结果。
 - **`POST /agent/v1/stop`** 停止派发，返回 `{"ok":true}`。租约是否已归还须另查回执。
 - **`GET /agent/v1/lease/return/receipt`** 必须传 `grantId`，可传非负 `generation`。返回 `{grantId, deviceId, status, finalGeneration, closedAt}`。查不到租约或指定的正代次与已记录的正代次不符时为 `unknown`。仅凭授权已关闭不能确认归还。
-- **`POST /agent/v1/lease/return`** 为兼容旧客户端的一次性归还入口。两阶段归还使用下面两个接口。
 - **`POST /agent/v1/lease/return/upload`**（两阶段归还 · 阶段 1）：
   - 请求：`{"grantId":"...","accountId":"...","generation":5,"accessToken":"...","refreshToken":"...","idToken":"...","chatgptAccountId":"...","atExpiresAt":"..."}`
   - 行为：严格校验 `grantId`、`accountId`、`deviceId`、JWT `chatgpt_account_id`/`chatgpt_user_id`；将最新 RT 持久化入库并将 grant 维持在 `returning`（**不释放 `refresh_owner`**）。响应 `200`：`{"ok":true,"generation":5}`。

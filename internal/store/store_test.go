@@ -141,19 +141,6 @@ func TestSingleRefreshOwnerAndModeExclusivity(t *testing.T) {
 	if !errors.Is(err, ErrForbidden) || wrongAccepted {
 		t.Fatalf("expected wrong device upload rejected, got accepted=%v err=%v", wrongAccepted, err)
 	}
-
-	// 4. Graceful lease return transfers refresh_owner back to server and restores IDLE.
-	finalBundle := vault.TokenBundle{AccessToken: "at-4", RefreshToken: "rt-4", IDToken: "id-4", ChatGPTAccountID: "cg-1"}
-	if err := st.CompleteLeaseReturn(lease.ID, accID, dev1.ID, 4, &finalBundle, now.Add(10*time.Hour).Unix()); err != nil {
-		t.Fatal(err)
-	}
-	acc, tok, err := st.GetAccountTokens(accID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if acc.Mode != ModeIdle || acc.RefreshOwner != RefreshOwnerServer || acc.Generation != 4 || tok.RefreshToken != "rt-4" {
-		t.Fatalf("unexpected post-return state: mode=%s owner=%s gen=%d rt=%s", acc.Mode, acc.RefreshOwner, acc.Generation, tok.RefreshToken)
-	}
 }
 
 func TestRevokedCertCannotReEnrollAndCertRenew(t *testing.T) {
@@ -527,9 +514,6 @@ func TestTwoPhaseLeaseReturnAndWipeFalseRejected(t *testing.T) {
 	if err := confirm(a.Generation, true); !errors.Is(err, ErrConflict) {
 		t.Fatalf("confirmed before upload: %v", err)
 	}
-	if err := st.CompleteLeaseReturn(g.ID, a.ID, g.DeviceID, a.Generation, nil, 0); !errors.Is(err, ErrConflict) {
-		t.Fatalf("empty legacy return: %v", err)
-	}
 	b.RefreshToken = "final"
 	stage := func(gen int64) int64 {
 		t.Helper()
@@ -597,9 +581,6 @@ func TestUploadRejectsForeignAccountIdentityAndMismatchedGrant(t *testing.T) {
 		}
 		if _, err := st.StageLeaseReturnUpload(g.ID, a.ID, g.DeviceID, a.Generation+1, b, a.ChatGPTAccountID, "user", 0); !errors.Is(err, ErrForbidden) {
 			t.Fatalf("foreign final JWT: %v", err)
-		}
-		if err := st.CompleteLeaseReturn(g.ID, a.ID, g.DeviceID, a.Generation+1, &b, 0); !errors.Is(err, ErrForbidden) {
-			t.Fatalf("foreign legacy JWT: %v", err)
 		}
 	}
 	if cur, _ := st.GetAccount(a.ID); cur.Generation != a.Generation || cur.RefreshOwner != a.RefreshOwner {
@@ -860,7 +841,7 @@ func TestExpirySeparatesLostReturningAndUndelivered(t *testing.T) {
 	}
 }
 
-func TestMultiGrantStandbySwitchingAndLeaseProtection(t *testing.T) {
+func TestMultiGrantStandbySwitching(t *testing.T) {
 	st := openTestStore(t)
 	now := time.Now().UTC()
 	st.SetClock(func() time.Time { return now })
@@ -887,15 +868,6 @@ func TestMultiGrantStandbySwitchingAndLeaseProtection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	acc3, _, _, err := st.UpsertAccount(AccountUpsertInput{
-		Label: "Lease-3", Email: "l3@example.com", ChatGPTAccountID: "cg-3", ChatGPTUserID: "u-3", PlanType: "pro",
-		DispatchMode: GrantLease,
-		Bundle:       vault.TokenBundle{AccessToken: "at-3", RefreshToken: "rt-3", ChatGPTAccountID: "cg-3"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	// First share grant becomes active; second share grant on same device joins as standby.
 	g1, _, err := st.CreateShareGrant(acc1, dev.ID, "", 60, "platform")
 	if err != nil || g1.Status != GrantStatusActive {
@@ -937,25 +909,9 @@ func TestMultiGrantStandbySwitchingAndLeaseProtection(t *testing.T) {
 		t.Fatalf("expected no active grant when paused, got %+v err=%v", active, err)
 	}
 
-	// Issuing a Mode B lease while share grants are standby succeeds, and switching off an active lease is blocked!
-	lease, _, err := st.CreateLeaseGrant(acc3, dev.ID, "", 60, 1, vault.TokenBundle{AccessToken: "at-3b", RefreshToken: "rt-3b", ChatGPTAccountID: "cg-3"}, now.Add(4*time.Hour).Unix(), "platform")
-	if err != nil || lease.Status != GrantStatusActive {
-		t.Fatalf("lease alongside standby shares failed: %+v err=%v", lease, err)
-	}
-	if _, _, err := st.SwitchActiveGrant(dev.ID, g1.ID); !errors.Is(err, ErrConflict) {
-		t.Fatalf("expected switch off active lease rejected, got %v", err)
-	}
-	if _, _, err := st.SwitchActiveGrant(dev.ID, ""); !errors.Is(err, ErrConflict) {
-		t.Fatalf("expected pause off active lease rejected, got %v", err)
-	}
-
-	// Complete lease return, then switch back to g1.
-	if err := st.CompleteLeaseReturn(lease.ID, acc3, dev.ID, 2, nil, 0); err != nil {
-		t.Fatal(err)
-	}
 	activated, _, err = st.SwitchActiveGrant(dev.ID, g1.ID)
 	if err != nil || activated == nil || activated.ID != g1.ID {
-		t.Fatalf("switch to g1 after lease return failed: %+v err=%v", activated, err)
+		t.Fatalf("switch to g1 after pause failed: %+v err=%v", activated, err)
 	}
 
 	// Release standby g2: reports PreviousStatus == standby and returns acc2 to idle.
