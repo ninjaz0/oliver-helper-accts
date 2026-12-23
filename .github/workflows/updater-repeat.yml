@@ -31,20 +31,20 @@ jobs:
             $ok = ([regex]::Matches($text, '(?m)^--- PASS: ')).Count; $no = ([regex]::Matches($text, '(?m)^--- FAIL: ')).Count
             $skip = ([regex]::Matches($text, '(?m)^--- SKIP: ')).Count
             if ($no) { $out | Select-String -Pattern '^\s*--- FAIL' -Context 0,12 | Select-Object -First 4 | ForEach-Object { Write-Host $_.ToString() } }
+            foreach ($t in ($text | Select-String -Pattern '(?m)^--- (PASS|FAIL): (\S+)' -AllMatches).Matches | ForEach-Object { $_.Value } | Group-Object) { Write-Host "$($t.Count) x $($t.Name)" }
             Write-Host "RESULT ${label}: $ok passed, $no failed, $skip skipped"
           }
           switch ('${{ matrix.what }}') {
             'count' { go test -count=1 -v -run 'TestGapOfReplacing' ./internal/agent; exit $LASTEXITCODE }
             'login before' {
               git checkout -q 72f9841; git log --oneline -1
-              $out = go test ./internal/agent -v -run '^TestOwnLoginWithoutContact$' -count=100 -timeout 60m 2>&1; Tally $out '72f9841 TestOwnLoginWithoutContact'; exit 0 }
+              $out = go test ./internal/agent -v -run '^(TestOwnLoginWithoutContact|TestOwnLoginRenewedByTheServer)$' -count=100 -timeout 60m 2>&1; Tally $out '72f9841 both logins'; exit 0 }
             'login after' {
               git checkout -q eaa30bc; git log --oneline -1
-              $out = go test ./internal/agent -v -run '^TestOwnLoginWithoutContact$' -count=100 -timeout 60m 2>&1; $code = $LASTEXITCODE; Tally $out 'eaa30bc TestOwnLoginWithoutContact'; exit $code }
+              $out = go test ./internal/agent -v -run '^(TestOwnLoginWithoutContact|TestOwnLoginRenewedByTheServer)$' -count=100 -timeout 60m 2>&1; $code = $LASTEXITCODE; Tally $out 'eaa30bc both logins'; exit $code }
             'others after' {
               git checkout -q eaa30bc; git log --oneline -1
               $out = go test ./internal/agent -v -count=20 -timeout 60m -run '^(TestReplacedFileIsNeverGone|TestFailedReplaceLeavesTheOldFile|TestReplaceFile|TestAccessDuringHosting|TestWindowsPrivateDACL|TestWindowsReplaceWithOpenReader|TestWindowsReplaceKeepsLateSave|TestPrivatePublish|TestHardenPrivatePath|TestUpdateFileInUse|TestUpdateRecordIsNeverGone|TestLostLoginGoesBack|TestPersonSignsInAfterAConflict)$' 2>&1; $code = $LASTEXITCODE
-              $out | Select-String -Pattern '^--- ' | ForEach-Object { ($_.Line -replace ' \(.*', '') } | Group-Object | ForEach-Object { Write-Host "$($_.Count) x $($_.Name)" }
               Tally $out 'eaa30bc others'; exit $code }
             'all after' {
               git checkout -q eaa30bc; git log --oneline -1

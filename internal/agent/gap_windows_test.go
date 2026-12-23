@@ -15,7 +15,8 @@ import (
 // without reading again. Only counts.
 func TestGapOfReplacing(t *testing.T) {
 	for name, publish := range map[string]func(string, string) error{
-		"moveOver (POSIX rename)": moveOver,
+		"moveOver (POSIX rename)":       moveOver,
+		"replaceFile, as for auth.json": func(src, dst string) error { return replaceFile(src, dst, nil) },
 		"MoveFileEx": func(src, dst string) error {
 			from, _ := windows.UTF16PtrFromString(src)
 			to, _ := windows.UTF16PtrFromString(dst)
@@ -23,7 +24,7 @@ func TestGapOfReplacing(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			p := filepath.Join(t.TempDir(), "update-handoff.json")
+			p := filepath.Join(t.TempDir(), "auth.json")
 			if err := publishFile(p, []byte("x"), 0600, publish); err != nil {
 				t.Fatal(err)
 			}
