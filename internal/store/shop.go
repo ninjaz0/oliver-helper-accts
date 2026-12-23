@@ -406,6 +406,13 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 	if v := in.terms; v != nil {
 		p = Product{ID: in.ProductID, Name: v.name, Price: in.Price, Effect: v.effect, Plan: v.plan, Days: v.days, RebateBP: v.rebateBP}
 		groupID, groupName = v.groupID, v.groupName
+		// Another payment may have used up the limit since checkout.
+		if err = tx.QueryRow(`SELECT max_per_user FROM shop_products WHERE id=?`, p.ID).Scan(&p.MaxPerUser); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return Order{}, false, fmt.Errorf("%w: 商品不存在", ErrNotFound)
+			}
+			return Order{}, false, err
+		}
 	} else {
 		if p, err = scanProduct(tx.QueryRow(`SELECT `+productColumns+` FROM shop_products p WHERE p.id=? AND p.listed=1`, in.ProductID)); err != nil {
 			return Order{}, false, err
@@ -452,6 +459,9 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 		if err = renewableTx(tx, in.ParentID, tenant, p.Plan, in.paid, now); err != nil {
 			return Order{}, false, err
 		}
+		if kind != UserKindExclusive {
+			return Order{}, false, conflict("kind_conflict", "用户类型已变更，不能续费")
+		}
 	}
 	w, err := walletTx(tx, tenant)
 	if err != nil {
@@ -467,7 +477,7 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 		return Order{}, false, conflict("insufficient_balance", fmt.Sprintf("余额不足，还差 %s 元", Yuan(o.Cash-w.Cash)))
 	}
 	if _, err = tx.Exec(`INSERT INTO shop_orders(id,tenant_id,product_id,name,effect,plan,days,rebate_bp,group_id,group_name,cash,bonus,status,parent_id,paid_at,idem)
- VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)`, o.ID, tenant, p.ID, p.Name, p.Effect, p.Plan, p.Days, o.rebateBP, groupID, groupName, o.Cash, o.Bonus, in.ParentID, now, in.Idem); err != nil {
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)`, o.ID, tenant, p.ID, p.Name, p.Effect, p.Plan, p.Days, o.rebateBP, groupID, groupName, o.Cash, o.Bonus, in.ParentID, cmp.Or(in.paid, now), in.Idem); err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint failed: shop_orders.parent_id") {
 			err = errRenewalExists
 		}
@@ -603,7 +613,11 @@ func (s *Store) completePurchaseTx(tx *sql.Tx, o Order, now int64) error {
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(`INSERT INTO rebates(order_id,tenant_id,amount,due_at,status) SELECT ?,invited_by,?,?,'pending' FROM tenants WHERE id=? AND invited_by<>''`, o.ID, amount, now+set.RebateDays*86400, o.TenantID)
+	// Reuse a premature rebate voided during upgrade. A rebate already paid
+	// under the old rules must never be issued twice.
+	_, err = tx.Exec(`INSERT INTO rebates(order_id,tenant_id,amount,due_at,status) SELECT ?,invited_by,?,?,'pending' FROM tenants WHERE id=? AND invited_by<>''
+ ON CONFLICT(order_id) DO UPDATE SET tenant_id=excluded.tenant_id,amount=excluded.amount,due_at=excluded.due_at,status='pending'
+ WHERE rebates.status='void'`, o.ID, amount, now+set.RebateDays*86400, o.TenantID)
 	return err
 }
 
@@ -678,6 +692,9 @@ func (s *Store) cancelOrderTx(tx *sql.Tx, o Order, note, actor string, now int64
 		return err
 	}
 	if _, err := moveWalletTx(tx, walletMove{tenant: o.TenantID, kind: "order_refund", ref: o.ID, note: "订单取消", actor: actor, cash: o.Cash, bonus: o.Bonus}, now); err != nil {
+		return err
+	}
+	if err := reviseRebateTx(tx, o.ID, actor, now); err != nil {
 		return err
 	}
 	if err := orderEventTx(tx, o.ID, OrderCancelled, actor, note, now); err != nil {

@@ -163,7 +163,7 @@ user_kind,exclusive_auto_switch,access_mode,single_account_id,current_account_id
 swap_daily_limit,is_admin,invited_by,invite_code,price_group,temp_password_until,enc_totp,totp_ready,totp_last,created_at`
 
 func (s *Store) upgrade060(tx *sql.Tx) error {
-	if err := s.dropDoubleRenewals(tx, s.now().Unix()); err != nil {
+	if err := s.checkQueuedRenewals(tx, s.now().Unix()); err != nil {
 		return err
 	}
 	var purchases bool
@@ -212,6 +212,13 @@ func (s *Store) upgrade060(tx *sql.Tx) error {
 	}
 	now := s.now().Unix()
 	if err := s.migrateExclusiveAuto(tx, now); err != nil {
+		return err
+	}
+	// Older servers left purchases waiting even after a refund was requested.
+	// A refused refund restores the balance, never the purchase.
+	if _, err := tx.Exec(`UPDATE topup_purchases SET status='failed',reason='这笔充值已申请退款'
+ WHERE status='waiting' AND (topup_no IN (SELECT no FROM topups WHERE status IN ('refunding','refunded'))
+ OR topup_no IN (SELECT ref FROM wallet_entries WHERE kind='topup_refund'))`); err != nil {
 		return err
 	}
 	// What the open payments are for, as far as the product is still the same.
@@ -268,21 +275,29 @@ func (s *Store) endCommandLineDevices(tx *sql.Tx, now int64) error {
 	return err
 }
 
-// An order can have one renewal that waits. Earlier servers delivered renewals
-// at once, so there should be none at all. Should there be several, the first
-// one stays and the money for the others goes back.
-func (s *Store) dropDoubleRenewals(tx *sql.Tx, now int64) error {
-	rows, err := tx.Query(`SELECT id,tenant_id,name,cash,bonus FROM shop_orders o WHERE status='queued' AND parent_id<>''
- AND EXISTS(SELECT 1 FROM shop_orders f WHERE f.parent_id=o.parent_id AND f.status='queued' AND (f.paid_at,f.seq)<(o.paid_at,o.seq)) ORDER BY seq`)
+// Older servers normally left no queued renewals. Only the earliest one
+// with a matching parent can survive. A dangling reference would otherwise
+// block the queue, or displace a later valid payment for the same order.
+func (s *Store) checkQueuedRenewals(tx *sql.Tx, now int64) error {
+	rows, err := tx.Query(`SELECT o.id,o.tenant_id,o.name,o.cash-o.refunded_cash,o.bonus-o.refunded_bonus,o.parent_id,p.id IS NOT NULL
+ FROM shop_orders o LEFT JOIN shop_orders p ON p.id=o.parent_id AND p.tenant_id=o.tenant_id AND p.plan=o.plan
+ AND p.effect='exclusive' AND p.status IN ('active','aftersale','ended')
+ WHERE o.status='queued' AND o.effect='exclusive_renew' ORDER BY o.paid_at,o.seq`)
 	if err != nil {
 		return err
 	}
+	seen := make(map[string]bool)
 	var extra []Order
 	for rows.Next() {
 		var o Order
-		if err = rows.Scan(&o.ID, &o.TenantID, &o.Name, &o.Cash, &o.Bonus); err != nil {
+		var valid bool
+		if err = rows.Scan(&o.ID, &o.TenantID, &o.Name, &o.Cash, &o.Bonus, &o.ParentID, &valid); err != nil {
 			rows.Close()
 			return err
+		}
+		if valid && !seen[o.ParentID] {
+			seen[o.ParentID] = true
+			continue
 		}
 		extra = append(extra, o)
 	}
@@ -290,11 +305,15 @@ func (s *Store) dropDoubleRenewals(tx *sql.Tx, now int64) error {
 		return err
 	}
 	for _, o := range extra {
-		if err = s.cancelOrderTx(tx, o, "同一订单重复续费，已取消并全额退回余额", "upgrade-0.7.0", now); err != nil {
+		if err = s.cancelOrderTx(tx, o, "重复续费或原订单不匹配，已取消并退回余额", "upgrade-0.7.0", now); err != nil {
 			return err
 		}
 	}
-	return nil
+	// A partially applied old renewal can already have a pending rebate.
+	// Start its seven days only when the retained order actually takes effect.
+	_, err = tx.Exec(`UPDATE rebates SET status='void',amount=0 WHERE status='pending'
+ AND order_id IN (SELECT id FROM shop_orders WHERE effect='exclusive_renew' AND status='queued')`)
+	return err
 }
 
 // Every card is sold for 28 days now. A product with another term leaves the
