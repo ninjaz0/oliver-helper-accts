@@ -309,6 +309,7 @@ func (in installer) recoverUpdate(app string, build int) (updateStart, error) {
 			n.Refused = append(n.Refused, r.Build)
 		}
 		n.Last = outcome(*r, "undone", r.Reason)
+		agent.RemoveOldStages(app) // nobody tries that one again
 		return updateStart{service: r.RestoreService}, errors.Join(n.Save(in.dir), agent.ClearUpdateRecord(in.dir))
 	}
 	if build != r.Build {

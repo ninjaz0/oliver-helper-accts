@@ -354,6 +354,11 @@ func TestInstallerGoesBack(t *testing.T) {
 			if r, err := agent.ReadUpdateRecord(f.dir); r != nil || err != nil {
 				t.Fatal(r, err)
 			}
+			// On Windows, a virus scanner may still look at it. The next update
+			// takes it away then.
+			if _, err := os.Stat(agent.StagePath(f.app, 701)); runtime.GOOS != "windows" && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("the program that does not work is still there", err)
+			}
 		})
 	}
 }
