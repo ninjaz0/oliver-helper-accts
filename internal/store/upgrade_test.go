@@ -7,15 +7,20 @@ import (
 	"maps"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
-// Made with the code of the tag v0.6.0, the last version before 0.7.0.
-//
-//go:embed testdata/schema-0.6.0.sql
-var schema060 string
+// Made with the code of the tag v0.6.0, and with that of 55f5a52 on the main
+// branch, which is what ran last before 0.7.0.
+var (
+	//go:embed testdata/schema-0.6.0.sql
+	schema060 string
+	//go:embed testdata/schema-55f5a52.sql
+	schema060Purchases string
+)
 
 // columns lists what each table of a database has. The order may differ.
 func columns(t *testing.T, db *sql.DB) map[string][]string {
@@ -53,6 +58,15 @@ func objects(t *testing.T, db *sql.DB) (out []string) {
 // computers, faults and the quota checks of cards, releases of the client. In
 // whatever order they come, the result is what a new server has.
 func TestUpgradeFrom060(t *testing.T) {
+	if !strings.Contains(schema060Purchases, "topup_purchases") {
+		t.Fatal("the wrong schema")
+	}
+	for name, schema := range map[string]string{"v0.6.0": schema060, "55f5a52": schema060Purchases} {
+		t.Run(name, func(t *testing.T) { upgradeFrom(t, schema) })
+	}
+}
+
+func upgradeFrom(t *testing.T, schema string) {
 	v, err := vault.New(make([]byte, 32))
 	exclusiveOK(t, err)
 	check, err := v.KeyCheckToken()
@@ -60,7 +74,7 @@ func TestUpgradeFrom060(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "accts.db")
 	raw, err := sql.Open("sqlite", path)
 	exclusiveOK(t, err)
-	for _, q := range []string{schema060,
+	for _, q := range []string{schema,
 		`INSERT INTO meta(key,value) VALUES('tenant_pool_expiry_migrated_v1','1')`,
 		`INSERT INTO tenants(id,name,username,key_hash,user_kind,exclusive_auto_switch,created_at) VALUES('u','小王','wang','h','exclusive',1,100)`,
 		`INSERT INTO devices(id,tenant_id,name,os,created_at) VALUES('d','u','Mac','darwin',100)`,

@@ -36,7 +36,7 @@
 | 签名不对、文件缺失或损坏的版本不会推给任何人 | `TestBrokenReleaseIsNeverAskedFor` |
 | 内测用户先收到，取消后不退回也不锁定 | `TestInsidersGetReleasesFirst` |
 | 转为正式版要两个系统都成功 | `TestReleaseIsPromotedOnceItWorkedEverywhere` |
-| 0.6.0 的数据库升级后和新建的一致 | `TestUpgradeFrom060` |
+| v0.6.0 和 main 的 55f5a52 建的数据库，升级后和新建的一致 | `TestUpgradeFrom060` |
 
 ## 过程中发现并修好的问题
 
