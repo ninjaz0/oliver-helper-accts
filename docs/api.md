@@ -23,13 +23,14 @@
   - 租户可设置 `isAdmin`（「同时具备平台管理员权限」）。该账号通过 `POST /api/auth/login`（`username + password`）登录时获得 `role: "platform"` 会话，并记录其本人 `tenantId`。
   - `POST /api/auth/login` 与 `GET /api/auth/me` 返回 `{ok, role, tenantId, tenantName, selfTenantId, actor}`。平台会话下 `tenantId` 仅标识管理员本人账号（管理密钥登录时为 `""`），不限制数据范围。`GET /api/state` 的 `tenantId` / `tenantName` 同理。
   - 撤销 `isAdmin`、修改密码或暂停该租户会立即使其全部网页会话失效。
+  - 租户可设置 `insider`（「内测用户」），创建和 `PATCH /api/tenants/{id}` 都接受，省略表示不改。改动需要最近验证过身份，并写入审计 `tenant.insider`。只有管理员的列表里能看到这一项。
   - `POST /agent/v1/login`（桌面客户端设备登录）始终按普通租户授权，`isAdmin` 永不赋予设备任何管理权限。
 - **公开健康检查** `GET /healthz` 返回 `{ok, usageEnabled, usageHealthy, usageError}`。只有主库探测失败才返回 503 和 `ok:false`。用量库不可用、探测忙或超时（250 ms）时，主库正常仍返回 200，`usageHealthy:false`。采集已启用或有用量库时，失败原因显示「用量库不可用」。采集关闭且未连接用量库时原因留空。
 - **客户端发布（公开只读）**
   - `GET /api/releases/latest` 校验当前清单及全部引用文件的大小与 SHA-256 后返回 JSON。字段含 `version, build, publishedAt, notes`，可选 `minVersion, dmg, windows.{amd64,arm64}, macos.{files,deltas}`。安装包含 `filename, url, sha256, size`。网页按文件名固定同源下载地址。
   - `GET /downloads/latest.dmg`、`GET /downloads/latest-windows-amd64`、`GET /downloads/latest-windows-arm64` 分别提供当前 DMG、Windows x64、ARM64 包。别名只校验所选文件，附件使用实际文件名。清单和别名均为 `no-cache`。
   - `GET /downloads/{filename}` 支持 DMG、ZIP、EXE、MSI，另有 `GET /downloads/files/{sha256}.gz` 和 `GET /downloads/deltas/{id}.oad`。文件支持 Range 和基于 SHA-256 的 ETag。带摘要且经核验的固定地址可缓存一年（`immutable`）。旧文件保留时仍能按原地址下载。
-  - `GET /api/releases/policy` 返回未登录电脑要用的构建号，`GET /api/releases/signed/{build}` 原样返回签过名的发布信息。推送、试用和停用旧版见 [auto-update](auto-update/README.md#4-服务器)。
+  - `GET /api/releases/policy` 返回未登录电脑要用的构建号，`GET /api/releases/signed/{build}` 原样返回签过名的发布信息。推送、内测和停用旧版见 [auto-update](auto-update/README.md#4-服务器)。
   - 未发布、缺少所选架构或请求不存在的历史文件返回 404。清单无效、超限或被校验的清单文件缺失、损坏返回 503 和 `Retry-After: 60`。错误响应为 `no-store`。
 - **视觉与设计要求**：
   - 使用简体中文，品牌标识由深色底上的白环、蓝点（见 `assets/icon.svg` / `web/favicon.svg`）和 `Oliver ACCTS` 字标组成。

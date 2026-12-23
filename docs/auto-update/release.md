@@ -8,7 +8,7 @@
 |---|---|
 | 构建前 | 用户已按 [keys.md](keys.md) 生成两把密钥，`internal/update/release_keys.txt` 已提交。`go run ./cmd/accts-sign keys` 应列出 `main` 和 `backup` |
 | 构建 | `build-macos.sh`、`build-windows.sh` 没有公钥会直接失败。不要设置 `ACCTS_LOCAL_BUILD` |
-| 打包 | `accts-release` 加 `-self-update`。它会检查每个程序里确实有这两把公钥，并写出 `release/release-700.json` |
+| 打包 | `accts-release` 加 `-self-update`。它会检查每个程序里确实有这两把公钥，Windows 程序用的是去掉标记的 Wails（只有 `build-windows.sh` 会这样构建），并写出 `release/release-700.json` |
 | 签名 | 由用户本人在终端运行（见下）。得到 `release/signed/700.json` |
 | 核对 | `go run ./cmd/accts-sign verify -dir "$OUT/release"`，末行「签名和文件都正确」 |
 | 上传 | `signed/` 和 `release-700.json` 随发布目录一起上传。`signed/` 不能通过 `/downloads/` 访问 |
@@ -50,7 +50,7 @@ python3 -I carry_signed.py <备份出来的 accts.db> <线上 releases 目录> <
 2. 新版本不能直接从很旧的版本升级时，加 `-min-build <构建号>`。更旧的客户端会提示手动安装。
 3. 演练：从上一版更新到新版，再确认上一版能读新版写过的数据（[3.3](README.md#33-替换看护换回)）。
 4. **发布目录要保留还在用的旧版本。** 切换会整个替换 `releases/`。切换脚本在替换之前运行下面的检查，失败就停止，见[切换前的检查](#切换前的检查)。
-5. 上线后在管理后台先推给试用用户。Mac 和 Windows 各有一台成功后，再推给所有人，观察一小时。
+5. 上线后在管理后台推送测试版给内测用户。Mac 和 Windows 各有一台成功后，点「转为正式版」推给所有人，观察一小时。
 
 ## 回退
 
