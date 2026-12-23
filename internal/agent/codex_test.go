@@ -534,3 +534,61 @@ func TestDetectAppInfoCachesProbeButNotHomes(t *testing.T) {
 	}
 	wantFile(t, log, "--version\n--version\n")
 }
+
+func TestRestorePinsOriginalUntilConsumed(t *testing.T) {
+	for _, when := range []string{"preparing", "managed", "wrong backup", "new login", "new backup"} {
+		t.Run(when, func(t *testing.T) {
+			w := testWriter(t)
+			h := w.PrimaryHome()
+			auth, backup := filepath.Join(h, "auth.json"), filepath.Join(w.homeStashDir(h), "auth.json.bak")
+			writeTestFile(t, auth, personalLogin)
+			applyTestGrant(t, w, "g", "share")
+			const other = `{"OPENAI_API_KEY":"other"}`
+			switch when {
+			case "preparing", "managed", "wrong backup":
+				phase := when
+				if when == "wrong backup" {
+					phase = phaseRestoring
+					writeTestFile(t, backup, other)
+				}
+				m, err := ReadMarker(h)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := m.write(h, phase); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(auth); err != nil {
+					t.Fatal(err)
+				}
+			case "new login", "new backup":
+				w.beforeWrite = func(p string) error {
+					if p == backup {
+						if when == "new login" {
+							writeTestFile(t, auth, other)
+						} else {
+							writeTestFile(t, backup, other)
+						}
+					}
+					return nil
+				}
+			}
+			if _, err := w.WipeAndRestore(); err == nil {
+				t.Error("consumed an unverified backup")
+			}
+			switch when {
+			case "new login":
+				wantFile(t, auth, other)
+			case "new backup":
+				wantFile(t, auth, personalLogin)
+			default:
+				wantAbsent(t, auth)
+			}
+			if when == "new backup" || when == "wrong backup" {
+				wantFile(t, backup, other)
+			} else {
+				wantFile(t, backup, personalLogin)
+			}
+		})
+	}
+}

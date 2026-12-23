@@ -490,6 +490,14 @@ func (w *CodexWriter) restoreHomeWithConfig(home string, m *ManagedMarker, confi
 	if err != nil {
 		return false, err
 	}
+	// Direct restores and lifecycle recovery must agree. A missing file
+	// outside a recorded restore might be an intentional sign-out.
+	if live == nil && saved != nil && (m.Version != 1 || m.Phase != phaseRestoring || optionalSHA(saved) != m.OriginalAuthSHA) {
+		return false, errors.New(changedLogin)
+	}
+	if config != nil && m.Version == 1 && optionalSHA(saved) != m.OriginalAuthSHA && !(saved == nil && optionalSHA(live) == m.OriginalAuthSHA) {
+		return false, errors.New(changedLogin)
+	}
 	alreadyRestored := saved != nil && live != nil && bytes.Equal(live, saved)
 	owned := live != nil && m.ownsAuth(live)
 	// After consuming a backup we expect a non-managed login on retry and
@@ -549,7 +557,9 @@ func (w *CodexWriter) restoreHomeWithConfig(home string, m *ManagedMarker, confi
 			}
 		}
 		restored = true
-		if err := w.change(backup, nil, false); err != nil {
+		if err := w.changeChecked(backup, saved, nil, false, func() error {
+			return checkUnchanged(authPath, saved)
+		}); err != nil {
 			return restored, err
 		}
 	case owned:
