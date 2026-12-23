@@ -1297,6 +1297,7 @@ func TestTenantPoolExpiryHTTPLifecycle(t *testing.T) {
 			"name": "Gateway", "status": "active", "maxDevices": 3, "pools": pools,
 		}, 200)
 	}
+	do(admin, http.MethodPatch, "/api/tenants/"+tenantID, map[string]any{"name": "Gateway", "maxDevices": 3, "poolIds": []string{poolID}}, 400)
 	patchPools([]map[string]any{{"poolId": poolID, "expiresAt": until.Format(time.RFC3339)}})
 
 	st = do(tenant, http.MethodGet, "/api/state", nil, 200)
@@ -1305,7 +1306,7 @@ func TestTenantPoolExpiryHTTPLifecycle(t *testing.T) {
 		t.Fatalf("tenant view must hide the AT clock and show pool availability: %+v", acc)
 	}
 	tp := first(first(st, "tenants"), "pools")
-	if tp["poolName"] != "Plus" || tp["expired"] != false || tp["expiresAt"] != until.Format(time.RFC3339) || first(st, "tenants")["expiresAt"] != "" {
+	if tp["poolName"] != "Plus" || tp["expired"] != false || tp["expiresAt"] != until.Format(time.RFC3339) || first(st, "tenants")["expiresAt"] != nil {
 		t.Fatalf("tenant pool binding: %+v", tp)
 	}
 	// Accounts sort by creation second, so look this one up by id.
@@ -1346,7 +1347,11 @@ func TestTenantPoolExpiryHTTPLifecycle(t *testing.T) {
 	}
 
 	// Unbinding the pool reclaims the grant at once, but the tenant keeps its session.
-	patchPools([]map[string]any{})
+	preview := do(admin, http.MethodGet, "/api/tenants/"+tenantID+"/pools/"+poolID+"/unbind-preview", nil, 200)
+	do(admin, http.MethodPatch, "/api/tenants/"+tenantID, map[string]any{
+		"name": "Gateway", "status": "active", "maxDevices": 3, "pools": []any{},
+		"unbindDigests": map[string]any{poolID: preview["impactDigest"]},
+	}, 200)
 	wipe := readUntil(conn, func(m hub.ServerMessage) bool { return m.Type == "wipe" })
 	if wipe.GrantID != grantID {
 		t.Fatalf("reclaim wipe: %+v", wipe)

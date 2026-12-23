@@ -63,14 +63,17 @@ func TestPoolDeleteConfirmationAndVersion(t *testing.T) {
 	}
 	tenant := e.tenantSession(t, e.tenant)
 	e.web(t, tenant, "GET", path+"/delete-preview", 403)
-	controlRequest(t, e.gatewayFixture, "admin-session", "PATCH", path, map[string]any{"name": "preview", "expectedVersion": num(preview["version"]) + 1}, 409)
+	for _, body := range []map[string]any{{"name": "preview"}, {"name": "preview", "expectedVersion": 1}, {"name": "preview", "expectedDigest": preview["impactDigest"]}} {
+		controlRequest(t, e.gatewayFixture, "admin-session", "PATCH", path, body, 400)
+	}
+	controlRequest(t, e.gatewayFixture, "admin-session", "PATCH", path, map[string]any{"name": "preview", "expectedDigest": preview["impactDigest"], "expectedVersion": num(preview["version"]) + 1}, 409)
 	for _, query := range []string{"", "?expectedDigest=stale"} {
 		out := controlRequest(t, e.gatewayFixture, "admin-session", "DELETE", path+query, nil, 409)
 		if out["code"] != "pool_impact_confirm_required" || out["impact"] == nil {
 			t.Fatal(out)
 		}
 	}
-	out := controlRequest(t, e.gatewayFixture, "admin-session", "DELETE", path, map[string]any{"expectedDigest": preview["impactDigest"]}, 200)
+	out := controlRequest(t, e.gatewayFixture, "admin-session", "DELETE", path+"?expectedDigest="+preview["impactDigest"].(string), nil, 200)
 	if out["ok"] != true || out["impact"] == nil {
 		t.Fatal(out)
 	}
@@ -88,6 +91,7 @@ func TestTenantUnbindWithReviewedImpact(t *testing.T) {
 	}
 	preview := "/api/tenants/" + e.tenant + "/pools/" + p + "/unbind-preview"
 	digest := e.call(t, preview, nil, 200)["impactDigest"]
+	controlRequest(t, e.gatewayFixture, "admin-session", "PATCH", "/api/tenants/"+e.tenant, map[string]any{"name": "UsageT1", "maxDevices": 5, "pools": []any{}}, 409)
 	edit := map[string]any{"name": "UsageT1", "maxDevices": 5, "pools": []any{}, "unbindDigests": map[string]any{p: digest}}
 	controlRequest(t, e.gatewayFixture, "admin-session", "PATCH", "/api/tenants/"+e.tenant, edit, 200)
 	e.call(t, preview, nil, 404)

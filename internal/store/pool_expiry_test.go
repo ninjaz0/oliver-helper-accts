@@ -164,8 +164,8 @@ func TestTenantWithoutValidPoolsStillSignsInAndBindsDevices(t *testing.T) {
 		if len(snap.Accounts) != 0 || len(snap.Pools) != 0 || len(snap.Tenants) != 1 || len(snap.Tenants[0].PoolIDs) != 0 {
 			t.Fatalf("%s: expired pools must hide accounts: accounts=%d pools=%d tenant=%+v", tc.name, len(snap.Accounts), len(snap.Pools), snap.Tenants)
 		}
-		if len(snap.Devices) != 2 || snap.Tenants[0].ExpiresAt != "" {
-			t.Fatalf("%s: devices must stay visible and tenant has no expiry: devices=%d expiresAt=%q (%s)", tc.name, len(snap.Devices), snap.Tenants[0].ExpiresAt, devCode)
+		if len(snap.Devices) != 2 {
+			t.Fatalf("%s: devices must stay visible: devices=%d (%s)", tc.name, len(snap.Devices), devCode)
 		}
 	}
 	snap, err := f.st.BuildSnapshot("tenant", lapsed, "", nil)

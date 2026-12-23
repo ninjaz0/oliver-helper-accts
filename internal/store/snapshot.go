@@ -58,8 +58,6 @@ type TenantSnapshot struct {
 	MaxDevices          int    `json:"maxDevices"`
 	MaxSharedGrants     int    `json:"maxSharedGrants"`
 	MaxLeases           int    `json:"maxLeases"`
-	// ExpiresAt is always "": tenants never expire, see Pools for per-pool expiry.
-	ExpiresAt string `json:"expiresAt"`
 	// PoolIDs lists only the currently unexpired pools.
 	PoolIDs []string `json:"poolIds"`
 	// Pools lists every bound pool including expired ones.

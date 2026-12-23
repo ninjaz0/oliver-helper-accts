@@ -76,7 +76,7 @@ func TestManagedSwapEndpointsAgentPortalAndAdmin(t *testing.T) {
 	pool := f.call(t, "/api/pools", map[string]any{"name": "managed", "accountIds": []string{a, b}, "showActiveUsers": false}, 200)["id"].(string)
 	tenantID := f.device.TenantID
 	req := httptest.NewRequest(http.MethodPatch, "/api/tenants/"+tenantID, strings.NewReader(fmt.Sprintf(
-		`{"name":"Gateway","status":"active","maxDevices":3,"poolIds":[%q],"accessMode":"pool_managed","swapPolicy":"manual"}`, pool)))
+		`{"name":"Gateway","status":"active","maxDevices":3,"pools":[{"poolId":%q}],"accessMode":"pool_managed","swapPolicy":"manual"}`, pool)))
 	req.Header.Set("Content-Type", "application/json")
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "admin-session"})
 	w := httptest.NewRecorder()
@@ -225,13 +225,13 @@ func TestReviewRegressionsReleaseGuardsAndExpiredManagedSwapState(t *testing.T) 
 			t.Fatalf("patch tenant: %d %s", w.Code, w.Body.String())
 		}
 	}
-	patchTenant(fmt.Sprintf(`{"name":"Gateway","status":"active","maxDevices":3,"poolIds":[%q],"accessMode":"pool_free"}`, pool))
+	patchTenant(fmt.Sprintf(`{"name":"Gateway","status":"active","maxDevices":3,"pools":[{"poolId":%q}],"accessMode":"pool_free"}`, pool))
 	gr := f.asTenant(t, tenantID, http.MethodPost, "/api/grants", map[string]any{"accountId": a, "deviceId": f.device.ID, "minutes": 30}, 200)
 	gid := gr["id"].(string)
 	f.asTenant(t, tenantID, http.MethodPost, "/api/grants/"+gid+"/release", map[string]any{"force": true}, 403)
 
 	// 2. pool_managed tenant cannot release grants manually and cannot switch to a different account.
-	patchTenant(fmt.Sprintf(`{"name":"Gateway","status":"active","maxDevices":3,"poolIds":[%q],"accessMode":"pool_managed","swapPolicy":"manual"}`, pool))
+	patchTenant(fmt.Sprintf(`{"name":"Gateway","status":"active","maxDevices":3,"pools":[{"poolId":%q}],"accessMode":"pool_managed","swapPolicy":"manual"}`, pool))
 	if _, err := f.coord.EnsureTenantDeviceAutoGrant(t.Context(), f.device.ID); err != nil {
 		t.Fatal(err)
 	}

@@ -16,7 +16,7 @@
   - 收到 `401` 时自动切回对应登录界面并提示会话已过期。
   - 时间默认使用 RFC3339 UTC 字符串。用量、额度、预演和反馈的数字时间见各接口。部分错误额外返回 `code`，应按该字段处理冲突。批量操作还需检查逐项结果。
 - **双端入口**：
-  - **用户门户**：`/`（`web/index.html` + `portal.js` / `portal.css`，租户客户自助查看配额、管理本租户设备、查看当前授权/租约、发起归还、下载客户端）。`/portal`、`/portal/` 302 跳转到 `/`。
+  - **用户门户**：`/`（`web/index.html` + `portal.js` / `portal.css`，租户客户自助查看配额、管理本租户设备、查看当前授权/租约、发起归还、下载客户端）。
   - **管理控制台**：`/admin/`（`web/admin/index.html` + `admin/app.js`；`/admin` 302 跳转到 `/admin/`）。登录方式：管理密钥，或 `is_admin` 账号的账号密码。
   - 共享静态资源位于根路径：`/styles.css`、`/api.js`、`/format.js`、`/favicon.svg`。
 - **管理员双身份**：
@@ -107,7 +107,6 @@
       "maxDevices": 10,
       "maxSharedGrants": 10,
       "maxLeases": 2,
-      "expiresAt": "",
       "poolIds": ["pool_xxx"],
       "pools": [
         { "poolId": "pool_xxx", "poolName": "Plus 共享池", "expiresAt": "2027-01-20T15:59:59Z", "expired": false },
@@ -241,7 +240,6 @@
 > 注意：`quota` 字段如果从未探测过，为 `null`；前端展示为“未探测”。`accounts` 在租户视角下不会暴露 `proxyUrl` 和非本租户账号池的账号。
 >
 > 号池有效期字段：
-> - `tenants[].expiresAt` 固定为 `""`（租户本身不再有有效期，保留字段仅为兼容）。
 > - `tenants[].pools` 列出该租户绑定的全部号池（含已过期，`expired: true`），`expiresAt` 为该「租户 × 号池」的到期时间，`""` 表示永久。到期后绑定不会被删除，管理员修改日期即可续期。
 > - `tenants[].poolIds` 仅包含当前**未过期**的号池 ID。
 > - 租户视角下 `accounts` 按访问模式展示，自选号池只含有效池内账号，固定单号和托管模式只展示当前目标，`poolIds` 只含有效号池，`atExpiresAt` 恒为 `""`（不向客户暴露内部 AT 轮换时间）；`availableUntil` 为覆盖该账号的有效号池中最晚的到期时间（任一覆盖号池为永久则为 `""`）。平台视角保留 `atExpiresAt`，`availableUntil` 为 `""`。顶层 `pools` 在平台视角列出全部号池，自选号池用户只看到有效号池，固定单号和托管用户得到空数组。
@@ -470,13 +468,12 @@
 - **`POST /api/tenants`**
   - 请求：`{"name": "Acme 研发组", "username": "acme", "password": "至少 6 位", "planName": "Team Pro", "maxDevices": 10, "pools": [{"poolId": "pool_xxx", "expiresAt": "2027-01-20T15:59:59Z"}, {"poolId": "pool_yyy", "expiresAt": ""}]}`（`username` 与 `password` 必填；不设 A/B 授权数量上限）
     - `pools[].expiresAt`：该号池对该租户的到期时间，RFC3339 或 `YYYY-MM-DD`（按 UTC 当天 23:59:59），空字符串表示永久。管理控制台按浏览器本地时区取所选日期的 23:59:59 再转成 RFC3339 提交。
-    - 兼容旧请求：只传 `poolIds` 时，新增号池为永久、保留号池沿用原到期时间。租户本身没有有效期，旧的 `expiresAt` 字段会被忽略。
   - 响应 `200`：`{"id": "ten_xxx"}`
 - **`PATCH /api/tenants/{id}`**
   - 请求：`{"name": "...", "username": "...", "password": "留空不修改", "status": "active"|"suspended", "planName": "...", "maxDevices": 10, "pools": [{"poolId": "pool_xxx", "expiresAt": "..."}]}`
   - 管理员停用本人或撤销本人管理员权限返回 409 `self_lockout`。
-  - 可选 `unbindDigests` 以号池 ID 为键、解绑预演的 `impactDigest` 为值。任一影响已变化，或实际解绑的号池未经预演（例如他人刚新增的绑定）时，整个请求不生效，返回 409 `pool_impact_conflict` 和最新 `impact`。省略时不校验，没有解绑时传空对象。
-  - `pools` 会整体替换该租户的号池绑定（未出现的号池解除绑定）；`pools` 与 `poolIds` 都省略时保持绑定不变。
+  - 解绑时提交的 `unbindDigests` 以号池 ID 为键、解绑预演的 `impactDigest` 为值。任一影响已变化，或实际解绑的号池未经预演（例如他人刚新增的绑定）时，整个请求不生效，返回 409 `pool_impact_conflict` 和最新 `impact`。没有解绑时可传空对象。
+  - `pools` 会整体替换该租户的号池绑定（未出现的号池解除绑定）；省略 `pools` 时保持绑定不变。
   - 响应 `200`：`{"ok": true}`（修改密码会立即吊销该租户全部浏览器会话；已配置的登录账号不可清空）
   - 保存后立即对账：跟随号池到期的授权同步新到期时间（续期顺延、改永久变为永久、缩短压低），自定义时长授权只会被压低到号池到期时间，并向在线设备推送新的截止时间；已无任何有效号池覆盖的授权立即收回（下发 `wipe`，旧租约进入两阶段归还 `returning`）。
 - 号池到期、取消租户绑定、从号池移除账号（`PATCH /api/pools/{id}` 或 `PATCH /api/accounts/{id}` 的 `poolIds`）、删除号池（`DELETE /api/pools/{id}`）都会触发同样的对账与收回。平台管理员跨池直派的授权（`viaPool: false`）不受号池变更影响。
@@ -498,8 +495,8 @@
 
 预演直接返回 `poolId, version, action, impactDigest`，解绑另含 `tenantId`。`removedAccountIds, bindings, enforceRules` 列出移除的账号、绑定和执行中规则。`active, standby, lease, shortened` 分列受影响的活动授权、待命授权、租约及期限缩短的授权。这里的 `expiresAt, endsAt, newEndsAt` 使用 Unix 秒。
 
-- 修改号池时，把预演的 `version` 和 `impactDigest` 分别作为 `expectedVersion` 和 `expectedDigest` 随相同成员列表提交。仅传一个时服务端补取另一个，两者都省略走兼容写入。版本冲突返回 409 `pool_version`。
-- 删除时用查询参数或 JSON 正文提交 `expectedDigest`，两处非空且不同返回 400。有执行中规则时返回 409 `pool_enforced`。有受影响授权且缺少匹配摘要时返回 409 `pool_impact_confirm_required`。
+- 修改号池时，把预演的 `version` 和 `impactDigest` 分别作为 `expectedVersion` 和 `expectedDigest` 随相同成员列表提交。缺少任一项返回 400。版本冲突返回 409 `pool_version`。
+- 删除时用查询参数提交 `expectedDigest`。有执行中规则时返回 409 `pool_enforced`。缺少匹配摘要时返回 409 `pool_impact_confirm_required`。
 - 写入时复核摘要不符返回 409 `pool_impact_conflict`。上述号池冲突都附最新 `impact`，须重新核对后确认。
 
 ---
