@@ -26,6 +26,7 @@ var accessHealthColumns = []struct{ table, name, ddl string }{
 	{"pools", "show_active_users", `ALTER TABLE pools ADD COLUMN show_active_users INTEGER NOT NULL DEFAULT 1`},
 	{"tenants", "user_kind", `ALTER TABLE tenants ADD COLUMN user_kind TEXT NOT NULL DEFAULT 'pool' CHECK(user_kind IN ('exclusive','pool'))`},
 	{"tenants", "exclusive_auto_switch", `ALTER TABLE tenants ADD COLUMN exclusive_auto_switch INTEGER NOT NULL DEFAULT 0`},
+	{"tenants", "exclusive_auto_chosen", `ALTER TABLE tenants ADD COLUMN exclusive_auto_chosen INTEGER NOT NULL DEFAULT 0`},
 	{"tenants", "exclusive_current_id", `ALTER TABLE tenants ADD COLUMN exclusive_current_id TEXT NOT NULL DEFAULT ''`},
 	{"tenants", "access_mode", `ALTER TABLE tenants ADD COLUMN access_mode TEXT NOT NULL DEFAULT 'pool_free' CHECK(access_mode IN ('single','pool_free','pool_managed'))`},
 	{"tenants", "single_account_id", `ALTER TABLE tenants ADD COLUMN single_account_id TEXT NOT NULL DEFAULT ''`},

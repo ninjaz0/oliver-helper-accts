@@ -303,7 +303,8 @@ func (s *Store) SetExclusiveAutoSwitch(tenant string, enabled bool, actor string
 }
 
 func (s *Store) setExclusiveAutoTx(tx *sql.Tx, tenant string, enabled bool, actor string, now int64) error {
-	if _, err := tx.Exec(`UPDATE tenants SET exclusive_auto_switch=? WHERE id=?`, enabled, tenant); err != nil {
+	// Only a change is a choice. The form for a new user always sends a value.
+	if _, err := tx.Exec(`UPDATE tenants SET exclusive_auto_chosen=(exclusive_auto_chosen=1 OR exclusive_auto_switch<>?1),exclusive_auto_switch=?1 WHERE id=?2`, enabled, tenant); err != nil {
 		return err
 	}
 	detail := "已关闭独享自动换号"
@@ -312,6 +313,53 @@ func (s *Store) setExclusiveAutoTx(tx *sql.Tx, tenant string, enabled bool, acto
 	}
 	// The caller commits through commitExclusive, which evaluates at once.
 	return s.recordAuditTx(tx, tenant, actor, "exclusive.auto_switch_set", "tenant", tenant, detail, now)
+}
+
+// defaultExclusiveAutoTx turns automatic switching on once an owner has a
+// second card, unless somebody has set the switch before. A card that is
+// replaced ends first, so it does not count.
+func (s *Store) defaultExclusiveAutoTx(tx *sql.Tx, tenant string, now int64) error {
+	res, err := tx.Exec(`UPDATE tenants SET exclusive_auto_switch=1 WHERE id=? AND user_kind='exclusive' AND exclusive_auto_switch=0 AND exclusive_auto_chosen=0
+ AND (SELECT count(*) FROM exclusive_accounts x WHERE x.tenant_id=tenants.id AND x.ends_at>?)>1`, tenant, now)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	return s.recordAuditTx(tx, tenant, "system", "exclusive.auto_switch_set", "tenant", tenant, "有多个独享账号，自动换号已默认开启", now)
+}
+
+// migrateExclusiveAuto recognizes the choices made before there was a column
+// for them, and applies the default to owners who already have two cards.
+// Switched off now, but switched on before, means that somebody turned it off.
+func (s *Store) migrateExclusiveAuto(tx *sql.Tx, now int64) error {
+	if _, err := tx.Exec(`UPDATE tenants SET exclusive_auto_chosen=1 WHERE exclusive_auto_switch=1
+ OR id IN (SELECT tenant_id FROM audit_logs WHERE action='exclusive.auto_switch_set' AND detail='已开启独享自动换号')`); err != nil {
+		return err
+	}
+	rows, err := tx.Query(`SELECT id FROM tenants WHERE user_kind='exclusive' AND exclusive_auto_chosen=0`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err = s.defaultExclusiveAutoTx(tx, id, now); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) ExclusiveAutoTenants() ([]string, error) {

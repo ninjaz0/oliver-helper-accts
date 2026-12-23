@@ -661,6 +661,9 @@ func (s *Store) deliverCardTx(tx *sql.Tx, id, tenantID string, now, ends int64, 
 	if _, err := tx.Exec(`UPDATE devices SET exclusive_current_id='' WHERE tenant_id=? AND exclusive_current_id<>'' AND NOT EXISTS(SELECT 1 FROM exclusive_accounts WHERE tenant_id=? AND id<>? AND ends_at>?)`, tenantID, tenantID, id, now); err != nil {
 		return err
 	}
+	if err := s.defaultExclusiveAutoTx(tx, tenantID, now); err != nil {
+		return err
+	}
 	return s.recordAuditTx(tx, tenantID, actor, "exclusive.assign", "exclusive", id, "独享账号已分配，服务到期 "+FormatTime(ends), now)
 }
 

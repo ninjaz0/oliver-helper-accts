@@ -263,6 +263,7 @@ func (s *Store) initialize() error {
 	addedDispatchMode := false
 	addedUserKind := false
 	addedDeviceCard := false
+	addedAutoChosen := false
 	addedExhaustion := false
 	// Development builds created this table without the interrupted status.
 	// It holds a week of diagnostics at most and no released version has it.
@@ -360,6 +361,9 @@ func (s *Store) initialize() error {
 			}
 			if column.table == "tenants" && column.name == "user_kind" {
 				addedUserKind = true
+			}
+			if column.name == "exclusive_auto_chosen" {
+				addedAutoChosen = true
 			}
 			if column.name == "service_days" {
 				addedServiceDays = true
@@ -476,6 +480,11 @@ func (s *Store) initialize() error {
 	if addedDeviceCard {
 		if _, err := tx.Exec(`UPDATE devices SET exclusive_current_id=(SELECT exclusive_current_id FROM tenants t WHERE t.id=devices.tenant_id)
 			WHERE status='active' AND tenant_id IN (SELECT id FROM tenants WHERE user_kind='exclusive')`); err != nil {
+			return err
+		}
+	}
+	if addedAutoChosen {
+		if err := s.migrateExclusiveAuto(tx, s.now().Unix()); err != nil {
 			return err
 		}
 	}
