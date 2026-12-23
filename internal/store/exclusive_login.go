@@ -685,35 +685,47 @@ func (s *Store) deliverWaitingTx(tx *sql.Tx, order string, now int64) (string, e
 	return card, s.deliverOrderTx(tx, head, card, now)
 }
 
-// ConfirmFault takes a card out of use after the server itself found that the
-// subscription ended. The time that is left is kept for the owner.
-func (s *Store) ConfirmFault(card, fault string) error {
-	note, known := faultNotes[fault]
-	if !known {
-		return ErrInvalid
+// ConfirmFault takes a card out of use after the server itself found with a
+// computer's login that the subscription ended. The time that is left is kept
+// for the owner. It reports false if that login has ended meanwhile: then the
+// answer is about an earlier service, and nothing changes.
+func (s *Store) ConfirmFault(l OwnLogin, fault string) (bool, error) {
+	if !IsFault(fault) {
+		return false, ErrInvalid
 	}
 	s.exclusiveMu.Lock()
 	defer s.exclusiveMu.Unlock()
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer s.rollbackTx(tx)
 	now := s.Now().Unix()
-	a, err := scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=?`, card), now)
-	if err != nil || a.Fault != "" || a.Status == "expired" {
+	var current bool
+	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM exclusive_logins WHERE id=? AND card_id=? AND tenant_id=? AND state='active' AND NOT `+loginOverSQL+`)`, l.ID, l.CardID, l.TenantID, now).Scan(&current); err != nil || !current {
+		return false, err
+	}
+	a, err := scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=?`, l.CardID), now)
+	if err != nil || a.Fault != "" {
+		return err == nil, err
+	}
+	if err = s.faultTx(tx, a, fault, now); err != nil {
+		return false, err
+	}
+	err = s.commitExclusive(tx, a.TenantID, "", true)
+	return err == nil, err
+}
+
+// faultTx records what the server found out about a card in use, once.
+func (s *Store) faultTx(tx *sql.Tx, a ExclusiveCard, fault string, now int64) error {
+	note := faultNotes[fault]
+	if _, err := tx.Exec(`UPDATE exclusive_accounts SET fault=?,fault_at=?,login_note=? WHERE id=?`, fault, now, note, a.ID); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`UPDATE exclusive_accounts SET fault=?,fault_at=?,login_note=? WHERE id=?`, fault, now, note, card); err != nil {
+	if err := pauseOrderTx(tx, a.ID, note, now); err != nil {
 		return err
 	}
-	if err = pauseOrderTx(tx, card, note, now); err != nil {
-		return err
-	}
-	if err = s.recordAuditTx(tx, a.TenantID, "scheduler", "exclusive.fault", "exclusive", card, note, now); err != nil {
-		return err
-	}
-	return s.commitExclusive(tx, a.TenantID, "", true)
+	return s.recordAuditTx(tx, a.TenantID, "scheduler", "exclusive.fault", "exclusive", a.ID, note, now)
 }
 
 // ExclusiveEdit changes what an administrator entered. Empty fields stay.
@@ -886,16 +898,23 @@ func numbered(where string, from int) string {
 	return b.String()
 }
 
+// loginHolderSQL is true for a sign-in (row of exclusive_logins) whose computer
+// and user may still use it, loginOverSQL for one without a reason to exist.
+// Parameter of the latter: now.
+const (
+	loginHolderSQL = `EXISTS(SELECT 1 FROM devices d JOIN tenants t ON t.id=d.tenant_id WHERE d.id=exclusive_logins.device_id AND d.status='active'
+  AND t.id=exclusive_logins.tenant_id AND t.status='active' AND t.user_kind='exclusive')`
+	loginOverSQL = `(NOT EXISTS(SELECT 1 FROM exclusive_accounts x WHERE x.id=exclusive_logins.card_id AND x.tenant_id=exclusive_logins.tenant_id AND x.ends_at>?)
+ OR NOT ` + loginHolderSQL + `)`
+)
+
 // EndDeviceLogins ends every sign-in whose reason to exist is gone: the
 // service ended, the card moved on or was deleted, the computer signed out, or
 // the user was suspended. It reports whether there is anything to revoke.
 func (s *Store) EndDeviceLogins() (bool, error) {
 	now := s.Now().Unix()
-	const over = `(NOT EXISTS(SELECT 1 FROM exclusive_accounts x WHERE x.id=exclusive_logins.card_id AND x.tenant_id=exclusive_logins.tenant_id AND x.ends_at>?)
- OR NOT EXISTS(SELECT 1 FROM devices d JOIN tenants t ON t.id=d.tenant_id WHERE d.id=exclusive_logins.device_id AND d.status='active'
-  AND t.id=exclusive_logins.tenant_id AND t.status='active' AND t.user_kind='exclusive'))`
 	var due bool
-	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM exclusive_logins WHERE state IN ('active','broken') AND `+over+`)`, now).Scan(&due); err != nil || !due {
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM exclusive_logins WHERE state IN ('active','broken') AND `+loginOverSQL+`)`, now).Scan(&due); err != nil || !due {
 		return false, err
 	}
 	s.exclusiveMu.Lock()
@@ -905,7 +924,7 @@ func (s *Store) EndDeviceLogins() (bool, error) {
 		return false, err
 	}
 	defer tx.Rollback()
-	if err = s.endLoginsTx(tx, over, "服务已结束", true, now, now); err != nil {
+	if err = s.endLoginsTx(tx, loginOverSQL, "服务已结束", true, now, now); err != nil {
 		return false, err
 	}
 	return true, tx.Commit()
@@ -1036,7 +1055,7 @@ func (OwnLogin) GoString() string { return "[REDACTED OwnLogin]" }
 // OwnLogins returns the working sign-ins of a card, the most recently used
 // first.
 func (s *Store) OwnLogins(card string) ([]OwnLogin, error) {
-	rows, err := s.db.Query(`SELECT l.id,l.card_id,l.device_id,l.tenant_id,x.email,l.plan_type,l.chatgpt_account_id,l.chatgpt_user_id,l.version,l.at_expires_at,l.enc_tokens,
+	rows, err := s.db.Query(`SELECT l.id,l.card_id,l.device_id,l.tenant_id,x.email,x.plan_type,l.chatgpt_account_id,l.chatgpt_user_id,l.version,l.at_expires_at,l.enc_tokens,
  max(d.last_seen_at,d.last_client_seen_at) FROM exclusive_logins l JOIN exclusive_accounts x ON x.id=l.card_id JOIN devices d ON d.id=l.device_id
  WHERE l.card_id=? AND l.state='active' ORDER BY l.used_at DESC,l.id`, card)
 	if err != nil {
