@@ -69,9 +69,9 @@ def main(args):
             (new / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(live / name, new / name)
         if not (new / name).is_file():
-            sys.exit(f"MISSING {name}: clients still have to run build {build}")
+            sys.exit(f"MISSING signed/{build}.json: clients still have to run build {build}")
         if (live / name).exists() and (live / name).read_bytes() != (new / name).read_bytes():
-            sys.exit(f"DIFFERENT {name}: a signed build must never change")
+            sys.exit(f"DIFFERENT signed/{build}.json: a signed build must never change")
         for f, (size, digest) in files(new, build).items():
             if not check and not (new / f).exists() and whole(live / f, size, digest):
                 (new / f).parent.mkdir(parents=True, exist_ok=True)
