@@ -21,7 +21,7 @@ const (
 
 	clientLoginModeSQL = `COALESCE((SELECT CAST(value AS TEXT) FROM meta WHERE key='client_login'),'off')`
 	// clientLoginSQL is true for a user (alias t) whose computers sign in.
-	clientLoginSQL = `(CASE ` + clientLoginModeSQL + ` WHEN 'on' THEN 1 WHEN 'test' THEN t.client_login ELSE 0 END)=1`
+	clientLoginSQL = `(CASE ` + clientLoginModeSQL + ` WHEN 'on' THEN 1 WHEN 'test' THEN t.insider ELSE 0 END)=1`
 )
 
 // How a card reaches one computer.
@@ -111,8 +111,8 @@ func (a *ExclusiveCard) usable() error {
 
 type ClientLoginSettings struct {
 	Mode string `json:"mode"`
-	// Testers are the users that take part while the mode is test.
-	Testers []string `json:"testers"`
+	// Insiders is how many users would take part while the mode is test.
+	Insiders int `json:"insiders"`
 	// Rules replace the ones that clients were built with, empty for none.
 	Rules string `json:"rules"`
 	// Waiting cards can only be sold while the switch is on.
@@ -122,14 +122,8 @@ type ClientLoginSettings struct {
 func (s *Store) ClientLoginSettings() (ClientLoginSettings, error) {
 	out := ClientLoginSettings{}
 	err := s.db.QueryRow(`SELECT `+clientLoginModeSQL+`,COALESCE((SELECT CAST(value AS TEXT) FROM meta WHERE key='signin_rules'),''),
- (SELECT count(*) FROM exclusive_accounts WHERE tenant_id IS NULL AND generation=0 AND plan_type<>'' AND fault='')`).Scan(&out.Mode, &out.Rules, &out.Unverified)
-	if err != nil {
-		return out, err
-	}
-	out.Testers, err = s.queryIDs(`SELECT id FROM tenants WHERE client_login=1 ORDER BY created_at`)
-	if out.Testers == nil {
-		out.Testers = []string{}
-	}
+ (SELECT count(*) FROM exclusive_accounts WHERE tenant_id IS NULL AND generation=0 AND plan_type<>'' AND fault=''),
+ (SELECT count(*) FROM tenants WHERE insider=1 AND user_kind='exclusive' AND status='active')`).Scan(&out.Mode, &out.Rules, &out.Unverified, &out.Insiders)
 	return out, err
 }
 
@@ -140,9 +134,9 @@ func setMetaTx(tx *sql.Tx, key, value string) error {
 
 // SetClientLogin changes who signs in on their own computer. Sign-ins that
 // exist go on until their service ends.
-func (s *Store) SetClientLogin(mode string, testers []string, actor string) error {
+func (s *Store) SetClientLogin(mode, actor string) error {
 	if mode != ClientLoginOff && mode != ClientLoginTest && mode != ClientLoginOn {
-		return fmt.Errorf("%w: 请选择关闭、仅试用用户或全部", ErrInvalid)
+		return fmt.Errorf("%w: 请选择关闭、仅内测用户或全部", ErrInvalid)
 	}
 	s.exclusiveMu.Lock()
 	defer s.exclusiveMu.Unlock()
@@ -154,17 +148,7 @@ func (s *Store) SetClientLogin(mode string, testers []string, actor string) erro
 	if err = setMetaTx(tx, "client_login", mode); err != nil {
 		return err
 	}
-	if testers != nil {
-		if _, err = tx.Exec(`UPDATE tenants SET client_login=0 WHERE client_login=1`); err != nil {
-			return err
-		}
-		for _, id := range testers {
-			if err = requireOne(tx.Exec(`UPDATE tenants SET client_login=1 WHERE id=? AND user_kind='exclusive'`, id)); err != nil {
-				return fmt.Errorf("%w: 试用名单里只能是独享用户", ErrInvalid)
-			}
-		}
-	}
-	name := map[string]string{ClientLoginOff: "关闭", ClientLoginTest: "仅试用用户", ClientLoginOn: "全部"}[mode]
+	name := map[string]string{ClientLoginOff: "关闭", ClientLoginTest: "仅内测用户", ClientLoginOn: "全部"}[mode]
 	if err = s.recordAuditTx(tx, "", actor, "exclusive.client_login", "settings", "client_login", "在用户电脑上登录："+name, s.Now().Unix()); err != nil {
 		return err
 	}

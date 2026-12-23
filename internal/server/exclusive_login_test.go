@@ -282,7 +282,7 @@ func TestSigningInOnAComputer(t *testing.T) {
 
 func TestWrongSubscription(t *testing.T) {
 	f := newLoginFixture(t)
-	if err := f.store.SetClientLogin(store.ClientLoginOn, nil, "platform"); err != nil {
+	if err := f.store.SetClientLogin(store.ClientLoginOn, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	id := f.sell("plus")
@@ -324,7 +324,7 @@ func TestWrongSubscription(t *testing.T) {
 
 func TestSignInLimits(t *testing.T) {
 	f := newLoginFixture(t)
-	if err := f.store.SetClientLogin(store.ClientLoginOn, nil, "platform"); err != nil {
+	if err := f.store.SetClientLogin(store.ClientLoginOn, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	id := f.sell("plus")

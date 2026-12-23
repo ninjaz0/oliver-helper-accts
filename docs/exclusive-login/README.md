@@ -136,7 +136,7 @@
 
 - `exclusive_accounts`：`verified_at` 首次登录成功时间，`fault` 和 `fault_at` 异常原因，取信链接和密码一起加密保存。
 - `devices.client_login`：这台电脑的客户端是否支持登录，由每次读取状态时的请求头更新。
-- `tenants.client_login`：试用名单。
+- `tenants.insider`：内测用户。和客户端测试版共用这一个勾选，在用户管理里设置。
 - `shop_orders.auto_replaced`：这张订单是否已经自动换过。
 - `grants.rental`：单设备租用。
 - `grants.login_id`：授权下发的是哪一份登录。换一份登录就换一个授权，客户端在同一个授权里只接受更大的版本号。
@@ -161,7 +161,7 @@
 
 | 接口 | 用途 |
 |---|---|
-| `GET` `PUT /api/admin/client-login` | 开关、试用名单、页面规则 |
+| `GET` `PUT /api/admin/client-login` | 开关、内测用户数、页面规则 |
 | `PATCH /api/admin/exclusive/{id}/profile` | 修改密码、两步验证密钥、取信链接、套餐，同时清除异常 |
 | `POST /api/admin/exclusive/{id}/logins/{login}/renew` | 代为续签 |
 | `DELETE /api/admin/exclusive/{id}/logins/{login}` | 撤销一台电脑的登录 |
@@ -284,7 +284,7 @@ go build -tags "practice production" -o /tmp/practice .
 | 取值 | 效果 |
 |---|---|
 | 由服务器登录（默认） | 全部按原来的方式，新字段不起作用 |
-| 仅试用用户在自己的电脑上登录 | 名单里的用户在新版客户端上用新方式 |
+| 仅内测用户在自己的电脑上登录 | 内测用户在新版客户端上用新方式。勾选内测用户不会打开这个开关 |
 | 所有用户都在自己的电脑上登录 | 所有独享用户在新版客户端上用新方式 |
 
 设置里会显示现有电脑中有几台已经是新版客户端。修改设置需要管理员最近验证过身份。

@@ -791,8 +791,6 @@ tbody tr:hover td {
 .login-list { display: grid; gap: 10px; margin: 8px 0 0; padding: 0; list-style: none; }
 .login-row { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: space-between; padding: 10px 12px; border: 1px solid var(--hairline); border-radius: var(--radius-sm); }
 .login-row > div:first-child { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; }
-.fieldset-plain.login-testers { display: grid; gap: 6px; max-height: 180px; margin-left: 24px; overflow-y: auto; }
-.fieldset-plain.login-testers[hidden] { display: none; }
 .exclusive-table .badge + .badge { margin-left: 4px; }
 .tenant-advanced { margin-top: 6px; font-size: var(--text-sm); }
 .tenant-advanced summary { cursor: pointer; color: var(--ink-secondary); }

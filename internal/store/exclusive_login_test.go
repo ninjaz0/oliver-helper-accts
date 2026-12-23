@@ -13,10 +13,15 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
-// signsIn turns the switch on for everybody.
+// signsIn sets the switch, and for the test mode who the insiders are.
 func (f *poolFixture) signsIn(mode string, testers ...string) {
 	f.t.Helper()
-	exclusiveOK(f.t, f.st.SetClientLogin(mode, append([]string{}, testers...), "platform"))
+	exclusiveOK(f.t, f.st.SetClientLogin(mode, "platform"))
+	_, err := f.st.db.Exec(`UPDATE tenants SET insider=0`)
+	exclusiveOK(f.t, err)
+	for _, u := range testers {
+		markInsider(f.t, f.st, u, true)
+	}
 }
 
 // laptop is a computer whose client can sign in.
@@ -313,8 +318,13 @@ func TestWhoSignsIn(t *testing.T) {
 	f.fund(other, 5000, 0)
 	p := f.plus(1000)
 	waiting, wants := f.buy(other, p, ""), f.buy(tester, p, "")
-	if err := s.SetClientLogin(ClientLoginTest, []string{f.tenant("pooled")}, "platform"); !errors.Is(err, ErrInvalid) {
-		t.Fatal("a pool user takes part", err)
+	// The mark alone changes nothing: the switch is a decision of its own.
+	markInsider(t, s, tester, true)
+	if set, err := s.ClientLoginSettings(); err != nil || set.Mode != ClientLoginOff || set.Insiders != 1 {
+		t.Fatalf("%+v %v", set, err)
+	}
+	if yes, err := buyerSignsIn(s.db, tester); err != nil || yes {
+		t.Fatal("takes part without the switch", err)
 	}
 	f.signsIn(ClientLoginTest, tester)
 	unseen := f.unseen("unseen", "plus")

@@ -157,7 +157,7 @@ func newSigninGateway(t *testing.T) *signinGateway {
 		}
 		inner.ServeHTTP(w, r)
 	})
-	g.must(g.db.SetClientLogin(store.ClientLoginOn, nil, "platform"))
+	g.must(g.db.SetClientLogin(store.ClientLoginOn, "platform"))
 	return g
 }
 
