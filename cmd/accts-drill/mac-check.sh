@@ -49,6 +49,8 @@ mark() { MARK=$(($(wc -l < "$LOG") + 1)); }
 since() { tail -n "+$MARK" "$LOG"; }
 logged() { since | grep -q "$1"; }
 no_ui() { [[ -z "$(running "$APP/Contents/MacOS/OliverACCTS")" ]]; }
+# The installer is the same program, started from the same place.
+only_installer() { [[ -z "$(ps -axo args= | awk -v p="$APP/Contents/MacOS/OliverACCTS" 'index($0, p) == 1 && !/--finish-accts-update/')" ]]; }
 no_cut() { [[ ! -e "$DATA/drill-cut" ]]; }
 check() { local what="$1"; shift; if "$@" >/dev/null 2>&1; then echo "ok   $what"; else echo "FAIL $what"; failed=1; fi; }
 unlogged() { ! logged "$1"; }
@@ -205,7 +207,7 @@ to_9001
 echo ask > "$DATA/drill-wait"
 "$DIR/accts-drill" push -dir "$DIR" -build 9002
 until_true "the installer is about to begin" 120 test -e "$DATA/drill-waiting"
-check "the application has ended" no_ui
+check "the application has ended" only_installer
 "$DIR/accts-drill" push -dir "$DIR" -build 0
 rm -f "$DATA/drill-wait"
 until_true "not installed" 20 logged "0.0.2 is not wanted any more"
