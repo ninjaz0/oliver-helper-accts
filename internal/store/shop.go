@@ -67,8 +67,22 @@ func (p *Product) validate() error {
 	return nil
 }
 
-// stockSQL matches cards that can be delivered now. Parameters: now, now.
-const stockSQL = `x.tenant_id IS NULL AND x.generation>0 AND x.needs_relogin=0 AND x.enc_tokens IS NOT NULL AND x.at_expires_at>? AND x.ends_at>?`
+// stockSQL matches cards (alias x) that can be delivered now. A buyer who signs
+// in on their own computer can have any of them. Others need one that the server
+// is signed in to. signsIn is the condition for that. Parameters: now, now.
+func stockSQL(signsIn string) string {
+	return `x.tenant_id IS NULL AND x.fault='' AND x.needs_relogin=0 AND x.ends_at>? AND (` + signsIn + ` OR x.generation>0 AND x.enc_tokens IS NOT NULL AND x.at_expires_at>?)`
+}
+
+// buyerSignsIn answers that for one user, or without one, for any user.
+func buyerSignsIn(q queryRower, tenant string) (yes bool, err error) {
+	if tenant == "" {
+		err = q.QueryRow(`SELECT ` + clientLoginModeSQL + `='on'`).Scan(&yes)
+	} else {
+		err = q.QueryRow(`SELECT EXISTS(SELECT 1 FROM tenants t WHERE t.id=? AND `+clientLoginSQL+`)`, tenant).Scan(&yes)
+	}
+	return yes, err
+}
 
 const productColumns = `p.id,p.name,p.description,p.price,p.effect,p.plan,p.days,p.rebate_bp,p.max_per_user,p.allow_queue,p.listed,p.sort,p.version`
 
@@ -82,12 +96,18 @@ func scanProduct(row interface{ Scan(...any) error }, extra ...any) (Product, er
 }
 
 // Products lists what users can buy, or everything for the administrator.
-func (s *Store) Products(all bool) ([]Product, error) {
+func (s *Store) Products(all bool) ([]Product, error) { return s.products(all, "") }
+
+func (s *Store) products(all bool, tenant string) ([]Product, error) {
 	now := s.Now().Unix()
+	signsIn, err := buyerSignsIn(s.db, tenant)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.db.Query(`SELECT `+productColumns+`,
- CASE WHEN p.effect='exclusive' THEN (SELECT count(*) FROM exclusive_accounts x WHERE x.plan_type=p.plan AND `+stockSQL+`) ELSE 0 END,
+ CASE WHEN p.effect='exclusive' THEN (SELECT count(*) FROM exclusive_accounts x WHERE x.plan_type=p.plan AND `+stockSQL("?")+`) ELSE 0 END,
  CASE WHEN p.effect='exclusive' THEN (SELECT count(*) FROM shop_orders o WHERE o.plan=p.plan AND o.effect='exclusive' AND (o.status='queued' OR o.status='aftersale' AND o.reissue=1)) ELSE 0 END
- FROM shop_products p WHERE ? OR p.listed=1 ORDER BY p.sort,p.created_at,p.id`, now, now, all)
+ FROM shop_products p WHERE ? OR p.listed=1 ORDER BY p.sort,p.created_at,p.id`, now, signsIn, now, all)
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +128,7 @@ func (s *Store) Products(all bool) ([]Product, error) {
 // ProductsFor lists what a user can buy at the prices that user pays. Nothing
 // about other prices or the shop's margins is included.
 func (s *Store) ProductsFor(tenant string) ([]Product, error) {
-	list, err := s.Products(false)
+	list, err := s.products(false, tenant)
 	if err != nil {
 		return nil, err
 	}
@@ -390,9 +410,13 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 			return Order{}, false, err
 		}
 		if !p.AllowQueue {
+			signsIn, err := buyerSignsIn(tx, tenant)
+			if err != nil {
+				return Order{}, false, err
+			}
 			var free bool
-			if err = tx.QueryRow(`SELECT (SELECT count(*) FROM exclusive_accounts x WHERE x.plan_type=? AND `+stockSQL+`)>
- (SELECT count(*) FROM shop_orders WHERE effect='exclusive' AND plan=? AND (status='queued' OR status='aftersale' AND reissue=1))`, p.Plan, now, now, p.Plan).Scan(&free); err != nil {
+			if err = tx.QueryRow(`SELECT (SELECT count(*) FROM exclusive_accounts x WHERE x.plan_type=? AND `+stockSQL("?")+`)>
+ (SELECT count(*) FROM shop_orders WHERE effect='exclusive' AND plan=? AND (status='queued' OR status='aftersale' AND reissue=1))`, p.Plan, now, signsIn, now, p.Plan).Scan(&free); err != nil {
 				return Order{}, false, err
 			}
 			if !free {
@@ -493,19 +517,15 @@ const exclusiveOwnerSQL = `t.status='active' AND t.is_admin=0 AND t.username<>''
  AND NOT EXISTS(SELECT 1 FROM grants g JOIN accounts a ON a.id=g.account_id WHERE a.exclusive_id IS NULL AND g.tenant_id=t.id AND g.status IN ('active','standby','returning'))`
 
 // nextDeliveryTx pairs the first waiting order of a plan with the oldest card
-// in stock. Replacements go first. Suspended users keep their place.
+// that its buyer can use. Replacements go first. Suspended users keep their
+// place.
 func nextDeliveryTx(tx *sql.Tx, plan string, now int64) (Order, string, error) {
 	var card string
-	err := tx.QueryRow(`SELECT x.id FROM exclusive_accounts x WHERE x.plan_type=? AND `+stockSQL+` ORDER BY x.created_at,x.rowid LIMIT 1`, plan, now, now).Scan(&card)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Order{}, "", nil
-	}
-	if err != nil {
-		return Order{}, "", err
-	}
-	o, err := scanOrder(tx.QueryRow(`SELECT `+orderColumns+` FROM shop_orders o JOIN tenants t ON t.id=o.tenant_id
- WHERE o.effect='exclusive' AND o.plan=? AND (o.status='queued' OR o.status='aftersale' AND o.reissue=1) AND `+exclusiveOwnerSQL+`
- ORDER BY o.status='queued',o.paid_at,o.seq LIMIT 1`, plan, now))
+	o, err := scanOrder(tx.QueryRow(`SELECT `+orderColumns+`,o.card FROM (
+ SELECT o.*,(SELECT x.id FROM exclusive_accounts x WHERE x.plan_type=o.plan AND `+stockSQL(clientLoginSQL)+` ORDER BY x.created_at,x.rowid LIMIT 1) AS card
+ FROM shop_orders o JOIN tenants t ON t.id=o.tenant_id
+ WHERE o.effect='exclusive' AND o.plan=? AND (o.status='queued' OR o.status='aftersale' AND o.reissue=1) AND `+exclusiveOwnerSQL+`) o
+ WHERE o.card IS NOT NULL ORDER BY o.status='queued',o.paid_at,o.seq LIMIT 1`, now, now, plan, now), &card)
 	if errors.Is(err, ErrNotFound) {
 		return Order{}, "", nil
 	}
@@ -537,7 +557,7 @@ func (s *Store) deliverOrderTx(tx *sql.Tx, o Order, card string, now int64) erro
 
 func (s *Store) renewOrderTx(tx *sql.Tx, o, parent Order, now int64) error {
 	ends := parent.ends + o.Days*86400
-	if err := requireOne(tx.Exec(`UPDATE exclusive_accounts SET ends_at=? WHERE id=? AND tenant_id=? AND ends_at=? AND needs_relogin=0`, ends, parent.CardID, o.TenantID, parent.ends)); err != nil {
+	if err := requireOne(tx.Exec(`UPDATE exclusive_accounts SET ends_at=? WHERE id=? AND tenant_id=? AND ends_at=? AND fault=''`, ends, parent.CardID, o.TenantID, parent.ends)); err != nil {
 		return conflict("not_renewable", "该账号正在处理中，暂时不能续费")
 	}
 	if err := requireOne(tx.Exec(`UPDATE shop_orders SET ends_at=? WHERE id=? AND status='active'`, ends, parent.ID)); err != nil {
@@ -1032,10 +1052,14 @@ func (s *Store) ShopOverview(dayStart int64) (ShopOverview, error) {
 	if err != nil {
 		return v, err
 	}
+	signsIn, err := buyerSignsIn(s.db, "")
+	if err != nil {
+		return v, err
+	}
 	for _, plan := range []string{"plus", "pro"} {
 		var stock, waiting int64
-		if err = s.db.QueryRow(`SELECT (SELECT count(*) FROM exclusive_accounts x WHERE x.plan_type=? AND `+stockSQL+`),
- (SELECT count(*) FROM shop_orders WHERE effect='exclusive' AND plan=? AND (status='queued' OR status='aftersale' AND reissue=1))`, plan, now, now, plan).Scan(&stock, &waiting); err != nil {
+		if err = s.db.QueryRow(`SELECT (SELECT count(*) FROM exclusive_accounts x WHERE x.plan_type=? AND `+stockSQL("?")+`),
+ (SELECT count(*) FROM shop_orders WHERE effect='exclusive' AND plan=? AND (status='queued' OR status='aftersale' AND reissue=1))`, plan, now, signsIn, now, plan).Scan(&stock, &waiting); err != nil {
 			return v, err
 		}
 		v.Stock[plan], v.Waiting[plan] = stock, waiting

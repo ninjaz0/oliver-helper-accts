@@ -850,9 +850,9 @@ func (s *Store) CreateLeaseGrantTerm(accountID, deviceID, scopeTenantID string, 
 
 func insertGrantTx(tx *sql.Tx, g Grant) error {
 	_, err := tx.Exec(
-		`INSERT INTO grants(id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, return_uploaded_gen, last_push_at, via_pool, follow_pool_expiry, rental, created_at)
-		 VALUES(?,?,?,?,?,?,?,?,0,0,0,?,?,?,?)`,
-		g.ID, g.TenantID, g.AccountID, g.DeviceID, g.Kind, g.Status, g.StartsAt, g.EndsAt, boolToInt(g.ViaPool), boolToInt(g.FollowPoolExpiry), boolToInt(g.Rental), g.CreatedAt,
+		`INSERT INTO grants(id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, return_uploaded_gen, last_push_at, via_pool, follow_pool_expiry, rental, login_id, created_at)
+		 VALUES(?,?,?,?,?,?,?,?,0,0,0,?,?,?,?,?)`,
+		g.ID, g.TenantID, g.AccountID, g.DeviceID, g.Kind, g.Status, g.StartsAt, g.EndsAt, boolToInt(g.ViaPool), boolToInt(g.FollowPoolExpiry), boolToInt(g.Rental), g.LoginID, g.CreatedAt,
 	)
 	return err
 }
@@ -1357,7 +1357,7 @@ func (s *Store) ListOpenGrantsForDevice(deviceID string) ([]DeviceGrantView, err
 	now := s.now().Unix()
 	rows, err := s.db.Query(
 		`SELECT g.id, g.account_id, a.label, coalesce(x.email,a.email), coalesce(x.chatgpt_account_id,a.chatgpt_account_id), coalesce(x.chatgpt_user_id,a.chatgpt_user_id), coalesce(x.plan_type,a.plan_type),
-		        g.kind, g.rental, g.status, a.generation, a.at_expires_at, g.starts_at, g.ends_at,
+		        g.kind, g.rental, g.status, `+deliveredVersionSQL("g", "a")+`, a.at_expires_at, g.starts_at, g.ends_at,
 		        (`+grantLiveSQL+` AND t.status='active' AND d.status='active') AS valid
 		 FROM grants g
 		 JOIN accounts a ON a.id = g.account_id LEFT JOIN exclusive_accounts x ON x.id=a.exclusive_id AND x.tenant_id=g.tenant_id

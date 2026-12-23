@@ -76,6 +76,9 @@ type Coordinator struct {
 	usageMu     sync.Mutex
 	usageActive map[string]struct{}
 
+	wantedMu sync.Mutex
+	wanted   map[string]quotaWait // cards whose quota the administrator asked for
+
 	healthOnce   sync.Once
 	health       *healthState
 	afterL2Probe func() // test hook invoked between L2 and L3 in probeAccount
@@ -342,7 +345,7 @@ func (c *Coordinator) PullRefreshModeA(ctx context.Context, deviceID string) err
 		return err
 	}
 	defer c.lockAccount(g.AccountID)()
-	acc, bundle, err := c.store.DeliveryTokens(g.AccountID, g.TenantID)
+	acc, bundle, err := c.store.DeliveryTokens(g.AccountID, g.TenantID, deviceID)
 	if err != nil {
 		return err
 	}
@@ -356,7 +359,7 @@ func (c *Coordinator) PullRefreshModeA(ctx context.Context, deviceID string) err
 			return err // A successful refresh already broadcast the fresh AT.
 		}
 	}
-	if acc.ATExpiresAt == 0 || acc.ATExpiresAt > c.store.Now().Unix() {
+	if acc.OwnLogin || acc.ATExpiresAt == 0 || acc.ATExpiresAt > c.store.Now().Unix() {
 		c.sendTokens(*g, acc, bundle)
 	}
 	return err
@@ -560,7 +563,7 @@ func (c *Coordinator) PushCurrentStateToDeviceWithStatus(deviceID string) hub.Se
 		}
 		return c.sendTokensWithStatus(*g, acc, vault.TokenBundle{})
 	}
-	acc, bundle, err := c.store.DeliveryTokens(g.AccountID, g.TenantID)
+	acc, bundle, err := c.store.DeliveryTokens(g.AccountID, g.TenantID, deviceID)
 	if err != nil {
 		return hub.SendOffline
 	}
@@ -727,6 +730,11 @@ func (c *Coordinator) runExpiryPass(ctx context.Context) {
 		c.reportError("", oauth.SanitizeError(err))
 		log.Printf("scheduler expiry pass error: %s", oauth.SanitizeError(err))
 		return
+	}
+	if ended, err := c.store.EndDeviceLogins(); err != nil {
+		c.reportError("", "无法结束独享账号在电脑上的登录")
+	} else if ended {
+		c.WakeRevocations()
 	}
 	c.ReconcileManagedTenants(ctx)
 }

@@ -47,11 +47,16 @@ type ServerMessage struct {
 	EndsAt           string `json:"endsAt,omitempty"`
 	// Set on v2 decisions: until when usage must be verified again, empty for
 	// no such deadline. EndsAt already includes it.
-	VerifyBy      *string `json:"verifyBy,omitempty"`
-	Reason        string  `json:"reason,omitempty"`
-	OK            bool    `json:"ok,omitempty"`
-	Error         string  `json:"error,omitempty"`
-	RequestUpload bool    `json:"requestUpload,omitempty"`
+	VerifyBy *string `json:"verifyBy,omitempty"`
+	// Login is "device" on a push for a card that the computer signed in to
+	// itself. It has the tokens, and Generation is the version of its login.
+	Login string `json:"login,omitempty"`
+	// GraceSeconds is how long such a computer may go on without contact.
+	GraceSeconds  int64  `json:"graceSeconds,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	OK            bool   `json:"ok,omitempty"`
+	Error         string `json:"error,omitempty"`
+	RequestUpload bool   `json:"requestUpload,omitempty"`
 }
 
 // AgentMessage is sent from a connected Agent to the Control Plane over WebSocket.
@@ -103,7 +108,12 @@ func BuildTokenPush(g store.Grant, acc store.Account, bundle vault.TokenBundle) 
 	if cgAccID == "" {
 		cgAccID = acc.ChatGPTAccountID
 	}
+	login := ""
+	if acc.OwnLogin {
+		login, rt, bundle = store.LoginDevice, "", vault.TokenBundle{}
+	}
 	return ServerMessage{
+		Login:            login,
 		Type:             "token_push",
 		GrantID:          g.ID,
 		AccountID:        acc.ID,

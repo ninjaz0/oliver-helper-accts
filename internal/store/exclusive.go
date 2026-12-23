@@ -14,6 +14,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/ninjaz0/oliver-helper-accts/internal/inbox"
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
@@ -35,7 +36,11 @@ type ExclusiveInput struct {
 	Email      string `json:"email"`
 	Password   string `json:"password"`
 	TOTPSecret string `json:"totpSecret"`
-	ValidDays  int64  `json:"validDays"`
+	InboxURL   string `json:"inboxUrl"`
+	// Plan puts the card in stock at once, to be signed in to by its buyer.
+	// Without it the card waits for the administrator's authorization.
+	Plan      string `json:"plan"`
+	ValidDays int64  `json:"validDays"`
 }
 
 func (ExclusiveInput) String() string   { return "[REDACTED ExclusiveInput]" }
@@ -52,10 +57,13 @@ func (in *ExclusiveInput) validate(now int64) error {
 		// A single trailing line ending is common when copying a spreadsheet row.
 		in.Line = strings.TrimSuffix(strings.TrimSuffix(in.Line, "\n"), "\r")
 		pieces := strings.Split(in.Line, "----")
-		if len(pieces) != 3 || strings.ContainsAny(in.Line, "\r\n") || in.Email != "" || in.Password != "" || in.TOTPSecret != "" {
-			return fmt.Errorf("%w: 请只粘贴一行账号----密码----2FA密钥，包含额外分隔符时请分栏填写", ErrInvalid)
+		if len(pieces) != 3 && len(pieces) != 4 || strings.ContainsAny(in.Line, "\r\n") || in.Email != "" || in.Password != "" || in.TOTPSecret != "" || in.InboxURL != "" {
+			return fmt.Errorf("%w: 请只粘贴一行账号----密码----2FA密钥，后面可以再加----取信链接，包含额外分隔符时请分栏填写", ErrInvalid)
 		}
 		in.Email, in.Password, in.TOTPSecret = pieces[0], pieces[1], pieces[2]
+		if len(pieces) == 4 {
+			in.InboxURL = pieces[3]
+		}
 		in.Line = ""
 	}
 	in.Email = strings.TrimSpace(in.Email)
@@ -63,10 +71,39 @@ func (in *ExclusiveInput) validate(now int64) error {
 	if err != nil || addr.Address != in.Email || len(in.Email) > 254 || strings.ContainsAny(in.Email, "\r\n") {
 		return fmt.Errorf("%w: 请输入有效的账号邮箱", ErrInvalid)
 	}
-	if len(in.Password) > 4096 || strings.TrimSpace(in.Password) == "" || strings.IndexFunc(in.Password, unicode.IsControl) >= 0 || strings.ContainsRune(in.Password, utf8.RuneError) {
+	if in.Plan != "" && in.Plan != "plus" && in.Plan != "pro" {
+		return fmt.Errorf("%w: 请选择 Plus 或 Pro", ErrInvalid)
+	}
+	if err = checkPassword(in.Password); err != nil {
+		return err
+	}
+	if in.TOTPSecret, err = cleanSeed(in.TOTPSecret); err != nil {
+		return err
+	}
+	in.InboxURL, err = cleanInbox(in.InboxURL)
+	return err
+}
+
+func checkPassword(p string) error {
+	if len(p) > 4096 || strings.TrimSpace(p) == "" || strings.IndexFunc(p, unicode.IsControl) >= 0 || strings.ContainsRune(p, utf8.RuneError) {
 		return fmt.Errorf("%w: 密码不能为空、过长或包含控制字符", ErrInvalid)
 	}
-	seed := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(in.TOTPSecret), " ", ""))
+	return nil
+}
+
+func cleanInbox(link string) (string, error) {
+	if strings.TrimSpace(link) == "" {
+		return "", nil
+	}
+	clean, err := inbox.CheckURL(link)
+	if err != nil {
+		return "", fmt.Errorf("%w: %s", ErrInvalid, err)
+	}
+	return clean, nil
+}
+
+func cleanSeed(secret string) (string, error) {
+	seed := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(secret), " ", ""))
 	enc := base32.StdEncoding
 	if !strings.HasSuffix(seed, "=") {
 		enc = enc.WithPadding(base32.NoPadding)
@@ -74,10 +111,9 @@ func (in *ExclusiveInput) validate(now int64) error {
 	data, err := enc.DecodeString(seed)
 	defer clear(data)
 	if err != nil || len(data) < 10 || len(data) > 128 || enc.EncodeToString(data) != seed {
-		return fmt.Errorf("%w: 请输入有效的 Base32 验证器密钥，请勿填写当期验证码", ErrInvalid)
+		return "", fmt.Errorf("%w: 请输入有效的 Base32 验证器密钥，请勿填写当期验证码", ErrInvalid)
 	}
-	in.TOTPSecret = strings.TrimRight(seed, "=")
-	return nil
+	return strings.TrimRight(seed, "="), nil
 }
 
 func (s *Store) CreateExclusive(in ExclusiveInput, actor string) (string, error) {
@@ -107,15 +143,20 @@ func (s *Store) CreateExclusiveDraft(in ExclusiveInput, actor string, guard *Log
 		return "", fmt.Errorf("%w: 该邮箱已在原账号列表中，请先核对归属", ErrConflict)
 	}
 	id := NewID("exc")
-	sealed, err := s.vault.SealExclusiveProfile(id, in.Email, in.Password, in.TOTPSecret)
+	sealed, err := s.vault.SealExclusiveProfile(id, in.Email, vault.ExclusiveProfile{Password: in.Password, TOTPSecret: in.TOTPSecret, Inbox: in.InboxURL})
 	if err != nil {
 		return "", err
 	}
-	_, err = tx.Exec(`INSERT INTO exclusive_accounts(id,email,enc_profile,created_at,ends_at,service_days) VALUES(?,?,?,?,?,?)`, id, in.Email, sealed, now, int64(stockEndsAt), in.ValidDays)
+	_, err = tx.Exec(`INSERT INTO exclusive_accounts(id,email,enc_profile,has_inbox,plan_type,created_at,ends_at,service_days) VALUES(?,?,?,?,?,?,?,?)`,
+		id, in.Email, sealed, in.InboxURL != "", in.Plan, now, int64(stockEndsAt), in.ValidDays)
 	if err != nil {
 		return "", exclusiveWriteErr(err)
 	}
-	if err = s.recordAuditTx(tx, "", actor, "exclusive.add", "exclusive", id, "独享账号已添加，等待授权", now); err != nil {
+	detail := "独享账号已添加，等待授权"
+	if in.Plan != "" {
+		detail = "独享账号已入库，" + in.Plan + "，由用户首次登录时验证"
+	}
+	if err = s.recordAuditTx(tx, "", actor, "exclusive.add", "exclusive", id, detail, now); err != nil {
 		return "", err
 	}
 	return id, tx.Commit()
@@ -149,16 +190,39 @@ type ExclusiveCard struct {
 	CanAssign       bool              `json:"canAssign,omitempty"`
 	CanDiscard      bool              `json:"canDiscard,omitempty"`
 	IsCurrent       bool              `json:"isCurrent,omitempty"`
-	Generation      int64             `json:"-"`
-	AccountID       string            `json:"-"`
-	UserID          string            `json:"-"`
-	ATExpiresAt     int64             `json:"-"`
-	AuthorizedAt    int64             `json:"-"`
+	// Login says how the card reaches the computer that asks, see reach.
+	Login        string `json:"login,omitempty"`
+	LoginVersion int64  `json:"loginVersion,omitempty"`
+	// VerifiedAt is empty until somebody has signed in to the card.
+	VerifiedAt string `json:"verifiedAt,omitempty"`
+	// Fault is why OpenAI refused the account itself.
+	Fault   string `json:"fault,omitempty"`
+	FaultAt string `json:"faultAt,omitempty"`
+	// For the administrator only.
+	LoginNote    string            `json:"loginNote,omitempty"`
+	HasInbox     bool              `json:"hasInbox,omitempty"`
+	ServerLogin  string            `json:"serverLogin,omitempty"` // '' | active | expired | broken
+	Logins       []DeviceLoginView `json:"logins,omitempty"`
+	Generation   int64             `json:"-"`
+	AccountID    string            `json:"-"`
+	UserID       string            `json:"-"`
+	ATExpiresAt  int64             `json:"-"`
+	AuthorizedAt int64             `json:"-"`
 
-	sampledAt int64
-	endsUnix  int64
-	hasSample bool
+	sampledAt  int64
+	endsUnix   int64
+	hasSample  bool
+	loginID    string
+	relogin    bool // the server's own login stopped working
+	computers  bool // some computer has its own login
+	clients    bool // the owner may sign in on a computer
+	mode       string
+	faultCount int
+	now        int64
 }
+
+// serverReady: the server can deliver the card itself, once its token is current.
+func (a *ExclusiveCard) serverReady() bool { return a.Generation > 0 && !a.relogin }
 
 type ExclusiveWindow struct {
 	Seconds   int64   `json:"seconds"`
@@ -211,22 +275,37 @@ func exclusiveWindows(plan string, q QuotaSnapshot, now int64) ([]ExclusiveWindo
 }
 
 const exclusiveColumns = `id,email,plan_type,COALESCE(tenant_id,''),created_at,ends_at,chatgpt_account_id,chatgpt_user_id,
-generation,at_expires_at,authorized_at,needs_relogin,login_verified,quota_json,quota_updated_at,quota_error,sample_id,service_days`
+generation,at_expires_at,authorized_at,needs_relogin,quota_json,quota_updated_at,quota_error,sample_id,service_days,
+verified_at,fault,fault_at,fault_count,login_note,has_inbox,` + clientLoginModeSQL + `,
+COALESCE((SELECT t.client_login FROM tenants t WHERE t.id=exclusive_accounts.tenant_id),0),
+EXISTS(SELECT 1 FROM exclusive_logins l WHERE l.card_id=exclusive_accounts.id AND l.state='active')`
 
 func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCard, error) {
 	var a ExclusiveCard
-	var created, ends, sampled int64
+	var created, ends, sampled, verified, faultAt int64
 	var raw string
-	var relogin bool
-	err := row.Scan(&a.ID, &a.Email, &a.PlanType, &a.TenantID, &created, &ends, &a.AccountID, &a.UserID, &a.Generation, &a.ATExpiresAt, &a.AuthorizedAt, &relogin, new(any), &raw, &sampled, &a.QuotaError, &a.SampleID, &a.ServiceDays)
+	var tester bool
+	err := row.Scan(&a.ID, &a.Email, &a.PlanType, &a.TenantID, &created, &ends, &a.AccountID, &a.UserID, &a.Generation, &a.ATExpiresAt, &a.AuthorizedAt, &a.relogin, &raw, &sampled, &a.QuotaError, &a.SampleID, &a.ServiceDays,
+		&verified, &a.Fault, &faultAt, &a.faultCount, &a.LoginNote, &a.HasInbox, &a.mode, &tester, &a.computers)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, ErrNotFound
 	}
 	if err != nil {
 		return a, err
 	}
-	a.sampledAt, a.endsUnix, a.hasSample = sampled, ends, a.SampleID != ""
+	a.sampledAt, a.endsUnix, a.hasSample, a.now = sampled, ends, a.SampleID != "", now
 	a.CreatedAt, a.EndsAt, a.QuotaUpdatedAt = FormatTime(created), serviceEnd(ends), FormatTime(sampled)
+	a.VerifiedAt, a.FaultAt = FormatTime(verified), FormatTime(faultAt)
+	a.clients = a.mode == ClientLoginOn || a.mode == ClientLoginTest && tester
+	switch {
+	case a.Generation == 0:
+	case a.relogin:
+		a.ServerLogin = "broken"
+	case a.ATExpiresAt <= now:
+		a.ServerLogin = "expired"
+	default:
+		a.ServerLogin = "active"
+	}
 	if raw != "" {
 		if err = json.Unmarshal([]byte(raw), &a.Quota); err != nil {
 			return a, err
@@ -246,14 +325,22 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 		a.Quota = valid
 	}
 	switch {
+	case a.Fault != "":
+		a.Status = "fault"
 	case ends <= now:
 		a.Status = "expired"
-	case a.Generation == 0:
-		a.Status = "pending"
-	case relogin:
-		a.Status = "needs_relogin"
-	case a.TenantID != "":
+	case a.TenantID != "" && (a.serverReady() || a.clients || a.computers):
 		a.Status = "assigned"
+	case a.TenantID == "" && a.PlanType != "" && !a.relogin && a.mode != ClientLoginOff:
+		// Its buyer signs in to it. A login that the server has as well only
+		// serves computers that cannot.
+		a.Status, a.CanAssign = "ready", true
+	case a.Generation == 0 && a.PlanType == "":
+		a.Status = "pending"
+	case a.Generation == 0 && a.TenantID == "":
+		a.Status = "unverified"
+	case !a.serverReady():
+		a.Status = "needs_relogin"
 	case a.ATExpiresAt <= now:
 		// The scheduler renews it. The card cannot be delivered meanwhile.
 		a.Status = "renewing"
@@ -261,10 +348,23 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 		a.Status = "ready"
 		a.CanAssign = true
 	}
+	a.judgeQuota()
+	a.CanDiscard = a.Generation == 0 && a.TenantID == ""
+	return a, nil
+}
+
+// judgeQuota decides what the last reading is good for. It depends on how the
+// card reaches the computer that asks.
+func (a *ExclusiveCard) judgeQuota() {
+	now := a.now
 	reason, trusted := a.quotaState(now)
 	a.AutoCandidate = trusted && reason == ""
-	if trusted || a.CanAssign && sampled > 0 {
-		deadline := min(sampled+ExclusiveSampleTTL, ends, a.ATExpiresAt)
+	a.QuotaValidUntil = ""
+	if trusted || a.CanAssign && a.sampledAt > 0 {
+		deadline := min(a.sampledAt+ExclusiveSampleTTL, a.endsUnix)
+		if !a.computers {
+			deadline = min(deadline, a.ATExpiresAt)
+		}
 		for _, w := range a.Quota {
 			if w.ResetAt != "" {
 				if t, e := time.Parse(time.RFC3339, w.ResetAt); e == nil && t.Unix() > 0 && t.Unix() < deadline {
@@ -277,8 +377,6 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 	if !a.CanAssign {
 		a.SampleID = ""
 	}
-	a.CanDiscard = a.Generation == 0 && a.TenantID == ""
-	return a, nil
 }
 
 // serviceEnd hides the placeholder of a card that is still in stock.
@@ -322,13 +420,18 @@ func listExclusive(tx *sql.Tx, admin bool, tenantID string, now int64) ([]Exclus
 			return nil, err
 		}
 		if !admin {
-			a.CreatedAt = ""
-			a.SampleID = ""
-			a.CanAssign = false
+			a.forOwner()
 		}
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// forOwner drops what only the administrator may know about a card.
+func (a *ExclusiveCard) forOwner() {
+	a.CreatedAt, a.SampleID, a.LoginNote, a.ServerLogin, a.VerifiedAt = "", "", "", "", ""
+	a.CanAssign, a.CanDiscard, a.HasInbox = false, false, false
+	a.Logins = nil
 }
 
 // ExclusiveTokens is for server-side maintenance and the AT-only delivery adapter.
@@ -370,7 +473,7 @@ func (s *Store) SaveExclusiveLogin(id string, generation int64, in AccountUpsert
 		if err := in.Login.check(tx, "", now); err != nil {
 			return err
 		}
-		if a.Status != "pending" && a.Status != "needs_relogin" {
+		if a.serverReady() || a.endsUnix <= now {
 			return fmt.Errorf("%w: 账号已授权或已到期，请刷新列表", ErrConflict)
 		}
 		// The login itself confirms the plan. Nothing checks it again before
@@ -379,7 +482,7 @@ func (s *Store) SaveExclusiveLogin(id string, generation int64, in AccountUpsert
 			return fmt.Errorf("%w: 授权须确认 Plus 或 Pro 套餐，请核对工作区后重试", ErrInvalid)
 		}
 	}
-	if a.Generation != generation || a.Status == "expired" {
+	if a.Generation != generation || a.endsUnix <= now {
 		return fmt.Errorf("%w: 账号已到期或授权已变更", ErrConflict)
 	}
 	if !strings.EqualFold(a.Email, strings.TrimSpace(in.Email)) || in.ChatGPTAccountID == "" || in.ChatGPTUserID == "" || in.ChatGPTAccountID != in.Bundle.ChatGPTAccountID {
@@ -413,12 +516,13 @@ func (s *Store) SaveExclusiveLogin(id string, generation int64, in AccountUpsert
 	keepReading := in.SourceKind == "refresh" && plan != "" && plan == a.PlanType && a.QuotaUpdatedAt != ""
 	_, err = tx.Exec(`UPDATE exclusive_accounts SET chatgpt_account_id=?,chatgpt_user_id=?,plan_type=?,enc_tokens=?,
 		rt_fingerprint=?,generation=generation+1,at_expires_at=?,authorized_at=?,needs_relogin=0,
-		login_verified=1,
+		login_verified=1,verified_at=CASE WHEN verified_at=0 THEN ? ELSE verified_at END,
+		fault=CASE WHEN ? THEN fault ELSE '' END,fault_count=CASE WHEN ? THEN fault_count ELSE 0 END,
 		quota_json=CASE WHEN ? THEN quota_json ELSE '' END,
 		quota_updated_at=CASE WHEN ? THEN quota_updated_at ELSE 0 END,
 		quota_error=CASE WHEN ? THEN '授权已更新，等待重新核验额度' ELSE '' END,
 		sample_id='',checked_at=0 WHERE id=?`,
-		in.ChatGPTAccountID, in.ChatGPTUserID, plan, sealed, fp, in.ATExpiresAt, now, keepReading, keepReading, keepReading, id)
+		in.ChatGPTAccountID, in.ChatGPTUserID, plan, sealed, fp, in.ATExpiresAt, now, now, in.SourceKind == "refresh", in.SourceKind == "refresh", keepReading, keepReading, keepReading, id)
 	if err != nil {
 		return exclusiveWriteErr(err)
 	}
@@ -478,10 +582,11 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 	if err != nil {
 		return false, quotaWriteError(tx, a.ID, err)
 	}
-	if err = tx.QueryRow(`SELECT coalesce(tenant_id,'') FROM exclusive_accounts WHERE id=?`, a.ID).Scan(&a.TenantID); err != nil {
+	if a, err = scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=?`, a.ID), now); err != nil {
 		return false, err
 	}
-	if relogin {
+	// Computers with their own login go on without the server's.
+	if relogin && a.Status == "needs_relogin" {
 		if err = pauseOrderTx(tx, a.ID, problem, now); err != nil {
 			return false, err
 		}
@@ -531,6 +636,15 @@ func (s *Store) AssignExclusive(id, tenantID, _, actor string) error {
 	if !a.CanAssign {
 		return conflict("not_assignable", "账号未完成授权、需要重新授权或正在续签，暂时不能分配")
 	}
+	if !a.serverReady() || a.ATExpiresAt <= now {
+		clients, err := buyerSignsIn(tx, tenantID)
+		if err != nil {
+			return err
+		}
+		if !clients {
+			return conflict("client_login_only", "这个账号要在用户电脑上登录，该用户还没有开启。请先开启，或由管理员授权账号")
+		}
+	}
 	if err = s.deliverCardTx(tx, id, tenantID, now, now+a.ServiceDays*86400, actor); err != nil {
 		return err
 	}
@@ -558,18 +672,29 @@ func (s *Store) DiscardExclusiveDraft(id, actor string) error {
 	return err
 }
 
+// serverServesSQL is true for a card (alias exclusive_accounts) that still needs
+// the server's own login: some computer of its owner cannot sign in by itself,
+// or has not done so yet. Parameter: now.
+const serverServesSQL = `CASE WHEN tenant_id IS NULL THEN ` + clientLoginModeSQL + `<>'on'
+ WHEN NOT EXISTS(SELECT 1 FROM tenants t WHERE t.id=exclusive_accounts.tenant_id AND ` + clientLoginSQL + `) THEN 1
+ ELSE EXISTS(SELECT 1 FROM devices d WHERE d.tenant_id=exclusive_accounts.tenant_id AND d.status='active' AND d.client_login=0
+   AND max(d.last_seen_at,d.last_client_seen_at)>?-604800)
+  OR EXISTS(SELECT 1 FROM grants g WHERE g.account_id=exclusive_accounts.id AND g.status IN ('active','standby')
+   AND NOT EXISTS(SELECT 1 FROM exclusive_logins l WHERE l.card_id=g.account_id AND l.device_id=g.device_id AND l.state='active')) END`
+
 // ExclusiveDue lists only server-held authorizations that need maintenance.
 // Short-lived access tokens are renewed at most once per third of their TTL.
 func (s *Store) ExclusiveDue(lead, stale int64) ([]string, error) {
 	now := s.Now().Unix()
-	rows, err := s.db.Query(`SELECT id FROM exclusive_accounts WHERE ends_at>? AND enc_tokens IS NOT NULL AND needs_relogin=0
+	rows, err := s.db.Query(`SELECT id FROM exclusive_accounts WHERE ends_at>? AND enc_tokens IS NOT NULL AND needs_relogin=0 AND fault=''
         AND (at_expires_at-?<=min(?,max(1,(at_expires_at-authorized_at)/3))
             OR checked_at=0 OR checked_at<=?-CASE WHEN quota_error<>'' THEN min(?,120)
             WHEN EXISTS(SELECT 1 FROM tenants t WHERE t.id=exclusive_accounts.tenant_id AND t.exclusive_auto_switch=1 AND t.status='active') THEN min(?,?) ELSE ? END
             OR (quota_error='' AND quota_json<>'' AND EXISTS(
                 SELECT 1 FROM json_each(NULLIF(quota_json,'')) AS w WHERE unixepoch(json_extract(w.value,'$.resetAt'))<=?
             )))
-        ORDER BY checked_at,id`, now, now, lead, now, stale, stale, ExclusiveSampleTTL, stale, now)
+        AND (`+serverServesSQL+`)
+        ORDER BY checked_at,id`, now, now, lead, now, stale, stale, ExclusiveSampleTTL, stale, now, now)
 	if err != nil {
 		return nil, err
 	}

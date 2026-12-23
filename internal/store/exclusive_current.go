@@ -14,7 +14,8 @@ var errNotExclusive = fmt.Errorf("%w: 仅个人独享用户可使用此功能", 
 // scanExclusive already invalidates windows across a known reset boundary.
 // Retained display values after a failed check are never switching evidence.
 func (a *ExclusiveCard) quotaState(now int64) (reason string, trusted bool) {
-	if a.Status != "assigned" || a.QuotaError != "" || !a.hasSample || a.ATExpiresAt <= now || a.sampledAt <= now-ExclusiveSampleTTL || a.sampledAt > now {
+	// The reading of a computer with its own login says that this login works.
+	if a.Status != "assigned" || a.QuotaError != "" || !a.hasSample || !a.computers && a.ATExpiresAt <= now || a.sampledAt <= now-ExclusiveSampleTTL || a.sampledAt > now {
 		return "", false
 	}
 	var five, week *ExclusiveWindow
@@ -61,6 +62,12 @@ func (c exclusiveChoice) exhausted() bool {
 	return c.reason != "" && c.next == ""
 }
 
+// delivers reports whether the card reaches the computer it was read for
+// without anybody signing in first.
+func (a *ExclusiveCard) delivers() bool {
+	return a.Status == "assigned" && (a.Login == LoginDevice || a.Login == LoginServer)
+}
+
 // The pointers belong to a single tenant. Sort a separate slice so the UI's
 // original card order stays intact.
 func chooseExclusive(cards []*ExclusiveCard, stored string, now int64) exclusiveChoice {
@@ -73,7 +80,7 @@ func chooseExclusive(cards []*ExclusiveCard, stored string, now int64) exclusive
 		if a.ID == stored && a.Status == "expired" {
 			expired = true
 		}
-		if a.Status == "assigned" && (current < 0 || a.ID == stored) {
+		if a.delivers() && (current < 0 || a.ID == stored) {
 			current = i
 		}
 	}
@@ -93,7 +100,7 @@ func chooseExclusive(cards []*ExclusiveCard, stored string, now int64) exclusive
 	}
 	for offset := range len(cards) {
 		target := cards[(start+offset)%len(cards)]
-		if reason, ok := target.quotaState(now); ok && reason == "" {
+		if reason, ok := target.quotaState(now); ok && reason == "" && target.delivers() {
 			c.next = target.ID
 			break
 		}
@@ -113,6 +120,8 @@ func lostReason(cards []*ExclusiveCard, stored string) string {
 		return "当前账号已收回"
 	case cards[i].Status == "needs_relogin":
 		return "当前账号需重新授权"
+	case cards[i].Login == LoginBroken || cards[i].Login == LoginRequired:
+		return "当前账号需要重新登录"
 	case cards[i].Status == "quota_pending":
 		return "当前账号额度待核验"
 	default:
@@ -139,8 +148,8 @@ func effectiveExclusive(cards []*ExclusiveCard, stored string, auto bool, now in
 
 // ownerCardsTx returns the owner's unexpired cards in display order, plus an
 // expired stored selection. Only that card can tell expiry from a user who
-// never selected one.
-func ownerCardsTx(tx *sql.Tx, tenant, stored string, now int64) ([]*ExclusiveCard, error) {
+// never selected one. The cards are read for one computer.
+func ownerCardsTx(tx *sql.Tx, tenant, device, stored string, now int64) ([]*ExclusiveCard, error) {
 	rows, err := tx.Query(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE tenant_id=? AND (ends_at>? OR id=?)
         ORDER BY created_at DESC,rowid DESC`, tenant, now, stored)
 	if err != nil {
@@ -155,13 +164,24 @@ func ownerCardsTx(tx *sql.Tx, tenant, stored string, now int64) ([]*ExclusiveCar
 		}
 		cards = append(cards, &a)
 	}
-	return cards, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return cards, reachTx(tx, device, cards...)
 }
 
-// ownerChoiceTx adds an expired stored selection that the caller's list omits.
-// chooseExclusive sorts its argument, so the caller's order is preserved.
-func ownerChoiceTx(tx *sql.Tx, tenant, stored string, auto bool, visible []*ExclusiveCard, now int64) (exclusiveChoice, error) {
-	cards := slices.Clone(visible)
+// ownerChoiceTx reads the visible cards for one computer, and adds an expired
+// stored selection that the caller's list omits. The caller's cards and their
+// order are preserved.
+func ownerChoiceTx(tx *sql.Tx, tenant, device, stored string, auto bool, visible []*ExclusiveCard, now int64) (exclusiveChoice, error) {
+	cards := make([]*ExclusiveCard, len(visible))
+	for i, a := range visible {
+		card := *a
+		cards[i] = &card
+	}
+	if err := reachTx(tx, device, cards...); err != nil {
+		return exclusiveChoice{}, err
+	}
 	if stored != "" && !slices.ContainsFunc(cards, func(a *ExclusiveCard) bool { return a.ID == stored }) {
 		a, err := scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=? AND tenant_id=? AND ends_at<=?`, stored, tenant, now), now)
 		switch {
@@ -231,11 +251,17 @@ func (s *Store) SetExclusiveCurrent(tenant, device, id, actor string) error {
 	if err != nil {
 		return err
 	}
-	if a.Status != "assigned" {
-		return fmt.Errorf("%w: 账号已到期、需要重新授权或正在核验授权", ErrConflict)
+	if err = reachTx(tx, device, &a); err != nil {
+		return err
+	}
+	if err = a.usable(); err != nil {
+		return err
+	}
+	if !a.delivers() {
+		return conflict("login_required", "这台电脑还没有登录这个账号，请在这台电脑的 Oliver ACCTS 里点「一键上号」")
 	}
 	// Keep the current card when the target cannot be delivered right now.
-	if a.ATExpiresAt <= now {
+	if a.Login == LoginServer && a.ATExpiresAt <= now {
 		return fmt.Errorf("%w: 该账号授权正在续签，请稍后再试", ErrConflict)
 	}
 	reason := "手动选择"
@@ -312,7 +338,7 @@ func (s *Store) evaluateExclusiveTx(tx *sql.Tx, tenant, device string, now int64
 	if err != nil {
 		return false, err
 	}
-	cards, err := ownerCardsTx(tx, tenant, stored, now)
+	cards, err := ownerCardsTx(tx, tenant, device, stored, now)
 	if err != nil {
 		return false, err
 	}

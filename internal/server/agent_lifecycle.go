@@ -181,6 +181,9 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 	}
 	verifyBy := store.FormatTime(v.VerifyBy)
 	reply := hub.ServerMessage{VerifyBy: &verifyBy, Type: kind, ReqID: msg.ReqID, Decision: v.Decision, DeviceID: dev.ID, TenantID: dev.TenantID, GrantID: v.GrantID, AccountID: v.AccountID, Mode: v.Mode, DeviceSeq: v.Seq, Generation: v.Generation, ServerTime: store.FormatTime(v.ServerTime), EndsAt: store.FormatTime(v.EndsAt)}
+	if v.OwnLogin {
+		reply.GraceSeconds = ownLoginGrace
+	}
 	switch kind {
 	case "verify_result":
 		if msg.Intent == "replace" && (v.Decision != "active" || v.Seq != msg.DeviceSeq || v.GrantID != msg.GrantID || v.AccountID != msg.AccountID || v.Mode != msg.Mode) {

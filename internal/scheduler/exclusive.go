@@ -53,7 +53,7 @@ func (c *Coordinator) CompleteExclusive(ctx context.Context, id string, generati
 	if err != nil {
 		return false, err
 	}
-	if a.Generation != generation || (a.Status != "pending" && a.Status != "needs_relogin") {
+	if a.Generation != generation || a.ServerLogin == "active" || a.ServerLogin == "expired" || a.Status == "expired" {
 		return false, fmt.Errorf("%w: 该账号已授权、已到期或授权已变更", store.ErrConflict)
 	}
 	if a.AccountID == "" && store.ExclusivePlan(res.UserInfo.PlanType) == "" {
@@ -72,6 +72,192 @@ func (c *Coordinator) CheckExclusive(ctx context.Context, id string) (store.Excl
 		return store.ExclusiveCard{}, err
 	}
 	return c.store.Exclusive(id)
+}
+
+const (
+	// How long the administrator waits for a computer to read its quota.
+	quotaPatience = 12 * time.Second
+	// A computer that was heard from this recently renews its own login.
+	ownLoginPresence = 3 * 60
+)
+
+// InspectExclusive reads a card's quota for the administrator. A computer with
+// its own login does it if it is there. Otherwise the server uses the access
+// token that this computer uploaded, which does not disturb its owner.
+func (c *Coordinator) InspectExclusive(ctx context.Context, id string) (store.ExclusiveCard, error) {
+	a, err := c.store.Exclusive(id)
+	if err != nil {
+		return a, err
+	}
+	logins, err := c.store.OwnLogins(id)
+	if err != nil {
+		return a, err
+	}
+	if len(logins) == 0 {
+		return c.CheckExclusive(ctx, id)
+	}
+	var answer <-chan struct{}
+	for _, l := range logins {
+		if c.hub.IsOnline(l.DeviceID) {
+			answer = c.wantQuota(id)
+			c.hub.Send(l.DeviceID, hub.ServerMessage{Type: "grants_updated"})
+		}
+	}
+	if answer != nil {
+		select {
+		case <-ctx.Done():
+			return a, ctx.Err()
+		case <-answer:
+			return c.store.Exclusive(id)
+		case <-time.After(quotaPatience):
+		}
+	}
+	defer c.lockAccount(id)()
+	now := c.store.Now().Unix()
+	for _, l := range logins {
+		if l.ATExpiresAt <= now {
+			continue
+		}
+		if err = c.readOwnQuota(ctx, l); err != nil {
+			return a, err
+		}
+		return c.store.Exclusive(id)
+	}
+	return a, fmt.Errorf("%w: 电脑不在线，上传的登录也已过期。可以先代为续签再查", store.ErrConflict)
+}
+
+// readOwnQuota asks OpenAI from here with a computer's access token.
+func (c *Coordinator) readOwnQuota(ctx context.Context, l store.OwnLogin) error {
+	res, err := c.oauth.FetchUsageResult(ctx, l.Bundle.AccessToken, l.AccountID, "")
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return c.store.SaveOwnQuota(l, store.QuotaSnapshot{}, "额度暂时读取失败，请稍后重试")
+	}
+	if res.PlanType != "" && store.ExclusivePlan(res.PlanType) != l.Plan {
+		if err = c.store.ConfirmFault(l.CardID, "plan"); err != nil {
+			return err
+		}
+		return c.store.SaveOwnQuota(l, res.Quota, "订阅和购买的不同，请确认订阅")
+	}
+	return c.store.SaveOwnQuota(l, res.Quota, "")
+}
+
+// VerifyOwnPlan checks a computer's report that the subscription changed. Only
+// the server's own answer takes the card out of use.
+func (c *Coordinator) VerifyOwnPlan(ctx context.Context, card, device string) error {
+	defer c.lockAccount(card)()
+	logins, err := c.store.OwnLogins(card)
+	if err != nil {
+		return err
+	}
+	for _, l := range logins {
+		if l.DeviceID == device && l.ATExpiresAt > c.store.Now().Unix() {
+			return c.readOwnQuota(ctx, l)
+		}
+	}
+	return nil
+}
+
+// RenewOwnLogin renews a computer's login from here. That invalidates the
+// refresh token which the computer has, so it is only for one that is away and
+// whose access token has run out. The computer fetches the new login later.
+func (c *Coordinator) RenewOwnLogin(ctx context.Context, card, login, actor string) error {
+	defer c.lockAccount(card)()
+	logins, err := c.store.OwnLogins(card)
+	if err != nil {
+		return err
+	}
+	for _, l := range logins {
+		if l.ID != login {
+			continue
+		}
+		now := c.store.Now().Unix()
+		if c.hub.IsOnline(l.DeviceID) || l.LastSeen > now-ownLoginPresence {
+			return fmt.Errorf("%w: 这台电脑在线，会自己续签", store.ErrConflict)
+		}
+		if l.ATExpiresAt > now {
+			return fmt.Errorf("%w: 这份登录还没有过期，不需要代为续签", store.ErrConflict)
+		}
+		exchange, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
+		defer cancel()
+		res, err := c.oauth.Refresh(exchange, l.Bundle.RefreshToken, "")
+		if errors.Is(err, oauth.ErrTerminalAuth) {
+			if err := c.store.LoseDeviceLogin(l.TenantID, l.DeviceID, card, l.Version); err != nil {
+				return err
+			}
+			return fmt.Errorf("%w: 这份登录已失效，需要用户在电脑上重新登录", store.ErrConflict)
+		}
+		if err != nil {
+			return fmt.Errorf("%w: 暂时无法续签，请稍后重试", store.ErrConflict)
+		}
+		in := OwnLoginInput(res)
+		in.Email = cmp.Or(in.Email, l.Email)
+		in.AccountID, in.UserID = cmp.Or(in.AccountID, l.AccountID), cmp.Or(in.UserID, l.UserID)
+		in.Bundle.IDToken = cmp.Or(in.Bundle.IDToken, l.Bundle.IDToken)
+		in.Bundle.ChatGPTAccountID = cmp.Or(in.Bundle.ChatGPTAccountID, l.AccountID)
+		return c.store.RenewOwnLogin(l, in, actor)
+	}
+	return fmt.Errorf("%w: 这份登录已经结束，请刷新列表", store.ErrNotFound)
+}
+
+// OwnLoginInput takes the identity from the tokens themselves.
+func OwnLoginInput(res *oauth.AuthResult) store.DeviceLoginInput {
+	return store.DeviceLoginInput{Bundle: res.Bundle, Email: res.UserInfo.Email, AccountID: res.UserInfo.ChatGPTAccountID, UserID: res.UserInfo.ChatGPTUserID,
+		PlanType: res.UserInfo.PlanType, ATExpiresAt: res.ATExpiresAt}
+}
+
+type quotaWait struct {
+	done  chan struct{}
+	until time.Time
+}
+
+// wantQuota asks the computers of a card for a reading. The channel closes when
+// one arrives.
+func (c *Coordinator) wantQuota(card string) <-chan struct{} {
+	c.wantedMu.Lock()
+	defer c.wantedMu.Unlock()
+	now := time.Now()
+	for id, w := range c.wanted {
+		if now.After(w.until) {
+			delete(c.wanted, id)
+		}
+	}
+	w, ok := c.wanted[card]
+	if !ok {
+		w.done = make(chan struct{})
+	}
+	w.until = now.Add(quotaPatience)
+	if c.wanted == nil {
+		c.wanted = map[string]quotaWait{}
+	}
+	c.wanted[card] = w
+	return w.done
+}
+
+// WantedQuotas tells a computer which of its cards the administrator is
+// waiting for.
+func (c *Coordinator) WantedQuotas(cards []store.ExclusiveCard) []string {
+	c.wantedMu.Lock()
+	defer c.wantedMu.Unlock()
+	var out []string
+	for _, a := range cards {
+		if w, ok := c.wanted[a.ID]; ok && a.Login == store.LoginDevice && time.Now().Before(w.until) {
+			out = append(out, a.ID)
+		}
+	}
+	return out
+}
+
+// QuotaArrived ends the wait for a reading.
+func (c *Coordinator) QuotaArrived(card string) {
+	c.wantedMu.Lock()
+	defer c.wantedMu.Unlock()
+	if w, ok := c.wanted[card]; ok {
+		close(w.done)
+		delete(c.wanted, card)
+	}
 }
 
 // How soon a card's quota may be read again at an owner's request.

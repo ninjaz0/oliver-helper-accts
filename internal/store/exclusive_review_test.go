@@ -193,10 +193,10 @@ func TestExclusiveCarrierStaysWithOwner(t *testing.T) {
 	if f.activeGrant(pd) != nil {
 		t.Fatal("stray grant considered valid")
 	}
-	if _, err := s.DeliveryAccount(id, other); !errors.Is(err, ErrConflict) {
+	if _, err := s.DeliveryAccount(id, other, pd); !errors.Is(err, ErrConflict) {
 		t.Fatal("card described to another user", err)
 	}
-	if _, _, err := s.DeliveryTokens(id, other); err == nil {
+	if _, _, err := s.DeliveryTokens(id, other, pd); err == nil {
 		t.Fatal("card tokens readable for another user")
 	}
 	exclusiveOK(t, s.initialize())
@@ -230,7 +230,7 @@ func TestExclusiveManualSwitchNeedsDeliverableTarget(t *testing.T) {
 	if g == nil || g.AccountID != a {
 		t.Fatal("working grant lost")
 	}
-	if _, _, err := s.DeliveryTokens(a, u); err != nil {
+	if _, _, err := s.DeliveryTokens(a, u, d); err != nil {
 		t.Fatal(err)
 	}
 }

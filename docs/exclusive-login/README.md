@@ -124,7 +124,8 @@
 | `enc_tokens` `rt_fingerprint` | 加密的登录和指纹，结束后清空 |
 | `chatgpt_account_id` `chatgpt_user_id` `plan_type` | 从登录里读出的身份，只记在这里 |
 | `at_expires_at` `uploaded_at` | AT 到期和最近上传时间 |
-| `state` | `active`、`broken`、`ended` |
+| `state` | `active`、`broken`、`ending`（等待撤销）、`ended` |
+| `revoke_status` | 撤销结果，最多重试 24 小时 |
 
 客户端上报的身份可以伪造，所以不写进 `exclusive_accounts` 的唯一字段，避免有人借此挡住别的账号。
 
@@ -135,6 +136,7 @@
 - `tenants.client_login`：试用名单。
 - `shop_orders.auto_replaced`：这张订单是否已经自动换过。
 - `grants.rental`：单设备租用。
+- `grants.login_id`：授权下发的是哪一份登录。换一份登录就换一个授权，客户端在同一个授权里只接受更大的版本号。
 
 ### 5.3 设备接口
 
@@ -144,13 +146,22 @@
 |---|---|
 | `POST login/start` | 核对归属、期限、尝试次数，返回 `flow`、邮箱、套餐、是否有取信链接、页面规则 |
 | `POST secret`（已有） | 增加 `field: "mail"`，凭 `flow` 读取这次登录之后收到的邮箱验证码 |
-| `POST login/result` | 上报成功的登录，或失败原因 |
+| `POST login/result` | 上报成功的登录，或失败原因。失败时返回 `outcome`：`replaced` 已换新卡、`waiting` 排队补发、`manual` 转人工 |
 | `POST login/tokens` | 上传续签后的登录 |
 | `POST login/fetch` | 取回服务器代为续签的登录，只给原来那台电脑 |
 | `POST login/lost` | 上报这台电脑的登录已失效 |
 | `POST quota` | 上报额度 |
 
-读取状态时，客户端用请求头 `X-ACCTS-Features: client-login` 表明自己支持。没有这个请求头的旧版客户端，服务器按原来的方式对待。
+读取状态时，客户端用请求头 `X-ACCTS-Features: client-login` 表明自己支持。没有这个请求头的旧版客户端，服务器按原来的方式对待。管理员点「查额度」时，状态里的 `exclusiveQuotaWanted` 列出要马上查的卡。
+
+管理接口：
+
+| 接口 | 用途 |
+|---|---|
+| `GET` `PUT /api/admin/client-login` | 开关、试用名单、页面规则 |
+| `PATCH /api/admin/exclusive/{id}/profile` | 修改密码、两步验证密钥、取信链接、套餐，同时清除异常 |
+| `POST /api/admin/exclusive/{id}/logins/{login}/renew` | 代为续签 |
+| `DELETE /api/admin/exclusive/{id}/logins/{login}` | 撤销一台电脑的登录 |
 
 ### 5.4 授权和下发
 

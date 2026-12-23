@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
+	"github.com/ninjaz0/oliver-helper-accts/internal/inbox"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/scheduler"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
@@ -75,6 +76,8 @@ type Server struct {
 	closing             bool
 	requestWG, revokeWG sync.WaitGroup
 	flows               *flowManager
+	signins             signinFlows
+	inbox               *http.Client // reads the mailboxes of exclusive cards
 	usageStore          *usagestore.Store
 	vault               *vault.Vault
 	usageOn             bool
@@ -115,6 +118,7 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		trustProxy:     cfg.TrustProxy,
 		releasesDir:    strings.TrimSpace(cfg.ReleasesDir),
 		flows:          newFlowManager(st.Now),
+		inbox:          inbox.Client(),
 		usageStore:     cfg.UsageStore,
 		vault:          cfg.Vault,
 		usageOn:        cfg.UsageEnabled == nil || *cfg.UsageEnabled,

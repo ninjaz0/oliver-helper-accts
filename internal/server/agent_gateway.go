@@ -54,6 +54,12 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /agent/v1/exclusive/auto-switch", wrap(s.handleAgentExclusive))
 	mux.HandleFunc("POST /agent/v1/exclusive/secret", wrap(s.handleAgentExclusiveSecret))
 	mux.HandleFunc("POST /agent/v1/exclusive/refresh", wrap(s.handleAgentExclusiveRefresh))
+	mux.HandleFunc("POST /agent/v1/exclusive/login/start", wrap(s.handleLoginStart))
+	mux.HandleFunc("POST /agent/v1/exclusive/login/result", wrap(s.handleLoginResult))
+	mux.HandleFunc("POST /agent/v1/exclusive/login/tokens", wrap(s.handleLoginTokens))
+	mux.HandleFunc("POST /agent/v1/exclusive/login/fetch", wrap(s.handleLoginFetch))
+	mux.HandleFunc("POST /agent/v1/exclusive/login/lost", wrap(s.handleLoginLost))
+	mux.HandleFunc("POST /agent/v1/exclusive/quota", wrap(s.handleExclusiveQuota))
 	mux.HandleFunc("POST /agent/v1/budget-cleanup", wrap(s.handleBudgetCleanup))
 	mux.HandleFunc("POST /agent/v1/grants/switch", wrap(s.handleAgentGrantSwitch))
 	mux.HandleFunc("POST /agent/v1/lease/return", wrap(s.handleAgentLeaseReturnHTTP))
@@ -304,6 +310,11 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Before anything is read: what a card needs depends on the client.
+	if err := s.store.SetDeviceFeatures(dev.TenantID, dev.ID, clientLoginSupported(r)); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
 	// Taken before the grants are read. A device compares it with the time of
 	// a stream decision to tell which of the two knows the newer term.
 	serverTime := s.store.Now().UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)
@@ -338,6 +349,10 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		resp["exclusiveCurrentId"] = state.ExclusiveCurrentID
 		resp["exclusiveAllExhausted"] = state.ExclusiveAllExhausted
 		resp["exclusiveAccounts"] = state.ExclusiveAccounts
+		resp["exclusiveClientLogin"] = state.ExclusiveClientLogin
+		if wanted := s.coord.WantedQuotas(state.ExclusiveAccounts); len(wanted) > 0 {
+			resp["exclusiveQuotaWanted"] = wanted
+		}
 	}
 	if err := s.addAgentBudgets(resp, dev); err != nil {
 		writeStoreErr(w, err)
@@ -347,7 +362,7 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		if !valid {
 			g.Status = store.GrantStatusReturning
 		}
-		acc, err := s.store.DeliveryAccount(g.AccountID, g.TenantID)
+		acc, err := s.store.DeliveryAccount(g.AccountID, g.TenantID, dev.ID)
 		// A deletion can commit between reading the grants and looking up
 		// the account. Do not turn that race into a device-wide 404.
 		if errors.Is(err, store.ErrNotFound) {
@@ -638,7 +653,7 @@ func writeAgentFrame(ctx context.Context, conn *websocket.Conn, msg hub.ServerMe
 		return wsjson.Write(wctx, conn, map[string]any{
 			"type": msg.Type, "reqId": msg.ReqID, "decision": msg.Decision, "deviceId": msg.DeviceID, "tenantId": msg.TenantID,
 			"grantId": msg.GrantID, "accountId": msg.AccountID, "mode": msg.Mode, "deviceSeq": msg.DeviceSeq, "generation": msg.Generation,
-			"serverTime": msg.ServerTime, "endsAt": msg.EndsAt, "verifyBy": verifyBy, "connId": msg.ConnID,
+			"serverTime": msg.ServerTime, "endsAt": msg.EndsAt, "verifyBy": verifyBy, "connId": msg.ConnID, "graceSeconds": msg.GraceSeconds,
 		})
 	}
 	if msg.Type == "upload_ack" || msg.Type == "return_uploaded" || msg.Type == "return_confirmed" {
@@ -807,7 +822,7 @@ func (s *Server) handleAgentMessage(ctx context.Context, dev store.Device, msg h
 			ack.DeviceSeq = 0
 			return ack
 		}
-		if acc, err := s.store.DeliveryAccount(active.AccountID, active.TenantID); err == nil {
+		if acc, err := s.store.DeliveryAccount(active.AccountID, active.TenantID, dev.ID); err == nil {
 			ack.Generation = acc.Generation
 			if active.Kind == store.GrantShare && (msg.GrantID != active.ID || msg.Generation < acc.Generation) {
 				s.coord.PushCurrentStateToDevice(dev.ID)

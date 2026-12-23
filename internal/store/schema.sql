@@ -41,6 +41,8 @@ CREATE TABLE IF NOT EXISTS tenants (
     enc_totp BLOB,
     totp_ready INTEGER NOT NULL DEFAULT 0,
     totp_last INTEGER NOT NULL DEFAULT 0,
+    -- 1 while this user tries signing in to exclusive cards on their computer.
+    client_login INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tenants_price_group ON tenants(price_group) WHERE price_group<>'';
@@ -137,6 +139,8 @@ CREATE TABLE IF NOT EXISTS devices (
     last_seen_at INTEGER NOT NULL DEFAULT 0,
     last_client_seen_at INTEGER NOT NULL DEFAULT 0,
     client_local_state TEXT NOT NULL DEFAULT '',
+    -- 1 when its client can sign in to exclusive cards by itself.
+    client_login INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_devices_tenant ON devices(tenant_id);
@@ -181,6 +185,8 @@ CREATE TABLE IF NOT EXISTS grants (
     follow_pool_expiry INTEGER NOT NULL DEFAULT 0,
     -- 1 for a share that has its account to itself (单设备租用).
     rental INTEGER NOT NULL DEFAULT 0,
+    -- The computer's own sign-in to an exclusive card that this delivers.
+    login_id TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_grants_account_status ON grants(account_id, status);
@@ -338,7 +344,15 @@ CREATE TABLE IF NOT EXISTS exclusive_accounts (
     checked_at INTEGER NOT NULL DEFAULT 0,
     -- Service starts at delivery. Until then ends_at is a far-future placeholder.
     service_days INTEGER NOT NULL DEFAULT 28 CHECK(service_days>0),
-    service_started_at INTEGER NOT NULL DEFAULT 0
+    service_started_at INTEGER NOT NULL DEFAULT 0,
+    -- When somebody first signed in to the card. 0 for a card sold unseen.
+    verified_at INTEGER NOT NULL DEFAULT 0,
+    -- Why OpenAI refused the account itself, see signin.Fault*. '' if it did not.
+    fault TEXT NOT NULL DEFAULT '',
+    fault_at INTEGER NOT NULL DEFAULT 0,
+    fault_count INTEGER NOT NULL DEFAULT 0,
+    login_note TEXT NOT NULL DEFAULT '',
+    has_inbox INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_exclusive_owner ON exclusive_accounts(tenant_id, ends_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_exclusive_identity ON exclusive_accounts(chatgpt_account_id, chatgpt_user_id)

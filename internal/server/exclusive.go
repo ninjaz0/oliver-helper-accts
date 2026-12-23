@@ -24,6 +24,11 @@ func (s *Server) registerExclusiveRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/exclusive/{id}/check", s.requireAuth(true, s.handleExclusiveCheck))
 	mux.HandleFunc("POST /api/admin/exclusive/{id}/assign", s.requireAuth(true, s.handleExclusiveAssign))
 	mux.HandleFunc("DELETE /api/admin/exclusive/{id}/draft", s.requireAuth(true, s.handleExclusiveDiscard))
+	mux.HandleFunc("PATCH /api/admin/exclusive/{id}/profile", s.requireAuth(true, s.handleExclusiveEdit))
+	mux.HandleFunc("POST /api/admin/exclusive/{id}/logins/{login}/renew", s.requireAuth(true, s.handleOwnLogin))
+	mux.HandleFunc("DELETE /api/admin/exclusive/{id}/logins/{login}", s.requireAuth(true, s.handleOwnLogin))
+	mux.HandleFunc("GET /api/admin/client-login", s.requireAuth(true, s.handleClientLogin))
+	mux.HandleFunc("PUT /api/admin/client-login", s.requireAuth(true, s.handleClientLogin))
 }
 
 // Reject trailing entries and unknown fields, without reflecting any input.
@@ -76,7 +81,7 @@ func (s *Server) handleExclusiveAdd(w http.ResponseWriter, r *http.Request, a au
 }
 
 func (s *Server) handleExclusiveCheck(w http.ResponseWriter, r *http.Request, _ authCtx) {
-	card, err := s.coord.CheckExclusive(r.Context(), r.PathValue("id"))
+	card, err := s.coord.InspectExclusive(r.Context(), r.PathValue("id"))
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return
@@ -258,9 +263,14 @@ func (s *Server) handleAgentExclusiveSecret(w http.ResponseWriter, r *http.Reque
 	var body struct {
 		ID    string `json:"id"`
 		Field string `json:"field"`
+		Flow  string `json:"flow"` // the sign-in that a code from the mailbox is for
 	}
 	d, ok := s.agentExclusiveCard(w, r, &body, &body.ID)
 	if !ok {
+		return
+	}
+	if body.Field == "mail" {
+		s.mailCode(w, r, d, body.ID, body.Flow)
 		return
 	}
 	// A window reads one code per period, plus one each time it regains focus.

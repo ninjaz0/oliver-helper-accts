@@ -67,6 +67,8 @@ CREATE TABLE IF NOT EXISTS shop_orders (
     paused_at INTEGER NOT NULL DEFAULT 0,
     -- 1 while an aftersale order waits for a replacement card.
     reissue INTEGER NOT NULL DEFAULT 0,
+    -- 1 once a card that never worked was replaced without an administrator.
+    auto_replaced INTEGER NOT NULL DEFAULT 0,
     closed_at INTEGER NOT NULL DEFAULT 0,
     -- An open request of the user, then the answer to the last one.
     help TEXT NOT NULL DEFAULT '',

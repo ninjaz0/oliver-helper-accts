@@ -177,6 +177,7 @@ type Verdict struct {
 	GrantID, AccountID, Mode            string
 	Seq, Generation, ServerTime, EndsAt int64
 	VerifyBy                            int64 // The part of EndsAt that is a usage check, not the grant's term.
+	OwnLogin                            bool  // The computer keeps the login, Generation is its version.
 }
 
 func (s *Store) TouchDeviceHeartbeat(id string, info *AppInfo) error {
@@ -213,11 +214,11 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 	v = Verdict{Decision: "none", Seq: d.Seq, ServerTime: now}
 	var status, outcome, access, target string
 	var late, cleaned bool
-	err = tx.QueryRow(`SELECT g.id,g.account_id,g.kind,g.status,g.return_outcome,a.generation,g.ends_at,
+	err = tx.QueryRow(`SELECT g.id,g.account_id,g.kind,g.status,g.return_outcome,`+deliveredVersionSQL("g", "a")+`,g.login_id<>'',g.ends_at,
  t.access_mode,CASE WHEN t.access_mode='single' THEN t.single_account_id ELSE t.current_account_id END,
  `+closedLeaseSQL+`,g.late_returned_at>0
  FROM grants g JOIN accounts a ON a.id=g.account_id JOIN tenants t ON t.id=g.tenant_id
- WHERE g.device_id=? AND ((?<>'' AND g.id=?) OR (?='' AND g.status IN ('active','returning')))`, id, c.GrantID, c.GrantID, c.GrantID).Scan(&v.GrantID, &v.AccountID, &v.Mode, &status, &outcome, &v.Generation, &v.EndsAt, &access, &target, &late, &cleaned)
+ WHERE g.device_id=? AND ((?<>'' AND g.id=?) OR (?='' AND g.status IN ('active','returning')))`, id, c.GrantID, c.GrantID, c.GrantID).Scan(&v.GrantID, &v.AccountID, &v.Mode, &status, &outcome, &v.Generation, &v.OwnLogin, &v.EndsAt, &access, &target, &late, &cleaned)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return v, err
 	}
@@ -234,6 +235,8 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 		v.Decision = "revoked"
 	case status == GrantStatusActive && d.Protocol >= 2 && access != AccessPoolFree && target != v.AccountID:
 		v.Decision = "none"
+	case v.OwnLogin && v.Generation == 0:
+		// The sign-in has ended, and its grant is about to.
 	case status == GrantStatusActive && d.Enabled && v.AccountID != d.Excluded:
 		v.Decision = "active"
 	}
@@ -308,9 +311,9 @@ func (s *Store) CheckDelivery(id, gid string, seq, gen int64, stateOnly, legacy 
  WHERE g.id=? AND g.device_id=? AND g.status='active' AND d.status='active'
  AND (d.protocol_version=1 OR t.access_mode='pool_free' OR g.account_id=CASE WHEN t.access_mode='single' THEN t.single_account_id ELSE t.current_account_id END)
  AND (a.exclusive_id IS NULL OR (t.user_kind='exclusive' AND t.status='active' AND g.kind='share' AND d.exclusive_current_id=a.exclusive_id
- AND EXISTS(SELECT 1 FROM exclusive_accounts x WHERE x.id=a.exclusive_id AND x.tenant_id=t.id
- AND x.generation=a.generation AND x.needs_relogin=0 AND x.ends_at=g.ends_at AND x.at_expires_at>?)))
- AND d.dispatch_enabled=1 AND d.excluded_account_id<>g.account_id AND a.generation=?`, gid, id, now, gen).Scan(&current, &ends, &firstPush, &acknowledged)
+ AND EXISTS(SELECT 1 FROM exclusive_accounts x WHERE x.id=a.exclusive_id AND x.tenant_id=t.id AND x.fault='' AND x.ends_at=g.ends_at
+ AND (g.login_id<>'' OR x.generation=a.generation AND x.needs_relogin=0 AND x.at_expires_at>?))))
+ AND d.dispatch_enabled=1 AND d.excluded_account_id<>g.account_id AND `+deliveredVersionSQL("g", "a")+`=?`, gid, id, now, gen).Scan(&current, &ends, &firstPush, &acknowledged)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && (stateOnly != acknowledged || !legacy && seq != current) {
 		return 0, 0, s.rejectContact(tx, ErrConflict)
 	}
@@ -359,7 +362,7 @@ func (s *Store) RecordGrantAck(gid, id string, gen int64) error {
 	defer s.rollbackTx(tx)
 	_, err = tx.Exec(`UPDATE grants SET last_ack_generation=?1,last_ack_at=?2
 		WHERE id=?3 AND device_id=?4 AND status IN ('active','returning') AND ?1>=last_ack_generation
-		AND ?1 <= (SELECT generation FROM accounts WHERE id=grants.account_id)`, gen, now, gid, id)
+		AND ?1 <= (SELECT `+deliveredVersionSQL("grants", "a")+` FROM accounts a WHERE a.id=grants.account_id)`, gen, now, gid, id)
 	if err != nil {
 		return err
 	}

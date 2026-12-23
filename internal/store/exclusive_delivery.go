@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -73,31 +74,51 @@ func guardExclusiveCarriers(tx *sql.Tx, now int64) error {
 // An exclusive card is only described to its owner's grants. A rollback to a
 // release without these checks could otherwise leave another user's grant on
 // the carrier row.
-func (s *Store) DeliveryAccount(id, tenant string) (Account, error) {
+func (s *Store) DeliveryAccount(id, tenant, device string) (Account, error) {
 	if !IsExclusiveID(id) {
 		return s.GetAccount(id)
 	}
-	a, err := s.Exclusive(id)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return Account{}, err
 	}
-	if a.Status != "assigned" || tenant == "" || a.TenantID != tenant {
+	defer tx.Rollback()
+	a, err := scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=?`, id), s.Now().Unix())
+	if errors.Is(err, ErrNotFound) {
+		return Account{}, deletedOrMissing(tx, id)
+	}
+	if err != nil {
+		return Account{}, err
+	}
+	if err = reachTx(tx, device, &a); err != nil {
+		return Account{}, err
+	}
+	if !a.delivers() || tenant == "" || a.TenantID != tenant {
 		return Account{}, ErrConflict
 	}
-	return Account{
+	out := Account{
 		ID: id, Label: a.Email, Email: a.Email, PlanType: a.PlanType,
 		ChatGPTAccountID: a.AccountID, ChatGPTUserID: a.UserID,
 		Generation: a.Generation, ATExpiresAt: a.ATExpiresAt,
 		Mode: ModeShared, RefreshOwner: RefreshOwnerServer, DispatchMode: GrantShare,
-	}, nil
+	}
+	if a.Login == LoginDevice {
+		out.OwnLogin, out.Generation = true, a.LoginVersion
+		if err = tx.QueryRow(`SELECT chatgpt_account_id,chatgpt_user_id,at_expires_at FROM exclusive_logins WHERE card_id=? AND device_id=? AND state='active'`, id, device).
+			Scan(&out.ChatGPTAccountID, &out.ChatGPTUserID, &out.ATExpiresAt); err != nil {
+			return Account{}, err
+		}
+	}
+	return out, nil
 }
 
-func (s *Store) DeliveryTokens(id, tenant string) (Account, vault.TokenBundle, error) {
+// DeliveryTokens returns no tokens for a computer that keeps its own login.
+func (s *Store) DeliveryTokens(id, tenant, device string) (Account, vault.TokenBundle, error) {
 	if !IsExclusiveID(id) {
 		return s.GetAccountTokens(id)
 	}
-	a, err := s.DeliveryAccount(id, tenant)
-	if err != nil {
+	a, err := s.DeliveryAccount(id, tenant, device)
+	if err != nil || a.OwnLogin {
 		return a, vault.TokenBundle{}, err
 	}
 	if a.ATExpiresAt <= s.Now().Unix() {
@@ -226,32 +247,31 @@ type ExclusiveState struct {
 	ExclusiveCurrentID    string          `json:"exclusiveCurrentId"`
 	ExclusiveAllExhausted bool            `json:"exclusiveAllExhausted"`
 	ExclusiveAccounts     []ExclusiveCard `json:"exclusiveAccounts"`
+	// ExclusiveClientLogin asks this computer to sign in to its cards itself.
+	ExclusiveClientLogin bool `json:"exclusiveClientLogin,omitempty"`
 }
 
 // exclusiveStateTx is the owner's card list with one computer's selection.
 func exclusiveStateTx(tx *sql.Tx, tenant, device string, now int64) (ExclusiveState, error) {
 	var v ExclusiveState
 	var active bool
-	err := tx.QueryRow(`SELECT t.user_kind,t.status='active',t.exclusive_auto_switch,d.exclusive_current_id
- FROM tenants t JOIN devices d ON d.tenant_id=t.id WHERE t.id=? AND d.id=?`, tenant, device).Scan(&v.UserKind, &active, &v.ExclusiveAutoSwitch, &v.ExclusiveCurrentID)
+	err := tx.QueryRow(`SELECT t.user_kind,t.status='active',t.exclusive_auto_switch,d.exclusive_current_id,d.client_login=1 AND `+clientLoginSQL+`
+ FROM tenants t JOIN devices d ON d.tenant_id=t.id WHERE t.id=? AND d.id=?`, tenant, device).Scan(&v.UserKind, &active, &v.ExclusiveAutoSwitch, &v.ExclusiveCurrentID, &v.ExclusiveClientLogin)
 	if err != nil {
 		return v, err
 	}
 	if v.UserKind != UserKindExclusive || !active {
-		v.ExclusiveCurrentID = ""
+		v.ExclusiveCurrentID, v.ExclusiveClientLogin = "", false
 		if v.UserKind == UserKindExclusive {
 			v.ExclusiveAccounts = []ExclusiveCard{} // a suspended owner sees no cards
 		}
 		return v, nil
 	}
-	cards, err := ownerCardsTx(tx, tenant, v.ExclusiveCurrentID, now)
+	cards, err := ownerCardsTx(tx, tenant, device, v.ExclusiveCurrentID, now)
 	if err != nil {
 		return v, err
 	}
-	choice, err := ownerChoiceTx(tx, tenant, v.ExclusiveCurrentID, v.ExclusiveAutoSwitch, cards, now)
-	if err != nil {
-		return v, err
-	}
+	choice := effectiveExclusive(slices.Clone(cards), v.ExclusiveCurrentID, v.ExclusiveAutoSwitch, now)
 	v.ExclusiveCurrentID = choice.current
 	v.ExclusiveAllExhausted = v.ExclusiveAutoSwitch && choice.exhausted()
 	v.ExclusiveAccounts = []ExclusiveCard{}
@@ -261,8 +281,8 @@ func exclusiveStateTx(tx *sql.Tx, tenant, device string, now int64) (ExclusiveSt
 			continue
 		}
 		card := *a
-		card.TenantID, card.CreatedAt, card.SampleID = "", "", ""
-		card.CanAssign = false
+		card.forOwner()
+		card.TenantID = ""
 		card.IsCurrent = card.ID == choice.current
 		v.ExclusiveAccounts = append(v.ExclusiveAccounts, card)
 	}
@@ -404,8 +424,8 @@ func (s *Store) commitExclusive(tx *sql.Tx, tenant, refresh string, notify bool)
 func (s *Store) reconcileExclusiveTx(tx *sql.Tx, tenant, device string, enabled bool, target ExclusiveCard, now int64) (ExclusiveDelivery, error) {
 	ev := ExclusiveDelivery{DeviceID: device}
 	old := Grant{TenantID: tenant, DeviceID: device, Kind: GrantShare}
-	err := tx.QueryRow(`SELECT g.id,g.account_id,g.status,g.ends_at FROM grants g JOIN accounts a ON a.id=g.account_id
- WHERE g.device_id=? AND g.status IN ('active','standby') AND a.exclusive_id IS NOT NULL`, device).Scan(&old.ID, &old.AccountID, &old.Status, &old.EndsAt)
+	err := tx.QueryRow(`SELECT g.id,g.account_id,g.status,g.ends_at,g.login_id FROM grants g JOIN accounts a ON a.id=g.account_id
+ WHERE g.device_id=? AND g.status IN ('active','standby') AND a.exclusive_id IS NOT NULL`, device).Scan(&old.ID, &old.AccountID, &old.Status, &old.EndsAt, &old.LoginID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return ev, err
 	}
@@ -414,7 +434,10 @@ func (s *Store) reconcileExclusiveTx(tx *sql.Tx, tenant, device string, enabled 
 	if !enabled {
 		status = GrantStatusStandby
 	}
-	if old.ID != "" && old.AccountID == target.ID && old.Status == status && old.EndsAt > now && old.EndsAt != target.endsUnix {
+	// Another login starts another grant. A computer accepts only newer
+	// versions within one grant, and each login counts its own.
+	same := old.ID != "" && old.AccountID == target.ID && old.LoginID == target.loginID && old.Status == status
+	if same && old.EndsAt > now && old.EndsAt != target.endsUnix {
 		// A renewal keeps the login on the computer and only moves its end.
 		if err = requireOne(tx.Exec(`UPDATE grants SET ends_at=? WHERE id=? AND status=?`, target.endsUnix, old.ID, old.Status)); err != nil {
 			return ev, err
@@ -423,7 +446,7 @@ func (s *Store) reconcileExclusiveTx(tx *sql.Tx, tenant, device string, enabled 
 		return ev, bumpDevice(tx, device)
 	}
 	if old.ID != "" {
-		if old.AccountID == target.ID && old.EndsAt == target.endsUnix && old.Status == status {
+		if same && old.EndsAt == target.endsUnix {
 			return ev, nil
 		}
 		old.PreviousStatus = old.Status
@@ -447,7 +470,7 @@ func (s *Store) reconcileExclusiveTx(tx *sql.Tx, tenant, device string, enabled 
      VALUES(?,?,'','shared',?,?,X'',?,?) ON CONFLICT(id) DO UPDATE SET mode='shared',generation=excluded.generation,at_expires_at=excluded.at_expires_at,updated_at=excluded.updated_at WHERE accounts.exclusive_id=excluded.exclusive_id`, target.ID, target.ID, target.Generation, target.ATExpiresAt, now, now)); err != nil {
 				return ev, err
 			}
-			g := Grant{ID: NewID("grt"), TenantID: tenant, DeviceID: device, AccountID: target.ID, Kind: GrantShare, Status: status, StartsAt: now, EndsAt: target.endsUnix, CreatedAt: now}
+			g := Grant{ID: NewID("grt"), TenantID: tenant, DeviceID: device, AccountID: target.ID, Kind: GrantShare, Status: status, StartsAt: now, EndsAt: target.endsUnix, CreatedAt: now, LoginID: target.loginID}
 			if err = insertGrantTx(tx, g); err != nil {
 				return ev, err
 			}

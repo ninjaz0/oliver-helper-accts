@@ -1,0 +1,683 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
+)
+
+// signsIn turns the switch on for everybody.
+func (f *poolFixture) signsIn(mode string, testers ...string) {
+	f.t.Helper()
+	exclusiveOK(f.t, f.st.SetClientLogin(mode, append([]string{}, testers...), "platform"))
+}
+
+// laptop is a computer whose client can sign in.
+func (f *poolFixture) laptop(owner string) string {
+	f.t.Helper()
+	id := f.device(owner)
+	exclusiveOK(f.t, f.st.SetDeviceFeatures(owner, id, true))
+	return id
+}
+
+// unseen puts a card in stock that nobody has signed in to.
+func (f *poolFixture) unseen(label, plan string) string {
+	f.t.Helper()
+	id, err := f.st.CreateExclusive(ExclusiveInput{Email: label + "@example.test", Password: demoExclusivePassword, TOTPSecret: demoExclusiveSeed, Plan: plan}, "platform")
+	exclusiveOK(f.t, err)
+	return id
+}
+
+// login is what a computer uploads for a card. serial tells sign-ins apart.
+func (f *poolFixture) login(card, serial string, version int64) DeviceLoginInput {
+	f.t.Helper()
+	a := loadExclusiveTest(f.t, f.st, card)
+	plan := a.PlanType
+	return DeviceLoginInput{Version: version, Email: strings.ToUpper(a.Email), AccountID: "ws-" + card, UserID: "user-" + card, PlanType: plan, ATExpiresAt: f.unix(240 * time.Hour),
+		Bundle: vault.TokenBundle{AccessToken: fmt.Sprintf("own-at-%s-%d", serial, version), RefreshToken: fmt.Sprintf("own-rt-%s-%d", serial, version), ChatGPTAccountID: "ws-" + card}}
+}
+
+func (f *poolFixture) signIn(owner, device, card, serial string) {
+	f.t.Helper()
+	exclusiveOK(f.t, f.st.SaveDeviceLogin(owner, device, card, f.login(card, serial, 1)))
+}
+
+func (f *poolFixture) card(owner, device, id string) ExclusiveCard {
+	f.t.Helper()
+	state, err := f.st.ExclusiveState(owner, device)
+	exclusiveOK(f.t, err)
+	i := slices.IndexFunc(state.ExclusiveAccounts, func(a ExclusiveCard) bool { return a.ID == id })
+	if i < 0 {
+		return ExclusiveCard{}
+	}
+	return state.ExclusiveAccounts[i]
+}
+
+// loginRow reads the latest sign-in of a computer to a card.
+func (f *poolFixture) loginRow(card, device string) (state, revoke string, sealed bool) {
+	f.t.Helper()
+	exclusiveOK(f.t, f.st.db.QueryRow(`SELECT state,revoke_status,enc_tokens IS NOT NULL FROM exclusive_logins WHERE card_id=? AND device_id=? ORDER BY rowid DESC LIMIT 1`, card, device).Scan(&state, &revoke, &sealed))
+	return
+}
+
+func (f *poolFixture) revoked() []string {
+	f.t.Helper()
+	var got []string
+	for {
+		did, err := f.st.ProcessLoginRevocation(context.Background(), func(_ context.Context, token string) error {
+			got = append(got, token)
+			return nil
+		})
+		exclusiveOK(f.t, err)
+		if !did {
+			return got
+		}
+	}
+}
+
+func TestClientLoginFromSaleToTheEnd(t *testing.T) {
+	f := newShop(t)
+	s := f.st
+	u := f.user("alice", "")
+	d := f.laptop(u)
+	other := f.laptop(u)
+	id := f.unseen("one", "plus")
+	p := f.plus(1000)
+	f.fund(u, 5000, 0)
+
+	// Without the switch nobody can sign in, so the card cannot be sold.
+	o := f.buy(u, p, "")
+	if o.Status != OrderQueued || loadExclusiveTest(t, s, id).Status != "unverified" {
+		t.Fatal("sold a card that nobody can use", o.Status)
+	}
+	f.signsIn(ClientLoginOn)
+	exclusiveOK(t, s.DispatchShop())
+	if o = f.order(o.ID); o.Status != OrderActive || o.CardID != id {
+		t.Fatal("not delivered", o.Status)
+	}
+	if a := f.card(u, d, id); a.Status != "assigned" || a.Login != LoginRequired || a.IsCurrent || f.activeGrant(d) != nil {
+		t.Fatalf("before the sign-in: %+v", a)
+	}
+	wantCode(t, s.SetExclusiveCurrent(u, d, id, DeviceOwner(d)), "login_required")
+
+	start, err := s.StartDeviceLogin(u, d, id)
+	exclusiveOK(t, err)
+	if start.Email != "one@example.test" || start.Plan != "plus" || strings.Contains(fmt.Sprintf("%v %+v %#v", start, start, start), "one@") {
+		t.Fatal("wrong start")
+	}
+	f.signIn(u, d, id, "a")
+	f.signIn(u, d, id, "a") // the answer got lost, the computer repeats
+	a := f.card(u, d, id)
+	if a.Login != LoginDevice || a.LoginVersion != 1 || !a.IsCurrent {
+		t.Fatalf("after the sign-in: %+v", a)
+	}
+	if b := f.card(u, other, id); b.Login != LoginRequired || b.IsCurrent || f.activeGrant(other) != nil {
+		t.Fatalf("the other computer got a login: %+v", b)
+	}
+	g := f.activeGrant(d)
+	if g == nil || g.AccountID != id || g.EndsAt != o.ends {
+		t.Fatalf("grant %+v", g)
+	}
+	acc, bundle, err := s.DeliveryTokens(id, u, d)
+	if err != nil || !acc.OwnLogin || acc.Generation != 1 || bundle != (vault.TokenBundle{}) {
+		t.Fatalf("delivers %+v, %v", acc, err)
+	}
+	if _, _, err = s.DeliveryTokens(id, u, other); !errors.Is(err, ErrConflict) {
+		t.Fatal("tokens for a computer that never signed in", err)
+	}
+
+	// Renewals count up. A lost answer may be repeated, an old one is refused.
+	exclusiveOK(t, s.RenewDeviceLogin(u, d, id, f.login(id, "a", 2)))
+	exclusiveOK(t, s.RenewDeviceLogin(u, d, id, f.login(id, "a", 2)))
+	wantCode(t, s.RenewDeviceLogin(u, d, id, f.login(id, "b", 2)), "login_outdated")
+	wantCode(t, s.RenewDeviceLogin(u, d, id, f.login(id, "a", 1)), "login_outdated")
+	wantCode(t, s.RenewDeviceLogin(u, other, id, f.login(id, "a", 3)), "login_ended")
+	stranger := f.login(id, "a", 3)
+	stranger.UserID = "user-else"
+	wantCode(t, s.RenewDeviceLogin(u, d, id, stranger), "wrong_account")
+	if again := f.activeGrant(d); again == nil || again.ID != g.ID {
+		t.Fatal("a renewal started another grant")
+	}
+
+	// The server renews for a computer that is away. Only that one gets it back.
+	own, err := s.OwnLogins(id)
+	if err != nil || len(own) != 1 || own[0].Version != 2 || own[0].Bundle.RefreshToken != "own-rt-a-2" {
+		t.Fatal("backup", len(own), err)
+	}
+	exclusiveOK(t, s.RenewOwnLogin(own[0], f.login(id, "server", 0), "platform"))
+	version, bundle, err := s.DeviceLoginTokens(u, d, id, 2)
+	if err != nil || version != 3 || bundle.RefreshToken != "own-rt-server-0" {
+		t.Fatal("fetch", version, err)
+	}
+	if version, bundle, err = s.DeviceLoginTokens(u, d, id, 3); err != nil || version != 3 || bundle.RefreshToken != "" {
+		t.Fatal("tokens sent again", version, err)
+	}
+	_, _, err = s.DeviceLoginTokens(u, other, id, 0)
+	wantCode(t, err, "login_ended")
+
+	// The other computer signs in as well, then its login breaks. The first one
+	// is not affected.
+	f.signIn(u, other, id, "c")
+	exclusiveOK(t, s.LoseDeviceLogin(u, other, id, 1))
+	if a = f.card(u, other, id); a.Login != LoginBroken || a.IsCurrent || f.activeGrant(other) != nil {
+		t.Fatalf("a broken login goes on: %+v", a)
+	}
+	if state, _, sealed := f.loginRow(id, other); state != "broken" || sealed {
+		t.Fatal("kept a login that does not work", state)
+	}
+	if f.activeGrant(d) == nil {
+		t.Fatal("the other computer lost its login too")
+	}
+	f.signIn(u, other, id, "e")
+	if f.activeGrant(other) == nil {
+		t.Fatal("no way back after a new sign-in")
+	}
+
+	// At the end of the service nothing is left that works.
+	f.now = time.Unix(o.ends, 0).UTC()
+	exclusiveOK(t, s.ShopPass())
+	ended, err := s.EndDeviceLogins()
+	if err != nil || !ended || f.activeGrant(d) != nil {
+		t.Fatal("still usable", err)
+	}
+	if _, err = s.StartDeviceLogin(u, d, id); !errors.Is(err, ErrConflict) {
+		t.Fatal("signs in after the end", err)
+	}
+	got := f.revoked()
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"own-rt-e-1", "own-rt-server-0"}) {
+		t.Fatal("revoked", got)
+	}
+	for _, dev := range []string{d, other} {
+		if state, revoke, sealed := f.loginRow(id, dev); state != "ended" || revoke != "accepted" || sealed {
+			t.Fatal("left behind", state, revoke, sealed)
+		}
+	}
+	if ended, err = s.EndDeviceLogins(); err != nil || ended || len(f.revoked()) != 0 {
+		t.Fatal("not settled", err)
+	}
+}
+
+// A card that OpenAI refuses at the first sign-in is replaced on the spot, but
+// a buyer cannot go through the whole stock that way.
+func TestRefusedCardIsReplacedOncePerOrder(t *testing.T) {
+	f := newShop(t)
+	s := f.st
+	f.signsIn(ClientLoginOn)
+	u := f.user("alice", "")
+	d := f.laptop(u)
+	first, second, third := f.unseen("one", "plus"), f.unseen("two", "plus"), f.unseen("three", "plus")
+	f.fund(u, 5000, 0)
+	o := f.buy(u, f.plus(1000), "")
+	if o.CardID != first {
+		t.Fatal("not the oldest card", o.CardID)
+	}
+	f.now = f.now.Add(day)
+	_, err := s.FailDeviceLogin(u, d, first, "closed the window")
+	if !errors.Is(err, ErrInvalid) || loadExclusiveTest(t, s, first).Fault != "" {
+		t.Fatal("blamed the account for something else", err)
+	}
+	out, err := s.FailDeviceLogin(u, d, first, "password")
+	if err != nil || out.Outcome != FaultReplaced || out.CardID != second {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	// The buyer paid for the full term and lost a day before the replacement.
+	got := f.order(o.ID)
+	if got.Status != OrderActive || got.CardID != second || got.ends != o.ends || f.card(u, d, second).Login != LoginRequired || f.card(u, d, first).ID != "" {
+		t.Fatalf("replaced wrongly: %+v", got)
+	}
+	bad := loadExclusiveTest(t, s, first)
+	if bad.Status != "fault" || bad.Fault != "password" || bad.LoginNote == "" || bad.CanAssign {
+		t.Fatalf("the refused card: %+v", bad)
+	}
+	// The same report again must not cost a second card.
+	if _, err = s.FailDeviceLogin(u, d, first, "password"); !errors.Is(err, ErrConflict) && !errors.Is(err, ErrNotFound) {
+		t.Fatal("reported twice", err)
+	}
+
+	out, err = s.FailDeviceLogin(u, d, second, "blocked")
+	if err != nil || out.Outcome != FaultManual || out.CardID != "" {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if got = f.order(o.ID); got.Status != OrderAftersale || got.CardID != second || got.Reissue || loadExclusiveTest(t, s, third).TenantID != "" {
+		t.Fatalf("the clock goes on: %+v", got)
+	}
+	// Corrected by the administrator, the same card works and gives the time back.
+	f.now = f.now.Add(3 * day)
+	exclusiveOK(t, s.EditExclusive(second, ExclusiveEdit{Password: "corrected"}, "platform"))
+	if a := f.card(u, d, second); a.Login != LoginRequired || a.Fault != "" {
+		t.Fatalf("still blocked: %+v", a)
+	}
+	f.signIn(u, d, second, "a")
+	if got = f.order(o.ID); got.Status != OrderActive || got.ends != o.ends+3*86400 || f.activeGrant(d) == nil {
+		t.Fatalf("not resumed: %+v", got)
+	}
+	// It has worked. From now on a refusal is a matter for the administrator.
+	if out, err = s.FailDeviceLogin(u, d, second, "password"); err != nil || out.Outcome != FaultManual || f.order(o.ID).Status != OrderActive || f.activeGrant(d) == nil {
+		t.Fatalf("a working login was taken away: %+v, %v", out, err)
+	}
+	if _, err = s.FailDeviceLogin(u, d, second, "password"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.StartDeviceLogin(u, d, second)
+	wantCode(t, err, "card_fault")
+}
+
+func TestRefusedCardWaitsForStock(t *testing.T) {
+	f := newShop(t)
+	s := f.st
+	f.signsIn(ClientLoginOn)
+	u := f.user("alice", "")
+	d := f.laptop(u)
+	first := f.unseen("one", "plus")
+	f.fund(u, 5000, 0)
+	o := f.buy(u, f.plus(1000), "")
+	f.now = f.now.Add(time.Minute)
+	out, err := s.FailDeviceLogin(u, d, first, "code")
+	if err != nil || out.Outcome != FaultWaiting {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if got := f.order(o.ID); got.Status != OrderAftersale || !got.Reissue {
+		t.Fatalf("%+v", got)
+	}
+	exclusiveOK(t, s.DispatchShop()) // the refused card is not in stock
+	if f.order(o.ID).Status != OrderAftersale {
+		t.Fatal("delivered a refused card")
+	}
+	// Its owner may have seen the password, so it only comes back with a new one.
+	wantCode(t, s.EditExclusive(first, ExclusiveEdit{TOTPSecret: "GEZDGNBVGY3TQOJQ"}, "platform"), "password_seen")
+	exclusiveOK(t, s.EditExclusive(first, ExclusiveEdit{Password: "a new password"}, "platform"))
+	f.now = f.now.Add(2 * day)
+	exclusiveOK(t, s.DispatchShop())
+	if got := f.order(o.ID); got.Status != OrderActive || got.CardID != first || got.ends != o.ends+2*86400 {
+		t.Fatalf("not delivered: %+v", got)
+	}
+	secret, err := s.ExclusiveSecret(u, d, first, ExclusiveFieldPassword)
+	if err != nil || secret.Value != "a new password" {
+		t.Fatal("wrong password", err)
+	}
+}
+
+func TestWhoSignsIn(t *testing.T) {
+	f := newShop(t)
+	s := f.st
+	tester, other := f.user("tester", ""), f.user("other", "")
+	f.fund(tester, 5000, 0)
+	f.fund(other, 5000, 0)
+	p := f.plus(1000)
+	waiting, wants := f.buy(other, p, ""), f.buy(tester, p, "")
+	if err := s.SetClientLogin(ClientLoginTest, []string{f.tenant("pooled")}, "platform"); !errors.Is(err, ErrInvalid) {
+		t.Fatal("a pool user takes part", err)
+	}
+	f.signsIn(ClientLoginTest, tester)
+	unseen := f.unseen("unseen", "plus")
+	exclusiveOK(t, s.DispatchShop())
+	// The first in line cannot use this card, and must not hold up the second.
+	if f.order(waiting.ID).Status != OrderQueued || f.order(wants.ID).CardID != unseen {
+		t.Fatal("the unseen card went to the wrong user")
+	}
+	for user, want := range map[string]int64{tester: 1, other: 0} {
+		f.unseen("more-"+user, "plus")
+		list, err := s.ProductsFor(user)
+		exclusiveOK(t, err)
+		if (list[0].Stock > 0) != (want > 0) {
+			t.Fatalf("%s sees %d in stock", user, list[0].Stock)
+		}
+	}
+	ready := f.readyCard("ready", "plus").ID
+	exclusiveOK(t, s.DispatchShop())
+	if f.order(waiting.ID).CardID != ready {
+		t.Fatal("not served from the server's own logins")
+	}
+	wantCode(t, s.AssignExclusive(f.unseen("manual", "plus"), other, "", "platform"), "client_login_only")
+
+	// An old client can neither sign in nor be told how.
+	old, laptop := f.device(tester), f.laptop(tester)
+	if a := f.card(tester, old, unseen); a.Status != "update_required" || a.Login != "" {
+		t.Fatalf("old client: %+v", a)
+	}
+	_, err := s.StartDeviceLogin(tester, old, unseen)
+	wantCode(t, err, "client_update")
+	d := f.device(other)
+	exclusiveOK(t, s.EnsureExclusiveDeviceGrant(other, d))
+	if a := f.card(other, d, ready); a.Login != LoginServer || f.activeGrant(d) == nil {
+		t.Fatalf("others go on as before: %+v", a)
+	}
+	exclusiveOK(t, s.SetDeviceFeatures(other, d, true))
+	_, err = s.StartDeviceLogin(other, d, ready)
+	wantCode(t, err, "client_login_off")
+
+	// Turning the switch off ends nothing that works, and allows its repair.
+	f.signIn(tester, laptop, unseen, "a")
+	f.signsIn(ClientLoginOff)
+	if a := f.card(tester, laptop, unseen); a.Login != LoginDevice || f.activeGrant(laptop) == nil {
+		t.Fatalf("cut off: %+v", a)
+	}
+	exclusiveOK(t, s.LoseDeviceLogin(tester, laptop, unseen, 1))
+	if _, err = s.StartDeviceLogin(tester, laptop, unseen); err != nil {
+		t.Fatal("cannot repair its login", err)
+	}
+	f.signIn(tester, laptop, unseen, "b")
+
+	// A client that went back to an old version cannot use its login.
+	exclusiveOK(t, s.SetDeviceFeatures(tester, laptop, false))
+	if a := f.card(tester, laptop, unseen); a.Status != "update_required" || f.activeGrant(laptop) != nil {
+		t.Fatalf("old version: %+v", a)
+	}
+	exclusiveOK(t, s.SetDeviceFeatures(tester, laptop, true))
+	if f.activeGrant(laptop) == nil {
+		t.Fatal("not back after the update")
+	}
+}
+
+func TestUploadedLoginMustFitTheCard(t *testing.T) {
+	f := newPoolFixture(t)
+	s := f.st
+	f.signsIn(ClientLoginOn)
+	u, v := exclusiveUser(t, s, "owner"), exclusiveUser(t, s, "stranger")
+	d, theirs := f.laptop(u), f.laptop(v)
+	id, more := f.unseen("one", "plus"), f.unseen("two", "plus")
+	exclusiveOK(t, s.AssignExclusive(id, u, "", "platform"))
+	exclusiveOK(t, s.AssignExclusive(more, v, "", "platform"))
+	for name, c := range map[string]struct {
+		change func(*DeviceLoginInput)
+		code   string
+	}{
+		"another address":  {func(in *DeviceLoginInput) { in.Email = "two@example.test" }, "wrong_account"},
+		"placeholder":      {func(in *DeviceLoginInput) { in.Bundle.RefreshToken = vault.PlaceholderRefreshToken }, ""},
+		"no refresh token": {func(in *DeviceLoginInput) { in.Bundle.RefreshToken = "" }, ""},
+		"no identity":      {func(in *DeviceLoginInput) { in.UserID = "" }, ""},
+		"expired":          {func(in *DeviceLoginInput) { in.ATExpiresAt = f.unix(0) }, ""},
+		"no version":       {func(in *DeviceLoginInput) { in.Version = 0 }, ""},
+		"another plan":     {func(in *DeviceLoginInput) { in.PlanType = "pro" }, "plan_mismatch"},
+		"no plan":          {func(in *DeviceLoginInput) { in.PlanType = "free" }, "plan_mismatch"},
+	} {
+		in := f.login(id, "x", 1)
+		c.change(&in)
+		err := s.SaveDeviceLogin(u, d, id, in)
+		if c.code != "" {
+			wantCode(t, err, c.code)
+		} else if !errors.Is(err, ErrInvalid) {
+			t.Fatal(name, err)
+		}
+	}
+	// Someone else's card, computer or login.
+	if err := s.SaveDeviceLogin(v, theirs, id, f.login(id, "x", 1)); !errors.Is(err, ErrNotFound) {
+		t.Fatal("signed in to another user's card", err)
+	}
+	if err := s.SaveDeviceLogin(u, theirs, id, f.login(id, "x", 1)); !errors.Is(err, ErrForbidden) {
+		t.Fatal("used another user's computer", err)
+	}
+	f.signIn(u, d, id, "x")
+	stolen := f.login(more, "x", 1)
+	wantCode(t, s.SaveDeviceLogin(v, theirs, more, stolen), "login_reused")
+	if _, _, err := s.DeviceLoginTokens(v, theirs, id, 0); !errors.Is(err, ErrNotFound) {
+		t.Fatal("read another user's login", err)
+	}
+	// What a computer claims about itself blocks nobody else.
+	a := loadExclusiveTest(t, s, id)
+	if a.AccountID != "" || a.UserID != "" || a.VerifiedAt == "" {
+		t.Fatalf("took over what a computer reported: %+v", a)
+	}
+}
+
+func TestLoginsEndWithTheirReason(t *testing.T) {
+	f := newPoolFixture(t)
+	s := f.st
+	f.signsIn(ClientLoginOn)
+	u := exclusiveUser(t, s, "owner")
+	d, spare := f.laptop(u), f.laptop(u)
+	id := f.unseen("one", "plus")
+	exclusiveOK(t, s.AssignExclusive(id, u, "", "platform"))
+	end := func(reason string, tokens ...string) {
+		t.Helper()
+		_, err := s.EndDeviceLogins()
+		exclusiveOK(t, err)
+		got := f.revoked()
+		slices.Sort(got)
+		if !slices.Equal(got, tokens) {
+			t.Fatalf("%s revoked %v, want %v", reason, got, tokens)
+		}
+	}
+	f.signIn(u, d, id, "a")
+	f.signIn(u, d, id, "b")
+	end("a new sign-in", "own-rt-a-1")
+	f.signIn(u, spare, id, "c")
+	_, err := s.RevokeDevice(spare, u, "gone", "platform")
+	exclusiveOK(t, err)
+	end("a removed computer", "own-rt-c-1")
+	if f.activeGrant(d) == nil {
+		t.Fatal("ended the wrong one")
+	}
+	_, err = s.UpdateTenantWithSync(u, TenantInput{UserKind: UserKindExclusive, Name: "owner", Status: "suspended", MaxDevices: 5}, "platform")
+	exclusiveOK(t, err)
+	end("a suspended user", "own-rt-b-1")
+	_, err = s.UpdateTenantWithSync(u, TenantInput{UserKind: UserKindExclusive, Name: "owner", Status: "active", MaxDevices: 5}, "platform")
+	exclusiveOK(t, err)
+	if a := f.card(u, d, id); a.Login != LoginRequired {
+		t.Fatalf("back without a sign-in: %+v", a)
+	}
+	f.signIn(u, d, id, "e")
+	own, err := s.OwnLogins(id)
+	exclusiveOK(t, err)
+	exclusiveOK(t, s.EndDeviceLogin(id, own[0].ID, "platform"))
+	if f.activeGrant(d) != nil || f.card(u, d, id).Login != LoginRequired {
+		t.Fatal("the administrator could not end it")
+	}
+	end("the administrator", "own-rt-e-1")
+
+	// A server that cannot be reached is asked again, for a day at most.
+	f.signIn(u, d, id, "f")
+	own, _ = s.OwnLogins(id)
+	exclusiveOK(t, s.EndDeviceLogin(id, own[0].ID, "platform"))
+	fail := func(context.Context, string) error { return errors.New("no network") }
+	for range 3 {
+		did, err := s.ProcessLoginRevocation(t.Context(), fail)
+		if err != nil || !did {
+			t.Fatal("gave up", err)
+		}
+		if did, _ = s.ProcessLoginRevocation(t.Context(), fail); did {
+			t.Fatal("asked again at once")
+		}
+		f.now = f.now.Add(time.Hour)
+	}
+	if state, revoke, sealed := f.loginRow(id, d); state != "ending" || revoke != "pending" || !sealed {
+		t.Fatal("lost the token", state, revoke)
+	}
+	f.now = f.now.Add(day)
+	if _, err = s.ProcessLoginRevocation(t.Context(), fail); err != nil {
+		t.Fatal(err)
+	}
+	if state, revoke, sealed := f.loginRow(id, d); state != "ended" || revoke != "failed" || sealed {
+		t.Fatal("kept forever", state, revoke, sealed)
+	}
+}
+
+func TestDeletingACardEndsItsLogins(t *testing.T) {
+	f := newPoolFixture(t)
+	s := f.st
+	f.signsIn(ClientLoginOn)
+	u := exclusiveUser(t, s, "owner")
+	d := f.laptop(u)
+	for _, revoke := range []bool{true, false} {
+		id := f.unseen(fmt.Sprint("card", revoke), "plus")
+		exclusiveOK(t, s.AssignExclusive(id, u, "", "platform"))
+		f.signIn(u, d, id, fmt.Sprint(revoke))
+		p, err := s.PreviewAccountDeletion(id)
+		if err != nil || p.Logins != 1 || !p.RevokeAvailable || p.Mode != "assigned" {
+			t.Fatalf("preview %+v, %v", p, err)
+		}
+		if f.activeGrant(d) == nil {
+			t.Fatal("the preview changed something")
+		}
+		r, err := s.ConfirmAccountDeletion(id, "platform", DeletionInput{ImpactVersion: p.ImpactVersion, RevokeUpstream: &revoke})
+		exclusiveOK(t, err)
+		var asked []string
+		for {
+			did, err := s.ProcessRevocation(t.Context(), func(_ context.Context, token, _ string) error { asked = append(asked, token); return nil })
+			exclusiveOK(t, err)
+			if !did {
+				break
+			}
+		}
+		want, status := []string{"own-rt-true-1"}, "pending"
+		if !revoke {
+			want, status = nil, "skipped"
+		}
+		if r.RevokeStatus != status || !slices.Equal(asked, want) || len(f.revoked()) != 0 {
+			t.Fatal("revoked", r.RevokeStatus, asked)
+		}
+		if state, _, sealed := f.loginRow(id, d); state != "ended" || sealed || f.activeGrant(d) != nil {
+			t.Fatal("left behind", state, sealed)
+		}
+		_, err = s.db.Exec(`UPDATE devices SET dispatch_enabled=1 WHERE id=?`, d)
+		exclusiveOK(t, err)
+	}
+}
+
+func TestComputersReportTheirQuota(t *testing.T) {
+	f := newPoolFixture(t)
+	s := f.st
+	f.signsIn(ClientLoginOn)
+	u := exclusiveUser(t, s, "owner")
+	d := f.laptop(u)
+	a, b, c := f.unseen("one", "plus"), f.unseen("two", "plus"), f.unseen("three", "plus")
+	for i, id := range []string{a, b, c} {
+		exclusiveOK(t, s.AssignExclusive(id, u, "", "platform"))
+		_, err := s.db.Exec("UPDATE exclusive_accounts SET ends_at=? WHERE id=?", f.unix(time.Duration(i+1)*day), id)
+		exclusiveOK(t, err)
+	}
+	f.signIn(u, d, a, "a")
+	f.signIn(u, d, c, "c")
+	exclusiveOK(t, s.SetExclusiveAutoSwitch(u, true, "tenant"))
+	report := func(id, plan string, five, week float64) (bool, error) {
+		return s.SaveDeviceQuota(u, d, id, plan, QuotaSnapshot{HasPrimaryWindow: true, PrimaryWindowSeconds: 18000, PrimaryUsedPercent: five, HasSecondaryWindow: true, SecondaryWindowSeconds: 604800, SecondaryUsedPercent: week}, "")
+	}
+	for _, id := range []string{a, c} {
+		odd, err := report(id, "plus", 10, 20)
+		if err != nil || odd {
+			t.Fatal(odd, err)
+		}
+	}
+	if q := f.card(u, d, a); len(q.Quota) != 2 || q.Quota[0].Remaining != 90 || q.Quota[1].Remaining != 80 || q.QuotaUpdatedAt == "" {
+		t.Fatalf("reading: %+v", q)
+	}
+	_, err := report(b, "plus", 0, 0)
+	wantCode(t, err, "login_ended")
+
+	// The next card must be one that this computer is signed in to. The second
+	// one ends sooner but would need somebody at the keyboard.
+	if _, err = report(a, "plus", 100, 40); err != nil {
+		t.Fatal(err)
+	}
+	if g := f.activeGrant(d); g == nil || g.AccountID != c {
+		t.Fatalf("switched to %+v", g)
+	}
+
+	// A computer cannot take its own card out of use by what it reports.
+	odd, err := report(c, "free", 10, 10)
+	if err != nil || !odd || loadExclusiveTest(t, s, c).Fault != "" || f.activeGrant(d) == nil {
+		t.Fatal("believed the computer", odd, err)
+	}
+	exclusiveOK(t, s.ConfirmFault(c, "plan"))
+	if x := loadExclusiveTest(t, s, c); x.Status != "fault" || f.activeGrant(d) != nil && f.activeGrant(d).AccountID == c {
+		t.Fatalf("still delivered: %+v", x)
+	}
+	if _, err = s.SaveDeviceQuota(u, d, a, "", QuotaSnapshot{}, strings.Repeat("很长", 100)); err != nil {
+		t.Fatal(err)
+	}
+	if note := f.card(u, d, a).QuotaError; len([]rune(note)) != 60 {
+		t.Fatal("kept a long message", len([]rune(note)))
+	}
+}
+
+func TestClientLoginRaces(t *testing.T) {
+	f := newPoolFixture(t)
+	s := f.st
+	f.signsIn(ClientLoginOn)
+	u := exclusiveUser(t, s, "owner")
+	id := f.unseen("one", "plus")
+	exclusiveOK(t, s.AssignExclusive(id, u, "", "platform"))
+	var devices []string
+	for range 4 {
+		devices = append(devices, f.laptop(u))
+	}
+	var wg sync.WaitGroup
+	for i, d := range devices {
+		in := f.login(id, fmt.Sprint(i), 1)
+		for range 3 { // the same upload, repeated
+			wg.Go(func() {
+				if err := s.SaveDeviceLogin(u, d, id, in); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+	}
+	wg.Wait()
+	own, err := s.OwnLogins(id)
+	if err != nil || len(own) != len(devices) {
+		t.Fatal(len(own), err)
+	}
+	// The administrator renews a login while its computer does the same.
+	for _, l := range own {
+		mine, theirs := f.login(id, "mine-"+l.DeviceID, 2), f.login(id, "server-"+l.DeviceID, 0)
+		var errs [2]error
+		wg.Go(func() { errs[0] = s.RenewDeviceLogin(u, l.DeviceID, id, mine) })
+		wg.Go(func() { errs[1] = s.RenewOwnLogin(l, theirs, "platform") })
+		wg.Wait()
+		if (errs[0] == nil) == (errs[1] == nil) {
+			t.Fatal("both or neither won", errs)
+		}
+		for _, err := range errs {
+			if err != nil {
+				wantCode(t, err, "login_outdated")
+			}
+		}
+	}
+	var open int
+	exclusiveOK(t, s.db.QueryRow(`SELECT count(*) FROM exclusive_logins WHERE state='active' AND version=2`).Scan(&open))
+	if open != len(devices) {
+		t.Fatal(open)
+	}
+}
+
+func TestAdministratorSeesLoginsAndOwnersDoNot(t *testing.T) {
+	f := newPoolFixture(t)
+	s := f.st
+	f.signsIn(ClientLoginOn)
+	u := exclusiveUser(t, s, "owner")
+	d := f.laptop(u)
+	id := f.unseen("one", "pro")
+	exclusiveOK(t, s.AssignExclusive(id, u, "", "platform"))
+	f.signIn(u, d, id, "a")
+	snap := mustSnap(t, s, "platform", "")
+	a := snap.ExclusiveAccounts[0]
+	if snap.ClientLogin != ClientLoginOn || len(a.Logins) != 1 || a.Logins[0].DeviceID != d || a.Logins[0].State != "active" || a.VerifiedAt == "" || a.Status != "assigned" {
+		t.Fatalf("%+v", a)
+	}
+	snap = mustSnap(t, s, "tenant", u)
+	a = snap.ExclusiveAccounts[0]
+	if snap.ClientLogin != "" || a.Logins != nil || a.VerifiedAt != "" || a.LoginNote != "" || a.HasInbox || a.ServerLogin != "" {
+		t.Fatalf("the owner sees %+v", a)
+	}
+	set, err := s.ClientLoginSettings()
+	if err != nil || set.Mode != ClientLoginOn || set.Unverified != 0 || set.Rules != "" {
+		t.Fatalf("%+v, %v", set, err)
+	}
+	exclusiveOK(t, s.SetSigninRules(`{"a":"b"}`, "platform"))
+	start, err := s.StartDeviceLogin(u, d, id)
+	if err != nil || start.Rules != `{"a":"b"}` {
+		t.Fatal("rules", start.Rules, err)
+	}
+	exclusiveOK(t, s.SetSigninRules("", "platform"))
+	if start, err = s.StartDeviceLogin(u, d, id); err != nil || start.Rules != "" {
+		t.Fatal("rules", start.Rules, err)
+	}
+}

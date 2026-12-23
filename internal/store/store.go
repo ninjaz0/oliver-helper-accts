@@ -35,6 +35,9 @@ var shopSchema string
 //go:embed account_deletion.sql
 var accountDeletionSchema string
 
+//go:embed exclusive_login.sql
+var exclusiveLoginSchema string
+
 // Account modes matching the state machine in docs/design.md.
 const (
 	ModeIdle         = "idle"
@@ -119,6 +122,9 @@ type Account struct {
 	EncTokens        []byte
 	CreatedAt        int64
 	UpdatedAt        int64
+	// OwnLogin marks an exclusive card that the computer signed in to itself.
+	// It keeps the tokens, and Generation counts its renewals.
+	OwnLogin bool
 }
 
 // Grant represents an active, standby, or historical Mode A share or Mode B lease.
@@ -143,6 +149,9 @@ type Grant struct {
 	FollowPoolExpiry bool
 	// Rental marks a share that has its account to itself, see rental.go.
 	Rental bool
+	// LoginID names the computer's own sign-in that a share of an exclusive
+	// card delivers. Without it the server's login is delivered.
+	LoginID string
 }
 
 // Device represents an enrolled Agent machine.
@@ -306,6 +315,7 @@ func (s *Store) initialize() error {
 		{"grants", "via_pool", `ALTER TABLE grants ADD COLUMN via_pool INTEGER NOT NULL DEFAULT 0`},
 		{"grants", "follow_pool_expiry", `ALTER TABLE grants ADD COLUMN follow_pool_expiry INTEGER NOT NULL DEFAULT 0`},
 		{"grants", "rental", `ALTER TABLE grants ADD COLUMN rental INTEGER NOT NULL DEFAULT 0`},
+		{"grants", "login_id", `ALTER TABLE grants ADD COLUMN login_id TEXT NOT NULL DEFAULT ''`},
 		{"tenant_pools", "expires_at", `ALTER TABLE tenant_pools ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`},
 		{"exclusive_accounts", "login_verified", `ALTER TABLE exclusive_accounts ADD COLUMN login_verified INTEGER NOT NULL DEFAULT 0`},
 		{"tenants", "invited_by", `ALTER TABLE tenants ADD COLUMN invited_by TEXT NOT NULL DEFAULT ''`},
@@ -323,6 +333,15 @@ func (s *Store) initialize() error {
 		{"sessions", "restricted", `ALTER TABLE sessions ADD COLUMN restricted TEXT NOT NULL DEFAULT ''`},
 		{"exclusive_accounts", "service_days", `ALTER TABLE exclusive_accounts ADD COLUMN service_days INTEGER NOT NULL DEFAULT 28 CHECK(service_days>0)`},
 		{"exclusive_accounts", "service_started_at", `ALTER TABLE exclusive_accounts ADD COLUMN service_started_at INTEGER NOT NULL DEFAULT 0`},
+		{"exclusive_accounts", "verified_at", `ALTER TABLE exclusive_accounts ADD COLUMN verified_at INTEGER NOT NULL DEFAULT 0`},
+		{"exclusive_accounts", "fault", `ALTER TABLE exclusive_accounts ADD COLUMN fault TEXT NOT NULL DEFAULT ''`},
+		{"exclusive_accounts", "fault_at", `ALTER TABLE exclusive_accounts ADD COLUMN fault_at INTEGER NOT NULL DEFAULT 0`},
+		{"exclusive_accounts", "fault_count", `ALTER TABLE exclusive_accounts ADD COLUMN fault_count INTEGER NOT NULL DEFAULT 0`},
+		{"exclusive_accounts", "login_note", `ALTER TABLE exclusive_accounts ADD COLUMN login_note TEXT NOT NULL DEFAULT ''`},
+		{"exclusive_accounts", "has_inbox", `ALTER TABLE exclusive_accounts ADD COLUMN has_inbox INTEGER NOT NULL DEFAULT 0`},
+		{"tenants", "client_login", `ALTER TABLE tenants ADD COLUMN client_login INTEGER NOT NULL DEFAULT 0`},
+		{"devices", "client_login", `ALTER TABLE devices ADD COLUMN client_login INTEGER NOT NULL DEFAULT 0`},
+		{"shop_orders", "auto_replaced", `ALTER TABLE shop_orders ADD COLUMN auto_replaced INTEGER NOT NULL DEFAULT 0`},
 	}, accessHealthColumns...) {
 		var missing bool
 		if err := tx.QueryRow(`SELECT count(*)>0 AND count(*) FILTER (WHERE name=?)=0
@@ -344,6 +363,12 @@ func (s *Store) initialize() error {
 			}
 			if column.name == "service_days" {
 				addedServiceDays = true
+			}
+			if column.name == "verified_at" {
+				// A login that the administrator completed has proved the card.
+				if _, err := tx.Exec(`UPDATE exclusive_accounts SET verified_at=authorized_at WHERE generation>0`); err != nil {
+					return err
+				}
 			}
 			if column.table == "devices" && column.name == "exclusive_current_id" {
 				addedDeviceCard = true
@@ -398,10 +423,11 @@ func (s *Store) initialize() error {
 				via_pool INTEGER NOT NULL DEFAULT 0,
 				follow_pool_expiry INTEGER NOT NULL DEFAULT 0,
 				rental INTEGER NOT NULL DEFAULT 0,
+				login_id TEXT NOT NULL DEFAULT '',
 				created_at INTEGER NOT NULL
 			)`,
-			`INSERT INTO grants_v12(id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, last_ack_at, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, late_returned_at, via_pool, follow_pool_expiry, rental, created_at)
-			 SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, last_ack_at, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, late_returned_at, via_pool, follow_pool_expiry, rental, created_at FROM grants`,
+			`INSERT INTO grants_v12(id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, last_ack_at, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, late_returned_at, via_pool, follow_pool_expiry, rental, login_id, created_at)
+			 SELECT id, tenant_id, account_id, device_id, kind, status, starts_at, ends_at, last_ack_generation, last_ack_at, return_uploaded_gen, last_push_at, return_outcome, final_generation, closed_at, late_returned_at, via_pool, follow_pool_expiry, rental, login_id, created_at FROM grants`,
 			`DROP TABLE grants`,
 			`ALTER TABLE grants_v12 RENAME TO grants`,
 			`CREATE INDEX IF NOT EXISTS idx_grants_account_status ON grants(account_id, status)`,
@@ -428,6 +454,9 @@ func (s *Store) initialize() error {
  WHERE state<>'off' AND cap>0 AND spent>=cap AND checked_at>0 AND uncertain=0 AND frozen=0`); err != nil {
 			return err
 		}
+	}
+	if _, err := tx.Exec(exclusiveLoginSchema); err != nil {
+		return fmt.Errorf("exclusive login schema: %w", err)
 	}
 	if _, err := tx.Exec(shopSchema); err != nil {
 		return fmt.Errorf("shop schema: %w", err)

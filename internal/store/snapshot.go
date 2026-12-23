@@ -22,11 +22,13 @@ type DashboardSnapshot struct {
 	Pools             []PoolSnapshot    `json:"pools"`
 	Accounts          []AccountSnapshot `json:"accounts"`
 	ExclusiveAccounts []ExclusiveCard   `json:"exclusiveAccounts,omitempty"`
-	Devices           []DeviceSnapshot  `json:"devices"`
-	Grants            []GrantSnapshot   `json:"grants"`
-	TokenEvents       []TokenEventView  `json:"tokenEvents"`
-	AuditLogs         []AuditLogView    `json:"auditLogs"`
-	SwapRequests      []SwapRequestView `json:"swapRequests"`
+	// ClientLogin tells the administrator who signs in to cards themselves.
+	ClientLogin  string            `json:"clientLogin,omitempty"`
+	Devices      []DeviceSnapshot  `json:"devices"`
+	Grants       []GrantSnapshot   `json:"grants"`
+	TokenEvents  []TokenEventView  `json:"tokenEvents"`
+	AuditLogs    []AuditLogView    `json:"auditLogs"`
+	SwapRequests []SwapRequestView `json:"swapRequests"`
 }
 
 type SummarySnapshot struct {
@@ -240,6 +242,14 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	snap.ExclusiveAccounts, err = listExclusive(tx, role == "platform", tenantID, now)
 	if err != nil {
 		return snap, err
+	}
+	if role == "platform" {
+		if err = addLoginsTx(tx, snap.ExclusiveAccounts, now); err != nil {
+			return snap, err
+		}
+		if err = tx.QueryRow(`SELECT ` + clientLoginModeSQL).Scan(&snap.ClientLogin); err != nil {
+			return snap, err
+		}
 	}
 	// Map tenant -> pools and pool -> accounts. A tenant view only sees its unexpired pools.
 	tenantPools := map[string][]string{}
@@ -531,7 +541,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 	}
 	exclByDevice := map[string]exclDelivery{}
 	exRows, err := tx.Query(
-		`SELECT g.device_id, g.account_id, g.last_ack_generation, x.generation, g.last_push_at, g.last_ack_at, g.status
+		`SELECT g.device_id, g.account_id, g.last_ack_generation, `+deliveredVersionSQL("g", "x")+`, g.last_push_at, g.last_ack_at, g.status
 		 FROM grants g
 		 JOIN exclusive_accounts x ON x.id = g.account_id
 		 WHERE (? = '' OR g.tenant_id = ?) AND g.status IN ('active','returning')`, tenantID, tenantID,
@@ -564,7 +574,7 @@ func (s *Store) BuildSnapshot(role, tenantID, agentEndpoint string, onlineFn fun
 			continue
 		}
 		// The owner's list omits an expired selection that still decides the choice.
-		choice, err := ownerChoiceTx(tx, ds.TenantID, ds.ExclusiveCurrentID, auto, byOwner[ds.TenantID], now)
+		choice, err := ownerChoiceTx(tx, ds.TenantID, ds.ID, ds.ExclusiveCurrentID, auto, byOwner[ds.TenantID], now)
 		if err != nil {
 			return snap, err
 		}
