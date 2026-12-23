@@ -15,7 +15,9 @@ func TestOnlyAHostingDeviceGetsAnAccount(t *testing.T) {
 	blocked := func() {
 		t.Helper()
 		f.coord.SyncTenantDevices(t.Context(), tid)
-		if pushed, err := f.coord.EnsureTenantDeviceAutoGrant(t.Context(), id); err != nil || pushed || activeAccount(t, f.st, id) != "" || len(q) != 0 {
+		pushed, err := f.coord.EnsureTenantDeviceAutoGrant(t.Context(), id)
+		f.deliver()
+		if err != nil || pushed || activeAccount(t, f.st, id) != "" || len(q) != 0 {
 			t.Fatalf("dispatch without activation: %v %v", pushed, err)
 		}
 	}
