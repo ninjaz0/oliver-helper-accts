@@ -52,10 +52,21 @@ type walk struct {
 }
 
 func newWalk(t *testing.T) *walk { return &walk{t, NewFlow(testRules(t)), time.Unix(1000, 0)} }
+
+// next looks at a page. A new page is seen twice, because its scripts may not
+// have taken over yet.
 func (w *walk) next(p Page) Action {
+	w.t.Helper()
+	if w.f.path != p.path() {
+		w.now = w.now.Add(time.Second)
+		if a := w.f.Next(p, w.now); a.Step != StepWait {
+			w.t.Fatalf("did not wait for %s: %+v", p.URL, a)
+		}
+	}
 	w.now = w.now.Add(time.Second)
 	return w.f.Next(p, w.now)
 }
+
 func (w *walk) want(p Page, step, do, detail string) Action {
 	w.t.Helper()
 	a := w.next(p)

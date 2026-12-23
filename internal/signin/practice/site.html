@@ -1,0 +1,53 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>登录 - 练习页面</title>
+<style>body{font:16px system-ui,sans-serif;max-width:340px;margin:48px auto;padding:0 16px;color:#111}h1{font-size:26px;font-weight:600;text-align:center}
+input{font:inherit;width:100%;box-sizing:border-box;padding:14px 18px;border:1px solid #bbb;border-radius:26px;margin:8px 0}button,a.b{font:inherit;display:block;width:100%;box-sizing:border-box;padding:13px;border:1px solid #ccc;border-radius:26px;background:#fff;margin:10px 0;text-align:center;cursor:pointer;color:#111;text-decoration:none}
+button[type=submit]{background:#111;color:#fff}button:disabled{opacity:.5}.alert{color:#c00;font-size:14px}.split{display:flex;gap:6px}.split input{padding:14px 0;text-align:center;border-radius:10px}.note{color:#888;font-size:12px;text-align:center}</style>
+<p class="note">练习页面，不是 OpenAI</p><main id="app"></main>
+<script>
+// Behaves like a page written with React: a value counts only when its input
+// event was seen, and forms work only once the scripts have taken over.
+const scene = '__SCENE__'.split(','), has = (s) => scene.includes(s), en = has('en');
+const app = document.getElementById('app'), T = (zh, e) => en ? e : zh;
+let values = {}, alertText = '', live = false;
+const el = (tag, attrs = {}, ...kids) => { const e = document.createElement(tag); for (const [k, v] of Object.entries(attrs)) k.startsWith('on') ? e.addEventListener(k.slice(2), v) : v !== false && e.setAttribute(k, v === true ? '' : v); e.append(...kids); return e; };
+const send = async (kind, value) => (await fetch('/mock/step', { method: 'POST', body: JSON.stringify({ kind, value }) })).json();
+let turn = 0;
+const slow = async () => { if (!has('slow')) return true; const mine = ++turn; app.querySelectorAll('input,button').forEach((e) => { e.disabled = true; }); await new Promise((ok) => setTimeout(ok, 4000)); return mine === turn; };
+const go = (path) => { history.pushState({}, '', path); values = {}; alertText = ''; app.replaceChildren(el('p', {}, '…')); setTimeout(draw, 350); };
+const field = (name, attrs) => el('input', { name, ...attrs, oninput: (e) => { values[name] = e.target.value; app.querySelectorAll('button[type=submit]').forEach((b) => { b.disabled = has('disabled') && !values[name]; }); } });
+function form(kind, input, next, wrong) {
+  return el('form', { onsubmit: async (e) => {
+    e.preventDefault();
+    if (!live) { location.reload(); return; }
+    const v = kind === 'code' && has('split') ? Object.keys(values).sort().map((k) => values[k]).join('') : values[{ email: 'email', mail: 'code' }[kind] || kind];
+    if (!await slow()) return;
+    const r = await send(kind, v || '');
+    if (r.ok) return next();
+    alertText = wrong; draw();
+  } }, input, el('p', { class: 'alert', role: 'alert' }, alertText), el('button', { type: 'submit', disabled: has('disabled') }, T('继续', 'Continue')));
+}
+const code = (name) => has('split') && location.pathname.includes('mfa')
+  ? el('div', { class: 'split' }, ...[0, 1, 2, 3, 4, 5].map((i) => field('code-' + i, { type: 'text', inputmode: 'numeric', maxlength: 1 })))
+  : field(name, { type: 'text', autocomplete: 'one-time-code', inputmode: 'numeric', maxlength: 6, 'aria-label': T('代码', 'Code') });
+const pages = {
+  '/log-in': () => [el('h1', {}, T('欢迎回来', 'Welcome back')), form('email', field('email', { type: 'email', autocomplete: 'email', placeholder: T('电子邮件地址', 'Email address') }), () => go(has('password-first') ? '/log-in/password' : '/email-verification'), T('电子邮件无效', 'Email is not valid')),
+    el('p', {}, T('还没有帐户？', "Don't have an account? "), el('a', { href: '#' }, T('注册', 'Sign up'))), el('button', { type: 'button' }, T('继续使用 Google 登录', 'Continue with Google')), el('button', { type: 'button' }, T('使用手机继续', 'Continue with phone'))],
+  '/email-verification': () => [el('h1', {}, T('检查您的收件箱', 'Check your inbox')), el('p', {}, T('输入我们刚刚向 practice@example.test 发送的验证码', 'Enter the verification code we just sent to practice@example.test')), form('mail', code('code'), () => go('/mfa-challenge/totp'), T('代码不正确', 'Incorrect code')),
+    el('button', { type: 'button' }, T('重新发送电子邮件', 'Resend email')), ...(has('no-password') || values.done || sessionStorage.passed ? [] : [el('button', { type: 'button', onclick: () => live && go('/log-in/password') }, T('使用密码登录', 'Continue with password'))])],
+  '/log-in/password': () => [el('h1', {}, T('输入密码', 'Enter your password')), el('input', { type: 'email', value: 'practice@example.test', readonly: true }), form('password', field('password', { type: 'password', autocomplete: 'current-password', placeholder: T('密码', 'Password') }), () => { sessionStorage.passed = '1'; go(has('mail-after') ? '/email-verification' : has('choose') ? '/mfa-challenge' : '/mfa-challenge/totp'); }, T('电子邮件地址或密码不正确', 'Incorrect email address or password')),
+    ...(has('mailbox') ? [el('button', { type: 'submit', onclick: async () => live && await slow() && go('/email-verification') }, T('使用一次性验证码登录', 'Log in with a one-time code'))] : []),
+    el('a', { href: '#' }, T('忘记了密码？', 'Forgot password?'))],
+  '/mfa-challenge': () => [el('h1', {}, T('选择验证方式', 'Choose how to verify')), el('button', { type: 'button', onclick: () => live && go('/mfa-challenge/totp') }, T('身份验证器应用', 'Authenticator app')), el('button', { type: 'button' }, T('推送通知', 'Push notification'))],
+  '/mfa-challenge/totp': () => [el('h1', {}, T('验证您的身份', 'Verify your identity')), el('p', {}, T('打开身份验证器应用，查看一次性代码', 'Check your authenticator app for a one-time code')), form('code', code('code'), () => go(has('skip') ? '/add-passkey' : has('strange') ? '/strange' : '/sign-in-with-chatgpt/codex/consent'), T('代码不正确', 'Incorrect code')), el('button', { type: 'button' }, T('尝试其他方法', 'Try another method'))],
+  '/add-passkey': () => [el('h1', {}, T('下次登录更快', 'Sign in faster next time')), el('button', { type: 'button' }, T('创建通行密钥', 'Create a passkey')), el('button', { type: 'button', onclick: () => live && go('/sign-in-with-chatgpt/codex/consent') }, T('以后再说', 'Not now'))],
+  '/strange': () => [el('h1', {}, T('一个没见过的页面', 'Something new')), el('button', { type: 'button', onclick: () => go('/sign-in-with-chatgpt/codex/consent') }, T('我手动点这里', 'I click here'))],
+  '/never': () => [],
+  '/sign-in-with-chatgpt/codex/consent': () => [el('h1', {}, T('使用 ChatGPT 登录 Codex', 'Sign in to Codex with ChatGPT')), el('button', { type: 'button' }, T('取消', 'Cancel')), el('button', { type: 'submit', onclick: async () => { if (live) location.href = (await send('consent', '')).to; } }, T('继续', 'Continue'))],
+};
+function draw() { live = false; if (has('mailbox') && location.pathname === '/email-verification') send('mail-send', ''); if (has('self') && location.pathname === '/strange') setTimeout(() => app.querySelector('button').click(), 17000); app.replaceChildren(...(pages[location.pathname] || pages['/log-in'])()); setTimeout(() => { live = true; }, 450); }
+if (has('human') && !sessionStorage.human) {
+  document.title = 'Just a moment...';
+  app.replaceChildren(el('h1', {}, '安全验证'), el('input', { type: 'hidden', name: 'cf-turnstile-response' }), el('button', { id: 'human', type: 'button', onclick: () => { sessionStorage.human = '1'; document.title = '登录 - 练习页面'; draw(); } }, '我是真人（练习）'));
+  if (has('self')) setTimeout(() => document.getElementById('human').click(), 5000);
+} else draw();
+</script></html>

@@ -1,7 +1,7 @@
-// Package signin signs a person in to a ChatGPT account on their own computer.
-// A window shows OpenAI's pages. This package decides what to fill in or press
-// on them, and turns the finished sign-in into tokens. It never answers a
-// security check: those are left to the person in front of the window.
+// Package signin fills in the sign-in to a ChatGPT account on the computer of
+// the person who uses it. A window shows OpenAI's pages, and this package decides
+// what to fill in or press on them. It never answers a security check: those are
+// left to the person in front of the window.
 package signin
 
 import (
@@ -236,7 +236,6 @@ type Flow struct {
 	lastAt       time.Time
 	unknown      time.Time
 	path         string
-	codeUsed     int64
 }
 
 // NewFlow starts one sign-in.
@@ -312,8 +311,13 @@ func (f *Flow) find(p *Page, rule, except string) *Button {
 // Next decides what to do on a page.
 func (f *Flow) Next(p Page, now time.Time) Action {
 	r := f.rules
-	if f.path != p.path() { // a new page gets its own time to be recognised
+	if f.path != p.path() {
+		// A new page gets its own time to be recognised, and to wake up: a press
+		// that comes before its scripts have taken over is lost.
 		f.path, f.unknown = p.path(), time.Time{}
+		if awake := now.Add(settle); awake.After(f.quiet) {
+			f.quiet = awake
+		}
 	}
 	if now.Before(f.quiet) {
 		return Action{Step: StepWait}
