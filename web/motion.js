@@ -194,6 +194,8 @@ function current(slide) {
 }
 
 function glide(group, el, before) {
+  // Engines that ignore pseudoElement would move the whole button.
+  if (!globalThis.KeyframeEffect || !('pseudoElement' in KeyframeEffect.prototype) || still()) return;
   if (!el.offsetParent) { slides.delete(group); return; }
   const old = before || slides.get(group), box = boxOf(el);
   const slide = { el, box };

@@ -271,3 +271,22 @@ test('an immediate reversal or reduced motion supersedes earlier progress frames
   await page.waitForTimeout(400);
   assert.deepEqual(await page.evaluate(() => [...root.children].map(el => el.value)), [10, 5]);
 });
+
+test('a browser without pseudo-element animations keeps the real navigation button still', async () => {
+  const animated = await page.evaluate(async () => {
+    delete KeyframeEffect.prototype.pseudoElement;
+    const animate = Element.prototype.animate;
+    Element.prototype.animate = function (frames, options) {
+      const { pseudoElement, ...supported } = options;
+      return animate.call(this, frames, supported);
+    };
+    root.innerHTML = '<div class="segmented"><button class="segmented__item is-active">一</button><button class="segmented__item">二</button></div>';
+    await Promise.resolve();
+    const [a, b] = root.querySelectorAll('button');
+    a.classList.remove('is-active');
+    b.classList.add('is-active');
+    await Promise.resolve();
+    return b.getAnimations().some(animation => animation.effect.getKeyframes().some(frame => frame.width));
+  });
+  assert.equal(animated, false);
+});
