@@ -440,6 +440,7 @@ func TestTicketsOpenNothingElse(t *testing.T) {
 	for _, path := range []string{egress.SessionPath, "/agent/v1/logout"} {
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader("{}"))
 		req.Header.Set("Authorization", "Bearer "+a.ticket(egress.V4))
+		req.Header.Set(buildHeader, "700")
 		w := httptest.NewRecorder()
 		e.Handler().ServeHTTP(w, req)
 		if w.Code != http.StatusUnauthorized {
