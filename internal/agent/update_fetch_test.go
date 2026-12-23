@@ -667,3 +667,38 @@ func TestInstallerURL(t *testing.T) {
 		})
 	}
 }
+
+// The installer writes while the new program reads, in another process. A record
+// that is gone for a moment would tell that program to leave.
+func TestUpdateRecordIsNeverGone(t *testing.T) {
+	dir := t.TempDir()
+	r := testRecord(filepath.Join(dir, "test.app"), UpdateReady)
+	if err := r.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	done := make(chan int)
+	go func() {
+		n := 0
+		for ; ctx.Err() == nil; n++ {
+			r.Starts = n
+			if err := r.Save(dir); err != nil {
+				t.Error("write", n, err)
+				break
+			}
+		}
+		done <- n
+	}()
+	reads := 0
+	for ; ctx.Err() == nil; reads++ {
+		if now, err := ReadUpdateRecord(dir); err != nil || now == nil {
+			t.Error("read", reads, now, err)
+			break
+		}
+	}
+	cancel()
+	if writes := <-done; writes < 20 || reads < 20 {
+		t.Fatal("too few to prove anything", writes, reads)
+	}
+}

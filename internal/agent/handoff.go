@@ -70,13 +70,35 @@ func (r UpdateRecord) Save(dir string) error {
 	if err != nil {
 		return err
 	}
-	return atomicWriteFile(filepath.Join(dir, "update-handoff.json"), b, 0600)
+	return writeUpdateFile(filepath.Join(dir, "update-handoff.json"), b)
 }
+
+// The installer and the program read and write the files of an update at the same
+// time. So each one is replaced with one rename: whoever reads finds the old
+// content or the new one. atomicWriteFile keeps the permissions of a file that
+// belongs to somebody else, and on Windows that leaves a moment without a file.
+func writeUpdateFile(path string, data []byte) error {
+	return publishFile(path, data, 0600, renameFile)
+}
+
+// readUpdateFile returns nil if there is no such file. One that somebody else
+// keeps to himself for a moment is there.
+func readUpdateFile(path string) ([]byte, error) {
+	for until := time.Now().Add(updateFilePatience); ; time.Sleep(10 * time.Millisecond) {
+		b, err := readOptionalFile(path)
+		if err == nil || !fileInUse(err) || time.Now().After(until) {
+			return b, err
+		}
+	}
+}
+
+const updateFilePatience = time.Second
+
 func ClearUpdateRecord(dir string) error {
 	return removeFile(filepath.Join(dir, "update-handoff.json"))
 }
 func ReadUpdateRecord(dir string) (*UpdateRecord, error) {
-	b, err := readOptionalFile(filepath.Join(dir, "update-handoff.json"))
+	b, err := readUpdateFile(filepath.Join(dir, "update-handoff.json"))
 	if err != nil || b == nil {
 		return nil, err
 	}
@@ -225,12 +247,12 @@ func (h UpdateHealth) Save(dir string) error {
 	if err != nil {
 		return err
 	}
-	return atomicWriteFile(healthPath(dir), b, 0600)
+	return writeUpdateFile(healthPath(dir), b)
 }
 
 func ReadUpdateHealth(dir, nonce string) (UpdateHealth, bool) {
 	var h UpdateHealth
-	b, err := readOptionalFile(healthPath(dir))
+	b, err := readUpdateFile(healthPath(dir))
 	if err != nil || b == nil || json.Unmarshal(b, &h) != nil || h.Nonce != nonce || nonce == "" {
 		return UpdateHealth{}, false
 	}
@@ -270,7 +292,7 @@ func notesPath(dir string) string { return filepath.Join(dir, "update-notes.json
 // ReadUpdateNotes never fails: without the notes an update is just tried again.
 func ReadUpdateNotes(dir string) UpdateNotes {
 	var n UpdateNotes
-	if b, err := readOptionalFile(notesPath(dir)); err == nil && b != nil && json.Unmarshal(b, &n) != nil {
+	if b, err := readUpdateFile(notesPath(dir)); err == nil && b != nil && json.Unmarshal(b, &n) != nil {
 		return UpdateNotes{}
 	}
 	return n
@@ -287,7 +309,7 @@ func (n UpdateNotes) Save(dir string) error {
 	if err != nil {
 		return err
 	}
-	return atomicWriteFile(notesPath(dir), b, 0600)
+	return writeUpdateFile(notesPath(dir), b)
 }
 
 func (n UpdateNotes) Refuses(build int) bool { return slices.Contains(n.Refused, build) }

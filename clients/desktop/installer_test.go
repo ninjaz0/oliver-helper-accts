@@ -583,6 +583,41 @@ func TestInstallerChecksAgain(t *testing.T) {
 	}
 }
 
+// The record cannot be read for a moment, just when the installer says that the
+// new program may stay. That is no reason to leave.
+func TestNewProgramWaitsForARecordInUse(t *testing.T) {
+	dir, app := t.TempDir(), filepath.Join(t.TempDir(), "Program.exe")
+	in := fakeInstaller(dir)
+	in.alive = func(int) bool { return true }
+	r := agent.UpdateRecord{HostPID: 1, HelperPID: 1, InstallerPID: 3, App: app, Stage: agent.StagePath(app, 701), Kept: agent.StagePath(app, 701),
+		FromBuild: 700, Build: 701, Nonce: "n", Phase: agent.UpdateReady, At: time.Now()}
+	p := filepath.Join(dir, "update-handoff.json")
+	if err := os.WriteFile(p, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- in.accepted(t.Context(), &r) }()
+	select {
+	case err := <-done:
+		t.Fatal("does not wait", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	works := r
+	works.Phase = agent.UpdateTrial
+	if err := works.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil || r.Starts != 1 {
+		t.Fatal(err, r.Starts)
+	}
+	// An installer that goes back is still heard.
+	r.Phase = agent.UpdateUndo
+	_ = r.Save(dir)
+	if err := in.accepted(t.Context(), &r); !errors.Is(err, errUpdateRuns) {
+		t.Fatal(err)
+	}
+}
+
 func TestInstallerCannotBegin(t *testing.T) {
 	t.Run("the old program does not leave", func(t *testing.T) {
 		f := newUpdateFixture(t, "works")

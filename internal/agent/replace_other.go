@@ -13,3 +13,8 @@ func replaceFile(src, dst string, check func() error) error {
 	}
 	return os.Rename(src, dst)
 }
+
+func renameFile(src, dst string) error { return os.Rename(src, dst) }
+
+// fileInUse: elsewhere nobody can keep others from reading.
+func fileInUse(error) bool { return false }

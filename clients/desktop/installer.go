@@ -568,7 +568,16 @@ func (in installer) accepted(ctx context.Context, r *agent.UpdateRecord) error {
 	patience := time.Now().Add(15 * time.Second)
 	for {
 		now, err := agent.ReadUpdateRecord(in.dir)
-		if err != nil || now == nil || now.Nonce != r.Nonce || now.Phase == agent.UpdateUndo {
+		if err != nil {
+			// Not to be able to read it says nothing. An installer that goes back
+			// ends this program itself.
+			if time.Now().After(patience) {
+				in.log("cannot read what the installer says: %v", err)
+				return nil
+			}
+			now = &agent.UpdateRecord{Nonce: r.Nonce}
+		}
+		if now == nil || now.Nonce != r.Nonce || now.Phase == agent.UpdateUndo {
 			return errUpdateRuns // The installer goes back.
 		}
 		if now.Phase == agent.UpdateReady && (!in.alive(now.InstallerPID) || time.Now().After(patience)) {
