@@ -818,7 +818,7 @@ function renderGeneral(snap, v) {
   // itself says whether it is on.
   launchDesc.hidden = false;
   launchDesc.textContent = { unknown: '读取失败，请重新打开设置核实', enabled: '', disabled: '', notRegistered: '', requiresApproval: '等待系统批准，请在登录项中允许',
-    unsupported: mac ? '移到「应用程序」文件夹后可用' : '当前安装方式不支持' }[launch] || '状态待核实';
+    unsupported: mac ? '移到「应用程序」文件夹后可用' : '当前安装方式不支持' }[launch] ?? '状态待核实';
   launchToggle.hidden = launch === 'unknown';
 
   const bg = d.background;

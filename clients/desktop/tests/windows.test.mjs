@@ -91,7 +91,7 @@ async function page(name, respond = () => undefined) {
   let app;
   if (name) {
     const replaceUI = s => s.replace("'./ui.js'", JSON.stringify(ui));
-    const exports = { login: 'doLogin, session', settings: 'session, changeHomes, changeDedicated, feedbackDialog, outbox, setTab, componentsCard, homesCard, expiryDesc',
+    const exports = { login: 'doLogin, session', settings: 'session, changeHomes, changeDedicated, feedbackDialog, outbox, setTab, componentsCard, homesCard, expiryDesc, launchDesc, bgDesc',
       popover: 'session, onRowClick, overlay, S, closeDrawers, quit, doSwitch' }[name];
     app = await import(moduleURL(replaceUI(source(name + '.js'))
       .replace("'./exclusive.js'", JSON.stringify(moduleURL(replaceUI(source('exclusive.js')))))
@@ -575,4 +575,23 @@ test('escape closes the login window, and nothing follows its button', async () 
   document.emit('keydown', { key: 'Escape', target: {} });
   assert.ok(calls.some(([method, params]) => method === 'close_window' && params.window === 'login'));
   assert.match(source('login.html'), /id="submit"[^>]*>登录<\/button>\s*<\/form>\s*<\/main>/);
+});
+
+test('the rows about starting by itself speak up only when something is wrong', async () => {
+  const { app } = await page('settings');
+  const texts = desktop => {
+    app.session.desktop = { launchAtLoginSupported: true, ...desktop };
+    app.setTab('general');
+    return [app.launchDesc.textContent, app.bgDesc.textContent];
+  };
+  const background = { supported: true, enabled: true, connected: true, systemStatus: 'enabled', statusText: '后台已运行' };
+  for (const launchAtLoginStatus of ['enabled', 'disabled', 'notRegistered']) assert.deepEqual(texts({ launchAtLoginStatus, background }), ['', '']);
+  assert.equal(texts({ launchAtLoginStatus: 'enabled', background: { ...background, enabled: false, connected: false, systemStatus: 'notRegistered', statusText: '后台未开启' } })[1], '');
+  assert.match(texts({ launchAtLoginStatus: 'requiresApproval', background })[0], /等待系统批准/);
+  assert.match(texts({ background })[0], /读取失败/);
+  assert.match(texts({ launchAtLoginStatus: 'new state', background })[0], /待核实/);
+  for (const [change, text] of [[{ connected: false, statusText: '正在连接后台…' }, /正在连接/], [{ enabled: false, statusText: '托管已停用，请检查系统设置' }, /已停用/],
+    [{ systemStatus: 'requiresApproval', statusText: '待系统批准' }, /待系统批准/], [{ restoreFailed: true }, /重新开启/]]) {
+    assert.match(texts({ launchAtLoginStatus: 'enabled', background: { ...background, ...change } })[1], text);
+  }
 });
