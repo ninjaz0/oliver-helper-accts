@@ -23,6 +23,8 @@ import (
 const (
 	finishArg = "--finish-accts-update"
 
+	coreStopTimeout  = 5 * time.Second  // of the shell for a Core in its own process
+	updateHandOver   = time.Minute      // for a helper to end, which may take a login back first
 	updateExitWait   = 45 * time.Second // for the old processes to end, longer than coreStopTimeout
 	updateHealthWait = 75 * time.Second // for the new program to come up, virus scanners take their time
 	updateLongest    = 5 * time.Minute  // from the first record to the last word of the installer

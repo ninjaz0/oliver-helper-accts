@@ -32,7 +32,6 @@ const (
 	popoverInitialHeight = 380
 	popoverCornerRadius  = 12 // --r-window (macOS)
 
-	coreStopTimeout = 5 * time.Second
 	// firstFrameFallback shows a window even if the page never reports ui_ready (§7.2).
 	firstFrameFallback = 500 * time.Millisecond
 	// trayClickAfterBlur: a tray click that arrives right after the popover hid itself
@@ -313,6 +312,7 @@ func (s *Shell) onStarted() {
 	s.ensureWindow(windowPopover, nil) // warm the popover so the first click is instant
 	s.setupTray()
 	go s.checkCrashes()
+	drillSignin(s)
 	go s.updates.run(s.coreCtx, s.coreReady)
 	go watchAccessibility(s.stopWatch, s.broadcastEnv)
 	go migrateAutostart(s.autostart)

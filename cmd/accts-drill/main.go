@@ -184,6 +184,10 @@ func handler(dir string) http.Handler {
 		http.ServeFile(w, r, filepath.Join(dir, "signed", r.PathValue("build")+".json"))
 	})
 	mux.Handle("GET /downloads/files/", http.StripPrefix("/downloads/files/", http.FileServer(http.Dir(filepath.Join(dir, "files")))))
+	mux.HandleFunc("GET /signin", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte("<!doctype html><title>更新演练</title><h2 style=\"font-family:sans-serif;padding:40px\">这是演练用的登录窗口</h2>"))
+	})
 	mux.Handle("GET /install/", http.StripPrefix("/install/", http.FileServer(http.Dir(filepath.Join(dir, "install")))))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		log.Printf("%s %s build=%s", r.Method, r.URL.Path, r.Header.Get("X-ACCTS-Build"))

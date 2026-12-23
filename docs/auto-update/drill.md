@@ -7,6 +7,9 @@
 | `cmd/accts-drill/drill.sh build <目录>` | 构建 9001、9002 和故意打不开的 9009。`WINDOWS=1` 同时构建 Windows 版 |
 | `cmd/accts-drill/mac-check.sh <目录>` | 在 Mac 上自动跑完：正常更新、恢复后台、换回旧版、手动覆盖后修复 |
 | `cmd/accts-drill/overlay-check.sh <0.6.0> <新版>` | 用正式的 0.6.0 复现手动覆盖。装有 Oliver ACCTS 的 Mac 上会拒绝运行 |
+| `cmd/accts-drill/windows-check.ps1 -Dir <目录>` | 在 Windows 上自动跑完，CI 每次都跑。登录窗口开着时推送、正常更新、重复点击、换回旧版。给真人用的检查包见 [windows-check](windows-check.md) |
+
+前两个 Mac 脚本加 `ROUNDS=5` 会连跑多轮，遇到第一次失败就停。
 
 ## 带下载标记的安装（需要人操作，约 5 分钟）
 

@@ -6,7 +6,8 @@
 #   cmd/accts-drill/drill.sh serve <folder>   the server, until Ctrl+C
 #   cmd/accts-drill/drill.sh push <folder> <build>
 #
-# WINDOWS=1 adds the programs for Windows, WINDOWS=only leaves the Mac out.
+# WINDOWS=1 adds the programs for Windows, WINDOWS=only leaves the Mac out. With
+# KIT=1 as well, install/ gets a package that checks a real Windows computer.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 ACTION="${1:?build, serve or push}"
@@ -43,4 +44,17 @@ for n in 1 2 9; do
 done
 if [[ -f "$DIR/build-1/OliverACCTS-Trial.dmg" ]]; then cp "$DIR/build-1/OliverACCTS-Trial.dmg" "$DIR/install/"; fi
 "$GO_BIN" run ./cmd/accts-drill push -dir "$DIR" -build 0
+if [[ -n "${KIT:-}" ]]; then
+  # A package for somebody with a real computer. The private key of the drill
+  # stays here.
+  for arch in amd64 arm64; do
+    kit="$DIR/kit/$arch"
+    mkdir -p "$kit"
+    CGO_ENABLED=0 GOOS=windows GOARCH="$arch" "$GO_BIN" build -trimpath -o "$kit/accts-drill.exe" ./cmd/accts-drill
+    for n in 1 2 9; do mkdir -p "$kit/build-$n/$arch"; cp "$DIR/build-$n/$arch/OliverACCTS.exe" "$kit/build-$n/$arch/"; done
+    cp -R "$DIR/signed" "$DIR/files" cmd/accts-drill/windows-check.ps1 "$kit/"
+    printf '@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -File "%%~dp0windows-check.ps1" -Dir "%%~dp0." -Person\r\npause\r\n' > "$kit/start.cmd"
+    (cd "$kit" && python3 -m zipfile -c "$DIR/install/OliverACCTS-windows-check-$arch.zip" ./*)
+  done
+fi
 echo "Ready: $DIR"

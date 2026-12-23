@@ -221,7 +221,7 @@ func (h *macHost) afterUpdate(ctx context.Context) {
 
 // handOver ends the helper, whoever has started it, but not what it hosts.
 func (h *macHost) handOver(ctx context.Context, r agent.UpdateRecord, force bool) error {
-	ctx, cancel := context.WithTimeout(ctx, time.Minute) // the helper may need 30 seconds to take a login back
+	ctx, cancel := context.WithTimeout(ctx, updateHandOver)
 	defer cancel()
 	if err := h.WaitReady(ctx); err != nil {
 		return err

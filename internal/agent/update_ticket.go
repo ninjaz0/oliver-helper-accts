@@ -51,9 +51,9 @@ const (
 	// Wall clock and uptime may disagree by this much before somebody must have
 	// changed the clock.
 	ticketClockSlack = 5 * time.Second
-	// A handoff that nobody finished is given up after this time. It is longer
-	// than the shell for macOS waits for the helper to end.
-	handoffPatience = 75 * time.Second
+	// HandoffPatience is after which time a handoff that nobody finished is given
+	// up. The shell for macOS waits less for the helper to end.
+	HandoffPatience = 75 * time.Second
 )
 
 // ErrUpdateBusy asks the shell to try again in a moment.
@@ -134,7 +134,7 @@ func (c *Core) prepareUpdate(raw json.RawMessage) (any, error) {
 	c.mu.Lock()
 	run := c.runCtx
 	c.mu.Unlock()
-	time.AfterFunc(handoffPatience, func() { c.expireHandoff(run) })
+	time.AfterFunc(HandoffPatience, func() { c.expireHandoff(run) })
 	return PrepareUpdateResult{Hosting: hosting}, nil
 }
 

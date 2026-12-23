@@ -235,6 +235,23 @@ func (f *updateFixture) installed(build int) {
 	}
 }
 
+// Every step has to outlast the one inside of it.
+func TestUpdateTimesFitTogether(t *testing.T) {
+	const takeBack = 30 * time.Second // for a login, by a helper that ends
+	for name, ok := range map[string]bool{
+		"the helper has time to take a login back":        updateHandOver > takeBack,
+		"the helper does not give up before the shell":    agent.HandoffPatience > updateHandOver,
+		"the shell has time to end":                       updateExitWait > 35*time.Second && updateExitWait > coreStopTimeout+3*time.Second,
+		"a record is good until the installer is through": updateLongest > updateHandOver+updateExitWait+10*time.Second+updateHealthWait+15*time.Second,
+		"the old program stays longer than a slow start":  updateSettleTime > updateHealthWait,
+		"a sign-in may take its fifteen minutes":          usualUpdateTiming.signin > 15*time.Minute && usualUpdateTiming.lockAfter > usualUpdateTiming.signin,
+	} {
+		if !ok {
+			t.Error("not true:", name)
+		}
+	}
+}
+
 func TestInstallerReplacesRunningProgram(t *testing.T) {
 	f := newUpdateFixture(t, "works")
 	f.update()

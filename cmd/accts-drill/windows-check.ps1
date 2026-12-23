@@ -1,9 +1,12 @@
-# The drill on Windows without a person: an update while the program runs, and a
+﻿# The drill on Windows without a person: an update while the program runs, and a
 # release that does not start. Uses only the trial build and its data. Needs the
 # output of drill.sh build with WINDOWS=1 or WINDOWS=only.
 #
 #   powershell -File cmd\accts-drill\windows-check.ps1 -Dir <folder>
-param([Parameter(Mandatory)][string]$Dir)
+#
+# -Person is for the package that drill.sh makes for a real computer: somebody
+# closes the window for signing in, and all that happens is kept in a file.
+param([Parameter(Mandatory)][string]$Dir, [switch]$Person)
 $ErrorActionPreference = 'Stop'
 $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64' }
 $data = Join-Path $env:APPDATA 'oliver-accts-trial'
@@ -27,17 +30,30 @@ foreach ($d in $data, $home1) { if (Test-Path $d) { Remove-Item -Recurse -Force 
 New-Item -ItemType Directory -Force $home1 | Out-Null
 $one, $two, $nine = 1, 2, 9 | ForEach-Object { Join-Path $Dir "build-$_\$arch\OliverACCTS.exe" }
 Copy-Item $one $app
-go build -o "$Dir\accts-drill.exe" ./cmd/accts-drill
-if ($LASTEXITCODE -ne 0) { exit 1 }
+if (-not (Test-Path "$Dir\accts-drill.exe")) {
+  go build -o "$Dir\accts-drill.exe" ./cmd/accts-drill
+  if ($LASTEXITCODE -ne 0) { exit 1 }
+}
+if ($Person) { Start-Transcript -Path (Join-Path $Dir '结果.txt') -Force | Out-Null }
+# The window for signing in is another process of the same program.
+function Signin-Window { Get-CimInstance Win32_Process -Filter "Name='OliverACCTS.exe'" | Where-Object { $_.CommandLine -like '*--signin-window*' } }
 & "$Dir\accts-drill.exe" push -dir $Dir -build 0
 $server = Start-Process -PassThru -WindowStyle Hidden "$Dir\accts-drill.exe" -ArgumentList 'serve', '-dir', "`"$Dir`"" -RedirectStandardError "$Dir\server.log"
 try {
   Write-Host '== 1. the program runs'
-  Start-Process $app
+  Start-Process $app -ArgumentList '--drill-signin'
   Wait-For 'program runs' 60 { [bool](Running) -and (Test-Path $log) }
+  Wait-For 'the window for signing in is open' 60 { [bool](Signin-Window) }
   Start-Sleep 5
-  Write-Host '== 2. push 9002'
+  Write-Host '== 2. push 9002 while the window is open'
   & "$Dir\accts-drill.exe" push -dir $Dir -build 9002
+  Start-Sleep 45
+  if ([bool](Signin-Window) -and (Hash $app) -eq (Hash $one) -and -not (Logged 'installing 0.0.2')) { Write-Host 'ok   the update waits for the window' }
+  else { Write-Host 'FAIL the update did not wait for the window'; $failed = $true }
+  if (-not (Select-String -Path "$Dir\server.log" -SimpleMatch '/api/releases/signed/9002' -Quiet)) { Write-Host 'FAIL the program has not heard about 9002'; $failed = $true }
+  if ($Person) { Write-Host '>>> 请现在关闭「登录 ChatGPT 账号」窗口' -ForegroundColor Yellow }
+  else { Signin-Window | ForEach-Object { $null = (Get-Process -Id $_.ProcessId).CloseMainWindow() } }
+  Wait-For 'the window has closed' $(if ($Person) { 600 } else { 30 }) { -not (Signin-Window) }
   Wait-For '9002 installed' 120 { (Test-Path $app) -and (Hash $app) -eq (Hash $two) }
   Wait-For '9002 accepted' 90 { Logged '0.0.2 works' }
   Wait-For 'program runs' 30 { [bool](Running) }
@@ -69,5 +85,13 @@ try {
   Start-Sleep 1
   foreach ($d in $data, $home1) { if (Test-Path $d) { Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue } }
 }
-if ($failed) { Write-Host 'DRILL FAILED'; exit 1 }
-Write-Host 'DRILL PASSED'
+Write-Host $(if ($failed) { 'DRILL FAILED' } else { 'DRILL PASSED' })
+if ($Person) {
+  # What only a real computer can tell.
+  Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version, BuildNumber
+  Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction SilentlyContinue | Format-Table displayName
+  $sac = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -ErrorAction SilentlyContinue).VerifiedAndReputablePolicyState
+  Write-Host "Smart App Control: $sac (0 off, 1 on, 2 evaluation)"
+  Stop-Transcript | Out-Null
+}
+if ($failed) { exit 1 }
