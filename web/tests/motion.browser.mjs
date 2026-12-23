@@ -206,3 +206,19 @@ test('an interrupted resize cannot disable scrolling in the next dialog', async 
   await page.evaluate(() => controller.open({ title: '再开', bodyHTML: '<p>长</p>'.repeat(60) }));
   assert.equal(await page.locator('.modal__body').evaluate(el => getComputedStyle(el).overflowY), 'auto');
 });
+
+test('copy feedback expiring after a redraw leaves the button labelled', async () => {
+  const label = await page.evaluate(async () => {
+    const { morph } = await import('/motion.js'), { copyFrom } = await import('/format.js');
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => {} } });
+    const html = '<button class="btn" data-copy="example">复制</button>';
+    morph(root, html);
+    let expire;
+    window.setTimeout = fn => { expire = fn; };
+    await copyFrom(root.firstChild, 'example');
+    morph(root, html);
+    expire();
+    return root.textContent;
+  });
+  assert.equal(label, '复制');
+});

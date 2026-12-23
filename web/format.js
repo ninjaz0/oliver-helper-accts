@@ -397,6 +397,7 @@ export async function copyFrom(btn, text) {
   refresh(label);
   clearTimeout(copyTimers.get(btn));
   copyTimers.set(btn, setTimeout(() => {
+    if (btn.dataset.copyText === undefined) return; // a redraw already restored the label
     label.textContent = btn.dataset.copyText;
     delete btn.dataset.copyText;
     btn.classList.remove('is-done');
