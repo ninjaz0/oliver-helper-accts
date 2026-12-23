@@ -2276,6 +2276,9 @@ body .auth-download__sub, .usage-chart .uc-tick {
 .shop-sum dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
 /* Amounts, dates and numbers stay whole. A narrow page scrolls the table. */
 #portal-shop .table-wrap :is(th, td) { white-space: nowrap; }
+.shop-fixed { white-space: nowrap; }
+.shop-user { max-width: 160px; overflow: hidden; text-overflow: ellipsis; }
+.shop-product { min-width: 170px; }
 .shop-events { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .shop-price-row { display: grid; grid-template-columns: 1fr 140px; gap: 12px; align-items: center; }
 .shop-price-row .cell-sub { display: block; }
