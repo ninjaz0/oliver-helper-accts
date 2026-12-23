@@ -51,8 +51,9 @@ const (
 	// Wall clock and uptime may disagree by this much before somebody must have
 	// changed the clock.
 	ticketClockSlack = 5 * time.Second
-	// A handoff that nobody finished is given up after this time.
-	handoffPatience = 45 * time.Second
+	// A handoff that nobody finished is given up after this time. It is longer
+	// than the shell for macOS waits for the helper to end.
+	handoffPatience = 75 * time.Second
 )
 
 // ErrUpdateBusy asks the shell to try again in a moment.

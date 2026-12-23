@@ -134,9 +134,12 @@ func newUpdating(t *testing.T, mode string) *updating {
 func ticket(dir string) string { return filepath.Join(dir, "update-ticket.json") }
 
 func TestUpdateLeavesChatGPTAlone(t *testing.T) {
-	for _, mode := range []string{"background", "embedded"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, name := range []string{"background", "embedded", "background, ChatGPT closed", "embedded, ChatGPT closed"} {
+		t.Run(name, func(t *testing.T) {
+			mode, _, closed := strings.Cut(name, ",")
 			u := newUpdating(t, mode)
+			// Without ChatGPT, the program would take the login back at its end.
+			u.app.running.Store(!closed)
 			before, err := os.ReadFile(u.path)
 			u.must(err)
 			info, _ := os.Stat(u.path)
@@ -177,7 +180,7 @@ func TestUpdateLeavesChatGPTAlone(t *testing.T) {
 			u.until("not hosted any more", func() bool {
 				return u.installed("one") && u.core.Snapshot().View.InstalledEmail == "one@example.test"
 			})
-			if u.app.quits.Load() != quits || u.app.opens.Load() != opened || !u.app.running.Load() {
+			if u.app.quits.Load() != quits || u.app.opens.Load() != opened || u.app.running.Load() == closed {
 				t.Fatalf("ChatGPT was closed: %d %d", u.app.quits.Load()-quits, u.app.opens.Load()-opened)
 			}
 			// Everything still works as before, also taking the login back.

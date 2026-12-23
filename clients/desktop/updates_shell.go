@@ -91,11 +91,8 @@ func (w shellWorld) downloadURL() string {
 }
 
 func (w shellWorld) handOver(ctx context.Context, r agent.UpdateRecord, force bool) error {
-	if w.signingIn() {
-		if !force {
-			return agent.ErrUpdateBusy
-		}
-		w.s.bridge.signin.stop()
+	if !w.s.bridge.signin.makeWay(force) && !force {
+		return agent.ErrUpdateBusy
 	}
 	return w.s.core.handOver(ctx, r, force)
 }
@@ -120,10 +117,4 @@ func (w shellWorld) windowOpen() bool {
 	return false
 }
 
-func (w shellWorld) signingIn() bool {
-	switch w.s.bridge.signin.current().Phase {
-	case "", "done", "failed":
-		return false
-	}
-	return true
-}
+func (w shellWorld) signingIn() bool { return w.s.bridge.signin.running() }

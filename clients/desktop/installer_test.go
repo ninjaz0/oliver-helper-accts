@@ -311,6 +311,11 @@ func TestNewProgramGoesBackAfterCrashes(t *testing.T) {
 	f := newUpdateFixture(t, "fails later")
 	f.update()
 	f.until("701 works")
+	// A login that was renewed meanwhile. The one before is of no use any more.
+	login := filepath.Join(f.dir, "logins", "card.json")
+	if err := errors.Join(os.MkdirAll(filepath.Dir(login), 0o700), os.WriteFile(login, []byte("renewed"), 0o600)); err != nil {
+		t.Fatal(err)
+	}
 	for range updateMaxStarts + 1 {
 		time.Sleep(200 * time.Millisecond)
 		if strings.Count(f.events(), "700 works") > 1 {
@@ -323,6 +328,9 @@ func TestNewProgramGoesBackAfterCrashes(t *testing.T) {
 	f.installed(700)
 	if n := agent.ReadUpdateNotes(f.dir); !n.Refuses(701) || !strings.Contains(n.Last.Reason, "多次") {
 		t.Fatalf("%+v", n)
+	}
+	if b, _ := os.ReadFile(login); string(b) != "renewed" {
+		t.Fatalf("going back has changed a login: %q", b)
 	}
 }
 

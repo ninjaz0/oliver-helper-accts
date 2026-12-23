@@ -50,7 +50,7 @@ var usualUpdateTiming = updateTiming{
 	first: 3 * time.Second, every: 10 * time.Minute,
 	retry:     []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute},
 	lockAfter: 30 * time.Minute, lockLatest: 2 * time.Hour, moving: 5 * time.Minute,
-	busy: 2 * time.Minute, signin: 10 * time.Minute, poll: 2 * time.Second, guard: 15 * time.Second,
+	busy: 2 * time.Minute, signin: 16 * time.Minute, poll: 2 * time.Second, guard: 15 * time.Second,
 	settle: updateSettleTime, freshlyOpened: 2 * time.Minute,
 }
 

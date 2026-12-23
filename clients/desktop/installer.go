@@ -23,9 +23,9 @@ import (
 const (
 	finishArg = "--finish-accts-update"
 
-	updateExitWait   = 30 * time.Second // for the old processes to end
+	updateExitWait   = 45 * time.Second // for the old processes to end, longer than coreStopTimeout
 	updateHealthWait = 75 * time.Second // for the new program to come up, virus scanners take their time
-	updateLongest    = 4 * time.Minute  // from the first record to the last word of the installer
+	updateLongest    = 5 * time.Minute  // from the first record to the last word of the installer
 	updateSettleTime = 3 * time.Minute  // of work before the old program is deleted
 	updateMaxStarts  = 3                // of a new program that ends without order
 )
