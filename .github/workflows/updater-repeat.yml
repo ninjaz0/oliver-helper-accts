@@ -1,0 +1,48 @@
+# Only on a trial branch: how often two tests of the updater fail on Windows.
+name: Repeat updater tests
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  repeat:
+    strategy:
+      fail-fast: false
+      matrix:
+        which: [before, after]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: clients/desktop/go.mod
+          cache-dependency-path: |
+            go.sum
+            clients/desktop/go.sum
+      - name: A record that is read while it is written
+        shell: pwsh
+        run: |
+          go test -count=1 -v -run 'TestGapOfReplaceFile|TestUpdateRecordIsNeverGone|TestUpdateFileInUse' ./internal/agent
+          exit $LASTEXITCODE
+      - name: Repeat
+        shell: pwsh
+        working-directory: clients/desktop
+        run: |
+          $env:CGO_ENABLED = '0'
+          if ('${{ matrix.which }}' -eq 'before') { git checkout -q da858890444d9f66339cd60badb273aa63469f00 }
+          git log --oneline -1
+          go test -c -o "$env:RUNNER_TEMP\desktop.test.exe" .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $count = 0; $bad = 0
+          foreach ($i in 1..5) {
+            $out = & "$env:RUNNER_TEMP\desktop.test.exe" '-test.count=20' '-test.v' '-test.timeout=25m' '-test.run=^(TestInstallerReplacesRunningProgram|TestNewProgramGoesBackAfterCrashes)$' 2>&1 | Out-String
+            $ok = ([regex]::Matches($out, '(?m)^--- PASS: ')).Count; $no = ([regex]::Matches($out, '(?m)^--- FAIL: ')).Count
+            Write-Host "round $i of 20 each: $ok passed, $no failed, not accepted: $(([regex]::Matches($out, 'not accepted')).Count)"
+            if ($no) { ($out -split "`n") | Where-Object { $_ -match 'FAIL|not accepted|missing' } | Select-Object -First 12 | ForEach-Object { Write-Host $_ } }
+            $count += $ok + $no; $bad += $no
+          }
+          Write-Host "RESULT ${{ matrix.which }}: $bad of $count failed"
+          if ('${{ matrix.which }}' -eq 'after' -and ($bad -or $count -ne 200)) { exit 1 }
