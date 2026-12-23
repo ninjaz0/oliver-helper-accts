@@ -290,3 +290,16 @@ test('a browser without pseudo-element animations keeps the real navigation butt
   });
   assert.equal(animated, false);
 });
+
+test('inserting a long list does not force layout for every row', async () => {
+  const reads = await page.evaluate(async () => {
+    const { morph } = await import('/motion.js');
+    const height = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight').get;
+    let reads = 0;
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { get() { reads++; return height.call(this); } });
+    root.innerHTML = '<table><tbody><tr data-key="0"><td>0</td></tr></tbody></table>';
+    morph(root, '<table><tbody>' + Array.from({ length: 300 }, (_, i) => '<tr data-key="' + i + '"><td>' + i + '</td></tr>').join('') + '</tbody></table>');
+    return reads;
+  });
+  assert.ok(reads < 10, String(reads));
+});

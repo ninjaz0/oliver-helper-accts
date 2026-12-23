@@ -110,7 +110,7 @@ export function restoreButton(button) {
 
 // What the page shows by itself is updated. What somebody has typed, ticked,
 // chosen or unfolded stays theirs until the page changes the same thing.
-function patchElement(el, next) {
+function patchElement(el, next, added) {
   if (el.dataset?.busy) { deferredButtons.set(el, next); return; }
   const field = el.nodeName === 'INPUT' || el.nodeName === 'TEXTAREA';
   const level = el.nodeName === 'PROGRESS' ? el.value : null;
@@ -134,12 +134,12 @@ function patchElement(el, next) {
     return;
   }
   if (field && was !== next.defaultChecked) el.checked = next.defaultChecked;
-  patchChildren(el, next);
+  patchChildren(el, next, added);
   if (el.nodeName === 'SELECT' && was !== choice) el.value = choice;
 }
 const chosen = select => ([...select.options].find(o => o.defaultSelected) || select.options[0])?.value;
 
-function patchChildren(parent, next) {
+function patchChildren(parent, next, added) {
   const wanted = [...next.childNodes], keys = new Set(wanted.map(keyOf).filter(Boolean));
   const keyed = new Map([...parent.childNodes].filter(keyOf).map(node => [keyOf(node), node]));
   const filled = !!parent.firstChild;
@@ -150,7 +150,7 @@ function patchChildren(parent, next) {
     if (found && alike(found, node)) {
       if (found === at) at = at.nextSibling;
       else parent.insertBefore(found, at);
-      if (node.nodeType === 1) patchElement(found, node);
+      if (node.nodeType === 1) patchElement(found, node, added);
       else if (found.nodeValue !== node.nodeValue) {
         const old = found.nodeValue, holder = found.parentElement;
         found.nodeValue = node.nodeValue;
@@ -158,7 +158,7 @@ function patchChildren(parent, next) {
       }
     } else {
       parent.insertBefore(node, at);
-      if (filled && node.nodeType === 1) enter(node);
+      if (filled && node.nodeType === 1) added?.push(node);
     }
   }
   while (at) { const gone = at; at = at.nextSibling; gone.remove(); }
@@ -178,7 +178,15 @@ export function morph(root, html, prepare) {
   const next = document.createElement('template');
   next.innerHTML = html;
   prepare?.(next.content);
-  patchChildren(root, next.content);
+  const added = still() ? null : [];
+  patchChildren(root, next.content, added);
+  // Complete all DOM writes before measuring. A large batch appears at once.
+  if (!added || added.length > 80) return;
+  const visible = added.filter(el => {
+    const r = el.getBoundingClientRect();
+    return r.bottom > 0 && r.top < innerHeight && r.height <= 6000;
+  });
+  for (const el of visible) animate(el, [{ opacity: 0 }, { opacity: 1 }], 2);
 }
 
 // ---------- selection ----------
