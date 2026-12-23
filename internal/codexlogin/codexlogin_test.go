@@ -196,3 +196,28 @@ func TestSearchStopsInTime(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// Asks the real Codex of this computer for a link, and gives up on it. Nobody
+// signs in anywhere.
+func TestOfficialCodex(t *testing.T) {
+	if os.Getenv("ACCTS_OFFICIAL_CODEX") == "" {
+		t.Skip("only on request")
+	}
+	begin := time.Now()
+	found := programs(t.Context(), exec.CommandContext)
+	t.Log("found", found, "in", time.Since(begin))
+	if len(found) == 0 {
+		t.Fatal("no Codex on this computer")
+	}
+	begin = time.Now()
+	a, err := withCodex(t.Context(), exec.CommandContext, found[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.End()
+	u, err := url.Parse(a.Link)
+	if err != nil || u.Host != "auth.openai.com" || u.Query().Get("state") == "" || !strings.HasSuffix(u.Query().Get("redirect_uri"), "/auth/callback") {
+		t.Fatal("unexpected link to", u.Host, u.Path)
+	}
+	t.Log("ready in", time.Since(begin))
+}

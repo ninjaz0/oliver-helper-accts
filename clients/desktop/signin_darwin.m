@@ -110,10 +110,16 @@ static void onMain(void (^block)(void)) {
 	[NSLayoutConstraint activateConstraints:@[
 		[bar.topAnchor constraintEqualToAnchor:content.topAnchor],
 		[line.topAnchor constraintEqualToAnchor:bar.bottomAnchor],
+		[line.heightAnchor constraintEqualToConstant:1],
 		[_web.topAnchor constraintEqualToAnchor:line.bottomAnchor],
 		[_web.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
+		[_step.trailingAnchor constraintLessThanOrEqualToAnchor:bar.trailingAnchor constant:-14],
 		[_note.trailingAnchor constraintLessThanOrEqualToAnchor:bar.trailingAnchor constant:-14],
 	]];
+	// A long text must not make the window wider.
+	for (NSTextField *text in @[ _step, _note ]) {
+		[text setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+	}
 
 	NSRect room = (NSScreen.mainScreen ?: NSScreen.screens.firstObject).visibleFrame;
 	NSRect frame = NSMakeRect(0, 0, 520, MIN(820, room.size.height - 40));
@@ -141,22 +147,24 @@ static void onMain(void (^block)(void)) {
 	[self.window makeKeyAndOrderFront:nil];
 }
 
-- (void)end {
-	if (self.window == nil) {
-		return;
-	}
-	NSWindow *w = self.window;
+- (void)letGo {
+	self.window.delegate = nil;
 	self.window = nil;
-	w.delegate = nil;
 	self.web.navigationDelegate = nil;
 	self.web.UIDelegate = nil;
 	[self.web stopLoading];
-	[w close];
+	[self.web removeFromSuperview];
 	self.web = nil;
 }
 
+- (void)end {
+	NSWindow *w = self.window;
+	[self letGo];
+	[w close];
+}
+
 - (void)windowWillClose:(NSNotification *)note {
-	[self end];
+	[self letGo];
 	[self tell:@"closed"];
 }
 
