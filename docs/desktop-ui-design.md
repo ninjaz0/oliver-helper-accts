@@ -546,7 +546,7 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 | 键盘焦点 | — | — | — | — | `:focus-visible` 时显示 2px `--accent-ink` 描边，`outline-offset:-2px` |
 
 **交互**
-- **弹窗里**：点击整行即切换。如果切换前需要归还当前账号，先在该行下方展开「归还并切换」抽屉（§5.5）。
+- **弹窗里**：点击整行即切换。切换前需要归还当前账号、会空出租用的账号，或会重启 ChatGPT 时才先确认。切换前重新读一次状态，因为 ChatGPT 可能刚打开。设置窗的规则相同。
 - **设置窗里**：行本身不响应点击，避免误触。行尾多一个操作位，位于 meta 和勾位之间：
   - 非选中行：悬停或 `:focus-within` 时淡入「切换」次要按钮（`btn--secondary btn--sm`，`opacity 0→1`，`var(--dur-1)`）。用 `visibility` 预留宽度，所以不会挤动其他内容。
   - 本机行：始终显示 ⋯ 菜单按钮（§5.12），菜单里有「移除」。

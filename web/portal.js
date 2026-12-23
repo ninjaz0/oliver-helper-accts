@@ -3,7 +3,7 @@ import {
   createStatePoller, setUnauthorizedHandler, watchSessionChanges,
 } from './api.js';
 import { needsStep, passwordProblem, showSteps, signIn } from './session.js';
-import { createShop } from './shop.js';
+import { createShop, inviteFrom } from './shop.js';
 import { createModalController } from './modal.js';
 import { resolveDownloadTargets } from './download.js';
 import { describeDeviceStatus, formatDeviceLabel, renderDeviceCapacity } from './devices.js';
@@ -79,12 +79,15 @@ function startPortal() {
     dialog: $('#portal-modal'), title: $('#pm-title'), body: $('#pm-body'),
     foot: $('#pm-foot'), close: $('#pm-close'),
   }, { fallbackFocus: () => $('#btn-portal-refresh') });
-  shop = createShop({ root: $('#portal-shop'), open: openModal, modal, toast, now: () => clock.now(), go: setPage, refresh: () => poller?.refresh(true) });
+  shop = createShop({ root: $('#portal-shop'), open: openModal, modal, toast, now: () => clock.now(), go: setPage, refresh: () => { poller?.refresh(true); remind(); } });
   $('#portal-nav').onclick = e => {
     const page = e.target.closest('[data-view]')?.dataset.view;
     if (page) setPage(page);
   };
-  $('#shop-notice').onclick = e => { if (e.target.closest('button')) setPage('orders'); };
+  $('#shop-notice').onclick = e => { if (e.target.closest('button') && state.soon) shop.renew(state.soon); };
+  takeInvite();
+  window.addEventListener?.('hashchange', () => { if (takeInvite() && !$('#portal-login').hidden) useInvite(); });
+  window.addEventListener?.('focus', () => shop.back());
   $('#auth-mode').onclick = e => {
     const mode = e.target.closest('[data-auth-mode]')?.dataset.authMode;
     if (mode) setAuthMode(mode);
@@ -129,6 +132,7 @@ function startPortal() {
   });
   document.addEventListener('visibilitychange', () => {
     maskPassword();
+    if (!document.hidden) shop.back();
     if (!document.hidden && state.snap) {
       render();
       poller.refresh(true);
@@ -161,6 +165,20 @@ function setPage(page) {
   // The page comes from the side its tab is on.
   enter($(page === 'service' ? '#portal-service' : '#portal-shop'), { x: side * 16 });
 }
+// An invitation fills in its code and then leaves the address bar.
+function takeInvite() {
+  const code = inviteFrom(globalThis.location?.hash || '');
+  if (!code) return false;
+  state.invite = code;
+  history.replaceState(null, '', location.pathname + location.search);
+  return true;
+}
+function useInvite() {
+  if (!state.invite) return;
+  setAuthMode('register');
+  $('#reg-invite').value = state.invite;
+  $('#reg-user').focus();
+}
 function setAuthMode(mode) {
   for (const btn of document.querySelectorAll('#auth-mode [data-auth-mode]')) {
     const on = btn.dataset.authMode === mode;
@@ -191,6 +209,7 @@ async function register(e) {
     await api.register({ invite, username, password });
     if (epoch !== state.epoch) return;
     form.reset();
+    delete state.invite;
     state.authenticated = true;
     state.firstPage = 'shop';
     boot();
@@ -272,6 +291,8 @@ function returnToLogin() {
   resetLogin();
   showView('login');
   setAuthMode('login');
+  delete state.soon;
+  useInvite();
 }
 
 async function boot() {
@@ -383,17 +404,16 @@ async function login(e) {
 
 async function logout(e) {
   const btn = e.currentTarget, epoch = state.epoch;
-  if (modal.pending) return;
-  poller.stop();
-  openModal('退出登录', '', '', btn);
-  const outcome = await modal.runPending((_, task) => api.logout({ signal: task.signal }),
-    { message: '正在退出登录…' });
-  if (epoch !== state.epoch || !outcome) return;
-  if (outcome.ok || outcome.error?.status === 401) returnToLogin();
-  else {
-    modal.announce('退出结果待核对，会话可能仍有效，请重新加载或稍后重试。');
-    if (state.snap) poller.start();
-  }
+  if (btn.disabled || modal.pending) return;
+  poller?.stop();
+  setBusy(btn, true, btn.textContent.trim());
+  let error;
+  try { await api.logout(); } catch (err) { error = err; }
+  setBusy(btn, false);
+  if (epoch !== state.epoch) return;
+  if (!error || error.status === 401) { returnToLogin(); return; }
+  toast('还没有退出，登录可能仍有效，请重试', 'error');
+  if (state.snap) poller.start();
 }
 
 function resetScope() {
@@ -551,9 +571,15 @@ async function startCustomer(snap) {
   $('#shop-notice').hidden = true;
   setPage(customer && state.firstPage || 'service');
   delete state.firstPage;
-  if (!customer) return;
+  delete state.invite; // somebody who is signed in needs none
+  if (customer) await remind();
+}
+async function remind() {
+  if (state.snap?.role === 'platform') return;
   const epoch = state.epoch, soon = await shop.reminders();
-  if (epoch !== state.epoch || !soon.length) return;
+  if (epoch !== state.epoch) return;
+  state.soon = soon[0];
+  if (!soon.length) { $('#shop-notice').hidden = true; return; }
   $('#shop-notice').innerHTML = `<div class="banner__body">${soon.length === 1 ? `${esc(soon[0].name)} 将于 ${esc(fmtDateTime(soon[0].endsAt))} 到期` : `${soon.length} 个独享服务将在 3 天内到期`}
     <button type="button" class="btn btn--sm">去续费</button></div>`;
   $('#shop-notice').hidden = false;
@@ -1289,39 +1315,67 @@ function onAction(e) {
   if (d.pRevoke) confirmAction('revoke', d.pRevoke, button);
 }
 
+// No page can know whether ChatGPT is open on that computer now, so changing
+// its account always asks first.
+function confirmSwitch(control, deviceId, cardId) {
+  const card = state.snap.exclusiveAccounts?.find(a => a.id === cardId);
+  return new Promise(resolve => {
+    let yes = false;
+    const task = openModal('切换账号', `<p>${esc(deviceName(deviceId))} 切换到 ${esc(card?.email || cardId)}。那台电脑上的 ChatGPT 可能会重启，运行中的任务会中断。</p>`,
+      `<button type="button" autofocus class="btn" data-modal-cancel>取消</button>
+       <button type="button" class="btn btn--primary" id="switch-ok">切换</button>`, control, { onClose: () => resolve(yes) });
+    if (!task) { resolve(false); return; }
+    $('#switch-ok').onclick = () => { yes = true; modal.close(); };
+  });
+}
+
+// Saved where it was changed: the choice shows at once, locked until the server
+// has answered, and goes back when it was not saved.
 async function saveExclusive(control) {
   const s = state.scope;
-  if (state.context.tenant.userKind !== 'exclusive' || s.change || modal.pending) return;
-  const tenantId = state.snap.role === 'platform' ? s.tenantId : undefined;
   const deviceId = control.dataset.exclusiveDevice;
+  const current = () => deviceId ? state.context.devices.find(d => d.id === deviceId)?.exclusiveCurrentId || '' : !!state.context.tenant.exclusiveAutoSwitch;
+  const undo = () => {
+    if (!control.isConnected || s !== state.scope) return;
+    if (deviceId) control.value = current(); else control.checked = current();
+  };
+  if (state.context.tenant.userKind !== 'exclusive' || s.change || modal.pending) { undo(); return; }
+  const tenantId = state.snap.role === 'platform' ? s.tenantId : undefined;
   const change = deviceId ? { deviceId, cardId: control.value } : { enabled: control.checked };
-  const key = focusKey($('#portal-content'));
-  const label = deviceId ? deviceName(deviceId) : '自动切换设置';
-  openModal('保存独享设置', `<p>${esc(label)} · 保存期间其他选择暂时锁定。</p>`,
-    '<button type="button" class="btn" data-modal-cancel>关闭</button>', control, {
-      trigger: () => key && s === state.scope ? $(key) : $('#btn-portal-refresh'),
-    });
+  const key = focusKey($('#portal-content')), before = current();
+  if (deviceId) {
+    const yes = await confirmSwitch(control, deviceId, change.cardId);
+    if (s !== state.scope) return;
+    if (!yes || s.change || current() !== before) {
+      undo();
+      if (yes) toast('账号已变化，请重新选择', 'error');
+      return;
+    }
+  }
   s.change = change;
   drawContent(s);
-  const outcome = await modal.runPending(async (payload, { signal }) => {
-    try {
-      if (deviceId) await api.setExclusiveCurrent(payload.cardId, deviceId, tenantId, { signal });
-      else await api.setExclusiveAutoSwitch(payload.enabled, tenantId, { signal });
-      if (s !== state.scope) return;
-      if (deviceId) s.switches.set(deviceId, { id: payload.cardId, at: fmtTime(clock.now()) });
-      const result = await poller.refresh(true);
-      if (!result.adopted) s.savedChoice = change;
-      return result;
-    } finally {
-      if (s === state.scope) {
-        s.change = null;
-        drawContent(s);
-      }
-    }
-  }, { payload: change, message: '正在保存…' });
-  if (!outcome || s !== state.scope) return;
-  if (outcome.ok) toast(outcome.result?.adopted ? '设置已保存，请按设备确认同步状态。' : '已保存，快照待刷新核对。');
-  else if (!outcome.uncertain) modal.announce('保存失败，已恢复原选择。' + outcome.error.message);
+  const { signal } = s.controller;
+  let problem = '';
+  try {
+    if (deviceId) await api.setExclusiveCurrent(change.cardId, deviceId, tenantId, { signal });
+    else await api.setExclusiveAutoSwitch(change.enabled, tenantId, { signal });
+    if (s !== state.scope) return;
+    if (deviceId) s.switches.set(deviceId, { id: change.cardId, at: fmtTime(clock.now()) });
+    const { adopted } = await poller.refresh(true);
+    if (!adopted) s.savedChoice = change;
+  } catch (err) {
+    if (s !== state.scope || err.status === 401) return;
+    // Without an answer the write may have happened. The snapshot tells.
+    const { adopted } = await poller.refresh(true);
+    if (s !== state.scope) return;
+    if (!adopted) problem = '保存结果待核对，请刷新';
+    else if (current() !== (deviceId ? change.cardId : change.enabled)) problem = err.status >= 400 && err.status < 500 ? err.message : '没有保存，请重试';
+  }
+  if (s !== state.scope) return;
+  s.change = null;
+  drawContent(s);
+  if (key && document.activeElement === document.body) $(key)?.focus({ preventScroll: true });
+  if (problem) toast(problem, 'error');
 }
 
 export function downloadHTML(rel, hint) {

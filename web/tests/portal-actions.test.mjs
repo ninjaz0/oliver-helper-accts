@@ -14,6 +14,8 @@ async function portal(t, { userKind = 'pool', status = 'standby', budgets = [] }
     isConnected = true;
     contains() { return false; }
     setAttribute() {}
+    reset() {}
+    removeAttribute() {}
     appendChild() {}
     insertBefore() {}
     querySelectorAll() { return []; }
@@ -136,7 +138,7 @@ test('a mode change during an exclusive write keeps an explicit result warning o
     return gate.promise;
   });
   $('#portal-content').onchange({ target: { matches: () => true, dataset: {}, checked: true } });
-  assert.equal($('#portal-modal').dataset.phase, 'pending');
+  assert.ok(!$('#portal-modal').open, 'saving a switch opens nothing');
   tenant.userKind = 'pool';
   document.dispatchEvent(new Event('visibilitychange'));
   await drain();
@@ -146,6 +148,71 @@ test('a mode change during an exclusive write keeps an explicit result warning o
   gate.resolve({});
   await drain();
   assert.match($('#pm-body').innerHTML, /原操作结果待核对/);
+});
+
+const select = (id, value) => ({ target: Object.assign({ matches: () => true, isConnected: true, focus() {}, dataset: { exclusiveDevice: id }, value }) });
+
+test('changing the account of a computer asks first, and a no sends nothing', async t => {
+  const { $ } = await portal(t, { userKind: 'exclusive' });
+  const save = t.mock.method(api, 'setExclusiveCurrent', async () => ({}));
+  const no = select('d', 'new');
+  $('#portal-content').onchange(no);
+  assert.ok($('#portal-modal').open);
+  assert.match($('#pm-body').innerHTML, /ChatGPT 可能会重启，运行中的任务会中断/);
+  $('#portal-modal').dispatchEvent(Object.assign(new Event('cancel', { cancelable: true })));
+  await drain();
+  assert.equal(save.mock.callCount(), 0);
+  assert.equal(no.target.value, '', 'the old choice is back');
+  $('#portal-content').onchange(select('d', 'new'));
+  $('#switch-ok').onclick();
+  await drain();
+  assert.deepEqual(save.mock.calls.map(c => c.arguments.slice(0, 2)), [['new', 'd']]);
+  assert.ok(!$('#portal-modal').open);
+});
+
+test('a switch that was not saved goes back, one without an answer is looked up', async t => {
+  const { $, tenant, state } = await portal(t, { userKind: 'exclusive' });
+  let fail = new APIError('没有权限', 403);
+  const save = t.mock.method(api, 'setExclusiveAutoSwitch', async () => { throw fail; });
+  const said = [];
+  const region = $('#toast-region');
+  region.appendChild = el => said.push(el.textContent);
+  const flick = () => $('#portal-content').onchange({ target: { matches: () => true, isConnected: true, dataset: {}, checked: true } });
+  flick();
+  await drain();
+  assert.deepEqual(said, ['没有权限']);
+  assert.equal($('#portal-content').attributes?.['aria-busy'] ?? 'false', 'false');
+  // The answer was lost, but the server has it.
+  fail = new APIError('断开', 0);
+  save.mock.mockImplementation(async () => { tenant.exclusiveAutoSwitch = true; throw fail; });
+  flick();
+  await drain();
+  assert.equal(said.length, 1, 'what was saved needs no word');
+  tenant.exclusiveAutoSwitch = false;
+  state.mock.mockImplementation(async () => { throw new APIError('断开', 0); });
+  save.mock.mockImplementation(async () => { throw fail; });
+  flick();
+  await drain();
+  assert.match(said.at(-1), /结果待核对/);
+});
+
+test('signing out needs no dialog, and an unclear end keeps the session open', async t => {
+  const { $ } = await portal(t);
+  const said = [];
+  $('#toast-region').appendChild = el => said.push(el.textContent);
+  const button = Object.assign($('#btn-portal-logout'), { textContent: '退出', disabled: false });
+  const out = t.mock.method(api, 'logout', async () => { throw new APIError('断开', 0); });
+  const first = $('#btn-portal-logout').onclick({ currentTarget: button });
+  assert.ok(button.disabled && !$('#portal-modal').open);
+  $('#btn-portal-logout').onclick({ currentTarget: button });
+  await first;
+  assert.equal(out.mock.callCount(), 1, 'a second press sends nothing');
+  assert.equal($('#portal-app').hidden, false);
+  assert.match(said.at(-1), /还没有退出/);
+  assert.ok(!button.disabled);
+  out.mock.mockImplementation(async () => ({}));
+  await $('#btn-portal-logout').onclick({ currentTarget: button });
+  assert.equal($('#portal-login').hidden, false);
 });
 
 test('the budget timer hides old adjustments and stops an open rotation before grant expiry', async t => {

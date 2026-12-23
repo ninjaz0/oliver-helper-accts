@@ -1,6 +1,6 @@
 // settings.js — settings window (docs/desktop-ui-design.md §6.2).
 import { carry, enter, still, pressing, sure, openModal, spinner, reportButton,
-  h, fill, icon, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, leaveNote, reconcile, setDrawer, preserveFocus, isMac, setTheme,
+  h, fill, icon, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, leaveNote, switchNote, switchesFreely, reconcile, setDrawer, preserveFocus, isMac, setTheme,
   statusPill, budgetRows, accountRow, swapChip, swapDrawer, NoticeQueue, noticeSlot, renderNoticeSlot,
   UPDATING, updateVisible, progressLine, toggle, toggleBusy, segmented, confirmDialog as ask, modalOpen, exitText, copyText, moreButton,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
@@ -213,8 +213,10 @@ async function doSwap(reason) {
 async function switchTo(item) {
   const v = session.view;
   if (!v || S.busy || accountsLocked(v)) return;
+  const free = await switchesFreely(session, item);
+  if (S.busy || quitLocked() || modalOpen() || !session.visible) return;
   const expectedVersion = session.snap.version;
-  const ok = await confirmDialog({ title: '切换账号？', body: leaveNote(v) || '将更改本机使用的账号。', confirmLabel: '切换' }, item);
+  const ok = free || await confirmDialog({ title: '切换账号？', body: switchNote(session.view), confirmLabel: '切换' }, item);
   if (ok) op('switch:' + item.id, () => call('switch_account_if_match', { expectedVersion, source: item.source, id: item.targetId }));
 }
 

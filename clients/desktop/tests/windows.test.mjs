@@ -295,6 +295,32 @@ test('popover withdraws a changed lease and closing the drawer does not release 
   assert.equal(app.S.busy, null);
 });
 
+test('switching asks only when it costs something, also when ChatGPT was started meanwhile', async () => {
+  const item = { id: 'row', source: 'local', targetId: 'other', title: '目标账户' };
+  let extra = {}, revision = 1;
+  const state = () => snap(++revision, { enrolled: true, view: { lifecycle: {}, switcherItems: [item], ...extra } });
+  const { app, calls } = await page('popover', m => m === 'get_snapshot' || m === 'switch_account_if_match' ? state() : undefined);
+  const switched = () => calls.filter(([m]) => m === 'switch_account_if_match');
+  await app.onRowClick(item);
+  assert.deepEqual(switched(), [['switch_account_if_match', { expectedVersion: 'v1', source: 'local', id: 'other' }]]);
+  assert.equal(app.S.drawer, null);
+  // Started since the last push: the row looked free, the fresh reading does not.
+  extra = { restoreRestartsDesktop: true };
+  await app.onRowClick(item);
+  assert.equal(switched().length, 1);
+  assert.equal(app.S.drawer.type, 'switch');
+  assert.match(app.overlay.textContent, /会重启 ChatGPT，运行中的任务会中断/);
+  app.closeDrawers();
+  for (const cost of [{ restartsDesktop: true }, { hasActiveRental: true }]) {
+    extra = cost;
+    await app.session.refresh();
+    await app.onRowClick(item);
+    assert.equal(app.S.drawer?.type, 'switch', JSON.stringify(cost));
+    app.closeDrawers();
+  }
+  assert.equal(switched().length, 1);
+});
+
 test('pending stop requires a separate explicit choice and keeps the confirmed version', async () => {
   const { shared, calls } = await page('', (method, params) => {
     if (method === 'get_quit_options') return { confirm: true, expectedVersion: 'v1', options: [{ choice: 'ui_only' }] };

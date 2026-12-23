@@ -16,6 +16,13 @@ export function parseYuan(text) {
   return m ? Number(m[1]) * 100 + Number((m[2] || '').padEnd(2, '0')) : NaN;
 }
 
+/** The code is behind the #, which a browser sends to nobody. */
+export const inviteLink = (code, origin = location.origin) => `${origin}/#invite=${encodeURIComponent(code)}`;
+export function inviteFrom(hash) {
+  const code = new URLSearchParams(String(hash).replace(/^#/, '')).get('invite') || '';
+  return /^[\w-]{1,64}$/.test(code) ? code : '';
+}
+
 export const newIdem = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
 
 const plans = { plus: 'Plus', pro: 'Pro' };
@@ -35,12 +42,13 @@ export function orderStatus(o) {
 // Up to 0.6.0 a renewal was done at once, long before the time it added was over.
 const extended = o => o.effect === 'exclusive_renew' && Date.parse(o.closedAt) < Date.parse(o.endsAt);
 
-export const renewable = (orders, plan) => orders.filter(o => forCard(o) && o.status === 'active' && !o.renewalId && (!plan || o.plan === plan));
+/** What can be renewed, soonest end first: the first one is what a renewal is for. */
+export const renewable = (orders, plan) => orders.filter(o => forCard(o) && o.status === 'active' && !o.renewalId && (!plan || o.plan === plan))
+  .sort((a, b) => (Date.parse(a.endsAt) || Infinity) - (Date.parse(b.endsAt) || Infinity));
 
 /** Orders that end within three days, soonest first. */
 export function endingSoon(orders, now) {
-  return renewable(orders).filter(o => { const left = Date.parse(o.endsAt) - now; return left > 0 && left <= 3 * 86400000; })
-    .sort((a, b) => Date.parse(a.endsAt) - Date.parse(b.endsAt));
+  return renewable(orders).filter(o => { const left = Date.parse(o.endsAt) - now; return left > 0 && left <= 3 * 86400000; });
 }
 
 export function availability(p, orders = []) {
@@ -185,9 +193,15 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
           : '<div class="empty"><div class="empty__title">暂无上架商品</div></div>',
         `<span class="field__hint">账户余额 ${yuan(shop.wallet.cash + shop.wallet.bonus)} <button type="button" class="btn btn--sm" data-go="wallet">充值</button></span>`));
       if (wanted) {
-        const { id, parent } = wanted;
+        const { id, plan, parent } = wanted;
         wanted = null;
-        buy(shop.products.find(p => p.id === id), parent);
+        if (id) buy(shop.products.find(p => p.id === id), parent);
+        else {
+          const renewal = shop.products.find(p => p.effect === 'exclusive_renew' && p.plan === plan);
+          if (shop.paused) return; // the page says so
+          if (renewal && renewable(orders, plan).some(o => o.id === parent)) buy(renewal, parent);
+          else go('orders');
+        }
       }
     }),
     orders: () => load('orders', task => Promise.all([api.orders({}, task), api.shop(task)]), ([list, data]) => {
@@ -214,7 +228,8 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     invite: () => load('invite', task => api.invite(task), (v) => {
       paint(panel('邀请好友', v.code && v.status === 'active' ? `<div class="shop-invite">
           <div class="highlight-code"><div><div class="field__hint">我的邀请码</div><div class="highlight-code__val">${esc(v.code)}</div></div>
-            <button type="button" class="btn btn--sm" data-copy="${esc(v.code)}">复制</button></div>
+            <div class="row-actions"><button type="button" class="btn btn--sm" data-copy="${esc(v.code)}">复制</button>
+            <button type="button" class="btn btn--sm btn--primary" data-copy="${esc(inviteLink(v.code))}">复制邀请链接</button></div></div>
           <p class="field__hint">好友下单返 ${v.rebateBp / 100}%，交付 ${v.rebateDays} 天后到账。${v.maxUses ? `可邀请 ${v.maxUses} 人，已用 ${v.used} 人。` : ''}</p></div>`
         : `<div class="empty"><div class="empty__title">${v.code ? '你的邀请码已停用' : '还没有邀请码'}</div><div class="empty__desc">${v.code ? '请联系管理员。' : '首笔使用充值余额的订单交付后，会自动获得一个固定邀请码。'}</div></div>`) +
         panel('返利', `<div class="shop-balance"><div><span class="cell-sub">已邀请</span><strong class="num">${v.invited} 人</strong></div>
@@ -455,6 +470,22 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     timer = setTimeout(poll, 3000);
   }
 
+  // Somebody who comes back from the payment page has probably paid. Ask the
+  // provider then, and once more a little later. The server answers one payment
+  // at most every ten seconds, and places its order once.
+  const askEvery = 10500;
+  let asked = 0, askedFor, again;
+  async function lookUp(last = false) {
+    const no = watching;
+    if (!no || (askedFor === no && now() - asked < askEvery - 500)) return;
+    clearTimeout(again);
+    [asked, askedFor] = [now(), no];
+    let t;
+    try { t = await api.checkTopup(no); } catch { return; } // the ordinary reads go on
+    if (watching !== no || settle(t) || last || t.status !== 'pending') return;
+    again = setTimeout(() => lookUp(true), askEvery);
+  }
+
   function settle(t) {
     if (t.status !== 'paid' || t.purchase?.status === 'waiting') return false;
     watching = null;
@@ -532,7 +563,11 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       views[name]();
     },
     hide() { view = ''; clearTimeout(timer); watching = null; requests.abort(); root.replaceChildren(); delete root.dataset.view; },
-    reset() { session++; this.hide(); orderNext = 0; seen.clear(); shop = undefined; orders = []; wanted = null; },
+    /** The page is looked at again. */
+    back() { lookUp(); },
+    /** Opens the renewal of this order. Paying still needs a click. */
+    renew(order) { wanted = { plan: order.plan, parent: order.id }; go('shop'); },
+    reset() { session++; clearTimeout(again); this.hide(); orderNext = 0; seen.clear(); shop = undefined; orders = []; wanted = null; },
     async reminders() {
       try { return endingSoon(await ordersWith('active'), now()); } catch { return []; }
     },

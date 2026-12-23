@@ -1,6 +1,7 @@
+import { api } from '../api.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { availability, browser, directPay, endingSoon, entriesTable, orderCard, orderStatus, ordersWith, parseYuan, productCard, purchaseNote, renewable, yuan } from '../shop.js';
+import { availability, browser, createShop, inviteFrom, inviteLink, directPay, endingSoon, entriesTable, orderCard, orderStatus, ordersWith, parseYuan, productCard, purchaseNote, renewable, yuan } from '../shop.js';
 import { orderActions, parseSigned, productPayload } from '../admin/shop.js';
 
 const now = Date.parse('2026-12-22T00:00:00Z');
@@ -128,4 +129,54 @@ test('a payment says what became of its product', () => {
   assert.equal(made('paid', { status: 'waiting' }), '正在购买「Plus」');
   assert.equal(made('paid', { status: 'placed' }), '已购买「Plus」');
   assert.equal(made('paid', { status: 'failed', reason: '暂时无货' }), '未能购买「Plus」：暂时无货。款项在充值余额中');
+});
+
+test('a renewal is for what ends first, and never for what is renewed already', () => {
+  const list = [{ ...order, id: 'late', endsAt: at(20) }, { ...order, id: 'done', endsAt: at(1), renewalId: 'r' }, { ...order, id: 'soon', endsAt: at(2) }];
+  assert.deepEqual(renewable(list, 'plus').map(o => o.id), ['soon', 'late']);
+  assert.deepEqual(list.map(o => o.id), ['late', 'done', 'soon'], 'the list itself keeps its order');
+});
+
+test('an invitation link carries its code where no server sees it', () => {
+  const link = inviteLink('H5MJ-Z3', 'https://accts.test');
+  assert.equal(link, 'https://accts.test/#invite=H5MJ-Z3');
+  assert.equal(inviteFrom(new URL(link).hash), 'H5MJ-Z3');
+  assert.equal(new URL(link).search, '');
+  for (const bad of ['', '#', '#invite=', '#invite=<b>', '#other=1', '#invite=' + 'a'.repeat(65)]) assert.equal(inviteFrom(bad), '');
+});
+
+test('coming back from the payment page asks at most twice, and settles once', async t => {
+  let clock = 1e12;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  globalThis.document = { hidden: false };
+  t.after(() => { delete globalThis.document; });
+  const pending = { no: 't1', amount: 100, status: 'pending', createdAt: at(0), expiresAt: new Date(clock + 9e5).toISOString() };
+  const slot = {}, went = [], said = [];
+  const root = { dataset: {}, childElementCount: 0, addEventListener() {}, replaceChildren() {}, querySelector: sel => sel === '#topup-status' ? slot : null };
+  t.mock.method(api, 'wallet', async () => ({ wallet: { cash: 0, bonus: 0 }, topups: [pending], entries: [] }));
+  t.mock.method(api, 'shop', async () => ({ products: [], wallet: { cash: 0, bonus: 0 }, canTopup: true, topupMin: 100, topupMax: 1000 }));
+  t.mock.method(api, 'topup', async () => pending);
+  let answer = pending;
+  const ask = t.mock.method(api, 'checkTopup', async () => answer);
+  const order = t.mock.method(api, 'placeOrder', async () => assert.fail('only the server places the order'));
+  const shop = createShop({ root, toast: text => said.push(text), now: () => clock, go: page => went.push(page), refresh() {}, open() {}, modal: {} });
+  const drain = async () => { for (let i = 0; i < 8; i++) await new Promise(setImmediate); };
+  shop.back();
+  assert.equal(ask.mock.callCount(), 0, 'nothing is being paid');
+  shop.show('wallet');
+  await drain();
+  shop.back(); shop.back(); shop.back();
+  await drain();
+  assert.equal(ask.mock.callCount(), 1);
+  clock += 10500; t.mock.timers.tick(10500); await drain();
+  assert.equal(ask.mock.callCount(), 2);
+  clock += 60000; t.mock.timers.tick(60000); await drain();
+  assert.equal(ask.mock.callCount(), 2, 'it does not go on by itself');
+  answer = { ...pending, status: 'paid', purchase: { status: 'placed', name: 'Plus' } };
+  shop.back(); await drain();
+  shop.back(); await drain();
+  assert.equal(ask.mock.callCount(), 3);
+  assert.deepEqual(went, ['orders']);
+  assert.equal(said.length, 1);
+  assert.equal(order.mock.callCount(), 0);
 });

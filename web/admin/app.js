@@ -356,6 +356,13 @@ function loginBusy(busy) {
 }
 
 let loginMode = 'key';
+const modeKey = 'accts-login-mode';
+function lastLoginMode() {
+  try { return localStorage.getItem(modeKey) === 'account' ? 'account' : 'key'; } catch { return 'key'; }
+}
+function rememberLoginMode() {
+  try { localStorage.setItem(modeKey, loginMode); } catch { /* storage disabled */ }
+}
 
 function setLoginMode(mode) {
   resetSensitiveFields();
@@ -375,6 +382,8 @@ function setLoginMode(mode) {
 function focusLogin() {
   (loginMode === 'key' ? $('#login-key') : ($('#login-user').value ? $('#login-pass') : $('#login-user'))).focus();
 }
+
+setLoginMode(lastLoginMode());
 
 $('#login-mode').addEventListener('click', (e) => {
   const btn = e.target.closest('[data-login-mode]');
@@ -456,6 +465,7 @@ $('#login-form').addEventListener('submit', async (e) => {
     const res = loginMode === 'key' ? await api.login(key, attempt) : await signIn({ username, password, ...(code && { code }) }, attempt);
     if (!login.isCurrent(attempt)) return;
     resetSensitiveFields();
+    rememberLoginMode();
     if (res?.role !== 'platform') {
       // A regular user signed in here: their session belongs to the portal.
       leaveForPortal();

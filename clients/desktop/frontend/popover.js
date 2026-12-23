@@ -1,7 +1,7 @@
 // popover.js — tray popover (docs/desktop-ui-design.md §6.1).
 import {
   carry, pressing,
-  h, fill, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, leaveNote, reconcile, setDrawer, preserveFocus, spinner,
+  h, fill, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, leaveNote, switchNote, switchesFreely, reconcile, setDrawer, preserveFocus, spinner,
   statusPill, budgetRows, accountRow, groupHeader, swapChip, confirmDrawer, swapDrawer,
   NoticeQueue, noticeSlot, renderNoticeSlot, renderUpdateBar,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
@@ -136,7 +136,7 @@ function render() {
     ? { text: accountSummary(snap) + '。将停止本机托管并尝试恢复原登录。' + leaveNote(v), confirmLabel: '确认停止' }
     : { text: accountSummary(snap) + '。将上传最新凭据并恢复原登录。', confirmLabel: '确认归还' });
   switchDrawer.render({ text: accountSummary(snap, S.drawer?.item) +
-    '。' + leaveNote(v), confirmLabel: v?.hasActiveLease ? '归还并切换' : '确认切换' });
+    '。' + switchNote(v), confirmLabel: v?.hasActiveLease ? '归还并切换' : '确认切换' });
   swap.render();
   if (S.drawer) slot.inert = true;
 }
@@ -399,16 +399,26 @@ async function doReturn() {
   else render();
 }
 
-function onRowClick(item) {
+const runSwitch = (item, expectedVersion) => op('switch:' + item.id, () =>
+  call('switch_account_if_match', { expectedVersion, source: item.source, id: item.targetId }));
+
+let choosing = false;
+async function onRowClick(item) {
   const v = session.view;
-  if (!v || S.busy || item.isActive || accountsLocked(v)) return;
-  openDrawer({ type: 'switch', item });
+  if (!v || S.busy || choosing || item.isActive || accountsLocked(v)) return;
+  if (switchNote(v)) { openDrawer({ type: 'switch', item }); return; }
+  choosing = true;
+  let free;
+  try { free = await switchesFreely(session, item); } finally { choosing = false; }
+  if (S.busy || S.drawer || quitLocked() || !session.visible) return;
+  if (free) await runSwitch(item, session.snap.version);
+  else openDrawer({ type: 'switch', item });
 }
 
 async function doSwitch(item) {
   if (overlay.inert || S.busy || S.binding !== confirmationKey(session.snap, item)) return;
   switchDrawer.busy = true;
-  await op('switch:' + item.id, () => call('switch_account_if_match', { expectedVersion: S.expectedVersion, source: item.source, id: item.targetId }));
+  await runSwitch(item, S.expectedVersion);
   switchDrawer.busy = false;
   if (S.drawer) closeDrawers();
   else render();

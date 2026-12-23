@@ -1413,6 +1413,22 @@ export function accountSummary(snap, item) {
 export const leaveNote = v => v?.hasActiveLease ? '将先归还当前账号。' :
   v?.hasActiveRental ? '当前账号会空出来，之后可能被别人租用。' : '';
 
+/** What switching the account costs, or nothing. Only a cost is worth a question. */
+export const switchNote = v => leaveNote(v) +
+  (v?.restartsDesktop || v?.restoreRestartsDesktop ? '会重启 ChatGPT，运行中的任务会中断。' : '');
+
+/**
+ * Whether item can be switched to without a question. ChatGPT may have been
+ * started since the last push, so it looks again before it says yes.
+ */
+export async function switchesFreely(session, item) {
+  if (switchNote(session.view)) return false;
+  const epoch = session.epoch, key = confirmationKey(session.snap, item);
+  await session.refresh();
+  return !!key && epoch === session.epoch && !session.readError && !session.snap.stale && !!session.snap.version &&
+    key === confirmationKey(session.snap, item) && !accountsLocked(session.view) && !switchNote(session.view);
+}
+
 export function reportButton(title, category, loginSite) {
   category ||= /更新|下载|版本/.test(title) ? 'update' : /登录|绑定/.test(title) ? 'login' :
     /切换|换号/.test(title) ? 'switch' : /连接|网络|服务/.test(title) ? 'connect' : 'other';
