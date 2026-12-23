@@ -504,7 +504,7 @@ func (s *Store) LoseDeviceLogin(tenant, device, card string, version int64) erro
 		return conflict("login_outdated", "服务器有更新的登录，请先取回")
 	}
 	now := s.Now().Unix()
-	if err = requireOne(tx.Exec(`UPDATE exclusive_logins SET state='broken',enc_tokens=NULL,rt_fingerprint='',end_reason='OpenAI 不再接受这份登录' WHERE id=? AND state='active'`, id)); err != nil {
+	if err = requireOne(tx.Exec(`UPDATE exclusive_logins SET state='broken',enc_tokens=NULL,rt_fingerprint='',end_reason='OpenAI 不再接受这份登录',lost_at=? WHERE id=? AND state='active'`, now, id)); err != nil {
 		return err
 	}
 	if err = s.recordAuditTx(tx, tenant, DeviceOwner(device), "exclusive.device_lost", "exclusive", card, "电脑上的登录已失效，等待重新登录", now); err != nil {
@@ -583,8 +583,13 @@ type FaultOutcome struct {
 	CardID string `json:"id,omitempty"`
 }
 
+// lostFaults say that the account itself is gone. The others can also mean that
+// its owner changed something.
+var lostFaults = map[string]bool{"blocked": true, "missing": true, "plan": true}
+
 // FailDeviceLogin records that an account cannot be signed in to. A card that
-// has never worked is replaced on the spot, once per order.
+// has never worked is replaced on the spot, once per order. One that worked and
+// is gone waits for the administrator, and its clock stops.
 func (s *Store) FailDeviceLogin(tenant, device, card, fault string) (FaultOutcome, error) {
 	note, known := faultNotes[fault]
 	if !known {
@@ -605,6 +610,25 @@ func (s *Store) FailDeviceLogin(tenant, device, card, fault string) (FaultOutcom
 	out := FaultOutcome{Outcome: FaultManual}
 	if err = s.recordAuditTx(tx, tenant, actor, "exclusive.login_failed", "exclusive", card, note, now); err != nil {
 		return out, err
+	}
+	if a.VerifiedAt != "" && lostFaults[fault] {
+		if _, err = tx.Exec(`UPDATE exclusive_accounts SET fault=?,fault_at=?,fault_count=fault_count+1,login_note=? WHERE id=?`, fault, now, note, card); err != nil {
+			return out, err
+		}
+		// Its owner lost the time since this computer's login ended, unless the
+		// account worked somewhere after that.
+		var lost, worked int64
+		if err = tx.QueryRow(`SELECT COALESCE(max(CASE WHEN device_id=? AND state='broken' THEN lost_at END),0),COALESCE(max(created_at),0) FROM exclusive_logins WHERE card_id=?`, device, card).Scan(&lost, &worked); err != nil {
+			return out, err
+		}
+		since := now
+		if lost > 0 {
+			since = min(max(lost, worked, a.sampledAt), now)
+		}
+		if err = pauseOrderTx(tx, card, note, since, now); err != nil {
+			return out, err
+		}
+		return out, s.commitExclusive(tx, tenant, "", true)
 	}
 	if a.VerifiedAt != "" {
 		// It worked before. The owner may have changed the password, and other
@@ -629,7 +653,7 @@ func (s *Store) FailDeviceLogin(tenant, device, card, fault string) (FaultOutcom
 		return out, err
 	}
 	if replaced {
-		if err = pauseOrderTx(tx, card, note, now); err != nil {
+		if err = pauseOrderTx(tx, card, note, now, now); err != nil {
 			return out, err
 		}
 		return out, s.commitExclusive(tx, tenant, "", true)
@@ -685,7 +709,7 @@ func (s *Store) ConfirmFault(card, fault string) error {
 	if _, err = tx.Exec(`UPDATE exclusive_accounts SET fault=?,fault_at=?,login_note=? WHERE id=?`, fault, now, note, card); err != nil {
 		return err
 	}
-	if err = pauseOrderTx(tx, card, note, now); err != nil {
+	if err = pauseOrderTx(tx, card, note, now, now); err != nil {
 		return err
 	}
 	if err = s.recordAuditTx(tx, a.TenantID, "scheduler", "exclusive.fault", "exclusive", card, note, now); err != nil {
