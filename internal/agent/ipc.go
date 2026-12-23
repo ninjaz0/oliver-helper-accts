@@ -221,6 +221,12 @@ func (c *Core) configPath() string {
 }
 
 func (c *Core) loadConfig() error {
+	return c.readConfig(false)
+}
+
+// Only the writer reloading under the state lock may persist the migration.
+// Observers and startup previews still need the corrected URL in memory.
+func (c *Core) readConfig(persistPortal bool) error {
 	// A preceding writer may have removed fields (in particular on logout).
 	// Decode onto defaults, never onto the pre-lock snapshot.
 	c.cfg = c.configDefaults
@@ -245,9 +251,26 @@ func (c *Core) loadConfig() error {
 		}
 		c.cfg.ServerURL = c.configDefaults.ServerURL
 	}
-	if strings.TrimSpace(c.cfg.PortalURL) == "" {
-		if base := strings.TrimRight(c.cfg.ServerURL, "/"); base != "" {
-			c.cfg.PortalURL = base + "/"
+	base := strings.TrimRight(strings.TrimSpace(c.cfg.ServerURL), "/")
+	portal := strings.TrimSpace(c.cfg.PortalURL)
+	if portal == "" && base != "" {
+		c.cfg.PortalURL = base + "/"
+	} else if !c.unconfirmedServer && base != "" && (portal == base+"/portal/" || portal == "/portal/") {
+		c.cfg.PortalURL = base + "/"
+		if persistPortal {
+			// Keep unknown preferences and do not write defaults into the file.
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &fields); err != nil {
+				return err
+			}
+			fields["portalUrl"], _ = json.Marshal(c.cfg.PortalURL)
+			updated, err := json.MarshalIndent(fields, "", "  ")
+			if err != nil {
+				return err
+			}
+			if err := atomicWriteFile(c.configPath(), updated, 0600); err != nil {
+				return err
+			}
 		}
 	}
 	if len(c.cfg.CodexHomes) == 0 {

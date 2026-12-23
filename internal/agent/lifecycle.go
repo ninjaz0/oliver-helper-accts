@@ -252,7 +252,7 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 	l, err := loadLifecycle(c.stateDir)
 	c.life = l
 	c.mu.Lock()
-	cfgErr := c.loadConfig()
+	cfgErr := c.readConfig(true)
 	c.cfg.CodexHomes = DiscoverCodexHomes(c.cfg.CodexHomes)
 	d := c.newDaemon(c.identityGen, c.cfg.ServerURL, nil, "", c.cfg.CodexHomes)
 	if c.authModeLocked() != "" {

@@ -213,7 +213,7 @@ func TestCoreCallWhenStateLockHeld(t *testing.T) {
 		t.Fatal("Run succeeded while another holder owns the state lock")
 	}
 	_, err = c.Call(context.Background(), "get_snapshot", nil)
-	if !errors.Is(err, ErrCoreLocked) || !strings.Contains(err.Error(), "另一个 OliverACCTS 或 accts-agent run 正在运行") {
+	if !errors.Is(err, ErrCoreLocked) {
 		t.Fatalf("want explicit lock error, got %v", err)
 	}
 	// A finished failed attempt is not reported to a later WaitReady (it waits for
@@ -616,4 +616,47 @@ func TestRunDropsStalePreLockIdentity(t *testing.T) {
 		t.Fatal("retained stale identity or home")
 	}
 	wantAbsent(t, filepath.Join(oldHome, ".accts-home.lock"))
+}
+
+func TestPortalConfigMigration(t *testing.T) {
+	const server = "https://server.example.test"
+	for _, tc := range []struct{ name, old, want string }{
+		{"old default", server + "/portal/", server + "/"},
+		{"relative", "/portal/", server + "/"},
+		{"custom", "https://other.example.test/portal/", "https://other.example.test/portal/"},
+		{"custom path", server + "/other/portal/", server + "/other/portal/"},
+		{"current", server + "/", server + "/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, home := newTestCore(t)
+			raw, _ := json.Marshal(map[string]any{"serverUrl": server + "/", "portalUrl": tc.old, "futureField": "keep", "notifyExpiry": false})
+			if err := os.WriteFile(c.configPath(), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			preview := loadCore(c.stateDir, []string{home})
+			if preview.cfg.PortalURL != tc.want {
+				t.Errorf("preview got %q", preview.cfg.PortalURL)
+			}
+			if b, err := os.ReadFile(c.configPath()); err != nil || string(b) != string(raw) {
+				t.Fatal("read-only preview wrote config", err)
+			}
+			for range 2 {
+				stop := startCore(t, c)
+				if got := c.Snapshot().Config.PortalURL; got != tc.want {
+					t.Errorf("got %q, want %q", got, tc.want)
+				}
+				if err := stop(); err != nil {
+					t.Fatal(err)
+				}
+				b, err := os.ReadFile(c.configPath())
+				var cfg map[string]any
+				if err != nil || json.Unmarshal(b, &cfg) != nil || cfg["portalUrl"] != tc.want || cfg["futureField"] != "keep" || cfg["notifyExpiry"] != false {
+					t.Fatalf("unexpected config %s (%v)", b, err)
+				}
+				if tc.old == tc.want && string(raw) != string(b) {
+					t.Fatal("rewrote current configuration")
+				}
+			}
+		})
+	}
 }

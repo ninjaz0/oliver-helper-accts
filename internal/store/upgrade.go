@@ -11,7 +11,8 @@ import (
 // 0.6.0 did not set user_version. A zero alone is never proof of its layout.
 const schemaVersion = 700
 
-var ErrUnsupportedSchema = errors.New("数据库结构不受支持，请使用完整的 0.6.0 备份（含直接购买版）或匹配此数据库的服务端")
+var ErrUnsupportedSchema = errors.New("数据库结构不受支持")
+var errUnknownLayout = fmt.Errorf("%w，请使用完整的 0.6.0 备份（含直接购买版）或匹配此数据库的服务端", ErrUnsupportedSchema)
 
 // Differences from 55f5a52, the last deployed 0.6.0 server.
 var tablesAdded070 = map[string]bool{
@@ -82,7 +83,7 @@ func checkLayout(tx *sql.Tx) (int, error) {
 		return 0, err
 	}
 	if version != 0 && version != schemaVersion {
-		return 0, fmt.Errorf("%w (user_version=%d)", ErrUnsupportedSchema, version)
+		return 0, fmt.Errorf("%w (user_version=%d)", errUnknownLayout, version)
 	}
 	if err := tx.QueryRow("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").Scan(&objects); err != nil {
 		return 0, err
@@ -93,6 +94,10 @@ func checkLayout(tx *sql.Tx) (int, error) {
 	actual, err := columns(tx)
 	if err != nil {
 		return 0, err
+	}
+	// 0.6.0 adds these retired columns back without resetting user_version.
+	if version == schemaVersion && actual["tenants.exclusive_current_id"] && actual["exclusive_accounts.login_verified"] {
+		return 0, fmt.Errorf("%w。这个数据库被旧版服务端打开过，请恢复备份", ErrUnsupportedSchema)
 	}
 	want, err := currentColumns()
 	if err != nil {
@@ -108,18 +113,18 @@ func checkLayout(tx *sql.Tx) (int, error) {
 		for col := range actual {
 			table, _, _ := strings.Cut(col, ".")
 			if tablesAdded070[strings.ToLower(table)] {
-				return 0, fmt.Errorf("%w (意外的 %s)", ErrUnsupportedSchema, col)
+				return 0, fmt.Errorf("%w (意外的 %s)", errUnknownLayout, col)
 			}
 		}
 		for _, old := range []string{"tenants.key_hash", "tenants.expires_at", "tenants.exclusive_current_id", "exclusive_accounts.login_verified"} {
 			if !actual[old] {
-				return 0, fmt.Errorf("%w (缺少 %s)", ErrUnsupportedSchema, old)
+				return 0, fmt.Errorf("%w (缺少 %s)", errUnknownLayout, old)
 			}
 			delete(actual, old)
 		}
 		for _, added := range columnsAdded070 {
 			if actual[added] {
-				return 0, fmt.Errorf("%w (意外的 %s)", ErrUnsupportedSchema, added)
+				return 0, fmt.Errorf("%w (意外的 %s)", errUnknownLayout, added)
 			}
 			actual[added] = true
 		}
@@ -131,18 +136,18 @@ func checkLayout(tx *sql.Tx) (int, error) {
 			continue
 		}
 		if !actual[col] {
-			return 0, fmt.Errorf("%w (缺少 %s)", ErrUnsupportedSchema, col)
+			return 0, fmt.Errorf("%w (缺少 %s)", errUnknownLayout, col)
 		}
 	}
 	// Never discard an unrecognized column while rebuilding tenants.
 	for col := range actual {
 		if strings.HasPrefix(col, "tenants.") && !want[col] {
-			return 0, fmt.Errorf("%w (未知字段 %s)", ErrUnsupportedSchema, col)
+			return 0, fmt.Errorf("%w (未知字段 %s)", errUnknownLayout, col)
 		}
 	}
 	var id string
 	if err := tx.QueryRow("SELECT value FROM meta WHERE key='installation_id'").Scan(&id); err != nil || strings.TrimSpace(id) == "" {
-		return 0, fmt.Errorf("%w (缺少安装标识 meta.installation_id)", ErrUnsupportedSchema)
+		return 0, fmt.Errorf("%w (缺少安装标识 meta.installation_id)", errUnknownLayout)
 	}
 	return version, nil
 }
