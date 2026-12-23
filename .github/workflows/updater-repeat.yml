@@ -25,7 +25,7 @@ jobs:
       - name: A record that is read while it is written
         shell: pwsh
         run: |
-          go test -count=1 -v -run 'TestGapOfReplaceFile|TestUpdateRecordIsNeverGone|TestUpdateFileInUse' ./internal/agent
+          go test -count=1 -v -run 'TestGapOfReplacing|TestUpdateRecordIsNeverGone|TestUpdateFileInUse' ./internal/agent
           exit $LASTEXITCODE
       - name: Repeat
         shell: pwsh

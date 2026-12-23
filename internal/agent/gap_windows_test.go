@@ -1,33 +1,52 @@
 package agent
 
 import (
+	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
 
-// How the files of an update were written before. Only counts.
-func TestGapOfReplaceFile(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "update-handoff.json")
-	stop := time.Now().Add(5 * time.Second)
-	done := make(chan int)
-	if err := atomicWriteFile(p, []byte("x"), 0600); err != nil {
-		t.Fatal(err)
+// What somebody sees who reads a file while it is replaced, in both ways and
+// without reading again. Only counts.
+func TestGapOfReplacing(t *testing.T) {
+	for name, publish := range map[string]func(string, string) error{
+		"ReplaceFileW": func(src, dst string) error { return replaceFile(src, dst, nil) },
+		"MoveFileEx":   renameFile,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "update-handoff.json")
+			if err := publishFile(p, []byte("x"), 0600, publish); err != nil {
+				t.Fatal(err)
+			}
+			stop := time.Now().Add(20 * time.Second)
+			done := make(chan [2]int)
+			go func() {
+				var n [2]int
+				for time.Now().Before(stop) {
+					if publishFile(p, []byte("x"), 0600, publish) == nil {
+						n[0]++
+					} else {
+						n[1]++
+					}
+				}
+				done <- n
+			}()
+			reads, seen := 0, map[string]int{}
+			for ; time.Now().Before(stop); reads++ {
+				b, err := os.ReadFile(p)
+				var at *os.PathError
+				switch {
+				case errors.As(err, &at):
+					seen[fmt.Sprintf("%s: %v", at.Op, at.Err)]++
+				case string(b) != "x":
+					seen[fmt.Sprintf("content %q", b)]++
+				}
+			}
+			n := <-done
+			t.Logf("COUNT %s: %d writes (%d failed), %d reads, not readable: %v", name, n[0], n[1], reads, seen)
+		})
 	}
-	go func() {
-		n := 0
-		for ; time.Now().Before(stop); n++ {
-			_ = atomicWriteFile(p, []byte("x"), 0600)
-		}
-		done <- n
-	}()
-	reads, gone, failed := 0, 0, 0
-	for ; time.Now().Before(stop); reads++ {
-		if b, err := readOptionalFile(p); err != nil {
-			failed++
-		} else if b == nil {
-			gone++
-		}
-	}
-	t.Logf("%d writes, %d reads: no file %d times, unreadable %d times", <-done, reads, gone, failed)
 }
