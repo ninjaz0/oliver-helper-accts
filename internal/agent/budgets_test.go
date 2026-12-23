@@ -62,6 +62,11 @@ func TestBudgetWaitRecovery(t *testing.T) {
 				switch r.URL.Path {
 				case "/agent/v1/state":
 					stage := phase.Load()
+					if tc == "new_period_before_first_state" && stage == 0 {
+						// Nothing is known about the old period when the wipe comes.
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
 					if tc == "new_period_before_first_state" && stage == 1 {
 						// The first answer after the wipe already shows the next period.
 						// The server ended the consent together with the old one.
