@@ -39,7 +39,7 @@ var CoreMethods = []string{
 	"stop_hosting_if_match", "retry_pending_return_if_match", "update_preferences_if_match",
 	"get_snapshot",
 	"prepare_update", "set_update_lock",
-	"dismiss_desktop_hint", "retry_desktop",
+	"retry_desktop",
 	"export_diagnostics", "retry_crash_report", "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report", "get_report_outbox", "delete_queued_report",
 	"login", "login_at_server", "logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match",
 	"logout",
@@ -154,7 +154,6 @@ type Core struct {
 	appliedStateRefreshSeq uint64
 	connectionState        string
 	lastError              string
-	desktopHint            bool
 	cloudGrants            []store.DeviceGrantView
 	budgets                []RemoteBudget
 	budgetCleanup          []budgetCleanup

@@ -171,7 +171,7 @@ func TestCoreInProcessRunCallSubscribe(t *testing.T) {
 	mu.Lock()
 	before := len(events)
 	mu.Unlock()
-	if _, err := c.Call(context.Background(), "dismiss_desktop_hint", nil); err != nil {
+	if _, err := c.Call(context.Background(), "update_preferences", json.RawMessage(`{"notifyExpiry":false}`)); err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()

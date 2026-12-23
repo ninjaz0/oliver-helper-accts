@@ -149,7 +149,6 @@ type LocalSnapshot struct {
 	Homes            []HomeStatus               `json:"homes"`
 	AppInfo          store.AppInfo              `json:"appInfo"`
 	DesktopRunning   bool                       `json:"desktopRunning"`
-	DesktopHint      bool                       `json:"desktopHint"`
 	Logs             []LocalLogEntry            `json:"logs"`
 	TenantAccessMode string                     `json:"tenantAccessMode"` // single | pool_free | pool_managed
 	CanRequestSwap   bool                       `json:"canRequestSwap"`
@@ -501,8 +500,7 @@ func effectiveSwapState(st RemoteSwapState) RemoteSwapState {
 }
 
 // applyRemoteProfileLocked merges non-empty profile fields returned by GET /agent/v1/state
-// into UIConfig. Missing fields from older servers never clear existing local values, and
-// mTLS devices keep their username unset so deviceName remains their primary label.
+// into UIConfig. Devices using mTLS keep their username unset so deviceName remains their primary label.
 func (c *Core) applyRemoteProfileLocked(authMode string, remote RemoteDeviceState) bool {
 	changed := false
 	if id := strings.TrimSpace(remote.DeviceID); id != "" && c.cfg.DeviceID != id {
@@ -704,12 +702,10 @@ func (c *Core) handleDaemonEvent(gen uint64, ev DaemonEvent) {
 	case "offline_wiped":
 		c.appendLogLocked("offline_wiped", ev.Detail)
 	case "desktop_restarted":
-		c.desktopHint = false
 		if ev.Detail != "" {
 			c.appendLogLocked("desktop", ev.Detail)
 		}
 	case "desktop_restart_failed":
-		c.desktopHint = true
 		c.appendLogLocked("desktop", "自动重启桌面端失败，请手动重启")
 	case "grant":
 		c.appendLogLocked("grant", ev.Detail)
@@ -997,7 +993,6 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 	c.mu.Lock()
 	connState := c.connectionState
 	lastErr := c.lastError
-	desktopHint := c.desktopHint
 	logs := append([]LocalLogEntry{}, c.logs...)
 	authMode := c.authModeLocked()
 	confirmed := !c.unconfirmedServer
@@ -1069,7 +1064,6 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 		Homes:            homeStatuses,
 		AppInfo:          appInfo,
 		DesktopRunning:   appInfo.DesktopAppRunning,
-		DesktopHint:      desktopHint,
 		Logs:             logs,
 		TenantAccessMode: swapState.TenantAccessMode,
 		CanRequestSwap:   swapState.CanRequestSwap,
@@ -1155,17 +1149,6 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			return nil, err
 		}
 		return c.cardSigninCall(ctx, method, raw)
-
-	case "dismiss_desktop_hint":
-		if err := c.allowChange(method); err != nil {
-			return nil, err
-		}
-		c.mu.Lock()
-		c.desktopHint = false
-		c.mu.Unlock()
-		snap := c.Snapshot()
-		c.emit("snapshot", snap)
-		return snap, nil
 
 	case "export_diagnostics":
 		snap := c.Snapshot()

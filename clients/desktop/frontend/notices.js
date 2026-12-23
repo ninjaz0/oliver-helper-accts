@@ -1,7 +1,7 @@
 let noticeSeq = 0;
 
 // Notice actions still usable in readOnly. Every Go notice action is a Core write
-// (dismiss_desktop_hint included), which the bridge rejects while readOnly (contract §4).
+// which the bridge rejects while readOnly (contract §4).
 const READONLY_SAFE_ACTIONS = new Set();
 
 export class NoticeQueue {
