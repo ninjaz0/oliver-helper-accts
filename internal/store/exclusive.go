@@ -20,6 +20,7 @@ import (
 
 var errExclusiveIdentity = fmt.Errorf("%w: 该账号已存在于独享账号中", ErrConflict)
 
+// ExclusiveSampleTTL is how long a reading counts for automatic switching.
 const ExclusiveSampleTTL = 60
 
 const (
@@ -209,9 +210,12 @@ type ExclusiveCard struct {
 	ATExpiresAt  int64             `json:"-"`
 	AuthorizedAt int64             `json:"-"`
 
-	sampledAt  int64
+	sampledAt  int64 // the last complete reading
+	checkedAt  int64
+	dueAt      int64 // see nextReading
 	endsUnix   int64
 	hasSample  bool
+	failed     bool // the last check
 	loginID    string
 	relogin    bool // the server's own login stopped working
 	computers  bool // some computer has its own login
@@ -276,7 +280,7 @@ func exclusiveWindows(plan string, q QuotaSnapshot, now int64) ([]ExclusiveWindo
 
 const exclusiveColumns = `id,email,plan_type,COALESCE(tenant_id,''),created_at,ends_at,chatgpt_account_id,chatgpt_user_id,
 generation,at_expires_at,authorized_at,needs_relogin,quota_json,quota_updated_at,quota_error,sample_id,service_days,
-verified_at,fault,fault_at,fault_count,login_note,has_inbox,` + clientLoginModeSQL + `,
+checked_at,quota_due_at,verified_at,fault,fault_at,fault_count,login_note,has_inbox,` + clientLoginModeSQL + `,
 COALESCE((SELECT t.client_login FROM tenants t WHERE t.id=exclusive_accounts.tenant_id),0),
 EXISTS(SELECT 1 FROM exclusive_logins l WHERE l.card_id=exclusive_accounts.id AND l.state='active')`
 
@@ -286,14 +290,14 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 	var raw string
 	var tester bool
 	err := row.Scan(&a.ID, &a.Email, &a.PlanType, &a.TenantID, &created, &ends, &a.AccountID, &a.UserID, &a.Generation, &a.ATExpiresAt, &a.AuthorizedAt, &a.relogin, &raw, &sampled, &a.QuotaError, &a.SampleID, &a.ServiceDays,
-		&verified, &a.Fault, &faultAt, &a.faultCount, &a.LoginNote, &a.HasInbox, &a.mode, &tester, &a.computers)
+		&a.checkedAt, &a.dueAt, &verified, &a.Fault, &faultAt, &a.faultCount, &a.LoginNote, &a.HasInbox, &a.mode, &tester, &a.computers)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, ErrNotFound
 	}
 	if err != nil {
 		return a, err
 	}
-	a.sampledAt, a.endsUnix, a.hasSample, a.now = sampled, ends, a.SampleID != "", now
+	a.sampledAt, a.endsUnix, a.hasSample, a.failed, a.now = sampled, ends, a.SampleID != "", a.QuotaError != "", now
 	a.CreatedAt, a.EndsAt, a.QuotaUpdatedAt = FormatTime(created), serviceEnd(ends), FormatTime(sampled)
 	a.VerifiedAt, a.FaultAt = FormatTime(verified), FormatTime(faultAt)
 	a.clients = a.mode == ClientLoginOn || a.mode == ClientLoginTest && tester
@@ -353,15 +357,15 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 	return a, nil
 }
 
-// judgeQuota decides what the last reading is good for. It depends on how the
-// card reaches the computer that asks.
+// judgeQuota decides how long pages show the last reading. It depends on how
+// the card reaches the computer that asks.
 func (a *ExclusiveCard) judgeQuota() {
 	now := a.now
-	reason, trusted := a.quotaState(now)
-	a.AutoCandidate = trusted && reason == ""
+	limit, known := a.quotaState(now, quotaShown)
+	a.AutoCandidate = known && limit == ""
 	a.QuotaValidUntil = ""
-	if trusted || a.CanAssign && a.sampledAt > 0 {
-		deadline := min(a.sampledAt+ExclusiveSampleTTL, a.endsUnix)
+	if known || a.CanAssign && a.sampledAt > 0 {
+		deadline := min(a.sampledAt+quotaShown, a.endsUnix)
 		if !a.computers {
 			deadline = min(deadline, a.ATExpiresAt)
 		}
@@ -574,11 +578,19 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 		return false, err
 	}
 	defer tx.Rollback()
-	err = requireOne(tx.Exec(`UPDATE exclusive_accounts SET plan_type=?,needs_relogin=?,quota_error=?,sample_id=?,checked_at=?,
+	var due int64
+	if sample != "" {
+		before, err := scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=?`, a.ID), now)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return false, err
+		}
+		due = before.nextReading(windows, now)
+	}
+	err = requireOne(tx.Exec(`UPDATE exclusive_accounts SET plan_type=?,needs_relogin=?,quota_error=?,sample_id=?,checked_at=?,quota_due_at=?,
         quota_json=CASE WHEN ?<>'' THEN ? ELSE quota_json END,
         quota_updated_at=CASE WHEN ?<>'' THEN ? ELSE quota_updated_at END
         WHERE id=? AND generation=? AND ends_at>? AND needs_relogin=0 AND enc_tokens IS NOT NULL`,
-		plan, relogin, problem, sample, now, sample, raw, sample, now, a.ID, a.Generation, now))
+		plan, relogin, problem, sample, now, due, sample, raw, sample, now, a.ID, a.Generation, now))
 	if err != nil {
 		return false, quotaWriteError(tx, a.ID, err)
 	}
@@ -661,6 +673,9 @@ func (s *Store) deliverCardTx(tx *sql.Tx, id, tenantID string, now, ends int64, 
 	if _, err := tx.Exec(`UPDATE devices SET exclusive_current_id='' WHERE tenant_id=? AND exclusive_current_id<>'' AND NOT EXISTS(SELECT 1 FROM exclusive_accounts WHERE tenant_id=? AND id<>? AND ends_at>?)`, tenantID, tenantID, id, now); err != nil {
 		return err
 	}
+	if err := s.defaultExclusiveAutoTx(tx, tenantID, now); err != nil {
+		return err
+	}
 	return s.recordAuditTx(tx, tenantID, actor, "exclusive.assign", "exclusive", id, "独享账号已分配，服务到期 "+FormatTime(ends), now)
 }
 
@@ -688,13 +703,12 @@ func (s *Store) ExclusiveDue(lead, stale int64) ([]string, error) {
 	now := s.Now().Unix()
 	rows, err := s.db.Query(`SELECT id FROM exclusive_accounts WHERE ends_at>? AND enc_tokens IS NOT NULL AND needs_relogin=0 AND fault=''
         AND (at_expires_at-?<=min(?,max(1,(at_expires_at-authorized_at)/3))
-            OR checked_at=0 OR checked_at<=?-CASE WHEN quota_error<>'' THEN min(?,120)
-            WHEN EXISTS(SELECT 1 FROM tenants t WHERE t.id=exclusive_accounts.tenant_id AND t.exclusive_auto_switch=1 AND t.status='active') THEN min(?,?) ELSE ? END
+            OR checked_at=0 OR checked_at<=?-CASE WHEN quota_error<>'' THEN min(?,?) ELSE ? END
             OR (quota_error='' AND quota_json<>'' AND EXISTS(
                 SELECT 1 FROM json_each(NULLIF(quota_json,'')) AS w WHERE unixepoch(json_extract(w.value,'$.resetAt'))<=?
             )))
         AND (`+serverServesSQL+`)
-        ORDER BY checked_at,id`, now, now, lead, now, stale, stale, ExclusiveSampleTTL, stale, now, now)
+        ORDER BY checked_at,id`, now, now, lead, now, stale, quotaRetry, stale, now, now)
 	if err != nil {
 		return nil, err
 	}

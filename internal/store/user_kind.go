@@ -60,7 +60,7 @@ func (s *Store) applyUserKindTx(tx *sql.Tx, id string, in TenantInput, old strin
 			if ordered {
 				return fmt.Errorf("%w: 该用户还有未完成的独享订单，请先处理订单", ErrConflict)
 			}
-			if _, err := tx.Exec(`UPDATE tenants SET user_kind='pool',exclusive_auto_switch=0,exclusive_current_id='' WHERE id=?`, id); err != nil {
+			if _, err := tx.Exec(`UPDATE tenants SET user_kind='pool',exclusive_auto_chosen=(exclusive_auto_chosen=1 AND exclusive_auto_switch=0),exclusive_auto_switch=0,exclusive_current_id='' WHERE id=?`, id); err != nil {
 				return err
 			}
 			if _, err := tx.Exec(`UPDATE devices SET exclusive_current_id='' WHERE tenant_id=?`, id); err != nil {

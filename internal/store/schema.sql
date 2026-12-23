@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS tenants (
     expires_at INTEGER NOT NULL DEFAULT 0,
     user_kind TEXT NOT NULL DEFAULT 'pool' CHECK(user_kind IN ('exclusive','pool')),
     exclusive_auto_switch INTEGER NOT NULL DEFAULT 0,
+    exclusive_auto_chosen INTEGER NOT NULL DEFAULT 0,
     -- Retired: 0.5.0 shared one selection between all of a user's devices.
     exclusive_current_id TEXT NOT NULL DEFAULT '',
     access_mode TEXT NOT NULL DEFAULT 'pool_free' CHECK(access_mode IN ('single','pool_free','pool_managed')),
@@ -342,6 +343,8 @@ CREATE TABLE IF NOT EXISTS exclusive_accounts (
     quota_error TEXT NOT NULL DEFAULT '',
     sample_id TEXT NOT NULL DEFAULT '',
     checked_at INTEGER NOT NULL DEFAULT 0,
+    -- When a card in use has to be read again because it runs out. 0 for the usual time.
+    quota_due_at INTEGER NOT NULL DEFAULT 0,
     -- Service starts at delivery. Until then ends_at is a far-future placeholder.
     service_days INTEGER NOT NULL DEFAULT 28 CHECK(service_days>0),
     service_started_at INTEGER NOT NULL DEFAULT 0,

@@ -44,9 +44,9 @@ const liveWindow = (card, seconds, now) => {
     !(w.resetAt && !(Date.parse(w.resetAt) > now)) ? w : null;
 };
 
-// Match the service's ExclusiveSampleTTL. Historical values remain useful as
-// readings but cannot prove that a card is exhausted or ready for auto-switch.
-const SAMPLE_MS = 60000;
+// Match the server's quotaShown. An older reading remains useful as a value but
+// does not prove that a card is used up or has quota left.
+const SAMPLE_MS = 45 * 60000;
 function trustedQuota(card, now) {
   const age = now - Date.parse(card.quotaUpdatedAt);
   const windows = requiredWindows(card);

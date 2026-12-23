@@ -181,6 +181,7 @@ func TestExclusiveSwitchOrderConcurrencyAndRecovery(t *testing.T) {
 	ids := []string{f.assign(u, "one", "plus"), f.assign(u, "two", "plus"), f.assign(u, "three", "plus")}
 	slices.Sort(ids)
 	a, b, c := ids[0], ids[1], ids[2]
+	exclusiveOK(t, s.SetExclusiveAutoSwitch(u, false, "tenant"))
 	f.wantCurrent(u, a, false, false)
 	exclusiveOK(t, f.setCurrent(u, c))
 	f.sample(c, 100, 0)
@@ -237,7 +238,7 @@ func TestExclusiveUnknownAndStaleNeverSwitch(t *testing.T) {
 	f.now = f.now.Add(60 * time.Second)
 	f.sample(a, 100, 0)
 	exclusiveOK(t, s.EvaluateExclusive(u))
-	f.wantCurrent(u, a, true, true)
+	f.wantCurrent(u, a, true, false) // the other one is about to be read
 	f.sample(b, 100, 0)
 	_, err := s.SaveExclusiveQuota(loadExclusiveTest(t, s, b), "pro", QuotaSnapshot{}, "读取失败", false)
 	exclusiveOK(t, err)
@@ -274,6 +275,7 @@ func TestExclusiveExpiryPrefersTrustedTarget(t *testing.T) {
 		_, err := s.db.Exec("UPDATE exclusive_accounts SET ends_at=? WHERE id=?", f.unix(time.Duration(i+1)*time.Second), id)
 		exclusiveOK(t, err)
 	}
+	exclusiveOK(t, s.SetExclusiveAutoSwitch(u, false, "tenant"))
 	f.wantCurrent(u, a, false, false)
 	exclusiveOK(t, s.SetExclusiveAutoSwitch(u, true, "tenant"))
 	f.sample(b, 0, 100)

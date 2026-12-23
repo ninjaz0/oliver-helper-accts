@@ -35,7 +35,6 @@ const (
 	cardRenewAgain = time.Hour          // after a renewal that did not help
 	cardWordAge    = time.Minute        // how long the server's last word counts
 
-	cardQuotaFast  = time.Minute      // the current card, while cards switch by themselves
 	cardQuotaUsual = 10 * time.Minute // the current card
 	cardQuotaIdle  = 30 * time.Minute // the others
 	cardQuotaClick = 15 * time.Second // on request
@@ -138,14 +137,18 @@ type cardKeeper struct {
 
 	mu     sync.Mutex
 	signin *cardSignin
-	read   map[string]time.Time // the latest quota reading
-	pause  map[string]time.Time // no renewal before this
-	spent  string               // the current card whose quota is used up
+	read   map[string]cardReading // the latest of each card's quota
+	pause  map[string]time.Time   // no renewal before this
+}
+
+type cardReading struct {
+	at     time.Time
+	failed bool // or did not reach the server
 }
 
 func newCardKeeper(c *Core) *cardKeeper {
 	return &cardKeeper{c: c, files: cardFiles{filepath.Join(c.stateDir, "logins")}, begin: codexlogin.Start,
-		wake: make(chan struct{}, 1), read: map[string]time.Time{}, pause: map[string]time.Time{}}
+		wake: make(chan struct{}, 1), read: map[string]cardReading{}, pause: map[string]time.Time{}}
 }
 
 // newOpenAI reaches OpenAI the way this computer reaches the web, and names the
@@ -454,72 +457,55 @@ func (k *cardKeeper) fill(ctx context.Context, m *hub.ServerMessage) error {
 // ---------- quota ----------
 
 // due reports whether it is time to read a card's quota, and takes note of it.
-func (k *cardKeeper) due(card string, every time.Duration) bool {
+// A reading that failed is due again after retry.
+func (k *cardKeeper) due(card string, every, retry time.Duration) bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	now := k.c.Now()
-	if last, ok := k.read[card]; ok && !now.Before(last) && now.Sub(last) < every {
+	now, last := k.c.Now(), k.read[card]
+	if last.failed {
+		every = retry
+	}
+	if !last.at.IsZero() && !now.Before(last.at) && now.Sub(last.at) < every {
 		return false
 	}
-	k.read[card] = now
+	k.read[card] = cardReading{at: now}
 	return true
 }
 
+// readQuotas reads the cards whose time has come. The server knows when a card
+// is running out and which one could take over. It names those that cannot
+// wait, one after the other.
 func (k *cardKeeper) readQuotas(ctx context.Context, v cardView) {
-	current := v.state.ExclusiveCurrentID
-	auto := v.hosting && v.state.ExclusiveAutoSwitch
-	read := func(id string, every time.Duration) (used, done bool) {
+	read := func(id string, every time.Duration) {
 		l, ok := k.files.get(id)
 		if a := v.card(id); !ok || l.Owed != "" || a == nil || a.Login != store.LoginDevice || ctx.Err() != nil {
-			return false, false
+			return
 		}
-		if slices.Contains(v.wanted, id) {
-			every = 0
+		if k.due(id, every, cardQuotaRetry) {
+			_ = k.readQuota(ctx, l)
 		}
-		if !k.due(id, every) {
-			return false, false
-		}
-		used, err := k.readQuota(ctx, l)
-		if err != nil && every > cardQuotaRetry {
-			k.mu.Lock()
-			k.read[id] = k.c.Now().Add(cardQuotaRetry - every)
-			k.mu.Unlock()
-		}
-		return used, err == nil
 	}
-	every := cardQuotaIdle
-	if auto {
-		every = cardQuotaFast
-	} else if v.hosting {
-		every = cardQuotaUsual
+	for _, id := range v.wanted {
+		read(id, k.c.Now().Sub(v.asked)) // unless it was read since the server said so
 	}
-	// The server only switches to a card whose quota was read just now. So all
-	// of them are read as soon as the current one is used up.
-	others := cardQuotaIdle
-	if used, done := read(current, every); done {
-		k.mu.Lock()
-		if !used || !auto {
-			k.spent = ""
-		} else if k.spent != current {
-			k.spent, others = current, 0
-		}
-		k.mu.Unlock()
-	}
-	k.mu.Lock()
-	if others > 0 && auto && k.spent == current {
-		others = cardQuotaUsual
-	}
-	k.mu.Unlock()
 	for _, a := range v.state.ExclusiveAccounts {
-		if a.ID != current {
-			read(a.ID, others)
+		if a.ID == v.state.ExclusiveCurrentID && v.hosting {
+			read(a.ID, cardQuotaUsual)
+		} else {
+			read(a.ID, cardQuotaIdle)
 		}
 	}
 }
 
-// readQuota asks OpenAI and tells the server. It reports whether some limit is
-// used up.
-func (k *cardKeeper) readQuota(ctx context.Context, l cardLogin) (used bool, err error) {
+// readQuota asks OpenAI and tells the server.
+func (k *cardKeeper) readQuota(ctx context.Context, l cardLogin) (err error) {
+	defer func() {
+		if err != nil {
+			k.mu.Lock()
+			k.read[l.CardID] = cardReading{k.c.Now(), true}
+			k.mu.Unlock()
+		}
+	}()
 	ask := func() (oauth.UsageResult, error) {
 		rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
@@ -529,23 +515,20 @@ func (k *cardKeeper) readQuota(ctx context.Context, l cardLogin) (used bool, err
 	var up *oauth.UpstreamError
 	if errors.As(err, &up) && up.Status == http.StatusUnauthorized {
 		// Perhaps only the access token has ended.
-		if l, err = k.renew(ctx, l); err != nil {
-			return false, err
+		if l, err = k.renew(ctx, l); err == nil {
+			res, err = ask()
 		}
-		res, err = ask()
 	}
 	if ctx.Err() != nil {
-		return false, ctx.Err()
+		return ctx.Err()
 	}
-	q := res.Quota
-	body := map[string]any{"id": l.CardID, "plan": res.PlanType, "quota": q}
+	body := map[string]any{"id": l.CardID, "plan": res.PlanType, "quota": res.Quota}
 	if err != nil {
 		body["problem"] = "额度暂时读取失败，请稍后重试"
 	}
 	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	used = q.HasPrimaryWindow && q.PrimaryUsedPercent >= 100 || q.HasSecondaryWindow && q.SecondaryUsedPercent >= 100
-	return used, errors.Join(err, k.c.exclusiveRequest(rctx, http.MethodPost, "quota", body, nil))
+	return errors.Join(err, k.c.exclusiveRequest(rctx, http.MethodPost, "quota", body, nil))
 }
 
 // refresh reads a card's quota for somebody who asked. It reports false for a
@@ -555,11 +538,10 @@ func (k *cardKeeper) refresh(ctx context.Context, id string) (bool, error) {
 	if !ok || l.Owed != "" {
 		return false, nil
 	}
-	if !k.due(id, cardQuotaClick) {
+	if !k.due(id, cardQuotaClick, cardQuotaClick) {
 		return true, nil
 	}
-	_, err := k.readQuota(ctx, l)
-	return true, err
+	return true, k.readQuota(ctx, l)
 }
 
 // forget ends every login of this computer when its user signs out. If the

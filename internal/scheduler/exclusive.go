@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -236,14 +237,16 @@ func (c *Coordinator) wantQuota(card string) <-chan struct{} {
 	return w.done
 }
 
-// WantedQuotas tells a computer which of its cards the administrator is
-// waiting for.
-func (c *Coordinator) WantedQuotas(cards []store.ExclusiveCard) []string {
+// WantedQuotas tells a computer which cards it has to read with its own login
+// at once: the one that switching waits for, and those that the administrator
+// is waiting for.
+func (c *Coordinator) WantedQuotas(state store.ExclusiveState) []string {
 	c.wantedMu.Lock()
 	defer c.wantedMu.Unlock()
 	var out []string
-	for _, a := range cards {
-		if w, ok := c.wanted[a.ID]; ok && a.Login == store.LoginDevice && time.Now().Before(w.until) {
+	for _, a := range state.ExclusiveAccounts {
+		w, ok := c.wanted[a.ID]
+		if a.Login == store.LoginDevice && (ok && time.Now().Before(w.until) || state.Wanted != nil && state.Wanted.ID == a.ID) {
 			out = append(out, a.ID)
 		}
 	}
@@ -257,6 +260,68 @@ func (c *Coordinator) QuotaArrived(card string) {
 	if w, ok := c.wanted[card]; ok {
 		close(w.done)
 		delete(c.wanted, card)
+	}
+}
+
+type soonRead struct {
+	card  string
+	asked int64
+}
+
+// wantReading has a card read now, so that a computer can go on when its own
+// one runs out.
+func (c *Coordinator) wantReading(device, card string, itself bool) {
+	if itself {
+		// Its next look at the state names the card, see WantedQuotas.
+		if c.hub != nil {
+			c.hub.Send(device, hub.ServerMessage{Type: "grants_updated"})
+		}
+		return
+	}
+	c.soonMu.Lock()
+	if !slices.ContainsFunc(c.soon, func(r soonRead) bool { return r.card == card }) {
+		c.soon = append(c.soon, soonRead{card, c.store.Now().Unix()})
+	}
+	c.soonMu.Unlock()
+	select {
+	case c.soonWake <- struct{}{}:
+	default:
+	}
+}
+
+// readSoon reads the cards that wantReading has noted. What it finds can add
+// the next one.
+func (c *Coordinator) readSoon(ctx context.Context) {
+	for ctx.Err() == nil {
+		c.soonMu.Lock()
+		if len(c.soon) == 0 {
+			c.soonMu.Unlock()
+			return
+		}
+		r := c.soon[0]
+		c.soon = c.soon[1:]
+		c.soonMu.Unlock()
+		if c.canAttempt(r.card) {
+			c.maintained(ctx, r.card, c.readUnless(ctx, r))
+		}
+	}
+}
+
+// readUnless reads a card if nobody has done so since it was asked for.
+func (c *Coordinator) readUnless(ctx context.Context, r soonRead) error {
+	defer c.lockAccount(r.card)()
+	a, err := c.store.Exclusive(r.card)
+	if err != nil || a.CheckedSince(r.asked) {
+		return err
+	}
+	return c.checkExclusiveLocked(ctx, r.card, true)
+}
+
+// maintained deals with the outcome of a check that nobody waits for.
+func (c *Coordinator) maintained(ctx context.Context, id string, err error) {
+	if err != nil && ctx.Err() == nil && !errors.Is(err, store.ErrConflict) && !errors.Is(err, store.ErrAccountDeleted) {
+		c.recordFailure(id)
+		c.reportError(id, "独享账号维护失败")
 	}
 }
 
@@ -386,12 +451,9 @@ func (c *Coordinator) runExclusivePass(ctx context.Context) {
 		return
 	}
 	c.exclusiveWorkers(ctx, ids, func(id string) {
-		if !c.canAttempt(id) {
-			return
-		}
-		if _, err := c.CheckExclusive(ctx, id); err != nil && ctx.Err() == nil && !errors.Is(err, store.ErrConflict) && !errors.Is(err, store.ErrAccountDeleted) {
-			c.recordFailure(id)
-			c.reportError(id, "独享账号维护失败")
+		if c.canAttempt(id) {
+			_, err := c.CheckExclusive(ctx, id)
+			c.maintained(ctx, id, err)
 		}
 	})
 }
