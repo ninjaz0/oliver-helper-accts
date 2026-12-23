@@ -541,8 +541,10 @@ func TestNoAnswerForTheInstallerLocksNobody(t *testing.T) {
 // lies next to the program, so the new files come after that.
 func TestNextReleaseDuringATrial(t *testing.T) {
 	u, world, _, _ := newTestUpdater(t)
-	u.timing.settle = 80 * time.Millisecond
-	r := agent.UpdateRecord{HostPID: 1, HelperPID: 1, App: testRuntime.AppPath, Stage: agent.StagePath(testRuntime.AppPath, 200), Kept: agent.StagePath(testRuntime.AppPath, 200),
+	u.timing.settle = time.Minute
+	app := filepath.Join(t.TempDir(), "Program.exe")
+	u.runtime.AppPath = app
+	r := agent.UpdateRecord{HostPID: 1, HelperPID: 1, App: app, Stage: agent.StagePath(app, 200), Kept: agent.StagePath(app, 200),
 		FromBuild: 190, Build: 200, Nonce: "last", Phase: agent.UpdateTrial, At: time.Now()}
 	if err := r.Save(u.in.dir); err != nil {
 		t.Fatal(err)
@@ -555,10 +557,10 @@ func TestNextReleaseDuringATrial(t *testing.T) {
 		}
 		return nil
 	}
-	if wait := u.follows(t.Context(), false); wait <= 0 || wait > 80*time.Millisecond || world.installs != 0 {
+	if wait := u.follows(t.Context(), false); wait <= 0 || wait > u.timing.settle || world.installs != 0 {
 		t.Fatal(wait)
 	}
-	time.Sleep(100 * time.Millisecond)
+	u.settles = time.Now().Add(-time.Second)
 	if u.follows(t.Context(), false); world.installs != 1 {
 		t.Fatal("not installed")
 	}
