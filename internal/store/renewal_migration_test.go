@@ -99,3 +99,41 @@ CREATE TRIGGER stop_upgrade BEFORE UPDATE OF listed ON shop_products
 		})
 	}
 }
+
+func TestUpgradeReconcilesPrematureRenewalRebates(t *testing.T) {
+	path, v := legacyRenewalDB(t, schema060, `
+INSERT INTO tenants(id,name,username,key_hash,created_at) VALUES('host','host','host','hh',100);
+UPDATE tenants SET invited_by='host' WHERE id='u';
+INSERT INTO shop_orders(id,tenant_id,product_id,name,effect,plan,days,rebate_bp,cash,bonus,status,paid_at,parent_id,idem)
+ VALUES('first','u','p','renew','exclusive_renew','plus',28,1000,900,0,'queued',130,'o','first'),
+ ('extra','u','p','renew','exclusive_renew','plus',28,1000,900,0,'queued',150,'o','extra');
+INSERT INTO rebates(order_id,tenant_id,amount,due_at,status)
+ VALUES('first','host',90,160,'pending'),('extra','host',90,170,'paid');
+INSERT INTO wallets(tenant_id,cash,bonus) VALUES('host',0,90),('u',0,0);
+INSERT INTO wallet_entries(tenant_id,kind,cash,bonus,cash_after,bonus_after,ref,actor,at)
+ VALUES('u','adjust',1800,0,1800,0,'fund','platform',120),
+ ('u','order',-900,0,900,0,'first','system',130),
+ ('u','order',-900,0,0,0,'extra','system',150),
+ ('host','rebate',0,90,0,90,'extra','system',170);`)
+	s, err := Open(path, v)
+	exclusiveOK(t, err)
+	defer s.Close()
+	f := &shopFixture{poolFixture: &poolFixture{t: t, st: s}}
+	exclusiveOK(t, s.ShopPass())
+	f.wallet("u", 900, 0)
+	f.wallet("host", 0, 0)
+	first := f.order("first")
+	tx, err := s.db.Begin()
+	exclusiveOK(t, err)
+	defer tx.Rollback()
+	exclusiveOK(t, s.completePurchaseTx(tx, first, 1000))
+	exclusiveOK(t, tx.Commit())
+	var due int64
+	exclusiveOK(t, s.db.QueryRow("SELECT due_at FROM rebates WHERE order_id='first' AND status='pending'").Scan(&due))
+	if due != 1000+7*86400 {
+		t.Fatal(due)
+	}
+	exclusiveOK(t, s.ShopPass())
+	exclusiveOK(t, s.ShopPass())
+	f.wallet("host", 0, 90)
+}

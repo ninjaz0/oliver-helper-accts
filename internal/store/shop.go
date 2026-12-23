@@ -613,7 +613,11 @@ func (s *Store) completePurchaseTx(tx *sql.Tx, o Order, now int64) error {
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(`INSERT INTO rebates(order_id,tenant_id,amount,due_at,status) SELECT ?,invited_by,?,?,'pending' FROM tenants WHERE id=? AND invited_by<>''`, o.ID, amount, now+set.RebateDays*86400, o.TenantID)
+	// Reuse a premature rebate voided during upgrade. A rebate already paid
+	// under the old rules must never be issued twice.
+	_, err = tx.Exec(`INSERT INTO rebates(order_id,tenant_id,amount,due_at,status) SELECT ?,invited_by,?,?,'pending' FROM tenants WHERE id=? AND invited_by<>''
+ ON CONFLICT(order_id) DO UPDATE SET tenant_id=excluded.tenant_id,amount=excluded.amount,due_at=excluded.due_at,status='pending'
+ WHERE rebates.status='void'`, o.ID, amount, now+set.RebateDays*86400, o.TenantID)
 	return err
 }
 
@@ -688,6 +692,9 @@ func (s *Store) cancelOrderTx(tx *sql.Tx, o Order, note, actor string, now int64
 		return err
 	}
 	if _, err := moveWalletTx(tx, walletMove{tenant: o.TenantID, kind: "order_refund", ref: o.ID, note: "订单取消", actor: actor, cash: o.Cash, bonus: o.Bonus}, now); err != nil {
+		return err
+	}
+	if err := reviseRebateTx(tx, o.ID, actor, now); err != nil {
 		return err
 	}
 	if err := orderEventTx(tx, o.ID, OrderCancelled, actor, note, now); err != nil {

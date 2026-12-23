@@ -309,7 +309,11 @@ func (s *Store) checkQueuedRenewals(tx *sql.Tx, now int64) error {
 			return err
 		}
 	}
-	return nil
+	// A partially applied old renewal can already have a pending rebate.
+	// Start its seven days only when the retained order actually takes effect.
+	_, err = tx.Exec(`UPDATE rebates SET status='void',amount=0 WHERE status='pending'
+ AND order_id IN (SELECT id FROM shop_orders WHERE effect='exclusive_renew' AND status='queued')`)
+	return err
 }
 
 // Every card is sold for 28 days now. A product with another term leaves the
