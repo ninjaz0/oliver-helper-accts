@@ -8,6 +8,7 @@
 #
 # WINDOWS=1 adds the programs for Windows, WINDOWS=only leaves the Mac out. With
 # KIT=1 as well, install/ gets a package that checks a real Windows computer.
+# PERSON=1 makes the folder person/ for somebody with a Mac.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 ACTION="${1:?build, serve or push}"
@@ -56,5 +57,15 @@ if [[ -n "${KIT:-}" ]]; then
     printf '@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -File "%%~dp0windows-check.ps1" -Dir "%%~dp0." -Person\r\npause\r\n' > "$kit/start.cmd"
     (cd "$kit" && python3 -m zipfile -c "$DIR/install/OliverACCTS-windows-check-$arch.zip" ./*)
   done
+fi
+if [[ -n "${PERSON:-}" ]]; then
+  # A folder for somebody with a Mac, see person-check.sh. Without the private key.
+  person="$DIR/person"
+  mkdir -p "$person/install"
+  CGO_ENABLED=0 "$GO_BIN" build -trimpath -o "$person/accts-drill" ./cmd/accts-drill
+  cp -R "$DIR/signed" "$DIR/files" cmd/accts-drill/person-check.sh "$person/"
+  cp "$DIR/build-1/OliverACCTS-Trial.dmg" "$person/install/"
+  printf '#!/bin/bash\nbash "$(dirname "$0")/person-check.sh"\n' > "$person/开始检查.command"
+  chmod +x "$person/开始检查.command"
 fi
 echo "Ready: $DIR"
