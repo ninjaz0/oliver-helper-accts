@@ -30,7 +30,7 @@ jobs:
             $text = $out | Out-String
             $ok = ([regex]::Matches($text, '(?m)^--- PASS: ')).Count; $no = ([regex]::Matches($text, '(?m)^--- FAIL: ')).Count
             $skip = ([regex]::Matches($text, '(?m)^--- SKIP: ')).Count
-            if ($no) { $out | Select-String -Pattern '^\s*--- FAIL' -Context 0,12 | Select-Object -First 4 | ForEach-Object { Write-Host $_.ToString() } }
+            if ($no) { $out | Select-String -Pattern '^\s*--- FAIL' -Context 12,2 | Select-Object -First 3 | ForEach-Object { Write-Host $_.ToString() } }
             foreach ($t in ($text | Select-String -Pattern '(?m)^--- (PASS|FAIL): (\S+)' -AllMatches).Matches | ForEach-Object { $_.Value } | Group-Object) { Write-Host "$($t.Count) x $($t.Name)" }
             Write-Host "RESULT ${label}: $ok passed, $no failed, $skip skipped"
           }
