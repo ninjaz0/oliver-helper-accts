@@ -88,6 +88,9 @@ func TestSocketFallback(t *testing.T) {
 }
 
 func TestCLIRefusesUnfinishedUpdate(t *testing.T) {
+	old := Build
+	defer func() { Build = old }()
+	Build = "650" // neither of the two programs of the update
 	for _, phase := range []string{UpdatePrepared, UpdateReady, UpdateUndo, "invalid"} {
 		t.Run(phase, func(t *testing.T) {
 			c, home := newTestCore(t)
