@@ -42,3 +42,12 @@ func TestSeedPurchases(t *testing.T) {
 		t.Fatal("missing direct purchase state")
 	}
 }
+
+func init() {
+	// The payment has arrived, and the server restarts before it orders.
+	seedWaitingRenewal = func(f *shopFixture, user string, renew Product, o Order) {
+		top, err := f.payFor(user, renew, o.ID, 2800)
+		exclusiveOK(f.t, err)
+		f.arrive(top)
+	}
+}
