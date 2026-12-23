@@ -269,9 +269,7 @@ export const api = {
 
   // Grants & Leases
   createGrant: (payload, opts) => request('POST', '/api/grants', payload, opts),
-  releaseGrant(id, options = false, legacyOpts) {
-    const { force = false, expectedStatus, ...opts } = typeof options === 'boolean'
-      ? { ...legacyOpts, force: options } : options;
+  releaseGrant(id, { force = false, expectedStatus, ...opts } = {}) {
     return request('POST', `/api/grants/${encodeURIComponent(id)}/release`, { force, expectedStatus }, opts);
   },
   rotateGrant: (id, targetAccountId = '', { expectedStatus, ...opts } = {}) =>
