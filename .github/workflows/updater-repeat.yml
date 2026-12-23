@@ -1,4 +1,4 @@
-# Only on a trial branch: how often some tests fail on Windows.
+# Only on a trial branch: tests of the last fix/own-login-070 on Windows.
 name: Repeat tests of replaced files
 on:
   pull_request:
@@ -9,9 +9,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: [count, login before, login after, others after, all after, updater after]
+        what: [logins, all with race]
     runs-on: windows-latest
-    timeout-minutes: 75
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,36 +20,18 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: clients/desktop/go.mod
-          cache-dependency-path: |
-            go.sum
-            clients/desktop/go.sum
       - shell: pwsh
         run: |
-          $env:CGO_ENABLED = '0'
-          function Tally($out, $label) {
-            $text = $out | Out-String
-            $ok = ([regex]::Matches($text, '(?m)^--- PASS: ')).Count; $no = ([regex]::Matches($text, '(?m)^--- FAIL: ')).Count
-            $skip = ([regex]::Matches($text, '(?m)^--- SKIP: ')).Count
-            if ($no) { $out | Select-String -Pattern '^\s*--- FAIL' -Context 12,2 | Select-Object -First 3 | ForEach-Object { Write-Host $_.ToString() } }
-            foreach ($t in ($text | Select-String -Pattern '(?m)^--- (PASS|FAIL): (\S+)' -AllMatches).Matches | ForEach-Object { $_.Value } | Group-Object) { Write-Host "$($t.Count) x $($t.Name)" }
-            Write-Host "RESULT ${label}: $ok passed, $no failed, $skip skipped"
-          }
-          switch ('${{ matrix.what }}') {
-            'count' { go test -count=1 -v -run 'TestGapOfReplacing' ./internal/agent; exit $LASTEXITCODE }
-            'login before' {
-              git checkout -q 72f9841; git log --oneline -1
-              $out = go test ./internal/agent -v -run '^(TestOwnLoginWithoutContact|TestOwnLoginRenewedByTheServer)$' -count=100 -timeout 60m 2>&1; Tally $out '72f9841 both logins'; exit 0 }
-            'login after' {
-              git checkout -q eaa30bc; git log --oneline -1
-              $out = go test ./internal/agent -v -run '^(TestOwnLoginWithoutContact|TestOwnLoginRenewedByTheServer)$' -count=100 -timeout 60m 2>&1; $code = $LASTEXITCODE; Tally $out 'eaa30bc both logins'; exit $code }
-            'others after' {
-              git checkout -q eaa30bc; git log --oneline -1
-              $out = go test ./internal/agent -v -count=20 -timeout 60m -run '^(TestReplacedFileIsNeverGone|TestFailedReplaceLeavesTheOldFile|TestReplaceFile|TestAccessDuringHosting|TestWindowsPrivateDACL|TestWindowsReplaceWithOpenReader|TestWindowsReplaceKeepsLateSave|TestPrivatePublish|TestHardenPrivatePath|TestUpdateFileInUse|TestUpdateRecordIsNeverGone|TestLostLoginGoesBack|TestPersonSignsInAfterAConflict)$' 2>&1; $code = $LASTEXITCODE
-              Tally $out 'eaa30bc others'; exit $code }
-            'all after' {
-              git checkout -q eaa30bc; git log --oneline -1
-              $out = go test ./internal/agent -v -count=1 -timeout 60m 2>&1; $code = $LASTEXITCODE; Tally $out 'eaa30bc whole package'; exit $code }
-            'updater after' {
-              cd clients/desktop
-              $out = go test -v -count=100 -timeout 60m -run '^(TestInstallerReplacesRunningProgram|TestNewProgramGoesBackAfterCrashes)$' . 2>&1; $code = $LASTEXITCODE; Tally $out 'updater with moveOver'; exit $code }
-          }
+          git checkout -q 8b37f1e; git log --oneline -1
+          if ('${{ matrix.what }}' -eq 'logins') {
+            $out = go test ./internal/agent -v -count=100 -timeout 60m -run '^(TestOwnLoginWithoutContact|TestOwnLoginRenewedByTheServer)$' 2>&1
+          } elseif ((Get-Command gcc -ErrorAction SilentlyContinue) -and (Test-Path (gcc --print-file-name=libsynchronization.a))) {
+            $env:CGO_ENABLED = '1'; $env:CC = 'gcc'; Write-Host 'with -race'
+            $out = go test ./internal/agent -race -v -count=1 -timeout 80m 2>&1
+          } else { Write-Host 'gcc cannot do -race here'; exit 1 }
+          $code = $LASTEXITCODE
+          $out | Select-String -Pattern '^\s*--- FAIL|DATA RACE' -Context 14,2 | Select-Object -First 5 | ForEach-Object { Write-Host $_.ToString() }
+          $text = $out | Out-String
+          if ('${{ matrix.what }}' -eq 'logins') { ($text | Select-String -Pattern '(?m)^--- (PASS|FAIL|SKIP): (\S+)' -AllMatches).Matches | ForEach-Object { $_.Value } | Group-Object | ForEach-Object { Write-Host "$($_.Count) x $($_.Name)" } }
+          Write-Host "RESULT ${{ matrix.what }}: $(([regex]::Matches($text, '(?m)^--- PASS: ')).Count) passed, $(([regex]::Matches($text, '(?m)^--- FAIL: ')).Count) failed, $(([regex]::Matches($text, '(?m)^--- SKIP: ')).Count) skipped"
+          exit $code
