@@ -135,8 +135,7 @@ func (c *signinController) use(ctx context.Context, id string) (newID string, er
 		c.set(func(s *signinState) {
 			s.Phase, s.Status = "installing", signin.Status{Step: "登录成功，正在上号"}
 		})
-		raw, _ := json.Marshal(map[string]string{"id": id})
-		if _, err = c.core.Call(ctx, "set_exclusive_current", raw); err != nil {
+		if _, err = c.call(ctx, "set_exclusive_current", map[string]any{"id": id}); err != nil {
 			return "", err
 		}
 	}
@@ -170,7 +169,7 @@ func (c *signinController) next(id, step string) {
 // computer is not signed in to them. It is empty unless cards switch by
 // themselves.
 func (c *signinController) waiting(ctx context.Context) (ids []string) {
-	res, err := c.core.Call(ctx, "get_snapshot", json.RawMessage(`{}`))
+	res, err := c.call(ctx, "get_snapshot", map[string]any{})
 	snap, ok := res.(agent.LocalSnapshot)
 	if d, also := res.(desktopSnapshot); also {
 		snap, ok = d.LocalSnapshot, true
@@ -210,9 +209,29 @@ func (c *signinController) show() {
 	}
 }
 
-func (c *signinController) ask(ctx context.Context, method string, params map[string]any) (agent.CardSignin, error) {
+// call asks the core. On macOS, giving up on a request would cut the connection
+// to the core. An answer that nobody waits for any more is dropped instead.
+func (c *signinController) call(ctx context.Context, method string, params map[string]any) (any, error) {
 	raw, _ := json.Marshal(params)
-	res, err := c.core.Call(ctx, method, raw)
+	type answer struct {
+		res any
+		err error
+	}
+	got := make(chan answer, 1)
+	go func() {
+		res, err := c.core.Call(context.WithoutCancel(ctx), method, raw)
+		got <- answer{res, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case a := <-got:
+		return a.res, a.err
+	}
+}
+
+func (c *signinController) ask(ctx context.Context, method string, params map[string]any) (agent.CardSignin, error) {
+	res, err := c.call(ctx, method, params)
 	if err != nil {
 		return agent.CardSignin{}, err
 	}
@@ -224,8 +243,7 @@ func (c *signinController) ask(ctx context.Context, method string, params map[st
 }
 
 func (c *signinController) secret(ctx context.Context, flow, field string, refused bool) (string, time.Duration, error) {
-	raw, _ := json.Marshal(map[string]any{"flow": flow, "field": field, "passwordRefused": refused})
-	res, err := c.core.Call(ctx, "exclusive_login_secret", raw)
+	res, err := c.call(ctx, "exclusive_login_secret", map[string]any{"flow": flow, "field": field, "passwordRefused": refused})
 	if err != nil {
 		return "", 0, errors.New(agent.UserErrorText(err.Error()))
 	}

@@ -50,8 +50,17 @@ type cardSignin struct {
 	CardSignin
 	remote  string // the server's name for this sign-in
 	refused bool   // the password did not work, the emailed code did
+	mail    mailbox
 	ended   bool
 	cancel  context.CancelFunc
+}
+
+// mailbox is the last look for a code sent by email. It can take seconds, and
+// the shell has one connection for everything, so nobody waits for it.
+type mailbox struct {
+	busy bool
+	code store.ExclusiveSecret
+	err  error
 }
 
 var errNoSignin = errors.New("这次登录已经结束，请重新点「一键上号」")
@@ -288,6 +297,19 @@ func (k *cardKeeper) failSignin(ctx context.Context, flow, fault string) (any, e
 	return k.status(flow)
 }
 
+func (k *cardKeeper) lookForMail(s *cardSignin, body map[string]string) {
+	k.c.mu.Lock()
+	run := k.c.runCtx
+	k.c.mu.Unlock()
+	ctx, cancel := context.WithTimeout(run, 12*time.Second)
+	defer cancel()
+	var out store.ExclusiveSecret
+	err := k.c.exclusiveRequest(ctx, http.MethodPost, "secret", body, &out)
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	s.mail = mailbox{code: out, err: err}
+}
+
 // signinSecret passes one value from the server to the sign-in window. It is
 // never stored or logged. A code from the mailbox is empty until it arrives.
 func (k *cardKeeper) signinSecret(ctx context.Context, flow, field string, refused bool) (any, error) {
@@ -299,12 +321,23 @@ func (k *cardKeeper) signinSecret(ctx context.Context, flow, field string, refus
 	}
 	s.refused = s.refused || refused
 	body := map[string]string{"id": s.CardID, "field": field, "flow": s.remote}
+	if field == "mail" {
+		// What the last look found, and another one if that was nothing.
+		found := s.mail
+		s.mail.code, s.mail.err = store.ExclusiveSecret{}, nil
+		if !found.busy && found.code.Value == "" {
+			s.mail.busy = true
+			go k.lookForMail(s, body)
+		}
+		k.mu.Unlock()
+		return found.code, found.err
+	}
 	k.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	var out store.ExclusiveSecret
 	err := k.c.exclusiveRequest(ctx, http.MethodPost, "secret", body, &out)
-	if err == nil && out.Value == "" && field != "mail" {
+	if err == nil && out.Value == "" {
 		err = errors.New("服务器响应无效，请稍后重试")
 	}
 	if err != nil {

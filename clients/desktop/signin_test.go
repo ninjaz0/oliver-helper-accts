@@ -288,6 +288,41 @@ func TestSigninSurvivesAShortBreak(t *testing.T) {
 	f.wait("done")
 }
 
+// Giving up on a request would cut the connection to the core on macOS.
+func TestSigninLetsRequestsFinish(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	ended := make(chan error, 1)
+	c := &signinController{core: coreCallFunc(func(ctx context.Context, _ string, _ json.RawMessage) (any, error) {
+		close(entered)
+		<-release
+		ended <- ctx.Err()
+		return nil, nil
+	})}
+	ctx, cancel := context.WithCancel(t.Context())
+	left := make(chan error, 1)
+	go func() { _, _, err := c.secret(ctx, "f", "mail", false); left <- err }()
+	<-entered
+	cancel()
+	select {
+	case err := <-left:
+		if err == nil {
+			t.Fatal("no error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("waits for an answer that nobody needs")
+	}
+	close(release)
+	if err := <-ended; err != nil {
+		t.Fatal("the request was cut off", err)
+	}
+}
+
+type coreCallFunc func(context.Context, string, json.RawMessage) (any, error)
+
+func (f coreCallFunc) Call(ctx context.Context, m string, raw json.RawMessage) (any, error) {
+	return f(ctx, m, raw)
+}
+
 // One click is enough for all cards that shall take over by themselves.
 func TestSigninGoesOnWithTheOtherCards(t *testing.T) {
 	f := newSigninFixture(t)

@@ -614,3 +614,48 @@ func TestOnlyDesktopsSignIn(t *testing.T) {
 		t.Fatal("signs in without a window")
 	}
 }
+
+// The shell has one connection for all its requests, and a look into the
+// mailbox can take seconds. It must not hold up the rest.
+func TestMailCodeIsReadOnTheSide(t *testing.T) {
+	g := newSigninGateway(t)
+	id := g.sell("one", 5)
+	var looks atomic.Int32
+	inner := g.server.Config.Handler
+	g.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/agent/v1/exclusive/secret" {
+			inner.ServeHTTP(w, r)
+			return
+		}
+		value := ""
+		if looks.Add(1) == 2 {
+			value = "123456"
+		}
+		time.Sleep(300 * time.Millisecond)
+		fmt.Fprintf(w, `{"value":%q}`, value)
+	})
+	g.run(t)
+	g.login()
+	s := g.start(id)
+	var got []string
+	for until := time.Now().Add(8 * time.Second); len(got) == 0 && time.Now().Before(until); time.Sleep(50 * time.Millisecond) {
+		begin := time.Now()
+		out, err := g.core.Call(g.ctx, "exclusive_login_secret", json.RawMessage(fmt.Sprintf(`{"flow":%q,"field":"mail"}`, s.Flow)))
+		g.must(err)
+		if took := time.Since(begin); took > 200*time.Millisecond {
+			t.Fatal("waited for the mailbox", took)
+		}
+		if v := out.(store.ExclusiveSecret).Value; v != "" {
+			got = append(got, v)
+		}
+	}
+	if len(got) != 1 || got[0] != "123456" {
+		t.Fatal(got, looks.Load())
+	}
+	// It is handed out once.
+	out, err := g.core.Call(g.ctx, "exclusive_login_secret", json.RawMessage(fmt.Sprintf(`{"flow":%q,"field":"mail"}`, s.Flow)))
+	g.must(err)
+	if out.(store.ExclusiveSecret).Value != "" {
+		t.Fatal("handed out twice")
+	}
+}
