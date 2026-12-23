@@ -33,7 +33,7 @@ func TestSelfUpdateDescription(t *testing.T) {
 		t.Fatal(err)
 	}
 	var keys []update.ReleaseKey
-	text := ""
+	text := "# The list begins with a comment.\n"
 	for i, name := range []string{"main", "backup"} {
 		seed := make([]byte, 32)
 		seed[0] = byte(i + 1)

@@ -79,8 +79,9 @@ func (t tool) run(args []string) error {
 	keys := fs.String("keys", keysFile, "写入公钥的文件")
 	dir := fs.String("dir", "", "accts-release 的输出目录")
 	useKeychain := fs.Bool("keychain", false, "口令由 macOS 登录钥匙串保管，不需要输入")
-	replace := fs.Bool("replace", false, "keygen：替换已有的同名公钥，仅限从没发布过的公钥")
+	replace := fs.Bool("replace", false, "keygen、adopt：替换已有的同名公钥，仅限从没发布过的公钥")
 	version := fs.String("version", "", "sign：要签名的版本号，与发布信息不同时拒绝")
+	previous := fs.String("prev-dir", "", "sign、verify：accts-release 打包增量时用的旧版本目录，有增量时必须指定")
 	build := fs.Int("build", 0, "sign：要签名的构建号，与发布信息不同时拒绝")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
@@ -97,8 +98,8 @@ func (t tool) run(args []string) error {
 	if *useKeychain && t.keychain == nil {
 		return errors.New("钥匙串只能在 macOS 上使用")
 	}
-	if *replace && args[0] != "keygen" || (*version != "" || *build != 0) && args[0] != "sign" {
-		return errors.New("-replace 只用于 keygen，-version 和 -build 只用于 sign")
+	if *replace && args[0] != "keygen" && args[0] != "adopt" || *previous != "" && args[0] != "sign" && args[0] != "verify" || (*version != "" || *build != 0) && args[0] != "sign" {
+		return errors.New("-replace 只用于 keygen 和 adopt，-version 和 -build 只用于 sign，-prev-dir 只用于 sign 和 verify")
 	}
 	switch args[0] {
 	case "keys":
@@ -123,7 +124,15 @@ func (t tool) run(args []string) error {
 		if err != nil {
 			return err
 		}
-		if err := publish(k, *keys, false); err != nil {
+		if *replace && k.Name != "main" {
+			return errors.New("只有日常公钥可以直接替换")
+		}
+		unlock, err := lockFile(*keys)
+		if err != nil {
+			return fmt.Errorf("请在仓库目录里运行: %w", err)
+		}
+		defer unlock()
+		if err := publish(k, *keys, *replace); err != nil {
 			return err
 		}
 		fmt.Fprintf(t.out, "公钥 %s %s 已写入：%s\n", k.Name, k.ID(), *keys)
@@ -145,12 +154,12 @@ func (t tool) run(args []string) error {
 		if *useKeychain && (*version == "" || *build == 0) {
 			return errors.New("用钥匙串签名时必须指定 -version 和 -build")
 		}
-		return t.sign(*private, *dir, *useKeychain, *version, *build)
+		return t.sign(*private, *dir, *previous, *useKeychain, *version, *build)
 	case "verify":
 		if err := need(*dir, "dir"); err != nil {
 			return err
 		}
-		return t.verify(*dir)
+		return t.verify(*dir, *previous)
 	}
 	return fmt.Errorf("未知命令 %q", args[0])
 }
@@ -191,7 +200,7 @@ func (t tool) keygen(name, private, keysPath string, inKeychain, replace bool) (
 		return err
 	}
 	if _, err := os.Lstat(private); !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("%s 已经存在，不会覆盖", private)
+		return fmt.Errorf("%s 已经存在，不会覆盖。如果上次在写入公钥之前中断，请用 adopt 补上", private)
 	}
 	if repo := repository(private); repo != "" {
 		return fmt.Errorf("私钥不能放在代码仓库 %s 里", repo)
@@ -202,6 +211,18 @@ func (t tool) keygen(name, private, keysPath string, inKeychain, replace bool) (
 		f.Keychain, password = newKeychainItem()
 	} else if password, err = t.choosePassword(name); err != nil {
 		return err
+	}
+	// From here on nobody else may change the list. What was there before must
+	// still be there: another process may have made a key in the meantime.
+	unlock, err := lockFile(keysPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if now, err := published(name, keysPath, replace); err != nil {
+		return err
+	} else if replace && now.ID() != old.ID() {
+		return fmt.Errorf("%s 的公钥刚被另一个进程换过，没有改动", name)
 	}
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -235,11 +256,11 @@ func (t tool) keygen(name, private, keysPath string, inKeychain, replace bool) (
 		if err := t.keychain.store(f.Keychain, password); err != nil {
 			return err
 		}
-		if err := writeNew(private, append(raw, '\n'), 0o600); err != nil {
+		if err := writeWhole(private, append(raw, '\n'), 0o600, false); err != nil {
 			return err
 		}
 		written = true
-	} else if err := writeNew(private, append(raw, '\n'), 0o600); err != nil {
+	} else if err := writeWhole(private, append(raw, '\n'), 0o600, false); err != nil {
 		return err
 	}
 	// Prove that the file can be opened again before anything relies on it.
@@ -340,11 +361,7 @@ func publish(k update.ReleaseKey, keysPath string, replace bool) error {
 	if _, err := update.ParseReleaseKeys(text); err != nil {
 		return err
 	}
-	tmp := keysPath + ".new"
-	if err := os.WriteFile(tmp, []byte(text), 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, keysPath)
+	return writeWhole(keysPath, []byte(text), 0o644, true)
 }
 
 // repository returns the checkout that contains p, if any.
@@ -360,15 +377,6 @@ func repository(p string) string {
 		}
 	}
 	return ""
-}
-
-func writeNew(p string, data []byte, mode os.FileMode) error {
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(data)
-	return errors.Join(err, f.Sync(), f.Close())
 }
 
 func readPrivate(private string) (keyFile, error) {
@@ -449,7 +457,7 @@ func (t tool) unlock(private string, inKeychain bool) (update.ReleaseKey, ed2551
 	return k, nil, errors.New("这把私钥不在本源码内置的公钥里，用它签名的版本不会被安装")
 }
 
-func (t tool) sign(private, dir string, inKeychain bool, version string, build int) error {
+func (t tool) sign(private, dir, previous string, inKeychain bool, version string, build int) error {
 	payload, r, name, err := pending(dir)
 	if err != nil {
 		return err
@@ -461,7 +469,10 @@ func (t tool) sign(private, dir string, inKeychain bool, version string, build i
 	if _, err := os.Lstat(out); !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("%s 已经存在，不会覆盖", out)
 	}
-	if err := checkObjects(dir, r); err != nil {
+	if err := errors.Join(t.keysErr, checkObjects(dir, r)); err != nil {
+		return err
+	}
+	if err := t.checkContents(dir, previous, r); err != nil {
 		return err
 	}
 	t.describe(r)
@@ -494,7 +505,7 @@ func (t tool) sign(private, dir string, inKeychain bool, version string, build i
 		return fmt.Errorf("无法写入签名记录，没有签名: %w", err)
 	}
 	defer record.Close()
-	if err := writeNew(out, signed, 0o644); err != nil {
+	if err := writeWhole(out, signed, 0o644, false); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(record, "%s %s %d sha256:%x %s\n", time.Now().UTC().Format(time.RFC3339), r.Version, r.Build, sha256.Sum256(payload), k.ID())
@@ -505,7 +516,7 @@ func (t tool) sign(private, dir string, inKeychain bool, version string, build i
 	return nil
 }
 
-func (t tool) verify(dir string) error {
+func (t tool) verify(dir, previous string) error {
 	if t.keysErr != nil {
 		return t.keysErr
 	}
@@ -526,7 +537,10 @@ func (t tool) verify(dir string) error {
 	if string(a) != string(b) || !strings.Contains(string(raw), `"payload"`) || len(payload) == 0 {
 		return errors.New("签名的内容和这次构建不一致")
 	}
-	if err := checkObjects(dir, r); err != nil {
+	if err := errors.Join(t.keysErr, checkObjects(dir, r)); err != nil {
+		return err
+	}
+	if err := t.checkContents(dir, previous, r); err != nil {
 		return err
 	}
 	t.describe(r)
