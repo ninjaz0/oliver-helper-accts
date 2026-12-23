@@ -502,8 +502,25 @@ func (in installer) recoverUpdate(app string, build int) (updateStart, error) {
 		in.log("the old version was installed again by hand")
 		return none, in.clear()
 	case !fresh:
-		if in.busy(r, r.InstallerPID) || in.busy(r, r.HostPID) {
+		if in.busy(r, r.HostPID) {
 			return none, errUpdateRuns
+		}
+		if in.busy(r, r.InstallerPID) {
+			// The installer may be opening us after a failed clear. If it
+			// actually replaced us while we waited, leave its journal alone.
+			if !in.wait(in.grace, func() bool { return !in.busy(r, r.InstallerPID) }) {
+				return none, errUpdateRuns
+			}
+			now, err := agent.ReadUpdateRecord(in.dir)
+			if err != nil || now == nil {
+				return none, err
+			}
+			if now.Nonce != r.Nonce || now.Phase != r.Phase || now.InstallerPID != r.InstallerPID {
+				return none, errUpdateRuns
+			}
+			if is, err := agent.Fingerprint(app); err != nil || is != r.Original {
+				return none, errUpdateRuns
+			}
 		}
 		in.log("the update to %s was interrupted before it began", r.Version)
 		return none, in.clear()

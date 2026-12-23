@@ -641,3 +641,25 @@ func TestInstallerReopensAfterRecordReadFails(t *testing.T) {
 		})
 	}
 }
+
+// A busy journal may outlive the installer that reopened the old program.
+func TestOldProgramOutlivesFailedClear(t *testing.T) {
+	c := newComputer(t, true, "works")
+	c.in.wanted = func(int) (bool, error) { return false, nil }
+	c.trouble = func(_ int, what string) string {
+		if c.installing && what == "clear" {
+			return "fails"
+		}
+		return ""
+	}
+	c.in.grace = 100 * time.Millisecond
+	c.in.launch = func(app string, reopen bool) (int, error) {
+		gone := time.Now().Add(10 * time.Millisecond)
+		c.in.alive = func(pid int) bool { return pid == os.Getpid() && time.Now().Before(gone) }
+		return c.launch(app, reopen)
+	}
+	c.update()
+	if c.up != oldBuild {
+		c.fail("old program left before the installer exited")
+	}
+}

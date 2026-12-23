@@ -95,7 +95,12 @@ func readUpdateFile(path string) ([]byte, error) {
 const updateFilePatience = time.Second
 
 func ClearUpdateRecord(dir string) error {
-	return removeFile(filepath.Join(dir, "update-handoff.json"))
+	for until := time.Now().Add(updateFilePatience); ; time.Sleep(10 * time.Millisecond) {
+		err := removeFile(filepath.Join(dir, "update-handoff.json"))
+		if err == nil || !fileInUse(err) || time.Now().After(until) {
+			return err
+		}
+	}
 }
 func ReadUpdateRecord(dir string) (*UpdateRecord, error) {
 	b, err := readUpdateFile(filepath.Join(dir, "update-handoff.json"))
