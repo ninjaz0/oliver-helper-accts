@@ -641,12 +641,19 @@ func TestSingleOwnLoginIsReadAsUsual(t *testing.T) {
 	g.until("not installed", func() bool { return g.installed("one") && g.openai.count("one@example.test") > 0 })
 	g.waitAck(t, one)
 	first := g.openai.count("one@example.test")
-	for minute, want := range []int{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2} {
+	for _, minute := range []int{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 20, 24} {
+		want := minute / 11
 		g.openai.use("one@example.test", min(100, 8*minute))
 		g.skew.Store(int64(time.Duration(minute) * time.Minute))
 		g.offset.Store(int64(time.Duration(minute) * time.Minute))
-		g.until(fmt.Sprint("too few readings in minute ", minute), func() bool { return g.openai.count("one@example.test") >= first+want })
-		time.Sleep(30 * time.Millisecond)
+		g.until(fmt.Sprint("too few readings in minute ", minute), func() bool {
+			// The clocks must not move on before the server has the reading.
+			a, err := g.db.Exclusive(one)
+			g.must(err)
+			at, _ := time.Parse(time.RFC3339, a.QuotaUpdatedAt)
+			return g.openai.count("one@example.test") >= first+want && (minute != 11 && minute != 24 || g.db.Now().Sub(at) < time.Minute)
+		})
+		time.Sleep(100 * time.Millisecond)
 		if n := g.openai.count("one@example.test"); n != first+want {
 			t.Fatalf("minute %d: read %d times, want %d", minute, n-first, want)
 		}

@@ -446,6 +446,14 @@ test('a stale zero and a partial Plus sample are marked for verification', () =>
   assert.equal(exclusiveExhausted({ ...plus(), quota }, now), true);
 });
 
+test('a used-up card that needs a sign-in can be signed in to', () => {
+  const quota = [{ seconds: 18000, remaining: 0 }, { seconds: 604800, remaining: 40 }];
+  for (const [login, disabled] of [['broken', false], ['required', false], ['device', true]]) {
+    const m = mount({ exclusiveAccounts: [{ ...plus(), login, quota }] });
+    assert.equal(!!m.find('xc:login').disabled, disabled, login);
+  }
+});
+
 test('opening the picker invalidates a password even if the menu has already closed', async t => {
   const task = Promise.withResolvers();
   reply = (method, p) => p.field === 'password' ? task.promise : secrets(method, p);

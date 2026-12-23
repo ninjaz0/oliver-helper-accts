@@ -192,6 +192,16 @@ func TestUsedUpCardAsksForTheNextOne(t *testing.T) {
 		f.after(10 * time.Minute)
 	}
 
+	// The current one is not read any more, its computer is away. Nobody goes on
+	// asking about the others.
+	f.sample(a, 0, 0)
+	f.want(c, c)
+	for range 5 {
+		f.after(10 * time.Minute)
+		f.want(c, c)
+	}
+	f.sample(a, 100, 0)
+
 	// A card that never answers does not keep the others waiting.
 	f.sample(a, 0, 0)
 	f.sample(b, 0, 0)

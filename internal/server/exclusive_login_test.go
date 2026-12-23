@@ -176,7 +176,7 @@ func TestSigningInOnAComputer(t *testing.T) {
 	login := map[string]any{"id": id, "version": 1, "accessToken": f.token("plus", 240*time.Hour), "refreshToken": "device-rt-1"}
 	broken := map[string]any{"id": id, "version": 1, "accessToken": f.token("plus", 240*time.Hour), "refreshToken": ""}
 	f.agentCall("exclusive/login/result", broken, 400)
-	f.agentCall("exclusive/login/result", map[string]any{"id": id, "fault": "network"}, 400)
+	f.agentCall("exclusive/login/result", map[string]any{"id": id, "flow": start["flow"], "fault": "network"}, 400)
 	if r := f.agentCall("exclusive/login/result", login, 200); r["ok"] != true {
 		t.Fatal("result", r)
 	}
@@ -287,7 +287,8 @@ func TestWrongSubscription(t *testing.T) {
 	}
 	id := f.sell("plus")
 	f.only()
-	login := map[string]any{"id": id, "version": 1, "accessToken": f.token("free", 240*time.Hour), "refreshToken": "device-rt-1"}
+	flow := f.agentCall("exclusive/login/start", map[string]any{"id": id}, 200)["flow"]
+	login := map[string]any{"id": id, "flow": flow, "version": 1, "accessToken": f.token("free", 240*time.Hour), "refreshToken": "device-rt-1"}
 	r := f.agentCall("exclusive/login/result", login, 200)
 	if r["ok"] != false || r["fault"] != "plan" || r["outcome"] != "manual" {
 		t.Fatal("sold plus, got free", r)
