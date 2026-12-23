@@ -47,7 +47,7 @@ function trimHistory(h, time) {
 // The state of what is on screen, without the DOM. An answer is dropped if
 // the screen has changed since it was asked for.
 export function createExitModel({ client = api, changed, denied = () => {}, now = Date.now }) {
-  const m = { target: null, enabled: false, current: null, signedIn: null, asOf: '', failed: '', history: null };
+  const m = { target: null, current: null, signedIn: null, asOf: '', failed: '', history: null };
   let epoch = 0;
   let okAt = 0;
   let serverAt = 0;
@@ -109,15 +109,13 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
     for (let i = 0; i < devices.length; i += DEVICES_PER_READ) {
       const deviceIds = devices.slice(i, i + DEVICES_PER_READ).join(',');
       const got = await client.egressCurrent({ deviceIds, poll }, opts);
-      if (!got.enabled || got.problem) return got;
+      if (got.problem) return got;
       all = { ...got, devices: [...(all?.devices || []), ...(got.devices || [])] };
     }
     return all;
   }
 
   async function read(poll = false) {
-    // Observation is switched on with a restart of the server, not in between.
-    if (poll && m.current?.enabled === false) return;
     const manual = !poll && Boolean(m.history?.page);
     const trimmed = trimHistory(m.history, serverNow());
     if (m.current && now() - okAt > STALE) {
@@ -130,8 +128,6 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
     try {
       const got = await ask(m.target, poll, { signal: reading.signal, timeoutMs: TIMEOUT });
       if (mine !== epoch) return;
-      if (got.enabled === false) return clearResults('', got);
-      m.enabled = got.enabled;
       syncClock(got.serverTime);
       if (got.problem) throw new Error(got.problem);
       okAt = now();
@@ -142,8 +138,6 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
       if (mine !== epoch) return;
       if ([401, 403, 404, 409].includes(err.status)) return clearResults(err.message);
       trimHistory(m.history, serverNow());
-      // Only a server that observes answers this way.
-      if (err.status === 503) m.enabled = true;
       Object.assign(m, { current: null, failed: err.message || '读取失败' });
     } finally {
       if (mine === epoch) {
@@ -154,15 +148,14 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
   }
 
   // A successful read must not restore the other request's results after
-  // access was revoked, the user was deleted, or observation was switched off.
-  function clearResults(failed, off) {
+  // access was revoked or the user was deleted.
+  function clearResults(failed) {
     cancelReads();
     serverAt = 0;
-    Object.assign(m, { current: off ? { enabled: false, serverTime: off.serverTime } : null, signedIn: null, asOf: '', failed });
-    if (off) m.enabled = false;
+    Object.assign(m, { current: null, signedIn: null, asOf: '', failed });
     if (m.history) Object.assign(m.history, { ...firstPage(), deviceId: '', page: null, revision: 0, busy: false, failed });
     changed();
-    if (!off) denied();
+    denied();
   }
 
   // follow carries what is new in the present over to the history on screen.
@@ -208,7 +201,6 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
           limit: PAGE_SIZE, cursor, poll,
         }, { signal: controller.signal, timeoutMs: TIMEOUT });
         if (paging !== controller) return;
-        if (got.enabled === false) return clearResults('', got);
         if (got.problem) throw new Error(got.problem);
         records = (got.records || []).filter((r) => !h.seen.has(r.id));
         if (records.length || !got.next || !got.records?.length) break;
@@ -420,7 +412,7 @@ const screen = `<div class="exit-head">
 
 // --- Screens ---
 
-export function createEgressAdmin({ workspace, snapshot, rerender, refreshState }) {
+export function createEgressAdmin({ workspace, snapshot, refreshState }) {
   const $ = (sel) => workspace.querySelector(sel);
   const model = createExitModel({ changed: paint, denied: () => refreshState(true) });
   let timer;
@@ -444,7 +436,6 @@ export function createEgressAdmin({ workspace, snapshot, rerender, refreshState 
   function reset() {
     close();
     chosen = {};
-    model.enabled = false;
   }
 
   function open(target) {
@@ -509,7 +500,7 @@ export function createEgressAdmin({ workspace, snapshot, rerender, refreshState 
   function list(snap) {
     const ids = (devices) => devices.map((d) => d.id);
     const signedIn = ids(snap.devices.filter((d) => d.status === 'active'));
-    // Any device will do to learn whether this server observes at all.
+    // Any device will do to learn whether anything can be recorded at all.
     const devices = signedIn.length ? signedIn : ids(snap.devices.slice(0, 1));
     if (model.target?.devices) {
       model.target.devices = devices;
@@ -558,13 +549,7 @@ export function createEgressAdmin({ workspace, snapshot, rerender, refreshState 
   }
 
   function paintList() {
-    const panel = $('[data-exits]');
-    if (!panel) return;
-    if (panel.dataset.exits !== String(model.enabled)) {
-      rerender(); // the column comes or goes
-      return;
-    }
-    if (!model.enabled) return;
+    if (!$('#exit-notes')) return;
     const devices = new Map((model.current?.devices || []).map((d) => [d.id, d.families]));
     for (const cell of workspace.querySelectorAll('[data-exit-device]')) {
       put(cell, model.current ? exitCell(devices.get(cell.dataset.exitDevice))
@@ -577,30 +562,28 @@ export function createEgressAdmin({ workspace, snapshot, rerender, refreshState 
   function paintUser() {
     if (!$('#exit-current')) return;
     const { current, history: h } = model;
-    const off = current && !current.enabled;
     $('#exit-stamp').textContent = !model.asOf ? '' : model.failed ? `刷新失败 · 最近成功 ${beijing(model.asOf).slice(11)}` : `每 5 秒刷新 · ${beijing(model.asOf).slice(11)} 更新`;
     put($('#exit-notes'), exitNotes(model));
     const empty = (title, desc = '') => `<div class="empty"><div class="empty__title">${title}</div>${desc && `<div class="empty__desc">${desc}</div>`}</div>`;
     if (current?.devices?.length) putRows($('#exit-current'), new Map(current.devices.map((d) => [d.id, currentRow(d)])));
     else {
       put($('#exit-current'), !current ? `<div class="usage-loading">${model.failed ? '服务暂不可用，当前地址未知' : '读取中…'}</div>`
-        : off ? empty('未启用', '服务器没有开启出口 IP 观测。') : empty('暂无设备', '该用户没有已登录的设备。'));
+        : empty('暂无设备', '该用户没有已登录的设备。'));
     }
     if (current || !model.signedIn) put($('#exit-device'), deviceOptions(current, h.deviceId));
     $('#exit-family').hidden = configured(current?.entries).length < 2;
     $('#exit-device').value = h.deviceId;
     $('#exit-family').value = String(h.family);
     $('#exit-days').value = String(h.days);
-    paintRows(h, off, empty);
+    paintRows(h, empty);
     put($('#exit-foot'), `地址由 ACCTS 入口观测。设备按域名或应用分流时，其他程序的出口可能不同。地区由 IP 估算，使用代理时通常是节点所在地，不代表用户的位置。记录保留 180 天。${credit(current?.geo)}`);
   }
 
-  function paintRows(h, off, empty) {
+  function paintRows(h, empty) {
     const box = $('#exit-rows');
     const signedOut = (r) => Boolean(model.signedIn) && !model.signedIn.has(r.deviceId);
     const again = '<button type="button" class="btn btn--sm" data-exit-turn="again">重试</button>';
-    if (off) put(box, empty('暂无记录'));
-    else if (!h.page) put(box, h.failed ? `<div class="usage-section-error">${esc(h.failed)}<div>${again}</div></div>` : '<div class="usage-loading">读取中…</div>');
+    if (!h.page) put(box, h.failed ? `<div class="usage-section-error">${esc(h.failed)}<div>${again}</div></div>` : '<div class="usage-loading">读取中…</div>');
     else if (h.page.records.length) putRows(box, new Map(h.page.records.map((r) => [r.id, recordRow(r, signedOut(r))])));
     else if (h.trail.length > 1) put(box, empty('本页没有更多记录', '记录可能已过期或已在前页显示。'));
     else if (h.deviceId || h.family || h.days !== 180) put(box, `<div class="empty"><div class="empty__title">没有符合条件的记录</div><button type="button" class="btn btn--sm" data-exit-clear="1">清除筛选条件</button></div>`);
@@ -625,8 +608,6 @@ export function createEgressAdmin({ workspace, snapshot, rerender, refreshState 
   }
 
   return {
-    // enabled says whether the device list has the column.
-    get enabled() { return model.enabled; },
     choose(tenantId, deviceId = '') { chosen = { tenantId, deviceId }; close(); },
     refresh() { if (model.target) model.read(); },
     list, user, close, reset,

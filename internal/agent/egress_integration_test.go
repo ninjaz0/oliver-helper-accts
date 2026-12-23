@@ -85,7 +85,7 @@ func TestEgressReachesTheHistory(t *testing.T) {
 	h := hub.New()
 	srv := server.New(db, oa, scheduler.New(db, oa, h, scheduler.DefaultConfig()), h, server.Config{
 		AdminKey: "admin-fixture-12345678901234567",
-		Egress: &server.EgressConfig{Store: history, Enabled: true, Source: source,
+		Egress: &server.EgressConfig{Store: history, Source: source,
 			Entries: map[egress.Family]string{egress.V4: v4.URL, egress.V6: v6.URL}},
 	})
 	defer srv.Shutdown()

@@ -16,7 +16,7 @@ Go 全栈的 ChatGPT / Codex 登录态分发系统（服务端 Control Plane + �
 
 ## 出口 IP 观测
 
-平台管理员可在设备列表看到每台设备当前的公网 IP 和估算地区，并按用户查看近 180 天的换址和断档。地址由 ACCTS 自己的入口观测，每 5 秒一次，不访问第三方，也不影响派发和托管。默认关闭，首版只观测 IPv4，启用时在反向代理加一行配置即可。详见[设计](docs/egress-ip/README.md)、[部署与维护](docs/egress-ip/operations.md)和[验收记录](docs/egress-ip/verification.md)。
+平台管理员可在设备列表看到每台设备当前的公网 IP 和估算地区，并按用户查看近 180 天的换址和断档。地址由 ACCTS 自己的入口观测，每 5 秒一次，不访问第三方，也不影响派发和托管。没有开关，用户登录期间一直记录。首版只观测 IPv4，部署时需要在反向代理加一行配置。详见[设计](docs/egress-ip/README.md)、[部署与维护](docs/egress-ip/operations.md)和[验收记录](docs/egress-ip/verification.md)。
 
 ## 从平台删除托管账号
 
