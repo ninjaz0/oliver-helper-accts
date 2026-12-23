@@ -399,19 +399,24 @@ func (c *Core) stopHosting(ctx context.Context, id, reason string, retry bool) (
 		}
 	}
 	l.Receipt = status
-	gone := status == "lease_lost" && p.Kept && c.leaseGone(d, p)
-	if (status == "returned" || gone) && len(l.Conflicts) == 0 && l.Op == nil {
+	gone := false
+	if (status == "returned" || status == "lease_lost" && p.Kept) && len(l.Conflicts) == 0 && l.Op == nil {
 		// Record a verified receipt before retiring the only private copy.
 		// Recovery can finish the retirement after either file rename.
 		if err := c.saveLife(); err != nil {
 			c.lifeMu.Unlock()
 			return StopResult{}, err
 		}
-		if err := d.ClearLocalState(); err != nil {
-			c.lifeMu.Unlock()
-			return StopResult{}, err
+		// The user may have finished signing in while saveLife synced the
+		// receipt. Check for local copies after that write, just before clearing.
+		gone = status == "lease_lost" && c.leaseGone(d, p)
+		if status == "returned" || gone {
+			if err := d.ClearLocalState(); err != nil {
+				c.lifeMu.Unlock()
+				return StopResult{}, err
+			}
+			l.PendingReturn = nil
 		}
-		l.PendingReturn = nil
 	}
 	if err := c.saveLife(); err != nil {
 		c.lifeMu.Unlock()
