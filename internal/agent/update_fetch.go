@@ -148,6 +148,7 @@ func (s *UpdateSource) Policy(ctx context.Context) (UpdatePolicy, error) {
 	if err != nil {
 		return p, err
 	}
+	p.Build = -1 // Only an explicit zero means there is no push.
 	if json.Unmarshal(raw, &p) != nil || p.Build < 0 {
 		return UpdatePolicy{}, errors.New("更新信息格式无效")
 	}
