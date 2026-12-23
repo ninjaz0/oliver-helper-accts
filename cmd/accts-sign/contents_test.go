@@ -387,3 +387,43 @@ func TestSharedGzipSizeCheckedOnEveryPlatform(t *testing.T) {
 		t.Fatal("ignored a conflicting gzip size")
 	}
 }
+
+func TestRollbackKeepsPasswordIfPrivateFileCannotBeRemoved(t *testing.T) {
+	dir := t.TempDir()
+	list := filepath.Join(dir, "keys.txt")
+	original, _ := testKey("main", 1)
+	if err := os.WriteFile(list, []byte(original.String()+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	keysDir := filepath.Join(dir, "private")
+	private := filepath.Join(keysDir, "main.json")
+	kc := &memoryKeychain{items: map[string]string{}}
+	signer := tool{out: io.Discard, keychain: kc}
+	usual := save
+	defer func() { save = usual }()
+	failure := errors.New("public list sync failed")
+	save = func(f *os.File, data []byte) error {
+		if filepath.Dir(f.Name()) != dir {
+			return usual(f, data)
+		}
+		// The private key volume becomes unavailable during rollback.
+		if err := os.Rename(keysDir, keysDir+".offline"); err != nil {
+			t.Fatal(err)
+		}
+		return failure
+	}
+	err := signer.keygen("main", private, list, true, true)
+	if !errors.Is(err, failure) {
+		t.Fatal(err)
+	}
+	save = usual
+	if err := os.Rename(keysDir+".offline", keysDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := signer.open(private, true); err != nil {
+		t.Fatal("rollback made the complete private key unusable", err)
+	}
+	if err := signer.run([]string{"adopt", "-private", private, "-keys", list, "-keychain", "-replace"}); err != nil {
+		t.Fatal(err)
+	}
+}

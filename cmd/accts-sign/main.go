@@ -273,15 +273,18 @@ func (t tool) keygen(name, private, keysPath string, inKeychain, replace bool) (
 		return err
 	}
 	if inKeychain {
-		// Nobody knows this password. Without the keychain the file is useless,
-		// so a failure leaves neither of them behind.
+		// Remove the private file first. If rollback is interrupted or the
+		// volume is unavailable, the complete file must still be usable.
 		written := false
 		defer func() {
 			if err != nil {
-				_ = t.keychain.remove(f.Keychain)
 				if written {
-					_ = os.Remove(private)
+					if removeErr := os.Remove(private); removeErr != nil {
+						err = errors.Join(err, fmt.Errorf("未能撤回私钥，已保留钥匙串口令: %w", removeErr))
+						return
+					}
 				}
+				err = errors.Join(err, t.keychain.remove(f.Keychain))
 			}
 		}()
 		if err := t.keychain.store(f.Keychain, password); err != nil {
