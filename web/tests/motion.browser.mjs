@@ -253,3 +253,21 @@ test('failed shop filters cannot mix the old rows with a different query', async
   });
   assert.deepEqual(state, [true, '', true, false]);
 });
+
+test('an immediate reversal or reduced motion supersedes earlier progress frames', async () => {
+  await page.evaluate(async () => {
+    const { slide } = await import('/motion.js');
+    root.innerHTML = '<progress max="100" value="10"></progress><progress max="100" value="30"></progress>';
+    const [a, b] = root.children;
+    slide(a, 10, 80);
+    slide(a, 10, 10);
+    slide(b, 30, 90);
+  });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.evaluate(async () => {
+    const { slide } = await import('/motion.js');
+    slide(root.lastChild, root.lastChild.value, 5);
+  });
+  await page.waitForTimeout(400);
+  assert.deepEqual(await page.evaluate(() => [...root.children].map(el => el.value)), [10, 5]);
+});

@@ -41,17 +41,24 @@ export function tick(el, was, now) {
  * drawn anew on the way can go on from there.
  */
 export function slide(bar, from, to) {
-  const { duration } = still() ? { duration: 0 } : timing(3);
-  if (!duration || from === to) { bar.value = to; return; }
-  const start = performance.now(), run = slidesOf.get(bar)?.run + 1 || 1;
+  slidesOf.get(bar)?.run.cancel();
+  slidesOf.delete(bar);
+  // Let the browser evaluate the same easing as every other size change.
+  const run = from === to ? null : animate(bar, [], 3, 'standard');
+  if (!run?.effect?.getComputedTiming) { bar.value = to; return; }
   slidesOf.set(bar, { run, to });
   bar.value = from;
-  requestAnimationFrame(function step(now) {
+  requestAnimationFrame(function step() {
     if (slidesOf.get(bar)?.run !== run) return;
-    const t = Math.min(1, Math.max(0, now - start) / duration);
-    bar.value = from + (to - from) * (1 - (1 - t) ** 3); // close to --ease-standard
-    if (t < 1 && bar.isConnected) requestAnimationFrame(step);
-    else { bar.value = to; slidesOf.delete(bar); }
+    if (still() || !bar.isConnected || run.playState === 'finished' || run.playState === 'idle') {
+      bar.value = to;
+      slidesOf.delete(bar);
+      run.cancel();
+      return;
+    }
+    const progress = run.effect.getComputedTiming().progress ?? 0;
+    bar.value = from + (to - from) * progress;
+    requestAnimationFrame(step);
   });
 }
 const slidesOf = new WeakMap();
@@ -118,7 +125,7 @@ function patchElement(el, next) {
   }
   if (level !== null) {
     // Setting the attribute has set the value. The same goal keeps moving.
-    if (slidesOf.get(el)?.to === next.value) el.value = level;
+    if (!still() && slidesOf.get(el)?.to === next.value) el.value = level;
     else slide(el, level, next.value);
     return;
   }
