@@ -547,7 +547,7 @@
 | `/api/swap-requests` | 平台或租户本人。指定其他租户返回 403。支持 `status`，待处理优先，再按创建时间倒序。`status=pending` 时等待最久的在前。平台可见审核人和探测详情 |
 | `/api/token-events` | 仅平台，不含独享账号。`q` 匹配账号名称、邮箱、事件名称和脱敏后的详情，按时间倒序 |
 | `/api/audit-logs` | 仅平台。支持 `targetType`，按操作时间倒序 |
-| `/api/reports` | 仅平台。支持 `status, kind, device`，也可用 `tenant` 代替 `tenantId`。按创建时间和编号倒序 |
+| `/api/reports` | 仅平台。支持 `status, kind, device, tenantId`。按创建时间和编号倒序 |
 
 ## 7. 客户门户专用聚合视图（`/`）
 
@@ -688,8 +688,8 @@
 | GET | `/api/client-reports` | 用 `status, kind, tenant, device, q` 筛选。按创建时间和编号倒序，`limit` 最大 200。下一页传 `before=<createdAt>,<id>`，单独传秒数则取更早记录。含同指纹条数 `count`，省略 `payload` |
 | GET | `/api/client-reports/{id}` | 含解压后的 `payload`、处理状态、管理员备注和设备验证信息 |
 | GET | `/api/client-reports/{id}/download` | 以附件下载完整 JSON |
-| PATCH | `/api/client-reports/{id}` 或 `/api/reports/{id}` | 可传 `expectedVersion` 对照记录的 `version`，已更新或删除返回 409 `report_version`。 提交 `status` 或 `adminNote`，可同时提交。状态为 `new, triaged, resolved, ignored` |
-| DELETE | `/api/client-reports/{id}` | 删除反馈。查询参数 `expectedVersion` 可选，记录已更新或删除时返回 409 `report_version` |
+| PATCH | `/api/client-reports/{id}` | 必须传 `expectedVersion` 对照记录的 `version`，已更新或删除返回 409 `report_version`。 提交 `status` 或 `adminNote`，可同时提交。状态为 `new, triaged, resolved, ignored` |
+| DELETE | `/api/client-reports/{id}` | 删除反馈。查询参数 `expectedVersion` 必填，记录已更新或删除时返回 409 `report_version` |
 | GET | `/api/server-errors` | 按最近时间倒序，支持 `state=open|resolved|all`、`component` 和 `q` |
 | GET | `/api/server-errors/{fingerprint}` | 包含栈和最近上下文 JSON 字符串，`reopened` 为真表示复发 |
 | POST | `/api/server-errors/{fingerprint}/resolve` | 标记已处理，同指纹再次出现会自动重开 |
