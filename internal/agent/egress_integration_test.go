@@ -106,7 +106,7 @@ func TestEgressReachesTheHistory(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	start := func() *agent.Core {
-		core, err := agent.NewCore(dir, "", []string{t.TempDir()})
+		core, err := agent.NewCore(dir, []string{t.TempDir()})
 		check(err)
 		core.DesktopRunning = func() bool { return false }
 		go func() { _ = core.Run(t.Context()) }()
@@ -175,7 +175,7 @@ func TestEgressReachesTheHistory(t *testing.T) {
 	observer, stop := context.WithCancel(ctx)
 	defer stop()
 	ended := make(chan struct{})
-	go func() { defer close(ended); agent.ObserveEgress(observer, dir, "") }()
+	go func() { defer close(ended); agent.ObserveEgress(observer, dir) }()
 	time.Sleep(100 * time.Millisecond)
 	before := v4.requests.Load()
 	check(core.ShutdownLocal(ctx))

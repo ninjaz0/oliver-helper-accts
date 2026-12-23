@@ -137,7 +137,7 @@ func (w *CodexWriter) undoPush() error {
 			home = filepath.Dir(f.Path) // a journal without directories
 		}
 		if !allowed[f.Path] && len(f.After) > 0 && home != "" && !slices.Contains(w.Homes, home) {
-			return fmt.Errorf("上次写入未完成，且涉及目录 %s。请用 -codex-home 提供当时的全部目录后重试", home)
+			return fmt.Errorf("上次写入未完成，且涉及目录 %s，请加回这个目录后重试", home)
 		}
 	}
 	for _, f := range files {

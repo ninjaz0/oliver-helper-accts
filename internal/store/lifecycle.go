@@ -52,14 +52,13 @@ func touchTx(tx *sql.Tx, id string, now int64, info *AppInfo) error {
 }
 
 type DispatchState struct {
-	Protocol int
 	Enabled  bool
 	Seq      int64
 	Excluded string
 }
 
 func dispatchState(q queryRower, id string) (d DispatchState, err error) {
-	err = q.QueryRow(`SELECT protocol_version,dispatch_enabled,device_seq,excluded_account_id FROM devices WHERE id=? AND status='active'`, id).Scan(&d.Protocol, &d.Enabled, &d.Seq, &d.Excluded)
+	err = q.QueryRow(`SELECT dispatch_enabled,device_seq,excluded_account_id FROM devices WHERE id=? AND status='active'`, id).Scan(&d.Enabled, &d.Seq, &d.Excluded)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrForbidden
 	}
@@ -67,10 +66,6 @@ func dispatchState(q queryRower, id string) (d DispatchState, err error) {
 }
 
 func (s *Store) DispatchState(id string) (DispatchState, error) { return dispatchState(s.db, id) }
-
-func (s *Store) UseProtocolV2(id string) error {
-	return requireOne(s.db.Exec(`UPDATE devices SET protocol_version=max(protocol_version,2) WHERE id=? AND status='active'`, id))
-}
 
 func stopTx(tx *sql.Tx, id string) error {
 	if _, err := tx.Exec("DELETE FROM budget_resumes WHERE device_id=?", id); err != nil {
@@ -150,7 +145,7 @@ func (s *Store) enableDispatchTx(tx *sql.Tx, id string, seq int64) error {
 	if err != nil {
 		return err
 	}
-	if d.Protocol < 2 || d.Seq != seq {
+	if d.Seq != seq {
 		return s.rejectContact(tx, ErrConflict)
 	}
 	var allowed bool
@@ -178,11 +173,6 @@ type Verdict struct {
 	Seq, Generation, ServerTime, EndsAt int64
 	VerifyBy                            int64 // The part of EndsAt that is a usage check, not the grant's term.
 	OwnLogin                            bool  // The computer keeps the login, Generation is its version.
-}
-
-func (s *Store) TouchDeviceHeartbeat(id string, info *AppInfo) error {
-	_, err := s.CheckContact(id, Contact{Type: "connect", AppInfo: info})
-	return err
 }
 
 // RecordClientPresence is only for display. Reading the account list cannot
@@ -225,7 +215,7 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 	switch {
 	case cleaned:
 		v.Decision = "revoked"
-	case late && d.Protocol >= 2 && c.GrantID == v.GrantID:
+	case late && c.GrantID == v.GrantID:
 		v.Decision = "returning"
 	case outcome == ModeLeaseLost:
 		v.Decision = "lost"
@@ -233,7 +223,7 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 		v.Decision = "returning"
 	case status == GrantStatusRevoked || status == GrantStatusExpired:
 		v.Decision = "revoked"
-	case status == GrantStatusActive && d.Protocol >= 2 && access != AccessPoolFree && target != v.AccountID:
+	case status == GrantStatusActive && access != AccessPoolFree && target != v.AccountID:
 		v.Decision = "none"
 	case v.OwnLogin && v.Generation == 0:
 		// The sign-in has ended, and its grant is about to.
@@ -251,17 +241,8 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 	matched := (c.AccountID == "" || c.AccountID == v.AccountID) && (c.Mode == "" || c.Mode == v.Mode)
 	touch := false
 	switch c.Type {
-	case "connect", "legacy_heartbeat":
-		if d.Protocol >= 2 || !d.Enabled {
-			return v, s.rejectContact(tx, ErrForbidden)
-		}
-		validHeartbeat := c.GrantID == v.GrantID && (status == GrantStatusActive || status == GrantStatusReturning || c.GrantID == "")
-		if v.Mode == GrantLease && c.Generation != 0 && c.Generation != v.Generation {
-			validHeartbeat = false
-		}
-		touch = matched && (c.Type == "connect" || validHeartbeat)
 	case "verify":
-		if d.Protocol < 2 || !matched || c.Seq > d.Seq || c.Seq < 0 || c.Intent != "interactive" && c.Intent != "resume" {
+		if !matched || c.Seq > d.Seq || c.Seq < 0 || c.Intent != "interactive" && c.Intent != "resume" {
 			return v, s.rejectContact(tx, ErrConflict)
 		}
 		if c.Intent == "resume" && v.Decision != "returning" && v.Decision != "revoked" && (!d.Enabled || c.GrantID == "") {
@@ -269,7 +250,7 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 		}
 		touch = c.GrantID != "" && v.Decision == "active" && (v.Mode != GrantLease || v.Generation == c.Generation)
 	case "activate", "heartbeat":
-		if d.Protocol < 2 || !matched || c.GrantID == "" || c.Seq != d.Seq ||
+		if !matched || c.GrantID == "" || c.Seq != d.Seq ||
 			(c.Type == "activate" && (c.Mode != v.Mode || v.Mode == GrantLease && v.Generation != c.Generation)) {
 			if v.Decision == "active" {
 				v.Decision = "none"
@@ -290,17 +271,16 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 // PreparePush checks the exact version again at delivery time. A failed
 // enqueue is conservatively treated as a possible delivery.
 func (s *Store) PreparePush(id, gid string, seq, gen int64) error {
-	_, _, err := s.CheckDelivery(id, gid, seq, gen, false, false)
+	_, err := s.CheckDelivery(id, gid, seq, gen, false)
 	return err
 }
 
-// CheckDelivery pins both the grant and account generation. A legacy writer
-// can adopt a newer sequence for the same grant (e.g. standby added), whereas
-// v2 requires re-verification on any sequence change.
-func (s *Store) CheckDelivery(id, gid string, seq, gen int64, stateOnly, legacy bool) (int64, int64, error) {
+// CheckDelivery pins both the grant and account generation, and requires
+// re-verification on any sequence change. It returns when the delivery ends.
+func (s *Store) CheckDelivery(id, gid string, seq, gen int64, stateOnly bool) (int64, error) {
 	tx, now, err := s.beginContact(id)
 	if err != nil {
-		return 0, 0, err
+		return 0, err
 	}
 	defer s.rollbackTx(tx)
 	var current, ends, firstPush int64
@@ -309,39 +289,39 @@ func (s *Store) CheckDelivery(id, gid string, seq, gen int64, stateOnly, legacy 
  FROM grants g JOIN devices d ON d.id=g.device_id JOIN accounts a ON a.id=g.account_id
  JOIN tenants t ON t.id=d.tenant_id AND t.id=g.tenant_id
  WHERE g.id=? AND g.device_id=? AND g.status='active' AND d.status='active'
- AND (d.protocol_version=1 OR t.access_mode='pool_free' OR g.account_id=CASE WHEN t.access_mode='single' THEN t.single_account_id ELSE t.current_account_id END)
+ AND (t.access_mode='pool_free' OR g.account_id=CASE WHEN t.access_mode='single' THEN t.single_account_id ELSE t.current_account_id END)
  AND (a.exclusive_id IS NULL OR (t.user_kind='exclusive' AND t.status='active' AND g.kind='share' AND d.exclusive_current_id=a.exclusive_id
  AND EXISTS(SELECT 1 FROM exclusive_accounts x WHERE x.id=a.exclusive_id AND x.tenant_id=t.id AND x.fault='' AND x.ends_at=g.ends_at
  AND (g.login_id<>'' OR x.generation=a.generation AND x.needs_relogin=0 AND x.at_expires_at>?))))
  AND d.dispatch_enabled=1 AND d.excluded_account_id<>g.account_id AND `+deliveredVersionSQL("g", "a")+`=?`, gid, id, now, gen).Scan(&current, &ends, &firstPush, &acknowledged)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && (stateOnly != acknowledged || !legacy && seq != current) {
-		return 0, 0, s.rejectContact(tx, ErrConflict)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && (stateOnly != acknowledged || seq != current) {
+		return 0, s.rejectContact(tx, ErrConflict)
 	}
 	if err != nil {
-		return 0, 0, err
+		return 0, err
 	}
 	applies, until, check := grantBudgetGate(tx, gid, id, now, false)
 	if check != nil {
-		return 0, 0, s.rejectContact(tx, check)
+		return 0, s.rejectContact(tx, check)
 	}
 	if applies {
 		ends = earlier(ends, until)
 		if _, err = tx.Exec(`UPDATE budget_devices SET first_at=? WHERE device_id=? AND first_at=0`, now, id); err != nil {
-			return 0, 0, err
+			return 0, err
 		}
 	}
 	if err = openCoverage(tx, gid, s.Now().UnixMilli()); err != nil {
-		return 0, 0, err
+		return 0, err
 	}
 	if !stateOnly && firstPush == 0 {
 		if _, err = tx.Exec("DELETE FROM budget_resumes WHERE device_id=?", id); err != nil {
-			return 0, 0, err
+			return 0, err
 		}
 		if err = requireOne(tx.Exec(`UPDATE grants SET last_push_at=? WHERE id=?`, now, gid)); err != nil {
-			return 0, 0, err
+			return 0, err
 		}
 	}
-	return current, ends, s.commitTx(tx)
+	return ends, s.commitTx(tx)
 }
 
 func (s *Store) RecordGrantPush(gid string) error {

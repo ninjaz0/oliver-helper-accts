@@ -502,28 +502,6 @@ func TestSelfCheckLooksAtNothing(t *testing.T) {
 	}
 }
 
-// The command line agent is updated by hand, so it ends and says so.
-func TestCommandLineEndsWhenTooOld(t *testing.T) {
-	old := Build
-	Build = "700"
-	defer func() { Build = old }()
-	builds := make(chan string, 9)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		builds <- r.Header.Get("X-ACCTS-Build")
-		w.WriteHeader(http.StatusUpgradeRequired)
-	}))
-	defer srv.Close()
-	d := NewDaemon(srv.URL, srv.Client(), t.TempDir(), []string{t.TempDir()})
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	if err := d.Run(ctx); err == nil || !strings.Contains(err.Error(), "下载新版") {
-		t.Fatal(err)
-	}
-	if got := <-builds; got != "700" || len(builds) != 0 {
-		t.Fatal(got, len(builds))
-	}
-}
-
 // While an update runs, only the program that will stay may write.
 func TestWhoMayWriteDuringAnUpdate(t *testing.T) {
 	old := Build

@@ -877,7 +877,7 @@ func TestSnapshotRevisionPrecedesInterleavedPush(t *testing.T) {
 func TestFreshDesktopServerTarget(t *testing.T) {
 	t.Setenv("OLIVER_ACCTS_SERVER_URL", "")
 	dir := t.TempDir()
-	core, err := agent.NewCore(dir, "", []string{dir + "/home"})
+	core, err := agent.NewCore(dir, []string{dir + "/home"})
 	if err != nil {
 		t.Fatal(err)
 	}

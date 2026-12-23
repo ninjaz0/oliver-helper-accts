@@ -154,7 +154,7 @@ func clientTrials(q queryRower, build int, since int64) ([]ClientTrial, error) {
 	for i := range out {
 		if err := q.QueryRow(`SELECT
  (SELECT count(*) FROM client_devices c JOIN devices d ON d.id=c.device_id JOIN tenants t ON t.id=d.tenant_id
-  WHERE t.insider=1 AND t.status='active' AND d.status='active' AND c.updates_itself=1 AND c.seen_at>=? AND d.os=?),
+  WHERE t.insider=1 AND t.status='active' AND d.status='active' AND c.build>0 AND c.seen_at>=? AND d.os=?),
  (SELECT count(*) FROM client_devices c JOIN devices d ON d.id=c.device_id WHERE c.result='updated' AND c.result_build=? AND d.os=?)`,
 			since, out[i].OS, build, out[i].OS).Scan(&out[i].Computers, &out[i].Updated); err != nil {
 			return nil, err
@@ -232,33 +232,32 @@ func (c *ClientUpdates) hold(build int, why string) error {
 
 // ClientDevice is what a computer says about its program.
 type ClientDevice struct {
-	TenantID      string `json:"-"`
-	Build         int    `json:"build"`
-	Platform      string `json:"platform"`
-	UpdatesItself bool   `json:"updatesItself"`
-	SeenAt        int64  `json:"seenAt"`
-	Result        string `json:"result,omitempty"`
-	ResultBuild   int    `json:"resultBuild,omitempty"`
-	ResultFrom    int    `json:"resultFrom,omitempty"`
-	Reason        string `json:"reason,omitempty"`
-	ResultAt      int64  `json:"resultAt,omitempty"`
+	TenantID    string `json:"-"`
+	Build       int    `json:"build"`
+	Platform    string `json:"platform"`
+	SeenAt      int64  `json:"seenAt"`
+	Result      string `json:"result,omitempty"`
+	ResultBuild int    `json:"resultBuild,omitempty"`
+	ResultFrom  int    `json:"resultFrom,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+	ResultAt    int64  `json:"resultAt,omitempty"`
 }
 
 // SawClient remembers the program of a computer. The same news is written again
 // only once an hour.
-func (s *Store) SawClient(device string, build int, platform string, updatesItself bool) error {
+func (s *Store) SawClient(device string, build int, platform string) error {
 	now := s.Now().Unix()
-	_, err := s.db.Exec(`INSERT INTO client_devices(device_id,build,platform,updates_itself,seen_at) VALUES(?1,?2,?3,?4,?5)
- ON CONFLICT(device_id) DO UPDATE SET build=?2,platform=?3,updates_itself=?4,seen_at=?5
- WHERE build<>?2 OR platform<>?3 OR updates_itself<>?4 OR seen_at<?5-3600 OR seen_at>?5`, device, build, platform, updatesItself, now)
+	_, err := s.db.Exec(`INSERT INTO client_devices(device_id,build,platform,seen_at) VALUES(?1,?2,?3,?4)
+ ON CONFLICT(device_id) DO UPDATE SET build=?2,platform=?3,seen_at=?4
+ WHERE build<>?2 OR platform<>?3 OR seen_at<?4-3600 OR seen_at>?4`, device, build, platform, now)
 	return err
 }
 
 func (s *Store) ClientDevice(device string) (ClientDevice, error) {
 	var d ClientDevice
-	err := s.db.QueryRow(`SELECT d.tenant_id,c.build,c.platform,c.updates_itself,c.seen_at,c.result,c.result_build,c.result_from,c.reason,c.result_at
+	err := s.db.QueryRow(`SELECT d.tenant_id,c.build,c.platform,c.seen_at,c.result,c.result_build,c.result_from,c.reason,c.result_at
  FROM client_devices c JOIN devices d ON d.id=c.device_id WHERE c.device_id=?`, device).
-		Scan(&d.TenantID, &d.Build, &d.Platform, &d.UpdatesItself, &d.SeenAt, &d.Result, &d.ResultBuild, &d.ResultFrom, &d.Reason, &d.ResultAt)
+		Scan(&d.TenantID, &d.Build, &d.Platform, &d.SeenAt, &d.Result, &d.ResultBuild, &d.ResultFrom, &d.Reason, &d.ResultAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ClientDevice{}, nil
 	}
@@ -328,7 +327,7 @@ type ClientOverviewRow struct {
 // ClientOverview lists the computers that were in touch since a time.
 func (s *Store) ClientOverview(since time.Time) ([]ClientOverviewRow, error) {
 	rows, err := s.db.Query(`SELECT d.id,d.name,t.id,COALESCE(NULLIF(t.name,''),t.username),t.insider,d.os,MAX(COALESCE(d.last_seen_at,0),COALESCE(d.last_client_seen_at,0),COALESCE(c.seen_at,0)) AS seen,
- COALESCE(c.build,0),COALESCE(c.platform,''),COALESCE(c.updates_itself,0),COALESCE(c.seen_at,0),COALESCE(c.result,''),COALESCE(c.result_build,0),COALESCE(c.result_from,0),COALESCE(c.reason,''),COALESCE(c.result_at,0)
+ COALESCE(c.build,0),COALESCE(c.platform,''),COALESCE(c.seen_at,0),COALESCE(c.result,''),COALESCE(c.result_build,0),COALESCE(c.result_from,0),COALESCE(c.reason,''),COALESCE(c.result_at,0)
  FROM devices d JOIN tenants t ON t.id=d.tenant_id LEFT JOIN client_devices c ON c.device_id=d.id
  WHERE d.status='active' AND d.os IN ('darwin','windows') AND seen>=? ORDER BY seen DESC LIMIT 2000`, since.Unix())
 	if err != nil {
@@ -339,7 +338,7 @@ func (s *Store) ClientOverview(since time.Time) ([]ClientOverviewRow, error) {
 	for rows.Next() {
 		var r ClientOverviewRow
 		if err := rows.Scan(&r.DeviceID, &r.DeviceName, &r.TenantID, &r.TenantName, &r.Insider, &r.OS, &r.LastSeenAt,
-			&r.Build, &r.Platform, &r.UpdatesItself, &r.SeenAt, &r.Result, &r.ResultBuild, &r.ResultFrom, &r.Reason, &r.ResultAt); err != nil {
+			&r.Build, &r.Platform, &r.SeenAt, &r.Result, &r.ResultBuild, &r.ResultFrom, &r.Reason, &r.ResultAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

@@ -68,36 +68,6 @@ func TestNotifyConnectionTransitions(t *testing.T) {
 	}
 }
 
-func TestNotifyCertExpiringOncePerDayValue(t *testing.T) {
-	var r notifyRules
-	now := time.Now()
-	snap := func(days int, expired bool) agent.LocalSnapshot {
-		s := notifySnap("online")
-		s.AuthMode = "mtls"
-		s.Identity = agent.IdentityInfo{Exists: true, NotAfter: "2027-01-01T00:00:00Z", DaysRemaining: days, Expired: expired}
-		return s
-	}
-	steps := []struct {
-		days    int
-		expired bool
-		want    int
-	}{{30, false, 0}, {15, false, 0}, {14, false, 1}, {14, false, 0}, {13, false, 1}, {0, false, 1}, {0, true, 0}}
-	for _, st := range steps {
-		got := r.snapshot(snap(st.days, st.expired), now)
-		if len(got) != st.want {
-			t.Errorf("days=%d expired=%v: %v", st.days, st.expired, ids(got))
-		}
-		if len(got) == 1 && (got[0].ID != "cert-expiring" || got[0].Body == "") {
-			t.Errorf("unexpected notification %+v", got[0])
-		}
-	}
-	pw := snap(3, false)
-	pw.AuthMode = "password"
-	if got := (&notifyRules{}).snapshot(pw, now); len(got) != 0 {
-		t.Errorf("password auth has no device certificate: %v", ids(got))
-	}
-}
-
 func TestNotifyGrantExpiringOncePerGrant(t *testing.T) {
 	var r notifyRules
 	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)

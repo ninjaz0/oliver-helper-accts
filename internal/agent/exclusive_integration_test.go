@@ -237,7 +237,7 @@ func newIdleGateway(t *testing.T, cards ...string) (*exclusiveGateway, []string)
 	g.path = filepath.Join(home, "auth.json")
 	g.personal = `{"auth_mode":"chatgpt","tokens":{"access_token":"personal-at","refresh_token":"personal-rt","account_id":"personal"}}`
 	check(os.WriteFile(g.path, []byte(g.personal), 0600))
-	g.core, err = agent.NewCore(dir, "", []string{home})
+	g.core, err = agent.NewCore(dir, []string{home})
 	check(err)
 	g.app = &simulatedApp{}
 	g.core.DesktopRunning = g.app.running.Load
@@ -353,7 +353,7 @@ func TestAddedDirectoryKeepsHosting(t *testing.T) {
 			if intent == "session" {
 				// As on Windows, and on a Mac without the background service.
 				g.core.ShutdownLocal(g.ctx)
-				core, err := agent.NewCore(g.dir, "", []string{filepath.Dir(g.path)})
+				core, err := agent.NewCore(g.dir, []string{filepath.Dir(g.path)})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -619,7 +619,7 @@ func TestExclusiveSessionLeavesBackgroundIntent(t *testing.T) {
 	g.call(t, "set_hosting_intent", `{"intent":"auto"}`)
 	g.core.ShutdownLocal(g.ctx)
 
-	core, err := agent.NewCore(g.dir, "", []string{filepath.Dir(g.path)})
+	core, err := agent.NewCore(g.dir, []string{filepath.Dir(g.path)})
 	if err != nil {
 		t.Fatal(err)
 	}

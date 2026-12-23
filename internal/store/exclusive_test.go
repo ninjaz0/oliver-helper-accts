@@ -90,7 +90,7 @@ func TestExclusiveIntakeValidationAndIsolation(t *testing.T) {
 	if err = s.db.QueryRow("SELECT enc_profile FROM exclusive_accounts WHERE id=?", id).Scan(&sealed); err != nil {
 		t.Fatal(err)
 	}
-	snap, err := s.BuildSnapshot("platform", "", "", nil)
+	snap, err := s.BuildSnapshot("platform", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +273,7 @@ func TestExclusiveAllocationFreshnessScopeAndExpiry(t *testing.T) {
 	}
 	count := func(user string, expected int) {
 		t.Helper()
-		snap, err := s.BuildSnapshot("tenant", user, "", nil)
+		snap, err := s.BuildSnapshot("tenant", user, nil)
 		if err != nil || len(snap.ExclusiveAccounts) != expected || len(snap.Accounts) != 0 {
 			t.Fatalf("scope %s expected %d got %d, %v", user, expected, len(snap.ExclusiveAccounts), err)
 		}

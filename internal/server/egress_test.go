@@ -1071,7 +1071,7 @@ func TestEveryAccessLeavesARecord(t *testing.T) {
 	if len(views["views"].([]any)) != 5 || latest["action"] != "egress.view_history" || latest["detail"] != "已拒绝" || latest["targetId"] != d.id || latest["at"] == "" {
 		t.Fatalf("listed views: %v", views)
 	}
-	snap, err := e.store.BuildSnapshot("platform", "", "", func(string) bool { return false })
+	snap, err := e.store.BuildSnapshot("platform", "", func(string) bool { return false })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1189,21 +1189,5 @@ func TestEgressCurrentSupportsMoreThan200ActiveDevices(t *testing.T) {
 	}
 	if len(past) != 0 {
 		t.Fatalf("expected no active devices misclassified as past, got %d", len(past))
-	}
-}
-
-func TestEgressAgentHandlerAcceptsObserveRoute(t *testing.T) {
-	e := newEgressEnv(t)
-	d := e.primary().begin(false)
-	req := httptest.NewRequest(http.MethodPost, "https://v4.accts.test"+egress.ObservePath, strings.NewReader(`{"round_seq":1}`))
-	req.Host = "v4.accts.test"
-	req.RemoteAddr = "127.0.0.1:43210"
-	req.Header.Set("Authorization", "Bearer "+d.ticket(egress.V4))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set(exitHeader, exitA4)
-	w := httptest.NewRecorder()
-	e.AgentHandler().ServeHTTP(w, req)
-	if w.Code != http.StatusNoContent {
-		t.Fatalf("AgentHandler observe status = %d body=%s", w.Code, w.Body.String())
 	}
 }

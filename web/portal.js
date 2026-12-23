@@ -6,7 +6,7 @@ import { needsStep, passwordProblem, showSteps, signIn } from './session.js';
 import { createShop } from './shop.js';
 import { createModalController } from './modal.js';
 import { resolveDownloadTargets } from './download.js';
-import { createCliEnrollHelper, describeDeviceStatus, formatDeviceLabel, renderDeviceCapacity } from './devices.js';
+import { describeDeviceStatus, formatDeviceLabel, renderDeviceCapacity } from './devices.js';
 import { buildActionConfirm, grantCounts, interpretDeliveryOutcome, rented, renderGrantTerm, validateGrantDraft } from './grants.js';
 import { accountFreshness, countdownText, snapshotFreshness, windowFreshness } from './freshness.js';
 import { exclusiveForUser, exclusivePortal, exclusiveSelect, exclusiveWithChange } from './exclusive.js';
@@ -23,7 +23,7 @@ const state = { epoch: 0, snap: null, selectedTenantId: '', context: null, scope
 const seenBudgetWarnings = createWarningHistory();
 const timeText = ms => new Date(ms).toLocaleTimeString('zh-CN', { hour12: false });
 let clock = createServerClock();
-let modal, toast, cli, tenantSelect, poller, shop, view = 'service';
+let modal, toast, tenantSelect, poller, shop, view = 'service';
 
 export function usageScope(epoch, source, tenant) {
   if (!tenant?.id || !source || (source.role !== 'platform' && source.tenantId !== tenant.id)) return null;
@@ -78,16 +78,6 @@ function startPortal() {
     dialog: $('#portal-modal'), title: $('#pm-title'), body: $('#pm-body'),
     foot: $('#pm-foot'), close: $('#pm-close'),
   }, { fallbackFocus: () => $('#btn-portal-refresh') });
-  cli = createCliEnrollHelper({ root: $('#cli-root'), clock: {
-    now: () => clock.now(), inBand: t => clock.inBand(t), uncertaintyMs: () => clock.uncertaintyMs(),
-  }, onChange() {
-    const generate = $('#cli-root [data-generate]');
-    if (!generate || generate.previousElementSibling?.classList.contains('field__hint')) return;
-    const instruction = document.createElement('p');
-    instruction.className = 'field__hint';
-    instruction.textContent = '注册码 10 分钟有效，仅在此处临时显示。收起后清空，请在目标设备单独输入。';
-    generate.before(instruction);
-  } });
   shop = createShop({ root: $('#portal-shop'), open: openModal, modal, toast, now: () => clock.now(), go: setPage, refresh: () => poller?.refresh(true) });
   $('#portal-nav').onclick = e => {
     const page = e.target.closest('[data-view]')?.dataset.view;
@@ -381,7 +371,6 @@ async function login(e) {
 async function logout(e) {
   const btn = e.currentTarget, epoch = state.epoch;
   if (modal.pending) return;
-  cli.close();
   poller.stop();
   openModal('退出登录', '', '', btn);
   const outcome = await modal.runPending((_, task) => api.logout({ signal: task.signal }),
@@ -405,10 +394,9 @@ function resetScope() {
   state.scope = null;
   if (s) $('#toast-region').replaceChildren();
   modal.forceClose();
-  cli.reset();
   for (const id of ['portal-content', 'portal-budgets', 'portal-history', 'pu-summary', 'pu-trend',
     'pu-breakdown', 'pu-sub', 'check-result', 'snapshot-result']) $('#' + id).replaceChildren();
-  for (const id of ['portal-usage', 'portal-budgets', 'portal-history', 'cli-root']) $('#' + id).hidden = true;
+  for (const id of ['portal-usage', 'portal-budgets', 'portal-history']) $('#' + id).hidden = true;
   $('#btn-portal-refresh').disabled = false;
 }
 
@@ -616,8 +604,7 @@ function render(snapshot = false) {
     state.scope = { ...scope, controller: new AbortController(), report: createReportLoader(),
       history: createLatestRequest(), offset: 0, days: 30, by: 'device',
       reportAt: 0, switches: new Map() };
-    cli.setTenant(tenant.id);
-    $('#cli-root').hidden = $('#portal-usage').hidden = false;
+    $('#portal-usage').hidden = false;
     loadUsage(state.scope);
   }
   const s = state.scope;

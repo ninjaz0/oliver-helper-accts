@@ -98,145 +98,6 @@ func waitUntil(t *testing.T, timeout time.Duration, desc string, fn func() bool)
 	t.Fatalf("timed out waiting for: %s", desc)
 }
 
-func TestLocalIPCEnrollRenewAndRestore(t *testing.T) {
-	key := make([]byte, 32)
-	_, _ = rand.Read(key)
-	v, _ := vault.New(key)
-	st, err := store.Open(filepath.Join(t.TempDir(), "ipc.db"), v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
-	oa := oauth.NewClient()
-	defer oa.CloseIdleConnections()
-	h := hub.New()
-	coord := scheduler.New(st, oa, h, scheduler.DefaultConfig())
-	srv := server.New(st, oa, coord, h, server.Config{AdminKey: "admin-key-ipc-12345678901234567890"})
-
-	agentTS := httptest.NewUnstartedServer(srv.AgentHandler())
-	agentTS.TLS = server.AgentTLSConfig()
-	agentTS.StartTLS()
-	defer agentTS.Close()
-
-	caPath := writeCertPEM(t, agentTS)
-
-	tenID, _ := st.CreateTenant(store.TenantInput{Username: store.NewID("u"), Password: "password-123456", Name: "IPC租户", MaxDevices: 5, MaxSharedGrants: 5, MaxLeases: 2}, "platform")
-	code, _, _ := st.CreateEnrollmentCode(tenID, "", "platform")
-
-	// Keep socket path short (macOS sun_path max 104 bytes).
-	baseDir, err := os.MkdirTemp("/tmp", "accts-ipc-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(baseDir) })
-
-	stateDir := filepath.Join(baseDir, "st")
-	codexHome := filepath.Join(baseDir, "cx")
-	if err := os.MkdirAll(codexHome, 0700); err != nil {
-		t.Fatal(err)
-	}
-	personalAuth := `{"auth_mode":"chatgpt","tokens":{"access_token":"personal_at_001","refresh_token":"personal_rt_001","account_id":"cg-personal"}}`
-	if err := os.WriteFile(filepath.Join(codexHome, "auth.json"), []byte(personalAuth), 0600); err != nil {
-		t.Fatal(err)
-	}
-	sockPath := filepath.Join(stateDir, "agent.sock")
-
-	ipcSrv, err := agent.NewLocalIPCServer(stateDir, "", sockPath, []string{codexHome})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- ipcSrv.Serve(ctx) }()
-	defer func() {
-		cancel()
-		<-done
-	}()
-
-	cl := dialIPC(t, sockPath)
-
-	// 1. Verify 0600 socket permissions.
-	info, err := os.Stat(sockPath)
-	if err != nil || info.Mode().Perm() != 0600 {
-		t.Fatalf("expected 0600 socket perms, got err=%v perm=%04o", err, info.Mode().Perm())
-	}
-
-	// 2. Reject plaintext http:// during enroll.
-	ok, _, errMsg := cl.call(t, "enroll", map[string]any{
-		"serverUrl": "http://example.com:8788",
-		"name":      "BadURL",
-		"code":      code,
-	})
-	if ok || errMsg == "" {
-		t.Fatalf("expected enroll to reject plaintext http://, got ok=%v err=%q", ok, errMsg)
-	}
-
-	// 3. Real mTLS enroll over IPC.
-	ok, data, errMsg := cl.call(t, "enroll", map[string]any{
-		"serverUrl": agentTS.URL,
-		"caPath":    caPath,
-		"name":      "IPC-MacBook",
-		"code":      code,
-	})
-	if !ok {
-		t.Fatalf("enroll failed: %s", errMsg)
-	}
-	var snap agent.LocalSnapshot
-	if err := json.Unmarshal(data, &snap); err != nil || !snap.Enrolled || snap.Config.DeviceID == "" {
-		t.Fatalf("unexpected enroll snapshot: %+v err=%v", snap, err)
-	}
-	ok, diagRaw, errMsg := cl.call(t, "export_diagnostics", nil)
-	if !ok {
-		t.Fatalf("export_diagnostics failed: %s", errMsg)
-	}
-	if strings.Contains(string(diagRaw), "PRIVATE KEY") || strings.Contains(string(diagRaw), "lastRtHash") {
-		t.Fatalf("CRITICAL: export_diagnostics leaked sensitive credential or hash: %s", string(diagRaw))
-	}
-
-	// 4. Renew the certificate via IPC and check its new fingerprint.
-	oldFP := snap.Identity.Fingerprint
-	ok, renewRaw, errMsg := cl.call(t, "renew_cert", nil)
-	if !ok {
-		t.Fatalf("renew_cert failed: %s", errMsg)
-	}
-	var renewResp struct {
-		Fingerprint string `json:"fingerprint"`
-	}
-	_ = json.Unmarshal(renewRaw, &renewResp)
-	if renewResp.Fingerprint == "" || renewResp.Fingerprint == oldFP {
-		t.Fatalf("expected new fingerprint after renew_cert, got %q (old %q)", renewResp.Fingerprint, oldFP)
-	}
-
-	// 5. Restore without active managed grant is a safe no-op preserving personal auth.json.
-	ok, restoreRaw, errMsg := cl.call(t, "restore_personal", nil)
-	if !ok {
-		t.Fatalf("restore_personal failed: %s", errMsg)
-	}
-	var restoreResp struct {
-		Restored bool `json:"restored"`
-	}
-	_ = json.Unmarshal(restoreRaw, &restoreResp)
-	if restoreResp.Restored {
-		t.Fatal("expected restored=false when no managed marker exists")
-	}
-	gotAuth2, _ := os.ReadFile(filepath.Join(codexHome, "auth.json"))
-	if string(gotAuth2) != personalAuth {
-		t.Fatalf("personal auth.json modified on markerless restore: %q", string(gotAuth2))
-	}
-
-	// 6. Reset identity archives device.pem and transitions to unenrolled.
-	ok, resetRaw, errMsg := cl.call(t, "reset_identity", nil)
-	if !ok {
-		t.Fatalf("reset_identity failed: %s", errMsg)
-	}
-	var resetSnap agent.LocalSnapshot
-	_ = json.Unmarshal(resetRaw, &resetSnap)
-	if resetSnap.Enrolled || resetSnap.ConnectionState != "unenrolled" {
-		t.Fatalf("expected unenrolled after reset_identity, got %+v", resetSnap)
-	}
-}
-
 func TestLocalIPCPersonalWorkspaceSwitching(t *testing.T) {
 	now := time.Now()
 	baseDir, err := os.MkdirTemp("/tmp", "accts-multi-*")
@@ -257,7 +118,7 @@ func TestLocalIPCPersonalWorkspaceSwitching(t *testing.T) {
 		t.Fatal(err)
 	}
 	sockPath := filepath.Join(stateDir, "agent.sock")
-	ipcSrv, err := agent.NewLocalIPCServer(stateDir, "", sockPath, []string{codexHome})
+	ipcSrv, err := agent.NewLocalIPCServer(stateDir, sockPath, []string{codexHome})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,7 +243,7 @@ func TestLocalIPCPasswordLoginAndLogout(t *testing.T) {
 	_ = os.MkdirAll(codexHome, 0700)
 	sockPath := filepath.Join(stateDir, "agent.sock")
 
-	ipcSrv, err := agent.NewLocalIPCServer(stateDir, "", sockPath, []string{codexHome})
+	ipcSrv, err := agent.NewLocalIPCServer(stateDir, sockPath, []string{codexHome})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -568,7 +429,7 @@ func TestLocalIPCAutomaticPersonalDetection(t *testing.T) {
 	bakPath := legacyBakPath(stateDir, codexHome)
 	writeFile0600(t, bakPath, personalAuthJSON("old@example.com", "ws-old", "usr-old", "personal_rt_old_v1"))
 
-	ipcSrv, err := agent.NewLocalIPCServer(stateDir, "", sockPath, []string{codexHome})
+	ipcSrv, err := agent.NewLocalIPCServer(stateDir, sockPath, []string{codexHome})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -713,7 +574,7 @@ func TestLocalIPCStartupAutoSaveWhenEnrolled(t *testing.T) {
 	writeFile0600(t, legacyBakPath(stateDir, codexHome), oldBak)
 	writeFile0600(t, authPath, personalAuthJSON("me@example.com", "ws-me", "usr-me", "personal_rt_me_live"))
 
-	ipcSrv, err := agent.NewLocalIPCServer(stateDir, "", sockPath, []string{codexHome})
+	ipcSrv, err := agent.NewLocalIPCServer(stateDir, sockPath, []string{codexHome})
 	if err != nil {
 		t.Fatal(err)
 	}

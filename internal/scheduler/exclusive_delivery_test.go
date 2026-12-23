@@ -60,6 +60,9 @@ func TestExclusiveDeliveryFollowsTwoDevices(t *testing.T) {
 		}
 		for _, ch := range chans {
 			m := waitPush(t, ch, id)
+			for m.Generation < gen {
+				m = waitPush(t, ch, id)
+			}
 			if m.Mode != "share" || m.AccessToken != at || m.Generation != gen || m.RefreshToken != vault.PlaceholderRefreshToken {
 				t.Fatal("unexpected delivery")
 			}
@@ -77,6 +80,11 @@ func TestExclusiveDeliveryFollowsTwoDevices(t *testing.T) {
 		}
 	}
 	a := add("one", 1)
+	for _, d := range []string{first, second} {
+		if ok, err := f.host(d); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+	}
 	assertPush(a, "one", 1)
 	b := add("two", 2)
 	quiet := func(ch chan hub.ServerMessage) {

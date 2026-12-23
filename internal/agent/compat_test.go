@@ -9,57 +9,9 @@ import (
 	"time"
 )
 
-func TestCheckCompatReadOnly(t *testing.T) {
-	root := t.TempDir()
-	dir := filepath.Join(root, "state")
-	home := filepath.Join(root, "home")
-	check := func(ok bool) {
-		t.Helper()
-		h, err := CheckCompat(dir, []string{home}, 2, SnapshotSchemaVersion)
-		if (err == nil) != ok || h.Compatible != ok || h.Build == "" {
-			t.Fatalf("hello=%+v err=%v", h, err)
-		}
-	}
-	check(true)
-	if _, err := os.Stat(dir); !os.IsNotExist(err) {
-		t.Fatal("created state")
-	}
-	if _, err := CheckCompat(dir, []string{home}, 1, SnapshotSchemaVersion); err == nil {
-		t.Fatal("incompatible protocol")
-	}
-	if _, err := CheckCompat(dir, []string{home}, 2, 0); err == nil {
-		t.Fatal("missing schemaVersion")
-	}
-	if err := os.Mkdir(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(home, 0700); err != nil {
-		t.Fatal(err)
-	}
-	marker := filepath.Join(home, managedMarkerFile)
-	if err := os.WriteFile(marker, []byte(`{"managed_by":"oliver-accts","phase":"managed"}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	check(true)
-	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
-		t.Fatal("created lifecycle files")
-	}
-	for _, path := range []string{marker, filepath.Join(dir, "lifecycle.json"), filepath.Join(dir, "ui-config.json"), filepath.Join(dir, "offline-park.json"), filepath.Join(dir, "pending-upload.json")} {
-		if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		check(false)
-		if raw, _ := os.ReadFile(path); string(raw) != "{" {
-			t.Fatal("changed file")
-		}
-		if err := os.Remove(path); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
 func TestStoppedLaunchDoesNotServe(t *testing.T) {
 	dir, home := t.TempDir(), t.TempDir()
-	c, err := NewCore(dir, "", []string{home})
+	c, err := NewCore(dir, []string{home})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,32 +36,6 @@ func TestSocketFallback(t *testing.T) {
 	p := DefaultSocketPath(dir)
 	if filepath.Dir(p) != filepath.Clean(os.TempDir()) || !strings.HasPrefix(filepath.Base(p), "oliver-accts-") || p == DefaultSocketPath(dir+"x") {
 		t.Fatal(p)
-	}
-}
-
-func TestCLIRefusesUnfinishedUpdate(t *testing.T) {
-	old := Build
-	defer func() { Build = old }()
-	Build = "650" // neither of the two programs of the update
-	for _, phase := range []string{UpdatePrepared, UpdateReady, UpdateUndo, "invalid"} {
-		t.Run(phase, func(t *testing.T) {
-			c, home := newTestCore(t)
-			record := testRecord(filepath.Join(c.stateDir, "test.app"), phase)
-			if err := record.Save(c.stateDir); err != nil {
-				t.Fatal(err)
-			}
-			if _, release, err := LockCLI(c.stateDir, "", []string{home}); err == nil {
-				release()
-				t.Fatal("admitted CLI during update")
-			}
-			wantAbsent(t, filepath.Join(c.stateDir, "lifecycle.json"))
-			wantAbsent(t, filepath.Join(home, ".accts-home.lock"))
-			release, err := AcquireStateLock(c.stateDir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			release()
-		})
 	}
 }
 
@@ -165,7 +91,7 @@ func TestDisconnectedInvalidStateIsReadOnly(t *testing.T) {
 	for _, file := range []string{"ui-config.json", "lifecycle.json"} {
 		dir := t.TempDir()
 		writeTestFile(t, filepath.Join(dir, file), "{")
-		if !InspectLocal(dir, "", []string{t.TempDir()}).View.Lifecycle.ReadOnly {
+		if !InspectLocal(dir, []string{t.TempDir()}).View.Lifecycle.ReadOnly {
 			t.Errorf("invalid %s not read-only", file)
 		}
 	}
@@ -176,10 +102,7 @@ func TestIncompatibleStashIsPreserved(t *testing.T) {
 		c, home := newTestCore(t)
 		writeTestFile(t, c.personalStash.path, raw)
 		writeTestFile(t, filepath.Join(home, "auth.json"), string(personalAuthJSON(t, "local@test", "ws", "at", "rt")))
-		if _, err := CheckCompat(c.stateDir, []string{home}, 2, SnapshotSchemaVersion); err == nil {
-			t.Error("incompatible stash accepted by update check")
-		}
-		if !InspectLocal(c.stateDir, "", []string{home}).View.Lifecycle.ReadOnly {
+		if !InspectLocal(c.stateDir, []string{home}).View.Lifecycle.ReadOnly {
 			t.Error("disconnected UI allowed writes")
 		}
 		stop := startCore(t, c)

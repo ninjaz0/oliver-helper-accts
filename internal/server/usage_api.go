@@ -366,7 +366,7 @@ func (s *Server) customerAccounts(tenant string) (map[string]store.UsageAccountD
 	if tenant == "" {
 		return nil, store.ErrForbidden
 	}
-	snap, err := s.store.BuildSnapshot("tenant", tenant, "", nil)
+	snap, err := s.store.BuildSnapshot("tenant", tenant, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -503,7 +503,7 @@ func (s *Server) handleUsageDevices(w http.ResponseWriter, r *http.Request, a au
 		return
 	}
 	// The ledger retains the last device report even after revocation.
-	snap, err := s.store.BuildSnapshot(a.role, a.tenantID, "", nil)
+	snap, err := s.store.BuildSnapshot(a.role, a.tenantID, nil)
 	if err != nil {
 		writeStoreErr(w, err)
 		return

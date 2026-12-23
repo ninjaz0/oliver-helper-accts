@@ -372,7 +372,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			status = res.StatusCode
 		}
 		revoked := errors.Is(err, errDeviceRevoked) || websocket.CloseStatus(err) == hub.CloseCodeDeviceRevoked
-		cert := status == 401 || status == 403 || websocket.CloseStatus(err) == hub.CloseCodeCertExpired || revoked
+		denied := status == 401 || status == 403 || revoked
 		c.lifeMu.Lock()
 		c.cancelStream = nil
 		if c.life.Epoch != epoch {
@@ -396,12 +396,9 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			err = errors.New(oldServer)
 			terminal = true
 		}
-		if cert {
+		if denied {
 			terminal = true
-			err = certExpiredError()
-			if status == 403 || status == 401 {
-				err = errAccessDenied
-			}
+			err = errAccessDenied
 			if revoked {
 				err = errDeviceRevoked
 				c.mu.Lock()
@@ -458,7 +455,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 				c.queueReturn(d.CurrentState(), "user_return")
 				c.life.TargetGrant = nil
 			}
-			if errors.Is(err, errVerdict) && len(c.life.Conflicts) == 0 || cert || budgetStop {
+			if errors.Is(err, errVerdict) && len(c.life.Conflicts) == 0 || denied || budgetStop {
 				c.life.TargetGrant = nil
 			}
 			// An outdated server says nothing about the grant.
@@ -480,7 +477,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			}
 			if restored {
 				d.emit(DaemonEvent{Kind: "revoked", Detail: errDeviceRevoked.Error()})
-			} else if cert && !revoked {
+			} else if denied {
 				d.emit(DaemonEvent{Kind: "cert_expired"})
 			}
 			return err

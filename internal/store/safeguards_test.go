@@ -211,28 +211,6 @@ func TestScopedHistoryAndVersionedReport(t *testing.T) {
 	}
 }
 
-func TestDeviceCertValidityFollowsPin(t *testing.T) {
-	f := newPoolFixture(t)
-	d := f.device(f.tenant("certs"))
-	if err := f.st.RecordDeviceCertValidity(d, "fp-pool-1", f.now.Unix(), f.unix(time.Hour)); err != nil {
-		t.Fatal(err)
-	}
-	snap, err := f.st.BuildSnapshot("platform", "", "", nil)
-	if err != nil || snap.Devices[0].CertExpiresAt != FormatTime(f.unix(time.Hour)) {
-		t.Fatal(err)
-	}
-	if err = f.st.RenewDeviceCert(d, "fp-pool-1", "next"); err != nil {
-		t.Fatal(err)
-	}
-	if err = f.st.RecordDeviceCertValidity(d, "fp-pool-1", 1, 2); !errors.Is(err, ErrNotFound) {
-		t.Fatal(err)
-	}
-	dev, err := f.st.LookupActiveDeviceByCert("next")
-	if err != nil || dev.CertExpiresAt != 0 || dev.CertIssuedAt != 0 {
-		t.Fatal(err)
-	}
-}
-
 func TestAdminSensitiveChangesHaveSeparateAuditEntries(t *testing.T) {
 	f := newPoolFixture(t)
 	id := f.tenant("operator")

@@ -27,9 +27,6 @@ type proxySettings struct {
 	BypassLocal        bool // <local> / ExcludeSimpleHostnames: names without a dot
 }
 
-func (p proxySettings) pacOnly() bool { return p.PAC && p.HTTP == "" && p.HTTPS == "" && p.SOCKS == "" }
-func PACOnly() bool                   { return cachedSystemProxy().pacOnly() }
-
 type proxyEnv struct{ all, noProxy string }
 
 func readProxyEnv() proxyEnv {

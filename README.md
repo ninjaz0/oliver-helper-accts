@@ -34,7 +34,7 @@ Go 全栈的 ChatGPT / Codex 登录态分发系统（服务端 Control Plane + �
 - **[添加与重新授权账号](docs/account-authorization/README.md)** 支持授权链接（默认，手动打开并回填完整 1455 地址）或设备码。独享账号沿用原资料与有效期，号池另可导入 `auth.json` / sub2api JSON，支持强制刷新和去重。管理员登出会使尚未保存的授权失效。
 - **安全与个人凭据保护**：
   - AES-256-GCM 凭据保险库（AAD 绑定 `account_id`，启动强制主密钥一致性自检，已有数据库时严禁静默生成新密钥）。
-  - 支持 TLS 1.3 的控制面与独立 mTLS 设备证书网关（永久吊销证书指纹表 `revoked_certs`、支持到期前 `renew` 证书轮换、自定义 WS 关闭码 `4001/4002/4003/4004`）。
+  - 控制面支持 TLS 1.3。设备用账号密码登录后得到自己的登录凭证，吊销后立即失效。
   - 崩溃安全的个人凭据暂存与幂等恢复：无有效 `oliver-accts` marker 或 `grantId`/账号身份不匹配时严禁删除用户原有 `auth.json`，首次备份后绝不覆写，归还或 `wipe` 时无损恢复。
 
 ## 编译
@@ -42,27 +42,21 @@ Go 全栈的 ChatGPT / Codex 登录态分发系统（服务端 Control Plane + �
 ```sh
 # 服务端（已内嵌 web/ 管理控制台与客户门户，写入版本和提交号）
 cmd/accts-server/build.sh
-
-# 客户端 Agent（本机平台）
-go build -o bin/accts-agent ./cmd/accts-agent
-
-# 跨平台编译客户端 Agent
-GOOS=linux   GOARCH=amd64 go build -o bin/accts-agent-linux-amd64 ./cmd/accts-agent
-GOOS=windows GOARCH=amd64 go build -o bin/accts-agent-windows-amd64.exe ./cmd/accts-agent
 ```
+
+桌面客户端见[桌面客户端](#桌面客户端)。`accts-agent` 是 Mac 应用内置的后台程序，随应用一起构建，不单独使用。
 
 ## 快速开始
 
 ### 1. 启动服务端 Control Plane
 
 ```sh
-./bin/accts-server -listen 127.0.0.1:8787 -agent-listen 127.0.0.1:8788 -data data
+./bin/accts-server -listen 127.0.0.1:8787 -data data
 ```
 
 - 首次运行会自动创建 `0700` 私有目录 `data/`，并生成：
   - `data/admin.key`：平台管理密钥（`0600`，也可通过环境变量 `ACCTS_ADMIN_KEY` 指定）。
   - `data/master.key`：AES-256-GCM Token 保险库主密钥（`0600`，也可通过环境变量 `ACCTS_MASTER_KEY` 提供）。**注意**：已有 `data/accts.db` 时若缺失或错配主密钥，服务将直接拒绝启动以防数据损坏。
-  - `data/agent-server.crt` / `data/agent-server.key`：本机监听自动生成的 TLS 1.3 自签证书（公网部署请传入正式 `-cert` 与 `-key`）。
 - 浏览器访问：
   - **用户门户**：`http://127.0.0.1:8787/`
   - **管理控制台**：`http://127.0.0.1:8787/admin/`（管理密钥，或勾选「同时具备平台管理员权限」的账号密码登录；管理员在 `/` 登录后自动进入控制台）
@@ -71,42 +65,12 @@ GOOS=windows GOARCH=amd64 go build -o bin/accts-agent-windows-amd64.exe ./cmd/ac
 #### 自部署
 
 - 主站 `-listen` 提供网页、API、下载以及桌面端的 HTTPS/WSS 连接。非回环监听必须同时指定 `-cert` 和 `-key`。由反向代理终止 HTTPS 时，可让主站只监听回环 HTTP，启用 `-trust-proxy`，限制后端仅代理可达。代理应支持 WebSocket 升级，覆盖 `X-Forwarded-Proto`，正确设置客户端 IP 转发头。
-- 命令行设备证书登记使用独立的 `-agent-listen`（默认 `127.0.0.1:8788`）。外部设备需能直接连接或经 TCP 透传到该 mTLS 网关。非回环监听同样需要证书和私钥。用 `-agent-public-url https://accts.example.com:8788` 设置网页登记命令中的地址，该选项不改变监听地址。只用主站桌面登录时可用 `-agent-listen=""` 关闭专用网关。
+- `-agent-listen` 和 `-agent-public-url` 从 0.7.0 起不再起作用，可以从启动参数里去掉。留着不影响启动。
 - `GET /healthz` 的 HTTP 状态反映主库是否可用。监控用量采集时还应检查 `usageEnabled`、`usageHealthy` 和 `usageError`。
 
-### 2. 在客户端电脑登记并运行 Agent
+### 2. 在客户端电脑登录
 
-1. 创建租户后，在用户门户或管理台的「设备」页展开「命令行设备登记（高级）」。管理台先选择用户。生成的注册码一次有效，10 分钟到期。未配置外部 HTTPS 入口时仍可生成注册码，网页会说明无法复制命令的原因。
-2. 在目标电脑执行登记。命令和注册码分开复制，按提示从标准输入提供注册码，避免用 `-code` 将它留在命令历史中。服务端明确拒绝（例如注册码错误）时可直接更正后重试。登记结果未确认时会保留证书，请先核对绑定。已有身份的目录不能直接重复登记。
-
-```sh
-# 生产环境（服务端使用受信任证书时无需 -ca，回车后粘贴注册码）
-./accts-agent -server 'https://accts.example.com:8788' -name '研发工作站' enroll
-
-# 本地测试（使用自动生成的自签证书）
-./accts-agent -server 'https://127.0.0.1:8788' -ca 'data/agent-server.crt' -name '本机测试' enroll
-```
-
-3. 使用登记时相同的服务地址和 CA 启动。以下示例沿用本机测试配置。
-
-```sh
-./accts-agent run -server https://127.0.0.1:8788 -ca data/agent-server.crt
-```
-
-4. `run` 使用 V1，不启动 V2 用量采集。正常退出时尝试暂清托管登录，独占登录保留在私有暂存区。维护前先停止正在使用同一状态目录的进程。持有旧租约时，退出或本机恢复后仍可能需要向云端归还。
-
-| 命令 | 用途 |
-| --- | --- |
-| `status` | 输出本机 JSON 快照。`writePending`、`cleanupPending` 为 `true` 表示上次写入或清理未完成，重新执行 `run` 或 `restore` 会先续做。指定 `-server` 时另查远端，应用信息取缓存 |
-| `return` | 按原绑定发起或继续归还，确认本机清理及云端归还后才成功。结果未确认时可重试 |
-| `restore` | 离线停止托管，核对文件归属并尝试恢复原登录，保留待归还事项。托管期间自行登录的账号会保留。无法确认是否为独占授权的登录也会保留，但不会向云端确认清理。本机已没有可归还的独占登录时会提示联系管理员，并结束相应的待归还事项 |
-| `renew -server <地址>` | 在证书到期前手动轮换设备证书。过期后无法续期，需保留数据目录，联系管理员核实设备后重新登记 |
-| `serve-local` | 启动桌面后台服务，默认 `-mode background`，会话模式需要父进程握手 |
-| `inspect-local`、`inspect-cloud` | 分别读取本机快照和原绑定目标的云端快照 |
-| `check-compat` | 检查本机状态能否由这个版本接管 |
-| `version`、`help` | 查看版本或命令帮助 |
-
-选项可放在子命令前后。`enroll`、`run`、`renew` 必须指定 `-server`。自签证书用 `-ca` 指定信任文件。可用 `-state-dir` 选择状态目录，多个登录目录用逗号分隔的 `-codex-home` 或重复的 `-codex-home-path`，两种写法不能混用。`enroll`、`return`、`restore`、`renew` 支持 `-json`，成功和失败使用同一结构。退出码 0 表示执行成功，1 表示执行或输出失败，2 表示命令或参数解析失败。错误写入标准错误。
+安装桌面客户端，用账号和密码登录。0.7.0 起没有命令行版，用它登记的设备升级后标为已停用。
 
 ## 测试与验证
 

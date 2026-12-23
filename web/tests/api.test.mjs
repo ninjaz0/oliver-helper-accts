@@ -37,7 +37,6 @@ test('wave 2 routes preserve scope, encode IDs and keep transport options out of
   await api.listSwapRequests({ tenantId: 'x' });
   await api.listAuditLogs({ offset: 1 });
   await api.listReports({ limit: 3 });
-  await api.createRegistrationCode({ tenantId: 'x' });
   await api.releaseGrant('g', { expectedStatus: 'standby', timeoutMs: 500 });
   await api.releaseGrant('b', { force: true, timeoutMs: 500 });
   await api.rotateGrant('g', '', { expectedStatus: 'standby' });
@@ -54,7 +53,6 @@ test('wave 2 routes preserve scope, encode IDs and keep transport options out of
     ['GET', '/api/swap-requests?tenantId=x', undefined],
     ['GET', '/api/audit-logs?offset=1', undefined],
     ['GET', '/api/reports?limit=3', undefined],
-    ['POST', '/api/codes', { tenantId: 'x' }],
     ['POST', '/api/grants/g/release', { expectedStatus: 'standby', force: false }],
     ['POST', '/api/grants/b/release', { force: true }],
     ['POST', '/api/grants/g/rotate', { targetAccountId: '', expectedStatus: 'standby' }],

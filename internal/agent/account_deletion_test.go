@@ -61,7 +61,7 @@ func TestTerminalLeaseDesktopCleanup(t *testing.T) {
 			var core *agent.Core
 			start := func() {
 				t.Helper()
-				core, err = agent.NewCore(dir, "", []string{home})
+				core, err = agent.NewCore(dir, []string{home})
 				check(err)
 				core.HostMode = "background"
 				core.DesktopRunning = func() bool { return false }

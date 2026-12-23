@@ -356,7 +356,7 @@ func egressUnavailable(w http.ResponseWriter, r *http.Request, what string, err 
 
 // handleEgressSession starts a session or renews its tickets.
 func (s *Server) handleEgressSession(w http.ResponseWriter, r *http.Request) {
-	dev, _, ok := s.requireDevice(w, r)
+	dev, ok := s.requireDevice(w, r)
 	if !ok {
 		return
 	}
@@ -402,7 +402,7 @@ func (s *Server) handleEgressSession(w http.ResponseWriter, r *http.Request) {
 
 // handleEgressEnd is sent when the app exits while the user stays signed in.
 func (s *Server) handleEgressEnd(w http.ResponseWriter, r *http.Request) {
-	dev, _, ok := s.requireDevice(w, r)
+	dev, ok := s.requireDevice(w, r)
 	if !ok {
 		return
 	}

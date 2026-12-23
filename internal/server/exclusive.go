@@ -188,7 +188,7 @@ func (s *Server) isExclusiveDevice(d store.Device) bool {
 }
 
 func (s *Server) handleAgentExclusive(w http.ResponseWriter, r *http.Request) {
-	d, _, ok := s.requireDeviceWithStatus(w, r, http.StatusForbidden)
+	d, ok := s.requireDeviceWithStatus(w, r, http.StatusForbidden)
 	if !ok {
 		return
 	}
@@ -234,7 +234,7 @@ func (s *Server) handleAgentExclusive(w http.ResponseWriter, r *http.Request) {
 // agentExclusiveCard authenticates the device and reads the card it names.
 // The store checks ownership again in the transaction that reads the card.
 func (s *Server) agentExclusiveCard(w http.ResponseWriter, r *http.Request, dst any, id *string) (store.Device, bool) {
-	d, _, ok := s.requireDeviceWithStatus(w, r, http.StatusForbidden)
+	d, ok := s.requireDeviceWithStatus(w, r, http.StatusForbidden)
 	if !ok || !decodeStrictJSON(w, r, dst, "请选择独享账号") {
 		return d, false
 	}

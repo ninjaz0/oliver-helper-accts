@@ -109,7 +109,7 @@ flowchart TB
     end
 
     subgraph Server["服务端 Control Plane (cmd/accts-server)"]
-        Gateway["Agent Gateway (mTLS / Bearer)"] -->|"1. 批量校验 Grant 归属 (立即释放)"| MainDB["data/accts.db (MaxOpenConns=1)"]
+        Gateway["Agent Gateway (Bearer)"] -->|"1. 批量校验 Grant 归属 (立即释放)"| MainDB["data/accts.db (MaxOpenConns=1)"]
         Gateway -->|"2. 短事务幂等入库 + 聚合"| UsageDB["data/usage.db (独立连接)"]
         Health["scheduler/health.go (/wham/usage)"] -.->|"非阻塞有界 channel (零额外请求)"| QuotaWriter["异步写 account_quota_hourly"]
         QuotaWriter -.-> UsageDB
@@ -238,9 +238,9 @@ internal/
 
 | 接口 | 认证 | 说明 |
 |---|---|---|
-| `GET /agent/v1/usage/config` | mTLS / Bearer | 返回 `{ enabled, keyVersion, dedupKey, acceptWindowSeconds: 3888000, maxBatchEvents: 100, minIntervalSeconds: 30 }` |
-| `POST /agent/v1/usage/batches` | mTLS / Bearer | 请求体上限 `128 KiB`，单批最多 `100` 条事件、最多 `8` 个不同 `grantId`（P0 不启用 gzip 避开解压炸弹）。服务端从认证上下文推导 `tenant_id`/`device_id`，从 `accts.db` 查询授权和额度覆盖记录，校验归属与 `starts_at <= ts <= coalesce(nullif(closed_at, 0), ends_at) + 120s`（已关闭以实际关闭时间为准，两者为零表示永久授权），返回 `accepted, duplicate, rejected, staleKey, keyVersion` 及可选 `deferred`。时钟超前不超过 5 分钟的 A 模式高可信事件暂缓入账，保留原 EID 重试 |
-| `POST /agent/v1/usage/status` | mTLS / Bearer | 上报设备采集状态与粗粒度健康指标（`active`、`partial`、`paused_by_server`、`degraded`、`unsupported`、`covered_seconds_24h`、`gap_not_managed_min`、`gap_agent_down_min`、`oversize_lines`、`unknown_format`、`dropped_outbox`），客户端通常每 5 分钟或状态变化时上报，服务端每台设备每 10 分钟限 12 次 |
+| `GET /agent/v1/usage/config` | Bearer | 返回 `{ enabled, keyVersion, dedupKey, acceptWindowSeconds: 3888000, maxBatchEvents: 100, minIntervalSeconds: 30 }` |
+| `POST /agent/v1/usage/batches` | Bearer | 请求体上限 `128 KiB`，单批最多 `100` 条事件、最多 `8` 个不同 `grantId`（P0 不启用 gzip 避开解压炸弹）。服务端从认证上下文推导 `tenant_id`/`device_id`，从 `accts.db` 查询授权和额度覆盖记录，校验归属与 `starts_at <= ts <= coalesce(nullif(closed_at, 0), ends_at) + 120s`（已关闭以实际关闭时间为准，两者为零表示永久授权），返回 `accepted, duplicate, rejected, staleKey, keyVersion` 及可选 `deferred`。时钟超前不超过 5 分钟的 A 模式高可信事件暂缓入账，保留原 EID 重试 |
+| `POST /agent/v1/usage/status` | Bearer | 上报设备采集状态与粗粒度健康指标（`active`、`partial`、`paused_by_server`、`degraded`、`unsupported`、`covered_seconds_24h`、`gap_not_managed_min`、`gap_agent_down_min`、`oversize_lines`、`unknown_format`、`dropped_outbox`），客户端通常每 5 分钟或状态变化时上报，服务端每台设备每 10 分钟限 12 次 |
 
 ### 7.2 Web 管理控制台与用户门户接口（严格遵守零构建 + CSP 契约）
 

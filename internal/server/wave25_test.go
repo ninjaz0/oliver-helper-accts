@@ -149,7 +149,7 @@ func TestImportRepeatedAfterLostReply(t *testing.T) {
 		t.Fatal(again)
 	}
 	var imports int
-	snap, err := e.store.BuildSnapshot("platform", "", "", nil)
+	snap, err := e.store.BuildSnapshot("platform", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +188,7 @@ func TestImportStopsWhenAReceiptIsLost(t *testing.T) {
 			t.Fatalf("item %d: %v, want %s", i, status, want)
 		}
 	}
-	snap, err := e.store.BuildSnapshot("platform", "", "", nil)
+	snap, err := e.store.BuildSnapshot("platform", "", nil)
 	if err != nil || len(snap.Accounts) != 2 {
 		t.Fatal("imported after the receipt was lost", len(snap.Accounts), err)
 	}

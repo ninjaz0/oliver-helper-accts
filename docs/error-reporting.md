@@ -175,7 +175,7 @@ CREATE INDEX IF NOT EXISTS idx_server_errors_last ON server_errors(last_seen DES
 
 - 组装内容：`export_diagnostics` 结构 + `agent.log` 尾部（最近 ≤ 384 KB，按行截断）+ 选中的崩溃栈 + UI 传入的 `uiErrors`/`shellLogs`（桌面壳日志尾部，≤ 128 KB）。
 - 隐私保护包括在预览前脱敏、按编码后的实际体积裁剪附件。未勾选附带日志时不添加后台诊断、日志和界面错误。请核对预览，避免在自由文本中输入敏感信息。
-- 设备身份有效时认证上报。未登录、证书过期或设备已吊销时以未验证身份发送，不附后台诊断和后台日志。单次请求超时 30 秒。
+- 设备身份有效时认证上报。未登录、登录过期或设备已吊销时以未验证身份发送，不附后台诊断和后台日志。单次请求超时 30 秒。
 - 服务器拒绝认证时保留未发送的崩溃记录。已认证的预览和待发报告不会自动转成未验证报告。
 - 暂时无法发送时写入 `<state-dir>/reports/outbox/<clientReportId>.json`（`0600`）。所有身份合计最多 20 条，满时保留原队列并提示本次未保存。Core 启动、连接成功及每 30 分钟重试。限流、明确拒收等错误直接提示，不作为离线成功。
 - 队列重试沿用原目标和身份。目标未确认时保留，身份不符超过 7 天后记为 `expired`。结案先写回执再移除待发项，发出 `report_sent` 或 `report_failed`，附 `clientReportId, status, id`。`reports/receipts.json` 只存摘要，每个目标保留最近 20 条，读写时清理超过 7 天的回执。

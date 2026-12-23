@@ -56,8 +56,10 @@ func TestDeletionAPIPreviewConfirmCleanupAndReplay(t *testing.T) {
 		t.Fatal("stale preview deleted account")
 	}
 	ch := make(chan hub.ServerMessage, 8)
-	conn := f.hub.Register(f.device.ID, ch, func() {})
+	conn := f.hub.Register(f.device.ID, ch, nil, func() {})
 	defer f.hub.Unregister(f.device.ID, conn)
+	f.hub.Activate(f.device.ID, conn, hub.ServerMessage{Type: "activated", GrantID: g.ID, DeviceSeq: g.DeviceSeq})
+	<-ch
 	cancelled := false
 	f.flows.byID["old"] = &loginFlow{id: "old", method: deviceMethod, status: "pending", target: loginTarget{reauthID: a.ID}, cancel: func() { cancelled = true }}
 	f.flows.byID["completing"] = &loginFlow{id: "completing", method: linkMethod, status: "completing", target: loginTarget{reauthID: a.ID}}

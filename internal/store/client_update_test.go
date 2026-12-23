@@ -75,7 +75,7 @@ func TestClientUpdateDecisions(t *testing.T) {
 		return id
 	}
 	first := device(tenants[0], "first")
-	if err := s.SawClient(first, 700, "darwin-arm64", true); err != nil {
+	if err := s.SawClient(first, 700, "darwin-arm64"); err != nil {
 		t.Fatal(err)
 	}
 	if held, err := s.ReportClientUpdate(first, "updated", 700, 710, ""); err != nil || held {
@@ -123,7 +123,7 @@ func TestClientUpdateDecisions(t *testing.T) {
 		t.Fatal(len(rows), err)
 	}
 	for _, r := range rows {
-		if r.DeviceID == first && (r.Build != 700 || r.TenantName != "a" || r.Result != "updated" || r.ResultBuild != 720 || !r.UpdatesItself) {
+		if r.DeviceID == first && (r.Build != 700 || r.TenantName != "a" || r.Result != "updated" || r.ResultBuild != 720) {
 			t.Fatalf("%+v", r)
 		}
 	}

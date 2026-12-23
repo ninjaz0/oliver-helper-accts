@@ -113,7 +113,7 @@ func runLifecycleGateway(t *testing.T, scenario string) {
 		return time.Now()
 	}
 	start := func() {
-		core, err = agent.NewCore(dir, "", []string{home})
+		core, err = agent.NewCore(dir, []string{home})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -155,7 +155,7 @@ func runLifecycleGateway(t *testing.T, scenario string) {
 		if err := db.StopDispatch(id); err != nil {
 			t.Fatal(err)
 		}
-		s = agent.InspectCloud(t.Context(), dir, "", []string{home})
+		s = agent.InspectCloud(t.Context(), dir, []string{home})
 		if s.TenantAccessMode != store.AccessPoolFree || len(s.CloudGrants) != 1 || s.CloudGrants[0].Status != store.GrantStatusStandby ||
 			len(s.View.SwitcherItems) != 1 || s.View.SwitcherItems[0].TargetID != assigned || len(s.View.PrimaryActions) != 1 || s.View.PrimaryActions[0].Label != "开启托管" {
 			t.Fatal("expected a single assigned standby share and the start action", s.View.PrimaryActions, s.CloudListHint)
@@ -253,8 +253,8 @@ func runLifecycleGateway(t *testing.T, scenario string) {
 		if _, err := os.Stat(auth); !os.IsNotExist(err) {
 			t.Fatal("recall did not clear the managed login")
 		}
-		local := agent.InspectLocal(dir, "", []string{home})
-		remote := agent.InspectCloud(t.Context(), dir, "", []string{home})
+		local := agent.InspectLocal(dir, []string{home})
+		remote := agent.InspectCloud(t.Context(), dir, []string{home})
 		if len(local.View.SwitcherItems) != 0 || len(remote.View.SwitcherItems) != 0 || remote.CloudListHint != "" {
 			t.Fatal("idle inspection resurrected the recalled account")
 		}
@@ -313,13 +313,13 @@ func runLifecycleGateway(t *testing.T, scenario string) {
 			t.Fatal("modified file on refusal")
 		}
 		eventually("portal separates presence from local cleanup", func() bool {
-			snap, e := db.BuildSnapshot("tenant", tenant, "", h.IsOnline)
+			snap, e := db.BuildSnapshot("tenant", tenant, h.IsOnline)
 			return e == nil && len(snap.Devices) == 1 && snap.Devices[0].Online && !snap.Devices[0].Hosting && snap.Devices[0].LocalState == "stopped_cleanup"
 		})
 		app.running.Store(false)
 		eventually("manual exit finishes stop", func() bool { return s.Lifecycle.PendingReturn == nil && s.Lifecycle.DesktopPhase == "" })
 		eventually("portal reports completed cleanup", func() bool {
-			snap, e := db.BuildSnapshot("tenant", tenant, "", h.IsOnline)
+			snap, e := db.BuildSnapshot("tenant", tenant, h.IsOnline)
 			return e == nil && len(snap.Devices) == 1 && snap.Devices[0].LocalState == "clean"
 		})
 		if _, err := os.Stat(auth); !os.IsNotExist(err) || app.opens.Load() != 2 {
@@ -387,7 +387,7 @@ func runLifecycleGateway(t *testing.T, scenario string) {
 		return err
 	}
 	// An idle Mac confirms the version read before its helper process starts.
-	inspected := agent.InspectCloud(t.Context(), dir, "", []string{home}).Version
+	inspected := agent.InspectCloud(t.Context(), dir, []string{home}).Version
 	if err := core.ShutdownLocal(t.Context()); err != nil {
 		t.Fatal(err)
 	}

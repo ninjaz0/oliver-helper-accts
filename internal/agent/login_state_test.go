@@ -348,11 +348,11 @@ func TestInspectCloudWithoutHosting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	local := InspectLocal(c.stateDir, "", []string{home})
+	local := InspectLocal(c.stateDir, []string{home})
 	if !local.Enrolled || gw.states.Load() != 0 {
 		t.Fatal("offline inspection accessed network or lost enrollment")
 	}
-	s := InspectCloud(t.Context(), c.stateDir, "", []string{home})
+	s := InspectCloud(t.Context(), c.stateDir, []string{home})
 	if !s.Enrolled || len(s.CloudGrants) != 1 || s.CloudGrants[0].ID != "g" || s.View.StatusText != "未托管" || s.CloudListHint != "" {
 		t.Fatalf("cold inspection: %q %q grants=%d", s.View.StatusText, s.CloudListHint, len(s.CloudGrants))
 	}
@@ -372,7 +372,7 @@ func TestInspectCloudWithoutDeviceID(t *testing.T) {
 	if err := c.saveConfigLocked(); err != nil {
 		t.Fatal(err)
 	}
-	s := InspectCloud(t.Context(), c.stateDir, "", []string{home})
+	s := InspectCloud(t.Context(), c.stateDir, []string{home})
 	if !strings.Contains(s.CloudListHint, "重新登录") || gw.states.Load() != 0 {
 		t.Fatal("missing device ID must prompt re-login before accessing state", s.CloudListHint)
 	}
@@ -402,7 +402,7 @@ func TestIdleRevocationClearsAccountsOnAuthenticationFailure(t *testing.T) {
 		if changed, err := c.refreshCloudGrants(t.Context()); !changed || err == nil || len(c.cloudGrants) != 0 || c.connectionState != "login_required" || c.swapState.CanRequestSwap {
 			t.Fatal("stale device after revocation", c.cloudGrants, c.connectionState, err)
 		}
-		snap := InspectCloud(t.Context(), c.stateDir, "", c.cfg.CodexHomes)
+		snap := InspectCloud(t.Context(), c.stateDir, c.cfg.CodexHomes)
 		if snap.ConnectionState != "login_required" || len(snap.View.PrimaryActions) != 1 || snap.View.PrimaryActions[0].ID != "login" {
 			t.Fatal("inspection should offer re-login", snap.ConnectionState, snap.View.PrimaryActions)
 		}

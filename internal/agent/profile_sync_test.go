@@ -104,7 +104,7 @@ func TestProfileSyncRestartAndPullNow(t *testing.T) {
 
 	startHelper := func() (*agent.LocalIPCServer, context.CancelFunc, chan error) {
 		t.Helper()
-		ipcSrv, err := agent.NewLocalIPCServer(stateDir, "", sockPath, []string{codexHome})
+		ipcSrv, err := agent.NewLocalIPCServer(stateDir, sockPath, []string{codexHome})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -203,127 +203,6 @@ func TestProfileSyncRestartAndPullNow(t *testing.T) {
 	}
 }
 
-func TestProfileSyncMTLSAuthModeAndEnrollClearsUsername(t *testing.T) {
-	key := make([]byte, 32)
-	_, _ = rand.Read(key)
-	v, _ := vault.New(key)
-	st, err := store.Open(filepath.Join(t.TempDir(), "mtls-prof.db"), v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	oa := oauth.NewClient()
-	defer oa.CloseIdleConnections()
-	h := hub.New()
-	coord := scheduler.New(st, oa, h, scheduler.DefaultConfig())
-	const adminKey = "admin-key-mtls-prof-12345678901234"
-	srv := server.New(st, oa, coord, h, server.Config{AdminKey: adminKey})
-
-	mainTS := httptest.NewTLSServer(srv.Handler())
-	defer mainTS.Close()
-	agentTS := httptest.NewUnstartedServer(srv.AgentHandler())
-	agentTS.TLS = server.AgentTLSConfig()
-	agentTS.StartTLS()
-	defer agentTS.Close()
-	caPath := writeCertPEM(t, agentTS)
-
-	tenantID, err := st.CreateTenant(store.TenantInput{
-		Name: "zstu", Username: "portal_login", Password: "password-mtls-123",
-		MaxDevices: 5, MaxSharedGrants: 3, MaxLeases: 1,
-	}, "platform")
-	if err != nil {
-		t.Fatal(err)
-	}
-	code, _, err := st.CreateEnrollmentCode(tenantID, "workstation", "platform")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	baseDir, err := os.MkdirTemp("/tmp", "accts-mtls-prof-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(baseDir) })
-	stateDir := filepath.Join(baseDir, "st")
-	codexHome := filepath.Join(baseDir, "cx")
-	_ = os.MkdirAll(codexHome, 0700)
-	sockPath := filepath.Join(stateDir, "agent.sock")
-
-	// Pre-populate stale username from a prior password session in ui-config.json.
-	preCfg, _ := json.Marshal(agent.UIConfig{
-		ServerURL: agentTS.URL, CAPath: caPath, Username: "stale_pw_user", TenantName: "old",
-		CodexHomes: []string{codexHome}, NotifyExpiry: true, BackgroundMode: true,
-	})
-	writeFile0600(t, filepath.Join(stateDir, "ui-config.json"), preCfg)
-
-	ipcSrv, err := agent.NewLocalIPCServer(stateDir, "", sockPath, []string{codexHome})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ipcSrv.PersonalWatchInterval = time.Hour
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- ipcSrv.Serve(ctx) }()
-	defer func() {
-		cancel()
-		<-done
-	}()
-
-	cl := dialPushIPC(t, sockPath)
-	_, _ = cl.nextSnapshot(t, "initial", func(agent.LocalSnapshot) bool { return true })
-
-	ok, raw, errMsg := cl.call(t, "enroll", map[string]any{
-		"serverUrl": agentTS.URL, "caPath": caPath, "name": "Work-MBP", "code": code,
-	})
-	if !ok {
-		t.Fatalf("enroll failed: %s", errMsg)
-	}
-	var snap agent.LocalSnapshot
-	_ = json.Unmarshal(raw, &snap)
-	if snap.AuthMode != "mtls" || snap.Config.Username != "" || snap.Config.TenantName != "zstu" || snap.Config.DeviceName != "Work-MBP" {
-		t.Fatalf("enroll must clear stale username and use mTLS profile: %+v", snap)
-	}
-	cl.drainSnapshots()
-	// Admin renames tenant & username via HTTP API -> mTLS device syncs TenantName, keeps Username empty!
-	adminClient := mainTS.Client()
-	loginReq, _ := http.NewRequest(http.MethodPost, mainTS.URL+"/api/auth/login", bytes.NewReader([]byte(`{"key":"`+adminKey+`"}`)))
-	loginReq.Header.Set("Content-Type", "application/json")
-	loginResp, err := adminClient.Do(loginReq)
-	if err != nil || loginResp.StatusCode != 200 {
-		t.Fatalf("admin login failed: err=%v resp=%v", err, loginResp)
-	}
-	adminCookies := loginResp.Cookies()
-	loginResp.Body.Close()
-
-	patchRaw, _ := json.Marshal(map[string]any{
-		"name": "Oliver-MTLS", "username": "renamed_portal_login", "status": "active", "maxDevices": 5,
-	})
-	patchReq, _ := http.NewRequest(http.MethodPatch, mainTS.URL+"/api/tenants/"+tenantID, bytes.NewReader(patchRaw))
-	patchReq.Header.Set("Content-Type", "application/json")
-	for _, c := range adminCookies {
-		patchReq.AddCookie(c)
-	}
-	patchResp, err := adminClient.Do(patchReq)
-	if err != nil || patchResp.StatusCode != 200 {
-		t.Fatalf("PATCH tenant failed: err=%v resp=%v", err, patchResp)
-	}
-	patchResp.Body.Close()
-
-	if ok, _, msg := cl.call(t, "pull_now", nil); !ok {
-		t.Fatal(msg)
-	}
-	snap, _ = cl.nextSnapshot(t, "mtls tenant rename sync", func(s agent.LocalSnapshot) bool {
-		return s.Config.TenantName == "Oliver-MTLS"
-	})
-	if snap.Config.Username != "" || snap.Config.DeviceName != "Work-MBP" {
-		t.Fatalf("mTLS sync must keep username empty and deviceName intact: %+v", snap.Config)
-	}
-	diskCfg := readUIConfig(t, stateDir)
-	if diskCfg.TenantName != "Oliver-MTLS" || diskCfg.Username != "" || diskCfg.DeviceName != "Work-MBP" {
-		t.Fatalf("mTLS ui-config.json mismatch: %+v", diskCfg)
-	}
-}
-
 func TestProfileSyncIdentityGenAndOutOfOrderProtection(t *testing.T) {
 	t.Run("logout discards in-flight state response", func(t *testing.T) {
 		inState := make(chan struct{}, 1)
@@ -375,7 +254,7 @@ func TestProfileSyncIdentityGenAndOutOfOrderProtection(t *testing.T) {
 		})
 		writeFile0600(t, filepath.Join(stateDir, "ui-config.json"), rawCfg)
 
-		ipcSrv, err := agent.NewLocalIPCServer(stateDir, "", sockPath, []string{codexHome})
+		ipcSrv, err := agent.NewLocalIPCServer(stateDir, sockPath, []string{codexHome})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -479,7 +358,7 @@ func TestProfileSyncIdentityGenAndOutOfOrderProtection(t *testing.T) {
 		})
 		writeFile0600(t, filepath.Join(stateDir, "ui-config.json"), rawCfg)
 
-		ipcSrv, err := agent.NewLocalIPCServer(stateDir, "", sockPath, []string{codexHome})
+		ipcSrv, err := agent.NewLocalIPCServer(stateDir, sockPath, []string{codexHome})
 		if err != nil {
 			t.Fatal(err)
 		}

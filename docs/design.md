@@ -37,13 +37,12 @@
 - **幂等安全清理**：无有效 `oliver-accts` marker 严禁删除任何文件；`grantId` 不匹配直接跳过；若磁盘文件已被用户手动换为个人账号，严禁删除。恢复个人备份后再删 `.bak` 与 marker；原本无 `config.toml` 时若未被用户改写则清除残留。
 - **自定义 WebSocket 关闭码**：
   - `4001` (`CloseCodeDeviceRevoked`)：仅数据库确认 `ErrNotFound` 永久吊销时关闭；Agent 经 `GET /agent/v1/state` 返回 401 二次确认后才清理托管文件。
-  - `4002` (`CloseCodeCertExpired`)：证书到期，不触发 wipe，提示或执行证书续期（`POST /agent/v1/cert/renew`）。
   - `4003` (`CloseCodeReplaced`)：被同设备新连接取代。
   - `4004` (`CloseCodeServerClosing`)：服务端优雅关停。
 
 ## 5. 安全与多租户隔离
 
 - **Vault 启动自检**：数据库 `meta` 表存储 `vault_key_check`；已有 `accts.db` 时严禁静默生成新 `master.key`，启动校验主密钥不匹配立即失败退出。
-- **永久吊销证书**：`revoked_certs` 表永久记录已吊销设备证书指纹，禁止复用同一密钥对重新登记。
+- **吊销设备**：设备的登录凭证立即失效，不能恢复，要重新登录。
 - **租户生命周期与脱敏**：`LookupSession` 校验会话有效期、租户 `status == 'active'` 和平台账号管理权限，号池到期不影响租户登录，引入 `key_version` 消除改密与登录的并发窗口（租户仅支持账号密码登录）；租户快照严格白名单过滤，隐藏跨租户池 ID、外部设备 ID 与代理认证信息；错误文本与日志统一经 `oauth.SanitizeError` 脱敏并按 UTF-8 rune 截断。
-- **传输强制安全**：主站可直接启用 TLS 1.3 或在受控反向代理后监听回环 HTTP。桌面端使用主站 HTTPS/WSS，命令行证书登记使用专用 mTLS 网关。详见[自部署](../README.md#自部署)。
+- **传输强制安全**：主站可直接启用 TLS 1.3 或在受控反向代理后监听回环 HTTP。桌面端使用主站 HTTPS/WSS。详见[自部署](../README.md#自部署)。

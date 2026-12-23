@@ -9,7 +9,7 @@
 - **安全头兼容**：服务端启用严格 CSP：`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`。
   - **严禁**任何 HTML 内联 `<script>` 或 `onclick=` 等内联事件处理器。
   - 所有 API 请求使用原生 `fetch`，同源相对路径，自动携带 HttpOnly Cookie。
-  - 严禁在 `localStorage` / `sessionStorage` 中存储管理密钥、登录密码或一次性注册码。
+  - 严禁在 `localStorage` / `sessionStorage` 中存储管理密钥或登录密码。
 - **JSON 约定**：
   - 所有 `POST` / `PUT` / `PATCH` / `DELETE`（带 body 时）使用 `Content-Type: application/json`。
   - 成功返回 HTTP `200`（或 `201`）+ JSON 对象；失败返回 `4xx/5xx` + `{"error":"中文错误提示"}`。
@@ -88,7 +88,6 @@
   "selfTenantId": "",
   "actor": "platform_key",
   "serverTime": "2026-12-19T15:10:00Z",
-  "agentEndpoint": "https://127.0.0.1:8788",
   "summary": {
     "totalAccounts": 8,
     "idleAccounts": 3,
@@ -176,7 +175,6 @@
       "os": "darwin",
       "arch": "arm64",
       "hostname": "oliver-mbp.local",
-      "certFingerprint": "a1b2c3d4e5f6...",
       "status": "active",
       "online": true,
       "hosting": true,
@@ -265,7 +263,7 @@
 
 #### 独享设备接口
 
-设备使用现有 Bearer 凭据或客户端证书。只允许操作设备所属用户。下列写接口对无效或已撤销的设备、已停用的用户返回 403，`error` 说明原因。号池设备不返回下列扩展字段，调用写接口返回 409。请求必须为 `application/json`，上限 32 KiB，拒绝未知字段（含 `tenantId`）及尾随 JSON。缺少字段或格式不符返回 400，其他用户的卡返回 404，失效卡返回 409。
+设备使用现有 Bearer 凭据。只允许操作设备所属用户。下列写接口对无效或已撤销的设备、已停用的用户返回 403，`error` 说明原因。号池设备不返回下列扩展字段，调用写接口返回 409。请求必须为 `application/json`，上限 32 KiB，拒绝未知字段（含 `tenantId`）及尾随 JSON。缺少字段或格式不符返回 400，其他用户的卡返回 404，失效卡返回 409。
 
 | 方法和路径 | 请求与成功响应 |
 | --- | --- |
@@ -485,14 +483,11 @@
 
 ---
 
-## 5. 设备注册码与设备管理（平台 + 租户管理员）
+## 5. 设备管理（平台 + 租户管理员）
 
-- **`POST /api/codes`**
-  - 请求：`{"tenantId": "ten_xxx", "label": "可选备注"}`（租户管理员可省略 `tenantId` 或传本租户 ID）
-  - 返回 `{code, expiresAt, agentCommand, agentCommandReason}`。注册码一次有效，10 分钟到期。门户和管理台设备页的「命令行设备登记（高级）」分别复制注册码和登记命令。未配置可用外部 HTTPS 入口时，命令为空，原因见 `agentCommandReason`。
 - **`POST /api/devices/{id}/revoke`**
   - 请求：`{"reason": "员工离职"}`
-  - 效果：永久吊销设备证书，撤销共享授权，未归还的独占租约按失联处理。在线设备收到 `revoked` 后执行本机清理。吊销成功不保证设备已清理。
+  - 效果：永久吊销设备登录，撤销共享授权，未归还的独占租约按失联处理。在线设备收到 `revoked` 后执行本机清理。吊销成功不保证设备已清理。
   - 响应 `200`：`{"ok": true}`
 
 ---
@@ -554,14 +549,13 @@
 
 ## 7. 客户门户专用聚合视图（`/`）
 
-客户门户复用上述 `/api/auth/*`、`/api/state`、`/api/codes`、`/api/devices/{id}/revoke`、`/api/grants`、`/api/grants/{id}/release` 接口：
+客户门户复用上述 `/api/auth/*`、`/api/state`、`/api/devices/{id}/revoke`、`/api/grants`、`/api/grants/{id}/release` 接口：
 - 使用租户账号密码登录后，`/api/state` 自动限定为本租户数据（`role: "tenant"`），包含：
   - 本租户套餐与配额状态（设备数上限、在线设备、共享与租用的授权数；租户本身长期有效，顶部只显示套餐名）
   - 「我的号池」：逐个列出号池名称、有效账号数与到期状态（`剩 X 天` / `至 YYYY-MM-DD` / `永久` / `已过期`）；没有有效号池时提示联系管理员开通或续期，设备、授权与记录照常显示
   - 有效号池中允许分配的账号列表（含模式、健康状态、5h/7d 额度进度条，并显示所属号池名与号池有效期；不显示内部 AT 轮换倒计时，隐藏底层代理与敏感字段）
   - 分配授权默认「跟随号池到期」，也可切换为自定义时长；生效授权中 `endsAt` 为空显示「永久」
   - 本租户所有设备（含在线状态、检测到的 Codex CLI / 新版 ChatGPT 桌面端版本、当前绑定的授权）
-  - 在设备页展开「命令行设备登记（高级）」生成一次性注册码
   - 按访问模式分配授权、发起归还或申请换号，查看本租户换号记录及吊销设备
 
 ### 用量报表
@@ -576,21 +570,20 @@
 
 ---
 
-## 8. Agent mTLS 网关接口协议
+## 8. 客户端接口协议
 
 `/agent/v2/stream` 从 RC2 支持在线授权变更。通过核验帧中的 `acceptChanges` 声明能力。服务端仅可向原激活连接发送不含登录内容的 `grant_changed`，包括 `connId`、`deviceId`、`tenantId`、`previousGrantId`、`grantId`、`accountId`、`mode` 与递增的 `deviceSeq`。共享授权在 15 秒内用 `verify` 和 `intent=replace` 回送匹配的新旧授权、账号、模式与序号，服务端消费一次许可并核对数据库，再按普通激活流程交付。停止和连接替换使许可作废。列表通知 `grants_updated` 仅用于刷新显示。
 
-主站和专用网关注册相同的 Agent 路由，均拒绝带非空 `Origin` 的请求。桌面端通过主站 HTTPS 登录，后续使用设备 Bearer 凭据和 WSS。证书登记与续期需要专用 TLS 1.3 网关（`RequireAnyClientCert`），应用层核对证书指纹。部署说明见 [README](../README.md#1-启动服务端-control-plane)。
+Agent 路由拒绝带非空 `Origin` 的请求。桌面端通过主站 HTTPS 登录，后续使用设备 Bearer 凭据和 WSS。部署说明见 [README](../README.md#1-启动服务端-control-plane)。
 
 ### HTTP 端点
 
 **已关闭租约的补办归还**。以下普通归还流程只适用于开放的租约。若原租约已因删除、失联、强制收回或重新登录而关闭，且有下发尝试、确认或已暂存的归还，则允许原设备继续完成清理。`GET /agent/v1/lease/return/receipt?grantId=...` 在等待时返回 `returning`，收到 `wiped=true` 和正代际后返回 `returned`。可附 `generation` 查询指定代际的回执。阶段一可只传原授权 ID、账号 ID 和代际。服务端忽略旧客户端附带的凭据，不恢复账号或刷新权。原关闭时间与原因保留，补办时间单独记录。设备身份和租户归属仍须匹配。
 
-- **`POST /agent/v1/login`** 接收 `{username, password, name, os, arch, hostname, appInfo}`，返回 `{deviceId, tenantId, tenantName, username, name, token}`。V2 客户端发送 `X-Accts-Protocol: 2`。
+- **`POST /agent/v1/login`** 接收 `{username, password, name, os, arch, hostname, appInfo}`，返回 `{deviceId, tenantId, tenantName, username, name, token}`。独享用户登录后即有服务端选定的账号，其他用户点「开启托管」时才分配。
 - **`POST /agent/v1/logout`** 注销当前设备并断开连接，返回 `{"ok":true}`。存在活动或归还中的租约时返回 409。
-- **`POST /agent/v1/register`**：使用一次性注册码绑定设备 Ed25519 证书指纹（已被吊销的证书指纹永久禁止重新注册），返回 `{deviceId, tenantId, tenantName}`。
-- **`GET /agent/v1/state`** 与 **`GET /agent/v1/grants`** 均可核对设备状态与当前活跃授权。成功查询会更新门户设备在线时间，不延长独占授权（401 表示确认吊销/未注册，403 表示证书无效或过期）。可选请求头 `X-ACCTS-Local-State` 仅允许 `installed`、`clean`、`switching`、`cleanup`、`conflict`、`unconfirmed`。门户设备的 `localState` 另可为 `stopped_cleanup`，表示派发停用且本机仍待清理。上报不改变授权，过期后不用于推断本机已清理。
-- **`POST /agent/v1/grants/switch`** 必须传 `grantId`，可为空串。`reason` 可省略、留空或取 `stop`、`user_return`。`stop` 只允许空目标，非空目标要求 V1 且派发已开启。返回 `{ok, activeGrantId, pushed, grants}`。
+- **`GET /agent/v1/state`** 核对设备状态与当前活跃授权。成功查询会更新门户设备在线时间，不延长独占授权（401 表示设备未登录或已吊销）。可选请求头 `X-ACCTS-Local-State` 仅允许 `installed`、`clean`、`switching`、`cleanup`、`conflict`、`unconfirmed`。门户设备的 `localState` 另可为 `stopped_cleanup`，表示派发停用且本机仍待清理。上报不改变授权，过期后不用于推断本机已清理。
+- **`POST /agent/v1/grants/switch`** 暂停使用云端账号。必须传 `grantId`，只接受空串，其他值返回 403。`reason` 可省略、留空或取 `stop`、`user_return`。返回 `{ok, activeGrantId, pushed, grants}`。
 - **`POST /agent/v1/swap-request`** 传 `{reason}`，按设备所属租户申请换号，返回租户视角的换号结果。
 - **`POST /agent/v1/stop`** 停止派发，返回 `{"ok":true}`。租约是否已归还须另查回执。
 - **`GET /agent/v1/lease/return/receipt`** 必须传 `grantId`，可传非负 `generation`。返回 `{grantId, deviceId, status, finalGeneration, closedAt}`。查不到租约或指定的正代次与已记录的正代次不符时为 `unknown`。仅凭授权已关闭不能确认归还。
@@ -600,20 +593,16 @@
 - **`POST /agent/v1/lease/return/confirm`**（两阶段归还 · 阶段 2）：
   - 请求：`{"grantId":"...","accountId":"...","generation":5,"wiped":true,"restoredBackup":true}`
   - 行为：仅当 `wiped == true` 且阶段 1 凭据已安全入库时，才将 `refresh_owner` 收回 `server` 并把账号恢复为 `idle`。Mode A 共享授权传 `reason=stop` 时暂停，其他有效原因会释放授权。响应 `200`：`{"ok":true,"status":"returned"}`。
-- **`POST /agent/v1/cert/renew`**（证书到期前续期）：
-  - 请求：`{"newCertPem":"-----BEGIN CERTIFICATE-----..."}`
-  - 行为：使用当前仍有效的旧 mTLS 证书完成鉴权后，将设备指纹原子切换为新证书指纹，并将旧指纹加入已替换/吊销记录。响应 `200`：`{"ok":true,"fingerprint":"..."}`。
 
-### WebSocket 双向流 (`GET /agent/v1/stream`)
+### WebSocket 双向流 (`GET /agent/v2/stream`)
 - **自定义关闭码**：
   - `4001` (`CloseCodeDeviceRevoked`)：设备在数据库确认已吊销（仅 `ErrNotFound`）。
-  - `4002` (`CloseCodeCertExpired`)：客户端证书过期，Agent 不执行本地清除。
   - `4003` (`CloseCodeReplaced`)：同设备建立新连接取代旧连接。
   - `4004` (`CloseCodeServerClosing`)：服务端优雅停机。
 - **重连防回滚**：
   - Mode B 仅在首次送达（`last_ack_generation == 0`）推送 `token_push`；后续重连推送 `grant_state`（含 `generation`、`status`、`chatgptAccountId`），避免旧备份覆盖本地更新一代 RT。
   - 服务端成功落盘 `rt_upload` 后返回 `upload_ack`（`ok: true`）；Agent 收到确认后才清空持久化待上传队列。
-  - 服务端发起 `lease_return` 后，Agent 先发 `return_upload` 等服务端返回 `return_uploaded` (`ok: true`)，本地幂等清理成功后再发 `return_ack` (`wiped: true`) 完成刷新权交回。
+  - 服务端发起 `lease_return` 后，客户端通过上面的两阶段归还接口交回刷新权。
 
 ---
 
@@ -648,7 +637,7 @@
 
 ### 提交反馈
 
-`POST /agent/v1/reports` 接受 UTF-8 JSON。已登录设备使用现有 Bearer 或 mTLS 认证，租户和设备由服务端确定。未登录时通过主域名无凭证提交，专用 mTLS 监听端口仍要求客户端证书。带无效凭证的请求按认证错误返回，不自动降级。Agent 路由拒绝带 Origin 的请求。
+`POST /agent/v1/reports` 接受 UTF-8 JSON。已登录设备使用现有 Bearer 认证，租户和设备由服务端确定。未登录时无凭证提交。带无效凭证的请求按认证错误返回，不自动降级。Agent 路由拒绝带 Origin 的请求。
 
 | 身份 | 原始 JSON 上限 | 滚动限额 |
 | --- | --- | --- |
@@ -765,7 +754,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 
 | 方法 | 路径 | 认证与结果 |
 |---|---|---|
-| POST | `/api/agent/egress/session` | 主站和 mTLS 网关，使用设备原有认证。请求 `{"session":"可选，续票时传当前会话"}`，返回 `{enabled, session, renewAfterMs, retryAfterMs, entries:[{family, origin, ticket}]}`。`session` 与传入的一致时只换票、轮次继续，不一致时从第 1 轮重新开始。每台设备 10 分钟内最多 120 次，超出返回 429 |
+| POST | `/api/agent/egress/session` | 使用设备原有认证。请求 `{"session":"可选，续票时传当前会话"}`，返回 `{enabled, session, renewAfterMs, retryAfterMs, entries:[{family, origin, ticket}]}`。`session` 与传入的一致时只换票、轮次继续，不一致时从第 1 轮重新开始。每台设备 10 分钟内最多 120 次，超出返回 429 |
 | POST | `/api/agent/egress/session/end` | 同上。请求 `{"session":"…"}`。软件退出时调用，不影响其他会话 |
 | POST | `/api/agent/egress/observe` | 仅主站监听，`Authorization: Bearer <观测票>`。请求只有 `{"round_seq":1}`，不接受地址、时间或设备。已落库或重复时返回 204 |
 | GET | `/api/agent/egress/check` | 服务端自检专用，外部请求一律 404 |

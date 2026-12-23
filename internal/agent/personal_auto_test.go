@@ -70,10 +70,7 @@ func TestPreTakeoverAutoCapturesNewPersonalLogin(t *testing.T) {
 
 			ps := agent.NewPersonalStash(dir)
 			stashPath := filepath.Join(dir, "personal-stash.json")
-			g := newGateway(t, home, dir, 10*time.Millisecond, func(d *agent.Daemon) { d.PersonalStash = ps })
-			requireAbsent(t, stashPath) // Nothing scanned before the push: only the pre-takeover hook can save it.
-
-			g.push(tc.push)
+			g := host(t, home, dir, tc.push, ps) // Only the pre-takeover hook can save it.
 
 			if bytes.Contains(readFile(t, g.auth), []byte("personal-rt-new")) {
 				t.Fatal("push did not take over auth.json")
@@ -123,8 +120,7 @@ func TestPersonalStashNeverCapturesManagedCredentials(t *testing.T) {
 	}
 
 	t.Run("mode-a-marker-removed", func(t *testing.T) {
-		g := newGateway(t, "", "", 10*time.Millisecond)
-		g.push(sharePush("grt_a", "acc_a", 1, "at-share-1"))
+		g := host(t, "", "", sharePush("grt_a", "acc_a", 1, "at-share-1"), nil)
 		if err := os.Remove(filepath.Join(g.home, ".accts-managed.json")); err != nil {
 			t.Fatal(err)
 		}
@@ -144,8 +140,7 @@ func TestPersonalStashNeverCapturesManagedCredentials(t *testing.T) {
 	})
 
 	t.Run("mode-b-marker-removed", func(t *testing.T) {
-		g := newGateway(t, "", "", 10*time.Millisecond)
-		g.push(leasePush())
+		g := host(t, "", "", leasePush(), nil)
 		if err := os.Remove(filepath.Join(g.home, ".accts-managed.json")); err != nil {
 			t.Fatal(err)
 		}

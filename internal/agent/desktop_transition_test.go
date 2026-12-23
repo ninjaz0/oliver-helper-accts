@@ -320,7 +320,7 @@ func TestIdleInspectionDoesNotPersistOrDisplayLegacyBusy(t *testing.T) {
 	file := filepath.Join(c.stateDir, "lifecycle.json")
 	saveFixture(t, file, l)
 	before := readTestFile(t, file)
-	s := inspectionCore(c.stateDir, "", []string{h}).snapshot(nil)
+	s := inspectionCore(c.stateDir, []string{h}).snapshot(nil)
 	if len(s.Lifecycle.Conflicts) != 0 || s.Lifecycle.DesktopPhase != "" {
 		t.Fatal("idle client blocked by old process flag")
 	}
@@ -688,70 +688,6 @@ func TestStreamV2PreservesConfirmExpiredAcrossChecks(t *testing.T) {
 		if err := s.active(ctx); !errors.Is(err, errConfirmExpired) {
 			t.Fatalf("active() on late heartbeat_ack returned %v, want errConfirmExpired", err)
 		}
-	})
-}
-
-// Regression for Round 2 #5: legacy CLI Daemon must never ignore desktopRun()
-// errors or report Wiped=true / ReturnWiped=true when Windows refuses to quit.
-func TestLegacyCLIDaemonChecksDesktopRunError(t *testing.T) {
-	t.Run("wipe", func(t *testing.T) {
-		c, h := managedShare(t, "")
-		app := &controlledDesktop{refuse: true}
-		app.running.Store(true)
-		d := c.daemon
-		d.Desktop = NewDesktopManager(app)
-		auth := filepath.Join(h, "auth.json")
-		managed := readTestFile(t, auth)
-
-		ack := d.wipe(hub.ServerMessage{Type: "wipe", GrantID: "g", Reason: "revoked"})
-		if ack.Wiped || ack.OK || ack.Error == "" {
-			t.Fatalf("wipe reported success when desktop refused quit: %+v", ack)
-		}
-		if d.CurrentState().GrantID != "g" {
-			t.Fatalf("wipe cleared local state after desktop refusal: %+v", d.CurrentState())
-		}
-		wantFile(t, auth, managed)
-	})
-
-	t.Run("heartbeat_no_grant", func(t *testing.T) {
-		c, h := managedShare(t, "")
-		app := &controlledDesktop{refuse: true}
-		app.running.Store(true)
-		d := c.daemon
-		d.Desktop = NewDesktopManager(app)
-		auth := filepath.Join(h, "auth.json")
-		managed := readTestFile(t, auth)
-
-		d.mu.Lock()
-		d.handleHeartbeatAckLocked(hub.ServerMessage{Type: "heartbeat_ack", GrantID: ""})
-		d.mu.Unlock()
-		if d.CurrentState().GrantID != "g" {
-			t.Fatalf("heartbeat no-grant cleared local state after desktop refusal: %+v", d.CurrentState())
-		}
-		wantFile(t, auth, managed)
-	})
-
-	t.Run("wipeForReturn", func(t *testing.T) {
-		c, h := newTestCore(t)
-		h = resolveHome(h)
-		writeTestFile(t, filepath.Join(h, "auth.json"), personalLogin)
-		applyTestGrant(t, c.daemon.Writer, "g-lease", "lease")
-		d := c.daemon
-		d.state = LocalState{GrantID: "g-lease", AccountID: "account", Mode: "lease", Generation: 42, LastRTHash: hashToken("real-refresh")}
-		app := &controlledDesktop{refuse: true}
-		app.running.Store(true)
-		d.Desktop = NewDesktopManager(app)
-		auth := filepath.Join(h, "auth.json")
-		managed := readTestFile(t, auth)
-
-		newer, err := d.wipeForReturn(42)
-		if !errors.Is(err, errDesktopBusy) || newer != nil {
-			t.Fatalf("wipeForReturn = (%v, %v), want (nil, errDesktopBusy)", newer, err)
-		}
-		if d.CurrentState().ReturnWiped {
-			t.Fatal("wipeForReturn marked ReturnWiped=true despite desktop refusal")
-		}
-		wantFile(t, auth, managed)
 	})
 }
 

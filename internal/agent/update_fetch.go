@@ -16,7 +16,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -80,7 +79,7 @@ const (
 // NewUpdateSource reads the address of the server from the settings on disk. It
 // needs no login and does not touch anything else.
 func NewUpdateSource(dir string) (*UpdateSource, error) {
-	c := loadCore(dir, "", nil)
+	c := loadCore(dir, nil)
 	if c.unconfirmedServer {
 		return nil, errors.New("请先确认更新服务器")
 	}
@@ -637,10 +636,6 @@ func announceBuild(req *http.Request) {
 	}
 	req.Header.Set("X-ACCTS-Build", strconv.Itoa(build))
 	req.Header.Set("X-ACCTS-Platform", runtime.GOOS+"-"+runtime.GOARCH)
-}
-
-func canUpdateItself() bool {
-	return slices.Contains([]string{"darwin", "windows"}, runtime.GOOS) && len(update.BuiltinKeys()) > 0
 }
 
 // postUpdateOutcome tells the server once how the last update went. The shell

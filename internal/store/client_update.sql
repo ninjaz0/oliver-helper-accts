@@ -4,7 +4,6 @@ CREATE TABLE IF NOT EXISTS client_devices (
     device_id TEXT PRIMARY KEY,
     build INTEGER NOT NULL DEFAULT 0,
     platform TEXT NOT NULL DEFAULT '',
-    updates_itself INTEGER NOT NULL DEFAULT 0,
     seen_at INTEGER NOT NULL,
     -- The last result: updated, undone or failed, and for which build.
     result TEXT NOT NULL DEFAULT '' CHECK(result IN ('','updated','undone','failed')),

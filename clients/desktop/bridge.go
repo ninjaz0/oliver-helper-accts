@@ -232,7 +232,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		return nil, err
 	}
 	switch method {
-	case "request_swap", "restore_personal", "renew_cert":
+	case "request_swap", "restore_personal":
 		return b.presentEnvelope(result, seq)
 	case "export_diagnostics":
 		return projectDiagnostic(result)

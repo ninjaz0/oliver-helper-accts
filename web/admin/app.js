@@ -3,7 +3,7 @@ import { createModalController } from '../modal.js';
 import { createVerifier, needsStep, showSteps, signIn } from '../session.js';
 import { createShopAdmin } from './shop.js';
 import { accountFreshness, probeFreshness, snapshotFreshness } from '../freshness.js';
-import { createCliEnrollHelper, formatDeviceLabel } from '../devices.js';
+import { formatDeviceLabel } from '../devices.js';
 import { buildActionConfirm, grantCounts, interpretDeliveryOutcome, rented, validateGrantDraft } from '../grants.js';
 import { createBudgetAdmin } from './budgets.js';
 import { createDeletionAdmin } from './account-deletion.js';
@@ -297,7 +297,6 @@ function resetWorkspace() {
   workspaceGeneration++;
   pendingRows.clear();
   clearTimeout(grantTimer);
-  closeEnroll();
   login.abort();
   historyRequests.abort();
   detailRequests.abort();
@@ -887,7 +886,6 @@ function drawPage() {
       renderAudit(snap);
       break;
   }
-  if (state.tab !== 'devices') closeEnroll();
   markPendingRows();
 }
 
@@ -2025,28 +2023,8 @@ function renderPools(snap) {
 
 // --- Devices Tab ---
 
-function certificateText(d) {
-  if (!d.certFingerprint && !d.certIssuedAt && !d.certExpiresAt) return '';
-  const left = Date.parse(d.certExpiresAt) - clock.now();
-  const status = left <= 0 ? '已过期' : left <= 7 * 86400000 ? '7 天内到期' : '';
-  return '证书签发 ' + (d.certIssuedAt ? fmtDateTime(d.certIssuedAt) : '未知') +
-    ' · 到期 ' + (d.certExpiresAt ? fmtDateTime(d.certExpiresAt) : '未知') + ' ' + status;
-}
-
-const enrollTenants = [];
-let enroll = null;
-function closeEnroll() {
-  enroll?.reset();
-  enroll = null;
-}
 function drawDevices(ws, snap) {
-  enrollTenants.splice(0, Infinity, ...snap.tenants.filter(t => t.status === 'active')
-    .map(t => ({ id: t.id, name: t.username ? `${t.name} · ${t.username}` : t.name })));
-  if (!enroll || !$('#device-slot')) {
-    closeEnroll();
-    ws.innerHTML = '<div id="device-slot"></div><div id="cli-enroll-root"></div>';
-    enroll = createCliEnrollHelper({ root: $('#cli-enroll-root'), clock, admin: true, tenants: enrollTenants });
-  }
+  if (!$('#device-slot')) ws.innerHTML = '<div id="device-slot"></div>';
   // The poll must not deselect an address that is being copied. The time
   // since a device was online changes every minute and is filled in.
   const slot = $('#device-slot');
@@ -2083,7 +2061,7 @@ function renderDevices(snap) {
       </div>
       ${exits ? '<div id="exit-notes"></div>' : ''}
       ${snap.devices.length === 0
-        ? `<div class="empty"><div class="empty__title">暂无设备</div><div class="empty__desc">在客户端使用账号密码登录，或用下方命令行登记。</div></div>`
+        ? `<div class="empty"><div class="empty__title">暂无设备</div><div class="empty__desc">在客户端使用账号密码登录后显示在这里。</div></div>`
         : `<div class="table-wrap"><table class="device-table">
             <thead><tr><th>设备</th><th>状态</th>${exits ? '<th>出口 IP</th>' : ''}<th>环境</th><th>当前授权</th><th class="actions-heading">操作</th></tr></thead>
             <tbody>
@@ -2109,7 +2087,6 @@ function renderDevices(snap) {
                   </td>
                   ${exits ? `<td data-label="出口 IP" class="exit-cell" ${d.status === 'active' ? `data-exit-device="${esc(d.id)}"` : ''}><span class="muted">—</span></td>` : ''}
                   <td data-label="环境">
-                    ${certificateText(d) ? `<div class="cell-sub">${esc(certificateText(d))}</div>` : ''}
                     <div class="cell-main">${appParts.length ? esc(appParts.join(' · ')) : '<span class="muted">—</span>'}</div>
                   </td>
                   <td data-label="当前授权">

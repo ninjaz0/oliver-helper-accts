@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,17 +30,76 @@ func (f *healthFixture) tenant(mode *store.TenantModeConfig, pools ...string) st
 
 func (f *healthFixture) device(tenantID string) (string, chan hub.ServerMessage) {
 	f.t.Helper()
-	code, _, err := f.st.CreateEnrollmentCode(tenantID, "", "platform")
+	dev, _, _, err := f.st.BindDevice(tenantID, "d", "", "", "", store.AppInfo{})
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	dev, _, err := f.st.RegisterDevice(code, "d", "", "", "", store.AppInfo{}, store.NewID("fp"))
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	ch := make(chan hub.ServerMessage, 32)
-	f.h.Register(dev.ID, ch, func() {})
+	raw, ch := make(chan hub.ServerMessage, 32), make(chan hub.ServerMessage, 256)
+	conn := f.h.Register(dev.ID, raw, nil, func() {})
+	var done sync.WaitGroup
+	done.Go(func() {
+		for {
+			select {
+			case <-f.t.Context().Done():
+				return
+			case m := <-raw:
+				// A computer that is hosting follows its account by itself.
+				if m.Type == "grant_changed" || m.Type == "grants_updated" {
+					f.resume(dev.ID, conn)
+				}
+				ch <- m
+			}
+		}
+	})
+	f.t.Cleanup(done.Wait)
 	return dev.ID, ch
+}
+
+// resume takes the grant that the device has, as its client does after a
+// change, and reports whether its tokens were sent.
+func (f *healthFixture) resume(id string, conn uint64) bool {
+	g, valid, err := f.st.CheckActiveGrantValid(id)
+	s := f.h.Current(id)
+	if err != nil || g == nil || !valid || s.Activated && s.GrantID == g.ID && s.Seq == g.DeviceSeq {
+		return false
+	}
+	f.h.EnableChanges(id, conn)
+	return f.h.Activate(id, conn, hub.ServerMessage{Type: "activated", GrantID: g.ID, DeviceSeq: g.DeviceSeq}) && f.coord.PushCurrentStateToDevice(id)
+}
+
+// settle waits until the device hosts the grant that it has.
+func (f *healthFixture) settle(ids ...string) {
+	f.t.Helper()
+	for _, id := range ids {
+		for end := time.Now().Add(3 * time.Second); ; time.Sleep(time.Millisecond) {
+			g, _, err := f.st.CheckActiveGrantValid(id)
+			if s := f.h.Current(id); err == nil && g != nil && s.Activated && s.GrantID == g.ID && s.Seq == g.DeviceSeq {
+				break
+			}
+			if time.Now().After(end) {
+				f.t.Fatal("the device did not follow", err)
+			}
+		}
+	}
+}
+
+// host is what a click on the start button does, unless the device is hosting
+// already. Then its account is only checked again.
+func (f *healthFixture) host(id string) (bool, error) {
+	f.t.Helper()
+	s := f.h.Current(id)
+	if s.Activated {
+		return f.coord.EnsureTenantDeviceAutoGrant(f.t.Context(), id)
+	}
+	d, err := f.st.DispatchState(id)
+	if err != nil {
+		return false, err
+	}
+	if err := f.coord.Allocate(f.t.Context(), id, s.ID, d.Seq, ""); err != nil {
+		return false, err
+	}
+	// It may have heard of the grant already.
+	return f.resume(id, s.ID) || f.h.IsOnline(id), nil
 }
 
 func (f *healthFixture) pool(ids ...string) string {
@@ -101,7 +161,7 @@ func TestSingleModeAutoDispatchAndAccountChange(t *testing.T) {
 		id string
 		ch chan hub.ServerMessage
 	}{{d1, ch1}, {d2, ch2}} {
-		pushed, err := f.coord.EnsureTenantDeviceAutoGrant(ctx, d.id)
+		pushed, err := f.host(d.id)
 		if err != nil || !pushed {
 			t.Fatalf("single auto grant: pushed=%v err=%v", pushed, err)
 		}
@@ -114,7 +174,7 @@ func TestSingleModeAutoDispatchAndAccountChange(t *testing.T) {
 		}
 	}
 	// Idempotent on reconnect.
-	if pushed, _ := f.coord.EnsureTenantDeviceAutoGrant(ctx, d1); pushed {
+	if pushed, _ := f.host(d1); pushed {
 		t.Fatal("second ensure should be a no-op")
 	}
 	// Near expiry the grant is renewed.
@@ -123,6 +183,9 @@ func TestSingleModeAutoDispatchAndAccountChange(t *testing.T) {
 	if g, _, _ := f.st.CheckActiveGrantValid(d1); g == nil || g.EndsAt-f.clock().Unix() < 29*86400 {
 		t.Fatalf("auto grant not renewed: %+v", g)
 	}
+
+	f.coord.RunTick(ctx) // b has a current token
+	f.settle(d1, d2)
 
 	// Changing the single account moves every device over.
 	if err := f.st.UpdateTenant(tenant, store.TenantInput{Name: "renamed", MaxDevices: 10, Status: "active",
@@ -149,13 +212,13 @@ func TestSingleModeRentalIsNeverStolen(t *testing.T) {
 	tenant := f.tenant(&store.TenantModeConfig{AccessMode: store.AccessSingle, SingleAccountID: acc})
 	d1, ch1 := f.device(tenant)
 	d2, _ := f.device(tenant)
-	if pushed, err := f.coord.EnsureTenantDeviceAutoGrant(ctx, d1); err != nil || !pushed {
+	if pushed, err := f.host(d1); err != nil || !pushed {
 		t.Fatalf("rental auto grant: %v %v", pushed, err)
 	}
 	if m := waitPush(t, ch1, acc); m.Mode != store.GrantShare || m.RefreshToken != vault.PlaceholderRefreshToken {
 		t.Fatalf("expected the AT with a placeholder RT: %+v", m)
 	}
-	if pushed, err := f.coord.EnsureTenantDeviceAutoGrant(ctx, d2); err != nil || pushed || activeAccount(t, f.st, d2) != "" {
+	if pushed, err := f.host(d2); err != nil || pushed || activeAccount(t, f.st, d2) != "" {
 		t.Fatalf("second device must not take the account: %v %v", pushed, err)
 	}
 	// It moves on once the first computer stops, and the first one does not
@@ -163,7 +226,7 @@ func TestSingleModeRentalIsNeverStolen(t *testing.T) {
 	if err := f.st.StopDispatch(d1); err != nil {
 		t.Fatal(err)
 	}
-	if pushed, err := f.coord.EnsureTenantDeviceAutoGrant(ctx, d2); err != nil || !pushed || activeAccount(t, f.st, d2) != acc {
+	if pushed, err := f.host(d2); err != nil || !pushed || activeAccount(t, f.st, d2) != acc {
 		t.Fatalf("freed account was not given to the next device: %v %v", pushed, err)
 	}
 	if pushed, err := f.coord.EnsureTenantDeviceAutoGrant(ctx, d1); err != nil || pushed || activeAccount(t, f.st, d1) != "" {
@@ -188,7 +251,7 @@ func TestManagedModeAutoAssignAutoSwapAndDailyLimit(t *testing.T) {
 	tenant := f.tenant(managedConfig(store.SwapPolicyAuto, 1, false), pool)
 	dev, ch := f.device(tenant)
 
-	if pushed, err := f.coord.EnsureTenantDeviceAutoGrant(ctx, dev); err != nil || !pushed {
+	if pushed, err := f.host(dev); err != nil || !pushed {
 		t.Fatalf("managed auto assign: %v %v", pushed, err)
 	}
 	ta, _ := f.st.GetTenantAccess(tenant)
@@ -262,7 +325,7 @@ func TestManagedSwapWithoutCandidateStaysPending(t *testing.T) {
 	a := f.account("solo", "cg-a", store.GrantShare, "plus")
 	tenant := f.tenant(managedConfig(store.SwapPolicyAuto, 0, false), f.pool(a))
 	dev, _ := f.device(tenant)
-	f.coord.EnsureTenantDeviceAutoGrant(ctx, dev)
+	f.host(dev)
 	f.set(jsonStatus(402, `{"detail":{"code":"deactivated_workspace"}}`), nil, nil)
 	out, err := f.coord.RequestSwap(ctx, tenant, dev, store.SwapSourcePortal, "")
 	if err != nil || out.Status != store.SwapPending {
@@ -284,7 +347,7 @@ func TestManagedSilentSwapAndLimitFallback(t *testing.T) {
 	pool := f.pool(a, b)
 	tenant := f.tenant(managedConfig(store.SwapPolicyManual, 1, true), pool)
 	dev, ch := f.device(tenant)
-	f.coord.EnsureTenantDeviceAutoGrant(ctx, dev)
+	f.host(dev)
 	ta, _ := f.st.GetTenantAccess(tenant)
 	first := ta.CurrentAccountID
 
@@ -298,7 +361,7 @@ func TestManagedSilentSwapAndLimitFallback(t *testing.T) {
 		t.Fatalf("silent swap did not run: %+v", ta)
 	}
 	waitPush(t, ch, ta.CurrentAccountID)
-	snap, _ := f.st.BuildSnapshot("platform", "", "", nil)
+	snap, _ := f.st.BuildSnapshot("platform", "", nil)
 	if len(snap.SwapRequests) != 1 || snap.SwapRequests[0].TriggerSource != store.SwapSourceSilent || snap.SwapRequests[0].Status != store.SwapAutoApproved {
 		t.Fatalf("silent swap record: %+v", snap.SwapRequests)
 	}
@@ -310,7 +373,7 @@ func TestManagedSilentSwapAndLimitFallback(t *testing.T) {
 	}
 	f.coord.RunSilentSwapPass(ctx)
 	f.coord.RunSilentSwapPass(ctx)
-	snap, _ = f.st.BuildSnapshot("platform", "", "", nil)
+	snap, _ = f.st.BuildSnapshot("platform", "", nil)
 	if snap.Summary.PendingSwapRequests != 1 || snap.SwapRequests[0].Status != store.SwapPending || !strings.Contains(snap.SwapRequests[0].ProbeDetail, "上限") {
 		t.Fatalf("limit fallback: %+v", snap.SwapRequests)
 	}
@@ -318,7 +381,7 @@ func TestManagedSilentSwapAndLimitFallback(t *testing.T) {
 		t.Fatal("over the limit the account must not change")
 	}
 	// Tenants only see sanitized outcomes.
-	tsnap, _ := f.st.BuildSnapshot("tenant", tenant, "", nil)
+	tsnap, _ := f.st.BuildSnapshot("tenant", tenant, nil)
 	for _, r := range tsnap.SwapRequests {
 		if r.ProbeHealthCode != "" || r.ProbeDetail != "" || r.ProbeLevel != "" {
 			t.Fatalf("tenant view leaked diagnostics: %+v", r)
@@ -339,7 +402,7 @@ func TestReviewRegressionsModeTransitionsPoolExpiryAndVoluntaryReturn(t *testing
 	pY := f.pool(y)
 	t1 := f.tenant(&store.TenantModeConfig{AccessMode: store.AccessSingle, SingleAccountID: x})
 	dev1, ch1 := f.device(t1)
-	if ok, err := f.coord.EnsureTenantDeviceAutoGrant(ctx, dev1); err != nil || !ok {
+	if ok, err := f.host(dev1); err != nil || !ok {
 		t.Fatalf("single auto grant: ok=%v err=%v", ok, err)
 	}
 	waitPush(t, ch1, x)
@@ -356,7 +419,10 @@ func TestReviewRegressionsModeTransitionsPoolExpiryAndVoluntaryReturn(t *testing
 	if err := f.coord.ExpireGrants(); err != nil {
 		t.Fatal(err)
 	}
-	f.coord.SyncTenantDevices(ctx, t1)
+	// Its account is gone, so the device has to start again.
+	if ok, err := f.host(dev1); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
 	waitPush(t, ch1, y)
 	open, _ := f.st.ListDeviceOpenGrants(dev1)
 	if len(open) != 1 || open[0].AccountID != y || !open[0].ViaPool || !open[0].FollowPoolExpiry || open[0].EndsAt != expShort {
@@ -367,7 +433,7 @@ func TestReviewRegressionsModeTransitionsPoolExpiryAndVoluntaryReturn(t *testing
 	pX := f.pool(x)
 	t2 := f.tenant(&store.TenantModeConfig{AccessMode: store.AccessSingle, SingleAccountID: x})
 	dev2, _ := f.device(t2)
-	_, _ = f.coord.EnsureTenantDeviceAutoGrant(ctx, dev2)
+	_, _ = f.host(dev2)
 	if _, err := f.st.UpdateTenantWithSync(t2, store.TenantInput{
 		Name: "T2-ManagedSame", Status: "active", MaxDevices: 5,
 		Pools: []store.TenantPoolInput{{PoolID: pX, ExpiresAt: expShort}},
@@ -384,7 +450,7 @@ func TestReviewRegressionsModeTransitionsPoolExpiryAndVoluntaryReturn(t *testing
 	// 2. single -> pool_free without covering pool must retire the old direct grant via ExpireGrants.
 	t3 := f.tenant(&store.TenantModeConfig{AccessMode: store.AccessSingle, SingleAccountID: x})
 	dev3, _ := f.device(t3)
-	_, _ = f.coord.EnsureTenantDeviceAutoGrant(ctx, dev3)
+	_, _ = f.host(dev3)
 	if _, err := f.st.UpdateTenantWithSync(t3, store.TenantInput{
 		Name: "T3-Free", Status: "active", MaxDevices: 5,
 		Pools: []store.TenantPoolInput{{PoolID: pY, ExpiresAt: 0}},
@@ -415,6 +481,9 @@ func TestReviewRegressionsModeTransitionsPoolExpiryAndVoluntaryReturn(t *testing
 	drain(ch1)
 	f.advance(3 * time.Hour)
 	f.coord.RunTick(ctx)
+	if ok, err := f.host(dev1); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
 	waitPush(t, ch1, z)
 	ta1, _ := f.st.GetTenantAccess(t1)
 	if ta1.CurrentAccountID != z {
@@ -426,6 +495,7 @@ func TestReviewRegressionsModeTransitionsPoolExpiryAndVoluntaryReturn(t *testing
 	tB := f.tenant(&store.TenantModeConfig{AccessMode: store.AccessSingle, SingleAccountID: bAcc})
 	devB, chB := f.device(tB)
 	leaseTo(t, f.coord, bAcc, devB, store.GrantTerm{Minutes: 600, ForceDirect: true})
+	f.resume(devB, f.h.Current(devB).ID)
 	waitPush(t, chB, bAcc)
 	gB, _, _ := f.st.CheckActiveGrantValid(devB)
 	accB, _, err := f.st.GetAccountTokens(bAcc)
@@ -440,7 +510,7 @@ func TestReviewRegressionsModeTransitionsPoolExpiryAndVoluntaryReturn(t *testing
 	if err := f.st.ConfirmLeaseReturnWipe(gB.ID, bAcc, devB, nextGen, true); err != nil {
 		t.Fatal(err)
 	}
-	f.coord.AfterLeaseReturned(ctx, devB, bAcc)
+	f.coord.AfterSessionReturn(ctx, devB, bAcc, f.h.Current(devB).ID)
 	if gAfter, _, _ := f.st.CheckActiveGrantValid(devB); gAfter != nil {
 		t.Fatalf("voluntary return of current account must not re-lease: %+v", gAfter)
 	}
@@ -451,7 +521,7 @@ func TestReviewRegressionsModeTransitionsPoolExpiryAndVoluntaryReturn(t *testing
 	pRace := f.pool(a1, a2)
 	tRace := f.tenant(managedConfig(store.SwapPolicyManual, 3, false), pRace)
 	devR, _ := f.device(tRace)
-	_, _ = f.coord.EnsureTenantDeviceAutoGrant(ctx, devR)
+	_, _ = f.host(devR)
 	swOut, err := f.coord.RequestSwap(ctx, tRace, devR, store.SwapSourcePortal, "test")
 	if err != nil || swOut.Status != store.SwapPending {
 		t.Fatalf("create pending swap: %+v %v", swOut, err)
@@ -539,7 +609,7 @@ func TestExclusiveExpiryScanPrefersAvailableCard(t *testing.T) {
 	sample(b, 100)
 	sample(c, 0)
 	f.coord.runExpiryPass(t.Context())
-	state, err := s.BuildSnapshot("tenant", tenant, "", nil)
+	state, err := s.BuildSnapshot("tenant", tenant, nil)
 	if err != nil || state.Devices[0].ExclusiveCurrentID != c {
 		t.Fatal(state.Devices, err)
 	}
