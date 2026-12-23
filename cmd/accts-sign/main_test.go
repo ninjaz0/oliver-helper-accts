@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"os"
@@ -91,7 +92,7 @@ func TestKeysAndSigning(t *testing.T) {
 	}
 
 	release := filepath.Join(dir, "release")
-	writeRelease(t, release)
+	writeRelease(t, release, program("new", known...))
 	sign := func(typed string, passwords ...string) error {
 		return tool{out: &out, password: answers(passwords...), confirm: answers(typed), keys: known}.run([]string{"sign", "-private", private("main"), "-dir", release})
 	}
@@ -133,26 +134,43 @@ func TestKeysAndSigning(t *testing.T) {
 	}
 }
 
-func writeRelease(t *testing.T, dir string) {
+// program stands for what a client build contains: its keys and other bytes.
+func program(text string, keys ...update.ReleaseKey) []byte {
+	b := []byte("MZ" + text + "\n# keys\n")
+	for _, k := range keys {
+		b = append(b, k.String()+"\n"...)
+	}
+	return append(b, 0)
+}
+
+func packed(t *testing.T, data []byte) []byte {
 	t.Helper()
-	blob := []byte("compressed")
-	p := filepath.Join(dir, "files", "x")
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	var b bytes.Buffer
+	z := gzip.NewWriter(&b)
+	_, err := z.Write(data)
+	if err := errors.Join(err, z.Close()); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(p, blob, 0o644); err != nil {
+	return b.Bytes()
+}
+
+// writeRelease makes what accts-release leaves: a Windows program, packed, and
+// its description. change edits the description before it is written.
+func writeRelease(t *testing.T, dir string, data []byte, change ...func(*update.BundleRelease)) {
+	t.Helper()
+	blob := packed(t, data)
+	if err := os.MkdirAll(filepath.Join(dir, "files"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	sum, size, err := update.HashFile(p)
-	if err != nil {
+	b := &update.BundleRelease{Files: []update.FileArtifact{{Path: update.WindowsProgram, SHA256: digest(data), Size: int64(len(data)), Mode: 0o755,
+		GzURL: "/downloads/files/" + digest(blob) + ".gz", GzSHA256: digest(blob), GzSize: int64(len(blob))}}}
+	if err := os.WriteFile(filepath.Join(dir, "files", digest(blob)+".gz"), blob, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(p, filepath.Join(dir, "files", sum+".gz")); err != nil {
-		t.Fatal(err)
+	for _, f := range change {
+		f(b)
 	}
-	r := update.Release{Product: update.Product, Version: "0.7.1", Build: 710, PublishedAt: "2026-12-24T00:00:00Z",
-		Windows: map[string]*update.BundleRelease{"amd64": {Files: []update.FileArtifact{{Path: update.WindowsProgram, SHA256: strings.Repeat("a", 64), Size: 20, Mode: 0o755,
-			GzURL: "/downloads/files/" + sum + ".gz", GzSHA256: sum, GzSize: size}}}}}
+	r := update.Release{Product: update.Product, Version: "0.7.1", Build: 710, PublishedAt: "2026-12-24T00:00:00Z", Windows: map[string]*update.BundleRelease{"amd64": b}}
 	raw, _ := json.MarshalIndent(r, "", "  ")
 	if err := os.WriteFile(filepath.Join(dir, "release-710.json"), raw, 0o644); err != nil {
 		t.Fatal(err)

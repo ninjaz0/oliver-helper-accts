@@ -259,6 +259,27 @@ test('a server that records nothing says so in the device list, and is asked aga
   assert.equal(exitNotes(s.model), '');
 });
 
+test('without any device the list still says that nothing is recorded', async (t) => {
+  const s = server(t);
+  s.model.open({ devices: [] });
+  const first = await s.next('current');
+  assert.deepEqual(first.params, { poll: false });
+  first.answer({ problem: '没有配置观测入口，出口 IP 没有在记录', serverTime: at });
+  await s.settle();
+  assert.match(exitNotes(s.model), /没有配置观测入口，出口 IP 没有在记录。/);
+  s.model.read(true);
+  await s.reply('current', { serverTime: at, entries: [{ family: 4, state: 'problem', reason: '入口证书无效' }], geo: { loaded: false } });
+  assert.match(exitNotes(s.model), /IPv4 观测入口异常.*入口证书无效/);
+  // The first computer appears: the next refresh asks for it.
+  s.model.target.devices = ['d1'];
+  s.model.read(true);
+  const next = await s.next('current');
+  assert.equal(next.params.deviceIds, 'd1');
+  next.answer(present('1.1.1.1'));
+  await s.settle();
+  assert.equal(s.model.current.devices.length, 1);
+});
+
 test('a session without the role loses all addresses at once', async (t) => {
   const s = await opened(t);
   s.model.read(true);

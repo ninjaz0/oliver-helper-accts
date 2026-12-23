@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/testutil"
@@ -311,6 +313,86 @@ func (w slowReleaseWriter) SetWriteDeadline(deadline time.Time) error {
 func (w slowReleaseWriter) Write(p []byte) (int, error) {
 	time.Sleep(20 * time.Millisecond)
 	return w.ResponseWriter.Write(p)
+}
+
+// pipeListener serves connections in memory, on the clock of a test bubble.
+type pipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+func (l *pipeListener) Close() error   { close(l.closed); return nil }
+func (l *pipeListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+// A proxy in front may take a lot at once and then nothing for minutes, while a
+// slow user empties its buffer. That must not end the download, but nobody may
+// hold a connection for as long as they like either.
+func TestReleaseDownloadLimits(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte(strings.Repeat("0123456789abcdef", 4<<20/16))
+	name := update.ArtifactPrefix("1.0.0", 1, hexSum(data)) + ".dmg"
+	if err := os.WriteFile(filepath.Join(dir, name), data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name  string
+		chunk int // bytes the client takes every pause
+		pause time.Duration
+		whole bool
+		by    time.Duration // when it is over at the latest
+	}{
+		{"at once", 1 << 20, 0, true, time.Second},
+		{"minutes between large pieces", 1 << 20, 3 * time.Minute, true, 17 * time.Minute},
+		{"16 KB a second", 16 << 10, time.Second, true, 5 * time.Minute},
+		{"1 KB a second", 1 << 10, time.Second, false, 20 * time.Minute},
+		{"nothing at all", 0, time.Second, false, 11 * time.Minute},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				mux := http.NewServeMux()
+				(&Server{releasesDir: dir}).registerReleaseRoutes(mux)
+				l := &pipeListener{make(chan net.Conn), make(chan struct{})}
+				// Like the real server.
+				srv := &http.Server{Handler: mux, WriteTimeout: time.Minute}
+				served := make(chan struct{})
+				go func() { defer close(served); _ = srv.Serve(l) }()
+				defer func() { srv.Close(); <-served }()
+				client, server := net.Pipe()
+				defer client.Close()
+				l.conns <- server
+				began, got := time.Now(), 0
+				if _, err := io.WriteString(client, "GET /downloads/"+name+" HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				buf := make([]byte, max(c.chunk, 1))
+				for err == nil && time.Since(began) < 24*time.Hour {
+					time.Sleep(c.pause)
+					if c.chunk == 0 {
+						// The server gives up by itself, which the other end only
+						// notices when it reads at last.
+						if time.Since(began) < c.by {
+							continue
+						}
+					}
+					var n int
+					n, err = io.ReadFull(client, buf)
+					got += n
+				}
+				if whole := got > len(data); whole != c.whole || time.Since(began) > c.by+c.pause {
+					t.Fatalf("got %d of %d bytes in %v", got, len(data), time.Since(began))
+				}
+			})
+		})
+	}
 }
 
 func TestReleaseSlowDownloadRenewsWriteDeadline(t *testing.T) {

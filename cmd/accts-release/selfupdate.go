@@ -92,17 +92,16 @@ func verifyKeys(o options, files map[string]bundleFile) error {
 		if bytes.Contains(data, []byte("oliver-accts-trial")) {
 			return fmt.Errorf("%s 是演练用的试验版，不能发布", name)
 		}
-		for _, k := range keys {
-			if !bytes.Contains(data, []byte(k.String())) {
-				return fmt.Errorf("%s 没有内置发布公钥 %s，请用当前源码重新构建", name, k.Name)
-			}
+		if err := update.CheckEmbeddedKeys(data, keys); err != nil {
+			return fmt.Errorf("%s %w，请用当前源码重新构建", name, err)
 		}
 		return nil
 	}
 	if !o.windowsOnly {
-		const program = "Contents/MacOS/OliverACCTS"
-		if err := check(program, files[program].data); err != nil {
-			return err
+		for _, program := range []string{"Contents/MacOS/OliverACCTS", "Contents/Helpers/accts-agent"} {
+			if err := check(program, files[program].data); err != nil {
+				return err
+			}
 		}
 	}
 	for arch, name := range windowsPrograms(o) {

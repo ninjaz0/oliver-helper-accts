@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/update"
@@ -15,12 +16,15 @@ import (
 
 // memoryKeychain stands for the login keychain.
 type memoryKeychain struct {
+	mu     sync.Mutex
 	items  map[string]string
 	locked error
 	forget bool // says that it stored something, but did not
 }
 
 func (k *memoryKeychain) store(item, password string) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
 	if k.locked != nil {
 		return k.locked
 	}
@@ -31,6 +35,8 @@ func (k *memoryKeychain) store(item, password string) error {
 }
 
 func (k *memoryKeychain) load(item string) (string, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
 	if k.locked != nil {
 		return "", k.locked
 	}
@@ -40,7 +46,12 @@ func (k *memoryKeychain) load(item string) (string, error) {
 	return k.items[item], nil
 }
 
-func (k *memoryKeychain) remove(item string) error { delete(k.items, item); return nil }
+func (k *memoryKeychain) remove(item string) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	delete(k.items, item)
+	return nil
+}
 
 func TestKeychainSigning(t *testing.T) {
 	dir := t.TempDir()
@@ -109,7 +120,7 @@ func TestKeychainSigning(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	writeRelease(t, release)
+	writeRelease(t, release, program("new", known...))
 	signature, record := filepath.Join(release, "signed", "710.json"), filepath.Join(dir, "private", signedLog)
 	sign := func(args ...string) error {
 		return run(append([]string{"sign", "-private", private, "-dir", release}, args...)...)

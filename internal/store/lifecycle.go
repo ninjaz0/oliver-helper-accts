@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"time"
 )
 
 // SetLeaseOfflineTimeout configures contact checks at coordinator startup.
@@ -14,15 +15,22 @@ func bumpDevice(tx *sql.Tx, id string) error {
 }
 
 func (s *Store) beginContact(id string) (*sql.Tx, int64, error) {
+	tx, at, err := s.beginContactAt(id)
+	return tx, at.Unix(), err
+}
+
+// beginContactAt also tells the exact time. It is read when nothing else can use
+// the database any more, so answers are in the order of these times.
+func (s *Store) beginContactAt(id string) (*sql.Tx, time.Time, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return nil, 0, err
+		return nil, time.Time{}, err
 	}
-	now := s.now().Unix()
-	_, _, _, events, err := s.expireTx(tx, now, s.offlineSeconds, id)
+	now := s.now()
+	_, _, _, events, err := s.expireTx(tx, now.Unix(), s.offlineSeconds, id)
 	if err != nil {
 		tx.Rollback()
-		return nil, 0, err
+		return nil, time.Time{}, err
 	}
 	// Contact-time expiries are reported once the caller commits via
 	// commitTx/rejectContact; callers must defer rollbackTx.
@@ -168,11 +176,12 @@ type Contact struct {
 }
 
 type Verdict struct {
-	Decision                            string
-	GrantID, AccountID, Mode            string
-	Seq, Generation, ServerTime, EndsAt int64
-	VerifyBy                            int64 // The part of EndsAt that is a usage check, not the grant's term.
-	OwnLogin                            bool  // The computer keeps the login, Generation is its version.
+	Decision                 string
+	GrantID, AccountID, Mode string
+	Seq, Generation, EndsAt  int64
+	ServerTime               time.Time // when this was decided
+	VerifyBy                 int64     // The part of EndsAt that is a usage check, not the grant's term.
+	OwnLogin                 bool      // The computer keeps the login, Generation is its version.
 }
 
 // RecordClientPresence is only for display. Reading the account list cannot
@@ -192,16 +201,17 @@ func (s *Store) RecordClientPresence(id, local string) error {
 // CheckContact validates and renews in one immediate transaction. In particular
 // a resume request cannot discover and silently adopt a replacement grant.
 func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
-	tx, now, err := s.beginContact(id)
+	tx, at, err := s.beginContactAt(id)
 	if err != nil {
 		return v, err
 	}
+	now := at.Unix()
 	defer s.rollbackTx(tx)
 	d, err := dispatchState(tx, id)
 	if err != nil {
 		return v, err
 	}
-	v = Verdict{Decision: "none", Seq: d.Seq, ServerTime: now}
+	v = Verdict{Decision: "none", Seq: d.Seq, ServerTime: at}
 	var status, outcome, access, target string
 	var late, cleaned bool
 	err = tx.QueryRow(`SELECT g.id,g.account_id,g.kind,g.status,g.return_outcome,`+deliveredVersionSQL("g", "a")+`,g.login_id<>'',g.ends_at,

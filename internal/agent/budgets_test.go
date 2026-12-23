@@ -44,7 +44,7 @@ func TestSuccessfulPushRetiresPreviousBudgetCleanup(t *testing.T) {
 }
 
 func TestBudgetWaitRecovery(t *testing.T) {
-	for _, tc := range []string{"refill", "spent", "unavailable", "missed_wipe", "stop", "changed_login", "expired_cycle", "unrelated_pool", "late_usage", "different_access", "canceled_while_offline"} {
+	for _, tc := range []string{"refill", "spent", "unavailable", "missed_wipe", "stop", "changed_login", "expired_cycle", "unrelated_pool", "late_usage", "different_access", "canceled_while_offline", "new_period_before_first_state"} {
 		t.Run(tc, func(t *testing.T) {
 			interrupted := tc == "unavailable" || tc == "missed_wipe"
 			c, h := newTestCore(t)
@@ -52,10 +52,29 @@ func TestBudgetWaitRecovery(t *testing.T) {
 			writeTestFile(t, auth, personalLogin)
 			var phase, streams, acknowledgements atomic.Int32
 			resetAt := time.Now().Add(time.Hour).Unix()
+			pending := func() []budgetCleanup {
+				if phase.Load() > 0 && acknowledgements.Load() == 0 {
+					return []budgetCleanup{{ID: "task", GrantID: "g", DeviceSeq: 4}}
+				}
+				return nil
+			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/agent/v1/state":
 					stage := phase.Load()
+					if tc == "new_period_before_first_state" && stage == 0 {
+						// Nothing is known about the old period when the wipe comes.
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					if tc == "new_period_before_first_state" && stage == 1 {
+						// The first answer after the wipe already shows the next period.
+						// The server ended the consent together with the old one.
+						resetAt := resetAt + 604800
+						_ = json.NewEncoder(w).Encode(map[string]any{"deviceId": "dev", "grants": []any{}, "tenantAccessMode": "pool_managed", "budgetCleanup": pending(),
+							"budgets": []RemoteBudget{{ID: "rule", Scope: "pool", Name: "演示池", Managed: true, State: "enforce", Mode: "tokens", Period: "week", Used: 60, Remaining: 40, Limit: 100, Status: "waiting", ResetAt: resetAt}}})
+						return
+					}
 					b := RemoteBudget{ID: "rule", Scope: "pool", Name: "演示池", Managed: true, State: "enforce", Mode: "tokens", Period: "week", Used: 60, Remaining: 40, Limit: 100, Status: "ok", ResetAt: resetAt}
 					if stage == 1 {
 						b.Status = "waiting"
@@ -66,7 +85,7 @@ func TestBudgetWaitRecovery(t *testing.T) {
 					if stage == 2 && tc == "unrelated_pool" {
 						b.ID = "another"
 					}
-					if stage == 2 && tc == "expired_cycle" {
+					if stage == 2 && (tc == "expired_cycle" || tc == "new_period_before_first_state") {
 						b.ResetAt += 604800
 					}
 					state := map[string]any{"deviceId": "dev", "grants": []any{}, "tenantAccessMode": "pool_managed", "budgets": []RemoteBudget{b}}
@@ -74,14 +93,14 @@ func TestBudgetWaitRecovery(t *testing.T) {
 						b.Status, b.Managed = "ok", false
 						state["tenantAccessMode"], state["budgets"] = "pool_free", []RemoteBudget{b}
 					}
-					if stage == 2 && tc != "canceled_while_offline" {
+					if stage == 2 && tc != "canceled_while_offline" && tc != "new_period_before_first_state" {
 						state["budgetResumeId"] = "rule"
 					}
 					if stage == 2 && tc == "different_access" {
 						state["tenantAccessMode"] = "direct"
 					}
-					if stage > 0 && acknowledgements.Load() == 0 {
-						state["budgetCleanup"] = []budgetCleanup{{ID: "task", GrantID: "g", DeviceSeq: 4}}
+					if tasks := pending(); tasks != nil {
+						state["budgetCleanup"] = tasks
 					}
 					_ = json.NewEncoder(w).Encode(state)
 					return

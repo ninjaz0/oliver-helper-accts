@@ -752,6 +752,25 @@ func TestAgentLeavesWithoutAGap(t *testing.T) {
 	d.history(egress.V4, "first 0-0 "+exitA4+", restart 100-100 "+exitA4)
 }
 
+// A new server has no devices yet. The console still learns whether the entry
+// works. No address is involved, so nobody is written down for it.
+func TestObservationWithoutDevices(t *testing.T) {
+	e := newEgressEnv(t)
+	const path = "/api/admin/egress/current"
+	out, _ := e.admin(path, 200)
+	if out["problem"] != nil || out["devices"] != nil || out["past"] != nil || len(out["entries"].([]any)) != 2 || out["geo"] == nil || out["serverTime"] == "" {
+		t.Fatal(out)
+	}
+	e.reopen(func(c *EgressConfig) { c.Entries = nil })
+	if out, _ := e.admin(path, 200); !strings.Contains(fmt.Sprint(out["problem"]), "没有配置观测入口") {
+		t.Fatal(out)
+	}
+	if out, _ := e.admin("/api/admin/egress/views", 200); len(out["views"].([]any)) != 0 {
+		t.Fatal("counted as a look at addresses", out)
+	}
+	e.web("nobody", path, 401)
+}
+
 // Without an entry the server runs, but never looks as if it recorded.
 func TestObservationWithoutEntry(t *testing.T) {
 	e := newEgressEnv(t)
@@ -1041,7 +1060,7 @@ func TestAdminReads(t *testing.T) {
 	}
 	history("tenantId=t_missing", 404)
 	e.admin("/api/admin/egress/current?tenantId=t_missing", 404)
-	for _, bad := range []string{"", "?tenantId=" + e.tenant + "&deviceIds=" + a.id, "?deviceIds=" + strings.Repeat("d,", 201), "?deviceIds=" + strings.Repeat("d", 65)} {
+	for _, bad := range []string{"?tenantId=" + e.tenant + "&deviceIds=" + a.id, "?deviceIds=" + strings.Repeat("d,", 201), "?deviceIds=" + strings.Repeat("d", 65)} {
 		e.admin("/api/admin/egress/current"+bad, 400)
 	}
 	if out, _ := e.admin("/api/admin/egress/current?deviceIds="+b.id+",dev_missing,"+other.id, 200); len(out["devices"].([]any)) != 2 {

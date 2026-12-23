@@ -822,23 +822,56 @@ func TestNewerTermByServerTime(t *testing.T) {
 	at := func(sec float64) time.Time { return base.Add(time.Duration(sec * float64(time.Second))) }
 	for _, tc := range []struct {
 		name           string
-		sent, answered float64 // the list, the decision is sent at 15 and made in second 15
+		sent, answered float64 // the list, the decision is sent at 15
+		made           float64 // the decision, by the clock of the server
 		end            float64
 	}{
-		{"asked before, made after", 14, 17, 3600},
-		{"asked after, made after", 16, 17, 3600},
-		{"asked after, made before", 16, 13, 20}, // the server set its clock
-		{"same second, asked after", 15.2, 15.4, 3600},
-		{"same second, asked before", 14.9, 15.4, 20},
+		{"asked before, made after", 14, 17, 15, 3600},
+		{"asked after, made after", 16, 17, 15, 3600},
+		{"asked after, made before", 16, 13, 15, 20}, // the server set its clock
+		// The two crossed on their way, both made within the same second.
+		{"same second, asked after, made before", 15.2, 15.4, 15.6, 20},
+		{"same second, asked before, made after", 14.9, 15.8, 15.6, 3600},
+		{"same moment, asked after", 15.2, 15.6, 15.6, 3600},
+		{"same moment, asked before", 14.9, 15.6, 15.6, 20},
+		// A server that only tells the second.
+		{"same second, asked after", 15.2, 15.4, 15, 3600},
+		{"same second, asked before", 14.9, 15.4, 15, 20},
 	} {
 		c, _ := managedShare(t, "")
 		c.cloudGrants = []store.DeviceGrantView{{ID: "g", Status: "active", EndsAt: at(3600).UTC().Format(time.RFC3339)}}
 		c.listServerTime, c.listSent = at(tc.answered), sentAt{at(tc.sent), at(tc.sent)}
-		a := &confirmation{grantID: "g", sent: sentAt{at(15), at(15)}, serverTime: at(15), serverEndsAt: at(20)}
+		a, err := confirmed(hub.ServerMessage{ConnID: 1, ReqID: "r", GrantID: "g", Decision: "active", Mode: "lease",
+			ServerTime: at(tc.made).UTC().Format(time.RFC3339Nano), EndsAt: at(20).UTC().Format(time.RFC3339)}, sentAt{at(15), at(15)})
+		if err != nil {
+			t.Fatal(err)
+		}
 		ended := func(sec float64) bool { return c.grantEndedLocked(a, sentAt{at(sec), at(sec)}) }
 		if ended(tc.end-4) || !ended(tc.end+4) {
 			t.Error(tc.name, "does not end at", tc.end)
 		}
+	}
+}
+
+func TestDecisionAtFirstMillisecond(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Second)
+	c, _ := managedShare(t, "")
+	c.listServerTime = base.Add(time.Millisecond)
+	c.listSent = sentAt{base, base}
+	m := hub.ServerMessage{ConnID: 1, ReqID: "r", Decision: "active", ServerTime: base.Format(time.RFC3339)}
+	send := sentAt{base.Add(time.Millisecond), base.Add(time.Millisecond)}
+	old, err := confirmed(m, send)
+	if err != nil || c.listNewerLocked(old) {
+		t.Fatal("legacy second", err)
+	}
+	m.ServerTime = base.Format("2006-01-02T15:04:05.000Z07:00")
+	next, err := confirmed(m, send)
+	if err != nil || !c.listNewerLocked(next) {
+		t.Fatal("lost .000 precision", err)
+	}
+	old.supersede(next)
+	if !c.listNewerLocked(old) {
+		t.Fatal("lost precision after supersede")
 	}
 }
 
