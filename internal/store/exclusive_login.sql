@@ -18,7 +18,6 @@ CREATE TABLE IF NOT EXISTS exclusive_logins (
     -- relies on them.
     chatgpt_account_id TEXT NOT NULL DEFAULT '',
     chatgpt_user_id TEXT NOT NULL DEFAULT '',
-    plan_type TEXT NOT NULL DEFAULT '',
     at_expires_at INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     uploaded_at INTEGER NOT NULL,

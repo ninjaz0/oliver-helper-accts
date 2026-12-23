@@ -264,7 +264,8 @@ func TestExclusiveAllocationFreshnessScopeAndExpiry(t *testing.T) {
 	if success.Load() != 1 {
 		t.Fatal("allocation race", success.Load())
 	}
-	owner := loadExclusiveTest(t, s, a.ID).TenantID
+	a = loadExclusiveTest(t, s, a.ID)
+	owner := a.TenantID
 	if owner == v {
 		u, v = v, u
 	}

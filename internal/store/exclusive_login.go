@@ -381,8 +381,8 @@ func (s *Store) SaveDeviceLogin(tenant, device, card, flow string, in DeviceLogi
 	if err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`INSERT INTO exclusive_logins(id,card_id,device_id,tenant_id,version,state,enc_tokens,rt_fingerprint,chatgpt_account_id,chatgpt_user_id,plan_type,at_expires_at,created_at,uploaded_at,used_at)
- VALUES(?,?,?,?,?,'active',?,?,?,?,?,?,?,?,?)`, id, card, device, tenant, in.Version, sealed, fp, in.AccountID, in.UserID, plan, in.ATExpiresAt, now, now, now); err != nil {
+	if _, err = tx.Exec(`INSERT INTO exclusive_logins(id,card_id,device_id,tenant_id,version,state,enc_tokens,rt_fingerprint,chatgpt_account_id,chatgpt_user_id,at_expires_at,created_at,uploaded_at,used_at)
+ VALUES(?,?,?,?,?,'active',?,?,?,?,?,?,?,?)`, id, card, device, tenant, in.Version, sealed, fp, in.AccountID, in.UserID, in.ATExpiresAt, now, now, now); err != nil {
 		return err
 	}
 	note := ""
@@ -390,9 +390,6 @@ func (s *Store) SaveDeviceLogin(tenant, device, card, flow string, in DeviceLogi
 		note = "OpenAI 没有接受密码，这次用邮箱验证码登录"
 	}
 	if _, err = tx.Exec(`UPDATE exclusive_accounts SET plan_type=?,verified_at=CASE WHEN verified_at=0 THEN ? ELSE verified_at END,fault='',fault_at=0,fault_count=0,login_note=?,signin_turn=signin_turn+1 WHERE id=?`, plan, now, note, card); err != nil {
-		return err
-	}
-	if err = s.resumeOrderTx(tx, card, now); err != nil {
 		return err
 	}
 	if err = s.recordAuditTx(tx, tenant, DeviceOwner(device), "exclusive.device_login", "exclusive", card, cmp.Or(note, "已在电脑上登录"), now); err != nil {
@@ -687,8 +684,9 @@ func (s *Store) deliverWaitingTx(tx *sql.Tx, order string, now int64) (string, e
 
 // ConfirmFault takes a card out of use after the server itself found with a
 // computer's login that the subscription ended. The time that is left is kept
-// for the owner. It reports false if that login has ended meanwhile: then the
-// answer is about an earlier service, and nothing changes.
+// for the owner. It reports false if that login has ended meanwhile, or the
+// administrator has corrected the plan: then the answer is out of date, and
+// nothing changes.
 func (s *Store) ConfirmFault(l OwnLogin, fault string) (bool, error) {
 	if !IsFault(fault) {
 		return false, ErrInvalid
@@ -706,8 +704,11 @@ func (s *Store) ConfirmFault(l OwnLogin, fault string) (bool, error) {
 		return false, err
 	}
 	a, err := scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=?`, l.CardID), now)
-	if err != nil || a.Fault != "" {
-		return err == nil, err
+	if err != nil || a.PlanType != l.Plan {
+		return false, err
+	}
+	if a.Fault != "" {
+		return true, nil
 	}
 	if err = s.faultTx(tx, a, fault, now); err != nil {
 		return false, err
@@ -836,11 +837,6 @@ func (s *Store) EditExclusive(id string, in ExclusiveEdit, actor string) error {
 			return err
 		}
 		if _, err = tx.Exec(`UPDATE exclusive_accounts SET tenant_id=NULL,ends_at=?,service_started_at=0,verified_at=0,quota_json='',quota_updated_at=0,quota_error='',sample_id='' WHERE id=?`, int64(stockEndsAt), id); err != nil {
-			return err
-		}
-	} else if owner != "" && (a.computers || a.serverReady() && a.ATExpiresAt > now) {
-		// A login survived the trouble, so the card is in use from now on.
-		if err = s.resumeOrderTx(tx, id, now); err != nil {
 			return err
 		}
 	}
@@ -1079,21 +1075,28 @@ func (s *Store) OwnLogins(card string) ([]OwnLogin, error) {
 
 // SaveOwnQuota stores a reading that the server made with a computer's login.
 func (s *Store) SaveOwnQuota(l OwnLogin, q QuotaSnapshot, problem string) error {
-	now := s.Now().Unix()
-	windows, reason := exclusiveWindows(l.Plan, q, now)
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	a, err := scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=?`, l.CardID), now)
+	now := s.Now().Unix()
+	// A late reading must not cross a change of holder or plan.
+	a, err := scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=? AND tenant_id=? AND plan_type=?
+ AND EXISTS(SELECT 1 FROM exclusive_logins WHERE id=? AND device_id=? AND card_id=exclusive_accounts.id
+ AND tenant_id=exclusive_accounts.tenant_id AND state='active' AND NOT `+loginOverSQL+`)`, l.CardID, l.TenantID, l.Plan, l.ID, l.DeviceID, now), now)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	if a.Status == "expired" || a.outdated(s.readTime(q)) {
+	readAt := s.readTime(q)
+	if a.outdated(readAt) {
 		return nil
 	}
-	if err = a.saveReadingTx(tx, windows, cmp.Or(problem, reason), s.readTime(q), now); err != nil {
+	windows, reason := exclusiveWindows(l.Plan, q, now)
+	if err = a.saveReadingTx(tx, windows, cmp.Or(problem, reason), readAt, now); err != nil {
 		return err
 	}
 	return tx.Commit()

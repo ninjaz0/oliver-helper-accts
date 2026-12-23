@@ -124,7 +124,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
   let copyNotice;
   const visible = () => windowVisible && focused && shown && watching();
   const same = (turn, id) => turn === epoch && id === viewed && visible() && !menu && !accountsLocked(view);
-  let redrawTimer, tickTimer, copiedTimer;
+  let redrawTimer, tickTimer, copiedTimer, asked = false;
   let dom = {};
 
   const cards = () => (view?.exclusiveAccounts || []).slice().sort(byTerm);
@@ -448,6 +448,20 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       ...rows, note ? h('div', { class: 'xc-warn' }, note) : null);
   }
 
+  const restarts = () => !!(view?.restartsDesktop || view?.restoreRestartsDesktop);
+
+  // ChatGPT may have been started since the last push. Look again, and if the
+  // card did not say what a click interrupts, say it first.
+  async function press(card, run) {
+    if (asked) return;
+    const told = restarts(), installed = view?.installedEmail;
+    asked = true;
+    try { await refresh?.(); } finally { asked = false; }
+    if (busy) return;
+    if (card.id !== viewed || installed !== view?.installedEmail || !told && restarts()) redraw();
+    else run();
+  }
+
   function login(card, now) {
     const installed = view.installedEmail || '';
     const active = installed === card.email;
@@ -489,7 +503,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
         disabled: !!busy || accountsLocked(view) || empty || (pending && !!installed) ||
           // Signing out and cancelling stay possible without a network.
           (!active && !pending && (held() || !isUsable(card, now) || codeError === OFFLINE)),
-        onClick: () => active && confirmExit ? confirmExit(run) : op(key, run),
+        onClick: () => pending ? op(key, run) : press(card, () => active && confirmExit ? confirmExit(run) : op(key, run)),
       }),
       status ? h('div', { class: 'xc-status', role: 'status' }, status) : null);
   }

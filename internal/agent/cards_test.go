@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -137,6 +138,7 @@ type signinGateway struct {
 	person chan vault.TokenBundle // what somebody did on OpenAI's page
 	skew   atomic.Int64           // of the computer's clock
 	cut    atomic.Bool            // no way to the server
+	busy   atomic.Int32           // requests that the server works on
 	begun  atomic.Int32
 	ended  atomic.Int32
 }
@@ -152,6 +154,8 @@ func newSigninGateway(t *testing.T) *signinGateway {
 	t.Cleanup(agent.SignsIn(g.core, g.page))
 	inner := g.server.Config.Handler
 	g.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.busy.Add(1)
+		defer g.busy.Add(-1)
 		if g.cut.Load() {
 			panic(http.ErrAbortHandler)
 		}
@@ -243,8 +247,8 @@ func (g *signinGateway) until(what string, ok func() bool) {
 	for until := time.Now().Add(8 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(until) {
 			s := g.core.Snapshot()
-			disk, _ := os.ReadFile(g.path)
-			g.t.Fatalf("%s: state=%s error=%s cards=%+v disk=%.300s", what, s.ConnectionState, s.LastError, s.ExclusiveState, disk)
+			disk, err := os.ReadFile(g.path)
+			g.t.Fatalf("%s: state=%s error=%s cards=%+v disk=%.300s %v", what, s.ConnectionState, s.LastError, s.ExclusiveState, disk, err)
 		}
 		g.core.TriggerGrantsRefresh()
 	}
@@ -397,10 +401,13 @@ func TestOwnLoginWithoutContact(t *testing.T) {
 		t.Fatal("stopped too early")
 	}
 	g.skew.Store(int64(25 * time.Hour))
-	g.until("still installed after a day", func() bool { return !g.installed("one") })
-	if data, _ := os.ReadFile(g.path); string(data) != g.personal {
-		t.Fatal("the personal login is not back")
-	}
+	g.until("still installed after a day", func() bool {
+		data, err := os.ReadFile(g.path)
+		if errors.Is(err, os.ErrNotExist) || err == nil && string(data) != g.personal && !g.installed("one") {
+			t.Fatalf("neither the login of the card nor the personal one: %.300s %v", data, err)
+		}
+		return err == nil && string(data) == g.personal
+	})
 	g.cut.Store(false)
 	g.until("does not come back", func() bool { return g.installed("one") })
 }
@@ -419,7 +426,9 @@ func TestOwnLoginRenewedByTheServer(t *testing.T) {
 	g.server.CloseClientConnections()
 	away := int64(11 * 24 * time.Hour)
 	g.skew.Store(away)
-	g.until("still installed", func() bool { return !g.installed("one") && !g.hub.IsOnline(g.device()) })
+	// A request that came in before the cut still counts as contact, at the time
+	// when the server is done with it.
+	g.until("still installed", func() bool { return !g.installed("one") && g.busy.Load() == 0 })
 	g.offset.Store(away) // the server heard from it 11 days ago
 	own, err := g.db.OwnLogins(id)
 	g.must(err)

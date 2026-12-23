@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"testing"
 	"testing/synctest"
@@ -115,4 +116,26 @@ func TestClipboardRetryAndShutdown(t *testing.T) {
 			t.Fatal("shutdown budget or late copy")
 		}
 	})
+}
+
+func TestSecretOnClipboard(t *testing.T) {
+	ours, other := uint64(7), uint64(8)
+	secret := []byte("s\x00e\x00\x00\x00")
+	token := clipToken{marker: ours, digest: sha256.Sum256(secret)}
+	for name, c := range map[string]struct {
+		marker *uint64
+		text   []byte
+		want   clearResult
+	}{
+		"as copied":                      {&ours, secret, clearCleared},
+		"put back without the marker":    {nil, secret, clearCleared},
+		"other text beside our marker":   {&ours, []byte("l\x00\x00\x00"), clearReplaced},
+		"a later copy of the same thing": {&other, secret, clearReplaced},
+		"something else":                 {nil, []byte("l\x00\x00\x00"), clearReplaced},
+		"no text":                        {&ours, nil, clearReplaced},
+	} {
+		if got := token.secretOnClipboard(c.marker, c.text); got != c.want {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
 }

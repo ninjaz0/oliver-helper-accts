@@ -20,7 +20,8 @@ func init() {
 func drillCrash(build string) bool { return strings.HasSuffix(build, "9") }
 
 // drillStep ends this process like a power cut, once: the file drill-cut names
-// the step, as in "before install" or "after install".
+// the step, as in "before install" or "after install". Where drill-wait names it,
+// this process waits until that file is gone.
 func drillStep(dir string, step func(string, func() error) error) func(string, func() error) error {
 	cut := func(at string) {
 		p := filepath.Join(dir, "drill-cut")
@@ -29,6 +30,14 @@ func drillStep(dir string, step func(string, func() error) error) func(string, f
 		}
 	}
 	return func(what string, do func() error) error {
+		p := filepath.Join(dir, "drill-wait")
+		for range 300 {
+			if b, err := os.ReadFile(p); err != nil || strings.TrimSpace(string(b)) != what {
+				break
+			}
+			_ = os.WriteFile(p+"ing", nil, 0o600)
+			time.Sleep(100 * time.Millisecond)
+		}
 		cut("before " + what)
 		err := do()
 		cut("after " + what)

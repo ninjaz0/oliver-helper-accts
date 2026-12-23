@@ -332,10 +332,10 @@ func TestLateConnectionEventAfterRunExit(t *testing.T) {
 	c.subMu.Unlock()
 	defer func() { c.subMu.Lock(); delete(c.sinks, id); c.subMu.Unlock() }()
 	c.mu.Lock()
-	gen := c.identityGen
+	gen, run := c.identityGen, c.daemonRun
 	c.mu.Unlock()
-	c.enqueueEvent(gen, DaemonEvent{Kind: "connection", State: "online"})
-	c.enqueueEvent(gen, DaemonEvent{Kind: "test_marker"})
+	c.enqueueEvent(gen, run, DaemonEvent{Kind: "connection", State: "online", Detail: "late one"})
+	c.enqueueEvent(gen, run, DaemonEvent{Kind: "test_marker"})
 	select {
 	case <-handled:
 	case <-time.After(5 * time.Second):
@@ -343,6 +343,35 @@ func TestLateConnectionEventAfterRunExit(t *testing.T) {
 	}
 	if s := c.Snapshot(); s.ConnectionState != "disconnected" || s.LastError != before.LastError {
 		t.Fatalf("late event replaced the final state: %q %q", s.ConnectionState, s.LastError)
+	}
+	if text := ProcessLog(c.stateDir, "agent").Tail(4000); !strings.Contains(text, "late online late one") {
+		t.Fatalf("not in the log:\n%s", text)
+	}
+}
+
+// An event belongs to the stream that sent it, whatever has begun or ended since.
+func TestConnectionEventsBelongToTheirStream(t *testing.T) {
+	c, _ := newTestCore(t)
+	c.daemonRun, c.daemonOver = 3, 2
+	for _, e := range []struct {
+		run   uint64
+		state string
+		want  string
+	}{{3, "online", "online"}, {2, "reconnecting", "online"}, {1, "reconnecting", "online"}, {3, "reconnecting", "reconnecting"}} {
+		c.handleDaemonEvent(c.identityGen, e.run, DaemonEvent{Kind: "connection", State: e.state})
+		if got := c.Snapshot().ConnectionState; got != e.want {
+			t.Fatalf("stream %d says %s: %s", e.run, e.state, got)
+		}
+	}
+	c.daemonOver, c.connectionState = 3, "disconnected"
+	c.handleDaemonEvent(c.identityGen, 3, DaemonEvent{Kind: "connection", State: "online"})
+	if got := c.Snapshot().ConnectionState; got != "disconnected" {
+		t.Fatal("a stream that is over is", got)
+	}
+	// What is no news about the connection still counts.
+	c.handleDaemonEvent(c.identityGen, 3, DaemonEvent{Kind: "revoked", Detail: "gone"})
+	if got := c.Snapshot().ConnectionState; got != "revoked" {
+		t.Fatal(got)
 	}
 }
 

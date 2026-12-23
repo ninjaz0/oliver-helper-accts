@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
@@ -73,14 +74,17 @@ func TestServerTakesAnotherPlanAtItsWord(t *testing.T) {
 		})
 	}
 	t.Run("renewed with the other plan", func(t *testing.T) {
-		f, _, _, card := planWorld(t, store.ClientLoginOn)
-		f.advance(5*time.Hour - time.Minute)
-		f.set(usageOf("pro"), nil, func(w http.ResponseWriter, r *http.Request) {
-			fmt.Fprintf(w, `{"access_token":%q,"refresh_token":"rt-2","expires_in":21600}`, planToken(card, "pro", f.clock().Add(6*time.Hour).Unix()))
-		})
-		a, err := f.coord.CheckExclusive(t.Context(), card)
-		if err != nil || a.Fault != "plan" || a.PlanType != "plus" || a.Generation != 2 {
-			t.Fatal(a.Status, a.Fault, a.PlanType, a.Generation, err)
+		for mode, status := range map[string]string{store.ClientLoginOn: "fault", store.ClientLoginOff: "needs_relogin"} {
+			f, _, _, card := planWorld(t, mode)
+			f.advance(5*time.Hour - time.Minute)
+			// The renewal says enough. Nothing is asked after it.
+			f.set(jsonStatus(503, `{}`), nil, func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"access_token":%q,"refresh_token":"rt-2","expires_in":21600}`, planToken(card, "pro", f.clock().Add(6*time.Hour).Unix()))
+			})
+			a, err := f.coord.CheckExclusive(t.Context(), card)
+			if err != nil || a.Status != status || a.PlanType != "plus" || a.Generation != 2 {
+				t.Fatal(mode, a.Status, a.Fault, a.PlanType, a.Generation, err)
+			}
 		}
 	})
 	for name, answer := range map[string]http.HandlerFunc{
@@ -160,4 +164,79 @@ func TestCorrectedPlanIsWhatCounts(t *testing.T) {
 	}
 }
 
+// The administrator renews the login of a computer that is away.
+func TestRenewalForAComputerNamesThePlan(t *testing.T) {
+	for plan, fault := range map[string]string{"plus": "", "": "", "pro": "plan", "free": "plan"} {
+		f, owner, computer, card := planWorld(t, store.ClientLoginOn)
+		start, err := f.st.StartDeviceLogin(owner, computer, card)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = f.st.SaveDeviceLogin(owner, computer, card, start.Flow, store.DeviceLoginInput{Version: 1, Email: "one@example.test", AccountID: card, UserID: card, PlanType: "plus",
+			ATExpiresAt: f.clock().Add(time.Hour).Unix(), Bundle: vault.TokenBundle{AccessToken: "own-at", RefreshToken: "own-rt", ChatGPTAccountID: card}}); err != nil {
+			t.Fatal(err)
+		}
+		f.advance(2 * time.Hour)
+		f.set(nil, nil, func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, `{"access_token":%q,"refresh_token":"own-rt-2","expires_in":21600}`, planToken(card, plan, f.clock().Add(6*time.Hour).Unix()))
+		})
+		own, err := f.st.OwnLogins(card)
+		if err != nil || len(own) != 1 {
+			t.Fatal(own, err)
+		}
+		if err = f.coord.RenewOwnLogin(t.Context(), card, own[0].ID, "platform"); err != nil {
+			t.Fatal(plan, err)
+		}
+		a, err := f.st.Exclusive(card)
+		if err != nil || a.Fault != fault {
+			t.Fatalf("%q: %s %q %v", plan, a.Status, a.Fault, err)
+		}
+		if own, err = f.st.OwnLogins(card); err != nil || len(own) != 1 || own[0].Version != 2 || own[0].Bundle.RefreshToken != "own-rt-2" {
+			t.Fatal("the new login is lost", err)
+		}
+	}
+}
+
 const day = 24 * time.Hour
+
+// A card is given to somebody while the server reads it. That reading is void,
+// but nothing failed, and the next one counts.
+func TestReadingDuringDelivery(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		f := newHealthFixture(t)
+		owner := f.tenant(nil)
+		must := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		must(f.st.UpdateTenant(owner, store.TenantInput{Name: "owner", MaxDevices: 2, UserKind: store.UserKindExclusive}, "platform"))
+		card, err := f.st.CreateExclusive(store.ExclusiveInput{Email: "one@example.test", Password: "fake-password", TOTPSecret: "JBSWY3DPEHPK3PXP", ValidDays: 28}, "platform")
+		must(err)
+		must(f.st.SaveExclusiveLogin(card, 0, store.AccountUpsertInput{Email: "one@example.test", PlanType: "plus", ChatGPTAccountID: card, ChatGPTUserID: card, ATExpiresAt: f.clock().Add(5 * time.Hour).Unix(),
+			Bundle: vault.TokenBundle{AccessToken: "at", RefreshToken: "rt", ChatGPTAccountID: card}, SourceKind: "login", Actor: "platform"}))
+		reads := 0
+		f.set(func(w http.ResponseWriter, r *http.Request) {
+			if reads++; reads == 1 {
+				must(f.st.AssignExclusive(card, owner, "platform"))
+			}
+			usageOf("plus")(w, r)
+		}, nil, nil)
+		if manual {
+			if _, err := f.coord.CheckExclusive(t.Context(), card); !errors.Is(err, store.ErrConflict) {
+				t.Fatal(err)
+			}
+		} else {
+			f.coord.runExclusivePass(t.Context())
+		}
+		a, err := f.st.Exclusive(card)
+		if err != nil || a.QuotaUpdatedAt != "" || a.Status != "assigned" || a.QuotaError != "" || !f.coord.canAttempt(card) {
+			t.Fatal(manual, a.QuotaUpdatedAt, a.Status, a.QuotaError, err)
+		}
+		f.coord.runExclusivePass(t.Context())
+		if a, err = f.st.Exclusive(card); err != nil || a.QuotaUpdatedAt == "" || reads != 2 {
+			t.Fatal(manual, a.QuotaUpdatedAt, reads, err)
+		}
+	}
+}

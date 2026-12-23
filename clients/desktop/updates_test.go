@@ -113,8 +113,8 @@ func (w *fakeWorld) handOver(_ context.Context, r agent.UpdateRecord, force bool
 	}
 	return w.handErr
 }
-func (w *fakeWorld) abandon()                       { w.abandoned++ }
-func (w *fakeWorld) startInstaller(time.Time) error { w.installs++; return w.installErr }
+func (w *fakeWorld) abandon()              { w.abandoned++ }
+func (w *fakeWorld) startInstaller() error { w.installs++; return w.installErr }
 func (w *fakeWorld) lock(_ context.Context, on bool) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -512,6 +512,26 @@ func TestUpdateWaitsAfterAFailedInstallation(t *testing.T) {
 	}
 	if u.follows(t.Context(), true); world.installs != 3 {
 		t.Fatal("a click does nothing")
+	}
+}
+
+// The installer could not ask the server. That is not the fault of this computer,
+// so it waits like after any failure but never locks.
+func TestNoAnswerForTheInstallerLocksNobody(t *testing.T) {
+	u, world, _, now := newTestUpdater(t)
+	world.want = agent.UpdatePolicy{Build: 210, Required: true}
+	u.follows(t.Context(), false)
+	for _, here := range []bool{false, true} {
+		_ = u.in.gaveUp(world.records[0], "安装前无法确认更新", here)
+		again := newUpdateController(world, u.in, testRuntime, nil)
+		began := *now
+		again.now, again.timing = func() time.Time { return began }, u.timing
+		n := agent.ReadUpdateNotes(u.in.dir)
+		n.Last.At = began
+		_ = n.Save(u.in.dir)
+		if wait := again.follows(t.Context(), false); wait <= 0 || world.installs != 1 || again.here != here {
+			t.Fatal(here, wait, world.installs, again.here)
+		}
 	}
 }
 

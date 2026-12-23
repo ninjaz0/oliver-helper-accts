@@ -543,7 +543,8 @@ func (w *CodexWriter) restoreHomeWithConfig(home string, m *ManagedMarker, confi
 		return false, w.change(filepath.Join(home, managedMarkerFile), nil, false)
 	case saved != nil:
 		if !alreadyRestored {
-			if err := w.changeFrom(authPath, live, saved, false); err != nil {
+			// Never over a login that somebody saves at this moment.
+			if err := w.changeFrom(authPath, live, saved, live == nil); err != nil {
 				return false, err
 			}
 		}
@@ -684,7 +685,7 @@ func readRegularFile(path string) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s 不是普通文件", path)
 	}
-	return os.ReadFile(path)
+	return readShared(path)
 }
 
 // A nil slice denotes absence. An existing empty file must also be backed up.
@@ -783,8 +784,7 @@ func publishFile(dst string, data []byte, perm os.FileMode, publish func(string,
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	private := perm&0077 == 0
-	if private {
+	if perm&0077 == 0 {
 		err = hardenPrivatePath(tmp.Name(), false)
 	} else {
 		err = tmp.Chmod(perm)
@@ -806,11 +806,6 @@ func publishFile(dst string, data []byte, perm os.FileMode, publish func(string,
 	}
 	if err := publish(tmp.Name(), dst); err != nil {
 		return err
-	}
-	if private && runtime.GOOS == "windows" {
-		if err := hardenPrivatePath(dst, false); err != nil {
-			return err
-		}
 	}
 	return syncDir(dir)
 }
