@@ -2,7 +2,8 @@
 // setup, replacing a temporary password, and proving the person again.
 import { api } from './api.js';
 import { copyFrom, esc, setBusy } from './format.js';
-import { fluid, refresh, timing } from './motion.js';
+import { picture } from './modal.js';
+import { fluid, refresh, still, timing } from './motion.js';
 import { qrSVG } from './qr.js';
 
 const K = [];
@@ -160,11 +161,19 @@ export function createVerifier(byKey) {
         ${failure}</form></div>
       <div class="modal__foot"><button type="button" class="btn" data-cancel>取消</button>
         <button type="submit" form="verify-form" class="btn btn--primary">验证并继续</button></div>`;
+    let finished = false;
     const finish = (ok) => {
+      if (finished) return;
+      finished = true;
       open = undefined;
       dialog.close();
       dialog.inert = true;
-      setTimeout(() => dialog.remove(), timing(1).duration + 60);
+      if (still() || !globalThis.CSS?.supports?.('transition-behavior', 'allow-discrete')) dialog.remove();
+      else {
+        input.value = '';
+        dialog.replaceChildren(...picture(dialog));
+        setTimeout(() => dialog.remove(), timing(1).duration + 60);
+      }
       resolve(ok);
     };
     document.body.append(dialog);
@@ -180,6 +189,7 @@ export function createVerifier(byKey) {
         await api.verifySession(key ? { key: input.value.trim() } : { code: input.value.trim() });
         finish(true);
       } catch (err) {
+        if (finished) return;
         if (err.status === 401) { finish(false); return; }
         setBusy(button, false);
         error.textContent = err.message;

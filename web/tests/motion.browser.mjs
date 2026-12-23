@@ -55,3 +55,23 @@ test('closing drops form values and actions, reopening keeps its own focus and f
   await page.waitForTimeout(400);
   assert.equal(await page.evaluate(() => document.activeElement.id), 'next');
 });
+
+test('a cancelled verification cannot own a new submit button or finish a later verification', async () => {
+  assert.deepEqual(await page.evaluate(async () => {
+    const { createVerifier } = await import('/session.js');
+    const { api } = await import('/api.js');
+    let finish;
+    api.verifySession = () => new Promise(resolve => { finish = resolve; });
+    const verify = createVerifier(() => true);
+    const first = verify();
+    document.querySelector('#verify-value').value = 'sample';
+    document.querySelector('dialog[open] [type=submit]').click();
+    document.querySelector('[data-cancel]').click();
+    await first;
+    const second = verify(), form = document.querySelector('dialog[open] form');
+    const state = [document.querySelectorAll('#verify-value').length, document.querySelector('dialog[open] [type=submit]').form === form];
+    finish();
+    await Promise.resolve();
+    return [...state, verify() === second];
+  }), [1, true, true]);
+});
