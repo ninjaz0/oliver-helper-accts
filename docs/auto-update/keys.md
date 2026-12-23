@@ -17,6 +17,8 @@ cmd/accts-sign/setup-keys.sh
 3. 再各输入一次，确认两把都能用。
 4. 把 `~/OliverACCTS-keys/backup.json` 复制到 U 盘。确认 U 盘上的文件在之后，从 Mac 上删除这一份。
 
+中途断开时，重新运行同一条命令即可，已完成的部分会跳过。忘了刚设置的口令而且还没有发布过：删除 `~/OliverACCTS-keys` 里对应的文件，以及 `internal/update/release_keys.txt` 里对应的那一行，再重新运行。
+
 做完后告诉发布线程。两把公钥已写进 `internal/update/release_keys.txt`，需要提交到代码里。公钥可以公开。
 
 ## 保管

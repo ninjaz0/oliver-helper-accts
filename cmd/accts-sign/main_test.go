@@ -68,6 +68,27 @@ func TestKeysAndSigning(t *testing.T) {
 		t.Fatalf("%s %v", text, err)
 	}
 
+	// keygen was stopped between the two files: the same key is published later.
+	partly := strings.Replace(string(text), known[0].String()+"\n", "", 1)
+	if err := os.WriteFile(keys, []byte(partly), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	adopt := func(password string) error {
+		return tool{out: &out, password: answers(password)}.run([]string{"adopt", "-private", private("main"), "-keys", keys})
+	}
+	if adopt("wrong password") == nil {
+		t.Fatal("adopted a key without its password")
+	}
+	if err := adopt(pw + "main"); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := os.ReadFile(keys); string(again) != string(text) {
+		t.Fatalf("%s", again)
+	}
+	if adopt(pw+"main") == nil {
+		t.Fatal("published twice")
+	}
+
 	release := filepath.Join(dir, "release")
 	writeRelease(t, release)
 	sign := func(typed string, passwords ...string) error {

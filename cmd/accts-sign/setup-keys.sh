@@ -22,6 +22,11 @@ for name in main backup; do
     echo "已经有 $name 的公钥，跳过。"
     continue
   fi
+  if [[ -e "$DIR/$name.json" ]]; then
+    echo "上次已生成 $name.json，但没有写入公钥。请输入当时设置的口令。"
+    "$DIR/accts-sign" adopt -private "$DIR/$name.json"
+    continue
+  fi
   "$DIR/accts-sign" keygen -name "$name" -private "$DIR/$name.json"
 done
 echo

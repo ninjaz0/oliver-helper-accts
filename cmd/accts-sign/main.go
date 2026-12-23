@@ -2,6 +2,7 @@
 // Clients install an update by themselves only with such a signature.
 //
 //	accts-sign keygen -name main -private <file>     make a key, once
+//	accts-sign adopt  -private <file>                write the public half of a key again
 //	accts-sign check  -private <file>                make sure that a key can be used
 //	accts-sign sign   -private <file> -dir <release> sign release-<build>.json
 //	accts-sign verify -dir <release>                 check the signature and the files
@@ -59,7 +60,7 @@ func main() {
 
 func (t tool) run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("用法 accts-sign keygen | check | sign | verify | keys")
+		return errors.New("用法 accts-sign keygen | adopt | check | sign | verify | keys")
 	}
 	fs := flag.NewFlagSet("accts-sign "+args[0], flag.ContinueOnError)
 	name := fs.String("name", "", "main（日常）或 backup（备用）")
@@ -92,6 +93,24 @@ func (t tool) run(args []string) error {
 			return err
 		}
 		return t.keygen(*name, *private, *keys)
+	case "adopt":
+		// keygen was interrupted after it had written the private key.
+		if err := need(*private, "private"); err != nil {
+			return err
+		}
+		password, err := t.password(fmt.Sprintf("%s 的口令：", filepath.Base(*private)))
+		if err != nil {
+			return err
+		}
+		k, _, err := open(*private, password)
+		if err != nil {
+			return err
+		}
+		if err := publish(k, *keys); err != nil {
+			return err
+		}
+		fmt.Fprintf(t.out, "公钥 %s %s 已写入：%s\n", k.Name, k.ID(), *keys)
+		return nil
 	case "check":
 		if err := need(*private, "private"); err != nil {
 			return err
@@ -142,18 +161,8 @@ func (t tool) keygen(name, private, keysPath string) error {
 	if name != "main" && name != "backup" {
 		return errors.New("-name 只能是 main（日常）或 backup（备用）")
 	}
-	text, err := os.ReadFile(keysPath)
-	if err != nil {
-		return fmt.Errorf("请在仓库目录里运行: %w", err)
-	}
-	known, err := update.ParseReleaseKeys(string(text))
-	if err != nil {
+	if _, err := unpublished(name, keysPath); err != nil {
 		return err
-	}
-	for _, k := range known {
-		if k.Name == name {
-			return fmt.Errorf("%s 里已经有 %s 的公钥，不会覆盖", keysPath, name)
-		}
 	}
 	if _, err := os.Lstat(private); !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("%s 已经存在，不会覆盖", private)
@@ -199,20 +208,54 @@ func (t tool) keygen(name, private, keysPath string) error {
 	if _, _, err := open(private, password); err != nil {
 		return fmt.Errorf("写入后无法读回私钥: %w", err)
 	}
-	line := k.String() + "\n"
-	if len(text) > 0 && !strings.HasSuffix(string(text), "\n") {
-		line = "\n" + line
-	}
-	merged := string(text) + line
-	// The order in the file does not depend on which key was made first.
-	if name == "main" && len(known) > 0 {
-		merged = strings.Replace(string(text), known[0].String(), k.String()+"\n"+known[0].String(), 1)
-	}
-	if err := os.WriteFile(keysPath, []byte(merged), 0o644); err != nil {
+	if err := publish(k, keysPath); err != nil {
 		return err
 	}
 	fmt.Fprintf(t.out, "已生成 %s %s\n私钥（已加密）：%s\n公钥已写入：%s\n", name, k.ID(), private, keysPath)
 	return nil
+}
+
+// unpublished returns the text of the list of keys, which has none of that name.
+func unpublished(name, keysPath string) (string, error) {
+	text, err := os.ReadFile(keysPath)
+	if err != nil {
+		return "", fmt.Errorf("请在仓库目录里运行: %w", err)
+	}
+	known, err := update.ParseReleaseKeys(string(text))
+	if err != nil {
+		return "", err
+	}
+	for _, k := range known {
+		if k.Name == name {
+			return "", fmt.Errorf("%s 里已经有 %s 的公钥，不会覆盖", keysPath, name)
+		}
+	}
+	return string(text), nil
+}
+
+// publish adds a public key. The main key comes first, whichever was made first.
+func publish(k update.ReleaseKey, keysPath string) error {
+	text, err := unpublished(k.Name, keysPath)
+	if err != nil {
+		return err
+	}
+	if text != "" && !strings.HasSuffix(text, "\n") {
+		text += "\n"
+	}
+	known, _ := update.ParseReleaseKeys(text)
+	if k.Name == "main" && len(known) > 0 {
+		text = strings.Replace(text, known[0].String(), k.String()+"\n"+known[0].String(), 1)
+	} else {
+		text += k.String() + "\n"
+	}
+	if _, err := update.ParseReleaseKeys(text); err != nil {
+		return err
+	}
+	tmp := keysPath + ".new"
+	if err := os.WriteFile(tmp, []byte(text), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, keysPath)
 }
 
 // repository returns the checkout that contains p, if any.
