@@ -29,7 +29,7 @@
 - **客户端发布（公开只读）**
   - `GET /api/releases/latest` 校验当前清单及全部引用文件的大小与 SHA-256 后返回 JSON。字段含 `version, build, publishedAt, notes`，可选 `minVersion, dmg, windows.{amd64,arm64}, macos.{files,deltas}`。安装包含 `filename, url, sha256, size`。网页按文件名固定同源下载地址。
   - 清单使用 `no-cache`。安装包按清单中的固定文件名下载，0.7.0 移除三个 `latest` 安装包别名。
-  - `GET /downloads/{filename}` 支持 DMG、ZIP、EXE、MSI，另有 `GET /downloads/files/{sha256}.gz` 和 `GET /downloads/deltas/{id}.oad`。文件支持 Range 和基于 SHA-256 的 ETag。带摘要且经核验的固定地址可缓存一年（`immutable`）。旧文件保留时仍能按原地址下载。
+  - `GET /downloads/{filename}` 支持 DMG、ZIP、EXE、MSI，另有 `GET /downloads/files/{sha256}.gz` 和 `GET /downloads/deltas/{id}.oad`。文件支持 Range 和基于 SHA-256 的 ETag。带摘要且经核验的固定地址可缓存一年（`immutable`）。旧文件保留时仍能按原地址下载。下载没有其他接口的 60 秒限制：平均每秒不低于 8 KB 就能下完，单次停顿最多 10 分钟，更慢的连接到时断开。
   - 登录、注册、建立连接和开始上报出口 IP 需要有效的 `X-ACCTS-Build`，缺失或无效时返回 426，提示手动下载新版。版本查询、安装包下载和退出清理不受此限制。
   - `GET /api/releases/policy` 返回未登录电脑要用的构建号，`GET /agent/v1/update-policy` 用设备身份返回同样的内容，内测用户先收到，`GET /api/releases/signed/{build}` 原样返回签过名的发布信息。推送、内测和最低版本见 [auto-update](auto-update/README.md#4-服务器)。
   - 未发布、缺少所选架构或请求不存在的历史文件返回 404。清单无效、超限或被校验的清单文件缺失、损坏返回 503 和 `Retry-After: 60`。错误响应为 `no-store`。
