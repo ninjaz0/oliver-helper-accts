@@ -139,7 +139,7 @@ func (c *Coordinator) readOwnQuota(ctx context.Context, l store.OwnLogin) error 
 		return c.store.SaveOwnQuota(l, res.Quota, "额度暂时读取失败，请稍后重试")
 	}
 	if res.PlanType != "" && store.ExclusivePlan(res.PlanType) != l.Plan {
-		if err = c.store.ConfirmFault(l.CardID, "plan"); err != nil {
+		if stands, err := c.store.ConfirmFault(l, "plan"); err != nil || !stands {
 			return err
 		}
 		return c.store.SaveOwnQuota(l, res.Quota, "订阅和购买的不同，请确认订阅")
@@ -397,6 +397,9 @@ func (c *Coordinator) checkExclusiveLocked(ctx context.Context, id string, mayRe
 				}
 				return fail("暂时无法续签，稍后重试", false)
 			}
+			if plan := res.UserInfo.PlanType; plan != "" && store.ExclusivePlan(plan) == "" {
+				return save(plan, store.QuotaSnapshot{}, "续签身份无法确认，请重新授权", true)
+			}
 			res.Bundle.IDToken = cmp.Or(res.Bundle.IDToken, b.IDToken)
 			if err = c.saveExclusiveAuth(a, res, true, "scheduler", nil); err != nil {
 				if errors.Is(err, store.ErrAccountDeleted) {
@@ -443,7 +446,7 @@ func (c *Coordinator) checkExclusiveLocked(ctx context.Context, id string, mayRe
 		// An explicit other plan is a verdict, not an outage. Stop delivery
 		// until the administrator confirms the subscription again.
 		if usage.PlanType != "" && store.ExclusivePlan(usage.PlanType) == "" {
-			return fail("额度返回的套餐不是 Plus 或 Pro，请确认订阅后重新授权", true)
+			return save(usage.PlanType, store.QuotaSnapshot{}, "额度返回的套餐不是 Plus 或 Pro，请确认订阅后重新授权", true)
 		}
 		return save(usage.PlanType, usage.Quota, "", false)
 	}

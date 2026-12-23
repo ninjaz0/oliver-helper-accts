@@ -215,11 +215,12 @@ type ExclusiveCard struct {
 	readMs     int64 // when the last check began
 	dueAt      int64 // see nextReading
 	endsUnix   int64
+	startedAt  int64 // of the service, which tells one sale from the next
 	hasSample  bool
 	failed     bool // the last check
 	loginID    string
 	relogin    bool // the server's own login stopped working
-	computers  bool // some computer has its own login
+	computers  bool // some computer has its own login and may still use it
 	clients    bool // the owner may sign in on a computer
 	mode       string
 	faultCount int
@@ -283,7 +284,8 @@ const exclusiveColumns = `id,email,plan_type,COALESCE(tenant_id,''),created_at,e
 generation,at_expires_at,authorized_at,needs_relogin,quota_json,quota_updated_at,quota_error,sample_id,service_days,
 checked_at,quota_due_at,quota_read_ms,verified_at,fault,fault_at,fault_count,login_note,has_inbox,` + clientLoginModeSQL + `,
 COALESCE((SELECT t.insider FROM tenants t WHERE t.id=exclusive_accounts.tenant_id),0),
-EXISTS(SELECT 1 FROM exclusive_logins l WHERE l.card_id=exclusive_accounts.id AND l.state='active')`
+EXISTS(SELECT 1 FROM exclusive_logins WHERE exclusive_logins.card_id=exclusive_accounts.id AND exclusive_logins.tenant_id=exclusive_accounts.tenant_id
+ AND exclusive_logins.state='active' AND ` + loginHolderSQL + `),service_started_at`
 
 func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCard, error) {
 	var a ExclusiveCard
@@ -291,7 +293,7 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 	var raw string
 	var insider bool
 	err := row.Scan(&a.ID, &a.Email, &a.PlanType, &a.TenantID, &created, &ends, &a.AccountID, &a.UserID, &a.Generation, &a.ATExpiresAt, &a.AuthorizedAt, &a.relogin, &raw, &sampled, &a.QuotaError, &a.SampleID, &a.ServiceDays,
-		&a.checkedAt, &a.dueAt, &a.readMs, &verified, &a.Fault, &faultAt, &a.faultCount, &a.LoginNote, &a.HasInbox, &a.mode, &insider, &a.computers)
+		&a.checkedAt, &a.dueAt, &a.readMs, &verified, &a.Fault, &faultAt, &a.faultCount, &a.LoginNote, &a.HasInbox, &a.mode, &insider, &a.computers, &a.startedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, ErrNotFound
 	}
@@ -518,6 +520,9 @@ func (s *Store) SaveExclusiveLogin(id string, generation int64, in AccountUpsert
 	// A token without a plan keeps the known one. The background usage check
 	// still withdraws a card whose subscription ended.
 	plan := cmp.Or(ExclusivePlan(in.PlanType), a.PlanType)
+	if in.SourceKind == "refresh" && a.TenantID != "" && (a.clients || a.computers) {
+		plan = a.PlanType // what was sold: the check that follows compares it
+	}
 	keepReading := in.SourceKind == "refresh" && plan != "" && plan == a.PlanType && a.QuotaUpdatedAt != ""
 	_, err = tx.Exec(`UPDATE exclusive_accounts SET chatgpt_account_id=?,chatgpt_user_id=?,plan_type=?,enc_tokens=?,
 		rt_fingerprint=?,generation=generation+1,at_expires_at=?,authorized_at=?,needs_relogin=0,
@@ -556,15 +561,16 @@ func (s *Store) SaveExclusiveLogin(id string, generation int64, in AccountUpsert
 // The boolean reports whether the new sample was complete and committed.
 func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot, problem string, relogin bool) (bool, error) {
 	now := s.Now().Unix()
+	named := strings.TrimSpace(plan) != ""
 	plan = ExclusivePlan(plan)
-	if plan == "" {
-		plan = a.PlanType
-	}
-	if plan != a.PlanType && a.PlanType != "" {
+	other := named && a.PlanType != "" && plan != a.PlanType
+	if other && (plan != "" || problem == "") {
 		problem = "额度与登录套餐不一致，请重新授权"
-		relogin = true
+	}
+	if other || plan == "" {
 		plan = a.PlanType
 	}
+	relogin = relogin || other
 	windows, reason := exclusiveWindows(plan, q, now)
 	if problem == "" {
 		problem = reason
@@ -589,6 +595,10 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return false, err
 	}
+	// The answer is about what was sold when the server asked.
+	if other && err == nil && a.TenantID != "" && (before.TenantID != a.TenantID || before.startedAt != a.startedAt) {
+		return false, fmt.Errorf("%w: 账号已重新交付，请刷新列表", ErrConflict)
+	}
 	readAt, due := s.readTime(q), int64(0)
 	if !relogin && before.outdated(readAt) {
 		return true, nil // a computer has read it meanwhile
@@ -607,9 +617,14 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 	if a, err = scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=?`, a.ID), now); err != nil {
 		return false, err
 	}
-	// Computers with their own login go on without the server's.
-	if relogin && a.Status == "needs_relogin" {
+	switch {
+	case relogin && a.Status == "needs_relogin":
 		if err = pauseOrderTx(tx, a.ID, problem, now); err != nil {
+			return false, err
+		}
+	case other && a.Status == "assigned":
+		// Computers go on without the server's login, but not with another plan.
+		if err = s.faultTx(tx, a, "plan", now); err != nil {
 			return false, err
 		}
 	}

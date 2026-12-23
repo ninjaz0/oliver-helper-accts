@@ -475,7 +475,11 @@ func TestLostAccountGoesToAftersale(t *testing.T) {
 			t.Fatal("the renewal is lost", state)
 		}
 		same("a renewal")
-		exclusiveOK(t, w.st.ConfirmFault(w.card, "plan"))
+		own, err := w.st.OwnLogins(w.card)
+		exclusiveOK(t, err)
+		if stands, err := w.st.ConfirmFault(own[0], "plan"); err != nil || !stands {
+			t.Fatal(stands, err)
+		}
 		same("the server's own word")
 		exclusiveOK(t, w.st.ShopPass())
 		same("a look at the ends")
@@ -1029,7 +1033,11 @@ func TestComputersReportTheirQuota(t *testing.T) {
 	if err != nil || !odd || loadExclusiveTest(t, s, c).Fault != "" || f.activeGrant(d) == nil {
 		t.Fatal("believed the computer", odd, err)
 	}
-	exclusiveOK(t, s.ConfirmFault(c, "plan"))
+	own, err := s.OwnLogins(c)
+	exclusiveOK(t, err)
+	if stands, err := s.ConfirmFault(own[0], "plan"); err != nil || !stands {
+		t.Fatal(stands, err)
+	}
 	if x := loadExclusiveTest(t, s, c); x.Status != "fault" || f.activeGrant(d) != nil && f.activeGrant(d).AccountID == c {
 		t.Fatalf("still delivered: %+v", x)
 	}
