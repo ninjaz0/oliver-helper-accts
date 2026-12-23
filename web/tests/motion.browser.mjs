@@ -370,3 +370,20 @@ test('a same-title step keeps footer focus but lets a new field take over from t
     return [field, document.activeElement.id];
   }), ['field', 'next']);
 });
+
+test('the exit picture has no private text, field values, links or form associations', async () => {
+  assert.deepEqual(await page.evaluate(() => {
+    controller.open({ title: '测试', bodyHTML: `<form id="example">
+      <div data-sensitive id="temp-password">sample</div>
+      <textarea data-sensitive id="imp-payload">sample</textarea>
+      <input data-sensitive value="sample"><input type="password" value="sample">
+      <a href="/sample">打开</a><input id="label" value="普通备注"></form>`,
+      footHTML: '<button data-action="save" form="example">保存</button>' });
+    document.querySelector('#imp-payload').value = 'sample draft';
+    controller.close();
+    const copy = document.querySelector('.is-leaving');
+    return [copy.inert, copy.getAttribute('aria-hidden'), copy.outerHTML.includes('sample'),
+      !!copy.querySelector('form, [id], [form], [data-action], a[href]'),
+      [...copy.querySelectorAll('textarea,input')].map(el => el.value)];
+  }), [true, 'true', false, false, ['', '', '', '普通备注']]);
+});

@@ -2451,7 +2451,7 @@ function openEditAccountModal(acc) {
         </div>
         <div class="field">
           <label class="field__label" for="ea-proxy">出口代理（可选）</label>
-          <input id="ea-proxy" class="input mono" value="${esc(acc.proxyUrl || '')}" placeholder="留空直连">
+          <input id="ea-proxy" data-sensitive class="input mono" value="${esc(acc.proxyUrl || '')}" placeholder="留空直连">
         </div>
         <div class="field">
           <span class="field__label">账号池</span>
@@ -2506,7 +2506,7 @@ function openPasswordReset(t) {
       // This dialog closes first.
       setTimeout(() => {
         openModal(`临时密码 · ${t.name}`, `<div class="form-stack"><div class="highlight-code"><div><div class="field__hint">只显示这一次，${esc(res.validHours)} 小时内有效</div>
-          <div class="highlight-code__val" id="temp-password">${esc(res.password)}</div></div><button type="button" class="btn btn--sm" data-copy="temp-password">复制</button></div>
+          <div class="highlight-code__val" id="temp-password" data-sensitive>${esc(res.password)}</div></div><button type="button" class="btn btn--sm" data-copy="temp-password">复制</button></div>
           ${res.devicesLeft ? '<p class="form-error">部分电脑未能退出，请到设备列表核对。</p>' : ''}</div>`,
         '<button type="button" class="btn btn--primary" data-modal-cancel>已转告用户</button>');
         const copy = $('[data-copy="temp-password"]');

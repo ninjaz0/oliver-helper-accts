@@ -97,7 +97,12 @@ export function fadeAway(dialog) {
     else if (el.type !== 'file') el.value = values[i].value;
   });
   for (const el of [look, ...look.querySelectorAll('*')]) {
-    if (el.type === 'password') { el.removeAttribute('value'); el.value = ''; }
+    if (el.matches('input[type="password"], [data-sensitive]')) {
+      el.removeAttribute('value');
+      el.textContent = '';
+      if (el.matches('input, textarea')) el.value = '';
+    }
+    if (el.matches('a')) el.removeAttribute('href');
     if (el.id) el.classList.add('was-' + el.id);
     for (const name of el.getAttributeNames()) {
       if (/^(data-.*|id|name|form|for|autofocus|aria-live)$/.test(name)) el.removeAttribute(name);
