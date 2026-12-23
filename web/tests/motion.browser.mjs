@@ -75,3 +75,24 @@ test('a cancelled verification cannot own a new submit button or finish a later 
     return [...state, verify() === second];
   }), [1, true, true]);
 });
+
+test('an earlier session cannot append orders after reset while the new first page is pending', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    let more;
+    api.shop = async () => ({ products: [] });
+    api.orders = async () => ({ orders: [{ id: 'old', name: '旧', status: 'queued' }], next: 10 });
+    const shop = createShop({ root, toast() {} });
+    shop.show('orders');
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    await flush();
+    api.orders = ({ before }) => new Promise(resolve => { if (before) more = resolve; });
+    root.querySelector('[data-more-orders]').click();
+    shop.reset();
+    shop.show('orders');
+    more({ orders: [{ id: 'previous', name: '旧订单', status: 'queued' }], next: 0 });
+    await flush();
+    return root.textContent;
+  });
+  assert.doesNotMatch(result, /旧订单/);
+});
