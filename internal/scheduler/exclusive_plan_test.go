@@ -73,15 +73,17 @@ func TestServerTakesAnotherPlanAtItsWord(t *testing.T) {
 		})
 	}
 	t.Run("renewed with the other plan", func(t *testing.T) {
-		f, _, _, card := planWorld(t, store.ClientLoginOn)
-		f.advance(5*time.Hour - time.Minute)
-		// The renewal says enough. Nothing is asked after it.
-		f.set(jsonStatus(503, `{}`), nil, func(w http.ResponseWriter, r *http.Request) {
-			fmt.Fprintf(w, `{"access_token":%q,"refresh_token":"rt-2","expires_in":21600}`, planToken(card, "pro", f.clock().Add(6*time.Hour).Unix()))
-		})
-		a, err := f.coord.CheckExclusive(t.Context(), card)
-		if err != nil || a.Fault != "plan" || a.PlanType != "plus" || a.Generation != 2 {
-			t.Fatal(a.Status, a.Fault, a.PlanType, a.Generation, err)
+		for mode, status := range map[string]string{store.ClientLoginOn: "fault", store.ClientLoginOff: "needs_relogin"} {
+			f, _, _, card := planWorld(t, mode)
+			f.advance(5*time.Hour - time.Minute)
+			// The renewal says enough. Nothing is asked after it.
+			f.set(jsonStatus(503, `{}`), nil, func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"access_token":%q,"refresh_token":"rt-2","expires_in":21600}`, planToken(card, "pro", f.clock().Add(6*time.Hour).Unix()))
+			})
+			a, err := f.coord.CheckExclusive(t.Context(), card)
+			if err != nil || a.Status != status || a.PlanType != "plus" || a.Generation != 2 {
+				t.Fatal(mode, a.Status, a.Fault, a.PlanType, a.Generation, err)
+			}
 		}
 	})
 	for name, answer := range map[string]http.HandlerFunc{

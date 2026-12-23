@@ -1,11 +1,15 @@
-# Only on a trial branch: what a copied DACL looks like on Windows.
-name: Copied access on Windows
+# Only on a trial branch: tests of replaced files on Windows.
+name: Tests on Windows
 on:
   pull_request:
 permissions:
   contents: read
 jobs:
   look:
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [some, all]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,5 +20,12 @@ jobs:
           go-version-file: clients/desktop/go.mod
       - shell: pwsh
         run: |
-          go test ./internal/agent -v -count=1 -run '^(TestAccessDuringHosting|TestZZCopyAccess)$'
-          exit 0
+          if ('${{ matrix.what }}' -eq 'some') {
+            $out = go test ./internal/agent -v -count=20 -timeout 30m -run '^(TestAccessDuringHosting|TestReplacedFileIsNeverGone|TestWindowsPrivateDACL|TestWindowsReplaceWithOpenReader|TestWindowsReplaceKeepsLateSave|TestRC1BusyMigrationRetainsOwnershipAndIntent|TestLostLoginGoesBack|TestPersonSignsInAfterAConflict|TestUnfinishedRestoreGoesOnAtTheNextStart|TestSignInOverALease|TestUnclearLoginOverALeaseStays|TestLostLeaseWithACopyStays|TestSignInOverALeaseEveryInterruption)$' 2>&1
+          } else { $out = go test ./internal/agent -v -count=1 -timeout 60m 2>&1 }
+          $code = $LASTEXITCODE
+          $out | Select-String -Pattern '^\s*--- FAIL' -Context 14,2 | Select-Object -First 5 | ForEach-Object { Write-Host $_.ToString() }
+          $text = $out | Out-String
+          if ('${{ matrix.what }}' -eq 'some') { ($text | Select-String -Pattern '(?m)^--- (PASS|FAIL|SKIP): (\S+)' -AllMatches).Matches | ForEach-Object { $_.Value } | Group-Object | ForEach-Object { Write-Host "$($_.Count) x $($_.Name)" } }
+          Write-Host "RESULT ${{ matrix.what }}: $(([regex]::Matches($text, '(?m)^--- PASS: ')).Count) passed, $(([regex]::Matches($text, '(?m)^--- FAIL: ')).Count) failed, $(([regex]::Matches($text, '(?m)^--- SKIP: ')).Count) skipped"
+          exit $code

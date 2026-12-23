@@ -53,8 +53,9 @@ func TestWindowsPrivateDACL(t *testing.T) {
 	}
 }
 
-// accessOf names who may do what with a file. Logs are public, so it does not
-// say who the user is.
+// accessOf names who may do what with a file, and whether that follows the
+// folder. Windows notes besides whether it worked that out by itself, which
+// gives nobody any access. Logs are public, so this does not say who the user is.
 func accessOf(path string) string {
 	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
@@ -65,7 +66,13 @@ func accessOf(path string) string {
 		return "unknown user"
 	}
 	text := strings.ReplaceAll(sd.String(), user.User.Sid.String(), "me")
-	return regexp.MustCompile(`S-1-[0-9-]+`).ReplaceAllString(text, "other")
+	text = regexp.MustCompile(`S-1-[0-9-]+`).ReplaceAllString(text, "other")
+	_, dacl, _ := strings.Cut(text, "D:")
+	flags, entries, _ := strings.Cut(dacl, "(")
+	if strings.Contains(flags, "P") {
+		return "protected (" + entries
+	}
+	return "inherits (" + entries
 }
 
 // widen lets others read a file.

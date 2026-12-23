@@ -133,10 +133,17 @@ func TestServerFindsAnotherPlan(t *testing.T) {
 			}
 		}
 	})
-	// A renewal does not change what was sold. The reading after it decides.
+	// A renewal does not change what was sold. A card in stock follows it.
 	t.Run("renewed with another plan", func(t *testing.T) {
-		for mode, want := range map[string]string{ClientLoginOn: "plus", ClientLoginOff: "pro"} {
+		for _, tc := range []struct {
+			mode, want string
+			stock      bool
+		}{{ClientLoginOn, "plus", false}, {ClientLoginOff, "plus", false}, {ClientLoginOn, "pro", true}, {ClientLoginOff, "pro", true}} {
+			mode, want := tc.mode, tc.want
 			w := newPauseWorld(t, mode, false)
+			if tc.stock {
+				w.card = w.readyCard("two", "plus").ID
+			}
 			a := w.read()
 			in := w.login(w.card, "server", 1)
 			in.Bundle.ChatGPTAccountID = a.AccountID
