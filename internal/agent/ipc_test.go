@@ -459,8 +459,8 @@ func TestLocalIPCAutomaticPersonalDetection(t *testing.T) {
 	if slot, _ := personalSlotByID(snap, meID); !slot.IsActiveOnDisk || slot.Email != "me@example.com" {
 		t.Fatalf("active personal slot not marked: %+v", slot)
 	}
-	if countLogs(snap, "已自动识别本机账号 (me@example.com)") != 1 || countLogs(snap, "已自动识别本机账号 (old@example.com)") != 1 {
-		t.Fatalf("missing auto-detect logs: %+v", snap.Logs)
+	if countLogs(snap, "已自动识别本机账号") != 2 || countLogs(snap, "@example.com") != 0 {
+		t.Fatal("expected two anonymous detection events")
 	}
 
 	// 2. `codex login` with another account while running: watcher saves it and pushes a snapshot.
@@ -468,8 +468,8 @@ func TestLocalIPCAutomaticPersonalDetection(t *testing.T) {
 	snap, raw2 := cl.nextSnapshot(t, "new live login detected", func(s agent.LocalSnapshot) bool {
 		return s.ActiveAccount.ID == workID && len(s.PersonalAccounts) == 3
 	})
-	if countLogs(snap, "已自动识别本机账号 (work@example.com)") != 1 {
-		t.Fatalf("missing auto-detect log for new login: %+v", snap.Logs)
+	if countLogs(snap, "已自动识别本机账号") != 3 || countLogs(snap, "@example.com") != 0 {
+		t.Fatal("expected a third anonymous detection event")
 	}
 	if stash := string(readFile(t, stashPath)); !strings.Contains(stash, "personal_rt_work_v1") || !strings.Contains(stash, "personal_rt_me_v1") {
 		t.Fatal("new live login not persisted alongside existing slots")

@@ -449,7 +449,7 @@ func (d *Daemon) performOfflineWipeLocked(reason string, immediateRestart bool) 
 			return wErr
 		})
 		if err != nil {
-			log.Printf("失联暂清 Mode A 凭据失败: %v", err)
+			log.Printf("失联暂清 Mode A 凭据失败: %s", localError(err))
 			return err
 		}
 		d.state.OfflineWiped = true
@@ -515,7 +515,7 @@ func (d *Daemon) performOfflineWipeLocked(reason string, immediateRestart bool) 
 			return wErr
 		})
 		if err != nil {
-			log.Printf("失联暂存并清理 Mode B 凭据失败: %v", err)
+			log.Printf("失联暂存并清理 Mode B 凭据失败: %s", localError(err))
 			return err
 		}
 		d.state.Generation = park.Generation
@@ -853,11 +853,11 @@ func (d *Daemon) preservePersonalLocked() {
 	hasPending := d.pendingUpload != nil || d.offlinePark != nil
 	sync, err := d.PersonalStash.SyncAndList(d.Writer, d.state, hasPending)
 	if err != nil {
-		log.Printf("自动保存本机账号失败: %v", err)
+		log.Printf("自动保存本机账号失败: %s", localError(err))
 		return
 	}
-	for _, slot := range sync.Added {
-		d.emit(DaemonEvent{Kind: "personal_detected", Detail: personalDetectedDetail(slot)})
+	for range sync.Added {
+		d.emit(DaemonEvent{Kind: "personal_detected", Detail: personalDetectedDetail})
 	}
 }
 

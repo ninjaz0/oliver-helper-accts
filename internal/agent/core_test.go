@@ -660,3 +660,17 @@ func TestPortalConfigMigration(t *testing.T) {
 		})
 	}
 }
+
+func TestLoginDiagnosticsHidePersonalDetails(t *testing.T) {
+	c, _ := newTestCore(t)
+	const detail = "登录失败 /Users/fixture/.codex/auth.json owner@example.test access_token=secret"
+	c.appendLogLocked("error", detail)
+	_, err := c.Call(t.Context(), detail, nil)
+	for _, msg := range []string{c.logs[0].Detail, err.Error(), ProcessLog(c.stateDir, "agent").Tail(2048)} {
+		for _, leak := range []string{"/Users/fixture", "owner@example.test", "secret"} {
+			if strings.Contains(msg, leak) {
+				t.Error("personal detail in login diagnostic")
+			}
+		}
+	}
+}

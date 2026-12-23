@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agentusage"
-	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
@@ -344,7 +343,7 @@ func (c *Core) enqueueEvent(gen, run uint64, ev DaemonEvent) {
 }
 
 func (c *Core) appendLogLocked(kind, detail string) {
-	detail = oauth.SanitizeText(strings.TrimSpace(detail))
+	detail = localDiagnostic(strings.TrimSpace(detail))
 	if detail == "" {
 		return
 	}
@@ -685,7 +684,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 	profileChanged := c.applyRemoteProfileLocked(authMode, remote)
 	if profileChanged && c.HostMode != "none" {
 		if err := c.saveConfigLocked(); err != nil {
-			log.Printf("保存本地配置失败: %s", oauth.SanitizeError(err))
+			log.Printf("保存本地配置失败: %s", localError(err))
 		}
 	}
 	return grantsChanged || swapChanged || profileChanged || budgetsChanged || updateChanged, grantRead{grantsListed, gen, reqSeq}, nil
@@ -723,7 +722,7 @@ func (c *Core) handleDaemonEvent(gen, run uint64, ev DaemonEvent) {
 			c.lastError = ""
 			shouldRefreshGrants = true
 		} else if ev.Detail != "" {
-			c.lastError = oauth.SanitizeText(ev.Detail)
+			c.lastError = localDiagnostic(ev.Detail)
 		}
 	case "cert_expired":
 		c.connectionState = "cert_expired"
@@ -796,7 +795,7 @@ func (c *Core) forgetStopReceipt() {
 	}
 	l.LastStopID, l.Receipt = "", ""
 	if err := c.saveLife(); err != nil {
-		log.Printf("保存托管状态失败: %s", oauth.SanitizeError(err))
+		log.Printf("保存托管状态失败: %s", localError(err))
 	}
 }
 
@@ -897,7 +896,7 @@ func (c *Core) startStream(selected string) error {
 				if c.connectionState != "cert_expired" && c.connectionState != "revoked" {
 					c.connectionState = "disconnected"
 				}
-				c.lastError = oauth.SanitizeError(err)
+				c.lastError = localError(err)
 				// Without this a report shows only that connecting began.
 				_ = ProcessLog(c.stateDir, "agent").Line("WARN", "connection", c.connectionState+" "+c.lastError)
 			}
@@ -1087,7 +1086,7 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 		Enrolled:         enrolled,
 		AuthMode:         authMode,
 		ConnectionState:  connState,
-		LastError:        oauth.SanitizeText(lastErr),
+		LastError:        localDiagnostic(lastErr),
 		Config:           cfg,
 		Grant:            toGrantSnapshot(st),
 		CloudGrants:      cloudGrants,
@@ -1405,7 +1404,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		c.budgets, c.budgetCleanup = nil, nil
 		c.connectionState = "disconnected"
 		c.lastError = ""
-		c.appendLogLocked("login", fmt.Sprintf("已登录 (%s)", username))
+		c.appendLogLocked("login", "已登录")
 		c.mu.Unlock()
 		c.holdEgress(false)
 		c.forgetStopReceipt()
@@ -2043,16 +2042,11 @@ func (c *Core) switchAccount(ctx context.Context, raw json.RawMessage) (any, err
 		}
 		return nil, e
 	}
-	meta, err := c.switchPersonal(ctx, d, w, p.ID, !pausedRemote)
-	if err != nil {
+	if _, err := c.switchPersonal(ctx, d, w, p.ID, !pausedRemote); err != nil {
 		return nil, err
 	}
-	label := meta.Email
-	if label == "" {
-		label = "本机账号"
-	}
 	c.mu.Lock()
-	c.appendLogLocked("switch", fmt.Sprintf("已切换至本机账号 (%s)", label))
+	c.appendLogLocked("switch", "已切换至本机账号")
 	c.mu.Unlock()
 
 	snap := c.Snapshot()
