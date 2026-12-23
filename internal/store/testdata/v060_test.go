@@ -75,3 +75,15 @@ func TestRestoreV060(t *testing.T) {
 	}
 	exclusiveOK(t, ledger.Close())
 }
+
+// Exercise what the 0.6.0 initializer actually does to a disposable upgraded copy.
+func TestOpenUpgradedV060(t *testing.T) {
+	dir := os.Getenv("ACCTS_FIXTURE_DIR")
+	if dir == "" {
+		t.Fatal("missing fixture directory")
+	}
+	v, _ := vault.New(make([]byte, 32))
+	s, err := Open(filepath.Join(dir, "accts.db"), v)
+	exclusiveOK(t, err)
+	exclusiveOK(t, s.Close())
+}

@@ -184,7 +184,17 @@ func testUpgradeV060(t *testing.T, ref string) {
 		}
 		exclusiveOK(t, s.Close())
 	}
-	// Old binaries must see only the pre-upgrade backup.
+	// If an old binary is accidentally run against the upgraded fixture, the
+	// next startup must explain how to recover without changing the file.
+	reopen := exec.Command("go", "test", "-count=1", "-run", "^TestOpenUpgradedV060$", "./internal/store")
+	reopen.Dir = filepath.Join(dir, "source")
+	reopen.Env = append(os.Environ(), "ACCTS_FIXTURE_DIR="+dir)
+	if out, err := reopen.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	rejectLayout(t, path, "", "这个数据库被旧版服务端打开过，请恢复备份")
+
+	// The pre-upgrade backup is the supported rollback path.
 	restore := exec.Command("go", "test", "-count=1", "-run", "^TestRestoreV060$", "./internal/store")
 	restore.Dir = filepath.Join(dir, "source")
 	restore.Env = append(os.Environ(), "ACCTS_FIXTURE_DIR="+backup)
