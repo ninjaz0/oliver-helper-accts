@@ -128,6 +128,7 @@ func (d *exitDevice) post(path string, in any, status int) []byte {
 		d.e.t.Fatal(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(buildHeader, "700")
 	resp, err := d.do(req)
 	if err != nil {
 		d.e.t.Fatal(err)
@@ -789,6 +790,49 @@ func TestObservationWithoutEntry(t *testing.T) {
 	d.post(egress.EndPath, egress.EndRequest{Session: "es_1"}, 200)
 	d.post("/agent/v1/logout", map[string]any{}, 200)
 	e.RunEgress(t.Context())
+}
+
+// Clients up to 0.6.0 name no build. They get no tickets, so nothing of them is
+// recorded, but may still end what they began. The others leave their build.
+func TestOldClientsDoNotReport(t *testing.T) {
+	e := newEgressEnv(t)
+	d := e.login("mac")
+	ask := func(path, body, build string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if build != "" {
+			req.Header.Set(buildHeader, build)
+		}
+		resp, err := d.do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		text, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(text)
+	}
+	for _, build := range []string{"", "0", "unknown"} {
+		if code, text := ask(egress.SessionPath, "{}", build); code != http.StatusUpgradeRequired || strings.Contains(text, "ticket") {
+			t.Fatalf("build %q: %d %s", build, code, text)
+		}
+	}
+	d.shown("never, never")
+	if seen, err := e.store.ClientDevice(d.id); err != nil || seen.Build != 0 {
+		t.Fatal(seen, err)
+	}
+	d.begin(false).send(1, exitA4, "204")
+	d.shown("seen " + exitA4 + ", waiting")
+	if seen, err := e.store.ClientDevice(d.id); err != nil || seen.Build != 700 {
+		t.Fatal(seen, err)
+	}
+	if code, text := ask(egress.EndPath, `{"session":"`+d.Session+`"}`, ""); code != http.StatusOK {
+		t.Fatal(code, text)
+	}
+	d.shown("stopped, stopped")
 }
 
 func TestOneFamilyWithoutEntry(t *testing.T) {
