@@ -306,7 +306,7 @@
 
 独享账号使用单独的 [录入、授权、查额和分配接口](exclusive/admin.md#接口约定)。`GET /api/state` 可额外返回 `exclusiveAccounts` 和 `tenants[].hasExclusiveHistory`。快照的 `serverTime` 保留到毫秒，客户端应按 RFC3339 解析可选的小数秒。独享设备的 `exclusiveLastSwitchReason` 和 `exclusiveLastSwitchAt` 给出最近一次换卡的原因和时间，从未更换时省略。这些账号不计入旧 `accounts`、号池或旧授权。管理员快照含 `accountLoginFlows: true`，供控制台确认新接口可用。新旧授权入口均绑定发起管理员的当前浏览器会话。
 
-独享分配提交 `POST /api/admin/exclusive/{id}/assign`，正文为 `{tenantId}`，旧页面附带的 `sampleId` 会被忽略。409 的 `tenant_ineligible` 表示用户不符合条件，`client_login_only` 表示这张卡还没有登录过，只能给在自己电脑上登录的用户，`already_assigned` 需核对归属，`not_assignable` 表示卡片未授权、需重新授权或正在续签。
+独享分配提交 `POST /api/admin/exclusive/{id}/assign`，正文为 `{tenantId}`。409 的 `tenant_ineligible` 表示用户不符合条件，`client_login_only` 表示这张卡还没有登录过，只能给在自己电脑上登录的用户，`already_assigned` 需核对归属，`not_assignable` 表示卡片未授权、需重新授权或正在续签。
 
 以下三种方式新增账号时，`label` 去除首尾空白后最多 64 个字符。旧备注超长但未修改时，仍可编辑其他字段。
 

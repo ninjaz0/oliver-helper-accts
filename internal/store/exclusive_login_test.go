@@ -497,7 +497,7 @@ func TestLostAccountGoesToAftersale(t *testing.T) {
 		u := exclusiveUser(t, f.st, "alice")
 		d := f.laptop(u)
 		card := f.unseen("one", "plus")
-		exclusiveOK(t, f.st.AssignExclusive(card, u, "", "platform"))
+		exclusiveOK(t, f.st.AssignExclusive(card, u, "platform"))
 		f.signIn(u, d, card, "a")
 		ends := loadExclusiveTest(t, f.st, card).EndsAt
 		_, err := f.refuse(u, d, card, "blocked")
@@ -916,7 +916,7 @@ func TestWhoSignsIn(t *testing.T) {
 	if f.order(waiting.ID).CardID != ready {
 		t.Fatal("not served from the server's own logins")
 	}
-	wantCode(t, s.AssignExclusive(f.unseen("manual", "plus"), other, "", "platform"), "client_login_only")
+	wantCode(t, s.AssignExclusive(f.unseen("manual", "plus"), other, "platform"), "client_login_only")
 
 	// An old client can neither sign in nor be told how.
 	old, laptop := f.device(tester), f.laptop(tester)
@@ -964,8 +964,8 @@ func TestUploadedLoginMustFitTheCard(t *testing.T) {
 	u, v := exclusiveUser(t, s, "owner"), exclusiveUser(t, s, "stranger")
 	d, theirs := f.laptop(u), f.laptop(v)
 	id, more := f.unseen("one", "plus"), f.unseen("two", "plus")
-	exclusiveOK(t, s.AssignExclusive(id, u, "", "platform"))
-	exclusiveOK(t, s.AssignExclusive(more, v, "", "platform"))
+	exclusiveOK(t, s.AssignExclusive(id, u, "platform"))
+	exclusiveOK(t, s.AssignExclusive(more, v, "platform"))
 	for name, c := range map[string]struct {
 		change func(*DeviceLoginInput)
 		code   string
@@ -1015,7 +1015,7 @@ func TestLoginsEndWithTheirReason(t *testing.T) {
 	u := exclusiveUser(t, s, "owner")
 	d, spare := f.laptop(u), f.laptop(u)
 	id := f.unseen("one", "plus")
-	exclusiveOK(t, s.AssignExclusive(id, u, "", "platform"))
+	exclusiveOK(t, s.AssignExclusive(id, u, "platform"))
 	end := func(reason string, tokens ...string) {
 		t.Helper()
 		_, err := s.EndDeviceLogins()
@@ -1088,7 +1088,7 @@ func TestDeletingACardEndsItsLogins(t *testing.T) {
 	d := f.laptop(u)
 	for _, revoke := range []bool{true, false} {
 		id := f.unseen(fmt.Sprint("card", revoke), "plus")
-		exclusiveOK(t, s.AssignExclusive(id, u, "", "platform"))
+		exclusiveOK(t, s.AssignExclusive(id, u, "platform"))
 		f.signIn(u, d, id, fmt.Sprint(revoke))
 		p, err := s.PreviewAccountDeletion(id)
 		if err != nil || p.Logins != 1 || !p.RevokeAvailable || p.Mode != "assigned" {
@@ -1130,7 +1130,7 @@ func TestComputersReportTheirQuota(t *testing.T) {
 	d := f.laptop(u)
 	a, b, c := f.unseen("one", "plus"), f.unseen("two", "plus"), f.unseen("three", "plus")
 	for i, id := range []string{a, b, c} {
-		exclusiveOK(t, s.AssignExclusive(id, u, "", "platform"))
+		exclusiveOK(t, s.AssignExclusive(id, u, "platform"))
 		_, err := s.db.Exec("UPDATE exclusive_accounts SET ends_at=? WHERE id=?", f.unix(time.Duration(i+1)*day), id)
 		exclusiveOK(t, err)
 	}
@@ -1184,7 +1184,7 @@ func TestClientLoginRaces(t *testing.T) {
 	f.signsIn(ClientLoginOn)
 	u := exclusiveUser(t, s, "owner")
 	id := f.unseen("one", "plus")
-	exclusiveOK(t, s.AssignExclusive(id, u, "", "platform"))
+	exclusiveOK(t, s.AssignExclusive(id, u, "platform"))
 	var devices []string
 	for range 4 {
 		devices = append(devices, f.laptop(u))
@@ -1235,7 +1235,7 @@ func TestAdministratorSeesLoginsAndOwnersDoNot(t *testing.T) {
 	u := exclusiveUser(t, s, "owner")
 	d := f.laptop(u)
 	id := f.unseen("one", "pro")
-	exclusiveOK(t, s.AssignExclusive(id, u, "", "platform"))
+	exclusiveOK(t, s.AssignExclusive(id, u, "platform"))
 	other, old := f.laptop(u), f.device(u)
 	f.signIn(u, d, id, "a")
 	// The portal marks the computers that cannot use the card yet, and why.

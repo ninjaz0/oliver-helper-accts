@@ -99,7 +99,8 @@ func TestExclusiveAuthorizationToAssignment(t *testing.T) {
 	exclusiveRequest(t, f, "POST", root, session, body, 409)
 	exclusiveRequest(t, f, "POST", path+"/check", session, nil, 409)
 	exclusiveRequest(t, f, "POST", path+"/authorize", "other", nil, 403)
-	exclusiveRequest(t, f, "POST", path+"/assign", session, map[string]string{"sampleId": "x", "tenantId": f.device.TenantID}, 409)
+	exclusiveRequest(t, f, "POST", path+"/assign", session, map[string]string{"sampleId": "x", "tenantId": f.device.TenantID}, 400)
+	exclusiveRequest(t, f, "POST", path+"/assign", session, map[string]string{"tenantId": f.device.TenantID}, 409)
 	start := exclusiveRequest(t, f, "POST", path+"/authorize", session, nil, 200)
 	if start["userCode"] != "DEMO" {
 		t.Fatal("no code")
@@ -131,7 +132,7 @@ func TestExclusiveAuthorizationToAssignment(t *testing.T) {
 		t.Fatal(windows)
 	}
 	makeExclusiveOwner(t, f)
-	payload := map[string]any{"sampleId": checked["sampleId"], "tenantId": f.device.TenantID}
+	payload := map[string]any{"tenantId": f.device.TenantID}
 	exclusiveRequest(t, f, "POST", path+"/assign", "other", payload, 403)
 	exclusiveRequest(t, f, "POST", path+"/assign", session, payload, 200)
 	user := exclusiveRequest(t, f, "GET", "/api/state", "other", nil, 200)
@@ -601,7 +602,7 @@ func TestExclusiveRotationKeepsLastGoodAssignedQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 	makeExclusiveOwner(t, f)
-	if err = f.store.AssignExclusive(id, f.device.TenantID, before.SampleID, "platform"); err != nil {
+	if err = f.store.AssignExclusive(id, f.device.TenantID, "platform"); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(50 * time.Second)
@@ -656,11 +657,7 @@ func TestExclusivePreferencesPermissionsAndImmediateSwitch(t *testing.T) {
 		if ok, err := f.store.SaveExclusiveQuota(a, "pro", store.QuotaSnapshot{HasPrimaryWindow: true, PrimaryWindowSeconds: 604800, PrimaryUsedPercent: used}, "", false); err != nil || !ok {
 			t.Fatal(err)
 		}
-		a, err = f.store.Exclusive(id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = f.store.AssignExclusive(id, owner, a.SampleID, "platform"); err != nil {
+		if err = f.store.AssignExclusive(id, owner, "platform"); err != nil {
 			t.Fatal(err)
 		}
 		return id

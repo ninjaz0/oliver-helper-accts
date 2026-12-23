@@ -623,9 +623,8 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 	return sample != "" && err == nil, err
 }
 
-// AssignExclusive gives a card in stock to a user and starts its service. The
-// third argument is the quota sample that older consoles still send.
-func (s *Store) AssignExclusive(id, tenantID, _, actor string) error {
+// AssignExclusive gives a card in stock to a user and starts its service.
+func (s *Store) AssignExclusive(id, tenantID, actor string) error {
 	s.exclusiveMu.Lock()
 	defer s.exclusiveMu.Unlock()
 	tx, err := s.db.Begin()

@@ -103,7 +103,7 @@ func TestExclusiveConfirmExpiresAtAndConflictCodes(t *testing.T) {
 		t.Fatalf("expected ready card, got %+v err=%v", ready, err)
 	}
 	// Non-eligible tenant yields structured tenant_ineligible code.
-	err = s.AssignExclusive(exclID, "tnt_missing", ready.SampleID, "admin:alice")
+	err = s.AssignExclusive(exclID, "tnt_missing", "admin:alice")
 	if !errors.Is(err, ErrConflict) || DenialCode(err) != "tenant_ineligible" {
 		t.Fatalf("expected tenant_ineligible, got %v (code=%q)", err, DenialCode(err))
 	}
@@ -117,7 +117,7 @@ func TestExclusiveConfirmExpiresAtAndConflictCodes(t *testing.T) {
 		t.Fatalf("CreateTenant: %v", err)
 	}
 	// Pages from before 0.6 still send the reading they saw. It is ignored.
-	if err := s.AssignExclusive(exclID, tntID, "any", "admin:alice"); err != nil {
+	if err := s.AssignExclusive(exclID, tntID, "admin:alice"); err != nil {
 		t.Fatalf("AssignExclusive: %v", err)
 	}
 	// Tenant snapshot must show selected (not confirmed) for never-acked device.

@@ -39,7 +39,7 @@ func (f *poolFixture) sample(id string, five, week float64) {
 func (f *poolFixture) assign(owner, label, plan string) string {
 	f.t.Helper()
 	a := f.readyCard(label, plan)
-	exclusiveOK(f.t, f.st.AssignExclusive(a.ID, owner, a.SampleID, "platform"))
+	exclusiveOK(f.t, f.st.AssignExclusive(a.ID, owner, "platform"))
 	return a.ID
 }
 
@@ -107,7 +107,7 @@ func TestExclusiveKindTransitionsAndLegacyGrants(t *testing.T) {
 	}
 	f.setPools(u, "pooluser")
 	card := f.readyCard("fresh", "plus")
-	conflict(s.AssignExclusive(card.ID, u, card.SampleID, "platform"))
+	conflict(s.AssignExclusive(card.ID, u, "platform"))
 	g, _, err := s.CreateShareGrant(a, d, "", 30, "platform")
 	exclusiveOK(t, err)
 	conflict(s.UpdateTenant(u, change, "platform"))
@@ -127,7 +127,7 @@ func TestExclusiveKindTransitionsAndLegacyGrants(t *testing.T) {
 	conflict(err)
 	_, _, err = s.CreateLeaseGrant(b, d, "", 30, 1, vault.TokenBundle{RefreshToken: "new-rt", AccessToken: "new-at", ChatGPTAccountID: "cg-leased"}, f.unix(time.Hour), "platform")
 	conflict(err)
-	exclusiveOK(t, s.AssignExclusive(card.ID, u, card.SampleID, "platform"))
+	exclusiveOK(t, s.AssignExclusive(card.ID, u, "platform"))
 	change.UserKind = UserKindPool
 	conflict(s.UpdateTenant(u, change, "platform"))
 	f.now = f.now.Add(7 * 24 * time.Hour)

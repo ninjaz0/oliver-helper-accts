@@ -492,7 +492,7 @@ func TestExclusiveExpiryScanPrefersAvailableCard(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.device(tenant)
-	sample := func(id string, used float64) store.ExclusiveCard {
+	sample := func(id string, used float64) {
 		t.Helper()
 		a, err := s.Exclusive(id)
 		if err != nil {
@@ -502,11 +502,6 @@ func TestExclusiveExpiryScanPrefersAvailableCard(t *testing.T) {
 		if !ok || err != nil {
 			t.Fatal(ok, err)
 		}
-		a, err = s.Exclusive(id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return a
 	}
 	add := func(name string, days int64) string {
 		t.Helper()
@@ -521,7 +516,8 @@ func TestExclusiveExpiryScanPrefersAvailableCard(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err = s.AssignExclusive(id, tenant, sample(id, 0).SampleID, "platform"); err != nil {
+		sample(id, 0)
+		if err = s.AssignExclusive(id, tenant, "platform"); err != nil {
 			t.Fatal(err)
 		}
 		return id

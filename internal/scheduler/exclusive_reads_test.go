@@ -69,7 +69,7 @@ func newQuotaWorld(t *testing.T, cards ...string) *quotaWorld {
 		}))
 		_, err = w.coord.CheckExclusive(t.Context(), id)
 		w.must(err)
-		w.must(w.st.AssignExclusive(id, w.owner, "", "platform"))
+		w.must(w.st.AssignExclusive(id, w.owner, "platform"))
 	}
 	w.must(w.st.SetExclusiveAutoSwitch(w.owner, true, "tenant"))
 	for _, c := range w.cards {
