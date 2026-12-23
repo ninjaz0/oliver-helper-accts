@@ -406,12 +406,16 @@ type ShopSettings struct {
 	RebateDays int64 `json:"rebateDays"`
 	TopupMin   int64 `json:"topupMin"`
 	TopupMax   int64 `json:"topupMax"`
+	// AutoReissue replaces accounts that were blocked or lost their
+	// subscription, AutoReissueDaily of them within 24 hours at most.
+	AutoReissue      bool  `json:"autoReissue"`
+	AutoReissueDaily int64 `json:"autoReissueDaily"`
 }
 
 func shopSettings(q interface {
 	Query(string, ...any) (*sql.Rows, error)
 }) (ShopSettings, error) {
-	v := ShopSettings{RebateBP: 1000, RebateDays: 7, TopupMin: 100, TopupMax: 200_000}
+	v := ShopSettings{RebateBP: 1000, RebateDays: 7, TopupMin: 100, TopupMax: 200_000, AutoReissueDaily: 5}
 	rows, err := q.Query(`SELECT key,value FROM shop_settings`)
 	if err != nil {
 		return v, err
@@ -434,6 +438,10 @@ func shopSettings(q interface {
 			v.TopupMin = n
 		case "topup_max":
 			v.TopupMax = n
+		case "auto_reissue":
+			v.AutoReissue = n != 0
+		case "auto_reissue_daily":
+			v.AutoReissueDaily = n
 		}
 	}
 	return v, rows.Err()
@@ -445,18 +453,35 @@ func (s *Store) SaveShopSettings(v ShopSettings, actor string) error {
 	if v.RebateBP < 0 || v.RebateBP > 5000 || v.RebateDays < 0 || v.RebateDays > 90 || v.TopupMin < 1 || v.TopupMax < v.TopupMin || v.TopupMax > 5_000_000 {
 		return fmt.Errorf("%w: 返利比例须在 0–50%%，到账天数 0–90 天，充值上限不超过 50000 元且不低于下限", ErrInvalid)
 	}
+	if v.AutoReissueDaily < 1 || v.AutoReissueDaily > 1000 {
+		return fmt.Errorf("%w: 24 小时自动补发上限须为 1-1000 单", ErrInvalid)
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	for k, n := range map[string]int64{"paused": int64(boolToInt(v.Paused)), "rebate_bp": v.RebateBP, "rebate_days": v.RebateDays, "topup_min": v.TopupMin, "topup_max": v.TopupMax} {
+	before, err := shopSettings(tx)
+	if err != nil {
+		return err
+	}
+	for k, n := range map[string]int64{"paused": int64(boolToInt(v.Paused)), "rebate_bp": v.RebateBP, "rebate_days": v.RebateDays, "topup_min": v.TopupMin, "topup_max": v.TopupMax,
+		"auto_reissue": int64(boolToInt(v.AutoReissue)), "auto_reissue_daily": v.AutoReissueDaily} {
 		if _, err = tx.Exec(`INSERT INTO shop_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, n); err != nil {
 			return err
 		}
 	}
 	if err = s.recordAuditTx(tx, "", actor, "shop.settings", "shop", "", fmt.Sprintf("%+v", v), s.Now().Unix()); err != nil {
 		return err
+	}
+	if before.AutoReissue != v.AutoReissue {
+		detail := "已关闭"
+		if v.AutoReissue {
+			detail = fmt.Sprintf("已打开，24 小时最多 %d 单", v.AutoReissueDaily)
+		}
+		if err = s.recordAuditTx(tx, "", actor, "shop.auto_reissue", "shop", "", detail, s.Now().Unix()); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

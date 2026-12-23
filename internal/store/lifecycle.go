@@ -79,6 +79,9 @@ func stopTx(tx *sql.Tx, id string) error {
 	if _, err := tx.Exec("DELETE FROM budget_resumes WHERE device_id=?", id); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`UPDATE devices SET resume_card_id='' WHERE id=? AND resume_card_id<>''`, id); err != nil {
+		return err
+	}
 	_, err := tx.Exec(`UPDATE devices SET dispatch_enabled=0,device_seq=device_seq+1,grant_seq=grant_seq+1 WHERE id=? AND status='active' AND dispatch_enabled=1`, id)
 	return err
 }
@@ -163,7 +166,7 @@ func (s *Store) enableDispatchTx(tx *sql.Tx, id string, seq int64) error {
 	if !allowed {
 		return s.rejectContact(tx, ErrForbidden)
 	}
-	if _, err = tx.Exec(`UPDATE devices SET dispatch_enabled=1,excluded_account_id='',device_seq=device_seq+1,grant_seq=grant_seq+1 WHERE id=? AND (dispatch_enabled=0 OR excluded_account_id<>'')`, id); err != nil {
+	if _, err = tx.Exec(`UPDATE devices SET dispatch_enabled=1,resume_card_id='',excluded_account_id='',device_seq=device_seq+1,grant_seq=grant_seq+1 WHERE id=? AND (dispatch_enabled=0 OR excluded_account_id<>'')`, id); err != nil {
 		return err
 	}
 	return nil

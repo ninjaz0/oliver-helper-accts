@@ -26,7 +26,7 @@ func (s *Store) RequestHelp(id, tenant, text string) error {
 		if o.TenantID != tenant {
 			return fmt.Errorf("%w: 订单不存在", ErrNotFound)
 		}
-		if o.Effect != EffectExclusive || o.Status != OrderAftersale && (o.Status != OrderActive || o.ends <= now) {
+		if !o.takesCard() || o.Status != OrderAftersale && (o.Status != OrderActive || o.ends <= now) {
 			return conflict("not_delivered", "只有使用中的独享订单可以申请售后")
 		}
 		if o.Help != "" {

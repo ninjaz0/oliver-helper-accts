@@ -564,7 +564,7 @@ const AUDIT_ACTIONS = {
   'egress.view_list': '查看设备列表的出口 IP', 'egress.view_current': '查看用户的当前出口 IP',
   'egress.view_history': '查看出口 IP 历史',
   'shop.order': '下单', 'shop.cancel': '取消订单', 'shop.complete': '完成人工服务', 'shop.reissue': '补发独享账号', 'shop.answer': '回复售后申请', 'shop.refund': '订单退款',
-  'shop.product_add': '新建商品', 'shop.product_update': '修改商品', 'shop.settings': '修改商店设置',
+  'shop.product_add': '新建商品', 'shop.product_update': '修改商品', 'shop.settings': '修改商店设置', 'shop.auto_reissue': '自动补发开关',
   'wallet.adjust': '调整余额', 'wallet.topup_refund': '充值退款', 'wallet.topup_refund_result': '确认退款结果',
   'invite.create': '新建邀请码', 'invite.update': '修改邀请码',
   'price_group.add': '新建价格组', 'price_group.update': '修改价格组', 'price_group.delete': '删除价格组', 'price_group.members': '调整价格组成员', 'price_group.keep_old': '现有用户保留原价',

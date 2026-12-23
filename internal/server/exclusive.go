@@ -70,6 +70,10 @@ func (s *Server) handleExclusiveAdd(w http.ResponseWriter, r *http.Request, a au
 	if !decodeStrictJSON(w, r, &body, "请检查录入字段和有效天数，每次只能提交一条记录") {
 		return
 	}
+	if body.ValidDays != 0 && body.ValidDays != store.DefaultServiceDays {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("服务期固定为 %d 天", store.DefaultServiceDays))
+		return
+	}
 	guard := store.NewLoginGuard(a.session, store.Account{})
 	id, err := s.store.CreateExclusiveDraft(body, a.actor(), &guard)
 	if err != nil {

@@ -567,7 +567,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       if (next !== viewed) { forget(); viewed = next; }
     }
     const card = current();
-    const fingerprint = JSON.stringify([card.id, card.email, card.status, card.endsAt, card.isCurrent, card.login]);
+    const fingerprint = JSON.stringify([card.id, card.email, card.status, card.endsAt, card.renewed, card.isCurrent, card.login]);
     if (fingerprint !== cardKey) {
       forget();
       cardKey = fingerprint;
@@ -586,7 +586,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       quota(card, now),
       h('div', { class: 'xc-term' }, icon('calendar'),
         h('div', { class: 'xc-term__text' }, h('strong', null, '服务有效期'),
-          h('small', { class: 'num' }, card.endsAt ? dateText(card.endsAt, true) + ' 到期' : '已暂停计时，登录成功后继续')),
+          h('small', { class: 'num' }, card.endsAt ? dateText(card.endsAt, true) + (card.renewed ? ' 换新账号' : ' 到期') : '已暂停计时，登录成功后继续')),
         h('span', { class: 'xc-term__left num' }, card.endsAt ? termLeft(card.endsAt, now) : '')),
       login(card, now),
     ].filter(Boolean);

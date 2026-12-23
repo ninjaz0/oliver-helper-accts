@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS shop_orders (
     refunded_cash INTEGER NOT NULL DEFAULT 0 CHECK(refunded_cash BETWEEN 0 AND cash),
     refunded_bonus INTEGER NOT NULL DEFAULT 0 CHECK(refunded_bonus BETWEEN 0 AND bonus),
     status TEXT NOT NULL CHECK(status IN ('queued','active','aftersale','ended','cancelled','refunded')),
-    -- A renewal names the order it extends.
+    -- A renewal names the order it follows.
     parent_id TEXT NOT NULL DEFAULT '',
     card_id TEXT NOT NULL DEFAULT '',
     paid_at INTEGER NOT NULL,
@@ -69,6 +69,8 @@ CREATE TABLE IF NOT EXISTS shop_orders (
     reissue INTEGER NOT NULL DEFAULT 0,
     -- 1 once a card that never worked was replaced without an administrator.
     auto_replaced INTEGER NOT NULL DEFAULT 0,
+    -- The card before the last replacement. Computers that used it follow.
+    last_card_id TEXT NOT NULL DEFAULT '',
     closed_at INTEGER NOT NULL DEFAULT 0,
     -- An open request of the user, then the answer to the last one.
     help TEXT NOT NULL DEFAULT '',
@@ -81,6 +83,8 @@ CREATE TABLE IF NOT EXISTS shop_orders (
 CREATE INDEX IF NOT EXISTS idx_orders_tenant ON shop_orders(tenant_id, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_orders_open ON shop_orders(status, plan) WHERE status IN ('queued','active','aftersale');
 CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_card ON shop_orders(card_id) WHERE card_id<>'' AND status IN ('active','aftersale');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_renewal ON shop_orders(parent_id) WHERE parent_id<>'' AND status='queued';
+CREATE INDEX IF NOT EXISTS idx_orders_sold ON shop_orders(card_id, seq) WHERE card_id<>'';
 CREATE INDEX IF NOT EXISTS idx_orders_parent ON shop_orders(parent_id) WHERE parent_id<>'';
 
 CREATE TABLE IF NOT EXISTS shop_order_events (
@@ -92,6 +96,17 @@ CREATE TABLE IF NOT EXISTS shop_order_events (
     at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_order_events ON shop_order_events(order_id, id);
+
+-- What the switch for lost accounts did. One lost card counts once, when its
+-- order enters the queue, whenever the next card arrives.
+CREATE TABLE IF NOT EXISTS shop_auto_reissues (
+    order_id TEXT NOT NULL REFERENCES shop_orders(id),
+    card_id TEXT NOT NULL,
+    note TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY(order_id, card_id)
+);
+CREATE INDEX IF NOT EXISTS idx_auto_reissues_at ON shop_auto_reissues(at);
 
 CREATE TABLE IF NOT EXISTS wallets (
     tenant_id TEXT PRIMARY KEY REFERENCES tenants(id),
@@ -152,7 +167,16 @@ CREATE TABLE IF NOT EXISTS topup_purchases (
     price INTEGER NOT NULL CHECK(price>0),
     status TEXT NOT NULL DEFAULT 'waiting' CHECK(status IN ('waiting','placed','failed')),
     order_id TEXT NOT NULL DEFAULT '',
-    reason TEXT NOT NULL DEFAULT ''
+    reason TEXT NOT NULL DEFAULT '',
+    -- The other terms of the product when its buyer went to pay. A renewal that
+    -- was paid keeps them. Empty for a payment from before 0.7.0 whose product
+    -- has changed since.
+    effect TEXT NOT NULL DEFAULT '',
+    plan TEXT NOT NULL DEFAULT '',
+    days INTEGER NOT NULL DEFAULT 0,
+    rebate_bp INTEGER NOT NULL DEFAULT 0,
+    group_id TEXT NOT NULL DEFAULT '',
+    group_name TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_topup_purchases_waiting ON topup_purchases(topup_no) WHERE status='waiting';
 

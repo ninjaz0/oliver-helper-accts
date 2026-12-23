@@ -48,6 +48,14 @@ func (s *LocalSnapshot) CurrentGrantExpiry() GrantExpiry {
 	return unknown
 }
 
+// Renewed says that another account takes over when the current one ends, so
+// nobody has to be warned.
+func (s *LocalSnapshot) Renewed() bool {
+	return s.ExclusiveState != nil && s.Grant.AccountID != "" && slices.ContainsFunc(s.ExclusiveAccounts, func(a store.ExclusiveCard) bool {
+		return a.ID == s.Grant.AccountID && a.Renewed
+	})
+}
+
 func (e GrantExpiry) after(cutoff time.Time) bool {
 	end, ok := ParseISO8601(e.EndsAt)
 	return e.Permanent || ok && end.After(cutoff)

@@ -49,6 +49,8 @@ type DeletionOrder struct {
 	Name   string `json:"name"`
 	Status string `json:"status"`
 	EndsAt string `json:"endsAt"`
+	// RenewalID is the paid renewal that is settled along with the order.
+	RenewalID string `json:"renewalId,omitempty"`
 }
 
 type DeletionUser struct {
@@ -320,6 +322,11 @@ func (s *Store) runAccountDeletion(id, actor string, in DeletionInput, op deleti
 	order, err := scanOrder(tx.QueryRow(`SELECT `+orderColumns+` FROM shop_orders o WHERE o.card_id=? AND (o.status='aftersale' OR o.status='active' AND o.ends_at>?)`, id, now))
 	if err == nil {
 		p.Order = &DeletionOrder{ID: order.ID, Name: order.Name, Status: order.Status, EndsAt: order.EndsAt}
+		next, _, err := queuedRenewalTx(tx, order.ID)
+		if err != nil {
+			return result, err
+		}
+		p.Order.RenewalID = next.ID
 	} else if !errors.Is(err, ErrNotFound) {
 		return result, err
 	}
@@ -333,7 +340,7 @@ func (s *Store) runAccountDeletion(id, actor string, in DeletionInput, op deleti
 		case "reissue":
 			err = s.reissueTx(tx, order, "原账号已移除，等待补发", actor, now)
 		case "refund":
-			_, err = s.refundTx(tx, order, "原账号已移除，按剩余时间退款", actor, now)
+			_, err = s.refundTx(tx, order, false, "原账号已移除，按剩余时间退款", actor, now)
 		case "none":
 			_, err = tx.Exec(`UPDATE shop_orders SET status='ended',closed_at=? WHERE id=?`, now, order.ID)
 			if err == nil {
@@ -347,6 +354,11 @@ func (s *Store) runAccountDeletion(id, actor string, in DeletionInput, op deleti
 		}
 	}
 
+	if p.Order != nil && in.OrderAction != "refund" {
+		if _, err = tx.Exec(`UPDATE devices SET resume_card_id=? WHERE tenant_id=? AND exclusive_current_id=?1 AND status='active' AND dispatch_enabled=1 AND excluded_account_id=''`, p.ID, p.OwnerID); err != nil {
+			return result, err
+		}
+	}
 	events, err := closeDeletionGrants(tx, p, now)
 	if err != nil {
 		return result, err

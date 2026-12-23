@@ -578,8 +578,11 @@ const (
 	FaultManual   = "manual"   // an administrator has to look
 )
 
+// NoteBlocked is what the server found out if OpenAI said so in as many words.
+const NoteBlocked = "OpenAI 已停用这个账号"
+
 var faultNotes = map[string]string{
-	"password": "OpenAI 不接受密码", "code": "OpenAI 不接受两步码", "blocked": "OpenAI 已停用这个账号", "missing": "这个邮箱没有注册 OpenAI 账号",
+	"password": "OpenAI 不接受密码", "code": "OpenAI 不接受两步码", "blocked": NoteBlocked, "missing": "这个邮箱没有注册 OpenAI 账号",
 	"mail": "必须用邮箱验证码登录，但取不到验证码", "plan": "登录后的套餐和录入的不同",
 }
 
@@ -595,8 +598,9 @@ var lostFaults = map[string]bool{"blocked": true, "missing": true, "plan": true}
 
 // FailDeviceLogin records that an account cannot be signed in to. A card that
 // has never worked is replaced on the spot, once per order. One that worked and
-// is gone waits for the administrator, and its clock stops now. flow names the
-// sign-in, see StartDeviceLogin.
+// is gone stops the clock of its order now and waits for the administrator,
+// unless the switch replaces it, see loseOrderTx. flow names the sign-in, see
+// StartDeviceLogin.
 func (s *Store) FailDeviceLogin(tenant, device, card, flow, fault string) (FaultOutcome, error) {
 	note, known := faultNotes[fault]
 	if !known {
@@ -631,7 +635,7 @@ func (s *Store) FailDeviceLogin(tenant, device, card, flow, fault string) (Fault
 		return out, err
 	}
 	if gone {
-		if err = pauseOrderTx(tx, card, note, now); err != nil {
+		if out, err = s.loseOrderTx(tx, card, note, true, now); err != nil {
 			return out, err
 		}
 		return out, s.commitExclusive(tx, tenant, "", true)
@@ -648,7 +652,7 @@ func (s *Store) FailDeviceLogin(tenant, device, card, flow, fault string) (Fault
 		return out, err
 	}
 	if replaced {
-		if err = pauseOrderTx(tx, card, note, now); err != nil {
+		if out, err = s.loseOrderTx(tx, card, note, lostFaults[fault], now); err != nil {
 			return out, err
 		}
 		return out, s.commitExclusive(tx, tenant, "", true)
@@ -723,7 +727,7 @@ func (s *Store) faultTx(tx *sql.Tx, a ExclusiveCard, fault string, now int64) er
 	if _, err := tx.Exec(`UPDATE exclusive_accounts SET fault=?,fault_at=?,login_note=? WHERE id=?`, fault, now, note, a.ID); err != nil {
 		return err
 	}
-	if err := pauseOrderTx(tx, a.ID, note, now); err != nil {
+	if _, err := s.loseOrderTx(tx, a.ID, note, lostFaults[fault], now); err != nil {
 		return err
 	}
 	return s.recordAuditTx(tx, a.TenantID, "scheduler", "exclusive.fault", "exclusive", a.ID, note, now)
@@ -836,7 +840,8 @@ func (s *Store) EditExclusive(id string, in ExclusiveEdit, actor string) error {
 		if err = s.endLoginsTx(tx, `card_id=?`, "账号重新入库", true, now, id); err != nil {
 			return err
 		}
-		if _, err = tx.Exec(`UPDATE exclusive_accounts SET tenant_id=NULL,ends_at=?,service_started_at=0,verified_at=0,quota_json='',quota_updated_at=0,quota_error='',sample_id='' WHERE id=?`, int64(stockEndsAt), id); err != nil {
+		if _, err = tx.Exec(`UPDATE exclusive_accounts SET tenant_id=NULL,ends_at=?,service_started_at=0,
+ generation=CASE WHEN enc_tokens IS NULL THEN 0 ELSE generation END,needs_relogin=CASE WHEN enc_tokens IS NULL THEN 0 ELSE needs_relogin END,verified_at=0,quota_json='',quota_updated_at=0,quota_error='',sample_id='' WHERE id=?`, int64(stockEndsAt), id); err != nil {
 			return err
 		}
 	}
@@ -1016,7 +1021,7 @@ func addLoginsTx(tx *sql.Tx, cards []ExclusiveCard, now int64) error {
 	for i, a := range cards {
 		at[a.ID] = i
 	}
-	rows, err := tx.Query(`SELECT l.id,l.card_id,l.device_id,COALESCE(d.name,'已移除的设备'),l.state,l.version,l.at_expires_at,l.created_at,l.uploaded_at,l.used_at,l.ended_at,l.end_reason,l.revoke_status
+	rows, err := tx.Query(`SELECT l.id,l.card_id,l.device_id,CASE WHEN l.device_id='' THEN '服务器' ELSE COALESCE(d.name,'已移除的设备') END,l.state,l.version,l.at_expires_at,l.created_at,l.uploaded_at,l.used_at,l.ended_at,l.end_reason,l.revoke_status
  FROM exclusive_logins l LEFT JOIN devices d ON d.id=l.device_id WHERE l.state<>'ended' OR l.ended_at>? ORDER BY l.ended_at>0,l.used_at DESC,l.id`, now-7*86400)
 	if err != nil {
 		return err
