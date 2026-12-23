@@ -118,3 +118,35 @@ test('returning to cached orders keeps the matching data while a different view 
   });
   assert.match(result, /测试单/);
 });
+
+test('wallet refresh preserves a retry key and a pause takes effect even while creating a payment', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const wallet = { cash: 10, bonus: 0 };
+    let paused = false, fail;
+    const ids = [];
+    api.shop = async () => ({ wallet, canTopup: true, topupMin: 100, topupMax: 50000, paused });
+    api.wallet = async () => ({ wallet, topups: [], entries: [] });
+    api.createTopup = ({ idem }) => new Promise((resolve, reject) => { ids.push(idem); fail = () => reject(Error('offline')); });
+    window.open = () => null;
+    const shop = createShop({ root, toast() {} });
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    shop.show('wallet');
+    await flush();
+    const button = root.querySelector('[type=submit]');
+    root.querySelector('input').value = '10';
+    button.click();
+    fail();
+    await flush();
+    shop.show('wallet');
+    await flush();
+    button.click();
+    paused = true;
+    shop.show('wallet');
+    await flush();
+    fail();
+    await flush();
+    return [ids.length, ids[0] === ids[1], root.querySelector('[type=submit]').disabled];
+  });
+  assert.deepEqual(result, [2, true, true]);
+});

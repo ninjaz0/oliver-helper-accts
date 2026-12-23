@@ -83,10 +83,19 @@ const keyOf = node => node.nodeType === 1 ? node.dataset?.key || node.id || '' :
 const alike = (a, b) => a.nodeType === b.nodeType && (a.nodeType !== 1 ||
   a.nodeName === b.nodeName && keyOf(a) === keyOf(b) && a.classList[0] === b.classList[0] && a.type === b.type);
 
+// Keep the spinner until the request ends, then use the newest server state.
+const deferredButtons = new WeakMap();
+export function restoreButton(button) {
+  const next = deferredButtons.get(button);
+  if (!next) return;
+  deferredButtons.delete(button);
+  patchElement(button, next);
+}
+
 // What the page shows by itself is updated. What somebody has typed, ticked,
 // chosen or unfolded stays theirs until the page changes the same thing.
 function patchElement(el, next) {
-  if (el.dataset?.busy) return;
+  if (el.dataset?.busy) { deferredButtons.set(el, next); return; }
   const field = el.nodeName === 'INPUT' || el.nodeName === 'TEXTAREA';
   const level = el.nodeName === 'PROGRESS' ? el.value : null;
   const was = field ? el.defaultChecked : el.nodeName === 'SELECT' ? chosen(el) : null;

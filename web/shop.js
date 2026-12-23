@@ -207,7 +207,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
           return `<tr data-key="${esc(t.no)}"><td class="num muted">${esc(fmtDateTime(t.createdAt))}</td><td class="num">${yuan(t.amount)}</td><td><span class="badge badge--${tone}">${label}</span>${t.purchase ? `<div class="cell-sub">${esc(purchaseNote(t))}</div>` : ''}</td><td class="mono">${esc(t.no)}</td></tr>`;
         }).join('')}</tbody></table></div>`) : '') +
         panel('余额流水', `<div id="wallet-entries">${entriesTable(w.entries)}</div>${w.entries.length === 50 ? `<div class="shop-more"><button type="button" class="btn btn--sm" data-more-entries="${w.entries.at(-1).id}">更早的流水</button></div>` : ''}`));
-      if (wanted?.short && $('#topup-amount')) $('#topup-amount').value = (Math.max(wanted.short, data.topupMin) / 100).toFixed(2);
+      if (wanted?.short && $('#topup-amount') && !$('#topup-amount').value) $('#topup-amount').value = (Math.max(wanted.short, data.topupMin) / 100).toFixed(2);
       if (open) watch(open);
       else { clearTimeout(timer); watching = null; }
     }),
@@ -398,6 +398,8 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
 
   // --- Topping up ---
 
+  // morph reconciles markup, so the retry key lives with the form object.
+  const retries = new WeakMap();
   async function startTopup(form) {
     const button = form.querySelector('[type="submit"]'), error = $('#topup-error');
     if (button.disabled) return;
@@ -411,11 +413,11 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     let page = null;
     try { page = window.open('about:blank', '_blank'); } catch { /* the link below remains */ }
     setBusy(button, true, '正在创建…');
-    if (form.dataset.amount !== String(amount)) { form.dataset.amount = amount; form.dataset.idem = newIdem(); }
+    if (retries.get(form)?.amount !== amount) retries.set(form, { amount, idem: newIdem() });
     try {
-      const { topup, payUrl } = await api.createTopup({ amount, idem: form.dataset.idem });
+      const { topup, payUrl } = await api.createTopup(retries.get(form));
       if (owner !== session) { page?.close(); return; }
-      delete form.dataset.amount;
+      retries.delete(form);
       if (page && !page.closed) page.location.replace(payUrl);
       if (form.isConnected) watch(topup);
     } catch (err) {

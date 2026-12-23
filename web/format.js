@@ -1,5 +1,5 @@
 import { quotaFreshness } from './freshness.js';
-import { enter, flip, pop, refresh, still, timing } from './motion.js';
+import { enter, flip, pop, refresh, restoreButton, still, timing } from './motion.js';
 
 // Shared formatting, DOM helpers, clipboard, and toast utilities.
 
@@ -507,10 +507,12 @@ export function setBusy(btn, busy, label) {
   }
   delete btn.dataset.busy;
   btn.removeAttribute('aria-busy');
-  if (!resting.has(btn)) return;
-  btn.replaceChildren(...resting.get(btn));
-  btn.style.minWidth = '';
-  resting.delete(btn);
+  if (resting.has(btn)) {
+    btn.replaceChildren(...resting.get(btn));
+    btn.style.minWidth = '';
+    resting.delete(btn);
+  }
+  restoreButton(btn);
 }
 
 // ===== Observed token usage =====
