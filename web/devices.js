@@ -36,7 +36,8 @@ export function renderDeviceCapacity(count, limit) {
   const text = `已登记 ${count} 台，上限 ${limit} 台${count > limit ? '，已超限' : ''}`;
   const meter = limit > 0 ? `<progress class="meter" aria-label="设备额度" aria-valuetext="${esc(text)}"
     max="${esc(limit)}" value="${Math.min(count, limit)}"></progress>` : '';
-  return `<span>${esc(text)}</span>${meter}`;
+  return `<div class="quota-card__top"><span class="quota-card__label">设备${count > limit ? ' <span class="badge badge--warn">已超限</span>' : ''}</span>
+    <span class="quota-card__num">${count}<span class="quota-card__of"> / ${esc(limit)}</span></span></div>${meter}`;
 }
 
 // Only copy the enrollment command shape produced by POST /api/codes.

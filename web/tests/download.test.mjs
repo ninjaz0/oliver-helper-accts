@@ -33,6 +33,7 @@ test('Windows ARM64 hints only reorder, unknown arch retains both versions', () 
   assert.deepEqual(resolve({ platform: 'Windows', architecture: 'arm', bitness: '64' }), ['arm64', 'amd64', 'universal']);
   assert.deepEqual(resolve('Mozilla Windows NT 10.0'), ['amd64', 'arm64', 'universal']);
   assert.equal(resolve('Darwin').length, 3);
+  assert.deepEqual(resolve({ platform: 'macOS', architecture: 'arm' }), ['universal', 'amd64', 'arm64']);
 });
 
 test('incremental wording requires bundle evidence and never promises automatic installation', () => {

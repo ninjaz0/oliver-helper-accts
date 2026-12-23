@@ -115,7 +115,8 @@ export function exclusivePortal(cards, now = Date.now(), tenant = {}, busy = fal
           ${tenant.exclusiveAutoSwitch ? 'checked' : ''} ${busy ? 'disabled' : ''}>
         <span>额度用完自动切换下一个账号</span>
       </label>
-      <p class="field__hint" id="exclusive-auto-help">开启后，每台电脑使用的账号${limit}用完时，各自切到下一个仍有额度的账号。按到期时间从早到晚循环，额度未知的账号不会被选中，恢复后不自动切回。到期时优先选有可信余额的账号，否则可能回退到余量未知或耗尽的有效账号。关闭后不自动换号，到期需手动选择。刷新仅同步已有读数。</p>
+      <p class="field__hint" id="exclusive-auto-help">每台电脑使用的账号${limit}用完时，各自切到下一个仍有额度的账号。</p>
+      <details class="field__hint quiet-details"><summary>切换规则</summary>按到期时间从早到晚循环，额度未知的账号不会被选中，恢复后不自动切回。到期时优先选有可信余额的账号，否则可能回退到余量未知或耗尽的有效账号。关闭后不自动换号，到期需手动选择。刷新仅同步已有读数。</details>
     </div>` : '';
   return `<section class="panel"><div class="panel__head">
     <h2 class="panel__title">我的独享账号</h2><span class="field__hint">${cards.length} 个账号 · 本地时间</span></div>

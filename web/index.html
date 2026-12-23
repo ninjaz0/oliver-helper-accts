@@ -154,20 +154,20 @@
         <select class="select" id="portal-tenant-select"></select>
         <strong id="preview-target" role="status"></strong>
       </div>
-      <div class="portal-sync">
+      <div class="portal-bar">
+        <nav class="segmented portal-nav" id="portal-nav" aria-label="门户导航" hidden>
+          <button type="button" class="segmented__item is-active" aria-current="page" data-view="service">我的服务</button>
+          <button type="button" class="segmented__item" data-view="shop">商店</button>
+          <button type="button" class="segmented__item" data-view="orders">订单</button>
+          <button type="button" class="segmented__item" data-view="wallet">钱包</button>
+          <button type="button" class="segmented__item" data-view="invite">邀请好友</button>
+          <button type="button" class="segmented__item" data-view="security">账号安全</button>
+        </nav>
         <span id="sync-at"></span>
         <div id="sync-warning" role="alert" hidden></div>
         <div id="check-result" role="status"></div>
         <div id="snapshot-result" role="status"></div>
       </div>
-      <nav class="segmented portal-nav" id="portal-nav" aria-label="门户导航" hidden>
-        <button type="button" class="segmented__item is-active" aria-current="page" data-view="service">我的服务</button>
-        <button type="button" class="segmented__item" data-view="shop">商店</button>
-        <button type="button" class="segmented__item" data-view="orders">订单</button>
-        <button type="button" class="segmented__item" data-view="wallet">钱包</button>
-        <button type="button" class="segmented__item" data-view="invite">邀请好友</button>
-        <button type="button" class="segmented__item" data-view="security">账号安全</button>
-      </nav>
       <div id="shop-notice" class="banner banner--warn" role="status" hidden></div>
       <div id="portal-shop" class="portal-content" hidden></div>
       <div id="portal-service">

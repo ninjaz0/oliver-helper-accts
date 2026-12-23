@@ -96,6 +96,10 @@ test('release cards bind the digest and filename and always include the login or
   assert.match(html, /复制站点地址/);
   assert.match(html, /href="\/downloads\/Win-1.zip"[^]*b{64}[^]*href="\/downloads\/Mac-1.dmg"[^]*a{64}/);
   assert.doesNotMatch(html, /latest.dmg|增量更新|<script>/);
+  // One system is shown at a time, the visitor's own first.
+  assert.match(html, /data-dl-target="0" aria-label="Windows ARM64" >[^]*data-dl-target="1" aria-label="macOS" hidden>/);
+  assert.match(html, /aria-pressed="true">Windows ARM64<[^]*aria-pressed="false">macOS</);
+  assert.match(downloadHTML(null, '', 'https://self.example'), /暂无可验证的安装包[^]*https:\/\/self.example/);
 });
 
 test('CLI enrollment stays collapsed and sends nothing until explicit generation', async t => {

@@ -958,8 +958,8 @@ function renderOverview(snap) {
               <thead><tr><th>操作</th><th>详情</th><th>时间</th></tr></thead>
               <tbody>
                 ${recentAudit.map((l) => `<tr>
-                  <td><div class="cell-main">${esc(auditAction(l.action))}</div><div class="cell-sub">${esc(auditActor(l.actor))}</div><div class="cell-sub">${esc(l.targetType)} ${esc(l.targetId)}</div></td>
-                  <td>${esc(l.detail || '—')}</td>
+                  <td><div class="cell-main">${esc(auditAction(l.action))}</div><div class="cell-sub">${esc(auditActor(l.actor))}</div></td>
+                  <td class="recent-detail" title="${esc(`${l.targetType} ${l.targetId}`)}">${esc(l.detail || `${l.targetType} ${shortID(l.targetId, 10)}`)}</td>
                   <td class="num muted">${esc(fmtRelative(l.at))}</td>
                 </tr>`).join('')}
               </tbody>
@@ -3592,7 +3592,7 @@ function errorTime(t) {
 }
 function renderErrors() {
   if ($('#error-list')) { $('#error-list').refresh(); return; }
-  $('#workspace').innerHTML = `<div class="panel"><div class="panel__head"><div class="toolbar">
+  $('#workspace').innerHTML = `<div class="panel"><div class="panel__head"><div class="toolbar toolbar--filters">
     <div class="segmented" id="error-tabs">
       <button class="segmented__item is-active">客户端上报 (<span id="report-count">…</span>)</button>
       <button class="segmented__item">服务端错误 (<span id="server-count">…</span>)</button>

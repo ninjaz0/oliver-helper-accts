@@ -49,6 +49,6 @@ export function resolveDownloadTargets(manifest, uaOrPlatform = '') {
     });
   }
   const rank = t => t.platform === 'macos' ? (windows ? 2 : 0) :
-    (windows ? 0 : 1) + Number(t.arch !== (arm ? 'arm64' : 'amd64'));
+    (windows ? 0 : 1) + Number(t.arch !== (windows && arm ? 'arm64' : 'amd64'));
   return targets.sort((a, b) => rank(a) - rank(b));
 }

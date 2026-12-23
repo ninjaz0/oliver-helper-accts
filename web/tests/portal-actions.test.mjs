@@ -107,19 +107,22 @@ test('newly issued pair is excluded on reopen while state readback is blocked', 
   await drain();
 });
 
+const grants = n => new RegExp(`生效授权</span>\\s*<span class="quota-card__num">${n}<`);
+
 test('deadline repaints grant and disables rotation while snapshot refresh fails', async t => {
   const { $, act, state, advance } = await portal(t, { status: 'active' });
   act({ pRotate: 'g' });
   assert.ok(!$('#confirm-action').disabled);
   state.mock.mockImplementation(async () => { throw new APIError('离线', 503); });
-  assert.match($('#portal-content').innerHTML, /生效授权 1 项/);
+  assert.match($('#portal-content').innerHTML, grants(1));
   advance(1000);
   await drain();
   const html = $('#portal-content').innerHTML;
   assert.ok($('#confirm-action').disabled);
   assert.match($('#pm-body').textContent, /待核对/);
-  assert.match(html, /生效授权 0 项[^]*待核对 1/);
-  assert.doesNotMatch(html, />生效<|生效授权 1 项/);
+  assert.match(html, grants(0));
+  assert.match(html, /quota-card__hint">待核对 1</);
+  assert.doesNotMatch(html, />生效</);
   assert.match(html, /data-p-rotate="g" disabled/);
   assert.match(html, /badge--warn">待核对/);
 });
