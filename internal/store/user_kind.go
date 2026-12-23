@@ -27,19 +27,15 @@ func (s *Store) applyUserKindTx(tx *sql.Tx, id string, in TenantInput, old strin
 	switch kind {
 	case UserKindPool:
 		if old != kind {
+			if err := openOrderTx(tx, id); err != nil {
+				return err
+			}
 			var live bool
 			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM exclusive_accounts WHERE tenant_id=? AND ends_at>?)`, id, now).Scan(&live); err != nil {
 				return err
 			}
 			if live {
 				return fmt.Errorf("%w: 请先等待或撤销其独享账号", ErrConflict)
-			}
-			var ordered bool
-			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM shop_orders WHERE tenant_id=? AND effect='exclusive' AND status IN ('queued','active','aftersale'))`, id).Scan(&ordered); err != nil {
-				return err
-			}
-			if ordered {
-				return fmt.Errorf("%w: 该用户还有未完成的独享订单，请先处理订单", ErrConflict)
 			}
 			if _, err := tx.Exec(`UPDATE tenants SET user_kind='pool',exclusive_auto_chosen=(exclusive_auto_chosen=1 AND exclusive_auto_switch=0),exclusive_auto_switch=0 WHERE id=?`, id); err != nil {
 				return err

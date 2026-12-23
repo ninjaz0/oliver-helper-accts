@@ -448,17 +448,20 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       ...rows, note ? h('div', { class: 'xc-warn' }, note) : null);
   }
 
-  const restarts = () => !!(view?.restartsDesktop || view?.restoreRestartsDesktop);
+  const restarts = (first) => first ? !!(view?.restartsDesktop || view?.restoreRestartsDesktop) :
+    !!(view?.installedEmail ? view.restoreRestartsDesktop : view?.restartsDesktop);
 
   // ChatGPT may have been started since the last push. Look again, and if the
   // card did not say what a click interrupts, say it first.
-  async function press(card, run) {
+  async function press(card, first, run) {
     if (asked) return;
-    const told = restarts(), installed = view?.installedEmail;
+    const told = restarts(first), installed = view?.installedEmail, wanted = view?.exclusiveCurrentId;
     asked = true;
-    try { await refresh?.(); } finally { asked = false; }
-    if (busy) return;
-    if (card.id !== viewed || installed !== view?.installedEmail || !told && restarts()) redraw();
+    try { await refresh?.(); } catch (e) { onError(e.message); return; } finally { asked = false; }
+    // Each of these has redrawn the button. A window that lost the focus has not:
+    // the click still counts.
+    if (busy || installed !== view?.installedEmail || wanted !== view?.exclusiveCurrentId || card.id !== viewed || accountsLocked(view) || signing() || running()) return;
+    if (!told && restarts(first)) redraw();
     else run();
   }
 
@@ -503,7 +506,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
         disabled: !!busy || accountsLocked(view) || empty || (pending && !!installed) ||
           // Signing out and cancelling stay possible without a network.
           (!active && !pending && (held() || !isUsable(card, now) || codeError === OFFLINE)),
-        onClick: () => pending ? op(key, run) : press(card, () => active && confirmExit ? confirmExit(run) : op(key, run)),
+        onClick: () => pending ? op(key, run) : press(card, first, () => active && confirmExit ? confirmExit(run) : op(key, run)),
       }),
       status ? h('div', { class: 'xc-status', role: 'status' }, status) : null);
   }
@@ -567,7 +570,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       if (next !== viewed) { forget(); viewed = next; }
     }
     const card = current();
-    const fingerprint = JSON.stringify([card.id, card.email, card.status, card.endsAt, card.isCurrent, card.login]);
+    const fingerprint = JSON.stringify([card.id, card.email, card.status, card.endsAt, card.renewed, card.isCurrent, card.login]);
     if (fingerprint !== cardKey) {
       forget();
       cardKey = fingerprint;
@@ -586,7 +589,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       quota(card, now),
       h('div', { class: 'xc-term' }, icon('calendar'),
         h('div', { class: 'xc-term__text' }, h('strong', null, '服务有效期'),
-          h('small', { class: 'num' }, card.endsAt ? dateText(card.endsAt, true) + ' 到期' : '已暂停计时，登录成功后继续')),
+          h('small', { class: 'num' }, card.endsAt ? dateText(card.endsAt, true) + (card.renewed ? ' 换新账号' : ' 到期') : '已暂停计时，登录成功后继续')),
         h('span', { class: 'xc-term__left num' }, card.endsAt ? termLeft(card.endsAt, now) : '')),
       login(card, now),
     ].filter(Boolean);

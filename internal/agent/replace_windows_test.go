@@ -83,3 +83,84 @@ func TestWindowsReplaceKeepsLateSave(t *testing.T) {
 		wantFile(t, dst, save)
 	}
 }
+
+// A reader that denies even FILE_SHARE_READ can block the first comparison,
+// before the rename retry loop starts. A save during that delay must still win.
+func TestWindowsReplaceWaitsForExclusiveReader(t *testing.T) {
+	for _, save := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "auth.json")
+		writeTestFile(t, path, "old!")
+		name, err := windows.UTF16PtrFromString(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := os.NewFile(uintptr(h), path)
+		done := make(chan error, 1)
+		time.AfterFunc(35*time.Millisecond, func() {
+			var e error
+			if save {
+				_, e = f.WriteAt([]byte("mine"), 0)
+			}
+			if closeErr := f.Close(); e == nil {
+				e = closeErr
+			}
+			done <- e
+		})
+		w := &CodexWriter{}
+		err = w.changeFrom(path, []byte("old!"), []byte("managed"), false)
+		if e := <-done; e != nil {
+			t.Fatal(e)
+		}
+		if save {
+			if err == nil {
+				t.Fatal("ignored a concurrent save")
+			}
+			wantFile(t, path, "mine")
+		} else {
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantFile(t, path, "managed")
+		}
+	}
+}
+
+// A checked write is bound to the original pathname. Resolving a link
+// would let check inspect one file and the rename replace another.
+func TestWindowsCheckedReplaceNeverFollowsLink(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "staged"), filepath.Join(dir, "auth.json")
+	target := filepath.Join(dir, "personal")
+	writeTestFile(t, src, "staged")
+	writeTestFile(t, target, "mine")
+	if err := os.Symlink(target, dst); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := replaceFile(src, dst, func() error { return nil }); err == nil {
+		t.Fatal("checked write followed a symlink")
+	}
+	wantFile(t, target, "mine")
+}
+
+func TestWindowsFallbackRechecksDestination(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "staged"), filepath.Join(dir, "auth.json")
+	writeTestFile(t, src, "staged")
+	writeTestFile(t, dst, "mine")
+	from, err := windows.UTF16PtrFromString(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	to, err := windows.UTF16PtrFromString(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := moveFallback(from, to, func() error { return checkUnchanged(dst, []byte("old")) }); err == nil {
+		t.Fatal("ignored a later login")
+	}
+	wantFile(t, dst, "mine")
+}

@@ -1030,6 +1030,11 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	if in.IsAdmin != nil {
 		isAdmin = *in.IsAdmin
 	}
+	if isAdmin && !curAdmin {
+		if err := openOrderTx(tx, id); err != nil {
+			return nil, err
+		}
+	}
 	res, err := tx.Exec(
 		`UPDATE tenants SET name=?, username=?, password_hash=?, status=?, plan_name=?, max_devices=?, max_shared_grants=?, max_leases=?, is_admin=?, key_version=CASE WHEN ?<>'' THEN key_version+1 ELSE key_version END WHERE id=?`,
 		name, username, pwHash, in.Status, strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, isAdmin, newPWHash, id,

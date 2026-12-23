@@ -609,3 +609,26 @@ test('cards that wait for something say so', async () => {
   await paused.click('xc:copy-password');
   assert.equal(ttl, 15000);
 });
+
+test('a click counts although the window loses the focus right after it', async () => {
+  const m = mount({ exclusiveAccounts: [plus()] }, { refresh: async () => { listeners.blur(); } });
+  await m.click('xc:login');
+  assert.deepEqual(m.ops, ['exclusive-login']);
+  listeners.focus();
+});
+
+test('a refresh can block the click or change which restart warning applies', async () => {
+  for (const [before, after] of [
+    [{}, { isReturnInFlight: true }],
+    [{}, { exclusiveSwitching: true }],
+    [{ installedEmail: plus().email, restartsDesktop: true }, { restoreRestartsDesktop: true }],
+    [{ restoreRestartsDesktop: true }, { restartsDesktop: true }],
+  ]) {
+    const m = mount({ exclusiveAccounts: [plus()], ...before }, { refresh: async () => {
+      m.view = { ...m.view, ...after };
+      m.draw();
+    } });
+    await m.click('xc:login');
+    assert.deepEqual(m.ops, []);
+  }
+});

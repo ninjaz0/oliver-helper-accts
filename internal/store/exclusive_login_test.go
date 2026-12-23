@@ -431,7 +431,7 @@ func TestLostAccountGoesToAftersale(t *testing.T) {
 	})
 	t.Run("another account", func(t *testing.T) {
 		w := begin(t, "blocked")
-		exclusiveOK(t, w.st.ReissueOrder(w.order.ID, "", "platform"))
+		exclusiveOK(t, w.st.ReissueOrder(w.order.ID, w.order.CardID, "", "platform"))
 		w.now = w.now.Add(5 * day)
 		fresh := w.unseen("two", "plus")
 		exclusiveOK(t, w.st.DispatchShop())
@@ -685,7 +685,7 @@ func TestReportsOutOfOrder(t *testing.T) {
 		// Waiting for the administrator, a computer may report but not fetch.
 		_, _, err = w.st.DeviceLoginTokens(w.u, w.b, w.card, 0)
 		wantCode(t, err, "card_fault")
-		exclusiveOK(t, w.st.ReissueOrder(w.o.ID, "", "platform"))
+		exclusiveOK(t, w.st.ReissueOrder(w.o.ID, w.o.CardID, "", "platform"))
 		before := w.order(w.o.ID).paused
 		if err = w.renew(w.u, w.b, w.card, "b", 2); !errors.Is(err, ErrConflict) {
 			t.Fatal("the old account still takes renewals", err)

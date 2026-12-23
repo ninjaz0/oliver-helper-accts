@@ -121,7 +121,7 @@ func TestExclusiveChallengeSeparatesNetworkFailure(t *testing.T) {
 				io.WriteString(w, "{}")
 			})
 			const root = "/api/admin/exclusive"
-			id := exclusiveRequest(t, f, "POST", root, "admin-session", map[string]any{"line": fakeProfile, "validDays": 3}, 201)["id"].(string)
+			id := exclusiveRequest(t, f, "POST", root, "admin-session", map[string]any{"line": fakeProfile, "validDays": 28}, 201)["id"].(string)
 			got := exclusiveRequest(t, f, "POST", root+"/"+id+"/authorize", "admin-session", nil, 502)
 			if msg, _ := got["error"].(string); !strings.Contains(msg, tc.want) {
 				t.Fatalf("got %v, want %q", got, tc.want)

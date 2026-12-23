@@ -793,7 +793,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 
 设计和规则见[商店设计](shop/README.md)。金额均为整数分。错误返回 `{"error","code"}`，页面按 `code` 处理。
 
-**错误码**　`insufficient_balance`、`price_changed`、`sold_out`、`limit_reached`、`kind_conflict`、`not_renewable`、`shop_paused`、`invite_invalid`、`username_taken`、`too_many_attempts`（含 `Retry-After`）、`challenge_required`、`totp_required`、`totp_setup_required`、`password_change_required`、`verify_required`。
+**错误码**　`insufficient_balance`、`price_changed`、`sold_out`、`limit_reached`、`kind_conflict`、`not_renewable`、`renewal_exists`（已经续费）、`card_changed`（补发时账号已换过）、`shop_paused`、`invite_invalid`、`username_taken`、`too_many_attempts`（含 `Retry-After`）、`challenge_required`、`totp_required`、`totp_setup_required`、`password_change_required`、`verify_required`。
 
 | 接口 | 说明 |
 | --- | --- |
@@ -804,14 +804,14 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | `POST /api/auth/verify` | 管理员重新验证，`code` 或 `key`，10 分钟有效 |
 | `POST /api/auth/totp/start`、`/confirm` | 设置两步验证 |
 | `POST /api/tenants/{id}/reset-password`、`/reset-totp` | 人工重置，临时密码只返回一次 |
-| `GET /api/shop`、`GET/POST /api/shop/orders`、`POST /api/shop/orders/{id}/cancel｜help` | 商品（本人价格）、订单（可用 `status` 筛选）、下单（`productId`、`price`、`idem`，续费另需 `parentId`）、取消、申请售后（`text`） |
+| `GET /api/shop`、`GET/POST /api/shop/orders`、`POST /api/shop/orders/{id}/cancel｜help` | 商品（本人价格）、订单（可用 `status` 筛选）、下单（`productId`、`price`、`idem`，续费另需 `parentId`）、取消、申请售后（`text`）。订单的 `pending` 表示续费待生效，`renewsAt` 是预计换号的时间，原订单暂停计时期间为空，`renewalId` 是原订单对应的续费单 |
 | `GET /api/wallet`、`POST /api/wallet/topups`、`GET /api/wallet/topups/{no}`、`POST …/check` | 余额与流水、充值、查询、主动核对。创建时带 `buy`（`productId`、`parentId`、`price`）表示到账后自动下单，结果见充值单的 `purchase` |
 | `GET /api/invite` | 自己的邀请码和返利 |
 | `GET /pay/{no}`、`GET /pay/result` | 支付跳转页和返回页 |
 | `/api/payments/zpay/notify` | ZPAY 通知，成功入账后返回 `success` |
-| `/api/admin/shop/…` | `settings`、`products`（`keepOldPrice`）、`orders/{id}/answer｜complete｜reissue｜cancel｜refund`、`wallets/{id}/adjust`、`entries`、`topups/{no}/refund｜refund-result`、`invites`、`groups`、`groups/{id}/members` |
+| `/api/admin/shop/…` | `settings`、`products`（`keepOldPrice`）、`orders/{id}/answer｜complete｜reissue｜cancel｜refund`、`wallets/{id}/adjust`、`entries`、`topups/{no}/refund｜refund-result`、`invites`、`groups`、`groups/{id}/members`。`reissue` 必须带要换掉的 `cardId`，重复提交不会再换一次。`settings` 另有 `autoReissue`、`autoReissueDaily`。订单详情的 `refund.parts` 中 `cancelled` 是一起取消的续费 |
 | `GET /api/admin/alerts`、`POST /api/admin/alerts/seen` | 安全和资金告警 |
 
 **额外验证**　`challenge_required` 附带 `challenge` 和 `bits`。求整数字符串 `answer`，使 `SHA-256(challenge + ":" + answer)` 的前 `bits` 位为 0，再连同账号密码重新提交。每题只能用一次，5 分钟内有效。
 
-删除账号的请求新增 `orderAction`：`reissue`、`refund` 或 `none`。预览返回 `order` 时必填。
+删除账号的请求新增 `orderAction`：`reissue`、`refund` 或 `none`。预览返回 `order` 时必填。`order.renewalId` 是会一起处理的续费单。

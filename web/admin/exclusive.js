@@ -127,9 +127,6 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
         <button type="button" class="segmented__item" aria-pressed="false" data-entry="fields">分栏填写</button>
       </div>
       <div id="exclusive-fields"></div>
-      <div class="field"><label class="field__label" for="exclusive-days">服务天数</label>
-        <input type="number" class="input" id="exclusive-days" min="1" step="1" inputmode="numeric" required value="28">
-        <div class="field__hint" id="exclusive-estimate"></div></div>
       ${direct ? `<div class="field"><span class="field__label">登录方式</span>
         <div class="segmented" role="group" aria-label="登录方式">
           <button type="button" class="segmented__item" data-signin="user">用户上号时自动登录</button>
@@ -139,12 +136,10 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
         <select class="select" id="exclusive-plan"><option value="">请选择</option><option value="plus">Plus</option><option value="pro">Pro</option></select>
         ${snapshot().clientLogin === 'test' ? '<div class="field__hint">目前只有内测用户能领到这样的账号。</div>' : ''}</div>` : ''}
       <div data-signin-part="server">${methodPicker()}</div>
-      <div class="banner banner--info" data-signin-part="server"><div class="banner__body">授权完成后，服务天数不能再修改。</div></div>
       <div class="field__hint" role="status" id="exclusive-saved" hidden></div>
       ${errorBox}</form>`, `${cancel}<button type="submit" form="exclusive-form" class="btn btn--primary" id="exclusive-submit">保存并生成授权链接</button>`);
     const form = $('#exclusive-form');
     const fields = $('#exclusive-fields', form);
-    const days = $('#exclusive-days', form);
     const err = $('#exclusive-error', form);
     const submit = $('#exclusive-submit');
     const plan = $('#exclusive-plan', form);
@@ -227,13 +222,6 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
     };
     form.querySelectorAll('[data-entry]').forEach((tab) => { tab.onclick = () => selectMode(tab.dataset.entry); });
     selectMode('line');
-    days.oninput = () => {
-      const n = days.valueAsNumber;
-      const valid = Number.isInteger(n) && n > 0 && n <= 3650;
-      days.setCustomValidity(valid ? '' : '请输入 1 至 3650 的整数天数');
-      $('#exclusive-estimate').textContent = valid ? '手动分配时从分配开始计算' : '请输入 1 至 3650 的整数天数';
-    };
-    days.oninput();
     form.onsubmit = async (e) => {
       e.preventDefault();
       if (submit.disabled) return;
@@ -245,7 +233,6 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       if (problem) { showError(err, problem); return; }
       const data = line.disabled ? entry : { line: line.value };
       const targetEmail = entry.email;
-      const validDays = days.valueAsNumber;
       if (byUser) data.plan = plan.value;
       setBusy(submit, true, '正在保存…');
       setModalLocked(true);
@@ -259,7 +246,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
         setBusy(submit, false);
       };
       try {
-        const { id } = await api.addExclusive({ ...data, validDays });
+        const { id } = await api.addExclusive(data);
         if (!id) throw new Error('未收到独享账号编号');
         if (byUser) {
           if (form.isConnected) {

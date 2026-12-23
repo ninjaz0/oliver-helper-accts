@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -539,8 +541,10 @@ func TestNoAnswerForTheInstallerLocksNobody(t *testing.T) {
 // lies next to the program, so the new files come after that.
 func TestNextReleaseDuringATrial(t *testing.T) {
 	u, world, _, _ := newTestUpdater(t)
-	u.timing.settle = 80 * time.Millisecond
-	r := agent.UpdateRecord{HostPID: 1, HelperPID: 1, App: testRuntime.AppPath, Stage: agent.StagePath(testRuntime.AppPath, 200), Kept: agent.StagePath(testRuntime.AppPath, 200),
+	u.timing.settle = time.Minute
+	app := filepath.Join(t.TempDir(), "Program.exe")
+	u.runtime.AppPath = app
+	r := agent.UpdateRecord{HostPID: 1, HelperPID: 1, App: app, Stage: agent.StagePath(app, 200), Kept: agent.StagePath(app, 200),
 		FromBuild: 190, Build: 200, Nonce: "last", Phase: agent.UpdateTrial, At: time.Now()}
 	if err := r.Save(u.in.dir); err != nil {
 		t.Fatal(err)
@@ -553,10 +557,10 @@ func TestNextReleaseDuringATrial(t *testing.T) {
 		}
 		return nil
 	}
-	if wait := u.follows(t.Context(), false); wait <= 0 || wait > 80*time.Millisecond || world.installs != 0 {
+	if wait := u.follows(t.Context(), false); wait <= 0 || wait > u.timing.settle || world.installs != 0 {
 		t.Fatal(wait)
 	}
-	time.Sleep(100 * time.Millisecond)
+	u.settles = time.Now().Add(-time.Second)
 	if u.follows(t.Context(), false); world.installs != 1 {
 		t.Fatal("not installed")
 	}
@@ -638,4 +642,58 @@ func TestUpdateSpreadsAndFollowsPushes(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+func TestUpdateWaitsForRefusals(t *testing.T) {
+	u, world, _, _ := newTestUpdater(t)
+	world.want = agent.UpdatePolicy{Build: 210, Required: true}
+	path := filepath.Join(u.in.dir, "update-notes.json")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if wait := u.follows(t.Context(), true); world.installs != 0 || wait != u.timing.retry[0] {
+		t.Fatalf("installed without the refusal list: installs %d, wait %v", world.installs, wait)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := (agent.UpdateNotes{Refused: []int{210}}).Save(u.in.dir); err != nil {
+		t.Fatal(err)
+	}
+	u.follows(t.Context(), false)
+	if world.installs != 0 || u.state().Phase != updUndone {
+		t.Fatal(u.state())
+	}
+}
+
+func TestUndoSurvivesFailedNote(t *testing.T) {
+	u, world, _, _ := newTestUpdater(t)
+	world.want = agent.UpdatePolicy{Build: 210, Required: true}
+	app := filepath.Join(t.TempDir(), "Program.exe")
+	u.runtime.AppPath = app
+	stage := agent.StagePath(app, 210)
+	r := agent.UpdateRecord{HostPID: 1, HelperPID: 1, App: app, Stage: stage, Kept: stage, FromBuild: 200, Build: 210, Nonce: "last", Phase: agent.UpdateUndo, At: time.Now()}
+	if err := r.Save(u.in.dir); err != nil {
+		t.Fatal(err)
+	}
+	u.in.step = func(what string, do func() error) error {
+		if what == "note" {
+			return diskFull
+		}
+		return do()
+	}
+	start, err := u.in.recoverUpdate(app, 200)
+	if errors.Is(err, errUpdateRuns) {
+		t.Fatal(err)
+	}
+	u.begin(start)
+	u.follows(t.Context(), true)
+	if world.installs != 0 {
+		t.Fatal("tried the failed version again")
+	}
+	u.in = newInstaller(u.in.dir)
+	u.follows(t.Context(), false)
+	if r, err := agent.ReadUpdateRecord(u.in.dir); err != nil || r != nil || !agent.ReadUpdateNotes(u.in.dir).Refuses(210) || world.installs != 0 {
+		t.Fatal("did not finish recording the undo", r, err)
+	}
 }

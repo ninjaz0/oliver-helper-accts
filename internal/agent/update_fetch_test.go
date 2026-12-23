@@ -336,7 +336,8 @@ func TestStillWanted(t *testing.T) {
 		build  int
 		yes    bool
 		err    bool
-	}{{answer, 710, true, false}, {answer, 709, false, false}, {`{"build":0}`, 710, false, false}, {"", 710, false, true}, {"{", 710, false, true}} {
+	}{{answer, 710, true, false}, {answer, 709, false, false}, {`{"build":0}`, 710, false, false}, {"", 710, false, true}, {"{", 710, false, true},
+		{"null", 710, false, true}, {"{}", 710, false, true}, {`{"build":null}`, 710, false, true}} {
 		answer = c.answer
 		if yes, err := StillWanted(t.Context(), dir, c.build); yes != c.yes || (err != nil) != c.err {
 			t.Errorf("%q: %v %v", c.answer, yes, err)

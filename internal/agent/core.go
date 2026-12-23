@@ -17,6 +17,7 @@ import (
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agentusage"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
+	"github.com/ninjaz0/oliver-helper-accts/internal/report"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
@@ -118,6 +119,9 @@ type Core struct {
 	// PersonalWatchInterval is how often the primary CODEX_HOME login files are stat-polled
 	// for automatic personal-account detection. Set before Run.
 	PersonalWatchInterval time.Duration
+	// KeptReturnInterval is how often a return goes on by itself after the
+	// person signed in over a lease.
+	KeptReturnInterval time.Duration
 
 	// OpenAI is where this computer renews its own logins to exclusive cards.
 	OpenAI *oauth.Client
@@ -220,6 +224,7 @@ func loadCore(stateDir string, explicitHomes []string) *Core {
 		personalStash:         NewPersonalStash(stateDir),
 		Desktop:               NewDesktopManager(nil),
 		PersonalWatchInterval: 2 * time.Second,
+		KeptReturnInterval:    5 * time.Minute,
 		connectionState:       "unenrolled",
 		cloudGrants:           []store.DeviceGrantView{},
 		egressWake:            make(chan struct{}, 1),
@@ -339,7 +344,7 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	initial, err := c.syncPersonal()
 	if err != nil {
 		c.mu.Lock()
-		c.appendLogLocked("error", oauth.SanitizeError(err))
+		c.appendLogLocked("error", localError(err))
 		c.mu.Unlock()
 	}
 	watchKey := personalSyncKey(initial)
@@ -368,7 +373,7 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	if shouldStart {
 		if err := c.startDaemonLocked(); err != nil {
 			c.mu.Lock()
-			c.lastError = oauth.SanitizeError(err)
+			c.lastError = localError(err)
 			c.appendLogLocked("error", c.lastError)
 			c.mu.Unlock()
 		}
@@ -406,7 +411,7 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 		// The program after the update goes on with the hosted login.
 		c.stopDaemonLocked()
 	} else if err := c.prepareShutdownLocked(false); err != nil {
-		log.Printf("本地收尾未完成: %s", oauth.SanitizeError(err))
+		log.Printf("本地收尾未完成: %s", localError(err))
 	}
 	c.opMu.Unlock()
 	wg.Wait()
@@ -501,13 +506,27 @@ func (c *Core) runStopHooks() {
 	}
 }
 
+// Apply the same privacy rules to snapshots and IPC as to disk logs.
+func localDiagnostic(text string) string {
+	return oauth.SanitizeText(report.Diagnostic(text))
+}
+
+func localError(err error) string {
+	var path *os.PathError
+	var link *os.LinkError
+	if errors.As(err, &path) || errors.As(err, &link) {
+		return "无法读写本机文件，请检查文件是否被占用、权限和可用空间。"
+	}
+	return localDiagnostic(err.Error())
+}
+
 // Call executes one whitelisted operation. It fails with ErrCoreNotReady or
 // ErrCoreLocked unless Run holds the state lock. Every other error is passed through
-// oauth.SanitizeError so no transport can leak credentials. Some methods (check_update)
+// localError so no transport can leak credentials. Some methods (check_update)
 // return partial data alongside an error.
 func (c *Core) Call(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	if !IsAllowedCoreMethod(method) {
-		return nil, errors.New(oauth.SanitizeText(fmt.Sprintf("未知操作: %s", method)))
+		return nil, errors.New("未知操作")
 	}
 	release, err := c.enter()
 	if err != nil {
@@ -522,8 +541,9 @@ func (c *Core) Call(ctx context.Context, method string, params json.RawMessage) 
 	defer context.AfterFunc(run, cancel)()
 	data, err := c.dispatch(ctx, method, params)
 	if err != nil {
-		_ = ProcessLog(c.stateDir, "agent").Line("ERROR", "ipc", method+" "+oauth.SanitizeError(err))
-		return data, errors.New(oauth.SanitizeError(err))
+		text := localError(err)
+		_ = ProcessLog(c.stateDir, "agent").Line("ERROR", "ipc", method+" "+text)
+		return data, errors.New(text)
 	}
 	return data, nil
 }

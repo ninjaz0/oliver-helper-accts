@@ -203,7 +203,7 @@ func (r *notifyRules) snapshot(s agent.LocalSnapshot, now time.Time) []notificat
 	}
 	if ends, ok := agent.ParseISO8601(s.CurrentGrantExpiry().EndsAt); ok {
 		rem := ends.Sub(now)
-		if rem > 0 && rem <= agent.GrantExpiryNotifyWindow && r.lastGrantExpiryID != s.Grant.GrantID {
+		if rem > 0 && rem <= agent.GrantExpiryNotifyWindow && !s.Renewed() && r.lastGrantExpiryID != s.Grant.GrantID {
 			r.lastGrantExpiryID = s.Grant.GrantID
 			out = append(out, notification{
 				ID:    "grant-expiring-" + s.Grant.GrantID,

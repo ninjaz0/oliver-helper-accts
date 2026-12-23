@@ -130,11 +130,13 @@ func TestCoreInProcessRunCallSubscribe(t *testing.T) {
 		}
 	})
 	var selfCalls atomic.Int32
+	left := make(chan struct{}, 4)
 	var selfUnsub func()
 	selfUnsub = c.Subscribe(func(string, any) {
 		selfCalls.Add(1)
 		selfUnsub() // unsubscribe from inside fn
 		selfUnsub() // idempotent
+		left <- struct{}{}
 	})
 
 	raw, err := c.Call(context.Background(), "get_snapshot", nil)
@@ -160,6 +162,15 @@ func TestCoreInProcessRunCallSubscribe(t *testing.T) {
 		mu.Unlock()
 		if got != notify {
 			t.Fatalf("subscriber snapshot NotifyExpiry=%v want %v", got, notify)
+		}
+		if !notify {
+			// Every subscriber is served on its own. The next event comes only
+			// after this one has left, and must not reach it.
+			select {
+			case <-left:
+			case <-time.After(5 * time.Second):
+				t.Fatal("self-unsubscribing subscriber was not called")
+			}
 		}
 	}
 	if n := selfCalls.Load(); n != 1 {
@@ -658,5 +669,19 @@ func TestPortalConfigMigration(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLoginDiagnosticsHidePersonalDetails(t *testing.T) {
+	c, _ := newTestCore(t)
+	const detail = "登录失败 /Users/fixture/.codex/auth.json owner@example.test access_token=secret"
+	c.appendLogLocked("error", detail)
+	_, err := c.Call(t.Context(), detail, nil)
+	for _, msg := range []string{c.logs[0].Detail, err.Error(), ProcessLog(c.stateDir, "agent").Tail(2048)} {
+		for _, leak := range []string{"/Users/fixture", "owner@example.test", "secret"} {
+			if strings.Contains(msg, leak) {
+				t.Error("personal detail in login diagnostic")
+			}
+		}
 	}
 }

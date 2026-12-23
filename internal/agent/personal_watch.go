@@ -92,8 +92,8 @@ func (c *Core) syncPersonalWith(w *CodexWriter, st LocalState, hasPending bool) 
 	}
 	if len(res.Added) > 0 {
 		c.mu.Lock()
-		for _, slot := range res.Added {
-			c.appendLogLocked("personal", personalDetectedDetail(slot))
+		for range res.Added {
+			c.appendLogLocked("personal", personalDetectedDetail)
 		}
 		c.mu.Unlock()
 	}

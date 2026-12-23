@@ -555,8 +555,8 @@ async function startCustomer(snap) {
   if (!customer) return;
   const epoch = state.epoch, soon = await shop.reminders();
   if (epoch !== state.epoch || !soon.length) return;
-  $('#shop-notice').innerHTML = `<div class="banner__body">${soon.length === 1 ? `${esc(soon[0].name)} 将于 ${esc(fmtDateTime(soon[0].endsAt))} 到期` : `${soon.length} 个独享服务将在 3 天内到期`}，续期会保留剩余时间。
-    <button type="button" class="btn btn--sm">去续期</button></div>`;
+  $('#shop-notice').innerHTML = `<div class="banner__body">${soon.length === 1 ? `${esc(soon[0].name)} 将于 ${esc(fmtDateTime(soon[0].endsAt))} 到期` : `${soon.length} 个独享服务将在 3 天内到期`}
+    <button type="button" class="btn btn--sm">去续费</button></div>`;
   $('#shop-notice').hidden = false;
 }
 function render(snapshot = false) {

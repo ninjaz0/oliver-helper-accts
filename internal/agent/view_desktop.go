@@ -343,7 +343,7 @@ func (v *SnapshotView) expiringNotice(s LocalSnapshot, now time.Time) (DesktopNo
 		return DesktopNotice{}, false
 	}
 	rem := end.Sub(now)
-	if rem <= 0 || rem > grantExpiringWindow {
+	if rem <= 0 || rem > grantExpiringWindow || s.Renewed() {
 		return DesktopNotice{}, false
 	}
 	n := DesktopNotice{ID: "grant_expiring", Priority: NoticePriorityExpiring, Tone: "warn", Icon: "hourglass",

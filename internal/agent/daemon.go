@@ -449,7 +449,7 @@ func (d *Daemon) performOfflineWipeLocked(reason string, immediateRestart bool) 
 			return wErr
 		})
 		if err != nil {
-			log.Printf("失联暂清 Mode A 凭据失败: %v", err)
+			log.Printf("失联暂清 Mode A 凭据失败: %s", localError(err))
 			return err
 		}
 		d.state.OfflineWiped = true
@@ -515,7 +515,7 @@ func (d *Daemon) performOfflineWipeLocked(reason string, immediateRestart bool) 
 			return wErr
 		})
 		if err != nil {
-			log.Printf("失联暂存并清理 Mode B 凭据失败: %v", err)
+			log.Printf("失联暂存并清理 Mode B 凭据失败: %s", localError(err))
 			return err
 		}
 		d.state.Generation = park.Generation
@@ -853,11 +853,11 @@ func (d *Daemon) preservePersonalLocked() {
 	hasPending := d.pendingUpload != nil || d.offlinePark != nil
 	sync, err := d.PersonalStash.SyncAndList(d.Writer, d.state, hasPending)
 	if err != nil {
-		log.Printf("自动保存本机账号失败: %v", err)
+		log.Printf("自动保存本机账号失败: %s", localError(err))
 		return
 	}
-	for _, slot := range sync.Added {
-		d.emit(DaemonEvent{Kind: "personal_detected", Detail: personalDetectedDetail(slot)})
+	for range sync.Added {
+		d.emit(DaemonEvent{Kind: "personal_detected", Detail: personalDetectedDetail})
 	}
 }
 
@@ -966,6 +966,13 @@ func (d *Daemon) readLease() (hub.AgentMessage, error) {
 	rt := strings.TrimSpace(t.RefreshToken)
 	if rt == "" || rt == vault.PlaceholderRefreshToken {
 		return hub.AgentMessage{}, errors.New("缺少有效的托管刷新令牌，拒绝上传")
+	}
+	// The file can change after verifyFiles. Recheck the tokens we actually
+	// read before the queue can make a different login look like a rotation.
+	if live.OpenAIAPIKey != nil && *live.OpenAIAPIKey != "" ||
+		hashToken(rt) != st.LastRTHash && (m.Generation != st.Generation || m.RefreshSHA256 != st.LastRTHash ||
+			t.AccessToken == "" || hashToken(t.AccessToken) != m.AccessSHA256) {
+		return hub.AgentMessage{}, errors.New(changedLogin)
 	}
 	ui := oauth.ExtractUserInfo(t.IDToken, t.AccessToken)
 	account := firstStr(strings.TrimSpace(t.AccountID), ui.ChatGPTAccountID)

@@ -51,6 +51,8 @@ type PendingReturn struct {
 	Reason          string    `json:"reason"`
 	ReceiptStatus   string    `json:"receiptStatus"`
 	UpdatedAt       time.Time `json:"updatedAt"`
+	// The person signed in over the lease. Nobody has to ask for the return.
+	Kept bool `json:"kept,omitempty"`
 }
 type HomeConflict struct {
 	Path            string    `json:"path"`
@@ -298,12 +300,17 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 			c.invalidate()
 			return nil
 		}
-		if p.ReceiptStatus == "returned" {
+		if p.ReceiptStatus == "returned" || p.ReceiptStatus == "revoked" {
 			if err := c.cleanup(d, true); err != nil {
 				return err
 			}
 			if len(c.life.Conflicts) > 0 || c.life.Op != nil {
 				return nil
+			}
+			if p.ReceiptStatus == "revoked" {
+				if err := d.keepPark(); err != nil {
+					return err
+				}
 			}
 			if err := d.ClearLocalState(); err != nil {
 				return err
@@ -319,6 +326,7 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 				c.lastError = "归还结果待核实"
 			}
 			c.mu.Unlock()
+			c.returnKept()
 		}
 	}
 	if d.state.Returning && c.life.PendingReturn == nil {
@@ -385,6 +393,14 @@ func (c *Core) verifyFiles(d *Daemon) error {
 	for _, h := range c.lifeHomes() {
 		a, b, err := readHome(h)
 		m, me := ReadMarker(h)
+		// An unfinished save or a possible copy can delay confirmation. A
+		// home already handed back to its owner needs no conflict resolution.
+		if c.keptLogin() && errors.Is(me, os.ErrNotExist) && st.OfflineWiped {
+			if err != nil || !c.isLocalLogin(a, st) {
+				return errors.New(pendingHint)
+			}
+			continue
+		}
 		if err == nil && errors.Is(me, os.ErrNotExist) && c.acceptsBaseline(h, a, b, st) && (st.OfflineWiped || st.GrantID == "" || !slices.Contains(d.Writer.TargetHomes(st.Mode), h)) {
 			continue
 		}
@@ -523,8 +539,8 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt bool) error {
 		st.OfflineWiped = true
 		// The server confirmed the return, so the copy may already be retired.
 		p := c.life.PendingReturn
-		settled := p != nil && p.ReceiptStatus == "returned" && p.GrantID == st.GrantID
-		if st.Mode == "lease" && !settled && d.offlinePark == nil && !st.ReturnWiped && st.ReturnUploadedGen == 0 {
+		settled := p != nil && (p.ReceiptStatus == "returned" || p.ReceiptStatus == "revoked") && p.GrantID == st.GrantID
+		if st.Mode == "lease" && !settled && !c.keptLogin() && d.offlinePark == nil && !st.ReturnWiped && st.ReturnUploadedGen == 0 {
 			c.conflict(homes[0], changedLogin)
 			return c.saveLife()
 		}
@@ -560,13 +576,14 @@ func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpS
 	m, err := ReadMarker(h)
 	b, recorded := c.life.Baselines[h]
 	if errors.Is(err, os.ErrNotExist) {
-		if !c.isLocalLogin(auth, *st) {
+		if !c.keptLogin() && !c.isLocalLogin(auth, *st) {
 			return unknown
 		}
-		if recorded && (c.life.TargetGrant != nil || c.life.BudgetWait != nil || c.life.PendingReturn != nil || progress.Phase == "clean" || progress.Phase == "restoring_files") && !c.acceptsBaseline(h, auth, cfg, *st) {
+		// Whatever the person does with an own login that stays is all right.
+		if recorded && !c.keptLogin() && (c.life.TargetGrant != nil || c.life.BudgetWait != nil || c.life.PendingReturn != nil || progress.Phase == "clean" || progress.Phase == "restoring_files") && !c.acceptsBaseline(h, auth, cfg, *st) {
 			return unknown
 		}
-		if st.GrantID != "" && !st.OfflineWiped && !st.ReturnWiped && slices.Contains(d.Writer.TargetHomes(st.Mode), h) && (!recorded || !b.matches(auth, cfg)) && progress.Phase != "applying" && progress.Phase != "clean" {
+		if st.GrantID != "" && !c.keptLogin() && !st.OfflineWiped && !st.ReturnWiped && slices.Contains(d.Writer.TargetHomes(st.Mode), h) && (!recorded || !b.matches(auth, cfg)) && progress.Phase != "applying" && progress.Phase != "clean" {
 			return unknown
 		}
 		if !probe {
@@ -612,7 +629,7 @@ func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpS
 		if probe {
 			return nil
 		}
-		return c.keepSignIn(h, d, m, auth, cfg)
+		return c.keepSignIn(h, d, st, auth, cfg)
 	}
 	// A crash can leave a merged config on disk after consuming the old
 	// backup. Only the exact result pinned in the restore journal counts.
@@ -707,19 +724,35 @@ func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpS
 	return nil
 }
 
-// takenBack reports that the person signed in over the shared account. Before
+// takenBack reports that the person signed in over the account. Before
 // and after hosting the original itself is there, which is no sign of that.
 func (c *Core) takenBack(m *ManagedMarker, auth []byte, st LocalState) bool {
-	return m.Version == 1 && m.Mode == "share" && auth != nil && (m.Phase == phaseManaged || optionalSHA(auth) != m.OriginalAuthSHA) &&
-		c.isLocalLogin(auth, st) && classifyLogin(m, auth, st) == loginPersonal
+	if m.Version != 1 || auth == nil || m.Phase != phaseManaged && optionalSHA(auth) == m.OriginalAuthSHA || !c.isLocalLogin(auth, st) {
+		return false
+	}
+	kind := classifyLogin(m, auth, st)
+	// Once revoked, leave an ambiguous same-identity login exactly where
+	// it is. Only the original backup moves. Never park the live bytes.
+	p := c.life.PendingReturn
+	return kind == loginPersonal || kind == loginUnclear && m.matchesLease(auth) &&
+		p != nil && p.ReceiptStatus == "revoked" && p.GrantID == m.GrantID && p.AccountID == m.AccountID
 }
 
 // keepSignIn leaves a home to the person who signed in there. The original
 // moves aside, and hosting starts again only when the person says so.
-func (c *Core) keepSignIn(h string, d *Daemon, m *ManagedMarker, auth, cfg []byte) error {
+func (c *Core) keepSignIn(h string, d *Daemon, st *LocalState, auth, cfg []byte) error {
+	if st.Mode == "lease" {
+		// The sign-in has replaced the token that the server waits for. The
+		// queue may still have it.
+		if parked, err := d.parkQueued(); err != nil || !parked && d.pendingUpload != nil {
+			return errors.New("无法安全暂存独占登录，已保留现场")
+		}
+		c.queueReturn(*st, "stop")
+		c.life.PendingReturn.Kept = true
+	}
 	c.life.Intent, c.life.TargetGrant = "stopped", nil
 	c.life.Baselines[h] = baseline(auth, cfg)
-	c.life.Op.Homes[h] = HomeOpState{"restoring_files", m.GrantID}
+	c.life.Op.Homes[h] = HomeOpState{"restoring_files", st.GrantID}
 	if err := c.saveLife(); err != nil {
 		return err
 	}
@@ -727,11 +760,50 @@ func (c *Core) keepSignIn(h string, d *Daemon, m *ManagedMarker, auth, cfg []byt
 		d.Writer.change(filepath.Join(h, managedMarkerFile), nil, false) != nil {
 		return errors.New(changedLogin)
 	}
+	c.returnKept()
 	return nil
 }
 
-// dropSolvedConflicts has a start look again at a login that got lost while the
-// original went back, or that is the person's own by now.
+func (c *Core) keptLogin() bool { return c.life.PendingReturn != nil && c.life.PendingReturn.Kept }
+
+// returnKept has the return go on without a click.
+func (c *Core) returnKept() {
+	if c.keptLogin() && c.life.PendingReturn.ReceiptStatus != "revoked" {
+		select {
+		case c.returnRequests <- c.life.Epoch:
+		default:
+		}
+	}
+}
+
+// leaseGone reports that this computer has no copy of a lease any more, so that
+// there is nothing left to give back.
+func (c *Core) leaseGone(d *Daemon, p PendingReturn) bool {
+	st := d.CurrentState()
+	if st.GrantID != "" && (st.GrantID != p.GrantID || st.AccountID != p.AccountID) {
+		return false
+	}
+	for _, path := range []string{d.offlineParkPath(), d.pendingPath()} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	lease := ManagedMarker{Mode: "lease", ChatGPTAccountID: st.ChatGPTAccountID, ChatGPTUserID: st.ChatGPTUserID}
+	for _, h := range c.lifeHomes() {
+		auth, err := readOptionalFile(filepath.Join(h, "auth.json"))
+		if _, marker := ReadMarker(h); err != nil || !errors.Is(marker, os.ErrNotExist) || !c.isLocalLogin(auth, st) {
+			return false
+		}
+		// After ClearLocalState only the final journal write may be left.
+		if st.GrantID != "" && classifyLogin(&lease, auth, st) != loginPersonal {
+			return false
+		}
+	}
+	return true
+}
+
+// dropSolvedConflicts has a start look again at an original that did not get
+// back, and at a login that is the person's own by now.
 func (c *Core) dropSolvedConflicts(st LocalState) {
 	for h := range c.life.Conflicts {
 		m, err := ReadMarker(h)
@@ -739,7 +811,7 @@ func (c *Core) dropSolvedConflicts(st LocalState) {
 			continue
 		}
 		auth, err := readOptionalFile(filepath.Join(h, "auth.json"))
-		if err == nil && (m.Phase == phaseRestoring && auth == nil || c.takenBack(m, auth, st) ||
+		if err == nil && (m.Phase == phaseRestoring && (auth == nil || m.ownsAuth(auth)) || c.takenBack(m, auth, st) ||
 			m.Version == 1 && m.Phase != phaseManaged && auth != nil && optionalSHA(auth) == m.OriginalAuthSHA) {
 			delete(c.life.Conflicts, h)
 		}

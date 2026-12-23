@@ -602,3 +602,17 @@ func TestWindowsOfflineWipeNewGrantKeepsRestartWarning(t *testing.T) {
 		t.Fatalf("expected both new_grant and desktop_restart notices, got restarts=%v ids=%v", v.RestartsDesktop, ids)
 	}
 }
+
+func TestNoExpiryNoticeForARenewedAccount(t *testing.T) {
+	now, _ := ParseISO8601("2026-12-20T02:00:00Z")
+	s := LocalSnapshot{Enrolled: true, ConnectionState: "online", ActiveAccount: ActiveAccountRef{"cloud", "g"},
+		Grant:          GrantSnapshot{GrantID: "g", AccountID: "a", Mode: "share", EndsAt: "2026-12-20T02:45:00Z"},
+		ExclusiveState: &store.ExclusiveState{UserKind: store.UserKindExclusive, ExclusiveAccounts: []store.ExclusiveCard{{ID: "a", Renewed: true}}}}
+	has := func() bool { return slices.Contains(noticeIDs(BuildSnapshotView(s, now).Notices), "grant_expiring") }
+	if has() {
+		t.Fatal("warned about an account that has a successor")
+	}
+	if s.ExclusiveAccounts[0].Renewed = false; !has() {
+		t.Fatal("no warning")
+	}
+}

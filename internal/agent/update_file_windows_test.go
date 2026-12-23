@@ -11,7 +11,8 @@ import (
 
 // A virus scanner keeps the file to itself for a moment.
 func TestUpdateFileInUse(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "file")
+	dir := t.TempDir()
+	p := filepath.Join(dir, "update-handoff.json")
 	if err := os.WriteFile(p, []byte("old"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +36,11 @@ func TestUpdateFileInUse(t *testing.T) {
 	if b, err := readUpdateFile(p); err != nil || string(b) != "new" {
 		t.Fatalf("%q %v", b, err)
 	}
-	if b, err := readUpdateFile(p + "x"); err != nil || b != nil {
+	hold(200 * time.Millisecond)
+	if err := ClearUpdateRecord(dir); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := readUpdateFile(p); err != nil || b != nil {
 		t.Fatalf("%q %v", b, err)
 	}
 }
