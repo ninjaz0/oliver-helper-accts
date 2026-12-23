@@ -95,7 +95,12 @@ func readUpdateFile(path string) ([]byte, error) {
 const updateFilePatience = time.Second
 
 func ClearUpdateRecord(dir string) error {
-	return removeFile(filepath.Join(dir, "update-handoff.json"))
+	for until := time.Now().Add(updateFilePatience); ; time.Sleep(10 * time.Millisecond) {
+		err := removeFile(filepath.Join(dir, "update-handoff.json"))
+		if err == nil || !fileInUse(err) || time.Now().After(until) {
+			return err
+		}
+	}
 }
 func ReadUpdateRecord(dir string) (*UpdateRecord, error) {
 	b, err := readUpdateFile(filepath.Join(dir, "update-handoff.json"))
@@ -233,6 +238,11 @@ type UpdateHealth struct {
 	Failed string `json:"failed,omitempty"` // that does not
 }
 
+// HoldInstaller serializes installers even while the application owns agent.lock.
+func HoldInstaller(dir string) (release func(), err error) {
+	return acquireFileLock(filepath.Join(dir, "update-installer.lock"))
+}
+
 // HoldTrial marks this process as the new program on trial for as long as it
 // lives. It fails while another one does. Unlike a process number, a lock cannot
 // be mistaken after a restart of the computer.
@@ -289,13 +299,21 @@ type UpdateOutcome struct {
 
 func notesPath(dir string) string { return filepath.Join(dir, "update-notes.json") }
 
-// ReadUpdateNotes never fails: without the notes an update is just tried again.
+// ReadUpdateNotes is for display and other best-effort reads.
 func ReadUpdateNotes(dir string) UpdateNotes {
-	var n UpdateNotes
-	if b, err := readUpdateFile(notesPath(dir)); err == nil && b != nil && json.Unmarshal(b, &n) != nil {
-		return UpdateNotes{}
-	}
+	n, _ := LoadUpdateNotes(dir)
 	return n
+}
+
+// LoadUpdateNotes distinguishes a first start from a temporarily inaccessible
+// refusal list. Never overwrite the latter with an empty list.
+func LoadUpdateNotes(dir string) (UpdateNotes, error) {
+	var n UpdateNotes
+	b, err := readUpdateFile(notesPath(dir))
+	if err == nil && b != nil && json.Unmarshal(b, &n) != nil {
+		return UpdateNotes{}, nil // as before, discard a corrupt file
+	}
+	return n, err
 }
 
 // MaxRefused is far more than there will ever be releases that somebody can still
