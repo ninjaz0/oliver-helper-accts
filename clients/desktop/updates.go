@@ -37,11 +37,11 @@ const (
 type updateTiming struct {
 	first, every  time.Duration   // questions to the server without a push
 	retry         []time.Duration // after a failure, the last one repeats
-	lockAfter     time.Duration   // of an update that does not succeed
-	lockLatest    time.Duration   // even if the download still moves
-	moving        time.Duration   // a download without news for so long has stopped
+	lockAfter     time.Duration   // of an update that fails for a reason on this computer
 	busy, signin  time.Duration   // how long an update waits for the person
 	poll, guard   time.Duration
+	confirm       time.Duration // an answer of the server this old is no permission to install
+	patience      time.Duration // for the Core. A program whose Core does not start still updates
 	settle        time.Duration
 	freshlyOpened time.Duration // no random delay so soon after the start
 }
@@ -49,8 +49,9 @@ type updateTiming struct {
 var usualUpdateTiming = updateTiming{
 	first: 3 * time.Second, every: 10 * time.Minute,
 	retry:     []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute},
-	lockAfter: 30 * time.Minute, lockLatest: 2 * time.Hour, moving: 5 * time.Minute,
-	busy: 2 * time.Minute, signin: 16 * time.Minute, poll: 2 * time.Second, guard: 15 * time.Second,
+	lockAfter: 30 * time.Minute,
+	busy:      2 * time.Minute, signin: 16 * time.Minute, poll: 2 * time.Second, guard: 15 * time.Second,
+	confirm: 10 * time.Second, patience: 2 * time.Minute,
 	settle: updateSettleTime, freshlyOpened: 2 * time.Minute,
 }
 
@@ -87,8 +88,8 @@ type updateState struct {
 	Error      string `json:"error,omitempty"`      // why the last attempt failed
 	CheckError string `json:"checkError,omitempty"` // last check failure
 
-	// Required: hosting cannot start before the update. Locked: it has ended as
-	// well, because the update did not succeed for too long.
+	// Required: the server wants no older program to host. Locked: hosting has
+	// ended, see mustLock.
 	Required bool   `json:"required,omitempty"`
 	Locked   bool   `json:"locked,omitempty"`
 	LockText string `json:"lockText,omitempty"`
@@ -99,11 +100,11 @@ type updateState struct {
 
 // updateWorld is what the controller needs from the platform.
 type updateWorld interface {
-	// policy asks the server, or takes what it last said along with the accounts.
+	// policy asks the server, every time.
 	policy(context.Context) (agent.UpdatePolicy, error)
 	release(context.Context, int) (*update.Release, error)
-	// stage returns why the program cannot be replaced where it is, if so.
-	stage(context.Context, *update.Release, func(agent.UpdateProgress)) (string, error)
+	stage(context.Context, *update.Release, func(agent.UpdateProgress)) (stagedUpdate, error)
+	// installBlock returns why the program cannot be replaced where it is, if so.
 	installBlock() string
 	downloadURL() string
 	// handOver stops everything that uses the state on disk. It returns
@@ -112,10 +113,19 @@ type updateWorld interface {
 	// abandon goes back to normal after a handOver without an installer.
 	abandon()
 	startInstaller() error
+	// lock ends hosting for a minute, or lets it go on. locked is what the Core
+	// says, whoever has locked it.
 	lock(ctx context.Context, on bool) error
+	locked() bool
 	signingIn() bool
 	windowOpen() bool
 	quit()
+}
+
+// stagedUpdate is a checked program next to the installed one.
+type stagedUpdate struct {
+	stage, kept    string // see agent.UpdateRecord
+	original, next string
 }
 
 type updateController struct {
@@ -132,12 +142,16 @@ type updateController struct {
 	mu       sync.Mutex
 	st       updateState
 	want     agent.UpdatePolicy
-	fault    bool // the server cannot deliver, that locks nobody out
-	moved    time.Time
-	delayed  int // the build whose random delay is over
+	asked    time.Time // when the server last said that
+	refused  bool      // that build did not work here
+	here     bool      // the last attempt has failed for a reason on this computer
+	byHand   int       // a build that this one is too old for
+	delayed  int       // the build whose random delay is over
 	failures int
-	trial    string // nonce of the update that this program is on trial for
+	trial    string    // nonce of the update that this program is on trial for
+	settles  time.Time // when that is over
 	leaving  bool
+	hurried  bool
 }
 
 func newUpdateController(world updateWorld, in installer, rt runtimeInfo, broadcast func(updateState)) *updateController {
@@ -189,7 +203,7 @@ func (u *updateController) allowHosting() error {
 	switch {
 	case u.st.Locked:
 		return errUpdateLocked
-	case u.leaving, u.st.Required && !u.fault:
+	case u.leaving, u.st.Required && u.failures == 0:
 		return errUpdateFirst
 	}
 	return nil
@@ -201,6 +215,22 @@ func (u *updateController) nudge() {
 	case u.wake <- struct{}{}:
 	default:
 	}
+}
+
+// hurry is a click on 「立即更新」 or 「重试」: no more waiting.
+func (u *updateController) hurry() {
+	u.mu.Lock()
+	u.hurried = true
+	u.mu.Unlock()
+	u.nudge()
+}
+
+func (u *updateController) takeHurry() bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	h := u.hurried
+	u.hurried = false
+	return h
 }
 
 // follow hears what the server said along with the accounts.
@@ -220,7 +250,7 @@ func (u *updateController) follow(p *agent.UpdatePolicy) {
 func (u *updateController) begin(start updateStart) {
 	if start.trial != nil {
 		u.mu.Lock()
-		u.trial = start.trial.Nonce
+		u.trial, u.settles = start.trial.Nonce, time.Now().Add(u.timing.settle)
 		u.mu.Unlock()
 		u.in.welcome(*start.trial)
 	}
@@ -241,12 +271,19 @@ func (u *updateController) begin(start updateStart) {
 	_ = n.Save(u.in.dir)
 }
 
-// run follows the server until ctx ends.
-func (u *updateController) run(ctx context.Context, ready <-chan struct{}) {
+// run follows the server until ctx ends. It begins once an update is accepted,
+// and does not wait for ever for a Core: the next release may repair it.
+func (u *updateController) run(ctx context.Context, accepted, ready <-chan struct{}) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-accepted:
+	}
 	select {
 	case <-ctx.Done():
 		return
 	case <-ready:
+	case <-time.After(u.timing.patience):
 	}
 	go u.guard(ctx)
 	if u.onTrial() != "" {
@@ -255,6 +292,7 @@ func (u *updateController) run(ctx context.Context, ready <-chan struct{}) {
 			case <-ctx.Done():
 			case <-time.After(u.timing.settle):
 				u.settle()
+				u.nudge()
 			}
 		}()
 	}
@@ -268,7 +306,7 @@ func (u *updateController) run(ctx context.Context, ready <-chan struct{}) {
 		case <-u.wake:
 			timer.Stop()
 		}
-		wait = u.follows(ctx, false)
+		wait = u.follows(ctx, u.takeHurry())
 	}
 }
 
@@ -312,51 +350,54 @@ func (u *updateController) ask(ctx context.Context, manual bool) error {
 	n := agent.ReadUpdateNotes(u.in.dir)
 	due := p.Build > u.runtime.Build && u.runtime.Build > 0
 	refused := due && n.Refuses(p.Build)
-	switch {
-	case !due || refused:
-		if n.Wanted != 0 {
-			n.Wanted, n.Since = 0, time.Time{}
-			_ = n.Save(u.in.dir)
-		}
-	case n.Wanted != p.Build || n.Since.After(u.now()):
-		n.Wanted, n.Since = p.Build, u.now()
+	wanted := p.Build
+	if !due || refused {
+		wanted = 0
+	}
+	if n.Wanted != wanted || n.Since.After(u.now()) {
+		n.Wanted, n.Since, n.Fails = wanted, time.Time{}, 0
 		_ = n.Save(u.in.dir)
 	}
-	u.mu.Lock()
-	if u.want != p {
-		u.want, u.failures, u.fault = p, 0, false
+	block := ""
+	if wanted != 0 {
+		block = u.world.installBlock()
 	}
+	u.mu.Lock()
+	if wanted != 0 && u.byHand == wanted {
+		block = agent.ErrUpdateByHand.Error()
+	}
+	if u.want.Build != p.Build {
+		u.failures, u.here = 0, false
+	}
+	u.want, u.asked, u.refused = p, u.now(), refused
 	u.mu.Unlock()
 	u.mutate(func(s *updateState) {
 		s.Checking, s.Manual, s.CheckedAt = false, manual, u.now().UTC().Format(time.RFC3339)
 		s.Available, s.Beta = due, p.Beta
 		s.Required = due && !refused && p.Required
-		s.CanSelfUpdate = due && !refused
+		s.CanSelfUpdate, s.BlockReason = wanted != 0 && block == "", block
+		if due {
+			s.DownloadURL = u.world.downloadURL()
+		}
 		switch {
 		case refused:
 			s.Phase, s.Updating, s.Error, s.StageText = updUndone, false, "", ""
-			s.Title, s.BlockReason = "新版本打不开，已换回原来的版本", ""
+			s.Title = "新版本打不开，已换回原来的版本"
 			if l := n.Last; l != nil && l.Build == p.Build && l.Version != "" {
 				s.Title = fmt.Sprintf("v%s 打不开，已换回 v%s", l.Version, l.Old)
 			}
 		case !due:
 			s.Phase, s.Updating, s.Error, s.StageText = updLatest, false, "", ""
-			s.Title, s.SizeText, s.Notes, s.BlockReason, s.DownloadURL, s.LatestVersion = "", "", "", "", "", ""
+			s.Title, s.SizeText, s.Notes, s.DownloadURL, s.LatestVersion = "", "", "", "", ""
 		case s.Phase == updIdle || s.Phase == updLatest || s.Phase == updUndone:
-			s.Phase, s.BlockReason = updAvailable, ""
+			s.Phase = updAvailable
 		}
 	})
-	if !due || refused {
-		u.unlock(ctx)
-	}
 	return nil
 }
 
-func (u *updateController) unlock(ctx context.Context) {
-	if u.state().Locked && u.world.lock(ctx, false) == nil {
-		u.mutate(func(s *updateState) { s.Locked, s.LockText = false, "" })
-	}
-}
+// errUpdateChanged ends an attempt that the server does not want any more.
+var errUpdateChanged = errors.New("更新已暂停或更换，稍后重新检查")
 
 // follows does whatever is due and returns when to look again.
 func (u *updateController) follows(ctx context.Context, now bool) time.Duration {
@@ -367,79 +408,160 @@ func (u *updateController) follows(ctx context.Context, now bool) time.Duration 
 	if u.busyUpdating() {
 		return u.timing.every
 	}
+	defer u.enforce(ctx)
 	if u.ask(ctx, false) != nil {
 		return u.timing.retry[0]
 	}
+	u.enforce(ctx)
 	u.mu.Lock()
-	p, due := u.want, u.st.CanSelfUpdate
+	p, due := u.want, u.want.Build > u.runtime.Build && u.runtime.Build > 0 && !u.refused
+	trial := time.Until(u.settles)
+	if u.trial == "" {
+		trial = 0
+	}
 	spread := time.Duration(0)
 	if u.delayed != p.Build && !now && p.Spread > 0 && time.Since(u.opened) > u.timing.freshlyOpened {
 		spread = time.Duration(mrand.Int64N(int64(min(p.Spread, 3600)))+1) * time.Second
 	}
-	u.delayed = p.Build
 	u.mu.Unlock()
 	if !due {
 		return u.timing.every
 	}
+	if trial > 0 {
+		// The last update still needs the old program next to it.
+		return trial
+	}
+	n := agent.ReadUpdateNotes(u.in.dir)
+	if l := n.Last; n.Fails > 0 && l != nil && l.Build == p.Build {
+		// The installer gave up and has opened this program again. That must not
+		// happen every few seconds.
+		wait := u.timing.retry[min(n.Fails-1, len(u.timing.retry)-1)] - u.now().Sub(l.At)
+		if wait > 0 && wait <= u.timing.every+u.timing.retry[len(u.timing.retry)-1] && !now {
+			if u.state().Phase != updFailed {
+				u.failed(p.Build, agent.UpdateFailsHere(errors.New(l.Reason)))
+			}
+			return wait
+		}
+	}
+	u.mu.Lock()
+	u.delayed = p.Build
+	u.mu.Unlock()
 	if spread > 0 {
 		// Not all computers at once.
 		return spread
 	}
 	err := u.attempt(ctx, p.Build)
-	if err == nil {
-		return u.timing.every
-	}
-	if ctx.Err() != nil {
+	if err == nil || ctx.Err() != nil {
 		return u.timing.every
 	}
 	u.in.log("attempt for build %d: %v", p.Build, err)
+	if errors.Is(err, errUpdateChanged) {
+		u.mutate(func(s *updateState) {
+			s.Phase, s.Updating, s.Percent, s.Determinate, s.StageText = updAvailable, false, 0, false, ""
+		})
+		return time.Millisecond
+	}
 	u.mu.Lock()
-	u.fault = errors.Is(err, agent.ErrUpdateServer)
-	fault := u.fault
 	wait := u.timing.retry[min(u.failures, len(u.timing.retry)-1)]
-	u.failures++
 	u.mu.Unlock()
-	if fault {
-		// The time in which nobody could have updated does not count.
-		n := agent.ReadUpdateNotes(u.in.dir)
-		n.Wanted, n.Since = p.Build, u.now()
-		_ = n.Save(u.in.dir)
-	}
-	text := agent.UserErrorText(err.Error())
-	u.mu.Lock()
-	tell := u.failures == 3 && !fault
-	u.mu.Unlock()
-	if tell {
-		// The administrator should hear about it, the person sees it anyway.
-		n := agent.ReadUpdateNotes(u.in.dir)
-		n.Last = &agent.UpdateOutcome{Result: "failed", From: u.runtime.Build, Build: p.Build, Old: u.runtime.Version, Reason: text, At: u.now().UTC(), Told: true}
-		_ = n.Save(u.in.dir)
-	}
-	u.mutate(func(s *updateState) {
-		s.Phase, s.Updating, s.Percent, s.Determinate, s.StageText, s.Error = updFailed, false, 0, false, "", text
-		s.DownloadURL = u.world.downloadURL()
-	})
+	u.failed(p.Build, err)
 	return wait
 }
 
-func (u *updateController) attempt(ctx context.Context, build int) error {
+// failed remembers and shows why an attempt did not succeed.
+func (u *updateController) failed(build int, err error) {
+	here := errors.As(err, new(agent.UpdateHereError))
+	text := agent.UserErrorText(err.Error())
+	u.mu.Lock()
+	u.here = here
+	u.failures++
+	if errors.Is(err, agent.ErrUpdateByHand) {
+		u.byHand = build
+	}
+	tell := u.failures == 3 && !errors.Is(err, agent.ErrUpdateServer)
+	u.mu.Unlock()
+	n := agent.ReadUpdateNotes(u.in.dir)
+	old := n
+	if !here {
+		n.Since = time.Time{}
+	} else if n.Since.IsZero() {
+		n.Since = u.now()
+	}
+	if tell {
+		// The administrator should hear about it, the person sees it anyway.
+		n.Last = &agent.UpdateOutcome{Result: "failed", From: u.runtime.Build, Build: build, Old: u.runtime.Version, Reason: text, At: u.now().UTC(), Told: true}
+	}
+	if n.Since != old.Since || tell {
+		_ = n.Save(u.in.dir)
+	}
+	byHand := errors.Is(err, agent.ErrUpdateByHand)
+	u.mutate(func(s *updateState) {
+		s.Phase, s.Updating, s.Percent, s.Determinate, s.StageText, s.Error = updFailed, false, 0, false, "", text
+		if byHand {
+			s.CanSelfUpdate, s.BlockReason = false, text
+		}
+	})
+}
+
+// changed asks the server whether it still wants a build.
+func (u *updateController) changed(ctx context.Context, build int) error {
+	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+	p, err := u.world.policy(ctx)
+	if err != nil {
+		return err
+	}
+	if p.Build != build {
+		return errUpdateChanged
+	}
+	return nil
+}
+
+// watchPolicy ends an attempt as soon as the server wants something else.
+func (u *updateController) watchPolicy(ctx context.Context, build int, stop context.CancelCauseFunc) {
+	tick := time.NewTicker(u.timing.every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-u.wake:
+		case <-tick.C:
+		}
+		if errors.Is(u.changed(ctx, build), errUpdateChanged) {
+			stop(errUpdateChanged)
+			return
+		}
+	}
+}
+
+func (u *updateController) attempt(parent context.Context, build int) (err error) {
+	if reason := u.world.installBlock(); reason != "" {
+		return agent.UpdateFailsHere(errors.New(reason))
+	}
+	ctx, stop := context.WithCancelCause(parent)
+	defer func() {
+		if err != nil && context.Cause(ctx) == errUpdateChanged {
+			err = errUpdateChanged
+		}
+		stop(nil)
+	}()
+	go u.watchPolicy(ctx, build, stop)
 	stage := func(phase, text string) {
 		u.mutate(func(s *updateState) {
-			s.Phase, s.Updating, s.Determinate, s.StageText, s.Error, s.BlockReason = phase, true, false, text, "", ""
+			s.Phase, s.Updating, s.Determinate, s.StageText, s.Error = phase, true, false, text, ""
 		})
 	}
 	stage(updPreparing, "准备更新…")
-	if reason := u.world.installBlock(); reason != "" {
-		u.mutate(func(s *updateState) { s.BlockReason = reason })
-		return errors.New(reason)
-	}
+	// The last update has worked long enough to be followed by another one. Its
+	// files go before the next ones come.
+	u.settle()
 	r, err := u.world.release(ctx, build)
 	if err != nil {
 		return err
 	}
 	u.mutate(func(s *updateState) {
 		s.LatestVersion, s.Title, s.Notes = r.Version, "新版本 v"+r.Version, r.Notes
-		s.DownloadURL = u.world.downloadURL()
 	})
 	staged, err := u.world.stage(ctx, r, u.progress)
 	if err != nil {
@@ -447,13 +569,20 @@ func (u *updateController) attempt(ctx context.Context, build int) error {
 	}
 	stage(updInstalling, "等待当前操作完成…")
 	record := agent.UpdateRecord{
-		HostPID: os.Getpid(), HelperPID: os.Getpid(), App: u.runtime.AppPath, Stage: staged,
+		HostPID: os.Getpid(), HelperPID: os.Getpid(), App: u.runtime.AppPath, Stage: staged.stage, Kept: staged.kept,
 		FromBuild: u.runtime.Build, FromVersion: u.runtime.Version, Build: r.Build, Version: r.Version,
-		Nonce: rand.Text(), Phase: agent.UpdatePrepared,
+		Original: staged.original, Next: staged.next, Nonce: rand.Text(), Phase: agent.UpdatePrepared,
 	}
-	// The last update has worked long enough to be followed by another one.
-	u.settle()
+	var confirmed time.Time
 	for began := time.Now(); ; {
+		// The administrator may have stopped it while it was on its way or
+		// waiting. Without an answer nothing is installed.
+		if confirmed.IsZero() || time.Since(confirmed) > u.timing.confirm {
+			if err := u.changed(ctx, build); err != nil {
+				return err
+			}
+			confirmed = time.Now()
+		}
 		limit := u.timing.busy
 		if u.world.signingIn() {
 			limit = u.timing.signin
@@ -467,7 +596,7 @@ func (u *updateController) attempt(ctx context.Context, build int) error {
 		}
 		u.setLeaving(false)
 		if !errors.Is(err, agent.ErrUpdateBusy) || force {
-			return err
+			return agent.UpdateFailsHere(err)
 		}
 		select {
 		case <-ctx.Done():
@@ -475,10 +604,15 @@ func (u *updateController) attempt(ctx context.Context, build int) error {
 		case <-time.After(u.timing.poll):
 		}
 	}
+	if context.Cause(ctx) == errUpdateChanged {
+		u.world.abandon()
+		u.setLeaving(false)
+		return errUpdateChanged
+	}
 	if err := u.world.startInstaller(); err != nil {
 		u.world.abandon()
 		u.setLeaving(false)
-		return fmt.Errorf("无法启动更新程序: %w", err)
+		return agent.UpdateFailsHere(fmt.Errorf("无法启动更新程序: %w", err))
 	}
 	stage(updRelaunching, "即将重启…")
 	u.world.quit()
@@ -492,9 +626,6 @@ func (u *updateController) setLeaving(on bool) {
 }
 
 func (u *updateController) progress(p agent.UpdateProgress) {
-	u.mu.Lock()
-	u.moved = u.now()
-	u.mu.Unlock()
 	u.mutate(func(s *updateState) {
 		s.Updating = true
 		switch p.Stage {
@@ -508,7 +639,7 @@ func (u *updateController) progress(p agent.UpdateProgress) {
 	})
 }
 
-// guard ends hosting once the update has not succeeded for too long.
+// guard looks again from time to time whether hosting has to end.
 func (u *updateController) guard(ctx context.Context) {
 	tick := time.NewTicker(u.timing.guard)
 	defer tick.Stop()
@@ -522,36 +653,55 @@ func (u *updateController) guard(ctx context.Context) {
 	}
 }
 
+// lockFacts is all that decides whether this program is locked.
+type lockFacts struct {
+	policy  agent.UpdatePolicy
+	asked   time.Time // when the server said that
+	runs    int       // this build
+	refused bool      // the build that the server wants did not work here
+	here    bool      // the last attempt failed for a reason on this computer
+	since   time.Time // since when that has been so
+	now     time.Time
+}
+
+// mustLock decides that hosting ends until the update succeeds. It is asked again
+// all the time and nothing else remembers a lock, so whatever changes takes it
+// away: a push that is held, a server that fails, a new version. In doubt it does
+// not lock. The server refuses an old program by itself.
+func mustLock(f lockFacts, t updateTiming) bool {
+	due := f.runs > 0 && f.policy.Build > f.runs && f.policy.Required && !f.refused
+	known := !f.asked.IsZero() && !f.asked.After(f.now) && f.now.Sub(f.asked) <= 3*t.every
+	return due && known && f.here && !f.since.IsZero() && f.now.Sub(f.since) >= t.lockAfter
+}
+
+// enforce makes the Core do what mustLock says.
 func (u *updateController) enforce(ctx context.Context) {
 	u.mu.Lock()
-	st, fault, moved, leaving := u.st, u.fault, u.moved, u.leaving
+	leaving, was := u.leaving, u.st.Locked
+	f := lockFacts{policy: u.want, asked: u.asked, runs: u.runtime.Build, refused: u.refused, here: u.here, now: u.now()}
 	u.mu.Unlock()
-	if st.Locked && st.Required && !leaving {
-		// The Core may have been started again since.
-		_ = u.world.lock(ctx, true)
-		return
+	if leaving {
+		return // The Core is about to end, and changes nothing any more.
 	}
-	if !st.Required || fault || leaving {
-		return
+	if f.here {
+		if n := agent.ReadUpdateNotes(u.in.dir); n.Wanted == f.policy.Build {
+			f.since = n.Since
+		}
 	}
-	n := agent.ReadUpdateNotes(u.in.dir)
-	if n.Since.IsZero() {
-		return
+	on := mustLock(f, u.timing)
+	if on || was || u.world.locked() {
+		// A lock lasts for a minute, so this also renews it.
+		if err := u.world.lock(ctx, on); err != nil {
+			u.in.log("cannot change the lock to %v: %v", on, err)
+		}
 	}
-	now := u.now()
-	late := now.Sub(n.Since)
-	if late < u.timing.lockAfter || late < u.timing.lockLatest && st.Phase == updDownloading && now.Sub(moved) < u.timing.moving {
-		return
+	if on != was {
+		u.in.log("locked: %v", on)
 	}
-	if err := u.world.lock(ctx, true); err != nil {
-		u.in.log("cannot lock: %v", err)
-		return
-	}
-	u.in.log("locked, the update has not succeeded since %s", n.Since.Format(time.RFC3339))
 	u.mutate(func(s *updateState) {
-		s.Locked, s.LockText = true, "需要更新才能继续使用"
-		if s.DownloadURL == "" {
-			s.DownloadURL = u.world.downloadURL()
+		s.Locked, s.LockText = on, ""
+		if on {
+			s.LockText = "需要更新才能继续使用"
 		}
 	})
 }

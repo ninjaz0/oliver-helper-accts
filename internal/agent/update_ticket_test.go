@@ -70,7 +70,7 @@ func (u *updating) end() { u.t.Helper(); u.stop(); <-u.done }
 
 func (u *updating) record() agent.UpdateRecord {
 	app := filepath.Join(u.home, "Test.app")
-	return agent.UpdateRecord{HostPID: os.Getpid(), HelperPID: os.Getpid(), App: app, Stage: agent.StagePath(app, 701), FromBuild: 700, Build: 701, FromVersion: "0.7.0", Version: "0.7.1", Nonce: "nonce", Phase: agent.UpdatePrepared}
+	return agent.UpdateRecord{HostPID: os.Getpid(), HelperPID: os.Getpid(), App: app, Stage: agent.StagePath(app, 701), Kept: agent.StagePath(app, 701), FromBuild: 700, Build: 701, FromVersion: "0.7.0", Version: "0.7.1", Nonce: "nonce", Phase: agent.UpdatePrepared}
 }
 
 func (u *updating) prepare(force bool) (agent.PrepareUpdateResult, error) {

@@ -39,7 +39,8 @@ type desktopCore interface {
 	handOver(ctx context.Context, r agent.UpdateRecord, force bool) error
 	abandonHandOver()
 	lockForUpdate(ctx context.Context, on bool) error
-	resumeAfterUpdate(service bool)
+	// works says what is wrong with a Core that is ready.
+	works() error
 }
 
 type quitOption struct {

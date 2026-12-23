@@ -17,47 +17,52 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/update"
 )
 
-// Phases of an update, in this order. The record is written before each step, so
-// whoever finds it after a crash knows what may have happened.
+// Phases of an update. Together with the program that is installed they say all
+// there is to know, whatever has interrupted the update. The table with every
+// combination is in docs/auto-update/states.md.
 const (
 	UpdatePrepared = "prepared" // the Core has stopped changing things
-	UpdateReady    = "ready"    // all old processes were told to end, the installer may start
-	UpdateSwapping = "swapping" // old and new are being exchanged
-	UpdateStarted  = "started"  // the new program has to show that it works
-	UpdateTrial    = "trial"    // it does. The old one is kept until it has worked for a while
-	UpdateUndone   = "undone"   // the old program is back
+	UpdateReady    = "ready"    // all old processes were told to end, the installer may exchange the programs
+	UpdateTrial    = "trial"    // the new program works. The old one is kept until it has done so for a while
+	UpdateUndo     = "undo"     // the old program has to come back
 )
 
-// UpdateRecord contains no account material. Stage holds the new program before
-// the exchange and the old one after it. It lies next to the application, so that
-// both can be exchanged at once.
+// UpdateRecord contains no account material. The files of an update lie next to
+// the application, so that each of them gets there with one rename.
 type UpdateRecord struct {
-	HostPID        int    `json:"hostPid"`
-	HelperPID      int    `json:"helperPid"` // the process that holds the state lock, HostPID if it is the same
-	InstallerPID   int    `json:"installerPid,omitempty"`
-	App            string `json:"app"`
-	Stage          string `json:"stage"`
-	FromBuild      int    `json:"fromBuild"`
-	FromVersion    string `json:"fromVersion"`
-	Build          int    `json:"build"`
-	Version        string `json:"version"`
-	Nonce          string `json:"nonce"`
-	Phase          string `json:"phase"`
-	Reason         string `json:"reason,omitempty"` // why it was undone
-	RestoreService bool   `json:"restoreService,omitempty"`
-	Reopen         bool   `json:"reopen,omitempty"`   // a window was open
-	Original       string `json:"original,omitempty"` // identifies the old program on disk
-	Starts         int    `json:"starts,omitempty"`   // of the new program that did not end in order
-	// At is when the update began. Process numbers mean nothing long after that,
-	// other programs get them.
+	HostPID      int    `json:"hostPid"`
+	HelperPID    int    `json:"helperPid"` // the process that holds the state lock, HostPID if it is the same
+	InstallerPID int    `json:"installerPid,omitempty"`
+	App          string `json:"app"`
+	Stage        string `json:"stage"` // the new program before the exchange
+	Kept         string `json:"kept"`  // the old program after the exchange, may be the same as Stage
+	FromBuild    int    `json:"fromBuild"`
+	FromVersion  string `json:"fromVersion"`
+	Build        int    `json:"build"`
+	Version      string `json:"version"`
+	Nonce        string `json:"nonce"`
+	Phase        string `json:"phase"`
+	Reason       string `json:"reason,omitempty"` // why it is undone
+	Again        bool   `json:"again,omitempty"`  // that was not the fault of the new program, try again later
+	Reopen       bool   `json:"reopen,omitempty"` // a window was open
+	// CoreWorked: the old program could use the state on disk. Only then the new
+	// one has to be able to as well.
+	CoreWorked bool `json:"coreWorked,omitempty"`
+	// Fingerprints of the old program and of the new one as it was signed.
+	Original string `json:"original,omitempty"`
+	Next     string `json:"next,omitempty"`
+	Starts   int    `json:"starts,omitempty"` // of the new program that did not end in order
+	Undos    int    `json:"undos,omitempty"`  // attempts to go back
+	// At is when the update began, or when it began to go back. Process numbers
+	// mean nothing long after that, other programs get them.
 	At time.Time `json:"at"`
 }
 
-var updatePhases = []string{UpdatePrepared, UpdateReady, UpdateSwapping, UpdateStarted, UpdateTrial, UpdateUndone}
+var updatePhases = []string{UpdatePrepared, UpdateReady, UpdateTrial, UpdateUndo}
 
 func (r UpdateRecord) valid() bool {
 	return r.HelperPID > 0 && r.HostPID > 0 && filepath.IsAbs(r.App) && r.Build > r.FromBuild && r.FromBuild > 0 && r.Nonce != "" &&
-		r.Stage == StagePath(r.App, r.Build) && slices.Contains(updatePhases, r.Phase)
+		r.Stage == StagePath(r.App, r.Build) && (r.Kept == r.Stage || r.Kept == KeptPath(r.App, r.Build)) && slices.Contains(updatePhases, r.Phase)
 }
 
 func (r UpdateRecord) Save(dir string) error {
@@ -83,12 +88,28 @@ func ReadUpdateRecord(dir string) (*UpdateRecord, error) {
 }
 
 // Writers must check the journal under agent.lock before any local recovery.
+// While an update runs, only the program that it is about to leave installed may
+// write: the new one has to show that it can, the old one goes on after an undo.
 func checkUpdateJournal(dir string) error {
 	r, err := ReadUpdateRecord(dir)
-	if err != nil || r != nil && r.Phase != UpdateTrial && r.Phase != UpdateUndone {
-		return errors.New("更新交接未完成，请打开 Oliver ACCTS 修复")
+	if err == nil && r == nil {
+		return nil
 	}
-	return nil
+	if err == nil {
+		switch own, _ := strconv.Atoi(Build); r.Phase {
+		case UpdateReady:
+			if own == r.Build {
+				return nil
+			}
+		case UpdateTrial:
+			return nil
+		case UpdateUndo:
+			if own == r.FromBuild {
+				return nil
+			}
+		}
+	}
+	return errors.New("更新交接未完成，请打开 Oliver ACCTS 修复")
 }
 
 // StagePath is where the program of a build waits next to the installed one.
@@ -98,11 +119,96 @@ func StagePath(app string, build int) string {
 	return filepath.Join(dir, "."+strings.TrimSuffix(name, ext)+".update-"+strconv.Itoa(build)+ext)
 }
 
+// KeptPath is where a copy of the installed program waits, on systems that can
+// not exchange two programs at once.
+func KeptPath(app string, build int) string {
+	p := StagePath(app, build)
+	ext := filepath.Ext(p)
+	return strings.TrimSuffix(p, ext) + ".old" + ext
+}
+
+// Fingerprint identifies a program by its content: a file, or a folder with all
+// files, their names and their modes.
+func Fingerprint(program string) (string, error) {
+	fi, err := os.Lstat(program)
+	if err != nil {
+		return "", err
+	}
+	if fi.Mode().IsRegular() {
+		sum, _, err := update.HashFile(program)
+		return sum, err
+	}
+	if !fi.IsDir() {
+		return "", errors.New("应用安装位置无效")
+	}
+	var lines []string
+	err = filepath.WalkDir(program, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, _ := filepath.Rel(program, p)
+		rel = filepath.ToSlash(rel)
+		if d.Type()&fs.ModeSymlink != 0 {
+			to, err := os.Readlink(p)
+			lines = append(lines, fmt.Sprintf("%q -> %q", rel, to))
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		sum, _, err := update.HashFile(p)
+		lines = append(lines, fingerprintLine(rel, uint32(info.Mode().Perm()), sum))
+		return err
+	})
+	return fingerprintOf(lines), err
+}
+
+func fingerprintLine(path string, mode uint32, sum string) string {
+	return fmt.Sprintf("%q %o %s", path, mode, sum)
+}
+
+func fingerprintOf(lines []string) string {
+	slices.Sort(lines)
+	return sha256Hex([]byte(strings.Join(lines, "\n")))
+}
+
+// ReleaseFingerprint is the Fingerprint that a program has if it is exactly what
+// was signed.
+func ReleaseFingerprint(goos string, b *update.BundleRelease) string {
+	if goos == "windows" {
+		return b.Files[0].SHA256
+	}
+	lines := make([]string, 0, len(b.Files))
+	for _, f := range b.Files {
+		lines = append(lines, fingerprintLine(f.Path, update.NormalizeMode(f.Mode), f.SHA256))
+	}
+	return fingerprintOf(lines)
+}
+
+// KeepService remembers that this program has unregistered the background
+// service and has to register it again, until that has worked. It is written
+// first, so nothing that happens in between can lose the service.
+func KeepService(dir string, on bool) error {
+	p := filepath.Join(dir, "service-pending")
+	if !on {
+		return removeFile(p)
+	}
+	return atomicWriteFile(p, nil, 0600)
+}
+
+func ServicePending(dir string) bool {
+	_, err := os.Lstat(filepath.Join(dir, "service-pending"))
+	return err == nil
+}
+
 // UpdateHealth is how a new program tells the installer how far it has come.
 type UpdateHealth struct {
-	Nonce string `json:"nonce"`
-	PID   int    `json:"pid"`
-	OK    bool   `json:"ok"`
+	Nonce  string `json:"nonce"`
+	PID    int    `json:"pid"`
+	Shown  bool   `json:"shown,omitempty"`  // its window works, now it opens the state on disk
+	OK     bool   `json:"ok,omitempty"`     // that works as well
+	Failed string `json:"failed,omitempty"` // that does not
 }
 
 // HoldTrial marks this process as the new program on trial for as long as it
@@ -137,10 +243,11 @@ func ClearUpdateHealth(dir string) error { return removeFile(healthPath(dir)) }
 type UpdateNotes struct {
 	// Refused lists builds that did not work here. They are not tried again.
 	Refused []int `json:"refused,omitempty"`
-	// The build that the server wants, and since when this computer has known
-	// and been able to get it.
+	// The build that the server wants, since when it has not been possible for a
+	// reason that lies on this computer, and how often the installer gave up.
 	Wanted int       `json:"wanted,omitempty"`
 	Since  time.Time `json:"since,omitzero"`
+	Fails  int       `json:"fails,omitempty"`
 	// Last is the result that the server and the person still have to hear about.
 	Last *UpdateOutcome `json:"last,omitempty"`
 }

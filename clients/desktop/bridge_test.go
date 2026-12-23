@@ -317,8 +317,10 @@ func TestBridgeStartsNoHostingBeforeAnUpdate(t *testing.T) {
 		}
 	}
 	world := b.updates.world.(*fakeWorld)
-	world.want, world.stageErr = agent.UpdatePolicy{Build: 210, Required: true}, errors.New("offline")
-	b.updates.follows(t.Context(), false)
+	world.want = agent.UpdatePolicy{Build: 210, Required: true}
+	if err := b.updates.ask(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
 	starts := map[string]string{
 		"connect": "", "set_hosting_intent": `{"intent":"session"}`, "switch_account": `{"source":"cloud","id":"g"}`,
 		"switch_account_if_match": `{"source":"cloud","id":"g"}`, "set_exclusive_current": `{"id":"c"}`,

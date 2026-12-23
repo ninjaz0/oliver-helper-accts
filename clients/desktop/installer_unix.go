@@ -14,17 +14,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var systemInstall = installOps{exchange: exchangePrograms, launch: launchProgram, find: findPrograms, alive: processRuns, end: endProgram, identify: identifyProgram}
+var systemInstall = installOps{
+	keep:    func(_, stage string) (string, error) { return stage, nil }, // the exchange puts it there
+	install: exchangePrograms, restore: exchangePrograms,
+	launch: launchProgram, find: findPrograms, alive: processRuns, end: endProgram, release: releaseService,
+}
 
 func processRuns(pid int) bool { return pid > 0 && !errors.Is(unix.Kill(pid, 0), unix.ESRCH) }
-
-func identifyProgram(app string) string {
-	var st unix.Stat_t
-	if unix.Lstat(app, &st) != nil || st.Mode&unix.S_IFMT == unix.S_IFLNK {
-		return ""
-	}
-	return fmt.Sprintf("%d:%d", st.Dev, st.Ino)
-}
 
 func listPrograms(exe string) (pids []int) {
 	out, err := exec.Command("/bin/ps", "-axo", "pid=,comm=").Output()

@@ -88,7 +88,7 @@ func TestSocketFallback(t *testing.T) {
 }
 
 func TestCLIRefusesUnfinishedUpdate(t *testing.T) {
-	for _, phase := range []string{UpdatePrepared, UpdateReady, UpdateSwapping, UpdateStarted, "invalid"} {
+	for _, phase := range []string{UpdatePrepared, UpdateReady, UpdateUndo, "invalid"} {
 		t.Run(phase, func(t *testing.T) {
 			c, home := newTestCore(t)
 			record := testRecord(filepath.Join(c.stateDir, "test.app"), phase)

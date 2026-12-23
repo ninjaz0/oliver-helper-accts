@@ -2,8 +2,10 @@ package main
 
 import (
 	"errors"
-	"fmt"
+	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -11,60 +13,48 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-var systemInstall = installOps{exchange: exchangePrograms, launch: launchProgram, alive: processRuns, end: endProgram, identify: identifyProgram}
+var systemInstall = installOps{keep: keepProgram, install: moveProgram, restore: moveProgram, launch: launchProgram, alive: processRuns, end: endProgram}
 
-// move renames within one folder and waits for the change to reach the disk.
-// Virus scanners open new programs for a moment, so it tries again for a while.
-func move(from, to string) error {
+// keepProgram copies the installed program. The copy is what the installer runs
+// from, so that nobody uses the installed one and one rename can replace it.
+func keepProgram(app, stage string) (string, error) {
+	kept := strings.TrimSuffix(stage, filepath.Ext(stage)) + ".old" + filepath.Ext(stage)
+	if err := os.Remove(kept); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	from, err := os.Open(app)
+	if err != nil {
+		return "", err
+	}
+	defer from.Close()
+	to, err := os.OpenFile(kept, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o755)
+	if err != nil {
+		return "", err
+	}
+	_, err = io.Copy(to, from)
+	return kept, errors.Join(err, to.Sync(), to.Close())
+}
+
+// moveProgram puts another program in the place of the installed one, which must
+// not run. The file system does that at once or not at all. Virus scanners open
+// new programs for a moment, so it tries again for a while.
+func moveProgram(app, from string) error {
 	a, err := windows.UTF16PtrFromString(from)
 	if err != nil {
 		return err
 	}
-	b, err := windows.UTF16PtrFromString(to)
+	b, err := windows.UTF16PtrFromString(app)
 	if err != nil {
 		return err
 	}
 	for try := 0; ; try++ {
-		err = windows.MoveFileEx(a, b, windows.MOVEFILE_WRITE_THROUGH)
+		err = windows.MoveFileEx(a, b, windows.MOVEFILE_WRITE_THROUGH|windows.MOVEFILE_REPLACE_EXISTING)
 		busy := errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_LOCK_VIOLATION)
-		if err == nil || !busy || try == 20 {
+		if err == nil || !busy || try == 60 {
 			return err
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-}
-
-// exchangePrograms works while the old program runs: Windows lets a running
-// program be renamed, but not deleted or overwritten.
-func exchangePrograms(app, stage string) error {
-	aside := stage + ".old"
-	if err := move(app, aside); err != nil {
-		return err
-	}
-	if err := move(stage, app); err != nil {
-		return errors.Join(err, move(aside, app))
-	}
-	if err := move(aside, stage); err != nil {
-		return errors.Join(err, move(app, stage), move(aside, app))
-	}
-	return nil
-}
-
-func identifyProgram(app string) string {
-	name, err := windows.UTF16PtrFromString(app)
-	if err != nil {
-		return ""
-	}
-	h, err := windows.CreateFile(name, 0, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
-	if err != nil {
-		return ""
-	}
-	defer windows.CloseHandle(h)
-	var info windows.ByHandleFileInformation
-	if windows.GetFileInformationByHandle(h, &info) != nil || info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		return ""
-	}
-	return fmt.Sprintf("%d:%d:%d", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow)
 }
 
 func launchProgram(app string, reopen bool) (int, error) {

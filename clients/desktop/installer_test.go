@@ -35,8 +35,15 @@ func fakeInstaller(dir string) installer {
 	in := newInstaller(dir)
 	in.healthWait = 4 * time.Second
 	in.exitWait = 4 * time.Second
+	in.coreWait = 4 * time.Second
 	in.noShow = 2 * time.Second
+	in.releaseWait = 8 * time.Second
+	in.release = func(app string) error { return exec.Command(app, releaseArg).Run() }
+	if os.Getenv("ACCTS_TEST_REPLACE") != "" { // like Windows
+		in.keep, in.install, in.restore = copyProgram, renameProgram, renameProgram
+	}
 	if runtime.GOOS == "darwin" { // a plain file, not an application
+		in.find = nil
 		in.launch = func(app string, _ bool) (int, error) {
 			cmd := exec.Command(app)
 			detachProcess(cmd)
@@ -72,6 +79,14 @@ func fakeInstaller(dir string) installer {
 	return in
 }
 
+func copyProgram(app, stage string) (string, error) {
+	kept := strings.TrimSuffix(stage, ".exe") + ".old.exe"
+	b, err := os.ReadFile(app)
+	return kept, errors.Join(err, os.WriteFile(kept, b, 0o755))
+}
+
+func renameProgram(app, from string) error { return os.Rename(from, app) }
+
 func listed(app string) (pids []int) {
 	out, _ := exec.Command("ps", "-axo", "pid=,comm=").Output()
 	for l := range strings.Lines(string(out)) {
@@ -93,6 +108,7 @@ func note(dir, format string, args ...any) {
 
 // runFake is the life of the shell without its windows.
 func runFake(dir string) int {
+	began := time.Now()
 	exe, _ := os.Executable()
 	raw, err := os.ReadFile(exe)
 	if err != nil {
@@ -105,10 +121,24 @@ func runFake(dir string) int {
 	}
 	in := fakeInstaller(dir)
 	if len(os.Args) == 2 && os.Args[1] == finishArg {
-		if err := in.finish(exe); err != nil {
+		if err := in.finish(me.Build); err != nil {
 			note(dir, "installer of %d: %v", me.Build, err)
 			return 1
 		}
+		return 0
+	}
+	if len(os.Args) == 2 && os.Args[1] == releaseArg {
+		_ = os.WriteFile(filepath.Join(dir, "service quits"), nil, 0o600)
+		return 0
+	}
+	if len(os.Args) == 2 && os.Args[1] == "service" { // holds the state while the window crashes
+		unlock, err := in.lock(20 * time.Second)
+		if err != nil {
+			return 4
+		}
+		defer unlock()
+		note(dir, "service of %d", me.Build)
+		in.wait(30*time.Second, func() bool { _, err := os.Stat(filepath.Join(dir, "service quits")); return err == nil })
 		return 0
 	}
 	if me.Does == "crashes" {
@@ -126,7 +156,11 @@ func runFake(dir string) int {
 	if os.Getenv("ACCTS_TEST_SECOND") != "" {
 		return 0 // the single instance check ends it here
 	}
-	note(dir, "%d starts trial=%v report=%v service=%v", me.Build, start.trial != nil, start.report != nil, start.service)
+	last := ""
+	if n := agent.ReadUpdateNotes(dir); n.Last != nil {
+		last = n.Last.Result
+	}
+	note(dir, "%d starts trial=%v report=%v last=%s", me.Build, start.trial != nil, start.report != nil, last)
 	if start.report != nil {
 		switch me.Does {
 		case "hangs":
@@ -134,6 +168,17 @@ func runFake(dir string) int {
 		case "crashes before health":
 			return 3
 		}
+		_ = in.tell(start.report, agent.UpdateHealth{Shown: true})
+		if start.report.CoreWorked {
+			switch me.Does {
+			case "has no Core":
+				_ = in.tell(start.report, agent.UpdateHealth{Shown: true, Failed: "kaputt"})
+				time.Sleep(time.Minute)
+			case "Core hangs":
+				time.Sleep(time.Minute)
+			}
+		}
+		_ = in.tell(start.report, agent.UpdateHealth{Shown: true, OK: true})
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		if err := in.accepted(ctx, start.report); err != nil {
@@ -141,12 +186,14 @@ func runFake(dir string) int {
 			return 0
 		}
 	}
-	unlock, err := in.lock(5 * time.Second) // like the Core
-	if err != nil {
-		note(dir, "%d has no lock", me.Build)
-		return 4
+	if os.Getenv("ACCTS_TEST_SERVICE") == "" {
+		unlock, err := in.lock(5 * time.Second) // like the Core
+		if err != nil {
+			note(dir, "%d has no lock", me.Build)
+			return 4
+		}
+		defer unlock()
 	}
-	defer unlock()
 	if start.trial != nil {
 		in.welcome(*start.trial)
 	}
@@ -155,7 +202,8 @@ func runFake(dir string) int {
 		return 5
 	}
 	for until := time.Now().Add(20 * time.Second); time.Now().Before(until); time.Sleep(20 * time.Millisecond) {
-		if _, err := os.Stat(filepath.Join(dir, "quit")); err == nil {
+		// One that was meant for the program before does not count.
+		if fi, err := os.Stat(filepath.Join(dir, "quit")); err == nil && fi.ModTime().After(began) {
 			if start.trial != nil {
 				in.leave(start.trial.Nonce)
 			}
@@ -228,6 +276,14 @@ func (f *updateFixture) run(args ...string) int {
 	return pid
 }
 
+// leave ends the program that runs now, but not the one that comes next.
+func (f *updateFixture) leave() {
+	f.t.Helper()
+	if err := os.WriteFile(filepath.Join(f.dir, "quit"), nil, 0o600); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
 func (f *updateFixture) quit() {
 	f.t.Helper()
 	p := filepath.Join(f.dir, "quit")
@@ -244,8 +300,26 @@ func (f *updateFixture) quit() {
 }
 
 func (f *updateFixture) record(phase string, host int) agent.UpdateRecord {
-	return agent.UpdateRecord{HostPID: host, HelperPID: host, App: f.app, Stage: agent.StagePath(f.app, 701), FromBuild: 700, Build: 701,
-		FromVersion: "0.7.0", Version: "0.7.1", Nonce: "nonce", Phase: phase, RestoreService: true, At: time.Now()}
+	r := agent.UpdateRecord{HostPID: host, HelperPID: host, App: f.app, Stage: agent.StagePath(f.app, 701), FromBuild: 700, Build: 701,
+		FromVersion: "0.7.0", Version: "0.7.1", Nonce: "nonce", Phase: phase, CoreWorked: true, At: time.Now()}
+	f.t.Helper()
+	var err error
+	if r.Kept, err = f.in.keep(r.App, r.Stage); err != nil {
+		f.t.Fatal(err)
+	}
+	if r.Original, err = agent.Fingerprint(r.App); err != nil {
+		f.t.Fatal(err)
+	}
+	r.Next, _ = agent.Fingerprint(r.Stage)
+	return r
+}
+
+// install starts the installer like the old program does.
+func (f *updateFixture) install() {
+	f.t.Helper()
+	if err := f.in.start(); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 // update runs the old program, prepares the update and lets it leave.
@@ -256,9 +330,9 @@ func (f *updateFixture) update() {
 	if err := f.record(agent.UpdateReady, host).Save(f.dir); err != nil {
 		f.t.Fatal(err)
 	}
-	f.run(finishArg)
+	f.install()
 	time.Sleep(100 * time.Millisecond)
-	f.quit()
+	f.leave()
 }
 
 func (f *updateFixture) installed(build int) {
@@ -276,7 +350,7 @@ func TestUpdateTimesFitTogether(t *testing.T) {
 		"the helper has time to take a login back":             updateHandOver > takeBack,
 		"the helper does not give up before the shell":         agent.HandoffPatience > updateHandOver,
 		"the shell has time to end":                            updateExitWait > 35*time.Second && updateExitWait > coreStopTimeout+3*time.Second,
-		"a record is good until the installer is through":      updateLongest > updateHandOver+updateExitWait+10*time.Second+updateHealthWait+15*time.Second,
+		"a record is good until the installer is through":      updateLongest > updateHandOver+updateExitWait+15*time.Second+10*time.Second+updateHealthWait+updateCoreWait+15*time.Second,
 		"a crash is seen long before a slow start is given up": updateNoShow*3 < updateHealthWait,
 		"the old program stays longer than a slow start":       updateSettleTime > updateHealthWait,
 		"a sign-in may take its fifteen minutes":               usualUpdateTiming.signin > 15*time.Minute && usualUpdateTiming.lockAfter > usualUpdateTiming.signin,
@@ -292,7 +366,7 @@ func TestInstallerReplacesRunningProgram(t *testing.T) {
 	f.update()
 	f.until("701 works")
 	f.installed(701)
-	if !strings.Contains(f.events(), "701 starts trial=true report=true service=true") {
+	if !strings.Contains(f.events(), "701 starts trial=true report=true") {
 		t.Fatal(f.events())
 	}
 	r, err := agent.ReadUpdateRecord(f.dir)
@@ -338,11 +412,11 @@ func TestInstallerReplacesRunningProgram(t *testing.T) {
 }
 
 func TestInstallerGoesBack(t *testing.T) {
-	for does, why := range map[string]string{"crashes": "意外退出", "crashes before health": "意外退出", "hangs": "没有按时"} {
+	for does, why := range map[string]string{"crashes": "意外退出", "crashes before health": "意外退出", "hangs": "没有按时", "has no Core": "后台无法启动：kaputt", "Core hangs": "后台没有按时"} {
 		t.Run(does, func(t *testing.T) {
 			f := newUpdateFixture(t, does)
 			f.update()
-			f.until("700 starts trial=false report=false service=true")
+			f.until("700 starts trial=false report=false last=undone")
 			f.installed(700)
 			if strings.Contains(f.events(), "701 works") {
 				t.Fatal("the new program has touched the state", f.events())
@@ -374,7 +448,7 @@ func TestInstallerFindsTheProcessItself(t *testing.T) {
 		t.Run(does, func(t *testing.T) {
 			f := newUpdateFixture(t, does)
 			f.update()
-			f.until("700 starts trial=false report=false service=true")
+			f.until("700 starts trial=false report=false last=undone")
 			f.installed(700)
 			if n := agent.ReadUpdateNotes(f.dir); n.Last == nil || !strings.Contains(n.Last.Reason, why) {
 				t.Fatalf("%+v", n.Last)
@@ -407,13 +481,93 @@ func TestNewProgramGoesBackAfterCrashes(t *testing.T) {
 		f.run()
 		time.Sleep(700 * time.Millisecond)
 	}
-	f.until("700 starts trial=false report=false service=true")
+	f.until("700 starts trial=false report=false last=undone")
 	f.installed(700)
 	if n := agent.ReadUpdateNotes(f.dir); !n.Refuses(701) || !strings.Contains(n.Last.Reason, "多次") {
 		t.Fatalf("%+v", n)
 	}
 	if b, _ := os.ReadFile(login); string(b) != "renewed" {
 		t.Fatalf("going back has changed a login: %q", b)
+	}
+}
+
+// Its window crashes at every start while the background service lives and keeps
+// the state to itself.
+func TestNewProgramGoesBackWhileTheServiceRuns(t *testing.T) {
+	f := newUpdateFixture(t, "fails later")
+	f.update()
+	f.until("701 works")
+	time.Sleep(200 * time.Millisecond)
+	t.Setenv("ACCTS_TEST_SERVICE", "1")
+	f.run("service")
+	f.until("service of 701")
+	for range updateMaxStarts {
+		f.run()
+		time.Sleep(700 * time.Millisecond)
+	}
+	f.until("700 starts trial=false report=false last=undone")
+	f.installed(700)
+	if n := agent.ReadUpdateNotes(f.dir); !n.Refuses(701) {
+		t.Fatalf("%+v", n)
+	}
+}
+
+// The other way to exchange two programs, which Windows needs.
+func TestInstallerWithTwoRenames(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does nothing else")
+	}
+	t.Setenv("ACCTS_TEST_REPLACE", "1")
+	for _, does := range []string{"works", "crashes"} {
+		t.Run(does, func(t *testing.T) {
+			f := newUpdateFixture(t, does)
+			f.update()
+			if does == "works" {
+				f.until("701 works")
+				f.installed(701)
+				return
+			}
+			f.until("700 starts trial=false report=false last=undone")
+			f.installed(700)
+		})
+	}
+}
+
+// A file that has changed since it was checked is never started, and a changed
+// copy of the old program is never put back.
+func TestInstallerChecksAgain(t *testing.T) {
+	for _, what := range []string{"stage", "app"} {
+		t.Run(what, func(t *testing.T) {
+			f := newUpdateFixture(t, "works")
+			host := f.run()
+			f.until("700 works")
+			r := f.record(agent.UpdateReady, host)
+			if what == "app" {
+				r.Original = "something else"
+			}
+			if err := r.Save(f.dir); err != nil {
+				t.Fatal(err)
+			}
+			f.install()
+			if what == "stage" {
+				time.Sleep(100 * time.Millisecond) // it waits for the old program
+				w, err := os.OpenFile(r.Stage, os.O_APPEND|os.O_WRONLY, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _ = w.WriteString(" ")
+				_ = w.Close()
+			}
+			f.leave()
+			f.until("发生了变化")
+			f.installed(700)
+			if strings.Contains(f.events(), "701 ") {
+				t.Fatal("it was started", f.events())
+			}
+			if n := agent.ReadUpdateNotes(f.dir); n.Refuses(701) || n.Fails != 1 {
+				t.Fatalf("%+v", n)
+			}
+		})
 	}
 }
 
@@ -425,7 +579,7 @@ func TestInstallerCannotBegin(t *testing.T) {
 		if err := f.record(agent.UpdateReady, host).Save(f.dir); err != nil {
 			t.Fatal(err)
 		}
-		f.run(finishArg)
+		f.install()
 		f.until("installer of 700")
 		f.installed(700)
 		if r, _ := agent.ReadUpdateRecord(f.dir); r != nil {
@@ -437,67 +591,17 @@ func TestInstallerCannotBegin(t *testing.T) {
 	})
 	t.Run("nothing to install", func(t *testing.T) {
 		f := newUpdateFixture(t, "works")
-		if err := os.Remove(agent.StagePath(f.app, 701)); err != nil {
+		host := f.run()
+		f.until("700 works")
+		if err := errors.Join(f.record(agent.UpdateReady, host).Save(f.dir), os.Remove(agent.StagePath(f.app, 701))); err != nil {
 			t.Fatal(err)
 		}
-		f.update()
-		f.until("700 starts trial=false")
+		f.install()
+		time.Sleep(100 * time.Millisecond)
+		f.leave()
+		f.until("installer of 700")
 		f.installed(700)
 	})
-}
-
-// Whatever step a power cut interrupts, the next start finds a way, and the
-// program that is installed is the one that runs.
-func TestRecoverAfterPowerCut(t *testing.T) {
-	const old, fresh = 700, 701
-	for _, c := range []struct {
-		name, phase string
-		build       int  // that starts
-		exchanged   bool // whether the record's original is still installed
-		trial       bool
-		refused     bool
-	}{
-		{"prepared", agent.UpdatePrepared, old, false, false, false},
-		{"ready", agent.UpdateReady, old, false, false, false},
-		{"before the exchange", agent.UpdateSwapping, old, false, false, false},
-		{"after the exchange", agent.UpdateSwapping, fresh, true, true, false},
-		{"started", agent.UpdateStarted, fresh, true, true, false},
-		{"trial", agent.UpdateTrial, fresh, true, true, false},
-		{"undone", agent.UpdateUndone, old, false, false, true},
-	} {
-		for _, reused := range []bool{false, true} { // process numbers after a restart
-			t.Run(fmt.Sprintf("%s/%v", c.name, reused), func(t *testing.T) {
-				dir, app := t.TempDir(), filepath.Join(t.TempDir(), "Program.exe")
-				if err := os.WriteFile(app, []byte("x"), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				in := newInstaller(dir)
-				in.alive = func(pid int) bool { return reused && pid > 0 }
-				r := agent.UpdateRecord{HostPID: 11, HelperPID: 12, InstallerPID: 13, App: app, Stage: agent.StagePath(app, fresh), FromBuild: old, Build: fresh,
-					FromVersion: "0.7.0", Version: "0.7.1", Nonce: "n", Phase: c.phase, Original: in.identify(app), At: time.Now().Add(-10 * time.Minute)}
-				if c.exchanged {
-					r.Original = "another file"
-				}
-				if err := r.Save(dir); err != nil {
-					t.Fatal(err)
-				}
-				start, err := in.recoverUpdate(app, c.build)
-				if start.hold != nil {
-					start.hold() // Windows deletes no open file
-				}
-				if err != nil || (start.trial != nil) != c.trial {
-					t.Fatalf("%+v %v", start, err)
-				}
-				if got := agent.ReadUpdateNotes(dir).Refuses(fresh); got != c.refused {
-					t.Fatal("refused", got)
-				}
-				left, err := agent.ReadUpdateRecord(dir)
-				if err != nil || (left != nil) != c.trial {
-					t.Fatal(left, err)
-				}
-			})
-		}
-	}
 }
 
 func TestRecoverOddRecords(t *testing.T) {
@@ -516,7 +620,7 @@ func TestRecoverOddRecords(t *testing.T) {
 	}
 	// Opened by hand while the installer works.
 	in.alive = func(int) bool { return true }
-	r := agent.UpdateRecord{HostPID: 1, HelperPID: 1, InstallerPID: 3, App: app, Stage: agent.StagePath(app, 701), FromBuild: 700, Build: 701, Nonce: "n", Phase: agent.UpdateSwapping, At: time.Now()}
+	r := agent.UpdateRecord{HostPID: 1, HelperPID: 1, InstallerPID: 3, App: app, Stage: agent.StagePath(app, 701), Kept: agent.StagePath(app, 701), FromBuild: 700, Build: 701, Nonce: "n", Phase: agent.UpdateReady, At: time.Now()}
 	if err := r.Save(dir); err != nil {
 		t.Fatal(err)
 	}

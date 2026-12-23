@@ -13,6 +13,8 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/update"
 )
 
+var diskFull = agent.UpdateFailsHere(errors.New("写入更新文件失败: no space left on device"))
+
 type stateLog struct {
 	mu sync.Mutex
 	st []updateState
@@ -45,6 +47,10 @@ type fakeWorld struct {
 	installErr error
 	signin     bool
 	during     func(func(agent.UpdateProgress))
+	onStage    func(context.Context) error
+	onBusy     func()
+	asks       int
+	isLocked   bool
 
 	records   []agent.UpdateRecord
 	forced    bool
@@ -57,6 +63,7 @@ type fakeWorld struct {
 func (w *fakeWorld) policy(context.Context) (agent.UpdatePolicy, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.asks++
 	return w.want, w.askErr
 }
 func (w *fakeWorld) release(_ context.Context, build int) (*update.Release, error) {
@@ -64,15 +71,26 @@ func (w *fakeWorld) release(_ context.Context, build int) (*update.Release, erro
 	defer w.mu.Unlock()
 	return &update.Release{Version: "0.2.1", Build: build, Notes: "修复"}, w.releaseErr
 }
-func (w *fakeWorld) stage(_ context.Context, r *update.Release, report func(agent.UpdateProgress)) (string, error) {
+func (w *fakeWorld) stage(ctx context.Context, r *update.Release, report func(agent.UpdateProgress)) (stagedUpdate, error) {
 	report(agent.UpdateProgress{Stage: agent.StageDownloading, Done: 1 << 20, Total: 2 << 20})
 	if w.during != nil {
 		w.during(report)
 	}
+	if w.onStage != nil {
+		if err := w.onStage(ctx); err != nil {
+			return stagedUpdate{}, err
+		}
+	}
 	report(agent.UpdateProgress{Stage: agent.StageVerifying})
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return agent.StagePath(testRuntime.AppPath, r.Build), w.stageErr
+	p := agent.StagePath(testRuntime.AppPath, r.Build)
+	return stagedUpdate{p, p, "old", "new"}, w.stageErr
+}
+func (w *fakeWorld) locked() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.isLocked
 }
 func (w *fakeWorld) installBlock() string { return w.block }
 func (w *fakeWorld) downloadURL() string  { return "https://example.test/downloads/latest.dmg" }
@@ -81,6 +99,9 @@ func (w *fakeWorld) handOver(_ context.Context, r agent.UpdateRecord, force bool
 	defer w.mu.Unlock()
 	if !force && w.busy != 0 {
 		w.busy--
+		if w.onBusy != nil {
+			w.onBusy()
+		}
 		return agent.ErrUpdateBusy
 	}
 	w.records, w.forced = append(w.records, r), force
@@ -91,7 +112,7 @@ func (w *fakeWorld) startInstaller() error { w.installs++; return w.installErr }
 func (w *fakeWorld) lock(_ context.Context, on bool) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.locks = append(w.locks, on)
+	w.locks, w.isLocked = append(w.locks, on), on
 	return nil
 }
 func (w *fakeWorld) signingIn() bool  { return w.signin }
@@ -104,7 +125,7 @@ func newTestUpdater(t *testing.T) (*updateController, *fakeWorld, *stateLog, *ti
 	u := newUpdateController(world, in, testRuntime, log.add)
 	now := time.Date(2026, 12, 20, 9, 30, 0, 0, time.UTC)
 	u.now = func() time.Time { return now }
-	u.timing.poll = time.Millisecond
+	u.timing.poll, u.timing.confirm = time.Millisecond, 0
 	u.timing.busy, u.timing.signin = 30*time.Millisecond, 60*time.Millisecond
 	return u, world, log, &now
 }
@@ -139,9 +160,10 @@ func TestUpdateNothingToDo(t *testing.T) {
 // locked because of a release that is not meant for them.
 func TestUpdateAfterLeavingTheInsiders(t *testing.T) {
 	u, world, _, now := newTestUpdater(t)
-	world.want, world.stageErr = agent.UpdatePolicy{Build: 210, Required: true}, errors.New("offline")
+	world.want, world.stageErr = agent.UpdatePolicy{Build: 210, Required: true}, diskFull
 	u.follows(t.Context(), false)
 	*now = now.Add(3 * time.Hour)
+	u.follows(t.Context(), false)
 	u.enforce(t.Context())
 	if st := u.state(); !st.Locked {
 		t.Fatalf("%+v", st)
@@ -215,7 +237,7 @@ func TestUpdateWaitsForThePersonButNotForever(t *testing.T) {
 func TestUpdateFailureRetriesAndLocks(t *testing.T) {
 	u, world, _, now := newTestUpdater(t)
 	world.want = agent.UpdatePolicy{Build: 210, Required: true}
-	world.stageErr = errors.New("下载更新失败: connection reset")
+	world.stageErr = diskFull
 	for i, want := range []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, 15 * time.Minute} {
 		if wait := u.follows(t.Context(), false); wait != want {
 			t.Fatal(i, wait)
@@ -230,7 +252,7 @@ func TestUpdateFailureRetriesAndLocks(t *testing.T) {
 	}
 	u.enforce(t.Context())
 	*now = now.Add(29 * time.Minute)
-	u.enforce(t.Context())
+	u.follows(t.Context(), false)
 	if len(world.locks) != 0 {
 		t.Fatal("locked too early")
 	}
@@ -240,73 +262,110 @@ func TestUpdateFailureRetriesAndLocks(t *testing.T) {
 	again.now, again.timing = u.now, u.timing
 	again.follows(t.Context(), false)
 	again.enforce(t.Context())
-	if st := again.state(); !st.Locked || st.LockText == "" || !slices.Equal(world.locks, []bool{true}) || !errors.Is(again.allowHosting(), errUpdateLocked) {
+	if st := again.state(); !st.Locked || st.LockText == "" || !world.isLocked || st.DownloadURL == "" || !errors.Is(again.allowHosting(), errUpdateLocked) {
 		t.Fatalf("%+v %v", st, world.locks)
 	}
-	again.enforce(t.Context()) // a Core that was started again meanwhile
-	if !slices.Equal(world.locks, []bool{true, true}) {
+	before := len(world.locks)
+	again.enforce(t.Context()) // renews it, also for a Core that was started again meanwhile
+	if len(world.locks) != before+1 || !world.isLocked {
 		t.Fatal(world.locks)
 	}
 	// The administrator holds the update back: everybody may go on.
 	world.want = agent.UpdatePolicy{Build: 200, Required: true}
 	again.follows(t.Context(), false)
-	if st := again.state(); st.Locked || st.Required || !slices.Equal(world.locks, []bool{true, true, false}) || again.allowHosting() != nil {
+	if st := again.state(); st.Locked || st.Required || world.isLocked || again.allowHosting() != nil {
 		t.Fatalf("%+v %v", st, world.locks)
 	}
 }
 
+// Every reason not to lock, one at a time, from a case that does.
+func TestMustLock(t *testing.T) {
+	now := time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)
+	yes := lockFacts{policy: agent.UpdatePolicy{Build: 210, Required: true}, asked: now, runs: 200, here: true, since: now.Add(-time.Hour), now: now}
+	if !mustLock(yes, usualUpdateTiming) {
+		t.Fatal("never locks")
+	}
+	for name, change := range map[string]func(*lockFacts){
+		"nothing is pushed":              func(f *lockFacts) { f.policy.Build = 0 },
+		"held back to this version":      func(f *lockFacts) { f.policy.Build = 200 },
+		"an older one":                   func(f *lockFacts) { f.policy.Build = 190 },
+		"not required":                   func(f *lockFacts) { f.policy.Required = false },
+		"does not work here":             func(f *lockFacts) { f.refused = true },
+		"not the fault of this computer": func(f *lockFacts) { f.here = false },
+		"only for a short time":          func(f *lockFacts) { f.since = now.Add(-29 * time.Minute) },
+		"unknown since when":             func(f *lockFacts) { f.since = time.Time{} },
+		"the server never answered":      func(f *lockFacts) { f.asked = time.Time{} },
+		"the answer is old":              func(f *lockFacts) { f.asked = now.Add(-time.Hour) },
+		"the clock went back":            func(f *lockFacts) { f.asked = now.Add(time.Hour) },
+		"a build without a number":       func(f *lockFacts) { f.runs = 0 },
+	} {
+		f := yes
+		if change(&f); mustLock(f, usualUpdateTiming) {
+			t.Error("locks although:", name)
+		}
+	}
+}
+
 func TestUpdateDoesNotLock(t *testing.T) {
-	t.Run("not required", func(t *testing.T) {
-		u, world, _, now := newTestUpdater(t)
-		world.want, world.stageErr = agent.UpdatePolicy{Build: 210}, errors.New("x")
-		u.follows(t.Context(), false)
-		*now = now.Add(24 * time.Hour)
-		u.enforce(t.Context())
-		if len(world.locks) != 0 || u.allowHosting() != nil {
-			t.Fatal("locked")
-		}
-	})
-	t.Run("server at fault", func(t *testing.T) {
-		u, world, _, now := newTestUpdater(t)
-		world.want, world.releaseErr = agent.UpdatePolicy{Build: 210, Required: true}, agent.ErrUpdateServer
-		u.follows(t.Context(), false)
-		*now = now.Add(24 * time.Hour)
-		u.enforce(t.Context())
-		if len(world.locks) != 0 || u.allowHosting() != nil {
-			t.Fatal("locked")
-		}
-		// From when the server works, there is the full time again.
-		u.follows(t.Context(), false)
-		world.releaseErr, world.stageErr = nil, errors.New("x")
-		u.follows(t.Context(), false)
-		u.enforce(t.Context())
-		if len(world.locks) != 0 {
-			t.Fatal("the time without a server counted")
-		}
-		*now = now.Add(31 * time.Minute)
-		u.enforce(t.Context())
-		if len(world.locks) != 1 {
-			t.Fatal("not locked")
-		}
-	})
-	t.Run("slow download", func(t *testing.T) {
-		u, world, _, now := newTestUpdater(t)
-		world.want = agent.UpdatePolicy{Build: 210, Required: true}
-		world.during = func(report func(agent.UpdateProgress)) {
-			*now = now.Add(90 * time.Minute)
-			report(agent.UpdateProgress{Stage: agent.StageDownloading, Done: 1, Total: 2})
-			u.enforce(t.Context())
-			if len(world.locks) != 0 {
-				t.Error("locked although it moves")
-			}
+	for name, err := range map[string]error{
+		"server":     agent.ErrUpdateServer,
+		"signature":  errors.New("发布签名无效"),
+		"wrong hash": errors.New("下载文件校验失败"),
+		"offline":    errors.New("下载更新失败: connection reset"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			u, world, _, now := newTestUpdater(t)
+			world.want, world.stageErr = agent.UpdatePolicy{Build: 210, Required: true}, diskFull
+			u.follows(t.Context(), false)
 			*now = now.Add(31 * time.Minute)
-			report(agent.UpdateProgress{Stage: agent.StageDownloading, Done: 1, Total: 2})
+			u.follows(t.Context(), false)
+			if !world.isLocked || !u.state().Locked {
+				t.Fatal("not locked")
+			}
+			// From now on it lies with somebody else.
+			world.stageErr = err
+			u.follows(t.Context(), false)
+			if world.isLocked || u.state().Locked || u.allowHosting() != nil || u.state().DownloadURL == "" {
+				t.Fatalf("%+v", u.state())
+			}
+			*now = now.Add(24 * time.Hour)
+			u.follows(t.Context(), false)
 			u.enforce(t.Context())
-			if len(world.locks) != 1 {
-				t.Error("no end at all")
+			if world.isLocked {
+				t.Fatal("locked")
+			}
+			// Only the time in which this computer is the reason counts.
+			world.stageErr = diskFull
+			u.follows(t.Context(), false)
+			if world.isLocked {
+				t.Fatal("the time before counted")
+			}
+		})
+	}
+	// A window that is opened again knows nothing, but the service that it finds
+	// may still be locked.
+	t.Run("lock of the last window", func(t *testing.T) {
+		u, world, _, _ := newTestUpdater(t)
+		world.isLocked, world.want = true, agent.UpdatePolicy{Build: 200}
+		u.follows(t.Context(), false)
+		if world.isLocked {
+			t.Fatal("still locked")
+		}
+	})
+	t.Run("not offered here", func(t *testing.T) {
+		u, world, _, _ := newTestUpdater(t)
+		world.want, world.block = agent.UpdatePolicy{Build: 210, Required: true}, "没有权限更新应用所在的文件夹"
+		u.follows(t.Context(), false)
+		if st := u.state(); st.CanSelfUpdate || st.BlockReason != world.block || st.DownloadURL == "" || st.Error != world.block {
+			t.Fatalf("%+v", st)
+		}
+		world.block, world.releaseErr = "", agent.UpdateFailsHere(agent.ErrUpdateByHand)
+		for range 2 {
+			u.follows(t.Context(), false)
+			if st := u.state(); st.CanSelfUpdate || st.BlockReason != agent.ErrUpdateByHand.Error() || st.DownloadURL == "" {
+				t.Fatalf("%+v", st)
 			}
 		}
-		u.follows(t.Context(), false)
 	})
 	t.Run("undone here", func(t *testing.T) {
 		u, world, _, now := newTestUpdater(t)
@@ -337,6 +396,151 @@ func TestUpdateDoesNotLock(t *testing.T) {
 			t.Fatal("told twice")
 		}
 	})
+}
+
+// The administrator stops a push, or pushes something else, while a computer has
+// already begun.
+func TestPushIsHeldMeanwhile(t *testing.T) {
+	t.Run("before it is installed", func(t *testing.T) {
+		u, world, _, _ := newTestUpdater(t)
+		world.want = agent.UpdatePolicy{Build: 210, Required: true}
+		world.during = func(func(agent.UpdateProgress)) { world.mu.Lock(); world.want.Build = 200; world.mu.Unlock() }
+		if wait := u.follows(t.Context(), false); wait > time.Second {
+			t.Fatal("does not look again", wait)
+		}
+		u.follows(t.Context(), false)
+		if st := u.state(); world.installs != 0 || len(world.records) != 0 || st.Phase != updLatest || st.Updating {
+			t.Fatalf("%+v %+v", world, st)
+		}
+	})
+	t.Run("while it waits", func(t *testing.T) {
+		u, world, _, _ := newTestUpdater(t)
+		world.want, world.busy = agent.UpdatePolicy{Build: 210, Required: true}, 5
+		world.onBusy = func() { world.want.Build = 0 }
+		u.follows(t.Context(), false)
+		if world.installs != 0 || len(world.records) != 0 || u.busyUpdating() {
+			t.Fatalf("%+v", world)
+		}
+	})
+	t.Run("nobody answers", func(t *testing.T) {
+		u, world, _, _ := newTestUpdater(t)
+		world.want = agent.UpdatePolicy{Build: 210, Required: true}
+		world.during = func(func(agent.UpdateProgress)) {
+			world.mu.Lock()
+			world.askErr = errors.New("offline")
+			world.mu.Unlock()
+		}
+		u.follows(t.Context(), false)
+		if world.installs != 0 || u.state().Phase != updFailed || u.here {
+			t.Fatalf("%+v %+v", world, u.state())
+		}
+	})
+	t.Run("during a download", func(t *testing.T) {
+		u, world, _, _ := newTestUpdater(t)
+		world.want = agent.UpdatePolicy{Build: 210, Required: true}
+		world.onStage = func(ctx context.Context) error {
+			world.mu.Lock()
+			world.want.Build = 220
+			world.mu.Unlock()
+			u.follow(&agent.UpdatePolicy{Build: 220, Required: true})
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(10 * time.Second):
+				t.Error("downloads on")
+				return errors.New("x")
+			}
+		}
+		u.follows(t.Context(), false)
+		world.onStage = nil
+		u.follows(t.Context(), false)
+		if len(world.records) != 1 || world.records[0].Build != 220 {
+			t.Fatalf("%+v", world.records)
+		}
+	})
+}
+
+// The installer gave up and opened the old program again. That may not go on
+// every few seconds, and a click still tries at once.
+func TestUpdateWaitsAfterAFailedInstallation(t *testing.T) {
+	u, world, _, now := newTestUpdater(t)
+	world.want = agent.UpdatePolicy{Build: 210, Required: true}
+	u.follows(t.Context(), false)
+	r := world.records[0]
+	next := func() *updateController {
+		_ = u.in.failed(r, "系统不允许替换程序")
+		n := agent.ReadUpdateNotes(u.in.dir)
+		n.Last.At = *now
+		_ = n.Save(u.in.dir)
+		again := newUpdateController(world, u.in, testRuntime, nil)
+		again.now, again.timing = u.now, u.timing
+		return again
+	}
+	u = next()
+	if wait := u.follows(t.Context(), false); world.installs != 1 || wait != time.Minute || u.state().Error != "系统不允许替换程序" {
+		t.Fatal(world.installs, wait)
+	}
+	*now = now.Add(61 * time.Second)
+	if u.follows(t.Context(), false); world.installs != 2 {
+		t.Fatal("does not try again")
+	}
+	u = next()
+	if wait := u.follows(t.Context(), false); world.installs != 2 || wait != 5*time.Minute {
+		t.Fatal(world.installs, wait)
+	}
+	if u.follows(t.Context(), true); world.installs != 3 {
+		t.Fatal("a click does nothing")
+	}
+}
+
+// The next release comes while the last one is on trial. Settling removes what
+// lies next to the program, so the new files come after that.
+func TestNextReleaseDuringATrial(t *testing.T) {
+	u, world, _, _ := newTestUpdater(t)
+	u.timing.settle = 80 * time.Millisecond
+	r := agent.UpdateRecord{HostPID: 1, HelperPID: 1, App: testRuntime.AppPath, Stage: agent.StagePath(testRuntime.AppPath, 200), Kept: agent.StagePath(testRuntime.AppPath, 200),
+		FromBuild: 190, Build: 200, Nonce: "last", Phase: agent.UpdateTrial, At: time.Now()}
+	if err := r.Save(u.in.dir); err != nil {
+		t.Fatal(err)
+	}
+	u.begin(updateStart{trial: &r})
+	world.want = agent.UpdatePolicy{Build: 210, Required: true}
+	world.onStage = func(context.Context) error {
+		if r, _ := agent.ReadUpdateRecord(u.in.dir); r != nil {
+			t.Error("the last update is not over")
+		}
+		return nil
+	}
+	if wait := u.follows(t.Context(), false); wait <= 0 || wait > 80*time.Millisecond || world.installs != 0 {
+		t.Fatal(wait)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if u.follows(t.Context(), false); world.installs != 1 {
+		t.Fatal("not installed")
+	}
+}
+
+// The Core never comes up. The next release still gets here.
+func TestUpdateWithoutACore(t *testing.T) {
+	u, world, _, _ := newTestUpdater(t)
+	u.timing.first, u.timing.patience = time.Millisecond, 10*time.Millisecond
+	world.want = agent.UpdatePolicy{Build: 210}
+	accepted, never := make(chan struct{}), make(chan struct{})
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); u.run(ctx, accepted, never) }()
+	time.Sleep(50 * time.Millisecond)
+	if u.state().Phase != updIdle {
+		t.Fatal("begins before it is accepted")
+	}
+	close(accepted)
+	for until := time.Now().Add(5 * time.Second); u.state().Phase != updRelaunching; time.Sleep(time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatalf("%+v", u.state())
+		}
+	}
+	cancel()
+	<-done
 }
 
 func TestUpdateInstallerDoesNotStart(t *testing.T) {
@@ -376,7 +580,7 @@ func TestUpdateSpreadsAndFollowsPushes(t *testing.T) {
 	close(ready)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
-	go func() { defer close(done); u.run(ctx, ready) }()
+	go func() { defer close(done); u.run(ctx, ready, ready) }()
 	for u.state().Phase != updLatest {
 		time.Sleep(time.Millisecond)
 	}

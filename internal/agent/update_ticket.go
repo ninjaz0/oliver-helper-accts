@@ -349,17 +349,55 @@ func isUpdateMethod(method string) bool {
 	return method == "prepare_update" || method == "set_update_lock"
 }
 
+// updateLockLease is how long a lock lasts without the shell that asked for it.
+// The shell decides anew all the time. Nothing stays locked because it ended.
+const updateLockLease = time.Minute
+
+// expireUpdateLock ends a lock whose shell has disappeared.
+func (c *Core) expireUpdateLock() {
+	c.lifeMu.Lock()
+	over := c.updateLocked && time.Now().After(c.updateLockEnds)
+	c.lifeMu.Unlock()
+	if !over {
+		return
+	}
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	if _, err := c.setUpdateLock(json.RawMessage(`{"locked":false}`)); err != nil {
+		c.mu.Lock()
+		c.lastError = oauth.SanitizeError(err)
+		c.mu.Unlock()
+	}
+}
+
+// hostedLoginLeft reports that a login which has to go is still installed, or
+// that taking it back was interrupted. Called with lifeMu held.
+func (c *Core) hostedLoginLeft(d *Daemon) bool {
+	if d == nil || c.invalidLife || len(c.life.Conflicts) > 0 {
+		return false
+	}
+	st := d.CurrentState()
+	return c.life.Op != nil || st.GrantID != "" && !st.OfflineWiped && !st.ReturnWiped
+}
+
 // setUpdateLock takes the hosted login back while this program is too old, and
-// goes on with it afterwards. What the person chose stays as it is. Requires
-// s.opMu.
+// goes on with it afterwards. What the person chose stays as it is. The shell
+// repeats a lock to renew it, which also tries again what did not work before.
+// Requires s.opMu.
 func (c *Core) setUpdateLock(raw json.RawMessage) (any, error) {
 	var p struct{ Locked *bool }
 	if json.Unmarshal(raw, &p) != nil || p.Locked == nil {
 		return nil, errors.New("参数格式无效")
 	}
 	c.lifeMu.Lock()
-	changed := c.updateLocked != *p.Locked
+	c.mu.Lock()
+	d := c.daemon
+	c.mu.Unlock()
+	changed := c.updateLocked != *p.Locked || *p.Locked && c.hostedLoginLeft(d)
 	session := c.life.Intent == "session"
+	if *p.Locked {
+		c.updateLockEnds = time.Now().Add(updateLockLease)
+	}
 	c.lifeMu.Unlock()
 	var err error
 	switch {
@@ -368,11 +406,11 @@ func (c *Core) setUpdateLock(raw json.RawMessage) (any, error) {
 		c.stopDaemonLocked()
 		c.lifeMu.Lock()
 		c.mu.Lock()
-		d := c.daemon
+		d = c.daemon
 		c.connectionState = "disconnected"
 		c.mu.Unlock()
 		c.updateLocked = true
-		if !c.invalidLife {
+		if c.hostedLoginLeft(d) {
 			err = c.cleanup(d, true)
 		}
 		c.lifeMu.Unlock()

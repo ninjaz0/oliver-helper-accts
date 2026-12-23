@@ -33,18 +33,31 @@ var serviceTries = []time.Duration{15 * time.Second, 20 * time.Second, 25 * time
 
 var errServiceStart = errors.New("后台没有启动，请在设置中重新开启后台托管")
 
-// startService registers the service if necessary and does not believe it before
+// startService brings the service up, and forgets that it was missing once it
+// runs or the person has turned it off.
+func (h *macHost) startService(ctx context.Context) error {
+	err := h.tryService(ctx)
+	if err == nil {
+		err = agent.KeepService(h.dir, false)
+	}
+	return err
+}
+
+// tryService registers the service if necessary and does not believe it before
 // the program of this very build answers. After a replacement that takes about
 // twelve seconds. The login that an update left is good for longer.
-func (h *macHost) startService(ctx context.Context) error {
+func (h *macHost) tryService(ctx context.Context) error {
 	for try := 0; ; try++ {
+		if h.service.status() == "requiresApproval" {
+			return nil // The person has turned it off. Only they may turn it on.
+		}
 		if h.service.status() != "enabled" {
 			if err := h.service.register(); err != nil {
 				return err
 			}
 		}
 		if h.service.status() == "requiresApproval" {
-			return nil // The person has turned it off. Only they may turn it on.
+			return nil
 		}
 		if err := h.awaitService(ctx, serviceTries[try]); err == nil {
 			return nil
@@ -63,6 +76,10 @@ func (h *macHost) startService(ctx context.Context) error {
 // forgetService unregisters the service and waits for the end of its process,
 // which may take a login back first. The next one could not begin before.
 func (h *macHost) forgetService(ctx context.Context) error {
+	// A power cut must not leave a login without its service.
+	if err := agent.KeepService(h.dir, true); err != nil {
+		return err
+	}
 	h.detach()
 	if err := h.service.forget(); err != nil {
 		return err
@@ -185,18 +202,23 @@ func (h *macHost) describeRepair(bg *backgroundState, status string) {
 	}
 }
 
-func (h *macHost) resumeAfterUpdate(service bool) { h.restore = service }
+// works: some helper has read the state on disk. Whether the system starts the
+// service is another question, an older program would have the same trouble.
+func (h *macHost) works() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.snap.Lifecycle.Phase == "incompatible" {
+		return errors.New(missingAgent)
+	}
+	return nil
+}
 
 // afterUpdate brings back what the last program was doing. The ticket that it
 // left lets hosting go on without a word to ChatGPT, but not for long.
 func (h *macHost) afterUpdate(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, 100*time.Second)
 	defer cancel()
-	if h.restore {
-		h.restore = false
-		if h.service.status() == "requiresApproval" {
-			return
-		}
+	if agent.ServicePending(h.dir) {
 		if err := h.startService(ctx); err != nil {
 			_ = agent.ProcessLog(h.dir, "desktop").Line("WARN", "service", "after the update "+err.Error())
 			h.restoreFailed = true
@@ -234,6 +256,7 @@ func (h *macHost) handOver(ctx context.Context, r agent.UpdateRecord, force bool
 		return agent.ErrCoreNotReady
 	}
 	enabled := h.service.status() == "enabled"
+	r.CoreWorked = h.works() == nil
 	if h.client != nil && !slices.Contains(h.client.hello.SupportedMethods, "prepare_update") {
 		// A service of an earlier version cannot leave a login in place.
 		if !force && !h.replaceable() {
@@ -242,7 +265,6 @@ func (h *macHost) handOver(ctx context.Context, r agent.UpdateRecord, force bool
 		if !enabled {
 			return errUpgradeHelper
 		}
-		r.RestoreService = true
 	} else if h.client != nil {
 		if h.client.hello.HostMode == "session" && !h.ownsSession() {
 			return errHandoff
@@ -255,17 +277,16 @@ func (h *macHost) handOver(ctx context.Context, r agent.UpdateRecord, force bool
 			}
 			return err
 		}
-		r.RestoreService = enabled && h.client.hello.HostMode == "background"
-	} else {
-		r.RestoreService = enabled
 	}
 	fail := func(err error) error {
 		_ = agent.ClearUpdateRecord(h.dir)
-		h.restore = r.RestoreService
 		h.afterUpdate(context.WithoutCancel(ctx))
 		return err
 	}
 	if enabled {
+		if err := agent.KeepService(h.dir, true); err != nil {
+			return fail(err)
+		}
 		if err := h.service.forget(); err != nil {
 			return fail(err)
 		}
@@ -284,7 +305,6 @@ func (h *macHost) handOver(ctx context.Context, r agent.UpdateRecord, force bool
 	if err := r.Save(h.dir); err != nil {
 		return fail(err)
 	}
-	h.restore = r.RestoreService
 	return nil
 }
 

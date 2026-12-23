@@ -895,7 +895,7 @@ function renderGeneral(snap, v) {
     const off = ro || !!S.busy || checking, end = [];
     // It goes on by itself, so a click only spares some waiting.
     if (!updating && u.canSelfUpdate) end.push(btn({ label: failed ? '重试' : '立即更新', variant: 'primary', size: 'sm', fkey: failed ? 'upd:retry' : 'upd:apply', disabled: off, onClick: applyUpdate }));
-    if (!updating && u.downloadUrl && (blocked || u.locked)) {
+    if (!updating && u.downloadUrl && (failed || blocked || u.locked)) {
       end.push(btn({ label: '下载安装包', variant: 'secondary', size: 'sm', fkey: 'upd:download',
         onClick: () => call('open_external', { url: u.downloadUrl }).catch((e) => notices.error(e.message)) }));
     }

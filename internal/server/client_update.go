@@ -89,8 +89,44 @@ type checkedRelease struct {
 	info    os.FileInfo
 	raw     []byte
 	release *update.Release
-	files   time.Time // when all of its files were last found complete
+	files   time.Time              // when all of its files were last read and found complete
+	seen    map[string]os.FileInfo // what they looked like then
 	err     error
+}
+
+// same reports that a file is the one that was looked at before.
+func same(a, b os.FileInfo) bool {
+	return a != nil && b != nil && os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+}
+
+// complete reads all files of a release again every ten minutes, and at once
+// when one of them has changed or is gone: nobody may be sent away for a release
+// that cannot be downloaded.
+func (c *checkedRelease) complete(root *os.Root) error {
+	fresh := c.seen != nil && time.Since(c.files) <= 10*time.Minute
+	objects := c.release.Objects()
+	for _, o := range objects {
+		if !fresh {
+			break
+		}
+		fi, err := root.Lstat(o.Name)
+		fresh = err == nil && same(c.seen[o.Name], fi)
+	}
+	if fresh {
+		return nil
+	}
+	c.files, c.seen = time.Now(), map[string]os.FileInfo{}
+	for _, o := range objects {
+		err := checkObject(root, o)
+		if err == nil {
+			c.seen[o.Name], err = root.Lstat(o.Name)
+		}
+		if err != nil {
+			c.seen = nil
+			return fmt.Errorf("发布文件 %s: %w", o.Name, err)
+		}
+	}
+	return nil
 }
 
 var errNoSigned = errors.New("没有这个版本的签名文件")
@@ -122,7 +158,7 @@ func (s *Server) signedRelease(build int) ([]byte, *update.Release, error) {
 		s.signed.known = map[int]checkedRelease{}
 	}
 	c, ok := s.signed.known[build]
-	if !ok || !os.SameFile(c.info, info) || c.info.Size() != info.Size() || !c.info.ModTime().Equal(info.ModTime()) {
+	if !ok || !same(c.info, info) {
 		c = checkedRelease{info: info}
 		c.raw, c.err = io.ReadAll(io.LimitReader(f, update.MaxReleaseBytes+1))
 		if c.err == nil {
@@ -132,14 +168,10 @@ func (s *Server) signedRelease(build int) ([]byte, *update.Release, error) {
 			c.err = fmt.Errorf("文件名与构建号 %d 不符", c.release.Build)
 		}
 	}
-	if c.err == nil && time.Since(c.files) > 10*time.Minute {
-		c.files = time.Now()
-		for _, o := range c.release.Objects() {
-			if err := checkObject(root, o); err != nil {
-				c.files = time.Time{}
-				s.signed.known[build] = c
-				return nil, nil, fmt.Errorf("发布文件 %s: %w", o.Name, err)
-			}
+	if c.err == nil {
+		if err := c.complete(root); err != nil {
+			s.signed.known[build] = c
+			return nil, nil, err
 		}
 	}
 	s.signed.known[build] = c
@@ -214,9 +246,9 @@ type clientPolicy struct {
 }
 
 // policyFor returns what the computers of a user have to run, and since when.
-// runs is the build that asks. A release that this server cannot deliver is
-// never asked for.
-func (s *Server) policyFor(tenant string, runs int) (clientPolicy, int64) {
+// runs is the build that asks. A release that this server cannot deliver, or
+// that has nothing for the system of that computer, is never asked for.
+func (s *Server) policyFor(tenant string, runs int, platform string) (clientPolicy, int64) {
 	c, err := s.store.ClientUpdates()
 	if err != nil {
 		return clientPolicy{}, 0
@@ -230,16 +262,38 @@ func (s *Server) policyFor(tenant string, runs int) (clientPolicy, int64) {
 	if build == 0 {
 		return none, 0
 	}
-	if _, _, err := s.signedRelease(build); err != nil {
+	_, release, err := s.signedRelease(build)
+	if err == nil && !offers(release, platform) {
+		return none, 0
+	}
+	if err != nil {
 		s.errors.Record(context.Background(), "error", "client_update", "正在推送的客户端版本不可用", map[string]string{"build": strconv.Itoa(build)})
 		return none, 0
 	}
 	return clientPolicy{build, true, int(updateSpread / time.Second), none.Beta}, since
 }
 
+// offers reports whether a computer can take a release. One that does not say
+// what it is gets the answer for everybody and finds out by itself.
+func offers(r *update.Release, platform string) bool {
+	goos, arch, ok := strings.Cut(platform, "-")
+	return !ok || r.Files(goos, arch) != nil
+}
+
 func (s *Server) handleReleasePolicy(w http.ResponseWriter, r *http.Request) {
-	p, _ := s.policyFor("", clientBuild(r))
+	p, _ := s.policyFor("", clientBuild(r), clientPlatform(r))
 	w.Header().Set("Cache-Control", "no-cache")
+	writeJSON(w, http.StatusOK, p)
+}
+
+// handleUpdatePolicy is the same for a computer that is signed in. It asks right
+// before it installs something.
+func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request) {
+	dev, _, ok := s.requireDevice(w, r)
+	if !ok {
+		return
+	}
+	p, _ := s.policyFor(dev.TenantID, clientBuild(r), clientPlatform(r))
 	writeJSON(w, http.StatusOK, p)
 }
 
@@ -256,7 +310,7 @@ func (s *Server) refuseOutdated(w http.ResponseWriter, r *http.Request, tenant, 
 		writeErr(w, http.StatusUpgradeRequired, legacyRefused)
 		return true
 	}
-	if device == "" || !s.outdated(tenant, device, build, updateConnect) {
+	if device == "" || !s.outdated(tenant, device, build, clientPlatform(r), updateConnect) {
 		return false
 	}
 	writeErr(w, http.StatusUpgradeRequired, updateRequired)
@@ -265,8 +319,11 @@ func (s *Server) refuseOutdated(w http.ResponseWriter, r *http.Request, tenant, 
 
 // outdated reports that a computer may not host with a build, once the release
 // has been required for a time. Where the release did not work, it may.
-func (s *Server) outdated(tenant, device string, build int, grace time.Duration) bool {
-	p, since := s.policyFor(tenant, build)
+func (s *Server) outdated(tenant, device string, build int, platform string, grace time.Duration) bool {
+	if platform == "" {
+		return false // Nobody knows whether there is anything for it.
+	}
+	p, since := s.policyFor(tenant, build, platform)
 	if !p.Required || build >= p.Build || s.store.Now().Unix() < since+int64(grace/time.Second) {
 		return false
 	}
@@ -299,7 +356,7 @@ func (s *Server) EndOutdatedClients() {
 			continue
 		}
 		legacy := d.Build == 0 && c.BlockLegacy
-		if legacy || d.Build > 0 && s.outdated(d.TenantID, id, d.Build, updateDeadline) {
+		if legacy || d.Build > 0 && s.outdated(d.TenantID, id, d.Build, d.Platform, updateDeadline) {
 			s.hub.DisconnectWithCode(id, websocket.StatusTryAgainLater, "client update required", nil)
 		}
 	}
@@ -412,8 +469,17 @@ func (s *Server) handleClientUpdates(w http.ResponseWriter, r *http.Request, _ a
 		Target int    `json:"target,omitempty"`
 	}
 	rows, counts := make([]row, 0, len(devices)), map[string]int{}
+	releases := map[int]*update.Release{}
+	for _, build := range []int{c.All, c.Test} {
+		if _, r, err := s.signedRelease(build); err == nil {
+			releases[build] = r
+		}
+	}
 	for _, d := range devices {
 		target, _ := c.Target(d.Insider)
+		if r := releases[target]; r != nil && !offers(r, d.Platform) {
+			target = 0
+		}
 		v := row{ClientOverviewRow: d, Status: "current", Target: target}
 		switch {
 		case !d.UpdatesItself:
