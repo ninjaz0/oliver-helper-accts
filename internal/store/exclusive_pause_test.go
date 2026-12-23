@@ -371,3 +371,37 @@ func TestAnswerAboutTheCardOfBefore(t *testing.T) {
 		t.Fatalf("%+v, %+v", a, o)
 	}
 }
+
+func TestOwnQuotaBelongsToCurrentHolder(t *testing.T) {
+	q := QuotaSnapshot{HasPrimaryWindow: true, PrimaryWindowSeconds: 18000, PrimaryUsedPercent: 50, HasSecondaryWindow: true, SecondaryWindowSeconds: 604800}
+	for name, change := range map[string]func(*pauseWorld) error{
+		"resold":     func(w *pauseWorld) error { w.resell(w.user("bob", "")); return nil },
+		"same buyer": func(w *pauseWorld) error { w.resell(w.owner); return nil },
+		"suspended":  func(w *pauseWorld) error { return w.status("suspended") },
+		"signed out": func(w *pauseWorld) error { return w.st.LogoutDevice(w.laptop) },
+		"lost":       func(w *pauseWorld) error { return w.st.LoseDeviceLogin(w.owner, w.laptop, w.card, 1) },
+		"corrected": func(w *pauseWorld) error {
+			_, err := w.st.ConfirmFault(w.own(w.laptop), "plan")
+			exclusiveOK(w.t, err)
+			return w.st.EditExclusive(w.card, ExclusiveEdit{Plan: "pro"}, "platform")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newPauseWorld(t, ClientLoginOn, true)
+			l := w.own(w.laptop)
+			exclusiveOK(t, w.st.SaveOwnQuota(l, q, ""))
+			if a := w.read(); !a.hasSample || a.readMs != w.now.UnixMilli() {
+				t.Fatal("missing current sample")
+			}
+			exclusiveOK(t, change(w))
+			before := w.read()
+			w.now = w.now.Add(time.Second)
+			for _, problem := range []string{"", "failed"} {
+				exclusiveOK(t, w.st.SaveOwnQuota(l, q, problem))
+				if a := w.read(); a.hasSample != before.hasSample || a.AutoCandidate != before.AutoCandidate || a.QuotaError != before.QuotaError || a.readMs != before.readMs || a.dueAt != before.dueAt || a.checkedAt != before.checkedAt {
+					t.Fatal("stale reading changed quota state")
+				}
+			}
+		})
+	}
+}

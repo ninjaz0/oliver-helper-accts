@@ -1075,21 +1075,28 @@ func (s *Store) OwnLogins(card string) ([]OwnLogin, error) {
 
 // SaveOwnQuota stores a reading that the server made with a computer's login.
 func (s *Store) SaveOwnQuota(l OwnLogin, q QuotaSnapshot, problem string) error {
-	now := s.Now().Unix()
-	windows, reason := exclusiveWindows(l.Plan, q, now)
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	a, err := scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=?`, l.CardID), now)
+	now := s.Now().Unix()
+	// A late reading must not cross a change of holder or plan.
+	a, err := scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=? AND tenant_id=? AND plan_type=?
+ AND EXISTS(SELECT 1 FROM exclusive_logins WHERE id=? AND device_id=? AND card_id=exclusive_accounts.id
+ AND tenant_id=exclusive_accounts.tenant_id AND state='active' AND NOT `+loginOverSQL+`)`, l.CardID, l.TenantID, l.Plan, l.ID, l.DeviceID, now), now)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	if a.Status == "expired" || a.outdated(s.readTime(q)) {
+	readAt := s.readTime(q)
+	if a.outdated(readAt) {
 		return nil
 	}
-	if err = a.saveReadingTx(tx, windows, cmp.Or(problem, reason), s.readTime(q), now); err != nil {
+	windows, reason := exclusiveWindows(l.Plan, q, now)
+	if err = a.saveReadingTx(tx, windows, cmp.Or(problem, reason), readAt, now); err != nil {
 		return err
 	}
 	return tx.Commit()
