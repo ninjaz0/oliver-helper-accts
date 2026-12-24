@@ -993,7 +993,7 @@ function exclusiveCustomer() {
       planType: 'plus', endsAt: new Date(Date.now() + 86400000).toISOString() })) };
 }
 
-test('the newest snapshot wins when a visibility refresh joins an exclusive read-back', async () => {
+test('coming back during an exclusive read-back waits for it instead of asking twice', async () => {
   const state = exclusiveCustomer();
   await openPortal(state);
   const reading = Promise.withResolvers(), resume = Promise.withResolvers();
@@ -1009,7 +1009,7 @@ test('the newest snapshot wins when a visibility refresh joins an exclusive read
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
   resume.resolve();
   await page.waitForSelector('#portal-content[aria-busy=false]');
-  assert.equal(reads, 2);
+  assert.equal(reads, 1);
   assert.equal(await toggle.isChecked(), false);
 });
 
@@ -1206,6 +1206,52 @@ test('refresh on usage reloads the report without opening a shop view', async ()
   await refreshed;
   assert.equal(count(), before + 1);
   assert.equal(await page.locator('#portal-usage').isVisible(), true);
+});
+
+test('coming back to the portal after a while says nothing unless the server really stays away', async () => {
+  await page.clock.install();
+  await page.addInitScript(() => { window.away = false; Object.defineProperty(document, 'hidden', { get: () => away }); });
+  await openPortal(customer());
+  const show = away => page.evaluate((away) => { window.away = away; document.dispatchEvent(new Event('visibilitychange')); }, away);
+  const said = () => page.locator('#sync-warning').evaluate(el => el.hidden ? '' : el.textContent);
+  let answers = [], reads = 0;
+  await page.route('https://motion.test/api/state', async (route) => {
+    reads++;
+    if (answers.shift() === 'fail') return route.abort();
+    return route.fulfill({ json: { ...customer(), serverTime: new Date(Date.now() + 36e5).toISOString() } });
+  });
+  const read = async n => { for (let i = 0; reads < n; i++) { assert.ok(i < 400, `read ${n} was not asked for`); await new Promise(resolve => setTimeout(resolve, 10)); } await page.evaluate(() => fetch('/api/invite').catch(() => {})); };
+  await show(true); await page.clock.runFor(300000);
+  assert.deepEqual([reads, await said()], [0, '']);
+  answers = ['fail', 'ok'];
+  await show(false); await read(1); assert.equal(await said(), '');
+  await page.clock.runFor(8000); await read(2); assert.equal(await said(), '');
+  await show(true); await page.clock.runFor(300000); answers = ['fail', 'fail', 'ok'];
+  await show(false); await read(3); assert.equal(await said(), '');
+  await page.clock.runFor(8000); await read(4);
+  await page.locator('#sync-warning').getByText('正在自动重试').waitFor();
+  await page.clock.runFor(8000); await read(5);
+  await page.locator('#sync-warning').waitFor({ state: 'hidden' });
+});
+
+test('the page of addresses counts failures in a row, also while somebody has text selected', async () => {
+  const said = await page.evaluate(async () => {
+    const { createIPAdmin } = await import('/admin/ip.js'), { api } = await import('/api.js');
+    let poll, down = false;
+    window.setInterval = (fn) => { poll = fn; return 1; };
+    api.ipOverview = async () => {
+      if (down) throw Object.assign(Error('连不上'), { status: 0 });
+      return { serverTime: '2026-12-24T00:00:00Z', computers: [], rules: { region: 'off', score: 'off', countries: [], line: 60 }, used: 0, quota: 1, geo: null };
+    };
+    const ip = createIPAdmin({ workspace: root, snapshot: () => ({ devices: [], tenants: [] }), egress: { close() {} }, preserveView: fn => fn(), onHead() {}, redraw() {} });
+    const flush = () => new Promise(resolve => setTimeout(resolve, 10));
+    ip.show(); await flush();
+    getSelection().selectAllChildren(root.querySelector('.empty__title'));
+    const out = [getSelection().isCollapsed];
+    for (const fails of [true, false, true, true, false]) { down = fails; poll(); await flush(); out.push(root.querySelector('#ip-notes').textContent.slice(0, 3)); }
+    return out;
+  });
+  assert.deepEqual(said, [false, '', '', '', '连不上', '']);
 });
 
 test('an administrator previewing an empty customer stays on services', async () => {

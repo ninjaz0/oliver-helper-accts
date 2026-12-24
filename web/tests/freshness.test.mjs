@@ -30,10 +30,13 @@ test('countdown uses calibrated time, never rounds down to zero and marks uncert
 test('stale, disconnected, uninitialized and recovered snapshots have distinct feedback', () => {
   assert.match(snapshotFreshness({}, now).badge, /尚未同步/);
   assert.match(snapshotFreshness({ lastSyncedAt: now - 24000 }, now).badge, /过期/);
-  assert.match(snapshotFreshness({ lastSyncedAt: now, offline: true }, now).banner, /网络已断开，正在自动重试/);
+  assert.match(snapshotFreshness({ lastSyncedAt: now, offline: true, consecutiveFailures: 2 }, now).banner, /网络已断开，正在自动重试/);
   assert.match(snapshotFreshness({ lastSyncedAt: now, consecutiveFailures: 2 }, now).banner, /连不上服务器，正在自动重试.*的内容/);
   assert.equal(snapshotFreshness({ lastSyncedAt: now, stale: true, consecutiveFailures: 1 }, now).banner, '', 'one failed read is retried quietly');
+  assert.equal(snapshotFreshness({ lastSyncedAt: now, stale: true, offline: true, consecutiveFailures: 1 }, now).banner, '');
   assert.equal(snapshotFreshness({ lastSyncedAt: now }, now).banner, '');
+  assert.equal(snapshotFreshness({ lastSyncedAt: now - 300000, stale: true }, now).banner, '', 'age alone is no failure');
+  assert.match(snapshotFreshness({ lastSyncedAt: now, slow: true }, now).banner, /暂时连不上服务器/);
   assert.match(probeFreshness({ level: 'l3_responses', cached: true, checkedAt: '12:20' }), /L3.*缓存.*12:20/);
 });
 

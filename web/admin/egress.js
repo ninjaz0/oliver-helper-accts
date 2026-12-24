@@ -56,6 +56,7 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
   let okAt = 0;
   let serverAt = 0;
   let syncedAt = 0;
+  let missed = false;
   let reading;
   let paging;
 
@@ -137,6 +138,7 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
       syncClock(got.serverTime);
       if (got.problem) throw new Error(got.problem);
       okAt = now();
+      missed = false;
       const signedIn = new Set((got.devices || []).map((d) => d.id));
       Object.assign(m, { current: got, signedIn, asOf: got.serverTime, failed: '' });
       follow(got, manual);
@@ -144,7 +146,10 @@ export function createExitModel({ client = api, changed, denied = () => {}, now 
       if (mine !== epoch) return;
       if ([401, 403, 404, 409].includes(err.status)) return clearResults(err.message);
       trimHistory(m.history, serverNow());
-      Object.assign(m, { current: null, failed: err.message || '读取失败' });
+      // Without any answer the next poll is asked first, a moment later.
+      const quiet = poll && err.status === 0 && !missed;
+      missed = err.status === 0;
+      Object.assign(m, { current: null, failed: quiet ? m.failed : err.message || '读取失败' });
     } finally {
       if (mine === epoch) {
         reading = undefined;

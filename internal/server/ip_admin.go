@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"net/http"
 	"net/netip"
@@ -17,6 +18,7 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/cleanip"
 	"github.com/ninjaz0/oliver-helper-accts/internal/egressstore"
 	"github.com/ninjaz0/oliver-helper-accts/internal/ipwatch"
+	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
@@ -582,6 +584,56 @@ func ipCustomerLabel(value string) string {
 	return value
 }
 
+// ipQuality is what a user learns about the address of a computer of theirs. It
+// never has the address itself.
+type ipQuality struct {
+	Place string `json:"place,omitempty"`
+	Score *int   `json:"score,omitempty"`
+	Grade string `json:"grade,omitempty"`
+	Type  string `json:"type,omitempty"`
+	Low   bool   `json:"low,omitempty"`
+}
+
+func ipQualityOf(c *ipComputer, line int) ipQuality {
+	v := ipQuality{Place: ipCustomerLabel(ipPlaceText(c))}
+	if l := c.Lookup; l != nil {
+		v.Score, v.Grade, v.Type = l.Score, ipCustomerLabel(l.Grade), ipCustomerLabel(ipTypeName(l.Type))
+		v.Low = l.Score != nil && *l.Score < line
+	}
+	return v
+}
+
+// reporting tells whether c still reports. Without looks what the last one
+// found stays, so its age counts as well, by the clock that dates the samples.
+func (s *Server) reporting(c *ipComputer) bool {
+	return c != nil && c.Fresh && s.egress.store.Now().Sub(c.Seen) <= ipwatch.Gap+ipTick
+}
+
+// ipQualitiesOf returns that for the computers of a user that report now. It is
+// only to be looked at, so the page does without it if the rules are unreadable.
+func (s *Server) ipQualitiesOf(tenant string) map[string]ipQuality {
+	s.ip.mu.Lock()
+	now := s.ip.now // a look replaces it as a whole
+	s.ip.mu.Unlock()
+	var out map[string]ipQuality
+	line := 0
+	for id, c := range now {
+		if c.TenantID != tenant || !s.reporting(c) {
+			continue
+		}
+		if out == nil {
+			rules, err := s.store.IPRules()
+			if err != nil {
+				log.Printf("读取 IP 规则失败，首页不显示评分: %s", oauth.SanitizeError(err))
+				return nil
+			}
+			out, line = map[string]ipQuality{}, rules.Line
+		}
+		out[id] = ipQualityOf(c, line)
+	}
+	return out
+}
+
 // addAgentIP tells a client about its address. Clients that know nothing of
 // this leave it alone.
 func (s *Server) addAgentIP(resp map[string]any, r *http.Request, dev store.Device) error {
@@ -595,13 +647,8 @@ func (s *Server) addAgentIP(resp map[string]any, r *http.Request, dev store.Devi
 	if err != nil {
 		return err
 	}
-	if c != nil && c.Fresh {
-		v := map[string]any{"place": ipCustomerLabel(ipPlaceText(c))}
-		if l := c.Lookup; l != nil {
-			v["score"], v["grade"], v["type"] = l.Score, ipCustomerLabel(l.Grade), ipCustomerLabel(ipTypeName(l.Type))
-			v["low"] = l.Score != nil && *l.Score < rules.Line
-		}
-		resp["ip"] = v
+	if s.reporting(c) {
+		resp["ip"] = ipQualityOf(c, rules.Line)
 	}
 	held, err := s.store.IPHoldsOf(dev.ID)
 	if err != nil || len(held) == 0 {

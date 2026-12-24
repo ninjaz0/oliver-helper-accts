@@ -1063,6 +1063,10 @@ func TestAddressesStayWithAdministrators(t *testing.T) {
 	if strings.Contains(string(raw), ipUS) {
 		t.Fatal("the portal has the address")
 	}
+	q := state["ipQuality"].(map[string]any)
+	if got := q[d.id].(map[string]any); len(q) != 1 || got["score"] != 41.0 || got["low"] != true || got["type"] != "机房" || got["place"] != "美国 Mountain View" {
+		t.Fatal(q)
+	}
 	p := state["ipPaused"].(map[string]any)[d.id].(map[string]any)
 	if p["text"] != "当前 IP 评分 41，低于 60。换个 IP后自动恢复" && p["text"] != "当前 IP 评分 41，低于 60。换 IP 后自动恢复" || p["restart"] != true || p["canContinue"] != true ||
 		p["title"] != "IP 评分 41，低于 60" || p["notice"] != "继续使用后，如果账号被封，不补发、不退款。" {
@@ -1071,6 +1075,10 @@ func TestAddressesStayWithAdministrators(t *testing.T) {
 	other := e.computer("other")
 	body, _ := json.Marshal(map[string]any{"deviceId": d.id, "cardId": d.card, "heldAt": p["heldAt"]})
 	e.user(other, "POST", "/api/ip/continue", string(body), 404)
+	e.run(5 * time.Second)
+	if q, _ := e.user(other, "GET", "/api/state", "", 200)["ipQuality"].(map[string]any); len(q) != 1 || q[other.id] == nil {
+		t.Fatal("the computers of others are shown", q)
+	}
 	e.want(d, "score")
 	e.user(d, "POST", "/api/ip/continue", string(body), 200)
 	e.want(d, "")
@@ -1079,6 +1087,51 @@ func TestAddressesStayWithAdministrators(t *testing.T) {
 	}
 	if out := e.admin("GET", "/api/admin/ip/overview", "", 200); !strings.Contains(fmt.Sprint(out["computers"]), ipUS) {
 		t.Fatal("the console has no address")
+	}
+}
+
+// What the portal says about an address is only for now, and never keeps the
+// page from being shown.
+func TestPortalQualityIsCurrentAndOptional(t *testing.T) {
+	t.Parallel()
+	e := newIPEnv(t)
+	d := e.computer("one")
+	d.ip = ipUS
+	e.src.score = map[string]int{ipUS: 83}
+	e.run(3 * time.Minute)
+	shown := func() bool {
+		t.Helper()
+		_, ok := e.user(d, "GET", "/api/state", "", 200)["ipQuality"]
+		return ok
+	}
+	if !shown() {
+		t.Fatal("nothing is shown")
+	}
+	db, err := sql.Open("sqlite", e.main+"?_pragma=busy_timeout(5000)")
+	e.must(err)
+	defer db.Close()
+	var rules sql.NullString
+	if err := db.QueryRow(`SELECT value FROM meta WHERE key='ip_rules'`).Scan(&rules); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`INSERT INTO meta(key,value) VALUES('ip_rules','{') ON CONFLICT(key) DO UPDATE SET value=excluded.value`)
+	e.must(err)
+	if shown() {
+		t.Fatal("shown without rules")
+	}
+	if rules.Valid {
+		_, err = db.Exec(`UPDATE meta SET value=? WHERE key='ip_rules'`, rules.String)
+	} else {
+		_, err = db.Exec(`DELETE FROM meta WHERE key='ip_rules'`)
+	}
+	e.must(err)
+	if !shown() {
+		t.Fatal("not shown again")
+	}
+	// The looks stop, for example because the observations cannot be read.
+	e.clock.Add(time.Hour.Milliseconds())
+	if shown() {
+		t.Fatal("an hour old address is shown as the present one")
 	}
 }
 
