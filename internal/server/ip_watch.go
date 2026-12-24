@@ -922,9 +922,14 @@ func (i *ipServer) wanted(now time.Time, rules store.IPRules, computers map[stri
 		if c.Lookup != nil {
 			age = now.Sub(c.Lookup.At)
 		}
+		// What a pause rests on has to be recent. A use that goes on is proven
+		// again a few times a day, or its answers would pile up.
+		stale := !c.confirmedScore(now)
+		if c.WaivedAt > 0 {
+			stale = !c.useFrom.IsZero() && (age > ipRecheckHeld || c.Lookup.At.Before(c.useFrom) || c.Lookup.At.Unix() <= c.WaivedAt)
+		}
 		switch {
-		case c.Score.Now == ipwatch.Hit && c.eligible() && c.Score.For >= i.cfg.Timing.Score && rules.Score == store.IPPause && c.heldFor(store.IPScore) == nil &&
-			(c.WaivedAt == 0 && !c.confirmedScore(now) || c.WaivedAt > 0 && !c.useFrom.IsZero() && !c.proven(now)):
+		case stale && !c.OwnLogin && c.Score.Now == ipwatch.Hit && c.eligible() && c.Score.For >= i.cfg.Timing.Score && rules.Score == store.IPPause && c.heldFor(store.IPScore) == nil:
 			w.rank = 0 // a pause, or what counts as one, waits for it
 		case c.heldFor(store.IPScore) != nil && age > ipRecheckHeld:
 			w.rank = 1
