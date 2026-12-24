@@ -40,7 +40,7 @@ func TestPauseBeforeTheLoginEndsTheWait(t *testing.T) {
 	e.want(d, "score")
 	e.run(time.Hour)
 	e.want(d, "score")
-	if n := len(e.src.calls); n != 1 {
+	if n := len(e.src.asked()); n != 1 {
 		t.Fatal("asked", n, "times about the address of a paused computer within an hour")
 	}
 	e.s.ip.mu.Lock()
@@ -68,7 +68,7 @@ func TestOneLookupForOneSignin(t *testing.T) {
 	e.s.nextIPLookup(t.Context())
 	e.src.during = nil
 	e.s.nextIPLookup(t.Context()) // it was told to, during the first one
-	if n := len(e.src.calls); n != 1 {
+	if n := len(e.src.asked()); n != 1 {
 		t.Fatal("asked", n, "times")
 	}
 }

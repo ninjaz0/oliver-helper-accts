@@ -124,8 +124,8 @@ func TestSigninQuestionIsPrivateAndEnds(t *testing.T) {
 	d.session = ""
 	e.src.score[ipUS] = 90
 	e.sample(d)
-	if got, _ := e.asksToSignIn(d, d.card); got != "" || len(e.src.calls) != 2 {
-		t.Fatal("refused for an old answer", got, e.src.calls)
+	if got, _ := e.asksToSignIn(d, d.card); got != "" || len(e.src.asked()) != 2 {
+		t.Fatal("refused for an old answer", got, e.src.asked())
 	}
 }
 

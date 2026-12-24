@@ -65,27 +65,41 @@ type ipDev struct {
 	ip               string // "" = it does not report
 }
 
+// fakeIPSource can be asked in the background, and may not even have answered
+// when a test looks at its calls. The other fields only change while nobody asks.
 type fakeIPSource struct {
 	score  map[string]int
 	iso    map[string]string
 	age    time.Duration
 	err    error
-	calls  []string
-	during func()
+	during func() // may block, so it runs without the lock
 	now    func() time.Time
 	off    bool
+
+	mu    sync.Mutex
+	calls []string
+}
+
+// asked lists the addresses it was asked for so far.
+func (f *fakeIPSource) asked() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.calls)
 }
 
 func (f *fakeIPSource) Ready() bool { return !f.off }
 func (f *fakeIPSource) Check(_ context.Context, a netip.Addr) (egressstore.Lookup, error) {
+	f.mu.Lock()
 	f.calls = append(f.calls, a.String())
+	n := len(f.calls)
+	f.mu.Unlock()
 	if f.during != nil {
 		f.during()
 	}
 	if f.err != nil {
 		return egressstore.Lookup{}, f.err
 	}
-	l := egressstore.Lookup{Addr: a, Source: "test", Type: "IDC", ISO: f.iso[a.String()], DataAt: f.now().Add(-f.age), Raw: []byte(fmt.Sprintf(`{"ip":%q,"n":%d}`, a, len(f.calls)))}
+	l := egressstore.Lookup{Addr: a, Source: "test", Type: "IDC", ISO: f.iso[a.String()], DataAt: f.now().Add(-f.age), Raw: []byte(fmt.Sprintf(`{"ip":%q,"n":%d}`, a, n))}
 	if n, ok := f.score[a.String()]; ok {
 		l.Score, l.Grade = &n, "X"
 	}
@@ -436,7 +450,7 @@ func TestScoreRule(t *testing.T) {
 	e.want(d, "")
 	e.run(5 * time.Second)
 	e.want(d, "score")
-	if n := len(e.src.calls); n != 2 && n != 1 {
+	if n := len(e.src.asked()); n != 2 && n != 1 {
 		t.Fatal("asked", n)
 	}
 	e.run(7 * time.Minute)
@@ -926,33 +940,33 @@ func TestLookupsKeepWithinTheQuota(t *testing.T) {
 		off.ip = on.ip
 		e.run(3 * time.Minute)
 	}
-	if len(e.src.calls) != 8 {
-		t.Fatal(e.src.calls)
+	if len(e.src.asked()) != 8 {
+		t.Fatal(e.src.asked())
 	}
 	// From 80 percent on only computers that use an account.
 	next(off)
 	e.run(5 * time.Minute)
-	if len(e.src.calls) != 8 {
+	if len(e.src.asked()) != 8 {
 		t.Fatal("spent on a computer that uses nothing")
 	}
 	next(on)
 	e.run(3 * time.Minute)
 	next(on)
 	e.run(3 * time.Minute)
-	if len(e.src.calls) != 10 {
-		t.Fatal(e.src.calls)
+	if len(e.src.asked()) != 10 {
+		t.Fatal(e.src.asked())
 	}
 	next(on)
 	e.run(7 * time.Minute)
-	if len(e.src.calls) != 10 || e.s.ip.lookupState(e.now()) == "" {
-		t.Fatal("beyond the quota", e.src.calls, e.s.ip.lookupState(e.now()))
+	if len(e.src.asked()) != 10 || e.s.ip.lookupState(e.now()) == "" {
+		t.Fatal("beyond the quota", e.src.asked(), e.s.ip.lookupState(e.now()))
 	}
 	// One that was looked up before costs nothing.
 	on.ip = "8.8.8.21"
 	e.later(24 * time.Hour)
 	e.run(5 * time.Minute)
-	if got := e.src.calls[len(e.src.calls)-1]; len(e.src.calls) != 12 && len(e.src.calls) != 11 || got != "8.8.8.21" {
-		t.Fatal(e.src.calls)
+	if got := e.src.asked()[len(e.src.asked())-1]; len(e.src.asked()) != 12 && len(e.src.asked()) != 11 || got != "8.8.8.21" {
+		t.Fatal(e.src.asked())
 	}
 }
 
@@ -967,7 +981,7 @@ func TestUsedUpQuotaIsNotAskedAllTheTime(t *testing.T) {
 	var asked []time.Time
 	for len(asked) < 5 {
 		e.run(5 * time.Second)
-		if len(e.src.calls) > len(asked) {
+		if len(e.src.asked()) > len(asked) {
 			asked = append(asked, e.now())
 		}
 		if e.now().Sub(append(asked, e.now())[0]) > 2*time.Hour {
@@ -997,8 +1011,8 @@ func TestPassingAddressesAreNotLookedUp(t *testing.T) {
 		d.ip = fmt.Sprintf("8.8.8.%d", 20+n)
 		e.run(110 * time.Second)
 	}
-	if len(e.src.calls) != 0 {
-		t.Fatal(e.src.calls)
+	if len(e.src.asked()) != 0 {
+		t.Fatal(e.src.asked())
 	}
 }
 
@@ -1034,7 +1048,7 @@ func TestFailedLookupsAreReported(t *testing.T) {
 	other.ip = ipUS2
 	e.run(70 * time.Minute)
 	e.want(low, "score")
-	if n := len(e.src.calls); n > 8 {
+	if n := len(e.src.asked()); n > 8 {
 		t.Fatal("asked", n)
 	}
 	if got := e.admin("GET", "/api/admin/ip/overview", "", 200)["lookups"]; got != nil {
@@ -1314,13 +1328,13 @@ func TestScoreIsOnItsWay(t *testing.T) {
 	waits("a new address", true, false)
 	e.run(105 * time.Second)
 	waits("due", true, true)
-	if len(e.src.calls) != 0 {
-		t.Fatal("asked too early", e.src.calls)
+	if len(e.src.asked()) != 0 {
+		t.Fatal("asked too early", e.src.asked())
 	}
 	e.run(20 * time.Second)
 	waits("answered", false, false)
-	if _, portal := look(); portal["score"] != 71.0 || len(e.src.calls) != 1 {
-		t.Fatal(portal, e.src.calls)
+	if _, portal := look(); portal["score"] != 71.0 || len(e.src.asked()) != 1 {
+		t.Fatal(portal, e.src.asked())
 	}
 	// Known to the service, but without a score: that is an answer as well.
 	d.ip = "8.8.4.4"
@@ -1381,8 +1395,8 @@ func TestLoginWaitsForTheScore(t *testing.T) {
 				t.Fatal("handed out before the score is known")
 			}
 			round(e)
-			if len(e.src.calls) != 1 {
-				t.Fatal("not asked at once", e.src.calls)
+			if len(e.src.asked()) != 1 {
+				t.Fatal("not asked at once", e.src.asked())
 			}
 			login, news := delivered(d)
 			if score > 60 {
@@ -1401,8 +1415,8 @@ func TestLoginWaitsForTheScore(t *testing.T) {
 			// Going on is a matter of one click, and nobody asks twice.
 			body, _ := json.Marshal(map[string]any{"deviceId": d.id, "cardId": d.card, "heldAt": p["heldAt"]})
 			e.user(d, "POST", "/api/ip/continue", string(body), 200)
-			if e.want(d, ""); e.s.holdBackIP(d.id, d.conn) || len(e.src.calls) != 1 {
-				t.Fatal("asks somebody who goes on", e.src.calls)
+			if e.want(d, ""); e.s.holdBackIP(d.id, d.conn) || len(e.src.asked()) != 1 {
+				t.Fatal("asks somebody who goes on", e.src.asked())
 			}
 		})
 	}
@@ -1425,8 +1439,8 @@ func TestLoginWaitsForTheScore(t *testing.T) {
 		if e.s.holdBackIP(d.id, d.conn) {
 			t.Fatal("waits while only observing")
 		}
-		if round(e); len(e.src.calls) != 0 {
-			t.Fatal("asked sooner while only observing", e.src.calls)
+		if round(e); len(e.src.asked()) != 0 {
+			t.Fatal("asked sooner while only observing", e.src.asked())
 		}
 	})
 	// Nothing about the service keeps the login from somebody who has paid.
@@ -1508,8 +1522,8 @@ func TestScoreOfAChangeWhileInUse(t *testing.T) {
 	e.run(3 * time.Minute)
 	d.ip = ipUS2
 	e.run(10 * time.Second)
-	if n := len(e.src.calls); n != 2 {
-		t.Fatal("not asked at once", e.src.calls)
+	if n := len(e.src.asked()); n != 2 {
+		t.Fatal("not asked at once", e.src.asked())
 	}
 	e.run(40 * time.Second)
 	e.want(d, "")
@@ -1639,8 +1653,8 @@ func TestIPCachedScoreNeedsAvailableSourceAndQuota(t *testing.T) {
 			e.src.score[ipUS] = 15
 			e.rules(store.IPObserve, store.IPPause)
 			e.run(40 * time.Second)
-			if len(e.src.calls) != 1 {
-				t.Fatal(e.src.calls)
+			if len(e.src.asked()) != 1 {
+				t.Fatal(e.src.asked())
 			}
 			disable(e)
 			e.run(2 * time.Minute)
@@ -1850,8 +1864,8 @@ func TestIPQueuedLookupsRespectQuotaThresholds(t *testing.T) {
 		}
 		e.run(125 * time.Second)
 		e.s.nextIPLookup(t.Context()) // the queue is still from before the first charge
-		if len(e.src.calls) != 1 {
-			t.Errorf("used=%d: made %d lookups across threshold", used, len(e.src.calls))
+		if len(e.src.asked()) != 1 {
+			t.Errorf("used=%d: made %d lookups across threshold", used, len(e.src.asked()))
 		}
 	}
 }

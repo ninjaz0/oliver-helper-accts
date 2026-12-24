@@ -40,6 +40,13 @@ func (e *ipEnv) asksToSignIn(d *ipDev, card string) (why string, took time.Durat
 	took = time.Since(from)
 	close(stop)
 	<-done
+	// Whatever is still asked ends before the test goes on, or with the test if
+	// there is no answer.
+	if ended := func() { lookups <- struct{}{} }; e.src.during == nil {
+		ended()
+	} else {
+		e.Cleanup(ended)
+	}
 	if !refused {
 		return "", took
 	}
@@ -143,8 +150,8 @@ func TestSigninWithALowScore(t *testing.T) {
 	if got, took := e.asksToSignIn(d, d.card); got != why || took > 4*time.Second {
 		t.Fatal(got, took)
 	}
-	if len(e.src.calls) != 1 {
-		t.Fatal("asked", e.src.calls)
+	if len(e.src.asked()) != 1 {
+		t.Fatal("asked", e.src.asked())
 	}
 	p := ask()
 	if p["signin"] != true || p["canContinue"] != true || p["cardId"] != d.card || p["title"] != "IP 评分 41，低于 60" ||
@@ -160,8 +167,8 @@ func TestSigninWithALowScore(t *testing.T) {
 	}
 	// A second try asks nobody again, and leaves the question on the page as it is.
 	fresh()
-	if got, _ := e.asksToSignIn(d, d.card); got != why || len(e.src.calls) != 1 || ask()["heldAt"] != p["heldAt"] {
-		t.Fatal(got, e.src.calls)
+	if got, _ := e.asksToSignIn(d, d.card); got != why || len(e.src.asked()) != 1 || ask()["heldAt"] != p["heldAt"] {
+		t.Fatal(got, e.src.asked())
 	}
 
 	answer := func(by *ipDev, change map[string]any, status int) {
@@ -268,8 +275,8 @@ func TestSigninWithoutAScore(t *testing.T) {
 			if got != "" || tc.slow != (took >= ipHoldBackWait) || took > ipHoldBackWait+3*time.Second {
 				t.Fatal(got, took)
 			}
-			if len(e.src.calls) > 1 {
-				t.Fatal("asked again and again", e.src.calls)
+			if len(e.src.asked()) > 1 {
+				t.Fatal("asked again and again", e.src.asked())
 			}
 		})
 	}
