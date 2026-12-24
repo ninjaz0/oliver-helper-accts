@@ -923,3 +923,27 @@ test('an administrator previewing an empty customer stays on services', async ()
   assert.equal(await page.locator('#portal-nav').isVisible(), false);
   assert.equal(await page.locator('[data-home-go=usage]').isVisible(), true);
 });
+
+test('a wallet read that settles a payment leaves usable bill filters if the next read fails', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const pending = { no: 't', amount: 100, status: 'pending', expiresAt: '2030-01-01' };
+    api.shop = async () => ({ products: [] });
+    api.orders = async () => ({ orders: [] });
+    let reads = 0;
+    api.wallet = async () => {
+      if (++reads > 2) throw Error('offline');
+      return { wallet: { cash: reads === 1 ? 0 : 100, bonus: 0 }, entries: [],
+        topups: [reads === 1 ? pending : { ...pending, status: 'paid' }] };
+    };
+    const shop = createShop({ root, toast() {}, now: () => 0 });
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    shop.show('wallet');
+    await flush();
+    shop.show('wallet');
+    await flush();
+    root.querySelector('[data-bills=topups]').click();
+    return [root.querySelector('.lead__sum').textContent, root.querySelector('.bill__note')?.textContent, !!root.querySelector('[data-check-topup]')];
+  });
+  assert.deepEqual(result, ['¥1.00', '已到账', false]);
+});

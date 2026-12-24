@@ -277,7 +277,6 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       onMoney(w.wallet);
       // The list holds the latest few, and may have been read before the payment was made.
       const current = w.topups.find(t => t.no === watching?.no) || (watching && newest?.t.no === watching.no ? newest.t : undefined);
-      if (current && settle(current)) return;
       const pending = t => t.status === 'pending' && Date.parse(t.expiresAt) > now();
       const open = current && (pending(current) || current.purchase?.status === 'waiting' && current.status === 'paid')
         ? current : w.topups.find(pending);
@@ -288,6 +287,8 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       bills.wallet = w.wallet;
       bills.open = open;
       drawBills();
+      // Settlement can start another read. Keep this complete snapshot if it fails.
+      if (current && settle(current)) return;
       if (wanted?.short && !data.paused) afterTopup = wanted;
       if (wanted?.short && $('#topup-amount') && !$('#topup-amount').value) $('#topup-amount').value = (Math.max(wanted.short, data.topupMin) / 100).toFixed(2);
       if (wanted?.short || wanted?.topup) $('#topup-amount')?.focus();
