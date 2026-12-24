@@ -814,6 +814,15 @@ func TestLocalQuitWaitsForCleanup(t *testing.T) {
 					if host.quits != 0 || got.(map[string]any)["pending"] != true {
 						t.Fatal("quit before local cleanup", got)
 					}
+					// They may leave all the same, without the same wait again.
+					tried := len(core.methods())
+					got, err = bcall(t, b, "quit_app", `{"choice":"quit","acceptPending":true,"expectedVersion":"v"}`)
+					if err != nil || host.quits != 1 || got.(map[string]any)["quitting"] != true || len(core.methods()) != tried {
+						t.Fatal("kept in the program", got, err)
+					}
+					if got.(map[string]any)["exit"].(agent.ExitStatus).LocalCleaned {
+						t.Fatal("claims a cleanup that failed")
+					}
 				} else if host.quits != 1 || got.(map[string]any)["quitting"] != true {
 					t.Fatal("did not quit after cleanup", got)
 				}
@@ -966,5 +975,21 @@ func TestUnconfirmedLoginSiteNeverFallsBackToCore(t *testing.T) {
 	b.fallback.Dir = t.TempDir()
 	if _, err := bcall(t, b, "submit_report", `{"kind":"error","category":"login","loginSite":"https://example.invalid"}`); err == nil || len(c.methods()) != 0 {
 		t.Fatal(err, c.methods())
+	}
+}
+
+func TestQuitAnywayRequiresCurrentVersion(t *testing.T) {
+	for _, before := range []string{"old", ""} {
+		b, core, host := newTestBridge(t)
+		b.core = hostingPeer{core}
+		host.bg.Kind = "session"
+		core.errs["prepare_shutdown"] = errors.New("cleanup pending")
+		if _, err := bcall(t, b, "quit_app", `{"choice":"quit","expectedVersion":"v"}`); err != nil {
+			t.Fatal(err)
+		}
+		_, err := bcall(t, b, "quit_app", `{"choice":"quit","expectedVersion":"`+before+`","acceptPending":true}`)
+		if err == nil || !strings.Contains(err.Error(), "重新确认") || host.quits != 0 {
+			t.Fatal("skipped cleanup for a different session", err)
+		}
 	}
 }

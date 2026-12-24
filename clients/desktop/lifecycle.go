@@ -122,7 +122,9 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 	if !valid {
 		return nil, errors.New("请重新确认退出方式")
 	}
-	if (p.Choice == "stop_and_quit" || p.Choice == "return_first") && (p.ExpectedVersion == "" || p.ExpectedVersion != s.Version) {
+	// Leaving a failed cleanup behind is only a choice for the same session.
+	confirm := p.Choice == "stop_and_quit" || p.Choice == "return_first" || p.Choice == "quit" && p.AcceptPending
+	if confirm && (p.ExpectedVersion == "" || p.ExpectedVersion != s.Version) {
 		return nil, errors.New("账号状态已变化，请刷新后重新确认退出方式")
 	}
 	if b.updates.busyUpdating() {
@@ -143,7 +145,9 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 	localCore := bg.Kind == "session" || bg.Kind == "embedded"
 	switch p.Choice {
 	case "quit":
-		if localCore && !s.View.Lifecycle.ReadOnly && (q.Confirm || s.Grant.GrantID != "" || s.Lifecycle.DesktopPhase != "") {
+		// After a cleanup that failed the person may leave all the same. The
+		// end of the program tries once more, and so does the next start.
+		if localCore && !p.AcceptPending && !s.View.Lifecycle.ReadOnly && (q.Confirm || s.Grant.GrantID != "" || s.Lifecycle.DesktopPhase != "") {
 			if _, err := b.core.Call(ctx, "prepare_shutdown", nil); err != nil {
 				return pending(agent.UserErrorText(err.Error()))
 			}
@@ -200,7 +204,7 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 			}
 		}
 	}
-	if localCore && (p.Choice == "quit" || p.Choice == "return_first") && !s.View.Lifecycle.ReadOnly {
+	if localCore && (p.Choice == "quit" && !p.AcceptPending || p.Choice == "return_first") && !s.View.Lifecycle.ReadOnly {
 		exit.LocalCleaned = true
 	}
 	b.host.quit()
