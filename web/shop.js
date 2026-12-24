@@ -335,19 +335,22 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       // Sending the same number again returns the order that exists, so a lost
       // reply can be settled without paying twice.
       const send = async () => { placed = await api.placeOrder({ ...body, parentId }); };
-      const result = await modal.runPending(send, { message: '正在付款…', async verify() {
+      const complete = () => {
+        toast(p.effect === 'exclusive_renew' ? '续费成功' : placed.status === 'queued' ? '付款成功，已进入队列' : '购买成功，请在客户端点「一键上号」', 'success');
+        go('orders');
+        refresh();
+      };
+      const result = await modal.runPending(send, { message: '正在付款…', async verify(task) {
         try {
           await send();
+          if (modal.isCurrent(task)) complete();
           return { adopted: true, committed: true };
         } catch (err) {
           return { adopted: err.status >= 400 && err.status < 500 && err.status !== 408, committed: false };
         }
       } });
-      if (result?.ok && placed) {
-        toast(p.effect === 'exclusive_renew' ? '续费成功' : placed.status === 'queued' ? '付款成功，已进入队列' : '购买成功，请在客户端点「一键上号」', 'success');
-        go('orders');
-        refresh();
-      } else if (['price_changed', 'insufficient_balance', 'sold_out', 'renewal_exists', 'not_renewable'].includes(result?.error?.code)) {
+      if (result?.ok && placed) complete();
+      else if (['price_changed', 'insufficient_balance', 'sold_out', 'renewal_exists', 'not_renewable'].includes(result?.error?.code)) {
         toast(result.error.message, 'error');
         modal.close();
         views[view]();
@@ -361,9 +364,10 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     let page = null, made;
     try { page = window.open('about:blank', '_blank'); } catch { /* the wallet shows a link */ }
     const send = async () => { made = await api.createTopup(body); };
-    const result = await modal.runPending(send, { message: '正在打开支付宝…', async verify() {
+    const result = await modal.runPending(send, { message: '正在打开支付宝…', async verify(task) {
       try {
         await send();
+        if (modal.isCurrent(task)) go('wallet', { payment: made.topup });
         return { adopted: true, committed: true };
       } catch (err) {
         return { adopted: err.status >= 400 && err.status < 500 && err.status !== 408, committed: false };
@@ -613,8 +617,8 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     /** Opens the renewal of this order. Paying still needs a click. */
     renew(order) { go('shop', { plan: order.plan, parent: order.id }); },
     reset() { session++; asked.clear(); this.hide(); orderNext = 0; seen.clear(); shop = undefined; orders = []; },
-    async reminders() {
-      try { return endingSoon(await ordersWith('active'), now()); } catch { return []; }
+    async reminders(task) {
+      try { return endingSoon(await ordersWith('active', task), now()); } catch { return []; }
     },
   };
 }

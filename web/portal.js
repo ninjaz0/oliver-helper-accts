@@ -288,6 +288,7 @@ function returnToLogin() {
   state.selectedTenantId = '';
   for (const id of ['toast-region', 'portal-tenant-select', 'portal-tenant-name', 'portal-tenant-meta',
     'preview-target', 'sync-warning', 'portal-boot-err-msg']) $('#' + id).replaceChildren();
+  reminderReads.abort();
   shop?.reset();
   view = 'service';
   delete state.firstPage;
@@ -576,10 +577,12 @@ async function startCustomer(snap) {
   delete state.invite; // somebody who is signed in needs none
   if (customer) await remind();
 }
+const reminderReads = createLatestRequest();
 async function remind() {
-  if (state.snap?.role === 'platform') return;
-  const epoch = state.epoch, soon = await shop.reminders();
-  if (epoch !== state.epoch) return;
+  if (!state.snap || state.snap.role === 'platform') return;
+  const task = reminderReads.next('renewal');
+  const soon = await shop.reminders(task);
+  if (!reminderReads.isCurrent(task)) return;
   state.soon = soon[0];
   if (!soon.length) { $('#shop-notice').hidden = true; return; }
   $('#shop-notice').innerHTML = `<div class="banner__body">${soon.length === 1 ? `${esc(soon[0].name)} 将于 ${esc(fmtDateTime(soon[0].endsAt))} 到期` : `${soon.length} 个独享服务将在 3 天内到期`}

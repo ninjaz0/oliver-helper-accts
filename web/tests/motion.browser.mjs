@@ -554,7 +554,7 @@ test('a renewal belongs to one shop load and cannot fall back to another account
 });
 
 // Run the real portal on the same offline routes as the component tests.
-async function openPortal(state, hash = '') {
+async function openPortal(state, hash = '', orders = []) {
   page.setDefaultTimeout(4000);
   const requests = [];
   await page.route('https://motion.test/index.html', route => route.fulfill({ path: new URL('../index.html', import.meta.url).pathname }));
@@ -566,7 +566,7 @@ async function openPortal(state, hash = '') {
       return route.fulfill({ json: { ...state, serverTime: new Date().toISOString() } });
     }
     const data = { '/api/usage/devices': { devices: [] }, '/api/usage/report': { by: 'device', summary: {}, breakdown: [], daily: [] },
-      '/api/shop/orders': { orders: [] }, '/api/auth/logout': {} };
+      '/api/shop/orders': { orders }, '/api/auth/logout': {} };
     return route.fulfill({ json: data[path] || {} });
   });
   await page.goto('https://motion.test/index.html' + hash);
@@ -683,4 +683,33 @@ test('the console remembers the successful method but drops all login fields on 
   await page.reload();
   await page.locator('#login-user').waitFor();
   assert.equal(await page.evaluate(() => document.activeElement.id), 'login-user');
+});
+
+test('a verified renewal removes the reminder and retries only the original payment', async () => {
+  const target = { id: 'first', status: 'active', effect: 'exclusive', name: '测试账号', plan: 'plus',
+    endsAt: new Date(Date.now() + 86400000).toISOString() };
+  const later = { ...target, id: 'later', endsAt: new Date(Date.now() + 7 * 86400000).toISOString() };
+  await openPortal(customer(), '', [later, target]);
+  const writes = [];
+  await page.route('https://motion.test/api/shop', route => route.fulfill({ json: {
+    products: [{ id: 'renew', effect: 'exclusive_renew', name: '续费', price: 100, plan: 'plus', days: 28 }],
+    wallet: { cash: 200, bonus: 0 } } }));
+  await page.route('https://motion.test/api/shop/orders', route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: { orders: [target, later] } });
+    writes.push(route.request().postDataJSON());
+    target.renewalId = 'done';
+    if (writes.length === 1) return route.fulfill({ status: 503, json: {} });
+    return route.fulfill({ json: { id: 'done', status: 'queued' } });
+  });
+  await page.locator('#shop-notice button').click();
+  await page.locator('#buy-parent').waitFor();
+  assert.equal(await page.locator('#buy-parent').inputValue(), 'first');
+  assert.equal(writes.length, 0);
+  await page.locator('[form=buy-form][type=submit]').click();
+  await page.locator('#portal-modal .modal__check').click();
+  await page.locator('#portal-modal').waitFor({ state: 'hidden' });
+  assert.equal(writes.length, 2);
+  assert.equal(writes[0].parentId, 'first');
+  assert.deepEqual(writes[0], writes[1]);
+  await page.locator('#shop-notice').waitFor({ state: 'hidden', timeout: 1500 });
 });
