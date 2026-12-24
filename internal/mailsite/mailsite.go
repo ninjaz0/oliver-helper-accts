@@ -372,6 +372,9 @@ func (v *Visitor) fill(ctx context.Context, p Page) (bool, error) {
 			if v.OTP == nil {
 				return false, errChanged
 			}
+			if p.Check != nil && !p.Check.Passed {
+				continue // it would be too old once somebody has clicked
+			}
 			var err error
 			if value, err = v.OTP(ctx); err != nil {
 				return true, nil // the next look tries again

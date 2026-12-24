@@ -206,6 +206,25 @@ func TestOldMailIsNotTaken(t *testing.T) {
 	}
 }
 
+// A two-step code is good for half a minute, and people take longer to click.
+func TestTwoStepCodeIsFilledInLast(t *testing.T) {
+	w := newScreen(t)
+	box := signin.Rect{W: 300, H: 65}
+	w.v.Job.Password, w.v.Job.Secret = "", ""
+	w.v.OTP = func(context.Context) (string, error) { return "654321", nil }
+	w.page.Fields, w.page.Empty = []string{"email", "otp"}, []string{"email", "otp"}
+	w.page.Check = &Check{Hole: box, Whole: true}
+	w.pass(50 * time.Second)
+	if !slices.Equal(w.acts, []string{"fill email a@example.test"}) || w.shown().Show != signin.ShowHole {
+		t.Fatal(w.acts, w.shown())
+	}
+	w.page.Check.Passed = true
+	w.pass(2 * time.Second)
+	if !slices.Equal(w.acts, []string{"fill email a@example.test", "fill otp 654321", "click submit"}) {
+		t.Fatal(w.acts)
+	}
+}
+
 // A time that is read wrong, or by the clock of another zone, must not make an
 // old mail a new one.
 func TestTimeOfAnotherKindIsNotTrusted(t *testing.T) {
