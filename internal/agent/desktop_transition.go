@@ -24,6 +24,7 @@ type desktopTransition struct {
 	firstLease  *leaseDelivery
 	asked       atomic.Bool   // An explicit account/hosting change by the user is running. Set with opMu held.
 	chosen      bool          // The user started the current stream and is waiting for its login.
+	waitRelease bool          // Retry can ask the app to quit, but cannot turn a pause into a stop.
 	waitConfirm *confirmation // Retains serverEndsAt while waiting_cleanup defers an offline timeout.
 	io          sync.Mutex
 	phase       string
@@ -277,7 +278,7 @@ func (c *Core) resumeDesktop(ctx context.Context) {
 		c.stopDaemonLocked()
 		c.lifeMu.Lock()
 		if phase == "waiting_cleanup" {
-			err = c.cleanup(c.daemon, retry)
+			err = c.cleanupFor(c.daemon, retry, t.waitRelease)
 			if t.phase == "waiting_cleanup" {
 				t.personal = slot
 			}

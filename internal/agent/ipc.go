@@ -914,6 +914,10 @@ func (c *Core) startStream(selected string) error {
 // offline-park.json before clearing auth.json (never destroying its RT).
 // Requires s.opMu to be held.
 func (c *Core) prepareShutdownLocked(interrupt bool) error {
+	return c.prepareShutdownFor(interrupt, false)
+}
+
+func (c *Core) prepareShutdownFor(interrupt, release bool) error {
 	c.lifeMu.Lock()
 	c.freezeUsage()
 	c.lifeMu.Unlock()
@@ -931,7 +935,7 @@ func (c *Core) prepareShutdownLocked(interrupt bool) error {
 	}
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
-	if err := c.cleanup(d, interrupt); err != nil {
+	if err := c.cleanupFor(d, interrupt, release); err != nil {
 		return err
 	}
 	if len(c.life.Conflicts) > 0 {
@@ -1434,7 +1438,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 				return result, errors.New("清理或归还尚未完成")
 			}
 		}
-		if err := c.clearChoice(); err != nil {
+		if err := c.clearChoice(true); err != nil {
 			return nil, err
 		}
 		return c.handleLogoutOrResetLocked(ctx, true)
@@ -1570,7 +1574,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		if (cur.Mode == store.GrantLease && cur.GrantID != "") || hasPending {
 			return nil, errors.New("当前为独占租约，请先归还以确保凭据不丢失")
 		}
-		if err := c.clearChoice(); err != nil {
+		if err := c.clearChoice(false); err != nil {
 			return nil, err
 		}
 		pausedRemote := true
@@ -1800,7 +1804,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		return snap, nil
 
 	case "reset_identity":
-		if err := c.clearChoice(); err != nil {
+		if err := c.clearChoice(true); err != nil {
 			return nil, err
 		}
 		return c.handleLogoutOrResetLocked(ctx, false)
@@ -2038,7 +2042,7 @@ func (c *Core) switchAccount(ctx context.Context, raw json.RawMessage) (any, err
 	}
 	// Atomically verify on actor that no Mode B lease arrived concurrently, stop running
 	// desktop apps, clear Mode A share state, write personal slot, and relaunch desktop apps.
-	if e := c.clearChoice(); e != nil {
+	if e := c.clearChoice(false); e != nil {
 		if errors.Is(e, errDesktopBusy) {
 			c.lifeMu.Lock()
 			c.desk.personal = p.ID

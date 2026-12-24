@@ -523,6 +523,7 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt, release bool) err
 		}
 		finish, err := c.enterDesktopLocked(context.Background(), "cleanup", interrupt)
 		if errors.Is(err, errDesktopBusy) {
+			c.desk.waitRelease = release
 			return c.saveLife()
 		}
 		if err != nil {
@@ -700,7 +701,7 @@ func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpS
 		}
 	} else {
 		toPark := auth
-		if !isProvenOwnedByGrant(m, auth, *st) && !(m.Mode == "share" && hasPlaceholder(auth)) {
+		if !isProvenOwnedByGrant(m, auth, *st) {
 			// The durable queue can be one rename ahead of the marker. Never
 			// use it to claim a different live login or replay an older version.
 			p := d.pendingUpload

@@ -94,7 +94,7 @@ func (c *Core) allowChange(method string) error {
 	}
 	return nil
 }
-func (c *Core) clearChoice() error {
+func (c *Core) clearChoice(release bool) error {
 	c.lifeMu.Lock()
 	c.life.Epoch++
 	c.life.TargetGrant = nil
@@ -104,7 +104,7 @@ func (c *Core) clearChoice() error {
 	if err != nil {
 		return err
 	}
-	return c.prepareShutdownLocked(true)
+	return c.prepareShutdownFor(true, release)
 }
 func (c *Core) selectCloud(id string) (any, error) {
 	c.lifeMu.Lock()
