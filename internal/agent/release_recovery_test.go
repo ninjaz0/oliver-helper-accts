@@ -172,3 +172,15 @@ func TestReleaseResumesConfig(t *testing.T) {
 	}
 	wantAbsent(t, cfg)
 }
+
+func TestReleaseWhileDesktopReopens(t *testing.T) {
+	c, h := releaseFixture(t)
+	path := filepath.Join(h, "auth.json")
+	writeTestFile(t, path, "{")
+	// The app has reopened by the time the grace period ends.
+	c.DesktopRunning = func() bool { return true }
+	if _, err := c.releaseHome(h, c.daemon, c.daemon.state, false); err == nil {
+		t.Fatal("changed a login in use")
+	}
+	wantFile(t, path, "{")
+}

@@ -76,6 +76,10 @@ func (c *Core) releaseHome(h string, d *Daemon, st LocalState, probe bool) (touc
 		return !keep, nil
 	}
 	if !keep {
+		// The app can reopen while waiting for an incomplete save.
+		if c.DesktopRunning() {
+			return true, errDesktopBusy
+		}
 		if auth != nil {
 			if err := w.keepLogin(stash, authPath, auth); err != nil {
 				return true, err
