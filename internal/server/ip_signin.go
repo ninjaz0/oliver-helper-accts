@@ -23,8 +23,9 @@ import (
 type ipSigninAsk struct {
 	tenant, card string
 	addr         netip.Addr
-	score        int
-	at           int64
+	score, line  int   // as the user reads them
+	at           int64 // what the answer names
+	latest       int64 // the last time it was asked
 }
 
 // ipSigninAskLife is how long the portal offers that.
@@ -33,7 +34,7 @@ const ipSigninAskLife = 30 * time.Minute
 // refuseSignin is refuseIP for the start of a sign-in. It waits a few seconds
 // for what it has to know, and what it does not learn in time is no reason to
 // refuse.
-func (s *Server) refuseSignin(w http.ResponseWriter, r *http.Request, d store.Device, card string) bool {
+func (s *Server) refuseSignin(w http.ResponseWriter, r *http.Request, d store.Device, card string) (refused bool) {
 	if s.refuseIP(w, r, d) {
 		return true
 	}
@@ -43,6 +44,9 @@ func (s *Server) refuseSignin(w http.ResponseWriter, r *http.Request, d store.De
 	defer func() {
 		i.mu.Lock()
 		delete(i.signing, d.ID)
+		if !refused && i.asked[d.ID].card == card {
+			delete(i.asked, d.ID) // it goes on without an answer
+		}
 		i.mu.Unlock()
 	}()
 	for {
@@ -106,9 +110,7 @@ func (s *Server) judgeSignin(ctx context.Context, d store.Device, card string) (
 	}
 	i := s.ip
 	i.mu.Lock()
-	if known := i.now[d.ID]; known != nil && known.Unsure == "crowd" && known.Addr == c.Addr {
-		c.Region.Now = ipwatch.Unsure
-	}
+	i.doubt(c)
 	i.mu.Unlock()
 	if !c.Fresh {
 		return nil, 0, true, nil
@@ -132,8 +134,8 @@ func (s *Server) judgeSignin(ctx context.Context, d store.Device, card string) (
 	case !i.canScore(now, len(charged)):
 		return nil, 0, false, nil
 	case c.confirmedScore(now):
-		ask := ipSigninAsk{tenant: d.TenantID, card: card, addr: c.Addr, score: *c.Lookup.Score, at: now.Unix()}
-		if was, ok := i.asked[d.ID]; ok && was.card == ask.card && was.addr == ask.addr && was.score == ask.score && now.Unix()-was.at < int64(ipSigninAskLife/time.Second)/2 {
+		ask := ipSigninAsk{tenant: d.TenantID, card: card, addr: c.Addr, score: *c.Lookup.Score, line: rules.Line, at: now.Unix(), latest: now.Unix()}
+		if was, ok := i.asked[d.ID]; ok && was.card == ask.card && was.addr == ask.addr && was.score == ask.score && was.line == ask.line && now.Unix()-was.at < int64(ipSigninAskLife/time.Second)/2 {
 			ask.at = was.at // the question may be on screen
 		}
 		i.asked[d.ID] = ask
@@ -155,9 +157,9 @@ func (i *ipServer) signinAsk(device string, rules store.IPRules, now time.Time) 
 	if !ok {
 		return a, false
 	}
-	c := i.now[device]
+	c := i.now[device] // it may be from before the question
 	age := now.Unix() - a.at
-	if age < 0 || age > int64(ipSigninAskLife/time.Second) || rules.Score != store.IPPause || a.score >= rules.Line || c != nil && c.Addr.IsValid() && c.Addr != a.addr {
+	if age < 0 || age > int64(ipSigninAskLife/time.Second) || rules.Score != store.IPPause || a.line != rules.Line || c != nil && c.Seen.Unix() >= a.latest && c.Addr != a.addr {
 		delete(i.asked, device)
 		return a, false
 	}
@@ -215,7 +217,7 @@ func (s *Server) continueSignin(in ipContinueRequest, tenant, actor string) erro
 		}
 		return store.ErrIPChanged
 	}
-	err = s.store.ContinueIPSignin(store.IPContinue{DeviceID: in.DeviceID, TenantID: tenant, CardID: a.card, HeldAt: a.at, Addr: a.addr, Actor: actor}, a.score)
+	err = s.store.ContinueIPSignin(store.IPContinue{DeviceID: in.DeviceID, TenantID: tenant, CardID: a.card, HeldAt: a.at, Addr: a.addr, Actor: actor}, a.score, a.line)
 	if err != nil {
 		return err
 	}

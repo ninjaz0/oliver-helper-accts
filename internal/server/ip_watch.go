@@ -134,6 +134,7 @@ type ipComputer struct {
 	Moved    bool      // another country within two hours
 	Shares   []string  // names of other users with the same address
 	Silent   bool      // hosting, but no samples
+	crowded  bool      // several users came to the address at the same time
 	useFrom  time.Time // uninterrupted evidence for this card after the choice
 }
 
@@ -141,7 +142,8 @@ type ipWant struct {
 	addr  netip.Addr
 	free  bool // it already counts against the quota
 	rank  int
-	limit int // quota threshold to enforce when the request actually runs
+	limit int   // quota threshold to enforce when the request actually runs
+	last  int64 // the latest answer when this was listed
 }
 
 type ipBack struct {
@@ -532,11 +534,25 @@ func (j ipJudge) crowds(computers map[string]*ipComputer, reports map[string]egr
 			}
 		}
 		slices.Sort(c.Shares)
-		if len(g.arrived) >= ipCrowd && c.Region.Now == ipwatch.Hit {
+		if c.crowded = len(g.arrived) >= ipCrowd; !c.crowded {
+			continue
+		}
+		if c.Region.Now == ipwatch.Hit {
 			c.Region.Now, c.Unsure = ipwatch.Unsure, "crowd"
 		}
-		if len(g.arrived) >= ipCrowd && c.Score.Now == ipwatch.Hit {
+		if c.Score.Now == ipwatch.Hit {
 			c.Score.Now = ipwatch.Unsure
+		}
+	}
+}
+
+// doubt keeps both rules from acting on a crowded address. A look at a single
+// computer cannot tell, so the latest round does. Called with mu held.
+func (i *ipServer) doubt(c *ipComputer) {
+	for _, other := range i.now {
+		if other.crowded && other.Addr == c.Addr {
+			c.Region.Now, c.Score.Now = ipwatch.Unsure, ipwatch.Unsure
+			return
 		}
 	}
 }
@@ -765,6 +781,11 @@ func (s *Server) currentIPEvidence(c *ipComputer, rule string) (bool, error) {
 
 func (s *Server) pauseIP(j ipJudge, c *ipComputer, rule string, limit int) error {
 	defer s.lockDevice(c.ID)()
+	return s.pauseLockedIP(j, c, rule, limit)
+}
+
+// pauseLockedIP is pauseIP for somebody who has locked the device.
+func (s *Server) pauseLockedIP(j ipJudge, c *ipComputer, rule string, limit int) error {
 	if ok, err := s.currentIPEvidence(c, rule); err != nil || !ok {
 		return err
 	}
@@ -851,9 +872,7 @@ func (s *Server) waitsForIP(device string, b ipBack) bool {
 		return false
 	}
 	s.ip.mu.Lock()
-	if known := s.ip.now[device]; known != nil && known.Unsure == "crowd" && known.Addr == c.Addr {
-		c.Region.Now = ipwatch.Unsure
-	}
+	s.ip.doubt(c)
 	s.ip.mu.Unlock()
 	// What the client says about the login may be from before this connection.
 	waited := time.Since(b.since)
@@ -880,31 +899,41 @@ func (s *Server) waitsForScore(ctx context.Context, c *ipComputer, rules store.I
 		return false
 	}
 	i.mu.Lock()
-	known, may := i.canScore(now, len(charged)), i.atOnce(c, charged)
+	known, may, seen := i.canScore(now, len(charged)), i.atOnce(c, charged), i.now[c.ID]
 	i.mu.Unlock()
 	switch {
 	case !known:
 		return false
 	case c.confirmedScore(now):
-		return s.pauseFirst(c, rules, now)
+		return s.pauseFirst(c, rules, now, waited)
 	case !may || waited >= ipHoldBackWait:
 		return false
 	}
-	i.nudge()
+	// Once a round has seen the address, another one changes nothing. Each ends
+	// here, so they would follow one another without a break.
+	if seen == nil || !seen.Fresh || seen.Addr != c.Addr {
+		i.nudge()
+	}
 	return true
 }
 
 // pauseFirst pauses a computer before it has the login, so that nothing has to
-// be taken back, and its user learns at once why and what to do.
-func (s *Server) pauseFirst(c *ipComputer, rules store.IPRules, now time.Time) bool {
+// be taken back, and its user learns at once why and what to do. All waiting
+// logins pass through here one by one, so none may stop the others.
+func (s *Server) pauseFirst(c *ipComputer, rules store.IPRules, now time.Time, waited time.Duration) bool {
 	if s.hub == nil {
 		return false
 	}
+	unlock, ok := s.tryLockDevice(c.ID)
+	if !ok {
+		return waited < ipHoldBackWait
+	}
+	defer unlock()
 	c.session = s.hub.Current(c.ID)
 	if c.Hosting = c.session.Activated; !c.Hosting {
 		return false
 	}
-	if err := s.pauseIP(ipJudge{Server: s, now: now, rules: rules}, c, store.IPScore, ipwatch.Limit(len(s.hub.Hosting()))); err != nil {
+	if err := s.pauseLockedIP(ipJudge{Server: s, now: now, rules: rules}, c, store.IPScore, ipwatch.Limit(len(s.hub.Hosting()))); err != nil {
 		log.Printf("上号前停用失败，照常下发: %s", oauth.SanitizeError(err))
 		return false
 	}
@@ -961,7 +990,9 @@ func (s *Server) releaseIP() {
 	back := maps.Clone(i.back)
 	i.mu.Unlock()
 	for device, b := range back {
-		if s.hub == nil || s.hub.Current(device).ID != b.conn {
+		// The end of a pause hands out the login by itself.
+		held, err := s.store.IPHoldsOf(device)
+		if s.hub == nil || s.hub.Current(device).ID != b.conn || err == nil && len(held) > 0 {
 			i.mu.Lock()
 			if i.back[device] == b {
 				delete(i.back, device)
@@ -1039,7 +1070,7 @@ func (i *ipServer) wanted(now time.Time, rules store.IPRules, computers map[stri
 		w := ipWant{addr: c.Addr, free: charged[c.Addr], rank: 9}
 		age := time.Duration(1<<62 - 1)
 		if c.Lookup != nil {
-			age = now.Sub(c.Lookup.At)
+			w.last, age = c.Lookup.ID, now.Sub(c.Lookup.At)
 		}
 		// What a pause rests on has to be recent. A use that goes on is proven
 		// again a few times a day, or its answers would pile up.
@@ -1121,22 +1152,34 @@ func (s *Server) nextIPLookup(ctx context.Context) {
 		i.mu.Unlock()
 		return
 	}
+	for {
+		next, ok := i.takeWant(now)
+		if !ok {
+			return
+		}
+		// A round during the previous lookup did not know its answer yet.
+		if known, err := s.egress.store.LatestLookups(ctx, []netip.Addr{next.addr}); err == nil && known[next.addr].ID != next.last {
+			continue
+		}
+		_, _ = s.lookUpIPWithin(ctx, next.addr, next.limit)
+		return
+	}
+}
+
+// takeWant takes the most urgent address that may be asked about now.
+func (i *ipServer) takeWant(now time.Time) (ipWant, bool) {
 	i.mu.Lock()
-	var next *ipWant
-	if !now.Before(i.nextLookup) {
-		for n := range i.want {
-			if i.want[n].free || !now.Before(i.quotaOut) {
-				w := i.want[n]
-				next = &w
-				i.want = slices.Delete(slices.Clone(i.want), n, n+1)
-				break
-			}
+	defer i.mu.Unlock()
+	if now.Before(i.nextLookup) {
+		return ipWant{}, false
+	}
+	for n, w := range i.want {
+		if w.free || !now.Before(i.quotaOut) {
+			i.want = slices.Delete(slices.Clone(i.want), n, n+1)
+			return w, true
 		}
 	}
-	i.mu.Unlock()
-	if next != nil {
-		_, _ = s.lookUpIPWithin(ctx, next.addr, next.limit)
-	}
+	return ipWant{}, false
 }
 
 // lookUpIP asks about one address and keeps the answer.

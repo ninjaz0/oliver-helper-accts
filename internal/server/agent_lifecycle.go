@@ -21,6 +21,12 @@ func (s *Server) lockDevice(id string) func() {
 	return mu.Unlock
 }
 
+// tryLockDevice does not wait for a request that may take as long as OpenAI.
+func (s *Server) tryLockDevice(id string) (unlock func(), ok bool) {
+	mu := &s.deviceLocks[sha256.Sum256([]byte(id))[0]]
+	return mu.Unlock, mu.TryLock()
+}
+
 func (s *Server) registerStream(dev store.Device, send chan hub.ServerMessage, closeCh chan hub.CloseDirective, cancel context.CancelFunc) (uint64, error) {
 	defer s.lockDevice(dev.ID)()
 	s.streamMu.Lock()

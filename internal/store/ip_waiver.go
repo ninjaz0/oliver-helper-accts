@@ -91,8 +91,8 @@ func (s *Store) ContinueIP(in IPContinue) error {
 
 // ContinueIPSignin lets a computer sign in to a card of its user in spite of a
 // low score. Nothing is in use and nothing is paused yet, everything else is as
-// with ContinueIP.
-func (s *Store) ContinueIPSignin(in IPContinue, score int) error {
+// with ContinueIP. score and line are those that the user has read.
+func (s *Store) ContinueIPSignin(in IPContinue, score, line int) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -103,7 +103,7 @@ func (s *Store) ContinueIPSignin(in IPContinue, score int) error {
 	if err != nil {
 		return err
 	}
-	if rules.Score != IPPause || score >= rules.Line {
+	if rules.Score != IPPause || line != rules.Line || score >= line {
 		return ErrIPChanged
 	}
 	var name string
@@ -115,7 +115,7 @@ func (s *Store) ContinueIPSignin(in IPContinue, score int) error {
 	if err != nil {
 		return err
 	}
-	if err = s.waiveIPTx(tx, in, name, score, rules.Line, now); err != nil {
+	if err = s.waiveIPTx(tx, in, name, score, line, now); err != nil {
 		return err
 	}
 	return tx.Commit()
