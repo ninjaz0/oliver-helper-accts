@@ -698,3 +698,47 @@ test('a paused card shows no secrets, and only a low score has a way on', async 
   assert.ok(!mount({ exclusiveAccounts: [plus()], pause: { rule: 'region', text: 'x' } }).text().includes('继续使用'));
   assert.ok(!mount({ exclusiveAccounts: [plus()], pause: { ...pause, cardId: 'b' } }).text().includes('继续使用'), 'the question is about another account');
 });
+
+test('a pause question belongs to one visible card and one press', async () => {
+  const body = document.body = new Element('body');
+  Element.prototype.focus = () => {};
+  const pause = { rule: 'score', canContinue: true, title: 'title', notice: 'notice', cardId: 'a', heldAt: 7 };
+  const m = mount({ exclusiveAccounts: [plus(), pro()], pause });
+  const ask = async () => {
+    await m.click('xc:go-on');
+    const scrim = body.children.at(-1);
+    assert.ok(scrim.names.has('is-open'));
+    const button = scrim.all().find(n => n.tag === 'button' && n.text === '仍要继续');
+    return { scrim, confirm: () => button.click({ stopPropagation() {} }) };
+  };
+  const old = await ask();
+  m.card.checkAccess({ ...m.view, pause: { ...pause, heldAt: 8 } });
+  assert.ok(old.scrim.inert, 'the change cannot wait for pointerup');
+  m.draw();
+  const next = await ask();
+  old.confirm();
+  assert.ok(!next.scrim.inert);
+  m.card.reset();
+  m.card.show();
+  next.confirm();
+  assert.deepEqual(m.ops, []);
+  const last = await ask();
+  last.confirm();
+  last.confirm();
+  assert.deepEqual(m.ops, ['ip-continue']);
+});
+
+test('an account change or an empty list cancels the pause question', async () => {
+  const body = document.body = new Element('body');
+  Element.prototype.focus = () => {};
+  const pause = { rule: 'score', canContinue: true, title: 'title', notice: 'notice', cardId: 'a', heldAt: 7 };
+  for (const change of [{ exclusiveAccounts: [] }, { installedEmail: pro().email }, { lifecycle: { readOnly: true } }]) {
+    const m = mount({ exclusiveAccounts: [plus(), pro()], pause });
+    await m.click('xc:go-on');
+    const scrim = body.children.at(-1);
+    m.view = { ...m.view, ...change };
+    m.draw();
+    assert.ok(scrim.inert);
+    assert.deepEqual(m.ops, []);
+  }
+});

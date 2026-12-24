@@ -141,16 +141,29 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
   }
 
   // The user goes on with an address of a low score, and has read what that means.
-  const pauseKey = (p) => p?.canContinue ? JSON.stringify([p.cardId, p.heldAt, p.title, p.notice]) : '';
+  const pauseKey = (p) => p?.canContinue && p.rule === 'score' && p.cardId && Number.isSafeInteger(p.heldAt) && p.heldAt > 0 &&
+    p.title && p.notice ? JSON.stringify([p.cardId, p.heldAt, p.title, p.notice]) : '';
+  function mayAsk() {
+    const card = current();
+    return visible() && !menu && !busy && !held() && !accountsLocked(view) &&
+      card && view.pause?.cardId === card.id && isUsable(card, viewNow(view));
+  }
   let question = null;
   function goOn(p) {
-    if (question || busy) return;
-    const close = () => { question = null; m.close(); };
+    const key = pauseKey(p);
+    if (question || !key || !mayAsk() || key !== pauseKey(view.pause)) return;
+    const close = () => {
+      if (question?.close !== close) return;
+      question = null;
+      m.close();
+    };
     const m = openModal({ role: 'dialog', labelledby: 'ip-go-on', onCancel: close });
     const change = btn({ label: '换 IP', variant: 'primary', onClick: close });
-    question = { key: pauseKey(p), close };
+    question = { key, close };
     m.dialog.append(h('h2', { class: 'modal__title', id: 'ip-go-on' }, p.title), h('p', { class: 'modal__body' }, p.notice),
       h('div', { class: 'modal__btns' }, btn({ label: '仍要继续', variant: 'secondary', onClick: () => {
+        if (question?.close !== close) return;
+        if (!mayAsk() || key !== pauseKey(view.pause)) return close();
         close();
         op('ip-continue', () => call('ip_continue', { cardId: p.cardId, heldAt: p.heldAt }));
       } }), change));
@@ -325,6 +338,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
 
   function leave() {
     focused = false;
+    question?.close();
     stopTick();
     forget();
     if (menu) closeMenu();
@@ -564,6 +578,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
   function render(v, busyKey) {
     if (view && (v.installedEmail !== view.installedEmail || v.exclusiveCurrentId !== view.exclusiveCurrentId ||
         v.exclusiveSwitching !== view.exclusiveSwitching)) {
+      question?.close();
       forget();
       if (menu) closeMenu();
     }
@@ -580,6 +595,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     menuKey = signature;
     if (windowVisible) schedule(list, now);
     if (!list.length) {
+      question?.close();
       stopTick();
       forget();
       dom = {};
@@ -601,11 +617,12 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     const card = current();
     const key = fingerprint(card);
     if (key !== cardKey) {
+      question?.close();
       forget();
       cardKey = key;
     }
     dom = {};
-    if (question && question.key !== pauseKey(v.pause)) question.close();
+    if (question && (!mayAsk() || question.key !== pauseKey(v.pause))) question.close();
     if (!open(card) && (password || code || reading || signing() || accountsLocked(v) || tickTimer)) {
       stopTick();
       forget();
@@ -624,8 +641,8 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
           h('small', { class: 'num' }, card.endsAt ? dateText(card.endsAt, true) + (card.renewed ? ' 换新账号' : ' 到期') : '已暂停计时，登录成功后继续')),
         h('span', { class: 'xc-term__left num' }, card.endsAt ? termLeft(card.endsAt, now) : '')),
       addressRow(v.address),
-      !resting ? login(card, now) : v.pause?.canContinue && v.pause.cardId === card.id ? h('div', { class: 'xc-login' },
-        btn({ label: '继续使用', block: true, variant: 'secondary', fkey: 'xc:go-on', busy: busy === 'ip-continue', busyLabel: '恢复中…', disabled: !!busy, onClick: () => goOn(v.pause) })) : null,
+      !resting ? login(card, now) : pauseKey(v.pause) && v.pause.cardId === card.id ? h('div', { class: 'xc-login' },
+        btn({ label: '继续使用', block: true, variant: 'secondary', fkey: 'xc:go-on', busy: busy === 'ip-continue', busyLabel: '恢复中…', disabled: !!busy || held() || accountsLocked(v) || !isUsable(card, now), onClick: () => goOn(v.pause) })) : null,
     ].filter(Boolean);
     queueMicrotask(startTick);
     return nodes;
@@ -638,7 +655,8 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       if (!shown) return;
       const card = v?.exclusiveAccounts?.find(a => a.id === viewed);
       if (!card || fingerprint(card) !== cardKey || accountsLocked(v) || !isUsable(card, viewNow(v)) ||
-          !v.pause !== !view.pause || v.installedEmail !== view.installedEmail || v.exclusiveCurrentId !== view.exclusiveCurrentId ||
+          !v.pause !== !view.pause || pauseKey(v.pause) !== pauseKey(view.pause) || (question && (busyKey || held())) ||
+          v.installedEmail !== view.installedEmail || v.exclusiveCurrentId !== view.exclusiveCurrentId ||
           v.exclusiveSwitching || busyKey === 'exclusive-login' || busyKey === 'exclusive-logout' || signin()?.phase === 'installing') this.hide();
     },
     /** Escape hides a revealed password first. */
@@ -660,7 +678,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       dom = {};
     },
     /** The window closed: the next opening starts on this computer's card. */
-    reset() { windowVisible = false; clearTimeout(redrawTimer); question?.close(); leave(); picked = false; },
+    reset() { windowVisible = false; clearTimeout(redrawTimer); leave(); picked = false; },
     show() { windowVisible = true; resume(); },
   };
 }

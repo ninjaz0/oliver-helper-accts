@@ -33,7 +33,7 @@ session.onLogout = exit => notices.info(exitText(exit, true), { action: 'logout'
 const quitLocked = () => quit.open || quit.loading || !!quit.busy || quit.quitting;
 const op = createOperation(S, session, notices, render, () => quitLocked() || !!S.bgBusy);
 
-const exclusiveCard = createExclusiveCard({ op, confirmExit: run => doRestore(run), refresh: () => session.refresh(), onError: (text) => notices.error(text), redraw: render, signin: () => session.signin });
+const exclusiveCard = createExclusiveCard({ op, confirmExit: run => doRestore(run), refresh: () => session.refresh(), onError: (text) => notices.error(text), redraw: render, signin: () => session.signin, held: () => !!session.update?.locked });
 
 const $ = (id) => document.getElementById(id);
 const tabsEl = $('tabs');
