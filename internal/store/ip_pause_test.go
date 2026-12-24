@@ -459,3 +459,31 @@ func TestIPTablesInAnExistingDatabase(t *testing.T) {
 		exclusiveOK(t, s.Close())
 	}
 }
+
+func TestIPOwnLoginBecomesActiveDuringPause(t *testing.T) {
+	for _, downgrade := range []bool{false, true} {
+		f, u, d, o := ipShop(t)
+		if downgrade {
+			exclusiveOK(t, f.st.SetIPClient(d, true))
+		}
+		f.signsIn(ClientLoginOn)
+		exclusiveOK(t, f.st.SetDeviceFeatures(u, d, true))
+		flow := f.attempt(d, o.CardID)
+		if f.pause(u, d, IPRegion) != IPPaused {
+			t.Fatal("expected a pause")
+		}
+		exclusiveOK(t, f.st.SaveDeviceLogin(u, d, o.CardID, flow, f.login(o.CardID, "own", 1)))
+		if downgrade {
+			if len(f.ipHeld(d)) != 1 {
+				t.Fatal("a capable client should retain its pause")
+			}
+			exclusiveOK(t, f.st.SetIPClient(d, false))
+		}
+		if len(f.ipHeld(d)) != 0 {
+			t.Errorf("unsupported client with own login still paused, downgrade=%t", downgrade)
+		}
+		if state, _, sealed := f.loginRow(o.CardID, d); state != "active" || !sealed {
+			t.Fatal("own login changed")
+		}
+	}
+}

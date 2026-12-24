@@ -710,12 +710,28 @@ func (s *Store) SetIPClient(device string, capable bool) error {
 	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM ip_clients WHERE device_id=?)`, device).Scan(&known); err != nil || known == capable {
 		return err
 	}
-	var err error
 	if capable {
-		_, err = s.db.Exec(`INSERT INTO ip_clients(device_id,at) SELECT id,? FROM devices WHERE id=? ON CONFLICT(device_id) DO NOTHING`, s.now().Unix(), device)
-	} else {
-		_, err = s.db.Exec(`DELETE FROM ip_clients WHERE device_id=?`, device)
+		_, err := s.db.Exec(`INSERT INTO ip_clients(device_id,at) SELECT id,? FROM devices WHERE id=? ON CONFLICT(device_id) DO NOTHING`, s.now().Unix(), device)
+		return err
 	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM ip_clients WHERE device_id=?`, device); err != nil {
+		return err
+	}
+	if err := protectOwnLoginTx(tx, device, s.now().Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Either a sign-in or a change of client can make an existing hold unsafe.
+func protectOwnLoginTx(tx *sql.Tx, device string, now int64) error {
+	_, err := resumeIPTx(tx, now, "客户端不支持暂停自己的登录", "system",
+		`WHERE device_id=?1 AND EXISTS(SELECT 1 FROM devices d WHERE d.id=?1 AND `+ipOwnLoginSQL+`)`, device)
 	return err
 }
 
