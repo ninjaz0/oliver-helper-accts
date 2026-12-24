@@ -143,7 +143,9 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 	localCore := bg.Kind == "session" || bg.Kind == "embedded"
 	switch p.Choice {
 	case "quit":
-		if localCore && !s.View.Lifecycle.ReadOnly && (q.Confirm || s.Grant.GrantID != "" || s.Lifecycle.DesktopPhase != "") {
+		// After a cleanup that failed the person may leave all the same. The
+		// end of the program tries once more, and so does the next start.
+		if localCore && !p.AcceptPending && !s.View.Lifecycle.ReadOnly && (q.Confirm || s.Grant.GrantID != "" || s.Lifecycle.DesktopPhase != "") {
 			if _, err := b.core.Call(ctx, "prepare_shutdown", nil); err != nil {
 				return pending(agent.UserErrorText(err.Error()))
 			}
@@ -200,7 +202,7 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 			}
 		}
 	}
-	if localCore && (p.Choice == "quit" || p.Choice == "return_first") && !s.View.Lifecycle.ReadOnly {
+	if localCore && (p.Choice == "quit" && !p.AcceptPending || p.Choice == "return_first") && !s.View.Lifecycle.ReadOnly {
 		exit.LocalCleaned = true
 	}
 	b.host.quit()

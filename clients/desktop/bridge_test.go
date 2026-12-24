@@ -762,6 +762,15 @@ func TestLocalQuitWaitsForCleanup(t *testing.T) {
 					if host.quits != 0 || got.(map[string]any)["pending"] != true {
 						t.Fatal("quit before local cleanup", got)
 					}
+					// They may leave all the same, without the same wait again.
+					tried := len(core.methods())
+					got, err = bcall(t, b, "quit_app", `{"choice":"quit","acceptPending":true,"expectedVersion":"v"}`)
+					if err != nil || host.quits != 1 || got.(map[string]any)["quitting"] != true || len(core.methods()) != tried {
+						t.Fatal("kept in the program", got, err)
+					}
+					if got.(map[string]any)["exit"].(agent.ExitStatus).LocalCleaned {
+						t.Fatal("claims a cleanup that failed")
+					}
 				} else if host.quits != 1 || got.(map[string]any)["quitting"] != true {
 					t.Fatal("did not quit after cleanup", got)
 				}
