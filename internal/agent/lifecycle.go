@@ -530,10 +530,13 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt, release bool) err
 			return err
 		}
 		defer finish()
-		if c.life.Op != op {
+		next := d.CurrentState()
+		if c.life.Op != op || c.invalidLife || next.GrantID != st.GrantID || next.AccountID != st.AccountID || next.Mode != st.Mode {
 			return context.Canceled
 		}
-		st = d.CurrentState()
+		st = next
+		// A pending return may have appeared while the desktop was closing.
+		release = release && c.releases(st, true)
 	}
 	codexWriteMu.Lock()
 	defer codexWriteMu.Unlock()

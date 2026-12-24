@@ -1,6 +1,9 @@
 package agent
 
 import (
+	"context"
+	"errors"
+
 	"path/filepath"
 	"testing"
 )
@@ -55,4 +58,24 @@ func TestReleaseOnlyAtEnd(t *testing.T) {
 			wantFile(t, path, changed)
 		})
 	}
+}
+
+func TestReleaseRechecksAfterQuit(t *testing.T) {
+	c, h := releaseFixture(t)
+	path := filepath.Join(h, "auth.json")
+	writeTestFile(t, path, "{")
+	app := desktopForTest(c)
+	c.runCtx, c.ready = t.Context(), true
+	app.onQuit = func() {
+		c.lifeMu.Lock()
+		defer c.lifeMu.Unlock()
+		c.life.PendingReturn = &PendingReturn{GrantID: "other", AccountID: "other", Reason: "stop"}
+	}
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	err := c.cleanup(c.daemon, true)
+	if !errors.Is(err, context.Canceled) && len(c.life.Conflicts) == 0 {
+		t.Fatal("used verdict from before quit")
+	}
+	wantFile(t, path, "{")
 }
