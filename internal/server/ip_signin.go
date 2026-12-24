@@ -34,7 +34,7 @@ const ipSigninAskLife = 30 * time.Minute
 // refuseSignin is refuseIP for the start of a sign-in. It waits a few seconds
 // for what it has to know, and what it does not learn in time is no reason to
 // refuse.
-func (s *Server) refuseSignin(w http.ResponseWriter, r *http.Request, d store.Device, card string) bool {
+func (s *Server) refuseSignin(w http.ResponseWriter, r *http.Request, d store.Device, card string) (refused bool) {
 	if s.refuseIP(w, r, d) {
 		return true
 	}
@@ -44,6 +44,9 @@ func (s *Server) refuseSignin(w http.ResponseWriter, r *http.Request, d store.De
 	defer func() {
 		i.mu.Lock()
 		delete(i.signing, d.ID)
+		if !refused && i.asked[d.ID].card == card {
+			delete(i.asked, d.ID) // it goes on without an answer
+		}
 		i.mu.Unlock()
 	}()
 	for {

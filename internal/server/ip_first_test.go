@@ -227,3 +227,25 @@ func TestBusyComputerDoesNotKeepOthersWaiting(t *testing.T) {
 	e.s.releaseIP()
 	e.want(busy, "score") // as soon as it is not busy any more
 }
+
+// Once the sign-in goes through, for whatever reason, there is nothing left to
+// ask. An answer would only cost its user the cover.
+func TestSigninThatGoesThroughEndsTheQuestion(t *testing.T) {
+	t.Parallel()
+	e := newIPEnv(t)
+	d := e.waiting("one")
+	e.src.score[ipUS] = 41
+	e.rules(store.IPOff, store.IPPause)
+	e.sample(d)
+	if got, _ := e.asksToSignIn(d, d.card); got == "" {
+		t.Fatal("not refused")
+	}
+	e.src.off = true
+	e.sample(d)
+	if got, _ := e.asksToSignIn(d, d.card); got != "" {
+		t.Fatal("refused without a key", got)
+	}
+	if all := e.user(d, "GET", "/api/state", "", 200)["ipPaused"]; all != nil {
+		t.Fatal("still asks", all)
+	}
+}
