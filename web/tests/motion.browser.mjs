@@ -320,6 +320,30 @@ test('a refresh cannot retarget a focused action or drop the action next to a bu
   }), [true, 1, 'id']);
 });
 
+test('a refund whose answer got lost stays open until the payments were read again', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShopAdmin } = await import('/admin/shop.js'), { api } = await import('/api.js');
+    const pay = (no, tenantName) => ({ no, tenantName, amount: 5200, status: 'paid', createdAt: '2026-12-23T10:00:00Z' });
+    let down = false;
+    const said = [], sent = [], lost = Object.assign(Error('offline'), { status: 0 });
+    api.shopAdmin = async () => { if (down) throw lost; return { topups: [pay('a', '甲'), pay('b', '乙')] }; };
+    api.shopChange = async (...args) => { sent.push(args); down = true; throw lost; };
+    const admin = createShopAdmin({ workspace: () => root, toast: text => said.push(text), snapshot: () => ({}), dialogs: controller,
+      openModal: (title, bodyHTML, footHTML) => controller.open({ title, bodyHTML, footHTML }) });
+    const flush = async () => { for (let i = 0; i < 4; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+    const dialog = document.querySelector('dialog'), check = () => { [...dialog.querySelectorAll('button')].find(b => b.textContent === '刷新核对').click(); return flush(); };
+    admin.open('topups'); admin.show(); await flush();
+    root.querySelector('[data-refund-topup=b]').click();
+    const named = /乙/.test(dialog.textContent) && !/甲/.test(dialog.textContent);
+    document.querySelector('#r-reason').value = '测试';
+    document.querySelector('#shop-edit').requestSubmit(); await flush();
+    const states = [dialog.open]; await check(); states.push(dialog.open);
+    down = false; await check(); states.push(dialog.open);
+    return [named, sent.map(x => x[1]), states, said.at(-1)];
+  });
+  assert.deepEqual(result, [true, ['/topups/b/refund'], [true, true, false], '列表已更新，请核对后再决定是否重试']);
+});
+
 test('choosing an account keeps the focus on its row', async () => {
   assert.equal(await page.evaluate(async () => {
     const { morph } = await import('/motion.js'), { accountList } = await import('/admin/accounts.js');

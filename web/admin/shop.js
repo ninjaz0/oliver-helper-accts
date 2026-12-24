@@ -81,6 +81,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     }
   }
 
+  /** Resolves to true once what the server has is on the page. */
   async function load() {
     const task = requests.next(view), body = $('#shop-body');
     if (!body) return;
@@ -121,6 +122,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       data = result;
       show(drawers[view](result));
       after[view]?.(result);
+      return true;
     } catch (err) {
       if (!requests.isCurrent(task) || !body.isConnected || err.status === 401) return;
       if (!other) {
@@ -259,18 +261,20 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       try { body = build(form); } catch (err) { error.textContent = err.message; error.hidden = false; return; }
       let result;
       const attempt = async () => { result = await send(body); };
-      const outcome = await dialogs.runPending(attempt, repeatable ? { verify: async () => {
+      await dialogs.runPending(attempt, repeatable ? { verify: async () => {
         // The request carries its own number, so repeating it is safe.
         try { await attempt(); return { adopted: true, committed: true }; } catch (err) {
           return { adopted: err.status >= 400 && err.status < 500 && err.status !== 408, committed: false };
         }
-      } } : { verify: async () => { await load(); return { adopted: true, committed: true }; } });
-      if (result === undefined) {
-        if (outcome?.uncertain) toast('操作结果待核对，请查看最新列表后再决定是否重试', 'error');
-        return;
-      }
+      } } : { verify: async () => {
+        // Only a list read after the request tells what became of it.
+        const adopted = await ($('#shop-admin') ? load() : changed()) === true;
+        if (adopted) toast('列表已更新，请核对后再决定是否重试', '');
+        return { adopted, committed: true };
+      } });
+      if (result === undefined) return;
       const text = typeof message === 'function' ? message(result) : message;
-      if (text) toast(text, 'success');
+      if (text) toast(text, result?.status === 'refunding' ? 'error' : 'success');
       load();
       changed();
       return result;
@@ -439,14 +443,14 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       edit('删除价格组', `<p>删除「${esc(g.name)}」。${g.members} 名成员之后按普通价购买，已有订单不变。</p>`, { confirm: '删除', danger: true, message: '价格组已删除', send: () => api.shopChange('DELETE', '/groups/' + encodeURIComponent(g.id)) });
     } else if (set.refundTopup) {
       const t = find('topups', 'no', set.refundTopup);
-      edit('原路退款 · ' + yuan(t.amount), `<p>只支持全额退回支付宝，且这笔金额须仍在 ${esc(t.tenantName)} 的充值余额中。</p>${field('r-reason', '原因', input('r-reason', '', 'maxlength="200"'))}`, {
+      edit('原路退款 · ' + yuan(t.amount), `<p>${esc(t.tenantName)} 在 ${esc(fmtDateTime(t.createdAt))} 充值的金额全额退回支付宝，这笔金额须仍在充值余额中。</p>${field('r-reason', '原因', input('r-reason', '', 'maxlength="200"'))}`, {
         confirm: '退款', danger: true, message: r => r.status === 'refunded' ? '已退款' : '退款结果不明确，金额已冻结，请到支付后台核对',
         build(form) { const reason = value(form, 'r-reason').trim(); if (!reason) throw new Error('请填写原因'); return { reason }; },
         send: body => api.shopChange('POST', `/topups/${encodeURIComponent(t.no)}/refund`, body),
       });
     } else if (set.refundResult) {
       const t = find('topups', 'no', set.refundResult);
-      edit('确认退款结果', `<p>请先在支付后台核对充值单 <span class="mono">${esc(t.no)}</span>（${yuan(t.amount)}）。</p>
+      edit('确认退款结果', `<p>请先在支付后台核对充值单 <span class="mono">${esc(t.no)}</span>（${esc(t.tenantName)}，${yuan(t.amount)}）。</p>
         <label class="checkbox-row"><input type="radio" name="r-done" value="1"><span>已退款，不再退回余额</span></label><label class="checkbox-row"><input type="radio" name="r-done" value="0"><span>没有退款，把金额退回用户余额</span></label>`, {
         message: '退款结果已记录',
         build(form) { const on = form.querySelector('[name="r-done"]:checked'); if (!on) throw new Error('请选择核对结果'); return { refunded: on.value === '1' }; },
