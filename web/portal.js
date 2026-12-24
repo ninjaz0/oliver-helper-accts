@@ -596,16 +596,18 @@ async function startCustomer(snap) {
 // What the first page needs from the shop: the balance, and which account can
 // be renewed or has an order to complain about.
 const marketReads = createLatestRequest();
+let balanceVersion = 0;
 async function loadMarket() {
   if (!state.snap || state.snap.role === 'platform') return;
-  const task = marketReads.next('market');
+  const task = marketReads.next('market'), previousBalance = balanceVersion;
   const market = await shop.market(task);
   if (!marketReads.isCurrent(task) || !market) return;
   state.market = market;
-  showBalance(market.shop.wallet);
+  if (balanceVersion === previousBalance) showBalance(market.shop.wallet);
   if (state.scope) drawContent(state.scope);
 }
 function showBalance(wallet) {
+  balanceVersion++;
   $('#site-money').hidden = !wallet;
   $('#site-balance').textContent = wallet ? yuan(wallet.cash + wallet.bonus) : '';
 }

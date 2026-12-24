@@ -1120,3 +1120,27 @@ test('other renewals can reach a second plan and alternate products for the same
   });
   assert.deepEqual(result, [['续费0', '续费1', '续费2'], false]);
 });
+
+test('a slow home read cannot replace the wallet balance shown in the header', async () => {
+  await openPortal(customer());
+  const balances = await page.evaluate(async () => {
+    const { api } = await import('/api.js');
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const old = { products: [], wallet: { cash: 100, bonus: 0 } };
+    let finish;
+    api.shop = () => new Promise(resolve => { finish = () => resolve(old); });
+    api.orders = async () => ({ orders: [] });
+    document.querySelector('#btn-portal-refresh').click();
+    api.shop = async () => old;
+    api.wallet = async () => ({ wallet: { cash: 200, bonus: 0 }, topups: [], entries: [] });
+    document.querySelector('[data-view=wallet]').click();
+    await flush();
+    const balance = () => document.querySelector('#site-balance').textContent;
+    const fresh = balance();
+    finish();
+    await flush();
+    document.querySelector('[data-view=service]').click();
+    return [fresh, balance()];
+  });
+  assert.deepEqual(balances, ['¥2.00', '¥2.00']);
+});
