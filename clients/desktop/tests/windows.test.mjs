@@ -779,3 +779,24 @@ test('a lost pointer release cannot strand a queued redraw', async () => {
   }
   assert.equal(draws, 3);
 });
+
+test('an open window expires IP details without a push or a successful refresh', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+  const { shared } = await page('', () => new Promise(() => {}));
+  const session = shared.createSession(() => {});
+  const state = rev => snap(rev, { addressUntil: 11000, enrolled: true, view: {
+    address: { place: 'here' }, pause: { rule: 'region' }, secretsPaused: true, statusText: '已暂停',
+    notices: [{ id: 'ip_pause' }, { id: 'lifecycle_conflict' }],
+  } });
+  session.take(state(1));
+  assert.ok(session.view.pause);
+  t.mock.timers.tick(1001);
+  for (const cached of [false, true]) {
+    if (cached) session.take({ ...state(2), cached: true });
+    assert.equal(session.view.address, undefined);
+    assert.equal(session.view.pause, undefined);
+    assert.notEqual(session.view.statusText, '已暂停');
+    assert.deepEqual(session.view.notices.map(n => n.id), ['lifecycle_conflict']);
+    assert.equal(session.view.secretsPaused, true);
+  }
+});

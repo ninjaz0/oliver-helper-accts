@@ -202,6 +202,7 @@ func (c *Core) serverClock() time.Time {
 // Called with mu held.
 func (c *Core) forgetCardsLocked() {
 	c.exclusive, c.quotaWanted, c.cardsAsked = nil, nil, time.Time{}
+	c.secretEpoch++
 	c.address, c.pause, c.pauseOver = nil, nil, false
 }
 

@@ -241,7 +241,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 }
 
 func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMessage) (any, error) {
-	if startsHosting(method, params) {
+	if method == "ip_continue" || startsHosting(method, params) {
 		if err := b.updates.allowHosting(); err != nil {
 			return nil, err
 		}

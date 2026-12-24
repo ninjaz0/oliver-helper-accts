@@ -165,10 +165,11 @@ type Core struct {
 	swapState              RemoteSwapState
 	exclusive              *store.ExclusiveState
 	cardsAsked             time.Time // when the state above was requested, zero if it does not count any more
+	secretEpoch            uint64    // invalidate pending field reads on a pause or identity change
 	address                *AddressQuality
 	pause                  *AddressPause
 	pauseOver              bool          // one has ended, and the login is not back yet
-	addressRead            time.Time     // of both, on the monotonic clock
+	addressRead            sentAt        // of both, including elapsed sleep
 	quotaWanted            []string      // cards whose quota the administrator is waiting for
 	serverSkew             time.Duration // server minus local clock, from the last state read
 	serverSkewKnown        bool

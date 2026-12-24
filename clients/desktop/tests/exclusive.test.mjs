@@ -698,3 +698,91 @@ test('a paused card shows no secrets, and only a low score has a way on', async 
   assert.ok(!mount({ exclusiveAccounts: [plus()], pause: { rule: 'region', text: 'x' } }).text().includes('继续使用'));
   assert.ok(!mount({ exclusiveAccounts: [plus()], pause: { ...pause, cardId: 'b' } }).text().includes('继续使用'), 'the question is about another account');
 });
+
+test('a pause question belongs to one visible card and one press', async () => {
+  const body = document.body = new Element('body');
+  Element.prototype.focus = () => {};
+  const pause = { rule: 'score', canContinue: true, title: 'title', notice: 'notice', cardId: 'a', heldAt: 7 };
+  const m = mount({ exclusiveAccounts: [plus(), pro()], pause });
+  const ask = async () => {
+    await m.click('xc:go-on');
+    const scrim = body.children.at(-1);
+    assert.ok(scrim.names.has('is-open'));
+    const button = scrim.all().find(n => n.tag === 'button' && n.text === '仍要继续');
+    return { scrim, confirm: () => button.click({ stopPropagation() {} }) };
+  };
+  const old = await ask();
+  m.card.checkAccess({ ...m.view, pause: { ...pause, heldAt: 8 } });
+  assert.ok(old.scrim.inert, 'the change cannot wait for pointerup');
+  m.draw();
+  const next = await ask();
+  old.confirm();
+  assert.ok(!next.scrim.inert);
+  m.card.reset();
+  m.card.show();
+  next.confirm();
+  assert.deepEqual(m.ops, []);
+  const last = await ask();
+  last.confirm();
+  last.confirm();
+  assert.deepEqual(m.ops, ['ip-continue']);
+});
+
+test('an account change or an empty list cancels the pause question', async () => {
+  const body = document.body = new Element('body');
+  Element.prototype.focus = () => {};
+  const pause = { rule: 'score', canContinue: true, title: 'title', notice: 'notice', cardId: 'a', heldAt: 7 };
+  for (const change of [{ exclusiveAccounts: [] }, { installedEmail: pro().email }, { lifecycle: { readOnly: true } }]) {
+    const m = mount({ exclusiveAccounts: [plus(), pro()], pause });
+    await m.click('xc:go-on');
+    const scrim = body.children.at(-1);
+    m.view = { ...m.view, ...change };
+    m.draw();
+    assert.ok(scrim.inert);
+    assert.deepEqual(m.ops, []);
+  }
+});
+
+test('an undisplayed pause still masks secrets and stops requests', async () => {
+  const m = mount({ exclusiveAccounts: [plus()] });
+  await m.click('xc:eye');
+  assert.match(m.text(), /pw-a/);
+  const hidden = { ...m.view, secretsPaused: true };
+  m.card.checkAccess(hidden);
+  assert.doesNotMatch(m.text(), /pw-a|761 983/);
+  calls = [];
+  m.view = hidden;
+  m.draw();
+  await settle();
+  assert.doesNotMatch(m.text(), /密码|两步码|继续使用/);
+  assert.deepEqual(calls, []);
+});
+
+test('pausing wipes the previously rendered password and code', async () => {
+  const options = {};
+  const m = mount({ exclusiveAccounts: [{ ...plus(), login: 'server' }] }, options);
+  await m.click('xc:eye');
+  const old = m.rows;
+  assert.match(m.text(), /pw-a/);
+  options.signin = { phase: 'failed', id: 'a' };
+  m.view = { ...m.view, pause: { rule: 'region' }, exclusiveAllExhausted: true };
+  m.draw();
+  assert.doesNotMatch(old.map(n => n.text).join(' '), /pw-a|761 983/);
+  assert.doesNotMatch(m.text(), /密码|两步码/);
+});
+
+test('a pause during the pre-click refresh cancels the pending action', async () => {
+  const m = mount({ exclusiveAccounts: [plus()] }, { refresh: async () => {
+    m.view = { ...m.view, pause: { rule: 'region' } };
+    m.draw();
+  } });
+  await m.click('xc:login');
+  assert.deepEqual(m.ops, []);
+});
+
+test('a paused card suppresses quota alerts and fallback sign-in', () => {
+  const m = mount({ exclusiveAccounts: [{ ...plus(), login: 'server' }], pause: { rule: 'region' },
+    exclusiveAllExhausted: true }, { signin: { phase: 'failed', id: 'a' } });
+  assert.doesNotMatch(m.text(), /额度|上号/);
+  assert.ok(m.find('xc:signin-ok'));
+});

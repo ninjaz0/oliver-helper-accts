@@ -160,6 +160,8 @@ type LocalSnapshot struct {
 	// Address is nil while nothing recent is known.
 	Address *AddressQuality `json:"address,omitempty"`
 	Pause   *AddressPause   `json:"pause,omitempty"`
+	// AddressUntil is a local deadline in Unix milliseconds, also for cached windows.
+	AddressUntil int64 `json:"addressUntil,omitempty"`
 	// PauseOver: the login may come back and has not yet.
 	PauseOver bool `json:"pauseOver,omitempty"`
 	// UpdateLocked: the shell has ended hosting until the update.
@@ -669,7 +671,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 	grantsChanged = grantsChanged || !reflect.DeepEqual(c.exclusive, remote.ExclusiveState)
 	c.exclusive, c.quotaWanted, c.cardsAsked = remote.ExclusiveState, remote.QuotaWanted, reqSent.wall
 	c.cards.nudge()
-	addressChanged := c.hearAddressLocked(remote.Address, remote.Pause, reqSent.mono)
+	addressChanged := c.hearAddressLocked(remote.Address, remote.Pause, reqSent)
 	if at, err := time.Parse(time.RFC3339Nano, remote.ServerTime); err == nil {
 		c.serverSkew, c.serverSkewKnown = time.Until(at), true
 		c.listServerTime, c.listSent = at, reqSent
@@ -1016,7 +1018,16 @@ func (c *Core) desktopSnapshot(running bool) LocalSnapshot {
 // Only the read-only cloud helper omits the inventory. Its caller merges the
 // result with the local inventory before publishing it to the UI.
 func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
+	for {
+		if s, ok := c.snapshotOnce(readApps); ok {
+			return s
+		}
+	}
+}
+
+func (c *Core) snapshotOnce(readApps func([]string) store.AppInfo) (LocalSnapshot, bool) {
 	c.mu.Lock()
+	gen := c.identityGen
 	cfg := c.cfg
 	cfg.CodexHomes = slices.Clone(cfg.CodexHomes)
 	cfg.UsageDedicatedHomes = slices.Clone(cfg.UsageDedicatedHomes)
@@ -1083,12 +1094,22 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 
 	// A slow inventory probe must not republish a grant retired meanwhile.
 	c.mu.Lock()
+	// The app probe may span a logout or a new sign-in. Never pair the
+	// previous profile with the new device's cards or IP information.
+	if gen != c.identityGen {
+		c.mu.Unlock()
+		return LocalSnapshot{}, false
+	}
 	cloudGrants := append([]store.DeviceGrantView{}, c.cloudGrants...)
 	exclusive, address, pause := c.exclusive, c.addressLocked(), c.pauseLocked()
 	if activeRef.Source == "cloud" {
 		c.pauseOver = false
 	}
-	pauseOver := c.pauseOver
+	pauseOver := c.pauseOver && c.addressFreshLocked()
+	var addressUntil int64
+	if address != nil || pause != nil || pauseOver {
+		addressUntil = c.addressRead.wall.Add(addressAge).UnixMilli()
+	}
 	skew, skewKnown := c.serverSkew, c.serverSkewKnown
 	budgets := slices.Clone(c.budgets)
 	budgetCleaned := st.GrantID != "" && c.budgetCleanedGrant == st.GrantID
@@ -1127,6 +1148,7 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 		Address:          address,
 		Pause:            pause,
 		PauseOver:        pauseOver,
+		AddressUntil:     addressUntil,
 		UpdateLocked:     updateLocked,
 	}
 	snap.Version, snap.HomesVersion = snapshotVersions(cfg, snap.Grant, lifecycle)
@@ -1158,7 +1180,7 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 	if skewKnown {
 		snap.View.ServerTime = time.Now().Add(skew).UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)
 	}
-	return snap
+	return snap, true
 }
 
 func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage) (any, error) {
