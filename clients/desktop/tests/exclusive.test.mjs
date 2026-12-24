@@ -558,7 +558,10 @@ test('the card follows the sign-in in its window', async () => {
   const signin = { id: 'a', phase: 'window', step: '填写邮箱' };
   const m = mount({ exclusiveAccounts: [unseen(), pro()], exclusiveClientLogin: true }, { signin });
   await settle();
-  assert.ok(m.text().includes('填写邮箱') && m.text().includes('取消登录') && !m.text().includes('一键上号'), m.text());
+  assert.ok(m.text().includes('正在登录') && !m.text().includes('填写邮箱') && m.text().includes('取消登录') && !m.text().includes('一键上号'), m.text());
+  Object.assign(signin, { step: '正在等邮箱验证码', until: Date.now() + 60000 });
+  m.draw();
+  assert.ok(m.text().includes('正在等邮箱验证码'));
   assert.ok(m.text().includes('761 983'), 'for a step that has to be done by hand');
   await m.click('xc:signin-show');
   await m.click('xc:login');

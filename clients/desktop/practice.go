@@ -135,6 +135,8 @@ func practiceOnce(site *practice.Site, scene, shots string, round int, keep bool
 		select {
 		case <-arrived:
 			fmt.Printf("  %5.1f 秒 登录完成\n", time.Since(begin).Seconds())
+			w.say(signin.Status{Step: stepSignedIn})
+			time.Sleep(500 * time.Millisecond)
 			if keep {
 				for event := range w.events() {
 					fmt.Println("  窗口:", event)

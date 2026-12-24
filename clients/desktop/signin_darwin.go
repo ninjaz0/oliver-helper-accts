@@ -4,7 +4,7 @@ package main
 
 /*
 #cgo CFLAGS: -x objective-c -fobjc-arc
-#cgo LDFLAGS: -framework AppKit -framework WebKit
+#cgo LDFLAGS: -framework AppKit -framework WebKit -framework QuartzCore
 #include <stdlib.h>
 #include "signin_darwin.h"
 */
@@ -160,21 +160,24 @@ func (w *macSignin) say(s signin.Status) {
 // caller holds the lock.
 func (w *macSignin) write(native unsafe.Pointer) {
 	t := w.status.says(time.Now())
-	title, detail, bar, show := C.CString(t.Title), C.CString(t.Detail), C.CString(t.Bar), C.CString(w.status.Show)
-	defer C.free(unsafe.Pointer(title))
-	defer C.free(unsafe.Pointer(detail))
-	defer C.free(unsafe.Pointer(bar))
-	defer C.free(unsafe.Pointer(show))
-	urgent := C.int(0)
-	if t.Urgent {
-		urgent = 1
+	text := func(s string) *C.char { return C.CString(s) }
+	flag := func(b bool) C.int {
+		if b {
+			return 1
+		}
+		return 0
 	}
-	C.acctsSigninSay(native, title, detail, bar, show, C.double(t.Share), urgent)
+	says := C.AcctsSays{title: text(t.Title), detail: text(t.Detail), time: text(t.Time), strip: text(t.Strip), show: text(w.status.Show),
+		fill: C.double(t.Fill), counting: flag(t.Counting), urgent: flag(t.Urgent), alert: flag(t.Alert)}
+	C.acctsSigninSay(native, says)
+	for _, s := range []*C.char{says.title, says.detail, says.time, says.strip, says.show} {
+		C.free(unsafe.Pointer(s))
+	}
 	if w.tick != nil {
 		w.tick.Stop()
 		w.tick = nil
 	}
-	if t.Share > 0 {
+	if t.Counting && t.Fill > 0 {
 		w.tick = time.AfterFunc(time.Second, func() { w.with(w.write) })
 	}
 }

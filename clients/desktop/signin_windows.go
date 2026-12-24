@@ -93,10 +93,12 @@ func runSigninWindow(dir string) int {
 		room = screen.RcWork.toRect().H
 	}
 	height, _ := signinHeight(room, dpi)
+	colour := coverTheme(appsUseDarkMode()).canvas
+	canvas := application.NewRGB(uint8(colour>>16), uint8(colour>>8), uint8(colour))
 	p.window = p.app.Window.NewWithOptions(application.WebviewWindowOptions{
 		// Small from the start, with room for its frame. The cover sets the rest.
 		Name: "signin", Title: "登录 ChatGPT 账号", URL: first.Text, Width: coverWidth + 16, Height: coverHeight + 40,
-		BackgroundColour: application.NewRGB(255, 255, 255),
+		BackgroundColour: canvas,
 	})
 	p.window.RegisterHook(events.Common.WindowClosing, func(*application.WindowEvent) {
 		p.send(signinMessage{Do: "event", Text: signinClosed})

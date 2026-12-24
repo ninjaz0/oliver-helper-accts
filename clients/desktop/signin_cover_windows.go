@@ -6,6 +6,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/ninjaz0/oliver-helper-accts/clients/desktop/internal/brand"
 	"github.com/ninjaz0/oliver-helper-accts/internal/signin"
 	"golang.org/x/sys/windows"
 )
@@ -15,20 +16,22 @@ import (
 // page can be seen, so for the page nothing changes. When there is something to
 // do on the page, the cover shrinks to a bar above it.
 type signinCover struct {
-	main, plate          uintptr
-	title, detail, note  uintptr // texts
-	buttons              map[string]uintptr
-	send                 func(event string)
-	dpi                  uint32
-	colours              coverColours
-	brush, barBrush      uintptr
-	bold, plain, strong  uintptr // fonts
-	status               coverState
-	text                 coverSays
-	still                bool // the person wants no motion
-	shown                bool
-	pageWidth, pageHight int
-	begun                time.Time
+	main, plate              uintptr
+	title, clock, detail, up uintptr // texts, the last one above the page
+	texts                    map[uintptr]string
+	buttons                  map[string]uintptr
+	send                     func(event string)
+	dpi                      uint32
+	colours                  coverColours
+	brush                    uintptr
+	bold, plain, small       uintptr // fonts
+	status                   coverState
+	text                     coverSays
+	still                    bool // the person wants no motion
+	from                     float64
+	since                    time.Time // when the bar began to move from there
+	shown                    bool
+	pageWidth, pageHight     int
 }
 
 // The buttons, each with the event that it sends.
@@ -49,7 +52,7 @@ const (
 	swpNoSize, swpNoMove, swpNoZOrder, swpNoAct   = 0x1, 0x2, 0x4, 0x10
 	dtCentre, dtMiddle, dtSingle, dtWrap, dtMeas  = 0x1, 0x4, 0x20, 0x10, 0x400
 	odsSelected, odsFocus                         = 0x1, 0x10
-	coverTick                                     = 40 // ms
+	coverTick                                     = 15 // ms
 	coverClass                                    = "AcctsSigninCover"
 )
 
@@ -88,6 +91,8 @@ var (
 	gInk           = gdi32.NewProc("SetTextColor")
 	gGround        = gdi32.NewProc("SetBkColor")
 	gMode          = gdi32.NewProc("SetBkMode")
+	uIcon          = user32.NewProc("CreateIconFromResourceEx")
+	dAttribute     = windows.NewLazySystemDLL("dwmapi.dll").NewProc("DwmSetWindowAttribute")
 	gBits          = gdi32.NewProc("SetDIBitsToDevice")
 	coverOfProcess *signinCover // the process has one window
 )
@@ -132,17 +137,20 @@ func (c *signinCover) px(v int) int { return scaleDIP(v, c.dpi) }
 // newSigninCover puts the cover into a window. It runs on the thread of the
 // window, like everything else here.
 func newSigninCover(main uintptr, pageHeight int, send func(string)) *signinCover {
-	c := &signinCover{main: main, send: send, buttons: map[string]uintptr{}, colours: coverTheme(appsUseDarkMode()), begun: time.Now(), pageWidth: pageWidth, pageHight: pageHeight}
+	c := &signinCover{main: main, send: send, buttons: map[string]uintptr{}, texts: map[uintptr]string{}, colours: coverTheme(appsUseDarkMode()), pageWidth: pageWidth, pageHight: pageHeight}
 	coverOfProcess = c
 	animated := int32(1)
 	uSystem.Call(0x1042 /* are there animations */, 0, uintptr(unsafe.Pointer(&animated)), 0)
 	c.still = animated == 0
+	c.dress()
 	name, _ := windows.UTF16PtrFromString(coverClass)
 	class := wndClassEx{proc: windows.NewCallback(coverProc), name: name}
 	class.size = uint32(unsafe.Sizeof(class))
 	uRegister.Call(uintptr(unsafe.Pointer(&class)))
 	c.plate = c.child(0, coverClass, "", wsClipSiblings|0x02000000 /* clip the controls */, 0)
-	c.title, c.detail, c.note = c.child(c.plate, "STATIC", "", 0, 0), c.child(c.plate, "STATIC", "", 0, 0), c.child(c.plate, "STATIC", "", 0, 0)
+	const right, noPrefix = 0x2, 0x80
+	c.title, c.clock = c.child(c.plate, "STATIC", "", noPrefix, 0), c.child(c.plate, "STATIC", "", right|noPrefix, 0)
+	c.detail, c.up = c.child(c.plate, "STATIC", "", noPrefix, 0), c.child(c.plate, "STATIC", "", noPrefix, 0)
 	for i, b := range coverButtons {
 		c.buttons[b.event] = c.child(c.plate, "BUTTON", b.label, bsOwnerDraw|wsTabStop, i+1)
 	}
@@ -150,6 +158,32 @@ func newSigninCover(main uintptr, pageHeight int, send func(string)) *signinCove
 	uTimer.Call(c.plate, 1, coverTick, 0)
 	c.show(signin.Status{Step: "正在打开登录页"})
 	return c
+}
+
+// dress makes the title bar one with the canvas, and gives the window the icon of
+// this program. Windows 10 keeps its own colours.
+func (c *signinCover) dress() {
+	set := func(attribute uintptr, v uint32) { dAttribute.Call(c.main, attribute, uintptr(unsafe.Pointer(&v)), 4) }
+	dark := uint32(0)
+	if c.colours == coverTheme(true) {
+		dark = 1
+	}
+	set(20 /* dark buttons */, dark)
+	set(35 /* caption */, uint32(gdiColour(c.colours.canvas)))
+	set(36 /* its text */, uint32(gdiColour(c.colours.ink)))
+	for kind, size := range []int{16, 32} { // the small one, and the one of the task bar
+		size = scaleDIP(size, uint32(max(windowDPI(c.main), 96)))
+		raw := brand.PNG(brand.TileIcon(size))
+		if icon, _, _ := uIcon.Call(uintptr(unsafe.Pointer(&raw[0])), uintptr(len(raw)), 1, 0x00030000, uintptr(size), uintptr(size), 0); icon != 0 {
+			uSend.Call(c.main, 0x80 /* WM_SETICON */, uintptr(kind), icon)
+		}
+		runtime.KeepAlive(raw)
+	}
+}
+
+func windowDPI(h uintptr) uintptr {
+	dpi, _, _ := uDPI.Call(h)
+	return dpi
 }
 
 func (c *signinCover) child(parent uintptr, class, text string, style, id int) uintptr {
@@ -164,29 +198,32 @@ func (c *signinCover) child(parent uintptr, class, text string, style, id int) u
 
 // scale makes the fonts for the screen that the window is on.
 func (c *signinCover) scale() {
-	dpi, _, _ := uDPI.Call(c.main)
-	c.dpi = uint32(max(dpi, 96))
+	c.dpi = uint32(max(windowDPI(c.main), 96))
 	font := func(size, weight int) uintptr {
 		face, _ := windows.UTF16PtrFromString("Microsoft YaHei UI")
 		h, _, _ := gFont.Call(uintptr(-c.px(size)), 0, 0, 0, uintptr(weight), 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(face)))
 		return h
 	}
-	for _, old := range []uintptr{c.bold, c.plain, c.strong, c.brush, c.barBrush} {
+	for _, old := range []uintptr{c.bold, c.plain, c.small, c.brush} {
 		if old != 0 {
 			gDelete.Call(old)
 		}
 	}
-	c.bold, c.plain, c.strong = font(15, 600), font(13, 400), font(14, 600)
-	c.brush, _, _ = gBrush.Call(gdiColour(c.colours.plate))
-	c.barBrush, _, _ = gBrush.Call(gdiColour(c.colours.bar))
-	uSend.Call(c.title, wmSetFont, c.bold, 1)
-	uSend.Call(c.detail, wmSetFont, c.plain, 1)
-	uSend.Call(c.note, wmSetFont, c.strong, 1)
+	c.bold, c.plain, c.small = font(15, 600), font(13, 400), font(12, 400)
+	c.brush, _, _ = gBrush.Call(gdiColour(c.colours.canvas))
+	for h, f := range map[uintptr]uintptr{c.title: c.bold, c.up: c.bold, c.clock: c.plain, c.detail: c.plain} {
+		uSend.Call(h, wmSetFont, f, 1)
+	}
 }
 
 func (c *signinCover) covered() bool { return c.status.covered() }
 
+// set changes a text only if it is another one, so that nothing flickers.
 func (c *signinCover) set(h uintptr, text string) {
+	if old, ok := c.texts[h]; ok && old == text {
+		return
+	}
+	c.texts[h] = text
 	t, _ := windows.UTF16PtrFromString(text)
 	uText.Call(h, uintptr(unsafe.Pointer(t)))
 }
@@ -194,26 +231,46 @@ func (c *signinCover) set(h uintptr, text string) {
 // show changes what the cover says, and the size of the window where necessary.
 func (c *signinCover) show(s signin.Status) {
 	turned := !c.shown || c.status.Show != s.Show
+	was := c.text
 	c.shown = true
 	c.status.set(s, time.Now())
 	c.write()
 	if turned {
 		c.resize()
 	}
-	c.layout()
+	// Texts change by themselves. Only what appears or goes needs a new layout.
+	if turned || was.Alert != c.text.Alert || (was.Time == "") != (c.text.Time == "") || was.Detail != c.text.Detail || was.Strip != c.text.Strip && !c.covered() {
+		c.layout()
+	}
 }
 
 // write puts the texts into their places, and says whether anything changed.
 func (c *signinCover) write() bool {
-	t := c.status.says(time.Now())
+	now := time.Now()
+	t := c.status.says(now)
 	if t == c.text {
 		return false
 	}
+	// The bar slides from step to step. The time that is left just is what it is.
+	if t.Counting || c.text.Counting || c.text.Fill < 0 || t.Fill < c.text.Fill || c.still {
+		c.from, c.since = t.Fill, time.Time{}
+	} else if t.Fill != c.text.Fill {
+		c.from, c.since = c.fill(now), now
+	}
+	if t.Urgent != c.text.Urgent {
+		uInvalidate.Call(c.clock, 0, 1)
+	}
 	c.text = t
 	c.set(c.title, t.Title)
+	c.set(c.clock, t.Time)
 	c.set(c.detail, t.Detail)
-	c.set(c.note, t.Bar)
+	c.set(c.up, t.Strip)
 	return true
+}
+
+// fill is how far the bar is right now.
+func (c *signinCover) fill(now time.Time) float64 {
+	return c.from + (c.text.Fill-c.from)*ease(float64(now.Sub(c.since))/float64(barTime))
 }
 
 // height measures a text of a width.
@@ -228,10 +285,18 @@ func (c *signinCover) height(text string, font uintptr, width int) int {
 	return int(r.Bottom)
 }
 
+// The strip above the page has the mark in its small size, and a text.
+func (c *signinCover) stripText(width int) (left, top, wide, high int) {
+	left, top = c.px(coverSide+24+14), c.px(10)
+	wide = width - left - c.px(coverSide)
+	return left, top, wide, max(c.height(c.status.says(time.Now()).Strip, c.bold, wide), c.px(24))
+}
+
 func (c *signinCover) barHeight(width int) int {
-	h := c.height(c.status.says(time.Now()).Bar, c.strong, width-2*c.px(16)) + 2*c.px(12)
+	_, top, _, high := c.stripText(width)
+	h := top + high + c.px(16)
 	if c.status.Show == signin.ShowPage {
-		h += c.px(38)
+		h += c.px(coverButtonS + 12)
 	}
 	return h
 }
@@ -300,31 +365,40 @@ func (c *signinCover) place(h uintptr, x, y, w, high int, visible bool) {
 
 func (c *signinCover) layout() {
 	w, h := c.client()
-	covered := c.covered()
+	covered, t := c.covered(), c.text
 	if !covered {
 		h = c.barHeight(w)
 	}
 	uPlace.Call(c.plate, 0 /* to the top */, 0, 0, uintptr(w), uintptr(h), swpNoAct)
 	uShow.Call(c.plate, 5)
-	left := c.px(22 + c.signSize() + 12)
-	wide := w - left - c.px(22)
-	c.place(c.title, left, c.px(24), wide, c.px(22), covered)
-	c.place(c.detail, left, c.px(50), wide, max(h-c.px(50)-c.px(58), 0), covered)
-	c.place(c.note, c.px(16), c.px(12), w-2*c.px(16), max(c.barHeight(w)-c.px(12), 0), !covered && c.status.Show == signin.ShowCheck)
-	if c.status.Show == signin.ShowPage {
-		c.place(c.note, c.px(16), c.px(12), w-2*c.px(16), h-c.px(12)-c.px(46), true)
+	left, right := c.px(coverText), w-c.px(coverSide)
+	top := 19
+	switch {
+	case t.Detail != "":
+		top = 17
+	case t.Alert:
+		top = 27
 	}
-	right, across := w-c.px(22), c.px(16)
+	room := right - left
+	if t.Time != "" {
+		room -= c.px(76)
+	}
+	c.place(c.title, left, c.px(top), room, c.px(22), covered)
+	c.place(c.clock, right-c.px(76), c.px(top+1), c.px(76), c.px(20), covered && t.Time != "")
+	c.place(c.detail, left, c.px(39), right-left, c.px(40), covered && t.Detail != "")
+	x, y, wide, high := c.stripText(w)
+	c.place(c.up, x, y+c.px(1), wide, high, !covered)
+	across := x
 	for _, b := range coverButtons {
 		text := c.width(b.label, b.small)
 		handle := c.buttons[b.event]
 		if b.small {
-			c.place(handle, across, h-c.px(12)-c.px(28), text, c.px(28), c.status.Show == signin.ShowPage)
-			across += text + c.px(6)
+			c.place(handle, across, h-c.px(16+coverButtonS), text, c.px(coverButtonS), c.status.Show == signin.ShowPage)
+			across += text + c.px(8)
 			continue
 		}
 		visible := map[string]bool{signin.ShowCover: b.event == signinCancel, signin.ShowError: b.event != signinCancel, signin.ShowLate: b.event != signinBrowser}[c.status.Show]
-		c.place(handle, right-text, h-c.px(18)-c.px(34), text, c.px(34), visible)
+		c.place(handle, right-text, h-c.px(20+coverButton), text, c.px(coverButton), visible)
 		if visible {
 			right -= text + c.px(8)
 		}
@@ -347,38 +421,36 @@ func (c *signinCover) blit(dc uintptr, x, y int, p *picture) {
 	runtime.KeepAlive(p)
 }
 
-// signSize is larger for the ring of a countdown, which has to be read.
-func (c *signinCover) signSize() int {
-	if c.text.Share >= 0 {
-		return 28
-	}
-	return 18
-}
-
-// sign draws the ring, or the mark that something went wrong.
-func (c *signinCover) sign(dc uintptr) {
+// paint draws what no control does: the mark and the bar.
+func (c *signinCover) paint(dc uintptr) {
 	if !c.covered() {
+		p := newPicture(c.px(24), c.px(24), c.colours.canvas)
+		p.brand(c.colours.tile)
+		c.blit(dc, c.px(coverSide), c.px(10), p)
 		return
 	}
-	size, line := c.signSize(), float64(c.px(24))/10
-	p := newPicture(c.px(size), c.px(size), c.colours.plate)
-	switch {
-	case c.status.Show != signin.ShowCover:
-		p.alert(c.colours.warn, c.colours.plate)
-	case c.text.Share >= 0:
-		ink := accentColour
-		if c.text.Urgent {
-			ink = c.colours.warn
-		}
-		p.left(c.colours.edge, ink, line, c.text.Share)
-	default:
-		turn := 0.0
-		if !c.still {
-			turn = float64(time.Since(c.begun)%(800*time.Millisecond)) / float64(800*time.Millisecond)
-		}
-		p.ring(c.colours.edge, accentColour, line, turn)
+	p := newPicture(c.px(coverMark), c.px(coverMark), c.colours.canvas)
+	if c.text.Alert {
+		p.alert(c.colours.warnTile, c.colours.warn)
+	} else {
+		p.brand(c.colours.tile)
 	}
-	c.blit(dc, c.px(22), c.px(26), p)
+	c.blit(dc, c.px(coverSide), c.px(18), p)
+	c.meter(dc)
+}
+
+func (c *signinCover) meter(dc uintptr) {
+	if !c.covered() || c.text.Fill < 0 {
+		return
+	}
+	w, _ := c.client()
+	ink := accentColour
+	if c.text.Urgent {
+		ink = c.colours.warnFill
+	}
+	p := newPicture(max(w-c.px(coverText)-c.px(coverSide), 1), c.px(6), c.colours.canvas)
+	p.meter(c.colours.track, ink, c.fill(time.Now()))
+	c.blit(dc, c.px(coverText), c.px(50), p)
 }
 
 func (c *signinCover) drawButton(d *drawItem) {
@@ -386,22 +458,26 @@ func (c *signinCover) drawButton(d *drawItem) {
 		return
 	}
 	b := coverButtons[d.id-1]
-	fill, edge, ink, ground := c.colours.button, c.colours.edge, c.colours.ink, c.colours.plate
+	fill, press, ink := c.colours.button, c.colours.press, c.colours.ink
 	if b.primary {
-		fill, edge, ink = accentColour, accentColour, 0xFFFFFF
-	}
-	if b.small {
-		ground = c.colours.bar
+		fill, press, ink = accentColour, accentPress, 0xFFFFFF
 	}
 	if d.state&odsSelected != 0 {
-		fill = edge
+		fill = press
 	}
-	p := newPicture(int(d.area.Right), int(d.area.Bottom), ground)
-	p.button(fill, edge, float64(c.px(9)), float64(max(c.px(1), 1)))
+	edge, font := c.colours.edge, c.plain
+	if b.primary {
+		edge = fill
+	}
+	if b.small {
+		font = c.small
+	}
+	p := newPicture(int(d.area.Right), int(d.area.Bottom), c.colours.canvas)
+	p.button(fill, edge, float64(c.px(10)), float64(max(c.px(1), 1)))
 	c.blit(d.dc, 0, 0, p)
 	gMode.Call(d.dc, 1)
 	gInk.Call(d.dc, gdiColour(ink))
-	old, _, _ := gSelect.Call(d.dc, c.plain)
+	old, _, _ := gSelect.Call(d.dc, font)
 	t, _ := windows.UTF16FromString(b.label)
 	uDraw.Call(d.dc, uintptr(unsafe.Pointer(&t[0])), uintptr(len(t)-1), uintptr(unsafe.Pointer(&d.area)), dtCentre|dtMiddle|dtSingle)
 	gSelect.Call(d.dc, old)
@@ -423,12 +499,8 @@ func coverProc(h, msg, wp, lp uintptr) uintptr {
 	case wmPaint:
 		var ps paintStruct
 		dc, _, _ := uBegin.Call(h, uintptr(unsafe.Pointer(&ps)))
-		brush := c.brush
-		if !c.covered() {
-			brush = c.barBrush
-		}
-		uFill.Call(dc, uintptr(unsafe.Pointer(&ps.area)), brush)
-		c.sign(dc)
+		uFill.Call(dc, uintptr(unsafe.Pointer(&ps.area)), c.brush)
+		c.paint(dc)
 		uEnd.Call(h, uintptr(unsafe.Pointer(&ps)))
 		return 0
 	case wmTimer:
@@ -436,25 +508,26 @@ func coverProc(h, msg, wp, lp uintptr) uintptr {
 		if above, _, _ := uAbove.Call(h, 3); above != 0 {
 			uPlace.Call(h, 0, 0, 0, 0, 0, swpNoSize|swpNoMove|swpNoAct)
 		}
-		if c.status.Show == signin.ShowCover && (c.write() || c.text.Share < 0 && !c.still) {
+		// Once more after the bar has arrived, to have it there exactly.
+		if c.write() || !c.since.IsZero() {
+			if time.Since(c.since) > barTime {
+				c.since = time.Time{}
+			}
 			dc, _, _ := uGetDC.Call(h)
-			c.sign(dc)
+			c.meter(dc)
 			uReleaseDC.Call(h, dc)
 		}
 		return 0
 	case wmCtlStatic:
-		ink, ground, brush := c.colours.ink, c.colours.plate, c.brush
-		switch lp {
-		case c.detail:
+		ink := c.colours.ink
+		if lp == c.detail || lp == c.clock {
 			if ink = c.colours.soft; c.text.Urgent {
 				ink = c.colours.warn
 			}
-		case c.note:
-			ink, ground, brush = c.colours.warn, c.colours.bar, c.barBrush
 		}
 		gInk.Call(wp, gdiColour(ink))
-		gGround.Call(wp, gdiColour(ground))
-		return brush
+		gGround.Call(wp, gdiColour(c.colours.canvas))
+		return c.brush
 	case wmDrawItem:
 		c.drawButton(drawItemAt(lp))
 		return 1
