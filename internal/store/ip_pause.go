@@ -835,3 +835,25 @@ func (s *Store) RecordIPBans() error {
 	}
 	return tx.Commit()
 }
+
+// IPGeoSince remembers the first observation of this file across restarts.
+func (s *Store) IPGeoSince(version string) (time.Time, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer tx.Rollback()
+	var at int64
+	err = tx.QueryRow(`SELECT value FROM meta WHERE key='ip_geo_since' AND (SELECT value FROM meta WHERE key='ip_geo_version')=?`, version).Scan(&at)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return time.UnixMilli(at), err
+	}
+	now := s.now()
+	if err := setMetaTx(tx, "ip_geo_version", version); err != nil {
+		return time.Time{}, err
+	}
+	if err := setMetaTx(tx, "ip_geo_since", fmt.Sprint(now.UnixMilli())); err != nil {
+		return time.Time{}, err
+	}
+	return now, tx.Commit()
+}

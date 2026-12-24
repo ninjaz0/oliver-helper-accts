@@ -1163,3 +1163,16 @@ func TestIPCrowdIncludesRecentDepartures(t *testing.T) {
 	e.run(8 * time.Minute)
 	e.want(a, "region")
 }
+
+func TestIPGeoChangeSurvivesRestart(t *testing.T) {
+	e := newIPEnv(t)
+	d := e.computer("one")
+	e.rules(store.IPPause, store.IPObserve)
+	e.run(3 * time.Minute)
+	e.region("2026-12-02", map[string]testutil.MMDBPlace{"8.8.8.0/24": {ISO: "CN", Country: testutil.NamesZH("中国", "China")}})
+	e.run(2 * time.Minute)
+	e.want(d, "")
+	e.s.ip = newIPServer(&e.s.ip.cfg)
+	e.run(time.Minute)
+	e.want(d, "")
+}

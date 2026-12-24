@@ -274,11 +274,12 @@ func (s *Server) watchIP(ctx context.Context) error {
 		}
 	}
 	if version := s.egress.cfg.Geo.Status().Version; version != i.geo {
-		i.mu.Lock()
-		if i.geo != "" {
-			i.geoSince = now
+		since, err := s.store.IPGeoSince(version)
+		if err != nil {
+			return err
 		}
-		i.geo = version
+		i.mu.Lock()
+		i.geo, i.geoSince = version, since
 		i.mu.Unlock()
 	}
 	blocked := s.ipBlocked(now)
@@ -386,9 +387,9 @@ func (j ipJudge) region(st egressstore.Stretch) (iso string, kind ipwatch.Kind, 
 		why = "unknown"
 	case kind == ipwatch.Unsure:
 		why = "sources"
-	case kind == ipwatch.Hit && j.now.Sub(j.ip.geoSince) < ipGeoSettle && st.Place.Version != "" && st.Place.Version != j.ip.geo:
+	case kind == ipwatch.Hit && st.Place.Version != "" && (j.ip.geoSince.IsZero() || j.now.Sub(j.ip.geoSince) < ipGeoSettle || geo.Status().Version != j.ip.geo):
 		// The address is the same as before, only the file says something else.
-		if was := geo.Lookup(st.Addr); was.Country != st.Place.Country || was.Country == "中国" && specialRegion(was.Region) != specialRegion(st.Place.Region) {
+		if was := geo.Lookup(st.Addr); was.Version != st.Place.Version && (was.Country != st.Place.Country || was.Country == "中国" && specialRegion(was.Region) != specialRegion(st.Place.Region)) {
 			kind, why = ipwatch.Unsure, "file"
 		}
 	}
