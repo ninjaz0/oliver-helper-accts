@@ -7,13 +7,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/ninjaz0/oliver-helper-accts/internal/appinstall"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
@@ -103,25 +103,18 @@ func cachedAppInfo(codexHomes []string) store.AppInfo {
 }
 
 type inventoryProbe struct {
-	Status string
-	At     time.Time
+	Status         string
+	DesktopUnknown bool
+	At             time.Time
 }
 
 var lastInventoryProbe atomic.Pointer[inventoryProbe]
 
 func probeAppInfo() store.AppInfo {
 	version, status := probeCodexCLI("codex")
-	lastInventoryProbe.Store(&inventoryProbe{status, time.Now().UTC()})
 	info := store.AppInfo{CodexCLIVersion: version}
-
-	switch runtime.GOOS {
-	case "darwin":
-		detectMacDesktop(&info)
-	case "windows":
-		detectWindowsDesktop(&info)
-	case "linux":
-		detectLinuxDesktop(&info)
-	}
+	known := detectDesktop(&info)
+	lastInventoryProbe.Store(&inventoryProbe{status, !known, time.Now().UTC()})
 	return info
 }
 
@@ -157,34 +150,16 @@ func probeCodexCLI(bin string) (string, string) {
 	return strings.TrimSpace(s), "ok"
 }
 
-var plistKeyValRe = regexp.MustCompile(`(?s)<key>([^<]+)</key>\s*<string>([^<]*)</string>`)
-
-func detectMacDesktop(info *store.AppInfo) {
-	home, _ := os.UserHomeDir()
-	candidates := []string{
-		"/Applications/ChatGPT.app",
-		filepath.Join(home, "Applications", "ChatGPT.app"),
-		"/Applications/Codex.app",
-		filepath.Join(home, "Applications", "Codex.app"),
+// detectDesktop fills in the installed ChatGPT. It reports false if this
+// computer could not say whether there is one.
+func detectDesktop(info *store.AppInfo) bool {
+	app := appinstall.Find()
+	info.DesktopAppName, info.DesktopAppVersion = app.Name, app.Version
+	if runtime.GOOS == "darwin" && app.State == appinstall.Installed {
+		info.DesktopBundleID = appinstall.BundleID
+		info.DesktopEmbeddedCLIVersion = readEmbeddedCodexVersion(app.Path)
 	}
-	for _, appPath := range candidates {
-		plistPath := filepath.Join(appPath, "Contents", "Info.plist")
-		raw, err := os.ReadFile(plistPath)
-		if err != nil {
-			continue
-		}
-		kv := map[string]string{}
-		for _, m := range plistKeyValRe.FindAllStringSubmatch(string(raw), -1) {
-			if len(m) == 3 {
-				kv[m[1]] = m[2]
-			}
-		}
-		info.DesktopAppName = firstStr(kv["CFBundleDisplayName"], kv["CFBundleName"], strings.TrimSuffix(filepath.Base(appPath), ".app"))
-		info.DesktopAppVersion = firstStr(kv["CFBundleShortVersionString"], kv["CFBundleVersion"])
-		info.DesktopBundleID = kv["CFBundleIdentifier"]
-		info.DesktopEmbeddedCLIVersion = readEmbeddedCodexVersion(appPath)
-		return
-	}
+	return app.State != appinstall.Unknown
 }
 
 func readEmbeddedCodexVersion(appPath string) string {
@@ -239,34 +214,6 @@ func desktopRunning(distrustStopped bool) bool {
 	c.running = running
 	c.expires = time.Now().Add(3 * time.Second)
 	return running
-}
-
-func detectWindowsDesktop(info *store.AppInfo) {
-	localApp := os.Getenv("LOCALAPPDATA")
-	if localApp == "" {
-		return
-	}
-	for _, c := range []struct {
-		name string
-		rel  string
-	}{
-		{"ChatGPT", filepath.Join("Programs", "ChatGPT", "ChatGPT.exe")},
-		{"Codex", filepath.Join("Programs", "Codex", "Codex.exe")},
-	} {
-		if _, err := os.Stat(filepath.Join(localApp, c.rel)); err == nil {
-			info.DesktopAppName = c.name
-			return
-		}
-	}
-}
-
-func detectLinuxDesktop(info *store.AppInfo) {
-	for _, p := range []string{"/opt/ChatGPT", "/opt/Codex"} {
-		if _, err := os.Stat(p); err == nil {
-			info.DesktopAppName = filepath.Base(p)
-			return
-		}
-	}
 }
 
 func firstStr(vals ...string) string {
