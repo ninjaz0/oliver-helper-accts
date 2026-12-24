@@ -194,7 +194,6 @@ export function createBudgetAdmin(ui) {
             ? '<p class="budget-notice">下期预约当前缺少可用基准，结转时将重新检查。</p>' : '');
       }).join('')
       : `<div class="empty"><h3 class="empty__title">还没有个人额度规则</h3>
-        <p class="empty__desc">可为一个用户设置整个号池或单个共享账号的上限。</p>
         <button type="button" class="btn btn--sm" data-budget-new>设置额度</button></div>`);
     const baseline = $('#budget-baseline');
     morph(baseline, sourceSummary(result.planSources) + calibrationSummary(result.calibration, true));

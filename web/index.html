@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="light">
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
   <title>Oliver ACCTS · 客户门户</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="portal.css">
@@ -24,6 +24,10 @@
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
     <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></symbol>
     <symbol id="i-admin" viewBox="0 0 24 24"><path d="M12 3 5 6v5.5c0 4.2 2.9 8 7 9.5 4.1-1.5 7-5.3 7-9.5V6l-7-3Z"/><path d="m9.5 12 1.8 1.8 3.4-3.6"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><g fill="currentColor" stroke="none"><circle cx="5.5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="18.5" cy="12" r="1.6"/></g></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 6.5h16M9.25 6.5V4.75a1.25 1.25 0 0 1 1.25-1.25h3a1.25 1.25 0 0 1 1.25 1.25V6.5M6 6.5l.85 12.4A1.75 1.75 0 0 0 8.6 20.5h6.8a1.75 1.75 0 0 0 1.75-1.6L18 6.5"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11.5" height="11.5" rx="2.25"/><path d="M15.5 5.5v-.25a1.75 1.75 0 0 0-1.75-1.75h-8A2.25 2.25 0 0 0 3.5 5.75v8a1.75 1.75 0 0 0 1.75 1.75h.25"/></symbol>
+    <symbol id="i-help" viewBox="0 0 24 24"><path d="M20 11.5a8 8 0 0 1-11.6 7.1L4 20l1.4-4.2A8 8 0 1 1 20 11.5Z"/></symbol>
   </svg>
 
   <div id="toast-region" class="toast-region" aria-live="polite"></div>
@@ -48,17 +52,19 @@
   </main>
 
   <!-- Tenant Login -->
-  <main id="portal-login" class="center-stage" hidden>
-    <div class="auth-stack">
-      <section class="auth-card">
-        <div class="auth-brand">
-          <span class="brand-mark brand-mark--lg" aria-hidden="true"><svg class="brand-mark__glyph"><use href="#i-brand"></use></svg></span>
-          <div>
-            <div class="auth-brand__name">Oliver ACCTS</div>
-            <div class="auth-brand__sub">客户门户</div>
-          </div>
-        </div>
-        <div class="segmented segmented--fill" id="auth-mode" role="group" aria-label="登录或注册">
+  <main id="portal-login" class="auth" hidden>
+    <div class="auth__art" aria-hidden="true">
+      <svg viewBox="0 0 680 860" preserveAspectRatio="xMidYMid slice"><circle class="auth__ring" cx="206" cy="470" r="236"/><circle class="auth__dot" cx="552" cy="470" r="88"/></svg>
+      <div class="auth__name"><span class="brand-mark brand-mark--lg"><svg class="brand-mark__glyph"><use href="#i-brand"></use></svg></span>Oliver ACCTS</div>
+    </div>
+    <div class="auth__side">
+      <div class="auth__top">
+        <span class="auth__small" aria-hidden="true"><span class="brand-mark"><svg class="brand-mark__glyph"><use href="#i-brand"></use></svg></span></span>
+        <button type="button" class="link-btn" id="btn-login-download" data-open-download><svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg><span>下载客户端</span></button>
+      </div>
+      <section class="auth__form auth-card">
+        <h1 class="sr-only">Oliver ACCTS</h1>
+        <div class="segmented auth__tabs" id="auth-mode" role="group" aria-label="登录或注册">
           <button type="button" class="segmented__item is-active" aria-pressed="true" data-auth-mode="login">登录</button>
           <button type="button" class="segmented__item" aria-pressed="false" data-auth-mode="register">注册</button>
         </div>
@@ -91,12 +97,12 @@
         <form id="portal-login-form" class="form-stack" novalidate>
           <div class="field">
             <label class="field__label" for="portal-user">账号</label>
-            <input id="portal-user" class="input" type="text" autocomplete="username" spellcheck="false" placeholder="输入账号" required>
+            <input id="portal-user" class="input" type="text" autocomplete="username" autocapitalize="off" spellcheck="false" required>
           </div>
           <div class="field">
             <label class="field__label" for="portal-key">密码</label>
             <div class="input-group">
-              <input id="portal-key" class="input" type="password" autocomplete="current-password" spellcheck="false" placeholder="输入密码" required>
+              <input id="portal-key" class="input" type="password" autocomplete="current-password" spellcheck="false" required>
               <button type="button" class="input-group__btn" id="btn-portal-toggle-key" aria-label="显示密码" aria-pressed="false">
                 <svg class="icon"><use href="#i-eye"></use></svg>
               </button>
@@ -110,101 +116,83 @@
           <button type="submit" class="btn btn--primary btn--lg btn--block" id="portal-login-submit">登录</button>
         </form>
       </section>
-      <button type="button" class="auth-download" id="btn-login-download" data-open-download>
-        <span class="auth-download__icon" aria-hidden="true"><svg class="icon"><use href="#i-laptop"></use></svg></span>
-        <span class="auth-download__text">
-          <span class="auth-download__title">下载桌面客户端</span>
-          <span class="auth-download__sub">支持 macOS 与 Windows</span>
-        </span>
-        <svg class="icon auth-download__chevron" aria-hidden="true"><use href="#i-chevron"></use></svg>
-      </button>
     </div>
   </main>
 
   <!-- Portal App -->
   <div id="portal-app" class="portal-shell" hidden>
-    <header class="portal-header">
-      <div class="portal-header__inner">
-        <div class="portal-brand">
+    <header class="site">
+      <div class="wrap site__in">
+        <div class="site__brand">
           <span class="brand-mark" aria-hidden="true"><svg class="brand-mark__glyph"><use href="#i-brand"></use></svg></span>
-          <span class="portal-brand__product">Oliver ACCTS</span>
-          <div class="portal-brand__tenant" id="portal-brand-tenant" hidden>
-            <span class="portal-brand__sep" aria-hidden="true"></span>
-            <span class="portal-brand__name" id="portal-tenant-name"></span>
-            <span class="badge badge--neutral portal-brand__sub" id="portal-tenant-meta" hidden></span>
-          </div>
+          <span class="site__name">Oliver ACCTS</span>
         </div>
-        <div class="topbar__actions">
+        <nav class="segmented site__nav" id="portal-nav" aria-label="主导航" hidden>
+          <button type="button" class="segmented__item is-active" aria-current="page" data-view="service">首页</button>
+          <button type="button" class="segmented__item" data-view="shop">商店</button>
+          <button type="button" class="segmented__item" data-view="wallet">账单</button>
+          <button type="button" class="segmented__item" data-view="invite">邀请</button>
+        </nav>
+        <div class="site__side">
           <a href="/admin/" class="btn btn--sm" id="btn-back-admin" aria-label="管理后台" hidden>
             <svg class="icon"><use href="#i-admin"></use></svg><span>管理后台</span>
           </a>
-          <button type="button" class="btn btn--sm" id="btn-portal-download" aria-label="下载客户端" data-open-download>
-            <svg class="icon"><use href="#i-download"></use></svg><span>下载客户端</span>
-          </button>
-          <button type="button" class="btn btn--sm" id="btn-portal-refresh">
-            <svg class="icon"><use href="#i-refresh"></use></svg><span>刷新</span>
-          </button>
-          <button type="button" class="btn btn--sm" id="btn-portal-logout" aria-label="退出登录">
-            <svg class="icon"><use href="#i-logout"></use></svg><span>退出</span>
-          </button>
+          <button type="button" class="icon-btn" id="btn-portal-refresh" aria-label="刷新"><svg class="icon"><use href="#i-refresh"></use></svg></button>
+          <div class="site__money" id="site-money" hidden>
+            <span class="site__balance"><span>余额</span> <strong class="num" id="site-balance"></strong></span>
+            <button type="button" class="btn btn--sm" id="site-topup">充值</button>
+          </div>
+          <button type="button" class="avatar" id="btn-account" popovertarget="account-menu" aria-haspopup="menu" aria-label="我的账户"><span id="portal-initial" aria-hidden="true"></span></button>
+          <div class="menu" id="account-menu" popover role="menu" aria-label="我的账户">
+            <span class="menu__head" id="portal-brand-tenant" hidden><strong id="portal-tenant-name"></strong><span id="portal-tenant-meta" hidden></span></span>
+            <button type="button" role="menuitem" class="menu__item" id="menu-security" data-view="security" hidden><svg class="icon"><use href="#i-admin"></use></svg><span>账号安全</span></button>
+            <button type="button" role="menuitem" class="menu__item" id="btn-portal-download" data-open-download><svg class="icon"><use href="#i-download"></use></svg><span>下载客户端</span></button>
+            <button type="button" role="menuitem" class="menu__item" id="btn-portal-logout"><svg class="icon"><use href="#i-logout"></use></svg><span>退出登录</span></button>
+          </div>
         </div>
       </div>
     </header>
+    <div id="sync-warning" class="notice-line" role="alert" hidden></div>
 
     <main class="portal-main">
-      <div class="portal-context" id="portal-context" hidden>
+      <div class="wrap portal-context" id="portal-context" hidden>
         <label class="field__label" for="portal-tenant-select">查看用户</label>
         <select class="select" id="portal-tenant-select"></select>
         <strong id="preview-target" role="status"></strong>
       </div>
-      <div class="portal-bar">
-        <nav class="segmented portal-nav" id="portal-nav" aria-label="门户导航" hidden>
-          <button type="button" class="segmented__item is-active" aria-current="page" data-view="service">我的服务</button>
-          <button type="button" class="segmented__item" data-view="shop">商店</button>
-          <button type="button" class="segmented__item" data-view="orders">订单</button>
-          <button type="button" class="segmented__item" data-view="wallet">钱包</button>
-          <button type="button" class="segmented__item" data-view="invite">邀请好友</button>
-          <button type="button" class="segmented__item" data-view="security">账号安全</button>
-        </nav>
-        <div id="sync-warning" role="alert" hidden></div>
-      </div>
-      <div id="shop-notice" class="banner banner--warn" role="status" hidden></div>
-      <div id="portal-shop" class="portal-content" hidden></div>
+      <div id="portal-shop" hidden></div>
       <div id="portal-service">
-      <section id="portal-budgets" class="panel" hidden></section>
-      <div class="portal-content" id="portal-content"></div>
-
-      <section id="portal-history" class="panel" hidden></section>
+        <div id="portal-content"></div>
+        <section id="portal-budgets" class="wrap panel" hidden></section>
+        <section id="portal-history" class="wrap panel" hidden></section>
+      </div>
 
       <!-- Observed token usage: tenant-scoped, loaded on demand (never part of /api/state). -->
-      <section class="panel usage-portal" id="portal-usage" hidden>
-        <div class="panel__head">
-          <div>
-            <h2 class="panel__title">用量统计</h2>
-            <div class="usage-panel-sub" id="pu-sub" role="status"></div>
-          </div>
+      <section class="wrap page" id="portal-usage" hidden>
+        <button type="button" class="link-btn page__back" data-view="service"><svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg><span>首页</span></button>
+        <div class="page__head">
+          <h1>用量</h1>
           <div class="segmented" id="pu-range" role="group" aria-label="时间范围">
-            <button type="button" class="segmented__item" aria-pressed="false" data-pu-range="7">7 天</button>
-            <button type="button" class="segmented__item is-active" aria-pressed="true" data-pu-range="30">30 天</button>
+            <button type="button" class="segmented__item is-active" aria-pressed="true" data-pu-range="7">7 天</button>
+            <button type="button" class="segmented__item" aria-pressed="false" data-pu-range="30">30 天</button>
             <button type="button" class="segmented__item" aria-pressed="false" data-pu-range="90">90 天</button>
           </div>
         </div>
-        <div class="usage-portal__body">
-          <div id="pu-summary" aria-live="polite"></div>
-          <div id="pu-trend"></div>
-        </div>
-        <div class="usage-portal__bar">
-          <h3 class="usage-portal__title">用量分布</h3>
+        <div class="row-note" id="pu-sub" role="status"></div>
+        <div id="pu-summary" aria-live="polite"></div>
+        <div id="pu-trend"></div>
+        <div class="panel__head usage-portal__bar">
+          <h2 class="panel__title">分布</h2>
           <div class="segmented" id="pu-by" role="group" aria-label="分布维度">
-            <button type="button" class="segmented__item is-active" aria-pressed="true" data-pu-by="device">按设备</button>
+            <button type="button" class="segmented__item is-active" aria-pressed="true" data-pu-by="device">按电脑</button>
             <button type="button" class="segmented__item" aria-pressed="false" data-pu-by="model">按模型</button>
             <button type="button" class="segmented__item" aria-pressed="false" data-pu-by="account">按账号</button>
           </div>
         </div>
         <div id="pu-breakdown"></div>
       </section>
-      </div>
     </main>
+    <footer class="wrap foot"><span>Oliver ACCTS</span><button type="button" class="foot__link" data-open-download>下载客户端</button><button type="button" class="foot__link" id="foot-security" data-view="security" hidden>账号安全</button></footer>
   </div>
 
   <dialog id="portal-modal" aria-labelledby="pm-title" class="modal">

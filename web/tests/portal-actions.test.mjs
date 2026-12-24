@@ -109,22 +109,21 @@ test('newly issued pair is excluded on reopen while state readback is blocked', 
   await drain();
 });
 
-const grants = n => new RegExp(`生效授权</span>\\s*<span class="quota-card__num">${n}<`);
-
 test('deadline repaints grant and disables rotation while snapshot refresh fails', async t => {
   const { $, act, state, advance } = await portal(t, { status: 'active' });
   act({ pRotate: 'g' });
   assert.ok(!$('#confirm-action').disabled);
   state.mock.mockImplementation(async () => { throw new APIError('离线', 503); });
-  assert.match($('#portal-content').innerHTML, grants(1));
+  const shown = $('#portal-content').innerHTML;
+  assert.match(shown, /还能用/);
+  assert.equal(shown.match(/data-p-rotate="g"/g).length, 1, 'what is at the top is not offered again below');
+  assert.doesNotMatch(shown, /data-p-assign="a"/);
   advance(1000);
   await drain();
   const html = $('#portal-content').innerHTML;
   assert.ok($('#confirm-action').disabled);
   assert.match($('#pm-body').textContent, /待核对/);
-  assert.match(html, grants(0));
-  assert.match(html, /quota-card__hint">待核对 1</);
-  assert.doesNotMatch(html, />生效</);
+  assert.doesNotMatch(html, /使用中/);
   assert.match(html, /data-p-rotate="g" disabled/);
   assert.match(html, /badge--warn">待核对/);
 });
@@ -243,6 +242,7 @@ test('an interrupted logout cannot keep the next session busy or unlock its pend
   assert.equal($('#portal-login').hidden, false);
   t.mock.method(api, 'signIn', async () => ({ role: 'tenant' }));
   t.mock.method(api, 'orders', async () => ({ orders: [] }));
+  t.mock.method(api, 'shop', async () => ({ products: [], wallet: { cash: 0, bonus: 0 } }));
   $('#portal-user').value = 'sample';
   $('#portal-key').value = 'sample';
   $('#portal-code').value = '';

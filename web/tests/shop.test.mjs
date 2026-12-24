@@ -1,7 +1,7 @@
 import { api } from '../api.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { availability, browser, createShop, inviteFrom, inviteLink, directPay, endingSoon, entriesTable, orderCard, orderStatus, ordersWith, parseYuan, productCard, purchaseNote, renewable, yuan } from '../shop.js';
+import { availability, browser, byMonth, compare, createShop, describe, inviteFrom, inviteLink, directPay, endingSoon, entriesTable, orderCard, orderStatus, ordersWith, parseYuan, productCard, purchaseNote, renewable, yuan } from '../shop.js';
 import { orderActions, parseSigned, productPayload } from '../admin/shop.js';
 
 const now = Date.parse('2026-12-22T00:00:00Z');
@@ -31,8 +31,11 @@ test('a product says whether it can be had now, later or not at all', () => {
   assert.equal(availability(renew, [order])[1], true);
   assert.equal(availability({ ...renew, plan: 'pro' }, [order])[1], false);
   assert.match(productCard(card, {}, []), /data-buy="p1" >购买/);
-  assert.match(productCard({ ...card, stock: 0 }, {}, []), />购买<\/button>[^]*补货后交付/);
-  assert.doesNotMatch(productCard({ ...card, stock: 0, waiting: 2 }, {}, []), /排队|无货/);
+  // What waits for new stock is bought like the rest. Only the delivery differs.
+  const later = productCard({ ...card, stock: 0, waiting: 2 }, {}, []);
+  assert.match(later, /补货后交付[^]*btn--primary" data-buy="p1" >购买/);
+  assert.doesNotMatch(later, /排队|无货|2 人/);
+  assert.match(productCard({ ...card, stock: 0, allowQueue: false }, {}, []), /暂时无货[^]*data-buy="p1" disabled/);
   assert.match(productCard(card, { paused: true }, []), /data-buy="p1" disabled/);
   assert.match(productCard({ ...card, special: true }, {}, []), /老用户价/);
   assert.doesNotMatch(productCard({ ...card, name: '<img src=x>', description: '<b>' }, {}, []), /<img|<b>/);
@@ -155,6 +158,7 @@ test('coming back from the payment page asks at most twice, and settles once', a
   const slot = {}, went = [], said = [];
   const root = { dataset: {}, childElementCount: 0, addEventListener() {}, replaceChildren() {}, querySelector: sel => sel === '#topup-status' ? slot : sel === '[data-check-topup]' && /data-check/.test(slot.innerHTML) ? { dataset: { checkTopup: 't1' } } : null };
   t.mock.method(api, 'wallet', async () => ({ wallet: { cash: 0, bonus: 0 }, topups: [pending], entries: [] }));
+  t.mock.method(api, 'orders', async () => ({ orders: [], next: 0 }));
   t.mock.method(api, 'shop', async () => ({ products: [], wallet: { cash: 0, bonus: 0 }, canTopup: true, topupMin: 100, topupMax: 1000 }));
   t.mock.method(api, 'topup', async () => pending);
   let answer = pending;
@@ -200,6 +204,7 @@ async function walletPage(t) {
   const paid = { ...pending, status: 'paid', purchase: { status: 'placed', name: 'Plus' } };
   const wallet = { wallet: { cash: 0, bonus: 0 }, topups: [pending], entries: [] };
   const load = t.mock.method(api, 'wallet', async () => wallet);
+  t.mock.method(api, 'orders', async () => ({ orders: [], next: 0 }));
   t.mock.method(api, 'shop', async () => ({ products: [], wallet: wallet.wallet }));
   const poll = t.mock.method(api, 'topup', async () => pending);
   const check = t.mock.method(api, 'checkTopup', async no => { calls.push(no); return pending; });
@@ -286,4 +291,23 @@ test('a payment that settled during a refresh is noticed by the next poll', asyn
   await advance(3000);
   assert.deepEqual(went, ['orders']);
   shop.reset();
+});
+
+test('the description of a product fills the comparison, and nothing is made up', () => {
+  assert.deepEqual(describe('日常写代码\n代码审查：有\n说明见 https://a.test/x\n每人一份'), { rows: [['代码审查', '有']], line: '日常写代码', more: '说明见 https://a.test/x\n每人一份' });
+  assert.deepEqual(describe(''), { rows: [], line: '', more: '' });
+  const pro = { ...card, id: 'p2', plan: 'pro', stock: 0, waiting: 1, description: '代码审查：<b>' };
+  const html = compare([card, pro]);
+  assert.match(html, /有效期[^]*28 天[^]*28 天[^]*交付[^]*立即交付[^]*补货后交付/);
+  assert.match(html, /代码审查[^]*<td>—<\/td><td>&lt;b&gt;<\/td>/);
+  assert.doesNotMatch(html, /5 小时|限额/);
+  assert.equal(compare([card]), '');
+  assert.equal(compare([{ ...card, description: '日常写代码' }, { ...pro, description: '' }]), '', 'nothing to compare beyond what the cards say');
+  assert.doesNotMatch(productCard(card, {}, []), /product__line">[^<]/);
+});
+
+test('a month only has a sum when all of it is there', () => {
+  const rows = [{ at: at(0), paid: 100, html: 'a' }, { at: at(-40), paid: 50, html: 'b' }];
+  assert.match(byMonth(rows, true), /¥1\.00[^]*¥0\.50/);
+  assert.doesNotMatch(byMonth(rows, false), /¥0\.50/);
 });

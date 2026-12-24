@@ -685,6 +685,17 @@ export function fmtExactInt(n) {
   return Math.round(v).toLocaleString('en-US');
 }
 
+/** On a phone a row becomes a block, where every value needs the name of its column. */
+export function labelled(html) {
+  const heads = [...html.slice(0, html.indexOf('</thead>')).matchAll(/<th\b[^>]*>([^]*?)<\/th>/g)].map(m => m[1].includes('<') ? '' : m[1]);
+  const at = html.indexOf('<tbody');
+  if (at < 0) return html;
+  return html.slice(0, at) + html.slice(at).split(/(?=<tr[ >])/).map((row) => {
+    let i = 0;
+    return row.replace(/<td\b(?! data-label)/g, () => { const name = heads[i++]; return i > 1 && name ? `<td data-label="${name}"` : '<td'; });
+  }).join('');
+}
+
 // Device usage-collection state badge.
 export function usageStateMeta(state) {
   switch (state) {

@@ -88,6 +88,9 @@ async function request(...args) {
   }
 }
 
+// No answer from this server: no network, or a proxy or sign-in page answered instead.
+const unreachable = '连不上服务器，请检查网络或代理后重试';
+
 async function send(method, path, body, { signal, timeoutMs = 30000 } = {}) {
   const generation = loginGeneration;
   const controller = new AbortController();
@@ -123,7 +126,7 @@ async function send(method, path, body, { signal, timeoutMs = 30000 } = {}) {
     if (res.ok) {
       const type = res.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
       if (type !== 'application/json') {
-        throw new APIError('服务端未返回 application/json 响应', res.status);
+        throw new APIError(unreachable, res.status);
       }
     }
 
@@ -133,7 +136,7 @@ async function send(method, path, body, { signal, timeoutMs = 30000 } = {}) {
     try {
       data = JSON.parse(text);
     } catch {
-      if (res.ok) throw new APIError('服务端返回的 JSON 无效', res.status);
+      if (res.ok) throw new APIError(unreachable, res.status);
     }
     if (!res.ok) {
       throw new APIError(data?.error || `请求失败 (${res.status})`, res.status, data);
@@ -148,7 +151,7 @@ async function send(method, path, body, { signal, timeoutMs = 30000 } = {}) {
     if (controller.signal.aborted) {
       throw new APIError(signal?.aborted ? '请求已取消' : '请求超时，请核对最新状态', 0);
     }
-    throw new APIError('无法连接到服务器，请检查服务是否已启动', 0);
+    throw new APIError(unreachable, 0);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', abort);

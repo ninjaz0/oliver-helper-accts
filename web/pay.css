@@ -1,5 +1,7 @@
-.pay { display: grid; min-height: 100vh; margin: 0; place-items: center; }
-.pay__card { box-sizing: border-box; width: min(420px, 100%); padding: 32px 24px; text-align: center; }
-.pay__card h1 { margin: 0 0 12px; font-size: 20px; }
-.pay__card p { margin: 0 0 20px; }
-.pay__card .btn { min-height: 44px; margin-bottom: 20px; }
+.pay { display: grid; min-height: 100dvh; margin: 0; place-items: center; background: var(--surface-1); }
+.pay__card { box-sizing: border-box; width: min(520px, 100%); padding: 40px 24px; text-align: center; font-size: 1.0625rem; color: var(--ink-secondary); }
+.pay__card h1 { margin: 0 0 16px; font-size: var(--title-1); line-height: 1.25; letter-spacing: -.022em; }
+.pay__card p { margin: 0 0 24px; }
+.pay__card strong { color: var(--ink); font-weight: 600; }
+.pay__card .btn { height: 54px; margin-bottom: 28px; padding: 0 32px; border-radius: 16px; font-size: 1.0625rem; }
+.pay__card .muted { font-size: var(--text-sm); }

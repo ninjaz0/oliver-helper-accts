@@ -1,21 +1,11 @@
 import { api } from '../api.js';
-import { morph } from '../motion.js';
 import { bindMethods, methodPicker } from './account-login.js';
-import { esc, fmtDateTime, fmtRemaining, setBusy } from '../format.js';
-import { exclusivePlan, exclusiveQuota, exclusiveDevices } from '../exclusive.js';
-import { createCardLogins, openLogins } from './card-logins.js';
+import { esc, setBusy } from '../format.js';
+import { exclusivePlan } from '../exclusive.js';
+import { createCardLogins } from './card-logins.js';
 import { isUncertain, validTOTPSeed } from './flows.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
-const labels = {
-  pending: ['待授权', 'neutral'], needs_relogin: ['需重新授权', 'danger'],
-  renewing: ['正在续签', 'warn'],
-  ready: ['可分配', 'success'], assigned: ['已分配', 'brand'], expired: ['已到期', 'neutral'],
-  unverified: ['未登录过', 'neutral'], fault: ['登录异常', 'danger'],
-};
-
-export const exclusiveStatusLabel = status => labels[status]?.[0] || '待核对';
-
 function parseLine(line) {
   const parts = line.replace(/\r?\n$/, '').split('----');
   if (parts.length !== 3 && parts.length !== 4 || parts.some((part) => /[\r\n]/.test(part))) return null;
@@ -41,57 +31,6 @@ export function eligibleUsers(snap) {
     !t.isAdmin && t.username && t.hasPassword);
 }
 
-function accountRow(a, users, devices, checking, now) {
-  const [label, tone] = labels[a.status] || ['待核对', 'neutral'];
-  const action = (name, title, cls = '') => `<button type="button" class="btn btn--sm ${cls}" data-exclusive="${name}" data-id="${esc(a.id)}">${title}</button>`;
-  let actions = '';
-  if (checking) {
-    actions = '<button type="button" class="btn btn--sm" disabled>核验中…</button>';
-  } else if (a.status === 'pending' || a.status === 'needs_relogin') {
-    actions = action('authorize', a.status === 'pending' ? '继续授权' : '重新授权', 'btn--primary');
-  } else if (a.status === 'fault') {
-    actions = action('manage', '修改资料', 'btn--primary');
-  } else if (a.status !== 'expired') {
-    if (a.serverLogin || openLogins(a).length) actions = action('check', '刷新额度');
-    if (a.canAssign) actions += action('assign', '分配', 'btn--primary');
-  }
-  if (a.status !== 'expired' && a.status !== 'fault' && !checking) actions += action('manage', '资料与登录');
-  actions += `<button type="button" class="btn btn--sm btn--ghost-danger" data-acc-del="${esc(a.id)}">删除</button>`;
-  const user = users.get(a.tenantId);
-  const using = exclusiveDevices(a, devices).length;
-  const own = openLogins(a), lost = own.filter((l) => l.state === 'broken').length;
-  return `<tr data-key="${esc(a.id)}" data-account-row="${esc(a.id)}">
-    <td><div class="cell-main cell-note">${esc(a.email)}</div><div class="cell-sub">${esc(exclusivePlan(a))}</div></td>
-    <td><span class="badge badge--${tone}">${label}</span>
-      ${a.status === 'ready' && !a.verifiedAt ? '<span class="badge badge--neutral">未登录过</span>' : ''}
-      ${using ? `<span class="badge badge--success">${using} 台电脑使用</span>` : ''}
-      ${own.length > lost ? `<div class="cell-sub">${own.length - lost} 台电脑上有登录</div>` : ''}
-      ${lost ? `<div class="cell-error">${lost} 台电脑需重新登录</div>` : ''}
-      ${a.loginNote ? `<div class="${a.status === 'fault' ? 'cell-error' : 'cell-sub'}">${esc(a.loginNote)}</div>` : ''}
-      <div class="cell-sub">${a.tenantId ? esc(user?.name || user?.username || '已分配') : '尚未分配'}</div></td>
-    <td><div class="exclusive-label">剩余额度</div>${exclusiveQuota(a, now)}</td>
-    <td class="num">${a.endsAt ? `<div>${esc(fmtRemaining(a.endsAt, now))}</div>
-      <div class="cell-sub">${esc(fmtDateTime(a.endsAt))} 到期</div>` : a.tenantId ? '<div>已暂停计时</div><div class="cell-sub">登录成功后继续</div>'
-      : `<div>未开始计时</div><div class="cell-sub">交付后 ${a.serviceDays} 天</div>`}<div class="cell-sub">${esc(fmtDateTime(a.createdAt))} 添加</div></td>
-    <td><div class="row-actions">${actions || '—'}</div></td></tr>`;
-}
-
-// total counts all cards when the list has been narrowed by a search or filter.
-export function renderExclusiveAdmin(snap, checks = new Map(), total = (snap.exclusiveAccounts || []).length) {
-  const cards = snap.exclusiveAccounts || [];
-  const users = new Map(snap.tenants.map((t) => [t.id, t]));
-  // Judge expiry and resets by the server clock, as the status badges do.
-  const now = Date.parse(snap.serverTime) || Date.now();
-  return `<section class="panel"><div class="panel__head">
-    <h2 class="panel__title">独享账号 · ${cards.length === total ? total : `${cards.length} / ${total}`}</h2>
-    <div class="toolbar__group">${snap.clientLogin ? `<button type="button" class="btn btn--sm" data-exclusive="settings">登录方式 · ${{ on: '用户电脑', test: '仅内测' }[snap.clientLogin] || '服务器'}</button>` : ''}</div>
-  </div>${cards.length ? `<div class="table-wrap"><table class="exclusive-table">
-    <thead><tr><th>账号 / 套餐</th><th>状态 / 用户</th><th>剩余额度</th><th>服务有效期</th><th class="actions-heading">操作</th></tr></thead>
-    <tbody>${cards.map((a) => accountRow(a, users, snap.devices, checks.has(a.id), now)).join('')}</tbody></table></div>` :
-    total ? '<div class="empty"><div class="empty__title">没有匹配的独享账号</div></div>' :
-    `<div class="empty"><div class="empty__title">还没有独享账号</div><div class="empty__desc">${snap.clientLogin === 'on' ? '录入资料并选好套餐，就能分配或在商店出售。用户第一次上号时自动登录。' : '录入资料后，前往授权页确认登录。授权成功即可分配或在商店出售。'}</div></div>`}</section>`;
-}
-
 const cancel = '<button type="button" class="btn" id="exclusive-cancel">取消</button>';
 const errorBox = '<div class="form-error" role="alert" id="exclusive-error" hidden></div>';
 
@@ -99,10 +38,6 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
   openLogin, setModalLocked, showList, redraw }) {
   const checks = new Map();
   const logins = createCardLogins({ snapshot, openModal, closeModal, toast, refreshState, setModalLocked });
-  function render(snap, total) {
-    const slot = $('#exclusive-slot', workspace);
-    if (slot) morph(slot, renderExclusiveAdmin(snap, checks, total));
-  }
   function reset() {
     for (const check of checks.values()) check.abort();
     checks.clear();
@@ -419,5 +354,5 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
     if (action === 'manage') logins.manage(a);
     if (action === 'assign' && a.canAssign) assign(a);
   });
-  return { add, render, reset };
+  return { add, reset, checks };
 }

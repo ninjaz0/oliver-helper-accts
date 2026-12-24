@@ -198,12 +198,12 @@ test('grant deadlines skip permanent and past grants, and sticky cells identify 
 
 test('pool occupancy counts accounts separately from grants and missing data', () => {
   const accounts = new Map([['a', { activeGrants: 3 }], ['b', { activeGrants: 0 }]]);
-  assert.equal(poolOccupancy(['a', 'b', 'c'], accounts), '已占用 1 个 · 未占用 1 个 · 共 3 份授权 · 待核对 1 个');
+  assert.equal(poolOccupancy(['a', 'b', 'c'], accounts), '1 个在用，1 个空着，共 3 份授权，1 个待核对');
 });
 
 test('pool problems are counted by reason', () => {
   const alerts = new Map([['pool:a', '封禁'], ['pool:b', '封禁'], ['pool:c', '需重登'], ['exclusive:d', 'x']]);
-  assert.match(poolProblems(['a', 'b', 'c', 'd'], alerts), /异常 3 个 · 封禁 2，需重登 1/);
+  assert.match(poolProblems(['a', 'b', 'c', 'd'], alerts), /3 个有问题：封禁 2，需重登 1/);
   assert.equal(poolProblems(['d'], alerts), '');
 });
 
@@ -289,14 +289,18 @@ if (process.env.ACCTS_PLAYWRIGHT) test('admin console handles page races, expiry
     const click = sel => page.locator(sel).first().click();
     const tab = async name => {
       if (await page.locator('#btn-mobile-menu').isVisible()) await click('#btn-mobile-menu');
-      await click('#sidebar-nav [data-tab="' + name + '"]');
+      // Pages that belong together share one entry, and are chosen below the title.
+      const home = { grants: 'devices', budgets: 'pools', swaps: 'pools' }[name];
+      await click('#sidebar-nav [data-tab="' + (home || name) + '"]');
+      if (home) await click('#sub-nav [data-tab="' + name + '"]');
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
     };
     const checkColumn = async text => {
       const cell = page.locator('#workspace tbody td').first();
       await cell.waitFor();
       assert.ok((await cell.textContent()).includes(text));
-      if (width < 820) assert.equal(await cell.evaluate(el => getComputedStyle(el).position), 'sticky');
+      const box = await cell.boundingBox();
+      assert.ok(box.x >= 0 && box.x + box.width <= width, 'the first cell is on the screen');
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
     };
     const start = Date.now();
@@ -312,17 +316,19 @@ if (process.env.ACCTS_PLAYWRIGHT) test('admin console handles page races, expiry
     assert.match(await page.innerText('#workspace'), /已过期/);
     await tab('pools');
     await tab('audit');
-    await checkColumn('账号乙');
+    await checkColumn('更新');
+    await click('[data-audit-sub=token]');
+    await page.getByText('账号乙').first().waitFor();
     await click('[data-audit-sub=audit]');
-    await checkColumn('目标甲');
+    await page.locator('#audit-table-slot [data-key=audit]').waitFor();
     const nextPage = page.waitForRequest(r => r.url().includes('offset=50'));
     await page.locator('[data-page="1"]').evaluate(el => { el.click(); el.click(); });
     await nextPage;
     delayed.resolve();
     await page.getByText(/共 51 条 · 第 2 页/).waitFor();
-    assert.deepEqual(requests, [0, 50]);
+    assert.deepEqual(requests, [0, 0, 50]);
     await click('[data-audit-sub=swaps]');
-    await page.getByText(/共 1 条 · 第 1 页/).waitFor();
+    await page.getByText(/^共 1 条$/).waitFor();
     await tab('budgets');
     await click('[data-review-remaining]');
     await page.fill('#budget-editor [name=tokens]', '48');
@@ -362,4 +368,24 @@ if (process.env.ACCTS_PLAYWRIGHT) test('admin console handles page races, expiry
     t.diagnostic(width + 'px passed');
     await page.close();
   }
+});
+
+test('a row and its detail share busy state, including replacement controls', async () => {
+  const ws = get('#workspace'), original = ws.querySelectorAll;
+  const button = id => Object.assign(new Element(), { dataset: { accRefresh: id }, textContent: '续期', disabled: false });
+  const first = button('a'), detail = button('a'), other = button('b'), next = button('a');
+  const gate = Promise.withResolvers();
+  ws.querySelectorAll = () => [first, detail, other];
+  const done = runRow(detail, '处理中', 'a', () => gate.promise);
+  try {
+    assert.deepEqual([first.disabled, detail.disabled, other.disabled], [true, true, false]);
+    ws.querySelectorAll = () => [first, next, other];
+    markPendingRows();
+    assert.equal(next.disabled, true);
+  } finally {
+    gate.reject({ status: 401 });
+    await done;
+    ws.querySelectorAll = original;
+  }
+  assert.deepEqual([first.disabled, detail.disabled, next.disabled], [false, false, false]);
 });

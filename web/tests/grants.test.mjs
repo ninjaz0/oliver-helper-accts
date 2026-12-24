@@ -61,9 +61,9 @@ test('confirmation names affected object, status and offline cleanup without sug
   assert.doesNotMatch(standby.message, /清理/);
   assert.equal(standby.expectedStatus, 'standby');
   const revoke = buildActionConfirm('revokeDevice', device, { grants: [lease] });
-  assert.match(revoke.message, /立即吊销.*离线.*上线.*工作号.*lease_lost.*重新登录/s);
+  assert.match(revoke.message, /立即吊销.*离线.*上线.*工作号.*失联.*重新登录/s);
   assert.match(buildActionConfirm('release', lease).message, /登记归还.*等待设备.*离线/s);
-  assert.match(buildActionConfirm('release', lease, { force: true }).message, /强制收回.*lease_lost/s);
+  assert.match(buildActionConfirm('release', lease, { force: true }).message, /强制收回.*失联/s);
 });
 
 test('delivery distinguishes committed, queued, standby, offline and preparation failure', () => {

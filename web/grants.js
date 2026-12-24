@@ -99,7 +99,7 @@ export function buildActionConfirm(kind, target, context = {}) {
   const tenant = target.tenantName || dev.tenantName || target.tenantId || dev.tenantId;
   const local = dev.hosting ? '已连接，仍需在本机核对登录清理结果。' :
     dev.online ? '近期有联系但未托管，需恢复连接后核对本机清理。' : '设备离线，待上线后核对并清理本机登录。';
-  const leaseLost = '账号将转为失联（lease_lost），需管理员重新登录。';
+  const leaseLost = '账号将转为失联，需管理员重新登录。';
   const summary = [tenant, device, !revoke && accountName(target),
     target.pending ? '待核对' : ({ active: '生效中', standby: '待命', returning: '归还中', revoked: '已吊销' })[target.status] || target.status,
   ].filter(Boolean).join(' · ');

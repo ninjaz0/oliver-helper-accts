@@ -1,0 +1,97 @@
+/* The website's own colours, type and sizes (portal, console, payment page).
+   Everything is built on tokens.css, which the desktop client shares, so light
+   and dark follow by themselves. The desktop client does not load this file. */
+:root {
+  /* Surfaces: a page is a white band on the canvas, few things are boxed. */
+  --bg: var(--canvas);
+  --surface: var(--surface-1);
+  --surface-subtle: var(--surface-2);
+  --surface-sunken: var(--canvas);
+  /* What is behind a table or a list, for columns that stay in view. */
+  --under: var(--canvas);
+  --border: rgba(15, 23, 42, .09);
+  --border-strong: rgba(15, 23, 42, .15);
+
+  --ink: var(--ink-1);
+  --ink-secondary: var(--ink-2);
+  --ink-muted: var(--ink-3);
+  --ink-faint: var(--ink-3);
+
+  --primary: var(--accent);
+  --primary-hover: var(--accent-hover);
+  --brand: var(--accent-ink);
+  --brand-hover: var(--accent-ink);
+  --brand-soft: var(--accent-container);
+  --brand-border: transparent;
+  --focus-ring: 0 0 0 2px var(--accent-ink);
+  --web-focus-color: var(--accent-ink);
+
+  --success-soft: var(--success-container);
+  --success-border: transparent;
+  --warn-soft: var(--warn-container);
+  --warn-border: transparent;
+  --danger-hover: var(--danger-ink);
+  --danger-soft: var(--danger-container);
+  --danger-border: transparent;
+
+  /* Meters and charts. Blue is for what matters most, the rest is quiet. */
+  --meter: var(--accent);
+  --meter-quiet: #9AA9C4;
+  --meter-track: var(--surface-3);
+  --meter-warn: #D97706;
+  --chart: #CBD9FA;
+  --panel-blue: #DDE8FF;
+
+  --radius-xs: 6px;
+  --radius-sm: 12px;
+  --radius-md: 16px;
+  --radius-lg: 24px;
+  --radius-xl: 32px;
+  --shadow-xs: none;
+  --shadow-sm: none;
+  --shadow-md: var(--shadow-2);
+  --shadow-lg: 0 24px 60px -16px rgba(15, 23, 42, .28), 0 0 0 1px rgba(15, 23, 42, .06);
+
+  /* Type grows with the window: numbers and titles lead, text stays readable. */
+  --text-xs: .8125rem;
+  --text-sm: .875rem;
+  --text-base: .9375rem;
+  --text-lg: 1.125rem;
+  --title-1: clamp(1.625rem, .5rem + 2.5vw, 3.5rem);
+  --title-2: clamp(1.5rem, 1.3rem + .75vw, 2.125rem);
+  --title-3: 1.25rem;
+  --figure: clamp(4rem, 7.5vw - 4px, 8.75rem);
+
+  --page-width: min(1520px, 100% - clamp(40px, 38.5vw - 314px, 240px));
+  --web-sticky-width: min(38vw, 12rem);
+}
+/* The console shows more at once. */
+.console {
+  --text-xs: .8125rem;
+  --text-sm: .8125rem;
+  --text-base: .875rem;
+  --title-1: clamp(1.625rem, 1.2rem + 1.5vw, 3rem);
+  --title-2: 1.25rem;
+}
+
+/* Twice, because an older Safari has no light-dark(). A test compares them. */
+[data-theme="dark"] {
+  --border: rgba(255, 255, 255, .09);
+  --border-strong: rgba(255, 255, 255, .16);
+  --meter-quiet: #7C8AA5;
+  --meter-warn: #FBBF24;
+  --chart: #2F3C5C;
+  --panel-blue: #1D2740;
+  --shadow-lg: 0 24px 60px -16px rgba(0, 0, 0, .7), 0 0 0 1px rgba(255, 255, 255, .09);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --border: rgba(255, 255, 255, .09);
+    --border-strong: rgba(255, 255, 255, .16);
+    --meter-quiet: #7C8AA5;
+    --meter-warn: #FBBF24;
+    --chart: #2F3C5C;
+    --panel-blue: #1D2740;
+    --shadow-lg: 0 24px 60px -16px rgba(0, 0, 0, .7), 0 0 0 1px rgba(255, 255, 255, .09);
+  }
+}

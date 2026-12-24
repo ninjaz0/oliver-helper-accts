@@ -388,13 +388,12 @@ export function deviceOptions(current, selected) {
 }
 
 const screen = `<div class="exit-head">
-    <button type="button" class="btn btn--sm" data-goto-tab="devices">返回设备</button>
     <label>用户 <select class="select select--sm" id="exit-user"></select></label>
     <span class="usage-updated num" id="exit-stamp"></span>
   </div>
   <div id="exit-notes"></div>
   <section class="panel">
-    <div class="panel__head"><h2 class="panel__title">当前地址</h2><span class="field__hint">ACCTS 入口观测</span></div>
+    <div class="panel__head"><h2 class="panel__title">当前地址</h2></div>
     <div id="exit-current"></div>
   </section>
   <section class="panel">
@@ -406,7 +405,7 @@ const screen = `<div class="exit-head">
         <select class="select select--sm" id="exit-days" aria-label="时间范围">${option(1, '近 24 小时')}${option(7, '近 7 天')}${option(30, '近 30 天')}${option(180, '近 180 天')}</select>
       </div>
     </div>
-    <div class="exit-strip"><span>按开始时间倒序 · 北京时间</span><span class="num" id="exit-total" role="status"></span></div>
+    <div class="exit-strip"><span></span><span class="num" id="exit-total" role="status"></span></div>
     <div id="exit-rows"></div>
     <div class="exit-pager" id="exit-pager"></div>
   </section>
@@ -558,7 +557,7 @@ export function createEgressAdmin({ workspace, snapshot, refreshState }) {
         : `<span class="muted">${model.failed ? '服务暂不可用' : '读取中…'}</span>`);
     }
     put($('#exit-notes'), exitNotes(model));
-    put($('#exit-foot'), model.current && model.target.devices.length ? `出口 IP 是 ACCTS 入口看到的公网地址，软件登录后即观测，与托管是否在线无关。地区为估算值。${credit(model.current.geo)}` : '');
+    put($('#exit-foot'), model.current && model.target.devices.length ? credit(model.current.geo) : '');
   }
 
   function paintUser() {
@@ -566,11 +565,11 @@ export function createEgressAdmin({ workspace, snapshot, refreshState }) {
     const { current, history: h } = model;
     $('#exit-stamp').textContent = !model.asOf ? '' : model.failed ? `刷新失败 · 最近成功 ${beijing(model.asOf).slice(11)}` : `每 5 秒刷新 · ${beijing(model.asOf).slice(11)} 更新`;
     put($('#exit-notes'), exitNotes(model));
-    const empty = (title, desc = '') => `<div class="empty"><div class="empty__title">${title}</div>${desc && `<div class="empty__desc">${desc}</div>`}</div>`;
+    const empty = (title) => `<div class="empty"><div class="empty__title">${title}</div></div>`;
     if (current?.devices?.length) putRows($('#exit-current'), new Map(current.devices.map((d) => [d.id, currentRow(d)])));
     else {
-      put($('#exit-current'), !current ? `<div class="usage-loading">${model.failed ? '服务暂不可用，当前地址未知' : '读取中…'}</div>`
-        : empty('暂无设备', '该用户没有已登录的设备。'));
+      put($('#exit-current'), !current ? `<div class="usage-loading">${model.failed ? '当前地址未知' : '读取中…'}</div>`
+        : empty('没有电脑'));
     }
     if (current || !model.signedIn) put($('#exit-device'), deviceOptions(current, h.deviceId));
     $('#exit-family').hidden = configured(current?.entries).length < 2;
@@ -578,18 +577,18 @@ export function createEgressAdmin({ workspace, snapshot, refreshState }) {
     $('#exit-family').value = String(h.family);
     $('#exit-days').value = String(h.days);
     paintRows(h, empty);
-    put($('#exit-foot'), `地址由 ACCTS 入口观测。设备按域名或应用分流时，其他程序的出口可能不同。地区由 IP 估算，使用代理时通常是节点所在地，不代表用户的位置。记录保留 180 天。${credit(current?.geo)}`);
+    put($('#exit-foot'), credit(current?.geo));
   }
 
   function paintRows(h, empty) {
     const box = $('#exit-rows');
     const signedOut = (r) => Boolean(model.signedIn) && !model.signedIn.has(r.deviceId);
     const again = '<button type="button" class="btn btn--sm" data-exit-turn="again">重试</button>';
-    if (!h.page) put(box, h.failed ? `<div class="usage-section-error">${esc(h.failed)}<div>${again}</div></div>` : '<div class="usage-loading">读取中…</div>');
+    if (!h.page) put(box, h.failed ? `<div class="usage-section-error">${h.failed === model.failed ? '' : esc(h.failed)}<div>${again}</div></div>` : '<div class="usage-loading">读取中…</div>');
     else if (h.page.records.length) putRows(box, new Map(h.page.records.map((r) => [r.id, recordRow(r, signedOut(r))])));
-    else if (h.trail.length > 1) put(box, empty('本页没有更多记录', '记录可能已过期或已在前页显示。'));
+    else if (h.trail.length > 1) put(box, empty('本页没有更多记录'));
     else if (h.deviceId || h.family || h.days !== 180) put(box, `<div class="empty"><div class="empty__title">没有符合条件的记录</div><button type="button" class="btn btn--sm" data-exit-clear="1">清除筛选条件</button></div>`);
-    else put(box, empty('暂无记录', '该用户近 180 天内没有可显示的出口 IP 记录。'));
+    else put(box, empty('暂无记录'));
 
     for (const r of h.page?.records || []) {
       const end = box.querySelector(`[data-end="${r.id}"]`);
@@ -602,7 +601,7 @@ export function createEgressAdmin({ workspace, snapshot, refreshState }) {
     put($('#exit-total'), h.news ? `<button type="button" class="btn btn--sm" data-exit-turn="0">有新记录，回到第一页</button>` : total + late);
     const at = h.trail.length;
     $('#exit-pager').hidden = !h.page || (!h.page.records.length && at === 1);
-    put($('#exit-pager'), `<span class="muted num">第 ${at} 页 · 展开查看首末时间和前次地址</span>
+    put($('#exit-pager'), `<span class="muted num">第 ${at} 页</span>
       <div class="row-actions">
         <button type="button" class="btn btn--sm" data-exit-turn="-1" ${at > 1 ? '' : 'disabled'}>上一页</button>
         <button type="button" class="btn btn--sm" data-exit-turn="1" ${h.page?.next ? '' : 'disabled'}>下一页</button>

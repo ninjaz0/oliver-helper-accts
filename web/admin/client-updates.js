@@ -48,7 +48,7 @@ export function releaseActions(data, r) {
 }
 
 function releases(data) {
-  if (!data.releases.length) return '<div class="empty"><div class="empty__title">还没有可推送的版本</div><div class="empty__desc">发布时签名并上传后会显示在这里。</div></div>';
+  if (!data.releases.length) return '<div class="empty"><div class="empty__title">还没有可推送的版本</div></div>';
   return `<div class="table-wrap client-releases"><table><thead><tr><th>版本</th><th>适用于</th><th>说明</th><th>状态</th><th class="actions-heading">操作</th></tr></thead><tbody>${data.releases.map((r) => {
     const a = releaseActions(data, r);
     return `<tr data-key="${esc(r.build)}"><td><div class="cell-main">${r.version ? `v${esc(r.version)}` : '—'}</div><div class="cell-sub">构建 ${r.build}${r.publishedAt ? ` · ${esc(fmtDateTime(r.publishedAt))}` : ''}</div></td>
@@ -78,8 +78,7 @@ export function clientUpdatesHTML(data) {
   const p = data.policy, c = data.counts;
   const active = p.test > p.all ? p.test : p.all;
   const count = (k) => `<div class="kpi-card"><div class="kpi-card__label">${STATUS[k][0]}</div><div class="kpi-card__value num">${c[k] || 0}</div></div>`;
-  return `<div class="exit-head"><button type="button" class="btn btn--sm" data-goto-tab="devices">返回设备</button></div>
-    ${p.held ? `<div class="usage-note usage-note--warn" role="status"><svg class="icon"><use href="#i-alert"></use></svg><span>${esc(versionText(data, p.held))} 已暂停推送：${esc(p.heldWhy)}。已经更新的电脑不受影响。</span></div>` : ''}
+  return `${p.held ? `<div class="usage-note usage-note--warn" role="status"><svg class="icon"><use href="#i-alert"></use></svg><span>${esc(versionText(data, p.held))} 已暂停推送：${esc(p.heldWhy)}。已经更新的电脑不受影响。</span></div>` : ''}
     <section class="panel"><div class="panel__head"><h2 class="panel__title">推送</h2><div class="toolbar__group">
         <button type="button" class="btn btn--sm" data-goto-tab="tenants">内测用户 ${data.insiders || 0} 个</button>
         ${active && p.held !== active ? '<button type="button" class="btn btn--sm btn--ghost-danger" data-update-act="hold">暂停推送</button>' : ''}</div></div>
