@@ -1268,6 +1268,31 @@ test('an expired payment cannot reappear from a cached bill or a manual check', 
   assert.deepEqual(result, [false, false, false]);
 });
 
+test('an expiry confirmed during refresh also retires the pending row and survives the older answer', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const payment = { no: 'a', amount: 100, status: 'pending', createdAt: '2029-12-31', expiresAt: '2030-01-01' };
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const shop = createShop({ root, toast() {}, now: () => Date.parse(payment.expiresAt) - 100 });
+    api.shop = async () => ({ products: [] });
+    api.orders = async () => ({ orders: [] });
+    const answer = () => ({ wallet: { cash: 0, bonus: 0 }, entries: [], topups: [{ ...payment }] });
+    api.wallet = async () => answer();
+    api.checkTopup = async () => ({ ...payment, status: 'expired' });
+    shop.show('wallet'); await flush();
+    root.querySelector('[data-bills=topups]').click();
+    const state = () => [root.querySelector('.bill__note').textContent, !!root.querySelector('#topup-status a')];
+    let finish;
+    api.wallet = () => new Promise(resolve => { finish = () => resolve(answer()); });
+    shop.show('wallet');
+    root.querySelector('[data-check-topup]').click(); await flush();
+    const checked = state();
+    finish(); await flush();
+    return [checked, state()];
+  });
+  assert.deepEqual(result, [['已超时', false], ['已超时', false]]);
+});
+
 test('single and manual products keep their whole description without a comparison', async () => {
   await page.setViewportSize({ width: 320, height: 640 });
   const result = await page.evaluate(async () => {

@@ -276,16 +276,18 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     }),
     wallet: () => load('wallet', async task => {
       // Start together, but a slow order history must not hold up a payment.
-      const history = {};
+      const history = {}, active = watching;
       history.read = api.orders({ limit: 100 }, task).then(list => { history.list = list; },
         err => { if (err.status !== 401) history.list = null; });
       const [w, data] = await Promise.all([api.wallet({}, task), api.shop(task)]);
-      return { w, data, history };
-    }, ({ w, data, history }, task) => {
+      return { w, data, history, active };
+    }, ({ w, data, history, active }, task) => {
       // What the page says about the balance is what a renewal reckons with.
       shop = { ...data, wallet: w.wallet };
-      const open = w.topups.find(t => t.status === 'pending' && Date.parse(t.expiresAt) > now());
-      bills = { wallet: w.wallet, open, topups: w.topups, entries: w.entries, more: w.entries.length === 50 ? w.entries.at(-1).id : 0 };
+      // A check may have confirmed expiry while this read was on its way.
+      const topups = active?.expired ? markExpired(w.topups, active.no) : w.topups;
+      const open = topups.find(t => t.status === 'pending' && Date.parse(t.expiresAt) > now());
+      bills = { wallet: w.wallet, open, topups, entries: w.entries, more: w.entries.length === 50 ? w.entries.at(-1).id : 0 };
       // Orders carry actions, so none are offered before they were read.
       const applyOrders = () => {
         const { list } = history;
@@ -590,7 +592,13 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     if (bills) bills.open = null;
     if ($('#topup-status')) morph($('#topup-status'), html);
   }
-  const expire = () => clearPayment('<div class="banner banner--info"><div class="banner__body">这笔充值已超时。如果已经付款，仍会自动到账，请稍后刷新。</div></div>');
+  const markExpired = (list, no) => list.map(t => t.no === no && t.status === 'pending' ? { ...t, status: 'expired' } : t);
+  function expire() {
+    watching.expired = true;
+    bills.topups = markExpired(bills.topups, watching.no);
+    clearPayment('<div class="banner banner--info"><div class="banner__body">这笔充值已超时。如果已经付款，仍会自动到账，请稍后刷新。</div></div>');
+    if (kind === 'topups' && $('.home--bills')) drawBills();
+  }
 
   function watch(t) {
     if (watching && watching.no !== t.no) stopWatching();
