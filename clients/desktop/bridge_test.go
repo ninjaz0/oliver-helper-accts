@@ -322,7 +322,8 @@ func TestBridgeStartsNoHostingBeforeAnUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	starts := map[string]string{
-		"connect": "", "set_hosting_intent": `{"intent":"session"}`, "switch_account": `{"source":"cloud","id":"g"}`,
+		"ip_continue": `{"cardId":"c","heldAt":1}`,
+		"connect":     "", "set_hosting_intent": `{"intent":"session"}`, "switch_account": `{"source":"cloud","id":"g"}`,
 		"switch_account_if_match": `{"source":"cloud","id":"g"}`, "set_exclusive_current": `{"id":"c"}`,
 		"set_background_hosting": `{"enabled":true}`, "start_card_signin": `{"id":"c"}`,
 	}
