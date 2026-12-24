@@ -195,13 +195,16 @@ func (s *Server) handleIPRules(w http.ResponseWriter, r *http.Request, a authCtx
 		writeJSON(w, http.StatusOK, map[string]any{"computers": list})
 		return
 	}
+	want := make([]string, 0, len(list))
 	for _, c := range list {
-		if !slices.Contains(in.Confirm, c.ID) {
-			if s.recordIPList(w, r, a) {
-				writeJSON(w, http.StatusConflict, map[string]any{"error": "会停用的电脑有变化，请重新确认", "code": "ip_list_changed", "computers": list})
-			}
-			return
+		want = append(want, c.ID)
+	}
+	slices.Sort(in.Confirm)
+	if !slices.Equal(in.Confirm, want) {
+		if s.recordIPList(w, r, a) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "会停用的电脑有变化，请重新确认", "code": "ip_list_changed", "computers": list})
 		}
+		return
 	}
 	rules, free, err := s.store.SetIPRules(in.IPRules, in.Confirm, a.actor())
 	if err != nil {
@@ -226,6 +229,16 @@ func (s *Server) previewIP(ctx context.Context, rules store.IPRules) ([]ipComput
 		return nil, err
 	}
 	if rules.Region != store.IPPause && rules.Score != store.IPPause || !s.egress.collecting() {
+		return out, nil
+	}
+	// Relaxing a rule must not depend on a fresh preview of the other one.
+	was, err := s.store.IPRules()
+	if err != nil {
+		return nil, err
+	}
+	newRegions := rules.Region == store.IPPause && (was.Region != store.IPPause || slices.ContainsFunc(rules.Countries, func(iso string) bool { return !was.Listed(iso) }))
+	newScores := rules.Score == store.IPPause && (was.Score != store.IPPause || rules.Line > was.Line)
+	if !newRegions && !newScores {
 		return out, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, egressReadDeadline)

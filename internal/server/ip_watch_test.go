@@ -1050,3 +1050,27 @@ func TestLoginDoesNotWaitForAMissingSample(t *testing.T) {
 		t.Fatal("waits although nothing comes")
 	}
 }
+
+func TestIPRulesRejectExtraConfirmation(t *testing.T) {
+	e := newIPEnv(t)
+	d := e.computer("one")
+	e.run(time.Minute)
+	r := e.currentRules()
+	r["region"], r["confirm"] = "pause", []string{d.id}
+	raw, _ := json.Marshal(r)
+	if got := e.admin("PUT", "/api/admin/ip/rules", string(raw), 409); got["code"] != "ip_list_changed" {
+		t.Fatal(got)
+	}
+}
+
+func TestIPRulesCanRelaxOneRuleWithoutConfirmingAnother(t *testing.T) {
+	e := newIPEnv(t)
+	e.rules(store.IPPause, store.IPPause)
+	d := e.computer("one")
+	d.ip = ipCN
+	e.run(time.Minute)
+	r := e.currentRules()
+	r["score"] = "observe"
+	raw, _ := json.Marshal(r)
+	e.admin("PUT", "/api/admin/ip/rules", string(raw), 200)
+}
