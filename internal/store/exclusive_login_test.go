@@ -1139,3 +1139,74 @@ func TestAdministratorSeesLoginsAndOwnersDoNot(t *testing.T) {
 		t.Fatal("rules", start.Rules, err)
 	}
 }
+
+// Whether a code arrives by email says nothing about the account.
+func TestMissingMailCodeChangesNothing(t *testing.T) {
+	f := newShop(t)
+	s := f.st
+	f.signsIn(ClientLoginOn)
+	u := f.user("alice", "")
+	d := f.laptop(u)
+	first, spare := f.unseen("one", "plus"), f.unseen("two", "plus")
+	f.fund(u, 5000, 0)
+	o := f.buy(u, f.plus(1000), "")
+	for range maxFaults + 2 {
+		out, err := f.refuse(u, d, first, "mail")
+		if err != nil || out.Outcome != FaultLater || out.CardID != "" {
+			t.Fatalf("%+v, %v", out, err)
+		}
+	}
+	if got := f.order(o.ID); got.Status != OrderActive || got.CardID != first || loadExclusiveTest(t, s, first).Fault != "" || loadExclusiveTest(t, s, spare).TenantID != "" {
+		t.Fatalf("%+v", got)
+	}
+	box, err := s.ExclusiveInbox(u, d, first)
+	if err != nil || box.Order != o.ID || box.Customer != "alice" || box.Link != "" || box.Address != "one@example.test" {
+		t.Fatal(box.Order, box.Customer, err)
+	}
+	// The administrator decides on another account, once.
+	exclusiveOK(t, s.ReissueOrder(o.ID, first, "", "platform"))
+	if got := f.order(o.ID); got.CardID == first {
+		t.Fatal("not taken back")
+	}
+	f.now = f.now.Add(time.Minute)
+	if _, err = s.ExclusiveInbox(u, d, first); err == nil {
+		t.Fatal("still asks for the old account")
+	}
+}
+
+// A sign-in on the computer did not work out, and the server has a login of its
+// own: from then on the computer gets that one.
+func TestServerLoginAfterAFailedSignIn(t *testing.T) {
+	f := newShop(t)
+	s := f.st
+	f.signsIn(ClientLoginOn)
+	u := f.user("alice", "")
+	d := f.laptop(u)
+	id := f.unseen("one", "plus")
+	f.fund(u, 5000, 0)
+	f.buy(u, f.plus(1000), "")
+	if _, err := f.refuse(u, d, id, "mail"); err != nil {
+		t.Fatal(err)
+	}
+	if a := f.card(u, d, id); a.Login != LoginRequired || f.activeGrant(d) != nil {
+		t.Fatalf("%+v", a)
+	}
+	in := AccountUpsertInput{Email: "one@example.test", ChatGPTAccountID: "ws-" + id, ChatGPTUserID: "user-" + id, PlanType: "plus", ATExpiresAt: f.unix(time.Hour), SourceKind: "login", Actor: "platform"}
+	in.Bundle = vault.TokenBundle{ChatGPTAccountID: "ws-" + id, AccessToken: "server-at", RefreshToken: "server-rt"}
+	exclusiveOK(t, s.SaveExclusiveLogin(id, 0, in))
+	f.sample(id, 0, 0)
+	if a := f.card(u, d, id); a.Login != LoginServer {
+		t.Fatalf("%+v", a)
+	}
+	t.Logf("delivered by itself: %t", f.activeGrant(d) != nil)
+	if f.activeGrant(d) == nil {
+		exclusiveOK(t, s.SetExclusiveCurrent(u, d, id, "device:"+d))
+	}
+	if f.activeGrant(d) == nil {
+		t.Fatal("not delivered")
+	}
+	// A further attempt that fails takes nothing away.
+	if _, err := f.refuse(u, d, id, "mail"); err != nil || f.activeGrant(d) == nil {
+		t.Fatal("lost it", err)
+	}
+}

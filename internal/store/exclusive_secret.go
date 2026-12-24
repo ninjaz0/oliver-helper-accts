@@ -91,27 +91,39 @@ func (s *Store) ExclusiveSecret(tenant, device, id, field string) (ExclusiveSecr
 	return out, nil
 }
 
-// ExclusiveInbox returns the link to a card's mailbox. It is for the server's
-// own use and must not reach a device.
-func (s *Store) ExclusiveInbox(tenant, device, id string) (link, address string, err error) {
+// MailSource is where a code sent to a card's address can come from: the link to
+// its mailbox, or somebody who is told who needs it. It must not reach a device.
+type MailSource struct {
+	Card, Address, Link string
+	Tenant, Customer    string
+	Order               string // the order that could get another card
+}
+
+func (MailSource) String() string   { return "[REDACTED MailSource]" }
+func (MailSource) GoString() string { return "[REDACTED MailSource]" }
+
+func (s *Store) ExclusiveInbox(tenant, device, id string) (out MailSource, err error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return "", "", err
+		return out, err
 	}
 	defer tx.Rollback()
-	a, err := ownedExclusiveTx(tx, tenant, device, id, s.Now().Unix())
+	now := s.Now().Unix()
+	a, err := ownedExclusiveTx(tx, tenant, device, id, now)
 	if err != nil {
-		return "", "", err
+		return out, err
 	}
 	var sealed []byte
-	if err = tx.QueryRow(`SELECT enc_profile FROM exclusive_accounts WHERE id=?`, id).Scan(&sealed); err != nil {
-		return "", "", err
+	out = MailSource{Card: id, Address: a.Email, Tenant: tenant}
+	err = tx.QueryRow(`SELECT enc_profile,(SELECT name FROM tenants WHERE id=?),
+ COALESCE((SELECT id FROM shop_orders WHERE card_id=x.id AND status='active' AND reissue=0 AND ends_at>?),'')
+ FROM exclusive_accounts x WHERE id=?`, tenant, now, id).Scan(&sealed, &out.Customer, &out.Order)
+	if err != nil {
+		return out, err
 	}
 	profile, err := s.vault.OpenExclusiveProfile(id, a.Email, sealed)
-	if err == nil && profile.Inbox == "" {
-		err = conflict("no_inbox", "这个账号没有取信链接，请联系管理员")
-	}
-	return profile.Inbox, a.Email, err
+	out.Link = profile.Inbox
+	return out, err
 }
 
 // ExclusiveRefreshable authorizes a device's request to read the quota again.
