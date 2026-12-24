@@ -217,3 +217,55 @@ func TestReleaseWhileDesktopReopens(t *testing.T) {
 	}
 	wantFile(t, path, "{")
 }
+
+// The app declined a non-interrupting cleanup after loss of contact. A usage
+// check expires during that wait, while the person changes the login.
+func TestReleaseDeferredVerificationKeepsChangedLogin(t *testing.T) {
+	c, h := managedShare(t, "")
+	app := desktopForTest(c)
+	app.cannotAsk = true
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c.runCtx, c.ready = ctx, true
+	now := c.clock()
+	c.confirm = &confirmation{grantID: "g", mode: "share", sent: now, serverTime: now.wall, serverEndsAt: now.wall.Add(time.Minute), verifyBy: now.wall.Add(time.Minute)}
+	c.lifeMu.Lock()
+	err := c.cleanup(c.daemon, false)
+	c.lifeMu.Unlock()
+	if err != nil || c.desk.phase != "waiting_cleanup" || c.desk.waitConfirm == nil {
+		t.Fatal("did not defer cleanup", err, c.desk.phase)
+	}
+	path := filepath.Join(h, "auth.json")
+	changed := readTestFile(t, path) + " "
+	writeTestFile(t, path, changed)
+	c.Now = func() time.Time { return now.wall.Add(2 * time.Minute) }
+	done := make(chan struct{})
+	go func() { c.deadlineLoop(ctx); close(done) }()
+	lifeWait(t, func() bool {
+		c.lifeMu.Lock()
+		defer c.lifeMu.Unlock()
+		return c.desk.waitConfirm == nil && c.desk.phase != "cleanup"
+	})
+	cancel()
+	<-done
+	if c.life.TargetGrant == nil || len(c.life.Conflicts) == 0 {
+		t.Fatal("a verification deadline ended hosting or accepted an edited file")
+	}
+	wantFile(t, path, changed)
+}
+
+// The computer slept through both deadlines. The earlier one was the actual
+// term, so the later verification deadline cannot turn it into a pause.
+func TestReleaseTermBeforeVerificationDuringSleep(t *testing.T) {
+	c, h := releaseFixture(t)
+	path := filepath.Join(h, "auth.json")
+	writeTestFile(t, path, readTestFile(t, path)+" ")
+	sent := c.clock()
+	a := &confirmation{grantID: "g", mode: "share", sent: sent, serverTime: sent.wall, serverEndsAt: sent.wall.Add(time.Second), verifyBy: sent.wall.Add(time.Minute)}
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	if err := c.cleanupExpired(c.daemon, a, sentAt{wall: sent.wall.Add(time.Hour), mono: sent.mono}); err != nil || len(c.life.Conflicts) > 0 {
+		t.Fatal("held on to an expired grant", err)
+	}
+	wantFile(t, path, personalLogin)
+}

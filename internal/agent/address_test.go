@@ -216,3 +216,51 @@ func TestAddressPauseOutranksOnlyGenericErrors(t *testing.T) {
 	s.Lifecycle.Conflicts = map[string]string{"/test": changedLogin}
 	check("lifecycle_conflict")
 }
+
+// The list was made before the stream was refused but reached the computer
+// afterwards. It must not put the previous pause back.
+func TestAddressRefusedStreamRetiresPendingRead(t *testing.T) {
+	for _, status := range []int{401, 403} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			c, _ := newTestCore(t)
+			started, finish := make(chan struct{}), make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/agent/v1/state" {
+					close(started)
+					select {
+					case <-finish:
+						fmt.Fprint(w, `{"deviceId":"dev","grants":[],"ipPause":{"rule":"region"}}`)
+					case <-r.Context().Done():
+					}
+					return
+				}
+				w.WriteHeader(status)
+			}))
+			defer srv.Close()
+			configureLife(t, c, srv.URL)
+			c.life.Intent = "auto"
+			c.daemon.ServerURL = srv.URL
+			c.daemon.HTTPClient = srv.Client()
+			c.connectionState = "online"
+			c.hearAddressLocked(nil, &AddressPause{Rule: "region"}, c.clock())
+			done := make(chan error, 1)
+			go func() {
+				_, err := c.refreshCloudGrants(t.Context())
+				done <- err
+			}()
+			select {
+			case <-started:
+			case err := <-done:
+				t.Fatal("no request", err)
+			}
+			err := c.runV2(t.Context(), c.daemon, "", c.life.Epoch)
+			close(finish)
+			if readErr := <-done; readErr != nil || err != errAccessDenied {
+				t.Fatal(readErr, err)
+			}
+			if c.pause != nil || c.pauseOver {
+				t.Fatal("an old response revived the pause")
+			}
+		})
+	}
+}

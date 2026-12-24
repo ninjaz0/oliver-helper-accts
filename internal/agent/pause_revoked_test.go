@@ -135,6 +135,16 @@ func revokedWhilePaused(when string) func(*testing.T, *restingGateway) {
 			g.revokeDevice(false)
 			time.Sleep(2 * time.Second)
 			g.cut.Store(false)
+		case "waiting to resume":
+			g.pause()
+			g.rests()
+			g.app.running.Store(true)
+			g.app.refuse.Store(true)
+			g.resume()
+			g.slow("does not wait to resume", func(s agent.LocalSnapshot) bool {
+				return s.Lifecycle.DesktopPhase == "waiting_install" && s.View.PauseOver
+			})
+			g.revokeDevice(true)
 		case "just over":
 			g.pause()
 			g.rests()
@@ -158,10 +168,18 @@ func revokedWhilePaused(when string) func(*testing.T, *restingGateway) {
 			t.Fatal("logins that still work", n)
 		}
 
-		g.login()
+		// There may never be another sign-in on a removed computer.
 		g.until("keeps the login of the revoked computer", func() bool { v, _ := g.file(g.id); return v == 0 })
+		g.login()
 		if g.disk() != g.personal {
 			t.Fatal("signing in changed the login")
+		}
+		if when == "waiting to resume" {
+			if !g.app.running.Load() {
+				t.Fatal("closed the user's ChatGPT")
+			}
+			g.app.refuse.Store(false)
+			g.app.running.Store(false)
 		}
 		// It hosts, rests and comes back like any other.
 		g.signIn(g.id, "one")
@@ -186,6 +204,7 @@ func endedWhilePaused(t *testing.T, g *restingGateway) {
 	own, err := g.db.OwnLogins(g.id)
 	g.must(err)
 	g.must(g.db.EndDeviceLogin(g.id, own[0].ID, "platform"))
+	g.until("keeps an ended login while paused", func() bool { v, _ := g.file(g.id); return v == 0 })
 	g.stays(g.personal, 2*time.Second)
 	g.resume()
 	g.stays(g.personal, 4*time.Second)
@@ -229,7 +248,7 @@ func TestRestingComputer(t *testing.T) {
 	}
 	// The last one starts the background service again, with the settings of the
 	// environment that the latest gateway left behind.
-	for _, when := range []string{"resting", "unnoticed", "before it rests", "ChatGPT stays open", "no contact", "just over", "restart"} {
+	for _, when := range []string{"resting", "unnoticed", "before it rests", "ChatGPT stays open", "no contact", "just over", "waiting to resume", "restart"} {
 		scenarios = append(scenarios, struct {
 			name string
 			run  func(*testing.T, *restingGateway)

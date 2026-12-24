@@ -188,7 +188,7 @@ func (c *Core) cardView() (cardView, bool) {
 	defer c.mu.Unlock()
 	v := cardView{device: c.cfg.DeviceID, asked: c.cardsAsked, state: c.exclusive, wanted: c.quotaWanted, hosting: c.connectionState == "online", paused: c.pauseLocked()}
 	age := c.Now().Sub(v.asked)
-	return v, c.isEnrolledLocked() && v.device != "" && age >= 0 && age < cardWordAge
+	return v, c.canAuthenticateUploadLocked() && c.isEnrolledLocked() && v.device != "" && age >= 0 && age < cardWordAge
 }
 
 // serverClock is the server's time, as far as this computer knows it.
@@ -215,6 +215,15 @@ func (v cardView) card(id string) *store.ExclusiveCard {
 		return nil
 	}
 	return &v.state.ExclusiveAccounts[i]
+}
+
+// A pass over several cards can outlive the state that started it. Recheck
+// each login just before contacting the provider, including on a retry.
+func (k *cardKeeper) mayUse(l cardLogin) bool {
+	v, fresh := k.c.cardView()
+	a := v.card(l.CardID)
+	return fresh && v.paused == nil && v.device == l.DeviceID && a != nil &&
+		a.Login == store.LoginDevice && a.LoginVersion <= l.Version && l.Owed == ""
 }
 
 func (k *cardKeeper) nudge() {
@@ -246,6 +255,7 @@ func (k *cardKeeper) run(ctx context.Context) {
 func (k *cardKeeper) pass(ctx context.Context) {
 	v, ok := k.c.cardView()
 	if !ok {
+		k.dropRevoked(ctx)
 		return
 	}
 	for _, l := range k.files.list() {
@@ -254,8 +264,14 @@ func (k *cardKeeper) pass(ctx context.Context) {
 		}
 		card := v.card(l.CardID)
 		switch {
-		case l.DeviceID != v.device: // of an earlier sign-in to ACCTS
-			_ = k.change(l, func(l cardLogin) error { k.files.drop(l.CardID); return nil })
+		case l.DeviceID != v.device:
+			// The view itself can be older than the file list.
+			_ = k.change(l, func(l cardLogin) error {
+				if current, fresh := k.c.cardView(); fresh && current.device == v.device {
+					k.files.drop(l.CardID)
+				}
+				return nil
+			})
 		case l.Owed != "":
 			_ = k.change(l, func(l cardLogin) error { _, err := k.settle(ctx, l); return err })
 		case v.asked.Before(l.AgreedAt):
@@ -287,7 +303,7 @@ func (k *cardKeeper) change(seen cardLogin, do func(cardLogin) error) error {
 	k.work.Lock()
 	defer k.work.Unlock()
 	now, _ := k.files.get(seen.CardID)
-	if now.Version != seen.Version || now.Owed != seen.Owed {
+	if now.Version != seen.Version || now.Owed != seen.Owed || now.DeviceID != seen.DeviceID || !now.AgreedAt.Equal(seen.AgreedAt) {
 		return errCardChanged
 	}
 	return do(now)
@@ -380,7 +396,7 @@ func (k *cardKeeper) renew(ctx context.Context, l cardLogin) (cardLogin, error) 
 	err := k.change(l, func(l cardLogin) error {
 		// The computer may have slept for days since somebody decided this. The
 		// administrator can have renewed the login meanwhile.
-		if v, heard := k.c.cardView(); !heard || v.paused != nil || l.Owed != "" || k.paused(l.CardID) {
+		if !k.mayUse(l) || k.paused(l.CardID) {
 			return errCardTokens
 		}
 		return k.renewNow(ctx, l)
@@ -524,6 +540,9 @@ func (k *cardKeeper) readQuota(ctx context.Context, l cardLogin) (err error) {
 		k.mu.Unlock()
 	}()
 	ask := func() (oauth.UsageResult, error) {
+		if !k.mayUse(l) {
+			return oauth.UsageResult{}, errCardChanged
+		}
 		rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		return k.c.OpenAI.FetchUsageResult(rctx, l.Tokens.AccessToken, l.Tokens.AccountID, "")
@@ -540,6 +559,9 @@ func (k *cardKeeper) readQuota(ctx context.Context, l cardLogin) (err error) {
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if errors.Is(err, errCardChanged) {
+		return err
 	}
 	body := map[string]any{"id": l.CardID, "plan": res.PlanType, "quota": res.Quota, "readAt": readAt.UnixMilli()}
 	if err != nil {

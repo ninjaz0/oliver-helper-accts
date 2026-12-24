@@ -456,6 +456,9 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 			waitingCleanup := c.desk.phase == "waiting_cleanup" && c.life.TargetGrant != nil
 			c.lifeMu.Unlock()
 			c.mu.Lock()
+			if c.connectionState == "cert_expired" || c.connectionState == "revoked" {
+				c.cards.nudge() // A previous attempt to confirm revocation may have failed.
+			}
 			if waitingCleanup || c.connectionState == "online" {
 				c.triggerGrantsRefresh()
 			}
@@ -478,9 +481,10 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 		case <-c.grantsRefreshCh:
 			changed, read, err := c.readCloudGrants(ctx)
 			retry = err != nil
-			if errors.Is(err, errStateUnauthorized) {
+			if read.answer == grantsRefused {
 				c.lifeMu.Lock()
-				pending := c.life.PendingReturn != nil || len(c.life.Conflicts) != 0
+				pending := c.life.PendingReturn != nil || len(c.life.Conflicts) != 0 ||
+					c.desk.phase == "waiting_install" || c.desk.phase == "waiting_cleanup"
 				c.lifeMu.Unlock()
 				if pending {
 					c.opMu.Lock()
@@ -630,6 +634,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 			c.connectionState = "login_required"
 			changed = true
 		}
+		c.cards.nudge()
 		read := grantRead{grantsRefused, gen, c.appliedStateRefreshSeq}
 		c.mu.Unlock()
 		return changed, read, err
@@ -734,10 +739,12 @@ func (c *Core) handleDaemonEvent(gen, run uint64, ev DaemonEvent) {
 		}
 	case "cert_expired":
 		c.connectionState = "cert_expired"
+		c.cards.nudge()
 		c.lastError = "证书已过期"
 		c.appendLogLocked("cert_expired", "登录凭证已过期，本地登录未受影响")
 	case "revoked":
 		c.connectionState = "revoked"
+		c.cards.nudge()
 		c.cloudGrants = []store.DeviceGrantView{}
 		c.swapState = RemoteSwapState{}
 		c.forgetCardsLocked()

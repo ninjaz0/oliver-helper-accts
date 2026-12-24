@@ -111,35 +111,38 @@ func (a *confirmation) supersede(n *confirmation) {
 	}
 }
 
-// grantEndedLocked is ended for the grant rather than for one confirmation. A
-// list the server made later knows better when the grant itself ends, it may
-// have been renewed. The list does not have the deadline for verifying usage, so
-// that one stays. This never makes a confirmation valid again. Called with
-// lifeMu held.
-func (c *Core) grantEndedLocked(a *confirmation, now sentAt) bool {
+// Both a verification deadline and the grant's own term may interrupt a
+// running app. Only a known end of the grant can release changed files.
+type cleanupDeadline struct {
+	interrupt bool
+	release   bool
+}
+
+// deadlineLocked uses a newer list for the grant's term, never for the
+// verification deadline. Neither can extend a confirmation. Called with lifeMu.
+func (c *Core) deadlineLocked(a *confirmation, now sentAt) cleanupDeadline {
 	if a == nil {
-		return false
+		return cleanupDeadline{}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	term, ok := activeTerm(c.cloudGrants, a.grantID)
-	if !ok || c.listServerTime.IsZero() || !c.listNewerLocked(a) {
-		return a.ended(now)
-	}
 	passed := func(end, server time.Time, sent sentAt) bool {
 		return !end.IsZero() && !now.wall.Before(sent.wall.Add(end.Sub(server)))
 	}
-	return passed(term, c.listServerTime, c.listSent) || passed(a.verifyBy, a.serverTime, a.sent)
+	term, ok := activeTerm(c.cloudGrants, a.grantID)
+	if ok && !c.listServerTime.IsZero() && c.listNewerLocked(a) {
+		ended := passed(term, c.listServerTime, c.listSent)
+		return cleanupDeadline{interrupt: ended || passed(a.verifyBy, a.serverTime, a.sent), release: ended}
+	}
+	// EndsAt is the earlier of the two. If they coincide, only the
+	// verification deadline is certain, even after a long sleep.
+	due := a.ended(now)
+	return cleanupDeadline{interrupt: due, release: due && (a.verifyBy.IsZero() || a.serverEndsAt.Before(a.verifyBy))}
 }
 
-// cleanupExpired takes the login away when its confirmation has run out. A
-// deadline for verifying is how the server pauses a computer or waits for its
-// usage. Hosting may go on after that, so it is not the end of it, see releases.
-// Called with lifeMu held.
 func (c *Core) cleanupExpired(d *Daemon, a *confirmation, now sentAt) error {
-	ended := c.grantEndedLocked(a, now)
-	verifying := a != nil && !a.verifyBy.IsZero() && !now.wall.Before(a.sent.wall.Add(a.verifyBy.Sub(a.serverTime)))
-	return c.cleanupFor(d, ended, ended && !verifying)
+	due := c.deadlineLocked(a, now)
+	return c.cleanupFor(d, due.interrupt, due.release)
 }
 
 // listNewerLocked compares by the clock of the server. The list and the stream
@@ -180,7 +183,10 @@ func (c *Core) deadlineLoop(ctx context.Context) {
 		c.lifeMu.Lock()
 		now := c.clock()
 		expired := c.confirm != nil && !c.confirm.valid(now)
-		escalate := !expired && c.desk.phase == "waiting_cleanup" && c.grantEndedLocked(c.desk.waitConfirm, now)
+		var waiting cleanupDeadline
+		if !expired && c.desk.phase == "waiting_cleanup" {
+			waiting = c.deadlineLocked(c.desk.waitConfirm, now)
+		}
 		if expired {
 			prev := c.confirm
 			c.freezeUsage()
@@ -193,18 +199,20 @@ func (c *Core) deadlineLoop(ctx context.Context) {
 			if err := c.cleanupExpired(d, prev, now); err != nil && !errors.Is(err, context.Canceled) {
 				c.invalidate()
 			}
-		} else if escalate {
+		} else if waiting.interrupt {
 			c.desk.waitConfirm = nil
 			c.mu.Lock()
 			d := c.daemon
 			c.mu.Unlock()
 			var returnEpoch uint64
-			if d != nil && c.life.TargetGrant != nil && c.life.TargetGrant.Mode == "lease" && d.CurrentState().Mode == "lease" && d.CurrentState().GrantID == c.life.TargetGrant.GrantID {
+			if waiting.release && d != nil && c.life.TargetGrant != nil && c.life.TargetGrant.Mode == "lease" && d.CurrentState().Mode == "lease" && d.CurrentState().GrantID == c.life.TargetGrant.GrantID {
 				c.queueReturn(d.CurrentState(), "user_return")
 				returnEpoch = c.life.Epoch
 			}
-			c.life.TargetGrant = nil
-			if err := c.cleanup(d, true); err != nil && !errors.Is(err, context.Canceled) {
+			if waiting.release {
+				c.life.TargetGrant = nil
+			}
+			if err := c.cleanupFor(d, true, waiting.release); err != nil && !errors.Is(err, context.Canceled) {
 				c.invalidate()
 			}
 			if returnEpoch != 0 && c.life.Op == nil && c.desk.phase != "waiting_cleanup" {
@@ -215,7 +223,7 @@ func (c *Core) deadlineLoop(ctx context.Context) {
 			}
 		}
 		c.lifeMu.Unlock()
-		if expired || escalate {
+		if expired || waiting.interrupt {
 			c.emit("snapshot", c.Snapshot())
 		}
 	}
@@ -417,20 +425,17 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		if denied {
 			terminal = true
 			err = errAccessDenied
-			// Nobody asks about the address any more, so nobody would say that
-			// a pause is over.
+			// A state request sent before the refusal must not bring the
+			// previous cards or pause back while cleanup is in progress.
 			c.mu.Lock()
-			c.address, c.pause, c.pauseOver = nil, nil, false
-			c.mu.Unlock()
+			c.supersedeGrantReadsLocked()
+			c.forgetCardsLocked()
 			if revoked {
 				err = errDeviceRevoked
-				c.mu.Lock()
-				c.supersedeGrantReadsLocked()
 				c.cloudGrants = nil
-				c.forgetCardsLocked()
 				c.budgets, c.budgetCleanup = nil, nil
-				c.mu.Unlock()
 			}
+			c.mu.Unlock()
 		}
 		if errors.Is(err, errDesktopBusy) {
 			c.confirm = nil
