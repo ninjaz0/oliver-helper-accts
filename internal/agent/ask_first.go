@@ -261,7 +261,17 @@ func (c *Core) keepWaitingLogin(ctx context.Context, read grantRead) bool {
 	}
 	defer c.opMu.Unlock()
 	c.lifeMu.Lock()
-	if ctx.Err() != nil || !good() || !c.askFirstLocked(c.currentDaemon(), c.desk.waitConfirm) {
+	if ctx.Err() != nil || !good() {
+		c.lifeMu.Unlock()
+		return false
+	}
+	if !c.askFirstLocked(c.currentDaemon(), c.desk.waitConfirm) {
+		// There may be no time left to ask. A pause is a clear word of the server,
+		// so ChatGPT closes for it now, once.
+		c.mu.Lock()
+		paused := c.pauseLocked() != nil
+		c.mu.Unlock()
+		c.desk.retry = paused && c.life.Op != nil && c.life.Op.Kind == "restoring"
 		c.lifeMu.Unlock()
 		return false
 	}
