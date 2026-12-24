@@ -383,8 +383,8 @@ func TestSourcesThatDisagree(t *testing.T) {
 	e.run(10 * time.Minute)
 	e.want(a, "")
 	e.want(b, "")
-	e.want(c, "region")
-	if e.seen(a).Unsure != "sources" || e.seen(b).Unsure != "sources" {
+	e.want(c, "")
+	if e.seen(a).Unsure != "sources" || e.seen(b).Unsure != "sources" || e.seen(c).Unsure != "sources" {
 		t.Fatal(e.seen(a).Unsure, e.seen(b).Unsure)
 	}
 }

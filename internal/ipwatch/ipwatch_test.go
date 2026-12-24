@@ -59,8 +59,8 @@ func TestRegion(t *testing.T) {
 		local, other string
 		want         Kind
 	}{
-		{"CN", "", Hit}, {"CN", "CN", Hit}, {"CN", "HK", Hit}, {"HK", "CN", Hit}, {"CN", "JP", Unsure}, {"JP", "CN", Unsure},
-		{"JP", "", Clear}, {"JP", "US", Clear}, {"TW", "", Clear}, {"", "", Unsure}, {"", "CN", Unsure}, {"", "JP", Unsure},
+		{"CN", "", Hit}, {"CN", "CN", Hit}, {"CN", "HK", Unsure}, {"HK", "CN", Unsure}, {"CN", "JP", Unsure}, {"JP", "CN", Unsure},
+		{"JP", "", Clear}, {"JP", "US", Unsure}, {"TW", "", Clear}, {"", "", Unsure}, {"", "CN", Unsure}, {"", "JP", Unsure},
 	} {
 		if got := Region(listed, tc.local, tc.other); got != tc.want {
 			t.Errorf("%q %q: %v, want %v", tc.local, tc.other, got, tc.want)
