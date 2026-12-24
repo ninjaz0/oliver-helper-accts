@@ -402,20 +402,14 @@ export function createStatePoller({
     status = next;
     onStatusChange?.({ ...status });
   }
-  // Either the next read or the watch over the present one is always due soon.
-  // Long overdue means that the computer slept, with or without the page hidden.
+  // A timer is always due soon. A minute overdue, the computer slept, with or
+  // without the page hidden.
   function arm(s, ms, fn) {
     clearTimeout(s.timer);
     s.due = Date.now() + ms;
     s.timer = setTimeout(fn, ms);
   }
-  // A little overdue counts once until a read succeeds. Where timers are always
-  // late, a server that stays away would never be told otherwise.
-  function slept(s) {
-    const late = Date.now() - s.due;
-    if (late <= 5000 || late <= 60000 && s.rested) return false;
-    return s.rested = true;
-  }
+  const slept = s => Date.now() > s.due + 60000;
   function calm() {
     if (status.consecutiveFailures || status.slow) publish({ ...status, consecutiveFailures: 0, slow: false, offline: false });
   }
@@ -427,11 +421,12 @@ export function createStatePoller({
       else schedule(s);
     });
   }
-  function watch(s) {
-    arm(s, slowMs, () => {
+  // Counts the seconds that somebody could have waited, not those asleep.
+  function watch(s, out = 0) {
+    arm(s, 1000, () => {
       if (slept(s)) { wake(); return; }
-      watch(s);
-      if (!status.slow) publish({ ...status, slow: true });
+      if (out + 1000 >= slowMs && !status.slow) publish({ ...status, slow: true });
+      watch(s, out + 1000);
     });
   }
   function wake() {
@@ -440,9 +435,10 @@ export function createStatePoller({
     if (!s) return;
     if (!s.flight) { if (canPoll()) refresh(true); return; }
     watch(s); // the time before does not count
-    if (!canPoll()) return;
-    // Nothing may ever answer a read that began before. It is asked again for
-    // whoever waits for it.
+    // Nothing may ever answer a read from long ago. It is asked again for
+    // whoever waits for it. A younger one gets its time, however often
+    // somebody comes and goes.
+    if (!canPoll() || Date.now() - s.read.at < slowMs) return;
     s.read.again = true;
     s.read.abort();
   }
@@ -450,7 +446,7 @@ export function createStatePoller({
     while (session === s) {
       const seq = version;
       const sent = performance.now();
-      const read = s.read = new AbortController();
+      const read = s.read = Object.assign(new AbortController(), { at: Date.now() });
       watch(s);
       try {
         const snap = await loadState({ signal: read.signal });
@@ -460,7 +456,6 @@ export function createStatePoller({
         const adopted = calibrated !== false && onSnapshot(snap, { version: seq, sentMs: sent, recvMs: received }) !== false;
         if (seq !== version) continue;
         if (adopted) {
-          s.rested = false;
           clearTimeout(s.expiry);
           s.expiry = setTimeout(() => {
             if (session === s && !status.stale) publish({ ...status, stale: true });

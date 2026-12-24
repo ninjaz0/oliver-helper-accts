@@ -131,15 +131,15 @@ function startPortal() {
     const page = e.target.closest('button[data-view]')?.dataset.view;
     if (page) setPage(page);
   });
-  window.addEventListener?.('online', () => { if (state.snap) poller.wake(); });
+  window.addEventListener?.('online', () => poller?.wake());
   document.addEventListener('visibilitychange', () => {
     maskPassword();
     if (!document.hidden) { shop.back(); if (state.snap) loadMarket(); }
     if (!document.hidden && state.snap) {
       render();
       state.reportDue = true; // once the server answers again
-      poller.wake();
     }
+    if (!document.hidden) poller?.wake();
   });
   boot();
 }

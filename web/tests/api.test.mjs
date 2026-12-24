@@ -248,8 +248,9 @@ test('whoever waits for a read gets the answer to the one asked again', async t 
   const page = await watched(t);
   const waiting = page.poller.refresh();
   page.hidden = true;
-  await page.after(5000);
+  await page.after(15000);
   await page.back();
+  assert.equal(page.reads.length, 3);
   await page.answer('ok');
   assert.deepEqual(await waiting, { adopted: true, version: 2, ok: true, error: null });
   const asleep = page.poller.refresh();
@@ -272,9 +273,27 @@ test('timers that are always late neither hide an outage nor keep asking', async
   assert.equal(page.banner, '');
   await page.after(8000);
   const asked = page.reads.length;
-  for (let i = 0; i < 3; i++) await page.late(10000);
+  for (let i = 0; i < 12; i++) await page.late(1000);
   assert.match(page.banner, /暂时连不上服务器/);
-  assert.equal(page.reads.length, asked + 1, 'asked again once');
+  assert.equal(page.reads.length, asked, 'the same read is waited for');
+});
+
+test('short naps while a read is out are no failure', async t => {
+  const page = await watched(t);
+  await page.after(8000);
+  for (let i = 0; i < 4; i++) { page.sleep(20000); assert.equal(await page.after(1000), ''); }
+  assert.equal(await page.answer('ok'), '');
+});
+
+test('somebody who keeps coming and going still gets the answer', async t => {
+  const page = await watched(t);
+  await page.after(8000);
+  const waiting = page.poller.refresh();
+  for (let i = 0; i < 12; i++) { page.hidden = true; await page.after(300); await page.back(); await page.after(300); }
+  assert.equal(page.reads.length, 2);
+  await page.answer('ok');
+  await page.answer('ok');
+  assert.equal((await waiting).adopted, true);
 });
 
 test('nothing is asked again under a dialog, and what was asked still counts from the return', async t => {

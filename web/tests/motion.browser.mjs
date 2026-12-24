@@ -993,7 +993,7 @@ function exclusiveCustomer() {
       planType: 'plus', endsAt: new Date(Date.now() + 86400000).toISOString() })) };
 }
 
-test('the newest snapshot wins when a visibility refresh joins an exclusive read-back', async () => {
+test('coming back during an exclusive read-back waits for it instead of asking twice', async () => {
   const state = exclusiveCustomer();
   await openPortal(state);
   const reading = Promise.withResolvers(), resume = Promise.withResolvers();
@@ -1009,7 +1009,7 @@ test('the newest snapshot wins when a visibility refresh joins an exclusive read
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
   resume.resolve();
   await page.waitForSelector('#portal-content[aria-busy=false]');
-  assert.equal(reads, 2);
+  assert.equal(reads, 1);
   assert.equal(await toggle.isChecked(), false);
 });
 
