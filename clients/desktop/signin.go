@@ -486,6 +486,7 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 	var agreed atomic.Bool // OpenAI has, and the core gets the login
 	var near atomic.Bool   // or is about to
 	var paused time.Time   // since when this computer may not use an account
+	ending := false        // OpenAI had agreed when that was looked at last
 	visits := mailVisits{since: time.Now()}
 	var closed time.Time
 	browse := func() error {
@@ -622,8 +623,9 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 					paused = time.Time{}
 					break
 				}
-				if paused.IsZero() {
-					paused = time.Now()
+				// Getting the login has its own time, however long the page took to agree.
+				if yes := agreed.Load(); paused.IsZero() || yes && !ending {
+					paused, ending = time.Now(), yes
 				}
 				var limit time.Duration
 				if near.Load() {

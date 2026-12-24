@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
@@ -864,6 +865,31 @@ func TestSigninEndsProperlyWhilePaused(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Over a slow connection the page takes long to agree. What follows is not cut
+// short for that: OpenAI has given the login away by then.
+func TestSigninAgreedLateWhilePaused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newSigninFixture(t)
+		f.window.page = `{"url":"https://auth.openai.com/sign-in-with-chatgpt/codex/consent","state":"complete","buttons":[{"tag":"button","type":"submit","text":"继续"}]}`
+		f.begin()
+		f.eventually("does not get there", func() bool { return f.current().Step == signin.StepConsent })
+		f.core.pause(pausedText)
+		time.Sleep(22 * time.Second)
+		f.window.mu.Lock()
+		f.window.page, f.window.origin = `{"url":"http://localhost:1455/auth/callback","state":"complete"}`, "http://localhost:1455"
+		f.window.mu.Unlock()
+		time.Sleep(20 * time.Second)
+		if s := f.current(); s.Show == signin.ShowPause || f.core.called("exclusive_login_cancel") {
+			t.Fatalf("gave up: %+v", s)
+		}
+		// It does not go on for ever either.
+		time.Sleep(15 * time.Second)
+		if s := f.current(); s.Show != signin.ShowPause || !f.core.called("exclusive_login_cancel") {
+			t.Fatalf("goes on: %+v", s)
+		}
+	})
 }
 
 // Nobody sees how far a sign-in in the browser is, so it gets a moment.
