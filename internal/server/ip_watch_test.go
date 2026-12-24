@@ -1233,3 +1233,43 @@ func TestIPUseNeedsNewCheckAndContinuousInstallation(t *testing.T) {
 		})
 	}
 }
+
+func TestIPDecisionRechecksEvidence(t *testing.T) {
+	for _, name := range []string{"newer score", "quota", "disconnected", "changed region"} {
+		t.Run(name, func(t *testing.T) {
+			e := newIPEnv(t)
+			d := e.computer("one")
+			rule := store.IPScore
+			if name == "changed region" {
+				d.ip, rule = ipCN, store.IPRegion
+			}
+			e.src.score[ipUS] = 15
+			e.run(6 * time.Minute)
+			e.rules(store.IPPause, store.IPPause)
+			rules, err := e.st.IPRules()
+			e.must(err)
+			seen, err := e.s.gatherIP(t.Context(), e.now())
+			e.must(err)
+			j, computers := e.s.judgeIP(seen, e.now(), rules)
+			c := computers[d.id]
+			if !c.ready(rule, e.s.ip.cfg.Timing) {
+				t.Fatal("not ready")
+			}
+			switch name {
+			case "newer score", "changed region":
+				e.src.score[ipUS] = 90
+				e.src.iso[ipCN] = "JP"
+				_, err = e.s.lookUpIP(t.Context(), c.Addr)
+				e.must(err)
+			case "quota":
+				e.s.ip.cfg.Quota = 2
+				_, err = e.es.Charge(t.Context(), netip.MustParseAddr(ipUS2), 2)
+				e.must(err)
+			case "disconnected":
+				e.hub.Unregister(d.id, d.conn)
+			}
+			e.must(e.s.pauseIP(j, c, rule, -1))
+			e.want(d, "")
+		})
+	}
+}

@@ -16,6 +16,7 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/cleanip"
 	"github.com/ninjaz0/oliver-helper-accts/internal/egress"
 	"github.com/ninjaz0/oliver-helper-accts/internal/egressstore"
+	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 	"github.com/ninjaz0/oliver-helper-accts/internal/ipwatch"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
@@ -101,6 +102,7 @@ type ipServer struct {
 type ipComputer struct {
 	store.IPDevice
 	Hosting  bool
+	session  hub.Session
 	Addr     netip.Addr
 	Place    egressstore.Stretch
 	Record   int64
@@ -347,7 +349,11 @@ func (s *Server) judgeIP(seen ipSeen, now time.Time, rules store.IPRules) (ipJud
 	j.scoreUnavailable = !s.ip.canScore(now, len(seen.charged))
 	computers := make(map[string]*ipComputer, len(seen.devices))
 	for _, d := range seen.devices {
-		c := &ipComputer{IPDevice: d, Hosting: s.hub != nil && s.hub.IsOnline(d.ID), Holds: seen.holds[d.ID], Switches: s.ip.switches[d.ID]}
+		c := &ipComputer{IPDevice: d, Holds: seen.holds[d.ID], Switches: s.ip.switches[d.ID]}
+		if s.hub != nil {
+			c.session = s.hub.Current(d.ID)
+			c.Hosting = c.session.Activated
+		}
 		if p, ok := seen.passes[d.TenantID]; ok {
 			c.Pass = &p
 		}
@@ -591,7 +597,7 @@ func (s *Server) applyIP(j ipJudge, computers map[string]*ipComputer, blocked ma
 				// Any break in the evidence, including a restart, starts over.
 				c.useFrom = c.Seen
 				prev := i.now[id]
-				if prev != nil && !prev.useFrom.IsZero() && prev.TenantID == c.TenantID && prev.CardID == c.CardID &&
+				if prev != nil && !prev.useFrom.IsZero() && prev.TenantID == c.TenantID && prev.CardID == c.CardID && prev.session == c.session &&
 					prev.WaivedAt == c.WaivedAt && prev.Addr == c.Addr && c.Seen.Sub(prev.Seen) <= ipwatch.Gap && !prev.Seen.Before(c.Score.Since) {
 					c.useFrom = prev.useFrom
 				}
@@ -631,6 +637,10 @@ func (s *Server) useIP(j ipJudge, c *ipComputer) error {
 	from, to := c.useFrom, c.Seen
 	if !c.proven(j.now) || to.Sub(from) < s.ip.cfg.Timing.Score {
 		return nil
+	}
+	defer s.lockDevice(c.ID)()
+	if ok, err := s.currentIPEvidence(c, store.IPScore); err != nil || !ok {
+		return err
 	}
 	return s.store.RecordIPUse(store.IPUse{DeviceID: c.ID, TenantID: c.TenantID, CardID: c.CardID, Addr: c.Addr, Score: *c.Lookup.Score, From: from, To: to})
 }
@@ -678,20 +688,47 @@ func (s *Server) mayResumeIP(c *ipComputer, h store.IPHold, wait time.Duration) 
 	return c.Score.Fresh && c.Score.Now != ipwatch.Hit && c.Score.For >= wait
 }
 
-// pauseIP pauses a computer after another look at its latest sample: the
-// answer about an address may arrive when the computer has moved on.
-func (s *Server) pauseIP(j ipJudge, c *ipComputer, rule string, limit int) error {
-	unlock := s.lockDevice(c.ID)
-	defer unlock()
+// Recheck the inputs that can change between gathering observations and
+// committing a pause or a warranty decision. A newer answer needs a new round.
+func (s *Server) currentIPEvidence(c *ipComputer, rule string) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), egressControlDeadline)
 	defer cancel()
-	latest, err := s.egress.store.Watch(ctx, j.now.Add(-time.Minute), c.ID)
+	answers, err := s.egress.store.LatestLookups(ctx, []netip.Addr{c.Addr})
 	if err != nil {
-		return err
+		return false, err
+	}
+	if l, ok := answers[c.Addr]; ok != (c.Lookup != nil) || ok && l.ID != c.Lookup.ID {
+		return false, nil
+	}
+	if rule == store.IPScore {
+		charged, err := s.egress.store.Charged(ctx)
+		if err != nil {
+			return false, err
+		}
+		s.ip.mu.Lock()
+		available := s.ip.canScore(s.store.Now(), len(charged))
+		s.ip.mu.Unlock()
+		if !available || !c.confirmedScore(s.store.Now()) {
+			return false, nil
+		}
+	}
+	latest, err := s.egress.store.Watch(ctx, s.store.Now().Add(-time.Minute), c.ID)
+	if err != nil || len(latest) == 0 {
+		return false, err
 	}
 	now := s.store.Now()
-	if len(latest) == 0 || latest[0].Stretches[0].Record != c.Record || now.Sub(latest[0].Stretches[0].End) > ipwatch.Gap {
-		return nil
+	last := latest[0].Stretches[0]
+	return last.Record == c.Record && now.Sub(last.End) <= ipwatch.Gap && s.ipBlocked(now)[rule] == "" &&
+		s.hub != nil && c.session.Activated && s.hub.Current(c.ID) == c.session, nil
+}
+
+func (s *Server) pauseIP(j ipJudge, c *ipComputer, rule string, limit int) error {
+	defer s.lockDevice(c.ID)()
+	if ok, err := s.currentIPEvidence(c, rule); err != nil || !ok {
+		return err
+	}
+	if current := ipwatch.Limit(len(s.hub.Hosting())); current >= 0 && (limit < 0 || current < limit) {
+		limit = current
 	}
 	in := store.IPPauseRequest{DeviceID: c.ID, TenantID: c.TenantID, Rule: rule, Country: c.ISO, Place: c.Place.Place.Country,
 		Mark: s.store.IPMark(c.Addr), Version: j.rules.Version, Limit: limit}
