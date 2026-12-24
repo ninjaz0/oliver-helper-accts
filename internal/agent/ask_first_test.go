@@ -2,6 +2,7 @@ package agent_test
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -547,5 +548,60 @@ func TestServerFailureDuringAChangeOfCards(t *testing.T) {
 	d.hosts()
 	if d.app.quits.Load() != 1 || d.app.opened() != "hosted" {
 		t.Fatalf("closed %d times, opened with: %s", d.app.quits.Load(), d.app.opened())
+	}
+}
+
+// An update or an orderly restart of the service in the middle of a check goes on
+// with it. Only after a crash nobody knows how much of the time was used.
+func TestRestartDuringCheck(t *testing.T) {
+	for _, how := range []string{"update", "update right after a start", "orderly end", "orderly end right after a start"} {
+		t.Run(how, func(t *testing.T) {
+			d := newDesk(t, kindServer, false)
+			d.answer(noServer)
+			checks := func() {
+				t.Helper()
+				d.until("no check", func() bool {
+					raw, _ := os.ReadFile(filepath.Join(d.dir, "lifecycle.json"))
+					return strings.Contains(string(raw), "checkSpent")
+				})
+			}
+			if strings.HasSuffix(how, "start") {
+				d.crash(nil)
+			} else {
+				d.sleep(time.Hour)
+			}
+			checks()
+			old := agent.Build
+			t.Cleanup(func() { agent.Build = old })
+			if strings.HasPrefix(how, "update") {
+				agent.Build = "720"
+				app := filepath.Join(d.dir, "Test.app")
+				raw, _ := json.Marshal(map[string]any{"force": true, "record": agent.UpdateRecord{HostPID: os.Getpid(), HelperPID: os.Getpid(), App: app, Stage: agent.StagePath(app, 730),
+					Kept: agent.StagePath(app, 730), FromBuild: 720, Build: 730, FromVersion: "0.7.2", Version: "0.7.3", Nonce: "nonce", Phase: agent.UpdatePrepared}})
+				out, err := d.core.Call(t.Context(), "prepare_update", raw)
+				if r, _ := out.(agent.PrepareUpdateResult); err != nil || !r.Hosting {
+					t.Fatal("hosting would end", err)
+				}
+			}
+			if err := d.core.ShutdownLocal(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := agent.ClearUpdateRecord(d.dir); err != nil {
+				t.Fatal(err)
+			}
+			if strings.HasPrefix(how, "update") {
+				agent.Build = "730"
+			}
+			d.answer(nil)
+			c, err := agent.NewCore(d.dir, []string{filepath.Dir(d.path)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.prepare(c)
+			d.core = c
+			d.run(t)
+			d.ctx = t.Context()
+			d.untouched()
+		})
 	}
 }

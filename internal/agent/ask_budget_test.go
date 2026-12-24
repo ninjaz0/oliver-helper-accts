@@ -45,11 +45,21 @@ func TestCheckBudgetAcrossProcesses(t *testing.T) {
 	old := Build
 	Build = "702"
 	t.Cleanup(func() { Build = old })
-	for _, kind := range []string{"crash", "update", "rollback"} {
+	for _, kind := range []string{"crash", "orderly end", "update", "rollback"} {
 		t.Run(kind, func(t *testing.T) {
 			c, h := nearlySpent(t)
 			var ticket *updateTicket
-			if kind != "crash" {
+			if kind == "orderly end" {
+				app := desktopForTest(c)
+				app.refuse = true
+				c.runCtx = t.Context()
+				c.lifeMu.Lock()
+				err := c.cleanup(c.daemon, false)
+				c.lifeMu.Unlock()
+				if err != nil || c.desk.phase != "waiting_cleanup" {
+					t.Fatal(err, c.desk.phase)
+				}
+			} else if kind != "crash" {
 				r := UpdateRecord{FromBuild: 701, Build: 702}
 				if kind == "rollback" {
 					r.FromBuild, r.Build = 702, 703

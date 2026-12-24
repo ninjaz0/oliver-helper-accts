@@ -337,14 +337,12 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 	if d.state.Returning && c.life.PendingReturn == nil {
 		c.queueReturn(d.state, "user_return")
 	}
-	if c.life.RecoveryCheck {
-		return c.cleanup(d, false)
-	}
+	// The ticket of an update knows how much of an unfinished check is left.
 	handled, err := c.resumeUpdate(ticket, d)
 	if err != nil || handled && c.asking == nil {
 		return err
 	}
-	if !handled && !c.askFirstAtStart(d) {
+	if !handled && (c.life.RecoveryCheck || !c.askFirstAtStart(d)) {
 		return c.cleanup(d, false)
 	}
 	c.life.RecoveryCheck = true
@@ -460,6 +458,12 @@ func (c *Core) cleanupFor(d *Daemon, ended, release bool) error {
 		c.desk.waitConfirm = nil
 	} else if c.confirm != nil {
 		c.desk.waitConfirm = c.confirm
+	}
+	if a := c.asking; a != nil {
+		// The program ends in order, or something else interrupts the check. The
+		// next one may use what is left. Only a crash cannot tell how much that is.
+		a.advance(c.clock())
+		c.life.CheckSpent, c.life.RecoveryCheck = a.total, false
 	}
 	c.confirm, c.asking = nil, nil
 	c.desk.hold = (c.desk.follow || !ended && c.life.TargetGrant != nil) && c.life.PendingReturn == nil && c.life.Intent != "stopped" && !c.handoff.Load() &&
