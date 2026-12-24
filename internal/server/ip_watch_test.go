@@ -1297,3 +1297,19 @@ func TestIPQueuedLookupsRespectQuotaThresholds(t *testing.T) {
 		}
 	}
 }
+
+func TestIPAgentFieldsDoNotEchoAddress(t *testing.T) {
+	e := newIPEnv(t)
+	d := e.computer("one")
+	e.run(time.Minute)
+	c := e.seen(d)
+	c.Lookup = &egressstore.Lookup{Addr: c.Addr, ISO: c.ISO, Grade: ipUS, Type: "network " + ipUS, City: ipUS}
+	resp := map[string]any{}
+	req := httptest.NewRequest("GET", "/agent/v1/state", nil)
+	e.must(e.s.addAgentIP(resp, req, store.Device{ID: d.id, TenantID: d.tenant}))
+	raw, err := json.Marshal(resp)
+	e.must(err)
+	if bytes.Contains(raw, []byte(ipUS)) {
+		t.Fatal("customer response echoed the address")
+	}
+}

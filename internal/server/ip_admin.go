@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"net/netip"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -554,6 +555,16 @@ func (s *Server) ipPausesOf(ctx context.Context, tenant string) (map[string]ipPa
 	return out, nil
 }
 
+// Lookup labels are external text. Ignore any field containing an address.
+var ipAddressLabel = regexp.MustCompile(`([0-9]{1,3}\.){3}[0-9]{1,3}|:`)
+
+func ipCustomerLabel(value string) string {
+	if ipAddressLabel.MatchString(value) {
+		return ""
+	}
+	return value
+}
+
 // addAgentIP tells a client about its address. Clients that know nothing of
 // this leave it alone.
 func (s *Server) addAgentIP(resp map[string]any, r *http.Request, dev store.Device) error {
@@ -568,9 +579,9 @@ func (s *Server) addAgentIP(resp map[string]any, r *http.Request, dev store.Devi
 		return err
 	}
 	if c != nil && c.Fresh {
-		v := map[string]any{"place": ipPlaceText(c)}
+		v := map[string]any{"place": ipCustomerLabel(ipPlaceText(c))}
 		if l := c.Lookup; l != nil {
-			v["score"], v["grade"], v["type"] = l.Score, l.Grade, ipTypeName(l.Type)
+			v["score"], v["grade"], v["type"] = l.Score, ipCustomerLabel(l.Grade), ipCustomerLabel(ipTypeName(l.Type))
 			v["low"] = l.Score != nil && *l.Score < rules.Line
 		}
 		resp["ip"] = v

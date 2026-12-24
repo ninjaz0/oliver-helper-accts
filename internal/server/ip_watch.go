@@ -655,7 +655,7 @@ func (s *Server) noteIPHit(c *ipComputer, rule string, hit bool) error {
 	if !hit && !c.Fresh {
 		return nil // it is only switched off
 	}
-	change := store.IPChange{DeviceID: c.ID, TenantID: c.TenantID, Rule: rule, Country: c.ISO, Place: c.Place.Place.Country}
+	change := store.IPChange{DeviceID: c.ID, TenantID: c.TenantID, Rule: rule, Country: c.ISO, Place: ipCustomerLabel(c.Place.Place.Country)}
 	if c.Lookup != nil && c.Lookup.Score != nil {
 		change.Score = *c.Lookup.Score
 	}
@@ -731,7 +731,7 @@ func (s *Server) pauseIP(j ipJudge, c *ipComputer, rule string, limit int) error
 	if current := ipwatch.Limit(len(s.hub.Hosting())); current >= 0 && (limit < 0 || current < limit) {
 		limit = current
 	}
-	in := store.IPPauseRequest{DeviceID: c.ID, TenantID: c.TenantID, Rule: rule, Country: c.ISO, Place: c.Place.Place.Country,
+	in := store.IPPauseRequest{DeviceID: c.ID, TenantID: c.TenantID, Rule: rule, Country: c.ISO, Place: ipCustomerLabel(c.Place.Place.Country),
 		Mark: s.store.IPMark(c.Addr), Version: j.rules.Version, Limit: limit}
 	if rule == store.IPScore {
 		in.Country, in.Place, in.Score = "", "", *c.Lookup.Score
@@ -893,7 +893,7 @@ func (s *Server) refuseIP(w http.ResponseWriter, r *http.Request, d store.Device
 			passes, err := s.store.IPPasses()
 			if _, exempt := passes[d.TenantID]; err == nil && !exempt {
 				if c, err := s.lookAtIP(r.Context(), info, rules, s.store.Now()); err == nil && c.Fresh && c.Region.Now == ipwatch.Hit {
-					held = []store.IPHold{{Rule: store.IPRegion, Country: c.ISO, Place: c.Place.Place.Country}}
+					held = []store.IPHold{{Rule: store.IPRegion, Country: c.ISO, Place: ipCustomerLabel(c.Place.Place.Country)}}
 				}
 			}
 		}
