@@ -240,7 +240,7 @@ function renderActions(snap, v) {
   const acts = (v && v.primaryActions) || [];
   // The card of an exclusive user has its own place for this.
   const cloud = snap?.enrolled && v?.userKind !== 'exclusive' ? (v?.switcherItems || []).filter((i) => i.source === 'cloud') : [];
-  const chatgpt = cloud.length ? installer.render(cloud.some((i) => i.isActive)) : { leads: false, nodes: [] };
+  const chatgpt = cloud.length ? installer.render(cloud.some((i) => i.isActive), !!(v.pause || v.pauseOver)) : { leads: false, nodes: [] };
   const nodes = acts.map((a) => btn({
     label: a.label,
     icon: actionIcon(a),

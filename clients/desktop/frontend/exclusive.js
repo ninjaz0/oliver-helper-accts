@@ -661,6 +661,8 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
         endsSoon(card, now) && v.shop && v.renewOrders?.[card.id] ? btn({ label: '续费', variant: 'secondary', size: 'sm', fkey: 'xc:renew',
           onClick: () => openShop(v.renewOrders[card.id]) }) : null),
       addressRow(v.address),
+      // What already runs can still be followed and cancelled.
+      ...(resting ? install(true, true).nodes : []),
       !resting ? login(card, now) : running() ? cancelSignin() : pauseKey(v.pause) && v.pause.cardId === card.id ? h('div', { class: 'xc-login' },
         btn({ label: '继续使用', block: true, variant: 'secondary', fkey: 'xc:go-on', busy: busy === 'ip-continue', busyLabel: '恢复中…', disabled: !!busy || held() || accountsLocked(v) || !isUsable(card, now), onClick: () => goOn(v.pause) })) : null,
     ].filter(Boolean);

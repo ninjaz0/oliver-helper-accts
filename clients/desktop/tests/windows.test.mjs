@@ -858,6 +858,17 @@ test('a computer that is signed in gets ChatGPT as well', async () => {
   assert.equal(key('install:open').textContent, '打开 ChatGPT');
 });
 
+test('a pause does not hide an installation that runs', async () => {
+  const p = await page('popover');
+  const key = k => shown(p).flatMap(n => n.all()).find(n => n.dataset.fkey === k);
+  p.emit('core:push', { event: 'snapshot', data: exclusiveUser({ pause: { rule: 'region', text: 'x' } }) });
+  p.emit('core:push', { event: 'install_state', data: missing });
+  assert.equal(key('install:start'), undefined, 'nothing new is offered');
+  p.emit('core:push', { event: 'install_state', data: running });
+  assert.match(text(p), /正在下载 ChatGPT38%/);
+  assert.ok(key('install:cancel'));
+});
+
 test('a failed click says why and can be repeated', async () => {
   const p = await page('popover', m => { if (m === 'install_chatgpt') throw new Error('无法打开浏览器'); });
   p.emit('core:push', { event: 'snapshot', data: exclusiveUser() });
