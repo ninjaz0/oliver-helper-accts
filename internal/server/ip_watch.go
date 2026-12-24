@@ -961,7 +961,9 @@ func (s *Server) releaseIP() {
 	back := maps.Clone(i.back)
 	i.mu.Unlock()
 	for device, b := range back {
-		if s.hub == nil || s.hub.Current(device).ID != b.conn {
+		// The end of a pause hands out the login by itself.
+		held, err := s.store.IPHoldsOf(device)
+		if s.hub == nil || s.hub.Current(device).ID != b.conn || err == nil && len(held) > 0 {
 			i.mu.Lock()
 			if i.back[device] == b {
 				delete(i.back, device)
