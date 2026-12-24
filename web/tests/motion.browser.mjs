@@ -1057,3 +1057,19 @@ test('an expired payment cannot reappear from a cached bill or a manual check', 
   });
   assert.deepEqual(result, [false, false, false]);
 });
+
+test('single and manual products keep their whole description without a comparison', async () => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const base = { plan: 'plus', price: 100, stock: 1, days: 28, description: 'a'.repeat(60) + '\n内容：<测试>' };
+    api.shop = async () => ({ products: [{ ...base, id: 'p', effect: 'exclusive' },
+      { ...base, id: 'm', name: 'b'.repeat(50), effect: 'manual' }] });
+    api.orders = async () => ({ orders: [] });
+    createShop({ root, toast() {} }).show('shop');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    return [...root.querySelectorAll('.product')].map(el =>
+      el.textContent.includes('内容：<测试>'));
+  });
+  assert.deepEqual(result, [true, true]);
+});

@@ -63,17 +63,17 @@ const price = cents => yuan(cents).replace(/\.00$/, '');
 /** What the page itself knows about a product. The rest is up to its description. */
 const facts = p => [['有效期', p.days ? `${p.days} 天` : '—'], ['交付', p.effect === 'manual' ? '管理员处理' : p.stock > 0 ? '立即交付' : p.allowQueue ? p.waiting ? `排队，前面 ${p.waiting} 人` : '排队，补货后交付' : '暂时无货']];
 /** A line like "代码审查：不限" belongs into the comparison, other lines are text. */
-export function describe(text = '') {
+export function describe(text = '', compareRows = true) {
   const lines = String(text || '').split('\n').map(line => line.trim()).filter(Boolean), rows = [], rest = [];
   for (const line of lines) {
     const m = /^([^：:]{1,12})[：:](?!\/\/)\s*(\S.{0,39})$/.exec(line);
-    if (m) rows.push([m[1].trim(), m[2].trim()]); else rest.push(line);
+    if (compareRows && m) rows.push([m[1].trim(), m[2].trim()]); else rest.push(line);
   }
   return { rows, line: rest[0] || '', more: rest.slice(1).join('\n') };
 }
 
-export function productCard(p, shop, orders) {
-  const [stock, can] = availability(p, orders), big = p.effect === 'exclusive', text = describe(p.description);
+export function productCard(p, shop, orders, compared = false) {
+  const [stock, can] = availability(p, orders), big = p.effect === 'exclusive', text = describe(p.description, compared);
   return `<article class="product${p.plan === 'pro' ? ' product--pro' : ''}${big ? '' : ' product--small'}" data-key="${esc(p.id)}">
     <div class="product__top"><span class="product__line">${esc(text.line)}</span>
       ${big ? `<span class="product__stock"><span class="dot ${p.stock > 0 ? 'dot--online' : 'dot--offline'}"></span>${p.stock > 0 ? '有货' : '暂时无货'}</span>` : ''}</div>
@@ -251,7 +251,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       shop = data; orders = list;
       onMoney(shop.wallet);
       const own = shop.products.filter(p => p.effect === 'exclusive'), other = shop.products.filter(p => p.effect === 'manual');
-      paint(paused() + `<div class="wrap page page--shop"><h1 class="sr-only">商店</h1>${renewLine()}${own.length || other.length ? `${own.length ? `<div class="products${own.length % 2 ? ' products--odd' : ''}">${own.map(p => productCard(p, shop, orders)).join('')}</div>` : ''}
+      paint(paused() + `<div class="wrap page page--shop"><h1 class="sr-only">商店</h1>${renewLine()}${own.length || other.length ? `${own.length ? `<div class="products${own.length % 2 ? ' products--odd' : ''}">${own.map(p => productCard(p, shop, orders, own.length > 1)).join('')}</div>` : ''}
         ${other.length ? `<div class="products products--small">${other.map(p => productCard(p, shop, orders)).join('')}</div>` : ''}${compare(own)}`
         : '<div class="empty"><div class="empty__title">暂无上架商品</div></div>'}</div>`);
       // Only this read may open the requested purchase. A later refresh or
