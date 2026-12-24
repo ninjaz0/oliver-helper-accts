@@ -1,12 +1,14 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,6 +59,10 @@ func TestAddressQualityReachesTheView(t *testing.T) {
 	// A server that does not know, or an older one.
 	if !read() {
 		t.Fatal("not shown again")
+	}
+	said = `"ip":{"place":"美国 洛杉矶","asking":true},`
+	if !read() || shown() != `{"place":"美国 洛杉矶","asking":true}` {
+		t.Fatal("does not show that a score will come", shown())
 	}
 	said = `"ip":{"place":"美国 洛杉矶","score":0,"low":true},`
 	if !read() || !strings.Contains(shown(), `"score":0,"low":true`) {
@@ -262,5 +268,40 @@ func TestAddressRefusedStreamRetiresPendingRead(t *testing.T) {
 				t.Fatal("an old response revived the pause")
 			}
 		})
+	}
+}
+
+// A score that comes within seconds is not left to the next presence.
+func TestAddressIsAskedAgainWhenDue(t *testing.T) {
+	c, _ := newTestCore(t)
+	var reads atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/agent/v1/state" {
+			w.WriteHeader(404)
+			return
+		}
+		said := `"asking":true,"soon":true`
+		if reads.Add(1) > 1 {
+			said = `"score":83`
+		}
+		fmt.Fprintf(w, `{"deviceId":"dev","ip":{"place":"日本 东京",%s},"grants":[]}`, said)
+	}))
+	defer ts.Close()
+	c.cfg.DeviceID = "dev"
+	writeTestFile(t, filepath.Join(c.stateDir, "device-token"), "tok\n")
+	useGateway(t, c, ts.URL)
+	c.connectionState = "online"
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); c.grantsRefreshLoop(ctx) }()
+	defer func() { cancel(); <-done }()
+	c.triggerGrantsRefresh()
+	for until := time.Now().Add(ClientPresenceInterval - 5*time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if q := c.Snapshot().Address; q != nil && q.Score != nil {
+			return
+		}
+		if time.Now().After(until) {
+			t.Fatal("reads", reads.Load())
+		}
 	}
 }

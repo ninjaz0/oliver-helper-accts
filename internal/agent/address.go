@@ -18,7 +18,13 @@ type AddressQuality struct {
 	Grade string `json:"grade,omitempty"`
 	Type  string `json:"type,omitempty"`
 	Low   bool   `json:"low,omitempty"` // below what is accepted
+	// Asking: there is no score yet, but one will come. Soon: within seconds.
+	Asking bool `json:"asking,omitempty"`
+	Soon   bool `json:"soon,omitempty"`
 }
+
+// addressSoon is when to ask again for a score that comes within seconds.
+const addressSoon = 3 * time.Second
 
 // addressAge is how long that may be shown without hearing from the server. By
 // then the computer may well be in another network.

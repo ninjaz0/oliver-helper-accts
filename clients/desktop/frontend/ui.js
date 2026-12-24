@@ -737,10 +737,10 @@ export function lifecycleTexts(lc) {
 
 /** How clean the address of this computer is, where and of what kind. */
 export function addressRow(a) {
-  if (!a || (a.score == null && !a.place)) return null;
+  if (!a || (a.score == null && !a.place && !a.asking)) return null;
   return h('div', { class: 'xc-term xc-ip' + (a.low ? ' is-low' : '') }, icon('globe'),
     h('div', { class: 'xc-term__text' }, h('strong', null, 'IP 纯净度'), h('small', null, [a.place, a.type].filter(Boolean).join(' · '))),
-    a.score == null ? null : h('span', { class: 'xc-ip__score num' }, h('b', null, String(a.score)), a.grade ? h('span', null, a.grade) : null));
+    a.score == null ? a.asking ? h('span', { class: 'xc-ip__waits', role: 'img', 'aria-label': '查询中' }) : null : h('span', { class: 'xc-ip__score num' }, h('b', null, String(a.score)), a.grade ? h('span', null, a.grade) : null));
 }
 
 /** The long-offline hint placed under the account that needs returning (§5.2 row). */
