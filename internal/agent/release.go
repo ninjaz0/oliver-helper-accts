@@ -186,20 +186,26 @@ func (w *CodexWriter) keepLogin(stash, path string, raw []byte) error {
 		if fileInUse(err) {
 			return err
 		}
-		stash, err = os.MkdirTemp(filepath.Dir(path), ".accts-kept-*")
+		aside, err := os.MkdirTemp(filepath.Dir(path), ".accts-kept-*")
 		if err != nil {
 			return err
 		}
-		if err := hardenPrivatePath(stash, true); err != nil {
+		if err := hardenPrivatePath(aside, true); err != nil {
 			return err
 		}
 		if err := syncDir(filepath.Dir(path)); err != nil {
 			return err
 		}
-		dest = filepath.Join(stash, name)
+		dest = filepath.Join(aside, name)
 		if err := os.Link(path, dest); err != nil {
-			return err
+			_ = os.Remove(aside)
+			if fileInUse(err) {
+				return err
+			}
+			// A volume without hard links must not block signing in again.
+			return w.setAside(stash, "auth.json", raw)
 		}
+		stash = aside
 	}
 	if err := checkUnchanged(dest, raw); err != nil {
 		return err
