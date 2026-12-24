@@ -199,3 +199,25 @@ func TestAddressRejectsOutdatedConfirmationLocally(t *testing.T) {
 	now = now.Add(addressAge + time.Second)
 	reject(`{"cardId":"a","heldAt":2}`)
 }
+
+func TestAddressPauseOutranksOnlyGenericErrors(t *testing.T) {
+	s := LocalSnapshot{Enrolled: true, ConnectionState: "reconnecting", LastError: "WS 4002 JWT",
+		Pause: &AddressPause{Rule: "region", Text: "paused"}, Lifecycle: LifecycleSnapshot{ProtocolVersion: 2}}
+	check := func(want string) {
+		t.Helper()
+		v := BuildSnapshotView(s, time.Now())
+		if len(v.Notices) == 0 || v.Notices[0].ID != want || want == "ip_pause" && len(v.Notices) != 1 {
+			t.Errorf("wanted %s, got %v", want, noticeIDs(v.Notices))
+		}
+	}
+	check("ip_pause")
+	s.LastError = "network is unreachable"
+	check("last_error")
+	s.ConnectionState = "login_required"
+	check("login_required")
+	s.ConnectionState = "reconnecting"
+	s.Lifecycle.DesktopPhase = "waiting_cleanup"
+	check("desktop_transition")
+	s.Lifecycle.Conflicts = map[string]string{"/test": changedLogin}
+	check("lifecycle_conflict")
+}

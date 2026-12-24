@@ -341,6 +341,10 @@ func (v *SnapshotView) desktopNotices(s LocalSnapshot, now time.Time) []DesktopN
 				break
 			}
 			if text := UserErrorText(s.LastError); text != "" {
+				// A generic retry hint must not displace the specific reason.
+				if text == genericOperationErrorText && slices.ContainsFunc(out, func(n DesktopNotice) bool { return n.ID == "ip_pause" }) {
+					break
+				}
 				out = append(out, DesktopNotice{ID: "last_error", Priority: NoticePriorityError, Tone: "warn", Icon: "alert-triangle", Text: text})
 			}
 		}
@@ -538,6 +542,8 @@ func LoginErrorText(msg string) string {
 	return msg
 }
 
+const genericOperationErrorText = "操作未完成，请稍后重试。"
+
 // UserErrorText turns a background or operation failure into copy safe for the
 // desktop UI. Chinese messages from the server or Core pass through unchanged;
 // raw transport errors, URLs and protocol terms never reach the user.
@@ -571,7 +577,7 @@ func UserErrorText(msg string) string {
 			return "连接服务器失败，请稍后重试。"
 		}
 	}
-	return "操作未完成，请稍后重试。"
+	return genericOperationErrorText
 }
 
 // networkErrorText maps Go transport failures (including proxy errors) to copy.
