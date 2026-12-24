@@ -62,7 +62,6 @@ const (
 	ipRecheck     = 24 * time.Hour   // an address in use
 	ipRecheckHeld = 6 * time.Hour    // the address of a paused computer
 	ipConfirmAge  = 10 * time.Minute // the answer that a pause rests on
-	ipScoreStale  = 72 * time.Hour   // a pause ends without any newer answer
 	ipQuotaRest   = time.Hour
 )
 
@@ -245,18 +244,14 @@ func (s *Server) watchIP(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	now := s.store.Now()
-	if i.looked.IsZero() {
-		// Before anything is judged: these are from long before this start.
-		s.freeIP(s.store.ResumeUnjudgedIP())
-	}
+	// Expire unjudged holds before a newly healthy check can renew them.
+	s.freeIP(s.store.ResumeUnjudgedIP())
 	rules, err := s.store.IPRules()
 	if err != nil {
 		return err
 	}
 	seen, err := s.gatherIP(ctx, now)
 	if err != nil {
-		// Without the samples nothing can be judged, but time goes on.
-		s.freeIP(s.store.ResumeUnjudgedIP())
 		return err
 	}
 	if now.Sub(i.counted) >= time.Minute {
@@ -291,15 +286,6 @@ func (s *Server) watchIP(ctx context.Context) error {
 	if err := s.applyIP(j, computers, blocked); err != nil {
 		return err
 	}
-	for _, rule := range []string{store.IPRegion, store.IPScore} {
-		if blocked[rule] == "" && !(rule == store.IPScore && j.scoreUnavailable) {
-			if err := s.store.JudgedIP(rule); err != nil {
-				return err
-			}
-		}
-	}
-	s.freeIP(s.store.ResumeUnjudgedIP())
-
 	i.mu.Lock()
 	i.now, i.looked, i.problems, i.used = computers, now, blocked, len(seen.charged)
 	i.want = i.wanted(now, rules, computers, seen.charged)
@@ -558,7 +544,16 @@ func (s *Server) applyIP(j ipJudge, computers map[string]*ipComputer, blocked ma
 				if pauses[id] >= 3 {
 					again = t.ResumeAgain
 				}
-				if !s.mayResumeIP(c, *hold, j.now, again) {
+				if !s.mayResumeIP(c, *hold, again) {
+					known := c.Region.Fresh && c.Region.Now != ipwatch.Unsure
+					if rule == store.IPScore {
+						known = !j.scoreUnavailable && c.Score.Fresh && c.Score.Now != ipwatch.Unsure
+					}
+					if known && j.now.Unix()-hold.CheckedAt > 30 {
+						if err := s.store.JudgedIP(id, rule); err != nil {
+							return err
+						}
+					}
 					c.Would = append(c.Would, rule)
 					continue
 				}
@@ -650,7 +645,7 @@ func (s *Server) noteIPHit(c *ipComputer, rule string, hit bool) error {
 	return nil
 }
 
-func (s *Server) mayResumeIP(c *ipComputer, h store.IPHold, now time.Time, wait time.Duration) bool {
+func (s *Server) mayResumeIP(c *ipComputer, h store.IPHold, wait time.Duration) bool {
 	if h.Rule == store.IPRegion {
 		return c.Region.Fresh && c.Region.Now != ipwatch.Hit && c.Region.For >= wait
 	}
@@ -661,11 +656,10 @@ func (s *Server) mayResumeIP(c *ipComputer, h store.IPHold, now time.Time, wait 
 		return false
 	}
 	if s.store.IPMark(c.Addr) == h.Mark {
-		// The same address: only a newer answer helps, or none for days.
-		if c.Lookup == nil {
-			return now.Unix()-h.HeldAt > int64(ipScoreStale/time.Second)
-		}
-		return c.Lookup.At.Unix() >= h.HeldAt && c.Score.Now != ipwatch.Hit || now.Sub(c.Lookup.At) > ipScoreStale
+		// Only a positive answer starts recovery on the same address.
+		// Time spent with a low or missing score cannot count towards it.
+		return c.Lookup != nil && c.Score.Now == ipwatch.Clear && c.Lookup.At.Unix() >= h.HeldAt &&
+			c.Seen.Sub(c.Lookup.At) >= wait && c.Score.For >= wait
 	}
 	return c.Score.Fresh && c.Score.Now != ipwatch.Hit && c.Score.For >= wait
 }

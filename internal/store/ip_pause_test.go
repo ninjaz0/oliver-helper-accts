@@ -293,7 +293,7 @@ func TestEveryWayBack(t *testing.T) {
 	t.Run("nobody could judge", func(t *testing.T) {
 		f, _, d, d2 := setup(t)
 		f.now = f.now.Add(40 * time.Minute)
-		exclusiveOK(t, f.st.JudgedIP(IPScore))
+		exclusiveOK(t, f.st.JudgedIP(d2, IPScore))
 		f.now = f.now.Add(20*time.Minute - time.Second)
 		if free, err := f.st.ResumeUnjudgedIP(); err != nil || len(free) != 0 {
 			t.Fatal(free, err)

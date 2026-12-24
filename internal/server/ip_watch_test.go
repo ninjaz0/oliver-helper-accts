@@ -1111,3 +1111,40 @@ func TestIPMissingKeyDoesNotSpendQuota(t *testing.T) {
 		t.Fatalf("err=%v used=%d", err, len(used))
 	}
 }
+
+func TestIPUnknownScoreExpiresIndependently(t *testing.T) {
+	e := newIPEnv(t)
+	a, b := e.computer("one"), e.computer("two")
+	b.ip = ipUS2
+	e.src.score = map[string]int{ipUS: 20, ipUS2: 30}
+	e.rules(store.IPObserve, store.IPPause)
+	e.run(6 * time.Minute)
+	e.want(a, "score")
+	e.want(b, "score")
+	delete(e.src.score, ipUS)
+	_, err := e.s.lookUpIP(t.Context(), netip.MustParseAddr(ipUS))
+	e.must(err)
+	e.run(time.Minute)
+	e.want(a, "score")
+	e.run(30 * time.Minute)
+	e.s.ip = newIPServer(&e.s.ip.cfg)
+	e.run(31 * time.Minute)
+	e.want(a, "")
+	e.want(b, "score")
+}
+
+func TestIPBetterScoreNeedsRecoveryTime(t *testing.T) {
+	e := newIPEnv(t)
+	d := e.computer("one")
+	e.src.score[ipUS] = 20
+	e.rules(store.IPObserve, store.IPPause)
+	e.run(6 * time.Minute)
+	e.want(d, "score")
+	e.src.score[ipUS] = 90
+	_, err := e.s.lookUpIP(t.Context(), netip.MustParseAddr(ipUS))
+	e.must(err)
+	e.run(55 * time.Second)
+	e.want(d, "score")
+	e.run(5 * time.Second)
+	e.want(d, "")
+}

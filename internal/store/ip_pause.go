@@ -469,10 +469,10 @@ func (s *Store) ResumeUnjudgedIP() ([]string, error) {
 	return s.resumeIP("无法判断", "scheduler", `WHERE checked_at<=?`, s.now().Unix()-IPUnjudged)
 }
 
-// JudgedIP notes that the pauses of a rule could be judged just now.
-func (s *Store) JudgedIP(rule string) error {
+// JudgedIP notes that one pause could be judged just now.
+func (s *Store) JudgedIP(device, rule string) error {
 	now := s.now().Unix()
-	_, err := s.db.Exec(`UPDATE ip_holds SET checked_at=? WHERE rule=? AND checked_at<?`, now, rule, now-30)
+	_, err := s.db.Exec(`UPDATE ip_holds SET checked_at=? WHERE device_id=? AND rule=? AND checked_at<?`, now, device, rule, now-30)
 	return err
 }
 
