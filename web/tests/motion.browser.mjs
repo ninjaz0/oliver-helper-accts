@@ -600,3 +600,46 @@ test('an invitation is consumed once and registration skips the filled field on 
   assert.equal(await focused(), 'reg-user');
   assert.doesNotMatch(JSON.stringify(requests), /DEMO-123/);
 });
+
+function exclusiveCustomer() {
+  return { ...customer(), devices: [{ id: 'd', tenantId: 't', name: '电脑', status: 'active', exclusiveCurrentId: 'a' }],
+    exclusiveAccounts: ['a', 'b', 'c'].map(id => ({ id, tenantId: 't', email: id + '@example.test', status: 'assigned',
+      planType: 'plus', endsAt: new Date(Date.now() + 86400000).toISOString() })) };
+}
+
+test('the newest snapshot wins when a visibility refresh joins an exclusive read-back', async () => {
+  const state = exclusiveCustomer();
+  await openPortal(state);
+  const reading = Promise.withResolvers(), resume = Promise.withResolvers();
+  let reads = 0;
+  await page.route('https://motion.test/api/state', async route => {
+    reads++;
+    if (reads === 1) { reading.resolve(); await resume.promise; }
+    await route.fulfill({ json: { ...state, serverTime: new Date().toISOString() } });
+  });
+  const toggle = page.locator('[data-exclusive-auto-switch]');
+  await toggle.click();
+  await reading.promise;
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  resume.resolve();
+  await page.waitForSelector('#portal-content[aria-busy=false]');
+  assert.equal(reads, 2);
+  assert.equal(await toggle.isChecked(), false);
+});
+
+test('consecutive accepted changes survive a failed read-back and cancelling another switch', async () => {
+  await openPortal(exclusiveCustomer());
+  await page.route('https://motion.test/api/state', route => route.fulfill({ status: 503, json: {} }));
+  const choice = page.locator('[data-exclusive-device=d]'), toggle = page.locator('[data-exclusive-auto-switch]');
+  await choice.selectOption('b');
+  await page.locator('#switch-ok').click();
+  await page.waitForSelector('#portal-content[aria-busy=false]');
+  assert.equal(await choice.inputValue(), 'b');
+  await choice.selectOption('c');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#portal-modal:not([open])', { state: 'attached' });
+  const cancelled = await choice.inputValue();
+  await toggle.click();
+  await page.waitForSelector('#portal-content[aria-busy=false]');
+  assert.deepEqual([cancelled, await choice.inputValue(), await toggle.isChecked()], ['b', 'b', true]);
+});

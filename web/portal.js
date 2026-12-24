@@ -636,7 +636,7 @@ function render(snapshot = false) {
   }
   const s = state.scope;
   if (snapshot || changed) {
-    s.savedChoice = null;
+    s.savedExclusive = null;
     s.issued = [];
     if (tenant.userKind !== 'exclusive' && !s.loadingBudget) {
       s.budgetBatch = syncBudgets(s, clock, (res) => {
@@ -810,7 +810,8 @@ function drawContent(s) {
     a.tenantId === tenant.id && clock.inBand(Date.parse(a.endsAt)));
   const quotaHTML = renderQuotaCards(snap, showExclusive || snap.mode !== 'pool_free') +
     (uncertain ? '<div class="sync-banner" role="status">独享账号临近到期，正在核验有效期。</div>' : '');
-  const shown = exclusiveWithChange(tenant, snap.devices, s.change || s.savedChoice);
+  const saved = s.savedExclusive || snap;
+  const shown = exclusiveWithChange(saved.tenant, saved.devices, s.change);
   const active = snap.devices.some(d => d.status === 'active');
   const choices = new Map();
   const rules = eligibility();
@@ -1336,7 +1337,8 @@ function confirmSwitch(control, deviceId, cardId) {
 async function saveExclusive(control) {
   const s = state.scope;
   const deviceId = control.dataset.exclusiveDevice;
-  const current = () => deviceId ? state.context.devices.find(d => d.id === deviceId)?.exclusiveCurrentId || '' : !!state.context.tenant.exclusiveAutoSwitch;
+  const saved = () => s.savedExclusive || state.context;
+  const current = () => deviceId ? saved().devices.find(d => d.id === deviceId)?.exclusiveCurrentId || '' : !!saved().tenant.exclusiveAutoSwitch;
   const undo = () => {
     if (!control.isConnected || s !== state.scope) return;
     if (deviceId) control.value = current(); else control.checked = current();
@@ -1363,14 +1365,17 @@ async function saveExclusive(control) {
     else await api.setExclusiveAutoSwitch(change.enabled, tenantId, { signal });
     if (s !== state.scope) return;
     if (deviceId) s.switches.set(deviceId, { id: change.cardId, at: fmtTime(clock.now()) });
-    const { adopted } = await poller.refresh(true);
-    if (!adopted) s.savedChoice = change;
+    // Keep accepted choices until the next snapshot. A concurrent refresh
+    // may adopt it even when our own caller is marked as superseded.
+    s.savedExclusive = exclusiveWithChange(saved().tenant, saved().devices, change);
+    await poller.refresh(true);
   } catch (err) {
     if (s !== state.scope || err.status === 401) return;
     // Without an answer the write may have happened. The snapshot tells.
-    const { adopted } = await poller.refresh(true);
+    const previous = state.snap;
+    await poller.refresh(true);
     if (s !== state.scope) return;
-    if (!adopted) problem = '保存结果待核对，请刷新';
+    if (previous === state.snap) problem = '保存结果待核对，请刷新';
     else if (current() !== (deviceId ? change.cardId : change.enabled)) problem = err.status >= 400 && err.status < 500 ? err.message : '没有保存，请重试';
   }
   if (s !== state.scope) return;
