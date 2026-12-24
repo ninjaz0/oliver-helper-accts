@@ -194,6 +194,38 @@ test('bill filters and late orders cannot leave the previous payment clickable a
   assert.deepEqual(result, ['/pay/new', 'new', 1, '/pay/new', 'new', 1]);
 });
 
+test('creating a payment during a refresh cannot strand the orders filter in loading', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const shop = createShop({ root, now: () => 0, toast() {} });
+    let created, refreshing = false;
+    const delayed = [];
+    const wait = value => new Promise(resolve => delayed.push(() => resolve(value)));
+    window.open = () => null;
+    api.shop = async () => ({ products: [], canTopup: true, topupMin: 100, topupMax: 5000 });
+    api.orders = () => wait({ orders: [{ id: 'a', name: '测试订单', status: 'queued' }] });
+    api.wallet = async () => {
+      const data = { wallet: { cash: 0, bonus: 0 }, entries: [], topups: [] };
+      return refreshing ? wait(data) : data;
+    };
+    api.createTopup = () => new Promise(resolve => { created = () => resolve({
+      topup: { no: 'new', amount: 200, status: 'pending', expiresAt: '2030-01-01' },
+    }); });
+    shop.show('wallet'); await flush();
+    root.querySelector('#topup-amount').value = '2';
+    root.querySelector('#topup-form button').click();
+    root.querySelector('[data-bills=orders]').click();
+    refreshing = true;
+    shop.show('wallet');
+    created(); await flush();
+    delayed.forEach(done => done()); await flush();
+    return [root.querySelector('#topup-status a')?.getAttribute('href'),
+      root.querySelector('[data-cancel-order]')?.dataset.cancelOrder, !!root.querySelector('#bill-list .is-late')];
+  });
+  assert.deepEqual(result, ['/pay/new', 'a', false]);
+});
+
 test('orders arriving during bill pagination keep the next page and the same top-up retry', async () => {
   const result = await page.evaluate(async () => {
     const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
@@ -269,6 +301,65 @@ test('retrying a lost top-up never opens a payment that has already expired or s
     return [seen, opened];
   });
   assert.deepEqual(result, [[true, false, true, false, true, false], []]);
+});
+
+test('a paid retry still returns to the intended purchase across a wallet refresh, never across visits', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const sent = [], keys = [], visits = [];
+    const shop = createShop({ root, toast() {}, now: () => 0, go: (name, p) => sent.push([name, p.id, p.parent]) });
+    const paid = { no: 'a', status: 'paid', amount: 200, expiresAt: '2030-01-01' };
+    window.open = () => null;
+    api.shop = async () => ({ products: [], canTopup: true, topupMin: 100, topupMax: 5000 });
+    api.orders = async () => ({ orders: [] });
+    for (const revisit of [false, true]) {
+      let reply, received = false;
+      api.wallet = async () => ({ wallet: { cash: received ? 200 : 0, bonus: 0 }, entries: [], topups: received ? [paid] : [] });
+      api.createTopup = async ({ idem }) => {
+        keys.push(idem);
+        if (keys.length % 2) throw Error('offline');
+        return new Promise(resolve => { reply = resolve; });
+      };
+      shop.reset(); shop.show('wallet', { short: 200, id: 'p', parent: 'o' }); await flush();
+      root.querySelector('#topup-form button').click(); await flush();
+      root.querySelector('#topup-form button').click();
+      received = true;
+      if (revisit) shop.hide();
+      shop.show('wallet'); await flush();
+      reply({ topup: paid, payUrl: '/pay/a' }); await flush();
+      visits.push(sent.length);
+    }
+    return [keys[0] === keys[1], visits, sent];
+  });
+  assert.deepEqual(result, [true, [1, 1], [['shop', 'p', 'o']]]);
+});
+
+test('a delayed creation reply cannot open a payment the wallet has already retired or replaced', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const shop = createShop({ root, toast() {}, now: () => 0 });
+    const payment = { no: 'a', status: 'pending', amount: 200, expiresAt: '2030-01-01' };
+    const opened = [], links = [];
+    window.open = () => ({ close() {}, location: { replace: url => opened.push(url) } });
+    api.shop = async () => ({ products: [], canTopup: true, topupMin: 100, topupMax: 5000 });
+    api.orders = async () => ({ orders: [] });
+    for (const status of ['paid', 'expired', 'replaced', 'pending']) {
+      let reply, topups = [];
+      api.wallet = async () => ({ wallet: { cash: 0, bonus: 0 }, entries: [], topups });
+      api.createTopup = () => new Promise(resolve => { reply = resolve; });
+      shop.reset(); shop.show('wallet'); await flush();
+      root.querySelector('#topup-amount').value = '2';
+      root.querySelector('#topup-form button').click();
+      topups = status === 'replaced' ? [{ ...payment, no: 'b' }, payment] : [{ ...payment, status }];
+      shop.show('wallet'); await flush();
+      reply({ topup: payment, payUrl: '/pay/a' }); await flush();
+      links.push(root.querySelector('#topup-status a')?.getAttribute('href') || '');
+    }
+    return [opened, links];
+  });
+  assert.deepEqual(result, [['/pay/a'], ['', '', '/pay/b', '/pay/a']]);
 });
 
 test('a payment made while the wallet was left replaces the older one, before or after the reply', async () => {
