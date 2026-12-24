@@ -126,3 +126,74 @@ func (s *Store) addMailSourcesTx(tx *sql.Tx, cards []ExclusiveCard) error {
 	}
 	return rows.Err()
 }
+
+const mailSiteKey = "mail_site"
+
+// MailSite is the website that clients look for codes on, empty for none.
+func (s *Store) MailSite() (string, error) {
+	var raw string
+	err := s.db.QueryRow(`SELECT COALESCE((SELECT CAST(value AS TEXT) FROM meta WHERE key=?),'')`, mailSiteKey).Scan(&raw)
+	return raw, err
+}
+
+// SetMailSite stores what the caller has checked, or removes it if it is empty.
+func (s *Store) SetMailSite(raw, actor string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	detail := "取件网站的设置已更新"
+	if raw == "" {
+		detail = "取件网站的设置已删除"
+		_, err = tx.Exec(`DELETE FROM meta WHERE key=?`, mailSiteKey)
+	} else {
+		err = setMetaTx(tx, mailSiteKey, raw)
+	}
+	if err != nil {
+		return err
+	}
+	if err = s.recordAuditTx(tx, "", actor, "exclusive.mail_site", "settings", mailSiteKey, detail, s.Now().Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// MailVisit gives a computer what it needs to look for a code on that website.
+// This is the only way that the key of the two-step codes ever leaves the server,
+// so the caller has to know that the computer waits for a code right now. What
+// the website does not ask for is not given out.
+func (s *Store) MailVisit(tenant, device, card string, needPassword, needSecret bool) (email, password, secret string, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", "", "", err
+	}
+	defer tx.Rollback()
+	now := s.Now().Unix()
+	a, err := ownedExclusiveTx(tx, tenant, device, card, now)
+	if err != nil {
+		return "", "", "", err
+	}
+	var sealed []byte
+	if err = tx.QueryRow(`SELECT enc_profile FROM exclusive_accounts WHERE id=?`, card).Scan(&sealed); err != nil {
+		return "", "", "", err
+	}
+	p, err := s.vault.OpenExclusiveProfile(card, a.Email, sealed)
+	if err != nil {
+		return "", "", "", err
+	}
+	if kind, _ := mailSource(p); kind != inbox.Visit {
+		return "", "", "", conflict("no_visit", "这个账号不从取件网站取验证码")
+	}
+	detail := "电脑取得了查邮件用的资料：邮箱"
+	if needPassword {
+		password, detail = p.Password, detail+"、密码"
+	}
+	if needSecret {
+		secret, detail = p.TOTPSecret, detail+"、两步验证密钥"
+	}
+	if err = s.recordAuditTx(tx, tenant, DeviceOwner(device), "exclusive.mail_visit", "exclusive", card, detail, now); err != nil {
+		return "", "", "", err
+	}
+	return a.Email, password, secret, tx.Commit()
+}

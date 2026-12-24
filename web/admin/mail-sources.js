@@ -5,6 +5,7 @@ import { esc } from '../format.js';
 export const mailSources = [
   { id: 'link', name: '取信链接', address: '取信链接', secret: true }, // it shows every mail
   { id: 'site', name: '取件网站', address: '网站地址' },
+  { id: 'visit', name: '取件网站，客户点验证' }, // which one is a setting for all accounts
   { id: 'manual', name: '管理员填写' },
 ];
 const known = id => mailSources.find(s => s.id === id);

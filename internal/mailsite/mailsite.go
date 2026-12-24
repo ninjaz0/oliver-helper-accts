@@ -1,7 +1,8 @@
 // Package mailsite looks for the code that OpenAI has sent by email on a website
 // that has the mail of an account. The website may want to know that a person is
 // there. That is up to the person in front of the window: this package only says
-// where the check is, so that nothing else of the page has to show.
+// where the check is, so that nothing else of the page has to show, and goes on
+// once it has passed.
 package mailsite
 
 import (
@@ -9,8 +10,13 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/url"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/signin"
 )
@@ -18,48 +24,312 @@ import (
 //go:embed page.js
 var pageScript string
 
+// Site says where the website is and how to use it, as CSS selectors. An
+// administrator enters it, so that it is in no program. What it does not name
+// never gets to the website, nor to a computer.
+type Site struct {
+	URL      string `json:"url"`
+	Email    string `json:"email"`
+	Password string `json:"password,omitempty"`
+	Secret   string `json:"secret,omitempty"` // the key of the two-step codes
+	OTP      string `json:"otp,omitempty"`    // or just the current one
+	Submit   string `json:"submit"`
+	Refresh  string `json:"refresh,omitempty"`
+	Code     string `json:"code"` // the latest mail, or its code
+}
+
+// Job is what a computer needs for one visit.
+type Job struct {
+	Site     Site   `json:"site"`
+	Email    string `json:"email"`
+	Password string `json:"password,omitempty"`
+	Secret   string `json:"secret,omitempty"`
+}
+
+func (Job) String() string   { return "[REDACTED Job]" }
+func (Job) GoString() string { return "[REDACTED Job]" }
+
+// ParseSite checks what an administrator has entered.
+func ParseSite(raw []byte) (s Site, err error) {
+	if len(raw) > 8<<10 {
+		return s, errors.New("取件网站的设置不能超过 8 KB")
+	}
+	d := json.NewDecoder(strings.NewReader(string(raw)))
+	d.DisallowUnknownFields()
+	if err = d.Decode(&s); err != nil || d.More() {
+		return s, errors.New("取件网站的设置不是有效的 JSON，或者有不认识的项")
+	}
+	u, err := url.Parse(s.URL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+		return s, errors.New("取件网站的 url 应该是 https:// 开头的完整地址，不带账号")
+	}
+	for _, f := range []struct {
+		name, value string
+		must        bool
+	}{{"email", s.Email, true}, {"password", s.Password, false}, {"secret", s.Secret, false}, {"otp", s.OTP, false}, {"submit", s.Submit, true}, {"refresh", s.Refresh, false}, {"code", s.Code, true}} {
+		if f.must && strings.TrimSpace(f.value) == "" {
+			return s, fmt.Errorf("取件网站的设置缺少 %s", f.name)
+		}
+		if len(f.value) > 300 || strings.IndexFunc(f.value, unicode.IsControl) >= 0 {
+			return s, fmt.Errorf("取件网站的 %s 太长，或者有换行", f.name)
+		}
+	}
+	return s, nil
+}
+
+func (s Site) origin() string {
+	u, err := url.Parse(s.URL)
+	if err != nil {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
 // Page is what page.js reports.
 type Page struct {
-	URL     string  `json:"url"`
-	State   string  `json:"state"`
-	Born    float64 `json:"born"`
-	Visible string  `json:"visible"`
-	Check   *Check  `json:"check"`
+	URL     string   `json:"url"`
+	State   string   `json:"state"`
+	Born    float64  `json:"born"`
+	Visible string   `json:"visible"`
+	Check   *Check   `json:"check"`
+	Other   bool     `json:"other"`
+	Fields  []string `json:"fields"`
+	Empty   []string `json:"empty"`
+	Submit  bool     `json:"submit"`
+	Refresh bool     `json:"refresh"`
+	Text    string   `json:"text"`
 }
 
-// Check is a check for people.
+// Check is Cloudflare's check for people.
 type Check struct {
-	Kind   string      `json:"kind"`
 	Passed bool        `json:"passed"`
-	Puzzle bool        `json:"puzzle"` // it wants more than a click
-	Hole   signin.Rect `json:"hole"`   // empty while it takes no room
-	Whole  bool        `json:"whole"`  // all of it is in the part of the page that shows
+	Hole   signin.Rect `json:"hole"`  // empty while it takes no room
+	Whole  bool        `json:"whole"` // all of it is in the part of the page that shows
 }
 
-func do(ctx context.Context, w signin.Window, cmd map[string]any, out any) error {
+func do(ctx context.Context, w signin.Window, cmd map[string]any, out any) (origin string, err error) {
 	raw, err := json.Marshal(cmd)
 	if err != nil {
-		return err
+		return "", err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	text, _, err := w.Eval(ctx, strings.TrimRight(strings.TrimSpace(pageScript), ";")+"("+string(raw)+")")
+	text, origin, err := w.Eval(ctx, strings.TrimRight(strings.TrimSpace(pageScript), ";")+"("+string(raw)+")")
 	if err != nil {
-		return err
+		return "", err
 	}
 	if text == "" {
-		return errors.New("no answer from the page")
+		return "", errors.New("no answer from the page")
 	}
-	return json.Unmarshal([]byte(text), out)
+	return origin, json.Unmarshal([]byte(text), out)
 }
 
-// Look describes the page that is showing.
-func Look(ctx context.Context, w signin.Window) (p Page, err error) {
-	return p, do(ctx, w, map[string]any{"do": "look"}, &p)
+// Look describes the page that is showing. origin is the window's own word.
+func Look(ctx context.Context, w signin.Window, s Site) (p Page, origin string, err error) {
+	origin, err = do(ctx, w, map[string]any{"do": "look", "site": s}, &p)
+	return p, origin, err
 }
 
 // Centre scrolls to the check.
 func Centre(ctx context.Context, w signin.Window) error {
-	var done struct{ OK bool }
-	return do(ctx, w, map[string]any{"do": "centre"}, &done)
+	_, err := do(ctx, w, map[string]any{"do": "centre"}, &struct{}{})
+	return err
+}
+
+// Visitor gets one code.
+type Visitor struct {
+	Window signin.Window
+	Job    Job
+	// OTP gets the current two-step code, if the website wants that.
+	OTP func(context.Context) (string, error)
+	// Used has codes that OpenAI did not take. The website may still show them.
+	Used []string
+	// Until is when the sign-in stops waiting, for the countdown.
+	Until time.Time
+	Say   func(signin.Status)
+
+	clock     func() time.Time // only in tests
+	begun     time.Time
+	known     time.Time // the latest page that had something for us
+	check     time.Time // since when a check has not passed
+	asked     time.Time // since when the person sees it
+	pressed   time.Time
+	presses   int
+	refreshed time.Time
+	said      signin.Status
+}
+
+const (
+	lookEvery   = 400 * time.Millisecond
+	visitLimit  = 150 * time.Second
+	silentLimit = 20 * time.Second // for a page that is not what the rules say
+	// The check passes by itself within some four seconds if it does not want a
+	// click. Then nobody has to see it.
+	checkPatience = 5 * time.Second
+	askLimit      = 75 * time.Second // for the person
+	answerLimit   = 15 * time.Second // from the button to the code
+	refreshEvery  = 8 * time.Second
+	maxPresses    = 3
+)
+
+// Why a visit came to nothing. None of it is for the person: the administrator
+// takes over.
+var (
+	errOther   = errors.New("网站用的是别的验证，不支持")
+	errChanged = errors.New("网页和设置里写的对不上，可能改版了")
+	errNobody  = errors.New("没有人点验证")
+	errNoCode  = errors.New("网站上没有新的验证码")
+)
+
+var sixDigits = regexp.MustCompile(`(?:^|\D)(\d{6})(?:$|\D)`)
+
+func (v *Visitor) now() time.Time {
+	if v.clock != nil {
+		return v.clock()
+	}
+	return time.Now()
+}
+
+// Run returns the code, or why there is none.
+func (v *Visitor) Run(ctx context.Context) (string, error) {
+	v.begin()
+	tick := time.NewTicker(lookEvery)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-tick.C:
+		}
+		if code, err := v.turn(ctx); code != "" || err != nil {
+			return code, err
+		}
+	}
+}
+
+func (v *Visitor) begin() {
+	v.begun, v.known = v.now(), v.now()
+	v.cover()
+}
+
+func (v *Visitor) say(s signin.Status) {
+	if s != v.said {
+		v.said = s
+		v.Say(s)
+	}
+}
+
+func (v *Visitor) cover() {
+	v.asked = time.Time{}
+	v.say(signin.Status{Step: signin.StepMailWait, Until: v.Until.UnixMilli()})
+}
+
+func (v *Visitor) turn(ctx context.Context) (string, error) {
+	p, origin, err := Look(ctx, v.Window, v.Job.Site)
+	now := v.now()
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if now.Sub(v.begun) > visitLimit {
+		return "", errNoCode
+	}
+	if !v.asked.IsZero() && now.Sub(v.asked) > askLimit {
+		return "", errNobody
+	}
+	// Only the website itself gets anything.
+	if err != nil || origin != v.Job.Site.origin() {
+		if now.Sub(v.known) > silentLimit {
+			return "", errChanged
+		}
+		return "", nil
+	}
+	if p.Other {
+		return "", errOther
+	}
+	if m := sixDigits.FindStringSubmatch(p.Text); m != nil && !slices.Contains(v.Used, m[1]) {
+		return m[1], nil
+	}
+	if len(p.Fields) > 0 || p.Check != nil || p.Submit || p.Text != "" {
+		v.known = now
+	} else if now.Sub(v.known) > silentLimit {
+		return "", errChanged
+	}
+	waiting := !v.pressed.IsZero() && now.Sub(v.pressed) < answerLimit
+	if !waiting {
+		if filled, err := v.fill(ctx, p); filled || err != nil {
+			return "", err
+		}
+	}
+	// A box that has done its work may ask again. That matters only if the button
+	// has to be pressed once more.
+	if p.Check != nil && !p.Check.Passed && !waiting {
+		return "", v.person(ctx, p.Check, now)
+	}
+	v.check = time.Time{}
+	v.cover()
+	switch {
+	case waiting:
+	case !v.pressed.IsZero() && p.Refresh:
+		if now.Sub(v.refreshed) > refreshEvery && v.act(ctx, "click", "refresh", "") {
+			v.refreshed = now
+		}
+	case v.presses >= maxPresses:
+		return "", errNoCode
+	case p.Submit && len(p.Empty) == 0 && v.act(ctx, "click", "submit", ""):
+		v.pressed, v.presses = now, v.presses+1
+	}
+	return "", nil
+}
+
+// person waits for the check, and shows it if it does not pass by itself.
+func (v *Visitor) person(ctx context.Context, c *Check, now time.Time) error {
+	if v.check.IsZero() {
+		v.check = now
+	}
+	if now.Sub(v.check) <= checkPatience {
+		return nil
+	}
+	if c.Hole.W == 0 {
+		if now.Sub(v.check) > silentLimit {
+			return errOther
+		}
+		return nil
+	}
+	if !c.Whole {
+		_ = Centre(ctx, v.Window)
+		return nil
+	}
+	if v.asked.IsZero() {
+		v.asked = now
+	}
+	v.say(signin.Status{Step: "完成邮箱验证", Note: "点一下，完成邮箱验证", Ask: true, Show: signin.ShowHole, Hole: c.Hole})
+	return nil
+}
+
+// fill puts in what the website asks for, one field at a time.
+func (v *Visitor) fill(ctx context.Context, p Page) (bool, error) {
+	for _, name := range p.Empty {
+		value := map[string]string{"email": v.Job.Email, "password": v.Job.Password, "secret": v.Job.Secret}[name]
+		if name == "otp" {
+			if v.OTP == nil {
+				return false, errChanged
+			}
+			var err error
+			if value, err = v.OTP(ctx); err != nil {
+				return true, nil // the next look tries again
+			}
+		}
+		if value == "" {
+			return false, errChanged
+		}
+		v.act(ctx, "fill", name, value)
+		return true, nil
+	}
+	return false, nil
+}
+
+func (v *Visitor) act(ctx context.Context, what, name, value string) bool {
+	var r struct{ OK bool }
+	_, err := do(ctx, v.Window, map[string]any{"do": what, "name": name, "value": value, "site": v.Job.Site, "origin": v.Job.Site.origin()}, &r)
+	return err == nil && r.OK
 }

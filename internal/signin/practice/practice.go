@@ -27,9 +27,12 @@ var html []byte
 //go:embed check.html
 var checkPage string
 
-// CheckPage is a website behind a check for people. With a key, that is one of
-// Cloudflare's own for tests. Without one it is a button that looks like nothing.
-func CheckPage(key string) string { return strings.ReplaceAll(checkPage, "__KEY__", key) }
+// CheckPage is a website with mail behind a check for people. With a key, that is
+// one of Cloudflare's own for tests. Without one it is a button that looks like
+// nothing, and self says that it passes without a click.
+func CheckPage(key string, self bool) string {
+	return strings.NewReplacer("__KEY__", key, "__SELF__", fmt.Sprint(self)).Replace(checkPage)
+}
 
 // ClickKey is Cloudflare's key for tests that always wants a click.
 const ClickKey = "3x00000000000000000000FF"

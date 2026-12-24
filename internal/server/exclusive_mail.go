@@ -2,6 +2,7 @@ package server
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/inbox"
+	"github.com/ninjaz0/oliver-helper-accts/internal/mailsite"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
@@ -32,6 +34,10 @@ const (
 	mailSilence = 20 * time.Second
 	// Too many wrong codes could lock the account.
 	mailTries = 3
+	// A computer that can look for the code itself has this long before the
+	// administrator is asked, and may get what it needs for that so often.
+	mailVisitFirst = 3 * time.Minute
+	mailVisits     = 3
 	// How long a page's question for who waits stays open.
 	mailHold = 20 * time.Second
 )
@@ -45,12 +51,14 @@ type mailWait struct {
 	sent                 int       // times that the computer had a new mail sent
 	wrong, resent        bool      // what became of the latest code, or mail
 	refused              bool      // OpenAI did not accept the password
+	visits               int       // times that the computer got what a visit needs
 }
 
 type mailAsk struct {
 	Refused bool
 	Waits   bool // for as long as the server says
 	Resent  int
+	Visit   string // "able" to look on a website, or "failed" to
 }
 
 func (f *signinFlow) waiting(now time.Time) bool {
@@ -91,6 +99,19 @@ func (s *signinFlows) ask(device, id string, box store.MailSource, in mailAsk, n
 		s.changedLocked()
 	}
 	return f, true
+}
+
+// visit allows a computer to get what it needs for the website, while it waits.
+func (s *signinFlows) visit(device, id, card string, now time.Time) (ok bool) {
+	s.change(func(d string, f *signinFlow) bool {
+		if d != device || f.id != id || f.card != card || f.owner.Kind != inbox.Visit || !f.waiting(now) || f.mail.visits >= mailVisits {
+			return false
+		}
+		f.mail.visits++
+		ok = true
+		return true
+	})
+	return ok
 }
 
 // needPerson puts a sign-in in front of the administrator.
@@ -231,7 +252,7 @@ func (s *signinFlows) waits(now time.Time) (list []mailWaiting, news <-chan stru
 	for _, f := range s.open {
 		if m := f.mail; m.seen && m.code == "" && f.waiting(now) {
 			site := ""
-			if f.owner.Kind == inbox.Site {
+			if f.owner.Kind == inbox.Site || f.owner.Kind == inbox.Visit {
 				site = f.owner.URL
 			}
 			list = append(list, mailWaiting{Site: site, Flow: f.id, CardID: f.card, Customer: f.owner.Customer, Email: f.owner.Address, Device: f.device, OrderID: f.owner.Order,
@@ -253,6 +274,8 @@ type mailAnswer struct {
 	Value string `json:"value"`
 	// WaitMs is how much longer the computer shall wait.
 	WaitMs int64 `json:"waitMs"`
+	// Visit: it shall look for the code on the website itself.
+	Visit bool `json:"visit,omitempty"`
 }
 
 func (mailAnswer) String() string   { return "[REDACTED mailAnswer]" }
@@ -269,6 +292,14 @@ func (s *Server) mailCode(w http.ResponseWriter, r *http.Request, d store.Device
 	if err != nil {
 		writeStoreErr(w, err)
 		return
+	}
+	var site mailsite.Site
+	if box.Kind == inbox.Visit {
+		if site, err = s.mailSite(); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		box.URL = site.URL
 	}
 	now := s.store.Now()
 	f, ok := s.signins.ask(d.ID, flow, box, in, now)
@@ -293,6 +324,9 @@ func (s *Server) mailCode(w http.ResponseWriter, r *http.Request, d store.Device
 			reading = true
 		}
 	}
+	if !entered && site.URL != "" && in.Visit == "able" && f.mail.visits < mailVisits && now.Sub(f.mail.asked) < mailVisitFirst {
+		out.Visit, reading = true, true
+	}
 	if out.Value != "" {
 		if err = s.store.RecordAudit(d.TenantID, store.DeviceOwner(d.ID), "exclusive.mail_code", "exclusive", card, "设备读取了邮箱验证码"); err != nil {
 			writeStoreErr(w, err)
@@ -309,6 +343,44 @@ func (s *Server) mailCode(w http.ResponseWriter, r *http.Request, d store.Device
 	}
 	out.WaitMs = max(0, f.mail.until.Sub(s.store.Now()).Milliseconds())
 	writeJSON(w, http.StatusOK, out)
+}
+
+// mailSite is the website for all accounts of its channel, empty for none.
+func (s *Server) mailSite() (site mailsite.Site, err error) {
+	raw, err := s.store.MailSite()
+	if err != nil || raw == "" {
+		return site, err
+	}
+	if site, err = mailsite.ParseSite([]byte(raw)); err != nil {
+		return mailsite.Site{}, nil // of another version: then it is up to the administrator
+	}
+	return site, nil
+}
+
+// mailVisit hands out what a computer needs to look for the code on the website:
+// only for an account of this channel, only to the computer that is signing in to
+// it, and only while OpenAI's page waits for the code.
+func (s *Server) mailVisit(w http.ResponseWriter, d store.Device, card, flow string) {
+	site, err := s.mailSite()
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if site.URL == "" || !s.signins.visit(d.ID, flow, card, s.store.Now()) {
+		writeCodedErr(w, http.StatusConflict, "no_visit", "现在不能从取件网站取验证码", nil)
+		return
+	}
+	job := mailsite.Job{Site: site}
+	if job.Email, job.Password, job.Secret, err = s.store.MailVisit(d.TenantID, d.ID, card, site.Password != "", site.Secret != ""); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	raw, err := json.Marshal(job)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, store.ExclusiveSecret{Value: string(raw)})
 }
 
 // ---------- administration ----------

@@ -51,6 +51,9 @@ export function editPayload(card, values) {
   return !Object.keys(body).length && card.status !== 'fault' ? { problem: '没有要保存的修改。' } : { body };
 }
 
+// Only what is named here gets to the website.
+const siteExample = JSON.stringify({ url: 'https://…', email: '#email', password: '#password', secret: '#secret', submit: '#submit', refresh: '#refresh', code: '#mail' }, null, 2);
+
 export const loginModeNote = (set, mode) => (mode === 'test' && !set.insiders ? '还没有内测用户，请先在用户管理里勾选。' : '改回服务器登录后，没登录过的账号要重新授权。');
 
 export function createCardLogins({ snapshot, openModal, closeModal, toast, refreshState, setModalLocked }) {
@@ -141,10 +144,12 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
       <details class="tenant-advanced"><summary>登录页识别规则</summary>
         <textarea class="textarea mono" id="client-login-rules" rows="10" spellcheck="false" aria-label="登录页识别规则">${esc(set.rules || set.builtinRules)}</textarea>
         <button type="button" class="btn btn--sm" id="client-login-default">恢复默认规则</button></details>
+      <details class="tenant-advanced"><summary>取件网站</summary>
+        <textarea class="textarea mono" id="client-login-site" rows="10" spellcheck="false" aria-label="取件网站的设置" placeholder="${esc(siteExample)}">${esc(set.mailSite || '')}</textarea></details>
       <div class="form-error" role="alert" id="client-login-error" hidden></div></form>`,
     '<button type="button" class="btn" id="client-login-cancel">取消</button><button type="submit" form="client-login-form" class="btn btn--primary" id="client-login-save">保存</button>');
     const form = $('#client-login-form'), save = $('#client-login-save'), err = $('#client-login-error');
-    const rules = $('#client-login-rules');
+    const rules = $('#client-login-rules'), site = $('#client-login-site');
     const mode = () => form.querySelector('[name=client-login]:checked')?.value;
     const sync = () => { $('#client-login-note').textContent = loginModeNote(set, mode()); err.hidden = true; };
     sync();
@@ -157,6 +162,7 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
       const body = { mode: mode() };
       const text = rules.value.trim() === set.builtinRules.trim() ? '' : rules.value;
       if (text.trim() !== (set.rules || '').trim()) body.rules = text;
+      if (site.value.trim() !== (set.mailSite || '').trim()) body.mailSite = site.value.trim();
       setBusy(save, true, '保存中…');
       setModalLocked(true);
       try {

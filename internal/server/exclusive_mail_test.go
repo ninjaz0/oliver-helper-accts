@@ -435,3 +435,86 @@ func TestWebsiteForTheCodes(t *testing.T) {
 		t.Fatal(f.reply, list)
 	}
 }
+
+// What the website needs goes to one computer, while that waits for a code, and
+// only as much as the website asks for.
+func TestMailVisit(t *testing.T) {
+	f := newMailFixture(t, false)
+	const settings, site = "/api/admin/client-login", `{"url":"https://codes.example.test/","email":"#e","password":"#p","submit":"#s","code":"#c"}`
+	visit := func(want int) string {
+		t.Helper()
+		v, _ := f.agentCallRaw("exclusive/secret", map[string]any{"id": f.id, "field": "visit", "flow": f.flow}, want)["value"].(string)
+		return v
+	}
+	wants := func(more ...any) bool {
+		t.Helper()
+		f.ask(append([]any{"waits", true, "visit", "able"}, more...)...)
+		return strings.Contains(f.reply, `"visit":true`)
+	}
+	// An account of another channel, and no website yet.
+	if wants() {
+		t.Fatal("not for this account")
+	}
+	visit(409)
+	exclusiveRequest(t, f.gatewayFixture, "PATCH", "/api/admin/exclusive/"+f.id+"/profile", "admin-session", map[string]any{"mailSource": "visit"}, 200)
+	f.start()
+	if wants() {
+		t.Fatal("there is no website")
+	}
+	for _, bad := range []string{"{}", strings.Replace(site, "https", "http", 1)} {
+		exclusiveRequest(t, f.gatewayFixture, "PUT", settings, "admin-session", map[string]any{"mailSite": bad}, 400)
+	}
+	if set := exclusiveRequest(t, f.gatewayFixture, "PUT", settings, "admin-session", map[string]any{"mailSite": site}, 200); set["mailSite"] != site {
+		t.Fatal(set)
+	}
+	f.at(0)
+	f.start()
+	visit(409) // OpenAI's page does not wait for a code yet
+	if !wants() || strings.Contains(f.reply, "codes.example") {
+		t.Fatal(f.reply)
+	}
+	if list, _ := f.waits(""); len(list) != 0 {
+		t.Fatal("asks the administrator at once", list)
+	}
+	v := visit(200)
+	if !strings.Contains(v, "test-only-pass") || !strings.Contains(v, "one@example.test") || strings.Contains(v, "JBSWY3DPEHPK3PXP") || strings.Contains(v, `"secret"`) {
+		t.Fatal("not what the website asks for")
+	}
+	// Another website wants the key as well.
+	exclusiveRequest(t, f.gatewayFixture, "PUT", settings, "admin-session", map[string]any{"mailSite": strings.Replace(site, `"password"`, `"secret":"#k","password"`, 1)}, 200)
+	if v = visit(200); !strings.Contains(v, "JBSWY3DPEHPK3PXP") {
+		t.Fatal("no key")
+	}
+	visit(200)
+	visit(409) // often enough
+	f.agentCall("exclusive/secret", map[string]any{"id": f.id, "field": "visit", "flow": "sgn_other"}, 409)
+
+	// It did not work out: now the administrator is asked, with the way there.
+	f.start()
+	if !wants() {
+		t.Fatal(f.reply)
+	}
+	f.ask("waits", true, "visit", "failed")
+	if list, _ := f.waits(""); len(list) != 1 || list[0].Site != "https://codes.example.test/" {
+		t.Fatalf("%+v", list)
+	}
+	// So it is when a computer takes too long, and for clients that cannot do it.
+	f.start()
+	wants()
+	f.at(mailVisitFirst)
+	if wants() {
+		t.Fatal("waits for ever")
+	}
+	if list, _ := f.waits(""); len(list) != 1 {
+		t.Fatal(list)
+	}
+	f.start()
+	f.ask()
+	if list, _ := f.waits(""); len(list) != 1 {
+		t.Fatal("an old client", list)
+	}
+	raw, _ := os.ReadFile(f.dbPath + "-wal")
+	if bytes.Contains(raw, []byte("JBSWY3DPEHPK3PXP")) || bytes.Contains(raw, []byte("test-only-pass")) {
+		t.Fatal("in the database")
+	}
+}

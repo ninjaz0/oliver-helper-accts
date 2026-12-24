@@ -375,6 +375,7 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 	var events <-chan string
 	var g *signin.Guide
 	var agreed atomic.Bool // OpenAI has, and the core gets the login
+	var visits mailVisits
 	var closed time.Time
 	browse := func() error {
 		leave()
@@ -413,7 +414,7 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 				return c.secret(ctx, flow["flow"].(string), field, signin.MailAsk{})
 			},
 			MailCode: func(ctx context.Context, about signin.MailAsk) (string, time.Duration, error) {
-				return c.secret(ctx, flow["flow"].(string), "mail", about)
+				return c.mailCode(ctx, flow["flow"].(string), &visits, about)
 			},
 			Say: func(status signin.Status) {
 				if status.Step == signin.StepFinish {

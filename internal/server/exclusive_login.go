@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/inbox"
+	"github.com/ninjaz0/oliver-helper-accts/internal/mailsite"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/signin"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
@@ -279,6 +280,7 @@ func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request, a aut
 		var body struct {
 			Mode  *string `json:"mode"`
 			Rules *string `json:"rules"`
+			Site  *string `json:"mailSite"`
 		}
 		if !decodeStrict(w, r, &body, "请检查登录设置", 128<<10) {
 			return
@@ -296,6 +298,19 @@ func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request, a aut
 				return
 			}
 		}
+		if body.Site != nil {
+			site := strings.TrimSpace(*body.Site)
+			if site != "" {
+				if _, err := mailsite.ParseSite([]byte(site)); err != nil {
+					writeErr(w, http.StatusBadRequest, err.Error())
+					return
+				}
+			}
+			if err := s.store.SetMailSite(site, a.actor()); err != nil {
+				writeStoreErr(w, err)
+				return
+			}
+		}
 		if body.Mode != nil {
 			if err := s.store.SetClientLogin(*body.Mode, a.actor()); err != nil {
 				writeStoreErr(w, err)
@@ -304,6 +319,10 @@ func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request, a aut
 		}
 	}
 	set, err := s.store.ClientLoginSettings()
+	var site string
+	if err == nil {
+		site, err = s.store.MailSite()
+	}
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -311,7 +330,8 @@ func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request, a aut
 	writeJSON(w, http.StatusOK, struct {
 		store.ClientLoginSettings
 		BuiltinRules string `json:"builtinRules"`
-	}{set, string(signin.BuiltinRules())})
+		MailSite     string `json:"mailSite"`
+	}{set, string(signin.BuiltinRules()), site})
 }
 
 func (s *Server) handleExclusiveEdit(w http.ResponseWriter, r *http.Request, a authCtx) {

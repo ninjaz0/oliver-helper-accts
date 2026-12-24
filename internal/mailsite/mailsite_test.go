@@ -1,0 +1,212 @@
+package mailsite
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/signin"
+	"github.com/ninjaz0/oliver-helper-accts/internal/signin/practice"
+	"github.com/ninjaz0/oliver-helper-accts/internal/testutil/browser"
+)
+
+var rules = Site{URL: "https://codes.example.test/", Email: "#email", Password: "#password", Secret: "#secret", Submit: "#go", Code: "#mail"}
+
+func TestSiteIsChecked(t *testing.T) {
+	good, _ := json.Marshal(rules)
+	if s, err := ParseSite(good); err != nil || s != rules || s.origin() != "https://codes.example.test" {
+		t.Fatal(s, err)
+	}
+	for _, bad := range []string{"", "[]", `{"url":"https://codes.example.test/"}`, strings.Replace(string(good), "https", "http", 1), strings.Replace(string(good), "https://", "https://a:b@", 1),
+		strings.Replace(string(good), `"code"`, `"kode"`, 1), strings.Replace(string(good), "#go", "", 1), string(good) + "{}"} {
+		if _, err := ParseSite([]byte(bad)); err == nil {
+			t.Fatal("accepted", bad)
+		}
+	}
+}
+
+// screen plays the website by a clock of its own.
+type screen struct {
+	t      *testing.T
+	v      *Visitor
+	now    time.Time
+	page   Page
+	origin string
+	acts   []string
+	shows  []signin.Status
+}
+
+func newScreen(t *testing.T) *screen {
+	w := &screen{t: t, now: time.Unix(1000, 0), origin: "https://codes.example.test"}
+	w.page = Page{Fields: []string{"email", "password", "secret"}, Empty: []string{"email", "password", "secret"}, Submit: true}
+	w.v = &Visitor{Window: w, Job: Job{Site: rules, Email: "a@example.test", Password: "test-pass", Secret: "test-key"}, Until: w.now.Add(10 * time.Minute),
+		clock: func() time.Time { return w.now }, Say: func(s signin.Status) { w.shows = append(w.shows, s) }}
+	w.v.begin()
+	return w
+}
+
+func (w *screen) Eval(_ context.Context, script string) (string, string, error) {
+	var cmd struct{ Do, Name, Value, Origin string }
+	if err := json.Unmarshal([]byte(script[strings.LastIndex(script, "})(")+3:len(script)-1]), &cmd); err != nil {
+		w.t.Fatal(err)
+	}
+	if cmd.Do == "look" {
+		raw, _ := json.Marshal(w.page)
+		return string(raw), w.origin, nil
+	}
+	w.acts = append(w.acts, strings.TrimSpace(cmd.Do+" "+cmd.Name+" "+cmd.Value))
+	if cmd.Do == "fill" {
+		w.page.Empty = slices.DeleteFunc(slices.Clone(w.page.Empty), func(n string) bool { return n == cmd.Name })
+	}
+	return `{"ok":true}`, w.origin, nil
+}
+
+func (w *screen) pass(d time.Duration) (string, error) {
+	for end := w.now.Add(d); w.now.Before(end); {
+		w.now = w.now.Add(lookEvery)
+		if code, err := w.v.turn(w.t.Context()); code != "" || err != nil {
+			return code, err
+		}
+	}
+	return "", nil
+}
+
+func (w *screen) shown() signin.Status { return w.shows[len(w.shows)-1] }
+
+func TestOnlyTheCheckShows(t *testing.T) {
+	w := newScreen(t)
+	box := signin.Rect{X: 80, Y: 900, W: 300, H: 65}
+	w.page.Check = &Check{Hole: box}
+	if code, err := w.pass(4 * time.Second); code != "" || err != nil || w.shown().Show != signin.ShowCover || w.shown().Until == 0 {
+		t.Fatal(code, err, w.shown())
+	}
+	if !slices.Equal(w.acts, []string{"fill email a@example.test", "fill password test-pass", "fill secret test-key"}) {
+		t.Fatal(w.acts)
+	}
+	// It is out of sight at first, so the page scrolls before it shows.
+	w.acts = nil
+	w.pass(4 * time.Second)
+	if len(w.acts) == 0 || w.acts[0] != "centre" || w.shown().Show != signin.ShowCover {
+		t.Fatal(w.acts, w.shown())
+	}
+	w.acts = nil
+	box.Y = 300
+	w.page.Check = &Check{Hole: box, Whole: true}
+	w.pass(10 * time.Second)
+	if s := w.shown(); s.Show != signin.ShowHole || s.Hole != box || !s.Ask || s.Note != "点一下，完成邮箱验证" || len(w.acts) != 0 {
+		t.Fatalf("%+v %v", s, w.acts)
+	}
+	// The person has clicked. The rest happens behind the cover.
+	w.page.Check = &Check{Hole: box, Whole: true, Passed: true}
+	if w.pass(2 * time.Second); w.shown().Show != signin.ShowCover || !slices.Equal(w.acts, []string{"click submit"}) {
+		t.Fatal(w.shown(), w.acts)
+	}
+	w.page.Check.Passed = false // used up, which is nobody's business now
+	w.page.Text = "OpenAI: your code is 482913."
+	if code, err := w.pass(2 * time.Second); code != "482913" || err != nil || w.shown().Show != signin.ShowCover {
+		t.Fatal(code, err)
+	}
+	// One that passes by itself is never seen.
+	w = newScreen(t)
+	w.page.Check = &Check{Hole: box, Whole: true}
+	w.pass(4 * time.Second)
+	w.page.Check = &Check{Hole: box, Whole: true, Passed: true}
+	w.pass(2 * time.Second)
+	for _, s := range w.shows {
+		if s.Show != signin.ShowCover {
+			t.Fatal(s)
+		}
+	}
+}
+
+func TestVisitEndsWithTheAdministrator(t *testing.T) {
+	box := &Check{Hole: signin.Rect{W: 300, H: 65}, Whole: true}
+	for name, c := range map[string]struct {
+		change func(*screen)
+		want   error
+		within time.Duration
+	}{
+		"another check":     {func(w *screen) { w.page.Other = true }, errOther, time.Second},
+		"nobody clicks":     {func(w *screen) { w.page.Check = box }, errNobody, 90 * time.Second},
+		"a check unseen":    {func(w *screen) { w.page.Check = &Check{} }, errOther, 30 * time.Second},
+		"another page":      {func(w *screen) { w.page = Page{} }, errChanged, 25 * time.Second},
+		"another website":   {func(w *screen) { w.origin = "https://elsewhere.example" }, errChanged, 25 * time.Second},
+		"no mail":           {func(w *screen) {}, errNoCode, 70 * time.Second},
+		"the same old code": {func(w *screen) { w.v.Used, w.page.Text, w.page.Refresh = []string{"111111"}, "111111", true }, errNoCode, 155 * time.Second},
+		"wants more":        {func(w *screen) { w.page.Empty = []string{"otp"} }, errChanged, time.Second},
+	} {
+		w := newScreen(t)
+		c.change(w)
+		if code, err := w.pass(c.within); code != "" || !errors.Is(err, c.want) {
+			t.Fatal(name, code, err)
+		}
+		if name == "another website" && len(w.acts) != 0 {
+			t.Fatal("gave it something", w.acts)
+		}
+		if n := strings.Count(strings.Join(w.acts, ","), "click submit"); n > maxPresses {
+			t.Fatal(name, "pressed", n, "times")
+		}
+	}
+}
+
+func TestOnlyWhatTheRulesNameIsFilled(t *testing.T) {
+	w := newScreen(t)
+	w.v.Job.Password, w.v.Job.Secret = "", ""
+	w.v.OTP = func(context.Context) (string, error) { return "654321", nil }
+	w.page.Fields, w.page.Empty = []string{"email", "otp"}, []string{"email", "otp"}
+	w.pass(3 * time.Second)
+	if !slices.Equal(w.acts, []string{"fill email a@example.test", "fill otp 654321", "click submit"}) {
+		t.Fatal(w.acts)
+	}
+	if s := (Job{Password: "x"}); strings.Contains(s.String(), "x\"") || s.GoString() != "[REDACTED Job]" {
+		t.Fatal(s)
+	}
+}
+
+func TestVisitInARealBrowser(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow")
+	}
+	c := browser.Start(t)
+	for _, self := range []bool{true, false} {
+		var sent []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				raw, _ := io.ReadAll(r.Body)
+				sent = append(sent, string(raw))
+				io.WriteString(w, "您的 ChatGPT 代码为 482913")
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			io.WriteString(w, practice.CheckPage("", self))
+		}))
+		t.Cleanup(srv.Close)
+		site := rules
+		site.URL = srv.URL + "/"
+		tab := c.Open(t, site.URL)
+		var holes []signin.Rect
+		v := &Visitor{Window: tab, Job: Job{Site: site, Email: "a@example.test", Password: "test-pass", Secret: "test-key"}, Until: time.Now().Add(time.Minute), Say: func(s signin.Status) {
+			if s.Show == signin.ShowHole {
+				holes = append(holes, s.Hole)
+				// The practice button, as the person in front of the window.
+				_, _, _ = tab.Eval(t.Context(), `document.getElementById("fake").click(), ""`)
+			}
+		}}
+		ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+		defer cancel()
+		code, err := v.Run(ctx)
+		if err != nil || code != "482913" || len(sent) != 1 || sent[0] != "a@example.test test-pass test-key practice" {
+			t.Fatal(self, code, err, sent)
+		}
+		if self && len(holes) != 0 || !self && (len(holes) == 0 || holes[0].W != 300 || holes[0].H != 65) {
+			t.Fatal(self, holes)
+		}
+	}
+}

@@ -622,7 +622,7 @@ const AUDIT_ACTIONS = {
   'exclusive.add': '添加独享账号', 'exclusive.login': '独享账号授权', 'exclusive.refresh': '独享账号续签',
   'exclusive.assign': '分配独享账号', 'exclusive.discard': '删除独享账号', 'exclusive.deliver': '下发独享账号',
   'exclusive.current_set': '设置当前账号', 'exclusive.auto_switch_set': '设置自动换号', 'exclusive.auto_switch': '自动换号',
-  'exclusive.password_view': '查看独享账号密码', 'exclusive.mail_code': '读取独享账号的邮箱验证码', 'exclusive.mail_enter': '填写独享账号的邮箱验证码',
+  'exclusive.password_view': '查看独享账号密码', 'exclusive.mail_code': '读取独享账号的邮箱验证码', 'exclusive.mail_enter': '填写独享账号的邮箱验证码', 'exclusive.mail_visit': '取得查邮件用的资料', 'exclusive.mail_site': '修改取件网站',
   'exclusive.login_start': '开始在电脑上登录', 'exclusive.device_login': '电脑登录成功', 'exclusive.login_failed': '电脑登录失败',
   'exclusive.device_renew': '电脑上的登录续签', 'exclusive.device_fetch': '电脑取回登录', 'exclusive.device_lost': '电脑上的登录失效', 'exclusive.device_revoke': '撤销电脑上的登录',
   'exclusive.fault': '独享账号异常', 'exclusive.edit': '修改独享账号资料', 'exclusive.client_login': '修改独享登录方式', 'exclusive.signin_rules': '修改登录页识别规则',

@@ -24,6 +24,8 @@ type ExclusiveSecret struct {
 	Value string `json:"value"`
 	// How long the code stays valid, so a device needs no accurate clock.
 	ExpiresInMs int64 `json:"expiresInMs,omitempty"`
+	// Visit: the computer shall look for the code on the website of the server.
+	Visit bool `json:"visit,omitempty"`
 }
 
 func (ExclusiveSecret) String() string   { return "[REDACTED ExclusiveSecret]" }

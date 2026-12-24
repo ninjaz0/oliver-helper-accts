@@ -21,12 +21,14 @@ type Channel struct {
 const (
 	Link   = "link"   // answers with the latest mail
 	Site   = "site"   // a website that an administrator opens
+	Visit  = "visit"  // a website that the client opens, and its user passes the check
 	Person = "manual" // the administrator knows where to look
 )
 
 var channels = map[string]Channel{
 	Link:   {Check: CheckURL, Read: Read},
 	Site:   {Check: CheckURL},
+	Visit:  {}, // where that is, the server knows for all accounts
 	Person: {},
 }
 

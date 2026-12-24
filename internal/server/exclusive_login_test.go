@@ -77,6 +77,16 @@ func (f *loginFixture) token(plan string, valid time.Duration) string {
 
 func (f *loginFixture) agentCall(path string, body any, want int) map[string]any {
 	f.t.Helper()
+	out := f.agentCallRaw(path, body, want)
+	if strings.Contains(f.reply, "JBSWY3DPEHPK3PXP") {
+		f.t.Fatalf("%s shows what must stay on the server", path)
+	}
+	return out
+}
+
+// agentCallRaw is for the one answer that may have the key of the two-step codes.
+func (f *loginFixture) agentCallRaw(path string, body any, want int) map[string]any {
+	f.t.Helper()
 	method, buf := http.MethodGet, []byte(nil)
 	if body != nil {
 		method = http.MethodPost
@@ -95,7 +105,7 @@ func (f *loginFixture) agentCall(path string, body any, want int) map[string]any
 	if res.StatusCode != want || res.Header.Get("Cache-Control") != "no-store" {
 		f.t.Fatalf("%s: want %d, got %d %s", path, want, res.StatusCode, raw)
 	}
-	if strings.Contains(f.reply, "private-inbox-key") || strings.Contains(f.reply, "JBSWY3DPEHPK3PXP") {
+	if strings.Contains(f.reply, "private-inbox-key") {
 		f.t.Fatalf("%s shows what must stay on the server: %s", path, raw)
 	}
 	var out map[string]any

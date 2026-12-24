@@ -47,7 +47,7 @@ func practiceCheck(real bool, shots string) error {
 	}
 	srv := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = io.WriteString(w, practice.CheckPage(key))
+		_, _ = io.WriteString(w, practice.CheckPage(key, false))
 	})}
 	go srv.Serve(l)
 	defer srv.Close()
@@ -75,7 +75,7 @@ func practiceCheck(real bool, shots string) error {
 				return errors.New("没有完成就关掉了")
 			}
 		case <-tick.C:
-			p, err := mailsite.Look(ctx, w)
+			p, _, err := mailsite.Look(ctx, w, mailsite.Site{})
 			if err != nil || p.Check == nil {
 				continue
 			}

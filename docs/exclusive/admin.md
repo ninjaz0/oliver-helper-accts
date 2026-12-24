@@ -23,6 +23,7 @@
 |---|---|
 | 取信链接 | 服务器自动读取，30 秒没收到或读取出错时转给管理员 |
 | 取件网站 | 服务器不访问。总览那一条里有「打开取件网站」和「复制邮箱」，由管理员自己打开、通过验证、填写。打开时不带账号、密码或密钥 |
+| 取件网站，客户点验证 | 客户端打开网站，客户本人点一下人机验证，其余由程序完成。不成时转给管理员。邮箱、密码、两步验证密钥会按设置交给客户的电脑和那个网站，见[客户点验证的取件网站](../exclusive-login/README.md#68-客户点验证的取件网站) |
 | 管理员填写 | 直接转给管理员 |
 
 增加一种自动渠道：在 [internal/inbox/channel.go](../../internal/inbox/channel.go) 加一项，在 `web/admin/mail-sources.js` 加同名的一项。渠道和账号密码一起加密保存，数据库结构不变。旧版服务器看不到新渠道，按没有取信链接处理。
@@ -134,7 +135,7 @@ OpenAI 改了登录页、自动填写停住时，在「登录方式 → 登录�
 
 | 方法和路径 | 请求与返回 |
 | --- | --- |
-| `POST /api/admin/exclusive` | 提交 `line`，或同时提交 `email`、`password` 和 `totpSecret`。`validDays` 可以省略，只接受 28。`line` 可以有第四段取信链接，分栏时用 `inboxUrl`。`mailSource` 是取码渠道（`link`、`site`、`manual`），`inboxUrl` 是它的地址，不带时有地址算 `link`，没有算 `manual`。带 `plan`（`plus` 或 `pro`）时直接入库，不需要授权。成功返回 201 和 `id`。 |
+| `POST /api/admin/exclusive` | 提交 `line`，或同时提交 `email`、`password` 和 `totpSecret`。`validDays` 可以省略，只接受 28。`line` 可以有第四段取信链接，分栏时用 `inboxUrl`。`mailSource` 是取码渠道（`link`、`site`、`visit`、`manual`），`inboxUrl` 是它的地址，不带时有地址算 `link`，没有算 `manual`。带 `plan`（`plus` 或 `pro`）时直接入库，不需要授权。成功返回 201 和 `id`。 |
 | `PATCH /api/admin/exclusive/{id}/profile` | HTTPS。提交要改的 `password`、`totpSecret`、`inboxUrl`（空字符串表示删除）、`plan`，同时清除登录异常。`{}` 只清除异常。409 的 `code` 为 `plan_fixed`（登录过，套餐不能改）、`password_seen`（交付过，要换新密码）或 `card_over`（服务已结束）。 |
 | `POST /api/admin/exclusive/{id}/logins/{login}/renew` | 代为续签一台电脑的登录。电脑在线或登录还没过期时返回 409。 |
 | `DELETE /api/admin/exclusive/{id}/logins/{login}` | 撤销一台电脑的登录。 |

@@ -55,8 +55,9 @@ type cardSignin struct {
 	remote  string // the server's name for this sign-in
 	refused bool   // the password did not work, the emailed code did
 	mail    mailbox
-	resent  int  // how often OpenAI has sent another code
-	plain   bool // the server does not know the newer questions about codes
+	resent  int    // how often OpenAI has sent another code
+	visit   string // whether the shell can look for a code on a website
+	plain   int    // how many of the newer questions about codes the server does not know
 	ended   bool
 	cancel  context.CancelFunc
 }
@@ -80,6 +81,7 @@ func (c *Core) cardSigninCall(ctx context.Context, method string, raw json.RawMe
 		Fault           string `json:"fault"`
 		PasswordRefused bool   `json:"passwordRefused"`
 		Resent          int    `json:"resent"`
+		Visit           string `json:"visit"`
 	}
 	if json.Unmarshal(raw, &p) != nil {
 		return nil, errors.New("参数格式无效")
@@ -94,7 +96,7 @@ func (c *Core) cardSigninCall(ctx context.Context, method string, raw json.RawMe
 	case "exclusive_login_status":
 		return k.status(p.Flow)
 	case "exclusive_login_secret":
-		return k.signinSecret(ctx, p.Flow, p.Field, p.PasswordRefused, p.Resent)
+		return k.signinSecret(ctx, p.Flow, p.Field, p.PasswordRefused, p.Resent, p.Visit)
 	case "exclusive_login_fail":
 		return k.failSignin(ctx, p.Flow, p.Fault)
 	default: // exclusive_login_cancel
@@ -323,31 +325,39 @@ func (k *cardKeeper) lookForMail(s *cardSignin) {
 	ctx, cancel := context.WithTimeout(run, 12*time.Second)
 	defer cancel()
 	k.mu.Lock()
-	body, simple := map[string]any{"id": s.CardID, "field": "mail", "flow": s.remote}, s.plain
-	if !simple {
+	body, plain := map[string]any{"id": s.CardID, "field": "mail", "flow": s.remote}, s.plain
+	if s.visit == "" && plain == 0 {
+		plain = 1
+	}
+	if plain < 2 {
 		body["waits"], body["resent"], body["passwordRefused"] = true, s.resent, s.refused
+	}
+	if plain < 1 {
+		body["visit"] = s.visit
 	}
 	k.mu.Unlock()
 	var out struct {
 		Value  string
 		WaitMs int64
+		Visit  bool
 	}
 	err := k.c.exclusiveRequest(ctx, http.MethodPost, "secret", body, &out)
 	var no *refusal
-	plain := errors.As(err, &no) && no.status == http.StatusBadRequest && !simple
-	if plain {
-		err = nil
+	if errors.As(err, &no) && no.status == http.StatusBadRequest && plain < 2 {
+		plain, err = plain+1, nil // an older server does not know what it was asked
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	s.plain = s.plain || plain
+	if s.visit != "" || plain > 1 {
+		s.plain = max(s.plain, plain)
+	}
 	// For a code of an email, the time is how much longer to wait for it.
-	s.mail = mailbox{code: store.ExclusiveSecret{Value: out.Value, ExpiresInMs: out.WaitMs}, err: err}
+	s.mail = mailbox{code: store.ExclusiveSecret{Value: out.Value, ExpiresInMs: out.WaitMs, Visit: out.Visit}, err: err}
 }
 
 // signinSecret passes one value from the server to the sign-in window. It is
 // never stored or logged. A code from the mailbox is empty until it arrives.
-func (k *cardKeeper) signinSecret(ctx context.Context, flow, field string, refused bool, resent int) (any, error) {
+func (k *cardKeeper) signinSecret(ctx context.Context, flow, field string, refused bool, resent int, visit string) (any, error) {
 	k.mu.Lock()
 	s := k.signin
 	if s == nil || s.Flow != flow || s.Phase != SigninOpen {
@@ -356,6 +366,9 @@ func (k *cardKeeper) signinSecret(ctx context.Context, flow, field string, refus
 	}
 	s.refused = s.refused || refused
 	s.resent = max(s.resent, resent)
+	if field == "mail" {
+		s.visit = visit
+	}
 	body := map[string]string{"id": s.CardID, "field": field, "flow": s.remote}
 	if field == "mail" {
 		// What the last look found, and another one if that was nothing.
