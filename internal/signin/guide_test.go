@@ -918,3 +918,25 @@ func TestAHintThatComesBackIsNoAnswer(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Once the page shows, what somebody types into it stays there, and so does the
+// page.
+func TestSomebodyFillsItInByHand(t *testing.T) {
+	w := newScreen(t)
+	grey := filled(passwordPage())
+	grey.Buttons = slices.Clone(grey.Buttons)
+	for i := range grey.Buttons {
+		grey.Buttons[i].Disabled = true
+	}
+	w.within(grey, 35*time.Second, ShowPage)
+	w.no, w.acts = "typed", nil // and the page is content with that
+	w.stays(filled(passwordPage()), 10*time.Second, ShowPage)
+	w.no = ""
+	if w.g.flow.stale {
+		t.Fatal("fills it in again")
+	}
+	w.within(codePage(), 3*time.Second, ShowCover) // sent by hand
+	if err := w.pass(codePage(), 2*time.Second); err != nil || !slices.Contains(w.acts, "fill code") {
+		t.Fatal(err, w.acts)
+	}
+}

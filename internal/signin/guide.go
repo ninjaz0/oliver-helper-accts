@@ -378,7 +378,12 @@ func (g *Guide) turn(ctx context.Context) error {
 	switch a.Do {
 	case "click":
 		g.log(a.Step, p.path(), "")
-		g.say(a.Step, "")
+		// Somebody may be at work on a page that shows, so it is covered only once
+		// the form is sent.
+		byHand := a.Secret != "" && g.said.Show == ShowPage
+		if !byHand {
+			g.say(a.Step, "")
+		}
 		cmd := map[string]any{"do": "click", "origin": p.origin(), "i": a.Button.I, "text": a.Button.Text}
 		if a.Secret != "" {
 			cmd["holds"] = map[string]any{"i": a.Field.I, "type": a.Field.Type, "name": a.Field.Name, "value": g.typed}
@@ -386,10 +391,11 @@ func (g *Guide) turn(ctx context.Context) error {
 		switch ok, why := g.act(ctx, cmd); {
 		case ok:
 			g.did(a)
+			g.say(a.Step, "")
 			if a.Step == StepResend {
 				g.another()
 			}
-		case why == "typed":
+		case why == "typed" && !byHand:
 			g.flow.Retype()
 			switch a.Secret { // it was not used after all
 			case "code":
