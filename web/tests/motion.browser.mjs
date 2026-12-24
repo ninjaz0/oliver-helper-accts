@@ -1073,3 +1073,16 @@ test('single and manual products keep their whole description without a comparis
   });
   assert.deepEqual(result, [[true, true], [true, true]]);
 });
+
+test('the usage retry stays reachable from home when a report fails', async () => {
+  const requests = await openPortal(customer());
+  await page.route('https://motion.test/api/usage/report**', r => r.fulfill({ status: 503, json: { error: 'offline' } }));
+  await page.locator('#btn-portal-refresh').click();
+  await page.locator('#pu-summary [data-retry]').waitFor({ state: 'attached' });
+  assert.equal(await page.locator('[data-home-go=usage]').isVisible(), true);
+  await page.locator('[data-home-go=usage]').click();
+  await page.unroute('https://motion.test/api/usage/report**');
+  await page.locator('#pu-summary [data-retry]').click();
+  await page.locator('#pu-summary .empty').waitFor();
+  assert.ok(requests.some(([url]) => url.includes('/api/usage/report')));
+});

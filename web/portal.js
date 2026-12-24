@@ -838,7 +838,7 @@ function drawContent(s) {
   if (submit && !modal.pending) submit.disabled = submit.dataset.conflict === 'true' || !ctx.accounts[0] || !!swapBlock(ctx.accounts[0]);
 }
 
-const week = s => s.reportError ? '' : `<section class="panel" data-key="week">${weekHTML(s.data, s.buckets || [], s.days, beijingDay(clock.now()))}</section>`;
+const week = s => `<section class="panel" data-key="week">${weekHTML(s.data, s.buckets || [], s.days, beijingDay(clock.now()))}</section>`;
 
 function lastSwitch(d, s) {
   const change = s.switches.get(d.id);
@@ -1322,7 +1322,6 @@ function loadUsage(s) {
   s.report.load(s, s.days, s.by, clock.now(), (data, buckets) => {
     s.reportAt = clock.now();
     s.loadingReport = false;
-    s.reportError = data.available === false;
     s.buckets = buckets;
     stale(false);
     if (data.available === false) {
@@ -1352,7 +1351,6 @@ function loadUsage(s) {
     drawBreakdown(s);
   }, err => {
     s.loadingReport = false;
-    s.reportError = true;
     stale(false);
     s.data = null;
     drawContent(s);
