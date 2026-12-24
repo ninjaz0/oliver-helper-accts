@@ -11,7 +11,7 @@ import { buildActionConfirm, interpretDeliveryOutcome, rented, renderGrantTerm, 
 import { accountFreshness, countdownText, snapshotFreshness, windowFreshness } from './freshness.js';
 import { exclusiveForUser, exclusiveWithChange } from './exclusive.js';
 import { accountAbout, chosenDevice, computers, exclusiveHome, hero, left, poolAccounts, poolsCard, poolWindows, tabs, weekHTML } from './home.js';
-import { startMenus } from './menu.js';
+import { menuTrigger, startMenus } from './menu.js';
 import { createWarningHistory, currentBudget, managedStopReason, renderPortalBudgets } from './budgets.js';
 import {
   esc, fmtDateTime, grantStatusMeta,
@@ -127,8 +127,7 @@ function startPortal() {
   };
   document.addEventListener('click', e => {
     const trigger = e.target.closest('[data-open-download]');
-    // The menu it may stand in closes, the button that opened that menu stays.
-    if (trigger) openDownloadModal(trigger.closest('.menu') ? $(`[popovertarget="${trigger.closest('.menu').id}"]`) : trigger);
+    if (trigger) openDownloadModal(trigger);
     const page = e.target.closest('button[data-view]')?.dataset.view;
     if (page) setPage(page);
   });
@@ -941,7 +940,7 @@ function openModal(title, bodyHTML, footHTML = '', trigger = document.activeElem
   const key = focusKey($('#portal-content'));
   $('#portal-modal').classList.toggle('modal--compact', !!options.compact);
   return modal.open({ title, bodyHTML, footHTML, trigger: () =>
-    trigger?.isConnected ? trigger : key ? $(key, $('#portal-content')) : null, ...options });
+    menuTrigger(trigger?.isConnected ? trigger : key ? $(key, $('#portal-content')) : null), ...options });
 }
 
 function formFoot(form, id) {

@@ -979,3 +979,18 @@ test('slow orders do not hold up money or overwrite another visit', async () => 
   });
   assert.deepEqual(result, ['¥3.50', true, '5', 'b']);
 });
+
+test('the device menu takes keyboard focus back after cancelling a dialog at 320px', async () => {
+  await page.setViewportSize({ width: 320, height: 650 });
+  await openPortal(exclusiveCustomer());
+  const trigger = page.locator('[popovertarget="menu-pc-d"]');
+  await trigger.focus();
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.activeElement.hasAttribute('data-p-revoke'));
+  await page.keyboard.press('Enter');
+  await page.locator('#portal-modal[open]').waitFor();
+  await page.keyboard.press('Escape');
+  await page.locator('#portal-modal[open]').waitFor({ state: 'detached' });
+  assert.equal(await trigger.evaluate(el => document.activeElement === el), true);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+});

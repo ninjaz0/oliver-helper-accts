@@ -15,7 +15,7 @@ import { createExclusiveAdmin } from './exclusive.js';
 import { accountDetail, accountItems, accountList, accountStates, chooseAccounts } from './accounts.js';
 import { createOverview } from './overview.js';
 import { gather, names, plainDetail, sourceName, targetName, withRaw } from './words.js';
-import { menu, menuItem, startMenus } from '../menu.js';
+import { menu, menuItem, menuTrigger, startMenus } from '../menu.js';
 import { createAccountLogin } from './account-login.js';
 import { usageBatchOutcome } from './flows.js';
 import {
@@ -154,7 +154,7 @@ function openModal(title, bodyHTML, footHTML = '', { locked = false, onClose, ac
   modal.classList.remove('error-detail');
   setModalLocked(locked);
   const task = dialogs.open({ title, bodyHTML, footHTML,
-    trigger: trigger && (() => trigger.isConnected ? trigger : findControl(key)),
+    trigger: trigger && (() => menuTrigger(trigger.isConnected ? trigger : findControl(key))),
     onClose() {
       modalBody.inert = false;
       delete modal.dataset.accountId;
