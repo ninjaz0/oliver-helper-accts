@@ -48,8 +48,9 @@ type ipTrial struct {
 	own     string        // the login of the user, as it was last written
 }
 
-// newIPTrial builds one. It must not run in parallel, what follows may.
-func newIPTrial(t *testing.T) *ipTrial {
+// newIPTrial builds one. It must not run in parallel, what follows may. set
+// changes the computer before it runs, or is nil.
+func newIPTrial(t *testing.T, set func(*agent.Core)) *ipTrial {
 	t.Helper()
 	check := func(err error) {
 		t.Helper()
@@ -102,6 +103,9 @@ func newIPTrial(t *testing.T) *ipTrial {
 		wg.Go(func() { run(ctx) })
 	}
 	t.Cleanup(func() { cancel(); wg.Wait() })
+	if set != nil {
+		set(p.core)
+	}
 	p.run(t)
 	p.ctx = t.Context()
 	return p
@@ -244,7 +248,9 @@ func (p *ipTrial) until(t *testing.T, what, disk string, limit time.Duration) {
 	for p.disk(t) != disk {
 		if time.Since(from) > limit {
 			s := p.core.Snapshot()
-			t.Fatalf("%s: the disk has %s, want %s. state=%s status=%q error=%q", what, p.disk(t), disk, s.ConnectionState, s.View.StatusText, s.LastError)
+			record, _ := os.ReadFile(agent.ProcessLog(p.dir, "agent").Path)
+			t.Fatalf("%s: the disk has %s, want %s. state=%s status=%q error=%q phase=%q ChatGPT: closed %d, opened %d. Its log:\n%s", what, p.disk(t), disk,
+				s.ConnectionState, s.View.StatusText, s.LastError, s.Lifecycle.DesktopPhase, p.app.quits.Load(), p.app.opens.Load(), record)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -339,10 +345,21 @@ func TestPausedByAddressKeepsTheOwnLogin(t *testing.T) {
 	if testing.Short() {
 		t.Skip("takes about a minute")
 	}
+	// The clock for terms lags behind the other one, on Windows by up to 16 ms.
+	// Whichever sees the end of a confirmation first, the login has to go.
+	lagging := func(c *agent.Core) {
+		from := time.Now()
+		c.Steady = func() time.Time { return from.Add(time.Since(from) * 98 / 100) }
+	}
 	scenarios := []struct {
 		name string
 		run  func(t *testing.T, p *ipTrial)
 	}{
+		{"one clock lags", func(t *testing.T, p *ipTrial) {
+			p.signIn(t, p.ids[0])
+			p.until(t, "start", "hosted", 15*time.Second)
+			p.pausedByAddress(t)
+		}},
 		{"ChatGPT is closed", func(t *testing.T, p *ipTrial) {
 			p.signIn(t, p.ids[0])
 			p.until(t, "start", "hosted", 15*time.Second)
@@ -579,8 +596,12 @@ func TestPausedByAddressKeepsTheOwnLogin(t *testing.T) {
 		}},
 	}
 	trials := make([]*ipTrial, len(scenarios))
-	for n := range scenarios {
-		trials[n] = newIPTrial(t)
+	for n, sc := range scenarios {
+		var set func(*agent.Core)
+		if sc.name == "one clock lags" {
+			set = lagging
+		}
+		trials[n] = newIPTrial(t, set)
 	}
 	for n, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {

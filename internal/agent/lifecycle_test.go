@@ -216,7 +216,7 @@ func TestLifecycleDeadline(t *testing.T) {
 		valid, ended bool
 	}{
 		{"119", 119, 119, "", true, false}, {"120", 120, 120, "", false, false}, {"sleep", 3600, 1, "", false, false}, {"mono", 119, 120, "", false, false}, {"rollback", -1, 1, "", false, false},
-		{"short", 4, 4, start.Add(4 * time.Second).Format(time.RFC3339), false, true}, {"offline", 120, 120, start.Add(time.Hour).Format(time.RFC3339), false, false},
+		{"short", 4, 4, start.Add(4 * time.Second).Format(time.RFC3339), false, true}, {"short, one clock behind", 3, 4, start.Add(4 * time.Second).Format(time.RFC3339), false, true}, {"short, slept", 4, 1, start.Add(4 * time.Second).Format(time.RFC3339), false, true}, {"offline", 120, 120, start.Add(time.Hour).Format(time.RFC3339), false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, err := confirmed(hub.ServerMessage{Decision: "active", ReqID: "r", ConnID: 1, ServerTime: start.Format(time.RFC3339), EndsAt: tc.ends}, sentAt{start, start})
