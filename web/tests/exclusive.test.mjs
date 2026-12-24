@@ -447,3 +447,13 @@ test('one list holds sold and pooled accounts, trouble first, and can be narrowe
   assert.match(accountDetail({ ...by.p1, raw: { ...pool, mode: 'leased' } }, { clock: now }), /data-acc-lost="p1"/);
   assert.match(accountDetail(by.p2, { clock: now }), /btn--primary[^>]*data-acc-reauth="p2"/);
 });
+
+test('a lone pool window stays in its own column, including a weekly primary', () => {
+  for (const seconds of [18000, 604800]) {
+    const quota = { hasPrimaryWindow: true, primaryUsedPercent: 25, primaryWindowSeconds: seconds, primaryResetAt: later };
+    const items = accountItems({ accounts: [{ id: 'p', label: '测试', quota }] }, { clock: now });
+    const cells = accountList(items).split('<td');
+    assert.match(cells[seconds === 18000 ? 4 : 5], /75%/);
+    assert.doesNotMatch(cells[seconds === 18000 ? 5 : 4], /75%/);
+  }
+});

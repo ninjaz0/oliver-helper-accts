@@ -109,7 +109,7 @@
 .accounts .mini { display: flex; align-items: center; gap: 8px; }
 .accounts .mini .meter { order: -1; flex: 1; min-width: 24px; height: 4px; }
 .accounts .mini__head { margin: 0; }
-.accounts .mini__head span { display: none; }
+.accounts td:not([colspan]) .mini__head span { display: none; }
 .accounts .mini__head strong { min-width: 36px; text-align: right; font-weight: 400; }
 
 .detail { position: sticky; top: 20px; min-width: 0; max-height: calc(100dvh - 40px); overflow-y: auto; padding: 26px 24px 22px; border-radius: 24px; background: var(--canvas); --btn: var(--surface-1); --btn-ring: var(--ring-card); --under: var(--canvas); }
@@ -200,7 +200,7 @@
   .accounts tr:has(td:nth-child(4):empty) td:nth-child(5) { grid-column: 1 / 3; }
   .accounts tr.acc-group { display: block; border-bottom: 0; }
   .accounts tbody tr.is-chosen td { background: none; }
-  .accounts .mini__head span { display: inline; }
+  .accounts td:not([colspan]) .mini__head span { display: inline; }
   .accounts .mini { display: block; }
   .accounts .btn { height: 40px; }
 }
