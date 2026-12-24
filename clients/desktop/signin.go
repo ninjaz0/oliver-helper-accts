@@ -641,6 +641,9 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 						case <-time.After(2 * time.Second):
 						}
 					}
+					if !closed.IsZero() { // there is no window left to say it
+						return fail("", errors.New(s.Paused))
+					}
 					return fail("", &signinPaused{flow["flow"].(string), s.Paused})
 				}
 			case agent.SigninSaving:

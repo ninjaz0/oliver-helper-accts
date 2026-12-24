@@ -892,6 +892,27 @@ func TestSigninAgreedLateWhilePaused(t *testing.T) {
 	})
 }
 
+// Without the window, the card says why. Nothing waits for a window that is gone.
+func TestSigninClosedWhilePaused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newSigninFixture(t)
+		f.window.page, f.window.origin = `{"url":"http://localhost:1455/auth/callback","state":"complete"}`, "http://localhost:1455"
+		f.begin()
+		f.eventually("does not get there", func() bool { return f.current().Step == signin.StepFinish })
+		f.core.pause(pausedText)
+		time.Sleep(10 * time.Second)
+		f.window.happen <- signinClosed
+		time.Sleep(15 * time.Second)
+		if f.core.called("exclusive_login_cancel") {
+			t.Fatal("gave up", f.current())
+		}
+		time.Sleep(20 * time.Second)
+		if s := f.current(); f.running() || s.Phase != "failed" || s.Error != pausedText {
+			t.Fatalf("%+v", s)
+		}
+	})
+}
+
 // Nobody sees how far a sign-in in the browser is, so it gets a moment.
 func TestSigninInTheBrowserWhilePaused(t *testing.T) {
 	f := newSigninFixture(t)
