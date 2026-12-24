@@ -269,6 +269,98 @@ func TestRenewedLoginOutlivesRefusals(t *testing.T) {
 	})
 }
 
+// Every refusal makes the computer read its state, and every state makes it
+// report. That must not turn into an endless rush, whatever is refused.
+func TestRefusedReportsSlowDown(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status      int
+		body, fetch string
+	}{
+		"refused":                       {409, `{"error":"状态冲突"}`, ""},
+		"server in trouble":             {503, "later", ""},
+		"newer version does not arrive": {409, `{"error":"x","code":"login_outdated"}`, `{"error":"x","code":"card_fault"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newRestingGateway(t)
+			var reports atomic.Int32
+			var works atomic.Bool
+			f := func(w http.ResponseWriter, r *http.Request) bool {
+				body := ""
+				switch {
+				case works.Load():
+				case strings.HasSuffix(r.URL.Path, "/exclusive/login/tokens"):
+					reports.Add(1)
+					body = tc.body
+				case strings.HasSuffix(r.URL.Path, "/exclusive/login/fetch"):
+					body = tc.fetch
+				}
+				if body == "" {
+					return false
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(body))
+				return true
+			}
+			g.instead.Store(&f)
+			answer := g.halfway()
+			answer()
+			g.until("not reported", func() bool { return reports.Load() > 0 })
+			for range 40 { // each of them would lead to a report
+				g.core.TriggerGrantsRefresh()
+				time.Sleep(50 * time.Millisecond)
+			}
+			// At once, then after 1, 2 and 4 seconds.
+			if n := reports.Load(); n < 2 || n > 3 {
+				t.Fatalf("reported %d times", n)
+			}
+			if v, _ := g.file(g.id); v != 2 {
+				t.Fatal("threw the login away", v)
+			}
+			works.Store(true)
+			g.slow("the server does not get it", func(agent.LocalSnapshot) bool { g.core.TriggerGrantsRefresh(); return g.version2() })
+			if g.issued() != 2 || g.openai.open() != 1 {
+				t.Fatal("not one good login", g.issued(), g.openai.open())
+			}
+		})
+	}
+}
+
+// A card that waits for the administrator is listed without its login, but the
+// server still takes a renewal. Without that the login is lost once the card can
+// be used again.
+func TestRenewalWhileTheCardIsHeldBack(t *testing.T) {
+	g := newRestingGateway(t)
+	var reports atomic.Int32
+	f := func(w http.ResponseWriter, r *http.Request) bool {
+		if !strings.HasSuffix(r.URL.Path, "/exclusive/login/tokens") || reports.Add(1) > 1 {
+			return false
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return true
+	}
+	g.instead.Store(&f)
+	answer := g.halfway()
+	own, err := g.db.OwnLogins(g.id)
+	g.must(err)
+	if stands, err := g.db.ConfirmFault(own[0], "plan"); err != nil || !stands {
+		t.Fatal(stands, err)
+	}
+	g.until("not held back", func() bool {
+		s := g.core.Snapshot()
+		return s.ExclusiveState != nil && len(s.ExclusiveAccounts) == 1 && s.ExclusiveAccounts[0].Status == "fault" && s.ExclusiveAccounts[0].Login == ""
+	})
+	answer()
+	g.slow("the server does not get it", func(agent.LocalSnapshot) bool {
+		g.core.TriggerGrantsRefresh()
+		own, err := g.db.OwnLogins(g.id)
+		g.must(err)
+		return reports.Load() > 1 && len(own) == 1 && own[0].Version == 2
+	})
+	if g.issued() != 2 || g.openai.open() != 1 {
+		t.Fatal("revoked the renewed login", g.issued(), g.openai.open())
+	}
+}
+
 // The login changes on the server while the computer rests.
 func TestLoginChangesWhilePaused(t *testing.T) {
 	if testing.Short() {

@@ -34,6 +34,8 @@ const (
 	cardRenewRetry = 5 * time.Minute    // after OpenAI could not be reached
 	cardRenewAgain = time.Hour          // after a renewal that did not help
 	cardWordAge    = time.Minute        // how long the server's last word counts
+	cardTellAgain  = time.Second        // after the server refused a report, twice as long each time
+	cardTellRetry  = 5 * time.Minute    // but no longer than this
 
 	cardQuotaUsual = 10 * time.Minute // the current card
 	cardQuotaIdle  = 30 * time.Minute // the others
@@ -145,6 +147,13 @@ type cardKeeper struct {
 	signin *cardSignin
 	read   map[string]cardReading // the latest of each card's quota
 	pause  map[string]time.Time   // no renewal before this
+	refuse map[string]cardRefusal // what the server did not take
+}
+
+// cardRefusal is when a refused report goes out again.
+type cardRefusal struct {
+	next time.Time
+	wait time.Duration
 }
 
 type cardReading struct {
@@ -154,7 +163,7 @@ type cardReading struct {
 
 func newCardKeeper(c *Core) *cardKeeper {
 	return &cardKeeper{c: c, files: cardFiles{filepath.Join(c.stateDir, "logins")}, begin: codexlogin.Start,
-		wake: make(chan struct{}, 1), read: map[string]cardReading{}, pause: map[string]time.Time{}}
+		wake: make(chan struct{}, 1), read: map[string]cardReading{}, pause: map[string]time.Time{}, refuse: map[string]cardRefusal{}}
 }
 
 // newOpenAI reaches OpenAI the way this computer reaches the web, and names the
@@ -273,10 +282,13 @@ func (k *cardKeeper) pass(ctx context.Context) {
 				}
 				return nil
 			})
-		case l.Owed == owedRenewal && !v.asked.Before(l.AgreedAt) && (card == nil || card.Login != store.LoginDevice):
+		case l.Owed == owedRenewal && !v.asked.Before(l.AgreedAt) && (card == nil || card.Login != store.LoginDevice && card.Status != "fault"):
 			// The server has ended the login that this is a newer version of. It
-			// does not know the new tokens, so nobody else would revoke them.
+			// does not know the new tokens, so nobody else would revoke them. A card
+			// that waits for the administrator is listed without its login, but the
+			// server still takes the renewal.
 			_ = k.change(l, func(l cardLogin) error { k.discard(ctx, l); return nil })
+		case l.Owed != "" && k.refused(l.CardID):
 		case l.Owed != "":
 			_ = k.change(l, func(l cardLogin) error { _, err := k.settle(ctx, l); return err })
 		case v.asked.Before(l.AgreedAt):
@@ -372,8 +384,18 @@ func (k *cardKeeper) settle(ctx context.Context, l cardLogin) (cardAnswer, error
 	case errors.As(err, &no) && no.final() && (l.Owed != owedRenewal || no.endsLogin()):
 		k.discard(ctx, l)
 	default:
+		if no != nil {
+			k.tellLater(l.CardID)
+		}
 		return out, err // again with the server's next word
 	}
+	if now, ok := k.files.get(l.CardID); ok && now.Owed != "" {
+		k.tellLater(l.CardID) // its newer version did not arrive, or the disk is full
+		return out, err
+	}
+	k.mu.Lock()
+	delete(k.refuse, l.CardID)
+	k.mu.Unlock()
 	k.c.triggerGrantsRefresh()
 	return out, err
 }
@@ -436,6 +458,23 @@ func (k *cardKeeper) paused(card string) bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	return k.c.Now().Before(k.pause[card])
+}
+
+// refused reports whether it is too early to tell the server again what it has
+// refused. Every refusal asks for the state, and that leads back here.
+func (k *cardKeeper) refused(card string) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	r := k.refuse[card]
+	left := r.next.Sub(k.c.Now())
+	return left > 0 && left <= r.wait // not after the clock was set back
+}
+
+func (k *cardKeeper) tellLater(card string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	wait := min(max(2*k.refuse[card].wait, cardTellAgain), cardTellRetry)
+	k.refuse[card] = cardRefusal{k.c.Now().Add(wait), wait}
 }
 
 func (k *cardKeeper) hold(card string, d time.Duration) {

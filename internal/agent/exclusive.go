@@ -93,7 +93,13 @@ func (r *refusal) final() bool {
 // a renewed login. This computer has the only copy of that, and any other
 // refusal may be about the moment, or from something on the way to the server.
 func (r *refusal) endsLogin() bool {
-	return r.code == "login_ended" || r.code == "login_reused" || r.code == "wrong_account"
+	switch r.code {
+	case "login_ended", "login_reused", "wrong_account":
+		return true
+	case "card_fault":
+		return true // The service has ended as well, or the server would take it.
+	}
+	return false
 }
 
 // exclusiveRequest sends one request about the user's cards and decodes a
