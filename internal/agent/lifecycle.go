@@ -332,7 +332,10 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 	if d.state.Returning && c.life.PendingReturn == nil {
 		c.queueReturn(d.state, "user_return")
 	}
-	if c.resumeUpdate(ticket, d) || c.askFirstAtStart(d) {
+	if handled, err := c.resumeUpdate(ticket, d); handled {
+		return err
+	}
+	if c.askFirstAtStart(d) {
 		return nil
 	}
 	return c.cleanup(d, false)
