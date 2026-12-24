@@ -11,7 +11,7 @@ before(async () => {
 });
 after(() => browser?.close());
 
-async function inbox(t, size = 4, { hidden, failReads = 0 } = {}) {
+async function inbox(t, size = 4, { hidden, failReads = 0, legacy = false } = {}) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
   page.setDefaultTimeout(5000);
   if (hidden) await page.addInitScript(() => Object.defineProperty(document, 'hidden', { configurable: true, value: true }));
@@ -39,11 +39,12 @@ async function inbox(t, size = 4, { hidden, failReads = 0 } = {}) {
       newServerErrors: errors.filter(e => !e.seen && !e.resolvedAt).length, openServerErrors: errors.filter(e => !e.resolvedAt).length,
     };
     if (path === '/api/reports') {
-      const items = reports.filter(r => !q.get('ids') || q.get('ids').split(',').includes(r.id))
+      const items = reports.filter(r => legacy || !q.get('ids') || q.get('ids').split(',').includes(r.id))
         .filter(r => ['kind', 'status'].every(k => !q.get(k) || r[k] === q.get(k)));
-      if (q.get('openFirst')) items.sort((a,b) => (a.status === 'resolved') - (b.status === 'resolved'));
+      if (!legacy && q.get('openFirst')) items.sort((a,b) => (a.status === 'resolved') - (b.status === 'resolved'));
       const offset = Number(q.get('offset'));
-      json = { items: items.slice(offset, offset + Number(q.get('limit'))), total: items.length, order: items.map(r => r.id) };
+      json = { items: items.slice(offset, offset + Number(q.get('limit'))), total: items.length };
+      if (!legacy && q.get('openFirst')) json.order = items.map(r => r.id);
     }
     if (path === '/api/server-errors') json = errors.slice().sort((a, b) => !!a.resolvedAt - !!b.resolvedAt);
     if (path === '/api/error-logs/seen') {
@@ -81,7 +82,7 @@ async function inbox(t, size = 4, { hidden, failReads = 0 } = {}) {
   await page.goto('https://reports.test/admin/');
   await page.click('[data-goto-tab=errors]');
   await page.waitForSelector('[data-error]');
-  return { page, reports, errors, reads };
+  return { page, reports, errors, reads, rollback() { legacy = true; } };
 }
 
 test('first visit stays highlighted, resolves and undoes immediately, then becomes seen', async t => {
@@ -234,6 +235,21 @@ test('resolve in place without skipping the 51st row, reorder only on refresh', 
   await page.waitForSelector('[data-error="R-50"]');
   assert.deepEqual(await rowIDs(page), [...first.slice(1), 'R-50']);
 });
+
+for (const legacy of [true, false]) {
+  test('legacy pagination reaches row 51 ' + (legacy ? 'without order' : 'after rollback mid-visit'), async t => {
+    const { page, rollback } = await inbox(t, 51, { legacy });
+    if (!legacy) rollback();
+    await page.click('[data-page="1"]');
+    await page.waitForSelector('[data-error="R-50"]');
+    assert.deepEqual(await rowIDs(page), ['R-50']);
+    await page.click('[data-page="-1"]');
+    await page.click('[data-resolve="R-0"]');
+    await page.waitForSelector('.is-resolved[data-error="R-0"]');
+    await page.click('[data-page="1"]');
+    await page.waitForSelector('[data-error="R-50"]');
+  });
+}
 
 test('manual refresh rebuilds New, failed acknowledgement retries', async t => {
   const { page, reports, reads } = await inbox(t, 4, { failReads: 1 });

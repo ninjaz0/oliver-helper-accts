@@ -3447,6 +3447,11 @@ function renderErrors() {
         : { ...pageQuery(filters), openFirst: true }, task) :
         await api.errorLogs(path + '?' + new URLSearchParams({ q: search.value.trim(), state: order ? 'all' : filter.value }));
       if (!historyRequests.isCurrent(task) || !slot.isConnected) return;
+      // A rollback mid-visit can leave us talking to a server that ignores ids.
+      if (ids && (page.total > ids.length || page.items.some(r => !ids.includes(r.id)))) {
+        order = null;
+        return load();
+      }
       const total = order?.length ?? page.total;
       if (client && filters.offset && filters.offset >= total) {
         filters.offset = Math.max(0, Math.ceil(total / pageSize) - 1) * pageSize;
@@ -3455,9 +3460,10 @@ function renderErrors() {
       const items = client ? page.items : page;
       const byID = new Map(items.map(r => [r.id || r.fingerprint, r]));
       const rows = order ? (ids || order).map(id => byID.get(id)).filter(Boolean) : items;
-      if (!order && rows.length && (filter.value === 'new' || total > pageSize)) {
-        order = page.order || [...byID.keys()];
-      }
+      // Only the server-error list is unpaged. Older report lists need offsets.
+      const fullOrder = !client ? [...byID.keys()] :
+        Array.isArray(page.order) && page.order.length === page.total ? page.order : null;
+      if (!order && rows.length && (filter.value === 'new' || total > pageSize)) order = fullOrder;
       const people = names(state.snap);
       const columns = client ? ['类型','标题','用户 / 电脑','版本 / 系统','状态','时间'] : ['级别','组件','消息','次数','首次出现','最近出现','状态'];
       const table = rows.length ? labelled(`<div class="table-wrap" data-key="${path}"><table class="list-table"><thead><tr>${columns.map(c => `<th>${c}</th>`).join('')}<th><span class="sr-only">操作</span></th></tr></thead><tbody>${rows.map(r => {
@@ -3481,7 +3487,7 @@ function renderErrors() {
       preserveView(() => morph(slot, table + (client ? pager(total, filters.offset) : '')));
       reads.observe(byID, task.signal);
       slot.refresh = (retain) => {
-        if (retain && !order) order = [...byID.keys()];
+        if (retain && !order) order = fullOrder;
         return load();
       };
       slot.onclick = async e => {
