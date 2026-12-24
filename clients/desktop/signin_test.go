@@ -344,6 +344,34 @@ func TestSigninRefusedAccount(t *testing.T) {
 	}
 }
 
+// goneSignin is a window in a process of its own: that says so when it ends, also
+// if this program has closed it.
+type goneSignin struct{ *fakeSignin }
+
+func (w goneSignin) close() {
+	w.fakeSignin.close()
+	select {
+	case w.happen <- signinClosed:
+	default:
+	}
+}
+
+// The window of a refused account closes before the server has another one. That
+// is not somebody who gives up.
+func TestSigninRefusedAccountWhoseWindowEnds(t *testing.T) {
+	f := newSigninFixture(t)
+	f.window.page = `{"url":"https://auth.openai.com/log-in","state":"complete","heads":["Your account has been deactivated"],"buttons":[{"tag":"button","text":"OK"}]}`
+	f.open = func(string) (signinWindow, error) { return goneSignin{f.window}, nil }
+	f.begin()
+	f.wait("window")
+	release := f.core.holdUp()
+	defer release()
+	f.wait("saving")
+	time.Sleep(300 * time.Millisecond)
+	release()
+	f.opens("new")
+}
+
 func TestSigninSurvivesAShortBreak(t *testing.T) {
 	f := newSigninFixture(t)
 	f.begin()
