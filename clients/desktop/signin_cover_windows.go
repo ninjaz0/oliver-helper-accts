@@ -442,7 +442,7 @@ func (c *signinCover) layout() {
 			across += text + c.px(8)
 			continue
 		}
-		visible := map[string]bool{signin.ShowCover: b.event == signinCancel, signin.ShowError: b.event != signinCancel, signin.ShowLate: b.event != signinBrowser, signin.ShowHole: b.event == signinCancel}[c.status.Show]
+		visible := map[string]bool{signin.ShowCover: b.event == signinCancel, signin.ShowError: b.event != signinCancel, signin.ShowLate: b.event != signinBrowser, signin.ShowHole: b.event == signinCancel, signin.ShowPause: b.event == signinCancel}[c.status.Show]
 		c.place(handle, right-text, h-c.px(20+coverButton), text, c.px(coverButton), visible)
 		if visible {
 			right -= text + c.px(8)
@@ -635,7 +635,7 @@ func (c *signinCover) focus() {
 	to := c.main // Wails hands it on to the page
 	if c.keepsKeys() {
 		// A key that is meant for something else must not press "取消".
-		if to = c.plate; c.status.failed() {
+		if to = c.plate; c.status.failed() && c.status.Show != signin.ShowPause {
 			to = c.buttons[signinRetry]
 		}
 	}

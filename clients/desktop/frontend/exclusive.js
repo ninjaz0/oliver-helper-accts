@@ -510,6 +510,11 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     else run();
   }
 
+  /** Whatever else this page may offer, a sign-in under way can be cancelled. */
+  const cancelSignin = () => h('div', { class: 'xc-login' },
+    btn({ label: '取消登录', block: true, variant: 'secondary', fkey: 'xc:login', disabled: !!busy || signin().phase === 'installing',
+      onClick: () => op('exclusive-signin', () => call('stop_card_signin')) }));
+
   function login(card, now) {
     const installed = view.installedEmail || '';
     const active = installed === card.email;
@@ -527,11 +532,6 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       run = () => call('start_card_signin', { id: card.id });
       status = (card.login === 'broken' ? '这台电脑的登录已失效，需要重新登录一次。' : '第一次上号会打开登录窗口，自动完成登录。') +
         (view.restartsDesktop || view.restoreRestartsDesktop ? '完成后会重启 ChatGPT' : '');
-    }
-    if (running()) {
-      return h('div', { class: 'xc-login' },
-        btn({ label: '取消登录', block: true, variant: 'secondary', fkey: 'xc:login', disabled: !!busy || signin().phase === 'installing',
-          onClick: () => op('exclusive-signin', () => call('stop_card_signin')) }));
     }
     if (active) {
       label = '退出本机登录';
@@ -559,7 +559,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
   /** How the sign-in in the window is getting on, or why it failed. */
   function progress(list) {
     const s = signin();
-    if (!s?.phase || s.phase === 'done') return null;
+    if (!s?.phase || s.phase === 'done' || s.show === 'paused' && view.pause) return null; // the notice above says it
     const act = (label, method, key, params) => btn({ label, variant: 'ghost', size: 'sm', fkey: 'xc:' + key, disabled: !!busy,
       onClick: () => op('exclusive-signin', () => call(method, params)) });
     if (s.phase === 'failed') {
@@ -610,7 +610,8 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
         v.shop ? btn({ label: '去商店', variant: 'primary', size: 'sm', fkey: 'xc:shop', onClick: () => openShop() }) : null,
         v.shop ? null : h('div', { class: 'empty-state__sub' }, '分配后，你的账号会出现在这里。'),
         v.shop ? null : btn({ label: '刷新账号列表', variant: 'secondary', size: 'sm', fkey: 'xc:reload', disabled: !!busy || accountsLocked(v),
-          busy: busy === 'exclusive-reload', busyLabel: '刷新中…', onClick: () => op('exclusive-reload', () => call('pull_now')) }))].filter(Boolean);
+          busy: busy === 'exclusive-reload', busyLabel: '刷新中…', onClick: () => op('exclusive-reload', () => call('pull_now')) })),
+        running() ? cancelSignin() : null].filter(Boolean);
     }
     const bought = sought && list.find((a) => a.email === sought);
     if (bought) {
@@ -654,7 +655,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
         endsSoon(card, now) && v.shop && v.renewOrders?.[card.id] ? btn({ label: '续费', variant: 'secondary', size: 'sm', fkey: 'xc:renew',
           onClick: () => openShop(v.renewOrders[card.id]) }) : null),
       addressRow(v.address),
-      !resting ? login(card, now) : pauseKey(v.pause) && v.pause.cardId === card.id ? h('div', { class: 'xc-login' },
+      running() ? cancelSignin() : !resting ? login(card, now) : pauseKey(v.pause) && v.pause.cardId === card.id ? h('div', { class: 'xc-login' },
         btn({ label: '继续使用', block: true, variant: 'secondary', fkey: 'xc:go-on', busy: busy === 'ip-continue', busyLabel: '恢复中…', disabled: !!busy || held() || accountsLocked(v) || !isUsable(card, now), onClick: () => goOn(v.pause) })) : null,
     ].filter(Boolean);
     queueMicrotask(startTick);

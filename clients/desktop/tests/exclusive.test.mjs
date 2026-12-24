@@ -577,6 +577,22 @@ test('the card follows the sign-in in its window', async () => {
   assert.ok(m.text().includes('一键上号') && !m.text().includes('正在登录'));
 });
 
+test('a sign-in under way can always be cancelled', async () => {
+  const pause = { rule: 'score', text: '停用时 IP 评分 41，低于 60', canContinue: true, cardId: 'a', heldAt: 5, title: 't', notice: 'n' };
+  const signin = { id: 'a', phase: 'window', step: '填写邮箱' };
+  for (const view of [{ exclusiveAccounts: [unseen()], pause, secretsPaused: true }, { exclusiveAccounts: [unseen()], pauseOver: true }, { exclusiveAccounts: [], shop: true }]) {
+    calls = [];
+    const m = mount(view, { signin });
+    assert.ok(m.text().includes('取消登录') && !m.text().includes('一键上号') && !m.find('xc:go-on'), m.text());
+    await m.click('xc:login');
+    assert.ok(calls.some(c => c[0] === 'stop_card_signin'));
+  }
+  // The window says why it has stopped. Here the notice above does.
+  const stopped = { id: 'a', phase: 'window', step: '已暂停', note: '停用时 IP 评分 41，低于 60。', ask: true, show: 'paused' };
+  assert.ok(!mount({ exclusiveAccounts: [unseen()], pause }, { signin: stopped }).text().includes('评分 41'));
+  assert.ok(mount({ exclusiveAccounts: [unseen()] }, { signin: stopped }).text().includes('评分 41'), 'without a notice above');
+});
+
 test('switching by itself signs in to the other cards as well', async () => {
   const other = { ...unseen(), id: 'c', email: 'c@example.test' };
   await autoSwitch({ exclusiveAccounts: [{ ...plus(), login: 'device' }, other], installedEmail: 'a@example.test' }).click();

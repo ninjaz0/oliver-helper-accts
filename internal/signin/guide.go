@@ -55,6 +55,7 @@ const (
 	ShowError = "failed" // why it does not go on, over the page
 	ShowHole  = "hole"   // the cover with only a check for people showing through
 	ShowLate  = "late"   // the wait is over, and only another try helps
+	ShowPause = "paused" // this computer may not use an account now, over the page
 )
 
 // What the person needs to know when a check wants something.

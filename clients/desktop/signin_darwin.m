@@ -515,7 +515,8 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
         size:(NSSize)holeWindow {
 	BOOL open = [what isEqualToString:@"hole"];
 	BOOL late = [what isEqualToString:@"late"], failed = [what isEqualToString:@"failed"];
-	BOOL covered = late || failed || open || what.length == 0;
+	BOOL paused = [what isEqualToString:@"paused"]; // like the cover, with only "取消"
+	BOOL covered = late || failed || paused || open || what.length == 0;
 	AcctsCover *c = self.stage.cover;
 	AcctsStrip *b = self.stage.bar;
 	b.text.stringValue = strip;
