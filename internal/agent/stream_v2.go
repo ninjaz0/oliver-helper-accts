@@ -466,6 +466,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		if errors.Is(err, errConfirmExpired) {
 			if c.asking != nil || c.confirm != nil && c.askFirstLocked(d, c.confirm) {
 				wait := c.redialAfter(backoff)
+				backoff = time.Second
 				c.lifeMu.Unlock()
 				d.emit(DaemonEvent{Kind: "connection", State: "reconnecting", Detail: UserErrorText(oauth.SanitizeError(err))})
 				select {
@@ -546,6 +547,11 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		// The deadline loop must also be able to interrupt a retry delay:
 		// the ordinary backoff can outlast the entire verification window.
 		retry, wake := context.WithTimeout(ctx, c.redialAfter(backoff))
+		if c.asking != nil {
+			// If the login has to go, ChatGPT waits a moment for the server. Do not
+			// come back only after that.
+			backoff = time.Second
+		}
 		c.cancelStream = wake
 		c.lifeMu.Unlock()
 		d.emit(DaemonEvent{Kind: "connection", State: "reconnecting", Detail: UserErrorText(oauth.SanitizeError(err))})

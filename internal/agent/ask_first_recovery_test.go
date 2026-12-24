@@ -113,20 +113,65 @@ func TestColdCheckCannotRestartWithoutConfirmation(t *testing.T) {
 	wantFile(t, filepath.Join(h, "auth.json"), personalLogin)
 }
 
-func TestCheckUsesOneAwakeInterval(t *testing.T) {
-	for _, sleep := range []time.Duration{0, time.Hour} {
-		c, _ := managedShare(t, "")
-		if !c.askFirstLocked(c.daemon, nil) {
-			t.Fatal("no check")
-		}
-		now := c.asking.seen
-		for i := 1; i <= 4; i++ {
-			now.wall = now.wall.Add(2500*time.Millisecond + sleep)
-			now.mono = now.mono.Add(2500 * time.Millisecond)
-			if ended := c.askedEnoughLocked(now); ended != (i == 4) {
-				t.Errorf("sleep=%v after %v awake: ended=%v", sleep, time.Duration(i)*2500*time.Millisecond, ended)
-				break
+// The time for an answer begins again after sleep, but not without end. A program
+// that was held up while the computer was awake gets no other time.
+func TestTimeToAskAfterSleep(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		sleep, awake time.Duration // of each step
+		monoSleeps   bool
+		steps        int
+	}{
+		{name: "awake", awake: 100 * time.Millisecond, steps: 100},
+		{name: "held up", awake: 2500 * time.Millisecond, steps: 4},
+		{name: "short wakes", sleep: time.Hour, awake: 2500 * time.Millisecond, steps: 24},
+		{name: "a long wake", sleep: time.Hour, awake: 10 * time.Second, steps: 6},
+		{name: "awake, Windows", awake: 100 * time.Millisecond, monoSleeps: true, steps: 100},
+		{name: "short wakes, Windows", sleep: time.Hour, awake: 2500 * time.Millisecond, monoSleeps: true, steps: 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := monoSleeps
+			monoSleeps = tc.monoSleeps
+			defer func() { monoSleeps = old }()
+			c, _ := managedShare(t, "")
+			if !c.askFirstLocked(c.daemon, nil) {
+				t.Fatal("no check")
 			}
+			now := c.asking.seen
+			for i := 1; ; i++ {
+				now.wall = now.wall.Add(tc.awake + tc.sleep)
+				now.mono = now.mono.Add(tc.awake)
+				if tc.monoSleeps {
+					now.mono = now.mono.Add(tc.sleep)
+				}
+				if c.askedEnoughLocked(now) {
+					if i != tc.steps {
+						t.Fatalf("ended after %d steps, want %d", i, tc.steps)
+					}
+					return
+				}
+				if i > tc.steps {
+					t.Fatalf("goes on after %d steps", i)
+				}
+			}
+		})
+	}
+	// Awake without a break, there is no second time.
+	c, _ := managedShare(t, "")
+	c.askFirstLocked(c.daemon, nil)
+	now := c.asking.seen
+	now.wall, now.mono = now.wall.Add(time.Hour+time.Second), now.mono.Add(time.Second)
+	if c.askedEnoughLocked(now) {
+		t.Fatal("ended right after sleep")
+	}
+	for i := 0; i < 99; i++ {
+		now.wall, now.mono = now.wall.Add(100*time.Millisecond), now.mono.Add(100*time.Millisecond)
+		if c.askedEnoughLocked(now) {
+			t.Fatal("ended early", i)
 		}
+	}
+	now.wall, now.mono = now.wall.Add(100*time.Millisecond), now.mono.Add(100*time.Millisecond)
+	if !c.askedEnoughLocked(now) {
+		t.Fatal("a wake got more than its time")
 	}
 }

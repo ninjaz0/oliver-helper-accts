@@ -87,3 +87,39 @@ func TestLateHeartbeatDuringCheck(t *testing.T) {
 		t.Fatal("lost the earlier verification deadline")
 	}
 }
+
+// ChatGPT waits ten seconds for the server after the login was taken back. The
+// attempts before that must not have made the next one later.
+func TestRetriesGoOnAfterCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, _ := managedShare(t, "")
+		app := desktopForTest(c)
+		c.Steady = time.Now
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c.runCtx = ctx
+		d := c.daemon
+		d.ServerURL = "http://127.0.0.1:1"
+		var last atomic.Int64
+		d.HTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			last.Store(time.Now().UnixNano())
+			return nil, errors.New("offline")
+		})}
+		now := c.clock()
+		c.confirm = &confirmation{grantID: "g", mode: "share", sent: now, last: now, deadlineWall: now.wall.Add(time.Minute), deadlineMono: now.mono.Add(time.Minute)}
+		go c.runV2(ctx, d, "", c.life.Epoch)
+		go c.deadlineLoop(ctx)
+		time.Sleep(time.Minute + askFirst + 500*time.Millisecond)
+		synctest.Wait()
+		if c.asking != nil || app.running.Load() {
+			t.Fatal("the login stayed")
+		}
+		for range 3 {
+			time.Sleep(3 * time.Second)
+			synctest.Wait()
+			if since := time.Since(time.Unix(0, last.Load())); since > 5*time.Second {
+				t.Fatalf("no attempt for %v", since)
+			}
+		}
+	})
+}

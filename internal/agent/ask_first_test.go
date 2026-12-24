@@ -250,6 +250,28 @@ func TestSleepLeavesChatGPTAlone(t *testing.T) {
 	})
 }
 
+// With its lid closed a Mac wakes up by itself every quarter of an hour, for a few
+// seconds and often without a network. These moments must not add up until the
+// login is taken back during the night.
+func TestShortWakesDuringANightLeaveChatGPTAlone(t *testing.T) {
+	everywhere(t, []string{kindServer, kindRental}, func(t *testing.T, kind string, windows bool) {
+		d := newDesk(t, kind, windows)
+		d.answer(noServer)
+		for range 14 {
+			d.sleep(16 * time.Minute)
+			time.Sleep(400 * time.Millisecond) // of the 2 seconds that these tests allow
+			if s := d.core.Snapshot(); !d.onDisk() || s.Lifecycle.DesktopPhase != "" {
+				t.Fatal("took the login back at night", s.Lifecycle.DesktopPhase)
+			}
+		}
+		// In the morning the network needs a moment as well.
+		d.sleep(16 * time.Minute)
+		time.Sleep(time.Second)
+		d.answer(nil)
+		d.untouched()
+	})
+}
+
 // The time that is set on the computer says nothing about the grant.
 func TestClockChangesLeaveChatGPTAlone(t *testing.T) {
 	everywhere(t, allKinds, func(t *testing.T, kind string, windows bool) {

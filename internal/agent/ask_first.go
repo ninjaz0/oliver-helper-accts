@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"runtime"
 	"slices"
 	"time"
 
@@ -20,17 +21,27 @@ const (
 	askDial  = 4 * time.Second  // for one connection, a dead one must not use it all up
 	askAgain = time.Second
 	// Steps of the deadline loop are 100 ms apart. After a longer one the computer
-	// has slept, and its network needs a moment.
+	// has slept, unless the other clock went on as well: then something held this
+	// program up.
 	askSlept = 2 * time.Second
+	// A computer whose lid is closed wakes up for a few seconds many times a night,
+	// often without a network. Each time there is the whole time to ask again, but
+	// all of them together may only take this many times as long.
+	askWakes = 6
 )
+
+// monoSleeps: the clock that Go calls monotonic goes on during sleep. Then a
+// program that was held up looks like a computer that has slept.
+var monoSleeps = runtime.GOOS == "windows"
 
 // asking is a login that stays in place without a confirmation until the server
 // has answered. Protected by lifeMu.
 type asking struct {
-	prev  *confirmation // the one that has lapsed, nil after a start
-	until time.Time     // on the clock that c.clock calls mono
-	seen  sentAt
-	tries int
+	prev *confirmation // the one that has lapsed, nil after a start
+	seen sentAt
+	// How long the computer was awake meanwhile: since it last slept, and in all.
+	awake, total time.Duration
+	tries        int
 }
 
 // askFirstLocked begins to ask if the login that is in place may still be good.
@@ -61,7 +72,7 @@ func (c *Core) beginAskingLocked(prev *confirmation) {
 	now := c.clock()
 	c.freezeUsage()
 	c.confirm = nil
-	c.asking = &asking{prev: prev, until: now.mono.Add(c.AskFirst), seen: now}
+	c.asking = &asking{prev: prev, seen: now}
 	c.logHosting("登录暂时保留，先向服务器核对")
 }
 
@@ -115,16 +126,20 @@ func (c *Core) askedEnoughLocked(now sentAt) bool {
 		a.seen = now
 		return false
 	}
-	if now.wall.Sub(a.seen.wall) > askSlept {
-		// A stalled connection may need replacing. Neither a sleeping
-		// computer nor a busy helper earns another interval.
-		a.tries = 0
+	wall, step := now.wall.Sub(a.seen.wall), now.mono.Sub(a.seen.mono)
+	slept := wall-step > askSlept
+	if monoSleeps && wall > askSlept {
+		slept, step = true, askSlept
+	}
+	a.seen, a.awake, a.total = now, a.awake+step, a.total+step
+	if slept {
+		// What it had begun is dead, and its network needs a moment.
+		a.awake, a.tries = 0, 0
 		if c.cancelStream != nil {
 			c.cancelStream()
 		}
 	}
-	a.seen = now
-	if now.mono.Before(a.until) && !c.deadlineLocked(a.prev, now).interrupt {
+	if a.awake < c.AskFirst && a.total < askWakes*c.AskFirst && !c.deadlineLocked(a.prev, now).interrupt {
 		return false
 	}
 	c.asking, c.confirm = nil, a.prev
