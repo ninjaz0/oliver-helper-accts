@@ -112,12 +112,13 @@ func (c *Core) askedEnoughLocked(now sentAt) bool {
 	}
 	if c.handoff.Load() {
 		// Nothing changes any more. The next program asks, or this one goes on.
-		a.until, a.seen = now.mono.Add(c.AskFirst), now
+		a.seen = now
 		return false
 	}
 	if now.wall.Sub(a.seen.wall) > askSlept {
-		// It has slept again. What it had begun is dead.
-		a.until, a.tries = now.mono.Add(c.AskFirst), 0
+		// A stalled connection may need replacing. Neither a sleeping
+		// computer nor a busy helper earns another interval.
+		a.tries = 0
 		if c.cancelStream != nil {
 			c.cancelStream()
 		}
@@ -135,6 +136,7 @@ func (c *Core) askedEnoughLocked(now sentAt) bool {
 func (c *Core) answeredLocked() {
 	if c.asking != nil {
 		c.asking = nil
+		c.life.RecoveryCheck = false
 		c.logHosting("服务器确认授权仍有效，登录未改动")
 	}
 }

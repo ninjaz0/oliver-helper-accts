@@ -71,6 +71,8 @@ type HomeBaseline struct {
 	RecordedAt   time.Time `json:"recordedAt"`
 }
 type Lifecycle struct {
+	// A restart cannot give an interrupted startup check another interval.
+	RecoveryCheck  bool                    `json:"recoveryCheck,omitempty"`
 	BudgetWait     *budgetWait             `json:"budgetWait,omitempty"`
 	ReplacingGrant string                  `json:"replacingGrant,omitempty"`
 	Version        int                     `json:"version"`
@@ -332,10 +334,18 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 	if d.state.Returning && c.life.PendingReturn == nil {
 		c.queueReturn(d.state, "user_return")
 	}
-	if c.resumeUpdate(ticket, d) || c.askFirstAtStart(d) {
-		return nil
+	if c.life.RecoveryCheck {
+		return c.cleanup(d, false)
 	}
-	return c.cleanup(d, false)
+	handled, err := c.resumeUpdate(ticket, d)
+	if err != nil || handled && c.asking == nil {
+		return err
+	}
+	if !handled && !c.askFirstAtStart(d) {
+		return c.cleanup(d, false)
+	}
+	c.life.RecoveryCheck = true
+	return c.saveLife()
 }
 
 func baseline(auth, cfg []byte) HomeBaseline {
@@ -416,6 +426,11 @@ func (c *Core) verifyFiles(d *Daemon) error {
 }
 
 func (c *Core) beginOp(kind, gid string, homes []string) error {
+	c.recordOp(kind, gid, homes)
+	return c.saveLife()
+}
+
+func (c *Core) recordOp(kind, gid string, homes []string) {
 	c.freezeUsage()
 	if c.life.Op == nil {
 		c.life.Op = &LocalOp{ID: rand.Text(), Kind: kind, Phase: kind, Homes: map[string]HomeOpState{}}
@@ -425,7 +440,6 @@ func (c *Core) beginOp(kind, gid string, homes []string) error {
 			c.life.Op.Homes[h] = HomeOpState{kind, gid}
 		}
 	}
-	return c.saveLife()
 }
 
 // cleanup is resumable even if the previous process never ran a shutdown
@@ -463,7 +477,13 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt, release bool) err
 	}
 	homes := c.lifeHomes()
 	st := d.CurrentState()
-	if err := c.beginOp("restoring", st.GrantID, homes); err != nil {
+	c.recordOp("restoring", st.GrantID, homes)
+	// Only a deferred loss of contact may be reconsidered. Remember an
+	// escalation before asking the desktop to quit, including across a crash.
+	if interrupt && c.life.Op.Kind == "restoring" {
+		c.life.Op.Kind = "required_restore"
+	}
+	if err := c.saveLife(); err != nil {
 		return err
 	}
 	op := c.life.Op
@@ -593,6 +613,7 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt, release bool) err
 		}
 	}
 	c.life.Op = nil
+	c.life.RecoveryCheck = false
 	c.life.ReplacingGrant = ""
 	return c.saveLife()
 }
