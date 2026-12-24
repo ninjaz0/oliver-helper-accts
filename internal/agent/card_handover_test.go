@@ -38,10 +38,11 @@ func (g *restingGateway) later(d time.Duration) {
 	g.offset.Store(int64(d))
 }
 
-func (g *restingGateway) refreshed() int {
+// issued counts what OpenAI has given out: the sign-ins and the renewals.
+func (g *restingGateway) issued() int {
 	g.openai.mu.Lock()
 	defer g.openai.mu.Unlock()
-	return g.openai.renewed
+	return g.openai.n
 }
 
 func (g *restingGateway) version2() bool {
@@ -103,8 +104,8 @@ func TestRenewalUnderWay(t *testing.T) {
 		g.rests()
 		g.over()
 		g.slow("does not come back", func(agent.LocalSnapshot) bool { return g.installed("one") })
-		if g.refreshed() != 1 || g.openai.open() != 1 {
-			t.Fatal("renewed", g.refreshed(), "open", g.openai.open())
+		if g.issued() != 2 || g.openai.open() != 1 {
+			t.Fatal("issued", g.issued(), "open", g.openai.open())
 		}
 	})
 	t.Run("the program ends", func(t *testing.T) {
@@ -128,8 +129,8 @@ func TestRenewalUnderWay(t *testing.T) {
 		g.restart()
 		g.until("the server does not get it", g.version2)
 		g.until("does not come back", func() bool { return g.installed("one") })
-		if g.refreshed() != 1 || g.openai.open() != 1 {
-			t.Fatal("renewed", g.refreshed(), "open", g.openai.open())
+		if g.issued() != 2 || g.openai.open() != 1 {
+			t.Fatal("issued", g.issued(), "open", g.openai.open())
 		}
 	})
 	t.Run("revoked", func(t *testing.T) {
@@ -144,8 +145,8 @@ func TestRenewalUnderWay(t *testing.T) {
 		g.signIn(g.id, "one")
 		g.host(g.id)
 		g.slow("does not host again", func(agent.LocalSnapshot) bool { return g.installed("one") })
-		if v, _ := g.file(g.id); v != 1 || g.refreshed() != 1 {
-			t.Fatal("not the new login", v, g.refreshed())
+		if v, _ := g.file(g.id); v != 1 || g.issued() != 3 {
+			t.Fatal("not the new login", v, g.issued())
 		}
 	})
 }
@@ -171,8 +172,8 @@ func TestRenewalReportedTooLate(t *testing.T) {
 	})
 	own, err := g.db.OwnLogins(g.id)
 	g.must(err)
-	if len(own) != 1 || own[0].Version != 3 || g.refreshed() != 2 || g.openai.open() != 1 {
-		t.Fatal("not one good login", len(own), g.refreshed(), g.openai.open())
+	if len(own) != 1 || own[0].Version != 3 || g.issued() != 3 || g.openai.open() != 1 {
+		t.Fatal("not one good login", len(own), g.issued(), g.openai.open())
 	}
 }
 
@@ -197,13 +198,13 @@ func TestLoginChangesWhilePaused(t *testing.T) {
 	g.cut.Store(false)
 	g.slow("does not take over the newer version", func(agent.LocalSnapshot) bool { g.core.TriggerGrantsRefresh(); return g.version2() })
 	g.stays(g.personal, 2*time.Second)
-	if g.refreshed() != 1 {
-		t.Fatal("renewed from here", g.refreshed())
+	if g.issued() != 2 {
+		t.Fatal("renewed from here", g.issued())
 	}
 	g.over()
 	g.slow("does not come back", func(agent.LocalSnapshot) bool { g.core.TriggerGrantsRefresh(); return g.installed("one") })
-	if !g.version2() || g.refreshed() != 1 || g.openai.open() != 1 {
-		t.Fatal("not the version of the server", g.refreshed(), g.openai.open())
+	if !g.version2() || g.issued() != 2 || g.openai.open() != 1 {
+		t.Fatal("not the version of the server", g.issued(), g.openai.open())
 	}
 	_, file := g.file(g.id)
 	var kept, installed struct{ Tokens agent.CodexAuthTokens }
@@ -227,15 +228,15 @@ func TestPauseOutlivesTheAccessToken(t *testing.T) {
 	g.rests()
 	g.later(12 * 24 * time.Hour)
 	g.stays(g.personal, 3*time.Second)
-	if v, _ := g.file(g.id); v != 1 || g.refreshed() != 0 {
-		t.Fatal("used while paused", v, g.refreshed())
+	if v, _ := g.file(g.id); v != 1 || g.issued() != 1 {
+		t.Fatal("used while paused", v, g.issued())
 	}
 	g.over()
 	g.slow("does not come back", func(agent.LocalSnapshot) bool {
 		g.core.TriggerGrantsRefresh()
 		return g.installed("one") && g.version2()
 	})
-	if g.refreshed() != 1 || g.openai.open() != 1 {
-		t.Fatal("renewed", g.refreshed(), "open", g.openai.open())
+	if g.issued() != 2 || g.openai.open() != 1 {
+		t.Fatal("issued", g.issued(), "open", g.openai.open())
 	}
 }
