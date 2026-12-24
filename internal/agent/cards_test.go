@@ -314,7 +314,7 @@ func TestOwnLoginFromTheClickToTheEnd(t *testing.T) {
 	}
 
 	s := g.start(id)
-	if s.Link != "https://auth.openai.com/practice" || s.Email != "one@example.test" || s.Rules != "" || s.Mail {
+	if s.Link != "https://auth.openai.com/practice" || s.Email != "one@example.test" || s.Rules != "" || !s.Mail || s.Mailbox {
 		t.Fatalf("%+v", s)
 	}
 	secret := func(field string) string {
@@ -721,5 +721,55 @@ func TestMailCodeIsReadOnTheSide(t *testing.T) {
 	g.must(err)
 	if out.(store.ExclusiveSecret).Value != "" {
 		t.Fatal("handed out twice")
+	}
+}
+
+// The server says how long to wait for a code. One from before that question
+// refuses it, and gets the older one.
+func TestMailCodeAsksAsTheServerUnderstands(t *testing.T) {
+	for _, old := range []bool{false, true} {
+		t.Run(fmt.Sprint(old), func(t *testing.T) {
+			g := newSigninGateway(t)
+			id := g.sell("one", 5)
+			inner := g.server.Config.Handler
+			var asked []map[string]any
+			var mu sync.Mutex
+			g.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/agent/v1/exclusive/secret" {
+					inner.ServeHTTP(w, r)
+					return
+				}
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				mu.Lock()
+				defer mu.Unlock()
+				asked = append(asked, body)
+				if _, known := body["waits"]; old && known {
+					w.WriteHeader(http.StatusBadRequest)
+					fmt.Fprint(w, `{"error":"?"}`)
+					return
+				}
+				fmt.Fprint(w, `{"value":"","waitMs":90000}`)
+			})
+			g.run(t)
+			g.login()
+			s := g.start(id)
+			var left int64
+			for until := time.Now().Add(8 * time.Second); left == 0 && time.Now().Before(until); time.Sleep(50 * time.Millisecond) {
+				out, err := g.core.Call(g.ctx, "exclusive_login_secret", json.RawMessage(fmt.Sprintf(`{"flow":%q,"field":"mail","resent":2,"passwordRefused":true}`, s.Flow)))
+				if err != nil {
+					t.Fatal("tells the person about it", err)
+				}
+				left = out.(store.ExclusiveSecret).ExpiresInMs
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if left != 90000 || asked[0]["waits"] != true || asked[0]["resent"] != 2.0 || asked[0]["passwordRefused"] != true {
+				t.Fatal(left, asked)
+			}
+			if old && (len(asked) < 2 || asked[1]["waits"] != nil) {
+				t.Fatal(asked)
+			}
+		})
 	}
 }

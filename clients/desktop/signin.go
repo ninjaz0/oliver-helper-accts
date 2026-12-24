@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
@@ -45,6 +46,8 @@ type signinState struct {
 
 const (
 	signinTick  = 500 * time.Millisecond
+	finishLimit = 30 * time.Second // to get the login once OpenAI has agreed
+	retryLimit  = 10 * time.Minute // for somebody to start again
 	browserNote = "用下面的按钮复制邮箱、密码和两步码。浏览器里如果已经登录了别的账号，请先选择「使用其他账号」。"
 )
 
@@ -262,8 +265,8 @@ func (c *signinController) ask(ctx context.Context, method string, params map[st
 	return s, nil
 }
 
-func (c *signinController) secret(ctx context.Context, flow, field string, refused bool) (string, time.Duration, error) {
-	res, err := c.call(ctx, "exclusive_login_secret", map[string]any{"flow": flow, "field": field, "passwordRefused": refused})
+func (c *signinController) secret(ctx context.Context, flow, field string, about signin.MailAsk) (string, time.Duration, error) {
+	res, err := c.call(ctx, "exclusive_login_secret", map[string]any{"flow": flow, "field": field, "passwordRefused": about.Refused, "resent": about.Resent})
 	if err != nil {
 		return "", 0, errors.New(agent.UserErrorText(err.Error()))
 	}
@@ -274,10 +277,70 @@ func (c *signinController) secret(ctx context.Context, flow, field string, refus
 	return v.Value, time.Duration(v.ExpiresInMs) * time.Millisecond, nil
 }
 
+// run signs in to one card. When no code came by email in time, the window stays
+// and offers to begin anew.
 func (c *signinController) run(ctx context.Context, id string) (newID string, err error) {
+	defer c.drop()
+	leaving := 0.0
+	for {
+		var late bool
+		if late, leaving, newID, err = c.attempt(ctx, id, leaving); !late {
+			return newID, err
+		}
+		if again := c.offerRetry(ctx, err.Error()); ctx.Err() != nil {
+			return "", errSigninStopped
+		} else if !again {
+			return "", err
+		}
+	}
+}
+
+// offerRetry waits for the person. Nobody has to come: an open window would hold
+// up updates for ever.
+func (c *signinController) offerRetry(ctx context.Context, why string) bool {
+	c.mu.Lock()
+	w := c.window
+	c.mu.Unlock()
+	if w == nil {
+		return false
+	}
+	status := signin.Status{Step: why, Ask: true, Show: signin.ShowLate}
+	w.say(status)
+	w.show()
+	c.set(func(s *signinState) { s.Phase, s.Status = "window", status })
+	end := time.NewTimer(retryLimit)
+	defer end.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-end.C:
+			return false
+		case event := <-w.events():
+			switch event {
+			case signinRetry:
+				return true
+			case signinClosed:
+				return false
+			case signinCancel:
+				go c.stop()
+			}
+		}
+	}
+}
+
+// attempt is one sign-in with the core and the server. late says that no code
+// came by email, showing is the page that the window was left with.
+func (c *signinController) attempt(ctx context.Context, id string, leaving float64) (late bool, showing float64, newID string, err error) {
+	fail := func(newID string, err error) (bool, float64, string, error) { return false, 0, newID, err }
+	c.set(func(s *signinState) {
+		if s.Phase == "window" { // another try in the same window
+			s.Status = signin.Status{Step: "正在打开登录页"}
+		}
+	})
 	s, err := c.ask(ctx, "exclusive_login_start", map[string]any{"id": id})
 	if err != nil {
-		return "", err
+		return fail("", err)
 	}
 	flow := map[string]any{"flow": s.Flow}
 	over := false // the core knows how it ended
@@ -293,16 +356,16 @@ func (c *signinController) run(ctx context.Context, id string) (newID string, er
 	for s.Phase == agent.SigninPreparing {
 		select {
 		case <-ctx.Done():
-			return "", errSigninStopped
+			return fail("", errSigninStopped)
 		case <-tick.C:
 		}
 		if s, err = c.ask(ctx, "exclusive_login_status", flow); err != nil {
-			return "", err
+			return fail("", err)
 		}
 	}
 	if s.Phase == agent.SigninFailed {
 		over = true
-		return s.NewID, errors.New(s.Error)
+		return fail(s.NewID, errors.New(s.Error))
 	}
 
 	link, email := s.Link, s.Email
@@ -310,7 +373,9 @@ func (c *signinController) run(ctx context.Context, id string) (newID string, er
 	defer leave()
 	var guided chan error
 	var events <-chan string
-	retry := func() {}
+	var g *signin.Guide
+	var agreed atomic.Bool // OpenAI has, and the core gets the login
+	var closed time.Time
 	browse := func() error {
 		leave()
 		guided = nil
@@ -323,24 +388,37 @@ func (c *signinController) run(ctx context.Context, id string) (newID string, er
 		})
 		return nil
 	}
-	defer c.drop()
-	if w, err := c.open(link); err != nil {
+	c.mu.Lock()
+	w := c.window
+	c.mu.Unlock()
+	if w != nil {
+		w.say(signin.Status{Step: "正在打开登录页"})
+		w.load(link)
+	} else if w, err = c.open(link); err != nil {
 		c.note("打不开登录窗口：" + err.Error())
 		if err = browse(); err != nil {
-			return "", err
+			return fail("", err)
 		}
-	} else {
+		w = nil
+	}
+	if w != nil {
 		c.mu.Lock()
 		c.window = w
 		c.mu.Unlock()
 		c.set(func(s *signinState) { s.Phase, s.Status = "window", signin.Status{Step: "正在打开登录页"} })
 		events, guided = w.events(), make(chan error, 1)
 		asked := false
-		g := &signin.Guide{Window: w, Rules: signinRules(s.Rules), Email: email, Mail: s.Mail, Log: c.note, Again: func() { w.load(link) },
-			Secret: func(ctx context.Context, field string, refused bool) (string, time.Duration, error) {
-				return c.secret(ctx, flow["flow"].(string), field, refused)
+		g = &signin.Guide{Window: w, Rules: signinRules(s.Rules), Email: email, Mail: s.Mail, Mailbox: s.Mailbox, Leaving: leaving, Log: c.note, Again: func() { w.load(link) },
+			Secret: func(ctx context.Context, field string) (string, time.Duration, error) {
+				return c.secret(ctx, flow["flow"].(string), field, signin.MailAsk{})
+			},
+			MailCode: func(ctx context.Context, about signin.MailAsk) (string, time.Duration, error) {
+				return c.secret(ctx, flow["flow"].(string), "mail", about)
 			},
 			Say: func(status signin.Status) {
+				if status.Step == signin.StepFinish {
+					agreed.Store(true)
+				}
 				w.say(status)
 				if status.Ask && !asked {
 					w.show() // it may be behind other windows
@@ -352,32 +430,28 @@ func (c *signinController) run(ctx context.Context, id string) (newID string, er
 					}
 				})
 			}}
-		result := guided
-		retry = g.Retry
-		go func() { result <- g.Run(guide) }()
+		result, now := guided, g
+		go func() { result <- now.Run(guide) }()
 	}
 
 	for misses := 0; ; {
 		select {
 		case <-ctx.Done():
-			return "", errSigninStopped
+			return fail("", errSigninStopped)
 		case event := <-events:
 			switch event {
 			case signinClosed:
 				leave()
-				events = nil
-				// The page may have done its work before.
-				if s, err := c.ask(ctx, "exclusive_login_status", flow); err == nil && s.Phase == agent.SigninOpen {
-					return "", errors.New("登录窗口关闭了，还没有登录成功")
-				}
+				events, closed = nil, time.Now()
+				c.set(func(s *signinState) { s.Phase, s.Status = "saving", signin.Status{Step: "正在处理"} })
 			case signinCancel:
 				go c.stop() // like the button on the card, which leaves nothing behind
 			case signinRetry:
-				retry()
+				g.Retry()
 			case signinBrowser:
 				events = nil
 				if err := browse(); err != nil {
-					return "", err
+					return fail("", err)
 				}
 			default:
 				c.copyField(ctx, flow["flow"].(string), event, email)
@@ -389,26 +463,38 @@ func (c *signinController) run(ctx context.Context, id string) (newID string, er
 				continue
 			}
 			if no.Fault == "" {
-				return "", no
+				return fail("", no)
 			}
-			c.set(func(s *signinState) { s.Phase, s.Status = "saving", signin.Status{Step: "正在处理"} })
-			c.drop()
+			missed := no.Fault == signin.FaultMail && s.Mail
+			if !missed {
+				c.set(func(s *signinState) { s.Phase, s.Status = "saving", signin.Status{Step: "正在处理"} })
+				c.drop()
+			}
 			s, err := c.ask(ctx, "exclusive_login_fail", map[string]any{"flow": flow["flow"], "fault": no.Fault})
 			if err != nil {
-				return "", err
+				return fail("", err)
 			}
 			over = true
-			return s.NewID, errors.New(s.Error)
+			// The server may still find the account to blame, say for its password.
+			if missed && s.NewID == "" && s.Outcome == "" {
+				return true, g.Showing(), "", no
+			}
+			return fail(s.NewID, errors.New(s.Error))
 		case <-tick.C:
 			s, err := c.ask(ctx, "exclusive_login_status", flow)
 			if err != nil {
 				if misses++; misses < 6 && ctx.Err() == nil {
 					continue
 				}
-				return "", err
+				return fail("", err)
 			}
 			misses = 0
 			switch s.Phase {
+			case agent.SigninOpen:
+				// The page may have done its work before the window was closed.
+				if !closed.IsZero() && (!agreed.Load() || time.Since(closed) > finishLimit) {
+					return fail("", errors.New("登录窗口关闭了，还没有登录成功"))
+				}
 			case agent.SigninSaving:
 				leave()
 				events = nil
@@ -416,10 +502,10 @@ func (c *signinController) run(ctx context.Context, id string) (newID string, er
 				c.drop()
 			case agent.SigninDone:
 				over = true
-				return "", nil
+				return fail("", nil)
 			case agent.SigninFailed:
 				over = true
-				return s.NewID, errors.New(s.Error)
+				return fail(s.NewID, errors.New(s.Error))
 			}
 		}
 	}
@@ -448,7 +534,7 @@ func (c *signinController) drop() {
 func (c *signinController) copyField(ctx context.Context, flow, field, email string) {
 	text, err := email, error(nil)
 	if field != "email" {
-		text, _, err = c.secret(ctx, flow, field, false)
+		text, _, err = c.secret(ctx, flow, field, signin.MailAsk{})
 	}
 	if err == nil {
 		err = c.copy(text, secretClipMax)

@@ -108,7 +108,7 @@ func (s *Server) handleLoginStart(w http.ResponseWriter, r *http.Request) {
 	}
 	s.signins.set(d.ID, f)
 	// Codes that no mailbox gives come from the administrator.
-	reply := map[string]any{"flow": f.id, "email": start.Email, "plan": start.Plan, "mail": true}
+	reply := map[string]any{"flow": f.id, "email": start.Email, "plan": start.Plan, "mail": true, "mailbox": start.Inbox != ""}
 	if start.Rules != "" {
 		reply["rules"] = start.Rules
 	}
@@ -161,6 +161,9 @@ func (s *Server) handleLoginResult(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		body.Fault = signin.FaultPlan
+	}
+	if body.Fault == signin.FaultMail && body.PasswordRefused {
+		body.Fault = signin.FaultPassword // the code was only the way around it
 	}
 	out, err := s.store.FailDeviceLogin(d.TenantID, d.ID, body.ID, body.Flow, body.Fault)
 	if err != nil {
@@ -313,10 +316,12 @@ func (s *Server) handleExclusiveEdit(w http.ResponseWriter, r *http.Request, a a
 	if !decodeStrictJSON(w, r, &body, "请检查要修改的资料") {
 		return
 	}
-	if err := s.store.EditExclusive(r.PathValue("id"), body, a.actor()); err != nil {
+	id := r.PathValue("id")
+	if err := s.store.EditExclusive(id, body, a.actor()); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.signins.end(func(_ string, f signinFlow) bool { return f.card == id })
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

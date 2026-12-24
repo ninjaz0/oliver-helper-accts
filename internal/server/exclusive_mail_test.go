@@ -287,7 +287,7 @@ func TestPageHearsOfAWaitAtOnce(t *testing.T) {
 	_, known = f.waits("")
 	go func() { list, _ := f.waits(known); got <- answer{n: len(list)} }()
 	time.Sleep(100 * time.Millisecond)
-	f.signins.shut()
+	f.Server.Shutdown()
 	select {
 	case <-got:
 	case <-time.After(5 * time.Second):
@@ -310,5 +310,112 @@ func TestOnlyThePlatformEntersMailCodes(t *testing.T) {
 	}
 	if code, _ := f.ask(); code != "" {
 		t.Fatal("took it")
+	}
+}
+
+// Two computers of one customer sign in to the same account. Each code is for
+// one of them.
+func TestMailCodeIsForOneSignIn(t *testing.T) {
+	f := newMailFixture(t, false)
+	other := store.Device{ID: "other", TenantID: f.device.TenantID, Name: "Laptop"}
+	box, err := f.store.ExclusiveInbox(f.device.TenantID, f.device.ID, f.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := f.store.Now()
+	f.signins.set(other.ID, signinFlow{id: "sgn_other", card: f.id, device: other.Name, start: now})
+	f.ask()
+	if _, ok := f.signins.ask(other.ID, "sgn_other", box, mailAsk{}, now); !ok {
+		t.Fatal("no second sign-in")
+	}
+	f.signins.needPerson(other.ID, "sgn_other")
+	list, _ := f.waits("")
+	if len(list) != 2 || list[0].Device == list[1].Device || list[0].Device == "" {
+		t.Fatalf("%+v", list)
+	}
+	f.enter("918273", 200)
+	if g, _ := f.signins.ask(other.ID, "sgn_other", box, mailAsk{}, now); g.mail.code != "" {
+		t.Fatal("went to the other computer")
+	}
+	// Neither another name nor another card gets it.
+	f.agentCall("exclusive/secret", map[string]any{"id": f.id, "field": "mail", "flow": "sgn_other"}, 409)
+	wrong := box
+	wrong.Card = "exc_other"
+	if _, ok := f.signins.ask(f.device.ID, f.flow.(string), wrong, mailAsk{}, now); ok {
+		t.Fatal("not for this card")
+	}
+	if code, _ := f.ask(); code != "918273" {
+		t.Fatal(code)
+	}
+	// One that nobody comes for does not stay.
+	f.ask()
+	f.enter("817263", 200)
+	f.signins.forget(f.flow.(string), "817263")
+	if code, _ := f.ask(); code != "" {
+		t.Fatal("still there")
+	}
+	// Whatever ends the account's service ends its sign-ins.
+	exclusiveRequest(t, f.gatewayFixture, "PATCH", "/api/admin/exclusive/"+f.id+"/profile", "admin-session", map[string]any{"password": "test-only-new"}, 200)
+	if list, _ = f.waits(""); len(list) != 0 {
+		t.Fatalf("%+v", list)
+	}
+}
+
+// The server was started again while OpenAI's page waits for a code.
+func TestMailWaitOutlivesTheServer(t *testing.T) {
+	f := newMailFixture(t, false)
+	f.ask()
+	f.signins.end(func(string, signinFlow) bool { return true })
+	if list, _ := f.waits(""); len(list) != 0 {
+		t.Fatal(list)
+	}
+	f.ask()
+	f.enter("918273", 200)
+	if code, _ := f.ask(); code != "918273" {
+		t.Fatal(code)
+	}
+	// One that has ended does not come back.
+	f.agentCall("exclusive/login/result", map[string]any{"id": f.id, "flow": f.flow, "fault": "mail"}, 409)
+	f.agentCall("exclusive/secret", map[string]any{"id": f.id, "field": "mail", "flow": f.flow}, 409)
+}
+
+func TestAdministratorSeesWhoMissedACode(t *testing.T) {
+	f := newMailFixture(t, false)
+	missed := func(want int) []any {
+		t.Helper()
+		list, _ := exclusiveRequest(t, f.gatewayFixture, "GET", "/api/state", "admin-session", nil, 200)["mailMissed"].([]any)
+		if len(list) != want {
+			t.Fatal(list)
+		}
+		return list
+	}
+	missed(0)
+	f.ask()
+	f.agentCall("exclusive/login/result", map[string]any{"id": f.id, "flow": f.flow, "fault": "mail"}, 409)
+	if m := missed(1)[0].(map[string]any); m["cardId"] != f.id || m["customer"] != "Gateway" || m["device"] != f.device.Name || m["at"] == "" {
+		t.Fatal(m)
+	}
+	f.at(4 * 24 * time.Hour)
+	if old, err := f.store.MailsMissed(); err != nil || len(old) != 0 {
+		t.Fatal(old, err)
+	}
+	f.at(time.Minute)
+	missed(1)
+	f.start()
+	login := map[string]any{"id": f.id, "flow": f.flow, "version": 1, "accessToken": f.token("plus", 240*time.Hour), "refreshToken": "device-rt-1"}
+	f.agentCall("exclusive/login/result", login, 200)
+	missed(0)
+}
+
+// The code was only the way around a password that OpenAI refuses.
+func TestRefusedPasswordIsReported(t *testing.T) {
+	f := newMailFixture(t, false)
+	f.ask("passwordRefused", true, "waits", true)
+	r := f.agentCall("exclusive/login/result", map[string]any{"id": f.id, "flow": f.flow, "fault": "mail", "passwordRefused": true}, 200)
+	if r["fault"] != "password" {
+		t.Fatal(r)
+	}
+	if card, err := f.store.Exclusive(f.id); err != nil || card.Fault != "password" {
+		t.Fatal(card.Fault, err)
 	}
 }

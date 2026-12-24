@@ -395,6 +395,9 @@ func (s *Store) SaveDeviceLogin(tenant, device, card, flow string, in DeviceLogi
 	if _, err = tx.Exec(`UPDATE exclusive_accounts SET plan_type=?,verified_at=CASE WHEN verified_at=0 THEN ? ELSE verified_at END,fault='',fault_at=0,fault_count=0,login_note=?,signin_turn=signin_turn+1 WHERE id=?`, plan, now, note, card); err != nil {
 		return err
 	}
+	if err = mailCameTx(tx, card); err != nil {
+		return err
+	}
 	if err = s.recordAuditTx(tx, tenant, DeviceOwner(device), "exclusive.device_login", "exclusive", card, cmp.Or(note, "已在电脑上登录"), now); err != nil {
 		return err
 	}

@@ -1,0 +1,100 @@
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"time"
+)
+
+// Who waited for a code that OpenAI sent by email is noted until the account is
+// signed in to. An older server ignores these notes.
+
+const mailWaitKey = "mail_wait:"
+
+// mailMissedFor is how long such a note is of interest.
+const mailMissedFor = 3 * 24 * time.Hour
+
+type mailNote struct {
+	Device string `json:"device"`
+	At     int64  `json:"at"`
+}
+
+// MailMissed is a sign-in that got no code.
+type MailMissed struct {
+	CardID   string `json:"cardId"`
+	Customer string `json:"customer"`
+	Email    string `json:"email"`
+	Device   string `json:"device"`
+	OrderID  string `json:"orderId,omitempty"`
+	At       string `json:"at"`
+}
+
+// SigninBegan says when a sign-in of a computer began, while its result counts.
+func (s *Store) SigninBegan(device, card, flow string) (time.Time, error) {
+	var at int64
+	err := s.db.QueryRow(`SELECT began_at FROM exclusive_signins WHERE flow=? AND card_id=? AND device_id=? AND began_at>?`, flow, card, device, s.Now().Unix()-signinLife).Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrNotFound
+	}
+	return time.Unix(at, 0), err
+}
+
+// NoteMailWait notes that a computer needs a code from the administrator.
+func (s *Store) NoteMailWait(card, device string) error {
+	raw, err := json.Marshal(mailNote{device, s.Now().Unix()})
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(`DELETE FROM meta WHERE substr(key,1,?)=? AND json_extract(CAST(value AS TEXT),'$.at')<?`, len(mailWaitKey), mailWaitKey, s.Now().Add(-mailMissedFor).Unix()); err != nil {
+		return err
+	}
+	if err = setMetaTx(tx, mailWaitKey+card, string(raw)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// mailCameTx: somebody has signed in, so nothing is missing.
+func mailCameTx(tx *sql.Tx, card string) error {
+	_, err := tx.Exec(`DELETE FROM meta WHERE key=?`, mailWaitKey+card)
+	return err
+}
+
+// MailsMissed lists the accounts whose owner still cannot use them, the latest
+// first. Another card, a login of any kind or the end of the service settle it.
+func (s *Store) MailsMissed() ([]MailMissed, error) {
+	now := s.Now()
+	rows, err := s.db.Query(`SELECT x.id,x.email,t.name,CAST(m.value AS TEXT),
+ COALESCE((SELECT o.id FROM shop_orders o WHERE o.card_id=x.id AND o.status='active' AND o.reissue=0 AND o.ends_at>?1),'')
+ FROM meta m JOIN exclusive_accounts x ON x.id=substr(m.key,?2) JOIN tenants t ON t.id=x.tenant_id
+ WHERE substr(m.key,1,?2-1)=?3 AND x.ends_at>?1 AND x.fault='' AND t.status='active' AND (x.generation=0 OR x.needs_relogin=1)
+ AND NOT EXISTS(SELECT 1 FROM exclusive_logins l WHERE l.card_id=x.id AND l.state='active')`, now.Unix(), len(mailWaitKey)+1, mailWaitKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MailMissed
+	for rows.Next() {
+		var m MailMissed
+		var raw string
+		var note mailNote
+		if err = rows.Scan(&m.CardID, &m.Email, &m.Customer, &raw, &m.OrderID); err != nil {
+			return nil, err
+		}
+		if json.Unmarshal([]byte(raw), &note) != nil || now.Sub(time.Unix(note.At, 0)) > mailMissedFor {
+			continue
+		}
+		m.Device, m.At = note.Device, time.Unix(note.At, 0).UTC().Format(time.RFC3339)
+		out = append(out, m)
+	}
+	slices.SortFunc(out, func(a, b MailMissed) int { return strings.Compare(b.At, a.At) })
+	return out, rows.Err()
+}

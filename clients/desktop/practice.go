@@ -102,14 +102,18 @@ func practiceOnce(site *practice.Site, scene, shots string, round int, keep bool
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	n := 0
-	g := &signin.Guide{Window: w, Rules: signinRules(""), Email: practice.Email, Mail: strings.Contains(scene, "mailbox"), Again: func() { w.load(link) },
-		Secret: func(_ context.Context, field string, _ bool) (string, time.Duration, error) {
-			switch field {
-			case "password":
+	g := &signin.Guide{Window: w, Rules: signinRules(""), Email: practice.Email, Mail: strings.Contains(scene, "mailbox"), Mailbox: strings.Contains(scene, "mailbox"), Again: func() { w.load(link) },
+		Secret: func(_ context.Context, field string) (string, time.Duration, error) {
+			if field == "password" {
 				return practice.Password, 0, nil
-			case "code":
-				code, left := practice.Code(time.Now())
-				return code, left, nil
+			}
+			code, left := practice.Code(time.Now())
+			return code, left, nil
+		},
+		// "await" waits for a code as if an administrator had to enter it.
+		MailCode: func(context.Context, signin.MailAsk) (string, time.Duration, error) {
+			if left := 68*time.Second - time.Since(begin); strings.Contains(scene, "await") && left > 45*time.Second {
+				return "", left, nil
 			}
 			return site.Mail(), 0, nil
 		},
