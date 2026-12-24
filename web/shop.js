@@ -213,7 +213,8 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     }),
     wallet: wanted => load('wallet', task => Promise.all([api.wallet({}, task), api.shop(task)]), ([w, data]) => {
       shop = data;
-      const current = w.topups.find(t => t.no === watching?.no);
+      // The list holds the latest few, and may have been read before the payment was made.
+      const current = w.topups.find(t => t.no === watching?.no) || (watching && newest?.t.no === watching.no ? newest.t : undefined);
       if (current && settle(current)) return;
       const pending = t => t.status === 'pending' && Date.parse(t.expiresAt) > now();
       const open = current && (pending(current) || current.purchase?.status === 'waiting' && current.status === 'paid')
@@ -454,11 +455,10 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       retries.delete(form);
       if (page && !page.closed) page.location.replace(payUrl);
       if (prefer(topup, turn) && view === 'wallet') {
-        // An earlier wallet read predates this payment.
         if (form.isConnected) {
-          requests.abort();
+          requests.abort(); // an earlier wallet read predates this payment
           if (afterTopup) afterTopup.no = topup.no;
-        } else views.wallet(); // left and came back in the meantime
+        }
         watch(topup);
       }
     } catch (err) {
@@ -493,6 +493,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
   function watch(t) {
     if (watching && watching.no !== t.no) stopWatching();
     const active = watching ??= { no: t.no };
+    if (newest?.t.no === t.no) newest.t = t;
     const slot = $('#topup-status');
     if (!slot) return;
     morph(slot, waiting(t));
@@ -504,9 +505,11 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       if (latest?.status === 'expired') {
         stopWatching();
         if (newest?.t.no === t.no) newest = null;
+        seen.delete('wallet');
         if (slot.isConnected) slot.innerHTML = '<div class="banner banner--info"><div class="banner__body">这笔充值已超时。如果已经付款，仍会自动到账，请稍后刷新。</div></div>';
         return;
       }
+      if (latest?.status === 'paid') watch(latest); // the order is still being placed
       active.timer = setTimeout(poll, document.hidden ? 15000 : 3000);
     };
     active.timer = setTimeout(poll, 3000);
@@ -543,6 +546,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       return;
     }
     if (active !== watching || t.no !== active.no || settle(t)) return;
+    if (t.status === 'paid') watch(t);
     if (active.manual) toast(t.status === 'paid' ? '付款已到账，正在下单' : '还没有查到付款，请稍候再试', '');
     if (repeat && t.status === 'pending') {
       active.again = setTimeout(() => { if (active === watching) lookUp(false, true); }, 10500);
@@ -554,6 +558,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     stopWatching();
     if (newest?.t.no === t.no) newest = null;
     seen.delete('wallet');
+    if ($('#topup-status')) morph($('#topup-status'), ''); // the next read may fail
     if (t.purchase) {
       const placed = t.purchase.status === 'placed';
       toast(placed ? `付款成功，${purchaseNote(t)}` : purchaseNote(t), placed ? 'success' : 'error');
