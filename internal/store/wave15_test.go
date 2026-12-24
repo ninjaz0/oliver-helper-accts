@@ -65,7 +65,7 @@ func TestExclusiveConfirmExpiresAtAndConflictCodes(t *testing.T) {
 		Email:      "excl@example.com",
 		Password:   "pw-secret",
 		TOTPSecret: "JBSWY3DPEHPK3PXP",
-		ValidDays:  30,
+		ValidDays:  28,
 	}, "admin:alice")
 	if err != nil {
 		t.Fatalf("CreateExclusive: %v", err)

@@ -759,6 +759,8 @@ type ExclusiveEdit struct {
 	// can be left out to keep the one it has.
 	MailSource string `json:"mailSource"`
 	Plan       string `json:"plan"`
+	// ValidDays can change until the card has an owner, nil keeps it.
+	ValidDays *int64 `json:"validDays"`
 }
 
 func (ExclusiveEdit) String() string   { return "[REDACTED ExclusiveEdit]" }
@@ -836,6 +838,17 @@ func (s *Store) EditExclusive(id string, in ExclusiveEdit, actor string) error {
 		plan = in.Plan
 		changed = append(changed, "套餐")
 	}
+	days := a.ServiceDays
+	if in.ValidDays != nil && *in.ValidDays != days {
+		if err = CheckServiceDays(*in.ValidDays); err != nil {
+			return err
+		}
+		if a.TenantID != "" {
+			return conflict("days_fixed", "账号已经分配，不能再改有效天数")
+		}
+		days = *in.ValidDays
+		changed = append(changed, fmt.Sprintf("有效天数（%d 改为 %d）", a.ServiceDays, days))
+	}
 	if len(changed) == 0 && a.Fault == "" && a.faultCount == 0 {
 		return nil
 	}
@@ -850,7 +863,7 @@ func (s *Store) EditExclusive(id string, in ExclusiveEdit, actor string) error {
 	if sealed, err = s.vault.SealExclusiveProfile(id, a.Email, p); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`UPDATE exclusive_accounts SET enc_profile=?,has_inbox=?,plan_type=?,fault='',fault_at=0,fault_count=0,login_note='' WHERE id=?`, sealed, p.Inbox != "", plan, id); err != nil {
+	if _, err = tx.Exec(`UPDATE exclusive_accounts SET enc_profile=?,has_inbox=?,plan_type=?,service_days=?,fault='',fault_at=0,fault_count=0,login_note='' WHERE id=?`, sealed, p.Inbox != "", plan, days, id); err != nil {
 		return err
 	}
 	// Sign-ins that are under way began with what was wrong.

@@ -18,6 +18,19 @@ type shopFixture struct {
 
 func newShop(t *testing.T) *shopFixture { return &shopFixture{poolFixture: newPoolFixture(t)} }
 
+// readyCard is one that the shop can sell. The one of poolFixture has 7 days.
+func (f *shopFixture) readyCard(label, plan string) ExclusiveCard {
+	f.t.Helper()
+	id := f.poolFixture.readyCard(label, plan).ID
+	f.days(id, DefaultServiceDays)
+	return loadExclusiveTest(f.t, f.st, id)
+}
+
+func (f *shopFixture) days(card string, days int64) {
+	f.t.Helper()
+	exclusiveOK(f.t, f.st.EditExclusive(card, ExclusiveEdit{ValidDays: &days}, "platform"))
+}
+
 func (f *shopFixture) product(p Product) Product {
 	f.t.Helper()
 	p.Listed = true
