@@ -158,8 +158,7 @@
 .lead--money { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 24px 48px; }
 .topup { display: grid; grid-template-columns: 220px auto; gap: 8px 12px; align-items: end; }
 .topup .input { min-height: 54px; border-radius: 16px; font-size: 1.0625rem; }
-.topup > .form-error, .topup__note { grid-column: 1 / -1; }
-.topup__note { font-size: var(--text-sm); color: var(--ink-muted); }
+.topup > .form-error { grid-column: 1 / -1; }
 #topup-status:not(:empty) { padding-bottom: 32px; }
 #topup-status .toolbar { margin-left: auto; --btn: var(--surface-1); }
 .home--bills { gap: 0; padding-top: 40px; }
