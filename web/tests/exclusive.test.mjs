@@ -154,7 +154,7 @@ test('a card is assigned without a quota reading, and says who is waiting for on
   assert.match(ui.at('review').textContent, /服务 28 天.*不可撤回.*重新授权不会更改服务期限/);
   ui.at('owner').value = user.id;
   await ui.submit();
-  assert.deepEqual(calls, [[card.id, 'u']]);
+  assert.deepEqual(calls, [[card.id, 'u', 28]]);
   assert.equal(ui.locked, false);
   assert.match(ui.toasts.at(-1), /已分配给 demo/);
 });
@@ -166,6 +166,17 @@ test('a card with fewer days takes nothing from the orders that wait', async (t)
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(asked.mock.callCount(), 0);
   assert.match(ui.at('review').textContent, /服务 20 天/);
+});
+
+test('an assignment is agreed to again when the days have changed', async (t) => {
+  t.mock.method(api, 'shopAdmin', async () => ({ overview: {} }));
+  t.mock.method(api, 'assignExclusive', async () => { throw new APIError('有效天数已改为 7 天', 409, { code: 'days_changed' }); });
+  const ui = assignmentDialog(t, { role: 'platform', tenants: [user], exclusiveAccounts: [ready] }, snap => ({ ...snap, exclusiveAccounts: [{ ...ready, serviceDays: 7 }] }));
+  ui.open();
+  ui.at('owner').value = user.id;
+  await ui.submit();
+  assert.equal(ui.title, '');
+  assert.match(ui.toasts.at(-1), /7 天/);
 });
 
 test('an ineligible user can be replaced while nobody owns the card', async (t) => {
@@ -185,7 +196,7 @@ test('an ineligible user can be replaced while nobody owns the card', async (t) 
   assert.match(ui.at('error').textContent, /改选其他用户/);
   ui.at('owner').value = second.id;
   await ui.submit();
-  assert.deepEqual(calls, [[card.id, 'u'], [card.id, 'new']]);
+  assert.deepEqual(calls, [[card.id, 'u', 28], [card.id, 'new', 28]]);
 });
 
 test('a lost reply closes the dialog only when the server shows who owns the card', async (t) => {

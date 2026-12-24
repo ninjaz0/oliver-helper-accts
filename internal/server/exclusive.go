@@ -111,7 +111,8 @@ func (s *Server) handleExclusiveCheck(w http.ResponseWriter, r *http.Request, _ 
 
 func (s *Server) handleExclusiveAssign(w http.ResponseWriter, r *http.Request, a authCtx) {
 	var body struct {
-		TenantID string `json:"tenantId"`
+		TenantID  string `json:"tenantId"`
+		ValidDays int64  `json:"validDays"` // what the page showed, if it says so
 	}
 	if !decodeStrictJSON(w, r, &body, "请选择要分配的用户") {
 		return
@@ -120,7 +121,7 @@ func (s *Server) handleExclusiveAssign(w http.ResponseWriter, r *http.Request, a
 		writeErr(w, http.StatusBadRequest, "请选择要分配的用户")
 		return
 	}
-	if err := s.store.AssignExclusive(r.PathValue("id"), body.TenantID, a.actor()); err != nil {
+	if err := s.store.AssignExclusiveDays(r.PathValue("id"), body.TenantID, body.ValidDays, a.actor()); err != nil {
 		writeStoreErr(w, err)
 		return
 	}

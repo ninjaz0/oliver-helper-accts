@@ -139,6 +139,10 @@ func TestExclusiveAuthorizationToAssignment(t *testing.T) {
 	makeExclusiveOwner(t, f)
 	payload := map[string]any{"tenantId": f.device.TenantID}
 	exclusiveRequest(t, f, "POST", path+"/assign", "other", payload, 403)
+	stale := map[string]any{"tenantId": f.device.TenantID, "validDays": 20}
+	if e := exclusiveRequest(t, f, "POST", path+"/assign", session, stale, 409); e["code"] != "days_changed" {
+		t.Fatal(e)
+	}
 	exclusiveRequest(t, f, "POST", path+"/assign", session, payload, 200)
 	user := exclusiveRequest(t, f, "GET", "/api/state", "other", nil, 200)
 	if len(user["accounts"].([]any)) != 0 || len(user["exclusiveAccounts"].([]any)) != 1 {

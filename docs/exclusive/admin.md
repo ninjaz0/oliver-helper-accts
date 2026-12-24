@@ -124,7 +124,7 @@ OpenAI 改了登录页、自动填写停住时，在「登录方式 → 登录�
 
 | 方法和路径 | 请求与返回 |
 | --- | --- |
-| `POST /api/admin/exclusive` | 提交 `line`，或同时提交 `email`、`password` 和 `totpSecret`。`validDays` 是 1 到 28 的整数，省略时为 28，其他值返回 400。`line` 可以有第四段取信链接，分栏时用 `inboxUrl`。带 `plan`（`plus` 或 `pro`）时直接入库，不需要授权。成功返回 201 和 `id`。 |
+| `POST /api/admin/exclusive` | 提交 `line`，或同时提交 `email`、`password` 和 `totpSecret`。`validDays` 是 1 到 28 的整数，省略或 `null` 时为 28，其他值返回 400。`line` 可以有第四段取信链接，分栏时用 `inboxUrl`。带 `plan`（`plus` 或 `pro`）时直接入库，不需要授权。成功返回 201 和 `id`。 |
 | `PATCH /api/admin/exclusive/{id}/profile` | HTTPS。提交要改的 `password`、`totpSecret`、`inboxUrl`（空字符串表示删除）、`plan`、`validDays`（1 到 28，分配前可改），同时清除登录异常。`{}` 只清除异常。409 的 `code` 为 `plan_fixed`（登录过，套餐不能改）、`days_fixed`（已经分配，天数不能改）、`password_seen`（交付过，要换新密码）或 `card_over`（服务已结束）。 |
 | `POST /api/admin/exclusive/{id}/logins/{login}/renew` | 代为续签一台电脑的登录。电脑在线或登录还没过期时返回 409。 |
 | `DELETE /api/admin/exclusive/{id}/logins/{login}` | 撤销一台电脑的登录。 |
@@ -137,7 +137,7 @@ OpenAI 改了登录页、自动填写停住时，在「登录方式 → 登录�
 | `GET /api/accounts/login/flows/{flowId}` | 仅发起会话可查询。`completed` 表示授权已保存，是否能分配以最新卡片为准。 |
 | `POST /api/accounts/login/flows/{flowId}/cancel` | 取消仍在等待确认的授权，不删除已保存的账号。已进入交换阶段的授权可能完成，请刷新列表核对。 |
 | `POST /api/admin/exclusive/{id}/check` | 发起额度核验，返回更新后的卡片。请求成功后仍需检查 `canAssign`、`status` 和 `quotaError`。 |
-| `POST /api/admin/exclusive/{id}/assign` | 提交 `tenantId`。重复提交给同一仍合格的有效归属返回 `{ok:true}`。409 的 `code` 为 `tenant_ineligible`（改选用户）、`already_assigned`（核对归属）或 `not_assignable`（未授权、需重新授权或正在续签）。 |
+| `POST /api/admin/exclusive/{id}/assign` | 提交 `tenantId`，可选 `validDays`（管理员确认时看到的天数，和现在不同时拒绝分配）。重复提交给同一仍合格的有效归属返回 `{ok:true}`。409 的 `code` 为 `tenant_ineligible`（改选用户）、`already_assigned`（核对归属）、`days_changed`（天数改过，重新确认）或 `not_assignable`（未授权、需重新授权或正在续签）。 |
 | `GET /api/accounts/{id}/deletion`、`POST /api/accounts/{id}/deletion` | [预览和确认删除](../api.md#删除托管账号)，也可处理正在使用的卡。 |
 
 `GET /api/state` 的可选数组 `exclusiveAccounts` 包含 `id`、`email`、`planType`、`tenantId`、`endsAt`、`status` 等字段。可选 `quota` 按窗口提供 `seconds`、`remaining` 和可选 `resetAt`。缺失时不能推断剩余额度。`quotaUpdatedAt` 是最后一次成功取数的时间。`quotaError` 表示当前读数的问题。`createdAt`、`canDiscard`、`canAssign`、`sampleId` 仅提供给管理员。`endsAt` 为空表示库存中的卡尚未计时，或已交付的卡暂停计时。`serviceDays` 是交付后的天数。管理员另收到 `verifiedAt`（首次登录成功时间）、`fault`、`faultAt`、`loginNote`（异常原因）、`hasInbox`、`serverLogin`（`active`、`expired`、`broken` 或省略）和 `logins`（各台电脑的登录，不含任何令牌），快照顶层有 `clientLogin`。用户只能看到 `status` 为 `fault`，看不到原因。门户按 `tenants[].userKind` 区分用户类型。`hasExclusiveHistory` 仅保留历史标记。两种会话均可使用[当前账号与自动换号接口](../api.md#独享当前账号与自动换号)。

@@ -151,7 +151,9 @@ func TestShortCardIsAssignedByHand(t *testing.T) {
 		if a := loadExclusiveTest(t, f.st, id); a.EndsAt != "" || a.ServiceDays != 20 {
 			t.Fatalf("%q %d", a.EndsAt, a.ServiceDays)
 		}
-		exclusiveOK(t, f.st.AssignExclusive(id, u, "platform"))
+		wantCode(t, f.st.AssignExclusiveDays(id, u, 28, "platform"), "days_changed")
+		f.unsold(id)
+		exclusiveOK(t, f.st.AssignExclusiveDays(id, u, 20, "platform"))
 		ends := f.unix(20 * day)
 		if a := loadExclusiveTest(t, f.st, id); a.endsUnix != ends || a.startedAt != f.unix(0) {
 			t.Fatal(a.EndsAt)

@@ -94,7 +94,8 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
     form.onsubmit = async (e) => {
       e.preventDefault();
       if (save.disabled) return;
-      const latest = find(card.id) || card;
+      // The days on this page are the ones from when it was opened.
+      const latest = { ...(find(card.id) || card), serviceDays: card.serviceDays };
       const { body, problem } = editPayload(latest, { password: $('#card-password').value, seed: $('#card-seed').value, inbox: $('#card-inbox').value,
         clearInbox: !!$('#card-clear-inbox')?.checked, plan: planFixed ? '' : $('#card-plan').value, days: $('#card-days')?.value });
       if (problem) { fail(problem); return; }

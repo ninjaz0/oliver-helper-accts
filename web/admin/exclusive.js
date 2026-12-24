@@ -310,7 +310,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       sync();
       const chosen = owner.value;
       try {
-        await api.assignExclusive(a.id, chosen);
+        await api.assignExclusive(a.id, chosen, a.serviceDays);
         if (!form.isConnected) return;
         submitting = false;
         sync();
@@ -330,6 +330,13 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
           closeModal();
           if (latest?.tenantId === chosen) toast(`${a.email} 已分配给 ${recipient?.name || '该用户'}`, 'success');
           else toast(`${a.email}：${recipient ? `已归属 ${recipient.name}，未作更改` : error.message}`, 'error');
+          return;
+        }
+        // What was agreed to on this page is out of date.
+        if (error.code === 'days_changed') {
+          sync();
+          closeModal();
+          toast(`${a.email}：${error.message}`, 'error');
           return;
         }
         // The server has just confirmed that nobody owns this card.

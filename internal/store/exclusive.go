@@ -664,6 +664,12 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 
 // AssignExclusive gives a card in stock to a user and starts its service.
 func (s *Store) AssignExclusive(id, tenantID, actor string) error {
+	return s.AssignExclusiveDays(id, tenantID, 0, actor)
+}
+
+// AssignExclusiveDays fails if the card no longer has the days that the
+// administrator has agreed to. 0 takes any.
+func (s *Store) AssignExclusiveDays(id, tenantID string, days int64, actor string) error {
 	s.exclusiveMu.Lock()
 	defer s.exclusiveMu.Unlock()
 	tx, err := s.db.Begin()
@@ -692,6 +698,9 @@ func (s *Store) AssignExclusive(id, tenantID, actor string) error {
 			return nil
 		}
 		return conflict("already_assigned", "账号已有归属")
+	}
+	if days != 0 && days != a.ServiceDays {
+		return conflict("days_changed", fmt.Sprintf("有效天数已改为 %d 天，请重新确认后再分配", a.ServiceDays))
 	}
 	if !a.CanAssign {
 		return conflict("not_assignable", "账号未完成授权、需要重新授权或正在续签，暂时不能分配")
