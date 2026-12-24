@@ -86,3 +86,29 @@ func TestRequiredRestoreSurvivesActiveList(t *testing.T) {
 		wantFile(t, filepath.Join(h, "auth.json"), personalLogin)
 	}
 }
+
+func TestColdCheckCannotRestartWithoutConfirmation(t *testing.T) {
+	c, h := managedShare(t, "")
+	configureLife(t, c, "http://127.0.0.1:1")
+	c.life.Intent = "auto"
+	c.life.TargetGrant = &TargetGrant{c.cfg.ServerURL, "ten", "dev", "g", "share"}
+	saveFixture(t, c.daemon.stateFilePath(), c.daemon.state)
+	saveFixture(t, filepath.Join(c.stateDir, "lifecycle.json"), c.life)
+	if err := c.initializeLocal(nil); err != nil || c.asking == nil {
+		t.Fatal("first check", err)
+	}
+	c.locks.release()
+	next, err := NewCore(c.stateDir, []string{h})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.DesktopRunning = func() bool { return false }
+	defer next.locks.release()
+	if err := next.initializeLocal(nil); err != nil {
+		t.Fatal(err)
+	}
+	if next.asking != nil {
+		t.Fatal("a restart granted another full interval")
+	}
+	wantFile(t, filepath.Join(h, "auth.json"), personalLogin)
+}

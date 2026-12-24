@@ -135,6 +135,7 @@ func (c *Core) askedEnoughLocked(now sentAt) bool {
 func (c *Core) answeredLocked() {
 	if c.asking != nil {
 		c.asking = nil
+		c.life.RecoveryCheck = false
 		c.logHosting("服务器确认授权仍有效，登录未改动")
 	}
 }

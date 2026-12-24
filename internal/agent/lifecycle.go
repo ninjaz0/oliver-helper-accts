@@ -71,6 +71,8 @@ type HomeBaseline struct {
 	RecordedAt   time.Time `json:"recordedAt"`
 }
 type Lifecycle struct {
+	// A restart cannot give an interrupted startup check another interval.
+	RecoveryCheck  bool                    `json:"recoveryCheck,omitempty"`
 	BudgetWait     *budgetWait             `json:"budgetWait,omitempty"`
 	ReplacingGrant string                  `json:"replacingGrant,omitempty"`
 	Version        int                     `json:"version"`
@@ -332,13 +334,18 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 	if d.state.Returning && c.life.PendingReturn == nil {
 		c.queueReturn(d.state, "user_return")
 	}
-	if handled, err := c.resumeUpdate(ticket, d); handled {
+	if c.life.RecoveryCheck {
+		return c.cleanup(d, false)
+	}
+	handled, err := c.resumeUpdate(ticket, d)
+	if err != nil || handled && c.asking == nil {
 		return err
 	}
-	if c.askFirstAtStart(d) {
-		return nil
+	if !handled && !c.askFirstAtStart(d) {
+		return c.cleanup(d, false)
 	}
-	return c.cleanup(d, false)
+	c.life.RecoveryCheck = true
+	return c.saveLife()
 }
 
 func baseline(auth, cfg []byte) HomeBaseline {
@@ -606,6 +613,7 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt, release bool) err
 		}
 	}
 	c.life.Op = nil
+	c.life.RecoveryCheck = false
 	c.life.ReplacingGrant = ""
 	return c.saveLife()
 }
