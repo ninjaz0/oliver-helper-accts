@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func releaseFixture(t *testing.T) (*Core, string) {
@@ -57,6 +58,38 @@ func TestReleaseOnlyAtEnd(t *testing.T) {
 			}
 			wantFile(t, path, changed)
 		})
+	}
+}
+
+// A pause and a check of the usage end the confirmation of a grant that goes
+// on. Only the end of the grant itself lets go of files that were changed.
+func TestReleaseOnlyAtTheEndOfTheGrant(t *testing.T) {
+	for _, verifying := range []bool{true, false} {
+		c, h := releaseFixture(t)
+		path := filepath.Join(h, "auth.json")
+		changed := readTestFile(t, path) + " "
+		writeTestFile(t, path, changed)
+		now := c.clock()
+		a := &confirmation{grantID: "g", mode: "share", sent: sentAt{wall: now.wall.Add(-10 * time.Second), mono: now.mono.Add(-10 * time.Second)}, serverTime: now.wall}
+		a.serverEndsAt = now.wall.Add(10 * time.Second)
+		if verifying {
+			a.verifyBy = a.serverEndsAt
+		}
+		c.lifeMu.Lock()
+		c.confirm = a
+		if err := c.cleanupExpired(c.daemon, a, now); err != nil {
+			t.Fatal(err)
+		}
+		conflicts := len(c.life.Conflicts)
+		c.lifeMu.Unlock()
+		if (conflicts != 0) != verifying {
+			t.Fatal(verifying, "conflicts", conflicts)
+		}
+		if verifying {
+			wantFile(t, path, changed)
+		} else {
+			wantFile(t, path, personalLogin)
+		}
 	}
 }
 

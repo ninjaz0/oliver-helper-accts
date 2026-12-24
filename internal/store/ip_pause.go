@@ -285,8 +285,11 @@ func (s *Store) IPHoldsOf(device string) ([]IPHold, error) {
 	return ipHolds(s.db, "WHERE device_id=?", device)
 }
 
-// Reason says why, for the user of the computer.
+// Reason says why, for the user of the computer. The line is 0 if unknown.
 func (h IPHold) Reason(line int) string {
+	if h.Rule == IPScore && line <= 0 {
+		return "当前 IP 评分过低"
+	}
 	if h.Rule == IPScore {
 		return fmt.Sprintf("当前 IP 评分低于 %d", line)
 	}

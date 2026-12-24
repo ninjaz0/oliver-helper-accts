@@ -132,6 +132,16 @@ func (c *Core) grantEndedLocked(a *confirmation, now sentAt) bool {
 	return passed(term, c.listServerTime, c.listSent) || passed(a.verifyBy, a.serverTime, a.sent)
 }
 
+// cleanupExpired takes the login away when its confirmation has run out. A
+// deadline for verifying is how the server pauses a computer or waits for its
+// usage. Hosting may go on after that, so it is not the end of it, see releases.
+// Called with lifeMu held.
+func (c *Core) cleanupExpired(d *Daemon, a *confirmation, now sentAt) error {
+	ended := c.grantEndedLocked(a, now)
+	verifying := a != nil && !a.verifyBy.IsZero() && !now.wall.Before(a.sent.wall.Add(a.verifyBy.Sub(a.serverTime)))
+	return c.cleanupFor(d, ended, ended && !verifying)
+}
+
 // listNewerLocked compares by the clock of the server. The list and the stream
 // use separate connections, so requests may arrive in another order than they
 // were sent. That order only decides if both were made at the same moment. A
@@ -173,7 +183,6 @@ func (c *Core) deadlineLoop(ctx context.Context) {
 		escalate := !expired && c.desk.phase == "waiting_cleanup" && c.grantEndedLocked(c.desk.waitConfirm, now)
 		if expired {
 			prev := c.confirm
-			ended := c.grantEndedLocked(prev, now)
 			c.freezeUsage()
 			if c.cancelStream != nil {
 				c.cancelStream()
@@ -181,7 +190,7 @@ func (c *Core) deadlineLoop(ctx context.Context) {
 			c.mu.Lock()
 			d := c.daemon
 			c.mu.Unlock()
-			if err := c.cleanup(d, ended); err != nil && !errors.Is(err, context.Canceled) {
+			if err := c.cleanupExpired(d, prev, now); err != nil && !errors.Is(err, context.Canceled) {
 				c.invalidate()
 			}
 		} else if escalate {
@@ -408,6 +417,11 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		if denied {
 			terminal = true
 			err = errAccessDenied
+			// Nobody asks about the address any more, so nobody would say that
+			// a pause is over.
+			c.mu.Lock()
+			c.address, c.pause, c.pauseOver = nil, nil, false
+			c.mu.Unlock()
 			if revoked {
 				err = errDeviceRevoked
 				c.mu.Lock()
@@ -424,9 +438,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			return err
 		}
 		if errors.Is(err, errConfirmExpired) {
-			prev := c.confirm
-			ended := c.grantEndedLocked(prev, c.clock())
-			if e := c.cleanup(d, ended); e != nil && !errors.Is(e, context.Canceled) {
+			if e := c.cleanupExpired(d, c.confirm, c.clock()); e != nil && !errors.Is(e, context.Canceled) {
 				c.invalidate()
 			}
 			if c.desk.phase == "waiting_cleanup" {

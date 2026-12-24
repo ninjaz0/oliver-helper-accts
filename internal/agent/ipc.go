@@ -448,13 +448,13 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 		case <-ticker.C:
 			c.expireUpdateLock()
 			c.refreshIdlePresence()
-			// A connected stream need not send a second change notification
-			// if fetching the replacement list failed the first time.
+			// The stream does not tell when the address of this computer gets
+			// another quality, or whether there is one to show at all.
 			c.lifeMu.Lock()
 			waitingCleanup := c.desk.phase == "waiting_cleanup" && c.life.TargetGrant != nil
 			c.lifeMu.Unlock()
 			c.mu.Lock()
-			if waitingCleanup || c.connectionState == "online" && (retry || c.exclusive != nil || c.address != nil || len(c.budgets) != 0 || len(c.budgetCleanup) != 0) {
+			if waitingCleanup || c.connectionState == "online" {
 				c.triggerGrantsRefresh()
 			}
 			c.mu.Unlock()

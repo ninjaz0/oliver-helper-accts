@@ -155,7 +155,7 @@ func (v *SnapshotView) statusText(s LocalSnapshot) string {
 		return "等待账号"
 	case s.budgetStopReason() != "":
 		return "已暂停"
-	case s.OfflineWiped && s.ConnectionState != "online":
+	case s.awaitsServer() && s.ConnectionState != "online":
 		return "已暂清"
 	}
 	switch s.ConnectionState {
@@ -179,11 +179,21 @@ func (v *SnapshotView) statusText(s LocalSnapshot) string {
 	}
 }
 
+// awaitsServer reports that the login was put away and comes back by itself. It
+// does not once the computer has to sign in again.
+func (s LocalSnapshot) awaitsServer() bool {
+	return s.OfflineWiped && !s.refused()
+}
+
+func (s LocalSnapshot) refused() bool {
+	return s.ConnectionState == "revoked" || s.ConnectionState == "login_required" || s.ConnectionState == "cert_expired"
+}
+
 func (v *SnapshotView) tones(s LocalSnapshot) (status, tray string) {
 	switch {
 	case !s.Enrolled:
 		return "neutral", "gray"
-	case v.IsReturnInFlight || v.NeedsReturnRetry || s.PersonalSwitch || len(s.Lifecycle.Conflicts) > 0 || v.Pause != nil || s.OfflineWiped || s.ConnectionState == "cert_expired" || s.ConnectionState == "reconnecting":
+	case v.IsReturnInFlight || v.NeedsReturnRetry || s.PersonalSwitch || len(s.Lifecycle.Conflicts) > 0 || v.Pause != nil || s.awaitsServer() || s.ConnectionState == "cert_expired" || s.ConnectionState == "reconnecting":
 		return "warning", "yellow"
 	case s.ConnectionState == "revoked" || s.ConnectionState == "login_required":
 		return "danger", "red"

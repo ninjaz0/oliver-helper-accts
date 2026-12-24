@@ -91,7 +91,7 @@ func (c *Core) addressLocked() *AddressQuality {
 // use an account anyway. Starting to do so says why it is refused.
 func (s LocalSnapshot) shownPause() *AddressPause {
 	idle := s.ConnectionState == "disconnected" && !strings.HasPrefix(s.Lifecycle.DesktopPhase, "waiting_")
-	if !s.Enrolled || idle || s.PersonalSwitch || s.ConnectionState == "revoked" || s.ConnectionState == "login_required" || s.ConnectionState == "cert_expired" {
+	if !s.Enrolled || idle || s.PersonalSwitch || s.refused() {
 		return nil
 	}
 	return s.Pause

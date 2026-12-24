@@ -708,7 +708,7 @@ func TestOwnLoginRestsWhilePaused(t *testing.T) {
 	slow("the pause does not show", func() bool { return g.core.Snapshot().View.StatusText == "已暂停" })
 	v := g.core.Snapshot().View
 	if v.Pause == nil || !v.Pause.CanContinue || v.Pause.CardID != id || v.PillTone != "warn" || v.ExclusiveSwitching || len(v.PrimaryActions) != 0 ||
-		len(v.Notices) != 1 || v.Notices[0].Text != "当前 IP 评分 41，低于 60。换 IP 后自动恢复。" {
+		len(v.Notices) != 1 || v.Notices[0].Text != "停用时 IP 评分 41，低于 60。换 IP 后自动恢复。" {
 		t.Fatalf("%+v %+v", v.Pause, v)
 	}
 	// Days go by: the login is due for a renewal, and its quota for a reading.

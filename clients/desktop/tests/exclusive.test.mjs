@@ -664,7 +664,7 @@ test('the address of the computer is under the account, as far as it is known', 
 });
 
 test('a paused card shows no secrets, and only a low score has a way on', async () => {
-  const pause = { rule: 'score', text: '当前 IP 评分 41，低于 60。换 IP 后自动恢复', canContinue: true, title: 'IP 评分 41，低于 60', notice: '继续使用后，如果账号被封，不补发、不退款。', cardId: 'a', heldAt: 7 };
+  const pause = { rule: 'score', text: '停用时 IP 评分 41，低于 60。换 IP 后自动恢复', canContinue: true, title: 'IP 评分 41，低于 60', notice: '继续使用后，如果账号被封，不补发、不退款。', cardId: 'a', heldAt: 7 };
   const body = document.body = new Element('body');
   Element.prototype.focus = () => {};
   const m = mount({ exclusiveAccounts: [plus(), pro()], pause });

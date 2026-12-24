@@ -300,7 +300,7 @@ func (v *SnapshotView) desktopNotices(s LocalSnapshot, now time.Time) []DesktopN
 			out = append(out, DesktopNotice{ID: "usage_identity_gap", Priority: NoticePriorityPaused, Tone: "warn", Icon: "alert-triangle", Text: "旧对话的用量无法归属。请在当前账号下新建对话。"})
 		case v.Pause != nil:
 			out = append(out, pauseNotice(v.Pause))
-		case s.OfflineWiped:
+		case s.awaitsServer():
 			out = append(out, DesktopNotice{ID: "offline_wiped", Priority: NoticePriorityPaused, Tone: "warn", Icon: "alert-triangle", Text: offlineWipedText(s)})
 		}
 		if n, ok := v.expiringNotice(s, now); ok {
