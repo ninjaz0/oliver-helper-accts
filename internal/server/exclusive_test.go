@@ -92,6 +92,11 @@ func TestExclusiveAuthorizationToAssignment(t *testing.T) {
 	exclusiveRequest(t, f, "POST", root, "", body, 401)
 	exclusiveRequest(t, f, "POST", root, "other", body, 403)
 	exclusiveRequest(t, f, "POST", root, session, map[string]any{"line": fakeProfile, "validDays": 1.5}, 400)
+	for _, days := range []int{-1, 0, 29} {
+		if e := exclusiveRequest(t, f, "POST", root, session, map[string]any{"line": fakeProfile, "validDays": days}, 400)["error"]; !strings.Contains(fmt.Sprint(e), "1 到 28") {
+			t.Fatal(days, e)
+		}
+	}
 	exclusiveRequest(t, f, "POST", root, session, map[string]any{"line": fakeProfile, "validDays": 28, "tenantId": "x"}, 400)
 	exclusiveRequest(t, f, "POST", root, session, map[string]any{"line": fakeProfile + "\n" + fakeProfile, "validDays": 28}, 400)
 	id := exclusiveRequest(t, f, "POST", root, session, body, 201)["id"].(string)

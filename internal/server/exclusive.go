@@ -68,16 +68,24 @@ func (s *Server) handleExclusiveAdd(w http.ResponseWriter, r *http.Request, a au
 		writeErr(w, http.StatusForbidden, "请通过 HTTPS 录入独享账号")
 		return
 	}
-	var body store.ExclusiveInput
+	var body struct {
+		store.ExclusiveInput
+		// Pages from before the field do not send it. That is not the same as 0.
+		ValidDays *int64 `json:"validDays"`
+	}
 	if !decodeStrictJSON(w, r, &body, "请检查录入字段和有效天数，每次只能提交一条记录") {
 		return
 	}
-	if body.ValidDays != 0 && body.ValidDays != store.DefaultServiceDays {
-		writeErr(w, http.StatusBadRequest, fmt.Sprintf("服务期固定为 %d 天", store.DefaultServiceDays))
-		return
+	in := body.ExclusiveInput
+	if body.ValidDays != nil {
+		if err := store.CheckServiceDays(*body.ValidDays); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		in.ValidDays = *body.ValidDays
 	}
 	guard := store.NewLoginGuard(a.session, store.Account{})
-	id, err := s.store.CreateExclusiveDraft(body, a.actor(), &guard)
+	id, err := s.store.CreateExclusiveDraft(in, a.actor(), &guard)
 	if err != nil {
 		writeStoreErr(w, err)
 		return

@@ -31,6 +31,13 @@ export function loginList(card, now = Date.now()) {
     : '<p class="field__hint">还没有电脑登录过这个账号。</p>';
 }
 
+export const fullDays = 28; // what the shop sells
+/** The days that were entered, or 0 if they are not possible. */
+export const enteredDays = (text) => (/^\d{1,2}$/.test(text.trim()) && Number(text) <= fullDays ? Number(text) : 0);
+export const daysError = `有效天数请填 1 到 ${fullDays} 的整数。`;
+export const daysField = (id, value = fullDays) => `<div class="field"><label class="field__label" for="${id}">有效天数</label>
+  <input class="input num" id="${id}" inputmode="numeric" autocomplete="off" value="${esc(value)}"></div>`;
+
 /** What changed in the form, or why it cannot be saved. */
 export function editPayload(card, values) {
   const body = {};
@@ -45,6 +52,10 @@ export function editPayload(card, values) {
     body.inboxUrl = values.inbox.trim();
   }
   if (values.plan && values.plan !== card.planType) body.plan = values.plan;
+  if (values.days !== undefined && values.days.trim() !== String(card.serviceDays)) {
+    body.validDays = enteredDays(values.days);
+    if (!body.validDays) return { problem: daysError };
+  }
   return !Object.keys(body).length && card.status !== 'fault' ? { problem: '没有要保存的修改。' } : { body };
 }
 
@@ -71,6 +82,7 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
         <div class="field"><label class="field__label" for="card-plan">套餐</label>
           <select class="select" id="card-plan" ${planFixed ? 'disabled' : ''}>${card.planType ? '' : '<option value="">未选择</option>'}
             ${[['plus', 'Plus'], ['pro', 'Pro']].map(([id, name]) => `<option value="${id}" ${card.planType === id ? 'selected' : ''}>${name}</option>`).join('')}</select></div>
+        ${card.tenantId ? '' : daysField('card-days', card.serviceDays)}
         ${card.status === 'fault' ? '<div class="banner banner--info"><div class="banner__body">保存后会清除异常。已经从用户那里换下来的账号，要换新密码才能重新入库。</div></div>' : ''}
         <div class="form-error" role="alert" id="card-error" hidden></div></form></div>`,
     '<button type="button" class="btn" id="card-close">关闭</button><button type="submit" form="card-edit" class="btn btn--primary" id="card-save">保存修改</button>',
@@ -84,7 +96,7 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
       if (save.disabled) return;
       const latest = find(card.id) || card;
       const { body, problem } = editPayload(latest, { password: $('#card-password').value, seed: $('#card-seed').value, inbox: $('#card-inbox').value,
-        clearInbox: !!$('#card-clear-inbox')?.checked, plan: planFixed ? '' : $('#card-plan').value });
+        clearInbox: !!$('#card-clear-inbox')?.checked, plan: planFixed ? '' : $('#card-plan').value, days: $('#card-days')?.value });
       if (problem) { fail(problem); return; }
       setBusy(save, true, '保存中…');
       setModalLocked(true);

@@ -2,7 +2,7 @@ import { api } from '../api.js';
 import { bindMethods, methodPicker } from './account-login.js';
 import { esc, setBusy } from '../format.js';
 import { exclusivePlan } from '../exclusive.js';
-import { createCardLogins } from './card-logins.js';
+import { createCardLogins, daysError, daysField, enteredDays, fullDays } from './card-logins.js';
 import { isUncertain, validTOTPSeed } from './flows.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -71,6 +71,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       <div class="field" data-signin-part="user"><label class="field__label" for="exclusive-plan">套餐</label>
         <select class="select" id="exclusive-plan"><option value="">请选择</option><option value="plus">Plus</option><option value="pro">Pro</option></select>
         ${snapshot().clientLogin === 'test' ? '<div class="field__hint">目前只有内测用户能领到这样的账号。</div>' : ''}</div>` : ''}
+      ${daysField('exclusive-days')}
       <div data-signin-part="server">${methodPicker()}</div>
       <div class="field__hint" role="status" id="exclusive-saved" hidden></div>
       ${errorBox}</form>`, `${cancel}<button type="submit" form="exclusive-form" class="btn btn--primary" id="exclusive-submit">保存并生成授权链接</button>`);
@@ -79,6 +80,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
     const err = $('#exclusive-error', form);
     const submit = $('#exclusive-submit');
     const plan = $('#exclusive-plan', form);
+    const days = $('#exclusive-days', form);
     const saved = $('#exclusive-saved', form);
     let method, methodAction, byUser = direct;
     const showSignin = () => {
@@ -165,9 +167,10 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       const entry = line.disabled
         ? { email: email.value.trim(), password: password.value, totpSecret: seed.value, inboxUrl: inbox.value.trim() }
         : parseLine(line.value);
-      const problem = entryError(entry);
+      const validDays = enteredDays(days.value);
+      const problem = entryError(entry) || (validDays ? '' : daysError);
       if (problem) { showError(err, problem); return; }
-      const data = line.disabled ? entry : { line: line.value };
+      const data = { ...(line.disabled ? entry : { line: line.value }), validDays };
       const targetEmail = entry.email;
       if (byUser) data.plan = plan.value;
       setBusy(submit, true, '正在保存…');
@@ -187,6 +190,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
         if (byUser) {
           if (form.isConnected) {
             for (const el of [line, email, password, seed, inbox]) el.value = '';
+            days.value = days.defaultValue;
             unlock();
             updatePreview();
             saved.textContent = `${targetEmail} 已入库。可以继续录入下一个。`;
@@ -268,7 +272,8 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
     let submitting = false;
     cancelBtn.onclick = closeModal;
     // Paid orders wait for the same cards. Say so before one is given away.
-    api.shopAdmin().then(({ overview }) => {
+    // They never get one with fewer days than the shop sells.
+    if (a.serviceDays >= fullDays) api.shopAdmin().then(({ overview }) => {
       const waiting = overview.waiting?.[a.planType] || 0;
       if (!waiting || !form.isConnected) return;
       const banner = $('#exclusive-queue', form);

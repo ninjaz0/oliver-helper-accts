@@ -24,7 +24,9 @@ var errExclusiveIdentity = fmt.Errorf("%w: 该账号已存在于独享账号中"
 const ExclusiveSampleTTL = 60
 
 const (
-	// DefaultServiceDays is how long a card serves its owner after delivery.
+	// DefaultServiceDays is how long a card serves its owner after delivery, and
+	// what the shop sells. An administrator can enter a card with fewer days left
+	// and assign it by hand, but the shop never delivers one, see stockSQL.
 	DefaultServiceDays = 28
 	// stockEndsAt marks a card whose service has not started. Maintenance
 	// treats it as live, and delivery replaces it with the real end.
@@ -47,12 +49,12 @@ type ExclusiveInput struct {
 func (ExclusiveInput) String() string   { return "[REDACTED ExclusiveInput]" }
 func (ExclusiveInput) GoString() string { return "[REDACTED ExclusiveInput]" }
 
-func (in *ExclusiveInput) validate(now int64) error {
+func (in *ExclusiveInput) validate() error {
 	if in.ValidDays == 0 {
 		in.ValidDays = DefaultServiceDays
 	}
-	if in.ValidDays < 1 || in.ValidDays > (253402300799-now)/86400 {
-		return fmt.Errorf("%w: 有效天数必须为正整数，到期年份不能超过 9999", ErrInvalid)
+	if err := CheckServiceDays(in.ValidDays); err != nil {
+		return err
 	}
 	if in.Line != "" {
 		// A single trailing line ending is common when copying a spreadsheet row.
@@ -83,6 +85,14 @@ func (in *ExclusiveInput) validate(now int64) error {
 	}
 	in.InboxURL, err = cleanInbox(in.InboxURL)
 	return err
+}
+
+// CheckServiceDays limits what an administrator can enter.
+func CheckServiceDays(days int64) error {
+	if days < 1 || days > DefaultServiceDays {
+		return fmt.Errorf("%w: 有效天数请填 1 到 %d 的整数", ErrInvalid, DefaultServiceDays)
+	}
+	return nil
 }
 
 func checkPassword(p string) error {
@@ -133,7 +143,7 @@ func (s *Store) CreateExclusiveDraft(in ExclusiveInput, actor string, guard *Log
 			return "", err
 		}
 	}
-	if err = in.validate(now); err != nil {
+	if err = in.validate(); err != nil {
 		return "", err
 	}
 	var exists bool
@@ -157,6 +167,7 @@ func (s *Store) CreateExclusiveDraft(in ExclusiveInput, actor string, guard *Log
 	if in.Plan != "" {
 		detail = "独享账号已入库，" + in.Plan + "，由用户首次登录时验证"
 	}
+	detail += fmt.Sprintf("，有效 %d 天", in.ValidDays)
 	if err = s.recordAuditTx(tx, "", actor, "exclusive.add", "exclusive", id, detail, now); err != nil {
 		return "", err
 	}

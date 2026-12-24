@@ -159,6 +159,15 @@ test('a card is assigned without a quota reading, and says who is waiting for on
   assert.match(ui.toasts.at(-1), /已分配给 demo/);
 });
 
+test('a card with fewer days takes nothing from the orders that wait', async (t) => {
+  const asked = t.mock.method(api, 'shopAdmin', async () => ({ overview: { waiting: { plus: 3 } } }));
+  const ui = assignmentDialog(t, { role: 'platform', tenants: [user], exclusiveAccounts: [{ ...ready, serviceDays: 20 }] }, snap => snap);
+  ui.open();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(asked.mock.callCount(), 0);
+  assert.match(ui.at('review').textContent, /服务 20 天/);
+});
+
 test('an ineligible user can be replaced while nobody owns the card', async (t) => {
   const calls = [];
   t.mock.method(api, 'shopAdmin', async () => { throw new APIError('不可用', 503); });
@@ -372,6 +381,9 @@ test('editing a card sends only what was typed', () => {
   assert.deepEqual(editPayload(card, { ...values, inbox: ' https://mail.example.test/r ' }).body, { inboxUrl: 'https://mail.example.test/r' });
   assert.deepEqual(editPayload(card, { ...values, inbox: 'https://mail.example.test/r', clearInbox: true }).body, { inboxUrl: '' });
   assert.match(editPayload(card, { ...values, seed: '123456' }).problem, /Base32/);
+  assert.match(editPayload(card, { ...values, days: '28' }).problem, /没有要保存的修改/);
+  assert.deepEqual(editPayload(card, { ...values, days: ' 20 ' }).body, { validDays: 20 });
+  for (const days of ['', '0', '29', '1.5', '-3', '1e1', '二十']) assert.match(editPayload(card, { ...values, days }).problem, /1 到 28/, days);
   assert.match(editPayload(card, { ...values, inbox: 'mail.example.test' }).problem, /https/);
 });
 
