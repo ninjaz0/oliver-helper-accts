@@ -1575,3 +1575,33 @@ test('IP overview drops the selected detail on a refused refresh', async () => {
   await page.waitForFunction(() => !document.querySelector('[data-ip-open]'));
   assert.equal(await page.locator('#workspace').evaluate(el => el.innerHTML.includes('192.0.2.1')), false);
 });
+
+test('IP polling preserves an open menu, the focused row and a selected address across regrouping', async () => {
+  await openIP();
+  const result = await page.evaluate(async () => {
+    const { api } = await import('/api.js');
+    const overview = await api.ipOverview({});
+    const row = document.querySelector('[data-ip-open]');
+    const menu = document.querySelector('#ip-list [popover]');
+    const button = document.querySelector('#ip-list [popovertarget]');
+    const address = document.querySelector('#ip-list .ip-mono');
+    api.ipOverview = async () => ({ ...overview, computers: [{ ...overview.computers[0], rules: [], ip: '192.0.2.2' }] });
+    const poll = async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await new Promise(resolve => setTimeout(resolve, 25));
+    };
+    button.click();
+    await poll();
+    const open = menu.matches(':popover-open');
+    menu.hidePopover();
+    getSelection().selectAllChildren(address);
+    await poll();
+    const selected = getSelection().toString();
+    getSelection().removeAllRanges();
+    row.focus();
+    await poll();
+    const focused = document.activeElement.dataset.ipOpen === 'd';
+    return [open, focused, selected, document.querySelector('#ip-list .ip-mono').textContent];
+  });
+  assert.deepEqual(result, [true, true, '192.0.2.1', '192.0.2.2']);
+});

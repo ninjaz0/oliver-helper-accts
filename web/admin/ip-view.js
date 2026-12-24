@@ -90,7 +90,7 @@ export function arrange(data) {
 export function passMenu(c, computers, { cls = 'btn btn--sm', at = 'row' } = {}) {
   const id = `ip-pass-${at}-${c.id || c.tenantId}`.replace(/[^\w-]/g, '_'), more = computers.filter(x => x.tenantId === c.tenantId).length > 1;
   const item = (days, text) => `<button type="button" role="menuitem" class="menu__item" data-ip-pass="${esc(c.tenantId)}" data-days="${days}" data-who="${esc(c.tenant)}"><span>${text}</span></button>`;
-  return `<span class="menu-anchor" data-key="${esc(id)}-at"><button type="button" class="${cls}" popovertarget="${esc(id)}" aria-haspopup="menu">放行</button>
+  return `<span class="menu-anchor" data-key="${esc(id)}-at"><button type="button" class="${cls}" data-pass-tenant="${esc(c.tenantId)}" popovertarget="${esc(id)}" aria-haspopup="menu">放行</button>
     <span class="menu" id="${esc(id)}" popover role="menu" aria-label="放行多久">${more ? `<span class="menu__head">${esc(c.tenant)}的所有电脑</span>` : ''}${item(1, '1 天')}${item(7, '7 天')}${item(0, '一直')}</span></span>`;
 }
 export const unpass = (c, cls = 'btn btn--sm') => `<button type="button" class="${cls}" data-ip-unpass="${esc(c.tenantId)}" data-who="${esc(c.tenant)}">取消放行</button>`;

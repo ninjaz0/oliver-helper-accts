@@ -311,12 +311,12 @@ const overview = createOverview({ checks: exclusive.checks, workspace: () => $('
 // A session opened with the management key has no two-step codes.
 setVerifyHandler(createVerifier(() => !state.snap?.selfTenantId));
 const egress = createEgressAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, refreshState });
-const ip = createIPAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, egress, onHead: pageHead, redraw: renderAll, openModal, closeModal, dialogs, runRow, toast });
+const ip = createIPAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, egress, preserveView, onHead: pageHead, redraw: renderAll, openModal, closeModal, dialogs, runRow, toast });
 /** A page below another one has a title of its own and a way back. */
 function pageHead(title, back, { mono = false, actions = '' } = {}) {
   const button = $('#page-back'), slot = $('#page-actions');
   if (back !== undefined || !title) $('#page-back-text').textContent = back || '';
-  if (title || back) $('#page-title').textContent = title;
+  if ((title || back) && $('#page-title').textContent !== title) $('#page-title').textContent = title;
   $('#page-title').classList.toggle('ip-mono', mono);
   button.hidden = !title;
   $('#btn-refresh').hidden = !!actions; // such a page has one of its own
@@ -910,7 +910,7 @@ function drawPage() {
   };
   const [title, ctaLabel] = metaMap[state.tab] || metaMap.overview;
   if (state.tab !== 'overview') {
-    $('#page-title').textContent = title;
+    if (state.tab !== 'egress' || !$('#ip-address, #exit-rows')) $('#page-title').textContent = title;
     $('#page-about').textContent = '';
     $('#all-done').hidden = true;
   }

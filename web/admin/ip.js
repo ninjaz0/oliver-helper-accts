@@ -8,7 +8,7 @@ import { addressHTML, arrange, beijing, detailHTML, footHTML, headHTML, listHTML
 
 const EVERY = 5000, TIMEOUT = 8000;
 
-export function createIPAdmin({ workspace, snapshot, egress, onHead, redraw, openModal, closeModal, dialogs, runRow, toast }) {
+export function createIPAdmin({ workspace, snapshot, egress, preserveView, onHead, redraw, openModal, closeModal, dialogs, runRow, toast }) {
   const $ = (sel) => document.querySelector(sel);
   const wide = window.matchMedia('(min-width: 1240px)');
   let view = { name: 'list' }, data, sorted, failed = '', chosen = '', timer, reading, y = 0, address, active = false;
@@ -28,13 +28,17 @@ export function createIPAdmin({ workspace, snapshot, egress, onHead, redraw, ope
       try {
         const got = await api.ipOverview({ poll }, { signal: mine.controller.signal, timeoutMs: TIMEOUT });
         if (mine !== reading) return;
+        // Keep the displayed list and its action targets together during interaction.
+        const selection = document.getSelection();
+        if (poll && data && !got.problem && (workspace.querySelector('.menu:popover-open, [data-busy]') ||
+            !selection.isCollapsed && workspace.contains(selection.anchorNode))) return;
         data = got; sorted = arrange(got); failed = '';
       } catch (err) {
         if (mine !== reading || err.status === 401) return;
         failed = err.message || '读取失败';
         if (err.status === 403) data = sorted = undefined;
       } finally {
-        if (mine === reading) { reading = undefined; if (alive()) paint(); }
+        if (mine === reading) { reading = undefined; if (alive()) preserveView(paint); }
       }
     })();
     return mine.done;
