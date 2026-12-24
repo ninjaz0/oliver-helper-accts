@@ -6,7 +6,7 @@ export class APIError extends Error {
     super(message || '请求失败');
     this.name = 'APIError';
     this.status = status;
-    for (const key of ['reason', 'flow', 'code', 'impact', 'imported', 'failed', 'details', 'currentStatus', 'challenge', 'bits']) {
+    for (const key of ['reason', 'flow', 'code', 'impact', 'imported', 'failed', 'details', 'currentStatus', 'challenge', 'bits', 'computers']) {
       if (data && Object.hasOwn(data, key)) this[key] = data[key];
     }
   }
@@ -310,6 +310,18 @@ export const api = {
   egressCurrent: (params, opts) => request('GET', `/api/admin/egress/current${query(params)}`, undefined, opts),
   egressHistory: (params, opts) => request('GET', `/api/admin/egress/history${query(params)}`, undefined, opts),
   egressViews: (opts) => request('GET', '/api/admin/egress/views', undefined, opts),
+  ipOverview: (params, opts) => request('GET', `/api/admin/ip/overview${query(params)}`, undefined, opts),
+  ipChanges: (params, opts) => request('GET', `/api/admin/ip/changes${query(params)}`, undefined, opts),
+  ipAddress: (ip, opts) => request('GET', `/api/admin/ip/address${query({ ip })}`, undefined, opts),
+  ipRaw: (id, opts) => request('GET', `/api/admin/ip/raw${query({ id })}`, undefined, opts),
+  ipLookup: (ip, opts) => request('POST', '/api/admin/ip/lookup', { ip }, { timeoutMs: 45000, ...opts }),
+  ipPreview: (rules, opts) => request('POST', '/api/admin/ip/rules/preview', rules, opts),
+  ipSaveRules: (rules, confirm, opts) => request('PUT', '/api/admin/ip/rules', { ...rules, confirm }, opts),
+  ipConfirm: (deviceIds, opts) => request('POST', '/api/admin/ip/confirm', { deviceIds }, opts),
+  ipPass: (tenantId, days, opts) => request('PUT', `/api/admin/ip/passes/${encodeURIComponent(tenantId)}`, { days }, opts),
+  ipUnpass: (tenantId, opts) => request('DELETE', `/api/admin/ip/passes/${encodeURIComponent(tenantId)}`, undefined, opts),
+  // A customer goes on with an address of a low score, see docs/ip-quality.
+  ipContinue: (input, opts) => request('POST', '/api/ip/continue', input, opts),
 };
 
 // One manager per independent request stream. Identity matters even for A → B → A.

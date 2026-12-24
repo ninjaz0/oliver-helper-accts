@@ -33,10 +33,19 @@ export function productPayload(v, current) {
     listed: v.listed, sort, keepOldPrice: !!current && price > current.price && v.keepOldPrice };
 }
 
+const moment = sec => esc(fmtDateTime(new Date(sec * 1000).toISOString()).slice(5));
+/** Why an account that was closed is not covered: what the user confirmed, and did after that. */
+export function exclusionHTML(x) {
+  if (!x) return '';
+  const line = (name, value) => `<div><dt>${name}</dt><dd>${value}</dd></div>`;
+  return `<section class="shop-out"><strong><span class="dot ${x.liftedAt ? 'dot--offline' : 'dot--revoked'}"></span>${x.liftedAt ? `${moment(x.liftedAt)} 改为按售后处理` : '被封，不在质保内'}</strong><dl class="shop-sum">${line('被封', moment(x.closedAt))}${line('确认继续使用', `${moment(x.waivedAt)}，${esc(x.device)}`)}
+    ${line('确认时', [x.waivedIp && `<span class="mono">${esc(x.waivedIp)}</span>`, `${esc(x.waivedScore)} 分`].filter(Boolean).join('，'))}${line('低分使用', `${moment(x.usedFrom)} 到 ${moment(x.usedTo)}，<span class="mono">${esc(x.usedIp)}</span>，${esc(x.usedScore)} 分`)}${line('当时的提示', esc(x.notice))}</dl></section>`;
+}
+
 /** What an administrator can do with an order now. */
 export function orderActions(o) {
   // A request stays open when the order ends, somebody still waits for it.
-  const answer = o.help ? ['answer'] : [];
+  const answer = [...(o.excluded && o.status === 'active' ? ['cover'] : []), ...(o.help ? ['answer'] : [])];
   if (o.status === 'queued') return o.effect === 'manual' ? ['complete', 'cancel'] : ['cancel'];
   if (forCard(o) && (o.status === 'active' || o.status === 'aftersale')) return [...answer, ...(o.reissue ? [] : ['reissue']), 'refund'];
   return answer;
@@ -44,6 +53,7 @@ export function orderActions(o) {
 
 const actionText = {
   answer: ['回复申请', '已回复', '只回复用户并结束这次售后申请，不更换账号，也不退款。补发或退款会自动结束申请。'],
+  cover: ['按售后处理', '已转入售后', '从账号被封时起暂停计时，用户可以等补发或退款。'],
   complete: ['标记完成', '已完成', '确认人工服务已经处理完毕。'],
   cancel: ['取消并退款', '订单已取消，金额已退回余额', '付款金额全额退回用户余额。'],
   reissue: ['补发新卡', '已转入补发', '收回当前的卡，按剩余时间补发一张新卡。没有库存时排在队首。'],
@@ -152,7 +162,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
   const actions = (main, more = '') => `<td><div class="row-actions">${main}${more}</div></td>`;
   const orderRow = o => `<tr data-key="${esc(o.id)}"><td><div class="cell-main">${esc(o.tenantName)}</div><div class="cell-sub">${esc([o.groupName, fmtDateTime(o.paidAt)].filter(Boolean).join('，'))}</div></td>
     <td>${esc(o.name)}${o.cardEmail ? `<div class="cell-sub">${esc(o.cardEmail)}</div>` : ''}</td>
-    <td><span class="${['danger', 'warn'].includes(orderStatus(o)[1]) || o.help ? 'is-warn' : ''}">${esc(o.help ? '申请售后' : orderStatus(o)[0].replace(' · ', '，'))}</span><div class="cell-sub">${o.help ? esc(o.help) : o.endsAt ? esc(fmtDateTime(o.endsAt)) + ' 到期' : o.renewsAt ? esc(fmtDateTime(o.renewsAt)) + ' 换新账号' : ''}${o.autoReissues ? `，自动补发 ${o.autoReissues} 次` : ''}</div></td>
+    <td><span class="${['danger', 'warn'].includes(orderStatus(o)[1]) || o.help || o.excluded ? 'is-warn' : ''}">${esc(o.help ? '申请售后' : o.excluded ? '被封，不在质保内' : orderStatus(o)[0].replace(' · ', '，'))}</span><div class="cell-sub">${o.help ? esc(o.help) : o.endsAt ? esc(fmtDateTime(o.endsAt)) + ' 到期' : o.renewsAt ? esc(fmtDateTime(o.renewsAt)) + ' 换新账号' : ''}${o.autoReissues ? `，自动补发 ${o.autoReissues} 次` : ''}</div></td>
     <td class="num">${yuan(o.cash + o.bonus)}${o.refundedCash + o.refundedBonus ? `<div class="cell-sub">已退回余额 ${yuan(o.refundedCash + o.refundedBonus)}</div>` : ''}</td>${actions(button(`data-order="${esc(o.id)}"`, '处理', o.help ? 'btn--primary' : ''))}</tr>`;
   const topupRow = t => `<tr data-key="${esc(t.no)}"><td><div class="cell-main">${esc(t.tenantName)}</div><div class="cell-sub">${esc(fmtDateTime(t.createdAt))}</div></td><td class="num">${yuan(t.amount)}</td>
     <td>${esc((topupNames[t.status] || ['待核对'])[0])}${t.purchase ? `<div class="cell-sub">${esc(purchaseNote(t))}</div>` : ''}${t.problem ? `<div class="is-wrong">${esc(t.problem)}</div>` : ''}</td>
@@ -324,17 +334,17 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     }
     if (!loading?.isConnected) return;
     const actions = orderActions(o), renewal = detail.refund?.parts.find(x => x.cancelled);
-    openModal('订单 · ' + o.name, `<dl class="shop-sum"><div><dt>订单号</dt><dd class="mono">${esc(o.id)}</dd></div><div><dt>用户</dt><dd>${esc(o.tenantName)}</dd></div><div><dt>状态</dt><dd>${badge(orderStatus(o))}</dd></div>
+    openModal('订单 · ' + o.name, `${exclusionHTML(detail.exclusion)}<dl class="shop-sum"><div><dt>订单号</dt><dd class="mono">${esc(o.id)}</dd></div><div><dt>用户</dt><dd>${esc(o.tenantName)}</dd></div><div><dt>状态</dt><dd>${badge(orderStatus(o))}</dd></div>
         <div><dt>实付</dt><dd>${yuan(o.cash)} 充值余额 + ${yuan(o.bonus)} 返利余额</dd></div>${detail.refund ? `<div><dt>现在退款，退回余额</dt><dd>${yuan(detail.refund.cash)} + ${yuan(detail.refund.bonus)}</dd></div>` : ''}
         ${o.cardEmail ? `<div><dt>账号</dt><dd>${esc(o.cardEmail)}</dd></div>` : ''}${o.endsAt ? `<div><dt>到期</dt><dd>${esc(fmtDateTime(o.endsAt))}</dd></div>` : ''}
         ${o.parentId ? `<div><dt>续费自</dt><dd class="mono">${esc(o.parentId)}</dd></div>` : ''}${o.renewalId ? `<div><dt>续费单</dt><dd class="mono">${esc(o.renewalId)}</dd></div>` : ''}</dl>
       <h3 class="field__label">处理记录</h3><ul class="shop-events">${detail.events.map(e => `<li><span class="num muted">${esc(fmtDateTime(e.at))}</span> ${esc(e.status === 'queued' ? '等待交付' : orderStatus({ ...o, status: e.status, reissue: false })[0])}
         ${e.note ? ` · ${esc(e.note)}` : ''}</li>`).join('')}</ul>`,
-    '<button type="button" class="btn" data-modal-cancel>关闭</button>' + actions.map(a => `<button type="button" class="btn ${a === 'complete' || a === 'reissue' || a === 'answer' ? 'btn--primary' : 'btn--ghost-danger'}" data-order-action="${a}">${actionText[a][0]}</button>`).join(''));
+    '<button type="button" class="btn" data-modal-cancel>关闭</button>' + actions.map(a => `<button type="button" class="btn ${a === 'cover' ? '' : a === 'complete' || a === 'reissue' || a === 'answer' ? 'btn--primary' : 'btn--ghost-danger'}" data-order-action="${a}">${actionText[a][0]}</button>`).join(''));
     for (const btn of document.querySelectorAll('[data-order-action]')) btn.onclick = () => {
       const act = btn.dataset.orderAction, [name, done, text] = actionText[act];
-      edit(name + ' · ' + o.tenantName, `<p>${esc(text)}${act === 'refund' && detail.refund ? ` 预计退回 ${yuan(detail.refund.cash + detail.refund.bonus)}${renewal ? `，其中取消续费退回 ${yuan(renewal.cash + renewal.bonus)}` : ''}。` : ''}</p>${field('o-note', act === 'answer' ? '回复内容' : '处理说明', input('o-note', '', 'maxlength="200"'), act === 'answer' ? '用户会看到' : '记录在订单里')}`, {
-        confirm: name, danger: act === 'refund' || act === 'cancel', message: done, build: form => ({ note: value(form, 'o-note').trim(), ...(act === 'answer' && { helpNo: o.helpNo }), ...(act === 'reissue' && { cardId: o.cardId }) }),
+      edit(name + ' · ' + o.tenantName, `<p>${esc(text)}${act === 'refund' && detail.refund ? ` 预计退回 ${yuan(detail.refund.cash + detail.refund.bonus)}${renewal ? `，其中取消续费退回 ${yuan(renewal.cash + renewal.bonus)}` : ''}。` : ''}</p>${act === 'cover' ? '' : field('o-note', act === 'answer' ? '回复内容' : '处理说明', input('o-note', '', 'maxlength="200"'), act === 'answer' ? '用户会看到' : '记录在订单里')}`, {
+        confirm: name, danger: act === 'refund' || act === 'cancel', message: done, build: form => act === 'cover' ? {} : ({ note: value(form, 'o-note').trim(), ...(act === 'answer' && { helpNo: o.helpNo }), ...(act === 'reissue' && { cardId: o.cardId }) }),
         send: body => api.shopChange('POST', `/orders/${encodeURIComponent(o.id)}/${act}`, body),
       });
     };

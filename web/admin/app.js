@@ -10,6 +10,7 @@ import { createBudgetAdmin } from './budgets.js';
 import { createDeletionAdmin } from './account-deletion.js';
 import { migrationWarnings, preserveHiddenSettings, validateTenant, initialUserKind, tenantFields, tenantModePayload, userModeLabel } from './tenants.js';
 import { createEgressAdmin } from './egress.js';
+import { createIPAdmin } from './ip.js';
 import { createClientUpdates } from './client-updates.js';
 import { createExclusiveAdmin } from './exclusive.js';
 import { accountDetail, accountItems, accountList, accountStates, chooseAccounts } from './accounts.js';
@@ -309,6 +310,20 @@ const overview = createOverview({ checks: exclusive.checks, workspace: () => $('
 // A session opened with the management key has no two-step codes.
 setVerifyHandler(createVerifier(() => !state.snap?.selfTenantId));
 const egress = createEgressAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, refreshState });
+const ip = createIPAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, egress, onHead: pageHead, redraw: renderAll, openModal, closeModal, setModalLocked, runRow, toast });
+/** A page below another one has a title of its own and a way back. */
+function pageHead(title, back, { mono = false, actions = '' } = {}) {
+  const button = $('#page-back'), slot = $('#page-actions');
+  if (back) $('#page-back-text').textContent = back;
+  if (title || back) $('#page-title').textContent = title;
+  $('#page-title').classList.toggle('ip-mono', mono);
+  button.hidden = !title;
+  $('#btn-refresh').hidden = !!actions; // such a page has one of its own
+  if (title) $('#sub-nav').hidden = true;
+  if (slot.shown !== actions) { slot.innerHTML = actions; slot.shown = actions; }
+}
+$('#page-back').onclick = () => ip.back();
+$('#page-actions').onclick = (e) => { const btn = e.target.closest('[data-ip-lookup]'); if (btn) ip.lookup(btn); };
 const clientUpdates = createClientUpdates({ workspace: $('#workspace'), openModal, closeModal, setModalLocked, toast });
 const budgets = createBudgetAdmin({
   workspace: $('#workspace'), openModal, closeModal, setModalLocked, preserveView, dialogs, toast, refreshState, openConfirmDialog, clock,
@@ -336,6 +351,7 @@ function resetWorkspace() {
   $('#deletion-alert').hidden = true;
   $('#deletion-alert-text').textContent = '';
   budgets.reset();
+  ip.reset();
   egress.reset();
   clientUpdates.close();
   shopAdmin.reset();
@@ -580,6 +596,7 @@ $('#btn-refresh').addEventListener('click', async () => {
   if (state.tab === 'usage') loadUsage({ quota: true });
   if (state.tab === 'audit' && state.auditSubTab === 'views') loadExitViews();
   egress.refresh();
+  ip.refresh();
   if (state.tab === 'shop') shopAdmin.reload();
   overview.reload();
   if (state.tab === 'updates') clientUpdates.reload();
@@ -602,7 +619,8 @@ const AUDIT_ACTIONS = {
   'client_update.test': '推送客户端测试版', 'client_update.all': '客户端转为正式版', 'client_update.hold': '暂停推送客户端',
   'tenant.insider': '修改内测用户',
   'egress.view_list': '查看设备列表的出口 IP', 'egress.view_current': '查看用户的当前出口 IP',
-  'egress.view_history': '查看出口 IP 历史',
+  'egress.view_history': '查看出口 IP 历史', 'egress.view_overview': '查看 IP 观测', 'egress.view_address': '查看 IP 详情',
+  'ip.rules': '修改 IP 规则', 'ip.confirm': '确认停用', 'ip.pass': '放行 IP 规则', 'ip.unpass': '取消放行', 'ip.continue': '低分继续使用', 'shop.cover': '改为按售后处理',
   'shop.order': '下单', 'shop.cancel': '取消订单', 'shop.complete': '完成人工服务', 'shop.reissue': '补发独享账号', 'shop.answer': '回复售后申请', 'shop.refund': '订单退款',
   'shop.product_add': '新建商品', 'shop.product_update': '修改商品', 'shop.settings': '修改商店设置', 'shop.auto_reissue': '自动补发开关',
   'wallet.adjust': '调整余额', 'wallet.topup_refund': '充值退款', 'wallet.topup_refund_result': '确认退款结果',
@@ -680,7 +698,7 @@ $('#sidebar-nav').addEventListener('click', (e) => {
 // Pages that belong together share one entry in the navigation.
 const families = {
   pools: [['pools', '号池'], ['swaps', '换号申请'], ['budgets', '个人额度']],
-  devices: [['devices', '电脑'], ['grants', '授权'], ['egress', '出口 IP'], ['updates', '客户端更新']],
+  devices: [['devices', '电脑'], ['grants', '授权'], ['egress', 'IP 观测'], ['updates', '客户端更新']],
   audit: [['audit', '操作记录'], ['errors', '错误与反馈']],
 };
 $('#sub-nav').addEventListener('click', (e) => {
@@ -860,6 +878,8 @@ function drawPage() {
   const pendingSwaps = snap.summary.pendingSwapRequests || 0;
   swapEl.textContent = String(pendingSwaps);
   swapEl.hidden = !(pendingSwaps > 0);
+  $('#nav-ip-count').textContent = String(snap.ipAttention || 0);
+  $('#nav-ip-count').hidden = !snap.ipAttention;
 
   // Topbar title & primary action
   const metaMap = {
@@ -902,6 +922,7 @@ function drawPage() {
   if (state.tab !== 'overview') overview.render(false);
   if (state.tab !== 'budgets') budgets.reset();
   if (state.tab !== 'shop') shopAdmin.close();
+  if (state.tab !== 'egress') ip.leave();
   if (state.tab !== 'devices' && state.tab !== 'egress') egress.close();
   if (state.tab !== 'updates') clientUpdates.close();
   if (state.tab !== 'audit' || !isPlatform) clearExitViews();
@@ -924,7 +945,7 @@ function drawPage() {
       if (isPlatform) egress.list(snap);
       break;
     case 'egress':
-      egress.user(snap);
+      ip.show();
       break;
     case 'updates':
       clientUpdates.show();
@@ -2954,6 +2975,8 @@ $('#workspace').addEventListener('click', async (e) => {
   const snap = state.snap;
   if (!snap) return;
 
+  if (ip.click(e)) return;
+
   const page = e.target.closest('[data-deletion-offset], [data-deletion-filter]');
   if (page) {
     if (page.dataset.deletionFilter) state.deletionAttentionOnly = page.dataset.deletionFilter === 'attention';
@@ -3060,7 +3083,7 @@ $('#workspace').addEventListener('click', async (e) => {
 
   const exitUser = e.target.closest('[data-exit-user]');
   if (exitUser) {
-    egress.choose(exitUser.dataset.exitUser);
+    ip.user(exitUser.dataset.exitUser);
     state.tab = 'egress';
     renderAll();
     return;

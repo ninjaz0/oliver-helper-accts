@@ -47,7 +47,8 @@ type ipEnv struct {
 	devs  map[string]*ipDev
 	users int
 	geo   string
-	path  string
+	path  string // of the address database
+	main  string // of the other one
 }
 
 type ipDev struct {
@@ -93,7 +94,8 @@ func newIPEnv(t *testing.T) *ipEnv {
 	e.src = &fakeIPSource{score: map[string]int{}, iso: map[string]string{}, now: e.now}
 	v, err := vault.New(make([]byte, 32))
 	e.must(err)
-	e.st, err = store.Open(filepath.Join(t.TempDir(), "accts.db"), v)
+	e.main = filepath.Join(t.TempDir(), "accts.db")
+	e.st, err = store.Open(e.main, v)
 	e.must(err)
 	t.Cleanup(func() { e.st.Close() })
 	e.st.SetClock(e.now)

@@ -504,7 +504,11 @@ func (s *Store) SetIPRules(in IPRules, confirmed []string, actor string) (IPRule
 		return was, nil, err
 	}
 	stage := map[string]string{IPOff: "关", IPObserve: "只观察", IPPause: "自动停用"}
-	if err = s.recordAuditTx(tx, "", actor, "ip.rules", "ip_rules", "", fmt.Sprintf("地区 %s（%s），评分低于 %d %s", stage[next.Region], strings.Join(next.Countries, " "), next.Line, stage[next.Score]), now); err != nil {
+	names := make([]string, len(next.Countries))
+	for n, iso := range next.Countries {
+		names[n] = IPCountryName(iso, "")
+	}
+	if err = s.recordAuditTx(tx, "", actor, "ip.rules", "ip_rules", "", fmt.Sprintf("地区 %s（%s），评分低于 %d %s", stage[next.Region], strings.Join(names, "、"), next.Line, stage[next.Score]), now); err != nil {
 		return was, nil, err
 	}
 	return next, free, tx.Commit()

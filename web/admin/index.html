@@ -155,6 +155,7 @@
         <button type="button" class="nav__item" data-tab="devices" data-platform-only="true">
           <svg class="icon"><use href="#i-laptop"></use></svg>
           <span>电脑</span>
+          <span class="nav__alert" id="nav-ip-count" hidden>0</span>
         </button>
         <button type="button" class="nav__item" data-tab="usage" data-platform-only="true">
           <svg class="icon"><use href="#i-usage"></use></svg>
@@ -179,12 +180,14 @@
           <svg class="icon"><use href="#i-menu"></use></svg>
         </button>
         <div class="topbar__left">
+          <button type="button" class="page-back" id="page-back" hidden><svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg><span id="page-back-text"></span></button>
           <div class="topbar__about" id="page-about"></div>
           <div class="topbar__line"><h1 class="topbar__heading" id="page-title" tabindex="-1">总览</h1>
             <span class="all-done" id="all-done" aria-hidden="true" hidden><svg class="icon"><use href="#i-check"></use></svg></span></div>
           <span class="sr-only" id="page-meta"></span>
         </div>
         <div class="topbar__actions">
+          <span class="page-actions" id="page-actions"></span>
           <button type="button" class="btn btn--icon" id="btn-refresh" aria-label="刷新"><svg class="icon"><use href="#i-refresh"></use></svg></button>
           <button type="button" class="btn btn--primary" id="btn-primary-cta">
             <svg class="icon"><use href="#i-plus"></use></svg>

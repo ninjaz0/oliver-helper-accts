@@ -76,6 +76,7 @@
 .due .btn { margin-top: 20px; }
 .due__days ~ .btn, .due__days ~ .due__text { margin-top: 0; }
 .due--wrong { background: var(--danger-container); }
+.portal-shell .due--paused { background: color-mix(in srgb, var(--meter-warn) 14%, var(--surface-1)); --btn: var(--surface-1); --btn-ring: var(--ring-card); }
 .due--pools .due__title { margin-bottom: 10px; }
 .due__pool { display: flex; justify-content: space-between; gap: 16px; padding-block: 12px; border-top: 1px solid var(--border); }
 .due__pool strong { font-weight: 600; white-space: nowrap; }
