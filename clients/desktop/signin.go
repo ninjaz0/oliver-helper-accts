@@ -225,7 +225,11 @@ func (c *signinController) stop() {
 		case <-time.After(5 * time.Second):
 		}
 	}
-	c.set(func(s *signinState) { *s = signinState{} })
+	c.set(func(s *signinState) {
+		if c.done == done { // or somebody has begun another one meanwhile
+			*s = signinState{}
+		}
+	})
 }
 
 func (c *signinController) show() {

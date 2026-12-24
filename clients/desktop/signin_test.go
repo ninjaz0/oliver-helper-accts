@@ -835,6 +835,29 @@ func TestSigninStopsWhilePaused(t *testing.T) {
 	})
 }
 
+// The window closes by itself after the pause. Somebody who signs in again right
+// then, while the app comes to the front, keeps the new sign-in.
+func TestSigninAgainAfterThePause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newSigninFixture(t)
+		f.window.page = `{"url":"https://auth.openai.com/log-in","state":"complete","fields":[{"type":"email","name":"email"}],"buttons":[{"tag":"button","type":"submit","text":"继续"}]}`
+		f.ended = func() { time.Sleep(50 * time.Millisecond) }
+		f.begin()
+		f.wait("window")
+		f.core.pause(pausedText)
+		f.eventually("does not say why", func() bool { return f.current().Show == signin.ShowPause })
+		f.core.pause("")
+		f.eventually("still says so", func() bool { return !f.running() })
+		if err := f.start("card"); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(200 * time.Millisecond)
+		if s := f.current(); !f.running() || s.ID != "card" || s.Phase != "preparing" {
+			t.Fatalf("%+v", s)
+		}
+	})
+}
+
 // OpenAI has agreed, or is asked to. The login is stored, but not used.
 func TestSigninEndsProperlyWhilePaused(t *testing.T) {
 	for name, page := range map[string]string{
