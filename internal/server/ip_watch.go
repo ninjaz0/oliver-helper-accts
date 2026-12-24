@@ -592,7 +592,7 @@ func (s *Server) applyIP(j ipJudge, computers map[string]*ipComputer, blocked ma
 			if err := s.noteIPHit(c, rule, ready); err != nil {
 				return err
 			}
-			if waived && c.eligible() && c.Score.Fresh && c.Score.Now == ipwatch.Hit && j.rules.Score == store.IPPause &&
+			if waived && c.Seen.Unix() > c.WaivedAt && c.eligible() && c.Score.Fresh && c.Score.Now == ipwatch.Hit && j.rules.Score == store.IPPause &&
 				c.CardID != "" && c.Local == "installed" && !c.OwnLogin && len(c.Holds) == 0 {
 				// An address alone says nothing about which card was in use.
 				// Any break in the evidence, including a restart, starts over.

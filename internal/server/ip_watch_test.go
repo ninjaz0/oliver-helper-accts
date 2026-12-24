@@ -1313,3 +1313,22 @@ func TestIPAgentFieldsDoNotEchoAddress(t *testing.T) {
 		t.Fatal("customer response echoed the address")
 	}
 }
+
+func TestIPUseStartsWithFirstSampleAfterChoice(t *testing.T) {
+	e := newIPEnv(t)
+	d := e.computer("one")
+	e.src.score[ipUS] = 18
+	e.rules(store.IPObserve, store.IPPause)
+	e.run(6 * time.Minute)
+	e.clock.Add(2000) // the click falls between two sample rounds
+	e.goOn(d)
+	e.look() // the click wakes the watcher immediately
+	e.run(5 * time.Minute)
+	if e.uses() != 0 {
+		t.Fatal("the old sample counted")
+	}
+	e.run(time.Minute)
+	if e.uses() != 1 {
+		t.Fatal("the old sample prevented all subsequent evidence")
+	}
+}
