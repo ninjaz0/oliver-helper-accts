@@ -3,10 +3,13 @@ package server
 import (
 	"context"
 	"crypto/sha256"
+	"log"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
+	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
@@ -53,6 +56,19 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 	fail := func() (*hub.ServerMessage, bool) {
 		return &hub.ServerMessage{Type: "error", ReqID: msg.ReqID, Error: "请求与当前连接或授权不匹配"}, true
 	}
+	// A client takes an error for the end of its grant: it closes ChatGPT and
+	// puts the own login back. A database that fails has not decided anything, so
+	// the connection ends instead, and the client asks again on the next one.
+	refuse := func(err error) (*hub.ServerMessage, bool) {
+		if store.IsRefusal(err) {
+			return fail()
+		}
+		if ctx.Err() == nil {
+			s.errors.Record(ctx, "error", "agent_gateway", "核对授权失败: "+err.Error(), map[string]string{"deviceId": dev.ID, "tenantId": dev.TenantID})
+			log.Printf("agent %s %s: %s", dev.ID, msg.Type, oauth.SanitizeError(err))
+		}
+		return nil, false
+	}
 	if msg.Type == "sync_upload" || msg.Type == "rt_upload" {
 		if !validReason(msg.Reason) {
 			return fail()
@@ -65,7 +81,10 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 		}
 		if msg.DeviceSeq != 0 && msg.DeviceSeq != session.Seq {
 			d, err := s.store.DispatchState(dev.ID)
-			if err != nil || msg.DeviceSeq != d.Seq {
+			if err != nil {
+				return refuse(err)
+			}
+			if msg.DeviceSeq != d.Seq {
 				return fail()
 			}
 		}
@@ -97,7 +116,7 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 		}
 		stream.budgetResumeID = msg.BudgetResumeID
 		if err := s.store.BudgetCapability(dev.ID, msg.BudgetCapable); err != nil {
-			return fail()
+			return refuse(err)
 		}
 		if msg.Intent == "replace" {
 			if !s.hub.TakeChange(dev.ID, dev.TenantID, stream.id, msg) {
@@ -151,15 +170,15 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 	v, err := s.store.CheckContact(dev.ID, contact)
 	if err != nil {
 		s.hub.Deactivate(dev.ID, stream.id)
-		return fail()
+		return refuse(err)
 	}
 	if stream.budgetResumeID != "" && v.Decision == "active" && (v.Mode != store.GrantShare || !s.store.CanResumeBudget(dev.TenantID, dev.ID, stream.budgetResumeID)) {
 		return fail()
 	}
 	verifyBy := store.FormatTime(v.VerifyBy)
 	reply := hub.ServerMessage{VerifyBy: &verifyBy, Type: kind, ReqID: msg.ReqID, Decision: v.Decision, DeviceID: dev.ID, TenantID: dev.TenantID, GrantID: v.GrantID, AccountID: v.AccountID, Mode: v.Mode, DeviceSeq: v.Seq, Generation: v.Generation, ServerTime: v.ServerTime.UTC().Format(streamTime), EndsAt: store.FormatTime(v.EndsAt)}
-	if v.OwnLogin && !v.IPPaused {
-		reply.GraceSeconds = ownLoginGrace
+	if v.Decision == "active" {
+		reply.GraceSeconds = s.graceFor(dev, v)
 	}
 	switch kind {
 	case "verify_result":
@@ -202,6 +221,33 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 		}
 	}
 	return &reply, true
+}
+
+// graceFor returns for how many seconds a computer may go on without contact.
+// Clients take two minutes at least and a day at most. A computer that sleeps,
+// changes its network or updates its client loses contact for longer than that,
+// and then has to close ChatGPT although its grant is as good as before.
+//
+// This only covers silence. EndsAt still ends a confirmation on time, also for a
+// usage check and a paused address, and whatever changes while the computer is
+// connected takes effect at once.
+func (s *Server) graceFor(dev store.Device, v store.Verdict) int64 {
+	switch {
+	case v.IPPaused:
+		return 0
+	case v.OwnLogin:
+		return ownLoginGrace
+	case v.Mode != store.GrantShare || v.Rental:
+		// Whoever gets the account next expects to have it alone, and it is free
+		// again as soon as the grant is revoked, not when this computer hears it.
+		return 0
+	}
+	grace := int64(s.contactGrace / time.Second)
+	if left, limited := s.updateLeft(dev); limited {
+		// Silence must not carry an outdated client beyond its time.
+		grace = min(grace, left)
+	}
+	return max(0, grace)
 }
 
 func validReason(reason string) bool {

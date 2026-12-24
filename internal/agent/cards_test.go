@@ -318,7 +318,7 @@ func TestOwnLoginFromTheClickToTheEnd(t *testing.T) {
 	}
 
 	s := g.start(id)
-	if s.Link != "https://auth.openai.com/practice" || s.Email != "one@example.test" || s.Rules != "" || s.Mail {
+	if s.Link != "https://auth.openai.com/practice" || s.Email != "one@example.test" || s.Rules != "" || !s.Mail {
 		t.Fatalf("%+v", s)
 	}
 	secret := func(field string) string {

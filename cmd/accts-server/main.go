@@ -321,6 +321,7 @@ func run() error {
 	keyFile := flag.String("key", "", "Server TLS private key PEM")
 	refreshLead := flag.Duration("refresh-lead", 60*time.Minute, "Proactive AT refresh lead time")
 	leaseTimeout := flag.Duration("lease-offline-timeout", 2*time.Hour, "Mark leased account LEASE_LOST after device offline duration")
+	contactGrace := flag.Duration("contact-grace", 30*time.Minute, "How long a computer may go on hosting without contact (2m to 24h). Rented accounts keep 2m, computers with a login of their own 24h")
 	releasesDir := flag.String("releases-dir", "", "Published desktop client releases (manifest.json + artifacts); default <data>/releases")
 	usageEnabledFlag := flag.Bool("usage-enabled", true, "Collect observed Codex token usage from managed devices (env ACCTS_USAGE_ENABLED when the flag is not set)")
 	usageTZ := flag.String("usage-tz", "Asia/Shanghai", "IANA timezone for usage day archives and default usage views")
@@ -348,6 +349,9 @@ func run() error {
 		if opt.d <= 0 || opt.d%time.Second != 0 {
 			return fmt.Errorf("-%s 必须为正整数秒，例如 60s 或 1h", opt.name)
 		}
+	}
+	if *contactGrace < 2*time.Minute || *contactGrace > 24*time.Hour || *contactGrace%time.Second != 0 {
+		return errors.New("-contact-grace 必须在 2m 到 24h 之间，精确到秒")
 	}
 	if _, port, err := net.SplitHostPort(*listenAddr); err != nil {
 		return fmt.Errorf("-listen 监听地址无效: %w", err)
@@ -517,6 +521,7 @@ func run() error {
 		Egress:       egressCfg,
 		IP:           ipCfg,
 		UsageFailed:  usageFailed,
+		ContactGrace: *contactGrace,
 	})
 	if !usageEnabled {
 		log.Println("Token 用量采集已由服务端停用 (-usage-enabled=false)")
