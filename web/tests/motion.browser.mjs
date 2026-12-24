@@ -116,11 +116,13 @@ test('a remembered page can be looked at but not used until it has been read aga
     shop.show('orders');
     await flush();
     const before = [root.inert, root.classList.contains('is-stale'), await press()];
+    await new Promise(resolve => setTimeout(resolve, 350));
+    before.push(root.classList.contains('is-stale'));
     await answer();
     await flush();
     return [...before, root.inert, root.classList.contains('is-stale'), await press()];
   });
-  assert.deepEqual(result, [true, true, false, false, false, true]);
+  assert.deepEqual(result, [true, false, false, true, false, false, true]);
 });
 
 test('a top-up that failed is sent as the same request until the wallet is read again, and a pause takes effect even while creating a payment', async () => {

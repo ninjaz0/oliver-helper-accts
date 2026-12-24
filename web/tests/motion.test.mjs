@@ -12,7 +12,7 @@ test('no page invents a duration or a curve', async () => {
     const css = (await read(file)).replace(/\/\*[^]*?\*\//g, '');
     for (const [rule] of css.matchAll(/\b(?:transition|animation)(?:-duration|-timing-function)?\s*:[^;}]+/g)) {
       if (/\binfinite\b|\bnone\b/.test(rule)) continue;
-      const own = rule.replace(/300ms (?:back|for)wards/, '').replace('stroke-dashoffset 250ms linear', '');
+      const own = rule.replace(/300ms backwards/, '').replace('stroke-dashoffset 250ms linear', '');
       assert.doesNotMatch(own, /\d+m?s\b|cubic-bezier|(?<!-)\bease\b/, `${file}: ${rule}`);
     }
   }

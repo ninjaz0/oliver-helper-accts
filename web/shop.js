@@ -161,9 +161,13 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
   }
 
   // A remembered page with prices or payments can be looked at, not used.
+  // It fades when the answer takes a moment, counted anew for every page.
+  let fading;
   function remember(on) {
     root.inert = on;
-    root.classList?.toggle('is-stale', on);
+    clearTimeout(fading);
+    root.classList?.toggle('is-stale', false);
+    if (on) fading = setTimeout(() => root.classList?.toggle('is-stale', true), 300);
   }
 
   // A view that was open before shows what it showed then, without the payment
