@@ -339,6 +339,37 @@ test('a refund result whose answer got lost stays open until the payments were r
   assert.deepEqual(result, [0, true, ['/topups/b/refund-result'], [true, true, false], '列表已更新，请核对后再决定是否重试']);
 });
 
+test('checking an overview refund requires fresh orders even when a missing endpoint is silent', async () => {
+  const result = await page.evaluate(async () => {
+    const { createOverview } = await import('/admin/overview.js'), { createShopAdmin } = await import('/admin/shop.js'), { api } = await import('/api.js');
+    const order = { id: 'o', name: 'Plus', status: 'active', effect: 'exclusive', help: '待处理', cash: 200, bonus: 0 };
+    let missing = false, done = false;
+    api.shopAdmin = async path => {
+      if (path === '/orders/o') return { events: [] };
+      if (path.includes('status=active') && missing) throw Object.assign(Error('missing'), { status: 404 });
+      return { orders: path.includes('status=active') && !done ? [order] : [], topups: [] };
+    };
+    api.alerts = api.listSwapRequests = api.errorLogs = async () => ({});
+    api.shopChange = async () => { throw Object.assign(Error('offline'), { status: 0 }); };
+    const ui = { workspace: () => root, snapshot: () => ({}), clock: Date, onCount() {}, onTitle() {} };
+    const overview = createOverview(ui);
+    const admin = createShopAdmin({ ...ui, dialogs: controller, toast() {}, changed: overview.reload,
+      openModal: (title, bodyHTML, footHTML) => controller.open({ title, bodyHTML, footHTML }) });
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    overview.render(true); await flush();
+    admin.order(overview.order('o')); await flush();
+    document.querySelector('[data-order-action=refund]').click();
+    document.querySelector('#shop-edit').requestSubmit(); await flush();
+    missing = true;
+    await controller.reconcile();
+    const states = [!!controller.instanceId, !!overview.order('o')];
+    missing = false; done = true;
+    await controller.reconcile();
+    return [...states, !!controller.instanceId, !!overview.order('o')];
+  });
+  assert.deepEqual(result, [true, true, false, false]);
+});
+
 test('choosing an account keeps the focus on its row', async () => {
   assert.equal(await page.evaluate(async () => {
     const { morph } = await import('/motion.js'), { accountList } = await import('/admin/accounts.js');
