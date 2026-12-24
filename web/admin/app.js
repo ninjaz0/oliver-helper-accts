@@ -3321,7 +3321,7 @@ function renderErrors() {
   const tabs = [...$('#error-tabs').children];
   const tenant = $('#report-tenant');
   const view = draft('inbox', { tab: 0 });
-  let client, filters, timer;
+  let client, filters, timer, shown;
   function selectTab(i) {
     clearTimeout(timer);
     detailRequests.abort();
@@ -3364,6 +3364,7 @@ function renderErrors() {
           `<td>${r.count}</td><td>${errorTime(r.firstSeen)}</td><td>${errorTime(r.lastSeen)}</td><td>${serverState(r)}</td>`}</tr>`;
       }).join('')}</tbody></table></div>` : '<div class="empty"><div class="empty__title">暂无记录</div></div>';
       arrived(slot);
+      shown = path;
       preserveView(() => morph(slot, table + (client ? pager(page.total, filters.offset) : '')));
       slot.onclick = e => {
         if (client && movePage(e, filters, load)) return;
@@ -3374,6 +3375,7 @@ function renderErrors() {
     } catch (err) {
       if (historyRequests.isCurrent(task) && slot.isConnected) {
         arrived(slot);
+        if (shown !== path) slot.replaceChildren(); // rows of the other tab
         toast(err.message, 'error');
         return false;
       }

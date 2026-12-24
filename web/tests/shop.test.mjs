@@ -188,7 +188,11 @@ async function walletPage(t) {
   const slot = {}, calls = [], went = [], said = [];
   const root = { dataset: {}, childElementCount: 0, replaceChildren() {},
     addEventListener(name, fn) { if (name === 'click') click = fn; },
-    querySelector: sel => sel === '#topup-status' ? slot : null };
+    querySelector(sel) {
+      if (sel === '#topup-status') return slot;
+      const no = sel === '[data-check-topup]' && /data-check-topup="(\w+)"/.exec(this.innerHTML)?.[1];
+      return no ? { dataset: { checkTopup: no } } : null;
+    } };
   t.mock.timers.enable({ apis: ['setTimeout'] });
   globalThis.document = { hidden: false };
   t.after(() => { delete globalThis.document; });
@@ -203,7 +207,7 @@ async function walletPage(t) {
   const shop = createShop({ root, toast: text => said.push(text), now: () => clock, go: page => went.push(page), refresh() {} });
   shop.show('wallet');
   await drain();
-  return { shop, calls, went, said, check, load, poll, pending, paid, wallet,
+  return { shop, slot, calls, went, said, check, load, poll, pending, paid, wallet,
     manual() { return click({ target: { closest: () => ({ dataset: { checkTopup: 'a' }, textContent: '我已付款' }) } }); },
     async advance(ms) { clock += ms; t.mock.timers.tick(ms); await drain(); } };
 }
@@ -253,6 +257,45 @@ test('an old wallet read cannot restart polling or settle on a later visit to th
   shop.reset();
   await advance(60000);
   assert.equal(poll.mock.callCount(), 2);
+});
+
+test('a new payment replaces the remembered one even if the wallet cannot be read', async t => {
+  const { shop, load, poll, pending, advance, slot } = await walletPage(t);
+  shop.hide();
+  load.mock.mockImplementation(async () => { throw new Error('offline'); });
+  shop.show('wallet', { payment: { ...pending, no: 'b', amount: 500 } });
+  await drain();
+  assert.match(slot.innerHTML, /\/pay\/b"/);
+  assert.match(slot.innerHTML, /data-check-topup="b"/);
+  assert.doesNotMatch(slot.innerHTML, /\/pay\/a"/);
+  await advance(3000);
+  assert.equal(poll.mock.calls.at(-1).arguments[0], 'b');
+  shop.reset();
+});
+
+test('leaving before the wallet is read does not bring the older payment back', async t => {
+  const { shop, load, poll, pending, wallet, advance } = await walletPage(t);
+  shop.hide();
+  load.mock.mockImplementationOnce(() => new Promise(() => {}));
+  const made = { ...pending, no: 'b' };
+  shop.show('wallet', { payment: made });
+  shop.hide();
+  wallet.topups = [made, pending];
+  shop.show('wallet');
+  await drain();
+  await advance(3000);
+  assert.equal(poll.mock.calls.at(-1).arguments[0], 'b');
+  shop.reset();
+});
+
+test('a new payment on the open wallet ends the watch on the older one', async t => {
+  const { shop, load, poll, pending, advance } = await walletPage(t);
+  load.mock.mockImplementation(async () => { throw new Error('offline'); });
+  shop.show('wallet', { payment: { ...pending, no: 'b' } });
+  await drain();
+  await advance(3000);
+  assert.deepEqual(poll.mock.calls.map(c => c.arguments[0]), ['b']);
+  shop.reset();
 });
 
 test('a wallet refresh which already sees the purchase settles it without waiting for another poll', async t => {

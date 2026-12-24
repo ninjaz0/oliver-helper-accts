@@ -328,7 +328,7 @@ if (process.env.ACCTS_PLAYWRIGHT) test('admin console handles page races, expiry
     await page.getByText(/共 51 条 · 第 2 页/).waitFor();
     assert.deepEqual(requests, [0, 0, 50]);
     await click('[data-audit-sub=swaps]');
-    await page.getByText(/共 1 条 · 第 1 页/).waitFor();
+    await page.getByText(/^共 1 条$/).waitFor();
     await tab('budgets');
     await click('[data-review-remaining]');
     await page.fill('#budget-editor [name=tokens]', '48');

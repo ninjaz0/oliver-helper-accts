@@ -192,6 +192,7 @@ export async function ordersWith(status, opts) {
 export function createShop({ root, open, modal, toast, refresh, now = Date.now, go, onMoney = () => {} }) {
   const requests = createLatestRequest();
   let view = '', shop, orders = [], orderNext = 0, bills = null, kind = 'all', afterTopup, watching, returning, draws = 0, session = 0;
+  let newest, turns = 0; // the payment asked for last, and when: { t, turn }
   const seen = new Map(); // what each view showed last, until the session ends
   const $ = sel => root.querySelector(sel);
   const panel = (title, body, extra = '') => `<section class="panel" data-key="${title}"><div class="panel__head"><h2 class="panel__title">${title}</h2>${extra}</div>${body}</section>`;
@@ -264,18 +265,23 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       }
       buy(product, parent);
     }),
-    wallet: wanted => load('wallet', task => Promise.all([api.wallet({}, task), api.shop(task), 
+    wallet: wanted => load('wallet', task => Promise.all([api.wallet({}, task), api.shop(task),
       // A payment is followed here, also while the orders cannot be read.
       api.orders({ limit: 100 }, task).catch((err) => { if (err.status === 401) throw err; return null; })]), ([w, data, list]) => {
       shop = data;
       if (list) { orders = list.orders || []; orderNext = list.next || 0; }
       bills = { partial: !list, topups: w.topups, entries: w.entries, more: w.entries.length === 50 ? w.entries.at(-1).id : 0 };
       onMoney(w.wallet);
-      const current = w.topups.find(t => t.no === watching?.no);
+      // The list holds the latest few, and may have been read before the payment was made.
+      const current = w.topups.find(t => t.no === watching?.no) || (watching && newest?.t.no === watching.no ? newest.t : undefined);
       if (current && settle(current)) return;
       const pending = t => t.status === 'pending' && Date.parse(t.expiresAt) > now();
       const open = current && (pending(current) || current.purchase?.status === 'waiting' && current.status === 'paid')
         ? current : w.topups.find(pending);
+      if (current && current.no === newest?.t.no) {
+        if (open === current) newest.t = current;
+        else newest = null;
+      }
       bills.wallet = w.wallet;
       bills.open = open;
       drawBills();
@@ -439,10 +445,11 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
 
   /** Pays for one product. The server orders it once the money has arrived. */
   async function payDirectly(body) {
+    const turn = ++turns, owner = session;
     // Open during the click, or the browser blocks it.
     let page = null, made;
     try { page = window.open('about:blank', '_blank'); } catch { /* the wallet shows a link */ }
-    const send = async () => { made = await api.createTopup(body); };
+    const send = async () => { made = await api.createTopup(body); if (owner === session) prefer(made.topup, turn); };
     const result = await modal.runPending(send, { message: '正在打开支付宝…', async verify(task) {
       try {
         await send();
@@ -516,6 +523,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     error.textContent = bad ? `请输入 ${yuan(shop.topupMin)} 至 ${yuan(shop.topupMax)}，最多两位小数` : '';
     error.hidden = !bad;
     if (bad) { $('#topup-amount').focus(); return; }
+    const turn = ++turns;
     // Open during the click, or the browser blocks it.
     let page = null;
     try { page = window.open('about:blank', '_blank'); } catch { /* the link below remains */ }
@@ -526,9 +534,11 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       if (owner !== session) { page?.close(); return; }
       retries.delete(form);
       if (page && !page.closed) page.location.replace(payUrl);
-      if (form.isConnected) {
-        requests.abort(); // an earlier wallet read predates this payment
-        if (afterTopup) afterTopup.no = topup.no;
+      if (prefer(topup, turn) && view === 'wallet') {
+        if (form.isConnected) {
+          requests.abort(); // an earlier wallet read predates this payment
+          if (afterTopup) afterTopup.no = topup.no;
+        }
         watch(topup);
       }
     } catch (err) {
@@ -545,6 +555,14 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       <div class="toolbar"><a class="btn btn--sm btn--primary" href="/pay/${esc(t.no)}" target="_blank" rel="noopener">打开付款页</a>
       <button type="button" class="btn btn--sm" data-check-topup="${esc(t.no)}">我已付款</button></div></div></div>`;
 
+  // The wallet offers the payment asked for last. Replies can arrive in another
+  // order, and the server may answer with one it made earlier.
+  function prefer(t, turn) {
+    if (newest && turn < newest.turn) return false;
+    newest = { t, turn };
+    return true;
+  }
+
   function stopWatching() {
     clearTimeout(watching?.timer);
     clearTimeout(watching?.again);
@@ -555,6 +573,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   function watch(t) {
     if (watching && watching.no !== t.no) stopWatching();
     const active = watching ??= { no: t.no };
+    if (newest?.t.no === t.no) newest.t = t;
     if (bills) bills.open = t;
     const slot = $('#topup-status');
     if (!slot) return;
@@ -566,10 +585,13 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       if (watching !== active || (latest && settle(latest))) return;
       if (latest?.status === 'expired') {
         stopWatching();
+        if (newest?.t.no === t.no) newest = null;
         if (bills) bills.open = null;
+        seen.delete('wallet');
         if (slot.isConnected) slot.innerHTML = '<div class="banner banner--info"><div class="banner__body">这笔充值已超时。如果已经付款，仍会自动到账，请稍后刷新。</div></div>';
         return;
       }
+      if (latest?.status === 'paid') watch(latest); // the order is still being placed
       active.timer = setTimeout(poll, document.hidden ? 15000 : 3000);
     };
     active.timer = setTimeout(poll, 3000);
@@ -606,6 +628,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       return;
     }
     if (active !== watching || t.no !== active.no || settle(t)) return;
+    if (t.status === 'paid') watch(t);
     if (active.manual) toast(t.status === 'paid' ? '付款已到账，正在下单' : '还没有查到付款，请稍候再试', '');
     if (repeat && t.status === 'pending') {
       active.again = setTimeout(() => { if (active === watching) lookUp(false, true); }, 10500);
@@ -615,7 +638,10 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   function settle(t) {
     if (t.status !== 'paid' || t.purchase?.status === 'waiting') return false;
     stopWatching();
+    if (newest?.t.no === t.no) newest = null;
+    if (bills) bills.open = null;
     seen.delete('wallet');
+    if ($('#topup-status')) morph($('#topup-status'), ''); // the next read may fail
     if (t.purchase) {
       const placed = t.purchase.status === 'placed';
       toast(placed ? `付款成功，${purchaseNote(t)}` : purchaseNote(t), placed ? 'success' : 'error');
@@ -686,10 +712,15 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       // Orders are a part of the bills. Who asks for them has finished with a payment.
       if (name === 'orders') { name = 'wallet'; purchase = null; afterTopup = null; }
       if (name !== 'wallet' || purchase) afterTopup = null;
-      if (view !== name) stopWatching();
-      if (purchase?.payment) watching = { no: purchase.payment.no };
+      if (purchase?.payment) prefer(purchase.payment, turns);
+      const enters = view !== name || purchase?.payment;
+      if (enters) stopWatching();
+      const mine = enters && name === 'wallet' && newest && Date.parse(newest.t.expiresAt) > now() ? newest.t : null;
+      if (mine) watching = { no: mine.no };
       view = name;
       views[name](purchase);
+      // The remembered page may offer another payment, and stays if the read fails.
+      if (mine) watch(mine);
     },
     hide() { afterTopup = null; view = ''; stopWatching(); requests.abort(); root.replaceChildren(); delete root.dataset.view; },
     /** The page is looked at again. */
@@ -699,7 +730,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     },
     /** Opens the renewal of this order. Paying still needs a click. */
     renew(order) { go('shop', { plan: order.plan, parent: order.id }); },
-    reset() { session++; asked.clear(); this.hide(); orderNext = 0; bills = null; kind = 'all'; seen.clear(); shop = undefined; orders = []; },
+    reset() { session++; newest = null; asked.clear(); this.hide(); orderNext = 0; bills = null; kind = 'all'; seen.clear(); shop = undefined; orders = []; },
     /** Reports a problem with an order from another page. */
     help(order) { requestHelp(order, refresh); },
     /** The shop and every order that has an account, or nothing when it cannot be read. */

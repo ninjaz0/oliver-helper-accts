@@ -9,7 +9,11 @@ cd "$(git rev-parse --show-toplevel)" || exit 1
 # go.mod 要求 1.26。系统里的 go 不够新时，用模块缓存里已有的工具链。
 want=$(awk '$1=="go"{split($2,v,"."); print v[1]"."v[2]; exit}' clients/desktop/go.mod)
 if ! { command -v go >/dev/null && GOTOOLCHAIN=local go version 2>/dev/null | grep -q "go$want"; }; then
-  tc=$(ls -d "$HOME"/go/pkg/mod/golang.org/toolchain@*go"$want".*/bin 2>/dev/null | sort -V | tail -1)
+  # 同一个缓存里可能同时有 macOS 和 Linux 的工具链。
+  tc=$(ls -d "$HOME"/go/pkg/mod/golang.org/toolchain@*go"$want".*/bin 2>/dev/null | sort -Vr |
+    while IFS= read -r bin; do
+      if GOTOOLCHAIN=local "$bin/go" version >/dev/null 2>&1; then echo "$bin"; break; fi
+    done)
   [ -n "$tc" ] || { echo "没有找到 Go $want" >&2; exit 1; }
   PATH="$tc:$PATH"; export PATH
 fi
@@ -24,11 +28,11 @@ step() { # 名称 目录 命令…
   name=$1; dir=$2; shift 2
   start=$(date +%s)
   if (cd "$dir" && "$@") > "$logs/$name.log" 2>&1; then
-    echo "通过  $name（$(($(date +%s) - start)) 秒）"
+    echo "通过  ${name}（$(($(date +%s) - start)) 秒）"
   else
-    echo "失败  $name，完整日志：$logs/$name.log"
+    echo "失败  ${name}，完整日志：$logs/$name.log"
     # 失败的测试名可能离末尾几千行，只看末尾会漏掉。
-    grep -nE -A12 '^[[:space:]]*--- FAIL|WARNING: DATA RACE|^panic: |^✖ ' "$logs/$name.log" | head -120
+    grep -anE -A12 '^[[:space:]]*(--- FAIL|not ok [0-9]+|✖ )|WARNING: DATA RACE|^panic: ' "$logs/$name.log"
     echo "日志末尾："; tail -30 "$logs/$name.log"; failed="$failed $name"
   fi
 }
