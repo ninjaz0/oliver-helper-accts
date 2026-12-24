@@ -45,3 +45,19 @@ func TestOwnLoginRechecksBeforeReadingQuota(t *testing.T) {
 		})
 	}
 }
+
+// A queued removal from the old state waits behind a new sign-in. The new
+// login starts at version one too, even if it belongs to a different device.
+func TestOwnLoginLateRemovalLeavesNewSignInAlone(t *testing.T) {
+	c, _ := newTestCore(t)
+	k := c.cards
+	old := cardLogin{CardID: "exc_one", DeviceID: "previous", Version: 1}
+	next := cardLogin{CardID: old.CardID, DeviceID: "current", Version: 1}
+	if err := k.files.put(next); err != nil {
+		t.Fatal(err)
+	}
+	err := k.change(old, func(l cardLogin) error { k.files.drop(l.CardID); return nil })
+	if _, ok := k.files.get(next.CardID); !ok || err != errCardChanged {
+		t.Fatal("a stale removal retired the new sign-in")
+	}
+}

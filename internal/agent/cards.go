@@ -264,8 +264,14 @@ func (k *cardKeeper) pass(ctx context.Context) {
 		}
 		card := v.card(l.CardID)
 		switch {
-		case l.DeviceID != v.device: // of an earlier sign-in to ACCTS
-			_ = k.change(l, func(l cardLogin) error { k.files.drop(l.CardID); return nil })
+		case l.DeviceID != v.device:
+			// The view itself can be older than the file list.
+			_ = k.change(l, func(l cardLogin) error {
+				if current, fresh := k.c.cardView(); fresh && current.device == v.device {
+					k.files.drop(l.CardID)
+				}
+				return nil
+			})
 		case l.Owed != "":
 			_ = k.change(l, func(l cardLogin) error { _, err := k.settle(ctx, l); return err })
 		case v.asked.Before(l.AgreedAt):
@@ -297,7 +303,7 @@ func (k *cardKeeper) change(seen cardLogin, do func(cardLogin) error) error {
 	k.work.Lock()
 	defer k.work.Unlock()
 	now, _ := k.files.get(seen.CardID)
-	if now.Version != seen.Version || now.Owed != seen.Owed {
+	if now.Version != seen.Version || now.Owed != seen.Owed || now.DeviceID != seen.DeviceID || !now.AgreedAt.Equal(seen.AgreedAt) {
 		return errCardChanged
 	}
 	return do(now)
