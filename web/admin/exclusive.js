@@ -131,9 +131,12 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       else if (source.value === 'link' && inbox.value === site) inbox.value = '';
     };
     const preview = $('#exclusive-preview', form);
+    let pasted = '';
     const takeAddress = () => {
-      const address = parseLine(line.value)?.inboxUrl;
-      if (address) inbox.value = address;
+      const address = parseLine(line.value)?.inboxUrl || '';
+      // What came with one line must not go along with the next.
+      if (address || inbox.value === pasted) inbox.value = address || (source.value === 'site' ? site : '');
+      pasted = address;
       if (!chosen) setSource(address ? 'link' : 'manual');
     };
     const updatePreview = () => { preview.textContent = line.value ? intakePreview(line.value) : format; };
