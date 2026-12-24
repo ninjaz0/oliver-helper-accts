@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
@@ -29,6 +30,8 @@ type signinCore struct {
 	until  time.Time
 	cards  store.ExclusiveState
 	hold   chan struct{} // no answer before this is closed
+	paused string        // why this computer may not use an account
+	refuse error         // to use the card in the end
 }
 
 func (c *signinCore) Call(_ context.Context, method string, raw json.RawMessage) (any, error) {
@@ -74,12 +77,17 @@ func (c *signinCore) Call(_ context.Context, method string, raw json.RawMessage)
 		}
 		c.now.Phase, c.now.Fault, c.now.NewID, c.now.Error = agent.SigninFailed, p.Fault, "new", "换了一个新账号"
 	case "set_exclusive_current":
+		if c.refuse != nil {
+			return nil, c.refuse
+		}
 		return agent.LocalSnapshot{}, nil
 	case "get_snapshot":
 		cards := c.cards
 		return agent.LocalSnapshot{ExclusiveState: &cards}, nil
 	}
-	return c.now, nil
+	now := c.now
+	now.Paused = c.paused
+	return now, nil
 }
 
 func (c *signinCore) phase(p string) {
@@ -779,4 +787,184 @@ func TestSigninWindowDoesNotWaitForTheCore(t *testing.T) {
 			t.Fatal(f.core.calls)
 		}
 	}
+}
+
+const pausedText = "停用时 IP 评分 41，低于 60。换 IP 后自动恢复。"
+
+func (c *signinCore) pause(text string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.paused = text
+}
+
+// The computer may not use an account any more while the window is open. It says
+// why, and neither goes on nor blames the account.
+func TestSigninStopsWhilePaused(t *testing.T) {
+	begin := func() *signinFixture {
+		t.Helper()
+		f := newSigninFixture(t)
+		f.window.page = `{"url":"https://auth.openai.com/log-in","state":"complete","fields":[{"type":"email","name":"email"}],"buttons":[{"tag":"button","type":"submit","text":"继续"}]}`
+		f.begin()
+		f.wait("window")
+		f.core.pause(pausedText)
+		f.eventually("does not say why", func() bool {
+			s := f.current()
+			return s.Phase == "window" && s.Show == signin.ShowPause && s.Note == pausedText && s.Ask
+		})
+		if !f.core.called("exclusive_login_cancel") || f.core.called("exclusive_login_fail mail") || f.window.count(&f.window.closed) != 0 || f.window.count(&f.window.shown) != 1 {
+			t.Fatal(f.core.calls)
+		}
+		return f
+	}
+	f := begin()
+	time.Sleep(1500 * time.Millisecond)
+	f.window.mu.Lock()
+	last := f.window.said[len(f.window.said)-1]
+	f.window.mu.Unlock()
+	if last.Show != signin.ShowPause {
+		t.Fatalf("goes on: %+v", last)
+	}
+	f.window.happen <- signinCancel
+	f.eventually("leaves something behind", func() bool { return !f.running() && f.current() == (signinState{}) })
+
+	// The button to sign in is there again once the pause is over.
+	f = begin()
+	f.core.pause("")
+	f.eventually("still says so", func() bool {
+		return !f.running() && f.current() == (signinState{}) && f.window.count(&f.window.closed) == 1
+	})
+}
+
+// The window closes by itself after the pause. Somebody who signs in again right
+// then, while the app comes to the front, keeps the new sign-in.
+func TestSigninAgainAfterThePause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newSigninFixture(t)
+		f.window.page = `{"url":"https://auth.openai.com/log-in","state":"complete","fields":[{"type":"email","name":"email"}],"buttons":[{"tag":"button","type":"submit","text":"继续"}]}`
+		f.ended = func() { time.Sleep(50 * time.Millisecond) }
+		f.begin()
+		f.wait("window")
+		f.core.pause(pausedText)
+		f.eventually("does not say why", func() bool { return f.current().Show == signin.ShowPause })
+		f.core.pause("")
+		f.eventually("still says so", func() bool { return !f.running() })
+		if err := f.start("card"); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(200 * time.Millisecond)
+		if s := f.current(); !f.running() || s.ID != "card" || s.Phase != "preparing" {
+			t.Fatalf("%+v", s)
+		}
+	})
+}
+
+// OpenAI has agreed, or is asked to. The login is stored, but not used.
+func TestSigninEndsProperlyWhilePaused(t *testing.T) {
+	for name, page := range map[string]string{
+		"agreed": `{"url":"http://localhost:1455/auth/callback","state":"complete"}`,
+		"asked":  `{"url":"https://auth.openai.com/sign-in-with-chatgpt/codex/consent","state":"complete","buttons":[{"tag":"button","type":"submit","text":"继续"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newSigninFixture(t)
+			f.window.page = page
+			if name == "agreed" {
+				f.window.origin = "http://localhost:1455"
+			}
+			f.begin()
+			f.eventually("does not get there", func() bool { s := f.current().Step; return s == signin.StepFinish || s == signin.StepConsent })
+			f.core.mu.Lock()
+			f.core.refuse = errors.New("当前 IP 评分低于 60，换 IP 后再试")
+			f.core.mu.Unlock()
+			f.core.pause(pausedText)
+			time.Sleep(1500 * time.Millisecond)
+			if s := f.current(); s.Show == signin.ShowPause || f.core.called("exclusive_login_cancel") {
+				t.Fatalf("gave up: %+v", s)
+			}
+			f.core.phase(agent.SigninSaving)
+			f.wait("saving")
+			f.core.phase(agent.SigninDone)
+			if s := f.wait("failed"); s.Error != "账号已登录好，还没有上号。当前 IP 评分低于 60，换 IP 后再试" {
+				t.Fatal(s.Error)
+			}
+		})
+	}
+}
+
+// Over a slow connection the page takes long to agree. What follows is not cut
+// short for that: OpenAI has given the login away by then.
+func TestSigninAgreedLateWhilePaused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newSigninFixture(t)
+		f.window.page = `{"url":"https://auth.openai.com/sign-in-with-chatgpt/codex/consent","state":"complete","buttons":[{"tag":"button","type":"submit","text":"继续"}]}`
+		f.begin()
+		f.eventually("does not get there", func() bool { return f.current().Step == signin.StepConsent })
+		f.core.pause(pausedText)
+		time.Sleep(22 * time.Second)
+		f.window.mu.Lock()
+		f.window.page, f.window.origin = `{"url":"http://localhost:1455/auth/callback","state":"complete"}`, "http://localhost:1455"
+		f.window.mu.Unlock()
+		time.Sleep(20 * time.Second)
+		if s := f.current(); s.Show == signin.ShowPause || f.core.called("exclusive_login_cancel") {
+			t.Fatalf("gave up: %+v", s)
+		}
+		// It does not go on for ever either.
+		time.Sleep(15 * time.Second)
+		if s := f.current(); s.Show != signin.ShowPause || !f.core.called("exclusive_login_cancel") {
+			t.Fatalf("goes on: %+v", s)
+		}
+	})
+}
+
+// Each pause counts from its own beginning. Several short ones do not add up.
+func TestSigninOverSeveralPauses(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newSigninFixture(t)
+		f.refuse = errNoSigninWindow
+		f.begin()
+		f.wait("browser")
+		for range 4 {
+			f.core.pause(pausedText)
+			time.Sleep(7 * time.Second)
+			f.core.pause("")
+			time.Sleep(2 * time.Second)
+		}
+		if s := f.current(); s.Phase != "browser" || f.core.called("exclusive_login_cancel") {
+			t.Fatalf("gave up: %+v", s)
+		}
+	})
+}
+
+// Without the window, the card says why. Nothing waits for a window that is gone.
+func TestSigninClosedWhilePaused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newSigninFixture(t)
+		f.window.page, f.window.origin = `{"url":"http://localhost:1455/auth/callback","state":"complete"}`, "http://localhost:1455"
+		f.begin()
+		f.eventually("does not get there", func() bool { return f.current().Step == signin.StepFinish })
+		f.core.pause(pausedText)
+		time.Sleep(10 * time.Second)
+		f.window.happen <- signinClosed
+		time.Sleep(15 * time.Second)
+		if f.core.called("exclusive_login_cancel") {
+			t.Fatal("gave up", f.current())
+		}
+		time.Sleep(20 * time.Second)
+		if s := f.current(); f.running() || s.Phase != "failed" || s.Error != pausedText {
+			t.Fatalf("%+v", s)
+		}
+	})
+}
+
+// Nobody sees how far a sign-in in the browser is, so it gets a moment.
+func TestSigninInTheBrowserWhilePaused(t *testing.T) {
+	f := newSigninFixture(t)
+	f.refuse = errNoSigninWindow
+	f.begin()
+	f.wait("browser")
+	f.core.pause(pausedText)
+	time.Sleep(3 * time.Second)
+	if s := f.current(); s.Phase != "browser" {
+		t.Fatalf("%+v", s)
+	}
+	f.eventually("goes on for ever", func() bool { s := f.current(); return s.Phase == "failed" && s.Error == pausedText })
 }

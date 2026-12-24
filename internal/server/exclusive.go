@@ -280,11 +280,11 @@ func (s *Server) handleAgentExclusiveSecret(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
-	if body.Field == "mail" {
-		s.mailCode(w, r, d, body.ID, body.Flow, mailAsk{body.PasswordRefused, body.Waits, body.Resent, body.Visit})
+	if s.refuseIP(w, r, d) {
 		return
 	}
-	if s.refuseIP(w, r, d) {
+	if body.Field == "mail" {
+		s.mailCode(w, r, d, body.ID, body.Flow, mailAsk{body.PasswordRefused, body.Waits, body.Resent, body.Visit})
 		return
 	}
 	if body.Field == "visit" {

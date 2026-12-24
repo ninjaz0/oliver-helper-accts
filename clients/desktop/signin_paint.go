@@ -161,7 +161,9 @@ func (c *coverState) set(s signin.Status, now time.Time) {
 	c.Status = s
 }
 
-func (c *coverState) failed() bool { return c.Show == signin.ShowError || c.Show == signin.ShowLate }
+func (c *coverState) failed() bool {
+	return c.Show == signin.ShowError || c.Show == signin.ShowLate || c.Show == signin.ShowPause
+}
 
 func (c *coverState) says(now time.Time) coverSays {
 	out := coverSays{Title: "正在登录", Strip: c.Note, Fill: c.progress}

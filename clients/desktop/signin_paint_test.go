@@ -118,6 +118,10 @@ func TestCoverSays(t *testing.T) {
 	if at := fill(signin.StepMail); at != signinProgress[signin.StepMail] {
 		t.Fatal(at)
 	}
+	c.set(signin.Status{Step: "已暂停", Note: "换 IP 后自动恢复。", Show: signin.ShowPause}, now)
+	if s := c.says(now); !c.covered() || !s.Alert || s.Fill >= 0 || s.Title != "已暂停" || s.Detail != "换 IP 后自动恢复。" {
+		t.Fatalf("%+v", s)
+	}
 	c.set(signin.Status{Step: "还没收到验证码", Show: signin.ShowLate}, now)
 	if s := c.says(now); s.Title != "还没收到验证码" || s.Detail != "" || s.Fill >= 0 || !s.Alert || !c.covered() {
 		t.Fatalf("%+v", s)

@@ -49,6 +49,7 @@ const (
 	finishLimit = 30 * time.Second // to get the login once OpenAI has agreed
 	retryLimit  = 10 * time.Minute // for somebody to start again
 	closeLimit  = 3 * time.Second  // for the core to say how it went once the window is closed
+	pauseGrace  = 10 * time.Second // for what may just have happened in the browser
 	browserNote = "用下面的按钮复制邮箱、密码和两步码。浏览器里如果已经登录了别的账号，请先选择「使用其他账号」。"
 )
 
@@ -142,6 +143,9 @@ func (c *signinController) use(ctx context.Context, id string) (newID string, er
 			s.Phase, s.Status = "installing", signin.Status{Step: "登录成功，正在上号"}
 		})
 		if _, err = c.call(ctx, "set_exclusive_current", map[string]any{"id": id}); err != nil {
+			if ctx.Err() == nil {
+				err = errors.New("账号已登录好，还没有上号。" + agent.UserErrorText(err.Error()))
+			}
 			return "", err
 		}
 	}
@@ -221,7 +225,11 @@ func (c *signinController) stop() {
 		case <-time.After(5 * time.Second):
 		}
 	}
-	c.set(func(s *signinState) { *s = signinState{} })
+	c.set(func(s *signinState) {
+		if c.done == done { // or somebody has begun another one meanwhile
+			*s = signinState{}
+		}
+	})
 }
 
 func (c *signinController) show() {
@@ -320,7 +328,12 @@ func (c *signinController) run(ctx context.Context, id string) (newID string, er
 	leaving := 0.0
 	for {
 		var late bool
-		if late, leaving, newID, err = c.attempt(ctx, id, leaving); !late {
+		late, leaving, newID, err = c.attempt(ctx, id, leaving)
+		var rests *signinPaused
+		if errors.As(err, &rests) {
+			c.showPause(ctx, rests)
+		}
+		if !late {
 			return newID, err
 		}
 		if again := c.offerRetry(ctx, err.Error()); ctx.Err() != nil {
@@ -360,6 +373,51 @@ func (c *signinController) offerRetry(ctx context.Context, why string) bool {
 				return false
 			case signinCancel:
 				go c.stop()
+			}
+		}
+	}
+}
+
+// signinPaused ends a sign-in on a computer that may not use an account now.
+// Neither the account nor the person is to blame.
+type signinPaused struct{ flow, text string }
+
+func (e *signinPaused) Error() string { return e.text }
+
+// showPause says why the sign-in has stopped, until somebody has seen it or the
+// reason is gone.
+func (c *signinController) showPause(ctx context.Context, why *signinPaused) {
+	c.mu.Lock()
+	w := c.window
+	c.mu.Unlock()
+	if w == nil {
+		return
+	}
+	status := signin.Status{Step: "已暂停", Note: why.text, Ask: true, Show: signin.ShowPause}
+	w.say(status)
+	w.show()
+	c.set(func(s *signinState) { s.Phase, s.Status = "window", status })
+	end, tick := time.NewTimer(retryLimit), time.NewTicker(2*time.Second)
+	defer end.Stop()
+	defer tick.Stop()
+	var asked <-chan signinAnswer
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-end.C:
+			return
+		case event := <-w.events():
+			if event == signinClosed || event == signinCancel {
+				go c.stop()
+			}
+		case <-tick.C:
+			if asked == nil {
+				asked = c.later(ctx, "exclusive_login_status", map[string]any{"flow": why.flow})
+			}
+		case a := <-asked:
+			if asked = nil; a.err == nil && a.Paused == "" {
+				go c.stop() // the button to sign in is there again
 			}
 		}
 	}
@@ -430,6 +488,9 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 	var guided chan error
 	var g *signin.Guide
 	var agreed atomic.Bool // OpenAI has, and the core gets the login
+	var near atomic.Bool   // or is about to
+	var paused time.Time   // since when this computer may not use an account
+	ending := false        // OpenAI had agreed when that was looked at last
 	visits := mailVisits{since: time.Now()}
 	var closed time.Time
 	browse := func() error {
@@ -469,6 +530,7 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 			},
 			Say: func(status signin.Status) {
 				agreed.Store(status.Step == signin.StepFinish)
+				near.Store(status.Step == signin.StepFinish || status.Step == signin.StepConsent)
 				w.say(status)
 				if status.Ask && !asked {
 					w.show() // it may be behind other windows
@@ -560,6 +622,33 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 				// The page may have done its work before the window was closed.
 				if !closed.IsZero() && askedAt.After(closed) && !agreed.Load() {
 					return fail("", errSigninClosed)
+				}
+				if s.Paused == "" {
+					paused = time.Time{}
+					break
+				}
+				// Getting the login has its own time, however long the page took to agree.
+				if yes := agreed.Load(); paused.IsZero() || yes && !ending {
+					paused, ending = time.Now(), yes
+				}
+				var limit time.Duration
+				if near.Load() {
+					limit = finishLimit
+				} else if c.current().Phase == "browser" {
+					limit = pauseGrace // nobody sees how far that is
+				}
+				if time.Since(paused) >= limit {
+					rest()
+					if guided != nil { // it must not say anything any more
+						select {
+						case <-guided:
+						case <-time.After(2 * time.Second):
+						}
+					}
+					if !closed.IsZero() { // there is no window left to say it
+						return fail("", errors.New(s.Paused))
+					}
+					return fail("", &signinPaused{flow["flow"].(string), s.Paused})
 				}
 			case agent.SigninSaving:
 				rest()

@@ -48,6 +48,9 @@ type CardSignin struct {
 	Fault   string `json:"fault,omitempty"`
 	Outcome string `json:"outcome,omitempty"`
 	NewID   string `json:"newId,omitempty"`
+	// Paused is why this computer may not use an account now. The sign-in gets
+	// nothing more. One that OpenAI has agreed to is stored all the same.
+	Paused string `json:"paused,omitempty"`
 }
 
 type cardSignin struct {
@@ -184,12 +187,35 @@ func (k *cardKeeper) find(flow string) *cardSignin {
 }
 
 func (k *cardKeeper) status(flow string) (any, error) {
+	paused := k.restsFor()
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if s := k.signin; s != nil && s.Flow == flow {
-		return s.CardSignin, nil
+		out := s.CardSignin
+		out.Paused = cmp.Or(paused, out.Paused)
+		return out, nil
 	}
 	return nil, errNoSignin
+}
+
+// restsFor is why this computer may not use an account now, empty if it may.
+func (k *cardKeeper) restsFor() string {
+	k.c.mu.Lock()
+	defer k.c.mu.Unlock()
+	if p := k.c.pauseLocked(); p != nil {
+		return pauseText(p.Text)
+	}
+	return ""
+}
+
+// refusedForAddress notes that the server gives this sign-in nothing. It says so
+// also for a computer that is not paused, because it used no account before.
+// Called with mu held.
+func (s *cardSignin) refusedForAddress(err error) {
+	var no *refusal
+	if errors.As(err, &no) && no.code == "ip_paused" {
+		s.Paused = pauseText(no.text)
+	}
 }
 
 // signIn waits until somebody has signed in on OpenAI's page, and stores what
@@ -350,6 +376,7 @@ func (k *cardKeeper) lookForMail(s *cardSignin) {
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	s.refusedForAddress(err)
 	if s.visit != "" || plain > 1 {
 		s.plain = max(s.plain, plain)
 	}
@@ -367,11 +394,17 @@ func (k *cardKeeper) lookForMail(s *cardSignin) {
 // signinSecret passes one value from the server to the sign-in window. It is
 // never stored or logged. A code from the mailbox is empty until it arrives.
 func (k *cardKeeper) signinSecret(ctx context.Context, flow, field string, refused bool, resent int, visit string) (any, error) {
+	paused := k.restsFor()
 	k.mu.Lock()
 	s := k.signin
 	if s == nil || s.Flow != flow || s.Phase != SigninOpen {
 		k.mu.Unlock()
 		return nil, errNoSignin
+	}
+	if paused = cmp.Or(paused, s.Paused); paused != "" {
+		s.mail.code, s.mail.err = store.ExclusiveSecret{}, nil
+		k.mu.Unlock()
+		return nil, errors.New(paused)
 	}
 	s.refused = s.refused || refused
 	if resent > s.resent { // what was found is the code of an older mail
@@ -401,6 +434,9 @@ func (k *cardKeeper) signinSecret(ctx context.Context, flow, field string, refus
 		err = errors.New("服务器响应无效，请稍后重试")
 	}
 	if err != nil {
+		k.mu.Lock()
+		s.refusedForAddress(err)
+		k.mu.Unlock()
 		return nil, err
 	}
 	return out, nil

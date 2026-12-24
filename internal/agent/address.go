@@ -119,5 +119,7 @@ func (s LocalSnapshot) returnsAfterPause() bool {
 }
 
 func pauseNotice(p *AddressPause) DesktopNotice {
-	return DesktopNotice{ID: "ip_pause", Priority: NoticePriorityPaused, Tone: "warn", Icon: "alert-triangle", Text: strings.TrimSuffix(p.Text, "。") + "。"}
+	return DesktopNotice{ID: "ip_pause", Priority: NoticePriorityPaused, Tone: "warn", Icon: "alert-triangle", Text: pauseText(p.Text)}
 }
+
+func pauseText(s string) string { return strings.TrimSuffix(s, "。") + "。" }
